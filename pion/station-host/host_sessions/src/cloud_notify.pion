@@ -15,6 +15,7 @@ import "station_ops"
 
 let NOTIFY_GATHER_MS : Int64 = 1000L
 let NOTIFY_MAX_BATCH : Int = 50
+let NOTIFY_MAX_TO : Int = 20
 let BILLED_NOTIFY_COOLDOWN_MS : Int64 = 14400000L
 
 /// Per-(workspace, runtime) 4-hour cooldown gate so pay-as-you-go fallback alerts never spam managers.
@@ -41,7 +42,8 @@ struct CloudNotifier {
   mut since : Int64
   ended : Map[String, Int64]
   billed_cooldown : BilledCooldown
-  waiting : Array[base_codec::Json]
+  mut waiting : Array[base_codec::Json]
+  mut head : Int
   mut gather_due_at : Option[Int64]
 }
 
@@ -51,6 +53,7 @@ fn CloudNotifier::new(since_ms : Int64) -> CloudNotifier {
     ended: Map::new(),
     billed_cooldown: BilledCooldown::new(),
     waiting: [],
+    head: 0,
     gather_due_at: None,
   }
 }
@@ -334,25 +337,27 @@ fn CloudNotifier::take_due_batches(
   cloud : base_codec::Json,
   now_ms : Int64,
 ) -> Array[(Option[String], Array[base_codec::Json])] {
-  let empty : Array[(Option[String], Array[base_codec::Json])] = []
-  match self.gather_due_at {
-    Some(due) if now_ms >= due => ()
-    _ => return empty
+  if self.next_delay_ms(now_ms) != 0L { return [] }
+  let pending = self.waiting.length() - self.head
+  let take = if pending < NOTIFY_MAX_BATCH { pending } else { NOTIFY_MAX_BATCH }
+  let batch : Array[base_codec::Json] = Array::with_capacity(take)
+  for i in self.head..<(self.head + take) {
+    batch.push(self.waiting[i])
+    self.waiting[i] = base_codec::json_null()
   }
-  self.gather_due_at = None
-  let take = if self.waiting.length() < NOTIFY_MAX_BATCH { self.waiting.length() } else { NOTIFY_MAX_BATCH }
-  let batch : Array[base_codec::Json] = []
-  let rest : Array[base_codec::Json] = []
-  for i in 0..<self.waiting.length() {
-    if i < take { batch.push(self.waiting[i]) } else { rest.push(self.waiting[i]) }
+  self.head += take
+  let remaining = pending - take
+  // Even a queue that never empties releases each notice at once. Only copy a
+  // live slot when a consumed slot can pay for it, so a drain costs O(n).
+  if self.head >= remaining {
+    let rest : Array[base_codec::Json] = Array::with_capacity(remaining)
+    for i in self.head..<self.waiting.length() { rest.push(self.waiting[i]) }
+    self.waiting = rest
+    self.head = 0
   }
-  self.waiting.clear()
-  for r in rest { self.waiting.push(r) }
-  if self.waiting.length() > 0 {
-    self.gather_due_at = Some(now_ms + NOTIFY_GATHER_MS)
-  }
+  self.gather_due_at = if remaining > 0 { Some(now_ms + NOTIFY_GATHER_MS) } else { None }
   if cloud_notifier_is_removed(cloud) || field(cloud, "origin") == "" {
-    return empty
+    return []
   }
   let home = field(cloud, "workspace")
   let group_keys : Array[String] = []
@@ -571,6 +576,21 @@ fn cloud_notify_billed_fallback_for(
   let _ = owner.failover.cloud_notifier.notify_billed_fallback(cloud, ws, next_rt, rt_title, prof_label, now_ms, now_ms)
 }
 
+/// Leave both the deadline and the head in place if the cloud file cannot be read.
+fn CloudNotifier::take_due_from_disk(
+  self : CloudNotifier,
+  w : Option[World],
+  data : String,
+  db : sql_db::Db,
+  now_ms : Int64,
+) -> Option[Result[Array[(Option[String], Array[base_codec::Json])], String]] {
+  if self.next_delay_ms(now_ms) != 0L { return None }
+  match failover_disk_json(w, data + "/mesh/cloud.json") {
+    Ok(cloud) => Some(Ok(self.take_due_batches(db, cloud, now_ms)))
+    Err(e) => Some(Err(e))
+  }
+}
+
 /// Production tick called from `ProfileDoor::round` (`profiles_member.pion`): flushes due 1s batches
 /// asynchronously onto `WaitPool` (`ProfileWork::PushCloudBatches`) without blocking the sessions actor.
 fn cloud_notify_tick(
@@ -584,9 +604,10 @@ fn cloud_notify_tick(
   owner : TurnOwner,
   now_ms : Int64,
 ) -> Unit {
-  if owner.failover.cloud_notifier.waiting.length() == 0 { return }
-  let cloud = match failover_disk_json(Some(w), data + "/mesh/cloud.json") { Ok(j) => j; Err(_) => return }
-  let batches = owner.failover.cloud_notifier.take_due_batches(db, cloud, now_ms)
+  let batches = match owner.failover.cloud_notifier.take_due_from_disk(Some(w), data, db, now_ms) {
+    Some(Ok(items)) => items
+    _ => return
+  }
   if batches.length() == 0 { return }
   let wire : Array[(Option[String], String)] = []
   for item in batches {
@@ -595,8 +616,40 @@ fn cloud_notify_tick(
   let _ = pool.submit(Profile(ProfileJob::{ work: ProfileWork::PushCloudBatches(wire), data: data, stop: stop, box: box, share: share, ask: 0L }))
 }
 
+/// Splits notices so each notice has at most `NOTIFY_MAX_TO` (20) recipients and each batch has at most
+/// `NOTIFY_MAX_BATCH` (50) notices, matching `cloud/src/push.ts` and Node `station/src/cloud/plane.ts`.
+fn split_cloud_notify_batches(notices : Array[base_codec::Json]) -> Array[Array[base_codec::Json]] {
+  let expanded : Array[base_codec::Json] = []
+  for notice in notices {
+    match prop(notice, "to") {
+      Arr(tos) if tos.length() > NOTIFY_MAX_TO => {
+        let mut i = 0
+        while i < tos.length() {
+          let end = if i + NOTIFY_MAX_TO < tos.length() { i + NOTIFY_MAX_TO } else { tos.length() }
+          let chunk : Array[base_codec::Json] = []
+          for j in i..<end { chunk.push(tos[j]) }
+          expanded.push(with_key(notice, "to", base_codec::json_arr(chunk)))
+          i = end
+        }
+      }
+      _ => expanded.push(notice)
+    }
+  }
+  let batches : Array[Array[base_codec::Json]] = []
+  let mut i = 0
+  while i < expanded.length() {
+    let end = if i + NOTIFY_MAX_BATCH < expanded.length() { i + NOTIFY_MAX_BATCH } else { expanded.length() }
+    let batch : Array[base_codec::Json] = []
+    for j in i..<end { batch.push(expanded[j]) }
+    batches.push(batch)
+    i = end
+  }
+  batches
+}
+
 /// Core wire sender shared by production `post_cloud_notify_batch` and tests: resolves the active control-plane
-/// spec from `mesh/cloud.json`, builds `{ notices, workspace? }`, and invokes `send_signed(path, tag, body)`.
+/// spec from `mesh/cloud.json`, splits into <=20 recipients/notice and <=50 notices/request batches,
+/// builds `{ notices, workspace? }`, and invokes `send_signed(path, tag, body)`.
 fn post_cloud_notify_batch_with(
   data : String,
   ws_opt : Option[String],
@@ -604,16 +657,21 @@ fn post_cloud_notify_batch_with(
   read_cloud : (String) -> Result[base_codec::Json, String],
   send_signed : (String, String, base_codec::Json) -> Result[Unit, String],
 ) -> Result[Unit, String] {
+  let batches = split_cloud_notify_batches(notices)
+  if batches.length() == 0 { return Ok(()) }
   let spec = match read_cloud(data + "/mesh/cloud.json") {
     Ok(cloud) => cloud_notify_spec_for(cloud)
     Err(_) => station_cloud::stillfail_spec()
   }
-  let fields : Array[(String, base_codec::Json)] = [("notices", base_codec::json_arr(notices))]
-  match ws_opt {
-    Some(ws) => fields.push(("workspace", base_codec::json_str(ws)))
-    None => ()
+  for batch in batches {
+    let fields : Array[(String, base_codec::Json)] = [("notices", base_codec::json_arr(batch))]
+    match ws_opt {
+      Some(ws) => fields.push(("workspace", base_codec::json_str(ws)))
+      None => ()
+    }
+    send_signed(spec.notify_path, spec.notify_tag, base_codec::json_obj(fields))?
   }
-  send_signed(spec.notify_path, spec.notify_tag, base_codec::json_obj(fields))
+  Ok(())
 }
 
 /// Production wire sender: signs and POSTs a workspace batch to the active control plane's notify

@@ -2,7 +2,8 @@
 // (`core_runtime_stdio`, built as pion/client-core/test/live-contract-cloud-station.test.mjs builds it) dials the station
 // over real iroh through a real iroh-relay with a member credential signed as the cloud signs one; a loopback cloud of
 // the test's answers the account routes alone (`/v1/me`, the workspace, the credential). What a page reads is what the
-// core makes of the station's own bytes. Needs pionc (`PIONC`, `PION_RT_DIR`), the shell (`scripts/native.ts`
+// core makes of the station's own bytes. A case may put a made-up Monoid Hub on that cloud (`Hub`): it carries the station's
+// presence, never its streams, so what the core asks still comes over the mesh. Needs pionc (`PIONC`, `PION_RT_DIR`), the shell (`scripts/native.ts`
 // `shell-apple` / `shell`), `iroh-relay` (`STILLFAIL_IROH_RELAY_DIR`) and the mesh runner's `STILLFAIL_*` (fault-replica-retire-harness.ts).
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
@@ -41,7 +42,7 @@ export function buildCore(): string {
   const run = (cmd: string, args: string[]) => execFileSync(cmd, args, { cwd: REPO, stdio: "pipe" });
   const staticLib = path.join(out, "libpion_core_runtime.a");
   run(PIONC, ["build", "--no-main", "--emit-staticlib", staticLib, "pion/client-core/packages/core_runtime"]);
-  const host = [`-I${path.join(REPO, "client/hermes-host")}`, `-I${path.join(REPO, "pion/app/native")}`];
+  const host = [`-I${path.join(REPO, "pion/client-core/packages/core_abi/native")}`, `-I${path.join(REPO, "pion/app/native")}`];
   const strict = ["-Wall", "-Wextra", "-Werror"];
   const objs: string[] = [];
   const cc = (src: string, flags: string[]) => {
@@ -52,11 +53,18 @@ export function buildCore(): string {
   const hooks = path.join(out, "hooks.c");
   fs.writeFileSync(hooks, [
     "#include <stdint.h>",
+    "#include <stdlib.h>",
     "int32_t pion_core_e2e_device_mode(void) { return 0; }",
     "int32_t pion_core_e2e_handover_auto(void) { return 0; }",
     "int32_t pion_core_e2e_handover_by_tests(void) { return 0; }",
     "int32_t pion_core_e2e_trace_requests(void) { return 0; }",
     "int32_t pion_core_e2e_use_mesh(void) { return 1; }",
+    // (the Hub's timers a case shortens: STILLFAIL_E2E_HUB_{REQ,PING,GRACE}_MS, unset keeps the core's own)
+    "int32_t pion_core_e2e_hub_timeout_ms(int32_t which) {",
+    "  static const char *const names[] = {\"STILLFAIL_E2E_HUB_REQ_MS\", \"STILLFAIL_E2E_HUB_PING_MS\", \"STILLFAIL_E2E_HUB_GRACE_MS\"};",
+    "  const char *v = which >= 0 && which <= 2 ? getenv(names[which]) : 0;",
+    "  return v ? atoi(v) : 0;",
+    "}",
     "void pion_core_e2e_emit_trace_line(const char *line, int64_t len) { (void)line; (void)len; }",
     "",
   ].join("\n"));
@@ -89,8 +97,8 @@ export class Core {
   stderr = "";
   /// Why the core ended, once it did: every wait is told at once, never left to the test's deadline.
   ended: Error | null = null;
-  constructor(bin: string, dataDir: string, origin: string) {
-    this.proc = spawn(bin, [dataDir, origin], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, MBUI_KEYS_IN_FILES: "1" } });
+  constructor(bin: string, dataDir: string, origin: string, env: Record<string, string> = {}) {
+    this.proc = spawn(bin, [dataDir, origin], { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, MBUI_KEYS_IN_FILES: "1", ...env } });
     children.push(this.proc);
     // (decoded as a stream: a character split across two reads is kept whole)
     this.proc.stdout!.setEncoding("utf8");
@@ -138,6 +146,7 @@ export class Core {
           const at = op.path.slice(0, -1).reduce((o: any, k: any) => o?.[k], v);
           const last = op.path.at(-1);
           if ("set" in op) { if (op.path.length === 0) v = structuredClone(op.set); else at[last] = structuredClone(op.set); }
+          else if ("append" in op && typeof op.append === "string") { if (op.path.length === 0) v += op.append; else at[last] += op.append; }
           else if ("append" in op) (op.path.length === 0 ? v : at[last]).push(...structuredClone(op.append));
           else if (op.remove) { if (Array.isArray(at)) at.splice(last, 1); else delete at[last]; }
         }
@@ -166,13 +175,20 @@ class Cloud {
   ips: string[];
   relay: string;
   sign: (ws: string, device: string) => string;
-  constructor(station: string, ips: string[], relay: string, sign: (ws: string, device: string) => string) {
+  hub: Hub | null;
+  constructor(station: string, ips: string[], relay: string, sign: (ws: string, device: string) => string, hub: Hub | null = null) {
     this.station = station;
     this.ips = ips;
     this.relay = relay;
     this.sign = sign;
+    this.hub = hub;
     this.server.on("upgrade", (req, socket) => {
       const accept = createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+      if (this.hub && req.url === HUB_PATH) {
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        this.hub.take(socket as import("node:net").Socket);
+        return;
+      }
       socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\nSec-WebSocket-Protocol: stillfail-events\r\n\r\n`);
       socket.on("error", () => {});
       socket.on("data", () => {});
@@ -193,11 +209,17 @@ class Cloud {
     req.on("end", () => {
       const p = new URL(req.url!, this.origin).pathname;
       const now = Math.floor(Date.now() / 1000);
+      const hub = this.hub ? { hub_url: this.hubUrl() } : {};
       if (p === "/v1/me") {
-        return this.#json(res, 200, { user: { sub: "user-lin", email: "lin@example.com", name: "Lin" }, workspaces: [{ id: WS, name: "Probe", role: "owner", created_at: 1700000000, stations: 1, members: 1 }], relay_urls: [this.relay], invitations: [] });
+        return this.#json(res, 200, { user: { sub: "user-lin", email: "lin@example.com", name: "Lin" }, workspaces: [{ id: WS, name: "Probe", role: "owner", created_at: 1700000000, stations: 1, members: 1, ...hub }], relay_urls: [this.relay], invitations: [] });
       }
       if (p === `/v1/workspaces/${WS}`) {
-        return this.#json(res, 200, { id: WS, name: "Probe", rev: 1, role: "owner", members: [{ sub: "user-lin", email: "lin@example.com", role: "owner" }], stations: [{ id: this.station, name: "probe-station", online: true, ips: this.ips, endpoint_id: this.station, relay: this.relay }] });
+        return this.#json(res, 200, { id: WS, name: "Probe", rev: 1, role: "owner", ...hub, members: [{ sub: "user-lin", email: "lin@example.com", role: "owner" }], stations: [{ id: this.station, name: "probe-station", online: true, ips: this.ips, endpoint_id: this.station, relay: this.relay }] });
+      }
+      if (this.hub && req.method === "POST" && p === "/v1/hub/token") {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        this.hub.grants += 1;
+        return this.#json(res, 200, { hub_url: this.hubUrl(), client_id: `cli-${String(body.pk_sha256 ?? "").slice(0, 16)}`, token: `hub.jwt.${this.hub.grants}`, expires_at: now + 3600, workspaces: [WS], read_only: false });
       }
       if (req.method === "POST" && p === `/v1/workspaces/${WS}/credential`) {
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
@@ -208,9 +230,133 @@ class Cloud {
       return this.#json(res, 404, { error: "not_found" });
     });
   }
+  hubUrl() {
+    return `${this.origin.replace(/^http/, "ws")}${HUB_PATH}`;
+  }
   close() {
+    this.hub?.close();
     this.server.closeAllConnections();
     return new Promise((r) => this.server.close(r));
+  }
+}
+
+const HUB_PATH = "/v1/hub/ws";
+
+function hubFrame(socket: import("node:net").Socket, opcode: number, payload: Buffer) {
+  const head = payload.length < 126 ? Buffer.from([0x80 | opcode, payload.length]) : Buffer.from([0x80 | opcode, 126, payload.length >> 8, payload.length & 0xff]);
+  socket.write(Buffer.concat([head, payload]));
+}
+
+/// The path an OPEN asks (`[version, kind, flags, sid, ws, station, meta]`, its meta's `path`).
+function openPath(payload: Buffer): string {
+  let at = 8;
+  at += 2 + payload.readUInt16BE(at);
+  at += 2 + payload.readUInt16BE(at);
+  const len = payload.readUInt32BE(at);
+  return String(JSON.parse(payload.subarray(at + 4, at + 4 + len).toString("utf8")).path ?? "");
+}
+
+/// One socket of the made-up Monoid Hub, as the core sees it.
+export type HubConn = { no: number; socket: import("node:net").Socket; swallowing: boolean; halfDead: boolean; deadAt: number; closed: boolean; closedAt: number; pings: number; deadPings: number; opens: number; swallowed: number; drips: number; deadDrips: number };
+
+/// A made-up Monoid Hub (`streams-v1`) on the loopback cloud, carrying the station's presence but none of its streams:
+/// every OPEN it hears is reset `unsupported` (RST 6), which the core carries on the P2P link at once
+/// (`hub_can_fallback`), so what a page reads is the station's own over the mesh. `halfDead(conn, path)` turns a socket's
+/// upstream silent (nothing the core sends arrives: no pong, no reset) while its downstream keeps dripping the station's
+/// life every 100 ms and after each probe it does not answer, as a socket whose sending half died does. It dies in two
+/// steps: at once it swallows every OPEN (no reset) but still answers probes, so the core keeps the socket and sends the
+/// read asked next up it however slowly it runs; as the OPEN of a path containing `path` arrives (`deadAt`), its probes
+/// go unanswered too.
+export class Hub {
+  conns: HubConn[] = [];
+  grants = 0;
+  #drips: NodeJS.Timeout[] = [];
+  #deadOn = "";
+  #waiters: (() => void)[] = [];
+  /// The station it says is online (set as the station is made).
+  station = "";
+  /// Wakes whatever waits in `until`, for a change of the test's own its predicate reads.
+  changed() {
+    for (const w of this.#waiters.splice(0)) w();
+  }
+  /// Until `pred` holds of the Hub's sockets, or `ms` passed: then it fails saying what they are.
+  until(pred: () => boolean, what: string, ms = 10_000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${what}: ${JSON.stringify(this.conns.map(({ socket, ...c }) => c))}`)), ms);
+      const check = () => { if (pred()) { clearTimeout(timer); resolve(); } else this.#waiters.push(check); };
+      check();
+    });
+  }
+  take(socket: import("node:net").Socket) {
+    const conn: HubConn = { no: this.conns.length + 1, socket, swallowing: false, halfDead: false, deadAt: 0, closed: false, closedAt: 0, pings: 0, deadPings: 0, opens: 0, swallowed: 0, drips: 0, deadDrips: 0 };
+    this.conns.push(conn);
+    socket.on("error", () => {});
+    socket.on("close", () => { conn.closed = true; conn.closedAt = Date.now(); this.changed(); });
+    const text = (v: unknown) => hubFrame(socket, 1, Buffer.from(JSON.stringify(v)));
+    text({ type: "challenge", nonce: `nonce-${conn.no}` });
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+        else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+        const masked = (buf[1] & 0x80) !== 0;
+        const need = off + (masked ? 4 : 0) + len;
+        if (buf.length < need) return;
+        const payload = Buffer.from(buf.subarray(off + (masked ? 4 : 0), need));
+        if (masked) for (let i = 0; i < payload.length; i++) payload[i] ^= buf[off + (i & 3)];
+        const opcode = buf[0] & 0x0f;
+        buf = buf.subarray(need);
+        this.#heard(conn, opcode, payload, text);
+      }
+    });
+  }
+  #heard(conn: HubConn, opcode: number, payload: Buffer, text: (v: unknown) => void) {
+    if (opcode === 1) {
+      const frame = JSON.parse(payload.toString("utf8"));
+      if (frame.type === "ping") conn.pings += 1;
+      // (a probe that goes unanswered is followed at once by a drip, so a drip always comes after it)
+      if (conn.halfDead) { if (frame.type === "ping") { conn.deadPings += 1; this.#drip(conn); } }
+      else if (frame.type === "hello") text({ type: "welcome", caps: ["streams-v1", "connectors"] });
+      else if (frame.type === "ping") text({ type: "pong", id: frame.id });
+      else if (frame.type === "client.stations") text({ type: "client.stations.ok", id: frame.id, workspace: frame.workspace, stations: [{ station: this.station, status: "online", mode: "resident", epoch: conn.no, at: Date.now() }] });
+      else if (frame.type === "connect.list") text({ type: "connect.list.ok", id: frame.id, workspace: frame.workspace, connects: [] });
+    } else if (opcode === 2 && payload[1] === 1) {
+      conn.opens += 1;
+      if (conn.swallowing) {
+        conn.swallowed += 1;
+        if (!conn.halfDead && this.#deadOn !== "" && openPath(payload).includes(this.#deadOn)) {
+          conn.halfDead = true;
+          conn.deadAt = Date.now();
+        }
+      } else {
+        // (RST unsupported: `[version, kind, flags, sid, code]`)
+        const rst = Buffer.alloc(10);
+        rst[0] = 1; rst[1] = 6; rst.writeUInt16BE(payload.readUInt16BE(2) & 4, 2); rst.writeUInt32BE(payload.readUInt32BE(4), 4); rst.writeUInt16BE(6, 8);
+        hubFrame(conn.socket, 2, rst);
+      }
+    }
+    this.changed();
+  }
+  /// The socket's upstream dies from now, its probes too once the OPEN of a path containing `path` came up it: its
+  /// downstream drips the station's life every 100 ms from now, and at once after each probe it does not answer.
+  halfDead(conn: HubConn, path: string) {
+    conn.swallowing = true;
+    this.#deadOn = path;
+    this.#drips.push(setInterval(() => {
+      if (!conn.closed) this.#drip(conn);
+    }, 100));
+  }
+  #drip(conn: HubConn) {
+    conn.drips += 1;
+    if (conn.halfDead) conn.deadDrips += 1;
+    hubFrame(conn.socket, 1, Buffer.from(JSON.stringify({ type: "client.life", workspace: WS, station: this.station, status: "online", mode: "resident", at: Date.now() })));
+  }
+  close() {
+    for (const d of this.#drips) clearInterval(d);
+    for (const c of this.conns) c.socket.destroy();
   }
 }
 
@@ -230,7 +376,8 @@ export type World = { station: Launched; data: string; id: string; door: Connect
 
 /// A station of workspace WS with one Claude account and the core of an owner signed in, linked to it over the mesh.
 /// `claude`: what the station's Claude Code is instead of the fake that answers (fault-replica-retire-harness.ts `binOf`).
-export async function coreAndStation(coreBin: string, claude?: string): Promise<World> {
+/// `hub`: a made-up Monoid Hub the cloud names for the workspace, and the core's env (its Hub timers shortened).
+export async function coreAndStation(coreBin: string, claude?: string, hub?: { hub: Hub; env: Record<string, string> }): Promise<World> {
   const relay = await relayUp();
   const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
   const s = stationDir({ language: "en", profiles: [{ id: "p", name: "p", runtime: "claude", home: "homes/p", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] }] });
@@ -249,11 +396,12 @@ export async function coreAndStation(coreBin: string, claude?: string): Promise<
   const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
   const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
   const door = (await openAdminConn(ep, s.id, `127.0.0.1:${port}`, signMemberJwt(WS, ep.id()))).conn;
-  const cloud = await new Cloud(s.id, [`127.0.0.1:${port}`], relay, signMemberJwt).listen();
+  if (hub) hub.hub.station = s.id;
+  const cloud = await new Cloud(s.id, [`127.0.0.1:${port}`], relay, signMemberJwt, hub?.hub ?? null).listen();
   closers.push(() => { void cloud.close(); void ep.close(); });
   const dataDir = fresh("core-data");
   fs.writeFileSync(path.join(dataDir, "accounts"), JSON.stringify([{ sub: "user-lin", email: "lin@example.com", name: "Lin", picture: "", access: cloud.access, refresh: cloud.refresh, access_expires: 1900000000, session: WS }]));
-  const core = new Core(coreBin, dataDir, cloud.origin);
+  const core = new Core(coreBin, dataDir, cloud.origin, hub?.env ?? {});
   await core.waitFor((m) => m.id === 0 && m.auth);
   const device = await core.call(9001, "client.device", { app: "desktop", build: BUILD });
   assert.ok(!device.error, JSON.stringify(device));

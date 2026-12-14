@@ -1,0 +1,408 @@
+// A page subscribes to the keys it actually read, including unsuccessful lookups. The
+// station only publishes sources. A page keeps its own router diff and its own cards.
+// As in client/core-ts/src/db/chat-reads.ts a row publishes both sides of a move.
+
+import "base_codec"
+import "protocol"
+
+struct PageReader {
+  id : Int64
+  epoch : Int64
+  name : String
+  keys : Map[String, Bool]
+  overview : Map[String, Map[String, base_codec::Json]]
+  immediate : Bool
+}
+
+struct PageDependencies {
+  mut reading : Option[PageReader]
+  mut evaluating : Int
+  mut committing_rows : Bool
+  subscribers : Map[Int64, PageReader]
+  by_source : Map[String, Map[Int64, Bool]]
+  // Present when due, true if the reader must re-anchor with a whole value.
+  dirty : Map[Int64, Bool]
+}
+
+fn PageDependencies::new() -> PageDependencies {
+  PageDependencies::{ reading: None, evaluating: 0, committing_rows: false, subscribers: Map::new(), by_source: Map::new(), dirty: Map::new() }
+}
+
+fn PageDependencies::forget(self : PageDependencies, id : Int64) -> Unit {
+  match self.subscribers.get(id) {
+    Some(prev) => {
+      for source in prev.keys.keys() {
+        match self.by_source.get(source) {
+          Some(ids) => {
+            ids.remove(id)
+            if ids.length() == 0 { self.by_source.remove(source) }
+          }
+          None => ()
+        }
+      }
+      self.subscribers.remove(id)
+    }
+    None => ()
+  }
+}
+
+fn PageDependencies::read(self : PageDependencies, source : String) -> Unit {
+  match self.reading {
+    Some(page) if !page.keys.contains(source) => {
+      // Bind at the read. A synchronous write inside the projection must
+      // dirty even a new reader, and be left for the next turn.
+      if source == "minute" && page.id < 0L { return }
+      page.keys.set(source, true)
+      let ids = match self.by_source.get(source) {
+        Some(m) => m
+        None => {
+          let m : Map[Int64, Bool] = Map::new()
+          self.by_source.set(source, m)
+          m
+        }
+      }
+      ids.set(page.id, true)
+    }
+    _ => ()
+  }
+}
+
+fn PageDependencies::changed(self : PageDependencies, source : String, whole : Bool = false) -> Unit {
+  match self.by_source.get(source) {
+    Some(ids) => {
+      for id in ids.keys() {
+        if whole || !self.dirty.contains(id) { self.dirty.set(id, whole) }
+      }
+    }
+    None => ()
+  }
+}
+
+fn page_session(st : String, key : String) -> String {
+  "session:" + st + "\u{1}" + key
+}
+
+fn ClientCore::page_station(self : ClientCore, st : String) -> String {
+  self.membership.canonicalize(if st == "" { self.station } else { st }, fallback_ws=self.workspace)
+}
+
+fn ClientCore::page_read_target(self : ClientCore, st : String, th : Option[Int], session : Option[String]) -> Unit {
+  let deps = self.chat_page_reads.deps
+  if deps.reading.is_none() { return }
+  let canon = self.page_station(st)
+  if canon == "" { return }
+  deps.read("station:" + canon)
+  deps.read("auth:" + self.membership.station_workspace(canon, fallback_ws=self.workspace))
+  match th {
+    Some(n) => deps.read(chat_thread_key(canon, n))
+    None => ()
+  }
+  match session {
+    Some(s) if s != "" => deps.read(page_session(canon, s))
+    _ => ()
+  }
+}
+
+// Check the actual selector first. An ambiguous bare name must never
+// become an empty selector (which means the current station).
+fn ClientCore::page_station_open(self : ClientCore, raw : String, th : Option[Int]) -> Bool {
+  let st = if raw == "" { self.station } else { raw }
+  if self.can_read_station(st) { return true }
+  let deps = self.chat_page_reads.deps
+  if deps.reading.is_some() {
+    let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+    if ws != "" {
+      deps.read("workspace:" + ws)
+      deps.read(page_chat_key(self.page_station(st), th))
+    }
+  }
+  false
+}
+
+fn page_chat_key(st : String, th : Option[Int]) -> String {
+  match th {
+    Some(n) => "chat:" + st + "/" + n.to_string()
+    None => "chats:" + st
+  }
+}
+
+// Normalize only the subscription index. The authorization result and
+// the resource key used for any request still belong to the real gate.
+fn ClientCore::page_confirm_source(self : ClientCore, ws : String, key : String) -> String {
+  let parts = key.split("/")
+  if key.starts_with("chat:") && parts.length() == 2 {
+    let st = self.membership.canonicalize(parts[0].slice(5, parts[0].length()), fallback_ws=ws)
+    return "chat:" + st + "/" + parts[1]
+  }
+  if key.starts_with("chats:") && parts.length() == 1 {
+    return "chats:" + self.membership.canonicalize(key.slice(6, key.length()), fallback_ws=ws)
+  }
+  key
+}
+
+fn ClientCore::page_chat_confirmed(self : ClientCore, st : String, th : Option[Int]) -> Bool {
+  let key = page_chat_key(st, th)
+  let deps = self.chat_page_reads.deps
+  if deps.reading.is_some() { deps.read(page_chat_key(self.page_station(st), th)) }
+  if !self.can_read_station_key(st, key) {
+    self.ensure_confirmed_station_refresh(st, key, thread=th)
+    return false
+  }
+  match (deps.reading, th) {
+    (Some(reader), Some(n)) if reader.name == "imageNear" => deps.read("outbox:" + chat_thread_key(self.page_station(st), n))
+    _ => ()
+  }
+  true
+}
+
+/// Only router evaluations create readers. In particular a call with an active
+/// subscription's id and a nested chat read cannot replace that subscription.
+fn ClientCore::evaluate_page_subscription(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let state = self.chat_page_reads
+  let deps = state.deps
+  let outer = deps.reading
+  let thread = match topic.param("thread") {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int())
+    _ => None
+  }
+  let session = if topic.param("session").is_some() { topic_text(topic, "session") } else { topic_text(topic, "key") }
+  let page = PageReader::{ id, epoch: self.account_epoch, name: topic.name, keys: Map::new(), overview: Map::new(), immediate: thread.is_none() }
+  deps.dirty.remove(id)
+  deps.forget(id)
+  deps.subscribers.set(id, page)
+  deps.evaluating += 1
+  deps.reading = Some(page)
+  self.page_read_target(topic_text(topic, "station"), thread, Some(session))
+  if thread.is_none() && session == "" { deps.read("unknown") }
+  if state.work.is_some() {
+    state.count_work(topic.name, 1)
+    state.count_work("sub/" + id.to_string(), 1)
+  }
+  let value = self.evaluate_view_topic_value(id, topic)
+  deps.evaluating -= 1
+  deps.reading = outer
+  value
+}
+
+fn ClientCore::page_rows_changed(self : ClientCore, sc : ChatsChangedScope) -> Unit {
+  let deps = self.chat_page_reads.deps
+  if deps.subscribers.length() == 0 { return }
+  let st = sc.canon_st
+  if sc.all_dirty || sc.has_unfound_ids {
+    self.chat_page_reads.count_work("fallback", 1)
+    deps.changed("station:" + st)
+  } else {
+    for n in sc.batch_threads.keys() { deps.changed(chat_thread_key(st, n)) }
+    for s in sc.batch_sessions.keys() { deps.changed(page_session(st, s)) }
+  }
+  deps.changed("unknown")
+}
+
+// Called for an accepted move only, including an incoming move committed
+// in a batch. A thread which used to miss may have no session key yet.
+fn ClientCore::page_move_changed(self : ClientCore, station : String, session : String, prior : Option[Int], current : Option[Int]) -> Unit {
+  let deps = self.chat_page_reads.deps
+  if deps.subscribers.length() == 0 { return }
+  let st = self.page_station(station)
+  deps.changed(page_session(st, session))
+  for thread in [prior, current] {
+    match thread {
+      Some(n) => deps.changed(chat_thread_key(st, n))
+      None => ()
+    }
+  }
+  if prior.is_none() && current.is_none() {
+    self.chat_page_reads.count_work("fallback", 1)
+    deps.changed("station:" + st)
+  }
+  deps.changed("unknown")
+}
+
+fn ClientCore::page_thread_changed(self : ClientCore, st : String, th : Int, whole : Bool = false) -> Unit {
+  let deps = self.chat_page_reads.deps
+  if deps.subscribers.length() == 0 { return }
+  deps.changed(chat_thread_key(self.page_station(st), th), whole=whole)
+  deps.changed("unknown")
+}
+
+// The station's part also contains counts.running, and chat contains disk.
+// Keep only fields used by the projection, with the reader that saw them.
+fn ClientCore::page_overview_read(self : ClientCore, station : String, value : base_codec::Json, fields : Array[String]) -> Unit {
+  let deps = self.chat_page_reads.deps
+  match deps.reading {
+    Some(page) => {
+      let st = self.page_station(station)
+      deps.read("overview:" + st)
+      deps.read("chats:" + st)
+      let values = match page.overview.get(st) {
+        Some(m) => m
+        None => {
+          let m : Map[String, base_codec::Json] = Map::new()
+          page.overview.set(st, m)
+          m
+        }
+      }
+      for field in fields {
+        values.set(field, base_codec::json_get(value, field).unwrap_or(base_codec::Json::Null))
+      }
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::page_overview_changed(self : ClientCore, station : String) -> Unit {
+  let deps = self.chat_page_reads.deps
+  if deps.subscribers.length() == 0 { return }
+  let st = self.page_station(station)
+  let ids = match deps.by_source.get("overview:" + st) { Some(m) => m; None => return }
+  // The small chat part contains all four fields, even when the rest of
+  // the overview is cold. Read it once for this station.
+  let current = self.chat_overview(st)
+  for id in ids.keys() {
+    match deps.subscribers.get(id) {
+      Some(page) => {
+        let values = match page.overview.get(st) { Some(m) => m; None => continue }
+        for field in values.keys() {
+          let now = base_codec::json_get(current, field).unwrap_or(base_codec::Json::Null)
+          if !protocol::json_equal(now, values.get(field).unwrap_or(base_codec::Json::Null)) {
+            if !deps.dirty.contains(id) { deps.dirty.set(id, false) }
+            break
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}
+
+// An overlay's target is only meaningful within its own source. Upload
+// progress and failed sends name a queue or a client key, not a session.
+// Their writers know the thread and publish that separately.
+fn ClientCore::page_overlay(self : ClientCore, st : String, target : String, kind : String) -> Unit {
+  let deps = self.chat_page_reads.deps
+  if deps.subscribers.length() == 0 { return }
+  let pending = kind == "pending_queue" || kind == "pending_chat" || kind == "session.new"
+  let chat = kind == "chat_window" || is_chat_row_changing_op(kind)
+  if !pending && !chat && kind != "history_threads" { return }
+  let canon = self.page_station(st)
+  if canon == "" { return }
+  if kind == "history_threads" {
+    deps.changed("station:" + canon)
+    return
+  }
+  if target != "" {
+    if chat && (kind == "chat_window" || target.starts_with("thread:")) {
+      let raw = if target.starts_with("thread:") { target.slice(7, target.length()) } else { target }
+      match base_codec::parse_int64_str(raw) {
+        Some(n) if n > 0L && n.to_int().to_int64() == n => { self.page_thread_changed(canon, n.to_int()); return }
+        _ => ()
+      }
+    } else {
+      deps.changed(page_session(canon, target))
+      if pending && !target.starts_with("new:") { deps.changed(page_session(canon, "new:" + target)) }
+      return
+    }
+  }
+  self.chat_page_reads.count_work("fallback", 1)
+  deps.changed("station:" + canon)
+}
+
+fn ClientCore::page_outbox_changed(self : ClientCore, st : String, th : Int) -> Unit {
+  let deps = self.chat_page_reads.deps
+  if deps.subscribers.length() > 0 { deps.changed("outbox:" + chat_thread_key(self.page_station(st), th)) }
+}
+
+/// A write from the last evaluation in a frame missed that frame's
+/// snapshot. Let the existing host wake pick it up in the next turn.
+pub fn ClientCore::has_dirty_pages(self : ClientCore) -> Bool {
+  let deps = self.chat_page_reads.deps
+  if deps.dirty.length() == 0 { return false }
+  for id in deps.dirty.keys() {
+    match deps.subscribers.get(id) {
+      Some(reader) if reader.epoch == self.account_epoch => return true
+      _ => deps.dirty.remove(id)
+    }
+  }
+  false
+}
+
+/// The frame queues only a name. At execution it takes the live ids, so an
+/// unsubscribe or a first answer in between cannot send the old reader's work.
+pub fn ClientCore::dirty_page_names(self : ClientCore) -> Array[String] {
+  let deps = self.chat_page_reads.deps
+  let out : Array[String] = []
+  if deps.dirty.length() == 0 { return out }
+  for name in chat_page_topic_names() {
+    for id in deps.dirty.keys() {
+      match deps.subscribers.get(id) {
+        Some(reader) if reader.epoch == self.account_epoch && reader.name == name => { out.push(name); break }
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+pub fn ClientCore::refresh_dirty_pages(
+  self : ClientCore,
+  name : String,
+  immediate_only : Bool = false,
+  source : Option[String] = None,
+) -> Array[(protocol::Topic, protocol::CoreEvent)] {
+  let deps = self.chat_page_reads.deps
+  let out : Array[(protocol::Topic, protocol::CoreEvent)] = []
+  if deps.evaluating > 0 { return out }
+  let candidates = match source {
+    Some(key) => match deps.by_source.get(key) { Some(ids) => ids.keys(); None => return out }
+    None => deps.dirty.keys()
+  }
+  let matching : Array[Int64] = []
+  for id in candidates {
+    if !deps.dirty.contains(id) { continue }
+    match deps.subscribers.get(id) {
+      Some(reader) if reader.epoch == self.account_epoch && (name == "" || reader.name == name) && (!immediate_only || reader.immediate) => matching.push(id)
+      _ => ()
+    }
+  }
+  let ordered = if matching.length() < 2 { matching } else {
+    let start = self.spent_from()
+    let ids = self.router.in_sub_order(matching)
+    self.spent_to("page.order", start)
+    self.chat_page_reads.count_work("ordered", matching.length())
+    ids
+  }
+  for id in ordered {
+    // A callback from an earlier id may have re-anchored or dropped this one.
+    let whole = match deps.dirty.get(id) { Some(v) => v; None => continue }
+    match deps.subscribers.get(id) {
+      Some(reader) if reader.epoch == self.account_epoch && (name == "" || reader.name == name) && (!immediate_only || reader.immediate) => {
+        deps.dirty.remove(id)
+        match self.router.active_sub_topic(id) {
+          Some(t) if t.name == reader.name && whole => {
+            if self.router.stage_refresh(id) {
+              self.router.invalidate_sub_cache_by_id(id)
+              match self.router.refresh_sub_force(id) {
+                Some(pair) => out.push(pair)
+                None => ()
+              }
+            }
+          }
+          Some(t) if t.name == reader.name => match self.router.refresh_sub(id) {
+            Some(ev) => out.push((t, ev))
+            None => ()
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn ClientCore::push_dirty_pages(self : ClientCore, immediate_only : Bool, source : Option[String] = None) -> Unit {
+  for pair in self.refresh_dirty_pages("", immediate_only=immediate_only, source=source) {
+    let (json, bytes) = self.encode_sub_event(pair.0, pair.1)
+    self.emit_wire_out(json, bytes=bytes)
+  }
+}

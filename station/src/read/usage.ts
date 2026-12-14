@@ -1,11 +1,11 @@
 // What the agents spent (usage.rs `price`, `cost`): a model's key and prices, and a session's spending now, as its live
 // view and the context it is told show it. The usage page's reads (GET /usage, admin/views.rs `usage`) are the reader's
 // reader's; the TypeScript that answered them is the tests' (test/reference/usage.ts).
-import { AGY_CACHE_MS } from "../../../client/core-ts/src/cache-policy.ts";
+import { AGY_CACHE_MS } from "../../../shared/cache-policy.ts";
 import { type UsageGroup } from "./store.ts";
 import { facts } from "../accounts/catalog.ts";
 import type { ContextCall } from "../store/usage.ts";
-import { key as modelKey, splitAgyTier } from "../../../client/core-ts/src/shapes/model-key.ts";
+import { key as modelKey, splitAgyTier } from "../../../shared/shapes/model-key.ts";
 
 // ── prices (usage.rs) ──
 

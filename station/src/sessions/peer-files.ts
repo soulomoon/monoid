@@ -19,6 +19,7 @@ import type { Hub } from "./hub.ts";
 import { shownFactsSoon } from "./image-size.ts";
 import { assertDeliveryTargetAllowed, type DeliverySender, type DeliveryTarget, fromBefore, named, resolveHandoverDelivery, sessionWorkspace, shareThreadOf, validateWirePeerRequest } from "./others.ts";
 import { copyAttachment } from "./attachment-copy.ts";
+import { resolveSessionUploadsDir, sessionUploadSearchDirs } from "./uploads-dir.ts";
 
 type Json = any;
 type Call = (station: string, request: any) => Promise<Json>;
@@ -111,7 +112,8 @@ export async function fileForPeer(hub: Hub, request: Json, ws: string | null = n
   const sessions = shared !== undefined ? hub.store.threadSessions(shared.id).map((m) => m.session) : what.type === "session" ? [what.key] : hub.store.threadSessions(what.thread.id).map((m) => m.session);
   const path = clean(given);
   const base = basename(path);
-  const row = sessions.map((k) => hub.store.getSession(k)).find((s) => s !== null && samePath(clean(join(s.workspace, "uploads")), dirname(path)));
+  const dataDir = hub.config().dataDir;
+  const row = sessions.map((k) => hub.store.getSession(k)).find((s) => s !== null && sessionUploadSearchDirs(dataDir, s.key, s.workspace).some((d) => samePath(d, dirname(path))));
   if (!row || base === "" || base === "." || base === "..") throw new Error(`${given} is not a file of that chat`);
   if (shared !== undefined && !hub.store.threadHasAttachment(shared.id, given) && !hub.store.threadHasAttachment(shared.id, path)) throw new Error(`${given} is not a file of that chat`);
   const whole = request?.whole === true;
@@ -142,7 +144,7 @@ export type Listed = { path: string; name: string; size: number };
 export async function fetchAttachments(hub: Hub, key: string, call: Call, station: string, chat: string, files: Listed[], wanted: string[]): Promise<{ here: Map<string, string>; left: string[] }> {
   const row = hub.store.getSession(key);
   if (!row) throw new Error("unknown session");
-  const dir = join(row.workspace, "uploads", station.slice(0, 12));
+  const dir = join(await resolveSessionUploadsDir(hub.config().dataDir, key, row.workspace), station.slice(0, 12));
   const here = new Map<string, string>();
   const left: string[] = [];
   let budget = FETCHED_IN_ALL;
@@ -439,7 +441,7 @@ export async function claim(
     if (id === "" || (await statOf(path)) === null) throw new Error(`file ${name} did not all arrive: send it again`);
     found.push({ path, name });
   }
-  const dir = join(row.workspace, "uploads");
+  const dir = await resolveSessionUploadsDir(hub.config().dataDir, to, row.workspace);
   await mkdir(dir, { recursive: true });
   const out: Attachment[] = [];
   for (const { path, name } of found) {

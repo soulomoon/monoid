@@ -1,0 +1,404 @@
+// A thread's `-stop`, `-compact` and `-clear` (thread_command.pion): read as args.ts `threadCommand` reads them, given
+// to no agent, done once, and what came before and after them delivered as it came (hub.ts `deliver`).
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn tc_must(cond : Bool, msg : String) -> Unit { if !cond { panic(msg) } }
+
+fn tc_name(c : Option[ThreadCommand]) -> String {
+  match c { Some(cmd) => thread_command_name(cmd); None => "none" }
+}
+
+test "a thread command is read as args.ts threadCommand reads it" {
+  // (parity-format-views.test.mjs' cases)
+  let cases : Array[(String, String)] = [
+    ("-stop", "stop"), (" -STOP ", "stop"), ("<@U1> -compact", "compact"), ("<@U1><@U2>   -clear", "clear"),
+    ("<@> -stop", "none"), ("<@U-1> -stop", "none"), ("-stopnow", "none"), ("please -stop", "none"),
+    ("<@U1 -stop", "none"), ("-Clear\n", "clear"),
+    ("<@U1>", "none"), ("  <@abc9> -StOp", "stop"), ("<@U1>-stop", "stop"), ("-compact please", "none"),
+    ("<@U_1> -stop", "none"), ("<@U1><@U2 -stop", "none"), ("-CLEAR", "clear"), ("", "none"),
+  ]
+  for c in cases {
+    let (text, want) = c
+    tc_must(tc_name(thread_command(text)) == want, "\"" + text + "\": " + tc_name(thread_command(text)) + ", not " + want)
+  }
+}
+
+test "a compact refused says over HTTP the words it always did, and in its chat the station's" {
+  tc_must(Busy.text() == "session is busy" && Held.text() == "session is busy", "busy, held")
+  tc_must(NoConversation.text() == "no conversation to compact", "no conversation")
+  tc_must(CannotCompact("Cursor").text() == "Cursor cannot compact its context", "cannot compact")
+  tc_must(Empty("No context yet").text() == "No context yet" && Other("x").text() == "x", "as said")
+  tc_must(Busy.notice() == Some(("station.context.busy", [])) && Held.notice() == Some(("station.context.held", [])), "busy, held notices")
+  tc_must(Empty("No context yet").notice() == Some(("station.context.empty", [])), "empty notice")
+  tc_must(CannotCompact("Cursor").notice() == Some(("station.context.cannotCompact", [("name", "Cursor")])), "cannot compact notice")
+  tc_must(Other("x").notice() is None, "none said for others")
+}
+
+// A chat session `key` of the store at `tmp` in thread `tid`, the messages `texts` waiting for it in order.
+fn tc_chat(texts : Array[String]) -> (String, sql_db::Db, String, Int64) {
+  let tmp = station_sys::tmpdir() + "/sf-tc-" + station_sys::random_hex(6).unwrap_or("0")
+  tc_must(station_sys::mkdir_p(tmp + "/sessions/w/s1/workspace"), "mkdir")
+  let store = match station_store::Store::open(tmp + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let key = "chat:tc1"
+  tc_must(db.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'chat','chat','claude','cc',?2,'tok',1000,1000,'ws1')", [base_codec::json_str(key), base_codec::json_str(tmp + "/sessions/w/s1/workspace")]).is_ok(), "session")
+  let tid = match db.first("INSERT INTO threads(surface,channel,thread_ts,created_by,created_at) VALUES('chat','CHAT','1.1','lin@example.com',1000) RETURNING id", []) {
+    Ok(Some(r)) => station_store::json_i64(sql_db::row_val(r, "id")).unwrap_or(0L)
+    _ => panic("thread")
+  }
+  tc_must(station_store::join_thread(db, tid, key, "chat", 1000L).is_ok(), "join")
+  for i in 0..<texts.length() { tc_say(db, key, tid, i + 1, texts[i]) }
+  (tmp, db, key, tid)
+}
+
+// Message `n` of thread `tid`, `text`, waiting for session `key`.
+fn tc_say(db : sql_db::Db, key : String, tid : Int64, n : Int, text : String) -> Unit {
+  tc_must(db.run("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(?1,?2,?3,'message','person','lin@example.com',?4,?5)", [sql_db::int64_to_json(tid), base_codec::json_int(n), base_codec::json_str("1." + n.to_string()), base_codec::json_str(text), base_codec::json_int(1000 + n)]).is_ok(), "entry")
+  tc_must(db.run("INSERT INTO deliveries(session,thread,n) VALUES(?1,?2,?3)", [base_codec::json_str(key), sql_db::int64_to_json(tid), base_codec::json_int(n)]).is_ok(), "delivery")
+}
+
+// One `deliver_pending_with` pass: the prompts of the turns it starts, and the commands it asks of the actor with their
+// (thread, n), in the order asked.
+fn tc_ask(db : sql_db::Db, owner : TurnOwner, key : String, at : Int64) -> (Array[String], Array[(String, Int64, Int64)]) {
+  let prompts : Array[String] = []
+  let asked : Array[(String, Int64, Int64)] = []
+  let _ = deliver_pending_with(
+    db,
+    owner,
+    Some([key]),
+    fn(_p, _s, _b) -> Unit { () },
+    fn(_k) -> Bool { true },
+    fn(_r) -> Option[String] { None },
+    fn(_r, _k, _rt, _p, _pin) -> Bool { true },
+    fn(_tids) -> Unit { () },
+    fn(_b, _r, _k, _ka, _th, prompt, _pe, _ne) -> Result[Bool, String] { prompts.push(prompt); Ok(true) },
+    at,
+    on_command=Some(fn(_k : String, cmd : ThreadCommand, mark : InputMark) -> Unit {
+      asked.push((thread_command_name(cmd), station_store::json_i64(mark.thread).unwrap_or(-1L), station_store::json_i64(mark.n).unwrap_or(-1L)))
+    }),
+  )
+  (prompts, asked)
+}
+
+// What the actor does of the commands asked (actor.pion `ThreadCommandAsked`): each taken as delivered, at `at`; the
+// ones this did, with their n.
+fn tc_do(db : sql_db::Db, key : String, asked : Array[(String, Int64, Int64)], at : Int64) -> Array[(String, Int64)] {
+  let done : Array[(String, Int64)] = []
+  for a in asked {
+    let (name, thread, n) = a
+    if take_thread_command(db, key, thread, n, at) { done.push((name, n)) }
+  }
+  done
+}
+
+// One pass and, `hand`, the actor doing what it asked (else its mailbox took none of it): the prompts, and the
+// commands done (`hand`) or asked.
+fn tc_pass(db : sql_db::Db, owner : TurnOwner, key : String, at : Int64, hand~ : Bool = true) -> (Array[String], Array[(String, Int64)]) {
+  let (prompts, asked) = tc_ask(db, owner, key, at)
+  if hand { return (prompts, tc_do(db, key, asked, at)) }
+  let named : Array[(String, Int64)] = []
+  for a in asked { named.push((a.0, a.2)) }
+  (prompts, named)
+}
+
+fn tc_delivered(db : sql_db::Db, key : String, n : Int) -> Bool {
+  match db.first("SELECT delivered_at FROM deliveries WHERE session=?1 AND n=?2", [base_codec::json_str(key), base_codec::json_int(n)]) {
+    Ok(Some(r)) => !(sql_db::row_val(r, "delivered_at") is Null)
+    _ => false
+  }
+}
+
+test "a thread's -stop between two messages: the first's turn, then the stop, then the second's, none of it given to the agent" {
+  let (tmp, db, key, tid) = tc_chat(["say A"])
+  let owner = tar_owner(tmp)
+  let (p1, c1) = tc_pass(db, owner, key, 2000L)
+  tc_must(p1.length() == 1 && p1[0].contains("say A") && c1.length() == 0, "A's turn: " + p1.join(" | "))
+  // (A's turn took it in; then the stop and B came)
+  tc_must(db.run("UPDATE deliveries SET delivered_at=2001 WHERE session=?1 AND n=1", [base_codec::json_str(key)]).is_ok(), "A taken")
+  tc_say(db, key, tid, 2, "-stop")
+  tc_say(db, key, tid, 3, "say B")
+  // The stop: taken as delivered and handed on to be done; no turn started or steered, B not with it.
+  let (p2, c2) = tc_pass(db, owner, key, 3000L)
+  tc_must(p2.length() == 0, "no turn for a command: " + p2.join(" | "))
+  tc_must(c2.length() == 1 && c2[0].0 == "stop" && c2[0].1 == 2L, "the stop, alone")
+  tc_must(tc_delivered(db, key, 2) && !tc_delivered(db, key, 3), "the stop delivered, B waiting")
+  // Another pass (another process giving it again): the stop is not done twice.
+  let (_, c3) = tc_pass(db, owner, key, 3500L)
+  tc_must(c3.length() == 0, "done once")
+  // The stop lets go of what waited as it came, never B, which came after it.
+  tc_must(drop_pending(db, key, 4000L, upto=thread_command_bound(db, tid, 2L)) is Ok(false), "nothing before it waited")
+  tc_must(!tc_delivered(db, key, 3), "B untouched")
+  let (p4, c4) = tc_pass(db, owner, key, 5000L)
+  tc_must(c4.length() == 0 && p4.length() == 1 && p4[0].contains("say B") && !p4[0].contains("-stop"), "B's own turn: " + p4.join(" | "))
+  db.close()
+}
+
+test "a thread's -stop after a message not given yet is done at once, the message let go with it; a -compact after one waits for it" {
+  // (A waiting, however its session holds it back: a turn not to be steered, a hold; the stop is read before it)
+  let (tmp, db, key, tid) = tc_chat(["say A", "-stop", "say B"])
+  let owner = tar_owner(tmp)
+  let (p1, c1) = tc_pass(db, owner, key, 2000L)
+  tc_must(p1.length() == 0, "no turn for A: " + p1.join(" | "))
+  tc_must(c1.length() == 1 && c1[0].0 == "stop" && c1[0].1 == 2L, "the stop at once")
+  tc_must(drop_pending(db, key, 2500L, upto=thread_command_bound(db, tid, 2L)) is Ok(true), "A let go")
+  tc_must(tc_delivered(db, key, 1) && tc_delivered(db, key, 2) && !tc_delivered(db, key, 3), "A and the stop let go, B waiting")
+  let (p2, _) = tc_pass(db, owner, key, 3000L)
+  tc_must(p2.length() == 1 && p2[0].contains("say B") && !p2[0].contains("say A"), "B's own turn: " + p2.join(" | "))
+  db.close()
+  let (tmp2, db2, key2, _) = tc_chat(["say A", "-compact"])
+  let owner2 = tar_owner(tmp2)
+  let (p3, c3) = tc_pass(db2, owner2, key2, 2000L)
+  tc_must(p3.length() == 1 && p3[0].contains("say A") && !p3[0].contains("-compact") && c3.length() == 0, "A first, the compact after it")
+  db2.close()
+}
+
+test "a thread command not handed on to be done is given back to wait, and taken the next round" {
+  let (tmp, db, key, _) = tc_chat(["-stop"])
+  let owner = tar_owner(tmp)
+  let (_, c1) = tc_pass(db, owner, key, 2000L, hand=false)
+  tc_must(c1.length() == 1 && !tc_delivered(db, key, 1), "not handed: waiting again")
+  let (_, c2) = tc_pass(db, owner, key, 3000L)
+  tc_must(c2.length() == 1 && tc_delivered(db, key, 1), "taken the next round")
+  db.close()
+}
+
+test "a session gone from the thread or archived hears no thread command" {
+  let (tmp, db, key, tid) = tc_chat(["-stop"])
+  let owner = tar_owner(tmp)
+  tc_must(db.run("UPDATE thread_sessions SET left_at=1500 WHERE session=?1 AND thread=?2", [base_codec::json_str(key), sql_db::int64_to_json(tid)]).is_ok(), "left")
+  let (_, c1) = tc_pass(db, owner, key, 2000L)
+  tc_must(c1.length() == 0 && !tc_delivered(db, key, 1), "left: none")
+  tc_must(db.run("UPDATE thread_sessions SET left_at=NULL WHERE session=?1", [base_codec::json_str(key)]).is_ok() && db.run("UPDATE sessions SET archived_at=1600, archived_by='manual' WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "archived by hand")
+  let (_, c2) = tc_pass(db, owner, key, 2500L)
+  tc_must(c2.length() == 0 && !tc_delivered(db, key, 1), "archived: none")
+  db.close()
+}
+
+test "a thread's -stop lets go of what waited as it came, never what came after; a stop from the pages lets all go" {
+  let (_, db, key, tid) = tc_chat(["say A2", "-stop", "say B"])
+  tc_must(drop_pending(db, key, 4000L, upto=thread_command_bound(db, tid, 2L)) is Ok(true), "A2 and the stop let go")
+  tc_must(tc_delivered(db, key, 1) && tc_delivered(db, key, 2) && !tc_delivered(db, key, 3), "only up to the stop")
+  tc_must(drop_pending(db, key, 4001L) is Ok(true) && tc_delivered(db, key, 3), "unbounded: all of it, as before")
+  db.close()
+}
+
+test "a thread's -compact alone starts no turn and is done once" {
+  let (tmp, db, key, _) = tc_chat(["<@U1> -compact"])
+  let owner = tar_owner(tmp)
+  let (p1, c1) = tc_pass(db, owner, key, 2000L)
+  tc_must(p1.length() == 0 && c1.length() == 1 && c1[0].0 == "compact", "compact, no turn")
+  tc_must(tc_delivered(db, key, 1), "delivered")
+  let (p2, c2) = tc_pass(db, owner, key, 2500L)
+  tc_must(p2.length() == 0 && c2.length() == 0, "nothing again")
+  db.close()
+}
+
+test "a thread's -clear or -stop with nothing under way marks its session active, as any message does" {
+  let (tmp, db, key, tid) = tc_chat(["-clear"])
+  let owner = tar_owner(tmp)
+  let active = fn() -> Int64 {
+    match db.first("SELECT last_active_at FROM sessions WHERE key=?1", [base_codec::json_str(key)]) {
+      Ok(Some(r)) => station_store::json_i64(sql_db::row_val(r, "last_active_at")).unwrap_or(-1L)
+      _ => -1L
+    }
+  }
+  let (_, c1) = tc_pass(db, owner, key, 2000L)
+  tc_must(c1.length() == 1 && active() == 2000L, "-clear: active at 2000, not " + active().to_string())
+  tc_say(db, key, tid, 2, "-stop")
+  // (asked, but not taken by the actor: neither marked nor done)
+  let (_, c2) = tc_pass(db, owner, key, 3000L, hand=false)
+  tc_must(c2.length() == 1 && active() == 2000L, "-stop not done: active at 2000, not " + active().to_string())
+  let (_, c3) = tc_pass(db, owner, key, 4000L)
+  tc_must(c3.length() == 1 && active() == 4000L, "taken the next round: " + active().to_string())
+  let (_, c4) = tc_pass(db, owner, key, 5000L)
+  tc_must(c4.length() == 0 && active() == 4000L, "nothing taken, nothing marked: " + active().to_string())
+  db.close()
+}
+
+test "a thread command asked of the actor waits undelivered until done, and is done once however often asked" {
+  let (tmp, db, key, _) = tc_chat(["-stop"])
+  let owner = tar_owner(tmp)
+  // A round asks it; the process could end here: the stop still waits to be delivered, for the next.
+  let (_, asked) = tc_ask(db, owner, key, 2000L)
+  tc_must(asked.length() == 1 && asked[0].0 == "stop" && asked[0].2 == 1L, "the stop asked")
+  tc_must(!tc_delivered(db, key, 1), "not delivered until done")
+  // Another round before the actor got to it asks again.
+  let (_, again) = tc_ask(db, owner, key, 2100L)
+  tc_must(again.length() == 1, "asked again while it waits")
+  // The actor, in its order: taken, then done; the same ask again does nothing.
+  tc_must(tc_do(db, key, asked, 2200L).length() == 1 && tc_delivered(db, key, 1), "taken and done")
+  tc_must(tc_do(db, key, again, 2300L).length() == 0, "done once")
+  let (_, after) = tc_ask(db, owner, key, 2400L)
+  tc_must(after.length() == 0, "not asked once done")
+  db.close()
+}
+
+test "a thread command the actor cannot take is neither done nor followed by another round of delivering" {
+  let (tmp, db, key, _) = tc_chat(["-stop"])
+  let owner = tar_owner(tmp)
+  let (_, asked) = tc_ask(db, owner, key, 2000L)
+  tc_must(asked.length() == 1, "asked")
+  let (_, thread, n) = asked[0]
+  let acts : Array[Int] = []
+  let rounds : Array[Array[(String, Int64, Int64)]] = []
+  let handle = fn(at : Int64) -> Unit {
+    thread_command_asked(db, key, thread, n, at, fn() -> Unit { acts.push(1) }, fn() -> Unit { rounds.push(tc_ask(db, owner, key, at).1) })
+  }
+  // The store not written (held by another process): not taken, not done, no round that would ask it again.
+  tc_must(db.run("CREATE TEMP TRIGGER tc_hold BEFORE UPDATE ON deliveries BEGIN SELECT RAISE(ABORT, 'held'); END", []).is_ok(), "hold")
+  handle(2100L)
+  tc_must(acts.length() == 0 && rounds.length() == 0 && !tc_delivered(db, key, 1), "not taken: nothing")
+  tc_must(db.run("DROP TRIGGER tc_hold", []).is_ok(), "let go")
+  // Taken: done once, then one round, which asks nothing more.
+  handle(2200L)
+  tc_must(acts.length() == 1 && rounds.length() == 1 && rounds[0].length() == 0 && tc_delivered(db, key, 1), "taken: done, one round")
+  // Asked again after it was done: nothing.
+  handle(2300L)
+  tc_must(acts.length() == 1 && rounds.length() == 1, "done before: nothing")
+  db.close()
+}
+
+// The batch of session `key` one read of what waits makes: its commands' names with their n, and its deliveries' n.
+fn tc_batch(db : sql_db::Db, owner : TurnOwner, key : String) -> (Array[(String, Int64)], Array[Int64]) {
+  let batches = match deliver_pending_prepare(db, owner, fn(_ : String, _ : host_runtime::CancelToken, _ : host_runtime::Mailbox[Request]) -> Unit {}) {
+    Ok(bs) => bs
+    Err(e) => panic("deliver_pending_prepare: " + e)
+  }
+  let commands : Array[(String, Int64)] = []
+  let given : Array[Int64] = []
+  for b in batches {
+    if text_column(b.session, "key") != key { continue }
+    for c in b.commands { commands.push((thread_command_name(c.1), station_store::json_i64(c.0.n).unwrap_or(-1L))) }
+    for d in b.deliveries { given.push(station_store::json_i64(d.n).unwrap_or(-1L)) }
+  }
+  (commands, given)
+}
+
+fn tc_show(commands : Array[(String, Int64)], given : Array[Int64]) -> String {
+  let cs : Array[String] = []
+  for c in commands { cs.push(c.0 + "@" + c.1.to_string()) }
+  let gs : Array[String] = []
+  for g in given { gs.push(g.to_string()) }
+  "commands [" + cs.join(", ") + "], deliveries [" + gs.join(", ") + "]"
+}
+
+test "a thread's -stop is read past a command held behind messages, so a turn that cannot take them is stopped" {
+  // (a) a message, then a -clear held behind it, then a -stop: the held -clear before the -stop, deliveries cleared.
+  let (tmp, db, key, _) = tc_chat(["say M", "-clear", "-stop"])
+  let owner = tar_owner(tmp)
+  let (c1, g1) = tc_batch(db, owner, key)
+  tc_must(c1.length() == 2 && c1[0].0 == "clear" && c1[0].1 == 2L && c1[1].0 == "stop" && c1[1].1 == 3L && g1.length() == 0, "(a) " + tc_show(c1, g1))
+  db.close()
+  // (b) a -compact, a message held behind it, then a -stop: the compact and the stop.
+  let (tmp2, db2, key2, _) = tc_chat(["-compact", "say M", "-stop"])
+  let owner2 = tar_owner(tmp2)
+  let (c2, g2) = tc_batch(db2, owner2, key2)
+  tc_must(c2.length() == 2 && c2[0].0 == "compact" && c2[1].0 == "stop" && c2[1].1 == 3L && g2.length() == 0, "(b) " + tc_show(c2, g2))
+  db2.close()
+  // (c) a message, a -stop, a message: the stop alone; once it is taken, both messages as they came.
+  let (tmp3, db3, key3, tid3) = tc_chat(["say M1", "-stop", "say M2"])
+  let owner3 = tar_owner(tmp3)
+  let (c3, g3) = tc_batch(db3, owner3, key3)
+  tc_must(c3.length() == 1 && c3[0].0 == "stop" && g3.length() == 0, "(c) " + tc_show(c3, g3))
+  tc_must(take_thread_command(db3, key3, tid3, 2L, 3000L), "the stop taken")
+  let (c4, g4) = tc_batch(db3, owner3, key3)
+  tc_must(c4.length() == 0 && g4.length() == 2 && g4[0] == 1L && g4[1] == 3L, "(c) after the stop: " + tc_show(c4, g4))
+  db3.close()
+  // (d) a message, -clear, -stop, then a message after the stop: [clear@2, stop@3], M2 untouched.
+  let (tmp4, db4, key4, _) = tc_chat(["say M", "-clear", "-stop", "say M2"])
+  let owner4 = tar_owner(tmp4)
+  let (c5, g5) = tc_batch(db4, owner4, key4)
+  tc_must(c5.length() == 2 && c5[0].0 == "clear" && c5[0].1 == 2L && c5[1].0 == "stop" && c5[1].1 == 3L && g5.length() == 0, "(d) " + tc_show(c5, g5))
+  db4.close()
+  // (e) -compact, a message, -clear, then -stop: [compact@1, clear@3, stop@4], deliveries cleared.
+  let (tmp5, db5, key5, _) = tc_chat(["-compact", "say M", "-clear", "-stop"])
+  let owner5 = tar_owner(tmp5)
+  let (c6, g6) = tc_batch(db5, owner5, key5)
+  tc_must(c6.length() == 3 && c6[0].0 == "compact" && c6[0].1 == 1L && c6[1].0 == "clear" && c6[1].1 == 3L && c6[2].0 == "stop" && c6[2].1 == 4L && g6.length() == 0, "(e) " + tc_show(c6, g6))
+  db5.close()
+  // (f) a message, -stop, then -clear and M2 after the stop: [stop@2] alone, -clear and M2 left for the next round.
+  let (tmp6, db6, key6, _) = tc_chat(["say M1", "-stop", "-clear", "say M2"])
+  let owner6 = tar_owner(tmp6)
+  let (c7, g7) = tc_batch(db6, owner6, key6)
+  tc_must(c7.length() == 1 && c7[0].0 == "stop" && c7[0].1 == 2L && g7.length() == 0, "(f) " + tc_show(c7, g7))
+  db6.close()
+}
+
+test "a thread's held -clear before -stop on a non-steerable turn posts busy once, -stop cancels the run and drops M1, and M2 stays undelivered" {
+  let (tmp, db, key, tid) = tc_chat(["say M1", "-clear", "-stop", "say M2"])
+  tc_must(db.run("UPDATE sessions SET runtime_session_id='rs-1', running=1 WHERE key=?1", [base_codec::json_str(key)]).is_ok(), "session context")
+  tc_must(db.run("UPDATE threads SET home=?1 WHERE id=?2", [base_codec::json_str(key), sql_db::int64_to_json(tid)]).is_ok(), "thread home")
+  tc_must(db.run("INSERT INTO turns(id,session_key,kind,thread,started_at) VALUES('t-compact',?1,'compact',?2,1500)", [base_codec::json_str(key), sql_db::int64_to_json(tid)]).is_ok(), "active turn")
+  let owner = tar_owner(tmp)
+  let run_stop = host_runtime::CancelToken::new()
+  let made : Result[host_runtime::Mailbox[String], String] = host_runtime::Mailbox::new(4)
+  let input_box = match made { Ok(m) => m; Err(e) => panic(e) }
+  owner.active.set(key, Running::{ progress_post: false, progress_seq: 0L, pending: None, tried: [], profile: "cc", prompt: "", steerable: false, input: input_box, unread: false, unread_threads: Map::new(), held: Map::new(), next_held: 0, stop: run_stop, turn: "t-compact", thread_id: tid, trigger_ts: "", opening: false, direct_ack: 0 })
+  let jobs = station_jobs::JobManager::new(tmp, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let queue : Array[(String, Int64, Int64)] = []
+  let prompts : Array[String] = []
+  let ask_into = fn(at : Int64) -> Unit {
+    let (ps, asked) = tc_ask(db, owner, key, at)
+    for p in ps { prompts.push(p) }
+    for a in asked { queue.push(a) }
+  }
+  ask_into(2000L)
+  let mut clear_calls = 0
+  let mut stop_calls = 0
+  let mut q = 0
+  while q < queue.length() {
+    let (cmd_name, thread, n) = queue[q]
+    q = q + 1
+    let at = 2000L + (q * 100).to_int64()
+    thread_command_asked(
+      db,
+      key,
+      thread,
+      n,
+      at,
+      fn() -> Unit {
+        let upto = thread_command_bound(db, thread, n)
+        if cmd_name == "clear" {
+          clear_calls = clear_calls + 1
+          match clear_session_at(db, owner, key, false, at, "station.context.busy", "station.context.empty", "cleared", fn() -> Result[Unit, (Int, String)] {
+            stop_session_at(db, owner, key, jobs, at, fn() -> Result[Unit, (Int, String)] { Ok(()) }, upto=upto)
+          }) {
+            Err((_, code)) if code.starts_with("station.context.") => {
+              let _ = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+                post_session_notice_in_tx(t, "busy", key, code, true, at)
+              })
+            }
+            _ => ()
+          }
+        } else if cmd_name == "stop" {
+          stop_calls = stop_calls + 1
+          let _ = stop_session_at(db, owner, key, jobs, at, fn() -> Result[Unit, (Int, String)] { Ok(()) }, upto=upto)
+        }
+      },
+      fn() -> Unit { ask_into(at + 10L) },
+    )
+  }
+  tc_must(prompts.length() == 0, "no turn started while compacting/stopping")
+  // (i) -clear ran once, was marked delivered, and posted one busy refusal notice in the thread.
+  tc_must(clear_calls == 1, "clear ran once, got " + clear_calls.to_string())
+  tc_must(tc_delivered(db, key, 2), "-clear delivered")
+  let busy_notices = match db.first("SELECT COUNT(*) AS c FROM entries WHERE thread=?1 AND author_kind='station' AND notice LIKE '%station.context.busy%'", [sql_db::int64_to_json(tid)]) {
+    Ok(Some(r)) => station_store::json_i64(sql_db::row_val(r, "c")).unwrap_or(-1L)
+    _ => -1L
+  }
+  tc_must(busy_notices == 1L, "one busy notice in thread, got " + busy_notices.to_string())
+  // (ii) -stop ran once (the re-queued stop from -clear's deliver pass was idempotently ignored), cancelled run.stop, and dropped M1.
+  tc_must(queue.length() == 3, "queue saw [clear, stop, re-queued stop], got " + queue.length().to_string())
+  tc_must(stop_calls == 1, "stop ran once, got " + stop_calls.to_string())
+  tc_must(tc_delivered(db, key, 3), "-stop delivered")
+  tc_must(host_runtime::cancelled(run_stop), "active turn run.stop cancelled")
+  tc_must(tc_delivered(db, key, 1), "M1 before -stop dropped (delivered_at IS NOT NULL)")
+  // (iii) M2 after -stop stays undelivered (delivered_at IS NULL).
+  tc_must(!tc_delivered(db, key, 4), "M2 after -stop stays undelivered")
+  db.close()
+}

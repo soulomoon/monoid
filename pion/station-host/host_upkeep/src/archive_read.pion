@@ -1,0 +1,294 @@
+// The whole restore uses one authenticated catalog snapshot. A historic station
+// name can only open its own original SFB1 keys and can never own a fence.
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_common"
+import "station_replica"
+import "station_store"
+
+fn archive_source(db : sql_db::Db,client : station_replica::S3Client, r : station_store::CloudReceipt, origin : String,replay_key : String = "") -> Result[CloudSource,String] {
+  match archive_open_once(db,client,r,origin,replay_key) {
+    Err(e) if r.manifest_key.starts_with("a:") && e==s3_error_text(station_replica::S3ErrorKind::NotFound) =>
+    archive_open_once(db,client,r,origin,replay_key)
+    result => result
+  }
+}
+
+fn archive_open_once(db : sql_db::Db,client : station_replica::S3Client, r : station_store::CloudReceipt, origin : String,replay_key : String = "") -> Result[CloudSource,String] {
+  let t = client.target
+  let key = ca_key_bytes(t)?
+  let sealer = if r.origin != "" { r.origin } else { origin }
+  let base = station_replica::cloud_archive_base(key,t.prefix,r.ws,sealer)
+  let id = r.archive_id
+  if !station_common::is_lower_hex_len(id,32) { return Err(catalog_bad) }
+  let cat = if !station_replica::is_station(sealer) { None } else if replay_key!="" {
+    Some(Catalog::open(client,r.ws,sealer,None)?)
+  } else {
+    Some(Catalog::open(client,r.ws,sealer,None,read=Some(catalog_read(Some(db),t,r.ws,sealer)?))?)
+  }
+  let mut owners : Array[String] = []
+  let make = fn(m : station_replica::CloudManifest) -> Result[CloudSource,String] {
+    if m.ws != r.ws || m.origin != sealer || (!m.members.contains(r.conversation_key) && !owners.contains(r.conversation_key)) { return Err(catalog_bad) }
+    if let Some(c) = cat { c.check_members(m.members)? }
+    Ok(CloudSource::{ client:client, key:key, manifest:m, origin:sealer, catalog:cat, reopened:replay_key!="",replay_owners:owners })
+  }
+  match cat {
+    Some(c) => {
+      if c.base != base { return Err(catalog_bad) }
+      match c.get("a:"+id)? {
+        Some(text) => {
+          let m = c.manifest("a:"+id,text)?
+          if crypto::sha256_hex(text.to_bytes()) != r.manifest_sha256 {
+            if c.get("u:"+id+":"+r.manifest_sha256)? != Some("1") { return Err(catalog_bad) }
+          }
+          if replay_key!="" { owners = replay_archive_owners(db,r,c,Some(m),replay_key)? }
+          else if cloud_replay_busy(replay_database(db)?,r.ws,delete_target_scope(t),sealer) {
+            let local = catalog_sql(station_store::cloud_conversation(db,r.conversation_key))?
+            for a in local.members {
+              if pending_cloud_replay(db,r.ws,delete_target_scope(t),sealer,a.key).is_some() { return Err(catalog_bad) }
+            }
+          }
+          return make(m)
+        }
+        None => if c.get("x:"+id)? is Some(_) { return Err(catalog_bad) }
+      }
+    }
+    None => ()
+  }
+  if replay_key!="" || r.manifest_key != station_replica::cloud_manifest_key(base,id) { return Err(s3_error_text(station_replica::S3ErrorKind::NotFound)) }
+  let enc = s3_get_capped(client,r.manifest_key,CLOUD_MANIFEST_MOST+1048576)?
+  let ctx = station_replica::Sfb1Context::{ ws:r.ws,origin:sealer,logical_path:station_replica::cloud_manifest_logical(id) }
+  let plain = station_replica::sfb1_open(key,ctx,enc)?
+  if crypto::sha256_hex(plain) != r.manifest_sha256 { return Err(catalog_bad) }
+  let m = station_replica::parse_cloud_manifest(plain.to_string(),r.conversation_key,id)?
+  check_legacy_paths(m,key,base,None)?
+  make(m)
+}
+
+fn CloudArchive::read_source(self : CloudArchive, db : sql_db::Db, t : station_replica::NormalizedS3Target,
+  r : station_store::CloudReceipt, eviction : Bool = false) -> Result[CloudSource,String] {
+  assert_receipt_target(db,r,t,self.cfg.origin)?
+  if eviction { return archive_open_once(db,self.client_of(t),r,self.cfg.origin) }
+  archive_source(db,self.client_of(t),r,self.cfg.origin)
+}
+
+fn archive_small(key : String) -> Bool {
+  key.length()==68 && (key.starts_with("b:s:") || key.starts_with("b:r:")) && station_replica::is_hash(key.slice(4,68))
+}
+
+fn CloudSource::check_read(self : CloudSource) -> Result[Unit,String] {
+  match self.catalog { Some(c) => c.check_read(); None => Ok(()) }
+}
+
+fn CloudSource::reopen(self : CloudSource, error : String) -> Result[Unit,String] {
+  if self.reopened || error != s3_error_text(station_replica::S3ErrorKind::NotFound) { return Err(error) }
+  let old = match self.catalog { Some(c) => c; None => return Err(error) }
+  let prior = match old.read { Some(r) if r.db.is_some() => r; _ => return Err(error) }
+  self.reopened = true
+  let read = catalog_read(prior.db,self.client.target,self.manifest.ws,self.origin)?
+  let next = Catalog::open(self.client,self.manifest.ws,self.origin,None,read=Some(read))?
+  match (old.state,next.state) {
+    (Some(a),Some(b)) if b.pin.revision > a.pin.revision => ()
+    _ => return Err(error)
+  }
+  let name = "a:"+self.manifest.archive_id
+  let latest = next.manifest(name,next.get(name)?.unwrap_or(""))?
+  if station_replica::cloud_manifest_to_json(latest) != station_replica::cloud_manifest_to_json(self.manifest) { return Err(error) }
+  next.check_members(latest.members)?
+  self.catalog=Some(next)
+  Ok(())
+}
+
+fn CloudSource::resolve(self : CloudSource,key : String) -> Result[String,String] {
+  match self.resolve_once(key) {
+    Err(e) => { self.reopen(e)?; self.resolve_once(key) }
+    ok => ok
+  }
+}
+
+fn CloudSource::resolve_once(self : CloudSource,key : String) -> Result[String,String] {
+  if !(key.starts_with("c:") && key.length()==66) && !(key.starts_with("q:") && key.length()==34) { return Ok(key) }
+  let cat = match self.catalog { Some(c) => c; None => return Err(catalog_bad) }
+  let path = cat.get(key)?.unwrap_or("")
+  if !cat.valid_object(path) && !archive_small(path) { return Err(catalog_bad) }
+  Ok(path)
+}
+
+fn CloudSource::read_once(self : CloudSource, key : String, ctx : station_replica::Sfb1Context, most : Int) -> Result[Bytes,String] {
+  let path = self.resolve(key)?
+  if archive_small(path) {
+    let cat = match self.catalog { Some(c) => c; None => return Err(catalog_bad) }
+    return cat.read_small(path)
+  }
+  station_replica::sfb1_open(self.key,ctx,s3_get_capped(self.client,path,most)?)
+}
+
+fn CloudSource::read_item(self : CloudSource,key : String,ctx : station_replica::Sfb1Context,most : Int) -> Result[Bytes,String] {
+  match self.read_once(key,ctx,most) {
+    Err(e) => { self.reopen(e)?; self.read_once(key,ctx,most) }
+    other => other
+  }
+}
+
+fn check_legacy_paths(m : station_replica::CloudManifest, key : Bytes, base : String, refs : Option[Map[String,Bool]]) -> Result[Unit,String] {
+  let legacy = fn(path : String) -> Bool { match refs { Some(r) => r.contains(path); None => true } }
+  if legacy(m.chat_key) && m.chat_key != station_replica::cloud_chat_key(base,m.archive_id) { return Err(catalog_bad) }
+  for a in m.attachments {
+    if legacy(a.key) && a.key != station_replica::cloud_blob_key(base,key,a.sha256) { return Err(catalog_bad) }
+  }
+  for tr in m.transcripts {
+    for c in tr.chunks {
+      if !legacy(c.key) { continue }
+      let path = if c.raw { station_replica::cloud_chunk_raw_key(base,key,c.sha256) } else { station_replica::cloud_chunk_key(base,key,c.sha256) }
+      if path != c.key { return Err(catalog_bad) }
+    }
+  }
+  Ok(())
+}
+
+fn CloudSource::verify(self : CloudSource, yield_asks : () -> Unit) -> Result[Unit,String] {
+  self.reopened = true
+  let small : Array[String] = []
+  let legacy : Map[String,Bool] = Map::new()
+  let direct : Map[String,Bool] = Map::new()
+  let base = station_replica::cloud_archive_base(self.key,self.client.target.prefix,self.manifest.ws,self.origin)
+  for ref in catalog_refs(self.manifest) {
+    if archive_legacy_path(base,ref) { legacy.set(ref,true); continue }
+    let cat = match self.catalog { Some(c) => c; None => return Err(catalog_bad) }
+    if ref.starts_with("b:r:") { small.push(ref); continue }
+    let path = self.resolve_once(ref)?
+    if ref.starts_with("c:") && path == "b:s:"+ref.slice(2,ref.length()) { small.push(path); continue }
+    let prefix = cat.base + (if ref.starts_with("c:") { "/objects/cas/" } else { "/objects/chat/" })
+    if !path.starts_with(prefix) || !cat.valid_object(path) { return Err(catalog_bad) }
+    direct.set(path,true)
+  }
+  if legacy.length() > 0 {
+    check_legacy_paths(self.manifest,self.key,base,Some(legacy))?
+    self.verify_legacy(legacy,yield_asks)?
+  }
+  if let Some(cat) = self.catalog {
+    yield_asks()
+    cat.verify_small(small,eviction=true)?
+    for path in direct.keys() {
+      yield_asks()
+      self.check_read()?
+      cat.verify_direct(path,yield_asks)?
+    }
+    if cat.state is None && direct.length()==0 && small.length()==0 { return self.check_read() }
+    let fence = catalog_s3(self.client.get_versioned(cat.base+"/fence.enc",4096))?
+    let hash = match cat.state { Some(s) => s.pin.hash; None => "" }
+    if crypto::sha256_hex(fence.body) != hash { return Err("Archive changed during verification") }
+  }
+  self.check_read()
+}
+
+fn CloudSource::blob(self : CloudSource,a : station_replica::CloudAttachment,range_bytes : Int,preview : Bool,
+  take : (Bytes) -> Result[Unit,String]) -> Result[Unit,String] {
+  let ctx = station_replica::Sfb1Context::{ ws:self.manifest.ws,origin:self.origin,logical_path:cas_blob_context(a) }
+  match a.meta {
+    Some(meta) => {
+      if meta.orig_sha256 != a.sha256 || meta.orig_size != a.size { return Err(catalog_bad) }
+      if meta.codec != "raw" || a.size < 524288L {
+        if a.size > 16777216L { return Err(catalog_bad) }
+        return take(cas_decode(meta,self.read_item(a.key,ctx,18874368)?,preview)?)
+      }
+      if meta.stored_size != a.size || meta.stored_sha256 != a.sha256 { return Err(catalog_bad) }
+    }
+    None => ()
+  }
+  let digest = crypto::Sha256::new()
+  cloud_ranges_opened(self,a.key,ctx,range_bytes,fn(piece) { digest.update(piece); take(piece) })?
+  if digest.finalize_hex()!=a.sha256 { return Err(catalog_bad) }
+  Ok(())
+}
+
+// A replacement receipt must match the local instances, surviving threads,
+// and the same pending deletion in the authenticated history. Keep the old pin.
+fn replay_archive_owners(db : sql_db::Db,r : station_store::CloudReceipt,cat : Catalog,
+  manifest : Option[station_replica::CloudManifest],replay_key : String) -> Result[Array[String],String] {
+  let survivors : Array[String] = match manifest { Some(m) => m.members; None => [] }
+  let conv = catalog_sql(station_store::cloud_conversation(db,r.conversation_key))?
+  let removed : Array[String] = []
+  let target = cat.client.target
+  let binding = delete_target_scope(target)
+  let births : Map[String,Int64] = Map::new()
+  let needed : Map[String,Bool] = Map::new()
+  for a in conv.members {
+    births.set(a.key,a.created_at)
+    if !survivors.contains(a.key) {
+      removed.push(a.key)
+      needed.set(catalog_s3(cat.fence.session_tag(a.key,a.created_at))?,true)
+    }
+  }
+  let expected = if removed.length()==0 { [replay_key] } else { removed }
+  if !expected.contains(replay_key) || !births.contains(replay_key) { return Err(catalog_bad) }
+  needed.set(catalog_s3(cat.fence.session_tag(replay_key,births[replay_key]))?,true)
+  if r.evicted_at.is_none() || !conv.evicted || !births.contains(r.conversation_key) ||
+  survivors.length()+removed.length()!=conv.members.length() { return Err(catalog_bad) }
+  let pending = fn() -> Bool {
+    match pending_cloud_replay(db,r.ws,binding,r.origin,replay_key) {
+      Some(job) => job.target_id==target.id && job.base==cat.fence.base && job.created==births[replay_key]
+      None => false
+    }
+  }
+  if !pending() { return Err(catalog_bad) }
+  let domain = crypto::sha256_hex((target.bucket+"\n"+cat.fence.base).to_bytes())
+  let pin = catalog_sql(read_catalog_pin(db,domain,binding,r.ws,r.origin))?
+  let tags = cat.get("m:"+r.archive_id)?.unwrap_or("").split(" ")
+  let verified = catalog_s3(cat.fence.read(pin,fn(events) {
+    for e in events { let _ = needed.remove(e.session_tag) }
+    Ok(())
+  }))?
+  let old = match cat.state { Some(s) => s; None => return Err(catalog_bad) }
+  match verified { Some(v) if v.root.is_some() && v.pin.hash==old.pin.hash => (); _ => return Err(catalog_bad) }
+  if needed.length()!=0 || !pending() { return Err(catalog_bad) }
+  let home = match cloud_delete_routes() { Some(routes) => routes.home; None => return Err(catalog_bad) }
+  let current = catalog_sql(station_store::cloud_conversation(db,r.conversation_key))?
+  if current.members.length()!=conv.members.length() { return Err(catalog_bad) }
+  for a in current.members {
+    if a.ws.unwrap_or(home)!=r.ws || births.get(a.key)!=Some(a.created_at) { return Err(catalog_bad) }
+  }
+  let m = match manifest { Some(v) => v; None => return Ok(removed) }
+  if tags.length()!=m.members.length() { return Err(catalog_bad) }
+  let keys : Array[base_codec::Json] = []
+  for i in 0..<m.members.length() {
+    let key = m.members[i]
+    if !births.contains(key) || tags[i]!=catalog_s3(cat.fence.session_tag(key,births[key]))? { return Err(catalog_bad) }
+    let _ = births.remove(key)
+    keys.push(base_codec::json_str(key))
+  }
+  let rows = catalog_sql(db.all("SELECT DISTINCT thread FROM thread_sessions INDEXED BY thread_sessions_session " +
+    "WHERE session IN (SELECT value FROM json_each(?1)) LIMIT 513",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::Json::Arr(keys)))]))?
+  if rows.length()!=m.threads.length() { return Err(catalog_bad) }
+  for row in rows { if !m.threads.contains(row_i64_opt_j(row,"thread").unwrap_or(-1L)) { return Err(catalog_bad) } }
+  for a in m.attachments { if !m.members.contains(a.session) { return Err(catalog_bad) } }
+  for t in m.transcripts { if !m.members.contains(t.session) { return Err(catalog_bad) } }
+  Ok(removed)
+}
+
+// A fully deleted archive has no rows to restore. Bind the exception to every
+// local instance and thread and recheck the same set in the deletion transaction.
+pub fn replay_member_set(db : sql_db::Db,anchor : String) -> Result[String,String] {
+  let conv = catalog_sql(station_store::cloud_conversation(db,anchor))?
+  if conv.members.length()>64 || conv.threads.length()>512 { return Err(catalog_bad) }
+  let keys : Array[base_codec::Json] = []
+  let threads : Array[base_codec::Json] = []
+  let ids : Array[base_codec::Json] = []
+  for a in conv.members {
+    keys.push(base_codec::json_str(a.key))
+    ids.push(base_codec::Json::Arr([base_codec::json_str(a.key),sql_db::int64_to_json(a.created_at),
+      base_codec::json_str(a.ws.unwrap_or("")),base_codec::json_str(a.workspace)]))
+  }
+  for t in conv.threads { threads.push(sql_db::int64_to_json(t)) }
+  let fields = base_codec::json_stringify(base_codec::Json::Arr(threads))
+  if catalog_sql(db.first("SELECT 1 FROM thread_sessions WHERE thread IN (SELECT value FROM json_each(?1)) " +
+    "AND session NOT IN (SELECT value FROM json_each(?2)) LIMIT 1",
+    [base_codec::json_str(fields),base_codec::json_str(base_codec::json_stringify(base_codec::Json::Arr(keys)))]))? is Some(_) { return Err(catalog_bad) }
+  let links = catalog_sql(db.all("SELECT json_array(thread,session,joined_at,left_at) AS link FROM thread_sessions " +
+    "WHERE thread IN (SELECT value FROM json_each(?1)) ORDER BY thread,session LIMIT 32769",[base_codec::json_str(fields)]))?
+  if links.length()>32768 { return Err(catalog_bad) }
+  for row in links { ids.push(base_codec::json_str(text_of(row,"link"))) }
+  Ok(base_codec::json_stringify(base_codec::Json::Arr(ids))+fields)
+}

@@ -1,0 +1,238 @@
+import "base_codec"
+import "host_runtime"
+import "host_vault"
+import "station_sys"
+
+fn fb156_make_cookie(name : String, domain : String, expires : Option[Int64]) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("name", base_codec::json_str(name)),
+    ("value", base_codec::json_str("val_" + name)),
+    ("domain", base_codec::json_str(domain)),
+    ("path", base_codec::json_str("/")),
+    ("secure", base_codec::json_bool(true)),
+    ("httpOnly", base_codec::json_bool(true)),
+  ]
+  match expires {
+    Some(e) => fields.push(("expires", base_codec::json_int64(e)))
+    None => fields.push(("session", base_codec::json_bool(true)))
+  }
+  base_codec::json_obj(fields)
+}
+
+test "FB-156 invariant 2 (Pion): cookie liveness partition, capture filter, all-expired refusal, and install notice formatting" {
+  let now_secs = 1700000000L // 2023-11-14T22:13:20Z
+  debug_assert(format_utc_iso_secs(now_secs) == "2023-11-14T22:13:20Z", "UTC ISO format exact: " + format_utc_iso_secs(now_secs))
+
+  let rows = [
+    fb156_make_cookie("expired_old", "linear.app", Some(now_secs - 3600L)),
+    fb156_make_cookie("expired_edge", ".linear.app", Some(now_secs)),
+    fb156_make_cookie("live_future", "linear.app", Some(now_secs + 3600L)),
+    fb156_make_cookie("live_session", "app.linear.app", None),
+  ]
+
+  // Capture filters out expired cookies and preserves only live + session cookies.
+  let captured = match scoped_browser_state(rows, [], ["linear.app"], "This chat's browser", now_secs) {
+    Ok(raw) => raw
+    Err(e) => panic("expected capture to succeed with live cookies: " + e)
+  }
+  debug_assert(captured.contains("live_future") && captured.contains("live_session"), "live cookies preserved")
+  debug_assert(!captured.contains("expired_old") && !captured.contains("expired_edge"), "expired cookies stripped on capture")
+
+  // All-expired capture is refused with clear count and ISO timestamp.
+  let dead_rows = [
+    fb156_make_cookie("expired_only", "linear.app", Some(now_secs - 600L)),
+  ]
+  match scoped_browser_state(dead_rows, [], ["linear.app"], "This chat's browser", now_secs) {
+    Err(msg) => {
+      debug_assert(msg.contains("1 expired cookie(s)"), "mentions expired count: " + msg)
+      debug_assert(msg.contains("2023-11-14T22:03:20Z"), "mentions latest expired ISO: " + msg)
+    }
+    Ok(raw) => panic("all-expired capture must fail, got: " + raw)
+  }
+
+  // Install note formatting reports replaced grants and skipped expired cookies.
+  let report = BrowserInstallReport::{
+    installed_cookies: 2,
+    skipped_expired: 1,
+    latest_expired_at: now_secs - 600L,
+    replaced_requests: ["req_old"].to_imm(),
+  }
+  let note = format_browser_install_note(report)
+  debug_assert(note.contains("req_old"), "note mentions replaced grant: " + note)
+  debug_assert(note.contains("skipped 1 expired cookie(s)"), "note mentions skipped expired: " + note)
+  debug_assert(note.contains("2023-11-14T22:03:20Z"), "note mentions expired ISO: " + note)
+  debug_assert(note.contains("2 live cookie(s) installed"), "note mentions installed count: " + note)
+}
+
+test "FB-156 invariant 3 (Pion): supersede_overlapping_grants narrows/retires prior grants in memory and contexts.json, owned_grant_sites protects active owner" {
+  let data = bsv_tmp("fb156-inv3")
+  debug_assert(station_sys::mkdir_p(data + "/browser"), "mkdir browser")
+  let tok = host_runtime::CancelToken::new()
+  let mgr = BrowserManager::new(data, "", None, stop=tok)
+  let ledger = match browser_grant_ledger(data) {
+    Ok(l) => l
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+
+  // Seed ledger with two prior grants on Chrome: r_full (linear.app only) and r_multi (linear.app + docs.example.com).
+  let row_full = base_codec::json_obj([
+    ("request", base_codec::json_str("r_full")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("engine", base_codec::json_str("chrome")),
+    ("until", base_codec::json_int64(9999999L)),
+    ("sites", base_codec::json_arr([base_codec::json_str("linear.app")])),
+  ])
+  let row_multi = base_codec::json_obj([
+    ("request", base_codec::json_str("r_multi")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("engine", base_codec::json_str("chrome")),
+    ("until", base_codec::json_int64(9999999L)),
+    ("sites", base_codec::json_arr([base_codec::json_str("linear.app"), base_codec::json_str("docs.example.com")])),
+  ])
+  ledger.change("chat:s1", "r_full", "chrome", Some(row_full))
+  ledger.change("chat:s1", "r_multi", "chrome", Some(row_multi))
+  match ledger.save(data) {
+    Ok(_) => ()
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+
+  // Seed in-memory map with r_full and r_multi to verify commit_supersede_in_map NEVER mutates memory on ledger.save failure!
+  let mem : Map[String, (String, String, String, ImmArray[String], Int64)] = Map::new()
+  let k_full = browser_grant_key("chat:s1", "r_full", "chrome")
+  let k_multi = browser_grant_key("chat:s1", "r_multi", "chrome")
+  let k_new = browser_grant_key("chat:s1", "r_new", "chrome")
+  mem.set(k_full, ("chat:s1", "chrome", "r_full", ["linear.app"].to_imm(), 0L))
+  mem.set(k_multi, ("chat:s1", "chrome", "r_multi", ["linear.app", "docs.example.com"].to_imm(), 0L))
+  let make_row = fn(req : String, sites : ImmArray[String]) -> base_codec::Json {
+    let arr : Array[base_codec::Json] = []
+    for s in sites { arr.push(base_codec::json_str(s)) }
+    base_codec::json_obj([
+      ("request", base_codec::json_str(req)),
+      ("workspace", base_codec::json_str("ws1")),
+      ("engine", base_codec::json_str("chrome")),
+      ("until", base_codec::json_int64(9999999L)),
+      ("sites", base_codec::json_arr(arr)),
+    ])
+  }
+  let meta_of = fn(e : (String, String, String, ImmArray[String], Int64)) -> (String, String, String, ImmArray[String], Int64) { e }
+  let narrow_entry = fn(e : (String, String, String, ImmArray[String], Int64), rem : ImmArray[String]) -> ((String, String, String, ImmArray[String], Int64), base_codec::Json) {
+    ((e.0, e.1, e.2, rem, e.4), make_row(e.2, rem))
+  }
+
+  // 1. Simulate concurrent disk change causing ledger.save CAS failure: in-memory map must stay completely untouched!
+  let ledger_fail = match browser_grant_ledger(data) {
+    Ok(l) => l
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+  debug_assert(station_sys::write_file_atomic(data + "/browser/contexts.json", "{\"ws\":\"\",\"contexts\":{},\"signedIn\":{}}\n".to_bytes()), "simulate concurrent write")
+  let failed_commit = commit_supersede_in_map(
+    data, ledger_fail, mem, "chat:s1", "chrome", "r_new", ["app.linear.app"],
+    k_new, ("chat:s1", "chrome", "r_new", ["app.linear.app"].to_imm(), 0L), make_row("r_new", ["app.linear.app"].to_imm()),
+    meta_of, narrow_entry,
+  )
+  debug_assert(failed_commit.is_err(), "CAS conflict fails commit_supersede_in_map")
+  debug_assert(mem.get(k_full).is_some(), "failed ledger.save must leave r_full untouched in memory")
+  debug_assert(match mem.get(k_multi) { Some(e) => e.3.to_array().length() == 2; None => false }, "failed ledger.save must leave r_multi un-narrowed in memory")
+  debug_assert(mem.get(k_new).is_none(), "failed ledger.save must not insert r_new in memory")
+
+  // 2. Restore clean ledger and commit: succeeds, removes r_full, narrows r_multi to docs.example.com, inserts r_new!
+  let ledger_ok = match browser_grant_ledger(data) {
+    Ok(l) => l
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+  ledger_ok.change("chat:s1", "r_full", "chrome", Some(row_full))
+  ledger_ok.change("chat:s1", "r_multi", "chrome", Some(row_multi))
+  match ledger_ok.save(data) {
+    Ok(_) => ()
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+  let ledger_commit = match browser_grant_ledger(data) {
+    Ok(l) => l
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+  let plan = match commit_supersede_in_map(
+    data, ledger_commit, mem, "chat:s1", "chrome", "r_new", ["app.linear.app"],
+    k_new, ("chat:s1", "chrome", "r_new", ["app.linear.app"].to_imm(), 0L), make_row("r_new", ["app.linear.app"].to_imm()),
+    meta_of, narrow_entry,
+  ) {
+    Ok(p) => p
+    Err(e) => { bsv_rm(data); panic("commit_supersede_in_map failed: " + e) }
+  }
+  debug_assert(plan.replaced.contains("r_full") && plan.replaced.contains("r_multi"), "both overlapping grants superseded")
+  debug_assert(plan.clear_sites.contains("app.linear.app") && plan.clear_sites.contains("linear.app"), "clear_sites includes both new and overlapped sites")
+  debug_assert(mem.get(k_full).is_none(), "r_full removed from memory after durable save")
+  debug_assert(match mem.get(k_multi) { Some(e) => e.3.to_array() == ["docs.example.com"]; None => false }, "r_multi narrowed in memory after durable save")
+  debug_assert(mem.get(k_new).is_some(), "r_new inserted in memory after durable save")
+
+  // Reloaded ledger has narrowed r_multi + r_new only.
+  let reloaded = match browser_grant_ledger(data) {
+    Ok(l) => l
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+  let rows = reloaded.session_rows("chat:s1")
+  debug_assert(rows.length() == 2, "reloaded ledger has narrowed r_multi and r_new, got " + rows.length().to_string())
+
+  bsv_rm(data)
+}
+
+test "FB-156 invariant 4 (Pion): ChromeHost stop disposes context mapping and contexts.json entry while preserving signedIn grants" {
+  let data = bsv_tmp("fb156-inv4")
+  debug_assert(station_sys::mkdir_p(data + "/browser"), "mkdir browser")
+  let ws = "ws://127.0.0.1:1/devtools/browser/fb156"
+  let ledger = match browser_grant_ledger(data) {
+    Ok(l) => l
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+  ledger.chrome_context("chat:s1", ws, "ctx-old")
+  ledger.change("chat:s1", "r_active", "chrome", Some(base_codec::json_obj([
+    ("request", base_codec::json_str("r_active")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("engine", base_codec::json_str("chrome")),
+    ("until", base_codec::json_int64(9999999L)),
+    ("sites", base_codec::json_arr([base_codec::json_str("linear.app")])),
+  ])))
+  match ledger.save(data) {
+    Ok(_) => ()
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+
+  let tok = host_runtime::CancelToken::new()
+  let users = UserBrowserScreens::load(data, false)
+  let host = ChromeHost::new(data, users, tok)
+  let pid = host_proc_self_pid()
+  let started = station_sys::proc_start_time_ms(pid).unwrap_or(0L)
+  host.process = Some(ChromeProcess::{
+    ws,
+    http: "http://127.0.0.1:1",
+    binary: "/usr/bin/chromium",
+    headless: true,
+    stop: host_runtime::CancelToken::new(),
+    pid,
+    started,
+    profile: data + "/browser/profile",
+    child: None,
+  })
+  host.contexts.set("chat:s1", "ctx-old")
+  let pkeys = host.site_passkeys.lock()
+  pkeys.set("ctx-old", Mutex::new(Map::new()))
+  host.site_passkeys.unlock()
+
+  let mut disposed_ctx = ""
+  host.forget_site_context("chat:s1", fn(_p : ChromeProcess, ctx : String) -> Unit {
+    disposed_ctx = ctx
+  })
+  debug_assert(disposed_ctx == "ctx-old", "stop disposes browserContextId ctx-old")
+  debug_assert(host.contexts.get("chat:s1").is_none(), "stop removed session context from memory")
+  debug_assert(context_passkeys(host.site_passkeys, "ctx-old").is_none(), "stop cleared site passkeys for disposed context")
+
+  // contexts.json forgot ctx-old but preserved signedIn r_active for next endpoint/restore!
+  let reloaded = match browser_grant_ledger(data) {
+    Ok(l) => l
+    Err(e) => { bsv_rm(data); panic(e) }
+  }
+  debug_assert(reloaded.inherited_contexts(ws).length() == 0, "contexts.json forgot disposed context")
+  debug_assert(reloaded.session_rows("chat:s1").length() == 1, "contexts.json preserved active signedIn grant")
+  debug_assert(tab_string(reloaded.session_rows("chat:s1")[0], "request") == "r_active", "preserved grant is r_active")
+
+  bsv_rm(data)
+}

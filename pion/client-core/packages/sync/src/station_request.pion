@@ -13,6 +13,63 @@ pub let JSON_IDLE_MS : Int = 60000
 /// How long a finite body may be silent between its pieces, and a read before its head (`requests.ts` `BODY_IDLE_MS`).
 pub let BODY_IDLE_MS : Int = 20000
 
+/// What a request read as it comes says once its body passed what it may hold (`ReadCap`).
+pub let TOO_LONG : String = "too_long"
+
+/// What a read as it comes may hold (`read_within_k`): its bytes as they come on the wire (`wire_most`, told by the
+/// streams' `on_wire_bytes`: `wire`) and its pieces handed on, decoded (`piece_most`); 0, no bound. Past either, it is
+/// let go of at once and ends `TOO_LONG`, whatever its read says after.
+pub struct ReadCap {
+  wire_most : Int
+  piece_most : Int
+  mut wire_seen : Int
+  mut pieces_seen : Int
+  mut over : Bool
+  past : effect::Deferred[Unit]
+}
+
+pub fn ReadCap::new(wire_most : Int, piece_most : Int) -> ReadCap {
+  ReadCap::{ wire_most, piece_most, wire_seen: 0, pieces_seen: 0, over: false, past: effect::Deferred::new() }
+}
+
+/// A JSON answer's bounds: the mesh's whole reply on the wire (`mesh::max_body`), what it may decode to
+/// (`STATION_DECODE_MOST`).
+fn ReadCap::json() -> ReadCap {
+  ReadCap::new(mesh::max_body, STATION_DECODE_MOST)
+}
+
+fn ReadCap::past_it(self : ReadCap) -> Unit {
+  if !self.over {
+    self.over = true
+    let _ = self.past.fail(effect::EffectError::Custom(TOO_LONG))
+  }
+}
+
+/// `n` bytes more came on the wire (the streams' `on_wire_bytes`).
+pub fn ReadCap::wire(self : ReadCap, n : Int) -> Unit {
+  if self.over {
+    return
+  }
+  if self.wire_most > 0 && n > self.wire_most - self.wire_seen {
+    self.past_it()
+    return
+  }
+  self.wire_seen = self.wire_seen + n
+}
+
+/// Whether a piece of `n` bytes may be handed on (false: past it, the read let go of).
+fn ReadCap::take(self : ReadCap, n : Int) -> Bool {
+  if self.over {
+    return false
+  }
+  if self.piece_most > 0 && n > self.piece_most - self.pieces_seen {
+    self.past_it()
+    return false
+  }
+  self.pieces_seen = self.pieces_seen + n
+  true
+}
+
 /// What a request read as it comes says once it was silent too long (as the transports' own failures are said).
 pub let IDLE_TIMEOUT : String = "idle_timeout"
 
@@ -149,6 +206,7 @@ pub fn read_within_k(
   json : Bool = false,
   bounded : Bool = true,
   may : () -> Bool = fn() -> Bool { true },
+  cap : ReadCap = ReadCap::new(0, 0),
 ) -> Unit {
   // (one handed on as it comes, a preview's stream, waits as long as it is open: `requests.ts` `previewStream`)
   if !bounded {
@@ -166,6 +224,8 @@ pub fn read_within_k(
   let rt = effect::runtime()
   let last : Array[Int64] = [rt.now()]
   let headed : Array[Bool] = [false]
+  // (ended, or past what it may hold: what the read says after is dropped)
+  let ended : Array[Bool] = [false]
   effect::race_first_k(
     fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
       if !may() {
@@ -178,26 +238,51 @@ pub fn read_within_k(
         headers,
         body,
         fn(s : Int, h : Array[(String, String)]) -> Unit {
+          if ended[0] || cap.over {
+            return
+          }
           headed[0] = true
           last[0] = rt.now()
           on_head(s, h)
         },
         fn(piece : Bytes) -> Unit {
+          if ended[0] {
+            return
+          }
           last[0] = rt.now()
+          // (past what it may hold: the read let go of now, as the mesh's `rest_k` lets go of a reply's)
+          if !cap.take(piece.length()) {
+            ended[0] = true
+            return
+          }
           if piece.length() > 0 { on_piece(piece) }
         },
         done,
       )
     },
-    fn(done : (effect::Exit[Unit]) -> Unit) -> Unit { idle_watch_k(last, headed, head_ms, body_ms, done) },
-    k,
+    fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      effect::race_first_k(
+        fn(d : (effect::Exit[Unit]) -> Unit) -> Unit { idle_watch_k(last, headed, head_ms, body_ms, d) },
+        fn(d : (effect::Exit[Unit]) -> Unit) -> Unit { cap.past.wait_k(d) },
+        done,
+      )
+    },
+    fn(ex : effect::Exit[Unit]) -> Unit {
+      ended[0] = true
+      // (past what it may hold, though its read ended first in the same turn: never its cut-off part as the whole)
+      if cap.over {
+        k(effect::Exit::Failed(effect::EffectError::Custom(TOO_LONG)))
+      } else {
+        k(ex)
+      }
+    },
   )
 }
 
 /// Collect a JSON response with the same idle deadline for its head and each piece of its body.
 fn read_json_reply_k(
   streams : StationStreams, method_name : String, path : String, headers : Array[(String, String)], body : Bytes,
-  k : (effect::Exit[HttpReply]) -> Unit, may : () -> Bool,
+  k : (effect::Exit[HttpReply]) -> Unit, may : () -> Bool, cap : ReadCap = ReadCap::json(),
 ) -> Unit {
   let head : Array[(Int, Array[(String, String)])] = [(0, [])]
   let pieces : Array[Bytes] = []
@@ -211,12 +296,43 @@ fn read_json_reply_k(
           let (status, hs) = head[0]
           k(effect::Exit::Succeeded(HttpReply::{ status, headers: hs, body: join_pieces(pieces) }))
         }
-        effect::Exit::Failed(error) => k(effect::Exit::Failed(error))
-        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        effect::Exit::Failed(error) => {
+          pieces.clear()
+          k(effect::Exit::Failed(error))
+        }
+        effect::Exit::Interrupted => {
+          pieces.clear()
+          k(effect::Exit::Interrupted)
+        }
       }
     },
-    json=true, may=may,
+    json=true, may=may, cap=cap,
   )
+}
+
+/// `read_json_reply_k` in a task of its own on `rt` (named `label`), so it can be cut short (`RequestHandle::cancel`:
+/// its caller answered `Interrupted` at once, the read let go of as its task is interrupted). `may`: asked as it is
+/// sent; false, nothing is sent and it answers `Interrupted`.
+fn read_json_cancelable_k(
+  rt : effect::Runtime, label : String, streams : StationStreams, method_name : String, path : String,
+  headers : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit, may : () -> Bool,
+  cap : ReadCap = ReadCap::json(),
+) -> RequestHandle {
+  let h = RequestHandle::{ over: false, fiber: None, k: Some(k) }
+  let fiber = rt.fork_quiet_named(label, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    if h.over {
+      fk(effect::Exit::Succeeded(()))
+      return
+    }
+    read_json_reply_k(streams, method_name, path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+      h.settle(ex)
+      fk(effect::Exit::Succeeded(()))
+    }, may, cap=cap)
+  })
+  if !h.over && !fiber.is_done() {
+    h.fiber = Some(fiber)
+  }
+  h
 }
 
 let HUB_WAKE_FORBIDDEN : String = "station_wake_forbidden"

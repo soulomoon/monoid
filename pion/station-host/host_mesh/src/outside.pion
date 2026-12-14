@@ -9,6 +9,15 @@ pub let OUTSIDE_METHODS : Array[String] = [
   "describe", "xshare.list", "xshare.roster", "xshare.changed", "session.read", "session.file", "session.put", "session.message",
 ]
 
+// What crosses between an account pool and its consumer across workspaces (share/pool.ts OUTSIDE_SHARE_METHODS:
+// POOL_HOST_TELLS and POOL_CONSUMER_ASKS), answered by the part serving `share.` (host_upkeep `share_pool.pion`).
+// Never `share.take`, `share.borrow`, `share.put` or `share.autoChats`.
+pub let OUTSIDE_SHARE_METHODS : Array[String] = [
+  "share.changed", "share.slots", "share.copilotInvalidate",
+  "share.list", "share.version", "share.get", "share.lend", "share.status", "share.slotClaim", "share.slotRelease", "share.slotRenew",
+  "share.copilotLease", "share.quotaReset",
+]
+
 // The stations of other workspaces this one may ask, each with the workspace it is asked in (`station\nworkspace`),
 // `owed` (stations still owed an outbound `xshare.changed { gone: true }` removal notice — outbound dial for that
 // method alone, never inbound admission or other outbound requests), `read_grants` (per-chat `(peer, as_ws, chat)`
@@ -16,13 +25,15 @@ pub let OUTSIDE_METHODS : Array[String] = [
 // authorized to spool outside `session.put` bodies: `0L` for in-flight reply sends, else expiry timestamp in ms).
 pub struct Reaches {
   pairs : Mutex[Map[String, Bool]]
+  // An account pool's targets and those owed its `gone` (share/index.ts `reachesOutside`), apart from xshare's `pairs`.
+  pool : Mutex[Map[String, Bool]]
   owed : Mutex[Map[String, Bool]]
   read_grants : Mutex[Map[String, Bool]]
   put_grants : Mutex[Map[String, Int64]]
 }
 
 pub fn Reaches::new() -> Reaches {
-  Reaches::{ pairs: Mutex::new(Map::new()), owed: Mutex::new(Map::new()), read_grants: Mutex::new(Map::new()), put_grants: Mutex::new(Map::new()) }
+  Reaches::{ pairs: Mutex::new(Map::new()), pool: Mutex::new(Map::new()), owed: Mutex::new(Map::new()), read_grants: Mutex::new(Map::new()), put_grants: Mutex::new(Map::new()) }
 }
 
 fn reach_key(station : String, ws : String) -> String { station + "\n" + ws }
@@ -55,7 +66,28 @@ pub fn Reaches::has(self : Reaches, station : String, ws : String) -> Bool {
   let pairs = self.pairs.lock()
   let found = pairs.get(reach_key(station, ws)).unwrap_or(false)
   self.pairs.unlock()
-  found
+  if found { return true }
+  let pool = self.pool.lock()
+  let pooled = pool.get(reach_key(station, ws)).unwrap_or(false)
+  self.pool.unlock()
+  pooled
+}
+
+// The account pool's `(station, workspace)` pairs now, in place of those before; `true` when one was removed.
+pub fn Reaches::set_pool(self : Reaches, pairs : Array[(String, String)]) -> Bool {
+  let now : Map[String, Bool] = Map::new()
+  for p in pairs {
+    let (station, ws) = p
+    if station != "" && ws != "" { now.set(reach_key(station, ws), true) }
+  }
+  let prev = self.pool.lock()
+  let mut shrunk = false
+  for k in prev.keys() {
+    if !now.get(k).unwrap_or(false) { shrunk = true; break }
+  }
+  self.pool.set(now)
+  self.pool.unlock()
+  shrunk
 }
 
 pub fn Reaches::set_owed(self : Reaches, pairs : Array[(String, String)]) -> Unit {
@@ -166,6 +198,14 @@ pub fn PlaneInbox::reach(self : PlaneInbox, pairs : Array[(String, String)], owe
   }
 }
 
+// The account pool's targets this station reaches (host_upkeep `share_pool.pion`): when the set shrinks, wakes the plane
+// to cut revoked in-flight outside exchanges at once.
+pub fn PlaneInbox::reach_pool(self : PlaneInbox, pairs : Array[(String, String)]) -> Unit {
+  if self.reach.set_pool(pairs) {
+    let _ = self.input.send(PlaneMessage::ReachShrunk)
+  }
+}
+
 // Per-chat read/file authorization triples `(peer, as_ws, chat)` now.
 // When the set shrinks, wakes the plane to cut revoked in-flight outside exchanges immediately.
 pub fn PlaneInbox::reach_read(self : PlaneInbox, grants : Array[(String, String, String)]) -> Unit {
@@ -195,7 +235,7 @@ pub fn PlaneInbox::serve_outside(self : PlaneInbox, queue : PeerQueue, wake : In
 // is one open to them. `bytes`: whether bytes follow its head (a file staged for a chat, `session.put`, alone).
 fn outside_admits(store : station_cloud::CloudStore, self_id : String, served : Bool, ws : String, peer : String, method : String, bytes : Bool, secs : Int64) -> Bool {
   if !served || !store.peers_current || store.removed() || store.home().is_none() || peer == self_id { return false }
-  if !OUTSIDE_METHODS.contains(method) || (bytes && method != "session.put") { return false }
+  if !(OUTSIDE_METHODS.contains(method) || OUTSIDE_SHARE_METHODS.contains(method)) || (bytes && method != "session.put") { return false }
   if store.rig_in(ws).is_some() { return false }
   for m in store.full_memberships(secs.to_double()) {
     if m.workspace == ws { return true }
@@ -280,7 +320,13 @@ fn outside_still(store : station_cloud::CloudStore, reach : Reaches, q : Exchang
 // A request of a station no workspace here admits for it, or of one asking in a workspace it is not of here: heard as
 // another workspace's (`outside_admits`) by the part keeping the shares, else refused as ever.
 fn Plane::outside_request(self : Plane, q : Exchange, env : station_mesh::PeerRequestEnvelope, method : String, secs : Int64) -> Unit {
-  let (queue, wake) = match self.net.outside {
+  // (an account pool's ask: the part serving `share.`, never xshare's)
+  let part = if OUTSIDE_SHARE_METHODS.contains(method) {
+    match select_sink(self.net.sinks, method) { Some(sink) => Some((sink.queue, sink.wake)); None => None }
+  } else {
+    self.net.outside
+  }
+  let (queue, wake) = match part {
     Some(o) if outside_admits(self.client.store, self.client.key.id, true, env.workspace, q.peer, method, env.has_bytes, secs) => o
     _ => { self.reply(q, station_mesh::encode_peer_answer_err("peer not admitted", true), None); return }
   }

@@ -1,7 +1,7 @@
 // The station's and its runtimes' versions read again, one of them updated, or a runtime removed: the station's own business, for a
 // workspace's owner or admin (admin/mod.rs `updates_for`). Each answers the versions as they are after it (the
 // overview's `updates` says them too). A station with nothing to update (tests, a part not made) answers 404.
-import { type Request, type Answer, error, ok, Refused, input } from "../request.ts";
+import { type Request, type Answer, error, ok, refusedAnswer, Refused, input, thrownRefusal } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import { tr } from "../../ops/i18n.ts";
@@ -12,6 +12,12 @@ import { channelOfId } from "../../updates/versions.ts";
 export type UpdatesDeps = { updates?: Updates | null };
 
 
+
+const FEED_KEYS = new Set([
+  "station.refused.update.feedInvalid",
+  "station.refused.update.feedStatus",
+  "station.refused.update.feedUnreachable",
+]);
 
 /// Whether they manage the workspace (its owner or an admin).
 const manages = (r: Request) => managesStation(r.viewer);
@@ -26,11 +32,12 @@ export const routes = ({ updates }: UpdatesDeps): Route[] => {
         await f(updates, r);
       } catch (e) {
         if (e instanceof Refused) throw e;
-        throw new Refused(400, (e as Error).message);
+        throw thrownRefusal(e, 400);
       }
       return ok(updates.get(r.lang));
     } catch (e) {
-      if (e instanceof Refused) return error(e.status, e.message);
+      // A code only for the feed's own (FEED_KEYS); the rest, text alone.
+      if (e instanceof Refused) return FEED_KEYS.has(e.errorCode?.key ?? "") ? refusedAnswer(e) : error(e.status, e.message);
       return error(500, (e as Error).message);
     }
   };

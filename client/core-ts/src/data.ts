@@ -7,36 +7,57 @@
 // out; each database's writer says which topics a burst changed, and the store pushes what changed (keyed deltas).
 import { Deferred, Effect, Fiber, Queue, Semaphore } from "effect";
 import { OVERVIEW_CHAT, OVERVIEW_PROFILED, OVERVIEW_SETTINGS, ROOM_BACK_PAGES } from "./db/schema.ts";
+import { usageDetails } from "./db/usage-days.ts";
 import { CLOSED_JOBS_KEPT } from "./db/jobs.ts";
-import { AccountDb, LIST_OF, MD_SHOWN_EVERY, foundOf, type ChatFound, type Changes, type Derive, type HeadRow, type ListKind, type LogTable, type MdPut, type MovedTo, type RowChange, frozen } from "./db/account.ts";
+import { Maint, type MaintEvent, type Quiet, type Task, errorKind, keptKey, keptOf, specOf } from "./db/maintenance.ts";
+import { AccountDb, LIST_OF, MD_SHOWN_EVERY, foundOf, type ChatFound, type Changes, type Derive, type HeadRow, type ListKind, type LogTable, type MdPut, type MovedTo, type ProfilePaceRecord, type RowChange, frozen } from "./db/account.ts";
+import {
+  chatFindOutsideFallback,
+  chatFindRankedFallback,
+  chatFindRecentFallback,
+  type ChatFindHit,
+  type ChatFindMaker,
+} from "./db/chat-find.ts";
 import type { SharedMarkKind, SharedMarksSnapshot, SharedMeta, SharedSyncTags } from "./db/chats.ts";
 import type { SyncTagRecord } from "./db/docs.ts";
 import { KEPT as BESIDE, type AnyKept, type Kept, type Maker, type Owner } from "./db/kept.ts";
 import {
   CHAT_READS,
+  JOB_CHAT_READS,
   chatKeys,
   chatWindowRowCompare,
+  visibleWindow,
   matchesChatGroupLatest,
   matchesChatWindow,
   type ChatGroupLatestMatchSpec,
   type ChatKeys,
   type ChatRead,
+  type NamedMany,
   type ChatWindowFilter,
   type ChatWindowMatchSpec,
   type ReadKey,
 } from "./db/chat-reads.ts";
-import type { Host, Sql, SqlRow, SqlValue } from "./host.ts";
+import type { Host, Sql, SqlBudget, SqlRow, SqlValue } from "./host.ts";
 import { HostError, SqlError, sqlError } from "./host.ts";
 import { olderMdKeys, type MdStore } from "./markdown.ts";
 import { topicKey, type Topic } from "./protocol.ts";
 import { Marks, signal, tracking, untracked, type Source as ReactiveSource } from "./reactive.ts";
 import type { Runner } from "./runtime.ts";
 import { equal, get, isObject, parseJson, toJsonBytes, u64 } from "./util.ts";
+import { readingsOf } from "./overview-readings.ts";
 import * as model from "./shapes/model.ts";
+import { MODEL_DELTA_FIELDS, exactModelKey, modelNames, mergeModelPatches, modelReplacements, type ModelPatch } from "./profile-model-edits.ts";
 import { worded, type SharedSidecar, type Words } from "./chat-row.ts";
 import { rowWords, type Marks as StationMarks } from "./station/rows-made.ts";
 import { ofAddress } from "./workspace.ts";
+import { connectPlatforms } from "./present.ts";
+import { VERIFIED_KEPT_MOST } from "./vault/verified.ts";
 import { glanced } from "./work.ts";
+
+function trimVerified(t: Record<string, unknown>): void {
+  const keys = Object.keys(t);
+  for (let i = 0; i < keys.length - VERIFIED_KEPT_MOST; i++) delete t[keys[i]!];
+}
 
 export { frozen };
 export type { ChatWindowFilter, ListKind, RowChange };
@@ -66,7 +87,7 @@ export const HEARD_FLUSH_MS = 5_000;
 export const TRANSCRIPT_FLUSH_MS = 2_000;
 
 /// The topics whose values are held here.
-const HELD = new Set(["workspace", "overview", "session", "chatRows", "sessions", "threads", "archivedRows", "jobs", "job", "slackApp", "stationUsage", "loginSessions", "admin", "draft", "prefs", "drive", "drivePlace"]);
+const HELD = new Set(["workspace", "overview", "session", "chatRows", "sessions", "threads", "archivedRows", "jobs", "job", "slackApp", "stationUsage", "loginSessions", "draft", "prefs", "drive", "drivePlace"]);
 
 /// What a folder of a station's drive is kept as among the station's documents (the `drive` topic).
 export const driveDoc = (root: string, path: string) => `drive\n${root}\n${path}`;
@@ -107,6 +128,10 @@ export function dbName(sub: string): string {
 /// (`verified`: signatures checked on this device, vault/verified.ts; `keys`: this device's own keys' public halves as last read,
 /// shown while they are read again at start, views/lock.ts `KEYS_SHOWN`)
 export const DEVICE_TABLES = ["prefs", "changelog", "choice", "chat_ref", "drive_place", "verified", "keys", "auth"] as const;
+/// The record (by the approving account's sub) and the account document it is kept as: the new devices approved face to
+/// face whose approval did not finish (views/pair.ts).
+export const PAIR_PENDING_TABLE = "pairPending";
+export const PAIR_PENDING_DOC = "pair-pending-joins";
 export type DeviceTable = (typeof DEVICE_TABLES)[number];
 
 /// Compact immutable snapshot of the recovery-relevant fields read from disk `device/choice` before in-memory
@@ -229,6 +254,7 @@ class Device {
           merged[key] = cur[key];
         }
       }
+      if (table === "verified" && this.#dirty.has("verified")) trimVerified(merged);
       this.#tables.set(table, merged);
     }
     if (this.#dirty.has(table)) Queue.offerUnsafe(this.#writes, table);
@@ -318,6 +344,10 @@ class Device {
             this.#tables.set("auth", merged);
           }
         }
+      }
+      if (table === "verified") {
+        const t = this.#tables.get("verified");
+        if (t) trimVerified(t);
       }
       const seq = this.#tableSeq.get(table) ?? 0;
       const bytes = toJsonBytes(this.#tables.get(table) ?? {});
@@ -432,8 +462,9 @@ const KEPT_CHECK_MS = 10_000;
 const KEPT_FULL_BACKOFF_MS = 10 * 60_000;
 /// Minimum interval between runtime room-reclamation runs triggered by eviction (startup always runs once).
 const ROOM_BACK_EVERY_MS = 5 * 60_000;
-/// How many jobs over one step of letting them go looks at (`#pruneClosedJobs`): a transaction of a few hundred rows.
-export const CLOSED_JOBS_STEP = 500;
+/// How many jobs over one step of letting them go looks at at most (`jobs.prune`, db/maintenance.json): a transaction
+/// of a few hundred rows.
+export const CLOSED_JOBS_STEP = specOf("jobs.prune").n;
 
 /// What a database's state says through the `status` topic: a burst not written for want of room, a database a newer
 /// core wrote (read only), one another process holds.
@@ -466,7 +497,24 @@ function rescue(sql: Sql): Rescued {
       // Unreadable: lost with the file.
     }
   }
+  // (and the text of every outbox row that could not be read, set aside beside them: `docs.ts` `#outboxAside`)
+  try {
+    out.push(["meta", ["key", "value"], sql.all(RESCUED_ASIDE)]);
+  } catch {
+    // Unreadable: lost with the file.
+  }
   return out;
+}
+
+/// What of `meta` a rebuild keeps (`account_recovery.pion` `rescued_aside_sql`): an unreadable outbox row's text.
+const RESCUED_ASIDE = "SELECT key, value FROM meta WHERE key LIKE 'outbox-aside:%'";
+
+/// A document the database keeps that SQLite cannot read as JSON (`malformed JSON`), met by what opening it makes of its
+/// rows (a chat's columns, its tags, its agents): it is not as it was written, so it is made again as a damaged one is,
+/// what this device did itself kept (`account_recovery.pion` `unreadable_rows`). Said only of an open: none of its
+/// statements is given anything from outside, so the document is the database's own.
+function unreadableRows(error: SqlError): SqlError {
+  return error.kind === "other" && /malformed JSON/.test(error.message) ? new SqlError(error.message, "corrupt") : error;
 }
 
 /// An account's database as the core uses it: a damaged file (SQLITE_CORRUPT, SQLITE_NOTADB) found by any statement is
@@ -475,9 +523,44 @@ class Watched implements Sql {
   readonly #inner: Sql;
   readonly #onDamaged: (error: SqlError) => void;
 
+  get entryGeneration(): number | undefined { return this.#inner.entryGeneration; }
+
+  /// The host's budgets, carried where it has them (host-of.ts `Sql.allWithin`, `runWithin`, `step`): what the
+  /// database keeps up runs under them (db/maintenance.ts), damage found by them told as by any statement.
+  readonly allWithin?: Sql["allWithin"];
+  readonly runWithin?: Sql["runWithin"];
+  readonly step?: Sql["step"];
+
   constructor(inner: Sql, onDamaged: (error: SqlError) => void) {
     this.#inner = inner;
     this.#onDamaged = onDamaged;
+    if (inner.allWithin) {
+      this.allWithin = (budget, sql, params) => {
+        try {
+          return inner.allWithin!(budget, sql, params);
+        } catch (e) {
+          return this.#saw(e);
+        }
+      };
+    }
+    if (inner.runWithin) {
+      this.runWithin = (budget, sql, params) => {
+        try {
+          return inner.runWithin!(budget, sql, params);
+        } catch (e) {
+          return this.#saw(e);
+        }
+      };
+    }
+    if (inner.step) {
+      this.step = <T>(budget: SqlBudget, fn: () => T) => {
+        try {
+          return inner.step!(budget, fn);
+        } catch (e) {
+          return this.#saw(e);
+        }
+      };
+    }
   }
 
   #saw(e: unknown): never {
@@ -525,7 +608,7 @@ export const rowsRead: { count: number; by?: Map<string, number> } = { count: 0 
 /// An account's database opened, or why not (`sql`: the file opened, its tables not read).
 type Opened = { db: AccountDb; sql: Sql } | { db: null; sql: Sql | null; error: SqlError | HostError };
 
-const NO_DERIVE: Derive = { tone: () => null, asks: () => false, state: () => null, watched: () => false };
+const NO_DERIVE: Derive = { tone: () => null, asks: () => false, state: () => null, watched: () => false, waiting: () => false };
 /// Every declared read of the chat table (db/chat-reads.ts).
 const CHAT_READ_LIST: readonly ChatRead<never>[] = Object.values(CHAT_READS) as readonly ChatRead<never>[];
 /// Direct string key for a declared chat read (avoids allocating a Topic object and `toJson` key-sorting).
@@ -557,7 +640,7 @@ const CHAT_ANSWERS_KEPT = 1024;
 /// or archiving/renaming 1 sub-chat queries SQLite only for the changed/new pairs rather than all N pairs.
 const NAMED_PAIRS_KEPT = 2048;
 
-type NamedBest = { station: string; archived: boolean; id: string; ord: number; title: string | null; thread: number | null; archivedMark: boolean };
+type NamedBest = { station: string; archived: boolean; id: string; ord: number; title: string | null; thread: number | null; archivedMark: boolean; mine: boolean };
 
 type WindowCacheEntry = ChatWindowMatchSpec & {
   readonly db: AccountDb;
@@ -614,7 +697,15 @@ function namedBefore(a: { archived: boolean; id: string }, aOrd: number, b: { ar
   return a.id < b.id;
 }
 
-export type OpenTiming = { openMs: number; ensureMs: number; importMs: number };
+/// What opening the databases at a start took, ms: `ensureMs` the `AccountDb` constructors whole, `steps` each of their
+/// steps summed by name (`AccountDb.openSteps`), said as `stillfail.ensure.<step>` of `core.start` (core.ts).
+export type OpenTiming = { openMs: number; ensureMs: number; importMs: number; steps?: Record<string, number> };
+
+/// Each step of an opened database added to `timing.steps`.
+function addSteps(timing: OpenTiming, db: AccountDb): void {
+  const steps = (timing.steps ??= {});
+  for (const [step, ms] of Object.entries(db.openSteps)) steps[step] = (steps[step] ?? 0) + ms;
+}
 
 export class Data {
   readonly #host: Host;
@@ -652,6 +743,9 @@ export class Data {
   readonly #chatsChanged: ((station: string, changes: RowChange[], first: boolean) => void)[] = [];
   /// What reads what is kept of a thread's or a session's read Markdown (`mdStore`), by `station of`.
   readonly #mdSeen = new Marks();
+  /// Moved as every chat kept was let go of (`clearAllKept`): a Markdown store made before reads the device again.
+  #mdGen = 0;
+  readonly #clearedAllHeard: (() => void)[] = [];
   /// The trees read and shown since they were last written (`flushMd`), by station: what showing a chat would write,
   /// written after what pages wait for, never as it is shown (with `#shownWrites`).
   readonly #mdPending = new Map<string, { puts: Map<string, MdPut>; touches: Map<string, number> }>();
@@ -668,7 +762,7 @@ export class Data {
   /// Each declared read's answer as its statement gave it, by its database, statement and parameters, with the
   /// revisions of its keys it was read at (`at`): taken again, no statement run, while those are the same (#chatRows).
   readonly #chatAnswers = new Map<string, { at: string; rows: readonly SqlRow[] }>();
-  /// Per-pair cache for `chatNamedMany` / `chatLinkedMany`, validated by each pair's `#queryReads` revision and its
+  /// Per-read, per-pair cache for chat links and jobs, validated by each pair's `#queryReads` revision and its
   /// station's `$station-reset` revision so incremental growth or 1-chat edits query SQLite only for stale pairs.
   readonly #namedPairs = new Map<string, { rev: number; resetRev: number; best: NamedBest | null }>();
   /// Per-query live top-K window caches (`chatWindow`), auto-cleaned when no reactive view reads them.
@@ -683,7 +777,11 @@ export class Data {
   readonly #archiveFilters = new Map<string, { db: AccountDb; rev: number; projects?: readonly [string, number][]; tags?: readonly [string, number][] }>();
   readonly #listReads = new Map<string, { signal: ReactiveSource<boolean>; station: string; kind: ListKind }>();
   readonly #slackNamesReads = new Map<string, { signal: ReactiveSource<number>; revision: number; names: [string, string][]; sawDifferent: boolean }>();
-  readonly #modelEdits = new Map<string, { models?: unknown; disabledModels?: unknown; changed: unknown[] }>();
+  /// Each station's readings held over its overview kept (`overview-readings.ts`), never written, and the overview
+  /// shown of them, made again only as either moves.
+  readonly #readings = new Map<string, Readonly<Record<string, unknown>>>();
+  readonly #readingsShown = new Map<string, { kept: unknown; readings: unknown; shown: unknown }>();
+  readonly #modelEdits = new Map<string, readonly ModelPatch[]>();
   /// How the views make what is kept beside a record (makes; db/kept.ts).
   readonly #makers = new Map<AnyKept, Maker<unknown>>();
   /// Sign-ins for new profiles as their station answered a step of them (`login.new`, `login.code`), by station and
@@ -726,24 +824,13 @@ export class Data {
   readonly #kept: number | undefined;
   readonly #phone: () => boolean;
   readonly #shown = new Map<string, number>();
-  /// A room check already running for an account; writes during it do not start another one.
-  readonly #keeping = new Set<AccountDb>();
-  /// Accounts letting go of jobs over past what is kept (`#pruneClosedJobs`).
-  readonly #pruningJobs = new Set<AccountDb>();
-  #pruneWaiters: Deferred.Deferred<void>[] = [];
-  /// Accounts currently giving unused pages back to the device (`#giveBackRoom`).
-  readonly #givingBack = new Set<AccountDb>();
-  /// Accounts building deferred `LOG_NUMBERS` indexes in the background (`#ensureLogNumbers`).
-  readonly #indexingLogs = new Set<AccountDb>();
-  #logIndexWaiters: Deferred.Deferred<void>[] = [];
   /// Per-db backoff timestamp when the transcripts that may not go alone exceed the room.
   readonly #keptUntil = new WeakMap<AccountDb, number>();
-  /// Last time runtime eviction ran `#giveBackRoom` for each db.
+  /// Last time letting transcripts go gave the room back for each db (`room.trim`).
   readonly #gaveBackAt = new WeakMap<AccountDb, number>();
   /// The databases a transcript was left as it was for want of room in (`transcriptOverBudget`): told once they have
   /// room again (`onRoomAgain`), as any commit finds it.
   readonly #roomOwed = new Set<AccountDb>();
-  #roomWaiters: Deferred.Deferred<void>[] = [];
   #keptAt = -Infinity;
 
   constructor(host: Host, runner: Runner, options: DataOptions) {
@@ -930,6 +1017,11 @@ export class Data {
       if (explicitlyRemoved) for (const sub of explicitlyRemoved) if (!subs.includes(sub)) removed.add(sub);
       this.#order = [...subs];
       this.#ordered = true;
+      // (an account let go of: every station's readings held go, told again within seconds)
+      if (removed.size > 0) {
+        this.#readings.clear();
+        this.#readingsShown.clear();
+      }
       for (const sub of removed) {
         this.#deferred.delete(sub);
         this.#subGen.set(sub, (this.#subGen.get(sub) ?? 0) + 1);
@@ -972,6 +1064,7 @@ export class Data {
                 if (db) {
                   me = db.accountDoc("me");
                   this.#dbs.delete(sub);
+                  this.#stopMaint(db);
                   this.#setNote(sub, null);
                   db.close();
                 } else {
@@ -1059,7 +1152,8 @@ export class Data {
             unstored = sql;
             const tEnsure = timing ? this.#host.monotonicMs() : 0;
             try {
-              db = new AccountDb(sub, name, sql, this.#runner, this.#derive);
+              db = new AccountDb(sub, name, sql, this.#runner, this.#derive, timing ? () => this.#host.monotonicMs() : undefined);
+              if (timing) addSteps(timing, db);
               this.#ephemeral.add(db);
               unstored = db;
             } catch (e) {
@@ -1081,7 +1175,10 @@ export class Data {
           db.onCommit = (changes) => this.#committed(db, changes);
           if (this.onReplay) db.onReplay = (affected) => this.onReplay?.((station) => this.of(station) === db && affected(station));
           for (const [d, maker] of this.#makers) db.kept.made(d, maker);
-          db.onFull = (full, error) => this.#setNote(sub, full ? { kind: "full", detail: error } : null);
+          db.onFull = (full, error) => {
+            this.#setNote(sub, full ? { kind: "full", detail: error } : null);
+            if (!full) this.#maints.get(db)?.wake();
+          };
           // Run legacy import before publishing `db` to `#dbs`, so sign-out cannot close `db` mid-import.
           const tImp = timing ? this.#host.monotonicMs() : 0;
           yield* this.onOpened(db);
@@ -1095,10 +1192,8 @@ export class Data {
           unstored = null;
           this.#setNote(sub, note);
           this.onPublished(db);
+          this.#startMaint(db);
           this.#keepWithin(db);
-          this.#ensureLogNumbers(db);
-          this.#giveBackRoom(db);
-          this.#pruneClosedJobs(db);
           this.#tellAll();
           return db;
         }),
@@ -1117,12 +1212,15 @@ export class Data {
       const sql = opened.success;
       const tEnsure = timing ? this.#host.monotonicMs() : 0;
       try {
-        const db = new AccountDb(sub, name, new Watched(sql, (error) => this.#sawDamage(name, error)), this.#runner, this.#derive);
-        if (timing) timing.ensureMs += this.#host.monotonicMs() - tEnsure;
+        const db = new AccountDb(sub, name, new Watched(sql, (error) => this.#sawDamage(name, error)), this.#runner, this.#derive, timing ? () => this.#host.monotonicMs() : undefined);
+        if (timing) {
+          timing.ensureMs += this.#host.monotonicMs() - tEnsure;
+          addSteps(timing, db);
+        }
         return { db, sql };
       } catch (e) {
         if (timing) timing.ensureMs += this.#host.monotonicMs() - tEnsure;
-        return { db: null, sql, error: sqlError(e) };
+        return { db: null, sql, error: unreadableRows(sqlError(e)) };
       }
     });
   }
@@ -1267,7 +1365,10 @@ export class Data {
         this.onRoomAgain((station) => this.of(station) === db);
       }
     }
-    if (db.closedJobsWritten() >= CLOSED_JOBS_KEPT) this.#pruneClosedJobs(db);
+    const maint = this.#maints.get(db);
+    if (maint !== undefined && db.closedJobsWritten() >= CLOSED_JOBS_KEPT && !maint.has("jobs.prune")) this.#prune(db, maint);
+    // (a write written again after one that failed: an executor paused for it goes on)
+    maint?.wake();
     if (changes.logs.size > 0) {
       const now = this.#host.nowMs();
       if (now - this.#keptAt >= KEPT_CHECK_MS) {
@@ -1284,8 +1385,6 @@ export class Data {
     const slackStations = new Set<string>();
     for (const [table, station, id] of changes.logs.values()) {
       this.#tellQuery({ topic: "$log", table, station, id });
-      // (what is found of what was said on the station: a search's)
-      if (table === "entry") this.#tellQuery({ topic: "$said", station });
       if (table === "slack") {
         this.#tellQuery({ topic: "$slack-said", station, session: id });
         slackStations.add(station);
@@ -1345,7 +1444,7 @@ export class Data {
             row.id,
             value,
             markedRead && !row.archived && (tone !== null || asks),
-            { state: this.#derive.state(value), watched: this.#derive.watched(value), tone, asking: !row.archived && (tone === "wait" || asks) },
+            { state: this.#derive.state(value), watched: this.#derive.watched(value), waiting: this.#derive.waiting?.(value) ?? false, tone, asking: !row.archived && (tone === "wait" || asks) },
             ord ?? 0,
           );
         };
@@ -1588,13 +1687,24 @@ export class Data {
               break;
             }
           } else {
-            if (entry.rows.length === entry.limit && a.pinnedAt === null) {
-              const tail = entry.rows[entry.limit - 1]!;
-              const tailPin = typeof tail.cols[0] === "number";
-              const tailLa = typeof tail.cols[1] === "number" ? tail.cols[1] : 0;
-              if (tailPin || a.lastActive < tailLa) continue;
-            }
             if (pinSame && a.lastActive === b.lastActive && a.ord === b.ord) continue;
+            if (entry.rows.length === entry.limit) {
+              // An eligible row outside a full window can displace only its tail. Keep the old array
+              // intact and use the new cutoff for the very next change in this burst.
+              const next: ChatFound = { station, archived: a.archived, id, cols: [a.pinnedAt, a.lastActive, a.ord], record: undefined };
+              const tail = entry.limit - 1;
+              if (chatWindowRowCompare(next, entry.rows[tail]!, entry.place) >= 0) continue;
+              let lo = 0, hi = tail;
+              while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (chatWindowRowCompare(next, entry.rows[mid]!, entry.place) < 0) hi = mid;
+                else lo = mid + 1;
+              }
+              entry.rows = entry.rows.slice(0, tail);
+              entry.rows.splice(lo, 0, next);
+              touched = true;
+              continue;
+            }
             entry.dirty = true;
             touched = true;
             break;
@@ -1750,6 +1860,18 @@ export class Data {
     });
   }
 
+  /// Resolves ONLY once the account database for `sub` commits pending writes to SQLite; fails with `SqlError` on
+  /// rollback / disk full (or if no persistent database is open for `sub`).
+  writtenDurableForAccount(sub: string): Effect.Effect<void, SqlError> {
+    return Effect.suspend(() => {
+      const db = this.#dbs.get(sub);
+      if (db === undefined) return Effect.fail(new SqlError("account database unavailable", "other"));
+      // (one kept in memory alone, its file not opened, or read-only: nothing written to it outlives the app)
+      if (!this.isPersistentDb(db)) return Effect.fail(new SqlError("account database is not on disk", "other"));
+      return db.writtenDurable;
+    });
+  }
+
   // ── held topics ──
 
   /// A held topic's value, kept as it is (frozen: shared, the same object while it does not change); undefined while
@@ -1772,7 +1894,6 @@ export class Data {
       return this.verifiedOf(s("station"))?.draft(s("station"), s("chat"));
     }
     if (topic.topic === "loginSessions") return this.#dbs.get(s("account"))?.accountDoc("login_sessions");
-    if (topic.topic === "admin") return this.#dbs.get(s("account"))?.accountDoc(`admin/${s("list")}`);
     if (topic.topic === "workspace") return this.#ofWorkspace(s("workspace"))?.workspace(s("workspace"));
     const station = typeof topic.station === "string" ? topic.station : null;
     if (station === null) return undefined;
@@ -1783,9 +1904,9 @@ export class Data {
     switch (topic.topic) {
       case "overview":
         if (this.#overlaid(station)) return this.shown(topic);
-        return db.stationDoc(station, "overview");
+        return this.#rawOverview(topic);
       case "stationUsage":
-        return db.stationDoc(station, "usage");
+        return usageDetails(db, station);
       case "drive":
         return db.stationDoc(station, driveDoc(s("root"), s("path")));
       case "session":
@@ -1832,9 +1953,23 @@ export class Data {
     return false;
   }
 
+  /// The overview kept, its readings held over it (`overview-readings.ts`), as `{ ...overview, ...readings }`.
   #rawOverview(topic: Topic): unknown {
     const station = String(topic.station);
-    return this.of(station)?.stationDoc(station, "overview");
+    const kept = this.of(station)?.stationDoc(station, "overview");
+    const readings = this.#readings.get(station);
+    if (readings === undefined || !isObject(kept)) return kept;
+    const was = this.#readingsShown.get(station);
+    if (was !== undefined && was.kept === kept && was.readings === readings) return was.shown;
+    const shown = frozen({ ...kept, ...readings });
+    this.#readingsShown.set(station, { kept, readings, shown });
+    return shown;
+  }
+
+  /// A station's readings moved, nothing else of its overview: what reads its overview whole reads it again, and
+  /// nothing kept is made again (1:1 with `overview_readings.pion` `overview_readings_changed`).
+  #overviewReadingsWritten(station: string): void {
+    this.#tell({ topic: "overview", station });
   }
 
   /// Applies a top-level `overview-patch` (`set` / `del` / `profilesPatch`) onto the stored raw overview without baking
@@ -1847,20 +1982,31 @@ export class Data {
     profilesPatch: { set: readonly unknown[] } | null = null,
   ): boolean {
     const topic: Topic = { topic: "overview", station };
+    const kept = this.of(station)?.stationDoc(station, "overview");
     const prev = this.#rawOverview(topic);
-    if (!isObject(prev)) return false;
+    if (!isObject(prev) || !isObject(kept)) return false;
     let patchedProfiles: unknown[] | undefined;
     if (profilesPatch !== null && profilesPatch.set.length > 0) {
       if (del !== null && del.includes("profiles")) return false;
       const baseProfiles = set !== null && Object.prototype.hasOwnProperty.call(set, "profiles") ? set.profiles : prev.profiles;
       if (!Array.isArray(baseProfiles)) return false;
-      const nextProfiles = baseProfiles.slice();
+      const pending = new Map<string, unknown>();
       for (const item of profilesPatch.set) {
         if (!isObject(item) || typeof item.id !== "string" || item.id === "") return false;
-        const idx = nextProfiles.findIndex((p) => isObject(p) && p.id === item.id);
-        if (idx < 0) return false;
-        nextProfiles[idx] = item;
+        pending.set(item.id, item);
       }
+      // Only the first occurrence in the base is replaced. Never edit the held snapshot or the caller's set.
+      const nextProfiles = baseProfiles.slice();
+      for (let i = 0; i < baseProfiles.length; i++) {
+        const row = baseProfiles[i];
+        if (!isObject(row) || typeof row.id !== "string") continue;
+        const item = pending.get(row.id);
+        if (item === undefined) continue;
+        nextProfiles[i] = item;
+        pending.delete(row.id);
+        if (pending.size === 0) break;
+      }
+      if (pending.size > 0) return false;
       patchedProfiles = nextProfiles;
     }
     // (a station tells its machine's, disk's, processes' and copies' raw values with every patch, `OVERVIEW_REFRESH_KEYS`:
@@ -1870,6 +2016,19 @@ export class Data {
     const delSame = del === null || del.every((k) => !Object.prototype.hasOwnProperty.call(prev, k));
     const profilesPatchSame = patchedProfiles === undefined || (Object.prototype.hasOwnProperty.call(prev, "profiles") && equal(prev.profiles, patchedProfiles));
     if (setSame && delSame && profilesPatchSame) return true;
+    // (none but its readings moved: held over the overview kept, nothing written, `overview-readings.ts`)
+    const moved = patchedProfiles === undefined || (Object.prototype.hasOwnProperty.call(kept, "profiles") && equal(kept.profiles, patchedProfiles)) ? readingsOf(kept, set, del) : null;
+    if (moved !== null) {
+      const next: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(this.#readings.get(station) ?? {})) {
+        if ((set === null || !Object.prototype.hasOwnProperty.call(set, k)) && (del === null || !del.includes(k))) next[k] = v;
+      }
+      Object.assign(next, moved);
+      if (Object.keys(next).length === 0) this.#readings.delete(station);
+      else this.#readings.set(station, frozen(next));
+      this.#overviewReadingsWritten(station);
+      return true;
+    }
     const next: Record<string, unknown> = { ...prev };
     if (set !== null) for (const [k, v] of Object.entries(set)) next[k] = v;
     if (del !== null) for (const k of del) delete next[k];
@@ -1901,42 +2060,8 @@ export class Data {
     if (topic.topic === "overview" && isObject(value) && Array.isArray(value.profiles)) {
       for (const p of value.profiles) {
         if (!isObject(p)) continue;
-        const edit = this.#modelEdits.get(join([String(topic.station), typeof p.id === "string" ? p.id : ""]));
-        if (edit) {
-          p.modelsSaving = edit.changed as never;
-          const wasNamed: unknown[] = Array.isArray(p.named) ? p.named : [];
-          const wasDisabled: unknown[] = Array.isArray(p.disabledModels) ? p.disabledModels : [];
-          const nextNamed: unknown[] = edit.models !== undefined ? (Array.isArray(edit.models) ? edit.models : []) : wasNamed;
-          const nextDisabled: unknown[] = edit.disabledModels !== undefined ? (Array.isArray(edit.disabledModels) ? edit.disabledModels : []) : wasDisabled;
-          if (edit.models !== undefined) p.named = nextNamed as never;
-          if (edit.disabledModels !== undefined) {
-            if (nextDisabled.length > 0) p.disabledModels = nextDisabled as never;
-            else delete p.disabledModels;
-          }
-          const baseRest = (Array.isArray(p.models) ? p.models : []).filter((m) => !wasNamed.some((x) => equal(x, m)));
-          const removedNamedKeys = new Set(
-            wasNamed
-              .filter((x): x is string => typeof x === "string" && !nextNamed.some((n) => typeof n === "string" && model.same(n, x)))
-              .map(model.key),
-          );
-          const keptWasDisabled = wasDisabled.filter((m) => !(typeof m === "string" && removedNamedKeys.has(model.key(m))));
-          const checkModels = isObject(p.check) && Array.isArray(p.check.models) ? p.check.models : [];
-          const pool = [...nextNamed, ...baseRest, ...keptWasDisabled, ...checkModels];
-          const seen = new Set<string>();
-          const disKeys = new Set(nextDisabled.filter((m): m is string => typeof m === "string").map(model.key));
-          const merged: unknown[] = [];
-          for (const m of pool) {
-            if (typeof m === "string") {
-              const k = model.key(m);
-              if (seen.has(k) || disKeys.has(k)) continue;
-              seen.add(k);
-              merged.push(m);
-            } else if (!merged.some((x) => equal(x, m))) {
-              merged.push(m);
-            }
-          }
-          p.models = merged as never;
-        }
+        this.#overlayProfileModels(String(topic.station), p);
+
       }
     }
     if (topic.topic === "overview" && isObject(value)) {
@@ -1950,6 +2075,71 @@ export class Data {
       }
     }
     return value;
+  }
+
+  #overlayProfileModels(station: string, p: Record<string, unknown>): void {
+    const patches = this.#modelEdits.get(join([station, typeof p.id === "string" ? p.id : ""]));
+    if (patches === undefined) return;
+    if (patches.some((patch) => patch.modelPolicy !== undefined)) {
+      // A policy change may take a fresh catalog snapshot. Keep the confirmed selection visible until it arrives.
+      p.modelsSaving = [...new Set(patches.flatMap((patch) => MODEL_DELTA_FIELDS.flatMap((field) => modelNames(patch[field]))))];
+      return;
+    }
+    const keyOf = p.modelPolicy === "allowlist" ? exactModelKey : model.key;
+    const edit: ModelPatch = {};
+    let profile: unknown = p;
+    for (const patch of patches) {
+      const next = modelReplacements(profile, patch);
+      Object.assign(edit, next);
+      profile = {
+        modelPolicy: p.modelPolicy,
+        check: p.check,
+        named: next.models ?? get(profile, "named"),
+        disabledModels: next.disabledModels ?? get(profile, "disabledModels"),
+      };
+    }
+    const changed = new Set<unknown>();
+    const wasNamed: unknown[] = Array.isArray(p.named) ? p.named : [];
+    const wasDisabled: unknown[] = Array.isArray(p.disabledModels) ? p.disabledModels : [];
+    const nextNamed: unknown[] = edit.models !== undefined ? (Array.isArray(edit.models) ? edit.models : []) : wasNamed;
+    const nextDisabled: unknown[] = edit.disabledModels !== undefined ? (Array.isArray(edit.disabledModels) ? edit.disabledModels : []) : wasDisabled;
+    const symmetric = (before: unknown[], after: unknown[]) => {
+      const was = new Set(before);
+      const next = new Set(after);
+      for (const m of was) if (!next.has(m)) changed.add(m);
+      for (const m of next) if (!was.has(m)) changed.add(m);
+    };
+    if (edit.models !== undefined) {
+      symmetric(wasNamed, nextNamed);
+      p.named = nextNamed as never;
+    }
+    if (edit.disabledModels !== undefined) {
+      symmetric(wasDisabled, nextDisabled);
+      if (nextDisabled.length > 0) p.disabledModels = nextDisabled as never;
+      else delete p.disabledModels;
+    }
+    p.modelsSaving = [...changed];
+    const wasNamedSet = new Set(wasNamed);
+    const baseRest = (Array.isArray(p.models) ? p.models : []).filter((m) => !wasNamedSet.has(m));
+    const namedKeys = new Set(nextNamed.filter((m): m is string => typeof m === "string").map(keyOf));
+    const removedNamedKeys = new Set(wasNamed.filter((m): m is string => typeof m === "string").map(keyOf).filter((k) => !namedKeys.has(k)));
+    const keptWasDisabled = wasDisabled.filter((m) => !(typeof m === "string" && removedNamedKeys.has(keyOf(m))));
+    const checkModels = isObject(p.check) && Array.isArray(p.check.models) ? p.check.models : [];
+    const pool = [...nextNamed, ...baseRest, ...keptWasDisabled, ...checkModels];
+    const seen = new Set<string>();
+    const disKeys = new Set(nextDisabled.filter((m): m is string => typeof m === "string").map(keyOf));
+    const merged: unknown[] = [];
+    for (const m of pool) {
+      if (typeof m === "string") {
+        const k = keyOf(m);
+        if (seen.has(k) || disKeys.has(k)) continue;
+        seen.add(k);
+        merged.push(m);
+      } else if (!merged.some((x) => equal(x, m))) {
+        merged.push(m);
+      }
+    }
+    p.models = merged as never;
   }
 
   /// A step of a sign-in for a new profile as its station answered it (`job`), taken from the state `from` (one of them,
@@ -1969,31 +2159,26 @@ export class Data {
     this.#tellQuery({ topic: "$overview-settings", station });
   }
 
-  /// The steps an overview of the station has gone past (or that it no longer has where they were): let go.
+  /// What hears each station's overview as it is written (views/moving-gate.ts: the moves asked here it settles).
+  readonly overviewHeard: ((station: string, overview: unknown) => void)[] = [];
+
+  /// The steps an overview of the station has gone past (or that it no longer has where they were): let go; and what
+  /// hears the overview told of it (`overviewHeard`).
   #loginsMoved(station: string, overview: unknown): void {
+    for (const heard of this.overviewHeard) heard(station, overview);
     for (const [key, step] of [...this.#loginSteps]) if (key.startsWith(station + SEP) && loginAt(overview, step.id) !== step.from) this.#loginSteps.delete(key);
   }
 
   beginModels(station: string, id: string, models?: unknown, disabledModels?: unknown): void {
     const key = join([station, id]);
-    const overview = this.#rawOverview({ topic: "overview", station });
-    const profile = isObject(overview) && Array.isArray(overview.profiles) ? overview.profiles.find((p) => isObject(p) && p.id === id) : undefined;
-    const prev = this.#modelEdits.get(key);
-    const nextModels = models !== undefined ? models : prev?.models;
-    const nextDisabled = disabledModels !== undefined ? disabledModels : prev?.disabledModels;
-    const has = (list: unknown[], m: unknown) => list.some((x) => equal(x, m));
-    const changed: unknown[] = [];
-    if (nextModels !== undefined) {
-      const before: unknown[] = isObject(profile) && Array.isArray(profile.named) ? profile.named : [];
-      const after: unknown[] = Array.isArray(nextModels) ? nextModels : [];
-      for (const m of [...before, ...after]) if (has(before, m) !== has(after, m) && !has(changed, m)) changed.push(m);
-    }
-    if (nextDisabled !== undefined) {
-      const before: unknown[] = isObject(profile) && Array.isArray(profile.disabledModels) ? profile.disabledModels : [];
-      const after: unknown[] = Array.isArray(nextDisabled) ? nextDisabled : [];
-      for (const m of [...before, ...after]) if (has(before, m) !== has(after, m) && !has(changed, m)) changed.push(m);
-    }
-    this.#modelEdits.set(key, { models: nextModels, disabledModels: nextDisabled, changed });
+    const patch = { ...(models === undefined ? {} : { models }), ...(disabledModels === undefined ? {} : { disabledModels }) };
+    this.showModelPatches(station, id, [mergeModelPatches(this.#modelEdits.get(key)?.[0] ?? {}, patch)]);
+  }
+
+  showModelPatches(station: string, id: string, patches: readonly ModelPatch[]): void {
+    const key = join([station, id]);
+    if (patches.length === 0) this.#modelEdits.delete(key);
+    else this.#modelEdits.set(key, patches);
     this.#tell({ topic: "overview", station });
     this.#tellQuery({ topic: "$overview-fit", station });
     this.#tellQuery({ topic: "$overview-chat", station });
@@ -2004,14 +2189,7 @@ export class Data {
   }
 
   endModels(station: string, id: string): void {
-    this.#modelEdits.delete(join([station, id]));
-    this.#tell({ topic: "overview", station });
-    this.#tellQuery({ topic: "$overview-fit", station });
-    this.#tellQuery({ topic: "$overview-chat", station });
-    this.#tellQuery({ topic: "$overview-profiles", station });
-    this.#tellQuery({ topic: "$overview-profiled", station });
-    this.#tellQuery({ topic: "$overview-connects", station });
-    this.#tellQuery({ topic: "$overview-settings", station });
+    this.showModelPatches(station, id, []);
   }
 
   /// A held topic's new value (read, or as an event left it). `confirmed`: it came from its source just now (else it
@@ -2059,7 +2237,6 @@ export class Data {
       return;
     }
     if (topic.topic === "loginSessions") return void this.#dbs.get(s("account"))?.putAccountDoc("login_sessions", value, at, topic);
-    if (topic.topic === "admin") return void this.#dbs.get(s("account"))?.putAccountDoc(`admin/${s("list")}`, value, at, topic);
     if (topic.topic === "workspace") return this.#ofWorkspace(s("workspace"))?.putWorkspace(s("workspace"), value, at);
     const station = typeof topic.station === "string" ? topic.station : null;
     if (station === null) return;
@@ -2079,8 +2256,11 @@ export class Data {
         return db.setJobs(station, list, at);
       case "overview":
         this.#loginsMoved(station, value);
+        // (written whole, it says its readings as they are now: none held over it after)
+        this.#readings.delete(station);
         return db.putStationDoc(station, "overview", value, at, topic);
       case "stationUsage":
+        this.#clearUsageRollupFallback(station);
         return db.putStationDoc(station, "usage", value, at, topic);
       case "drive":
         return db.putStationDoc(station, driveDoc(s("root"), s("path")), value, at, topic);
@@ -2179,7 +2359,11 @@ export class Data {
     if (topic.topic === "stationUsage") {
       const station = String(topic.station);
       const db = this.of(station);
-      if (db && db.stationDoc(station, "usage") !== undefined) db.dropStationDoc(station, "usage", topic);
+      this.#clearUsageRollupFallback(station);
+      db?.batch(() => {
+        db.dropStationDoc(station, "usage_index", topic);
+        db.dropStationDoc(station, "usage", topic);
+      });
       return;
     }
     if (topic.topic === "drive") {
@@ -2205,10 +2389,71 @@ export class Data {
     return this.of(station)?.stationDoc(station, `${MEMORY}${key}`);
   }
 
+  profilePace(station: string): ProfilePaceRecord | undefined {
+    return this.of(station)?.profilePace(station);
+  }
+
+  putProfilePace(station: string, rec: ProfilePaceRecord, dropLegacy = false): void {
+    this.of(station)?.putProfilePace(station, rec, dropLegacy);
+  }
+
+  dropProfilePace(station: string): void {
+    this.of(station)?.dropProfilePace(station);
+  }
+
+  preloadStationMemory(workspace: string, key: string, addresses: readonly string[]): void {
+    if (addresses.length === 0) return;
+    this.of(workspace)?.preloadWorkspaceStationDocs(workspace, `${MEMORY}${key}`, addresses);
+  }
+
+  /// Each station's kept workload window nearest `[from, to)` of `stepMs` (docs.ts `nearestWindowDocs`), by address:
+  /// what a window just moved on shows while it is read.
+  /// Read once a workspace and window for every station asked (each station's kept, as found: none too); a station's
+  /// read again as a window of its that could be nearest this one is written (`keepStationMemory`), so stations
+  /// answering one by one read it no more.
+  nearestStationWindows(workspace: string, addresses: readonly string[], from: number, to: number, stepMs: number): Map<string, unknown> {
+    if (addresses.length === 0) return new Map();
+    const window = `${from}\n${to}\n${stepMs}`;
+    const at = `${workspace}\u0001${window}`;
+    let known = this.#nearestWindows.get(at);
+    if (known === undefined) {
+      if (this.#nearestWindows.size >= 16) this.#nearestWindows.delete(this.#nearestWindows.keys().next().value!);
+      this.#nearestWindows.set(at, (known = { ws: workspace, window, from, to, stepMs, found: new Map(), asked: new Set() }));
+    }
+    const ask = addresses.filter((a) => !known!.asked.has(a));
+    if (ask.length > 0) {
+      const found = this.of(workspace)?.nearestWindowDocs(ask, `${MEMORY}workload\n`, from, to, stepMs) ?? new Map();
+      for (const a of ask) {
+        known.asked.add(a);
+        if (found.has(a)) known.found.set(a, found.get(a));
+      }
+    }
+    const out = new Map<string, unknown>();
+    for (const a of addresses) if (known.found.has(a)) out.set(a, known.found.get(a));
+    return out;
+  }
+
+  readonly #nearestWindows = new Map<string, { ws: string; window: string; from: number; to: number; stepMs: number; found: Map<string, unknown>; asked: Set<string> }>();
+
+  /// `station`'s nearest windows let go of where one of its could be another now: every one (`window` null), or those
+  /// of the workspace and step a window of `window` (`<from>\n<to>\n<step>`) overlaps on their grid.
+  #nearestForget(station: string, window: string | null): void {
+    const ws = ofAddress(station);
+    const [wFrom, wTo, wStep] = window === null ? [NaN, NaN, NaN] : window.split("\n").map(Number);
+    for (const e of this.#nearestWindows.values()) {
+      if (e.ws !== ws) continue;
+      if (window !== null && (e.window === window || e.stepMs !== wStep || !(wFrom! < e.to && wTo! > e.from) || (wFrom! - e.from) % wStep! !== 0)) continue;
+      e.asked.delete(station);
+      e.found.delete(station);
+    }
+  }
+
   /// `undefined`: none any more.
   keepStationMemory(station: string, key: string, value: unknown, soonMs?: number): void {
     const db = this.of(station);
     if (!db) return;
+    // (a window of the station kept anew that could be nearest another: that one is read again, of this station alone)
+    if (key.startsWith("workload\n")) this.#nearestForget(station, key.slice("workload\n".length));
     if (value !== undefined) {
       const write = () => db.putStationDoc(station, `${MEMORY}${key}`, value, this.#host.nowMs(), null, false);
       if (soonMs !== undefined) db.soon(soonMs, write);
@@ -2218,14 +2463,21 @@ export class Data {
 
   boundStationMemory(station: string, prefix: string, most: number): void {
     this.of(station)?.boundStationDocs(station, `${MEMORY}${prefix}`, most);
+    if ("workload\n".startsWith(prefix) || prefix.startsWith("workload")) this.#nearestForget(station, null);
   }
 
   /// Best-effort cleanup of persisted station memory entries matching any of `prefixes` across `ws` (or all workspaces when `ws === null`).
   clearStationMemory(ws: string | null, prefixes: readonly string[]): void {
+    const clearPace = prefixes.some((p) => p === "" || "profilePace".startsWith(p));
     for (const db of this.#dbs.values()) {
       for (const prefix of prefixes) {
         db.dropWorkspaceStationDocs(ws, `${MEMORY}${prefix}`);
       }
+      if (clearPace) db.dropWorkspaceProfilePace(ws);
+    }
+    // (the windows found nearest gone with what they were found of)
+    if (prefixes.some((p) => "workload\n".startsWith(p) || p.startsWith("workload"))) {
+      for (const [at, e] of this.#nearestWindows) if (ws === null || e.ws === ws) this.#nearestWindows.delete(at);
     }
   }
 
@@ -2240,15 +2492,18 @@ export class Data {
     if (db === "device") return this.device.get(table, key);
     if (db === null) return undefined;
     if (table === "me") return db.accountDoc("me");
+    if (table === PAIR_PENDING_TABLE) return db.accountDoc(PAIR_PENDING_DOC);
     return db.workspacePref(k[0], k[1]);
   }
 
   put(table: string, key: string, value: unknown, confirmed = true): void {
     const [db, k] = this.#recordAt(table, key);
     if (db === "device") return void this.device.put(table, key, value);
+    if (db === null && table === "presetRecords") throw new Error("presetRecords: no database");
     if (db === null) return;
     const topic = this.#recordTopic(table, key, db, k);
     if (table === "me") return void db.putAccountDoc("me", value, confirmed ? this.#host.nowMs() : null, topic);
+    if (table === PAIR_PENDING_TABLE) return void db.putAccountDoc(PAIR_PENDING_DOC, value, null, topic);
     // (where the device is in a station's events: in the write of what they changed, never one of its own)
     if (table === "heard" && value !== undefined) return db.putCursor(HEARD_FLUSH_MS, key, k[0], k[1], value, topic);
     db.putWorkspacePref(k[0], k[1], value, topic);
@@ -2260,17 +2515,22 @@ export class Data {
     if (db === null) return;
     const topic = this.#recordTopic(table, key, db, k);
     if (table === "me") return db.dropAccountDoc("me", topic);
+    if (table === PAIR_PENDING_TABLE) return db.dropAccountDoc(PAIR_PENDING_DOC, topic);
     db.putWorkspacePref(k[0], k[1], undefined, topic);
   }
 
   #recordTopic(table: string, key: string, db: AccountDb | "device" | null, k: [string, string]): Topic {
     if (table === "me") return { topic: "$account-record", account: key, name: "me" };
+    if (table === PAIR_PENDING_TABLE) return { topic: "$account-record", account: key, name: PAIR_PENDING_DOC };
     if (db === "device") return { topic: "$device-record", table, key };
     return { topic: "$workspace-pref", workspace: k[0], key: k[1] };
   }
 
   #recordAt(table: string, key: string): [AccountDb | "device" | null, [string, string]] {
     if (table === "me") return [this.#dbs.get(key) ?? null, ["", ""]];
+    // The new devices a person here approved face to face whose approval did not finish (views/pair.ts `pending`): in
+    // the approving account's own, by its sub.
+    if (table === PAIR_PENDING_TABLE) return [this.#dbs.get(key) ?? null, ["", ""]];
     if (table === "choice" && key.startsWith("ws:")) {
       const at = key.indexOf(":", 3);
       const ws = at < 0 ? key.slice(3) : key.slice(3, at);
@@ -2303,13 +2563,17 @@ export class Data {
     if (table === "stationMarks") return [this.#ofWorkspace(key) ?? null, [key, "stationMarks"]];
     // The systems its stations run on as their host readings said (station-os.ts): in the workspace's, by its id.
     if (table === "stationOs") return [this.#ofWorkspace(key) ?? null, [key, "stationOs"]];
-    // Its person's presets as the device carries them, and which of its stations are from before (presets-kept.ts):
+    // Its person's presets as the device carries them, and what it owes each station (presets-kept.ts):
     // in the workspace's, by its id.
     if (table === "presetRecords") return [this.#ofWorkspace(key) ?? null, [key, "presetRecords"]];
     // Its person's drafts of 待派发 as the device carries them (views/board-drafts.ts): in the workspace's, by its id.
     if (table === "boardDrafts") return [this.#ofWorkspace(key) ?? null, [key, "boardDrafts"]];
     // How its person's agents are asked for progress, as the device carries it (views/progress.ts): in the workspace's, by its id.
     if (table === "progressPrefs") return [this.#ofWorkspace(key) ?? null, [key, "progressPrefs"]];
+    // Per-person inbox triage state (dismissed + snoozed), carried across stations (views/inbox-state.ts).
+    if (table === "inboxState") return [this.#ofWorkspace(key) ?? null, [key, "inboxState"]];
+    // Persistent recent notices ring buffer (50 items per workspace, notices.ts).
+    if (table === "noticesHistory") return [this.#ofWorkspace(key) ?? null, [key, "noticesHistory"]];
     // Its person's Git commit identity (user.name / user.email) as the device carries it across their stations (views/git-identity.ts): in the workspace's, by its id.
     if (table === "gitIdentityPrefs") return [this.#ofWorkspace(key) ?? null, [key, "gitIdentityPrefs"]];
     // Workspace-wide settings as its stations keep them (views/workspace-settings.ts): in the workspace's, by its id.
@@ -2366,6 +2630,8 @@ export class Data {
         const owner = this.#owner(workspaceOf(station));
         if (!keep(station) || (owner !== null && owner !== sub)) {
           db.forgetStation(station);
+          this.#readings.delete(station);
+          this.#readingsShown.delete(station);
           this.onForgotten(station);
         }
       }
@@ -2386,8 +2652,8 @@ export class Data {
   // ── a station's rows ──
 
   /// Whether a station's list has been read.
-  listed(station: string, kind: ListKind): boolean {
-    const known = this.of(station)?.listed(station, kind) ?? false;
+  listed(station: string, kind: ListKind, withPart = false): boolean {
+    const known = this.of(station)?.listed(station, kind, withPart) ?? false;
     if (tracking()) {
       const key = `${kind}\u0000${station}`;
       let read = this.#listReads.get(key);
@@ -2427,8 +2693,146 @@ export class Data {
     this.of(station)?.dropChat(station, id);
   }
 
-  syncTag(station: string, kind: "overview" | "marks" | "shared"): SyncTagRecord | null {
+  syncTag(station: string, kind: "overview" | "marks" | "shared" | "usage"): SyncTagRecord | null {
     return this.of(station)?.syncTag(station, kind) ?? null;
+  }
+
+  stationConfirmed(station: string, kind: string): number | null {
+    return this.of(station)?.stationConfirmed(station, kind) ?? null;
+  }
+
+  stationUsageMeta(station: string): import("./db/docs.ts").UsageDocMeta | null {
+    return this.of(station)?.stationUsageMeta(station) ?? null;
+  }
+
+  usageDocRev(station: string): number {
+    return this.of(station)?.usageDocRev(station) ?? 0;
+  }
+
+  touchStationConfirmed(station: string, kind: "overview" | "usage", confirmed: number, tag?: SyncTagRecord | null): void {
+    this.of(station)?.touchStationConfirmed(station, kind, confirmed, tag);
+  }
+
+  touchStationConfirmedIfTagMatches(station: string, kind: "overview" | "usage", confirmed: number, sentEtag: string, sentScope: string): "matched" | "mismatch" | "error" {
+    return this.of(station)?.touchStationConfirmedIfTagMatches(station, kind, confirmed, sentEtag, sentScope) ?? "mismatch";
+  }
+
+  /// Stations whose local 60d usage doc could not produce a rollup covering `today` (keyed by `${station}\0${offset}\0${today}`).
+  readonly #usageRollupFallback = new Set<string>();
+
+  isUsageRollupFallback(station: string, offset: number, today: string): boolean {
+    return this.#usageRollupFallback.has(`${station}\0${offset}\0${today}`);
+  }
+
+  #clearUsageRollupFallback(station: string): void {
+    const prefix = `${station}\0`;
+    for (const k of this.#usageRollupFallback) {
+      if (k.startsWith(prefix)) this.#usageRollupFallback.delete(k);
+    }
+  }
+
+  /// Lightweight existence check for `station(kind = 'usage')` rows across `addresses` (reads 0 bytes of `json`).
+  stationsWithUsage(addresses: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    const byDb = new Map<AccountDb, string[]>();
+    for (const addr of addresses) {
+      const db = this.of(addr);
+      if (!db) continue;
+      let list = byDb.get(db);
+      if (list === undefined) {
+        list = [];
+        byDb.set(db, list);
+      }
+      list.push(addr);
+    }
+    for (const [db, list] of byDb) {
+      for (const hit of db.stationsWithUsage(list)) out.add(hit);
+    }
+    return out;
+  }
+
+  #usageRollupTaskFor(db: AccountDb): Task | null {
+    return db.usageRollupTask(
+      (addr, fallback) => {
+        if (fallback) {
+          const now = this.#host.nowMs();
+          const off = this.#host.utcOffsetMin(now);
+          const local = Math.trunc(now) + off * 60_000;
+          const start = local - (((local % 86_400_000) + 86_400_000) % 86_400_000);
+          const today = new Date(start).toISOString().slice(0, 10);
+          this.#usageRollupFallback.add(`${addr}\0${off}\0${today}`);
+        } else {
+          this.#clearUsageRollupFallback(addr);
+        }
+        this.#tell({ topic: "stationUsage", station: addr });
+      },
+      (built) => {
+        const md = (built as { maxDay?: unknown } | null)?.maxDay;
+        if (typeof md !== "string" || md === "") return true;
+        const now = this.#host.nowMs();
+        const off = this.#host.utcOffsetMin(now);
+        const local = Math.trunc(now) + off * 60_000;
+        const start = local - (((local % 86_400_000) + 86_400_000) % 86_400_000);
+        const today = new Date(start).toISOString().slice(0, 10);
+        return today >= md;
+      },
+    );
+  }
+
+  /// Whether `station`'s account DB is writable and has an active maintainer that can backfill `usage.rollup`, the table of
+  /// the window of `days` made (a 30 days' one that could not be made reads the 60 days as before, never waits on it).
+  canBackfillUsageRollup(station: string, days = 7): boolean {
+    const db = this.of(station);
+    return (
+      db !== undefined &&
+      !db.readOnly &&
+      !db.full &&
+      !db.failedWrite() &&
+      db.kept.keeps(days === 30 ? BESIDE.usageRollup30 : BESIDE.usageRollup) &&
+      this.#maints.has(db) &&
+      !this.#usageRollupFailed.has(db)
+    );
+  }
+
+  /// Re-enqueue `usage.rollup` maintenance for the account(s) owning `addresses` (e.g. upgraded DB or timezone change).
+  kickUsageRollup(addresses: readonly string[]): void {
+    const seen = new Set<AccountDb>();
+    for (const addr of addresses) {
+      const db = this.of(addr);
+      if (!db || seen.has(db) || this.#usageRollupFailed.has(db)) continue;
+      seen.add(db);
+      const maint = this.#maints.get(db);
+      if (!maint) continue;
+      const task = this.#usageRollupTaskFor(db);
+      if (task !== null) maint.add(task);
+    }
+  }
+
+  /// Whether it was written down (false: no database for it, one only read, or SQLite refused it). `whole`: read whole then, in that zone,
+  /// said in a few bytes beside the 60 days (`usage_meta`, in their transaction; nothing made of them says it), the 60
+  /// days kept as the station said them; a part leaves it as it is.
+  putUsageWithTag(station: string, value: unknown, confirmed = true, tag?: SyncTagRecord | null, reuseFrozen = false, whole?: { at: number; tz: number }): boolean {
+    const db = this.of(station);
+    if (!db) return false;
+    this.#clearUsageRollupFallback(station);
+    const from = isObject(value) && typeof get(value, "from") === "number" ? (get(value, "from") as number) : null;
+    const at = confirmed ? this.#host.nowMs() : null;
+    // (the two rows in the one transaction: neither is written where it cannot begin; taken only where SQLite took
+    // them, so a write refused leaves what it would have covered pending)
+    let applied = false;
+    db.batch(() => {
+      if (whole !== undefined && from !== null) db.putStationDoc(station, "usage_meta", { wholeAt: whole.at, tz: whole.tz, from }, null, null, false);
+      db.putStationDoc(station, "usage", value, at, { topic: "stationUsage", station }, true, tag, reuseFrozen);
+      applied = !db.failedWrite();
+    });
+    if (applied) this.#usageRollupFailed.delete(db);
+    return applied;
+  }
+
+  /// When `station`'s usage was confirmed, and when what is held (`heldFrom` its `from`) was last read whole and in what
+  /// zone (`docs.ts` `usageConfirmedWhole`): read as a read of it is decided, never as it is written.
+  usageConfirmedWhole(station: string, heldFrom: number | null): { confirmed: number | null; wholeAt: number | null; tz: number | null } {
+    return this.of(station)?.usageConfirmedWhole(station, heldFrom) ?? { confirmed: null, wholeAt: null, tz: null };
   }
 
   hasOverviewDoc(station: string): boolean {
@@ -2440,6 +2844,7 @@ export class Data {
     if (!db) return;
     const at = confirmed ? this.#host.nowMs() : null;
     this.#loginsMoved(station, value);
+    this.#readings.delete(station);
     db.putStationDoc(station, "overview", value, at, { topic: "overview", station }, true, tag);
   }
 
@@ -2552,6 +2957,39 @@ export class Data {
     return this.#chatRead(read, p).flatMap(([, rows]) => rows);
   }
 
+  /// Batch cold stations per account. Keep the existing keys so a change on one station reads only that station.
+  chatCountsByStation<P extends { station: string }>(read: ChatRead<P>, stations: readonly string[], make: (station: string) => P): Map<string, readonly SqlRow[]> {
+    const out = new Map<string, readonly SqlRow[]>();
+    const watch = tracking();
+    for (const [db, addresses] of this.#stationsByDb(stations)) {
+      const missing: string[] = [];
+      const save = new Map<string, { key: string; at: string }>();
+      for (const station of addresses) {
+        if (watch) {
+          const p = make(station);
+          const refs = read.keys(p).map((k) => this.#trackKey(readKeyStr(read.name, k)));
+          refs.push(this.#trackKey(stationResetKey(station)));
+          const hit = this.#chatAnswer(db, read, read.params(p), refs);
+          if (hit.rows !== undefined) {
+            out.set(station, hit.rows);
+            continue;
+          }
+          save.set(station, hit);
+        }
+        missing.push(station);
+      }
+      if (!missing.length) continue;
+      const byStation = db.countStations(read, make(missing[0]!), missing);
+      for (const station of missing) {
+        const rows = byStation.get(station)!;
+        const entry = save.get(station);
+        if (entry) this.#keepChatAnswer(entry.key, entry.at, rows);
+        out.set(station, rows);
+      }
+    }
+    return out;
+  }
+
   /// Cached per-station archived project & tag counts (`stationArchivedProjects` + `stationArchivedTags`), shared
   /// between the reactive `archive` topic and non-reactive `archive.filters` calls so live typing and pagination
   /// execute 0 repeated `GROUP BY` queries while tracking invalidation accurately.
@@ -2591,12 +3029,18 @@ export class Data {
   }
 
   /// Live-maintained top-K chat list window (`CHAT_READS.window*`): filters below-cutoff and non-matching writes
-  /// without waking subscribers or querying SQLite, and maintains monotonic in-window `lastActive` bumps in RAM.
-  chatWindow<P extends { stations: string[] }>(read: ChatRead<P>, p: P, filter: ChatWindowFilter): ChatFound[] {
+  /// without waking subscribers or querying SQLite, and maintains promotions into or within the window in RAM.
+  chatWindow<P extends { stations: string[] }>(read: ChatRead<P>, p: P, filter: ChatWindowFilter, counts?: ReadonlyMap<string, { n: number }>): ChatFound[] {
+    const query = (db: AccountDb, sub: P, params?: SqlValue[]) => {
+      if (read.visible && db.chatIndexReady("chat_visible") && filter.hidden === 0 && !filter.watching && !filter.unread && filter.tag === undefined && filter.projectMode === 0) {
+        return visibleWindow(read.visible, filter, sub.stations, counts, db.chatIndexReady(filter.mine ? "chat_mine" : "chat_recent"), (sql, values) => db.chatCounted({ ...read, sql }, sub, values));
+      }
+      return foundOf(db.chatCounted(read, sub, params));
+    };
     const by = this.#stationsByDb(p.stations);
     if (!tracking()) {
       const out: ChatFound[] = [];
-      for (const [db, stations] of by) out.push(...foundOf(db.chatCounted(read, { ...p, stations })));
+      for (const [db, stations] of by) out.push(...query(db, { ...p, stations }));
       return out;
     }
     for (let i = 0; i < p.stations.length; i++) {
@@ -2643,7 +3087,7 @@ export class Data {
         this.#chatWindows.set(key, entry);
       }
       if (entry.dirty) {
-        entry.rows = foundOf(db.chatCounted(read, subP, params));
+        entry.rows = query(db, subP, params);
         entry.dirty = false;
       }
       entry.signal.get();
@@ -2801,6 +3245,14 @@ export class Data {
   /// resets) are what they were, else read and kept. Only in a computed, whose reading made those keys' revisions.
   #chatRows<P>(db: AccountDb, read: ChatRead<P>, p: P, reads: readonly { revision: number }[]): readonly SqlRow[] {
     const params = read.params(p);
+    const hit = this.#chatAnswer(db, read, params, reads);
+    if (hit.rows !== undefined) return hit.rows;
+    const rows = db.chatCounted(read, p, params);
+    this.#keepChatAnswer(hit.key, hit.at, rows);
+    return rows;
+  }
+
+  #chatAnswer<P>(db: AccountDb, read: ChatRead<P>, params: readonly SqlValue[], reads: readonly { revision: number }[]) {
     const revs = new Array<number>(reads.length);
     for (let i = 0; i < reads.length; i++) revs[i] = reads[i]!.revision;
     const at = revs.join(",");
@@ -2810,13 +3262,15 @@ export class Data {
       // Refresh LRU recency so active quiet stations' counts/groupSummary answers are not evicted by unrelated queries.
       this.#chatAnswers.delete(key);
       this.#chatAnswers.set(key, kept);
-      return kept.rows;
+      return { key, at, rows: kept.rows };
     }
-    const rows = db.chatCounted(read, p, params);
+    return { key, at, rows: undefined };
+  }
+
+  #keepChatAnswer(key: string, at: string, rows: readonly SqlRow[]): void {
     this.#chatAnswers.delete(key);
     this.#chatAnswers.set(key, { at, rows });
     if (this.#chatAnswers.size > CHAT_ANSWERS_KEPT) this.#chatAnswers.delete(this.#chatAnswers.keys().next().value!);
-    return rows;
   }
 
   /// A listed chat's record where it is held in memory now (read or written this run), else undefined: nothing read.
@@ -2866,7 +3320,9 @@ export class Data {
   /// Resolves `CHAT_READS.namedMany` winners per `(station, req_id)`, reusing per-pair cached results validated by each
   /// pair's `#queryReads` revision and its station's `$station-reset` revision so incremental `opened` growth or 1-chat
   /// updates query SQLite only for missing/stale pairs.
-  #namedManyResolve(targets: readonly (readonly [station: string, id: string])[]): Map<string, NamedBest> {
+  #namedManyResolve(targets: readonly (readonly [station: string, id: string])[], read: ChatRead<NamedMany> = CHAT_READS.namedMany): Map<string, NamedBest> {
+    const agents = read === JOB_CHAT_READS.agent;
+    const links = read === CHAT_READS.namedMany;
     const best = new Map<string, NamedBest>();
     const pairs: [string, string][] = [];
     const asked = new Set<string>();
@@ -2884,37 +3340,41 @@ export class Data {
       }
     }
     if (pairs.length === 0) return best;
-    for (let i = 0; i < stations.length; i++) {
-      const st = stations[i]!;
-      void this.listed(st, "chats");
-      void this.listed(st, "archived");
+    if (!agents) {
+      for (const st of stations) {
+        void this.listed(st, "chats");
+        void this.listed(st, "archived");
+      }
     }
     const collectRows = (rows: readonly SqlRow[], into: Map<string, NamedBest>) => {
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i]!;
         const st = String(r[0]);
-        const archived = r[1] === 1;
+        const archived = !agents && r[1] === 1;
         const id = String(r[2]);
-        const reqId = String(r[3]);
-        const ord = Number(r[4]);
+        const reqId = String(r[agents ? 1 : 3]);
+        const ord = Number(r[agents ? 3 : 4]);
         const k = `${st}\u0001${reqId}`;
         const was = into.get(k);
-        if (was === undefined || namedBefore({ archived, id }, ord, was, was.ord, reqId)) {
+        // An agent match has no preferred id. Order only by ord and id.
+        if (was === undefined || (agents ? ord < was.ord || (ord === was.ord && id < was.id) : namedBefore({ archived, id }, ord, was, was.ord, reqId))) {
+          const title = r[agents ? 4 : 5];
           into.set(k, {
             station: st,
             archived,
             id,
             ord,
-            title: typeof r[5] === "string" ? r[5] : null,
-            thread: u64(r[6]) ?? null,
-            archivedMark: r[7] === 1,
+            title: typeof title === "string" ? title : null,
+            thread: links ? u64(r[6]) ?? null : null,
+            archivedMark: links && r[7] === 1,
+            mine: !links && r[agents ? 5 : 6] === 1,
           });
         }
       }
     };
     if (!tracking()) {
       for (const [db, list] of this.#stationsByDb(stations)) {
-        collectRows(db.chatCounted(CHAT_READS.namedMany, { stations: list, pairs }), best);
+        collectRows(db.chatCounted(read, { stations: list, pairs }), best);
       }
       return best;
     }
@@ -2931,11 +3391,11 @@ export class Data {
       const pair = pairs[i]!;
       const st = pair[0];
       const id = pair[1];
-      const keyRead = this.#trackKey(readKeyStr(CHAT_READS.namedMany.name, [st, id]));
+      const keyRead = this.#trackKey(readKeyStr(read.name, [st, id]));
       const db = stationDb.get(st);
       if (db === undefined) continue;
       const resetRev = stationReset.get(st)!.revision;
-      const cacheKey = `${db.name}\u0000${st}\u0000${id}`;
+      const cacheKey = `${read.name}\u0000${db.name}\u0000${st}\u0000${id}`;
       const cached = this.#namedPairs.get(cacheKey);
       if (cached !== undefined && cached.rev === keyRead.revision && cached.resetRev === resetRev) {
         if (this.#namedPairs.size > NAMED_PAIRS_KEPT / 2) {
@@ -2957,7 +3417,7 @@ export class Data {
     if (missMeta.length > 0) {
       const fresh = new Map<string, NamedBest>();
       for (const [db, bucket] of missesByDb) {
-        collectRows(db.chatCounted(CHAT_READS.namedMany, { stations: [...bucket.stations], pairs: bucket.pairs }), fresh);
+        collectRows(db.chatCounted(read, { stations: [...bucket.stations], pairs: bucket.pairs }), fresh);
       }
       for (let i = 0; i < missMeta.length; i++) {
         const [k, cacheKey, rev, resetRev] = missMeta[i]!;
@@ -3040,14 +3500,304 @@ export class Data {
     return out;
   }
 
-  /// The chat a job's session is in (its job's row names none): the one its link names (as chatTitled finds it), else
-  /// the first listed it is among the agents of (`chat_agent`: a chat's second agent's task); its id, its title,
-  /// whether it is archived and the viewer's own, of their columns, no record read.
-  chatOfJob(station: string, session: string): { id: string; title: string | null; archived: boolean; mine: boolean } | undefined {
-    void this.listed(station, "chats");
-    void this.listed(station, "archived");
-    const f = this.chatFound(CHAT_READS.named, { station, id: session }, () => false)[0] ?? this.chatFound(CHAT_READS.agent, { station, session }, () => false)[0];
-    return f === undefined ? undefined : { id: f.id, title: typeof f.cols[0] === "string" ? f.cols[0] : null, archived: f.archived, mine: f.cols[1] === 1 };
+  // ── generic chat-find engine (by words / recent, batch by id, batch by link) ──
+
+  #chatFind: { key: () => string; maker: ChatFindMaker; onSettled: () => void } | null = null;
+
+  /// Register the row maker and key for `chat_find` derivation; schedules `chat.find` on any already-open DB with rows left.
+  setChatFindMaker(key: () => string, maker: ChatFindMaker, onSettled: () => void): void {
+    this.#chatFind = { key, maker, onSettled };
+    const k = key();
+    for (const db of this.#dbs.values()) {
+      if (!db.readOnly && db.chatFindVerified && db.chatFind.hasLeft(db.sql, k)) {
+        this.maintain(db, db.chatFindTask(key, maker, onSettled));
+      }
+    }
+  }
+
+  #settleChatFind(db: AccountDb): { key: string; reading: boolean } | null {
+    const cf = this.#chatFind;
+    if (cf === null || !db.chatFindVerified) return null;
+    const key = cf.key();
+    const left = db.chatFindSettle(key, cf.maker);
+    if (left) this.maintain(db, db.chatFindTask(cf.key, cf.maker, cf.onSettled));
+    return { key, reading: left };
+  }
+
+  /// Entry 1 (by words): ranked search over `chat_find` for `briefs`' stations, bounded by `limit`.
+  chatFindRanked(
+    briefs: readonly { address: string; name: string }[],
+    words: readonly string[],
+    exclude: string,
+    limit: number,
+    picker: boolean,
+    opened: readonly (readonly [string, string])[],
+    extraLeaveOut = 0,
+  ): { hits: ChatFindHit[]; reading: boolean } {
+    if (briefs.length === 0 || limit <= 0) return { hits: [], reading: false };
+    const byDb = new Map<AccountDb, { address: string; name: string }[]>();
+    for (const b of briefs) {
+      this.#readQuery({ topic: "chatRows", station: b.address });
+      const db = this.of(b.address);
+      if (db === undefined) continue;
+      let xs = byDb.get(db);
+      if (xs === undefined) {
+        xs = [];
+        byDb.set(db, xs);
+      }
+      xs.push(b);
+    }
+    const cf = this.#chatFind;
+    if (cf === null) return { hits: [], reading: false };
+    let reading = false;
+    const hits: ChatFindHit[] = [];
+    for (const [db, dbBriefs] of byDb) {
+      const settled = this.#settleChatFind(db);
+      const found =
+        settled === null
+          ? chatFindRankedFallback(
+              db.sql,
+              cf.maker,
+              dbBriefs,
+              words,
+              exclude,
+              limit,
+              picker,
+              opened,
+              extraLeaveOut,
+              (st, id) => db.chatCached(st, id),
+              (st, id, json, unread) => db.chatFromJson(st, id, json, unread),
+            )
+          : (() => {
+              if (settled.reading) reading = true;
+              return db.chatFind.ranked(
+                db.sql,
+                settled.key,
+                dbBriefs,
+                words,
+                exclude,
+                limit,
+                picker,
+                opened,
+                extraLeaveOut,
+                (st, id) => db.chatCached(st, id),
+                (st, id, json, unread) => db.chatFromJson(st, id, json, unread),
+                !settled.reading && !db.readOnly,
+              );
+            })();
+      for (const h of found) hits.push(h);
+    }
+    return { hits, reading };
+  }
+
+  /// Entry 1 (outside workspaces): bounded title-only search over `chat_find` for another workspace's stations.
+  chatFindOutside(
+    briefs: readonly { address: string; name: string }[],
+    words: readonly string[],
+    limit: number,
+    wsScope: string,
+    opened: readonly (readonly [string, string])[],
+  ): { shared: ChatFindHit[]; rest: ChatFindHit[]; reading: boolean } {
+    if (briefs.length === 0 || words.length === 0 || limit <= 0) return { shared: [], rest: [], reading: false };
+    const byDb = new Map<AccountDb, { address: string; name: string }[]>();
+    for (const b of briefs) {
+      this.#readQuery({ topic: "chatRows", station: b.address });
+      const db = this.of(b.address);
+      if (db === undefined) continue;
+      let xs = byDb.get(db);
+      if (xs === undefined) {
+        xs = [];
+        byDb.set(db, xs);
+      }
+      xs.push(b);
+    }
+    const cf = this.#chatFind;
+    if (cf === null) return { shared: [], rest: [], reading: false };
+    let reading = false;
+    const shared: ChatFindHit[] = [];
+    const rest: ChatFindHit[] = [];
+    for (const [db, dbBriefs] of byDb) {
+      const settled = this.#settleChatFind(db);
+      const r =
+        settled === null
+          ? chatFindOutsideFallback(
+              db.sql,
+              cf.maker,
+              dbBriefs,
+              words,
+              limit,
+              wsScope,
+              opened,
+              (st, id) => db.chatCached(st, id),
+              (st, id, json, unread) => db.chatFromJson(st, id, json, unread),
+            )
+          : (() => {
+              if (settled.reading) reading = true;
+              return db.chatFind.outside(
+                db.sql,
+                settled.key,
+                dbBriefs,
+                words,
+                limit,
+                wsScope,
+                opened,
+                (st, id) => db.chatCached(st, id),
+                (st, id, json, unread) => db.chatFromJson(st, id, json, unread),
+              );
+            })();
+      for (const h of r.shared) shared.push(h);
+      for (const h of r.rest) rest.push(h);
+    }
+    return { shared, rest, reading };
+  }
+
+  /// Entry 1 (recent / empty query): top `limit` chats in `last_active DESC` order leaving out `leaveOut` flags.
+  chatFindRecent(
+    stations: readonly string[],
+    exclude: string,
+    leaveOut: number,
+    limit: number,
+    opened: readonly (readonly [string, string])[] = [],
+  ): { hits: ChatFindHit[]; reading: boolean } {
+    if (stations.length === 0 || limit <= 0) return { hits: [], reading: false };
+    const byDb = new Map<AccountDb, string[]>();
+    for (const st of stations) {
+      this.#readQuery({ topic: "chatRows", station: st });
+      const db = this.of(st);
+      if (db === undefined) continue;
+      let xs = byDb.get(db);
+      if (xs === undefined) {
+        xs = [];
+        byDb.set(db, xs);
+      }
+      xs.push(st);
+    }
+    const cf = this.#chatFind;
+    if (cf === null) return { hits: [], reading: false };
+    let reading = false;
+    const hits: ChatFindHit[] = [];
+    for (const [db, dbStations] of byDb) {
+      const settled = this.#settleChatFind(db);
+      const found =
+        settled === null
+          ? chatFindRecentFallback(
+              db.sql,
+              cf.maker,
+              dbStations,
+              exclude,
+              leaveOut,
+              limit,
+              opened,
+              (st, id) => db.chatCached(st, id),
+              (st, id, json, unread) => db.chatFromJson(st, id, json, unread),
+            )
+          : (() => {
+              if (settled.reading) reading = true;
+              return db.chatFind.recent(
+                db.sql,
+                settled.key,
+                dbStations,
+                exclude,
+                leaveOut,
+                limit,
+                opened,
+                (st, id) => db.chatCached(st, id),
+                (st, id, json, unread) => db.chatFromJson(st, id, json, unread),
+              );
+            })();
+      for (const h of found) hits.push(h);
+    }
+    return { hits, reading };
+  }
+
+  /// Entry 2 (batch lookup by id): resolve many `(station, id)` pairs in one batched statement (`chatNamedMany`),
+  /// optionally falling back to `chatForSession` for secondary-agent session keys (`includeAgent`).
+  chatFindByIds(
+    targets: readonly (readonly [station: string, id: string])[],
+    opts?: { archivedRecords?: boolean; columnsOnly?: boolean; includeAgent?: boolean },
+  ): Map<string, { id: string; title: string | null; thread: number | undefined; archived: boolean; archivedMark: boolean; row?: unknown }> {
+    const out = new Map<string, { id: string; title: string | null; thread: number | undefined; archived: boolean; archivedMark: boolean; row?: unknown }>();
+    if (targets.length === 0) return out;
+    if (opts?.columnsOnly === true) {
+      const linked = this.chatLinkedMany(targets);
+      if (opts.includeAgent !== true) return linked;
+      for (const [k, v] of linked) out.set(k, v);
+    } else {
+      const named = this.chatNamedMany(targets, { archivedRecords: opts?.archivedRecords ?? false });
+      for (const [k, v] of named) {
+        const raw = v.row as Record<string, unknown> | undefined;
+        out.set(k, {
+          id: v.id,
+          title: typeof raw?.title === "string" ? raw.title : v.title,
+          thread: typeof raw?.thread === "number" ? raw.thread : (v.thread ?? undefined),
+          archived: v.archived,
+          archivedMark: v.archived,
+          row: v.row,
+        });
+      }
+    }
+    if (opts?.includeAgent === true) {
+      for (const [st, id] of targets) {
+        const k = `${st}\u0001${id}`;
+        if (out.has(k)) continue;
+        const row = this.chatForSession(st, id) as Record<string, unknown> | undefined;
+        if (row !== undefined) {
+          out.set(k, {
+            id: typeof row.id === "string" ? row.id : id,
+            title: typeof row.title === "string" ? row.title : null,
+            thread: typeof row.thread === "number" ? row.thread : undefined,
+            archived: row.archived === true,
+            archivedMark: row.archived === true,
+            row,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  /// Entry 3 (batch lookup by link): parse links via `parse`, batch-resolve via `chatFindByIds`, keyed by original link.
+  chatFindByLinks(
+    links: readonly string[],
+    parse: (link: string) => { station: string; id: string } | null,
+    opts?: { archivedRecords?: boolean; columnsOnly?: boolean; includeAgent?: boolean },
+  ): Map<string, { id: string; title: string | null; thread: number | undefined; archived: boolean; archivedMark: boolean; row?: unknown }> {
+    const out = new Map<string, { id: string; title: string | null; thread: number | undefined; archived: boolean; archivedMark: boolean; row?: unknown }>();
+    const parsed: [string, string, string][] = [];
+    const targets: [string, string][] = [];
+    for (const link of links) {
+      const p = parse(link);
+      if (p === null) continue;
+      parsed.push([link, p.station, p.id]);
+      targets.push([p.station, p.id]);
+    }
+    if (targets.length === 0) return out;
+    const found = this.chatFindByIds(targets, opts);
+    for (const [link, st, id] of parsed) {
+      const hit = found.get(`${st}\u0001${id}`);
+      if (hit !== undefined) out.set(link, hit);
+    }
+    return out;
+  }
+
+  /// The chats named by jobs. Only sessions without a named chat depend on chat_agent.
+  chatsOfJobs(targets: readonly (readonly [station: string, session: string])[]) {
+    const byStation = new Map<string, [string, string][]>();
+    for (const [station, session] of targets) {
+      const list = byStation.get(station);
+      if (list) list.push([station, session]);
+      else byStation.set(station, [[station, session]]);
+    }
+    const found = new Map<string, NamedBest>();
+    for (const list of byStation.values()) {
+      const named = this.#namedManyResolve(list, JOB_CHAT_READS.named);
+      for (const [key, row] of named) found.set(key, row);
+      const missing = list.filter(([station, session]) => !named.has(`${station}\u0001${session}`));
+      if (missing.length > 0) {
+        for (const [key, row] of this.#namedManyResolve(missing, JOB_CHAT_READS.agent)) found.set(key, row);
+      }
+    }
+    return (station: string, session: string) => found.get(`${station}\u0001${session}`);
   }
 
   chatOfThread(station: string, thread: number): unknown {
@@ -3152,6 +3902,13 @@ export class Data {
     return this.of(station)?.overviewOrigin(station);
   }
 
+  /// Lightweight summary of station-level connect/profile alerts (`station_part.alerts`), read by `workspaceMarks`
+  /// without touching `station_part_profiles` or full overviews.
+  overviewAlerts(station: string): unknown {
+    this.#readQuery({ topic: "$overview-alerts", station });
+    return this.of(station)?.overviewAlerts(station);
+  }
+
   /// What a chat's page reads of a station's overview (account.ts overviewChat, schema.ts OVERVIEW_CHAT), kept beside
   /// it: read in a computed, it is made again only as that changes, not with the rest of the overview. Where the
   /// overview is shown with what is being done to it here (overlaid), made of that, anew.
@@ -3165,15 +3922,24 @@ export class Data {
     return frozen(out);
   }
 
+  confirmedProfile(station: string, id: string): unknown {
+    return this.of(station)?.overviewProfile(station, id) ?? undefined;
+  }
+
+  overviewModelFields(station: string): unknown {
+    return this.of(station)?.overviewModelFields(station);
+  }
+
   /// Profile `id` of a station's overview (account.ts overviewProfile), alone: read in a computed, it is made again as
   /// the station's profiles change. Where the overview is shown with what is being done to it here (overlaid), that
   /// one of what is shown.
   overviewProfile(station: string, id: string): unknown {
     this.#readQuery({ topic: "$overview-profiles", station });
-    if (!this.#overlaid(station)) return this.of(station)?.overviewProfile(station, id);
-    const shown = this.shown({ topic: "overview", station });
-    const found = isObject(shown) && Array.isArray(shown.profiles) ? shown.profiles.find((p) => isObject(p) && p.id === id) : undefined;
-    return found === undefined ? undefined : frozen(found);
+    const profile = this.confirmedProfile(station, id);
+    if (!this.#modelEdits.has(join([station, id])) || !isObject(profile)) return profile;
+    const shown = { ...profile };
+    this.#overlayProfileModels(station, shown);
+    return frozen(shown);
   }
 
   /// What the workspace's profiles read of a station's overview (account.ts overviewProfiled, schema.ts
@@ -3198,9 +3964,9 @@ export class Data {
     if (!this.#overlaid(station)) return this.of(station)?.overviewConnects(station);
     const shown = this.shown({ topic: "overview", station });
     if (shown === undefined) return undefined;
-    if (!isObject(shown)) return frozen({ connects: [], slackApps: [], profiled: true, connectRuntimeChange: false, directory: [] });
+    if (!isObject(shown)) return frozen({ connects: [], slackApps: [], profiled: true, connectRuntimeChange: false, directory: [], platforms: ["slack"] });
     const list = (v: unknown) => (Array.isArray(v) ? v : []);
-    return frozen({ connects: list(shown.connects), slackApps: list(shown.slackApps), profiled: list(shown.profiles).length > 0, connectRuntimeChange: shown.connectRuntimeChange === true, directory: list(shown.connectDirectory) });
+    return frozen({ connects: list(shown.connects), slackApps: list(shown.slackApps), profiled: list(shown.profiles).length > 0, connectRuntimeChange: shown.connectRuntimeChange === true, directory: list(shown.connectDirectory), platforms: connectPlatforms(shown) });
   }
 
   /// What the settings' automatic decisions and archiving read of a station's overview (account.ts overviewSettings,
@@ -3250,6 +4016,9 @@ export class Data {
 
   /// The values of `owners` kept under their keys (`keys`), across their databases (db/kept.ts `many`).
   keptMany<V>(d: Kept<V>, owners: readonly Owner[], keys: readonly string[]): (V | undefined)[] {
+    if (d.told !== undefined) {
+      for (const owner of owners) this.#readQuery({ topic: d.told, station: owner[0] });
+    }
     const out: (V | undefined)[] = owners.map(() => undefined);
     const by = new Map<AccountDb, number[]>();
     for (let i = 0; i < owners.length; i++) {
@@ -3422,7 +4191,7 @@ export class Data {
   }
 
   /// Whether a query reads what a session said in Slack now (a chat's page, views.ts `#sentElsewhere`): its transcript
-  /// is then brought whole, down to its first entry (channel-kinds.ts `whole`).
+  /// is then gone back in, a page each time it is brought, down to its first entry (channel-kinds.ts `whole`).
   slackSaidRead(station: string, id: string): boolean {
     return this.#queryReads.has(`$ss\u0000${station}\u0000${id}`);
   }
@@ -3468,6 +4237,102 @@ export class Data {
     return this.#kept ?? (this.#phone() ? TRANSCRIPTS_KEPT_PHONE : TRANSCRIPTS_KEPT_DESKTOP);
   }
 
+  // ── what each database keeps up after its first views (db/maintenance.ts) ──
+
+  /// Each open database's executor of what it keeps up.
+  readonly #maints = new Map<AccountDb, Maint>();
+  readonly #usageRollupFailed = new Set<AccountDb>();
+  /// Whether the device is idle for a task of one statement (`Quiet`): none told, as for a database alone, nothing asks.
+  maintQuiet: () => Quiet = () => null;
+  /// The first views out (core.ts: store.ts `firstViews`); with no core, a background step's turn.
+  maintFirst: () => Effect.Effect<void> = () => this.mdTurn();
+  /// A step's turn: what pages wait for sent, and no page subscribed waiting for its first value (core.ts: store.ts
+  /// `turn` and `firstAnswered`); with no core, a background step's turn.
+  maintTurn: () => Effect.Effect<void> = () => this.mdTurn();
+  /// A task of one statement ended (`core.maint`).
+  maintTold: (event: MaintEvent) => void = () => {};
+
+  /// `db`'s executor, made as it is published: what its open left to after the first views, the jobs over let go of,
+  /// the room given back.
+  #startMaint(db: AccountDb): void {
+    if (db.readOnly || this.#maints.has(db)) return;
+    // (its kind alone, once an open: a host with no budgets runs the steps unbudgeted, never stops them)
+    db.onNoBudgets = () => this.#host.report?.(new Error("a database's upkeep runs unbudgeted: this host's SQL runs no budgets"));
+    const maint = new Maint(
+      {
+        readOnly: db.readOnly,
+        open: () => this.#dbs.get(db.sub) === db && !this.#closed,
+        settle: () => db.settle(),
+        writable: () => !db.full && !db.failedWrite(),
+        ctx: (n, budget) => db.maintCtx(n, budget),
+        kept: (name) => keptOf(db.meta(keptKey(name))),
+        keep: (name, kept) => db.putMetaNow(keptKey(name), kept === null ? null : JSON.stringify(kept)),
+      },
+      {
+        firstValues: () => this.maintFirst(),
+        turn: () => this.maintTurn(),
+        quiet: () => this.maintQuiet(),
+        now: () => this.#host.monotonicMs(),
+        yields: this.#host.sqlYields === true,
+        told: (event) => {
+          if (event.task === "usage.rollup" && (event.outcome === "failed" || event.outcome === "refused")) {
+            this.#usageRollupFailed.add(db);
+            for (const addr of db.allStationsWithUsage()) {
+              this.#tell({ topic: "stationUsage", station: addr });
+            }
+          }
+          this.maintTold(event);
+        },
+        // (its kind alone: an error's words may name what it was about)
+        failed: (task, error) => this.#host.report?.(new Error(`a database's upkeep failed: ${task} (${errorKind(error)})`)),
+      },
+    );
+    this.#maints.set(db, maint);
+    for (const task of db.maintTasks()) {
+      if (task.name === "chat.find" && this.#chatFind !== null) continue;
+      if (task.name === "md.swap") maint.add({ ...task, ended: () => maint.add(db.logBytesTask()) });
+      else maint.add(task);
+    }
+    if (this.#chatFind !== null && !db.readOnly && db.chatFindVerified && db.chatFind.hasLeft(db.sql, this.#chatFind.key())) {
+      maint.add(db.chatFindTask(this.#chatFind.key, this.#chatFind.maker, this.#chatFind.onSettled));
+    }
+    this.#prune(db, maint);
+    const rollupTask = this.#usageRollupTaskFor(db);
+    if (rollupTask !== null) maint.add(rollupTask);
+    maint.add(db.vacuumTask());
+    maint.add(db.trimTask(1));
+    this.#runner.fork(Effect.ensuring(maint.run(), Effect.sync(() => this.#maints.get(db) === maint && this.#maints.delete(db))));
+  }
+
+  /// The jobs over past what is kept let go of (`jobs.prune`), the room they took given back after (`room.trim`).
+  #prune(db: AccountDb, maint: Maint): void {
+    const task = db.pruneTask((station, id) => this.jobShown(station, id));
+    if (task === null) return;
+    maint.add({ ...task, step: task.step, ended: () => maint.add(db.trimTask(ROOM_BACK_PAGES)) });
+  }
+
+  /// `db` closed: its executor ends.
+  #stopMaint(db: AccountDb): void {
+    this.#maints.get(db)?.stop();
+    this.#maints.delete(db);
+    this.#usageRollupFailed.delete(db);
+  }
+
+  /// Something an executor waits on may have changed (a page shown or not: `Quiet`).
+  maintWake(): void {
+    for (const m of this.#maints.values()) m.wake();
+  }
+
+  /// A task of another part's (md-ahead.ts) registered with `db`'s executor.
+  maintain(db: AccountDb, task: Task): void {
+    this.#maints.get(db)?.add(task);
+  }
+
+  /// Resolves once no task `names` names is pending in any open database.
+  #maintUntil(names: readonly string[]): Effect.Effect<void> {
+    return Effect.suspend(() => Effect.asVoid(Effect.all([...this.#maints.values()].map((m) => m.until(names)))));
+  }
+
   /// Whether a database's transcripts take more than `bound`: of their counts, or, where they cannot be counted (no
   /// room to keep the counts), of what the whole database takes. A database within `bound` whole needs no count.
   #transcriptsPast(db: AccountDb, bound: number): boolean {
@@ -3475,193 +4340,123 @@ export class Data {
     return whole > bound && (db.transcriptsUsed() ?? whole) > bound;
   }
 
-  /// Past its room: the agents' transcripts not shown, least recently used first, let go down to KEPT_TO. Each
-  /// transcript is a separate turn, so the app and the other accounts can be answered while room is being made.
+  /// Past its room: the agents' transcripts not shown, least recently used first, let go down to KEPT_TO, one a step
+  /// of `db`'s executor (`room.keep`), after their counts are made where they are not yet (`log.bytes`), so the app and
+  /// the other accounts are answered while room is made. A database within the room whole has its transcripts within
+  /// it: nothing counted.
   #keepWithin(db: AccountDb): void {
-    if (db.readOnly || this.#keeping.has(db)) return;
-    this.#keeping.add(db);
-    this.#runner.fork(Effect.gen({ self: this }, function* () {
-      let evicted = false;
-      let exhausted = false;
-      try {
-        // Do not make the account's first values or a committed change wait for maintenance.
-        yield* Effect.yieldNow;
-        // (a database within the room whole has its transcripts within it: nothing counted. Past it, the transcripts'
-        // counts made where they are not yet, a step at a time, once a database)
-        if (this.#dbs.get(db.sub) !== db || db.used() <= this.#cap()) return;
-        while (this.#dbs.get(db.sub) === db && !db.transcriptsCounted() && db.countLogs()) yield* Effect.yieldNow;
-        if (this.#dbs.get(db.sub) !== db || !this.#transcriptsPast(db, this.#cap())) return;
-        // (the logs opened lately written first: they go last, by when they were opened)
-        this.flushMd();
+    const maint = this.#maints.get(db);
+    if (db.readOnly || maint === undefined || maint.has("room.keep") || db.used() <= this.#cap()) return;
+    // (the transcripts' counts made first where they are not yet: what the room reads)
+    this.#recount(db, maint);
+    if (!db.transcriptsCounted()) maint.add(db.logBytesTask());
+    let left: number | null | undefined;
+    const gone = new Set<string>();
+    // (how many are asked for at once: more where all of those are shown or read, until none is left to ask for)
+    let most = 50;
+    let queue: { station: string; id: string }[] = [];
+    let evicted = false;
+    let exhausted = false;
+    const ended = () => {
+      if (this.#dbs.get(db.sub) !== db) return;
+      const now = this.#host.nowMs();
+      if (exhausted && this.#transcriptsPast(db, this.#cap())) this.#keptUntil.set(db, now + KEPT_FULL_BACKOFF_MS);
+      else this.#keptUntil.delete(db);
+      if (evicted && now - (this.#gaveBackAt.get(db) ?? -Infinity) >= ROOM_BACK_EVERY_MS) {
+        this.#gaveBackAt.set(db, now);
+        maint.add(db.trimTask(ROOM_BACK_PAGES));
+      }
+    };
+    maint.add({
+      name: "room.keep",
+      // (however it ends, done, refused or failed: the room it gave back is trimmed after, as `#prune`)
+      ended,
+      step: (ctx) => {
+        if (left === undefined) {
+          if (!this.#transcriptsPast(db, this.#cap())) return { more: false };
+          // (the logs opened lately written first: they go last, by when they were opened; committed before this task's
+          // own steps, which never write into the burst)
+          this.flushMd();
+          if (db.settle() === "rolledBack") return { refused: "rolledBack" };
+          // What the transcripts take, counted once and less each one let go by its own count (`log_bytes` by its
+          // key): summed again after each, a few thousand transcripts were a sum of all of them each (null: not
+          // counted here, what the whole database takes asked again).
+          left = db.transcriptsUsed();
+        }
         const to = this.#cap() * KEPT_TO;
-        // What the transcripts take, counted once and less each one let go by its own count (`log_bytes` by its key):
-        // summed again after each, a few thousand transcripts were a sum of all of them each (null: not counted here,
-        // what the whole database takes asked again).
-        let left = db.transcriptsUsed();
-        const gone = new Set<string>();
-        // (how many are asked for at once: more where all of those are shown or read, until none is left to ask for)
-        let most = 50;
-        for (;;) {
+        if (queue.length === 0) {
           const asked = db.transcriptsByUse(most);
-          const logs = asked.filter((l) => {
+          queue = asked.filter((l) => {
             const key = `transcript\u0001${l.station}\u0001${l.id}`;
             return !this.#shown.has(key) && !gone.has(key) && !this.#transcriptRead(l.station, l.id);
           });
-          if (logs.length === 0) {
+          if (queue.length === 0) {
             if (asked.length >= most) {
               most *= 4;
-              continue;
+              return { more: true };
             }
             exhausted = true;
-            return;
-          }
-          for (const l of logs) {
-            if (this.#dbs.get(db.sub) !== db) return;
-            const key = `transcript\u0001${l.station}\u0001${l.id}`;
-            // A chat may have opened since this list was read.
-            if (this.#transcriptRead(l.station, l.id)) continue;
-            gone.add(key);
-            if (left !== null) left -= db.transcriptBytes(l.station, l.id);
-            db.evict(l.station, l.id);
-            evicted = true;
-            if (left !== null ? left <= to : !this.#transcriptsPast(db, to)) return;
-            yield* Effect.yieldNow;
+            return { more: false };
           }
         }
-      } finally {
-        this.#keeping.delete(db);
-        if (this.#dbs.get(db.sub) === db) {
-          const now = this.#host.nowMs();
-          if (exhausted && this.#transcriptsPast(db, this.#cap())) this.#keptUntil.set(db, now + KEPT_FULL_BACKOFF_MS);
-          else this.#keptUntil.delete(db);
-          if (evicted && db.freelistPages() >= ROOM_BACK_PAGES && now - (this.#gaveBackAt.get(db) ?? -Infinity) >= ROOM_BACK_EVERY_MS) {
-            this.#gaveBackAt.set(db, now);
-            this.#giveBackRoom(db, ROOM_BACK_PAGES);
-          }
-        }
-      }
-    }));
+        const l = queue[0]!;
+        // A chat may have opened since this list was read.
+        if (this.#transcriptRead(l.station, l.id)) return (queue.shift(), { more: true });
+        // (its items deleted in a step of its own, under the budget: one out of it is tried again)
+        const bytes = left !== null ? db.transcriptBytes(l.station, l.id) : 0;
+        const stepped = db.evictStep(ctx, l.station, l.id);
+        if (!("more" in stepped)) return stepped;
+        queue.shift();
+        gone.add(`transcript\u0001${l.station}\u0001${l.id}`);
+        if (left !== null) left -= bytes;
+        evicted = true;
+        if (left !== null ? left <= to : !this.#transcriptsPast(db, to)) return { more: false };
+        return { more: true };
+      },
+    });
   }
 
-  /// The jobs over past what a database keeps (db/jobs.ts CLOSED_JOBS_KEPT) let go of, CLOSED_JOBS_STEP at a time, each
-  /// step its own transaction and a turn of its own, after the first views have been answered (`mdTurn`): at open (a
-  /// database of before may hold hundreds of thousands), and once as many more were written as it keeps. Those shown are
-  /// spared (`jobShown`). The pages they took are given back to the device after (`#giveBackRoom`).
-  #pruneClosedJobs(db: AccountDb): void {
-    if (db.readOnly || this.#pruningJobs.has(db)) return;
-    this.#pruningJobs.add(db);
-    let gone = false;
-    this.#runner.fork(Effect.gen({ self: this }, function* () {
-      try {
-        yield* Effect.yieldNow;
-        yield* this.mdTurn();
-        db.closedJobsWritten(true);
-        let after = 0;
-        while (this.#dbs.get(db.sub) === db) {
-          const step = db.pruneClosedJobs(after, CLOSED_JOBS_STEP, (station, id) => this.jobShown(station, id));
-          if (step === null) return;
-          if (step === "busy") yield* db.committed;
-          else {
-            after = step;
-            gone = true;
-            yield* Effect.yieldNow;
-          }
-        }
-      } finally {
-        this.#pruningJobs.delete(db);
-        if (gone && this.#dbs.get(db.sub) === db && db.freelistPages() >= ROOM_BACK_PAGES) this.#giveBackRoom(db, ROOM_BACK_PAGES);
-        if (this.#pruningJobs.size === 0) {
-          const waiting = this.#pruneWaiters;
-          this.#pruneWaiters = [];
-          for (const d of waiting) Deferred.doneUnsafe(d, Effect.void);
-        }
-      }
-    }));
-  }
-
-  /// Resolves once the jobs over past what is kept are let go of (`#pruneClosedJobs`) in every open database.
+  /// Resolves once the jobs over past what is kept are let go of (`jobs.prune`) in every open database.
   get closedJobsLetGo(): Effect.Effect<void> {
-    return Effect.suspend(() => {
-      if (this.#pruningJobs.size === 0) return Effect.void;
-      return Effect.flatMap(Deferred.make<void>(), (d) => {
-        this.#pruneWaiters.push(d);
-        return Deferred.await(d);
-      });
-    });
+    return this.#maintUntil(["jobs.prune"]);
   }
 
-  /// Moves one-time `LOG_NUMBERS` covering index builds for non-empty upgrading tables off cold start to after the
-  /// first views (`mdTurn`), running one `CREATE INDEX` per turn outside active write transactions.
-  #ensureLogNumbers(db: AccountDb): void {
-    if (!db.hasPendingLogNumbers() || this.#indexingLogs.has(db)) return;
-    this.#indexingLogs.add(db);
-    this.#runner.fork(Effect.gen({ self: this }, function* () {
-      try {
-        yield* Effect.yieldNow;
-        yield* this.mdTurn();
-        while (this.#dbs.get(db.sub) === db) {
-          const step = db.ensureLogNumberStep();
-          if (step === "done") return;
-          if (step === "busy") yield* db.committed;
-          else yield* Effect.yieldNow;
-        }
-      } finally {
-        this.#indexingLogs.delete(db);
-        if (this.#indexingLogs.size === 0) {
-          const waiting = this.#logIndexWaiters;
-          this.#logIndexWaiters = [];
-          for (const d of waiting) Deferred.doneUnsafe(d, Effect.void);
-        }
-      }
-    }));
-  }
-
-  /// Resolves once deferred background `LOG_NUMBERS` index creation (`#ensureLogNumbers`) has finished for all open databases.
+  /// Resolves once what the opens left to after the first views is made in every open database: the chat indexes,
+  /// `chat_agent`, `chat_tag` and `chat_counts` made again, the large tables' indexes, the `slack_said` backfill.
   get logNumbersEnsured(): Effect.Effect<void> {
-    return Effect.suspend(() => {
-      if (this.#indexingLogs.size === 0) return Effect.void;
-      return Effect.flatMap(Deferred.make<void>(), (d) => {
-        this.#logIndexWaiters.push(d);
-        return Deferred.await(d);
-      });
-    });
+    return this.#maintUntil(["index", "entry.things", "chat.remake", "chat.counts", "slack.bot"]);
   }
 
-  /// Gives unused pages in `db` back to the device in bounded steps after the first views have been answered
-  /// (`mdTurn`), yielding between steps so startup reads and writes are never blocked.
-  #giveBackRoom(db: AccountDb, minFree = 1): void {
-    if (db.readOnly || this.#givingBack.has(db)) return;
-    this.#givingBack.add(db);
-    this.#runner.fork(Effect.gen({ self: this }, function* () {
-      try {
-        // Yield first so Core.create finishes wiring `mdTurn = () => store.turn()` after `data.open()`.
-        yield* Effect.yieldNow;
-        yield* this.mdTurn();
-        let min = minFree;
-        while (this.#dbs.get(db.sub) === db && db.giveBackRoomStep(undefined, min)) {
-          min = 1;
-          yield* Effect.yieldNow;
-        }
-      } finally {
-        this.#givingBack.delete(db);
-        if (this.#givingBack.size === 0) {
-          const waiting = this.#roomWaiters;
-          this.#roomWaiters = [];
-          for (const d of waiting) Deferred.doneUnsafe(d, Effect.void);
-        }
-      }
-    }));
-  }
-
-  /// Resolves once background room reclamation (`#giveBackRoom`) has finished for all open databases.
+  /// Resolves once the room every open database no longer uses is given back to the device (`room.vacuum`,
+  /// `room.trim`).
   get roomGivenBack(): Effect.Effect<void> {
+    return this.#maintUntil(["room.vacuum", "room.trim"]);
+  }
+
+  /// Resolves once nothing is pending of what any open database keeps up (a test's).
+  get maintained(): Effect.Effect<void> {
+    return Effect.suspend(() => Effect.asVoid(Effect.all([...this.#maints.values()].map((m) => m.until()))));
+  }
+
+  /// Resolves once every open database's logs are counted (`log.bytes`: `cache.usage`).
+  logsCounted(): Effect.Effect<void> {
     return Effect.suspend(() => {
-      if (this.#givingBack.size === 0) return Effect.void;
-      return Effect.flatMap(Deferred.make<void>(), (d) => {
-        this.#roomWaiters.push(d);
-        return Deferred.await(d);
-      });
+      for (const db of this.#dbs.values()) {
+        const maint = this.#maints.get(db);
+        if (maint === undefined) continue;
+        this.#recount(db, maint);
+        maint.add(db.logBytesTask());
+      }
+      return this.#maintUntil(["log.bytes"]);
     });
+  }
+
+  /// The logs' counts made again once first where they may have been kept short (`log.bytes:again`: schema.ts
+  /// `recountLogs`), looked at only as they are first read (`cache.usage`, the room), never as the database opens;
+  /// counted anew after (`log.bytes`), registered as it ends, so that what waits on `log.bytes` waits on both.
+  #recount(db: AccountDb, maint: Maint): void {
+    const task = db.logRecountTask();
+    if (task !== null) maint.add({ ...task, ended: () => maint.add(db.logBytesTask()) });
   }
 
   putSummary(station: string, summary: unknown): boolean {
@@ -3757,7 +4552,30 @@ export class Data {
     return this.of(station)?.threadIds(station, first, older) ?? [];
   }
 
+  /// Batch summary of `ids`'s `thread.last` and held `entry` span, preserving input order (`sessions-threads.ts` `entriesFillBatch`).
+  entriesFillBatch(station: string, ids: readonly number[]): { id: number; last: number; count: number; min: number; max: number }[] {
+    return this.of(station)?.entriesFillBatch(station, ids) ?? [];
+  }
+
+  /// Of a thread's entries at or below `top`, the highest `most` numbers (`sessions-threads.ts` `numbersBelow`).
+  numbersBelow(station: string, id: number, top: number, most: number): number[] {
+    return this.of(station)?.numbersBelow(station, id, top, most) ?? [];
+  }
+
+  /// A page of a station's threads by their key, `[id, listed]` (`sessions-threads.ts` `threadPage`).
+  priorityThreads(station: string, first: number): number[] { return this.of(station)?.priorityThreads(station, first) ?? []; }
+  unreadPage(station: string, before: number, most: number): number[] { return this.of(station)?.unreadPage(station, before, most) ?? []; }
+  threadPage(station: string, before: number | null, most: number): [number, number][] {
+    return this.of(station)?.threadPage(station, before, most) ?? [];
+  }
+
+  /// A page of a station's sessions by their key, `[key, listed]` (`sessions-threads.ts` `sessionPage`).
+  sessionPage(station: string, after: string | null, most: number): [string, number][] {
+    return this.of(station)?.sessionPage(station, after, most) ?? [];
+  }
+
   /// Of those, the ones the device has yet to bring the latest of (db/sessions-threads.ts `threadsBehind`).
+  threadsBehindBatch(station: string, ids: readonly number[]): number[] { return this.of(station)?.threadsBehindBatch(station, ids) ?? []; }
   threadsBehind(station: string, first: number): number[] {
     return this.of(station)?.threadsBehind(station, first) ?? [];
   }
@@ -3823,6 +4641,25 @@ export class Data {
     return this.of(station)?.logNumbers(table, station, id) ?? [];
   }
 
+  logEnds(table: LogTable, station: string, id: string): { min: number; max: number } | null {
+    this.#readQuery({ topic: "$log", table, station, id });
+    return this.of(station)?.logEnds(table, station, id) ?? null;
+  }
+
+  logNumbersBetween(table: LogTable, station: string, id: string, from: number, to: number, desc = false): number[] {
+    this.#readQuery({ topic: "$log", table, station, id });
+    return this.of(station)?.logNumbersBetween(table, station, id, from, to, desc) ?? [];
+  }
+
+  logGrown(table: LogTable, station: string, id: string): number {
+    return this.of(station)?.logGrown(table, station, id) ?? 0;
+  }
+
+  logUnbrokenLowStep(table: LogTable, station: string, id: string): { done: true; low: number } | { done: false } {
+    this.#readQuery({ topic: "$log", table, station, id });
+    return this.of(station)?.logUnbrokenLowStep(table, station, id) ?? { done: true, low: 0 };
+  }
+
   /// The numbers put in a log since change `since`, and the change it is at now (AccountDb.logPutSince); `put` null:
   /// not known, all of it to be read again.
   logPutSince(table: LogTable, station: string, id: string, since: number): { rev: number; put: number[] | null } {
@@ -3843,9 +4680,9 @@ export class Data {
   }
 
   /// People's `(seq, at, author)` metadata in chat `thread` up to `upTo` from covering index `entry_person`.
-  peopleOutline(station: string, thread: number, upTo: number): { seq: number; at: number | null; author: string }[] {
+  peopleOutline(station: string, thread: number, upTo: number, low = 1): { seq: number; at: number | null; author: string }[] {
     this.#readQuery({ topic: "$log", table: "entry", station, id: String(thread) });
-    return this.of(station)?.peopleOutline(station, thread, upTo) ?? [];
+    return this.of(station)?.peopleOutline(station, thread, upTo, low) ?? [];
   }
 
   /// Targeted person messages and their edits for `seqs` up to `upTo` (`chat.outline.rows`, batched `chat.said.mine`).
@@ -3857,6 +4694,17 @@ export class Data {
   logRange(table: LogTable, station: string, id: string, from: number, to: number): Map<number, unknown> {
     this.#readQuery({ topic: "$log", table, station, id });
     return this.of(station)?.logRange(table, station, id, from, to) ?? new Map();
+  }
+
+  thingsSnapshot(station: string, id: string, to: number): ReturnType<AccountDb["thingsSnapshot"]> | undefined {
+    this.#readQuery({ topic: "$log", table: "entry", station, id });
+    return this.of(station)?.thingsSnapshot(station, Number(id), to);
+  }
+
+  /// A chat's entries that may say something besides words (AccountDb.logThings), read as its log is.
+  logThings(station: string, id: string, to: number): Map<number, unknown> {
+    this.#readQuery({ topic: "$log", table: "entry", station, id });
+    return this.of(station)?.logThings(station, Number(id), to) ?? new Map();
   }
 
   /// What a session said in Slack and heard from it, as read from its transcript when it was written (elsewhere.ts).
@@ -3891,14 +4739,29 @@ export class Data {
     return this.of(station)?.logSpan(table, station, id) ?? null;
   }
 
+  /// Seed the cached log span from a batched read when uncached (`logs.ts` `primeLogSpan`).
+  primeLogSpan(table: LogTable, station: string, id: string, span: { min: number; max: number; count: number } | null): void {
+    this.of(station)?.primeLogSpan(table, station, id, span);
+  }
+
+  /// A log's span as kept, undefined where none is (`logs.ts` `logSpanKept`): no SQL.
+  logSpanKept(table: LogTable, station: string, id: string): { min: number; max: number; count: number } | null | undefined {
+    return this.of(station)?.logSpanKept(table, station, id);
+  }
+
+  entryPresent(station: string, id: string, from: number, to: number): boolean {
+    this.#readQuery({ topic: "$log", table: "entry", station, id });
+    return this.of(station)?.entryPresent(station, id, from, to) ?? false;
+  }
+
   logCount(table: LogTable, station: string, id: string, from: number, to: number): number {
     this.#readQuery({ topic: "$log", table, station, id });
     return this.of(station)?.logCount(table, station, id, from, to) ?? 0;
   }
 
   /// Items into a log, by number (an entry's `n`, a transcript item's index). `cutAfter`: nothing past it is kept.
-  putItems(table: LogTable, station: string, id: string, items: [number, unknown][], cutAfter: number | null = null): void {
-    this.of(station)?.putLog(table, station, id, items, cutAfter);
+  putItems(table: LogTable, station: string, id: string, items: [number, unknown][], cutAfter: number | null = null, replaced?: (n: number) => void): void {
+    this.of(station)?.putLog(table, station, id, items, cutAfter, false, replaced);
   }
 
   /// Items onto a transcript as the sync brings them: where nothing reads it, their commit may wait
@@ -3912,10 +4775,7 @@ export class Data {
     this.of(station)?.forgetLog(table, station, id);
   }
 
-  /// One step of counting what each chat keeps where it is not counted yet (AccountDb.countLogs): whether any is left.
-  countLogs(): boolean {
-    return this.dbs().some((db) => db.countLogs());
-  }
+
 
   /// The sessions of a chat (AccountDb.threadSessions).
   threadSessions(station: string, thread: number): string[] {
@@ -3927,14 +4787,84 @@ export class Data {
     return this.dbs().flatMap((db) => db.cacheUsage());
   }
 
-  /// Forgets what is kept of a chat (AccountDb.forgetChat).
+  /// Every account's database's `cacheUsage` read a step at a time (`cache.usage`), each with what reads its titles.
+  cacheUsageReads(): { read: ReturnType<AccountDb["cacheUsageRead"]>; titles: AccountDb["cacheTitles"] }[] {
+    return this.dbs().map((db) => ({ read: db.cacheUsageRead(), titles: (chats, from, most) => db.cacheTitles(chats, from, most) }));
+  }
+
+  /// Forgets what is kept of a chat (AccountDb.forgetChat), the room it took given back after (`#roomBack`).
   forgetChat(station: string, thread: number): void {
-    this.of(station)?.forgetChat(station, thread);
+    const db = this.of(station);
+    if (db === undefined) return;
+    db.forgetChat(station, thread);
+    this.#roomBack(db);
+  }
+
+  /// What every chat keeps let go of in each database signed in (`cache.clearAll`, AccountDb.clearAllKept): each
+  /// database's whole or none of it. Once one is committed, what was held of it here goes too (the trees waiting to be
+  /// written, `mdStore`'s reads, those read ahead: `onClearedAll`), what reads its logs shown is told (the `$log` and
+  /// `$said` reads held now, never a walk of what was kept), and the room it took is given back (`#roomBack`). The first
+  /// that could not be written answered (`failed`; every other let go of all the same), whether any was let go of
+  /// (`any`), and of which stations (`cleared`: those of a database let go of, never one rolled back).
+  clearAllKept(): { failed: SqlError | null; any: boolean; cleared: (station: string) => boolean } {
+    let failed: SqlError | null = null;
+    const cleared = new Set<AccountDb>();
+    for (const db of this.dbs()) {
+      const done = db.clearAllKept();
+      if (done instanceof SqlError) failed ??= done;
+      if (done !== "cleared") continue;
+      cleared.add(db);
+      this.#clearedAll(db);
+      this.#roomBack(db, true);
+    }
+    return { failed, any: cleared.size > 0, cleared: (station) => { const db = this.of(station); return db !== undefined && cleared.has(db); } };
+  }
+
+  /// What was held of database `db`'s chats let go of after `clearAllKept` committed, and their readers told.
+  #clearedAll(db: AccountDb): void {
+    for (const [station, p] of this.#mdPending) {
+      if (this.of(station) !== db) continue;
+      // (kept as the same object, emptied: a store made before goes on putting in it, `flushMd`)
+      p.puts.clear();
+      p.touches.clear();
+    }
+    this.#mdGen++;
+    this.#keptUntil.delete(db);
+    for (const key of [...this.#queryReads.keys()]) {
+      const [name, a, b, c] = key.split("\u0000");
+      if (name === "$log" && (a === "entry" || a === "letter" || a === "transcript") && b !== undefined && c !== undefined && this.of(b) === db) {
+        this.#tellQueryKey(key);
+        for (const l of this.#logChanged) l(a, b, c);
+      } else if (name === "$said" && a !== undefined && this.of(a) === db) this.#tellQueryKey(key);
+    }
+    this.#mdSeen.touchAll();
+    for (const l of this.#clearedAllHeard) l();
+  }
+
+  /// Hears what every chat kept let go of (`clearAllKept`): what reads ahead or keeps trees in memory lets go of its own.
+  onClearedAll(listener: () => void): void {
+    this.#clearedAllHeard.push(listener);
+  }
+
+  /// The room `db`'s chats took given back after they were let go of: the file rewritten where most of it is free
+  /// (`roomAgainTask`: again where it keeps its free pages at its end; a first time too where every chat was let go of,
+  /// `all`), and the free pages cut off a part at a time (`room.trim`) after it or instead, as the device is idle
+  /// (`whole`, `force: never`). The first rewrite an open asks (`vacuumTask`) is never asked here.
+  #roomBack(db: AccountDb, all = false): void {
+    const maint = this.#maints.get(db);
+    if (maint === undefined) return;
+    // (the web's worker, whose budget does not give way, rewrites in memory: maintenance.ts `budgetOf`)
+    maint.add(db.roomAgainTask(this.#host.sqlYields !== true, all));
+    maint.add(db.trimTask(ROOM_BACK_PAGES));
   }
 
   /// What a chat shows small, as kept on the device (AccountDb.keptFile), noted as shown now.
   keptFile(station: string, session: string, name: string, kind: string): { type: string; bytes: string } | null {
     return this.of(station)?.keptFile(station, session, name, kind, this.#host.nowMs()) ?? null;
+  }
+
+  dropKeptFile(station: string, session: string, name: string, kind: string): void {
+    this.of(station)?.dropKeptFile(station, session, name, kind);
   }
 
   /// Whether what a chat shows small is kept on the device (AccountDb.hasKeptFile).
@@ -3965,9 +4895,17 @@ export class Data {
     // (when each was last used: no time a reader's words change by)
     const now = () => untracked(() => this.#host.nowMs());
     const pending = this.#mdPendingOf(station);
-    // What this store read of the device (`preload`): found, or not there (null).
+    // What this store read of the device (`preload`): found, or not there (null); let go of as every chat kept was
+    // (`clearAllKept`).
     const read = new Map<string, { used: number; json: string } | null>();
+    let gen = this.#mdGen;
+    const fresh = () => {
+      if (gen === this.#mdGen) return;
+      gen = this.#mdGen;
+      read.clear();
+    };
     const kept = (key: string): { used: number; json: string } | null => {
+      fresh();
       let r = read.get(key);
       if (r === undefined) {
         r = db.keptMd(station, key);
@@ -3977,8 +4915,19 @@ export class Data {
     };
     const refresh = this.onOldMd === null ? null : (text: string) => this.onOldMd?.(station, of, text);
     return {
-      has: (key) => pending.puts.has(key) || (read.has(key) ? read.get(key) !== null : db.hasMd(station, key)),
+      // (one not kept is remembered so, as `preload` remembers it: an older reading's key looked for again as each
+      // text is drawn (markdown.ts `oldMdKey`) asks the database once, as store's md.pion `has` does; what was
+      // remembered let go of once every chat was, `fresh`)
+      has: (key) => {
+        fresh();
+        if (pending.puts.has(key)) return true;
+        if (read.has(key)) return read.get(key) !== null;
+        const there = db.hasMd(station, key);
+        if (!there) read.set(key, null);
+        return there;
+      },
       hasMany: (keys) => {
+        fresh();
         const out = new Set<string>();
         const rest: string[] = [];
         for (const k of keys) {
@@ -4005,6 +4954,7 @@ export class Data {
         return r.json;
       },
       put: (key, json, replaces) => {
+        fresh();
         pending.puts.set(key, { of, key, json, at: Math.floor(now()), ...(replaces === undefined ? {} : { replaces }) });
         pending.touches.delete(key);
         if (replaces !== undefined) {
@@ -4015,6 +4965,7 @@ export class Data {
         this.#mdLater();
       },
       preload: (keys) => {
+        fresh();
         const rest = keys.filter((k) => !pending.puts.has(k) && !read.has(k));
         if (rest.length === 0) return;
         const found = db.keptMdMany(station, rest);
@@ -4059,16 +5010,20 @@ export class Data {
   closing(): void {
     this.#closed = true;
     this.flushSoon();
-    this.flushMd();
+    this.flushMd(false);
     for (const db of this.#dbs.values()) db.commitNow();
   }
 
   /// Writes what is pending of the trees (`mdStore`), a transaction a station's database, and what showing a page noted.
-  flushMd(): void {
+  /// When `allowEvict` is true, evicts at most one bounded page per database and schedules another turn via `#mdLater`
+  /// while any database still has hysteresis eviction work remaining.
+  flushMd(allowEvict = true): void {
     this.#mdFlushing = false;
     const writes = [...this.#shownWrites.values()];
     this.#shownWrites.clear();
     for (const write of writes) write();
+    const evictedDbs = new Set<AccountDb>();
+    let more = false;
     // (each station's pending kept as the same object, emptied: a store made before goes on putting in it)
     for (const [station, p] of this.#mdPending) {
       if (p.puts.size === 0 && p.touches.size === 0) continue;
@@ -4076,8 +5031,20 @@ export class Data {
       const touches = [...p.touches].map(([key, at]) => ({ key, at }));
       p.puts.clear();
       p.touches.clear();
-      this.of(station)?.flushMd(station, puts, touches);
+      const db = this.of(station);
+      const canEvict = allowEvict && db !== undefined && !evictedDbs.has(db);
+      if (canEvict && db !== undefined) evictedDbs.add(db);
+      if (db?.flushMd(station, puts, touches, canEvict)) more = true;
     }
+    if (allowEvict) {
+      for (const db of this.#dbs.values()) {
+        if (!evictedDbs.has(db) && db.mdEvicting()) {
+          evictedDbs.add(db);
+          if (db.flushMd("", [], [], true)) more = true;
+        }
+      }
+    }
+    if (allowEvict && more && !this.#closed) this.#mdLater();
   }
 
   /// The chats `station`'s agents last spoke in (AccountDb.recentThreads).

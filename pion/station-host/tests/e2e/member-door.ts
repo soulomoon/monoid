@@ -56,7 +56,7 @@ export function makeGrantKeysAndSigner() {
   const grantKeys = {
     keys: [{ kty: pubJwk.kty, crv: pubJwk.crv, x: pubJwk.x, kid: "k1" }],
   };
-  const signMemberJwt = (ws: string, device: string, role = "owner", identity = { sub: "user-lin", email: "lin@example.com" }) => {
+  const signMemberJwt = (ws: string, device: string, role = "owner", identity: { sub: string; email: string; sid?: string } = { sub: "user-lin", email: "lin@example.com" }) => {
     const nowSec = Math.floor(Date.now() / 1000);
     const head = Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "stillfail-member+jwt", kid: "k1" })).toString("base64url");
     const body = Buffer.from(
@@ -70,7 +70,7 @@ export function makeGrantKeysAndSigner() {
         role,
         iat: nowSec - 10,
         exp: nowSec + 3600,
-        sid: "sid-sessions-e2e",
+        sid: identity.sid ?? "sid-sessions-e2e",
       }),
     ).toString("base64url");
     const sig = cryptoSign(null, Buffer.from(`${head}.${body}`), privateKey).toString("base64url");

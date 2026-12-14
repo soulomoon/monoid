@@ -259,3 +259,123 @@ test("sender receiving direct low-disk Refused immediately switches keeper witho
     "low-disk peer stays marked non-accepting and is not retried",
   );
 });
+
+test("stale replica.hello reply with acceptCopies=true arriving after heard(acceptCopies=false) does not overwrite refusal", async () => {
+  const mesh = new LowDiskMesh();
+  const deferredHellos: Array<{ resolve: (v: Json) => void }> = [];
+  const data = dataDir("race");
+  const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
+  const bus = new PeerBus({ sleep: async () => {} });
+  const fibers = new Fibers("copies", mesh.clock);
+  const originId = sid("a");
+  const peerId = sid("b");
+  const peer = mesh.add(peerId);
+  mesh.roster.push(originId);
+
+  const runner = new InlineRunner({
+    db: join(data, "stillfail.db"),
+    replica: join(data, "replica"),
+    dataDir: data,
+    origin: originId,
+    now: () => mesh.clock.currentTimeMillisUnsafe(),
+  });
+  const originCopies = new Copies({
+    data,
+    here: () => originId,
+    places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "orig" }] }),
+    roster: (ws) => (ws === HOME ? [originId, peerId].map((s) => ({ id: s, name: s.slice(0, 4) })) : []),
+    ask: (to, r) => {
+      if (to === peerId && r?.method === "replica.hello") {
+        return new Promise((resolve) => {
+          deferredHellos.push({ resolve });
+        });
+      }
+      return peer.bus.handle(HOME, originId, across(r)).then(across);
+    },
+    runner,
+    fibers,
+    changed: () => {},
+    restart: async () => null,
+  });
+  closing.push(async () => {
+    await originCopies.close();
+    await fibers.close();
+    store.close();
+  });
+
+  await peer.copies.start();
+  await originCopies.start();
+  assert.ok(deferredHellos.length >= 1, "initial replica.hello to peer is in flight");
+
+  // While the initial replica.hello is still in flight, peer announces acceptCopies: false via heard().
+  originCopies.heard(peerId, HOME, [], false);
+  // Now the stale initial hello reply arrives with acceptCopies: true.
+  for (const h of deferredHellos.splice(0)) h.resolve({ formerly: [], acceptCopies: true });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const peerEntry = originCopies.backupView(HOME).peers.find((p) => p.station === peerId);
+  assert.equal(peerEntry?.acceptOthers, false, "stale hello(true) must not overwrite heard(acceptCopies=false)");
+});
+
+test("reverse out-of-order replica.hello: older hello(false) arriving after newer hello(true) does not roll back recovery", async () => {
+  const mesh = new LowDiskMesh();
+  const deferredHellos: Array<{ resolve: (v: Json) => void }> = [];
+  const data = dataDir("race-rev");
+  const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
+  const fibers = new Fibers("copies", mesh.clock);
+  const originId = sid("a");
+  const peerId = sid("b");
+  const peer = mesh.add(peerId);
+  mesh.roster.push(originId);
+
+  const runner = new InlineRunner({
+    db: join(data, "stillfail.db"),
+    replica: join(data, "replica"),
+    dataDir: data,
+    origin: originId,
+    now: () => mesh.clock.currentTimeMillisUnsafe(),
+  });
+  const originCopies = new Copies({
+    data,
+    here: () => originId,
+    places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "orig" }] }),
+    roster: (ws) => (ws === HOME ? [originId, peerId].map((s) => ({ id: s, name: s.slice(0, 4) })) : []),
+    ask: (to, r) => {
+      if (to === peerId && r?.method === "replica.hello") {
+        return new Promise((resolve) => {
+          deferredHellos.push({ resolve });
+        });
+      }
+      return peer.bus.handle(HOME, originId, across(r)).then(across);
+    },
+    runner,
+    fibers,
+    changed: () => {},
+    restart: async () => null,
+  });
+  closing.push(async () => {
+    await originCopies.close();
+    await fibers.close();
+    store.close();
+  });
+
+  await peer.copies.start();
+  await originCopies.start();
+  // Trigger a second outgoing replica.hello so hello #1 and hello #2 are both in flight.
+  originCopies.setDiskTier("low");
+  assert.ok(deferredHellos.length >= 2, `expected >=2 in-flight hellos, got ${deferredHellos.length}`);
+  const first = deferredHellos[0]!;
+  const second = deferredHellos[1]!;
+
+  // Deliver newer hello #2 (acceptCopies: true) first, then older hello #1 (acceptCopies: false).
+  second.resolve({ formerly: [], acceptCopies: true });
+  await Promise.resolve();
+  await Promise.resolve();
+  first.resolve({ formerly: [], acceptCopies: false });
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const peerEntry = originCopies.backupView(HOME).peers.find((p) => p.station === peerId);
+  assert.equal(peerEntry?.acceptOthers, true, "older hello(false) must not roll back newer hello(true)");
+});

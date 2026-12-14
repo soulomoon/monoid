@@ -2,7 +2,7 @@
 //! A cached registration starts while cloud is unavailable. Healthy registration
 //! is updated on address events, never on a polling timer.
 use crate::{global_registration::{Client,Error,Invitation,Saved},public_service::{Scopes,BOOTSTRAP_ALPN},relay_store::Store};
-use iroh::{Endpoint,RelayMode,Watcher,endpoint::presets::Minimal};
+use iroh::{Endpoint,RelayMode,Watcher};
 use std::{ffi::OsString,io::Read,path::PathBuf,sync::Arc,time::Duration};
 
 pub fn start(args:&[OsString])->Result<(),String> {
@@ -125,7 +125,7 @@ async fn control(client:Client,store:Arc<Store>,mut saved:Saved,endpoint:Endpoin
     }
 }
 async fn run(store:Arc<Store>,mut saved:Saved)->Result<(),String> {
-    let endpoint=Endpoint::builder(Minimal).secret_key(store.key()).alpns(vec![BOOTSTRAP_ALPN.to_vec()])
+    let endpoint=crate::pq_endpoint_builder().secret_key(store.key()).alpns(vec![BOOTSTRAP_ALPN.to_vec()])
         .relay_mode(if saved.invitation.relays.is_empty(){RelayMode::Disabled}else{RelayMode::custom(saved.invitation.relays.clone())})
         .bind().await.map_err(|e|e.to_string())?;
     let client=Client::new(&saved.invitation.origin)?;

@@ -1,0 +1,161 @@
+import "base_codec"
+
+// Compare a pair once. Devices with different patch capabilities still get different
+// frames, each based on the exact bytes that device received. Do not retain parsed
+// overviews across publications, or apply a partial patch by replacing the whole view.
+struct OverviewChange {
+  equal : Bool
+  before : Array[(String, base_codec::Json)]
+  set : Array[(String, base_codec::Json)]
+  removed : Array[base_codec::Json]
+  // When a full stream shares a device with a patch stream, the latter must
+  // also take raw profile timestamps that alone would not have caused a frame.
+  raw_profiles : Option[(base_codec::Json, base_codec::Json)]
+  items : Array[base_codec::Json]
+  patches : Map[Int, (String, String)]
+}
+
+fn overviews_comparable_equal(before_json : String, after_json : String, now~ : Option[Int64] = None) -> Bool {
+  before_json == after_json || compare_overview(before_json, after_json, now).equal
+}
+
+fn compare_overview(before : String, after : String, now : Option[Int64]) -> OverviewChange {
+  let invalid = OverviewChange::{ equal: false, before: [], set: [], removed: [], raw_profiles: None, items: [], patches: Map::new() }
+  let b = match base_codec::json_parse(before) { Ok(Obj(fs)) => fs; _ => return invalid }
+  let a = match base_codec::json_parse(after) { Ok(Obj(fs)) => fs; _ => return invalid }
+  let previous : Map[String, base_codec::Json] = Map::new()
+  for kv in b { previous.set(kv.0, kv.1) }
+  let fields : Array[(String, base_codec::Json)] = []
+  let removed : Array[base_codec::Json] = []
+  let mut raw_profiles : Option[(base_codec::Json, base_codec::Json)] = None
+  let mut items : Array[base_codec::Json] = []
+  for kv in a {
+    let old = previous.get(kv.0)
+    let _ = previous.remove(kv.0)
+    match old {
+      Some(prev) if kv.0 == "profiles" => {
+        let (changed, partial) = changed_profiles(prev, kv.1, now)
+        if changed {
+          fields.push(kv)
+          items = partial
+        } else {
+          raw_profiles = Some((prev, kv.1))
+        }
+      }
+      Some(prev) if overview_value_comparable(kv.0, prev, old) == overview_value_comparable(kv.0, kv.1, old) => ()
+      _ => fields.push(kv)
+    }
+  }
+  for kv in b { if previous.contains(kv.0) { removed.push(base_codec::json_str(kv.0)) } }
+  OverviewChange::{
+    equal: fields.length() == 0 && removed.length() == 0,
+    before: b, set: fields, removed, raw_profiles, items, patches: Map::new(),
+  }
+}
+
+// Only replace individual rows with unique ids in the same order and unchanged visibility.
+// Compare each account just once, including reset times on either side of the same instant.
+fn changed_profiles(before : base_codec::Json, after : base_codec::Json, now : Option[Int64]) -> (Bool, Array[base_codec::Json]) {
+  match (before, after) {
+    (Arr(old), Arr(fresh)) if old.length() == fresh.length() => {
+      let seen : Map[String, Bool] = Map::new()
+      let changed : Array[base_codec::Json] = []
+      let mut partial = true
+      for i in 0..<fresh.length() {
+        let left = old[i]
+        let right = fresh[i]
+        let id = field(right, "id")
+        if id == "" || seen.contains(id) || id != field(left, "id") { partial = false }
+        seen.set(id, true)
+        if base_codec::json_stringify(normalize_profile_comparable(left, now=now)) !=
+        base_codec::json_stringify(normalize_profile_comparable(right, now=now)) {
+          if profile_visibility_sig(left) != profile_visibility_sig(right) { partial = false }
+          changed.push(right)
+        }
+      }
+      (changed.length() > 0, if partial && changed.length() < fresh.length() { changed } else { [] })
+    }
+    _ => (base_codec::json_stringify(before) != base_codec::json_stringify(after), [])
+  }
+}
+
+fn OverviewChange::patch(self : OverviewChange, profiles : Bool, whole : Bool) -> Option[(String, String)] {
+  if self.equal || (self.set.length() == 0 && self.removed.length() == 0) { return None }
+  let key = (if profiles { 1 } else { 0 }) + (if whole { 2 } else { 0 })
+  if let Some(pair) = self.patches.get(key) { return Some(pair) }
+  let partial = profiles && !whole && self.items.length() > 0
+  let fields : Array[(String, base_codec::Json)] = []
+  for kv in self.set { if kv.0 != "profiles" || !partial { fields.push(kv) } }
+  if whole {
+    if let Some((old, rows)) = self.raw_profiles {
+      if base_codec::json_stringify(old) != base_codec::json_stringify(rows) { fields.push(("profiles", rows)) }
+    }
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  if fields.length() > 0 { out.push(("set", base_codec::json_obj(fields))) }
+  if self.removed.length() > 0 { out.push(("del", base_codec::json_arr(self.removed))) }
+  if partial { out.push(("profilesPatch", base_codec::json_obj([("set", base_codec::json_arr(self.items))]))) }
+  let wire = base_codec::json_obj(out)
+  let pair = (base_codec::json_stringify(wire), apply_overview_patch(self.before, wire))
+  self.patches.set(key, pair)
+  Some(pair)
+}
+
+// The exact state delivered to clients, leaving untouched profiles' raw timestamps intact.
+fn apply_overview_patch(b : Array[(String, base_codec::Json)], p : base_codec::Json) -> String {
+  let out : Array[(String, base_codec::Json)] = []
+  for kv in b { out.push(kv) }
+  match prop(p, "set") {
+    Obj(fs) => {
+      for kv in fs { base_codec::json_obj_set(out, kv.0, kv.1) }
+    }
+    _ => ()
+  }
+  let pp = prop(p, "profilesPatch")
+  if is_obj(pp) {
+    match prop(pp, "set") {
+      Arr(items) => {
+        let updates : Map[String, base_codec::Json] = Map::new()
+        for item in items {
+          let id = field(item, "id")
+          if id != "" { updates.set(id, item) }
+        }
+        if updates.length() > 0 {
+          for i in 0..<out.length() {
+            if out[i].0 == "profiles" {
+              match out[i].1 {
+                Arr(existing) => {
+                  let replaced : Array[base_codec::Json] = []
+                  for cur in existing {
+                    let cid = field(cur, "id")
+                    match updates.get(cid) {
+                      Some(upd) => replaced.push(upd)
+                      None => replaced.push(cur)
+                    }
+                  }
+                  out[i] = ("profiles", base_codec::json_arr(replaced))
+                }
+                _ => ()
+              }
+              break
+            }
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  match prop(p, "del") {
+    Arr(ds) => {
+      let drop : Map[String, Bool] = Map::new()
+      for d in ds { match d { Str(s) => drop.set(s, true); _ => () } }
+      if drop.length() > 0 {
+        let kept : Array[(String, base_codec::Json)] = []
+        for kv in out { if !drop.contains(kv.0) { kept.push(kv) } }
+        return base_codec::json_stringify(base_codec::json_obj(kept))
+      }
+    }
+    _ => ()
+  }
+  base_codec::json_stringify(base_codec::json_obj(out))
+}

@@ -3,6 +3,7 @@
 // and gives its status and body; the HTTP wiring is the server's.
 import { log } from "../ops/log.ts";
 import type { Traces } from "../mesh/traces.ts";
+import { mountDisplayName, mountOf, parseMount } from "./mcp-mounts.ts";
 
 /// The tools that reach out of the station, refused while it is in no workspace (`gated`): what posts or sends to
 /// people (chat_post, into still.fail chats and Slack, with its files), slack_api (as the workspace's Slack bot) and
@@ -30,6 +31,11 @@ export type Tool = {
   /// True for dynamically registered tools (such as station-managed third-party MCP tools) that reach outside the station
   /// and must be refused while the station is unbound from its workspace.
   outward?: boolean;
+  /// Effective external/session MCP server name (e.g. `"winnow"`, `"a1b2c3_winnow"`, `"cft"`) when mounted under
+  /// `/mcp/x/<server>` for runtimes that isolate each external server into its own MCP server (`sf-<server>`).
+  mcpServer?: string;
+  /// Bare sanitized tool name within `mcpServer` (without `<server>__` prefix) exposed on `/mcp/x/<server>`.
+  mcpTool?: string;
   /// The text the agent sees; a thrown error's message comes back as a tool error.
   run(session: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string>;
   /// What the agent sees when it is more than text (a screenshot, or passthrough MCP content): called instead of `run` where there is one.
@@ -198,16 +204,46 @@ export function fitted(tools: readonly Tool[], budget: number): { declared: Tool
   const least = weight(indirectTool(queue, 0));
   const kept = [...core];
   let keptWeight = coreWeight;
+  const pushed: Tool[] = [];
   for (const t of priority) {
     const tw = weights.get(t)!;
     if (keptWeight + tw + least <= budget) {
       kept.push(t);
+      pushed.push(t);
       keptWeight += tw;
     }
   }
   const keptSet = new Set(kept);
-  const left = queue.filter((t) => !keptSet.has(t));
+  let left = queue.filter((t) => !keptSet.has(t));
+  // (`least` counted every tool behind INDIRECT: with fewer, its groups may name a longer ninth one, so the last kept go
+  // back behind it until it fits; none, as a rule)
+  while (pushed.length > 0 && left.length > 0 && keptWeight + weight(indirectTool(left, 0)) > budget) {
+    const t = pushed.pop()!;
+    keptSet.delete(t);
+    keptWeight -= weights.get(t)!;
+    left = queue.filter((x) => !keptSet.has(x));
+  }
   return { declared: visible.filter((t) => keptSet.has(t)), indirect: left, room: budget - keptWeight };
+}
+
+/// The most of `groupsOf`'s groups named.
+const GROUPS_NAMED = 8;
+
+/// Who gives the tools `station_tool` names none of (`, including cft: 50, github: 40, ...`): each server by its
+/// prefix (`<server>__<tool>`), the station's own as `station`, most first, then by name; the first `GROUPS_NAMED`.
+/// A count alone told the model nothing of a server it had been given, which it then took for not mounted (Pion
+/// `registry.pion` `groups_of`).
+function groupsOf(rest: readonly Tool[]): string {
+  const counts = new Map<string, number>();
+  for (const t of rest) {
+    const at = t.name.indexOf("__");
+    const group = at > 0 ? t.name.slice(0, at) : "station";
+    counts.set(group, (counts.get(group) ?? 0) + 1);
+  }
+  if (counts.size === 0) return "";
+  const sorted = [...counts].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const named = sorted.slice(0, GROUPS_NAMED).map(([g, n]) => `${g}: ${n}`).join(", ");
+  return `, including ${named}${sorted.length > GROUPS_NAMED ? ", ..." : ""}`;
 }
 
 /// The tool that calls one left undeclared by name: given only `name`, it answers that tool's description and
@@ -221,7 +257,7 @@ export function indirectTool(rest: readonly Tool[], room = Infinity): Tool {
   const args = { type: "object", description: "The tool's arguments, as its parameters say." };
   const countOnly = (): Tool => ({
     name: INDIRECT,
-    description: `Call a station tool not declared to you (${rest.length} of them, the station's and its MCP servers'), by name. Call it with no name first to list them with what each does, then with only name to read one's description and parameters, then with name and arguments to run it.`,
+    description: `Call a station tool not declared to you (${rest.length} of them${groupsOf(rest)}), by name. Call it with no name first to list them with what each does, then with only name to read one's description and parameters, then with name and arguments to run it.`,
     inputSchema: { type: "object", properties: { name: { type: "string" }, arguments: args } },
     run,
   });
@@ -290,6 +326,14 @@ export function typed(args: Record<string, unknown>, schema: unknown): Record<st
   return out ?? args;
 }
 
+export type McpScope = { kind: "all" } | { kind: "core" } | { kind: "server"; server: string };
+
+const serverLocalName = (t: Tool, server: string): string => {
+  if (t.mcpTool) return t.mcpTool;
+  const prefix = `${server}__`;
+  return t.name.startsWith(prefix) ? t.name.slice(prefix.length) : t.name;
+};
+
 export type SessionToolsSnapshot = {
   tools: readonly Tool[];
   /// Server names mounted per-session (e.g. `"cft"`): any global tool prefixed `<name>__` is hidden for this session.
@@ -311,8 +355,16 @@ export class McpEndpoint {
   private heardBy = new Map<string, number>();
   private traces?: () => Traces | null;
   private runtimeOf?: (session: string) => string | undefined;
-  private dynamicTools?: (session: string) => Promise<readonly Tool[]>;
+  /// With `server`, those `/mcp/x/<server>` lists (each with `mcpServer` `server`).
+  private dynamicTools?: (session: string, server?: string) => Promise<readonly Tool[]>;
+  /// What a new Claude process mounts besides session servers (`ManagedMcp.mountsFor`); absent, the names of
+  /// `dynamicTools`' servers.
+  private dynamicMounts?: (session: string) => readonly string[];
+  private resolveDynamicTool?: (session: string, name: string, server?: string) => Promise<Tool | undefined> | Tool | undefined;
   private sessionTools?: (session: string) => Promise<SessionToolsSnapshot> | SessionToolsSnapshot;
+  /// The station's own tools a session is withheld, read at once (comma/cmft.ts `withheldFor`): `/mcp/core` needs
+  /// nothing else of `sessionTools`, whose session servers' handshake it must not wait on.
+  private withheldFor?: (session: string) => ReadonlySet<string> | undefined;
 
   constructor(
     resolve: (token: string) => string | undefined,
@@ -322,8 +374,11 @@ export class McpEndpoint {
     options?: {
       traces?: () => Traces | null;
       runtimeOf?: (session: string) => string | undefined;
-      dynamicTools?: (session: string) => Promise<readonly Tool[]>;
+      dynamicTools?: (session: string, server?: string) => Promise<readonly Tool[]>;
+      dynamicMounts?: (session: string) => readonly string[];
+      resolveDynamicTool?: (session: string, name: string, server?: string) => Promise<Tool | undefined> | Tool | undefined;
       sessionTools?: (session: string) => Promise<SessionToolsSnapshot> | SessionToolsSnapshot;
+      withheldFor?: (session: string) => ReadonlySet<string> | undefined;
     },
   ) {
     this.tools = typeof tools === "function" ? tools : () => tools;
@@ -333,12 +388,28 @@ export class McpEndpoint {
     this.traces = options?.traces;
     this.runtimeOf = options?.runtimeOf;
     this.dynamicTools = options?.dynamicTools;
+    this.dynamicMounts = options?.dynamicMounts;
+    this.resolveDynamicTool = options?.resolveDynamicTool;
     this.sessionTools = options?.sessionTools;
+    this.withheldFor = options?.withheldFor;
   }
 
-  /// Installs or clears the per-session isolated MCP tool provider (e.g. CMFT v2 `session_mcp`).
-  setSessionTools(provider: ((session: string) => Promise<SessionToolsSnapshot> | SessionToolsSnapshot) | undefined): void {
+  /// Installs or clears the per-session isolated MCP tool provider (e.g. CMFT v2 `session_mcp`) and what it withholds.
+  setSessionTools(
+    provider: ((session: string) => Promise<SessionToolsSnapshot> | SessionToolsSnapshot) | undefined,
+    withheldFor?: (session: string) => ReadonlySet<string> | undefined,
+  ): void {
     this.sessionTools = provider;
+    this.withheldFor = provider === undefined ? undefined : withheldFor;
+  }
+
+  /// What `/mcp/core` reads of a session's own tools: only what it is withheld, at once where that is known apart.
+  private async coreScoped(session: string): Promise<SessionToolsSnapshot> {
+    if (this.withheldFor) {
+      const withheld = this.withheldFor(session);
+      return withheld === undefined ? { tools: [] } : { tools: [], withheld };
+    }
+    return { tools: [], withheld: (await this.readSessionTools(session)).withheld };
   }
 
   private async readSessionTools(session: string): Promise<SessionToolsSnapshot> {
@@ -372,14 +443,77 @@ export class McpEndpoint {
   /// the EVERY_TURN ones with its runtime's `loaded`, whose bytes its budget counts. A runtime that needs nothing is
   /// declared them byte for byte as before there was any of this: some validate or weigh what they are given.
   private listed(session: string, extra: readonly Tool[] = [], scoped: SessionToolsSnapshot = { tools: [] }): Declared[] {
-    const merged = this.mergeTools(this.tools(), extra, scoped);
+    return this.fit(session, this.mergeTools(this.tools(), extra, scoped)).tools;
+  }
+
+  /// `merged` as a session is declared them (`tools`), and those its budget left to INDIRECT alone (`indirect`; every
+  /// one where its runtime has no budget): what `station_tool` with no name lists, so the two are each other's
+  /// complement.
+  private fit(session: string, merged: readonly Tool[]): { tools: Declared[]; indirect: Tool[] } {
     const visible = merged.filter((t) => !HIDDEN_SET.has(t.name));
     const { budget, loaded } = this.listing?.(session) ?? {};
     const say = (t: Tool): Declared => (loaded !== undefined && EVERY_TURN_SET.has(t.name) ? { ...declared(t), _meta: loaded } : declared(t));
-    if (budget === undefined) return visible.map(say);
+    if (budget === undefined) return { tools: visible.map(say), indirect: visible.filter((t) => t.name !== INDIRECT) };
     const marks = loaded === undefined ? 0 : visible.reduce((n, t) => (EVERY_TURN_SET.has(t.name) ? n + Buffer.byteLength(JSON.stringify(say(t))) - weight(t) : n), 0);
     const { declared: fit, indirect, room } = fitted(visible, budget - marks);
-    return (indirect.length === 0 ? fit : [...fit, indirectTool(indirect, room)]).map(say);
+    return { tools: (indirect.length === 0 ? fit : [...fit, indirectTool(indirect, room)]).map(say), indirect };
+  }
+
+  /// The station's own tools a session reaches at `/mcp/core`: none of a server's, none it is withheld.
+  private async coreTools(session: string, scoped: SessionToolsSnapshot): Promise<Tool[]> {
+    const extra = this.dynamicTools ? (await this.dynamicTools(session).catch(() => [])).filter((t) => !t.mcpServer) : [];
+    return this.mergeTools(this.tools().filter((t) => !t.mcpServer), extra, { tools: [], withheld: scoped.withheld });
+  }
+
+  /// What a Claude process of `session` mounts besides `stillfail` (each `sf-<display>` -> `/mcp/x/<mount>`; snapshot
+  /// backed, zero RPCs), sorted: its session servers (`<display>=<server>`, its display `mountDisplayName`'s), then the
+  /// station's (`dynamicMounts`, `ManagedMcp.mountsFor`) but those whose display a session server shows. One source,
+  /// each name shortened once. Without `dynamicMounts` (tests), the names of every server the tools give.
+  async externalServersFor(session: string): Promise<string[]> {
+    const [extra, scoped] = await Promise.all([
+      this.dynamicTools && !this.dynamicMounts ? this.dynamicTools(session).catch(() => []) : Promise.resolve([]),
+      this.readSessionTools(session),
+    ]);
+    const sessionServers = new Set<string>(scoped.shadowedServers ?? []);
+    for (const t of scoped.tools) if (t.mcpServer) sessionServers.add(t.mcpServer);
+    sessionServers.delete("");
+    if (this.dynamicMounts) {
+      const names = new Set<string>();
+      const shown = new Set<string>();
+      for (const s of sessionServers) {
+        const display = mountDisplayName(s);
+        shown.add(display);
+        names.add(mountOf(display, s));
+      }
+      for (const m of this.dynamicMounts(session)) if (!shown.has(parseMount(m).display)) names.add(m);
+      return [...names].sort();
+    }
+    const names = new Set<string>(sessionServers);
+    for (const t of [...this.tools(), ...extra]) {
+      if (!t.mcpServer || sessionServers.has(t.mcpServer)) continue;
+      names.add(t.mcpServer);
+    }
+    return [...names].sort();
+  }
+
+  /// The session server a mount names (`<display>=<server>`, or a bare name of a process from before), if one is.
+  private sessionServerOf(scoped: SessionToolsSnapshot, mount: string): string | undefined {
+    const m = parseMount(mount);
+    return m.station === undefined && scoped.shadowedServers?.has(m.server) ? m.server : undefined;
+  }
+
+  private async toolsForServer(session: string, server: string, scoped: SessionToolsSnapshot): Promise<Tool[]> {
+    const own = this.sessionServerOf(scoped, server);
+    if (own !== undefined) return scoped.tools.filter((t) => t.mcpServer === own);
+    const extra = this.dynamicTools ? await this.dynamicTools(session, server).catch(() => []) : [];
+    const seen = new Set<string>();
+    const out: Tool[] = [];
+    for (const t of [...scoped.tools, ...this.tools(), ...extra]) {
+      if (t.mcpServer !== server || seen.has(t.name)) continue;
+      seen.add(t.name);
+      out.push(t);
+    }
+    return out;
   }
 
   /// How many `tools/list` or `tools/call` requests session `session`'s token made of the endpoint since the station
@@ -388,7 +522,13 @@ export class McpEndpoint {
     return this.heardBy.get(session) ?? 0;
   }
 
-  async handle(method: string, authorization: string | undefined, body: Buffer | string, signal?: AbortSignal): Promise<Reply> {
+  async handle(
+    method: string,
+    authorization: string | undefined,
+    body: Buffer | string,
+    signal?: AbortSignal,
+    scope: McpScope = { kind: "all" },
+  ): Promise<Reply> {
     if (method !== "POST") return { status: 405 };
     const token = (authorization ?? "").replace(/^(Bearer |bearer )/, "").trim();
     const session = token ? this.resolve(token) : undefined;
@@ -408,13 +548,28 @@ export class McpEndpoint {
           result: {
             protocolVersion: typeof params?.protocolVersion === "string" ? params.protocolVersion : "2025-06-18",
             capabilities: { tools: {} },
-            serverInfo: { name: "still.fail", version: "0.0.0" },
+            serverInfo: { name: scope.kind === "server" ? `sf-${scope.server}` : "still.fail", version: "0.0.0" },
           },
         });
       case "ping":
         return reply({ result: {} });
       case "tools/list": {
         this.heardBy.set(session, this.heard(session) + 1);
+        if (scope.kind === "core") {
+          // (within its runtime's budget as `/mcp` is: Antigravity mounts it apart too, and some of its CLIs share one
+          // pool of tools among every server)
+          return reply({ result: { tools: this.fit(session, await this.coreTools(session, await this.coreScoped(session))).tools } });
+        }
+        if (scope.kind === "server") {
+          const scoped = await this.readSessionTools(session);
+          const serverTools = await this.toolsForServer(session, scope.server, scoped);
+          const out: Declared[] = serverTools.map((t) => ({
+            name: serverLocalName(t, scope.server),
+            description: t.description,
+            inputSchema: t.inputSchema,
+          }));
+          return reply({ result: { tools: out } });
+        }
         const [extra, scoped] = await Promise.all([
           this.dynamicTools ? this.dynamicTools(session).catch(() => []) : Promise.resolve([]),
           this.readSessionTools(session),
@@ -425,34 +580,92 @@ export class McpEndpoint {
         this.heardBy.set(session, this.heard(session) + 1);
         let name = typeof params?.name === "string" ? params.name : "";
         let given = params?.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {};
-        const scoped = await this.readSessionTools(session);
+        const scoped = scope.kind === "core" ? await this.coreScoped(session) : await this.readSessionTools(session);
         // One left undeclared, called through INDIRECT: its description and parameters, or its run as any call's; no
         // name, the list of them (its declaration may name none, `indirectTool`).
         let reached: Tool | undefined;
-        if (name === INDIRECT && !this.tools().some((t) => t.name === INDIRECT)) {
-          // (those a third-party MCP server of another station gives are listed and reached as the station's own)
-          const extra = this.dynamicTools ? await this.dynamicTools(session).catch(() => []) : [];
-          const all = this.mergeTools(this.tools(), extra, scoped).filter((t) => t.name !== INDIRECT);
-          if (given.name === undefined || given.name === null || given.name === "") {
-            const lines = all.filter((t) => !HIDDEN.includes(t.name)).map((t) => `${t.name}: ${firstSentence(t.description)}`);
-            return reply({ result: { content: [{ type: "text", text: lines.join("\n") }] } });
+        let tool: Tool | undefined;
+        if (scope.kind === "server") {
+          const full = `${scope.server}__${name}`;
+          const own = this.sessionServerOf(scoped, scope.server);
+          if (own !== undefined) {
+            const sessServerTools = scoped.tools.filter((t) => t.mcpServer === own);
+            tool = sessServerTools.find((t) => serverLocalName(t, own) === name || t.name === `${own}__${name}` || t.name === name);
+          } else {
+            const direct = [...scoped.tools, ...this.tools()].filter((t) => t.mcpServer === scope.server);
+            tool = direct.find((t) => serverLocalName(t, scope.server) === name || t.name === full || t.name === name);
+            if (!tool && this.resolveDynamicTool) {
+              tool = await Promise.resolve(this.resolveDynamicTool(session, name, scope.server)).catch(() => undefined);
+            }
+            if (!tool && !this.resolveDynamicTool && this.dynamicTools) {
+              const serverTools = await this.toolsForServer(session, scope.server, scoped);
+              tool = serverTools.find((t) => serverLocalName(t, scope.server) === name || t.name === full || t.name === name);
+            }
           }
-          const named = typeof given.name === "string" ? all.find((t) => t.name === given.name) : undefined;
-          if (!named) return reply({ result: { content: [{ type: "text", text: `No station tool ${JSON.stringify(given.name)}: call station_tool with no name to list them.` }], isError: true } });
-          const args = given.arguments;
-          if (args === undefined || args === null) return reply({ result: { content: [{ type: "text", text: JSON.stringify(declared(named)) }] } });
-          if (typeof args !== "object" || Array.isArray(args)) return reply({ result: { content: [{ type: "text", text: "arguments must be an object." }], isError: true } });
-          name = named.name;
-          given = args;
-          reached = named;
-        }
-        let tool =
-          reached ??
-          scoped.tools.find((t) => t.name === name) ??
-          (this.isShadowedGlobal(name, scoped.shadowedServers) || scoped.withheld?.has(name) === true ? undefined : this.tools().find((t) => t.name === name));
-        if (!tool && this.dynamicTools && name.includes("__") && !this.isShadowedGlobal(name, scoped.shadowedServers) && scoped.withheld?.has(name) !== true) {
-          const extra = await this.dynamicTools(session).catch(() => []);
-          tool = extra.find((t) => t.name === name);
+          if (tool) name = tool.name;
+        } else if (scope.kind === "core") {
+          const extra = this.dynamicTools ? (await this.dynamicTools(session).catch(() => [])).filter((t) => !t.mcpServer) : [];
+          const coreBase = this.tools().filter((t) => !t.mcpServer);
+          if (name === INDIRECT && !coreBase.some((t) => t.name === INDIRECT)) {
+            const merged = this.mergeTools(coreBase, extra, { tools: [], withheld: scoped.withheld });
+            const all = merged.filter((t) => t.name !== INDIRECT);
+            if (given.name === undefined || given.name === null || given.name === "") {
+              // (those `tools/list` left undeclared alone: the station's own, never a server's)
+              const lines = this.fit(session, merged).indirect.map((t) => `${t.name}: ${firstSentence(t.description)}`);
+              return reply({ result: { content: [{ type: "text", text: lines.join("\n") }] } });
+            }
+            const named = typeof given.name === "string" ? all.find((t) => t.name === given.name) : undefined;
+            if (!named) return reply({ result: { content: [{ type: "text", text: `No station tool ${JSON.stringify(given.name)}: call station_tool with no name to list them.` }], isError: true } });
+            const args = given.arguments;
+            if (args === undefined || args === null) return reply({ result: { content: [{ type: "text", text: JSON.stringify(declared(named)) }] } });
+            if (typeof args !== "object" || Array.isArray(args)) return reply({ result: { content: [{ type: "text", text: "arguments must be an object." }], isError: true } });
+            name = named.name;
+            given = args;
+            reached = named;
+          }
+          tool =
+            reached ??
+            (scoped.withheld?.has(name) === true ? undefined : coreBase.find((t) => t.name === name) ?? extra.find((t) => t.name === name));
+        } else {
+          if (name === INDIRECT && !this.tools().some((t) => t.name === INDIRECT)) {
+            // (those a third-party MCP server of another station gives are listed and reached as the station's own)
+            const extra = this.dynamicTools ? await this.dynamicTools(session).catch(() => []) : [];
+            const all = this.mergeTools(this.tools(), extra, scoped).filter((t) => t.name !== INDIRECT);
+            if (given.name === undefined || given.name === null || given.name === "") {
+              const lines = all.filter((t) => !HIDDEN.includes(t.name)).map((t) => `${t.name}: ${firstSentence(t.description)}`);
+              return reply({ result: { content: [{ type: "text", text: lines.join("\n") }] } });
+            }
+            let named = typeof given.name === "string" ? all.find((t) => t.name === given.name) : undefined;
+            if (
+              !named &&
+              typeof given.name === "string" &&
+              this.resolveDynamicTool &&
+              given.name.includes("__") &&
+              !this.isShadowedGlobal(given.name, scoped.shadowedServers) &&
+              scoped.withheld?.has(given.name) !== true
+            ) {
+              named = await Promise.resolve(this.resolveDynamicTool(session, given.name)).catch(() => undefined);
+            }
+            if (!named) return reply({ result: { content: [{ type: "text", text: `No station tool ${JSON.stringify(given.name)}: call station_tool with no name to list them.` }], isError: true } });
+            const args = given.arguments;
+            if (args === undefined || args === null) return reply({ result: { content: [{ type: "text", text: JSON.stringify(declared(named)) }] } });
+            if (typeof args !== "object" || Array.isArray(args)) return reply({ result: { content: [{ type: "text", text: "arguments must be an object." }], isError: true } });
+            name = named.name;
+            given = args;
+            reached = named;
+          }
+          tool =
+            reached ??
+            scoped.tools.find((t) => t.name === name) ??
+            (this.isShadowedGlobal(name, scoped.shadowedServers) || scoped.withheld?.has(name) === true ? undefined : this.tools().find((t) => t.name === name));
+          if (!tool && name.includes("__") && !this.isShadowedGlobal(name, scoped.shadowedServers) && scoped.withheld?.has(name) !== true) {
+            if (this.resolveDynamicTool) {
+              tool = await Promise.resolve(this.resolveDynamicTool(session, name)).catch(() => undefined);
+            } else if (this.dynamicTools) {
+              const extra = await this.dynamicTools(session).catch(() => []);
+              tool = extra.find((t) => t.name === name);
+            }
+          }
         }
         if (!tool) return reply({ error: { code: -32602, message: `unknown tool ${name}` } });
         if (OUTWARD.includes(name) || tool.outward === true) {

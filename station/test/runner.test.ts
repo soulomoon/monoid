@@ -50,6 +50,34 @@ test("an old runner can stay silent or close its socket before it reports an off
   assert.deepEqual(await ackedOffset(info, out, { after: () => () => {} }), { at: 3, keep: null });
 });
 
+test("a request cancelled before connect skips the socket, one cancelled during connect reports no attach", async (t) => {
+  const dir = tempDir(join(tmpdir(), "cancel-"));
+  const path = process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}` : join(dir, "s");
+  const info = { id: "test", runner: 0, pid: 0, pgid: 0, startedAt: 0, program: "", args: [], socket: path };
+  let connections = 0;
+  const accepted = Promise.withResolvers<void>();
+  const server = createServer((socket) => {
+    connections++;
+    socket.resume();
+    accepted.resolve();
+  });
+  await new Promise<void>((resolve) => server.listen(path, resolve));
+  t.after(() => { server.close(); });
+
+  assert.deepEqual(await ackedOffset(info, join(dir, "out"), undefined, () => false), { at: 0, keep: null });
+  const cancelled = new RunnerConnection(info, () => {}, () => false);
+  assert.equal(await cancelled.opened, false);
+  await cancelled.closed;
+
+  let wanted = true;
+  const pending = new RunnerConnection(info, () => {}, () => wanted);
+  wanted = false;
+  assert.equal(await pending.opened, false);
+  await pending.closed;
+  await accepted.promise;
+  assert.equal(connections, 1, "only the request cancelled during connect reached the listener");
+});
+
 // On Windows: runner-windows.test.ts (no fifos, no sh).
 test("lines in order; a station that lets go and comes back reads on where it acknowledged", { skip: process.platform === "win32" && "runner-windows.test.ts" }, async () => {
   const data = mkdtempSync(join(tmpdir(), "runner-test-"));
@@ -145,6 +173,25 @@ test("a long line given a piece at a time is joined once: what it copies is its 
     Buffer.concat = real;
     conn.detach();
   }
+});
+
+test("endRunner waits for the pid after a refused connection and stops waiting on handover", { skip: process.platform === "win32" && "named pipes have no socket file" }, async () => {
+  const data = tempDir(join(tmpdir(), "refused-"));
+  const dir = runnersDir(data);
+  mkdirSync(dir, { recursive: true });
+  // The path exists but accepts no connections. The recorded process stays alive throughout the test.
+  const socket = join(dir, "old.sock");
+  writeFileSync(socket, "");
+  writeFileSync(join(dir, "old.json"), JSON.stringify({
+    id: "old", runner: process.pid, pid: process.pid, pgid: process.pid, startedAt: Date.now(), program: process.execPath, args: [], socket,
+  }));
+  let waits = 0;
+  assert.equal(await endRunner(data, "old", "refused", undefined, {
+    wanted: () => waits === 0,
+    pollSleep: async () => { waits++; },
+    termGrace: () => assert.fail("no TERM without a connection"),
+  }), false);
+  assert.equal(waits, 1);
 });
 
 test("endRunner waits for a dying runner whose socket is already unlinked, and skips a stale reused pid", { skip: process.platform === "win32" && "runner-windows.test.ts" }, async () => {

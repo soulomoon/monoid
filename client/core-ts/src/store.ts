@@ -12,11 +12,12 @@
 // Code inside the core can
 // `watch` a topic; a derived topic is `invalidate`d and computed by its source when its emission goes out. While no page
 // is in view (`inView`), what changed is kept from the subscribers and goes out as one difference per topic once one is.
-import { Effect } from "effect";
+import { Effect, Scope } from "effect";
 import { computed, observe, signal, tracking, untracked, type Derived, type Source as ReactiveSource } from "./reactive.ts";
 import { type AnyOp, diffKeyed, heavier, type Kept, share, specOf } from "./collections.ts";
 import { diff, largerThan, type Op } from "./delta.ts";
 import { Moments } from "./clock.ts";
+import { subscriptionWire } from "./inline-preview-wire.ts";
 import { Output } from "./output.ts";
 import type { ShapeDrop } from "./conform.ts";
 import { CoreError } from "./error.ts";
@@ -25,12 +26,12 @@ import { t } from "./i18n.ts";
 import * as present from "./present.ts";
 import { topicDebug, topicKey, type ClientId, type CoreMessage, type RequestId, type Topic, type WireGen } from "./protocol.ts";
 import { AuthGenTracker, topicScopeOf, type AuthBoundaryEvent } from "./auth-gen.ts";
-import { DEVICE_GLOBAL_TOPIC_SET, evaluateTopicPolicy, isAdminTopic, isKnownTopic, KEPT_PER_CLIENT, sanitizeKeptValue, topicsWhere } from "./topic-policy.ts";
+import { DEVICE_GLOBAL_TOPIC_SET, evaluateTopicPolicy, isKnownTopic, KEPT_PER_CLIENT, sanitizeKeptValue, topicsWhere } from "./topic-policy.ts";
 import { laterSleep, type Runner } from "./runtime.ts";
 import { Kind, type Span, type Tracer } from "./trace.ts";
 import { readAfresh } from "./markdown.ts";
-import { spent, spentSince, timed } from "./spent.ts";
-import { equal, sharedValue } from "./util.ts";
+import { spent, spentSince, timed, turnBegin, turnCpuUs, turnEnd, turnSql, turnSqliteUs, turnTop } from "./spent.ts";
+import { equal, sharedValue, toJsonBytes } from "./util.ts";
 import { holds } from "./data.ts";
 import { token } from "./digest.ts";
 import { walked, walkingAs, work } from "./work.ts";
@@ -65,6 +66,17 @@ const OPENED = new Set(["chat"]);
 /// for it. At most one a minute, saying how many there were and the worst of them: one a round was 1375 spans a phone
 /// sent in two hours, more than anything else it sent (2026-10-31).
 const FLUSH_HELD_MS = 50;
+/// A turn of the core's thread this long is told (`core.held`, at most one a minute as `core.flush` is): what it was
+/// doing and the statements of the most steps in it, so a wait for the core has a holder. 1:1 with
+/// pion/client-core core_runtime's held.pion.
+const HELD_MS = 100;
+/// The parts of the worst turn said, the longest first (the rest summed as `rest`).
+const HELD_STEPS_MOST = 5;
+/// The worst turn that held the core since `core.held` was last told: what it was doing and what of it went where.
+type HeldWorst = { ms: number; holder: string; top: unknown; steps: { step: string; ms: number }[]; calls: number; sqlMs: number; sqliteUs: number | null; cpuUs: number | null };
+/// The fingerprints that took longest since the last one told (by µs: a statement of many steps may take little time),
+/// said beside it.
+const HELD_WINDOW_MOST = 8;
 const FLUSH_TOLD_EVERY_MS = 60_000;
 /// What an app acts on while none of its pages is in view (its notices, its icon's badge, a download ready saved, a
 /// copy between stations: the topics it watches whatever page shows): these go out then too. Derived from `topic-policy.ts`.
@@ -84,6 +96,11 @@ export function sameValue(a: Value | undefined, b: Value | undefined): boolean {
   if (a === undefined || b === undefined) return a === b;
   if ("ok" in a) return "ok" in b && equal(a.ok, b.ok);
   return "err" in b && a.err.equals(b.err);
+}
+
+/// Leave room for frame metadata within the model catalog's 4 KB delta limit.
+function profileModelsDeltaTooLarge(topic: Topic, ops: unknown): boolean {
+  return topic.topic === "profileModels" && toJsonBytes(ops).length > 3840;
 }
 
 /// Whoever produces a kind of topic (the station module, the accounts module).
@@ -123,6 +140,10 @@ export class Watch {
   }
 }
 
+/// How long a page subscribed is waited on for its first value by work that waits for the first views (a database's
+/// upkeep, `firstWaits`): as long as a quiet is (db/maintenance.ts `IDLE_MS`). A value never made holds it no longer.
+export const FIRST_WAIT_MOST_MS = 30_000;
+
 type Entry = {
   topic: Topic;
   value?: Value;
@@ -142,9 +163,9 @@ type Entry = {
   outputDirty?: boolean;
   /// Its value changed while no page was in view: what changed goes out once one is (`inView`).
   unseen?: boolean;
-  /// Who subscribes, and whether it takes keyed ops (collections.ts).
-  subscribers: [ClientId, RequestId, boolean][];
-  watchers: [number, () => void][];
+  /// Who subscribes, and whether it takes keyed ops (collections.ts), keyed by `client/id` in insertion order.
+  subscribers: Map<string, [ClientId, RequestId, boolean]>;
+  watchers: Map<number, () => void>;
   stale: boolean;
   emitScheduled: boolean;
   idle: number | null;
@@ -156,6 +177,8 @@ type Entry = {
   openedTold?: boolean;
   /// Its subscribers told it waits on a station (Source.waits), while it has no value.
   waiting?: boolean;
+  /// When it was first seen subscribed with no first value sent (`firstWaits`): what waits on it waits so long at most.
+  askedAt?: number;
   /// Authoritative authorization and vault generations when `value`/`input`/`sent` were produced.
   authGen: number;
   vaultGen: number;
@@ -181,7 +204,11 @@ export class Store {
   /// Authoritative `(account, workspace)` authorization generation and independent per-vault lock generation tracker.
   readonly authGen = new AuthGenTracker();
   readonly #topics = new Map<string, Entry>();
+  // Only the lists StationTopics reads for /events. The lifetime is the entry's, including its idle grace.
+  readonly #streamTopics = new Map<string, Map<string, Topic>>();
   readonly #subscriptions = new Map<string, Topic>();
+  readonly #clientSubs = new Map<ClientId, Set<RequestId>>();
+  #tickingTopics = 0;
   /// A keyed subscriber's `from` (`client/id` to the id of the client's other subscription), till its first value goes.
   readonly #from = new Map<string, RequestId>();
   /// A subscriber's `have` (`client/id` to the token of what it holds), till its first value goes (#first).
@@ -213,6 +240,13 @@ export class Store {
   #pumping = false;
   /// Background work waiting till no page waits on the store (`answered`).
   #whenAnswered: (() => void)[] = [];
+  /// A page subscribed had its first value sent, or was told it waits on a station (`firstViewsOut`).
+  #firstViewSent = false;
+  /// Work waiting for the first views (`firstViews`) or for no page waiting for its first value (`firstAnswered`): each
+  /// with what it waits for.
+  #whenFirstViews: { ready: () => boolean; go: () => void }[] = [];
+  /// When the deadline timer of those waiting goes off (`#firstWaitDeadline`), null where none is set.
+  #firstWaitTimer: number | null = null;
   #windowOpen = false;
   #soon = false;
   #held: ((topic: Topic, forUi?: boolean) => unknown) | null = null;
@@ -237,6 +271,7 @@ export class Store {
     this.#tracer = tracer;
     this.#moments = new Moments(() => host.nowMs(), runner);
     this.authGen.onBoundary((event) => this.#onAuthBoundary(event));
+    Effect.runSync(Scope.addFinalizer(runner.root.scope, Effect.sync(() => this.#dispose())));
   }
 
   /// Registers a connected client with its unique connection instance id and emits (or schedules) the authoritative auth snapshot.
@@ -294,16 +329,17 @@ export class Store {
       }
     }
     if (wasAuthFailed) {
-      for (const [at, topic] of this.#subscriptions) {
-        const slash = at.indexOf("/");
-        if (slash < 0 || Number(at.slice(0, slash)) !== client) continue;
-        if (DEVICE_GLOBAL_TOPIC_SET.has(topic.topic)) continue;
-        const entry = this.#topics.get(topicKey(topic));
-        if (entry === undefined || entry.sent === undefined) continue;
-        if (!this.#isAuthorized(topic)) continue;
-        const id = Number(at.slice(slash + 1));
-        const gen = this.#wireGen(client, topic);
-        this.host.emit(client, to(whole(entry.sent), id, gen));
+      const ids = this.#clientSubs.get(client);
+      if (ids !== undefined) {
+        for (const id of ids) {
+          const topic = this.#subscriptions.get(`${client}/${id}`);
+          if (topic === undefined || DEVICE_GLOBAL_TOPIC_SET.has(topic.topic)) continue;
+          const entry = this.#topics.get(topicKey(topic));
+          if (entry === undefined || entry.sent === undefined) continue;
+          if (!this.#isAuthorized(topic)) continue;
+          const gen = this.#wireGen(client, topic);
+          this.host.emit(client, subscriptionWire(topic, to(whole(entry.sent), id, gen)));
+        }
       }
     }
   }
@@ -472,17 +508,18 @@ export class Store {
       entry.outputDirty = true;
       entry.stale = true;
       entry.waiting = false;
+      // (its first value asked anew under the new authorization: waited on its 30 s afresh, `firstWaits`)
+      entry.askedAt = undefined;
       entry.authGen = this.authGen.authGenOf(entry.topic);
       entry.vaultGen = this.authGen.vaultGenOf(entry.topic);
       entry.input.set({ mode: "derived" });
       if (this.#firstPending.get(key) === entry) this.#firstPending.delete(key);
       if (this.#updatesPending.get(key) === entry) this.#updatesPending.delete(key);
-      for (const [client, id] of entry.subscribers) {
-        const at = `${client}/${id}`;
+      for (const at of entry.subscribers.keys()) {
         this.#from.delete(at);
         this.#have.delete(at);
       }
-      if (entry.subscribers.length > 0) {
+      if (entry.subscribers.size > 0) {
         entry.emitScheduled = true;
         this.#updatesPending.set(key, entry);
         this.#wakePending(false);
@@ -535,7 +572,7 @@ export class Store {
   }
 
   /// A topic owns its signal nodes for precisely as long as the store owns the topic.
-  #newEntry(topic: Topic): Entry {
+  #newEntry(key: string, topic: Topic): Entry {
     let entry: Entry;
     const usage = signal(0, () => this.#release(topic));
     const input = signal<ReactiveInput>({ mode: "direct" });
@@ -564,14 +601,24 @@ export class Store {
       input,
       read,
       selections: new WeakMap(),
-      subscribers: [],
-      watchers: [],
+      subscribers: new Map(),
+      watchers: new Map(),
       stale: false,
       emitScheduled: false,
       idle: null,
       authGen: this.authGen.authGenOf(topic),
       vaultGen: this.authGen.vaultGenOf(topic),
     };
+    this.#topics.set(key, entry);
+    const station = topic.station;
+    if (typeof station === "string" && (topic.topic === "host" || topic.topic === "jobLog" || topic.topic === "machineLoginScreen" || topic.topic === "live")) {
+      let group = this.#streamTopics.get(station);
+      if (!group) {
+        group = new Map();
+        this.#streamTopics.set(station, group);
+      }
+      group.set(key, topic);
+    }
     return entry;
   }
 
@@ -580,7 +627,22 @@ export class Store {
     this.invalidate(topic);
     const entry = this.#topics.get(topicKey(topic));
     if (!entry) return;
-    for (const [, w] of [...entry.watchers]) w();
+    for (const w of [...entry.watchers.values()]) w();
+  }
+
+  #addSubscriber(entry: Entry, at: string, client: ClientId, id: RequestId, keyed: boolean): void {
+    const wasZero = entry.subscribers.size === 0;
+    entry.subscribers.set(at, [client, id, keyed]);
+    if (wasZero && entry.subscribers.size > 0 && present.ticks(entry.topic)) {
+      this.#tickingTopics++;
+    }
+  }
+
+  #removeSubscriber(entry: Entry, at: string): void {
+    const had = entry.subscribers.size > 0;
+    if (entry.subscribers.delete(at) && had && entry.subscribers.size === 0 && present.ticks(entry.topic)) {
+      this.#tickingTopics--;
+    }
   }
 
   /// Adds a subscriber; sends the cached value at once if there is one, and starts the topic if it was not live.
@@ -595,7 +657,11 @@ export class Store {
   ): void {
     this.unsubscribe(client, id);
     const key = topicKey(topic);
-    this.#subscriptions.set(`${client}/${id}`, topic);
+    const at = `${client}/${id}`;
+    this.#subscriptions.set(at, topic);
+    let clientIds = this.#clientSubs.get(client);
+    if (clientIds === undefined) this.#clientSubs.set(client, (clientIds = new Set()));
+    clientIds.add(id);
     const curAuthGen = this.authGen.authGenOf(topic);
     const curVaultGen = this.authGen.vaultGenOf(topic);
     const conn = this.#connIds.get(client);
@@ -605,15 +671,12 @@ export class Store {
         (clientGen.authGen === undefined || clientGen.authGen === curAuthGen) &&
         (clientGen.vaultGen === undefined || clientGen.vaultGen === curVaultGen));
     if (clientGenOk) {
-      if (keyed && from !== undefined) this.#from.set(`${client}/${id}`, from);
-      if (have !== undefined) this.#have.set(`${client}/${id}`, have);
+      if (keyed && from !== undefined) this.#from.set(at, from);
+      if (have !== undefined) this.#have.set(at, have);
     }
     let entry = this.#topics.get(key);
     const started = entry === undefined;
-    if (!entry) {
-      entry = this.#newEntry(topic);
-      this.#topics.set(key, entry);
-    }
+    if (!entry) entry = this.#newEntry(key, topic);
     const resumed = entry.idle !== null;
     const authorized = this.#isAuthorized(topic);
     // Its last client output predates changes made while the page was closed, or a generation boundary.
@@ -625,10 +688,10 @@ export class Store {
       entry.authGen = curAuthGen;
       entry.vaultGen = curVaultGen;
       entry.input.set({ mode: "derived" });
-    } else if (entry.outputDirty && entry.subscribers.length === 0) {
+    } else if (entry.outputDirty && entry.subscribers.size === 0) {
       entry.sent = undefined;
     }
-    entry.subscribers.push([client, id, keyed]);
+    this.#addSubscriber(entry, at, client, id, keyed);
     entry.idle = null;
     const cached = authorized ? entry.sent : undefined;
     if (cached === undefined && this.#updatesPending.get(key) === entry) {
@@ -639,7 +702,8 @@ export class Store {
     const deviceGlobal = DEVICE_GLOBAL_TOPIC_SET.has(topic.topic);
     if (cached !== undefined) {
       const gen = this.#wireGen(client, topic);
-      this.emitClient(client, this.#first(client, id, topic, keyed, cached, gen) ?? to(whole(cached), id, gen), false, deviceGlobal);
+      const msg = this.#first(client, id, topic, keyed, cached, gen) ?? to(whole(cached), id, gen);
+      this.emitClient(client, subscriptionWire(topic, msg), false, deviceGlobal);
     } else {
       if (entry.waiting === true) {
         const gen = this.#wireGen(client, topic);
@@ -682,7 +746,7 @@ export class Store {
     for (const entry of this.#topics.values()) {
       if (!entry.unseen) continue;
       entry.unseen = false;
-      if (entry.subscribers.length === 0 && entry.watchers.length === 0) {
+      if (entry.subscribers.size === 0 && entry.watchers.size === 0) {
         entry.outputDirty = true;
         continue;
       }
@@ -720,7 +784,7 @@ export class Store {
         Effect.andThen(
           Effect.sync(() => {
             this.#clock = false;
-            if (![...this.#topics.values()].some((e) => e.subscribers.length > 0 && present.ticks(e.topic))) return;
+            if (this.#tickingTopics === 0) return;
             const at = this.host.nowMs();
             present.clockAt({ now: at, offsetMin: this.host.utcOffsetMin(at) });
             this.#tick();
@@ -748,6 +812,11 @@ export class Store {
       return;
     }
     this.#subscriptions.delete(at);
+    const clientIds = this.#clientSubs.get(client);
+    if (clientIds !== undefined) {
+      clientIds.delete(id);
+      if (clientIds.size === 0) this.#clientSubs.delete(client);
+    }
     this.#from.delete(at);
     this.#have.delete(at);
     const entry = this.#topics.get(topicKey(topic));
@@ -764,7 +833,7 @@ export class Store {
         const curAuthGen = this.authGen.authGenOf(topic);
         const curVaultGen = this.authGen.vaultGenOf(topic);
         const sameGen = entry !== undefined && entry.authGen === curAuthGen && entry.vaultGen === curVaultGen;
-        const had = sameGen && entry.subscribers.some(([c, i]) => c === client && i === id) ? entry.sent : undefined;
+        const had = sameGen && entry.subscribers.has(at) ? entry.sent : undefined;
         const sanitized = had !== undefined && "ok" in had ? sanitizeKeptValue(topic.topic, had.ok, topic) : undefined;
         const v = sanitized !== undefined ? tokenOf(sanitized) : null;
         if (sanitized !== undefined && v !== null) {
@@ -775,16 +844,19 @@ export class Store {
       }
     }
     if (!entry) return;
-    entry.subscribers = entry.subscribers.filter(([c, i]) => !(c === client && i === id));
-    if (entry.subscribers.length === 0 && entry.sent === undefined && this.#firstPending.get(topicKey(topic)) === entry) {
+    this.#removeSubscriber(entry, at);
+    if (entry.subscribers.size === 0 && entry.sent === undefined && this.#firstPending.get(topicKey(topic)) === entry) {
       const key = topicKey(topic);
       this.#firstPending.delete(key);
       this.#updatesPending.set(key, entry);
     }
-    if (entry.subscribers.length === 0 && entry.opening) {
+    if (entry.subscribers.size === 0 && entry.opening) {
       entry.opening.span.cancel();
       entry.opening = undefined;
     }
+    // (a page that waited for its first gone: the first views may be out now; the next to ask waits anew)
+    if (entry.subscribers.size === 0) entry.askedAt = undefined;
+    this.#tellFirstViews();
     this.#release(topic);
   }
 
@@ -795,12 +867,9 @@ export class Store {
     const id = ++this.#watchCount;
     let entry = this.#topics.get(key);
     const started = entry === undefined;
-    if (!entry) {
-      entry = this.#newEntry(topic);
-      this.#topics.set(key, entry);
-    }
+    if (!entry) entry = this.#newEntry(key, topic);
     const resumed = entry.idle !== null;
-    entry.watchers.push([id, onChange]);
+    entry.watchers.set(id, onChange);
     entry.idle = null;
     if (started) this.#start(topic);
     else {
@@ -816,7 +885,7 @@ export class Store {
   unwatch(topic: Topic, id: number): void {
     const entry = this.#topics.get(topicKey(topic));
     if (!entry) return;
-    entry.watchers = entry.watchers.filter(([w]) => w !== id);
+    entry.watchers.delete(id);
     this.#release(topic);
   }
 
@@ -824,22 +893,20 @@ export class Store {
   #release(topic: Topic): void {
     const idle = ++this.#idleCount;
     const entry = this.#topics.get(topicKey(topic));
-    if (!entry || entry.subscribers.length > 0 || entry.watchers.length > 0 || entry.usage.hasSubscribers()) return;
+    if (!entry || entry.subscribers.size > 0 || entry.watchers.size > 0 || entry.usage.hasSubscribers()) return;
     entry.idle = idle;
     this.#source?.idle?.(topic);
-    // Only an open console page owns its list watches. Release them before a cloud event can start another read.
-    if (isAdminTopic(topic.topic)) {
-      this.#evict(topic, idle);
-      return;
-    }
     if (ASKED_BY_WORDS.has(topic.topic)) this.#wordsLetGo.set(wordsKind(topic), { key: topicKey(topic), topic });
     this.runner.fork(laterSleep(EVICT_AFTER_MS).pipe(Effect.andThen(Effect.sync(() => this.#evict(topic, idle)))));
   }
 
   /// A UI went away: drops all its subscriptions, and what it kept of those it let go of.
   dropClient(client: ClientId): void {
-    const ids = [...this.#subscriptions.keys()].filter((k) => k.startsWith(`${client}/`)).map((k) => Number(k.slice(k.indexOf("/") + 1)));
-    for (const id of ids) this.unsubscribe(client, id);
+    const subs = this.#clientSubs.get(client);
+    if (subs !== undefined) {
+      for (const id of [...subs]) this.unsubscribe(client, id);
+      this.#clientSubs.delete(client);
+    }
     this.#kept.delete(client);
     this.#connIds.delete(client);
     this.#pendingSnapshots.delete(client);
@@ -885,7 +952,7 @@ export class Store {
     entry.value = value;
     const schedule = !entry.emitScheduled;
     entry.emitScheduled = true;
-    const watchers = entry.watchers.map(([, w]) => w);
+    const watchers = [...entry.watchers.values()];
     if (schedule) this.#scheduleEmit(topic);
     entry.input.set({ mode: "direct", value });
     for (const w of watchers) w();
@@ -903,7 +970,7 @@ export class Store {
     entry.value = { ok: sharedValue(change(entry.value.ok)) };
     const schedule = !entry.emitScheduled;
     entry.emitScheduled = true;
-    const watchers = entry.watchers.map(([, w]) => w);
+    const watchers = [...entry.watchers.values()];
     if (schedule) this.#scheduleEmit(topic);
     entry.input.set({ mode: "direct", value: entry.value });
     for (const w of watchers) w();
@@ -943,10 +1010,7 @@ export class Store {
     let entry = this.#topics.get(key);
     if (tracking()) {
       const started = entry === undefined;
-      if (!entry) {
-        entry = this.#newEntry(topic);
-        this.#topics.set(key, entry);
-      }
+      if (!entry) entry = this.#newEntry(key, topic);
       entry.usage.get();
       const resumed = entry.idle !== null;
       entry.idle = null;
@@ -965,11 +1029,12 @@ export class Store {
   }
 
   /// The topic's value or error; undefined while it has neither or while unauthorized for positive data.
-  value(topic: Topic): Value | undefined {
+  /// A caller that needs only part of a held record can supply a narrower read under the same gate.
+  value(topic: Topic, readHeld?: () => unknown): Value | undefined {
     const entry = this.#entryForRead(topic);
     const authorized = this.#isAuthorized(topic);
     // Held values come straight from Data, but changes to their topics must still invalidate their readers.
-    const held = authorized ? this.#heldValue(topic) : undefined;
+    const held = authorized ? (readHeld === undefined ? this.#heldValue(topic) : readHeld()) : undefined;
     if (entry && (held !== undefined || (this.#held !== null && holds(topic)))) void entry.input.get();
     if (held !== undefined) {
       return { ok: held };
@@ -1020,26 +1085,108 @@ export class Store {
 
   /// Whether a UI subscribes to the topic now.
   subscribed(topic: Topic): boolean {
-    return (this.#topics.get(topicKey(topic))?.subscribers.length ?? 0) > 0;
+    return (this.#topics.get(topicKey(topic))?.subscribers.size ?? 0) > 0;
   }
 
   /// Whether a UI subscribes to the topic or a view shown watches it: not a value only read as one kept is made
   /// (`inUse` counts those too, till they are let go of).
   watched(topic: Topic): boolean {
     const entry = this.#topics.get(topicKey(topic));
-    return entry !== undefined && (entry.subscribers.length > 0 || entry.watchers.length > 0);
+    return entry !== undefined && (entry.subscribers.size > 0 || entry.watchers.size > 0);
   }
 
   /// Whether anything shows the topic now: a UI subscribes to it, or a view built from it is watched (a page open).
   inUse(topic: Topic): boolean {
     const entry = this.#topics.get(topicKey(topic));
-    return entry !== undefined && (entry.subscribers.length > 0 || entry.watchers.length > 0 || entry.usage.hasSubscribers());
+    return entry !== undefined && (entry.subscribers.size > 0 || entry.watchers.size > 0 || entry.usage.hasSubscribers());
   }
 
   /// Whether a newly opened view is waiting for its first value to be made.
   firstValuesPending(): boolean {
     return this.#firstPending.size > 0;
   }
+
+  /// Whether the first views are out: a page subscribed had its first value (or was told that it waits on a station,
+  /// not on this core), and no page subscribed waits for its first now. Not while nothing subscribes: a core whose
+  /// pages have not asked yet has shown nothing. A topic taken off `#firstPending` to be made, with nothing to show yet
+  /// (a database still opening), still waits for its first.
+  firstViewsOut(): boolean {
+    return this.#firstViewSent && !this.firstWaits();
+  }
+
+  /// Whether a page subscribed waits for its first value: one to be made, or one taken off `#firstPending` to be made
+  /// with nothing to show yet (a database still opening). Told it waits on a station, it waits on none of this core; one
+  /// waiting past `FIRST_WAIT_MOST_MS` is no longer waited on (a value that never comes holds nothing for good).
+  firstWaits(): boolean {
+    return this.#firstWaitEnds() !== null;
+  }
+
+  /// When the soonest of the pages subscribed and waiting for their first value stops being waited on, null where none
+  /// is (`firstWaits`).
+  #firstWaitEnds(): number | null {
+    const now = this.host.monotonicMs();
+    let soonest: number | null = null;
+    for (const entry of this.#topics.values()) {
+      if (entry.subscribers.size === 0 || entry.sent !== undefined || entry.waiting === true) continue;
+      entry.askedAt ??= now;
+      const ends = entry.askedAt + FIRST_WAIT_MOST_MS;
+      if (ends > now && (soonest === null || ends < soonest)) soonest = ends;
+    }
+    return soonest;
+  }
+
+  /// Work that waits for the first views (a database's upkeep: db/maintenance.ts `firstValues`): at once where they are
+  /// out (`firstViewsOut`), else once a first value is sent or a page waiting for one goes (told, never polled).
+  firstViews(): Effect.Effect<void> {
+    return this.#until(() => this.firstViewsOut());
+  }
+
+  /// A background step's turn where what it does may hold a page (a statement with no budget): `turn`, and then no page
+  /// subscribed waiting for its first value (`firstWaits`), told as one is sent or its page goes, never polled.
+  firstAnswered(): Effect.Effect<void> {
+    return Effect.andThen(this.turn(), this.#until(() => !this.firstWaits()));
+  }
+
+  #until(ready: () => boolean): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      if (ready()) return Effect.void;
+      return Effect.callback<void>((resume) => {
+        this.#whenFirstViews.push({ ready, go: () => resume(Effect.yieldNow) });
+        this.#firstWaitDeadline();
+      }).pipe(Effect.andThen(this.#until(ready)));
+    });
+  }
+
+  /// Those waiting for the first values told again as the soonest page waited on stops being waited on
+  /// (`FIRST_WAIT_MOST_MS`): one timer, at that time.
+  #firstWaitDeadline(): void {
+    const ends = this.#firstWaitEnds();
+    if (ends === null || (this.#firstWaitTimer !== null && this.#firstWaitTimer <= ends)) return;
+    this.#firstWaitTimer = ends;
+    // timer: deadline — a page's first value that never comes stops being waited on (nothing tells that it will not)
+    this.runner.fork(
+      laterSleep(Math.max(ends - this.host.monotonicMs(), 0)).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            if (this.#firstWaitTimer === ends) this.#firstWaitTimer = null;
+            this.#tellFirstViews();
+            if (this.#whenFirstViews.length > 0) this.#firstWaitDeadline();
+          }),
+        ),
+      ),
+    );
+  }
+
+  #tellFirstViews(): void {
+    if (this.#whenFirstViews.length === 0) return;
+    const waiting = this.#whenFirstViews;
+    this.#whenFirstViews = [];
+    for (const w of waiting) {
+      if (w.ready()) w.go();
+      else this.#whenFirstViews.push(w);
+    }
+  }
+
 
   /// Whether a page waits on the store: a first value to be made, or, while the pump runs, a change of a topic
   /// something subscribes to or watches (#nextUpdate) that it is to send in that run.
@@ -1070,6 +1217,7 @@ export class Store {
 
   /// No page waits on the store any more: the background work waiting for it (`answered`) goes on.
   #answered(): void {
+    this.#tellFirstViews();
     if (this.#whenAnswered.length === 0 || this.#pagesWait()) return;
     const waiting = this.#whenAnswered;
     this.#whenAnswered = [];
@@ -1081,11 +1229,17 @@ export class Store {
     return [...this.#topics.values()].map((e) => e.topic);
   }
 
+  /// A snapshot in liveTopics order. The caller still decides which live sessions are currently watched.
+  streamTopics(station: string): Topic[] {
+    const group = this.#streamTopics.get(station);
+    return group ? [...group.values()] : [];
+  }
+
   #scheduleEmit(topic: Topic): void {
     const key = topicKey(topic);
     const entry = this.#topics.get(key);
     if (!entry) return;
-    const first = entry.sent === undefined && entry.openedTold !== true && entry.subscribers.length > 0;
+    const first = entry.sent === undefined && entry.openedTold !== true && entry.subscribers.size > 0;
     this.#firstPending.delete(key);
     this.#updatesPending.delete(key);
     (first ? this.#firstPending : this.#updatesPending).set(key, entry);
@@ -1102,6 +1256,43 @@ export class Store {
       this.#windowOpen = true;
     }
     this.runner.fork((first ? Effect.yieldNow : Effect.sleep(COALESCE_MS)).pipe(Effect.andThen(this.#flushPending())));
+  }
+
+  /// Send the updates a client needs before its call returns. Take both snapshots before sending anything:
+  /// a send can subscribe, drop a topic, or queue more work. The normal pump keeps all that work.
+  flushSubscribed(client: ClientId, matches: (topic: Topic) => boolean): void {
+    const pending = [this.#firstPending, this.#updatesPending].map((queue) => ({ queue, entries: [...queue] }));
+    for (const { queue, entries } of pending) {
+      for (const [key, entry] of entries) {
+        let hasClient = false;
+        for (const [who] of entry.subscribers.values()) {
+          if (who === client) {
+            hasClient = true;
+            break;
+          }
+        }
+        if (!hasClient || !matches(entry.topic)) continue;
+        this.#sendPending(queue, key, entry);
+      }
+    }
+    this.#answered();
+  }
+
+  #sendPending(queue: Map<string, Entry>, key: string, entry: Entry): boolean {
+    if (queue.get(key) !== entry) return false;
+    queue.delete(key);
+    if (this.#topics.get(key) !== entry || !entry.emitScheduled) return false;
+    const topic = entry.topic;
+    turnBegin();
+    const t0 = this.host.monotonicMs();
+    const spentFrom = this.#tracer !== null ? { ...spent } : null;
+    try {
+      this.#flush(topic);
+      this.#heldFor(topic, t0, spentFrom);
+    } finally {
+      turnEnd();
+    }
+    return true;
   }
 
   #flushPending(): Effect.Effect<void> {
@@ -1127,15 +1318,9 @@ export class Store {
           const update = opening === undefined ? this.#nextUpdate(this.#firstPending.size === 0) : undefined;
           const first: boolean = opening !== undefined || (this.#firstPending.size > 0 && (update === undefined || !wasFirst));
           const [key, entry] = opening ?? (first ? this.#firstPending.entries().next().value! : update!);
-          (first ? this.#firstPending : this.#updatesPending).delete(key);
-          if (this.#topics.get(key) !== entry || !entry.emitScheduled) continue;
+          if (!this.#sendPending(first ? this.#firstPending : this.#updatesPending, key, entry)) continue;
           wasFirst = first;
           openingsInRow = opening !== undefined ? openingsInRow + 1 : 0;
-          const topic = entry.topic;
-          const t0 = this.host.monotonicMs();
-          const spentFrom = this.#tracer !== null ? { ...spent } : null;
-          this.#flush(topic);
-          this.#heldFor(topic, t0, spentFrom);
           if (this.#firstPending.size > 0 || this.#updatesPending.size > 0) {
             // What comes in meanwhile is taken between topics (a subscribe arriving now answered in this run, in its
             // order; a run that goes on and on keeps no message out); the core's background work is not: it waits
@@ -1166,12 +1351,57 @@ export class Store {
   #nextUpdate(idle: boolean): [string, Entry] | undefined {
     for (const pending of this.#updatesPending) {
       const entry = pending[1];
-      if (entry.subscribers.length > 0 || entry.watchers.length > 0) return pending;
+      if (entry.subscribers.size > 0 || entry.watchers.size > 0) return pending;
     }
     return idle ? this.#updatesPending.entries().next().value : undefined;
   }
 
+  /// The turns that held the core since `core.held` was last told.
+  #heldTurns: { from: number; rounds: number; ms: number; roundsCpuUs: number; roundsCpuKnown: boolean; worst: HeldWorst | null } | null = null;
+
+  /// A turn that began at `t0` (`monotonicMs`, `turnBegin` with it) has ended, doing what `holder` names: counted when
+  /// it held the core HELD_MS or more, where it is the worst yet the parts that took most of it, its statements (how
+  /// many and how long they held it) and the statements of the most steps in it asked of the host then, with what
+  /// SQLite itself took of them all (a turn shorter makes nothing).
+  heldTurn(holder: () => string, t0: number): void {
+    const now = this.host.monotonicMs();
+    const held = now - t0;
+    if (held < HELD_MS || this.#tracer === null) return;
+    const cpuUs = turnCpuUs();
+    const first = this.#heldTurns === null;
+    const h = (this.#heldTurns ??= { from: now, rounds: 0, ms: 0, roundsCpuUs: 0, roundsCpuKnown: true, worst: null });
+    h.rounds++;
+    h.ms += held;
+    if (cpuUs !== null) h.roundsCpuUs += cpuUs;
+    else h.roundsCpuKnown = false;
+    if (h.worst === null || held > h.worst.ms) {
+      const steps = turnTop(held, HELD_STEPS_MOST);
+      const { calls, ms } = turnSql();
+      const sqliteUs = turnSqliteUs();
+      h.worst = { ms: held, holder: holder(), top: this.host.sqlTurn?.(Math.ceil(held))?.top ?? [], steps, calls, sqlMs: ms, sqliteUs, cpuUs };
+    }
+    if (!first && now - h.from < FLUSH_TOLD_EVERY_MS) return;
+    // (those that took longest: a statement of many steps may take little time; the meter gives them all by steps)
+    const window = (this.host.sqlMeter?.(true)?.entries ?? []).slice().sort((a, b) => b.us - a.us).slice(0, HELD_WINDOW_MOST).map(({ fp, text, calls, steps, us }) => ({ fp, text, calls, steps, us }));
+    const span = this.#tracer.root("core.held", Kind.Internal);
+    span.set("stillfail.rounds", h.rounds);
+    span.set("stillfail.rounds_ms", Math.round(h.ms));
+    span.set("stillfail.held_ms", Math.round(h.worst!.ms));
+    span.set("stillfail.holder", h.worst!.holder);
+    span.set("stillfail.steps", JSON.stringify(h.worst!.steps));
+    span.set("stillfail.sql.calls", h.worst!.calls);
+    span.set("stillfail.sql.ms", Math.floor(h.worst!.sqlMs));
+    if (h.worst!.sqliteUs !== null) span.set("stillfail.sql.sqlite_ms", Math.floor(h.worst!.sqliteUs / 1000));
+    if (h.worst!.cpuUs !== null) span.set("stillfail.cpu_ms", Math.round(h.worst!.cpuUs / 1000));
+    if (h.roundsCpuKnown && h.rounds > 0) span.set("stillfail.rounds_cpu_ms", Math.round(h.roundsCpuUs / 1000));
+    span.set("stillfail.sql.turn", JSON.stringify(h.worst!.top));
+    span.set("stillfail.sql.window", JSON.stringify(window));
+    span.end();
+    this.#heldTurns = { from: now, rounds: 0, ms: 0, roundsCpuUs: 0, roundsCpuKnown: true, worst: null };
+  }
+
   #heldFor(topic: Topic, t0: number, spentFrom: Record<string, number> | null): void {
+    this.heldTurn(() => `flush:${topic.topic}`, t0);
     const now = this.host.monotonicMs();
     const held = now - t0;
     if (held < FLUSH_HELD_MS || this.#tracer === null) return;
@@ -1228,13 +1458,11 @@ export class Store {
   #flushOf(topic: Topic): void {
     const entry = this.#topics.get(topicKey(topic));
     if (!entry) return;
-    if (entry.idle !== null && entry.stale && (LAZY_WHEN_IDLE.has(topic.topic) || (ASKED_BY_WORDS.has(topic.topic) && this.#wordsLetGo.get(wordsKind(topic))?.key !== topicKey(topic)))) {
-      // Let go of, of words typed, other words let go of since (or lazy-when-idle topics such as `profilesOverview`):
-      // made again only as it is asked again (subscribe: outputDirty / watch: resumed), never meanwhile; the words let
-      // go of last are kept as any topic is, for the page that comes back to them. Each letter typed in the `@` menu
-      // left a `chatSearch` of every workspace's chats, made again at every change of any chat for a minute, one after
-      // another on the core's one thread (in Hermes, at a workspace of thousands of chats, seconds a change: a new chat's
-      // send waited behind them, 2026-11-17).
+    if (entry.idle !== null && entry.stale && (LAZY_WHEN_IDLE.has(topic.topic) || ASKED_BY_WORDS.has(topic.topic))) {
+      // Let go of, of words typed (including the last one let go of) or lazy-when-idle topics such as
+      // `profilesOverview`: made again only as it is asked again (subscribe: outputDirty / watch: resumed), never
+      // meanwhile. Each letter typed in the `@` menu left a `chatSearch` idle for a minute; skipping all idle
+      // recomputation keeps background chat updates from holding the core thread.
       entry.emitScheduled = false;
       entry.outputDirty = true;
       return;
@@ -1245,7 +1473,7 @@ export class Store {
     if (
       !this.#inView &&
       entry.sent !== undefined &&
-      entry.watchers.length === 0 &&
+      entry.watchers.size === 0 &&
       !UNSEEN.has(topic.topic) &&
       entry.authGen === curAuthGen &&
       entry.vaultGen === curVaultGen &&
@@ -1275,7 +1503,7 @@ export class Store {
     let computed: Value | undefined;
     const workFrom = entry.opening ? this.host.monotonicMs() : 0;
     if (stale) {
-      if (isHeld && entry.subscribers.length === 0) {
+      if (isHeld && entry.subscribers.size === 0) {
         // Only watched: who watches it reads what is held (and heard of its changes as they were made); what is read
         // here is only what its source says when nothing is held (an error), so nothing is loaded for it.
         entry.outputDirty = true;
@@ -1283,7 +1511,7 @@ export class Store {
         const was = entry.value;
         if (said === undefined ? was === undefined || !("err" in was) : sameValue(was, said)) return;
         entry.value = said;
-        for (const [, w] of [...entry.watchers]) w();
+        for (const w of [...entry.watchers.values()]) w();
         return;
       }
       const held = authorized ? this.#heldValue(topic, true) : undefined;
@@ -1320,7 +1548,7 @@ export class Store {
     // (only what goes out: what reads a topic in the core reads what its source made) What `share` did not give back as
     // the last value differs from it: not compared again.
     let shared = false;
-    if (now.subscribers.length > 0 && computed !== undefined && "ok" in computed && now.value !== undefined && "ok" in now.value && now.value.ok !== computed.ok) {
+    if (now.subscribers.size > 0 && computed !== undefined && "ok" in computed && now.value !== undefined && "ok" in now.value && now.value.ok !== computed.ok) {
       const kept = share(now.value.ok, computed.ok, specOf(topic), (now.kept ??= new WeakMap()));
       computed = kept === now.value.ok ? now.value : { ok: sharedValue(kept) };
       shared = true;
@@ -1329,7 +1557,7 @@ export class Store {
       // What is held tells its watchers as it changes (changed): only an error is news to them here.
       const news = !isHeld || "err" in computed || (now.value !== undefined && "err" in now.value);
       now.value = computed;
-      if (news) changed = now.watchers.map(([, w]) => w);
+      if (news) changed = [...now.watchers.values()];
     }
     if (now.value === undefined) {
       if (now.opening) {
@@ -1338,19 +1566,20 @@ export class Store {
       }
       // Nothing to show yet: whoever shows it told once if that waits on a station, not on the core (a page opening
       // then shows what is to come at once, and otherwise waits for what the device holds).
-      if (now.waiting !== true && now.subscribers.length > 0 && this.#source?.waits?.(topic) === true) {
+      if (now.waiting !== true && now.subscribers.size > 0 && this.#source?.waits?.(topic) === true) {
         now.waiting = true;
         const deviceGlobal = DEVICE_GLOBAL_TOPIC_SET.has(topic.topic);
-        for (const [client, id] of now.subscribers) {
+        for (const [client, id] of now.subscribers.values()) {
           const gen = this.#wireGen(client, topic);
           this.emitClient(client, gen ? { id, waiting: true, ...gen } : { id, waiting: true }, false, deviceGlobal);
         }
         now.opening?.span.set("stillfail.waiting", true);
+        this.#firstViewSent = true;
       }
       return;
     }
     now.waiting = false;
-    if (now.subscribers.length === 0) {
+    if (now.subscribers.size === 0) {
       // Internal readers use the value above, not its client representation. Keep the last output for a reopening
       // page, and make the new one only when there is a subscriber to receive it. Out of date only where it is: a
       // value made again the same (a pref written at every switch of workspace, read whole by several views) left the
@@ -1384,19 +1613,21 @@ export class Store {
     let out: Out | null;
     let keyedOut: Out | null;
     const sent = now.sent;
-    const subscribers = [...now.subscribers];
+    const subscribers = [...now.subscribers.values()];
     if (sent !== undefined && "ok" in sent && "ok" in value) {
       const next = value.ok;
-      const delta = (ops: Op[]): Out | null => (ops.length === 0 ? null : largerThan(ops, next) ? { value: next } : { delta: ops });
+      const delta = (ops: Op[]): Out | null => (ops.length === 0 ? null : profileModelsDeltaTooLarge(topic, ops) || largerThan(ops, next) ? { value: next } : { delta: ops });
       const spec = specOf(topic);
       out = subscribers.some(([, , k]) => !k || !spec) ? delta(timed(`${topic.topic}.diff`, () => diff(sent.ok, next))) : null;
       if (spec && subscribers.some(([, , k]) => k)) {
         const ops = timed(`${topic.topic}.diff`, () => diffKeyed(sent.ok, next, spec));
-        keyedOut = ops.length === 0 ? null : heavier(ops, next) ? { value: next } : { delta: ops };
+        keyedOut = ops.length === 0 ? null : profileModelsDeltaTooLarge(topic, ops) || heavier(ops, next) ? { value: next } : { delta: ops };
       } else keyedOut = out;
     } else if (sent !== undefined && sameValue(sent, value)) out = keyedOut = null;
     else out = keyedOut = whole(value);
     now.sent = value;
+    now.askedAt = undefined;
+    this.#firstViewSent = true;
     // (its first value's opening taken before it goes out: a client let go of it as it is sent ends no opening twice)
     const opening = now.opening;
     now.opening = undefined;
@@ -1408,8 +1639,8 @@ export class Store {
         const gen = this.#wireGen(client, topic);
         // (its first value: `same`, or what changed from what the client holds, where it says so)
         const first = sent === undefined ? this.#first(client, id, topic, keyed, going, gen) : null;
-        if (first) this.emitClient(client, first, false, deviceGlobal);
-        else if (o) this.emitClient(client, to(o, id, gen), false, deviceGlobal);
+        const msg = first ?? (o && to(o, id, gen));
+        if (msg) this.emitClient(client, subscriptionWire(topic, msg), false, deviceGlobal);
       }
     });
     if (opening) {
@@ -1506,7 +1737,7 @@ export class Store {
     const from = keyed ? this.#firstFrom(client, id, topic, value, gen) : null;
     this.#from.delete(at);
     if (from !== null) return from;
-    if (ops === null || !("ok" in value)) return null;
+    if (ops === null || !("ok" in value) || profileModelsDeltaTooLarge(topic, ops)) return null;
     if (spec) return heavier(ops as AnyOp[], value.ok) ? null : gen ? { id, delta: ops, kept: true, ...gen } : { id, delta: ops, kept: true };
     return largerThan(ops as Op[], value.ok) ? null : gen ? { id, delta: ops, kept: true, ...gen } : { id, delta: ops, kept: true };
   }
@@ -1542,14 +1773,14 @@ export class Store {
       !("ok" in base) ||
       entry.authGen !== curAuthGen ||
       entry.vaultGen !== curVaultGen ||
-      !entry.subscribers.some(([c, i, k]) => c === client && i === from && k)
+      entry.subscribers.get(`${client}/${from}`)?.[2] !== true
     ) {
       return null;
     }
     const spec = specOf(topic);
     if (!spec) return null;
     const ops = diffKeyed(base.ok, value.ok, spec);
-    return heavier(ops, value.ok) ? null : gen ? { id, delta: ops, from, ...gen } : { id, delta: ops, from };
+    return profileModelsDeltaTooLarge(topic, ops) || heavier(ops, value.ok) ? null : gen ? { id, delta: ops, from, ...gen } : { id, delta: ops, from };
   }
 
   #evict(topic: Topic, idle: number): void {
@@ -1558,6 +1789,12 @@ export class Store {
     if (!entry || entry.idle !== idle) return;
     // Gone before its source hears: what the source asks of the live topics then no longer has it.
     this.#topics.delete(key);
+    if (entry.subscribers.size > 0 && present.ticks(entry.topic)) this.#tickingTopics--;
+    const station = entry.topic.station;
+    if (typeof station === "string") {
+      const group = this.#streamTopics.get(station);
+      if (group?.delete(key) && group.size === 0) this.#streamTopics.delete(station);
+    }
     if (ASKED_BY_WORDS.has(topic.topic)) {
       const kind = wordsKind(topic);
       if (this.#wordsLetGo.get(kind)?.key === key) this.#wordsLetGo.delete(kind);
@@ -1568,5 +1805,29 @@ export class Store {
     if (this.#updatesPending.get(key) === entry) this.#updatesPending.delete(key);
     this.#source?.stop(topic);
     if (holds(topic)) this.#release_?.(topic);
+  }
+
+  /// Detaches every live topic's reactive observer and output watch when the runner shuts down so module-level
+  /// reactive sources (clock signals, unknownWords marks) never retain a shut-down store.
+  #dispose(): void {
+    for (const entry of this.#topics.values()) {
+      entry.stop?.();
+      entry.stop = undefined;
+      entry.output?.stop();
+      entry.job = undefined;
+    }
+    this.#topics.clear();
+    this.#tickingTopics = 0;
+    this.#streamTopics.clear();
+    this.#subscriptions.clear();
+    this.#clientSubs.clear();
+    this.#from.clear();
+    this.#have.clear();
+    this.#firstPending.clear();
+    this.#updatesPending.clear();
+    this.#whenAnswered.length = 0;
+    this.#kept.clear();
+    this.#tokenScope.clear();
+    this.#deferredEmits.clear();
   }
 }

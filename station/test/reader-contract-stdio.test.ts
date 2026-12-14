@@ -4,12 +4,13 @@
 // (`pionBinary()`). Never silently skips when the binary is missing.
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, normalize, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { pionBinary } from "../src/read/mb-reader.ts";
+import { assertErrorFrame } from "./reader-error-frame.ts";
 
 const CHILD_TIMEOUT_MS = 15_000;
 
@@ -288,6 +289,7 @@ function assertReadyMessage(msg: Record<string, unknown>): void {
   assert.ok(ready !== null && ready !== undefined && typeof ready === "object", `expected ready object, got ${JSON.stringify(msg)}`);
   assert.ok(typeof ready.loadedMs === "number" && Number.isFinite(ready.loadedMs) && ready.loadedMs >= 0, `invalid loadedMs: ${ready.loadedMs}`);
   assert.ok(typeof ready.openedMs === "number" && Number.isFinite(ready.openedMs) && ready.openedMs >= 0, `invalid openedMs: ${ready.openedMs}`);
+  if ("slowUs" in ready) assert.equal(ready.slowUs, 200_000);
 }
 
 test("data reader: startup ready handshake, empty lines ignored, mid-UTF8 fragmented writes with true echo, clean EOF exit", async () => {
@@ -319,7 +321,7 @@ test("data reader: startup ready handshake, empty lines ignored, mid-UTF8 fragme
     client.writeRaw(reqBuf.subarray(splitMidRocket));
 
     const echoErr = await client.nextMessage();
-    assert.deepEqual(echoErr, {
+    assertErrorFrame(echoErr, {
       id: 101,
       status: 500,
       error: `no read ${unicodeOp}`,
@@ -383,7 +385,7 @@ test("data reader: large JSON payloads (> 128 KiB) and pipelined multi-line writ
     assert.ok(Buffer.isBuffer(a1.body));
 
     const a2 = await client.nextMessage();
-    assert.deepEqual(a2, { id: 202, status: 500, error: "no read unknownLargeOp" });
+    assertErrorFrame(a2, { id: 202, status: 500, error: "no read unknownLargeOp" });
 
     const a3 = await client.nextMessage();
     assert.equal(a3.id, 203);
@@ -392,6 +394,43 @@ test("data reader: large JSON payloads (> 128 KiB) and pipelined multi-line writ
     const exit = await client.endAndWait();
     assert.equal(exit.code, 0);
     assertProcessGone(client.pid);
+  } finally {
+    client.kill();
+  }
+});
+
+test("data reader: a failed first read or checkpoint can open its own connection on the next ask", async () => {
+  const dir = freshDataDir();
+  const db = join(dir, "stillfail.db");
+  const saved = join(dir, "saved.db");
+  renameSync(db, saved);
+  mkdirSync(db);
+  const client = spawnDataReader(dir);
+  let id = 0;
+  const ask = async (op: string) => {
+    client.writeRaw(JSON.stringify({ id: ++id, op, args: {} }) + "\n");
+    const frame = await client.nextMessage();
+    assert.equal(frame.id, id);
+    return frame;
+  };
+  try {
+    assertReadyMessage(await client.nextMessage());
+    for (const op of ["policyChecks", "checkpoint"]) {
+      const error = await ask(op);
+      assert.equal(error.status, 500);
+      assert.equal(typeof error.error, "string");
+      assert.equal(error.body, undefined);
+    }
+    rmSync(db, { recursive: true });
+    renameSync(saved, db);
+    for (const op of ["checkpoint", "policyChecks", "checkpoint", "policyChecks"]) {
+      const frame = await ask(op);
+      assert.ok(Buffer.isBuffer(frame.body));
+      const body = JSON.parse(frame.body.toString());
+      if (op === "checkpoint") assert.deepEqual(Object.keys(body).sort(), ["busy", "checkpointed", "log"]);
+      else assert.equal(body, null, "the fixture has no decision indexes");
+    }
+    assert.equal((await client.endAndWait()).code, 0);
   } finally {
     client.kill();
   }
@@ -412,15 +451,15 @@ test("data reader: invalid JSON and malformed requests return structured errors 
 
     client.writeRaw('{"id": 301, "args": {}}\n');
     const err2 = await client.nextMessage();
-    assert.deepEqual(err2, { id: 301, status: 400, error: "no op" });
+    assertErrorFrame(err2, { id: 301, status: 400, error: "no op" });
 
     client.writeRaw("[1, 2, 3]\n");
     const err3 = await client.nextMessage();
-    assert.deepEqual(err3, { id: null, status: 400, error: "no op" });
+    assertErrorFrame(err3, { id: null, status: 400, error: "no op" });
 
     client.writeRaw('{"id": 302, "op": "doesNotExist", "args": {}}\n');
     const err4 = await client.nextMessage();
-    assert.deepEqual(err4, { id: 302, status: 500, error: "no read doesNotExist" });
+    assertErrorFrame(err4, { id: 302, status: 500, error: "no read doesNotExist" });
 
     client.writeRaw(`${JSON.stringify({ id: 303, op: "checkpoint", args: {}, lang: "en", names: [], processes: [], clientKeys: [] })}\n`);
     const ok = await client.nextMessage();

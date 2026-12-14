@@ -1,0 +1,273 @@
+// Read the authenticated directory and the requested frame. Copy only surviving
+// frames when compacting a bundle. See station/src/replica/catalog-bundles.ts.
+import "base_codec"
+import "station_common"
+import "station_replica"
+
+struct CatalogPack {
+  path : String
+  dir : station_replica::BundleDirectory
+  range : (Int,Int) -> Result[Bytes,String]
+}
+
+fn catalog_logical(hash : String, stored : Bool) -> String {
+  (if stored { "b:s:" } else { "b:r:" }) + hash
+}
+
+fn catalog_refs(m : station_replica::CloudManifest) -> Array[String] {
+  let refs = [m.chat_key]
+  for file in m.transcripts { for c in file.chunks { refs.push(c.key) } }
+  for file in m.attachments { refs.push(file.key) }
+  refs
+}
+
+fn Catalog::manifest(self : Catalog, name : String, text : String) -> Result[station_replica::CloudManifest,String] {
+  let j = match base_codec::json_parse(text) { Ok(v) => v; Err(e) => return Err(e) }
+  let anchor = station_common::json_str_field(j,"conversationKey").unwrap_or("")
+  let id = station_common::json_str_field(j,"archiveId").unwrap_or("")
+  let m = station_replica::parse_cloud_manifest(text,anchor,id)?
+  if m.ws != self.ws || m.origin != self.origin || name != "a:"+id || !m.members.contains(anchor) || !station_replica::is_hash(m.chat_sha256) {
+    return Err(catalog_bad)
+  }
+  for ref in catalog_refs(m) {
+    if archive_legacy_path(self.base,ref) { continue }
+    if ref.starts_with("q:") && station_common::is_lower_hex_len(ref.slice(2,ref.length()),32) { continue }
+    if ref.starts_with("c:") && station_replica::is_hash(ref.slice(2,ref.length())) { continue }
+    if ref.starts_with("b:r:") && station_replica::is_hash(ref.slice(4,ref.length())) { continue }
+    return Err(catalog_bad)
+  }
+  Ok(m)
+}
+
+fn Catalog::stage(self : Catalog, item : station_replica::BundleItem) -> Result[String,String] {
+  let id = catalog_logical(item.hash,item.stored)
+  if !self.pending.contains(id) && self.get(id)? is None { self.pending.set(id,item) }
+  Ok(id)
+}
+
+fn Catalog::stage_small(self : Catalog, hash : String, raw_size : Int, session : String,
+  load : () -> Result[Bytes,String], tier : String = "T1", expiry : String = "") -> Result[Unit,String] {
+  if self.get("c:"+hash)? is Some(_) { return Ok(()) }
+  let id = self.stage(station_replica::BundleItem::{ hash:hash, raw_size:raw_size, session:session,
+    load:load, tier:tier, expiry:expiry, stored:true })?
+  self.set("c:"+hash,Some(id))
+}
+
+fn Catalog::attachment_loader(self : Catalog, path : String, meta : station_replica::FileMeta,
+  packed : Bytes, check : () -> Result[Unit,String] = fn() { Ok(()) }) -> () -> Result[Bytes,String] {
+  let kept = if meta.codec != "raw" && packed.length() <= self.attachment_budget {
+    let copy = bytes_concat([packed],packed.length())
+    self.attachment_budget -= copy.length()
+    Some(copy)
+  } else { None }
+  cas_attachment_load(path,meta,kept,check)
+}
+
+fn Catalog::forget_small(self : Catalog, hash : String) -> Result[Unit,String] {
+  let id = catalog_logical(hash,true)
+  if self.get("c:"+hash)?.unwrap_or("") != id { return Err(catalog_bad) }
+  self.set("c:"+hash,None)?
+  self.forget_pack_item(id)
+}
+
+fn Catalog::forget_pack_item(self : Catalog,id : String) -> Result[Unit,String] {
+  let locator = self.get(id)?
+  self.set(id,None)?
+  let _ = self.pending.remove(id)
+  let old = match locator { Some(v) => v; None => return Ok(()) }
+  let mut held = false
+  self.scan("b:",fn(_,v) { if v == old { held = true }; Ok(()) })?
+  if held { return Ok(()) }
+  let parts = old.split(" ")
+  if parts.length()!=4 || !station_replica::is_hash(parts[0]) || !station_replica::is_hash(parts[1]) { return Err(catalog_bad) }
+  self.set("d:"+parts[1],None)?
+  self.retire(self.base+"/objects/bundle/"+parts[0]+".enc")
+}
+
+fn Catalog::open_pack(self : Catalog, locator : String, eviction : Bool = false) -> Result[CatalogPack,String] {
+  if !eviction { match self.opened.get(locator) { Some(pack) => return Ok(pack); None => () } }
+  let fields = locator.split(" ")
+  if fields.length() != 4 || !station_replica::is_hash(fields[0]) || !station_replica::is_hash(fields[1]) { return Err(catalog_bad) }
+  let path = self.base+"/objects/bundle/"+fields[0]+".enc"
+  let size = base_codec::parse_int64_str(fields[2]).unwrap_or(-1L)
+  let toc = base_codec::parse_int64_str(fields[3]).unwrap_or(-1L)
+  if size < 0L || size >= 16777216L || toc <= 0L || toc > 196608L { return Err(catalog_bad) }
+  let descriptor = station_replica::BundleRef::{ id:fields[1], size:size.to_int(), toc_bytes:Some(toc.to_int()) }
+  let mut etag : Option[String] = None
+  let range = fn(offset : Int, length : Int) -> Result[Bytes,String] {
+    if eviction { return self.verified_tail(path,size,offset,length) }
+    let r = catalog_s3(self.client.get_range(path,Some(offset.to_int64()),length,etag))?
+    if r.total != size || r.etag != etag.unwrap_or(r.etag) { return Err(catalog_bad) }
+    if r.etag != "" { etag = Some(r.etag) }
+    Ok(r.body)
+  }
+  let dir = station_replica::open_bundle(self.key,self.ctx("bundles/v1"),descriptor,range)?
+  let pack = CatalogPack::{ path:path, dir:dir, range:range }
+  if eviction { return Ok(pack) }
+  if self.opened.length() >= 4 { self.opened.clear() }
+  self.opened.set(locator,pack)
+  Ok(pack)
+}
+
+fn catalog_unpack(data : Bytes, most : Int) -> Result[Bytes,String] {
+  check_zstd_window_header(data,20)?
+  let plain = replica_zstd_decompress_bounded(data,if data.length() > most { data.length() } else { most })?
+  if plain.length() > most { return Err(catalog_bad) }
+  Ok(plain)
+}
+
+fn Catalog::read_small(self : Catalog, id : String) -> Result[Bytes,String] {
+  let pack = self.open_pack(self.get(id)?.unwrap_or(""))?
+  for e in pack.dir.entries {
+    if catalog_logical(e.hash,e.stored) != id { continue }
+    return self.read_entry(pack,e)
+  }
+  Err(catalog_bad)
+}
+
+fn Catalog::read_entry(self : Catalog, pack : CatalogPack, e : station_replica::BundleEntry) -> Result[Bytes,String] {
+  let name = pack.path+":"+e.frame.to_string()
+  if e.stored {
+    let data = station_replica::read_bundle_frame(self.key,self.ctx("bundles/v1"),pack.dir,pack.range,e.frame,catalog_unpack)?
+    return Ok(slice_bytes(data,e.offset,e.length))
+  }
+  if self.frame != name {
+    self.plain = station_replica::read_bundle_frame(self.key,self.ctx("bundles/v1"),pack.dir,pack.range,e.frame,catalog_unpack)?
+    self.frame = name
+  }
+  return Ok(slice_bytes(self.plain,e.offset,e.length))
+}
+
+fn Catalog::verify_small(self : Catalog, ids : Array[String], eviction : Bool = false) -> Result[Unit,String] {
+  let groups : Map[String,Map[String,Bool]] = Map::new()
+  for id in ids {
+    let locator = self.get(id)?.unwrap_or("")
+    let group = groups.get(locator).unwrap_or(Map::new())
+    group.set(id,true)
+    groups.set(locator,group)
+  }
+  for locator in groups.keys() {
+    let pack = self.open_pack(locator,eviction)?
+    let group = groups.get(locator).unwrap_or(Map::new())
+    for e in pack.dir.entries { let _ = group.remove(catalog_logical(e.hash,e.stored)) }
+    if group.length() != 0 { return Err(catalog_bad) }
+  }
+  Ok(())
+}
+
+fn Catalog::pack(self : Catalog, items : Array[station_replica::BundleItem]) -> Result[Unit,String] {
+  station_replica::pack_bundles(self.key,self.ctx("bundles/v1"),items,fn(b) {
+    let path = self.allocate("bundle")
+    self.upload(path,b.bytes)?
+    let d = b.directory.descriptor
+    let locator = path.slice(path.length()-68,path.length()-4)+" "+d.id+" "+d.size.to_string()+" "+d.toc_bytes.unwrap_or(0).to_string()
+    for e in b.directory.entries { self.set(catalog_logical(e.hash,e.stored),Some(locator))? }
+    Ok(())
+  },ca_nonce,ca_zstd_all)
+}
+
+fn Catalog::bundle_matches(self : Catalog, dir : station_replica::BundleDirectory, locator : String) -> Result[Bytes,String] {
+  // Group at most 4096 keys by their SHA-256 prefix. Read each leaf once.
+  let groups : Map[String,Array[Int]] = Map::new()
+  let keys : Array[String] = []
+  for e in dir.entries {
+    let key = catalog_logical(e.hash,e.stored)
+    let prefix = self.bucket(key)
+    let indices = groups.get(prefix).unwrap_or([])
+    indices.push(keys.length())
+    groups.set(prefix,indices)
+    keys.push(key)
+  }
+  let live = Bytes::new(keys.length())
+  for prefix in station_replica::sort_strings(groups.keys()) {
+    let rows = self.page(prefix)?
+    for i in groups.get(prefix).unwrap_or([]) {
+      if rows.get(keys[i]).unwrap_or("") == locator { live[i] = 1.to_byte() }
+    }
+  }
+  Ok(live)
+}
+
+fn Catalog::mark_pack(self : Catalog, locator : String, at : Int64) -> Result[Unit,String] {
+  let pack = self.open_pack(locator)?
+  let dir = pack.dir
+  let live = self.bundle_matches(dir,locator)?
+  // Keep the original order for the half-full test.
+  let mut total = 0.0
+  let mut dead = 0.0
+  let mut count = 0
+  for i in 0..<dir.entries.length() {
+    let e = dir.entries[i]
+    let f = dir.frames[e.frame]
+    let cost = f.size.to_double() * (if f.plain == 0 { 1.0 / f.entries.length().to_double() } else { e.length.to_double()/f.plain.to_double() })
+    total += cost
+    if live[i].to_int() == 1 { count += 1 } else { dead += cost }
+  }
+  let name = "d:"+dir.descriptor.id
+  if count == 0 {
+    self.retire(pack.path)?
+    return self.set(name,None)
+  }
+  let old = self.get(name)?.unwrap_or("")
+  let first = base_codec::parse_int64_str(old.split(" ")[0]).unwrap_or(at)
+  self.set(name,Some((if first < at { first } else { at }).to_string() + (if dead*2.0 >= total { " 1 " } else { " 0 " }) + locator))
+}
+
+fn Catalog::compact_bundles(self : Catalog, now : Int64, force : Bool) -> Result[Unit,String] {
+  let dirty = self.entries("d:")?
+  for pair in dirty {
+    let fields = pair.1.split(" ")
+    if fields.length() != 6 { return Err(catalog_bad) }
+    let at = base_codec::parse_int64_str(fields[0]).unwrap_or(-1L)
+    if at < 0L { return Err(catalog_bad) }
+    if !force && fields[1] != "1" && now - at < 72000000L { continue }
+    let locator = pair.1.slice(fields[0].length()+3,pair.1.length())
+    let pack = self.open_pack(locator)?
+    let dir = pack.dir
+    if pair.0 != "d:"+dir.descriptor.id { return Err(catalog_bad) }
+    let items : Array[station_replica::BundleItem] = []
+    let live = self.bundle_matches(dir,locator)?
+    for i in 0..<dir.entries.length() {
+      if live[i].to_int() == 0 { continue }
+      let e = dir.entries[i]
+      items.push(station_replica::BundleItem::{ hash:e.hash, stored:e.stored, raw_size:if e.stored { 0 } else { e.length },
+        tier:dir.tier, expiry:dir.expiry, session:"", load:fn() { self.read_entry(pack,e) } })
+    }
+    self.pack(items)?
+    self.retire(pack.path)?
+    self.set(pair.0,None)?
+  }
+  Ok(())
+}
+
+fn Catalog::flush_bundles(self : Catalog, at : Int64) -> Result[Unit,String] {
+  if self.released.length() > 0 {
+    self.scan("a:",fn(k,v) {
+      let m = self.manifest(k,v)?
+      for ref in catalog_refs(m) { let _ = self.released.remove(ref) }
+      Ok(())
+    })?
+    let packs : Map[String,Bool] = Map::new()
+    for ref in self.released.keys() {
+      if ref.starts_with("c:") && self.get("f:"+ref.slice(2,ref.length()))? is Some(_) { continue }
+      let mut id = ref
+      if self.pending.contains(id) { let _ = self.pending.remove(id); continue }
+      let mut value = match self.get(id)? { Some(v) => v; None => continue }
+      self.set(id,None)?
+      if value.starts_with("b:s:") && value.length() == 68 {
+        if value != catalog_logical(ref.slice(2,ref.length()),true) { return Err(catalog_bad) }
+        id = value
+        if self.pending.contains(id) { let _ = self.pending.remove(id); continue }
+        value = self.get(id)?.unwrap_or("")
+        self.set(id,None)?
+      }
+      if id.starts_with("b:") { packs.set(value,true) } else { self.retire(value)? }
+    }
+    for locator in packs.keys() { self.mark_pack(locator,at)? }
+  }
+  let items : Array[station_replica::BundleItem] = []
+  for k in self.pending.keys() { match self.pending.get(k) { Some(v) => items.push(v); None => () } }
+  self.pack(items)?
+  self.pending.clear()
+  Ok(())
+}

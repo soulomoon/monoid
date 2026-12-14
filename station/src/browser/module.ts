@@ -10,13 +10,43 @@ import { browserDoor } from "./proxy.ts";
 import { Browser } from "./service.ts";
 import { FarviewTabs, farviewConfig } from "./farview.ts";
 import { setFarviewHelper } from "./farview-screen.ts";
-import { readOnly } from "../mesh/credential.ts";
+import { readOnly, type Viewer } from "../mesh/credential.ts";
+import type { Stream } from "../mesh/native.ts";
+import { refusalFields } from "../api/request.ts";
+import { type NoticeCode, code } from "../ops/notice-code.ts";
 import { sessionSeen } from "../api/seen.ts";
 import { pipeTcp, reachLocal } from "../mesh/peer-forward.ts";
 import { writeLine } from "../mesh/wire.ts";
 import { given } from "../read/views.ts";
 import { log } from "../ops/log.ts";
 import { Agents } from "../sessions/agents.ts";
+
+type FarviewOpen = { viewer: Viewer; head: any; stream: Stream; reader: { carry: Buffer } };
+
+/// A person's client carried to a Farview tab's host (see where `carryFarview` is used); `reach` is how the host's port is
+/// reached (a test's own).
+export async function carryFarview(
+  { viewer, head, stream, reader }: FarviewOpen,
+  deps: { farview: Pick<FarviewTabs, "clientTarget">; store: Parameters<typeof sessionSeen>[0]; reach?: typeof reachLocal },
+): Promise<void> {
+  const refuse = async (status: number, error: string, errorCode?: NoticeCode) => {
+    await writeLine(stream, { status, headers: { "content-type": "application/json" } });
+    await stream.write(Buffer.from(JSON.stringify(refusalFields(error, errorCode))));
+    await stream.finish();
+  };
+  const id = typeof head.farview?.screen === "string" ? head.farview.screen : "";
+  const target = deps.farview.clientTarget(id);
+  if (target === null || !sessionSeen(deps.store, viewer, target.session)) return refuse(404, "no such Farview tab: its chat's browser is not running");
+  if (readOnly(viewer)) return refuse(403, "a read-only member does not drive a tab", code("station.refused.browser.readOnly"));
+  let socket;
+  try {
+    socket = await (deps.reach ?? reachLocal)(target.port);
+  } catch (error) {
+    return refuse(503, `the tab's host does not answer: ${(error as Error).message}`, code("station.refused.browser.hostAway"));
+  }
+  await writeLine(stream, { status: 200, headers: { "content-type": "application/x-farview" } });
+  await pipeTcp(socket, stream, reader.carry);
+}
 
 export const BrowserLive = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -87,25 +117,7 @@ export const BrowserLive = Layer.effectDiscard(
     // An app that draws a Farview tab itself: carried to the tab's host, its bytes both ways as they are (Farview's own
     // protocol: the page's drawing, fonts and pictures to it, a person's taps and words from it). One who only looks
     // is not carried: nothing tells their input from the rest on the way.
-    parts.streams("farview", async ({ viewer, head, stream, reader }) => {
-      const refuse = async (status: number, error: string) => {
-        await writeLine(stream, { status, headers: { "content-type": "application/json" } });
-        await stream.write(Buffer.from(JSON.stringify({ error })));
-        await stream.finish();
-      };
-      const id = typeof head.farview?.screen === "string" ? head.farview.screen : "";
-      const target = farview.clientTarget(id);
-      if (target === null || !sessionSeen(store, viewer, target.session)) return refuse(404, "no such Farview tab: its chat's browser is not running");
-      if (readOnly(viewer)) return refuse(403, "a read-only member does not drive a tab");
-      let socket;
-      try {
-        socket = await reachLocal(target.port);
-      } catch (error) {
-        return refuse(503, `the tab's host does not answer: ${(error as Error).message}`);
-      }
-      await writeLine(stream, { status: 200, headers: { "content-type": "application/x-farview" } });
-      await pipeTcp(socket, stream, reader.carry);
-    });
+    parts.streams("farview", (open) => carryFarview(open, { farview, store }));
     parts.sessionEnded((session) => {
       void browser.closeOf(session);
       void farview.closeOf(session);

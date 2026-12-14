@@ -32,6 +32,12 @@ struct ArchiveRead {
   mut upper : Option[Int64]
 }
 
+struct ArchivePending {
+  read : ArchiveRead
+  cursor : String
+  attempt : Int
+}
+
 fn archive_topic(name : String) -> Bool {
   name == "archive" || name == "fleet" || name == "chatSubchats"
 }
@@ -97,12 +103,42 @@ fn ArchiveSlot::cancel(self : ArchiveSlot) -> Unit {
 fn ClientCore::archive_forget(self : ClientCore, st : String) -> Unit {
   self.rows_memo.archive_search.remove(st)
   self.rows_memo.archive_filters.remove(st)
+  self.archive_waiting.remove(st)
+  self.archive_slot_token.remove(st)
+  self.archive_slots.forget(st)
   match self.archives.get(st) {
     Some(slot) => {
       self.archives.remove(st)
       slot.cancel()
     }
     None => ()
+  }
+  self.archive_pump()
+}
+
+fn ClientCore::archive_slots_clear(self : ClientCore) -> Unit {
+  self.archive_waiting.clear()
+  self.archive_slot_token.clear()
+  self.archive_slots.clear()
+}
+
+fn ClientCore::archive_pump(self : ClientCore) -> Unit {
+  let mut turn = self.archive_slots.turns()
+  while turn.length() > 0 {
+    for st in turn {
+      match self.archive_waiting.get(st) {
+        Some(pending) => {
+          self.archive_waiting.remove(st)
+          if self.archive_stands(pending.read) && !(self.archive_demand(st) is ArchiveDemand::Hidden) {
+            self.archive_next(pending.read, pending.cursor, pending.attempt)
+          } else {
+            self.archive_slots.settle(st)
+          }
+        }
+        None => self.archive_slots.settle(st)
+      }
+    }
+    turn = self.archive_slots.turns()
   }
 }
 
@@ -117,6 +153,9 @@ fn ClientCore::archive_tune(self : ClientCore, st : String, opening : Option[pro
   match want {
     ArchiveDemand::Hidden => {
       self.rows_memo.archive_search.remove(st)
+      self.archive_waiting.remove(st)
+      self.archive_slot_token.remove(st)
+      self.archive_slots.forget(st)
       match self.archives.get(st) {
         Some(slot) if slot.reading => {
           slot.cancel()
@@ -124,6 +163,7 @@ fn ClientCore::archive_tune(self : ClientCore, st : String, opening : Option[pro
         }
         _ => ()
       }
+      self.archive_pump()
       return
     }
     _ => ()
@@ -165,6 +205,9 @@ fn ClientCore::archive_topics_moved(self : ClientCore, t : protocol::Topic, open
 }
 
 fn ClientCore::archive_changed(self : ClientCore, st : String) -> Unit {
+  self.archive_waiting.remove(st)
+  self.archive_slot_token.remove(st)
+  self.archive_slots.forget(st)
   match self.archives.get(st) {
     Some(slot) => {
       slot.cancel()
@@ -173,6 +216,7 @@ fn ClientCore::archive_changed(self : ClientCore, st : String) -> Unit {
     }
     None => ()
   }
+  self.archive_pump()
   self.archive_tune(st)
 }
 
@@ -225,15 +269,51 @@ fn archive_cursor_time(cursor : String) -> Option[Int64] {
 fn ClientCore::archive_next(self : ClientCore, r : ArchiveRead, cursor : String, attempt : Int) -> Unit {
   let sy = match self.station_sync(r.station) {
     Some(s) => s
-    None => { self.archive_stopped(r, None); return }
+    None => {
+      self.archive_slots.settle(r.station)
+      self.archive_pump()
+      self.archive_stopped(r, None)
+      return
+    }
   }
   let key = r.station + ":archived/" + cursor
   let priority = if cursor == "" { effect::priority_shown() } else { effect::priority_background() }
   let _ = self.rt.fork_quiet_named(key, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
     sy.lane.run_k(key, priority, fn(_preempt : effect::Preempt, tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      if !self.archive_stands(r) {
+        self.archive_slots.settle(r.station)
+        self.archive_pump()
+        tk(effect::Exit::Succeeded(()))
+        return
+      }
+      // (the first page of a station in front of the person goes at once: what is read after it waits as any)
+      if !self.archive_slots.take(r.station, front=cursor == "" && self.focus_shows_station(r.station)) {
+        self.archive_waiting.set(r.station, ArchivePending::{ read: r, cursor: cursor, attempt: attempt })
+        tk(effect::Exit::Succeeded(()))
+        return
+      }
+      self.archive_waiting.remove(r.station)
+      self.archive_slot_seq += 1L
+      let slot_token = self.archive_slot_seq
+      self.archive_slot_token.set(r.station, slot_token)
+      let released : Array[Bool] = [false]
+      let release_slot = fn() -> Unit {
+        if !released[0] {
+          released[0] = true
+          match self.archive_slot_token.get(r.station) {
+            Some(tok) if tok == slot_token => {
+              self.archive_slot_token.remove(r.station)
+              self.archive_slots.release(r.station)
+              self.archive_pump()
+            }
+            _ => ()
+          }
+        }
+      }
       let sent = self.archive_stands(r) && self.station_get_k(
         r.station, "/chats?archived=1&page=" + encode_uri_component(cursor), "archived",
         fn(got : StationGot) -> Unit {
+          release_slot()
           if self.archive_stands(r) {
             r.slot.request = None
             self.archive_answer(r, cursor, attempt, got)
@@ -241,6 +321,7 @@ fn ClientCore::archive_next(self : ClientCore, r : ArchiveRead, cursor : String,
           tk(effect::Exit::Succeeded(()))
         },
         on_drop=fn() -> Unit {
+          release_slot()
           if r.slot.sweep == r.sweep {
             r.slot.cancel()
           }
@@ -253,10 +334,15 @@ fn ClientCore::archive_next(self : ClientCore, r : ArchiveRead, cursor : String,
         }),
       )
       if !sent {
+        release_slot()
         self.archive_stopped(r, None)
         tk(effect::Exit::Succeeded(()))
       }
-    }, fk)
+    }, fn(ex : effect::Exit[Unit]) -> Unit {
+      self.archive_slots.settle(r.station)
+      self.archive_pump()
+      fk(ex)
+    })
   })
 }
 
@@ -322,7 +408,7 @@ fn ClientCore::archive_answer(self : ClientCore, r : ArchiveRead, cursor : Strin
     clear: cursor == "" && !self.archive_rows_confirmed(r.station),
     done: next.is_none(),
   }
-  let result = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) { archive_page_put(b, r.station, page, self.choose_now()) })
+  let result = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) { archive_page_put(b, r.station, page, self.choose_now(), self.station_searches) })
   let changed = match result {
     sql::SqlResult::Err(e) => { self.archive_retry(r, cursor, attempt, e.to_string()); return }
     sql::SqlResult::Ok(put) => {

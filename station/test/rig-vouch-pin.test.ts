@@ -11,7 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
-import { type AddBody, type Kind, signedBytes } from "../../client/core-ts/src/rig-form.ts";
+import { type AddBody, type Kind, signedBytes } from "../../shared/rig-form.ts";
 import { entryHash } from "../../shared/lock.ts";
 import { applyState, pendingAsks, pendingLock, planeTeller } from "../src/cloud/presence.ts";
 import { Cloud, pendingLockPath, writeState } from "../src/cloud/state.ts";

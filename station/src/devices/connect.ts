@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { close as closeFd, constants, createReadStream, createWriteStream, open } from "node:fs";
 import { type Socket, connect } from "node:net";
 import { Duplex } from "node:stream";
-import type { AndroidTvProtocol, Device } from "../../../client/core-ts/src/rig-form.ts";
+import type { AndroidTvProtocol, Device } from "../../../shared/rig-form.ts";
 import { wall } from "../ops/fibers.ts";
 import { platform } from "../platform/index.ts";
 import type { AirPlayControlServer } from "./airplay/server.ts";

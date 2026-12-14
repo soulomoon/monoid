@@ -1,9 +1,8 @@
 // A workspace's tag put another way or taken off its chats, 1:1 with `client/core-ts/src/views/projects.ts`
 // `handlers.projects` `renameTag` / `deleteTag` and `client/core-ts/src/core/calls.ts`'s parsing of `tag.rename {scope,
-// from, to}` and `tag.delete {scope, from}`: the chats this device keeps listed with it (`CHAT_READS.windowTag` of every
-// full station of the workspace whose chats were listed, at most `TAG_CHATS_MOST`, the newest first), each classified in
-// turn with its tags as `retagged` makes them (`classify_one_k`, as `chat.classify` puts one), answered `{changed,
-// failed}`.
+// from, to}` and `tag.delete {scope, from}`: fans out `POST /tags/rename` or `POST /tags/delete` in parallel to every
+// online full station of the workspace (with a per-station 404 fallback to `PUT /threads/:thread/classification` over
+// locally listed chats for older stations), aggregating `{changed, failed}`.
 
 import "base_codec"
 import "i18n"
@@ -11,7 +10,7 @@ import "protocol"
 import "sql"
 import "store"
 
-/// At most this many chats a tag's rename or removal reaches (`TAG_CHATS_MOST`).
+/// Legacy fallback cap for pre-`POST /tags/{rename,delete}` stations (`TAG_CHATS_MOST`).
 let TAG_CHATS_MOST : Int = 500
 
 /// A chat's tags with `from` put as `to` (None: taken off), each once, in their order (`retagged`).
@@ -27,13 +26,25 @@ pub fn retagged(tags : Array[String], from : String, to : Option[String]) -> Arr
   out
 }
 
-/// One rename or removal under way: the call it answers, the chats (station, thread, their tags as they are to be),
-/// how far it has come and what was done.
-struct RetagRun {
+/// Cross-station parallel fanout state for one `tag.rename` or `tag.delete` call.
+struct TagFanout {
   id : Int64
+  ws : String
+  epoch : Int64
+  gen : Int
   from : String
   to : Option[String]
-  rows : Array[(String, Int64, Array[String])]
+  mut remaining : Int
+  mut changed : Int
+  mut failed : Int
+  mut aborted : Bool
+}
+
+/// Legacy per-chat fallback state for one older station that returned 404 for `POST /tags/{rename,delete}`.
+struct RetagRun {
+  fanout : TagFanout
+  station : String
+  rows : Array[(Int64, Array[String])]
   mut at : Int
   mut changed : Int
   mut failed : Int
@@ -45,7 +56,7 @@ fn ClientCore::call_tag(self : ClientCore, id : Int64, name : String, params : b
     Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.missing", [("field", field)]))))
   }
   let ws = match projects_text(params, "scope") { Some(s) => s; None => return missing("scope") }
-  let from = match projects_text(params, "from") { Some(s) => s; None => return missing("from") }
+  let from = match projects_text(params, "from") { Some(s) => s.trim(); None => return missing("from") }
   let to : Option[String] = if name == "tag.rename" {
     match projects_text(params, "to") {
       Some(t) => if t.trim().length() == 0 { return missing("to") } else { Some(t.trim()) }
@@ -64,24 +75,120 @@ fn ClientCore::call_tag(self : ClientCore, id : Int64, name : String, params : b
   if role == "viewer" {
     return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "http_403", message: i18n::tr(self.lang, "core-misc.projects.readOnly") }))
   }
-  let stations : Array[String] = []
+  let online : Array[String] = []
+  let mut offline_failed = 0
   for s in self.projects_stations(ws) {
-    if !s.1 && self.chats_listed(s.0) {
-      stations.push(s.0)
+    if s.1 {
+      continue
+    }
+    if self.write_refused(s.0).is_none() && self.projects_reached(s.0) {
+      online.push(s.0)
+    } else {
+      offline_failed += 1
     }
   }
-  let rows : Array[(String, Int64, Array[String])] = []
-  if stations.length() > 0 {
-    let q = store::ChatWindowQuery::{ stations, mine: false, hidden: 2, watching: false, apart_threads: [], apart_sessions: [], limit: TAG_CHATS_MOST }
-    let f = store::ChatListFilter::{ unread: false, project_mode: 0, project: "", tag: Some(from) }
-    // (the tags a change asked from here and not yet the station's says, over the station's: `local.ts` asChanging)
-    let asked : Map[String, Map[Int64, Array[String]]] = Map::new()
+  if online.length() == 0 {
+    self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([("changed", base_codec::json_int(0)), ("failed", base_codec::json_int(offline_failed))]), None))
+    return None
+  }
+  let path = if name == "tag.rename" { "/tags/rename" } else { "/tags/delete" }
+  let body_fields : Array[(String, base_codec::Json)] = [
+    ("workspace", base_codec::json_str(ws)),
+    ("from", base_codec::json_str(from)),
+  ]
+  match to {
+    Some(t) => body_fields.push(("to", base_codec::json_str(t)))
+    None => ()
+  }
+  let body = base_codec::json_obj(body_fields)
+  let run = TagFanout::{
+    id,
+    ws,
+    epoch: self.account_epoch,
+    gen: self.auth.workspace_auth_gen(ws),
+    from,
+    to,
+    remaining: online.length(),
+    changed: 0,
+    failed: offline_failed,
+    aborted: false,
+  }
+  for st in online {
+    self.projects_ask_k(st, "POST", path, body, fn(r : Result[base_codec::Json, (protocol::CoreError, Int, base_codec::Json)]) -> Unit {
+      match r {
+        Ok(res) => {
+          if self.tag_fanout_fenced(run, None) {
+            return
+          }
+          let c = tg_json_int(base_codec::json_get(res, "changed"))
+          let f = tg_json_int(base_codec::json_get(res, "failed"))
+          self.tag_fanout_one(run, c, f)
+        }
+        Err((e, status, said)) => {
+          if self.tag_fanout_fenced(run, Some(e.code)) {
+            return
+          }
+          if projects_before_route(status, said) {
+            self.tag_legacy_station(run, st)
+          } else {
+            self.tag_fanout_one(run, 0, 1)
+          }
+        }
+      }
+    })
+  }
+  None
+}
+
+/// Checks account_epoch / workspace auth_gen / auth_stale fence for a fanout callback.
+/// On account_epoch mismatch: silently drops without replying.
+/// On workspace auth_gen mismatch or auth_stale error: replies once with `gate_err()` and aborts further callbacks.
+fn ClientCore::tag_fanout_fenced(self : ClientCore, run : TagFanout, err_code : Option[String]) -> Bool {
+  if run.aborted {
+    return true
+  }
+  if self.account_epoch != run.epoch {
+    run.aborted = true
+    return true
+  }
+  if self.auth.workspace_auth_gen(run.ws) != run.gen || err_code == Some("auth_stale") {
+    run.aborted = true
+    self.reply_later(protocol::CoreEvent::Err(run.id, self.gate_err()))
+    return true
+  }
+  false
+}
+
+fn tg_json_int(v : Option[base_codec::Json]) -> Int {
+  match v {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => 0
+  }
+}
+
+/// Records one station's completion in the parallel fanout and answers the call once all stations settle.
+fn ClientCore::tag_fanout_one(self : ClientCore, run : TagFanout, changed : Int, failed : Int) -> Unit {
+  if self.tag_fanout_fenced(run, None) {
+    return
+  }
+  run.changed += changed
+  run.failed += failed
+  run.remaining -= 1
+  if run.remaining <= 0 {
+    self.reply_later(protocol::CoreEvent::Ok(run.id, base_codec::json_obj([("changed", base_codec::json_int(run.changed)), ("failed", base_codec::json_int(run.failed))]), None))
+  }
+}
+
+/// Legacy per-chat fallback for a single station that returned 404 for `POST /tags/{rename,delete}`.
+fn ClientCore::tag_legacy_station(self : ClientCore, fanout : TagFanout, st : String) -> Unit {
+  let rows : Array[(Int64, Array[String])] = []
+  if self.chats_listed(st) {
+    let q = store::ChatWindowQuery::{ stations: [st], mine: false, hidden: 2, watching: false, apart_threads: [], apart_sessions: [], limit: TAG_CHATS_MOST }
+    let f = store::ChatListFilter::{ unread: false, project_mode: 0, project: "", tag: Some(fanout.from) }
+    let asked = classify_tags_asked(self.db, st)
     match store::query_chat_window_filtered(self.db, q, f) {
       sql::SqlResult::Ok(found) => {
         for w in found {
-          if asked.get(w.station).is_none() {
-            asked.set(w.station, classify_tags_asked(self.db, w.station))
-          }
           match store::get_chat_by_key(self.db, w.station, w.archived, w.id) {
             sql::SqlResult::Ok(Some(r)) => {
               let rec = match base_codec::json_parse(r.json) {
@@ -90,12 +197,12 @@ fn ClientCore::call_tag(self : ClientCore, id : Int64, name : String, params : b
               }
               match projects_u64(rec, "thread") {
                 Some(thread) => {
-                  let tags = match asked.get(w.station).unwrap_or(Map::new()).get(thread) {
+                  let tags = match asked.get(thread) {
                     Some(over) => over
                     None => tags_of(base_codec::json_get(rec, "tags"))
                   }
-                  if tags.contains(from) {
-                    rows.push((w.station, thread, tags))
+                  if tags.contains(fanout.from) {
+                    rows.push((thread, tags))
                   }
                 }
                 None => ()
@@ -107,32 +214,23 @@ fn ClientCore::call_tag(self : ClientCore, id : Int64, name : String, params : b
       }
       sql::SqlResult::Err(_) => ()
     }
-    // (and a chat whose tags a classification asked from here put `from` on, its station's row not saying so yet: a
-    // tag renamed just before, its chats renamed again)
-    for st in stations {
-      if asked.get(st).is_none() {
-        asked.set(st, classify_tags_asked(self.db, st))
+    for thread in asked.keys() {
+      if rows.length() >= TAG_CHATS_MOST {
+        break
       }
-      let of_st = asked.get(st).unwrap_or(Map::new())
-      for thread in of_st.keys() {
-        if rows.length() >= TAG_CHATS_MOST {
-          break
-        }
-        let tags = of_st.get(thread).unwrap_or([])
-        if tags.contains(from) && !tg_listed(rows, st, thread) {
-          rows.push((st, thread, tags))
-        }
+      let tags = asked.get(thread).unwrap_or([])
+      if tags.contains(fanout.from) && !tg_listed(rows, thread) {
+        rows.push((thread, tags))
       }
     }
   }
-  self.retag_step(RetagRun::{ id, from, to, rows, at: 0, changed: 0, failed: 0 })
-  None
+  self.retag_step(RetagRun::{ fanout, station: st, rows, at: 0, changed: 0, failed: 0 })
 }
 
-/// Whether `rows` has station `st`'s chat `thread` already.
-fn tg_listed(rows : Array[(String, Int64, Array[String])], st : String, thread : Int64) -> Bool {
+/// Whether `rows` has `thread` already.
+fn tg_listed(rows : Array[(Int64, Array[String])], thread : Int64) -> Bool {
   for r in rows {
-    if r.0 == st && r.1 == thread {
+    if r.0 == thread {
       return true
     }
   }
@@ -185,29 +283,40 @@ fn classify_tags_asked(db : sql::Sql, st : String) -> Map[Int64, Array[String]] 
   out
 }
 
-/// The next chat of `run` classified, or the call answered once none is left; one of a station not reached or not to
-/// be written to now counted as not done without asking it, the next looked at in the same turn (a loop, never a call
-/// a chat).
+/// The next chat of `run` classified, or the station's fanout slot completed once none is left.
 fn ClientCore::retag_step(self : ClientCore, run : RetagRun) -> Unit {
+  if self.tag_fanout_fenced(run.fanout, None) {
+    return
+  }
   while run.at < run.rows.length() {
-    let (st, thread, was) = run.rows[run.at]
+    let (thread, was) = run.rows[run.at]
     run.at += 1
-    if self.write_refused(st).is_some() || !self.projects_reached(st) {
+    if self.write_refused(run.station).is_some() || !self.projects_reached(run.station) {
       run.failed += 1
       continue
     }
     let said : Array[base_codec::Json] = []
-    for t in retagged(was, run.from, run.to) {
+    for t in retagged(was, run.fanout.from, run.fanout.to) {
       said.push(base_codec::json_str(t))
     }
-    self.classify_one_k(st, thread, [("tags", base_codec::json_arr(said))], fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    self.classify_one_k(run.station, thread, [("tags", base_codec::json_arr(said))], fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
       match r {
-        Ok(_) => run.changed += 1
-        Err(_) => run.failed += 1
+        Ok(_) => {
+          if self.tag_fanout_fenced(run.fanout, None) {
+            return
+          }
+          run.changed += 1
+        }
+        Err(e) => {
+          if self.tag_fanout_fenced(run.fanout, Some(e.code)) {
+            return
+          }
+          run.failed += 1
+        }
       }
       self.retag_step(run)
     })
     return
   }
-  self.reply_later(protocol::CoreEvent::Ok(run.id, base_codec::json_obj([("changed", base_codec::json_int(run.changed)), ("failed", base_codec::json_int(run.failed))]), None))
+  self.tag_fanout_one(run.fanout, run.changed, run.failed)
 }

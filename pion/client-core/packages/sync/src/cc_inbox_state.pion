@@ -1,0 +1,697 @@
+// Per-person inbox triage state (dismissed alerts/failures and snoozed items) carried across stations,
+// 1:1 with `client/core-ts/src/views/inbox-state.ts` and `client/core-ts/src/inbox-state.ts`.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+let INBOX_ENTRIES_MOST : Int = 256
+let INBOX_KEY_MOST : Int = 256
+
+pub struct InboxDismissed {
+  pub at : Int64
+  pub deleted : Bool
+}
+
+pub struct InboxSnoozed {
+  pub until : Int64
+  pub at : Int64
+  pub wake_seq : Option[Int64]
+}
+
+pub struct InboxState {
+  pub dismissed : Map[String, InboxDismissed]
+  pub snoozed : Map[String, InboxSnoozed]
+}
+
+fn inbox_empty() -> InboxState {
+  InboxState::{ dismissed: Map::new(), snoozed: Map::new() }
+}
+
+fn inbox_count(v : Option[base_codec::Json], least : Int64) -> Option[Int64] {
+  match v {
+    Some(base_codec::Json::Num(n, _)) =>
+    if n == n.floor() && n >= least.to_double() && n <= 9007199254740991.0 { Some(n.to_int64()) } else { None }
+    _ => None
+  }
+}
+
+fn inbox_dismissed_json(e : InboxDismissed) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [("at", base_codec::json_int64(e.at))]
+  if e.deleted {
+    fields.push(("deleted", base_codec::json_bool(true)))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn inbox_snoozed_json(e : InboxSnoozed) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("until", base_codec::json_int64(e.until)),
+    ("at", base_codec::json_int64(e.at)),
+  ]
+  match e.wake_seq {
+    Some(w) => fields.push(("wakeSeq", base_codec::json_int64(w)))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+fn inbox_state_json(s : InboxState) -> base_codec::Json {
+  let d_keys = s.dismissed.keys()
+  d_keys.sort()
+  let df : Array[(String, base_codec::Json)] = []
+  for k in d_keys {
+    match s.dismissed.get(k) {
+      Some(e) => df.push((k, inbox_dismissed_json(e)))
+      None => ()
+    }
+  }
+  let s_keys = s.snoozed.keys()
+  s_keys.sort()
+  let sf : Array[(String, base_codec::Json)] = []
+  for k in s_keys {
+    match s.snoozed.get(k) {
+      Some(e) => sf.push((k, inbox_snoozed_json(e)))
+      None => ()
+    }
+  }
+  base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("dismissed", base_codec::json_obj(df)),
+    ("snoozed", base_codec::json_obj(sf)),
+  ])
+}
+
+fn inbox_canonical(s : InboxState) -> String {
+  views::preset_records_canonical(inbox_state_json(s))
+}
+
+struct InboxTrimTag {
+  kind : String
+  key : String
+  at : Int64
+  tier : Int
+}
+
+fn inbox_trim_less(a : InboxTrimTag, b : InboxTrimTag) -> Bool {
+  if a.tier != b.tier { return a.tier < b.tier }
+  if a.at != b.at { return a.at < b.at }
+  if a.kind != b.kind { return a.kind < b.kind }
+  a.key < b.key
+}
+
+fn inbox_sort_tags(items : Array[InboxTrimTag]) -> Unit {
+  let n = items.length()
+  let mut i = 1
+  while i < n {
+    let cur = items[i]
+    let mut j = i
+    while j > 0 && inbox_trim_less(cur, items[j - 1]) {
+      items[j] = items[j - 1]
+      j -= 1
+    }
+    items[j] = cur
+    i += 1
+  }
+}
+
+fn inbox_trim(s : InboxState, now_ms : Int64) -> InboxState {
+  let dismissed : Map[String, InboxDismissed] = Map::new()
+  for k in s.dismissed.keys() {
+    match s.dismissed.get(k) {
+      Some(e) => dismissed.set(k, e)
+      None => ()
+    }
+  }
+  let snoozed : Map[String, InboxSnoozed] = Map::new()
+  for k in s.snoozed.keys() {
+    match s.snoozed.get(k) {
+      Some(e) => {
+        if now_ms > 0L && e.until > 0L && e.until <= now_ms {
+          continue
+        }
+        snoozed.set(k, e)
+      }
+      None => ()
+    }
+  }
+  let items : Array[InboxTrimTag] = []
+  let sk = snoozed.keys()
+  sk.sort()
+  for k in sk {
+    match snoozed.get(k) {
+      Some(e) => {
+        let tier = if e.until == 0L || (now_ms > 0L && e.until <= now_ms) { 0 } else { 2 }
+        items.push(InboxTrimTag::{ kind: "s", key: k, at: e.at, tier })
+      }
+      None => ()
+    }
+  }
+  let dk = dismissed.keys()
+  dk.sort()
+  for k in dk {
+    match dismissed.get(k) {
+      Some(e) => {
+        let tier = if e.deleted { 1 } else { 2 }
+        items.push(InboxTrimTag::{ kind: "d", key: k, at: e.at, tier })
+      }
+      None => ()
+    }
+  }
+  if items.length() > INBOX_ENTRIES_MOST {
+    inbox_sort_tags(items)
+    let drop_n = items.length() - INBOX_ENTRIES_MOST
+    for i in 0..<drop_n {
+      let it = items[i]
+      if it.kind == "d" {
+        dismissed.remove(it.key)
+      } else {
+        snoozed.remove(it.key)
+      }
+    }
+  }
+  InboxState::{ dismissed, snoozed }
+}
+
+fn inbox_state_of(raw : base_codec::Json) -> Result[InboxState, String] {
+  match raw {
+    base_codec::Json::Obj(_) => ()
+    _ => return Err("inboxState: {v: 1, dismissed, snoozed}")
+  }
+  match inbox_count(base_codec::json_get(raw, "v"), 1L) {
+    Some(v) if v == 1L => ()
+    _ => return Err("inboxState: v must be 1")
+  }
+  let d_fields = match base_codec::json_get(raw, "dismissed") {
+    Some(base_codec::Json::Obj(f)) => f
+    _ => return Err("inboxState: dismissed must be an object")
+  }
+  let s_fields = match base_codec::json_get(raw, "snoozed") {
+    Some(base_codec::Json::Obj(f)) => f
+    _ => return Err("inboxState: snoozed must be an object")
+  }
+  let dismissed : Map[String, InboxDismissed] = Map::new()
+  for kv in d_fields {
+    let k = kv.0
+    if k.length() == 0 || k.length() > INBOX_KEY_MOST {
+      return Err("inboxState: invalid dismissed key")
+    }
+    match kv.1 {
+      base_codec::Json::Obj(_) => ()
+      _ => return Err("inboxState: invalid dismissed entry")
+    }
+    let at = match inbox_count(base_codec::json_get(kv.1, "at"), 0L) {
+      Some(n) => n
+      None => return Err("inboxState: dismissed.at must be a whole number")
+    }
+    let deleted = match base_codec::json_get(kv.1, "deleted") {
+      None => false
+      Some(base_codec::Json::Bool(b)) => b
+      Some(_) => return Err("inboxState: dismissed.deleted must be a boolean")
+    }
+    dismissed.set(k, InboxDismissed::{ at, deleted })
+  }
+  let snoozed : Map[String, InboxSnoozed] = Map::new()
+  for kv in s_fields {
+    let k = kv.0
+    if k.length() == 0 || k.length() > INBOX_KEY_MOST {
+      return Err("inboxState: invalid snoozed key")
+    }
+    match kv.1 {
+      base_codec::Json::Obj(_) => ()
+      _ => return Err("inboxState: invalid snoozed entry")
+    }
+    let until = match inbox_count(base_codec::json_get(kv.1, "until"), 0L) {
+      Some(n) => n
+      None => return Err("inboxState: snoozed.until and at must be whole numbers")
+    }
+    let at = match inbox_count(base_codec::json_get(kv.1, "at"), 0L) {
+      Some(n) => n
+      None => return Err("inboxState: snoozed.until and at must be whole numbers")
+    }
+    let wake_seq = match base_codec::json_get(kv.1, "wakeSeq") {
+      None => None
+      Some(_) => match inbox_count(base_codec::json_get(kv.1, "wakeSeq"), 0L) {
+        Some(n) => Some(n)
+        None => return Err("inboxState: snoozed.wakeSeq must be a whole number")
+      }
+    }
+    snoozed.set(k, InboxSnoozed::{ until, at, wake_seq })
+  }
+  Ok(inbox_trim(InboxState::{ dismissed, snoozed }, 0L))
+}
+
+fn inbox_state_said(raw : Option[base_codec::Json]) -> Option[InboxState] {
+  match raw {
+    None | Some(base_codec::Json::Null) => None
+    Some(r) => match inbox_state_of(r) {
+      Ok(s) => Some(s)
+      Err(_) => None
+    }
+  }
+}
+
+fn inbox_newer_dismissed(a : InboxDismissed, b : InboxDismissed) -> InboxDismissed {
+  if a.at != b.at {
+    return if a.at > b.at { a } else { b }
+  }
+  if views::preset_records_canonical(inbox_dismissed_json(a)) >= views::preset_records_canonical(inbox_dismissed_json(b)) { a } else { b }
+}
+
+fn inbox_newer_snoozed(a : InboxSnoozed, b : InboxSnoozed) -> InboxSnoozed {
+  if a.at != b.at {
+    return if a.at > b.at { a } else { b }
+  }
+  if views::preset_records_canonical(inbox_snoozed_json(a)) >= views::preset_records_canonical(inbox_snoozed_json(b)) { a } else { b }
+}
+
+fn inbox_merge(a : InboxState, b : InboxState, now_ms : Int64) -> InboxState {
+  let dismissed : Map[String, InboxDismissed] = Map::new()
+  for k in a.dismissed.keys() {
+    match a.dismissed.get(k) {
+      Some(e) => dismissed.set(k, e)
+      None => ()
+    }
+  }
+  for k in b.dismissed.keys() {
+    match b.dismissed.get(k) {
+      Some(eb) => match dismissed.get(k) {
+        Some(ea) => dismissed.set(k, inbox_newer_dismissed(ea, eb))
+        None => dismissed.set(k, eb)
+      }
+      None => ()
+    }
+  }
+  let snoozed : Map[String, InboxSnoozed] = Map::new()
+  for k in a.snoozed.keys() {
+    match a.snoozed.get(k) {
+      Some(e) => snoozed.set(k, e)
+      None => ()
+    }
+  }
+  for k in b.snoozed.keys() {
+    match b.snoozed.get(k) {
+      Some(eb) => match snoozed.get(k) {
+        Some(ea) => snoozed.set(k, inbox_newer_snoozed(ea, eb))
+        None => snoozed.set(k, eb)
+      }
+      None => ()
+    }
+  }
+  inbox_trim(InboxState::{ dismissed, snoozed }, now_ms)
+}
+
+fn ClientCore::inbox_held_read(self : ClientCore, ws : String, sub : String) -> Result[(Option[InboxState], Array[String], Array[String]), String] {
+  match store::get_workspace_pref(self.db, ws, "inboxState") {
+    sql::SqlResult::Ok(raw) => inbox_held_of(raw, sub)
+    sql::SqlResult::Err(e) => Err(e.to_string())
+  }
+}
+
+/// What a kept `inboxState` record `raw` holds for `sub` (none where it is another person's or none is kept).
+fn inbox_held_of(raw_text : Option[String], sub : String) -> Result[(Option[InboxState], Array[String], Array[String]), String] {
+  let raw = match raw_text {
+    Some(s) => match base_codec::json_parse(s) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(_) => return Err("inboxState: not JSON")
+    }
+    None => base_codec::json_null()
+  }
+  match base_codec::json_get(raw, "sub") {
+    Some(base_codec::Json::Str(s)) => if s != sub { return Ok((None, [], [])) }
+    _ => return Ok((None, [], []))
+  }
+  Ok((
+    inbox_state_said(base_codec::json_get(raw, "state")),
+    present::ch_strings(present::cj_arr(raw, "owed")),
+    present::ch_strings(present::cj_arr(raw, "met")),
+  ))
+}
+
+fn ClientCore::inbox_held(self : ClientCore, ws : String, sub : String) -> (Option[InboxState], Array[String], Array[String]) {
+  match self.inbox_held_read(ws, sub) {
+    Ok(h) => h
+    Err(_) => (None, [], [])
+  }
+}
+
+/// Current merged inbox state for workspace `ws` (folds legacy `prefs.failsGone[ws]` read-only), held in memory as
+/// `cc_inbox_memo.pion` says: the same object while what it is made of is, and shared, so never written to.
+pub fn ClientCore::inbox_state_shown(self : ClientCore, ws : String) -> InboxState {
+  self.inbox_shown_held(ws)
+}
+
+/// `inbox_state_shown` made of what is kept (`held`: the record of `inboxState` for the person, none where it could
+/// not be read) and `failsGone[ws]` of the prefs (`gone`).
+fn inbox_state_made(held : Option[InboxState], gone : Option[base_codec::Json]) -> InboxState {
+  let base = match held {
+    Some(st) => st
+    None => inbox_empty()
+  }
+  // Fold legacy `prefs.failsGone[ws]` without writing.
+  match gone {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match x {
+          base_codec::Json::Str(k) if k.length() > 0 => {
+            if !base.dismissed.contains(k) && !base.dismissed.contains("fail:" + k) {
+              base.dismissed.set(k, InboxDismissed::{ at: 0L, deleted: false })
+              base.dismissed.set("fail:" + k, InboxDismissed::{ at: 0L, deleted: false })
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  base
+}
+
+fn ClientCore::inbox_write(self : ClientCore, ws : String, sub : String, held : (Option[InboxState], Array[String], Array[String]), notify : Bool) -> Result[Unit, String] {
+  let (st, owed, met) = held
+  let rec = base_codec::json_obj([
+    ("sub", base_codec::json_str(sub)),
+    ("state", match st { Some(x) => inbox_state_json(x); None => base_codec::json_null() }),
+    ("owed", present::ch_str_arr(owed)),
+    ("met", present::ch_str_arr(met)),
+  ])
+  match store::put_workspace_pref(self.db, ws, "inboxState", base_codec::json_stringify(rec)) {
+    sql::SqlResult::Ok(_) => {
+      if notify {
+        self.device_touch("workspaceMarks")
+        self.push_topic_changes("workspaceMarks")
+        self.inbox_arm_wake()
+      }
+      Ok(())
+    }
+    sql::SqlResult::Err(e) => Err(e.to_string())
+  }
+}
+
+fn ClientCore::inbox_mark(self : ClientCore, ws : String, sub : String, owed_list : Bool, id : String, on : Bool) -> Unit {
+  let (st, owed, met) = match self.inbox_held_read(ws, sub) {
+    Ok(h) => h
+    Err(_) => return
+  }
+  let list = if owed_list { owed } else { met }
+  if list.contains(id) == on {
+    return
+  }
+  let next : Array[String] = []
+  for x in list {
+    if x != id {
+      next.push(x)
+    }
+  }
+  if on {
+    next.push(id)
+  }
+  let _ = self.inbox_write(ws, sub, if owed_list { (st, next, met) } else { (st, owed, next) }, false)
+}
+
+fn ClientCore::inbox_take(self : ClientCore, ws : String, sub : String, given : InboxState, besides : Option[String]) -> Result[Unit, String] {
+  let (was, owed, met) = self.inbox_held_read(ws, sub)?
+  let now_ms = self.choose_now()
+  let merged = match was {
+    Some(w) => inbox_merge(w, given, now_ms)
+    None => inbox_merge(given, given, now_ms)
+  }
+  match was {
+    Some(w) => if inbox_canonical(merged) == inbox_canonical(w) { return Ok(()) }
+    None => ()
+  }
+  self.inbox_write(ws, sub, (Some(merged), owed, met), true)?
+  for s in self.stars_stations(ws) {
+    let (address, id) = s
+    if besides == Some(address) {
+      continue
+    }
+    if !self.stars_reached(address) {
+      self.inbox_mark(ws, sub, true, id, true)
+    } else {
+      self.inbox_carry(address)
+    }
+  }
+  Ok(())
+}
+
+/// Single deadline timer pointing at `min(snoozed.until > now)` across owned workspaces (zero polling).
+fn ClientCore::inbox_arm_wake(self : ClientCore) -> Unit {
+  let now = self.choose_now()
+  let mut earliest : Option[Int64] = None
+  for ws in self.progress_workspaces() {
+    match self.progress_who(ws) {
+      Some(sub) => match self.inbox_held(ws, sub).0 {
+        Some(st) => {
+          for k in st.snoozed.keys() {
+            match st.snoozed.get(k) {
+              Some(e) if e.until > now => {
+                earliest = match earliest {
+                  Some(cur) => if e.until < cur { Some(e.until) } else { Some(cur) }
+                  None => Some(e.until)
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  if earliest == self.inbox_wake_at {
+    return
+  }
+  self.inbox_wake_gen += 1L
+  self.inbox_wake_at = earliest
+  let gen = self.inbox_wake_gen
+  match earliest {
+    None => ()
+    Some(at) => {
+      let diff = at - now
+      let delay = if diff <= 1L { 1 } else if diff > 2147483647L { 2147483647 } else { diff.to_int() }
+      let _ = self.rt.fork_quiet_named("inbox wake", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        // timer: deadline to wake earliest snoozed inbox item
+        effect::sleep_k(delay, fn(ex : effect::Exit[Unit]) -> Unit {
+          if self.inbox_wake_gen == gen {
+            self.inbox_wake_at = None
+            self.device_touch("workspaceMarks")
+            self.push_topic_changes("workspaceMarks")
+            self.inbox_arm_wake()
+          }
+          k(ex)
+        })
+      })
+    }
+  }
+}
+
+/// Re-check snoozed deadlines on foreground (`client.shown(true)`).
+pub fn ClientCore::inbox_check_moments(self : ClientCore) -> Unit {
+  let now = self.choose_now()
+  let mut expired = false
+  for ws in self.progress_workspaces() {
+    match self.progress_who(ws) {
+      Some(sub) => match self.inbox_held(ws, sub).0 {
+        Some(st) => {
+          for k in st.snoozed.keys() {
+            match st.snoozed.get(k) {
+              Some(e) if e.until > 0L && e.until <= now => expired = true
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+      None => ()
+    }
+  }
+  if expired {
+    self.device_touch("workspaceMarks")
+    self.push_topic_changes("workspaceMarks")
+  }
+  self.inbox_arm_wake()
+}
+
+fn ClientCore::inbox_owed_to(self : ClientCore, address : String) -> Bool {
+  let ws = choose_scope_of(address)
+  match self.progress_who(ws) {
+    Some(sub) => {
+      let (_, owed, met) = self.inbox_held(ws, sub)
+      let id = present::choose_station_id(address)
+      owed.contains(id) || !met.contains(id)
+    }
+    None => false
+  }
+}
+
+fn ClientCore::inbox_carry(self : ClientCore, address : String) -> Unit {
+  if !self.stars_reached(address) {
+    return
+  }
+  let ws = choose_scope_of(address)
+  let sub = match self.progress_who(ws) {
+    Some(s) => s
+    None => return
+  }
+  let id = present::choose_station_id(address)
+  let _ = self.station_get_k(address, "/inbox-state", "inboxState", fn(got : StationGot) -> Unit {
+    match got {
+      StationGot::NotAnswered(_) => self.inbox_mark(ws, sub, true, id, true)
+      StationGot::Answered(status, said) =>
+      if status < 200 || status >= 300 {
+        let none = stars_from_before(status, said) || status == 403
+        if none {
+          self.inbox_mark(ws, sub, false, id, true)
+        }
+        self.inbox_mark(ws, sub, true, id, !none)
+      } else {
+        self.inbox_mark(ws, sub, false, id, true)
+        let there = inbox_state_said(base_codec::json_get(said, "state"))
+        match there {
+          Some(t) => {
+            let _ = self.inbox_take(ws, sub, t, Some(address))
+          }
+          None => ()
+        }
+        let kept = match self.inbox_held_read(ws, sub) {
+          Ok(h) => h.0
+          Err(_) => return
+        }
+        let now_ms = self.choose_now()
+        let bring = match (kept, there) {
+          (Some(now), None) => Some(now)
+          (Some(now), Some(t)) => if inbox_canonical(inbox_merge(t, now, now_ms)) != inbox_canonical(t) { Some(now) } else { None }
+          _ => None
+        }
+        match bring {
+          None => self.inbox_mark(ws, sub, true, id, false)
+          Some(now) => {
+            let sent = self.station_send_k(address, "PUT", "/inbox-state", base_codec::json_obj([("state", inbox_state_json(now))]), "inboxState-put", fn(put : StationGot) -> Unit {
+              match put {
+                StationGot::Answered(s2, back) =>
+                if s2 >= 200 && s2 < 300 {
+                  match inbox_state_said(base_codec::json_get(back, "state")) {
+                    Some(kept_back) => {
+                      let _ = self.inbox_take(ws, sub, kept_back, Some(address))
+                    }
+                    None => ()
+                  }
+                  self.inbox_mark(ws, sub, true, id, false)
+                } else {
+                  self.inbox_mark(ws, sub, true, id, s2 != 403 && !stars_from_before(s2, back))
+                }
+                StationGot::NotAnswered(_) => self.inbox_mark(ws, sub, true, id, true)
+              }
+            })
+            if !sent {
+              self.inbox_mark(ws, sub, true, id, true)
+            }
+          }
+        }
+      }
+    }
+  })
+}
+
+fn ClientCore::call_inbox_dismiss(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let p = match read_params(self.lang, params, [param("workspace", ParamKind::Str, ParamMode::Req), param("key", ParamKind::Str, ParamMode::Req)]) {
+    Ok(p) => p
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let ws = param_str(p, "workspace")
+  let key = param_str(p, "key").trim()
+  if key.length() == 0 || key.length() > INBOX_KEY_MOST {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.params.invalid", args=[("error", "invalid key")]) }))
+  }
+  let sub = match self.progress_who(ws) {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.presets.signedOut") }))
+  }
+  let undo = match base_codec::json_get(params, "undo") {
+    Some(base_codec::Json::Bool(true)) => true
+    _ => false
+  }
+  let now_at = self.choose_now()
+  let cur = match self.inbox_held_read(ws, sub) {
+    Ok(h) => h.0.unwrap_or(inbox_empty())
+    Err(why) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: why }))
+  }
+  let at = match cur.dismissed.get(key) {
+    Some(prev) if prev.at >= now_at => prev.at + 1L
+    _ => now_at
+  }
+  cur.dismissed.set(key, InboxDismissed::{ at, deleted: undo })
+  match self.inbox_take(ws, sub, cur, None) {
+    Ok(_) => ()
+    Err(why) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: why }))
+  }
+  // Mirror failure dismissal into legacy `prefs.failsGone[ws]` for 7-day compatibility.
+  if !undo && (key.starts_with("fail:") || (!key.contains(":") && key.contains("/") && key.contains("@"))) {
+    let legacy = if key.starts_with("fail:") { key.slice(5, key.length()) } else { key }
+    match self.current_prefs_doc() {
+      sql::SqlResult::Ok(cur_p) => {
+        let fg_patch = base_codec::json_obj([("failsGone", base_codec::json_obj([(ws, base_codec::json_arr([base_codec::json_str(legacy)]))]))])
+        match store::apply_prefs_patch(cur_p, fg_patch, false, self.rt.now()) {
+          Ok(next_p) => { let _ = self.commit_prefs_doc(next_p) }
+          Err(_) => ()
+        }
+      }
+      sql::SqlResult::Err(_) => ()
+    }
+  }
+  Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("ok", base_codec::json_bool(true))]), None))
+}
+
+fn ClientCore::call_inbox_snooze(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let p = match read_params(self.lang, params, [param("workspace", ParamKind::Str, ParamMode::Req), param("key", ParamKind::Str, ParamMode::Req)]) {
+    Ok(p) => p
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let ws = param_str(p, "workspace")
+  let key = param_str(p, "key").trim()
+  if key.length() == 0 || key.length() > INBOX_KEY_MOST {
+    return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.params.invalid", args=[("error", "invalid key")]) }))
+  }
+  let sub = match self.progress_who(ws) {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.presets.signedOut") }))
+  }
+  let until : Int64 = match base_codec::json_get(params, "until") {
+    None | Some(base_codec::Json::Null) => 0L
+    Some(_) => match inbox_count(base_codec::json_get(params, "until"), 0L) {
+      Some(n) => n
+      None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.params.invalid", args=[("error", "invalid until")]) }))
+    }
+  }
+  let wake_seq : Option[Int64] = match base_codec::json_get(params, "wakeSeq") {
+    None | Some(base_codec::Json::Null) => None
+    Some(_) => match inbox_count(base_codec::json_get(params, "wakeSeq"), 0L) {
+      Some(n) => Some(n)
+      None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: i18n::tr(self.lang, "core-misc.params.invalid", args=[("error", "invalid wakeSeq")]) }))
+    }
+  }
+  let now_at = self.choose_now()
+  let cur = match self.inbox_held_read(ws, sub) {
+    Ok(h) => h.0.unwrap_or(inbox_empty())
+    Err(why) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: why }))
+  }
+  let at = match cur.snoozed.get(key) {
+    Some(prev) if prev.at >= now_at => prev.at + 1L
+    _ => now_at
+  }
+  let entry = if until > 0L { InboxSnoozed::{ until, at, wake_seq } } else { InboxSnoozed::{ until: 0L, at, wake_seq: None } }
+  cur.snoozed.set(key, entry)
+  match self.inbox_take(ws, sub, cur, None) {
+    Ok(_) => ()
+    Err(why) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: why }))
+  }
+  Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("ok", base_codec::json_bool(true))]), None))
+}

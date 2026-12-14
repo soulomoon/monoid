@@ -6,7 +6,7 @@ import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { join, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, test } from "node:test";
 import { Effect, Exit, Scope, type Clock } from "effect";
@@ -24,6 +24,11 @@ import { PeerPlace, serve } from "../src/replica/peers.ts";
 import { FolderPlace, level } from "../src/replica/places.ts";
 import { moved, takeBackSoon } from "../src/replica/restore.ts";
 import { ProgramRunner, exportThread } from "../src/replica/runner.ts";
+import { sessionUploadsDir } from "../src/sessions/uploads-dir.ts";
+import { Catalog } from "../src/replica/catalog.ts";
+import { catalogAccess } from "../src/replica/catalog-access.ts";
+import { liveOrigins } from "../src/replica/live-restore.ts";
+import { liveHeld, liveObject } from "./live-s3-fixture.ts";
 import { S3Place, extractAllXmlTags } from "../src/replica/s3.ts";
 import { Store } from "../src/store/store.ts";
 import { HOME, OTHER, dataDir } from "./replica-fakes.ts";
@@ -58,6 +63,7 @@ function escapeXml(s: string): string {
 }
 
 class MockS3Server {
+  rejectChunkDeletes = false;
   readonly objects = new Map<string, Buffer>();
   readonly puts: string[] = [];
   readonly deletes: string[] = [];
@@ -123,21 +129,8 @@ class MockS3Server {
       res.writeHead(200, { "content-type": "application/xml" }).end(xml);
       return;
     }
-    if (req.method === "PUT") {
-      this.objects.set(key, body);
-      this.puts.push(key);
-      const etag = `"${createHash("md5").update(body).digest("hex")}"`;
-      res.writeHead(200, { etag }).end();
-      return;
-    }
-    if (req.method === "GET") {
-      const obj = this.objects.get(key);
-      if (obj === undefined) {
-        res.writeHead(404).end("<Error><Code>NoSuchKey</Code></Error>");
-        return;
-      }
-      res.writeHead(200, { "content-type": "application/octet-stream" }).end(obj);
-      return;
+    if (req.method === "PUT" || req.method === "GET" || req.method === "HEAD") {
+      return liveObject(req, res, this.objects, key, body, this.puts);
     }
     if (req.method === "POST" && url.searchParams.has("delete")) {
       const expectedMd5 = createHash("md5").update(body).digest("base64");
@@ -146,6 +139,10 @@ class MockS3Server {
         return;
       }
       const keys = extractAllXmlTags(body.toString("utf8"), "Key");
+      if (this.rejectChunkDeletes && keys.some(k => k.includes("/objects/cas/"))) {
+        res.writeHead(403).end("<Error><Code>AccessDenied</Code></Error>");
+        return;
+      }
       for (const k of keys) {
         this.objects.delete(k);
         this.deletes.push(k);
@@ -390,6 +387,165 @@ test("TS reference: transcript discovery whitelist, 4 KiB chunk dedup, and orpha
   assert.ok(!existsSync(join(replica, "chunks", codexChunk)), "deleted session transcript chunk GC'd after grace period");
 });
 
+for (const [external, externalRecipient] of [[false, false], [true, false], [false, true], [true, true]] as const) {
+  test(`Live restores the shared picture from the old head (external source=${external}, external recipient=${externalRecipient})`, { skip: skipMb }, async () => {
+    const server = new MockS3Server();
+    await server.start();
+    const target = server.target();
+    const origin = sid("a");
+    const clock = testClock();
+    const backup = (): NormalizedBackupConfig => ({ mode: "manual", stations: [], acceptOthers: true, s3: [target] });
+    const station = (data: string, id: string) => {
+      const db = join(data, "stillfail.db");
+      const store = Store.open(db, join(data, "archive"));
+      closing.push(async () => store.close());
+      const fibers = new Fibers("restore-shared", clock);
+      closing.push(async () => fibers.close());
+      const copies = new Copies({
+        store, data, fibers, here: () => id,
+        places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "Home" }] }),
+        roster: () => [{ id, name: "Home" }],
+        ask: async () => { throw new Error("no peer"); },
+        runner: new ProgramRunner({ db, replica: join(data, "replica"), dataDir: data, origin: id }),
+        changed: () => {}, restart: async () => null, backup,
+      });
+      closing.push(async () => copies.close());
+      return { store, copies, db };
+    };
+    const data = dataDir("shared-source");
+    const { store, copies } = station(data, origin);
+    const a = "chat:a", b = "chat:b";
+    const workspace = external ? dataDir("external-source") : join(data, "sessions", "chat", a, "workspace");
+    const thread = store.openThread("chat", "C", "shared", "Shared", null).id;
+    const recipient = externalRecipient ? dataDir("external-recipient") : join(data, "sessions", "chat", b, "workspace");
+    // This member sorts before B but no longer hears the thread.
+    const left = "chat:aa";
+    for (const key of [a, left, b]) {
+      const room = key === a ? workspace : key === b ? recipient : join(data, "sessions", "chat", left, "workspace");
+      mkdirSync(room, { recursive: true });
+      store.insertSession({ key, connect: "chat", runtime: "claude", profile: "cc", workspace: room, token: key, createdAt: 1, lastActiveAt: 1, ws: null });
+      store.joinThread(thread, key, "chat");
+    }
+    assert.equal(store.leaveThread(thread, left), true);
+    store.db.prepare("UPDATE threads SET home=? WHERE id=?").run(a, thread);
+    store.db.prepare("UPDATE sessions SET conv=?").run(a);
+    const privateThread = store.openThread("chat", "C", "private", "Private", null).id;
+    store.joinThread(privateThread, a, "chat");
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=", "base64");
+    const uploads = sessionUploadsDir(data, a, workspace);
+    mkdirSync(uploads, { recursive: true });
+    for (const [tid, name, bytes] of [[thread, "picture.png", png], [privateThread, "private.txt", Buffer.from("private")]] as const) {
+      const path = join(uploads, name);
+      writeFileSync(path, bytes);
+      store.insertMessage({ thread: tid, ts: name, authorKind: "agent", author: a, text: name, attachments: [{ name, size: bytes.length, path }] });
+    }
+    await copies.start();
+    await copies.settle();
+    const place = new S3Place(target);
+    const old = (await liveHeld(place, HOME, origin)).gens[0]!;
+    assert.equal(Object.keys(old.head.files).length, 2);
+    const cat = await Catalog.open(place.client, HOME, origin, catalogAccess(store, target, HOME, origin, origin, [], backup));
+    await cat.commit([{ sessionTag: cat.fence.sessionTag(a, 1), deletedAt: 2, archiveId: null }]);
+    assert.equal((await liveHeld(place, HOME, origin)).gens[0]!.key, old.key);
+
+    const dest = dataDir("shared-restore");
+    writeFileSync(join(dest, "config.json"), JSON.stringify({ backup: backup() }));
+    const next = station(dest, sid("c"));
+    await next.copies.start();
+    await next.copies.settle();
+    await next.copies.restore(HOME, origin, old.head.gen, { s3: target.id });
+    await takeBackSoon(dest, next.db, 1_700_000_200_000, binary!);
+    const db = next.store.db;
+    const row = db.prepare("SELECT e.author,e.attachments,t.home FROM entries e JOIN threads t ON e.thread=t.id WHERE e.text='picture.png'").get()!;
+    assert.deepEqual(db.prepare("SELECT key FROM sessions ORDER BY key").all().map(r => r.key), [left, b]);
+    assert.equal(db.prepare("SELECT 1 FROM entries WHERE text='private.txt'").get(), undefined);
+    assert.equal(row.author, a);
+    const [image] = JSON.parse(String(row.attachments));
+    assert.ok(image?.path);
+    assert.equal(row.home, b);
+    assert.equal(db.prepare("SELECT conv FROM sessions WHERE key=?").get(b)?.conv, b);
+    assert.ok(db.prepare("SELECT left_at FROM thread_sessions WHERE session=?").get(left)?.left_at);
+    assert.equal(dirname(image.path), sessionUploadsDir(dest, b, moved(recipient, data, dest)));
+    assert.equal(existsSync(join(dest, "sessions", "chat", left, "workspace", "uploads")), false);
+    assert.equal(existsSync(moved(uploads, data, dest)), false);
+    assert.deepEqual(readdirSync(dirname(image.path)), [image.path.split(sep).at(-1)]);
+    assert.equal(image.name, "picture.png");
+    assert.deepEqual(readFileSync(image.path), png);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`Live drops the last transcript ${restart ? "after a failed delete and restart" : "in the deletion pass"}`, { skip: skipMb }, async () => {
+    const data = dataDir("tr-delete");
+    const db = join(data, "stillfail.db");
+    const store = Store.open(db, join(data, "archive"));
+    closing.push(async () => store.close());
+    const key = "chat:last";
+    const room = join(data, "sessions", "chat", key, "workspace");
+    mkdirSync(room, { recursive: true });
+    store.insertSession({ key, connect: "chat", runtime: "claude", profile: "cc", workspace: room, token: "last", createdAt: 1, lastActiveAt: 1, ws: null });
+    store.setRuntimeSessionId(key, "last-runtime");
+    const thread = store.openThread("chat", "C", "last", "Last chat", "lin@example.com").id;
+    store.joinThread(thread, key, "chat");
+    store.insertMessage({ thread, ts: "1.0", authorKind: "person", author: "lin@example.com", text: "one" });
+    const dir = join(data, "transcripts", "claude", claudeProject(room)!);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "last-runtime.jsonl"), '{"body":"last transcript"}\n');
+
+    const server = new MockS3Server();
+    await server.start();
+    const target = server.target();
+    const origin = sid("a");
+    const clock = testClock();
+    const start = async () => {
+      const fibers = new Fibers("copies-last", clock);
+      closing.push(async () => fibers.close());
+      const copies = new Copies({
+        store, data, fibers, here: () => origin,
+        places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "Home" }] }),
+        roster: () => [{ id: origin, name: "Home" }],
+        ask: async () => { throw new Error("no peer"); },
+        runner: new ProgramRunner({ db, replica: join(data, "replica"), dataDir: data, origin }),
+        changed: () => {}, restart: async () => null,
+        backup: () => ({ mode: "manual", stations: [], acceptOthers: true, s3: [target] }),
+        retireOldGensNeeded: (ws, id) => store.retireOldGensNeeded(ws, id),
+        clearRetireOldGens: (ws, id, at) => store.clearRetireOldGens(ws, id, at),
+      });
+      const off = store.subscribe((change) => copies.told(change));
+      const close = async () => { off(); await copies.close(); };
+      closing.push(close);
+      await copies.start();
+      return { copies, close };
+    };
+    let worker = await start();
+    await worker.copies.settle();
+    const chunks = () => [...server.objects.keys()].filter(k => k.includes("/objects/cas/"));
+    assert.equal(chunks().length, 1);
+    server.rejectChunkDeletes = restart;
+    store.deleteSession(key);
+    const watermark = () => store.retireOldGensNeeded(HOME, target.id);
+    assert.ok(watermark() > 0);
+    // Do not advance the transcript or upload timers, or use settle() to force them.
+    await worker.copies.settleExport();
+    await worker.copies.levelsSettled();
+    if (restart) {
+      assert.ok(worker.copies.backupView(HOME).s3[0]!.error);
+      await worker.close();
+      closing.pop();
+      assert.equal(chunks().length, 1);
+      assert.ok(watermark() > 0);
+      server.rejectChunkDeletes = false;
+      worker = await start();
+      await worker.copies.settleExport();
+      await worker.copies.levelsSettled();
+    }
+    assert.equal(watermark(), 0);
+    assert.deepEqual(chunks(), []);
+    assert.equal([...server.objects.keys()].some(k => k.includes("/objects/log/")), false);
+    assert.deepEqual(await liveOrigins(new S3Place(target), HOME), []);
+  });
+}
+
 test("E2E (MoonBit reader + Mock S3 + PeerPlace): chunk dedup, includeTranscripts: false, and carriedTo restore", { skip: skipMb }, async () => {
   const s = makeTranscriptStation();
   closing.push(async () => s.store.close());
@@ -399,7 +555,7 @@ test("E2E (MoonBit reader + Mock S3 + PeerPlace): chunk dedup, includeTranscript
   await s3NoTr.start();
 
   const targetWithTr = s3WithTr.target({ id: "r2full", includeTranscripts: true });
-  const targetNoTr = s3NoTr.target({ id: "r2chat", includeTranscripts: false });
+  const targetNoTr = s3NoTr.target({ id: "r2chat", prefix: "chat-only", includeTranscripts: false });
 
   const originId = sid("a");
   const peerId = sid("b");
@@ -436,6 +592,7 @@ test("E2E (MoonBit reader + Mock S3 + PeerPlace): chunk dedup, includeTranscript
   };
 
   const copiesA = new Copies({
+    store: s.store,
     data: s.data,
     here: () => originId,
     places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "station-a" }] }),
@@ -479,8 +636,8 @@ test("E2E (MoonBit reader + Mock S3 + PeerPlace): chunk dedup, includeTranscript
   // Verify S3 with includeTranscripts: true received all transcript chunks, while includeTranscripts: false received ZERO!
   const s3PlaceFull = new S3Place(targetWithTr, { now: () => 1_700_000_000_000 });
   const s3PlaceChat = new S3Place(targetNoTr, { now: () => 1_700_000_000_000 });
-  const heldFull = await s3PlaceFull.held(HOME, originId);
-  const heldChat = await s3PlaceChat.held(HOME, originId);
+  const heldFull = await liveHeld(s3PlaceFull, HOME, originId);
+  const heldChat = await liveHeld(s3PlaceChat, HOME, originId);
   assert.equal(heldFull.gens.length, 1);
   const head = heldFull.gens[0]!.head!;
   const tfHashes = Object.keys(head.transcriptFiles ?? {});
@@ -514,7 +671,7 @@ test("E2E (MoonBit reader + Mock S3 + PeerPlace): chunk dedup, includeTranscript
   utimesSync(s.claudeTrPath, new Date(1_700_000_120_000), new Date(1_700_000_120_000));
   copiesA.told({ type: "session", key: "chat:claude" });
   await copiesA.settle();
-  const newFilePuts = s3WithTr.puts.slice(putsBefore).filter((k) => k.includes("/files/"));
+  const newFilePuts = s3WithTr.puts.slice(putsBefore).filter((k) => k.includes("/objects/cas/") || k.includes("/objects/bundle/"));
   assert.equal(newFilePuts.length, 1, `expected exactly 1 new tail chunk uploaded, got ${newFilePuts.length}`);
 
   // ── Restore from S3 (r2full) into a brand-new empty station at a DIFFERENT dataDir via real MoonBit takeBackSoon ──
@@ -856,7 +1013,7 @@ test("ProgramRunner.close() force-kills a hung worker after closeGraceMs and rej
   await assert.rejects(runner.pass(nothingTold()), /closed/);
 });
 
-test("Copies.close() closes runner before awaiting hung pass so closeGraceMs force-kill triggers without deadlock", async () => {
+for (const deleting of [false, true]) test(`Copies.close() stops a hung pass with the runner watchdog (deletion: ${deleting})`, async () => {
   class FakeHungThread extends EventEmitter {
     killed = false;
     postMessage(_m: unknown) {
@@ -891,8 +1048,14 @@ test("Copies.close() closes runner before awaiting hung pass so closeGraceMs for
   // Trigger a stuck pass via told() + gather (1s).
   copies.told({ type: "session", key: "s-hung" });
   await clock.move(1_000);
-  // copies.close() must call runner.close() first, triggering fake.kill() after ~25ms and returning cleanly.
-  await copies.close();
+  if (deleting) copies.told({ type: "threadRemoved", id: 5 });
+  const closed = copies.close();
+  if (deleting) {
+    await clock.move(9_999);
+    assert.equal(fake.killed, false);
+    await clock.move(1);
+  }
+  await closed;
   assert.equal(fake.killed, true, "Copies.close() triggered ProgramRunner force-kill without deadlocking on #passing");
 });
 

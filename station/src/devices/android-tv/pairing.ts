@@ -1,7 +1,7 @@
 // Multi-protocol step-by-step Android TV pairing manager (`atv_remote` + `adb`) with TTL auto-cancel,
 // plus unified device add/rebind helpers supporting both AirPlay and Android TV.
 import { randomBytes } from "node:crypto";
-import type { DeviceProtocol } from "../../../../client/core-ts/src/rig-form.ts";
+import type { DeviceProtocol } from "../../../../shared/rig-form.ts";
 import { wall } from "../../ops/fibers.ts";
 import type { DeviceCredentialStore } from "../credentials.ts";
 import type { AirPlayPairingManager } from "../airplay/pairing.ts";

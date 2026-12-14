@@ -29,7 +29,7 @@ import { LAST_SEEN } from "../src/station/link.ts";
 import { CHANGES_RETRY_MS, EVENTS_COALESCE_MS, LINK_KEY, LONG_MISSES, OFFLINE_RETRY_MS, READ_RETRY_MS, RECONNECT_MAX_MS, RECONNECT_MS, STREAM_IDLE_MS, retryAfter } from "../src/station/sync.ts";
 import { digest } from "../src/digest.ts";
 import { Priority } from "../src/sync/scheduler.ts";
-import { LIMITED_MS } from "../src/sync/cloud.ts";
+import { LIMITED_MS } from "../src/sync/limited.ts";
 import { card } from "../src/views/brief.ts";
 import * as present from "../src/present.ts";
 import { holdLanguage, t } from "../src/i18n.ts";
@@ -1229,10 +1229,12 @@ test("a_rows_digest_is_the_stations_whatever_the_order_of_its_fields", () => {
 });
 
 /// The digests a list was asked with (POST /changed/<list>) in the requests from `from` on.
+/// A list as the core asks it: the threads the live chats' alone (`?archived=0`).
+const listPath = (list: string) => (list === "threads" ? "threads?archived=0" : list);
 const heldIn = (host: FakeHost, from: number, list: string): J[] =>
   host.requests
     .slice(from)
-    .filter((r) => r.method === "POST" && r.url.endsWith(`/admin/api/changed/${list}`))
+    .filter((r) => r.method === "POST" && r.url.endsWith(`/admin/api/changed/${listPath(list)}`))
     .map((r) => JSON.parse(new TextDecoder().decode(r.body!)).held);
 
 /// A station of `n` chats (threads 1 to n, each of `last` entries) beside its one session.
@@ -1334,7 +1336,7 @@ test("a_thread_removed_while_a_history_batch_is_kept_stays_removed", async () =>
 test("a_cached_chat_opens_while_the_station_prepares_its_history_sweep", async () => {
   const s = await ui(manyChats(60, 3));
   const data = s.core.inner.data;
-  // (each channel looked at reads its span: channels.ts `behind`, `next`)
+  // (the history sweep reads the span of each short thread in channels.ts `#fillNext`)
   const numbers = data.logSpan.bind(data);
   const inspected: string[] = [];
   data.logSpan = (...args) => {
@@ -1366,16 +1368,17 @@ test("a_cached_chat_opens_while_the_station_prepares_its_history_sweep", async (
 test("a_cached_chat_opens_while_changed_channels_are_checked", async () => {
   const s = await ui(manyChats(60, 3));
   await s.host.time.pass(5_000, 50);
-  const data = s.core.inner.data;
-  // (each channel looked at reads its span: channels.ts `behind`, `next`)
-  const numbers = data.logSpan.bind(data);
+  // Watch `behind` directly because it skips `logSpan` when the span is cached.
+  const channels = s.core.inner.stations.channels;
+  const behind = channels.behind.bind(channels);
   const inspected = new Set<string>();
   let checking = false;
-  data.logSpan = (...args) => {
-    const result = numbers(...args);
-    if (!checking || args[0] !== "entry" || args[1] !== ST || args[2] === "1") return result;
-    inspected.add(args[2]);
-    if (inspected.size === 1) setImmediate(() => subscribe(s.core, s.ui, 1, { topic: "thread", station: ST, thread: 1 }));
+  channels.behind = (c) => {
+    const result = behind(c);
+    if (!checking || c.kind.name !== "entry" || c.station !== ST || c.id === "1") return result;
+    const first = inspected.size === 0;
+    inspected.add(c.id);
+    if (first) setImmediate(() => subscribe(s.core, s.ui, 1, { topic: "thread", station: ST, thread: 1 }));
     return result;
   };
   const emit = s.host.emit.bind(s.host);
@@ -1391,7 +1394,9 @@ test("a_cached_chat_opens_while_changed_channels_are_checked", async () => {
     checking = true;
     await s.host.time.pass(1_000, 20);
     assert.ok(inspectedAtDisplay !== null, "the cached chat is shown");
+    assert.ok(inspectedAtDisplay >= 1, "the chat opens after checking starts");
     assert.ok(inspectedAtDisplay < 59, `the chat opens before all 59 other channels are checked (inspected ${inspectedAtDisplay})`);
+    assert.equal(inspected.size, 59, "all other channels are checked");
   } finally {
     s.core.close();
   }
@@ -1406,16 +1411,15 @@ test("a_cached_chat_opens_while_an_older_station_schedules_history", async () =>
   const data = s.core.inner.data;
   data.putItems("entry", ST, "1", entries(1, 3).map((e) => [e.n, { ...e, thread: 1 }]));
   await s.host.settle();
-  const channels = s.core.inner.stations.channels;
-  const bring = channels.bring.bind(channels);
   const scheduled = new Set<string>();
-  channels.bring = (channel, ...args) => {
-    const result = bring(channel, ...args);
-    if (channel.kind.name !== "entry" || channel.station !== ST || channel.id === "1") return result;
-    scheduled.add(channel.id);
-    if (scheduled.size === 1) setImmediate(() => subscribe(s.core, s.ui, 1, { topic: "thread", station: ST, thread: 1 }));
-    return result;
-  };
+  stationLater(s.host, (req) => {
+    const id = req.method === "GET" && /\/threads\/(\d+)\/entries\?/.exec(req.url)?.[1];
+    if (id && id !== "1" && !scheduled.has(id)) {
+      scheduled.add(id);
+      if (scheduled.size === 1) setImmediate(() => subscribe(s.core, s.ui, 1, { topic: "thread", station: ST, thread: 1 }));
+    }
+    return undefined;
+  });
   const emit = s.host.emit.bind(s.host);
   let scheduledAtDisplay: number | null = null;
   s.host.emit = (client, message) => {
@@ -1461,7 +1465,7 @@ test("lists_held_are_read_again_as_what_changed_of_them", async () => {
   const s = await ui(answers);
   const { host, core } = s;
   // Nothing held: read whole.
-  assert.deepEqual([gets(host, "/admin/api/threads"), heldIn(host, 0, "threads").length], [1, 0]);
+  assert.deepEqual([gets(host, "/admin/api/threads?archived=0"), heldIn(host, 0, "threads").length], [1, 0]);
   // Held, each row as the station has it (the fields the device keeps apart put back too): read again, every row is
   // held as it is, and the station would send none.
   const lists: [string, string, string][] = [["threads", "id", "GET /threads"], ["sessions", "key", "GET /sessions"]];
@@ -1485,7 +1489,7 @@ test("lists_held_are_read_again_as_what_changed_of_them", async () => {
   const threads = (again.core.inner.data.get({ topic: "threads", station: ST }) as J[]).map((t) => [t.id, t.last]).sort();
   assert.deepEqual(threads, [[7, 4], [8, 1]]);
   assert.deepEqual((again.core.inner.data.get({ topic: "sessions", station: ST }) as J[]).map((x) => x.key).sort(), ["k1", "k2"]);
-  assert.equal(host.requests.filter((r) => r.method === "GET" && r.url.endsWith("/admin/api/threads")).length, 1, "whole only the first time");
+  assert.equal(host.requests.filter((r) => r.method === "GET" && r.url.endsWith("/admin/api/threads?archived=0")).length, 1, "whole only the first time");
   again.core.close();
 });
 
@@ -1494,7 +1498,7 @@ test("a_station_from_before_is_read_whole_and_asked_again_after_a_while", async 
   changes.on = false;
   const lists = ["threads", "sessions"];
   const asked = (from: number) => lists.map((l) => heldIn(host, from, l).length).reduce((a, b) => a + b, 0);
-  const whole = (from: number) => lists.map((l) => host.requests.slice(from).filter((r) => r.method === "GET" && r.url.endsWith(`/admin/api/${l}`)).length);
+  const whole = (from: number) => lists.map((l) => host.requests.slice(from).filter((r) => r.method === "GET" && r.url.endsWith(`/admin/api/${listPath(l)}`)).length);
   let from = host.requests.length;
   core.inner.stations.snapshot(ST);
   await host.settle();
@@ -1519,8 +1523,8 @@ test("what_changed_answered_no_or_not_adding_up_is_read_whole", async () => {
   const { host, core } = await started(base());
   // A row in the order neither held nor sent.
   let reply: unknown = { order: ["7", "x"], rows: [] };
-  stationReplies(host, (req) => (req.method === "POST" && req.url.endsWith("/admin/api/changed/threads") ? reply : undefined));
-  const whole = (from: number) => host.requests.slice(from).filter((r) => r.method === "GET" && r.url.endsWith("/admin/api/threads")).length;
+  stationReplies(host, (req) => (req.method === "POST" && req.url.endsWith("/admin/api/changed/threads?archived=0") ? reply : undefined));
+  const whole = (from: number) => host.requests.slice(from).filter((r) => r.method === "GET" && r.url.endsWith("/admin/api/threads?archived=0")).length;
   let from = host.requests.length;
   core.inner.stations.snapshot(ST);
   await host.settle();
@@ -1921,7 +1925,7 @@ test("requests_carry_the_trace_they_are_made_in", async () => {
   for (const [url, parent] of parents) {
     assert.ok(parent.startsWith("00-") && parent.endsWith("-01") && parent.length === 55, `${url}: ${parent}`);
   }
-  const snapshot = ["/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&profilePatch=1&spare=1", "/overview", "/sessions", "/threads", "/chats?marks=1&own=1", "/jobs?chats=0"].map((p) => parents.find(([u]) => u === `https://stillfail.test/admin/api${p}`)![1]);
+  const snapshot = ["/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&profilePatch=1&spare=1", "/overview", "/sessions", "/threads?archived=0", "/chats?marks=1&own=1", "/jobs?chats=0"].map((p) => parents.find(([u]) => u === `https://stillfail.test/admin/api${p}`)![1]);
   assert.ok(snapshot.every((p) => p.slice(3, 35) === trace), JSON.stringify(snapshot));
   // Each request is a span of its own.
   assert.equal(new Set(snapshot.map((p) => p.slice(36, 52))).size, snapshot.length);
@@ -2464,12 +2468,12 @@ test("a station that counts a sessions turns has its detail read once, without t
   push("session", counted(10, 80 * 60_000, { ...turn, id: "t10", startedAt: 94 * 60_000, endedAt: 99 * 60_000 }));
   await host.settle();
   assert.equal(gets(host, "/admin/api/sessions/a?turns=0&jobs=now"), once);
-  assert.equal(card(sessionOf(core, "a"), null).work, t("core-views.agent.work", { time: t("core-views.agent.hours", { h: 1, m: 20 }) }), "as long as the summary says");
+  assert.equal(card(sessionOf(core, "a"), null, undefined, 0).work, t("core-views.agent.work", { time: t("core-views.agent.hours", { h: 1, m: 20 }) }), "as long as the summary says");
   // One with turns from before its station kept the work: omitted when no duration is known.
   push("session", counted(11, null, { ...turn, id: "t11", startedAt: 100 * 60_000 }));
   await host.settle();
   assert.equal(gets(host, "/admin/api/sessions/a?turns=0&jobs=now"), once);
-  assert.equal(card(sessionOf(core, "a"), null).work, null);
+  assert.equal(card(sessionOf(core, "a"), null, undefined, 0).work, null);
   core.close();
 });
 
@@ -2816,7 +2820,7 @@ test("a_stream_taking_over_asks_for_what_came_after_the_last_event_its_predecess
 
 test("a_stream_coming_back_after_its_link_went_is_told_what_it_missed_and_reads_nothing_again", async () => {
   const { host, core, push, streams, end, gate } = await started();
-  const reads = () => ["/admin/api/overview", "/admin/api/sessions", "/admin/api/threads", "/admin/api/chats?marks=1&own=1"].map((p) => gets(host, p));
+  const reads = () => ["/admin/api/overview", "/admin/api/sessions", "/admin/api/threads?archived=0", "/admin/api/chats?marks=1&own=1"].map((p) => gets(host, p));
   const said = (id: string, name: string, data: unknown) =>
     Queue.offerUnsafe(streams.at(-1)!.queue, new TextEncoder().encode(`id: ${id}\nevent: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
   said("1f2e3d4c.9", "overview", { connects: [1] });
@@ -2881,7 +2885,7 @@ test("a_chat_open_is_asked_what_was_said_since_before_the_station_is_read_again"
   const asked = host.requests.slice(from).map((r) => r.url.replace("https://stillfail.test/admin/api", ""));
   const at = asked.indexOf("/threads/7/entries?after=3&limit=50");
   assert.ok(at >= 0, "asked what was said since");
-  for (const list of ["/changed/threads", "/changed/chats", "/changed/sessions", "/batch"]) assert.ok(asked.indexOf(list) < 0 || at < asked.indexOf(list), `before ${list}`);
+  for (const list of ["/changed/threads?archived=0", "/changed/chats", "/changed/sessions", "/batch"]) assert.ok(asked.indexOf(list) < 0 || at < asked.indexOf(list), `before ${list}`);
   core.close();
 });
 
@@ -2920,7 +2924,7 @@ test("a_chat_open_is_asked_what_was_said_since_though_its_stream_came_back_told_
 test("a_stream_taking_over_told_it_missed_what_came_since_reads_the_station_again", async () => {
   const { host, core, push, streams } = await started();
   const ui = core.connect();
-  const reads = () => ["/admin/api/overview", "/admin/api/sessions", "/admin/api/threads", "/admin/api/chats?marks=1&own=1"].map((p) => gets(host, p));
+  const reads = () => ["/admin/api/overview", "/admin/api/sessions", "/admin/api/threads?archived=0", "/admin/api/chats?marks=1&own=1"].map((p) => gets(host, p));
   Queue.offerUnsafe(streams.at(-1)!.queue, new TextEncoder().encode(`id: 1f2e3d4c.9\nevent: overview\ndata: {}\n\n`));
   await host.settle();
   const before = reads();
@@ -2939,7 +2943,7 @@ test("answers_come_compressed_as_asked_and_are_read_as_they_were", async () => {
   const many = Array.from({ length: 300 }, (_, i) => threadView(i + 1, 3));
   const answers = { ...base(), "GET /threads": many };
   const { host, core, push } = await started(answers);
-  const asked = host.requests.find((r) => r.url.endsWith("/admin/api/threads"))!;
+  const asked = host.requests.find((r) => r.url.endsWith("/admin/api/threads?archived=0"))!;
   assert.ok(asked.headers.some(([k, v]) => k === "accept-encoding" && v === "zstd"));
   assert.equal((core.inner.data.get({ topic: "threads", station: ST }) as J[]).length, 300);
   // The stream too, event by event.
@@ -3080,7 +3084,7 @@ test("usage preparation keeps one stream without occupying a station sync slot",
   class UsageStream extends HostWire {
     override request(...args: Parameters<HostWire["request"]>) {
       const head = args[1];
-      if (head.path.includes("/usage?") && head.headers.some(([key, value]) => key.toLowerCase() === "accept" && value.includes("text/event-stream"))) {
+      if (head.path.includes("/usage?")) {
         opened++;
         if (opened === 1) return Effect.gen(function* () {
           yield* Effect.addFinalizer(() => Effect.sync(() => { closed++; }));
@@ -3145,7 +3149,7 @@ test("leaving a preparing usage page closes its stream and reopening starts a ne
   const feeds: { queue: Queue.Queue<Uint8Array | null>; closed: boolean }[] = [];
   class UsageStream extends HostWire {
     override request(...args: Parameters<HostWire["request"]>) {
-      if (args[1].path.includes("/usage?") && args[1].headers.some(([key, value]) => key.toLowerCase() === "accept" && value.includes("text/event-stream"))) {
+      if (args[1].path.includes("/usage?")) {
         return Effect.gen(function* () {
           const queue = yield* Queue.unbounded<Uint8Array | null>();
           const feed = { queue, closed: false };
@@ -3183,7 +3187,7 @@ test("a usage read again while its station prepares keeps what was read whole ti
   const feeds: { queue: Queue.Queue<Uint8Array | null>; closed: boolean }[] = [];
   class UsageStream extends HostWire {
     override request(...args: Parameters<HostWire["request"]>) {
-      if (args[1].path.includes("/usage?") && args[1].headers.some(([key, value]) => key.toLowerCase() === "accept" && value.includes("text/event-stream"))) {
+      if (args[1].path.includes("/usage?")) {
         return Effect.gen(function* () {
           const queue = yield* Queue.unbounded<Uint8Array | null>();
           const feed = { queue, closed: false };
@@ -3264,7 +3268,7 @@ test("a dropped usage preparation retries, and a later refusal removes incomplet
   const feeds: { queue: Queue.Queue<Uint8Array | null>; closed: boolean }[] = [];
   class UsageStream extends HostWire {
     override request(...args: Parameters<HostWire["request"]>) {
-      if (args[1].path.includes("/usage?") && args[1].headers.some(([key, value]) => key.toLowerCase() === "accept" && value.includes("text/event-stream"))) {
+      if (args[1].path.includes("/usage?")) {
         return Effect.gen(function* () {
           const queue = yield* Queue.unbounded<Uint8Array | null>();
           const feed = { queue, closed: false };
@@ -3328,10 +3332,9 @@ test("what_the_agents_spent_is_read_again_from_the_day_a_change_touched", async 
   subscribe(core, ui, 1, { topic: "stationUsage", station: ST });
   await host.settle();
   const urls = () => host.requests.filter((r) => r.url.includes("/admin/api/usage?")).map((r) => r.url.slice(r.url.indexOf("?") + 1));
-  // (a whole read asks the tasks other stations' chats ran of the last 8 days alone: what the card counts)
-  const remoteFrom = (u: string) => Number(/&remoteFrom=(\d+)/.exec(u)?.[1] ?? NaN);
-  const asked = () => urls().map((u) => u.replace(/&remoteFrom=\d+/, ""));
-  assert.equal(remoteFrom(urls()[0]!), Math.max(from, now - 8 * 86_400_000));
+  // (a whole read without fleet subscribed omits remoteRuns via remoteRuns=0)
+  const asked = () => urls().map((u) => u.replace(/&remoteFrom=\d+/, "").replace(/&remoteRuns=0/, ""));
+  assert.ok(urls()[0]!.includes("&remoteRuns=0"), `expected remoteRuns=0 in ${urls()[0]}`);
   assert.deepEqual(asked(), [`from=${from}&tz=${offset}&history=1&historyFrom=${range.from}&historyTo=${range.to}&allowPartial=1`], "shown: read whole");
   // A call recorded today: today alone read again, in place of what is held of it.
   push("usage", { from: now - 1000 });
@@ -4138,9 +4141,13 @@ test("what_a_chat_shows_small_is_read_once_and_kept_on_the_device", async () => 
   const s = await ui({
     ...base(),
     "GET /sessions/k/files?name=a.png&thumb=1": "small",
+    "GET /sessions/k/files?name=v.mp4&thumb=1": "video thumb",
     "GET /sessions/k/files?name=a.png": "whole",
-    "GET /sessions/k/poster?name=v.mp4": "jpeg",
   });
+  let body = "broken";
+  stationReplies(s.host, (req) => req.url.endsWith("/sessions/k/poster?name=v.mp4")
+    ? new Raw({ status: body === "" ? 404 : 200, headers: [["content-type", "image/jpeg"]], body: new TextEncoder().encode(body) })
+    : undefined);
   const asked = async (c: { core: J; ui: number }, id: number, name: string, params: J) => {
     call(c.core, c.ui, id, name, params);
     await s.host.settle();
@@ -4155,9 +4162,24 @@ test("what_a_chat_shows_small_is_read_once_and_kept_on_the_device", async () => 
   // (what the device had says so: what shows it shows it as it is)
   const held = (a: { ok: J; bytes: string | undefined }) => ({ ...a, ok: { ...a.ok, held: true } });
   assert.deepEqual(await asked(s, 2, "station.file", thumb), held(small), "shown again: from the device");
-  const jpeg = await asked(s, 3, "station.poster", poster);
-  assert.deepEqual(await asked(s, 4, "station.poster", poster), held(jpeg));
+  const broken = await asked(s, 3, "station.poster", poster);
+  assert.equal(broken.bytes, "broken");
+  body = "jpeg";
+  assert.deepEqual(await asked(s, 4, "station.poster", poster), held(broken));
   assert.deepEqual([gets(s.host, "/sessions/k/files?name=a.png&thumb=1"), gets(s.host, "/sessions/k/poster?name=v.mp4")], [1, 1]);
+  const jpeg = await asked(s, 9, "station.poster", { ...poster, refresh: true });
+  assert.deepEqual(jpeg, { ok: { type: "image/jpeg" }, bytes: "jpeg" });
+  assert.deepEqual(await asked(s, 10, "station.poster", { ...poster, refresh: false }), held(jpeg));
+  const sameName = { ...poster, thumb: true };
+  const videoThumb = await asked(s, 11, "station.file", sameName);
+  assert.equal(videoThumb.bytes, JSON.stringify("video thumb"));
+  body = "";
+  assert.deepEqual(await asked(s, 12, "station.poster", { ...poster, refresh: true }), { ok: null, bytes: undefined });
+  assert.deepEqual(await asked(s, 13, "station.file", sameName), held(videoThumb));
+  body = "recovered";
+  const recovered = await asked(s, 14, "station.poster", poster);
+  assert.deepEqual(recovered, { ok: { type: "image/jpeg" }, bytes: "recovered" });
+  assert.deepEqual(await asked(s, 15, "station.poster", poster), held(recovered));
   // The whole file is read as it is opened: not kept.
   await asked(s, 5, "station.file", { ...thumb, thumb: false });
   await asked(s, 6, "station.file", { ...thumb, thumb: false });
@@ -4165,8 +4187,8 @@ test("what_a_chat_shows_small_is_read_once_and_kept_on_the_device", async () => 
   // The app started anew: still there.
   const later = await reopen(s);
   assert.deepEqual(await asked(later, 7, "station.file", thumb), held(small));
-  assert.deepEqual(await asked(later, 8, "station.poster", poster), held(jpeg));
-  assert.deepEqual([gets(s.host, "/sessions/k/files?name=a.png&thumb=1"), gets(s.host, "/sessions/k/poster?name=v.mp4")], [1, 1]);
+  assert.deepEqual(await asked(later, 8, "station.poster", poster), held(recovered));
+  assert.deepEqual([gets(s.host, "/sessions/k/files?name=a.png&thumb=1"), gets(s.host, "/sessions/k/poster?name=v.mp4")], [1, 4]);
   later.core.close();
 });
 
@@ -5063,10 +5085,10 @@ test("a_stream_replaced_after_it_went_quiet_reads_again_what_it_may_have_missed"
   await read();
   assert.deepEqual(nums(values), [11, 12]);
   // Opened for something more while its stream is heard from: nothing is read again.
-  const lists = gets(host, "/admin/api/threads");
+  const lists = gets(host, "/admin/api/threads?archived=0");
   core.receive(1, { kind: "subscribe", id: 2, subscribe: { topic: "host", station: ST } });
   await read();
-  assert.equal(gets(host, "/admin/api/threads"), lists);
+  assert.equal(gets(host, "/admin/api/threads?archived=0"), lists);
   // The app away for a minute: its stream died unnoticed, and 13 was said meanwhile (its event never came).
   answers["GET /threads"] = [threadView(7, 13, 12, 1)];
   answers["GET /threads/7/entries?after=12&limit=50"] = { last: 13, entries: [entry(13, "c")] };
@@ -5105,7 +5127,7 @@ test("live_steps_and_phase", async () => {
   await read();
   const push = (m: J) => s.push("live", { key: "k1", ...m });
   const now = host.nowMs();
-  push({ type: "steps", steps: [{ id: "s0", step: "text", input: "", startedAt: 1 }], phase: { phase: "thinking", elapsedMs: 5000 } });
+  push({ type: "steps", steps: [{ id: "s0", step: "text", subagent: true, input: "", startedAt: 1 }], phase: { phase: "thinking", elapsedMs: 5000 } });
   await read();
   let x = liveOf(core);
   assert.equal(x.steps[0].id, "s0");
@@ -5141,6 +5163,59 @@ test("live_steps_and_phase", async () => {
   await read();
   x = liveOf(core);
   assert.deepEqual([x.steps, x.phase, x.timeline], [[], null, ["x"]]);
+  core.close();
+});
+
+test("unfinished_thinking_is_replaced_even_without_an_end_or_transcript_progress", async () => {
+  const s = await ui(base(), (st) => (st.gate.follows = true));
+  const { core, read } = s;
+  core.receive(1, { kind: "subscribe", id: 1, subscribe: historyK });
+  await read();
+  await read();
+  const push = (m: J) => s.push("live", { key: "k1", ...m });
+  const step = (event: J) => push({ type: "step", event });
+  const ids = () => liveOf(core).steps.map((st: J) => st.id);
+  const steps = Array.from({ length: 8 }, (_, i) => ({ id: "rs_" + i, step: "thinking" }));
+  push({ type: "steps", steps, phase: { phase: "requesting", elapsedMs: 0 } });
+  await read();
+  assert.deepEqual(page(s.values).live, [{ text: t("core-logic.history.live.thinking") }]);
+  for (const advance of [{ kind: "phase", phase: "requesting" }, { kind: "phase", phase: "working" }, { kind: "start", id: "cmd", step: "tool" }]) {
+    push({ type: "steps", steps, phase: { phase: "requesting", elapsedMs: 0 } });
+    step(advance);
+    await read();
+    assert.deepEqual(ids(), advance.kind === "start" ? ["cmd"] : []);
+  }
+  for (const item of steps) step({ kind: "start", ...item });
+  step({ kind: "phase", phase: "responding" });
+  step({ kind: "start", id: "child", step: "thinking", subagent: true });
+  await read();
+  assert.deepEqual(ids(), ["cmd", "rs_7", "child"]);
+  step({ kind: "start", id: "reply", step: "text" });
+  await read();
+  assert.deepEqual(ids(), ["cmd", "child", "reply"]);
+  core.close();
+});
+
+test("finished_thinking_does_not_stack_while_the_transcript_lags_behind_tools", async () => {
+  const s = await ui(base(), (st) => (st.gate.follows = true));
+  const { core, read } = s;
+  core.receive(1, { kind: "subscribe", id: 1, subscribe: historyK });
+  await read();
+  await read();
+  const push = (m: J) => s.push("live", { key: "k1", ...m });
+  push({ type: "timeline", start: 0, entries: ["a", "b"], usage: {} });
+  push({ type: "steps", steps: [], phase: null });
+  for (let i = 0; i < 5; i++) {
+    push({ type: "step", event: { kind: "start", id: `thought:${i}`, step: "thinking" } });
+    push({ type: "step", event: { kind: "end", id: `thought:${i}` } });
+    push({ type: "step", event: { kind: "start", id: `call:${i}`, step: "tool", tool: "Bash" } });
+    if (i < 4) push({ type: "step", event: { kind: "end", id: `call:${i}` } });
+  }
+  await read();
+  const live = liveOf(core);
+  assert.deepEqual(live.timeline, ["a", "b"]);
+  assert.deepEqual(live.steps.map((st: J) => st.id), ["call:0", "call:1", "call:2", "call:3", "call:4"]);
+  assert.equal(live.steps[4].ended, undefined);
   core.close();
 });
 
@@ -5271,6 +5346,45 @@ test("updating_available_software_skips_installs_and_updates_station_last", asyn
   assert.deepEqual(posted(host, "/admin/api/updates").map((r) => JSON.parse(text(r.body)!).id), ["claude", "station"]);
   assert.equal(posted(host, "/admin/api/updates/all").length, 0, "batch remains compatible with the existing station API");
   core.close();
+});
+
+test("update all skips a local station replacement even after a failed restore", async () => {
+  for (const offer of [{ newer: true }, { downgrade: true }, { state: "failed" }]) {
+    const items = [
+      { id: "station", installed: true, updatable: true, overridden: true, ...offer },
+      { id: "claude", installed: true, updatable: true, newer: true },
+    ];
+    const { host, core } = await started({ ...base(), "GET /overview": { ...overview, updates: items }, "POST /updates": items });
+    await run(core.inner.stations.perform(op("software.updateAll", {}), null));
+    assert.deepEqual(posted(host, "/admin/api/updates").map((r) => JSON.parse(text(r.body)!).id), ["claude"]);
+    core.close();
+  }
+});
+
+test("a replacement reported while a runtime updates keeps the station out of this batch", async () => {
+  for (const source of ["reply", "event"]) {
+    const station = { id: "station", installed: true, updatable: true, newer: true };
+    const runtime = { id: "claude", installed: true, updatable: true, newer: true };
+    const held = { ...station, overridden: true };
+    const { host, core, push } = await started({
+      ...base(),
+      "GET /overview": { ...overview, updates: [station, runtime] },
+      "POST /updates": [{ ...runtime, state: "updating" }, source === "reply" ? held : station],
+    });
+    const done = Effect.runPromise(Effect.result(core.inner.stations.perform(op("software.updateAll", {}), null)));
+    await host.time.pass(500, 100);
+    assert.equal(posted(host, "/admin/api/updates").length, 1);
+    if (source === "event") {
+      push("overview", { ...overview, updates: [{ ...runtime, state: "updating" }, held] });
+      await host.time.pass(500, 100);
+    }
+    // A final progress event with only the runtime must not reinstate the station.
+    push("overview", { ...overview, updates: [{ id: "claude", state: "idle" }] });
+    await host.time.pass(500, 100);
+    assert.equal((await done)._tag, "Success");
+    assert.deepEqual(posted(host, "/admin/api/updates").map((r) => JSON.parse(text(r.body)!).id), ["claude"]);
+    core.close();
+  }
 });
 
 test("a_failed_runtime_stops_the_batch_before_station_restarts", async () => {
@@ -5461,7 +5575,7 @@ test("a_core_started_again_takes_its_stations_up_from_the_last_event_kept_and_re
     await host.settle();
     const asked = host.requests.slice(before).map((r) => r.url.replace("https://stillfail.test/admin/api", "")).filter((u) => !u.startsWith("http"));
     assert.ok(asked.some((u) => u.startsWith("/events") && u.includes("since=1a.7")), JSON.stringify(asked));
-    const lists = asked.filter((u) => ["/overview", "/chats", "/sessions", "/threads", "/jobs?chats=0"].includes(u) || (u.startsWith("/changed/") && u !== "/changed/shared"));
+    const lists = asked.filter((u) => ["/overview", "/chats", "/sessions", "/threads?archived=0", "/jobs?chats=0"].includes(u) || (u.startsWith("/changed/") && u !== "/changed/shared"));
     // Told what came after it: only cold-start sidebar reconciliation (`marks=1&own=1` + `/changed/shared`), none of
     // overview/sessions/threads/jobs. Not told so (more than an hour later): everything is read again.
     if (resumes) {

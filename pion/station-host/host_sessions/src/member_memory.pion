@@ -8,33 +8,47 @@ import "station_sys"
 
 // The agents' memory and skills as members' pages ask them (api/routes/usage.ts `/memory`, sessions.ts `/skills`):
 // GET /memory read as the reader reads it (`memory`), a member of a joined workspace that workspace's; PUT /memory a
-// person's edit (share/memory.ts `edit`) on the memory's thread, waited for off the sessions actor; GET /skills the
-// slash-invocable skills of a new chat before it is made (`skillsForRuntime`).
+// person's edit (share/memory.ts `edit`), POST /memory a team skill they made (`create`), DELETE /memory one or a copy
+// kept beside one they deleted (`remove`), each on the memory's thread, waited for off the sessions actor; GET /skills
+// the slash-invocable skills of a new chat before it is made (`skillsForRuntime`).
 
-// A member's edit of the memory, waited for on the wait pool.
+// A member's write of the memory, waited for on the wait pool.
 struct MemoryEditJob {
   memory : host_upkeep::MemoryHandle
   ask : host_mesh::MemberAsk
   ws : String
+  query : String
 }
 
 fn MemoryEditJob::run(self : MemoryEditJob) -> Unit {
   let body = match base_codec::json_parse(self.ask.body) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
-  let path = match base_codec::json_get(body, "path") { Some(Str(p)) => p; _ => "" }
-  let text = match base_codec::json_get(body, "text") { Some(Str(t)) => Some(t); _ => None }
-  let base = match base_codec::json_get(body, "baseHash") { None | Some(Null) => Ok(None); Some(Str(b)) => Ok(Some(b)); Some(_) => Err("baseHash must be a SHA-256") }
-  let (status, out) = match (text, base) {
-    (None, _) if host_upkeep::editable_path(path) => (400, "{\"error\":\"text must be a string\"}")
-    (_, Err(e)) if host_upkeep::editable_path(path) => (400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
-    (t, b) => self.memory.edit(self.ws, path, t.unwrap_or(""), match b { Ok(x) => x; Err(_) => None })
+  let str_of = fn(k : String) -> Option[String] { match base_codec::json_get(body, k) { Some(Str(p)) => Some(p); _ => None } }
+  let (status, out) = match self.ask.method {
+    "POST" => match (str_of("name"), str_of("text")) {
+      (Some(n), None) if host_upkeep::skill_name(n) => (400, "{\"error\":\"text must be a string\"}")
+      (n, t) => self.memory.create(self.ws, n.unwrap_or(""), t.unwrap_or(""))
+    }
+    "DELETE" => self.memory.remove(self.ws, query_param("?" + self.query, "path").unwrap_or(""), query_param("?" + self.query, "baseHash"))
+    _ => {
+      let path = str_of("path").unwrap_or("")
+      let text = str_of("text")
+      let base = match base_codec::json_get(body, "baseHash") { None | Some(Null) => Ok(None); Some(Str(b)) => Ok(Some(b)); Some(_) => Err("baseHash must be a SHA-256") }
+      let resolve = match base_codec::json_get(body, "resolveConflict") { None | Some(Null) => Ok(None); Some(Str(c)) => Ok(Some(c)); Some(_) => Err("resolveConflict must be a copy kept beside the SKILL.md written") }
+      match (text, base, resolve) {
+        (None, _, _) if host_upkeep::editable_path(path) => (400, "{\"error\":\"text must be a string\"}")
+        (_, Err(e), _) | (_, _, Err(e)) if host_upkeep::editable_path(path) => (400, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+        (t, b, c) => self.memory.edit(self.ws, path, t.unwrap_or(""), match b { Ok(x) => x; Err(_) => None }, resolve=match c { Ok(x) => x; Err(_) => None })
+      }
+    }
   }
   self.ask.answer(status, "application/json", out)
 }
 
 // `GET /memory` (the reader's `memory`): a home member's the home workspace's, another's their workspace's.
-fn memory_read(w : World, db : sql_db::Db, data : String, names : Map[String, String], ask : host_mesh::MemberAsk) -> host_http::Reply {
+// Read on the members' read lane.
+fn memory_read(owner : TurnOwner, ask : host_mesh::MemberAsk) -> host_http::Reply {
   let args : Array[(String, base_codec::Json)] = if ask.viewer.home { [] } else { [("workspace", base_codec::json_str(ask.viewer.workspace))] }
-  reader_op(w, db, data, names, ask.headers, "memory", args)
+  op_later(owner, ask, lang_of(ask.headers), "memory", args)
 }
 
 // The station's agent home (config.json `agentHome`, in the data directory where it is not absolute).
@@ -43,16 +57,145 @@ fn skills_agent_home(w : World, data : String) -> String {
   if agent.starts_with("/") { agent } else { data + "/" + agent }
 }
 
-fn skill_fs() -> station_sessions::SkillFs {
+let SKILL_HEAD_CACHE_MAX : Int = 512
+
+struct SkillHeadEntry {
+  path : String
+  sig : String
+  text : String
+}
+
+struct SkillHeadCache {
+  entries : Array[SkillHeadEntry]
+  mut reads : Int
+  mut hits : Int
+}
+
+let SKILL_HEAD_CACHE : Mutex[SkillHeadCache] = Mutex::new(SkillHeadCache::{ entries: [], reads: 0, hits: 0 })
+
+fn skill_head_cache_reset_for_test() -> Unit {
+  let c = SKILL_HEAD_CACHE.lock()
+  c.entries.clear()
+  c.reads = 0
+  c.hits = 0
+  SKILL_HEAD_CACHE.unlock()
+}
+
+fn skill_head_cache_stats_for_test() -> (Int, Int, Int) {
+  let c = SKILL_HEAD_CACHE.lock()
+  let out = (c.reads, c.hits, c.entries.length())
+  SKILL_HEAD_CACHE.unlock()
+  out
+}
+
+fn skill_head_cache_get(path : String, sig : String) -> Option[String] {
+  let c = SKILL_HEAD_CACHE.lock()
+  let n = c.entries.length()
+  for i in 0..<n {
+    if c.entries[i].path == path {
+      if c.entries[i].sig == sig {
+        let entry = c.entries[i]
+        if i < n - 1 {
+          for j in i..<(n - 1) {
+            c.entries[j] = c.entries[j + 1]
+          }
+          c.entries[n - 1] = entry
+        }
+        c.hits = c.hits + 1
+        let text = entry.text
+        SKILL_HEAD_CACHE.unlock()
+        return Some(text)
+      }
+      break
+    }
+  }
+  SKILL_HEAD_CACHE.unlock()
+  None
+}
+
+fn skill_head_cache_put(path : String, sig : String, text : String) -> Unit {
+  let c = SKILL_HEAD_CACHE.lock()
+  c.reads = c.reads + 1
+  let n = c.entries.length()
+  for i in 0..<n {
+    if c.entries[i].path == path {
+      let entry = SkillHeadEntry::{ path: path, sig: sig, text: text }
+      for j in i..<(n - 1) {
+        c.entries[j] = c.entries[j + 1]
+      }
+      c.entries[n - 1] = entry
+      SKILL_HEAD_CACHE.unlock()
+      return ()
+    }
+  }
+  let entry = SkillHeadEntry::{ path: path, sig: sig, text: text }
+  if n >= SKILL_HEAD_CACHE_MAX {
+    for j in 0..<(n - 1) {
+      c.entries[j] = c.entries[j + 1]
+    }
+    c.entries[n - 1] = entry
+  } else {
+    c.entries.push(entry)
+  }
+  SKILL_HEAD_CACHE.unlock()
+}
+
+fn skill_fs_cached() -> station_sessions::SkillFs {
+  let real_cache : Map[String, Option[String]] = Map::new()
+  let lstat_cache : Map[String, Option[String]] = Map::new()
+  let real_of = fn(p : String) -> Option[String] {
+    match real_cache.get(p) {
+      Some(hit) => hit
+      None => {
+        let r = station_sys::realpath(p)
+        real_cache.set(p, r)
+        r
+      }
+    }
+  }
+  let lstat_of = fn(real : String) -> Option[String] {
+    match lstat_cache.get(real) {
+      Some(hit) => hit
+      None => {
+        let s = station_sys::lstat_raw(real)
+        lstat_cache.set(real, s)
+        s
+      }
+    }
+  }
   let kind = fn(p : String) -> String {
-    match station_sys::realpath(p) { Some(real) => match station_sys::lstat_raw(real) { Some(raw) => raw.split("|")[0]; None => "" }; None => "" }
+    match real_of(p) {
+      Some(real) => match lstat_of(real) { Some(raw) => raw.split("|")[0]; None => "" }
+      None => ""
+    }
   }
   station_sessions::SkillFs::{
     list_dir: fn(d : String) -> Array[String] { station_sys::read_dir(d).unwrap_or([]) },
     is_file: fn(p : String) -> Bool { kind(p) == "file" },
     is_dir: fn(p : String) -> Bool { kind(p) == "dir" },
-    read_head: fn(p : String, most : Int) -> Option[String] { match station_sys::read_range(p, 0L, most.to_int64()) { Some(b) => Some(b.to_string()); None => None } },
-    canonical: fn(p : String) -> String { station_sys::realpath(p).unwrap_or(p) },
+    read_head: fn(p : String, most : Int) -> Option[String] {
+      match real_of(p) {
+        Some(real) => match lstat_of(real) {
+          Some(raw) => {
+            let sig = raw + "|" + most.to_string()
+            match skill_head_cache_get(real, sig) {
+              Some(cached) => Some(cached)
+              None => match station_sys::read_range(real, 0L, most.to_int64()) {
+                Some(b) => {
+                  let text = b.to_string()
+                  skill_head_cache_put(real, sig, text)
+                  Some(text)
+                }
+                None => None
+              }
+            }
+          }
+          None => match station_sys::read_range(real, 0L, most.to_int64()) { Some(b) => Some(b.to_string()); None => None }
+        }
+        None => match station_sys::read_range(p, 0L, most.to_int64()) { Some(b) => Some(b.to_string()); None => None }
+      }
+    },
+    canonical: fn(p : String) -> String { real_of(p).unwrap_or(p) },
   }
 }
 
@@ -113,7 +256,7 @@ fn skills_listed(w : World, data : String, viewer : host_mesh::Viewer, query : S
   // (a preset asked for: the skills its folders bring, presets.ts `get` of the workspace's presets.json)
   let (preset_dirs, preset_name) = preset_skill_dirs(w, ws_home, param("preset"))
   let profile_home = match profile { Some(p) => { let h = field(p, "home"); Some(if h.starts_with("/") { h } else { data + "/" + h }) }; None => None }
-  let resolved = station_sessions::collect_skills(skill_fs(), station_sessions::CollectSkillsOptions::{
+  let resolved = station_sessions::collect_skills(skill_fs_cached(), station_sessions::CollectSkillsOptions::{
     runtime: runtime, profile_home: profile_home, profile_is_machine: match profile { Some(p) => base_codec::json_get(p, "machine") is Some(Bool(true)); None => false },
     fallback_agy_homes: agy, cwd: None, workspace_skills_dir: Some(ws_home + "/skills"), preset_dirs: preset_dirs, site_skills_dir: match env_get(w, "STILLFAIL_SITE_SKILLS") { Some(s) if s != "" => Some(s); _ => None },
     home_dir: station_sys::homedir(),
@@ -129,11 +272,19 @@ fn session_skills_listed(w : World, db : sql_db::Db, data : String, viewer : hos
     Ok(None) => return coded(404, "unknown session " + key, "station.refused.chat.gone")
     Err(e) => return said(500, e.message)
   }
+  let (runtime, resolved, preset_name) = session_resolved_skills(w, data, row, viewer.workspace)
+  let listed = station_sessions::ListedSkills::{ runtime: runtime, skills: station_sessions::to_listed_skills(resolved, preset_name) }
+  reply(200, base_codec::json_stringify(listed.to_json()))
+}
+
+// The skills session `row` (its runtime, profile, workspace, cwd and ws) has where it runs, and its preset's name
+// (sessions/skills.ts `skillsForSession`); `ws` stands for a row naming none.
+fn session_resolved_skills(w : World, data : String, row : Map[String, base_codec::Json], ws_fallback : String) -> (Option[String], Array[station_sessions::ResolvedSkill], String) {
   let rt_raw = text_column(row, "runtime")
   let runtime = station_sessions::normalize_skill_runtime(if rt_raw == "" { None } else { Some(rt_raw) })
   let home = home_workspace(w, data).unwrap_or("")
   let row_ws = text_column(row, "ws")
-  let ws = if row_ws != "" { row_ws } else { viewer.workspace }
+  let ws = if row_ws != "" { row_ws } else { ws_fallback }
   let (profile, agy) = skills_profile(w, data, ws, home, runtime, text_column(row, "profile"))
   let agent_home = skills_agent_home(w, data)
   let ws_home = match station_sessions::workspace_agent_home_path(agent_home, if ws == "" { None } else { Some(ws) }, if home == "" { None } else { Some(home) }) { Ok(h) => h; Err(_) => agent_home }
@@ -153,23 +304,22 @@ fn session_skills_listed(w : World, db : sql_db::Db, data : String, viewer : hos
   }
   let profile_home = match profile { Some(p) => { let h = field(p, "home"); Some(if h.starts_with("/") { h } else { data + "/" + h }) }; None => None }
   let ws_skills_dir = if cwd_col != "" { None } else { Some(ws_home + "/skills") }
-  let resolved = station_sessions::collect_skills(skill_fs(), station_sessions::CollectSkillsOptions::{
+  let resolved = station_sessions::collect_skills(skill_fs_cached(), station_sessions::CollectSkillsOptions::{
     runtime: runtime, profile_home: profile_home, profile_is_machine: match profile { Some(p) => base_codec::json_get(p, "machine") is Some(Bool(true)); None => false },
     fallback_agy_homes: agy, cwd: eff_cwd, workspace_skills_dir: ws_skills_dir, preset_dirs: preset_dirs, site_skills_dir: match env_get(w, "STILLFAIL_SITE_SKILLS") { Some(s) if s != "" => Some(s); _ => None },
     home_dir: station_sys::homedir(),
   })
-  let listed = station_sessions::ListedSkills::{ runtime: runtime, skills: station_sessions::to_listed_skills(resolved, preset_name) }
-  reply(200, base_codec::json_stringify(listed.to_json()))
+  (runtime, resolved, preset_name)
 }
 
 // The memory's and skills' routes of a member; None for another route.
 fn memory_route(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, ask : host_mesh::MemberAsk, path : String, query : String) -> Option[host_http::Reply] {
   match (ask.method, path) {
-    ("GET", "/memory") => Some(memory_read(w, db, owner.data, owner.names, ask))
-    ("PUT", "/memory") => {
+    ("GET", "/memory") => Some(memory_read(owner, ask))
+    ("PUT", "/memory") | ("POST", "/memory") | ("DELETE", "/memory") => {
       let memory = match owner.memory { Some(m) => m; None => return Some(coded(503, "station starting", "station.refused.station.starting")) }
       let ws = if ask.viewer.home { "" } else { ask.viewer.workspace }
-      if pool.submit(Job::MemoryEdit(MemoryEditJob::{ memory: memory, ask: ask, ws: ws })) { None } else { Some(said(503, "the station is busy; try again shortly")) }
+      if pool.submit(Job::MemoryEdit(MemoryEditJob::{ memory: memory, ask: ask, ws: ws, query: query })) { None } else { Some(said(503, "the station is busy; try again shortly")) }
     }
     ("GET", "/skills") => Some(skills_listed(w, owner.data, ask.viewer, query))
     _ => Some(said(404, "no route"))

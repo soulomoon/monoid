@@ -1,8 +1,4 @@
-// The cloud's copy of a lock follows its stations (src/lock.ts `keepLockAt`, src/personal-lock.ts
-// `extendPersonalKept`): what another keeper took (a station's `lock.put` with `keep`, a device's post with `keep`) is
-// kept by the rules' fork choice, the chain gone by being what every reader reads and the rest kept aside, at most
-// ASIDE_MOST; what a device brings itself goes on from the head or is refused, as before. Two entries after one parent:
-// one signed by the owner, one by an admin, the rules choosing between them (whichever, `branches`).
+// A local fork choice cannot override the chain on the cloud.
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import test from "node:test";
@@ -10,8 +6,6 @@ import { type Entry, lockChain, personChain, signedBytes, entryHash as stationHa
 import { entryHash, type LockEntry } from "../src/lock.ts";
 import type { PersonalEntry } from "../src/personal-lock.ts";
 
-/// The most a lock keeps off its chain (station/src/cloud/log-keep.ts, as the stations).
-const ASIDE_MOST = 256;
 import { harness } from "./harness.ts";
 import { signer } from "./lock-signer.ts";
 
@@ -30,7 +24,7 @@ async function branches(ws: string) {
   const y = await admin.entry(ws, g, "member", member("dave"));
   const won = lockChain([g, x, y] as unknown as Entry[], entryHash(g)).hashes[1];
   const [win, lose] = won === entryHash(x) ? [x, y] : [y, x];
-  return { owner, admin, g, win, lose, signerOf: (e: LockEntry) => (e === x ? owner : admin) };
+  return { owner, g, win, lose };
 }
 
 /// A workspace of alice's with a station on its presence socket, and what it is told (as test/lock.test.ts).
@@ -72,43 +66,28 @@ async function world() {
   return { h, alice, ws, socket, next, state, directory, post, head, chain };
 }
 
-test("a device's post of what a station took (`keep`), of a branch that wins: the copy moves to it, the entry it had aside; what follows is taken (it was 409)", async () => {
+test("keep cannot replace a chain or store a fork even when the local rules prefer it", async () => {
   const w = await world();
   try {
-    const b = await branches(w.ws);
-    assert.equal((await w.post([b.g, b.lose])).status, 200);
-    // Brought by a device itself, a fork: refused as before, nothing kept.
-    assert.equal((await w.post([b.g, b.win])).status, 409, "a plain post of a fork");
-    const kept = await w.post([b.g, b.win], true);
-    assert.equal(kept.status, 200, "kept: what a station took");
-    assert.equal(((await kept.json()) as any).head.hash, entryHash(b.win));
-    assert.deepEqual(await w.directory.lockAside(w.ws), [entryHash(b.lose)], "the entry it had, aside");
-    assert.equal((await w.head()).hash, entryHash(b.win), "the view's head is the stations'");
-    assert.deepEqual(await w.chain(), [b.g, b.win].map(entryHash), "GET /lock reads the chain gone by");
-    const after = await b.owner.entry(w.ws, b.win, "member", member("erin"));
-    assert.equal((await w.post([after])).status, 200, "an entry after the head that won");
-    assert.equal((await w.head()).hash, entryHash(after));
+    const { g, win, lose, owner } = await branches(w.ws);
+    assert.equal((await w.post([g, lose])).status, 200);
+    for (const keep of [undefined, true]) {
+      const response = await w.post([g, win], keep);
+      assert.equal(response.status, 409);
+      const body = await response.json() as any;
+      assert.equal(body.error, "lock_fork");
+      assert.equal(body.head.hash, entryHash(lose));
+      assert.deepEqual(body.entries, [g, lose]);
+    }
+    const next = await owner.entry(w.ws, lose, "member", member("eve"));
+    assert.equal((await w.post([next], true)).status, 200);
+    assert.deepEqual(await w.chain(), [g, lose, next].map(entryHash));
   } finally {
     await w.h.close();
   }
 });
 
-test("a branch that loses, brought with `keep`: kept aside, the head unmoved; brought again, nothing changes", async () => {
-  const w = await world();
-  try {
-    const b = await branches(w.ws);
-    assert.equal((await w.post([b.g, b.win])).status, 200);
-    assert.equal((await w.post([b.g, b.lose], true)).status, 200);
-    assert.equal((await w.head()).hash, entryHash(b.win));
-    assert.deepEqual(await w.directory.lockAside(w.ws), [entryHash(b.lose)]);
-    assert.equal((await w.post([b.g, b.lose], true)).status, 200);
-    assert.deepEqual(await w.directory.lockAside(w.ws), [entryHash(b.lose)], "once");
-  } finally {
-    await w.h.close();
-  }
-});
-
-test("a station's `lock.put` with `keep` of the branch that won: its head named to every station; one from before (no `keep`) answered as before", async () => {
+test("a station receives the kept head after a fork with or without keep", async () => {
   const w = await world();
   try {
     const b = await branches(w.ws);
@@ -117,48 +96,24 @@ test("a station's `lock.put` with `keep` of the branch that won: its head named 
     // A station from before brings its chain: refused, the head said again.
     w.socket.send(JSON.stringify({ type: "lock.put", entries: [b.g, b.win] }));
     await w.state((l) => l?.hash === entryHash(b.lose));
-    assert.deepEqual(await w.directory.lockAside(w.ws), []);
     w.socket.send(JSON.stringify({ type: "lock.put", entries: [b.g, b.win], keep: true }));
-    await w.state((l) => l?.hash === entryHash(b.win));
-    assert.equal((await w.head()).hash, entryHash(b.win));
-    assert.deepEqual(await w.directory.lockAside(w.ws), [entryHash(b.lose)]);
+    await w.state((l) => l?.hash === entryHash(b.lose));
+    assert.equal((await w.head()).hash, entryHash(b.lose));
+    assert.deepEqual(await w.chain(), [b.g, b.lose].map(entryHash));
   } finally {
     await w.h.close();
   }
 });
 
-test("a record from before (its chain alone) reads as before, and follows a station's branch as one of today's", async () => {
+test("a record from before (its chain alone) reads as before, and rejects a conflicting branch", async () => {
   const w = await world();
   try {
     const b = await branches(w.ws);
     await w.directory.keepLockUnchecked(w.ws, [b.g, b.lose].map((e) => ({ seq: e.seq, entry: e, hash: entryHash(e) })));
     assert.deepEqual(await w.chain(), [b.g, b.lose].map(entryHash));
     assert.equal((await w.head()).hash, entryHash(b.lose));
-    assert.equal((await w.post([b.g, b.win], true)).status, 200);
-    assert.deepEqual(await w.chain(), [b.g, b.win].map(entryHash));
-  } finally {
-    await w.h.close();
-  }
-});
-
-test("bounded: at most ASIDE_MOST entries kept aside, the chain untouched", async () => {
-  const w = await world();
-  try {
-    const b = await branches(w.ws);
-    assert.equal((await w.post([b.g, b.win])).status, 200);
-    // (entries after the genesis by the signer of the one that lost, each losing to the one that won there)
-    const losers: LockEntry[] = [];
-    for (let i = 0; losers.length < ASIDE_MOST + 8; i++) {
-      const e = await b.signerOf(b.lose).entry(w.ws, b.g, "member", member(`m${i}`));
-      if (lockChain([b.g, b.win, e] as unknown as Entry[], entryHash(b.g)).hashes[1] === entryHash(b.win)) losers.push(e);
-    }
-    // (a few at a time: a device's post is of 8 KB at most, api.ts `body`)
-    for (let i = 0; i < losers.length; i += 8) {
-      const r = await w.post(losers.slice(i, i + 8), true);
-      assert.equal(r.status, 200, await r.text());
-    }
-    assert.equal((await w.directory.lockAside(w.ws)).length, ASIDE_MOST);
-    assert.deepEqual(await w.chain(), [b.g, b.win].map(entryHash));
+    assert.equal((await w.post([b.g, b.win], true)).status, 409);
+    assert.deepEqual(await w.chain(), [b.g, b.lose].map(entryHash));
   } finally {
     await w.h.close();
   }
@@ -190,7 +145,14 @@ test("a person's own lock: linear CAS rejects forks with 409 lock_conflict and i
     const won = personChain([first, added, x, y], ph(first)).hashes[2];
     const [win, lose] = won === ph(x) ? [x, y] : [y, x];
     const chain = async () => ((await (await alice("GET", "/v1/me/personal-lock")).json()) as any).entries.map(ph);
-    assert.equal((await alice("POST", "/v1/me/personal-lock", { entries: [first, added, lose], cas: true })).status, 200);
+    assert.equal((await alice("POST", "/v1/me/personal-lock", { entries: [first, added, lose] })).status, 200);
+    const other = personal(sub, b, 0, null, "genesis", { sub, device: { key: b.id, id: "bb".repeat(32), label: "b" } });
+    const replacement = await alice("POST", "/v1/me/personal-lock", { entries: [other] });
+    assert.equal(replacement.status, 409);
+    const body = await replacement.json() as any;
+    assert.equal(body.error, "lock_exists");
+    assert.equal(body.head.hash, ph(lose));
+    assert.deepEqual(body.entries, [first, added, lose]);
     // Conflicting fork is refused by strict linear CAS (409 lock_conflict) with the current chain.
     const conflict = await alice("POST", "/v1/me/personal-lock", { entries: [first, added, win], cas: true });
     assert.equal(conflict.status, 409, "strict CAS refuses conflicting branch");
@@ -200,6 +162,9 @@ test("a person's own lock: linear CAS rejects forks with 409 lock_conflict and i
     // Even if an old client sends `keep: true`, personal lock stays strictly linear.
     const keepRes = await alice("POST", "/v1/me/personal-lock", { entries: [first, added, win], keep: true });
     assert.equal(keepRes.status, 409);
+    const kept = await keepRes.json() as any;
+    assert.equal(kept.head.hash, ph(lose));
+    assert.deepEqual(kept.entries, [first, added, lose]);
     assert.deepEqual(await chain(), [first, added, lose].map(ph));
   } finally {
     await h.close();

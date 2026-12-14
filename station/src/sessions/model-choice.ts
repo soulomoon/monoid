@@ -25,6 +25,7 @@ export function candidates(profiles: Profile[], runtime: Runtime | null, leads =
   const out: Candidate[] = [];
   const seen = new Set<string>();
   for (const p of profiles) {
+    if (p.modelPolicy === "allowlist" && p.models.length === 0) continue;
     const runs = leads ? [p.model ?? p.models[0]].filter((m) => m !== undefined) : p.models;
     for (const r of p.runtimes) {
       if (runtime !== null && r !== runtime) continue;

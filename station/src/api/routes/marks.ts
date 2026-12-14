@@ -1,6 +1,7 @@
 // What a viewer marks on chats and sessions, written straight to the store (admin/mod.rs): read positions, names,
 // pins, keeping, dismissing, closing a card, widget states. What needs a running session (messages, archiving, stopping)
 // is the hub's (routes/hub.ts).
+import { checkWrite, members } from "../seen.ts";
 import { type Request, type Answer, codedError, codedRefusal, genericRefusal, segment, ok, Refused, input, saidRefusal, thrownAnswer } from "../request.ts";
 import type { Route, Tools } from "../admin.ts";
 import { STILLFAIL_SURFACE, cardOfEntry } from "../../store/rows.ts";
@@ -176,7 +177,8 @@ export const routes = ({ read, store, cardChoice }: Tools): Route[] => {
               const own = card === undefined || card === null ? undefined : cardChoice?.(card);
               const at = { thread: t.id, n, ts: asked?.ts ?? null };
               const why = own?.may(r.viewer, card, at) ?? null;
-              if (why !== null) throw new Refused(403, why);
+              if (why !== null) throw typeof why === "string" ? new Refused(403, why) : new Refused(403, why.message, { errorCode: why.errorCode });
+              checkWrite(s, members(s, r.viewer, t.id));
               if (!s.closeCard(viewer, t.id, n, option, r.lang, optionId || undefined)) throw saidRefusal(r.lang, 409, "station.admin.waitChanged");
               // (the part is told the card's own label and only an id the card gives that option, never the words a
               // device showed it in: an id asked for on a card from before ids decides nothing)

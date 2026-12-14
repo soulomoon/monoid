@@ -59,7 +59,7 @@ test("a newly published device reads only its owner's waiting secrets", () => {
       secrets.carry({ keeper: { boxes: [], held: [] }, unsaved });
       secrets.reboxed();
       const { box, cert, lock } = aliceBoxLock();
-      db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
+      db.prepare("INSERT INTO vault_box_signers(ws,device,signer,body) VALUES('w',?,?,?)").run(cert.device, cert.sig.key, JSON.stringify(cert));
       tracing = true;
       secrets.boxed(lock as never, cert);
       tracing = false;
@@ -86,7 +86,7 @@ test("an older handover can write its pending save after reboxing", () => {
       box: "", save: { kind: "token", name: "mine", modes: ["env"], hosts: [] }, sealed: [],
     }));
     const { box, cert, lock } = aliceBoxLock();
-    db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
+    db.prepare("INSERT INTO vault_box_signers(ws,device,signer,body) VALUES('w',?,?,?)").run(cert.device, cert.sig.key, JSON.stringify(cert));
     secrets.boxed(lock as never, cert);
     const saved = JSON.parse((db.prepare("SELECT body FROM vault_requests WHERE ws = 'w' AND id = 'mine'").get() as { body: string }).body);
     assert.deepEqual(JSON.parse(Buffer.from(openSeal(box.priv, saved.sealed[0].secret, saveContext("w", "mine"))).toString()), { value: "test-secret" });
@@ -125,7 +125,7 @@ test("a newly registered device looks up only the older handover's save ids", as
       for (let i = 0; i < others; i++) put(`other-${i}`, i % 2 ? "denied" : "pending", "bob@example.test");
       secrets.carry({ keeper: { boxes: [], held: [] }, unsaved: [["mine", { value: "test-secret" }]] });
       const { box, cert, lock } = aliceBoxLock();
-      db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
+      db.prepare("INSERT INTO vault_box_signers(ws,device,signer,body) VALUES('w',?,?,?)").run(cert.device, cert.sig.key, JSON.stringify(cert));
       tracing = true;
       secrets.boxed(lock as never, cert);
       tracing = false;
@@ -156,7 +156,7 @@ test("a device tells its owner's waiting requests in their existing order", () =
     const told: string[] = [];
     secrets.listen((r) => told.push(r.id));
     const { box, cert, lock } = aliceBoxLock();
-    db.prepare("INSERT INTO vault_boxes(ws,device,body) VALUES('w',?,?)").run(cert.device, JSON.stringify(cert));
+    db.prepare("INSERT INTO vault_box_signers(ws,device,signer,body) VALUES('w',?,?,?)").run(cert.device, cert.sig.key, JSON.stringify(cert));
     secrets.boxed(lock as never, cert);
     assert.deepEqual(told, ["a", "z"]);
     const before = db.prepare("SELECT total_changes() AS n").get() as { n: number };

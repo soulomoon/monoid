@@ -4,6 +4,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { Channels } from "../src/channels/channels.ts";
+import { ENTRY_COVERAGE } from "../src/db/logs.ts";
+import { entriesOf, heldIn } from "../src/station/channel-kinds.ts";
+import { Priority } from "../src/sync/scheduler.ts";
 import { Data, dbName } from "../src/data.ts";
 import type { SqlValue } from "../src/host.ts";
 import { NodeSql } from "../src/hosts/node-sql.ts";
@@ -43,6 +47,7 @@ test("a log's numbers, span and counts are read of its numbers alone, for entrie
     assert.equal(data.logNumbers(table, ST, id).length, 30);
   }
   sql.all = all;
+  assert.deepEqual(asked[0], [ENTRY_COVERAGE, [ST, 7]]);
   assert.equal(asked.length, 9, `${asked.length} reads`);
   for (const [q, params] of asked) {
     const plan = sql.all(`EXPLAIN QUERY PLAN ${q}`, params).map((r) => String(r[3]));
@@ -88,6 +93,8 @@ test("non-empty upgrading log tables defer LOG_NUMBERS index builds to the backg
   assert.deepEqual(createdOnOpen.map((q) => q.match(/(\w+_n) ON/)?.[1]), ["letter_n"], "only empty table index built synchronously on open");
   // Queries still work via PK fallback before background indexing completes.
   assert.deepEqual(data.logSpan("entry", ST, "7"), { min: 1, max: 20, count: 20 });
+  assert.equal(data.entryPresent(ST, "7", 20, 20), true);
+  assert.equal(data.entryPresent(ST, "7", 21, 30), false);
   assert.equal(data.logCount("transcript", ST, "k1", 2, 5), 4);
   assert.equal(data.logNumbers("entry", ST, "7").length, 20);
   // Background step creates the remaining indexes after first views.
@@ -97,9 +104,12 @@ test("non-empty upgrading log tables defer LOG_NUMBERS index builds to the backg
   assert.deepEqual(made, ["entry_n", "letter_n", "transcript_n"]);
   for (const [q, params] of [
     ["SELECT min(n), max(n), count(*) FROM entry WHERE station = ? AND thread = ?", [ST, 7]],
+    [ENTRY_COVERAGE, [ST, 7]],
+    ["SELECT 1 FROM entry WHERE station = ? AND thread = ? AND n BETWEEN ? AND ? LIMIT 1", [ST, 7, 2, 8]],
     ["SELECT i FROM transcript WHERE station = ? AND session = ? ORDER BY i", [ST, "k1"]],
   ] as [string, readonly SqlValue[]][]) {
     const plan = sql.all(`EXPLAIN QUERY PLAN ${q}`, params).map((r) => String(r[3]));
+    if (q === ENTRY_COVERAGE) assert.equal(plan.filter((p) => p.includes("USING COVERING INDEX entry_n")).length, 3, plan.join("; "));
     assert.ok(plan.some((p) => /USING COVERING INDEX (entry|transcript)_n\b/.test(p)), `${q}: ${plan.join("; ")}`);
   }
   runner.shutdown();
@@ -161,6 +171,78 @@ test("a cut below where a window's kept numbers start lets them go: the next win
   assert.equal(data.logRange("entry", ST, "7", 72, 121).size, 50);
   assert.deepEqual(numbersRead.slice(1), [50], "a new item after it: none read again");
   assert.deepEqual(data.logSpan("entry", ST, "7"), { min: 1, max: 121, count: 121 });
+  sql.all = all;
+  runner.shutdown();
+});
+
+test("entry coverage counts zero, keeps empty and sparse spans and reuses a window for presence", async () => {
+  const sql = new NodeSql(new DatabaseSync(":memory:"), true);
+  const { data, runner } = await opened(sql);
+  data.putItems("entry", ST, "7", [[0, { n: 0 }]]);
+  data.putItems("entry", ST, "8", [[0, { n: 0 }], [4, { n: 4 }]]);
+  data.putItems("entry", ST, "10", [[1, { n: 1 }], [2, { n: 2 }]]);
+  await run(data.written);
+  assert.deepEqual(sql.all(ENTRY_COVERAGE, [ST, 9]), []);
+  const asked: string[] = [];
+  const all = sql.all.bind(sql);
+  sql.all = () => { throw new Error("coverage read failed"); };
+  assert.throws(() => data.logSpan("entry", ST, "10"), /coverage read failed/);
+  sql.all = (q, params) => {
+    asked.push(q);
+    return all(q, params);
+  };
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(data.logSpan("entry", ST, "10"), { min: 1, max: 2, count: 2 });
+    assert.equal(data.logSpan("entry", ST, "9"), null);
+    assert.deepEqual(data.logSpan("entry", ST, "7"), { min: 0, max: 0, count: 1 });
+    assert.deepEqual(data.logSpan("entry", ST, "8"), { min: 0, max: 4, count: 2 });
+  }
+  assert.deepEqual(asked, Array(4).fill(ENTRY_COVERAGE));
+  assert.equal(data.entryPresent(ST, "7", 0, 0), true);
+  assert.equal(data.entryPresent(ST, "8", 1, 3), false);
+  assert.equal(data.entryPresent(ST, "8", 1, 4), true);
+  assert.equal(data.logCount("entry", ST, "8", 0, 4), 2);
+  data.logRange("entry", ST, "8", 2, 4);
+  asked.length = 0;
+  assert.equal(data.entryPresent(ST, "8", 2, 3), false);
+  assert.equal(data.entryPresent(ST, "8", 4, 4), true);
+  assert.deepEqual(asked, []);
+  assert.equal(data.entryPresent(ST, "8", 0, 1), true);
+  assert.equal(asked.length, 1, "below the window, ask SQLite");
+  data.logNumbers("entry", ST, "8");
+  asked.length = 0;
+  assert.equal(data.entryPresent(ST, "8", 0, 4), true);
+  assert.deepEqual(data.logSpan("entry", ST, "8"), { min: 0, max: 4, count: 2 });
+  assert.deepEqual(asked, []);
+  sql.all = all;
+  runner.shutdown();
+});
+
+test("a held push asks only for its key and a batch checks for the first entry in its gap", async () => {
+  const sql = new NodeSql(new DatabaseSync(":memory:"), true);
+  const { data, runner } = await opened(sql);
+  data.putItems("entry", ST, "7", [[1, { n: 1 }], [5, { n: 5 }]]);
+  await run(data.written);
+  const unexpected = (): never => assert.fail("unexpected station work");
+  const channels = new Channels(heldIn(data), {
+    read: unexpected, reached: unexpected, enqueue: unexpected, later: unexpected,
+    now: unexpected, firstWaiting: unexpected, turn: unexpected, answered: () => {},
+  });
+  const asked: [string, readonly SqlValue[]][] = [];
+  const all = sql.all.bind(sql);
+  sql.all = (q, params) => {
+    if (q.includes("FROM entry ")) asked.push([q, params ?? []]);
+    return all(q, params);
+  };
+  const c = entriesOf(ST, 7);
+  await run(channels.pushed(c, 5, Priority.focused));
+  assert.deepEqual(asked, [["SELECT 1 FROM entry WHERE station = ? AND thread = ? AND n = ?", [ST, 7, 5]]]);
+  for (const n of [5, 3]) {
+    const batch = channels.batchedAs(c, { from: 2, to: 4 });
+    batch.took({ _tag: "Success", success: { entries: [{ n }] } });
+    assert.equal(batch.progressed, n === 3);
+    assert.deepEqual(asked.at(-1), ["SELECT 1 FROM entry WHERE station = ? AND thread = ? AND n BETWEEN ? AND ? LIMIT 1", [ST, 7, 2, 4]]);
+  }
   sql.all = all;
   runner.shutdown();
 });

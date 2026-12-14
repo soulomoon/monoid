@@ -185,6 +185,9 @@ struct Opening {
   mut failure : Option[effect::EffectError]
   mut span : Option[Span]
   mut round : Option[DialRound]
+  // the wake it was dialled in (`woke.gen`, `mesh.ts` `openingWakeGen`): a timeout across a later wake says nothing
+  // of the ways
+  mut wake_gen : Int
 }
 
 fn Opening::new(
@@ -205,6 +208,7 @@ fn Opening::new(
     failure: None,
     span: None,
     round: None,
+    wake_gen: 0,
   }
 }
 
@@ -238,6 +242,7 @@ pub struct Mesh {
   mut held : Array[HeldWait]
   fibers : effect::EffectScope
   links : Map[String, Opening]
+  by_peer : Map[String, PeerLinks]
   mut live : Array[Link]
   mut change : effect::Deferred[Unit]
   racing : Map[String, Race]
@@ -255,6 +260,9 @@ pub struct Mesh {
   relay_timeouts : Map[String, Int]
   mut network_generation : Int
   pinned : Map[String, Pinned]
+  // each pinned key's public half in hex, by its seed in hex (`relay_token.pion` `ed25519_public_key_hex`), let go of
+  // with `pinned`
+  pinned_pub_hex : Map[String, String]
   // the relays of each fence a station was dialled in (`fence`), by the fence
   fences : Map[String, Array[String]]
   mut dialing : Int
@@ -265,6 +273,11 @@ pub struct Mesh {
   clock : WallClock
   speeds : Map[String, Map[String, Speed]]
   speeds_key : String
+  // at or before when the soonest of `speeds` expires (`speed_ttl`): 0 with none; earlier only costs a sweep for none
+  mut next_speed_expiry : Int64
+  // whether `speeds` are being written (`keep_speeds`), and whether they changed since that write read them
+  mut speeds_saving : Bool
+  mut speeds_dirty : Bool
   came_by : Map[String, Int]
   days : Map[String, Day]
   days_key : String
@@ -289,6 +302,7 @@ pub struct Mesh {
   hot : Hot
   // on-demand places, their holds and idle timers (`lease.pion`), and whether the program is in the background
   leases : Map[String, Lease]
+  demand_counts : Map[String, Int]
   mut background : Bool
   // Shared by the links. Empty it during close to break the reference cycle.
   owner : Array[Option[Mesh]]
@@ -432,6 +446,7 @@ pub fn Mesh::make_k(
                     held: [],
                     fibers: sh.rt.new_scope(),
                     links: Map::new(),
+                    by_peer: Map::new(),
                     live: [],
                     change: effect::Deferred::new(),
                     racing: Map::new(),
@@ -449,6 +464,7 @@ pub fn Mesh::make_k(
                     relay_timeouts: Map::new(),
                     network_generation: 0,
                     pinned: Map::new(),
+                    pinned_pub_hex: Map::new(),
                     fences: Map::new(),
                     dialing: 0,
                     way_dials: Map::new(),
@@ -458,6 +474,10 @@ pub fn Mesh::make_k(
                     clock: clk,
                     speeds: speeds_map,
                     speeds_key: speeds_key_v,
+                    // (those kept are swept at the first speed noted, which finds the soonest)
+                    next_speed_expiry: if speeds_map.length() > 0 { 1L } else { 0L },
+                    speeds_saving: false,
+                    speeds_dirty: false,
                     came_by: Map::new(),
                     days: days_map,
                     days_key: days_key_v,
@@ -477,6 +497,7 @@ pub fn Mesh::make_k(
                     linked_ended: Map::new(),
                     hot: Hot::new(),
                     leases: Map::new(),
+                    demand_counts: Map::new(),
                     background: false,
                     owner: [None],
                   }
@@ -718,11 +739,14 @@ fn Mesh::dial(
     Some(op) =>
     match op.result {
       Some(Opened::Open(before)) => self.count(place.peer, before)
+      // (one still dialled is put out as it is replaced: its span said cancelled, its waiters failed, its dials ended)
+      None => cancel_opening(op)
       _ => ()
     }
     None => ()
   }
   let opening = Opening::new(place, credentials, fresh)
+  opening.wake_gen = self.woke.gen
   opening.round = Some(self.start_dial_round(place))
   let sp = self.span("mesh.connect", place.peer, parent=traceparent())
   let own = sp.own_fn
@@ -738,7 +762,7 @@ fn Mesh::dial(
   }
   own("relay", SpanValue::Str(self.relay_status(self.endpoint)))
   opening.span = Some(sp)
-  self.links.set(pk, opening)
+  self.set_opening(opening)
   if self.hot.hot.contains(place.peer) {
     self.relax_station(place.peer)
   }
@@ -832,12 +856,17 @@ fn Mesh::dialled(
         None => e
       }
       self.connect_said(place, opening, effect::Exit::Failed(eff), beside)
-      match opening_timeout_of(eff) {
-        Some(connected) => {
-          if !connected {
-            self.stuck = true
+      match opening_timeout_info(eff) {
+        Some((connected, frozen)) => {
+          // (a timeout frozen with the process, or across a wake, says nothing of the ways: neither stuck nor its
+          // straight addresses unanswered, `mesh.ts` `frozenOrWoken`)
+          let frozen_or_woken = frozen || self.woke.gen != opening.wake_gen
+          if !connected && !frozen_or_woken {
+            self.mark_stuck(self.endpoint, opening.wake_gen)
           }
-          self.note_dial(place, true)
+          if !frozen_or_woken {
+            self.note_dial(place, true)
+          }
           let err = failed("no_answer")
           opening.result = Some(Opened::Failed(err, true))
           let _ = opening.done.fail(err)
@@ -934,6 +963,40 @@ pub fn Mesh::drop_link(self : Mesh, peer : String, link_scope : String = "", rea
   self.let_go(place, reason)
 }
 
+// An opening still dialled, put out (let go of, or replaced by a new dial): its `mesh.connect` span is said cancelled and
+// failed as a `mesh` error, never ended as a dial that came through (`mesh.ts` `connect`: `failedIn(span, unreached({
+// message: "dial cancelled" }))`), its waiters failed and its dials interrupted.
+fn cancel_opening(opening : Opening) -> Unit {
+  if opening.result.is_some() {
+    return
+  }
+  match opening.span {
+    Some(sp) => {
+      opening.span = None
+      let own = sp.own_fn
+      let fail = sp.fail_fn
+      let set = sp.set_fn
+      let end = sp.end_fn
+      own("cancelled", SpanValue::Flag(true))
+      fail()
+      set("error.type", SpanValue::Str("mesh"))
+      end()
+    }
+    None => ()
+  }
+  let e = failed("closed")
+  opening.result = Some(Opened::Failed(e, false))
+  let _ = opening.done.fail(e)
+  match opening.first {
+    Some(f) => f.interrupt()
+    None => ()
+  }
+  match opening.hedge {
+    Some(f) => f.interrupt()
+    None => ()
+  }
+}
+
 fn Mesh::let_go(self : Mesh, place : Place, reason : String) -> Unit {
   let pk = place.map_key()
   let opening = match self.links.get(pk) {
@@ -942,27 +1005,7 @@ fn Mesh::let_go(self : Mesh, place : Place, reason : String) -> Unit {
   }
   let mut open_uid = -1
   match opening.result {
-    None => {
-      match opening.span {
-        Some(sp) => {
-          opening.span = None
-          let end = sp.end_fn
-          end()
-        }
-        None => ()
-      }
-      let e = failed("closed")
-      opening.result = Some(Opened::Failed(e, false))
-      let _ = opening.done.fail(e)
-      match opening.first {
-        Some(f) => f.interrupt()
-        None => ()
-      }
-      match opening.hedge {
-        Some(f) => f.interrupt()
-        None => ()
-      }
-    }
+    None => cancel_opening(opening)
     Some(Opened::Open(link)) => {
       open_uid = link.uid
       self.count(place.peer, link)
@@ -970,7 +1013,7 @@ fn Mesh::let_go(self : Mesh, place : Place, reason : String) -> Unit {
     }
     Some(Opened::Failed(_, _)) => ()
   }
-  self.links.remove(pk)
+  self.remove_opening(pk)
   self.relax_station(place.peer)
   match self.ways_of.get(pk) {
     Some(ws) => {
@@ -1046,7 +1089,7 @@ fn Mesh::renew_k(self : Mesh, link : Link, k : (effect::Exit[Unit]) -> Unit) -> 
         effect::Exit::Succeeded(true) => k(effect::Exit::Succeeded(()))
         effect::Exit::Succeeded(false) => {
           let cf = link.credentials
-          cf(self.id, false, fn(cex : effect::Exit[Presented]) -> Unit {
+          cf(link.device_id, false, fn(cex : effect::Exit[Presented]) -> Unit {
             match cex {
               effect::Exit::Interrupted => k(effect::Exit::Interrupted)
               effect::Exit::Failed(_) => {
@@ -1322,7 +1365,7 @@ pub fn Mesh::close_k(self : Mesh, k : (effect::Exit[Unit]) -> Unit) -> Unit {
       None => ()
     }
   }
-  self.links.clear()
+  self.clear_openings()
   for i in 0..<openings.length() {
     let op = openings[i]
     match op.span {
@@ -1367,6 +1410,7 @@ pub fn Mesh::close_k(self : Mesh, k : (effect::Exit[Unit]) -> Unit) -> Unit {
   self.dead_relays.clear()
   self.relay_timeouts.clear()
   self.pinned.clear()
+  self.pinned_pub_hex.clear()
   self.ways_of.clear()
   self.retiring.clear()
   let taken = self.incomings

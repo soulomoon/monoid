@@ -17,7 +17,7 @@
 // 2026-11-21: an account gets at most 3 VMs of one GPU at a time (a 4th is refused, 412), each GPU counted apart; one
 // starts in about 5 s; starting and stopping often is not limited; H100 and A100 answer 503 (Google has none free).
 //
-//   node colab-sandbox.mjs run '<json>'   {pool, gpu, chat, command, cwd, ports, lostFile, back, bridge, accounts}
+//   node colab-sandbox.mjs run '<json>'   {pool, gpu, chat, ws, command, cwd, ports, lostFile, back, bridge, accounts}
 //   node colab-sandbox.mjs reap '<json>'  {pool, accounts}
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -164,8 +164,10 @@ function normalizeAccounts(accounts) {
 
 /// A VM of `gpu` for `chat`, held by this process: the chat's own when it has one free (what its tasks left there is
 /// still there), else any free one of the GPU, else a new one on the account holding fewest, else it waits its turn
-/// (first come, first served, for each GPU). Returns the VM's name and account.
-export function acquire(pool, gpu, chat, accounts, io, waitMs = WAIT_MS) {
+/// (first come, first served, for each GPU). Returns the VM's name and account. `ws`: the chat's workspace ("": the
+/// station's home one), written with it: a VM's chat is told only to that workspace's viewers (accounts/colab.ts
+/// `colabPoolHeld`).
+export function acquire(pool, gpu, chat, accounts, io, waitMs = WAIT_MS, ws = "") {
   const list = normalizeAccounts(accounts);
   if (list.length === 0) {
     throw new Error("no Google Colab account is available for this workspace: add one in Settings → Profiles → Add Account → Google → Google Colab (设置 → Profiles → 添加账号 → Google → Google Colab), then start the task again");
@@ -189,7 +191,7 @@ export function acquire(pool, gpu, chat, accounts, io, waitMs = WAIT_MS) {
         const leave = () => { st.queue = st.queue.filter((q) => q.ticket !== ticket); };
         if (free.length > 0) {
           const [vm, v] = free[0];
-          Object.assign(v, { holder: process.pid, chat, used: now });
+          Object.assign(v, { holder: process.pid, chat, ws, used: now });
           leave();
           return { vm, account: v.account, reused: true, nodeReady: v.nodeReady === true };
         }
@@ -198,7 +200,7 @@ export function acquire(pool, gpu, chat, accounts, io, waitMs = WAIT_MS) {
         if (open.length === 0) return { wait: 0 };
         const chosen = open.reduce((a, b) => (held(b.id) < held(a.id) ? b : a));
         const vm = `${gpu.toLowerCase()}-${randomBytes(4).toString("hex")}`;
-        st.vms[vm] = { account: chosen.id, gpu, state: "starting", holder: process.pid, chat, used: now, started: now };
+        st.vms[vm] = { account: chosen.id, gpu, state: "starting", holder: process.pid, chat, ws, used: now, started: now };
         leave();
         return { vm, account: chosen.id, start: true };
       });
@@ -496,7 +498,7 @@ async function runTask(o) {
   ensureCli(o.pool);
   ensureKey(o.pool);
   const io = realIo(o.pool);
-  const { vm, account, authFile, nodeReady } = acquire(o.pool, o.gpu, o.chat, o.accounts, io);
+  const { vm, account, authFile, nodeReady } = acquire(o.pool, o.gpu, o.chat, o.accounts, io, WAIT_MS, typeof o.ws === "string" ? o.ws : "");
   try {
     syncKeyring(o.pool, { id: account, authFile });
     const sock = ensureControlMaster(o.pool, vm, account, io);

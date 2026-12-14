@@ -379,9 +379,7 @@ export class DirectoryHub {
       station,
     );
     if (!member || !this.urlForWorkspace(member.hub_enabled)) return { error: "station_not_member" } as const;
-    const binding = this.#db.one("SELECT l4es_url, l4es_org_id, wake_token FROM workspace_l4es WHERE workspace = ?", workspace);
-    if (!binding) return { error: "l4es_not_bound" } as const;
-    return { url: binding.l4es_url as string, org_id: binding.l4es_org_id as number, wake_token: binding.wake_token as string };
+    return this.#host.managedWakeTarget(workspace, station);
   }
 
   /** Toggles a workspace on or off the Hub allowlist from the Admin Console, immediately pushing to stations & members. */

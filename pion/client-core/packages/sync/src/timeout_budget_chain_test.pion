@@ -1,0 +1,553 @@
+// The timers of a request's way through the core, held against each other across layers, on the production values:
+// a station request's caller (`station_request.pion` `read_idle_bounds`), the Hub's stream head and keepalive
+// (`hub_wire.pion`), the P2P link's dial (`mesh::connect_timeout_ms`), and a chat's read (`cc_read_recovery.pion`
+// `PUT /threads/:id/read`). Each layer gives up before the one above it stops waiting for it, so what one layer could
+// not carry is carried by the next instead of the caller giving up first (the 20 s-before-30 s inversion of a file's
+// read, #11228), and a Hub socket whose upstream died while its downstream still talks is found out and gone around
+// within a bound. Seeded on the virtual clock (`effect::Runtime::new_seeded`, the scripted Hub of
+// `chaos_hub_wire_test.pion`); every invariant is a `panic`, kept under `--release`.
+import "base_codec"
+import "effect"
+import "mesh"
+
+/// The one seed each case here runs alone where set (`Some(n)`), to replay what a failure names; `None`: all of them.
+let BUDGET_SEED : Option[Int] = None
+
+fn tb_must(ok : Bool, what : String) -> Unit {
+  if !ok { panic("timeout budget chain: " + what) }
+}
+
+/// Most a half-dead socket (upstream gone, downstream still heard) stays in use: a keepalive wake after its last answered
+/// probe sends one, the next finds it unanswered and sends one more under suspicion, which its grace lets go.
+fn tb_half_dead_found_ms() -> Int {
+  2 * HUB_PING_MS + HUB_PROBE_GRACE_MS
+}
+
+/// Most a half-dead socket whose downstream still bursts (`HUB_PROBE_BUSY_BYTES` a grace and more) stays in use: as
+/// `tb_half_dead_found_ms`, but the probe under suspicion is held while the burst comes, `HUB_PING_MS` at most. Past a
+/// read's `JSON_IDLE_MS`, and accepted so: every request asked of it meanwhile still gives up its head at
+/// `HUB_REQ_TIMEOUT_MS` and goes on the P2P link (`tb_half_dead_run`'s second invariant holds as with drips alone), so
+/// only a read whose head had come before its upstream died waits on its body that long; and a socket busy carrying a
+/// burst is far likelier a healthy one whose `pong` waits behind it (what this bound pays for) than a half-dead one.
+fn tb_half_dead_busy_found_ms() -> Int {
+  3 * HUB_PING_MS
+}
+
+test "timeout budget chain: every layer gives up before the one above it stops waiting, on the production timers" {
+  // (a station read's head: the caller waits past the Hub's own head deadline, then a whole P2P dial more)
+  for read in [("GET", "/files/peek?path=a", false), ("HEAD", "/files/raw?path=a", false), ("GET", "/threads/7/entries", true), ("PUT", "/threads/7/read", true)] {
+    let (m, p, json) = read
+    let (head_ms, body_ms) = read_idle_bounds(m, p, json)
+    let what = m + " " + p
+    tb_must(head_ms > HUB_REQ_TIMEOUT_MS, what + ": its caller waits " + head_ms.to_string() + " ms for a head, not past the Hub's " + HUB_REQ_TIMEOUT_MS.to_string() + " ms")
+    tb_must(head_ms - HUB_REQ_TIMEOUT_MS >= mesh::connect_timeout_ms, what + ": after the Hub gives up, " + (head_ms - HUB_REQ_TIMEOUT_MS).to_string() + " ms are left for a P2P dial of " + mesh::connect_timeout_ms.to_string() + " ms")
+    tb_must(body_ms > 0 && body_ms <= head_ms, what + ": a body's silence is bounded by its head's")
+  }
+  // (a write's head may take as long as it takes: never cut while its station may still be doing it)
+  let (write_head, write_body) = read_idle_bounds("POST", "/sessions", false)
+  tb_must(write_head == 0 && write_body == BODY_IDLE_MS, "a write's head is never cut, its body bounded")
+  // (a preview's page is not a read the Hub falls back for: no head bound of its own)
+  tb_must(read_idle_bounds("GET", "/preview/a/b", false).0 == 0, "a preview's page head is not bounded as a read's")
+  // (a Hub socket's opening fits within the shared pre-head budget a request gives it: grant, then handshake)
+  tb_must(HUB_TOKEN_MS < HUB_REQ_TIMEOUT_MS && HUB_HANDSHAKE_MS < HUB_REQ_TIMEOUT_MS && HUB_OPEN_MS <= HUB_HANDSHAKE_MS, "a Hub socket's grant and handshake each fit the request's 30 s")
+  // (a half-dead socket is found out before a caller watching a read through it gives up on it)
+  tb_must(tb_half_dead_found_ms() < JSON_IDLE_MS, "a half-dead socket found out in " + tb_half_dead_found_ms().to_string() + " ms, past a read's " + JSON_IDLE_MS.to_string() + " ms")
+  // (a probe's grace is shorter than the keepalive it answers, so suspicion settles before the next wake)
+  tb_must(HUB_PROBE_GRACE_MS < HUB_PING_MS && HUB_PING_MS < HUB_REQ_TIMEOUT_MS, "probe grace < keepalive < request deadline")
+}
+
+// ── A half-dead Hub socket on the production timers ──
+
+struct TbReq {
+  kind : String
+  at : Int64
+  mut took : Int64
+  mut result : String
+}
+
+/// One request of `kind` asked now through the wrapped station, its end and time kept in `r`.
+fn tb_launch(cx : Cx, r : TbReq) -> Unit {
+  let id = cx.reqs.length()
+  let req = CxReq::{ id, kind: r.kind, done: 0, result: "", headed: false }
+  cx.reqs.push(req)
+  let settle = fn(what : String) -> Unit {
+    req.done += 1
+    req.result = what
+    r.result = what
+    r.took = cx.rt.now() - r.at
+    if req.done > 1 { cx.violations.push("request " + id.to_string() + " (" + r.kind + ") settled twice") }
+  }
+  let said = fn(ex : effect::Exit[Unit]) -> String {
+    match ex { effect::Exit::Succeeded(_) => "ok"; effect::Exit::Failed(e) => "failed " + effect::effect_error_to_string(e); effect::Exit::Interrupted => "interrupted" }
+  }
+  let tr = cx.station.transport()
+  let streams = cx.station.streams()
+  let ev = cx.station.event_stream()
+  let _ = cx.rt.fork_quiet_named("tb-req", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    match r.kind {
+      "get" | "post" | "post-idem" => {
+        let m = if r.kind == "get" { "GET" } else { "POST" }
+        let hs : Array[(String, String)] = if r.kind == "post-idem" { [("idempotency-key", "k" + id.to_string())] } else { [] }
+        (tr.request_k)(m, "/overview?r=" + id.to_string(), hs, "b".to_bytes(), fn(ex : effect::Exit[HttpReply]) -> Unit {
+          settle(match ex { effect::Exit::Succeeded(rep) => "status " + rep.status.to_string(); effect::Exit::Failed(e) => "failed " + effect::effect_error_to_string(e); effect::Exit::Interrupted => "interrupted" })
+          k(effect::Exit::Succeeded(()))
+        })
+      }
+      "read" => (streams.read_k)("GET", "/files/peek?r=" + id.to_string(), [], Bytes::new(0), fn(_s, _h) {}, fn(_p) {}, fn(ex : effect::Exit[Unit]) -> Unit {
+        settle(said(ex))
+        k(effect::Exit::Succeeded(()))
+      })
+      _ => {
+        let path = if r.kind == "events-cold" { "/events?r=" + id.to_string() } else { "/events?since=5&r=" + id.to_string() }
+        (ev.open_k)(path, [], fn(_h) {}, fn(_p) {}, fn(ex : effect::Exit[Unit]) -> Unit {
+          settle(said(ex))
+          k(effect::Exit::Succeeded(()))
+        })
+      }
+    }
+  })
+}
+
+/// The scripted Hub answering everything on its healthy sockets, and nothing that comes up a dead one, where it drips
+/// a station's life down every turn (what a socket whose sending half died still hears).
+fn tb_turn(cx : Cx, dead : Map[Int64, Bool]) -> Unit {
+  tb_turn_with(cx, dead, false)
+}
+
+/// `tb_turn`, a dead socket's downstream bursting (`busy`: a frame of 40 KB a turn beside the station's life, what keeps a
+/// probe held by `HUB_PROBE_BUSY_BYTES` on the steps of these runs) or only dripping.
+fn tb_turn_with(cx : Cx, dead : Map[Int64, Bool], busy : Bool) -> Unit {
+  cx.pump()
+  while cx.pending_opens.length() > 0 { cx.answer_open(true); cx.pump() }
+  while cx.pending_sends.length() > 0 { cx.ack_send(true, false); cx.pump() }
+  for s in cx.live_socks() {
+    if dead.contains(s.handle) {
+      // (what the client sent up never arrived: no pong, no head, no reset)
+      s.queue.clear()
+      s.opens.clear()
+      s.partial.clear()
+      s.queue.push((base_codec::json_obj([("text", base_codec::json_str("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"s\",\"status\":\"online\",\"mode\":\"resident\",\"at\":0}"))]), None))
+      let _ = cx.deliver(s)
+      cx.pump()
+      s.queue.clear()
+      if busy {
+        s.queue.push((base_codec::json_obj([("text", base_codec::json_str(tb_burst_frame()))]), None))
+        let _ = cx.deliver(s)
+        cx.pump()
+        s.queue.clear()
+      }
+    } else {
+      while s.opens.length() > 0 || s.partial.length() > 0 { cx.respond(s, false) }
+      while cx.deliver(s) { cx.pump() }
+    }
+  }
+}
+
+/// A frame of a burst: 40 KB of replayed events no one reads.
+fn tb_burst_frame() -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"type\":\"replayed\",\"pad\":\"")
+  for _ in 0..<40000 { sb.write_string("x") }
+  sb.write_string("\"}")
+  sb.to_string()
+}
+
+fn tb_half_dead_run(seed : Int) -> Option[String] {
+  tb_half_dead_run_with(seed, false)
+}
+
+fn tb_half_dead_busy_run(seed : Int) -> Option[String] {
+  tb_half_dead_run_with(seed, true)
+}
+
+fn tb_half_dead_run_with(seed : Int, busy : Bool) -> Option[String] {
+  let cx = Cx::new(seed)
+  let rng = cx.rt.rng
+  // (healthy first: a socket up, a read served over it, a keepalive's probe answered)
+  let warm = TbReq::{ kind: "get", at: cx.rt.now(), took: -1L, result: "" }
+  tb_launch(cx, warm)
+  let healthy : Map[Int64, Bool] = Map::new()
+  for _ in 0..<40 {
+    tb_turn(cx, healthy)
+    cx.rt.advance(1000)
+  }
+  if warm.result != "status 200" { return Some("the healthy socket did not serve the first read: " + warm.result + " " + cx.dump()) }
+  let socks = cx.live_socks()
+  if socks.length() != 1 { return Some("one healthy socket before its upstream dies, not " + socks.length().to_string()) }
+  // Upstream dies at a seeded point of the keepalive's cycle.
+  cx.rt.advance(rng.between(0, HUB_PING_MS))
+  tb_turn(cx, healthy)
+  let bad = cx.live_socks()[0]
+  let dead : Map[Int64, Bool] = Map::new()
+  dead.set(bad.handle, true)
+  let died = cx.rt.now()
+  // Six requests of every kind asked at seeded points of the next 50 s; the clock in seeded steps of up to 1.5 s.
+  let kinds = ["get", "read", "events-cold", "events-since", "post-idem", "post"]
+  let reqs : Array[TbReq] = []
+  let due : Array[Int64] = []
+  for i in 0..<kinds.length() {
+    let j = rng.below(kinds.length() - i) + i
+    let t = kinds[i]
+    kinds[i] = kinds[j]
+    kinds[j] = t
+  }
+  for _ in 0..<kinds.length() { due.push(died + rng.between(0, 50000).to_int64()) }
+  let step_most = 1500
+  let mut closed_at = -1L
+  while cx.rt.now() - died < 120000L {
+    for i in 0..<kinds.length() {
+      if reqs.length() == i && due[i] <= cx.rt.now() {
+        let r = TbReq::{ kind: kinds[i], at: cx.rt.now(), took: -1L, result: "" }
+        reqs.push(r)
+        tb_launch(cx, r)
+      }
+    }
+    tb_turn_with(cx, dead, busy)
+    if closed_at < 0L && bad.told_close { closed_at = cx.rt.now() }
+    if cx.violations.length() > 0 { return Some("violations: " + cx.violations.join(" | ")) }
+    let mut all_done = reqs.length() == kinds.length()
+    for r in reqs { if r.took < 0L { all_done = false } }
+    if all_done && closed_at >= 0L { break }
+    cx.rt.advance(rng.between(50, step_most))
+  }
+  // 1. The socket is found out within its bound from its upstream dying, the drips never standing in for an answer.
+  let bound = (if busy { tb_half_dead_busy_found_ms() } else { tb_half_dead_found_ms() }).to_int64() + step_most.to_int64()
+  if closed_at < 0L { return Some("the half-dead socket was never let go of: " + cx.dump()) }
+  if closed_at - died > bound { return Some("the half-dead socket let go of " + (closed_at - died).to_string() + " ms after its upstream died, past " + bound.to_string()) }
+  // 2. Every request settles, none held past the Hub's own head deadline (then its P2P link's answer, at once).
+  let worst : Array[Int64] = [0L]
+  for r in reqs {
+    if r.took < 0L { return Some(r.kind + " asked at +" + (r.at - died).to_string() + " ms never settled: " + cx.dump()) }
+    if r.took > worst[0] { worst[0] = r.took }
+    let most = HUB_REQ_TIMEOUT_MS.to_int64() + step_most.to_int64()
+    if r.took > most { return Some(r.kind + " asked at +" + (r.at - died).to_string() + " ms took " + r.took.to_string() + " ms, past the Hub's head deadline") }
+    // (what may be done again goes on the P2P link (`status 299`), or on the socket that replaced the dead one; a write
+    // that may have been done ends, its outbox's to ask again)
+    let carried = r.result == "status 299" || r.result == "status 200" || r.result == "ok"
+    if r.kind != "post" && !carried { return Some(r.kind + " asked at +" + (r.at - died).to_string() + " ms ended " + r.result + " instead of carried on") }
+    if r.kind == "post" && !(carried || r.result == "failed Custom(hub_unavailable)" || r.result == "failed Custom(hub_timeout)") {
+      return Some("a write ended " + r.result)
+    }
+  }
+  // 3. Nothing torn: once all is settled the books of every socket balance, and the pool still serves.
+  let after = TbReq::{ kind: "get", at: cx.rt.now(), took: -1L, result: "" }
+  tb_launch(cx, after)
+  for _ in 0..<40 {
+    tb_turn_with(cx, dead, busy)
+    if after.took >= 0L { break }
+    cx.rt.advance(1000)
+  }
+  if after.result != "status 200" { return Some("the replacement socket did not serve the next read: " + after.result + " " + cx.dump()) }
+  for url in cx.pool.links.keys() {
+    let link = cx.pool.links[url]
+    if link.streams.keys().length() != 0 || !hub_writer_free(link) || link.cold_events.available() != 8 {
+      return Some("leaked after settle: " + cx_link_report(link))
+    }
+  }
+  if cx.rt.defects.length() > 0 { return Some("defects: " + cx.rt.defects.join(" | ")) }
+  None
+}
+
+test "timeout budget chain: a half-dead Hub socket on the production timers is let go of within its bound and every request asked meanwhile settles within the Hub's head deadline" {
+  effect::for_seeds_with(24, BUDGET_SEED, tb_half_dead_run)
+}
+
+test "timeout budget chain: a half-dead Hub socket whose downstream still bursts is let go of within its own bound and every request asked meanwhile still settles within the Hub's head deadline" {
+  effect::for_seeds_with(24, BUDGET_SEED, tb_half_dead_busy_run)
+}
+
+// ── The first head a socket misses ──
+
+/// Most a half-dead socket stays in use once a request has gone up it: its head's deadline, then one probe's grace
+/// (`SharedHubLink::suspect_on_timeout`), never a whole keepalive wake more (`tb_half_dead_found_ms`).
+fn tb_first_timeout_found_ms() -> Int {
+  HUB_REQ_TIMEOUT_MS + HUB_PROBE_GRACE_MS
+}
+
+/// The scripted Hub as `tb_turn`, but leaving every stream whose path names `held` without a head on a healthy socket
+/// (a station that answers one stream slowly) while it answers its probes.
+fn tb_turn_holding(cx : Cx, dead : Map[Int64, Bool], held : String) -> Unit {
+  cx.pump()
+  while cx.pending_opens.length() > 0 { cx.answer_open(true); cx.pump() }
+  while cx.pending_sends.length() > 0 { cx.ack_send(true, false); cx.pump() }
+  for s in cx.live_socks() {
+    if dead.contains(s.handle) {
+      s.queue.clear()
+      s.opens.clear()
+      s.partial.clear()
+      s.queue.push((base_codec::json_obj([("text", base_codec::json_str("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"s\",\"status\":\"online\",\"mode\":\"resident\",\"at\":0}"))]), None))
+      let _ = cx.deliver(s)
+      cx.pump()
+      s.queue.clear()
+    } else {
+      let kept : Array[(Int64, Bool)] = []
+      for o in s.opens {
+        if s.metas.get(o.0).unwrap_or("").contains(held) {
+          kept.push(o)
+        } else {
+          s.queue.push((base_codec::json_obj([("binary", base_codec::json_bool(true))]), Some(cx_res(o.0, HUB_FIN, "{\"status\":200,\"headers\":[]}", "ok".to_bytes()))))
+        }
+      }
+      s.opens.clear()
+      for o in kept { s.opens.push(o) }
+      while cx.deliver(s) { cx.pump() }
+    }
+  }
+}
+
+fn tb_warm(cx : Cx) -> Option[String] {
+  let warm = TbReq::{ kind: "get", at: cx.rt.now(), took: -1L, result: "" }
+  tb_launch(cx, warm)
+  let healthy : Map[Int64, Bool] = Map::new()
+  for _ in 0..<40 {
+    tb_turn(cx, healthy)
+    cx.rt.advance(1000)
+  }
+  if warm.result != "status 200" { return Some("the healthy socket did not serve the first read: " + warm.result + " " + cx.dump()) }
+  if cx.live_socks().length() != 1 { return Some("one healthy socket, not " + cx.live_socks().length().to_string()) }
+  None
+}
+
+fn tb_first_timeout_run(seed : Int) -> Option[String] {
+  let cx = Cx::new(seed)
+  let rng = cx.rt.rng
+  match tb_warm(cx) { Some(e) => return Some(e); None => () }
+  // Upstream dies at a seeded point of the keepalive's cycle, one read asked a seeded while after (before the keepalive
+  // could find it out by itself).
+  let healthy : Map[Int64, Bool] = Map::new()
+  cx.rt.advance(rng.between(0, HUB_PING_MS))
+  tb_turn(cx, healthy)
+  let bad = cx.live_socks()[0]
+  let dead : Map[Int64, Bool] = Map::new()
+  dead.set(bad.handle, true)
+  cx.rt.advance(rng.between(0, 5000))
+  tb_turn(cx, dead)
+  if bad.told_close { return Some("let go of before any request went up it") }
+  let r = TbReq::{ kind: "get", at: cx.rt.now(), took: -1L, result: "" }
+  tb_launch(cx, r)
+  let step_most = 1500
+  let mut closed_at = -1L
+  let mut suspect_seen_at = -1L
+  while cx.rt.now() - r.at < 120000L {
+    tb_turn(cx, dead)
+    if closed_at < 0L && bad.told_close { closed_at = cx.rt.now() }
+    if suspect_seen_at < 0L && r.took >= 0L && !cx.station.hub_alive() { suspect_seen_at = cx.rt.now() }
+    if cx.violations.length() > 0 { return Some("violations: " + cx.violations.join(" | ")) }
+    if closed_at >= 0L && r.took >= 0L { break }
+    cx.rt.advance(rng.between(50, step_most))
+  }
+  // 1. The read gives up its head at the deadline and goes on the P2P link.
+  if r.result != "status 299" { return Some("the read ended " + r.result + " instead of on the P2P link") }
+  if r.took > HUB_REQ_TIMEOUT_MS.to_int64() + step_most.to_int64() { return Some("the read took " + r.took.to_string() + " ms") }
+  // 2. From that moment nothing more is handed to the socket: the Hub is no longer taken as heard.
+  if suspect_seen_at < 0L || suspect_seen_at - (r.at + r.took) > step_most.to_int64() {
+    return Some("the socket was still taken as heard " + (suspect_seen_at - r.at - r.took).to_string() + " ms after its first head was missed")
+  }
+  // 3. It is let go of within the head's deadline and one probe's grace of the read, never a keepalive wake later.
+  let bound = tb_first_timeout_found_ms().to_int64() + 2L * step_most.to_int64()
+  if closed_at < 0L { return Some("the half-dead socket was never let go of: " + cx.dump()) }
+  if closed_at - r.at > bound { return Some("let go of " + (closed_at - r.at).to_string() + " ms after the read was asked, past " + bound.to_string()) }
+  if cx.rt.defects.length() > 0 { return Some("defects: " + cx.rt.defects.join(" | ")) }
+  None
+}
+
+test "timeout budget chain: the first head a half-dead Hub socket misses puts it under suspicion at once and lets it go within that head's deadline and one probe's grace" {
+  effect::for_seeds_with(24, BUDGET_SEED, tb_first_timeout_run)
+}
+
+fn tb_slow_run(seed : Int) -> Option[String] {
+  let cx = Cx::new(seed)
+  let rng = cx.rt.rng
+  match tb_warm(cx) { Some(e) => return Some(e); None => () }
+  let healthy : Map[Int64, Bool] = Map::new()
+  cx.rt.advance(rng.between(0, HUB_PING_MS))
+  tb_turn(cx, healthy)
+  let sock = cx.live_socks()[0]
+  // A read whose station never answers its head on a socket that answers everything else, its probes too.
+  let slow = TbReq::{ kind: "read", at: cx.rt.now(), took: -1L, result: "" }
+  tb_launch(cx, slow)
+  let step_most = 1500
+  let mut suspect_at = -1L
+  let mut cleared_at = -1L
+  let mut next : Option[TbReq] = None
+  while cx.rt.now() - slow.at < 120000L {
+    // (looked at as the clock moves, before the scripted Hub's pong is read in the same turn)
+    let _ = cx.rt.run_ready()
+    if suspect_at < 0L && !cx.station.hub_alive() { suspect_at = cx.rt.now() }
+    tb_turn_holding(cx, healthy, "files/peek")
+    if cx.violations.length() > 0 { return Some("violations: " + cx.violations.join(" | ")) }
+    if suspect_at >= 0L && cleared_at < 0L && cx.station.hub_alive() {
+      cleared_at = cx.rt.now()
+      let r = TbReq::{ kind: "get", at: cx.rt.now(), took: -1L, result: "" }
+      tb_launch(cx, r)
+      next = Some(r)
+    }
+    if sock.told_close { return Some("a healthy socket that answered its probe was let go of " + (cx.rt.now() - slow.at).to_string() + " ms after a slow read") }
+    cx.rt.advance(rng.between(50, step_most))
+  }
+  if slow.took < 0L || slow.took > HUB_REQ_TIMEOUT_MS.to_int64() + step_most.to_int64() { return Some("the slow read did not give its head up at the deadline: " + slow.took.to_string()) }
+  if suspect_at < 0L { return Some("a missed head did not put the socket under suspicion") }
+  if suspect_at - slow.at < HUB_REQ_TIMEOUT_MS.to_int64() { return Some("under suspicion " + (suspect_at - slow.at).to_string() + " ms after the slow read, before its head's deadline") }
+  // (its probe answered: the suspicion cleared within the round trip, never left to a keepalive wake)
+  if cleared_at < 0L || cleared_at - suspect_at > 2L * step_most.to_int64() { return Some("the answered probe did not clear the suspicion: " + (cleared_at - suspect_at).to_string()) }
+  match next {
+    Some(r) => if r.result != "status 200" { return Some("the next read did not go on the same healthy socket: " + r.result) }
+    None => return Some("no read after the suspicion cleared")
+  }
+  if cx.live_socks().length() != 1 || cx.live_socks()[0].handle != sock.handle { return Some("the healthy socket was replaced") }
+  if cx.rt.defects.length() > 0 { return Some("defects: " + cx.rt.defects.join(" | ")) }
+  None
+}
+
+test "timeout budget chain: a healthy Hub socket that answers one stream slowly is put under suspicion by its missed head and cleared by its probe's pong, never let go of" {
+  effect::for_seeds_with(24, BUDGET_SEED, tb_slow_run)
+}
+
+// ── A chat's read whose `PUT /threads/:id/read` the Hub could not answer ──
+
+/// How a `PUT /threads/7/read` asked while the Hub carrying it went half-dead ends: its head deadline passed with no
+/// head (a write already sent is never asked again on the P2P link), its socket let go of before, or the call itself
+/// let go of (the chat left, the link replaced).
+fn tb_put_end(kind : Int) -> effect::Exit[HttpReply] {
+  match kind {
+    0 => effect::Exit::Failed(effect::EffectError::Custom(HUB_TIMEOUT))
+    1 => effect::Exit::Failed(effect::EffectError::Custom(HUB_UNAVAILABLE))
+    _ => effect::Exit::Interrupted
+  }
+}
+
+/// The station's events stream heard every 5 s until `over` (its link never silent, so only what the case does to the
+/// read moves it: no reconnect of its own stands in for a retry signal).
+fn tb_keep_heard(rt : effect::Runtime, on_chunk : (Bytes) -> Unit, over : Array[Bool]) -> Unit {
+  if over[0] { return }
+  on_chunk(": ok\n\n".to_bytes())
+  rt.after(5000, fn() -> Unit { tb_keep_heard(rt, on_chunk, over) })
+}
+
+fn tb_opt(v : Option[Int]) -> String {
+  match v { Some(n) => n.to_string(); None => "none" }
+}
+
+fn tb_read_run(seed : Int) -> Option[String] {
+  let rt = effect::Runtime::new_seeded(seed)
+  let rng = rt.rng
+  let kind = rng.below(3)
+  // (the PUT ends with no answer at its Hub head deadline, or as its socket goes some time before it)
+  let ends_after = if kind == 0 { HUB_REQ_TIMEOUT_MS } else { rng.between(1, HUB_REQ_TIMEOUT_MS) }
+  let sim_db = B6c2aSql::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "tb-read-" + seed.to_string()) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => return Some("sql open failed")
+  }
+  let st = "ws/s1"
+  let puts : Array[Int] = []
+  let held : Array[Option[(effect::Exit[HttpReply]) -> Unit]] = [None]
+  let answering : Array[Bool] = [false]
+  // (what the station keeps as read: only a PUT it answered moves it, so a link opened again reads it back)
+  let station_read : Array[Int] = [2]
+  let over : Array[Bool] = [false]
+  let tr = StationTransport::{
+    request_k: fn(method_name, path, _h, body, k) -> Unit {
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if method_name == "PUT" && path == "/threads/7/read" {
+        let n = match base_codec::json_parse(bytes_to_str(body)) {
+          base_codec::JsonParseResult::Ok(j) => match j_opt_u64(j, "n") { Some(v) => v.to_int(); None => -1 }
+          _ => -1
+        }
+        puts.push(n)
+        if answering[0] {
+          if n > station_read[0] { station_read[0] = n }
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: ("{\"n\":" + n.to_string() + "}").to_bytes() }))
+        } else {
+          held[0] = Some(k)
+          rt.after(ends_after, fn() -> Unit {
+            match held[0] {
+              Some(f) => {
+                held[0] = None
+                f(tb_put_end(kind))
+              }
+              None => ()
+            }
+          })
+        }
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        let marks = bytes_to_str(b6c2a_rst_marks_body_bytes()).replace("\"reads\":{\"7\":2}", "\"reads\":{\"7\":" + station_read[0].to_string() + "}")
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: marks.to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?shared=1") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: b6c2a_rst_shared_body_bytes() }))
+        return
+      }
+      if path.starts_with("/threads/7/entries") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"entries\":[],\"last\":5}".to_bytes() }))
+        return
+      }
+      if path.starts_with("/threads") {
+        let view = b6c2a_rst_thread_view_str(7, 5, station_read[0], 5 - station_read[0])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: ("[" + view + "]").to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { tb_keep_heard(rt, on_chunk, over) },
+  }
+  b6c2a_cor_seed_entries(db, st, 7, 1, 5)
+  let frames : Array[String] = []
+  let core = ClientCore::new("ws", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("ws", "WS", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  let _ = b6c2a_r3_mount_ws_stations(db, "ws", ["s1"])
+  core.set_wire_sink(fn(txt : String, _b : Option[Bytes]) -> Unit { frames.push(txt) })
+  core.attach_station_transport(st, tr, workspace="ws")
+  core.start()
+  b6c2a_r3_pump(rt, 200)
+  // The chat shown at its end (read 2 of 5, confirmed): its read goes up, and a `chat.read` call waits on it too.
+  let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"chat\",\"station\":\"ws/s1\",\"thread\":7}}")
+  let _ = core.handle_wire("{\"id\":2,\"call\":\"client.focus\",\"params\":{\"window\":1,\"visible\":true,\"focused\":true,\"chat\":{\"station\":\"ws/s1\",\"thread\":7,\"end\":true}}}")
+  b6c2a_r3_pump(rt, 100, step=50)
+  let called = core.handle_wire("{\"id\":3,\"call\":\"chat.read\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"seq\":5}}")
+  if puts.length() != 1 || puts[0] != 5 { return Some("one PUT(5) asked, not " + puts.length().to_string()) }
+  // While it is held: shown read in memory alone, never written down nor confirmed.
+  b6c2a_r3_pump(rt, ends_after / 2, step=250)
+  // Its end: past the PUT's own deadline, its passive refreshes many, with no answer to it.
+  b6c2a_r3_pump(rt, ends_after - ends_after / 2 + rng.between(0, 30000), step=250)
+  for _ in 0..<rng.between(1, 5) { let _ = core.router.refresh_sub_force(1L) }
+  b6c2a_r3_pump(rt, 2000, step=100)
+  // 1. Rolled back to what the station confirmed, never left as read nor stuck as held.
+  if core.viewer_marks.reads.get(st + ":7") != Some(2) {
+    return Some("kind " + kind.to_string() + ": the read not rolled back to the confirmed 2: " + tb_opt(core.viewer_marks.reads.get(st + ":7")))
+  }
+  if core.read_recovery.held_reads.keys().length() != 0 || core.read_recovery.in_flight.keys().length() != 0 {
+    return Some("kind " + kind.to_string() + ": a held read left behind after its PUT ended")
+  }
+  // 2. Its failure kept (`attend_failed`): no storm of PUTs while nothing new asks.
+  if puts.length() != 1 { return Some("kind " + kind.to_string() + ": " + puts.length().to_string() + " PUTs after one failed, with no retry signal") }
+  // 3. The call waiting on it is told, never left hanging.
+  let mut told = match called { Some((txt, _)) => txt.contains("\"id\":3"); None => false }
+  for f in frames { if f.contains("\"id\":3") { told = true } }
+  if !told { return Some("kind " + kind.to_string() + ": chat.read(5) never answered after its PUT ended") }
+  // 4. A real retry signal (the station's stream open again): the read goes up again and is confirmed, never unread for
+  // good.
+  answering[0] = true
+  core.retry_open_chats_on_stream_open(st)
+  b6c2a_r3_pump(rt, 500, step=50)
+  if puts.length() != 2 || puts[1] != 5 || core.effective_read_position(st, 7) != Some(5) {
+    return Some("kind " + kind.to_string() + ": after a retry signal the read was not confirmed: puts=" + puts.length().to_string() + " at " + tb_opt(core.effective_read_position(st, 7)))
+  }
+  over[0] = true
+  core.stop()
+  let _ = rt.run_ready()
+  if rt.defects.length() > 0 { return Some("defects: " + rt.defects.join(" | ")) }
+  None
+}
+
+test "timeout budget chain: a chat's PUT /threads/:id/read that its Hub left without an answer (its 30 s deadline, its socket lost, the call let go of) rolls back, is told, does not storm, and is confirmed on the next retry signal" {
+  effect::for_seeds_with(24, BUDGET_SEED, tb_read_run)
+}

@@ -3,10 +3,150 @@
 
 use iroh::SecretKey;
 use ml_dsa::{EncodedVerifyingKey, Keypair, MlDsa87, Seed, Signature, SigningKey, Verifier, VerifyingKey};
+use ml_kem::{B32 as MlKemB32, Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768, Seed as MlKemSeed};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{err, str_of};
+
+pub(crate) const MLKEM768_EK_BYTES: usize = 1184;
+pub(crate) const MLKEM768_SEED_BYTES: usize = 64;
+pub(crate) const MLKEM768_CT_BYTES: usize = 1088;
+pub(crate) const MLKEM768_SS_BYTES: usize = 32;
+
+fn mlkem768_public_raw(seed: &[u8; MLKEM768_SEED_BYTES]) -> [u8; MLKEM768_EK_BYTES] {
+    let mut seed_arr = Zeroizing::new(MlKemSeed::default());
+    seed_arr.copy_from_slice(seed);
+    let dk = DecapsulationKey::<MlKem768>::from_seed(*seed_arr);
+    let ek = dk.encapsulation_key().to_bytes();
+    let mut out = [0u8; MLKEM768_EK_BYTES];
+    out.copy_from_slice(ek.as_slice());
+    out
+}
+
+fn mlkem768_validate_public_raw(ek_bytes: &[u8; MLKEM768_EK_BYTES]) -> bool {
+    let mut ek_arr = ml_kem::Key::<EncapsulationKey<MlKem768>>::default();
+    ek_arr.copy_from_slice(ek_bytes);
+    EncapsulationKey::<MlKem768>::new(&ek_arr).is_ok()
+}
+
+fn mlkem768_encapsulate_raw(ek_bytes: &[u8; MLKEM768_EK_BYTES], coins: Option<[u8; 32]>) -> Result<([u8; MLKEM768_CT_BYTES], Zeroizing<[u8; MLKEM768_SS_BYTES]>), String> {
+    let mut ek_arr = ml_kem::Key::<EncapsulationKey<MlKem768>>::default();
+    ek_arr.copy_from_slice(ek_bytes);
+    let ek = EncapsulationKey::<MlKem768>::new(&ek_arr).map_err(|_| "invalid ml-kem-768 public key".to_string())?;
+    let mut m = Zeroizing::new(MlKemB32::default());
+    match coins {
+        Some(c) => m.copy_from_slice(&c),
+        None => getrandom::fill(m.as_mut_slice()).map_err(err)?,
+    }
+    let (ct, ss) = ek.encapsulate_deterministic(&m);
+    let mut ct_out = [0u8; MLKEM768_CT_BYTES];
+    ct_out.copy_from_slice(ct.as_slice());
+    let mut ss_out = Zeroizing::new([0u8; MLKEM768_SS_BYTES]);
+    ss_out.copy_from_slice(ss.as_slice());
+    Ok((ct_out, ss_out))
+}
+
+fn mlkem768_decapsulate_raw(seed: &[u8; MLKEM768_SEED_BYTES], ct_bytes: &[u8; MLKEM768_CT_BYTES]) -> Zeroizing<[u8; MLKEM768_SS_BYTES]> {
+    let mut seed_arr = Zeroizing::new(MlKemSeed::default());
+    seed_arr.copy_from_slice(seed);
+    let dk = DecapsulationKey::<MlKem768>::from_seed(*seed_arr);
+    let mut ct_arr = ml_kem::Ciphertext::<MlKem768>::default();
+    ct_arr.copy_from_slice(ct_bytes);
+    let ss = dk.decapsulate(&ct_arr);
+    let mut ss_out = Zeroizing::new([0u8; MLKEM768_SS_BYTES]);
+    ss_out.copy_from_slice(ss.as_slice());
+    ss_out
+}
+
+/// Stateless FIPS 203 ML-KEM-768 encapsulation key derivation from a 64-byte `(d, z)` seed.
+/// Returns `1` on success, `0` on null pointer.
+///
+/// # Safety
+/// `seed64` must point to 64 readable bytes and `ek_out1184` to 1184 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_mlkem768_public(seed64: *const u8, ek_out1184: *mut u8) -> i32 {
+    if seed64.is_null() || ek_out1184.is_null() {
+        return 0;
+    }
+    let mut seed = Zeroizing::new([0u8; MLKEM768_SEED_BYTES]);
+    // SAFETY: caller guarantees 64 readable bytes at `seed64`.
+    unsafe { std::ptr::copy_nonoverlapping(seed64, seed.as_mut_ptr(), MLKEM768_SEED_BYTES) };
+    let ek = mlkem768_public_raw(&seed);
+    // SAFETY: caller guarantees 1184 writable bytes at `ek_out1184`.
+    unsafe { std::ptr::copy_nonoverlapping(ek.as_ptr(), ek_out1184, MLKEM768_EK_BYTES) };
+    1
+}
+
+/// Stateless FIPS 203 ML-KEM-768 encapsulation key validation (`1` valid, `0` invalid).
+///
+/// # Safety
+/// `ek1184` must point to 1184 readable bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_mlkem768_validate_public(ek1184: *const u8) -> i32 {
+    if ek1184.is_null() {
+        return 0;
+    }
+    let mut ek = [0u8; MLKEM768_EK_BYTES];
+    // SAFETY: caller guarantees 1184 readable bytes at `ek1184`.
+    unsafe { std::ptr::copy_nonoverlapping(ek1184, ek.as_mut_ptr(), MLKEM768_EK_BYTES) };
+    i32::from(mlkem768_validate_public_raw(&ek))
+}
+
+/// Stateless FIPS 203 ML-KEM-768 encapsulation (`1` ok, `0` error).
+/// `coins32_or_null`: optional 32-byte encapsulation randomness for deterministic tests; OS CSPRNG when null.
+///
+/// # Safety
+/// `ek1184` points to 1184 readable bytes, `coins32_or_null` is null or 32 readable bytes,
+/// `ct_out1088` points to 1088 writable bytes, and `ss_out32` points to 32 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_mlkem768_encapsulate(ek1184: *const u8, coins32_or_null: *const u8, ct_out1088: *mut u8, ss_out32: *mut u8) -> i32 {
+    if ek1184.is_null() || ct_out1088.is_null() || ss_out32.is_null() {
+        return 0;
+    }
+    let mut ek = [0u8; MLKEM768_EK_BYTES];
+    // SAFETY: caller guarantees 1184 readable bytes at `ek1184`.
+    unsafe { std::ptr::copy_nonoverlapping(ek1184, ek.as_mut_ptr(), MLKEM768_EK_BYTES) };
+    let coins = if coins32_or_null.is_null() {
+        None
+    } else {
+        let mut c = Zeroizing::new([0u8; 32]);
+        // SAFETY: caller guarantees 32 readable bytes at `coins32_or_null`.
+        unsafe { std::ptr::copy_nonoverlapping(coins32_or_null, c.as_mut_ptr(), 32) };
+        Some(*c)
+    };
+    let Ok((ct, ss)) = mlkem768_encapsulate_raw(&ek, coins) else {
+        return 0;
+    };
+    // SAFETY: caller guarantees writable output buffers of 1088 and 32 bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(ct.as_ptr(), ct_out1088, MLKEM768_CT_BYTES);
+        std::ptr::copy_nonoverlapping(ss.as_ptr(), ss_out32, MLKEM768_SS_BYTES);
+    }
+    1
+}
+
+/// Stateless FIPS 203 ML-KEM-768 decapsulation from a 64-byte `(d, z)` seed and 1088-byte ciphertext (`1` ok, `0` null).
+///
+/// # Safety
+/// `seed64` points to 64 readable bytes, `ct1088` to 1088 readable bytes, and `ss_out32` to 32 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_mlkem768_decapsulate(seed64: *const u8, ct1088: *const u8, ss_out32: *mut u8) -> i32 {
+    if seed64.is_null() || ct1088.is_null() || ss_out32.is_null() {
+        return 0;
+    }
+    let mut seed = Zeroizing::new([0u8; MLKEM768_SEED_BYTES]);
+    let mut ct = [0u8; MLKEM768_CT_BYTES];
+    // SAFETY: caller guarantees 64 readable bytes at `seed64` and 1088 at `ct1088`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(seed64, seed.as_mut_ptr(), MLKEM768_SEED_BYTES);
+        std::ptr::copy_nonoverlapping(ct1088, ct.as_mut_ptr(), MLKEM768_CT_BYTES);
+    }
+    let ss = mlkem768_decapsulate_raw(&seed, &ct);
+    // SAFETY: caller guarantees 32 writable bytes at `ss_out32`.
+    unsafe { std::ptr::copy_nonoverlapping(ss.as_ptr(), ss_out32, MLKEM768_SS_BYTES) };
+    1
+}
 
 /// Handles synchronous cryptographic operations; returns `Ok(None)` for operations outside this module.
 pub(crate) fn run_sync(op: &str, a: &Value) -> Result<Option<Value>, String> {
@@ -34,6 +174,39 @@ pub(crate) fn run_sync(op: &str, a: &Value) -> Result<Option<Value>, String> {
                     .and_then(|bytes| Signature::<MlDsa87>::try_from(bytes.as_slice()).ok())
                     .is_some_and(|signature| VerifyingKey::decode(&key).verify(&message, &signature).is_ok());
             return Ok(Some(json!({ "ok": ok })));
+        }
+        "crypto.mlkem768Public" => {
+            let mut seed = Zeroizing::new([0u8; MLKEM768_SEED_BYTES]);
+            hex::decode_to_slice(str_of(a, "seed")?, seed.as_mut_slice()).map_err(|_| "seed must be 64 bytes in hex")?;
+            let ek = mlkem768_public_raw(&seed);
+            return Ok(Some(json!({ "publicKey": hex::encode(ek) })));
+        }
+        "crypto.mlkem768ValidatePublic" => {
+            let mut ek = [0u8; MLKEM768_EK_BYTES];
+            let ok = hex::decode_to_slice(str_of(a, "publicKey")?, &mut ek).is_ok() && mlkem768_validate_public_raw(&ek);
+            return Ok(Some(json!({ "ok": ok })));
+        }
+        "crypto.mlkem768Encapsulate" => {
+            let mut ek = [0u8; MLKEM768_EK_BYTES];
+            hex::decode_to_slice(str_of(a, "publicKey")?, &mut ek).map_err(|_| "publicKey must be 1184 bytes in hex")?;
+            let coins = match a.get("coins").and_then(Value::as_str) {
+                Some(h) => {
+                    let mut c = Zeroizing::new([0u8; 32]);
+                    hex::decode_to_slice(h, c.as_mut_slice()).map_err(|_| "coins must be 32 bytes in hex")?;
+                    Some(*c)
+                }
+                None => None,
+            };
+            let (ct, ss) = mlkem768_encapsulate_raw(&ek, coins)?;
+            return Ok(Some(json!({ "ciphertext": hex::encode(ct), "sharedSecret": hex::encode(&*ss) })));
+        }
+        "crypto.mlkem768Decapsulate" => {
+            let mut seed = Zeroizing::new([0u8; MLKEM768_SEED_BYTES]);
+            hex::decode_to_slice(str_of(a, "seed")?, seed.as_mut_slice()).map_err(|_| "seed must be 64 bytes in hex")?;
+            let mut ct = [0u8; MLKEM768_CT_BYTES];
+            hex::decode_to_slice(str_of(a, "ciphertext")?, &mut ct).map_err(|_| "ciphertext must be 1088 bytes in hex")?;
+            let ss = mlkem768_decapsulate_raw(&seed, &ct);
+            return Ok(Some(json!({ "sharedSecret": hex::encode(&*ss) })));
         }
         _ => {}
     }
@@ -380,5 +553,61 @@ mod tests {
         assert!(run_sync("crypto.pbkdf2Sha256", &json!({ "password": "00", "salt": "00", "iterations": 1, "length": 0 })).is_err());
         assert!(run_sync("crypto.pbkdf2Sha256", &json!({ "password": "00", "salt": "00", "iterations": 1, "length": 65 })).is_err());
         assert!(run_sync("crypto.pbkdf2Sha256", &json!({ "password": "zz", "salt": "00", "iterations": 1, "length": 32 })).is_err());
+    }
+
+    /// FIPS 203 ML-KEM-768 ops and stateless C FFI exports match Node OpenSSL 3.5 and @noble/post-quantum byte-for-byte.
+    #[test]
+    fn mlkem768_matches_cross_runtime_vector_and_rejects_non_canonical_ek() {
+        let mut seed = [0u8; MLKEM768_SEED_BYTES];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = (i + 1) as u8;
+        }
+        let coins = [0x42u8; 32];
+        let pub_res = run_sync("crypto.mlkem768Public", &json!({ "seed": hex::encode(seed) })).unwrap().unwrap();
+        let ek_hex = pub_res["publicKey"].as_str().unwrap();
+        assert_eq!(ek_hex.len(), MLKEM768_EK_BYTES * 2);
+        assert!(ek_hex.starts_with("659717deb2b867fc2397dc212cf0ab35"));
+
+        assert_eq!(run_sync("crypto.mlkem768ValidatePublic", &json!({ "publicKey": ek_hex })).unwrap().unwrap()["ok"], json!(true));
+
+        let enc = run_sync("crypto.mlkem768Encapsulate", &json!({ "publicKey": ek_hex, "coins": hex::encode(coins) })).unwrap().unwrap();
+        let ct_hex = enc["ciphertext"].as_str().unwrap();
+        let ss_hex = enc["sharedSecret"].as_str().unwrap();
+        assert_eq!(ct_hex.len(), MLKEM768_CT_BYTES * 2);
+        assert!(ct_hex.starts_with("c1d2e07d7edd97adc401e6b6c3e5e062"));
+        assert_eq!(ss_hex, "f2973b62dfa6a2edef4101b0674bb439c2675ea31b0a4668088fefb54e17d0b1");
+
+        let dec = run_sync("crypto.mlkem768Decapsulate", &json!({ "seed": hex::encode(seed), "ciphertext": ct_hex })).unwrap().unwrap();
+        assert_eq!(dec["sharedSecret"].as_str().unwrap(), ss_hex);
+
+        // Random encapsulation round-trips with decapsulate.
+        let enc_rand = run_sync("crypto.mlkem768Encapsulate", &json!({ "publicKey": ek_hex })).unwrap().unwrap();
+        let dec_rand = run_sync("crypto.mlkem768Decapsulate", &json!({ "seed": hex::encode(seed), "ciphertext": enc_rand["ciphertext"] })).unwrap().unwrap();
+        assert_eq!(dec_rand["sharedSecret"], enc_rand["sharedSecret"]);
+
+        // Non-canonical EK (first 12-bit coefficient = 0xfff = 4095 >= 3329) MUST be rejected.
+        let mut bad_ek = hex::decode(ek_hex).unwrap();
+        bad_ek[0] = 0xff;
+        bad_ek[1] |= 0x0f;
+        assert_eq!(run_sync("crypto.mlkem768ValidatePublic", &json!({ "publicKey": hex::encode(&bad_ek) })).unwrap().unwrap()["ok"], json!(false));
+        assert!(run_sync("crypto.mlkem768Encapsulate", &json!({ "publicKey": hex::encode(&bad_ek) })).is_err());
+
+        // Stateless C FFI exports match identically.
+        let mut ffi_ek = [0u8; MLKEM768_EK_BYTES];
+        let mut ffi_ct = [0u8; MLKEM768_CT_BYTES];
+        let mut ffi_ss = [0u8; MLKEM768_SS_BYTES];
+        let mut ffi_ss2 = [0u8; MLKEM768_SS_BYTES];
+        unsafe {
+            assert_eq!(sf_mlkem768_public(seed.as_ptr(), ffi_ek.as_mut_ptr()), 1);
+            assert_eq!(hex::encode(ffi_ek), ek_hex);
+            assert_eq!(sf_mlkem768_validate_public(ffi_ek.as_ptr()), 1);
+            assert_eq!(sf_mlkem768_validate_public(bad_ek.as_ptr()), 0);
+            assert_eq!(sf_mlkem768_encapsulate(ffi_ek.as_ptr(), coins.as_ptr(), ffi_ct.as_mut_ptr(), ffi_ss.as_mut_ptr()), 1);
+            assert_eq!(hex::encode(ffi_ct), ct_hex);
+            assert_eq!(hex::encode(ffi_ss), ss_hex);
+            assert_eq!(sf_mlkem768_decapsulate(seed.as_ptr(), ffi_ct.as_ptr(), ffi_ss2.as_mut_ptr()), 1);
+            assert_eq!(ffi_ss2, ffi_ss);
+            assert_eq!(sf_mlkem768_encapsulate(bad_ek.as_ptr(), std::ptr::null(), ffi_ct.as_mut_ptr(), ffi_ss.as_mut_ptr()), 0);
+        }
     }
 }

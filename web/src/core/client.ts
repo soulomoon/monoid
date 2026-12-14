@@ -4,10 +4,12 @@ import { UNTRACKED_OPERATIONS } from "./operations.ts";
 // worker being replaced. Each tab has a dedicated Worker; one of them runs the
 // core and the others' relay to it (worker.ts).
 import { BUILT_AT } from "./built.ts";
+import { workerPage } from "./worker-page.ts";
+import { pageLife } from "../mbui/page-life.ts";
 import { BETA } from "../channel.ts";
 import { applyDelta, type DeltaOp } from "./delta.ts";
 import { t } from "../i18n.ts";
-import { DEVICE_GLOBAL_TOPIC_SET } from "../../../client/core-ts/src/topic-policy.ts";
+import { DEVICE_GLOBAL_TOPIC_SET } from "../../../client/device-topics.ts";
 
 /** What a UI can subscribe to (`Topic` in client/core-ts/src/protocol.ts). */
 export type Topic =
@@ -49,15 +51,6 @@ export type Topic =
   | { topic: "machineLogin"; station: string; id: string }
   | { topic: "machineLoginScreen"; station: string; id: string }
   | { topic: "loginSessions"; account: string }
-  // `feedback`: bug reports about still.fail (a cloud from before has none: an error).
-  | { topic: "admin"; account: string; list: "me" | "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys" | "hub" }
-  | { topic: "adminList"; account: string; list: "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys"; query: string; filter?: string; sort?: string; limit?: number; messages?: number }
-  | { topic: "adminItem"; account: string; list: "users" | "workspaces" | "feedback"; id: string }
-  | { topic: "adminOverview"; account: string }
-  // still.fail's relays and the load on each over the last day or week (a cloud from before has none: a 404).
-  | { topic: "adminRelays"; account: string; range?: "day" | "week" }
-  | { topic: "adminHubLoad"; account: string; range?: "day" | "week" }
-  | { topic: "adminClientMetrics"; account: string; range?: "day" | "week" }
   // Views: put together by the core from the topics above.
   | { topic: "chats"; scope: string; mine: boolean; watching?: boolean }
   // With `drive`: those with a drive, this machine's (`here`) first.
@@ -320,7 +313,7 @@ export class CoreClient {
   #focus: Focus = {};
   readonly #endWithPage: boolean;
   /** The page left and its worker ended with it (`endWithPage`): a new one starts once it is back. */
-  #left = false;
+  #left: false | "leave" | "freeze" = false;
   /** Authoritative connection & generation state from Core `{ id: 0, auth }` handshake/boundary messages. */
   #authConn = 0;
   #minAuthConn = 0;
@@ -330,7 +323,8 @@ export class CoreClient {
   #authScopes = new Map<string, number>();
   #authVaultGlobal = 1;
   #authVaults = new Map<string, number>();
-  #pendingAuthCalls: { id: number; call: string; params: unknown; bytes?: Uint8Array }[] = [];
+  /** Protected calls held until the first handshake, by id in the order asked: a cancel drops one by its id alone. */
+  #pendingAuthCalls = new Map<number, { id: number; call: string; params: unknown; bytes?: Uint8Array }>();
 
   constructor(open: Opener, options: ClientOptions = {}) {
     this.#open = open;
@@ -377,7 +371,7 @@ export class CoreClient {
       const pending: Pending = { resolve: answered(settleResolve), reject: settleReject, onProgress };
       this.#calls.set(id, pending);
       if (needsAuth && this.#authConn === 0) {
-        this.#pendingAuthCalls.push(bytes === undefined ? { id, call: name, params } : { id, call: name, params, bytes });
+        this.#pendingAuthCalls.set(id, bytes === undefined ? { id, call: name, params } : { id, call: name, params, bytes });
       } else {
         const signed = this.#callAuthFor(name, params);
         if (signed !== undefined) pending.authCtx = signed.ctx;
@@ -395,9 +389,7 @@ export class CoreClient {
       if (signal && this.#calls.has(id)) {
         const onAbort = () => {
           if (!this.#calls.has(id)) return;
-          const queuedIdx = this.#pendingAuthCalls.findIndex((q) => q.id === id);
-          if (queuedIdx >= 0) {
-            this.#pendingAuthCalls.splice(queuedIdx, 1);
+          if (this.#pendingAuthCalls.delete(id)) {
             this.#calls.delete(id);
             settleReject(new CoreError({ code: "cancelled", message: t("web-main.core.cancelled") }));
             return;
@@ -445,14 +437,14 @@ export class CoreClient {
   }
 
   /** The page is going away (or into the back/forward cache): the worker drops this client, or ends (`endWithPage`). */
-  suspend(): void {
+  suspend(reason: "leave" | "freeze" = "leave"): void {
     if (this.#channel) {
-      this.#post({ bye: true });
+      if (reason === "leave" || !this.#endWithPage) this.#post({ bye: true });
       if (!this.#endWithPage) return;
       this.#channel.close();
       this.#channel = null;
     }
-    if (this.#endWithPage) this.#left = true;
+    if (this.#endWithPage) this.#left = reason;
   }
 
   /**
@@ -484,7 +476,7 @@ export class CoreClient {
    * (the system can end it without a word to its port): a new one is started.
    */
   wake(away: number): void {
-    if (this.#closed) return;
+    if (this.#closed || this.#left === "freeze") return;
     // Shown again after leaving without the cache bringing it back (no pageshow said so): its worker is started anew.
     if (this.#left) this.#back();
     const channel = this.#channel;
@@ -558,8 +550,7 @@ export class CoreClient {
     if (this.#authConn <= 0 || !this.#needsAuthQueue(name)) return undefined;
     const p = typeof params === "object" && params !== null ? (params as Record<string, unknown>) : null;
     let ws: string | undefined;
-    // (an operator's `admin.*` call names the workspace it changes, not a scope of theirs: client-auth.ts)
-    if (p && !name.startsWith("admin.")) {
+    if (p) {
       if (typeof p.workspace === "string" && p.workspace !== "") ws = p.workspace;
       else if (typeof p.scope === "string" && p.scope !== "") ws = p.scope;
       else if (typeof p.station === "string" && p.station.includes("/")) ws = p.station.slice(0, p.station.indexOf("/"));
@@ -681,8 +672,8 @@ export class CoreClient {
         if (hit) this.#invalidateSub(id, sub);
       }
       const queued = this.#pendingAuthCalls;
-      this.#pendingAuthCalls = [];
-      for (const q of queued) {
+      this.#pendingAuthCalls = new Map();
+      for (const q of queued.values()) {
         const pending = this.#calls.get(q.id);
         if (!pending) continue;
         const signed = this.#callAuthFor(q.call, q.params);
@@ -842,7 +833,7 @@ export class CoreClient {
   #invalidateConnectionState(): void {
     if (this.#authConn > this.#minAuthConn) this.#minAuthConn = this.#authConn;
     this.#authConn = 0;
-    this.#pendingAuthCalls = [];
+    this.#pendingAuthCalls = new Map();
     for (const sub of this.#subs.values()) {
       if (!DEVICE_GLOBAL_TOPIC_SET.has(sub.topic.topic)) {
         delete sub.value;
@@ -872,7 +863,7 @@ export class CoreClient {
     const calls = [...this.#calls.values()];
     this.#calls.clear();
     this.#queue = [];
-    this.#pendingAuthCalls = [];
+    this.#pendingAuthCalls = new Map();
     for (const call of calls) call.reject(new CoreError({ code: "core_restarted", message }));
   }
 
@@ -980,14 +971,11 @@ const workerName = `stillfail-core-${BUILT_AT}${BETA ? "-test" : ""}`;
 function workerOpener(): Opener {
   void navigator.storage?.persist?.().catch(() => false);
   return (onMessage, onFail) => {
-    const receive = (event: MessageEvent) => {
-      onMessage(event.data);
-    };
     // Spelled out: Vite bundles a worker only from a literal `new Worker(new URL(…, import.meta.url))`.
     const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module", name: workerName });
-    worker.onmessage = receive;
+    const page = workerPage(worker, onMessage);
     worker.onerror = (event) => onFail(event.message || t("web-main.core.workerFailed"));
-    return { post: (message) => worker.postMessage(message), close: () => worker.terminate() };
+    return { post: page.postMessage, close: page.terminate };
   };
 }
 
@@ -998,19 +986,23 @@ function same(a: ChatShown, b: ChatShown): boolean {
 /** Starts (or joins) the core and keeps the page's client in step with the page's lifecycle. */
 export function connectCore(): CoreClient {
   const client = new CoreClient(workerOpener(), { onFault: (error) => console.error("still.fail core:", error), endWithPage: true });
-  addEventListener("pagehide", () => client.suspend());
   // Hidden since when (wall clock: a frozen page's monotonic clock may stand still).
   let hidden = document.visibilityState === "hidden" ? Date.now() : null;
   const back = () => {
-    if (hidden === null) return;
+    if (hidden === null || suspended()) return;
     const away = Date.now() - hidden;
     hidden = null;
     client.wake(away);
   };
-  addEventListener("pageshow", (event) => {
-    if (event.persisted) client.resume();
-    back();
+  const suspended = pageLife(globalThis, document, {
+    leave: () => client.suspend(),
+    suspend: () => client.suspend("freeze"),
+    resume: () => {
+      client.resume();
+      if (document.visibilityState === "visible") back();
+    },
   });
+  addEventListener("pageshow", back);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") hidden ??= Date.now();
     else back();

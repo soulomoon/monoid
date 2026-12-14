@@ -3,6 +3,7 @@
 //   `HANDOVER_QUIET_MS` (15 s), monotonic `write_seq`, and `taking` origins; serializes the atomic
 //   `.dropping-*` rename under the gate after re-checking `active == 0 && seq == seq_before && !taking`.
 // - Fails closed on any corrupted/unverified head (`kept_held_strict`) or unfinished generation (`head == None && batches > 0`).
+// - Drops a kept copy ONLY after every new keeper holds at least as much as this station, under the gate.
 // - Applies `should_put_head` (never downgrades `th.to > mh.to`) and `wire_head` (D72a: always inline `transcriptFiles`).
 
 import "base_codec"
@@ -12,6 +13,9 @@ import "station_replica"
 import "station_sys"
 
 let HANDOVER_QUIET_MS : Int64 = 15000L
+// How many sets of keepers a kept copy's handover retries are kept by (`hand_backoff_sets`, copies.ts
+// `HAND_BACKOFF_SETS_CAP`).
+let HAND_BACKOFF_SETS_CAP : Int = 16
 
 // Keys in `writes` (`Mutex[Map[String, (Int, Int64, Int64)]]` on `CopiesHandle`):
 // - `"w:" + ws + "/" + origin` -> `(active_count, last_at_ms, write_seq)`
@@ -57,10 +61,6 @@ fn kept_write_snapshot_wait(gate : Mutex[Map[String, (Int, Int64, Int64)]], key 
   }
   gate.unlock()
   (Some(seq), 0L)
-}
-
-fn kept_write_snapshot(gate : Mutex[Map[String, (Int, Int64, Int64)]], key : String, origin : String, now_ms : Int64, accept_others : Bool) -> Option[Int64] {
-  kept_write_snapshot_wait(gate, key, origin, now_ms, accept_others).0
 }
 
 // Atomically renames `<ws_dir>/<origin>` to `<ws_dir>/.dropping-<origin>-<mono>` under the write gate
@@ -184,7 +184,54 @@ fn unfinished_gen_covered(g : station_replica::Holding, theirs : station_replica
   true
 }
 
+// Whether head `t`, further on, is known to go on from head `g` (places.ts `goesOnFrom`): `t` names `g`'s last run, begun
+// where `g` says, and that run goes on in `t` at least as far as `g`. A run history cut short, or a head naming no run,
+// is no evidence.
+fn goes_on_from(t : station_replica::Head, g : station_replica::Head) -> Bool {
+  if g.runs.length() == 0 { return false }
+  let last = g.runs[g.runs.length() - 1]
+  let mut i = -1
+  for j in 0..<t.runs.length() { if t.runs[j].run == last.run { i = j; break } }
+  if i < 0 || t.runs[i].from != last.from { return false }
+  let end = if i + 1 < t.runs.length() { t.runs[i + 1].from - 1L } else { t.to }
+  last.from <= g.to && g.to <= end
+}
+
+// A head's transcripts as inline only (a manifest not read: None), for `holds_all_kept_with` where no reader is at hand.
+fn inline_transcripts(h : station_replica::Head) -> Option[Map[String, Int64]] {
+  match h.transcript_manifest { Some(_) => None; None => Some(h.transcript_files.unwrap_or(Map::new())) }
+}
+
 fn holds_all_kept(mine : station_replica::Held, theirs : station_replica::Held) -> Bool {
+  holds_all_kept_with(mine, theirs, inline_transcripts, inline_transcripts)
+}
+
+// The theirs-side transcripts of a head there: its inline ones and its manifest's, read from that place (None where
+// its manifest cannot be read), as places.ts `holdsAllLogical` resolves them.
+fn place_transcripts(ask : (base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed], ws : String, origin : String) -> (station_replica::Head) -> Option[Map[String, Int64]] {
+  fn(h : station_replica::Head) -> Option[Map[String, Int64]] {
+    let out = h.transcript_files.unwrap_or(Map::new())
+    match h.transcript_manifest {
+      Some(m) => match place_manifest_with(ask, ws, origin, m) {
+        Ok((resolved, _)) => {
+          for k in resolved.keys() { match resolved.get(k) { Some(v) => out.set(k, v); None => () } }
+          Some(out)
+        }
+        Err(_) => None
+      }
+      None => Some(out)
+    }
+  }
+}
+
+// `mine_tf` / `theirs_tf`: a head's transcripts, inline and its manifest's (None where they cannot be read: its copy
+// stays).
+fn holds_all_kept_with(
+  mine : station_replica::Held,
+  theirs : station_replica::Held,
+  mine_tf : (station_replica::Head) -> Option[Map[String, Int64]],
+  theirs_tf : (station_replica::Head) -> Option[Map[String, Int64]],
+) -> Bool {
   if mine.has_unverified_head { return false }
   for g in mine.gens {
     match g.head {
@@ -205,6 +252,20 @@ fn holds_all_kept(mine : station_replica::Held, theirs : station_replica::Held) 
           Some(th) => {
             if th.to < mh.to { return false }
             if th.partial && !mh.partial { return false }
+            // (its own batches all there too; a head further on holds as much only where it goes on from this one's run;
+            // one at the same point only where it names the same batches and files and at least these transcripts:
+            // places.ts `holdsAllLogical`, a manifest's transcripts read and taken with the inline ones)
+            for b in th.batches { if !tg.batches.contains(b) { return false } }
+            if th.to > mh.to && !goes_on_from(th, mh) { return false }
+            // (a manifest the head there names must read whole, whatever its height: places.ts `holdsAllLogical`)
+            if th.to > mh.to && th.transcript_manifest is Some(_) && theirs_tf(th) is None { return false }
+            if th.to == mh.to {
+              if !station_replica::same_batches(mh.batches, th.batches) || !station_replica::same_file_map(mh.files, th.files) { return false }
+              match (mine_tf(mh), theirs_tf(th)) {
+                (Some(a), Some(b)) => if !station_replica::is_subset_file_map(a, b) { return false }
+                _ => return false
+              }
+            }
           }
           None => return false
         }
@@ -223,13 +284,13 @@ fn hand_over_one_kept_track(
   origin : String,
   mine : station_replica::Held,
   ask : (base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed],
-) -> (Bool, Bool) {
-  if mine.has_unverified_head { return (false, false) }
+) -> (Bool, Bool, Option[Failed]) {
+  if mine.has_unverified_head { return (false, false, None) }
   let mut target_zstd = false
   let set_zstd = fn(z : Bool) -> Unit { target_zstd = z }
   let theirs = match place_held_with(ask, ws, origin, on_zstd=set_zstd) {
     Ok(h) => h
-    Err(_) => return (false, false)
+    Err(f) => return (false, false, Some(f))
   }
   let mut uploaded = false
   // 1. Upload any missing files from `mine.files`.
@@ -237,20 +298,20 @@ fn hand_over_one_kept_track(
     if theirs.files.contains(f) { continue }
     let bytes = match kept_read(root, ws, origin, "", f) {
       Ok(Some(x)) => x
-      _ => return (false, uploaded)
+      _ => return (false, uploaded, None)
     }
     let put_req = req("replica.put", ws, origin, [
       ("kind", base_codec::json_str("file")),
       ("name", base_codec::json_str(f)),
     ])
-    if ask(put_req, Some(bytes)).is_err() { return (false, uploaded) }
+    match ask(put_req, Some(bytes)) { Err(f) => return (false, uploaded, Some(f)); Ok(_) => () }
     uploaded = true
   }
   // 2. For each generation, upload missing batches, then conditionally put `wire_head` per `should_put_head`.
   for g in mine.gens {
     let mh = match g.head {
       None => {
-        if !unfinished_gen_covered(g, theirs) { return (false, uploaded) }
+        if !unfinished_gen_covered(g, theirs) { return (false, uploaded, None) }
         continue
       }
       Some(h) => h
@@ -264,20 +325,20 @@ fn hand_over_one_kept_track(
       if t_batches.contains(b) { continue }
       let bytes = match kept_read(root, ws, origin, g.gen, b) {
         Ok(Some(x)) => x
-        _ => return (false, uploaded)
+        _ => return (false, uploaded, None)
       }
       let put_req = req("replica.put", ws, origin, [
         ("gen", base_codec::json_str(g.gen)),
         ("kind", base_codec::json_str("batch")),
         ("name", base_codec::json_str(b)),
       ])
-      if ask(put_req, Some(bytes)).is_err() { return (false, uploaded) }
+      match ask(put_req, Some(bytes)) { Err(f) => return (false, uploaded, Some(f)); Ok(_) => () }
       uploaded = true
     }
     let th_opt = match tg_opt { Some(tg) => tg.head; None => None }
     let mine_tf = match kept_transcript_files_of(root, ws, origin, mh) {
       Ok(m) => m
-      Err(_) => return (false, uploaded)
+      Err(_) => return (false, uploaded, None)
     }
     let theirs_tf_opt : Option[Map[String, Int64]] = match th_opt {
       Some(th) => match th.transcript_manifest {
@@ -297,19 +358,19 @@ fn hand_over_one_kept_track(
     }
     if should_put_head(mh, th_opt, mine_tf, theirs_tf_opt) {
       let wh = wire_head(mh, Some(mine_tf), None)
-      if put_head_with(ask, ws, wh, peer_zstd=target_zstd, on_zstd=set_zstd).is_err() { return (false, uploaded) }
+      match put_head_with(ask, ws, wh, peer_zstd=target_zstd, on_zstd=set_zstd) { Err(f) => return (false, uploaded, Some(f)); Ok(_) => () }
       uploaded = true
     }
   }
   let after = if uploaded {
     match place_held_with(ask, ws, origin) {
       Ok(h) => h
-      Err(_) => return (false, uploaded)
+      Err(f) => return (false, uploaded, Some(f))
     }
   } else {
     theirs
   }
-  (holds_all_kept(mine, after), uploaded)
+  (holds_all_kept_with(mine, after, fn(h : station_replica::Head) -> Option[Map[String, Int64]] { match kept_transcript_files_of(root, ws, origin, h) { Ok(m) => Some(m); Err(_) => None } }, place_transcripts(ask, ws, origin)), uploaded, None)
 }
 
 fn hand_over_one_kept(
@@ -319,31 +380,27 @@ fn hand_over_one_kept(
   mine : station_replica::Held,
   ask : (base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed],
 ) -> Bool {
-  hand_over_one_kept_track(root, ws, origin, mine, ask).0
+  let (ok, _, _) = hand_over_one_kept_track(root, ws, origin, mine, ask)
+  ok
 }
 
-// Hands over any kept copies this station is no longer designated to hold, dropping a local kept copy
-// ONLY after confirming every new keeper holds at least as much as this station does, and ONLY under
-// `KeptWriteGate` (`active == 0`, `HANDOVER_QUIET_MS`, unchanged `write_seq`, `!taking`).
-// Returns `true` if any copy remains to be handed over later.
+// The handover retries `peer` saying it is up may end at once: those of copies it is one of the keepers of, or every
+// one of `ws` where whether it takes copies changed.
 fn Copies::reset_hand_backoff_for_peer(self : Copies, ws : String, peer : String, clear_workspace : Bool) -> Unit {
   let prefix = ws + "\n"
   if clear_workspace {
     let to_del : Array[String] = []
     for k in self.hand_backoff.keys() { if k.starts_with(prefix) { to_del.push(k) } }
-    for k in to_del { let _ = self.hand_backoff.remove(k) }
+    for k in self.hand_backoff_sets.keys() { if k.starts_with(prefix) { to_del.push(k) } }
+    for k in to_del {
+      let _ = self.hand_backoff.remove(k)
+      let _ = self.hand_backoff_sets.remove(k)
+    }
     return
   }
   if self.here == "" { return }
   let roster = match self.of.get(ws) { Some(r) => r; None => return }
-  let eligible : Array[String] = []
-  if self.backup.accept_others {
-    for s in roster { eligible.push(s) }
-  } else {
-    for s in roster {
-      if s != self.here && self.accepts.get(s) != Some(false) { eligible.push(s) }
-    }
-  }
+  let eligible = self.hand_eligible(roster)
   let to_del : Array[String] = []
   for k in self.hand_backoff.keys() {
     if !k.starts_with(prefix) { continue }
@@ -351,8 +408,256 @@ fn Copies::reset_hand_backoff_for_peer(self : Copies, ws : String, peer : String
     if station_common::str_array_contains(keepers_for_origin(ws, origin, eligible), peer) { to_del.push(k) }
   }
   for k in to_del { let _ = self.hand_backoff.remove(k) }
+  // (and every set of keepers it is one of, whoever should keep the copy now)
+  let sets_del : Array[String] = []
+  for k in self.hand_backoff_sets.keys() {
+    if !k.starts_with(prefix) { continue }
+    let sets = match self.hand_backoff_sets.get(k) { Some(x) => x; None => continue }
+    let origin = k.slice(prefix.length(), k.length())
+    if station_common::str_array_contains(keepers_for_origin(ws, origin, eligible), peer) {
+      sets_del.push(k)
+      continue
+    }
+    sets.retain(fn(sk : String) -> Bool { !station_common::str_array_contains(sk.split(","), peer) })
+    if sets.length() == 0 { sets_del.push(k) }
+  }
+  for k in sets_del { let _ = self.hand_backoff_sets.remove(k) }
 }
 
+// A kept copy's handover retry noted by the stations that should keep it (`hand_backoff_sets`, copies.ts
+// `#noteHandBackoffSet`).
+fn Copies::note_hand_backoff_set(self : Copies, key : String, should_key : String, tries : Int, next_at : Int64) -> Unit {
+  if should_key == "" { return }
+  let sets = match self.hand_backoff_sets.get(key) {
+    Some(x) => x
+    None => {
+      let x : station_common::BoundedFifoMap[(Int, Int64)] = station_common::BoundedFifoMap::new(HAND_BACKOFF_SETS_CAP)
+      self.hand_backoff_sets.set(key, x)
+      x
+    }
+  }
+  let _ = sets.put(should_key, (tries, next_at))
+}
+
+// The stations a copy kept here may be handed to now, as `targets` takes them (copies.ts `#handEligible`): none
+// refusing copies or off the local network; this one too while it takes copies of others.
+fn Copies::hand_eligible(self : Copies, roster : Array[String]) -> Array[String] {
+  let eligible : Array[String] = []
+  for s in roster {
+    if (self.backup.accept_others && s == self.here) || (s != self.here && self.accepts.get(s) != Some(false) && !self.not_lan.contains(s)) { eligible.push(s) }
+  }
+  eligible
+}
+
+// How long until a station of `roster` left out for being off the local network is let back in (copies.ts
+// `#notLanSoonest`), else RETRY_MOST_MS: a copy with no station to go to waits for one, saying nothing.
+fn Copies::not_lan_soonest(self : Copies, roster : Array[String], now : Int64) -> Int64 {
+  let mut wait = RETRY_MOST_MS
+  for s in roster {
+    match self.not_lan.get(s) {
+      Some(until) if until > now && until - now < wait => wait = until - now
+      _ => ()
+    }
+  }
+  if wait < 1L { 1L } else { wait }
+}
+
+// A handover's ask of `peer` failed with `f` (copies.ts `#handOutOf`): a refusal of copies noted as `on_level_error`
+// notes it. Whether `peer` is now out of the stations the copy may go to (off the local network, `lan_noted` noted
+// it, or refusing copies).
+fn Copies::hand_out_of(self : Copies, roster : Array[String], peer : String, f : Failed) -> Bool {
+  let refused = !f.unreached && (f.why.contains("not accepting copies") || f.why.contains("disk is low"))
+  if refused {
+    self.accepts.set(peer, false)
+    self.refused_at.set(peer, self.next)
+  }
+  if !refused && f.why != host_mesh::NOT_LAN_WHY { return false }
+  !station_common::str_array_contains(self.hand_eligible(roster), peer)
+}
+
+// A try that failed: due again RETRY_MS later, twice as long each time up to RETRY_MOST_MS, while due to the same
+// stations. Returns the wait.
+fn Copies::hand_defer_fail(self : Copies, key : String, prev_tries : Int, should_key : String, now : Int64) -> Int64 {
+  let shift = if prev_tries > 7 { 7 } else { prev_tries }
+  let raw_w = RETRY_MS * (1L << shift)
+  let w = if raw_w > RETRY_MOST_MS { RETRY_MOST_MS } else { raw_w }
+  self.hand_backoff.set(key, (prev_tries + 1, now + w, should_key))
+  self.note_hand_backoff_set(key, should_key, prev_tries + 1, now + w)
+  w
+}
+
+// A try put off with nothing failed (a write under way, the quiet window, no station to go to): its tries kept.
+fn Copies::hand_defer_quiet(self : Copies, key : String, prev_tries : Int, should_key : String, wait : Int64, now : Int64) -> Int64 {
+  let w = if wait > 0L { wait } else { 1L }
+  self.hand_backoff.set(key, (prev_tries, now + w, should_key))
+  self.note_hand_backoff_set(key, should_key, prev_tries, now + w)
+  w
+}
+
+// `origin`'s copy kept here handed to the stations that should keep it now and let go once each holds as much (copies.ts
+// `#handOver`, one origin). A keeper found off the local network or refusing copies as it is handed the copy is out of
+// the stations it may go to at once: who keeps it is worked out again without it (this station among them again, or
+// the next one), a round for each such keeper, rather than a failed try's backoff. Returns how long until it is due
+// again, if it is.
+fn Copies::hand_over_origin(
+  self : Copies,
+  ask : (String, String, base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed],
+  now_ms : () -> Int64,
+  root : String,
+  ws : String,
+  roster : Array[String],
+  origin : String,
+  seen : Map[String, Bool],
+) -> Option[Int64] {
+  let ws_dir = root + "/" + ws
+  let key = ws + "\n" + origin
+  let mut mine_opt : Option[station_replica::Held] = None
+  let mut seq_before = 0L
+  // (each peer found holding it all, at which ask; and the last ask that sent something: one found before that is asked
+  // again, as a later one had to be sent something)
+  let verified_at : Map[String, Int] = Map::new()
+  let mut step = 0
+  let mut last_upload = -1
+  let mut should_key = ""
+  let mut prev_tries = 0
+  for _ in 0..<(roster.length() + 1) {
+    let should = keepers_for_origin(ws, origin, self.hand_eligible(roster))
+    if station_common::str_array_contains(should, self.here) {
+      let _ = self.hand_backoff.remove(key)
+      return None
+    }
+    seen.set(key, true)
+    let now = now_ms()
+    should_key = should.join(",")
+    let mut due_at = -1L
+    prev_tries = 0
+    match self.hand_backoff.get(key) {
+      Some((t, at, k)) if k == should_key => {
+        prev_tries = t
+        due_at = at
+      }
+      _ =>
+      match self.hand_backoff_sets.get(key) {
+        Some(sets) =>
+        match sets.get(should_key) {
+          Some((t, at)) => {
+            prev_tries = t
+            due_at = at
+          }
+          None => ()
+        }
+        None => ()
+      }
+    }
+    // (no station to hand it to, not this one either: kept, said nowhere, until one is let back in or takes copies)
+    if should.length() == 0 {
+      return Some(self.hand_defer_quiet(key, prev_tries, should_key, self.not_lan_soonest(roster, now), now))
+    }
+    if due_at >= 0L && now < due_at { return Some(due_at - now) }
+    let (snap_opt, quiet_wait) = kept_write_snapshot_wait(self.handle.writes, key, origin, now, self.backup.accept_others)
+    let snap = match snap_opt {
+      Some(s) => s
+      None => return Some(self.hand_defer_quiet(key, prev_tries, should_key, quiet_wait, now_ms()))
+    }
+    let mine = match mine_opt {
+      Some(m) => m
+      None => {
+        let h = match kept_held_strict(root, ws, origin) {
+          Ok(h) if !h.has_unverified_head => h
+          _ => return Some(self.hand_defer_fail(key, prev_tries, should_key, now_ms()))
+        }
+        if h.gens.length() == 0 {
+          let _ = self.hand_backoff.remove(key)
+          let _ = self.hand_backoff_sets.remove(key)
+          return None
+        }
+        seq_before = snap
+        mine_opt = Some(h)
+        h
+      }
+    }
+    let mut waits_old = false
+    for p in should { if self.old.contains(p) { waits_old = true } }
+    let mut all = true
+    let mut left = false
+    // (one found off the local network before and let back in since asked first: found so again, it is left out at
+    // once, before a keeper not answering holds this try for its dial's whole timeout)
+    let ordered : Array[String] = []
+    for p in should { if self.not_lan_tries.contains(p) { ordered.push(p) } }
+    for p in should { if !self.not_lan_tries.contains(p) { ordered.push(p) } }
+    for peer in ordered {
+      if self.old.contains(peer) || verified_at.contains(peer) { continue }
+      step += 1
+      let (ok, uploaded, failed) = hand_over_one_kept_track(root, ws, origin, mine, fn(r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+        self.lan_noted(peer, ask(ws, peer, r, b), now_ms())
+      })
+      if uploaded { last_upload = step }
+      if ok {
+        verified_at.set(peer, step)
+      } else {
+        all = false
+        let out = match failed { Some(f) => self.hand_out_of(roster, peer, f); None => false }
+        if out {
+          left = true
+          break
+        }
+      }
+    }
+    if left { continue }
+    if waits_old {
+      if !all { return Some(self.hand_defer_fail(key, prev_tries, should_key, now_ms())) }
+      let _ = self.hand_backoff.remove(key)
+      let _ = self.hand_backoff_sets.remove(key)
+      return None
+    }
+    if all {
+      let mut still_all = true
+      let mut recheck_left = false
+      for peer in should {
+        let at = match verified_at.get(peer) { Some(x) => x; None => continue }
+        if at >= last_upload { continue }
+        match place_held_with(fn(r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+          self.lan_noted(peer, ask(ws, peer, r, b), now_ms())
+        }, ws, origin) {
+          Ok(h) => {
+            let peer_ask = fn(r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] { ask(ws, peer, r, b) }
+            let mine_tf = fn(x : station_replica::Head) -> Option[Map[String, Int64]] { match kept_transcript_files_of(root, ws, origin, x) { Ok(m) => Some(m); Err(_) => None } }
+            if !holds_all_kept_with(mine, h, mine_tf, place_transcripts(peer_ask, ws, origin)) {
+              still_all = false
+              let _ = verified_at.remove(peer)
+            }
+          }
+          Err(f) => {
+            still_all = false
+            let _ = verified_at.remove(peer)
+            if self.hand_out_of(roster, peer, f) { recheck_left = true }
+          }
+        }
+      }
+      if recheck_left { continue }
+      if still_all {
+        match kept_write_try_claim_drop(self.handle.writes, key, origin, seq_before, ws_dir) {
+          Some(dropping) => {
+            let _ = remove_tree_under_root(ws_dir, dropping)
+            let _ = self.hand_backoff.remove(key)
+            let _ = self.hand_backoff_sets.remove(key)
+            return None
+          }
+          None => {
+            let w = if self.backup.accept_others { HANDOVER_QUIET_MS } else { RETRY_MS }
+            return Some(self.hand_defer_quiet(key, prev_tries, should_key, w, now_ms()))
+          }
+        }
+      }
+    }
+    return Some(self.hand_defer_fail(key, prev_tries, should_key, now_ms()))
+  }
+  // (a round for each station of the roster left out and still none: as a failed try)
+  Some(self.hand_defer_fail(key, prev_tries, should_key, now_ms()))
+}
+
+// Hands over any kept copies this station is no longer designated to hold (`hand_over_origin`). Returns the earliest
+// wait until any is due again, or None when none is.
 fn Copies::hand_over_kept_wait_on(
   self : Copies,
   ask : (String, String, base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed],
@@ -362,6 +667,8 @@ fn Copies::hand_over_kept_wait_on(
   let root = kept_root(self.real)
   let mut min_wait : Option[Int64] = None
   let seen : Map[String, Bool] = Map::new()
+  // (the copies kept here, whoever should keep them: their retries by set of keepers kept while they are)
+  let kept : Map[String, Bool] = Map::new()
   for ws in self.workspaces {
     let roster = match self.of.get(ws) { Some(r) => r; None => continue }
     let ws_dir = root + "/" + ws
@@ -372,129 +679,23 @@ fn Copies::hand_over_kept_wait_on(
         continue
       }
       if !station_replica::is_hex64(origin) || origin == self.here { continue }
-      let eligible : Array[String] = []
-      if self.backup.accept_others {
-        for s in roster { eligible.push(s) }
-      } else {
-        for s in roster {
-          if s != self.here && self.accepts.get(s) != Some(false) { eligible.push(s) }
+      kept.set(ws + "\n" + origin, true)
+      match self.hand_over_origin(ask, now_ms, root, ws, roster, origin, seen) {
+        Some(w) => {
+          let w1 = if w > 0L { w } else { 1L }
+          min_wait = match min_wait { Some(cur) if cur < w1 => Some(cur); _ => Some(w1) }
         }
+        None => ()
       }
-      let should = keepers_for_origin(ws, origin, eligible)
-      let key = ws + "\n" + origin
-      if station_common::str_array_contains(should, self.here) {
-        let _ = self.hand_backoff.remove(key)
-        continue
-      }
-      seen.set(key, true)
-      let now = now_ms()
-      match self.hand_backoff.get(key) {
-        Some((_, next_at)) if now < next_at => {
-          let rem = next_at - now
-          let w = if rem > 0L { rem } else { 1L }
-          min_wait = match min_wait { Some(cur) if cur < w => Some(cur); _ => Some(w) }
-          continue
-        }
-        _ => ()
-      }
-      let prev_tries = match self.hand_backoff.get(key) { Some((t, _)) => t; None => 0 }
-      let (snap_opt, quiet_wait) = kept_write_snapshot_wait(self.handle.writes, key, origin, now, self.backup.accept_others)
-      let seq_before = match snap_opt {
-        Some(s) => s
-        None => {
-          let w = if quiet_wait > 0L { quiet_wait } else { 1L }
-          self.hand_backoff.set(key, (prev_tries, now_ms() + w))
-          min_wait = match min_wait { Some(cur) if cur < w => Some(cur); _ => Some(w) }
-          continue
-        }
-      }
-      let mine = match kept_held_strict(root, ws, origin) {
-        Ok(h) if !h.has_unverified_head => h
-        _ => {
-          let shift = if prev_tries > 7 { 7 } else { prev_tries }
-          let raw_w = RETRY_MS * (1L << shift)
-          let w = if raw_w > RETRY_MOST_MS { RETRY_MOST_MS } else { raw_w }
-          self.hand_backoff.set(key, (prev_tries + 1, now_ms() + w))
-          min_wait = match min_wait { Some(cur) if cur < w => Some(cur); _ => Some(w) }
-          continue
-        }
-      }
-      if mine.gens.length() == 0 {
-        let _ = self.hand_backoff.remove(key)
-        continue
-      }
-      let mut waits_old = false
-      for p in should { if self.old.contains(p) { waits_old = true } }
-      let mut all = should.length() > 0
-      let mut last_uploaded_idx = -1
-      for i in 0..<should.length() {
-        let peer = should[i]
-        if self.old.contains(peer) { continue }
-        let (ok, uploaded) = hand_over_one_kept_track(root, ws, origin, mine, fn(r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
-          ask(ws, peer, r, b)
-        })
-        if uploaded { last_uploaded_idx = i }
-        if !ok { all = false }
-      }
-      if waits_old {
-        if !all {
-          let shift = if prev_tries > 7 { 7 } else { prev_tries }
-          let raw_w = RETRY_MS * (1L << shift)
-          let w = if raw_w > RETRY_MOST_MS { RETRY_MOST_MS } else { raw_w }
-          self.hand_backoff.set(key, (prev_tries + 1, now_ms() + w))
-          min_wait = match min_wait { Some(cur) if cur < w => Some(cur); _ => Some(w) }
-        } else {
-          let _ = self.hand_backoff.remove(key)
-        }
-        continue
-      }
-      if all {
-        let mut still_all = true
-        if last_uploaded_idx > 0 {
-          for i in 0..<last_uploaded_idx {
-            let peer = should[i]
-            match place_held_with(fn(r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
-              ask(ws, peer, r, b)
-            }, ws, origin) {
-              Ok(h) => if !holds_all_kept(mine, h) { still_all = false }
-              Err(_) => { still_all = false }
-            }
-          }
-        }
-        if still_all {
-          match kept_write_try_claim_drop(self.handle.writes, key, origin, seq_before, ws_dir) {
-            Some(dropping) => {
-              let _ = remove_tree_under_root(ws_dir, dropping)
-              let _ = self.hand_backoff.remove(key)
-            }
-            None => {
-              let w = if self.backup.accept_others { HANDOVER_QUIET_MS } else { RETRY_MS }
-              self.hand_backoff.set(key, (prev_tries, now_ms() + w))
-              min_wait = match min_wait { Some(cur) if cur < w => Some(cur); _ => Some(w) }
-            }
-          }
-          continue
-        }
-      }
-      let shift = if prev_tries > 7 { 7 } else { prev_tries }
-      let raw_w = RETRY_MS * (1L << shift)
-      let w = if raw_w > RETRY_MOST_MS { RETRY_MOST_MS } else { raw_w }
-      self.hand_backoff.set(key, (prev_tries + 1, now_ms() + w))
-      min_wait = match min_wait { Some(cur) if cur < w => Some(cur); _ => Some(w) }
     }
   }
   let stale : Array[String] = []
   for k in self.hand_backoff.keys() { if !seen.contains(k) { stale.push(k) } }
   for k in stale { let _ = self.hand_backoff.remove(k) }
+  let gone : Array[String] = []
+  for k in self.hand_backoff_sets.keys() { if !kept.contains(k) { gone.push(k) } }
+  for k in gone { let _ = self.hand_backoff_sets.remove(k) }
   min_wait
-}
-
-fn Copies::hand_over_kept_on(
-  self : Copies,
-  ask : (String, String, base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed],
-  now_ms : () -> Int64,
-) -> Bool {
-  self.hand_over_kept_wait_on(ask, now_ms) is Some(_)
 }
 
 fn Copies::run_hand_over_on(
@@ -507,7 +708,7 @@ fn Copies::run_hand_over_on(
       let mut max_tries = 0
       for k in self.hand_backoff.keys() {
         match self.hand_backoff.get(k) {
-          Some((t, _)) if t > max_tries => max_tries = t
+          Some((t, _, _)) if t > max_tries => max_tries = t
           _ => ()
         }
       }
@@ -526,7 +727,7 @@ fn Copies::run_hand_over_on(
 fn Copies::run_hand_over(self : Copies, w : World) -> Unit {
   let _ = self.run_hand_over_on(
     fn(ws : String, peer : String, r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
-      ask_place(self.plane, self.stop, ws, peer, r, b)
+      self.ask_counted(w, "handover", ws, peer, r, b)
     },
     fn() -> Int64 { self.now_ms(w) },
   )

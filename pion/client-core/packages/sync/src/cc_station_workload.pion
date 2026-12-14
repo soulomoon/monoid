@@ -1,0 +1,860 @@
+// A station's windowed concurrency and machine series (`GET /usage/workload`, the `usageWorkload` page), 1:1 with
+// `client/core-ts/src/station/sync.ts` (`workloadShown`, `#workload`) and `client/core-ts/src/station/memory.ts`: the
+// latest windows kept on disk in the station's memory documents (`memory\nworkload\n…`, `WORKLOADS_KEPT` a station),
+// read back in one statement a window and workspace, held in memory apart from that bound.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "present"
+import "sql"
+import "store"
+import "views"
+
+/// Windows of a station kept on disk (`link.ts` `WORKLOADS_KEPT`).
+let WORKLOADS_KEPT : Int = 4
+/// Windows of a station held in memory at least, besides those shown.
+let WORKLOADS_HELD : Int = 8
+/// Window and workspace disk reads remembered at most.
+let WORKLOAD_DISK_READS_HELD : Int = 64
+/// Workload windows whose ETag is held this run (`sync.ts` `WORKLOAD_TAGS_HELD`).
+let WORKLOAD_TAGS_HELD : Int = 256
+
+pub struct WorkloadInflight {
+  req_id : Int64
+  link_id : (Int64, Int64)
+  mut pending : Bool
+}
+
+fn workload_mem_key_cc(from_ms : Int64, to_ms : Int64, step_ms : Int) -> String {
+  "workload\n" + from_ms.to_string() + "\n" + to_ms.to_string() + "\n" + step_ms.to_string()
+}
+
+fn workload_cache_key_cc(station : String, from_ms : Int64, to_ms : Int64, step_ms : Int) -> String {
+  station + "\n" + from_ms.to_string() + "\n" + to_ms.to_string() + "\n" + step_ms.to_string()
+}
+
+pub fn ClientCore::get_station_workload(
+  self : ClientCore,
+  station : String,
+  from_ms : Int64,
+  to_ms : Int64,
+  step_ms : Int,
+) -> Option[base_codec::Json] {
+  self.station_workloads.get(workload_cache_key_cc(station, from_ms, to_ms, step_ms))
+}
+
+pub fn ClientCore::put_station_workload(
+  self : ClientCore,
+  station : String,
+  from_ms : Int64,
+  to_ms : Int64,
+  step_ms : Int,
+  doc : base_codec::Json,
+) -> Unit {
+  let k = workload_cache_key_cc(station, from_ms, to_ms, step_ms)
+  let prefix = station + "\n"
+  let next_keys : Array[String] = []
+  let mut station_count = 0
+  for i in 0..<self.station_workload_keys.length() {
+    let cur = self.station_workload_keys[i]
+    if cur == k {
+      continue
+    }
+    next_keys.push(cur)
+    if cur.starts_with(prefix) {
+      station_count += 1
+    }
+  }
+  // (held in memory apart from what is kept on disk: at least `WORKLOADS_HELD` a station, and never a window a page
+  // shows now, so one let go of is never read again as its station's answer says the page anew)
+  // (what pages show now is asked only where one must go)
+  let shown = if station_count >= WORKLOADS_HELD { self.workload_windows_shown_for(station) } else { [] }
+  let trimmed : Array[String] = []
+  for i in 0..<next_keys.length() {
+    let cur = next_keys[i]
+    if station_count >= WORKLOADS_HELD && cur.starts_with(prefix) && !workload_window_key_in(shown, workload_window_of_key(cur, prefix)) {
+      self.forget_station_workload(cur, workload_window_of_key(cur, prefix))
+      station_count -= 1
+    } else {
+      trimmed.push(cur)
+    }
+  }
+  trimmed.push(k)
+  self.station_workload_keys.clear()
+  for i in 0..<trimmed.length() {
+    self.station_workload_keys.push(trimmed[i])
+  }
+  self.station_workloads.set(k, doc)
+}
+
+/// `<from>\n<to>\n<step>` of a held key of `station + "\n"`.
+fn workload_window_of_key(key : String, prefix : String) -> String {
+  key.slice(prefix.length(), key.length())
+}
+
+/// One window let go of from memory: what it was told live with it, and the workspace's disk read of that window, so
+/// a page showing it again reads it back from what is kept (`preload_station_workloads_from_db`).
+fn ClientCore::forget_station_workload(self : ClientCore, key : String, window : String) -> Unit {
+  self.station_workloads.remove(key)
+  self.workload_tags.remove(key)
+  self.station_workloads_live.remove(key)
+  let gone : Array[String] = []
+  for dk in self.station_workloads_disk_loaded.keys() {
+    if dk.ends_with("\n" + window) {
+      gone.push(dk)
+    }
+  }
+  for i in 0..<gone.length() {
+    self.station_workloads_disk_loaded.remove(gone[i])
+  }
+}
+
+fn workload_window_key_in(wins : Array[(Int64, Int64, Int)], window : String) -> Bool {
+  for i in 0..<wins.length() {
+    let (f, t, st) = wins[i]
+    if f.to_string() + "\n" + t.to_string() + "\n" + st.to_string() == window {
+      return true
+    }
+  }
+  false
+}
+
+fn ClientCore::workload_window_of_topic(self : ClientCore, topic : protocol::Topic, now_ms : Int64) -> views::WorkloadWindow {
+  let days = match topic.param("days") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => 7
+  }
+  let day_opt = match topic.param("day") {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  views::workload_window(days, day_opt, now_ms, self.utc_offset_min, offset_at=self.utc_offset_at)
+}
+
+fn ClientCore::emit_usage_workload_deltas(self : ClientCore) -> Unit {
+  self.queue_view_refresh(fn(t) { t.name == "usageWorkload" })
+}
+
+fn ClientCore::clear_station_workloads_live(self : ClientCore, station : String) -> Unit {
+  let prefix = station + "\n"
+  let gone : Array[String] = []
+  for k in self.station_workloads_live.keys() {
+    if k.starts_with(prefix) {
+      gone.push(k)
+    }
+  }
+  for i in 0..<gone.length() {
+    self.station_workloads_live.remove(gone[i])
+  }
+}
+
+fn ClientCore::next_workload_req_id(self : ClientCore) -> Int64 {
+  self.workload_req_next += 1L
+  self.workload_req_next
+}
+
+fn ClientCore::bump_station_sync_gen(self : ClientCore, station : String) -> Unit {
+  self.station_sync_gen_next += 1L
+  self.station_sync_gen.set(station, self.station_sync_gen_next)
+}
+
+fn ClientCore::station_link_id(self : ClientCore, station : String) -> Option[(Int64, Int64)] {
+  match self.station_sync_of(station) {
+    Some(sy) => {
+      let gen = match self.station_sync_gen.get(station) {
+        Some(g) => g
+        None => 0L
+      }
+      Some((gen, sy.transport_epoch))
+    }
+    None => None
+  }
+}
+
+fn ClientCore::revoke_station_workloads_on_detach(self : ClientCore, station : String) -> Unit {
+  self.bump_station_sync_gen(station)
+  let prefix = station + "\n"
+  let gone_inf : Array[String] = []
+  for k in self.station_workloads_inflight.keys() {
+    if k.starts_with(prefix) || k == station {
+      gone_inf.push(k)
+    }
+  }
+  for i in 0..<gone_inf.length() {
+    self.station_workloads_inflight.remove(gone_inf[i])
+  }
+  // (what this link was told of its windows' tags goes with it)
+  let gone_tags : Array[String] = []
+  for k in self.workload_tags.keys() {
+    if k.starts_with(prefix) { gone_tags.push(k) }
+  }
+  for k in gone_tags {
+    self.workload_tags.remove(k)
+  }
+  self.workload_places_let_go(fn(k : String) -> Bool { k.starts_with(prefix) || k == station })
+  let gone_def : Array[String] = []
+  for k in self.station_workloads_deferred.keys() {
+    if k.starts_with(prefix) || k == station {
+      gone_def.push(k)
+    }
+  }
+  for i in 0..<gone_def.length() {
+    self.station_workloads_deferred.remove(gone_def[i])
+  }
+  self.station_usage_http_inflight.remove(station)
+  // (its `/usage` place, out or waiting, given on: no answer of this link is waited on any more)
+  self.station_usage.places.forget(station)
+  self.usage_pump()
+}
+
+/// The ETag a window was answered with (none: let go of), held for at most `WORKLOAD_TAGS_HELD` windows.
+fn ClientCore::note_workload_tag(self : ClientCore, k : String, tag : Option[String]) -> Unit {
+  self.workload_tags.remove(k)
+  match tag {
+    Some(t) => {
+      if self.workload_tags.length() >= WORKLOAD_TAGS_HELD {
+        let mut first : Option[String] = None
+        for key in self.workload_tags.keys() {
+          first = Some(key)
+          break
+        }
+        match first { Some(f) => self.workload_tags.remove(f); None => () }
+      }
+      self.workload_tags.set(k, t)
+    }
+    None => ()
+  }
+}
+
+/// The `asOf` a 304 of `GET /usage/workload` stands for (station/src/api/routes/usage.ts `WORKLOAD_AS_OF_HEADER`).
+let WORKLOAD_AS_OF_HEADER : String = "x-stillfail-as-of"
+
+fn workload_header_of(headers : Array[(String, String)], name : String) -> Option[String] {
+  for h in headers {
+    if present::mn_lower(h.0) == name && h.1.length() > 0 {
+      return Some(h.1)
+    }
+  }
+  None
+}
+
+/// Workload places of the windows `gone` says let go of (out or waiting): the places free go to those after them.
+fn ClientCore::workload_places_let_go(self : ClientCore, gone : (String) -> Bool) -> Unit {
+  let waiting : Array[String] = []
+  for k in self.workload_waiting.keys() {
+    if gone(k) {
+      waiting.push(k)
+    }
+  }
+  for k in waiting {
+    self.workload_waiting.remove(k)
+  }
+  self.workload_places.forget_where(gone)
+  self.workload_pump()
+}
+
+/// The windows whose workload turn came are read where still shown, each woken one settling its place as its read went
+/// or did not (`sync.ts` `#workloadPump`).
+fn ClientCore::workload_pump(self : ClientCore) -> Unit {
+  let mut turn = self.workload_places.turns()
+  while turn.length() > 0 {
+    for k in turn {
+      let w = self.workload_waiting.get(k)
+      self.workload_waiting.remove(k)
+      match w {
+        Some((st, f, t, s, force)) =>
+        if self.live && workload_windows_contain(self.workload_windows_shown_for(st), f, t, s) {
+          self.fetch_station_workload(st, f, t, s, force)
+        }
+        None => ()
+      }
+      self.workload_places.settle(k)
+    }
+    turn = self.workload_places.turns()
+  }
+}
+
+/// A workload read of window `k` answered (or let go of): its place handed on.
+fn ClientCore::workload_place_back(self : ClientCore, k : String) -> Unit {
+  self.workload_places.release(k)
+  self.workload_pump()
+  self.pump_usage_blocks()
+}
+
+/// What was found nearest a window of a workspace: read once a station (found or not), a station's read again as a
+/// window of its that could be nearest this one is written (`data.ts` `#nearestWindows`).
+struct WorkloadNearest {
+  ws : String
+  from_ms : Int64
+  to_ms : Int64
+  step_ms : Int
+  window : String
+  found : Map[String, base_codec::Json]
+  asked : Map[String, Bool]
+}
+
+/// Each station's kept workload window nearest `[from, to)` of `step_ms`, where none of that window is held
+/// (`data.ts` `nearestStationWindows`): what a window just moved on shows while it is read; read once a workspace and
+/// window for every station asked, so stations answering one by one read it no more.
+fn ClientCore::nearest_station_workloads(
+  self : ClientCore,
+  ws_scope : String,
+  briefs : Array[views::StationBrief],
+  from_ms : Int64,
+  to_ms : Int64,
+  step_ms : Int,
+) -> Map[String, base_codec::Json] {
+  let out : Map[String, base_codec::Json] = Map::new()
+  let window = from_ms.to_string() + "\n" + to_ms.to_string() + "\n" + step_ms.to_string()
+  let at = ws_scope + "\u{1}" + window
+  let known = match self.workload_nearest.get(at) {
+    Some(k) => k
+    None => {
+      if self.workload_nearest.length() >= 16 {
+        self.workload_nearest.clear()
+      }
+      let k = WorkloadNearest::{ ws: ws_scope, from_ms, to_ms, step_ms, window: window, found: Map::new(), asked: Map::new() }
+      self.workload_nearest.set(at, k)
+      k
+    }
+  }
+  let ask : Array[String] = []
+  for b in briefs {
+    if self.get_station_workload(b.address, from_ms, to_ms, step_ms).is_none() && !known.asked.contains(b.address) {
+      ask.push(b.address)
+    }
+  }
+  if ask.length() > 0 {
+    match store::nearest_window_docs(self.db, ask, memory_doc_kind("workload\n"), from_ms, to_ms, step_ms) {
+      sql::SqlResult::Ok(m) => {
+        for a in ask {
+          known.asked.set(a, true)
+          match m.get(a) {
+            Some(raw) => match base_codec::json_parse(raw) {
+              base_codec::JsonParseResult::Ok(doc) => match doc {
+                base_codec::Json::Obj(_) => known.found.set(a, doc)
+                _ => ()
+              }
+              base_codec::JsonParseResult::Err(_) => ()
+            }
+            None => ()
+          }
+        }
+      }
+      sql::SqlResult::Err(_) => ()
+    }
+  }
+  for b in briefs {
+    if self.get_station_workload(b.address, from_ms, to_ms, step_ms).is_none() {
+      match known.found.get(b.address) {
+        Some(doc) => out.set(b.address, doc)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+/// A window of `station` kept anew: of the windows found nearest of its workspace and step that it overlaps on their
+/// grid, that station's is read again, it alone (`data.ts` `#nearestForget`); `step_ms` 0: every one of the station's.
+fn ClientCore::workload_nearest_written(self : ClientCore, station : String, from_ms : Int64, to_ms : Int64, step_ms : Int) -> Unit {
+  let ws = self.membership.station_workspace(station, fallback_ws=self.workspace)
+  let window = from_ms.to_string() + "\n" + to_ms.to_string() + "\n" + step_ms.to_string()
+  for k in self.workload_nearest.keys() {
+    match self.workload_nearest.get(k) {
+      Some(n) => {
+        if n.ws != ws {
+          continue
+        }
+        if step_ms != 0 && (n.window == window || n.step_ms != step_ms || !(from_ms < n.to_ms && to_ms > n.from_ms) || (from_ms - n.from_ms) % step_ms.to_int64() != 0L) {
+          continue
+        }
+        n.asked.remove(station)
+        n.found.remove(station)
+      }
+      None => ()
+    }
+  }
+}
+
+fn ClientCore::mark_usage_http_inflight(self : ClientCore, station : String, req_id : Int64) -> Unit {
+  match self.station_link_id(station) {
+    Some(lid) => self.station_usage_http_inflight.set(station, (req_id, lid))
+    None => ()
+  }
+}
+
+fn ClientCore::has_current_usage_http_inflight(self : ClientCore, station : String) -> Bool {
+  match self.station_usage_http_inflight.get(station) {
+    Some((_, lid)) => self.station_link_id(station) == Some(lid)
+    None => false
+  }
+}
+
+fn ClientCore::fetch_station_workload(
+  self : ClientCore,
+  station : String,
+  from_ms : Int64,
+  to_ms : Int64,
+  step_ms : Int,
+  force : Bool,
+) -> Unit {
+  let k = workload_cache_key_cc(station, from_ms, to_ms, step_ms)
+  let sync = match self.station_sync_of(station) {
+    Some(s) => s
+    None => return
+  }
+  let cur_link = match self.station_link_id(station) {
+    Some(l) => l
+    None => return
+  }
+  match self.station_workloads_inflight.get(k) {
+    Some(cur) => {
+      // (a read out on this link answers for it; one of a link before answers nothing here)
+      if cur.link_id == cur_link {
+        if force {
+          cur.pending = true
+        }
+        return
+      }
+      self.station_workloads_inflight.remove(k)
+    }
+    None => ()
+  }
+  // Behind the station's `/usage` read still (looked at again as it is about to go); then one of
+  // `MAX_CONCURRENT_WORKLOAD` places, or wait a turn (`read_slots.pion`): given back however the read ends.
+  if self.usage_busy_for(station) {
+    self.station_workloads_deferred.set(k, (station, from_ms, to_ms, step_ms))
+    match self.station_usage.slots.get(station) { Some(s) if s.current => s.yield_block(); _ => () }
+    return
+  }
+  if !self.workload_places.take(k, front=self.focus_shows_station(station)) {
+    self.workload_waiting.set(k, (station, from_ms, to_ms, step_ms, force))
+    return
+  }
+  // (this read is the one held behind `/usage` for the window: let go of it, or its release would ask the window
+  // again behind this read; what is told after (`pending`) is kept)
+  self.station_workloads_deferred.remove(k)
+  let req_id = self.next_workload_req_id()
+  let epoch_at_start = self.account_epoch
+  let ws = sync.workspace
+  let gen_at_start = self.auth.workspace_auth_gen(ws)
+  self.station_workloads_inflight.set(k, WorkloadInflight::{ req_id, link_id: cur_link, pending: false })
+  let now_ms = self.rt.now()
+  let clamped = if now_ms < from_ms { from_ms } else if now_ms > to_ms { to_ms } else { now_ms }
+  let path = "/usage/workload?from=" + from_ms.to_string() + "&to=" + to_ms.to_string() + "&stepMs=" + step_ms.to_string() + "&asOf=" + clamped.to_string()
+  let req_fn = sync.transport.request_k
+  // (asked with the window's ETag where it is held as answered: unchanged, 304, it is that answer again, 0 B)
+  // (never of a station from before: what is held of it is no window)
+  let held_tag : Option[String] = match self.workload_tags.get(k) {
+    Some(tag) => match self.station_workloads.get(k) {
+      Some(held) => if present::cj_is_obj(held) && !present::cj_true(held, "unsupported") { Some(tag) } else { None }
+      None => None
+    }
+    None => None
+  }
+  let req_headers : Array[(String, String)] = match held_tag {
+    Some(tag) => [("if-none-match", tag)]
+    None => []
+  }
+  // (whose read slot what comes over the link for it weighs, `slots_heard`)
+  let out_key = station + "\n" + path
+  self.workload_out.set(out_key, k)
+  let _ = self.rt.fork_quiet_named("workload:" + station, fn(done_k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    req_fn("GET", path, req_headers, "".to_bytes(), fn(rex : effect::Exit[HttpReply]) -> Unit {
+      match self.workload_out.get(out_key) {
+        Some(x) if x == k => self.workload_out.remove(out_key)
+        _ => ()
+      }
+      let owned = match self.station_workloads_inflight.get(k) {
+        Some(cur) => cur.req_id == req_id
+        None => false
+      }
+      if !owned {
+        done_k(effect::Exit::Succeeded(()))
+        return
+      }
+      // (answered, whatever it says: the place goes on to the next window once this one is through)
+      let place_back = fn() { self.workload_place_back(k) }
+      // (an answer of a link or request before is dropped, and what a newer one holds left as it is)
+      if self.account_epoch != epoch_at_start || self.auth.workspace_auth_gen(ws) != gen_at_start || self.station_link_id(station) != Some(cur_link) {
+        self.station_workloads_inflight.remove(k)
+        place_back()
+        done_k(effect::Exit::Succeeded(()))
+        return
+      }
+      let was_pending = match self.station_workloads_inflight.get(k) {
+        Some(cur) => cur.pending
+        None => false
+      }
+      self.station_workloads_inflight.remove(k)
+      match rex {
+        effect::Exit::Succeeded(reply) => {
+          // (a window's ETag kept with what it tags alone, as it is kept: none for a refusal or what is no answer)
+          self.note_workload_tag(k, None)
+          if reply.status == 304 && held_tag.is_some() {
+            // (what is held stands as the station has it now, as of the `asOf` it says the 304 stands for)
+            if !was_pending {
+              self.station_workloads_live.set(k, true)
+            }
+            self.note_workload_tag(k, held_tag)
+            match (self.station_workloads.get(k), workload_header_of(reply.headers, WORKLOAD_AS_OF_HEADER)) {
+              (Some(held), Some(said)) => match base_codec::parse_int64_str(said) {
+                Some(as_of) if as_of > present::cj_num(held, "asOf").unwrap_or(-1.0).to_int64() => {
+                  let moved = present::cj_with(held, "asOf", base_codec::json_int64(as_of))
+                  self.put_station_workload(station, from_ms, to_ms, step_ms, moved)
+                  let moved_key = workload_mem_key_cc(from_ms, to_ms, step_ms)
+                  let _ = self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Unit] {
+                    store::upsert_station_doc(self.db, station, memory_doc_kind(moved_key), base_codec::json_stringify(moved), confirmed=Some(self.rt.now()))
+                  })
+                  self.workload_nearest_written(station, from_ms, to_ms, step_ms)
+                  self.emit_usage_workload_deltas()
+                }
+                _ => ()
+              }
+              _ => ()
+            }
+          } else if reply.status == 404 {
+            if !was_pending {
+              self.station_workloads_live.set(k, true)
+            }
+            let fallback = base_codec::json_obj([("unsupported", base_codec::json_bool(true))])
+            let same = match self.station_workloads.get(k) {
+              Some(prev) => base_codec::json_stringify(prev) == base_codec::json_stringify(fallback)
+              None => false
+            }
+            if !same {
+              self.put_station_workload(station, from_ms, to_ms, step_ms, fallback)
+              self.emit_usage_workload_deltas()
+            }
+          } else if reply.status >= 200 && reply.status < 300 {
+            let body_s = bytes_to_str(reply.body)
+            match base_codec::json_parse(body_s) {
+              base_codec::JsonParseResult::Ok(doc) => match doc {
+                base_codec::Json::Obj(_) => {
+                  if !was_pending {
+                    self.station_workloads_live.set(k, true)
+                  }
+                  self.note_workload_tag(k, workload_header_of(reply.headers, "etag"))
+                  let canon = base_codec::json_stringify(doc)
+                  let same = match self.station_workloads.get(k) {
+                    Some(prev) => base_codec::json_stringify(prev) == canon
+                    None => false
+                  }
+                  if !same {
+                    self.put_station_workload(station, from_ms, to_ms, step_ms, doc)
+                    let wl_key = workload_mem_key_cc(from_ms, to_ms, step_ms)
+                    let _ = self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Unit] {
+                      let _ = store::upsert_station_doc(self.db, station, memory_doc_kind(wl_key), canon, confirmed=Some(self.rt.now()))
+                      let _ = store::prune_station_memory_kind(self.db, station, "workload", WORKLOADS_KEPT)
+                      sql::SqlResult::Ok(())
+                    })
+                    self.workload_nearest_written(station, from_ms, to_ms, step_ms)
+                    // (its windows past what is kept gone: what was found nearest of its read again)
+                    self.workload_nearest_written(station, 0L, 0L, 0)
+                    self.emit_usage_workload_deltas()
+                  }
+                }
+                _ => ()
+              }
+              base_codec::JsonParseResult::Err(_) => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      place_back()
+      // (read again only where still shown, and as any read of it is: behind the station's cold /usage)
+      if was_pending && self.live && workload_windows_contain(self.workload_windows_shown_for(station), from_ms, to_ms, step_ms) {
+        self.want_station_workload(station, from_ms, to_ms, step_ms, false)
+      }
+      done_k(effect::Exit::Succeeded(()))
+    })
+  })
+}
+
+fn ClientCore::refresh_station_workloads_shown(self : ClientCore, station : String) -> Unit {
+  self.clear_station_workloads_live(station)
+  let prefix = station + "\n"
+  for k in self.station_workloads_inflight.keys() {
+    if k.starts_with(prefix) {
+      match self.station_workloads_inflight.get(k) {
+        Some(cur) => cur.pending = true
+        None => ()
+      }
+    }
+  }
+  if !self.live {
+    return
+  }
+  let wins = self.workload_windows_shown_for(station)
+  for i in 0..<wins.length() {
+    let (f, t, s) = wins[i]
+    self.want_station_workload(station, f, t, s, true)
+  }
+}
+
+/// The windows the `usageWorkload` pages of `station`'s workspace show now, each once (`usage_in_use_for_station`'s
+/// scope): what a stream opened, a `workload` event and a window held behind `/usage` read again.
+fn ClientCore::workload_windows_shown_for(self : ClientCore, station : String) -> Array[(Int64, Int64, Int)] {
+  let ws = self.membership.station_workspace(station, fallback_ws=self.workspace)
+  let subs = self.all_active_topics()
+  let now_ms = self.rt.now()
+  let out : Array[(Int64, Int64, Int)] = []
+  for i in 0..<subs.length() {
+    let topic = subs[i]
+    if topic.name != "usageWorkload" {
+      continue
+    }
+    let sc = topic_text(topic, "scope")
+    let eff = if sc.length() > 0 { sc } else { self.workspace }
+    if eff != ws {
+      continue
+    }
+    let win = self.workload_window_of_topic(topic, now_ms)
+    if !workload_windows_contain(out, win.from_ms, win.to_ms, win.step_ms) {
+      out.push((win.from_ms, win.to_ms, win.step_ms))
+    }
+  }
+  out
+}
+
+fn workload_windows_contain(wins : Array[(Int64, Int64, Int)], from_ms : Int64, to_ms : Int64, step_ms : Int) -> Bool {
+  for i in 0..<wins.length() {
+    let (f, t, s) = wins[i]
+    if f == from_ms && t == to_ms && s == step_ms {
+      return true
+    }
+  }
+  false
+}
+
+/// A window of `station` to read: it waits while the station's `/usage` request is out or waiting its turn, whatever is
+/// kept of it (`sync.ts` `workloadShown`), so the two never race on one link; the page shows what was kept meanwhile.
+fn ClientCore::want_station_workload(
+  self : ClientCore,
+  station : String,
+  from_ms : Int64,
+  to_ms : Int64,
+  step_ms : Int,
+  force : Bool,
+) -> Unit {
+  if self.usage_busy_for(station) {
+    self.station_workloads_deferred.set(workload_cache_key_cc(station, from_ms, to_ms, step_ms), (station, from_ms, to_ms, step_ms))
+    match self.station_usage.slots.get(station) { Some(s) if s.current => s.yield_block(); _ => () }
+    return
+  }
+  self.fetch_station_workload(station, from_ms, to_ms, step_ms, force)
+}
+
+/// Whether the station's `/usage` read is out, holds or waits for a place (`sync.ts` `#usageBusy`).
+fn ClientCore::usage_busy_for(self : ClientCore, station : String) -> Bool {
+  self.has_current_usage_http_inflight(station) || self.station_usage.places.holds(station) || self.station_usage.places.waits(station)
+}
+
+/// The station's `/usage` request `req_id` answered, failed or went unsent: the windows held behind it go now (never
+/// after its retry's wait).
+fn ClientCore::usage_http_settled(self : ClientCore, station : String, req_id : Int64) -> Unit {
+  match self.station_usage_http_inflight.get(station) {
+    Some((cur_req, _)) if cur_req == req_id => ()
+    _ => return
+  }
+  self.station_usage_http_inflight.remove(station)
+  self.usage_place_back(station)
+  // (once this answer is handled, its follow-up asked first: a refetch whole or a read again keeps the windows waiting)
+  // timer: none waits; the answer's own turn ends first
+  self.rt.after_with(0, fn() -> Unit { self.release_deferred_workloads(station); self.pump_usage_blocks() }, false, "usage:settled:" + station)
+}
+
+/// The windows held behind the station's `/usage` read go now (it was answered, or never went).
+fn ClientCore::release_deferred_workloads(self : ClientCore, station : String) -> Unit {
+  if self.usage_busy_for(station) {
+    return
+  }
+  let held : Array[(String, Int64, Int64, Int)] = []
+  let keys : Array[String] = []
+  for dk in self.station_workloads_deferred.keys() {
+    if dk.starts_with(station + "\n") {
+      keys.push(dk)
+    }
+  }
+  for i in 0..<keys.length() {
+    match self.station_workloads_deferred.get(keys[i]) {
+      Some(w) => held.push(w)
+      None => ()
+    }
+    self.station_workloads_deferred.remove(keys[i])
+  }
+  if !self.live || held.length() == 0 {
+    return
+  }
+  let shown = self.workload_windows_shown_for(station)
+  for i in 0..<held.length() {
+    let (st, f, t, s) = held[i]
+    if workload_windows_contain(shown, f, t, s) {
+      self.want_station_workload(st, f, t, s, true)
+    }
+  }
+}
+
+/// The station's stream opened (afresh or resumed): stale reads from prior links are cleared, windows not live or
+/// opened afresh are read where shown (`sync.ts` stream open `workloadShown`), the kept curves shown meanwhile.
+fn ClientCore::workloads_stream_opened(self : ClientCore, station : String, resumed : Bool) -> Unit {
+  let prefix = station + "\n"
+  if !resumed {
+    self.clear_station_workloads_live(station)
+  }
+  if !self.live {
+    return
+  }
+  let cur_link = match self.station_link_id(station) {
+    Some(l) => l
+    None => return
+  }
+  // (reads of a link before answer nothing here, a window shown now or not: none holds its window any longer)
+  let stale : Array[String] = []
+  for k in self.station_workloads_inflight.keys() {
+    if k.starts_with(prefix) {
+      match self.station_workloads_inflight.get(k) {
+        Some(cur) => if cur.link_id != cur_link { stale.push(k) }
+        None => ()
+      }
+    }
+  }
+  for i in 0..<stale.length() {
+    self.station_workloads_inflight.remove(stale[i])
+    self.workload_place_back(stale[i])
+  }
+  match self.station_usage_http_inflight.get(station) {
+    Some((_, lid)) if lid != cur_link => {
+      self.station_usage_http_inflight.remove(station)
+      self.station_usage.places.release(station)
+      self.usage_pump()
+      let stale_def : Array[String] = []
+      for k in self.station_workloads_deferred.keys() {
+        if k.starts_with(prefix) {
+          stale_def.push(k)
+        }
+      }
+      for i in 0..<stale_def.length() {
+        self.station_workloads_deferred.remove(stale_def[i])
+      }
+    }
+    _ => ()
+  }
+  let wins = self.workload_windows_shown_for(station)
+  for i in 0..<wins.length() {
+    let (f, t, s) = wins[i]
+    let k = workload_cache_key_cc(station, f, t, s)
+    if resumed && self.station_workloads_live.contains(k) {
+      continue
+    }
+    // (a read sent on this link already reads what it says now)
+    if self.station_workloads_inflight.get(k).is_some() {
+      continue
+    }
+    self.want_station_workload(station, f, t, s, true)
+  }
+}
+
+fn ClientCore::station_sync_of(self : ClientCore, station : String) -> Option[SyncScheduler] {
+  if station == self.station {
+    Some(self.sync)
+  } else {
+    self.extra_sync.get(station)
+  }
+}
+
+/// Everything held of the workspace's windows let go of with it (`purge_workspace_memory`).
+fn ClientCore::drop_workspace_workloads(self : ClientCore, ws : String, stations : Array[String]) -> Unit {
+  let of_ws = fn(key : String) -> Bool {
+    if key.starts_with(ws + "/") {
+      return true
+    }
+    for i in 0..<stations.length() {
+      if key.starts_with(stations[i] + "\n") || key == stations[i] {
+        return true
+      }
+    }
+    false
+  }
+  let held : Array[String] = []
+  for i in 0..<self.station_workload_keys.length() {
+    let k = self.station_workload_keys[i]
+    if of_ws(k) {
+      self.station_workloads.remove(k)
+    } else {
+      held.push(k)
+    }
+  }
+  self.station_workload_keys.clear()
+  for i in 0..<held.length() {
+    self.station_workload_keys.push(held[i])
+  }
+  let gone : Array[String] = []
+  for k in self.station_workloads_live.keys() { if of_ws(k) { gone.push(k) } }
+  for k in self.station_workloads_inflight.keys() { if of_ws(k) { gone.push(k) } }
+  for k in self.station_workloads_deferred.keys() { if of_ws(k) { gone.push(k) } }
+  for k in self.workload_tags.keys() { if of_ws(k) { gone.push(k) } }
+  for k in self.station_usage_http_inflight.keys() { if of_ws(k) { gone.push(k) } }
+  for i in 0..<gone.length() {
+    let k = gone[i]
+    self.station_workloads_live.remove(k)
+    self.station_workloads_inflight.remove(k)
+    self.station_workloads_deferred.remove(k)
+    self.station_usage_http_inflight.remove(k)
+    self.workload_tags.remove(k)
+  }
+  self.workload_places_let_go(of_ws)
+  let disk : Array[String] = []
+  for k in self.station_workloads_disk_loaded.keys() {
+    if k.starts_with(ws + "\n") || k.starts_with("\n") {
+      disk.push(k)
+    }
+  }
+  for i in 0..<disk.length() {
+    self.station_workloads_disk_loaded.remove(disk[i])
+  }
+}
+
+fn ClientCore::preload_station_workloads_from_db(
+  self : ClientCore,
+  ws_scope : String,
+  from_ms : Int64,
+  to_ms : Int64,
+  step_ms : Int,
+) -> Unit {
+  let disk_key = ws_scope + "\n" + from_ms.to_string() + "\n" + to_ms.to_string() + "\n" + step_ms.to_string()
+  if self.station_workloads_disk_loaded.contains(disk_key) {
+    return
+  }
+  let kind = memory_doc_kind(workload_mem_key_cc(from_ms, to_ms, step_ms))
+  let rows = if ws_scope.length() > 0 {
+    store::list_workspace_station_docs(self.db, ws_scope, kind=kind)
+  } else {
+    store::list_stations(self.db, kind=kind)
+  }
+  match rows {
+    sql::SqlResult::Ok(docs) => {
+      // (read once a window and workspace while it holds; a read that failed is read again on the next view)
+      if self.station_workloads_disk_loaded.length() >= WORKLOAD_DISK_READS_HELD {
+        self.station_workloads_disk_loaded.clear()
+      }
+      self.station_workloads_disk_loaded.set(disk_key, true)
+      for i in 0..<docs.length() {
+        let row = docs[i]
+        if self.get_station_workload(row.address, from_ms, to_ms, step_ms).is_none() {
+          match base_codec::json_parse(row.json) {
+            base_codec::JsonParseResult::Ok(doc) => match doc {
+              base_codec::Json::Obj(_) => self.put_station_workload(row.address, from_ms, to_ms, step_ms, doc)
+              _ => ()
+            }
+            base_codec::JsonParseResult::Err(_) => ()
+          }
+        }
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+}

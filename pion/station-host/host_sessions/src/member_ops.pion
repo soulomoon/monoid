@@ -7,6 +7,7 @@ import "js_json"
 import "jscase"
 import "nodepath"
 import "reader_serve"
+import "readops_core"
 import "sql_db"
 import "station_cloud"
 import "station_drivers"
@@ -16,8 +17,8 @@ import "station_sys"
 // Members' routes of the station's own business that Node serves through its parts (api/routes/usage.ts,
 // accounts.ts, links.ts, rigs/module.ts): a session's calls and the machine's workload,
 // a chat's process ended, the station's automatic chats and runtimes, a link's preview, the station turned task-only.
-// What reads the store goes on the sessions actor's connection (member_reads.pion `answer_read`); what waits on
-// another thread or the network goes on the wait pool.
+// What reads the store goes on the members' read lane (member_read_lane.pion `op_later`); what waits on another
+// thread or the network goes on the wait pool.
 
 /// What the members' routes here reach beyond the sessions actor (main.pion hands them on).
 pub struct MemberOps {
@@ -56,13 +57,12 @@ fn MemberOps::sse_gone(self : MemberOps, token : Int64) -> Unit {
 
 // Who asks' words (request.ts `langOfCore`: `stillfail-lang`, else Chinese), with the plane's brand.
 fn member_words(w : World, data : String, headers : String) -> host_upkeep::Words {
-  let lang = match base_codec::json_parse(headers) { Ok(h) => field(h, "stillfail-lang"); Err(_) => "" }
-  host_upkeep::config_lang(w, data).in_lang(if lang == "" { "zh" } else { lang })
+  host_upkeep::config_lang(w, data).in_lang(station_ops::core_lang_of(headers))
 }
 
 // The `stillfail-lang` a member's device said, as the reader is asked in it (member_reads.pion).
 fn reader_lang(headers : String) -> String {
-  match base_codec::json_parse(headers) { Ok(h) => match field(h, "stillfail-lang") { "" => "en"; l => l }; Err(_) => "en" }
+  station_ops::core_lang_of(headers)
 }
 
 // The path's parts with empty ones dropped (Node's `/+`, `/*` in these routes' patterns).
@@ -219,7 +219,7 @@ fn usage_calls(w : World, db : sql_db::Db, owner : TurnOwner, ask : host_mesh::M
   }
   fields.push(("limit", int_number(number_param(pairs, "limit").unwrap_or(100L))))
   fields.push(("viewer", viewer_json(ask.viewer)))
-  answer_read(w, db, owner.data, owner.names, reader_lang(ask.headers), "usageCalls", fields)
+  op_later(owner, ask, reader_lang(ask.headers), "usageCalls", fields)
 }
 
 let QUARTER_MS : Int64 = 900000L
@@ -244,9 +244,59 @@ fn usage_workload(w : World, db : sql_db::Db, owner : TurnOwner, ops : MemberOps
   let upper = if to < server_now { to } else { server_now }
   let asked = as_of_o.unwrap_or(upper)
   let as_of = if asked < from { from } else if asked > upper { upper } else { asked }
-  answer_read(w, db, owner.data, owner.names, reader_lang(ask.headers), "usageWorkload", [
+  let extra = from.to_string() + "\u{0}" + to.to_string() + "\u{0}" + step.to_string()
+  // Asked again as of the same moment with nothing written since: 304 where the asker holds it, else what was answered,
+  // with no read (`workload_kept.pion`); otherwise read, its answer kept beside its tag.
+  // (the kept answers are the process's: a key names the store (`owner.data`) as well as the viewer and the window)
+  let key = owner.data + "\u{0}" + readops_core::viewer_scope_of(viewer_json(ask.viewer)) + "\u{0}" + extra
+  let sig = workload_db_sig(db)
+  match sig {
+    Some(sg) => match workload_kept_get(key, sg, as_of) {
+      Some((tag, body)) => {
+        let heads = match base_codec::json_parse(ask.headers) { Ok(h) => h; Err(_) => base_codec::json_obj([]) }
+        if readops_core::if_none_match_hit(header_ci_opt(heads, "if-none-match"), tag) {
+          ask.answer_headers(304, [("etag", tag), (WORKLOAD_AS_OF_HEADER, as_of.to_string())], "")
+        } else {
+          ask.answer_headers(200, [("content-type", "application/json"), ("etag", tag)], body)
+        }
+        return later_reply(owner.data)
+      }
+      None => ()
+    }
+    None => ()
+  }
+  op_later(owner, ask, reader_lang(ask.headers), "usageWorkload", [
     ("from", int_text(from)), ("to", int_text(to)), ("stepMs", int_text(step)), ("asOf", int_text(as_of)), ("viewer", viewer_json(ask.viewer)),
-  ])
+  ], after=LaneAfter::Workload(own_str(extra), own_str(key), own_str(sig.unwrap_or("")), as_of))
+}
+
+/// The `asOf` a 304 of `GET /usage/workload` stands for (api/routes/usage.ts `WORKLOAD_AS_OF_HEADER`): the asker moves
+/// the window it holds on to it, its buckets unchanged.
+let WORKLOAD_AS_OF_HEADER : String = "x-stillfail-as-of"
+
+/// A workload window's ETag (api/routes/usage.ts `workloadTag`): of its window (`extra`) and the asker, and of what it
+/// says but `asOf` (the read's own clock, moving with every read of a window still running), so a window nothing was
+/// written to since is answered 304 (0 B) however late it is asked again.
+fn workload_tag(viewer : base_codec::Json, extra : String, body : String) -> String {
+  match base_codec::json_parse(body) {
+    Ok(Obj(fields)) => {
+      let plain : Array[(String, base_codec::Json)] = []
+      let mut had = false
+      for f in fields {
+        if f.0 == "asOf" {
+          had = true
+          plain.push((f.0, base_codec::json_null()))
+        } else {
+          plain.push(f)
+        }
+      }
+      if !had {
+        plain.push(("asOf", base_codec::json_null()))
+      }
+      readops_core::s1a_etag("workload", viewer, extra, base_codec::json_stringify(base_codec::json_obj(plain)))
+    }
+    _ => readops_core::s1a_etag("workload", viewer, extra, body)
+  }
 }
 
 // ---- a chat's process ended (api/routes/usage.ts `resourceRoutes`) ----
@@ -257,15 +307,10 @@ fn process_end(w : World, db : sql_db::Db, owner : TurnOwner, pool : WaitPool, o
     match base_codec::json_parse(ask.body) { Ok(j) => match base_codec::json_get(j, "session") { Some(v) => v; None => base_codec::json_null() }; Err(_) => return Some(Some(said(400, "invalid JSON"))) }
   }
   let key = match session { Str(s) if s != "" => s; _ => return Some(Some(said(400, "session required"))) }
-  // (its chat as the asker sees it: none, another workspace's, no such process for them)
-  let named = answer_read(w, db, owner.data, owner.names, reader_lang(ask.headers), "resourceChats", [("sessions", base_codec::json_arr([base_codec::json_str(key)])), ("viewer", viewer_json(ask.viewer))])
-  if named.status != 200 { return Some(Some(named)) }
-  match base_codec::json_parse(named.body) {
-    Ok(chats) => match base_codec::json_get(chats, key) { None | Some(Null) => return Some(Some(said(404, "no such process"))); _ => () }
-    Err(_) => return Some(Some(said(500, "the chats were not read")))
-  }
-  let pid = match sql_db::parse_int64_strict(raw_pid) { Some(n) if n <= 2147483647L => n.to_int(); _ => return Some(Some(said(409, "gone"))) }
-  if pool.submit(OpsAsked(OpsJob::{ ask: ask, data: owner.data, names: Map::new(), stop: owner.stop, work: EndProcess(watch, pid, key) })) { Some(None) } else { Some(Some(said(503, "the station is busy; try again shortly"))) }
+  // (its chat as the asker sees it: none, another workspace's, no such process for them; read on the members' read
+  // lane, which then hands the ending to the wait pool)
+  let pid = match sql_db::parse_int64_strict(raw_pid) { Some(n) if n <= 2147483647L => n.to_int(); _ => -1 }
+  Some(Some(op_later(owner, ask, reader_lang(ask.headers), "resourceChats", [("sessions", base_codec::json_arr([base_codec::json_str(key)])), ("viewer", viewer_json(ask.viewer))], after=LaneAfter::EndProcess(pool, watch, pid, own_str(key), owner.stop))))
 }
 
 // ---- the station's automatic chats and runtimes (accounts/index.ts `putAutoChats`, `putDisabledRuntimes`) ----
@@ -340,11 +385,19 @@ fn lower_hex64(s : String) -> Bool {
   true
 }
 
+let NOT_WHOLE_STATION : String = "this station is not a whole station in this workspace"
+
+// POST /mode refused (409) for a station that is no whole station in the workspace: the plane says it by these words
+// (`rig_store.pion` `persist_rig_pending_in_store`), as does a station with no plane.
+fn not_whole_station() -> host_http::Reply {
+  coded(409, NOT_WHOLE_STATION, "station.refused.rig.notWholeStation")
+}
+
 fn post_mode(w : World, owner : TurnOwner, pool : WaitPool, plane : Option[host_mesh::PlaneInbox], ask : host_mesh::MemberAsk) -> Option[Option[host_http::Reply]] {
   let body = match base_codec::json_parse(if ask.body == "" { "{}" } else { ask.body }) { Ok(Obj(fs)) => base_codec::json_obj(fs); Ok(_) => base_codec::json_obj([]); Err(_) => return Some(Some(said(400, "invalid JSON"))) }
   let person = match base_codec::json_get(body, "person") { Some(Str(p)) if lower_hex64(p) => p; _ => return Some(Some(said(400, "mode tasks, with its person's own lock"))) }
   if !(base_codec::json_get(body, "mode") is Some(Str("tasks"))) { return Some(Some(said(400, "mode tasks, with its person's own lock"))) }
-  let p = match plane { Some(p) => p; None => return Some(Some(said(409, "this station is not a whole station in this workspace"))) }
+  let p = match plane { Some(p) => p; None => return Some(Some(not_whole_station())) }
   let v = ask.viewer
   let rig = station_cloud::RigSelf::{ owner: v.sub, owner_email: v.email, owner_name: v.name, person: person }
   submit_ops(pool, OpsJob::{ ask: ask, data: owner.data, names: Map::new(), stop: owner.stop, work: SetMode(p, v.workspace, rig, clock_now_ms(w) / 1000L) })
@@ -412,17 +465,12 @@ fn OpsJob::run(self : OpsJob, w : World, assets~ : String = "") -> Unit {
       run_get_resources(w, self.stop, self.data, self.names, watch, self.ask)
       return
     }
-    EndProcess(watch, pid, session) => match watch.end(pid, session) {
-      Ok(name) => {
-        io_eprintln(w, "resources: a chat's process ended from its station's page pid=" + pid.to_string() + " session=" + session)
-        reply(200, base_codec::json_stringify(base_codec::json_obj([("pid", base_codec::json_int(pid)), ("name", base_codec::json_str(name))])))
-      }
-      Err(e) => if e == "gone" || e == "not a chat's" { said(409, e) } else { said(503, e) }
-    }
+    EndProcess(watch, pid, session) => process_ended(w, watch, pid, session)
     LinkPreview(href) => { let (status, body) = link_preview_answer(w, self.stop, href); reply(status, body) }
     UpdatesAsked(door, path) => updates_asked(w, self.data, door, self.ask, path)
     SetMode(p, ws, rig, now_s) => match p.persist_rig_pending(ws, rig, now_s) {
       Ok(_) => reply(200, "{\"ok\":true}")
+      Err((409, e)) if e == NOT_WHOLE_STATION => not_whole_station()
       Err((status, e)) => said(status, e)
     }
     RefreshDecisions(profiles, box, share) => {
@@ -578,5 +626,23 @@ fn dec_apply_review_outcome_with_policy(db : sql_db::Db, o : ReviewOutcome, cur_
       Err(e) => { let _ = db.exec("ROLLBACK"); Err("failed to commit review transaction: " + e.message) }
     }
     Err(e) => { let _ = db.exec("ROLLBACK"); Err(e) }
+  }
+}
+
+// A chat's process ended from its station's page (api/routes/usage.ts `resourceRoutes`), its chat already read as the
+// asker's (`process_end`).
+fn process_ended(w : World, watch : host_upkeep::ProcessWatchHandle, pid : Int, session : String) -> host_http::Reply {
+  match watch.end(pid, session) {
+    Ok(name) => {
+      io_eprintln(w, "resources: a chat's process ended from its station's page pid=" + pid.to_string() + " session=" + session)
+      reply(200, base_codec::json_stringify(base_codec::json_obj([("pid", base_codec::json_int(pid)), ("name", base_codec::json_str(name))])))
+    }
+    Err(e) => if e == "gone" {
+      coded(409, e, "station.refused.usage.processGone")
+    } else if e == "not a chat's" {
+      coded(409, e, "station.refused.usage.processNotChats")
+    } else {
+      said(503, e)
+    }
   }
 }

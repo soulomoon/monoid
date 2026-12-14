@@ -1,0 +1,232 @@
+// TypeScript sources in client/core-ts/src: station/topics.ts and views/views.ts.
+// chatPeek subscriber ownership. A move never changes the session key.
+// Resolve a pending reader only when its session (or an entire station)
+// is requested. No database or core is captured by the router hook.
+import "protocol"
+import "sql"
+import "store"
+
+struct PeekGroup {
+  all : protocol::SubOrder
+  sessions : Map[String, protocol::SubOrder]
+}
+
+fn PeekGroup::new() -> PeekGroup {
+  PeekGroup::{ all: protocol::SubOrder::new(), sessions: Map::new() }
+}
+
+fn PeekGroup::add(self : PeekGroup, id : Int64, key : String) -> Unit {
+  self.all.append(id)
+  let ids = match self.sessions.get(key) {
+    Some(ids) => ids
+    None => {
+      let ids = protocol::SubOrder::new()
+      self.sessions.set(key, ids)
+      ids
+    }
+  }
+  ids.append(id)
+}
+
+fn PeekGroup::drop(self : PeekGroup, id : Int64, key : String) -> Unit {
+  self.all.drop(id)
+  if self.sessions.get(key) is Some(ids) {
+    ids.drop(id)
+    if ids.length() == 0 { self.sessions.remove(key) }
+  }
+}
+
+fn PeekGroup::ids(self : PeekGroup, key : Option[String]) -> Array[Int64] {
+  match key {
+    None => self.all.ids()
+    Some(k) => match self.sessions.get(k) { Some(ids) => ids.ids(); None => [] }
+  }
+}
+
+struct PeekReader {
+  raw : String
+  key : String
+  mut destination : Option[String]
+}
+
+struct PeekReaders {
+  readers : Map[Int64, PeekReader]
+  original : Map[String, PeekGroup]
+  resolved : Map[String, PeekGroup]
+  pending : PeekGroup
+  mut epoch : Int64
+  mut generation : Int64
+  mut station : String
+}
+
+fn PeekReaders::new() -> PeekReaders {
+  PeekReaders::{
+    readers: Map::new(), original: Map::new(), resolved: Map::new(), pending: PeekGroup::new(),
+    epoch: 0L, generation: 0L, station: "",
+  }
+}
+
+fn peek_join(index : Map[String, PeekGroup], st : String, id : Int64, key : String) -> Unit {
+  let group = match index.get(st) {
+    Some(g) => g
+    None => {
+      let g = PeekGroup::new()
+      index.set(st, g)
+      g
+    }
+  }
+  group.add(id, key)
+}
+
+fn peek_leave(index : Map[String, PeekGroup], st : String, id : Int64, key : String) -> Unit {
+  if index.get(st) is Some(group) {
+    group.drop(id, key)
+    if group.all.length() == 0 { index.remove(st) }
+  }
+}
+
+fn PeekReaders::add(self : PeekReaders, id : Int64, topic : protocol::Topic) -> Unit {
+  let raw = topic_text(topic, "station")
+  let key = topic_text(topic, "session")
+  self.readers.set(id, PeekReader::{ raw, key, destination: None })
+  peek_join(self.original, raw, id, key)
+  self.pending.add(id, key)
+}
+
+fn PeekReaders::drop(self : PeekReaders, id : Int64) -> Unit {
+  if self.readers.get(id) is Some(r) {
+    peek_leave(self.original, r.raw, id, r.key)
+    match r.destination {
+      Some(st) => peek_leave(self.resolved, st, id, r.key)
+      None => self.pending.drop(id, r.key)
+    }
+    self.readers.remove(id)
+  }
+}
+
+fn PeekReaders::reset_routes(self : PeekReaders) -> Unit {
+  if self.resolved.length() == 0 { return }
+  // Order is restored by router rank only at delivery.
+  for st in self.resolved.keys() {
+    if self.resolved.get(st) is Some(g) {
+      for id in g.all.ids() {
+        if self.readers.get(id) is Some(r) {
+          r.destination = None
+          self.pending.add(id, r.key)
+        }
+      }
+    }
+  }
+  self.resolved.clear()
+}
+
+fn ClientCore::resolve_peek_readers(self : ClientCore, key : Option[String], failed : (Int64, String) -> Unit) -> Unit {
+  let p = self.peek_readers
+  let generation = self.db.table_generation("moved")
+  let same = self.peek_db is Some(db) && physical_equal(db, self.db)
+  if !same || p.epoch != self.account_epoch || p.generation != generation || p.station != self.station {
+    p.reset_routes()
+    self.peek_db = Some(self.db)
+    p.epoch = self.account_epoch
+    p.generation = generation
+    p.station = self.station
+  }
+  for id in p.pending.ids(key) {
+    let r = match p.readers.get(id) { Some(r) => r; None => continue }
+    let raw = if r.raw == "" { self.station } else { r.raw }
+    let st = match store::resolve_chat_now(self.db, raw, r.key) {
+      sql::SqlResult::Ok(Some(loc)) if loc.station != "" => loc.station
+      sql::SqlResult::Ok(_) => raw
+      sql::SqlResult::Err(_) => {
+        // Same fallback as resolve_chat_peek_target, for this read alone.
+        failed(id, raw)
+        continue
+      }
+    }
+    if p.readers.get(id) is Some(live) && physical_equal(live, r) && r.destination.is_none() {
+      p.pending.drop(id, r.key)
+      r.destination = Some(st)
+      peek_join(p.resolved, st, id, r.key)
+    }
+  }
+}
+
+fn PeekReaders::original_held(self : PeekReaders, st : String, key : String, current : String) -> Bool {
+  if st != "" && self.original.get(st) is Some(g) && g.sessions.contains(key) { return true }
+  st == current && self.original.get("") is Some(defaults) && defaults.sessions.contains(key)
+}
+
+fn ClientCore::peek_destination_held(self : ClientCore, st : String, key : String, skip : Option[Int64]) -> Bool {
+  let mut fallback = false
+  self.resolve_peek_readers(Some(key), fn(id, raw) { if skip != Some(id) && raw == st { fallback = true } })
+  if fallback { return true }
+  if self.peek_readers.resolved.get(st) is Some(g) && g.sessions.get(key) is Some(ids) {
+    if skip is Some(id) && ids.contains(id) { return ids.length() > 1 }
+    return true
+  }
+  false
+}
+
+fn PeekReaders::collect_original(self : PeekReaders, out : protocol::SubOrder, st : String, key : Option[String], current : String) -> Unit {
+  if st != "" && self.original.get(st) is Some(g) {
+    for id in g.ids(key) { out.append(id) }
+  }
+  if st == current && self.original.get("") is Some(defaults) {
+    for id in defaults.ids(key) { out.append(id) }
+  }
+}
+
+fn ClientCore::collect_peek_destinations(self : ClientCore, out : protocol::SubOrder, st : String, key : Option[String]) -> Unit {
+  self.resolve_peek_readers(key, fn(id, raw) { if raw == st { out.append(id) } })
+  if self.peek_readers.resolved.get(st) is Some(g) {
+    for id in g.ids(key) { out.append(id) }
+  }
+}
+
+fn ClientCore::peek_matching(self : ClientCore, orig_st : String, orig_key : String, final_st : String, final_key : String) -> Array[Int64] {
+  let out = protocol::SubOrder::new()
+  self.peek_readers.collect_original(out, orig_st, Some(orig_key), self.station)
+  self.collect_peek_destinations(out, final_st, Some(final_key))
+  self.router.in_sub_order(out.ids())
+}
+
+fn ClientCore::peek_for_station(self : ClientCore, station : String, only_keys : Option[Array[String]]) -> Array[Int64] {
+  let out = protocol::SubOrder::new()
+  let collect = fn(key : Option[String]) {
+    self.peek_readers.collect_original(out, station, key, self.station)
+    self.collect_peek_destinations(out, station, key)
+  }
+  match only_keys {
+    None => collect(None)
+    Some(keys) => {
+      let seen : Map[String, Bool] = Map::new()
+      for key in keys {
+        if seen.contains(key) { continue }
+        seen.set(key, true)
+        collect(Some(key))
+      }
+    }
+  }
+  self.router.in_sub_order(out.ids())
+}
+
+fn ClientCore::refresh_peek_ids(self : ClientCore, ids : Array[Int64]) -> Unit {
+  let readers = self.peek_readers.readers
+  let batch : Array[(Int64, PeekReader)] = []
+  for id in ids {
+    if readers.get(id) is Some(r) { batch.push((id, r)) }
+  }
+  for item in batch {
+    let (id, r) = item
+    if readers.get(id) is Some(now) && physical_equal(now, r) {
+      self.router.invalidate_sub_cache_by_id(id)
+      match self.router.refresh_sub_force(id) {
+        Some((t, sev)) => {
+          let (j, b) = self.encode_sub_event(t, sev)
+          self.emit_wire_out(j, bytes=b)
+        }
+        None => ()
+      }
+    }
+  }
+}

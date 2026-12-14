@@ -1,0 +1,94 @@
+// Keep both S3 requests open until the deletion workers stop.
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "net"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn hold_delete_fence(w : World, listener : Int, base : String) -> Int {
+  let poll = match net::poller_new(w) { Ok(p) => p; Err(e) => panic(e) }
+  // The accept and all header fragments share one deadline.
+  let deadline = clock_monotonic_us() + 5000000L
+  let wait = fn() -> Unit {
+    let left = deadline - clock_monotonic_us()
+    if left <= 0L || net::poller_wait(w, poll, ((left + 999L) / 1000L).to_int()) != 1 {
+      panic("missing S3 fence request for " + base)
+    }
+  }
+  debug_assert(net::poller_add(w, poll, listener, net::EV_READ), "watch the S3 listener")
+  wait()
+  let fd = tcp_accept_nb(w, listener)
+  debug_assert(fd >= 0 && tcp_set_nonblock(w, fd, true), "accept the S3 request")
+  debug_assert(net::poller_del(w, poll, listener) && net::poller_add(w, poll, fd, net::EV_READ), "watch the request")
+  let mut request = ""
+  while !request.contains("\r\n\r\n") {
+    wait()
+    let buf = StringBuilder()
+    let n = tcp_read_nb(w, fd, buf, 128)
+    if n == net::IO_AGAIN { continue }
+    if n <= 0 || request.length() + n > 16384 { panic("incomplete or oversized S3 header") }
+    request = request + buf.to_string()
+  }
+  net::poller_close(w, poll)
+  debug_assert(request.starts_with("GET /kept/" + base + "/fence.enc HTTP/1."), "read the expected workspace fence")
+  fd
+}
+
+fn copies_cancel_deletes(w : World, root : String) -> Unit {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  debug_assert(listener >= 0 && tcp_set_nonblock(w, listener, true), "listen on loopback")
+  let port = tcp_local_port(w, listener)
+  let data = root + "/cancel-deletes"
+  debug_assert(station_sys::mkdir_p(data), "create the deletion fixture")
+  let text = "{\"backup\":{\"s3\":[{\"id\":\"r2\",\"name\":\"test\",\"bucket\":\"kept\",\"endpoint\":\"http://127.0.0.1:" +
+  port.to_string() + "\",\"accessKeyId\":\"ak\",\"secretAccessKey\":\"sk\",\"encryptionKey\":\"" + CL_ORIGIN + "\"}]}}"
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", text.to_bytes()), "write the S3 settings")
+  let cfg = station_replica::read_backup_config(copies_close_json(text))
+  debug_assert(cfg.s3.length() == 1, "configure one S3 target")
+  let routes = host_upkeep::delete_routes(CL_ORIGIN, CL_HOME, [], cfg)
+  let path = data + "/stillfail.db"
+  let store = match station_store::Store::open(path) { Ok(st) => st; Err(e) => panic(e.message) }
+  let remove = fn(ws : String) -> String {
+    debug_assert(store.db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) " +
+      "VALUES(?1,'ember','thread','claude','cc','/w',?1,11,11,?1)", [base_codec::json_str(ws)],
+    ).is_ok(), "add the session")
+    debug_assert(store.delete_session(ws, routes=Some(routes), now=25L) is Ok(true), "queue the deletion")
+    let fence = match host_upkeep::local_fence(cfg.s3[0], ws, CL_ORIGIN) { Ok(f) => f; Err(e) => panic(e) }
+    fence.base
+  }
+  let first = remove("one")
+  let stop = host_runtime::CancelToken::new()
+  let done : Channel[Bool] = Channel::new(2)
+  let held : Array[Int] = []
+  scope(w, fn(s : Scope) -> Unit {
+    // Only the archive worker can discover the deletion left before startup.
+    spawn(s, fn() -> Unit { host_upkeep::run_cloud_back(w, data, CL_ORIGIN, stop) })
+    for _ in 0..<2 {
+      spawn(s, fn() -> Unit {
+        host_upkeep::run_cloud_deletes(w, data, CL_ORIGIN, stop)
+        let _ = done.send(true)
+      })
+    }
+    held.push(hold_delete_fence(w, listener, first))
+    let second = remove("two")
+    host_upkeep::wake_cloud_deletes()
+    held.push(hold_delete_fence(w, listener, second))
+    debug_assert(done.try_recv().is_err(), "both workers must still be running")
+    host_runtime::cancel(stop)
+    for _ in 0..<2 {
+      debug_assert(done.recv_timeout(3000L) is Ok(Some(true)), "cancel must interrupt the S3 read")
+    }
+  })
+  for fd in held { tcp_close(w, fd) }
+  tcp_close(w, listener)
+  store.close()
+  let db = match sql_db::Db::attach(path, 5000) { Ok(v) => v; Err(e) => panic(e.message) }
+  let rows = match station_store::cloud_delete_queue_list(db, ready_only=true) { Ok(v) => v; Err(e) => panic(e.message) }
+  db.close()
+  debug_assert(rows.length() == 2 && rows[0].ws == "one" && rows[1].ws == "two", "both deletions must remain ready after reopen")
+  for row in rows { debug_assert(row.attempts == 1 && row.last_error != "", "keep each failed attempt") }
+}

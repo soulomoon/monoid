@@ -17,7 +17,25 @@ import { type Device, type DeviceAnswer, pollAnswer, postForm, renewAnswer } fro
 type Json = any;
 
 export const KIMI_AUTH = "https://auth.kimi.com";
-/// The files in a signed-in profile's home: the sign-in, and the access token alone (what Claude Code reads).
+export const KIMI_AUTH_GLOBAL = "https://auth.kimi.ai";
+export const KIMI_API = "https://api.kimi.com/coding/v1";
+export const KIMI_API_GLOBAL = "https://api.kimi.ai/coding/v1";
+/// Resolves Kimi's OAuth origin for a provider (`kimi-code` -> China, `kimi-code-global` -> Global), honoring an explicit test override or persisted `authBase`.
+export const kimiAuthBase = (provider?: string, saved?: string, override?: string): string =>
+  (override ?? saved ?? (provider === "kimi-code-global" ? KIMI_AUTH_GLOBAL : KIMI_AUTH)).replace(/\/+$/, "");
+/// Resolves Kimi's OAuth origin for an explicit login / re-login: honors `override` first, then a custom (non-official)
+/// persisted `saved` gateway, else the current `provider`'s official region origin (so switching China <-> Global and
+/// re-signing in is never hijacked by a stale `authBase` from the other official region).
+export const kimiLoginAuthBase = (provider?: string, saved?: string, override?: string): string => {
+  if (override !== undefined && override.trim() !== "") return override.trim().replace(/\/+$/, "");
+  const cleanSaved = saved?.trim().replace(/\/+$/, "");
+  if (cleanSaved && cleanSaved !== KIMI_AUTH && cleanSaved !== KIMI_AUTH_GLOBAL) return cleanSaved;
+  return provider === "kimi-code-global" ? KIMI_AUTH_GLOBAL : KIMI_AUTH;
+};
+/// Resolves Kimi Code's API base URL (`/coding/v1`) for a provider (`kimi-code` -> China, `kimi-code-global` -> Global).
+export const kimiApiBase = (provider?: string, override?: string): string =>
+  (override ?? (provider === "kimi-code-global" ? KIMI_API_GLOBAL : KIMI_API)).replace(/\/+$/, "");
+/// The files in a signed-in profile's home: the sign-in, and the access token alone (what Claude Code, Codex and MAR read).
 export const KIMI_FILE = "kimi-code.json";
 export const KIMI_TOKEN_FILE = "kimi-code.token";
 /// Kimi Code's public client (kimi-cli's): its device grant is offered to no other.
@@ -25,8 +43,9 @@ const CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const PLATFORM = "still.fail";
 
 /// What a sign-in leaves in the profile's home. `expiresAt`: when `access` runs out (ms since the epoch); `lifeMs`: how
-/// long it was given for (half of it left: renewed).
-export type KimiLogin = { access: string; refresh: string; expiresAt: number; lifeMs: number; deviceId: string };
+/// long it was given for (half of it left: renewed); `authBase`: the OAuth origin (`auth.kimi.com` or `auth.kimi.ai`)
+/// used to sign in and renew (omitted in legacy files, which default to `KIMI_AUTH`).
+export type KimiLogin = { access: string; refresh: string; expiresAt: number; lifeMs: number; deviceId: string; authBase?: string };
 
 export type KimiToken = { access: string; refresh: string; expiresInMs: number };
 
@@ -49,7 +68,9 @@ export async function readKimi(home: string): Promise<KimiLogin | null> {
   try {
     const j: Json = JSON.parse(await readFile(join(home, KIMI_FILE), "utf8"));
     const ok = typeof j?.access === "string" && typeof j?.refresh === "string" && typeof j?.expiresAt === "number" && typeof j?.deviceId === "string";
-    return ok ? { access: j.access, refresh: j.refresh, expiresAt: j.expiresAt, lifeMs: typeof j.lifeMs === "number" ? j.lifeMs : 0, deviceId: j.deviceId } : null;
+    if (!ok) return null;
+    const authBase = typeof j.authBase === "string" && j.authBase.trim() !== "" ? j.authBase.trim().replace(/\/+$/, "") : undefined;
+    return { access: j.access, refresh: j.refresh, expiresAt: j.expiresAt, lifeMs: typeof j.lifeMs === "number" ? j.lifeMs : 0, deviceId: j.deviceId, ...(authBase !== undefined ? { authBase } : {}) };
   } catch {
     return null;
   }

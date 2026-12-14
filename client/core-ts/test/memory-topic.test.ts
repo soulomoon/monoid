@@ -108,3 +108,31 @@ test("a_write_refused_as_the_file_changed_meanwhile_reads_the_memory_again_so_th
   assert.equal(v(values, 1).global.text, "# 记忆\n- 旧\n- agent 的\n");
   core.close();
 });
+
+test("a_skill_made_and_one_deleted_from_the_page_go_as_POST_and_DELETE_and_the_memory_is_read_again", async () => {
+  const said: Record<string, unknown> = { ...base(), "GET /memory": memory("# 记忆\n"), "POST /memory": { ok: true, path: "skills/release-notes/SKILL.md", hash: "h", size: 2 } };
+  const { host, core } = await started(said);
+  const reads = () => host.requests.flatMap(readsOf).filter((u) => u.endsWith("/admin/api/memory")).length;
+  const ui = core.connect();
+  const values = new Map<number, unknown>();
+  subscribe(core, ui, 1, { topic: "memory", station: S });
+  await host.time.pass(500, 10);
+  apply(host, values);
+  assert.equal(reads(), 1);
+  call(core, ui, 2, "memory.create", { station: S, name: "release-notes", text: "x\n" });
+  await host.time.pass(500, 10);
+  const post = host.requests.filter((r) => r.method === "POST" && r.url.endsWith("/admin/api/memory"));
+  assert.equal(post.length, 1);
+  assert.deepEqual(JSON.parse(new TextDecoder().decode(post[0]!.body!)), { name: "release-notes", text: "x\n" });
+  assert.equal(reads(), 2, "read again after it was made");
+  // A copy kept beside a skill dropped with the version read, its path and hash in the query.
+  const deletes = (): string[] => host.requests.filter((r) => r.method === "DELETE").map((r) => r.url);
+  call(core, ui, 3, "memory.delete", { station: S, path: "skills/release-notes/SKILL.conflict-laptop-studio.md", baseHash: "a".repeat(64) });
+  call(core, ui, 4, "memory.delete", { station: S, path: "skills/release-notes" });
+  await host.time.pass(500, 10);
+  assert.deepEqual(deletes().map((u) => u.slice(u.indexOf("/admin/api/memory"))), [
+    `/admin/api/memory?path=skills%2Frelease-notes%2FSKILL.conflict-laptop-studio.md&baseHash=${"a".repeat(64)}`,
+    "/admin/api/memory?path=skills%2Frelease-notes",
+  ]);
+  core.close();
+});

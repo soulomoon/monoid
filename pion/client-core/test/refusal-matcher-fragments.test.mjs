@@ -32,8 +32,9 @@ test("no language's station.refused.* words hold a fragment an English text matc
 
 test("the Pion catalog generated from it holds none either", () => {
   let seen = 0;
-  for (const file of ["catalog_gen.pion", "catalog_gen_2.pion", "catalog_gen_3.pion"]) {
-    const src = fs.readFileSync(new URL(`pion/client-core/packages/i18n/src/${file}`, ROOT), "utf8");
+  const dir = new URL("pion/client-core/packages/i18n/src/", ROOT);
+  for (const file of fs.readdirSync(dir).filter((f) => /^catalog_gen(_[0-9]+)?\.pion$/.test(f))) {
+    const src = fs.readFileSync(new URL(file, dir), "utf8");
     for (const line of src.split("\n")) {
       if (!line.includes('"station.refused.')) continue;
       seen++;

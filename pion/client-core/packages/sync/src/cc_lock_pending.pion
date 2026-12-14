@@ -1,17 +1,13 @@
-// Workspace `lockPending` persistence, reconciliation on hold, and station-read `deliver`, 1:1 with
-// `client/core-ts/src/lock-pending.ts` (`bounded`, `FAILED_MOST`, `pendingRow`) and `client/core-ts/src/views/lock.ts`
-// (`pendingHeld`, `tookHeld`, `putPending`, `hold`'s pending drain + `mirrorToCloud`, `deliver`, `Lock.deliver`).
+// Failed workspace actions, aligned with failedRows and pendingHeld in the TypeScript core.
 
 import "base_codec"
 import "form"
-import "lock"
 import "protocol"
 import "sql"
 import "store"
 import "views"
 
 let LOCK_PENDING_FAILED_MOST : Int = 8
-let LOCK_PENDING_TOOK_MOST : Int = 32
 
 struct LockPendingItem {
   id : String
@@ -20,17 +16,9 @@ struct LockPendingItem {
   name : String
   role : String
   at_ms : Int64
-  state : String
   what : Option[String]
   why : Option[String]
   shown_as : String
-  sent : Bool
-  tries : Int
-}
-
-struct LockPendingTook {
-  hash : String
-  at_ms : Int64
 }
 
 fn lp_str_opt(j : base_codec::Json, k : String) -> Option[String] {
@@ -54,14 +42,13 @@ fn lp_int64_or(j : base_codec::Json, k : String) -> Int64 {
   }
 }
 
-fn lp_parse_item(raw : base_codec::Json) -> Option[LockPendingItem] {
+fn lp_parse_item(raw : base_codec::Json, personal : Bool = false) -> Option[LockPendingItem] {
   match raw {
     base_codec::Json::Obj(_) => ()
     _ => return None
   }
   let id = lp_str_or(raw, "id")
-  let state = lp_str_or(raw, "state")
-  if id.length() == 0 || (state != "waiting" && state != "failed") {
+  if id.length() == 0 {
     return None
   }
   let mut entry_kind = ""
@@ -86,16 +73,9 @@ fn lp_parse_item(raw : base_codec::Json) -> Option[LockPendingItem] {
     None | Some(base_codec::Json::Null) => None
     _ => return None
   }
-  if act == Some("addMember") && entry_kind != "member" {
+  // A personal action may be a signed workspace statement (kind "ws"), not a workspace entry.
+  if !personal && act == Some("addMember") && entry_kind != "member" {
     return None
-  }
-  let sent = match base_codec::json_get(raw, "sent") {
-    Some(base_codec::Json::Bool(b)) => b
-    _ => false
-  }
-  let tries = match base_codec::json_get(raw, "tries") {
-    Some(base_codec::Json::Num(n, _)) => n.to_int()
-    _ => 0
   }
   Some(LockPendingItem::{
     id: id,
@@ -104,13 +84,18 @@ fn lp_parse_item(raw : base_codec::Json) -> Option[LockPendingItem] {
     name: lp_str_or(raw, "name"),
     role: lp_str_or(raw, "role"),
     at_ms: lp_int64_or(raw, "at"),
-    state: state,
     what: lp_str_opt(raw, "what"),
     why: lp_str_opt(raw, "why"),
     shown_as: lp_str_or(raw, "as"),
-    sent: sent,
-    tries: if tries < 0 { 0 } else { tries },
   })
+}
+
+// A legacy user action becomes a failure. Never carry delivery metadata forward.
+fn lp_legacy_failure(raw : base_codec::Json, personal : Bool = false) -> Option[LockPendingItem] {
+  match lp_parse_item(raw, personal=personal) {
+    Some(it) => Some(LockPendingItem::{ ..it, what: Some(it.name), why: None, shown_as: "" })
+    None => None
+  }
 }
 
 fn lp_encode_item(x : LockPendingItem) -> base_codec::Json {
@@ -124,7 +109,7 @@ fn lp_encode_item(x : LockPendingItem) -> base_codec::Json {
     fs.push(("role", base_codec::json_str(x.role)))
   }
   fs.push(("at", base_codec::json_int64(x.at_ms)))
-  fs.push(("state", base_codec::json_str(x.state)))
+  fs.push(("state", base_codec::json_str("failed")))
   match x.what {
     Some(w) => fs.push(("what", base_codec::json_str(w)))
     None => ()
@@ -136,46 +121,29 @@ fn lp_encode_item(x : LockPendingItem) -> base_codec::Json {
   if x.shown_as.length() > 0 {
     fs.push(("as", base_codec::json_str(x.shown_as)))
   }
-  if x.sent {
-    fs.push(("sent", base_codec::json_bool(true)))
-  }
-  if x.tries > 0 {
-    fs.push(("tries", base_codec::json_int(x.tries)))
-  }
   base_codec::json_obj(fs)
 }
 
 fn lp_bounded(items : Array[LockPendingItem]) -> Array[LockPendingItem] {
-  let mut failed_cnt = 0
-  for i in 0..<items.length() {
-    if items[i].state == "failed" {
-      failed_cnt += 1
-    }
+  if items.length() <= LOCK_PENDING_FAILED_MOST {
+    return items
   }
-  if failed_cnt <= LOCK_PENDING_FAILED_MOST {
-    return items.copy()
-  }
-  let mut to_drop = failed_cnt - LOCK_PENDING_FAILED_MOST
   let out : Array[LockPendingItem] = []
-  for i in 0..<items.length() {
-    if items[i].state == "failed" && to_drop > 0 {
-      to_drop -= 1
-      continue
-    }
+  for i in (items.length() - LOCK_PENDING_FAILED_MOST)..<items.length() {
     out.push(items[i])
   }
   out
 }
 
-fn ClientCore::lock_pending_read_pair_checked(
+fn ClientCore::lock_pending_read_checked(
   self : ClientCore,
   ws : String,
-) -> Result[(Array[LockPendingItem], Array[LockPendingTook]), protocol::CoreError] {
+  migrate : Bool = false,
+) -> Result[Array[LockPendingItem], protocol::CoreError] {
   let target_ws = if ws.length() > 0 { ws } else { self.workspace }
   let items : Array[LockPendingItem] = []
-  let took : Array[LockPendingTook] = []
   match store::get_workspace_pref(self.db, target_ws, "lockPending") {
-    sql::SqlResult::Ok(None) => Ok((items, took))
+    sql::SqlResult::Ok(None) => Ok(lp_bounded(items))
     sql::SqlResult::Ok(Some(raw)) =>
     match base_codec::json_parse(raw) {
       base_codec::JsonParseResult::Ok(doc) =>
@@ -183,28 +151,26 @@ fn ClientCore::lock_pending_read_pair_checked(
         base_codec::Json::Obj(_) => {
           match base_codec::json_get(doc, "items") {
             Some(base_codec::Json::Arr(xs)) => {
+              let mut legacy = false
               for i in 0..<xs.length() {
-                match lp_parse_item(xs[i]) {
+                let state = lp_str_or(xs[i], "state")
+                if state == "waiting" {
+                  legacy = true
+                  if lp_str_or(xs[i], "act") == "" { continue }
+                } else if state != "failed" { continue }
+                let item = if state == "waiting" { lp_legacy_failure(xs[i]) } else { lp_parse_item(xs[i]) }
+                match item {
                   Some(it) => items.push(it)
                   None => return Err(protocol::CoreError::{ code: "storage", message: "corrupt lockPending: invalid item" })
                 }
               }
+              // Projection is read-only. Persist the conversion on hold, after validating the full record.
+              if legacy && migrate { self.put_lock_pending(target_ws, items) }
             }
             None | Some(base_codec::Json::Null) => ()
             _ => return Err(protocol::CoreError::{ code: "storage", message: "corrupt lockPending: invalid items" })
           }
-          match base_codec::json_get(doc, "took") {
-            Some(base_codec::Json::Arr(ts)) => {
-              for i in 0..<ts.length() {
-                let h = lp_str_or(ts[i], "hash")
-                if h.length() > 0 {
-                  took.push(LockPendingTook::{ hash: h, at_ms: lp_int64_or(ts[i], "at") })
-                }
-              }
-            }
-            _ => ()
-          }
-          Ok((items, took))
+          Ok(lp_bounded(items))
         }
         _ => Err(protocol::CoreError::{ code: "storage", message: "corrupt lockPending: expected object" })
       }
@@ -216,10 +182,10 @@ fn ClientCore::lock_pending_read_pair_checked(
   }
 }
 
-fn ClientCore::lock_pending_read_pair(self : ClientCore, ws : String) -> (Array[LockPendingItem], Array[LockPendingTook]) {
-  match self.lock_pending_read_pair_checked(ws) {
-    Ok(pair) => pair
-    Err(_) => ([], [])
+fn ClientCore::lock_pending_read(self : ClientCore, ws : String, migrate : Bool = false) -> Array[LockPendingItem] {
+  match self.lock_pending_read_checked(ws, migrate=migrate) {
+    Ok(items) => items
+    Err(_) => []
   }
 }
 
@@ -227,16 +193,10 @@ fn ClientCore::put_lock_pending_checked(
   self : ClientCore,
   ws : String,
   items : Array[LockPendingItem],
-  took : Array[LockPendingTook],
 ) -> Result[Unit, protocol::CoreError] {
   let target_ws = if ws.length() > 0 { ws } else { self.workspace }
   let kept = lp_bounded(items)
-  let took_start = if took.length() > LOCK_PENDING_TOOK_MOST { took.length() - LOCK_PENDING_TOOK_MOST } else { 0 }
-  let kept_took : Array[LockPendingTook] = []
-  for i in took_start..<took.length() {
-    kept_took.push(took[i])
-  }
-  let wrote = if kept.length() == 0 && kept_took.length() == 0 {
+  let wrote = if kept.length() == 0 {
     store::delete_workspace_pref(self.db, target_ws, "lockPending")
   } else {
     let items_j : Array[base_codec::Json] = []
@@ -244,13 +204,6 @@ fn ClientCore::put_lock_pending_checked(
       items_j.push(lp_encode_item(kept[i]))
     }
     let doc_fs : Array[(String, base_codec::Json)] = [("items", base_codec::json_arr(items_j))]
-    if kept_took.length() > 0 {
-      let took_j : Array[base_codec::Json] = []
-      for i in 0..<kept_took.length() {
-        took_j.push(base_codec::json_obj([("hash", base_codec::json_str(kept_took[i].hash)), ("at", base_codec::json_int64(kept_took[i].at_ms))]))
-      }
-      doc_fs.push(("took", base_codec::json_arr(took_j)))
-    }
     store::put_workspace_pref(self.db, target_ws, "lockPending", base_codec::json_stringify(base_codec::json_obj(doc_fs)))
   }
   match wrote {
@@ -263,8 +216,8 @@ fn ClientCore::put_lock_pending_checked(
   }
 }
 
-fn ClientCore::put_lock_pending(self : ClientCore, ws : String, items : Array[LockPendingItem], took : Array[LockPendingTook]) -> Unit {
-  let _ = self.put_lock_pending_checked(ws, items, took)
+fn ClientCore::put_lock_pending(self : ClientCore, ws : String, items : Array[LockPendingItem]) -> Unit {
+  let _ = self.put_lock_pending_checked(ws, items)
 }
 
 fn ClientCore::touch_lock_pending_topics(self : ClientCore, _ws : String) -> Unit {
@@ -274,21 +227,9 @@ fn ClientCore::touch_lock_pending_topics(self : ClientCore, _ws : String) -> Uni
 
 fn ClientCore::dismiss_lock_pending(self : ClientCore, ws : String, id : String) -> Result[Unit, protocol::CoreError] {
   let target_ws = if ws.length() > 0 { ws } else { self.workspace }
-  let (items, took) = match self.lock_pending_read_pair_checked(target_ws) {
-    Ok(pair) => pair
+  let items = match self.lock_pending_read_checked(target_ws) {
+    Ok(items) => items
     Err(e) => return Err(e)
-  }
-  let mut has_failed = false
-  for i in 0..<items.length() {
-    if items[i].id == id && items[i].state == "failed" {
-      has_failed = true
-    }
-  }
-  if !has_failed {
-    if target_ws == self.workspace && self.lock_pending.dismiss_failed(id) {
-      self.touch_lock_pending_topics(target_ws)
-    }
-    return Ok(())
   }
   let left : Array[LockPendingItem] = []
   for i in 0..<items.length() {
@@ -296,25 +237,18 @@ fn ClientCore::dismiss_lock_pending(self : ClientCore, ws : String, id : String)
       left.push(items[i])
     }
   }
-  match self.put_lock_pending_checked(target_ws, left, took) {
-    Ok(_) => {
-      if target_ws == self.workspace {
-        let _ = self.lock_pending.dismiss_failed(id)
-      }
-      Ok(())
-    }
-    Err(e) => Err(e)
+  if left.length() == items.length() {
+    return Ok(())
   }
+  self.put_lock_pending_checked(target_ws, left)
 }
 
 fn ClientCore::lock_pending_queue_for_view(self : ClientCore, ws : String) -> views::LockPendingQueue {
   let target_ws = if ws.length() > 0 { ws } else { self.workspace }
-  let (items, _) = self.lock_pending_read_pair(target_ws)
+  let items = self.lock_pending_read(target_ws)
   let out = views::LockPendingQueue::new()
-  let seen : Map[String, Bool] = Map::new()
   for i in 0..<items.length() {
     let x = items[i]
-    seen.set(x.id, true)
     out.items.push(views::PendingLockEntry::{
       id: x.id,
       entry: x.entry,
@@ -322,659 +256,37 @@ fn ClientCore::lock_pending_queue_for_view(self : ClientCore, ws : String) -> vi
       name: x.name,
       role: x.role,
       at_ms: x.at_ms,
-      state: x.state,
+      state: "failed",
       what: x.what,
       why: x.why,
-      cloud_mirrored: x.sent,
-      tries: x.tries,
       shown_as: x.shown_as,
     })
   }
-  if target_ws == self.workspace {
-    for i in 0..<self.lock_pending.items.length() {
-      let m = self.lock_pending.items[i]
-      if seen.get(m.id).is_none() {
-        out.items.push(m)
-      }
-    }
-  }
   out
 }
 
-/// The persisted row for the same waiting change. A web renewal can name a new expiry on each press.
-fn ClientCore::lock_pending_repeat_row(self : ClientCore, ws : String, kind : String, body : form::Json) -> Option[base_codec::Json] {
-  let canonical = lp_repeat_body(body)
-  if canonical.is_none() { return None }
-  let (items, _) = self.lock_pending_read_pair(ws)
-  for item in items {
-    if item.state != "waiting" || form_str(item.entry, "kind") != Some(kind) {
-      continue
-    }
-    let existing = form::json_field(Some(item.entry), "body").unwrap_or(form::Json::Null)
-    if lp_repeat_body(existing) == canonical {
-      let view = self.safe_mode_view_for(ws)
-      for row in view.pending_rows {
-        if lp_str_opt(row, "id") == Some(item.id) {
-          return Some(row)
-        }
-      }
-    }
-  }
-  None
-}
-
-fn lp_repeat_body(body : form::Json) -> Option[String] {
-  let plain = match body {
-    form::Json::Obj(fields) => {
-      let rest : Array[(String, form::Json)] = []
-      for field in fields {
-        if field.0 != "exp" {
-          rest.push(field)
-        }
-      }
-      form::Json::Obj(rest)
-    }
-    _ => body
-  }
-  match form::canonical(plain) {
-    Ok(text) => Some(text)
-    Err(_) => None
-  }
-}
-
-/// Drop a waiting `member` add from `lockPending` when `member.remove` is asked before any station took the add (`lock.ts` `roster`).
-fn ClientCore::drop_waiting_member_pending(self : ClientCore, ws : String, sub : String) -> Unit {
-  let (items, took) = self.lock_pending_read_pair(ws)
-  if items.length() == 0 {
-    return
-  }
-  let left : Array[LockPendingItem] = []
-  for i in 0..<items.length() {
-    let x = items[i]
-    let drop_it = x.state == "waiting" && form_str(x.entry, "kind") == Some("member") &&
-    (match form::json_field(form::json_field(Some(x.entry), "body"), "sub") { Some(form::Json::Str(s)) => s == sub; _ => false })
-    if !drop_it {
-      left.push(x)
-    }
-  }
-  if left.length() != items.length() {
-    self.put_lock_pending(ws, left, took)
-  }
-}
-
-/// Non-destructively read a waiting `member` add under `pending:<email>` in `lockPending` (`Lock.admit`), returning `(id, role)`.
-fn ClientCore::find_waiting_added_pending(
-  self : ClientCore,
-  ws : String,
-  pending_name : String,
-) -> Result[Option[(String, String)], String] {
-  let (items, _) = match self.lock_pending_read_pair_checked(ws) {
-    Ok(pair) => pair
-    Err(e) => return Err(e.message)
-  }
-  for i in 0..<items.length() {
-    let x = items[i]
-    if x.act == Some("addMember") && form_str(x.entry, "kind") != Some("member") {
-      return Err("corrupt lockPending: addMember entry kind mismatch")
-    }
-    if x.state == "waiting" && form_str(x.entry, "kind") == Some("member") {
-      let body = match form::json_field(Some(x.entry), "body") {
-        Some(form::Json::Obj(fs)) => Some(form::Json::Obj(fs))
-        _ => return Err("corrupt lockPending: invalid member body")
-      }
-      let entry_sub = match form::json_field(body, "sub") {
-        Some(form::Json::Str(s)) => if s.length() > 0 { s } else { return Err("corrupt lockPending: empty member sub") }
-        _ => return Err("corrupt lockPending: missing member sub")
-      }
-      if entry_sub == pending_name {
-        let role = match form::json_field(body, "role") {
-          Some(form::Json::Str(r)) =>
-          if r == "owner" || r == "admin" || r == "member" || r == "viewer" {
-            r
-          } else {
-            return Err("corrupt lockPending: invalid member role")
-          }
-          _ => return Err("corrupt lockPending: missing member role")
-        }
-        return Ok(Some((x.id, role)))
-      }
-    }
-  }
-  Ok(None)
-}
-
-fn ClientCore::drop_lock_pending_by_id(self : ClientCore, ws : String, id : String) -> Unit {
-  let (items, took) = self.lock_pending_read_pair(ws)
-  let left : Array[LockPendingItem] = []
-  for i in 0..<items.length() {
-    if items[i].id != id {
-      left.push(items[i])
-    }
-  }
-  if left.length() != items.length() {
-    self.put_lock_pending(ws, left, took)
-  }
-}
-
-fn ClientCore::mirror_lock_entries_to_cloud(self : ClientCore, ws : String, taken : Array[form::Json], chain : Array[form::Json]) -> Unit {
-  if taken.length() == 0 || self.lock_writes.cloud_exec.is_none() {
-    return
-  }
-  let sub = self.membership.effective_sub()
-  if sub.length() == 0 {
-    return
-  }
-  let epoch = self.account_epoch
-  let may = fn() -> Bool { self.account_epoch == epoch && self.can_read_workspace(ws) }
-  let path = workspace_lock_path(ws)
-  let body = base_codec::json_obj([("entries", lw_entries_codec(taken))])
-  self.cloud_lock_req_k(sub, "POST", path, Some(body), CLOUD_WRITE_MS, may, fn(step : CloudLockStep) -> Unit {
-    match step {
-      CloudLockStep::Done(_) => ()
-      CloudLockStep::Refused(err, _, _) =>
-      if chain.length() > taken.length() && (err.code == "lock_does_not_follow" || err.code == "lock_fork") {
-        let start = if chain.length() > 256 { chain.length() - 256 } else { 0 }
-        let tail : Array[form::Json] = []
-        for i in start..<chain.length() {
-          tail.push(chain[i])
-        }
-        let retry_body = base_codec::json_obj([("entries", lw_entries_codec(tail)), ("keep", base_codec::json_bool(true))])
-        self.cloud_lock_req_k(sub, "POST", path, Some(retry_body), CLOUD_WRITE_MS, may, fn(_ : CloudLockStep) -> Unit { () })
-      }
-    }
-  })
-}
-
-fn lw_entries_codec(es : Array[form::Json]) -> base_codec::Json {
-  let out : Array[base_codec::Json] = []
-  for i in 0..<es.length() {
-    out.push(form_to_codec(es[i]))
-  }
-  base_codec::json_arr(out)
-}
-
-fn lp_active_member_emails(st : lock::LockState) -> Map[String, Bool] {
-  let out : Map[String, Bool] = Map::new()
-  let ms = st.members.values()
-  for i in 0..<ms.length() {
-    if !ms[i].sub.starts_with("pending:") && ms[i].email.length() > 0 {
-      out.set(ascii_lower_trim(ms[i].email), true)
-    }
-  }
-  out
-}
-
-fn lp_pending_email_admitted(entry : form::Json, active_emails : Map[String, Bool]) -> Bool {
-  if form_str(entry, "kind") != Some("member") {
-    return false
-  }
-  let body = form::json_field(Some(entry), "body")
-  let sub = match form::json_field(body, "sub") {
-    Some(form::Json::Str(s)) => s
-    _ => return false
-  }
-  if !sub.starts_with("pending:") {
-    return false
-  }
-  let email = match form::json_field(body, "email") {
-    Some(form::Json::Str(em)) if em.length() > 0 => ascii_lower_trim(em)
-    _ => ascii_lower_trim(sub.slice(8, sub.length()))
-  }
-  email.length() > 0 && active_emails.get(email).is_some()
-}
-
-/// Reconcile persisted `lockPending` when a verified workspace chain is held (`lock.ts` `hold`):
-/// entries now on `chain_entries` leave `items`, enter `took`, and mirror to Cloud if `sent != true`.
-/// When the chain names 0 stations and is not disabled, triggers `deliver_lock_pending`.
 fn ClientCore::reconcile_lock_pending_on_hold(
   self : ClientCore,
   ws : String,
-  chain_entries : Array[form::Json],
   chain_hashes : Array[String],
-  disabled : Bool,
-  station_count : Int,
 ) -> Unit {
-  let (items, took) = self.lock_pending_read_pair(ws)
+  let items = self.lock_pending_read(ws, migrate=true)
   if items.length() > 0 {
     let on : Map[String, Bool] = Map::new()
     for i in 0..<chain_hashes.length() {
       on.set(chain_hashes[i], true)
     }
     let c = native_lock_crypto()
-    let active_emails : Map[String, Bool] = match self.held_lock_state(ws) {
-      Some(st) => lp_active_member_emails(st)
-      None => match lock::fold(chain_entries, None, c) {
-        Ok(st) => lp_active_member_emails(st)
-        Err(_) => Map::new()
-      }
-    }
     let left : Array[LockPendingItem] = []
-    let next_took = took.copy()
-    let taken_unsent : Array[form::Json] = []
     for i in 0..<items.length() {
       let x = items[i]
       let h = lock_entry_hash(x.entry, c)
-      if h.length() > 0 && on.get(h).is_some() {
-        next_took.push(LockPendingTook::{ hash: h, at_ms: x.at_ms })
-        if !x.sent {
-          taken_unsent.push(x.entry)
-        }
-      } else if x.state == "waiting" && lp_pending_email_admitted(x.entry, active_emails) {
-        ()
-      } else {
+      if !on.contains(h) {
         left.push(x)
       }
     }
     if left.length() != items.length() {
-      self.put_lock_pending(ws, left, next_took)
-      if taken_unsent.length() > 0 {
-        self.mirror_lock_entries_to_cloud(ws, taken_unsent, chain_entries)
-      }
+      self.put_lock_pending(ws, left)
     }
   }
-  if chain_entries.length() > 0 && station_count == 0 && !disabled {
-    self.deliver_lock_pending(ws)
-  }
-}
-
-/// Bring persisted `lockPending` entries to the stations (`views/lock.ts` `deliver` / `Lock.deliver`):
-/// serialized per workspace (one run at a time, coalescing `again`), inside the workspace's lock turn.
-fn ClientCore::deliver_lock_pending(self : ClientCore, ws : String) -> Unit {
-  let target_ws = if ws.length() > 0 { ws } else { self.workspace }
-  let (items, _) = self.lock_pending_read_pair(target_ws)
-  let mut has_waiting = false
-  for i in 0..<items.length() {
-    if items[i].state == "waiting" {
-      has_waiting = true
-    }
-  }
-  if !has_waiting {
-    return
-  }
-  if self.membership.effective_sub().length() == 0 {
-    return
-  }
-  match self.lock_writes.delivering.get(target_ws) {
-    Some((tok, _)) => if tok > 0L {
-      self.lock_writes.delivering.set(target_ws, (tok, true))
-      return
-    }
-    None => ()
-  }
-  self.lock_writes.deliver_seq += 1L
-  let token = self.lock_writes.deliver_seq
-  self.lock_writes.delivering.set(target_ws, (token, false))
-  self.deliver_lock_pending_loop(target_ws, self.account_epoch, token)
-}
-
-fn ClientCore::deliver_lock_pending_clear_if_token(self : ClientCore, ws : String, token : Int64) -> Unit {
-  match self.lock_writes.delivering.get(ws) {
-    Some((cur, _)) => if cur == token { self.lock_writes.delivering.remove(ws) }
-    None => ()
-  }
-}
-
-fn ClientCore::deliver_lock_pending_loop(self : ClientCore, ws : String, epoch : Int64, token : Int64) -> Unit {
-  if self.account_epoch != epoch || !self.can_read_workspace(ws) {
-    self.deliver_lock_pending_clear_if_token(ws, token)
-    return
-  }
-  self.in_lock_turn(ws, fn(turn_done : () -> Unit) -> Unit {
-    if self.account_epoch != epoch || !self.can_read_workspace(ws) {
-      turn_done()
-      self.deliver_lock_pending_clear_if_token(ws, token)
-      return
-    }
-    if self.moved_held(ws).is_some() {
-      let (items, took) = self.lock_pending_read_pair(ws)
-      let mut any_waiting = false
-      for i in 0..<items.length() {
-        if items[i].state == "waiting" {
-          any_waiting = true
-        }
-      }
-      if any_waiting {
-        let next : Array[LockPendingItem] = []
-        for i in 0..<items.length() {
-          let x = items[i]
-          if x.state != "waiting" {
-            next.push(x)
-          } else if x.act.is_some() {
-            next.push(LockPendingItem::{
-              id: x.id,
-              entry: x.entry,
-              act: x.act,
-              name: x.name,
-              role: x.role,
-              at_ms: x.at_ms,
-              state: "failed",
-              what: Some(self.lock_what_of(ws, x.entry)),
-              why: x.why,
-              shown_as: x.shown_as,
-              sent: x.sent,
-              tries: x.tries,
-            })
-          }
-        }
-        self.put_lock_pending(ws, next, took)
-      }
-      turn_done()
-      self.deliver_lock_pending_after_once(ws, epoch, token)
-      return
-    }
-    let passes : Map[String, Int] = Map::new()
-    let again_map : Map[String, String] = Map::new()
-    self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, fn() -> Unit {
-      turn_done()
-      self.deliver_lock_pending_after_once(ws, epoch, token)
-    })
-  })
-}
-
-fn ClientCore::deliver_lock_pending_after_once(self : ClientCore, ws : String, epoch : Int64, token : Int64) -> Unit {
-  let again = match self.lock_writes.delivering.get(ws) {
-    Some((cur, a)) => if cur == token { a } else { return }
-    None => return
-  }
-  if again && self.account_epoch == epoch && self.can_read_workspace(ws) {
-    self.lock_writes.delivering.set(ws, (token, false))
-    self.deliver_lock_pending_loop(ws, epoch, token)
-  } else {
-    self.deliver_lock_pending_clear_if_token(ws, token)
-  }
-}
-
-fn ClientCore::lp_update_item(self : ClientCore, ws : String, id : String, f : (LockPendingItem) -> Option[LockPendingItem]) -> Unit {
-  let (items, took) = self.lock_pending_read_pair(ws)
-  let next : Array[LockPendingItem] = []
-  let mut changed = false
-  for i in 0..<items.length() {
-    if items[i].id == id {
-      changed = true
-      match f(items[i]) {
-        Some(updated) => next.push(updated)
-        None => ()
-      }
-    } else {
-      next.push(items[i])
-    }
-  }
-  if changed {
-    self.put_lock_pending(ws, next, took)
-  }
-}
-
-fn lp_acts_of(again_map : Map[String, String], hash : String) -> Array[String] {
-  let out : Array[String] = []
-  let mut cur : Option[String] = Some(hash)
-  let mut steps = 0
-  while steps < 8 {
-    match cur {
-      Some(h) => {
-        if out.contains(h) {
-          break
-        }
-        out.push(h)
-        cur = again_map.get(h)
-      }
-      None => break
-    }
-    steps += 1
-  }
-  out
-}
-
-fn ClientCore::deliver_lock_pending_step_k(
-  self : ClientCore,
-  ws : String,
-  epoch : Int64,
-  passes : Map[String, Int],
-  again_map : Map[String, String],
-  done : () -> Unit,
-) -> Unit {
-  if self.account_epoch != epoch || !self.can_read_workspace(ws) {
-    done()
-    return
-  }
-  if self.moved_held(ws).is_some() {
-    let (items, took) = self.lock_pending_read_pair(ws)
-    let next : Array[LockPendingItem] = []
-    let mut changed = false
-    for i in 0..<items.length() {
-      let x = items[i]
-      if x.state != "waiting" {
-        next.push(x)
-      } else {
-        changed = true
-        if x.act.is_some() {
-          next.push(LockPendingItem::{
-            id: x.id, entry: x.entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-            state: "failed", what: Some(self.lock_what_of(ws, x.entry)), why: x.why, shown_as: x.shown_as, sent: x.sent, tries: x.tries,
-          })
-        }
-      }
-    }
-    if changed {
-      self.put_lock_pending(ws, next, took)
-    }
-    done()
-    return
-  }
-  let (genesis, head, h_entries, h_aside) = match self.held_lock_of(ws) {
-    Some(h) => h
-    None => {
-      done()
-      return
-    }
-  }
-  let st = match self.held_lock_state(ws) {
-    Some(s) => s
-    None => {
-      done()
-      return
-    }
-  }
-  let (items, took) = self.lock_pending_read_pair(ws)
-  let mut picked : Option[LockPendingItem] = None
-  for i in 0..<items.length() {
-    let x = items[i]
-    if x.state == "waiting" && passes.get(x.id).unwrap_or(0) < 2 {
-      picked = Some(x)
-      break
-    }
-  }
-  let item = match picked {
-    Some(x) => x
-    None => {
-      done()
-      return
-    }
-  }
-  passes.set(item.id, passes.get(item.id).unwrap_or(0) + 1)
-  let c = native_lock_crypto()
-  let item_hash = lock_entry_hash(item.entry, c)
-  for i in 0..<h_entries.length() {
-    if lock_entry_hash(h_entries[i], c) == item_hash {
-      self.lp_update_item(ws, item.id, fn(_x : LockPendingItem) -> Option[LockPendingItem] { None })
-      self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-      return
-    }
-  }
-  if lp_pending_email_admitted(item.entry, lp_active_member_emails(st)) {
-    self.lp_update_item(ws, item.id, fn(_x : LockPendingItem) -> Option[LockPendingItem] { None })
-    self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-    return
-  }
-  if st.disabled {
-    self.lp_update_item(ws, item.id, fn(x : LockPendingItem) -> Option[LockPendingItem] {
-      Some(LockPendingItem::{
-        id: x.id, entry: x.entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-        state: "failed", what: x.what, why: x.why, shown_as: "off", sent: x.sent, tries: x.tries,
-      })
-    })
-    self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-    return
-  }
-  let mut entry = item.entry
-  let prev_h = form_str(entry, "prev").unwrap_or("")
-  if prev_h != head && form_str(entry, "kind") == Some("moved") {
-    self.lp_update_item(ws, item.id, fn(_x : LockPendingItem) -> Option[LockPendingItem] { None })
-    self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-    return
-  }
-  let sub = self.membership.effective_sub()
-  if prev_h != head {
-    let took_before : Map[String, Bool] = Map::new()
-    for i in 0..<took.length() {
-      if took[i].at_ms < item.at_ms {
-        took_before.set(took[i].hash, true)
-      }
-    }
-    let subj = fn(e : form::Json) -> Option[String] {
-      let eh = lock_entry_hash(e, c)
-      let acts = lp_acts_of(again_map, eh)
-      for i in 0..<acts.length() {
-        if took_before.get(acts[i]).is_some() {
-          return None
-        }
-      }
-      lock_subject_of(e)
-    }
-    let how = views::again_of(h_entries, h_aside, entry, subj, item.tries, c)
-    match how {
-      views::AgainDecision::Done => {
-        self.lp_update_item(ws, item.id, fn(_x : LockPendingItem) -> Option[LockPendingItem] { None })
-        self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-        return
-      }
-      views::AgainDecision::ReSign => {
-        let entry_sig = match form::json_field(form::json_field(Some(entry), "sig"), "key") {
-          Some(form::Json::Str(k)) => Some(k)
-          _ => None
-        }
-        let can_resign = item.tries < views::again_most() && self.device_sign_key.is_some() && self.lock_writes.sign.is_some() && entry_sig == self.device_sign_key
-        if !can_resign {
-          let what = self.lock_what_of(ws, entry)
-          self.lp_update_item(ws, item.id, fn(x : LockPendingItem) -> Option[LockPendingItem] {
-            Some(LockPendingItem::{
-              id: x.id, entry: x.entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-              state: "failed", what: Some(what), why: x.why, shown_as: x.shown_as, sent: x.sent, tries: x.tries,
-            })
-          })
-          self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-          return
-        }
-        let now_ms = self.rt.now().to_double()
-        let now = now_ms / 1000.0
-        let unsigned = form::Json::Obj([
-          ("v", form::Json::Num(1.0)),
-          ("ws", form::Json::Str(ws)),
-          ("seq", form::Json::Num(h_entries.length().to_double())),
-          ("prev", form::Json::Str(head)),
-          ("at", form::Json::Num((now_ms / 1000.0).floor())),
-          ("kind", form::Json::Str(form_str(entry, "kind").unwrap_or(""))),
-          ("body", form::json_field(Some(entry), "body").unwrap_or(form::Json::Obj([]))),
-        ])
-        let resigned = match self.sign_lock_entry_here(unsigned) {
-          Ok(r) => {
-            let test_chain = h_entries.copy()
-            test_chain.push(r)
-            match self.check_signed(h_entries, test_chain, self.device_sign_key.unwrap_or(""), sub, now) {
-              Ok(_) => Some(r)
-              Err(_) => None
-            }
-          }
-          Err(_) => None
-        }
-        match resigned {
-          None => {
-            let what = self.lock_what_of(ws, entry)
-            self.lp_update_item(ws, item.id, fn(x : LockPendingItem) -> Option[LockPendingItem] {
-              Some(LockPendingItem::{
-                id: x.id, entry: x.entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-                state: "failed", what: Some(what), why: x.why, shown_as: x.shown_as, sent: x.sent, tries: x.tries,
-              })
-            })
-            self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-            return
-          }
-          Some(again_entry) => {
-            again_map.set(lock_entry_hash(again_entry, c), item_hash)
-            entry = again_entry
-            let next_tries = item.tries + 1
-            self.lp_update_item(ws, item.id, fn(x : LockPendingItem) -> Option[LockPendingItem] {
-              Some(LockPendingItem::{
-                id: x.id, entry: again_entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-                state: x.state, what: x.what, why: x.why, shown_as: x.shown_as, sent: false, tries: next_tries,
-              })
-            })
-          }
-        }
-      }
-      _ => {
-        let what = self.lock_what_of(ws, entry)
-        self.lp_update_item(ws, item.id, fn(x : LockPendingItem) -> Option[LockPendingItem] {
-          Some(LockPendingItem::{
-            id: x.id, entry: x.entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-            state: "failed", what: Some(what), why: x.why, shown_as: x.shown_as, sent: x.sent, tries: x.tries,
-          })
-        })
-        self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-        return
-      }
-    }
-  }
-  let chain = h_entries.copy()
-  chain.push(entry)
-  let named = self.lock_station_keys(chain)
-  let before_stations = self.lock_station_keys(h_entries)
-  let behind : Array[String] = []
-  for i in 0..<before_stations.length() {
-    if !named.contains(before_stations[i]) {
-      behind.push(before_stations[i])
-    }
-  }
-  let fence = self.lock_fence(ws, sub)
-  fence.mine = Some(entry)
-  self.commit_workspace_lock_k(fence, chain, [entry], fn(out : LockCommit) -> Unit {
-    if self.account_epoch != epoch || !self.can_read_workspace(ws) {
-      done()
-      return
-    }
-    match out {
-      LockCommit::Committed => {
-        self.lp_update_item(ws, item.id, fn(x : LockPendingItem) -> Option[LockPendingItem] {
-          Some(LockPendingItem::{
-            id: x.id, entry: entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-            state: x.state, what: x.what, why: x.why, shown_as: x.shown_as, sent: true, tries: x.tries,
-          })
-        })
-        self.lock_read_part(ws).shown.set(lock_entry_hash(entry, c), true)
-        let _ = self.apply_lock_chain_for_workspace(ws, chain, genesis, emit_rejected=false)
-        let latest = self.held_entries_or_empty(ws)
-        let bring_fence = self.lock_fence(ws, sub)
-        if behind.length() > 0 {
-          self.bring_lock_k(bring_fence, latest, behind, fn(_ : Array[(String, base_codec::Json)]) -> Unit { () })
-        }
-        if named.length() > 0 {
-          self.bring_lock_k(bring_fence, latest, named, fn(_ : Array[(String, base_codec::Json)]) -> Unit { () })
-        }
-        self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-      }
-      LockCommit::Conflict(_) => self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-      LockCommit::Failed(err) =>
-      if err.code == "lock_refused" || err.code == "lock_fork" || err.code == "lock_does_not_follow" || err.code == "lock_exists" {
-        let why_msg = err.message
-        self.lp_update_item(ws, item.id, fn(x : LockPendingItem) -> Option[LockPendingItem] {
-          Some(LockPendingItem::{
-            id: x.id, entry: x.entry, act: x.act, name: x.name, role: x.role, at_ms: x.at_ms,
-            state: "failed", what: x.what, why: Some(why_msg), shown_as: x.shown_as, sent: x.sent, tries: x.tries,
-          })
-        })
-        self.deliver_lock_pending_step_k(ws, epoch, passes, again_map, done)
-      } else {
-        done()
-      }
-    }
-  })
 }

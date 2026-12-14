@@ -487,6 +487,42 @@ test "ws_open_k sends duplex: false by default for binary sockets and duplex: tr
     "explicit duplex=true ws.open must send duplex: true")
 }
 
+test "ws_open_k's arguments are exactly what the shell reads, byte for byte, in every combination the cores open" {
+  let rt = effect::Runtime::new()
+  let seen : Array[(String, base_codec::Json)] = []
+  let sh = Shell::stood_in(
+    rt,
+    fn(_id : Int64, op : String, args : base_codec::Json, _bytes : Option[Bytes]) -> Unit { seen.push((op, args)) },
+    fn(_ : String, _ : base_codec::Json) -> AskResult { AskResult::Ok(base_codec::json_null()) },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let open = fn(f : ((effect::Exit[Int64]) -> Unit) -> Unit) -> Unit {
+    let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      f(fn(_ : effect::Exit[Int64]) -> Unit { k(effect::Exit::Succeeded(())) })
+    })
+  }
+  // a text socket (the cloud's events): every flag false, no deadline
+  open(fn(k) { sh.ws_open_k("wss://c.example/v1/events", [("x-a", "1")], ["stillfail-events"], k) })
+  // the Hub's socket as hub_wire opens it: binary, never duplex, its opening bounded
+  open(fn(k) { sh.ws_open_k("wss://h.example/ws", [], [], k, binary=true, timeout_ms=Some(10000L)) })
+  // a binary socket that asks for pings and pongs, and one that opts into duplex
+  open(fn(k) { sh.ws_open_k("wss://h.example/ws", [], [], k, binary=true, control=true) })
+  open(fn(k) { sh.ws_open_k("wss://h.example/ws", [], [], k, binary=true, duplex=true, timeout_ms=Some(1L)) })
+  let _ = rt.run_ready()
+  let want = [
+    "{\"url\":\"wss://c.example/v1/events\",\"headers\":[[\"x-a\",\"1\"]],\"protocols\":[\"stillfail-events\"],\"binary\":false,\"duplex\":false,\"control\":false}",
+    "{\"url\":\"wss://h.example/ws\",\"headers\":[],\"protocols\":[],\"binary\":true,\"duplex\":false,\"control\":false,\"timeoutMs\":10000}",
+    "{\"url\":\"wss://h.example/ws\",\"headers\":[],\"protocols\":[],\"binary\":true,\"duplex\":false,\"control\":true}",
+    "{\"url\":\"wss://h.example/ws\",\"headers\":[],\"protocols\":[],\"binary\":true,\"duplex\":true,\"control\":false,\"timeoutMs\":1}",
+  ]
+  shell_test_expect(seen.length() == want.length(), "one ws.open a socket")
+  for i in 0..<want.length() {
+    let (op, args) = seen[i]
+    let got = base_codec::json_stringify(args)
+    shell_test_expect(op == "ws.open" && got == want[i], "ws.open #" + i.to_string() + ": " + got)
+  }
+}
+
 test "an answer's text is its bytes as they came: multi-byte UTF-8, NUL and bytes no UTF-8 reads, copied at once" {
   let raw : Array[Int] = [0x61, 0xE4, 0xB8, 0xAD, 0x00, 0xF0, 0x9F, 0x98, 0x80, 0xFF, 0xC3, 0x28, 0x7A]
   let b = Bytes::new(raw.length())
@@ -505,4 +541,87 @@ test "an answer's text is its bytes as they came: multi-byte UTF-8, NUL and byte
   if bytes_to_utf8_str(Bytes::new(0)) != "" {
     panic("empty")
   }
+}
+
+/// A framed C-bridge answer `[id:u64_le][kind:u8][text_len:u32_le][text]` of `{}` to call `id`.
+fn yield_frame(id : Int64) -> Bytes {
+  let txt = "{}".to_bytes()
+  let pkt = Bytes::new(13 + txt.length())
+  for i in 0..<8 {
+    pkt[i] = ((id >> (8 * i)) & 0xFF.to_int64()).to_int() as Byte
+  }
+  pkt[8] = 0 as Byte
+  pkt[9] = txt.length() as Byte
+  for i in 0..<txt.length() {
+    pkt[13 + i] = txt[i]
+  }
+  pkt
+}
+
+/// Three calls asked over a pump whose answers all came at once: `answered` says which fiber each woke, in order.
+struct YieldRig {
+  shell : Shell
+  frames : Array[Bytes]
+  answered : Array[Int]
+}
+
+fn YieldRig::new(rt : effect::Runtime) -> YieldRig {
+  let frames : Array[Bytes] = []
+  let ids : Array[Int64] = []
+  let answered : Array[Int] = []
+  let shell = Shell::with_hooks(
+    rt,
+    0L,
+    fn(id : Int64, _op : String, _args : base_codec::Json, _bytes : Option[Bytes]) -> Unit { ids.push(id) },
+    fn(_op : String, _args : base_codec::Json) -> AskResult { AskResult::Ok(base_codec::json_null()) },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+    fn(_ms : Int64) -> Option[Bytes] {
+      if frames.length() == 0 {
+        return None
+      }
+      let first = frames[0]
+      let rest : Array[Bytes] = []
+      for i in 1..<frames.length() { rest.push(frames[i]) }
+      frames.clear()
+      for f in rest { frames.push(f) }
+      Some(first)
+    },
+  )
+  for n in 0..<3 {
+    let _ = rt.fork(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      shell.call_k("test.op", base_codec::json_obj([]), fn(_ex : effect::Exit[Answer]) -> Unit {
+        answered.push(n)
+        k(effect::Exit::Succeeded(()))
+      })
+    })
+  }
+  let _ = rt.run_ready()
+  // (every answer came before the host's turn began, as a wake's burst does)
+  for id in ids { frames.push(yield_frame(id)) }
+  YieldRig::{ shell, frames, answered }
+}
+
+test "turn_taking gives way after one answer's step when told to, and takes the rest up again on the next turn" {
+  let clock = 5000L
+  let rt = effect::Runtime::live(fn() -> Int64 { clock })
+  let rig = YieldRig::new(rt)
+  shell_test_expect(rig.frames.length() == 3, "three answers waiting")
+  // the app's message waits: one answer taken and its fiber run, then the turn gives way, due at once
+  let waits = [true]
+  let due = rig.shell.turn_taking(fn() -> Bool { rig.shell.pump_one() }, yield_now=Some(fn() -> Bool { waits[0] }))
+  shell_test_expect(opt_i64_is(due, clock), "given way, due now")
+  shell_test_expect(rig.answered.length() == 1 && rig.answered[0] == 0, "one fiber ran before giving way: " + rig.answered.length().to_string())
+  shell_test_expect(rig.frames.length() == 2, "the rest left with the transport")
+  // nothing waits any more: the rest taken in one turn, in order
+  waits[0] = false
+  let _ = rig.shell.turn_taking(fn() -> Bool { rig.shell.pump_one() }, yield_now=Some(fn() -> Bool { waits[0] }))
+  shell_test_expect(rig.answered.length() == 3 && rig.answered[1] == 1 && rig.answered[2] == 2, "the rest in order")
+  shell_test_expect(rig.frames.length() == 0, "all taken")
+}
+
+test "turn_taking with no yield_now runs every answer that came, as before" {
+  let rt = effect::Runtime::live(fn() -> Int64 { 7000L })
+  let rig = YieldRig::new(rt)
+  let _ = rig.shell.turn_taking(fn() -> Bool { rig.shell.pump(0L) })
+  shell_test_expect(rig.answered.length() == 3 && rig.frames.length() == 0, "all in one turn")
 }

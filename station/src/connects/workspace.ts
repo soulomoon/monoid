@@ -8,7 +8,7 @@ import { appendFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/prom
 import { dirname, join } from "node:path";
 import { Clock, Duration, Effect, Layer } from "effect";
 import type { Route } from "../api/admin.ts";
-import { error, input, ok, Refused, segment } from "../api/request.ts";
+import { codedError, codedRefusal, error, input, ok, Refused, refusedAnswer, segment } from "../api/request.ts";
 import { type Inbox, NoLink, Refused as Declined } from "../mesh/bus.ts";
 import { PeerGone, PeerStopped, mayHaveRun } from "../mesh/peer.ts";
 import { HubError, type HubClient } from "../mesh/hub-client.ts";
@@ -36,7 +36,7 @@ type Json = any;
 /// What a connect's secret is known by across the workspace without being said: its platform's token (Slack's bot
 /// token, a Comma line's token, a group connect's key) or its app (Feishu's), hashed. Null: one that has none yet.
 export function fingerprint(kind: string, own: Json): string | null {
-  const secret = kind === "feishu" ? own?.appId : kind === "comma" ? own?.token : kind === "group" ? own?.key : kind === "weixin" ? own?.token : own?.botToken;
+  const secret = kind === "feishu" ? own?.appId : kind === "comma" ? own?.token : kind === "group" ? own?.key : kind === "weixin" ? own?.token : kind === "telegram" ? own?.botId : own?.botToken;
   return typeof secret === "string" && secret !== "" ? createHash("sha256").update(`${kind}\n${secret}`).digest("hex") : null;
 }
 
@@ -2109,7 +2109,7 @@ export const WorkspaceConnectsLive = Layer.effectDiscard(
         method: "POST",
         pattern: /^\/*connects\/+([^/]+)\/hub\/(prepare|finish|abort|import)\/*$/,
         handle: async (request, [at, stage]) => {
-          if (!manages(request.viewer)) return error(403, "Only a workspace owner or admin can move connectors");
+          if (!manages(request.viewer)) return codedError(403, "Only a workspace owner or admin can move connectors", "station.refused.workspace.managersOnly");
           try {
             const answer = ok(await connects.hubMigration(request.viewer.workspace, segment(at!), stage as "prepare" | "finish" | "abort" | "import", input(request)));
             return { ...answer, headers: { ...answer.headers, "cache-control": "no-store" } };
@@ -2140,14 +2140,14 @@ export const WorkspaceConnectsLive = Layer.effectDiscard(
     ];
     // (an owner's or admin's alone: they take a connect over, or empty this station of its connects before maintenance)
     const manager = (r: { viewer: { role?: string } }) => {
-      if (r.viewer.role !== "owner" && r.viewer.role !== "admin") throw new Refused(403, "only the workspace's owners and admins do that");
+      if (r.viewer.role !== "owner" && r.viewer.role !== "admin") throw codedRefusal(403, "only the workspace's owners and admins do that", "station.refused.workspace.managersOnly");
     };
     const managed = (what: string, f: (r: Parameters<Route["handle"]>[0]) => Promise<unknown>): Route["handle"] => async (r) => {
       try {
         manager(r);
         return ok(await f(r));
       } catch (e) {
-        if (e instanceof Refused) return error(e.status, e.message);
+        if (e instanceof Refused) return refusedAnswer(e);
         log.error("admin", `${what} failed`, { path: r.path, error: (e as Error).message });
         return error(500, (e as Error).message);
       }

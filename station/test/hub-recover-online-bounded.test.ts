@@ -20,8 +20,11 @@ test("restart recovery finds a connect only for sessions with work to resume", (
       [active.key, { endedAt: null, declared: "waiting" }],
     ]);
     const hub = Object.assign(Object.create(Hub.prototype), {
+      // (no chat a restart before cut off: recover offers those the store keeps, store.ts cutOffKept)
+      now: () => 0,
       adopted: new Set([running.key]),
       store: {
+        cutOffKept: () => [],
         runningSessions: () => [running], sessionsWithPending: () => [], liveSessions: () => live,
         lastTurnsOf: () => turns, latestThread: (key: string) => { looked.push(key); return null; },
       },

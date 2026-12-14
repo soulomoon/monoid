@@ -283,6 +283,82 @@ int32_t up_rename(const char *src, const char *dst) {
   return 0;
 }
 
+int32_t up_rename_retry(const char *src, const char *dst, int64_t timeout_ms) {
+  (void)timeout_ms;
+  return up_rename(src, dst);
+}
+
+int32_t up_link_or_copy(const char *src, const char *dst) {
+  if (!src || !*src || !dst || !*dst) return -EINVAL;
+  if (link(src, dst) == 0) return 0;
+  int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+  if (in_fd < 0) return -errno;
+  struct stat st;
+  if (fstat(in_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    int e = errno ? errno : EINVAL;
+    close(in_fd);
+    return -e;
+  }
+  mode_t mode = (st.st_mode & 0777) ? (st.st_mode & 0777) : 0644;
+  int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+  if (out_fd < 0) {
+    int e = errno;
+    close(in_fd);
+    return -e;
+  }
+  char buf[65536];
+  int rc = 0;
+  for (;;) {
+    ssize_t r = read(in_fd, buf, sizeof buf);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      rc = -errno;
+      break;
+    }
+    if (r == 0) break;
+    ssize_t off = 0;
+    while (off < r) {
+      ssize_t w = write(out_fd, buf + off, (size_t)(r - off));
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        rc = -errno;
+        break;
+      }
+      off += w;
+    }
+    if (rc != 0) break;
+  }
+  if (rc == 0 && fsync(out_fd) != 0) rc = -errno;
+  if (close(out_fd) != 0 && rc == 0) rc = -errno;
+  close(in_fd);
+  if (rc != 0) {
+    unlink(dst);
+    return rc;
+  }
+  if (chmod(dst, mode) != 0) {
+    int e = errno;
+    unlink(dst);
+    return -e;
+  }
+  return 0;
+}
+
+int32_t up_exe_in_use(const char *exe_path) {
+  if (!exe_path || !*exe_path) return 0;
+  const char *test_busy = getenv("STILLFAIL_UPDATER_TEST_IN_USE_PATH");
+  if (test_busy && *test_busy && strcmp(test_busy, exe_path) == 0) {
+    return 1;
+  }
+  int fd = open(exe_path, O_WRONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    close(fd);
+    return 0;
+  }
+  if (errno == ETXTBSY) return 1;
+  if (errno == ENOENT || errno == ENOTDIR) return 0;
+  return -1;
+}
+
 char *up_read_file(const char *path, int64_t *out_len) {
   if (out_len) *out_len = 0;
   if (!path || !*path) return NULL;

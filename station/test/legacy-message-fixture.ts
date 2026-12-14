@@ -1,7 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
+export function withoutSidebarProjection(db: DatabaseSync): void {
+  db.exec("DROP TRIGGER sidebar_said_insert; DROP TRIGGER sidebar_said_append; DROP TRIGGER sidebar_said_delete; DROP TRIGGER sidebar_said_update; DROP TABLE sidebar_said;");
+}
+
 // A station from before sidebar said-state kept these columns and this writer, but had no message index.
 export function withoutSaidState(old: DatabaseSync): void {
+  withoutSidebarProjection(old);
   old.exec(`DROP TRIGGER said_state_before_insert; DROP TRIGGER said_state_before_update;
     DROP TRIGGER said_state_before_delete; DROP TRIGGER thread_state_add; DROP TABLE said_state_guard;
     ALTER TABLE thread_state DROP COLUMN said_other_n; ALTER TABLE thread_state DROP COLUMN said_other_known;

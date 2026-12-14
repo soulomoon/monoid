@@ -98,7 +98,19 @@ export class DirectoryAdmin {
   moveExport(): Record<string, Row[]> {
     this.#host.flushDevices(true);
     const tables = this.#db.rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite_%'").map((r) => r.name as string);
-    return Object.fromEntries(tables.filter((t) => !MOVE_SKIPPED.has(t)).map((t) => [t, this.#db.rows(`SELECT * FROM "${t}"`)]));
+    return Object.fromEntries(tables.filter((t) => !MOVE_SKIPPED.has(t)).map((t) => {
+      const rows = this.#db.rows(`SELECT * FROM "${t}"`);
+      // New directories have no such column. Old directories leave it unused.
+      // (and when a workspace's machine was last seen, worked out again where it is taken in: schema.ts
+      // workspaceLatestSeen; a cloud from before has no such column)
+      if (t === "workspaces") for (const row of rows) {
+        delete row.lock_strict;
+        delete row.latest_seen;
+      }
+      // (made again of the email where it is taken in: schema.ts emailLowers; a cloud from before has no such column)
+      if (t === "users") for (const row of rows) delete row.email_lower;
+      return [t, rows];
+    }));
   }
 
   /** Each of `tables` made what another cloud's moveExport said, in one transaction (its rows taken out first); what
@@ -111,11 +123,12 @@ export class DirectoryAdmin {
     return this.#db.ctx.storage.transactionSync(() => {
       const counts: Record<string, number> = {};
       for (const [table, rows] of Object.entries(tables)) {
+        if (table === "lock_aside") continue;
         if (MOVE_SKIPPED.has(table) || !here.has(table) || !/^[a-z_]+$/.test(table)) throw new Error(`move: no table ${table}`);
         const columns = new Set(this.#db.rows(`PRAGMA table_info("${table}")`).map((r) => r.name as string));
         this.#db.run(`DELETE FROM "${table}"`);
         for (const row of rows) {
-          const names = Object.keys(row);
+          const names = Object.keys(row).filter((name) => table !== "workspaces" || (name !== "lock_strict" && name !== "latest_seen"));
           if (names.some((n) => !columns.has(n))) throw new Error(`move: ${table} has no column of ${names.join(",")}`);
           this.#db.run(`INSERT INTO "${table}" (${names.map((n) => `"${n}"`).join(", ")}) VALUES (${names.map(() => "?").join(", ")})`, ...names.map((n) => row[n] as SqlStorageValue));
         }
@@ -176,14 +189,19 @@ export class DirectoryAdmin {
   // ── the admin's console ─────────────────────────────────────────────────
   // The caller has checked that the account is the admin's (admin.ts).
 
-  adminUsers(): AdminUser[] {
+  /** Every account (`subs` null), or those of `subs` (the console's page or one's own page: nothing read of the rest). */
+  adminUsers(subs: readonly string[] | null = null): AdminUser[] {
+    const scope = (column: string) => (subs === null ? { sql: "", args: [] as string[] } : { sql: ` WHERE ${column} IN (SELECT value FROM json_each(?))`, args: [JSON.stringify(subs)] });
     const memberships = new Map<string, AdminUser["workspaces"]>();
-    for (const row of this.#db.rows("SELECT m.sub, w.id, w.name, m.role FROM members m JOIN workspaces w ON w.id = m.workspace ORDER BY w.created_at")) {
+    const mine = scope("m.sub");
+    for (const row of this.#db.rows(`SELECT m.sub, w.id, w.name, m.role FROM members m JOIN workspaces w ON w.id = m.workspace${mine.sql} ORDER BY w.created_at`, ...mine.args)) {
       const list = memberships.get(row.sub as string) ?? [];
       list.push({ id: row.id as string, name: row.name as string, role: row.role as Role });
       memberships.set(row.sub as string, list);
     }
-    return this.#db.rows(`SELECT sub, email, name, ${SHOWN_PICTURE} AS picture, created_at, last_seen, admitted, beta, blocked FROM users ORDER BY created_at DESC`).map((row) => {
+    const these = scope("sub");
+    // (one order for the same second: its account's id, as the console's pages order them, directory/admin-pages.ts)
+    return this.#db.rows(`SELECT sub, email, name, ${SHOWN_PICTURE} AS picture, created_at, last_seen, admitted, beta, blocked FROM users${these.sql} ORDER BY created_at DESC, sub`, ...these.args).map((row) => {
       const sub = row.sub as string;
       const workspaces = memberships.get(sub) ?? [];
       const admin = isAdmin(this.#db.env, row.email as string, sub);
@@ -194,7 +212,8 @@ export class DirectoryAdmin {
         sub, email: row.email as string, name: row.name as string, picture: row.picture as string,
         created_at: row.created_at as number, last_seen: row.last_seen as number | null, admission, workspaces, beta: Boolean(row.beta),
         // creator: no longer keeps the standard plan by itself (#standard); false so the console lets it be taken back.
-        may_create: mayCreate, plan: admin ? "admin" : mayCreate ? "standard" : "free", creator: false, blocked: Boolean(row.blocked),
+        // plan: as accountCaps has it (caps.ts capsOf), the test channel's above the standard plan.
+        may_create: mayCreate, plan: admin ? "admin" : row.beta ? "beta" : mayCreate ? "standard" : "free", creator: false, blocked: Boolean(row.blocked),
       };
     });
   }
@@ -221,7 +240,7 @@ export class DirectoryAdmin {
 
   /** The emails the admin gave rights to that nobody has signed in with yet, the latest first. */
   adminPending(): AdminPending[] {
-    return this.#db.rows("SELECT email, beta, may_create, added_at FROM pending ORDER BY added_at DESC").map((row) => ({
+    return this.#db.rows("SELECT email, beta, may_create, added_at FROM pending ORDER BY added_at DESC, rowid").map((row) => ({
       email: row.email as string, beta: Boolean(row.beta), may_create: Boolean(row.may_create), added_at: row.added_at as number,
     }));
   }
@@ -281,7 +300,8 @@ export class DirectoryAdmin {
     this.betaTold(sub);
     // Its `/v1/me` says so: its devices read it again (the 测试版 switch of its stations comes or goes at once).
     this.#host.tell([sub], LIST);
-    this.adminChanged("users");
+    // (its plan is the test channel's while it is let in: what the workspaces it made may hold changes with it)
+    this.adminChanged("users", "workspaces");
     return { sub, beta: on };
   }
 
@@ -298,7 +318,8 @@ export class DirectoryAdmin {
   /** The operator removes a workspace as its owner would; one made for a company may have no owner signed in yet. */
   async adminDeleteWorkspace(id: string): Promise<void> {
     if (!this.#db.one("SELECT 1 AS x FROM workspaces WHERE id = ?", id)) fail(404, "workspace_not_found");
-    this.#host.removeWorkspace(id);
+    // (the operator's delete goes past serverless stations: directory/l4es.ts managedGuard)
+    this.#host.removeWorkspace(id, true);
     await this.#host.delivered();
   }
 
@@ -409,8 +430,11 @@ export class DirectoryAdmin {
     return { ok: true };
   }
 
-  adminWorkspaces(): AdminWorkspace[] {
+  /** Every workspace (`ids` null), or those of `ids` (the console's page, or one's own page: nothing read of the rest). */
+  adminWorkspaces(ids: readonly string[] | null = null): AdminWorkspace[] {
     const now = nowSeconds();
+    const scope = (column: string, also = false) => (ids === null ? { sql: "", args: [] as string[] } : { sql: ` ${also ? "AND" : "WHERE"} ${column} IN (SELECT value FROM json_each(?))`, args: [JSON.stringify(ids)] });
+    const [m, i, a, l, w] = [scope("m.workspace"), scope("i.workspace", true), scope("workspace"), scope("workspace"), scope("w.id")];
     // Three reads for all of them, grouped here: a query per workspace grows with every one made.
     const group = <T>(rows: Row[]): Map<string, T[]> => {
       const by = new Map<string, T[]>();
@@ -422,24 +446,24 @@ export class DirectoryAdmin {
       return by;
     };
     const members = group<AdminWorkspace["members"][number]>(this.#db.rows(`SELECT m.workspace, m.sub, COALESCE(u.email, '') AS email, COALESCE(u.name, '') AS name,
-      COALESCE(${SHOWN_PICTURE}, '') AS picture, m.role, m.added_at, u.last_seen FROM members m LEFT JOIN users u ON u.sub = m.sub ORDER BY m.added_at`));
-    const stations = group<StationView>(this.#db.stationViews(null) as unknown as Row[]);
-    const rigs = group<RigView>(this.#db.rigViews(null) as unknown as Row[]);
+      COALESCE(${SHOWN_PICTURE}, '') AS picture, m.role, m.added_at, u.last_seen FROM members m LEFT JOIN users u ON u.sub = m.sub${m.sql} ORDER BY m.added_at`, ...m.args));
+    const stations = group<StationView>(this.#db.stationViews(ids) as unknown as Row[]);
+    const rigs = group<RigView>(this.#db.rigViews(ids) as unknown as Row[]);
     const invitations = group<AdminWorkspace["invitations"][number]>(this.#db.rows(`SELECT i.workspace, i.id, i.role, i.email, i.created_by, i.expires_at,
-      COALESCE(NULLIF(u.name, ''), u.email, '') AS inviter FROM invitations i LEFT JOIN users u ON u.sub = i.created_by WHERE i.expires_at > ? ORDER BY i.expires_at`, now));
-    const added = group<AddedView>(this.#db.rows("SELECT workspace, email, role, added_by, added_at FROM added ORDER BY added_at"));
-    const l4es = new Map(this.#db.rows(`SELECT workspace, ${L4ES_SUMMARY_COLUMNS} FROM workspace_l4es`).map((row) => [row.workspace, workspaceL4es(row)!]));
+      COALESCE(NULLIF(u.name, ''), u.email, '') AS inviter FROM invitations i LEFT JOIN users u ON u.sub = i.created_by WHERE i.expires_at > ?${i.sql} ORDER BY i.expires_at`, now, ...i.args));
+    const added = group<AddedView>(this.#db.rows(`SELECT workspace, email, role, added_by, added_at FROM added${a.sql} ORDER BY added_at`, ...a.args));
+    const l4es = new Map(this.#db.rows(`SELECT workspace, ${L4ES_SUMMARY_COLUMNS} FROM workspace_l4es${l.sql}`, ...l.args).map((row) => [row.workspace, workspaceL4es(row)!]));
     // As workspaceCaps has it, in the same reads.
-    const steps = allReferralSteps(this.#db);
+    const steps = allReferralSteps(this.#db, ids === null ? null : this.#db.rows(`SELECT DISTINCT created_by FROM workspaces w${w.sql}`, ...w.args).map((r) => r.created_by as string));
     const caps = (w: Row) => {
       if (w.sub === null) return workspaceCapsOf(w, null);
       const admin = isAdmin(this.#db.env, w.email as string, w.sub as string);
       const standard = !admin && standardOf(w.admitted, Boolean(w.member));
-      return workspaceCapsOf(w, capsOf(admin, standard, steps.get(w.sub as string) ?? 0));
+      return workspaceCapsOf(w, capsOf(admin, !admin && Boolean(w.beta), standard, steps.get(w.sub as string) ?? 0));
     };
-    return this.#db.rows(`SELECT w.id, w.name, w.created_at, w.max_members, w.max_stations, w.hub_enabled, u.sub, u.email, u.name AS user_name, ${SHOWN_PICTURE} AS picture, u.admitted,
+    return this.#db.rows(`SELECT w.id, w.name, w.created_at, w.max_members, w.max_stations, w.hub_enabled, u.sub, u.email, u.name AS user_name, ${SHOWN_PICTURE} AS picture, u.admitted, u.beta,
       EXISTS (SELECT 1 FROM members m WHERE m.sub = u.sub) AS member FROM workspaces w
-      LEFT JOIN users u ON u.sub = w.created_by ORDER BY w.created_at DESC`).map((w) => ({
+      LEFT JOIN users u ON u.sub = w.created_by${w.sql} ORDER BY w.created_at DESC, w.id`, ...w.args).map((w) => ({
       id: w.id as string,
       name: w.name as string,
       created_at: w.created_at as number,
@@ -506,9 +530,12 @@ export class DirectoryAdmin {
     this.#lastKeptAt = now;
   }
 
-  inviteCodes(): InviteCodeView[] {
+  /** Every code, those `usedBy` redeemed (a user's own page), or those of `codes` (the console's page of them). */
+  inviteCodes(usedBy: string | null = null, codes: readonly string[] | null = null): InviteCodeView[] {
+    const where = usedBy !== null ? " WHERE c.used_by = ?" : codes !== null ? " WHERE c.code IN (SELECT value FROM json_each(?))" : "";
+    const args = usedBy !== null ? [usedBy] : codes !== null ? [JSON.stringify(codes)] : [];
     return this.#db.rows(`SELECT c.code, c.note, c.beta, c.created_at, c.expires_at, c.revoked_at, c.used_at, u.sub, u.email, u.name, ${SHOWN_PICTURE} AS picture, w.id, w.name AS workspace_name
-      FROM invite_codes c LEFT JOIN users u ON u.sub = c.used_by LEFT JOIN workspaces w ON w.id = c.workspace ORDER BY c.created_at DESC, c.code`).map((row) => ({
+      FROM invite_codes c LEFT JOIN users u ON u.sub = c.used_by LEFT JOIN workspaces w ON w.id = c.workspace${where} ORDER BY c.created_at DESC, c.code`, ...args).map((row) => ({
       code: row.code as string,
       note: row.note as string,
       beta: Boolean(row.beta),
@@ -530,7 +557,7 @@ export class DirectoryAdmin {
     const now = nowSeconds();
     this.#db.run("INSERT INTO invite_codes (code, note, created_by, created_at, expires_at, beta) VALUES (?, ?, ?, ?, ?, ?)", code, clean, sub, now, now + ttl * 24 * 60 * 60, beta ? 1 : null);
     this.adminChanged("invite-codes");
-    return this.#host.inviteCodes().find((c) => c.code === code)!;
+    return this.#host.inviteCodes(null, [code])[0]!;
   }
 
   /** Stops an unused code from being redeemed; a used one has done its work and stays as it is. */

@@ -804,6 +804,11 @@ test("a move stopped as a chat's files go a first time: that chat goes on here, 
   const b = w.get(B);
   const keys = await threeChats(a);
   const seen: Json[] = [];
+  const stopping: Json[] = [];
+  a.onOverview = () => {
+    const chats = a.moves.movingChats(WS);
+    if (chats.some((c) => c.stopping)) stopping.push(chats);
+  };
   a.onFail = (step) => {
     const o = a.moves.handover.outOf(keys[1]!);
     if (step !== "files" || o === null || o.held !== false) return;
@@ -816,6 +821,8 @@ test("a move stopped as a chat's files go a first time: that chat goes on here, 
   await w.quiet();
   assert.deepEqual(seen, [{ status: 200, body: { ok: true } }]);
   const [first, second, third] = keys as [string, string, string];
+  assert.deepEqual(stopping[0]?.map((c: Json) => c.sessions), [[second]], "only the current chat stops");
+  assert.deepEqual(a.moves.movingChats(WS), []);
   assert.equal(a.rig.store.handedTo(first)?.station, B, "the one before it went");
   assert.equal(a.rig.store.handedTo(second), null, "the one under way goes on here");
   assert.equal(a.rig.hub.chatHeld(second), null);
@@ -1037,8 +1044,12 @@ test("a chat said gone whose show was never answered, left so by two processes o
     // A started again (the next process, the one before gone)
     await a.moves.close();
     a.moves = a.make();
+    assert.equal(a.moves.movingChats(WS)[0]?.stage, "show");
+    const changes: number[] = [];
+    a.onOverview = () => changes.push(a.moves.movingChats(WS).length);
     await a.moves.start();
     await w.quiet();
+    assert.equal(changes.at(-1), 0, "devices hear the end after either a drop or a lost answer");
     if (dropped) {
       assert.deepEqual(inSight(w, key), ["a"], "in sight on A, once");
       assert.equal(a.rig.store.handedTo(key), null, "no longer said to be on B");
@@ -1185,7 +1196,9 @@ test("Moves.failedChats reports failed/refused chat moves with sessions and toNa
   assert.equal(a.moves.failedChats(WS).length, 1);
   assert.deepEqual(a.moves.failedChats(WS)[0]!.sessions, [key]);
   // Once the first chat moves, failedChats clears for it.
-  const out = await a.moves.scheduler.move(WS, B, { module: "chats", item: key, withNeeds: true });
+  const retry = a.moves.scheduler.move(WS, B, { module: "chats", item: key, withNeeds: true });
+  assert.deepEqual(a.moves.failedChats(WS), [], "retry hides the previous refusal from acceptance");
+  const out = await retry;
   await w.quiet();
   assert.equal(out.failed, null, JSON.stringify(out.failed));
   assert.deepEqual(a.moves.failedChats(WS), []);

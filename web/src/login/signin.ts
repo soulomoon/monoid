@@ -2,7 +2,7 @@
 // (PKCE: GET /v1/auth/google/start, then POST /v1/auth/token with the code it brings back) and leaves the account
 // it got for the page that comes next, whose core takes it in as its own (handed.ts, the core's `migrate`), as a page
 // before the core handed over the accounts it kept. The cloud is this page's own origin (its /v1 routes).
-import { base64url } from "../../../client/core-ts/src/util.ts";
+import { base64url } from "../../../client/base64.ts";
 import { hand } from "./handed.ts";
 
 /** What a sign-in begun here keeps until it comes back (this tab's alone). */

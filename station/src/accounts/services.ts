@@ -3,6 +3,7 @@
 // runtime. Passed explicitly via ServiceRegistry (no mutable global singleton).
 import type { Env } from "../agents/machine-logins.ts";
 import type { Lang } from "../ops/i18n.ts";
+import { type NoticeCode, code, quote } from "../ops/notice-code.ts";
 import type { Profile } from "../sessions/config.ts";
 import { type ColabUrls, makeColabServiceAdapter } from "./colab.ts";
 import type { LoginJob, LoginManager } from "./login.ts";
@@ -16,7 +17,8 @@ export interface ServiceProfileAdapter {
   shareRefusal(): string | null;
   identity(home: string): Promise<string | null>;
   check(profile: Profile, ctx: { env: Env; lang: Lang }): Promise<ProfileCheck>;
-  quota(profile: Profile, ctx: { env: Env; lang: Lang }): Promise<ProfileQuota>;
+  /// `data`: the station's data directory, where its own records of the account's use are (none: not read).
+  quota(profile: Profile, ctx: { env: Env; lang: Lang; data?: string }): Promise<ProfileQuota>;
   login?(
     profile: { id: string; home: string; email?: string | null },
     ctx: { env: Env; lang: Lang; logins: Pick<LoginManager, "startOAuthCode"> },
@@ -40,6 +42,12 @@ export function serviceOf(p: { access?: unknown; service?: unknown } | null | un
     if (rec.kind === "service" && typeof rec.service === "string" && rec.service !== "") return rec.service;
   }
   return undefined;
+}
+
+/// The code of `defaultServiceShareRefusal`'s words: with a service, the named one (`name`: what the adapter calls it,
+/// else its id), else the unnamed one.
+export function defaultServiceShareRefusalCode(service?: string, name?: string): NoticeCode {
+  return service ? code("station.refused.share.serviceNamedStays", { service: quote(name ?? service) }) : code("station.refused.share.serviceStays");
 }
 
 export function defaultServiceShareRefusal(service?: string): string {

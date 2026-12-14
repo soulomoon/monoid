@@ -1,7 +1,8 @@
 // First-time personal vault TOFU pre-registration canonical forms, domain-separated tags, and 80-bit verification codes.
 // Pure: zero Node/browser dependencies so station (`station/src/mesh/device-keys.ts`), Pion (`device_keys.pion`), and
 // client core (`client/core-ts/`) compute identical signed bytes, UTF-8 byte bounds, and verification codes.
-import { canonical } from "../client/core-ts/src/lock-form.ts";
+import { canonical } from "./lock-form.ts";
+import { isBoxKeyShape } from "./box-keys.ts";
 
 /// Ed25519 signature by the device's per-sub pre-registration personal key over immutable `{v: 1, sub, base, key}`.
 export const TAG_TOFU_KEY = "stillfail-tofu-key/1";
@@ -41,7 +42,6 @@ export const TOFU_SUB_MAX = 200;
 
 const HEX32 = /^[0-9a-f]{64}$/;
 const ED_KEY = /^ed25519:[0-9a-f]{64}$/;
-const BOX_KEY = /^x25519:[0-9a-f]{64}$/;
 const ED_SIG = /^[0-9a-f]{128}$/;
 
 const RECORD_KEYS = new Set([
@@ -235,7 +235,7 @@ export function tofuRecordShapeOk(raw: unknown): raw is PreRegDeviceKey {
   if (typeof r.base !== "string" || !HEX32.test(r.base)) return false;
   if (typeof r.key !== "string" || !ED_KEY.test(r.key)) return false;
   if (typeof r.sign_key !== "string" || !ED_KEY.test(r.sign_key)) return false;
-  if (typeof r.box !== "string" || !BOX_KEY.test(r.box)) return false;
+  if (typeof r.box !== "string" || !isBoxKeyShape(r.box)) return false;
   if (typeof r.label !== "string" || utf8ByteLength(r.label) > TOFU_LABEL_MAX) return false;
   if (typeof r.at !== "number" || !Number.isSafeInteger(r.at) || r.at < 0) return false;
   if (typeof r.key_sig !== "string" || !ED_SIG.test(r.key_sig)) return false;

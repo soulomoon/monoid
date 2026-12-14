@@ -63,6 +63,7 @@ pub fn ActorsGen::on_timer_k(
     }
     ActorTimerAction::FireRefill(refill) => self.fire_refill_k(a, refill, k)
     ActorTimerAction::FireToolsRetry(id) => self.fire_tools_retry_k(a, id, k)
+    ActorTimerAction::FireOpenRetry => self.fire_open_retry_k(a, k)
     ActorTimerAction::OpenTimeout(_) => k(effect::Exit::Succeeded(()))
     ActorTimerAction::Named(_, _) => k(effect::Exit::Succeeded(()))
   }
@@ -255,6 +256,9 @@ pub fn ActorsGen::stop_k(
   self.enqueue_k(
     a,
     fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // (a stop is a stop: a switch asked before it, `changed` with `now`, takes nothing up again; cleared in this task,
+      // after any `changed` queued before it)
+      a.switch_after = None
       let finish = fn(ex : effect::Exit[Unit]) -> Unit {
         a.delivery_interruptions = a.delivery_interruptions - 1
         tk(ex)
@@ -474,6 +478,8 @@ pub fn ActorsGen::stop_from_slack_k(
                   tk(effect::Exit::Succeeded(()))
                   return
                 }
+                // Only a stop for this turn cancels its switch.
+                a.switch_after = None
                 self.busy_agent_k(a, fn(ex_ba : effect::Exit[Option[Agent]]) -> Unit {
                   match ex_ba {
                     effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
@@ -932,7 +938,8 @@ pub fn ActorsGen::take_wait_k(
                 return
               }
               if !opt_str_is(sessions_core::str_of(sessions_core::jget(last, "outcome")), "completed") &&
-              !retrying(last) {
+              !retrying(last) &&
+              !net_retrying(last) {
                 self.store_k(a, "forgetWait", [sessions_core::jstr(a.key)], fn(
                   ex_fw : effect::Exit[base_codec::Json],
                 ) -> Unit {
@@ -945,7 +952,11 @@ pub fn ActorsGen::take_wait_k(
                 return
               }
               let seconds = num_or(sessions_core::num_of(sessions_core::jget(last, "waitSeconds")), 0.0)
+              if net_retrying(last) {
+                self.net_wait_taken(a)
+              }
               if !retrying(last) &&
+              !net_retrying(last) &&
               !is_opt_json_true(sessions_core::jget(last, "waitWatch")) &&
               !is_some(a.silent_waiting_since) {
                 a.silent_waiting_since = Some(
@@ -1004,6 +1015,11 @@ pub fn ActorsGen::release_k(
       // (waiting for its account's concurrency cap: woken in its place in `cap_wait_queue`, never ahead of it)
       if a.paused_cap {
         self.drain_cap_queue()
+        tk(effect::Exit::Succeeded(()))
+        return
+      }
+      // (a startup that failed waits on its own retry: what waits on it is taken up then, `fire_open_retry_k`)
+      if a.open_retry_at > 0.0 {
         tk(effect::Exit::Succeeded(()))
         return
       }
@@ -1620,6 +1636,60 @@ pub fn ActorsGen::compacted_k(
   })
 }
 
+/// A person's clear (`clear`): `clear_now_k`, its refusal said in the chat when `say`.
+pub fn ActorsGen::clear_by_hand_k(
+  self : ActorsGen,
+  a : Actor,
+  say : Bool,
+  read_back : Bool,
+  on_refused : (String) -> Unit,
+  tk : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  let said_key = if read_back { "station.notice.afresh" } else { "station.notice.cleared" }
+  self.clear_now_k(a, read_back, said_key, "by hand", false, fn(
+    ex : effect::Exit[Option[(String, base_codec::Json)]],
+  ) -> Unit {
+    match ex {
+      effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
+      effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
+      effect::Exit::Succeeded(r_opt) => {
+        match r_opt {
+          Some((r, r_code)) => self.refuse_clear_k(a, say, r, r_code, on_refused, tk)
+          None => tk(effect::Exit::Succeeded(()))
+        }
+      }
+    }
+  })
+}
+
+/// A person's clear refused (`r`, its code `r_code`): said in the chat when `say`.
+fn ActorsGen::refuse_clear_k(
+  self : ActorsGen,
+  a : Actor,
+  say : Bool,
+  r : String,
+  r_code : base_codec::Json,
+  on_refused : (String) -> Unit,
+  tk : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  on_refused(r)
+  if say {
+    self.notice_k(
+      a,
+      "⚠️ " + r,
+      base_codec::json_null(),
+      base_codec::json_null(),
+      base_codec::json_null(),
+      None,
+      false,
+      r_code,
+      tk,
+    )
+  } else {
+    tk(effect::Exit::Succeeded(()))
+  }
+}
+
 pub fn ActorsGen::clear_now_k(
   self : ActorsGen,
   a : Actor,
@@ -1834,6 +1904,8 @@ pub fn ActorsGen::suspend_k(
             let turn = a.turn
             let had_slot = is_some(turn) || a.starting_turn
             a.turn = None
+            a.clear_after = None
+            a.switch_after = None
             a.warm = false
             a.deferred_end = None
             self.cancel_tools_retry(a)
@@ -2119,7 +2191,12 @@ pub fn ActorsGen::snapshot(self : ActorsGen, a : Actor) -> base_codec::Json {
     Some(g) => sessions_core::jint(g.handle)
     None => base_codec::json_null()
   }
-  let snap = base_codec::json_obj([
+  // Node hands over a switch with its session. A closed session resumes through recover.
+  let switching = match (a.switch_after, a.turn) {
+    (Some(s), Some(t)) => s == t.id && a.stop_requested
+    _ => false
+  }
+  let fields : Array[(String, base_codec::Json)] = [
     ("key", sessions_core::jstr(a.key)),
     ("runtime", sessions_core::jstr(a.runtime)),
     ("identity", a.running_identity),
@@ -2136,6 +2213,25 @@ pub fn ActorsGen::snapshot(self : ActorsGen, a : Actor) -> base_codec::Json {
     ("progressRemindedMs", progress_reminded_ms),
     ("nudges", sessions_core::jint(a.nudges)),
     ("stallRetries", sessions_core::jint(a.stall_retries)),
+    ("netFailures", sessions_core::jint(a.net_failures)),
+    ("netWaiting", sessions_core::jbool(a.net_waiting)),
+    ("openRetries", sessions_core::jint(a.open_retries)),
+    ("openRetryMs", if a.open_retry_at > 0.0 { sessions_core::jnum(max0(a.open_retry_at - now)) } else { base_codec::json_null() }),
+    (
+      "queuedRetry",
+      match a.queued_retry {
+        Some(r) =>
+        base_codec::json_obj([
+          ("kind", sessions_core::jstr(r.kind)),
+          ("text", sessions_core::jstr(r.text)),
+          ("by", r.by),
+          ("codexRetried", sessions_core::jbool(r.codex_retried)),
+          ("passive", sessions_core::jbool(r.passive)),
+          ("fresh", sessions_core::jbool(r.fresh)),
+        ])
+        None => base_codec::json_null()
+      },
+    ),
     ("stallReopens", sessions_core::jint(a.stall_reopens)),
     ("turnStallRetriesStart", sessions_core::jint(a.turn_stall_retries_start)),
     ("turnText", sessions_core::jstr(a.turn_text)),
@@ -2149,7 +2245,11 @@ pub fn ActorsGen::snapshot(self : ActorsGen, a : Actor) -> base_codec::Json {
     ("restart", sessions_core::jbool(a.restart)),
     ("compacting", sessions_core::jbool(a.compacting)),
     ("agent", agent_j),
-  ])
+  ]
+  if switching {
+    fields.push(("switching", sessions_core::jbool(true)))
+  }
+  let snap = base_codec::json_obj(fields)
   self.close(a)
   snap
 }
@@ -2243,6 +2343,30 @@ pub fn ActorsGen::adopt(
   }
   a.stall_retries = num_or(sessions_core::num_of(sessions_core::jget(snap, "stallRetries")), 0.0).to_int()
   a.stall_reopens = num_or(sessions_core::num_of(sessions_core::jget(snap, "stallReopens")), 0.0).to_int()
+  // (its tries at a model not reached, or at a startup that timed out, go on where the process before left them)
+  a.net_failures = num_or(sessions_core::num_of(sessions_core::jget(snap, "netFailures")), 0.0).to_int()
+  a.open_retries = num_or(sessions_core::num_of(sessions_core::jget(snap, "openRetries")), 0.0).to_int()
+  if is_opt_json_true(sessions_core::jget(snap, "netWaiting")) {
+    self.net_wait_taken(a)
+  }
+  match sessions_core::num_of(sessions_core::jget(snap, "openRetryMs")) {
+    Some(ms) => self.arm_open_retry(a, ms)
+    None => ()
+  }
+  a.queued_retry = match sessions_core::jget(snap, "queuedRetry") {
+    Some(base_codec::Json::Obj(_)) => {
+      let q = sessions_core::field_of(snap, "queuedRetry")
+      Some(QueuedRetry::{
+        kind: str_or(sessions_core::str_of(sessions_core::jget(q, "kind")), "resume"),
+        text: str_or(sessions_core::str_of(sessions_core::jget(q, "text")), ""),
+        by: (sessions_core::jget(q, "by")).unwrap_or(turn_for_nobody()),
+        codex_retried: is_opt_json_true(sessions_core::jget(q, "codexRetried")),
+        passive: is_opt_json_true(sessions_core::jget(q, "passive")),
+        fresh: is_opt_json_true(sessions_core::jget(q, "fresh")),
+      })
+    }
+    _ => a.queued_retry
+  }
   a.turn_stall_retries_start = num_or(
     sessions_core::num_of(sessions_core::jget(snap, "turnStallRetriesStart")),
     a.stall_retries.to_double(),
@@ -2294,8 +2418,18 @@ pub fn ActorsGen::adopt(
   a.nudges = num_or(sessions_core::num_of(sessions_core::jget(snap, "nudges")), 0.0).to_int()
   a.tools_restarts = num_or(sessions_core::num_of(sessions_core::jget(snap, "toolsRestarts")), 0.0).to_int()
   a.stop_requested = is_opt_json_true(sessions_core::jget(snap, "stopRequested"))
+  // Only an adopted turn can carry a switch. A user stop takes priority.
+  a.switch_after = None
+  match (sessions_core::str_of(sessions_core::jget(snap, "switchAfter")), a.turn) {
+    (Some(id), Some(t)) if id == t.id && is_some(taken) && !a.stop_requested => {
+      a.switch_after = Some(id)
+      a.stop_requested = true
+    }
+    _ => ()
+  }
   let runtime_changed = is_some(taken) && !opt_str_is(sessions_core::str_of(sessions_core::jget(row, "runtime")), runtime)
-  a.stale = runtime_changed || is_opt_json_true(sessions_core::jget(snap, "stale"))
+  // A Pion host hands over the switch without a separate stale flag. Retune before the next prompt.
+  a.stale = runtime_changed || is_some(a.switch_after) || is_opt_json_true(sessions_core::jget(snap, "stale"))
   a.restart = runtime_changed || is_opt_json_true(sessions_core::jget(snap, "restart"))
   a.compacting = is_opt_json_true(sessions_core::jget(snap, "compacting"))
   a.idle_since = now - num_or(sessions_core::num_of(sessions_core::jget(snap, "idleMs")), 0.0)
@@ -2385,8 +2519,11 @@ pub fn ActorsGen::stop_waiting_k(
   let refill = is_some(a.refill)
   let waited = is_some(a.waiting) || refill
   a.waiting = None
+  a.net_waiting = false
   a.refill = None
   a.refill_failures = 0
+  self.cancel_actor_timer(a, "refill")
+  self.cancel_open_retry(a)
   a.paused_cap = false
   a.cap_wait_notified = false
   a.force_session_cap = false
@@ -2396,15 +2533,20 @@ pub fn ActorsGen::stop_waiting_k(
   if a.phase == "waiting" {
     a.phase = "idle"
   }
+  self.mirror(a)
   self.last_turn_k(a, fn(ex_lt : effect::Exit[base_codec::Json]) -> Unit {
     match ex_lt {
       effect::Exit::Interrupted => k(effect::Exit::Interrupted)
       effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
       effect::Exit::Succeeded(last) => {
+        let rate_limit = !is_json_null(last) &&
+        !is_opt_null_or_none(sessions_core::jget(last, "endedAt")) &&
+        rate_limit_retrying(last)
         let recorded = (!is_json_null(last) &&
           !is_opt_null_or_none(sessions_core::jget(last, "endedAt")) &&
           opt_str_is(sessions_core::str_of(sessions_core::jget(last, "declared")), "waiting")) ||
-        is_cap_paused_turn(last)
+        is_cap_paused_turn(last) ||
+        rate_limit
         if !waited && !recorded {
           k(effect::Exit::Succeeded(false))
           return
@@ -2426,7 +2568,7 @@ pub fn ActorsGen::stop_waiting_k(
                     self.store_k(
                       a,
                       "stopWait",
-                      [sessions_core::jstr(a.key), sessions_core::jbool(refill)],
+                      [sessions_core::jstr(a.key), sessions_core::jbool(refill || rate_limit)],
                       fn(ex_sw : effect::Exit[base_codec::Json]) -> Unit {
                         match ex_sw {
                           effect::Exit::Interrupted => k(effect::Exit::Interrupted)
@@ -2485,8 +2627,9 @@ pub fn ActorsGen::stop_waiting_k(
             }
           }
         }
-        if !is_json_null(last) && retrying(last) {
+        if !is_json_null(last) && (retrying(last) || net_retrying(last)) {
           a.overloads = 0
+          a.net_failures = 0
           a.stall_retries = 0
           a.stall_reopens = 0
           after_jobs(effect::Exit::Succeeded(()))
@@ -2663,9 +2806,15 @@ pub fn ActorsGen::called_k(
   }
   if method == "kick" {
     let before = a.start_failures
+    let fails = a.open_fails
     self.enqueue_k(
       a,
       fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        // (heard before a startup failed and was left to try again by itself: what it was for waits on that try)
+        if a.open_retry_at > 0.0 && fails != a.open_fails {
+          tk(effect::Exit::Succeeded(()))
+          return
+        }
         a.open_kind = "kick"
         self.pump_k(a, before, tk)
       },
@@ -2918,7 +3067,7 @@ pub fn ActorsGen::called_k(
             effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
             effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
             effect::Exit::Succeeded(last) => {
-              if is_some(a.turn) || is_json_null(last) || !retrying(last) || !about_is(last, thread, seq) {
+              if is_some(a.turn) || is_json_null(last) || !(retrying(last) || net_retrying(last) || rate_limit_retrying(last)) || !about_is(last, thread, seq) {
                 tk(effect::Exit::Succeeded(()))
                 return
               }
@@ -2928,7 +3077,7 @@ pub fn ActorsGen::called_k(
                   effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
                   effect::Exit::Succeeded(true) => tk(effect::Exit::Succeeded(()))
                   effect::Exit::Succeeded(false) => {
-                    self.stop_waiting_k(a, false, false, fn(ex_sw : effect::Exit[Bool]) -> Unit {
+                    self.stop_waiting_k(a, false, true, fn(ex_sw : effect::Exit[Bool]) -> Unit {
                       match ex_sw {
                         effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
                         effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
@@ -3113,6 +3262,8 @@ pub fn ActorsGen::called_k(
                         effect::Exit::Succeeded(last) => {
                           let wk = if !is_json_null(last) && retrying(last) {
                             "GO_ON_AFTER_OVERLOADED"
+                          } else if !is_json_null(last) && net_retrying(last) {
+                            "GO_ON_AFTER_NETWORK"
                           } else {
                             "GO_ON_AFTER_SPENT"
                           }
@@ -3121,6 +3272,9 @@ pub fn ActorsGen::called_k(
                               effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
                               effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
                               effect::Exit::Succeeded(words) => {
+                                if wk == "GO_ON_AFTER_NETWORK" {
+                                  a.net_words = words
+                                }
                                 self.start_turn_k(a, "resume", words, turn_for_nobody(), None, false, 0, false, tk)
                               }
                             }
@@ -3324,16 +3478,15 @@ pub fn ActorsGen::called_k(
                       tk(effect::Exit::Succeeded(()))
                       return
                     }
-                    let is_open_timeout = match asked_cause(e) {
-                      Some(j) => is_opt_json_true(sessions_core::jget(j, "openTimeout"))
-                      None => false
-                    }
-                    if is_open_timeout {
+                    if open_timed_out(e) {
                       self.warm_waited_on_k(a, e, fn(ex_ww : effect::Exit[Bool]) -> Unit {
                         match ex_ww {
                           effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
                           effect::Exit::Failed(e2) => tk(effect::Exit::Failed(e2))
-                          effect::Exit::Succeeded(true) => tk(effect::Exit::Failed(e))
+                          effect::Exit::Succeeded(true) => {
+                            self.after_open_timeout(a, e)
+                            tk(effect::Exit::Failed(e))
+                          }
                           effect::Exit::Succeeded(false) => {
                             self.log(a, "warn", "warming session process failed", [
                               ("error", sessions_core::jstr(sessions_core::error_message(e))),
@@ -3383,6 +3536,18 @@ pub fn ActorsGen::called_k(
   }
   if method == "changed" {
     let restart = sessions_core::truthy(arg_or_null(args, 0))
+    // (`now`: a person changed its run from the app while a turn ran: that turn's agent is asked to abort, as `stop`
+    // would, in this same task so nothing ends between, and the turn is taken up again on the new run as it ends
+    // stopped, `on_turn_ended_notices_k`, rather than left to finish on the old one; what waits to be handed stays)
+    let now = sessions_core::truthy(arg_or_null(args, 1))
+    let withdrawn = sessions_core::str_of(Some(arg_or_null(args, 2)))
+    match withdrawn {
+      Some(id) if !is_some(a.opening_rpc) && (!is_some(a.agent) || !opt_str_is(sessions_core::str_of(Some(a.profile)), id)) => {
+        k(effect::Exit::Succeeded(base_codec::json_null()))
+        return
+      }
+      _ => ()
+    }
     let was_paused_cap = a.paused_cap
     a.paused_cap = false
     a.cap_wait_notified = false
@@ -3400,48 +3565,91 @@ pub fn ActorsGen::called_k(
     }
     self.enqueue_k(
       a,
-      fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
-        self.catch_up_k(a, !is_some(a.turn) && !is_some(a.waiting), fn(ex_cu : effect::Exit[Unit]) -> Unit {
-          match ex_cu {
-            effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
-            effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
-            effect::Exit::Succeeded(_) => {
-              if !was_paused_cap || is_some(a.turn) {
-                tk(effect::Exit::Succeeded(()))
-                return
-              }
-              self.busy_k(a, fn(ex_b : effect::Exit[Bool]) -> Unit {
-                match ex_b {
-                  effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
-                  effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
-                  effect::Exit::Succeeded(true) => tk(effect::Exit::Succeeded(()))
-                  effect::Exit::Succeeded(false) => {
-                    self.has_pending_k(a, fn(ex_hp : effect::Exit[Bool]) -> Unit {
-                      match ex_hp {
-                        effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
-                        effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
-                        effect::Exit::Succeeded(true) => self.pump_k(a, -1, tk)
-                        effect::Exit::Succeeded(false) => {
-                          match a.queued_retry {
-                            Some(r) => {
-                              a.queued_retry = None
-                              self.start_turn_k(a, r.kind, r.text, r.by, None, r.passive, 0, r.fresh, tk)
-                            }
-                            None => {
-                              if a.notices.length() > 0 {
-                                self.give_notices_k(a, tk)
-                              } else {
-                                tk(effect::Exit::Succeeded(()))
+      fn(tk0 : (effect::Exit[Unit]) -> Unit) -> Unit {
+        match withdrawn {
+          Some(id) if !is_some(a.agent) || !opt_str_is(sessions_core::str_of(Some(a.profile)), id) => {
+            tk0(effect::Exit::Succeeded(()))
+            return
+          }
+          _ => ()
+        }
+        let go = fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          self.catch_up_k(a, !is_some(a.turn) && (is_some(withdrawn) || !is_some(a.waiting)), fn(ex_cu : effect::Exit[Unit]) -> Unit {
+            match ex_cu {
+              effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
+              effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
+              effect::Exit::Succeeded(_) => {
+                if !was_paused_cap || is_some(a.turn) {
+                  tk(effect::Exit::Succeeded(()))
+                  return
+                }
+                self.busy_k(a, fn(ex_b : effect::Exit[Bool]) -> Unit {
+                  match ex_b {
+                    effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
+                    effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
+                    effect::Exit::Succeeded(true) => tk(effect::Exit::Succeeded(()))
+                    effect::Exit::Succeeded(false) => {
+                      self.has_pending_k(a, fn(ex_hp : effect::Exit[Bool]) -> Unit {
+                        match ex_hp {
+                          effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
+                          effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
+                          effect::Exit::Succeeded(true) => self.pump_k(a, -1, tk)
+                          effect::Exit::Succeeded(false) => {
+                            match a.queued_retry {
+                              Some(r) => {
+                                a.queued_retry = None
+                                self.start_turn_k(a, r.kind, r.text, r.by, None, r.passive, 0, r.fresh, tk)
+                              }
+                              None => {
+                                if a.notices.length() > 0 {
+                                  self.give_notices_k(a, tk)
+                                } else {
+                                  tk(effect::Exit::Succeeded(()))
+                                }
                               }
                             }
                           }
                         }
-                      }
-                    })
+                      })
+                    }
                   }
+                })
+              }
+            }
+          })
+        }
+        if !now {
+          go(tk0)
+          return
+        }
+        let turn_id = match a.turn {
+          Some(t) if !is_some(a.codex_update) && !a.compacting && !a.stop_requested => t.id
+          _ => {
+            go(tk0)
+            return
+          }
+        }
+        self.busy_agent_k(a, fn(ex_ba : effect::Exit[Option[Agent]]) -> Unit {
+          match ex_ba {
+            effect::Exit::Interrupted => tk0(effect::Exit::Interrupted)
+            effect::Exit::Failed(e) => tk0(effect::Exit::Failed(e))
+            effect::Exit::Succeeded(Some(agent)) if a.turn is Some(t) && t.id == turn_id && !a.stop_requested => {
+              a.switch_after = Some(turn_id)
+              a.stop_requested = true
+              self.agent_do_k(a, agent, "abort", [], fn(ex_ab : effect::Exit[base_codec::Json]) -> Unit {
+                match ex_ab {
+                  effect::Exit::Interrupted => tk0(effect::Exit::Interrupted)
+                  effect::Exit::Failed(_) => {
+                    // (its runtime refused the abort: the turn finishes on the old run, nothing taken up after it)
+                    a.stop_requested = false
+                    a.switch_after = None
+                    go(tk0)
+                  }
+                  effect::Exit::Succeeded(_) => go(tk0)
                 }
               })
             }
+            effect::Exit::Succeeded(_) => go(tk0)
           }
         })
       },
@@ -3581,52 +3789,117 @@ pub fn ActorsGen::called_k(
     let say = sessions_core::truthy(arg_or_null(args, 0))
     let read_back = sessions_core::truthy(arg_or_null(args, 1))
     let mut refused : Option[String] = None
+    let mut stop_first : Option[String] = None
     self.enqueue_k(
       a,
       fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
-        let said_key = if read_back { "station.notice.afresh" } else { "station.notice.cleared" }
-        self.clear_now_k(a, read_back, said_key, "by hand", false, fn(
-          ex : effect::Exit[Option[(String, base_codec::Json)]],
-        ) -> Unit {
-          match ex {
-            effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
-            effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
-            effect::Exit::Succeeded(r_opt) => {
-              match r_opt {
-                Some((r, r_code)) => {
-                  refused = Some(r)
-                  if say {
-                    self.notice_k(
-                      a,
-                      "⚠️ " + r,
-                      base_codec::json_null(),
-                      base_codec::json_null(),
-                      base_codec::json_null(),
-                      None,
-                      false,
-                      r_code,
-                      tk,
-                    )
-                  } else {
-                    tk(effect::Exit::Succeeded(()))
+        // (a turn that said it waits but goes on, as an Antigravity CLI one often does: stopped as by `stop`, its
+        // context cleared once that same turn ends stopped, `on_turn_ended_notices_k`)
+        match a.turn {
+          Some(t) if opt_str_is(kind_of(t.declared), "waiting") && !is_some(a.codex_update) && !a.compacting => {
+            let turn_id = t.id
+            self.store_k(a, "getSession", [sessions_core::jstr(a.key)], fn(
+              ex_row : effect::Exit[base_codec::Json],
+            ) -> Unit {
+              match ex_row {
+                effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
+                effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
+                effect::Exit::Succeeded(row) => {
+                  // (no context to clear: refused as `clear_now_k` refuses, the turn left to go on)
+                  if !sessions_core::truthy(sessions_core::field_of(row, "runtimeSessionId")) {
+                    self.t_coded_k(a, "station.context.empty", base_codec::json_null(), fn(
+                      ex_t : effect::Exit[(String, base_codec::Json)],
+                    ) -> Unit {
+                      match ex_t {
+                        effect::Exit::Interrupted => tk(effect::Exit::Interrupted)
+                        effect::Exit::Failed(e) => tk(effect::Exit::Failed(e))
+                        effect::Exit::Succeeded((r, r_code)) => {
+                          self.refuse_clear_k(a, say, r, r_code, fn(rr : String) -> Unit { refused = Some(rr) }, tk)
+                        }
+                      }
+                    })
+                    return
                   }
+                  a.clear_after = Some(ClearAfter::{ turn: turn_id, say: say, read_back: read_back })
+                  stop_first = Some(turn_id)
+                  tk(effect::Exit::Succeeded(()))
                 }
-                None => tk(effect::Exit::Succeeded(()))
               }
-            }
+            })
+            return
           }
-        })
+          _ => ()
+        }
+        self.clear_by_hand_k(a, say, read_back, fn(r : String) -> Unit { refused = Some(r) }, tk)
       },
       fn(ex : effect::Exit[Unit]) -> Unit {
         match ex {
           effect::Exit::Interrupted => k(effect::Exit::Interrupted)
           effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
           effect::Exit::Succeeded(_) => {
-            let out = match refused {
-              Some(r) => sessions_core::jstr(r)
-              None => base_codec::json_null()
+            match stop_first {
+              Some(turn_id) => {
+                self.stop_k(a, [], fn(ex_s : effect::Exit[base_codec::Json]) -> Unit {
+                  let kept = match a.clear_after {
+                    Some(c) => c.turn == turn_id
+                    None => false
+                  }
+                  // (the stop took where that turn ended or was asked to abort: else, as when its runtime refused the
+                  // abort, nothing is kept to clear later, and the clear is refused as before)
+                  let took = match a.turn {
+                    Some(t) => t.id != turn_id || a.stop_requested
+                    None => true
+                  }
+                  match ex_s {
+                    effect::Exit::Succeeded(_) => {
+                      if !kept || took {
+                        k(effect::Exit::Succeeded(base_codec::json_null()))
+                        return
+                      }
+                      a.clear_after = None
+                      self.enqueue_k(
+                        a,
+                        fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                          self.clear_by_hand_k(a, say, read_back, fn(r : String) -> Unit { refused = Some(r) }, tk)
+                        },
+                        fn(ex_c : effect::Exit[Unit]) -> Unit {
+                          match ex_c {
+                            effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+                            effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+                            effect::Exit::Succeeded(_) => {
+                              let out = match refused {
+                                Some(r) => sessions_core::jstr(r)
+                                None => base_codec::json_null()
+                              }
+                              k(effect::Exit::Succeeded(out))
+                            }
+                          }
+                        },
+                      )
+                    }
+                    effect::Exit::Failed(e) => {
+                      if kept {
+                        a.clear_after = None
+                      }
+                      k(effect::Exit::Failed(e))
+                    }
+                    effect::Exit::Interrupted => {
+                      if kept {
+                        a.clear_after = None
+                      }
+                      k(effect::Exit::Interrupted)
+                    }
+                  }
+                })
+              }
+              None => {
+                let out = match refused {
+                  Some(r) => sessions_core::jstr(r)
+                  None => base_codec::json_null()
+                }
+                k(effect::Exit::Succeeded(out))
+              }
             }
-            k(effect::Exit::Succeeded(out))
           }
         }
       },

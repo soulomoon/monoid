@@ -5,6 +5,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { CoreError } from "../src/error.ts";
+import { hooks } from "../src/core/execute.ts";
+import type { Inner } from "../src/core.ts";
+import { LockStation, LockUnconfirmed, refusedForLock } from "../src/station/mesh-wire.ts";
+import { Workspaces } from "../src/workspace.ts";
+import { install as installLock } from "../src/views/lock.ts";
 import { holdLanguage, setCurrent, t, tr, type Lang } from "../src/i18n.ts";
 import { codeWords, errorSaid, keptCode, noRoute, validCode } from "../src/notice-code.ts";
 import { httpError } from "../src/station/requests.ts";
@@ -250,6 +255,8 @@ test("every matcher of a station's English refusal takes the code first", () => 
     { name: "memberNotInLock", match: memberNotInLock, status: 400, code: "vault_invalid", english: "member user-kai is not in the lock", key: "station.refused.vault.memberNotInLock", other: "station.refused.vault.keyDeviceGone" },
     { name: "rootMissingRefusal key device", match: rootMissingRefusal, status: 400, code: "vault_invalid", english: "the box certificate's device is not an app device in the lock", key: "station.refused.vault.keyDeviceGone", other: "station.refused.vault.memberNotInLock" },
     { name: "rootMissingRefusal signer", match: rootMissingRefusal, status: 400, code: "vault_invalid", english: "a vault is signed by one of its owner's devices in the lock", key: "station.refused.vault.signerGone", other: "station.refused.vault.memberNotInLock" },
+    { name: "rootMissingRefusal key device, own lock", match: rootMissingRefusal, status: 400, code: "vault_invalid", english: "the box certificate's device is not an app device in the lock", key: "station.refused.vault.personalKeyDeviceGone", other: "station.refused.vault.personalDeviceNotAdmitted" },
+    { name: "rootMissingRefusal signer, own lock", match: rootMissingRefusal, status: 400, code: "vault_invalid", english: "a vault is signed by one of its owner's devices in the lock", key: "station.refused.vault.personalSignerGone", other: "station.refused.vault.memberNotInLock" },
     { name: "xshare otherShared", match: otherShared, status: 409, code: "http_409", english: "another chat of this agent is shared: stop sharing that one first", key: "station.refused.xshare.otherShared", other: "station.refused.xshare.notItself" },
   ];
   for (const c of cases) {
@@ -317,4 +324,120 @@ test("no language's station.refused.* words hold a fragment an English text matc
     }
   }
   assert.ok(seen > 400);
+});
+
+test("mesh handshake refusals: refusedForLock reads errorCode when present and falls back without it", () => {
+  const unconfirmed: [string, string][] = [
+    ["this station's workspace lock is broken; run `stillfail lock reset` on it", "station.refused.lock.broken"],
+    ["this device goes by its person's own lock in this workspace, and it brought none", "station.refused.lock.needsPersonLock"],
+    ["this device brought a lock at odds with the one its person has here", "station.refused.lock.atOdds"],
+  ];
+  const stationCases: [string, string, string][] = [
+    ["waiting", "not given", "station.refused.lock.notGiven"],
+    ["update", "Update the app on this device to request approval for its first trusted app.", "station.refused.lock.updateApp"],
+    ["pending", "pending", "station.refused.lock.leftOutPending"],
+    ["unpinned", "unpinned", "station.refused.lock.leftOutUnpinned"],
+    ["home", "home", "station.refused.lock.leftOutHome"],
+  ];
+  for (const lang of LANGS) {
+    setCurrent(lang);
+    for (const [reason, key] of unconfirmed) {
+      const coded = refusedForLock({ error: reason, errorCode: { key }, code: "lock_unconfirmed", lock: null }, reason);
+      assert.ok(coded instanceof LockUnconfirmed);
+      assert.equal(coded.message, t("core-logic.mesh.lock_unconfirmed", { reason: tr(lang, key) }), `${lang} ${key}`);
+      assert.deepEqual(coded.coded, { key });
+      assert.equal(coded.cause, reason);
+      const plain = refusedForLock({ error: reason, code: "lock_unconfirmed", lock: null }, reason);
+      assert.ok(plain instanceof LockUnconfirmed);
+      assert.equal(plain.message, t("core-logic.mesh.lock_unconfirmed", { reason }));
+      assert.equal(plain.coded, undefined);
+    }
+    for (const [why, reason, key] of stationCases) {
+      const coded = refusedForLock({ error: reason, errorCode: { key }, code: "lock_station", why }, reason);
+      assert.ok(coded instanceof LockStation);
+      assert.equal(coded.why, why);
+      assert.equal(coded.message, tr(lang, key), `${lang} ${key}`);
+      assert.deepEqual(coded.coded, { key });
+      assert.equal(coded.cause, reason);
+      const plain = refusedForLock({ error: reason, code: "lock_station", why }, reason);
+      assert.ok(plain instanceof LockStation);
+      assert.equal(plain.coded, undefined);
+      if (why === "update") assert.equal(plain.message, t("core-logic.mesh.credential_refused_why", { reason }));
+      else assert.equal(plain.message, t(`core-logic.mesh.lock_station.${why}`));
+    }
+    const invalid = refusedForLock({ error: "raw", errorCode: { key: "station.refused.nope" }, code: "lock_station", why: "waiting" }, "raw");
+    assert.ok(invalid instanceof LockStation);
+    assert.equal(invalid.coded, undefined);
+    assert.equal(invalid.message, t("core-logic.mesh.lock_station.waiting"));
+    const noRouteUnconfirmed = refusedForLock({ error: "raw", errorCode: { key: "station.refused.noRoute", args: { method: "GET", path: "/x" } }, code: "lock_unconfirmed", lock: null }, "raw");
+    assert.ok(noRouteUnconfirmed instanceof LockUnconfirmed);
+    assert.equal(noRouteUnconfirmed.coded, undefined);
+    assert.equal(noRouteUnconfirmed.message, t("core-logic.mesh.lock_unconfirmed", { reason: "raw" }));
+    const noRouteStation = refusedForLock({ error: "raw", errorCode: { key: "station.refused.noRoute", args: { method: "GET", path: "/x" } }, code: "lock_station", why: "waiting" }, "raw");
+    assert.ok(noRouteStation instanceof LockStation);
+    assert.equal(noRouteStation.coded, undefined);
+    assert.equal(noRouteStation.message, t("core-logic.mesh.lock_station.waiting"));
+  }
+  setCurrent("zh");
+});
+
+test("normal workspace lockRefused + lockWaiting preserves broken/needsPersonLock/atOdds errorCode and keeps generic prompt without code", () => {
+  const x = setup();
+  const ws = "ws";
+  const st = "st1";
+  x.set(workspace(), { id: ws, name: "Team", stations: [{ id: st, name: "studio", last_seen: null, version: null }] });
+  const workspaces = new Workspaces(x.host, null as any);
+  const inner = { provider: { kind: "stillfail" }, data: x.data, store: x.store, router: x.router, workspaces, host: x.host, runner: { fork: () => {} }, cloudSync: { workspaceName: () => "Team" }, stations: { also: [] } } as unknown as Inner;
+  installLock(inner);
+  const passThrough = (answer: Record<string, unknown>, reason: string): CoreError => {
+    const e = refusedForLock(answer, reason)!;
+    assert.ok(e !== null);
+    const replaced =
+      e.code === "lock_unconfirmed"
+        ? (hooks.lockRefused?.(inner, ws, st, e instanceof LockUnconfirmed ? e.lock : null, e instanceof LockUnconfirmed ? { person: e.person, entries: e.entries, out: e.out, left: e.left, coded: e.coded, cause: typeof e.cause === "string" ? e.cause : undefined } : undefined) ?? e)
+        : e instanceof LockStation
+          ? (hooks.lockRefused?.(inner, ws, st, null, { why: e.why }) ?? e)
+          : e;
+    return replaced;
+  };
+  const sampleHead = { seq: 0, hash: "aa".repeat(32), genesis: "aa".repeat(32) };
+  for (const [reason, key] of [
+    ["this station's workspace lock is broken; run `stillfail lock reset` on it", "station.refused.lock.broken"],
+    ["this device goes by its person's own lock in this workspace, and it brought none", "station.refused.lock.needsPersonLock"],
+    ["this device brought a lock at odds with the one its person has here", "station.refused.lock.atOdds"],
+  ] as const) {
+    setCurrent("zh");
+    const got = passThrough({ error: reason, errorCode: { key }, code: "lock_unconfirmed", lock: sampleHead }, reason);
+    assert.equal(got.code, "lock_unconfirmed");
+    assert.deepEqual(got.coded, { key });
+    assert.equal(got.message, t("core-logic.mesh.lock_unconfirmed", { reason: tr("zh", key) }));
+    assert.deepEqual(got.data, { head: sampleHead }, "fresh coded refusal preserves data.head for adoption probing");
+    // Subsequent lockWaiting preserves the coded refusal in the active language without replaying a stale head.
+    setCurrent("en");
+    const waited = hooks.lockWaiting?.(inner, ws, st);
+    assert.ok(waited !== null && waited !== undefined);
+    assert.deepEqual(waited.coded, { key });
+    assert.equal(waited.message, t("core-logic.mesh.lock_unconfirmed", { reason: tr("en", key) }));
+    assert.equal(waited.data, undefined, "waiting cache does not replay stale head");
+  }
+  // Plain lock_unconfirmed without errorCode still shows the generic approval prompt.
+  setCurrent("en");
+  const plain = passThrough({ error: "this device is not in the lock", code: "lock_unconfirmed", lock: null }, "this device is not in the lock");
+  assert.equal(plain.code, "lock_unconfirmed");
+  assert.equal(plain.coded, undefined);
+  assert.equal(plain.message, t("core-misc.lock.unconfirmedNoCode", { name: "Team" }));
+  // lock_station with errorCode passes through lockRefused unchanged.
+  for (const [why, key] of [
+    ["waiting", "station.refused.lock.notGiven"],
+    ["update", "station.refused.lock.updateApp"],
+    ["pending", "station.refused.lock.leftOutPending"],
+    ["unpinned", "station.refused.lock.leftOutUnpinned"],
+    ["home", "station.refused.lock.leftOutHome"],
+  ] as const) {
+    const ls = passThrough({ error: "raw", errorCode: { key }, code: "lock_station", why }, "raw");
+    assert.equal(ls.code, "lock_station");
+    assert.deepEqual(ls.coded, { key });
+    assert.equal(ls.message, tr("en", key));
+  }
+  setCurrent("zh");
 });

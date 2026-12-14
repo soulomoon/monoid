@@ -61,7 +61,8 @@ test("peers serve chats, skills, search, load and queued tasks over QUIC", async
       await writeFile(join(dir, "agent/PROJECTS.jsonl"), '{"name":"Fixture Project","updatedAt":1}\n');
       await mkdir(join(dir, "homes/local"), { recursive: true });
       await writeFile(join(dir, "homes/local/.credentials.json"), "{}");
-      const profiles = [{ id: "local", runtime: "claude", home: "homes/local" }];
+      // (it says the model a chat below asks by name, as one is begun only where a login runs it: pool.ts)
+      const profiles = [{ id: "local", runtime: "claude", home: "homes/local", models: ["claude-sonnet-4-5"] }];
       if (name === "beta") {
         profiles.push({ id: "colab", access: { kind: "service", service: "colab" }, home: "homes/colab" });
         await mkdir(join(dir, "homes/colab"), { recursive: true });

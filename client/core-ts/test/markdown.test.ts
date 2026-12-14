@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
-import { MD_READING, type MdStore, lineOf, markdown, mdKey, parse, plainOf, refreshMarkdown } from "../src/markdown.ts";
+import { MD_READING, type MdStore, forgetMarkdownHere, isProvisionalMarkdown, lineOf, markdown, mdForOrigin, mdKey, parse, plainOf, refreshMarkdown } from "../src/markdown.ts";
 import { wordsIn } from "./md-words.ts";
 
 /// The tree of `text` with its runs read out of it, as a client draws it.
@@ -252,9 +252,10 @@ test("markdown_kept_on_the_device_is_read_as_this_reading_reads_it_or_its_readin
     "See `C:\\work\\report.md:12` and `D:/work/notes.txt#L3`.",
     "| 类型 | 文件 |\n|---|---|\n| `\"whole\" | \"tasks\"` ``a || b`` `\\|x\\|` | `libs/a/b.ts:3` `b.ts` |",
     "- 目标：\\[J=\\sum_t r_t + \\alpha\\,\\mathcal{H}\\]，数组 a\\[0\\] 和引用 \\[1\\]",
+    "```math\nx^2 + y^2 = z^2\n```",
   ];
-  const digest = createHash("sha256").update(JSON.stringify(texts.map(parse))).digest("hex").slice(0, 16);
-  assert.equal(`${MD_READING}:${digest}`, "15:d60732ad9ee6e8f4", "what Markdown is read as changed: MD_READING one more (markdown.ts) and this digest with it");
+  const digest = createHash("sha256").update(JSON.stringify(texts.map((t) => parse(t)))).digest("hex").slice(0, 16);
+  assert.equal(`${MD_READING}:${digest}`, "17:d33529a68dbc58d9", "what Markdown is read as changed: MD_READING one more (markdown.ts) and this digest with it");
 });
 
 test("a_link_or_picture_alone_on_its_line_is_a_paragraph_of_its_own_with_no_blank_line_round_it", () => {
@@ -522,4 +523,35 @@ test("unclosed display math cannot consume text outside its quote or list", () =
   // but a closing delimiter outside the container must not complete a formula.
   assert.deepEqual(read("> \\[\n> x\n\\]"), [["quote", [["p", ["[\nx\n]"]]]]]);
   assert.deepEqual(read("- \\[\n  x\n\\]"), [["list", [["li", ["[\nx\n]"]]]]]);
+});
+
+test("fenced math code blocks render as math when valid TeX and fall back to code otherwise", () => {
+  assert.deepEqual(read("```math\nx^2\n```"), [["pre", { code: "x^2", math: true }]]);
+  assert.deepEqual(read("```MATH\nx^2\n```"), [["pre", { code: "x^2", math: true }]]);
+  assert.deepEqual(read("~~~math\nx^2\n~~~"), [["pre", { code: "x^2", math: true }]]);
+  assert.deepEqual(read("```math title\nx^2\n```"), [["pre", { code: "x^2", math: true }]]);
+  assert.deepEqual(read("> ```math\n> x^2\n> ```"), [["quote", [["pre", { code: "x^2", math: true }]]]]);
+  assert.ok((parse("```math\nx^2\n```")[0] as any)[1].drawing, "fenced math carries drawing");
+  assert.deepEqual(read("```math\n\n```"), [["pre", { code: "", lang: "math" }]]);
+  assert.deepEqual(read("```math\n   \n```"), [["pre", { code: "   ", lang: "math" }]]);
+  assert.deepEqual(read("```math\n\u3000\n```"), [["pre", { code: "\u3000", lang: "math" }]]);
+  assert.deepEqual(read("```math\n\\documentclass{article}\n```"), [["pre", { code: "\\documentclass{article}", lang: "math", ink: "a14ca7c" }]]);
+});
+
+test("mdForOrigin preserves provisional status for upgrade reuse", () => {
+  forgetMarkdownHere();
+  const prev = JSON.stringify([["p", [["a", [[1, 2]], { href: "https://cloud.example.com/o/w/s/k" }]]]]);
+  const text = "[x](https://cloud.example.com/o/w/s/k)";
+  const prevKey = mdKey(text).replace(/^\d+\./, `${MD_READING - 1}.`);
+  const store: MdStore = {
+    get: (k) => (k === prevKey ? prev : null),
+    has: (k) => k === prevKey,
+    put: () => {},
+    refresh: () => {},
+  };
+  const raw = markdown(text, store);
+  assert.equal(isProvisionalMarkdown(raw), true);
+  const projected = mdForOrigin(raw, "https://cloud.example.com");
+  assert.notEqual(projected, raw);
+  assert.equal(isProvisionalMarkdown(projected), true);
 });

@@ -53,6 +53,7 @@ import { Reader, writeLine } from "../src/mesh/wire.ts";
 import { takeBackSoon } from "../src/replica/restore.ts";
 import { Store } from "../src/store/store.ts";
 import { Exporter, genDir, nothingTold, ownDir } from "../test/reference/replica-export.ts";
+import { psField } from "../test/child-processes.ts";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const mainTs = fileURLToPath(new URL("../src/main.ts", import.meta.url));
@@ -457,8 +458,7 @@ function readProcComm(pid: number): string {
     return readFileSync(`/proc/${pid}/comm`, "utf8").trim();
   } catch {
     if (process.platform === "darwin") {
-      const r = spawnSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8" });
-      if (r.status === 0) return r.stdout.trim();
+      return psField(pid, "comm");
     }
     return "";
   }
@@ -469,8 +469,7 @@ function readProcCmdline(pid: number): string {
     return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
   } catch {
     if (process.platform === "darwin") {
-      const r = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8" });
-      if (r.status === 0) return r.stdout.trim();
+      return psField(pid, "args");
     }
     return "";
   }

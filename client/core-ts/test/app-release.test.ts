@@ -2,6 +2,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { MLDSA87_SPKI_PREFIX_HEX } from "../../../shared/release-keys.ts";
 import {
   deltaFrom,
   desktopReleaseUnverified,
@@ -172,4 +175,72 @@ test("macOS and Linux signed desktop feeds verify with kind, min_os, expires, an
   };
   const macNoRawDeltas = feedDeltas(macFeedWithUnsignedRaw, macFeedWithUnsignedRaw, macOk.words.raw ?? null);
   assert.equal(macNoRawDeltas.deltas.length, 0);
+});
+
+test("hybrid Ed25519 + ML-DSA-87 desktop feeds verify across @noble/post-quantum and Node crypto and reject stripping", () => {
+  // Generate ML-DSA-87 keypair via Node native OpenSSL 3.5 to prove cross-runtime FIPS 204 interop with @noble/post-quantum.
+  const pqPair = generateKeyPairSync("ml-dsa-87");
+  const spki = pqPair.publicKey.export({ format: "der", type: "spki" });
+  const prefixLen = Buffer.from(MLDSA87_SPKI_PREFIX_HEX, "hex").length;
+  const pqPub = new Uint8Array(spki.subarray(prefixLen));
+  const pqEntry = `ml-dsa-87:${base64(pqPub)}`;
+  const pqKeyId = keyIdOf(pqPub);
+  const hybridKeys = [base64(pub), pqEntry];
+
+  const bytes = utf8(JSON.stringify(words));
+  const edSigB64 = base64(ed25519.sign(bytes, secret));
+  const pqSigBytes = new Uint8Array(nodeSign(null, Buffer.from(bytes), pqPair.privateKey));
+  const pqSigB64 = base64(pqSigBytes);
+  // Sanity-check @noble/post-quantum directly agrees with Node's signature.
+  assert.equal(ml_dsa87.verify(pqSigBytes, bytes, pqPub), true);
+
+  const dualFeed = {
+    versionCode: 5500,
+    versionName: "0.1.5500",
+    file: "desktop/stillfail-0.1.5500-x64-win.exe",
+    sha256: sha,
+    size: 1234,
+    signed: {
+      release: base64(bytes),
+      signature: edSigB64,
+      key: keyIdOf(pub),
+      signatures: [
+        { alg: "ed25519", key: keyIdOf(pub), sig: edSigB64 },
+        { alg: "ml-dsa-87", key: pqKeyId, sig: pqSigB64 },
+      ],
+    },
+  };
+
+  // 1. Dual-signed feed verifies under hybrid keys AND legacy Ed25519-only keys.
+  assert.equal(winReleaseUnverified(dualFeed, hybridKeys), "");
+  assert.equal(winReleaseUnverified(dualFeed, keys), "");
+
+  // 2. Stripping ML-DSA-87 signature MUST be rejected under hybrid keys.
+  assert.match(winReleaseUnverified(release(words), hybridKeys), /missing a required ML-DSA-87 signature/);
+
+  // 3. Corrupted ML-DSA-87 signature MUST be rejected even when Ed25519 is valid.
+  const badPqSig = new Uint8Array(pqSigBytes);
+  badPqSig[0] ^= 0xff;
+  const badFeed = {
+    ...dualFeed,
+    signed: {
+      ...dualFeed.signed,
+      signatures: [
+        dualFeed.signed.signatures[0],
+        { alg: "ml-dsa-87", key: pqKeyId, sig: base64(badPqSig) },
+      ],
+    },
+  };
+  assert.match(winReleaseUnverified(badFeed, hybridKeys), /does not verify/);
+
+  // 4. Pure ML-DSA-87 feed verifies under ML-DSA-87-only keys and is rejected if Ed25519 is also trusted.
+  const pqOnlyFeed = {
+    ...dualFeed,
+    signed: {
+      release: base64(bytes),
+      signatures: [{ alg: "ml-dsa-87", key: pqKeyId, sig: pqSigB64 }],
+    },
+  };
+  assert.equal(winReleaseUnverified(pqOnlyFeed, [pqEntry]), "");
+  assert.match(winReleaseUnverified(pqOnlyFeed, hybridKeys), /missing a required Ed25519 signature/);
 });

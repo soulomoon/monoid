@@ -178,11 +178,16 @@ enum StatusRead {
   Ended
 }
 
-// The read loop of `run_status_cmd`, its streams, clock and stop given: stderr then stdout (which waits), until the
-// deadline, a stop, stdout's end, or `stop_when` says what was read is enough (an agy sign-in prompt, which never ends).
+// How long a read of a status command's stream waits for it (ms).
+let STATUS_READ_WAIT_MS : Int = 100
+
+// The read loop of `run_status_cmd`, its streams (each read waiting the ms given), clock and stop given: both read to
+// their ends, as Node's `execFile` takes both whole (a CLI saying it is signed out on stderr as it exits: `codex login
+// status`), until the deadline, a stop, or `stop_when` says what was read is enough (an agy sign-in prompt, which never
+// ends). Stdout is waited on while it is open, stderr after (read at once before then).
 fn status_read_loop(
-  read_err : () -> StatusRead,
-  read_out : () -> StatusRead,
+  read_err : (Int) -> StatusRead,
+  read_out : (Int) -> StatusRead,
   now_ms : () -> Int64,
   deadline : Int64,
   stopped : () -> Bool,
@@ -190,19 +195,36 @@ fn status_read_loop(
 ) -> (String, String) {
   let out_sb = StringBuilder::new()
   let err_sb = StringBuilder::new()
-  while now_ms() < deadline && !stopped() {
-    match read_err() {
-      StatusRead::Chunk(s) => err_sb.write_string(s)
-      _ => ()
+  let mut out_ended = false
+  let mut err_ended = false
+  while !(out_ended && err_ended) && now_ms() < deadline && !stopped() {
+    if !err_ended {
+      match read_err(if out_ended { STATUS_READ_WAIT_MS } else { 0 }) {
+        StatusRead::Chunk(s) => err_sb.write_string(s)
+        StatusRead::Quiet => ()
+        StatusRead::Ended => err_ended = true
+      }
     }
-    match read_out() {
-      StatusRead::Chunk(s) => out_sb.write_string(s)
-      StatusRead::Quiet => ()
-      StatusRead::Ended => break
+    if !out_ended {
+      match read_out(STATUS_READ_WAIT_MS) {
+        StatusRead::Chunk(s) => out_sb.write_string(s)
+        StatusRead::Quiet => ()
+        StatusRead::Ended => out_ended = true
+      }
     }
     if stop_when(out_sb.to_string(), err_sb.to_string()) { break }
   }
   (out_sb.to_string(), err_sb.to_string())
+}
+
+// What a runtime's status command (`codex login status`, `grok models`, `devin auth status`, `kiro-cli whoami`) said of
+// its login on either stream: signed out (profiles.ts `checkInner`).
+fn status_signed_out(runtime : String, stdout : String, stderr : String) -> Bool {
+  let lower = station_common::ascii_lower(stdout + stderr)
+  match runtime {
+    "codex" | "devin" => lower.contains("not logged in")
+    _ => lower.contains("not authenticated") || lower.contains("not logged in") || lower.contains("sign in")
+  }
 }
 
 fn run_status_cmd(
@@ -218,27 +240,43 @@ fn run_status_cmd(
   let options = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd, env_set: env_set, env_unset: env_unset }
   let child = match proc::child_spawn(w, argv, options) { Ok(c) => c; Err(_) => return None }
   proc::child_close_stdin(w, child)
+  let ended : Array[Bool] = [false]
+  let deadline = clock_monotonic_us() / 1000L + deadline_ms
   let (out, err) = status_read_loop(
-    fn() -> StatusRead {
-      match proc::child_read_stderr_timeout(w, child, 65536, 0) {
-        Ok(Data(b)) => StatusRead::Chunk(b.to_string())
-        _ => StatusRead::Quiet
-      }
-    },
-    fn() -> StatusRead {
-      match proc::child_read_stdout_timeout(w, child, 65536, 100) {
+    fn(ms : Int) -> StatusRead {
+      match proc::child_read_stderr_timeout(w, child, 65536, ms) {
         Ok(Data(b)) => StatusRead::Chunk(b.to_string())
         Ok(Timeout) => StatusRead::Quiet
         _ => StatusRead::Ended
       }
     },
+    fn(ms : Int) -> StatusRead {
+      match proc::child_read_stdout_timeout(w, child, 65536, ms) {
+        Ok(Data(b)) => StatusRead::Chunk(b.to_string())
+        Ok(Timeout) => StatusRead::Quiet
+        _ => { ended[0] = true; StatusRead::Ended }
+      }
+    },
     fn() -> Int64 { clock_monotonic_us() / 1000L },
-    clock_monotonic_us() / 1000L + deadline_ms,
+    deadline,
     fn() -> Bool { host_runtime::cancelled(stop) },
     match stop_when { Some(f) => f; None => fn(_o : String, _e : String) -> Bool { false } },
   )
+  // (a command whose output ended is let exit by itself, as Node's runs wait for it, until the deadline: a program
+  // closes its output on its way out (coreutils' `close_stdout`), and one killed in that moment says no code at all;
+  // only one still running then is ended with its tree)
+  let mut status : Option[Result[proc::ExitStatus, String]] = None
+  if ended[0] {
+    while status.is_none() && clock_monotonic_us() / 1000L < deadline && !host_runtime::cancelled(stop) {
+      match proc::child_try_wait(w, child) {
+        Ok(Some(st)) => status = Some(Ok(st))
+        Ok(None) => sleep_ms(w, 2)
+        Err(_) => break
+      }
+    }
+  }
   let _ = proc::child_kill_tree(w, child)
-  let status = proc::child_wait(w, child)
+  let status = match status { Some(st) => st; None => proc::child_wait(w, child) }
   proc::child_close(w, child)
   let code = match status { Ok(Exited(c)) => c; _ => -1 }
   Some((code, out, err))
@@ -315,7 +353,7 @@ fn check_api_provider_core(
     command_code_override.unwrap_or(base)
   } else if source.id == "openrouter" {
     openrouter_override.unwrap_or(base)
-  } else if source.id == "kimi-code" {
+  } else if source.id == "kimi-code" || source.id == "kimi-code-global" {
     kimi_api_override.unwrap_or(base)
   } else {
     base
@@ -450,8 +488,9 @@ pub fn check_profile_full(
   share~ : Option[host_upkeep::ShareHandle] = None,
   assets~ : String = "",
   prior_models~ : Option[Array[String]] = None,
+  prev_check~ : Option[base_codec::Json] = None,
 ) -> base_codec::Json {
-  check_profile_into(w, stop, data, profile, recheck, [], share=share, assets=assets, prior_models=prior_models)
+  check_profile_into(w, stop, data, profile, recheck, [], share=share, assets=assets, prior_models=prior_models, prev_check=prev_check)
 }
 
 // A check and the allowance it read on its way that is kept with it (`agy_check_quota`), if any.
@@ -464,13 +503,67 @@ fn check_profile_with_quota(
   share~ : Option[host_upkeep::ShareHandle] = None,
   assets~ : String = "",
   prior_models~ : Option[Array[String]] = None,
+  prev_check~ : Option[base_codec::Json] = None,
+  keep_models_on_codex_err~ : Bool = true,
 ) -> (base_codec::Json, Option[base_codec::Json]) {
   let quota : Array[base_codec::Json] = []
-  let check = check_profile_into(w, stop, data, profile, recheck, quota, share=share, assets=assets, prior_models=prior_models)
+  let check = check_profile_into(w, stop, data, profile, recheck, quota, share=share, assets=assets, prior_models=prior_models, prev_check=prev_check, keep_models_on_codex_err=keep_models_on_codex_err)
   (check, if quota.length() > 0 { Some(quota[0]) } else { None })
 }
 
 fn check_profile_into(
+  w : World,
+  stop : host_runtime::CancelToken,
+  data : String,
+  profile : base_codec::Json,
+  recheck : Bool,
+  quota_out : Array[base_codec::Json],
+  share~ : Option[host_upkeep::ShareHandle] = None,
+  assets~ : String = "",
+  prior_models~ : Option[Array[String]] = None,
+  prev_check~ : Option[base_codec::Json] = None,
+  keep_models_on_codex_err~ : Bool = true,
+) -> base_codec::Json {
+  let mut check = check_profile_checked(w, stop, data, profile, recheck, quota_out, share=share, assets=assets, prior_models=prior_models)
+  // Codex capabilities kept for each account, including providers whose model ids came from their API
+  // (`station/src/accounts/index.ts:2615-2641`, `codex_catalog.pion`).
+  let state = field(check, "state")
+  if (state == "ok" || state == "unknown") && !is_borrowed(profile) && resolved_profile_runtimes(profile).contains("codex") {
+    let codex_subscription = field(prop(profile, "access"), "kind") == "subscription" && field(profile, "runtime") == "codex"
+    let prev_codex_revoked = match prev_check { Some(p) => prop(p, "codexRevoked") is Bool(true); None => false }
+    if codex_subscription && prev_codex_revoked {
+      check = preserve_codex_capabilities(check, prev_check, codex_subscription, keep_models=keep_models_on_codex_err)
+    } else {
+      match codex_catalog(w, stop, data, profile) {
+        Ok(catalog) => check = apply_codex_catalog(check, catalog, codex_subscription)
+        Err(err) => {
+          io_eprintln(w, "accounts: could not list codex model capabilities profile=" + field(profile, "id") + " error=" + err)
+          check = apply_codex_catalog_error(check, prev_check, codex_subscription, host_upkeep::config_lang(w, data), keep_models=keep_models_on_codex_err)
+        }
+      }
+    }
+  }
+  // (fx's own check says whether its credential works; only a session opened to ask says its models' levels:
+  // accounts/index.ts `modelEfforts`, fx_catalog.pion)
+  if field(profile, "runtime") != "fx" || field(check, "state") != "ok" { return check }
+  match fx_catalog(w, stop, data, profile) {
+    Some((models, efforts)) => {
+      let listed : Array[base_codec::Json] = []
+      for m in models { listed.push(base_codec::json_str(m)) }
+      let fs = match check { Obj(fs) => fs; _ => return check }
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in fs {
+        if kv.0 == "modelEfforts" { continue }
+        out.push(if kv.0 == "models" && kv.1 is Null { (kv.0, base_codec::json_arr(listed)) } else { kv })
+      }
+      out.push(("modelEfforts", efforts))
+      base_codec::json_obj(out)
+    }
+    None => check
+  }
+}
+
+fn check_profile_checked(
   w : World,
   stop : host_runtime::CancelToken,
   data : String,
@@ -485,6 +578,12 @@ fn check_profile_into(
   let access = prop(profile, "access")
   let kind = { let k = field(access, "kind"); if k == "" { "env" } else { k } }
   let runtime = field(profile, "runtime")
+  if runtime == "acp" {
+    return match generic_probe(w,stop,data,profile) {
+      Ok((_,check)) => check
+      Err(detail) => check_result(w,"failed",detail,None,None)
+    }
+  }
   let home = home_of_profile(data, profile)
   let is_machine = prop(profile, "machine") is Bool(true)
   let is_login = prop(access, "login") is Bool(true)
@@ -525,8 +624,8 @@ fn check_profile_into(
       Some(s) => s
       None => return check_result(w, "failed", words.tr("station.profile.unknownProvider", []), None, None)
     }
-    let key = if is_login && provider_id == "kimi-code" {
-      let (k_tok, signed_out) = maybe_renew_kimi_before_check(w, stop, home)
+    let key = if is_login && (provider_id == "kimi-code" || provider_id == "kimi-code-global") {
+      let (k_tok, signed_out) = maybe_renew_kimi_before_check(w, stop, home, provider=provider_id)
       if signed_out || k_tok == "" {
         return check_result(w, "login", words.tr("station.profile.kimiSignedOut", []), None, None)
       }
@@ -582,6 +681,11 @@ fn check_profile_into(
     )
   }
 
+  match station_drivers::ultra_plan_of(runtime, kind, field(access, "plan")) {
+    Some(h) => return ultra_check(w, stop, data, h, home, words)
+    None => ()
+  }
+
   if kind == "subscription" {
     match runtime {
       "claude" => {
@@ -601,7 +705,7 @@ fn check_profile_into(
           None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "codex login status")]), None, None)
           Some((code, stdout, stderr)) => {
             let text = (stdout + stderr).trim()
-            if station_common::ascii_lower(text).contains("not logged in") {
+            if status_signed_out("codex", stdout, stderr) {
               return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
             }
             if code != 0 {
@@ -622,8 +726,7 @@ fn check_profile_into(
           None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "grok models")]), None, None)
           Some((code, stdout, stderr)) => {
             let text = stdout + stderr
-            let lower = station_common::ascii_lower(text)
-            if lower.contains("not authenticated") || lower.contains("not logged in") || lower.contains("sign in") {
+            if status_signed_out("grok", stdout, stderr) {
               return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
             }
             if code != 0 {
@@ -653,7 +756,7 @@ fn check_profile_into(
           None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "devin auth status")]), None, None)
           Some((code, stdout, stderr)) => {
             let text = stdout + stderr
-            if station_common::ascii_lower(text).contains("not logged in") {
+            if status_signed_out("devin", stdout, stderr) {
               return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
             }
             if code != 0 { return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "devin auth status")]), None, None) }
@@ -691,7 +794,7 @@ fn check_profile_into(
         }
         let plan_str = field(j, "tier")
         let plan = if plan_str != "" { Some(plan_str) } else { None }
-        let probed = agy_quota_probe(w, stop, home, false, words, clock_now_ms(w))
+        let probed = agy_quota_probe(w, stop, data, home, false, words, clock_now_ms(w))
         match agy_check_quota(probed) { Some(q) => quota_out.push(q); None => () }
         if prop(probed, "signedOut") is Bool(true) {
           return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
@@ -713,11 +816,9 @@ fn check_profile_into(
         match run_status_cmd(w, stop, ["kiro-cli", "whoami", "--format", "json"], env_set, [], home) {
           None => return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "kiro-cli whoami")]), None, None)
           Some((code, stdout, stderr)) => {
-            let text = stdout + stderr
             let (logged, email) = kiro_whoami_in(stdout)
             if !logged {
-              let lower = station_common::ascii_lower(text)
-              if code == 0 || lower.contains("not logged in") || lower.contains("not authenticated") || lower.contains("sign in") {
+              if code == 0 || status_signed_out("kiro", stdout, stderr) {
                 return check_result(w, "login", words.tr("station.profile.signedOut", []), None, None)
               }
               return check_result(w, "failed", words.tr("station.profile.checkError", [("error", "kiro-cli whoami")]), None, None)
@@ -742,7 +843,44 @@ fn check_profile_into(
     }
   }
 
+  // fx's own variables: `fx doctor auth` asks its provider whether the credential works (profiles.ts `checkInner`).
+  if kind == "env" && runtime == "fx" { return fx_env_check(w, stop, profile, home, words) }
+
   check_result(w, "unknown", words.tr("station.profile.envUnchecked", []), None, None)
+}
+
+// An fx profile of its own variables, checked by `fx doctor auth --json` in its FX_HOME with its variables alone
+// (fx.ts `fxEnv`), on the provider its key is for (`fx_provider`).
+fn fx_env_check(w : World, stop : host_runtime::CancelToken, profile : base_codec::Json, home : String, words : host_upkeep::Words) -> base_codec::Json {
+  let env_set : Map[String, String] = Map::new()
+  let given : Array[(String, String)] = []
+  match prop(profile, "env") {
+    Obj(pairs) => { for kv in pairs { match kv.1 { Str(v) => { env_set.set(kv.0, v); given.push((kv.0, v)) }; _ => () } } }
+    _ => ()
+  }
+  // (what the station inherits that would run it as another account, provider or home, taken away as its sessions'
+  // are: fx_driver `fx_scrubbed`)
+  let unset : Array[String] = []
+  let station = station_environment()
+  let kept : Array[String] = []
+  for kv in station_drivers::fx_scrubbed(station) { kept.push(kv.0) }
+  for kv in station {
+    if !kept.contains(kv.0) && !env_set.contains(kv.0) { unset.push(kv.0) }
+  }
+  let p = station_drivers::Profile::default("", Some(station_drivers::RuntimeKind::Fx), home)
+  match station_drivers::fx_provider(p, given) { Some(pv) => env_set.set("FX_PROVIDER", pv); None => () }
+  env_set.set("FX_HOME", fx_home_abs(home))
+  env_set.set("FX_DISABLE_KEYCHAIN", "1")
+  env_set.set("FX_AUTO_UPGRADE", "0")
+  match run_status_cmd(w, stop, ["fx", "doctor", "auth", "--json"], env_set, unset, home) {
+    Some((_, stdout, _)) => match station_drivers::fx_doctor(stdout) {
+      Some((auth, _, detail)) if auth == "missing" => check_result(w, "failed", words.tr("station.profile.fxNoKey", [("detail", detail)]), None, None)
+      Some((_, false, detail)) => check_result(w, "failed", words.tr("station.profile.fxKeyRefused", [("detail", detail)]), None, None)
+      Some(_) => check_result(w, "ok", words.tr("station.profile.signedIn", []), None, None)
+      None => check_result(w, "failed", words.tr("station.profile.checkError", [("error", "fx doctor auth --json")]), None, None)
+    }
+    None => check_result(w, "failed", words.tr("station.profile.checkError", [("error", "fx doctor auth --json")]), None, None)
+  }
 }
 
 fn copilot_profile_struct(home : String, profile : base_codec::Json) -> station_drivers::Profile {

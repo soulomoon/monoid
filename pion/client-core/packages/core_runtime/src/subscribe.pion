@@ -6,6 +6,8 @@ import "mesh"
 import "protocol"
 import "sync"
 
+extern "C" fn mb_core_taken_wait_ms() -> Int64
+
 /// A topic's `authGen` and `vaultGen` now.
 fn runtime_gens(sess : RuntimeSession, topic : protocol::Topic) -> (Int64, Int64) {
   (sess.core.auth.auth_gen_of(topic).to_int64(), sess.core.auth.vault_gen_of(topic).to_int64())
@@ -14,6 +16,7 @@ fn runtime_gens(sess : RuntimeSession, topic : protocol::Topic) -> (Int64, Int64
 /// Note `v` as what went to `sub` last (none: nothing, or a refusal), under the generations now.
 fn note_runtime_sent(sess : RuntimeSession, sub : RuntimeSub, v : Option[base_codec::Json]) -> Unit {
   sub.last_val = v
+  if sub.kept_token.is_some() { sess.runtime_subs.note_token(sub.id, false) }
   sub.kept_token = None
   sub.source = v
   sub.walks = protocol::DiffWork::new()
@@ -25,34 +28,29 @@ fn note_runtime_sent(sess : RuntimeSession, sub : RuntimeSub, v : Option[base_co
 /// What runtime subscription `fid` holds for one asked `from` it (`store.ts` `#firstFrom`'s `other`); none where
 /// `fid` is not the runtime's.
 fn runtime_from_base(sess : RuntimeSession, fid : Int64) -> Option[protocol::FromBase] {
-  for i in 0..<sess.runtime_subs.length() {
-    let s = sess.runtime_subs[i]
-    if s.id == fid {
-      return Some(protocol::FromBase::{
-        topic: s.topic,
-        keyed: s.keyed,
-        value: s.last_val,
-        auth_gen: s.auth_gen,
-        vault_gen: s.vault_gen,
-      })
-    }
+  match sess.runtime_subs.get(fid) {
+    Some(s) => Some(protocol::FromBase::{
+      topic: s.topic,
+      keyed: s.keyed,
+      value: s.last_val,
+      auth_gen: s.auth_gen,
+      vault_gen: s.vault_gen,
+    })
+    None => None
   }
-  None
+}
+
+fn runtime_current(sess : RuntimeSession, sub : RuntimeSub) -> Bool {
+  sess.runtime_subs.get(sub.id) is Some(now) && physical_equal(now, sub)
 }
 
 fn runtime_active_kept_token(
   sess : RuntimeSession, sub : RuntimeSub, token : String, current : base_codec::Json,
 ) -> Bool {
-  let key = protocol::topic_key(sub.topic)
-  for other in sess.runtime_subs {
-    if other.id != sub.id && other.kept_token == Some(token) && other.auth_gen == sub.auth_gen &&
-    other.vault_gen == sub.vault_gen && protocol::topic_key(other.topic) == key {
-      match other.last_val {
-        Some(v) if physical_equal(v, current) || protocol::json_equal(v, current) => return true
-        _ => ()
-      }
-    }
-  }
+  sess.runtime_subs.has_token(protocol::topic_key(sub.topic), fn(other : RuntimeSub) -> Bool {
+    other.id != sub.id && other.kept_token == Some(token) && other.auth_gen == sub.auth_gen &&
+    other.vault_gen == sub.vault_gen && other.last_val is Some(v) && (physical_equal(v, current) || protocol::json_equal(v, current))
+  }) ||
   sess.core.router.active_kept_token(sub.topic, token, sub.auth_gen, sub.vault_gen, current)
 }
 
@@ -79,6 +77,7 @@ fn runtime_first_of(
     Some(protocol::CoreEvent::Same(_)) => sub.kept_token = have
     _ => sub.kept_token = active_token
   }
+  if sub.kept_token.is_some() { sess.runtime_subs.note_token(sub.id, true) }
   first
 }
 
@@ -92,16 +91,17 @@ fn handle_runtime_auth_boundary(sess : RuntimeSession, ev : sync::AuthBoundaryEv
   // (what waits for its workspace's owner, or was refused for none reaching it, said again under the new
   // authorization: the app drops what it holds of what the boundary covers, `client.pion` `invalidate_scope`)
   retell_waiting_after_boundary(sess, ev)
-  for i in 0..<sess.runtime_subs.length() {
-    let sub = sess.runtime_subs[i]
-    if sess.core.auth.matches_topic(sub.topic, ev) {
+  for sub in sess.runtime_subs.all() {
+    if runtime_current(sess, sub) && sess.core.auth.matches_topic(sub.topic, ev) {
       sub.unseen_change = false
       note_runtime_sent(sess, sub, None)
       sub.asked = None
       sub.last_err = None
       let began = sess.sh.rt.now()
+      let mark = turn_mark(sess)
       match evaluate_runtime_topic(sess, sub.id, sub.topic) {
         Some(sev) => {
+          if !runtime_current(sess, sub) { continue }
           match sev {
             protocol::CoreEvent::Value(_, new_val, _) => {
               note_runtime_sent(sess, sub, Some(new_val))
@@ -117,7 +117,7 @@ fn handle_runtime_auth_boundary(sess : RuntimeSession, ev : sync::AuthBoundaryEv
           }
           let (j, b) = sess.core.encode_sub_event(sub.topic, sev)
           emit_event_wire(sev, j, b)
-          finish_runtime_chat_opening(opening, sess.sh.rt.now(), began, sev is protocol::CoreEvent::Err(_, _))
+          finish_runtime_chat_opening(sess, opening, sess.sh.rt.now(), began, mark, sev is protocol::CoreEvent::Err(_, _))
           if sub.last_val.is_some() { pool_chats_sent(sess, sub.topic) }
         }
         None => ()
@@ -127,45 +127,24 @@ fn handle_runtime_auth_boundary(sess : RuntimeSession, ev : sync::AuthBoundaryEv
 }
 
 fn remove_runtime_sub(sess : RuntimeSession, id : Int64) -> Option[RuntimeSub] {
-  let mut found_idx = -1
-  for i in 0..<sess.runtime_subs.length() {
-    if sess.runtime_subs[i].id == id {
-      found_idx = i
-      break
-    }
-  }
-  if found_idx < 0 {
-    return None
-  }
-  let removed = sess.runtime_subs[found_idx]
-  match removed.opening {
-    Some(opening) => {
-      let mut shared = false
-      for other in sess.runtime_subs {
-        if other.id != id && other.opening is Some(candidate) && physical_equal(candidate, opening) {
-          shared = true
-        }
-      }
-      if !shared { chat_open_trace_finish(removed.opening, false, cancelled=true) }
-      removed.opening = None
-    }
-    None => ()
+  let removed = match sess.runtime_subs.remove(id) {
+    Some(sub) => sub
+    None => return None
   }
   sess.core.runtime_chat_held(id, None)
-  let next_subs : Array[RuntimeSub] = []
-  for i in 0..<sess.runtime_subs.length() {
-    if i != found_idx {
-      next_subs.push(sess.runtime_subs[i])
-    }
-  }
-  sess.runtime_subs.clear()
-  for i in 0..<next_subs.length() {
-    sess.runtime_subs.push(next_subs[i])
-  }
+  release_opening(removed)
   Some(removed)
 }
 
-fn runtime_chat_opening(sess : RuntimeSession, topic : protocol::Topic, began : Int64) -> Option[ChatOpeningTrace] {
+fn release_opening(sub : RuntimeSub) -> Unit {
+  if sub.opening is Some(opening) {
+    sub.opening = None
+    opening.holders.drop(sub.id)
+    if opening.holders.length() == 0 { chat_open_trace_finish(Some(opening), false, cancelled=true) }
+  }
+}
+
+fn runtime_chat_opening(sess : RuntimeSession, id : Int64, topic : protocol::Topic, began : Int64) -> Option[ChatOpeningTrace] {
   if topic.name != "chat" || !sess.core.client_tracing() {
     return None
   }
@@ -173,20 +152,54 @@ fn runtime_chat_opening(sess : RuntimeSession, topic : protocol::Topic, began : 
   let (ag, vg) = runtime_gens(sess, topic)
   let generation = sess.core.client_trace_generation()
   let mut anew = true
-  for existing in sess.runtime_subs {
-    if protocol::topic_key(existing.topic) == key && existing.auth_gen == ag && existing.vault_gen == vg {
-      if existing.last_val.is_some() || existing.last_err.is_some() {
-        return None
-      }
-      match existing.opening {
-        Some(pending) if pending.generation == generation => return Some(pending)
-        _ => anew = false
-      }
-    }
+  let found = sess.runtime_subs.first_key(key, fn(existing : RuntimeSub) -> Bool {
+    if existing.auth_gen != ag || existing.vault_gen != vg { return false }
+    if existing.last_val.is_some() || existing.last_err.is_some() { return true }
+    if existing.opening is Some(pending) && pending.generation == generation { return true }
+    anew = false
+    false
+  })
+  if found is Some(existing) {
+    if existing.last_val.is_some() || existing.last_err.is_some() { return None }
+    return existing.opening
   }
   let span = sess.core.client_start_trace("chat.open", began)
+  (span.own_fn)("open_id", mesh::SpanValue::Int(id))
   (span.own_fn)("anew", mesh::SpanValue::Flag(anew))
-  Some(ChatOpeningTrace::{ span, generation, computes: 0L, work_ms: 0L })
+  // (how long it waited on the core thread before it was taken: the app asked it that much before `began`)
+  let waited = mb_core_taken_wait_ms()
+  (span.own_fn)("queued_ms", mesh::SpanValue::Int(waited))
+  // (and which step of the core's thread held it longest meanwhile, by the program's name for it: `core_steps.pion`)
+  match sess.telemetry.steps.longest_before(waited) {
+    Some((name, us)) => {
+      (span.own_fn)("queued_by", mesh::SpanValue::Str(name))
+      (span.own_fn)("queued_by_ms", mesh::SpanValue::Int((us + 500L) / 1000L))
+    }
+    None => ()
+  }
+  // (the largest single tree counted anew from here: read as it ends)
+  let _ = sess.core.md_tree_max_from()
+  let holders = protocol::SubOrder::new()
+  let header = span.traceparent_at_send
+  Some(ChatOpeningTrace::{
+    holders,
+    read_parent: sess.core.chat_open_read_parent(topic, fn() {
+      if holders.length() > 0 { header() } else { None }
+    }),
+    span,
+    generation,
+    computes: 0L,
+    work_ms: 0L,
+    cpu_us: 0L,
+    cpu_known: true,
+    sql_n: 0L,
+    sql_us: 0L,
+    core: sess.core,
+    spent_from: sess.core.spent_now(),
+    sql_from: sess.core.spent_sql_now(),
+    md_from: sess.core.md_fresh_chars(),
+    counts_from: sess.core.spent_counts(),
+  })
 }
 
 // Take the topic's shared opening before emitting its first value, then end it after the emit.
@@ -194,8 +207,10 @@ fn take_runtime_chat_opening(sess : RuntimeSession, sub : RuntimeSub) -> Option[
   let opening = sub.opening
   match opening {
     Some(t) => {
-      for other in sess.runtime_subs {
-        if other.opening is Some(candidate) && physical_equal(candidate, t) {
+      match t.read_parent { Some(p) => p.retire(); None => () }
+      // Detach the holders of this exact span before emitting.
+      while t.holders.take_first() is Some(id) {
+        if sess.runtime_subs.get(id) is Some(other) && other.opening is Some(candidate) && physical_equal(candidate, t) {
           other.opening = None
         }
       }
@@ -205,11 +220,10 @@ fn take_runtime_chat_opening(sess : RuntimeSession, sub : RuntimeSub) -> Option[
   opening
 }
 
-fn finish_runtime_chat_opening(opening : Option[ChatOpeningTrace], now : Int64, began : Int64, failed : Bool) -> Unit {
+fn finish_runtime_chat_opening(sess : RuntimeSession, opening : Option[ChatOpeningTrace], now : Int64, began : Int64, mark : TurnMark, failed : Bool) -> Unit {
   match opening {
     Some(t) => {
-      t.computes += 1L
-      t.work_ms += now - began
+      t.took(sess, now, began, mark)
       chat_open_trace_finish(opening, failed)
     }
     None => ()
@@ -232,9 +246,10 @@ fn runtime_subscribe(
   // `unsubscribe(client, id)`; a `from` naming another id is left as it is)
   release_sub_id(sess, id)
   let began = sess.sh.rt.now()
-  let opening = runtime_chat_opening(sess, topic, began)
+  let mark = turn_mark(sess)
+  let opening = runtime_chat_opening(sess, id, topic, began)
   sess.core.note_fresh_chat_subscribe(topic)
-  match evaluate_runtime_topic(sess, id, topic, shown=true) {
+  match evaluate_runtime_topic(sess, id, topic, shown=true, opening=opening) {
     Some(ev) => {
       let val_opt : Option[base_codec::Json] = match ev {
         protocol::CoreEvent::Value(_, v, _) => Some(v)
@@ -265,23 +280,19 @@ fn runtime_subscribe(
         vault_gen: vg,
         asked: if waiting { Some((have, from_id)) } else { None },
       }
-      // Register live subscription in `sess.runtime_subs` (replacing any prior entry with same `id`).
-      let mut replaced = false
-      for i in 0..<sess.runtime_subs.length() {
-        if sess.runtime_subs[i].id == id {
-          sess.runtime_subs[i] = sub
-          replaced = true
-          break
-        }
-      }
-      if !replaced {
-        sess.runtime_subs.push(sub)
-      }
+      let previous = sess.runtime_subs.get(id)
+      sess.runtime_subs.set(id, topic, protocol::topic_key(topic), sub)
       sess.core.runtime_chat_held(id, Some(topic))
+      if previous is Some(old) && old.opening is Some(before) && !(opening is Some(now) && physical_equal(before, now)) {
+        release_opening(old)
+      }
+      if opening is Some(t) { t.holders.append(id) }
       // (what the stations' streams and ways are asked for follows what is shown: `stations` reads their machines)
       sess.core.host_topics_moved(topic)
       // (a station shown now is active at once: its mesh's idle steer woken, `topics.ts` `start`)
       sess.core.station_topic_shown(topic)
+      // (a chat opened by its session with no thread here, an archived one's: its detail read, `views.ts` `#sources`)
+      if topic.name == "chat" { sess.core.transcript_topic_shown(topic) }
       if err_opt.is_some() {
         sess.core.router.kept.forget(topic)
         sess.core.router.clear_active_kept_tokens(topic)
@@ -296,18 +307,18 @@ fn runtime_subscribe(
         None => ev
       }
       let first_opening = if waiting { None } else { take_runtime_chat_opening(sess, sub) }
+      let timed_emit = topic.name == "chat"
+      let emit_from = if timed_emit { sess.core.spent_from() } else { 0L }
       let (out_j, out_b) = sess.core.encode_sub_event(topic, out_ev)
       emit_event_wire(out_ev, out_j, out_b)
+      if timed_emit { sess.core.spent_to("chat.emit", emit_from) }
       if waiting {
         match opening {
-          Some(t) => {
-            t.computes += 1L
-            t.work_ms += sess.sh.rt.now() - began
-          }
+          Some(t) => t.took(sess, sess.sh.rt.now(), began, mark)
           None => ()
         }
       } else if !(out_ev is protocol::CoreEvent::Same(_)) {
-        finish_runtime_chat_opening(first_opening, sess.sh.rt.now(), began, err_opt.is_some())
+        finish_runtime_chat_opening(sess, first_opening, sess.sh.rt.now(), began, mark, err_opt.is_some())
       }
       if val_opt.is_some() { pool_chats_sent(sess, topic) }
       let _ = drain_and_emit(sess)

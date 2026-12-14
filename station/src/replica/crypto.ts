@@ -38,7 +38,7 @@ export function frameAad(ctx: Sfb1Context, index: number, isFinal: boolean): Buf
   return Buffer.from(`${ctx.ws}\n${ctx.origin}\n${ctx.logicalPath}\n${index}\n${isFinal ? "1" : "0"}`, "utf8");
 }
 
-function sealFrame(key: Buffer, salt: Buffer, ctx: Sfb1Context, index: number, plain: Buffer, isFinal: boolean): Buffer {
+export function sealFrame(key: Buffer, salt: Buffer, ctx: Sfb1Context, index: number, plain: Buffer, isFinal: boolean): Buffer {
   const nonce = frameNonce(key, salt, index);
   const aad = frameAad(ctx, index, isFinal);
   const cipher = createCipheriv("chacha20-poly1305", key, nonce, { authTagLength: SFB1_TAG_LEN });
@@ -52,7 +52,7 @@ function sealFrame(key: Buffer, salt: Buffer, ctx: Sfb1Context, index: number, p
   return Buffer.concat([header, enc, fin, tag]);
 }
 
-function openFrame(key: Buffer, salt: Buffer, ctx: Sfb1Context, index: number, sealed: Buffer, isFinal: boolean): Buffer {
+export function openFrame(key: Buffer, salt: Buffer, ctx: Sfb1Context, index: number, sealed: Buffer, isFinal: boolean): Buffer {
   if (sealed.length < SFB1_TAG_LEN) throw new Error("SFB1 frame truncated");
   const cipherLen = sealed.length - SFB1_TAG_LEN;
   const ciphertext = sealed.subarray(0, cipherLen);

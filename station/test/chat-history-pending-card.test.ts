@@ -38,6 +38,28 @@ test("history's card status comes from a reader, and a cardless page needs no st
   } finally { store.close(); }
 });
 
+test("history marks every system card still waiting as pending, not one answered or decided", async () => {
+  const store = Store.open(":memory:"), db = store.db;
+  try {
+    const thread = store.openThread("ember", "CHT", "1.0", null, null);
+    const vault = (item: string) => JSON.stringify({ vault: { request: item, items: [item] } });
+    const put = db.prepare(`INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at)
+      VALUES(?,?,'message',?,'agent','worker',?,?,?)`);
+    put.run(thread.id, 1, "1.1", "first secret", vault("first"), 1);
+    put.run(thread.id, 2, "2.1", "second secret", vault("second"), 2);
+    put.run(thread.id, 3, "3.1", "decided secret", vault("third"), 3);
+    put.run(thread.id, 4, "4.1", "answered question", card, 4);
+    db.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?,5,'message','5.1','person','p','yes',5)").run(thread.id);
+    db.prepare("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?,3,'person',6)").run(thread.id);
+    const hub = { store, chatOf: () => null } as unknown as Hub;
+    const parts = (await threadHistory(hub, "worker", thread, "internal", "CHT/1.0", { limit: 5 })).split("</message>");
+    assert.match(parts[0]!, /first secret[\s\S]*Answer card: pending/);
+    assert.match(parts[1]!, /second secret[\s\S]*Answer card: pending/);
+    assert.match(parts[2]!, /decided secret[\s\S]*Answer card: no longer pending/);
+    assert.match(parts[3]!, /answered question[\s\S]*Answer card: no longer pending/);
+  } finally { store.close(); }
+});
+
 test("the pending card number preserves options, malformed cards, closing and answers", () => {
   const store = Store.open(":memory:"), db = store.db;
   try {

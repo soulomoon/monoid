@@ -8,12 +8,13 @@
 // - `beforeSafe` target refusal, pre-dirsync target refusal, raw unsynced `task.start` refusal, untracked remote-only `remove` guard
 // - `file.get` hold & failure mirror-hold until `station_file` + `release`, and `SYNC_ANSWER_MS` `syncing: true` join
 // - Startup `movePrepared` + `Remoting::archived` `close_session(session, now)` removing prepared dir AND remote room
-// - `sweep` (24h idle + pool idle cap 2), throttled `Remoting::fire`/`delay` `DiskRelieveState` (soft 1h & critical 2m + room eviction)
+// - `sweep` (24h idle + pool idle cap 2), patrol pressure requests (soft 1h & critical 2m + room eviction)
 // - Commit lease + pre-mutation launch revocation + expired lease reclaim + stale `sync.commit` refusal
 
 import "base_codec"
 import "builders_core"
 import "host_native"
+import "host_upkeep"
 import "host_shim"
 import "station_jobs"
 import "station_ops"
@@ -546,7 +547,33 @@ test "dirsync parity(8,9,16,17,18): typed NoBytes legacy chunking, bulk serializ
   ds_rm_rf(tmp)
 }
 
-test "dirsync parity(21,22,23,27-cap,29,33): sweep 24h & pool cap, throttled Remoting::fire soft & critical relieve + room eviction, commit lease & stale commit" {
+fn ds_wait_disk_relieve_done(h : DsHarness, after_ms : Int64, label : String) -> Unit {
+  let sp = match (h.b.disk_fn[0])() { Some(d) => d; None => panic("missing disk sample") }
+  let remote = h.b.remoting
+  let done = host_upkeep::ReliefDone::new()
+  let pressure = host_upkeep::RemoteMaintenance::Relieve(after_ms, sp.total, sp.free < station_ops::disk_low(sp.total), done)
+  remote.remote_upkeep(pressure)
+  // Hold the first disk check. The round must not start its own eviction until relief finishes.
+  ds_must(remote.relieve_below.is_some(), "the pressure pass waits for its disk worker")
+  remote.remote_upkeep(host_upkeep::RemoteMaintenance::Round(after_ms, Some(sp.total)))
+  let duplicate = host_upkeep::ReliefDone::new()
+  remote.remote_upkeep(host_upkeep::RemoteMaintenance::Relieve(after_ms, sp.total, false, duplicate))
+  ds_must(done.result().is_none() && duplicate.result() == Some(false), "only the duplicate is refused")
+  ds_must(remote.upkeep_active is Some(Relieve(_, _, _, _)) && remote.upkeep_next is Some(Round(_, _)), "one pass active, one round pending")
+  let deadline = host_shim::now_ms() + 30_000L
+  while true {
+    h.drain()
+    if remote.upkeep_active.is_none() {
+      ds_must(done.result() == Some(true), "remote relief completed successfully")
+      ds_must(remote.upkeep_next.is_none() && remote.relieve_below.is_none(), "both passes completed and cleared their state")
+      return
+    }
+    if host_shim::now_ms() >= deadline { panic(label + " timed out") }
+    let _ = h.pump_shell_events(10L)
+  }
+}
+
+test "dirsync parity(21,22,23,27-cap,29,33): sweep 24h & pool cap, patrol soft & critical relieve + room eviction, commit lease & stale commit" {
   let tmp = station_sys::tmpdir() + "/sf-ds-shell3-" + host_shim::pid().to_string()
   ds_must(station_sys::mkdir_p(tmp), "mkdir tmp")
   ds_must(host_native::acquire_shell(tmp), "acquire_shell")
@@ -591,7 +618,7 @@ test "dirsync parity(21,22,23,27-cap,29,33): sweep 24h & pool cap, throttled Rem
   ds_must(station_sys::lstat_raw(room + "/work/old21/made.txt").is_none(), "old made.txt gone after rebuild")
   ds_must(ds_read(room + "/work/old21/both.txt") == Some("a\nb\n"), "rebuilt old21/both.txt == a\\nb\\n")
 
-  // P1-1: Real `Remoting::fire` + `Remoting::delay` throttled `DiskRelieveState` (Soft 1h pass + Low critical 2m + room eviction)
+  // Remote pressure passes (Soft 1h pass + Low critical 2m + room eviction)
   let names = ["m-stale2h", "m-older", "m-newer", "m-fresh", "m-busy"]
   for nm in names {
     let dm = home + "/" + nm
@@ -628,21 +655,13 @@ test "dirsync parity(21,22,23,27-cap,29,33): sweep 24h & pool cap, throttled Rem
       Some(station_ops::DiskSpace::{ free: 200L * 1073741824L, total: 500L * 1073741824L })
     }
   }
-  for _ in 0..<100 {
-    h.drain()
-    if !h.b.remoting.disk_relieve.running && h.b.remoting.disk_relieve.next_at > t_soft { break }
-    let _ = h.pump_shell_events(10L)
-  }
-  ds_must(station_sys::lstat_raw(oldest_path).is_none(), "Soft Remoting::fire evicted oldest mirror m-stale2h")
-  ds_must(station_sys::lstat_raw(room + "/work/m-stale1h").is_some(), "Soft Remoting::fire stopped immediately once free space recovered (m-stale1h kept)")
-  ds_must(station_sys::lstat_raw(room + "/work/m-older").is_some() && station_sys::lstat_raw(room + "/work/m-newer").is_some(), "Soft Remoting::fire kept <1h mirrors")
+  ds_wait_disk_relieve_done(h, t_soft, "Soft patrol")
+  ds_must(station_sys::lstat_raw(oldest_path).is_none(), "Soft patrol evicted oldest mirror m-stale2h")
+  ds_must(station_sys::lstat_raw(room + "/work/m-stale1h").is_some(), "Soft patrol stopped immediately once free space recovered (m-stale1h kept)")
+  ds_must(station_sys::lstat_raw(room + "/work/m-older").is_some() && station_sys::lstat_raw(room + "/work/m-newer").is_some(), "Soft patrol kept <1h mirrors")
   // Restore static disk_fn for remaining checks
   let b_disk_ref = h.b.disk
   h.b.disk_fn[0] = fn() -> Option[station_ops::DiskSpace] { b_disk_ref[0] }
-  // Verify throttling: before DISK_SOFT_EVERY_MS (30s), `disk_relieve_tick` does NOT re-trigger!
-  ds_must(!h.b.remoting.disk_relieve_tick(t_soft + 1000L), "disk_relieve_tick throttled before DISK_SOFT_EVERY_MS")
-  ds_must(h.b.remoting.disk_relieve.delay(t_soft + 1000L) == station_ops::DISK_SOFT_EVERY_MS - 1000L, "delay matches remaining DISK_SOFT_EVERY_MS")
-
   // Low disk band: free=5 GiB, total=500 GiB -> tier=Low -> critical MIRROR_LOW_RECENT_MS (2m) + evict_rooms=true
   let t_low = t_soft + station_ops::DISK_SOFT_EVERY_MS + 1000L
   h.clock[0] = t_low
@@ -653,15 +672,11 @@ test "dirsync parity(21,22,23,27-cap,29,33): sweep 24h & pool cap, throttled Rem
     ("fresh21", base_codec::json_int64(t_low - 30_000L)),
   ])))
   h.b.disk[0] = Some(station_ops::DiskSpace::{ free: 5L * 1073741824L, total: 500L * 1073741824L })
-  for _ in 0..<100 {
-    h.drain()
-    if !h.b.remoting.disk_relieve.running && h.b.remoting.disk_relieve.next_at > t_low { break }
-    let _ = h.pump_shell_events(10L)
-  }
-  ds_must(station_sys::lstat_raw(room + "/work/m-older").is_none() && station_sys::lstat_raw(room + "/work/m-newer").is_none(), "Low Remoting::fire evicted >2m mirrors")
+  ds_wait_disk_relieve_done(h, t_low, "Low patrol")
+  ds_must(station_sys::lstat_raw(room + "/work/m-older").is_none() && station_sys::lstat_raw(room + "/work/m-newer").is_none(), "Low patrol evicted >2m mirrors")
   ds_must(station_sys::lstat_raw(room + "/work/m-fresh").is_some() && station_sys::lstat_raw(room + "/work/m-busy").is_some() && station_sys::lstat_raw(room).is_some(), "fresh, busy & room kept while running")
 
-  // Stop busy task, advance past throttle & age remaining mirrors >2m -> Low Remoting::fire evicts idle session room!
+  // Stop busy task, advance past throttle & age remaining mirrors >2m -> Low patrol evicts idle session room!
   ds_must(ds_task(h, [("key", base_codec::json_str("busy-keep")), ("action", base_codec::json_str("stop"))]).is_ok(), "busy-keep stop")
   let _ = h.wait_task_done("s1", "busy-keep")
   let t_evict = t_low + 20L * 60_000L
@@ -671,12 +686,8 @@ test "dirsync parity(21,22,23,27-cap,29,33): sweep 24h & pool cap, throttled Rem
     ("m-busy", base_codec::json_int64(t_evict - 180_000L)),
     ("fresh21", base_codec::json_int64(t_evict - 180_000L)),
   ])))
-  for _ in 0..<100 {
-    h.drain()
-    if !h.b.remoting.disk_relieve.running && h.b.remoting.disk_relieve.next_at > t_evict { break }
-    let _ = h.pump_shell_events(10L)
-  }
-  ds_must(station_sys::lstat_raw(room).is_none(), "idle session room evicted under Low Remoting::fire")
+  ds_wait_disk_relieve_done(h, t_evict, "Low evict-room patrol")
+  ds_must(station_sys::lstat_raw(room).is_none(), "idle session room evicted under Low patrol")
   h.b.disk[0] = Some(station_ops::DiskSpace::{ free: 200L * 1073741824L, total: 500L * 1073741824L })
 
   // Commit lease + pre-mutation launch revocation + expired lease reclaim + stale `sync.commit` refusal + pool idle cap 2

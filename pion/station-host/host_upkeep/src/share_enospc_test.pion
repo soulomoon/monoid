@@ -1,0 +1,120 @@
+// A full disk under the share actor (station/test/share.test.ts, #11270): a copy that cannot be written into
+// config.json is tried again only with the backoff, never at once, and a state saved as it is is not written again.
+// The actor has no config listener to wake it (config.pion `update_config` tells nobody; share.pion `config_changed`
+// is called by the member and scheduling doors alone), and a pass asked while one runs (`again`) comes only from what
+// it is told, so its own failed write cannot spin it: what is checked here is that nothing else does.
+
+import "base_codec"
+import "station_sys"
+
+fn enospc_identity(path : String) -> String {
+  match station_sys::lstat_raw(path) { Some(raw) => { let p = raw.split("|"); if p.length() >= 6 { p[4] + ":" + p[5] } else { "" } }; None => "" }
+}
+
+// What a full disk is to a write, the same on every platform and for root: share's directory taken aside and a regular
+// file put where it was (making it fails), or config.json made no JSON object (update_config never writes over one).
+fn enospc_block_dir(dir : String) -> Unit {
+  debug_assert(station_sys::rename(dir, dir + ".aside") && station_sys::write_file_atomic(dir, "not a directory".to_bytes()), "blocked " + dir)
+}
+
+fn enospc_unblock_dir(dir : String) -> Unit {
+  debug_assert(station_sys::unlink(dir) && station_sys::rename(dir + ".aside", dir), "unblocked " + dir)
+}
+
+fn enospc_text(path : String) -> String {
+  match station_sys::read_file_strict(path) { Ok(b) => b.to_string(); Err(_) => "" }
+}
+
+test "share state: saved as it is, not written again; one not written, written next time; one written by Node, written over once" {
+  let root = wqu_tmp_dir("share-state")
+  let st = load_state(None, root)
+  st.auto_peers.set("b", true)
+  debug_assert(st.save(None, root).is_ok(), "first save")
+  let path = root + "/share/state.json"
+  let first = enospc_identity(path)
+  debug_assert(first != "", "written")
+  // Unchanged: not written, even where it could not be (nothing is even tried: making the directory would fail).
+  enospc_block_dir(root + "/share")
+  debug_assert(st.save(None, root).is_ok(), "an unchanged state is not written, so a full disk refuses nothing")
+  debug_assert(enospc_identity(root + "/share.aside/state.json") == first, "the file left as it was")
+  // Changed on a full disk: refused, and not taken as written.
+  st.auto_peers.set("b", false)
+  debug_assert(st.save(None, root).is_err() && st.written == "", "a change not written is refused and not known")
+  // Changed back while nothing was written (A-B-A): still written once the disk takes it.
+  st.auto_peers.set("b", true)
+  enospc_unblock_dir(root + "/share")
+  debug_assert(st.save(None, root).is_ok() && enospc_identity(path) != first, "written again after a failure, whatever it holds")
+  let second = enospc_identity(path)
+  // Read back as this host writes it: known, not written again.
+  let again = load_state(None, root)
+  debug_assert(again.written != "" && again.save(None, root).is_ok() && enospc_identity(path) == second, "a state read as written is not written again")
+  // As Node writes it (JSON.stringify(state, null, 2)): not known, written over once, then left.
+  debug_assert(station_sys::write_file_atomic(path, "{\n  \"hosted\": {},\n  \"borrowed\": {},\n  \"moved\": {},\n  \"autoPeers\": {\n    \"b\": true\n  }\n}".to_bytes()), "node's state")
+  let node = load_state(None, root)
+  debug_assert(node.written == "" && node.auto_peers.get("b") == Some(true), "read, not known")
+  let before = enospc_identity(path)
+  debug_assert(node.save(None, root).is_ok() && enospc_identity(path) != before, "written over in this host's form")
+  let mine = enospc_identity(path)
+  debug_assert(node.save(None, root).is_ok() && enospc_identity(path) == mine, "then left")
+  let _ = wqu_run_sync("/bin/rm", ["-rf", root], "/tmp", Some(["PATH=/usr/bin:/bin"]))
+}
+
+test "a copy that cannot be written into a full config.json is tried again with the backoff alone, the state not rewritten" {
+  let mesh = ShareMesh::new()
+  let a_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let b_id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  mesh.rosters.set("w", [a_id, b_id])
+  let a = mesh.add_station(a_id, "w", SA_KEY_JSON, false, "enospc")
+  let b = mesh.add_station(b_id, "w", "[]", false, "enospc")
+  let r = a.sharing.share_profile(None, "deepseek", "{\"on\":true,\"allow\":null}", "lin@example.com")
+  debug_assert(r.status == 200, r.body)
+  let sid = jstr(jget(sa_prof(a.data, "deepseek"), "share"), "id")
+  mesh.settle([a_id, b_id])
+  debug_assert(sa_has_copy(b, sid), "B has its copy")
+  debug_assert(b.sharing.retry_at < 0L && b.sharing.retry_ms == SHARE_RETRY_MS, "nothing pending")
+
+  // The host changes the profile while B's disk is full: B's config.json takes no write (its state's directory does).
+  let _ = sh_update_config(None, a.data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    match base_codec::json_obj_get(fields, "profiles") {
+      Some(Arr(ps)) => match ps[0] { Obj(f) => base_codec::json_obj_set(f, "name", base_codec::json_str("DeepSeek 2")); _ => () }
+      _ => ()
+    }
+    Ok(true)
+  })
+  let config = b.data + "/config.json"
+  let kept = enospc_text(config)
+  let unwritable = "{\"profiles\":"
+  debug_assert(station_sys::write_file_atomic(config, unwritable.to_bytes()), "config.json no longer written")
+  let asked_before = b.sharing.next
+  a.sharing.pass(None)
+  mesh.pump()
+  let state = b.data + "/share/state.json"
+  let written = enospc_identity(state)
+  debug_assert(jtrue(base_codec::json_obj(b.sharing.state.borrowed[sid]), "stale"), "B heard and still has it to fetch")
+  debug_assert(!b.sharing.passing && !b.sharing.again && b.sharing.outstanding <= 0 && b.sharing.asks.length() == 0, "the failed pass ended, none asked again of itself")
+  // (told, the stations asked, the copy fetched: a pass, never a loop of them)
+  debug_assert(b.sharing.next - asked_before <= 3L, "asked " + (b.sharing.next - asked_before).to_string() + " times")
+  debug_assert(b.sharing.retry_at > 0L && b.sharing.retry_ms == SHARE_RETRY_MS * 2L, "tried again after the backoff")
+  debug_assert(enospc_text(config) == unwritable, "config.json never written over")
+
+  // Each retry the timer gives fails as the disk is still full: the backoff doubles to its cap, the state not rewritten.
+  for want in [SHARE_RETRY_MS * 4L, SHARE_RETRY_MAX_MS, SHARE_RETRY_MAX_MS] {
+    let at = b.sharing.next
+    b.sharing.retry_at = -1L
+    b.sharing.pass(None)
+    mesh.pump()
+    debug_assert(b.sharing.retry_ms == want && b.sharing.retry_at > 0L && !b.sharing.again, "backoff " + b.sharing.retry_ms.to_string())
+    debug_assert(b.sharing.next - at <= 2L, "one pass a retry")
+    debug_assert(enospc_identity(state) == written, "an unchanged state is not written again")
+  }
+
+  // The disk takes writes again: the copy is placed, the backoff starts over.
+  debug_assert(station_sys::write_file_atomic(config, kept.to_bytes()), "config.json written again")
+  debug_assert(jstr(sa_prof(b.data, sid), "name") == "DeepSeek", "the copy as it was")
+  b.sharing.retry_at = -1L
+  b.sharing.pass(None)
+  mesh.pump()
+  debug_assert(jstr(sa_prof(b.data, sid), "name") == "DeepSeek 2", "the copy placed")
+  debug_assert(b.sharing.retry_at < 0L && b.sharing.retry_ms == SHARE_RETRY_MS, "nothing pending, the backoff reset")
+  mesh.cleanup()
+}

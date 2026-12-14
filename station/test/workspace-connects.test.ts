@@ -16,6 +16,7 @@ import { WorkspaceConnects, fingerprint, heldOf, mayHaveTaken, nextEpoch } from 
 import { memoryMesh } from "./memory-mesh.ts";
 import { connectEdits } from "../src/api/routes/connects.ts";
 import { overview } from "../src/api/overview.ts";
+import { configure } from "../src/sessions/lifecycle.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { type Hub, sessionKey } from "../src/sessions/hub.ts";
 import type { ChatSurface } from "../src/sessions/chat.ts";
@@ -1789,4 +1790,59 @@ test("connect.event retries once on PeerStopped during peer handover without pos
   await h.connects.receive("cl", { type: "loginCode", channel: first.channel, threadTs: first.threadTs, ts: "5401.3", user: "U1", code: "123456" });
   assert.equal(loginCalls, 1, "loginCode must not retry on PeerStopped");
   await close();
+});
+
+
+test("ACP connects require one bound profile and an explicit change starts a new runtime session", async () => {
+  const { s, close } = workspace();
+  const viewer = { sub: "u1", email: "a@example.com", name: "Ada", role: "owner" as const, workspace: "ws", home: true, device: "d1" };
+  const hub = s.rig.hub;
+  const raw = s.rig.raw;
+  for (const id of ["acp-one", "acp-two"]) {
+    raw.profiles.push({ id, name: id, runtime: "acp", home: "homes/" + id, access: { kind: "env" }, acp: { command: "fixture" } });
+  }
+  const edits = connectEdits({
+    config: { raw: () => raw, updateSoon: async (f: (r: Json) => void) => f(raw) } as never,
+    data: s.rig.dir, hub: () => hub, overview: () => ({}), entry: () => undefined,
+    decisionModels: () => [{ id: "decision-fixture" }],
+  });
+  const req = { viewer, lang: "en", path: "/connects/cm-acp" } as never;
+  const one = { runtime: "acp", profile: "acp-one" };
+  try {
+    await edits.putConnect(req, "cm-acp", { kind: "comma", bind: one });
+    for (const binding of [
+      { bind: { runtime: "acp", profile: null } },
+      { workerBind: { runtime: "acp" } },
+      { workerBind: { runtime: "acp", profiles: ["acp-one", "acp-two"] } },
+      { bind: { auto: { decisionModel: "decision-fixture", tiers: { high: { runtime: "acp" } } } } },
+    ]) {
+      await assert.rejects(() => edits.putConnect(req, "cm-acp", binding), /ACP connect must bind exactly one profile/);
+    }
+    const config = hub.config();
+    const connect = config.connects.find((c) => c.id === "cm-acp")!;
+    assert.ok(connect);
+    const unbound = { ...connect, bind: { runtime: "acp" as const } };
+    await assert.rejects(hub.createSession(config, "acp-unbound", unbound, "all", null, null, null), /ACP connect must bind/);
+    const disabled = { ...config, profiles: config.profiles.map((p) => p.id === "acp-one" ? { ...p, enabled: false } : p) };
+    await assert.rejects(hub.createSession(disabled, "acp-disabled", connect, "all", null, null, null), /ACP connect must bind/);
+    const key = "cm-acp:session";
+    await hub.createSession(config, key, connect, "all", null, null, null);
+    assert.deepEqual(hub.store.getSession(key)?.profiles, ["acp-one"]);
+    assert.equal(hub.store.getSession(key)?.profilePinned, true);
+    const old = "acp1:00112233-4455-4677-8899-aabbccddeeff:acp-one:b64:MQ";
+    hub.store.setRuntimeSessionId(key, old);
+    hub.store.setSessionModel(key, "vendor/old-model", "high");
+    hub.store.setSessionContextBefore(key, 2048);
+    await configure(hub, key, { profile: "acp-two" });
+    const row = hub.store.getSession(key)!;
+    assert.equal(row.profile, "acp-two");
+    assert.deepEqual(row.profiles, ["acp-two"]);
+    assert.equal(row.profilePinned, true);
+    assert.equal(row.runtimeSessionId, null);
+    assert.equal(row.contextBefore, null);
+    assert.equal(row.model, null);
+    assert.equal(row.effort, null);
+    assert.equal(hub.store.ranOn(key, old), "acp-one");
+    assert.throws(() => hub.accounts.change(key, { repick: true }), /ACP/);
+  } finally { await close(); }
 });

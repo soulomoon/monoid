@@ -48,12 +48,24 @@ export function questionCard(text: string, question: Json, thread: string, lang:
   if (text.trim() !== "") elements.push(markdown(text));
   if (question?.type === "options") {
     const options: Json[] = Array.isArray(question.options) ? question.options : [];
-    const ordered = [...options.filter((o) => o?.recommended !== true), ...options.filter((o) => o?.recommended === true)];
-    for (const o of ordered) {
-      const label = String(o?.label ?? "");
-      const value: Answer = { sf: "answer", t: thread, l: label };
-      elements.push({ tag: "button", text: plain(label), type: o?.recommended === true ? "primary_filled" : "default", width: "fill", behaviors: [{ type: "callback", value }] });
-      if (typeof o?.detail === "string" && o.detail.trim() !== "") elements.push(note(o.detail));
+    if (question.multiple === true) {
+      const recTag = tr(lang, "station.card.recommended");
+      const lines = options.map((o, i) => {
+        const label = String(o?.label ?? "");
+        const rec = o?.recommended === true ? ` (${recTag})` : "";
+        const detail = typeof o?.detail === "string" ? o.detail.trim() : "";
+        return `${i + 1}. **${label}**${rec}${detail !== "" ? ` — ${detail}` : ""}`;
+      });
+      if (lines.length > 0) elements.push(markdown(lines.join("\n")));
+      elements.push(note(tr(lang, "station.feishu.replyMultiHint")));
+    } else {
+      const ordered = [...options.filter((o) => o?.recommended !== true), ...options.filter((o) => o?.recommended === true)];
+      for (const o of ordered) {
+        const label = String(o?.label ?? "");
+        const value: Answer = { sf: "answer", t: thread, l: label };
+        elements.push({ tag: "button", text: plain(label), type: o?.recommended === true ? "primary_filled" : "default", width: "fill", behaviors: [{ type: "callback", value }] });
+        if (typeof o?.detail === "string" && o.detail.trim() !== "") elements.push(note(o.detail));
+      }
     }
   } else if (question?.type === "text") {
     const hint = typeof question.placeholder === "string" && question.placeholder.trim() !== "" ? ` · ${question.placeholder.trim()}` : "";

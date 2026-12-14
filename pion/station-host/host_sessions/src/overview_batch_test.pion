@@ -1,0 +1,174 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+test "overview batch: two devices share one view but keep their own event history" {
+  let inbox = host_mesh::PlaneInbox::new()
+  let owner = host_mesh::Viewer::{
+    sub: "u", email: "lin@example.com", name: "Lin", role: "owner", workspace: "w",
+    device: "a", home: true, lock_base: None, lock_proof: None,
+  }
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let events = open_member_events("", db, None)
+  events.shared.told = Some(Map::new())
+  let viewers = [
+    owner,
+    host_mesh::Viewer::{ ..owner, device: "b" },
+    host_mesh::Viewer::{ ..owner, device: "c", role: "viewer" },
+    host_mesh::Viewer::{ ..owner, device: "d", workspace: "another", home: false },
+    host_mesh::Viewer::{ ..owner, device: "e", name: "Another name" },
+  ]
+  let mut token = 0L
+  for viewer in viewers {
+    token = token + 1L
+    let path = if token == 1L { "/events?noping=1" } else { "/events?noping=1&overviewPatch=1" }
+    events.open(host_mesh::MemberAsk::new(viewer, "GET", path, "{}", "", token, inbox), fn(_ : host_mesh::Viewer) -> Option[String] { None })
+    let _ = inbox.input.try_recv()
+  }
+  let made : Array[String] = []
+  let mut n = 1
+  let build = fn(v : host_mesh::Viewer) -> Option[String] {
+    made.push(v.device)
+    Some(base_codec::json_stringify(base_codec::json_obj([("sessions", base_codec::json_int(n)), ("role", base_codec::json_str(v.role)), ("workspace", base_codec::json_str(v.workspace))])))
+  }
+  events.tell_member_overviews(build)
+  debug_assert(made.length() == 4, "make one payload per distinct view")
+  debug_assert(events.told_overviews.length() == 5 && events.overviews.seqs.length() == 5, "a baseline and sequence per device")
+  for _ in viewers { let _ = inbox.input.try_recv() }
+  let old = events.clients[2L]
+  let _ = events.told_overviews.remove(overview_key(old.ask.viewer, old.lang))
+  n = 2
+  events.tell_member_overviews(build)
+  debug_assert(made.length() == 8, "payload sharing ends with the publish")
+  let mut whole = 0
+  let mut patches = 0
+  for _ in viewers {
+    match inbox.input.try_recv() {
+      Ok(Some(More(tok, frame, _))) => {
+        if tok <= 2L && frame.contains("event: overview\n") { whole = whole + 1 }
+        if tok > 2L && frame.contains("event: overview-patch\n") { patches = patches + 1 }
+      }
+      _ => panic("missing update")
+    }
+  }
+  debug_assert(whole == 2 && patches == 3, "a reconnect gets its own full frame")
+  for tok in events.clients.keys() { events.gone(tok) }
+  db.close()
+}
+
+test "overview batch: only an unchanged login file reuses its displayed email" {
+  let root = ds_tmp("login-email")
+  let path = root + "/.claude.json"
+  let reads : Array[String] = []
+  let read = fn(p : String) -> Result[base_codec::Json, String] {
+    reads.push(p)
+    match base_codec::json_parse(ds_read(p).unwrap_or("")) { Ok(j) => Ok(j); Err(_) => Err("bad file") }
+  }
+  ds_write(path, "{\"oauthAccount\":{\"emailAddress\":\"lin@example.com\"}}")
+  let first = ProfileEmails::new(Map::new())
+  let _ = read_profile_email(Some(first), path, true, read)
+  let _ = read_profile_email(Some(first), path, true, read)
+  let next = ProfileEmails::new(first.current)
+  debug_assert(read_profile_email(Some(next), path, true, read) is Str("lin@example.com") && reads.length() == 1, "read once across views and rounds")
+  ds_write(path, "{\"oauthAccount\":{\"emailAddress\":\"lee@example.com\"}}")
+  let replaced = ProfileEmails::new(next.current)
+  debug_assert(read_profile_email(Some(replaced), path, true, read) is Str("lee@example.com") && reads.length() == 2, "atomic replacement of the same size")
+  ds_rm_rf(root)
+  let gone = ProfileEmails::new(replaced.current)
+  debug_assert(read_profile_email(Some(gone), path, true, read) is Null && gone.current.length() == 0, "forget deleted accounts")
+}
+
+test "overview batch: reconnects to one workspace keep the other workspace's file stamps" {
+  let root = ds_tmp("workspace-emails")
+  let a = root + "/a"
+  let b = root + "/b"
+  ds_write(a, "a")
+  ds_write(b, "b")
+  let reads : Array[String] = []
+  let read = fn(p : String) -> Result[base_codec::Json, String] {
+    reads.push(p)
+    Ok(base_codec::json_obj([("email", base_codec::json_str(ds_read(p).unwrap_or("")))]))
+  }
+  let all = ProfileEmails::new(Map::new())
+  for path in [a, b] { let _ = read_profile_email(Some(all), path, false, read) }
+  ds_write(a, "changed")
+  let joined = ProfileEmails::new(all.after_view(true))
+  debug_assert(read_profile_email(Some(joined), a, false, read) is Str("changed"), "refresh the visible file")
+  let home = ProfileEmails::new(joined.after_view(false))
+  debug_assert(read_profile_email(Some(home), b, false, read) is Str("b"), "read the other workspace's view")
+  debug_assert(read_profile_email(Some(home), a, false, read) is Str("changed"), "keep the refreshed file")
+  debug_assert(reads.length() == 3, "a restricted view evicted another workspace's email")
+  let removed = ProfileEmails::new(home.after_view(false))
+  let _ = read_profile_email(Some(removed), b, false, read)
+  let kept = removed.after_view(true)
+  debug_assert(kept.length() == 1 && kept.get(a).is_none(), "a full publication forgets removed profiles")
+  ds_rm_rf(root)
+}
+
+test "overview batch: profile deltas keep the exact delivered baseline for each capability" {
+  let a = "{\"id\":\"a\",\"check\":{\"checkedAt\":10}}"
+  let jitter = a.replace(":10", ":11")
+  let b = "{\"id\":\"b\",\"enabled\":true}"
+  let changed = b.replace("true", "false")
+  let before = "{\"gone\":true,\"profiles\":[" + a + "," + b + "],\"machine\":1}"
+  let after = "{\"profiles\":[" + jitter + "," + changed + "],\"machine\":2,\"count\":3}"
+  let changes : Map[String, Map[String, OverviewChange]] = Map::new()
+  let delta = overview_change(changes, before, after, Some(12L))
+  debug_assert(!delta.equal, "both a field and a profile changed")
+  for whole in [false, true] {
+    for items in [true, false] {
+      if items && whole { continue }
+      let (wire, applied) = match delta.patch(items, whole) { Some(pair) => pair; None => panic("missing patch") }
+      let first = if items { a } else { jitter }
+      let expected = "{\"profiles\":[" + first + "," + changed + "],\"machine\":1,\"count\":3}"
+      debug_assert(applied == expected, applied)
+      debug_assert(wire.contains("\"del\":[\"gone\"]") && wire.contains("\"count\":3") && wire.contains(changed), wire)
+      debug_assert(wire.contains("\"profilesPatch\":") == items && wire.contains(jitter) != items, wire)
+      debug_assert(overviews_comparable_equal(applied, after, now=Some(12L)), "next publish is quiet")
+    }
+  }
+  let moved = before.replace(a, jitter).replace("\"gone\":true", "\"gone\":false")
+  let again = overview_change(changes, before, moved, Some(12L))
+  for whole in [true, false] {
+    let (wire, _) = match again.patch(false, whole) { Some(pair) => pair; None => panic("missing update") }
+    debug_assert(wire.contains(jitter) == whole, "only mixed streams need to match the full profile bytes")
+  }
+}
+
+test "overview batch: model makers see a replaced catalog without exposing other models" {
+  let dir = ds_tmp("maker-catalog")
+  let path = dir + "/model-catalog.json"
+  let catalog = "{\"models\":{\"small\":{\"maker\":\"one\"},\"other\":{\"maker\":\"hidden\"},\"provider/small\":{\"maker\":\"exact\"}}}"
+  let profiles = [base_codec::json_obj([("models", base_codec::json_arr([base_codec::json_str("small"), base_codec::json_str("provider/small"), base_codec::json_str("small")]))])]
+  ds_write(path, catalog)
+  let a = catalog_model_makers(dir, profiles)
+  debug_assert(field(prop(a,"small"),"maker") == "one" && field(prop(a,"provider/small"),"maker") == "exact", "exact spelling wins")
+  debug_assert(base_codec::json_get(a, "other").is_none(), "only visible models")
+  ds_write(path, catalog.replace("one","two"))
+  debug_assert(field(prop(catalog_model_makers(dir, profiles),"small"),"maker") == "two", "reread on replace")
+  ds_rm_rf(dir)
+  debug_assert(base_codec::json_stringify(catalog_model_makers(dir, profiles)) == "{}", "no stale catalog")
+}
+
+test "overview batch: a disconnected member never starts or resumes an event stream" {
+  let inbox = host_mesh::PlaneInbox::new()
+  let viewer = host_mesh::Viewer::{
+    sub: "u", email: "lin@example.com", name: "Lin", role: "owner", workspace: "w",
+    device: "a", home: true, lock_base: None, lock_proof: None,
+  }
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let events = open_member_events("", db, None)
+  let ask = host_mesh::MemberAsk::new(viewer, "GET", "/events?since=" + events.log.at(), "{}", "", 1L, inbox)
+  host_runtime::cancel(ask.cancel)
+  let build = fn(_ : host_mesh::Viewer) -> Option[String] { panic("built a view for a disconnected member") }
+  events.open(ask, build)
+  debug_assert(events.shared.pending_opens.length() == 0 && !events.shared.reading, "no read or pending stream")
+  events.shared.told = Some(Map::new())
+  debug_assert(!events.open_ready(ask, true, build), "a disconnect while waiting for the first read also wins")
+  debug_assert(events.clients.length() == 0 && events.told_overviews.length() == 0, "no baseline for an undelivered view")
+  db.close()
+}

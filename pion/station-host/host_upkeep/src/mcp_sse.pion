@@ -1,5 +1,6 @@
 import "base_codec"
 import "host_runtime"
+import "pieces"
 import "station_common"
 import "station_tools"
 
@@ -8,12 +9,14 @@ import "station_tools"
 // POSTs JSON-RPC 2.0 messages to that endpoint, and correlates responses arriving as SSE `message` events.
 // Shared by both station-managed MCP servers (`ManagedMcp`) and CMFT v2 session MCP (`CmftMcpConn`).
 
-extern "C" fn hn_http_stream_open(
+extern "C" fn hn_http_stream_open_via(
   method : Ptr,
   url : Ptr,
   headers : Ptr,
   wake : Int,
   timeout_ms : Int,
+  proxy_mode : Int,
+  proxy : Ptr,
   out_status : Ptr,
   out_err : Ptr,
   out_err_cap : Int,
@@ -197,9 +200,11 @@ pub struct SseMcp {
   pending : Mutex[Map[Int, Channel[(Bool, Bool, String)]]]
   closed : AtomicInt
   stop : host_runtime::CancelToken
+  // The proxy agentEnv names, as the station holds it now (HttpMcp's).
+  egress : Mutex[EgressProxy]
 }
 
-pub fn SseMcp::new(name : String, url : String, headers : Array[(String, String)], stop : host_runtime::CancelToken) -> SseMcp {
+pub fn SseMcp::new(name : String, url : String, headers : Array[(String, String)], stop : host_runtime::CancelToken, egress : Mutex[EgressProxy] = Mutex::new(EgressProxy::none())) -> SseMcp {
   SseMcp::{
     name,
     url,
@@ -209,6 +214,7 @@ pub fn SseMcp::new(name : String, url : String, headers : Array[(String, String)
     pending: Mutex::new(Map::new()),
     closed: AtomicInt::new(0),
     stop,
+    egress,
   }
 }
 
@@ -335,7 +341,8 @@ fn SseMcp::handle_event(
 }
 
 struct SseStreamParser {
-  mut buf : Bytes
+  // The line under way, chunk by chunk as it came: each chunk looked through once, a line put together once.
+  held : pieces::Pieces
   mut event_name : String
   data_lines : Array[String]
   mut event_bytes : Int
@@ -343,7 +350,7 @@ struct SseStreamParser {
 }
 
 fn SseStreamParser::new(max_bytes : Int = MCP_MAX_FRAME) -> SseStreamParser {
-  SseStreamParser::{ buf: Bytes::new(0), event_name: "message", data_lines: [], event_bytes: 0, max_bytes }
+  SseStreamParser::{ held: pieces::Pieces::new(), event_name: "message", data_lines: [], event_bytes: 0, max_bytes }
 }
 
 fn SseStreamParser::flush(self : SseStreamParser, on_event : (String, String) -> Option[String]) -> Option[String] {
@@ -385,66 +392,24 @@ fn SseStreamParser::feed_line(self : SseStreamParser, raw_line : String, on_even
 }
 
 fn SseStreamParser::feed_chunk(self : SseStreamParser, chunk : Bytes, on_event : (String, String) -> Option[String]) -> Option[String] {
-  if self.event_bytes + self.buf.length() + chunk.length() > self.max_bytes {
-    // Process any complete lines bounded within the chunk first only if the single chunk does not already blow past a line;
-    // scanning line-by-line ensures multi-event chunks still work while bounding every single event + trailing partial line.
-    let mut scan_start = 0
-    for i in 0..<chunk.length() {
-      if chunk[i].to_int() == 10 {
-        let line_len = self.buf.length() + (i - scan_start)
-        if self.event_bytes + line_len > self.max_bytes {
-          return Some("SSE frame exceeded 12 MiB limit")
-        }
-        let joined_line = Bytes::new(line_len)
-        for j in 0..<self.buf.length() { joined_line[j] = self.buf[j] }
-        for j in scan_start..<i { joined_line[self.buf.length() + (j - scan_start)] = chunk[j] }
-        self.buf = Bytes::new(0)
-        scan_start = i + 1
-        match self.feed_line(joined_line.to_string(), on_event) {
-          Some(err) => return Some(err)
-          None => ()
-        }
-      }
-    }
-    let tail_len = self.buf.length() + (chunk.length() - scan_start)
-    if self.event_bytes + tail_len > self.max_bytes {
-      return Some("SSE frame exceeded 12 MiB limit")
-    }
-    let tail = Bytes::new(tail_len)
-    for j in 0..<self.buf.length() { tail[j] = self.buf[j] }
-    for j in scan_start..<chunk.length() { tail[self.buf.length() + (j - scan_start)] = chunk[j] }
-    self.buf = tail
-    return None
-  }
-  let joined = Bytes::new(self.buf.length() + chunk.length())
-  for i in 0..<self.buf.length() { joined[i] = self.buf[i] }
-  for i in 0..<chunk.length() { joined[self.buf.length() + i] = chunk[i] }
-  let mut start = 0
-  for i in 0..<joined.length() {
-    if joined[i].to_int() == 10 {
-      let line = joined.slice(start, i).to_string()
-      start = i + 1
-      match self.feed_line(line, on_event) {
-        Some(err) => return Some(err)
-        None => ()
-      }
+  for line in self.held.lines(chunk) {
+    if self.event_bytes + line.length() > self.max_bytes { return Some("SSE frame exceeded 12 MiB limit") }
+    match self.feed_line(line.to_string(), on_event) {
+      Some(err) => return Some(err)
+      None => ()
     }
   }
-  self.buf = joined.slice(start, joined.length())
-  if self.event_bytes + self.buf.length() > self.max_bytes {
-    return Some("SSE frame exceeded 12 MiB limit")
-  }
+  if self.event_bytes + self.held.size > self.max_bytes { return Some("SSE frame exceeded 12 MiB limit") }
   None
 }
 
 fn SseStreamParser::finish(self : SseStreamParser, on_event : (String, String) -> Option[String]) -> Option[String] {
-  if self.buf.length() > 0 {
-    let tail = self.buf.to_string()
-    self.buf = Bytes::new(0)
-    match self.feed_line(tail, on_event) {
+  match self.held.rest() {
+    Some(tail) => match self.feed_line(tail.to_string(), on_event) {
       Some(err) => return Some(err)
       None => ()
     }
+    None => ()
   }
   self.flush(on_event)
 }
@@ -545,7 +510,8 @@ pub fn SseMcp::open_stream(self : SseMcp, w : World, timeout_ms : Int64 = MCP_HA
   let err_ptr = ptr_alloc(SSE_ERR_CAP.to_int64())
   ptr_write_i32(status_ptr, 0L, 0)
   ptr_write_i32(err_ptr, 0L, 0)
-  let stream_id = hn_http_stream_open("GET".as_cstr(), self.url.as_cstr(), hdrs.as_cstr(), wake, timeout_ms.to_int(), status_ptr, err_ptr, SSE_ERR_CAP)
+  let (mode, proxy) = egress_now(self.egress, self.url)
+  let stream_id = hn_http_stream_open_via("GET".as_cstr(), self.url.as_cstr(), hdrs.as_cstr(), wake, timeout_ms.to_int(), mode, proxy.as_cstr(), status_ptr, err_ptr, SSE_ERR_CAP)
   let err_msg = sse_cstr(err_ptr, SSE_ERR_CAP)
   ptr_free(status_ptr)
   ptr_free(err_ptr)
@@ -561,7 +527,7 @@ pub fn SseMcp::finish_connect(
   w : World,
   endpoint_tx : Channel[Result[String, String]],
   handshake_ms : Int64 = MCP_HANDSHAKE_MS,
-) -> Result[Array[McpTool], String] {
+) -> Result[(Array[McpTool], Bool), String] {
   let deadline = clock_monotonic_us() / 1000L + handshake_ms
   let mut ready = false
   while !ready {
@@ -602,7 +568,8 @@ fn SseMcp::post(self : SseMcp, w : World, url : String, body : String, timeout_m
   if wake < 0 { return Err("cannot watch MCP request cancellation") }
   let out = ptr_alloc(12L)
   let payload = body.to_bytes()
-  let raw = hn_http_full(
+  let (mode, proxy) = egress_now(self.egress, url)
+  let raw = hn_http_full_via(
     "POST".as_cstr(),
     url.as_cstr(),
     hdrs.as_cstr(),
@@ -611,6 +578,8 @@ fn SseMcp::post(self : SseMcp, w : World, url : String, body : String, timeout_m
     wake,
     timeout_ms.to_int(),
     MCP_MAX_FRAME,
+    mode,
+    proxy.as_cstr(),
     out,
     ptr_offset(out, 4L),
     ptr_offset(out, 8L),
@@ -690,7 +659,7 @@ fn SseMcp::notify(self : SseMcp, w : World, method : String, timeout_ms : Int64 
   let _ = self.post(w, ep, notify_line(method, base_codec::json_obj([])), timeout_ms)
 }
 
-pub fn SseMcp::list_tools(self : SseMcp, w : World, timeout_ms : Int64 = MCP_HANDSHAKE_MS) -> Result[Array[McpTool], String] {
+pub fn SseMcp::list_tools(self : SseMcp, w : World, timeout_ms : Int64 = MCP_HANDSHAKE_MS) -> Result[(Array[McpTool], Bool), String] {
   let all : Array[McpTool] = []
   let mut cursor : Option[String] = None
   for _ in 0..<MCP_LIST_PAGES {
@@ -701,12 +670,18 @@ pub fn SseMcp::list_tools(self : SseMcp, w : World, timeout_ms : Int64 = MCP_HAN
     let result = self.request(w, "tools/list", params, timeout_ms)?
     let (page, next) = parse_tools_result(result.unwrap_or(base_codec::json_obj([])))
     for t in page {
-      if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok(all) }
+      if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok((all, true)) }
       all.push(t)
     }
-    match next { Some(c) => cursor = Some(c); None => break }
+    match next {
+      Some(c) => {
+        if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok((all, true)) }
+        cursor = Some(c)
+      }
+      None => return Ok((all, false))
+    }
   }
-  Ok(all)
+  Ok((all, true))
 }
 
 pub fn SseMcp::call(

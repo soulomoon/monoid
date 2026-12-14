@@ -3,7 +3,7 @@
 // blockmaps of the zip it has and the new one, and asks for what changed as up to a thousand ranges in a request,
 // answered as multipart/byteranges. The bucket reads one range at a time, so ranges near each other are read as one.
 
-import { TUI_ARCHIVE } from "./install-tui.ts";
+import { isImmutableRelease } from "./release-names.ts";
 
 /** The part of R2Bucket this needs. */
 export interface ReleaseBucket {
@@ -17,30 +17,42 @@ type Range = { start: number; end: number };
 /** Reads that would be more than this many are made from ranges further apart, reading the bytes between. */
 const MAX_READS = 40;
 
-/** A file named by its version (a build's zip or installer and its blockmap, raw form and deltas, an apk and its deltas, a Linux build's deltas, a Node, a module's package, a face's, the site's film) or by its content (the station's archives kept under their own names, their deltas, prebuilt natives) never changes; the rest do (the feeds, the station's). */
-export const VERSIONED = /^(fonts|natives)\/|-[0-9.]+-(arm64-mac\.zip|(x64|arm64)-win\.exe)(\.blockmap|\.raw\.zst|\.from-[0-9]+\.delta)?$|^desktop\/web\/stillfail-beta-web-[0-9.]+\.tar\.gz$|-[0-9]+\.apk(\.from-[0-9]+\.delta)?$|^linux\/stillfail-mbui-[0-9]+-(x64|arm64)-linux\.tar\.gz\.from-[0-9]+\.delta$|^station\/archive\/(stable|beta)\/[0-9]+-[0-9a-f]{64}-|^node\/node-v[0-9.]+-[a-z0-9-]+\.(tar\.gz|zip)(\.sha256)?$|^modules\/[a-z][a-z0-9]*\/[a-z][a-z0-9]*-0\.1\.[0-9]+(-[a-z0-9-]+)?\.tar\.gz$|^site\/film-[a-z]+-[0-9]+\.mp4$/;
-
-/** Whether `file` is immutable (content- or version-addressed) and safe to cache at Cloudflare's edge. */
-export const isImmutableRelease = (file: string): boolean => VERSIONED.test(file) || TUI_ARCHIVE.test(file);
+export { VERSIONED, isImmutableRelease } from "./release-names.ts";
 
 /**
  * Serves an immutable release through Cloudflare's edge cache (`caches.default`) when available, so repeated downloads
  * (CI fetching `natives/*`, updaters fetching builds) hit the edge cache instead of re-reading R2 or `RELEASES_UPSTREAM`.
  * Only full `200 OK` `GET` responses are stored; `HEAD` and `Range` requests still match a cached `200` when present.
+ * A copy is served only while it is the object the origin holds now (`current`: its ETag, null when there is none):
+ * each data center keeps its copy on its own, so a file put again under its name (a stable run made twice of one
+ * version, FB-138) would otherwise be answered there with the first bytes for as long as the copy lives, against a feed
+ * naming the second's. Not knowing (`current` failing), the copy is served, as the read it stands for would fail too.
  */
 export async function cachedRelease(
   request: Request,
   ctx: Pick<ExecutionContext, "waitUntil"> | undefined,
   file: string,
   load: () => Promise<Response>,
+  current: () => Promise<string | null>,
 ): Promise<Response> {
-  if (!VERSIONED.test(file) || request.headers.has("range") || (request.method !== "GET" && request.method !== "HEAD")) return load();
+  if (!isImmutableRelease(file) || request.headers.has("range") || (request.method !== "GET" && request.method !== "HEAD")) return load();
   const cache = typeof caches !== "undefined" ? (caches as unknown as { default?: Cache }).default : undefined;
   if (!cache) return load();
   const url = new URL(request.url);
   url.search = "";
   const cacheKey = new Request(url.toString(), { method: "GET" });
-  const hit = await cache.match(cacheKey).catch(() => undefined);
+  // (a client asking for no copy, as an updater does after bytes that were not the feed's: the origin's, kept anew)
+  const fresh = /\bno-cache\b/i.test(request.headers.get("cache-control") ?? "") || /\bno-cache\b/i.test(request.headers.get("pragma") ?? "");
+  let hit = fresh ? undefined : await cache.match(cacheKey).catch(() => undefined);
+  // (a copy with no ETag, from before copies were kept only with one, is never the object: dropped unasked)
+  const hitEtag = hit?.headers.get("etag") ?? null;
+  const now = hit && hitEtag !== null ? await current().then((etag) => ({ etag }), (error: unknown) => ({ error })) : undefined;
+  if (now && "error" in now) console.error(`release ${file}: its ETag not read, the edge's copy served:`, now.error);
+  else if (hit && (hitEtag === null || now?.etag !== hitEtag)) {
+    // (not waited for: a tee's branch is cancelled only with its other one)
+    void hit.body?.cancel().catch(() => undefined);
+    hit = undefined;
+  }
   if (hit) {
     if (request.method === "HEAD") {
       await hit.body?.cancel().catch(() => undefined);
@@ -49,10 +61,25 @@ export async function cachedRelease(
     return hit;
   }
   const response = await load();
-  if (response.status === 200 && request.method === "GET" && ctx) {
+  // (kept only with an ETag: a copy without one cannot be held to the origin's, and would cost a look each time for nothing)
+  if (response.status === 200 && request.method === "GET" && ctx && response.headers.has("etag")) {
     ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => undefined));
   }
   return response;
+}
+
+/**
+ * The ETag of the object `file` names now, for `cachedRelease`: the bucket's, else (where this cloud reads it there,
+ * `upstream`) another cloud's releases'; null when neither has it.
+ */
+export async function releaseEtag(bucket: ReleaseBucket | undefined, upstream: string | null, file: string): Promise<string | null> {
+  const head = await bucket?.head(file);
+  if (head) return head.httpEtag;
+  if (!upstream) return null;
+  const answer = await fetch(`${upstream.replace(/\/+$/, "")}/${file}`, { method: "HEAD", cache: "no-store" });
+  await answer.body?.cancel().catch(() => {});
+  if (answer.status >= 500) throw new Error(`upstream answered ${answer.status}`);
+  return answer.status === 200 ? answer.headers.get("etag") : null;
 }
 
 /** What the response of another cloud's releases (RELEASES_UPSTREAM) says that is passed on. */
@@ -98,7 +125,8 @@ export async function upstreamRelease(request: Request, upstream: string, file: 
   const range = method === "HEAD" ? null : request.headers.get("range");
   const condition = method === "HEAD" ? null : request.headers.get("if-range");
   const got = await retryRead(async () => {
-    const answer = await fetch(`${upstream.replace(/\/+$/, "")}/${file}`, { method, headers: range ? { range, ...(condition !== null ? { "if-range": condition } : {}) } : {} });
+    // (never through this zone's own cache: the edge's copy is cachedRelease's, held to the upstream's ETag)
+    const answer = await fetch(`${upstream.replace(/\/+$/, "")}/${file}`, { method, cache: "no-store", headers: range ? { range, ...(condition !== null ? { "if-range": condition } : {}) } : {} });
     if (answer.status >= 500) {
       await answer.body?.cancel().catch(() => {});
       throw new Error(`upstream answered ${answer.status}`);

@@ -15,6 +15,7 @@ import { Effect } from "effect";
 import { type Entry as StationEntry, entryHash as stationHash } from "../../../shared/lock.ts";
 import { key, signed } from "../../../station/test/lock-world-sim.ts";
 import { CoreError } from "../src/error.ts";
+import { PAIR_PENDING_TABLE } from "../src/data.ts";
 import { type Entry, type Head, type Signer, WEB_DEVICE_SECS, entryHash, next, shortCode } from "../src/lock.ts";
 import { bodyHash, inForce, wsTag } from "../src/lock-moved.ts";
 import { Lock, added, enrolled, held, inForceOf, lockView, offOwnLock, outOf, pairs, read, roster } from "../src/views/lock.ts";
@@ -212,7 +213,7 @@ test("a web page approved face to face where the chain moved: a `web` entry of t
   const w = await setUp();
   const before = w.asked();
   const { page, answer } = await w.hello(["ws"]);
-  assert.deepEqual(answer, { t: "code", workspaces: ["ws"] }, "a code shown for it");
+  assert.deepEqual(answer, { t: "code", workspaces: ["ws"], v: 2 }, "a code shown for it");
   assert.equal(w.asked(), before, "nobody asked for showing a code");
   const done = await w.prove(page, ["ws"]);
   assert.equal(done.error, undefined, done.error?.message);
@@ -255,7 +256,7 @@ test("a web page asking in two moved workspaces: one `web` entry lets it into bo
   const w = await setUp({ w2: "moved" });
   const before = w.asked();
   const { page, answer } = await w.hello(["ws", "w2"]);
-  assert.deepEqual(answer, { t: "code", workspaces: ["ws", "w2"] });
+  assert.deepEqual(answer, { t: "code", workspaces: ["ws", "w2"], v: 2 });
   const done = await w.prove(page, ["ws", "w2"]);
   assert.equal(done.error, undefined, done.error?.message);
   assert.equal(w.asked() - before, 1, "the person asked once, not once a workspace");
@@ -277,7 +278,7 @@ test("a web page asking in a moved workspace and one whose chain did not move bu
   await boundW2(w);
   const before = w.asked();
   const { page, answer } = await w.hello(["ws", "w2"]);
-  assert.deepEqual(answer, { t: "code", workspaces: ["ws", "w2"] });
+  assert.deepEqual(answer, { t: "code", workspaces: ["ws", "w2"], v: 2 });
   const done = await w.prove(page, ["ws", "w2"]);
   assert.equal(done.error, undefined, done.error?.message);
   assert.deepEqual([...(done.ok as { approved: { workspaces: string[] } }).approved.workspaces].sort(), ["w2", "ws"]);
@@ -452,7 +453,7 @@ test("someone's first device where the chain moved: the code shown by an owner's
   const log = newcomer();
   const before = w.asked();
   const { phone, answer } = await w.helloApp("r9", NEW, log.chain);
-  assert.deepEqual(answer, { t: "code", workspaces: ["ws"] }, "a code shown");
+  assert.deepEqual(answer, { t: "code", workspaces: ["ws"], v: 2 }, "a code shown");
   assert.equal(w.asked(), before, "nobody asked for showing it");
   const prompt = ((await w.prompts()).pairing as { device: string; roleText?: string; deviceText: string }[]).find((p) => p.device === NEW)!;
   assert.equal(prompt.roleText, "批准后以管理员身份加入", "the prompt says the role approving lets them in as");
@@ -473,7 +474,7 @@ test("someone's first device asking into a moved workspace and another: the role
   const w = await setUp({ w2: "chain", view: [...VIEW, { sub: "r9", email: "r9@x.com", role: "admin" }] });
   assert.equal((await addHere(w, "admin")).error, undefined, "added here as an admin");
   const { answer } = await w.helloApp("r9", NEW, newcomer().chain, ["w2"]);
-  assert.deepEqual(answer, { t: "code", workspaces: ["ws", "w2"] }, "a code shown for both");
+  assert.deepEqual(answer, { t: "code", workspaces: ["ws", "w2"], v: 2 }, "a code shown for both");
   const prompt = ((await w.prompts()).pairing as { device: string; roleText?: string; workspaces: unknown[] }[]).find((p) => p.device === NEW)!;
   assert.equal(prompt.workspaces.length, 2, "both listed");
   assert.match(prompt.roleText ?? "", /^「.+」：批准后以管理员身份加入$/, "said with the workspace's name");
@@ -486,7 +487,7 @@ test("the role at a first admission is never the view's word: one the view calls
   for (const role of ["owner", "admin"]) {
     const w = await setUp({ view: [...VIEW, { sub: "r9", email: "r9@x.com", role }] });
     const { log, answer, done } = await admitR9(w);
-    assert.deepEqual(answer, { t: "code", workspaces: ["ws"] }, `the view says ${role}: a code shown`);
+    assert.deepEqual(answer, { t: "code", workspaces: ["ws"], v: 2 }, `the view says ${role}: a code shown`);
     assert.equal(done?.error, undefined, done?.error?.message);
     assert.deepEqual(w.stated(), [`member r9 member ${gOf(log).slice(0, 6)}`], `the view says ${role}: a member`);
   }
@@ -689,7 +690,7 @@ test("a person's own new app device (the personal exchange) where the chains mov
   const [trusted, phone] = await pipe();
   w.inner.runner.fork(serveTrusted(w.inner, id, ME, trusted));
   const first = await w.run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [], kind: "app", label: "Pixel", sign_key: "ed25519:" + "12".repeat(32), personal: { subs: ["s1"], key: k.id } }), phone.next()));
-  assert.deepEqual(first.ok, { t: "code", workspaces: ["person:s1"] });
+  assert.deepEqual(first.ok, { t: "code", workspaces: ["person:s1"], v: 2 });
   const code = ((await w.prompts()).pairing as { device: string; code: string }[]).find((p) => p.device === id)!.code;
   const done = await w.run(tryOne(w.inner, { id: ME, d: phone, workspaces: ["person:s1"] }, id, code));
   assert.equal(done.error, undefined, done.error?.message);
@@ -901,7 +902,7 @@ test("two trusted devices showing their codes to a new app of the person's: nobo
     const [trusted, phone] = await pipe();
     w.inner.runner.fork(serveTrusted(w.inner, id, ME, trusted));
     const first = await w.run(Effect.andThen(phone.send(personalHello(id, k, ["s1"])), phone.next()));
-    assert.deepEqual(first.ok, { t: "code", workspaces: ["person:s1"] });
+    assert.deepEqual(first.ok, { t: "code", workspaces: ["person:s1"], v: 2 });
     return phone;
   }));
   assert.deepEqual(asked(), [0, 0], "nobody asked as the codes show");
@@ -952,7 +953,7 @@ for (const refused of [false, true]) {
     const [trusted, phone] = await pipe();
     w.inner.runner.fork(serveTrusted(w.inner, id, ME, trusted));
     const first = await w.run(Effect.andThen(phone.send(personalHello(id, k, ["s1", "s2"])), phone.next()));
-    assert.deepEqual(first.ok, { t: "code", workspaces: ["person:s1", "person:s2"] });
+    assert.deepEqual(first.ok, { t: "code", workspaces: ["person:s1", "person:s2"], v: 2 });
     assert.equal(w.asked() - before, 0, "nobody asked as the code shows");
     const code = ((await w.prompts()).pairing as { device: string; code: string }[]).find((p) => p.device === id)!.code;
     w.r.host.secureRefused = refused;
@@ -1060,7 +1061,7 @@ test("carried unbound owner/admin (beginsHere) approves a newcomer app in a move
   const [trusted, phone] = await pipe();
   inner.runner.fork(serveTrusted(inner, NEW, ME, trusted));
   const first = await run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [{ ws: "ws", credential: g.credential("ws", NEW, "r9") }], kind: "app", label: "Pixel", sign_key: "ed25519:" + "11".repeat(32), log: nc.chain }), phone.next()));
-  assert.deepEqual(first.ok, { t: "code", workspaces: ["ws"] }, "carried unbound approver shows a code for newcomer app");
+  assert.deepEqual(first.ok, { t: "code", workspaces: ["ws"], v: 2 }, "carried unbound approver shows a code for newcomer app");
   assert.equal(r.host.secureAsked.length, beforeAsk, "nobody asked before code typed");
   const code = ((await prompts()).pairing as { device: string; code: string }[]).find((p) => p.device === NEW)!.code;
   const done = await run(tryOne(inner, { id: ME, d: phone, workspaces: ["ws"] }, NEW, code));
@@ -1083,7 +1084,7 @@ test("serveTrusted refreshes stale workspace members and reopened moved lock bef
   const nc = newcomer();
   const r1 = await w.helloApp("r9", NEW, nc.chain);
   assert.equal(refreshed, 1, "refreshed stale workspace member list");
-  assert.deepEqual(r1.answer, { t: "code", workspaces: ["ws"] });
+  assert.deepEqual(r1.answer, { t: "code", workspaces: ["ws"], v: 2 });
 
   // 2) Multi-account hello.logs: hello.log is another account's log, hello.logs["r9"] carries r9's own log.
   const other = person("r8", 6998, key(6999).hex);
@@ -1094,7 +1095,7 @@ test("serveTrusted refreshes stale workspace members and reopened moved lock bef
     kind: "app", label: "Pixel", sign_key: "ed25519:" + "11".repeat(32),
     log: other.chain, logs: { r8: other.chain, r9: nc.chain },
   }), phone2.next()));
-  assert.deepEqual(r2.ok, { t: "code", workspaces: ["ws"] }, "admitOf reads per-account hello.logs[sub]");
+  assert.deepEqual(r2.ok, { t: "code", workspaces: ["ws"], v: 2 }, "admitOf reads per-account hello.logs[sub]");
 
   // 3) Reopened moved workspace: approver caches `off`, station has newer `open` -> serveTrusted refreshes and shows code.
   const w3 = await setUp({ view: [...VIEW, { sub: "r9", email: "r9@x.com", role: "member" }] });
@@ -1112,7 +1113,7 @@ test("serveTrusted refreshes stale workspace members and reopened moved lock bef
   w3.st.own = [...w3.st.own, reopenEntry as unknown as Entry];
   w3.st.bodies.push(reopen);
   const r3 = await w3.helloApp("r9", NEW, nc.chain);
-  assert.deepEqual(r3.answer, { t: "code", workspaces: ["ws"] }, "approver refreshed moved lock and saw reopen");
+  assert.deepEqual(r3.answer, { t: "code", workspaces: ["ws"], v: 2 }, "approver refreshed moved lock and saw reopen");
 
   // 4) Transient refresh failure returns { t: "no", error: "retry" } so the newcomer redials and succeeds next try.
   const w4 = await setUp({ view: VIEW });
@@ -1128,7 +1129,7 @@ test("serveTrusted refreshes stale workspace members and reopened moved lock bef
   const firstFail = await w4.helloApp("r9", NEW, nc.chain);
   assert.deepEqual(firstFail.answer, { t: "no", error: "retry" }, "transient refresh failure asks newcomer to retry");
   const secondOk = await w4.helloApp("r9", NEW, nc.chain);
-  assert.deepEqual(secondOk.answer, { t: "code", workspaces: ["ws"] }, "retry succeeds once refresh completes");
+  assert.deepEqual(secondOk.answer, { t: "code", workspaces: ["ws"], v: 2 }, "retry succeeds once refresh completes");
 
   // 5) Stale local personal lock cache: approver was just added to its personal lock elsewhere; serveTrusted refreshes personal lock.
   const w5 = await setUp({ view: [...VIEW, { sub: "r9", email: "r9@x.com", role: "member" }] });
@@ -1151,7 +1152,7 @@ test("serveTrusted refreshes stale workspace members and reopened moved lock bef
   w5.inner.adb.personal = () => proxyPersonal as never;
   const r5 = await w5.helloApp("r9", NEW, nc.chain);
   assert.equal(personalRefreshed, 1, "refreshed stale personal lock");
-  assert.deepEqual(r5.answer, { t: "code", workspaces: ["ws"] }, "approver shows code after personal lock refresh");
+  assert.deepEqual(r5.answer, { t: "code", workspaces: ["ws"], v: 2 }, "approver shows code after personal lock refresh");
 
   // 6) Cached `off` moved workspace whose refresh fails returns `{ t: "no", error: "retry" }` instead of prematurely returning `off`.
   const w6 = await setUp({ view: [...VIEW, { sub: "r9", email: "r9@x.com", role: "member" }] });
@@ -1564,7 +1565,7 @@ test("carried unbound member first-device admission: enforces roster email match
   const ok = await setUp({ view: s2View, keepCarriedS2: true });
   const logOk = newcomer("s2", 6203);
   const rOk = await ok.helloApp("s2", NEW, logOk.chain, [], { email: "B@X.COM", name: "Spoofed Name" });
-  assert.deepEqual(rOk.answer, { t: "code", workspaces: ["ws"] });
+  assert.deepEqual(rOk.answer, { t: "code", workspaces: ["ws"], v: 2 });
   const shownPrompt = ((await ok.prompts()).pairing as { device: string; name: string; email: string }[]).find((p) => p.device === NEW)!;
   assert.equal(shownPrompt.email, "b@x.com", "prompt shows roster email");
   assert.equal(shownPrompt.name, "", "prompt hides untrusted cloud name for carried roster entry");
@@ -1578,7 +1579,7 @@ test("carried unbound member first-device admission: enforces roster email match
   const race = await setUp({ view: s2View, keepCarriedS2: true });
   const logRace = newcomer("s2", 6204);
   const rRace = await race.helloApp("s2", NEW, logRace.chain, [], { email: "b@x.com" });
-  assert.deepEqual(rRace.answer, { t: "code", workspaces: ["ws"] });
+  assert.deepEqual(rRace.answer, { t: "code", workspaces: ["ws"], v: 2 });
   const otherLock = newcomer("s2", 6205, key(6206).hex);
   race.st.bodies.push(say(race.bob, "member.remove", { sub: "s2", cancels: [] }));
   race.st.bodies.push(say(race.bob, "member", { sub: "s2", email: "b@x.com", lock: gOf(otherLock), role: "member" }));
@@ -1607,20 +1608,20 @@ test("carried unbound member first-device admission: enforces roster email match
   const logC = newcomer("s2", 6215, devC);
   const rA = await pend.helloApp("s2", devA, logA.chain, [], { email: "b@x.com" });
   const rB = await pend.helloApp("s2", devB, logB.chain, [], { email: "b@x.com" });
-  assert.deepEqual(rA.answer, { t: "code", workspaces: ["ws"] });
-  assert.deepEqual(rB.answer, { t: "code", workspaces: ["ws"] });
+  assert.deepEqual(rA.answer, { t: "code", workspaces: ["ws"], v: 2 });
+  assert.deepEqual(rB.answer, { t: "code", workspaces: ["ws"], v: 2 });
   pend.st.silent = true;
   const doneA = await pend.proveApp(rA.phone, devA);
   assert.equal(doneA.error, undefined, doneA.error?.message);
   assert.equal(inForceOf(pend.inner, "ws").f.persons.has("s2"), true, "the first approval is in force once the cloud's CAS takes it");
-  const entriesBefore = pend.inner.adb.personal().entriesWithPending("s1").length;
+  const entriesBefore = pend.inner.adb.personal().entries("s1").length;
   const askedBeforeB = pend.asked();
   // Confirming B (which already had a code) MUST fail on `after` without prompting biometrics or signing member.remove.
   const doneB = await pend.proveApp(rB.phone, devB);
   assert.equal(doneB.error?.code, "pair_unsigned", "second request refused once the first approval is in force");
   assert.ok(doneB.error?.message.includes("b@x.com"), `conflict message names member: ${doneB.error?.message}`);
   assert.equal(pend.asked(), askedBeforeB, "no biometrics prompt for second request");
-  assert.equal(pend.inner.adb.personal().entriesWithPending("s1").length, entriesBefore, "nothing more signed (first admission not removed)");
+  assert.equal(pend.inner.adb.personal().entries("s1").length, entriesBefore, "nothing more signed (first admission not removed)");
   // A third request arriving afterwards gets no code at all.
   assert.deepEqual((await pend.helloApp("s2", devC, logC.chain, [], { email: "b@x.com" })).answer, { t: "no", error: "not_here" });
 
@@ -1638,7 +1639,7 @@ test("carried unbound member first-device admission: enforces roster email match
   const logFb = newcomer("s2", 6220);
   // Missing JWT in confirm.later -> denied without biometrics.
   const rNoCred = await fb.helloFallbackApp("s2", NEW);
-  assert.deepEqual(rNoCred.answer, { t: "code", workspaces: ["ws"], admitCheck: true });
+  assert.deepEqual(rNoCred.answer, { t: "code", workspaces: ["ws"], admitCheck: true, v: 2 });
   assert.equal(reads, 1, "read the missing member for this workspace before showing the code");
   const askedBeforeNoCred = fb.asked();
   const deniedNoCred = await fb.proveApp(rNoCred.phone, NEW, { label: "Phone", sign_key: "ed25519:" + "11".repeat(32), log: logFb.chain });
@@ -1646,7 +1647,7 @@ test("carried unbound member first-device admission: enforces roster email match
   assert.equal(fb.asked(), askedBeforeNoCred, "no biometrics when credential missing");
   // Mismatched-email JWT in confirm.later -> denied without biometrics.
   const rBadEmail = await fb.helloFallbackApp("s2", NEW);
-  assert.deepEqual(rBadEmail.answer, { t: "code", workspaces: ["ws"], admitCheck: true });
+  assert.deepEqual(rBadEmail.answer, { t: "code", workspaces: ["ws"], admitCheck: true, v: 2 });
   const deniedBadEmail = await fb.proveApp(rBadEmail.phone, NEW, {
     label: "Phone",
     sign_key: "ed25519:" + "11".repeat(32),
@@ -1657,7 +1658,7 @@ test("carried unbound member first-device admission: enforces roster email match
   assert.equal(fb.asked(), askedBeforeNoCred, "no biometrics when credential email disagrees with roster");
   // Matching JWT + valid log in confirm.later -> succeeds and writes roster email.
   const rFb = await fb.helloFallbackApp("s2", NEW);
-  assert.deepEqual(rFb.answer, { t: "code", workspaces: ["ws"], admitCheck: true });
+  assert.deepEqual(rFb.answer, { t: "code", workspaces: ["ws"], admitCheck: true, v: 2 });
   const fbPrompt = ((await fb.prompts()).pairing as { device: string; name: string; email: string }[]).find((p) => p.device === NEW)!;
   assert.equal(fbPrompt.email, "b@x.com");
   assert.equal(fbPrompt.name, "");
@@ -1833,8 +1834,10 @@ test("monoidHint and mixedBrands follow Scheme A (still.fail-only migration hint
 
   // 6. monoidHintDismissed pref round-trips cleanly.
   prefs.set(w.inner.data, { monoidHintDismissed: true }, false, 1000);
-  const shownPrefs = prefs.shown(w.inner.data.shared({ topic: "prefs" })) as { monoidHintDismissed?: boolean };
+  prefs.set(w.inner.data, { monoidMixedDismissed: true }, false, 1001);
+  const shownPrefs = prefs.shown(w.inner.data.shared({ topic: "prefs" })) as { monoidHintDismissed?: boolean; monoidMixedDismissed?: boolean };
   assert.equal(shownPrefs.monoidHintDismissed, true);
+  assert.equal(shownPrefs.monoidMixedDismissed, true);
 });
 
 test("a web page refused where the chain moved nowhere and binds its person: the person's own log the refusal brings is kept, and says the page in and out at once", async () => {
@@ -1853,4 +1856,42 @@ test("a web page refused where the chain moved nowhere and binds its person: the
   add("web.remove", { id: WEB });
   hooks.lockRefused!(w.inner, "w2", "st", null, { person: [{ genesis: gOf(w.me), entries: [...w.me.chain] }] });
   assert.equal(inForceOf(w.inner, "w2").f.devices.has(WEB), false, "taken off there: out at once, nothing stale shown");
+});
+
+test("a personal pin settles a bound web request on disk without another read of lockPrompts", async () => {
+  const w = await setUp({ w2: "chain" });
+  await boundW2(w);
+  const row = { id: "page", account: "s1", device: WEB, name: "", email: "", kind: "web", label: "Chrome", build: "", signKey: null, places: [{ ws: "w2", sub: "s1", account: "s1" }], created_at: 1, expiresAt: w.r.host.nowMs() + 86400000 };
+  w.inner.data.put(PAIR_PENDING_TABLE, "s1", { v: 1, items: [row] });
+  await w.run(w.inner.data.writtenDurableForAccount("s1"));
+  assert.equal(pairs.pending(w.inner).length, 1);
+  const result = await w.run(w.inner.adb.personal().web("s1", "web", { id: WEB, label: "Chrome", exp: Math.floor(w.r.host.nowMs() / 1000) + 86400 }, "approve"));
+  assert.equal(result.error, undefined);
+  await w.run(w.inner.data.writtenDurableForAccount("s1"));
+  assert.equal(w.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined);
+  assert.deepEqual(w.inner.data.db("s1")!.sql.all("SELECT json FROM account_doc WHERE name = 'pair-pending-joins'"), []);
+  assert.deepEqual((await w.prompts()).pendingApprovals, []);
+});
+
+test("a saved admission cannot grant a role withdrawn or lowered in the meantime", async () => {
+  for (const members of [VIEW, [...VIEW, { sub: "r9", email: "r9@x.com", role: "member" }]]) {
+    const w = await setUp({ view: members });
+    const admit = { lock: gOf(newcomer()), role: "admin", email: "r9@x.com", again: false };
+    const item = { id: "admit", account: "s1", device: NEW, name: "", email: admit.email, kind: "app", label: "Pixel", build: "", signKey: null, places: [{ ws: "ws", sub: "r9", account: "s1", moved: true, joins: true, admit }], created_at: 1, expiresAt: w.r.host.nowMs() + 86400000 };
+    w.inner.data.put(PAIR_PENDING_TABLE, "s1", { v: 1, items: [item] });
+    const result = await w.run(pairs.approvePending(w.inner, item.id));
+    assert.equal(result.error?.code, "lock_changed", JSON.stringify(result));
+    assert.deepEqual(w.stated(), []);
+  }
+});
+
+test("a moved device only settles the saved admission for its member and personal root", async () => {
+  const w = await setUp({});
+  const item = (id: string, sub: string, lock: string) => ({
+    id, account: "s1", device: key(6102).hex, name: "", email: "b@x.com", kind: "app", label: "", build: "", signKey: null,
+    places: [{ ws: "ws", sub, account: "s1", moved: true, joins: true, admit: { lock, role: "admin", email: "b@x.com", again: false } }],
+    created_at: 1, expiresAt: w.r.host.nowMs() + 86400000,
+  });
+  w.inner.data.put(PAIR_PENDING_TABLE, "s1", { v: 1, items: [item("done", "r2", gOf(w.bob)), item("member", "r3", gOf(w.xena)), item("root", "r2", gOf(w.xena))] });
+  assert.deepEqual(pairs.pending(w.inner).map((row) => row.id), ["member", "root"]);
 });

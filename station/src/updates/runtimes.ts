@@ -15,15 +15,38 @@ import { RUNTIME_KINDS, runtimeLabel, type RuntimeKind } from "../agents/runtime
 /// The environment commands run in: the station's own (its PATH says where the runtimes are).
 export type Env = Record<string, string | undefined>;
 
-export type Kind = "station" | RuntimeKind;
-export const KINDS: Kind[] = ["station", ...RUNTIME_KINDS];
-export const RUNTIMES: Exclude<Kind, "station">[] = RUNTIME_KINDS;
+export type Kind = "station" | Exclude<RuntimeKind, "acp" | "mar">;
+export const RUNTIMES = RUNTIME_KINDS.filter((runtime) => runtime !== "acp" && runtime !== "mar");
+export const KINDS: Kind[] = ["station", ...RUNTIMES];
 
 export const kindName = (k: Kind) => (k === "station" ? "Station" : runtimeLabel(k));
 export const kindCommand = (k: Kind) => (k === "station" ? "stillfail-station" : k === "kiro" ? "kiro-cli" : k);
 /// Where the latest is said: the npm registry's latest of the runtime's package (none for Devin: its manifest says it,
 /// DEVIN_MANIFEST).
 export const kindPackage = (k: Kind) => (k === "claude" ? "@anthropic-ai/claude-code" : k === "codex" ? "@openai/codex" : k === "dsh" ? "@deepseek-ai/dsh" : k === "grok" ? "@xai-official/grok" : k === "cursor" ? "@cursor/sdk" : k === "copilot" ? "@microsoft/copilot-sdk" : k === "pi" ? "@earendil-works/pi-coding-agent" : "");
+
+/// Where fx's installer reads its latest version (`v0.0.20`).
+export const FX_LATEST = "https://releases.fx.sh/latest.txt";
+
+/// Whether `fx status --json` printed (`stdout`) is Vercel's fx: another `fx` (a JSON viewer of the same name) says no
+/// status of fx's.
+export function isVercelFx(stdout: string): boolean {
+  // (its one line of JSON, whatever is said beside it on stderr and whatever its exit code)
+  return stdout.split("\n").some((line) => {
+    try {
+      const said = JSON.parse(line);
+      return said?.kind === "status" && typeof said.fx_home === "string";
+    } catch {
+      return false;
+    }
+  });
+}
+
+/// The environment the station asks fx in apart from a session (`--version`, `status`): fx never upgrades itself in
+/// the background (it does only in its terminal app, `FX_AUTO_UPGRADE` turns that off), nor reads the system keychain.
+export function fxProbeEnv(env: Env): Env {
+  return { ...env, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1" };
+}
 
 /// Where the Devin CLI's installer reads the latest build ({version, platforms}).
 export const DEVIN_MANIFEST = "https://static.devin.ai/cli/current/manifest.json";
@@ -96,12 +119,15 @@ export function removeOwnNodeLinks(env: Env, data: string) {
   }
 }
 
-/// The prefetched build's version in place of `@latest`, keeping the destination and other options; npm's package
-/// index revalidated (the prefetched tarball does not refresh it, and a cached index from before this release could
-/// reject the pinned version).
-export function pinNpmVersion(how: How, pkg: string, version: string): How {
-  return { program: how.program, args: [...how.args.map((a) => (a === `${pkg}@latest` ? `${pkg}@${version}` : a)), "--prefer-online"] };
+/// The prefetched build's version in place of `@latest`, keeping the destination and other options; `online`, npm's
+/// package index revalidated (for a cached index from before this release, which rejects the pinned version: npm then
+/// downloads the builds again too, as its HTTP cache does not have them by their address).
+export function pinNpmVersion(how: How, pkg: string, version: string, online = false): How {
+  return { program: how.program, args: [...how.args.map((a) => (a === `${pkg}@latest` ? `${pkg}@${version}` : a)), ...(online ? ["--prefer-online"] : [])] };
 }
+
+/// Whether what npm said of an install is that the registry index it read has no such version (ETARGET).
+export const noSuchVersion = (said: string): boolean => /\bETARGET\b|No matching version found/.test(said);
 
 /// A command as the station's PATH finds it: where it was found (the link on PATH) and what that is.
 export type Found = PlatformFound;
@@ -138,6 +164,8 @@ export async function howToUpdateSoon(kind: Kind, found: Found, env: Env): Promi
   if (kind === "agy") return { program: found.onPath, args: ["update"] };
   // Kiro CLI updates itself natively (`kiro-cli update`).
   if (kind === "kiro") return { program: found.onPath, args: ["update"] };
+  // fx updates itself the way its installer put it (`fx upgrade`).
+  if (kind === "fx") return { program: found.onPath, args: ["upgrade"] };
   if (kind === "hermes") return new Unable("station.updates.hermesExternal");
   // The Devin CLI's installer keeps its versions under its data directory (devin/cli/_versions), the command a link to
   // the current one: the installer again fetches the latest and switches it (`devin update` wants a terminal: without
@@ -232,6 +260,8 @@ export async function howToUninstallSoon(kind: Kind, found: Found, env: Env): Pr
   if (kind === "agy") return new Unable("station.updates.uninstallAgy", { path: realPath });
   // Kiro CLI does not provide a non-interactive uninstall command here.
   if (kind === "kiro") return new Unable("station.updates.uninstallKiro", { path: realPath });
+  // Nor fx (its installer puts one file on the PATH, its data in ~/.fx).
+  if (kind === "fx") return new Unable("station.updates.uninstallFx", { path: realPath });
   // The Devin CLI's installer's, removed by itself (docs.devin.ai/cli/reference/commands: `--force` asks nothing, and
   // without `--clean` its sign-in and history stay).
   if (kind === "devin") return realPath.includes("/devin/cli/_versions/") ? { program: found.onPath, args: ["uninstall", "--force"] } : elsewhere;
@@ -323,6 +353,7 @@ export async function howToInstallSoon(kind: Kind, env: Env, node: OwnNode | nul
   if (kind === "claude") return platform.claudeInstall;
   if (kind === "agy") return platform.agyInstall;
   if (kind === "kiro") return platform.kiroInstall ?? new Unable("station.updates.kiroUnsupported");
+  if (kind === "fx") return platform.fxInstall ?? new Unable("station.updates.fxUnsupported");
   if (kind === "devin") return platform.devinInstall;
   // DeepSeek Harness is an npm package (it runs on the Node npm is of: 22.19 or newer), Pi too (22.19 too; it needs none
   // of its dependencies' install scripts, which it says to leave out).

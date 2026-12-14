@@ -30,7 +30,7 @@ function one(node, op, depth) {
   if (depth === op.path.length) {
     if ("key" in op) return Array.isArray(node) ? list(node, op) : node;
     if ("set" in op) return op.set;
-    if ("append" in op) return Array.isArray(node) ? [...node, ...op.append] : node;
+    if ("append" in op) return Array.isArray(node) && Array.isArray(op.append) ? [...node, ...op.append] : typeof node === "string" && typeof op.append === "string" ? node + op.append : node;
     return node;
   }
   const key = op.path[depth];

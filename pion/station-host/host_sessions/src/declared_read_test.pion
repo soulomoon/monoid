@@ -1,0 +1,330 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+fn declared_read_row(db : sql_db::Db) -> Map[String, base_codec::Json] {
+  match db.first("SELECT * FROM turns WHERE session_key='chat:read' AND id='t'", []) {
+    Ok(Some(r)) => r
+    _ => panic("missing turn")
+  }
+}
+
+fn declared_read_wait(db : sql_db::Db, owner : TurnOwner, at : Int64) -> Unit {
+  let args = base_codec::json_obj([
+    ("kind", base_codec::json_str("waiting")),
+    ("for", base_codec::json_str("fixture")),
+    ("seconds", base_codec::json_int(900)),
+  ])
+  let result = post_state_at(db, owner, "chat:read", args, false, at, now_mono_ms=at)
+  debug_assert(!(prop(result, "isError") is Bool(true)), base_codec::json_stringify(result))
+  let row = declared_read_row(db)
+  debug_assert(text_column(row, "declared") == "waiting" && int_column(row, "wait_seconds") == 900L, "waiting recorded")
+  debug_assert(snapshot_mid_turn_waits(owner.data, at).contains("chat:read"), "mid-turn timer armed")
+}
+
+// Feed the actual stream parser. At each read the actor handles the reports from the preceding frame in FIFO order.
+fn declared_read_claude(steer : Bool) -> Unit {
+  let dir = fo_temp("declare-read")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  match station_store::install_recover_waits(db) { Ok(_) => (); Err(e) => panic(e.message) }
+  let key = "chat:read"
+  let owner = wt_test_owner(dir)
+  let (template, sessions, events) = rdl_make_input(dir, key, "t", "opus", "", "", "", false, host_runtime::CancelToken::new())
+  let engine = r2_test_engine(dir, events)
+  fo_seed_session(db, key, "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(db.exec("UPDATE sessions SET running=1; INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:read','ember',1)").is_ok(), "active chat")
+  r2_seed_turn(db, key, "t", "cc1", "message", 1000L)
+  let run = Running::{ ..r2_make_run("cc1", "t", ["cc1"]), opening: true, steerable: true }
+  owner.active.set(key, run)
+  let input = RunnerInput::{ ..template, inbox: run.input, stop: run.stop }
+  let writes : Array[String] = []
+  let trace : Array[String] = []
+  let requesting = "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"}\n"
+  let mut phase = 0
+  let mut kept = false
+  let mut cleared = false
+  let read = fn() -> Result[AgentOutput, String] {
+    phase += 1
+    let at = 1000L + phase.to_int64() * 100L
+    for req in rdl_drain_requests(sessions) {
+      match req {
+        Written(k, t) => {
+          trace.push("written")
+          debug_assert(handle_turn_written(db, owner, k, t, at) is Ok(false), "no other input")
+        }
+        Read(k, t) => {
+          trace.push("read")
+          debug_assert(!handle_turn_read(db, owner, k, t), "no queued successor")
+        }
+        _ => ()
+      }
+    }
+    if phase == 1 {
+      debug_assert(!run.opening && writes.length() == 1 && writes[0].contains("opening"), "initial prompt written")
+      return Ok(Out(requesting.to_bytes()))
+    }
+    if phase == 2 {
+      declared_read_wait(db, owner, at)
+      trace.push("state")
+      if steer {
+        debug_assert(owner.notices.push(db, key, "follow-up", at) is Ok(true), "notice")
+        debug_assert(pt_deliver(db, owner, key, [], [], at).is_ok(), "queue steer")
+        debug_assert(run.unread && run.pending.is_some() && run.unread_threads.length() == 0, "notice has no delivery marks")
+        return Ok(Idle)
+      }
+      return Ok(Out(requesting.to_bytes()))
+    }
+    if phase == 3 && steer {
+      debug_assert(writes.length() == 2 && writes[1].contains("follow-up") && run.pending.is_none() && run.unread, "notice written")
+      debug_assert(!owner.notices.pending.contains(key), "notice acknowledged")
+      return Ok(Out(requesting.to_bytes()))
+    }
+    if phase == 4 && steer {
+      cleared = !run.unread && text_column(declared_read_row(db), "declared") == "" && !snapshot_mid_turn_waits(dir, at).contains(key)
+      declared_read_wait(db, owner, at)
+      trace.push("state")
+      return Ok(Out(requesting.to_bytes()))
+    }
+    debug_assert(phase == (if steer { 5 } else { 3 }), "bounded frame sequence")
+    let row = declared_read_row(db)
+    kept = !owes_state(row, run.progress_post) && snapshot_mid_turn_waits(dir, at).contains(key)
+    Ok(Out("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n".to_bytes()))
+  }
+  let write = fn(line : String) -> Result[Unit, String] { writes.push(line); Ok(()) }
+  let result = stream_turn_with(None, rdl_prompt_json("opening"), input, ActiveCredential::{ token: None, known: false }, "", write, read, BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES), fn(_ : Int64) {})
+  debug_assert(result.is_ok(), "Claude result")
+  let expected = if steer { "written,state,written,read,state" } else { "written,state" }
+  debug_assert(trace.join(",") == expected, trace.join(","))
+  debug_assert(!steer || cleared, "consuming the notice cancels the previous wait")
+  let retried = actor_handle_ended_with(None, None, engine, db, owner, key, "t", None, dir, 2000L, 2000L)
+  let row = declared_read_row(db)
+  let state = text_column(row, "declared")
+  let seconds = int_column(row, "wait_seconds")
+  let seq = int_column(row, "state_seq")
+  let recover = match db.first("SELECT 1 FROM session_recover_waits w JOIN session_awake_deadlines d ON d.session=w.session AND d.deadline=w.awake_deadline WHERE w.session='chat:read' AND w.awake_deadline=902000", []) {
+    Ok(r) => r.is_some()
+    Err(e) => panic(e.message)
+  }
+  let timer = match owner.waiting.get(key) { Some(w) => w.seconds == 900L && w.due_mono_ms == 902000L; None => false }
+  let settled = !retried && !owner.active.contains(key) && !owner.nudging.contains(key) && text_column(row, "outcome") == "completed" &&
+  db.first("SELECT 1 FROM turns WHERE session_key='chat:read' AND id!='t'", []) is Ok(None)
+  engine.close()
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(settled && seq == (if steer { 2L } else { 1L }) && text_column(row, "wait_for") == "fixture", "original turn settled once")
+  debug_assert(kept && state == "waiting" && seconds == 900L && recover && timer,
+    "requesting lost wait: " + trace.join(",") + " seq=" + seq.to_string() + " declared=" + state + " seconds=" + seconds.to_string() + " timer=" + timer.to_string() + " recover=" + recover.to_string())
+}
+
+test "declared read: Claude requesting after a tool preserves the wait through completion" {
+  declared_read_claude(false)
+}
+
+test "declared read: Claude consumes one notice and repeated requesting preserves the next wait" {
+  declared_read_claude(true)
+}
+
+// An early status can still belong to the preceding request. Neither it nor a late status of another turn
+// consumes the steer. Its Written confirms delivery but does not let the next steer pass it.
+fn declared_read_delivery(letter : Bool, reverse : Bool = false) -> Unit {
+  let dir = fo_temp("read-ack")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let key = "chat:read"
+  fo_seed_session(db, key, "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(db.exec("UPDATE sessions SET running=1; INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:read','ember',1)").is_ok())
+  r2_seed_turn(db, key, "t", "cc1", "message", 1000L)
+  let run = Running::{ ..r2_make_run("cc1", "t", ["cc1"]), steerable: true }
+  owner.active.set(key, run)
+  if letter {
+    debug_assert(append_letter(db, base_codec::json_int(1), "peer", "follow-up", "in", "Peer", 1200L).is_ok())
+    debug_assert(db.exec("INSERT INTO letter_deliveries(thread,n,session) SELECT thread,n,'chat:read' FROM letters WHERE thread=1").is_ok())
+  } else {
+    debug_assert(db.exec("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,1,'1.200001','message','person','lin@example.com','follow-up',1200); INSERT INTO deliveries(thread,n,session) VALUES(1,1,'chat:read')").is_ok())
+  }
+  let table = if letter { "letter_deliveries" } else { "deliveries" }
+  let stamp = fn() -> Int64 {
+    match db.first("SELECT delivered_at FROM " + table + " WHERE thread=1 AND session='chat:read'", []) {
+      Ok(Some(r)) => int_column(r, "delivered_at")
+      _ => panic("missing delivery")
+    }
+  }
+  let queue = fn() -> Unit {
+    debug_assert(pt_deliver(db, owner, key, [], [], 1250L).is_ok())
+    debug_assert(run.pending.is_some() && run.has_unread_in(1L) && stamp() == -1L)
+    debug_assert(owner.notices.push(db, key, "successor", 1290L) is Ok(true))
+    declared_read_wait(db, owner, 1300L)
+  }
+  if reverse {
+    queue()
+    debug_assert(run.input.try_recv() is Ok(Some(_)))
+    debug_assert(!handle_turn_read(db, owner, key, "old") && run.unread)
+    debug_assert(!handle_turn_read(db, owner, key, "t"))
+    debug_assert(!run.unread && run.pending.is_some() && stamp() == -1L, "a strong Read can arrive first")
+    debug_assert(!snapshot_mid_turn_waits(dir, 1300L).contains(key) && matches_null(sql_db::row_val(declared_read_row(db), "declared")))
+    declared_read_wait(db, owner, 1350L)
+    debug_assert(!handle_turn_read(db, owner, key, "t"))
+    debug_assert(pt_deliver(db, owner, key, [], [], 1360L).is_ok())
+    debug_assert(!(run.input.try_recv() is Ok(Some(_))))
+    debug_assert(handle_turn_written(db, owner, key, "t", 1400L) is Ok(true))
+    debug_assert(stamp() == 1400L && run.pending.is_none() && !run.unread)
+    debug_assert(snapshot_mid_turn_waits(dir, 1400L).contains(key) && text_column(declared_read_row(db), "declared") == "waiting")
+  } else {
+    // The actor queues input while the resumed stream is already reading an older batch of frames.
+    let (template, sessions, events) = rdl_make_input(dir, key, "t", "opus", "", "", "", false, host_runtime::CancelToken::new())
+    let input = RunnerInput::{ ..template, inbox: run.input, stop: run.stop }
+    let requesting = "{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"}\n"
+    let batch = (requesting + requesting).to_bytes()
+    let mut phase = 0
+    let mut writes = 0
+    let trace : Array[String] = []
+    let write = fn(line : String) -> Result[Unit, String] {
+      debug_assert(line.contains("follow-up") && !line.contains("successor"))
+      debug_assert(run.pending.is_some() && stamp() == -1L)
+      writes += 1
+      Ok(())
+    }
+    let read = fn() -> Result[AgentOutput, String] {
+      phase += 1
+      if phase == 1 {
+        queue()
+        return Ok(Out(batch))
+      }
+      for req in rdl_drain_requests(sessions) {
+        match req {
+          Written(k, t) => {
+            trace.push("written")
+            debug_assert(handle_turn_written(db, owner, k, t, 1400L) is Ok(false))
+          }
+          Read(k, t) => {
+            trace.push("read")
+            debug_assert(handle_turn_read(db, owner, k, t), "only a consumed steer wakes B")
+          }
+          _ => ()
+        }
+      }
+      if phase == 2 {
+        debug_assert(writes == 1 && stamp() == 1400L && run.pending.is_none() && run.has_unread_in(1L))
+        debug_assert(!handle_turn_read(db, owner, key, "old"))
+        debug_assert(text_column(declared_read_row(db), "declared") == "waiting" && snapshot_mid_turn_waits(dir, 1400L).contains(key))
+        debug_assert(pt_deliver(db, owner, key, [], [], 1410L).is_ok() && !(run.input.try_recv() is Ok(Some(_))))
+        return Ok(Out(batch))
+      }
+      debug_assert(phase == 3 && trace.join(",") == "written,read", trace.join(","))
+      return Ok(Out("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n".to_bytes()))
+    }
+    debug_assert(stream_turn_with(None, "", input, ActiveCredential::{ token: None, known: false }, "", write, read, BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES), fn(_ : Int64) {}).is_ok())
+    debug_assert(writes == 1 && phase == 3)
+    let mut phases = 0
+    for ev in rdl_drain_events(events) {
+      if ev.data.contains("requesting") { phases += 1 }
+    }
+    debug_assert(phases == 4, "every requesting remains live")
+  }
+  if !reverse {
+    let cleared = declared_read_row(db)
+    debug_assert(!run.unread && run.unread_threads.length() == 0 && !snapshot_mid_turn_waits(dir, 1500L).contains(key))
+    debug_assert(matches_null(sql_db::row_val(cleared, "declared")) && matches_null(sql_db::row_val(cleared, "wait_seconds")))
+  }
+  let done = base_codec::json_obj([("kind", base_codec::json_str("all_done")), ("done", base_codec::json_str("finished"))])
+  let _ = post_state_at(db, owner, key, done, false, 1600L, now_mono_ms=1600L)
+  debug_assert(handle_turn_read(db, owner, key, "t"), "a duplicate may still wake the queue")
+  debug_assert(text_column(declared_read_row(db), "declared") == "all_done" && stamp() == 1400L, "same input cannot cancel twice")
+  debug_assert(pt_deliver(db, owner, key, [], [], 1700L).is_ok())
+  match run.input.try_recv() {
+    Ok(Some(line)) => debug_assert(line.contains("successor") && !line.contains("follow-up"))
+    _ => panic("successor missing")
+  }
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))))
+  debug_assert(handle_turn_written(db, owner, key, "t", 1800L) is Ok(false))
+  debug_assert(!handle_turn_read(db, owner, key, "t"))
+  debug_assert(text_column(declared_read_row(db), "declared") == "", "new input cancels all_done")
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "declared read: an early status cannot consume an unwritten message" {
+  declared_read_delivery(false)
+}
+
+test "declared read: an early status cannot consume an unwritten letter" {
+  declared_read_delivery(true)
+}
+
+test "declared read: a strong Read before Written releases the successor once" {
+  declared_read_delivery(false, reverse=true)
+}
+
+test "declared read: replay without a steer preserves need_help until a new message is consumed" {
+  let dir = fo_temp("read-help")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let key = "chat:read"
+  fo_seed_session(db, key, "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(db.exec("UPDATE sessions SET running=1; INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:read','ember',1)").is_ok())
+  r2_seed_turn(db, key, "t", "cc1", "message", 1000L)
+  let run = Running::{ ..r2_make_run("cc1", "t", ["cc1"]), steerable: true, opening: true }
+  owner.active.set(key, run)
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','1.1','agent','chat:read','confirm?',1100)").is_ok())
+  let args = base_codec::json_obj([("kind", base_codec::json_str("need_human")), ("need", base_codec::json_str("confirm")), ("about", base_codec::json_str("1.1"))])
+  let reply = post_state_at(db, owner, key, args, false, 1200L, now_mono_ms=1200L)
+  debug_assert(!(prop(reply, "isError") is Bool(true)), base_codec::json_stringify(reply))
+  let question = declared_read_row(db)
+  debug_assert(text_column(question, "declared") == "need_help")
+  debug_assert(int_column(question, "about_thread") == 1L && int_column(question, "about_n") == 1L && text_column(question, "about_ts") == "1.1")
+  debug_assert(!handle_turn_read(db, owner, key, "t"))
+  debug_assert(handle_turn_written(db, owner, key, "t", 1300L) is Ok(false))
+  debug_assert(!handle_turn_read(db, owner, key, "t"))
+  debug_assert(text_column(declared_read_row(db), "declared") == "need_help", "opening and replay are not a steer")
+  debug_assert(db.exec("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,2,'1.400001','message','person','lin@example.com','answer',1400); INSERT INTO deliveries(thread,n,session) VALUES(1,2,'chat:read')").is_ok())
+  debug_assert(pt_deliver(db, owner, key, [], [], 1400L).is_ok())
+  debug_assert(run.input.try_recv() is Ok(Some(_)))
+  debug_assert(handle_turn_written(db, owner, key, "t", 1500L) is Ok(false))
+  debug_assert(run.has_unread_in(1L) && text_column(declared_read_row(db), "declared") == "need_help")
+  debug_assert(!handle_turn_read(db, owner, key, "t"))
+  debug_assert(!run.unread && matches_null(sql_db::row_val(declared_read_row(db), "declared")))
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "declared read: draining and replay keep the original turn's remaining wait" {
+  let dir = fo_temp("read-handover")
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+  let engine = r2_test_engine(dir, owner.events)
+  let key = "chat:read"
+  fo_seed_session(db, key, "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(db.exec("UPDATE sessions SET running=1").is_ok())
+  r2_seed_turn(db, key, "t", "cc1", "message", 1000L)
+  owner.active.set(key, hr_mk_running("t", 1L, None, opening=false))
+  let slot = osr_make_warm(key, "t")
+  owner.warm.set(key, slot)
+  declared_read_wait(db, owner, 1200L)
+  debug_assert(owner.box.send(Request::Read(key, "t")))
+  let _ = slot.joined.send(false)
+  let (handed, _) = settle_for_handover_at(None, engine, db, owner, owner.box, fn() -> Int64 { 2000L }, wait_ms=0L)
+  debug_assert(handed.get(key) == Some("t"))
+  let waits = snapshot_mid_turn_waits(dir, 2000L)
+  debug_assert(waits.contains(key))
+  let (left, seconds, seq) = waits[key]
+  debug_assert(left == 899200L && seconds == 900L && seq == 1L)
+  cancel_mid_turn_wait(owner, key)
+  let successor = wt_test_owner(dir)
+  successor.active.set(key, hr_mk_running("t", 1L, None, opening=false))
+  let snapshot : Map[String, (String, Int64, Int64, Int64)] = Map::new()
+  snapshot.set(key, ("t", left, seconds, seq))
+  restore_mid_turn_waits(db, successor, snapshot, 3000L)
+  let _ = handle_turn_read(db, successor, key, "t")
+  debug_assert(text_column(declared_read_row(db), "declared") == "waiting")
+  let (remaining, _, _) = snapshot_mid_turn_waits(dir, 3100L)[key]
+  debug_assert(remaining == left - 100L)
+  cancel_mid_turn_wait(successor, key)
+  engine.close()
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

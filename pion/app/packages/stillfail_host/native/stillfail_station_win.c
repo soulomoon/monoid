@@ -281,6 +281,51 @@ static jv local_json(const WCHAR *path) {
   return v;
 }
 
+static int local_file_exists(const WCHAR *path) {
+  if (!path || !*path) return 0;
+  DWORD attrs = GetFileAttributesW(path);
+  return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// Whether Git Bash (sh.exe) is installed on this Windows machine, matching station/src/platform/windows.ts and
+// cloud/src/install-windows.ts Test-GitBash.
+static int local_has_git_bash(void) {
+  const WCHAR *env_bash = _wgetenv(L"CLAUDE_CODE_GIT_BASH_PATH");
+  if (local_file_exists(env_bash)) return 1;
+  WCHAR git_path[MAX_PATH * 2];
+  DWORD n = SearchPathW(NULL, L"git.exe", NULL, MAX_PATH * 2, git_path, NULL);
+  if (n > 0 && n < MAX_PATH * 2) {
+    WCHAR *p = wcsrchr(git_path, L'\\');
+    if (p) {
+      *p = 0;
+      p = wcsrchr(git_path, L'\\');
+      if (p) {
+        *p = 0;
+        WCHAR sh_path[MAX_PATH * 2];
+        _snwprintf(sh_path, MAX_PATH * 2, L"%ls\\bin\\sh.exe", git_path);
+        sh_path[MAX_PATH * 2 - 1] = 0;
+        if (local_file_exists(sh_path)) return 1;
+      }
+    }
+  }
+  static const WCHAR *const roots[2] = {L"ProgramFiles", L"ProgramFiles(x86)"};
+  WCHAR sh_path[MAX_PATH * 2];
+  for (int i = 0; i < 2; i++) {
+    const WCHAR *root = _wgetenv(roots[i]);
+    if (!root || !*root) continue;
+    _snwprintf(sh_path, MAX_PATH * 2, L"%ls\\Git\\bin\\sh.exe", root);
+    sh_path[MAX_PATH * 2 - 1] = 0;
+    if (local_file_exists(sh_path)) return 1;
+  }
+  const WCHAR *local_app = _wgetenv(L"LOCALAPPDATA");
+  if (local_app && *local_app) {
+    _snwprintf(sh_path, MAX_PATH * 2, L"%ls\\Programs\\Git\\bin\\sh.exe", local_app);
+    sh_path[MAX_PATH * 2 - 1] = 0;
+    if (local_file_exists(sh_path)) return 1;
+  }
+  return 0;
+}
+
 static int local_alive(double pid) {
   if (pid <= 0) return 0;
   HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
@@ -373,6 +418,7 @@ static void sf_station_said_utf8(invar_utf8_sink_fn reply, void *reply_ctx) {
   // taken away here (stillfail uninstall, or 卸载本机 Station), its data kept: never brought back unasked
   _snwprintf(path, MAX_PATH * 2, L"%ls\\uninstalled", data);
   if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) said_put(b, &o, cap, ",\"uninstalled\":true");
+  said_put(b, &o, cap, ",\"gitBash\":%s", local_has_git_bash() ? "true" : "false");
   _snwprintf(path, MAX_PATH * 2, L"%ls\\mesh\\cloud.json", data);
   jv cloud = local_json(path);
   const char *ws = jtext(&cloud, "workspace");

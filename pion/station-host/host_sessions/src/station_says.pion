@@ -1,0 +1,245 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+
+// The station's own words in a session's thread (sessions/actor.ts `postNotice`): kept in the store, and said in the
+// platform thread they are in (Slack, Feishu, Comma, group, WeChat, Telegram, a plugin's connect, a connect another station runs)
+// with the mark that tells them from a person's (`STATION_NOTICE_MARK`, sessions/chat.ts `markNotice`). Only what is
+// written through `station_says_in_tx` goes out (`station_says_test.pion` refuses a station entry written elsewhere but
+// the ones it lists): an entry the station keeps for the app alone is never posted by default.
+//
+// Kept first, then said: the sessions actor never waits on a platform. What a write on the actor's connection said is
+// noted in the actor connection's own temporary table (`open_station_said`) in the same transaction, so a write rolled back notes nothing; the
+// actor takes the notes once its request is handled (`take_station_said`, nothing read while none was noted) and
+// hands each still in the store to `connect_pool`. A write on another connection (a pool's) tells the actor after it
+// commits (`Request::StationSaid`). The entry keeps the station's own `ts`: the platform's is not put back, as a
+// station's own bot's message coming back is told apart by its sender on both engines, never by its `ts`. A post that
+// fails is logged and not tried again (Node does not either); one under way as the station stops or hands over is
+// let go, never said twice.
+
+let STATION_NOTICE_MARK : String = "\u{2063}"
+
+// Something was noted on the actor's connection since it last looked (a hint: the table says what).
+let STATION_SAID_NOTED : AtomicInt = AtomicInt::new(0)
+
+fn mark_station_notice(text : String) -> String {
+  if text.ends_with(STATION_NOTICE_MARK) { text } else { text + STATION_NOTICE_MARK }
+}
+
+// Writes the station's words `text` to `thread` for `session` and notes them to be said in its platform thread:
+// their number and `ts`.
+fn station_says_in_tx(
+  t : sql_db::Db,
+  session : String,
+  thread : Int64,
+  text : String,
+  at : Int64,
+  notice : Option[station_store::EntryNotice] = None,
+  deliver_to : Array[String] = [],
+) -> Result[(Int64, String), sql_db::SqlError] {
+  let msg = station_store::NewMessage::{
+    thread, ts: None, author_kind: "station", author: "station", agent_identity: None, text: Some(text),
+    attachments: None, quotes: None, declared: None, client: None, card: None, options: None, proposal: None, at,
+  }
+  let (n, _) = station_store::insert_message_in_tx(t, msg, deliver_to=deliver_to, notice=notice)?
+  note_station_said_in_tx(t, thread, n, session)?
+  Ok((n, station_store::format_message_ts(at, n)))
+}
+
+// The actor's connection says what it writes through `station_says_in_tx` (made once as it opens): a connection with
+// no such table (a pool's) notes nothing, its writer telling the actor after it commits.
+fn open_station_said(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  let _ = db.run("CREATE TEMP TABLE IF NOT EXISTS station_said(thread INTEGER NOT NULL, n INTEGER NOT NULL, session TEXT NOT NULL)", [])?
+  Ok(())
+}
+
+// Notes entry `(thread, n)` the station wrote in this transaction to be said in its platform thread (for a writer that
+// keeps more of the entry than `station_says_in_tx` takes; "" for `session`: the thread's first).
+fn note_station_said_in_tx(t : sql_db::Db, thread : Int64, n : Int64, session : String) -> Result[Unit, sql_db::SqlError] {
+  match t.run("INSERT INTO temp.station_said(thread, n, session) VALUES(?1, ?2, ?3)", [sql_db::int64_to_json(thread), sql_db::int64_to_json(n), base_codec::json_str(session)]) {
+    Ok(_) => { STATION_SAID_NOTED.store(1); Ok(()) }
+    Err(e) if e.message.contains("no such table") => Ok(())
+    Err(e) => Err(e)
+  }
+}
+
+// What the actor's connection noted, taken: `(thread, n, session)`. Nothing is read while nothing was noted.
+fn take_station_said(db : sql_db::Db) -> Array[(Int64, Int64, String)] {
+  let out : Array[(Int64, Int64, String)] = []
+  if STATION_SAID_NOTED.load() == 0 { return out }
+  STATION_SAID_NOTED.store(0)
+  // (taken and let go of in one transaction: a note is either still there or handed on, never both or neither)
+  let taken = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for r in t.all("SELECT thread, n, session FROM temp.station_said ORDER BY rowid", [])? {
+      match (sql_db::row_val(r, "thread"), sql_db::row_val(r, "n")) {
+        (Num(th, _), Num(n, _)) => out.push((th.to_int64(), n.to_int64(), text_column(r, "session")))
+        _ => ()
+      }
+    }
+    let _ = t.run("DELETE FROM temp.station_said", [])?
+    Ok(())
+  })
+  match taken { Ok(_) => out; Err(_) => [] }
+}
+
+// Words for a platform thread alone (`say_station_only`): the station's (`marked`), or an agent's kept already
+// (a vault card's words where the card itself goes to the app: vault_cards.pion).
+pub struct StationSaysOnly {
+  connect_id : String
+  surface : String
+  channel : String
+  thread_ts : String
+  workspace : String
+  session : String
+  text : String
+  marked : Bool
+}
+
+// Where the actor's notices go out from: the pool, the mesh and what a post to a connect's thread is given.
+struct StationSayer {
+  stop : host_runtime::CancelToken
+  pool : Option[WaitPool]
+  plane : Option[host_mesh::PlaneInbox]
+  stands : Option[Mutex[Map[String, String]]]
+}
+
+// The post saying entry `(thread, n)` in its platform thread, as `chat_post` would post it there; None where it stays
+// in the store: gone (a write rolled back), not the station's, or in a still.fail chat.
+fn station_said_post(db : sql_db::Db, owner : ConnectPoster, sayer : StationSayer, home_ws : String, thread : Int64, n : Int64, session : String) -> Option[ConnectPostJob] {
+  let entry = match db.first("SELECT text FROM entries WHERE thread=?1 AND n=?2 AND author_kind='station'", [sql_db::int64_to_json(thread), sql_db::int64_to_json(n)]) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let text = text_column(entry, "text")
+  if text.trim() == "" { return None }
+  match thread_post_place(db, thread, session) {
+    Some(p) => station_post_job(owner, sayer, home_ws, p.surface, p.connect_id, p.channel, p.thread_ts, p.workspace, p.session, thread, text)
+    None => None
+  }
+}
+
+// Where a post to `thread` goes for `session` ("": the thread's first): its surface, connect, channel and thread, the
+// session's workspace; the post's words left to say.
+fn thread_post_place(db : sql_db::Db, thread : Int64, session : String) -> Option[StationSaysOnly] {
+  let row = match db.first(
+    "SELECT t.surface, t.channel, t.thread_ts, m.session AS said_by, COALESCE(m.connect, '') AS tconnect, COALESCE(s.connect, '') AS sconnect, COALESCE(s.ws, '') AS workspace FROM threads t LEFT JOIN thread_sessions m ON m.rowid = COALESCE((SELECT rowid FROM thread_sessions WHERE thread = t.id AND session = ?2), (SELECT rowid FROM thread_sessions WHERE thread = t.id ORDER BY rowid LIMIT 1)) LEFT JOIN sessions s ON s.key = m.session WHERE t.id = ?1",
+    [sql_db::int64_to_json(thread), base_codec::json_str(session)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let tconnect = text_column(row, "tconnect")
+  Some(StationSaysOnly::{
+    connect_id: if tconnect != "" { tconnect } else { text_column(row, "sconnect") },
+    surface: text_column(row, "surface"), channel: text_column(row, "channel"), thread_ts: text_column(row, "thread_ts"),
+    workspace: text_column(row, "workspace"), session: if session != "" { session } else { text_column(row, "said_by") },
+    text: "", marked: true,
+  })
+}
+
+// A post of the station's words `text` to the thread `(channel, tts)` of connect `connect_id` (its `surface`), for
+// `session` (none for a thread no session holds yet) of workspace `ws` (its id: `sessions.ws`, none for the home's; words
+// alone, so no session directory is staged from); None where the surface is no platform's.
+fn station_post_job(owner : ConnectPoster, sayer : StationSayer, home_ws : String, surface : String, connect_id : String, channel : String, tts : String, ws : String, session : String, thread : Int64, text : String, mark~ : Bool = true) -> Option[ConnectPostJob] {
+  let is_slack = surface.starts_with("slack:")
+  let is_feishu = surface.starts_with("feishu:")
+  let is_comma = surface.starts_with("comma:")
+  let is_group = surface.starts_with("group:")
+  let is_weixin = surface.starts_with("weixin:")
+  let is_telegram = surface.starts_with("telegram:")
+  let is_plugin = surface.starts_with("plugin:")
+  if !(is_slack || is_feishu || is_comma || is_group || is_weixin || is_telegram || is_plugin) { return None }
+  if connect_id == "" || connect_id == "chat" || channel == "" { return None }
+  let want_ws = if ws != "" { ws } else { home_ws }
+  Some(ConnectPostJob::{
+    stop: sayer.stop, plane: sayer.plane, stands: sayer.stands, drive_state: None, data: owner.data, box: owner.box,
+    comma_bridge: owner.comma_bridge.clone(), group_bridge: owner.group_bridge.clone(), session, connect_id, want_ws,
+    home_ws, is_slack, is_comma, is_group, is_weixin, is_telegram, is_plugin, session_workspace: "", channel,
+    reply_ts_opt: Some(tts), explicit_reply_to: None, edit_ts_opt: None, can_fold_opening: false, existing_tid: thread,
+    to: channel + "/" + tts, text: if mark { mark_station_notice(text) } else { text }, files: [].to_imm(), card_raw: None, slack_card_raw: None,
+    kind: "", state: "", why: "", about: None, turn_id: "", identity: "", is_progress: false, args_str: "{}", signin: None,
+    rid: "null", done: host_http::Pending::waiting(Channel::new(1)),
+  })
+}
+
+// The pool takes a post of the station's words; one it cannot take is let go, said in the log.
+fn submit_station_post(w : World, sayer : StationSayer, job : ConnectPostJob) -> Unit {
+  let taken = match sayer.pool {
+    Some(pool) => pool.submit(Job::StationSaysOut(job))
+    None => { run_station_says_out(w, job); true }
+  }
+  if !taken { io_eprintln(w, "station notice not said in its thread: the connect pool is full") }
+}
+
+// Words said in a platform thread as `Request::StationSaysOnly` asks: the station's kept nowhere (hub.ts: a chat that
+// could not be begun, the link a new chat is followed at), or an agent's the asker kept.
+fn say_station_only(w : World, actor : TurnOwner, sayer : StationSayer, said : StationSaysOnly) -> Unit {
+  let owner = actor.poster()
+  let home_ws = home_workspace(w, owner.data).unwrap_or("")
+  match station_post_job(owner, sayer, home_ws, said.surface, said.connect_id, said.channel, said.thread_ts, said.workspace, said.session, 0L, said.text, mark=said.marked) {
+    Some(job) => submit_station_post(w, sayer, job)
+    None => ()
+  }
+}
+
+// Hands what was said to the pool, each once; one the pool cannot take is let go, said in the log.
+fn say_station_said(w : World, db : sql_db::Db, actor : TurnOwner, sayer : StationSayer, said : Array[(Int64, Int64, String)]) -> Unit {
+  if said.length() == 0 { return }
+  let owner = actor.poster()
+  let home_ws = home_workspace(w, owner.data).unwrap_or("")
+  for item in said {
+    let (thread, n, session) = item
+    match station_said_post(db, owner, sayer, home_ws, thread, n, session) {
+      Some(job) => submit_station_post(w, sayer, job)
+      None => ()
+    }
+  }
+}
+
+// On the pool: the notice said in its platform thread, or why not in the log.
+fn run_station_says_out(w : World, job : ConnectPostJob) -> Unit {
+  if host_runtime::cancelled(job.stop) { return }
+  match post_to_connect_thread(w, job, []).res {
+    Ok(_) => ()
+    Err(e) => io_eprintln(w, "station notice not said in " + job.to + " (" + job.connect_id + "): " + e)
+  }
+}
+
+// A message no chat could be begun for, as hub.ts says it in its thread (`station.slack.sessionFailed`): only where the
+// thread has no chat that answers it. WeChat's is not said: its cursor is held for the message to be taken again.
+fn say_session_failed(w : World, db : sql_db::Db, owner : TurnOwner, ev : host_connects::ConnectInboundEvent, error : String) -> Unit {
+  if ev.kind == "weixin" || ev.channel == "" { return }
+  match db.first(
+    "SELECT 1 FROM threads t JOIN thread_sessions m ON m.thread = t.id AND m.left_at IS NULL WHERE t.surface = ?1 AND t.channel = ?2 AND t.thread_ts = ?3 LIMIT 1",
+    [base_codec::json_str(ev.surface), base_codec::json_str(ev.channel), base_codec::json_str(ev.thread_ts)],
+  ) {
+    Ok(None) => ()
+    _ => return
+  }
+  let words = host_upkeep::config_lang(w, owner.data)
+  let text = "⚠️ " + words.tr("station.slack.sessionFailed", [("error", error)])
+  // (sent to its own mailbox, woken as every sender wakes it: a request with no wake waits behind the next one)
+  if owner.box.try_send(Request::StationSaysOnly(StationSaysOnly::{ connect_id: ev.connect_id, surface: ev.surface, channel: ev.channel, thread_ts: ev.thread_ts, workspace: ev.workspace, session: "", text, marked: true })) { wake() }
+}
+
+// Where a new chat of a connect not of one session is followed, said first in its thread (hub.ts: in Slack's link
+// form, WeChat's own; Feishu, Comma and group say none).
+fn say_new_session_link(w : World, db : sql_db::Db, owner : TurnOwner, desc : base_codec::Json, ev : host_connects::ConnectInboundEvent, made : Array[String], now : Int64) -> Unit {
+  if made.length() == 0 || field(desc, "mode") == "single-session" { return }
+  let slack = ev.surface.starts_with("slack:")
+  if !slack && !ev.surface.starts_with("weixin:") { return }
+  let label = host_upkeep::config_lang(w, owner.data).tr("station.slack.viewSession", [])
+  for key in made {
+    match session_page_for(owner.data, db, key, (now / 1000L).to_double()) {
+      Some(link) => {
+        let text = if slack { "<" + link + "|" + label + ">" } else { label + ": " + link }
+        if owner.box.try_send(Request::StationSaysOnly(StationSaysOnly::{ connect_id: ev.connect_id, surface: ev.surface, channel: ev.channel, thread_ts: ev.thread_ts, workspace: ev.workspace, session: key, text, marked: true })) { wake() }
+      }
+      None => ()
+    }
+  }
+}

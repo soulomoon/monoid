@@ -1,0 +1,1496 @@
+import "base_codec"
+import "crypto"
+import "protocol"
+import "effect"
+import "sqlite_shell"
+import "store"
+import "sql"
+
+fn tl_ask(core : ClientCore, rt : effect::Runtime, fs : FileStation, path : String = "GET /threads?archived=0") -> Array[Bool] {
+  tl_ask_at(core, rt, fs, path, DL_ST, core.events.heard_epoch())
+}
+
+fn tl_ask_at(core : ClientCore, rt : effect::Runtime, fs : FileStation, path : String, st : String, epoch : Int) -> Array[Bool] {
+  let answers : Array[Bool] = []
+  let link = core.history_link(st)
+  core.read_threads_list(st, core.history_fence(st, link.sweep), link.lists_turn, Some(epoch), 0,
+    fn(ok : Bool) -> Unit { answers.push(ok) })
+  let _ = rt.run_ready()
+  hrb_must(fs.waiting() == 1 && fs.seen[fs.next] == path, "one list request " + path)
+  answers
+}
+
+fn tl_told(core : ClientCore) -> Bool {
+  for ev in core.outbox.take() {
+    match ev {
+      CoreEvent::OverlayApplied(st, _, "history_threads") if st == DL_ST => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+fn tl_hash(core : ClientCore) -> String {
+  let pieces : Array[String] = []
+  for q in ["SELECT id, listed, last, read, unread, json FROM thread WHERE station=? ORDER BY id", "SELECT thread, session FROM thread_member WHERE station=? ORDER BY thread, session", "SELECT list FROM list WHERE station=? ORDER BY list"] {
+    for row in pcb_ok(core.db.all(q, params=[base_codec::json_str(DL_ST)])) {
+      pieces.push(base_codec::json_stringify(base_codec::json_arr(row)))
+    }
+  }
+  crypto::sha256_hex(pieces.join("\n").to_bytes())
+}
+
+/// Mirror changedOf on the station. Only send rows that the request did not match.
+fn tl_response(request : Bytes, rows : Array[base_codec::Json], count : Int) -> Bytes {
+  let body = nr_json(bytes_to_str(request))
+  let held = match base_codec::json_get(body, "held") { Some(o) => o; None => panic("missing held") }
+  let order : Array[base_codec::Json] = []
+  let sent : Array[base_codec::Json] = []
+  for row in rows {
+    let id = thread_row_id(row).unwrap_or(-1)
+    order.push(base_codec::json_int(id))
+    if j_str(held, id.to_string()) != protocol::digest(row) { sent.push(row) }
+  }
+  hrb_must(sent.length() == count, "number of changed rows")
+  base_codec::json_stringify(base_codec::json_obj([("order", base_codec::json_arr(order)), ("rows", base_codec::json_arr(sent))])).to_bytes()
+}
+
+fn tl_rows(n : Int, changed : Bool) -> Array[base_codec::Json] {
+  let rows : Array[base_codec::Json] = []
+  let text = b5a_repeat("payload ", 160)
+  for i in 1..=n {
+    let key = i.to_string()
+    let member = if i == 1 && changed { "new" } else { "s" + key }
+    rows.push(nr_json("{\"id\":" + key + ",\"sessions\":[{\"session\":\"" + member + "\"}],\"surface\":\"chat\",\"lastMessage\":{\"text\":\"" + text + "\"},\"last\":9,\"read\":4,\"unread\":5}"))
+  }
+  rows
+}
+
+test "thread list reads changes after the first list and yields while it makes digests" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let requests : Array[Bytes] = []
+  let tr = fs.transport()
+  core.attach_station_transport(DL_ST, StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      requests.push(b)
+      (tr.request_k)(m, p, h, b, k)
+    },
+    stream_k: tr.stream_k,
+  }, workspace=OPS_WS)
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  let ref_rt = effect::Runtime::new()
+  let ref_sh = sqlite_shell::SqliteShell::new(ref_rt)
+  let reference = dk_open(ref_rt, ref_sh, FileStation::new())
+  let link = core.history_link(DL_ST)
+  for phase in 0..<4 {
+    let rows = tl_rows(if phase == 3 { 129 } else { 130 }, phase >= 2)
+    let whole = base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes()
+    link.lists_turn += 1
+    let _ = core.events.heard_reading()
+    let answers = tl_ask(core, rt, fs, path=if phase == 0 { "GET /threads?archived=0" } else { "POST /changed/threads?archived=0" })
+    let request = requests[phase]
+    if phase > 0 {
+      let headers = fs.seen_headers[phase]
+      hrb_must(headers.contains(("content-type", "application/json")) && headers.contains(("stillfail-reads", "1")), "read headers")
+    }
+    let reply = if phase == 0 { whole } else { tl_response(request, rows, if phase == 2 { 1 } else { 0 }) }
+    let gen = core.db.table_generation("thread")
+    sh.ran.clear()
+    fs.reply(200, [], reply)
+    if phase == 0 {
+      let _ = rt.run_ready_while(fn() -> Bool { answers.length() == 0 })
+      hrb_must(answers == [true] && link.thread_held.is_none(), "first value before hashing")
+      let ran = [false]
+      let slices = [0]
+      let _ = rt.run_ready_while(fn() -> Bool {
+        if rt.last_task_name() == "thread-digests" { slices[0] += 1 }
+        slices[0] == 0
+      })
+      hrb_must(slices[0] == 1 && link.thread_held.is_none(), "one turn has run")
+      let mark = rt.ready_mark()
+      let _ = rt.fork_quiet_named("app-viewer", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+        ran[0] = core.viewer_role().length() > 0 && link.thread_held.is_none()
+        done(effect::Exit::Succeeded(()))
+      })
+      let _ = rt.run_ready_from(mark)
+      hrb_must(ran[0], "app runs between digest slices")
+      let _ = rt.run_ready_while(fn() -> Bool {
+        if rt.last_task_name() == "thread-digests" { slices[0] += 1 }
+        true
+      })
+      hrb_must(slices[0] >= 3, "digest work split across turns")
+    } else {
+      let _ = rt.run_ready()
+      hrb_must(request.length() + reply.length() < whole.length(), "smaller exchange")
+      for q in sh.ran {
+        hrb_must(!q.starts_with("SELECT id, last, read, unread, json FROM thread"), "no whole thread read")
+      }
+      if phase == 1 {
+        hrb_must(gen == core.db.table_generation("thread") && !sh.ran.contains("COMMIT"), "no write on a match")
+      } else {
+        hrb_must(core.db.table_generation("thread") == gen + 1L, "one thread changed")
+      }
+    }
+    hrb_must(answers == [true] && link.thread_held.is_some(), "successful publication")
+    hrb_must(tl_told(core) == (phase != 1), "tell only on a change")
+    hrb_must(reference.events.put_threads_listed(rows), "reference whole list")
+    hrb_must(tl_hash(reference) == tl_hash(core), "same rows, members and marker")
+  }
+  // A late answer on the old stream can neither withdraw a row nor start a fallback.
+  let before = tl_hash(core)
+  link.lists_turn += 1
+  let stale = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+  core.events.stream_numbered()
+  fs.reply(200, [], "{\"order\":[],\"rows\":[]}".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(stale == [false] && fs.waiting() == 0 && !tl_told(core) && before == tl_hash(core), "old stream")
+  core.stop()
+  reference.stop()
+  sh.dispose()
+  ref_sh.dispose()
+}
+
+test "thread list keeps confirmed reads of missing rows until this answer only" {
+  for race in ["end", "partial", "put", "pending", "rollback", "delete"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let fs = FileStation::new()
+    let core = dk_open(rt, sh, fs)
+    core.chat_sub_targets.set(1L, (DL_ST, None))
+    let _ = core.events.heard_reading()
+    let answers = tl_ask(core, rt, fs)
+    match race {
+      "put" | "pending" => {
+        core.live = true
+        let _ = pcb_ok(core.read_thread_reconciled(DL_ST, 7, 9))
+        let _ = rt.run_ready()
+        hrb_must(fs.seen.length() == 2 && fs.seen[1] == "PUT /threads/7/read", "read overtakes list")
+        if race == "put" {
+          let put = fs.held[1]
+          put(effect::Exit::Succeeded(HttpReply::{status: 200, headers: [], body: "{\"n\":9}".to_bytes()}))
+          let _ = rt.run_ready()
+        }
+      }
+      "rollback" => {
+        let _ = pcb_ok(core.db.flush_soon())
+        sh.ran.clear()
+        sh.fail_commits = 1
+        hrb_must(store::update_thread_read(core.db, DL_ST, 7, 9, 0) is sql::SqlResult::Err(_), "read commit fails")
+        hrb_must(sh.fail_commits == 0 && sh.ran.contains(store::sql_thread_set_read_zero_unread()) && sh.ran.contains("ROLLBACK"), "rollback after absent read")
+      }
+      _ => {
+        if race == "delete" { nr_told(core, [("thread-removed", "{\"id\":7}")]) }
+        let gen = core.db.table_generation("thread")
+        nr_told(core, [("read", "{\"thread\":7,\"n\":9}"), ("read", "{\"thread\":7,\"n\":6}")])
+        hrb_must(gen == core.db.table_generation("thread"), "absent read did not write thread")
+      }
+    }
+    hrb_must(pcb_ok(store::get_thread(core.db, DL_ST, 7)).is_none(), "no invented row")
+    let last = if race == "partial" { "12" } else { "9" }
+    let body = "[{\"id\":7,\"last\":" + last + ",\"read\":1,\"unread\":4},{\"id\":8}]"
+    fs.reply(200, [], body.to_bytes())
+    let _ = rt.run_ready()
+    let ok = race != "rollback"
+    hrb_must(answers == [ok] && tl_told(core) == ok, "publish only after commit " + race)
+    hrb_must(pcb_ok(store::get_thread(core.db, DL_ST, 8)).is_some() == ok, "unrelated key " + race)
+    match pcb_ok(store::get_thread(core.db, DL_ST, 7)) {
+      None => hrb_must(!ok || race == "delete", "delete wins " + race)
+      Some(row) => {
+        hrb_must(ok && race != "delete", "no revival")
+        hrb_must(row.read == Some(if race == "pending" { 1 } else { 9 }), "confirmed maximum " + race)
+        hrb_must(row.unread == Some(if race == "partial" || race == "pending" { 4 } else { 0 }), "no subtraction " + race)
+        hrb_must(core.read_recovery.summary_due.contains(rr_thread_key(DL_ST, 7)) == (race == "partial"), "partial needs summary " + race)
+      }
+    }
+    if ok && race != "pending" {
+      match core.history_link(DL_ST).thread_held {
+        Some(h) => hrb_must(!h.sums.contains(7) && h.sums.contains(8), "offer only exact rows")
+        None => panic("thread list: no digest for the other row")
+      }
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+test "thread list measures work for writes on a different station" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let db = core.db
+  let _ = pcb_ok(db.run("WITH RECURSIVE ns(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ns WHERE n<130) INSERT INTO thread (station, id, listed, last, json) SELECT 'foreign', n, 1, 1, '{}' FROM ns"))
+  let slots = db.row_caches.length()
+  let other = match store::watch_thread_list(db, "foreign") { Some(w) => w; None => panic("other watch") }
+  let active = match store::watch_thread_list(db, DL_ST) { Some(w) => w; None => panic("active watch") }
+  let gen = db.table_generation("thread")
+  for n in 1..=130 { store::history_raise_last(db, "foreign", n, 2) }
+  hrb_must(db.table_generation("thread") == gen + 130L, "all writes observed")
+  store::thread_missing_read(db, DL_ST, 7, 9)
+  let writes = match store::thread_since(db, DL_ST, gen) { Some(w) => w; None => panic("lost range") }
+  hrb_must(writes.rows.length() == 0 && writes.water.length() == 0, "only the other station changed")
+  hrb_must(active.finish() && writes.absent.get(7) == Some(9), "retained missing read")
+  active.release()
+  hrb_must(store::thread_covered(db, "foreign", gen), "one reader left")
+  other.release()
+  hrb_must(db.row_caches.length() == slots, "released both stations")
+  for i in 0..<8 {
+    let st = "idle" + i.to_string()
+    match store::watch_thread_list(db, st) {
+      Some(w) => w.release()
+      None => panic("no watch")
+    }
+  }
+  hrb_must(db.row_caches.length() == slots, "no slots retained")
+  core.stop()
+  sh.dispose()
+}
+
+fn tl_snapshot(core : ClientCore, pos : String) -> Unit {
+  let ev = core.events
+  ev.stream_numbered()
+  ev.set_state(ConnectionState::Connected)
+  let epoch = ev.heard_reading()
+  ev.cursor.heard(pos)
+  ev.heard_list_read("chats", epoch, true)
+  ev.heard_list_read("marks", epoch, true)
+  core.history_stream_opened(DL_ST)
+  let _ = core.rt.run_ready()
+}
+
+test "thread list keeps the cursor owed across conflicts until a new stream reconciles" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let ev = core.events
+  let link = core.history_link(DL_ST)
+  let _ = pcb_ok(core.db.run("INSERT INTO entry (station, thread, n, json) VALUES (?, 7, 1, '{}'), (?, 8, 1, '{}')", params=[base_codec::json_str(DL_ST), base_codec::json_str(DL_ST)]))
+  tl_snapshot(core, "af.1")
+  hrb_must(fs.waiting() == 2 && fs.seen[fs.next + 1] == "GET /sessions", "two lists")
+  for i in 0..=HISTORY_RETRIES {
+    let path = if i == 0 { "GET /threads?archived=0" } else { "POST /changed/threads?archived=0" }
+    hrb_must(fs.waiting() > 0 && fs.seen[fs.next] == path, "retry " + i.to_string() + " " + fs.seen.join(" "))
+    let replacement = nr_json("{\"id\":7,\"last\":1,\"title\":\"" + i.to_string() + "\"}")
+    hrb_must(ev.put_thread_one(replacement, listed=Some(1)), "replacement")
+    let answer = if i == 0 { "[{\"id\":8,\"last\":1}]" } else { "{\"order\":[8],\"rows\":[]}" }
+    fs.reply(200, [], answer.to_bytes())
+    if i == 0 {
+      hrb_must(link.lists_left == 1 && link.lists_came, "publish the other row")
+      fs.reply(200, [], "[]".to_bytes())
+    }
+    let _ = rt.run_ready()
+    hrb_must(link.lists_left == 0 && !ev.cursor.busy() && ev.cursor.has_owed() && ev.heard_needs_refresh(), "retry remains owed")
+    hrb_must(store::heard_read(core.db, ev.workspace, ev.heard_address()).is_none(), "cannot resume past a conflict")
+    let listed = pcb_ok(core.db.all("SELECT id FROM thread WHERE station = ? AND listed = 1", params=[base_codec::json_str(DL_ST)]))
+    hrb_must(listed.length() == 2, "preserve both changes")
+    rt.advance(retry_after_ms(i))
+    let _ = rt.run_ready()
+  }
+  hrb_must(fs.waiting() == 0 && ev.heard_needs_refresh(), "exhausted with no cursor")
+  ev.set_state(ConnectionState::Disconnected("lost"))
+  tl_snapshot(core, "af.2")
+  hrb_must(fs.waiting() == 2 && fs.seen[fs.next] == "POST /changed/threads?archived=0", "refresh after reconnect")
+  fs.reply(200, [], "{\"order\":[8],\"rows\":[]}".to_bytes())
+  fs.reply(200, [], "[]".to_bytes())
+  let _ = rt.run_ready()
+  let listed = pcb_ok(core.db.all("SELECT id FROM thread WHERE station = ? AND listed = 1", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(listed.length() == 1 && sql::col_int(listed[0], 0) == 8, "unlisted after convergence")
+  hrb_must(!ev.heard_needs_refresh() && store::heard_read(core.db, ev.workspace, ev.heard_address()) == Some("af.2"), "only the new position was saved")
+  core.stop()
+  sh.dispose()
+}
+
+test "thread list leaves the cursor owed on rollback and pays it on retry" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let ev = core.events
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  tl_snapshot(core, "af.3")
+  hrb_must(fs.waiting() == 2 && fs.seen[fs.next] == "GET /threads?archived=0", "first requests")
+  let _ = pcb_ok(core.db.flush_soon())
+  core.events.clear_mirror_commit_timer()
+  let before = tl_hash(core)
+  sh.ran.clear()
+  let armed = [true]
+  core.db.observe_writes(fn(stmt : String) -> Unit {
+    if armed[0] && stmt == "INSERT OR IGNORE INTO list(station, list) VALUES (?1, 'threads'), (?1, 'attachmentRevisions')" {
+      armed[0] = false
+      sh.fail_commits = 1
+    }
+  })
+  fs.reply(200, [], "[{\"id\":7}]".to_bytes())
+  hrb_must(!armed[0] && sh.fail_commits == 0 && sh.ran.contains("ROLLBACK") && sh.ran.contains("INSERT OR IGNORE INTO list(station, list) VALUES (?1, 'threads'), (?1, 'attachmentRevisions')"), "rolled back the marker and row")
+  hrb_must(tl_hash(core) == before && !tl_told(core), "nothing published")
+  fs.reply(200, [], "[]".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(ev.cursor.has_owed() && store::heard_read(core.db, ev.workspace, ev.heard_address()).is_none(), "cursor owed")
+  rt.advance(retry_after_ms(0))
+  let _ = rt.run_ready()
+  hrb_must(fs.waiting() == 1 && fs.seen[fs.next] == "GET /threads?archived=0", "one whole retry")
+  fs.reply(200, [], "[]".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(!ev.heard_needs_refresh() && store::heard_read(core.db, ev.workspace, ev.heard_address()) == Some("af.3") && tl_told(core), "paid at first marker")
+  core.stop()
+  sh.dispose()
+}
+
+test "thread list reconnects over the event stream and skips both lists on resume" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let handle = pcb_ok(store::open_account_db(sh.sh, DK_ACCT))
+  let db = handle.db
+  let station = OPS_WS + "/st-res"
+  let st = ResumedStation::new()
+  let core = rs_core(rt, db, st)
+  let _ = pcb_ok(db.run("INSERT INTO entry (station, thread, n, json) VALUES (?, 7, 1, '{}')", params=[base_codec::json_str(station)]))
+  let tr = st.transport()
+  let rows = [nr_json("{\"id\":7,\"last\":1,\"read\":1,\"unread\":0}")]
+  core.attach_station_transport(station, StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if p == "/threads?archived=0" || p == "/changed/threads?archived=0" {
+        st.seen.push(m + " " + p)
+        let body = if p == "/threads?archived=0" { base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes() } else { tl_response(b, rows, 0) }
+        k(effect::Exit::Succeeded(HttpReply::{status: 200, headers: [], body}))
+      } else {
+        (tr.request_k)(m, p, h, b, k)
+      }
+    },
+    stream_k: tr.stream_k,
+  }, workspace=OPS_WS, event_stream=Some(st.event_stream()))
+  let log_stream = fn(deadline : Int64) -> Unit {
+    let state = match core.events.connection_state() {
+      ConnectionState::Connected => "connected"
+      ConnectionState::Connecting => "connecting"
+      ConnectionState::Disconnected(reason) => "disconnected " + reason
+      ConnectionState::Reconnecting(ms) => "reconnecting " + ms.to_string()
+    }
+    let paths : Array[String] = []
+    for opened in st.streams { paths.push(opened.path) }
+    cw_say("now=" + rt.now().to_string() + " deadline=" + deadline.to_string() + " streams=" +
+      st.streams.length().to_string() + " state=" + state + " paths=" + paths.join(" | "))
+  }
+  core.start()
+  let _ = rt.run_ready()
+  for i in 0..<3 {
+    hrb_must(st.streams.length() == i + 1, "event stream " + i.to_string())
+    let stream = st.streams[i]
+    if i > 0 { hrb_must(stream.path.contains("since=af." + i.to_string()), "resume from saved position") }
+    let pos = "af." + (i + 1).to_string()
+    if i == 2 {
+      (stream.on_headers)([("stillfail-resumed", "1")])
+    } else {
+      (stream.on_headers)([("content-type", "text/event-stream")])
+    }
+    (stream.on_chunk)(("id: " + pos + "\nevent: overview\ndata: {}\n\n").to_bytes())
+    let _ = rt.run_ready()
+    hrb_must(rs_count(st, "GET /threads?archived=0") == 1, "one whole read " + st.seen.join(" "))
+    hrb_must(rs_count(st, "POST /changed/threads?archived=0") == (if i == 0 { 0 } else { 1 }), "one delta read")
+    hrb_must(rs_count(st, "GET /sessions") == (if i == 0 { 1 } else { 2 }), "sessions on snapshots only")
+    hrb_must(!core.events.heard_needs_refresh() && store::heard_read(db, OPS_WS, station) == Some(pos), "paid cursor " + pos)
+    hrb_must(core.history_link(station).thread_held.is_some(), "digests available")
+    if i < 2 {
+      (stream.k)(effect::Exit::Succeeded(()))
+      let _ = rt.run_ready()
+      // Draining ready work registers the reconnect sleep without moving the test clock.
+      let delay = match core.events.connection_state() {
+        ConnectionState::Reconnecting(ms) => ms
+        _ => { log_stream(-1L); panic("expected reconnect backoff") }
+      }
+      let deadline = rt.now() + delay.to_int64()
+      log_stream(deadline)
+      hrb_must(delay == (if i == 0 { 2000 } else { 4000 }), "two consecutive brief streams")
+      rt.advance(delay - 1)
+      let _ = rt.run_ready()
+      log_stream(deadline)
+      hrb_must(rt.now() == deadline - 1L && st.streams.length() == i + 1, "no early reconnect")
+      rt.advance(1)
+      let _ = rt.run_ready()
+      log_stream(deadline)
+      hrb_must(rt.now() == deadline && st.streams.length() == i + 2, "exactly one reconnect at the deadline")
+      hrb_must(st.streams[i + 1].path.contains("since=" + pos), "new stream resumes from the last paid cursor")
+    }
+  }
+  core.stop()
+  sh.dispose()
+}
+
+test "thread list keeps the legacy GET and missing read without trusting unverified digests" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  core.db.verified_tables.remove("station_fit")
+  let answers = tl_ask(core, rt, fs)
+  nr_told(core, [("read", "{\"thread\":7,\"n\":9}")])
+  fs.reply(200, [], "[{\"id\":7,\"last\":9,\"read\":1,\"unread\":4}]".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(answers == [true] && core.history_link(DL_ST).thread_held.is_none(), "no held on unverified database")
+  match pcb_ok(store::get_thread(core.db, DL_ST, 7)) {
+    Some(t) => hrb_must(t.read == Some(9) && t.unread == Some(0), "temporary mark")
+    None => panic("missing row")
+  }
+  core.stop()
+  sh.dispose()
+}
+
+test "thread list falls back once, rejects bad whole rows and backs off only on no route" {
+  for race in ["route", "missing", "duplicate", "bad", "stale", "heard", "auth", "revoked", "turn", "station", "account"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let fs = FileStation::new()
+    let core = dk_open(rt, sh, fs)
+    let link = core.history_link(DL_ST)
+    let seed = tl_ask(core, rt, fs)
+    fs.reply(200, [], "[{\"id\":1},{\"id\":1,\"last\":11},{\"id\":2}]".to_bytes())
+    let _ = rt.run_ready()
+    hrb_must(seed == [true], "first list")
+    let before = tl_hash(core)
+    link.lists_turn += 1
+    let answers = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+    match race {
+      "route" => fs.reply(404, [], "{\"error\":\"no route POST /changed/threads\"}".to_bytes())
+      "duplicate" => fs.reply(200, [], "{\"order\":[1,1],\"rows\":[]}".to_bytes())
+      _ => fs.reply(200, [], "{\"order\":[3],\"rows\":[]}".to_bytes())
+    }
+    let _ = rt.run_ready()
+    hrb_must(fs.waiting() == 1 && fs.seen[fs.next] == "GET /threads?archived=0" && answers.length() == 0, "one whole fallback")
+    match race {
+      "stale" => core.events.stream_numbered()
+      "heard" => { let _ = core.events.heard_reading() }
+      "auth" => { let _ = core.auth.bump_workspace(OPS_WS) }
+      "turn" => link.lists_turn += 1
+      "station" => core.history.drop_stations([DL_ST])
+      "account" => core.clear_account_scoped_runtime_state()
+      "revoked" => {
+        let cred = core.membership.bump_cred_epoch(OPS_WS)
+        let _ = core.membership.install_pending_auth_confirm(OPS_WS, core.auth.workspace_auth_gen(OPS_WS).to_int64() + 1L, cred)
+        let _ = core.auth.bump_workspace(OPS_WS)
+      }
+      _ => ()
+    }
+    let body = if race == "bad" { "[{\"id\":3},{\"id\":2147483648}]" } else { "[]" }
+    fs.reply(200, [], body.to_bytes())
+    let _ = rt.run_ready()
+    hrb_must(fs.waiting() == 0 && link.thread_refused.is_some() == (race == "route"), "no second fallback or shared backoff")
+    if race == "route" || race == "duplicate" || race == "missing" {
+      hrb_must(answers == [true] && tl_hash(core) != before, "valid empty list")
+    } else {
+      hrb_must(!answers.contains(true) && tl_hash(core) == before, "invalid or superseded " + race)
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+test "thread list discards an answer after an unknown write or a change of handle state" {
+  for race in ["raw", "invalidate", "readonly", "close", "unverified"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let fs = FileStation::new()
+    let core = dk_open(rt, sh, fs)
+    let link = core.history_link(DL_ST)
+    let first = tl_ask(core, rt, fs)
+    fs.reply(200, [], "[{\"id\":7,\"read\":1,\"last\":12}]".to_bytes())
+    let _ = rt.run_ready()
+    hrb_must(first == [true] && link.thread_held.is_some(), "seed trusted list")
+    link.lists_turn += 1
+    let db = core.db
+    if race == "unverified" { db.verified_tables.remove("station_fit") }
+    let answers = tl_ask(core, rt, fs, path=if race == "unverified" { "GET /threads?archived=0" } else { "POST /changed/threads?archived=0" })
+    match race {
+      "close" => db.close()
+      "readonly" => db.set_read_only(true)
+      "invalidate" => db.invalidate_caches()
+      _ => hrb_must(pcb_ok(db.run("UPDATE thread SET read = 9 WHERE station = ? AND id = 7", params=[base_codec::json_str(DL_ST)])) == 1, "external write")
+    }
+    let gen = db.table_generation("thread")
+    sh.ran.clear()
+    let answer = if race == "unverified" { "[]" } else { "{\"order\":[],\"rows\":[]}" }
+    fs.reply(200, [], answer.to_bytes())
+    let _ = rt.run_ready()
+    hrb_must(!answers.contains(true) && link.thread_held.is_none() && gen == db.table_generation("thread"), "not applied " + race)
+    if race == "close" {
+      hrb_must(sh.ran.length() == 0, "no SQL after close")
+    } else {
+      let rows = pcb_ok(db.all("SELECT read FROM thread WHERE station = ? AND listed = 1", params=[base_codec::json_str(DL_ST)]))
+      let expected = if race == "unverified" || race == "raw" { 9 } else { 1 }
+      hrb_must(rows.length() == 1 && sql::col_int(rows[0], 0) == expected, "kept local row " + race)
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+test "thread list advances through repeated deletions and writes on another station" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let link = core.history_link(DL_ST)
+  let _ = pcb_ok(core.db.run("INSERT INTO thread (station, id, listed, last, json) VALUES ('other', 7, 1, 0, '{}')"))
+  for i in 1..=6 {
+    let _ = core.events.heard_reading()
+    link.lists_turn += 1
+    let answers = tl_ask(core, rt, fs, path=if i == 1 { "GET /threads?archived=0" } else { "POST /changed/threads?archived=0" })
+    nr_told(core, [("thread-removed", "{\"id\":7}"), ("read", "{\"thread\":7,\"n\":9}")])
+    for n in 1..=32 { store::history_raise_last(core.db, "other", 7, (i - 1) * 32 + n) }
+    let rows = "[{\"id\":7},{\"id\":8,\"last\":" + i.to_string() + "}]"
+    let answer = if i == 1 { rows } else { "{\"order\":[7,8],\"rows\":" + rows + "}" }
+    fs.reply(200, [], answer.to_bytes())
+    let _ = rt.run_ready()
+    hrb_must(answers == [true] && !core.events.cursor.has_owed(), "list not starved")
+    hrb_must(pcb_ok(store::get_thread(core.db, DL_ST, 7)).is_none(), "deletion wins")
+    match pcb_ok(store::get_thread(core.db, DL_ST, 8)) {
+      Some(t) => hrb_must(t.last == Some(i), "the other thread advances")
+      None => panic("expected a thread")
+    }
+  }
+  core.stop()
+  sh.dispose()
+}
+
+test "thread list protects members, merges cursors and unlists skipped keys" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let link = core.history_link(DL_ST)
+  let first = tl_ask(core, rt, fs)
+  fs.reply(200, [], "[{\"id\":7,\"last\":10,\"read\":1,\"unread\":2},{\"id\":8},{\"id\":9}]".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(first == [true], "seed list")
+  store::history_raise_last(core.db, DL_ST, 9, 10)
+  link.lists_turn += 1
+  let delta = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+  nr_told(core, [("read", "{\"thread\":7,\"n\":9}")])
+  store::history_raise_last(core.db, DL_ST, 7, 12)
+  hrb_must(core.events.put_thread_one(nr_json("{\"id\":10,\"sessions\":[{\"session\":\"new\"}],\"last\":10}")), "member ahead")
+  nr_told(core, [("read", "{\"thread\":10,\"n\":5}")])
+  fs.reply(200, [], "{\"order\":[7,8,10],\"rows\":[{\"id\":7,\"last\":11,\"read\":1,\"unread\":4},{\"id\":10,\"sessions\":[{\"session\":\"old\"}]}]}".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(delta == [true], "published")
+  match pcb_ok(store::get_thread(core.db, DL_ST, 7)) {
+    Some(t) => hrb_must(t.last == Some(12) && t.read == Some(9) && t.unread == Some(2), "local marks and count")
+    None => panic("missing thread")
+  }
+  let ps = [base_codec::json_str(DL_ST)]
+  let members = pcb_ok(core.db.all("SELECT session FROM thread_member WHERE station = ? AND thread = 10", params=ps))
+  hrb_must(members.length() == 1 && sql::col_text(members[0], 0) == "new", "new member stays")
+  let listed = pcb_ok(core.db.all("SELECT id FROM thread WHERE station = ? AND listed = 1 ORDER BY id", params=ps))
+  hrb_must(listed.length() == 3 && sql::col_int(listed[2], 0) == 10 && sql::col_int(listed[1], 0) == 8, "relist 10 and withdraw 9")
+  match link.thread_held {
+    Some(h) => hrb_must(h.sums.length() == 1 && h.sums.contains(8), "offer just the match")
+    None => panic("expected a partial set")
+  }
+  core.stop()
+  sh.dispose()
+}
+
+fn tl_read_at(core : ClientCore, st : String, fs : FileStation, pos : String, path : String) -> Array[Bool] {
+  let ev = match core.station_events(st) { Some(e) => e; None => panic("missing station") }
+  ev.stream_numbered()
+  ev.set_state(ConnectionState::Connected)
+  let epoch = ev.heard_reading()
+  ev.cursor.heard(pos)
+  for list in ["chats", "marks", "sessions"] { ev.heard_list_read(list, epoch, true) }
+  let link = core.history_link(st)
+  link.lists_turn += 1
+  tl_ask_at(core, core.rt, fs, path, st, epoch)
+}
+
+test "two in-flight thread lists survive unrelated maintenance but not an empty rollback" {
+  for action in ["step", "vacuum", "rollback"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let mocks = [FileStation::new(), FileStation::new()]
+    let core = dk_open(rt, sh, mocks[0])
+    let db = core.db
+    let stations = [DL_ST, OPS_WS + "/st2"]
+    core.attach_station_transport(stations[1], mocks[1].transport(), workspace=OPS_WS)
+    let p = [base_codec::json_str(DL_ST)]
+    hrb_must(pcb_ok(db.run("INSERT INTO log_use(kind,station,id,opened) VALUES('transcript',?,'trim',1)", params=p)) == 1, "seed maintenance row")
+    let whole = "[{\"id\":7,\"last\":0,\"read\":0}]".to_bytes()
+    for i in 0..<2 {
+      let seed = tl_read_at(core, stations[i], mocks[i], "af.1", "GET /threads?archived=0")
+      mocks[i].reply(200, [], whole)
+      let _ = rt.run_ready()
+      hrb_must(seed == [true] && core.history_link(stations[i]).thread_held.is_some(), "seed and digest")
+    }
+    let replies : Array[Array[Bool]] = []
+    for i in 0..<2 {
+      replies.push(tl_read_at(core, stations[i], mocks[i], "af.2", "POST /changed/threads?archived=0"))
+    }
+    let _ = pcb_ok(db.flush_soon())
+    let start = db.table_generation("thread")
+    for i in 0..<2 {
+      hrb_must(replies[i].length() == 0 && store::thread_covered(db, stations[i], start), "both posts in flight")
+    }
+    let rollback = action == "rollback"
+    if action == "step" {
+      let result = db.within_step(sql::budget(steps=Some(100000L)), fn(d : sql::Sql) -> sql::SqlResult[Int] {
+        d.run("DELETE FROM log_use WHERE kind = 'transcript' AND station = ? AND id = 'trim'", params=p)
+      })
+      match result {
+        sql::Within::Done(n) => hrb_must(n == 1 && pcb_ok(db.all("SELECT 1 FROM log_use WHERE station=? AND id='trim'", params=p)).length() == 0, "committed trim")
+        _ => panic("maintenance did not commit")
+      }
+    } else if rollback {
+      let _ = pcb_ok(db.exec("BEGIN IMMEDIATE"))
+      let _ = pcb_ok(db.exec("ROLLBACK"))
+    } else {
+      let _ = pcb_ok(db.exec("PRAGMA incremental_vacuum(1)"))
+    }
+    hrb_must((db.table_generation("thread") != start) == rollback, "thread generation " + action)
+    for fs in mocks { fs.reply(200, [], "{\"order\":[7],\"rows\":[]}".to_bytes()) }
+    let _ = rt.run_ready()
+    for i in 0..<2 {
+      let ev = match core.station_events(stations[i]) { Some(e) => e; None => panic("missing station") }
+      hrb_must(replies[i] == [!rollback] && ev.cursor.has_owed() == rollback && !ev.cursor.busy(), "list reply " + action)
+      hrb_must(store::heard_read(db, ev.workspace, ev.heard_address()) == (if rollback { None } else { Some("af.2") }), "heard " + action)
+    }
+    rt.advance(retry_after_ms(0) - 1)
+    let _ = rt.run_ready()
+    for fs in mocks { hrb_must(fs.seen.length() == 2, "no early retry") }
+    rt.advance(1)
+    let _ = rt.run_ready()
+    for fs in mocks {
+      if rollback {
+        hrb_must(fs.seen.length() == 3 && fs.seen[2] == "GET /threads?archived=0", "retry after rollback")
+        fs.reply(200, [], whole)
+      } else {
+        hrb_must(fs.seen.length() == 2, "no retry after " + action)
+      }
+    }
+    let _ = rt.run_ready()
+    for st in stations {
+      let ev = match core.station_events(st) { Some(e) => e; None => panic("missing station") }
+      hrb_must(!ev.heard_needs_refresh() && store::heard_read(db, ev.workspace, ev.heard_address()) == Some("af.2"), "settled")
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+fn tl_interrupt(db : sql::Sql, work : (sql::Sql) -> Unit) -> Unit {
+  let _ = pcb_ok(db.flush_soon())
+  let before = db.table_generation("other")
+  db.row_caches.set("test", (before, Map::new()))
+  db.list_caches.set("test", (before, []))
+  let result = db.within_step(sql::budget(steps=Some(30000L)), fn(d : sql::Sql) -> sql::SqlResult[Int] {
+    work(d)
+    match d.all("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM r WHERE x<100000) SELECT count(*) FROM r") {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(1)
+    }
+  })
+  match result {
+    sql::Within::Out(j) => hrb_must(j_str(j, "by") == "steps", "interrupted inside the step")
+    _ => panic("expected SQLite progress interruption")
+  }
+  hrb_must(!pcb_ok(db.in_transaction()) && db.table_generation("other") > before, "normal rollback invalidation")
+  hrb_must(db.row_caches.length() == 0 && db.list_caches.length() == 0, "discard all derived reads")
+}
+
+test "thread list keeps an earlier read, removal and missing read across a preempted trim" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let db = core.db
+  let p = [base_codec::json_str(DL_ST)]
+  let _ = pcb_ok(db.run("INSERT INTO log_use(kind,station,id,opened) VALUES('transcript',?,'trim',1)", params=p))
+  let first = tl_ask(core, rt, fs)
+  fs.reply(200, [], "[{\"id\":7,\"last\":10,\"read\":1},{\"id\":8},{\"id\":9}]".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(first == [true], "seed")
+  let link = core.history_link(DL_ST)
+  link.lists_turn += 1
+  let delta = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+  let gen = db.table_generation("thread")
+  nr_told(core, [("read", "{\"thread\":7,\"n\":9}"), ("thread-removed", "{\"id\":8}"), ("read", "{\"thread\":10,\"n\":6}")])
+  let before = db.table_generation("thread")
+  tl_interrupt(db, fn(d : sql::Sql) -> Unit {
+    hrb_must(pcb_ok(d.run("DELETE FROM log_use WHERE station=? AND id='trim'", params=p)) == 1, "trim")
+  })
+  hrb_must(db.table_generation("thread") == before + 1L && pcb_ok(db.all("SELECT 1 FROM log_use WHERE station=? AND id='trim'", params=p)).length() == 1, "rollback")
+  let edits = match store::thread_since(db, DL_ST, gen) { Some(s) => s; None => panic("missing earlier writes") }
+  hrb_must(edits.water.contains(7) && edits.rows.get(8) == Some("removed") && edits.absent.get(10) == Some(6), "all earlier records")
+  fs.reply(200, [], "{\"order\":[7,8,9,10],\"rows\":[{\"id\":7,\"last\":10,\"read\":1},{\"id\":8},{\"id\":10,\"last\":6,\"read\":1}]}".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(delta == [true] && pcb_ok(store::get_thread(db, DL_ST, 8)).is_none(), "no resurrection")
+  for id in [7, 10] {
+    match pcb_ok(store::get_thread(db, DL_ST, id)) {
+      Some(row) => hrb_must(row.read == Some(if id == 7 { 9 } else { 6 }), "preserve confirmed reads")
+      None => panic("missing published row")
+    }
+  }
+  core.stop()
+  sh.dispose()
+}
+
+fn tl_watch(db : sql::Sql) -> store::ThreadWatch {
+  match store::watch_thread_list(db, DL_ST) { Some(w) => w; None => panic("watch") }
+}
+
+test "thread list drops interrupted writes, changed scopes and gaps, and isolates late callbacks" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let db = core.db
+  let p = [base_codec::json_str(DL_ST)]
+  let _ = pcb_ok(db.run("INSERT INTO thread (station,id,listed,last,json) VALUES (?,7,1,1,'{}')", params=p))
+  for action in ["tracked", "direct", "unknown", "absent", "gap", "fresh", "replace", "invalidate"] {
+    let old = tl_watch(db)
+    let start = db.table_generation("thread")
+    if action == "gap" { let _ = pcb_ok(db.run("UPDATE thread SET last=1 WHERE station=?", params=p)) }
+    if action == "fresh" { old.release() }
+    tl_interrupt(db, fn(d : sql::Sql) -> Unit {
+      match action {
+        "tracked" => {
+          let b = sql::Burst::in_step(d)
+          hrb_must(pcb_ok(store::thread_run(b, DL_ST, 7, "removed", "DELETE FROM thread WHERE station=?", params=p)) == 1, "tracked delete")
+        }
+        "direct" => hrb_must(pcb_ok(d.run("DELETE FROM thread WHERE station=?", params=p)) == 1, "untracked delete")
+        "unknown" => { let _ = pcb_ok(d.exec("UPDATE thread SET last=12")) }
+        "absent" => store::thread_missing_read(d, DL_ST, 8, 5)
+        "fresh" | "replace" => { let _ = tl_watch(d) }
+        "invalidate" => d.invalidate_caches()
+        _ => ()
+      }
+    })
+    hrb_must(!store::thread_covered(db, DL_ST, start) && !db.has_table_watch("thread"), "invalidated " + action)
+    hrb_must(pcb_ok(store::get_thread(db, DL_ST, 7)).is_some(), "delete rolled back")
+    let next = tl_watch(db)
+    let now = db.table_generation("thread")
+    store::thread_missing_read(db, DL_ST, 11, 8)
+    hrb_must(!old.finish(), "late finish " + action)
+    old.release()
+    let writes = match store::thread_since(db, DL_ST, now) { Some(s) => s; None => panic("late release") }
+    hrb_must(writes.absent.get(11) == Some(8) && !writes.absent.contains(8), "one instance")
+    let newer = tl_watch(db)
+    next.release()
+    hrb_must(newer.finish(), "replacement at same generation")
+    newer.release()
+    hrb_must(!db.has_table_watch("thread"), "no retained table")
+  }
+  core.stop()
+  sh.dispose()
+}
+
+fn tl_index_routes(fs : FileStation, station : String, action : String, now : Int64) -> Unit {
+  let label = action + " station=" + station + " now=" + now.to_string()
+  hrb_must(fs.held.length() == fs.seen.length() && fs.next == 2 && fs.seen.length() >= 2, label + " callbacks")
+  hrb_must(fs.seen[0] == "GET /threads?archived=0" && fs.seen[1] == "POST /changed/threads?archived=0", label + " first pair")
+  let ids = if station == DL_ST { [7, 8, 9, 10] } else { [7, 8, 9] }
+  let lists : Array[String] = []
+  let details : Array[String] = []
+  let pages : Array[String] = []
+  let batches : Array[String] = []
+  let other : Array[String] = []
+  for j in 2..<fs.seen.length() {
+    let req = fs.seen[j]
+    let item = j.to_string() + "=" + req
+    let route = req.split("?")[0]
+    if route == "GET /threads?archived=0" || route == "POST /changed/threads?archived=0" {
+      lists.push(item)
+    } else if req == "POST /batch" {
+      batches.push(item)
+    } else {
+      let mut known = false
+      for id in ids {
+        let path = "GET /threads/" + id.to_string()
+        if req == path {
+          details.push(item)
+          known = true
+        } else if route == path + "/entries" && req.length() > route.length() + 1 {
+          pages.push(item)
+          known = true
+        }
+      }
+      if !known { other.push(item) }
+    }
+  }
+  cw_say("index routes " + label + " lists=[" + lists.join("|") + "] details=[" + details.join("|") + "] pages=[" + pages.join("|") + "] batches=[" + batches.join("|") + "] other=[" + other.join("|") + "]")
+  hrb_must(lists.length() == 0, label + " list retry " + lists.join("|"))
+  hrb_must(other.length() == 0, label + " unknown route " + other.join("|"))
+}
+
+fn tl_index_load(db : sql::Sql, stations : Array[String], action : String, phase : String) -> Unit {
+  for i in 0..<2 {
+    let params = [base_codec::json_str(stations[i])]
+    let rows = pcb_ok(db.all("SELECT count(*) FROM entry WHERE station=? AND thread=8", params=params))
+    let entries = sql::col_int(rows[0], 0)
+    let threads = pcb_ok(db.all("SELECT id FROM thread WHERE station=? AND id=8", params=params))
+    let label = "index load " + action + " " + phase + " station=" + stations[i]
+    cw_say(label + " thread8=" + threads.length().to_string() + " entries=" + entries.to_string())
+    hrb_must(threads.length() == i && entries == (if i == 0 { 0 } else { 2048 }), label)
+  }
+}
+
+test "thread list keeps both stations' writes across index maintenance" {
+  for action in ["log", "out", "chat"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let fs = [FileStation::new(), FileStation::new()]
+    let core = dk_open(rt, sh, fs[0])
+    let db = core.db
+    let stations = [DL_ST, OPS_WS + "/st2"]
+    core.attach_station_transport(stations[1], fs[1].transport(), workspace=OPS_WS)
+    let chat = action == "chat"
+    let name = if chat { "chat_recent" } else { "entry_edit" }
+    let _ = pcb_ok(db.exec("DROP INDEX IF EXISTS " + name))
+    db.indexes_later.set(name, true)
+    if !chat {
+      let _ = pcb_ok(db.run("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<2048) INSERT INTO entry(station,thread,n,json) SELECT ?,8,x,json_object('kind','message','n',x,'text','https://example.org') FROM seq", params=[base_codec::json_str(stations[1])]))
+    }
+    let pending : Array[Array[Bool]] = []
+    for i in 0..<2 {
+      let first = tl_read_at(core, stations[i], fs[i], "af.1", "GET /threads?archived=0")
+      fs[i].reply(200, [], "[{\"id\":7,\"last\":10,\"read\":1},{\"id\":8},{\"id\":9}]".to_bytes())
+      let _ = rt.run_ready()
+      hrb_must(first == [true], "seed list")
+    }
+    for i in 0..<2 {
+      pending.push(tl_read_at(core, stations[i], fs[i], "af.2", "POST /changed/threads?archived=0"))
+    }
+    let gen = db.table_generation("thread")
+    nr_told(core, [("read", "{\"thread\":7,\"n\":9}"), ("thread-removed", "{\"id\":8}"), ("read", "{\"thread\":10,\"n\":6}")])
+    store::history_raise_last(db, stations[1], 7, 12)
+    let _ = pcb_ok(db.flush_soon())
+    for f in fs {
+      hrb_must(f.seen.length() >= 2 && f.seen[0] == "GET /threads?archived=0" && f.seen[1] == "POST /changed/threads?archived=0" && f.next == 1, "pending list pair")
+    }
+    if !chat { tl_index_load(db, stations, action, "before") }
+    hrb_must(pcb_ok(db.all("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", params=[base_codec::json_str(name)])).length() == 0, "index absent before maintenance")
+    let before = db.table_generation("thread")
+    for st in stations { hrb_must(store::thread_covered(db, st, gen), "before index " + action) }
+    let out = action == "out"
+    let b = Some(sql::budget(steps=Some(if out { 5000L } else { 1000000L })))
+    sh.ran.clear()
+    sh.ran_steps.clear()
+    let result = if chat { store::maint_chat_index(db, None, name) } else { store::maint_log_index(db, b, name) }
+    let statements = sh.ran.join("|")
+    let costs : Array[String] = []
+    for steps in sh.ran_steps { costs.push(steps.to_string()) }
+    let stopped = match result {
+      store::MaintStepped::More(more) => { hrb_must(!more, "completed"); false }
+      store::MaintStepped::Out => true
+      store::MaintStepped::Refused(why) => panic("refused " + why)
+      store::MaintStepped::Failed(reason) => panic("failed " + reason)
+    }
+    if !chat {
+      let idx = sh.ran.length() - 1
+      hrb_must(idx >= 0 && sh.ran[idx] == store::sql_entry_edit_index() && sh.ran_steps[idx] >= 5000L, "measured the index itself")
+    }
+    let auto = db.confirmed_autocommit()
+    let after = db.table_generation("thread")
+    let index_rows = pcb_ok(db.all("SELECT sql FROM sqlite_master WHERE type='index' AND name=?", params=[base_codec::json_str(name)]))
+    let ddl = if index_rows.length() == 0 { "-" } else { sql::col_text(index_rows[0], 0) }
+    cw_say("index DDL " + action + " stopped=" + stopped.to_string() + " auto=" + auto.to_string() + " before=" + before.to_string() + " after=" + after.to_string() + " vm=" + costs.join("|") + " sql=" + statements + " sqlite_master=" + ddl)
+    hrb_must(stopped == out, "index result " + action)
+    hrb_must(auto && after == before + (if out { 2L } else { 1L }), "DDL generation")
+    hrb_must(index_rows.length() == (if out { 0 } else { 1 }), "index state")
+    if !chat { tl_index_load(db, stations, action, "after") }
+    for st in stations { hrb_must(store::thread_covered(db, st, gen), "lost coverage after index " + action) }
+    let edits = match store::thread_since(db, DL_ST, gen) { Some(s) => s; None => panic("lost writes") }
+    hrb_must(edits.water.contains(7) && edits.rows.get(8) == Some("removed") && edits.absent.get(10) == Some(6), "retained writes")
+    fs[0].reply(200, [], "{\"order\":[7,8,9,10],\"rows\":[{\"id\":7,\"last\":10,\"read\":1},{\"id\":8},{\"id\":10,\"last\":6,\"read\":1}]}".to_bytes())
+    fs[1].reply(200, [], "{\"order\":[7,8,9],\"rows\":[{\"id\":7,\"last\":11,\"read\":1}]}".to_bytes())
+    let _ = rt.run_ready()
+    rt.advance(retry_after_ms(0) - 1)
+    let _ = rt.run_ready()
+    hrb_must(rt.now() == 1999L, "before retry deadline")
+    for i in 0..<2 { tl_index_routes(fs[i], stations[i], action, rt.now()) }
+    rt.advance(1)
+    let _ = rt.run_ready()
+    hrb_must(rt.now() == 2000L, "retry deadline")
+    for i in 0..<2 {
+      let ev = match core.station_events(stations[i]) { Some(e) => e; None => panic("station") }
+      hrb_must(pending[i] == [true] && !ev.cursor.has_owed(), "accepted")
+      tl_index_routes(fs[i], stations[i], action, rt.now())
+      hrb_must(store::heard_read(db, ev.workspace, ev.heard_address()) == Some("af.2"), "cursor")
+    }
+    hrb_must(pcb_ok(store::get_thread(db, DL_ST, 8)).is_none() && pcb_ok(store::get_thread(db, stations[1], 8)).is_some(), "station-local deletion")
+    for id in [7, 10] {
+      match pcb_ok(store::get_thread(db, DL_ST, id)) {
+        Some(t) => hrb_must(t.read == Some(if id == 7 { 9 } else { 6 }), "confirmed read")
+        None => panic("missing row")
+      }
+    }
+    match pcb_ok(store::get_thread(db, stations[1], 7)) {
+      Some(t) => hrb_must(t.last == Some(12), "second station watermark")
+      None => panic("missing second station")
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+test "thread list on an unverified handle cannot cross index maintenance" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  core.db.verified_tables.remove("station_fit")
+  let answers = tl_ask(core, rt, fs)
+  let start = core.db.table_generation("thread")
+  hrb_must(store::thread_covered(core.db, DL_ST, start), "one request")
+  match store::maint_log_index(core.db, None, "entry_n") {
+    store::MaintStepped::More(_) => ()
+    _ => panic("index failed")
+  }
+  hrb_must(!store::thread_covered(core.db, DL_ST, start), "no reusable coverage")
+  fs.reply(200, [], "[{\"id\":7}]".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(answers == [false] && core.history_link(DL_ST).thread_held.is_none(), "unverified answer discarded")
+  hrb_must(pcb_ok(store::get_thread(core.db, DL_ST, 7)).is_none(), "no insertion")
+  core.stop()
+  sh.dispose()
+}
+
+fn tl_lost(fs : FileStation, ex : effect::Exit[HttpReply]) -> Unit {
+  let k = fs.held[fs.next]
+  fs.next += 1
+  k(ex)
+}
+
+test "thread list retries both lost posts at the original deadline" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let mocks = [FileStation::new(), FileStation::new()]
+  let core = dk_open(rt, sh, mocks[0])
+  let stations = [DL_ST, OPS_WS + "/st2"]
+  core.attach_station_transport(stations[1], mocks[1].transport(), workspace=OPS_WS)
+  let replies : Array[Array[Bool]] = []
+  for i in 0..<2 {
+    let seed = tl_read_at(core, stations[i], mocks[i], "af.1", "GET /threads?archived=0")
+    mocks[i].reply(200, [], "[{\"id\":7,\"last\":0,\"read\":0}]".to_bytes())
+    let _ = rt.run_ready()
+    hrb_must(seed == [true], "seed")
+  }
+  for i in 0..<2 {
+    replies.push(tl_read_at(core, stations[i], mocks[i], "af.2", "POST /changed/threads?archived=0"))
+  }
+  tl_lost(mocks[0], effect::Exit::Failed(effect::EffectError::Custom("offline")))
+  tl_lost(mocks[1], effect::Exit::Failed(effect::EffectError::IoError("lost")))
+  let _ = rt.run_ready()
+  rt.advance(1999)
+  let _ = rt.run_ready()
+  for i in 0..<2 {
+    let ev = match core.station_events(stations[i]) { Some(e) => e; None => panic("missing station") }
+    hrb_must(replies[i] == [false] && ev.cursor.has_owed() && !ev.cursor.busy() && mocks[i].seen.length() == 2, "still owed at 1999")
+  }
+  rt.advance(1)
+  let _ = rt.run_ready()
+  for fs in mocks { cw_say("lost at 2000 " + fs.seen.join("|")) }
+  for fs in mocks {
+    hrb_must(fs.seen == ["GET /threads?archived=0", "POST /changed/threads?archived=0", "POST /changed/threads?archived=0"], "retry the lost POST")
+    fs.reply(200, [], "{\"order\":[7],\"rows\":[]}".to_bytes())
+  }
+  let _ = rt.run_ready()
+  for i in 0..<2 {
+    let ev = match core.station_events(stations[i]) { Some(e) => e; None => panic("missing station") }
+    hrb_must(replies[i] == [false] && !ev.heard_needs_refresh() && store::heard_read(core.db, ev.workspace, ev.heard_address()) == Some("af.2"), "paid on retry")
+  }
+  core.stop()
+  sh.dispose()
+}
+
+fn tl_seed_retry(core : ClientCore, fs : FileStation) -> Unit {
+  let seed = tl_read_at(core, DL_ST, fs, "af.1", "GET /threads?archived=0")
+  fs.reply(200, [], "[{\"id\":7},{\"id\":8},{\"id\":9}]".to_bytes())
+  let _ = core.rt.run_ready()
+  hrb_must(seed == [true] && core.history_link(DL_ST).thread_held.is_some(), "three digests")
+}
+
+test "thread list retries only the digests still available after two rounds of writes" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let bodies : Array[Bytes] = []
+  let tr = fs.transport()
+  core.attach_station_transport(DL_ST, StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      bodies.push(body)
+      (tr.request_k)(m, p, h, body, k)
+    },
+    stream_k: tr.stream_k,
+  }, workspace=OPS_WS)
+  let db = core.db
+  let _ = pcb_ok(db.run("INSERT INTO thread (station,id,listed,last,json) VALUES ('other',7,1,0,'{}')"))
+  tl_seed_retry(core, fs)
+  let link = core.history_link(DL_ST)
+  let old = match link.thread_held { Some(h) => h; None => panic("no offer") }
+  store::history_raise_last(db, DL_ST, 7, 3)
+  let answers = tl_read_at(core, DL_ST, fs, "af.2", "POST /changed/threads?archived=0")
+  let rows = [nr_json("{\"id\":7,\"last\":3}"), nr_json("{\"id\":8}"), nr_json("{\"id\":9}")]
+  let _ = tl_response(bodies[1], rows, 1)
+  let gen = db.table_generation("thread")
+  store::history_raise_last(db, "other", 7, 1)
+  hrb_must(gen < db.table_generation("thread"), "other station advanced")
+  tl_lost(fs, effect::Exit::Failed(effect::EffectError::Custom("offline")))
+  let _ = rt.run_ready()
+  let kept = match link.thread_held { Some(h) => h; None => panic("lost filtered offer") }
+  hrb_must(physical_equal(kept, old) && kept.partial && kept.sums.length() == 2 && !kept.sums.contains(7), "same filtered offer")
+  hrb_must(kept.gen == db.table_generation("thread") && core.thread_held_valid(DL_ST, kept), "new start")
+  hrb_must(answers == [false] && core.events.cursor.has_owed(), "still owed")
+  rt.advance(1999)
+  let _ = rt.run_ready()
+  hrb_must(fs.waiting() == 0, "no early send")
+  store::history_raise_last(db, DL_ST, 8, 4)
+  rt.advance(1)
+  let _ = rt.run_ready()
+  hrb_must(fs.waiting() == 1 && fs.seen[2] == "POST /changed/threads?archived=0", "retry")
+  let held = match base_codec::json_get(nr_json(bytes_to_str(bodies[2])), "held") { Some(o) => o; None => panic("no held") }
+  hrb_must(base_codec::json_get(held, "7").is_none() && base_codec::json_get(held, "8").is_none() && j_str(held, "9") == protocol::digest(rows[2]), "both writes filtered")
+  rows[1] = nr_json("{\"id\":8,\"last\":4}")
+  fs.reply(200, [], tl_response(bodies[2], rows, 2))
+  let _ = rt.run_ready()
+  hrb_must(answers == [false] && !core.events.heard_needs_refresh(), "complete after retry")
+  core.stop()
+  sh.dispose()
+}
+
+test "thread list drops lost offers on writes, gaps, rollback or stale access" {
+  for race in ["row", "water", "absent", "delete", "rollback", "stream", "disconnected", "revoked", "readonly", "lease", "later-write", "later-revoked", "empty"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let fs = FileStation::new()
+    let core = dk_open(rt, sh, fs)
+    tl_seed_retry(core, fs)
+    let db = core.db
+    let link = core.history_link(DL_ST)
+    let revoke = fn() -> Unit {
+      let cred = core.membership.bump_cred_epoch(OPS_WS)
+      let _ = core.membership.install_pending_auth_confirm(OPS_WS, core.auth.workspace_auth_gen(OPS_WS).to_int64() + 1L, cred)
+      let _ = core.auth.bump_workspace(OPS_WS)
+    }
+    if race == "empty" {
+      for id in [7, 8, 9] { store::history_raise_last(db, DL_ST, id, 2) }
+    }
+    let answers = tl_read_at(core, DL_ST, fs, "af.2", if race == "empty" { "GET /threads?archived=0" } else { "POST /changed/threads?archived=0" })
+    let _ = pcb_ok(db.flush_soon())
+    let gen = db.table_generation("thread")
+    let remove = fn() -> Unit {
+      hrb_must(pcb_ok(db.run("DELETE FROM thread WHERE station=? AND id=7", params=[base_codec::json_str(DL_ST)])) == 1, "direct delete")
+    }
+    match race {
+      "row" => hrb_must(core.events.put_thread_one(nr_json("{\"id\":7,\"title\":\"new\"}"), listed=Some(1)), "row changed")
+      "water" => store::history_raise_last(db, DL_ST, 7, 1)
+      "absent" => store::thread_missing_read(db, DL_ST, 10, 2)
+      "delete" => remove()
+      "rollback" => {
+        let _ = pcb_ok(db.exec("BEGIN IMMEDIATE"))
+        let _ = pcb_ok(db.exec("ROLLBACK"))
+      }
+      "stream" => core.events.stream_numbered()
+      "disconnected" => core.events.set_state(ConnectionState::Disconnected("lost"))
+      "revoked" => revoke()
+      "readonly" => db.set_read_only(true)
+      "lease" => { let _ = tl_watch(db) }
+      _ => ()
+    }
+    if race == "row" || race == "water" || race == "absent" {
+      let writes = match store::thread_since(db, DL_ST, gen) { Some(w) => w; None => panic("expected coverage") }
+      hrb_must(writes.rows.contains(7) == (race == "row") && writes.water.contains(7) == (race == "water") && writes.absent.contains(10) == (race == "absent"), "isolated write " + race)
+    }
+    tl_lost(fs, effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    let _ = rt.run_ready()
+    let later = race == "later-write" || race == "later-revoked"
+    hrb_must(!answers.contains(true) && link.thread_held.is_some() == later, "offer after loss " + race)
+    if race == "lease" {
+      hrb_must(db.edit_watch("thread", DL_ST).is_some(), "old callback cannot finish or release a replacement")
+    }
+    if later {
+      if race == "later-write" { remove() } else { revoke() }
+    }
+    rt.advance(2000)
+    let _ = rt.run_ready()
+    let stale = race == "stream" || race == "disconnected" || race == "revoked" || race == "readonly" || race == "later-revoked"
+    if stale {
+      hrb_must(fs.seen.length() == 2, "no retry " + race)
+    } else {
+      hrb_must(answers == [false] && fs.waiting() == 1 && fs.seen[2] == "GET /threads?archived=0", "whole retry " + race)
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+test "thread list never reuses an offer on a refusal, interruption, bad reply or unknown failure" {
+  for race in ["interrupt", "interrupted", "shutdown", "epoch", "handshake", "unknown", "401", "403", "bad", "route"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let fs = FileStation::new()
+    let core = dk_open(rt, sh, fs)
+    tl_seed_retry(core, fs)
+    let answers = tl_read_at(core, DL_ST, fs, "af.2", "POST /changed/threads?archived=0")
+    match race {
+      "401" => fs.reply(401, [], "{}".to_bytes())
+      "403" => fs.reply(403, [], "{}".to_bytes())
+      "bad" => fs.reply(200, [], "{".to_bytes())
+      "route" => fs.reply(404, [], "{\"error\":\"no route POST /changed/threads\"}".to_bytes())
+      "interrupted" => tl_lost(fs, effect::Exit::Interrupted)
+      _ => {
+        let err = match race {
+          "interrupt" => effect::EffectError::Interrupt
+          "shutdown" => effect::EffectError::QueueShutdown
+          "epoch" => effect::EffectError::Custom("transport_epoch_changed")
+          "handshake" => effect::EffectError::BothFailed(effect::EffectError::Custom("lock_station:offline\n{\"code\":\"lock_station\"}"), effect::EffectError::IoError("offline"))
+          _ => effect::EffectError::Custom("unknown")
+        }
+        tl_lost(fs, effect::Exit::Failed(err))
+      }
+    }
+    let _ = rt.run_ready()
+    if race == "bad" || race == "route" {
+      hrb_must(fs.waiting() == 1 && fs.seen[2] == "GET /threads?archived=0", "fallback")
+      tl_lost(fs, effect::Exit::Failed(effect::EffectError::IoError("lost fallback")))
+      let _ = rt.run_ready()
+    }
+    hrb_must(answers == [false] && core.history_link(DL_ST).thread_held.is_none() && fs.waiting() == 0, "discard " + race)
+    rt.advance(2000)
+    let _ = rt.run_ready()
+    if race == "401" || race == "403" {
+      hrb_must(fs.waiting() == 0, "refusal")
+    } else {
+      hrb_must(fs.waiting() == 1 && fs.seen[fs.next] == "GET /threads?archived=0", "unchanged retry " + race)
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+test "thread list isolates a late loss and bounds consecutive lost posts" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  tl_seed_retry(core, fs)
+  let stale = tl_read_at(core, DL_ST, fs, "af.2", "POST /changed/threads?archived=0")
+  let late = fs.held[fs.next]
+  fs.next += 1
+  let fresh = tl_read_at(core, DL_ST, fs, "af.3", "POST /changed/threads?archived=0")
+  fs.reply(200, [], "{\"order\":[11],\"rows\":[{\"id\":11}]}".to_bytes())
+  let _ = rt.run_ready()
+  late(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+  let _ = rt.run_ready()
+  let link = core.history_link(DL_ST)
+  let h = match link.thread_held { Some(h) => h; None => panic("new watch released") }
+  hrb_must(stale.length() == 0 && fresh == [true] && h.sums.length() == 1 && h.sums.contains(11) && core.thread_held_valid(DL_ST, h), "new offer intact")
+  let answers = tl_read_at(core, DL_ST, fs, "af.4", "POST /changed/threads?archived=0")
+  for attempt in 0..=HISTORY_RETRIES {
+    hrb_must(fs.waiting() == 1 && fs.seen[fs.next] == "POST /changed/threads?archived=0", "post " + attempt.to_string())
+    tl_lost(fs, effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    let _ = rt.run_ready()
+    hrb_must(answers == [false] && core.events.cursor.has_owed() && !core.events.cursor.busy(), "one callback and still owed")
+    rt.advance(retry_after_ms(attempt) - 1)
+    let _ = rt.run_ready()
+    hrb_must(fs.waiting() == 0, "no early retry")
+    rt.advance(1)
+    let _ = rt.run_ready()
+  }
+  hrb_must(fs.waiting() == 0 && fs.seen.length() == 4 + HISTORY_RETRIES && core.events.heard_needs_refresh(), "bounded retries")
+  core.stop()
+  sh.dispose()
+}
+
+fn tl_digest_row(id : Int, size : Int) -> base_codec::Json {
+  let row = fn(text : String) -> base_codec::Json {
+    base_codec::json_obj([("id", base_codec::json_int(id)), ("text", base_codec::json_str("é\n" + text))])
+  }
+  let value = row(b5a_repeat("x", size - base_codec::json_stringify(row("")).to_bytes().length()))
+  hrb_must(base_codec::json_stringify(value).to_bytes().length() == size, "encoded row size")
+  value
+}
+
+fn tl_first_digest(rt : effect::Runtime) -> Unit {
+  let ran = [false]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name() == "thread-digests" { ran[0] = true }
+    !ran[0]
+  })
+  hrb_must(ran[0], "ran first digest slice")
+}
+
+/// Observe the private map from the foreground without adding a hook to the builder.
+fn tl_digest_steps(sizes : Array[Int]) -> Array[Int] {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let link = core.history_link(DL_ST)
+  let watch = tl_watch(core.db)
+  link.thread_watch = Some(watch)
+  hrb_must(watch.finish(), "list committed")
+  let change = ThreadChanges::new()
+  let original : Array[base_codec::Json] = []
+  for i in 0..<sizes.length() {
+    let row = tl_digest_row(i + 1, sizes[i])
+    change.rows.push(row)
+    change.fresh.push(row)
+    original.push(tl_digest_row(i + 1, sizes[i]))
+  }
+  // With no fresh rows, rebuild the offer from a single unchanged digest.
+  let kept = if sizes.length() == 0 { 1 } else { 0 }
+  if kept == 1 { change.kept.set(1, protocol::digest(tl_digest_row(1, 32))) }
+  let next = match core.new_thread_held(DL_ST, link, change) { Some(h) => h; None => panic("missing stamp") }
+  core.prepare_thread_held(DL_ST, link, next, change.fresh, fn() -> Bool { true })
+  let check_slice = fn() -> Unit {
+    hrb_must(change.fresh.length() == original.length() && change.rows.length() == original.length(), "keep row positions")
+    for i in 0..<original.length() {
+      let expected = base_codec::json_stringify(original[i])
+      hrb_must(base_codec::json_stringify(change.rows[i]) == expected, "preserve response rows")
+      if next.sums.contains(i + 1) || (next.partial && sizes[i] > 65536) {
+        hrb_must(change.fresh[i] is base_codec::Json::Null, "release each consumed fresh row")
+      } else {
+        hrb_must(base_codec::json_stringify(change.fresh[i]) == expected, "keep the unconsumed suffix")
+      }
+    }
+  }
+  tl_first_digest(rt)
+  let steps : Array[Int] = []
+  let mark = rt.ready_mark()
+  let _ = rt.fork_quiet_named("app-viewer", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let topic = protocol::Topic::{ name: "status", params: [] }
+    match core.handle_request(protocol::CoreRequest::Subscribe(901L, topic, false, None, None, protocol::SubGen::none())) {
+      Some(protocol::CoreEvent::Value(_, _, _)) => steps.push(next.sums.length() - kept)
+      _ => panic("no foreground value")
+    }
+    let _ = core.handle_request(protocol::CoreRequest::Unsubscribe(901L, true, false))
+    cw_say("digest status rows=" + sizes.length().to_string() + " first=" + steps[0].to_string() + " published=" + link.thread_held.is_some().to_string())
+    done(effect::Exit::Succeeded(()))
+  })
+  let _ = rt.run_ready_from(mark)
+  hrb_must(steps.length() == 1, "foreground answered")
+  hrb_must(link.thread_held.is_some() == (steps[0] == sizes.length()), "only publish the complete offer")
+  check_slice()
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name() == "thread-digests" {
+      steps.push(next.sums.length() - kept)
+      check_slice()
+      hrb_must(steps.length() <= sizes.length() + 1, "each slice advances")
+      if next.sums.length() - kept < sizes.length() && !next.partial {
+        hrb_must(link.thread_held.is_none(), "no intermediate offer")
+      }
+    }
+    true
+  })
+  let h = match link.thread_held { Some(h) => h; None => panic("unpublished offer") }
+  let mut count = kept
+  for i in 0..<sizes.length() {
+    if sizes[i] <= 65536 {
+      count += 1
+      hrb_must(h.sums.get(i + 1) == Some(protocol::digest(original[i])), "original digest")
+    } else {
+      hrb_must(!h.sums.contains(i + 1), "skip over hard limit")
+    }
+  }
+  hrb_must(h.sums.length() == count && h.partial == (count < original.length()), "only hard limit drops rows")
+  let body = match thread_held_body(h) { Some(b) => b; None => panic("empty digest body") }
+  let _ = tl_response(body, original, original.length() + kept - count)
+  core.stop()
+  sh.dispose()
+  steps
+}
+
+test "thread list digest slices give the foreground a turn after sixteen rows" {
+  let observed : Array[Int] = []
+  for n in [0, 1, 16, 17, 65] {
+    let sizes : Array[Int] = []
+    for _ in 0..<n { sizes.push(32) }
+    let steps = tl_digest_steps(sizes)
+    for count in steps { observed.push(count) }
+  }
+  hrb_must(observed == [0, 1, 16, 16, 17, 16, 32, 48, 64, 65], "foreground after at most sixteen rows")
+}
+
+test "thread list digest slices budget encoded bytes and let one large row advance" {
+  hrb_must(tl_digest_steps([32, 16351, 32]) == [2, 3], "below soft limit")
+  hrb_must(tl_digest_steps([32, 16352, 32]) == [2, 3], "at soft limit")
+  hrb_must(tl_digest_steps([32, 16353, 32]) == [1, 2, 3], "over by one byte")
+  for size in [16383, 16384, 16385, 65535, 65536] {
+    hrb_must(tl_digest_steps([32, size, 32]) == [1, 2, 3], "isolate row " + size.to_string())
+  }
+  hrb_must(tl_digest_steps([65537, 32]) == [0, 1], "skip oversize and continue")
+}
+
+test "thread list digest slices reject stale work between turns" {
+  for race in ["row", "water", "revoked", "stream", "lease", "lease-finished", "other"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let fs = FileStation::new()
+    let core = dk_open(rt, sh, fs)
+    let link = core.history_link(DL_ST)
+    let db = core.db
+    let _ = pcb_ok(db.run("INSERT INTO thread (station, id, listed, last, json) VALUES ('other', 7, 1, 0, '{}')"))
+    let answers = tl_read_at(core, DL_ST, fs, "af.1", "GET /threads?archived=0")
+    let rows : Array[base_codec::Json] = []
+    for i in 1..=17 { rows.push(tl_digest_row(i, 32)) }
+    fs.reply(200, [], base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes())
+    tl_first_digest(rt)
+    hrb_must(answers == [true] && link.thread_held.is_none(), "list visible before complete digest")
+    let gen = db.table_generation("thread")
+    let mut replacement : Option[store::ThreadWatch] = None
+    match race {
+      "row" => hrb_must(core.events.put_thread_one(nr_json("{\"id\":7,\"title\":\"new\"}"), listed=Some(1)), "replace row")
+      "water" => store::history_raise_last(db, DL_ST, 7, 12)
+      "revoked" => {
+        let cred = core.membership.bump_cred_epoch(OPS_WS)
+        let _ = core.membership.install_pending_auth_confirm(OPS_WS, core.auth.workspace_auth_gen(OPS_WS).to_int64() + 1L, cred)
+        let _ = core.auth.bump_workspace(OPS_WS)
+      }
+      "stream" => core.events.stream_numbered()
+      "lease" => { let _ = tl_watch(db) }
+      "lease-finished" => {
+        // Leave the link unchanged so only the lease identity distinguishes the two.
+        let fresh = tl_watch(db)
+        hrb_must(fresh.finish(), "finish the replacement at the same generation")
+        replacement = Some(fresh)
+      }
+      _ => store::history_raise_last(db, "other", 7, 12)
+    }
+    let _ = rt.run_ready()
+    cw_say("digest race " + race + " published=" + link.thread_held.is_some().to_string())
+    let tracked = race == "row" || race == "water"
+    hrb_must(link.thread_held.is_some() == (tracked || race == "other"), "publish with continuous coverage " + race)
+    if tracked {
+      let h = match link.thread_held { Some(h) => h; None => panic("missing offer") }
+      hrb_must(h.gen == gen && h.sums.length() == 17, "anchor before the write")
+      let _ = tl_read_at(core, DL_ST, fs, "af.2", "POST /changed/threads?archived=0")
+      hrb_must(h.partial && !h.sums.contains(7) && h.sums.length() == 16, "omit only the changed thread " + race)
+    } else if race == "lease" {
+      hrb_must(db.table_generation("thread") == gen && db.edit_watch("thread", DL_ST).is_some(), "same-generation replacement survives")
+    } else if race == "lease-finished" {
+      let fresh = match replacement { Some(w) => w; None => panic("missing replacement") }
+      hrb_must(db.table_generation("thread") == gen && fresh.held_for_reuse(), "finished replacement survives")
+      fresh.release()
+    } else if race != "other" {
+      hrb_must(!store::thread_covered(db, DL_ST, gen), "release the stale lease")
+    }
+    core.stop()
+    sh.dispose()
+  }
+}
+
+test "changed threads preserve revisions, skip stale revision cuts, notify due and mark partial" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let ev = match core.station_events(DL_ST) { Some(e) => e; None => panic("missing station") }
+  let due_seen : Array[Int] = []
+  ev.on_revision_due = fn(th : Int) -> Unit { due_seen.push(th) }
+  // Seed 3 threads with known revisions via full GET /threads.
+  let seed = tl_read_at(core, DL_ST, fs, "af.1", "GET /threads?archived=0")
+  fs.reply(200, [], "[{\"id\":1,\"last\":2,\"entryRevision\":3,\"lastMessage\":{\"n\":2,\"text\":\"v3\"}},{\"id\":2,\"last\":2,\"entryRevision\":2,\"title\":\"t2-old\"},{\"id\":3,\"last\":1,\"entryRevision\":1}]".to_bytes())
+  let _ = rt.run_ready()
+  let link = core.history_link(DL_ST)
+  hrb_must(seed == [true] && link.thread_held.is_some(), "seeded with digests")
+  due_seen.clear()
+  // Start incremental POST /changed/threads; while in flight, mark thread 2's revision cut moved.
+  let delta = tl_read_at(core, DL_ST, fs, "af.2", "POST /changed/threads?archived=0")
+  ev.revisions.moved(2)
+  // Reply: thread 1 regresses entryRevision 3->1 (must preserve 3 & lastMessage and omit from held);
+  // thread 2 is not ahead of stored rev 2 after cut moved (must skip and omit from held);
+  // thread 3 advances entryRevision 1->4 (must write, fire on_revision_due(3), and keep in held).
+  let body = "{\"order\":[1,2,3],\"rows\":[{\"id\":1,\"last\":2,\"entryRevision\":1,\"lastMessage\":{\"n\":2,\"text\":\"stale\"}},{\"id\":2,\"last\":2,\"entryRevision\":2,\"title\":\"t2-stale\"},{\"id\":3,\"last\":1,\"entryRevision\":4,\"title\":\"t3-new\"}]}"
+  fs.reply(200, [], body.to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(delta == [true], "delta applied")
+  let rows = pcb_ok(core.db.all("SELECT id, json FROM thread WHERE station = ? ORDER BY id", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(rows.length() == 3, "three rows")
+  let j1 = sql::col_text(rows[0], 1)
+  let j2 = sql::col_text(rows[1], 1)
+  let j3 = sql::col_text(rows[2], 1)
+  hrb_must(j1.contains("\"entryRevision\":3") && j1.contains("\"text\":\"v3\""), "thread 1 preserved revision")
+  hrb_must(j2.contains("\"title\":\"t2-old\""), "thread 2 skipped after cut moved")
+  hrb_must(j3.contains("\"entryRevision\":4") && j3.contains("\"title\":\"t3-new\""), "thread 3 advanced revision")
+  hrb_must(due_seen.contains(3), "on_revision_due fired for thread 3")
+  let h = match link.thread_held { Some(h) => h; None => panic("missing next held") }
+  hrb_must(h.partial && !h.sums.contains(1) && !h.sums.contains(2) && h.sums.contains(3), "partial omits preserved and skipped rows")
+  core.stop()
+  sh.dispose()
+}
+
+test "marks snapshot ignores missing thread reads while live SSE read preserves absent read" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let ev = match core.station_events(DL_ST) { Some(e) => e; None => panic("missing station") }
+  // Start an in-flight GET /threads while threads 7 and 8 do not yet exist in SQLite.
+  let gen = core.db.table_generation("thread")
+  let list = tl_read_at(core, DL_ST, fs, "af.1", "GET /threads?archived=0")
+  // Marks snapshot arrives first with reads["7"] = 3: must NOT inject absent read for thread 7.
+  let marks = dk_parse("{\"reads\":{\"7\":3},\"pinned\":[],\"archived\":[],\"muted\":[]}")
+  let _ = pcb_ok(ev.apply_marks_to_db(marks, true))
+  // Live SSE `read` event arrives for thread 8 with n = 3: MUST record absent read for thread 8.
+  nr_told(core, [("read", "{\"thread\":8,\"n\":3}")])
+  let writes = match store::thread_since(core.db, DL_ST, gen) { Some(w) => w; None => panic("missing watch") }
+  hrb_must(!writes.absent.contains(7) && writes.absent.get(8) == Some(3), "marks skips absent while SSE keeps absent")
+  // When GET /threads lands, thread 7 keeps its summary read=1/unread=2, while thread 8 advances to read=3/unread=0.
+  fs.reply(200, [], "[{\"id\":7,\"last\":3,\"read\":1,\"unread\":2},{\"id\":8,\"last\":3,\"read\":1,\"unread\":2}]".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(list == [true], "list applied")
+  let rows = pcb_ok(core.db.all("SELECT id, read, unread FROM thread WHERE station = ? ORDER BY id", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(rows.length() == 2, "two threads")
+  hrb_must(sql::col_int(rows[0], 0) == 7 && sql::col_int(rows[0], 1) == 1 && sql::col_int(rows[0], 2) == 2, "thread 7 kept summary unread")
+  hrb_must(sql::col_int(rows[1], 0) == 8 && sql::col_int(rows[1], 1) == 3 && sql::col_int(rows[1], 2) == 0, "thread 8 applied live SSE read")
+  core.stop()
+  sh.dispose()
+}
+
+test "maint_chat_index rolls back legacy chat_session swap on budget Out and commits atomically with ample budget" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let db = core.db
+  // Seed enough chat rows so CREATE INDEX chat_session exceeds a tiny step budget.
+  let _ = pcb_ok(db.exec("BEGIN IMMEDIATE"))
+  for i in 0..<400 {
+    let id = "c-" + i.to_string()
+    let _ = pcb_ok(db.run(
+      "INSERT OR REPLACE INTO chat (station, archived, id, ord, thread, session, last_active, json) VALUES (?, 0, ?, ?, ?, ?, 100, '{}')",
+      params=[base_codec::json_str(DL_ST), base_codec::json_str(id), base_codec::json_int(i), base_codec::json_int(i + 1), base_codec::json_str(id)],
+    ))
+  }
+  let _ = pcb_ok(db.exec("DROP INDEX IF EXISTS chat_session"))
+  let _ = pcb_ok(db.exec("DROP INDEX IF EXISTS chat_session_order"))
+  let _ = pcb_ok(db.exec("CREATE INDEX chat_session ON chat (station, session, archived, id, title, thread, mine, archived_mark)"))
+  let _ = pcb_ok(db.exec("CREATE INDEX chat_session_order ON chat (station, session, archived, ord, id)"))
+  let _ = pcb_ok(db.exec("COMMIT"))
+  db.indexes_later.set("chat_session", true)
+
+  // Tight budget: Within::Out rolls back the atomic swap, keeping legacy chat_session + chat_session_order intact and pending.
+  let out_res = store::maint_chat_index(db, Some(sql::budget(steps=Some(200L))), "chat_session")
+  match out_res {
+    store::MaintStepped::Out => ()
+    _ => panic("expected MaintStepped::Out under tight budget")
+  }
+  hrb_must(db.confirmed_autocommit(), "autocommit restored after Out rollback")
+  hrb_must(db.indexes_later.contains("chat_session"), "chat_session stays in indexes_later after Out")
+  let ddl_after_out = sql::col_text(pcb_ok(db.all("SELECT sql FROM sqlite_master WHERE type='index' AND name='chat_session'"))[0], 0)
+  hrb_must(ddl_after_out.contains("(station, session, archived, id,"), "legacy chat_session preserved after Out rollback")
+  hrb_must(pcb_ok(db.all("SELECT 1 FROM sqlite_master WHERE type='index' AND name='chat_session_order'")).length() == 1, "chat_session_order preserved after Out rollback")
+
+  // Ample budget: atomic swap commits upgraded chat_session, clears indexes_later, and retires chat_session_order.
+  let ok_res = store::maint_chat_index(db, Some(sql::budget(steps=Some(1000000L))), "chat_session")
+  match ok_res {
+    store::MaintStepped::More(more) => hrb_must(!more, "chat_session swap completed")
+    _ => panic("expected MaintStepped::More(false) with ample budget")
+  }
+  hrb_must(!db.indexes_later.contains("chat_session"), "chat_session cleared from indexes_later after commit")
+  let ddl_after_ok = sql::col_text(pcb_ok(db.all("SELECT sql FROM sqlite_master WHERE type='index' AND name='chat_session'"))[0], 0)
+  hrb_must(ddl_after_ok.contains("(station, session, archived, ord, id,"), "chat_session upgraded to ord-ordered DDL")
+  hrb_must(pcb_ok(db.all("SELECT 1 FROM sqlite_master WHERE type='index' AND name='chat_session_order'")).length() == 0, "chat_session_order retired on commit")
+
+  core.stop()
+  sh.dispose()
+}

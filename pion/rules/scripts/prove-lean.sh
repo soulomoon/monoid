@@ -1,150 +1,60 @@
 #!/bin/sh
-# Reproducible Lean 4 proof gate for `pion/rules` (`fork`, `history`, `role`)
-# and `pion/client-core` pure security/algorithm kernels (`views`).
-#
-# Steps:
-#   1. Link Aeneas Lean backend (`AeneasVerif/aeneas` @ 1dc8ad31b1) from cache;
-#   2. Materialize mathlib cache if needed (`lake exe cache get`);
-#   3. Extract `Fork`, `History`, `Role`, `Views` directly from Pion source via
-#      `pionc extract-lean --json`;
-#   4. Reject any `sorry`, `admit`, `bv_decide`, `native_decide` in proofs;
-#   5. `lake build` `PionLean`, extracted libs, and `RulesProofs` (0 errors, 0 sorry);
-#   6. Axiom audit (`CheckAxioms.lean`): only `{propext, Classical.choice, Quot.sound}`;
-#   7. Differential gate: native Pion execution vs `lake env lean Eval.lean` (`diff -u` exit 0).
+# Check the exact Pion sources used by the native and Wasm builds.
 set -eu
-
-export PATH="$HOME/.elan/bin:$HOME/.pion/bin:$PATH"
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-RULES_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$RULES_DIR/../.." && pwd)
+RULES_DIR=$(dirname "$SCRIPT_DIR")
+REPO_ROOT=$(cd "$RULES_DIR/../.." && pwd)
 PROOFS_DIR="$RULES_DIR/proofs"
-WORK_DIR="$PROOFS_DIR/.prove-work"
-AENEAS_REV=1dc8ad31b1
-LEAN_THREADS="${LEAN_NUM_THREADS:-4}"
+export CI=true LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-4}"
+unset LEAN_PATH LEAN_SRC_PATH LEAN_SYSROOT LAKE_HOME
+unset PIONC PION_QBE PION_RT_DIR PION_RT_LIB PION_TOOLCHAIN_FILE PION_TOOLCHAIN_DIR
+envs=$(sh "$REPO_ROOT/pion/station/scripts/ensure-pionc.sh" --print-env)
+eval "$envs"
+test "$PION_BUILD_SHA" = "$(cat "$REPO_ROOT/pion/station/TOOLCHAIN")"
+echo "Pion $PION_BUILD_SHA"
 
-mkdir -p "$PROOFS_DIR/.deps" "$WORK_DIR"
-
-echo "=== [1/7] Aeneas Lean backend ($AENEAS_REV) ==="
-if [ -z "${AENEAS_DIR:-}" ]; then
-  AENEAS_CACHE="${AENEAS_CACHE:-$HOME/.cache/aeneas-$AENEAS_REV}"
-  if [ ! -d "$AENEAS_CACHE/.git" ]; then
-    git clone -q https://github.com/AeneasVerif/aeneas.git "$AENEAS_CACHE"
-  fi
-  git -C "$AENEAS_CACHE" checkout -q "$AENEAS_REV"
-  AENEAS_DIR="$AENEAS_CACHE/backends/lean"
-fi
-ln -sfn "$AENEAS_DIR" "$PROOFS_DIR/.deps/aeneas"
-
-echo "=== [2/7] Mathlib cache check ==="
-cd "$PROOFS_DIR"
-if [ ! -d "$PROOFS_DIR/.lake/packages/mathlib/.lake/build" ]; then
-  if [ -n "${LEAN_PACKAGES_SEED:-}" ]; then
-    mkdir -p "$PROOFS_DIR/.lake"
-    cp -Rc "$LEAN_PACKAGES_SEED" "$PROOFS_DIR/.lake/packages" 2>/dev/null || cp -R "$LEAN_PACKAGES_SEED" "$PROOFS_DIR/.lake/packages"
-  else
-    lake exe cache get
-  fi
-fi
-
-echo "=== [3/7] pionc extract-lean (fork, history, role, views) ==="
-for pkg in "$RULES_DIR/packages/fork" "$RULES_DIR/packages/history" "$RULES_DIR/packages/role"; do
-  OUT=$(pionc extract-lean --json --out "$PROOFS_DIR" "$pkg")
-  echo "$OUT"
+CACHE=${RULES_LEAN_CACHE:-"$PROOFS_DIR/.deps"}
+key=$(bash "$SCRIPT_DIR/prepare-lean.sh" --key)
+bash "$SCRIPT_DIR/prepare-lean.sh"
+CACHE=$(cd "$CACHE/$key" && pwd)
+export PATH="$CACHE/bin:$PATH"
+WORK_DIR=$(mktemp -d)
+trap 'rm -rf "$WORK_DIR"' EXIT
+cd "$WORK_DIR"
+cp "$PROOFS_DIR"/PionLean.lean "$PROOFS_DIR"/Eval.lean .
+for d in PionLean RulesProofs; do
+  mkdir "$d"
+  cp "$PROOFS_DIR/$d"/*.lean "$d/"
 done
-OUT=$(pionc extract-lean --json --pkg views --out "$PROOFS_DIR" "$REPO_ROOT/pion/client-core")
-echo "$OUT"
-
+# Every local module must come from this run, including the Pion model.
+export LEAN_PATH="$PWD:$CACHE/upstream"
+python3 "$SCRIPT_DIR/check_lean.py" extract
+compile() {
+  echo "Checking $1"
+  if ! lean -o "$1.olean" "$1.lean" >build.log 2>&1 || grep -q 'declaration uses .sorry' build.log; then
+    cat build.log >&2
+    exit 1
+  fi
+}
+for m in PionLean/Basic PionLean/Lemmas PionLean RulesProofs/Common; do compile "$m"; done
 for m in Fork History Role Views; do
-  for f in Types Funs FunsExternal FunsExternal_Template; do
-    if [ ! -f "$PROOFS_DIR/$m/$f.lean" ]; then
-      echo "FAIL: missing $m/$f.lean" >&2
-      exit 1
-    fi
-  done
+  for f in Types FunsExternal FunsExternal_Template Funs; do compile "$m/$f"; done
 done
+for m in RulesProofs/*Proofs.lean; do compile "${m%.lean}"; done
+lean RulesProofs/CheckAxioms.lean > axioms.out
+cat axioms.out
+python3 "$SCRIPT_DIR/check_lean.py" audit
 
-echo "=== [4/7] Forbidden-tactic scan ==="
-if grep -rnwE "sorry|admit|bv_decide|native_decide" "$PROOFS_DIR/RulesProofs" >/dev/null; then
-  echo "FAIL: RulesProofs must not contain sorry / admit / bv_decide / native_decide" >&2
-  grep -rnwE "sorry|admit|bv_decide|native_decide" "$PROOFS_DIR/RulesProofs" >&2
-  exit 1
-fi
-
-echo "=== [5/7] lake build (LEAN_NUM_THREADS=$LEAN_THREADS) ==="
-set +e
-LEAN_NUM_THREADS="$LEAN_THREADS" lake build PionLean Fork History Role Views RulesProofs > "$WORK_DIR/build.log" 2>&1
-RC=$?
-set -e
-grep -v '^✔\|^trace\|^info\|^⣾\|^⣷\|^⣯\|^⣟\|^⡿\|^⢿\|^⣻\|^⣽' "$WORK_DIR/build.log" | tail -80 || true
-if [ "$RC" -ne 0 ] || grep -q '^error:' "$WORK_DIR/build.log"; then
-  echo "FAIL: lake build failed (rc=$RC)" >&2
-  exit 1
-fi
-if grep -q "declaration uses .sorry" "$WORK_DIR/build.log"; then
-  echo "FAIL: a declaration uses sorry" >&2
-  exit 1
-fi
-
-echo "=== [6/7] Axiom audit (CheckAxioms.lean) ==="
-lake env lean "$PROOFS_DIR/RulesProofs/CheckAxioms.lean" > "$WORK_DIR/axioms.out" 2>&1
-cat "$WORK_DIR/axioms.out"
-THEOREMS=$(grep -c "depends on axioms:\|does not depend on any axioms" "$WORK_DIR/axioms.out")
-if [ "$THEOREMS" -lt 40 ]; then
-  echo "FAIL: expected >= 40 audited theorems, got $THEOREMS" >&2
-  exit 1
-fi
-BAD_AXIOMS=$(python3 -c '
-import re, sys
-text = open(sys.argv[1]).read()
-allowed = {"propext", "Classical.choice", "Quot.sound"}
-bad = set()
-for m in re.finditer(r"depends on axioms:\s*\[([^\]]*)\]", text, re.S):
-    for ax in m.group(1).split(","):
-        ax = ax.strip()
-        if ax and ax not in allowed:
-            bad.add(ax)
-for ax in sorted(bad):
-    print(ax)
-' "$WORK_DIR/axioms.out")
-if [ -n "$BAD_AXIOMS" ]; then
-  echo "FAIL: unexpected axioms found: $BAD_AXIOMS" >&2
-  exit 1
-fi
-echo "axioms: $THEOREMS theorems audited, only standard axioms {propext, Classical.choice, Quot.sound}"
-
-echo "=== [7/7] Differential check (native Pion vs Lean #eval) ==="
+# Reuse the views workspace and its lock, including all transitive dependencies.
 RUNNER_DIR="$WORK_DIR/native_runner"
 mkdir -p "$RUNNER_DIR/src"
-cat > "$RUNNER_DIR/pion.toml" <<EOF
-[workspace]
-members = ["."]
-
-[workspace.dependencies]
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.0", subdir = "packages/base64" }
-effect = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "effect-v0.1.0", subdir = "packages/effect" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.0", subdir = "packages/crypto" }
-flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.0", subdir = "packages/flate" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.0", subdir = "packages/url" }
-time = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "time-v0.1.0", subdir = "packages/time" }
-http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.1.0", subdir = "packages/http1" }
-json5 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json5-v0.1.0", subdir = "packages/json5" }
-base_codec = { path = "$REPO_ROOT/pion/base/packages/base_codec" }
-wire = { path = "$REPO_ROOT/pion/base/packages/wire" }
-shell = { path = "$REPO_ROOT/pion/base/packages/shell" }
-sql = { path = "$REPO_ROOT/pion/base/packages/sql" }
-mesh = { path = "$REPO_ROOT/pion/base/packages/mesh" }
-form = { path = "$RULES_DIR/packages/form" }
-fork = { path = "$RULES_DIR/packages/fork" }
-history = { path = "$RULES_DIR/packages/history" }
-role = { path = "$RULES_DIR/packages/role" }
-lock = { path = "$RULES_DIR/packages/lock" }
-vault = { path = "$RULES_DIR/packages/vault" }
-outbox = { path = "$REPO_ROOT/pion/client-core/packages/outbox" }
-store = { path = "$REPO_ROOT/pion/client-core/packages/store" }
-protocol = { path = "$REPO_ROOT/pion/client-core/packages/protocol" }
-core_abi = { path = "$REPO_ROOT/pion/client-core/packages/core_abi" }
-views = { path = "$REPO_ROOT/pion/client-core/packages/views" }
-
+core="$REPO_ROOT/pion/client-core"
+cp "$core/pion.lock" "$RUNNER_DIR/"
+{
+  printf '[workspace]\nmembers = ["."]\n'
+  sed -n '/^\[workspace.dependencies\]/,$p' "$core/pion.toml" | sed "s|path = \"|path = \"$core/|g"
+} > "$RUNNER_DIR/pion.toml"
+cat >> "$RUNNER_DIR/pion.toml" <<'EOF'
 [package]
 name = "rules_diff_runner"
 version = "0.1.0"
@@ -257,10 +167,11 @@ fn main(w : World) -> Unit {
 }
 EOF
 
-pionc build -o "$WORK_DIR/native_runner_bin" "$RUNNER_DIR"
-"$WORK_DIR/native_runner_bin" > "$WORK_DIR/native.out"
-lake env lean "$PROOFS_DIR/Eval.lean" > "$WORK_DIR/lean.out"
-diff -u "$WORK_DIR/native.out" "$WORK_DIR/lean.out"
-CASES=$(wc -l < "$WORK_DIR/native.out" | tr -d ' ')
-echo "differential: $CASES cases, diff -u exit 0"
+"$PIONC" build -o "$WORK_DIR/native_runner_bin" "$RUNNER_DIR"
+"$WORK_DIR/native_runner_bin" > native.out
+lean Eval.lean > lean.out
+diff -u native.out lean.out
+test "$(cut -d= -f1 native.out | sort -u | wc -l)" -eq 40
+echo "differential: 40 cases, diff -u exit 0"
+python3 -B "$SCRIPT_DIR/planted.py"
 echo "PASS: prove-lean"

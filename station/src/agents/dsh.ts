@@ -58,6 +58,12 @@ const OPEN = "open";
 const MCP_TOKEN_VAR = "STILLFAIL_MCP_TOKEN";
 /// The patch value that reads the token there when dsh loads it (a YAML tag JSON cannot say: written in by `patchText`).
 const TOKEN_HEADER = "__stillfail_mcp_authorization__";
+/// Retry policy for dsh's `llm-retry` plugin: dsh's default `retryableCodes` omit `MALFORMED_RESPONSE` (a provider
+/// truncating or mangling tool-call JSON) and `STREAM_CLOSED`, failing the whole turn on the first bad response.
+const RETRY_POLICY = {
+  mode: "normal",
+  retryableCodes: ["EMPTY_RESPONSE", "MALFORMED_RESPONSE", "RATE_LIMIT", "SERVER", "STREAM_CLOSED", "TIMEOUT", "TRANSPORT"],
+};
 
 /// Reasoning effort in the station's terms (pool.ts: low, medium, high, max) as each route takes it.
 const piEffort = (effort: string | undefined) => (effort && ["minimal", "low", "medium", "high", "xhigh", "max"].includes(effort) ? effort : undefined);
@@ -121,6 +127,7 @@ export function dshSetup(route: DshRoute | null, model: string | undefined, effo
       // refuses any effort for it: the model is said to take the profile's.
       entry.reasoningEfforts = { off: null, [reasoning]: reasoning };
     }
+    provider.retryPolicy = RETRY_POLICY;
     patch.push({ id: "llm-pi-ai", config: { providers: { [ROUTE]: provider } } });
     chosen = { provider: ROUTE, model };
   } else if (route?.kind === "deepseek") {
@@ -129,6 +136,7 @@ export function dshSetup(route: DshRoute | null, model: string | undefined, effo
     const reasoning = deepseekEffort(effort);
     chosenEffort = reasoning;
     if (reasoning) config.reasoningEffort = reasoning;
+    config.retryPolicy = RETRY_POLICY;
     patch.push({ id: "llm-deepseek", config });
     chosen = { provider: DEEPSEEK_ROUTE, model: model ?? DEEPSEEK_MODEL };
   } else if (model !== undefined) {

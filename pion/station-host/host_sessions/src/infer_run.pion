@@ -4,7 +4,6 @@ import "host_runtime"
 import "js_json"
 import "parse_claude"
 import "parse_codex"
-import "pieces"
 import "proc"
 import "station_drivers"
 
@@ -13,7 +12,7 @@ import "station_drivers"
 // live steps heard as the drivers tell them (`RuntimeEvent`: a top-level text step's text kept, a tool started noted),
 // ended at its turn's end. Runs on a wait-pool thread; nothing of it reaches the sessions actor.
 
-extern "C" fn hn_http_bytes(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, status : Ptr, received : Ptr) -> Ptr
+extern "C" fn hn_http_bytes_via(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, proxy_mode : Int, proxy : Ptr, status : Ptr, received : Ptr) -> Ptr
 
 // Why an exchange did not answer (selection-intent.ts `AttemptFailure`): `retryable`, another candidate may be tried;
 // `skip`, not another of the same profile; `timeout`, the whole request's time is spent.
@@ -78,7 +77,7 @@ fn ended(heard : Heard, outcome : Result[Unit,String], timed_out : Bool) -> Resu
 
 // A Claude Code or ACP (Antigravity CLI) process run as a turn's is (runner.pion `run_child`), its reports kept here: the
 // live steps heard, the rest let go. `deadline_us`: when the whole request's time is spent.
-fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : String, data : String, key : String, model : String, effort : String, instructions : String, text : String, heard : Heard, deadline_us : Int64, station : host_runtime::CancelToken) -> Result[String,Attempt] {
+fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : String, data : String, key : String, model : String, effort : String, instructions : String, text : String, heard : Heard, deadline_us : Int64, station : host_runtime::CancelToken, agy : Bool = false) -> Result[String,Attempt] {
   let opened_s : Result[host_runtime::Mailbox[Request],String] = host_runtime::Mailbox::new(256)
   let opened_e : Result[host_runtime::Mailbox[host_http::Publication],String] = host_runtime::Mailbox::new(256)
   let opened_i : Result[host_runtime::Mailbox[String],String] = host_runtime::Mailbox::new(1)
@@ -96,16 +95,18 @@ fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : St
   let input = RunnerInput::{compact:false,resume:"",mcp_url:"",credential:"",profile_home:home,model:model,effort:effort,instructions:instructions,skills_dir:None,data:data,key:key,turn:key,inbox:inbox,sessions:sessions,events:events,stop:stop}
   let finished = AtomicInt::new(0)
   let timed = AtomicInt::new(0)
-  let told : Channel[(String,String,Bool)] = Channel::new(1)
+  let told : Channel[(String,String,Bool,String)] = Channel::new(1)
   let most = heard.most
   let stop_at_tool = heard.stop_at_tool
   let mut outcome : Result[Unit,String] = Err("not run")
   scope(w,fn(s : Scope) -> Unit {
     spawn(s,fn() -> Unit {
       let mine = Heard::{said:"",text_id:"",used_tool:false,most:most,stop_at_tool:stop_at_tool}
+      let mut named = ""
       while true {
         match sessions.recv_timeout(50L) {
           Ok(Some(LiveEvent(_,step))) => match base_codec::json_parse(step) { Ok(j) => mine.step(prop(j,"event"),stop); Err(_) => () }
+          Ok(Some(RuntimeId(_,_,id))) => named = id
           Ok(Some(_)) => ()
           Ok(None) => break
           Err(_) => if finished.load() != 0 { break }
@@ -113,7 +114,7 @@ fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : St
         while true { match events.try_recv() { Ok(Some(_)) => (); _ => break } }
         if finished.load() == 0 && timed.load() == 0 && (clock_monotonic_us() > deadline_us || host_runtime::cancelled(station)) { let _ = timed.fetch_add(1); host_runtime::cancel(stop) }
       }
-      let _ = told.send((mine.said,mine.text_id,mine.used_tool))
+      let _ = told.send((mine.said,mine.text_id,mine.used_tool,named))
     })
     outcome = run_child(w,spec,user_line(text),stop,input)
     let _ = finished.fetch_add(1)
@@ -124,7 +125,17 @@ fn exchange_child(w : World, spec : station_drivers::DriverLaunchSpec, home : St
   sessions.release(w)
   events.release(w)
   inbox.release(w)
-  match told.recv() { Some((said,id,tool)) => { heard.said = said; heard.text_id = id; heard.used_tool = tool }; None => () }
+  match told.recv() {
+    Some((said,id,tool,named)) => {
+      heard.said = said
+      heard.text_id = id
+      heard.used_tool = tool
+      // (what an Antigravity CLI kept of the helper's own conversation goes with it: agy.ts `#cleanupTextOnly`; one
+      // the lock keeps here now, for `relieve_orphan_transcripts_now`)
+      if agy { agy_forget_helper(home, data, named) }
+    }
+    None => ()
+  }
   ended(heard,outcome,timed.load() != 0)
 }
 
@@ -266,7 +277,7 @@ fn codex_infer_exchange(
     Ok(_) => ()
     Err(e) => return Err(attempt_elsewhere("open", e))
   }
-  let parts = pieces::Pieces::new()
+  let scanner = BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES,drop_prefixes=CODEX_DROP_PREFIXES)
   let live = parse_codex::Live::new()
   while true {
     if clock_monotonic_us() > deadline_us || host_runtime::cancelled(station) {
@@ -282,16 +293,17 @@ fn codex_infer_exchange(
       Ok(Closed) => return Err(attempt_elsewhere("closed", "Codex app-server disconnected"))
       Err(e) => return Err(attempt_elsewhere("open", e))
     }
-    for raw in parts.lines(bytes) {
-      if raw.length() > 1048576 {
-        return Err(attempt_failed("other", "oversized Codex reply"))
-      }
-      let frame = match base_codec::json_parse(raw.to_string()) { Ok(f) => f; Err(_) => continue }
+    let (lines, _) = scanner.push(bytes)
+    for item in lines {
+      let (frame,oversized) = match item.rpc_frame() { Some(pair) => pair; None => continue }
       let method = field(frame, "method")
-      let id = match prop(frame, "id") { Num(n, _) => n.to_int(); _ => -1 }
+      let id = rpc_int_id(frame).unwrap_or(-1)
       if method != "" && id >= 0 {
-        let failure = RpcFailure::{ jsonrpc: "2.0", id: prop(frame, "id"), error: RpcError::{ code: -32601, message: "unsupported app-server request" } }
-        match (io.write)(failure.to_json() + "\n") { Ok(_) => (); Err(e) => return Err(attempt_elsewhere("open", e)) }
+        match (io.write)(unsupported_rpc(prop(frame,"id"))) { Ok(_) => (); Err(e) => return Err(attempt_elsewhere("open", e)) }
+        continue
+      }
+      if oversized {
+        if method == "" && id == pending_id { return Err(attempt_failed("other", "oversized Codex reply")) }
         continue
       }
       if method == "" {
@@ -443,7 +455,7 @@ fn exchange_codex(w : World, spec : station_drivers::DriverLaunchSpec, text : St
 }
 
 // A keyed profile's chat completion (title-completion.ts `completeTitle`): the profile's own endpoint and key, no tools,
-// the answer's first choice's text.
+// the answer's first choice's text, asked through the proxy agentEnv names (`profileFetch`).
 struct Completion {
   endpoint : String
   key : String
@@ -451,7 +463,7 @@ struct Completion {
   headers : Array[(String,String)]
 }
 
-fn complete_text(w : World, c : Completion, instructions : String, input : String, max_tokens : Int, deadline_us : Int64, station : host_runtime::CancelToken) -> Result[String,Attempt] {
+fn complete_text(w : World, data : String, c : Completion, instructions : String, input : String, max_tokens : Int, deadline_us : Int64, station : host_runtime::CancelToken) -> Result[String,Attempt] {
   let lines = StringBuilder()
   for h in c.headers {
     let (k,v) = h
@@ -471,8 +483,9 @@ fn complete_text(w : World, c : Completion, instructions : String, input : Strin
   if host_runtime::cancelled(station) { return Err(attempt_timeout()) }
   let wake = host_runtime::subscribe(station)
   if wake < 0 { return Err(attempt_elsewhere("api","cannot watch the request")) }
+  let (mode,proxy) = host_upkeep::egress_via(agent_env_egress(disk_json(w,data + "/config.json").unwrap_or(base_codec::json_null())),c.endpoint)
   let out = ptr_alloc(8L)
-  let raw = hn_http_bytes("POST".as_cstr(),c.endpoint.as_cstr(),lines.to_string().as_cstr(),bytes_data_ptr(body),body.length(),wake,left,256000,out,ptr_offset(out,4L))
+  let raw = hn_http_bytes_via("POST".as_cstr(),c.endpoint.as_cstr(),lines.to_string().as_cstr(),bytes_data_ptr(body),body.length(),wake,left,256000,mode,proxy.as_cstr(),out,ptr_offset(out,4L))
   let _ = body.length()
   host_runtime::unsubscribe(w,station,wake)
   if ptr_is_null(raw) { ptr_free(out); return Err(if host_runtime::cancelled(station) { attempt_timeout() } else { attempt_elsewhere("api","title completion failed") }) }
@@ -488,4 +501,12 @@ fn complete_text(w : World, c : Completion, instructions : String, input : Strin
     (Str(s),Null) => Ok(s)
     _ => Err(attempt_elsewhere("api","title completion missing"))
   }
+}
+
+// What the Antigravity CLI of profile home `home` kept of helper conversation `id` (station_drivers `agy_kept`), let go.
+fn agy_forget_helper(home : String, data : String, id : String) -> Unit {
+  if !station_drivers::agy_is_id(id) { return }
+  let real_data = match station_sys::realpath(data) { Some(r) => r; None => return }
+  let k = match station_drivers::agy_kept(home, id, "/") { Some(k) => k; None => return }
+  let _ = host_upkeep::agy_locked(data, fn() -> Int { host_upkeep::agy_let_go(k, real_data, false) })
 }

@@ -1,7 +1,7 @@
 // What a make of the `lock` topic costs, counted (2026-11-14: on an owner's Android phone, build 0.1.9172, 9 of 14 slow
 // `core.flush` were `lock`, 236–279 ms each, rounds of them a minute; the workspace, 1 member, 8 devices, 5 stations, a
 // chain of 32 entries, had not moved, held back by what says nothing). Counted as the rules are called by the core's own
-// code (test/rules-counted.ts: each call into rules/js/rules.js by name, the hashes and signatures they ask) and the
+// code (test/rules-counted.ts: each call into rules-frozen.js by name, the hashes and signatures they ask) and the
 // signatures checked in fact (vault/verified.ts `verifies`); the milliseconds in Node are printed, never held. Three
 // workspaces of that size on the station's own code (as test/lock-handover-world.ts's): (a) not moved, this device the
 // owner's that would move it, held back (its own build under MOVED_FROM_BUILD, `heldBack`); (b) not moved, a member's

@@ -1,6 +1,6 @@
 // What of the station's chats a viewer sees: those of their own workspace. A request that names
 // a session, a chat or a job of another workspace is answered as one naming what is not there.
-import { type Answer, codedError, error, percentDecode } from "./request.ts";
+import { type Answer, type Request, codedError, codedRefusal, error, input, segment } from "./request.ts";
 import type { ScreenSource } from "../screens/source.ts";
 import { type InWorkspace, handedWs, sees, seesMissing } from "../store/rows.ts";
 import type { Store } from "../store/store.ts";
@@ -59,8 +59,6 @@ export function seerOf(store: Store, of: { session: string } | { thread: number 
 
 /// What names one of them: `/sessions/:key…`, `/threads/:id…`, `/jobs/:id…`.
 const NAMED = /^\/*(sessions|threads|jobs)\/+([^/]+)/;
-/// admin/mod.rs `segment_decode`, as the routes read a key.
-const segment = (s: string) => percentDecode(s.replace(/\+/g, "%2B"));
 
 /// The 404 a request is answered with when what its path names is there but of another workspace than the viewer's;
 /// null otherwise (what is not there at all is the route's to say).
@@ -90,7 +88,7 @@ export function notHere(path: string, message: string): Answer {
 
 /// Where a chat a write's path names went (replica/handover.ts), for a viewer it is not seen by here: one of its sessions
 /// handed to another station of the viewer's workspace and shown there (its `ws` here `handed:`), so that the write is
-/// answered as a message to it is (409, `moved`: routes/hub.ts `movedAnswer`) and a device aims it there; null for
+/// answered as a message to it is (409, `moved`: routes/hub.ts `movedOf`) and a device aims it there; null for
 /// anything else (a chat of another workspace, one still coming here, one not there), which stays not there. Only for
 /// what `elsewhere` said not seen: a thread with a session still here is written here.
 export function went(store: Store, path: string, viewer: InWorkspace): { session: string; station: string; thread: number | null; there: number | null } | null {
@@ -107,4 +105,56 @@ export function went(store: Store, path: string, viewer: InWorkspace): { session
     return { session: key, station: h.station, thread: h.thread, there: h.there };
   }
   return null;
+}
+
+// Only after checking the viewer and replaying any receipt. Neither a temporary refusal nor a failed
+// claim is a receipt: the same message can be sent under the same key if the chat stays here.
+export function checkWrite(store: Store, keys: string[]): void {
+  for (const key of keys) {
+    // Keep refusing through the save of "shown": only shownThere changes the session's visibility.
+    if (store.chatWrites.moving(key) || (store.handedTo(key) !== null && !store.sessionWs(key)?.startsWith(handedWs("")))) {
+      throw codedRefusal(409, "This chat is moving to another station. Try again when the move is complete.", "station.refused.chat.moving", {}, { noCache: true });
+    }
+  }
+}
+
+export function admit(store: Store, keys: string[]): () => void {
+  checkWrite(store, keys);
+  return store.chatWrites.writing(keys);
+}
+
+export function members(store: Store, viewer: Request["viewer"], thread: number): string[] {
+  const keys = new Set(store.threadSessions(thread).map((m) => m.session));
+  const home = store.getThread(thread)?.home;
+  if (home) keys.add(home);
+  return [...keys].filter((key) => sessionSeen(store, viewer, key));
+}
+
+/// Called on a matched route. Read marks and selection intent are reads. Card decisions and shares
+/// check their own permissions first. Batch actions check their actual selection in the hub route.
+export function deviceWrite(store: Store, r: Request): (() => void) | undefined {
+  if (r.method === "GET" || r.method === "HEAD") return;
+  const [kind, raw, action] = r.path.split("/").filter(Boolean);
+  if (kind === "threads") {
+    const keys: string[] = [];
+    if (!raw || action === "sessions") {
+      const key = input(r).session;
+      if (typeof key !== "string" || !sessionSeen(store, r.viewer, key)) return;
+      keys.push(key);
+    }
+    if (raw) {
+      if (!action || !["messages", "sessions", "archive", "relay", "regenerate-title", "title", "hidden", "muted", "keep", "dismissed", "classification", "proposals"].includes(action)) return;
+      const id = Number(segment(raw));
+      if (!Number.isSafeInteger(id)) return;
+      keys.push(...members(store, r.viewer, id));
+    }
+    if (keys.length) return admit(store, keys);
+  } else if (kind === "sessions" && raw) {
+    if (action ? ["stop", "cancel-retry", "retry", "reassign", "evict", "warm", "compact", "clear", "settings", "archive", "jobs", "title", "pin", "widget-state"].includes(action) : r.method === "DELETE") {
+      return admit(store, [segment(raw)]);
+    }
+  } else if (kind === "jobs" && raw && action === "stop") {
+    const job = store.getJob(segment(raw));
+    if (job) return admit(store, [job.sessionKey]);
+  }
 }

@@ -44,8 +44,9 @@ import { HelperApp, helperApp } from "./helper/app.ts";
 import { HelperGrants } from "./helper/grants.ts";
 import { HelperFiles } from "./helper/files.ts";
 import { ConfigFile } from "./ops/config.ts";
+import { stationLog } from "./ops/log-export.ts";
 import { Own as OwnPaths } from "./ops/own.ts";
-import { previousExited, previousProcess } from "./ops/previous.ts";
+import { ownMark, previousExited, previousProcess } from "./ops/previous.ts";
 import { PeerBus } from "./mesh/bus.ts";
 import type { Outside } from "./mesh/peer.ts";
 import { Net } from "./jobs/load.ts";
@@ -94,7 +95,10 @@ export class ControlPlane extends Context.Service<ControlPlane, ControlPlaneShap
         );
         // (the platform's, not process.platform: test/platform.test.ts)
         const traceResource: [string, string][] = [["service.version", stationVersion(app) ?? ""], ["os.type", platform.buildOs ?? platform.os], ["host.arch", process.arch], ["process.runtime.name", "nodejs"]];
-        return ControlPlane.of(makeControlPlane({ state, changes, key, up, provider, traceResource }));
+        const plane = makeControlPlane({ state, changes, key, up, provider, traceResource });
+        // (LIFO: flushes and detaches stationLog before state.close() closes CloudTransport)
+        yield* Effect.addFinalizer(() => Effect.promise(() => stationLog.flushAndDetach(plane)));
+        return ControlPlane.of(plane);
       }),
     );
   }
@@ -383,12 +387,13 @@ export class Own extends Context.Service<Own, OwnPaths>()("stillfail/Own") {
 /// The station process before this one (ops/previous.ts), and its end: what only one process may have waits on it, and
 /// what its event streams told is taken up from it alone (api/events.ts). Looked for as this process starts, before it
 /// writes its own run/hub.json.
-export class Previous extends Context.Service<Previous, { readonly pid: number | null; readonly gone: Promise<void>; readonly exited: Promise<void> }>()("stillfail/Previous") {
+/// `mark`: this process's own line for run/hub.json (ops/previous.ts `ownMark`), which it writes as it holds them.
+export class Previous extends Context.Service<Previous, { readonly pid: number | null; readonly gone: Promise<void>; readonly exited: Promise<void>; readonly mark: string }>()("stillfail/Previous") {
   static readonly layer = Layer.effect(
     Previous,
     Effect.gen(function* () {
       const previous = previousProcess(join((yield* Paths).data, "run"));
-      return { ...previous, exited: previousExited(previous) };
+      return { pid: previous.pid, gone: previous.gone, exited: previousExited(previous), mark: ownMark() };
     }),
   );
 }
@@ -405,6 +410,10 @@ export class Peers extends Context.Service<Peers, PeerBus>()("stillfail/Peers") 
 /// shares chats with (`outside`), a port of another station forwarded here (`forwarded`), the runtimes its device tools
 /// see (`runtimes`). The mesh no longer reaches into the agents' side.
 export type MeshSideShape = {
+  beforePeersClose?: () => Promise<void>;
+  /// Set as the launcher hands over to the next process (main.ts): parts skip what that process does again as it starts
+  /// (the copies' final export and uploads, replica/module.ts). Not set on a stop or sleep.
+  handingOver?: boolean;
   relayControl?: { list(workspace: string): unknown[]; revoke(workspace: string, node: string): Promise<unknown> };
   readonly net: Net;
   readonly peers: { route: PeerRoute | null };
@@ -429,7 +438,7 @@ export type MeshSideShape = {
 export type HubSide = { current: HubNow | null; readonly listeners: Set<(hub: HubNow | null) => void> };
 export type HubNow = { mirror: HubMirror; client: HubClient; carries: (workspace: string) => boolean; describeChanged?: () => void };
 export class MeshSide extends Context.Service<MeshSide, MeshSideShape>()("stillfail/MeshSide") {
-  static readonly layer = Layer.sync(MeshSide, (): MeshSideShape => ({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null, traces: null, rescueDial: null, hub: { current: null, listeners: new Set() }, busy: new Set() }));
+  static readonly layer = Layer.sync(MeshSide, (): MeshSideShape => ({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null, traces: null, rescueDial: null, hub: { current: null, listeners: new Set() }, busy: new Set(), handingOver: false }));
 }
 
 /// A device as an agent is shown it (devices/, 2026-11-10): what it is, where it is attached, whose it is, and whether

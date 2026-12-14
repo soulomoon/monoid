@@ -4,6 +4,7 @@
 import "base_codec"
 import "protocol"
 import "sql"
+import "store"
 import "views"
 
 fn topic_text(topic : protocol::Topic, name : String) -> String {
@@ -14,14 +15,14 @@ fn topic_text(topic : protocol::Topic, name : String) -> String {
 }
 
 /// The addresses of `ws_scope`'s stations whose chats this viewer may read now; None where the workspace is not.
-fn ClientCore::project_stations(self : ClientCore, ws_scope : String) -> Option[Array[String]] {
+fn ClientCore::project_stations(self : ClientCore, ws_scope : String, incomplete : () -> Unit = fn() { }) -> Option[Array[String]] {
   if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
     return None
   }
   if ws_scope.length() > 0 && !self.can_read_confirmed_key(ws_scope, "workspace:" + ws_scope) {
     return None
   }
-  let briefs = self.confirmed_station_briefs(ws_scope)
+  let briefs = self.confirmed_station_briefs(ws_scope, incomplete=incomplete)
   let out : Array[String] = []
   for i in 0..<briefs.length() {
     out.push(if briefs[i].address.length() > 0 { briefs[i].address } else { briefs[i].id })
@@ -48,23 +49,88 @@ fn topic_answer(id : Int64, r : sql::SqlResult[base_codec::Json]) -> Option[prot
   }
 }
 
-/// The `projects` topic (`{ scope, cursor?, q? }`).
-fn ClientCore::evaluate_projects_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
-  let ws_scope = topic_text(topic, "scope")
-  match self.project_stations(ws_scope) {
-    None => Some(self.projects_unread(id, ws_scope))
-    Some(stations) =>
-    topic_answer(id, views::project_projects(self.db, stations, ws_scope, self.project_pages, cursor=topic_text(topic, "cursor"), q=topic_text(topic, "q"), collate=Some(self.browse_collate)))
-  }
+/// Counts depend on the roster, station documents and chat rows, never on the note being edited.
+/// Reuse a successful read only on a checked writer, for canonical addresses of this workspace.
+struct ProjectTotals {
+  db_id : Int
+  generation : (Int64, Int64, Int64, Int64, Int64)
+  home : String
+  station : String
+  epoch : Int64
+  auth : Int
+  sub : String
+  complete : Bool
+  counts : Map[String, views::ProjectCounts]
+  unclassified : Int
 }
 
-/// The `project` topic (`{ scope, name, cursor? }`).
-fn ClientCore::evaluate_project_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
-  let ws_scope = topic_text(topic, "scope")
-  match self.project_stations(ws_scope) {
-    None => Some(self.projects_unread(id, ws_scope))
-    Some(stations) => topic_answer(id, views::project_detail(self.db, stations, ws_scope, topic_text(topic, "name"), cursor=topic_text(topic, "cursor")))
+/// The same authorized totals and snapshot prepare a move even with no page open.
+/// Only a topic builds a page or advances its pagination state.
+fn ClientCore::project_rows(self : ClientCore, id : Int64, ws : String, requested : String) -> Result[(views::ProjectRows, String), protocol::CoreEvent] {
+  if ws == "" || !self.can_read_confirmed_key(ws, "workspace:" + ws) {
+    if ws != "" || self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+      return Err(self.projects_unread(id, ws))
+    }
   }
+  let trusted = ws != "" && workspace_db_trusted(self.db) && self.db.verified_tables.contains("chat_counts") &&
+  !self.membership.has_pending_auth_confirm(ws)
+  let lane = self.project_lane(ws)
+  let auth = self.auth.workspace_auth_gen(ws)
+  let sub = self.membership.effective_sub()
+  let generation = (self.db.table_generation("workspace"), self.db.table_generation("station"),
+    self.db.table_generation("station_fit"), self.db.table_generation("chat"), self.db.table_generation("chat_counts"))
+  let totals = match lane.counts {
+    Some(c) if trusted && c.db_id == self.db.id && c.generation == generation && c.auth == auth && c.sub == sub &&
+    c.home == self.workspace && c.station == self.station && c.epoch == self.account_epoch => c
+    _ => {
+      lane.counts = None
+      let complete = [true]
+      let stations = match self.project_stations(ws, incomplete=fn() { complete[0] = false }) { Some(ss) => ss; None => return Err(self.projects_unread(id, ws)) }
+      let (counts, unclassified) = match views::project_counts(self.db, stations, owner=Some((self.rows_memo, auth))) {
+        sql::SqlResult::Ok(x) => x
+        sql::SqlResult::Err(e) => return Err(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+      }
+      let c = ProjectTotals::{ db_id: self.db.id, generation, home: self.workspace, station: self.station, epoch: self.account_epoch, auth, sub, complete: complete[0], counts, unclassified }
+      let mut keep = trusted && complete[0]
+      for st in stations { if adb_ws_of(st) != Some(ws) { keep = false } }
+      if keep { lane.counts = Some(c) }
+      c
+    }
+  }
+  let base = match store::get_workspace_pref(self.db, ws, "choice:projectsInfo") {
+    sql::SqlResult::Ok(Some(raw)) => match lane.snapshot {
+      Some((text, entries)) if text == raw => entries
+      _ => {
+        let parsed = views::projects_info_from(raw)
+        lane.snapshot = Some((raw, parsed))
+        parsed
+      }
+    }
+    sql::SqlResult::Ok(None) => { lane.snapshot = None; Map::new() }
+    sql::SqlResult::Err(e) => return Err(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+  }
+  let shown = views::ProjectRows::new(totals.counts, totals.unclassified, base)
+  Ok((shown, self.project_shown(ws, totals, shown, requested)))
+}
+
+fn ClientCore::project_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws = topic_text(topic, "scope")
+  let (shown, name) = match self.project_rows(id, ws, topic_text(topic, "name")) {
+    Ok(pair) => pair
+    Err(event) => return Some(event)
+  }
+  let cursor = topic_text(topic, "cursor")
+  if topic.name == "project" { return topic_answer(id, shown.detail(name, cursor)) }
+  let page = shown.page(ws, self.project_pages, cursor, topic_text(topic, "q"), Some(self.browse_collate))
+  Some(protocol::CoreEvent::Value(id, page, None))
+}
+
+fn ClientCore::evaluate_projects_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  self.project_topic(id, topic)
+}
+
+fn ClientCore::evaluate_project_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  self.project_topic(id, topic)
 }
 
 /// The `tags` topic (`{ scope, cursor?, q? }`).
@@ -72,6 +138,6 @@ fn ClientCore::evaluate_tags_topic(self : ClientCore, id : Int64, topic : protoc
   let ws_scope = topic_text(topic, "scope")
   match self.project_stations(ws_scope) {
     None => Some(self.projects_unread(id, ws_scope))
-    Some(stations) => topic_answer(id, views::project_tags(self.db, stations, self.project_pages, cursor=topic_text(topic, "cursor"), q=topic_text(topic, "q"), collate=Some(self.browse_collate)))
+    Some(stations) => topic_answer(id, views::project_tags(self.db, stations, self.project_pages, cursor=topic_text(topic, "cursor"), q=topic_text(topic, "q"), collate=Some(self.browse_collate), owner=Some((self.rows_memo, self.auth.auth_gen_of(topic)))))
   }
 }

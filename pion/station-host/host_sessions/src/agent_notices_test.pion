@@ -1,0 +1,92 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+// What the station tells a session's agent of a card decided (an MCP server change, a move, a vault request, a site's
+// sign-in) is its station notice alone (hub.ts `notify` → mb-actor.ts `notify`: the actor's notices), never an entry of
+// its chat or a delivery.
+
+fn an_db() -> sql_db::Db {
+  let db = sched_db()
+  debug_assert(db.exec(
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, ws, token, created_by, created_at, last_active_at) VALUES ('s1', 'ds', 'thread', 'claude', 'p1', '/w', 'w1', 'tok-1', 'lin@example.com', 1, 1), ('gone', 'ds', 'thread', 'claude', 'p1', '/w', 'w1', 'tok-2', 'lin@example.com', 1, 1);" +
+    "UPDATE sessions SET archived_at=5 WHERE key='gone';" +
+    "INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES (1, 'slack:T1', 'C1', '1.1', 1);" +
+    "INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 's1', 'ds', 1), (1, 'gone', 'ds', 1);",
+  ).is_ok(), "seed")
+  db
+}
+
+fn an_rows(db : sql_db::Db) -> Int64 {
+  match db.first("SELECT (SELECT COUNT(*) FROM entries) + (SELECT COUNT(*) FROM deliveries) AS n", []) {
+    Ok(Some(r)) => int_column(r, "n")
+    _ => -1L
+  }
+}
+
+fn an_told(owner : TurnOwner, session : String) -> Array[String] {
+  let out : Array[String] = []
+  for n in owner.notices.pending.get(session).unwrap_or([]) { out.push(n.text) }
+  out
+}
+
+test "a word for an agent is its station notice, not for a session archived, and nothing in its chat" {
+  let dir = scratch("agent-notices")
+  let db = an_db()
+  let owner = wt_test_owner(dir)
+  debug_assert(tell_agent(db, owner, "s1", "lin@example.com approved MCP server change (upsert \"x\"): applied."), "queued")
+  debug_assert(owner.inbox_changed, "the actor delivers it as it goes on")
+  debug_assert(an_told(owner, "s1") == ["lin@example.com approved MCP server change (upsert \"x\"): applied."], "its notice")
+  debug_assert(!tell_agent(db, owner, "gone", "anything"), "an archived session is told nothing (mb-actor.ts `notify`)")
+  debug_assert(an_rows(db) == 0L, "no entry, no delivery")
+  // An approved change that could not be written says so as managed-mcp-tool.ts does.
+  debug_assert(mcp_apply_failed_said("lin@example.com approved MCP server change (upsert \"x\"): applied.", "disk full") == "lin@example.com approved MCP server change (upsert \"x\"), but applying it failed: disk full", "apply failed")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "a move card declined tells its agent as tools/move.ts does, as a station notice" {
+  let dir = station_sys::tmpdir() + "/an-move-" + station_sys::random_hex(6).unwrap_or("t")
+  let _ = station_sys::mkdir_mode(dir, 448)
+  let db = an_db()
+  let owner = wt_test_owner(dir)
+  let en = host_upkeep::Words::{ lang: station_ops::Lang::En, product: station_ops::stillfail_product() }
+  let posted : Array[base_codec::Json] = []
+  let _ = match ask_move_all_card(dir, en, "s1", "w1", "st-b", "B", 1, fn(_s, _title, card) { posted.push(card); Ok(Some((1, "ts-move"))) }) { Ok(j) => j; Err(e) => panic(e) }
+  let handled = move_card_chosen(
+    dir, en, posted[0], "owner@example.com", "Not now", 1L, "ts-move", Some("cancel"),
+    fn(sess : String, text : String) -> Unit { let _ = tell_agent(db, owner, sess, text) },
+    fn(_ws, _to, _nm, _sess, _by, _wait) { panic("declined: nothing moves") },
+  )
+  debug_assert(handled, "the card's choice taken")
+  debug_assert(an_told(owner, "s1") == ["owner@example.com chose Not now on the card: nothing was moved."], "told: " + an_told(owner, "s1").join("|"))
+  debug_assert(an_rows(db) == 0L, "no entry, no delivery")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "a site's sign-in told to its agent is its station notice, and the actor is woken to deliver it" {
+  let dir = scratch("agent-notices-signin")
+  let db = an_db()
+  let owner = wt_test_owner(dir)
+  signin_say(db, owner, base_codec::json_obj([("session", base_codec::json_str("s1"))]), "lin@example.com chose not to sign in to example.test (g1).")
+  debug_assert(an_told(owner, "s1") == ["lin@example.com chose not to sign in to example.test (g1)."], "its notice")
+  debug_assert(match owner.box.try_recv() { Ok(Some(Request::Notified(s))) => s == "s1"; _ => false }, "the actor woken to deliver it")
+  debug_assert(an_rows(db) == 0L, "no entry, no delivery")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "a vault request decided is told to its agent on the sessions actor before the decision is answered" {
+  let made : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+  let box = match made { Ok(b) => b; Err(e) => panic(e) }
+  // (vault_mcp.pion `Member`: told_decided, then the answer: by its return the notice waits on the actor's mailbox)
+  tell_decided(box, "s1", Some("Deleted: 「GH」 (i1) is no longer in the vault."))
+  debug_assert(match box.try_recv() { Ok(Some(Request::StationNotice(s, t))) => s == "s1" && t == "Deleted: 「GH」 (i1) is no longer in the vault."; _ => false }, "queued before the answer goes")
+  tell_decided(box, "s1", None)
+  debug_assert(match box.try_recv() { Ok(Some(_)) => false; _ => true }, "a request let go or withdrawn says nothing here")
+}

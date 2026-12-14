@@ -2,7 +2,6 @@ import "base_codec"
 import "host_runtime"
 import "js_json"
 import "parse_dsh"
-import "pieces"
 import "proc"
 import "station_drivers"
 import "station_jobs"
@@ -47,22 +46,6 @@ fn dsh_prepare_launch(
   Ok(())
 }
 
-// DeepSeek Harness's process as a session's turns go on it (dsh.ts `DshSession`): its lines, what came of a line not
-// whole yet, whether its session is open (a turn on it then prompts at once), and the number its next request goes by.
-struct DshProcess {
-  io : AgentIo
-  parts : pieces::Pieces
-  mut opened : Bool
-  mut seq : Int
-  // Whether a turn is opening its session, its prompt not written yet: no next process could follow it.
-  mut opening : Bool
-}
-
-fn DshProcess::new(io : AgentIo, opened : Bool) -> DshProcess {
-  // (one taken up numbers its requests apart from what the process before sent it)
-  DshProcess::{ io: io, parts: pieces::Pieces::new(), opened: opened, opening: false, seq: if opened { (clock_monotonic_us() / 1000L % 1000000000L).to_int() } else { 0 } }
-}
-
 fn run_dsh_turn(
   w : World,
   spec : station_drivers::DriverLaunchSpec,
@@ -72,12 +55,12 @@ fn run_dsh_turn(
   fail_kind : Array[TurnFailKind] = [],
 ) -> Result[Unit, String] {
   bridge_spawn_and_run(w, spec, stop, fn(child : proc::Child) -> Result[Unit, String] {
-    dsh_exchange(DshProcess::new(child_io(w, child, 50, stop), false), spec, prompt, stop, input, fail_kind=fail_kind)
+    dsh_exchange(BridgeProcess::new(child_io(w, child, 50, stop), false), spec, prompt, stop, input, fail_kind=fail_kind)
   })
 }
 
 // A prompt given to its open session (`encode_dsh_prompt`), told as written.
-fn DshProcess::prompt(self : DshProcess, session : parse_dsh::Session, text : String, input : RunnerInput, redact : Array[String]) -> Result[Unit, String] {
+fn BridgeProcess::dsh_prompt(self : BridgeProcess, session : parse_dsh::Session, text : String, input : RunnerInput, redact : Array[String]) -> Result[Unit, String] {
   self.seq = self.seq + 1
   let _ = bridge_emit_events(input, session.prompted(), redact)?
   (self.io.write)(station_drivers::encode_dsh_prompt(self.seq, text))?
@@ -91,7 +74,7 @@ fn DshProcess::prompt(self : DshProcess, session : parse_dsh::Session, text : St
 // A turn on `p`: its session opened first where none is open on it, then the prompt given (`prompt` "" for a turn already
 // under way on a process taken up, adopt_turn.pion: nothing written, its end read on).
 fn dsh_exchange(
-  p : DshProcess,
+  p : BridgeProcess,
   spec : station_drivers::DriverLaunchSpec,
   prompt : String,
   stop : host_runtime::CancelToken,
@@ -110,7 +93,7 @@ fn dsh_exchange(
   if !p.opened {
     (p.io.write)(station_drivers::encode_dsh_open(spec.setup_json.unwrap_or("{}")))?
   } else if !followed {
-    p.prompt(session, initial_text, input, redact)?
+    p.dsh_prompt(session, initial_text, input, redact)?
   }
   let deadline = clock_monotonic_us() + BRIDGE_HANDSHAKE_TIMEOUT_US
   while !host_runtime::cancelled(stop) {
@@ -134,13 +117,24 @@ fn dsh_exchange(
         None => ()
       }
     }
-    match (p.io.read)()? {
-      ErrorStream(eb) => stderr_tail.push(eb)
-      Out(bytes) => {
-        let (lines, taken) = whole_lines(p.parts, bytes)
-        for raw in lines {
-          if raw.length() > BRIDGE_MAX_FRAME_BYTES {
-            return Err("oversized dsh frame")
+    match p.next()? {
+      BridgeStderr(eb) => stderr_tail.push(eb)
+      BridgeLines(lines,taken) => {
+        for i in 0..<lines.length() {
+          let raw = match lines[i] {
+            Whole(b) => b
+            Skipped(_,head,_) => {
+              let h = rpc_head(head)
+              let id = field(h,"id")
+              if !p.opened && id == "open" { return Err("other: oversized dsh reply") }
+              let ended = field(h,"ev") == "event" && field(h,"type") == "turn/end"
+              let rejected = id.starts_with("prompt:") && !matches_null(prop(h,"error"))
+              if p.opened && (ended || rejected) {
+                p.ended_at(lines,i,taken)
+                return Err("other: oversized dsh reply")
+              }
+              continue
+            }
           }
           let line = raw.to_string()
           if !p.opened {
@@ -149,7 +143,7 @@ fn dsh_exchange(
                 if !input.report(Request::RuntimeId(input.key, input.turn, sid)) {
                   return Err("station stopped")
                 }
-                p.prompt(session, initial_text, input, redact)?
+                p.dsh_prompt(session, initial_text, input, redact)?
                 // (open once its first prompt is written: a next process takes it up open only then)
                 p.opened = true
                 continue
@@ -164,7 +158,7 @@ fn dsh_exchange(
               match bridge_emit_events(input, said.events, redact)? {
                 // (one that ends without a state is nudged by the sessions actor, in a turn of its own: nudge.pion)
                 Some(outcome) => {
-                  (p.io.consumed)(taken)
+                  p.ended_at(lines,i,taken)
                   return bridge_finish_outcome(outcome, "DeepSeek Harness", redact, fail_kind=fail_kind)
                 }
                 None => ()
@@ -174,18 +168,15 @@ fn dsh_exchange(
           }
         }
         (p.io.consumed)(taken)
-        if p.parts.size > BRIDGE_MAX_FRAME_BYTES {
-          return Err("oversized dsh frame")
-        }
       }
-      Closed => {
+      BridgeGone => {
         let _ = bridge_emit_events(input, session.cut_short(), redact)
         if !p.opened {
           return Err(stderr_tail.format("dsh disconnected before opening session", redact))
         }
         return Err(stderr_tail.format("dsh disconnected before the turn ended", redact))
       }
-      Idle => ()
+      BridgeNothing => ()
     }
   }
   Err("agent stopped")

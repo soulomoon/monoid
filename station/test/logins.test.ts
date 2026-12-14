@@ -983,7 +983,7 @@ test("a callback is refused when the port is not the command's, or the command h
     await m.until(taken.id, (l) => l.step === "loopback", "loopback");
     await assert.rejects(
       m.logins.callback(taken.id, { method: "GET", path: "/cb?state=s1&code=x", headers: { host: `127.0.0.1:${port}` } }),
-      (e: unknown) => e instanceof Refused && e.status === 409 && e.message.includes(`does not listen on port ${port}`),
+      (e: unknown) => e instanceof Refused && e.status === 409 && e.message.includes(`does not listen on port ${port}`) && e.errorCode?.key === "station.refused.login.notListening" && e.errorCode.args?.port === port,
     );
     assert.equal(reached, 0, "the code never went to the other program");
     const cancelled = m.logins.cancel(taken.id);
@@ -1249,11 +1249,13 @@ test("the routes: a read-only member's list has no pages or codes; no route star
     assert.equal((await read(ask(answer!, "viewer", { text: "x" }, [started.id]))).status, 403);
     const typed = await read(ask(answer!, "member", { text: "x" }, [started.id]));
     assert.deepEqual([typed.status, typed.body.error], [409, "this login does not wait for a code from its page"]);
+    assert.deepEqual(typed.body.errorCode, { key: "station.refused.login.noCodeWait" });
     // Nor may its agent say it does, with a device code and no page to sign in on and come back from.
     assert.throws(() => m.logins.paste(started.id, true), /only once it has given a page to open/);
     // Switching to its code-pasting login: not a read-only member's, and only for one its agent gave one for.
     assert.equal((await read(ask(toCode!, "viewer", {}, [started.id]))).status, 403);
-    assert.equal((await read(ask(toCode!, "member", {}, [started.id]))).status, 409);
+    const noCode = await read(ask(toCode!, "member", {}, [started.id]));
+    assert.deepEqual([noCode.status, noCode.body.error, noCode.body.errorCode], [409, "this login has no code-pasting login to switch to", { key: "station.refused.login.noCodeLogin" }]);
     const cancelled = (await read(ask(cancel!, "member", {}, [started.id]))).body;
     assert.deepEqual([cancelled.state, cancelled.doneBy], ["cancelled", { email: "a@x.com", name: "张三" }], "who finished it: who cancelled it");
   } finally {

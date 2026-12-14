@@ -1,6 +1,6 @@
 // A check of the Hermes bundle in Hermes's own CLI (scripts/hermes-bundle.ts): a shell faked in JS (storage in memory,
 // no network; no SQLite, so the accounts' databases cannot be opened and the core keeps nothing, which its status
-// says — bench/hermes-host runs the bundle on the real shell), the core started, subscribed to and called; what it
+// says), the core started, subscribed to and called; what it
 // says is printed.
 //   cat scripts/hermes-check.js <bundle.js> scripts/hermes-check-run.js > x.js && hermes -Xes6-class -block-scoping -Xmicrotask-queue x.js
 var store = {}, records = {}, emitted = [], timers = {};

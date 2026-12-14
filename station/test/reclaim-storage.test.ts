@@ -227,6 +227,51 @@ describe("Item 3: deleteSession deletes exclusive transcripts, preserves shared/
     }
   });
 
+  test("deleteSession removes all managed Codex rollouts only after the last reference", async () => {
+    const rig = new Rig();
+    const host = tempDir(join(tmpdir(), "codex-host-"));
+    const id = "01944c61-75d2-78ec-b56f-5705a1ee2987";
+    const root = join(rig.dir, "transcripts", "codex");
+    const write = (path: string) => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, "kept");
+      return path;
+    };
+    try {
+      rig.config.profiles.push({ ...rig.config.profiles[1]!, id: "external", home: host });
+      const copies: string[] = [], keep: string[] = [];
+      for (const day of ["10", "11"]) {
+        const rel = join("2026", "12", day, `rollout-2026-12-${day}T10-10-10-${id}.jsonl`);
+        const file = join(root, rel);
+        copies.push(write(file), write(packed(file)));
+        keep.push(write(join(host, "sessions", rel)));
+      }
+      copies.push(write(join(rig.dir, "homes", "cx", "sessions", `rollout-earlier-${id}_1.jsonl.zst`)));
+      keep.push(write(join(root, `rollout-neighbor-x${id}.jsonl`)), write(join(root, `rollout-copy-${id}0.jsonl`)));
+      if (process.platform !== "win32") symlinkSync(join(host, "sessions"), join(root, "external"), "dir");
+      const add = (key: string) => {
+        const workspace = join(rig.dir, "sessions", "gpt", key, "workspace");
+        mkdirSync(workspace, { recursive: true });
+        rig.store.insertSession({ key, workspace, runtime: "codex", connect: "gpt", profile: "cx",
+          runtimeSessionId: id, token: key, createdAt: 1, lastActiveAt: 1 });
+        rig.store.ranIn(key, id, "cx");
+      };
+      add("first");
+      add("second");
+      await deleteSession(rig.hub, "first");
+      for (const path of copies) assert.equal(readFileSync(path, "utf8"), "kept");
+      // A new owner can appear after the row is deleted and before the files are removed.
+      rig.hub.onClose(key => { if (key === "second") add("third"); });
+      await deleteSession(rig.hub, "second");
+      for (const path of copies) assert.equal(readFileSync(path, "utf8"), "kept");
+      await deleteSession(rig.hub, "third");
+      assert.deepEqual(copies.filter(path => existsSync(path)), []);
+      for (const path of keep) assert.equal(readFileSync(path, "utf8"), "kept");
+    } finally {
+      await rig.close();
+    }
+  });
+
   test("deleteSession removes exclusive transcripts (.jsonl, .zst, Claude subagents) and preserves archived-shared and external profile home transcripts", async () => {
     let rig!: Rig;
     const cold = new ColdRooms(() => rig.hub);

@@ -22,16 +22,16 @@ if [ -z "$out" ]; then
 fi
 dir=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/stillfail-release.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
-if [ -n "${POSTHOG_JSON:-}" ]; then
-  (umask 077 && printf '%s' "$POSTHOG_JSON" > "$dir/posthog.json")
-  export STILLFAIL_POSTHOG="$dir/posthog.json"
-fi
 unset UNSIGNED
 export RELEASE_DIR="$dir/releases"
 # The signing helper removes its secrets from the child's environment. release.sh checks the signed archive's
-# identifier, team and build before making either the mbui or the older Electron updater's feed.
-# shellcheck disable=SC2046 # --product and its value, two words, another product's alone
-python3 .github/mac_signing.py run -- sh scripts/release.sh $([ "$product" = stillfail ] || echo --product "$product") ${beta:+$beta} desktop
+# identifier, team and build before making either the mbui or the older Electron updater's feed. Already inside it
+# (MAC_SIGN_IDENTITY set, as beta.sh mac takes it: pipeline.yml's desktop signs still.fail's and monoid's beside each
+# other in one keychain), signed there: not opened again, nor its lock waited for.
+sign="python3 .github/mac_signing.py run --"
+[ -z "${MAC_SIGN_IDENTITY:-}" ] || sign=
+# shellcheck disable=SC2046,SC2086 # --product and its value, two words, another product's alone; sign, words or none
+$sign sh scripts/release.sh $([ "$product" = stillfail ] || echo --product "$product") ${beta:+$beta} desktop
 if [ -n "${STILLFAIL_BUILD:-}" ]; then
   case "$STILLFAIL_BUILD" in ''|*[!0-9]*|0*) echo "release-desktop: invalid STILLFAIL_BUILD: $STILLFAIL_BUILD" >&2; exit 1 ;; esac
   version=$STILLFAIL_BUILD

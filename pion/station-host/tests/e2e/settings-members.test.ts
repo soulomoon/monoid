@@ -90,11 +90,13 @@ test("members' settings and chat marks over the member door: kept where Node kee
     assert.deepEqual((await ask(owner, "PUT", "/network/settings", { congestion: "cubic" })).json, { congestion: "cubic" });
     assert.deepEqual(config().network, { other: 1, congestion: "cubic" });
 
-    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: true, afreshAbove: 2.5 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false });
+    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: true, afreshAbove: 2.5 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: false, afreshAfterCompactions: 0 });
     assert.equal(config().afreshAbove, 2.5);
     assert.equal((await ask(owner, "PUT", "/context/settings", [])).json.error, "expected an object");
-    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: false, afreshAbove: 1 })).json, { afreshWhenCold: false, afreshAbove: 1, agyColdAfterHour: false });
-    assert.ok(!("afreshWhenCold" in config()) && !("afreshAbove" in config()), "the defaults are not kept");
+    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshAfterCompactions: 5 })).json, { afreshWhenCold: true, afreshAbove: 2.5, agyColdAfterHour: false, resumeAfterCrash: false, afreshAfterCompactions: 5 });
+    assert.equal(config().afreshAfterCompactions, 5);
+    assert.deepEqual((await ask(owner, "PUT", "/context/settings", { afreshWhenCold: false, afreshAbove: 1, afreshAfterCompactions: 0 })).json, { afreshWhenCold: false, afreshAbove: 1, agyColdAfterHour: false, resumeAfterCrash: false, afreshAfterCompactions: 0 });
+    assert.ok(!("afreshWhenCold" in config()) && !("afreshAbove" in config()) && !("afreshAfterCompactions" in config()), "the defaults are not kept");
 
     assert.deepEqual((await ask(owner, "PUT", "/diagnostics/settings", { logs: false })).json, { logs: false });
     assert.deepEqual(config().telemetry, { logs: false });

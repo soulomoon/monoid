@@ -1,9 +1,9 @@
 // Workspace project & tag classification, silent project-creation proposals, and cross-station
 // lightweight RPC handlers (`projects.names`, `thread.classify`).
-import { presetProjectsOf } from "../../../client/core-ts/src/preset-records.ts";
+import { presetProjectsOf } from "../../../shared/preset-records.ts";
 import { randomUUID } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { Refused as HttpRefused } from "../api/request.ts";
+import { codedRefusal, Refused as HttpRefused, thrownRefusal } from "../api/request.ts";
 import { Refused } from "../jobs/remote.ts";
 import { wall } from "../ops/fibers.ts";
 import { stationLang, tr } from "../ops/i18n.ts";
@@ -325,7 +325,7 @@ async function isKnownProject(
   const peer = await peerHasProject(hub, key, ws, project, { offlineIsUncertain: opts?.offlineIsUncertain });
   if (peer.exists) return true;
   if (opts?.strictPeer === true && peer.uncertain !== undefined) {
-    throw new HttpRefused(503, `cannot verify whether project ${JSON.stringify(project)} exists on peers (${peer.uncertain}); retry when peers are reachable`);
+    throw codedRefusal(503, `cannot verify whether project ${JSON.stringify(project)} exists on peers (${peer.uncertain}); retry when peers are reachable`, "station.refused.project.peersUnknown");
   }
   return false;
 }
@@ -338,7 +338,7 @@ async function assertKnownProject(
   opts?: { fresh?: boolean; skipPrivate?: boolean; strictPeer?: boolean; offlineIsUncertain?: boolean },
 ): Promise<void> {
   if (await isKnownProject(hub, key, ws, project, { ...opts, strictPeer: opts?.strictPeer ?? false })) return;
-  throw new HttpRefused(404, `unknown project ${JSON.stringify(project)}: agents cannot create new projects directly — use project_manage(action="propose") to propose it, or pick an existing project`);
+  throw codedRefusal(404, `unknown project ${JSON.stringify(project)}: agents cannot create new projects directly — use project_manage(action="propose") to propose it, or pick an existing project`, "station.refused.project.unknown", { name: project });
 }
 
 /// Classifies a local or cross-station chat (called by `chat_configure` when only classification params are given).
@@ -1360,11 +1360,11 @@ export async function renameOrMergeProject(
     from = normalizeProject(fromRaw);
     to = normalizeProject(toRaw);
   } catch (e) {
-    throw new HttpRefused(400, (e as Error).message);
+    throw thrownRefusal(e, 400);
   }
-  if (from === "") throw new HttpRefused(400, "from is required");
-  if (to === "" && action === "rename") throw new HttpRefused(400, "to is required for rename");
-  if (from === to) throw new HttpRefused(400, "from and to must differ");
+  if (from === "") throw codedRefusal(400, "from is required", "station.refused.project.nameNeeded");
+  if (to === "" && action === "rename") throw codedRefusal(400, "to is required for rename", "station.refused.project.nameNeeded");
+  if (from === to) throw codedRefusal(400, "from and to must differ", "station.refused.project.sameName");
   const key = opts?.key ?? null;
   const skipPrivate = opts?.skipPrivate ?? false;
   const opKey = typeof opts?.opKey === "string" && opts.opKey.trim() !== "" ? opts.opKey.trim() : null;
@@ -1397,9 +1397,11 @@ export async function renameOrMergeProject(
     const isContinuation = unfinished !== null;
 
     if (!isContinuation && hub.store.hasUnfinishedRenameFrom(wsKey, from, to)) {
-      throw new HttpRefused(
+      throw codedRefusal(
         409,
         `previous rename/merge from ${JSON.stringify(from)} still has pending work; retry it to completion before renaming ${JSON.stringify(from)} again`,
+        "station.refused.project.renamePending",
+        { name: from },
         { noCache: true },
       );
     }
@@ -1411,10 +1413,10 @@ export async function renameOrMergeProject(
       }
       if (action === "rename") {
         if (hub.store.hasPendingProjectTarget(wsKey, to)) {
-          throw new HttpRefused(409, `project ${JSON.stringify(to)} is already targeted by an unfinished rename/merge`, { noCache: true });
+          throw codedRefusal(409, `project ${JSON.stringify(to)} is already targeted by an unfinished rename/merge`, "station.refused.project.targetPending", { name: to }, { noCache: true });
         }
         if (await isKnownProject(hub, key, ws, to, { fresh: true, skipPrivate, strictPeer: true, offlineIsUncertain: true })) {
-          throw new HttpRefused(409, `project ${JSON.stringify(to)} already exists; use merge instead`);
+          throw codedRefusal(409, `project ${JSON.stringify(to)} already exists; use merge instead`, "station.refused.project.exists", { name: to });
         }
       }
     }

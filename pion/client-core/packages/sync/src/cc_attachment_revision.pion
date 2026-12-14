@@ -1,0 +1,563 @@
+// A station can replace attachments at an existing n. The two logs have independent
+// revision cursors. Keep the work with the summary (or SSE cursor) that announced it.
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+// Station memory documents: written through the store's non-overview helpers, which
+// keep the station's cached overview, usage and contact as they are.
+let REVISION_KIND : String = "memory\nattachmentRevision/"
+let PENDING_KIND : String = "memory\nattachmentPending/"
+// The first kind after every pending one (keyset paging of a station's pending reads).
+let PENDING_END : String = "memory\nattachmentPending0"
+
+fn revision_number(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    Some(v) => strict_non_neg_json_int_bounded(v, MAX_SAFE_JSON_INT)
+    None => None
+  }
+}
+
+fn attachment_versions(view : base_codec::Json) -> (Int64, Int64) {
+  (revision_number(view, "entryRevision").unwrap_or(0L), revision_number(view, "letterRevision").unwrap_or(0L))
+}
+
+fn revision_ahead(a : (Int64, Int64), b : (Int64, Int64)) -> Bool {
+  a.0 > b.0 || a.1 > b.1
+}
+
+// A list and a keyed lookup can race, including across restart with a [0,0]
+// pending marker. The returned summary can still carry newer read or tail data.
+fn preserve_revisions(view : base_codec::Json, held : base_codec::Json, last : Int) -> base_codec::Json {
+  let prior = attachment_versions(held)
+  let got = attachment_versions(view)
+  let mut result = view
+  if prior.0 > got.0 {
+    result = j_set_field(result, "entryRevision", base_codec::json_int64(prior.0))
+    if j_int(view, "last") <= last {
+      result = match base_codec::json_get(held, "lastMessage") {
+        Some(message) => j_set_field(result, "lastMessage", message)
+        None => j_without_keys(result, ["lastMessage"])
+      }
+    }
+  }
+  if prior.1 > got.1 { result = j_set_field(result, "letterRevision", base_codec::json_int64(prior.1)) }
+  result
+}
+
+fn revision_pair(pair : (Int64, Int64)) -> String {
+  "[" + pair.0.to_string() + "," + pair.1.to_string() + "]"
+}
+
+fn read_revision(b : sql::Burst, st : String, key : String) -> sql::SqlResult[Option[(Int64, Int64)]] {
+  match b.all(store::sql_station_doc_one(), params=[base_codec::json_str(st), base_codec::json_str(key)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => {
+      if rows.length() == 0 { return sql::SqlResult::Ok(None) }
+      match base_codec::json_parse(sql::col_text(rows[0], 2)) {
+        base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) if xs.length() == 2 => {
+          match (strict_non_neg_json_int_bounded(xs[0], MAX_SAFE_JSON_INT), strict_non_neg_json_int_bounded(xs[1], MAX_SAFE_JSON_INT)) {
+            (Some(a), Some(l)) => return sql::SqlResult::Ok(Some((a, l)))
+            _ => ()
+          }
+        }
+        _ => ()
+      }
+      sql::SqlResult::Err(shell::ShellError::{ message: "invalid attachment revision" })
+    }
+  }
+}
+
+// Inside the burst's transaction: take it before the store's own write.
+fn forget_revision(b : sql::Burst, st : String, th : Int, removed : Bool = false) -> sql::SqlResult[Unit] {
+  if b.begin() is sql::SqlResult::Err(e) { return sql::SqlResult::Err(e) }
+  let key = th.to_string()
+  if store::delete_station_doc(b.db, st, "memory\nattachmentPending/" + key) is sql::SqlResult::Err(e) { return sql::SqlResult::Err(e) }
+  if !removed { return sql::SqlResult::Ok(()) }
+  store::delete_station_doc(b.db, st, "memory\nattachmentRevision/" + key)
+}
+
+// Skip the extra lookup for an ordinary thread. Only the summary requested after
+// chat-changed can discharge an outstanding [0,0] (a list may have left earlier).
+fn note_revisions(b : sql::Burst, st : String, th : Int, view : base_codec::Json, due : Array[Int], requested : Bool = false) -> sql::SqlResult[Unit] {
+  let target = attachment_versions(view)
+  if !requested && target == (0L, 0L) { return sql::SqlResult::Ok(()) }
+  let key = th.to_string()
+  let pending = match read_revision(b, st, PENDING_KIND + key) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(v) => v
+  }
+  if requested && pending != Some((0L, 0L)) {
+    return sql::SqlResult::Err(shell::ShellError::{ message: "attachment check no longer pending" })
+  }
+  if !requested && pending == Some((0L, 0L)) { return sql::SqlResult::Ok(()) }
+  let applied = match read_revision(b, st, REVISION_KIND + th.to_string()) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(v) => v.unwrap_or((0L, 0L))
+  }
+  let old = pending.unwrap_or((0L, 0L))
+  let next = (if old.0 > target.0 { old.0 } else { target.0 }, if old.1 > target.1 { old.1 } else { target.1 })
+  if !revision_ahead(next, applied) {
+    if pending.is_some() { return forget_revision(b, st, th) }
+    return sql::SqlResult::Ok(())
+  }
+  due.push(th)
+  if pending == Some(next) { return sql::SqlResult::Ok(()) }
+  store::upsert_station_doc_in_burst(b, st, "memory\nattachmentPending/" + key, revision_pair(next))
+}
+
+fn revised_page(body : base_codec::Json, th : Int, letters : Bool, after : Int64) -> Option[(Int64, Array[base_codec::Json])] {
+  let through = revision_number(body, "revisedThrough").unwrap_or(0L)
+  let last = revision_number(body, "last")?
+  let missing = match base_codec::json_get(body, "revisedMissing") {
+    None => 0L
+    Some(v) => {
+      let count = strict_non_neg_json_int_bounded(v, 8L)?
+      if count == 0L { return None }
+      count
+    }
+  }
+  let name = if letters { "letters" } else { "entries" }
+  guard base_codec::json_get(body, name) is Some(base_codec::Json::Arr(rows)) else { return None }
+  let scanned = rows.length().to_int64() + missing
+  if scanned == 0L || scanned > 8L || through - after < scanned { return None }
+  let seen : Array[Int] = []
+  for row in rows {
+    let n = revision_number(row, "n").unwrap_or(0L)
+    if n < 1L || n > last || n > MAX_I32_JSON_INT || seen.contains(n.to_int()) ||
+    revision_number(row, "thread") != Some(th.to_int64()) || j_opt_str(row, "author").is_none() ||
+    j_opt_str(row, "authorKind").is_none() || !(base_codec::json_get(row, "at") is Some(base_codec::Json::Num(_, _))) { return None }
+    match base_codec::json_get(row, "text") {
+      Some(base_codec::Json::Str(_)) | Some(base_codec::Json::Null) => ()
+      _ => return None
+    }
+    let kind = j_str(row, "kind")
+    if kind != "message" {
+      let target = revision_number(row, "target").unwrap_or(0L)
+      if letters || kind != "edit" || target < 1L || target >= n { return None }
+    }
+    guard base_codec::json_get(row, "attachments") is Some(base_codec::Json::Arr(files)) else { return None }
+    for file in files {
+      if j_opt_str(file, "name").is_none() || j_opt_str(file, "path").is_none() || revision_number(file, "size").is_none() {
+        return None
+      }
+    }
+    seen.push(n.to_int())
+  }
+  Some((through, rows))
+}
+
+// A thread's logs rewritten in place, by a counter (`logs.ts` `#rewrites`, read by
+// `Channels.revision()`): appends leave a page in flight valid, a correction or a
+// replacement makes a page read before it be read again whole, as it was asked.
+struct RevisionReads {
+  mut cut : Int64
+  // Every page read before it is stale (the bound below, a stream that missed events).
+  mut floor : Int64
+  changed : Map[Int, Int64]
+  running : Map[Int, RevisionRead]
+  mut stream : Int
+  mut checking_list : Option[Int]
+}
+
+struct RevisionRead {
+  mut sent : Bool
+  mut again : Bool
+  mut notified : Bool
+}
+
+fn RevisionReads::new() -> RevisionReads {
+  RevisionReads::{ cut: 0L, floor: 0L, changed: Map::new(), running: Map::new(), stream: 0, checking_list: None }
+}
+
+fn RevisionReads::moved(self : RevisionReads, th : Int) -> Unit {
+  if self.changed.length() >= 512 && !self.changed.contains(th) {
+    self.floor = self.cut
+    self.changed.clear()
+  }
+  self.cut += 1L
+  self.changed.set(th, self.cut)
+}
+
+fn RevisionReads::since(self : RevisionReads, th : Int, cut : Int64) -> Bool {
+  cut < self.cut && (cut < self.floor || self.changed.get(th).unwrap_or(0L) > cut)
+}
+
+// A page read at `cut` (-1: not of a read that can race) is put only where no log of
+// its thread was rewritten since; otherwise it is asked again as it was asked.
+fn RevisionReads::stale(self : RevisionReads, th : Int, cut : Int64) -> Bool {
+  cut >= 0L && self.since(th, cut)
+}
+
+fn ClientCore::revision_cut(self : ClientCore, st : String) -> Int64 {
+  match self.station_events(st) { Some(ev) => ev.revisions.cut; None => 0L }
+}
+
+fn ClientCore::revision_page(
+  self : ClientCore, ev : StationEvents, th : Int, letters : Bool, after : Int64, goal : Int64,
+  through : Int64, rows : Array[base_codec::Json], page_last : Int64 = -1L,
+) -> Bool {
+  let st = ev.station
+  let key = th.to_string()
+  let before = ev.db.table_generation("entry")
+  let changed : Array[Int] = []
+  let more = [false]
+  let res = sql::Burst::new(ev.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
+    let target = match read_revision(b, st, PENDING_KIND + key) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(Some(pair)) => pair
+      _ => return sql::SqlResult::Ok(false)
+    }
+    let applied = match read_revision(b, st, REVISION_KIND + key) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(v) => v.unwrap_or((0L, 0L))
+    }
+    if (if letters { applied.1 } else { applied.0 }) != after || (if letters { target.1 } else { target.0 }) != goal || goal <= after {
+      return sql::SqlResult::Ok(false)
+    }
+    let table = if letters { "letter" } else { "entry" }
+    for row in rows {
+      let n = j_int(row, "n")
+      let args = [base_codec::json_str(st), base_codec::json_int(th), base_codec::json_int(n)]
+      let held = match b.all("SELECT json FROM " + table + " WHERE station = ? AND thread = ? AND n = ?", params=args) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(xs) if xs.length() > 0 => sql::col_text(xs[0], 0)
+        _ => continue
+      }
+      let (item, sources) = if letters { (row, None) } else { split_entry(row, n) }
+      let raw = base_codec::json_stringify(item)
+      if raw == held { continue }
+      if letters {
+        match b.run("UPDATE letter SET json = ?4 WHERE station = ?1 AND thread = ?2 AND n = ?3", params=[args[0], args[1], args[2], base_codec::json_str(raw)]) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          _ => ()
+        }
+      } else {
+        match put_entry(b, st, th, n, raw, sources) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          _ => ()
+        }
+      }
+      changed.push(n)
+    }
+    let mut refresh = false
+    if !letters && rows.length() > 0 && through >= target.0 {
+      match read_thread_view_in_burst(b, st, th) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(Some((_, view))) if through >= attachment_versions(view).0 => {
+          let (next, ambiguous) = revised_last_message(view, rows, page_last, through=through)
+          refresh = ambiguous
+          if update_last_attachments(b, st, th, view, next) is sql::SqlResult::Err(e) { return sql::SqlResult::Err(e) }
+        }
+        _ => ()
+      }
+    }
+    let next = if letters { (applied.0, through) } else { (through, applied.1) }
+    match store::upsert_station_doc_in_burst(b, st, "memory\nattachmentRevision/" + key, revision_pair(next)) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    more[0] = refresh || revision_ahead(target, next)
+    if refresh {
+      // As for chat-changed, the keyed summary restores both targets from
+      // the held and returned versions. Its marker survives an interruption.
+      if store::upsert_station_doc_in_burst(b, st, "memory\nattachmentPending/" + key, "[0,0]") is sql::SqlResult::Err(e) {
+        return sql::SqlResult::Err(e)
+      }
+    } else if !more[0] {
+      match forget_revision(b, st, th) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        _ => ()
+      }
+    }
+    sql::SqlResult::Ok(true)
+  })
+  match res {
+    sql::SqlResult::Err(_) => { ev.burst_rolled_back(); false }
+    sql::SqlResult::Ok(applied) => {
+      ev.burst_committed()
+      if !applied { return false }
+      // After commit: a page of the thread read meanwhile is read again whenever
+      // any revised row arrived (even if absent locally), but not on an empty missing tail.
+      if rows.length() > 0 { ev.revisions.moved(th) }
+      if changed.length() > 0 {
+        if !letters {
+          (ev.on_entries_committed)(before, ev.db.table_generation("entry"), [th])
+          for n in changed { (ev.on_entry_written)(th, n) }
+        }
+        self.page_thread_changed(st, th)
+        self.outbox.tell(CoreEvent::OverlayApplied(st, th.to_string(), "chat_window"))
+      }
+      more[0]
+    }
+  }
+}
+
+// One job per thread. Re-enter the station lane for each page, so visible work
+// can pass a long catch-up. Only a new signal or a reconnect retries a failure.
+fn ClientCore::revision_due(self : ClientCore, ev : StationEvents, th : Int, invalidate : Bool) -> Unit {
+  let st = ev.station
+  let sy = match self.station_sync(st) { Some(s) => s; None => return }
+  let reads = ev.revisions
+  match reads.running.get(th) {
+    Some(job) => {
+      if invalidate && job.sent { job.again = true }
+      if !invalidate && job.sent { job.notified = true }
+      return
+    }
+    None => ()
+  }
+  let job = RevisionRead::{ sent: false, again: false, notified: false }
+  reads.running.set(th, job)
+  let account = self.account_epoch
+  let auth = self.auth.workspace_auth_gen(ev.workspace)
+  let transport = sy.transport_epoch()
+  let cred = sy.current_cred_epoch()
+  let stream = ev.stream_epoch
+  let (link, admitted) = sy.serving_link_identity()
+  let current = fn() -> Bool {
+    reads.running.get(th) is Some(live) && physical_equal(live, job) &&
+    self.account_epoch == account && ev.stream_epoch == stream && !ev.stopped &&
+    sy.transport_epoch() == transport && sy.current_cred_epoch() == cred &&
+    sy.is_admitted_for_commit(link, admitted, account) && self.auth.workspace_auth_gen(ev.workspace) == auth &&
+    self.station_read_open(st)
+  }
+  let key = st + ":attachments/" + th.to_string() + "/" + reads.stream.to_string()
+  let again = [false]
+  self.fork_after_message(key, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let priority = if self.chat_pages.contains(chat_page_key(st, th)) { effect::priority_shown() } else { effect::priority_background() }
+    sy.lane.run_k(key, priority, fn(_ : effect::Preempt, stop : (effect::Exit[Unit]) -> Unit) -> Unit {
+      let finish = fn() -> Unit { stop(effect::Exit::Succeeded(())) }
+      if !current() { finish(); return }
+      let b = sql::Burst::new(ev.db)
+      let target = match read_revision(b, st, PENDING_KIND + th.to_string()) {
+        sql::SqlResult::Ok(Some(pair)) => pair
+        _ => { finish(); return }
+      }
+      let summary = target == (0L, 0L)
+      let applied = match read_revision(b, st, REVISION_KIND + th.to_string()) {
+        sql::SqlResult::Ok(v) => v.unwrap_or((0L, 0L))
+        _ => { finish(); return }
+      }
+      let letters = target.0 <= applied.0
+      let after = if letters { applied.1 } else { applied.0 }
+      let goal = if letters { target.1 } else { target.0 }
+      if !summary {
+        // A cold or evicted log has no rows to correct. Its first ordinary
+        // read will include the changes. A failed probe is not an empty log.
+        let table = if letters { "letter" } else { "entry" }
+        match store::log_max_n(self.db, table, st, th) {
+          sql::SqlResult::Err(_) => { finish(); return }
+          sql::SqlResult::Ok(0) => {
+            again[0] = self.revision_page(ev, th, letters, after, goal, goal, [])
+            finish()
+            return
+          }
+          _ => ()
+        }
+      }
+      let path = "/threads/" + th.to_string() + (if summary { "" } else {
+        (if letters { "/letters" } else { "/entries" }) + "?revisedAfter=" + after.to_string() + "&limit=8"
+      })
+      let cut = reads.cut
+      job.sent = true
+      let sent = self.station_get_k(st, path, "attachments", fn(got : StationGot) -> Unit {
+        if current() && !job.again {
+          match got {
+            StationGot::Answered(200, body) => {
+              if reads.since(th, cut) {
+                again[0] = true
+              } else if summary {
+                let prior = self.page_summary(st, th)
+                let view = match prior {
+                  Some((held, n)) => preserve_revisions(body, held, n.unwrap_or(0))
+                  _ => body
+                }
+                if revision_number(body, "last") is Some(last) && self.put_station_thread_summary(st, th, view, requested=true) {
+                  if store::log_max_n(self.db, "entry", st, th) is sql::SqlResult::Ok(top) && top.to_int64() < last && (top > 0 || self.has_open_chat_sub_for_thread(st, th)) {
+                    ev.dirty_threads.set(th, true)
+                    (ev.on_thread_dirty)(th)
+                  }
+                  self.outbox.tell(CoreEvent::OverlayApplied(st, th.to_string(), "chat_window"))
+                  again[0] = true
+                }
+              } else if revised_page(body, th, letters, after) is Some((through, rows)) {
+                again[0] = self.revision_page(ev, th, letters, after, goal, through, rows, page_last=j_int64(body, "last"))
+              }
+            }
+            StationGot::Answered(404, _) if summary => {
+              let id = th.to_string()
+              let _ = store::delete_station_doc(ev.db, st, "memory\nattachmentPending/" + id)
+            }
+            _ => ()
+          }
+          // If this read failed, a distinct target announced in the meantime
+          // still has its own turn. An identical notice must not retry a failure.
+          if job.notified && !summary && !again[0] {
+            match read_revision(b, st, PENDING_KIND + th.to_string()) {
+              sql::SqlResult::Ok(Some(latest)) => again[0] = revision_ahead(latest, target)
+              _ => ()
+            }
+          }
+        }
+        finish()
+      }, bounded=true, may=current, on_drop=finish)
+      if !sent { finish() }
+    }, fn(ex : effect::Exit[Unit]) -> Unit {
+      let more = (job.again || again[0]) && current()
+      if reads.running.get(th) is Some(live) && physical_equal(live, job) { reads.running.remove(th) }
+      if more { self.revision_due(ev, th, false) }
+      done(ex)
+    })
+  })
+}
+
+// Both list probes are by key. Each log can stop at its first station row.
+let LEGACY_ATTACHMENT_LIST : String = "SELECT 1 FROM list WHERE station = ?1 AND list = 'threads' " +
+"AND NOT EXISTS (SELECT 1 FROM list WHERE station = ?1 AND list = 'attachmentRevisions') " +
+"AND (EXISTS (SELECT 1 FROM entry WHERE station = ?1) OR EXISTS (SELECT 1 FROM letter WHERE station = ?1))"
+
+// A previous core may have acknowledged chat-changed before it understood
+// attachment revisions. Only a restored cursor needs this one-time check.
+// Start history first. The list is independent of cursor debt and its retries.
+fn ClientCore::check_legacy_attachment_list(self : ClientCore, st : String) -> Unit {
+  guard self.station_events(st) is Some(ev) else { return }
+  let link = self.history_link(st)
+  let stream = ev.stream_no()
+  let turn = link.lists_turn
+  let f = self.history_fence(st, link.sweep)
+  self.entry_later(fn() -> Unit {
+    if ev.stopped || ev.stream_no() != stream || !self.history_stands(st, f) ||
+    link.lists_turn != turn || link.lists_left > 0 || ev.revisions.checking_list == Some(stream) { return }
+    guard ev.db.all(LEGACY_ATTACHMENT_LIST, params=[base_codec::json_str(st)]) is sql::SqlResult::Ok(rows) else { return }
+    if rows.length() == 0 { return }
+    ev.revisions.checking_list = Some(stream)
+    self.read_threads_list(st, f, turn, None, 0, fn(_ : Bool) -> Unit {
+      if ev.revisions.checking_list == Some(stream) { ev.revisions.checking_list = None }
+    })
+  })
+}
+
+fn ClientCore::resume_revisions(self : ClientCore, st : String) -> Unit {
+  guard self.station_events(st) is Some(ev) else { return }
+  ev.revisions.stream += 1
+  ev.revisions.running.clear()
+  self.restore_revisions(ev, PENDING_KIND, ev.revisions.stream, self.account_epoch)
+}
+
+fn ClientCore::restore_revisions(self : ClientCore, ev : StationEvents, after : String, stream : Int, account : Int64) -> Unit {
+  self.entry_later(fn() -> Unit {
+    if ev.revisions.stream != stream || self.account_epoch != account || ev.stopped || !self.station_read_open(ev.station) { return }
+    match ev.db.all("SELECT kind FROM station WHERE address = ? AND kind > ? AND kind < ? ORDER BY kind LIMIT 16",
+      params=[base_codec::json_str(ev.station), base_codec::json_str(after), base_codec::json_str(PENDING_END)]) {
+      sql::SqlResult::Ok(rows) => {
+        for row in rows {
+          let key = sql::col_text(row, 0)
+          match base_codec::parse_int64_str(key.slice(PENDING_KIND.length(), key.length())) {
+            Some(n) if n > 0L && n <= MAX_I32_JSON_INT => self.revision_due(ev, n.to_int(), false)
+            _ => ()
+          }
+        }
+        if rows.length() == 16 { self.restore_revisions(ev, sql::col_text(rows[15], 0), stream, account) }
+      }
+      _ => ()
+    }
+  })
+}
+
+// A whole replacement may also arrive in a thread event alongside appends.
+// Keep it out of the callbacks which announce new messages.
+fn unreplaced(payload : base_codec::Json, replaced : Array[(Int, Int)], first : Int) -> base_codec::Json {
+  if replaced.length() == first { return payload }
+  let fresh : Array[base_codec::Json] = []
+  if base_codec::json_get(payload, "entries") is Some(base_codec::Json::Arr(rows)) {
+    for row in rows {
+      let n = j_int(row, "n")
+      let mut found = false
+      for i in first..<replaced.length() {
+        if replaced[i].1 == n { found = true; break }
+      }
+      if !found { fresh.push(row) }
+    }
+  }
+  j_set_field(payload, "entries", base_codec::json_arr(fresh))
+}
+
+fn StationEvents::replacements_committed(self : StationEvents, rows : Array[(Int, Int)]) -> Unit {
+  let touched : Map[Int, Bool] = Map::new()
+  for pair in rows {
+    (self.on_entry_written)(pair.0, pair.1)
+    self.revisions.moved(pair.0)
+    if touched.contains(pair.0) { continue }
+    touched.set(pair.0, true)
+    self.outbox.tell(CoreEvent::OverlayApplied(self.station, pair.0.to_string(), "chat_window"))
+  }
+}
+
+// Only attachments change. Preserve the thread's read position, sort order and members.
+fn update_last_attachments(b : sql::Burst, st : String, th : Int, old : base_codec::Json, next : base_codec::Json) -> sql::SqlResult[Unit] {
+  if physical_equal(old, next) { return sql::SqlResult::Ok(()) }
+  let raw = base_codec::json_stringify(j_without_keys(next, ["last", "read", "unread"]))
+  match store::thread_run(b, st, th, "row", "UPDATE thread SET json = ? WHERE station = ? AND id = ?", params=[base_codec::json_str(raw), base_codec::json_str(st), base_codec::json_int(th)]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    _ => sql::SqlResult::Ok(())
+  }
+}
+
+// Match readops_core::parse_attachment. A stored entry may also have source,
+// chat-only hints or other fields that do not belong in a thread summary.
+fn summary_files(row : base_codec::Json) -> Option[base_codec::Json] {
+  guard base_codec::json_get(row, "attachments") is Some(base_codec::Json::Arr(files)) else { return None }
+  let out : Array[base_codec::Json] = []
+  for file in files {
+    let name = j_opt_str(file, "name")?
+    let path = j_opt_str(file, "path")?
+    let size = revision_number(file, "size")?
+    let fields : Array[(String, base_codec::Json)] = [
+      ("name", base_codec::json_str(name)), ("path", base_codec::json_str(path)), ("size", base_codec::json_int64(size)),
+    ]
+    for key in ["width", "height", "thumbhash", "duration", "frames"] {
+      match base_codec::json_get(file, key) {
+        Some(base_codec::Json::Str(v)) if key == "thumbhash" => fields.push((key, base_codec::json_str(v)))
+        Some(v) if key != "thumbhash" && revision_number(file, key).is_some() => fields.push((key, v))
+        _ => ()
+      }
+    }
+    out.push(base_codec::json_obj(fields))
+  }
+  Some(base_codec::json_arr(out))
+}
+
+// seq names the original even after a file-only edit with no editedAt. Only
+// the actual tail proves which files won. A newer ambiguous page needs one
+// keyed read, whereas the unversioned SSE cannot establish a stale summary.
+fn revised_last_message(
+  view : base_codec::Json, rows : Array[base_codec::Json], last : Int64, through : Int64 = 0L,
+) -> (base_codec::Json, Bool) {
+  guard base_codec::json_get(view, "lastMessage") is Some(message) else { return (view, false) }
+  let seq = revision_number(message, "seq").unwrap_or(0L)
+  let held = revision_number(view, "last").unwrap_or(0L)
+  if seq <= 0L || seq > held { return (view, false) }
+  let ahead = through > attachment_versions(view).0
+  let mut relevant = false
+  for row in rows {
+    let n = revision_number(row, "n").unwrap_or(0L)
+    let kind = j_str(row, "kind")
+    if !(kind == "message" && n == seq || kind == "edit" && n > seq && revision_number(row, "target") == Some(seq)) { continue }
+    relevant = true
+    if n != held || n != last { continue }
+    guard summary_files(row) is Some(files) else { continue }
+    let next = j_set_field(message, "attachments", files)
+    let result = if protocol::json_equal(message, next) { view } else { j_set_field(view, "lastMessage", next) }
+    if ahead { return (j_set_field(result, "entryRevision", base_codec::json_int64(through)), false) }
+    return (result, false)
+  }
+  (view, relevant && ahead)
+}
+
+fn ClientCore::history_superseded(self : ClientCore, st : String, read : HistoryRead) -> HistoryRead {
+  self.history_link(st).asked.remove(read.path())
+  read
+}

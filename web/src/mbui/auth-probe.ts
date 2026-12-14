@@ -55,8 +55,8 @@ export interface IdbFactory {
 }
 
 export interface ProbeDeps {
-  /** The accounts handed on (login/handed.ts `handedOn`); throws where storage is refused. */
-  readHanded?: () => readonly unknown[];
+  /** The accounts handed on (login/handed.ts `handedOn`), or null where storage refused access. */
+  readHanded?: () => readonly unknown[] | null;
   /** The browser's IndexedDB; undefined where it has none. */
   indexedDB?: IdbFactory | undefined;
   timeoutMs?: number;
@@ -140,7 +140,9 @@ function probeDatabase(idb: IdbFactory, timeoutMs: number): Promise<AuthProbeSta
 export async function probeAuth(deps: ProbeDeps = {}): Promise<AuthProbeState> {
   const readHanded = deps.readHanded ?? handedOn;
   try {
-    if (readHanded().length > 0) return "signed-in";
+    const accounts = readHanded();
+    if (accounts === null) return "unknown";
+    if (accounts.length > 0) return "signed-in";
   } catch {
     // (storage refused, a private window: nothing to tell by)
     return "unknown";

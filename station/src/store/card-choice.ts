@@ -10,7 +10,7 @@ const idOf = (o: Json): string => (isOption(o) && typeof o.id === "string" ? o.i
 const labelOf = (o: Json): string => (isOption(o) && typeof o.label === "string" ? o.label.trim() : "");
 
 export function matchCloseCardOption(card: Json, option: string, optionId?: string): { label: string; id?: string } | null {
-  if (card === null || typeof card !== "object" || Array.isArray(card) || card.type !== "options" || !Array.isArray(card.options)) return null;
+  if (card === null || typeof card !== "object" || Array.isArray(card) || card.type !== "options" || card.multiple === true || !Array.isArray(card.options)) return null;
   const choices: Json[] = card.options;
   const wantId = typeof optionId === "string" ? optionId.trim() : "";
   const wantLabel = option.trim();

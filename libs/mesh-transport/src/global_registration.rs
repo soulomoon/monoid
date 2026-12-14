@@ -54,7 +54,7 @@ pub struct Client {http:reqwest::Client,origin:String}
 impl Client {
     pub fn new(value:&str)->Result<Self,String> {
         let origin=origin(value)?;
-        let tls=rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
+        let tls=rustls::ClientConfig::builder_with_provider(crate::pq_tls_provider())
             .with_safe_default_protocol_versions().map_err(|e|e.to_string())?
             .with_root_certificates(rustls::RootCertStore {roots:webpki_roots::TLS_SERVER_ROOTS.to_vec()})
             .with_no_client_auth();

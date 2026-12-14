@@ -13,7 +13,8 @@ import { test } from "node:test";
 import { Deferred, Effect } from "effect";
 import { CoreError, HostError } from "../src/error.ts";
 import { hooks } from "../src/core/execute.ts";
-import { PAIR_TRIES, pairCode, pairSession, pakeKeys, pakeStart, sameMac, typedCode } from "../src/pair.ts";
+import { PAIR_TRIES, joinCanon, joinFieldsOf, macNewV2, macTrustedV2, pairCode, pairNonce, pairSession, pakeKeyV2, pakeKeys, pakeStart, rootsCanon, sameMac, typedCode } from "../src/pair.ts";
+import { PAIR_PENDING_TABLE } from "../src/data.ts";
 import { hex, utf8 } from "../src/util.ts";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { bodyHash, wsTag } from "../src/lock-moved.ts";
@@ -21,10 +22,16 @@ import { Bridge, BridgeHost } from "../src/hosts/bridge.ts";
 import { t } from "../src/i18n.ts";
 import { type Entry, Signer, entryHash, next, signedBytes } from "../src/lock.ts";
 import { PersonalLock, checkChain } from "../src/personal-lock.ts";
-import { Lock, TAKEN_MS, bindPerson, fold, held, inForceOf, keepToPerson, onBoundPerson, pairs, pendingHeld, putOnBound, read, signerOf } from "../src/views/lock.ts";
+import { Lock, TAKEN_MS, bindPerson, fold, held, inForceOf, keepToPerson, lockSeen, onBoundPerson, pairs, pendingHeld, putOnBound, read, signerOf } from "../src/views/lock.ts";
 import { checkLock } from "../src/vault/lock-check.ts";
-import { keep, PAIR_GRACE_MS, PAIR_WAIT_MS, personalBegin, served, serveTrusted, trying, tryOne } from "../src/views/pair.ts";
+import { keep, PAIR_GRACE_MS, PAIR_WAIT_MS, PENDING_MS, type Duplex, personalBegin, served, serveTrusted, trying, tryOne } from "../src/views/pair.ts";
 import { ME, PHONE, elsewhere, genesis, grant, pipe, rig, withoutMesh } from "./lock-rig.ts";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { NodeSql } from "../src/hosts/node-sql.ts";
+import { SqlError } from "../src/host-of.ts";
+import type { FakeHost } from "../src/testing.ts";
 import { Status, started, stationReplies } from "./station-fixture.ts";
 
 const random = (b: Uint8Array) => {
@@ -50,9 +57,9 @@ test("the exchange: the same code and the same two ends make the same key; anoth
 
 /// `inLock`: the phone in the lock already (an app of s2's, as the genesis put it: its sign key, if any); `others`:
 /// more devices the genesis puts in.
-async function met(inLock?: { sign_key?: string }, others: Record<string, unknown>[] = []) {
+async function met(inLock?: { sign_key?: string }, others: Record<string, unknown>[] = [], before?: (host: FakeHost) => void) {
   const g = grant();
-  const r = await rig((me) => ({ ws: genesis("ws", me, true, [], g.keys, ME, [...(inLock ? [{ id: PHONE, sub: "s2", kind: "app", label: "Pixel 8", ...inLock }] : []), ...others]) }));
+  const r = await rig((me) => ({ ws: genesis("ws", me, true, [], g.keys, ME, [...(inLock ? [{ id: PHONE, sub: "s2", kind: "app", label: "Pixel 8", ...inLock }] : []), ...others]) }), before);
   await r.watch({ topic: "lock", workspace: "ws" });
   const prompts = await r.watch({ topic: "lockPrompts" });
   const [trusted, phone] = await pipe();
@@ -99,7 +106,7 @@ test("a checked first admission keeps the station wait notice for its workspace"
 
 test("a new device met face to face: the code the trusted device shows, typed right, signs it in", async () => {
   const m = await met();
-  assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"] } });
+  assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
   const shown = (await m.prompts()).pairing;
   assert.equal(shown.length, 1);
   assert.equal(shown[0].device, PHONE);
@@ -136,7 +143,7 @@ test("a trusted app still loading its signing key waits before answering a new d
   assert.deepEqual(answers, [], "the device has not refused while its own key is still loading");
   Deferred.doneUnsafe(ready, Effect.void);
   await r.host.time.pass(1_000);
-  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"] }]);
+  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"], v: 2 }]);
   assert.equal((await prompts()).pairing.length, 1);
 });
 
@@ -161,7 +168,7 @@ test("a trusted app finishes pairing after its signing key loads, even when a st
   const answers: unknown[] = [];
   r.core.inner.runner.fork(Effect.map(phone.next(), (answer) => { answers.push(answer); }));
   await r.host.time.pass(1_000);
-  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"] }]);
+  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"], v: 2 }]);
   const code = (await prompts()).pairing[0].code;
   const results: unknown[] = [];
   r.core.inner.runner.fork(Effect.map(Effect.result(tryOne(r.core.inner, { id: ME, d: phone, workspaces: ["ws"] }, PHONE, code)), (result) => { results.push(result); }));
@@ -224,7 +231,7 @@ test("a trusted device whose newer lock is still being read waits before answeri
   assert.deepEqual(answers, [], "the old lock must not make the trusted device refuse prematurely");
   release();
   await r.host.time.pass(2_000);
-  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"] }]);
+  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"], v: 2 }]);
   assert.equal((await prompts()).pairing.length, 1);
 });
 
@@ -303,7 +310,7 @@ test("the cloud's view names an entry this device holds aside (it lost the fork,
   m.core.inner.data.set(topic, { ...(m.core.inner.data.shared(topic) as object), lock: m.cloud.head("ws") });
   await m.host.time.pass(500);
   assert.deepEqual(held(m.core.inner, "ws")!.entries.map(entryHash), [g0, Y].map(entryHash), "Y held");
-  assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"] } });
+  assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
   assert.equal((await m.prompts()).pairing.length, 1);
 });
 
@@ -330,7 +337,7 @@ test("one workspace's lock is updating: another ready workspace can show a code 
     Effect.map(phone.next(), (answer) => { answers.push(answer); }),
   )));
   await r.host.time.pass(1_000);
-  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"] }]);
+  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"], v: 2 }]);
   release();
 });
 
@@ -367,7 +374,7 @@ test("two workspaces are updating: the first ready one can show a code without w
   assert.deepEqual(answers, []);
   releases[0]!();
   await r.host.time.pass(2_000);
-  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"] }]);
+  assert.deepEqual(answers, [{ t: "code", workspaces: ["ws"], v: 2 }]);
   const shown = (await prompts()).pairing;
   assert.equal(shown.length, 1);
   const results: unknown[] = [];
@@ -413,7 +420,7 @@ test("an updated lock without permission does not stop waiting for another works
   assert.deepEqual(answers, []);
   releases[1]!();
   await r.host.time.pass(2_000);
-  assert.deepEqual(answers, [{ t: "code", workspaces: ["w2"] }]);
+  assert.deepEqual(answers, [{ t: "code", workspaces: ["w2"], v: 2 }]);
 });
 
 test("the owner approves a member's first device that signs, not a later one: that one the member approves from a device of their own", async () => {
@@ -425,13 +432,13 @@ test("the owner approves a member's first device that signs, not a later one: th
   assert.deepEqual(m.cloud.posted, []);
   // Their web page only (it signs nothing): the first that signs is still the owner's to approve.
   const n = await met(undefined, [{ id: "ee".repeat(32), sub: "s2", kind: "web", label: "Chrome", exp: 1000 + 86400 }]);
-  assert.deepEqual(await n.hello(), { ok: { t: "code", workspaces: ["ws"] } });
+  assert.deepEqual(await n.hello(), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
 });
 
 test("someone made a member after the lock was turned on: an owner's device shows a code, and the code typed makes them a member as it signs their device in", async () => {
   // In the workspace at the cloud, in no entry of the lock: their credential is all that says so.
   const m = await met();
-  assert.deepEqual(await m.hello(m.g.credential("ws", PHONE, "s3")), { ok: { t: "code", workspaces: ["ws"] } });
+  assert.deepEqual(await m.hello(m.g.credential("ws", PHONE, "s3")), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
   const shown = (await m.prompts()).pairing;
   assert.deepEqual(shown.map((p: { name: string; email: string; device: string }) => [p.name, p.email, p.device]), [["s3", "s3@x.com", PHONE]]);
   assert.equal(shown[0].deviceText, "Pixel 8（还没加入「W」的安全模式，批准后以成员身份加入）", "who gives the code is told it lets someone new in");
@@ -461,7 +468,7 @@ test("their code typed wrong, or turned away: not made a member either", async (
 
 test("made a member by a person approving them, the lock says member whatever the cloud calls them: it lowers roles and raises none", async () => {
   const m = await met();
-  assert.deepEqual(await m.hello(m.g.credential("ws", PHONE, "s3", 4102444800, "admin")), { ok: { t: "code", workspaces: ["ws"] } });
+  assert.deepEqual(await m.hello(m.g.credential("ws", PHONE, "s3", 4102444800, "admin")), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
   const done = await m.prove((await m.prompts()).pairing[0].code);
   assert.ok("ok" in done && "approved" in done.ok, JSON.stringify(done));
   assert.equal(checkLock(m.cloud.chains.get("ws")!, m.host.nowMs() / 1000).members.get("s3"), "member");
@@ -685,7 +692,7 @@ test("approved but signed in nowhere (the trusted device's key not read back): n
 
 test("an app in the lock that does not sign (let in before it kept a key) is made one that signs, as a new one is approved", async () => {
   const m = await met({});
-  assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"] } });
+  assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
   const done = await m.prove((await m.prompts()).pairing[0].code);
   assert.ok("ok" in done && "approved" in done.ok, JSON.stringify(done));
   assert.deepEqual(m.cloud.posted.map((p) => [p.ws, p.kind, p.id]), [["ws", "device", PHONE]]);
@@ -700,7 +707,7 @@ test("an app in the lock that does not sign (let in before it kept a key) is mad
 
 test("a web page whose approval ran out is approved again face to face, as a new one is", async () => {
   const m = await met({ kind: "web", exp: 2000 } as never);
-  assert.deepEqual(await m.hello(m.g.credential("ws", PHONE, "s2")), { ok: { t: "code", workspaces: ["ws"] } });
+  assert.deepEqual(await m.hello(m.g.credential("ws", PHONE, "s2")), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
   const done = await m.prove((await m.prompts()).pairing[0].code);
   assert.ok("ok" in done && "approved" in done.ok, JSON.stringify(done));
   assert.deepEqual(m.cloud.posted.map((p) => [p.ws, p.kind, p.id]), [["ws", "device", PHONE]]);
@@ -791,7 +798,7 @@ test("a device joins its person's own lock face to face: the code shown on a dev
     return reading.call(m.host, k, o);
   };
   const said = await m.run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [], kind: "app", label: "Pixel 8", sign_key: null, personal: { subs: ["s1", "someone-else"], key: KEY } }), phone.next()));
-  assert.deepEqual(said, { ok: { t: "code", workspaces: ["person:s1"] } });
+  assert.deepEqual(said, { ok: { t: "code", workspaces: ["person:s1"], v: 2 } });
   assert.equal(asked, 0, "nobody asked as the code is shown");
   const shown = (await m.prompts()).pairing.find((p: { device: string }) => p.device === PHONE);
   assert.match(shown.code, /^[0-9]{6}$/);
@@ -809,8 +816,8 @@ test("a device joins its person's own lock face to face: the code shown on a dev
 /// A device on its person's own lock (`s1`, as test above), serving a new device asking into it over a connection of its
 /// own: what reads the key there is the test's (`unseal`), and the new device's end of it.
 /// `inWs`: the new device asks into workspace `ws` too, as s1's (its chain lets it in by its own entry).
-async function ownLockServed(unseal: (read: () => Effect.Effect<Uint8Array | null, HostError>) => Effect.Effect<Uint8Array | null, HostError>, inWs = false) {
-  const m = await met();
+async function ownLockServed(unseal: (read: () => Effect.Effect<Uint8Array | null, HostError>) => Effect.Effect<Uint8Array | null, HostError>, inWs = false, before?: (host: FakeHost) => void) {
+  const m = await met(undefined, [], before);
   const inner = m.core.inner;
   const kept: { entries: Entry[] } = { entries: [] };
   const personal = new PersonalLock({
@@ -842,7 +849,7 @@ async function ownLockServed(unseal: (read: () => Effect.Effect<Uint8Array | nul
   const code = await m.run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces, kind: "app", label: "Pixel 8", sign_key: inWs ? SIGN : null, personal: { subs: ["s1"], key: KEY } }), phone.next()));
   const shown = (await m.prompts()).pairing.find((p: { device: string }) => p.device === PHONE);
   const where = "ok" in code ? (code.ok as { workspaces: string[] }).workspaces : [];
-  return { m, inner, personal, phone, KEY, SIGN, shown, where, code: shown.code as string, met: { id: ME, d: phone, workspaces: where } };
+  return { m, inner, personal, phone, trusted, KEY, SIGN, shown, where, code: shown.code as string, met: { id: ME, d: phone, workspaces: where } };
 }
 
 test("the person turns their prompt down, or the app is not in front as it comes up, on the device showing the code: the code still good, that try not counted, the same code typed again lets it in", async () => {
@@ -853,11 +860,11 @@ test("the person turns their prompt down, or the app is not in front as it comes
   });
   let asking = 0;
   const onAsking = () => void asking++;
-  assert.deepEqual(await o.m.run(tryOne(o.inner, o.met, PHONE, o.code, Infinity, onAsking)), { ok: { left: PAIR_TRIES, retryError: t("core-misc.lock.pairRetryCancelled") } });
+  assert.deepEqual(await o.m.run(tryOne(o.inner, o.met, PHONE, o.code, Infinity, onAsking)), { ok: { left: PAIR_TRIES, retryError: t("core-misc.lock.pairRetryCancelledKept") } });
   assert.equal(asking, 1, "the new device told its person is asked there");
   assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), false);
   assert.equal((await o.m.prompts()).pairing.filter((p: { device: string }) => p.device === PHONE).length, 1, "the code still shown");
-  assert.deepEqual(await o.m.run(tryOne(o.inner, o.met, PHONE, o.code, Infinity, onAsking)), { ok: { left: PAIR_TRIES, retryError: t("core-misc.lock.pairRetryAway") } });
+  assert.deepEqual(await o.m.run(tryOne(o.inner, o.met, PHONE, o.code, Infinity, onAsking)), { ok: { left: PAIR_TRIES, retryError: t("core-misc.lock.pairRetryAwayKept") } });
   const right = await o.m.run(tryOne(o.inner, o.met, PHONE, o.code, Infinity, onAsking));
   assert.ok("ok" in right && "approved" in right.ok, JSON.stringify(right));
   assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), true);
@@ -1066,7 +1073,7 @@ test("where they bound a lock of their own, people are shown one thing: a new de
   // A new device of theirs asks (into their own lock, as the page that waits has it ask): the prompt on this one names
   // the workspace, as for one approved into the workspace's lock.
   const asked = await m.run(Effect.andThen(m.phone.send({ t: "hello", v: 1, workspaces: [], kind: "app", label: "Pixel 8", sign_key: "ed25519:" + "33".repeat(32), personal: { subs: ["s1"], key: NEW_KEY } }), m.phone.next()));
-  assert.deepEqual(asked, { ok: { t: "code", workspaces: ["person:s1"] } });
+  assert.deepEqual(asked, { ok: { t: "code", workspaces: ["person:s1"], v: 2 } });
   assert.deepEqual((await m.prompts()).pairing.map((p: { workspaces: { id: string; name: string }[] }) => p.workspaces.map((w) => [w.id, w.name])), [[["ws", "W"]]]);
 
   // One of theirs on that lock and in the workspace's: 移除 there (lock.removeDevice) takes it off their own lock, and
@@ -1353,4 +1360,611 @@ test("serveTrusted answers {t: 'no', error: 'off'} for a verified member when sa
     assert.deepEqual(await Effect.runPromise(phone2.next()), { t: "no", error: "not_here" }, label);
   }
   assert.deepEqual((await m.prompts()).pairing, []);
+});
+
+// ── wire v2 (src/pair.ts): the MACs bound to the transcript, either end of before still understood ──
+
+const unhexT = (h: string) => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
+/// A duplex whose messages each way go through `out` (what this end sends) and `inn` (what it reads): someone between.
+const between = (d: Duplex, out: (m: any) => any, inn: (m: any) => any = (m) => m): Duplex => ({
+  send: (m) => d.send(out(m)),
+  next: () => Effect.map(d.next(), inn),
+  close: () => d.close(),
+});
+const V2_CERTS = "ae24de847dcd3152df89f8a96c6a8c3e7baa0c5c6d3d9bb1c3cd0c1a66854adc";
+const V2_MAC_TRUSTED = "2d50ffd96e670a8fb49f68425c3ffc32110effaa6e336bf1f23a5c3bea4930b0f10fd9439c3774cd6ed2ae87e28d1ae99be02f3a371ccf0311ecb3362edd12fe";
+const V2_MAC_NEW = "a4031d3f580ec7ed3356a259ee53b84f030002ab3b4d386b64d5c5f109b30769a2cd86a3609b5cb163a3885abd0cab88b18c9a6c183463039f2d767d8b3b275c";
+const HELLO = { kind: "app", label: "Pixel 8", sign_key: "ed25519:" + "11".repeat(32) };
+
+test("v2 vectors: the canonical forms and both MACs are fixed for fixed inputs (the Pion port checks the same bytes)", () => {
+  const roots = { s2: "bb".repeat(32), s1: "aa".repeat(32) };
+  assert.equal(rootsCanon(roots), `s1=${"aa".repeat(32)}\ns2=${"bb".repeat(32)}`);
+  assert.equal(rootsCanon(null), "");
+  const certs = { w2: { v: 1, ws: "w2", device: "dd", box: "x", at: 7, sig: { key: "k", alg: "Ed25519", sig: "s" } }, ws: { v: 1, ws: "ws", device: "dd", box: "y", at: 9, sig: { key: "k", alg: "Ed25519", sig: "t" } } };
+  const join = joinCanon(joinFieldsOf("dd", { kind: "app", label: "Hello \"Pixel\" 8 ✓", sign_key: "ed25519:" + "22".repeat(32), personal: { subs: ["s1"], key: "ed25519:" + "33".repeat(32) }, boxCerts: certs }, undefined));
+  assert.equal(join, `{"boxCerts":"${V2_CERTS}","device":"dd","kind":"app","label":"Hello \\"Pixel\\" 8 ✓","personalKey":"ed25519:${"33".repeat(32)}","signKey":"ed25519:${"22".repeat(32)}"}`);
+  // (`later`'s word over the hello's; a web page's signer and certificates none)
+  assert.equal(joinCanon(joinFieldsOf("dd", { kind: "web", label: "a", sign_key: "x", boxCerts: certs }, { label: "b" })), `{"boxCerts":"","device":"dd","kind":"web","label":"b","personalKey":"","signKey":""}`);
+  const key = Uint8Array.from({ length: 64 }, (_, i) => i);
+  const rc = rootsCanon(roots);
+  assert.equal(hex(macTrustedV2(key, "0".repeat(32), "f".repeat(32), 1700000000123, rc)), V2_MAC_TRUSTED);
+  assert.equal(hex(macNewV2(key, "0".repeat(32), "f".repeat(32), 1700000000123, rc, join)), V2_MAC_NEW);
+});
+
+test("v2 on both ends: the code typed right signs the new device in, each MAC bound to the transcript", async () => {
+  const m = await met();
+  assert.deepEqual(await m.hello(), { ok: { t: "code", workspaces: ["ws"], v: 2 } });
+  const code = (await m.prompts()).pairing[0].code;
+  const said: any[] = [];
+  const heard: any[] = [];
+  const d = between(m.phone, (x) => (said.push(x), x), (x) => (heard.push(x), x));
+  const done = await m.run(tryOne(m.core.inner, { id: ME, d, workspaces: ["ws"], v2: true, hello: HELLO }, PHONE, code));
+  assert.ok("ok" in done && "approved" in done.ok, JSON.stringify(done));
+  assert.equal(said[0].v, 2);
+  assert.match(said[0].nonce, /^[0-9a-f]{32}$/);
+  assert.equal(heard[0].v, 2);
+  assert.match(heard[0].tNonce, /^[0-9a-f]{32}$/);
+  assert.ok(Number.isSafeInteger(heard[0].expiresAt));
+  assert.equal(said[1].t, "confirm");
+  assert.equal(said[1].v, 2);
+  assert.deepEqual(m.cloud.posted.map((p) => [p.ws, p.kind, p.id]), [["ws", "device", PHONE]]);
+});
+
+test("a v2 trusted device and a new device of before: answered as v1, the code still signs it in", async () => {
+  const m = await met();
+  await m.hello();
+  const code = (await m.prompts()).pairing[0].code;
+  const heard: any[] = [];
+  const d = between(m.phone, (x) => x, (x) => (heard.push(x), x));
+  const done = await m.run(tryOne(m.core.inner, { id: ME, d, workspaces: ["ws"] }, PHONE, code));
+  assert.ok("ok" in done && "approved" in done.ok, JSON.stringify(done));
+  assert.equal(heard[0].t, "pake");
+  assert.equal(heard[0].v, undefined, "a v1 pake answered as v1");
+  assert.equal(heard[0].tNonce, undefined);
+});
+
+/// A trusted device of before (v1 alone, no `v` on its code): shows `code`, checks the v1 MACs, approves.
+function v1Trusted(d: Duplex, code: string, workspaces: string[]): Effect.Effect<string> {
+  return Effect.gen(function* () {
+    const p = pakeStart(code, pairSession(PHONE, ME, workspaces), random);
+    const m = yield* d.next();
+    if (m?.t !== "pake") return "no pake";
+    const keys = pakeKeys(p, unhexT(m.y), "trusted")!;
+    yield* d.send({ t: "pake", y: hex(p.share), mac: hex(keys.mine) });
+    const c = yield* d.next();
+    if (c?.t !== "confirm" || !sameMac(keys.theirs, unhexT(c.mac))) {
+      yield* d.send({ t: "wrong", left: 2 });
+      return "wrong";
+    }
+    yield* d.send({ t: "approved", workspaces, failed: [] });
+    return "approved";
+  }) as Effect.Effect<string>;
+}
+
+test("a new device that takes v2 and a trusted device of before (its code says no `v`): v1 on both, approved; v1 on both ends alike", async () => {
+  for (const hello of [HELLO, undefined]) {
+    const m = await met();
+    const [t, n] = await pipe();
+    const out: string[] = [];
+    m.core.inner.runner.fork(Effect.map(v1Trusted(t, "123456", ["ws"]), (x) => void out.push(x)));
+    // (what `dial` keeps of a code with no `v`: no `v2`)
+    const done = await m.run(tryOne(m.core.inner, { id: ME, d: n, workspaces: ["ws"], ...(hello ? { hello } : {}) }, PHONE, "123456"));
+    assert.ok("ok" in done && "approved" in done.ok, JSON.stringify(done));
+    assert.deepEqual(out, ["approved"]);
+  }
+});
+
+test("v2: what is said in the clear changed on the way (roots, when the code is too old) is no proof: the new device sends no confirmation", async () => {
+  for (const edit of [(x: any) => ({ ...x, roots: { s1: "cc".repeat(32) } }), (x: any) => ({ ...x, expiresAt: x.expiresAt + 60_000 }), (x: any) => { const { v: _v, tNonce: _t, expiresAt: _e, ...rest } = x; return rest; }]) {
+    const o = await ownLockServed((read) => read());
+    const said: any[] = [];
+    const d = between(o.phone, (x) => (said.push(x), x), (x) => (x?.t === "pake" ? edit(x) : x));
+    const r = await o.m.run(tryOne(o.inner, { ...o.met, d, v2: true, hello: { kind: "app", label: "Pixel 8", sign_key: null, personal: { subs: ["s1"], key: o.KEY } } }, PHONE, o.code));
+    assert.deepEqual(r, { ok: { left: PAIR_TRIES - 1 } });
+    assert.ok(!said.some((x) => x.t === "confirm"), "no confirmation sent");
+    assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), false);
+  }
+});
+
+test("v2: what the new device says of itself with its confirmation changed on the way (its personal key, its signer) is a wrong code there, nobody let in", async () => {
+  for (const edit of [(l: any) => ({ ...l, personal: { ...l.personal, key: "ed25519:" + "44".repeat(32) } }), (l: any) => ({ ...l, sign_key: "ed25519:" + "55".repeat(32) })]) {
+    const o = await ownLockServed((read) => read());
+    // (a second connection asking with its personal part to come with the confirmation, `laterHello`)
+    const [trusted, phone] = await pipe();
+    o.inner.runner.fork(serveTrusted(o.inner, PHONE, ME, trusted));
+    const hello = { t: "hello", v: 1, workspaces: [], kind: "app", build: "0.1.0", label: "", sign_key: null, personal: { subs: ["s1"], later: true } };
+    const first = await o.m.run(Effect.andThen(phone.send(hello), phone.next())) as { ok: { workspaces: string[] } };
+    const code = (await o.m.prompts()).pairing.find((p: { device: string }) => p.device === PHONE).code;
+    const later = { label: "Pixel 8", sign_key: "ed25519:" + "22".repeat(32), personal: { subs: ["s1"], key: o.KEY } };
+    const d = between(phone, (x) => (x?.t === "confirm" ? { ...x, later: edit(x.later) } : x));
+    const r = await o.m.run(tryOne(o.inner, { id: ME, d, workspaces: first.ok.workspaces, v2: true, hello }, PHONE, code, Infinity, undefined, later));
+    assert.ok("err" in r, JSON.stringify(r));
+    assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), false);
+    assert.equal(o.personal.chain("s1")!.devices.has("ed25519:" + "44".repeat(32)), false);
+    assert.equal(o.m.core.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined, "nothing kept of it");
+  }
+});
+
+test("v2: a nonce said again on one connection ends it; an earlier try's confirmation does not check on a later try", async () => {
+  const m = await met();
+  await m.hello();
+  const code = (await m.prompts()).pairing[0].code;
+  const session = pairSession(PHONE, ME, ["ws"]);
+  const nonce = pairNonce(random);
+  const p1 = pakeStart(code, session, random);
+  const r1 = await m.run(Effect.andThen(m.phone.send({ t: "pake", y: hex(p1.share), nonce, v: 2 }), m.phone.next())) as { ok: any };
+  const k1 = pakeKeyV2(p1, unhexT(r1.ok.y), "new")!;
+  const rc = rootsCanon(r1.ok.roots);
+  assert.ok(sameMac(macTrustedV2(k1, nonce, r1.ok.tNonce, r1.ok.expiresAt, rc), unhexT(r1.ok.mac)));
+  const c1 = { t: "confirm", v: 2, waitAsk: true, mac: hex(macNewV2(k1, nonce, r1.ok.tNonce, r1.ok.expiresAt, rc, joinCanon(joinFieldsOf(PHONE, HELLO, undefined)))) };
+  // (the try given up: a wrong word instead)
+  assert.deepEqual((await m.run(Effect.andThen(m.phone.send({ t: "wrong" }), m.phone.next()))), { ok: { t: "wrong", left: PAIR_TRIES - 1 } });
+  const p2 = pakeStart(code, session, random);
+  const r2 = await m.run(Effect.andThen(m.phone.send({ t: "pake", y: hex(p2.share), nonce: pairNonce(random), v: 2 }), m.phone.next())) as { ok: any };
+  assert.equal(r2.ok.t, "pake");
+  assert.deepEqual(await m.run(Effect.andThen(m.phone.send(c1), m.phone.next())), { ok: { t: "wrong", left: PAIR_TRIES - 2 } }, "the earlier confirmation is a wrong code");
+  assert.deepEqual(m.cloud.posted, []);
+  const p3 = pakeStart(code, session, random);
+  assert.deepEqual(await m.run(Effect.andThen(m.phone.send({ t: "pake", y: hex(p3.share), nonce, v: 2 }), m.phone.next())), { ok: { t: "no", error: "bad_share" } }, "the first nonce again");
+});
+
+// ── approvals that did not finish (`pendingApprovals`) ──
+
+test("wire v2: fixed cross-core deterministic vectors match pion/rules/packages/pair byte for byte", () => {
+  const jc = joinCanon({ device: "dev-1", kind: "app", personalKey: "pk-1", signKey: "sk-1", label: "Pixel 9", boxCerts: { ws2: "c2", ws1: "c1" } });
+  assert.equal(jc, "{\"boxCerts\":\"f1f5d769184143a8945211e0c1c06d5606083be3d8ed69d73dfb583c2d2e472e\",\"device\":\"dev-1\",\"kind\":\"app\",\"label\":\"Pixel 9\",\"personalKey\":\"pk-1\",\"signKey\":\"sk-1\"}");
+  const rc = rootsCanon({ u2: "r2", u1: "r1" });
+  assert.equal(rc, "u1=r1\nu2=r2");
+  const key = new Uint8Array(64).fill(0x42);
+  const n1 = "0123456789abcdef0123456789abcdef";
+  const n2 = "fedcba9876543210fedcba9876543210";
+  assert.equal(hex(macTrustedV2(key, n1, n2, 1797000000000, rc)), "7b1f8b2e4052524e83394d512569871283024ad03c34d22606572d745da791374d2688de5fb8fc6f8da3f51390f4f8d9fb5ddad19a57b4435f308b50e9003380");
+  assert.equal(hex(macNewV2(key, n1, n2, 1797000000000, rc, jc)), "efe23b12de7f505e4348a246d0198b4be44bc01fbaec32f96641b5b5d849e3f66b4113337befb65aa77d2e48ea2049db8b6bce323251b2ab53081d76c3282924");
+});
+
+test("an approval the person's prompt cut off is kept and offered immediately while still connected; approved on press with no code typed, it goes", async () => {
+  let refuse = true;
+  const o = await ownLockServed((read) => (refuse ? Effect.fail(new HostError("user_cancelled")) : read()));
+  const r = await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+  assert.ok("ok" in r && "retryError" in (r.ok as object), JSON.stringify(r));
+  // Proved and persisted: immediately surfaced in pendingApprovals without requiring deny or disconnect.
+  const kept = o.inner.data.record(PAIR_PENDING_TABLE, "s1") as { items: any[] };
+  assert.equal(kept.items.length, 1);
+  assert.ok(!JSON.stringify(kept).includes(o.code), "the code is never kept");
+  const prompts = await o.m.prompts();
+  assert.equal(prompts.pendingApprovals.length, 1);
+  const p = prompts.pendingApprovals[0];
+  assert.equal(p.device, PHONE);
+  assert.equal(p.deviceText, "Pixel 8");
+  assert.match(p.deviceCode, /^[0-9A-Z]{3}-[0-9A-Z]{3}$/);
+  assert.equal(p.ownRequest, true);
+  assert.ok(p.expiresAt > o.m.host.nowMs() + PENDING_MS - 60_000);
+  assert.ok(typeof p.untilText === "string" && p.untilText !== "");
+  // (turned down again: still offered)
+  const again = await o.m.run(pairs.approvePending(o.inner, p.id));
+  assert.ok("err" in again && (again.err as CoreError).code === "user_cancelled", JSON.stringify(again));
+  assert.equal((await o.m.prompts()).pendingApprovals.length, 1);
+  refuse = false;
+  const ok = await o.m.run(pairs.approvePending(o.inner, p.id));
+  assert.ok("ok" in ok, JSON.stringify(ok));
+  assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), true);
+  assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+  assert.equal(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined);
+});
+
+test("approved whole as its code is typed: nothing kept, nothing offered", async () => {
+  const o = await ownLockServed((read) => read());
+  const r = await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+  assert.ok("ok" in r && "approved" in r.ok, JSON.stringify(r));
+  assert.equal(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined);
+  assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+  // (one kept for a device on the person's own lock by now, as one approved on another device: not offered)
+  o.inner.data.put(PAIR_PENDING_TABLE, "s1", { v: 1, items: [{ id: "x1", account: "s1", device: PHONE, name: "", email: "", kind: "app", label: "Pixel 8", build: "", signKey: null, personal: { subs: ["s1"], key: o.KEY }, places: [], created_at: 1, expiresAt: o.m.host.nowMs() + 60_000 }] });
+  assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+});
+
+test("an approval kept is no longer offered once dismissed, or a day after it was kept; corrupt doc refuses dismissPending with storage", async () => {
+  for (const how of ["dismiss", "late"]) {
+    const o = await ownLockServed(() => Effect.fail(new HostError("not_in_front")));
+    await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+    const p = (await o.m.prompts()).pendingApprovals[0];
+    assert.ok(p !== undefined, how);
+    if (how === "dismiss") {
+      const dr = await o.m.run(pairs.dismissPending(o.inner, p.id));
+      assert.ok("ok" in dr, JSON.stringify(dr));
+      assert.equal(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined);
+      assert.deepEqual((await o.m.prompts()).pendingApprovals, [], how);
+    } else {
+      assert.ok(p.expiresAt >= o.m.host.nowMs() + PENDING_MS - 60_000, "24h TTL");
+      const doc = o.inner.data.record(PAIR_PENDING_TABLE, "s1") as { v: number; items: Array<Record<string, unknown>> };
+      o.inner.data.put(PAIR_PENDING_TABLE, "s1", { ...doc, items: doc.items.map((x) => ({ ...x, expiresAt: o.m.host.nowMs() - 1 })) });
+      assert.deepEqual(pairs.pending(o.inner), [], how);
+      // (gone from the database too, as the prompts were read: a turn after, not while the view was made)
+      await o.m.host.time.pass(10);
+      assert.equal(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined, "an expired approval is deleted, not only hidden");
+    }
+    const gone = await o.m.run(pairs.approvePending(o.inner, p.id));
+    assert.ok("err" in gone && (gone.err as CoreError).code === "not_found");
+  }
+  // Corrupt pair-pending-joins document must never be silently overwritten; dismissPending fails with storage.
+  const o = await ownLockServed(() => Effect.fail(new HostError("not_in_front")));
+  o.inner.data.put(PAIR_PENDING_TABLE, "s1", { broken: true });
+  const bad = await o.m.run(pairs.dismissPending(o.inner, "any"));
+  assert.ok("err" in bad && (bad.err as CoreError).code === "storage", JSON.stringify(bad));
+});
+
+// ── an approval kept, said on its live line, asked twice, written down or not ──
+
+test("a kept approval approved from the trusted device while the new one still waits on its line: the new device is told approved there, never no/denied, never failed, and is let in", async () => {
+  let refuse = true;
+  const o = await ownLockServed((read) => (refuse ? Effect.fail(new HostError("user_cancelled")) : read()));
+  // (this core as the new device too: its try met the trusted device on that connection, its own id the new one's)
+  const heard: unknown[] = [];
+  const raw: Duplex = { send: o.phone.send, next: () => Effect.map(o.phone.next(), (m) => (heard.push(m), m)), close: o.phone.close };
+  const y = trying(o.inner, ["person:s1"]);
+  keep(o.inner, y, ME, raw, ["person:s1"]);
+  o.inner.mesh = () => withoutMesh(PHONE);
+  const states: string[] = [];
+  const watch = () => states.push(String(pairs.mine(o.inner, "person:s1")?.state ?? "-"));
+  const first = await o.m.run(pairs.run(o.inner, "pairCode", "ws", { code: o.code }));
+  watch();
+  assert.ok("err" in first && (first.err as CoreError).code === "pair_wrong", JSON.stringify(first));
+  assert.equal(pairs.mine(o.inner, "person:s1")?.state, "wrong", "the person told to approve there or type the code again");
+  const p = (await o.m.prompts()).pendingApprovals[0];
+  assert.ok(p !== undefined, "kept and offered at once");
+  for (const workspaces of [["ws-elsewhere"], []]) {
+    const before = heard.length;
+    await o.m.run(o.trusted.send({ t: "approved", workspaces, failed: [] }));
+    await o.m.host.time.passUntil(1_000, () => heard.length > before);
+    assert.equal(heard.length, before + 1);
+    assert.equal(pairs.mine(o.inner, "person:s1")?.state, "wrong");
+    assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), false);
+  }
+  heard.length = 0;
+  refuse = false;
+  const ok = await o.m.run(pairs.approvePending(o.inner, p.id));
+  assert.ok("ok" in ok, JSON.stringify(ok));
+  await o.m.host.time.passUntil(10_000, () => (watch(), pairs.mine(o.inner, "person:s1")?.state === "done"));
+  watch();
+  assert.equal(pairs.mine(o.inner, "person:s1")?.state, "done", states.join(" "));
+  assert.ok(!states.includes("failed"), `never failed: ${states.join(" ")}`);
+  assert.ok(!heard.some((m) => (m as { t?: string } | null)?.t === "no"), `never told no: ${JSON.stringify(heard)}`);
+  assert.ok(heard.some((m) => (m as { t?: string } | null)?.t === "approved"), "told approved on its line");
+  assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), true);
+  assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+});
+
+test("approvePending asked twice at once (the sheet and 设置 › 安全): the person asked once, signed once, both answered alike", async () => {
+  let asked = 0;
+  let refuse = true;
+  const o = await ownLockServed((read) => {
+    if (refuse) return Effect.fail(new HostError("user_cancelled"));
+    asked++;
+    return Effect.andThen(Effect.sleep(1_000), read());
+  });
+  await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+  const p = (await o.m.prompts()).pendingApprovals[0];
+  refuse = false;
+  const both = await o.m.run(Effect.all([pairs.approvePending(o.inner, p.id), pairs.approvePending(o.inner, p.id)], { concurrency: "unbounded" }));
+  assert.ok("ok" in both, JSON.stringify(both));
+  const [a, b] = both.ok as [unknown, unknown];
+  assert.deepEqual(a, b, "both answered with the one approval");
+  assert.equal(asked, 1, "the person asked once");
+  assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), true);
+  // (over: one asked after is answered as gone, not run again)
+  const after = await o.m.run(pairs.approvePending(o.inner, p.id));
+  assert.ok("err" in after && (after.err as CoreError).code === "not_found");
+  assert.equal(asked, 1);
+});
+
+test("what is kept is never taken as written where it is not: a database in memory alone refuses keeping (nothing kept, nothing signed), a failed commit fails dismissPending and is said beside an approval made", async () => {
+  // (in memory alone: nothing kept, the new device told why, nothing signed for it)
+  {
+    const o = await ownLockServed((read) => read());
+    o.inner.data.isPersistentDb = ((_db: unknown) => false) as unknown as typeof o.inner.data.isPersistentDb;
+    const r = await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+    assert.ok("err" in r, JSON.stringify(r));
+    assert.equal(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined, "nothing written");
+    assert.equal(o.personal.chain("s1")?.devices.has(o.KEY) ?? false, false, "nothing signed");
+  }
+  // (kept, then its commit failing: dismissPending fails storage, never answered as done)
+  {
+    const o = await ownLockServed(() => Effect.fail(new HostError("user_cancelled")));
+    await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+    const p = (await o.m.prompts()).pendingApprovals[0];
+    o.inner.data.writtenDurableForAccount = () => Effect.fail(new SqlError("database or disk is full", "full"));
+    const dr = await o.m.run(pairs.dismissPending(o.inner, p.id));
+    assert.ok("err" in dr && (dr.err as CoreError).code === "storage", JSON.stringify(dr));
+  }
+  // (approved, what is kept of it not written: let in all the same, said beside it, never swallowed)
+  {
+    let refuse = true;
+    const o = await ownLockServed((read) => (refuse ? Effect.fail(new HostError("user_cancelled")) : read()));
+    await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+    const p = (await o.m.prompts()).pendingApprovals[0];
+    const written = o.inner.data.writtenDurableForAccount.bind(o.inner.data);
+    o.inner.data.writtenDurableForAccount = () => Effect.fail(new SqlError("database or disk is full", "full"));
+    refuse = false;
+    const ok = await o.m.run(pairs.approvePending(o.inner, p.id));
+    assert.ok("ok" in ok, JSON.stringify(ok));
+    assert.ok(typeof (ok.ok as { notKept?: string }).notKept === "string", JSON.stringify(ok));
+    assert.deepEqual((ok.ok as { workspaces: string[] }).workspaces, ["person:s1"]);
+    o.inner.data.writtenDurableForAccount = written;
+    // (what it still names is dropped once read: the lock names the device now)
+    assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+  }
+});
+
+test("dismissPending reads each account apart: another's unreadable record neither hides this one nor fails its dismissal, either way round", async () => {
+  for (const order of [["bad", "s1"], ["s1", "bad"]]) {
+    const o = await ownLockServed(() => Effect.fail(new HostError("not_in_front")));
+    await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+    const p = (await o.m.prompts()).pendingApprovals[0];
+    // (another account's record that cannot be read as written, and nothing ever written over it)
+    const record = o.inner.data.record.bind(o.inner.data);
+    const put = o.inner.data.put.bind(o.inner.data);
+    const putsOfBad: unknown[] = [];
+    o.inner.data.record = ((table: string, key: string) => (table === PAIR_PENDING_TABLE && key === "bad" ? { broken: true } : record(table as never, key))) as typeof o.inner.data.record;
+    o.inner.data.put = ((table: string, key: string, value: unknown) => (table === PAIR_PENDING_TABLE && key === "bad" ? void putsOfBad.push(value) : put(table as never, key, value as never))) as typeof o.inner.data.put;
+    const list = o.inner.accounts.list.bind(o.inner.accounts);
+    const s1 = list().find((a) => a.sub === "s1")!;
+    o.inner.accounts.list = () => order.map((sub) => (sub === "s1" ? s1 : { ...s1, sub }));
+    const dr = await o.m.run(pairs.dismissPending(o.inner, p.id));
+    assert.ok("ok" in dr, `${order}: ${JSON.stringify(dr)}`);
+    assert.equal(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined, String(order));
+    assert.deepEqual(putsOfBad, [], "the unreadable one left as it is");
+    o.inner.accounts.list = list;
+  }
+});
+
+/// Databases kept in files of `dir`, opened as the core opens them, closed for good by `close`.
+function onDisk(dir: string) {
+  const open: NodeSql[] = [];
+  return {
+    hook: (host: FakeHost) => {
+      host.openDbHook = (name) => {
+        const sql = NodeSql.file(join(dir, `${name.replace(/[^A-Za-z0-9._-]/g, "_")}.db`));
+        open.push(sql);
+        return sql;
+      };
+    },
+    close: () => {
+      for (const sql of open.splice(0)) {
+        try {
+          sql.db.close();
+        } catch {
+          // closed by the core already
+        }
+      }
+    },
+  };
+}
+
+test("kept on disk: an approval cut off, kept through closing the database and opening a new core on its file; one dismissed stays gone; a record the Pion core wrote reads the same", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pair-pending-"));
+  try {
+    // (1) cut off as the person was asked: kept, written down
+    let disk = onDisk(dir);
+    const o = await ownLockServed(() => Effect.fail(new HostError("user_cancelled")), false, disk.hook);
+    await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+    const kept = (await o.m.prompts()).pendingApprovals;
+    assert.equal(kept.length, 1);
+    await o.m.core.close().catch(() => {});
+    disk.close();
+    // (2) a new core on the same files: offered again, its code never kept; dismissed there
+    disk = onDisk(dir);
+    const again = await met(undefined, [], disk.hook);
+    const offered = (await again.prompts()).pendingApprovals;
+    assert.deepEqual(offered.map((x: { id: string; device: string }) => [x.id, x.device]), [[kept[0].id, PHONE]], "kept through the restart");
+    const dr = await again.run(pairs.dismissPending(again.core.inner, kept[0].id));
+    assert.ok("ok" in dr, JSON.stringify(dr));
+    await again.core.close().catch(() => {});
+    disk.close();
+    // (3) and again: the one dismissed never comes back; a record the Pion core wrote (`pair_pending_record`, the same
+    // document in the same table) is read as this core writes them
+    const pion = readFileSync(new URL("../../../pion/client-core/test/fixtures/pair-pending-joins.json", import.meta.url), "utf8");
+    disk = onDisk(dir);
+    const third = await met(undefined, [], disk.hook);
+    assert.deepEqual((await third.prompts()).pendingApprovals, [], "the one dismissed stays gone");
+    const doc = JSON.parse(pion) as { v: number; items: Array<Record<string, unknown>> };
+    third.core.inner.data.put(PAIR_PENDING_TABLE, "s1", { ...doc, items: doc.items.map((x) => ({ ...x, expiresAt: third.host.nowMs() + 60_000 })) });
+    const read = (await third.prompts()).pendingApprovals;
+    assert.deepEqual(read.map((x: { id: string; deviceText: string }) => [x.id, x.deviceText]), [["pion-pend-1", "Pixel 9"]], JSON.stringify(read));
+    await third.core.close().catch(() => {});
+    disk.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a cancelled approval denied on the live prompt stays gone on disk, while hiding it leaves it resumable", async () => {
+  for (const action of ["deny", "hide"]) {
+    const dir = mkdtempSync(join(tmpdir(), "pair-live-"));
+    const disk = onDisk(dir);
+    try {
+      let refuse = true;
+      const o = await ownLockServed((read) => refuse ? Effect.fail(new HostError("user_cancelled")) : read(), false, disk.hook);
+      await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+      const p = (await o.m.prompts()).pendingApprovals[0];
+      assert.ok(p);
+      await o.m.ask(`lockPrompt.${action}`, { device: PHONE });
+      assert.deepEqual((await o.m.prompts()).pairing, []);
+      if (action === "hide") {
+        assert.equal((await o.m.prompts()).pendingApprovals[0].id, p.id);
+        refuse = false;
+        await o.m.ask("lockPrompt.approvePending", { id: p.id });
+        assert.ok(o.personal.chain("s1")!.devices.has(o.KEY));
+      }
+      assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+      assert.equal(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), undefined);
+      await o.m.core.close();
+      disk.close();
+      const again = await met(undefined, [], disk.hook);
+      assert.deepEqual((await again.prompts()).pendingApprovals, [], action);
+      await again.core.close();
+    } finally {
+      disk.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a stored approval waits for the first prompt and direct calls share its answer", async () => {
+  const release = Deferred.makeUnsafe<void>();
+  let asked = 0;
+  const o = await ownLockServed((read) => {
+    asked++;
+    return Effect.andThen(Deferred.await(release), read());
+  });
+  const online: unknown[] = [];
+  o.inner.runner.fork(Effect.map(tryOne(o.inner, o.met, PHONE, o.code), (r) => online.push(r)));
+  await o.m.host.time.passUntil(5_000, () => asked > 0);
+  assert.equal(asked, 1);
+  const doc = o.inner.data.record(PAIR_PENDING_TABLE, "s1") as { items: { id: string }[] };
+  assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+  const joined: unknown[] = [];
+  o.inner.runner.fork(Effect.map(Effect.result(pairs.approvePending(o.inner, doc.items[0]!.id)), (r) => joined.push(r)));
+  await o.m.host.time.pass(100);
+  assert.deepEqual(joined, []);
+  assert.equal(asked, 1);
+  Deferred.doneUnsafe(release, Effect.void);
+  await o.m.host.time.passUntil(5_000, () => joined.length === 1 && online.length === 1);
+  assert.ok((online[0] as { approved: unknown })?.approved);
+  assert.deepEqual((joined[0] as { success: unknown })?.success, { workspaces: ["person:s1"], failed: [] });
+  assert.equal(asked, 1);
+  assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+});
+
+test("a partial approval survives a real SQLite rollback of settlement with only the failed workspace offered", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pair-rollback-"));
+  const disk = onDisk(dir);
+  try {
+    const m = await met(undefined, [], disk.hook);
+    const inner = m.core.inner;
+    const places = ["ws", "w2"].map((ws) => ({ ws, sub: "s2", account: "s1" }));
+    const item = { id: "partial", account: "s1", device: PHONE, name: "", email: "b@x.com", kind: "app", label: "Pixel 8", build: "", signKey: HELLO.sign_key, places, created_at: 1, expiresAt: m.host.nowMs() + PENDING_MS };
+    inner.data.put(PAIR_PENDING_TABLE, "s1", { v: 1, items: [item] });
+    await m.run(inner.data.writtenDurableForAccount("s1"));
+    const sql = inner.data.db("s1")!.sql;
+    sql.exec("CREATE TEMP TRIGGER fail_settle BEFORE INSERT ON account_doc WHEN NEW.name = 'pair-pending-joins' BEGIN SELECT RAISE(ABORT, 'settle failed'); END");
+    const result = await m.ask("lockPrompt.approvePending", { id: item.id });
+    assert.deepEqual(result.workspaces, ["ws"]);
+    assert.deepEqual(result.failed.map((x: { ws: string }) => x.ws), ["w2"]);
+    assert.match(result.notKept, /settle failed/);
+    assert.deepEqual(m.cloud.posted.map((x) => x.ws), ["ws"]);
+    const stored = sql.all("SELECT json FROM account_doc WHERE name = 'pair-pending-joins'")[0]![0];
+    assert.deepEqual(JSON.parse(String(stored)).items[0].places, places, "the write rolled back");
+    const offered = (rows: { workspaces: { id: string }[] }[]) => rows.map((p) => p.workspaces.map((w) => w.id));
+    assert.deepEqual(offered((await m.prompts()).pendingApprovals), [["w2"]]);
+    await m.core.close();
+    disk.close();
+    const again = await met(undefined, [], disk.hook);
+    assert.deepEqual(offered((await again.prompts()).pendingApprovals), [["w2"]]);
+    await again.core.close();
+  } finally {
+    disk.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("wire v2: a declared v2 try needs a nonce even with a valid share; malformed later certificates never replace the hello's", async () => {
+  const certs = { ws: { v: 1 } };
+  for (const value of [null, [], 7, "x"]) assert.equal(joinFieldsOf(PHONE, { boxCerts: certs }, { boxCerts: value }).boxCerts, certs);
+  for (const fields of [{}, { nonce: "invalid" }]) {
+    const m = await met();
+    await m.hello();
+    const p = pakeStart((await m.prompts()).pairing[0].code, pairSession(PHONE, ME, ["ws"]), random);
+    const msg = { t: "pake", v: 2, y: hex(p.share), ...fields };
+    assert.deepEqual(await m.run(Effect.andThen(m.phone.send(msg), m.phone.next())), { ok: { t: "no", error: "bad_share" } });
+    assert.deepEqual((await m.prompts()).pairing, []);
+    assert.deepEqual(m.cloud.posted, []);
+  }
+});
+
+test("an interrupted signing upgrade can resume and a different member's identical device does not settle it", async () => {
+  const m = await met({});
+  await m.hello();
+  const get = m.host.secureGet;
+  m.host.secureGet = () => Effect.fail(new HostError("user_cancelled"));
+  await m.prove((await m.prompts()).pairing[0].code);
+  const [row] = (await m.prompts()).pendingApprovals;
+  assert.equal(row.device, PHONE);
+  m.host.secureGet = get;
+  const inner = m.core.inner;
+  const doc = inner.data.record(PAIR_PENDING_TABLE, "s1") as { items: Record<string, unknown>[] };
+  const answer = await m.run(pairs.approvePending(inner, row.id));
+  assert.ok("ok" in answer, JSON.stringify(answer));
+  assert.equal((m.cloud.chains.get("ws")!.at(-1)!.body as { sign_key: string }).sign_key, HELLO.sign_key);
+  const other = { ...doc.items[0], id: "other", places: [{ ws: "ws", account: "s1", sub: "s1" }] };
+  const old = { ...doc.items[0], id: "old", signKey: "ed25519:" + "22".repeat(32) };
+  inner.data.put(PAIR_PENDING_TABLE, "s1", { v: 1, items: [...doc.items, other, old] });
+  assert.deepEqual(pairs.pending(inner).map((x) => x.id), ["other", "old"]);
+});
+
+test("a malformed sibling invalidates the entire pending document, including on dismissal and a newly proved request", async () => {
+  const o = await ownLockServed((read) => read());
+  const good = { id: "keep", account: "s1", device: ME, name: "", email: "", kind: "app", label: "", build: "", signKey: null, places: [{ ws: "ws", sub: "s2", account: "s1" }], created_at: 1, expiresAt: o.m.host.nowMs() + PENDING_MS };
+  for (const broken of [{ device: 7 }, { signKey: false }, { account: "s2" }, { boxCerts: [] }, { places: [null] }, { personal: { key: "", subs: [null] } }, { places: [{ ...good.places[0], moved: true, admit: {} }] }]) {
+    const doc = { v: 1, items: [good, { ...good, id: "bad", ...broken }] };
+    o.inner.data.put(PAIR_PENDING_TABLE, "s1", doc);
+    assert.deepEqual(pairs.pending(o.inner), []);
+    const r = await o.m.run(pairs.dismissPending(o.inner, "keep"));
+    assert.ok("err" in r && r.err.code === "storage", JSON.stringify(r));
+    assert.deepEqual(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), doc);
+  }
+  const before = o.inner.data.record(PAIR_PENDING_TABLE, "s1");
+  await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+  assert.deepEqual(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), before);
+  assert.equal(o.personal.chain("s1")!.devices.has(o.KEY), false);
+  assert.deepEqual((await o.m.prompts()).pendingApprovals, []);
+});
+
+test("a rolled-back dismissal only notifies prompts with the restored record", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pair-dismiss-"));
+  const disk = onDisk(dir);
+  try {
+    const o = await ownLockServed(() => Effect.fail(new HostError("user_cancelled")), false, disk.hook);
+    await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+    const [row] = (await o.m.prompts()).pendingApprovals;
+    const sql = o.inner.data.db("s1")!.sql;
+    sql.exec("CREATE TEMP TRIGGER fail_dismiss BEFORE DELETE ON account_doc WHEN OLD.name = 'pair-pending-joins' BEGIN SELECT RAISE(ABORT, 'dismiss failed'); END");
+    const seen = lockSeen(o.inner);
+    const touch = seen.touch.bind(seen);
+    const snapshots: unknown[] = [];
+    seen.touch = (...keys) => {
+      if (keys.includes("prompts")) snapshots.push(pairs.pending(o.inner).map((p) => p.id));
+      touch(...keys);
+    };
+    const r = await o.m.run(pairs.dismissPending(o.inner, row.id));
+    assert.ok("err" in r && r.err.code === "storage", JSON.stringify(r));
+    assert.deepEqual(snapshots, [[row.id]]);
+    assert.equal((await o.m.prompts()).pendingApprovals[0].id, row.id);
+    const raw = sql.all("SELECT json FROM account_doc WHERE name = 'pair-pending-joins'")[0]![0];
+    assert.equal(JSON.parse(String(raw)).items[0].id, row.id);
+    await o.m.core.close();
+  } finally {
+    disk.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("signing out during a resumed approval returns signed_out and sends no approval on the old line", async () => {
+  let resume = false;
+  let leave = () => {};
+  const o = await ownLockServed((read) => {
+    if (!resume) return Effect.fail(new HostError("user_cancelled"));
+    leave();
+    return read();
+  });
+  await o.m.run(tryOne(o.inner, o.met, PHONE, o.code));
+  const [row] = (await o.m.prompts()).pendingApprovals;
+  const sent: unknown[] = [];
+  const send = o.trusted.send.bind(o.trusted);
+  o.trusted.send = (m) => { sent.push(m); return send(m); };
+  leave = () => { o.inner.accounts.list = () => []; };
+  resume = true;
+  const r = await o.m.run(pairs.approvePending(o.inner, row.id));
+  assert.ok("err" in r && r.err.code === "signed_out", JSON.stringify(r));
+  assert.deepEqual(sent, []);
+  assert.ok(o.inner.data.record(PAIR_PENDING_TABLE, "s1"), "no settlement under a signed-out account");
 });

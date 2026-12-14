@@ -28,20 +28,28 @@ fn StationObservation::discard(self : StationObservation, allow_disk : Bool) -> 
   self.pending = false
 }
 
-fn StationObservation::write(self : StationObservation, db : sql::Sql, now : Int64) -> Unit {
+fn StationObservation::write(self : StationObservation, db : sql::Sql, now : Int64, rt : effect::Runtime) -> Unit {
   self.turn += 1L
   self.pending = false
-  match store::upsert_station_doc(db, self.station, "memory\n" + self.name, base_codec::json_stringify(self.value), confirmed=Some(now)) {
-    sql::SqlResult::Ok(_) => {
-      // (the kinds that grow without end kept to their most, `link.ts` `bound`)
-      for kind in [("linkPreview", LINK_PREVIEWS_KEPT), ("filePeek", FILE_PEEKS_KEPT), ("messagePeek", MESSAGE_PEEKS_KEPT)] {
-        if self.name.starts_with(kind.0 + "\n") {
-          let _ = store::prune_station_memory_kind(db, self.station, kind.0, kind.1)
+  let deadline = Some(rt.now() + HISTORY_FLUSH_MS.to_int64())
+  let mut ok = false
+  let _ = db.in_soon_tx(history_commit_timer(rt), fn(_b : sql::Burst) -> sql::SqlResult[Unit] {
+    match store::upsert_station_doc(db, self.station, "memory\n" + self.name, base_codec::json_stringify(self.value), confirmed=Some(now)) {
+      sql::SqlResult::Ok(_) => {
+        // (the kinds that grow without end kept to their most, `link.ts` `bound`)
+        for kind in [("linkPreview", LINK_PREVIEWS_KEPT), ("filePeek", FILE_PEEKS_KEPT), ("messagePeek", MESSAGE_PEEKS_KEPT)] {
+          if self.name.starts_with(kind.0 + "\n") {
+            let _ = store::prune_station_memory_kind(db, self.station, kind.0, kind.1)
+          }
         }
+        ok = true
       }
-      self.written = Some(now)
+      sql::SqlResult::Err(_) => ()
     }
-    sql::SqlResult::Err(_) => ()
+    sql::SqlResult::Ok(())
+  }, deadline_ms=deadline)
+  if ok {
+    self.written = Some(now)
   }
 }
 
@@ -62,7 +70,7 @@ fn StationObservation::keep(self : StationObservation, value : base_codec::Json,
         }
       })
     }
-    _ => self.write(db, now)
+    _ => self.write(db, now, rt)
   }
 }
 
@@ -98,7 +106,9 @@ fn ClientCore::forget_observation(self : ClientCore, st : String, name : String)
     None => ()
   }
   if self.station_read_open(st) {
-    let _ = store::delete_station_doc(self.db, st, "memory\n" + name)
+    let _ = self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Unit] {
+      store::delete_station_doc(self.db, st, "memory\n" + name)
+    })
   }
 }
 
@@ -149,7 +159,17 @@ fn ClientCore::fence_station_observations(self : ClientCore, ws : Option[String]
 
 /// Takes due writes on the core turn. Timers own neither the database nor a reference to the core.
 pub fn ClientCore::drain_station_observations(self : ClientCore) -> Unit {
-  let _ = self.db.flush_due_soon()
+  if self.db.flush_due_soon() is sql::SqlResult::Err(_) {
+    self.events.handle_deferred_commit_loss()
+    self.pc_sync_losses()
+    for st in self.extra_events.keys() {
+      match self.extra_events.get(st) {
+        Some(ev) => ev.handle_deferred_commit_loss()
+        None => ()
+      }
+    }
+  }
+  self.drain_profile_pace_writes()
   if self.station_observation_due.length() == 0 && self.station_contact_due.length() == 0 {
     return
   }
@@ -161,19 +181,34 @@ pub fn ClientCore::drain_station_observations(self : ClientCore) -> Unit {
     return
   }
   let now = self.choose_now()
+  let mut wrote = false
+  let remaining : Array[(StationObservation, Int64)] = []
   for item in observations {
     let (rec, turn) = item
-    if rec.pending && rec.turn == turn {
-      if self.station_read_open(rec.station) {
-        rec.write(self.db, now)
-        match card_of_disk_name(rec.name) {
-          Some(kept) => self.trim_cards(rec.station, kept)
-          None => ()
-        }
-      } else {
-        rec.discard(false)
-      }
+    if !rec.pending || rec.turn != turn {
+      continue
     }
+    if wrote {
+      remaining.push(item)
+      continue
+    }
+    if self.station_read_open(rec.station) {
+      rec.write(self.db, now, self.rt)
+      match card_of_disk_name(rec.name) {
+        Some(kept) => self.trim_cards(rec.station, kept)
+        None => ()
+      }
+      wrote = true
+    } else {
+      rec.discard(false)
+    }
+  }
+  if remaining.length() > 0 {
+    for item in remaining {
+      self.station_observation_due.push(item)
+    }
+    // timer: yield between due station observation writes so app messages run between them.
+    self.rt.after(0, fn() { () })
   }
   for due in contacts {
     if due.active {

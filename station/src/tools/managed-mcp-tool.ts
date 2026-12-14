@@ -5,6 +5,7 @@ import { randomBytes } from "node:crypto";
 import { managesStation } from "../mesh/credential.ts";
 import { maskValue } from "../ops/agent-env.ts";
 import { stationLang, tr } from "../ops/i18n.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import type { ConfigFile } from "../ops/config.ts";
 import type { ManagedMcp } from "./managed-mcp.ts";
 import { managedMcpConfig, mergeManagedMcpPatch } from "./managed-mcp-config.ts";
@@ -212,10 +213,10 @@ export class ManagedMcpAsks {
     return a === undefined || a.thread !== at.thread || a.ts !== at.ts ? null : a;
   }
 
-  may(viewer: { role: string; workspace: string | null; email: string }, card: Json, at: CardAt): string | null {
+  may(viewer: { role: string; workspace: string | null; email: string }, card: Json, at: CardAt): CodedRefusal | null {
     const a = this.#askAt(card, at);
-    if (a === null || a.state !== "asked") return "This MCP confirmation card is no longer pending.";
-    if (!managesStation(viewer) || viewer.workspace !== a.ws) return "Only workspace owners or admins can approve MCP server changes.";
+    if (a === null || a.state !== "asked") return new CodedRefusal("This MCP confirmation card is no longer pending.", { errorCode: code("station.refused.mcp.askGone") });
+    if (!managesStation(viewer) || viewer.workspace !== a.ws) return new CodedRefusal("Only workspace owners or admins can approve MCP server changes.", { errorCode: code("station.refused.mcp.approveManagersOnly") });
     return null;
   }
 

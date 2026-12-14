@@ -1,3 +1,4 @@
+import "readops_core"
 import "readops_local"
 import "base_codec"
 import "builders_usage"
@@ -7,6 +8,7 @@ import "host_mesh"
 import "host_runtime"
 import "host_shim"
 import "host_upkeep"
+import "js_json"
 import "sql_db"
 import "station_common"
 import "station_drivers"
@@ -14,6 +16,10 @@ import "station_jobs"
 import "station_sys"
 
 let PROFILES_PACE_QUOTA_SQL : String = "SELECT hour, at, windows_json FROM profile_quota_hours WHERE profile=?1 AND hour>=?2 ORDER BY hour ASC"
+let PACE_SPEND_15M_FALLBACK_SQL : String = "SELECT (CASE WHEN quarter >= 0 THEN quarter / 4 ELSE (quarter - 3) / 4 END) AS hour, profile, COALESCE(runtime,'') AS runtime, COALESCE(model,'') AS model, fast, SUM(calls) AS calls, SUM(input) AS input, SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(cache_write_long) AS cache_write_long, SUM(output) AS output, SUM(gen_ms) AS gen_ms, SUM(gen_output) AS gen_output FROM usage_15m WHERE quarter >= ?1 AND profile <> '' AND calls > 0 GROUP BY 1, 2, 3, 4, 5 ORDER BY profile, hour"
+let PACE_SPEND_USAGE_FALLBACK_SQL : String = "SELECT CAST(at / 3600000 AS INTEGER) AS hour, COALESCE(profile,'') AS profile, COALESCE(runtime,'') AS runtime, COALESCE(model,'') AS model, fast, COUNT(*) AS calls, SUM(input) AS input, SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(cache_write_long) AS cache_write_long, SUM(output) AS output, SUM(gen_ms) AS gen_ms, SUM(gen_output) AS gen_output FROM usage WHERE at >= ?1 AND profile IS NOT NULL AND profile <> '' GROUP BY 1, 2, 3, 4, 5 ORDER BY profile, hour"
+let PACE_SPEED_QTR_15M_FALLBACK_SQL : String = "SELECT quarter, profile, COALESCE(model,'') AS model, SUM(gen_ms) AS gen_ms, SUM(gen_output) AS gen_output FROM usage_15m WHERE quarter >= ?1 AND profile <> '' AND model <> '' AND gen_ms > 0 GROUP BY 1, 2, 3 ORDER BY quarter, profile, model"
+let PACE_SPEED_QTR_USAGE_FALLBACK_SQL : String = "SELECT CAST(at / 900000 AS INTEGER) AS quarter, COALESCE(profile,'') AS profile, COALESCE(model,'') AS model, SUM(gen_ms) AS gen_ms, SUM(gen_output) AS gen_output FROM usage WHERE at >= ?1 AND profile IS NOT NULL AND profile <> '' AND model IS NOT NULL AND model <> '' AND gen_ms > 0 GROUP BY 1, 2, 3 ORDER BY quarter, profile, model"
 
 // Async WaitPool jobs for Slice 2 member routes:
 // - P1-5: GET /profiles/pace (v1 + v2/sinceRev, real hourly & 15-min speed buckets, withheld + share.workspaces filter)
@@ -31,6 +37,7 @@ let PACE_SPEED_QUARTER_HOURS : Int64 = 8L
 // Borrowed copies follow `share.workspaces`; owned profiles exclude `withheld` (and respect legacy `workspaces`).
 fn profile_allowed_in_pace(p : base_codec::Json, viewer : host_mesh::Viewer, home : String) -> Bool {
   let ws = if viewer.workspace != "" { viewer.workspace } else { home }
+  if field(p,"runtime") == "acp" && (!viewer.home || (ws != "" && ws != home)) { return false }
   if ws == "" { return true }
   let share = prop(p, "share")
   if prop(share, "borrowed") is Bool(true) {
@@ -81,37 +88,75 @@ fn pace_spend_weight(models : Option[base_codec::Json], model : String, fast : I
   pace_spend_weight_for(catalog_price4_in(models, model), fast, inp, out, cr, cw, cwl)
 }
 
+fn pace_find_byte(s : String, target : Int) -> Option[Int] {
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == target { return Some(i) }
+  }
+  None
+}
+
+fn pace_bare_model(model : String) -> String {
+  let raw = station_common::ascii_lower(model.trim())
+  let mut s = raw
+  match pace_find_byte(s, 91) { Some(i) => s = s.slice(0, i); None => () }
+  let slash_parts = s.split("/")
+  if slash_parts.length() > 0 { s = slash_parts[slash_parts.length() - 1] }
+  match pace_find_byte(s, 64) { Some(i) => s = s.slice(0, i); None => () }
+  while true {
+    match pace_find_byte(s, 46) {
+      Some(dot) if dot > 0 => {
+        let mut all_az = true
+        for i in 0..<dot {
+          let c = s.code_unit_at(i)
+          if c < 97 || c > 122 { all_az = false; break }
+        }
+        if all_az { s = s.slice(dot + 1, s.length()) } else { break }
+      }
+      _ => break
+    }
+  }
+  s
+}
+
 fn pace_spend_scopes(runtime : String, model : String) -> Array[String] {
-  let lo = station_common::ascii_lower(model.trim())
-  if runtime == "claude" && (lo.contains("fable") || lo.contains("mythos")) {
+  let bare = pace_bare_model(model)
+  if runtime == "claude" && (bare.contains("fable") || bare.contains("mythos")) {
     return ["Fable", ""]
   }
   if runtime == "agy" {
-    if lo == "" || lo.contains("gemini") || lo.contains("gemma") {
-      return if lo.contains("argon") { ["gemini", "Argon"] } else { ["gemini"] }
+    if bare == "" || bare.starts_with("gemini") || bare.starts_with("gemma") {
+      return if bare.contains("argon") { ["gemini", "Argon"] } else { ["gemini"] }
     }
     return ["3p"]
   }
   [""]
 }
 
-// The cache statistic (station/src/store/usage-cache.ts, store/profile-hours.ts `CACHE_HOURS_READ`) of one profile from the
-// quarter `?2` on, by hour or quarter, runtime, model and speed: what is kept of the sessions but those `?5` names
-// (builders_usage `usage_cache_dirty`, made in memory and put with it by `pace_cache_merged`, by name so a step making
-// one meanwhile never has it counted twice).
+// The cache statistic (station/src/store/usage-cache.ts, store/profile-hours.ts `CACHE_HOURS_READ`) across all profiles
+// from the quarter `?1` on, by hour or quarter, profile, runtime, model and speed: what is kept of the sessions but those
+// `?4` names (builders_usage `usage_cache_dirty`, made in memory and merged by `pace_cache_merged_batch`).
 let PACE_CACHE_SUMS : String = "SUM(total_in) AS ti, SUM(cache_read) AS cr, SUM(cont) AS ct, SUM(drop_count) AS dr, SUM(drop_hot) AS dh, SUM(drop_ttl) AS dt, SUM(drop_switch) AS ds, SUM(expected_tok) AS ex, SUM(lost_tok) AS lt, SUM(lost_1h) AS l1, SUM(lost_5m) AS l5, SUM(lost_in) AS li"
 let PACE_CACHE_HOURS_SQL : String = "SELECT (CASE WHEN quarter >= 0 THEN quarter / 4 ELSE (quarter - 3) / 4 END) AS at, runtime AS rt, model AS m, fast, " + PACE_CACHE_SUMS + " FROM usage_cache_15m WHERE (scope=?3 OR (?4=1 AND scope='')) AND quarter>=?2 AND profile=?1 AND model<>'' AND records>0 AND session NOT IN (SELECT value FROM json_each(?5)) GROUP BY 1, 2, 3, 4"
-let PACE_CACHE_QUARTERS_SQL : String = "SELECT quarter AS at, runtime AS rt, model AS m, fast, " + PACE_CACHE_SUMS + " FROM usage_cache_15m WHERE (scope=?3 OR (?4=1 AND scope='')) AND quarter>=?2 AND profile=?1 AND model<>'' AND records>0 AND session NOT IN (SELECT value FROM json_each(?5)) GROUP BY 1, 2, 3, 4"
+let PACE_CACHE_HOURS_BATCH_SQL : String = "SELECT (CASE WHEN quarter >= 0 THEN quarter / 4 ELSE (quarter - 3) / 4 END) AS at, profile, runtime AS rt, model AS m, fast, " + PACE_CACHE_SUMS + " FROM usage_cache_15m WHERE (scope=?2 OR (?3=1 AND scope='')) AND quarter>=?1 AND profile<>'' AND model<>'' AND records>0 AND session NOT IN (SELECT value FROM json_each(?4)) GROUP BY 1, 2, 3, 4, 5"
+let PACE_CACHE_QUARTERS_BATCH_SQL : String = "SELECT quarter AS at, profile, runtime AS rt, model AS m, fast, " + PACE_CACHE_SUMS + " FROM usage_cache_15m WHERE (scope=?2 OR (?3=1 AND scope='')) AND quarter>=?1 AND profile<>'' AND model<>'' AND records>0 AND session NOT IN (SELECT value FROM json_each(?4)) GROUP BY 1, 2, 3, 4, 5"
 let PACE_CACHE_COUNTS : Array[(String, String)] = [("totalIn", "ti"), ("cacheRead", "cr"), ("cont", "ct"), ("drop", "dr"), ("dropHot", "dh"), ("dropTtl", "dt"), ("dropSwitch", "ds"), ("expTok", "ex"), ("lostTok", "lt")]
 
 /// The columns a cache row says (`PACE_CACHE_SUMS`) of a noted session's row's metrics (builders_usage
 /// `UsageCacheRow.m`, in `CACHE_METRICS`' order).
 let PACE_CACHE_OF_METRICS : Array[(String, Int)] = [("ti", 2), ("cr", 3), ("ct", 4), ("dr", 5), ("dh", 6), ("dt", 7), ("ds", 8), ("ex", 9), ("lt", 10), ("l1", 11), ("l5", 12), ("li", 13)]
 
-/// One profile's cache rows as were every noted session made again (profile-hours.ts `readCacheBuckets`): those read
-/// of what is kept, and the noted sessions' rows of the profile the viewer sees (`ws`, the home one's '' where `home`)
+/// Batch cache rows across all allowed profiles as were every noted session made again (profile-hours.ts `readCacheBuckets`):
+/// those read of what is kept, and the noted sessions' rows of allowed profiles the viewer sees (`ws`, the home one's '' where `home`)
 /// from the quarter `from_q` on, added in by (`at`, runtime, model, speed) before any price is put on them.
-fn pace_cache_merged(rows : Array[Map[String, base_codec::Json]], noted : Array[builders_usage::UsageCacheRow], id : String, ws : String, home : Bool, from_q : Int64, hours : Bool) -> Array[Map[String, base_codec::Json]] {
+fn pace_cache_merged_batch(
+  rows : Array[Map[String, base_codec::Json]],
+  noted : Array[builders_usage::UsageCacheRow],
+  allowed : Map[String, String],
+  ws : String,
+  home : Bool,
+  from_q : Int64,
+  hours : Bool,
+) -> Array[Map[String, base_codec::Json]] {
   let keys : Array[String] = []
   let heads : Map[String, (Int64, String, String, Int64)] = Map::new()
   let sums : Map[String, Array[Int64]] = Map::new()
@@ -125,13 +170,15 @@ fn pace_cache_merged(rows : Array[Map[String, base_codec::Json]], noted : Array[
     sums[k]
   }
   for r in rows {
+    let pid = text_column(r, "profile")
+    if !allowed.contains(pid) { continue }
     let v = put(sql_int64_col(r, "at"), text_column(r, "rt"), text_column(r, "m"), sql_int64_col(r, "fast"))
     for i in 0..<PACE_CACHE_OF_METRICS.length() {
       v[i] = v[i] + sql_int64_col(r, PACE_CACHE_OF_METRICS[i].0)
     }
   }
   for r in noted {
-    if r.profile != id || r.model == "" || r.quarter < from_q || r.m[0] <= 0L || !(r.ws == ws || (home && r.ws == "")) {
+    if !allowed.contains(r.profile) || r.model == "" || r.quarter < from_q || r.m[0] <= 0L || !(r.ws == ws || (home && r.ws == "")) {
       continue
     }
     let at = if hours { if r.quarter >= 0L { r.quarter / 4L } else { (r.quarter - 3L) / 4L } } else { r.quarter }
@@ -155,6 +202,27 @@ fn pace_cache_merged(rows : Array[Map[String, base_codec::Json]], noted : Array[
     out.push(row)
   }
   out
+}
+
+fn pace_cache_merged(
+  rows : Array[Map[String, base_codec::Json]],
+  noted : Array[builders_usage::UsageCacheRow],
+  id : String,
+  ws : String,
+  home : Bool,
+  from_q : Int64,
+  hours : Bool,
+) -> Array[Map[String, base_codec::Json]] {
+  let allowed : Map[String, String] = Map::new()
+  allowed.set(id, "")
+  let tagged : Array[Map[String, base_codec::Json]] = []
+  for r in rows {
+    let copy : Map[String, base_codec::Json] = Map::new()
+    for k in r.keys() { copy.set(k, r[k]) }
+    if !copy.contains("profile") { copy.set("profile", base_codec::json_str(id)) }
+    tagged.push(copy)
+  }
+  pace_cache_merged_batch(tagged, noted, allowed, ws, home, from_q, hours)
 }
 
 /// pace.ts `cachePenalty`: what the prefixes sent again cost past reading them from the cache (dollars), at what the call
@@ -211,10 +279,21 @@ fn pace_cache_add(models : Option[base_codec::Json], sums : PaceCacheSums, rows 
   }
 }
 
-/// The buckets in pace.ts `cacheOf`'s order: by `at`, runtime, model (each key `pace_cache_key`, in that order as text).
+/// The buckets in pace.ts `cacheOf`'s order: by `at`, runtime, model (JS UTF-16 code-unit order).
 fn pace_cache_json(sums : PaceCacheSums) -> base_codec::Json {
   let keys = sums.keys.copy()
-  keys.sort()
+  pace_sort(keys, fn(a : String, b : String) -> Int {
+    let ma = sums.meta[a]
+    let mb = sums.meta[b]
+    if ma.0 < mb.0 {
+      -1
+    } else if ma.0 > mb.0 {
+      1
+    } else {
+      let c1 = js_json::js_compare(ma.1, mb.1)
+      if c1 != 0 { c1 } else { js_json::js_compare(ma.2, mb.2) }
+    }
+  })
   let out : Array[base_codec::Json] = []
   for k in keys {
     let (at, rt, m) = sums.meta[k]
@@ -224,33 +303,47 @@ fn pace_cache_json(sums : PaceCacheSums) -> base_codec::Json {
       fields.push((PACE_CACHE_COUNTS[i].0, sql_db::int64_to_json(c[i])))
     }
     if !sums.unpriced.contains(k) {
-      fields.push(("penaltyUsd", base_codec::json_num((sums.penalty[k] * 1000000.0).round() / 1000000.0)))
+      fields.push(("penaltyUsd", base_codec::json_num(pace_round6(sums.penalty[k]))))
     }
     out.push(base_codec::json_obj(fields))
   }
   base_codec::json_arr(out)
 }
 
-fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, now_override : Option[Int64] = None) -> base_codec::Json {
-  let now = match now_override { Some(t) => t; None => clock_now_ms(w) }
+fn pace_read_json_file(path : String) -> Option[base_codec::Json] {
+  match station_sys::read_file_strict(path) {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(j) => Some(j); Err(_) => None }
+    Err(_) => None
+  }
+}
+
+fn build_profile_pace_v1_in(db : sql_db::Db, data : String, viewer : host_mesh::Viewer, now : Int64) -> base_codec::Json {
   let now_hour = now / PACE_HOUR_MS
   let from_hour = now_hour - PACE_HOURS_WINDOW
   let since_ms = from_hour * PACE_HOUR_MS
-  let home = home_workspace(w, data).unwrap_or("")
-  let ps = match disk_json(w, data + "/config.json") {
-    Ok(cfg) => match prop(cfg, "profiles") { Arr(a) => a; _ => [] }
-    Err(_) => []
+  let from_qtr = from_hour * 4L
+  let speed_qtr_from = (now_hour - PACE_SPEED_QUARTER_HOURS) * 4L
+  let home = match pace_read_json_file(data + "/mesh/cloud.json") {
+    Some(j) => field(j, "workspace")
+    None => ""
+  }
+  let ps = match pace_read_json_file(data + "/config.json") {
+    Some(cfg) => match prop(cfg, "profiles") { Arr(a) => a; _ => [] }
+    None => []
   }
   let allowed : Map[String, String] = Map::new()
+  let allowed_ids : Array[String] = []
   for p in ps {
     let id = field(p, "id")
     if id != "" && profile_allowed_in_pace(p, viewer, home) {
+      if !allowed.contains(id) { allowed_ids.push(id) }
       allowed.set(id, field(p, "runtime"))
     }
   }
-  let profiles_fields : Array[(String, base_codec::Json)] = []
-  let speed_hours : Array[base_codec::Json] = []
-  let speed_quarters : Array[base_codec::Json] = []
+  pace_sort_strings_js(allowed_ids)
+
+  let quotas_by_profile : Map[String, Array[(Int64, Int64, base_codec::Json)]] = Map::new()
+  let spend_by_profile : Map[String, Map[String, (Int64, String, Double)]] = Map::new()
   let sh_out : Map[String, Int64] = Map::new()
   let sh_ms : Map[String, Int64] = Map::new()
   let sh_meta : Map[String, (Int64, String)] = Map::new()
@@ -259,150 +352,184 @@ fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : hos
   let sq_meta : Map[String, (Int64, String)] = Map::new()
   let cache_hours = pace_cache_sums()
   let cache_quarters = pace_cache_sums()
-  let has_cache = match builders_usage::has_usage_cache(db) { Ok(true) => true; _ => false }
-  // (the sessions noted and not made again yet made here once for the whole request, from the first hour's quarter on)
-  let (cache_noted, cache_made) = if has_cache {
-    match builders_usage::usage_cache_dirty(db, from_hour * 4L) { Ok(d) => d; Err(_) => ([], []) }
-  } else {
-    ([], [])
-  }
-  // (the prices read once for the whole request, never again a row)
-  let models = catalog_models_of(w, data)
-  // The workspaces whose calls the viewer's cache statistic takes (pace.ts `cacheSees`): theirs, and the home one's
-  // ('') where it is theirs; an account another workspace shares says to each only its own calls.
-  let cache_ws = base_codec::json_str(if viewer.workspace != "" { viewer.workspace } else { home })
-  let cache_ws_text = if viewer.workspace != "" { viewer.workspace } else { home }
-  let cache_home = sql_db::int64_to_json(if viewer.home { 1L } else { 0L })
-  let cache_noted_arg = builders_usage::usage_cache_noted_arg(cache_made)
+  let models = catalog_models_in(data)
 
-  for id in allowed.keys() {
-    let rt = allowed[id]
-    // 1. Hourly quota snapshots from profile_quota_hours.
-    let quotas : Array[base_codec::Json] = []
-    match db.all(
-      PROFILES_PACE_QUOTA_SQL,
-      [base_codec::json_str(id), sql_db::int64_to_json(from_hour)],
-    ) {
-      Ok(rows) => {
-        for r in rows {
-          let h = sql_int64_col(r, "hour")
-          let at = sql_int64_col(r, "at")
-          let wins = match base_codec::json_parse(text_column(r, "windows_json")) { Ok(Arr(a)) => base_codec::json_arr(a); _ => base_codec::json_arr([]) }
-          quotas.push(base_codec::json_obj([("hour", sql_db::int64_to_json(h)), ("at", sql_db::int64_to_json(at)), ("windows", wins)]))
-        }
+  if allowed_ids.length() > 0 {
+    // 1. Batch quota hours (1 SQL, PK range scan via recursive CTE).
+    let _ = db.each_row(readops_core::QUOTA_HOURS_READ_SQL, [sql_db::int64_to_json(from_hour)], fn(cur : sql_db::RowCursor) -> Unit {
+      let pid = cur.str(0)
+      if !allowed.contains(pid) { return }
+      let h = cur.i64(1, 0L)
+      let at = cur.i64(2, 0L)
+      let wins = match cur.opt_str(3) {
+        Some(s) => match base_codec::json_parse(s) { Ok(Arr(a)) => base_codec::json_arr(a); _ => base_codec::json_arr([]) }
+        None => base_codec::json_arr([])
       }
-      Err(_) => ()
-    }
-    // 2. Hourly spend buckets (P2-2: prefer `usage_15m` with actual `runtime` over 192h window, fallback to `usage`).
-    let spend_map : Map[String, Double] = Map::new()
-    let spend_meta : Map[String, (Int64, String)] = Map::new()
+      if !quotas_by_profile.contains(pid) { quotas_by_profile.set(pid, []) }
+      quotas_by_profile[pid].push((h, at, wins))
+    })
+
+    // 2. Batch spend hours + speed hours (1 SQL: prefer `usage_15m`, fallback to `usage`).
     let has_15m = match db.has_schema("table", "usage_15m") { Ok(true) => true; _ => false }
-    let from_qtr = from_hour * 4L
-    let spend_rows = if has_15m {
-      db.all(
-        "SELECT (CASE WHEN quarter >= 0 THEN quarter / 4 ELSE (quarter - 3) / 4 END) AS hr, COALESCE(runtime,'') AS rt, COALESCE(model,'') AS m, fast, SUM(input) AS inp, SUM(output) AS outp, SUM(cache_read) AS cr, SUM(cache_write) AS cw, SUM(cache_write_long) AS cwl, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage_15m WHERE profile=?1 AND quarter>=?2 AND calls>0 GROUP BY 1, 2, 3, 4 ORDER BY hr ASC, m ASC",
-        [base_codec::json_str(id), sql_db::int64_to_json(from_qtr)],
-      )
+    let has_scope_totals = if has_15m {
+      match db.has_schema("table", "usage_scope_totals") { Ok(true) => true; _ => false }
     } else {
-      db.all(
-        "SELECT CAST(at / 3600000 AS INTEGER) AS hr, COALESCE(runtime,'') AS rt, COALESCE(model,'') AS m, fast, SUM(input) AS inp, SUM(output) AS outp, SUM(cache_read) AS cr, SUM(cache_write) AS cw, SUM(cache_write_long) AS cwl, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage WHERE profile=?1 AND at>=?2 GROUP BY hr, rt, m, fast ORDER BY hr ASC, m ASC",
-        [base_codec::json_str(id), sql_db::int64_to_json(since_ms)],
-      )
+      false
     }
-    match spend_rows {
-      Ok(rows) => {
-        for r in rows {
-          let hr = sql_int64_col(r, "hr")
-          let row_rt = { let s = text_column(r, "rt"); if s != "" { s } else { rt } }
-          let m = text_column(r, "m")
-          let fast = sql_int64_col(r, "fast")
-          let weight = pace_spend_weight(models, m, fast, sql_int64_col(r, "inp"), sql_int64_col(r, "outp"), sql_int64_col(r, "cr"), sql_int64_col(r, "cw"), sql_int64_col(r, "cwl"))
-          if weight > 0.0 {
-            for sc in pace_spend_scopes(row_rt, m) {
-              let k = hr.to_string() + "\u{0}" + sc
-              spend_map.set(k, spend_map.get(k).unwrap_or(0.0) + weight)
-              spend_meta.set(k, (hr, sc))
-            }
-          }
-          let go = sql_int64_col(r, "go")
-          let gm = sql_int64_col(r, "gm")
-          if gm > 0L && go > 0L {
-            let sk = hr.to_string() + "\u{0}" + m
-            sh_out.set(sk, sh_out.get(sk).unwrap_or(0L) + go)
-            sh_ms.set(sk, sh_ms.get(sk).unwrap_or(0L) + gm)
-            sh_meta.set(sk, (hr, m))
-          }
+    let spend_sql = if has_15m && has_scope_totals {
+      readops_core::SPEND_HOURS_READ_SQL
+    } else if has_15m {
+      PACE_SPEND_15M_FALLBACK_SQL
+    } else {
+      PACE_SPEND_USAGE_FALLBACK_SQL
+    }
+    let spend_arg = if has_15m { from_qtr } else { since_ms }
+    let _ = db.each_row(spend_sql, [sql_db::int64_to_json(spend_arg)], fn(cur : sql_db::RowCursor) -> Unit {
+      let pid = cur.str(1)
+      if !allowed.contains(pid) { return }
+      let hr = cur.i64(0, 0L)
+      let raw_rt = cur.str(2)
+      let row_rt = if raw_rt != "" { raw_rt } else { allowed[pid] }
+      let m = cur.str(3)
+      let fast = cur.i64(4, 0L)
+      let inp = cur.i64(6, 0L)
+      let cr = cur.i64(7, 0L)
+      let cw = cur.i64(8, 0L)
+      let cwl = cur.i64(9, 0L)
+      let outp = cur.i64(10, 0L)
+      let gm = cur.i64(11, 0L)
+      let go = cur.i64(12, 0L)
+      let weight = pace_spend_weight(models, m, fast, inp, outp, cr, cw, cwl)
+      if weight > 0.0 {
+        if !spend_by_profile.contains(pid) { spend_by_profile.set(pid, Map::new()) }
+        let sp = spend_by_profile[pid]
+        for sc in pace_spend_scopes(row_rt, m) {
+          let k = hr.to_string() + "\u{0}" + sc
+          let prev = match sp.get(k) { Some((_, _, w0)) => w0; None => 0.0 }
+          sp.set(k, (hr, sc, prev + weight))
         }
       }
-      Err(_) => ()
-    }
-    // 3. Real 15-minute quarter speed buckets (last 8 hours from `usage_15m`, fallback to `usage`).
-    let speed_qtr_from = (now_hour - PACE_SPEED_QUARTER_HOURS) * 4L
-    let speed_qtr_rows = if has_15m {
-      db.all(
-        "SELECT quarter AS qtr, COALESCE(model,'') AS m, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage_15m WHERE profile=?1 AND quarter>=?2 AND model<>'' AND gen_ms>0 GROUP BY qtr, m ORDER BY qtr ASC, m ASC",
-        [base_codec::json_str(id), sql_db::int64_to_json(speed_qtr_from)],
-      )
-    } else {
-      db.all(
-        "SELECT CAST(at / 900000 AS INTEGER) AS qtr, COALESCE(model,'') AS m, SUM(gen_output) AS go, SUM(gen_ms) AS gm FROM usage WHERE profile=?1 AND at>=?2 AND gen_ms>0 GROUP BY qtr, m ORDER BY qtr ASC, m ASC",
-        [base_codec::json_str(id), sql_db::int64_to_json(speed_qtr_from * PACE_QUARTER_MS)],
-      )
-    }
-    match speed_qtr_rows {
-      Ok(rows) => {
-        for r in rows {
-          let qtr = sql_int64_col(r, "qtr")
-          let m = text_column(r, "m")
-          let go = sql_int64_col(r, "go")
-          let gm = sql_int64_col(r, "gm")
-          if gm > 0L && go > 0L {
-            let qk = qtr.to_string() + "\u{0}" + m
-            sq_out.set(qk, sq_out.get(qk).unwrap_or(0L) + go)
-            sq_ms.set(qk, sq_ms.get(qk).unwrap_or(0L) + gm)
-            sq_meta.set(qk, (qtr, m))
-          }
-        }
+      if m != "" && gm > 0L {
+        let sk = hr.to_string() + "\u{0}" + m
+        sh_out.set(sk, sh_out.get(sk).unwrap_or(0L) + go)
+        sh_ms.set(sk, sh_ms.get(sk).unwrap_or(0L) + gm)
+        sh_meta.set(sk, (hr, m))
       }
-      Err(_) => ()
+    })
+
+    // 3. Batch 15-minute quarter speed buckets (1 SQL: last 8 hours from `usage_15m`, fallback to `usage`).
+    let speed_qtr_sql = if has_15m && has_scope_totals {
+      readops_core::SPEED_QUARTERS_READ_SQL
+    } else if has_15m {
+      PACE_SPEED_QTR_15M_FALLBACK_SQL
+    } else {
+      PACE_SPEED_QTR_USAGE_FALLBACK_SQL
     }
-    // 4. The cache statistic, by hour over PACE_HOURS and by quarter over the last PACE_SPEED_QUARTER_HOURS.
+    let speed_qtr_arg = if has_15m { speed_qtr_from } else { speed_qtr_from * PACE_QUARTER_MS }
+    let _ = db.each_row(speed_qtr_sql, [sql_db::int64_to_json(speed_qtr_arg)], fn(cur : sql_db::RowCursor) -> Unit {
+      let pid = cur.str(1)
+      if !allowed.contains(pid) { return }
+      let qtr = cur.i64(0, 0L)
+      let m = cur.str(2)
+      let gm = cur.i64(3, 0L)
+      let go = cur.i64(4, 0L)
+      if m != "" && gm > 0L {
+        let qk = qtr.to_string() + "\u{0}" + m
+        sq_out.set(qk, sq_out.get(qk).unwrap_or(0L) + go)
+        sq_ms.set(qk, sq_ms.get(qk).unwrap_or(0L) + gm)
+        sq_meta.set(qk, (qtr, m))
+      }
+    })
+
+    // 4 & 5. Batch cache statistic (2 SQLs, only when `usage_cache_15m` exists).
+    let has_cache = match builders_usage::has_usage_cache(db) { Ok(true) => true; _ => false }
     if has_cache {
-      match db.all(PACE_CACHE_HOURS_SQL, [base_codec::json_str(id), sql_db::int64_to_json(from_hour * 4L), cache_ws, cache_home, cache_noted_arg]) {
-        Ok(rows) => pace_cache_add(models, cache_hours, pace_cache_merged(rows, cache_noted, id, cache_ws_text, viewer.home, from_hour * 4L, true))
+      let (cache_noted, cache_made) = match builders_usage::usage_cache_dirty(db, from_qtr) { Ok(d) => d; Err(_) => ([], []) }
+      let cache_ws_text = if viewer.workspace != "" { viewer.workspace } else { home }
+      let cache_ws = base_codec::json_str(cache_ws_text)
+      let cache_home = sql_db::int64_to_json(if viewer.home { 1L } else { 0L })
+      let cache_noted_arg = builders_usage::usage_cache_noted_arg(cache_made)
+      match db.all(PACE_CACHE_HOURS_BATCH_SQL, [sql_db::int64_to_json(from_qtr), cache_ws, cache_home, cache_noted_arg]) {
+        Ok(rows) => pace_cache_add(models, cache_hours, pace_cache_merged_batch(rows, cache_noted, allowed, cache_ws_text, viewer.home, from_qtr, true))
         Err(_) => ()
       }
-      match db.all(PACE_CACHE_QUARTERS_SQL, [base_codec::json_str(id), sql_db::int64_to_json(speed_qtr_from), cache_ws, cache_home, cache_noted_arg]) {
-        Ok(rows) => pace_cache_add(models, cache_quarters, pace_cache_merged(rows, cache_noted, id, cache_ws_text, viewer.home, speed_qtr_from, false))
+      match db.all(PACE_CACHE_QUARTERS_BATCH_SQL, [sql_db::int64_to_json(speed_qtr_from), cache_ws, cache_home, cache_noted_arg]) {
+        Ok(rows) => pace_cache_add(models, cache_quarters, pace_cache_merged_batch(rows, cache_noted, allowed, cache_ws_text, viewer.home, speed_qtr_from, false))
         Err(_) => ()
       }
+    }
+  }
+
+  let profiles_fields : Array[(String, base_codec::Json)] = []
+  for id in allowed_ids {
+    let quotas : Array[base_codec::Json] = []
+    match quotas_by_profile.get(id) {
+      Some(qlist) => {
+        pace_sort(qlist, fn(a : (Int64, Int64, base_codec::Json), b : (Int64, Int64, base_codec::Json)) -> Int {
+          if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { 0 }
+        })
+        for q in qlist {
+          quotas.push(base_codec::json_obj([("hour", sql_db::int64_to_json(q.0)), ("at", sql_db::int64_to_json(q.1)), ("windows", q.2)]))
+        }
+      }
+      None => ()
+    }
+    let spend_rows : Array[(Int64, String, Double)] = []
+    match spend_by_profile.get(id) {
+      Some(sp) => {
+        for k in sp.keys() {
+          let (hr, sc, wt) = sp[k]
+          spend_rows.push((hr, sc, pace_round6(wt)))
+        }
+        pace_sort(spend_rows, fn(a : (Int64, String, Double), b : (Int64, String, Double)) -> Int {
+          if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { js_json::js_compare(a.1, b.1) }
+        })
+      }
+      None => ()
     }
     let spend : Array[base_codec::Json] = []
-    for k in spend_meta.keys() {
-      let (hr, sc) = spend_meta[k]
-      let wt = spend_map.get(k).unwrap_or(0.0)
-      spend.push(base_codec::json_obj([("hour", sql_db::int64_to_json(hr)), ("scope", base_codec::json_str(sc)), ("weight", base_codec::json_num(wt))]))
+    for sr in spend_rows {
+      spend.push(base_codec::json_obj([("hour", sql_db::int64_to_json(sr.0)), ("scope", base_codec::json_str(sr.1)), ("weight", base_codec::json_num(sr.2))]))
     }
     profiles_fields.push((id, base_codec::json_obj([("quotas", base_codec::json_arr(quotas)), ("spend", base_codec::json_arr(spend))])))
   }
+
+  let sh_rows : Array[(Int64, String, Int64, Int64)] = []
   for k in sh_meta.keys() {
     let (at, m) = sh_meta[k]
+    sh_rows.push((at, m, sh_out.get(k).unwrap_or(0L), sh_ms.get(k).unwrap_or(0L)))
+  }
+  pace_sort(sh_rows, fn(a : (Int64, String, Int64, Int64), b : (Int64, String, Int64, Int64)) -> Int {
+    if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { js_json::js_compare(a.1, b.1) }
+  })
+  let speed_hours : Array[base_codec::Json] = []
+  for r in sh_rows {
     speed_hours.push(base_codec::json_obj([
-      ("at", sql_db::int64_to_json(at)),
-      ("model", base_codec::json_str(m)),
-      ("output", sql_db::int64_to_json(sh_out.get(k).unwrap_or(0L))),
-      ("ms", sql_db::int64_to_json(sh_ms.get(k).unwrap_or(0L))),
+      ("at", sql_db::int64_to_json(r.0)),
+      ("model", base_codec::json_str(r.1)),
+      ("output", sql_db::int64_to_json(r.2)),
+      ("ms", sql_db::int64_to_json(r.3)),
     ]))
   }
+
+  let sq_rows : Array[(Int64, String, Int64, Int64)] = []
   for k in sq_meta.keys() {
     let (at, m) = sq_meta[k]
+    sq_rows.push((at, m, sq_out.get(k).unwrap_or(0L), sq_ms.get(k).unwrap_or(0L)))
+  }
+  pace_sort(sq_rows, fn(a : (Int64, String, Int64, Int64), b : (Int64, String, Int64, Int64)) -> Int {
+    if a.0 < b.0 { -1 } else if a.0 > b.0 { 1 } else { js_json::js_compare(a.1, b.1) }
+  })
+  let speed_quarters : Array[base_codec::Json] = []
+  for r in sq_rows {
     speed_quarters.push(base_codec::json_obj([
-      ("at", sql_db::int64_to_json(at)),
-      ("model", base_codec::json_str(m)),
-      ("output", sql_db::int64_to_json(sq_out.get(k).unwrap_or(0L))),
-      ("ms", sql_db::int64_to_json(sq_ms.get(k).unwrap_or(0L))),
+      ("at", sql_db::int64_to_json(r.0)),
+      ("model", base_codec::json_str(r.1)),
+      ("output", sql_db::int64_to_json(r.2)),
+      ("ms", sql_db::int64_to_json(r.3)),
     ]))
   }
+
   base_codec::json_obj([
     ("nowAt", sql_db::int64_to_json(now)),
     ("fromHour", sql_db::int64_to_json(from_hour)),
@@ -412,6 +539,11 @@ fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : hos
     ("cacheHours", pace_cache_json(cache_hours)),
     ("cacheQuarters", pace_cache_json(cache_quarters)),
   ])
+}
+
+fn build_profile_pace_v1(w : World, db : sql_db::Db, data : String, viewer : host_mesh::Viewer, now_override : Option[Int64] = None) -> base_codec::Json {
+  let now = match now_override { Some(t) => t; None => clock_now_ms(w) }
+  build_profile_pace_v1_in(db, data, viewer, now)
 }
 
 fn pace_rev_of(v1 : base_codec::Json) -> String {
@@ -551,6 +683,11 @@ struct MemberPaceJob {
   data : String
   viewer : host_mesh::Viewer
   query : String
+  cache_key : String
+  cache_sig : String
+  from_hour : Int64
+  if_none_match : Option[String]
+  kept_logical : Option[(String, String)]
   ask : host_mesh::MemberAsk
 }
 
@@ -559,6 +696,22 @@ fn MemberPaceJob::run(self : MemberPaceJob, w : World) -> Unit {
     self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
     return
   }
+  let params = parse_query_map(self.query)
+  let now_ms = clock_now_ms(w)
+  // Fast zero-SQL path when the actor hit `PACE_KEPT` for a `compact=1` 200 request.
+  match self.kept_logical {
+    Some((etag, logical_json)) if params.get("compact").unwrap_or("") == "1" => {
+      match base_codec::json_parse(logical_json) {
+        Ok(compact) => {
+          let body = pace_compact_http_body(compact, etag, now_ms, params)
+          self.ask.answer_headers(200, [("content-type", "application/json"), ("etag", etag)], base_codec::json_stringify(body))
+          return
+        }
+        Err(_) => ()
+      }
+    }
+    _ => ()
+  }
   let db = match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=2000) {
     Ok(d) => d
     Err(e) => {
@@ -566,13 +719,35 @@ fn MemberPaceJob::run(self : MemberPaceJob, w : World) -> Unit {
       return
     }
   }
-  let out = build_profile_pace_response(w, db, self.data, self.viewer, self.query)
+  let v1_res = profile_pace_v1_snapshot(w, db, self.data, self.viewer, now_override=Some(now_ms))
   db.close()
-  match out {
-    Ok(v) => self.ask.answer(200, "application/json", base_codec::json_stringify(v))
+  let v1 = match v1_res {
+    Ok(v) => v
     // (as the store not opening: no answer, no rev, a read that could not be one snapshot)
-    Err(e) => self.ask.answer(503, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    Err(e) => {
+      self.ask.answer(503, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+      return
+    }
   }
+  let compact_logical = pace_compact_logical_of_v1(v1)
+  let logical_json = base_codec::json_stringify(compact_logical)
+  let etag = pace_etag_of(self.viewer, logical_json)
+  let actual_from_hour = pace_json_i64(prop(v1, "fromHour"))
+  if self.cache_sig != "" && actual_from_hour == self.from_hour {
+    pace_kept_put(self.cache_key, self.cache_sig, actual_from_hour, etag, logical_json)
+  }
+  if readops_core::if_none_match_hit(self.if_none_match, etag) {
+    self.ask.answer_headers(304, [("etag", etag), (PACE_NOW_AT_HEADER, now_ms.to_string())], "")
+    return
+  }
+  if params.get("compact").unwrap_or("") == "1" {
+    let body = pace_compact_http_body(compact_logical, etag, now_ms, params)
+    self.ask.answer_headers(200, [("content-type", "application/json"), ("etag", etag)], base_codec::json_stringify(body))
+    return
+  }
+  let is_v2 = params.get("v").unwrap_or("") == "2" || params.get("v2").unwrap_or("") == "1" || params.contains("sinceRev")
+  let body = if is_v2 { pace_v2_answer(v1, params.get("sinceRev").unwrap_or("").trim()) } else { v1 }
+  self.ask.answer_headers(200, [("content-type", "application/json"), ("etag", etag)], base_codec::json_stringify(body))
 }
 
 // P1-2 R5: Build canonical `station_drivers::Profile` from config.json object and delegate runtime derivation to `station_drivers::profile_runtimes`.
@@ -596,6 +771,10 @@ fn driver_profile_of_json(p : base_codec::Json) -> station_drivers::Profile {
   let svc = field(p, "service").trim()
   station_drivers::Profile::{
     ..base,
+    acp: station_drivers::acp_spec(prop(p,"acp")),
+    models: string_items(prop(p, "models")),
+    allowed_models: station_drivers::profile_allowed_models(p),
+    borrowed: is_borrowed(p),
     access_kind: station_drivers::access_kind_from_str(kind),
     access_key: field(access, "key"),
     access_provider: opt_field("provider"),
@@ -603,6 +782,7 @@ fn driver_profile_of_json(p : base_codec::Json) -> station_drivers::Profile {
     access_protocol: opt_field("protocol"),
     access_service: if svc == "" { opt_field("service") } else { Some(svc) },
     access_login: prop(access, "login") is Bool(true),
+    access_plan: opt_field("plan"),
   }
 }
 
@@ -715,7 +895,7 @@ struct ProfileCreateJob {
 }
 
 fn release_profile_slot(box : host_runtime::Mailbox[Request], ask : host_mesh::MemberAsk, reserved : Bool) -> Unit {
-  if reserved { if box.send(Request::ProfileCreated("", ask, true)) { wake() } }
+  if reserved { if box.send(Request::ProfileCreated("", ask, true, "")) { wake() } }
 }
 
 fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
@@ -733,13 +913,33 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
     self.ask.answer(500, "application/json", "{\"error\":\"cannot prepare profile home\"}")
     return
   }
-  let candidate = base_codec::json_obj([
+  let candidate_fields = [
     ("id", base_codec::json_str(trial_id)),
     ("name", base_codec::json_str(self.label)),
     ("runtime", base_codec::json_str(self.runtime)),
     ("home", base_codec::json_str("homes/" + trial_id)),
     ("access", access),
-  ])
+  ]
+  let mut label = self.label
+  let mut initial_check = ""
+  if self.runtime == "acp" {
+    candidate_fields.push(("acp",prop(body,"acp")))
+    match base_codec::json_get(body,"env") { Some(v) => candidate_fields.push(("env",v)); None => () }
+    match generic_probe(w,self.stop,self.data,base_codec::json_obj(candidate_fields)) {
+      Ok((agent,check)) => {
+        let asked = field(body,"name").trim()
+        label = if asked == "" { agent } else { asked }
+        initial_check = base_codec::json_stringify(check)
+      }
+      Err(detail) => {
+        let _ = (station_jobs::sys_fs().remove_dir_all)(trial_home)
+        release_profile_slot(self.box, self.ask, self.reserved)
+        self.ask.answer(400,"application/json",base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(detail))])))
+        return
+      }
+    }
+  }
+  let candidate = base_codec::json_obj(candidate_fields)
   let (stored_access, served_models) = match profile_create_preflight(w, self.stop, self.data, self.kind, candidate, access) {
     Ok(v) => v
     Err(detail) => {
@@ -751,7 +951,7 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
     }
   }
   let slug = slugify_profile_id(self.label, 40)
-  let base_id = if slug == "" { self.runtime } else { slug }
+  let base_id = if self.runtime == "acp" { "acp-env" } else if slug == "" { self.runtime } else { slug }
   let mut assigned_id = ""
   let mut moved_home = ""
   // P1-3 & P1-5: Reserve unique ID (avoiding config + disk homes/), rename trial -> final without swallowing errors, rollback on config failure.
@@ -768,10 +968,15 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
     moved_home = final_home
     let fields : Array[(String, base_codec::Json)] = [
       ("id", base_codec::json_str(id)),
-      ("name", base_codec::json_str(self.label)),
+      ("name", base_codec::json_str(label)),
       ("home", base_codec::json_str(home)),
-      ("access", stored_access),
+      ("access", if self.runtime == "acp" { base_codec::json_obj([("kind",base_codec::json_str("env"))]) } else { stored_access }),
     ]
+    if self.runtime == "acp" {
+      let spec = match station_drivers::acp_spec(prop(body,"acp")) { Some(s) => s; None => return Err("invalid ACP command") }
+      fields.push(("acp",station_drivers::acp_spec_json(spec)))
+      fields.push(("env",base_codec::json_get(body,"env").unwrap_or(base_codec::json_obj([]))))
+    }
     apply_served_create_fields(fields, served_models)
     if self.runtime != "" { fields.push(("runtime", base_codec::json_str(self.runtime))) }
     for k in ["models", "enabled", "priority", "workspaces", "withheld", "disabledModels", "maxConcurrentSessions"] {
@@ -784,7 +989,7 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
   }) {
     Ok(_) => {
       // P0: Answer via sessions actor with workspace-filtered, secret-scrubbed overview & publish!
-      if !self.box.send(Request::ProfileCreated(assigned_id, self.ask, self.reserved)) {
+      if !self.box.send(Request::ProfileCreated(assigned_id, self.ask, self.reserved, initial_check)) {
         self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
       } else {
         wake()
@@ -802,16 +1007,8 @@ fn ProfileCreateJob::run(self : ProfileCreateJob, w : World) -> Unit {
   }
 }
 
-// P1-1 R6: Existing `homes/machine-codex/auth.json` may only be reused if it is a live symlink resolving to the exact probed `codex_src`.
-fn codex_auth_matches_source(dst : String, codex_src : String) -> Bool {
-  if station_sys::readlink(dst).is_none() { return false }
-  match (station_sys::realpath_err(dst), station_sys::realpath_err(codex_src)) {
-    (Ok(rp_dst), Ok(rp_src)) => rp_dst != "" && rp_dst == rp_src
-    _ => false
-  }
-}
-
-// P1-3, P1-4, P1-5, P1-1/P2 R6: Verify machine login, atomically check duplicate + verify/link Codex auth.json + persist manager fields inside update_config lock.
+// A member's ask for a profile on the machine's login: the login checked as accounts/index.ts `newMachineProfile` does,
+// then made (`adopt_machine_profile`).
 fn finish_adopt_machine_profile_id(w : World, data : String, runtime : String, list_json : String, body_raw : String = "{}") -> Result[String, (Int, String)] {
   let id = "machine-" + runtime
   let list : Array[base_codec::Json] = match base_codec::json_parse(list_json) { Ok(Arr(items)) => items; _ => [] }
@@ -819,68 +1016,89 @@ fn finish_adopt_machine_profile_id(w : World, data : String, runtime : String, l
   for item in list {
     if field(item, "runtime") == runtime { found = Some(item); break }
   }
-  let login = match found { Some(l) => l; None => return Err((400, "not signed in")) }
-  if !(base_codec::json_get(login, "loggedIn") is Some(Bool(true))) { return Err((400, "not signed in")) }
-  if !(base_codec::json_get(login, "usable") is Some(Bool(true))) { return Err((400, "machine login is in keychain")) }
+  // (accounts/index.ts `machineProfile`: refused in the station's words)
+  let words = host_upkeep::config_lang(w, data)
+  let not_in = words.tr("station.machine.notSignedIn", [("runtime", machine_runtime_label(runtime))])
+  let login = match found { Some(l) => l; None => return Err((400, not_in)) }
+  if !(base_codec::json_get(login, "loggedIn") is Some(Bool(true))) { return Err((400, not_in)) }
+  if !(base_codec::json_get(login, "usable") is Some(Bool(true))) { return Err((400, words.tr("station.machine.keychain", []))) }
   let name = match base_codec::json_get(login, "email") {
     Some(Str(e)) if e != "" => e
     _ => if runtime == "claude" { "Claude Code" } else { "Codex" }
   }
   let body = match base_codec::json_parse(body_raw) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => base_codec::json_obj([]) }
-  let mut conflict = false
-  let mut placed_home = ""
-  let mut created_link = ""
-  // P1-1 & P2 R6: Exclusive staging via `mkdir_exclusive`, strict existing `auth.json` target check (409 on mismatch), in-lock rollback on write failure.
-  match host_upkeep::update_config(
-    w,
+  adopt_machine_profile(w, data, id, runtime, name, body)
+}
+
+// A profile on the machine's login (`id`, of `runtime`) made: its one way, for a member's ask and an admin's alike. Its
+// config.json entry written (`adopt_machine_profile_config`), and only then its home made, a Codex one's linked to the
+// machine's login where nothing is there (`codex_machine_login_kept`, as every start of its app-server does again:
+// launch.pion `codex_home_ready`); that failing is said in the log, the profile kept.
+fn adopt_machine_profile(w : World, data : String, id : String, runtime : String, name : String, body : base_codec::Json) -> Result[String, (Int, String)] {
+  let codex_src = if runtime == "codex" {
+    let user_home = env_get(w, "HOME").unwrap_or(".")
+    let codex_home = match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => user_home + "/.codex" }
+    codex_home + "/auth.json"
+  } else {
+    ""
+  }
+  let made = adopt_machine_profile_config(
     data,
+    id,
+    runtime,
+    name,
+    body,
+    codex_src,
+    host_upkeep::config_lang(w, data).tr("station.machine.alreadyUsed", []),
+    fn(change : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] { host_upkeep::update_config(w, data, change) },
+  )?
+  let home = data + "/homes/" + id
+  // (the profile is made whether or not its home is linked now: one not linked is said in the log here, and linked
+  // again, where nothing is there, at every start of its app-server)
+  if runtime == "codex" {
+    if !codex_machine_login_kept(w, home) { io_eprintln(w, "machine profile " + id + " made; its home is not linked to the machine's Codex login yet (linked again as its app-server starts)") }
+  } else {
+    let _ = station_sys::mkdir_p(home)
+  }
+  Ok(made)
+}
+
+// The machine profile `id` written into config.json through `update` (host_upkeep's `update_config`, one at a time),
+// nothing made on disk before it, so a write that fails leaves nothing behind: a duplicate refused; a Codex one's home
+// only looked at (its auth.json the machine's `codex_src`, a link to it, or nothing there), anything else refused as
+// it is (codex_refresh.pion `codex_home_login_refusal`), left as it is; its manager fields kept.
+fn adopt_machine_profile_config(
+  data : String,
+  id : String,
+  runtime : String,
+  name : String,
+  body : base_codec::Json,
+  codex_src : String,
+  already_used : String,
+  update : ((Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String],
+  look~ : (String) -> Result[String, Int] = station_sys::lstat_raw_err,
+) -> Result[String, (Int, String)] {
+  let mut conflict = false
+  match update(
     fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
       let existing_list : Array[base_codec::Json] = []
       match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
         Some(Arr(ps)) => {
           for p in ps {
-            if field(p, "id") == id { conflict = true; return Err("machine login already used") }
+            if field(p, "id") == id { conflict = true; return Err(already_used) }
             existing_list.push(p)
           }
         }
         _ => ()
       }
-      let homes_dir = data + "/homes"
-      let _ = station_sys::mkdir_p(homes_dir)
-      let home = homes_dir + "/" + id
-      let existed = station_sys::read_dir(home).is_some()
-      let codex_src = if runtime == "codex" {
-        let user_home = env_get(w, "HOME").unwrap_or(".")
-        let codex_home = match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => user_home + "/.codex" }
-        codex_home + "/auth.json"
-      } else {
-        ""
-      }
-      if !existed {
-        let stage = homes_dir + "/.stage-" + id + "-" + station_sys::random_hex(6).unwrap_or("s")
-        if !station_sys::mkdir_exclusive(stage) { return Err("cannot prepare machine profile home") }
-        if runtime == "codex" && !station_sys::symlink(codex_src, stage + "/auth.json") {
-          let _ = (station_jobs::sys_fs().remove_dir_all)(stage)
-          return Err("cannot link Codex auth.json")
-        }
-        if !station_sys::rename(stage, home) {
-          let _ = (station_jobs::sys_fs().remove_dir_all)(stage)
-          return Err("cannot place machine profile home")
-        }
-        placed_home = home
-      } else if runtime == "codex" {
-        let dst = home + "/auth.json"
-        let has_dst = station_sys::readlink(dst).is_some() || !(station_sys::read_file_strict(dst) is Err(station_sys::StrictReadErr::NotFound))
-        if has_dst {
-          if !codex_auth_matches_source(dst, codex_src) {
-            conflict = true
-            return Err("existing machine-codex auth.json points elsewhere")
-          }
-        } else {
-          if !station_sys::symlink(codex_src, dst) {
-            return Err("cannot link Codex auth.json")
-          }
-          created_link = dst
+      if runtime == "codex" {
+        let dst = data + "/homes/" + id + "/auth.json"
+        // (nothing there is only what lstat says is not there: one it cannot look at is refused, never taken for none)
+        let machines = dst == codex_src || station_sys::readlink(dst) == Some(codex_src) || look(dst) == Err(STS_NOT_FOUND)
+        if !machines {
+          let (status, why) = codex_home_login_refusal_with(dst, look)
+          conflict = status == 409
+          return Err(why)
         }
       }
       let made_fields : Array[(String, base_codec::Json)] = [
@@ -897,13 +1115,6 @@ fn finish_adopt_machine_profile_id(w : World, data : String, runtime : String, l
       base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(existing_list))
       Ok(true)
     },
-    on_fail=Some(fn() {
-      if placed_home != "" {
-        let _ = (station_jobs::sys_fs().remove_dir_all)(placed_home)
-      } else if created_link != "" {
-        let _ = station_sys::unlink(created_link)
-      }
-    }),
   ) {
     Ok(_) => Ok(id)
     Err(e) => Err((if conflict { 409 } else { 500 }, e))
@@ -938,7 +1149,7 @@ fn MemberMachineProfileJob::run(self : MemberMachineProfileJob, w : World) -> Un
   match finish_adopt_machine_profile_id(w, self.data, self.runtime, list_json, body_raw=self.body_raw) {
     Ok(id) => {
       // P0: Answer via sessions actor with workspace-filtered, secret-scrubbed overview & publish!
-      if !self.box.send(Request::ProfileCreated(id, self.ask, self.reserved)) {
+      if !self.box.send(Request::ProfileCreated(id, self.ask, self.reserved, "")) {
         self.ask.answer(503, "application/json", "{\"error\":\"station is stopping\"}")
       } else {
         wake()

@@ -18,6 +18,7 @@ mod diagnose;
 #[cfg(unix)]
 mod front;
 mod lifecycle;
+mod line_buffer;
 mod log;
 mod ports;
 /// The entrances Windows' launcher keeps for Node (built and tested everywhere; run where Node cannot be handed sockets).
@@ -63,7 +64,7 @@ const STATION_PION_VAR: &str = "STILLFAIL_STATION_PION";
 /// Strict engine mode (`1` | `true`): fail loudly instead of silently falling back to Node.
 const STATION_ENGINE_STRICT_VAR: &str = "STILLFAIL_STATION_ENGINE_STRICT";
 /// Bounded timeout for `stillfail-station-pion --version` capability probe.
-const PROBE_VERSION_WITHIN: Duration = Duration::from_secs(3);
+const PROBE_VERSION_WITHIN: Within = Within::Wall(Duration::from_secs(3));
 /// Cooldown after a `--version` probe timeout for the same binary stamp (mirrors `front.rs`).
 const PROBE_TIMEOUT_COOLDOWN: Duration = Duration::from_secs(30);
 /// Cap on bytes read from `stillfail-station-pion --version`.
@@ -73,6 +74,45 @@ const PROBE_STDOUT_LIMIT: usize = 64 * 1024;
 const HANDOFF_VERSION: u32 = 4;
 /// `run`'s exit when another station runs the data directory (the desktop app reads it: apps/desktop/src/station.ts).
 const HELD: i32 = 3;
+
+/// How long the launcher waits on another process (a `--version` probe, a front saying where it listens): on the wall
+/// clock, or in tests on a clock held still (`Held`, a test clock no one advances), so a stand-in that answers is never cut
+/// short by how busy the machine is, and a test of the timeout starts already past it (`Wall(Duration::ZERO)`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Within {
+    Wall(Duration),
+    #[cfg(test)]
+    Held,
+}
+
+impl Within {
+    /// When the wait begun now ends (none: held).
+    pub(crate) fn deadline(self) -> Option<Instant> {
+        match self {
+            Within::Wall(within) => Some(Instant::now() + within),
+            #[cfg(test)]
+            Within::Held => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Within {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Within::Wall(within) => write!(f, "{} ms", within.as_millis()),
+            #[cfg(test)]
+            Within::Held => f.write_str("a held clock"),
+        }
+    }
+}
+
+/// The `poll(2)` timeout left until `deadline` (-1: held), or none once it has passed.
+#[cfg(unix)]
+pub(crate) fn poll_timeout(deadline: Option<Instant>) -> Option<libc::c_int> {
+    let Some(deadline) = deadline else { return Some(-1) };
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then(|| left.as_millis().min(i32::MAX as u128) as libc::c_int)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invocation<'a> {
@@ -186,17 +226,16 @@ fn parse_station_pion_version(text: &str) -> Option<StationPionCaps> {
 }
 
 #[cfg(unix)]
-fn read_stdout_bounded(mut out: std::process::ChildStdout, deadline: Instant) -> Result<Vec<u8>, ProbeError> {
+fn read_stdout_bounded(mut out: std::process::ChildStdout, deadline: Option<Instant>) -> Result<Vec<u8>, ProbeError> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        let Some(timeout) = poll_timeout(deadline) else {
             return Err(ProbeError::TimedOut("--version timed out".to_string()));
-        }
+        };
         let mut pfd = libc::pollfd { fd: out.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: poll on one live pollfd.
-        let polled = unsafe { libc::poll(&mut pfd, 1, left.as_millis().min(i32::MAX as u128) as libc::c_int) };
+        let polled = unsafe { libc::poll(&mut pfd, 1, timeout) };
         if polled < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
@@ -218,7 +257,7 @@ fn read_stdout_bounded(mut out: std::process::ChildStdout, deadline: Instant) ->
 }
 
 #[cfg(not(unix))]
-fn read_stdout_bounded(mut out: std::process::ChildStdout, deadline: Instant) -> Result<Vec<u8>, ProbeError> {
+fn read_stdout_bounded(mut out: std::process::ChildStdout, deadline: Option<Instant>) -> Result<Vec<u8>, ProbeError> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
@@ -243,14 +282,16 @@ fn read_stdout_bounded(mut out: std::process::ChildStdout, deadline: Instant) ->
             }
         }
     });
-    let left = deadline.saturating_duration_since(Instant::now());
-    match rx.recv_timeout(left) {
+    let Some(deadline) = deadline else {
+        return rx.recv().unwrap_or_else(|_| Err(ProbeError::Transient("reader thread ended".to_string())));
+    };
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(res) => res,
         Err(_) => Err(ProbeError::TimedOut("--version timed out".to_string())),
     }
 }
 
-fn probe_station_pion_uncached(program: &Path, within: Duration) -> Result<StationPionCaps, ProbeError> {
+fn probe_station_pion_uncached(program: &Path, within: Within) -> Result<StationPionCaps, ProbeError> {
     let mut child = Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
@@ -263,7 +304,7 @@ fn probe_station_pion_uncached(program: &Path, within: Duration) -> Result<Stati
         let _ = child.wait();
         return Err(ProbeError::Transient("missing stdout pipe".to_string()));
     };
-    let deadline = Instant::now() + within;
+    let deadline = within.deadline();
     let buf = match read_stdout_bounded(out, deadline) {
         Ok(b) => b,
         Err(e) => {
@@ -276,10 +317,10 @@ fn probe_station_pion_uncached(program: &Path, within: Duration) -> Result<Stati
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Err(ProbeError::TimedOut(format!("--version did not exit within {} ms", within.as_millis())));
+                    return Err(ProbeError::TimedOut(format!("--version did not exit within {within}")));
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -298,7 +339,7 @@ fn probe_station_pion_uncached(program: &Path, within: Duration) -> Result<Stati
         .ok_or_else(|| ProbeError::Deterministic(format!("--version invalid handshake ({})", text.trim())))
 }
 
-fn probe_station_pion_caps_at(program: &Path, within: Duration, timeout_cooldown: Duration, now: Instant) -> Result<(StationPionCaps, String), String> {
+fn probe_station_pion_caps_at(program: &Path, within: Within, timeout_cooldown: Duration, now: Instant) -> Result<(StationPionCaps, String), String> {
     let Some(stamp) = ProbeStamp::of(program) else {
         return Err("binary does not exist or is not a regular file".to_string());
     };
@@ -433,7 +474,7 @@ fn pion_status_with_now(
     data: &Path,
     env_engine: Option<&OsStr>,
     env_pion: Option<&OsStr>,
-    probe_within: Duration,
+    probe_within: Within,
     timeout_cooldown: Duration,
     now: Instant,
 ) -> data::PionStatus {
@@ -474,7 +515,7 @@ fn station_of_with_now(
     env_engine: Option<&OsStr>,
     env_pion: Option<&OsStr>,
     strict: bool,
-    probe_within: Duration,
+    probe_within: Within,
     timeout_cooldown: Duration,
     now: Instant,
 ) -> Result<Station, String> {
@@ -700,6 +741,8 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+    /// Probes on a held clock: a stand-in that answers is waited for however busy the machine is.
+    const HELD: Within = Within::Held;
     #[cfg(unix)]
     const HEX32: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -750,7 +793,7 @@ pub(crate) mod tests {
         env_engine: Option<&OsStr>,
         env_pion: Option<&OsStr>,
         strict: bool,
-        probe_within: Duration,
+        probe_within: Within,
         timeout_cooldown: Duration,
     ) -> Result<Station, String> {
         station_of_with_now(app, data, invocation, env_engine, env_pion, strict, probe_within, timeout_cooldown, Instant::now())
@@ -783,17 +826,17 @@ pub(crate) mod tests {
         let retired = r#"{"engine":"moonbit"}"#;
         std::fs::write(data.join("config.json"), retired).unwrap();
         let node_station = Station { program: node(&dir), script: Some(dir.join("station/main.js")), engine: StationEngine::Node };
-        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
         // Strict too: it is said, not refused.
-        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
         // Its commands too, and the same named by the environment instead.
-        assert_eq!(station_of_with(&dir, &data, Invocation::Command("status"), None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        assert_eq!(station_of_with(&dir, &data, Invocation::Command("status"), None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
         std::fs::remove_file(data.join("config.json")).unwrap();
-        assert_eq!(station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("MoonBit")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("MoonBit")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
         // Without main.js it is still Node the launcher runs (nothing else of the station is in a release now).
         std::fs::remove_file(dir.join("station/main.js")).unwrap();
         std::fs::write(data.join("config.json"), retired).unwrap();
-        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
+        assert_eq!(station_of_with(&dir, &data, Invocation::Run, None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap(), node_station);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -825,16 +868,16 @@ pub(crate) mod tests {
         std::fs::write(data.join("config.json"), "{not valid json").unwrap();
 
         // Strict mode refuses to silently fall back to Node.
-        let err = station_of_with(&dir, &data, Invocation::Command("status"), None, None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
+        let err = station_of_with(&dir, &data, Invocation::Command("status"), None, None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
         assert!(err.contains("could not read engine from config.json"), "unexpected err: {err}");
 
         // Non-string engine also errors in strict mode.
         std::fs::write(data.join("config.json"), r#"{"engine":123}"#).unwrap();
-        let err = station_of_with(&dir, &data, Invocation::Command("status"), None, None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
+        let err = station_of_with(&dir, &data, Invocation::Command("status"), None, None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
         assert!(err.contains("engine must be a string"), "unexpected err: {err}");
 
         // Non-strict mode warns and falls back to Node.
-        let st = station_of_with(&dir, &data, Invocation::Command("status"), None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("status"), None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.script, Some(dir.join("station/main.js")));
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -850,23 +893,23 @@ pub(crate) mod tests {
         write_fake_pion(&pion, "stillfail-station-pion 0.1.0 roles:whole commands:channel");
 
         // Default is Node even when pion binary exists.
-        let st = station_of_with(&dir, &data, Invocation::Command("channel"), None, None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("channel"), None, None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.script, Some(dir.join("station/main.js")));
         assert_eq!(st.engine_label(), "Node");
 
         // config.json "engine": "pion" selects Pion when command is advertised.
         std::fs::write(data.join("config.json"), r#"{"engine":"pion"}"#).unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Command("channel"), None, None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("channel"), None, None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!((st.program.clone(), st.script.clone()), (pion.clone(), None));
         assert_eq!(st.engine_label(), "Pion");
 
         // Env "node" overrides config "pion".
-        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("node")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("node")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.script, Some(dir.join("station/main.js")));
 
         // Env "pion" overrides config "node".
         std::fs::write(data.join("config.json"), r#"{"engine":"node"}"#).unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!((st.program, st.script), (pion, None));
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -882,15 +925,15 @@ pub(crate) mod tests {
         write_fake_pion(&pion, "stillfail-station-pion 0.1.0 roles: commands:channel");
 
         // Advertised command runs Pion.
-        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!((st.program, st.script), (pion, None));
 
         // Unlisted command falls back to Node in prod mode.
-        let st = station_of_with(&dir, &data, Invocation::Command("status"), Some(OsStr::new("pion")), None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("status"), Some(OsStr::new("pion")), None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.script, Some(dir.join("station/main.js")));
 
         // Unlisted command errors loudly in strict mode.
-        let err = station_of_with(&dir, &data, Invocation::Command("status"), Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
+        let err = station_of_with(&dir, &data, Invocation::Command("status"), Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
         assert!(err.contains("does not advertise command 'status'"), "unexpected err: {err}");
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -912,14 +955,14 @@ pub(crate) mod tests {
             format!(r#"{{"workspace":"ws-1","rig":{{"owner":"u1","person":"{HEX32}"}}}}"#),
         )
         .unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!((st.program, st.script), (pion.clone(), None));
 
         // 2. Whole station -> fallback in prod, error in strict.
         std::fs::write(data.join("mesh/cloud.json"), r#"{"workspace":"ws-1"}"#).unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.script, Some(dir.join("station/main.js")));
-        let err = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
+        let err = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
         assert!(err.contains("required role 'whole'"), "unexpected err: {err}");
 
         // 3. Mixed (home rig + joined full workspace) -> treated as whole -> fallback in prod, error in strict.
@@ -928,9 +971,9 @@ pub(crate) mod tests {
             format!(r#"{{"workspace":"ws-1","rig":{{"owner":"u1","person":"{HEX32}"}},"joined":[{{"workspace":"ws-2"}}]}}"#),
         )
         .unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.script, Some(dir.join("station/main.js")));
-        let err = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
+        let err = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
         assert!(err.contains("required role 'whole'"), "unexpected err: {err}");
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -951,14 +994,14 @@ pub(crate) mod tests {
             false,
         );
         // Initially non-executable (0644) -> fails with EACCES (transient, not cached).
-        let err = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), Some(bin.as_os_str()), true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
+        let err = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), Some(bin.as_os_str()), true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap_err();
         assert!(err.contains("is not usable"), "unexpected err: {err}");
 
         // chmod +x without changing size or mtime -> immediately succeeds in same process!
         let mut perms = std::fs::metadata(&bin).unwrap().permissions();
         perms.set_mode(0o755);
         std::fs::set_permissions(&bin, perms).unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), Some(bin.as_os_str()), true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), Some(bin.as_os_str()), true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!((st.program, st.script), (bin, None));
 
         std::fs::remove_dir_all(&dir).unwrap();
@@ -972,9 +1015,8 @@ pub(crate) mod tests {
         std::fs::write(dir.join("station/main.js"), "").unwrap();
         let flag = dir.join("ready-to-pass");
         let bin = dir.join("candidate");
-        // Sleeps until the test creates `flag` (avoiding any race between `/bin/sh` creating a
-        // sentinel file and the short probe timeout killing it under load). `exec` ensures killing
-        // `/bin/sh` on timeout also terminates `sleep` without leaving an orphan process.
+        // Sleeps until the test creates `flag`, then answers. `exec` ensures killing `/bin/sh` on timeout also terminates
+        // `sleep` without leaving an orphan process.
         let script = format!(
             "#!/bin/sh\nif [ ! -f '{}' ]; then\n  exec sleep 10\nfi\necho 'stillfail-station-pion 0.1.0 roles:whole commands:channel'\n",
             flag.display()
@@ -989,7 +1031,8 @@ pub(crate) mod tests {
             Some(OsStr::new("pion")),
             Some(bin.as_os_str()),
             true,
-            Duration::from_millis(100),
+            // Already past its deadline: times out however fast or slow the stand-in starts.
+            Within::Wall(Duration::ZERO),
             PROBE_TIMEOUT_COOLDOWN,
             t0,
         )
@@ -1008,7 +1051,7 @@ pub(crate) mod tests {
             Some(OsStr::new("pion")),
             Some(bin.as_os_str()),
             true,
-            Duration::from_secs(2),
+            HELD,
             PROBE_TIMEOUT_COOLDOWN,
             t0 + Duration::from_secs(5),
         )
@@ -1025,7 +1068,7 @@ pub(crate) mod tests {
             Some(OsStr::new("pion")),
             Some(bin.as_os_str()),
             true,
-            Duration::from_secs(2),
+            HELD,
             PROBE_TIMEOUT_COOLDOWN,
             t0 + PROBE_TIMEOUT_COOLDOWN,
         )
@@ -1050,8 +1093,8 @@ pub(crate) mod tests {
         );
         write_test_executable(&pion, &script, true);
 
-        let _ = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
-        let _ = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let _ = station_of_with(&dir, &data, Invocation::Command("channel"), Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let _ = station_of_with(&dir, &data, Invocation::Run, Some(OsStr::new("pion")), None, true, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         let probes = std::fs::read_to_string(&count_file).unwrap().lines().count();
         assert_eq!(probes, 1, "unchanged binary stamp must only invoke --version once");
 
@@ -1070,7 +1113,7 @@ pub(crate) mod tests {
 
         let pion = dir.join(PION_STATION_IN_APP);
         write_fake_pion(&pion, "stillfail-station-pion 0.1.0 roles:whole commands:status");
-        let id = match pion_status_with_now(&dir, &data, None, None, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN, Instant::now()) {
+        let id = match pion_status_with_now(&dir, &data, None, None, HELD, PROBE_TIMEOUT_COOLDOWN, Instant::now()) {
             data::PionStatus::Pion(id) => id,
             other => panic!("expected PionStatus::Pion, got {other:?}"),
         };
@@ -1095,27 +1138,27 @@ pub(crate) mod tests {
         // Corrupt config.json returns Unavailable and MUST NOT clear the persisted breaker.
         std::fs::write(data.join("config.json"), "{broken json").unwrap();
         assert_eq!(
-            pion_status_with_now(&dir, &data, None, None, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN, Instant::now()),
+            pion_status_with_now(&dir, &data, None, None, HELD, PROBE_TIMEOUT_COOLDOWN, Instant::now()),
             data::PionStatus::Unavailable
         );
-        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.engine_label(), "Node");
         assert!(data::read_engine_circuit_breaker(&run).is_some(), "corrupt config.json must not clear persisted breaker");
         std::fs::write(data.join("config.json"), r#"{"engine":"pion"}"#).unwrap();
 
         // While tripped on same version+stamp, Invocation::Run stays on Node.
-        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.engine_label(), "Node");
         assert!(data::read_engine_circuit_breaker(&run).is_some(), "breaker file stays persisted during hysteresis");
 
         // Upgrading stillfail-station-pion (new version) auto-resets the breaker and selects Pion.
         write_fake_pion(&pion, "stillfail-station-pion 0.2.0 roles:whole commands:status");
-        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.engine_label(), "Pion");
         assert_eq!(data::read_engine_circuit_breaker(&run), None, "upgrade must clear persisted breaker");
 
         // Re-trip on 0.2.0, then reconfigure config.json back to "node" -> clears persisted breaker.
-        let id2 = match pion_status_with_now(&dir, &data, None, None, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN, Instant::now()) {
+        let id2 = match pion_status_with_now(&dir, &data, None, None, HELD, PROBE_TIMEOUT_COOLDOWN, Instant::now()) {
             data::PionStatus::Pion(id) => id,
             other => panic!("expected PionStatus::Pion, got {other:?}"),
         };
@@ -1124,7 +1167,7 @@ pub(crate) mod tests {
         record2.pion_stamp = id2.stamp;
         data::write_engine_circuit_breaker(&run, &record2).unwrap();
         std::fs::write(data.join("config.json"), r#"{"engine":"node"}"#).unwrap();
-        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, PROBE_VERSION_WITHIN, PROBE_TIMEOUT_COOLDOWN).unwrap();
+        let st = station_of_with(&dir, &data, Invocation::Run, None, None, false, HELD, PROBE_TIMEOUT_COOLDOWN).unwrap();
         assert_eq!(st.engine_label(), "Node");
         assert_eq!(data::read_engine_circuit_breaker(&run), None, "reconfiguring away from pion clears persisted breaker");
 

@@ -26,7 +26,7 @@ export function normalizeReferral(value: unknown): string | null {
 }
 
 /** Each side of a counted referral, one row each (what `referralSteps` and `allReferralSteps` count). */
-const COUNTED = `SELECT inviter_sub AS sub FROM referrals WHERE activated_at IS NOT NULL
+export const COUNTED = `SELECT inviter_sub AS sub FROM referrals WHERE activated_at IS NOT NULL
   UNION ALL SELECT invitee_sub FROM referrals WHERE activated_at IS NOT NULL`;
 
 /** How many steps of referral an account has: those it brought who counted, and its own claim once it counted; none
@@ -36,10 +36,11 @@ export function referralSteps(db: DirectoryDb, sub: string): number {
     ELSE (SELECT COUNT(*) FROM (${COUNTED}) WHERE sub = ?) END AS n`, sub, sub)!.n as number;
 }
 
-/** referralSteps of every account that has any, in one read (the console's lists). */
-export function allReferralSteps(db: DirectoryDb): Map<string, number> {
+/** referralSteps of every account that has any (of `subs` alone where given), in one read (the console's lists). */
+export function allReferralSteps(db: DirectoryDb, subs: readonly string[] | null = null): Map<string, number> {
+  const of = subs === null ? "" : " AND c.sub IN (SELECT value FROM json_each(?))";
   return new Map(db.rows(`SELECT c.sub, COUNT(*) AS n FROM (${COUNTED}) c JOIN users u ON u.sub = c.sub
-    WHERE u.referral_revoked IS NULL GROUP BY c.sub`).map((r) => [r.sub as string, r.n as number]));
+    WHERE u.referral_revoked IS NULL${of} GROUP BY c.sub`, ...(subs === null ? [] : [JSON.stringify(subs)])).map((r) => [r.sub as string, r.n as number]));
 }
 
 export type ReferralView = {

@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Core } from "../src/core.ts";
-import { ensureMdKept } from "../src/db/schema.ts";
+import { ensureMdKept, ensureMdKeptBytes } from "../src/db/schema.ts";
 import { MD_READING, mdKey, parse, readAfresh } from "../src/markdown.ts";
 import { AHEAD_AFTER_MS } from "../src/md-ahead.ts";
 import { HostWire } from "../src/station/wire.ts";
@@ -23,7 +23,12 @@ test("an_existing_chat_opens_without_reading_its_markdown_after_a_reader_update"
     if (sql.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry'").length === 0) continue;
     if (sql.all("SELECT 1 FROM entry WHERE station = ? AND thread = ? AND n = ?", ["ws/st", 7, 1]).length === 0) continue;
     sql.run("UPDATE entry SET json = ? WHERE station = ? AND thread = ? AND n = ?", [JSON.stringify({ ...entry(1, text), authorKind: "agent", author: "k1" }), "ws/st", 7, 1]);
-    ensureMdKept(sql);
+    // Open a real old layout. The first view must be able to use the old tree before maintenance begins.
+    sql.exec(`DROP TABLE IF EXISTS md_kept;
+      CREATE TABLE md_kept (station TEXT NOT NULL, key TEXT NOT NULL, of TEXT NOT NULL, size INTEGER NOT NULL, used INTEGER NOT NULL, json TEXT NOT NULL, PRIMARY KEY (station, key)) WITHOUT ROWID;
+      CREATE INDEX md_kept_used ON md_kept (used);
+      CREATE INDEX md_kept_of ON md_kept (station, of);`);
+    ensureMdKeptBytes(sql, new Map());
     sql.run("INSERT INTO md_kept (station, key, of, size, used, json) VALUES (?, ?, ?, ?, ?, ?)", ["ws/st", key, "t:7", old.length, 1, old]);
     written = true;
   }
@@ -83,6 +88,8 @@ test("older_cached_trees_are_read_ahead_even_for_old_entries_and_transcripts", a
   stationLater(host, () => new Promise(() => {}));
   const again = await Core.create(host, { clock: host.time.clock, sample: 0, wire: () => new HostWire(host) });
   try {
+    // (a page shown elsewhere: what a database keeps up waits for the first views, db/maintenance.ts `firstValues`)
+    subscribe(again, again.connect(), 1, { topic: "chats", scope: "ws", mine: false });
     await host.time.pass(AHEAD_AFTER_MS + 100, 10);
     for (const text of texts) {
       const rows = [...host.sqls.values()].flatMap((sql) => {

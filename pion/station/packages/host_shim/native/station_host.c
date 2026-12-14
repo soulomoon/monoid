@@ -1,8 +1,8 @@
 // Native C11 host shim for Pion station workers (POSIX + _WIN32).
 // Mirrors station/mb/src/host/host.c with generation-guarded shell lifecycle and
 // strict single-threaded Pion ownership: foreign threads (stdin reader, Rust shell
-// tokio workers, sys threads) NEVER call Pion callbacks; they only enqueue native
-// events into the mutex-protected queue and signal the event loop condvar.
+// tokio workers, sys threads) never call Pion. They signal native waiters
+// or enqueue events for the owning loop under the same lock.
 
 #if !defined(_WIN32) && !defined(__APPLE__)
 #define _POSIX_C_SOURCE 200809L
@@ -107,9 +107,16 @@ typedef struct sth_event {
     uint8_t kind;
     uint8_t bounded;
     uint64_t id;
+    /// When the host had it (`sth_now_ms`, `event_alloc`): what `sth_last_event_at_ms` says of it once taken.
+    int64_t at;
     size_t len;
     uint8_t data[];
 } sth_event_t;
+
+/// The clock events are stamped by (`sth_now_ms`; a test's own: `sth_set_event_clock_for_test`).
+static int64_t (*g_event_clock)(void) = NULL;
+/// When the host had the event this thread took last (`wait_lane`): each lane's taker reads its own.
+static _Thread_local int64_t g_last_event_at = -1;
 
 static sth_lock_t g_life = STH_LOCK_INIT;
 static sth_lock_t g_lock = STH_LOCK_INIT;
@@ -155,6 +162,20 @@ static size_t g_sys_queued = 0;
 static size_t g_sys_waiters = 0;
 static size_t g_queue_waiters = 0;
 
+// Only synchronous callers in the sessions host register here. The linked
+// nodes live on their callers' stacks, under g_lock until completion or stop.
+// This range is apart from the mux, held clients (1 << 62) and negative ids.
+#define STH_DIRECT_BASE UINT64_C(0x2000000000000000)
+typedef struct sth_direct {
+    struct sth_direct *next;
+    uint64_t id;
+    sth_event_t *event;
+    int done;
+} sth_direct_t;
+static sth_direct_t *g_direct = NULL;
+static uint64_t g_direct_next = STH_DIRECT_BASE;
+static sth_cond_t g_direct_cond = STH_COND_INIT;
+
 static void *g_shell = NULL;
 static int g_stopping = 0;
 static int g_in_flight = 0;
@@ -177,6 +198,7 @@ static sth_event_t *event_alloc(uint8_t kind, uint64_t id, size_t len) {
     e->kind = kind;
     e->bounded = 0;
     e->id = id;
+    e->at = g_event_clock != NULL ? g_event_clock() : sth_now_ms();
     e->len = len;
     return e;
 }
@@ -273,6 +295,22 @@ static void shell_completed(
     sth_lock(&g_lock);
     int live = (gen == 0) || (!g_stopping && g_shell != NULL && gen == g_gen);
     if (!live) {
+        sth_unlock(&g_lock);
+        free(e);
+        return;
+    }
+    if (id >= STH_DIRECT_BASE && id < STH_DIRECT_BASE * 2) {
+        for (sth_direct_t **p = &g_direct; *p; p = &(*p)->next) {
+            sth_direct_t *w = *p;
+            if (w->id != id) continue;
+            *p = w->next;
+            w->event = e;
+            w->done = 1;
+            sth_broadcast(&g_direct_cond);
+            sth_unlock(&g_lock);
+            return;
+        }
+        // Only a private waiter can own this id. Drop a duplicate completion.
         sth_unlock(&g_lock);
         free(e);
         return;
@@ -572,6 +610,11 @@ static void stop_shell_held(void) {
     ensure_queue_init();
     sth_lock(&g_lock);
     g_stopping = 1;
+    while (g_direct) {
+        g_direct->done = 1;
+        g_direct = g_direct->next;
+    }
+    sth_broadcast(&g_direct_cond);
     (void)next_gen_locked();
     g_stop_gen += 1;
     sth_event_t *dropped = drop_shell_events_locked();
@@ -679,6 +722,8 @@ int32_t sth_shell_active(void) {
     return active;
 }
 
+static void *take_event(sth_event_t *e, int64_t *out_len, int queued);
+
 static void *wait_lane(int side, int64_t ms, int64_t *out_len) {
     sth_event_t **head = side ? &g_side_head : &g_head;
     sth_event_t **tail = side ? &g_side_tail : &g_tail;
@@ -777,7 +822,10 @@ static void *wait_lane(int side, int64_t ms, int64_t *out_len) {
         }
     }
     sth_unlock(&g_lock);
+    return take_event(e, out_len, 1);
+}
 
+static void *take_event(sth_event_t *e, int64_t *out_len, int queued) {
     if (e == NULL) {
         if (out_len != NULL) {
             *out_len = 0;
@@ -792,6 +840,7 @@ static void *wait_lane(int side, int64_t ms, int64_t *out_len) {
     }
     out[0] = e->kind;
     put_u64_le(out + 1, e->id);
+    if (queued) g_last_event_at = e->at;
     if (e->len > 0) {
         memcpy(out + 9, e->data, e->len);
     }
@@ -879,6 +928,45 @@ void sth_shell_call(
     size_t blen = bytes_len > 0 ? (size_t)bytes_len : 0;
     sf_shell_call(sh, (uint64_t)id, cop, json, jlen, bytes, blen, has_bytes ? 1 : 0);
     shell_leave();
+}
+
+int32_t sth_shared_queue(void) {
+#ifdef STH_SHARED_QUEUE
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+void *sth_shell_call_wait(
+    const char *op,
+    const uint8_t *json,
+    int64_t json_len,
+    const uint8_t *bytes,
+    int64_t bytes_len,
+    int32_t has_bytes,
+    int64_t *out_len) {
+    sth_lock(&g_lock);
+    void *sh = g_shell;
+    if (sh == NULL || g_stopping) {
+        sth_unlock(&g_lock);
+        return take_event(NULL, out_len, 0);
+    }
+    if (g_direct_next == STH_DIRECT_BASE * 2) g_direct_next = STH_DIRECT_BASE;
+    sth_direct_t w = {g_direct, g_direct_next++, NULL, 0};
+    g_direct = &w;
+    ++g_in_flight;
+    sth_unlock(&g_lock);
+
+    sf_shell_call(sh, w.id, op ? op : "", json, json_len > 0 ? (size_t)json_len : 0,
+                  bytes, bytes_len > 0 ? (size_t)bytes_len : 0, has_bytes ? 1 : 0);
+    // Stop waits for the call into Rust, never for that call's completion.
+    // The callback can have run before sf_shell_call returned.
+    shell_leave();
+    sth_lock(&g_lock);
+    while (!w.done) sth_cond_wait(&g_direct_cond, &g_lock);
+    sth_unlock(&g_lock);
+    return take_event(w.event, out_len, 0);
 }
 
 void *sth_shell_sync(
@@ -1238,6 +1326,18 @@ int32_t sth_pid(void) {
 
 void sth_exit(int32_t code) {
     exit((int)code);
+}
+
+int64_t sth_last_event_at_ms(void) {
+    return g_last_event_at;
+}
+
+void sth_restore_event_at_ms(int64_t at) {
+    g_last_event_at = at;
+}
+
+void sth_set_event_clock_for_test(int64_t (*clock)(void)) {
+    g_event_clock = clock;
 }
 
 int64_t sth_now_ms(void) {

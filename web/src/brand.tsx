@@ -53,7 +53,8 @@ const ILLUS_SIZE: Record<Illus, [number, number]> = {
  * first frame, instead of an empty box that fills a moment later.
  */
 const illustrationUrl = (name: Illus) => `${BASE}illus-${name}.svg`;
-const decoded = (Object.keys(ILLUS_SIZE) as Illus[]).map((name) => {
+// (the operator's console shows two of them, on pages it rarely comes to: none fetched before one is)
+const decoded = import.meta.env.MODE === "cloud-admin" ? [] : (Object.keys(ILLUS_SIZE) as Illus[]).map((name) => {
   const img = new Image();
   img.src = illustrationUrl(name);
   void img.decode().catch(() => {});

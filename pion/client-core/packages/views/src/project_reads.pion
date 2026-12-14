@@ -1,0 +1,184 @@
+// The per-station summaries shared by projects, project and tags.
+// Metadata and cross-station totals belong to the caller, never to a cached row.
+import "base_codec"
+import "sql"
+
+struct SummaryRows[T] {
+  name : (T) -> String
+  rows : Map[String, Array[T]]
+  mut size : Int
+  mut bytes : Int
+}
+
+fn SummaryRows::new[T](name : (T) -> String) -> SummaryRows[T] {
+  SummaryRows::{ name, rows: Map::new(), size: 0, bytes: 0 }
+}
+
+fn SummaryRows::drop[T](self : SummaryRows[T], station : String) -> Unit {
+  match self.rows.get(station) {
+    Some(rows) => {
+      self.size -= rows.length()
+      self.bytes -= station.length()
+      let name = self.name
+      for row in rows { self.bytes -= name(row).length() }
+      self.rows.remove(station)
+    }
+    None => ()
+  }
+}
+
+fn SummaryRows::retain[T](self : SummaryRows[T], allowed : Map[String, Bool]) -> Unit {
+  let gone : Array[String] = []
+  for station in self.rows.keys() {
+    if !allowed.contains(station) { gone.push(station) }
+  }
+  for station in gone { self.drop(station) }
+}
+
+fn SummaryRows::save[T](self : SummaryRows[T], station : String, rows : Array[T]) -> Unit {
+  if self.rows.length() >= 256 || self.size + rows.length() > 4096 { return }
+  let mut bytes = station.length()
+  let name = self.name
+  for row in rows { bytes += name(row).length() }
+  if self.bytes + bytes > 1048576 { return }
+  self.rows.set(station, rows)
+  self.size += rows.length()
+  self.bytes += bytes
+}
+
+struct ProjectReads {
+  db_id : Int
+  auth : Int
+  mut gen : Int64
+  mut tag_gen : Int64
+  projects : SummaryRows[(String, ProjectCounts)]
+  mut tags : SummaryRows[Array[base_codec::Json]]
+}
+
+pub fn RowsMemo::forget_projects(self : RowsMemo) -> Unit {
+  self.projects = None
+}
+
+fn RowsMemo::commit_projects(self : RowsMemo, span : Option[(Int64, Int64)]) -> Unit {
+  match self.projects {
+    Some(cache) => match span {
+      Some((first, last)) if first == cache.gen && last >= first => cache.gen = last
+      _ => self.forget_projects()
+    }
+    None => ()
+  }
+}
+
+fn ProjectReads::drop(self : ProjectReads, station : String) -> Unit {
+  self.projects.drop(station)
+  self.tags.drop(station)
+}
+
+fn visible_summary(row : Option[ListCountRow]) -> Option[ListCountRow] {
+  match row { Some(r) if !r.hidden && !r.led => row; _ => None }
+}
+
+fn ProjectReads::told(self : ProjectReads, station : String, before : Option[base_codec::Json], after : Option[base_codec::Json], counts : Option[ListCountDelta]) -> Unit {
+  if !self.projects.rows.contains(station) && !self.tags.rows.contains(station) { return }
+  let delta = match counts {
+    Some(d) if (before.is_some() || after.is_some()) && d.old.is_some() == before.is_some() && d.next.is_some() == after.is_some() => d
+    _ => { self.drop(station); return }
+  }
+  let old = visible_summary(delta.old)
+  let next = visible_summary(delta.next)
+  if self.tags.rows.contains(station) && !same_visible_tags(delta.old, before, if next.is_some() { after } else { None }) {
+    self.tags.drop(station)
+  }
+  match (old, next) {
+    (None, None) => return
+    (Some(a), Some(b)) if a.project == b.project && a.group_run == b.group_run && a.waiting == b.waiting &&
+    a.alert == b.alert && a.ask == b.ask && a.done == b.done && a.latest == b.latest => ()
+    _ => self.projects.drop(station)
+  }
+}
+
+// The trigger may restore a missing tag or remove an orphan, even if the
+// tags in JSON are unchanged. Prove the old visible set against the table.
+fn same_visible_tags(old : Option[ListCountRow], before : Option[base_codec::Json], next : Option[base_codec::Json]) -> Bool {
+  let row = match old { Some(r) => r; None => return false }
+  let was = if row.hidden || row.led { [] } else { archive_doc_tags(before) }
+  stored_tags_match(row, was) && archive_tags_same(was, archive_doc_tags(next))
+}
+
+fn stored_tags_match(row : ListCountRow, was : Array[String]) -> Bool {
+  let raw = match row.old_tags { Some(v) => v; None => return false }
+  let actual = match parse_json_or_null(raw) { base_codec::Json::Arr(items) => items; _ => return false }
+  if actual.length() != was.length() { return false }
+  for item in actual {
+    match item { base_codec::Json::Str(t) if was.contains(t) => (); _ => return false }
+  }
+  true
+}
+
+fn tag_rows() -> SummaryRows[Array[base_codec::Json]] {
+  SummaryRows::new(fn(row : Array[base_codec::Json]) -> String { sql::col_text(row, 0) })
+}
+
+fn begin_summaries(db : sql::Sql, stations : Array[String], owner : Option[(RowsMemo, Int)], tags : Bool) -> Option[ProjectReads] {
+  let (memo, auth) = match owner { Some(pair) => pair; None => return None }
+  if db.is_read_only() || !db.verified_tables.contains("station_fit") || stations.length() == 0 {
+    memo.forget_projects()
+    return None
+  }
+  let gen = db.table_generation("chat")
+  let cache = match memo.projects {
+    Some(c) if c.db_id == db.id && c.auth == auth && c.gen == gen => c
+    _ => {
+      let c = ProjectReads::{ db_id: db.id, auth, gen, tag_gen: -1L, projects: SummaryRows::new(fn(row : (String, ProjectCounts)) -> String { let (name, _) = row; name }), tags: tag_rows() }
+      memo.projects = Some(c)
+      c
+    }
+  }
+  let allowed : Map[String, Bool] = Map::new()
+  for st in stations { allowed.set(st, true) }
+  cache.projects.retain(allowed)
+  cache.tags.retain(allowed)
+  if !tags { return Some(cache) }
+  // Trigger writes follow the chat commit. Explicit writes (including a
+  // rebuild page) change the table generation independently.
+  let tag_gen = db.table_generation("chat_tag")
+  if cache.tag_gen != tag_gen {
+    cache.tags = tag_rows()
+    cache.tag_gen = tag_gen
+  }
+  Some(cache)
+}
+
+fn summary_rows(db : sql::Sql, station : String, query : String, cache : Option[SummaryRows[Array[base_codec::Json]]]) -> sql::SqlResult[Array[Array[base_codec::Json]]] {
+  match cache {
+    Some(c) => match c.rows.get(station) { Some(rows) => return sql::SqlResult::Ok(rows); None => () }
+    None => ()
+  }
+  let result = db.all(query, params=[base_codec::json_str(station)])
+  match (result, cache) {
+    (sql::SqlResult::Ok(rows), Some(c)) => c.save(station, rows)
+    _ => ()
+  }
+  result
+}
+
+// One projection per transaction. No read can start between its first row
+// and the last notification, so only the existing readers need old columns.
+pub enum CountRead {
+  Skip
+  Flags(Bool)
+  Project(Bool)
+  Window(Bool)
+  TagWindow
+}
+
+pub fn RowsMemo::count_read(self : RowsMemo, station : String, tag_index : Bool) -> CountRead {
+  let tags = match self.projects { Some(c) => c.tags.rows.contains(station); None => false }
+  let check_tags = tags && tag_index
+  match self.list_count_read(station, tag_index, check_tags) { Some(read) => return read; None => () }
+  match self.projects {
+    Some(c) if c.projects.rows.contains(station) => return CountRead::Project(check_tags)
+    _ => ()
+  }
+  if tags || self.fleet.by_station.contains(station) { CountRead::Flags(check_tags) } else { CountRead::Skip }
+}

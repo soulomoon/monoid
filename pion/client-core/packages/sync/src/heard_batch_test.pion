@@ -1,0 +1,234 @@
+// Where each station is in its log (`heard:` positions), held for the account's deferred commit and written once, all
+// stations together, just before it commits (`store::heard_stage_in_soon`, `Sql::on_soon_before_commit`), on real
+// SQLite (`sqlite_shell`), every statement counted: thirty stations moving ten times each in one batch write their
+// positions in `(30 + HEARD_BATCH_ROWS - 1) / HEARD_BATCH_ROWS` statements, not three hundred; each read back from
+// memory meanwhile with no statement; a position deleted, a workspace dropped, a burst rolled back or a commit lost
+// leaves none of it behind.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "views"
+import "wire"
+
+let HB_STATIONS : Int = 30
+let HB_WAVES : Int = 10
+let HB_PREF_PUT : String = "INSERT OR REPLACE INTO workspace_pref (workspace, key, json) VALUES"
+
+fn hb_must(ok : Bool, why : String) -> Unit {
+  if !ok { panic("heard batch: " + why) }
+}
+
+fn hb_count(sh : sqlite_shell::SqliteShell, start : Int, head : String) -> Int {
+  let mut n = 0
+  for i in start..<sh.ran.length() {
+    if sh.ran[i].starts_with(head) { n += 1 }
+  }
+  n
+}
+
+fn hb_ok[T](r : sql::SqlResult[T], why : String) -> T {
+  match r {
+    sql::SqlResult::Ok(v) => v
+    sql::SqlResult::Err(e) => panic("heard batch: " + why + ": " + e.message)
+  }
+}
+
+/// The core's own station and `n - 1` more on its account's database, each its timers as the core sets them.
+fn hb_stations(core : ClientCore, rt : effect::Runtime, n : Int) -> Array[StationEvents] {
+  let events = [core.events]
+  for i in 1..<n {
+    let ev = StationEvents::new("ws", "ws/other" + i.to_string(), core.db, core.outbox, SimStation::new(rt).transport())
+    ev.set_heard_commit_timer(heard_commit_timer(rt))
+    ev.set_mirror_commit_timer(mirror_commit_timer(rt))
+    events.push(ev)
+  }
+  events
+}
+
+fn hb_id(wave : Int, station : Int) -> String {
+  "af." + (wave + 1 + station * 100).to_string()
+}
+
+fn hb_apply(ev : StationEvents, id : String, name : String, data : String) -> Unit {
+  match ev.apply_sse_batch([wire::Event::{ id: Some(id), name, data }]) {
+    sql::SqlResult::Err(e) => panic("heard batch " + name + ": " + e.message)
+    sql::SqlResult::Ok(_) => ()
+  }
+}
+
+/// A burst that writes (a thread's entry) or one held in memory alone (`workload`).
+fn hb_wave(events : Array[StationEvents], wave : Int, writes : Bool) -> Unit {
+  for j in 0..<events.length() {
+    if writes {
+      let th = (j + 1).to_string()
+      let n = (wave + 1).to_string()
+      hb_apply(events[j], hb_id(wave, j), "thread", "{\"id\":" + th + ",\"entries\":[{\"n\":" + n + ",\"kind\":\"msg\",\"text\":\"t" + n + "\"}]}")
+    } else {
+      hb_apply(events[j], hb_id(wave, j), "workload", "{}")
+    }
+  }
+}
+
+fn hb_reopen(sh : sqlite_shell::SqliteShell, name : String, address : String) -> Option[String] {
+  let other = hb_ok(sql::Sql::open(sh.sh, name), "reopen")
+  let id = store::heard_read(other, "ws", address)
+  other.close()
+  id
+}
+
+fn hb_group(writes : Bool) -> Unit {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let name = if writes { "heard-batch-writes" } else { "heard-batch-memory" }
+  let core = or_core(rt, sh, name)
+  let _ = core.db.flush_soon()
+  hb_must(store::row_cache_trusted(core.db), "a verified account handle")
+  let events = hb_stations(core, rt, HB_STATIONS)
+  let vault_gen = store::vault_pref_gen(core.db)
+  let usual_gen = store::choice_usual_pref_gen(core.db)
+  let start = sh.ran.length()
+  for wave in 0..<HB_WAVES {
+    hb_wave(events, wave, writes)
+    // (each station's position read back as it moved, from memory: no statement)
+    let reads = sh.ran.length()
+    for j in 0..<HB_STATIONS {
+      hb_must(store::heard_read(core.db, "ws", events[j].heard_address()) == Some(hb_id(wave, j)), "visible at once " + j.to_string())
+    }
+    hb_must(sh.ran.length() == reads, "positions read back with no statement")
+  }
+  hb_must(hb_count(sh, start, HB_PREF_PUT) == 0, "no position written before the commit")
+  hb_must(hb_count(sh, start, "COMMIT") == 0 && hb_count(sh, start, "BEGIN IMMEDIATE") == 1, "one open batch")
+  hb_must(store::heard_pending_count(core.db) == HB_STATIONS, "one held a station")
+  hb_must(store::vault_pref_gen(core.db) == vault_gen && store::choice_usual_pref_gen(core.db) == usual_gen, "held: vault and usual-choice generations stand")
+  let commit = sh.ran.length()
+  hb_ok(core.db.flush_soon(), "flush")
+  let batches = (HB_STATIONS + store::HEARD_BATCH_ROWS - 1) / store::HEARD_BATCH_ROWS
+  hb_must(hb_count(sh, commit, HB_PREF_PUT) == batches, "positions written in " + batches.to_string() + " statement(s), not " + (HB_STATIONS * HB_WAVES).to_string())
+  hb_must(hb_count(sh, start, HB_PREF_PUT) == batches, "and none else")
+  hb_must(hb_count(sh, commit, "COMMIT") == 1 && sh.ran[sh.ran.length() - 1] == "COMMIT", "written just before the one commit")
+  hb_must(store::heard_pending_count(core.db) == 0, "none held after it")
+  hb_must(store::vault_pref_gen(core.db) == vault_gen && store::choice_usual_pref_gen(core.db) == usual_gen, "written: vault and usual-choice generations stand")
+  core.db.invalidate_caches()
+  for j in 0..<HB_STATIONS {
+    hb_must(store::heard_read(core.db, "ws", events[j].heard_address()) == Some(hb_id(HB_WAVES - 1, j)), "latest kept " + j.to_string())
+    hb_must(hb_reopen(sh, name, events[j].heard_address()) == Some(hb_id(HB_WAVES - 1, j)), "latest durable " + j.to_string())
+  }
+  sh.dispose()
+}
+
+test "heard batch: 30 stations x 10 bursts held in memory write their positions once, at the commit" {
+  hb_group(false)
+}
+
+test "heard batch: 30 stations x 10 writing bursts write their positions once, at the commit" {
+  hb_group(true)
+}
+
+test "heard batch: a position deleted, or its workspace dropped, is never written back by the commit" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-batch-forget")
+  let _ = core.db.flush_soon()
+  let events = hb_stations(core, rt, 3)
+  hb_wave(events, 0, true)
+  hb_must(store::heard_pending_count(core.db) == 3, "three held")
+  // (a reading afresh lets go of station 1's: deleted, which settles the batch with the others written)
+  hb_ok(store::heard_forget(core.db, "ws", events[1].heard_address()), "forget")
+  hb_must(store::heard_read(core.db, "ws", events[1].heard_address()).is_none(), "forgotten at once")
+  hb_ok(core.db.flush_soon(), "flush")
+  hb_must(hb_reopen(sh, "heard-batch-forget", events[1].heard_address()).is_none(), "deleted, never written back")
+  hb_must(hb_reopen(sh, "heard-batch-forget", events[0].heard_address()) == Some(hb_id(0, 0)), "the others kept")
+  hb_must(hb_reopen(sh, "heard-batch-forget", events[2].heard_address()) == Some(hb_id(0, 2)), "the others kept (2)")
+  // (a workspace dropped deletes its preferences whole: what was held of it goes too)
+  hb_wave(events, 1, true)
+  hb_must(store::heard_pending_count(core.db) == 3, "three held again")
+  hb_ok(exec_drop_workspace_sql(core.db, "ws", []), "drop")
+  hb_ok(core.db.flush_soon(), "flush after drop")
+  for j in 0..<3 {
+    hb_must(hb_reopen(sh, "heard-batch-forget", events[j].heard_address()).is_none(), "dropped workspace kept no position " + j.to_string())
+  }
+  sh.dispose()
+}
+
+test "heard batch: a burst rolled back holds nothing, one committed at once writes its position in that commit" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-batch-burst")
+  let _ = core.db.flush_soon()
+  let events = hb_stations(core, rt, 2)
+  hb_wave(events, 0, true)
+  // (station 1's next burst fails: its savepoint goes back, the batch stays, its position is not moved)
+  sh.refuse.set("sql.run", "write refused")
+  let failed = events[1].apply_sse_batch([wire::Event::{ id: Some(hb_id(1, 1)), name: "thread", data: "{\"id\":2,\"entries\":[{\"n\":2,\"kind\":\"msg\",\"text\":\"t2\"}]}" }])
+  sh.refuse.remove("sql.run")
+  hb_must(failed is sql::SqlResult::Err(_), "the burst failed")
+  if core.db.has_soon_open() {
+    hb_must(store::heard_read(core.db, "ws", events[1].heard_address()) == Some(hb_id(0, 1)), "the rolled-back burst held nothing")
+  } else {
+    hb_must(store::heard_pending_count(core.db) == 0, "the batch went back whole, and all held with it")
+  }
+  hb_ok(core.db.flush_soon(), "flush")
+  hb_must(hb_reopen(sh, "heard-batch-burst", events[1].heard_address()) != Some(hb_id(1, 1)), "the failed burst's position never kept")
+  // (a burst whose batch commits at once, a staged outbox entry waiting: its position goes in that same commit)
+  events[0].set_should_flush_soon(fn() -> Bool { true })
+  let start = sh.ran.length()
+  hb_apply(events[0], hb_id(2, 0), "thread", "{\"id\":1,\"entries\":[{\"n\":3,\"kind\":\"msg\",\"text\":\"t3\"}]}")
+  hb_must(!core.db.has_soon_open() && hb_count(sh, start, "COMMIT") == 1, "committed at once")
+  hb_must(hb_count(sh, start, HB_PREF_PUT) == 1, "its position written once, in it")
+  hb_must(hb_reopen(sh, "heard-batch-burst", events[0].heard_address()) == Some(hb_id(2, 0)), "durable with the burst")
+  sh.dispose()
+}
+
+test "heard batch: a lost commit leaves nothing held, and a read of the preferences whole sees what is held" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-batch-lost")
+  let _ = core.db.flush_soon()
+  let events = hb_stations(core, rt, 4)
+  hb_wave(events, 0, false)
+  // (the preferences read whole see every position held, written into the batch first)
+  let prefs = hb_ok(store::list_workspace_prefs(core.db, "ws"), "list")
+  let mut seen = 0
+  for p in prefs {
+    for j in 0..<4 {
+      if p.key == store::heard_pref_key(events[j].heard_address()) && p.json == "\"" + hb_id(0, j) + "\"" { seen += 1 }
+    }
+  }
+  hb_must(seen == 4, "the whole read saw all four held: " + seen.to_string())
+  hb_must(core.db.has_soon_open() && store::heard_pending_count(core.db) == 0, "written into the open batch")
+  hb_wave(events, 1, false)
+  let losses = core.db.soon_rollback_count()
+  sh.fail_commits = 1
+  hb_must(core.db.flush_soon() is sql::SqlResult::Err(_), "the commit lost")
+  hb_must(core.db.soon_rollback_count() == losses + 1L && store::heard_pending_count(core.db) == 0, "nothing held after the loss")
+  for j in 0..<4 {
+    hb_must(store::heard_read(core.db, "ws", events[j].heard_address()).is_none(), "no lost position read back " + j.to_string())
+    hb_must(hb_reopen(sh, "heard-batch-lost", events[j].heard_address()).is_none(), "none durable " + j.to_string())
+  }
+  // (the next batch holds and writes afresh)
+  hb_wave(events, 2, false)
+  hb_ok(core.db.flush_soon(), "flush")
+  for j in 0..<4 {
+    hb_must(hb_reopen(sh, "heard-batch-lost", events[j].heard_address()) == Some(hb_id(2, j)), "the next batch kept " + j.to_string())
+  }
+  sh.dispose()
+}
+
+test "heard batch: the settings page reads no workspace preference whole" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-batch-settings")
+  for i in 0..<20 {
+    hb_ok(store::put_workspace_pref(core.db, "ws", "heard:ws/st" + i.to_string(), "\"af.1\""), "pref")
+  }
+  let start = sh.ran.length()
+  let first = base_codec::json_stringify(hb_ok(views::project_settings(core.db, "ws"), "settings"))
+  hb_must(hb_count(sh, start, store::sql_pref_all()) == 0, "no preference read whole")
+  hb_ok(store::put_workspace_pref(core.db, "ws", "heard:ws/st99", "\"af.2\""), "pref")
+  let second = base_codec::json_stringify(hb_ok(views::project_settings(core.db, "ws"), "settings"))
+  hb_must(first == second, "what the page shows stands as preferences move")
+  sh.dispose()
+}

@@ -1,0 +1,511 @@
+// Tests for cascade subchat discovery (`POST /sessions/subchats`), bottom-up chunked cascade deletion
+// (`POST /sessions/delete`), store unbinding (`opened_chats.led = 0`), readops tombstone filtering,
+// single-slot WaitPool cleanup, `.retiring` startup cleanup, `#12014` cloud_delete_queue linkage,
+// full-pool 503, shared_state, usage flush wait, re-parenting guard, and RBAC / workspace isolation.
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn dt_insert_session(db : sql_db::Db, data : String, key : String, ws : Option[String] = None, running : Int = 0, archived : Option[Int64] = None) -> String {
+  let room = data + "/sessions/ember/" + key.replace(":", "_")
+  let ws_dir = room + "/workspace"
+  debug_assert(station_sys::mkdir_p(ws_dir), "mkdir ws_dir")
+  let ws_j = match ws { Some(w) => base_codec::json_str(w); None => base_codec::json_null() }
+  let arch_j = match archived { Some(a) => sql_db::int64_to_json(a); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,running,archived_at) VALUES(?1,'ember',?1,'claude','cc',?2,?1,1000,1000,?3,?4,?5)",
+      [base_codec::json_str(key), base_codec::json_str(ws_dir), ws_j, base_codec::json_int(running), arch_j],
+    ).is_ok(),
+    "insert session " + key,
+  )
+  ws_dir
+}
+
+fn dt_link_opened(db : sql_db::Db, parent : String, child : String, child_station : String = "", parent_station : String = "", led : Option[Int] = Some(1)) -> Unit {
+  let led_j = match led { Some(v) => base_codec::json_int(v); None => base_codec::json_null() }
+  debug_assert(
+    db.run(
+      "INSERT INTO opened_chats(child_station,child,parent_station,parent,key,title,created_at,led) VALUES(?1,?2,?6,?3,?4,?2,1000,?5)",
+      [base_codec::json_str(child_station), base_codec::json_str(child), base_codec::json_str(parent), base_codec::json_str("k:" + child), led_j, base_codec::json_str(parent_station)],
+    ).is_ok(),
+    "link opened " + parent + " -> " + child,
+  )
+}
+
+test "delete_tree: single delete unbinds surviving children (led=0, no row delete), collects remote_unbound, and readops ignores tombstones" {
+  let dir = lw_temp_dir("dt-unbind")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "schema")
+  let jobs = abp_jobs(dir)
+  let owner = wt_test_owner(dir)
+  let told : Array[String] = []
+
+  let _ = dt_insert_session(db, dir, "parent")
+  let _ = dt_insert_session(db, dir, "child-live")
+  let _ = dt_insert_session(db, dir, "child-gone")
+  let _ = dt_insert_session(db, dir, "child-handed", ws=Some("handed:st-h"))
+  debug_assert(db.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('child-handed','st-h','ws-home',1,2,1000)", []).is_ok(), "handed_over")
+  dt_link_opened(db, "parent", "child-live", led=Some(1))
+  dt_link_opened(db, "parent", "child-gone", led=Some(1))
+  dt_link_opened(db, "parent", "child-remote", child_station="st-r", led=Some(1))
+  dt_link_opened(db, "parent", "child-handed", led=Some(1))
+
+  let r1 = finish_delete_local_session_at(None, 2000L, db, jobs, owner, "child-gone", None, None, None)
+  debug_assert(r1.status == 200, "delete child-gone")
+  debug_assert(db.first("SELECT 1 FROM opened_chats WHERE child='child-gone'", []).unwrap_or(None).is_some(), "tombstone row kept")
+  let opened_rows = db.all(readops_core::OPENED_OF_SQL, [base_codec::json_str("[\"parent\"]")]).unwrap_or([])
+  debug_assert(opened_rows.length() == 3, "OPENED_OF_SQL filters local tombstone while keeping live/remote/handed")
+
+  let r2 = finish_delete_local_session_at(None, 2001L, db, jobs, owner, "child-live", None, None, None)
+  debug_assert(r2.status == 200, "delete child-live")
+  // Delete remote and handed rows' led to verify WAITING_LED ignores local tombstones.
+  let _ = db.run("UPDATE opened_chats SET led = 0 WHERE child IN ('child-remote', 'child-handed')", [])
+  debug_assert(db.all(readops_core::WAITING_LED_ALL_SQL, []).unwrap_or([]).length() == 0, "WAITING_LED_ALL_SQL ignores tombstones")
+  debug_assert(db.all(readops_core::WAITING_LED_OF_SQL, [base_codec::json_str("[\"parent\"]")]).unwrap_or([]).length() == 0, "WAITING_LED_OF_SQL ignores tombstones")
+
+  let _ = db.run("UPDATE opened_chats SET led = 1 WHERE child IN ('child-remote', 'child-handed')", [])
+  let _ = dt_insert_session(db, dir, "child-survive")
+  dt_link_opened(db, "parent", "child-survive", led=Some(1))
+  let gone = removed_of(db, "parent")
+  debug_assert(gone.remote_unbound.length() == 2, "collects both remote child_station and handedTo for best-effort unbind")
+  let r3 = finish_delete_local_session_at(None, 2002L, db, jobs, owner, "parent", None, None, None)
+  debug_assert(r3.status == 200, "delete parent")
+  tell_removed_events_to(fn(rows : Array[base_codec::Json]) -> Unit {
+    for r in rows { told.push(base_codec::json_stringify(r)) }
+  }, db, "parent", gone)
+  match db.first("SELECT led FROM opened_chats WHERE child_station='' AND child='child-survive'", []) {
+    Ok(Some(row)) => debug_assert(match sql_db::row_val(row, "led") { Num(n, _) => n == 0.0; _ => false }, "led updated to 0")
+    _ => panic("child-survive opened_chats row missing")
+  }
+  let mut saw_mark = false
+  let mut saw_sess = false
+  for ev in told {
+    if ev.contains("\"chatMark\"") && ev.contains("\"child-survive\"") { saw_mark = true }
+    if ev.contains("\"session\"") && ev.contains("\"child-survive\"") { saw_sess = true }
+  }
+  debug_assert(saw_mark && saw_sess, "emits chatMark and session events for surviving child")
+  db.close()
+}
+
+test "delete_tree: list_subchats 3-level post-order with parent metadata, cycle guard, led=0/NULL, subchats hop>0 mode, protected" {
+  let dir = lw_temp_dir("dt-preview")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "schema")
+  let owner = wt_test_owner(dir)
+
+  let _ = dt_insert_session(db, dir, "root")
+  let _ = dt_insert_session(db, dir, "mid1", running=1)
+  let _ = dt_insert_session(db, dir, "leaf1", archived=Some(1500L))
+  let _ = dt_insert_session(db, dir, "mid2")
+  let _ = dt_insert_session(db, dir, "leaf2")
+  let _ = dt_insert_session(db, dir, "ind-zero")
+  let _ = dt_insert_session(db, dir, "ind-zero-child")
+  let _ = dt_insert_session(db, dir, "ind-null")
+  let _ = dt_insert_session(db, dir, "held-child")
+  let _ = dt_insert_session(db, dir, "moving-child")
+  let _ = dt_insert_session(db, dir, "handed-child", ws=Some("handed:st-remote"))
+  let _ = dt_insert_session(db, dir, "other-ws-child", ws=Some("ws-other"))
+
+  debug_assert(db.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('handed-child','st-remote','ws-home',1,2,1000)", []).is_ok(), "handed_over")
+  debug_assert(db.run("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('moving-child','st-dest','ws-home',3,4,1000)", []).is_ok(), "moving")
+  debug_assert(owner.rooms.start_restore("held-child"), "hold restore")
+
+  dt_link_opened(db, "root", "mid1", led=Some(1))
+  dt_link_opened(db, "mid1", "leaf1", led=Some(1))
+  dt_link_opened(db, "root", "mid2", led=Some(1))
+  dt_link_opened(db, "mid2", "leaf2", led=Some(1))
+  dt_link_opened(db, "leaf2", "root", led=Some(1))
+  dt_link_opened(db, "root", "ind-zero", led=Some(0))
+  dt_link_opened(db, "ind-zero", "ind-zero-child", led=Some(1))
+  dt_link_opened(db, "root", "ind-null", led=None)
+  dt_link_opened(db, "root", "held-child", led=Some(1))
+  dt_link_opened(db, "root", "moving-child", led=Some(1))
+  dt_link_opened(db, "root", "remote-child", child_station="st-far", led=Some(1))
+  dt_link_opened(db, "root", "handed-child", led=Some(1))
+  dt_link_opened(db, "root", "tombstone-child", led=Some(1))
+  dt_link_opened(db, "root", "other-ws-child", led=Some(1))
+
+  let home_viewer = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "member", workspace: "ws-home", device: "d1", home: true, lock_base: None, lock_proof: None }
+  let other_viewer = host_mesh::Viewer::{ sub: "u2", email: "bob@example.com", name: "Bob", role: "member", workspace: "ws-other", device: "d2", home: false, lock_base: None, lock_proof: None }
+
+  let rep = subchats_route(db, owner, Some(home_viewer), "{\"keys\":[\"root\"]}")
+  debug_assert(rep.status == 200, "preview 200: " + rep.body)
+  let j = match base_codec::json_parse(rep.body) { Ok(v) => v; Err(e) => panic(e) }
+  let item = values(prop(j, "items"))[0]
+  let del_arr = values(prop(item, "deletable"))
+  debug_assert(del_arr.length() == 4, "4 deletable: " + rep.body)
+  debug_assert(field(del_arr[0], "key") == "leaf1" && field(del_arr[0], "expectedParent") == "mid1", "leaf1 parent metadata")
+  debug_assert(field(del_arr[1], "key") == "mid1" && field(del_arr[1], "expectedParent") == "root", "mid1 parent metadata")
+  debug_assert(field(del_arr[2], "key") == "leaf2" && field(del_arr[2], "expectedParent") == "mid2", "leaf2 parent metadata")
+  debug_assert(field(del_arr[3], "key") == "mid2" && field(del_arr[3], "expectedParent") == "root", "mid2 parent metadata")
+  debug_assert(match prop(item, "runningCount") { Num(n, _) => n == 1.0; _ => false }, "runningCount=1")
+  debug_assert(match prop(item, "unarchivedCount") { Num(n, _) => n == 3.0; _ => false }, "unarchivedCount=3")
+  debug_assert(match prop(prop(item, "protected"), "held") { Num(n, _) => n == 1.0; _ => false }, "held=1")
+  debug_assert(match prop(prop(item, "protected"), "moving") { Num(n, _) => n == 1.0; _ => false }, "moving=1")
+  debug_assert(match prop(item, "independentCount") { Num(n, _) => n == 2.0; _ => false }, "independentCount=2")
+  debug_assert(match prop(item, "truncated") { Num(n, _) => n == 0.0; _ => false }, "truncated=0")
+
+  // hop > 0 (`subchats: true`): no 404 on missing, handles handedTo, unled, and self + subtree.
+  let hop = subchats_route(db, owner, Some(home_viewer), "{\"keys\":[\"missing\",\"handed-child\",\"ind-zero\",\"mid1\"],\"subchats\":true}")
+  debug_assert(hop.status == 200, "hop 200: " + hop.body)
+  let hop_items = values(prop(match base_codec::json_parse(hop.body) { Ok(v) => v; Err(e) => panic(e) }, "items"))
+  debug_assert(hop_items.length() == 4, "4 hop items")
+  debug_assert(values(prop(hop_items[0], "deletable")).length() == 0, "missing -> empty")
+  debug_assert(values(prop(hop_items[1], "remote")).length() == 1, "handed-child -> remote")
+  debug_assert(match prop(hop_items[2], "independentCount") { Num(n, _) => n == 1.0; _ => false }, "ind-zero -> independent")
+  let mid1_del = values(prop(hop_items[3], "deletable"))
+  debug_assert(mid1_del.length() == 2 && field(mid1_del[0], "key") == "leaf1" && field(mid1_del[1], "key") == "mid1", "mid1 self+subtree")
+
+  let denied = subchats_route(db, owner, Some(other_viewer), "{\"keys\":[\"root\"]}")
+  debug_assert(denied.status == 404, "cross-workspace root 404")
+  db.close()
+}
+
+test "delete_tree: 4 subchats + root chunking, re-parenting guard, single-slot WaitPool + retiring startup cleanup, cloud_delete_queue" {
+  let dir = lw_temp_dir("dt-cascade")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "schema")
+  let previous_routes = host_upkeep::cloud_delete_routes()
+  host_upkeep::publish_delete_routes(Some(station_store::DeleteRoutes::{
+    home: "ws-home",
+    owner: "here",
+    destinations: "[[\"r\",\"physical\",\"here\"]]",
+  }))
+  let jobs = abp_jobs(dir)
+  let owner = wt_test_owner(dir)
+  let pool = WaitPool::new(1, 8)
+  owner.failover.waits = Some(pool)
+
+  let _ = dt_insert_session(db, dir, "root")
+  let _ = dt_insert_session(db, dir, "other-parent")
+  let sub_keys : Array[String] = []
+  let sub_dirs : Array[String] = []
+  for i in 1..=4 {
+    let k = "sub-" + i.to_string()
+    sub_dirs.push(dt_insert_session(db, dir, k, running=if i == 1 { 1 } else { 0 }))
+    dt_link_opened(db, "root", k, led=Some(1))
+    sub_keys.push(k)
+  }
+  // Re-parented branch: mid-moved belongs to other-parent, so leaf-moved and mid-moved MUST be skipped.
+  let _ = dt_insert_session(db, dir, "mid-moved")
+  let _ = dt_insert_session(db, dir, "leaf-moved")
+  dt_link_opened(db, "other-parent", "mid-moved", led=Some(1))
+  dt_link_opened(db, "mid-moved", "leaf-moved", led=Some(1))
+
+  let _ = dt_insert_session(db, dir, "sub-held")
+  dt_link_opened(db, "root", "sub-held", led=Some(1))
+  debug_assert(owner.rooms.start_restore("sub-held"), "hold sub-held")
+
+  let home_viewer = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "member", workspace: "ws-home", device: "d1", home: true, lock_base: None, lock_proof: None }
+  let sub_json : Array[base_codec::Json] = []
+  for k in sub_keys { sub_json.push(deletable_item_json(k, "", "root", 1000L)) }
+  sub_json.push(deletable_item_json("leaf-moved", "", "mid-moved", 1000L))
+  sub_json.push(deletable_item_json("mid-moved", "", "root", 1000L))
+  sub_json.push(deletable_item_json("sub-held", "", "root", 1000L))
+  let body = base_codec::json_stringify(base_codec::json_obj([("root", base_codec::json_str("root")), ("subchats", base_codec::json_arr(sub_json))]))
+
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  let done = host_http::Pending::waiting(ch)
+  let imm = delete_cascade_start_at(None, 3000L, db, jobs, owner, None, None, None, Some(home_viewer), body, CascadeWaiter::Local(done), waits=Some(pool), budget_ms=0L)
+  debug_assert(imm.is_none(), "deferred via chunk step and WaitPool")
+
+  let mut steps = 0
+  while true {
+    match owner.box.try_recv() {
+      Ok(Some(Request::CascadeDeleteStep(op_id))) => {
+        steps += 1
+        cascade_delete_step_at(None, 3000L, db, jobs, owner, op_id, None, None, None, waits=Some(pool))
+      }
+      _ => break
+    }
+  }
+  debug_assert(steps >= 1, "chunked yielding posted CascadeDeleteStep")
+
+  let mut fs_jobs = 0
+  while true {
+    match pool.queue.try_recv() {
+      Ok(Some(Job::DeleteCascadeFiles(job))) => {
+        fs_jobs += 1
+        debug_assert(job.cleanups.length() == 4, "all 4 cleanups aggregated into 1 job")
+        job.run()
+      }
+      _ => break
+    }
+  }
+  debug_assert(fs_jobs == 1, "exactly 1 WaitPool slot used")
+
+  match owner.box.try_recv() {
+    Ok(Some(Request::CascadeDeleteDone(op_id, rep))) => finish_cascade_delete_done(owner, op_id, rep)
+    _ => panic("expected Request::CascadeDeleteDone")
+  }
+
+  let rep = match ch.try_recv() { Ok(Some(r)) => r; _ => panic("expected HTTP reply") }
+  debug_assert(rep.status == 200, "cascade 200: " + rep.body)
+  debug_assert(rep.body.contains("\"rootKept\":true"), "root kept: " + rep.body)
+  debug_assert(rep.body.contains("\"leaf-moved\"") && rep.body.contains("\"mid-moved\""), "re-parented branch skipped: " + rep.body)
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='leaf-moved'", []).unwrap_or(None).is_some(), "leaf-moved preserved")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='mid-moved'", []).unwrap_or(None).is_some(), "mid-moved preserved")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='root'", []).unwrap_or(None).is_some(), "root preserved")
+  debug_assert(station_store::cloud_delete_queue_list(db).unwrap_or([]).length() == 4, "cloud_delete_queue recorded all 4 deleted subchats")
+  for d in sub_dirs {
+    debug_assert(station_sys::lstat_raw(d).is_none(), "deleted session workspace directory actually removed on disk: " + d)
+  }
+
+  // Test clean_retiring_dir startup cleanup.
+  let stale = dir + "/.retiring/stale-1"
+  debug_assert(station_sys::mkdir_p(stale), "mkdir stale retiring")
+  debug_assert(host_upkeep::clean_retiring_dir(dir) == 1, "clean_retiring_dir removes stale entry")
+  debug_assert(station_sys::lstat_raw(stale).is_none(), "stale retiring gone")
+
+  // Test 4 subchats + root chunking (root occupies 1 chunk slot -> yields before root!).
+  owner.rooms.end("sub-held")
+  let extra : Array[String] = ["sub-held"]
+  for i in 5..=7 {
+    let k = "sub-" + i.to_string()
+    let _ = dt_insert_session(db, dir, k)
+    dt_link_opened(db, "root", k, led=Some(1))
+    extra.push(k)
+  }
+  let extra_j : Array[base_codec::Json] = []
+  for k in extra { extra_j.push(base_codec::json_str(k)) }
+  let body2 = base_codec::json_stringify(base_codec::json_obj([("root", base_codec::json_str("root")), ("subchats", base_codec::json_arr(extra_j))]))
+  let ch2 : Channel[host_http::Reply] = Channel::new(1)
+  let done2 = host_http::Pending::waiting(ch2)
+  let _ = delete_cascade_start_at(None, 3001L, db, jobs, owner, None, None, None, Some(home_viewer), body2, CascadeWaiter::Local(done2), waits=None)
+  // After 4 subchats, root MUST have yielded via CascadeDeleteStep!
+  let mut root_steps = 0
+  while true {
+    match owner.box.try_recv() {
+      Ok(Some(Request::CascadeDeleteStep(op_id))) => {
+        root_steps += 1
+        cascade_delete_step_at(None, 3001L, db, jobs, owner, op_id, None, None, None, waits=None)
+      }
+      _ => break
+    }
+  }
+  debug_assert(root_steps == 1, "4 subchats + root yields once before root")
+  match pool.queue.try_recv() {
+    Ok(Some(Job::DeleteCascadeFiles(j))) => j.run()
+    _ => panic("expected DeleteCascadeFiles on owner.failover.waits")
+  }
+  match owner.box.try_recv() {
+    Ok(Some(Request::CascadeDeleteDone(id, rep))) => finish_cascade_delete_done(owner, id, rep)
+    _ => panic("expected CascadeDeleteDone for retry")
+  }
+  let rep2 = match ch2.try_recv() { Ok(Some(r)) => r; _ => panic("expected retry reply") }
+  debug_assert(rep2.status == 200 && rep2.body.contains("\"rootKept\":false"), "retry deletes root: " + rep2.body)
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='root'", []).unwrap_or(None).is_none(), "root gone")
+  debug_assert(station_store::cloud_delete_queue_list(db).unwrap_or([]).length() == 9, "cloud_delete_queue recorded remaining 4 subchats + root")
+  host_upkeep::publish_delete_routes(previous_routes)
+  db.close()
+}
+
+test "delete_tree: full WaitPool returns 503 with zero writes, usage wait pauses/resumes, and RBAC routes" {
+  let dir = lw_temp_dir("dt-rbac-pool")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "schema")
+  let jobs = abp_jobs(dir)
+  let owner = wt_test_owner(dir)
+  let _ = dt_insert_session(db, dir, "root")
+  let _ = dt_insert_session(db, dir, "child")
+  dt_link_opened(db, "root", "child", led=Some(1))
+
+  let home_viewer = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "member", workspace: "ws-home", device: "d1", home: true, lock_base: None, lock_proof: None }
+  let full_pool = WaitPool::new(1, 0)
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  let busy = delete_cascade_start_at(None, 4000L, db, jobs, owner, None, None, None, Some(home_viewer), "{\"root\":\"root\",\"subchats\":[\"child\"]}", CascadeWaiter::Local(host_http::Pending::waiting(ch)), waits=Some(full_pool))
+  match busy {
+    Some(r) => debug_assert(r.status == 503, "full WaitPool returns 503: " + r.body)
+    None => panic("expected immediate 503 on full WaitPool")
+  }
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='child'", []).unwrap_or(None).is_some(), "zero DB writes on 503")
+
+  // RBAC: reads_posted allows POST /sessions/subchats, refuses POST /sessions/delete; unseen_path exempts both.
+  debug_assert(reads_posted("/sessions/subchats"), "read-only viewer allowed on POST /sessions/subchats")
+  debug_assert(!reads_posted("/sessions/delete"), "read-only viewer refused on POST /sessions/delete")
+  debug_assert(unseen_path(db, home_viewer, "POST", "/sessions/subchats", fn() -> String { "moved" }).is_none(), "subchats exempt from unseen_path")
+  debug_assert(unseen_path(db, home_viewer, "POST", "/sessions/delete", fn() -> String { "moved" }).is_none(), "delete exempt from unseen_path")
+
+  // Real route invocation with cross-workspace isolation.
+  let other_viewer = host_mesh::Viewer::{ sub: "u2", email: "bob@example.com", name: "Bob", role: "member", workspace: "ws-other", device: "d2", home: false, lock_base: None, lock_proof: None }
+  let ch_other : Channel[host_http::Reply] = Channel::new(1)
+  let r_other = delete_cascade_start_at(None, 4001L, db, jobs, owner, None, None, None, Some(other_viewer), "{\"root\":\"root\",\"subchats\":[\"child\"]}", CascadeWaiter::Local(host_http::Pending::waiting(ch_other)), waits=None)
+  match r_other {
+    Some(r) => debug_assert(r.status == 404, "cross-workspace delete returns 404")
+    None => panic("expected immediate 404 for cross-workspace root")
+  }
+
+  // Usage wait pause/resume wakes cascade op and marks key as usage_flushed.
+  let op_u = 777L
+  let ch_u : Channel[host_http::Reply] = Channel::new(1)
+  let st_u = CascadeDeleteState::{
+    root: None,
+    keep_root: false,
+    subchats: [],
+    index: 0,
+    root_done: true,
+    fs_pending: false,
+    cloud_woken: false,
+    viewer: Some(home_viewer),
+    deleted: [],
+    skipped: [],
+    skipped_keys: Map::new(),
+    closing_keys: [],
+    usage_flushed: Map::new(),
+    cleanups: [],
+    root_kept: false,
+    waiter: CascadeWaiter::Local(host_http::Pending::waiting(ch_u)),
+    budget_ms: INLINE_FS_BUDGET_MS,
+  }
+  let m_u = owner.rooms.cascades.lock()
+  m_u.set(op_u, st_u)
+  owner.rooms.cascades.unlock()
+  owner.rooms.set_cascade_usage_wait("child", op_u)
+  wake_cascade_usage_wait(owner, "child")
+  debug_assert(st_u.usage_flushed.contains("child"), "wake_cascade_usage_wait marks usage_flushed")
+  match owner.box.try_recv() {
+    Ok(Some(Request::CascadeDeleteStep(id))) => debug_assert(id == op_u, "wake_cascade_usage_wait posts CascadeDeleteStep")
+    _ => panic("expected CascadeDeleteStep from wake_cascade_usage_wait")
+  }
+  let m_u2 = owner.rooms.cascades.lock()
+  let _ = m_u2.remove(op_u)
+  owner.rooms.cascades.unlock()
+
+  // shared_state == Ok(true) schedules CascadeSharedUploads on owner.failover.waits and commits cleanly.
+  let prev_routes = host_upkeep::cloud_delete_routes()
+  host_upkeep::publish_delete_routes(Some(station_store::DeleteRoutes::{
+    home: "ws-home",
+    owner: "here",
+    destinations: "[[\"r\",\"physical\",\"here\"]]",
+  }))
+  let sh_pool = WaitPool::new(1, 8)
+  owner.failover.waits = Some(sh_pool)
+  let _ = dt_insert_session(db, dir, "sh-root", ws=Some("ws-home"))
+  let _ = dt_insert_session(db, dir, "sh-child", ws=Some("ws-home"))
+  let _ = dt_insert_session(db, dir, "sh-other", ws=Some("ws-other"))
+  dt_link_opened(db, "sh-root", "sh-child", led=Some(1))
+  debug_assert(db.exec(
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(99,'slack','T1/C1','1700000000.000099',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(99,'sh-child','ember',1),(99,'sh-other','ember',1);"
+  ).is_ok(), "shared thread fixture")
+  let ch_sh : Channel[host_http::Reply] = Channel::new(1)
+  let _ = delete_cascade_start_at(None, 4002L, db, jobs, owner, None, None, None, Some(home_viewer), "{\"root\":\"sh-root\",\"subchats\":[\"sh-child\"]}", CascadeWaiter::Local(host_http::Pending::waiting(ch_sh)))
+  let sjob = match sh_pool.queue.try_recv() {
+    Ok(Some(Job::CascadeSharedUploads(j))) => j
+    _ => panic("expected CascadeSharedUploads job when shared_state is true")
+  }
+  debug_assert(sjob.key == "sh-child", "CascadeSharedUploads targets sh-child")
+  let (plan, locks) = match prepare_shared(db, sjob.data, sjob.key, sjob.home, sjob.identity, None, host_runtime::CancelToken::new()) {
+    Ok(p) => p
+    Err(e) => panic("prepare_shared failed: " + e.message)
+  }
+  let commit_req = CascadeSharedCommit::{ job: sjob, uploads: Some(Mutex::new(plan)), claimed: AtomicInt::new(0), answer: Channel::new(1) }
+  handle_cascade_commit_shared(None, 4002L, db, jobs, owner, commit_req, None, None, None)
+  unlock_shared(locks)
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='sh-child'", []).unwrap_or(None).is_none(), "sh-child deleted via shared commit")
+  // Resume cascade step to delete sh-root and run FS cleanup job.
+  cascade_delete_step_at(None, 4002L, db, jobs, owner, sjob.op_id, None, None, None)
+  match sh_pool.queue.try_recv() {
+    Ok(Some(Job::DeleteCascadeFiles(fjob))) => fjob.run()
+    _ => panic("expected DeleteCascadeFiles after shared commit")
+  }
+  match owner.box.try_recv() {
+    Ok(Some(Request::CascadeDeleteDone(id, rep))) => finish_cascade_delete_done(owner, id, rep)
+    _ => panic("expected CascadeDeleteDone after shared cascade")
+  }
+  let rep_sh = match ch_sh.try_recv() { Ok(Some(r)) => r; _ => panic("expected shared cascade reply") }
+  debug_assert(rep_sh.status == 200 && rep_sh.body.contains("\"rootKept\":false"), "shared cascade succeeded: " + rep_sh.body)
+  host_upkeep::publish_delete_routes(prev_routes)
+  db.close()
+}
+
+test "delete_tree: keepRoot, handed-over parent stub, boomerang child, maxDepth/maxNodes, shutdown drain, and silent parentUnbind" {
+  let dir = lw_temp_dir("dt-r3-edges")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "schema")
+  let jobs = abp_jobs(dir)
+  let owner = wt_test_owner(dir)
+  let home_viewer = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "member", workspace: "ws-home", device: "d1", home: true, lock_base: None, lock_proof: None }
+
+  // 1. keepRoot: true deletes local subchat anchored to root while keeping root (skipped empty).
+  let _ = dt_insert_session(db, dir, "kr-root", ws=Some("ws-home"))
+  let _ = dt_insert_session(db, dir, "kr-sub", ws=Some("ws-home"))
+  dt_link_opened(db, "kr-root", "kr-sub", led=Some(1))
+  let ch1 : Channel[host_http::Reply] = Channel::new(1)
+  let _ = delete_cascade_start_at(None, 5000L, db, jobs, owner, None, None, None, Some(home_viewer), "{\"root\":\"kr-root\",\"keepRoot\":true,\"subchats\":[\"kr-sub\"]}", CascadeWaiter::Local(host_http::Pending::waiting(ch1)))
+  let rep1 = match ch1.try_recv() { Ok(Some(r)) => r; _ => panic("expected keepRoot reply") }
+  debug_assert(rep1.status == 200 && rep1.body.contains("\"deleted\":[\"kr-sub\"]") && rep1.body.contains("\"skipped\":[]") && rep1.body.contains("\"rootKept\":true"), "keepRoot reply: " + rep1.body)
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='kr-root'", []).unwrap_or(None).is_some(), "kr-root must remain")
+
+  // 2. Handed-over parent stub (parent moved, child stayed locally): allowed even with root present.
+  let _ = dt_insert_session(db, dir, "hp-parent", ws=Some("handed:st-far"))
+  debug_assert(db.exec("INSERT INTO handed_over(session,station,ws,thread,there,at) VALUES('hp-parent','st-far','ws-home',1,2,1000)").is_ok(), "insert handed_over")
+  let _ = dt_insert_session(db, dir, "hp-child", ws=Some("ws-home"))
+  dt_link_opened(db, "hp-parent", "hp-child", led=Some(1))
+  let ch2 : Channel[host_http::Reply] = Channel::new(1)
+  let _ = delete_cascade_start_at(None, 5001L, db, jobs, owner, None, None, None, Some(home_viewer), "{\"root\":\"kr-root\",\"keepRoot\":true,\"subchats\":[\"hp-child\"]}", CascadeWaiter::Local(host_http::Pending::waiting(ch2)))
+  let rep2 = match ch2.try_recv() { Ok(Some(r)) => r; _ => panic("expected handed-parent reply") }
+  debug_assert(rep2.status == 200 && rep2.body.contains("\"deleted\":[\"hp-child\"]"), "handed-parent child deleted: " + rep2.body)
+
+  // 3. Boomerang child (parentStation != "") allowed even when root is present.
+  let _ = dt_insert_session(db, dir, "bm-child", ws=Some("ws-home"))
+  dt_link_opened(db, "st2-mid", "bm-child", parent_station="st2", led=Some(1))
+  let ch3 : Channel[host_http::Reply] = Channel::new(1)
+  let _ = delete_cascade_start_at(None, 5002L, db, jobs, owner, None, None, None, Some(home_viewer), "{\"root\":\"kr-root\",\"keepRoot\":true,\"subchats\":[\"bm-child\"]}", CascadeWaiter::Local(host_http::Pending::waiting(ch3)))
+  let rep3 = match ch3.try_recv() { Ok(Some(r)) => r; _ => panic("expected boomerang reply") }
+  debug_assert(rep3.status == 200 && rep3.body.contains("\"deleted\":[\"bm-child\"]"), "boomerang child deleted: " + rep3.body)
+
+  // 4. POST /sessions/subchats honors maxDepth/maxNodes and emits depth on remote entries.
+  let _ = dt_insert_session(db, dir, "md-child", ws=Some("ws-home"))
+  dt_link_opened(db, "kr-root", "md-child", led=Some(1))
+  dt_link_opened(db, "md-child", "md-remote", child_station="st2", led=Some(1))
+  let sr_full = subchats_route(db, owner, Some(home_viewer), "{\"keys\":[\"kr-root\"],\"maxDepth\":4,\"maxNodes\":10}")
+  debug_assert(sr_full.status == 200 && sr_full.body.contains("\"depth\":2"), "remote emits depth: " + sr_full.body)
+  let sr_shallow = subchats_route(db, owner, Some(home_viewer), "{\"keys\":[\"kr-root\"],\"maxDepth\":1,\"maxNodes\":10}")
+  debug_assert(sr_shallow.status == 200 && sr_shallow.body.contains("\"truncated\":1"), "maxDepth truncates: " + sr_shallow.body)
+
+  // 5. RoomUses::drain_cascades_stopping clears cascades, cascade_usage_waits, closing_keys and returns waiter.
+  let ch_stop : Channel[host_http::Reply] = Channel::new(1)
+  let st_stop = CascadeDeleteState::{
+    root: None, keep_root: false, subchats: [], index: 0, root_done: true, fs_pending: false, cloud_woken: false,
+    viewer: None, deleted: [], skipped: [], skipped_keys: Map::new(), closing_keys: ["k-close"],
+    usage_flushed: Map::new(), cleanups: [], root_kept: false,
+    waiter: CascadeWaiter::Local(host_http::Pending::waiting(ch_stop)), budget_ms: INLINE_FS_BUDGET_MS,
+  }
+  let _ = owner.rooms.mark_cascade_closing("k-close")
+  let mc = owner.rooms.cascades.lock()
+  mc.set(999L, st_stop)
+  owner.rooms.cascades.unlock()
+  owner.rooms.set_cascade_usage_wait("k-close", 999L)
+  let drained = owner.rooms.drain_cascades_stopping()
+  debug_assert(drained.length() == 1, "drain_cascades_stopping returned waiter")
+  for p in drained { p.answer(said(503, "station stopping")) }
+  let rep_stop = match ch_stop.try_recv() { Ok(Some(r)) => r; _ => panic("expected 503 stopping reply") }
+  debug_assert(rep_stop.status == 503 && !owner.rooms.is_busy_for_cascade("k-close"), "503 answered and closing cleared")
+
+  // 6. peer_configure_at parentUnbind: silent unbind with parent check, emits chatMark + session, no on_lead.
+  let _ = dt_insert_session(db, dir, "pu-child", ws=Some("ws-home"))
+  dt_link_opened(db, "pu-parent", "pu-child", parent_station="st-peer", led=Some(1))
+  let cloud = base_codec::json_obj([("workspace", base_codec::json_str("ws-home")), ("station", base_codec::json_str("here"))])
+  let picker = profile_picker_at(None, db, owner, "ws-home", 5003L)("ws-home")
+  let mut lead_called = 0
+  let on_lead = fn(_k : String, _m : String, _p : Option[LeadWas]) -> Unit { lead_called += 1 }
+  let emitted : Array[String] = []
+  let owner_told = TurnOwner::{ ..owner, told: Some(fn(rows : Array[base_codec::Json]) -> Unit {
+    for r in rows { emitted.push(base_codec::json_stringify(r)) }
+  }) }
+  let ask_wrong = base_codec::json_obj([("parentUnbind", base_codec::json_obj([("parent", base_codec::json_str("other")), ("child", base_codec::json_str("pu-child"))]))])
+  let r_wrong = peer_configure_at(db, owner_told, cloud, "ws-home", "st-peer", ask_wrong, 5003L, picker, on_lead)
+  debug_assert(r_wrong is Ok(_) && emitted.length() == 0, "wrong parent is no-op")
+  let ask_ok = base_codec::json_obj([("parentUnbind", base_codec::json_obj([("parent", base_codec::json_str("pu-parent")), ("child", base_codec::json_str("pu-child"))]))])
+  let r_ok = peer_configure_at(db, owner_told, cloud, "ws-home", "st-peer", ask_ok, 5003L, picker, on_lead)
+  debug_assert(r_ok is Ok(_) && lead_called == 0 && emitted.length() == 2, "parentUnbind silent with chatMark + session")
+  db.close()
+}

@@ -2,7 +2,7 @@
 // Stored separately from SeenDevices (`seen-devices.json`) and keyed by `(ws, sub, base)` so ephemeral endpoints never
 // clobber a device's verified tuple, other members never see someone else's pre-registration keys, and per-person / global
 // caps strictly bound memory and disk usage.
-import { createHash, createPrivateKey, createPublicKey, diffieHellman } from "node:crypto";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { canonical, signatureOk } from "../../../shared/lock.ts";
 import {
@@ -21,43 +21,11 @@ import {
 } from "../../../shared/tofu-form.ts";
 import { writePrivateSoon } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
+import { usableBoxKey } from "../secret-run/seal.ts";
 
 export type { PreRegDeviceKey };
 
 const TAG_VAULT_BOX = "stillfail-vault-box/1";
-const BOX_KEY_RE = /^x25519:[0-9a-f]{64}$/;
-const PKCS8_X25519 = Buffer.from("302e020100300506032b656e04220420", "hex");
-const SPKI_X25519 = Buffer.from("302a300506032b656e032100", "hex");
-const PROBE_X25519 = createPrivateKey({ key: Buffer.concat([PKCS8_X25519, Buffer.alloc(32, 9)]), format: "der", type: "pkcs8" });
-
-function isCanonicalX25519(raw: Uint8Array): boolean {
-  if (raw.length !== 32) return false;
-  if ((raw[31]! & 0x80) !== 0) return false;
-  if (raw[31] === 0x7f) {
-    let allFF = true;
-    for (let i = 1; i <= 30; i++) {
-      if (raw[i] !== 0xff) {
-        allFF = false;
-        break;
-      }
-    }
-    if (allFF && raw[0]! >= 0xed) return false;
-  }
-  return true;
-}
-
-function usableBoxKey(pub: string): boolean {
-  if (!BOX_KEY_RE.test(pub)) return false;
-  const raw = Buffer.from(pub.slice(7), "hex");
-  if (!isCanonicalX25519(raw)) return false;
-  try {
-    const publicKey = createPublicKey({ key: Buffer.concat([SPKI_X25519, raw]), format: "der", type: "spki" });
-    const shared = diffieHellman({ privateKey: PROBE_X25519, publicKey });
-    return shared.some((b) => b !== 0);
-  } catch {
-    return false;
-  }
-}
 
 function taggedBytes(tag: string, canonicalJson: string): Buffer {
   return Buffer.concat([Buffer.from(`${tag}\0`), createHash("sha256").update(canonicalJson, "utf8").digest()]);

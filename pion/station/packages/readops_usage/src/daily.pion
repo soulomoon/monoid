@@ -1,0 +1,247 @@
+// GET /usage?daily=index and daily=blocks share the same reader snapshot, row order,
+// costs, and thread titles as a full answer. Only the index resolves people and owners.
+import "base_codec"
+import "host_shim"
+import "js_json"
+import "readops_core"
+import "readops_local"
+import "sql_db"
+import "usage_summary"
+
+let DAY_MS : Int64 = 86400000L
+
+fn daily_date(ms : Int64, offset : Int) -> String {
+  js_json::format_iso_ms(ms + offset.to_int64() * 60000L).slice(0, 10)
+}
+
+fn daily_shift(day : String, change : Int) -> String {
+  match js_json::js_parse_iso(day, strict_day=true) {
+    Some(ms) => daily_date(ms.to_int64() + change.to_int64() * DAY_MS, 0)
+    None => day
+  }
+}
+
+// Each key selects a complete local day for SQL and one page for the response.
+// Reject aliases such as .00, duplicate keys and impossible dates at both doors.
+pub fn valid_usage_parts(parts : String) -> Bool {
+  if parts == "" || parts.length() > 16 * 21 { return false }
+  let keys = parts.split(",")
+  if keys.length() > 16 { return false }
+  let seen : Map[String, Bool] = Map::new()
+  for key in keys {
+    if key.length() < 12 || key.length() > 20 || key[10].to_int() != 46 || seen.contains(key) { return false }
+    seen.set(key, true)
+    let day = key.slice(0, 10)
+    match js_json::js_parse_iso(day, strict_day=true) {
+      Some(ms) if daily_date(ms.to_int64(), 0) == day => ()
+      _ => return false
+    }
+    let part = key.slice(11, key.length())
+    match sql_db::parse_int64_strict(part) {
+      Some(n) if n >= 0L && n.to_string() == part => ()
+      _ => return false
+    }
+  }
+  true
+}
+
+// Join only consecutive requested days. A gap must not read, price, or look up
+// titles for any of the held days. All ranges use one price and thread lookup.
+fn daily_groups(
+  db : sql_db::Db,
+  a : Asked,
+  viewer : Option[readops_local::Viewer],
+  parts : String,
+) -> Result[Array[readops_local::Group], readops_core::ReadError] {
+  let days : Array[String] = []
+  for key in parts.split(",") {
+    days.push(key.slice(0, 10))
+  }
+  days.sort()
+  let out : Array[readops_local::Group] = []
+  let mut i = 0
+  while i < days.length() {
+    let start = days[i]
+    i += 1
+    while i < days.length() && (days[i] == days[i - 1] || days[i] == daily_shift(days[i - 1], 1)) {
+      i += 1
+    }
+    let from = js_json::js_parse_iso(start).unwrap_or(0.0).to_int64() - a.offset * 60000L
+    let to = js_json::js_parse_iso(days[i - 1]).unwrap_or(0.0).to_int64() - a.offset * 60000L + DAY_MS
+    match readops_local::usage_groups(db, from, to, a.offset, viewer) {
+      Ok(rows) => { for row in rows { out.push(row) } }
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(out)
+}
+
+fn daily_row_day(row : base_codec::Json) -> String {
+  match base_codec::json_get(row, "day") { Some(Str(day)) => day; _ => "" }
+}
+
+// The byte limit counts the JSON value itself. Keep a single oversized row and its
+// thread together. Order thread keys by first use on this page, independent of the
+// other days in the request. Serialize each row once, including its exact cost.
+fn daily_pages(
+  doc : base_codec::Json,
+  scope_id : String,
+  emit : (String, Int, String) -> Unit,
+  stringify : (base_codec::Json) -> String,
+  limit : Int = 262144,
+) -> Unit {
+  let rows = match base_codec::json_get(doc, "rows") { Some(Arr(rs)) => rs; _ => return }
+  let threads = usage_summary::object_map(readops_core::json_val_or_null(doc, "threads"))
+  let mut i = 0
+  while i < rows.length() {
+    let day = daily_row_day(rows[i])
+    let mut part = 0
+    let same_day = fn() -> Bool {
+      i < rows.length() && daily_row_day(rows[i]) == day
+    }
+    while same_day() {
+      let head = "{\"scope\":\"" + scope_id + "\",\"day\":" + stringify(base_codec::json_str(day)) + ",\"part\":" + part.to_string() + ",\"rows\":["
+      let middle = "],\"threads\":{"
+      let lines : Array[String] = []
+      let entries : Array[String] = []
+      let seen : Map[String, Bool] = Map::new()
+      let mut bytes = head.length() + middle.length() + 2
+      while same_day() {
+        let row = rows[i]
+        let key = match base_codec::json_get(row, "thread") {
+          Some(Num(n, _)) => stringify(base_codec::json_num(n))
+          _ => ""
+        }
+        let entry = if !seen.contains(key) {
+          match threads.get(key) {
+            Some(value) => stringify(base_codec::json_str(key)) + ":" + stringify(value)
+            None => ""
+          }
+        } else { "" }
+        let line = stringify(row)
+        bytes += line.length() + entry.length()
+        if lines.length() > 0 { bytes += 1 }
+        if entry != "" && entries.length() > 0 { bytes += 1 }
+        if bytes > limit && lines.length() > 0 { break }
+        lines.push(line)
+        if entry != "" {
+          entries.push(entry)
+          seen.set(key, true)
+        }
+        i += 1
+      }
+      emit(day, part, head + lines.join(",") + middle + entries.join(",") + "}}")
+      part += 1
+    }
+  }
+}
+
+fn daily_answer(ans : UsageAnswer, args : base_codec::Json, offset : Int64, parts : Option[String]) -> Result[String, readops_core::ReadError] {
+  let doc = base_codec::json_obj(ans.fields)
+  let viewer = readops_core::json_val_or_null(args, "viewer")
+  let lang = readops_core::js_text(readops_core::json_val_or_null(args, "lang"))
+  let scope_id = host_shim::sha256_hex((readops_core::viewer_scope_of(viewer) + "\u{0}" + lang + "\u{0}" + offset.to_string()).to_bytes())
+  let blocks : Array[base_codec::Json] = []
+  let wanted : Map[String, Bool] = Map::new()
+  match parts {
+    Some(keys) => { for key in keys.split(",") { wanted.set(key, true) } }
+    None => ()
+  }
+  // SQLite cannot format a date outside its calendar. Never publish a complete
+  // manifest with a page a client cannot request.
+  let mut bad_day = false
+  daily_pages(doc, scope_id, fn(day : String, part : Int, body : String) -> Unit {
+    if day == "" {
+      bad_day = true
+      return
+    }
+    let fields = [("day", base_codec::json_str(day)), ("part", base_codec::json_int(part))]
+    if parts.is_none() {
+      fields.push(("bytes", base_codec::json_int(body.length())))
+      fields.push(("sha256", base_codec::json_str(host_shim::sha256_hex(body.to_bytes()))))
+    } else if wanted.contains(day + "." + part.to_string()) {
+      fields.push(("body", base_codec::json_str(body)))
+    } else {
+      return
+    }
+    blocks.push(base_codec::json_obj(fields))
+  }, sql_db::stringify_json)
+  if bad_day { return Err(readops_core::ReadError::App("invalid usage day")) }
+  let envelope = [
+    ("daily", base_codec::json_int(1)),
+    ("scope", base_codec::json_str(scope_id)),
+    ("blocks", base_codec::json_arr(blocks)),
+  ]
+  if parts.is_some() { return Ok(sql_db::stringify_json(base_codec::json_obj(envelope))) }
+  for field in ans.fields {
+    if field.0 == "to" || field.0 == "remoteRuns" { envelope.push(field) }
+  }
+  let rollup = usage_summary::build_usage_rollups(doc, offset.to_int(), [30], daily_date, daily_shift)[0].1
+  let fields = match rollup {
+    Some(Obj(fs)) => fs
+    _ => return Err(readops_core::ReadError::App("invalid usage rollup"))
+  }
+  // The compact form binds both optional fields by digest, even on a cold
+  // read. Its hash is independent of which bytes the caller can reuse.
+  let same = fn(key : String, digest : String) -> Bool {
+    match base_codec::json_get(args, key) { Some(Str(s)) => s == digest; _ => false }
+  }
+  let extras : Array[(String, base_codec::Json)] = []
+  match base_codec::json_get(doc, "owners") {
+    Some(owners) => {
+      let digest = host_shim::sha256_hex((scope_id + "\u{0}" + sql_db::stringify_json(owners)).to_bytes())
+      envelope.push(("ownersSha", base_codec::json_str(digest)))
+      let kept = same("owners", digest)
+      extras.push(("ownersKept", base_codec::json_bool(kept)))
+      if !kept { extras.push(("owners", owners)) }
+    }
+    None => ()
+  }
+  let compact : Array[(String, base_codec::Json)] = []
+  let mut restore = false
+  for field in fields {
+    if field.0 == "rows" {
+      match field.1 {
+        Arr(rows) if rows.length() > 1 => {
+          let day_of = fn(row : base_codec::Json) -> String {
+            match row {
+              Arr(cols) if cols.length() > 0 => match cols[0] { Str(s) => s; _ => "" }
+              _ => ""
+            }
+          }
+          let before = day_of(rows[rows.length() - 1])
+          let older : Array[base_codec::Json] = []
+          let tail : Array[base_codec::Json] = []
+          for row in rows {
+            if day_of(row) < before { older.push(row) } else { tail.push(row) }
+          }
+          if older.length() > 0 {
+            let raw = sql_db::stringify_json(base_codec::json_arr(older))
+            let digest = host_shim::sha256_hex((scope_id + "\u{0}" + before + "\u{0}" + raw).to_bytes())
+            envelope.push(("prefixBefore", base_codec::json_str(before)))
+            envelope.push(("prefixSha", base_codec::json_str(digest)))
+            restore = !same("prefix", digest)
+            extras.push(("prefixKept", base_codec::json_bool(!restore)))
+            compact.push(("rows", base_codec::json_arr(tail)))
+            continue
+          }
+        }
+        _ => ()
+      }
+    }
+    compact.push(field)
+  }
+  let encode = fn(fs : Array[(String, base_codec::Json)]) -> String {
+    serialize_usage_answer_with(UsageAnswer::{ fields: fs, profiles: ans.profiles }, sql_db::stringify_json, js_json::stringify)
+  }
+  let short = encode(compact)
+  let head = sql_db::stringify_json(base_codec::json_obj(envelope))
+  let index_sha = host_shim::sha256_hex((head + "\u{0}" + short).to_bytes())
+  let raw = if restore { encode(fields) } else { short }
+  let out = StringBuilder::new()
+  out.write_string("{\"indexSha\":\"" + index_sha + "\",")
+  out.write_string(head.slice(1, head.length() - 1))
+  for field in extras { out.write_string(",\"" + field.0 + "\":" + sql_db::stringify_json(field.1)) }
+  out.write_string(",\"rollup\":" + raw + "}")
+  Ok(out.to_string())
+}

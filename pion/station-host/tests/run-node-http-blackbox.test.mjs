@@ -9,6 +9,8 @@ import {
   BLACKBOX_DEFAULT_WEIGHT_MS,
   BLACKBOX_HEAVY_WEIGHTS_MS,
   buildBlackboxChildEnv,
+  casesOf,
+  parseArgs,
   selectBlackboxShard,
   verifyBlackboxManifestResults,
 } from "./run-node-http-blackbox.mjs";
@@ -128,6 +130,34 @@ test("verifyBlackboxManifestResults skips unrun suites on shard/filter runs (che
   );
 });
 
+test("verifyBlackboxManifestResults checks a Node test file split over several suite files case by case, each in its own suite", () => {
+  const first = "pion/station-host/tests/e2e/blackbox-http-split.test.ts";
+  const second = "pion/station-host/tests/e2e/blackbox-http-split-back.test.ts";
+  withTempManifest(
+    {
+      schema_version: 1,
+      suites: [
+        { ts_file: "station/test/split.test.ts", suite_file: first, test_names: ["bb: one", "bb: two"], status: "partial", missing_assertions: ["m"] },
+        { ts_file: "station/test/split.test.ts", suite_file: second, test_names: ["bb: back"], status: "partial", missing_assertions: ["m"] },
+      ],
+    },
+    (manifestPath) => {
+      const one = { suite: first, ok: true, passed: ["bb: one", "bb: two"], failed: [], skipped: 0 };
+      const sharded = verifyBlackboxManifestResults([one], { manifestPath, checkAll: false });
+      assert.equal(sharded.ok, true, sharded.errors.join("\n"));
+      assert.equal(sharded.checkedTests, 2);
+      const cut = { suite: second, ok: false, passed: [], failed: [], skipped: 0, timedOut: true };
+      const both = verifyBlackboxManifestResults([one, cut], { manifestPath, checkAll: true });
+      assert.equal(both.ok, false);
+      assert.deepEqual(both.errors.length, 1);
+      assert.ok(both.errors[0].includes('"bb: back"') && both.errors[0].includes(second), both.errors[0]);
+      const whole = verifyBlackboxManifestResults([one, { ...cut, ok: true, passed: ["bb: back"], timedOut: false }], { manifestPath, checkAll: true });
+      assert.equal(whole.ok, true, whole.errors.join("\n"));
+      assert.equal(whole.checkedSuites, 2);
+    },
+  );
+});
+
 test("verifyBlackboxManifestResults handles empty manifest and rejects invalid JSON", () => {
   withTempManifest({ schema_version: 1, suites: [] }, (manifestPath) => {
     const res = verifyBlackboxManifestResults([], { manifestPath, checkAll: true });
@@ -235,4 +265,48 @@ test("selectBlackboxShard covers every blackbox-http-*.test.ts suite on disk onc
     list.reduce((sum, p) => sum + (BLACKBOX_HEAVY_WEIGHTS_MS[basename(p)] ?? BLACKBOX_DEFAULT_WEIGHT_MS), 0);
   const diff = Math.abs(loadOf(s0) - loadOf(s1));
   assert.ok(diff <= BLACKBOX_DEFAULT_WEIGHT_MS * 2, `expected balanced 2-shard loads, got diff=${diff}ms`);
+});
+
+test("selectBlackboxShard covers every blackbox-http-*.test.ts suite on disk once across 0/3, 1/3 and 2/3", () => {
+  const e2eDir = join(dirname(fileURLToPath(import.meta.url)), "e2e");
+  const allSuites = readdirSync(e2eDir)
+    .filter((f) => f.startsWith("blackbox-http-") && f.endsWith(".test.ts"))
+    .sort()
+    .map((f) => join(e2eDir, f));
+
+  const shards = [0, 1, 2].map((index) => selectBlackboxShard(allSuites, { index, total: 3 }));
+  assert.equal(shards.reduce((n, s) => n + s.length, 0), allSuites.length);
+  assert.deepEqual([...new Set(shards.flat())].sort(), allSuites);
+
+  const loads = shards.map((list) =>
+    list.reduce((sum, p) => sum + (BLACKBOX_HEAVY_WEIGHTS_MS[basename(p)] ?? BLACKBOX_DEFAULT_WEIGHT_MS), 0));
+  const diff = Math.max(...loads) - Math.min(...loads);
+  assert.ok(diff <= BLACKBOX_DEFAULT_WEIGHT_MS * 2, `expected balanced 3-shard loads, got ${loads.join("/")}ms`);
+});
+
+test("casesOf maps each passed case to the Node test files (and cases) the manifest says it stands for, none else", () => {
+  const suite = "pion/station-host/tests/e2e/blackbox-http-x.test.ts";
+  const entries = [
+    { ts_file: "station/test/a.test.ts", suite_file: suite, status: "ported_new", test_names: ["bb: one"], node_cases: { "bb: one": ["n1", "n2"] } },
+    { ts_file: "station/test/b.test.ts", suite_file: suite, status: "partial", test_names: ["bb: one", "bb: two"], missing_assertions: ["x"] },
+    { ts_file: "station/test/c.test.ts", suite_file: "pion/station-host/tests/e2e/blackbox-http-y.test.ts", status: "ported_new", test_names: ["bb: one"] },
+  ];
+  const got = casesOf({ suite, passed: ["bb: one", "bb: two", "bb: three"] }, entries);
+  assert.deepEqual(got, [
+    { test: "bb: one", node_tests: [
+      { ts_file: "station/test/a.test.ts", status: "ported_new", node_cases: ["n1", "n2"] },
+      { ts_file: "station/test/b.test.ts", status: "partial", node_cases: [] },
+    ] },
+    { test: "bb: two", node_tests: [{ ts_file: "station/test/b.test.ts", status: "partial", node_cases: [] }] },
+    { test: "bb: three", node_tests: [] },
+  ]);
+});
+
+test("--json alone prints the run on stdout; --json <path> writes it there and keeps the summary", () => {
+  assert.deepEqual([parseArgs(["--json"]).jsonOut, parseArgs(["--json"]).jsonPath], [true, ""]);
+  const p = parseArgs(["--json", "/tmp/r.json", "--shard", "1/2"]);
+  assert.deepEqual([p.jsonOut, p.jsonPath, p.shard], [false, "/tmp/r.json", { index: 1, total: 2 }]);
+  assert.equal(parseArgs(["--json=/tmp/x.json"]).jsonPath, "/tmp/x.json");
+  const q = parseArgs(["--json", "--shard", "0/2"]);
+  assert.deepEqual([q.jsonOut, q.jsonPath], [true, ""]);
 });

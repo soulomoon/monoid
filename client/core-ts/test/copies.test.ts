@@ -6,10 +6,13 @@ import { test } from "node:test";
 import { linkNow, linkTarget } from "../src/asks.ts";
 import { conform } from "../src/conform.ts";
 import { copiesShown } from "../src/copies.ts";
+import { Doing } from "../src/doing.ts";
 import { holdLanguage } from "../src/i18n.ts";
 import { request } from "../src/ops.ts";
 import { shapeOf } from "../src/present.ts";
 import { parseTopic } from "../src/protocol.ts";
+import { answers, call, count } from "./helpers.ts";
+import { base, started, stationReplies, status } from "./station-fixture.ts";
 
 holdLanguage();
 const c = { now: 10 * 60_000, offsetMin: 0 };
@@ -19,6 +22,107 @@ const C = "c".repeat(64);
 
 const keeper = (station: string, name: string, o: { to?: number; at?: number | null; error?: string | null; reason?: string | null; partial?: boolean; lacking?: number }) =>
   ({ station, name, to: o.to ?? 7, at: o.at === undefined ? 8 * 60_000 : o.at, error: o.error ?? null, reason: o.reason ?? null, partial: o.partial ?? false, lacking: o.lacking ?? 0 });
+
+test("S3 snapshot versions survive projection and conformance only when present", () => {
+  const versioned = copiesShown({ backup: { s3Version: A, s3: [] } }, c);
+  assert.equal(versioned.backup.s3Version, A);
+  assert.ok("ok" in conform("StationCopies", versioned));
+  for (const s3Version of [undefined, "", null, 42, {}]) {
+    const legacy = copiesShown({ backup: { s3Version, s3: [] } }, c);
+    assert.ok(!Object.hasOwn(legacy.backup, "s3Version"));
+  }
+});
+
+test("S3 snapshot writes forward the version and refresh the overview when refused", async () => {
+  const params = { station: "ws/st", s3: [], expectedS3Version: A };
+  const pending = { key: "station.refused.copies.cleanupPending", args: { deletes: 2, legacy: 1, compaction: 3 } };
+  const held = { key: "station.refused.copies.archiveHeld", args: { n: 1 } };
+  assert.deepEqual(request("copies.setSettings", params)?.body, { s3: [], expectedS3Version: A });
+  const forced = { ...params, forceRemovePending: true, forceRemoveToken: B };
+  assert.deepEqual(request("copies.setSettings", forced)?.body, { s3: [], expectedS3Version: A, forceRemovePending: true, forceRemoveToken: B });
+  for (const invalid of [undefined, null, "", {}, 42]) {
+    assert.deepEqual(request("copies.setSettings", { ...params, expectedS3Version: invalid })?.body, { s3: [] });
+  }
+
+  const doing = new Doing();
+  doing.start("copies.setSettings", forced, 0);
+  assert.ok(!JSON.stringify(doing.value(() => false)).includes("forceRemoveToken"));
+
+  const { core, host } = await started(base());
+  try {
+    const ui = core.connect();
+    const replies = [
+      { statusCode: 409, errorCode: pending, token: B, expected: B, refresh: false },
+      { statusCode: 409, errorCode: pending, token: "", refresh: true },
+      { statusCode: 409, errorCode: held, token: B, refresh: true },
+      { statusCode: 409, errorCode: pending.key, token: B, refresh: true },
+      { statusCode: 409, refresh: true },
+      { statusCode: 409, force: true, refresh: true },
+      { statusCode: 409, errorCode: pending, token: C, expected: C, force: true, refresh: true },
+      { statusCode: 409, legacy: true, refresh: false },
+      { statusCode: 403, errorCode: pending, token: B, refresh: false },
+    ];
+    for (const [i, { statusCode, errorCode, token, expected, refresh, force, legacy }] of replies.entries()) {
+      stationReplies(host, (req) =>
+        req.method === "PUT" && new URL(req.url).pathname.endsWith("/copies/settings")
+          ? status(statusCode, { error: "raw refusal", errorCode, forceToken: token })
+          : undefined,
+      );
+      const before = count(host, "/admin/api/overview");
+      const write = force ? forced : legacy ? { station: "ws/st", s3: [] } : params;
+      call(core, ui, i + 1, "copies.setSettings", write);
+      await host.settle();
+      assert.equal(count(host, "/admin/api/overview") > before, refresh, `refresh for reply ${i + 1}`);
+      const answer = answers(host.emitted, i + 1);
+      assert.ok(answer?.error);
+      const error = answer.error as { status: number; message: string; errorCode?: unknown; forceToken?: string };
+      assert.equal(error.status, statusCode);
+      const coded = statusCode === 409 && typeof errorCode === "object";
+      assert.deepEqual(error.errorCode, coded ? errorCode : undefined);
+      assert.equal(error.forceToken, expected);
+      assert.equal(Object.hasOwn(error, "forceToken"), expected !== undefined);
+      if (coded) assert.notEqual(error.message, "raw refusal");
+    }
+  } finally {
+    core.close();
+  }
+});
+
+test("cloud backup cleanup sends one request and requires the station's acceptance", async () => {
+  const { core, host } = await started(base());
+  try {
+    const ui = core.connect();
+    const route = "/admin/api/copies/compact";
+    for (const [id, reply, expectedError] of [
+      [1, status(503, { code: "unavailable" }), "unavailable"],
+      [2, status(200, { accepted: true }), "bad_response"],
+      [3, status(202, { accepted: false }), "bad_response"],
+      [4, status(202, { accepted: true }), null],
+    ] as const) {
+      stationReplies(host, (req) => new URL(req.url).pathname === route ? reply : undefined);
+      call(core, ui, id, "copies.compact", { station: "ws/st", s3: "unused" });
+      await host.settle();
+      const answer = answers(host.emitted, id);
+      if (expectedError === null) assert.deepEqual(answer?.ok, { accepted: true });
+      else assert.equal((answer?.error as { code: string } | undefined)?.code, expectedError);
+      const posts = host.requests.filter((req) => new URL(req.url).pathname === route);
+      assert.equal(posts.length, id);
+      assert.equal(posts[id - 1]?.method, "POST");
+      assert.equal(new TextDecoder().decode(posts[id - 1]?.body ?? undefined), "{}");
+    }
+  } finally {
+    core.close();
+  }
+});
+
+test("the cleanup capability passes through a station that only sends backup settings", () => {
+  for (const flag of [true, false, undefined, "true"]) {
+    const shown = copiesShown({ manage: true, backup: { canCompact: flag, s3: [{ id: "r2" }] } }, c);
+    assert.ok(shown);
+    assert.ok("ok" in conform("StationCopies", shown));
+    assert.equal(shown.backup.canCompact, flag === true ? true : undefined);
+  }
+});
 
 test("its backups in one row: the stations up to date and since when; one not reached or behind said briefly", () => {
   const both = copiesShown({ to: 7, chats: 12, keepers: [keeper(A, "Cedar", {}), keeper(B, "Aspen", { at: 9 * 60_000 })], empty: false, manage: true, formerly: [] }, c);
@@ -211,6 +315,17 @@ const s3Target = (id: string, name: string, o: Record<string, unknown> = {}) => 
   error: null,
   reason: null,
   ...o,
+});
+
+test("S3 target options keep explicit false and default missing fields to true", () => {
+  const omitted = { id: "legacy", bucket: "synthetic-legacy" };
+  const disabled = { id: "updated", bucket: "synthetic-updated", forcePathStyle: false, includeTranscripts: false };
+  const view = copiesShown({ to: 7, backup: { mode: "manual", s3: [omitted, disabled] } }, c);
+  assert.deepEqual(view.backup.s3.map((target: { forcePathStyle: boolean; includeTranscripts: boolean }) =>
+    [target.forcePathStyle, target.includeTranscripts]), [[true, true], [false, false]]);
+  assert.deepEqual(request("copies.testS3", {
+    station: "ws1/st1", id: "updated", forcePathStyle: false, includeTranscripts: false,
+  })?.body, { id: "updated", forcePathStyle: false, includeTranscripts: false });
 });
 
 test("backup settings: S3-only, mixed station+S3, partial failure, unconfigured, manual peers, and S3 restore offer", () => {

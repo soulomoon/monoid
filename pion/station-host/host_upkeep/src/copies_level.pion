@@ -36,6 +36,10 @@ struct Known {
   // The files a same-to whole head the place keeps names, kept by the drop (places.ts `keptTargetFiles`).
   mut kept : Map[String,Bool]
   mut manifest : Option[KnownManifest]
+  // The head the place last answered it holds of this generation (places.ts `Known.head`): its digest ("" none), and
+  // its bytes where small enough to patch; the next head is put only onto it. Gone with `Known` on any failure.
+  mut head_digest : String
+  mut head : Option[Bytes]
 }
 
 // What bringing a place level found (places.ts `Levelled`): `behind` where the place holds what this station's own
@@ -51,9 +55,11 @@ struct Failed {
   unreached : Bool
 }
 
-fn ask_place(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String, request : base_codec::Json, bytes : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+fn ask_place(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String, request : base_codec::Json, bytes : Option[Bytes], meter~ : Option[host_mesh::AskMeter] = None) -> Result[host_mesh::PeerAnswer, Failed] {
+  if stop.load() != 0 { return Err(Failed::{why:"station stopping",unreached:true}) }
   let queue = host_mesh::ReplyQueue::new(1)
-  let _ = plane.ask_to(Some(ws), peer, request, bytes, host_mesh::Reply::{queue:queue,token:0L,wake:0L})
+  let reply = host_mesh::Reply::{queue:queue,token:0L,wake:0L}
+  let _ = match meter { Some(m) => plane.ask_metered(Some(ws), peer, request, bytes, reply, m); None => plane.ask_to(Some(ws), peer, request, bytes, reply) }
   // (waited for a while at most, and no longer once the station stops: its copies wait for nothing then)
   let mut waited = 0
   while waited < 600 {
@@ -67,6 +73,26 @@ fn ask_place(plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer 
   Err(Failed::{why:"peer request timed out",unreached:false})
 }
 
+fn ask_place_closing(
+  plane : host_mesh::PlaneInbox, stop : AtomicInt, ws : String, peer : String,
+  request : base_codec::Json, bytes : Option[Bytes], meter : host_mesh::AskMeter, until_us : Int64,
+) -> Result[host_mesh::PeerAnswer, Failed] {
+  let stopped = Failed::{why:"station stopping",unreached:true}
+  if stop.load() != COPIES_DRAINING || clock_monotonic_us() >= until_us { return Err(stopped) }
+  let queue = host_mesh::ReplyQueue::new(1)
+  let reply = host_mesh::Reply::{queue:queue,token:0L,wake:0L}
+  let _ = plane.ask_metered(Some(ws),peer,request,bytes,reply,meter)
+  let left = (until_us-clock_monotonic_us())/1000L
+  if left <= 0L || stop.load() != COPIES_DRAINING { return Err(stopped) }
+  let answer = queue.recv_timeout(left)
+  if stop.load() != COPIES_DRAINING || clock_monotonic_us() >= until_us { return Err(stopped) }
+  match answer {
+    Ok(Some(r)) => match r.result { Ok(a) => Ok(a); Err(e) => Err(Failed::{why:e,unreached:r.unreached}) }
+    Ok(None) => Err(Failed::{why:"station mesh stopped",unreached:true})
+    Err(_) => Err(Failed::{why:"peer request timed out",unreached:true})
+  }
+}
+
 fn req(method : String, ws : String, origin : String, more : Array[(String,base_codec::Json)]) -> base_codec::Json {
   let fields = [("method",base_codec::json_str(method)),("workspace",base_codec::json_str(ws)),("origin",base_codec::json_str(origin))]
   for f in more { fields.push(f) }
@@ -78,6 +104,9 @@ fn strs_json(xs : Array[String]) -> base_codec::Json {
   for x in xs { out.push(base_codec::json_str(x)) }
   base_codec::json_arr(out)
 }
+
+// What this station takes of heads beside whole ones (peers.ts `REPLICA_HEADS`): a head as a patch of the one it holds.
+fn replica_heads() -> Array[String] { ["patch"] }
 
 let REPLICA_COMPRESS_MIN_BYTES : Int = 1024
 let REPLICA_ZSTD_PIECE : Int = 65536
@@ -97,9 +126,8 @@ fn replica_zstd_compress_if_worth(raw : Bytes) -> (Bytes, Bool) {
 }
 
 let REPLICA_ZSTD_WINDOW_LOG_MAX : Int = 22
-let REPLICA_ZSTD_WINDOW_MAX : Int64 = 4194304L
 
-fn check_zstd_window_header(comp : Bytes) -> Result[Unit, String] {
+fn check_zstd_window_header(comp : Bytes, window_log : Int = REPLICA_ZSTD_WINDOW_LOG_MAX) -> Result[Unit, String] {
   // RFC 8878 §3.1.1.1: validate single zstd frame magic and enforce window <= 2^22 (4 MiB) before decoding.
   if comp.length() < 5 { return Err("zstd frame header too short") }
   if comp[0].to_int() != 0x28 || comp[1].to_int() != 0xB5 || comp[2].to_int() != 0x2F || comp[3].to_int() != 0xFD {
@@ -115,8 +143,8 @@ fn check_zstd_window_header(comp : Bytes) -> Result[Unit, String] {
     let exp = wd >> 3
     let mant = wd & 7
     let wlog = 10 + exp
-    if wlog > REPLICA_ZSTD_WINDOW_LOG_MAX || (wlog == REPLICA_ZSTD_WINDOW_LOG_MAX && mant > 0) {
-      return Err("zstd window exceeds max allowed size (4 MiB)")
+    if wlog > window_log || (wlog == window_log && mant > 0) {
+      return Err("zstd window exceeds max allowed size")
     }
     return Ok(())
   }
@@ -124,12 +152,12 @@ fn check_zstd_window_header(comp : Bytes) -> Result[Unit, String] {
   if fcs_flag == 2 {
     if comp.length() < 9 { return Err("zstd frame missing 4-byte content size") }
     let fcs = comp[5].to_int().to_int64() | (comp[6].to_int().to_int64() << 8) | (comp[7].to_int().to_int64() << 16) | (comp[8].to_int().to_int64() << 24)
-    if fcs > REPLICA_ZSTD_WINDOW_MAX { return Err("zstd single-segment window exceeds max allowed size (4 MiB)") }
+    if fcs > (1L << window_log) { return Err("zstd single-segment window exceeds max allowed size") }
   } else if fcs_flag == 3 {
     if comp.length() < 13 { return Err("zstd frame missing 8-byte content size") }
     let hi = comp[9].to_int().to_int64() | (comp[10].to_int().to_int64() << 8) | (comp[11].to_int().to_int64() << 16) | (comp[12].to_int().to_int64() << 24)
     let lo = comp[5].to_int().to_int64() | (comp[6].to_int().to_int64() << 8) | (comp[7].to_int().to_int64() << 16) | (comp[8].to_int().to_int64() << 24)
-    if hi != 0L || lo > REPLICA_ZSTD_WINDOW_MAX { return Err("zstd single-segment window exceeds max allowed size (4 MiB)") }
+    if hi != 0L || lo > (1L << window_log) { return Err("zstd single-segment window exceeds max allowed size") }
   }
   Ok(())
 }
@@ -188,8 +216,10 @@ fn place_held_with(
   ws : String,
   origin : String,
   on_zstd~ : (Bool) -> Unit = fn(_) { () },
+  on_patch~ : (Bool) -> Unit = fn(_) { () },
 ) -> Result[station_replica::Held, Failed] {
   let got = ask(req("replica.held", ws, origin, [("whole",base_codec::json_bool(true)),("acceptEncoding",base_codec::json_str("zstd"))]), None)?
+  on_patch(station_common::str_array_contains(json_strings(jget(got.json(), "heads")), "patch"))
   let raw_bytes = match got.bytes() { Some(b) => b; None => return Ok(station_replica::nothing_held()) }
   let enc = jstr(got.json(), "encoding")
   let advertised_zstd = station_common::str_array_contains(json_strings(jget(got.json(), "encodings")), "zstd")
@@ -336,7 +366,7 @@ fn known_from(own : station_replica::Head, held : station_replica::Held, manifes
     }
     None => (-1L, -1L, None)
   }
-  (Known::{gen:own.gen,batches:batches,files:files,others:others,unverified:unverified,unverified_gens:unverified_gens,to:to,made:made,kept:Map::new(),manifest:None}, head)
+  (Known::{gen:own.gen,batches:batches,files:files,others:others,unverified:unverified,unverified_gens:unverified_gens,to:to,made:made,kept:Map::new(),manifest:None,head_digest:"",head:None}, head)
 }
 
 fn wire_head(own : station_replica::Head, tf : Option[Map[String,Int64]], partial_of : Option[Map[String,Bool]]) -> station_replica::Head {
@@ -375,16 +405,92 @@ fn put_head_with(
   Ok(())
 }
 
-// Brings a place level with this station's own copy whose head is `own` (places.ts `level`). `sources` says where each
-// lacking file is now (the export's `sources`); `progress` is told what the place holds after each step.
-fn level_place(w : World, plane : host_mesh::PlaneInbox, stop : AtomicInt, data : String, ws : String, peer : String, own : station_replica::Head, known : Option[Known], sources : (Array[String]) -> Result[Map[String,String], String], progress : (Known, Int) -> Unit) -> Result[Levelled, Failed] {
-  let _ = w
-  level_place_with(
-    data, ws, own, known, sources, progress,
-    fn(r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] { ask_place(plane, stop, ws, peer, r, b) },
-    fn(h : station_replica::Head) -> Result[Option[Map[String,Int64]], String] { own_transcripts(data, h) },
-    station_replica::drop_files_page,
-  )
+fn answered_digest(a : host_mesh::PeerAnswer) -> Option[String] {
+  match base_codec::json_get(a.json(), "digest") { Some(Str(d)) => Some(d); _ => None }
+}
+
+// A head put to a place, what it answers it holds kept as the base of the next (places.ts `putHeadTo` over peers.ts
+// `PeerPlace.putHead`). To a place that said it takes patches and holds a base: only onto that head, as a patch of its
+// bytes where smaller (`head-patch`), else whole (`head-on`). A refusal for what it holds, a place that knows neither
+// kind (rolled back), or one answering no digest stops the levelling ("head moved") before anything is written
+// unconditionally: the next starts from what it holds. With no base, and to a place from before patches, whole.
+fn put_head_known(
+  ask : (base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed],
+  ws : String,
+  h : station_replica::Head,
+  k : Known,
+  peer_patch : Bool,
+  on_patch : (Bool) -> Unit,
+  peer_zstd~ : Bool = false,
+  on_zstd~ : (Bool) -> Unit = fn(_) { () },
+) -> Result[Unit, Failed] {
+  let raw = station_replica::head_to_bytes(h)
+  let most = station_replica::head_patch_most
+  let had_base = k.head_digest != ""
+  let base_hash = if peer_patch { k.head_digest } else { "" }
+  let base = if peer_patch { k.head } else { None }
+  k.head_digest = ""
+  k.head = None
+  let moved = fn(why : String) -> Failed { Failed::{why:"head moved: " + why,unreached:false} }
+  if !peer_patch {
+    // (a base confirmed by a place that says now it takes no heads put onto another: rolled back since; only a
+    // levelling from what it holds may put a head there unconditionally)
+    if had_base { return Err(moved("the place no longer takes heads put onto another")) }
+    put_head_with(ask, ws, h, peer_zstd=peer_zstd, on_zstd=on_zstd)?
+    return Ok(())
+  }
+  let put = fn(kind : String, more : Array[(String,base_codec::Json)], body : Bytes) -> Result[String, Failed] {
+    let fields = [("gen",base_codec::json_str(h.gen)),("kind",base_codec::json_str(kind)),("name",base_codec::json_str("head.json"))]
+    for f in more { fields.push(f) }
+    match ask(req("replica.put", ws, h.origin, fields), Some(body)) {
+      Ok(a) => match answered_digest(a) { Some(d) => Ok(d); None => Err(moved("a place taking patches answered no digest")) }
+      Err(f) if f.why.contains("head base mismatch") || f.why.contains("head patch does not apply") => Err(moved(f.why))
+      Err(f) if kind != "head" && f.why.contains("not a kind of copy") => { on_patch(false); Err(moved("the place no longer takes heads put onto another")) }
+      Err(f) => Err(f)
+    }
+  }
+  let send_whole = fn(kind : String, more : Array[(String,base_codec::Json)]) -> Result[String, Failed] {
+    if peer_zstd {
+      let (body, compressed) = replica_zstd_compress_if_worth(raw)
+      if compressed {
+        let zmore = more.copy()
+        zmore.push(("encoding",base_codec::json_str("zstd")))
+        match put(kind, zmore, body) {
+          Ok(d) => return Ok(d)
+          Err(f) if f.why.starts_with("head moved") => return Err(f)
+          Err(f) if is_encoding_fallback_error(f) => on_zstd(false)
+          Err(f) => return Err(f)
+        }
+      }
+    }
+    put(kind, more, raw)
+  }
+  let digest = if base_hash == "" { send_whole("head", [])? } else {
+    let mut done : Option[String] = None
+    match base {
+      Some(b) if raw.length() <= most => {
+        let patch = station_replica::make_patch(b, raw)
+        let (whole_body, _) = if peer_zstd { replica_zstd_compress_if_worth(raw) } else { (raw, false) }
+        let (patch_body, patch_z) = if peer_zstd { replica_zstd_compress_if_worth(patch) } else { (patch, false) }
+        if patch.length() <= most && patch_body.length() < whole_body.length() {
+          let more = [("base",base_codec::json_str(base_hash)),("target",base_codec::json_str(crypto::sha256_hex(raw))),("size",base_codec::json_int(raw.length()))]
+          let zmore = more.copy()
+          if patch_z { zmore.push(("encoding",base_codec::json_str("zstd"))) }
+          let d = match put("head-patch", zmore, patch_body) {
+            Err(f) if patch_z && f.why.contains("unsupported replica encoding") => put("head-patch", more, patch)?
+            other => other?
+          }
+          done = Some(d)
+        }
+      }
+      _ => ()
+    }
+    match done { Some(d) => d; None => send_whole("head-on", [("base",base_codec::json_str(base_hash))])? }
+  }
+  if digest != crypto::sha256_hex(raw) { return Err(moved("the place holds another head than the one put")) }
+  k.head_digest = digest
+  if raw.length() <= most { k.head = Some(raw) }
+  Ok(())
 }
 
 fn level_place_with(
@@ -399,15 +505,21 @@ fn level_place_with(
   drop_page_size : Int = station_replica::drop_files_page,
   peer_zstd~ : Bool = false,
   on_zstd~ : (Bool) -> Unit = fn(_) { () },
+  peer_patch~ : Bool = false,
+  on_patch~ : (Bool) -> Unit = fn(_) { () },
+  include_transcripts~ : Bool = true,
+  allow_encoding_fallback~ : Bool = true,
 ) -> Result[Levelled, Failed] {
   let origin = own.origin
-  let mut use_zstd = peer_zstd
-  let set_zstd = fn(z : Bool) -> Unit { use_zstd = z; on_zstd(z) }
+  let mut use_zstd = peer_zstd && allow_encoding_fallback
+  let set_zstd = fn(z : Bool) -> Unit { use_zstd = z && allow_encoding_fallback; on_zstd(z) }
+  let mut use_patch = peer_patch
+  let set_patch = fn(p : Bool) -> Unit { use_patch = p; on_patch(p) }
   let mut initial : Option[station_replica::Head] = None
   let k = match known {
     Some(k) if k.gen == own.gen => k
     _ => {
-      let held = place_held_with(ask, ws, origin, on_zstd=set_zstd)?
+      let held = place_held_with(ask, ws, origin, on_zstd=set_zstd, on_patch=set_patch)?
       if behind(own, held) { return Ok(Behind) }
       let (k, h) = known_from(own, held, fn(m : String) -> Result[(Map[String,Int64], Array[String]), String] { place_manifest_with(ask, ws, origin, m) })
       initial = h
@@ -447,12 +559,15 @@ fn level_place_with(
     }
   }
   let all_tf = tf.unwrap_or(Map::new())
+  // (the transcripts this place is to hold: none for a keeper station, which holds the chats alone, places.ts `ownTf`;
+  // the head it is put still names them all, so a copy at the same head never conflicts)
+  let own_tf : Map[String,Int64] = if include_transcripts { all_tf } else { Map::new() }
   // (the chats' own files first, then the transcripts: a transcript a file also names is the chat's)
   let lacking_chat : Array[String] = []
   let lacking_tr : Array[String] = []
   let mut wanted = 0
   for h in own.files.keys() { wanted += 1; if !k.files.contains(h) { lacking_chat.push(h) } }
-  for h in all_tf.keys() { if own.files.contains(h) { continue }; wanted += 1; if !k.files.contains(h) { lacking_tr.push(h) } }
+  for h in own_tf.keys() { if own.files.contains(h) { continue }; wanted += 1; if !k.files.contains(h) { lacking_tr.push(h) } }
   let asked : Array[String] = []
   for h in lacking_chat { asked.push(h) }
   for h in lacking_tr { asked.push(h) }
@@ -478,10 +593,10 @@ fn level_place_with(
     progress(k, uploaded)
     Ok(())
   }
-  for h in lacking_chat { send(h, all_tf.contains(h))? }
+  for h in lacking_chat { send(h, own_tf.contains(h))? }
   // (the chats as far as they go now, before the transcripts still to send: a head naming only those held, partial)
   if sendable_tr > 0 && k.to != own.to {
-    put_head_with(ask, ws, wire_head(own, tf, Some(k.files)), peer_zstd=use_zstd, on_zstd=set_zstd)?
+    put_head_known(ask, ws, wire_head(own, tf, Some(k.files)), k, use_patch, set_patch, peer_zstd=use_zstd, on_zstd=set_zstd)?
     k.to = own.to
     k.made = -1L
     k.kept = Map::new()
@@ -513,7 +628,8 @@ fn level_place_with(
             k.to = own.to
             k.made = own.made
             add_all(k.kept, t.files)
-            add_all(k.kept, ttf)
+            // (without transcripts, those this station's head names are not kept for the target's: they go)
+            for x in ttf.keys() { if include_transcripts || !all_tf.contains(x) { k.kept.set(x, true) } }
           }
           _ => return Err(fail("head conflict: existing same-to full head does not cover incoming head"))
         }
@@ -527,7 +643,7 @@ fn level_place_with(
     _ => ()
   }
   if !preserve && (k.to != own.to || k.made != own.made || self_unverified) {
-    put_head_with(ask, ws, wire_head(own, tf, None), peer_zstd=use_zstd, on_zstd=set_zstd)?
+    put_head_known(ask, ws, wire_head(own, tf, None), k, use_patch, set_patch, peer_zstd=use_zstd, on_zstd=set_zstd)?
     k.to = own.to
     k.made = own.made
     k.kept = Map::new()
@@ -541,7 +657,7 @@ fn level_place_with(
   let old_files : Array[String] = []
   if !k.unverified && k.files.length() > wanted - missing {
     for f in k.files.keys() {
-      if !own.files.contains(f) && !all_tf.contains(f) && !k.others.contains(f) && !k.kept.contains(f) { old_files.push(f) }
+      if !own.files.contains(f) && !own_tf.contains(f) && !k.others.contains(f) && !k.kept.contains(f) { old_files.push(f) }
     }
   }
   let mut at = 0
@@ -549,7 +665,10 @@ fn level_place_with(
     let end = if at + drop_page_size < old_files.length() { at + drop_page_size } else { old_files.length() }
     let page : Array[String] = []
     for i in at..<end { page.push(old_files[i]) }
-    let _ = ask(req("replica.drop", ws, origin, [("gen",base_codec::json_str(own.gen)),("batches",strs_json(old_batches)),("files",strs_json(page))]), None)?
+    let fields = [("gen",base_codec::json_str(own.gen)),("batches",strs_json(old_batches)),("files",strs_json(page))]
+    // (the transcripts the current generation names go too: a keeper holds the chats alone, places.ts `dropOpts`)
+    if !include_transcripts { fields.push(("allowCurrentGenTranscripts",base_codec::json_bool(true))) }
+    let _ = ask(req("replica.drop", ws, origin, fields), None)?
     for b in old_batches { let _ = k.batches.remove(b) }
     old_batches.clear()
     for f in page { let _ = k.files.remove(f) }

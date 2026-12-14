@@ -1,0 +1,428 @@
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "views"
+
+fn ctu_must(cond : Bool, msg : String) -> Unit {
+  if !cond { panic("chat_targeted_update_test: " + msg) }
+}
+
+fn ctu_core(rt : effect::Runtime, s : sqlite_shell::SqliteShell, name : String) -> ClientCore {
+  ts_core(rt, s, name)
+}
+
+fn ctu_upsert(core : ClientCore, st : String, payload : base_codec::Json, replace : Bool = false) -> ChatPut {
+  match sql::Burst::new(core.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[ChatPut] {
+    upsert_chat_change_in_burst(b, st, payload, core.station_searches, replace=replace, need_counts=views::CountRead::Window(false))
+  }) {
+    sql::SqlResult::Ok(put) => put
+    sql::SqlResult::Err(e) => panic("ctu_upsert failed: " + e.to_string())
+  }
+}
+
+fn ctu_snapshot_state(db : sql::Sql, st : String, arch : Int, cid : String) -> String {
+  let chat_rows = match db.all(
+    "SELECT station, id, archived, ord, thread, session, client_key, last_active, pinned_at, unread, mine, running, tone, asks, desk, json, state, watched, waiting, made, hidden, led, title, archived_mark, archived_at, project, origin_thread FROM chat WHERE station = ? AND archived = ? AND id = ?",
+    params=[base_codec::json_str(st), base_codec::json_int(arch), base_codec::json_str(cid)],
+  ) {
+    sql::SqlResult::Ok(r) => r
+    sql::SqlResult::Err(e) => panic("read chat failed: " + e.to_string())
+  }
+  let counts_rows = match db.all(
+    "SELECT station, project, project_null, mine, hidden, watched, unread, n, run, group_run, asks, done, alert, waiting, active FROM chat_counts WHERE station = ? ORDER BY project, project_null, mine, hidden, watched, unread",
+    params=[base_codec::json_str(st)],
+  ) {
+    sql::SqlResult::Ok(r) => r
+    sql::SqlResult::Err(e) => panic("read chat_counts failed: " + e.to_string())
+  }
+  let tag_rows = match db.all(
+    "SELECT tag, pinned_at, last_active, station, ord, id, archived, mine, hidden, led, watched, thread, session, project, state, tone, asks, unread, archived_at, archived_mark FROM chat_tag WHERE station = ? AND archived = ? AND id = ? ORDER BY tag",
+    params=[base_codec::json_str(st), base_codec::json_int(arch), base_codec::json_str(cid)],
+  ) {
+    sql::SqlResult::Ok(r) => r
+    sql::SqlResult::Err(e) => panic("read chat_tag failed: " + e.to_string())
+  }
+  let agent_rows = match db.all(
+    "SELECT station, session, archived, id FROM chat_agent WHERE station = ? AND archived = ? AND id = ? ORDER BY session",
+    params=[base_codec::json_str(st), base_codec::json_int(arch), base_codec::json_str(cid)],
+  ) {
+    sql::SqlResult::Ok(r) => r
+    sql::SqlResult::Err(e) => panic("read chat_agent failed: " + e.to_string())
+  }
+  let find_rows = match db.all(
+    "SELECT station, id, key, last_active FROM chat_find WHERE station = ? AND id = ? ORDER BY station, id",
+    params=[base_codec::json_str(st), base_codec::json_str(cid)],
+  ) {
+    sql::SqlResult::Ok(r) => r
+    sql::SqlResult::Err(e) => panic("read chat_find failed: " + e.to_string())
+  }
+  let wrap = fn(rs : Array[Array[base_codec::Json]]) -> base_codec::Json {
+    let out : Array[base_codec::Json] = []
+    for r in rs { out.push(base_codec::json_arr(r)) }
+    base_codec::json_arr(out)
+  }
+  base_codec::json_stringify(base_codec::json_obj([
+    ("chat", wrap(chat_rows)),
+    ("counts", wrap(counts_rows)),
+    ("tags", wrap(tag_rows)),
+    ("agents", wrap(agent_rows)),
+    ("find", wrap(find_rows)),
+  ]))
+}
+
+fn ctu_force_full_upsert(core : ClientCore, st : String, payload : base_codec::Json, replace : Bool = false) -> ChatPut {
+  // Temporarily clear `made` to 0 so `pick_targeted_chat_update` falls back to `sql_chat_upsert()`,
+  // after recording old `made` so we can compare full `sql_chat_upsert()` output on a parallel DB.
+  // Note: on a parallel DB where `made` is 5/-5, we want `sql_chat_upsert()` to flip 5 <-> -5 identically,
+  // so we invoke `upsert_chat_change_in_burst` with a 10-column `prior` (length < 25) which forces `sql_chat_upsert()`
+  // without altering `chat.made` in SQLite!
+  let cid = j_str(payload, "id")
+  let arch = if replace { 1 } else { match base_codec::json_get(payload, "archived") {
+    Some(base_codec::Json::Bool(true)) => 1
+    Some(base_codec::Json::Obj(_)) => 1
+    Some(base_codec::Json::Num(v, _)) => if v != 0.0 { 1 } else { 0 }
+    _ => 0
+  } }
+  match sql::Burst::new(core.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[ChatPut] {
+    let prior = match b.all("SELECT ord, unread, mine, pinned_at, running, tone, asks, desk, json, NULL FROM chat WHERE station = ? AND archived = ? AND id = ?", params=[base_codec::json_str(st), base_codec::json_int(arch), base_codec::json_str(cid)]) {
+      sql::SqlResult::Ok(rows) => if rows.length() > 0 { Some(rows[0]) } else { None }
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    }
+    upsert_chat_change_in_burst(b, st, payload, core.station_searches, prior=prior, replace=replace, need_counts=views::CountRead::Skip)
+  }) {
+    sql::SqlResult::Ok(put) => put
+    sql::SqlResult::Err(e) => panic("ctu_force_full_upsert failed: " + e.to_string())
+  }
+}
+
+fn ctu_ran_slice(s : sqlite_shell::SqliteShell, from : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in from..<s.ran.length() { out.push(s.ran[i]) }
+  out
+}
+
+fn ctu_has_stmt(stmts : Array[String], want : String) -> Bool {
+  for st in stmts { if st == want { return true } }
+  false
+}
+
+fn ctu_has_insert_chat(stmts : Array[String]) -> Bool {
+  for st in stmts { if st.starts_with("INSERT INTO chat ") { return true } }
+  false
+}
+
+fn ctu_has_any_targeted(stmts : Array[String]) -> Bool {
+  for st in stmts { if st.starts_with("UPDATE chat SET json = ?1,") { return true } }
+  false
+}
+
+fn ctu_base_payload(
+  last_active : Int64 = 1000L,
+  preview : String = "hello",
+  unread : Option[Bool] = Some(false),
+  agents : Array[base_codec::Json] = [],
+  tags : Array[String] = ["red"],
+  title : String = "Main Chat",
+  project : Option[String] = Some("Alpha"),
+  pinned : Option[Int64] = None,
+  hidden : Bool = false,
+  led : Bool = false,
+  ord : Double = 1.0,
+  thread : Int = 42,
+  session : String = "sess-1",
+  client_key : String = "ck-1",
+  desk : Bool = false,
+  mine : Bool = true,
+  origin_thread : Option[Int] = None,
+  archived_obj : Option[base_codec::Json] = None,
+) -> base_codec::Json {
+  let tag_arr : Array[base_codec::Json] = []
+  for t in tags { tag_arr.push(base_codec::json_str(t)) }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str("c-1")),
+    ("ord", base_codec::json_num(ord)),
+    ("thread", base_codec::json_int(thread)),
+    ("session", base_codec::json_str(session)),
+    ("clientKey", base_codec::json_str(client_key)),
+    ("lastActiveAt", base_codec::json_int64(last_active)),
+    ("mine", base_codec::json_bool(mine)),
+    ("desk", base_codec::json_bool(desk)),
+    ("hidden", base_codec::json_bool(hidden)),
+    ("title", base_codec::json_str(title)),
+    ("tags", base_codec::json_arr(tag_arr)),
+    ("agents", base_codec::json_arr(agents)),
+    ("last", base_codec::json_obj([("text", base_codec::json_str(preview))])),
+  ]
+  match unread {
+    Some(u) => fields.push(("unread", base_codec::json_bool(u)))
+    None => fields.push(("unread", base_codec::json_null()))
+  }
+  match project {
+    Some(p) => fields.push(("project", base_codec::json_str(p)))
+    None => ()
+  }
+  match pinned {
+    Some(p) => fields.push(("pinned", base_codec::json_int64(p)))
+    None => ()
+  }
+  if led {
+    fields.push(("opener", base_codec::json_obj([("led", base_codec::json_bool(true))])))
+  }
+  match origin_thread {
+    Some(ot) => fields.push(("origin", base_codec::json_obj([("thread", base_codec::json_int(ot))])))
+    None => ()
+  }
+  match archived_obj {
+    Some(ao) => fields.push(("archived", ao))
+    None => ()
+  }
+  base_codec::json_obj(fields)
+}
+
+test "targeted chat UPDATE: all 6 templates match full sql_chat_upsert 100% across chat, counts, tags, agents, find" {
+  let rt = effect::Runtime::new()
+  let s_fast = sqlite_shell::SqliteShell::new(rt)
+  let s_full = sqlite_shell::SqliteShell::new(rt)
+  let c_fast = ctu_core(rt, s_fast, "ctu-fast")
+  let c_full = ctu_core(rt, s_full, "ctu-full")
+  let st = TS_ST
+
+  // Initial insert (new row -> must use INSERT INTO chat).
+  let init = ctu_base_payload()
+  let from0 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, init)
+  let _ = ctu_force_full_upsert(c_full, st, init)
+  let stmts0 = ctu_ran_slice(s_fast, from0)
+  ctu_must(ctu_has_insert_chat(stmts0), "initial insert must use INSERT INTO chat")
+  ctu_must(!ctu_has_any_targeted(stmts0), "initial insert must not use targeted UPDATE")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "initial state parity")
+
+  // Template 1: json-only change (preview + tags + non-running agent key).
+  let idle_agent = base_codec::json_obj([("key", base_codec::json_str("ag-1")), ("process", base_codec::json_str("idle"))])
+  let p1 = ctu_base_payload(preview="updated preview", tags=["red", "blue"], agents=[idle_agent])
+  let from1 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, p1)
+  let _ = ctu_force_full_upsert(c_full, st, p1)
+  let stmts1 = ctu_ran_slice(s_fast, from1)
+  ctu_must(ctu_has_stmt(stmts1, sql_chat_update_json), "template 1 (json-only) must fire")
+  ctu_must(!ctu_has_insert_chat(stmts1), "template 1 must not INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "template 1 parity")
+
+  // Template 2: json + last_active (also verifies made flips -5 -> 5).
+  let p2 = ctu_base_payload(last_active=2000L, preview="active bumped", tags=["red", "blue"], agents=[idle_agent])
+  let from2 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, p2)
+  let _ = ctu_force_full_upsert(c_full, st, p2)
+  let stmts2 = ctu_ran_slice(s_fast, from2)
+  ctu_must(ctu_has_stmt(stmts2, sql_chat_update_json_active), "template 2 (json+last_active) must fire")
+  ctu_must(!ctu_has_insert_chat(stmts2), "template 2 must not INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "template 2 parity")
+
+  // Template 3: json + state/running/waiting/tone/asks.
+  let run_agent = base_codec::json_obj([("key", base_codec::json_str("ag-1")), ("process", base_codec::json_str("running"))])
+  let p3 = ctu_base_payload(last_active=2000L, preview="agent running", tags=["red", "blue"], agents=[run_agent])
+  let from3 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, p3)
+  let _ = ctu_force_full_upsert(c_full, st, p3)
+  let stmts3 = ctu_ran_slice(s_fast, from3)
+  ctu_must(ctu_has_stmt(stmts3, sql_chat_update_json_status), "template 3 (json+status) must fire")
+  ctu_must(!ctu_has_insert_chat(stmts3), "template 3 must not INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "template 3 parity")
+
+  // Template 4: json + last_active + state/running/waiting/tone/asks.
+  let fail_agent = base_codec::json_obj([("key", base_codec::json_str("ag-1")), ("process", base_codec::json_str("failed"))])
+  let p4 = ctu_base_payload(last_active=3000L, preview="agent failed", tags=["red", "blue"], agents=[fail_agent])
+  let from4 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, p4)
+  let _ = ctu_force_full_upsert(c_full, st, p4)
+  let stmts4 = ctu_ran_slice(s_fast, from4)
+  ctu_must(ctu_has_stmt(stmts4, sql_chat_update_json_active_status), "template 4 (json+active+status) must fire")
+  ctu_must(!ctu_has_insert_chat(stmts4), "template 4 must not INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "template 4 parity")
+
+  // Reset status to idle with tone=None before testing unread-only templates (so tone doesn't also flip).
+  let p4b = ctu_base_payload(last_active=3000L, preview="idle again", unread=Some(false), tags=["red", "blue"], agents=[idle_agent], mine=false)
+  let _ = ctu_upsert(c_fast, st, p4b)
+  let _ = ctu_force_full_upsert(c_full, st, p4b)
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "reset parity")
+
+  // Template 5: json + unread (mine=false so tone stays None).
+  let p5 = ctu_base_payload(last_active=3000L, preview="marked unread", unread=Some(true), tags=["red", "blue"], agents=[idle_agent], mine=false)
+  let from5 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, p5)
+  let _ = ctu_force_full_upsert(c_full, st, p5)
+  let stmts5 = ctu_ran_slice(s_fast, from5)
+  ctu_must(ctu_has_stmt(stmts5, sql_chat_update_json_unread), "template 5 (json+unread) must fire")
+  ctu_must(!ctu_has_insert_chat(stmts5), "template 5 must not INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "template 5 parity")
+
+  // Template 6: json + last_active + unread.
+  let p6 = ctu_base_payload(last_active=4000L, preview="marked read+active", unread=Some(false), tags=["red", "blue"], agents=[idle_agent], mine=false)
+  let from6 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, p6)
+  let _ = ctu_force_full_upsert(c_full, st, p6)
+  let stmts6 = ctu_ran_slice(s_fast, from6)
+  ctu_must(ctu_has_stmt(stmts6, sql_chat_update_json_active_unread), "template 6 (json+active+unread) must fire")
+  ctu_must(!ctu_has_insert_chat(stmts6), "template 6 must not INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "template 6 parity")
+
+  s_fast.dispose()
+  s_full.dispose()
+}
+
+test "targeted chat UPDATE: fallbacks (made!=5/-5, moved, status+unread, and all 15 stable columns)" {
+  let rt = effect::Runtime::new()
+  let s_fast = sqlite_shell::SqliteShell::new(rt)
+  let s_full = sqlite_shell::SqliteShell::new(rt)
+  let c_fast = ctu_core(rt, s_fast, "ctu-fb-fast")
+  let c_full = ctu_core(rt, s_full, "ctu-fb-full")
+  let st = TS_ST
+
+  let base = ctu_base_payload()
+  let _ = ctu_upsert(c_fast, st, base)
+  let _ = ctu_force_full_upsert(c_full, st, base)
+
+  // 1) Legacy row with made = 0 must fall back to INSERT INTO chat and upgrade made -> 5.
+  let _ = c_fast.db.run("UPDATE chat SET made = 0 WHERE station = ? AND archived = 0 AND id = 'c-1'", params=[base_codec::json_str(st)])
+  let _ = c_full.db.run("UPDATE chat SET made = 0 WHERE station = ? AND archived = 0 AND id = 'c-1'", params=[base_codec::json_str(st)])
+  let from_leg = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, ctu_base_payload(preview="legacy upgrade"))
+  let _ = ctu_force_full_upsert(c_full, st, ctu_base_payload(preview="legacy upgrade"))
+  let stmts_leg = ctu_ran_slice(s_fast, from_leg)
+  ctu_must(ctu_has_insert_chat(stmts_leg), "made=0 must fall back to INSERT INTO chat")
+  ctu_must(!ctu_has_any_targeted(stmts_leg), "made=0 must not use targeted UPDATE")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "made=0 fallback parity")
+
+  // 2) Simultaneous unread + status change (mine=true: unread=true flips tone->done) falls back to INSERT INTO chat.
+  let from_both = s_fast.ran.length()
+  let p_both = ctu_base_payload(preview="unread+tone", unread=Some(true))
+  let _ = ctu_upsert(c_fast, st, p_both)
+  let _ = ctu_force_full_upsert(c_full, st, p_both)
+  let stmts_both = ctu_ran_slice(s_fast, from_both)
+  ctu_must(ctu_has_insert_chat(stmts_both), "status+unread must fall back to INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "status+unread parity")
+
+  // 3) Stable column changes must each fall back to INSERT INTO chat and match full upsert 100%.
+  let watch_agent = base_codec::json_obj([("key", base_codec::json_str("ag-w")), ("process", base_codec::json_str("idle")), ("watch", base_codec::json_obj([("names", base_codec::json_arr([base_codec::json_str("w1")]))]))])
+  let stable_cases : Array[(String, base_codec::Json)] = [
+    ("title", ctu_base_payload(preview="s1", unread=Some(true), title="Renamed")),
+    ("project", ctu_base_payload(preview="s2", unread=Some(true), title="Renamed", project=Some("Beta"))),
+    ("pinned_at", ctu_base_payload(preview="s3", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L))),
+    ("hidden", ctu_base_payload(preview="s4", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true)),
+    ("led", ctu_base_payload(preview="s5", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true)),
+    ("watched", ctu_base_payload(preview="s6", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent])),
+    ("ord", ctu_base_payload(preview="s7", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5)),
+    ("thread", ctu_base_payload(preview="s8", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5, thread=43)),
+    ("session", ctu_base_payload(preview="s9", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5, thread=43, session="sess-2")),
+    ("client_key", ctu_base_payload(preview="s10", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5, thread=43, session="sess-2", client_key="ck-2")),
+    ("desk", ctu_base_payload(preview="s11", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5, thread=43, session="sess-2", client_key="ck-2", desk=true)),
+    ("origin_thread", ctu_base_payload(preview="s12", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5, thread=43, session="sess-2", client_key="ck-2", desk=true, origin_thread=Some(77))),
+    ("mine", ctu_base_payload(preview="s13", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5, thread=43, session="sess-2", client_key="ck-2", desk=true, origin_thread=Some(77), mine=false)),
+  ]
+  for pair in stable_cases {
+    let from_sc = s_fast.ran.length()
+    let _ = ctu_upsert(c_fast, st, pair.1)
+    let _ = ctu_force_full_upsert(c_full, st, pair.1)
+    let stmts_sc = ctu_ran_slice(s_fast, from_sc)
+    ctu_must(ctu_has_insert_chat(stmts_sc), "stable col " + pair.0 + " change must fall back to INSERT INTO chat")
+    ctu_must(!ctu_has_any_targeted(stmts_sc), "stable col " + pair.0 + " must not use targeted UPDATE")
+    ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "stable col " + pair.0 + " parity")
+  }
+
+  // 4) Archived row: archived_mark and archived_at change fallback + json-only targeted update on archived row.
+  let arch1 = ctu_base_payload(preview="a1", archived_obj=Some(base_codec::json_obj([("at", base_codec::json_int64(5000L))])))
+  let _ = ctu_upsert(c_fast, st, arch1, replace=true)
+  let _ = ctu_force_full_upsert(c_full, st, arch1, replace=true)
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 1, "c-1") == ctu_snapshot_state(c_full.db, st, 1, "c-1"), "archived init parity")
+  let arch2 = ctu_base_payload(preview="a2", archived_obj=Some(base_codec::json_obj([("at", base_codec::json_int64(5000L))])))
+  let from_a2 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, arch2, replace=true)
+  let _ = ctu_force_full_upsert(c_full, st, arch2, replace=true)
+  ctu_must(ctu_has_stmt(ctu_ran_slice(s_fast, from_a2), sql_chat_update_json), "archived json-only must use template 1")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 1, "c-1") == ctu_snapshot_state(c_full.db, st, 1, "c-1"), "archived json-only parity")
+  let arch3 = ctu_base_payload(preview="a3", archived_obj=Some(base_codec::json_obj([("at", base_codec::json_int64(6000L))])))
+  let from_a3 = s_fast.ran.length()
+  let _ = ctu_upsert(c_fast, st, arch3, replace=true)
+  let _ = ctu_force_full_upsert(c_full, st, arch3, replace=true)
+  ctu_must(ctu_has_insert_chat(ctu_ran_slice(s_fast, from_a3)), "archived_at change must fall back to INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 1, "c-1") == ctu_snapshot_state(c_full.db, st, 1, "c-1"), "archived_at fallback parity")
+
+  // 5) `moved` table blocks targeted UPDATE identically to sql_chat_upsert().
+  ctu_must(c_fast.db.run("INSERT OR REPLACE INTO moved (station, session, there_station) VALUES (?, 'sess-2', 'other/st')", params=[base_codec::json_str(st)]) is sql::SqlResult::Ok(_), "seed moved fast")
+  ctu_must(c_full.db.run("INSERT OR REPLACE INTO moved (station, session, there_station) VALUES (?, 'sess-2', 'other/st')", params=[base_codec::json_str(st)]) is sql::SqlResult::Ok(_), "seed moved full")
+  let moved_p = ctu_base_payload(preview="blocked by moved", unread=Some(true), title="Renamed", project=Some("Beta"), pinned=Some(9999L), hidden=true, led=true, agents=[watch_agent], ord=2.5, thread=43, session="sess-2", client_key="ck-2", desk=true, origin_thread=Some(77), mine=false)
+  let from_mv = s_fast.ran.length()
+  let put_fast = ctu_upsert(c_fast, st, moved_p)
+  let put_full = ctu_force_full_upsert(c_full, st, moved_p)
+  ctu_must(!put_fast.changed && !put_full.changed, "moved must block write (changed=false)")
+  ctu_must(ctu_has_stmt(ctu_ran_slice(s_fast, from_mv), sql_chat_update_json), "moved check runs on targeted UPDATE path")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "moved parity")
+
+  s_fast.dispose()
+  s_full.dispose()
+}
+
+test "targeted chat UPDATE: batch chat_rows_known_in_burst (Window & TagWindow + archived) and VM step reduction" {
+  let rt = effect::Runtime::new()
+  let s_fast = sqlite_shell::SqliteShell::new(rt)
+  let s_full = sqlite_shell::SqliteShell::new(rt)
+  let c_fast = ctu_core(rt, s_fast, "ctu-batch-fast")
+  let c_full = ctu_core(rt, s_full, "ctu-batch-full")
+  let st = TS_ST
+  // Seed one active row and one archived row in both DBs.
+  let active_init = ctu_base_payload(preview="init-active")
+  let arch_init = ctu_base_payload(preview="init-arch", archived_obj=Some(base_codec::json_obj([("at", base_codec::json_int64(5000L))])))
+  let _ = ctu_upsert(c_fast, st, active_init)
+  let _ = ctu_force_full_upsert(c_full, st, active_init)
+  let _ = ctu_upsert(c_fast, st, arch_init, replace=true)
+  let _ = ctu_force_full_upsert(c_full, st, arch_init, replace=true)
+
+  // Batch update via chat_rows_known_in_burst with TagWindow count_read enabled.
+  c_fast.events.count_read = Some(fn(_st : String) -> views::CountRead { views::CountRead::TagWindow })
+  let active_upd = ctu_base_payload(preview="batch-active-upd")
+  let arch_upd = ctu_base_payload(preview="batch-arch-upd", archived_obj=Some(base_codec::json_obj([("at", base_codec::json_int64(5000L))])))
+  let from_fast = s_fast.ran.length()
+  match sql::Burst::new(c_fast.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    let known = match c_fast.events.chat_rows_known_in_burst(b, [active_upd, arch_upd]) {
+      sql::SqlResult::Ok(k) => k
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    }
+    let put_a = match upsert_chat_change_in_burst(b, st, active_upd, c_fast.station_searches, known=Some(known), need_counts=views::CountRead::TagWindow) {
+      sql::SqlResult::Ok(p) => p
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    }
+    ctu_must(put_a.counts.is_some(), "TagWindow old_count_row preserved with appended target columns")
+    match upsert_chat_change_in_burst(b, st, arch_upd, c_fast.station_searches, replace=true, known=Some(known), need_counts=views::CountRead::TagWindow) {
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    }
+  }) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("batch tx failed: " + e.to_string())
+  }
+  let from_full = s_full.ran.length()
+  let _ = ctu_force_full_upsert(c_full, st, active_upd)
+  let _ = ctu_force_full_upsert(c_full, st, arch_upd, replace=true)
+
+  let fast_stmts = ctu_ran_slice(s_fast, from_fast)
+  ctu_must(ctu_has_stmt(fast_stmts, sql_chat_update_json), "batch path must hit targeted UPDATE")
+  ctu_must(!ctu_has_insert_chat(fast_stmts), "batch path must not INSERT INTO chat")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 0, "c-1") == ctu_snapshot_state(c_full.db, st, 0, "c-1"), "batch active parity")
+  ctu_must(ctu_snapshot_state(c_fast.db, st, 1, "c-1") == ctu_snapshot_state(c_full.db, st, 1, "c-1"), "batch archived parity")
+
+  // Verify SQLite VM steps for targeted json-only UPDATE are dramatically lower than full INSERT INTO chat.
+  let mut fast_write_steps = 0L
+  for i in from_fast..<s_fast.ran.length() {
+    if s_fast.ran[i] == sql_chat_update_json { fast_write_steps += s_fast.ran_steps[i] }
+  }
+  let mut full_write_steps = 0L
+  for i in from_full..<s_full.ran.length() {
+    if s_full.ran[i].starts_with("INSERT INTO chat ") { full_write_steps += s_full.ran_steps[i] }
+  }
+  ctu_must(fast_write_steps > 0L && full_write_steps > fast_write_steps * 3L, "VM steps must drop >3x: fast=" + fast_write_steps.to_string() + " full=" + full_write_steps.to_string())
+
+  s_fast.dispose()
+  s_full.dispose()
+}

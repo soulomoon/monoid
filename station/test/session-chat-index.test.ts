@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { Store } from "../src/store/store.ts";
-import { ccSessionReady, CcIndexPreparation } from "./reference/backfill/cc-thread-index.ts";
-import { indexedSessionChat, installSessionChatIndex, SESSION_CHAT_INDEXED, SESSION_CHAT_MANY, SESSION_CHAT_SMALL,
+import { addLetterColumn, addListState, SCHEMA } from "../src/store/schema.ts";
+import { ccSessionReady, CcIndexPreparation, installCcIndex } from "./reference/backfill/cc-thread-index.ts";
+import { indexedSessionChat, installCcAndSessionChatIndexes, installSessionChatIndex, SESSION_CHAT_INDEXED, SESSION_CHAT_MANY, SESSION_CHAT_SMALL,
   SessionChatPreparation, sessionChatReady } from "./reference/backfill/session-chat-index.ts";
 
 function prepare(store: Store, session: string, limit = 8): number {
@@ -146,6 +147,22 @@ test("copy destination tracking alone does not prepare chat names", () => {
 test("installing name ordering keeps copy rows from an older station", () => {
   const store = Store.open(":memory:"), db = store.db;
   try {
+    const schema = (d: DatabaseSync) => d.prepare(`SELECT name,sql FROM sqlite_schema
+      WHERE name GLOB 'cc_*' OR name GLOB 'session_chat_*' ORDER BY name`).all();
+    const older = new DatabaseSync(":memory:");
+    try {
+      older.exec(SCHEMA);
+      addLetterColumn(older);
+      addListState(older);
+      // Fail after both markers exist. The old installers must still be able to start from scratch.
+      older.exec("CREATE TABLE session_chat_rows (blocker)");
+      assert.throws(() => installCcAndSessionChatIndexes(older), /session_chat_rows already exists/);
+      older.exec("DROP TABLE session_chat_rows");
+      assert.deepEqual(schema(older), []);
+      installCcIndex(older);
+      installSessionChatIndex(older);
+      assert.deepEqual(schema(older), schema(db));
+    } finally { older.close(); }
     const thread = store.openThread("slack", "C", "before-upgrade", null, null).id;
     store.joinThread(thread, "s", "c");
     const work = new CcIndexPreparation();
@@ -156,7 +173,8 @@ test("installing name ordering keeps copy rows from an older station", () => {
       ALTER TABLE cc_session_rows DROP COLUMN name_present; ALTER TABLE cc_session_rows DROP COLUMN name_has_last;
       ALTER TABLE cc_session_rows DROP COLUMN name_last_at; ALTER TABLE cc_session_rows DROP COLUMN name_created_at`);
     const before = db.prepare("SELECT session,thread,surface,created_at,last_at FROM cc_session_rows").all();
-    installSessionChatIndex(db);
+    assert.ok(before.length > 0);
+    installCcAndSessionChatIndexes(db);
     assert.deepEqual(db.prepare("SELECT session,thread,surface,created_at,last_at FROM cc_session_rows").all(), before);
     assert.equal(ccSessionReady(db, "s"), true);
     prepare(store, "s");
@@ -407,9 +425,12 @@ test("an incompatible session chat index is neither read nor prepared", () => {
     installSessionChatIndex(db);
     db.prepare("UPDATE session_chat_meta SET version=2 WHERE id=1").run();
     assert.throws(() => installSessionChatIndex(db), /incompatible/);
+    assert.throws(() => installCcAndSessionChatIndexes(db), /session chat index version 2 is incompatible/);
     assert.throws(() => sessionChatReady(db, "s"), /incompatible/);
     assert.throws(() => new SessionChatPreparation().step(db, "s"), /incompatible/);
     assert.equal(db.prepare("SELECT count(*) AS n FROM session_chat_scopes").get()?.n, 0);
+    db.exec("UPDATE cc_index_meta SET version=2 WHERE id=1");
+    assert.throws(() => installCcAndSessionChatIndexes(db), /copy destination index version 2 is incompatible/);
   } finally { store.close(); }
 });
 

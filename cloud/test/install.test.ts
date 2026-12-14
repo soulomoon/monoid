@@ -1457,10 +1457,13 @@ test("swap_app stages the unpacked release into app.new on the data filesystem b
   const app = join(data, "app");
   const realMv = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
   const mvLog = join(m.root, "mv.log");
+  // Force the two-step mv fallback so every fallback and failure-recovery branch stays covered.
+  writeFileSync(join(m.root, "stub", "python3"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   const installMvWrapper = (extra = "") => {
     writeFileSync(
       join(m.root, "stub", "mv"),
       `#!/bin/sh
+if [ "$1" = "--exchange" ]; then exit 1; fi
 pion=0
 [ -f "${app}/station/stillfail-pion" ] && pion=1
 echo "$1|$2|pion=$pion" >> "${mvLog}"
@@ -1524,6 +1527,97 @@ exec "${realMv}" "$@"
     assert.ok(existsSync(join(app, "station", "stillfail-pion")));
     assert.ok(!existsSync(`${app}.new`) && !existsSync(`${app}.old`));
   } finally {
+    m.done();
+  }
+});
+
+test("swap_app and handoff rollback atomically exchange app directories without leaving an ENOENT window", () => {
+  const m = machine("linux");
+  const data = join(m.home, ".stillfail");
+  const app = join(data, "app");
+  const realMv = execFileSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).trim();
+  const mvLog = join(m.root, "mv.log");
+  const installMvWrapper = (extra = "") => {
+    writeFileSync(
+      join(m.root, "stub", "mv"),
+      `#!/bin/sh
+pion=0
+[ -f "${app}/station/stillfail-pion" ] && pion=1
+echo "$1|$2|pion=$pion" >> "${mvLog}"
+${extra}
+exec "${realMv}" "$@"
+`,
+      { mode: 0o755 },
+    );
+  };
+  let pid = 0;
+  try {
+    // Include station/stillfail-pion in the release tarball so both old and new releases carry it.
+    mkdirSync(join(m.root, "release", "stillfail", "station"), { recursive: true });
+    writeFileSync(join(m.root, "release", "stillfail", "station", "stillfail-pion"), "new-bin");
+    execFileSync("tar", ["-czf", join(m.root, "release.tar.gz"), "-C", join(m.root, "release"), "stillfail"]);
+
+    mkdirSync(join(data, "mesh"), { recursive: true });
+    writeFileSync(join(data, "mesh", "cloud.json"), '{"origin": "https://app.still.fail"}');
+    assert.equal(m.run().status, 0, "initial install");
+
+    // 1. Happy path: exchange_dirs swaps $app.new and $app atomically; mv never sees $app -> $app.old or pion=0.
+    writeFileSync(join(app, "VERSION"), "old\n");
+    writeFileSync(join(app, "station", "stillfail-pion"), "old-bin");
+    writeFileSync(mvLog, "");
+    installMvWrapper();
+    const ok = m.run();
+    assert.equal(ok.status, 0, ok.out);
+    const okCalls = readFileSync(mvLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line && !line.includes("/install.lock/"));
+    assert.equal(okCalls.length, 2, okCalls.join("\n"));
+    assert.match(okCalls[0]!, new RegExp(`/stillfail\\|${app}\\.new\\|pion=1$`));
+    assert.equal(okCalls[1], `${app}.new|${app}.old|pion=1`);
+    assert.ok(!okCalls.some((line) => line.startsWith(`${app}|${app}.old|`) || line.includes("pion=0")), okCalls.join("\n"));
+    assert.equal(readFileSync(join(app, "VERSION"), "utf8"), "new\n");
+    assert.equal(readFileSync(join(app, "station", "stillfail-pion"), "utf8"), "new-bin");
+    assert.ok(!existsSync(`${app}.new`) && !existsSync(`${app}.old`));
+
+    // 2. Failure moving old dir aside ($app.new -> $app.old) after atomic exchange: atomically swaps back to old.
+    writeFileSync(join(app, "VERSION"), "old\n");
+    writeFileSync(join(app, "station", "stillfail-pion"), "old-bin");
+    writeFileSync(mvLog, "");
+    installMvWrapper(`if [ "$1" = "${app}.new" ] && [ "$2" = "${app}.old" ]; then exit 1; fi`);
+    const moveOldFail = m.run();
+    assert.notEqual(moveOldFail.status, 0, "failing to move exchanged old dir to app.old must fail the install");
+    const failCalls = readFileSync(mvLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line && !line.includes("/install.lock/"));
+    assert.ok(!failCalls.some((line) => line.includes("pion=0")), failCalls.join("\n"));
+    assert.equal(readFileSync(join(app, "VERSION"), "utf8"), "old\n", "old version atomically restored");
+    assert.equal(readFileSync(join(app, "station", "stillfail-pion"), "utf8"), "old-bin");
+    assert.ok(!existsSync(`${app}.new`) && !existsSync(`${app}.old`));
+
+    // 3. Handoff failure rollback: atomically swaps $app.old back into $app with no $app -> $app.failed and no pion=0.
+    writeFileSync(join(app, "VERSION"), "old\n");
+    writeFileSync(join(app, "station", "stillfail-pion"), "old-bin");
+    writeFileSync(mvLog, "");
+    installMvWrapper();
+    pid = running(m, data, false);
+    const handoffFail = m.run();
+    assert.equal(handoffFail.status, 1, handoffFail.out);
+    assert.match(handoffFail.out, /the new release did not start/);
+    const handoffCalls = readFileSync(mvLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter((line) => line && !line.includes("/install.lock/"));
+    assert.ok(
+      !handoffCalls.some((line) => line.startsWith(`${app}|${app}.failed|`) || line.includes("pion=0")),
+      handoffCalls.join("\n"),
+    );
+    assert.equal(readFileSync(join(app, "VERSION"), "utf8"), "old\n", "old release atomically restored after handoff failure");
+    assert.equal(readFileSync(join(app, "station", "stillfail-pion"), "utf8"), "old-bin");
+    assert.ok(!existsSync(`${app}.old`) && !existsSync(`${app}.new`) && !existsSync(`${app}.failed`));
+  } finally {
+    if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
     m.done();
   }
 });

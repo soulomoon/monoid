@@ -15,7 +15,7 @@ import { existsSync } from "node:fs";
 import { access, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { COLAB_AUTH_FILE, COLAB_SERVICE_ID } from "../accounts/colab.ts";
+import { COLAB_AUTH_FILE, COLAB_SERVICE_ID, colabPool } from "../accounts/colab.ts";
 import { allowedIn, type Profile } from "../sessions/config.ts";
 import { sandboxName } from "./sandbox-name.ts";
 import type { Json } from "../store/store.ts";
@@ -33,8 +33,8 @@ export const COLAB = fileURLToPath(import.meta.url.endsWith(".ts") ? new URL("..
 /// The GPUs a Colab sandbox may name (colab-sandbox.mjs GPUS).
 export const COLAB_GPUS = ["T4", "L4", "G4", "A100", "H100"] as const;
 export type ColabGpu = (typeof COLAB_GPUS)[number];
-/// Where the station keeps its Colab CLI venv, synced CLI homes and VM records (bounded-ephemeral, no authoritative credentials).
-export const colabPool = (data: string) => join(data, "colab");
+/// Where the station keeps its Colab pool (accounts/colab.ts, whose quota reads it too).
+export { colabPool };
 
 /// What the bridge says, and its exit code, when the connection to the sandbox was lost rather than the command
 /// ending (sandbox-bridge.mjs `LOST`): a job is started again once.
@@ -277,6 +277,8 @@ export function sandboxCommand(
       data,
       gpu: d.gpu,
       chat: place.session,
+      // (the chat's workspace, kept with it in the pool: its machine's chat is told to that workspace's viewers alone)
+      ws: place.workspace ?? "",
       command,
       cwd,
       ports,

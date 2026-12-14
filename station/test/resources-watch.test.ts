@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { resourceRoutes } from "../src/api/routes/usage.ts";
 import { appBundles, parseNettop } from "../src/resources/module.ts";
+import { code } from "../src/ops/notice-code.ts";
 import { FIRST_MS, KILL_AFTER_MS, LOOK_MS, NotEndable, ResourceWatch, type Traffic, type Usage, WANTED_MS, whoseOf } from "../src/resources/watch.ts";
 import { testClock } from "./hub-fakes.ts";
 import type { ProcessInfo } from "../src/platform/index.ts";
@@ -298,6 +299,19 @@ test("POST /resources/processes/:pid/end: a process of a chat the asker sees", a
   assert.deepEqual(ended, [[22, "mine"]]);
   assert.equal((await ask("theirs")).status, 404, "another workspace's chat: none for them");
   assert.equal(ended.length, 1);
+});
+
+test("POST /resources/processes/:pid/end: a process gone or not a chat's is 409 with its code", async () => {
+  const watch = {
+    end: async (pid: number) => {
+      throw new NotEndable(pid === 1 ? "gone" : "not a chat's", { errorCode: code(pid === 1 ? "station.refused.usage.processGone" : "station.refused.usage.processNotChats") });
+    },
+  } as unknown as ResourceWatch;
+  const read = async () => ({ status: 200, headers: {}, body: Buffer.from(JSON.stringify({ mine: { thread: 1, title: "x" } })) });
+  const route = resourceRoutes({ read } as never, watch).find((x) => x.method === "POST")!;
+  const ask = (pid: string) => route.handle({ viewer: { email: "a@b" }, body: Buffer.from(JSON.stringify({ session: "mine" })) } as never, [pid]);
+  assert.deepEqual([(await ask("1")).status, String((await ask("1")).body)], [409, JSON.stringify({ error: "gone", errorCode: { key: "station.refused.usage.processGone" } })]);
+  assert.deepEqual([(await ask("2")).status, String((await ask("2")).body)], [409, JSON.stringify({ error: "not a chat's", errorCode: { key: "station.refused.usage.processNotChats" } })]);
 });
 
 test("GET /resources: the chats named; one the asker does not see counted as the agents'", async () => {

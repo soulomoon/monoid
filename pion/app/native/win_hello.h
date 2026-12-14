@@ -12,7 +12,7 @@
 // The async operations' completions are waited for on an event their handler sets (agile: called on a pool thread).
 // Each IID is its own here: the SDK's C headers declare the parameterized ones without defining them anywhere, and
 // userconsentverifierinterop.h shows its interface only from NTDDI_WIN10_RS3 (win_core.c is built for 0x0A00). The
-// parameterized ones are WinRT's (pinterface: SHA-1 of its namespace and the signature), checked by core/hello_test_win.c.
+// parameterized ones are WinRT's (pinterface: SHA-1 of its namespace and the signature), checked by win_hello_test.c.
 #ifndef MBUI_WIN_HELLO_H
 #define MBUI_WIN_HELLO_H
 #ifndef COBJMACROS

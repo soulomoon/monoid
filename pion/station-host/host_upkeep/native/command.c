@@ -360,10 +360,11 @@ static DWORD WINAPI win_pipe_reader_thread(LPVOID arg) {
     return 0;
 }
 
-char *upkeep_command(const char *packed, int len, int argc, int cancel,
-                     int timeout, int *size) {
+static char *run_command(const char *packed, int len, int argc,
+                         const char *stdin_path, int cancel,
+                         int timeout, int *size, int *probe_exit) {
     if (size) *size = 0;
-    if (argc < 1 || len < argc || cancel < 0 || !packed || !size) return NULL;
+    if (argc < 1 || len < argc || (cancel < 0 && !probe_exit) || !packed || !size) return NULL;
     char **argv = (char **)calloc((size_t)argc + 1, sizeof(*argv));
     char *out = NULL;
     if (!argv) return NULL;
@@ -378,7 +379,7 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     if (pos != len) goto done;
 
     SOCKET cancel_sock = (SOCKET)(uintptr_t)cancel;
-    {
+    if (cancel >= 0) {
         WSAPOLLFD check;
         check.fd = cancel_sock;
         check.events = POLLRDNORM;
@@ -419,10 +420,26 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     }
     (void)SetHandleInformation(out_read, HANDLE_FLAG_INHERIT, 0);
 
-    HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    HANDLE std_in = INVALID_HANDLE_VALUE;
+    if (stdin_path && stdin_path[0]) {
+        wchar_t *wpath = cmd_wide(stdin_path);
+        if (wpath) {
+            std_in = CreateFileW(
+                wpath,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &sa,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                NULL);
+            free(wpath);
+        }
+    } else {
+        std_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+    }
     HANDLE nul_err = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
-    if (nul_in == INVALID_HANDLE_VALUE || nul_err == INVALID_HANDLE_VALUE) {
-        if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    if (std_in == INVALID_HANDLE_VALUE || nul_err == INVALID_HANDLE_VALUE) {
+        if (std_in != INVALID_HANDLE_VALUE) CloseHandle(std_in);
         if (nul_err != INVALID_HANDLE_VALUE) CloseHandle(nul_err);
         CloseHandle(out_read);
         CloseHandle(out_write);
@@ -434,7 +451,7 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     SIZE_T attr_size = 0;
     (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
     LPPROC_THREAD_ATTRIBUTE_LIST attr_list = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attr_size ? attr_size : 64);
-    HANDLE inherit_handles[3] = { nul_in, out_write, nul_err };
+    HANDLE inherit_handles[3] = { std_in, out_write, nul_err };
     BOOL attr_ok = attr_list != NULL &&
         InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size) &&
         UpdateProcThreadAttribute(
@@ -450,9 +467,9 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     memset(&si, 0, sizeof(si));
     si.StartupInfo.cb = (DWORD)(attr_ok ? sizeof(STARTUPINFOEXW) : sizeof(STARTUPINFOW));
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    si.StartupInfo.hStdInput = nul_in;
+    si.StartupInfo.hStdInput = std_in;
     si.StartupInfo.hStdOutput = out_write;
-    si.StartupInfo.hStdError = launch.merge_err ? out_write : nul_err;
+    si.StartupInfo.hStdError = (launch.merge_err || probe_exit) ? out_write : nul_err;
     si.lpAttributeList = attr_ok ? attr_list : NULL;
 
     PROCESS_INFORMATION pi;
@@ -465,7 +482,7 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     if (attr_ok) DeleteProcThreadAttributeList(attr_list);
     free(attr_list);
     cmd_launch_free(&launch);
-    CloseHandle(nul_in);
+    CloseHandle(std_in);
     CloseHandle(nul_err);
     CloseHandle(out_write);
 
@@ -494,8 +511,8 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     reader.err = 0;
     reader.buf = (char *)malloc((size_t)reader.cap);
     HANDLE hreader = reader.buf ? CreateThread(NULL, 0, win_pipe_reader_thread, &reader, 0, NULL) : NULL;
-    WSAEVENT cancel_ev = WSACreateEvent();
-    if (!hreader || cancel_ev == WSA_INVALID_EVENT) {
+    WSAEVENT cancel_ev = cancel >= 0 ? WSACreateEvent() : WSA_INVALID_EVENT;
+    if (!hreader || (cancel >= 0 && cancel_ev == WSA_INVALID_EVENT)) {
         TerminateJobObject(job, 1);
         if (hreader) {
             (void)CancelSynchronousIo(hreader);
@@ -510,7 +527,7 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
         goto done;
     }
 
-    (void)WSAEventSelect(cancel_sock, cancel_ev, FD_READ | FD_CLOSE);
+    if (cancel >= 0) (void)WSAEventSelect(cancel_sock, cancel_ev, FD_READ | FD_CLOSE);
 
     int proc_done = 0;
     int read_done = 0;
@@ -526,7 +543,7 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
         DWORD nwaits = 0;
         if (!proc_done) { waits[nwaits] = pi.hProcess; kinds[nwaits++] = 0; }
         if (!read_done) { waits[nwaits] = hreader; kinds[nwaits++] = 1; }
-        waits[nwaits] = cancel_ev; kinds[nwaits++] = 2;
+        if (cancel >= 0) { waits[nwaits] = cancel_ev; kinds[nwaits++] = 2; }
 
         DWORD wr = WaitForMultipleObjects(nwaits, waits, FALSE, left);
         if (wr >= WAIT_OBJECT_0 && wr < WAIT_OBJECT_0 + nwaits) {
@@ -546,8 +563,10 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
         }
     }
 
-    (void)WSAEventSelect(cancel_sock, NULL, 0);
-    WSACloseEvent(cancel_ev);
+    if (cancel >= 0) {
+        (void)WSAEventSelect(cancel_sock, NULL, 0);
+        WSACloseEvent(cancel_ev);
+    }
 
     if (aborted) {
         TerminateJobObject(job, 1);
@@ -556,10 +575,16 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
         WaitForSingleObject(pi.hProcess, 5000);
     } else if (!reader.err) {
         DWORD code = 1;
-        if (GetExitCodeProcess(pi.hProcess, &code) && code == 0) {
-            out = reader.buf;
-            reader.buf = NULL;
-            *size = reader.used;
+        if (GetExitCodeProcess(pi.hProcess, &code)) {
+            int exit_code = (int)(code <= 2147482647U ? code : 2147482647U);
+            if (probe_exit) *probe_exit = exit_code;
+            if (code == 0 || probe_exit) {
+                out = reader.buf;
+                reader.buf = NULL;
+                *size = reader.used;
+            } else {
+                *size = -1000 - exit_code;
+            }
         }
     }
 
@@ -573,6 +598,7 @@ done:
     free(argv);
     return out;
 }
+
 
 int upkeep_child_exited_nowait(int pid) {
     (void)pid;
@@ -640,10 +666,11 @@ static int open_exit_watch(pid_t pid) {
 }
 
 // argv entries are NUL-terminated inside a length-delimited buffer.
-char *upkeep_command(const char *packed, int len, int argc, int cancel,
-                     int timeout, int *size) {
+static char *run_command(const char *packed, int len, int argc,
+                         const char *stdin_path, int cancel,
+                         int timeout, int *size, int *probe_exit) {
     if (size) *size = 0;
-    if (argc < 1 || len < argc || cancel < 0 || !size) return NULL;
+    if (argc < 1 || len < argc || (cancel < 0 && !probe_exit) || !packed || !size) return NULL;
     char **argv = calloc((size_t)argc + 1, sizeof(*argv));
     char *out = NULL;
     if (!argv) return NULL;
@@ -657,12 +684,17 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
     }
     if (pos != len) goto done;
     struct pollfd check = { cancel, POLLIN, 0 };
-    if (poll(&check, 1, 0) != 0) goto done;
+    if (cancel >= 0 && poll(&check, 1, 0) != 0) goto done;
     int pipes[2];
     if (make_cloexec_pipe(pipes) != 0) goto done;
+    int in_fd = -1;
+    if (stdin_path && stdin_path[0]) {
+        in_fd = open(stdin_path, O_RDONLY | O_CLOEXEC);
+        if (in_fd < 0) goto pipes_done;
+    }
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t attr;
-    if (posix_spawn_file_actions_init(&fa)) goto pipes_done;
+    if (posix_spawn_file_actions_init(&fa)) goto in_done;
     if (posix_spawnattr_init(&attr)) goto fa_done;
     pid_t pid;
     // A session of its own, as Node's `detached: true`: an interactive shell (`zsh -i`) under a station started
@@ -676,15 +708,20 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
 #ifdef __APPLE__
     spawn_flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
 #endif
+    int stdin_action = in_fd >= 0
+        ? posix_spawn_file_actions_adddup2(&fa, in_fd, STDIN_FILENO)
+        : posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
     if (posix_spawn_file_actions_adddup2(&fa, pipes[1], 1) ||
-        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0) ||
-        posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) ||
+        (probe_exit ? posix_spawn_file_actions_adddup2(&fa, pipes[1], STDERR_FILENO)
+                    : posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0)) ||
+        stdin_action ||
         posix_spawnattr_setflags(&attr, spawn_flags)
 #ifndef POSIX_SPAWN_SETSID
         || posix_spawnattr_setpgroup(&attr, 0)
 #endif
     ) goto attr_done;
     int spawn_rc = posix_spawnp(&pid, argv[0], &fa, &attr, argv, environ);
+    if (in_fd >= 0) { close(in_fd); in_fd = -1; }
     if (spawn_rc != 0) {
         if (spawn_rc == ENOENT) *size = -2;
         goto attr_done;
@@ -722,8 +759,12 @@ char *upkeep_command(const char *packed, int len, int argc, int cancel,
         if (fds[0].fd < 0 && fds[1].fd < 0) {
             pid_t r;
             do { r = waitpid(pid,&status,0); } while (r < 0 && errno == EINTR);
-            if (r == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-                out = buffer; buffer = NULL; *size = used;
+            if (r == pid && WIFEXITED(status)) {
+                int code = WEXITSTATUS(status);
+                if (probe_exit) *probe_exit = code;
+                if (code == 0 || probe_exit) {
+                    out = buffer; buffer = NULL; *size = used;
+                }
             }
             pid = -1;
             break;
@@ -740,12 +781,15 @@ attr_done:
     posix_spawnattr_destroy(&attr);
 fa_done:
     posix_spawn_file_actions_destroy(&fa);
+in_done:
+    if (in_fd >= 0) close(in_fd);
 pipes_done:
     close(pipes[0]); if (pipes[1] >= 0) close(pipes[1]);
 done:
     free(argv);
     return out;
 }
+
 
 /* (Windows' alone: machine_logins.pion reads the C runtime's environment and the file system here, process_watch_win.pion
    the directory of the executable) */
@@ -787,3 +831,22 @@ int upkeep_child_exited_nowait(int pid) {
     }
 }
 #endif
+
+char *upkeep_command_stdin(const char *packed, int len, int argc,
+                           const char *stdin_path, int cancel,
+                           int timeout, int *size) {
+    return run_command(packed, len, argc, stdin_path, cancel, timeout, size, NULL);
+}
+
+char *upkeep_command(const char *packed, int len, int argc, int cancel,
+                     int timeout, int *size) {
+    return upkeep_command_stdin(packed, len, argc, NULL, cancel, timeout, size);
+}
+
+/* The deletion worker has no World or cancel subscription. Give its local Git
+   query the same deadline and retain the diagnostic on a normal nonzero exit. */
+char *upkeep_git_query(const char *packed, int len, int argc, int timeout,
+                       int *size, int *exit_code) {
+    *exit_code = -1;
+    return run_command(packed, len, argc, NULL, -1, timeout, size, exit_code);
+}

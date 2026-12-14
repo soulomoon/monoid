@@ -13,6 +13,7 @@ import type { Value } from "../store.ts";
 import { arr as arrU, get as getU, isObject } from "../util.ts";
 import { scale } from "./scale.ts";
 import { isOwnSurface } from "../titles.ts";
+import { isUsageRollupTag, type RollupSum } from "./usage-rollup.ts";
 
 export { scale };
 
@@ -125,7 +126,7 @@ export function profileBilling(account: J, stationProfile: J): BillingKind {
   if (access !== null && (typeof get(access, "kind") === "string" || get(access, "login") === true)) {
     const kind = typeof get(access, "kind") === "string" ? (access.kind as string) : "";
     const prov = typeof get(access, "provider") === "string" ? (access.provider as string) : "";
-    if (kind === "subscription" || kind === "opencode-go" || (kind === "api-provider" && prov === "kimi-code") || get(access, "login") === true) {
+    if (kind === "subscription" || kind === "opencode-go" || (kind === "api-provider" && (prov === "kimi-code" || prov === "kimi-code-global")) || get(access, "login") === true) {
       return "subscription";
     }
     if (kind === "service") return "other";
@@ -189,8 +190,16 @@ export function costSplitTexts(hasApi: boolean, hasSub: boolean, hasOther: boole
   };
 }
 
+/// A cost in billionths of a dollar, a whole number: what is spent is added up so, in whatever order and grouping (a
+/// rollup adds a day's calls before the days, the 60-day view call by call), to the same total, said in dollars after.
+export const nano = (cost: number): number => Math.floor(cost * 1e9 + 0.5);
+
 class Sum {
-  cost = 0;
+  /// What was spent, in billionths of a dollar (`nano`).
+  costNanos = 0;
+  get cost(): number {
+    return this.costNanos / 1e9;
+  }
   calls = 0;
   input = 0;
   cacheRead = 0;
@@ -200,13 +209,33 @@ class Sum {
   unpriced = 0;
 
   addValues(cost: number | null, calls: number, input: number, cacheRead: number, cacheWrite: number, output: number): void {
-    if (cost !== null) this.cost += cost;
+    if (cost !== null) this.costNanos += nano(cost);
     else this.unpriced += calls;
     this.calls += calls;
     this.input += input;
     this.cacheRead += cacheRead;
     this.cacheWrite += cacheWrite;
     this.output += output;
+  }
+
+  addSum(other: Sum): void {
+    this.costNanos += other.costNanos;
+    this.calls += other.calls;
+    this.input += other.input;
+    this.cacheRead += other.cacheRead;
+    this.cacheWrite += other.cacheWrite;
+    this.output += other.output;
+    this.unpriced += other.unpriced;
+  }
+
+  addRollup(rs: RollupSum): void {
+    this.costNanos += nano(rs[0]);
+    this.calls += rs[1];
+    this.unpriced += rs[2];
+    this.input += rs[3];
+    this.cacheRead += rs[4];
+    this.cacheWrite += rs[5];
+    this.output += rs[6];
   }
 
   add(row: J): void {
@@ -275,27 +304,110 @@ export function personRef(ref: string): string {
   return at < 0 ? ref : `${m[1]}:${m[2]!.slice(0, at)}:${m[3]}`;
 }
 
-function itemsShown(listed: Item[], total: Sum): J[] {
+type StationUsageIndex = { byDay: Map<string, J[]>; daySum: Map<string, Sum> };
+
+/// Per-station day-bucket index cached by immutable frozen `stationUsage` document reference so multi-station fan-in,
+/// day/filter toggles, and `before`-period rollups skip untouched days and never re-scan 60 days of rows on 7-day views.
+/// Precondition: rows for the same `day` are contiguous (guaranteed by station `ORDER BY day` queries and `withPart`).
+const stationUsageIndexCache = new WeakMap<object, StationUsageIndex>();
+
+function stationUsageIndexOf(doc: J): StationUsageIndex | null {
+  if (!isObject(doc) || !Object.isFrozen(doc)) return null;
+  let hit = stationUsageIndexCache.get(doc);
+  if (hit !== undefined) return hit;
+  const byDay = new Map<string, J[]>();
+  const daySum = new Map<string, Sum>();
+  for (const row of arr(get(doc, "rows"))) {
+    const day = get(row, "day");
+    if (typeof day !== "string" || day === "") continue;
+    let list = byDay.get(day);
+    let sum = daySum.get(day);
+    if (list === undefined || sum === undefined) {
+      list = [];
+      sum = new Sum();
+      byDay.set(day, list);
+      daySum.set(day, sum);
+    }
+    list.push(row);
+    const rowCost: number | null = typeof get(row, "cost") === "number" ? (row.cost as number) : null;
+    const rowCalls = typeof get(row, "calls") === "number" ? (row.calls as number) : 0;
+    const rowInput = typeof get(row, "input") === "number" ? (row.input as number) : 0;
+    const rowCacheRead = typeof get(row, "cacheRead") === "number" ? (row.cacheRead as number) : 0;
+    const rowCacheWrite = typeof get(row, "cacheWrite") === "number" ? (row.cacheWrite as number) : 0;
+    const rowOutput = typeof get(row, "output") === "number" ? (row.output as number) : 0;
+    sum.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
+  }
+  hit = { byDay, daySum };
+  stationUsageIndexCache.set(doc, hit);
+  return hit;
+}
+
+function formatShownItem(i: Item, total: Sum, byCost: boolean): J {
+  const share = byCost
+    ? i.sum.calls === total.calls && i.sum.unpriced === total.unpriced && total.calls > 0 && Math.abs(i.sum.cost - total.cost) <= 1e-9 * Math.max(1, total.cost)
+      ? 1
+      : i.sum.cost / total.cost
+    : total.calls > 0
+      ? i.sum.calls / total.calls
+      : 0;
+  return {
+    key: i.key,
+    title: i.title,
+    sub: i.sub,
+    cost: i.sum.cost,
+    costText: i.sum.costText(),
+    share,
+    shareText: percent(share, 1),
+    calls: i.sum.calls,
+    callsText: count(i.sum.calls),
+    tokensText: count(i.sum.tokens()),
+    detail: t("core-views.usage.detail", { n: count(i.sum.calls), tokens: count(i.sum.tokens()) }),
+    ...i.extra,
+  };
+}
+
+function buildUsageList(key: string, title: string, listed: Item[], total: Sum, showAll: boolean, extraCount = 0): J {
   // (the chats no station names any more last, whatever they cost together: a list of chats is of those there are)
-  const items = [...listed].sort((a, b) => (a.extra.deleted ? 1 : 0) - (b.extra.deleted ? 1 : 0) || b.sum.cost - a.sum.cost || b.sum.calls - a.sum.calls || (a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
+  const sorted = [...listed].sort((a, b) => (a.extra.deleted ? 1 : 0) - (b.extra.deleted ? 1 : 0) || b.sum.cost - a.sum.cost || b.sum.calls - a.sum.calls || (a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
   const byCost = total.cost > 0;
-  return items.map((i) => {
-    const share = byCost ? i.sum.cost / total.cost : total.calls > 0 ? i.sum.calls / total.calls : 0;
-    return {
-      key: i.key,
-      title: i.title,
-      sub: i.sub,
-      cost: i.sum.cost,
-      costText: i.sum.costText(),
-      share,
-      shareText: percent(share, 1),
-      calls: i.sum.calls,
-      callsText: count(i.sum.calls),
-      tokensText: count(i.sum.tokens()),
-      detail: t("core-views.usage.detail", { n: count(i.sum.calls), tokens: count(i.sum.tokens()) }),
-      ...i.extra,
-    };
-  });
+  const totalCount = sorted.length + extraCount;
+  const truncated = !showAll && totalCount > USAGE_LIST_LIMIT;
+  const shownCount = truncated ? Math.min(USAGE_LIST_LIMIT, sorted.length) : sorted.length;
+  const items: J[] = new Array(shownCount);
+  for (let idx = 0; idx < shownCount; idx++) items[idx] = formatShownItem(sorted[idx]!, total, byCost);
+  let parts: J[];
+  if (totalCount <= 1) {
+    parts = [];
+  } else {
+    const firstLen = totalCount > PARTS + 1 ? PARTS : Math.min(totalCount, PARTS + 1);
+    parts = [];
+    let topNanos = 0;
+    let topCalls = 0;
+    for (let idx = 0; idx < firstLen && idx < items.length; idx++) {
+      const s = items[idx]!;
+      topNanos += sorted[idx]!.sum.costNanos;
+      topCalls += s.calls;
+      parts.push({ key: s.key, title: s.title, cost: s.cost, costText: s.costText, share: s.share, shareText: s.shareText });
+    }
+    if (totalCount > firstLen) {
+      // (costs added in whole nano-dollars, as `Sum` adds them)
+      let nanos = 0;
+      let share = 0;
+      if (extraCount > 0) {
+        nanos = Math.max(0, total.costNanos - topNanos);
+        share = byCost ? (total.cost > 0 ? nanos / 1e9 / total.cost : 0) : total.calls > 0 ? Math.max(0, total.calls - topCalls) / total.calls : 0;
+      } else {
+        for (let idx = firstLen; idx < sorted.length; idx++) {
+          const it = sorted[idx]!;
+          nanos += it.sum.costNanos;
+          share += byCost ? it.sum.cost / total.cost : total.calls > 0 ? it.sum.calls / total.calls : 0;
+        }
+      }
+      const cost = nanos / 1e9;
+      parts.push({ key: "", title: t("core-views.usage.others"), cost, costText: money(cost), share, shareText: percent(share, 1) });
+    }
+  }
+  return { key, title, items, ...(truncated ? { total: totalCount } : {}), parts };
 }
 
 /// Each station's prices for the models counted in the period, apart.
@@ -311,10 +423,30 @@ export function priceTables(sources: Source[], first: string, last: string): J[]
           ? table.note
           : t("station.usage.priceNote");
     const used = new Set<string>();
-    for (const r of arr(get(value, "rows"))) {
-      const day = get(r, "day");
-      if (typeof day === "string" && day >= first && day <= last && (typeof get(r, "calls") === "number" ? r.calls : 0) > 0) {
-        used.add(typeof get(r, "model") === "string" ? model.key(r.model) : t("core-views.usage.unknown_model"));
+    if (isUsageRollupTag(value)) {
+      for (const r of value.rows) {
+        if (r[0] >= first && r[0] <= last && r[9] > 0) {
+          used.add(typeof r[5] === "string" ? model.key(r[5]) : t("core-views.usage.unknown_model"));
+        }
+      }
+    } else {
+      const idx = stationUsageIndexOf(value);
+      if (idx !== null) {
+        for (const [day, dayRows] of idx.byDay) {
+          if (day < first || day > last) continue;
+          for (const r of dayRows) {
+            if ((typeof get(r, "calls") === "number" ? r.calls : 0) > 0) {
+              used.add(typeof get(r, "model") === "string" ? model.key(r.model) : t("core-views.usage.unknown_model"));
+            }
+          }
+        }
+      } else {
+        for (const r of arr(get(value, "rows"))) {
+          const day = get(r, "day");
+          if (typeof day === "string" && day >= first && day <= last && (typeof get(r, "calls") === "number" ? r.calls : 0) > 0) {
+            used.add(typeof get(r, "model") === "string" ? model.key(r.model) : t("core-views.usage.unknown_model"));
+          }
+        }
       }
     }
     const prices = arr(get(table, "rows"));
@@ -344,17 +476,6 @@ export function priceTables(sources: Source[], first: string, last: string): J[]
 /// What a list's first few spent and the rest (其他), as its share of the whole: what it is made of at a glance; none
 /// for a list of one (one person, one model: nothing to tell apart).
 const PARTS = 3;
-function partsOf(items: J[]): J[] {
-  const first = items.slice(0, items.length > PARTS + 1 ? PARTS : PARTS + 1);
-  const out = first.map((i) => ({ key: i.key, title: i.title, cost: i.cost, costText: i.costText, share: i.share, shareText: i.shareText }));
-  if (items.length > first.length) {
-    const rest = items.slice(first.length);
-    const cost = rest.reduce((n, i) => n + i.cost, 0);
-    const share = rest.reduce((n, i) => n + i.share, 0);
-    out.push({ key: "", title: t("core-views.usage.others"), cost, costText: money(cost), share, shareText: percent(share, 1) });
-  }
-  return out;
-}
 
 /// The lists a day's bar can be split by, and what can be picked to see alone (a chat opens instead).
 const SPLITS = ["people", "chats", "profiles", "models"];
@@ -377,10 +498,61 @@ function change(now: number, before: number): { change: string | null; trend: st
   return { change: `${p > 0 ? "↑" : "↓"}${n}%`, trend: p > 0 ? "up" : "down" };
 }
 
+/// Signature of the non-quota account metadata that affects `usageView` row aggregation (so quota/pace updates on
+/// `overview` / `profilePace` reuse the aggregated usage view and only recompute `usageAllowances`).
+export function usageAccountMetaSig(accounts: J[]): string {
+  if (accounts.length === 0) return "";
+  let out = "";
+  for (let i = 0; i < accounts.length; i++) {
+    const a = accounts[i];
+    const p = get(a, "profile");
+    const acc = get(p, "access");
+    const accObj = isObject(acc);
+    const accKind = accObj && typeof get(acc, "kind") === "string" ? `s:${acc.kind}` : "";
+    const accProv = accObj && typeof get(acc, "provider") === "string" ? (acc.provider as string) : "";
+    out += `${String(get(a, "key") ?? "")}\u0002${String(get(a, "title") ?? "")}\u0002${typeof get(p, "planText") === "string" ? p.planText : ""}\u0002${typeof get(a, "group") === "string" ? a.group : ""}\u0002${accObj ? "1" : "0"}\u0002${accKind}\u0002${accProv}\u0002${accObj && get(acc, "login") === true ? "1" : "0"}`;
+    for (const m of arr(get(a, "members"))) out += `\u0003${String(get(m, "station") ?? "")}/${String(get(m, "profileId") ?? "")}`;
+    out += "\u0001";
+  }
+  return out;
+}
+
+/// Subscription allowance cards joined with per-profile spend sums from `usageViewCore`.
+export function usageAllowances(accounts: J[], spentBy: Map<string, Sum>): J[] {
+  return accounts
+    .filter((a) => get(get(get(a, "profile"), "quota"), "state") === "ok" && arr(get(get(get(a, "profile"), "quota"), "windows")).length > 0)
+    .map((a) => {
+      // (what it spent as one account, its key's; else its members', each once, as a station's own)
+      const one = spentBy.get(String(get(a, "key") ?? ""));
+      const sum = new Sum();
+      if (one !== undefined) sum.addSum(one);
+      else {
+        const seen = new Set<string>();
+        for (const m of arr(get(a, "members"))) {
+          const key = `${get(m, "station")}/${get(m, "profileId")}`;
+          const spent = spentBy.get(key);
+          if (spent !== undefined && !seen.has(key)) {
+            seen.add(key);
+            sum.addSum(spent);
+          }
+        }
+      }
+      return { key: String(get(a, "key") ?? ""), title: String(get(a, "title") ?? ""), quota: a.profile.quota, cost: sum.cost, costText: sum.costText() };
+    })
+    .sort((a, b) => b.cost - a.cost || (a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
+}
+
+export type UsageViewCore = { view: J; spentBy: Map<string, Sum> };
+
 /// The view: `days` local days to `now`, the viewer `me` among the workspace's `members`, as `pick` asks; `accounts` the
 /// workspace's accounts as the profiles page lists them (views/profiles.ts workspaceProfiles), for each subscription's
 /// allowance beside what it spent.
 export function usageView(sources: Source[], daysAsked: number, now: number, offset: number, me: J, members: J[], pick: UsagePick = {}, accounts: J[] = []): J {
+  const core = usageViewCore(sources, daysAsked, now, offset, me, members, pick, accounts);
+  return { ...core.view, accounts: usageAllowances(accounts, core.spentBy) };
+}
+
+export function usageViewCore(sources: Source[], daysAsked: number, now: number, offset: number, me: J, members: J[], pick: UsagePick = {}, accounts: J[] = []): UsageViewCore {
   const days = Math.min(Math.max(daysAsked, 1), 30);
   const dayList: string[] = [];
   for (let i = days - 1; i >= 0; i--) dayList.push(localDay(now - i * DAY_MS, offset));
@@ -396,6 +568,7 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
   const onlyList = get(pick.only, "list");
   const onlyKey = get(pick.only, "key");
   const only: { list: string; key: string } | null = typeof onlyList === "string" && ONLY.includes(onlyList) && typeof onlyKey === "string" ? { list: onlyList, key: onlyKey } : null;
+  const splitAsked = typeof pick.split === "string" && SPLITS.includes(pick.split) ? pick.split : null;
   // the one day everything but the days' bars is of, where one is picked (one of the days)
   const dayOnly = typeof pick.day === "string" && dayList.includes(pick.day) ? pick.day : null;
   const autoToOwner = pick.autoToOwner === true;
@@ -489,7 +662,13 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
   const profileBillingMask = new Map<string, number>();
   // the chats no station names any more, counted in DELETED_CHATS
   const deletedChats = new Set<string>();
+  let deletedChatCount = 0;
+  let extraChatCount = 0;
   for (const s of sources) {
+    if (s.value !== undefined && "ok" in s.value && get(s.value.ok, "_rollupPending") === true) {
+      waiting.push(s.name);
+      continue;
+    }
     if (!s.online) {
       // (what it said last is counted while it is away: a link that drops for a moment takes nothing out)
       const held = heldOffline(s) !== undefined;
@@ -544,11 +723,20 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
     }
     const text = (r: J, k: string): string | null => (typeof get(r, k) === "string" ? r[k] : null);
     const stationProfilePlacesSeen = new Set<string>();
-    for (const row of arr(get(value, "rows"))) {
-      const day = typeof get(row, "day") === "string" ? row.day : "";
-      if (firstDetailDay !== null && day < firstDetailDay) continue;
-      const at = byDay.get(day);
-      if (!at && !before.has(day)) continue;
+    const stationPrefix = `${s.address}/`;
+    const threadCache = new Map<number, { known: J; ownChatKey: string; titled: boolean }>();
+    const profileCache = new Map<string, { account: J; profileKey: string; baseBilling: BillingKind }>();
+    const processRow = (row: J, day: string, at: [Sum, Record<string, Map<string, number>>] | undefined) => {
+      if (!at && only === null) {
+        const rowCost: number | null = typeof get(row, "cost") === "number" ? (row.cost as number) : null;
+        const rowCalls = typeof get(row, "calls") === "number" ? (row.calls as number) : 0;
+        const rowInput = typeof get(row, "input") === "number" ? (row.input as number) : 0;
+        const rowCacheRead = typeof get(row, "cacheRead") === "number" ? (row.cacheRead as number) : 0;
+        const rowCacheWrite = typeof get(row, "cacheWrite") === "number" ? (row.cacheWrite as number) : 0;
+        const rowOutput = typeof get(row, "output") === "number" ? (row.output as number) : 0;
+        earlier.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
+        return;
+      }
       const rawReference = text(row, "person");
       const session = text(row, "session") ?? "";
       // (Comma for Teams' managed chats: of no person here, and their chats none the station names)
@@ -582,20 +770,43 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
         }
       }
       const thread = typeof get(row, "thread") === "number" && Number.isInteger(row.thread) && row.thread >= 0 ? (row.thread as number) : null;
-      const known = thread !== null ? get(threads, String(thread)) : undefined;
-      const ownChatKey = `${s.address}/${thread !== null ? thread : session}`;
+      let known: J;
+      let ownChatKey: string;
+      let titled: boolean;
+      if (thread !== null) {
+        let th = threadCache.get(thread);
+        if (th === undefined) {
+          const id = String(thread);
+          const doc = get(threads, id);
+          th = { known: doc, ownChatKey: `${stationPrefix}${id}`, titled: typeof get(doc, "title") === "string" };
+          threadCache.set(thread, th);
+        }
+        known = th.known;
+        ownChatKey = th.ownChatKey;
+        titled = th.titled;
+      } else {
+        known = undefined;
+        ownChatKey = `${stationPrefix}${session}`;
+        titled = false;
+      }
       // (a chat its station names no more: counted with every other such, DELETED_CHATS; a managed one with the
       // managed chats, CMFT_MANAGED)
-      const chatKey = typeof get(known, "title") === "string" ? ownChatKey : managed ? CMFT_MANAGED : DELETED_CHATS;
+      const chatKey = titled ? ownChatKey : managed ? CMFT_MANAGED : DELETED_CHATS;
       const profile = text(row, "profile") ?? "";
-      const account = accountOf.get(`${s.address}/${profile}`);
-      // (an account of several stations' one: its key on the accounts' page)
-      const profileKey = account !== undefined && typeof get(account, "key") === "string" && account.key !== "" ? (account.key as string) : `${s.address}/${profile}`;
+      let pf = profileCache.get(profile);
+      if (pf === undefined) {
+        const localKey = `${stationPrefix}${profile}`;
+        const acc = accountOf.get(localKey);
+        const pk = acc !== undefined && typeof get(acc, "key") === "string" && acc.key !== "" ? (acc.key as string) : localKey;
+        pf = { account: acc, profileKey: pk, baseBilling: profileBilling(acc, get(stationProfiles, profile)) };
+        profileCache.set(profile, pf);
+      }
+      const { account, profileKey, baseBilling } = pf;
       const m = text(row, "model") ?? "";
       const mi = modelInfo(m);
       if (only !== null) {
         const matched = only.list === "people" ? personKey : only.list === "profiles" ? profileKey : mi.key;
-        if (matched !== only.key) continue;
+        if (matched !== only.key) return;
       }
       const rowCost: number | null = typeof get(row, "cost") === "number" ? (row.cost as number) : null;
       const rowCalls = typeof get(row, "calls") === "number" ? (row.calls as number) : 0;
@@ -605,19 +816,23 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
       const rowOutput = typeof get(row, "output") === "number" ? (row.output as number) : 0;
       if (!at) {
         earlier.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
-        continue;
+        return;
       }
       const [daySum, dayParts] = at;
       daySum.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
       const cost = rowCost ?? 0;
-      dayParts.people.set(personKey, (dayParts.people.get(personKey) ?? 0) + cost);
-      dayParts.chats.set(chatKey, (dayParts.chats.get(chatKey) ?? 0) + cost);
-      dayParts.profiles.set(profileKey, (dayParts.profiles.get(profileKey) ?? 0) + cost);
-      dayParts.models.set(mi.key, (dayParts.models.get(mi.key) ?? 0) + cost);
+      if (splitAsked === "people") dayParts.people.set(personKey, (dayParts.people.get(personKey) ?? 0) + nano(cost));
+      else if (splitAsked === "chats") dayParts.chats.set(chatKey, (dayParts.chats.get(chatKey) ?? 0) + nano(cost));
+      else if (splitAsked === "profiles") dayParts.profiles.set(profileKey, (dayParts.profiles.get(profileKey) ?? 0) + nano(cost));
+      else if (splitAsked !== null) dayParts.models.set(mi.key, (dayParts.models.get(mi.key) ?? 0) + nano(cost));
+      else {
+        dayParts.people.set(personKey, (dayParts.people.get(personKey) ?? 0) + nano(cost));
+        dayParts.models.set(mi.key, (dayParts.models.get(mi.key) ?? 0) + nano(cost));
+      }
       // (a day picked: the days' bars all of them, the rest of it alone)
-      if (dayOnly !== null && day !== dayOnly) continue;
+      if (dayOnly !== null && day !== dayOnly) return;
       total.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
-      const billing = rowBilling(row, profileBilling(account, get(stationProfiles, profile)));
+      const billing = rowBilling(row, baseBilling);
       if (billing === "api") apiSum.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
       else if (billing === "subscription") subSum.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
       else otherSum.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
@@ -694,6 +909,249 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
         models.set(mi.key, modelItem);
       }
       modelItem.sum.addValues(rowCost, rowCalls, rowInput, rowCacheRead, rowCacheWrite, rowOutput);
+    };
+    if (isUsageRollupTag(value)) {
+      for (const bd of before) {
+        const dt = value.dayTotals[bd];
+        if (dt !== undefined) earlier.addRollup(dt);
+      }
+      for (const rr of value.rows) {
+        const at = byDay.get(rr[0]);
+        if (!at) continue;
+        const rawReference = rr[1];
+        const managed = rr[2] === 1;
+        const resolvedOwner = rr[3] !== null && rr[3] !== "" && rr[3] !== AUTOMATED ? rr[3] : null;
+        if (resolvedOwner !== null) hasAutoOwner = true;
+        const reference = autoToOwner && resolvedOwner !== null ? resolvedOwner : rawReference;
+        const automated = reference === AUTOMATED;
+        let own: [string, string, string] | null = null;
+        let knownPerson: J = undefined;
+        let person: J = null;
+        let personKey: string;
+        let name: string;
+        if (automated) {
+          own = managed ? cmftManagedOwn : automatedOwn;
+          personKey = own[0];
+          name = own[1];
+        } else {
+          const resolved = resolvePerson(reference);
+          knownPerson = resolved.knownPerson;
+          if (managed && knownPerson === undefined) {
+            own = cmftManagedOwn;
+            personKey = own[0];
+            name = own[1];
+          } else {
+            person = resolved.person;
+            personKey = resolved.personKey;
+            name = resolved.name;
+          }
+        }
+        const profile = rr[4];
+        let pf = profileCache.get(profile);
+        if (pf === undefined) {
+          const localKey = `${stationPrefix}${profile}`;
+          const acc = accountOf.get(localKey);
+          const pk = acc !== undefined && typeof get(acc, "key") === "string" && acc.key !== "" ? (acc.key as string) : localKey;
+          pf = { account: acc, profileKey: pk, baseBilling: profileBilling(acc, get(stationProfiles, profile)) };
+          profileCache.set(profile, pf);
+        }
+        const { account, profileKey, baseBilling } = pf;
+        const m = rr[5] ?? "";
+        const mi = modelInfo(m);
+        const rrSum: RollupSum = [rr[8], rr[9], rr[10], rr[11], rr[12], rr[13], rr[14]];
+        const [daySum, dayParts] = at;
+        daySum.addRollup(rrSum);
+        const cost = rr[8];
+        if (splitAsked === "people") dayParts.people.set(personKey, (dayParts.people.get(personKey) ?? 0) + nano(cost));
+        else if (splitAsked === "profiles") dayParts.profiles.set(profileKey, (dayParts.profiles.get(profileKey) ?? 0) + nano(cost));
+        else if (splitAsked === "models") dayParts.models.set(mi.key, (dayParts.models.get(mi.key) ?? 0) + nano(cost));
+        else if (splitAsked === null) {
+          dayParts.people.set(personKey, (dayParts.people.get(personKey) ?? 0) + nano(cost));
+          dayParts.models.set(mi.key, (dayParts.models.get(mi.key) ?? 0) + nano(cost));
+        }
+        total.addRollup(rrSum);
+        const billing = rr[6] ?? baseBilling;
+        if (billing === "api") apiSum.addRollup(rrSum);
+        else if (billing === "subscription") subSum.addRollup(rrSum);
+        else otherSum.addRollup(rrSum);
+        let personItem = people.get(personKey);
+        if (personItem === undefined) {
+          personItem = { key: personKey, title: name, sub: own !== null ? own[2] : null, extra: { person: knownPerson !== undefined ? person : null }, sum: new Sum() };
+          people.set(personKey, personItem);
+        }
+        personItem.sum.addRollup(rrSum);
+        let profileItem = profiles.get(profileKey);
+        if (profileItem === undefined) {
+          const pname = get(get(stationProfiles, profile), "name");
+          const atitle = get(account, "title");
+          const title = typeof atitle === "string" && atitle !== "" ? atitle
+            : typeof pname === "string" && pname !== "" ? pname
+            : profile === "" ? t("core-views.usage.unknown_account") : t("core-views.usage.deleted_account", { profile });
+          const plan = get(get(account, "profile"), "planText");
+          profileItem = { key: profileKey, title, sub: place, plan: typeof plan === "string" ? plan : undefined, extra: {}, sum: new Sum() };
+          profiles.set(profileKey, profileItem);
+        }
+        const bBit = billing === "api" ? 1 : billing === "subscription" ? 2 : 4;
+        profileBillingMask.set(profileKey, (profileBillingMask.get(profileKey) ?? 0) | bBit);
+        profileItem.sum.addRollup(rrSum);
+        if (!stationProfilePlacesSeen.has(profileKey)) {
+          stationProfilePlacesSeen.add(profileKey);
+          let placesOf = accountPlaces.get(profileKey);
+          if (placesOf === undefined) {
+            placesOf = [s.name];
+            accountPlaces.set(profileKey, placesOf);
+          } else if (!placesOf.includes(s.name)) {
+            placesOf.push(s.name);
+          }
+        }
+        if (m !== "") {
+          let used = profileModels.get(profileKey);
+          if (used === undefined) {
+            used = new Map<string, [string, number]>();
+            profileModels.set(profileKey, used);
+          }
+          const rowTokens = rr[11] + rr[12] + rr[13] + rr[14];
+          const was = used.get(mi.key);
+          if (was === undefined) used.set(mi.key, [mi.name, rowTokens]);
+          else was[1] += rowTokens;
+        }
+        let modelItem = models.get(mi.key);
+        if (modelItem === undefined) {
+          modelItem = { key: mi.key, title: m === "" ? t("core-views.usage.unknown_which_model") : mi.name, sub: rr[7] === 1 ? null : t("core-views.usage.no_price"), extra: {}, sum: new Sum() };
+          models.set(mi.key, modelItem);
+        }
+        modelItem.sum.addRollup(rrSum);
+      }
+      let stationActiveChats = 0;
+      for (const [d, cnt] of Object.entries(value.chatMaxDayCounts)) {
+        if (d >= first) stationActiveChats += cnt;
+      }
+      let emittedChats = 0;
+      const orderedChats: { rc: (typeof value.chats)[number]; winOrd: number; firstSession: string | undefined }[] = [];
+      for (const rc of value.chats) {
+        let winOrd = Number.MAX_SAFE_INTEGER;
+        let firstSession: string | undefined;
+        for (const [d, cday] of Object.entries(rc.days)) {
+          if (!byDay.has(d)) continue;
+          const ord = typeof cday.ord === "number" ? cday.ord : 0;
+          if (ord < winOrd) {
+            winOrd = ord;
+            firstSession = typeof cday.firstSession === "string" ? cday.firstSession : undefined;
+          }
+        }
+        if (winOrd !== Number.MAX_SAFE_INTEGER) orderedChats.push({ rc, winOrd, firstSession });
+      }
+      orderedChats.sort((a, b) => a.winOrd - b.winOrd);
+      for (const { rc, firstSession } of orderedChats) {
+        let chatItem: Item | undefined;
+        const chatKey = `${stationPrefix}${rc.thread}`;
+        for (const [d, cday] of Object.entries(rc.days)) {
+          const at = byDay.get(d);
+          if (!at) continue;
+          if (chatItem === undefined) {
+            const title = rc.title || t("core-views.new_chat");
+            const winManaged = firstSession?.startsWith(CMFT_SESSION) ?? rc.managed;
+            const winHome = rc.home !== "" ? rc.home : firstSession ?? "";
+            const sub = [place, winManaged ? "Comma for Teams" : surfaceName(rc.surface), rc.archived ? t("core-views.usage.archived") : null].filter((x) => x !== null);
+            const page: J = winHome !== "" ? { station: s.address, session: winHome } : null;
+            chatItem = { key: chatKey, title, sub: sub.length > 0 ? sub.join(" · ") : null, extra: { chat: page }, sum: new Sum() };
+            chats.set(chatKey, chatItem);
+            emittedChats++;
+          }
+          chatItem.sum.addRollup(cday.sum);
+          if (splitAsked === "chats") {
+            at[1].chats.set(chatKey, (at[1].chats.get(chatKey) ?? 0) + nano(cday.sum[0]));
+          }
+          for (const [rawPerson, owner, managed, weight] of cday.who) {
+            const reference = autoToOwner && owner !== null ? owner : rawPerson;
+            const automated = reference === AUTOMATED;
+            let own: [string, string, string] | null = null;
+            let personKey: string;
+            let name: string;
+            if (automated) {
+              own = managed ? cmftManagedOwn : automatedOwn;
+              personKey = own[0];
+              name = own[1];
+            } else {
+              const resolved = resolvePerson(reference);
+              if (managed && resolved.knownPerson === undefined) {
+                own = cmftManagedOwn;
+                personKey = own[0];
+                name = own[1];
+              } else {
+                personKey = resolved.personKey;
+                name = resolved.name;
+              }
+            }
+            bump(chatWho, chatKey, name, weight);
+            if (own === null) bump(chatPeople, chatKey, personKey, weight);
+          }
+          for (const [m, weight] of Object.entries(cday.models)) {
+            if (m !== "") bump(chatModel, chatKey, modelInfo(m).name, weight);
+          }
+        }
+      }
+      extraChatCount += Math.max(0, stationActiveChats - emittedChats);
+      let stationDeletedCount = 0;
+      for (const [d, cnt] of Object.entries(value.deletedMaxDayCounts)) {
+        if (d >= first) stationDeletedCount += cnt;
+      }
+      if (stationDeletedCount > 0) deletedChatCount += stationDeletedCount;
+      for (const [d, dsum] of Object.entries(value.deletedDays)) {
+        const at = byDay.get(d);
+        if (!at) continue;
+        let chatItem = chats.get(DELETED_CHATS);
+        if (chatItem === undefined) {
+          chatItem = { key: DELETED_CHATS, title: t("core-views.usage.deleted_chat"), sub: null, extra: { chat: null, deleted: true }, sum: new Sum() };
+          chats.set(DELETED_CHATS, chatItem);
+        }
+        chatItem.sum.addRollup(dsum);
+        if (splitAsked === "chats") {
+          at[1].chats.set(DELETED_CHATS, (at[1].chats.get(DELETED_CHATS) ?? 0) + nano(dsum[0]));
+        }
+      }
+      for (const [d, cday] of Object.entries(value.cmftDays)) {
+        const at = byDay.get(d);
+        if (!at) continue;
+        let chatItem = chats.get(CMFT_MANAGED);
+        if (chatItem === undefined) {
+          chatItem = { key: CMFT_MANAGED, title: t("core-views.usage.cmft_managed"), sub: null, extra: { chat: null }, sum: new Sum() };
+          chats.set(CMFT_MANAGED, chatItem);
+        }
+        chatItem.sum.addRollup(cday.sum);
+        if (splitAsked === "chats") {
+          at[1].chats.set(CMFT_MANAGED, (at[1].chats.get(CMFT_MANAGED) ?? 0) + nano(cday.sum[0]));
+        }
+        for (const [m, weight] of Object.entries(cday.models)) {
+          if (m !== "") bump(chatModel, CMFT_MANAGED, modelInfo(m).name, weight);
+        }
+      }
+      continue;
+    }
+    const idx = stationUsageIndexOf(value);
+    if (idx !== null) {
+      for (const [day, dayRows] of idx.byDay) {
+        if (firstDetailDay !== null && day < firstDetailDay) continue;
+        const at = byDay.get(day);
+        if (at !== undefined) {
+          for (let i = 0; i < dayRows.length; i++) processRow(dayRows[i], day, at);
+        } else if (before.has(day)) {
+          if (only === null) {
+            const sum = idx.daySum.get(day);
+            if (sum !== undefined) earlier.addSum(sum);
+          } else {
+            for (let i = 0; i < dayRows.length; i++) processRow(dayRows[i], day, undefined);
+          }
+        }
+      }
+    } else {
+      for (const row of arr(get(value, "rows"))) {
+        const day = typeof get(row, "day") === "string" ? row.day : "";
+        if (firstDetailDay !== null && day < firstDetailDay) continue;
+        const at = byDay.get(day);
+        if (!at && !before.has(day)) continue;
+        processRow(row, day, at);
+      }
     }
   }
 
@@ -715,7 +1173,7 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
   // spent, the model only where several were used: one of them says nothing)
   for (const [key, item] of chats) {
     if (key === DELETED_CHATS) {
-      item.sub = t("core-views.usage.deleted_chats", { n: deletedChats.size });
+      item.sub = t("core-views.usage.deleted_chats", { n: deletedChats.size + deletedChatCount });
       continue;
     }
     const said = [people.size > 1 ? whoOf(key) : null, models.size > 1 ? most(chatModel.get(key)) : null, item.sub].filter((x): x is string => x !== null && x !== "");
@@ -732,13 +1190,19 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
     else if (mask === 4) item.extra.billing = "other";
   }
   const lists_: Record<string, Map<string, Item>> = { people, chats, profiles, models };
-  const splitAsked = typeof pick.split === "string" && SPLITS.includes(pick.split) ? pick.split : null;
   const split = splitAsked ?? (people.size > 1 ? "people" : "models");
   const ranked = [...lists_[split]].sort((a, b) => b[1].sum.cost - a[1].sum.cost || (a[1].title < b[1].title ? -1 : a[1].title > b[1].title ? 1 : 0));
-  const top = ranked.slice(0, ranked.length > SERIES + 1 ? SERIES : SERIES + 1).map(([k, i]) => [k, itemLabel(i)] as [string, string]);
-  const rest = ranked.length > top.length;
+  const splitTotalLen = split === "chats" ? ranked.length + extraChatCount : ranked.length;
+  const top = ranked.slice(0, splitTotalLen > SERIES + 1 ? SERIES : SERIES + 1).map(([k, i]) => [k, itemLabel(i)] as [string, string]);
+  const rest = splitTotalLen > top.length;
   // each part's cost over the days (or the picked day alone), as its legend says it beside its name
-  const partCost = (key: string | null) => {
+  // (in whole nano-dollars, as `Sum` adds them: the same days added in any order or grouping say the same)
+  const partNanos = (key: string | null): number => {
+    if (key === null && split === "chats" && extraChatCount > 0) {
+      let topSum = 0;
+      for (const [tk] of top) topSum += partNanos(tk);
+      return Math.max(0, total.costNanos - topSum);
+    }
     let n = 0;
     for (const [d, [, byList]] of byDay) {
       if (dayOnly !== null && d !== dayOnly) continue;
@@ -746,18 +1210,24 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
     }
     return n;
   };
-  const series: J[] = top.map(([key, name]) => ({ key, name, costText: money(partCost(key)) }));
-  if (rest) series.push({ key: "", name: t("core-views.usage.others"), costText: money(partCost(null)) });
+  const series: J[] = top.map(([key, name]) => ({ key, name, costText: money(partNanos(key) / 1e9) }));
+  if (rest) series.push({ key: "", name: t("core-views.usage.others"), costText: money(partNanos(null) / 1e9) });
   const today = localDay(now, offset);
   // Too many days for each to say its date under its bar: today's and one a week back from the last.
   const many = byDay.size > 10;
   const daily = [...byDay].map(([day, [sum, byList]], i) => {
     const split_ = byList[split];
-    const parts = top.map(([k]) => split_.get(k) ?? 0);
+    const parts = top.map(([k]) => (split_.get(k) ?? 0) / 1e9);
     if (rest) {
       let other = 0;
-      for (const [k, v] of split_) if (!top.some(([x]) => x === k)) other += v;
-      parts.push(other);
+      if (split === "chats" && extraChatCount > 0) {
+        let topDay = 0;
+        for (const [k] of top) topDay += split_.get(k) ?? 0;
+        other = Math.max(0, sum.costNanos - topDay);
+      } else {
+        for (const [k, v] of split_) if (!top.some(([x]) => x === k)) other += v;
+      }
+      parts.push(other / 1e9);
     }
     const name = day === today ? t("core-views.usage.today") : dayLabel(day);
     return {
@@ -806,43 +1276,14 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
   const showAll = pick.all === true;
   const wantPrices = pick.prices === true;
   const lists = [
-    { key: "people", title: t("core-views.usage.by.people"), items: itemsShown([...people.values()], total) },
-    { key: "chats", title: t("core-views.usage.by.chats"), items: itemsShown([...chats.values()], total) },
-    { key: "profiles", title: t("core-views.usage.by.profiles"), items: itemsShown([...profiles.values()], total) },
-    { key: "models", title: t("core-views.usage.by.models"), items: itemsShown([...models.values()], total) },
-  ].map((l) => {
-    const parts = l.items.length > 1 ? partsOf(l.items) : [];
-    const totalCount = l.items.length;
-    const truncated = !showAll && totalCount > USAGE_LIST_LIMIT;
-    const items = truncated ? l.items.slice(0, USAGE_LIST_LIMIT) : l.items;
-    return { ...l, items, ...(truncated ? { total: totalCount } : {}), parts };
-  });
+    buildUsageList("people", t("core-views.usage.by.people"), [...people.values()], total, showAll),
+    buildUsageList("chats", t("core-views.usage.by.chats"), [...chats.values()], total, showAll, extraChatCount),
+    buildUsageList("profiles", t("core-views.usage.by.profiles"), [...profiles.values()], total, showAll),
+    buildUsageList("models", t("core-views.usage.by.models"), [...models.values()], total, showAll),
+  ];
   // each subscription with an allowance: what is left of it, and what it spent (its copies' on every station)
-  const spentBy = new Map([...profiles].map(([k, i]) => [k, i.sum]));
-  const allowances = accounts
-    .filter((a) => get(get(get(a, "profile"), "quota"), "state") === "ok" && arr(get(get(get(a, "profile"), "quota"), "windows")).length > 0)
-    .map((a) => {
-      // (what it spent as one account, its key's; else its members', each once, as a station's own)
-      const one = spentBy.get(String(get(a, "key") ?? ""));
-      const sum = new Sum();
-      const add = (spent: Sum) => {
-        for (const k of ["cost", "calls", "input", "cacheRead", "cacheWrite", "output", "unpriced"] as const) (sum as J)[k] += spent[k];
-      };
-      if (one !== undefined) add(one);
-      else {
-        const seen = new Set<string>();
-        for (const m of arr(get(a, "members"))) {
-          const key = `${get(m, "station")}/${get(m, "profileId")}`;
-          const spent = spentBy.get(key);
-          if (spent !== undefined && !seen.has(key)) {
-            seen.add(key);
-            add(spent);
-          }
-        }
-      }
-      return { key: String(get(a, "key") ?? ""), title: String(get(a, "title") ?? ""), quota: a.profile.quota, cost: sum.cost, costText: sum.costText() };
-    })
-    .sort((a, b) => b.cost - a.cost || (a.title < b.title ? -1 : a.title > b.title ? 1 : 0));
+  const spentBy = new Map<string, Sum>();
+  for (const [k, i] of profiles) spentBy.set(k, i.sum);
   if (reading || detailsPreparing) notes.unshift(t("core-views.usage.note.reading"));
   if (since !== null && localDay(since, offset) > first) {
     const label = dayLabel(localDay(since, offset));
@@ -856,7 +1297,10 @@ export function usageView(sources: Source[], daysAsked: number, now: number, off
   const onlyShown = only !== null ? { list: only.list, key: only.key, title: onlyItem !== undefined ? itemLabel(onlyItem) : only.key } : null;
   const dayShown = dayOnly !== null ? (dayOnly === today ? t("core-views.usage.today") : dayLabel(dayOnly)) : null;
   const empty = detailsPreparing || total.calls === 0;
-  return { days, day: dayOnly, accounts: allowances, split, only: onlyShown, ...(wantPrices ? { prices: priceTables(sources, first, today) } : {}), wait: waitNote(waiting, failing, empty), empty, ...(detailsPreparing ? { detailsPreparing: true } : {}), ...(hasAutoOwner ? { hasAutoOwner: true } : {}), ...(costSplit !== undefined ? { costSplit } : {}), tiles, versus: t("core-views.usage.tile.versus", { n: days }), period: dayShown ?? t("core-views.usage.period", { n: days }), series, daily, many, max, top: scaleTop, ticks, lists, notes, basis: basisText };
+  return {
+    view: { days, day: dayOnly, accounts: [], split, only: onlyShown, ...(wantPrices ? { prices: priceTables(sources, first, today) } : {}), wait: waitNote(waiting, failing, empty), empty, ...(detailsPreparing ? { detailsPreparing: true } : {}), ...(hasAutoOwner ? { hasAutoOwner: true } : {}), ...(costSplit !== undefined ? { costSplit } : {}), tiles, versus: t("core-views.usage.tile.versus", { n: days }), period: dayShown ?? t("core-views.usage.period", { n: days }), series, daily, many, max, top: scaleTop, ticks, lists, notes, basis: basisText },
+    spentBy,
+  };
 }
 
 /// Price tables alone for `{ topic: "usage", prices: true }` (`UsagePricesView`), skipping usage aggregation and summary.
@@ -867,6 +1311,10 @@ export function usagePricesView(sources: Source[], daysAsked: number, now: numbe
   const waiting: string[] = [];
   const failing: { station: string; name: string; message: string }[] = [];
   for (const s of sources) {
+    if (s.value !== undefined && "ok" in s.value && get(s.value.ok, "_rollupPending") === true) {
+      waiting.push(s.name);
+      continue;
+    }
     if (!s.online && heldOffline(s) === undefined) continue;
     if (s.value === undefined) {
       waiting.push(s.name);

@@ -106,19 +106,40 @@ function groundOff(): void {
   setTimeout(() => b.remove(), 160);
 }
 
-/** A script's bytes fetched ahead (a preload, which the script of the same address then takes as it is added), so that
- *  all the waiting for the network is done while the mark shows, never once the mark has gone; done when it came or
- *  did not (the script added then says which). */
-export function fetchedAhead(src: string): Promise<void> {
-  return new Promise((done) => {
-    const l = document.createElement("link");
-    l.rel = "preload";
-    l.as = "script";
-    l.href = src;
-    l.onload = () => done();
-    l.onerror = () => done();
-    document.head.appendChild(l);
-  });
+declare const __MBUI_VERSION__: string;
+
+export function appFile(name: string): string {
+  return `/mbui/${name}?b=${__MBUI_VERSION__}`;
+}
+
+/** Start downloads only after the gate selects the app. The ordinary loads handle any failures. */
+export function preloadApp(doc = document): void {
+  function hint(name: string, as?: "fetch" | "script"): void {
+    const link = doc.createElement("link");
+    link.rel = as ? "preload" : "modulepreload";
+    if (as) link.as = as;
+    if (as === "fetch") link.crossOrigin = "anonymous";
+    link.href = appFile(name);
+    doc.head.appendChild(link);
+  }
+  try {
+    hint("stillfail_web.wasm", "fetch");
+    hint("host.js", "script");
+    hint("app.js", "script");
+    hint("stillfail_web.mjs");
+  } catch {
+    // The browser can refuse resource hints.
+  }
+}
+
+/** Read an optional app asset. Use the app's fallback if the fetch or the body read fails. */
+export async function fetchOptionalAsset(url: string): Promise<Uint8Array | null> {
+  try {
+    const response = await fetch(url);
+    return response.ok ? new Uint8Array(await response.arrayBuffer()) : null;
+  } catch {
+    return null;
+  }
 }
 
 /** The mark faded out on the bare ground before the app runs, so it is never drawn over what the app draws: the app's
@@ -153,24 +174,34 @@ export function bootMarkOut(): Promise<void> {
   });
 }
 
-interface Presents { present(...args: unknown[]): unknown }
+interface Presents {
+  present(...args: unknown[]): unknown;
+  setOnFirstPresented?(callback: () => void): void;
+}
 
-/** Taken away as the app's first frame is drawn (mbui's host draws every frame through `present`, which the app
- *  calls by name each time: host_js.mbt js_present): the host's own `present` is put back by that first successful
- *  call, so no frame after it runs anything of this. What is taken away is the bare ground by then (bootMarkOut):
- *  nothing of the mark is ever drawn over the app. `onPresented` fires synchronously on that first successful frame. */
+/** The host can defer a frame while shaders compile. Wait for it to draw, then lift the ground on the next frame.
+ *  Older hosts draw synchronously, so their first successful call to present still marks the first frame. */
 export function bootGoesWithFirstFrame(host: Presents | undefined, onPresented?: () => void): void {
+  let drawn = false;
+  const firstFrame = () => {
+    if (drawn) return;
+    drawn = true;
+    onPresented?.();
+    requestAnimationFrame(groundOff);
+  };
+  if (typeof host?.setOnFirstPresented === "function") {
+    host.setOnFirstPresented(firstFrame);
+    return;
+  }
   if (!host || typeof host.present !== "function") {
     bootGone();
     return;
   }
   const present = host.present;
   host.present = function (this: unknown, ...args: unknown[]) {
-    const drawn = present.apply(this, args);
+    const result = present.apply(this, args);
     host.present = present;
-    onPresented?.();
-    // (the canvas shows what was drawn as the browser paints this frame: the ground goes from the one after)
-    requestAnimationFrame(groundOff);
-    return drawn;
+    firstFrame();
+    return result;
   };
 }

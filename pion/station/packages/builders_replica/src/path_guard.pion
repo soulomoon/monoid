@@ -1,6 +1,7 @@
 // Security path, symlink, transcript allowlist, and restore-auth guards shared by
 // carry.pion, export.pion, and restore.pion.
 
+import "transcript_io"
 import "base_codec"
 import "js_json"
 import "locate"
@@ -57,6 +58,20 @@ fn is_windows_device_name(name : String) -> Bool {
   }
   let c3 = b[3].to_int() & 0xFF
   c3 >= 49 && c3 <= 57 && ((u0 == 67 && u1 == 79 && u2 == 77) || (u0 == 76 && u1 == 80 && u2 == 84))
+}
+
+fn is_hex24(s : String) -> Bool {
+  let b = s.to_bytes()
+  if b.length() != 24 {
+    return false
+  }
+  for i in 0..<24 {
+    let c = b[i].to_int() & 0xFF
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
 }
 
 fn is_hex12(s : String) -> Bool {
@@ -154,12 +169,15 @@ pub fn Files::valid_restore_attachment_shape(self : Files, data_dir : String, pa
       return Err("unsafe path segment in restored attachment: " + resolved)
     }
   }
-  let ok_shape = parts.length() >= 6 && parts.length() <= 7 &&
+  let ok_session_ws = parts.length() >= 6 && parts.length() <= 7 &&
   parts[0] == "sessions" && parts[1] != "" && parts[2] != "" &&
   parts[3] == "workspace" && parts[4] == "uploads" &&
   if parts.length() == 6 { valid_single_filename(parts[5]) } else { is_hex12(parts[5]) && valid_single_filename(parts[6]) }
-  if !ok_shape {
-    return Err("unsafe restored attachment path outside sessions/<c>/<id>/workspace/uploads/: " + resolved)
+  let ok_external_uploads = parts.length() >= 3 && parts.length() <= 4 &&
+  parts[0] == "session-uploads" && is_hex24(parts[1]) &&
+  if parts.length() == 3 { valid_single_filename(parts[2]) } else { is_hex12(parts[2]) && valid_single_filename(parts[3]) }
+  if !ok_session_ws && !ok_external_uploads {
+    return Err("unsafe restored attachment path outside sessions/<c>/<id>/workspace/uploads/ or session-uploads/<tag>/: " + resolved)
   }
   Ok(resolved)
 }
@@ -382,6 +400,11 @@ pub fn Files::is_legacy_data_uploads(self : Files, data_dir : String, path : Str
   parts.length() == 2 && parts[0] == "uploads" && valid_single_filename(parts[1])
 }
 
+fn mar_path_allowed(parts : Array[String], allowed : Array[String]) -> Bool {
+  parts.length() == 5 && transcript_io::mar_session(parts[2]) &&
+  allowed.contains("mar-id:" + parts[2]) && transcript_io::mar_file(parts[2],parts[3],parts[4])
+}
+
 pub fn Files::transcript_path_allowed(
   self : Files,
   data_dir : String,
@@ -398,12 +421,18 @@ pub fn Files::transcript_path_allowed(
     None => return false
   }
   let parts = self.segments(rel)
+  // MAR permits only runtime-owned filenames. Reject a directory grant,
+  // including one produced by an older sender's generic runtime fallback.
+  if parts.length() >= 2 && self.key(parts[0]) == "transcripts" && self.key(parts[1]) == "mar" {
+    return mar_path_allowed(parts,allowed)
+  }
   let path_key = self.key(resolved_path)
   for i in 0..<allowed.length() {
     let raw = allowed[i]
     if raw == "" || has_nul(raw) {
       continue
     }
+    if str_has_prefix(raw, "mar-id:") { continue }
     if str_has_prefix(raw, "codex-id:") {
       let cid = str_slice(raw, 9, raw.to_bytes().length())
       if cid != "" && valid_single_filename(cid) && parts.length() >= 3 && self.key(parts[0]) == "transcripts" && self.key(parts[1]) == "codex" {
@@ -720,39 +749,127 @@ fn validate_carry_dest(
   Ok(true)
 }
 
+struct ExportThreadRoots {
+  local : Array[String]
+  foreign : Array[String]
+  checked : Bool
+  complete : Bool
+}
+
+fn export_thread_key(ws : String, thread : Double) -> String {
+  ws + "\u{0}" + js_json::num_text(thread)
+}
+
+fn export_path_under(files : Files, path : String, roots : Array[String]) -> Bool {
+  for root in roots {
+    if let Some(rel) = files.under_of(root, path) {
+      if rel != "" { return true }
+    }
+  }
+  false
+}
+
+// Inline text belongs to the attachment's workspace even when a cold session has no local file.
+fn export_preview_roots(
+  db : sql_db::Db, files : Files, data_dir : String, thread : Double, ws : String, home : String,
+) -> Result[Array[String], String] {
+  let rows = match db.all(
+    "SELECT s.key, s.workspace FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND COALESCE(s.ws, ?) = ?",
+    [sql_db::double_to_json(thread), base_codec::json_str(home), base_codec::json_str(ws)],
+  ) {
+    Ok(rs) => rs
+    Err(e) => return Err("could not read attachment preview ownership: " + e.message)
+  }
+  let roots : Array[String] = []
+  for row in rows {
+    let key = field_text(row, "key")
+    let workspace = field_text(row, "workspace")
+    if key == "" || !files.absolute(workspace) || has_nul(workspace) { continue }
+    match files.session_room_of_path(data_dir, workspace) {
+      Some(room) => arr_push_unique_str(roots, room)
+      None => if let Some(tag) = external_session_upload_tag(files, data_dir, key, workspace) {
+        arr_push_unique_str(roots, files.join([files.resolve(data_dir), "session-uploads", tag]))
+      }
+    }
+  }
+  Ok(roots)
+}
+
+fn export_preview_path_allowed(files : Files, data_dir : String, path : String, roots : Array[String]) -> Bool {
+  if !files.absolute(path) { return false }
+  match files.valid_restore_attachment_shape(data_dir, path) {
+    Ok(resolved) => resolved == path && export_path_under(files, path, roots)
+    Err(_) => false
+  }
+}
+
 fn export_thread_roots(
   db : sql_db::Db,
   files : Files,
   data_dir : String,
-  thread_roots : Map[String, Array[String]],
+  thread_roots : Map[String, ExportThreadRoots],
   thread : Double,
-) -> Array[String] {
-  let tkey = js_json::num_text(thread)
+  ws : String,
+  home : String,
+  check_foreign : Bool,
+) -> ExportThreadRoots {
+  let tkey = export_thread_key(ws, thread)
   match thread_roots.get(tkey) {
-    Some(rs) => return rs
-    None => ()
+    Some(rs) if !check_foreign || rs.checked => return rs
+    _ => ()
   }
   let out_roots : Array[String] = []
-  match db.all_ordered(
-    "SELECT s.workspace FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?",
-    [sql_db::double_to_json(thread)],
-  ) {
+  let foreign : Array[String] = []
+  let schema = db.all_ordered("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'cloud_evicted_at' LIMIT 1", [])
+  let has_cloud_evicted = match schema { Ok(rs) => rs.length() > 0; Err(_) => false }
+  let cold = if has_cloud_evicted { "s.cloud_evicted_at IS NOT NULL" } else { "0" }
+  let sql = if check_foreign {
+    "SELECT s.key, s.workspace, COALESCE(s.ws,?1) AS scope_ws, "+cold+" AS cold FROM thread_sessions ts LEFT JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?2"
+  } else {
+    let query = "SELECT s.key, s.workspace FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?2 AND COALESCE(s.ws,?1) = ?3"
+    if has_cloud_evicted { query + " AND s.cloud_evicted_at IS NULL" } else { query }
+  }
+  let params = [base_codec::json_str(home), sql_db::double_to_json(thread)]
+  if !check_foreign { params.push(base_codec::json_str(ws)) }
+  let mut complete = check_foreign && schema.is_ok()
+  match db.all_ordered(sql, params) {
     Ok(rows) => {
+      if rows.length() == 0 { complete = false }
       for ri in 0..<rows.length() {
         let r = row_of_ordered(rows[ri])
+        let skey = text_or(jval_get(r, "key"), "")
         let sws = text_or(jval_get(r, "workspace"), "")
-        if sws != "" {
+        let sws_scope = if check_foreign { text_of(jval_get(r, "scope_ws")) } else { Some(ws) }
+        if skey == "" || sws == "" || has_nul(sws) || !files.absolute(sws) || sws_scope.is_none() { complete = false }
+        if num_of(jval_get(r, "cold")) != 0.0 { complete = false; continue }
+        if sws_scope == Some(ws) && sws != "" {
           match files.session_room_of_path(data_dir, sws) {
             Some(room) => arr_push_unique_str(out_roots, room)
-            None => arr_push_unique_str(out_roots, files.resolve(sws))
+            None => {
+              arr_push_unique_str(out_roots, files.resolve(sws))
+              if skey != "" {
+                let tag = host_shim::sha256_hex(skey.to_bytes()).slice(0, 24)
+                arr_push_unique_str(out_roots, files.join([files.resolve(data_dir), "session-uploads", tag]))
+              }
+            }
+          }
+        } else if check_foreign && skey != "" && sws != "" && sws_scope.is_some() && files.absolute(sws) && !has_nul(sws) {
+          match files.session_room_of_path(data_dir, sws) {
+            Some(room) if files.base_of(room) == skey || files.session_room_dir_of(data_dir, skey) == Some(room) =>
+            arr_push_unique_str(foreign, room)
+            Some(_) => ()
+            None => if let Some(tag) = external_session_upload_tag(files, data_dir, skey, sws) {
+              arr_push_unique_str(foreign, files.join([files.resolve(data_dir), "session-uploads", tag]))
+            }
           }
         }
       }
     }
-    Err(_) => ()
+    Err(_) => complete = false
   }
-  thread_roots.set(tkey, out_roots)
-  out_roots
+  let roots = ExportThreadRoots::{local:out_roots,foreign:foreign,checked:check_foreign,complete:complete}
+  thread_roots.set(tkey, roots)
+  roots
 }
 
 fn load_carry_logs(

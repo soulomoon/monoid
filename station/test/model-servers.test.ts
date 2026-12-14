@@ -455,7 +455,7 @@ test("a Portato profile: no address or key kept, Claude Code alone, its server's
   const profile = { id: "portato", runtime: "claude" as const, home: "/h", access: { kind: "api-provider" as const, provider: "portato" } };
   assert.equal(servedBy(profile), "portato");
   assert.equal(servedBy({ id: "x", home: "/h", access: { kind: "api-provider", provider: "custom", endpoint: "http://127.0.0.1:8765/v1" } }), undefined);
-  assert.deepEqual(profileRuntimes(profile), ["claude"]);
+  assert.deepEqual(profileRuntimes(profile), ["claude", "mar"]);
   // Not given its server's address, it points where nothing listens: what reads it so starts nothing and fails at once.
   assert.deepEqual(endpoints(source, undefined, undefined), { anthropic: UNSERVED });
   assert.equal(profileEnv(profile, "claude").ANTHROPIC_BASE_URL, UNSERVED);
@@ -905,7 +905,7 @@ test("an account on Portato: offered only where the app is, made without address
     const id = await accounts.newKeyedProfile({ access: { kind: "api-provider", provider: "portato", endpoint: "http://10.0.0.1:1", key: "sk-x" } }, viewer, "zh");
     assert.equal(state.starts, 1, "started once to list its models");
     const profile = accounts.profiles().find((p) => p.id === id)!;
-    assert.deepEqual(profile.runtimes, ["claude"]);
+    assert.deepEqual(profile.runtimes, ["claude", "mar"]);
     assert.deepEqual(profile.access, { kind: "api-provider", provider: "portato" });
     assert.deepEqual(profile.models, ["qwen-local", "qwen-small"], "its models are the account's");
     assert.equal(profile.model, "qwen-local", "a chat that names no model runs its first");
@@ -1066,7 +1066,7 @@ test("the local sources: served, Claude Code alone, LM Studio without tool searc
     assert.ok(source.served && !source.endpointRequired && source.keyOptional, id);
     const profile = { id, runtime: "claude" as const, home: "/h", model: "m", access: { kind: "api-provider" as const, provider: id } };
     assert.equal(servedBy(profile), id);
-    assert.deepEqual(profileRuntimes(profile), ["claude"]);
+    assert.deepEqual(profileRuntimes(profile), ["claude", "mar"]);
     const env = profileEnv(servedAt(profile, "http://127.0.0.1:41000"), "claude");
     assert.equal(env.ANTHROPIC_BASE_URL, "http://127.0.0.1:41000");
     assert.equal(env.ENABLE_TOOL_SEARCH, id === "lmstudio" ? "false" : undefined, `${id}: LM Studio's /v1/messages refuses tool_reference blocks`);
@@ -1244,7 +1244,7 @@ test("Splash's recipe: Apple silicon Mac only, discovers running server via /rea
   assert.ok(source.served && !source.endpointRequired && source.keyOptional);
   const profile = { id: "splash", runtime: "claude" as const, home: "/h", model: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF:AD-Q4_K_M", access: { kind: "api-provider" as const, provider: "splash" } };
   assert.equal(servedBy(profile), "splash");
-  assert.deepEqual(profileRuntimes(profile), ["claude", "codex", "dsh", "pi"]);
+  assert.deepEqual(profileRuntimes(profile), ["claude", "codex", "dsh", "pi", "mar"]);
   const claudeEnv = profileEnv(servedAt(profile, "http://127.0.0.1:41500"), "claude");
   assert.equal(claudeEnv.ANTHROPIC_BASE_URL, "http://127.0.0.1:41500");
   assert.equal(claudeEnv.CLAUDE_CODE_AUTO_MODE_SERVER, "0");

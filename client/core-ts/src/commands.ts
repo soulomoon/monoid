@@ -42,7 +42,8 @@ const actions = Object.fromEntries(
 
 const NAMED: Record<string, Named> = {
   ...actions,
-  "chat.relay": { group: "chat", words: "relay slack feishu lark channel thread 接力 jieli 频道", label: (_o, t) => t("web-main.relay.action") },
+  // non-ui: search keywords matched against typed queries, never shown
+  "chat.relay": { group: "chat", words: "relay continue slack feishu lark channel thread 继续 jixu 接力 jieli 频道", label: (_o, t) => t("web-main.relay.action") },
   // The page to a newer build of it, the desktop app to its newer build, looking for one now (its version page).
   "update.page": { group: "update", words: "update refresh", label: (_o, t) => t("web-main.webUpdate.foundRefresh") },
   "update.app": { group: "update", words: "update", label: (o, t) => t("web-pages.version.updateTo", { version: o.version ?? "" }) },

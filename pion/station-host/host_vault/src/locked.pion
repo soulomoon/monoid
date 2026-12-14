@@ -29,6 +29,16 @@ pub struct Lease {
   run_on_name : String
   at : Int64
   exp : Int64
+  // Approved for all the chats its owner starts here (`Grant.mine`); `reused`: the request whose grant this one reuses
+  // (`Request.reused`, none for one approved itself); `fixed_sec`: such a grant's fixed timeout (0: idle); `mine_rev`:
+  // the last vault_mine_ended row there was as it was approved (schema.pion `mine_ended_schema`; -1: none or unread);
+  // `mine_end`: of the station's shared grant and one reused from it (`Held.mineEnd`), when the approval it comes from
+  // ends at the latest (its `at` and 30 days): no use carries it past then (0: none, an approval's own grant).
+  mine : Bool
+  reused : String
+  fixed_sec : Int64
+  mine_rev : Int64
+  mine_end : Int64
 }
 pub enum Held {
   Pending(String, Int64)
@@ -49,11 +59,18 @@ fn with_held[T](actor : VaultActor, f : (sql_db::Db, Map[String, Held]) -> Resul
   result
 }
 
-fn expire_held(entries : Map[String, Held], now : Int64) -> Unit {
-  for key in entries.keys() {
+// Lets go of what has run out in `entries` (`self.held`, which the caller holds), a grant out of the `by_session` and
+// `held_order` indexes too: taken after `held`, as `store_held_grant` takes them, never the other way round.
+fn VaultActor::expire_held(self : VaultActor, entries : Map[String, Held], now : Int64) -> Unit {
+  let keys : Array[String] = []
+  for k in entries.keys() { keys.push(k) }
+  for key in keys {
     match entries.get(key) {
-      Some(Pending(_, until)) if until <= now => entries.remove(key)
-      Some(Granted(_, until, _)) if until <= now => entries.remove(key)
+      Some(Pending(_, until)) if until <= now => { let _ = entries.remove(key) }
+      Some(Granted(g, until, _)) if until <= now => {
+        let _ = entries.remove(key)
+        self.unindex_held_grant(key, g.session)
+      }
       _ => ()
     }
   }
@@ -113,10 +130,10 @@ fn cross_item(tx : sql_db::Db, ws : String, session : String, v : String, id : S
   })
 }
 
-pub fn VaultActor::request_locked(self : VaultActor, caller : Caller, home : String, v : String, q : UseRequest, now : Int64, listing_visible : (String, String, String) -> Bool, cross : Option[(String, String, String)] = None, cross_owner : String = "", run_on : Option[(String, String)] = None) -> Result[String, GrantError] {
+pub fn VaultActor::request_locked(self : VaultActor, caller : Caller, home : String, v : String, q : UseRequest, now : Int64, listing_visible : (String, String, String) -> Bool, cross : Option[(String, String, String)] = None, cross_owner : String = "", run_on : Option[(String, String)] = None, mine : Bool = false, mine_ask : Bool = false) -> Result[String, GrantError] {
   with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[String, GrantError] {
     self.handover_frozen_err()?
-    expire_held(entries, now)
+    self.expire_held(entries, now)
     let private_key = match entropy(32) {
       Ok(b) => b
       _ => return Err(Storage)
@@ -138,7 +155,7 @@ pub fn VaultActor::request_locked(self : VaultActor, caller : Caller, home : Str
           local
         }
       }
-      insert_request(tx, ws, session, v, item, q, pk, now, cross=cross, run_on=run_on)
+      insert_request(tx, ws, session, v, item, q, pk, now, cross=cross, run_on=run_on, mine=mine, mine_ask=mine_ask)
     }, storage)?
     entries.set(held_key(caller.workspace, q.id), Held::Pending(private_key.to_string(), now + 86400L))
     Ok(pk)
@@ -220,6 +237,9 @@ pub fn VaultActor::approve_locked(self : VaultActor, ws : String, home : String,
   let v = field(g, "vault")
   with_held(self, fn(db : sql_db::Db, entries : Map[String, Held]) -> Result[Unit, GrantError] {
     self.handover_frozen_err()?
+    // (approved for all its owner's chats: shared from the revocations there are before its item is read on, so one
+    // written meanwhile ends it; none where they cannot be read)
+    let mine_rev = if base_codec::json_get(g, "mine") is Some(Bool(true)) { mine_last(db) } else { -1L }
     let key = held_key(ws, id)
     let box = match entries.get(key) {
       Some(Pending(b, until)) if until > now => b.to_bytes()
@@ -263,15 +283,19 @@ pub fn VaultActor::approve_locked(self : VaultActor, ws : String, home : String,
         if req_owner == "" || viewer_email_lc == "" || viewer_email_lc != req_owner {
           return Err(Refused(403, "only the owner decides cross-workspace secret requests"))
         }
-        let owner_members = [viewer]
-        if !lock.members.contains(viewer) || !signer_allowed(lock, owner_members, g, station_vault::TAG_GRANT, viewer=Some(viewer)) {
-          return Err(Refused(403, "only the owner decides cross-workspace secret requests"))
+        if lock.ws != field(g, "ws") {
+          return Err(Refused(409, "grant does not match the request"))
         }
+        let owner_members = [viewer]
         let (signer, device) = match member_signer_of(lock, owner_members, sign_key, viewer=Some(viewer)) {
-          Some(pair) => pair
-          None => return Err(Refused(403, "signer no longer available"))
+          Some(pair) if lock.members.contains(viewer) => pair
+          _ => return Err(Refused(403, "a cross-workspace grant is signed by its owner's device in the lock"))
+        }
+        if !station_vault::record_signed_ok(station_rules_bridge::base_to_form(g), station_vault::TAG_GRANT) {
+          return Err(Refused(403, "the grant's signature is invalid"))
         }
         let item = cross_item(tx, ws, field(r, "session"), v, field(r, "item"), cws, req_owner)?
+        match mine_refused(g, r, item, "", "", signer) { Some(why) => return Err(Refused(409, why)); None => () }
         let checked = verify_grant(g, r, box, item, now)?
         match write_request(tx, "UPDATE vault_requests SET status='granted',body=json_set(body,'$.status','granted') WHERE ws=? AND id=? AND status='pending'", [text(ws), text(id)]) {
           Ok(1) => ()
@@ -282,13 +306,21 @@ pub fn VaultActor::approve_locked(self : VaultActor, ws : String, home : String,
       } else {
         if g_src != "" { return Err(Refused(409, "grant does not match the request")) }
         let (item, members) = locked_item(tx, ws, v, field(r, "item"))?
-        if !lock.members.contains(viewer) || !members.contains(viewer) || !signer_allowed(lock, members, g, station_vault::TAG_GRANT, viewer=Some(viewer)) {
-          return Err(Refused(403, "a vault member must sign this grant"))
+        if !members.contains(viewer) {
+          return Err(Refused(403, "only the vault's members decide its requests"))
+        }
+        if lock.ws != field(g, "ws") {
+          return Err(Refused(409, "grant does not match the request"))
         }
         let (signer, device) = match member_signer_of(lock, members, sign_key, viewer=Some(viewer)) {
-          Some(pair) => pair
-          None => return Err(Refused(403, "signer no longer available"))
+          Some(pair) if lock.members.contains(viewer) => pair
+          _ => return Err(Refused(403, "a grant is signed by a vault member's device in the lock"))
         }
+        if !station_vault::record_signed_ok(station_rules_bridge::base_to_form(g), station_vault::TAG_GRANT) {
+          return Err(Refused(403, "the grant's signature is invalid"))
+        }
+        let (vault_scope, vault_owner) = vault_scope_owner(tx, ws, v)?
+        match mine_refused(g, r, item, vault_scope, vault_owner, signer) { Some(why) => return Err(Refused(409, why)); None => () }
         let checked = verify_grant(g, r, box, item, now)?
         if field(g,"mode") == "browser" {
           consume_browser_renewal(tx,ws,field(g,"item"),r,checked.secret.value().unwrap_or(""))?
@@ -302,9 +334,12 @@ pub fn VaultActor::approve_locked(self : VaultActor, ws : String, home : String,
       }
     }, storage)?
     let lease = Lease::{signer:signer,device:device,sign_key:sign_key,
-      vault: v, item: field(g, "item"), cross_ws: cross_ws, cross_owner: cross_owner, scope_name: field(g, "scope"), session: grant.session, mode: field(g, "mode"), hosts: grant.hosts.to_imm(), filename: grant.secret.fields.get("filename").unwrap_or(""), username: grant.secret.fields.get("username").unwrap_or(""), secret: grant.secret.value().unwrap_or(""), once: field(g, "scope") == "once", idle_sec: grant.idle_sec, run_on: run_on_id, run_on_name: run_on_name, at: integer(g, "at").unwrap_or(0L), exp: integer(g, "exp").unwrap_or(grant.expires_sec)
+      vault: v, item: field(g, "item"), cross_ws: cross_ws, cross_owner: cross_owner, scope_name: field(g, "scope"), session: grant.session, mode: field(g, "mode"), hosts: grant.hosts.to_imm(), filename: grant.secret.fields.get("filename").unwrap_or(""), username: grant.secret.fields.get("username").unwrap_or(""), secret: grant.secret.value().unwrap_or(""), once: field(g, "scope") == "once", idle_sec: grant.idle_sec, run_on: run_on_id, run_on_name: run_on_name, at: integer(g, "at").unwrap_or(0L), exp: integer(g, "exp").unwrap_or(grant.expires_sec),
+      mine: base_codec::json_get(g, "mine") is Some(Bool(true)), reused: "", fixed_sec: mine_fixed_sec(g), mine_rev: mine_rev, mine_end: 0L,
     }
     self.store_held_grant(entries, key, lease, grant.expires_sec, 0)
+    // (approved for all its owner's chats: the station keeps its own shared one too, mine_pool.pion)
+    self.pool_share(db, ws, id, lease, grant.expires_sec, now, Some(device_on_view(lock)))
     Ok(())
   })
 }

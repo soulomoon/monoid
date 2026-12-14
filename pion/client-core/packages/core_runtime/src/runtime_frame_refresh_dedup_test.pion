@@ -1,0 +1,278 @@
+// Frame-driven refresh deduplication and lazy_when_idle enforcement in `core_runtime` (`live_sync_enabled=true`):
+// - `RowsCommitted` evaluates `search`, `chatSearch`, `chatRow`, `chatSubchats`, `profileDetail` once each,
+//   keeps cross-workspace `search`/`chatSearch` untouched, and coalesces `fleet` and `agentRates` via `queue_view_refresh`.
+// - `OverviewChanged` evaluates `overview`, `station`, `stationPart`, `settings`, `profileDetail`, and `chatRow` (`part`)
+//   once each and does not refresh unrelated stations.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "sync"
+import "wire"
+
+fn frd_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("check failed: " + msg)
+  }
+}
+
+fn frd_noop_transport() -> sync::StationTransport {
+  sync::StationTransport::{
+    request_k: fn(_m : String, _p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [], body: "{}".to_bytes() }))
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _on : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+}
+
+fn frd_install_counter(sess : RuntimeSession, counts : Map[Int64, Int], touch_chat : Array[String]) -> Unit {
+  let seq = [0]
+  sess.core.router.set_topic_evaluator(fn(id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+    if touch_chat.contains(topic.name) {
+      let _ = sess.db.all("SELECT id FROM chat WHERE station = ? LIMIT 1", params=[base_codec::json_str(sess.core.station)])
+    }
+    let n = counts.get(id).unwrap_or(0) + 1
+    counts.set(id, n)
+    seq[0] = seq[0] + 1
+    Some(protocol::CoreEvent::Value(id, base_codec::json_obj([("n", base_codec::json_int(seq[0]))]), None))
+  })
+}
+
+fn frd_count(counts : Map[Int64, Int], id : Int64) -> Int {
+  counts.get(id).unwrap_or(0)
+}
+
+test "runtime frame-driven: RowsCommitted evaluates eager topics once, scopes search, and coalesces lazy fleet/agentRates" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  sess.live_sync_enabled = true
+  read_me(h, sess)
+  answer_me(h, [IT_WS1, IT_WS2])
+  answer_workspace(h, IT_WS1, ["st-1"])
+  answer_workspace(h, IT_WS2, ["st-2"])
+  sess.core.set_viewer("lin@example.com", sub="u-lin", role="owner")
+  let st1 = IT_WS1 + "/st-1"
+  let st2 = IT_WS2 + "/st-2"
+  sess.core.attach_station_transport(st1, frd_noop_transport(), workspace=IT_WS1)
+  sess.core.attach_station_transport(st2, frd_noop_transport(), workspace=IT_WS2)
+  sess.core.note_station_link(st1, sync::ConnectionState::Connected)
+  sess.core.note_station_link(st2, sync::ConnectionState::Connected)
+  sess.station_online.set(st1, true)
+  sess.station_online.set(st2, true)
+  let _ = drain_and_emit(sess)
+
+  let counts : Map[Int64, Int] = Map::new()
+  frd_install_counter(sess, counts, ["search", "chatSearch", "chatRow", "chatSubchats", "profileDetail", "fleet", "agentRates"])
+
+  send(h, sess, "{\"id\":1,\"subscribe\":{\"topic\":\"search\",\"scope\":\"" + IT_WS1 + "\",\"query\":\"alpha\"}}")
+  send(h, sess, "{\"id\":2,\"subscribe\":{\"topic\":\"search\",\"scope\":\"" + IT_WS2 + "\",\"query\":\"alpha\"}}")
+  send(h, sess, "{\"id\":3,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + IT_WS1 + "\",\"query\":\"alpha\"}}")
+  send(h, sess, "{\"id\":4,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"" + IT_WS2 + "\",\"query\":\"alpha\"}}")
+  send(h, sess, "{\"id\":5,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + st1 + "\",\"session\":\"c-1\"}}")
+  send(h, sess, "{\"id\":6,\"subscribe\":{\"topic\":\"chatSubchats\",\"station\":\"" + st1 + "\",\"q\":\"c-1\"}}")
+  send(h, sess, "{\"id\":7,\"subscribe\":{\"topic\":\"profileDetail\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":8,\"subscribe\":{\"topic\":\"fleet\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":9,\"subscribe\":{\"topic\":\"fleet\",\"scope\":\"" + IT_WS2 + "\"}}")
+  send(h, sess, "{\"id\":10,\"subscribe\":{\"topic\":\"agentRates\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":11,\"subscribe\":{\"topic\":\"agentRates\",\"scope\":\"" + IT_WS2 + "\"}}")
+  let _ = drain_and_emit(sess)
+  for sid in [1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L, 11L] {
+    frd_must(frd_count(counts, sid) >= 1, "initial subscribe evaluated for id=" + sid.to_string() + " got=" + frd_count(counts, sid).to_string())
+  }
+  counts.clear()
+
+  let evs1 = match sess.core.station_events(st1) { Some(e) => e; None => panic("no st1 events") }
+  let chat1 = "{\"id\":\"c-1\",\"session\":\"c-1\",\"thread\":1,\"title\":\"One\",\"updatedAt\":100}"
+  let chat2 = "{\"id\":\"c-1\",\"session\":\"c-1\",\"thread\":1,\"title\":\"Two\",\"updatedAt\":200}"
+
+  // First RowsCommitted on st1: hook must not synchronously evaluate topics before frame drain.
+  match evs1.apply_sse_batch([wire::Event::{ id: None, name: "chat-mark", data: chat1 }]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("chat1 failed: " + e.message)
+  }
+  frd_must(counts.length() == 0, "on_chats_changed skips standalone pushes when frame-driven")
+
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(frd_count(counts, 1L) == 1, "search(ws1) evaluated once: got " + frd_count(counts, 1L).to_string())
+  frd_must(frd_count(counts, 2L) == 0, "search(ws2) untouched by st1 commit: got " + frd_count(counts, 2L).to_string())
+  frd_must(frd_count(counts, 3L) == 1, "chatSearch(ws1) evaluated once: got " + frd_count(counts, 3L).to_string())
+  frd_must(frd_count(counts, 4L) == 0, "chatSearch(ws2) untouched by st1 commit: got " + frd_count(counts, 4L).to_string())
+  frd_must(frd_count(counts, 5L) == 1, "chatRow(st1) evaluated once: got " + frd_count(counts, 5L).to_string())
+  frd_must(frd_count(counts, 6L) == 1, "chatSubchats(st1) evaluated once: got " + frd_count(counts, 6L).to_string())
+  frd_must(frd_count(counts, 7L) == 1, "profileDetail(ws1) evaluated once: got " + frd_count(counts, 7L).to_string())
+  frd_must(frd_count(counts, 8L) == 0 && frd_count(counts, 9L) == 0, "fleet deferred via queue_view_refresh")
+  frd_must(frd_count(counts, 10L) == 0 && frd_count(counts, 11L) == 0, "agentRates deferred via queue_view_refresh")
+
+  // Second RowsCommitted on st1 within coalescing window: lazy topics still coalesced.
+  match evs1.apply_sse_batch([wire::Event::{ id: None, name: "chat-mark", data: chat2 }]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("chat2 failed: " + e.message)
+  }
+  let _ = drain_and_emit(sess)
+  h.rt.advance(49)
+  let _ = drain_and_emit(sess)
+  frd_must(frd_count(counts, 8L) == 0 && frd_count(counts, 10L) == 0, "lazy fleet/agentRates wait for coalescing window")
+
+  // Coalescing window fires once for the 2-commit burst, scoped to ws1 only.
+  h.rt.advance(1)
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(frd_count(counts, 8L) == 1, "fleet(ws1) coalesced to 1 evaluation: got " + frd_count(counts, 8L).to_string())
+  frd_must(frd_count(counts, 9L) == 0, "fleet(ws2) untouched by st1 burst: got " + frd_count(counts, 9L).to_string())
+  frd_must(frd_count(counts, 10L) == 1, "agentRates(ws1) coalesced to 1 evaluation: got " + frd_count(counts, 10L).to_string())
+  frd_must(frd_count(counts, 11L) == 0, "agentRates(ws2) untouched by st1 burst: got " + frd_count(counts, 11L).to_string())
+}
+
+test "runtime frame-driven: OverviewChanged evaluates each topic once and isolates unrelated stations" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  sess.live_sync_enabled = true
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, ["st-1", "st-2"])
+  sess.core.set_viewer("lin@example.com", sub="u-lin", role="owner")
+  let st1 = IT_WS1 + "/st-1"
+  let st2 = IT_WS1 + "/st-2"
+  sess.core.attach_station_transport(st1, frd_noop_transport(), workspace=IT_WS1)
+  sess.core.attach_station_transport(st2, frd_noop_transport(), workspace=IT_WS1)
+  sess.core.note_station_link(st1, sync::ConnectionState::Connected)
+  sess.core.note_station_link(st2, sync::ConnectionState::Connected)
+  sess.station_online.set(st1, true)
+  sess.station_online.set(st2, true)
+  let _ = drain_and_emit(sess)
+
+  let counts : Map[Int64, Int] = Map::new()
+  frd_install_counter(sess, counts, [])
+
+  send(h, sess, "{\"id\":21,\"subscribe\":{\"topic\":\"overview\",\"station\":\"" + st1 + "\"}}")
+  send(h, sess, "{\"id\":22,\"subscribe\":{\"topic\":\"overview\",\"station\":\"" + st2 + "\"}}")
+  send(h, sess, "{\"id\":23,\"subscribe\":{\"topic\":\"station\",\"scope\":\"" + IT_WS1 + "\",\"station\":\"" + st1 + "\"}}")
+  send(h, sess, "{\"id\":24,\"subscribe\":{\"topic\":\"station\",\"scope\":\"" + IT_WS1 + "\",\"station\":\"" + st2 + "\"}}")
+  send(h, sess, "{\"id\":25,\"subscribe\":{\"topic\":\"stationPart\",\"scope\":\"" + IT_WS1 + "\",\"station\":\"" + st1 + "\",\"part\":\"profiles\"}}")
+  send(h, sess, "{\"id\":26,\"subscribe\":{\"topic\":\"stationPart\",\"scope\":\"" + IT_WS1 + "\",\"station\":\"" + st2 + "\",\"part\":\"profiles\"}}")
+  send(h, sess, "{\"id\":27,\"subscribe\":{\"topic\":\"settings\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":28,\"subscribe\":{\"topic\":\"profileDetail\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":29,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + st1 + "\",\"session\":\"c-1\"}}")
+  send(h, sess, "{\"id\":30,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + st2 + "\",\"session\":\"c-2\"}}")
+  let _ = drain_and_emit(sess)
+  for sid in [21L, 22L, 23L, 24L, 25L, 26L, 27L, 28L, 29L, 30L] {
+    frd_must(frd_count(counts, sid) >= 1, "initial subscribe evaluated for id=" + sid.to_string() + " got=" + frd_count(counts, sid).to_string())
+  }
+  counts.clear()
+
+  let evs1 = match sess.core.station_events(st1) { Some(e) => e; None => panic("no st1 events") }
+  let ov = "{\"viewer\":{\"via\":\"mesh\"},\"auto\":true,\"interrupted\":{\"count\":1,\"items\":[]},\"profiles\":[{\"id\":\"p1\",\"name\":\"Lin\",\"runtime\":\"claude\",\"runtimes\":[\"claude\"],\"models\":[\"claude-opus-5-5\"]}]}"
+  match evs1.apply_sse_batch([wire::Event::{ id: None, name: "overview", data: ov }]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("overview failed: " + e.message)
+  }
+  frd_must(counts.length() == 0, "on_overview_written skips standalone pushes when frame-driven")
+
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(frd_count(counts, 21L) == 1, "overview(st1) evaluated once: got " + frd_count(counts, 21L).to_string())
+  frd_must(frd_count(counts, 22L) == 0, "overview(st2) untouched: got " + frd_count(counts, 22L).to_string())
+  frd_must(frd_count(counts, 23L) == 1, "station(st1) evaluated once: got " + frd_count(counts, 23L).to_string())
+  frd_must(frd_count(counts, 24L) == 0, "station(st2) untouched: got " + frd_count(counts, 24L).to_string())
+  frd_must(frd_count(counts, 25L) == 1, "stationPart(st1,profiles) evaluated once: got " + frd_count(counts, 25L).to_string())
+  frd_must(frd_count(counts, 26L) == 0, "stationPart(st2,profiles) untouched: got " + frd_count(counts, 26L).to_string())
+  frd_must(frd_count(counts, 27L) == 1, "settings(ws1) evaluated once: got " + frd_count(counts, 27L).to_string())
+  frd_must(frd_count(counts, 28L) == 1, "profileDetail(ws1) evaluated once: got " + frd_count(counts, 28L).to_string())
+  frd_must(frd_count(counts, 29L) == 1, "chatRow(st1) evaluated once on part change: got " + frd_count(counts, 29L).to_string())
+  frd_must(frd_count(counts, 30L) == 0, "chatRow(st2) untouched: got " + frd_count(counts, 30L).to_string())
+}
+
+test "runtime frame-driven: fit-only OverviewChanged refreshes profiles/profilesOverview/usage once, and combined frame evaluates chatRow/chatWatch once" {
+  let h = Harness::new()
+  let sess = signed_in_session(h)
+  sess.live_sync_enabled = true
+  read_me(h, sess)
+  answer_me(h, [IT_WS1])
+  answer_workspace(h, IT_WS1, ["st-1", "st-2"])
+  sess.core.set_viewer("lin@example.com", sub="u-lin", role="owner")
+  let st1 = IT_WS1 + "/st-1"
+  let st2 = IT_WS1 + "/st-2"
+  sess.core.attach_station_transport(st1, frd_noop_transport(), workspace=IT_WS1)
+  sess.core.attach_station_transport(st2, frd_noop_transport(), workspace=IT_WS1)
+  sess.core.note_station_link(st1, sync::ConnectionState::Connected)
+  sess.core.note_station_link(st2, sync::ConnectionState::Connected)
+  sess.station_online.set(st1, true)
+  sess.station_online.set(st2, true)
+  let _ = drain_and_emit(sess)
+
+  let counts : Map[Int64, Int] = Map::new()
+  frd_install_counter(sess, counts, ["chatRow", "chatWatch", "chatJobs"])
+
+  send(h, sess, "{\"id\":41,\"subscribe\":{\"topic\":\"profiles\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":42,\"subscribe\":{\"topic\":\"profilesOverview\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":43,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + IT_WS1 + "\"}}")
+  send(h, sess, "{\"id\":44,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + st1 + "\",\"session\":\"c-1\"}}")
+  send(h, sess, "{\"id\":45,\"subscribe\":{\"topic\":\"chatRow\",\"station\":\"" + st2 + "\",\"session\":\"c-2\"}}")
+  send(h, sess, "{\"id\":46,\"subscribe\":{\"topic\":\"chatWatch\",\"station\":\"" + st1 + "\",\"session\":\"c-1\"}}")
+  send(h, sess, "{\"id\":47,\"subscribe\":{\"topic\":\"chatJobs\",\"station\":\"" + st1 + "\",\"session\":\"c-1\"}}")
+  let _ = drain_and_emit(sess)
+  for sid in [41L, 42L, 43L, 44L, 45L, 46L, 47L] {
+    frd_must(frd_count(counts, sid) >= 1, "initial subscribe evaluated for id=" + sid.to_string() + " got=" + frd_count(counts, sid).to_string())
+  }
+  counts.clear()
+
+  // 1) fit-only OverviewChanged (changed=["fit"], no "profiles"/"profiled") must refresh profiles eagerly once
+  //    and coalesce lazy profilesOverview/usage once after the view-refresh window.
+  sess.core.outbox.tell(sync::CoreEvent::OverviewChanged(st1, ["fit"]))
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(frd_count(counts, 41L) == 1, "profiles evaluated once on fit-only OverviewChanged: got " + frd_count(counts, 41L).to_string())
+  frd_must(frd_count(counts, 42L) == 0 && frd_count(counts, 43L) == 0, "lazy profilesOverview/usage deferred via queue_view_refresh")
+  h.rt.advance(50)
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(frd_count(counts, 41L) == 1, "profiles stays at 1 after coalescing window: got " + frd_count(counts, 41L).to_string())
+  frd_must(frd_count(counts, 42L) == 1, "profilesOverview evaluated once on fit-only OverviewChanged: got " + frd_count(counts, 42L).to_string())
+  frd_must(frd_count(counts, 43L) == 1, "usage evaluated once on fit-only OverviewChanged: got " + frd_count(counts, 43L).to_string())
+  counts.clear()
+
+  // 2) Same-frame RowsCommitted + OverviewChanged(["part", "profiles"]) + JobChanged:
+  //    chatRow(st1) and chatWatch(st1) evaluated strictly once, cross-station chatRow(st2) == 0.
+  let evs1 = match sess.core.station_events(st1) { Some(e) => e; None => panic("no st1 events") }
+  let chat1 = "{\"id\":\"c-1\",\"session\":\"c-1\",\"thread\":1,\"title\":\"One\",\"updatedAt\":100}"
+  let ov = "{\"viewer\":{\"via\":\"mesh\"},\"interrupted\":{\"count\":1,\"items\":[]},\"profiles\":[{\"id\":\"p1\",\"name\":\"Lin\",\"runtime\":\"claude\",\"runtimes\":[\"claude\"],\"models\":[\"claude-opus-5-5\"]}]}"
+  match evs1.apply_sse_batch([
+    wire::Event::{ id: None, name: "chat-mark", data: chat1 },
+    wire::Event::{ id: None, name: "overview", data: ov },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("combined batch failed: " + e.message)
+  }
+  sess.core.outbox.tell(sync::CoreEvent::JobChanged(st1, "j-1", false))
+  frd_must(counts.length() == 0, "hooks skip standalone pushes before frame drain")
+
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(frd_count(counts, 44L) == 1, "chatRow(st1) evaluated once in combined frame: got " + frd_count(counts, 44L).to_string())
+  frd_must(frd_count(counts, 45L) == 0, "chatRow(st2) untouched in combined frame: got " + frd_count(counts, 45L).to_string())
+  frd_must(frd_count(counts, 46L) == 1, "chatWatch(st1) evaluated once in combined frame: got " + frd_count(counts, 46L).to_string())
+  frd_must(frd_count(counts, 47L) == 1, "chatJobs(st1) evaluated once in combined frame: got " + frd_count(counts, 47L).to_string())
+  counts.clear()
+
+  // 3) Non-hook OverviewChanged(["part"]) alone does not refresh stations, while same-frame
+  //    OverviewChanged(["part"]) followed by OverviewChanged(["row"]) upgrades invalidation and refreshes stations once.
+  send(h, sess, "{\"id\":48,\"subscribe\":{\"topic\":\"stations\",\"scope\":\"" + IT_WS1 + "\"}}")
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  sess.core.overview_cache.station_rows.shadow = false
+  sess.core.overview_cache.reset_counters()
+  sess.core.outbox.tell(sync::CoreEvent::OverviewChanged(st2, ["part"]))
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(sess.core.overview_cache.stations_runs == 0, "part-only OverviewChanged does not refresh stations: got " + sess.core.overview_cache.stations_runs.to_string())
+  sess.core.outbox.tell(sync::CoreEvent::OverviewChanged(st2, ["part"]))
+  sess.core.outbox.tell(sync::CoreEvent::OverviewChanged(st2, ["row"]))
+  let _ = drain_and_emit(sess)
+  let _ = h.rt.run_ready()
+  frd_must(sess.core.overview_cache.stations_runs == 1, "stations evaluated once on same-frame part then row OverviewChanged: got " + sess.core.overview_cache.stations_runs.to_string())
+  frd_must(sess.core.overview_cache.station_rows_made >= 1, "station rows rebuilt on part then row upgrade: got " + sess.core.overview_cache.station_rows_made.to_string())
+}

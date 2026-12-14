@@ -742,7 +742,7 @@ test("routes: standalone signed KeyAsk (/vault/asks) isolates per-vault asks fro
   assert.notEqual(vaultsStore.askSnapshot(WS, VAULT, bobs), null);
   const vABDeleted = vaultOf(w, { seq: 2, epoch: 1, members: [w.alice, w.bob], certs: [], deleted: true });
   assert.equal((await askRoute("PUT", "/vault/vaults", "alice", vABDeleted)).status, 200);
-  assert.equal(vaultsStore.askSnapshot(WS, VAULT, bobs), null, "deleted vault wipes vault_asks");
+  assert.equal(vaultsStore.askSnapshot(WS, VAULT, bobs), null, "deleted vault wipes vault_ask_signers");
   assert.equal(isFor(firstTold.rawTo, { viewer: viewer("bob"), lang: "en" }, whose), false, "deleted vault blocks SSE replay");
   assert.equal((await askRoute("PUT", "/vault/asks", "bob", makeAsk(VAULT, 2000, { box: bobBox2 }), bobs)).status, 404);
 

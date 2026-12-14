@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
+
+// A git hook runs this with the repository's own GIT_DIR and GIT_INDEX_FILE set: the test's git, given those, committed
+// into the repository itself (its worktree checked out to the test's commits) though `-C` named the test's own.
+const ownGit = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("GIT_")));
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +16,7 @@ const RATCHET = "pion/station-main/hygiene-exceptions.json";
 const SRC = "pion/station-main/packages/p/src";
 
 function run(root: string | undefined, ...args: string[]) {
-  const r = spawnSync(process.execPath, [script, ...(root ? ["--root", root] : []), ...args], { encoding: "utf8" });
+  const r = spawnSync(process.execPath, [script, ...(root ? ["--root", root] : []), ...args], { encoding: "utf8", env: root ? ownGit() : process.env });
   return { code: r.status, out: r.stdout + r.stderr };
 }
 
@@ -102,7 +106,7 @@ test("a ratchet raised or added to by hand is refused against its base", (t) => 
     assert.match(out.out, says, what);
   }
   // --base reads the ratchet of a commit, and holds nothing when that commit has none
-  const git = (...a: string[]) => spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" });
+  const git = (...a: string[]) => spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8", env: ownGit() });
   git("init", "-q");
   git("commit", "-q", "--allow-empty", "-m", "none");
   assert.equal(run(root, "--base", "HEAD").code, 0, "a base without a ratchet");
@@ -128,7 +132,7 @@ test("prod_test_hooks transfers across git-verified file extraction without allo
   ].join("\n");
   const root = tree(t, { "pion/station/packages/smoke/src/main.pion": body });
   const git = (...a: string[]) => {
-    const r = spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" });
+    const r = spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8", env: ownGit() });
     assert.equal(r.status, 0, r.stderr);
   };
   git("init", "-q");

@@ -10,11 +10,15 @@ import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { BRIDGE, PiDriver, piHome, piSetup, sessionFile } from "../src/agents/pi.ts";
+import { ULTRA, ultraEnv, ultraModel, ultraOf } from "../src/accounts/ultra.ts";
 import { piRoute, profileEnv, profileRuntimes } from "../src/agents/profiles.ts";
 import type { AgentSession, OpenOptions, Profile, RuntimeEvent } from "../src/agents/runtime.ts";
 import { allLeft } from "../src/agents/runner.ts";
+import { openOptions } from "../src/sessions/actor.ts";
+import { isSessionServerTool } from "../src/comma/cmft.ts";
+import { mountDisplayName, piMountName } from "../src/tools/mcp-mounts.ts";
 import { learn } from "../src/accounts/catalog.ts";
 import { transcriptPath } from "./reference/transcript-paths.ts";
 
@@ -88,6 +92,18 @@ const kept = (path: string) =>
     .map((r) => [r.message.role, (r.message.content ?? []).flatMap((c: any) => (c.type === "text" ? [c.text] : c.type === "toolCall" ? [`call:${c.name}`] : []))]);
 
 describe("the Pi driver", { concurrency: true }, () => {
+  test("a Google AI Ultra plan's session runs Pi's own provider: no route, no provider of the station's, no key", async () => {
+    const d = driver();
+    const o = options({ model: undefined, effort: "high" }, { kind: "subscription" });
+    const session = await d.open(o, () => {});
+    const run = started(o.dump);
+    assert.deepEqual(run.argv.slice(run.argv.indexOf("--model")), ["--model", "google-ai-ultra/gemini-4-hydrogen", "--thinking", "high"], "the plan's first model where none is named");
+    assert.deepEqual(JSON.parse(run.env.STILLFAIL_PI_SETUP), { tools: { url: `${o.mcpUrl}/core` } });
+    assert.equal(run.env.STILLFAIL_PI_KEY, undefined);
+    assert.equal(run.env.PI_CODING_AGENT_DIR, piHome(o.profile.home), "where its sign-in is");
+    await session.dispose();
+  });
+
   test("a turn completes, from a process started with its arguments, environment, provider and the station's tools", async () => {
     const d = driver();
     const o = options({ effort: "high", skills: join(data, "skills-of-the-workspace") });
@@ -108,7 +124,7 @@ describe("the Pi driver", { concurrency: true }, () => {
     const file = sessionFile(o.profile.home, session.id());
     const instructions = run.argv[run.argv.indexOf("--append-system-prompt") + 1];
     assert.deepEqual(run.argv, [
-      "--mode", "rpc", "--offline", "--no-extensions", "-e", "builtin:mcp", "-e", BRIDGE, "--no-approve", "--no-skills", "--session", file,
+      "--mode", "rpc", "--offline", "--no-extensions", "-e", "builtin:mcp", "-e", "builtin:tool-search", "-e", BRIDGE, "--no-approve", "--no-skills", "--session", file,
       "--skill", o.skills, "--append-system-prompt", instructions, "--model", "stillfail/m1", "--thinking", "high",
     ]);
     assert.equal(readFileSync(instructions, "utf8"), "be brief", "after Pi's own, from a file of the session's");
@@ -120,9 +136,9 @@ describe("the Pi driver", { concurrency: true }, () => {
     assert.equal(env.STILLFAIL_PI_KEY, "k1", "the profile's key, not the station's own");
     assert.equal(env.STILLFAIL_MCP_TOKEN, o.mcpToken);
     // What the station's extension registers: OpenCode Go on pi-ai's chat completions, the session's route its header,
-    // the effort taken; the station's tools at their address. No secret: the key is read from the environment.
+    // the effort taken; the station's own tools at their address. No secret: the key is read from the environment.
     assert.deepEqual(JSON.parse(env.STILLFAIL_PI_SETUP), {
-      tools: { url: o.mcpUrl },
+      tools: { url: `${o.mcpUrl}/core` },
       provider: {
         name: "OpenCode Go", baseUrl: "https://opencode.ai/zen/go/v1", api: "openai-completions", apiKey: "$STILLFAIL_PI_KEY",
         models: [{ id: "m1", name: "m1", reasoning: true, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
@@ -319,7 +335,7 @@ describe("what a profile runs Pi on", () => {
     assert.ok(profileRuntimes(profile({ kind: "opencode-go", key: "k" })).includes("pi"));
     assert.ok(profileRuntimes(profile({ kind: "anthropic-api", key: "k" })).includes("pi"));
     assert.deepEqual(profileRuntimes(profile({ kind: "env" })), ["pi"]);
-    assert.deepEqual(profileRuntimes(profile({ kind: "subscription" })), [], "no sign-in of Pi's here");
+    assert.deepEqual(profileRuntimes(profile({ kind: "subscription" })), ["pi"], "its Google AI Ultra plan sign-in");
     // DeepSeek's own API on its chat completions (dsh has a route of its own there).
     assert.deepEqual(piRoute(profile({ kind: "api-provider", provider: "deepseek", key: "k" })), { name: "DeepSeek", api: "openai-completions", baseURL: "https://api.deepseek.com" });
     assert.deepEqual(piRoute(profile({ kind: "anthropic-api", key: "k" })), { name: "Anthropic", api: "anthropic-messages", baseURL: "https://api.anthropic.com" });
@@ -335,6 +351,159 @@ describe("what a profile runs Pi on", () => {
     assert.equal(own.setup.provider, undefined);
     assert.deepEqual(own.args.slice(own.args.indexOf("--model"), own.args.indexOf("--model") + 2), ["--model", "anthropic/claude-opus-5-5"]);
     assert.ok(!piSetup(null, undefined, o, "/f.jsonl", null).args.includes("--model"), "none named: Pi's own default");
+  });
+
+  test("a Google AI Ultra plan runs Pi's provider for it, the session's model or the profile's, else the plan's first", () => {
+    assert.equal(piRoute(profile({ kind: "subscription" })), null);
+    assert.deepEqual(profileEnv(profile({ kind: "subscription" }), "pi"), {}, "no key: its sign-in is in Pi's directory");
+    const pi = ULTRA.pi!;
+    assert.equal(ultraModel(pi, undefined), "google-ai-ultra/gemini-4-hydrogen");
+    assert.equal(ultraModel(pi, "gemini-4-neon"), "google-ai-ultra/gemini-4-neon");
+    assert.equal(ultraOf("pi", { kind: "opencode-go", key: "k" }), undefined, "any other's model as named");
+    assert.equal(ultraOf("pi", { kind: "subscription" }), pi, "a subscription naming no plan is the plan's");
+    assert.equal(ultraOf("pi", { kind: "subscription", plan: "google-ai-ultra" }), pi);
+    assert.equal(ultraOf("pi", { kind: "subscription", plan: "chatgpt" }), undefined, "another plan is not");
+    assert.deepEqual(pi.models, ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"]);
+    const { args, setup } = piSetup(null, ultraModel(pi, "gemini-4-carbon"), options({ effort: "low" }), "/f.jsonl", null);
+    assert.equal(setup.provider, undefined, "nothing registered by the bridge");
+    assert.deepEqual(args.slice(args.indexOf("--model")), ["--model", "google-ai-ultra/gemini-4-carbon", "--thinking", "low"]);
+    assert.ok(args.includes("--offline") && args.includes("--no-extensions"));
+  });
+
+  test("the station's extension declares its own tools to the model and defers each third-party server's", async () => {
+    const saved = { setup: process.env.STILLFAIL_PI_SETUP, token: process.env.STILLFAIL_MCP_TOKEN };
+    const tools = { url: "http://127.0.0.1:4750/mcp/core", servers: [{ name: "sf_Vellum", url: "http://127.0.0.1:4750/mcp/x/Vellum" }, { name: "sf_gh", url: "http://127.0.0.1:4750/mcp/x/gh%3Dgithub%40st2" }] };
+    process.env.STILLFAIL_PI_SETUP = JSON.stringify({ tools });
+    process.env.STILLFAIL_MCP_TOKEN = "tok-1";
+    try {
+      const { default: stillfail } = (await import(pathToFileURL(BRIDGE).href)) as { default: (pi: unknown) => void };
+      const servers: [string, Record<string, unknown>][] = [];
+      stillfail({ registerProvider: () => assert.fail("no provider in this setup"), registerMcpServer: (name: string, config: Record<string, unknown>) => servers.push([name, config]) });
+      const headers = { Authorization: "Bearer tok-1" };
+      assert.deepEqual(servers.map(([name, { url, headers, exposure }]) => [name, { url, headers, exposure }]), [
+        ["stillfail", { url: tools.url, headers, exposure: "direct" }],
+        ["sf_Vellum", { url: tools.servers[0]!.url, headers, exposure: "deferred" }],
+        ["sf_gh", { url: tools.servers[1]!.url, headers, exposure: "deferred" }],
+      ], "the station's own from the first prompt, each hosted server's through tool_search");
+      assert.ok(servers.every(([, config]) => !("toolExposure" in config)));
+      process.env.STILLFAIL_PI_SETUP = JSON.stringify({ tools: { url: tools.url } });
+      servers.length = 0;
+      stillfail({ registerProvider: () => {}, registerMcpServer: (name: string, config: Record<string, unknown>) => servers.push([name, config]) });
+      assert.deepEqual(servers.map(([name]) => name), ["stillfail"], "no hosted server: nothing deferred");
+    } finally {
+      if (saved.setup === undefined) delete process.env.STILLFAIL_PI_SETUP;
+      else process.env.STILLFAIL_PI_SETUP = saved.setup;
+      if (saved.token === undefined) delete process.env.STILLFAIL_MCP_TOKEN;
+      else process.env.STILLFAIL_MCP_TOKEN = saved.token;
+    }
+  });
+
+  test("the station's own tools are at /mcp/core and each hosted server on a mount of its own, named as Pi keeps it", () => {
+    const mcpServers = ["Vellum", "gh=github@st2", "gh=other", "stillfail", "", "very-long-server-name-that-is-forty-chars-long-x", "Vellum@st3"];
+    const { setup } = piSetup(null, undefined, options({ mcpServers }), "/f.jsonl", null);
+    assert.deepEqual(setup.tools, {
+      url: "http://127.0.0.1:4750/mcp/core",
+      servers: [
+        { name: "sf_Vellum", url: "http://127.0.0.1:4750/mcp/x/Vellum" },
+        { name: "sf_gh", url: "http://127.0.0.1:4750/mcp/x/gh%3Dgithub%40st2" },
+        { name: "sfx_very_long_server_name_that_is_forty_91a8457d", url: "http://127.0.0.1:4750/mcp/x/very-long-server-name-that-is-forty-chars-long-x" },
+      ],
+    }, "each display once, the first; none named stillfail or empty");
+    assert.deepEqual(piSetup(null, undefined, options({ mcpUrl: "http://127.0.0.1:4750/mcp/core" }), "/f.jsonl", null).setup.tools, { url: "http://127.0.0.1:4750/mcp/core" }, "a split address is taken as it is");
+    assert.deepEqual(piSetup(null, undefined, options({ mcpServers, noLocalTools: true }), "/f.jsonl", null).setup.tools, { url: "http://127.0.0.1:4750/mcp/core" }, "no local tools: no hosted server");
+    assert.deepEqual(piSetup(null, undefined, options({ mcpServers, mcpUrl: "" }), "/f.jsonl", null).setup, {}, "no address: no tools");
+    assert.throws(() => piSetup(null, undefined, options({ mcpServers, textOnly: true }), "/f.jsonl", null), /pi: textOnly is not supported/);
+  });
+
+  test("Pi's mount names: sf_<display> where Pi keeps the display as it is, sfx_<head>_<hash8> else, never alike", () => {
+    // (the same bytes as station_tools pi_mount_name: managed_mcp_schema_parity_test.pion)
+    const vectors: [string, string][] = [
+      ["Vellum", "sf_Vellum"],
+      ["cft", "sf_cft"],
+      ["dev_tools", "sf_dev_tools"],
+      ["dev-tools", "sfx_dev_tools_3219ce06"],
+      ["plugins", "sfx_plugins_92cd10e6"],
+      ["sf_plugins", "sf_sf_plugins"],
+      ["my-cft", "sfx_my_cft_2a244787"],
+      ["a--b", "sfx_a_b_90827a2e"],
+      ["--", "sfx_d8156bae"],
+      ["", "sfx_e3b0c442"],
+      ["x".repeat(45), "sf_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"],
+      ["x".repeat(46), "sfx_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx_404e0d6b"],
+      ["customer-feedback-triage-and-routing-service-v2", "sfx_customer_feedback_triage_and_routin_a76964df"],
+      ["customer-feedback-triage-and-ro_a76964", "sfx_customer_feedback_triage_and_ro_a76_4aaf3fbb"],
+      ["数据-工具", "sfx_6e26a618"],
+      ["__a__b__", "sfx_a_b_b7fa08f0"],
+      ["a_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-c", "sfx_a_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_b82f0ba3"],
+      ["abcdefghijklmnopqrstuvwxyz0123456_-z", "sfx_abcdefghijklmnopqrstuvwxyz0123456_z_ffcc322b"],
+      ["a_", "sfx_a_571fb0e3"],
+      ["_a", "sfx_a_34fb7160"],
+    ];
+    for (const [display, name] of vectors) {
+      assert.equal(piMountName(display), name, display);
+      assert.ok(/^[A-Za-z0-9_]+$/.test(name) && !name.includes("__") && name.length <= 48, name);
+    }
+    assert.equal(new Set(vectors.map(([, name]) => name)).size, vectors.length, "no two alike");
+    assert.notEqual(piMountName("plugins"), "sf_plugins", "a server plugins is never the workspace's plugins");
+  });
+
+  test("dev-tools and dev_tools keep their own Pi mounts in either order, beside a server named plugins", () => {
+    const name = (servers: string[]) => (piSetup(null, undefined, options({ mcpServers: servers }), "/f.jsonl", null).setup.tools.servers as { name: string; url: string }[]);
+    const forward = name(["dev-tools", "dev_tools", "plugins"]);
+    const backward = name(["plugins", "dev_tools", "dev-tools"]);
+    assert.deepEqual(forward.map((s) => [s.name, s.url]), [
+      ["sfx_dev_tools_3219ce06", "http://127.0.0.1:4750/mcp/x/dev-tools"],
+      ["sf_dev_tools", "http://127.0.0.1:4750/mcp/x/dev_tools"],
+      ["sfx_plugins_92cd10e6", "http://127.0.0.1:4750/mcp/x/plugins"],
+    ]);
+    assert.deepEqual(new Map(backward.map((s) => [s.name, s.url])), new Map(forward.map((s) => [s.name, s.url])), "each name the same server whatever the order");
+  });
+
+  test("a CMFT session's own server's tools are known under Pi's mount names too", () => {
+    const long = "customer-feedback-triage-and-routing-service-v2";
+    assert.ok(isSessionServerTool("mcp__sf_cft__reply", ["cft"]));
+    assert.ok(isSessionServerTool("mcp__sfx_my_cft_2a244787__reply", ["my-cft"]));
+    assert.ok(isSessionServerTool(`mcp__${piMountName(mountDisplayName(long))}__summarize`, [long]));
+    assert.ok(isSessionServerTool(`mcp__${piMountName(long)}__summarize`, [long]));
+    // (a tool name Pi cut to 64: its mount's name kept whole)
+    assert.ok(isSessionServerTool(`mcp__${piMountName(mountDisplayName(long))}__${"x".repeat(8)}_0123abcd`, [long]));
+    assert.ok(!isSessionServerTool("mcp__sf_plugins__echo", ["plugins"]), "the workspace's plugins are no session server's");
+    assert.ok(!isSessionServerTool("mcp__sf_other__reply", ["cft"]));
+    assert.ok(isSessionServerTool("mcp__sf-cft__reply", ["cft"]), "Claude's as before");
+    assert.ok(isSessionServerTool("mcp__stillfail__sf_cft__reply", ["sf_cft"]), "merged as before");
+    // (a Pi mount's segment alone: a server named sf_cft or sf_plugins is not another's mount)
+    assert.equal(isSessionServerTool("mcp__sf_cft__reply", ["sf_cft"]), false);
+    assert.equal(isSessionServerTool("mcp__sf_sf_cft__reply", ["sf_cft"]), true);
+    assert.equal(isSessionServerTool("mcp__sf_plugins__echo", ["sf_plugins"]), false);
+    assert.equal(isSessionServerTool("mcp__sf_cft", ["cft"]), false, "no tool after the mount");
+  });
+
+  test("a Pi session is given its hosted servers as Claude Code's is, no other runtime", async () => {
+    const asked: string[] = [];
+    const deps = {
+      mcpUrl: () => "http://127.0.0.1:4750/mcp",
+      mcpServersFor: (key: string) => (asked.push(key), ["Vellum", "gh=github@st2"]),
+      reposDir: () => "/data/repos",
+      memoryPath: () => join(data, "agent", "MEMORY.md"),
+    };
+    const profile = { id: "p", runtime: "pi", home: "/h" } as never;
+    const row = (runtime: string) => ({ key: `ember:CHAT:${runtime}`, runtime, workspace: data, token: "t", cwd: data });
+    assert.deepEqual((await openOptions(row("pi"), profile, deps, "")).mcpServers, ["Vellum", "gh=github@st2"]);
+    assert.deepEqual((await openOptions(row("claude"), profile, deps, "")).mcpServers, ["Vellum", "gh=github@st2"]);
+    assert.equal((await openOptions(row("codex"), profile, deps, "")).mcpServers, undefined);
+    assert.deepEqual(asked, ["ember:CHAT:pi", "ember:CHAT:claude"]);
+  });
+
+  test("Pi is given its built-in MCP and tool search before the station's extension, and no other", () => {
+    const { args } = piSetup(null, undefined, options(), "/f.jsonl", null, "/b.mjs");
+    const at = args.indexOf("--no-extensions");
+    assert.deepEqual(args.slice(at, at + 7), ["--no-extensions", "-e", "builtin:mcp", "-e", "builtin:tool-search", "-e", "/b.mjs"]);
+    assert.equal(args.filter((a) => a === "-e").length, 3);
+  });
+
+  test("Pi's sign-in commands run in the profile's Pi directory, with no other directory or key", () => {
+    const env = ultraEnv(ULTRA.pi!, "/h", { PATH: "/bin", PI_CODING_AGENT_DIR: "/mine", PI_CODING_AGENT_SESSION_DIR: "/s", GEMINI_API_KEY: "g", GOOGLE_API_KEY: "k" });
+    assert.deepEqual(env, { PATH: "/bin", PI_CODING_AGENT_DIR: piHome("/h"), PI_TELEMETRY: "0", PI_SKIP_VERSION_CHECK: "1" });
   });
 
   test("the model it registers takes its window, output and images from the model catalog", () => {

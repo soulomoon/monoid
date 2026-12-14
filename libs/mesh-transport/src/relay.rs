@@ -1,7 +1,7 @@
 //! A workspace relay's forwarding endpoint is independent of its control link.
 //! Only a complete issuer-authenticated snapshot changes its live admission.
 use crate::{announcement::{Descriptor}, directory::{Receiver, Snapshot}, identity::{Binding, neighbor_secret}, routing::Scope, runtime::{Runtime, Peer, ALPN}};
-use iroh::{Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, endpoint::presets::Minimal};
+use iroh::{Endpoint, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio::sync::Mutex;
 mod bootstrap;
@@ -31,7 +31,7 @@ impl Forwarder {
     pub async fn bind(key: &SecretKey, scope: Scope, issuer: EndpointId, generation: u64) -> Result<Self, String> {
         if generation == 0 || generation > 9_007_199_254_740_991 { return Err("invalid relay generation".into()); }
         let policy=crate::policy::TransitPolicy::empty();
-        let endpoint = Endpoint::builder(Minimal).secret_key(neighbor_secret(key, scope, policy.digest()))
+        let endpoint = crate::pq_endpoint_builder().secret_key(neighbor_secret(key, scope, policy.digest()))
             .alpns(vec![ALPN.to_vec()]).relay_allowlist(policy.relay_urls.clone()).relay_mode(if policy.relay_urls.is_empty(){RelayMode::Disabled}else{RelayMode::custom(policy.relay_urls.clone())}).bind().await.map_err(|e| e.to_string())?;
         let runtime = Runtime::start_proven(endpoint.clone(), Binding::sign(key, scope, policy.digest(), generation, true), vec![], false)?;
         Ok(Self { endpoint, key:key.clone(), policy:policy.clone(), scope, node: key.public(), issuer, control:None,
@@ -81,7 +81,7 @@ impl Forwarder {
         }
         for global in &mut snapshot.policy.global_relays {restrict_address(&mut global.address,allowed)?;}
         if !snapshot.policy.global_relays.is_empty() && self.control.is_none() {
-            self.control=Some(Endpoint::builder(Minimal).secret_key(self.key.clone())
+            self.control=Some(crate::pq_endpoint_builder().secret_key(self.key.clone())
                 .relay_allowlist(allowed.clone()).relay_mode(if allowed.is_empty(){RelayMode::Disabled}else{RelayMode::custom(allowed.clone())})
                 .bind().await.map_err(|e|e.to_string())?);
         }
@@ -122,7 +122,7 @@ impl Forwarder {
         self.endpoint.close().await;
         if let Some(control)=self.control.take() {control.close().await;}
         let binding=Binding::sign(&self.key,self.scope,policy.digest(),self.binding.generation,true);
-        let endpoint=Endpoint::builder(Minimal).secret_key(neighbor_secret(&self.key,self.scope,policy.digest()))
+        let endpoint=crate::pq_endpoint_builder().secret_key(neighbor_secret(&self.key,self.scope,policy.digest()))
             .alpns(vec![ALPN.to_vec()]).relay_allowlist(policy.relay_urls.clone()).relay_mode(if policy.relay_urls.is_empty(){RelayMode::Disabled}else{RelayMode::custom(policy.relay_urls.clone())}).bind().await.map_err(|e|e.to_string())?;
         let runtime=Runtime::start_proven(endpoint.clone(),binding.clone(),vec![],false)?;
         let next=Arc::new(Mutex::new(State {runtime,private:vec![],public:BTreeMap::new(),globals:BTreeMap::new(),epoch:0,

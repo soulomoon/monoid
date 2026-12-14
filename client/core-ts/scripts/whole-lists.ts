@@ -23,24 +23,6 @@ export const WHOLE: [file: string, line: string, why: string, until: string][] =
     "listKnown: whether a list is known, read only while it is not (nothing held then, nothing loaded)",
     "stays: it reads no row",
   ],
-  [
-    "src/views/views.ts",
-    `: head !== null && data.listed(s.address, "chats") ? ({ ok: head.get(s.address) ?? [] } as Value) : this.value({ topic: "chatRows", station: s.address }); // whole-lists: #chatsWhole`,
-    "#chatsWhole: search, chatSearch (and the `@` menu's other workspaces) and a share's choice find what is typed in every chat's row as the list makes it (refs.ts search: its title, its agents' and origin's words, its last line, its station's name)",
-    "each chat's find text kept beside its record (the next change: one kept-rows mechanism with `chat_row`)",
-  ],
-  [
-    "src/views/views.ts",
-    `const unloaded = known.filter((s) => !data.loaded({ topic: "chatRows", station: s }));`,
-    "#chatsWhole's first screen while its stations' rows are not loaded (#head), as above",
-    "as above",
-  ],
-  [
-    "src/views/views.ts",
-    `data.shared({ topic: "chatRows", station });`,
-    "#head: #chatsWhole's stations' rows loaded behind its first screen, as above",
-    "as above",
-  ],
 ];
 
 const SKIPPED = [/^src\/db\//, /^src\/data\.ts$/, /^src\/station\//];

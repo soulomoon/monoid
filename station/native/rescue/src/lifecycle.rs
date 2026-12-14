@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ed25519_dalek::{Signature, VerifyingKey};
+use ml_dsa::{
+    EncodedVerifyingKey as MlDsaEncodedVerifyingKey, MlDsa87, Signature as MlDsaSignature,
+    Verifier as MlDsaVerifier, VerifyingKey as MlDsaVerifyingKey,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -186,21 +190,42 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-pub fn key_id(raw_pubkey: &[u8; 32]) -> String {
+pub const MLDSA87_PUBLIC_KEY_BYTES: usize = 2592;
+pub const MLDSA87_SIGNATURE_BYTES: usize = 4627;
+pub const MAX_RELEASE_SIGNATURES: usize = 16;
+
+#[derive(Clone, Debug, Default)]
+pub struct TrustedKeys {
+    pub ed25519: HashMap<String, [u8; 32]>,
+    pub mldsa87: HashMap<String, Vec<u8>>,
+}
+
+pub fn key_id(raw_pubkey: &[u8]) -> String {
     sha256_hex(raw_pubkey)[..16].to_string()
 }
 
-pub fn trusted_keys(extra_env: Option<&str>) -> HashMap<String, [u8; 32]> {
-    let mut map = HashMap::new();
-    let mut add_key = |raw_b64: &str| {
-        let trimmed = raw_b64.trim();
+pub fn trusted_keys(extra_env: Option<&str>) -> TrustedKeys {
+    let mut keys = TrustedKeys::default();
+    let mut add_key = |raw_entry: &str| {
+        let trimmed = raw_entry.trim();
         if trimmed.is_empty() || trimmed.starts_with("__") {
             return;
         }
-        if let Ok(bytes) = B64.decode(trimmed) {
-            if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                map.insert(key_id(&arr), arr);
+        let (alg, b64) = match trimmed.split_once(':') {
+            Some(("ml-dsa-87", rest)) => ("ml-dsa-87", rest),
+            Some(("ed25519", rest)) => ("ed25519", rest),
+            Some(_) => return,
+            None => ("ed25519", trimmed),
+        };
+        let Ok(bytes) = B64.decode(b64) else {
+            return;
+        };
+        if alg == "ml-dsa-87" {
+            if bytes.len() == MLDSA87_PUBLIC_KEY_BYTES {
+                keys.mldsa87.insert(key_id(&bytes), bytes);
             }
+        } else if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
+            keys.ed25519.insert(key_id(&arr), arr);
         }
     };
     for k in RELEASE_KEYS {
@@ -211,10 +236,10 @@ pub fn trusted_keys(extra_env: Option<&str>) -> HashMap<String, [u8; 32]> {
             add_key(k);
         }
     }
-    map
+    keys
 }
 
-pub fn trusted_keys_from_env() -> HashMap<String, [u8; 32]> {
+pub fn trusted_keys_from_env() -> TrustedKeys {
     let extra = std::env::var("STILLFAIL_RELEASE_KEYS").ok();
     trusted_keys(extra.as_deref())
 }
@@ -223,42 +248,136 @@ fn is_valid_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn verify_mldsa87_raw(pub_bytes: &[u8], words: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+    let mut enc = MlDsaEncodedVerifyingKey::<MlDsa87>::default();
+    if pub_bytes.len() != enc.as_slice().len() {
+        return Err("invalid trusted ML-DSA-87 public key".to_string());
+    }
+    enc.as_mut_slice().copy_from_slice(pub_bytes);
+    let vk = MlDsaVerifyingKey::<MlDsa87>::decode(&enc);
+    let sig = MlDsaSignature::<MlDsa87>::try_from(sig_bytes)
+        .map_err(|_| "rescue release ML-DSA-87 signature is malformed".to_string())?;
+    vk.verify(words, &sig)
+        .map_err(|_| "rescue release ML-DSA-87 signature verification failed".to_string())
+}
+
 /// Verifies a signed `rescue.json` manifest (matching `shared/release-signed.ts`).
+/// Supports legacy Ed25519 fields (`key`/`signature`) and algorithm-tagged `signatures` (`ed25519` / `ml-dsa-87`),
+/// enforcing every algorithm present in `trusted`.
 pub fn verify_rescue_manifest(
     feed: &Value,
-    trusted: &HashMap<String, [u8; 32]>,
+    trusted: &TrustedKeys,
 ) -> Result<VerifiedRescueRelease, String> {
     let release_b64 = feed
         .get("release")
         .and_then(Value::as_str)
         .ok_or_else(|| "rescue release manifest is not signed".to_string())?;
-    let sig_b64 = feed
-        .get("signature")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "rescue release manifest is missing signature".to_string())?;
-    let key_name = feed
-        .get("key")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "rescue release manifest is missing key id".to_string())?;
 
-    let pub_bytes = trusted
-        .get(key_name)
-        .ok_or_else(|| format!("rescue release signed by untrusted key ({key_name})"))?;
-    let vk = VerifyingKey::from_bytes(pub_bytes)
-        .map_err(|_| "invalid trusted Ed25519 public key".to_string())?;
+    let mut candidates: Vec<(&str, &str, &str)> = Vec::new();
+    let has_sig = feed.get("signature").is_some();
+    let has_key = feed.get("key").is_some();
+    if has_sig || has_key {
+        let sig_b64 = feed
+            .get("signature")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "rescue release manifest is missing signature".to_string())?;
+        let key_name = feed
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "rescue release manifest is missing key id".to_string())?;
+        candidates.push(("ed25519", key_name, sig_b64));
+    }
+    if let Some(sigs_val) = feed.get("signatures") {
+        let arr = sigs_val
+            .as_array()
+            .filter(|a| !a.is_empty() && a.len() <= MAX_RELEASE_SIGNATURES)
+            .ok_or_else(|| "rescue release signatures list is malformed".to_string())?;
+        for item in arr {
+            let alg = item
+                .get("alg")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "rescue release signatures entry missing alg".to_string())?;
+            let key_name = item
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "rescue release signatures entry missing key".to_string())?;
+            let sig_b64 = item
+                .get("sig")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "rescue release signatures entry missing sig".to_string())?;
+            candidates.push((alg, key_name, sig_b64));
+        }
+    }
+    if candidates.is_empty() {
+        return Err("rescue release manifest is not signed".to_string());
+    }
 
     let words_bytes = B64
         .decode(release_b64)
         .map_err(|_| "rescue release payload is not valid base64".to_string())?;
-    let sig_bytes = B64
-        .decode(sig_b64)
-        .map_err(|_| "rescue release signature is not valid base64".to_string())?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| "rescue release signature must be 64 bytes".to_string())?;
-    let sig = Signature::from_bytes(&sig_arr);
-    vk.verify_strict(&words_bytes, &sig)
-        .map_err(|_| "rescue release signature verification failed".to_string())?;
+
+    let mut matched_any = false;
+    let mut verified_ed25519 = false;
+    let mut verified_mldsa87 = false;
+
+    for &(alg, key_name, sig_b64) in &candidates {
+        match alg {
+            "ed25519" => {
+                let sig_bytes = B64
+                    .decode(sig_b64)
+                    .map_err(|_| "rescue release signature is not valid base64".to_string())?;
+                let sig_arr: [u8; 64] = sig_bytes
+                    .try_into()
+                    .map_err(|_| "rescue release signature must be 64 bytes".to_string())?;
+                let Some(pub_bytes) = trusted.ed25519.get(key_name) else {
+                    continue;
+                };
+                matched_any = true;
+                let vk = VerifyingKey::from_bytes(pub_bytes)
+                    .map_err(|_| "invalid trusted Ed25519 public key".to_string())?;
+                let sig = Signature::from_bytes(&sig_arr);
+                vk.verify_strict(&words_bytes, &sig)
+                    .map_err(|_| "rescue release signature verification failed".to_string())?;
+                verified_ed25519 = true;
+            }
+            "ml-dsa-87" => {
+                let sig_bytes = B64
+                    .decode(sig_b64)
+                    .map_err(|_| "rescue release ML-DSA-87 signature is not valid base64".to_string())?;
+                if sig_bytes.len() != MLDSA87_SIGNATURE_BYTES {
+                    return Err("rescue release ML-DSA-87 signature must be 4627 bytes".to_string());
+                }
+                let Some(pub_bytes) = trusted.mldsa87.get(key_name) else {
+                    continue;
+                };
+                matched_any = true;
+                verify_mldsa87_raw(pub_bytes, &words_bytes, &sig_bytes)?;
+                verified_mldsa87 = true;
+            }
+            _ => continue,
+        }
+    }
+
+    if !matched_any {
+        let desc = feed
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                candidates
+                    .iter()
+                    .map(|(a, k, _)| format!("{a}:{k}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+        return Err(format!("rescue release signed by untrusted key ({desc})"));
+    }
+    if !trusted.ed25519.is_empty() && !verified_ed25519 {
+        return Err("rescue release is missing a required Ed25519 signature".to_string());
+    }
+    if !trusted.mldsa87.is_empty() && !verified_mldsa87 {
+        return Err("rescue release is missing a required ML-DSA-87 signature".to_string());
+    }
 
     let release: VerifiedRescueRelease = serde_json::from_slice(&words_bytes)
         .map_err(|e| format!("rescue release words are not valid JSON: {e}"))?;
@@ -454,7 +573,7 @@ pub fn apply_verified_upgrade(
     manifest: &Value,
     binary_bytes: &[u8],
     allow_downgrade: bool,
-    trusted: &HashMap<String, [u8; 32]>,
+    trusted: &TrustedKeys,
     now_ms: u64,
 ) -> Result<UpgradeOutcome, String> {
     let release = verify_rescue_manifest(manifest, trusted)?;
@@ -682,7 +801,7 @@ mod tests {
         assert!(verify_rescue_manifest(&bad_sig, &trusted).is_err());
 
         // Unknown key must fail.
-        let empty_trusted = HashMap::new();
+        let empty_trusted = TrustedKeys::default();
         assert!(verify_rescue_manifest(&feed, &empty_trusted).is_err());
 
         // Wrong kind must fail.
@@ -690,6 +809,92 @@ mod tests {
         wrong_kind["kind"] = json!("stillfail-station-release");
         let bad_kind_feed = sign_manifest(&sk, &wrong_kind);
         assert!(verify_rescue_manifest(&bad_kind_feed, &trusted).is_err());
+    }
+
+    #[test]
+    fn verifies_hybrid_ed25519_and_mldsa87_manifest_and_blocks_downgrade() {
+        use ml_dsa::{Keypair, Seed, SigningKey as MlDsaSigningKey};
+
+        let ed_sk = SigningKey::from_bytes(&[0x43u8; 32]);
+        let ed_pub = ed_sk.verifying_key().to_bytes();
+        let ed_pub_b64 = B64.encode(ed_pub);
+        let ed_id = key_id(&ed_pub);
+
+        let pq_seed = Seed::from([0x7au8; 32]);
+        let pq_sk = MlDsaSigningKey::<MlDsa87>::from_seed(&pq_seed);
+        let pq_pub_enc = pq_sk.verifying_key().encode();
+        let pq_pub_bytes = pq_pub_enc.as_slice();
+        let pq_pub_b64 = B64.encode(pq_pub_bytes);
+        let pq_id = key_id(pq_pub_bytes);
+
+        let env_hybrid = format!("{ed_pub_b64},ml-dsa-87:{pq_pub_b64}");
+        let hybrid_trusted = trusted_keys(Some(&env_hybrid));
+
+        let sha = sha256_hex(b"hello-pq-rescue");
+        let words = json!({
+            "kind": "stillfail-rescue-release",
+            "version": "0.1.12346",
+            "build": 12346,
+            "commit": "abcdef0123456789",
+            "builds": {
+                "linux-x64": {
+                    "file": "rescue/stillfail-rescue-0.1.12346-linux-x64",
+                    "sha256": sha,
+                    "size": 15,
+                }
+            }
+        });
+        let raw_words = serde_json::to_vec(&words).unwrap();
+        let ed_sig_b64 = B64.encode(ed_sk.sign(&raw_words).to_bytes());
+        let pq_sig_enc = pq_sk.expanded_key().sign_deterministic(&raw_words, &[]).unwrap().encode();
+        let pq_sig_b64 = B64.encode(pq_sig_enc.as_slice());
+
+        let dual_feed = json!({
+            "version": words["version"],
+            "build": words["build"],
+            "commit": words["commit"],
+            "release": B64.encode(&raw_words),
+            "signature": ed_sig_b64,
+            "key": ed_id,
+            "signatures": [
+                { "alg": "ed25519", "key": ed_id, "sig": ed_sig_b64 },
+                { "alg": "ml-dsa-87", "key": pq_id, "sig": pq_sig_b64 },
+            ],
+        });
+
+        // 1. Dual-signed manifest passes hybrid trust set.
+        let ok = verify_rescue_manifest(&dual_feed, &hybrid_trusted).unwrap();
+        assert_eq!(ok.build, 12346);
+
+        // 2. Dual-signed manifest also passes legacy Ed25519-only trust set (forward compatibility).
+        let ed_only_trusted = trusted_keys(Some(&ed_pub_b64));
+        assert!(verify_rescue_manifest(&dual_feed, &ed_only_trusted).is_ok());
+
+        // 3. Stripping ML-DSA-87 signature MUST be rejected by hybrid trust set.
+        let ed_only_feed = sign_manifest(&ed_sk, &words);
+        let err = verify_rescue_manifest(&ed_only_feed, &hybrid_trusted).unwrap_err();
+        assert!(err.contains("ML-DSA-87"), "expected ML-DSA-87 refusal, got: {err}");
+
+        // 4. Tampering with ML-DSA-87 signature MUST be rejected even when Ed25519 is valid.
+        let mut bad_pq = dual_feed.clone();
+        let mut tampered = pq_sig_enc.as_slice().to_vec();
+        tampered[0] ^= 0xff;
+        bad_pq["signatures"][1]["sig"] = json!(B64.encode(&tampered));
+        assert!(verify_rescue_manifest(&bad_pq, &hybrid_trusted).is_err());
+
+        // 5. Pure ML-DSA-87 manifest verifies under ML-DSA-87-only trust set.
+        let mut pq_only_trusted = TrustedKeys::default();
+        pq_only_trusted.mldsa87.insert(pq_id.clone(), pq_pub_bytes.to_vec());
+        let pq_only_feed = json!({
+            "version": words["version"],
+            "build": words["build"],
+            "commit": words["commit"],
+            "release": B64.encode(&raw_words),
+            "signatures": [
+                { "alg": "ml-dsa-87", "key": pq_id, "sig": pq_sig_b64 },
+            ],
+        });
+        assert_eq!(verify_rescue_manifest(&pq_only_feed, &pq_only_trusted).unwrap().build, 12346);
     }
 
     #[cfg(unix)]

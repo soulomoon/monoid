@@ -96,7 +96,7 @@ test("the reader reads the shared chat list as the worker does", { skip: binary 
   store.joinThread(slack, "s1", "team");
   store.joinThread(slack, "a2", "team");
   say(slack, "person", "U1", "<@U9> first line\nsecond");
-  say(slack, "person", "U2", "me too");
+  const lastSlack = say(slack, "person", "U2", "me too");
   // A watch, a chat opened from another, one shared, process states, client keys, the cloud's names.
   db.prepare("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch) VALUES ('w1','a1','ci','true','/',NULL,'t','running',100,0,'/dev/null',1)").run();
   db.prepare("INSERT INTO jobs(id,session_key,name,command,cwd,port,token,state,started_at,restarts,log,watch) VALUES ('w2','a1','deploy','true','/',NULL,'t2','running',50,0,'/dev/null',1)").run();
@@ -185,12 +185,54 @@ test("the reader reads the shared chat list as the worker does", { skip: binary 
     insertLetter.run(both, 1, "letter-in", taskAt, JSON.stringify({ way: "in", title: "Other chat", link: null }));
     store.deliverLetter(both, 1, ["a1"]);
     insertLetter.run(both, 2, "letter-out", taskAt + 1, JSON.stringify({ way: "out", title: "Other chat", link: null }));
+    const pending = await read(program, "pendingDeliveries", { key: "a1" }, "en");
+    assert.ok(pending.some((d: any) => d.message.ts === "letter-in" && d.message.apart));
+    assert.ok(!pending.some((d: any) => d.message.ts === "letter-out"));
     for (const [args, scoped] of [[shared, false], [{ ...shared, sessions: [], threads: [both] }, true]] as const) {
       const result = await read(program, "sharedChats", args, "en");
       const row = (scoped ? result.rows : result).find((row: any) => row.thread === both);
-      assert.equal(row.lastActiveAt, taskAt);
+      assert.equal(row.lastActiveAt, before.lastActiveAt);
       assert.deepEqual(row.last, before.last);
     }
+    // The external conversation has no local thread. Its session is touched on delivery.
+    session("s2", { connect: "team", ws: "w", lastActiveAt: 4000 });
+    const rival = store.openThread("slack:T1", "C1", "1000.2", null, null).id;
+    store.joinThread(rival, "s2", "team");
+    say(rival, "person", "U2", "newer");
+    const checkSlack = async (n: number, first = "s2") => {
+      const at = db.prepare("SELECT at FROM entries WHERE thread = ? AND n = ?").get(slack, n)!.at;
+      for (const args of [shared, { ...shared, sessions: [], threads: [slack, rival] }, { ...shared, sessions: ["s1", "s2"], threads: [] }]) {
+        const result = await read(program, "sharedChats", args, "en");
+        assert.deepEqual(result, await read(worker, "sharedChats", args, "en"));
+        const rows = Array.isArray(result) ? result : result.rows;
+        const expected = first === "s2" ? ["s2", "s1"] : ["s1", "s2"];
+        const order = (list: any[]) => list.map((r) => r.id).filter((id) => expected.includes(id));
+        assert.deepEqual(order(rows), expected);
+        const op = args === shared ? "chats" : "chatRows";
+        const own = await read(program, op, { ...args, archived: false }, "en");
+        assert.deepEqual(own, await read(worker, op, { ...args, archived: false }, "en"));
+        assert.deepEqual(order(Array.isArray(own) ? own : own.rows), expected);
+        const row = rows.find((r: any) => r.id === "s1");
+        assert.equal(row.thread, null);
+        assert.equal(row.last, null);
+        assert.equal(row.lastActiveAt, at);
+        if (args === shared) assert.equal(rows.find((r: any) => r.id === "lone").lastActiveAt, 2000);
+      }
+    };
+    await checkSlack(lastSlack);
+    insertLetter.run(slack, 1, "slack-letter", taskAt + 2, JSON.stringify({ way: "in", title: "Other chat", link: null }));
+    store.deliverLetter(slack, 1, ["s1"]);
+    store.touch("s1");
+    assert.ok((await read(program, "pendingDeliveries", { key: "s1" }, "en")).some((d: any) => d.message.ts === "slack-letter" && d.message.apart));
+    await checkSlack(lastSlack);
+    say(slack, "station", "station", "compacted", { notice: { key: "station.notice.compacted" } });
+    await checkSlack(lastSlack);
+    const reply = say(slack, "person", "U1", "another reply");
+    await checkSlack(reply, "s1");
+    // Equal activity uses the id, even if the session touched last comes second.
+    say(rival, "person", "U2", "same time", { at: now - 100_000 + ts * 10 });
+    db.prepare("UPDATE sessions SET last_active_at = ? WHERE key = 's2'").run(taskAt + 1000);
+    await checkSlack(reply, "s1");
     const said = JSON.stringify(first);
     for (const sign of ["\"decision\":", "\"answeredBy\":", "\"closed\":true", "\"quoted\":true", "\"need\":", "\"quotedOnly\":true", "\"name\":\"Una\"",
       "\"channelName\":\"general\"", "\"teamName\":\"Team One\"", "\"authorName\":\"Pat\"", "\"watch\":", "\"opener\":", "\"opened\":", "\"xshare\":",

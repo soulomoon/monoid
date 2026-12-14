@@ -1,0 +1,394 @@
+// Wave 10 tests of the replica export's first pass (real SQLite + real builders_replica + libstillfail_shell):
+// - an exporter starting (`!self.known`) enters every thread in the scan of the tables it reads whole, never asking a
+//   thread's rows one by one, and what it exports restores to every row, attachment and transcript of the workspace;
+// - a thread retired with its digests kept and entered again goes out whole, a member that left it while the exporter
+//   was away dropped with the thread's log sent again;
+// - a thread a restarted exporter enters gets its sessions' last turns, read before its turns cursor;
+// - a transcript row written, rewritten and deleted keeps each chunk named exactly as many times as rows name it.
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_native"
+import "js_json"
+import "sql_db"
+import "sqlite_ffi"
+import "station_sys"
+
+/// Statements a thread's rows would be asked by, one thread at a time.
+let RW10_PER_THREAD : Array[String] = [
+  "SELECT * FROM threads WHERE id = ?",
+  "SELECT * FROM thread_sessions WHERE thread = ?",
+  "SELECT * FROM closed_cards WHERE thread = ?",
+  "SELECT * FROM sessions WHERE key = ?",
+  "SELECT * FROM runtime_sessions WHERE session_key = ?",
+  "SELECT k FROM digests WHERE ws = ? AND k >= ? AND k < ?",
+  "SELECT ? FROM threads WHERE ws = ? AND thread = ?",
+  "SELECT d FROM digests WHERE ws = ? AND k = ?",
+  "SELECT chunks_json FROM transcript_files WHERE ws = ? AND path = ?",
+  "SELECT ? FROM sent WHERE ws = ? AND path = ?",
+]
+
+fn rw10_exporter(client : builders_core::ShellClient, db_path : String, replica : String, data : String, now : Array[Double]) -> builders_replica::Exporter {
+  let exp = match builders_replica::Exporter::new(client, "/", db_path, replica, data, RW3_ORIGIN, fn() -> Double { now[0] }) {
+    Ok(e) => e
+    Err(e) => panic("Exporter::new: " + e)
+  }
+  exp.set_places(rw3_places([(RW3_HOME, "laptop"), (RW3_OTHER, "laptop there")]))
+  exp
+}
+
+fn rw10_run(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> Unit {
+  match db.run(sql, params) {
+    Ok(_) => ()
+    Err(e) => panic(sql + ": " + e.message)
+  }
+}
+
+fn rw10_head(p : js_json::JValue, ws : String) -> js_json::JValue {
+  match rw3_jget(p, "heads") {
+    Some(hs) => match rw3_jget(hs, ws) {
+      Some(h) => h
+      None => panic("no head of " + ws)
+    }
+    None => panic("no heads")
+  }
+}
+
+/// `ws`'s generation restored into a new station at `to`, its attachments staged from the exporter's sources.
+fn rw10_restore(exp : builders_replica::Exporter, p : js_json::JValue, replica : String, ws : String, to : String) -> sql_db::Db {
+  let h = rw10_head(p, ws)
+  let gen = rw3_jstr(h, "gen")
+  let gen_dir = replica + "/own/" + ws + "/" + gen
+  debug_assert(station_sys::mkdir_p(to), "mkdir " + to)
+  rw3_open_db(to + "/stillfail.db").close()
+  let copy = to + "/restore/copy"
+  debug_assert(station_sys::mkdir_p(copy + "/" + gen + "/log") && station_sys::mkdir_p(copy + "/files"), "mkdir restore copy")
+  debug_assert(station_sys::write_file_atomic(copy + "/" + gen + "/head.json", rw3_read_bytes(gen_dir + "/head.json")), "copy head")
+  for bn in station_sys::read_dir(gen_dir + "/log").unwrap_or([]) {
+    if bn == "" || bn == "." || bn == ".." { continue }
+    debug_assert(station_sys::write_file_atomic(copy + "/" + gen + "/log/" + bn, rw3_read_bytes(gen_dir + "/log/" + bn)), "copy batch " + bn)
+  }
+  let hashes : Array[String] = []
+  match rw3_jget(h, "files") {
+    Some(js_json::JValue::Obj(entries)) => {
+      for e in entries { hashes.push(js_json::sanitize_str(e.0)) }
+    }
+    _ => ()
+  }
+  if hashes.length() > 0 {
+    let srcs = match exp.sources(hashes) {
+      Ok(v) => v
+      Err(e) => panic("sources: " + e)
+    }
+    for hash in hashes {
+      let src = rw3_jstr(srcs, hash)
+      debug_assert(src != "", "a source for " + hash)
+      debug_assert(station_sys::write_file_atomic(copy + "/files/" + hash, rw3_read_bytes(src)), "stage " + hash)
+    }
+  }
+  let ready = "{\"origin\":\"" + RW3_ORIGIN + "\",\"workspace\":\"" + ws + "\",\"gen\":\"" + gen + "\",\"name\":\"laptop\",\"from\":\"x\"}"
+  debug_assert(station_sys::write_file_atomic(to + "/restore/ready.json", ready.to_bytes()), "ready.json")
+  match builders_replica::take_back(builders_core::ShellClient::new(), "/", to, to + "/stillfail.db", 5.0) {
+    Ok(_) => ()
+    Err(e) => panic("take_back: " + e)
+  }
+  let done = match base_codec::json_parse(rw3_read_text(to + "/replica/restored.json")) {
+    Ok(j) => j
+    Err(e) => panic("restored.json: " + e)
+  }
+  debug_assert(!jtrue(done, "pending") && jstr(done, "reason") == "", "restored whole: " + jstr(done, "reason"))
+  rw3_open_db(to + "/stillfail.db")
+}
+
+fn rw10_calls(meter_json : String) -> (Map[String, Int], Int) {
+  rw8_meter(meter_json)
+}
+
+fn rw10_no_per_thread(by : Map[String, Int], label : String) -> Unit {
+  for sql in RW10_PER_THREAD {
+    let n = by.get(sql).unwrap_or(0)
+    debug_assert(n == 0, label + ": `" + sql + "` ran " + n.to_string() + " times")
+  }
+}
+
+/// A chat of `ws` (None: home) as every table a thread or session owns holds it: its session, thread, membership, runtime
+/// session, two turns, a closed card, each of the six marks, a pin, an opened chat and `messages` entries.
+fn rw10_full_chat(db : sql_db::Db, data : String, key : String, ws : Option[String], messages : Int) -> Int64 {
+  let tid = rw3_insert_chat(db, data, key, ws, messages)
+  let t = sql_db::int64_to_json(tid)
+  let k = base_codec::json_str(key)
+  rw10_run(db, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES(?1,?2,'p1',1,'agy')", [k, base_codec::json_str(rw10_cid(key))])
+  rw10_run(db, "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome) VALUES(?1,?2,'prompt',1,2,'completed')", [base_codec::json_str(key + "-t1"), k])
+  rw10_run(db, "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome) VALUES(?1,?2,'prompt',3,4,'completed')", [base_codec::json_str(key + "-t2"), k])
+  rw10_run(db, "INSERT INTO closed_cards(thread,n,viewer,at) VALUES(?1,1,'lin@example.com',5)", [t])
+  rw10_run(db, "INSERT INTO reads(viewer,thread,n,at) VALUES('lin@example.com',?1,1,10)", [t])
+  for m in ["hidden_chats", "muted_chats", "kept_chats", "shown_chats"] {
+    rw10_run(db, "INSERT INTO " + m + "(viewer,thread) VALUES('lin@example.com',?1)", [t])
+  }
+  rw10_run(db, "INSERT INTO dismissed(viewer,thread,n,at) VALUES('lin@example.com',?1,1,6)", [t])
+  rw10_run(db, "INSERT INTO pins(viewer,session,at) VALUES('lin@example.com',?1,11)", [k])
+  tid
+}
+
+/// A runtime session id of `key` (one path segment, no `:`).
+fn rw10_cid(key : String) -> String {
+  "cid-" + key.replace(":", "-")
+}
+
+fn rw10_cli(data : String) -> String {
+  data + "/homes/p1/agy/.gemini/antigravity-cli/conversations"
+}
+
+/// What `db` holds of the home workspace (sessions with no `ws`) and what `restored` holds, table by table.
+fn rw10_same_home(db : sql_db::Db, restored : sql_db::Db, label : String) -> Unit {
+  let home_threads = "(SELECT ts.thread FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE s.ws IS NULL)"
+  let home_sessions = "(SELECT key FROM sessions WHERE ws IS NULL)"
+  let pairs = [
+    ("SELECT key, title, runtime FROM sessions", "SELECT key, title, runtime FROM sessions WHERE ws IS NULL"),
+    ("SELECT id, title FROM threads", "SELECT id, title FROM threads WHERE id IN " + home_threads),
+    ("SELECT thread, session FROM thread_sessions", "SELECT thread, session FROM thread_sessions WHERE session IN " + home_sessions),
+    ("SELECT session_key, id, runtime FROM runtime_sessions", "SELECT session_key, id, runtime FROM runtime_sessions WHERE session_key IN " + home_sessions),
+    ("SELECT id, session_key, outcome FROM turns", "SELECT id, session_key, outcome FROM turns WHERE session_key IN " + home_sessions),
+    // (attachments' paths are restored where the restoring station keeps them)
+    ("SELECT thread, n, ts, text FROM entries", "SELECT thread, n, ts, text FROM entries WHERE thread IN " + home_threads),
+    ("SELECT thread, n, viewer FROM closed_cards", "SELECT thread, n, viewer FROM closed_cards WHERE thread IN " + home_threads),
+    ("SELECT viewer, thread, n FROM reads", "SELECT viewer, thread, n FROM reads WHERE thread IN " + home_threads),
+    ("SELECT viewer, thread FROM hidden_chats", "SELECT viewer, thread FROM hidden_chats WHERE thread IN " + home_threads),
+    ("SELECT viewer, thread FROM muted_chats", "SELECT viewer, thread FROM muted_chats WHERE thread IN " + home_threads),
+    ("SELECT viewer, thread FROM kept_chats", "SELECT viewer, thread FROM kept_chats WHERE thread IN " + home_threads),
+    ("SELECT viewer, thread FROM shown_chats", "SELECT viewer, thread FROM shown_chats WHERE thread IN " + home_threads),
+    ("SELECT viewer, thread, n FROM dismissed", "SELECT viewer, thread, n FROM dismissed WHERE thread IN " + home_threads),
+    ("SELECT viewer, session FROM pins", "SELECT viewer, session FROM pins WHERE session IN " + home_sessions),
+  ]
+  for pair in pairs {
+    let (got, want) = pair
+    let g = rex_dump_table(restored, got)
+    let w = rex_dump_table(db, want)
+    debug_assert(g.length() > 0, label + ": nothing restored for " + got)
+    debug_assert(g == w, label + ": " + got + " restored " + g.length().to_string() + " rows, the station holds " + w.length().to_string())
+  }
+}
+
+test "w10 builders-replica: a first export enters threads in its table scan and restores every row, attachment and transcript" {
+  let (_parent, data) = rw3_tmp("w10-first")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  debug_assert(station_sys::mkdir_p(rw10_cli(data)), "mkdir")
+  let chats = 300
+  for i in 0..<chats {
+    let key = "chat:" + i.to_string()
+    let _ = rw10_full_chat(db, data, key, if i % 4 == 3 { Some(RW3_OTHER) } else { None }, 1)
+    debug_assert(station_sys::write_file_atomic(rw10_cli(data) + "/" + rw10_cid(key) + ".db", ("conversation of " + key).to_bytes()), "transcript")
+  }
+  // Two attachments of one chat (a second entry), each sent once.
+  let up = data + "/sessions/chat/chat:0/workspace/uploads"
+  debug_assert(station_sys::mkdir_p(up), "mkdir uploads")
+  let pics = [up + "/one.txt", up + "/two.txt"]
+  for pic in pics {
+    debug_assert(station_sys::write_file_atomic(pic, ("picture " + pic).to_bytes()), "pic")
+  }
+  let att = "[{\"path\":\"" + pics[0] + "\",\"name\":\"one.txt\"},{\"path\":\"" + pics[1] + "\",\"name\":\"two.txt\"}]"
+  rw10_run(
+    db,
+    "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) SELECT thread,2,'pic','message','person','p@x','see',?1,2 FROM thread_sessions WHERE session = 'chat:0'",
+    [base_codec::json_str(att)],
+  )
+
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let exp = rw10_exporter(client, db_path, replica, data, [1000.0])
+  let _ = sqlite_ffi::take_meter_json(take=true)
+  let p1 = match exp.pass(rw3_nothing_told()) {
+    Ok(v) => v
+    Err(e) => panic("first pass: " + e)
+  }
+  let (by, total) = rw10_calls(sqlite_ffi::take_meter_json(take=true))
+  rw10_no_per_thread(by, "first export")
+  // Both databases, every table read whole and written in chunks, against 25 statements a thread (7,500) asked one
+  // by one.
+  debug_assert(total < 400, "first pass over " + chats.to_string() + " chats ran " + total.to_string() + " statements")
+  let p = if rw3_jbool(p1, "more") { rw3_drain(exp, rw3_nothing_told()) } else { p1 }
+
+  let home = rw10_head(p, RW3_HOME)
+  debug_assert(rw3_jnum(home, "chats").to_int() == chats - chats / 4, "home chats")
+  let tr_of = fn(ws : String) -> Int {
+    rw7_count_rows(replica + "/export.db", "SELECT COUNT(*) AS n FROM transcript_files WHERE ws = '" + ws + "'")
+  }
+  debug_assert(tr_of(RW3_HOME) == chats - chats / 4 && tr_of(RW3_OTHER) == chats / 4, "a transcript row a session, in its workspace")
+  debug_assert(rw7_count_rows(replica + "/export.db", "SELECT COUNT(*) AS n FROM sent") == 2, "both attachments sent once: " + rw7_count_rows(replica + "/export.db", "SELECT COUNT(*) AS n FROM sent").to_string())
+
+  let restored = rw10_restore(exp, p, replica, RW3_HOME, data + "/restored")
+  rw10_same_home(db, restored, "first export")
+  let att_back = rex_dump_table(restored, "SELECT attachments FROM entries WHERE ts = 'pic'")
+  debug_assert(att_back.length() == 1 && att_back[0].contains("one.txt") && att_back[0].contains("two.txt"), "the attachments' entry restored")
+  let files = match rw3_jget(home, "files") {
+    Some(js_json::JValue::Obj(fs)) => fs.length()
+    _ => 0
+  }
+  debug_assert(files == 2, "both attachments in the copy: " + files.to_string())
+  restored.close()
+
+  // Started again with nothing changed: nothing written, nothing asked a thread at a time.
+  exp.close()
+  let again = rw10_exporter(client, db_path, replica, data, [1000.0])
+  let _ = sqlite_ffi::take_meter_json(take=true)
+  let pa = rw3_drain(again, rw3_nothing_told())
+  let (by_again, _) = rw10_calls(sqlite_ffi::take_meter_json(take=true))
+  rw10_no_per_thread(by_again, "restarted")
+  debug_assert(rw3_jnum(pa, "wrote").to_int() == 0, "a restart with nothing changed writes nothing")
+  again.close()
+  db.close()
+  host_native::release_shell()
+}
+
+test "w10 builders-replica: a retired thread entered again goes out whole, a member gone while away dropped and its log replayed" {
+  let (_parent, data) = rw3_tmp("w10-reenter")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let tid = rw10_full_chat(db, data, "chat:a", None, 3)
+  let t = sql_db::int64_to_json(tid)
+  // A second member, its own session, and another chat beside.
+  rw10_run(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,title,created_at,last_active_at,ws) VALUES('chat:b','chat','thread','claude','cc','/w/b','t-b','B',1,1,NULL)", [])
+  rw10_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'chat:b','chat',2)", [t])
+  let _ = rw10_full_chat(db, data, "chat:c", None, 1)
+
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let exp = rw10_exporter(client, db_path, replica, data, [1000.0])
+  let _ = rw3_drain(exp, rw3_nothing_told())
+  // Retired (told removed while it is still there): its export.db thread row goes, its digests stay.
+  let told = rw3_jobj([
+    ("sessions", js_json::JValue::Arr([])),
+    ("threads", js_json::JValue::Arr([])),
+    ("removedSessions", js_json::JValue::Arr([])),
+    ("removedThreads", js_json::JValue::Arr([rw3_jobj([("id", js_json::JValue::Num(tid.to_double())), ("ws", js_json::JValue::Null)])])),
+    ("marks", js_json::JValue::Arr([])),
+  ])
+  let _ = rw3_drain(exp, told)
+  exp.close()
+  let threads_sql = "SELECT COUNT(*) AS n FROM threads WHERE thread = " + tid.to_string()
+  debug_assert(rw7_count_rows(replica + "/export.db", threads_sql) == 0, "retired")
+  let member_b = "SELECT COUNT(*) AS n FROM digests WHERE k LIKE 'thread_sessions|[" + tid.to_string() + ",\"chat:b\"%'"
+  debug_assert(rw7_count_rows(replica + "/export.db", member_b) == 1, "its digests kept")
+
+  // While away, chat:b leaves the thread.
+  rw10_run(db, "DELETE FROM thread_sessions WHERE thread = ?1 AND session = 'chat:b'", [t])
+  let again = rw10_exporter(client, db_path, replica, data, [2000.0])
+  let p = rw3_drain(again, rw3_nothing_told())
+  debug_assert(rw7_count_rows(replica + "/export.db", threads_sql) == 1, "entered again")
+  debug_assert(rw7_count_rows(replica + "/export.db", member_b) == 0, "the member gone dropped")
+  debug_assert(rw7_count_rows(replica + "/export.db", "SELECT COUNT(*) AS n FROM entering") == 0, "its log sent whole")
+  debug_assert(rw7_count_rows(replica + "/export.db", "SELECT COUNT(*) AS n FROM replaying") == 0, "replayed")
+
+  let restored = rw10_restore(again, p, replica, RW3_HOME, data + "/restored")
+  rw10_same_home(db, restored, "entered again")
+  debug_assert(rex_dump_table(restored, "SELECT session FROM thread_sessions WHERE thread = " + tid.to_string()) == rex_dump_table(db, "SELECT 'chat:a' AS session"), "chat:a alone")
+  debug_assert(rex_dump_table(restored, "SELECT n FROM entries WHERE thread = " + tid.to_string()).length() == 3, "its log back")
+  restored.close()
+  again.close()
+  db.close()
+  host_native::release_shell()
+}
+
+test "w10 builders-replica: a thread entered by a restarted exporter brings its sessions' last turns from before the cursor" {
+  let (_parent, data) = rw3_tmp("w10-turns")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let tid = rw10_full_chat(db, data, "chat:m", None, 2)
+  rw10_run(db, "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome) VALUES('chat:m-t0','chat:m','prompt',0,1,'completed')", [])
+  let _ = rw10_full_chat(db, data, "chat:o", Some(RW3_OTHER), 1)
+
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let exp = rw10_exporter(client, db_path, replica, data, [1000.0])
+  let _ = rw3_drain(exp, rw3_nothing_told())
+  exp.close()
+  debug_assert(rw7_count_rows(replica + "/export.db", "SELECT CAST(v AS INTEGER) AS n FROM meta WHERE k = 'turns'") > 0, "turns read")
+
+  // While away, chat:m moves to the other workspace: its thread is new there, its turns behind the cursor.
+  rw10_run(db, "UPDATE sessions SET ws = ?1 WHERE key = 'chat:m'", [base_codec::json_str(RW3_OTHER)])
+  let again = rw10_exporter(client, db_path, replica, data, [2000.0])
+  let p = rw3_drain(again, rw3_nothing_told())
+  let in_other = "SELECT COUNT(*) AS n FROM digests WHERE ws = '" + RW3_OTHER + "' AND k LIKE 'turns|%chat:m-t%'"
+  debug_assert(rw7_count_rows(replica + "/export.db", in_other) == 2, "its two last turns sent where it went")
+  debug_assert(
+    rw7_count_rows(replica + "/export.db", "SELECT COUNT(*) AS n FROM threads WHERE ws = '" + RW3_HOME + "' AND thread = " + tid.to_string()) == 0,
+    "retired where it was",
+  )
+  let other = rw10_restore(again, p, replica, RW3_OTHER, data + "/restored-other")
+  debug_assert(
+    rex_dump_table(other, "SELECT id FROM turns WHERE session_key = 'chat:m'") == rex_dump_table(db, "SELECT id FROM turns WHERE id IN ('chat:m-t1', 'chat:m-t2')"),
+    "the last two turns restored there",
+  )
+  debug_assert(rex_dump_table(other, "SELECT n FROM entries WHERE thread = " + tid.to_string()).length() == 2, "its log there")
+  other.close()
+  again.close()
+  db.close()
+  host_native::release_shell()
+}
+
+fn rw10_chunk_files(replica : String) -> Array[String] {
+  let out : Array[String] = []
+  for n in station_sys::read_dir(replica + "/chunks").unwrap_or([]) {
+    if n != "" && n != "." && n != ".." { out.push(n) }
+  }
+  out.sort()
+  out
+}
+
+test "w10 builders-replica: transcript rows written, rewritten and deleted name each chunk as many times as rows do" {
+  let (_parent, data) = rw3_tmp("w10-chunks")
+  debug_assert(host_native::acquire_shell(data), "acquire_shell")
+  let db_path = data + "/stillfail.db"
+  let db = rw3_open_db(db_path)
+  let _ = rw10_full_chat(db, data, "chat:a", None, 1)
+  rw10_run(db, "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat:a','cid-b','p1',2,'agy')", [])
+  db.close()
+  debug_assert(station_sys::mkdir_p(rw10_cli(data)), "mkdir")
+  // Two transcripts of the same bytes share one chunk.
+  let a = rw10_cli(data) + "/" + rw10_cid("chat:a") + ".db"
+  let b = rw10_cli(data) + "/cid-b.db"
+  debug_assert(station_sys::write_file_atomic(a, "same bytes".to_bytes()) && station_sys::write_file_atomic(b, "same bytes".to_bytes()), "write")
+
+  let client = builders_core::ShellClient::new()
+  let replica = data + "/replica"
+  let now : Array[Double] = [1000.0]
+  let exp = rw10_exporter(client, db_path, replica, data, now)
+  let _ = sqlite_ffi::take_meter_json(take=true)
+  let _ = rw3_drain(exp, rw3_nothing_told())
+  let (by, _) = rw10_calls(sqlite_ffi::take_meter_json(take=true))
+  debug_assert(by.get("SELECT chunks_json FROM transcript_files WHERE ws = ? AND path = ?").unwrap_or(0) == 0, "new rows name no chunk before")
+  let shared = rw10_chunk_files(replica)
+  debug_assert(shared.length() == 1, "one chunk for both")
+
+  let sweep = fn() -> Unit {
+    let _ = rw7_drain_bounded(exp, rw9_told_transcripts())
+  }
+  // a rewritten: its new chunk named, the shared one still named by b.
+  debug_assert(station_sys::write_file_atomic(a, "other bytes, longer".to_bytes()), "rewrite a")
+  let _ = sqlite_ffi::take_meter_json(take=true)
+  sweep()
+  let (by2, _) = rw10_calls(sqlite_ffi::take_meter_json(take=true))
+  let read_rows = by2.get("SELECT chunks_json FROM transcript_files WHERE ws = ? AND path = ?").unwrap_or(0)
+  debug_assert(read_rows == 1, "the rewritten row's chunks read once: " + read_rows.to_string())
+  now[0] = now[0] + builders_replica::CHUNK_GC_GRACE_MS + 1.0
+  sweep()
+  let after_rewrite = rw10_chunk_files(replica)
+  debug_assert(after_rewrite.length() == 2 && after_rewrite.contains(shared[0]), "the shared chunk kept while b names it")
+
+  // b deleted: the shared chunk no longer named by any row goes once its grace is over; a's stays.
+  debug_assert(station_sys::unlink(b), "rm b")
+  sweep()
+  now[0] = now[0] + builders_replica::CHUNK_GC_GRACE_MS + 1.0
+  sweep()
+  sweep()
+  let last = rw10_chunk_files(replica)
+  debug_assert(last.length() == 1 && !last.contains(shared[0]), "the shared chunk dropped with its last row: " + last.length().to_string())
+  debug_assert(rw7_count_rows(replica + "/export.db", "SELECT COUNT(*) AS n FROM transcript_files") == 1, "a's row alone")
+  exp.close()
+  host_native::release_shell()
+}

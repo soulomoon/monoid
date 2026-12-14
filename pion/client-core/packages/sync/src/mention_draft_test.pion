@@ -1,0 +1,335 @@
+// Milestone 1 tests for mention rendering:
+// - serialized flag on send entries and chat.outsideRefs / chat.outsideShare
+// - draft encoding version (0 legacy vs 1 serialized), read-only legacy projection, conditional migration write-back,
+//   and old-app-save-then-upgrade
+// - composer.take & chat.outsideShare atomic (draftId, contentRev) verification
+// - board draft encoding version + visible < 4000 UTF-16 but serialized > 4000 UTF-16 refusal
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+fn md_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("mention_draft_test failed: " + msg)
+  }
+}
+
+fn md_err_code(resp : Option[base_codec::Json]) -> String {
+  match resp {
+    Some(j) => match base_codec::json_get(j, "error") {
+      Some(e) => match base_codec::json_get(e, "code") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      None => ""
+    }
+    None => ""
+  }
+}
+
+fn md_str(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn md_int(j : base_codec::Json, key : String) -> Int {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => -1
+  }
+}
+
+test "mention_draft: serialized flag skips legacy expansion on chat.send and uses link parser on outsideRefs" {
+  let rt = effect::Runtime::new()
+  let st = XsStation::new()
+  let (core, _sim) = xs_core_sim(rt, st, b_role="owner")
+  let st_a = OPS_WS + "/st1"
+  let st_b = XS_B + "/sb1"
+  let link_b = "https://app.monoid.build/o/" + XS_B + "/sb1/chat-b1?history=run-9&entry=2"
+  let svc_b = "https://app.monoid.build/o/" + XS_B + "/sb1/chat-b1?service=web-1"
+
+  // Seed legacy title->link table with "Deploy"
+  core.refs_keep([("Deploy", "https://app.monoid.build/w/" + XS_B + "/s/sb1/chats/old-b")], into=Some(OPS_WS))
+
+  // 1) chat.send (by thread) with serialized:true must keep literal @[Deploy] unexpanded
+  let r1 = xs_call(core, 1, "chat.send", "{\"station\":\"" + st_a + "\",\"thread\":7,\"idem\":\"m1\",\"text\":\"literal @[Deploy]\",\"serialized\":true}")
+  md_must(ok_value(r1).is_some(), "serialized chat.send ok")
+  rt.advance(1)
+  md_must(st.asked.length() >= 1, "serialized chat.send dispatched")
+  let (_, _, body1, _) = st.asked[0]
+  md_must(body1.contains("literal @[Deploy]") && !body1.contains("old-b"), "serialized chat.send must not expand @[Deploy]: " + body1)
+
+  // 2) chat.send (by thread) without serialized still expands legacy @[Deploy]
+  let r2 = xs_call(core, 2, "chat.send", "{\"station\":\"" + st_a + "\",\"thread\":8,\"idem\":\"m2\",\"text\":\"legacy @[Deploy]\"}")
+  md_must(ok_value(r2).is_some(), "legacy chat.send ok")
+  rt.advance(1)
+  let mut body2 = ""
+  for i in 0..<st.asked.length() {
+    if st.asked[i].1.contains("/threads/8/") {
+      body2 = st.asked[i].2
+    }
+  }
+  md_must(body2.contains("[Deploy](https://app.monoid.build/w/" + XS_B + "/s/sb1/chats/old-b)"), "legacy chat.send expands: " + body2)
+
+  // 3) chat.outsideRefs with serialized:true ignores legacy @[Deploy], code blocks, escapes, ?service=,
+  //    and extracts /o/ + /w/ deduplicated by (station, id)
+  let txt = "hi @[Deploy] [Real](" + link_b + ") [Dup](https://app.monoid.build/w/" + XS_B + "/s/sb1/chats/chat-b1?message=5) " +
+  "[Svc](" + svc_b + ") `[Code](" + link_b + ")` \\\\[Esc](https://app.monoid.build/w/" + XS_B + "/s/sb1/chats/chat-b2)"
+  let r3 = ok_value(xs_call(core, 3, "chat.outsideRefs", base_codec::json_stringify(base_codec::json_obj([
+    ("station", base_codec::json_str(st_a)),
+    ("text", base_codec::json_str(txt)),
+    ("serialized", base_codec::json_bool(true)),
+  ]))))
+  match r3 {
+    Some(v) => match base_codec::json_get(v, "chats") {
+      Some(base_codec::Json::Arr(xs)) => {
+        md_must(xs.length() == 2, "expected 2 deduplicated outside chats (chat-b1, chat-b2), got " + xs.length().to_string())
+        md_must(md_str(xs[0], "station") == st_b && md_str(xs[0], "id") == "chat-b1", "first outside chat is chat-b1")
+        md_must(md_str(xs[1], "station") == st_b && md_str(xs[1], "id") == "chat-b2", "second outside chat is chat-b2")
+      }
+      _ => md_must(false, "missing chats array")
+    }
+    None => md_must(false, "outsideRefs failed")
+  }
+}
+
+test "mention_draft: contentRev, composer.take and chat.outsideShare atomic revision checks" {
+  let rt = effect::Runtime::new()
+  let st = XsStation::new()
+  let (core, _sim) = xs_core_sim(rt, st, b_role="owner")
+  let st_a = OPS_WS + "/st1"
+  let key = st_a + ":chat-1"
+  let link_b = "https://app.monoid.build/o/" + XS_B + "/sb1/chat-ext"
+
+  // Write serialized draft
+  let t1 = ok_value(xs_call(core, 1, "composer.text", base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("text", base_codec::json_str("check [Ext](" + link_b + ")")),
+    ("encoding", base_codec::json_int(1)),
+  ]))))
+  let v1 = match t1 { Some(v) => v; None => panic("composer.text failed") }
+  let draft_id = md_str(v1, "draftId")
+  let rev1 = md_int(v1, "contentRev")
+  md_must(draft_id.length() > 0 && rev1 == 1 && md_int(v1, "encoding") == 1, "initial draftId/contentRev/encoding")
+
+  // Non-content changes (focused, error, starting, recall) must NOT advance contentRev
+  let _ = xs_call(core, 2, "composer.error", "{\"key\":\"" + key + "\",\"error\":\"temp\"}")
+  let _ = xs_call(core, 3, "composer.starting", "{\"key\":\"" + key + "\",\"starting\":true}")
+  let _ = xs_call(core, 4, "composer.recall", "{\"key\":\"" + key + "\",\"edits\":{\"s:1\":\"edited\"}}")
+  let view_after_meta = core.composers.value(key)
+  md_must(md_int(view_after_meta, "contentRev") == rev1, "meta updates must not bump contentRev")
+
+  // Content change (quote) DOES advance contentRev
+  let _ = xs_call(core, 5, "composer.quote", "{\"key\":\"" + key + "\",\"id\":\"q1\",\"quote\":{\"author\":\"a\",\"text\":\"hi\"}}")
+  let rev2 = md_int(core.composers.value(key), "contentRev")
+  md_must(rev2 == rev1 + 1, "quote must advance contentRev")
+
+  // Stale chat.outsideShare with old contentRev must fail draft_changed with zero network side effects
+  let stale_share = xs_call(core, 6, "chat.outsideShare", base_codec::json_stringify(base_codec::json_obj([
+    ("station", base_codec::json_str(st_a)),
+    ("text", base_codec::json_str("check [Ext](" + link_b + ")")),
+    ("serialized", base_codec::json_bool(true)),
+    ("draftKey", base_codec::json_str(key)),
+    ("draftId", base_codec::json_str(draft_id)),
+    ("contentRev", base_codec::json_int(rev1)),
+  ])))
+  md_must(md_err_code(stale_share) == "draft_changed", "stale outsideShare must fail draft_changed")
+  md_must(st.asked.length() == 0, "stale outsideShare must trigger zero station requests")
+
+  // Stale composer.take with old contentRev must fail draft_changed and preserve draft intact
+  let stale_take = xs_call(core, 7, "composer.take", base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("station", base_codec::json_str(st_a)),
+    ("draftId", base_codec::json_str(draft_id)),
+    ("contentRev", base_codec::json_int(rev1)),
+  ])))
+  md_must(md_err_code(stale_take) == "draft_changed", "stale take must fail draft_changed")
+  md_must(md_str(core.composers.value(key), "text").contains("check [Ext]"), "draft preserved after stale take")
+
+  // Matching (draftId, contentRev) composer.take succeeds
+  let good_take = ok_value(xs_call(core, 8, "composer.take", base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("station", base_codec::json_str(st_a)),
+    ("draftId", base_codec::json_str(draft_id)),
+    ("contentRev", base_codec::json_int(rev2)),
+  ]))))
+  md_must(good_take.is_some(), "matching take must succeed")
+  md_must(md_str(core.composers.value(key), "text") == "", "draft cleared after matching take")
+}
+
+test "mention_draft: legacy draft read-only projection, conditional migration, and old-app-save-then-upgrade" {
+  let rt = effect::Runtime::new()
+  let st = XsStation::new()
+  let (core, _sim) = xs_core_sim(rt, st, b_role="owner")
+  let st_a = OPS_WS + "/st1"
+  let chat = "chat-mig"
+  let key = st_a + ":" + chat
+  let link_a = "https://app.monoid.build/w/" + OPS_WS + "/s/st1/chats/target-1"
+
+  core.refs_keep([("Alpha", link_a)], into=Some(OPS_WS))
+
+  // Persist a legacy draft (no encoding field) directly into SQLite
+  let legacy_raw = "{\"text\":\"see @[Alpha] and @[Missing]\",\"quotes\":[],\"files\":[],\"id\":\"d-old\"}"
+  let _ = store::put_draft(core.db, st_a, chat, legacy_raw)
+
+  // Opening/projecting shows migrated serialized text WITHOUT rewriting SQLite
+  let view1 = core.composers.value(key)
+  md_must(md_str(view1, "text") == "see [Alpha](" + link_a + ") and @[Missing]", "read-only legacy projection: " + md_str(view1, "text"))
+  md_must(md_int(view1, "encoding") == 0, "still marked legacy until written")
+  let disk_before = match store::get_draft(core.db, st_a, chat) { sql::SqlResult::Ok(Some(row)) => row.json; _ => "" }
+  md_must(disk_before == legacy_raw, "opening legacy draft must not mutate SQLite")
+
+  let did = md_str(view1, "draftId")
+  let crev = md_int(view1, "contentRev")
+
+  // Simulate concurrent edit before conditional migration arrives
+  let _ = xs_call(core, 10, "composer.text", base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("text", base_codec::json_str("new window edit literal @[Alpha]")),
+    ("encoding", base_codec::json_int(1)),
+  ])))
+
+  // Stale conditional migration must be rejected and must NOT overwrite the concurrent edit
+  let stale_mig = xs_call(core, 11, "composer.text", base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("text", base_codec::json_str("see [Alpha](" + link_a + ") and @[Missing]")),
+    ("encoding", base_codec::json_int(1)),
+    ("ifDraftId", base_codec::json_str(did)),
+    ("ifContentRev", base_codec::json_int(crev)),
+    ("ifLegacy", base_codec::json_bool(true)),
+  ])))
+  md_must(md_err_code(stale_mig) == "draft_changed", "concurrent edit rejects stale conditional migration")
+  // And the new encoding:1 draft keeps literal @[Alpha] unexpanded
+  md_must(md_str(core.composers.value(key), "text") == "new window edit literal @[Alpha]", "encoding:1 draft never touches legacy table")
+
+  // Old app edits & saves again (writes without encoding), then upgrades to new app
+  let key2 = st_a + ":chat-reupgrade"
+  let old_app_raw = "{\"text\":\"re-edited @[Alpha]\",\"quotes\":[],\"files\":[],\"id\":\"d-re\"}"
+  let _ = store::put_draft(core.db, st_a, "chat-reupgrade", old_app_raw)
+  let view2 = core.composers.value(key2)
+  md_must(md_str(view2, "text") == "re-edited [Alpha](" + link_a + ")", "old app re-save migrates on upgrade")
+  let mig_ok = ok_value(xs_call(core, 12, "composer.text", base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str(key2)),
+    ("text", base_codec::json_str("re-edited [Alpha](" + link_a + ")")),
+    ("encoding", base_codec::json_int(1)),
+    ("ifDraftId", base_codec::json_str(md_str(view2, "draftId"))),
+    ("ifContentRev", base_codec::json_int(md_int(view2, "contentRev"))),
+    ("ifLegacy", base_codec::json_bool(true)),
+  ]))))
+  md_must(mig_ok.is_some(), "matching conditional migration succeeds")
+  let disk_after = match store::get_draft(core.db, st_a, "chat-reupgrade") { sql::SqlResult::Ok(Some(row)) => row.json; _ => "" }
+  md_must(disk_after.contains("\"encoding\":1"), "persisted draft carries encoding:1: " + disk_after)
+}
+
+test "mention_draft: board draft encoding:1 and visible<4000 serialized>4000 refusal" {
+  let rt = effect::Runtime::new()
+  let st = XsStation::new()
+  let (core, _sim) = xs_core_sim(rt, st, b_role="owner")
+  let st_a = OPS_WS + "/st1"
+
+  // 1) Board draft with encoding:1 round-trips through board_draft_of / board_draft_json
+  let ok_raw = base_codec::json_obj([
+    ("id", base_codec::json_str("bd-enc-1")),
+    ("owner", base_codec::json_str("u-alice")),
+    ("rev", base_codec::json_int(1)),
+    ("at", base_codec::json_int64(1000L)),
+    ("updatedAt", base_codec::json_int64(1000L)),
+    ("title", base_codec::json_str("ping [A](https://app.monoid.build/o/" + OPS_WS + "/st1/c1)")),
+    ("station", base_codec::json_str(st_a)),
+    ("stationName", base_codec::json_str("Maple")),
+    ("files", base_codec::json_arr([])),
+    ("encoding", base_codec::json_int(1)),
+  ])
+  match board_draft_of(ok_raw) {
+    Ok(rec) => {
+      md_must(rec.encoding == 1, "board_draft_of keeps encoding:1")
+      let j = board_draft_json(rec)
+      md_must(md_int(j, "encoding") == 1, "board_draft_json serializes encoding:1")
+    }
+    Err(why) => md_must(false, "expected ok board draft: " + why)
+  }
+
+  // 2) Visible text <= 4000 UTF-16, but serialized with full links > 4000 UTF-16:
+  //    local composer draft keeps it intact, board draft sync refuses explicitly (no silent truncation).
+  let sb = StringBuilder::new()
+  // 60 mentions of "@X " (visible 180 chars), each serialized ~80 chars => ~4800 UTF-16 units (> 4000)
+  for i in 0..<60 {
+    sb.write_string("[X](https://app.monoid.build/o/" + OPS_WS + "/st1/chat-long-identifier-" + i.to_string() + ") ")
+  }
+  let long_serialized = sb.to_string()
+  md_must(views::utf16_len(long_serialized) > 4000, "serialized exceeds 4000 UTF-16")
+  let shown = words::parse_mentions(long_serialized)
+  md_must(views::utf16_len(shown.text) < 4000, "visible text stays well under 4000 UTF-16")
+
+  // Local composer draft keeps the full serialized text intact
+  let comp_key = "new:" + OPS_WS + ":board:bd-long"
+  let comp_ok = ok_value(xs_call(core, 20, "composer.text", base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str(comp_key)),
+    ("text", base_codec::json_str(long_serialized)),
+    ("encoding", base_codec::json_int(1)),
+  ]))))
+  md_must(comp_ok.is_some(), "local composer draft accepts serialized > 4000")
+  md_must(md_str(core.composers.value(comp_key), "text") == long_serialized, "local draft never truncates")
+
+  // Board draft sync rejects > 4000 UTF-16 explicitly
+  let too_long_raw = base_codec::json_obj([
+    ("id", base_codec::json_str("bd-long")),
+    ("owner", base_codec::json_str("u-alice")),
+    ("rev", base_codec::json_int(1)),
+    ("at", base_codec::json_int64(1000L)),
+    ("updatedAt", base_codec::json_int64(1000L)),
+    ("title", base_codec::json_str(long_serialized)),
+    ("station", base_codec::json_str(st_a)),
+    ("stationName", base_codec::json_str("Maple")),
+    ("files", base_codec::json_arr([])),
+    ("encoding", base_codec::json_int(1)),
+  ])
+  match board_draft_of(too_long_raw) {
+    Ok(_) => md_must(false, "board_draft_of must reject serialized > 4000 UTF-16")
+    Err(why) => md_must(why.contains("too long"), "explicit refusal reason: " + why)
+  }
+
+  // Old station stripping `encoding` round-trips back as legacy (encoding == 0)
+  let stripped_raw = base_codec::json_obj([
+    ("id", base_codec::json_str("bd-enc-1")),
+    ("owner", base_codec::json_str("u-alice")),
+    ("rev", base_codec::json_int(2)),
+    ("at", base_codec::json_int64(1000L)),
+    ("updatedAt", base_codec::json_int64(2000L)),
+    ("title", base_codec::json_str("literal @[Alpha]")),
+    ("station", base_codec::json_str(st_a)),
+    ("stationName", base_codec::json_str("Maple")),
+    ("files", base_codec::json_arr([])),
+  ])
+  match board_draft_of(stripped_raw) {
+    Ok(rec) => md_must(rec.encoding == 0, "old station omitting encoding reads back as 0")
+    Err(why) => md_must(false, "stripped record should still parse: " + why)
+  }
+}
+
+test "mention_draft: boardDrafts expands known legacy marks without writing the records" {
+  let core = bp_core(effect::Runtime::new(), CarryStation::new())
+  let url = "https://app.still.fail/w/" + XS_B + "/s/sb1/chats/old-b"
+  let station = OPS_WS + "/st1"
+  let draft = fn(id : String, title : String, extra : String) {
+    "{\"id\":\"" + id + "\",\"title\":\"" + title + "\",\"station\":\"" + station + "\",\"stationName\":\"\"" + extra + "}"
+  }
+  let unknown = draft("d2", "@[NoSuch]", "")
+  let encoded = draft("d3", "@[Deploy]", ",\"encoding\":1")
+  let raw = draft("d1", "检查 @[Deploy]", "")
+  let put = bp_call(core, 1, "board.drafts", "{\"workspace\":\"" + OPS_WS + "\",\"drafts\":[" + raw + "," + unknown + "," + encoded + "]}")
+  md_must(put.contains("\"ok\":true"), put)
+  let kept = bp_pref(core, "boardDrafts")
+  let topic_fields = "\"scope\":\"" + OPS_WS + "\""
+  md_must(sr_sub(core, 2, "boardDrafts", topic_fields).contains(raw), "missing legacy card")
+  core.take_device_touched()
+  core.refs_keep([("Deploy", url)], into=Some(OPS_WS))
+  md_must(core.take_device_touched().contains("boardDrafts"), "refs did not refresh the board")
+  let shown = sr_sub(core, 3, "boardDrafts", topic_fields)
+  md_must(shown.contains(draft("d1", "检查 [Deploy](" + url + ")", ",\"encoding\":1")) && shown.contains(unknown) && shown.contains(encoded), shown)
+  md_must(kept.contains("检查 @[Deploy]") && bp_pref(core, "boardDrafts") == kept, "board projection changed storage")
+}

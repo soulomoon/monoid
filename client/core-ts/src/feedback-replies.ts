@@ -27,6 +27,30 @@ export const FEEDBACK_RECORD = "feedback";
 export const FEEDBACK_DISMISSED = "feedbackDismissed";
 const DISMISSED_KEPT = 200;
 
+/// Compact revision token (`<reportCount>:<maxNumber>:<replyCount>:<maxReplyId>`) matching cloud's `/v1/me`
+/// `feedback_latest`, or `null` when the kept record has no replied reports. Tracks visible report count, max report
+/// number, reply count, and max reply ID (title edits or author display-name renames refresh on the next reply or
+/// feedback event).
+export function feedbackRevision(kept: unknown): string | null {
+  if (!isObject(kept) || !Array.isArray(kept.feedback)) return null;
+  let reportCount = 0;
+  let maxNumber = -1;
+  let replyCount = 0;
+  let maxReplyId = "";
+  for (const f of kept.feedback) {
+    if (!isObject(f) || typeof f.id !== "string" || typeof f.number !== "number" || !Number.isSafeInteger(f.number) || f.number < 0) continue;
+    reportCount++;
+    if (f.number > maxNumber) maxNumber = f.number;
+    if (!Array.isArray(f.replies)) continue;
+    for (const r of f.replies) {
+      if (!isObject(r) || typeof r.id !== "string") continue;
+      replyCount++;
+      if (r.id > maxReplyId) maxReplyId = r.id;
+    }
+  }
+  return reportCount > 0 && replyCount > 0 && maxNumber >= 0 ? `${reportCount}:${maxNumber}:${replyCount}:${maxReplyId}` : null;
+}
+
 /// The first line of a reply, as the chat's card shows it under its title.
 function firstLine(text: string): string {
   const line = text.split("\n").map((l) => l.trim()).find((l) => l !== "") ?? "";

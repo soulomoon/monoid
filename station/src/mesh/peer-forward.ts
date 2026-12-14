@@ -260,6 +260,10 @@ export class Forwards {
   private idleMs: number;
   private downMs: number;
   private byLocal = new Map<number, Forward>();
+  private bySession = new Map<string, Set<Forward>>();
+  private byJob = new Map<string, Set<Forward>>();
+  private byDevice = new Map<string, Set<Forward>>();
+  private byTarget = new Map<string, Set<Forward>>();
   private unlistenJobs: () => void;
   private jobs: ForwardsOptions["jobs"];
   private closed = false;
@@ -274,8 +278,55 @@ export class Forwards {
     this.downMs = options.downMs ?? DOWN_MS;
     this.jobs = options.jobs;
     this.unlistenJobs = options.jobs?.changes((id) => {
-      for (const f of [...this.byLocal.values()]) if (f.job === id && this.jobOver(id)) this.shut(f, "its job ended");
+      const set = this.byJob.get(id);
+      if (set === undefined || set.size === 0 || !this.jobOver(id)) return;
+      for (const f of [...set]) this.shut(f, "its job ended");
     }) ?? (() => {});
+  }
+
+  private targetKey(session: string, id: string, port: number, job: string | null): string {
+    return `${session}\0${id}\0${port}\0${job ?? ""}`;
+  }
+
+  private indexAdd(map: Map<string, Set<Forward>>, key: string, f: Forward) {
+    let set = map.get(key);
+    if (set === undefined) {
+      set = new Set();
+      map.set(key, set);
+    }
+    set.add(f);
+  }
+
+  private indexRemove(map: Map<string, Set<Forward>>, key: string, f: Forward) {
+    const set = map.get(key);
+    if (set === undefined) return;
+    set.delete(f);
+    if (set.size === 0) map.delete(key);
+  }
+
+  private addForward(f: Forward) {
+    const prev = this.byLocal.get(f.local);
+    if (prev !== undefined) this.removeForward(prev);
+    this.byLocal.set(f.local, f);
+    this.indexAdd(this.bySession, f.session, f);
+    if (f.job !== null) this.indexAdd(this.byJob, f.job, f);
+    if (f.device !== null) {
+      this.indexAdd(this.byDevice, f.device.id, f);
+    } else {
+      this.indexAdd(this.byTarget, this.targetKey(f.session, f.id, f.port, f.job), f);
+    }
+  }
+
+  private removeForward(f: Forward) {
+    if (this.byLocal.get(f.local) !== f) return;
+    this.byLocal.delete(f.local);
+    this.indexRemove(this.bySession, f.session, f);
+    if (f.job !== null) this.indexRemove(this.byJob, f.job, f);
+    if (f.device !== null) {
+      this.indexRemove(this.byDevice, f.device.id, f);
+    } else {
+      this.indexRemove(this.byTarget, this.targetKey(f.session, f.id, f.port, f.job), f);
+    }
   }
 
   /// Whether job `id` is over: stopped, failed, gone, or a command that exited (a service that exited is started
@@ -314,7 +365,16 @@ export class Forwards {
     }
     const route = this.way();
     const { id, name } = this.resolve(station);
-    const had = [...this.byLocal.values()].find((f) => f.session === session && f.id === id && f.port === port && f.job === (job ?? null) && (local === undefined || f.local === local));
+    const targetSet = this.byTarget.get(this.targetKey(session, id, port, job ?? null));
+    let had: Forward | undefined;
+    if (targetSet !== undefined) {
+      for (const f of targetSet) {
+        if (local === undefined || f.local === local) {
+          had = f;
+          break;
+        }
+      }
+    }
     if (had !== undefined) return { ...this.view(had), note: "already forwarded" };
     // That station takes it (it is new enough, the port is not its own, it has this one in its workspace): asked once
     // now, so what would fail every connection fails here.
@@ -340,7 +400,7 @@ export class Forwards {
       server.close();
       throw new Error(this.closed ? "the station is stopping" : `job ${job} has ended`);
     }
-    this.byLocal.set(f.local, f);
+    this.addForward(f);
     this.quiet(f);
     log.info("mesh", "a port forwarded", { session, station: id, port, local: f.local });
     return note === undefined ? this.view(f) : { ...this.view(f), note };
@@ -352,7 +412,18 @@ export class Forwards {
   async openDevice(session: string, station: string, device: DeviceTarget, self: boolean): Promise<ForwardView & { note?: string }> {
     if (this.closed) throw new Error("the station is stopping");
     const { id, name } = self ? { id: station, name: "this station" } : this.resolve(station);
-    const had = [...this.byLocal.values()].find((f) => f.session === session && f.id === id && f.device?.id === device.id);
+    const devSet = this.byDevice.get(device.id);
+    const sessSet = this.bySession.get(session);
+    let had: Forward | undefined;
+    if (devSet !== undefined && sessSet !== undefined) {
+      const scan = devSet.size <= sessSet.size ? devSet : sessSet;
+      for (const f of scan) {
+        if (f.session === session && f.id === id && f.device?.id === device.id) {
+          had = f;
+          break;
+        }
+      }
+    }
     if (had !== undefined) return { ...this.view(had), note: "already forwarded" };
     if (!self) {
       const route = this.way();
@@ -368,7 +439,7 @@ export class Forwards {
       server.close();
       throw new Error("the station is stopping");
     }
-    this.byLocal.set(f.local, f);
+    this.addForward(f);
     this.quiet(f);
     log.info("mesh", "a device forwarded", { session, station: id, device: device.id, local: f.local });
     return this.view(f);
@@ -376,7 +447,11 @@ export class Forwards {
 
   /// The local 127.0.0.1 port already forwarded for `session` to `deviceId`, or null if none is open.
   devicePort(session: string, deviceId: string): number | null {
-    for (const f of this.byLocal.values()) {
+    const devSet = this.byDevice.get(deviceId);
+    const sessSet = this.bySession.get(session);
+    if (devSet === undefined || sessSet === undefined) return null;
+    const scan = devSet.size <= sessSet.size ? devSet : sessSet;
+    for (const f of scan) {
       if (f.session === session && f.device?.id === deviceId) return f.local;
     }
     return null;
@@ -385,9 +460,35 @@ export class Forwards {
   /// The session's forwards to device `device` (every device: none named; every session's: none named) closed: its
   /// grant ended, it was given back, or it was taken off its station.
   closeDevice(session: string | null, device: string | null, why: string) {
-    for (const f of [...this.byLocal.values()]) {
-      if (f.device !== null && (device === null || f.device.id === device) && (session === null || f.session === session)) this.shut(f, why);
+    if (device !== null && session !== null) {
+      const devSet = this.byDevice.get(device);
+      const sessSet = this.bySession.get(session);
+      if (devSet === undefined || sessSet === undefined) return;
+      const scan = devSet.size <= sessSet.size ? [...devSet] : [...sessSet];
+      for (const f of scan) {
+        if (f.device !== null && f.device.id === device && f.session === session) this.shut(f, why);
+      }
+      return;
     }
+    if (device !== null) {
+      const devSet = this.byDevice.get(device);
+      if (devSet === undefined) return;
+      for (const f of [...devSet]) this.shut(f, why);
+      return;
+    }
+    if (session !== null) {
+      const sessSet = this.bySession.get(session);
+      if (sessSet === undefined) return;
+      for (const f of [...sessSet]) {
+        if (f.device !== null) this.shut(f, why);
+      }
+      return;
+    }
+    const all: Forward[] = [];
+    for (const set of this.byDevice.values()) {
+      for (const f of set) all.push(f);
+    }
+    for (const f of all) this.shut(f, why);
   }
 
   /// A device's forward's connection: let through only for its chat's processes, then carried to the device.
@@ -477,7 +578,7 @@ export class Forwards {
 
   private shut(f: Forward, why: string) {
     if (this.byLocal.get(f.local) !== f) return;
-    this.byLocal.delete(f.local);
+    this.removeForward(f);
     f.idle?.();
     f.idle = null;
     f.server.close();
@@ -487,7 +588,7 @@ export class Forwards {
 
   /// The session's forwards, each with whether its station answers now.
   async list(session: string): Promise<ForwardView[]> {
-    const mine = [...this.byLocal.values()].filter((f) => f.session === session).sort((a, b) => a.local - b.local);
+    const mine = [...(this.bySession.get(session) ?? [])].sort((a, b) => a.local - b.local);
     const route = this.route();
     return Promise.all(
       mine.map(async (f) => {
@@ -523,7 +624,9 @@ export class Forwards {
 
   /// The forwards of a session that is archived or deleted.
   closeSession(session: string) {
-    for (const f of [...this.byLocal.values()]) if (f.session === session) this.shut(f, "its session ended");
+    const set = this.bySession.get(session);
+    if (set === undefined) return;
+    for (const f of [...set]) this.shut(f, "its session ended");
   }
 
   /// Whether 127.0.0.1:`port` is a forward's (other stations are refused it: peer-http.ts `HereLocal`).
@@ -533,7 +636,7 @@ export class Forwards {
 
   /// How many forwards there are (`session`: of that session).
   count(session?: string): number {
-    return [...this.byLocal.values()].filter((f) => session === undefined || f.session === session).length;
+    return session === undefined ? this.byLocal.size : (this.bySession.get(session)?.size ?? 0);
   }
 
   /// All of them (the station stops: none outlives it).

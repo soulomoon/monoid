@@ -63,7 +63,7 @@ fn create_chat(w : World, db : sql_db::Db, data : String, session : String, args
   let statuses = statuses_kept(db)
   create_chat_in_db(db,data,session,args,now,lang,cloud,
     fn(name : String, ws : Option[String]) -> Option[base_codec::Json] { find_preset_by_name_or_id(w,data,name,ws=ws) },
-    fn(ws : String, home : String, rt : String, mod : Option[String]) -> Result[station_drivers::Profile,sql_db::SqlError] { peer_profile(w,data,ws,home,rt,mod,"") },
+    fn(ws : String, home : String, rt : String, mod : Option[String]) -> Result[station_drivers::Profile,sql_db::SqlError] { peer_profile(w,db,data,ws,home,rt,mod,"") },
     fn(wd : String) -> Bool { fs_mkdir_p(w,wd) },
     cfg=cfg,
     statuses=statuses,
@@ -144,7 +144,7 @@ fn create_chat_in_db(
         match base_codec::json_get(p, "model") {
           Some(Obj(mfs)) => {
             preset_has_model = true
-            for k in ["runtime", "model", "effort", "fast", "speed", "context"] {
+            for k in ["profile", "runtime", "model", "effort", "fast", "speed", "context"] {
               if base_codec::json_get(args, k).is_some() && !(prop(args, k) is Null) {
                 return Err(reject("preset already names its model: leave runtime, model, effort, fast, speed and context out"))
               }
@@ -174,7 +174,14 @@ fn create_chat_in_db(
       let explicit_rt = optional(field(args,"runtime"))
       let explicit_mod = match base_codec::json_get(args,"model") { Some(Str(s)) => optional(s); _ => None }
       let has_cfg_profiles = values(prop(cfg,"profiles")).length() > 0
-      if explicit_mod.is_none() && has_cfg_profiles {
+      let selected = field(args,"profile").trim()
+      if explicit_rt == Some("acp") || (explicit_rt.is_none() && selected != "" && config_profile_has_runtime(cfg,config_profile_named(cfg,selected)?,"acp")) {
+        let profile = peer_profile_at(None,t,data,ws,field(cloud,"workspace"),"acp",explicit_mod,selected)?
+        use_rt = base_codec::json_str("acp")
+        use_prof = base_codec::json_str(profile.id)
+        use_model = nullable_text(explicit_mod.unwrap_or(""))
+        use_effort = nullable_text(field(args,"effort"))
+      } else if explicit_mod.is_none() && has_cfg_profiles && selected == "" {
         let chosen = chosen_here(t,cfg,statuses,opener_str,optional(text_column(src,"ws")),optional(field(cloud,"workspace")),explicit_rt,now)?
         let profile = pick_profile(ws,field(cloud,"workspace"),chosen.runtime,chosen.model)?
         use_rt = base_codec::json_str(chosen.runtime)
@@ -194,8 +201,10 @@ fn create_chat_in_db(
         }
         match base_codec::json_get(args,"model") { Some(v) => use_model=v; _ => () }
         let mod = match use_model { Str(s) => optional(s); _ => None }
-        if rt != caller_runtime || base_codec::json_get(args,"model").is_some() {
-          let profile = pick_profile(ws,field(cloud,"workspace"),rt,mod)?
+        if selected != "" || rt != caller_runtime || base_codec::json_get(args,"model").is_some() {
+          let profile = if selected != "" { peer_profile_at(None,t,data,ws,field(cloud,"workspace"),rt,mod,selected)? } else {
+            pick_profile(ws,field(cloud,"workspace"),rt,mod)?
+          }
           use_rt = base_codec::json_str(rt)
           use_prof = base_codec::json_str(profile.id)
         }
@@ -209,10 +218,14 @@ fn create_chat_in_db(
         }
       }
     }
+    if jtext(use_rt) == "acp" && preset_has_model {
+      let profile = peer_profile_at(None,t,data,ws,field(cloud,"workspace"),"acp",optional(jtext(use_model)),field(model,"profile"))?
+      use_prof = base_codec::json_str(profile.id)
+    }
     let title = prop(args,"title")
     let opener = base_codec::json_str(opener_str)
     let (key,thread) = new_chat_with_mkdir(t,data,field(args,"title"),opener,use_rt,use_prof,use_model,use_effort,sql_db::row_val(src,"ws"),now,mkdir_fn,fixed_id=use_fixed_id)?
-    set_created_chat_options(t,key,args,model,field(model,"profile")!="",false)?
+    set_created_chat_options(t,key,args,model,jtext(use_rt)=="acp" || field(model,"profile")!="" || field(args,"profile")!="",false)?
     let child_ws = match t.first("SELECT workspace FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key)])? {
       Some(wr) => text_column(wr, "workspace")
       None => ""
@@ -258,8 +271,9 @@ fn local_shared_thread(db : sql_db::Db, key : String, caller_ws : String, target
       Ok(Some(t.id))
     }
     _ => {
-      if station_store::chat_share_lapsed(db, key, Some([caller_ws]), now).unwrap_or(false) {
-        return Err(reject(station_store::LAPSED))
+      match station_store::chat_share_lapsed_idle_ms(db, key, Some([caller_ws]), now).unwrap_or(None) {
+        Some(idle) => return Err(reject(station_store::lapsed_message(idle)))
+        None => ()
       }
       Ok(None)
     }
@@ -388,6 +402,8 @@ fn history_via(surface : String) -> String {
     "group"
   } else if surface.starts_with("weixin:") {
     "weixin"
+  } else if surface.starts_with("telegram:") {
+    "telegram"
   } else {
     "slack"
   }
@@ -425,7 +441,12 @@ fn thread_lines_in_tx(db : sql_db::Db, th : base_codec::Json, before : String, r
     let opts_raw = text_column(r, "options")
     let card_note = if card_raw != "" || opts_raw != "" {
       let n_val = row_id(r, "n").unwrap_or(-1L)
-      let status = if pending_n == Some(n_val) { "Answer card: pending" } else { "Answer card: no longer pending" }
+      // Every system card still waiting is pending too: several wait at once (store/card-kinds.ts), by pending_system_cards' key.
+      let waits = pending_n == Some(n_val) || (match db.first("SELECT 1 AS x FROM pending_system_cards s WHERE s.thread=?1 AND s.n=?2 AND NOT EXISTS (SELECT 1 FROM closed_cards c WHERE c.thread=s.thread AND c.n=s.n)", [th, sql_db::row_val(r, "n")]) {
+        Ok(Some(_)) => true
+        _ => false
+      })
+      let status = if waits { "Answer card: pending" } else { "Answer card: no longer pending" }
       let lbls = format_card_labels(card_raw, opts_raw)
       if lbls != "" { status + " (" + lbls + ")" } else { status }
     } else { "" }
@@ -757,19 +778,18 @@ fn new_chat(w : World, t : sql_db::Db, data : String, title_text : String, creat
 }
 
 fn new_chat_with_mkdir(t : sql_db::Db, data : String, title_text : String, creator : base_codec::Json, runtime : base_codec::Json, profile : base_codec::Json, model : base_codec::Json, effort : base_codec::Json, workspace : base_codec::Json, now : Int64, mkdir_fn : (String) -> Bool, fixed_id : Option[String] = None) -> Result[(String,Int64),sql_db::SqlError] {
-  let at = sql_db::int64_to_json(now)
   let id = match fixed_id { Some(i) => i; None => match station_sys::random_hex(5) { Ok(s) => "c-"+s; Err(e) => return Err(reject(e)) } }
   let token = match station_sys::random_hex(32) { Ok(s) => s; Err(e) => return Err(reject(e)) }
   let key = "chat:"+id
-  let keyarg = base_codec::json_str(key)
   let wd = data+"/sessions/chat/"+id+"/workspace"
-  let title = base_codec::json_str(title_text)
-  let _ = t.run("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,effort,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember',?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11)",[keyarg,title,creator,runtime,profile,model,effort,base_codec::json_str(wd),base_codec::json_str(token),at,workspace])?
+  // (lifecycle.ts `newSession`: one of the station's own chats, of every thread it is in)
+  station_store::insert_session_in(t, station_store::NewSession::{
+    ..station_store::new_session(key, station_store::STILLFAIL_CONNECT, "all", jtext(runtime), jtext(profile), wd, token, now, told_now()),
+    title: optional(title_text.trim()), created_by: row_text(creator), model: row_text(model), effort: row_text(effort), ws: row_text(workspace),
+  })?
   let seq = match t.first("SELECT COALESCE(MAX(id),0)+1 next FROM threads",[])? { Some(row) => row_id(row,"next")?; None => 1L }
-  let ts = base_codec::json_str(station_store::format_message_ts(now,seq))
-  let row = match t.first("INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES('chat','CHAT',?1,?2,?3,?4,?5) RETURNING id",[ts,title,creator,at,keyarg])? { Some(r) => r; None => return Err(reject("could not open thread")) }
-  let thread = row_id(row,"id")?
-  let _ = station_store::join_thread(t,thread,key,"ember",now)?
+  let thread = station_store::open_thread_of(t,"CHAT",station_store::format_message_ts(now,seq),optional(title_text.trim()),row_text(creator),now,key)?
+  let _ = station_store::join_thread(t,thread,key,station_store::STILLFAIL_CONNECT,now)?
   if !mkdir_fn(wd) { return Err(reject("could not create chat workspace")) }
   Ok((key,thread))
 }

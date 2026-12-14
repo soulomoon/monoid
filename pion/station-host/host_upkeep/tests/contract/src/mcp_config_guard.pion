@@ -1,0 +1,187 @@
+import "base_codec"
+import "host_upkeep"
+import "station_sys"
+import "station_tools"
+
+fn mcg_probe_cfg() -> station_tools::ManagedServerConfig {
+  station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Http,
+    command: "",
+    args: [],
+    env: [],
+    url: "http://127.0.0.1:1/mcp",
+    headers: [],
+    enabled: true,
+    shared: true,
+    managed: false,
+    auth: "",
+    auth_scope: "",
+  }
+}
+
+fn mcg_wait_digest(
+  w : World,
+  m : host_upkeep::ManagedMcp,
+  ws : Option[String],
+  needle : String,
+  want : Bool,
+) -> Bool {
+  for _ in 0..<1000 {
+    let s = base_codec::json_stringify(m.shared_digest(ws=ws))
+    if s.contains(needle) == want { return true }
+    sleep_ms(w, 5)
+  }
+  false
+}
+
+fn mcp_config_guard_case(w : World, root : String) -> Result[Unit, String] {
+  let d1 = root + "/live"
+  let d2 = root + "/cold"
+  if !station_sys::mkdir_p(d1) || !station_sys::mkdir_p(d2) { return Err("mkdir failed") }
+  let cfg_init = "{\"mcpServers\":{\"alpha\":{\"type\":\"http\",\"url\":\"http://127.0.0.1:1/mcp\",\"enabled\":true,\"shared\":true},\"beta\":{\"type\":\"http\",\"url\":\"https://u:p@mcp.example.com/beta\",\"headers\":{\"Authorization\":\"Bearer secret-beta-val\"},\"enabled\":false,\"managed\":true,\"auth\":\"station_ed25519\",\"authScope\":\"ops\"}}}"
+  fs_write(w, d1 + "/config.json", cfg_init)?
+
+  // 1) Live ManagedMcp with real World + Scope: broken/non-object/unreadable config.json must preserve view & slots.
+  let mut err1 : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    let m = host_upkeep::ManagedMcp::start(w, s, d1, None)
+    m.config_changed()
+    if !mcg_wait_digest(w, m, None, "\"alpha\":", true) {
+      err1 = Some("initial reconcile did not populate alpha")
+      m.stop()
+      return
+    }
+    let v0 = m.view(w)
+    if v0.length() != 2 {
+      err1 = Some("initial view expected 2 servers, got " + v0.length().to_string())
+      m.stop()
+      return
+    }
+    let faults : Array[(String, String)] = [("{broken", "p1"), ("null", "p2"), ("[]", "p3")]
+    for pair in faults {
+      let (bad, tag) = pair
+      match fs_write(w, d1 + "/config.json", bad) {
+        Err(e) => { err1 = Some("write " + bad + ": " + e); m.stop(); return }
+        Ok(_) => ()
+      }
+      // Register a workspace-scoped dynamic probe: its arrival in shared_digest proves reconcile(w, workers) completed on `bad`.
+      m.set_dynamic("probe:" + tag, "probe-" + tag, Some("ws-p"), mcg_probe_cfg())
+      if !mcg_wait_digest(w, m, Some("ws-p"), "\"probe-" + tag + "\":", true) {
+        err1 = Some("reconcile did not finish for " + bad)
+        m.stop()
+        return
+      }
+      let v = m.view(w)
+      if v.length() != 2 {
+        err1 = Some("view dropped static servers on " + bad + ": len=" + v.length().to_string())
+        m.stop()
+        return
+      }
+      let joined = base_codec::json_stringify(base_codec::json_arr(v))
+      if !joined.contains("\"name\":\"alpha\"") || !joined.contains("\"name\":\"beta\"") || joined.contains("secret-beta-val") || joined.contains("u:p@") {
+        err1 = Some("view corrupted on " + bad + ": " + joined)
+        m.stop()
+        return
+      }
+      m.reload(w, "alpha")
+      // `Reload` and the `Sync` clearing the probe share one FIFO: the probe's slot leaves shared_digest only once that
+      // `Sync`'s reconcile ran, so the reload has finished on `bad` before config.json is replaced again.
+      m.clear_dynamic("probe:" + tag)
+      if !mcg_wait_digest(w, m, Some("ws-p"), "\"probe-" + tag + "\":", false) {
+        err1 = Some("reload/reconcile did not finish for " + bad)
+        m.stop()
+        return
+      }
+      let vrs = m.view(w)
+      let vr = base_codec::json_stringify(base_codec::json_arr(vrs))
+      if vrs.length() != 2 || !vr.contains("\"name\":\"alpha\"") || !vr.contains("\"name\":\"beta\"") {
+        err1 = Some("reload lost static servers on " + bad + ": " + vr)
+        m.stop()
+        return
+      }
+    }
+    // Unreadable directory in place of config.json (reliable even if uid==0).
+    let _ = station_sys::unlink(d1 + "/config.json")
+    if !station_sys::mkdir_p(d1 + "/config.json") {
+      err1 = Some("mkdir config.json dir failed")
+      m.stop()
+      return
+    }
+    m.set_dynamic("probe:dir", "probe-dir", Some("ws-p"), mcg_probe_cfg())
+    if !mcg_wait_digest(w, m, Some("ws-p"), "\"probe-dir\":", true) {
+      err1 = Some("reconcile did not finish for unreadable config.json dir")
+      m.stop()
+      return
+    }
+    if m.view(w).length() != 2 {
+      err1 = Some("view dropped static servers on unreadable config.json dir")
+      m.stop()
+      return
+    }
+    // Normal removal (!fs_exists) tears down static slots cleanly.
+    let _ = station_sys::rmdir(d1 + "/config.json")
+    m.clear_dynamic("probe:dir")
+    if !mcg_wait_digest(w, m, Some("ws-p"), "\"probe-dir\":", false) {
+      err1 = Some("reconcile did not finish after removing config.json")
+      m.stop()
+      return
+    }
+    if m.view(w).length() != 0 {
+      err1 = Some("view kept static servers after deleting config.json")
+      m.stop()
+      return
+    }
+    m.stop()
+  })
+  match err1 { Some(e) => return Err(e); None => () }
+
+  // 2) Cold start with persisted mcp-catalog.json and broken config.json preserves disk catalog.
+  let cat_seed = "{\"v\":1,\"local\":{\"persisted\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}],\"truncated\":false}},\"dynamic\":{},\"peers\":{}}"
+  fs_write(w, d2 + "/mcp-catalog.json", cat_seed)?
+  fs_write(w, d2 + "/config.json", "{broken")?
+  let mut err2 : Option[String] = None
+  scope(w, fn(s : Scope) -> Unit {
+    let m = host_upkeep::ManagedMcp::start(w, s, d2, None)
+    m.set_dynamic("probe:cold", "probe-cold", Some("ws-p"), mcg_probe_cfg())
+    if !mcg_wait_digest(w, m, Some("ws-p"), "\"probe-cold\":", true) {
+      err2 = Some("cold-start reconcile did not finish on broken config")
+      m.stop()
+      return
+    }
+    let cat1 = match station_sys::read_file_strict(d2 + "/mcp-catalog.json") { Ok(b) => b.to_string(); Err(_) => "" }
+    if !cat1.contains("\"persisted\"") {
+      err2 = Some("cold-start catalog cleared on broken config: " + cat1)
+      m.stop()
+      return
+    }
+    // Valid {} prunes the persisted snapshot.
+    match fs_write(w, d2 + "/config.json", "{}") {
+      Err(e) => { err2 = Some("write {}: " + e); m.stop(); return }
+      Ok(_) => ()
+    }
+    m.clear_dynamic("probe:cold")
+    // The probe leaves the slots inside that Sync's reconcile, after it read config.json but before persist_catalog().
+    // Registering the next probe only then keeps it out of this reconcile: it shows once the following Sync runs, after
+    // this one (persist_catalog() included) has returned.
+    if !mcg_wait_digest(w, m, Some("ws-p"), "\"probe-cold\":", false) {
+      err2 = Some("reconcile did not start on valid {}")
+      m.stop()
+      return
+    }
+    m.set_dynamic("probe:cold2", "probe-cold2", Some("ws-p"), mcg_probe_cfg())
+    if !mcg_wait_digest(w, m, Some("ws-p"), "\"probe-cold2\":", true) {
+      err2 = Some("reconcile did not finish on valid {}")
+      m.stop()
+      return
+    }
+    let cat2 = match station_sys::read_file_strict(d2 + "/mcp-catalog.json") { Ok(b) => b.to_string(); Err(_) => "" }
+    if cat2.contains("\"persisted\"") {
+      err2 = Some("catalog not pruned on valid {}: " + cat2)
+      m.stop()
+      return
+    }
+    m.stop()
+  })
+  match err2 { Some(e) => return Err(e); None => () }
+  Ok(())
+}

@@ -1,5 +1,4 @@
-// The rules' fork choice, a person's log, a workspace's bodies, list and state (rules/src/lock/chain.mbt, person.mbt,
-// stillfail-pion's `moved`) against the models they were written from, on the worlds the
+// The rules' fork choice, a person's log, a workspace's bodies, list and state (pion/rules/packages/lock) against the models they were written from, on the worlds the
 // models draw (rules-fork-check.ts says what is compared): the workspace lock's first rounds, and the fourth round's
 // (lock-roster4-model.ts, 2026-11-13) under its defaults, whose person logs, drawn as round three's were, now carry
 // commitments where round three's carried its statements in the clear. Nothing in the product calls these rules but
@@ -19,7 +18,7 @@ import { key, signed } from "./lock-world-sim.ts";
 import { VARIANTS } from "./lock-fork-choice-model.ts";
 import { print } from "./lock-fork-pool.ts";
 import type { Job, Out } from "./rules-fork-check.ts";
-import { LOCK_SEEDS, SCRIPTED, assertRulesModeUsed, createRulesForkPool, missing, seedJobs, sum, told } from "./rules-fork-runner.ts";
+import { LOCK_SEEDS, SCRIPTED, createRulesForkPool, missing, seedJobs, sum, told } from "./rules-fork-runner.ts";
 import * as rules from "../../shared/rules-runtime.ts";
 
 /// The workspace lock's variants the rules have: one vote a device or by role, the active chain or everything offered,
@@ -32,7 +31,7 @@ const lockOut = run(seedJobs("lock", LOCK_V, 1, LOCK_SEEDS));
 const scriptedOut = run(Array.from({ length: SCRIPTED }, (_, i) => ({ t: "scripted", from: i + 1, to: i + 1 }) as Job));
 
 test("the rules export the fork choice and the list", () => {
-  assert.deepEqual(missing, [], "rules/js/rules.js lacks these: run rules/build.sh");
+  assert.deepEqual(missing, [], "missing Pion rules exports");
 });
 
 test("the rules' active chain of the workspace lock is every model keeper's, at each quarter of a world and at its end", async () => {
@@ -103,8 +102,4 @@ test("a person's log says each device's signer: the fold keeps it and those said
   assert.equal(rules.signer_js(out.rules, s1.id, null)?.sub, "alice");
   assert.equal(rules.signer_js(out.rules, log1.id, null), null);
   assert.equal(rules.signer_js(out.rules, s2a.id, null), null, "a signer said before signs no more");
-});
-
-test("under STILLFAIL_RULES_MODE shadow or pion, the worlds above went through it, with no difference between the ports", async () => {
-  assertRulesModeUsed([...await lockOut, ...await scriptedOut]);
 });

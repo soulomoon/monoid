@@ -1,0 +1,361 @@
+// The rest of a station's history looked for at 50, 320 and 3,200 threads on real SQLite: a slice (a page of threads by
+// their key, their summaries in one `history_entries_batch`, a page of sessions) costs as many SQLite VM steps a thread
+// whatever the station holds; a 5,000-entry thread is summed in a few steps (`cnt` -1) and its holes looked for a
+// window a turn, each window as many steps at 5,000 entries as at 1,000; a `HistQueue` is taken from and put back in
+// order.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+let HRS_WS : String = "ws-hrs"
+let HRS_ST : String = "s:hrs"
+
+fn hrs_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("history_rest_scale_test: " + msg)
+  }
+}
+
+fn hrs_open(rt : effect::Runtime, s : sqlite_shell::SqliteShell, name : String) -> ClientCore {
+  let h = match store::open_account_db(s.sh, name) {
+    sql::SqlResult::Ok(h) => h
+    sql::SqlResult::Err(e) => panic("open: " + e.message)
+  }
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _hs, _b, k) -> Unit { k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: Bytes::new(0) })) },
+    stream_k: fn(_p, _h, _c, k) -> Unit { k(effect::Exit::Succeeded(())) },
+  }
+  let core = ClientCore::new(HRS_WS, HRS_ST, rt, h.db, tr, fn() -> Unit {})
+  core.membership.set_unauthenticated(false)
+  let _ = core.membership.bind_station(HRS_WS, HRS_ST)
+  core
+}
+
+/// `threads` listed threads of 3 entries each (every third behind by one), as many sessions.
+fn hrs_seed(db : sql::Sql, threads : Int) -> Unit {
+  let _ = db.run("BEGIN")
+  for id in 1..<(threads + 1) {
+    let _ = db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, json) VALUES (?, ?, 1, ?, 0, 0, ?, ?, '{}')",
+      params=[base_codec::json_str(HRS_ST), base_codec::json_int(id), base_codec::json_int(if id % 3 == 0 { 4 } else { 3 }), base_codec::json_int(id), base_codec::json_int(id)],
+    )
+    for n in 1..<4 {
+      let _ = db.run("INSERT INTO entry (station, thread, n, json) VALUES (?, ?, ?, '{}')", params=[base_codec::json_str(HRS_ST), base_codec::json_int(id), base_codec::json_int(n)])
+    }
+    let _ = db.run(
+      "INSERT INTO session (station, key, listed, ord, summary, detail) VALUES (?, ?, 1, ?, '{}', NULL)",
+      params=[base_codec::json_str(HRS_ST), base_codec::json_str("k" + (100000 + id).to_string()), base_codec::json_int(id)],
+    )
+  }
+  let _ = db.run("COMMIT")
+}
+
+fn hrs_steps(s : sqlite_shell::SqliteShell, from : Int) -> Int64 {
+  let mut n = 0L
+  for i in from..<s.ran_steps.length() {
+    n += s.ran_steps[i]
+  }
+  n
+}
+
+/// The SQLite VM steps a thread of the first slice of the rest costs at `threads`, and how many threads it held.
+fn hrs_slice(threads : Int) -> (Int64, Int) {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = hrs_open(rt, s, "hrs-" + threads.to_string())
+  hrs_seed(core.db, threads)
+  let from = s.ran.length()
+  let page = match store::history_thread_page(core.db, HRS_ST, None, HISTORY_REST_THREAD_PAGE) {
+    sql::SqlResult::Ok(p) => p
+    sql::SqlResult::Err(e) => panic("page: " + e.message)
+  }
+  let ids : Array[Int] = []
+  for r in page {
+    ids.push(r.0)
+  }
+  let reads : Array[HistoryRead] = []
+  let probes = HoleProbes::new()
+  hrs_must(core.history_threads_slice(HRS_ST, ids, reads, probes), "slice read")
+  match store::history_session_page(core.db, HRS_ST, None, HISTORY_REST_SESSION_PAGE) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("sessions: " + e.message)
+  }
+  for i in from..<s.ran.length() {
+    hrs_must(!s.ran[i].contains("NOT IN") && !s.ran[i].contains("OFFSET"), "nothing of the whole station read: " + s.ran[i])
+  }
+  let steps = hrs_steps(s, from)
+  // (every third behind by one: asked after what is held)
+  hrs_must(reads.length() == ids.length() / 3, "the behind asked: " + reads.length().to_string())
+  core.stop()
+  (steps / ids.length().to_int64(), ids.length())
+}
+
+test "history rest: a slice costs as many SQLite VM steps a thread at 50, 320 and 3,200 threads (<= 1.15x)" {
+  let (s50, n50) = hrs_slice(50)
+  let (s320, n320) = hrs_slice(320)
+  let (s3200, n3200) = hrs_slice(3200)
+  hrs_must(n50 == 50 && n320 == 64 && n3200 == 64, "the slices: " + n50.to_string() + " " + n320.to_string() + " " + n3200.to_string())
+  let most = if s50 > s320 { s50 } else { s320 }
+  hrs_must(s3200 * 100L <= most * 115L, "steps a thread: 50=" + s50.to_string() + " 320=" + s320.to_string() + " 3200=" + s3200.to_string())
+  hrs_must(s320 * 100L <= s50 * 115L, "steps a thread 320 vs 50: " + s50.to_string() + " " + s320.to_string())
+}
+
+/// A thread of `count` entries from 1, `hole` left out, its summary's last `count`: the steps of its summary, its
+/// `cnt`, the most steps a window took, how many windows until its hole's read, and that read.
+fn hrs_long(count : Int, hole : Int) -> (Int64, Int, Int64, Int, String) {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = hrs_open(rt, s, "hrs-long-" + count.to_string())
+  let _ = core.db.run("BEGIN")
+  let _ = core.db.run("INSERT INTO thread (station, id, listed, last, json) VALUES (?, 1, 1, ?, '{}')", params=[base_codec::json_str(HRS_ST), base_codec::json_int(count)])
+  for n in 1..<(count + 1) {
+    if n != hole {
+      let _ = core.db.run("INSERT INTO entry (station, thread, n, json) VALUES (?, 1, ?, '{}')", params=[base_codec::json_str(HRS_ST), base_codec::json_int(n)])
+    }
+  }
+  let _ = core.db.run("COMMIT")
+  let from = s.ran.length()
+  let sum = match store::history_entries_batch(core.db, HRS_ST, [1]) {
+    sql::SqlResult::Ok(xs) => xs[0]
+    sql::SqlResult::Err(e) => panic("batch: " + e.message)
+  }
+  let summed = hrs_steps(s, from)
+  let probes = HoleProbes::new()
+  let mut windows = 0
+  let mut most = 0L
+  let mut at = s.ran.length()
+  let mut read = core.history_entries_read_summary(HRS_ST, sum, probes, [false])
+  windows += 1
+  most = hrs_steps(s, at)
+  while read.is_none() && probes.length() > 0 {
+    at = s.ran.length()
+    read = core.history_probe_step(HRS_ST, probes)
+    windows += 1
+    let w = hrs_steps(s, at)
+    if w > most {
+      most = w
+    }
+  }
+  core.stop()
+  (summed, sum.cnt, most, windows, match read { Some(r) => r.path(); None => "" })
+}
+
+test "history rest: a 5,000-entry thread summed in a few steps and its hole found a 512-number window a turn" {
+  let (sum1k, cnt1k, win1k, n1k, read1k) = hrs_long(1000, 100)
+  let (sum5k, cnt5k, win5k, n5k, read5k) = hrs_long(5000, 1000)
+  hrs_must(cnt1k == -1 && cnt5k == -1, "a long thread never counted: " + cnt1k.to_string() + " " + cnt5k.to_string())
+  hrs_must(sum5k <= 400L && sum5k * 100L <= sum1k * 115L, "its summary's steps: 1k=" + sum1k.to_string() + " 5k=" + sum5k.to_string())
+  hrs_must(win5k * 100L <= win1k * 115L, "a window's steps: 1k=" + win1k.to_string() + " 5k=" + win5k.to_string())
+  hrs_must(n1k == 2 && n5k == 8, "windows until the hole: " + n1k.to_string() + " " + n5k.to_string())
+  hrs_must(read1k == "/threads/1/entries?from=100&to=100" && read5k == "/threads/1/entries?from=1000&to=1000", "the hole alone, what is below it held: " + read1k + " " + read5k)
+}
+
+test "history rest: HistQueue takes from its head and puts back before it in order" {
+  let q = HistQueue::new()
+  for i in 0..<5 {
+    q.push(HistoryRead::Detail("k" + i.to_string(), "/s/" + i.to_string()))
+  }
+  let a = q.shift()
+  let b = q.shift()
+  hrs_must(a.path() == "/s/0" && b.path() == "/s/1" && q.length() == 3, "taken from its head")
+  q.put_front([a, b])
+  hrs_must(q.length() == 5 && q.shift().path() == "/s/0", "put back before it")
+  q.put_front([HistoryRead::Detail("x", "/x"), HistoryRead::Detail("y", "/y")])
+  let all = q.take_all()
+  let paths : Array[String] = []
+  for r in all {
+    paths.push(r.path())
+  }
+  hrs_must(paths.join(",") == "/x,/y,/s/1,/s/2,/s/3,/s/4", "in order: " + paths.join(","))
+  hrs_must(q.length() == 0, "taken whole")
+}
+
+test "history rest: a HistQueue never emptied holds what is left, not every read taken off it" {
+  let q = HistQueue::new()
+  for i in 0..<3 {
+    q.push(HistoryRead::Detail("k" + i.to_string(), "/s/" + i.to_string()))
+  }
+  // A thousand rounds of one read put on and one taken: the queue is never empty, and its array stays bounded.
+  let mut most = 0
+  for i in 3..<1003 {
+    q.push(HistoryRead::Detail("k" + i.to_string(), "/s/" + i.to_string()))
+    let r = q.shift()
+    hrs_must(r.path() == "/s/" + (i - 3).to_string(), "taken in order: " + r.path())
+    if q.items.length() > most {
+      most = q.items.length()
+    }
+  }
+  hrs_must(q.length() == 3, "what is left: " + q.length().to_string())
+  hrs_must(most <= 2 * 64 + 4, "held at most: " + most.to_string())
+  // A batch taken and put back after a compaction keeps its order.
+  let a = q.shift()
+  let b = q.shift()
+  q.put_front([a, b])
+  let paths : Array[String] = []
+  for r in q.take_all() {
+    paths.push(r.path())
+  }
+  hrs_must(paths.join(",") == "/s/1000,/s/1001,/s/1002", "in order: " + paths.join(","))
+}
+
+test "busy reads never certify an empty page, a complete log, or a missing hole" {
+  let rt = effect::Runtime::new()
+  let fail = [""]
+  let (core, _) = hrb_open_with_hook(rt, fn(_, stmt) -> Option[shell::AskResult] {
+    if fail[0] != "" && stmt.contains(fail[0]) {
+      return Some(shell::AskResult::Err(shell::ShellError::{ message: "SQLITE_BUSY" }))
+    }
+    None
+  })
+  tcc_seed(core.db)
+  let summary = base_codec::json_obj([])
+  fail[0] = "n <= ? ORDER BY n DESC LIMIT ?"
+  hrs_must(core.page_entries_ask(TCC_ST, 7).is_none(), "entry probe error")
+  for marker in ["json_array_length", "CAST(value AS INTEGER)"] {
+    fail[0] = marker
+    hrs_must(core.page_things_merged(TCC_ST, 7, summary, TCC_N).is_none(), "busy " + marker)
+    hrs_must(core.chat_page_reads.things_kept.length() == 0, "no partial things cached")
+  }
+  fail[0] = ""
+  hrs_must(core.page_things_merged(TCC_ST, 7, summary, TCC_N).is_some(), "things recover")
+  tub_seed_rows(core.db, TCC_ST, "busy", 10, 40, -1)
+  fail[0] = "SELECT i FROM transcript"
+  hrs_must(core.transcript_unbroken_low_step(TCC_ST, "busy") is TranscriptUnbrokenStep::Error, "busy transcript")
+  hrs_must(core.transcript_progress(tk(TCC_ST, "busy")).is_none(), "no empty transcript cached")
+  fail[0] = ""
+  hrs_must(core.transcript_unbroken_low_step(TCC_ST, "busy") is TranscriptUnbrokenStep::Done(10), "transcript recovers")
+  let q = HoleProbes::new()
+  q.push(7)
+  q.push(7)
+  fail[0] = "SELECT n FROM entry"
+  hrs_must(core.history_probe_step(TCC_ST, q).is_none() && q.failed && q.length() == 1, "failed probe still owed once")
+  fail[0] = ""
+  while q.length() > 0 {
+    let _ = core.history_probe_step(TCC_ST, q)
+    hrs_must(!q.failed, "hole probe recovers")
+  }
+  core.stop()
+}
+
+/// Use the real lane, including the 404 fallback. Three adjacent pages close one internal hole.
+fn hrs_sweep(each : Bool) -> Unit {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let tops : Array[Int] = []
+  let wrapper = shell::Shell::stood_in(
+    rt,
+    fn(_, _, _, _) -> Unit {},
+    fn(op, args) -> shell::AskResult {
+      if j_opt_str(args, "sql").unwrap_or("").starts_with("SELECT n FROM entry WHERE station = ? AND thread = ? AND n <= ?") {
+        match base_codec::json_get(args, "params") {
+          Some(base_codec::Json::Arr(params)) => tops.push(sql::col_int(params, 2))
+          _ => ()
+        }
+      }
+      sh.answer(op, args)
+    },
+    fn(n) -> Bytes { Bytes::new(n) },
+  )
+  let db = match store::open_account_db(wrapper, "hrs-sweep") {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let requests : Array[String] = []
+  let tr = StationTransport::{
+    request_k: fn(_, path, _, body, done) -> Unit {
+      if path == "/batch" && each {
+        done(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      let want = if each { path } else { bytes_to_str(body) }
+      requests.push(want)
+      let mut to = 0
+      for end in [19000, 18950, 18900] {
+        if want.contains("to=" + end.to_string()) { to = end }
+      }
+      let rows : Array[String] = []
+      let last = if to == 0 { 20001 } else { to }
+      let first = if to == 0 { 20001 } else { to - 49 }
+      for i in first..=last {
+        rows.push("{\"thread\":7,\"n\":" + i.to_string() + ",\"text\":\"held\"}")
+      }
+      let answer = "{\"last\":20001,\"entries\":[" + rows.join(",") + "]}"
+      let payload = if each { answer } else { "{\"answers\":[{\"status\":200,\"body\":" + answer + "}]}" }
+      done(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: payload.to_bytes() }))
+    },
+    stream_k: fn(_, _, _, k) -> Unit { k(effect::Exit::Succeeded(())) },
+  }
+  let core = ClientCore::new(OPS_WS, DL_ST, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("sweep")
+  core.attach_station_transport(DL_ST, tr, workspace=OPS_WS)
+  core.note_station_link(DL_ST, ConnectionState::Connected)
+  let _ = db.run("INSERT INTO thread(station,id,listed,last,json) VALUES (?,7,1,20001,'{}')", params=[base_codec::json_str(DL_ST)])
+  let _ = db.run("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<20000) INSERT INTO entry(station,thread,n,json) SELECT ?,7,n,'{}' FROM seq WHERE n NOT BETWEEN 18851 AND 19000", params=[base_codec::json_str(DL_ST)])
+  let start = sh.ran.length()
+  core.history_start(DL_ST)
+  rt.advance(0)
+  let link = core.history_link(DL_ST)
+  hrs_must(link.first_done == 1 && !link.rest_owed && link.rest.length() == 0 && link.hole_probes.length() == 0, "all work drained")
+  hrs_must((link.each_sweep == 1) == each, "legacy fallback")
+  hrs_must(requests.length() == 4 && requests[0].contains("after=20000") && requests[1].contains("from=18951&to=19000") && requests[2].contains("from=18901&to=18950") && requests[3].contains("from=18851&to=18900"), requests.join(" "))
+  let mut scans = 0
+  let mut windows = 0
+  for i in start..<sh.ran.length() {
+    let q = sh.ran[i]
+    if q.starts_with("SELECT id, listed FROM thread") || q.starts_with("SELECT id FROM thread INDEXED BY thread_listed_id") { scans += 1 }
+    if q.starts_with("SELECT n FROM entry") && q.contains("ORDER BY n DESC LIMIT ?") { windows += 1 }
+    hrs_must(!q.contains("SELECT min(n), max(n), count(*) FROM entry"), "no full scan")
+  }
+  // Two windows above the gap, one after each of the first two pages, then ceil(18850 / 512).
+  let mut previous = 20001
+  for n in tops {
+    hrs_must(n < previous, "probe went backwards " + previous.to_string() + " -> " + n.to_string() + " legacy=" + link.each_sweep.to_string())
+    previous = n
+  }
+  let trace : Array[String] = []
+  for n in tops { trace.push(n.to_string()) }
+  hrs_must(scans == 1 && windows == 41, trace.join(",") + " legacy=" + link.each_sweep.to_string() + " station scans=" + scans.to_string() + " windows=" + windows.to_string())
+  core.stop()
+}
+
+test "real history sweep: 20k entries and three pages, no repeated station or suffix scans" {
+  hrs_sweep(false)
+  hrs_sweep(true)
+}
+
+test "duplicate idle batch drains two long threads with one probe per batch answer" {
+  let rt = effect::Runtime::new()
+  let (core, sh) = hrb_open_with_hook(rt, fn(_, _) -> Option[shell::AskResult] { None })
+  let link = core.history_link(DL_ST)
+  link.sweep = 1
+  link.first_done = 1
+  let duplicate = HistoryRead::Detail("x", "/duplicate")
+  link.asked.set(duplicate.path(), true)
+  for _ in 0..<45 { link.rest.push(duplicate) }
+  let group : Array[(Int, TRead, base_codec::Json)] = []
+  for id in [1, 2] {
+    let params = [base_codec::json_str(DL_ST), base_codec::json_int(id)]
+    let _ = core.db.run("INSERT INTO thread(station,id,listed,last,json) VALUES (?, ?, 1, 514,'{}')", params=params)
+    let _ = core.db.run("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<513) INSERT INTO entry(station,thread,n,json) SELECT ?1,?2,n,'{}' FROM seq UNION ALL SELECT ?1,?2,-1,'{}'", params=params)
+    let item = base_codec::json_obj([("thread", base_codec::json_int(id)), ("n", base_codec::json_int(514))])
+    group.push((id, TRead::After(513), base_codec::json_obj([("entries", base_codec::json_arr([item])), ("last", base_codec::json_int(514))])))
+  }
+  let start = sh.ran.length()
+  let reads = core.history_apply_entries_group(DL_ST, group, true)
+  let mut windows = 0
+  for i in start..<sh.ran.length() {
+    if sh.ran[i].contains("n <= ? ORDER BY n DESC LIMIT ?") { windows += 1 }
+  }
+  hrs_must(reads.length() == 0 && windows == 1 && link.hole_probes.length() == 2, "one window in the answer")
+  link.hole_probes.push(1)
+  hrs_must(link.hole_probes.length() == 2, "deduplicated")
+  core.history_idle_on(DL_ST)
+  rt.advance(0)
+  hrs_must(link.rest.length() == 0 && link.hole_probes.length() == 0 && !link.rest_owed, "drained")
+  hrs_must(core.history_asked_log().length() == 0, "no from=0&to=0")
+  core.stop()
+}

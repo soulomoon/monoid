@@ -35,7 +35,7 @@ import { log } from "../ops/log.ts";
 import { PREVIOUS_LIMIT_MS } from "../ops/previous.ts";
 import { knownOf } from "../connects/remote.ts";
 import type { Described, Known } from "../connects/remote.ts";
-import { CHAT_TABLES, BY_N, MARKS, SHOWN_MARKS, USAGE_TABLES, type ChatTable, type Counts, type HandedUsage, type ImportCtx, afterOf, handedStations, handedWithUsage, hasUsage, importHandedUsage, newCtx, threadOfRef, threadRefs, type ThreadRef } from "../store/handover.ts";
+import { CHAT_TABLES, BY_N, LET_BE, MARKS, SHOWN_MARKS, USAGE_TABLES, type ChatTable, type Counts, type HandedUsage, type ImportCtx, afterOf, handedStations, handedWithUsage, hasUsage, importHandedUsage, newCtx, threadOfRef, threadRefs, type ThreadRef } from "../store/handover.ts";
 import { usageNow } from "../read/usage.ts";
 import type { Store } from "../store/store.ts";
 import type { SessionRow } from "../store/rows.ts";
@@ -57,7 +57,7 @@ import { code, type NoticeArg, type NoticeCode } from "../ops/notice-code.ts";
 
 type Json = any;
 
-/// How long a hand-over waits for a busy chat's turn to end, where it was asked to wait.
+/// After the first copy, admitted writes and all the chat's current turns share this much time.
 export const TURN_WAIT_MS = 10 * 60_000;
 
 /// What `handover.begin` answers where several tables' pages go in one `handover.rows` (`tables`), and the most rows
@@ -109,6 +109,11 @@ export type AccountOf = { share?: string; key?: string; own?: string; name: stri
 export type OutStep = "held" | "files" | "rows" | "gone" | "failed" | "done";
 /// The fine-grained stage of a hand-over on the station it leaves (shown on failure so people know where it stopped).
 export type HandoverStage = "begin" | "gather" | "lacking" | "put" | "place" | "turn" | "rows" | "prune" | "counts" | "show";
+/// A chat handing over from here now, as the overview's `move.chats` says it (`moving`).
+export type MovingChat = {
+  sessions: string[]; ws: string; to: string; toName: string; held: boolean;
+  stage?: HandoverStage; progress?: { done: number; total: number; unit: "bytes" | "files" }; stopping?: true;
+};
 export type Out = {
   id: string; keys: string[]; to: string; toName: string; ws: string; at: number; step: OutStep; stage?: HandoverStage; error: string | null;
   jobs: CarriedJob[]; dropOwed: boolean;
@@ -158,6 +163,8 @@ export type Out = {
   deferredFiles?: boolean;
   /// The station it goes to keeps a viewer's showing of a chat its connect hid (`handover.begin`'s `shownChats`).
   shownChats?: boolean;
+  /// The station it goes to keeps a person's letting be of a chat a restart cut off (`handover.begin`'s `cutOffLetBe`).
+  cutOffLetBe?: boolean;
   /// Other names of this station's data directory its sessions' rooms go by (`linkedRooms`: the data directory reached
   /// through a link, /home/yf → /home/YF): paths under one go said under the data directory as this station names it.
   aliases?: string[];
@@ -211,8 +218,8 @@ export type HandoverDeps = {
     /// The system cards its parts hold requests for (sessions/system-cards.ts): a chat handed here has those it holds none of closed.
     systemCards?: { settle(kinds?: readonly SystemCardKind[], thread?: number | null): number };
     busy(key: string): boolean;
-    /// Once its turn ended (at once where none runs).
-    turnEnded(key: string): Promise<void>;
+    /// Until its turn ends or this hand-over stops waiting.
+    turnEnded(key: string, signal?: AbortSignal): Promise<void>;
     drained(connect: string, channel: string, threadTs: string): Promise<void>;
     wsOf(key: string | SessionRow): string | null;
     /// What its cloud archive holds brought back first (sessions/hub.ts `cloudHere`): the other station has neither
@@ -262,6 +269,11 @@ export type HandoverDeps = {
   told: Told;
   /// Told as a hand-over's state changes (the scheduler, move/).
   changed?: (id: string) => void;
+  /// What the overview's `move.chats` says changed (a hand-over begun, its stage, held, ended): told at once, not
+  /// behind `changed`'s debounce of a burst.
+  overviewChanged?: () => void;
+  /// A hand-over of `keys` of `ws` begun (`#active`): what was said moving of them before stands for it no more.
+  begun?: (ws: string, to: string, keys: string[]) => void;
   /// A chat that arrived here stopped, waiting for `need` (move/scheduler.ts `noteStopped`), held before it is shown.
   arrivedStopped?: (keys: string[], need: Need & { label?: string; at?: string }, ws: string) => Promise<void>;
   /// The messages written under a client's key to these threads here, each to its thread there (api/admin.ts
@@ -500,6 +512,7 @@ export class Handover {
   /// for a record it ended meanwhile let go.
   #reload(): void {
     const before = this.#heldAtLoad;
+    const hadOwed = this.#owedOuts.size > 0;
     for (const letGo of this.#inHeld.values()) letGo();
     this.#inHeld.clear();
     this.#outs.clear();
@@ -513,6 +526,7 @@ export class Handover {
     this.#rebooted.clear();
     this.#load();
     for (const key of before) if (!this.#heldAtLoad.has(key)) this.#d.hub.releaseChat(key);
+    if (hadOwed || this.#owedOuts.size > 0) this.#d.overviewChanged?.();
   }
 
   /// Begun (the mesh attached): each hand-over goes on where it stood. One cut before it went did not go: undone.
@@ -671,6 +685,8 @@ export class Handover {
           log.warn("handover", "a chat said gone whose hand-over failed is not there: in sight here again", { id: o.id, to: o.to, keys: back.length });
         }
         this.#unmended.delete(o);
+        // The peer settled a lost show or a drop. No active hand-over remains to tell its end.
+        this.#d.overviewChanged?.();
       } catch (e) {
         log.info("handover", "a chat said gone whose hand-over failed: its station not asked yet", { id: o.id, to: o.to, error: (e as Error).message });
       } finally {
@@ -684,6 +700,7 @@ export class Handover {
 
   async close(): Promise<void> {
     this.#closed = true;
+    for (const stop of this.#draining.values()) stop();
     for (const letGo of this.#inHeld.values()) letGo();
     this.#inHeld.clear();
     for (const done of [...this.#settledIn.values()].flat()) done();
@@ -796,8 +813,41 @@ export class Handover {
   /// The chats going from here now (`handOver` under way, its first pass with the chat working or held), each with
   /// its sessions, where it goes and whether it is held yet: the overview's `move.chats`, which a device's chat page
   /// shows over a composer shut till it ends. One at a time as a turn moves them; a handful at most.
-  moving(): { sessions: string[]; ws: string; to: string; toName: string; held: boolean }[] {
-    return [...this.#active.values()].map((o) => ({ sessions: [...o.keys], ws: o.ws, to: o.to, toName: o.toName, held: o.held === true }));
+  /// Each says the stage it is at (`turn` only while it waits for its chat's turn to end), what that stage measured
+  /// (the first pass's bytes as they go, the files placed there as that station tells), and whether its turn was asked
+  /// to stop; one that went and is not shown there yet (`#owedOuts`, told again till it is) says `show`, so a device
+  /// keeps its composer shut till the chat is there.
+  moving(): MovingChat[] {
+    const out: MovingChat[] = [];
+    const said = new Set<string>();
+    for (const o of this.#active.values()) {
+      said.add(o.id);
+      const progress = o.stage === "place" && o.placing !== undefined && o.placing.total > 0
+        ? { done: o.placing.done, total: o.placing.total, unit: "files" as const }
+        : (o.stage === "lacking" || o.stage === "put") && o.held !== true && o.total > 0
+          ? { done: Math.min(o.done, o.total), total: o.total, unit: "bytes" as const }
+          : undefined;
+      out.push({
+        sessions: [...o.keys], ws: o.ws, to: o.to, toName: o.toName, held: o.held === true,
+        ...(o.stage !== undefined ? { stage: o.stage } : {}), ...(progress !== undefined ? { progress } : {}), ...(o.abandoned === true ? { stopping: true as const } : {}),
+      });
+    }
+    for (const o of this.#owedOuts) {
+      if (said.has(o.id) || o.step !== "gone" || o.shown || o.ended === true) continue;
+      out.push({ sessions: [...o.keys], ws: o.ws, to: o.to, toName: o.toName, held: true, stage: "show" });
+    }
+    return out;
+  }
+
+  /// Hand-over `o` is at `stage` now: said at once as it moves on; asking what is lacking there and sending it go in
+  /// turns, a batch each, said as one stage behind `changed`'s debounce as its bytes are.
+  #at(o: Out, stage: HandoverStage): void {
+    if (o.stage === stage) return;
+    const sending = (x: HandoverStage | undefined) => x === "lacking" || x === "put";
+    const along = sending(o.stage) && sending(stage);
+    o.stage = stage;
+    this.#d.changed?.(o.id);
+    if (!along) this.#d.overviewChanged?.();
   }
 
   /// The latest hand-over of session `key` from here (none: never).
@@ -820,6 +870,7 @@ export class Handover {
     for (const o of this.#everyOut("abandon")) {
       if (o.step !== "files" && o.step !== "held" && o.step !== "rows") continue;
       o.abandoned = true;
+      this.#draining.get(o.id)?.();
       if (by !== undefined && (o.abandonedBy === undefined || o.abandonedBy === null)) o.abandonedBy = by;
       // (a step there waited on, its placing or its pruning, is let go now: a stop never waits for work that grows with
       // the chat; that station takes out what it put as its drop comes, after the step ends there)
@@ -854,9 +905,43 @@ export class Handover {
     }
   }
 
+  // A cancelled move stops waiting, never the writes it already accepted.
+  readonly #draining = new Map<string, () => void>();
+
+  async #drain(o: Out, until: number, pending: Promise<void> | string): Promise<void> {
+    this.#given(o);
+    const turn = typeof pending === "string";
+    const stop = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    this.#draining.set(o.id, stop.resolve);
+    if (turn) this.#waitingTurn.add(o.id);
+    let cancel: (() => void) | undefined;
+    try {
+      this.#at(o, turn ? "turn" : "begin");
+      this.#given(o);
+      const left = until - this.#d.fibers.now();
+      if (left > 0) {
+        cancel = this.#d.fibers.after(left, stop.resolve); // timer: only the time left after earlier writes and turns
+        const done = turn ? this.#d.hub.turnEnded(pending, controller.signal) : pending;
+        const ended = await Promise.race([done.then(() => true), stop.promise.then(() => false)]);
+        this.#given(o);
+        if (ended && this.#d.fibers.now() < until) return;
+      }
+      if (turn) throw new Said(whyCode("turnLate", { chat: this.#chatName(pending), minutes: TURN_WAIT_MS / 60_000 }));
+      log.warn("handover", "a chat still had device writes outstanding", { id: o.id });
+      throw new Said(whyCode("failedHere"));
+    } finally {
+      cancel?.();
+      controller.abort();
+      this.#waitingTurn.delete(o.id);
+      this.#draining.delete(o.id);
+    }
+  }
+
   /// Thrown where hand-over `o` was asked to stop.
   #given(o: Out): void {
     if (o.abandoned === true) throw new Said(this.#abandonedWords(o));
+    if (this.#closed) throw new Said(whyCode("stopping"));
   }
 
   /// The sessions handed over with `key`: those that share its still.fail home chat (threads.home) and its conversation.
@@ -979,22 +1064,26 @@ export class Handover {
     if (opts.wait !== true) for (const k of keys) if (this.#d.hub.busy(k)) throw new Refused(why("inTurn", { chat: this.#chatName(k) }));
     const name = this.#d.roster(ws)?.find((s) => s.id === to)?.name ?? "";
     const o: Out = {
-      id: handoverId(keys, to, this.#d.fibers.now()), keys, to, toName: name, ws, at: this.#d.fibers.now(), step: "files", error: null, jobs: [], dropOwed: false,
+      id: handoverId(keys, to, this.#d.fibers.now()), keys, to, toName: name, ws, at: this.#d.fibers.now(), step: "files", stage: "begin", error: null, jobs: [], dropOwed: false,
       sent: {}, counts: null, there: {}, routes: [], routed: 0, shown: false, done: 0, total: 0, held: false, v: 2,
       ...(linked.size > 0 ? { aliases: [...new Set(linked.values())] } : {}),
       ...(opts.noHistory === true ? { noHistory: true } : {}),
     };
     this.#keepOut(o);
     // (said as moving from here on, its page's composer shut, till it went or stayed: `moving`)
+    const release = this.#d.store.chatWrites.movingOut(keys, (k) => {
+      if (!this.#d.store.handedTo(k) && !this.#d.hub.busy(k)) this.#d.hub.wakeChat(k);
+    });
     this.#active.set(o.id, o);
-    await this.#save(o);
+    this.#d.begun?.(ws, to, keys);
+    this.#d.overviewChanged?.();
     try {
+      await this.#save(o);
       let begun: Json;
       try {
         // A first pass, the chat working all along: begun there, its files sent and placed, so that the second, held,
         // sends only what changed since (its pause does not grow with its room).
         this.#given(o);
-        o.stage = "begin";
         this.#mark(o, "begin");
         begun = await this.#beginThere(o, opts.stoppedFor ?? null);
         // (one from before calls went with a chat takes none: they stay here, and go as it is heard from once it does,
@@ -1004,6 +1093,7 @@ export class Handover {
         o.projects = begun?.projects === true;
         o.deferredFiles = begun?.deferredFiles === true;
         o.shownChats = begun?.shownChats === true;
+        o.cutOffLetBe = begun?.cutOffLetBe === true;
         if (!o.projects) {
           let hasClassificationOrProposal = false;
           let scanAfter = 0;
@@ -1034,34 +1124,32 @@ export class Handover {
         }
         this.#mark(o, "first");
         await this.#files(o, begun, opts.progress, false);
-        o.stage = "turn";
+        // Already admitted messages (including files and the reader's own writes) must have
+        // reached the store before checking for a turn and taking the final, held copy.
+        const writes = this.#d.store.chatWrites.drained(keys);
+        let until: number | undefined;
+        const deadline = () => until ??= this.#d.fibers.now() + TURN_WAIT_MS;
+        if (writes) await this.#drain(o, deadline(), writes);
+        this.#given(o);
         this.#mark(o, "turn");
         for (const k of keys) {
           if (!this.#d.hub.busy(k)) continue;
           if (opts.wait !== true) throw new Said(whyCode("inTurn", { chat: this.#chatName(k) }));
-          let late: () => void = () => {};
-          const deadline = new Promise<"late">((resolve) => (late = this.#d.fibers.after(TURN_WAIT_MS, () => resolve("late")))); // timer: a deadline for the turn's end
-          this.#waitingTurn.add(o.id);
-          const ended = await Promise.race([this.#d.hub.turnEnded(k).then(() => "ended" as const), deadline]).finally(() => this.#waitingTurn.delete(o.id));
-          late();
-          if (ended === "late") throw new Said(whyCode("turnLate", { chat: this.#chatName(k), minutes: TURN_WAIT_MS / 60_000 }));
+          await this.#drain(o, deadline(), k);
         }
+        this.#given(o);
       } catch (e) {
         const error = this.#stageError(o, e);
         if (this.#closed) throw new Refused(tr(stationLang(), "station.move.stoppedMidway", { station: name || to.slice(0, 12) }));
         await this.#fail(o, error);
         throw new Refused(tr(stationLang(), "station.move.chatStayed", { station: name || to.slice(0, 12), why: error }));
       }
-      try {
-        this.#given(o);
-      } catch (e) {
-        const error = this.#stageError(o, e);
-        await this.#fail(o, error);
-        throw new Refused(tr(stationLang(), "station.move.chatStayed", { station: name || to.slice(0, 12), why: error }));
-      }
       this.#mark(o, "hold");
       for (const k of keys) await this.#d.hub.holdChat(k, `moving to ${name || to.slice(0, 8)}`);
       o.held = true;
+      // (held is past its turn: never said paused and waiting for the turn at once)
+      if (o.stage === "turn") delete o.stage;
+      this.#d.overviewChanged?.();
       o.step = "held";
       o.jobs = this.#d.jobs.of(keys);
       await this.#save(o);
@@ -1084,7 +1172,9 @@ export class Handover {
       return o;
     } finally {
       this.#active.delete(o.id);
+      release();
       this.#d.changed?.(o.id);
+      this.#d.overviewChanged?.();
     }
   }
 
@@ -1131,7 +1221,7 @@ export class Handover {
     const d = this.#d;
     const ask = (request: Json) => d.ask(o.to, { ...request, workspace: o.ws, origin: here, id: o.id });
     o.step = "files";
-    o.stage = "gather";
+    this.#at(o, "gather");
     await this.#save(o);
     const db = join(d.data, "stillfail.db");
     const g: Gathered = await this.#work.gather(d.data, db, o.ws, false, scratch(d.data, o.id), undefined, null, o.keys, o.noHistory === true).catch((e) => Promise.reject(carryWords(e)));
@@ -1152,7 +1242,7 @@ export class Handover {
     const carry = await sendGathered(g, {
       // (where each goes and how big, so that what is in place there already is not sent again)
       lacking: async (hashes, files) => {
-        o.stage = "lacking";
+        this.#at(o, "lacking");
         const asked = files.map((f) => ({ hash: f.hash, path: f.path, size: f.size, mtimeMs: f.mtimeMs ?? null, ...(f.room !== undefined ? { room: f.room } : {}) }));
         const answer = await ask({ method: "handover.lacking", hashes, files: asked });
         const lacking = new Set<string>(Array.isArray(answer?.lacking) ? answer.lacking : hashes);
@@ -1170,14 +1260,14 @@ export class Handover {
         return { lacking: [...lacking], ...(answer?.pack === PACK_ENCODING ? { pack: PACK_ENCODING } : {}) };
       },
       put: async (hash, bytes, path, size) => {
-        o.stage = "put";
+        this.#at(o, "put");
         const answer = await d.ask(o.to, withBytes({ method: "handover.put", workspace: o.ws, origin: here, id: o.id, name: hash }, bytes));
         if (carriedPlace(d.data, path)) o.sentBytes = (o.sentBytes ?? 0) + size;
         return answer;
       },
       // (a pack of one names its file, as a file's request does)
       putPack: (entries, bytes, strict) => {
-        o.stage = "put";
+        this.#at(o, "put");
         return d.ask(o.to, withBytes({
           method: "handover.put", workspace: o.ws, origin: here, id: o.id, pack: PACK_ENCODING, strict, count: entries.length,
           ...(entries.length === 1 ? { name: entries[0]!.hash } : {}),
@@ -1189,16 +1279,16 @@ export class Handover {
       // (what it lacks there asked first only where all of it might not fit: else no more is asked than it sends)
       ...(held || typeof begun?.free !== "number" || begun.free - whole >= HEADROOM ? {} : { adds: fits }),
       stopping: () => this.#closed || o.abandoned === true,
-      total: (bytes) => void (held || (o.total = bytes, o.done = 0, progress?.({ done: 0, total: bytes, unit: "bytes" }))),
-      done: (bytes) => void (held || (o.done += bytes, progress?.({ done: o.done, total: o.total, unit: "bytes" }))),
+      total: (bytes) => void (held || (o.total = bytes, o.done = 0, progress?.({ done: 0, total: bytes, unit: "bytes" }), d.changed?.(o.id))),
+      done: (bytes) => void (held || (o.done += bytes, progress?.({ done: o.done, total: o.total, unit: "bytes" }), d.changed?.(o.id))),
     }, held, [], true).catch((e) => Promise.reject(carryWords(e)));
     this.#given(o);
     if (carry === null) throw new Said(whyCode("stopping"));
     // (placed there by itself, told back as it goes and as it ends: a placing of minutes waits on no request's answer)
-    o.stage = "place";
+    this.#at(o, "place");
     const key = `place:${o.id}:${held ? "held" : "first"}:${carry}`;
     const placed = await this.#waitStep(o, key, () => ({ method: "handover.place", workspace: o.ws, origin: here, id: o.id, carry, held, told: key }), (p) => {
-      if (typeof p?.done !== "number" || typeof p?.total !== "number") return;
+      if (!Number.isSafeInteger(p?.done) || !Number.isSafeInteger(p?.total) || p.done < 0 || p.done > p.total) return;
       o.placing = { done: p.done, total: p.total };
       d.changed?.(o.id);
     }).finally(() => void delete o.placing);
@@ -1214,17 +1304,17 @@ export class Handover {
     await this.#files(o, begun, progress, true);
     // Its rows, a page at a time, then what B has compared with what was sent.
     this.#given(o);
-    o.stage = "rows";
+    this.#at(o, "rows");
     this.#mark(o, "rows");
     o.step = "rows";
     await this.#save(o);
     d.fail?.("rows");
     const sent = await this.#sendRows(o, ask, null);
     // (what the room there has that this one's lists no longer name goes there: a mirror of it)
-    o.stage = "prune";
+    this.#at(o, "prune");
     const pruning = `prune:${o.id}`;
     await this.#waitStep(o, pruning, () => ({ method: "handover.prune", workspace: o.ws, origin: here, id: o.id, told: pruning }));
-    o.stage = "counts";
+    this.#at(o, "counts");
     this.#mark(o, "counts");
     const counts = (await ask({ method: "handover.counts" }))?.counts as Counts | undefined;
     d.fail?.("counts");
@@ -1252,6 +1342,7 @@ export class Handover {
     if ((await decided(d.data, o.id, "gone")) !== "gone") throw new Said(code("station.move.restartedMidway", { station: o.toName || o.to.slice(0, 12) }));
     this.#mark(o, "gone");
     o.step = "gone";
+    this.#at(o, "show");
     await this.#save(o);
     d.fail?.("gone");
     // (where it went, for what its platforms say; still in sight here, held, until it is shown there: a device is
@@ -1337,7 +1428,7 @@ export class Handover {
         const rows = store.chatPage(table, of, after, 500, o.keys);
         await page(table, rows);
         last = rows.at(-1) ?? last;
-        if (rows.length < 500 || table === "threads" || table === "sessions" || table === "thread_sessions" || table === "session_usage") return last;
+        if (rows.length < 500 || table === "threads" || table === "sessions" || table === "thread_sessions" || table === "session_usage" || table === "cut_off_let_be") return last;
         after = afterOf(table, rows.at(-1)!);
       }
     };
@@ -1361,7 +1452,7 @@ export class Handover {
       after = threads.at(-1)!;
     }
     for (const k of o.keys) {
-      for (const table of (from === null ? ["turns", "runtime_sessions", "pins", "opened_chats", "deliveries"] : ["deliveries"]) as ChatTable[]) await pages(table, k);
+      for (const table of (from === null ? ["turns", ...(o.cutOffLetBe === true ? LET_BE : []), "runtime_sessions", "pins", "opened_chats", "deliveries"] : ["deliveries"]) as ChatTable[]) await pages(table, k);
     }
     // (its calls, after its threads: those they name are known there by then. After it went, those counted since)
     if (o.usage === true) {
@@ -1390,7 +1481,7 @@ export class Handover {
     const here = d.here()!;
     const ask = (request: Json) => d.ask(o.to, { ...request, workspace: o.ws, origin: here, id: o.id });
     if (!o.shown) {
-      o.stage = "show";
+      this.#at(o, "show");
       this.#mark(o, "show");
       // (its threads of this station's own connects point there at once: what comes from now on goes there; what came
       // before is waited for, and goes with the rest of its logs)
@@ -1406,6 +1497,7 @@ export class Handover {
       await ask({ method: "handover.show", sends: d.keptSends?.(threads) ?? [] });
       o.shown = true;
       await this.#save(o);
+      if (!this.#active.has(o.id)) d.overviewChanged?.();
     }
     // Shown there: out of sight here and devices told where, in one step; then what was taken here since its rows
     // were last sent goes after it (a message sent here meanwhile), and it is shown again there, to take that up.
@@ -1855,7 +1947,7 @@ export class Handover {
     await this.#saveIn(i);
     const [room, git] = await Promise.all([(this.#d.room ?? roomHere(this.#d.data))().catch(() => ({ free: null, total: null })), (this.#d.hasGit ?? (async () => true))().catch(() => false)]);
     // (`usage`: its calls are taken with its rows, and a chat's handed before as `handover.usage` brings them)
-    return { ok: true, free: room.free, total: room.total ?? null, git, usage: true, rows: ROWS_BATCHED, projects: true, deferredFiles: true, shownChats: true, ...(hubConnectors ? { hubConnectors } : {}) };
+    return { ok: true, free: room.free, total: room.total ?? null, git, usage: true, rows: ROWS_BATCHED, projects: true, deferredFiles: true, shownChats: true, cutOffLetBe: true, ...(hubConnectors ? { hubConnectors } : {}) };
   }
 
   #storeRuntimeSessions(keys: readonly string[]): { key: string; runtime: string; id: string; profile: string | null }[] {

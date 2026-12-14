@@ -1,0 +1,108 @@
+import "host_http"
+import "host_upkeep"
+
+fn rig_job_ask(st : DsStation) -> Channel[host_http::Reply] {
+  let ch : Channel[host_http::Reply] = Channel::new(1)
+  ds_must(st.requests.try_send(Request::Http(Command::JobUpkeep, host_http::Pending::waiting(ch))), "rig accepted JobUpkeep")
+  ch
+}
+
+fn rig_job_status(ch : Channel[host_http::Reply]) -> Int {
+  match ch.try_recv() { Ok(Some(r)) => r.status; _ => panic("missing rig job upkeep reply") }
+}
+
+fn rig_pressure(done : host_upkeep::ReliefDone) -> host_upkeep::RemoteMaintenance {
+  host_upkeep::RemoteMaintenance::Relieve(1700000000000L, 500L * 1073741824L, true, done)
+}
+
+test "rig upkeep: dispatch job notices off actor, wake the next waiter and answer all pending asks on stop" {
+  let root = ds_tmp("rig-upkeep")
+  let st = ds_open_station("rig", root + "/data", [1700000000000L], 0L, 1L)
+  let gate = JobUpkeepGate::new()
+  let waits = WaitPool::new(1, 4)
+  let drain = fn() -> Unit { drain_rig_notices(st.remoting, st.requests, gate, waits, fn() -> Unit {}) }
+  let one = rig_job_ask(st)
+  let two = rig_job_ask(st)
+  drain()
+  ds_must(gate.in_flight && gate.pending.length() == 1, "second request coalesced")
+  let take = fn() -> JobUpkeepJob {
+    match waits.queue.try_recv() {
+      Ok(Some(Job::JobUpkeepAsked(job))) => { let _ = waits.held.fetch_add(-1); job }
+      _ => panic("missing job upkeep worker")
+    }
+  }
+  let job = take()
+  job.run()
+  ds_must(rig_job_status(one) == 200 && gate.pending.length() == 1, "worker answered first request")
+  drain()
+  ds_must(gate.pending.length() == 0 && gate.in_flight, "JobUpkeepDone launched second pass")
+  let second = take()
+  let pending = rig_job_ask(st)
+  let active = host_upkeep::ReliefDone::new()
+  ask_remote_upkeep(st.requests, rig_pressure(active))
+  drain()
+  ds_must(st.remoting.upkeep_active is Some(Relieve(_, _, _, _)) && active.result().is_none(), "rig dispatched remote relief")
+  let queued = rig_job_ask(st)
+  let delayed = host_upkeep::ReliefDone::new()
+  ask_remote_upkeep(st.requests, rig_pressure(delayed))
+  waits.stop()
+  second.refuse()
+  drain_rig_stopping(st.remoting, st.requests, gate)
+  ds_must(rig_job_status(two) == 503 && rig_job_status(pending) == 503 && rig_job_status(queued) == 503, "worker, gate and mailbox replied on stop")
+  ds_must(delayed.result() == Some(false), "queued relief refused on stop")
+  let rejected = host_upkeep::ReliefDone::new()
+  ask_remote_upkeep(st.requests, rig_pressure(rejected))
+  ds_must(rejected.result() == Some(false), "try_send refusal releases waiter immediately")
+  st.close()
+  ds_must(active.result() == Some(false), "close releases active relief")
+  ds_rm_rf(root)
+}
+
+test "rig upkeep: actor shutdown, superseded and pending requests all refuse relief" {
+  let root = ds_tmp("rig-pending")
+  let st = ds_open_station("rig", root + "/data", [1700000000000L], 0L, 1L)
+  let stopping = host_upkeep::ReliefDone::new()
+  refuse_stopping(Request::RemoteUpkeep(rig_pressure(stopping)))
+  ds_must(stopping.result() == Some(false), "station shutdown replies")
+  st.remoting.upkeep_active_since = clock_monotonic_us() / 1000L
+  st.remoting.upkeep_active = Some(host_upkeep::RemoteMaintenance::Round(1700000000000L, None))
+  let first = host_upkeep::ReliefDone::new()
+  let last = host_upkeep::ReliefDone::new()
+  st.remoting.remote_upkeep(rig_pressure(first))
+  st.remoting.remote_upkeep(rig_pressure(last))
+  ds_must(first.result() == Some(false) && last.result().is_none(), "only the newest relief waits")
+  st.close()
+  ds_must(last.result() == Some(false), "pending relief refused on close")
+  let late = host_upkeep::ReliefDone::new()
+  st.remoting.remote_upkeep(rig_pressure(late))
+  ds_must(late.result() == Some(false), "no request accepted after close")
+  ds_rm_rf(root)
+}
+
+test "rig upkeep: the watchdog retires stuck relief and a late disk reply cannot touch its successor" {
+  let root = ds_tmp("rig-watchdog")
+  let st = ds_open_station("rig", root + "/data", [1700000000000L], 0L, 1L)
+  let remote = st.remoting
+  let waits = match remote.place_waits { Some(pool) => pool; None => panic("missing disk workers") }
+  let old = host_upkeep::ReliefDone::new()
+  remote.remote_upkeep(rig_pressure(old))
+  let held = match waits.queue.try_recv() {
+    Ok(Some(Job::DiskLow(job))) => { let _ = waits.held.fetch_add(-1); job }
+    _ => panic("missing first disk check")
+  }
+  let gen = remote.upkeep_gen
+  let fresh = host_upkeep::ReliefDone::new()
+  remote.upkeep_active_since -= REMOTE_UPKEEP_TIMEOUT_MS
+  remote.remote_upkeep(host_upkeep::RemoteMaintenance::Relieve(1700000180000L, 500L * 1073741824L, false, fresh))
+  ds_must(remote.upkeep_gen != gen && old.result() == Some(false), "old waiter released when a new request takes over")
+  let threshold = remote.relieve_below
+  ds_must(threshold == Some(50L * 1073741824L) && fresh.result().is_none(), "new soft pass is active")
+  held.deliver(Ok(false))
+  remote.drain_place_checks()
+  ds_must(remote.relieve_below == threshold && remote.upkeep_active is Some(Relieve(_, _, false, _)), "late critical reply cannot clear or advance the new pass")
+  ds_must(waits.held.load() == 1 && fresh.result().is_none(), "no second phase from the old generation")
+  ds_must(DsHarness::pump_waits(st), "new disk check answered")
+  ds_must(fresh.result() == Some(true) && remote.upkeep_active.is_none() && remote.relieve_below.is_none(), "new pass finishes normally")
+  st.close()
+  ds_rm_rf(root)
+}

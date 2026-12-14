@@ -1,0 +1,329 @@
+// The Monoid Hub of the full-stack test: it speaks the Hub's wire (the challenge, `hello`, the roster, pings, and
+// streams-v1 frames through `sync`'s own codec) to the core's real `HubClientPool` over the shell's `ws.*` calls, and
+// carries each stream it is OPENed for to the station (`FsStation::answer`, `FsStation::listen`), as the Hub relays a
+// station's member door. What it does wrong is said by its knobs, each a choice of the test's (never drawn):
+//
+// - `up_dead`: the device's writes to it are taken by the socket (each `ws.send` answered) and never reach it: an
+//   upstream half-dead socket, the downstream still open, nothing OPENed is answered and no `ping` is ponged.
+// - `slow_ms`: what it answers comes that much later, and each frame as much later again as the run's seed says
+//   (`FsJitter`), its socket's order kept.
+// - `refuse_dials`: a socket asked of it is refused as it dials.
+//
+// The P2P link beside it (`fs_p2p`, `fs_p2p_events`) carries the same station directly, `p2p_ms` late.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sync"
+
+struct HubSock {
+  handle : Int64
+  // (the shell's `ws.next` call waiting for the next message, 0 none)
+  mut reader : Int64
+  queue : Array[(base_codec::Json, Option[Bytes])]
+  mut closed : Bool
+  // (what the Hub has said and is still on its way, in order: when it arrives, and what)
+  later : Array[(Int64, base_codec::Json, Option[Bytes])]
+  // (each stream the Hub carries an `/events` read on, by its id)
+  streams : Map[Int64, FsListener]
+}
+
+struct DstHub {
+  rt : effect::Runtime
+  jit : FsJitter
+  st : FsStation
+  socks : Map[Int64, HubSock]
+  mut sh : Option[shell::Shell]
+  mut next_handle : Int64
+  mut up_dead : Bool
+  mut slow_ms : Int
+  mut refuse_dials : Bool
+  /// What it did, in order (`open`, `OPEN <path>`, `RES <status>`, `dropped`, `close`).
+  log : Array[String]
+}
+
+fn DstHub::new(rt : effect::Runtime, st : FsStation, jit : FsJitter) -> DstHub {
+  DstHub::{ rt, jit, st, socks: Map::new(), sh: None, next_handle: 100L, up_dead: false, slow_ms: 0, refuse_dials: false, log: [] }
+}
+
+fn DstHub::shell(self : DstHub) -> shell::Shell {
+  match self.sh {
+    Some(s) => s
+    None => panic("hub: no shell")
+  }
+}
+
+fn hub_text(text : String) -> base_codec::Json {
+  base_codec::json_obj([("text", base_codec::json_str(text))])
+}
+
+fn hub_binary() -> base_codec::Json {
+  base_codec::json_obj([("binary", base_codec::json_bool(true))])
+}
+
+fn hub_get(j : base_codec::Json, k : String) -> String {
+  match base_codec::json_get(j, k) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+fn hub_handle(j : base_codec::Json) -> Int64 {
+  match base_codec::json_get(j, "id") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => 0L
+  }
+}
+
+/// A shell call of the core's (`calls` of its shell), taken on the runtime as the shell answers on its own thread.
+fn DstHub::call(self : DstHub, id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+  fs_in_task(self.rt, 0, fn() -> Unit { self.take(id, op, args, bytes) })
+}
+
+fn DstHub::take(self : DstHub, id : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+  let sh = self.shell()
+  match op {
+    "ws.open" => {
+      if self.refuse_dials {
+        self.log.push("refused dial")
+        sh.refuse(id, "dial failed")
+        return
+      }
+      self.next_handle += 1L
+      let s = HubSock::{ handle: self.next_handle, reader: 0L, queue: [], closed: false, later: [], streams: Map::new() }
+      s.queue.push((hub_text("{\"type\":\"challenge\",\"nonce\":\"n" + s.handle.to_string() + "\"}"), None))
+      self.socks.set(s.handle, s)
+      self.log.push(self.rt.now().to_string() + " open " + s.handle.to_string())
+      sh.answer(id, base_codec::json_obj([("id", base_codec::json_int64(s.handle))]))
+    }
+    "ws.next" =>
+    match self.socks.get(hub_handle(args)) {
+      Some(s) => {
+        if s.closed {
+          sh.answer(id, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+        } else {
+          s.reader = id
+          self.flush(s)
+        }
+      }
+      None => sh.refuse(id, "no such socket")
+    }
+    "ws.send" =>
+    match self.socks.get(hub_handle(args)) {
+      Some(s) if !s.closed => {
+        // (taken by the device's socket whatever comes of it: a half-dead one too)
+        sh.answer(id, base_codec::json_obj([]))
+        if self.up_dead {
+          self.log.push(self.rt.now().to_string() + " dropped " + (match bytes { Some(b) => match sync::hub_decode(b) { Some(f) => "frame " + f.kind.to_string() + (match sync::hub_open_payload(f.payload) { Some(o) if f.kind == sync::HUB_OPEN => " " + o.meta.text; _ => "" }); None => "?" }; None => hub_get(args, "text") }))
+          return
+        }
+        match bytes {
+          Some(b) => self.on_frame(s, b)
+          None => self.on_text(s, hub_get(args, "text"))
+        }
+      }
+      _ => sh.refuse(id, "closed")
+    }
+    "ws.close" =>
+    match self.socks.get(hub_handle(args)) {
+      Some(s) => {
+        self.log.push(self.rt.now().to_string() + " close " + s.handle.to_string())
+        self.end(s)
+      }
+      None => ()
+    }
+    _ => sh.refuse(id, "no operation " + op)
+  }
+}
+
+/// Socket `s` ended: its reader told, its streams let go of.
+fn DstHub::end(self : DstHub, s : HubSock) -> Unit {
+  s.closed = true
+  for sid in s.streams.keys() {
+    match s.streams.get(sid) {
+      Some(l) => l.live = false
+      None => ()
+    }
+  }
+  if s.reader != 0L {
+    let r = s.reader
+    s.reader = 0L
+    self.shell().answer(r, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+  }
+}
+
+/// The socket's next message handed to its waiting reader, if both are there.
+fn DstHub::flush(self : DstHub, s : HubSock) -> Unit {
+  if s.reader == 0L || s.queue.length() == 0 || s.closed {
+    return
+  }
+  let (j, b) = s.queue[0]
+  let rest : Array[(base_codec::Json, Option[Bytes])] = []
+  for i in 1..<s.queue.length() { rest.push(s.queue[i]) }
+  s.queue.clear()
+  for x in rest { s.queue.push(x) }
+  let r = s.reader
+  s.reader = 0L
+  self.shell().answer(r, j, bytes=b)
+}
+
+/// Message `j` (with bytes `b`) on its way to the device on socket `s`, arriving `slow_ms` late and as late again as the
+/// seed says, after everything said before it (a socket keeps its order whatever the runtime runs first).
+fn DstHub::say(self : DstHub, s : HubSock, j : base_codec::Json, b : Option[Bytes]) -> Unit {
+  let now = self.rt.now()
+  let due0 = now + (self.slow_ms + self.jit.late()).to_int64()
+  let last = if s.later.length() > 0 { s.later[s.later.length() - 1].0 } else { 0L }
+  let due = if due0 > last { due0 } else { last }
+  s.later.push((due, j, b))
+  fs_in_task(self.rt, (due - now).to_int(), fn() -> Unit { self.arrive(s) })
+}
+
+/// What of socket `s`'s messages on their way has arrived by now, queued to its reader in order.
+fn DstHub::arrive(self : DstHub, s : HubSock) -> Unit {
+  if s.closed { return }
+  let now = self.rt.now()
+  let mut n = 0
+  while n < s.later.length() && s.later[n].0 <= now {
+    let (_, j, b) = s.later[n]
+    s.queue.push((j, b))
+    n += 1
+  }
+  if n == 0 { return }
+  let rest : Array[(Int64, base_codec::Json, Option[Bytes])] = []
+  for i in n..<s.later.length() { rest.push(s.later[i]) }
+  s.later.clear()
+  for x in rest { s.later.push(x) }
+  self.flush(s)
+}
+
+fn DstHub::on_text(self : DstHub, s : HubSock, text : String) -> Unit {
+  let j = match base_codec::json_parse(text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => return
+  }
+  match hub_get(j, "type") {
+    "hello" => self.say(s, hub_text("{\"type\":\"welcome\",\"caps\":[\"streams-v1\"]}"), None)
+    "client.stations" => {
+      let ws = hub_get(j, "workspace")
+      self.say(s, hub_text("{\"type\":\"client.stations.ok\",\"id\":\"s:" + ws + "\",\"workspace\":\"" + ws + "\",\"stations\":[{\"station\":\"st1\",\"status\":\"online\"}]}"), None)
+    }
+    "ping" => self.say(s, hub_text("{\"type\":\"pong\",\"id\":\"" + hub_get(j, "id") + "\"}"), None)
+    _ => ()
+  }
+}
+
+fn DstHub::frame_out(self : DstHub, s : HubSock, f : sync::HubFrame) -> Unit {
+  match sync::hub_encode(f) {
+    Some(b) => self.say(s, hub_binary(), Some(b))
+    None => panic("hub: a frame of its own does not encode (kind " + f.kind.to_string() + ")")
+  }
+}
+
+/// A reply's head (`status`, `headers`) and as much of its body as goes in one frame: a RES's payload.
+fn hub_res_payload(status : Int, headers : Array[(String, String)], body : Bytes) -> Bytes {
+  let hs : Array[base_codec::Json] = []
+  for h in headers {
+    hs.push(base_codec::json_arr([base_codec::json_str(h.0), base_codec::json_str(h.1)]))
+  }
+  let meta = base_codec::json_stringify(base_codec::json_obj([("status", base_codec::json_int(status)), ("headers", base_codec::json_arr(hs))])).to_bytes()
+  let out = Bytes::new(4 + meta.length() + body.length())
+  let len = sync::hub_number(meta.length().to_int64(), 4)
+  for i in 0..<4 { out[i] = len[i] }
+  for i in 0..<meta.length() { out[4 + i] = meta[i] }
+  for i in 0..<body.length() { out[4 + meta.length() + i] = body[i] }
+  out
+}
+
+fn DstHub::on_frame(self : DstHub, s : HubSock, data : Bytes) -> Unit {
+  let f = match sync::hub_decode(data) {
+    Some(f) => f
+    None => return
+  }
+  if f.kind == sync::HUB_RST {
+    self.log.push(self.rt.now().to_string() + " RST " + f.sid.to_string())
+    match s.streams.get(f.sid) {
+      Some(l) => l.live = false
+      None => ()
+    }
+    s.streams.remove(f.sid)
+    return
+  }
+  if f.kind != sync::HUB_OPEN {
+    return
+  }
+  let open = match sync::hub_open_payload(f.payload) {
+    Some(o) => o
+    None => return
+  }
+  let meta = match base_codec::json_parse(open.meta.text) {
+    base_codec::JsonParseResult::Ok(j) => j
+    _ => return
+  }
+  let method = hub_get(meta, "method")
+  let path = hub_get(meta, "path")
+  let lane = f.flags & sync::HUB_SSE_PRIO
+  self.log.push("OPEN " + method + " " + path)
+  let sse = match base_codec::json_get(meta, "sse") { Some(base_codec::Json::Bool(b)) => b; _ => false }
+  if sse {
+    // (an `/events` read: its head now, then each piece the station tells as data, never finished by the Hub)
+    self.frame_out(s, sync::HubFrame::{ kind: sync::HUB_RES, flags: lane, sid: f.sid, payload: hub_res_payload(200, [("content-type", "text/event-stream")], Bytes::new(0)) })
+    let l = self.st.listen(path, fn(piece : Bytes) -> Unit {
+      if !s.closed {
+        self.frame_out(s, sync::HubFrame::{ kind: sync::HUB_DATA, flags: lane, sid: f.sid, payload: piece })
+      }
+    })
+    s.streams.set(f.sid, l)
+    return
+  }
+  let asked : Array[(String, String)] = []
+  match base_codec::json_get(meta, "headers") {
+    Some(base_codec::Json::Arr(hs)) => {
+      for h in hs {
+        match h {
+          base_codec::Json::Arr(kv) if kv.length() == 2 => match (kv[0], kv[1]) {
+            (base_codec::Json::Str(k), base_codec::Json::Str(v)) => asked.push((k, v))
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let (status, headers, body) = self.st.answer(method, path, open.meta.body, headers=asked)
+  self.log.push("RES " + status.to_string())
+  // (the head with as much of the body as one frame takes, the rest as data, the last finishing it)
+  let first = if body.length() > sync::HUB_CHUNK { sync::HUB_CHUNK } else { body.length() }
+  let whole = first == body.length()
+  self.frame_out(s, sync::HubFrame::{ kind: sync::HUB_RES, flags: lane | (if whole { sync::HUB_FIN } else { 0 }), sid: f.sid, payload: hub_res_payload(status, headers, body.slice(0, first)) })
+  let mut at = first
+  while at < body.length() {
+    let end = if at + sync::HUB_CHUNK < body.length() { at + sync::HUB_CHUNK } else { body.length() }
+    self.frame_out(s, sync::HubFrame::{ kind: sync::HUB_DATA, flags: lane | (if end == body.length() { sync::HUB_FIN } else { 0 }), sid: f.sid, payload: body.slice(at, end) })
+    at = end
+  }
+}
+
+/// Every socket of the Hub's cut from its side (its readers told the socket ended), as a Hub restarting does.
+fn DstHub::drop_all(self : DstHub) -> Unit {
+  for h in self.socks.keys() {
+    match self.socks.get(h) {
+      Some(s) => if !s.closed { self.end(s) }
+      None => ()
+    }
+  }
+}
+
+/// The shell's answers to the Hub's cryptography (a device key made, a challenge signed: no key is real here).
+fn hub_asks(op : String, _args : base_codec::Json) -> shell::AskResult {
+  if op == "crypto.mldsa87Keygen" {
+    return shell::AskResult::Ok(base_codec::json_obj([
+      ("seed", base_codec::json_str(base_codec::hex_encode(Bytes::new(32)))),
+      ("publicKey", base_codec::json_str(base_codec::hex_encode(Bytes::new(2592)))),
+    ]))
+  }
+  if op == "crypto.mldsa87Sign" {
+    return shell::AskResult::Ok(base_codec::json_obj([("signature", base_codec::json_str(base_codec::hex_encode(Bytes::new(4627))))]))
+  }
+  shell::AskResult::Err(shell::ShellError::{ message: "no operation " + op })
+}

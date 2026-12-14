@@ -23,7 +23,7 @@ import { account, call, subscribe } from "./helpers.ts";
 import { withoutMesh } from "./lock-rig.ts";
 import { started, stationReplies, status } from "./station-fixture.ts";
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../rules/js/rules.js";
+import * as rules from "../src/rules-frozen.js";
 
 const unhex = (h: string) => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
 const fill = (b: number, n = 32) => new Uint8Array(n).fill(b);

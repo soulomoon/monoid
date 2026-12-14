@@ -112,7 +112,7 @@ test("a certificate waits for old prepared writes, then checks the last one", as
   try {
     const stale = f.makeCert(1100, 4), newer = f.makeCert(1200, 5);
     f.vaults.putBox(f.v.cert);
-    const old = f.other.prepare("INSERT INTO vault_boxes (ws, device, body) VALUES (?, ?, ?) ON CONFLICT (ws, device) DO UPDATE SET body = excluded.body");
+    const old = f.other.prepare("INSERT INTO vault_box_signers (ws, device, signer, body) VALUES (?, ?, ?, ?) ON CONFLICT (ws, device, signer) DO UPDATE SET body = excluded.body");
     const boxed: BoxCert[] = [];
     const put = routes({ vaults: f.vaults, lock: () => f.state, beforeWrite: () => gate.wait(), boxed: (_lock, cert) => { boxed.push(cert); } })
       .find((r) => r.method === "PUT" && r.pattern.test("/vault/boxes"))!;
@@ -120,7 +120,7 @@ test("a certificate waits for old prepared writes, then checks the last one", as
     const pending = put.handle(f.request(stale), []).then((answer) => { answered = true; return answer; });
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(answered, false);
-    old.run(newer.ws, newer.device, JSON.stringify(newer));
+    old.run(newer.ws, newer.device, newer.sig.key, JSON.stringify(newer));
     f.closeOther(); previous.resolve();
     const answer = await pending;
     assert.deepEqual(JSON.parse((answer.body as Buffer).toString()).box, newer);
@@ -132,7 +132,7 @@ test("a certificate waits for old prepared writes, then checks the last one", as
 test("a failed certificate write sends no reboxing notification", async () => {
   const f = fixture();
   try {
-    f.db.exec("CREATE TRIGGER reject_box BEFORE INSERT ON vault_boxes BEGIN SELECT RAISE(ABORT, 'box write failed'); END");
+    f.db.exec("CREATE TRIGGER reject_box BEFORE INSERT ON vault_box_signers BEGIN SELECT RAISE(ABORT, 'box write failed'); END");
     const boxed: BoxCert[] = [];
     const put = routes({ vaults: f.vaults, lock: () => f.state, boxed: (_lock, cert) => { boxed.push(cert); } })
       .find((r) => r.method === "PUT" && r.pattern.test("/vault/boxes"))!;
@@ -161,46 +161,14 @@ test("a reboxing conflict asks the device to retry and can finish with a newer c
   } finally { f.close(); }
 });
 
-test("a stale CAS write does not clobber a newer legacy vault_boxes row written during rolling handover", async () => {
-  const f = fixture();
-  try {
-    const stale = f.makeCert(1100, 4), newer = f.makeCert(1200, 5);
-    f.vaults.putBox(f.v.cert);
-    let raced = false;
-    const oldWrite = f.other.prepare("INSERT INTO vault_boxes (ws, device, body) VALUES (?, ?, ?) ON CONFLICT (ws, device) DO UPDATE SET body = excluded.body");
-    const interleaved = new Proxy(f.vaults, { get(target, property) {
-      if (property === "putBoxIf") return (cert: BoxCert, previous: string | null) => {
-        if (!raced) {
-          raced = true;
-          // Simulate an older station writing only to legacy `vault_boxes` after our snapshot read.
-          oldWrite.run(newer.ws, newer.device, JSON.stringify(newer));
-        }
-        return target.putBoxIf(cert, previous);
-      };
-      const value = Reflect.get(target, property, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    } });
-    const boxed: BoxCert[] = [];
-    const put = routes({ vaults: interleaved, lock: () => f.state, boxed: (_lock, cert) => { boxed.push(cert); } })
-      .find((r) => r.method === "PUT" && r.pattern.test("/vault/boxes"))!;
-    const answer = await put.handle(f.request(stale), []);
-    assert.equal(raced, true);
-    assert.equal(answer.status, 200);
-    assert.deepEqual(f.vaults.box(f.v.ws, f.v.device.id, f.v.signer.key), newer);
-    assert.deepEqual(JSON.parse((answer.body as Buffer).toString()).box, newer);
-    assert.deepEqual(boxed, [newer]);
-  } finally { f.close(); }
-});
-
-test("R7 P1-2: same-at legacy vault_boxes overwrite wins consistently across boxSnapshot, signer snapshot, and boxesFor", () => {
+test("A same-at overwrite wins consistently across boxSnapshot, signer snapshot, and boxesFor", () => {
   const f = fixture();
   try {
     const first = f.makeCert(1500, 11);
     const second = f.makeCert(1500, 12);
     f.vaults.putBox(first);
-    // Older station writes a different box at the exact same `at` ONLY to legacy `vault_boxes`.
-    f.other.prepare("INSERT INTO vault_boxes (ws, device, body) VALUES (?, ?, ?) ON CONFLICT (ws, device) DO UPDATE SET body = excluded.body")
-      .run(second.ws, second.device, JSON.stringify(second));
+    f.other.prepare("INSERT INTO vault_box_signers (ws, device, signer, body) VALUES (?, ?, ?, ?) ON CONFLICT (ws, device, signer) DO UPDATE SET body = excluded.body")
+      .run(second.ws, second.device, second.sig.key, JSON.stringify(second));
     assert.deepEqual(f.vaults.boxSnapshot(f.v.ws, f.v.device.id)?.value, second, "bare boxSnapshot sees second");
     assert.deepEqual(f.vaults.boxSnapshot(f.v.ws, f.v.device.id, f.v.signer.key)?.value, second, "signer boxSnapshot sees second");
     assert.deepEqual(f.vaults.boxesFor(f.v.ws, [f.v.device.id]), [second], "boxesFor sees second");

@@ -6,9 +6,168 @@ import "base_codec"
 import "effect"
 import "sql"
 import "store"
+import "wire"
 
 /// `perf.openChat`: `{station, thread, now, rows?, flush?}` → the first view's entries, Markdown trees found and not.
+/// `perf.cacheWritesSoon`: `{workspace, station, thread, letterCount, keepCount, flush?}` → letters & thumbs batched in one soon tx.
+/// `perf.stationEventsSoonBench`: `{workspace, station, sharedCount, letterCount, flush?}` → mixed StationEvents + delta + SSE + thread list + letters.
+/// `perf.workspaceMarksGate`: `{workspace, stations, refreshes}` → each station's alerts read cold, the same read
+/// `refreshes` times over, and read again after the last station's overview is written; each step begun with a
+/// `SELECT 'gate:<step>'` the test splits what was asked by.
+/// `perf.physicalWriteGate`: `{dbPath, workspace, station, replayCount, summaryUpdates, detailBytes, burstEntries}` →
+/// real file-backed SQLite physical `dirty_pages` (`SQLITE_DBSTATUS_CACHE_WRITE`) and `commits` (`sqlite3_commit_hook`)
+/// across identical sync replays, split `session_detail` summary updates, and burst entry ingestion.
 fn handle_perf_op(op : String, args : base_codec::Json, world : World) -> Option[String] {
+  if op == "perf.physicalWriteGate" {
+    return Some(perf_physical_write_gate(args))
+  }
+  if op == "perf.workspaceMarksGate" {
+    return Some(perf_workspace_marks_gate(args, world))
+  }
+  if op == "perf.stationEventsSoonBench" {
+    let rt = effect::Runtime::new()
+    let sh = make_real_sqlite_shell(rt, world)
+    let db = match sql::Sql::open(sh, "real") {
+      sql::SqlResult::Ok(d) => d
+      sql::SqlResult::Err(e) => return Some(err_resp("open failed: " + e.to_string()))
+    }
+    let ws = j_s(args, "workspace")
+    let station = j_s(args, "station")
+    let shared_count = j_i(args, "sharedCount")
+    let letter_count = j_i(args, "letterCount")
+    let core = sync::ClientCore::new(ws, station, rt, db, make_noop_transport(), fn() -> Unit {})
+    let ev = core.events
+    ev.set_viewer_email("lin@example.com")
+    // 1) apply_marks_to_db (whole viewer marks)
+    let pins : Array[(String, base_codec::Json)] = []
+    let reads : Array[(String, base_codec::Json)] = []
+    for i in 0..<5 {
+      pins.push(("sh-" + i.to_string(), base_codec::json_int(5000 + i)))
+      reads.push(((200 + i).to_string(), base_codec::json_int(3)))
+    }
+    let marks = base_codec::json_obj([
+      ("selves", base_codec::json_arr([])),
+      ("pins", base_codec::json_obj(pins)),
+      ("reads", base_codec::json_obj(reads)),
+      ("hidden", base_codec::json_arr([])),
+      ("muted", base_codec::json_arr([])),
+    ])
+    match ev.apply_marks_to_db(marks, true, shared_fence="bench") {
+      sql::SqlResult::Err(e) => return Some(err_resp("apply_marks_to_db: " + e.to_string()))
+      sql::SqlResult::Ok(_) => ()
+    }
+    // 2) apply_shared_changed_delta (81 shared chats)
+    let delta_rows : Array[base_codec::Json] = []
+    for i in 0..<shared_count {
+      let tid = 200 + i
+      let cid = "sh-" + i.to_string()
+      delta_rows.push(base_codec::json_obj([
+        ("id", base_codec::json_str(cid)),
+        ("thread", base_codec::json_int(tid)),
+        ("title", base_codec::json_str("Shared " + i.to_string())),
+        ("lastActiveAt", base_codec::json_int(10000 + i)),
+        ("digest", base_codec::json_str("dig-" + i.to_string())),
+        ("said", base_codec::json_obj([("last", base_codec::json_int(5)), ("at", base_codec::json_int(10000 + i)), ("by", base_codec::json_str("lin@example.com"))])),
+        ("named", base_codec::json_obj([])),
+      ]))
+    }
+    match ev.apply_shared_changed_delta(delta_rows, [], shared_fence=Some("bench")) {
+      sql::SqlResult::Err(e) => return Some(err_resp("apply_shared_changed_delta: " + e.to_string()))
+      sql::SqlResult::Ok(_) => ()
+    }
+    // 3) 5 SSE bursts (overview, thread+session, 5 chat-shared, overview-patch+job, 3 chat-shared)
+    let b1 = [wire::Event::{ id: Some("ev.1"), name: "overview", data: "{\"name\":\"Bench Station\",\"online\":true}" }]
+    let b2 = [
+      wire::Event::{ id: Some("ev.2"), name: "thread", data: "{\"id\":99,\"entries\":[{\"n\":1,\"thread\":99,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"hello\",\"at\":11000}]}" },
+      wire::Event::{ id: Some("ev.3"), name: "session", data: "{\"key\":\"c-0\",\"process\":\"running\",\"turns\":3,\"pending\":0,\"lastActiveAt\":11000}" },
+    ]
+    let b3 : Array[wire::Event] = []
+    for i in 0..<5 {
+      let tid = 200 + i
+      let cid = "sh-" + i.to_string()
+      let data = "{\"id\":\"" + cid + "\",\"thread\":" + tid.to_string() + ",\"title\":\"Shared Updated " + i.to_string() + "\",\"lastActiveAt\":" + (12000 + i).to_string() + ",\"digest\":\"dig2-" + i.to_string() + "\",\"said\":{\"last\":6,\"at\":" + (12000 + i).to_string() + ",\"by\":\"lin@example.com\"},\"named\":{}}"
+      b3.push(wire::Event::{ id: Some("ev.4." + i.to_string()), name: "chat-shared", data })
+    }
+    let b4 = [
+      wire::Event::{ id: Some("ev.5"), name: "job", data: "{\"id\":\"bench-job\",\"session\":\"c-0\",\"state\":\"running\",\"name\":\"build\"}" },
+    ]
+    let b5 : Array[wire::Event] = []
+    for i in 5..<8 {
+      let tid = 200 + i
+      let cid = "sh-" + i.to_string()
+      let data = "{\"id\":\"" + cid + "\",\"thread\":" + tid.to_string() + ",\"title\":\"Shared Updated2 " + i.to_string() + "\",\"lastActiveAt\":" + (13000 + i).to_string() + ",\"digest\":\"dig3-" + i.to_string() + "\",\"said\":{\"last\":7,\"at\":" + (13000 + i).to_string() + ",\"by\":\"lin@example.com\"},\"named\":{}}"
+      b5.push(wire::Event::{ id: Some("ev.6." + i.to_string()), name: "chat-shared", data })
+    }
+    for batch in [b1, b2, b3, b4, b5] {
+      match ev.apply_sse_batch(batch) {
+        sql::SqlResult::Err(e) => return Some(err_resp("apply_sse_batch: " + e.to_string()))
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    // 4) put_threads_listed (thread list update)
+    let _ = ev.put_threads_listed([
+      base_codec::json_obj([("id", base_codec::json_int(99)), ("last", base_codec::json_int(1)), ("read", base_codec::json_int(1)), ("unread", base_codec::json_int(0))]),
+      base_codec::json_obj([("id", base_codec::json_int(100)), ("last", base_codec::json_int(2)), ("read", base_codec::json_int(0)), ("unread", base_codec::json_int(2))]),
+    ])
+    // 5) letters_told (letter writes)
+    let ls : Array[base_codec::Json] = []
+    for n in 1..=letter_count {
+      ls.push(base_codec::json_obj([
+        ("n", base_codec::json_int(n)),
+        ("from", base_codec::json_str("peer")),
+        ("text", base_codec::json_str("letter " + n.to_string())),
+        ("at", base_codec::json_int(14000 + n)),
+      ]))
+    }
+    core.letters_told(station, base_codec::json_obj([("id", base_codec::json_int(99)), ("letters", base_codec::json_arr(ls))]))
+    if j_b(args, "flush") {
+      match core.db.flush_soon() {
+        sql::SqlResult::Err(e) => return Some(err_resp("flush_soon: " + e.to_string()))
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    return Some(ok_resp(base_codec::json_obj([
+      ("shared", base_codec::json_int(shared_count)),
+      ("letters", base_codec::json_int(letter_count)),
+    ])))
+  }
+  if op == "perf.cacheWritesSoon" {
+    let rt = effect::Runtime::new()
+    let sh = make_real_sqlite_shell(rt, world)
+    let db = match sql::Sql::open(sh, "real") {
+      sql::SqlResult::Ok(d) => d
+      sql::SqlResult::Err(e) => return Some(err_resp("open failed: " + e.to_string()))
+    }
+    let ws = j_s(args, "workspace")
+    let station = j_s(args, "station")
+    let th = j_i(args, "thread")
+    let letter_count = j_i(args, "letterCount")
+    let keep_count = j_i(args, "keepCount")
+    let core = sync::ClientCore::new(ws, station, rt, db, make_noop_transport(), fn() -> Unit {})
+    let ls : Array[base_codec::Json] = []
+    for n in 1..=letter_count {
+      ls.push(base_codec::json_obj([
+        ("n", base_codec::json_int(n)),
+        ("from", base_codec::json_str("peer")),
+        ("text", base_codec::json_str("letter " + n.to_string())),
+        ("at", base_codec::json_int(1000 + n)),
+      ]))
+    }
+    core.letters_told(station, base_codec::json_obj([("id", base_codec::json_int(th)), ("letters", base_codec::json_arr(ls))]))
+    for i in 0..<keep_count {
+      core.keep_file(station, "c-0", "perf-thumb-" + i.to_string() + ".png", "thumb", "image/png", "YWJjZA==")
+    }
+    if j_b(args, "flush") {
+      match core.db.flush_soon() {
+        sql::SqlResult::Err(e) => return Some(err_resp("flush_soon: " + e.to_string()))
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    return Some(ok_resp(base_codec::json_obj([
+      ("letters", base_codec::json_int(letter_count)),
+      ("kept", base_codec::json_int(keep_count)),
+    ])))
+  }
   if op != "perf.openChat" {
     return None
   }
@@ -39,4 +198,338 @@ fn handle_perf_op(op : String, args : base_codec::Json, world : World) -> Option
       ])))
     }
   }
+}
+
+/// A step of a gate begun, as the statements asked say it (`SELECT 'gate:<step>'`).
+fn perf_gate_step(db : sql::Sql, step : String) -> Unit {
+  let _ = db.all("SELECT 'gate:" + step + "'")
+}
+
+/// An overview whose alerts name `error` (a connect in error, a profile asking to sign in).
+fn perf_alerts_overview(n : Int, error : String) -> String {
+  "{\"connects\":[{\"id\":\"c" + n.to_string() + "\",\"name\":\"Slack\",\"kind\":\"slack\",\"enabled\":true," +
+  "\"connection\":{\"state\":\"error\",\"error\":\"" + error + "\"}}],\"profiles\":[{\"id\":\"p" + n.to_string() +
+  "\",\"name\":\"Work\",\"runtime\":\"claude\",\"check\":{\"state\":\"login\",\"at\":1000}}]}"
+}
+
+fn perf_workspace_marks_gate(args : base_codec::Json, world : World) -> String {
+  let rt = effect::Runtime::new()
+  let sh = make_real_sqlite_shell(rt, world)
+  let db = match store::open_account_db(sh, "real", slack_read=Some(sync::slack_read_item)) {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(e) => return err_resp("open_account_db: " + e.to_string())
+  }
+  let ws = j_s(args, "workspace")
+  let stations = get_str_arr(args, "stations")
+  if stations.length() == 0 {
+    return err_resp("no stations")
+  }
+  let core = sync::ClientCore::new(ws, stations[0], rt, db, make_noop_transport(), fn() -> Unit {})
+  for i in 0..<stations.length() {
+    match store::upsert_station_doc(db, stations[i], "overview", perf_alerts_overview(i, "invalid_auth"), confirmed=Some(1L)) {
+      sql::SqlResult::Err(e) => return err_resp("upsert_station_doc: " + e.to_string())
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  perf_gate_step(db, "cold")
+  let cold = core.workspace_station_alerts(ws)
+  perf_gate_step(db, "steady")
+  let mut same = 0
+  for _ in 0..<j_i(args, "refreshes") {
+    if physical_equal(core.workspace_station_alerts(ws), cold) {
+      same += 1
+    }
+  }
+  perf_gate_step(db, "write")
+  let last = stations[stations.length() - 1]
+  match store::upsert_station_doc(db, last, "overview", perf_alerts_overview(stations.length() - 1, "token_revoked"), confirmed=Some(1L)) {
+    sql::SqlResult::Err(e) => return err_resp("upsert_station_doc: " + e.to_string())
+    sql::SqlResult::Ok(_) => ()
+  }
+  perf_gate_step(db, "after")
+  let after = core.workspace_station_alerts(ws)
+  perf_gate_step(db, "end")
+  let shown = fn(m : Map[String, base_codec::Json]) -> base_codec::Json {
+    let out : Array[(String, base_codec::Json)] = []
+    for st in stations {
+      match m.get(st) {
+        Some(j) => out.push((st, base_codec::json_str(base_codec::json_stringify(j))))
+        None => ()
+      }
+    }
+    base_codec::json_obj(out)
+  }
+  ok_resp(base_codec::json_obj([("cold", shown(cold)), ("same", base_codec::json_int(same)), ("after", shown(after))]))
+}
+
+fn perf_repeat_char(ch : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(ch)
+  }
+  sb.to_string()
+}
+
+fn perf_meter_obj(ps : PhysSql) -> base_codec::Json {
+  base_codec::json_obj([
+    ("dirtyPages", base_codec::json_int64(ps.dirty_pages())),
+    ("commits", base_codec::json_int64(ps.commits())),
+  ])
+}
+
+fn perf_physical_write_gate(args : base_codec::Json) -> String {
+  let db_path = j_s(args, "dbPath")
+  let ws = j_s(args, "workspace")
+  let station = j_s(args, "station")
+  let replay_n = j_i(args, "replayCount")
+  let summary_updates = j_i(args, "summaryUpdates")
+  let detail_bytes = j_i(args, "detailBytes")
+  let burst_entries = j_i(args, "burstEntries")
+  let ps = match PhysSql::open(db_path) {
+    Ok(p) => p
+    Err(e) => return err_resp(e)
+  }
+  let rt = effect::Runtime::new()
+  let sh = make_phys_sqlite_shell(rt, ps)
+  let db = match store::open_account_db(sh, "real", slack_read=Some(sync::slack_read_item)) {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("open_account_db: " + e.to_string())
+    }
+  }
+  let core = sync::ClientCore::new(ws, station, rt, db, make_noop_transport(), fn() -> Unit {})
+  let ev = core.events
+  ev.set_viewer_email("lin@example.com")
+
+  // ── A. Identical replay zero-dirty-pages gate (entry, letter, job, thread) ──
+  let entry_objs : Array[base_codec::Json] = []
+  for n in 1..=replay_n {
+    entry_objs.push(base_codec::json_obj([
+      ("n", base_codec::json_int(n)),
+      ("thread", base_codec::json_int(7)),
+      ("kind", base_codec::json_str("message")),
+      ("authorKind", base_codec::json_str("person")),
+      ("author", base_codec::json_str("lin@example.com")),
+      ("text", base_codec::json_str("identical entry payload #" + n.to_string())),
+      ("at", base_codec::json_int(10000 + n)),
+    ]))
+  }
+  let entry_data = base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_int(7)),
+    ("entries", base_codec::json_arr(entry_objs)),
+  ]))
+  let entry_batch = [wire::Event::{ id: None, name: "thread", data: entry_data }]
+
+  let letter_objs : Array[base_codec::Json] = []
+  for n in 1..=replay_n {
+    letter_objs.push(base_codec::json_obj([
+      ("n", base_codec::json_int(n)),
+      ("from", base_codec::json_str("peer")),
+      ("text", base_codec::json_str("identical letter payload #" + n.to_string())),
+      ("at", base_codec::json_int(20000 + n)),
+    ]))
+  }
+  let letter_payload = base_codec::json_obj([
+    ("id", base_codec::json_int(7)),
+    ("letters", base_codec::json_arr(letter_objs)),
+  ])
+
+  let job_batch : Array[wire::Event] = []
+  for n in 1..=replay_n {
+    let jdata = base_codec::json_stringify(base_codec::json_obj([
+      ("id", base_codec::json_str("job-" + n.to_string())),
+      ("session", base_codec::json_str("s-replay")),
+      ("state", base_codec::json_str("running")),
+      ("name", base_codec::json_str("build-" + n.to_string())),
+    ]))
+    job_batch.push(wire::Event::{ id: None, name: "job", data: jdata })
+  }
+
+  let thread_rows : Array[base_codec::Json] = []
+  for n in 1..=replay_n {
+    thread_rows.push(base_codec::json_obj([
+      ("id", base_codec::json_int(100 + n)),
+      ("last", base_codec::json_int(10)),
+      ("read", base_codec::json_int(9)),
+      ("unread", base_codec::json_int(1)),
+    ]))
+  }
+
+  // Seed initial state and commit to disk.
+  match ev.apply_sse_batch(entry_batch) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("seed entry: " + e.to_string())
+    }
+  }
+  core.letters_told(station, letter_payload)
+  match ev.apply_sse_batch(job_batch) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("seed job: " + e.to_string())
+    }
+  }
+  let _ = ev.put_threads_listed(thread_rows)
+  match core.db.flush_soon() {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("seed flush: " + e.to_string())
+    }
+  }
+
+  // Measure identical replay for each entity type independently.
+  ps.reset_meter()
+  match ev.apply_sse_batch(entry_batch) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("replay entry: " + e.to_string())
+    }
+  }
+  let _ = core.db.flush_soon()
+  let replay_entry = perf_meter_obj(ps)
+
+  ps.reset_meter()
+  core.letters_told(station, letter_payload)
+  let _ = core.db.flush_soon()
+  let replay_letter = perf_meter_obj(ps)
+
+  ps.reset_meter()
+  match ev.apply_sse_batch(job_batch) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("replay job: " + e.to_string())
+    }
+  }
+  let _ = core.db.flush_soon()
+  let replay_job = perf_meter_obj(ps)
+
+  ps.reset_meter()
+  let _ = ev.put_threads_listed(thread_rows)
+  let _ = core.db.flush_soon()
+  let replay_thread = perf_meter_obj(ps)
+
+  // ── B. session_detail split-table physical write amplification (120 KB detail + 20 summary updates) ──
+  let big_pad = perf_repeat_char("x", detail_bytes)
+  let big_detail = base_codec::json_obj([
+    ("session", base_codec::json_obj([("key", base_codec::json_str("s-big"))])),
+    ("turns", base_codec::json_arr([base_codec::json_obj([("kind", base_codec::json_str("agent")), ("text", base_codec::json_str(big_pad))])])),
+    ("jobs", base_codec::json_arr([])),
+    ("threadIds", base_codec::json_arr([])),
+  ])
+  let _ = store::session_detail_put(db, station, "s-big", big_detail)
+  let init_summary = base_codec::json_stringify(base_codec::json_obj([
+    ("key", base_codec::json_str("s-big")),
+    ("process", base_codec::json_str("running")),
+    ("turns", base_codec::json_int(1)),
+    ("pending", base_codec::json_int(0)),
+    ("workMs", base_codec::json_int(100)),
+    ("lastActiveAt", base_codec::json_int(50000)),
+  ]))
+  match ev.apply_sse_batch([wire::Event::{ id: None, name: "session", data: init_summary }]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("seed session summary: " + e.to_string())
+    }
+  }
+  let _ = core.db.flush_soon()
+  let detail_len = match db.all("SELECT length(detail) FROM session_detail WHERE station = ? AND key = 's-big'", params=[base_codec::json_str(station)]) {
+    sql::SqlResult::Ok(rs) => if rs.length() > 0 { sql::col_int(rs[0], 0) } else { 0 }
+    sql::SqlResult::Err(_) => 0
+  }
+  let inline_is_null = match db.all("SELECT detail IS NULL FROM session WHERE station = ? AND key = 's-big'", params=[base_codec::json_str(station)]) {
+    sql::SqlResult::Ok(rs) => if rs.length() > 0 { sql::col_int(rs[0], 0) == 1 } else { false }
+    sql::SqlResult::Err(_) => false
+  }
+
+  ps.reset_meter()
+  for i in 1..=summary_updates {
+    let sdata = base_codec::json_stringify(base_codec::json_obj([
+      ("key", base_codec::json_str("s-big")),
+      ("process", base_codec::json_str("running")),
+      ("turns", base_codec::json_int(1 + i)),
+      ("pending", base_codec::json_int(0)),
+      ("workMs", base_codec::json_int(100 + i * 50)),
+      ("lastActiveAt", base_codec::json_int(50000 + i * 1000)),
+    ]))
+    match ev.apply_sse_batch([wire::Event::{ id: None, name: "session", data: sdata }]) {
+      sql::SqlResult::Ok(_) => ()
+      sql::SqlResult::Err(e) => {
+        ps.close()
+        return err_resp("session summary update: " + e.to_string())
+      }
+    }
+    let _ = core.db.flush_soon()
+  }
+  let split_summary = base_codec::json_obj([
+    ("dirtyPages", base_codec::json_int64(ps.dirty_pages())),
+    ("commits", base_codec::json_int64(ps.commits())),
+    ("detailLen", base_codec::json_int(detail_len)),
+    ("inlineIsNull", base_codec::json_bool(inline_is_null)),
+    ("updates", base_codec::json_int(summary_updates)),
+  ])
+
+  // ── C. Batch sync real COMMIT coalescing (50 entries in one burst) ──
+  let _ = ev.put_threads_listed([base_codec::json_obj([
+    ("id", base_codec::json_int(88)),
+    ("last", base_codec::json_int(0)),
+    ("read", base_codec::json_int(0)),
+    ("unread", base_codec::json_int(0)),
+  ])])
+  let _ = core.db.flush_soon()
+
+  let burst_objs : Array[base_codec::Json] = []
+  for n in 1..=burst_entries {
+    burst_objs.push(base_codec::json_obj([
+      ("n", base_codec::json_int(n)),
+      ("thread", base_codec::json_int(88)),
+      ("kind", base_codec::json_str("message")),
+      ("authorKind", base_codec::json_str("agent")),
+      ("author", base_codec::json_str("s-big")),
+      ("text", base_codec::json_str("burst entry #" + n.to_string() + " payload text")),
+      ("at", base_codec::json_int(80000 + n)),
+    ]))
+  }
+  let burst_data = base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_int(88)),
+    ("entries", base_codec::json_arr(burst_objs)),
+  ]))
+  ps.reset_meter()
+  match ev.apply_sse_batch([wire::Event::{ id: Some("ev.burst.50"), name: "thread", data: burst_data }]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => {
+      ps.close()
+      return err_resp("burst apply: " + e.to_string())
+    }
+  }
+  let _ = core.db.flush_soon()
+  let burst_dirty = ps.dirty_pages()
+  let burst_commits = ps.commits()
+  let burst_stored = match db.all("SELECT count(*) FROM entry WHERE station = ? AND thread = 88", params=[base_codec::json_str(station)]) {
+    sql::SqlResult::Ok(rs) => if rs.length() > 0 { sql::col_int(rs[0], 0) } else { 0 }
+    sql::SqlResult::Err(_) => 0
+  }
+  let burst = base_codec::json_obj([
+    ("dirtyPages", base_codec::json_int64(burst_dirty)),
+    ("commits", base_codec::json_int64(burst_commits)),
+    ("entriesStored", base_codec::json_int(burst_stored)),
+  ])
+
+  ps.close()
+  ok_resp(base_codec::json_obj([
+    ("replay", base_codec::json_obj([
+      ("entry", replay_entry),
+      ("letter", replay_letter),
+      ("job", replay_job),
+      ("thread", replay_thread),
+    ])),
+    ("sessionDetailSplit", split_summary),
+    ("burstCommit", burst),
+  ]))
 }

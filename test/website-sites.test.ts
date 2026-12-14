@@ -5,7 +5,7 @@ import { SITES, latestRelease, legal, rebrand, withInstallLang, withRelease } fr
 
 // The template is monoid.build's page; each other site is it with its name, its web app and its cloud's downloads.
 const page = [
-  `<title>monoid · One devices</title><a href="https://app.monoid.build">Open monoid</a>`,
+  `<title>monoid · All your devices, as one</title><a href="https://app.monoid.build">Open monoid</a>`,
   `<a href="https://app.monoid.build/releases/latest/mac">Mac</a><a href="https://app.monoid.build/releases/latest/android">Android</a>`,
   `<code>curl -fsSL https://app.monoid.build/<wbr>install.sh</code><button data-copy="curl -fsSL https://app.monoid.build/install.sh">`,
   `<link rel="canonical" href="https://monoid.build/zh/"><meta property="og:image" content="https://monoid.build/assets/og/en.png"><img src="/assets/android-qr.svg"><span>@monoid</span>`,
@@ -18,7 +18,7 @@ test("monoid.build's page is the template as it is", () => {
 
 test("still.fail's page is named still.fail and opens and downloads still.fail's", () => {
   assert.equal(rebrand(page, "still.fail"), [
-    `<title>still.fail · One devices</title><a href="https://app.still.fail">Open still.fail</a>`,
+    `<title>still.fail · All your devices, as one</title><a href="https://app.still.fail">Open still.fail</a>`,
     `<a href="https://app.still.fail/releases/latest/mac">Mac</a><a href="https://app.still.fail/releases/latest/android">Android</a>`,
     `<code>curl -fsSL https://app.still.fail/<wbr>install.sh</code><button data-copy="curl -fsSL https://app.still.fail/install.sh">`,
     `<link rel="canonical" href="https://still.fail/zh/"><meta property="og:image" content="https://still.fail/assets/og/still.fail/en.png"><img src="/assets/android-qr-still.fail.svg"><span>@still.fail</span>`,

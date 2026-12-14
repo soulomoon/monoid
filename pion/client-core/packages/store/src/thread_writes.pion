@@ -1,0 +1,137 @@
+// A list request only needs the keys written since it started. Keep a bounded range of
+// thread generations on the verified handle. An unobserved generation breaks that range.
+import "base_codec"
+import "sql"
+
+let THREAD_WRITE_LIMIT : Int = 16384
+
+pub struct ThreadWrites {
+  pub rows : Map[Int, String]
+  pub water : Map[Int, Bool]
+  pub absent : Map[Int, Int]
+}
+
+pub fn ThreadWrites::new() -> ThreadWrites {
+  ThreadWrites::{ rows: Map::new(), water: Map::new(), absent: Map::new() }
+}
+
+pub fn thread_list_trusted(db : sql::Sql) -> Bool {
+  row_cache_trusted(db) && !db.is_closed()
+}
+
+fn thread_scope(db : sql::Sql, st : String, since : Int64) -> Option[sql::WriteScope] {
+  if db.is_closed() || db.is_read_only() { return None }
+  match db.watched_since("thread", st, since) {
+    Some(s) if s.once || thread_list_trusted(db) => Some(s)
+    _ => None
+  }
+}
+
+pub fn thread_covered(db : sql::Sql, st : String, since : Int64) -> Bool {
+  thread_scope(db, st, since).is_some()
+}
+
+pub fn thread_since(db : sql::Sql, st : String, since : Int64) -> Option[ThreadWrites] {
+  let map = match thread_scope(db, st, since) {
+    Some(s) => s
+    None => return None
+  }
+  let writes = ThreadWrites::new()
+  for key in map.keys() {
+    match map.get(key) {
+      Some((at, kind)) if at > since || kind == "absent" => {
+        let id = match base_codec::parse_int64_str(key.slice(1, key.length())) {
+          Some(n) => n.to_int()
+          None => return None
+        }
+        match kind {
+          "absent" => writes.absent.set(id, at.to_int())
+          "water" => writes.water.set(id, true)
+          _ => writes.rows.set(id, kind)
+        }
+      }
+      _ => ()
+    }
+  }
+  Some(writes)
+}
+
+pub struct ThreadWatch {
+  lease : sql::WatchLease
+}
+
+pub fn watch_thread_list(db : sql::Sql, st : String) -> Option[ThreadWatch] {
+  if db.is_closed() || db.is_read_only() { return None }
+  // An unverified handle can only take a GET with no intervening writes.
+  Some(ThreadWatch::{ lease: db.watch_table("thread", st, !thread_list_trusted(db)) })
+}
+
+pub fn ThreadWatch::finish(self : ThreadWatch) -> Bool {
+  self.lease.finish()
+}
+
+pub fn ThreadWatch::held_for_reuse(self : ThreadWatch) -> Bool {
+  self.lease.held_for_reuse()
+}
+
+pub fn ThreadWatch::release(self : ThreadWatch) -> Unit {
+  self.lease.release()
+}
+
+/// An event burst can fail before its first SQL write, leaving no rollback generation.
+pub fn thread_reads_failed(db : sql::Sql, st : String) -> Unit {
+  if db.edit_watch("thread", st).is_some() { db.discard_watch("thread", st) }
+}
+
+/// Missing reads can arrive without a generation change. Keep them only for this request.
+pub fn thread_missing_read(db : sql::Sql, st : String, id : Int, n : Int) -> Unit {
+  let records = match db.edit_watch("thread", st) { Some(r) => r; None => return }
+  let key = "a" + id.to_string()
+  match records.get(key) {
+    Some((old, _)) if old >= n.to_int64() => return
+    _ => ()
+  }
+  if records.length() >= THREAD_WRITE_LIMIT { db.discard_watch("thread", st); return }
+  records.set(key, (n.to_int64(), "absent"))
+}
+
+fn thread_written(db : sql::Sql, st : String, id : Int, kind : String, before : Int64, result : sql::SqlResult[Int]) -> Unit {
+  if !db.has_table_watch("thread") { return }
+  let known = thread_list_trusted(db) && result is sql::SqlResult::Ok(_)
+  let records = match db.watch_written("thread", st, before, known) { Some(r) => r; None => return }
+  if kind != "removed" && !(result is sql::SqlResult::Ok(1)) { return }
+  if records.length() >= THREAD_WRITE_LIMIT { db.discard_watch("thread", st); return }
+  // A cursor update after a replacement or deletion must not hide that earlier write.
+  let key = (if kind == "water" { "w" } else { "r" }) + id.to_string()
+  records.set(key, (before + 1L, kind))
+}
+
+pub fn thread_run(b : sql::Burst, st : String, id : Int, kind : String, statement : String, params : Array[base_codec::Json] = []) -> sql::SqlResult[Int] {
+  let before = b.db.table_generation("thread")
+  let result = b.run(statement, params=params)
+  thread_written(b.db, st, id, kind, before, result)
+  result
+}
+
+/// One statement writing several rows of a station's threads (a multi-row upsert, an `IN (...)` update) moves the
+/// table's generation once, so the watch takes it as one accounted-for step and records each of its rows as
+/// `thread_run` records one. Where it changed fewer rows than it names, which ones is not known: every one is
+/// recorded, which a reader takes only as a reason to read again.
+pub fn thread_run_batch(b : sql::Burst, st : String, ids : Array[Int], kind : String, statement : String, params : Array[base_codec::Json] = []) -> sql::SqlResult[Int] {
+  let before = b.db.table_generation("thread")
+  let result = b.run(statement, params=params)
+  threads_written(b.db, st, ids, kind, before, result)
+  result
+}
+
+fn threads_written(db : sql::Sql, st : String, ids : Array[Int], kind : String, before : Int64, result : sql::SqlResult[Int]) -> Unit {
+  if !db.has_table_watch("thread") { return }
+  let known = thread_list_trusted(db) && result is sql::SqlResult::Ok(_)
+  let records = match db.watch_written("thread", st, before, known) { Some(r) => r; None => return }
+  if kind != "removed" && (result is sql::SqlResult::Ok(0)) { return }
+  let prefix = if kind == "water" { "w" } else { "r" }
+  for id in ids {
+    if records.length() >= THREAD_WRITE_LIMIT { db.discard_watch("thread", st); return }
+    records.set(prefix + id.to_string(), (before + 1L, kind))
+  }
+}

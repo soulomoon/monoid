@@ -1,0 +1,147 @@
+// Reference only the unfiltered catalog. Order and object identity matter even
+// for records with the same port, token or timestamp.
+fn expect_job_order(actual : Array[JobRecord], expected : Array[JobRecord]) -> Unit {
+  expect(actual.length() == expected.length(), "job count")
+  for i in 0..<actual.length() { expect(physical_equal(actual[i], expected[i]), "job order") }
+}
+
+fn check_job_catalog(jm : JobManager) -> Unit {
+  let all = jm.list()
+  let up : Array[JobRecord] = []
+  let rows : Array[JobRecord] = []
+  let mut running = 0
+  for j in all {
+    if job_state_is_up(j.state) { up.push(j) }
+    if j.state is Running { running += 1 }
+    if j.state is Running || (j.state is Exited && j.port.is_some()) { rows.push(j) }
+  }
+  expect_job_order(jm.up_jobs(), up)
+  expect_job_order(jm.store_jobs_up(), rows)
+  let forward = jm.up_jobs(oldest_first=true)
+  expect(forward.length() == up.length(), "forward count")
+  for i in 0..<forward.length() { expect(physical_equal(forward[i], up[up.length() - i - 1]), "forward order") }
+  for session in ["", "a", "remote:w:p:s", "missing"] {
+    let matches : Array[JobRecord] = []
+    let mut n = 0
+    for j in all {
+      if j.session == session {
+        matches.push(j)
+        if j.state is Running { n += 1 }
+      }
+    }
+    expect_job_order(jm.list(Some(session)), matches)
+    let count = if session == "" { running } else { n }
+    for threshold in [-1, 0, 1, count, count + 1] {
+      expect(jm.running_jobs_at_least(session, threshold) == (count >= threshold), "strict running threshold")
+    }
+  }
+  for port in [0, 80, 81, 82, 9000, 9001] {
+    let mut winner : Option[JobRecord] = None
+    for j in all {
+      if j.port == Some(port) && (j.state is Running || j.state is Exited) {
+        match winner { Some(w) if w.started_at >= j.started_at => (); _ => winner = Some(j) }
+      }
+    }
+    match (winner, jm.job_at_port(port)) {
+      (None, None) => ()
+      (Some(a), Some(b)) => expect(physical_equal(a, b), "port winner")
+      _ => panic("port lookup disagreeing with scan")
+    }
+  }
+}
+
+test "job catalog matches a scan on tied ports, queued start, reactivation, forget and reuse" {
+  let (backend, _, _, _) = make_test_backend()
+  let jm = activity_manager(MemFs::new(1000L), backend)
+  let make = fn(id : String, s : String, state : JobState, port : Option[Int]) -> JobRecord {
+    JobRecord::{ ..g5_job(id, state, None), session: s, port }
+  }
+  let queued = JobRecord::{ ..make("first", "a", JobState::Running, Some(80)), queued: true }
+  let second = make("second", "", JobState::Exited, Some(80))
+  let third = make("third", "remote:w:p:s", JobState::Running, Some(80))
+  let others = [
+    make("remote_local", "a", JobState::Stopping, Some(81)),
+    make("zero", "", JobState::Exited, Some(0)),
+    make("task", "remote:w:p:s", JobState::Queued, None),
+    make("service", "a", JobState::Running, Some(81)),
+  ]
+  check_activity(jm)
+  for j in [queued, second, third] { expect(jm.load_from_store(j), "register"); check_activity(jm) }
+  for j in others { expect(jm.load_from_store(j), "register"); check_activity(jm) }
+  expect(jm.spawn_job_record(queued, 2000L, false).is_ok(), "queued process starts")
+  expect(queued.started_at == 2000L && !queued.queued, "start moves a Running job to first place")
+  check_activity(jm)
+  jm.set_started_at(queued, 900L)
+  check_activity(jm)
+  jm.set_started_at(queued, 1000L)
+  for j in [third, second, others[0], others[2], queued] {
+    for state in [JobState::Stopping, JobState::Stopped, JobState::Failed, JobState::Queued, JobState::Exited, JobState::Running] {
+      jm.set_state(j, state)
+      jm.set_state(j, state)
+      check_activity(jm)
+    }
+  }
+  jm.detach_all_for_handover()
+  for id in ["third", "first", "second", "remote_local", "zero", "task", "service"] {
+    jm.forget([id, id])
+    check_activity(jm)
+  }
+  expect(jm.activity.sessions.length() == 0 && jm.activity.ports.length() == 0 && jm.activity.positions.length() == 0, "empty indexes")
+  let replacement = make(third.id, "a", JobState::Queued, Some(82))
+  expect(jm.load_from_store(replacement), "reuse")
+  jm.set_state(third, JobState::Stopped)
+  jm.set_started_at(third, 4000L)
+  expect(third.state is Stopped && third.started_at == 4000L && replacement.state is Queued && replacement.started_at == 1000L, "old object only")
+  check_activity(jm)
+}
+
+test "job catalog keeps duplicate token lookup separate from notify and screen after forget" {
+  let (backend, _, _, _) = make_test_backend()
+  let jm = activity_manager(MemFs::new(1000L), backend)
+  let add = fn(id : String) -> Unit {
+    expect(jm.load_from_store(JobRecord::{ ..g5_job(id, JobState::Exited, None), token: "duplicate" }), "register")
+  }
+  let verify = fn(id : String, status : Int) -> Unit {
+    let found = match jm.by_token("duplicate") { Some(j) => j.id; None => "" }
+    expect(found == id, "newest surviving job")
+    expect(jm.handle_notify("Bearer duplicate", "hello".to_bytes(), 2000L).status == status, "notify keeps endpoint rules")
+    expect(jm.handle_screen("Bearer duplicate", "give 100", 2000L).status == status, "screen keeps endpoint rules")
+  }
+  add("a")
+  add("b")
+  add("c")
+  verify("c", 200)
+  jm.token_to_job.set("stale", "c")
+  expect(jm.by_token("stale") is None, "check the original token")
+  jm.forget(["b"])
+  verify("c", 400)
+  jm.forget(["c"])
+  verify("a", 400)
+  add("d")
+  verify("d", 200)
+  jm.forget(["d", "a"])
+  verify("", 400)
+  expect(jm.activity.token_fallback.length() == 0, "no stale token")
+}
+
+test "job catalog guards repeated link changes and skips missing records" {
+  let (backend, _, _, _) = make_test_backend()
+  let jm = activity_manager(MemFs::new(1000L), backend)
+  let a = g5_job("a", JobState::Running, None)
+  let b = g5_job("b", JobState::Running, None)
+  let c = g5_job("c", JobState::Queued, None)
+  jm.set_state(c, JobState::Running)
+  expect(c.state is Running && jm.up_jobs().length() == 0, "unregistered record")
+  for j in [a,b,c] { expect(jm.load_from_store(j), "register") }
+  let chain = jm.activity.remote
+  chain.link(b.id, 1L)
+  chain.unlink("absent")
+  expect_job_order(jm.active_remote_jobs(), [c,b,a])
+  jm.set_state(b, JobState::Stopped)
+  chain.unlink(b.id)
+  expect_job_order(jm.active_remote_jobs(), [c,a])
+  jm.jobs.remove(c.id)
+  expect_job_order(jm.active_remote_jobs(), [a])
+  expect_job_order(jm.up_jobs(oldest_first=true), [a])
+  expect_job_order(jm.store_jobs_up(), [a])
+}

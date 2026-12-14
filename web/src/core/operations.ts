@@ -11,8 +11,9 @@ export interface OperationParams {
   "mcpServers.reload": { name?: string | null | undefined };
   "search.setPersonal": { personal: boolean };
   "network.setCongestion": { congestion: string };
-  "copies.setSettings": { mode?: string | null | undefined; stations?: string[] | null | undefined; acceptOthers?: boolean | null | undefined; uploadMbps?: number | null | undefined; evictArchivedAfterDays?: number | null | undefined; s3?: unknown };
-  "copies.testS3": { id?: string | null | undefined; endpoint?: string | null | undefined; region?: string | null | undefined; bucket?: string | null | undefined; prefix?: string | null | undefined; forcePathStyle?: boolean | null | undefined; accessKeyId?: string | null | undefined; secretAccessKey?: string | null | undefined; encryptionKey?: string | null | undefined };
+  "copies.compact": {  };
+  "copies.setSettings": { mode?: string | null | undefined; stations?: string[] | null | undefined; acceptOthers?: boolean | null | undefined; uploadMbps?: number | null | undefined; evictArchivedAfterDays?: number | null | undefined; s3?: unknown; forceRemovePending?: boolean | null | undefined; expectedS3Version?: string | null | undefined; forceRemoveToken?: string | null | undefined };
+  "copies.testS3": { id?: string | null | undefined; endpoint?: string | null | undefined; region?: string | null | undefined; bucket?: string | null | undefined; prefix?: string | null | undefined; forcePathStyle?: boolean | null | undefined; includeTranscripts?: boolean | null | undefined; accessKeyId?: string | null | undefined; secretAccessKey?: string | null | undefined; encryptionKey?: string | null | undefined };
   "copies.restore": { origin: string; gen: string; fromStation?: string | null | undefined; fromS3?: string | null | undefined };
   "copies.history": { limit?: number | null | undefined };
   "copies.handoff": { origin: string; thread: number; key?: string | null | undefined; runtime?: string | null | undefined; model?: string | null | undefined };
@@ -25,9 +26,10 @@ export interface OperationParams {
   "move.stop": {  };
   "station.restart": {  };
   "station.switchToMonoid": {  };
+  "station.interrupted": {  };
   "station.resumeInterrupted": { keys?: string[] | null | undefined };
   "station.dismissInterrupted": { keys?: string[] | null | undefined };
-  "context.setAfresh": { afreshWhenCold?: boolean | null | undefined; afreshAbove?: number | null | undefined; agyColdAfterHour?: boolean | null | undefined };
+  "context.setAfresh": { afreshWhenCold?: boolean | null | undefined; afreshAbove?: number | null | undefined; agyColdAfterHour?: boolean | null | undefined; afreshAfterCompactions?: number | null | undefined };
   "diagnostics.setLogs": { logs: boolean };
   "elevation.set": { on: boolean };
   "screenService.set": { on: boolean };
@@ -35,7 +37,8 @@ export interface OperationParams {
   "session.evict": { key: string };
   "session.compact": { key: string };
   "session.clear": { key: string; readBack?: boolean | null | undefined };
-  "session.delete": { key: string };
+  "session.delete": { key: string; cascade?: boolean | null | undefined; targets?: unknown; keptByPreview?: boolean | null | undefined };
+  "session.deletePreview": { key: string };
   "session.settings": { key: string; runtime?: string | null | undefined; profile?: string | null | undefined; profiles?: string[] | null | undefined; model?: string | null | undefined; effort?: string | null | undefined; fast?: boolean | null | undefined; speed?: string | null | undefined; tui?: boolean | null | undefined; context?: number | null | undefined; repick?: boolean | null | undefined; afresh?: boolean | null | undefined };
   "chat.archive": { archived?: boolean | null | undefined; session: string; thread?: number | null | undefined };
   "chat.keep": { kept?: boolean | null | undefined; thread: number };
@@ -43,7 +46,6 @@ export interface OperationParams {
   "chat.mute": { muted: boolean; thread: number };
   "chat.rename": { session?: string | null | undefined; title?: string | null | undefined; thread?: number | null | undefined };
   "chat.regenerateTitle": { thread: number };
-  "chat.selectionIntent": { thread: number; selection: string; messageTs?: string | null | undefined; author?: string | null | undefined; model?: string | null | undefined; runtime?: string | null | undefined };
   "chat.pin": { pinned?: boolean | null | undefined; session: string };
   "chat.relayPlaces": { thread: number };
   "chat.relay": { thread: number; connect?: string | null | undefined; channel?: string | null | undefined; link?: string | null | undefined; note?: string | null | undefined; join?: boolean | null | undefined };
@@ -101,6 +103,12 @@ export interface OperationParams {
   "weixin.verify": { id: string; code: string };
   "weixin.cancelRegistration": { id: string };
   "weixin.createConnect": { weixin: unknown; bind?: unknown; mode?: string | null | undefined; requireMention?: boolean | null | undefined; owner?: unknown };
+  "telegram.verify": { botToken: string };
+  "telegram.createConnect": { telegram: unknown; bind?: unknown; mode?: string | null | undefined; requireMention?: boolean | null | undefined; owner?: unknown };
+  "telegram.pair": { id: string };
+  "telegram.cancelPairing": { id: string };
+  "telegram.unbind": { id: string; user: string };
+  "telegram.setToken": { id: string; botToken: string };
   "comma.createConnect": { line: string; bind?: unknown };
   "group.createConnect": { group: unknown; bind?: unknown; mode?: string | null | undefined; requireMention?: boolean | null | undefined; owner?: unknown };
   "slack.verify": { connect?: string | null | undefined; install?: string | null | undefined; appToken?: string | null | undefined; botToken?: string | null | undefined };
@@ -112,7 +120,7 @@ export interface OperationParams {
   "slack.people": {  };
   "slack.createAppUrl": { name: string };
   "slack.identity": { bound?: boolean | null | undefined; user: string };
-  "profile.add": { runtime?: string | null | undefined; access?: unknown };
+  "profile.add": { runtime?: string | null | undefined; name?: string | null | undefined; access?: unknown; acp?: unknown; env?: unknown };
   "profile.useMachineLogin": { runtime?: string | null | undefined };
   "profile.put": { id: string; input?: unknown };
   "profile.setPriorities": { priorities: unknown };
@@ -130,7 +138,7 @@ export interface OperationParams {
   "profile.loginCode": { id: string; code?: string | null | undefined };
   "profile.loginToken": { id: string; token: string };
   "profile.newClaudeToken": { token: string; login?: string | null | undefined };
-  "login.new": { runtime?: string | null | undefined; access?: string | null | undefined; service?: string | null | undefined };
+  "login.new": { runtime?: string | null | undefined; access?: string | null | undefined; service?: string | null | undefined; plan?: string | null | undefined };
   "login.code": { id: string; code?: string | null | undefined };
   "login.drop": { id: string };
   "profile.loginBrowser": { id: string };
@@ -168,7 +176,9 @@ export interface OperationParams {
   "signin.self": { id: string; done?: boolean | null | undefined };
   "signin.deny": { id: string };
   "memory.get": {  };
-  "memory.put": { path: string; text: string; baseHash?: string | null | undefined };
+  "memory.put": { path: string; text: string; baseHash?: string | null | undefined; resolveConflict?: string | null | undefined };
+  "memory.create": { name: string; text: string };
+  "memory.delete": { path: string; baseHash?: string | null | undefined };
   "process.end": { pid: number; session: string };
   "software.update": { id?: string | null | undefined; repair?: boolean | null | undefined; to?: string | null | undefined };
   "software.uninstall": { id: string };
@@ -195,8 +205,11 @@ export interface OperationParams {
   "gitIdentity.delete": { email?: string | null | undefined };
   "workspace.create": { name?: string | null | undefined; invite_code?: string | null | undefined };
   "workspace.rename": { workspace: string; name?: string | null | undefined; emoji?: string | null | undefined; icon?: string | null | undefined };
-  "workspace.setL4es": { workspace: string; url?: string | null | undefined; wakeToken: string };
+  "workspace.connectL4es": { workspace: string };
+  "workspace.finishL4es": { workspace: string; code: string; state: string; iss?: string | null | undefined };
   "workspace.deleteL4es": { workspace: string };
+  "workspace.addServerless": { workspace: string; size?: string | null | undefined };
+  "workspace.deleteServerless": { workspace: string; id: string; force?: boolean | null | undefined };
   "workspace.setRelays": { workspace: string; relays?: string[] | null | undefined };
   "workspace.setWay": { workspace: string; way: string; on: boolean };
   "workspace.delete": { workspace: string };
@@ -219,34 +232,9 @@ export interface OperationParams {
   "account.removePicture": {  };
   "account.referral": {  };
   "account.claimReferral": { code: string };
-  "admin.me": {  };
-  "admin.createCode": { note?: string | null | undefined; days?: number | null | undefined; beta?: boolean | null | undefined };
-  "admin.revokeCode": { code: string };
-  "admin.setBeta": { user: string; on?: boolean | null | undefined };
-  "admin.setMayCreate": { user: string; on?: boolean | null | undefined };
-  "admin.block": { user: string; on?: boolean | null | undefined };
-  "admin.setPending": { email: string; beta?: boolean | null | undefined; may_create?: boolean | null | undefined };
-  "admin.removePending": { email: string };
-  "admin.deleteWorkspace": { workspace: string };
-  "admin.createWorkspace": { name: string; owners: string[]; members: number; stations: number };
-  "admin.setLimits": { workspace: string; members?: number | null | undefined; stations?: number | null | undefined; reset?: boolean | null | undefined };
-  "admin.addOwners": { workspace: string; emails: string[] };
-  "admin.removeAdded": { workspace: string; email: string };
-  "admin.enroll": { workspace: string; name: string };
-  "admin.feedbackStatus": { id: string; status?: string | null | undefined };
-  "admin.feedbackReply": { id: string; text: string };
-  "admin.relayToken": { name: string; url?: string | null | undefined; target?: string | null | undefined };
-  "admin.relayTokenRevoke": { id: string };
-  "admin.relayPut": { url: string; name: string; target?: string | null | undefined };
-  "admin.relayRemove": { url: string };
-  "admin.createKey": { name: string; days?: number | null | undefined; scopes?: string[] | null | undefined };
-  "admin.revokeKey": { id: string };
-  "admin.hubSet": { url?: string | null | undefined; mode?: string | null | undefined };
-  "admin.hubRotateKey": {  };
-  "admin.workspaceSetHub": { workspace: string; enabled: boolean };
 }
 
-export const UNTRACKED_OPERATIONS = new Set(["account.referral", "admin.me", "chat.relayPeople", "chat.relayPlaces", "chat.skills", "chats.archived", "copies.history", "copies.retirePreview", "drive.folders", "file.peek", "gitIdentity.list", "job.get", "job.log", "link.preview", "login.drop", "machineSessions.list", "machineSessions.read", "memory.get", "profile.fusion", "screen.apps", "screen.chrome", "screen.logs", "screen.settings", "session.transcript", "session.warm", "signin.fill", "slack.createAppUrl", "slack.people", "tools.access", "widget.setState", "widget.state"]);
+export const UNTRACKED_OPERATIONS = new Set(["account.referral", "chat.relayPeople", "chat.relayPlaces", "chat.skills", "chats.archived", "copies.history", "copies.retirePreview", "drive.folders", "file.peek", "gitIdentity.list", "job.get", "job.log", "link.preview", "login.drop", "machineSessions.list", "machineSessions.read", "memory.get", "profile.fusion", "screen.apps", "screen.chrome", "screen.logs", "screen.settings", "session.deletePreview", "session.transcript", "session.warm", "signin.fill", "slack.createAppUrl", "slack.people", "station.interrupted", "tools.access", "widget.setState", "widget.state"]);
 
 type Call = (name: string, params: Record<string, unknown>) => Promise<unknown>;
 
@@ -263,6 +251,7 @@ export function bindStationOperations(call: Call) {
     mcpServersReload: <T = unknown>(params: OperationParams["mcpServers.reload"] = {}) => call("mcpServers.reload", params) as Promise<T>,
     searchSetPersonal: <T = unknown>(params: OperationParams["search.setPersonal"]) => call("search.setPersonal", params) as Promise<T>,
     networkSetCongestion: <T = unknown>(params: OperationParams["network.setCongestion"]) => call("network.setCongestion", params) as Promise<T>,
+    copiesCompact: <T = unknown>(params: OperationParams["copies.compact"] = {}) => call("copies.compact", params) as Promise<T>,
     copiesSetSettings: <T = unknown>(params: OperationParams["copies.setSettings"] = {}) => call("copies.setSettings", params) as Promise<T>,
     copiesTestS3: <T = unknown>(params: OperationParams["copies.testS3"] = {}) => call("copies.testS3", params) as Promise<T>,
     copiesRestore: <T = unknown>(params: OperationParams["copies.restore"]) => call("copies.restore", params) as Promise<T>,
@@ -277,6 +266,7 @@ export function bindStationOperations(call: Call) {
     moveStop: <T = unknown>(params: OperationParams["move.stop"] = {}) => call("move.stop", params) as Promise<T>,
     stationRestart: <T = unknown>(params: OperationParams["station.restart"] = {}) => call("station.restart", params) as Promise<T>,
     stationSwitchToMonoid: <T = unknown>(params: OperationParams["station.switchToMonoid"] = {}) => call("station.switchToMonoid", params) as Promise<T>,
+    stationInterrupted: <T = unknown>(params: OperationParams["station.interrupted"] = {}) => call("station.interrupted", params) as Promise<T>,
     stationResumeInterrupted: <T = unknown>(params: OperationParams["station.resumeInterrupted"] = {}) => call("station.resumeInterrupted", params) as Promise<T>,
     stationDismissInterrupted: <T = unknown>(params: OperationParams["station.dismissInterrupted"] = {}) => call("station.dismissInterrupted", params) as Promise<T>,
     contextSetAfresh: <T = unknown>(params: OperationParams["context.setAfresh"] = {}) => call("context.setAfresh", params) as Promise<T>,
@@ -288,6 +278,7 @@ export function bindStationOperations(call: Call) {
     sessionCompact: <T = unknown>(params: OperationParams["session.compact"]) => call("session.compact", params) as Promise<T>,
     sessionClear: <T = unknown>(params: OperationParams["session.clear"]) => call("session.clear", params) as Promise<T>,
     sessionDelete: <T = unknown>(params: OperationParams["session.delete"]) => call("session.delete", params) as Promise<T>,
+    sessionDeletePreview: <T = unknown>(params: OperationParams["session.deletePreview"]) => call("session.deletePreview", params) as Promise<T>,
     sessionSettings: <T = unknown>(params: OperationParams["session.settings"]) => call("session.settings", params) as Promise<T>,
     chatArchive: <T = unknown>(params: OperationParams["chat.archive"]) => call("chat.archive", params) as Promise<T>,
     chatKeep: <T = unknown>(params: OperationParams["chat.keep"]) => call("chat.keep", params) as Promise<T>,
@@ -295,7 +286,6 @@ export function bindStationOperations(call: Call) {
     chatMute: <T = unknown>(params: OperationParams["chat.mute"]) => call("chat.mute", params) as Promise<T>,
     chatRename: <T = unknown>(params: OperationParams["chat.rename"] = {}) => call("chat.rename", params) as Promise<T>,
     chatRegenerateTitle: <T = unknown>(params: OperationParams["chat.regenerateTitle"]) => call("chat.regenerateTitle", params) as Promise<T>,
-    chatSelectionIntent: <T = unknown>(params: OperationParams["chat.selectionIntent"]) => call("chat.selectionIntent", params) as Promise<T>,
     chatPin: <T = unknown>(params: OperationParams["chat.pin"]) => call("chat.pin", params) as Promise<T>,
     chatRelayPlaces: <T = unknown>(params: OperationParams["chat.relayPlaces"]) => call("chat.relayPlaces", params) as Promise<T>,
     chatRelay: <T = unknown>(params: OperationParams["chat.relay"]) => call("chat.relay", params) as Promise<T>,
@@ -353,6 +343,12 @@ export function bindStationOperations(call: Call) {
     weixinVerify: <T = unknown>(params: OperationParams["weixin.verify"]) => call("weixin.verify", params) as Promise<T>,
     weixinCancelRegistration: <T = unknown>(params: OperationParams["weixin.cancelRegistration"]) => call("weixin.cancelRegistration", params) as Promise<T>,
     weixinCreateConnect: <T = unknown>(params: OperationParams["weixin.createConnect"]) => call("weixin.createConnect", params) as Promise<T>,
+    telegramVerify: <T = unknown>(params: OperationParams["telegram.verify"]) => call("telegram.verify", params) as Promise<T>,
+    telegramCreateConnect: <T = unknown>(params: OperationParams["telegram.createConnect"]) => call("telegram.createConnect", params) as Promise<T>,
+    telegramPair: <T = unknown>(params: OperationParams["telegram.pair"]) => call("telegram.pair", params) as Promise<T>,
+    telegramCancelPairing: <T = unknown>(params: OperationParams["telegram.cancelPairing"]) => call("telegram.cancelPairing", params) as Promise<T>,
+    telegramUnbind: <T = unknown>(params: OperationParams["telegram.unbind"]) => call("telegram.unbind", params) as Promise<T>,
+    telegramSetToken: <T = unknown>(params: OperationParams["telegram.setToken"]) => call("telegram.setToken", params) as Promise<T>,
     commaCreateConnect: <T = unknown>(params: OperationParams["comma.createConnect"]) => call("comma.createConnect", params) as Promise<T>,
     groupCreateConnect: <T = unknown>(params: OperationParams["group.createConnect"]) => call("group.createConnect", params) as Promise<T>,
     slackVerify: <T = unknown>(params: OperationParams["slack.verify"] = {}) => call("slack.verify", params) as Promise<T>,
@@ -421,6 +417,8 @@ export function bindStationOperations(call: Call) {
     signinDeny: <T = unknown>(params: OperationParams["signin.deny"]) => call("signin.deny", params) as Promise<T>,
     memoryGet: <T = unknown>(params: OperationParams["memory.get"] = {}) => call("memory.get", params) as Promise<T>,
     memoryPut: <T = unknown>(params: OperationParams["memory.put"]) => call("memory.put", params) as Promise<T>,
+    memoryCreate: <T = unknown>(params: OperationParams["memory.create"]) => call("memory.create", params) as Promise<T>,
+    memoryDelete: <T = unknown>(params: OperationParams["memory.delete"]) => call("memory.delete", params) as Promise<T>,
     processEnd: <T = unknown>(params: OperationParams["process.end"]) => call("process.end", params) as Promise<T>,
     softwareUpdate: <T = unknown>(params: OperationParams["software.update"] = {}) => call("software.update", params) as Promise<T>,
     softwareUninstall: <T = unknown>(params: OperationParams["software.uninstall"]) => call("software.uninstall", params) as Promise<T>,
@@ -452,8 +450,11 @@ export function bindCloudOperations(call: Call) {
   return {
     workspaceCreate: <T = unknown>(params: OperationParams["workspace.create"] = {}) => call("workspace.create", params) as Promise<T>,
     workspaceRename: <T = unknown>(params: OperationParams["workspace.rename"]) => call("workspace.rename", params) as Promise<T>,
-    workspaceSetL4es: <T = unknown>(params: OperationParams["workspace.setL4es"]) => call("workspace.setL4es", params) as Promise<T>,
+    workspaceConnectL4es: <T = unknown>(params: OperationParams["workspace.connectL4es"]) => call("workspace.connectL4es", params) as Promise<T>,
+    workspaceFinishL4es: <T = unknown>(params: OperationParams["workspace.finishL4es"]) => call("workspace.finishL4es", params) as Promise<T>,
     workspaceDeleteL4es: <T = unknown>(params: OperationParams["workspace.deleteL4es"]) => call("workspace.deleteL4es", params) as Promise<T>,
+    workspaceAddServerless: <T = unknown>(params: OperationParams["workspace.addServerless"]) => call("workspace.addServerless", params) as Promise<T>,
+    workspaceDeleteServerless: <T = unknown>(params: OperationParams["workspace.deleteServerless"]) => call("workspace.deleteServerless", params) as Promise<T>,
     workspaceSetRelays: <T = unknown>(params: OperationParams["workspace.setRelays"]) => call("workspace.setRelays", params) as Promise<T>,
     workspaceSetWay: <T = unknown>(params: OperationParams["workspace.setWay"]) => call("workspace.setWay", params) as Promise<T>,
     workspaceDelete: <T = unknown>(params: OperationParams["workspace.delete"]) => call("workspace.delete", params) as Promise<T>,
@@ -476,30 +477,5 @@ export function bindCloudOperations(call: Call) {
     accountRemovePicture: <T = unknown>(params: OperationParams["account.removePicture"] = {}) => call("account.removePicture", params) as Promise<T>,
     accountReferral: <T = unknown>(params: OperationParams["account.referral"] = {}) => call("account.referral", params) as Promise<T>,
     accountClaimReferral: <T = unknown>(params: OperationParams["account.claimReferral"]) => call("account.claimReferral", params) as Promise<T>,
-    adminMe: <T = unknown>(params: OperationParams["admin.me"] = {}) => call("admin.me", params) as Promise<T>,
-    adminCreateCode: <T = unknown>(params: OperationParams["admin.createCode"] = {}) => call("admin.createCode", params) as Promise<T>,
-    adminRevokeCode: <T = unknown>(params: OperationParams["admin.revokeCode"]) => call("admin.revokeCode", params) as Promise<T>,
-    adminSetBeta: <T = unknown>(params: OperationParams["admin.setBeta"]) => call("admin.setBeta", params) as Promise<T>,
-    adminSetMayCreate: <T = unknown>(params: OperationParams["admin.setMayCreate"]) => call("admin.setMayCreate", params) as Promise<T>,
-    adminBlock: <T = unknown>(params: OperationParams["admin.block"]) => call("admin.block", params) as Promise<T>,
-    adminSetPending: <T = unknown>(params: OperationParams["admin.setPending"]) => call("admin.setPending", params) as Promise<T>,
-    adminRemovePending: <T = unknown>(params: OperationParams["admin.removePending"]) => call("admin.removePending", params) as Promise<T>,
-    adminDeleteWorkspace: <T = unknown>(params: OperationParams["admin.deleteWorkspace"]) => call("admin.deleteWorkspace", params) as Promise<T>,
-    adminCreateWorkspace: <T = unknown>(params: OperationParams["admin.createWorkspace"]) => call("admin.createWorkspace", params) as Promise<T>,
-    adminSetLimits: <T = unknown>(params: OperationParams["admin.setLimits"]) => call("admin.setLimits", params) as Promise<T>,
-    adminAddOwners: <T = unknown>(params: OperationParams["admin.addOwners"]) => call("admin.addOwners", params) as Promise<T>,
-    adminRemoveAdded: <T = unknown>(params: OperationParams["admin.removeAdded"]) => call("admin.removeAdded", params) as Promise<T>,
-    adminEnroll: <T = unknown>(params: OperationParams["admin.enroll"]) => call("admin.enroll", params) as Promise<T>,
-    adminFeedbackStatus: <T = unknown>(params: OperationParams["admin.feedbackStatus"]) => call("admin.feedbackStatus", params) as Promise<T>,
-    adminFeedbackReply: <T = unknown>(params: OperationParams["admin.feedbackReply"]) => call("admin.feedbackReply", params) as Promise<T>,
-    adminRelayToken: <T = unknown>(params: OperationParams["admin.relayToken"]) => call("admin.relayToken", params) as Promise<T>,
-    adminRelayTokenRevoke: <T = unknown>(params: OperationParams["admin.relayTokenRevoke"]) => call("admin.relayTokenRevoke", params) as Promise<T>,
-    adminRelayPut: <T = unknown>(params: OperationParams["admin.relayPut"]) => call("admin.relayPut", params) as Promise<T>,
-    adminRelayRemove: <T = unknown>(params: OperationParams["admin.relayRemove"]) => call("admin.relayRemove", params) as Promise<T>,
-    adminCreateKey: <T = unknown>(params: OperationParams["admin.createKey"]) => call("admin.createKey", params) as Promise<T>,
-    adminRevokeKey: <T = unknown>(params: OperationParams["admin.revokeKey"]) => call("admin.revokeKey", params) as Promise<T>,
-    adminHubSet: <T = unknown>(params: OperationParams["admin.hubSet"] = {}) => call("admin.hubSet", params) as Promise<T>,
-    adminHubRotateKey: <T = unknown>(params: OperationParams["admin.hubRotateKey"] = {}) => call("admin.hubRotateKey", params) as Promise<T>,
-    adminWorkspaceSetHub: <T = unknown>(params: OperationParams["admin.workspaceSetHub"]) => call("admin.workspaceSetHub", params) as Promise<T>,
   };
 }

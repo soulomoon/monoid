@@ -15,6 +15,8 @@ import { frame } from "../mesh/screens.ts";
 import { readOnly, type Viewer } from "../mesh/credential.ts";
 import type { Stream } from "../mesh/native.ts";
 import { writeLine } from "../mesh/wire.ts";
+import { refusalFields } from "../api/request.ts";
+import { CodedRefusal, type NoticeCode, code } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import { wall } from "../ops/fibers.ts";
 import { type Ended, type Out, type TerminalLink, pastScreen } from "./link.ts";
@@ -160,7 +162,7 @@ export class Terminals {
   }
 
   async open(o: Opening): Promise<Terminal> {
-    if ([...this.#terminals.values()].filter((t) => !t.link.over).length >= MOST) throw new TerminalRefused(429, `a station keeps ${MOST} terminals at most: end one first`);
+    if ([...this.#terminals.values()].filter((t) => !t.link.over).length >= MOST) throw new TerminalRefused(429, `a station keeps ${MOST} terminals at most: end one first`, code("station.refused.terminal.limit", { limit: MOST }));
     const cwd = o.cwd ?? (o.chat ? this.#deps.chatDir(o.chat) : undefined) ?? this.#deps.home;
     const id = this.#deps.newId();
     const at = wall.now();
@@ -206,9 +208,9 @@ export class Terminals {
 
   /// A view of a terminal, for as long as its stream lasts.
   async answer(stream: Stream, carry: Buffer, head: any, viewer: Viewer): Promise<void> {
-    const refuse = async (status: number, error: string) => {
+    const refuse = async (status: number, error: string, errorCode?: NoticeCode) => {
       await writeLine(stream, { status, headers: { "content-type": "application/json" } });
-      await stream.write(Buffer.from(JSON.stringify({ error })));
+      await stream.write(Buffer.from(JSON.stringify(refusalFields(error, errorCode))));
       await stream.finish();
     };
     const method = typeof head.method === "string" ? head.method.toUpperCase() : "GET";
@@ -224,12 +226,12 @@ export class Terminals {
       try {
         t = await this.open({ cols: ask.cols, rows: ask.rows, ...(ask.cwd ? { cwd: ask.cwd } : {}), ...(ask.chat ? { chat: ask.chat } : {}), by: name, byEmail: viewer.email, workspace: viewer.workspace });
       } catch (error) {
-        return refuse(error instanceof TerminalRefused ? error.status : 503, (error as Error).message);
+        return error instanceof TerminalRefused ? refuse(error.status, error.message, error.errorCode) : refuse(503, (error as Error).message);
       }
     } else {
       t = this.#terminals.get(decodeURIComponent(found[1]!));
       if (t !== undefined && t.workspace !== viewer.workspace) t = undefined;
-      if (t === undefined) return refuse(404, "no such terminal: it ended, or the station was set up anew");
+      if (t === undefined) return refuse(404, "no such terminal: it ended, or the station was set up anew", code("station.refused.terminal.gone"));
     }
     const terminal = t;
     // Whether it types: asked and let (not read-only); it takes the terminal from another only when asked to (接管), or
@@ -352,10 +354,10 @@ export class Terminals {
   }
 }
 
-export class TerminalRefused extends Error {
+export class TerminalRefused extends CodedRefusal {
   readonly status: number;
-  constructor(status: number, message: string) {
-    super(message);
+  constructor(status: number, message: string, errorCode?: NoticeCode) {
+    super(message, errorCode !== undefined ? { errorCode } : {});
     this.status = status;
   }
 }

@@ -4,7 +4,7 @@
 // `cancels=h`) and checked against the rules (rules/src/lock/roster.mbt) before anything is signed. Pure: what is
 // signed, kept and brought is the caller's (personal-lock.ts `say`, views/lock.ts).
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../rules/js/rules.js";
+import * as rules from "./rules-frozen.js";
 import { type Entry, entryHash } from "./lock.ts";
 import { bodyHash, fold, wsTag } from "./lock-moved.ts";
 import { crypto, personOf } from "./personal-lock.ts";

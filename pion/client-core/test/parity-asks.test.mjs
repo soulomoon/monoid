@@ -65,8 +65,8 @@ class Rpc {
     this.queue = [];
     this.stderr = "";
     this.proc.stderr.on("data", (d) => (this.stderr += d));
-    this.proc.stdout.on("data", (chunk) => {
-      this.buf += chunk.toString("utf8");
+    this.proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+      this.buf += chunk;
       let nl;
       while ((nl = this.buf.indexOf("\n")) >= 0) {
         const line = this.buf.slice(0, nl);
@@ -94,14 +94,18 @@ let bin;
 const counts = { words: 0, deltas: 0, update: 0, item: 0, value: 0, brings: 0, device: 0, pure: 0 };
 
 before(() => {
-  bin = path.join(os.tmpdir(), `pion-asks-parity-${process.pid}`);
-  execFileSync(pioncBin, ["build", "-o", bin, "pion/client-core/packages/parity_cli"], { cwd: repoRoot, stdio: "pipe" });
+  // (one build shared by the suites a run takes together, `PION_PARITY_BIN`, else its own)
+  if (process.env.PION_PARITY_BIN) bin = process.env.PION_PARITY_BIN;
+  else {
+    bin = path.join(os.tmpdir(), `pion-asks-parity-${process.pid}`);
+    execFileSync(pioncBin, ["build", "-o", bin, "pion/client-core/packages/parity_cli"], { cwd: repoRoot, stdio: "pipe" });
+  }
   rpc = new Rpc(bin);
 });
 
 after(() => {
   rpc?.close();
-  if (bin) execFileSync("rm", ["-f", bin]);
+  if (bin && bin !== process.env.PION_PARITY_BIN) execFileSync("rm", ["-f", bin]);
   console.log("asks parity checks (0 diffs):", counts, "reached:", { ...taken, whys: [...taken.whys] });
 });
 

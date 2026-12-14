@@ -125,7 +125,7 @@ done
 project=$(pwd -P | /usr/bin/sed 's/[^A-Za-z0-9]/-/g')
 transcript="$CLAUDE_CONFIG_DIR/projects/$project/$sid.jsonl"
 /bin/mkdir -p "$CLAUDE_CONFIG_DIR/projects/$project"
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
 tok="$STILLFAIL_MCP_TOKEN"
 say() { printf '%s\\n' "$1"; }
 while IFS= read -r line; do

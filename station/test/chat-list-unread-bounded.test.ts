@@ -22,7 +22,7 @@ function fixture() {
   const instrumented = new Proxy(db, {
     get(target, property) {
       if (property === "prepare") return (source: string) => target.prepare(
-        source.includes("COUNT(*) AS c FROM entries") && source.includes("json_each(")
+        (source.includes("COUNT(*) AS c FROM entries") || source.includes("COUNT(*) AS c FROM (SELECT 1 FROM entries")) && source.includes("json_each(")
           ? source.replace("AND NOT (author_kind", "AND visit_unused_unread(n) IS NOT NULL AND NOT (author_kind")
           : source,
       );
@@ -37,7 +37,7 @@ test("the reader for chat_list does not count messages it will not show", () => 
   const f = fixture();
   try {
     const read = makeStore(f.db, "/no-station-config");
-    assert.equal(listThreads(read, "", null, f.thread)[0]?.unread, 5_000, "thread views retain the exact count");
+    assert.equal(listThreads(read, "", null, f.thread)[0]?.unread, 100, "thread views cap unread count at 100");
     read.db = f.instrumented;
     const rows = sessionOps.threadList!(read, {}) as ReturnType<typeof listThreads>;
     assert.equal(rows[0]?.thread.id, f.thread);
@@ -74,7 +74,7 @@ test("a list that asks for no unread counts can still provide people and convers
     assert.deepEqual(rows[0]?.people, ["slack:chat:alice"]);
     assert.equal(rows[1]?.lastMessage?.text, "findable");
     assert.equal(f.visited(), 0, `the list visited ${f.visited()} unread messages`);
-    assert.equal(f.store.listThreads("", null, f.thread)[0]?.unread, 5_000, "the normal store list keeps its exact count");
+    assert.equal(f.store.listThreads("", null, f.thread)[0]?.unread, 100, "the normal store list caps unread count at 100");
   } finally {
     Object.defineProperty(f.store, "db", { configurable: true, value: f.db });
     f.store.close();

@@ -117,7 +117,10 @@ export class Status {
   readonly #waited: Waited | null;
   #next = 0;
   readonly #waits = new Map<number, Wait>();
+  /// Bytes received in the last `RATE_WINDOW_MS`, as `[at, n]`, from `#receivedHead` on: what went out of the window
+  /// is stepped over rather than shifted off, and given back once it is half the array.
   #received: [number, number][] = [];
+  #receivedHead = 0;
   readonly #sockets = new Map<string, Down>();
   /// What each account's database says (data.ts): no room, written by a newer core, held by another process.
   #db = new Map<string, { kind: string; detail: string | null }>();
@@ -177,7 +180,19 @@ export class Status {
       if (w) w.bytes += n;
     }
     this.#received.push([now, n]);
-    while (this.#received.length > 0 && now - this.#received[0][0] > RATE_WINDOW_MS) this.#received.shift();
+    while (this.#receivedHead < this.#received.length && now - this.#received[this.#receivedHead][0] > RATE_WINDOW_MS) this.#receivedHead++;
+    if (this.#receivedHead === this.#received.length) {
+      this.#received.length = 0;
+      this.#receivedHead = 0;
+    } else if (this.#receivedHead >= 64 && this.#receivedHead * 2 >= this.#received.length) {
+      this.#received = this.#received.slice(this.#receivedHead);
+      this.#receivedHead = 0;
+    }
+  }
+
+  /// How many samples of bytes received are held, those stepped over included (tests).
+  receivedHeld(): number {
+    return this.#received.length;
   }
 
   end(id: number): void {
@@ -279,8 +294,11 @@ export class Status {
       if (take !== "all" && !("relay" in w.place)) continue;
       into.slow.push({ place: this.#placeName(w.place, label), what: w.what, connecting: w.connecting, age: now - w.since, bytes: w.bytes });
     }
-    if (this.#received.length > 0) into.window = Math.max(into.window, Math.min(Math.max(now - this.#received[0][0], 1_000), RATE_WINDOW_MS));
-    into.recent += this.#received.filter(([at]) => now - at <= RATE_WINDOW_MS).reduce((s, [, n]) => s + n, 0);
+    const received = this.#received;
+    if (this.#receivedHead < received.length) into.window = Math.max(into.window, Math.min(Math.max(now - received[this.#receivedHead][0], 1_000), RATE_WINDOW_MS));
+    let recent = 0;
+    for (let i = this.#receivedHead; i < received.length; i++) if (now - received[i][0] <= RATE_WINDOW_MS) recent += received[i][1];
+    into.recent += recent;
   }
 }
 

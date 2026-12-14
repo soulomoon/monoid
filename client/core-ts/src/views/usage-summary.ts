@@ -28,6 +28,7 @@ function placeName(place: string): string {
   if (place === "slack") return "Slack";
   if (place === "feishu") return t("core-views.usage.summary.feishu");
   if (place === "weixin") return t("core-views.usage.summary.weixin");
+  if (place === "telegram") return t("core-views.usage.summary.telegram");
   return place;
 }
 
@@ -145,41 +146,88 @@ export function usageSummary(sources: Source[], now: number, offset: number, tit
     { label: t("core-views.usage.summary.stations"), value: String(byStation.length) },
   ];
   // the year: 52 weeks of days, Sunday first, the last week today's (Codex's chart_start); a day after today none
+  const totalDays = WEEKS * WEEK_DAYS;
   const start = plus(today, -weekday(today) - (WEEKS - 1) * WEEK_DAYS);
-  const values: number[] = [];
-  for (let i = 0; i < WEEKS * WEEK_DAYS; i++) values.push(byDay.get(plus(start, i)) ?? 0);
-  const most = Math.max(0, ...values);
+  const startMs = Date.UTC(Number(start.slice(0, 4)), Number(start.slice(5, 7)) - 1, Number(start.slice(8, 10)));
+  const calDays: string[] = new Array(totalDays);
+  const values: number[] = new Array(totalDays);
+  let most = 0;
+  for (let i = 0; i < totalDays; i++) {
+    const day = localDay(startMs + i * DAY_MS, 0);
+    calDays[i] = day;
+    const v = byDay.get(day) ?? 0;
+    values[i] = v;
+    if (v > most) most = v;
+  }
   const unknown = missing > 0 || incompleteTokens > 0;
   // The cutover day can contain earlier, unrecorded calls. Later days have full coverage only if every station
   // supplies a complete history or a known cutover; a missing station makes every day uncertain.
-  const unknownDays = values.map((_, i) => {
-    const day = plus(start, i);
-    return day <= today && (unknownAllDays || (lastIncompleteDay !== null && day <= lastIncompleteDay));
-  });
-  const cells = values.map((v, i) => (plus(start, i) > today || (unknownDays[i] && v === 0) ? -1 : level(v, most)));
-  const weeks: number[] = [];
-  for (let w = 0; w < WEEKS; w++) weeks.push(values.slice(w * WEEK_DAYS, (w + 1) * WEEK_DAYS).reduce((a, b) => a + b, 0));
-  const running: number[] = [];
-  weeks.reduce((sum, v) => (running.push(sum + v), sum + v), 0);
-  const tallest = Math.max(0, ...weeks);
-  const top = running[running.length - 1] ?? 0;
+  const unknownDays: boolean[] = new Array(totalDays);
+  const cells: number[] = new Array(totalDays);
+  for (let i = 0; i < totalDays; i++) {
+    const day = calDays[i]!;
+    const afterToday = day > today;
+    const u = !afterToday && (unknownAllDays || (lastIncompleteDay !== null && day <= lastIncompleteDay));
+    unknownDays[i] = u;
+    const v = values[i]!;
+    cells[i] = afterToday || (u && v === 0) ? -1 : level(v, most);
+  }
+  const weeks: number[] = new Array(WEEKS);
+  const running: number[] = new Array(WEEKS);
+  const weekHasUnknown: boolean[] = new Array(WEEKS);
+  const runningHasUnknown: boolean[] = new Array(WEEKS);
+  let tallest = 0;
+  let runningSum = 0;
+  let anyUnknownSoFar = false;
+  for (let w = 0; w < WEEKS; w++) {
+    let wSum = 0;
+    let wUnk = false;
+    const base = w * WEEK_DAYS;
+    for (let d = 0; d < WEEK_DAYS; d++) {
+      wSum += values[base + d]!;
+      if (unknownDays[base + d]) wUnk = true;
+    }
+    weeks[w] = wSum;
+    if (wSum > tallest) tallest = wSum;
+    runningSum += wSum;
+    running[w] = runningSum;
+    weekHasUnknown[w] = wUnk;
+    if (wUnk) anyUnknownSoFar = true;
+    runningHasUnknown[w] = anyUnknownSoFar;
+  }
+  const top = running[WEEKS - 1] ?? 0;
   // each month's name over the week its first days are in (Codex's month_labels)
   const months: J[] = [];
   const names = t("core-views.usage.summary.months").split(",");
   for (let w = 0; w < WEEKS; w++) {
-    const day = plus(start, w * WEEK_DAYS);
+    const day = calDays[w * WEEK_DAYS]!;
     if (Number(day.slice(8, 10)) <= 7) months.push({ week: w, label: names[Number(day.slice(5, 7)) - 1] ?? "" });
   }
-  const year = values.some((v) => v > 0);
+  const year = most > 0;
   // what each is, said as the pointer rests on it: a day its date and tokens, a week its first day and tokens, the
   // running total as of the week's last day so far
-  const tokens = (n: number) => (n > 0 ? t("core-views.usage.summary.tokens", { n: count(n) }) : t("core-views.usage.summary.no_tokens"));
-  const tips = values.map((v, i) => (plus(start, i) > today ? "" : t("core-views.usage.summary.day_tip", { date: format.monthDayOf(plus(start, i)), tokens: unknownDays[i] && v === 0 ? t("core-views.usage.summary.unknown") : tokens(v) })));
-  const weekTips = weeks.map((v, w) => t("core-views.usage.summary.week_tip", { date: format.monthDayOf(plus(start, w * WEEK_DAYS)), tokens: unknownDays.slice(w * WEEK_DAYS, (w + 1) * WEEK_DAYS).some(Boolean) && v === 0 ? t("core-views.usage.summary.unknown") : tokens(v) }));
-  const runningTips = running.map((v, w) => {
-    const last = plus(start, w * WEEK_DAYS + WEEK_DAYS - 1);
-    return t("core-views.usage.summary.running_tip", { date: format.monthDayOf(last > today ? today : last), tokens: unknownDays.slice(0, (w + 1) * WEEK_DAYS).some(Boolean) && v === 0 ? t("core-views.usage.summary.unknown") : tokens(v) });
-  });
+  const noTokensLabel = t("core-views.usage.summary.no_tokens");
+  const unknownLabel = t("core-views.usage.summary.unknown");
+  const tokens = (n: number) => (n > 0 ? t("core-views.usage.summary.tokens", { n: count(n) }) : noTokensLabel);
+  const tips: string[] = new Array(totalDays);
+  for (let i = 0; i < totalDays; i++) {
+    const day = calDays[i]!;
+    if (day > today) {
+      tips[i] = "";
+    } else {
+      const v = values[i]!;
+      tips[i] = t("core-views.usage.summary.day_tip", { date: format.monthDayOf(day), tokens: unknownDays[i] && v === 0 ? unknownLabel : tokens(v) });
+    }
+  }
+  const weekTips: string[] = new Array(WEEKS);
+  const runningTips: string[] = new Array(WEEKS);
+  for (let w = 0; w < WEEKS; w++) {
+    const v = weeks[w]!;
+    weekTips[w] = t("core-views.usage.summary.week_tip", { date: format.monthDayOf(calDays[w * WEEK_DAYS]!), tokens: weekHasUnknown[w] && v === 0 ? unknownLabel : tokens(v) });
+    const rv = running[w]!;
+    const last = calDays[w * WEEK_DAYS + WEEK_DAYS - 1]!;
+    runningTips[w] = t("core-views.usage.summary.running_tip", { date: format.monthDayOf(last > today ? today : last), tokens: runningHasUnknown[w] && rv === 0 ? unknownLabel : tokens(rv) });
+  }
   byStation.sort((x, y) => y[1] - x[1]);
   const placed = [...places].sort((x, y) => y[1] - x[1]);
   const partial = [

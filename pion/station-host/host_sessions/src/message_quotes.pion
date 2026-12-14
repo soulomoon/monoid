@@ -14,63 +14,92 @@ import "station_store"
 // `station/src/api/routes/hub.ts:797-833`). Unprepared threads prepare `card_posts`
 // asynchronously on `WaitPool` via `ReadIndexBuilder`, never blocking the sessions actor.
 
-let CARD_POSTS_WAITERS : Mutex[Map[Int64, (Result[Unit, String]) -> Unit]] = Mutex::new(Map::new())
-let CARD_POSTS_NEXT_ID : AtomicInt = AtomicInt::new(1)
+let MESSAGE_PREP_WAITERS : Mutex[Map[Int64, (Result[String, String]) -> Unit]] = Mutex::new(Map::new())
+let MESSAGE_PREP_NEXT_ID : AtomicInt = AtomicInt::new(1)
 
-pub struct CardPostsPrepJob {
+pub struct MessagePrepJob {
   data : String
-  thread : Int64
+  cards : Option[Int64]
+  files : String
+  flight : PosterFlight
+  deadline : Int64
   req_id : Int64
   box : host_runtime::Mailbox[Request]
   stop : host_runtime::CancelToken
   cancel : host_runtime::CancelToken
 }
 
-fn CardPostsPrepJob::run(self : CardPostsPrepJob) -> Unit {
-  let res = prepare_card_posts_off_actor(self.data, self.thread, self.stop, self.cancel)
-  if self.box.send(Request::CardPostsPrepared(self.req_id, res)) {
+fn MessagePrepJob::prepare(self : MessagePrepJob, w : World) -> Result[String, String] {
+  if let Some(thread) = self.cards {
+    prepare_card_posts_off_actor(self.data, thread, self.stop, self.cancel)?
+  }
+  if self.files == "" { return Ok("") }
+  let token = host_runtime::CancelToken::any(self.stop, self.cancel)
+  if host_runtime::cancelled(token) { return Err("cancelled") }
+  let items = match base_codec::json_parse(self.files) { Ok(Arr(xs)) => xs; _ => return Ok("") }
+  prepare_video_posts(self.data, items, Some(poster_work(w, token, self.flight, self.deadline)), false)
+  Ok(base_codec::json_stringify(base_codec::json_arr(items)))
+}
+
+fn MessagePrepJob::run(self : MessagePrepJob, w : World) -> Unit {
+  self.complete(self.prepare(w))
+}
+
+fn MessagePrepJob::complete(self : MessagePrepJob, res : Result[String, String]) -> Unit {
+  if self.box.send(Request::MessagePrepared(self.req_id, res)) {
     wake()
   } else {
-    let m = CARD_POSTS_WAITERS.lock()
-    let _ = m.remove(self.req_id)
-    CARD_POSTS_WAITERS.unlock()
+    // A closed actor cannot run the continuation. Only the error arm replies here.
+    finish_message_prep(self.req_id, Err("station stopping"))
   }
 }
 
-fn finish_card_posts_prep(req_id : Int64, res : Result[Unit, String]) -> Unit {
-  let m = CARD_POSTS_WAITERS.lock()
+fn finish_message_prep(req_id : Int64, res : Result[String, String]) -> Unit {
+  let m = MESSAGE_PREP_WAITERS.lock()
   let cb = m.get(req_id)
   if cb.is_some() { let _ = m.remove(req_id) }
-  CARD_POSTS_WAITERS.unlock()
+  MESSAGE_PREP_WAITERS.unlock()
   match cb {
     Some(f) => f(res)
     None => ()
   }
 }
 
-fn submit_card_posts_prep(
+fn submit_message_prep(
   owner : TurnOwner,
   pool : WaitPool,
-  thread : Int64,
+  db : sql_db::Db,
+  thread : String,
+  body : String,
   cancel : host_runtime::CancelToken,
-  on_done : (Result[Unit, String]) -> Unit,
+  on_done : (Result[String, String]) -> Unit,
 ) -> Bool {
-  let id = CARD_POSTS_NEXT_ID.fetch_add(1).to_int64()
-  let m = CARD_POSTS_WAITERS.lock()
-  m.set(id, on_done)
-  CARD_POSTS_WAITERS.unlock()
-  let job = Job::PrepareCardPosts(CardPostsPrepJob::{
+  let (tid, parsed) = match message_prep_input(thread, body) { Some(pair) => pair; None => return false }
+  let cards = message_card_prep(db, tid, parsed)
+  // Skip optional work before moving any uploads. submit checks again atomically.
+  let busy = pool.held.load() >= pool.threads || !pool.has_room()
+  let files = if busy { "" } else { message_video_files(db, owner.data, tid, prop(parsed, "attachments")) }
+  if cards.is_none() && files == "" { return false }
+  let id = MESSAGE_PREP_NEXT_ID.fetch_add(1).to_int64()
+  let m = MESSAGE_PREP_WAITERS.lock()
+  m.set(id, fn(result : Result[String, String]) -> Unit {
+    if host_runtime::cancelled(owner.stop) || host_runtime::cancelled(cancel) { on_done(Err("cancelled")) } else { on_done(result) }
+  })
+  MESSAGE_PREP_WAITERS.unlock()
+  let job = Job::PrepareMessage(MessagePrepJob::{
     data: owner.data,
-    thread: thread,
+    cards, files, flight: pool.poster_flight, deadline: clock_monotonic_us() + POST_VIDEO_US,
     req_id: id,
     box: owner.box,
     stop: owner.stop,
     cancel: cancel,
   })
-  if pool.submit(job) { return true }
-  let m2 = CARD_POSTS_WAITERS.lock()
+  if pool.submit(job, immediate=cards.is_none()) { return true }
+  let m2 = MESSAGE_PREP_WAITERS.lock()
   let _ = m2.remove(id)
-  CARD_POSTS_WAITERS.unlock()
+  MESSAGE_PREP_WAITERS.unlock()
+  // Card validation is required. If only a poster was requested, send without it.
+  if cards.is_some() { on_done(Err("the station is busy; try again shortly")); return true }
   false
 }
 
@@ -142,13 +171,16 @@ fn sanitize_client_header(raw : base_codec::Json) -> Option[String] {
   if out == "" { None } else { Some(out) }
 }
 
-fn parse_message_quotes(w : World, data : String, given : base_codec::Json) -> (Option[String], Int) {
+fn parse_message_quotes(w : World, data : String, given : base_codec::Json) -> Result[(Option[String], Int), String] {
   let default_author = host_upkeep::config_lang(w, data).tr("station.quote.author", [])
-  let quotes = reader_serve::quotes_of(Some(js_json::jval_from_json(given)), default_author=default_author)
+  let quotes = match reader_serve::quotes_of(Some(js_json::jval_from_json(given)), default_author=default_author) {
+    Ok(qs) => qs
+    Err(e) => return Err(e)
+  }
   if quotes.length() == 0 {
-    (None, 0)
+    Ok((None, 0))
   } else {
-    (Some(js_json::stringify(js_json::JValue::Arr(quotes))), quotes.length())
+    Ok((Some(js_json::stringify(js_json::JValue::Arr(quotes))), quotes.length()))
   }
 }
 
@@ -231,12 +263,27 @@ fn check_quoted_card_option(
 }
 
 fn message_needs_card_posts_prep(db : sql_db::Db, thread_str : String, body : String) -> Option[Int64] {
+  let (tid, parsed) = message_prep_input(thread_str, body)?
+  message_card_prep(db, tid, parsed)
+}
+
+// Leave oversized requests to the existing 400 response, before moving uploads or queuing work.
+fn message_prep_input(thread_str : String, body : String) -> Option[(Int64, base_codec::Json)] {
   let tid = match sql_db::parse_int64_strict(thread_str) { Some(i) if i > 0L => i; _ => return None }
-  let raw_quotes = match base_codec::json_parse(body) {
-    Ok(j) => base_codec::json_get(j, "quotes").unwrap_or(base_codec::json_null())
+  let parsed = match base_codec::json_parse(body) {
+    Ok(j) => j
     Err(_) => return None
   }
-  if !has_named_quote(raw_quotes) { return None }
+  let raw_quotes = base_codec::json_get(parsed, "quotes").unwrap_or(base_codec::json_null())
+  match raw_quotes {
+    Arr(xs) if xs.length() > reader_serve::MAX_QUOTES => return None
+    _ => ()
+  }
+  Some((tid, parsed))
+}
+
+fn message_card_prep(db : sql_db::Db, tid : Int64, parsed : base_codec::Json) -> Option[Int64] {
+  if !has_named_quote(prop(parsed, "quotes")) { return None }
   match station_store::pending_card_header_if_ready(db, tid) {
     Ok(station_store::PendingCardHeader::NotReady) => Some(tid)
     _ => None
@@ -256,24 +303,16 @@ fn command_message_async(
   pending : host_http::Pending,
 ) -> Option[host_http::Reply] {
   let ws = home_workspace(w, owner.data).unwrap_or("")
-  match message_needs_card_posts_prep(db, id, body) {
-    Some(tid) => {
-      if submit_card_posts_prep(owner, pool, tid, owner.stop, fn(pr : Result[Unit, String]) -> Unit {
-        match pr {
-          Ok(_) => {
-            let r = message(w, db, owner.data, id, body, "local", events=Some(remoting.events), owner=Some(owner), viewer_ws=ws)
-            let _ = pending.send(r)
-            if r.status == 200 {
-              match deliver_pending(w, s, engine, db, owner) { Err(e) => io_eprintln(w, e); _ => () }
-            }
-          }
-          Err(e) => { let _ = pending.send(said(503, e)) }
-        }
-      }) {
-        return None
-      }
-      Some(said(503, "the station is busy; try again shortly"))
-    }
-    None => Some(message(w, db, owner.data, id, body, "local", events=Some(remoting.events), owner=Some(owner), viewer_ws=ws))
+  let post = fn(previews : String) -> host_http::Reply {
+    message(w, db, owner.data, id, body, "local", events=Some(remoting.events), owner=Some(owner), viewer_ws=ws, previews=previews)
   }
+  let cancel = pending.cancel_token().unwrap_or(owner.stop)
+  let later = submit_message_prep(owner, pool, db, id, body, cancel, fn(result : Result[String, String]) -> Unit {
+    let r = match result { Ok(files) => post(files); Err(e) => said(503, e) }
+    let _ = pending.send(r)
+    if r.status == 200 {
+      match deliver_pending(w, s, engine, db, owner) { Err(e) => io_eprintln(w, e); _ => () }
+    }
+  })
+  if later { None } else { Some(post("")) }
 }

@@ -27,12 +27,14 @@ pub enum CcTargetOutcome {
 }
 
 pub struct CcDone {
+  completion : Option[host_mesh::MemberCompletion]
   origin_thread : Int64
   lang_code : String
   outcomes : ImmArray[CcTargetOutcome]
 }
 
 struct CcSendJob {
+  completion : Option[host_mesh::MemberCompletion]
   stop : host_runtime::CancelToken
   plane : Option[host_mesh::PlaneInbox]
   session : String
@@ -95,6 +97,7 @@ fn cc_place_of_surface(surface : String) -> String {
   else if surface.starts_with("comma:") { "Comma" }
   else if surface.starts_with("group:") { "group" }
   else if surface.starts_with("weixin:") { "WeChat" }
+  else if surface.starts_with("telegram:") { "Telegram" }
   else { "Slack" }
 }
 
@@ -161,10 +164,9 @@ fn cc_prepare_and_pick(
 ) -> Result[Array[CcDestination], String] {
   if to_ids.length() == 0 { return Ok([]) }
   let tid = sql_db::int64_to_json(thread)
-  let mut has_cc_index = false
-  match db.first("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cc_sessions' LIMIT 1", []) {
-    Ok(Some(_)) => has_cc_index = true
-    _ => ()
+  let has_cc_index = match db.has_schema("table", "cc_sessions") {
+    Ok(b) => b
+    Err(_) => false
   }
   if has_cc_index {
     for _ in 0..<16 {
@@ -372,6 +374,10 @@ fn cc_send_one(
   )
 }
 
+fn finish_cc(completion : Option[host_mesh::MemberCompletion]) -> Unit {
+  match completion { Some(c) => c.finish(); None => () }
+}
+
 fn CcSendJob::run_with(self : CcSendJob, w : Option[World]) -> Unit {
   let base_words = match w {
     Some(world) => host_upkeep::config_lang(world, self.data)
@@ -397,9 +403,9 @@ fn CcSendJob::run_with(self : CcSendJob, w : Option[World]) -> Unit {
       }
     }
   }
-  if outcomes.length() == 0 { return }
-  let done = CcDone::{ origin_thread: self.origin_thread, lang_code: self.lang_code, outcomes: outcomes.to_imm() }
-  if self.box.send(Request::CcDone(done)) { wake() }
+  if outcomes.length() == 0 { finish_cc(self.completion); return }
+  let done = CcDone::{ completion: self.completion, origin_thread: self.origin_thread, lang_code: self.lang_code, outcomes: outcomes.to_imm() }
+  if self.box.send(Request::CcDone(done)) { wake() } else { finish_cc(self.completion) }
 }
 
 fn CcSendJob::run(self : CcSendJob, w : World) -> Unit {
@@ -414,6 +420,7 @@ fn insert_station_notice_with_code(
   attachments : Option[String],
   notice_json_str : String,
   at : Int64,
+  say : Bool = false,
 ) -> Result[Int64, sql_db::SqlError] {
   db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
     let msg = station_store::NewMessage::{
@@ -437,6 +444,8 @@ fn insert_station_notice_with_code(
       "UPDATE entries SET notice=?1 WHERE thread=?2 AND n=?3",
       [base_codec::json_str(notice_json_str), sql_db::int64_to_json(thread_id), sql_db::int64_to_json(n)],
     )?
+    // (a copy that failed is said in the thread it was asked from, as cc.ts `sayFailure` posts it)
+    if say { note_station_said_in_tx(t, thread_id, n, "")? }
     Ok(n)
   })
 }
@@ -444,7 +453,10 @@ fn insert_station_notice_with_code(
 fn apply_cc_done(w : World, db : sql_db::Db, data : String, events : Option[MemberEvents], done : CcDone) -> Unit {
   let base_words = host_upkeep::config_lang(w, data)
   let words = if done.lang_code != "" { base_words.in_lang(done.lang_code) } else { base_words }
-  let at = clock_now_ms(w)
+  store_cc_outcomes(db,events,done,words,clock_now_ms(w),fn(e : String) -> Unit { io_eprintln(w,e) })
+}
+
+fn store_cc_outcomes(db : sql_db::Db, events : Option[MemberEvents], done : CcDone, words : host_upkeep::Words, at : Int64, failed : (String) -> Unit) -> Unit {
   let changed : Array[base_codec::Json] = []
   for outcome in done.outcomes {
     match outcome {
@@ -452,14 +464,14 @@ fn apply_cc_done(w : World, db : sql_db::Db, data : String, events : Option[Memb
         let ts_opt = if ts != "" { Some(ts) } else { None }
         match insert_station_notice_with_code(db, dest_tid, ts_opt, body_text, files_json, notice_str, at) {
           Ok(_) => changed.push(base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(dest_tid))]))
-          Err(e) => io_eprintln(w, "cc: failed to store copied message: " + e.message)
+          Err(e) => failed("cc: failed to store copied message: " + e.message)
         }
       }
       Failed(place, err_msg) => {
         let (note, notice_json) = cc_failed_notice(words, place, err_msg)
-        match insert_station_notice_with_code(db, done.origin_thread, None, note, None, base_codec::json_stringify(notice_json), at) {
+        match insert_station_notice_with_code(db, done.origin_thread, None, note, None, base_codec::json_stringify(notice_json), at, say=true) {
           Ok(_) => changed.push(base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(done.origin_thread))]))
-          Err(e) => io_eprintln(w, "cc: failed to store failure notice: " + e.message)
+          Err(e) => failed("cc: failed to store failure notice: " + e.message)
         }
       }
     }
@@ -470,6 +482,7 @@ fn apply_cc_done(w : World, db : sql_db::Db, data : String, events : Option[Memb
       None => ()
     }
   }
+  finish_cc(done.completion)
 }
 
 fn dispatch_cc_for_message(
@@ -479,13 +492,14 @@ fn dispatch_cc_for_message(
   connect_pool : Option[WaitPool],
   events : Option[MemberEvents],
   thread_id : Int64,
-  body : String,
+  ask : host_mesh::MemberAsk,
   who : String,
   email : String,
   want_ws : String,
   lang_code : String,
   files_json : Option[String],
 ) -> Unit {
+  let body = ask.body
   let to_ids = cc_parse_ids(body)
   if to_ids.length() == 0 { return }
   let text = match IncomingMessage::from_json(body) { Ok(v) => v.text.trim(); _ => "" }
@@ -498,6 +512,7 @@ fn dispatch_cc_for_message(
     _ => ""
   }
   let job = CcSendJob::{
+    completion: ask.follow_up(),
     stop: owner.stop,
     plane: plane,
     session: session,
@@ -517,7 +532,7 @@ fn dispatch_cc_for_message(
   match connect_pool {
     Some(pool) => {
       if !pool.submit(Job::CcSend(job)) {
-        apply_cc_done(w, db, owner.data, events, CcDone::{ origin_thread: thread_id, lang_code: job.lang_code, outcomes: [CcTargetOutcome::Failed("Slack/Feishu", "connect pool busy")].to_imm() })
+        apply_cc_done(w, db, owner.data, events, CcDone::{ completion: job.completion, origin_thread: thread_id, lang_code: job.lang_code, outcomes: [CcTargetOutcome::Failed("Slack/Feishu", "connect pool busy")].to_imm() })
       }
     }
     None => job.run(w)

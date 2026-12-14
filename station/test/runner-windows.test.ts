@@ -24,8 +24,6 @@ const until = async (f: () => boolean) => {
 };
 const node = (script: string) => [process.execPath, ["-e", script]] as const;
 const powershell = (command: string) => execFileSync("powershell.exe", ["-NoProfile", "-Command", command], { encoding: "utf8" }).trim();
-/// Where a process's executable is, as the installer reads it.
-const exeOf = (pid: number) => powershell(`(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=${pid}").ExecutablePath`);
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -171,12 +169,20 @@ test("runners run from a copy beside the data, which the desktop installer's swe
     keepRunnerIn(bin);
     const [program, args] = node("setInterval(() => {}, 1000)");
     const info = await startRunner(data, "c1", program, [...args], process.env, data);
-    assert.ok(exeOf(info.runner).toLowerCase().startsWith(bin.toLowerCase()), "the runner runs from its copy");
+    // Query the runner's executable path (as the installer reads it) and run electron-builder's NSIS
+    // installer sweep (allowOnlyOneInstallerInstance.nsh, KILL_PROCESS) in a single PowerShell/WMI
+    // invocation (each cold powershell.exe + Get-CimInstance takes ~25-35 s on windows-11-arm).
+    const releasePs = release.replace(/'/g, "''");
+    const runnerExe = powershell(
+      `$ErrorActionPreference = 'Stop'; ` +
+      `$procs = @(Get-CimInstance -ClassName Win32_Process); ` +
+      `$exe = ($procs | Where-Object { $_.ProcessId -eq ${info.runner} } | Select-Object -First 1).ExecutablePath; ` +
+      `$procs | Where-Object { $_.Path -and $_.Path.StartsWith('${releasePs}', 'CurrentCultureIgnoreCase') } | ForEach-Object { Stop-Process -Id $_.ProcessId } | Out-Null; ` +
+      `Write-Output $exe`,
+    );
+    assert.ok(runnerExe.toLowerCase().startsWith(bin.toLowerCase()), "the runner runs from its copy");
     // (with its DLL, in a directory of its own)
-    if (withDll) assert.ok(existsSync(join(dirname(exeOf(info.runner)), "ghostty-vt.dll")), "the runner's DLL is beside its copy");
-
-    // electron-builder's NSIS installer before it replaces the app (allowOnlyOneInstallerInstance.nsh, KILL_PROCESS).
-    powershell(`Get-CimInstance -ClassName Win32_Process | ? {$_.Path -and $_.Path.StartsWith('${release}', 'CurrentCultureIgnoreCase')} | % { Stop-Process -Id $_.ProcessId }`);
+    if (withDll) assert.ok(existsSync(join(dirname(runnerExe), "ghostty-vt.dll")), "the runner's DLL is beside its copy");
     assert.ok(alive(info.runner) && alive(info.pid), "runner and agent outlive the sweep");
     assert.equal((await findRunner(data, "c1"))?.runner, info.runner, "a station after the update finds it");
 
@@ -190,7 +196,7 @@ test("runners run from a copy beside the data, which the desktop installer's swe
     keepRunnerIn(bin);
     assert.ok(!existsSync(stale));
     assert.ok(!existsSync(staleHome), "another release's directory goes too");
-    assert.ok(existsSync(exeOf(info.runner)));
+    assert.ok(existsSync(runnerExe));
 
     const c = new RunnerConnection(info, () => {});
     process.kill(info.pid);

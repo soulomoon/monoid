@@ -31,7 +31,7 @@ class Tab implements HistoryPort {
   }
   /// What was asked with `go` lands: out of the entries, nothing happens (as in a browser).
   land() {
-    for (const by of this.#pending.splice(0)) this.person(by);
+    while (this.#pending.length > 0) this.person(this.#pending.shift()!);
   }
   /// The person's own back (-1) or forward (+1), or what `go` asked.
   person(by: number) {
@@ -176,4 +176,60 @@ test("the app's back twice before the tab has landed: both landings its own, non
   tab.land();
   assert.equal(tab.here(), "/o/ws/st/b");
   assert.equal(went.length, 1);
+});
+
+test("rapid app navigation waits for each browser landing before asking for the next", () => {
+  const tab = new Tab("/");
+  const { h, went } = page(tab);
+  h.place({ kind: "replace", path: "/o/ws/st/a", by: 0 });
+  h.place({ kind: "push", path: "/o/ws/st/b", by: 1 });
+  h.place({ kind: "push", path: "/o/ws/st/c", by: 1 });
+  tab.moves.length = 0;
+  h.place({ kind: "go", path: "/o/ws/st/b", by: -1 });
+  h.place({ kind: "go", path: "/o/ws/st/c", by: 1 });
+  h.place({ kind: "go", path: "/o/ws/st/b", by: -1 });
+  h.place({ kind: "replace", path: "/o/ws/st/renamed", by: 0 });
+  assert.deepEqual(tab.moves, ["go -1"]);
+
+  tab.land();
+  assert.deepEqual(tab.moves, ["go -1", "go 1", "go -1", "replace /o/ws/st/renamed"]);
+  assert.deepEqual(tab.urls(), ["/o/ws/st/a", "/o/ws/st/renamed", "/o/ws/st/c"]);
+  assert.equal(tab.here(), "/o/ws/st/renamed");
+  assert.deepEqual(went, []);
+
+  tab.person(1);
+  assert.deepEqual(went, [{ go: 1, link: "https://app.example/o/ws/st/c" }]);
+});
+
+test("a traversal that lands on an unnumbered entry leaves its address for the app to open", () => {
+  const tab = new Tab("/invite#token");
+  tab.entries.push({ state: { sf: 1 }, url: "/o/ws/st/b" });
+  tab.at = 1;
+  const { h, went } = page(tab);
+
+  h.place({ kind: "go", path: "/o/ws/st/a", by: -1 });
+  h.place({ kind: "replace", path: "/o/ws/st/renamed", by: 0 });
+  tab.land();
+
+  assert.deepEqual(went, [{ go: 0, link: "https://app.example/invite#token" }]);
+  assert.equal(tab.here(), "/invite#token");
+  assert.deepEqual(tab.moves, ["go -1"]);
+});
+
+test("a traversal that produces no popstate releases later address changes", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const tab = new Tab("/");
+  const { h, went } = page(tab);
+  h.place({ kind: "replace", path: "/o/ws/st/a", by: 0 });
+  h.place({ kind: "go", path: "/o/ws/st/missing", by: 1 });
+  h.place({ kind: "push", path: "/o/ws/st/b", by: 1 });
+  tab.land();
+  assert.equal(tab.here(), "/o/ws/st/a");
+
+  t.mock.timers.tick(1_000);
+  assert.deepEqual(tab.urls(), ["/o/ws/st/a", "/o/ws/st/b"]);
+  assert.deepEqual(went, []);
+
+  tab.person(-1);
+  assert.deepEqual(went, [{ go: -1, link: "https://app.example/o/ws/st/a" }]);
 });

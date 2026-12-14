@@ -9,7 +9,7 @@ import { inputsByGit, inputsOf } from "../scripts/native.ts";
 
 // The Pion station's real-process closed loop (G3, station/side/pion-station-sessions-host-e2e.test.ts) as a merge
 // check: scripts/check.sh's part station runs it (pipeline.yml's check-base, in gate.needs) for a change to what it
-// runs, with the binaries it runs planned by scripts/plan.sh. And pionc's CAS kept per job (.github/actions/pion-cas).
+// runs, with the binaries it runs planned by scripts/plan.sh. Each pionc CAS slot has one writer (.github/actions/pion-cas).
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const check = readFileSync(join(root, "scripts/check.sh"), "utf8");
@@ -47,6 +47,9 @@ const cases: [string, boolean, boolean][] = [
   ["pion/rules/packages/lock/src/lock.pion", true, true],
   ["pion/sched/packages/sched_core/src/decide.pion", true, true],
   ["pion/base/packages/base_codec/src/codec.pion", true, true],
+  // (the helpers the host's generated codecs call, linked into it; the generator itself is not)
+  ["pion/tools/codecgen/packages/codecgen_rt/src/codecgen_rt.pion", true, true],
+  ["pion/tools/codecgen/pion.toml", true, true],
   ["station/native/runner/src/main.rs", true, true],
   ["station/native/mesh/src/lib.rs", true, true],
   ["client/shell/src/lib.rs", true, true],
@@ -60,6 +63,8 @@ const cases: [string, boolean, boolean][] = [
   ["pion/station/packages/js_json/src/js_json_test.pion", false, false],
   ["pion/station-main/AGENTS.md", false, false],
   ["pion/station-host/AGENTS.md", false, false],
+  ["pion/tools/codecgen/packages/codecgen_rt/AGENTS.md", false, false],
+  ["pion/tools/codecgen/packages/codecgen/src/emit.pion", false, false],
   ["pion/station-host/tests/e2e/comma-worker.test.ts", false, false],
   ["station/side/pion-station-e2e.test.ts", false, false],
   ["client/core-ts/src/core.ts", false, false],
@@ -78,6 +83,10 @@ test("G3 runs for a change to any file the binaries it runs are built from (scri
   const files = [...new Set(["station-pion", "pion-reader", "shell-station", "mesh", "runner"]
     .flatMap((part) => inputsByGit(inputsOf(part)).map(([file]) => file)))];
   assert.ok(files.length > 500, `${files.length} input files`);
+  assert.ok(files.includes("pion/tools/codecgen/packages/codecgen_rt/src/codecgen_rt.pion"), "station-pion is built from codecgen_rt");
+  assert.ok(files.includes("pion/tools/codecgen/pion.toml"), "station-pion is built from the manifest pionc reads above codecgen_rt");
+  // (codecgen_rt names its dependencies by path, so the workspace above it decides none of them)
+  assert.doesNotMatch(readFileSync(join(root, "pion/tools/codecgen/packages/codecgen_rt/pion.toml"), "utf8"), /workspace\s*=\s*true/);
   const run = spawnSync("sh", ["-c", '{ grep -vE "$1"; } ; true', "_", g3Paths], { input: `${files.join("\n")}\n`, encoding: "utf8" });
   const missed = run.stdout.split("\n").filter(Boolean);
   const taken = spawnSync("sh", ["-c", 'grep -E "$1" || true', "_", g3But], { input: `${files.join("\n")}\n`, encoding: "utf8" })
@@ -99,7 +108,7 @@ test("G3 runs in check-base, in gate.needs, with the binaries this run built and
   const base = job("check-base");
   assert.match(base, /STILLFAIL_CHECK_PART: station core/);
   assert.match(base, /uses: \.\/\.github\/actions\/natives\n/);
-  assert.match(base, /if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && contains\(fromJSON\('\["success","skipped"\]'\), needs\.natives-build-linux\.result\) && contains\(fromJSON\('\["success","skipped"\]'\), needs\.natives-readers-linux\.result\) \}\}/);
+  assert.match(base, /if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && contains\(fromJSON\('\["success","skipped"\]'\), needs\.natives-build-linux\.result\) && contains\(fromJSON\('\["success","skipped"\]'\), needs\.natives-readers-linux\.result\) && \(github\.ref != 'refs\/heads\/main' \|\| github\.event_name == 'workflow_dispatch'\) \}\}/);
   const baseNeeds = /needs: \[([^\]]+)\]/.exec(base)![1]!.split(",").map((s) => s.trim());
   assert.deepEqual(baseNeeds, ["plan", "natives-build-linux", "natives-readers-linux"]);
   // (a branch's natives: what station=true wants of Linux, and the runner and mesh always)
@@ -118,27 +127,33 @@ test("G3 runs in check-base, in gate.needs, with the binaries this run built and
   assert.match(check, /if part station && \[ -n "\$g3_host" \] && touches_but "\$g3_paths" "\$g3_paths_but"; then/);
 });
 
-test("every job that restores pionc's CAS saves its own slot after, bounded, and no two jobs share one", () => {
+test("each writable pionc CAS slot has one bounded save step after its restore", () => {
   for (const file of ["pipeline.yml", "pion-station-main.yml"]) {
     const yml = readFileSync(join(root, ".github/workflows", file), "utf8");
     // (a step: from its "      - " to the next one's; the CAS's are those using the action)
     const steps = yml.split(/\n(?= {6}- )/).filter((s) => /^ {8}uses: \.\/\.github\/actions\/pion-cas$|^ {6}- uses: \.\/\.github\/actions\/pion-cas$/m.test(s));
-    const restores = new Map<string, number>(), saves = new Map<string, number>();
+    const restores = new Map<string, number>(), saves = new Map<string, number>(), readonlyRestores = new Set<string>();
     for (const s of steps) {
-      const m = /with: \{ (mode: save, )?slot: (?:"([^"]+)"|([^,} ]+))/.exec(s);
+      const m = /with: \{ (mode: (save|restore), )?slot: (?:"([^"]+)"|([^,} ]+))/.exec(s);
       assert.ok(m, `${file}: a pion-cas step says its slot\n${s}`);
-      const into = m[1] ? saves : restores, slot = m[2] ?? m[3]!;
-      into.set(slot, (into.get(slot) ?? 0) + 1);
-      if (m[1]) {
+      const mode = m[2], slot = m[3] ?? m[4]!;
+      if (mode === "save") {
+        saves.set(slot, (saves.get(slot) ?? 0) + 1);
         assert.match(s, /timeout-minutes: 1\n/, `${file}: a save is bounded\n${s}`);
         assert.match(s, /if: always\(\) && !cancelled\(\)/, `${file}: a save runs after a failed build too\n${s}`);
         assert.match(s, /key: "\$\{\{ steps\.pion-cas\.outputs\.key \}\}", hit: "\$\{\{ steps\.pion-cas\.outputs\.hit \}\}"/, `${file}: a save takes restore's key\n${s}`);
+      } else if (mode === "restore") {
+        // Explicit `mode: restore` without `id: pion-cas` is a read-only borrower of another job's slot (no extra slot, no save).
+        assert.doesNotMatch(s, /id: pion-cas\n/, `${file}: a read-only restore omits id: pion-cas\n${s}`);
+        readonlyRestores.add(slot);
       } else {
+        restores.set(slot, (restores.get(slot) ?? 0) + 1);
         assert.match(s, /id: pion-cas\n/, `${file}: a restore is the step its save reads\n${s}`);
       }
     }
     assert.ok(restores.size > 0, `${file} keeps pionc's CAS`);
     assert.deepEqual([...saves.keys()].sort(), [...restores.keys()].sort(), `${file}: a save for every restore`);
+    for (const slot of readonlyRestores) assert.ok(saves.has(slot), `${file}: read-only restore borrows an existing saved slot (${slot})`);
     // (hosted build/reader steps are YAML anchors shared across natives-build-linux/natives-build and the 5 reader/harness
     // jobs: plan builds a target's Pion parts in one of those jobs a run, never two)
     for (const [slot, n] of [...restores, ...saves]) assert.equal(n, 1, `${file}: slot ${slot} once`);
@@ -148,12 +163,37 @@ test("every job that restores pionc's CAS saves its own slot after, bounded, and
   assert.match(action, /if \[ "\$GITHUB_REF" != refs\/heads\/main \]; then\n\s+echo "pion-cas: not saving on a branch/);
 });
 
+test("all station-host-e2e shards restore the same host CAS and only faults-0 on main saves it", () => {
+  const workflow = readFileSync(join(root, ".github/workflows/pion-station-main.yml"), "utf8");
+  const job = workflow.split("\n  station-host-e2e:\n")[1]?.split(/\n  [\w-]+:\n/)[0];
+  assert.ok(job);
+  const shards = [...job.matchAll(/^          - shard: (\S+)$/gm)].map((m) => m[1]!);
+  assert.equal(shards.filter((shard) => shard.toLowerCase() === "faults-0").length, 1, "one writer in the matrix");
+  const steps = job.split(/\n(?= {6}- )/).filter((s) => s.includes("uses: ./.github/actions/pion-cas"));
+  assert.equal(steps.length, 2, "one restore and one save");
+  const [restore, save] = steps;
+  assert.ok(restore && save);
+  assert.doesNotMatch(restore, /^\s*(?:- )?if:/m, "every shard restores");
+  assert.match(restore, /^        with: \{ slot: station-host-e2e-faults-0, seed: station-host-engines \}$/m);
+  assert.match(save, /^        with: \{ mode: save, slot: station-host-e2e-faults-0, key: "\$\{\{ steps\.pion-cas\.outputs\.key \}\}", hit: "\$\{\{ steps\.pion-cas\.outputs\.hit \}\}" \}$/m);
+  assert.equal(save.split("\n")[0]?.trim(), "- if: always() && !cancelled() && github.ref == 'refs/heads/main' && matrix.shard == 'faults-0'");
+});
+
+function casHash(yml: string, name: string) {
+  const line = yml.split("\n").find((l) => l.trimStart().startsWith(`${name}:`));
+  const call = line?.match(/hashFiles\([^)]*\)/)?.[0];
+  assert.ok(call, `${name} must call hashFiles`);
+  return call;
+}
+
 test("pion-cas scopes station-host git checkouts & sources separately, verifies subdir manifests, and drops bare repos/", () => {
   const action = readFileSync(join(root, ".github/actions/pion-cas/action.yml"), "utf8");
-  assert.match(action, /HOST_SOURCES: \$\{\{ hashFiles\([^)]*'pion\/station-host\/\*\*'/);
-  assert.match(action, /HOST_GIT_LOCKS: \$\{\{ hashFiles\('pion\/station-host\/pion\.lock', 'pion\/station-host\/\*\*\/pion\.lock'\)/);
+  const hostSources = casHash(action, "HOST_SOURCES");
+  assert.ok(hostSources.includes("'pion/station-host/**'"));
+  assert.ok(hostSources.includes("'pion/tools/codecgen/packages/codecgen_rt/**', 'pion/tools/codecgen/pion.toml'"));
+  assert.equal(casHash(action, "HOST_GIT_LOCKS"), "hashFiles('pion/station-host/pion.lock', 'pion/station-host/**/pion.lock')");
 
-  const extractStepRun = (stepId: string) => {
+  const extractStep = (stepId: string) => {
     const marker = `    - id: ${stepId}\n`;
     const start = action.indexOf(marker);
     assert.ok(start >= 0, `action.yml has step ${stepId}`);
@@ -162,38 +202,63 @@ test("pion-cas scopes station-host git checkouts & sources separately, verifies 
     const block = nextStep < 0 ? rest : rest.slice(0, nextStep);
     const runIdx = block.indexOf("\n      run: |\n");
     assert.ok(runIdx >= 0, `step ${stepId} has run block`);
-    return block
+    const script = block
       .slice(runIdx + "\n      run: |\n".length)
       .split("\n")
       .map((l) => (l.startsWith("        ") ? l.slice(8) : l))
       .join("\n");
+    return { block, script };
   };
 
-  const keyScript = extractStepRun("key");
-  const gitBudgetScript = extractStepRun("git-budget");
+  const { block: scopeStep, script: scopeScript } = extractStep("scope");
+  const { block: keyStep, script: keyScript } = extractStep("key");
+  const { script: gitBudgetScript } = extractStep("git-budget");
+  const restore = "inputs.mode == 'restore'";
+  for (const step of [scopeStep, keyStep]) {
+    assert.equal(step.split("\n")[0]?.trim(), `if: ${restore}`);
+    assert.ok(step.includes("SLOT: ${{ inputs.slot }}"));
+  }
+  assert.ok(keyStep.includes("SCOPE: ${{ steps.scope.outputs.scope }}"));
+  assert.equal(action.match(/hashFiles\(/g)?.length, 5);
+  const station = "steps.scope.outputs.scope == 'station'";
+  const host = "steps.scope.outputs.scope == 'host'";
+  const guards = { TOOLCHAIN: restore, SOURCES: station, GIT_LOCKS: station, HOST_SOURCES: host, HOST_GIT_LOCKS: host };
+  for (const [name, guard] of Object.entries(guards)) {
+    const line = `        ${name}: \${{ ${guard} && ${casHash(keyStep, name)} || '' }}`;
+    assert.ok(keyStep.split("\n").includes(line), `guard ${name} with ${guard}`);
+  }
 
   const runKey = (slot: string, parts = "", cwd = root) => {
     const tmp = mkdtempSync(join(tmpdir(), "pion-cas-key-"));
     try {
       const ghEnv = join(tmp, "env");
       const ghOut = join(tmp, "out");
+      const scopeOut = join(tmp, "scope");
       writeFileSync(ghEnv, "");
       writeFileSync(ghOut, "");
+      const env = { ...process.env, GITHUB_ENV: ghEnv, SLOT: slot, PARTS: parts };
+      const selected = spawnSync("bash", ["-euo", "pipefail", "-c", scopeScript], {
+        cwd,
+        encoding: "utf8",
+        env: { ...env, GITHUB_OUTPUT: scopeOut },
+      });
+      assert.equal(selected.status, 0, selected.stderr);
+      assert.equal(readFileSync(ghEnv, "utf8"), "");
+      const scope = /^scope=(host|station)$/.exec(readFileSync(scopeOut, "utf8").trim())?.[1];
+      assert.ok(scope, "scope step selects host or station");
       const res = spawnSync("bash", ["-euo", "pipefail", "-c", keyScript], {
         cwd,
         encoding: "utf8",
         env: {
-          ...process.env,
-          GITHUB_ENV: ghEnv,
+          ...env,
           GITHUB_OUTPUT: ghOut,
-          SLOT: slot,
+          SCOPE: scope,
           SEED: "",
-          PARTS: parts,
           TOOLCHAIN: "a".repeat(64),
-          SOURCES: "1".repeat(64),
-          HOST_SOURCES: "2".repeat(64),
-          GIT_LOCKS: "3".repeat(64),
-          HOST_GIT_LOCKS: "4".repeat(64),
+          SOURCES: scope === "station" ? "1".repeat(64) : "",
+          HOST_SOURCES: scope === "host" ? "2".repeat(64) : "",
+          GIT_LOCKS: scope === "station" ? "3".repeat(64) : "",
+          HOST_GIT_LOCKS: scope === "host" ? "4".repeat(64) : "",
         },
       });
       assert.equal(res.status, 0, res.stderr);
@@ -220,12 +285,12 @@ test("pion-cas scopes station-host git checkouts & sources separately, verifies 
   ] as const) {
     const out = runKey(slot, parts);
     assert.equal(out.git_scope, "host", `${slot} (${parts}) scope`);
-    assert.equal(out.git_prefix, "pion-station-git-host-v1-");
-    assert.equal(out.git_seed_prefix, "pion-station-git-v1-");
-    assert.equal(out.git_key, `pion-station-git-host-v1-${"4".repeat(64)}`);
+    assert.equal(out.git_prefix, "pion-station-git-host-v2-");
+    assert.equal(out.git_seed_prefix, "pion-station-git-v2-");
+    assert.equal(out.git_key, `pion-station-git-host-v2-${"4".repeat(64)}`);
     assert.ok(out.key!.endsWith(`-${"2".repeat(64)}`), `${slot} uses HOST_SOURCES`);
-    // Matches cache_prune.mbt's `k.has_prefix("pion-station-git-") && n >= 4 && is_version_tag(parts[n - 1])`
-    assert.match(out.git_prefix!, /^pion-station-git-[a-z-]+-v\d+-$/);
+    // Matches chk cache-prune's `k.starts_with("pion-station-git-") && n >= 4 && is_version_tag(parts[n - 1])`
+    assert.match(out.git_prefix!, /^pion-station-git-[a-z-]+-v2-$/);
   }
 
   for (const [slot, parts] of [
@@ -237,9 +302,9 @@ test("pion-cas scopes station-host git checkouts & sources separately, verifies 
   ] as const) {
     const out = runKey(slot, parts);
     assert.equal(out.git_scope, "station", `${slot} (${parts}) scope`);
-    assert.equal(out.git_prefix, "pion-station-git-v1-");
+    assert.equal(out.git_prefix, "pion-station-git-v2-");
     assert.equal(out.git_seed_prefix, "");
-    assert.equal(out.git_key, `pion-station-git-v1-${"3".repeat(64)}`);
+    assert.equal(out.git_key, `pion-station-git-v2-${"3".repeat(64)}`);
     assert.ok(out.key!.endsWith(`-${"1".repeat(64)}`), `${slot} uses SOURCES`);
   }
 
@@ -270,6 +335,21 @@ test("pion-cas scopes station-host git checkouts & sources separately, verifies 
   }
   assert.ok(hostPairs.some(([, sd]) => sd === "std/net"), "host lockfile includes AFK-surf/pion std/net");
 
+  const cleanGitEnv = (): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    for (const k of [
+      "GIT_DIR",
+      "GIT_INDEX_FILE",
+      "GIT_WORK_TREE",
+      "GIT_COMMON_DIR",
+      "GIT_OBJECT_DIRECTORY",
+      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ]) {
+      delete env[k];
+    }
+    return env;
+  };
+
   const runGitBudget = (home: string, scope: "host" | "station", cwd: string = root) => {
     const ghOut = join(home, "gh-out");
     writeFileSync(ghOut, "");
@@ -277,7 +357,7 @@ test("pion-cas scopes station-host git checkouts & sources separately, verifies 
       cwd,
       encoding: "utf8",
       env: {
-        ...process.env,
+        ...cleanGitEnv(),
         HOME: home,
         GITHUB_REF: "refs/heads/main",
         GITHUB_OUTPUT: ghOut,
@@ -384,9 +464,9 @@ test("pion-cas scopes station-host git checkouts & sources separately, verifies 
       join(rootPkgRepo, "pion/station-host/pion.lock"),
       `[[package]]\nname = "rootpkg"\nrev = "${rootRev}"\n`,
     );
-    const gi = spawnSync("git", ["init", "-q"], { cwd: rootPkgRepo, encoding: "utf8" });
+    const gi = spawnSync("git", ["init", "-q"], { cwd: rootPkgRepo, encoding: "utf8", env: cleanGitEnv() });
     assert.equal(gi.status, 0, gi.stderr);
-    const ga = spawnSync("git", ["add", "pion/station-host/pion.lock"], { cwd: rootPkgRepo, encoding: "utf8" });
+    const ga = spawnSync("git", ["add", "pion/station-host/pion.lock"], { cwd: rootPkgRepo, encoding: "utf8", env: cleanGitEnv() });
     assert.equal(ga.status, 0, ga.stderr);
 
     const gitRoot = join(rootPkgHome, ".cache/pion/git");
@@ -406,14 +486,26 @@ test("pion-cas scopes station-host git checkouts & sources separately, verifies 
     rmSync(rootPkgHome, { recursive: true, force: true });
   }
 
-  // Station scope positive/negative proof as well (all 9 station-main revs, including mime).
-  const stationLock = readFileSync(join(root, "pion/station-main/pion.lock"), "utf8");
-  const stationPairs: [string, string][] = [];
-  for (const block of stationLock.split("[[package]]").slice(1)) {
-    const rev = /^rev = "([0-9a-f]{40})"$/m.exec(block)?.[1];
-    const subdir = /^subdir = "([^"]*)"$/m.exec(block)?.[1] ?? "";
-    if (rev) stationPairs.push([rev, subdir]);
+  // The reader, station and test harness share one cache. Omit exactly one manifest across all their locks.
+  const lockGlobs = ["station", "station-main", "station-test-harness"].flatMap(dir => [
+    `pion/${dir}/pion.lock`, `pion/${dir}/**/pion.lock`,
+  ]);
+  const locks = spawnSync("git", ["ls-files", "-z", "--", ...lockGlobs], {
+    cwd: root, env: cleanGitEnv(), encoding: "utf8",
+  });
+  assert.equal(locks.status, 0, locks.stderr);
+  const manifests = new Map<string, [string, string]>();
+  for (const file of locks.stdout.split("\0").filter(Boolean)) {
+    const lock = readFileSync(join(root, file), "utf8").replaceAll("\r", "");
+    for (const block of lock.split("[[package]]").slice(1)) {
+      const rev = /^rev = "([0-9a-f]{40})"$/m.exec(block)?.[1];
+      if (!rev) continue;
+      const subdir = (/^subdir = "([^"]*)"$/m.exec(block)?.[1] ?? "").replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+      manifests.set(rev + "\t" + subdir, [rev, subdir]);
+    }
   }
+  const stationPairs = [...manifests.values()];
+  assert.ok(stationPairs.length > 0, "station cache has pinned manifests");
   const fakeStationHome = mkdtempSync(join(tmpdir(), "pion-cas-station-git-"));
   try {
     const gitRoot = join(fakeStationHome, ".cache/pion/git");
@@ -447,7 +539,7 @@ test("station-host-sessions and macOS station-host shards trigger on host_sessio
       cwd: root,
       encoding: "utf8",
       input: `${path}\n`,
-      env: { ...process.env, ...extraEnv },
+      env: { ...process.env, GITHUB_REF: "refs/heads/branch", GITHUB_EVENT_NAME: "workflow_dispatch", ...extraEnv },
     });
     assert.equal(r.status, 0, r.stderr);
     return r.stdout;
@@ -462,12 +554,12 @@ test("station-host-sessions and macOS station-host shards trigger on host_sessio
   ]) {
     assert.match(runPlan(p), /^station_host_sessions=true$/m, `${p} must enable station_host_sessions`);
   }
-  // Push to refs/heads/main must always enable station_host_sessions (matching pion-station-main.yml --main host_unit=true).
+  // The PR already tested Linux host sessions before the beta push.
   for (const p of ["station/native/launcher/src/main.rs", "scripts/check.sh"]) {
     assert.match(
       runPlan(p, { GITHUB_REF: "refs/heads/main", GITHUB_EVENT_NAME: "push" }),
-      /^station_host_sessions=true$/m,
-      `main push touching ${p} must enable station_host_sessions`,
+      /^station_host_sessions=false$/m,
+      `main push touching ${p} must skip station_host_sessions`,
     );
   }
   assert.match(
@@ -569,15 +661,14 @@ test("plan.sh scopes check_rust_matrix to affected Rust crates and pipeline.yml 
   assert.deepEqual(cratesOf(["station/native/rescue/src/main.rs"]), ["rescue"]);
   assert.deepEqual(cratesOf(["station/native/screen/src/lib.rs"]), ["screen"]);
   assert.deepEqual(cratesOf(["station/native/screen-linux/src/lib.rs"]), ["screen-linux"]);
-  assert.deepEqual(cratesOf(["client/pdf-wasm/src/lib.rs"]), ["pdf-wasm"]);
   assert.deepEqual(cratesOf(["client/shell/src/lib.rs"]), ["client"]);
   assert.deepEqual(cratesOf(["client/shell/src/mesh.rs"]), ["mesh", "client"]);
   assert.deepEqual(cratesOf(["client/shell/src/screen_dgram.rs"]), ["mesh", "client"]);
   assert.deepEqual(cratesOf(["libs/mesh-transport/src/lib.rs"]), ["mesh", "mesh-transport", "client"]);
   assert.deepEqual(cratesOf(["vendor/noq-udp/src/lib.rs"]), ["mesh", "client"]);
-  const allNine = ["launcher", "runner", "mesh", "rescue", "screen", "screen-linux", "mesh-transport", "client", "pdf-wasm"];
-  assert.deepEqual(cratesOf([".github/actions/setup-native-linux/action.yml"]), allNine);
-  assert.deepEqual(cratesOf(["docs/development.md"], { range: "all" }), allNine);
+  const allEight = ["launcher", "runner", "mesh", "rescue", "screen", "screen-linux", "mesh-transport", "client"];
+  assert.deepEqual(cratesOf([".github/actions/setup-native-linux/action.yml"]), allEight);
+  assert.deepEqual(cratesOf(["docs/development.md"], { range: "all" }), allEight);
 
   // pipeline.yml wires check_rust_matrix into check-rust and skips desktop-updater-win when plan cached & uploaded it.
   assert.match(pipeline, /check_rust_matrix: \$\{\{ steps\.plan\.outputs\.check_rust_matrix \}\}/);
@@ -635,4 +726,72 @@ test("scripts/check.sh does not duplicate root test/**/*.test.ts steps when pnpm
   assert.match(check, /node --test scripts\/gate-rerun-check\.test\.mjs/);
   assert.match(check, /node --test test\/pion-station-e2e-gate-cleanup\.test\.mjs/);
   assert.match(check, /node --test station\/test\/pion-station-hygiene\.test\.ts/);
+});
+
+test("macos-pion-cache.yml stays in sync with pipeline.yml hosted macOS station-host cache slots and plan.sh standalone list", () => {
+  const warmer = readFileSync(join(root, ".github/workflows/macos-pion-cache.yml"), "utf8");
+  const pionCas = readFileSync(join(root, ".github/actions/pion-cas/action.yml"), "utf8");
+  for (const slot of [
+    "pipeline-station-host-macos",
+    "pipeline-station-host-macos-sessions",
+    "pipeline-station-host-macos-build",
+  ]) {
+    assert.ok(pipeline.includes(`slot: ${slot}`), `pipeline.yml must declare ${slot}`);
+    assert.ok(warmer.includes(`slot: "${slot}"`) || warmer.includes(`slot: ${slot}`), `macos-pion-cache.yml must warm ${slot}`);
+  }
+  const toolchainKey = "pion-station-host-toolchain-${{ runner.os }}-${{ hashFiles('pion/station-host/pion.lock') }}";
+  assert.ok(pipeline.includes(toolchainKey), "pipeline.yml must use expected macOS host toolchain key");
+  assert.ok(warmer.includes(toolchainKey), "macos-pion-cache.yml must warm exact macOS host toolchain key");
+  assert.match(warmer, /runs-on:\s*macos-26/);
+  assert.match(warmer, /timeout-minutes:\s*5/);
+  assert.match(warmer, /if: steps\.install\.outputs\.ready == 'true' && steps\.warm\.outcome == 'success'/);
+  assert.match(warmer, /github\.ref == 'refs\/heads\/main'/);
+
+  // The warmer must hash the same files. The cache version also depends on the literal path.
+  for (const name of ["HOST_SOURCES", "HOST_GIT_LOCKS"]) {
+    const expected = `${name}: \${{ ${casHash(pionCas, name)} }}`;
+    assert.ok(warmer.split("\n").some((l) => l.trim() === expected), `macos-pion-cache.yml ${name} must match pion-cas/action.yml`);
+  }
+  assert.ok(pionCas.includes("git_key=pion-station-git-host-v2-$HOST_GIT_LOCKS") && warmer.includes("git_key=pion-station-git-host-v2-$HOST_GIT_LOCKS"));
+  assert.ok(pionCas.includes("key=pion-cas-v2-$SLOT-$tc-$sources") && warmer.includes("pion-cas-v2-pipeline-station-host-macos-$tc-$HOST_SOURCES"));
+  const lookupBlocks = warmer.split(/\n(?= {6}- id: hit-)/).slice(1);
+  assert.equal(lookupBlocks.length, 5, "expected 5 lookup-only cache probes in check job");
+  const expectedLookupPaths: Record<string, string> = {
+    "hit-git": "~/.cache/pion/git",
+    "hit-tc": "~/.cache/pion-station-toolchain",
+    "hit-macos": "~/.cache/pion/cas",
+    "hit-sessions": "~/.cache/pion/cas",
+    "hit-build": "~/.cache/pion/cas",
+  };
+  for (const blk of lookupBlocks) {
+    const id = blk.match(/id: (hit-[a-z]+)/)?.[1] ?? "";
+    const path = blk.match(/path: ([^\n]+)/)?.[1]?.trim() ?? "";
+    assert.equal(path, expectedLookupPaths[id], `lookup-only step ${id} must use verbatim save path`);
+    assert.match(blk, /lookup-only: true/);
+  }
+
+  // Keep macos-build pionc build targets in exact lockstep with pipeline.yml's station-host-macos-build.
+  const buildJobStart = pipeline.indexOf("\n  station-host-macos-build:\n");
+  assert.ok(buildJobStart >= 0, "pipeline.yml has station-host-macos-build");
+  const buildJobEnd = pipeline.slice(buildJobStart + 1).search(/\n  [a-z0-9-]+:\n/);
+  const buildJob = pipeline.slice(buildJobStart, buildJobEnd < 0 ? undefined : buildJobStart + 1 + buildJobEnd);
+  const extractTargets = (src: string) =>
+    [...src.matchAll(/pionc build (pion\/station-host\/[^\s]+)/g)].map((m) => m[1]!).sort();
+  const pipelineTargets = extractTargets(buildJob);
+  const warmerTargets = extractTargets(warmer);
+  assert.ok(pipelineTargets.length >= 6, `expected >= 6 pionc build targets in station-host-macos-build, got ${pipelineTargets.length}`);
+  assert.deepEqual(warmerTargets, pipelineTargets, "macos-pion-cache.yml macos-build targets must match pipeline.yml");
+
+  // Verify the single fast test name used to compile & link host_sessions exists in source.
+  const filterMatch = warmer.match(/--package host_sessions --filter "([^"]+)"/);
+  assert.ok(filterMatch, "macos-pion-cache.yml defines host_sessions --filter test name");
+  const profileLogins = readFileSync(join(root, "pion/station-host/host_sessions/src/profile_logins.pion"), "utf8");
+  assert.ok(profileLogins.includes(`test "${filterMatch[1]}"`), `host_sessions warm filter test must exist: ${filterMatch[1]}`);
+
+  const out = plan(".github/workflows/macos-pion-cache.yml");
+  assert.equal(out.station_tests, "false");
+  assert.equal(out.core_tests, "false");
+  assert.equal(out.launcher_windows, "false");
+  assert.equal(out.station_host_macos, "false");
+  assert.equal(out.check_mac, "false");
 });

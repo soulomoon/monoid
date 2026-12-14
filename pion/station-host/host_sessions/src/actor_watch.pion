@@ -27,7 +27,16 @@ let STEP_STOPPING : Int = 6
 let STEP_STARTING : Int = 7
 
 let STALL_MS : Int64 = 10000L
+// Once the station is ready, an actor still on one step this long ends the process, the launcher starting the next
+// station (and counting it a failure, `is_abnormal_exit_how`) as it does a Node silent for its heartbeat's 90 s
+// (station/native/launcher/src/lifecycle.rs): every chat waits on the actor, so a station whose actor stalled is up for
+// nothing.
+let STALL_END_MS : Int64 = 90000L
 let WATCH_LOOK_MS : Int64 = 1000L
+// A look that came back with the wall clock this far ahead of the monotonic one, or this far past what it asked to
+// wait, slept or was frozen (the machine asleep, a VM paused, the process stopped): the launcher's `WAKE_JUMP`
+// (station/native/launcher/src/lifecycle.rs `detect_system_wake`).
+let WAKE_JUMP_MS : Int64 = 15000L
 // Once told to stop: how long it may take to begin stopping (a healthy actor begins within a round, woken as it is
 // told), and how long its stop may go on (each of its waits bounded: runners settled in 5 s, archive reads in 5 s), before
 // the process ends without it, so the station after it takes over at once instead of after the launcher's 30 s and a
@@ -68,6 +77,17 @@ fn test_env_ms(w : World, name : String) -> Int64 {
 // stall made where a test can see the mesh and the watch go on without it.
 fn test_stall_ms(w : World) -> Int64 { test_env_ms(w, "STILLFAIL_TEST_SESSIONS_STALL_MS") }
 
+// Test-only: how long the actor stands still before it takes in its first connect message
+// (`STILLFAIL_TEST_SESSIONS_INBOUND_STALL_MS`), while that message's reader waits for its word.
+fn test_inbound_stall_ms(w : World) -> Int64 { test_env_ms(w, "STILLFAIL_TEST_SESSIONS_INBOUND_STALL_MS") }
+
+// Test-only: a file whose appearing has the actor stand still on the round that finds it, until the process ends
+// (`STILLFAIL_TEST_SESSIONS_STALL_ON`, "": never), a stall made once the station is ready and has work under way.
+fn test_stall_on(w : World) -> String { env_get(w, "STILLFAIL_TEST_SESSIONS_STALL_ON").unwrap_or("") }
+
+// Test-only: a stall's limit shorter than `STALL_END_MS` (`STILLFAIL_TEST_SESSIONS_STALL_END_MS`, 0: the real one).
+fn test_stall_end_ms(w : World) -> Int64 { test_env_ms(w, "STILLFAIL_TEST_SESSIONS_STALL_END_MS") }
+
 // Test-only: how long the actor stands still during startup recovery (before `take_up_left`).
 fn test_startup_stall_ms(w : World) -> Int64 { test_env_ms(w, "STILLFAIL_TEST_SESSIONS_STARTUP_STALL_MS") }
 
@@ -81,6 +101,30 @@ fn ActorWatch::stop(self : ActorWatch) -> Unit {
 // Whether `still_ms` without a round on a step that is not a wait is a stall to say.
 fn stalled(step : Int, still_ms : Int64) -> Bool {
   step != STEP_WAITING && still_ms >= STALL_MS
+}
+
+// Whether a stall of `still_ms` on `step` ends the process: once the station is `ready`, never while it starts (the
+// launcher times that) nor once it is stopping (`stop_overdue` does then), and never for a wait.
+fn stall_ends(step : Int, still_ms : Int64, ready : Bool, stopping : Bool, end_ms : Int64 = STALL_END_MS) -> Bool {
+  ready && !stopping && step != STEP_WAITING && step != STEP_STARTING && step != STEP_STOPPING && still_ms >= end_ms
+}
+
+// Whether a look that asked to wait `asked_ms` slept or was frozen meanwhile (launcher lifecycle.rs
+// `detect_system_wake`): the wall clock ran `WAKE_JUMP_MS` past the monotonic one, or the wait overshot by that much. A
+// wall clock stepped back never counts.
+fn woke(before_wall : Int64, before_mono : Int64, asked_ms : Int64, after_wall : Int64, after_mono : Int64) -> Bool {
+  let wall = if after_wall > before_wall { after_wall - before_wall } else { 0L }
+  let mono = if after_mono > before_mono { after_mono - before_mono } else { 0L }
+  let skew = if wall > mono { wall - mono } else { 0L }
+  let over = if mono > asked_ms { mono - asked_ms } else { 0L }
+  skew >= WAKE_JUMP_MS || over >= WAKE_JUMP_MS
+}
+
+// Where a stall is counted from after a look (`since`, and whether a wake renewed it since the actor last went round):
+// a wake counts it from now, once until the actor goes round again, as the launcher's `note_wake` renews a Node's
+// heartbeat window once until its next heartbeat; so a stall the sleep made is not ended, and a real one still is.
+fn after_look(since : Int64, renewed : Bool, woke : Bool, now : Int64) -> (Int64, Bool) {
+  if woke && !renewed { (now, true) } else { (since, renewed) }
 }
 
 // Shutdown started `shutdown_ms` ago (`shutdown_started` or `stop`, whichever came first) and `stop` itself was
@@ -173,8 +217,9 @@ fn end_sample(w : World, sampling : Option[(proc::Child, String)]) -> Unit {
   }
 }
 
-// The watch's thread: until stopped, the actor looked at each second; a stall said once, again only after it went on.
-// Once `shutdown_started` or `stop` is told, an actor that does not begin stopping, or does not end it, has the process end without it.
+// The watch's thread: until stopped, the actor looked at each second; a stall said once, again only after it went on,
+// and once the station is ready one going on for `STALL_END_MS` ends the process. Once `shutdown_started` or `stop` is
+// told, an actor that does not begin stopping, or does not end it, has the process end without it.
 fn ActorWatch::run(self : ActorWatch, w : World, data : String, stop : host_runtime::CancelToken, shutdown_started : Option[host_runtime::CancelToken] = None) -> Unit {
   let mut seen = self.rounds.load()
   let mut since = clock_monotonic_us() / 1000L
@@ -183,12 +228,22 @@ fn ActorWatch::run(self : ActorWatch, w : World, data : String, stop : host_runt
   let mut shutdown_at = -1L
   let mut enter_at = -1L
   let mut sampling : Option[(proc::Child, String)] = None
+  // (ready once the actor has left its startup: its first round comes after the station said it is ready)
+  let mut ready = false
+  // (a wake counted the stall from then, not again until the actor goes round)
+  let mut renewed = false
+  let end_ms = if test_stall_end_ms(w) > 0L { test_stall_end_ms(w) } else { STALL_END_MS }
   while true {
+    let before_wall = clock_now_ms(w)
+    let before_mono = clock_monotonic_us() / 1000L
     match self.quit.recv_timeout(WATCH_LOOK_MS) {
       Ok(None) => break
       _ => ()
     }
     let now = clock_monotonic_us() / 1000L
+    let (from, renewing) = after_look(since, renewed, woke(before_wall, before_mono, WATCH_LOOK_MS, clock_now_ms(w), now), now)
+    since = from
+    renewed = renewing
     match sampling {
       Some((child, file)) => match proc::child_try_wait(w, child) {
         Ok(Some(st)) => {
@@ -211,6 +266,7 @@ fn ActorWatch::run(self : ActorWatch, w : World, data : String, stop : host_runt
       None => ()
     }
     let step = self.step.load()
+    if step != STEP_STARTING { ready = true }
     let stop_cancelled = host_runtime::cancelled(stop)
     let shutdown_triggered = stop_cancelled || match shutdown_started { Some(t) => host_runtime::cancelled(t); None => false }
     if shutdown_at < 0L && shutdown_triggered { shutdown_at = now }
@@ -232,9 +288,15 @@ fn ActorWatch::run(self : ActorWatch, w : World, data : String, stop : host_runt
       if said { io_eprintln(w, "sessions actor: went on after a stall") }
       seen = rounds
       since = now
+      renewed = false
       since_pressure = station_ops::pressure_now()
       said = false
       continue
+    }
+    if stall_ends(step, now - since, ready, shutdown_at >= 0L, end_ms=end_ms) {
+      io_eprintln(w, "sessions actor: no round for " + ((now - since) / 1000L).to_string() + " s, on " + step_name(step) + "; the process ends without it, the launcher starting the next station")
+      end_sample(w, sampling)
+      host_shim::exit_process(1)
     }
     if said || !stalled(step, now - since) { continue }
     said = true

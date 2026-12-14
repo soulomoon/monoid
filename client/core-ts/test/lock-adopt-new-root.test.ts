@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { t } from "../src/i18n.ts";
 import { STORAGE_KEY } from "../src/accounts.ts";
 import { Core } from "../src/core.ts";
 import { CoreError, HostError } from "../src/error.ts";
@@ -45,7 +46,7 @@ function headOf(chain: readonly Entry[]): Head {
 
 type FakeStationMode =
   | { kind: "admit"; chain: Entry[]; pion?: boolean; logs?: { genesis: string; entries: Entry[] }[]; bodies?: unknown[] }
-  | { kind: "refuse"; head: Head | null; left?: { approvers: string[]; apps: boolean; first: boolean; v: number } }
+  | { kind: "refuse"; head: Head | null; left?: { approvers: string[]; apps: boolean; first: boolean; v: number }; coded?: CoreError["coded"] }
   | { kind: "empty"; pion?: boolean }
   | { kind: "offline" };
 
@@ -104,7 +105,8 @@ function installStationInterceptor(
         const mode = stations.get(id)!;
         if (mode.kind === "offline") return Effect.fail(new CoreError("network", "station unreachable"));
         if (mode.kind === "refuse") {
-          const err = hooks.lockRefused?.(inner, ws, id, mode.head, mode.left ? { left: mode.left } : undefined)
+          const told = { ...(mode.left ? { left: mode.left } : {}), ...(mode.coded ? { coded: mode.coded } : {}) };
+          const err = hooks.lockRefused?.(inner, ws, id, mode.head, Object.keys(told).length > 0 ? told : undefined)
             ?? new CoreError("lock_unconfirmed", "refused");
           return Effect.fail(err);
         }
@@ -341,7 +343,6 @@ async function setupTwoCoreCluster(opts: {
       keyId: (sub: string) => (ap && sub === ap.sub ? ap.signer.id : sub === "s1" ? newRootSigner.id : realPersonalA.keyId(sub)),
       chain: (sub: string) => (ap && sub === ap.sub ? apDeviceMap : sub === "s1" ? s1DeviceMap : realPersonalA.chain(sub)),
       entries: (sub: string) => (ap && sub === ap.sub ? apChain : sub === "s1" ? newPersonalChain : realPersonalA.entries(sub)),
-      entriesWithPending: (sub: string) => (ap && sub === ap.sub ? apChain : sub === "s1" ? newPersonalChain : realPersonalA.entriesWithPending(sub)),
       pinnedOf: (sub: string) => (ap && sub === ap.sub ? apChain : sub === "s1" ? newPersonalChain : realPersonalA.pinnedOf(sub)),
     };
     const proxyA = new Proxy(realPersonalA, {
@@ -712,6 +713,8 @@ test("moved workspace lock (already-admitted): real two-Core PAKE E2E prompts as
     c.setAskCancelA(true);
     const cancelled = await askB(c, "lock.pairCode", { workspace: "ws", code });
     assert.equal(cancelled.error?.code, "pair_wrong", "cancelled biometric on Device A returns retryable error");
+    assert.equal(cancelled.error?.message, t("core-misc.lock.pairRetryCancelled"));
+    assert.deepEqual((await c.promptsA()).pendingApprovals, [], "a root confirmation cannot be resumed from Settings");
     assert.equal(c.asksA.length, 1, "Device A prompted askPerson once");
     assert.match(c.asksA[0]!, /批准|Approve/, "Device A prompt says approving another device, not self-switching");
     assert.equal(held(c.rB.core.inner, "ws")?.head?.genesis, c.oldGenesis, "cancel MUST NOT swap pin");
@@ -813,6 +816,13 @@ test("security: any station holding oldGenesis blocks both adoptNewRoot and comm
     assert.match(blocked.error?.message ?? "", /studio 2/, "error names the station still holding old root");
     assert.match(blocked.error?.message ?? "", /stillfail lock reset/, "error tells user how to recover");
     assert.equal(held(c.rB.core.inner, "ws")?.head?.genesis, c.oldGenesis);
+
+    // Case A2: S2 refuses with a valid old head AND a coded refusal (needsPersonLock / atOdds) -> still blocks with lock_old_root_alive.
+    for (const key of ["station.refused.lock.needsPersonLock", "station.refused.lock.atOdds"] as const) {
+      c.stationsB.set(S2, { kind: "refuse", head: headOf(c.oldChain), coded: { key } });
+      const codedBlocked = await askB(c, "lock.adoptNewRoot", { workspace: "ws", expectedGenesis: c.newGenesis });
+      assert.equal(codedBlocked.error?.code, "lock_old_root_alive", `coded ${key} on old-root station must still block adoption`);
+    }
 
     // Case B: S1 & S2 start on newGenesis, PAKE code shown, THEN S2 reverts to oldGenesis before pairCode commits!
     c.stationsB.set(S2, { kind: "refuse", head: headOf(c.newChain) });

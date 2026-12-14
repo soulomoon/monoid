@@ -399,7 +399,7 @@ test("a front from before meshConfigure is not retried by a peer's directory exc
 // A peer that does not answer the exchange is the workspace's ordinary state (a station that is off, one from before
 // it), not this station's failure: said at INFO and tried again as ways.ts tries a peer, or not at all for one from
 // before. This station's own directory failing is still a WARN, tried again within a minute.
-async function peerExchange(answer: (request: any) => Promise<unknown>, meshConfigure?: () => Promise<MeshDescriptor>) {
+async function peerExchange(answer: (request: any) => Promise<unknown>, meshConfigure?: () => Promise<MeshDescriptor>, given: { db?: DatabaseSync; peer?: string } = {}) {
   const { ScopeSync } = await import("../src/mesh/scope-sync.ts");
   const { workspaceScope } = await import("../src/mesh/enrollment-door.ts");
   const { hearLines } = await import("../src/ops/log.ts");
@@ -407,16 +407,16 @@ async function peerExchange(answer: (request: any) => Promise<unknown>, meshConf
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   const data = mkdtempSync(join(tmpdir(), "mesh-peer-exchange-"));
-  const db = new DatabaseSync(":memory:");
-  const peer = "05".repeat(32);
+  const db = given.db ?? new DatabaseSync(":memory:");
+  const peer = given.peer ?? "05".repeat(32);
   const workspace = "ws", origin = "https://example.test";
   const scopes = workspaceScope(origin, workspace);
   const membership = { workspace, peers: [{ id: peer }] };
   const cloud = { data, peersCurrent: true, state: { origin, station: node }, relays: () => [], waysSaid: () => null,
     memberships: () => [membership], fullMemberships: () => [membership], membership: (ws: string) => ws === workspace ? membership : null, listen: () => () => {},
   } as unknown as import("../src/cloud/state.ts").Cloud;
-  const said: { level: string; message: string }[] = [];
-  hearLines((l) => { if (l.at === "mesh") said.push({ level: l.level, message: l.message }); });
+  const said: { level: string; message: string; error?: unknown }[] = [];
+  hearLines((l) => { if (l.at === "mesh") said.push({ level: l.level, message: l.message, error: l.fields.error }); });
   const waits: number[] = [];
   const due: (() => void)[] = [];
   let calls = 0, tell = () => {};
@@ -433,9 +433,9 @@ async function peerExchange(answer: (request: any) => Promise<unknown>, meshConf
   };
   const settled = async () => { for (let i = 0; i < 8; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
   const close = async () => { hearLines(null); await sync.close(); db.close(); rmSync(data, { recursive: true, force: true }); };
-  return { sync, said, waits, due, calls: () => calls, timers, settled, close };
+  return { sync, scope: scopes, said, waits, due, calls: () => calls, timers, settled, close };
 }
-const updateFailed = (said: { level: string; message: string }[]) => said.filter((l) => l.level === "WARN" && /mesh directory update failed/.test(l.message));
+const updateFailed = <T extends { level: string; message: string }>(said: T[]) => said.filter((l) => l.level === "WARN" && /mesh directory update failed/.test(l.message));
 
 test("a peer from before the directory exchange is not tried again on a timer, and is no warning", async () => {
   for (const refusal of ["session and task key are required (at most 256 / 128 bytes)", "unsupported peer method meshRelays.exchange"]) {
@@ -475,6 +475,69 @@ test("this station's own directory failing is still a warning, tried again from 
     assert.deepEqual(t.waits, expected);
     assert.equal(updateFailed(t.said).length, expected.length, JSON.stringify(t.said));
   } finally { await t.close(); }
+});
+
+test("a newer announcement pulled while another writer holds the store is not taken as done, and is kept once the lock is gone", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "mesh-announcements-pulled-busy-"));
+  const dbPath = join(dir, "mesh.db");
+  const db = new DatabaseSync(dbPath), blocker = new DatabaseSync(dbPath);
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 4321;");
+  blocker.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 1;");
+  // The store's busy_timeout as a write failed to begin: observed, never timed.
+  const failedAt: number[] = [];
+  const exec = db.exec.bind(db);
+  (db as unknown as { exec: (sql: string) => void }).exec = (sql: string) => {
+    const timeout = Number(db.prepare("PRAGMA busy_timeout").get()!.timeout);
+    try { exec(sql); } catch (error) { if (sql === "BEGIN IMMEDIATE") failedAt.push(timeout); throw error; }
+  };
+  const peerKey = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, 81)]), format: "der", type: "pkcs8" });
+  const peer = createPublicKey(peerKey).export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+  const peerSigner = { id: peer, sign: (text: string) => sign(null, Buffer.from(text), peerKey).toString("hex") };
+  const { workspaceScope } = await import("../src/mesh/enrollment-door.ts");
+  const scopes = workspaceScope("https://example.test", "ws");
+  const theirs = new Announcements(new DatabaseSync(":memory:")).publish(scopes, descriptor(2234, { node: peer, privateKey: peerKey }, scopes), peerSigner);
+  // The peer keeps revision 1 of itself; while `lock` is set, another writer takes the store's write lock as the
+  // record is handed over, before this station keeps it.
+  let lock = true, locked = 0;
+  const t = await peerExchange(async (request) => {
+    if (request.method !== "meshScopes.exchange") return { versions: {}, records: [] };
+    if (!request.want) return { versions: { [peer]: 1 }, records: [] };
+    if (lock) { blocker.exec("BEGIN IMMEDIATE"); locked++; lock = false; }
+    return { versions: { [peer]: 1 }, records: [theirs] };
+  }, undefined, { db, peer });
+  const stored = () => (blocker.prepare("SELECT revision FROM mesh_announcements WHERE scope = ? AND node = ?").get(scopes, peer) as { revision: number } | undefined)?.revision;
+  const kept = () => t.sync.directory.records(scopes).filter((r) => JSON.parse(r.body).node === peer).length;
+  try {
+    // The first pull fails on the lock: tried again after this station's own 1 s, said as its own failure, and
+    // nothing of it kept as if taken.
+    await t.timers(1);
+    assert.equal(locked, 1);
+    assert.deepEqual(failedAt, [0], "the write failed at once, not after the store's busy_timeout");
+    assert.deepEqual(t.waits, [1_000]);
+    assert.equal(updateFailed(t.said).length, 1, JSON.stringify(t.said));
+    assert.match(String(updateFailed(t.said)[0]!.error), /database is locked/);
+    assert.equal(stored(), undefined);
+    assert.equal(kept(), 0);
+    assert.equal(Number(db.prepare("PRAGMA busy_timeout").get()!.timeout), 4321);
+    // The lock gone, the retry keeps it, and nothing is tried again after.
+    blocker.exec("ROLLBACK");
+    const asked = t.calls();
+    t.due[0]!();
+    await t.settled();
+    assert.ok(t.calls() > asked, "the exchange was asked again");
+    assert.equal(stored(), 1);
+    assert.equal(kept(), 1);
+    assert.deepEqual(t.waits, [1_000], "no retry after it was kept");
+    assert.equal(updateFailed(t.said).length, 1);
+  } finally {
+    if (blocker.isTransaction) blocker.exec("ROLLBACK");
+    await t.close();
+    blocker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("Node and Rust verify the same signed address fixture", async () => {
@@ -834,6 +897,119 @@ test("D158: cold-cache Announcements.take avoids write locks when DB is current,
     blocker.close();
     target.close();
     source.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A newer batch taken while another writer holds the write lock fails at once
+// with SQLite's own error instead of waiting out busy_timeout on the main thread, keeps nothing, restores the
+// connection's timeout, and is kept whole when the exchange tries it again.
+test("a newer mesh announcement batch under another connection's write lock fails at once and is kept on retry", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "mesh-announcements-busy-"));
+  const dbPath = join(dir, "mesh.db");
+  const source = new DatabaseSync(":memory:"), source2 = new DatabaseSync(":memory:");
+  const target = new DatabaseSync(dbPath);
+  const blocker = new DatabaseSync(dbPath);
+  const busyOf = (db: DatabaseSync) => Number((db.prepare("PRAGMA busy_timeout").get() as { timeout: unknown }).timeout);
+  // What the connection ran, and its busy_timeout as it began each write: observed, never timed.
+  const execs: string[] = [], atBegin: number[] = [];
+  const exec = target.exec.bind(target);
+  (target as unknown as { exec: (sql: string) => void }).exec = (sql: string) => {
+    execs.push(sql);
+    if (sql === "BEGIN IMMEDIATE") atBegin.push(busyOf(target));
+    exec(sql);
+  };
+  try {
+    target.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 4321;");
+    blocker.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 1;");
+    const otherKey = createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.alloc(32, 80)]), format: "der", type: "pkcs8" });
+    const other = createPublicKey(otherKey).export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+    const otherSigner = { id: other, sign: (text: string) => sign(null, Buffer.from(text), otherKey).toString("hex") };
+    const both = new Set([node, other]);
+    const origin = new Announcements(source), origin2 = new Announcements(source2);
+    const rev = [origin.publish(scope, descriptor(1234), signer), origin.publish(scope, descriptor(1235), signer),
+      origin.publish(scope, descriptor(1236), signer), origin.publish(scope, descriptor(1237), signer)];
+    const theirs = [origin2.publish(scope, descriptor(2234, { node: other, privateKey: otherKey }), otherSigner),
+      origin2.publish(scope, descriptor(2235, { node: other, privateKey: otherKey }), otherSigner)];
+    const revOf = (records: { body: string }[], who: string) => records.map((r) => JSON.parse(r.body)).find((v) => v.node === who)?.revision;
+    const stored = (who: string) => (blocker.prepare("SELECT revision FROM mesh_announcements WHERE scope = ? AND node = ?").get(scope, who) as { revision: number } | undefined)?.revision;
+
+    assert.equal(new Announcements(blocker).take(rev[1]!, scope, allowed), true);
+    const kept = new Announcements(target);
+    execs.length = 0;
+
+    blocker.exec("BEGIN IMMEDIATE");
+    try {
+      // 1) What the store already has, cold then warm, takes no write lock and leaves the timeout alone.
+      assert.deepEqual(kept.takeManyDetailed([rev[1]!], scope, allowed), { changed: false, cacheUpdated: true });
+      assert.deepEqual(kept.takeManyDetailed([rev[0]!, rev[1]!], scope, allowed), { changed: false, cacheUpdated: false });
+      assert.deepEqual(execs, [], "a batch the store already has runs no write and touches no pragma");
+
+      // 2) A newer batch fails at once with SQLite's busy error, keeping nothing and polluting no cache.
+      let busy: unknown;
+      assert.throws(() => kept.takeManyDetailed([rev[2]!, theirs[0]!], scope, both), (error) => { busy = error; return true; });
+      assert.equal(((busy as { errcode?: number }).errcode ?? 0) & 255, 5, String(busy));
+      assert.match(String(busy), /database is locked/);
+      assert.deepEqual(atBegin, [0], "the write began with busy_timeout 0");
+      assert.deepEqual(execs, ["PRAGMA busy_timeout=0", "BEGIN IMMEDIATE", "PRAGMA busy_timeout=4321"], "a BEGIN that failed rolls nothing back");
+      assert.equal(busyOf(target), 4321, "the connection's own timeout restored");
+      assert.equal(target.isTransaction, false);
+      assert.equal(revOf(kept.list(scope, both), node), 2);
+      assert.equal(revOf(kept.list(scope, both), other), undefined);
+      assert.equal(stored(node), 2);
+      assert.equal(stored(other), undefined);
+    } finally {
+      blocker.exec("ROLLBACK");
+    }
+
+    // 3) The same batch again once the lock is gone is kept whole, cache and store at its high-water mark.
+    execs.length = 0; atBegin.length = 0;
+    assert.deepEqual(kept.takeManyDetailed([rev[2]!, theirs[0]!], scope, both), { changed: true, cacheUpdated: true });
+    assert.deepEqual(atBegin, [0]);
+    assert.equal(busyOf(target), 4321);
+    assert.equal(revOf(kept.list(scope, both), node), 3);
+    assert.equal(revOf(kept.list(scope, both), other), 1);
+    assert.equal(stored(node), 3);
+    assert.equal(stored(other), 1);
+
+    // 4) A write failing after BEGIN rolls the whole batch back, keeps the first error and the timeout, and the
+    //    same batch is kept once nothing refuses it.
+    exec(`CREATE TEMP TRIGGER refuse_other BEFORE INSERT ON main.mesh_announcements WHEN NEW.node = '${other}' BEGIN SELECT RAISE(ABORT, 'second write refused'); END`);
+    execs.length = 0; atBegin.length = 0;
+    assert.throws(() => kept.takeManyDetailed([rev[3]!, theirs[1]!], scope, both), /second write refused/);
+    assert.deepEqual(atBegin, [0]);
+    assert.deepEqual(execs, ["PRAGMA busy_timeout=0", "BEGIN IMMEDIATE", "ROLLBACK", "PRAGMA busy_timeout=4321"]);
+    assert.equal(busyOf(target), 4321);
+    assert.equal(target.isTransaction, false);
+    assert.equal(stored(node), 3, "the first write of the batch was rolled back");
+    assert.equal(stored(other), 1);
+    assert.equal(revOf(kept.list(scope, both), node), 3);
+    assert.equal(revOf(kept.list(scope, both), other), 1);
+    exec("DROP TRIGGER temp.refuse_other");
+    assert.deepEqual(kept.takeManyDetailed([rev[3]!, theirs[1]!], scope, both), { changed: true, cacheUpdated: true });
+    assert.equal(stored(node), 4);
+    assert.equal(stored(other), 2);
+    assert.equal(revOf(kept.list(scope, both), node), 4);
+    assert.equal(revOf(kept.list(scope, both), other), 2);
+    assert.equal(busyOf(target), 4321);
+
+    // 5) Inside a transaction of the caller's own nothing is begun or rolled back: the caller's stays open.
+    exec("BEGIN");
+    try {
+      execs.length = 0;
+      assert.throws(() => kept.takeManyDetailed([rev[3]!], scope, both), /active transaction/);
+      assert.deepEqual(execs, []);
+      assert.equal(target.isTransaction, true);
+      assert.equal(busyOf(target), 4321);
+    } finally { exec("ROLLBACK"); }
+  } finally {
+    blocker.close();
+    target.close();
+    source.close();
+    source2.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,0 +1,127 @@
+import "base_codec"
+import "sql_db"
+
+pub struct UploadTransfer {
+  pub thread : Int64
+  pub from : String
+  pub to : String
+  pub owner : String
+}
+
+// The Node station installs the same local table and triggers in attachment-paths.ts.
+let EVICTED_ATTACHMENTS_DDL : String =
+"CREATE TABLE IF NOT EXISTS evicted_attachments (" +
+"thread INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY (thread, path)) WITHOUT ROWID;" +
+"CREATE TRIGGER IF NOT EXISTS evicted_attachments_delete AFTER DELETE ON threads BEGIN DELETE FROM evicted_attachments WHERE thread = OLD.id; END;" +
+"CREATE TRIGGER IF NOT EXISTS evicted_attachments_insert AFTER INSERT ON threads BEGIN DELETE FROM evicted_attachments WHERE thread = NEW.id; END;" +
+"CREATE TRIGGER IF NOT EXISTS evicted_attachments_restore AFTER UPDATE OF cloud_evicted_at ON threads WHEN NEW.cloud_evicted_at IS NULL BEGIN DELETE FROM evicted_attachments WHERE thread = OLD.id; END;"
+
+// Page by message number even when a page has no attachments. The last entry and letter stay on disk.
+fn visit_attachment_paths(
+  db : sql_db::Db,
+  tid : Int64,
+  before : Option[(Int64, Int64)],
+  add : (String) -> Result[Unit, sql_db::SqlError],
+) -> Result[Unit, sql_db::SqlError] {
+  let id = sql_db::int64_to_json(tid)
+  for table in ["entries", "letters"] {
+    let upper = if before.is_some() { " AND n < ?3" } else { "" }
+    let sql = "SELECT n, attachments FROM " + table + " WHERE thread = ?1 AND n > ?2" + upper + " ORDER BY n LIMIT 500"
+    let mut after = -9007199254740991L
+    while true {
+      let args = [id, sql_db::int64_to_json(after)]
+      if before is Some(last) {
+        args.push(sql_db::int64_to_json(if table == "entries" { last.0 } else { last.1 }))
+      }
+      let page = db.all(sql, args)?
+      for row in page {
+        after = row_i64(row, "n")
+        let raw = row_str(row, "attachments")
+        if raw == "" || raw == "[]" { continue }
+        match base_codec::json_parse(raw) {
+          Ok(base_codec::Json::Arr(items)) => {
+            for item in items {
+              match base_codec::json_get(item, "path") {
+                Some(base_codec::Json::Str(p)) if p != "" && !p.contains("\x00") => add(p)?
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      if page.length() < 500 { break }
+    }
+  }
+  Ok(())
+}
+
+fn keep_evicted_paths(db : sql_db::Db, tid : Int64, last : (Int64, Int64)) -> Result[Unit, sql_db::SqlError] {
+  let id = sql_db::int64_to_json(tid)
+  visit_attachment_paths(db, tid, Some(last), fn(path : String) -> Result[Unit, sql_db::SqlError] {
+    let _ = db.run("INSERT OR IGNORE INTO evicted_attachments(thread, path) VALUES (?1, ?2)", [id, base_codec::json_str(path)])?
+    Ok(())
+  })
+}
+
+fn collect_attachment_paths(db : sql_db::Db, tid : Int64, paths : Map[String, Bool]) -> Result[Unit, sql_db::SqlError] {
+  visit_attachment_paths(db, tid, None, fn(path : String) -> Result[Unit, sql_db::SqlError] {
+    paths.set(path, true)
+    Ok(())
+  })?
+  let id = sql_db::int64_to_json(tid)
+  let mut after = ""
+  while true {
+    let page = db.all(
+      "SELECT path FROM evicted_attachments WHERE thread = ?1 AND path > ?2 ORDER BY path LIMIT 500",
+      [id, base_codec::json_str(after)],
+    )?
+    for row in page {
+      after = row_str(row, "path")
+      paths.set(after, true)
+    }
+    if page.length() < 500 { break }
+  }
+  Ok(())
+}
+
+// As in restoreSharedPaths, leave the local message and author intact. Only a
+// verified move in the same thread can update an attachment in a retained row.
+fn restore_shared_paths(db : sql_db::Db, table : String, r : base_codec::Json, uploads : Map[String,String]) -> Result[Unit,sql_db::SqlError] {
+  let get = fn(k : String) -> base_codec::Json { base_codec::json_get(r,k).unwrap_or(base_codec::json_null()) }
+  let thread = get("thread")
+  let n = get("n")
+  let raw = match get("attachments") { Str(s) => s; _ => return Ok(()) }
+  let existing = match db.first("SELECT attachments FROM "+table+" WHERE thread=? AND n=? AND ts IS ? AND author IS ?",[thread,n,get("ts"),get("author")])? {
+    Some(row) => row_str(row,"attachments")
+    None => return Ok(())
+  }
+  if existing == "" || existing == raw { return Ok(()) }
+  let before = match base_codec::json_parse(existing) { Ok(Arr(a)) => a; _ => return Ok(()) }
+  let after = match base_codec::json_parse(raw) { Ok(Arr(a)) => a; _ => return Ok(()) }
+  if before.length() != after.length() { return Ok(()) }
+  let mut changed = false
+  for i in 0..<before.length() {
+    let from = match base_codec::json_get(before[i],"path") { Some(Str(s)) => s; _ => continue }
+    let to = match base_codec::json_get(after[i],"path") { Some(Str(s)) => s; _ => continue }
+    if from == to { continue }
+    let parts = from.split("/")
+    let _ = parts.pop()
+    let old = match uploads.get(parts.join("/")) { Some(s) => s; None => continue }
+    let owner = match uploads.get(to) { Some(s) => s; None => continue }
+    if old == owner { continue }
+    if db.first("SELECT 1 FROM thread_sessions a JOIN thread_sessions b ON a.thread=b.thread " +
+      "JOIN sessions s ON a.session=s.key JOIN sessions t ON b.session=t.key AND s.ws IS t.ws " +
+      "JOIN threads h ON h.id=a.thread AND h.cloud_evicted_at IS NOT NULL " +
+      "WHERE a.thread=? AND a.session=? AND b.session=?",[thread,base_codec::json_str(old),base_codec::json_str(owner)])? is None {
+      return Err(sql_db::sql_error(-1,"The shared chat changed during backup replay."))
+    }
+    if let Obj(fields) = before[i] { base_codec::json_obj_set(fields,"path",base_codec::json_str(to)) }
+    changed = true
+  }
+  if changed {
+    let updated = base_codec::json_stringify(base_codec::json_arr(before))
+    let _ = db.run("UPDATE "+table+" SET attachments=? WHERE thread=? AND n=? AND attachments=?",[base_codec::json_str(updated),thread,n,base_codec::json_str(existing)])?
+  }
+  Ok(())
+}

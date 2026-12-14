@@ -23,9 +23,18 @@ export type PluginCall =
   /// An installed plugin's module (`id`, its SHA-256 as the registry names it): where it is kept on this device, read
   /// of the station where it is not (views/plugin-module.ts); `bytes`: its bytes beside the answer even where it is a
   /// file (an app that reads no files by their path: pion/app's plugin view host).
-  | { kind: "module"; workspace: string; station: string; id: string; sha256: string; bytes: boolean };
+  | { kind: "module"; workspace: string; station: string; id: string; sha256: string; bytes: boolean }
+  /// A speech-to-text session of plugin `id` on the station (views/plugin-stt.ts): begun (`stt.start`, the audio it
+  /// will be sent and what the person speaks), fed a piece of audio (`stt.audio`, its bytes in base64), ended
+  /// (`stt.end`, `commit` or `cancel`, a batch recording's MIME type).
+  | { kind: "sttStart"; workspace: string; station: string; id: string; encoding: string; sampleRate: number; channels: number; locale: string; hints: string[] }
+  | { kind: "sttAudio"; workspace: string; station: string; session: string; seq: number; audioBase64: string; durationMs: number }
+  | { kind: "sttEnd"; workspace: string; station: string; session: string; reason: "commit" | "cancel"; mimeType: string };
 
-export const PLUGIN_CALLS = ["setEnabled", "uninstall", "resignHead", "clearQuarantine", "inspectAsk", "approveInstall", "rejectInstall", "module"];
+export const PLUGIN_CALLS = ["setEnabled", "uninstall", "resignHead", "clearQuarantine", "inspectAsk", "approveInstall", "rejectInstall", "module", "stt.start", "stt.audio", "stt.end"];
+
+/// A speech-to-text session's id as the station spells it (host_plugins `is_stt_session`).
+const STT_SESSION = /^stt-[0-9a-f]{24}$/;
 
 export const missing = (field: string) => CoreError.invalid(t("core-misc.params.missing", { field }));
 
@@ -55,6 +64,39 @@ export function parsePlugin(name: string, params: unknown): PluginCall | null {
   const workspace = text("workspace");
   const station = text("station");
   if (station.includes("/")) throw missing("station");
+  if (name === "plugin.stt.start") {
+    const id = text("id");
+    if (!isPluginId(id)) throw missing("id");
+    const int = (field: string, dflt: number, lo: number, hi: number) => {
+      const v = get(params, field);
+      if (v === undefined || v === null) return dflt;
+      if (typeof v !== "number" || !Number.isSafeInteger(v) || v < lo || v > hi) throw missing(field);
+      return v;
+    };
+    const locale = get(params, "locale");
+    if (locale !== undefined && locale !== null && (typeof locale !== "string" || locale.length > 35)) throw missing("locale");
+    const hints = get(params, "hints");
+    if (hints !== undefined && hints !== null && (!Array.isArray(hints) || hints.length > 64 || hints.some((h) => typeof h !== "string" || h.length > 128))) throw missing("hints");
+    return { kind: "sttStart", workspace, station, id, encoding: text("encoding"), sampleRate: int("sampleRate", 16000, 8000, 48000), channels: int("channels", 1, 1, 2), locale: typeof locale === "string" ? locale : "", hints: Array.isArray(hints) ? (hints as string[]) : [] };
+  }
+  if (name === "plugin.stt.audio") {
+    const session = text("sessionId");
+    if (!STT_SESSION.test(session)) throw missing("sessionId");
+    const seq = get(params, "seq");
+    const ms = get(params, "durationMs");
+    if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) throw missing("seq");
+    if (typeof ms !== "number" || !Number.isSafeInteger(ms) || ms < 0 || ms > 600000) throw missing("durationMs");
+    return { kind: "sttAudio", workspace, station, session, seq, audioBase64: text("audioBase64"), durationMs: ms };
+  }
+  if (name === "plugin.stt.end") {
+    const session = text("sessionId");
+    if (!STT_SESSION.test(session)) throw missing("sessionId");
+    const reason = text("reason");
+    if (reason !== "commit" && reason !== "cancel") throw missing("reason");
+    const mime = get(params, "mimeType");
+    if (mime !== undefined && mime !== null && typeof mime !== "string") throw missing("mimeType");
+    return { kind: "sttEnd", workspace, station, session, reason, mimeType: typeof mime === "string" ? mime : "" };
+  }
   switch (name.slice(7)) {
     case "setEnabled": {
       const id = text("id");

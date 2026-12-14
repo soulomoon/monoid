@@ -44,6 +44,7 @@ uint8_t *sf_shell_call_sync(const void *s, const uint8_t *o, size_t ol, const ui
 uint8_t sf_shell_screen_ack(const void *s, uint64_t c, double t) { (void)s; (void)c; (void)t; return 0; }
 uint8_t sf_shell_screen_ack_wait(const void *s, uint64_t c, double t, uint32_t w) { (void)s; (void)c; (void)t; (void)w; return 0; }
 uint8_t sf_shell_screen_input(const void *s, uint64_t c, const uint8_t *j, size_t l) { (void)s; (void)c; (void)j; (void)l; return 0; }
+void sf_shell_set_waiting(const void *s, const int64_t *w) { (void)s; (void)w; }
 void sf_free(uint8_t *p, size_t l) { (void)p; (void)l; }
 STUB
 }
@@ -132,27 +133,14 @@ case "$PLATFORM" in
       grep -qx "$sym" "$OUT_DIR/dynsym.txt" || { echo "check-native-host.sh: libstillfail.so does not export $sym" >&2; exit 1; }
     done
     "$BIN/llvm-strip" -o "$OUT_DIR/libstillfail.stripped.so" "$OUT_DIR/libstillfail.so"
-    # STILLFAIL_CORE=dual's own C as `packages/stillfail_host_dual` and android-pion.sh compile it (its warnings errors):
-    # the host's dispatch and the core's switch, and Hermes's android_core.c under its own names beside the Pion core,
-    # which defines none of the library's (each name once in the APK's library)
-    DUAL="$OUT_DIR/dual"
-    mkdir -p "$DUAL"
-    HH="$REPO_ROOT/client/hermes-host"
+    # the host's own C, its warnings errors: what `packages/stillfail_host` compiles for Android
+    WARN="$OUT_DIR/warn"
+    mkdir -p "$WARN"
     SH="$APP_DIR/packages/stillfail_host/native"
-    for src in "$APP_DIR/native/core_mode_switch.c" "$SH/stillfail_host_android.c" "$SH/stillfail_host_glue.c"; do
-      "$NDK_CC" -std=c11 -O2 -fPIC -Wall -Wextra -Werror -DPION_CORE_IN_PION_APP -DSTILLFAIL_CORE_DUAL -I"$HH" \
-        -I"$APP_DIR/native" -I"$APP_DIR/packages/core/native" -c "$src" -o "$DUAL/$(basename "$src" .c).o"
+    for src in "$SH/stillfail_host_android.c" "$SH/stillfail_host_glue.c"; do
+      "$NDK_CC" -std=c11 -O2 -fPIC -Wall -Wextra -Werror -DPION_CORE_IN_PION_APP -I"$REPO_ROOT/pion/client-core/packages/core_abi/native" \
+        -I"$APP_DIR/native" -I"$APP_DIR/packages/core/native" -c "$src" -o "$WARN/$(basename "$src" .c).o"
     done
-    "$NDK_CC" -O2 -fPIC -Wall -Werror -DSTILLFAIL_CORE_DUAL -I"$HH" -I"$HH/engine" -c "$HH/android_core.c" \
-      -o "$DUAL/android_core.o"
-    "$BIN/llvm-nm" -g --defined-only "$DUAL/android_core.o" | awk '{print $NF}' | sort -u > "$DUAL/hermes.txt"
-    for sym in hermes_mb_core_start hermes_mb_core_send hermes_mb_core_stop hermes_android_start_alone hermes_android_adb_send; do
-      grep -qx "$sym" "$DUAL/hermes.txt" || { echo "check-native-host.sh: dual android_core.o does not define $sym" >&2; exit 1; }
-    done
-    { "$BIN/llvm-nm" -g --defined-only "$LIB" "$DUAL/core_mode_switch.o" "$DUAL/stillfail_host_android.o" \
-        "$DUAL/stillfail_host_glue.o" 2>/dev/null | awk 'NF >= 3 {print $NF}'; } | sort -u > "$DUAL/pion.txt"
-    clash="$(comm -12 "$DUAL/hermes.txt" "$DUAL/pion.txt")"
-    [ -z "$clash" ] || { echo "check-native-host.sh: dual android_core.o defines what the Pion core's library does: $clash" >&2; exit 1; }
     echo "OK: Android arm64 staticlib $(size_of "$LIB") B; JNI library linked with no undefined symbols:" \
       "$(size_of "$OUT_DIR/libstillfail.so") B ($(size_of "$OUT_DIR/libstillfail.stripped.so") B stripped)"
     ;;

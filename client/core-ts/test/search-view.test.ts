@@ -17,11 +17,12 @@ for (const more of [true, false]) test(`a station's six chat hits ${more ? "with
     ok: () => ({ members: [] }),
     stations: () => [{ address: "ws/st", name: "studio", emoji: null, icon: null, online: true }],
     foundMessages: () => [],
+    chatOfThread: () => undefined,
     whole: (row) => row,
     me: () => null,
     clock: () => ({ now: 0, offsetMin: 0 }),
   };
-  const result = searchView(source, { days: [] }, topic);
+  const result = searchView(source, [], topic);
   assert.ok("ok" in result);
   const shown = result.ok as { items: unknown[]; chatsMore: boolean };
   assert.equal(shown.items.length, hits.length);
@@ -50,18 +51,15 @@ test("multi-station chat results are sorted across stations before truncating to
       { address: "ws/st2", name: "st2", emoji: null, icon: null, online: true },
     ],
     foundMessages: () => [],
+    chatOfThread: () => undefined,
     whole: (row) => row,
     me: () => null,
     clock: () => ({ now: 0, offsetMin: 0 }),
   };
-  const localChats = {
-    days: [{
-      items: [{
-        id: "active-1", session: "active-1", thread: 50, title: "Admin CLI 活跃对话",
-        station: "ws/st1", stationName: "st1", agents: [], last: null, unread: false, mine: true, lastActiveAt: 50,
-      }],
-    }],
-  };
+  const localChats = [{
+    id: "active-1", session: "active-1", thread: 50, title: "Admin CLI 活跃对话",
+    station: "ws/st1", stationName: "st1", agents: [], last: null, unread: false, mine: true, lastActiveAt: 50,
+  }];
   const result = searchView(source, localChats, query);
   assert.ok("ok" in result);
   const shown = result.ok as { items: { id: string; archived?: boolean; foundText?: string; foundMarks?: unknown[] }[]; chatsMore: boolean };
@@ -83,12 +81,13 @@ test("a search with no station reached says what it found is only this device's 
     ok: () => ({ members: [] }),
     stations: () => online.map((on, i) => ({ address: `ws/st${i}`, name: `st${i}`, emoji: null, icon: null, online: on })),
     foundMessages: () => [],
+    chatOfThread: () => undefined,
     whole: (row) => row,
     me: () => null,
     clock: () => ({ now: 0, offsetMin: 0 }),
   });
   const noteOf = (online: boolean[]) => {
-    const result = searchView(source(online), { days: [] }, topic);
+    const result = searchView(source(online), [], topic);
     assert.ok("ok" in result);
     return (result.ok as { note?: string }).note;
   };

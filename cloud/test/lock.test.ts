@@ -385,3 +385,35 @@ test("an entry signed with a device someone else put in under the signer's name 
   // alice's own device signs it: taken.
   assert.equal(extendLock([g, put], [await owner.entry(ws, put, "disable", {})], 2000).adding.length, 1);
 });
+
+test("an entry said again in one write is looked up by its seq: the same skipped, another refused, before and after a restart", async () => {
+  const owner = signer("alice");
+  const ws = "01HZZZZZZZZZZZZZZZZZZZZZZZ";
+  const device = (s: ReturnType<typeof signer>, label: string) => ({ id: s.key.slice(8), sub: "alice", kind: "app", label, sign_key: s.key });
+  const fork = (f: () => unknown) => assert.throws(f, (e: any) => e instanceof LockAppendRefused && e.code === "lock_fork");
+  const g = await owner.genesis(ws);
+  const one = await owner.entry(ws, g, "device", device(signer("alice"), "one"));
+  const two = await owner.entry(ws, one, "device", device(signer("alice"), "two"));
+  const other = await owner.entry(ws, g, "device", device(signer("alice"), "other"));
+  // Said again in the same write: the same is skipped, another of its seq is a fork.
+  assert.deepEqual(extendLock([g], [one, two, one, two], 2000).adding.map((a) => a.e.seq), [1, 2]);
+  fork(() => extendLock([g], [one, two, other], 2000));
+  // Of what is kept: the same skipped, another a fork.
+  assert.deepEqual(extendLock([g, one], [g, one, two], 2000).adding.map((a) => a.e.seq), [2]);
+  fork(() => extendLock([g, one], [other, two], 2000));
+  // A chain turned off starts again: the old chain's entries are of it no more.
+  const off = await owner.entry(ws, g, "disable", {});
+  const again = await owner.genesis(ws, { origins: ["again"] });
+  const first = await owner.entry(ws, again, "device", device(signer("alice"), "first"));
+  const second = await owner.entry(ws, again, "device", device(signer("alice"), "second"));
+  const restarted = extendLock([g, off], [again, first, again, first], 2000);
+  assert.equal(restarted.restart, true);
+  assert.deepEqual(restarted.adding.map((a) => a.e.seq), [0, 1]);
+  fork(() => extendLock([g, off], [again, first, second], 2000));
+  // The old chain's entry of a seq taken after the restart is a fork, though the kept chain holds it.
+  fork(() => extendLock([g, off], [again, first, off], 2000));
+  // What came before a restart in the same write is not kept: a second genesis after it is refused.
+  assert.throws(() => extendLock([g], [off, again], 2000), (e: any) => e instanceof LockAppendRefused && e.code === "lock_exists");
+  // A genesis said again after a restart is skipped as the head's, then the rest is looked up as written.
+  fork(() => extendLock([g, off], [again, first, again, second], 2000));
+});

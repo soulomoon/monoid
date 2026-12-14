@@ -174,7 +174,7 @@ test("software checks, sign-ins, updates and the runner use the shell's runtime 
   const w = world();
   t.after(() => rmSync(w.home, { recursive: true, force: true }));
   const data = join(w.home, ".stillfail");
-  const updates = new Updates({ app: join(data, "app"), data, config: new ConfigFile(data), env: w.env, origin: () => null, registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1" });
+  const updates = new Updates({ app: join(data, "app"), data, config: new ConfigFile(data), env: w.env, origin: () => null, registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", agyManifests: "http://127.0.0.1:1" });
   t.after(() => updates.close());
   await updates.check();
   const codex = () => updates.get("en").find((x) => x.id === "codex")!;

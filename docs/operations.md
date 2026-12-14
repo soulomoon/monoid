@@ -69,6 +69,30 @@ libs/mesh-transport/target/release/mesh-relay --global /path/to/global-relay-dat
   - 中继进程要换成能验转交 token 的构建（zzj3720/iroh `relay/signed-token-delegate`，`cloud/Dockerfile` 和 `relay-update.sh` 钉的版本），否则带 `~` 的 token 一律计为 `invalid`。
   - rescue 只在站点活着时拿得到新 token：站点停摆超过 token 有效期（30 天）后，最后写下的 token 过期，rescue 就连不上官方中继了，只剩直连地址可用。
 
+## 独立中继的公网地址发现（QAD）与单客户端限速
+
+- **公网地址发现（QAD）**：`iroh` 1.0+ 移除了 STUN。当通信双方都在 NAT 后且缺少路由器端口映射（portmapper）或显式公网地址时，station 依赖中继的 QUIC Address Discovery（QAD）发现自己的公网 UDP `IP:port`；若目标中继未开启 QAD，跨 NAT 节点无法获知公网 UDP 地址，流量更容易退化到中继。在具备公网入口的独立中继（自有机器 / 公网 VM）上启用 QAD 时，须满足以下前提：
+  - **由 `iroh-relay` 自身加载 TLS（`[tls]`）**：没有 `[tls]` 配置（例如 TLS 由前置反代终结）时开启 QAD，`iroh-relay` 会拒绝启动（`TLS must be configured in order to spawn a QUIC endpoint`）。
+  - **放行入站 UDP 7842**：QAD 的 UDP 监听默认沿用 HTTPS 的绑定 IP，且当前 station 固定探测中继 URL 主机的 **UDP 7842**（即使 HTTPS 使用 `:24444` 等非 443 端口，也必须把同一公网 IP 的 UDP 7842 映射到中继进程）。
+  - **TOML 位置**：在 `/etc/iroh-relay/relay.toml` **首个 `[table]` 表头之前**修改已有的根键 `enable_quic_addr_discovery = true`（切勿直接追加在 `[access.signed_token]` 之后，该结构带 `deny_unknown_fields` 会导致重启失败；追加在 `[tls]` 之后则会被静默忽略）。
+  - **灰度节点选择**：当前 station 对有效 `RelayMap` 按 `RelayUrl` 字典序只取前 **5** 个中继做 QAD 探测（`MAX_RELAYS = 5`）。灰度开启时应先核对目标 station 的实际中继列表，选择排在前 5 位的节点。
+  - **外部验收**：重启中继后，确认中继 `/metrics` 中的 `qad_connections` 计数增长；从 NAT 后的 station 观察到 QAD 返回公网地址，且业务连接实际选中直连路径。
+- **单客户端入站限速**：表名必须为 **`[limits.client.rx]`**（若旧配置写了 `[limits.client_rx]`，请就地更名；`iroh-relay` 会静默忽略未知表名）。默认值 `bytes_per_second = 4194304`（4 MiB/s）、`max_burst_bytes = 8388608`（8 MiB）用于压平单连接峰值：单连接持续打满且双向计费时，入站约 362.4 GB/天、收发合计约 724.8 GB/天（未计协议开销，十进制 1 TB 约 1.38 天）。按流量包计费的独立中继应按额度与并发下调限速，并在部署后核对实际字节数。配置示意（根键位于文件顶部，表位于其后）：
+
+  ```toml
+  # 位于文件顶部、任何 [table] 表头之前：
+  enable_quic_addr_discovery = true
+
+  # 已有 [limits.client_rx] 请就地更名为：
+  [limits.client.rx]
+  bytes_per_second = 4194304
+  max_burst_bytes = 8388608
+  ```
+
+- **托管中继例外**：
+  - Cloudflare Worker 中继（`cloud/relay-entrypoint.sh`）仅在容器内接收 Worker 转发的内部 HTTP，没有公网 TLS/UDP 入口，因此保持 `enable_quic_addr_discovery = false`，并启用 `[limits.client.rx]`。
+  - L4ES 托管中继没有 `/etc/iroh-relay/relay.toml`（每次启动由环境变量渲染），且目前 `expose` 仅转发 TCP、无法开启 QAD；其镜像、配置、内置上报与 `move_to` 自动换址运维见 `cloud/l4es/README.md`。
+
 ## 管理界面
 
 管理 station 从 workspace 内进入，通过客户端 core 与 station 建立带成员凭证的连接。本机旧管理端口 4760 仅重定向到 cloud，已经不再提供独立管理页；4750 是 agent MCP 端点，不要对公网暴露。这两个端口都默认只监听本机，实际端口以 station 的运行记录为准。
@@ -121,7 +145,7 @@ Claude Code 需要用该 profile 信任聊天的工作目录才能执行 hooks�
   "autoArchiveKeep": 20,
   "slackArchiveDays": 3,
   "archivedWorkspaceDays": 7,
-  "telemetry": { "errors": false }
+  "telemetry": { "logs": true }
 }
 ```
 
@@ -134,7 +158,6 @@ Claude Code 需要用该 profile 信任聊天的工作目录才能执行 hooks�
 - `env` 里的 `{route}` 会替换成每个会话的路由 ID（Codex 的 app-server 按账号共享，替换成账号 ID），用于 OpenCode Go 这类需要会话亲和头的服务。
 - 账号的 `access` 决定运行时怎么接模型：`subscription`（订阅登录）、`opencode-go`、`anthropic-api`（后两种要 `key`）、`api-provider`（用 `provider` 指定服务商，如 `openai`、`deepseek`、`openrouter`、`azure-openai`、`custom`，再加 `key`；Azure OpenAI、Cloudflare、`custom` 还要 `endpoint`，`custom` 的 key 可省），或 `env`（只用 `env` 里手写的变量）。`api-provider` 按服务商目录里的协议决定能跑什么：有 Anthropic 接口的跑 Claude Code，有 Responses 接口的跑 Codex，有 Chat Completions 接口的可用于自动决策；只有 Chat Completions 的服务商不跑任何运行时，`runtimes` 为空。旧版 still.fail 读到 `api-provider` 的账号会显示成 `env`。still.fail 据此生成环境变量；Codex 的服务商配置在启动 app-server 时用 `-c` 传入，不改 `config.toml`。
 - `sandboxes`：托管重任务的沙箱，`[{ "name": "l4es-large", "target": "{name}.team@l4es.afk.surf", "size": "large" }]`。每一项是 `station_list` 里一个可排任务的目标，`station_task` 的 station 填它的 `name`，任务在这个对话自己的沙箱里跑（第一次用时建，闲置后由沙箱服务删除），沙箱里不用装任何东西，有 node 就行。`target` 是沙箱服务的入口，`{name}` 处会换成每台沙箱的名字；`size` 是服务方提供的规格，省略用默认；`identity` 是登录用的私钥路径，省略时用 station 自己生成的 `<数据目录>/run/sandbox/id_ed25519`（第一次用时沙箱服务若要求绑定这把 key，绑定链接会出现在任务日志里）。
-- `telemetry.errors` 打开后，这台 station 的错误（不带内容）上报到 still.fail 的 PostHog 项目，默认关闭。
 - `network.backupSlowTiming` 与环境变量 `STILLFAIL_NO_BACKUP_SLOW_TIMING=1`：在 `beta` 通道上，`Backup` 路径默认启用慢速保活与空闲超时（`5000 ms / 15000 ms`，对应 `beta` 特性 `backupSlowTiming` / `stationBackupSlowTiming`；`stable` 通道保持默认快档）。将 `config.json` 中的 `network.backupSlowTiming` 设为 `false`，或设置 `STILLFAIL_NO_BACKUP_SLOW_TIMING=1` 后重启（client 与 station 均认），可立即强制回滚至默认快档。
 - 共享的记忆和 skills 在 `<数据目录>/agent/`（`MEMORY.md` 和 `skills/`；加入的别的 workspace 的在 `agent/workspaces/<id>/`），同一个 workspace 的各台 station 之间自动保持一致：改动停下 2 秒后发给其它台，两台同时改的按共同的旧版本三方合并。不同步的：station 自带的 skill、链接进来的 skill、只有自己能读的文件（权限 600）、`.venv`/`__pycache__`/`node_modules`，以及超过 512 KB 的文件、超过 4 MB 或 200 个文件的 skill。每个文件最近的版本记在 `<数据目录>/share/memory/`。
 
@@ -181,10 +204,10 @@ Linux CI 使用 GitHub 免费的 `ubuntu-24.04` runner，包括原生件编译�
   - 也可以填完整 SHA（main 上的基础提交，或日志指定分支的最新提交）。版本号必须比上一个正式版大（不然 station 和 app 不会更新），基础不能比上一个正式版的基础旧。
   先构建签名正式 Android、Mac（自托管 runner 上）和 Windows（GitHub 的 Windows runner 上），都是 mbui 的，同测试版；再发网页，最后从该提交构建三个平台的正式 station。各端全部成功才移动 `deployed/stable`；不自动更新用户的 station。测试版继续随 main 自动发布，正式版没有 push 触发器。失败后可用相同 SHA 重跑；已发布到更新正式版后不能借此回退旧版。
 - **增量更新（delta）**：各平台的 app 和 station 更新时，若 feed 里有从它正在跑的版本出发的 delta，就只下载 delta，在本机用已装的文件拼出新包（核对的还是 feed 或签名里写的哈希）；没有或出任何错都照旧下载整包，所以 delta 是可有可无的，生成失败从不挡发布（只记一条 warning）。delta 由 `scripts/release-deltas.ts` 在发布时生成：以发布时线上那个 feed 的版本、以及它的 delta 来自的更早版本为底（最多 10 个，被清掉的跳过），不到整包 80% 的才留下。main 上是 pipeline 的 `deltas-<部分>` job（每个部分一台 Linux runner，只等自己那部分构建完就开始，在检查旁边跑，做好的 delta 先上传，改过的 feed 交给 `put`）；正式版和 preview 由各自直接写 feed 的地方顺带生成（`scripts/release.sh` 的 `put_feed`、`.github/release-desktop.sh`、`beta.sh publish`，Windows 正式版在 `desktop-win-feeds` job）。Windows 安装包旁边会多一个 `<exe>.raw.zst`（`--raw` 出的未压缩安装包，签名里写着它的哈希），station 的每个发布包另存一份 `station/archive/<通道>/<build>-<sha256>-<平台>`，供以后的版本做底；`scripts/release-prune.ts` 留下每个 feed 自己的包和它的 delta 来自的包，其余的删掉。看生成了什么：job 的 summary 里每个 feed 一行（`deltas: mac/beta 8147: from 8146 1.8 MB, …; package 24.9 MB`），或直接看 feed 里的 `deltas`。
-- **安卓崩溃的符号**：PostHog 里安卓 app 的原生崩溃（`$exception`，一段 tombstone 文本）只给出 `libmbui.so` 里的地址（APK 里的库去了符号）。每次 still.fail 自己的安卓发布（测试版和正式版，monoid 的不存）在构建时从链接出来、还没去符号的库写出它的函数符号，存进发布桶的 `symbols/android/<APK 名去掉 .apk>.syms.xz`（如 `symbols/android/stillfail-beta-8300.syms.xz`、正式版 `symbols/android/stillfail-8300.syms.xz`），不对外提供下载，放满 30 天由 `scripts/release-prune.ts` 删掉；写不出或传不上只记一条 warning，不挡发布。崩溃报告里的版本号 0.1.<n> 就是 APK 名里的 n。在登录了 Cloudflare 的机器上：`node scripts/crash-symbols.ts --fetch stillfail-beta-8300 tombstone.txt`（tombstone 省略则读标准输入），每个 `libmbui.so` 帧后面补上 `函数名+0x偏移`；已有符号文件时把 `--fetch <名>` 换成文件路径。
+- **安卓崩溃的符号**：安卓 app 的原生崩溃记录（tombstone 文本）只给出 `libmbui.so` 里的地址（APK 里的库去了符号）。每次 still.fail 自己的安卓发布（测试版和正式版，monoid 的不存）在构建时从链接出来、还没去符号的库写出它的函数符号，存进发布桶的 `symbols/android/<APK 名去掉 .apk>.syms.xz`（如 `symbols/android/stillfail-beta-8300.syms.xz`、正式版 `symbols/android/stillfail-8300.syms.xz`），不对外提供下载，放满 30 天由 `scripts/release-prune.ts` 删掉；写不出或传不上只记一条 warning，不挡发布。崩溃报告里的版本号 0.1.<n> 就是 APK 名里的 n。在登录了 Cloudflare 的机器上：`node scripts/crash-symbols.ts --fetch stillfail-beta-8300 tombstone.txt`（tombstone 省略则读标准输入），每个 `libmbui.so` 帧后面补上 `函数名+0x偏移`；已有符号文件时把 `--fetch <名>` 换成文件路径。
 - **仍手动处理**：relay 用部署脚本（会断开连接）。正式官网随上述正式版 workflow 一起发布。
-- **密钥**：GitHub 的 Environment `production`（只有 main 能用），secret 是部署目录各文件的内容：`DEPLOY_KEYS_JSON`（keys.json）、`GOOGLE_OAUTH_JSON`、`GCP_TELEMETRY_JSON`（Google Cloud 项目 `cueboard-gamma-prod` 里写 traces 和日志的 service account 的 JSON key，角色 `roles/telemetry.writer`；traces 在 Cloud Trace，日志在 Cloud Logging）、`FCM_SERVICE_ACCOUNT_JSON`、`APNS_JSON`（apns.json）、`POSTHOG_JSON`、`VAPID_JSON`（还没有）、`CLOUDFLARE_API_TOKEN`（GitHub-hosted 部署必须配置）。`.github/deploy.sh` 每次把它们写进临时部署目录，用完就删。换密钥：将新的值写入对应的 GitHub Environment secret。
-- **monoid 的 cloud**（2026-11-04 起）：同一份代码在公司的 Cloudflare 账号（AFK.Surf）里另部署一套，正式地址 monoid.build，测试通道 monoid.zone（同 youdid.wtf 之于 still.fail：同一个 API、同一套账号）。账号和 still.fail 不通、不迁移。`STILLFAIL_CLOUD=monoid` 时 `deploy.py` 把各部分的 still.fail 域名换成 monoid 的、去掉 3720.org 的旧路由，部署目录默认 `~/monoid-deploy`。main 的 pipeline 在 still.fail 的 api、static 之后跑 `monoid-api`、`monoid-static`（不发官网）；正式版的网页转正同时转 monoid 自己那份构建。中继和第一次部署手动跑 Actions 的 **monoid** workflow。密钥：production 里的 `MONOID_CLOUDFLARE_API_TOKEN`、`MONOID_DEPLOY_KEYS_JSON`（备份在用户密钥库「monoid cloud 部署密钥」），Google 登录用 `MONOID_GOOGLE_OAUTH_JSON`（缺省回退 still.fail 的）；Android 推送用公司 Firebase 项目 `monoid-build`，正式版和测试版分别注册应用，发送凭据为 `MONOID_FCM_SERVICE_ACCOUNT_JSON`。iOS 推送用 `MONOID_APNS_JSON`（`{keyId, teamId, key, topic:"build.monoid.iphone"}`），APNs key 必须允许该 topic 和 production 环境；PostHog 和 Google Cloud 的 telemetry 仍用 still.fail 的。
+- **密钥**：GitHub 的 Environment `production`（只有 main 能用），secret 是部署目录各文件的内容：`DEPLOY_KEYS_JSON`（keys.json）、`GOOGLE_OAUTH_JSON`、`GCP_TELEMETRY_JSON`（Google Cloud 项目 `cueboard-gamma-prod` 里写 traces 和日志的 service account 的 JSON key，角色 `roles/telemetry.writer`；traces 在 Cloud Trace，日志在 Cloud Logging）、`FCM_SERVICE_ACCOUNT_JSON`、`APNS_JSON`（apns.json）、`VAPID_JSON`（还没有）、`CLOUDFLARE_API_TOKEN`（GitHub-hosted 部署必须配置）。`.github/deploy.sh` 每次把它们写进临时部署目录，用完就删。换密钥：将新的值写入对应的 GitHub Environment secret。
+- **monoid 的 cloud**（2026-11-04 起）：同一份代码在公司的 Cloudflare 账号（AFK.Surf）里另部署一套，正式地址 monoid.build，测试通道 monoid.zone（同 youdid.wtf 之于 still.fail：同一个 API、同一套账号）。账号和 still.fail 不通、不迁移。`STILLFAIL_CLOUD=monoid` 时 `deploy.py` 把各部分的 still.fail 域名换成 monoid 的、去掉 3720.org 的旧路由，部署目录默认 `~/monoid-deploy`。main 的 pipeline 在 still.fail 的 api、static 之后跑 `monoid-api`、`monoid-static`（不发官网）；正式版的网页转正同时转 monoid 自己那份构建。中继和第一次部署手动跑 Actions 的 **monoid** workflow。密钥：production 里的 `MONOID_CLOUDFLARE_API_TOKEN`、`MONOID_DEPLOY_KEYS_JSON`（备份在用户密钥库「monoid cloud 部署密钥」），Google 登录用 `MONOID_GOOGLE_OAUTH_JSON`（缺省回退 still.fail 的）；Android 推送用公司 Firebase 项目 `monoid-build`，正式版和测试版分别注册应用，发送凭据为 `MONOID_FCM_SERVICE_ACCOUNT_JSON`。iOS 推送用 `MONOID_APNS_JSON`（`{keyId, teamId, key, topic:"build.monoid.iphone"}`），APNs key 必须允许该 topic 和 production 环境；Google Cloud 的 telemetry 仍用 still.fail 的。
 - **iOS TestFlight**：手动运行 `mbui-testflight.yml` 默认 `product=both`，一次测试后分别发布 still.fail 和 monoid，使用同一个 main SHA、版本和新 build number；也可以选择 `stillfail` 或 `monoid` 单独发布。每款 App 使用自己的描述文件和发布核对开关，并有独立的上传锁；一款失败不取消另一款，上传成功的各自触发分发，默认都进入内部组和外部组并提交 Beta App Review。发布前分别核对两款的迁移、能力和加密声明，再将 environment `ios-testflight` 的 `IOS_RELEASE_REVIEWED`、`MONOID_IOS_RELEASE_REVIEWED` 设为 true；结束后复原。build number 必须高于以往所有发布任务用过的号，包括失败和取消的。上传成功但分发失败时，只为该产品运行 `mbui-testflight-distribute.yml`，沿用已上传的版本和 build number。
 - **monoid iOS**：一个应用身份 `build.monoid.iphone`（App Store Connect ID `6832495462`）从 TestFlight 沿用到 App Store，分享扩展 `build.monoid.iphone.share`，共享组 `group.build.monoid.iphone`。在公司 Apple 团队注册这三项、给主 App 启用 Push Notifications，并给两个 App ID 关联共享组后，用 CI 现有 Apple Distribution 证书创建两份 App Store 描述文件。在 GitHub Environment `ios-testflight` 设置 `MONOID_IOS_APP_PROFILE_B64`／`MONOID_IOS_SHARE_PROFILE_B64` secrets，及 `MONOID_IOS_APP_GROUP`、`MONOID_IOS_RELEASE_REVIEWED` vars；最后一项只在应用身份、能力和加密声明已审核后设为 true。共用公司的 CI 签名证书和 ASC 上传凭据，描述文件分开。上传与分发都会校验 App Store Connect 记录的 Bundle ID，后续分发轮次保留产品选择。App 内的名称、云地址和分享扩展说明来自签名的 monoid 配置。
 - **自托管 runner 跑什么**。Mini1 跑 Apple 原生件、仅 Mac 检查、部分发布构建和测试站更新。Fork PR 使用 GitHub 托管 runner。带密钥的发布任务仍只在 main 的 production 环境里。

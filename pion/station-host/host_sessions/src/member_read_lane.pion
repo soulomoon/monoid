@@ -1,0 +1,959 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "readops_core"
+import "readops_local"
+import "sql_db"
+import "station_store"
+
+// Members' reads, off the sessions actor (read/pool.ts `Readers`, as the reader's `--serve` answers them for Node): the
+// store's one writer only decides that an ask is a read and does on its own thread what must be done there first
+// (`member_refused`, a keyed write's `once`, `record_owner_active`, the workload's flush, `drain_archived`), then hands
+// the read to this lane, whose threads each keep one `query_only` connection of their own and answer the asker.
+//
+// Two bounded queues by who waits (the contract's levels, inferred from where an ask comes in while no device says
+// its own): `shown` and `sync` reads take the fast threads, `idle` ones (a batch's lines, `#remote`'s jobs' ends) the
+// slow; a queue that is full refuses at once with `station.refused.busy`, never queues without end.
+//
+// What reads here: only a `ReadConn`, which only this file makes, and the actor holds none, so a read of the routes the
+// member door hands here (`member_route`'s `route_read` and `changed_read`, and the batch's lines) does not compile on
+// the actor's connection. A read a deeper function of the actor's makes (a write answered with its view) is kept here
+// (`read_later`) and handed on by whoever answers its ask (`member_request` after `drain_archived`, `answered_now`,
+// `keep_title`): the plane is told what a write changed before the read that answers it can go out.
+//
+// What the actor still reads on its own connection for a member's read, as Node's main thread does: the gate every ask
+// goes through first (`unseen_path`'s lookups by key, as api/seen.ts `elsewhere`), and the routes it answers itself,
+// never handed here (a session's skills, `thread_named` resolving a thread's name for the lane, pending requests,
+// workspace settings, progress, profiles, rigs: point lookups and short lists, or files). The meter tells each apart
+// in GET /status (`actorGate`, `actorReads`: member_actor_meter.pion); a route of the latter moved here moves its
+// reads out of `actorReads`.
+
+/// What the store's reads answer by: `shown` someone looks at it now, `sync` it must be timely but nobody watches,
+/// `idle` it fills something in.
+enum ReadWait {
+  WaitShown
+  WaitSync
+  WaitIdle
+}
+
+fn ReadWait::is_fast(self : ReadWait) -> Bool {
+  match self {
+    WaitIdle => false
+    _ => true
+  }
+}
+
+fn ReadWait::is_shown(self : ReadWait) -> Bool {
+  match self {
+    WaitShown => true
+    _ => false
+  }
+}
+
+// (each queue's most, and the statements each lane connection keeps of sqlite_ffi's process-wide table of
+// STQ_MAX_STMTS = 4096: at most 4 lane threads, each a read connection keeping `LANE_KEPT_MOST` and a writer for what a
+// read brings on keeping `LANE_WRITER_KEPT_MOST`, so 4 x (256 + 64) = 1280 of the table, the actor's 256 and the
+// pools' beside them; each lets the least recently used go one at a time, sql_db `Kept`)
+let LANE_FAST_MOST : Int = 32
+let LANE_SLOW_MOST : Int = 16
+let LANE_KEPT_MOST : Int = 256
+let LANE_WRITER_KEPT_MOST : Int = 64
+
+/// A connection reads go on: the lane's own (`query_only`), a wait pool thread's (`pool_read_conn`), or a test's
+/// (`ReadConn::of`). A write a read needs first (`bring_on`) goes on `writer`, opened once it is needed.
+pub struct ReadConn {
+  db : sql_db::Db
+  path : String
+  mut writer : Option[sql_db::Db]
+  // (the writer is the reads' own connection: a store in memory, or a wait pool job's connection)
+  same : Bool
+  // The lane's stop word both its connections are stopped on (`sql_db::Db::stop_on`): said as the lane closes, what
+  // either runs or waits for is given up, and the read answers the station is stopping (`LaneRead::run`).
+  stop : Option[Ptr]
+  memory_cache : readops_local::MemoryCache
+}
+
+/// Whether the lane this connection is of began to stop: what it read since may be cut short, so it is not answered.
+fn ReadConn::stopped(self : ReadConn) -> Bool {
+  match self.stop { Some(p) => sql_db::stop_word_said(p); None => false }
+}
+
+/// The one connection of a store in memory (tests): reads and the writes they need on it alike. Only this file and
+/// tests make one (`scripts/check.sh`).
+fn ReadConn::of(db : sql_db::Db) -> ReadConn {
+  ReadConn::{ db: db, path: "", writer: Some(db), same: true, stop: None, memory_cache: readops_local::MemoryCache::new() }
+}
+
+/// A wait pool thread's own connection, read and written on as before: never the actor's.
+fn pool_read_conn(db : sql_db::Db) -> ReadConn {
+  ReadConn::{ db: db, path: "", writer: Some(db), same: true, stop: None, memory_cache: readops_local::MemoryCache::new() }
+}
+
+/// A connection of the lane's: the store's file opened `query_only`, keeping `LANE_KEPT_MOST` statements, with a page
+/// cache and temporary b-trees in memory for its reads (`sql_db::READ_CONN_PRAGMAS`: its memory budget).
+fn ReadConn::attach(path : String, stop~ : Option[Ptr] = None) -> Result[ReadConn, String] {
+  if path == "" || path == ":memory:" || path.starts_with("file::memory:") {
+    return Err("the members' read lane reads a store on disk, not one in memory")
+  }
+  let db = match sql_db::Db::attach(path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  match db.exec("PRAGMA query_only = ON; " + sql_db::READ_CONN_PRAGMAS) {
+    Ok(_) => ()
+    Err(e) => {
+      db.close()
+      return Err(e.message)
+    }
+  }
+  db.set_kept_most(LANE_KEPT_MOST)
+  match stop {
+    Some(p) => if !db.stop_on(p) {
+      db.close()
+      return Err("the lane's connection could not be given its stop word")
+    }
+    None => ()
+  }
+  Ok(ReadConn::{ db: db, path: path, writer: None, same: false, stop: stop, memory_cache: readops_local::MemoryCache::new() })
+}
+
+/// The connection what a read needs first is written on: opened at its first need with a short busy wait, as every
+/// writer beside the actor (`BEGIN IMMEDIATE` in `Db::tx_err`), keeping `LANE_WRITER_KEPT_MOST` statements: what a read
+/// brings on is a few small steps.
+fn ReadConn::write(self : ReadConn) -> Result[sql_db::Db, String] {
+  match self.writer {
+    Some(d) => Ok(d)
+    None => match sql_db::Db::attach(self.path, wait_ms=250) {
+      Ok(d) => {
+        d.set_kept_most(LANE_WRITER_KEPT_MOST)
+        match self.stop {
+          Some(p) => if !d.stop_on(p) {
+            d.close()
+            return Err("the lane's writer could not be given its stop word")
+          }
+          None => ()
+        }
+        self.writer = Some(d)
+        Ok(d)
+      }
+      Err(e) => Err(e.message)
+    }
+  }
+}
+
+/// The store's file this reads (where a connection was given whole, as SQLite names its main database).
+fn ReadConn::file(self : ReadConn) -> String {
+  if self.path != "" { self.path } else { db_main_file_path(self.db) }
+}
+
+fn ReadConn::close(self : ReadConn) -> Unit {
+  if self.same { return }
+  match self.writer {
+    Some(d) => d.close()
+    None => ()
+  }
+  self.writer = None
+  self.db.close()
+}
+
+// ---- what a read is and who it answers ----
+
+/// What is read: a route as a device asks it (`member_read_view_at`), or one of the reader's reads by its op.
+enum LaneAsked {
+  // path, query, the body of a `POST /changed/*` (None for a GET)
+  Route(String, String, Option[String])
+  // op, its fields (a JSON object's text: what crosses to the lane is `Send`), the language
+  Op(String, String, String)
+}
+
+/// What is done with what was read before its ask is answered (each as the actor did it after reading).
+enum LaneAfter {
+  // answered as it was read (`answer_member_s1a_or_projected`)
+  Answer
+  // a chat's unknown action: its view read only to say whether the chat is there (`member_route`)
+  Probe(String, String)
+  // a session's timeline: its end told back to the actor's transcript lengths (`TimelineEnd`)
+  Timeline(String, host_runtime::Mailbox[Request])
+  // GET /usage: the dirty chats' upkeep asked for, answered as one event where the device follows (`get_usage`), or with exact ETag / 304
+  Usage(Bool, String)
+  // GET /usage/workload: answered with its window's ETag (`workload_tag`, the window's `extra`), 304 where the asker holds
+  // it (its `asOf` said beside), kept by its key as of the store's counter (`workload_kept.pion`; "": none read)
+  Workload(String, String, String, Int64)
+  // a session made: `{key, thread}` with the chat as GET /threads/:id has it (machine_sessions `session_made`)
+  Made(String)
+  // a chat's process the asker sees ended (member_ops.pion `process_end`): its watch, pid (-1 none) and chat, ended
+  // on the wait pool (the watch is waited on there, never on the lane), stopped with the station
+  EndProcess(WaitPool, host_upkeep::ProcessWatchHandle, Int, String, host_runtime::CancelToken)
+}
+
+/// Who is answered.
+enum LaneTo {
+  Member(host_mesh::MemberAsk, LaneAfter)
+  Chan(Channel[host_http::Reply])
+}
+
+struct LaneRead {
+  what : LaneAsked
+  to : LaneTo
+  data : String
+  names : ImmArray[(String, String)]
+  wait : ReadWait
+  cancel : host_runtime::CancelToken
+}
+
+// A line of a streaming batch, read and handed to its device (member_batch.pion `batch_next_at`).
+struct BatchLine {
+  ask : host_mesh::MemberAsk
+  path_query : String
+  last : Bool
+  cancel : host_runtime::CancelToken
+  data : String
+  names : ImmArray[(String, String)]
+  // (member_batch.pion `MemberBatch.notes`)
+  notes : Option[host_mesh::MemberQueue]
+}
+
+// A batch answered whole (member_batch.pion `batch_open_at` for a device that takes no lines).
+struct BatchWhole {
+  ask : host_mesh::MemberAsk
+  paths : ImmArray[String]
+  cancel : host_runtime::CancelToken
+  data : String
+  names : ImmArray[(String, String)]
+}
+
+enum LaneJob {
+  Read(LaneRead)
+  Line(BatchLine)
+  Whole(BatchWhole)
+  SharedOf(SharedOfJob)
+  SessionsOf(SessionsOfJob)
+  JobsEnds(RemoteJobsEndsJob)
+}
+
+fn LaneJob::wait(self : LaneJob) -> ReadWait {
+  match self {
+    Read(r) => r.wait
+    Line(_) | Whole(_) | JobsEnds(_) => ReadWait::WaitIdle
+    SharedOf(_) | SessionsOf(_) => ReadWait::WaitSync
+  }
+}
+
+// What a job not taken (a queue full, the lane stopping) answers.
+// The ask a read answers, where it answers one.
+fn LaneJob::asker(self : LaneJob) -> Option[Int64] {
+  match self {
+    Read(r) => match r.to { Member(ask, _) => Some(ask.token()); Chan(_) => None }
+    _ => None
+  }
+}
+
+fn LaneJob::refuse(self : LaneJob, why : host_http::Reply) -> Unit {
+  match self {
+    Read(r) => match r.to {
+      Member(ask, _) => ask.answer(why.status, "application/json", why.body)
+      Chan(ch) => { let _ = ch.send(why) }
+    }
+    Line(l) => {
+      host_runtime::cancel(l.cancel)
+      let _ = l.ask.more("{\"status\":" + why.status.to_string() + ",\"body\":" + why.body + "}\n", true)
+    }
+    Whole(b) => b.ask.answer(why.status, "application/json", why.body)
+    SharedOf(j) => j.refuse()
+    SessionsOf(j) => j.refuse()
+    JobsEnds(j) => j.refuse()
+  }
+}
+
+// ---- the lane ----
+
+struct LaneQueue {
+  queue : Channel[LaneJob]
+  held : AtomicInt
+  most : Int
+  threads : Int
+  refused : AtomicInt
+}
+
+fn LaneQueue::new(threads : Int, most : Int) -> LaneQueue {
+  LaneQueue::{ queue: Channel::new(most), held: AtomicInt::new(0), most: most, threads: threads, refused: AtomicInt::new(0) }
+}
+
+pub struct MemberReadLane {
+  path : String
+  fast : LaneQueue
+  slow : LaneQueue
+  stopped : AtomicInt
+  // Said as the lane closes (`sql_db::stop_word`): its connections give up what they run or wait for at once, so its
+  // threads end within a few thousand VM steps of the close, however long a read's statement would have run.
+  stop_word : Ptr
+  // Held while a job is queued and while the lane closes, so a job is either queued or refused, never lost between the
+  // two.
+  gate : Mutex[Unit]
+  // (tests: held before the next job a lane thread takes runs, `hold_next`)
+  held_next : Mutex[Array[(Channel[Bool], Channel[Bool])]]
+  // (tests: the next job a lane thread takes first runs a statement that ends only when stopped, `hold_next_in_sql`)
+  held_in_sql : Mutex[Array[Channel[Bool]]]
+  // (tests: told once the lane closed, its stop word said, `tell_when_closed`: each made there with room for its one
+  // send; empty but in tests, `scripts/check.sh` refusing a call elsewhere)
+  closed_tell : Mutex[Array[Channel[Bool]]]
+  // (tests: the asks whose read the actor waits for, told once it ran, `set_read_lane_inline`)
+  waited : Mutex[Array[(Int64, Channel[Bool])]]
+  // (tests: the timelines' ends the actor took (`TimelineEnd`), `timeline_ends_taken`)
+  ends_taken : AtomicInt
+  // What the sessions actor's own connection ran serving members' reads (member_actor_meter.pion).
+  actor : ActorTurns
+}
+
+let MEMBER_READ_LANES : Mutex[Array[MemberReadLane]] = Mutex::new([])
+
+/// The fast threads `clamp(cores - 1, 1, 2)`, the slow 1, or 2 past four cores (read/pool.ts `moved`).
+fn lane_sizes(cores : Int) -> (Int, Int) {
+  let fast = if cores - 1 < 1 { 1 } else if cores - 1 > 2 { 2 } else { cores - 1 }
+  let slow = if cores > 4 { 2 } else { 1 }
+  (fast, slow)
+}
+
+/// Starts the lane of `data`'s store on `s`, its threads ending once `stop_member_read_lane` closes it (or the store
+/// in memory: refused, never read on the actor instead).
+pub fn start_member_read_lane(w : World, s : Scope, data : String, cores : Int) -> Result[MemberReadLane, String] {
+  let path = data + "/stillfail.db"
+  let (fast, slow) = lane_sizes(cores)
+  let first = ReadConn::attach(path)?
+  first.close()
+  let lane = MemberReadLane::{
+    path: canonical_db_path(path),
+    fast: LaneQueue::new(fast, LANE_FAST_MOST),
+    slow: LaneQueue::new(slow, LANE_SLOW_MOST),
+    stopped: AtomicInt::new(0),
+    stop_word: sql_db::stop_word(),
+    gate: Mutex::new(()),
+    held_next: Mutex::new([]),
+    held_in_sql: Mutex::new([]),
+    closed_tell: Mutex::new([]),
+    waited: Mutex::new([]),
+    ends_taken: AtomicInt::new(0),
+    actor: ActorTurns::new(),
+  }
+  for q in [lane.fast, lane.slow] {
+    for _ in 0..<q.threads {
+      let queue = q.queue
+      let held = q.held
+      let ln = lane
+      spawn(s, fn() -> Unit {
+        let mine = move ln
+        let inbox = move queue
+        mine.serve(w, inbox, held)
+      })
+    }
+  }
+  register_lane(lane)
+  Ok(lane)
+}
+
+// The lane of its store from now on, in the place of one before it.
+fn register_lane(lane : MemberReadLane) -> Unit {
+  let all = MEMBER_READ_LANES.lock()
+  let kept : Array[MemberReadLane] = []
+  for l in all {
+    if l.path != lane.path { kept.push(l) }
+  }
+  all.clear()
+  for l in kept { all.push(l) }
+  all.push(lane)
+  MEMBER_READ_LANES.unlock()
+}
+
+/// The lane of `data`'s store, where one was started.
+pub fn member_read_lane_for(data : String) -> Option[MemberReadLane] {
+  let want = canonical_db_path(data + "/stillfail.db")
+  let all = MEMBER_READ_LANES.lock()
+  let mut out : Option[MemberReadLane] = None
+  for l in all {
+    if l.path == want { out = Some(l) }
+  }
+  MEMBER_READ_LANES.unlock()
+  out
+}
+
+/// Ends the lane of `data`'s store: what it holds still is refused, its threads end.
+pub fn stop_member_read_lane(data : String) -> Unit {
+  let want = canonical_db_path(data + "/stillfail.db")
+  let all = MEMBER_READ_LANES.lock()
+  let kept : Array[MemberReadLane] = []
+  let gone : Array[MemberReadLane] = []
+  for l in all {
+    if l.path == want { gone.push(l) } else { kept.push(l) }
+  }
+  all.clear()
+  for l in kept { all.push(l) }
+  MEMBER_READ_LANES.unlock()
+  for l in gone { l.close() }
+}
+
+fn MemberReadLane::close(self : MemberReadLane) -> Unit {
+  let _ = self.gate.lock()
+  self.stopped.store(1)
+  sql_db::stop_word_say(self.stop_word)
+  self.fast.queue.close()
+  self.slow.queue.close()
+  self.gate.unlock()
+  let tell = self.closed_tell.lock()
+  for ch in tell { let _ = ch.send(true) }
+  tell.clear()
+  self.closed_tell.unlock()
+}
+
+/// Whether `job` was taken; refused (answered busy) when its queue is full or the lane stopping, or, `quiet`, left to
+/// the caller (a wait pool's way: the events' reads say so themselves).
+fn MemberReadLane::submit(self : MemberReadLane, job : LaneJob, quiet~ : Bool = false) -> Bool {
+  let q = if job.wait().is_fast() { self.fast } else { self.slow }
+  // (under the gate the queue is open, `close` waiting on it, and has room, `held` counting every job queued or running
+  // against its capacity `most`: the send below cannot fail, so a job is queued or refused, never dropped)
+  let _ = self.gate.lock()
+  if self.stopped.load() != 0 {
+    self.gate.unlock()
+    if !quiet { job.refuse(lane_stopping()) }
+    return false
+  }
+  if q.held.fetch_add(1) >= q.most {
+    let _ = q.held.fetch_add(-1)
+    let _ = q.refused.fetch_add(1)
+    self.gate.unlock()
+    if !quiet { job.refuse(lane_busy()) }
+    return false
+  }
+  let sent = q.queue.send(move job)
+  self.gate.unlock()
+  // (never taken: under the gate the queue is open and has room, as said above. Were it, `job` is moved into the failed
+  // send and gone unanswered, and callers that drop this result (`lane_hand`) would not refuse it: so the gate stays)
+  if !sent { let _ = q.held.fetch_add(-1) }
+  sent
+}
+
+fn lane_busy() -> host_http::Reply {
+  // (`station.refused.busy {status}`, the code a 503 is given: `generic_code`)
+  host_http::Reply::{ status: 503, body: generic_body(503, "the station is busy reading; try again shortly") }
+}
+
+fn lane_stopping() -> host_http::Reply {
+  coded(503, "station stopping", "station.refused.station.stopping")
+}
+
+fn MemberReadLane::serve(self : MemberReadLane, w : World, queue : Channel[LaneJob], held : AtomicInt) -> Unit {
+  let conn = match ReadConn::attach(self.path, stop=Some(self.stop_word)) {
+    Ok(c) => Some(c)
+    Err(e) => {
+      io_eprintln(w, "the members' read lane could not open the store: " + e)
+      None
+    }
+  }
+  let mut trimmed_idle = true
+  while true {
+    let (next, idle) = host_runtime::recv_trim_idle(
+      trimmed_idle,
+      fn() -> Option[LaneJob] { queue.recv() },
+      fn(ms : Int64) -> Result[Option[LaneJob], Unit] { queue.recv_timeout(ms) },
+    )
+    trimmed_idle = idle
+    match next {
+      None => break
+      Some(job) => {
+        // (taken once the station began to stop, its reads cancelled: told so, never read to be cut short;
+        // `SharedOf` and `SessionsOf` carry their own per-job cancel token and are drained by
+        // `drain_shared_for_handover` before `stop_member_read_lane` sets `self.stopped`)
+        let handover_drain_job = match job { SharedOf(_) | SessionsOf(_) => true; _ => false }
+        match conn {
+          Some(c) if self.stopped.load() == 0 && (handover_drain_job || !host_runtime::cancelled(active_read_cancel())) => {
+            self.before_next(c)
+            let tok = job.asker()
+            self.run(w, c, job)
+            self.ran(tok)
+          }
+          _ => job.refuse(lane_stopping())
+        }
+        let _ = held.fetch_add(-1)
+        host_runtime::trim_thread_if_due()
+      }
+    }
+  }
+  match conn {
+    Some(c) => c.close()
+    None => ()
+  }
+}
+
+// (tests: the next job this lane's threads take waits till it is let go, `hold_next`)
+fn MemberReadLane::before_next(self : MemberReadLane, conn : ReadConn) -> Unit {
+  let ins = self.held_in_sql.lock()
+  let in_sql = if ins.length() > 0 { Some(ins.pop()) } else { None }
+  self.held_in_sql.unlock()
+  match in_sql {
+    Some(Some(entered)) => {
+      let _ = entered.send(true)
+      // (counts for ever: only the lane's stop word ends it)
+      let _ = conn.db.all("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c", [])
+    }
+    _ => ()
+  }
+  let hs = self.held_next.lock()
+  let mine = if hs.length() > 0 { Some(hs.pop()) } else { None }
+  self.held_next.unlock()
+  match mine {
+    Some(Some((entered, release))) => {
+      let _ = entered.send(true)
+      let _ = release.recv()
+    }
+    _ => ()
+  }
+}
+
+/// Tests only: how many timelines' ends read on this lane the sessions actor took (`TimelineEnd`), whether or not its
+/// store was free to write them down at once.
+pub fn MemberReadLane::timeline_ends_taken(self : MemberReadLane) -> Int { self.ends_taken.load() }
+
+/// The actor took a timeline's end read on `data`'s lane.
+fn note_timeline_end_taken(data : String) -> Unit {
+  match member_read_lane_for(data) { Some(l) => { let _ = l.ends_taken.fetch_add(1) }; None => () }
+}
+
+/// Tests only (host_connects/tests; `scripts/check.sh` refuses a call elsewhere): a channel told once this lane closed.
+/// The lane makes it, with room for the one `send` it ever gets (here where it closed already, else in `close`, which
+/// lets go of it as it tells it), so a send to it never waits, whoever receives or not.
+pub fn MemberReadLane::tell_when_closed(self : MemberReadLane) -> Channel[Bool] {
+  let closed : Channel[Bool] = Channel::new(1)
+  let tell = self.closed_tell.lock()
+  if self.stopped.load() != 0 { let _ = closed.send(true) } else { tell.push(closed) }
+  self.closed_tell.unlock()
+  closed
+}
+
+/// Tests only (host_connects/tests; `scripts/check.sh` refuses a call elsewhere): the next job a thread of this lane
+/// takes tells `entered`, then runs a statement on its connection that ends only once the lane is stopped, then reads.
+pub fn MemberReadLane::hold_next_in_sql(self : MemberReadLane, entered : Channel[Bool]) -> Unit {
+  let hs = self.held_in_sql.lock()
+  hs.push(entered)
+  self.held_in_sql.unlock()
+}
+
+/// Tests only (host_connects/tests; `scripts/check.sh` refuses a call elsewhere): the next job a thread of this lane
+/// takes tells `entered` and waits for `release` before it reads.
+pub fn MemberReadLane::hold_next(self : MemberReadLane, entered : Channel[Bool], release : Channel[Bool]) -> Unit {
+  let hs = self.held_next.lock()
+  hs.push((entered, release))
+  self.held_next.unlock()
+}
+
+// (tests: the actor waiting for this ask's read is told it ran, `set_read_lane_inline`)
+fn MemberReadLane::ran(self : MemberReadLane, token : Option[Int64]) -> Unit {
+  let t = match token { Some(t) => t; None => return }
+  let ws = self.waited.lock()
+  if ws.length() == 0 {
+    self.waited.unlock()
+    return
+  }
+  let mut found : Option[Channel[Bool]] = None
+  let kept : Array[(Int64, Channel[Bool])] = []
+  for x in ws {
+    if found.is_none() && x.0 == t { found = Some(x.1) } else { kept.push(x) }
+  }
+  ws.clear()
+  for x in kept { ws.push(x) }
+  self.waited.unlock()
+  match found {
+    Some(ch) => { let _ = ch.send(true) }
+    None => ()
+  }
+}
+
+fn MemberReadLane::run(self : MemberReadLane, w : World, conn : ReadConn, job : LaneJob) -> Unit {
+  match job {
+    Read(r) => r.run(w, conn, clock_now_ms(w))
+    Line(l) => l.run(w, conn, clock_now_ms(w))
+    Whole(b) => b.run(w, conn, clock_now_ms(w))
+    SharedOf(j) => j.execute(conn, clock_now_ms(w), bring=Some(lane_events_bring_budget()))
+    SessionsOf(j) => j.execute(conn, clock_now_ms(w), bring=Some(lane_events_bring_budget()))
+    JobsEnds(j) => j.run_on(conn)
+  }
+  // (a read that left its snapshot open, or a step its write, as `builder_loop` guards: the next read starts afresh)
+  let _ = conn.db.rollback_if_in_tx()
+  match conn.writer {
+    Some(d) if !conn.same => { let _ = d.rollback_if_in_tx() }
+    _ => ()
+  }
+}
+
+/// What the lane says of itself (GET /status `readLane`): queued and refused on each queue, what the sessions actor's
+/// own connection ran serving members' reads (`ActorTurns::fields`), and the process's handle tables.
+pub fn MemberReadLane::status_json(self : MemberReadLane) -> base_codec::Json {
+  let q = fn(x : LaneQueue) -> base_codec::Json {
+    base_codec::json_obj([
+      ("threads", base_codec::json_int(x.threads)),
+      ("held", base_codec::json_int(x.held.load())),
+      ("most", base_codec::json_int(x.most)),
+      ("refused", base_codec::json_int(x.refused.load())),
+    ])
+  }
+  let (dbs, dbs_most, stmts, stmts_most) = sql_db::table_use()
+  let fields : Array[(String, base_codec::Json)] = [("fast", q(self.fast)), ("slow", q(self.slow))]
+  for f in self.actor.fields() { fields.push(f) }
+  fields.push(("handles", base_codec::json_obj([
+    ("connections", base_codec::json_int64(dbs)), ("connectionsMost", base_codec::json_int64(dbs_most)),
+    ("statements", base_codec::json_int64(stmts)), ("statementsMost", base_codec::json_int64(stmts_most)),
+  ])))
+  base_codec::json_obj(fields)
+}
+
+// ---- a read, run on a lane thread ----
+
+fn names_of(pairs : ImmArray[(String, String)]) -> Map[String, String] {
+  let out : Map[String, String] = Map::new()
+  for p in pairs { out.set(p.0, p.1) }
+  out
+}
+
+fn LaneRead::run(self : LaneRead, w : World, conn : ReadConn, now_ms : Int64) -> Unit {
+  let names = names_of(self.names)
+  let etags : Array[String] = []
+  let bring = match self.to {
+    Chan(_) => BringBudget::whole()
+    Member(_, _) => BringBudget::lane(w, self.wait.is_shown())
+  }
+  let raw = match (self.what, self.to) {
+    (Route(path, query, changed), Member(ask, _)) => match member_read_view_at(conn, self.data, names, ask.viewer, ask.headers, path, query, now_ms, changed=changed, cancel=Some(self.cancel), bring=Some(bring), etag_out=Some(etags)) {
+      Some(r) => r
+      None => no_route(ask.method, path, "this station does not serve " + ask.method + " /admin/api" + path + " yet")
+    }
+    (Route(path, _, _), Chan(_)) => said(500, "no asker to read " + path + " for")
+    (Op(op, text, lang), _) => {
+      let fields = match base_codec::json_parse(text) { Ok(Obj(fs)) => fs; _ => [] }
+      answer_read_at_with_cancel(conn, self.data, names, lang, op, fields, now_ms, self.cancel, bring=Some(bring), etag_out=Some(etags))
+    }
+  }
+  // (the lane stopped while it read: what it read may have been cut short, its statements given up)
+  let raw = if conn.stopped() { lane_stopping() } else { raw }
+  match self.to {
+    Chan(ch) => { let _ = ch.send(raw) }
+    Member(ask, after) => match after {
+      Answer => answer_member_s1a_or_projected(ask, raw, if etags.length() > 0 { Some(etags[0]) } else { None })
+      Probe(method, path) => {
+        let r = if raw.status != 200 { raw } else { no_route(method, path, "no route " + method + " " + path) }
+        answer_member_s1a_or_projected(ask, r, None)
+      }
+      Timeline(key, box) => {
+        if raw.status == 200 {
+          match base_codec::json_parse(raw.body) {
+            Ok(j) => match station_store::json_i64(prop(j, "end")) {
+              // (one send, one wake: the actor takes one request a wake)
+              Some(n) if n >= 0L => if box.try_send(Request::TimelineEnd(key, n)) { wake() }
+              _ => ()
+            }
+            Err(_) => ()
+          }
+        }
+        answer_member_s1a_or_projected(ask, raw, None)
+      }
+      Usage(sse, extra) => {
+        if has_usage_chat_dirty(conn.db) { enqueue_usage_maintenance() }
+        if sse {
+          answer_sse_once(ask, "usage", raw)
+        } else if raw.status == 200 {
+          let heads = match base_codec::json_parse(ask.headers) { Ok(h) => h; Err(_) => base_codec::json_obj([]) }
+          let inm = header_ci_opt(heads, "if-none-match")
+          // The reader puts the logical index digest first, even when it elides rows.
+          let start = "{\"indexSha\":\""
+          let content = if raw.body.starts_with(start) && raw.body.length() >= start.length() + 64 {
+            raw.body.slice(start.length(), start.length() + 64) // cap: the 64 hex digits of the index digest
+          } else { raw.body }
+          let tag = readops_core::s1a_etag("usage", viewer_json(ask.viewer), extra, content)
+          if readops_core::if_none_match_hit(inm, tag) {
+            ask.answer_headers(304, [("etag", tag)], "")
+          } else {
+            ask.answer_headers(200, [("content-type", "application/json"), ("etag", tag)], raw.body)
+          }
+        } else {
+          answer_member_s1a_or_projected(ask, raw, None)
+        }
+      }
+      Workload(extra, key, sig, as_of) => {
+        if raw.status == 200 {
+          let heads = match base_codec::json_parse(ask.headers) { Ok(h) => h; Err(_) => base_codec::json_obj([]) }
+          let inm = header_ci_opt(heads, "if-none-match")
+          let tag = workload_tag(viewer_json(ask.viewer), extra, raw.body)
+          if sig != "" { workload_kept_put(key, sig, as_of, tag, raw.body) }
+          if readops_core::if_none_match_hit(inm, tag) {
+            ask.answer_headers(304, [("etag", tag), (WORKLOAD_AS_OF_HEADER, as_of.to_string())], "")
+          } else {
+            ask.answer_headers(200, [("content-type", "application/json"), ("etag", tag)], raw.body)
+          }
+        } else {
+          answer_member_s1a_or_projected(ask, raw, None)
+        }
+      }
+      EndProcess(pool, watch, pid, key, stop) => {
+        let r = if raw.status != 200 { raw } else {
+          match base_codec::json_parse(raw.body) {
+            Ok(chats) => match base_codec::json_get(chats, key) {
+              None | Some(Null) => said(404, "no such process")
+              _ => if pid < 0 { said(409, "gone") } else {
+                let job = OpsJob::{ ask: ask, data: self.data, names: Map::new(), stop: stop, work: OpsWork::EndProcess(watch, pid, key) }
+                if pool.submit(Job::OpsAsked(job)) { return }
+                said(503, "the station is busy; try again shortly")
+              }
+            }
+            Err(_) => said(500, "the chats were not read")
+          }
+        }
+        answer_member_s1a_or_projected(ask, r, None)
+      }
+      Made(key) => {
+        let r = if raw.status != 200 { raw } else {
+          reply(200, "{\"key\":" + base_codec::json_stringify(base_codec::json_str(key)) + ",\"thread\":" + raw.body + "}")
+        }
+        answer_member_s1a_or_projected(ask, r, None)
+      }
+    }
+  }
+}
+
+// ---- reads the actor's functions make, kept till their ask is answered ----
+
+// A reply that is no answer: the read that answers it was kept (`read_later`) for the lane.
+let READ_LATER : Int = -1
+
+fn later_reply(data : String) -> host_http::Reply {
+  host_http::Reply::{ status: READ_LATER, body: data }
+}
+
+fn is_later(r : host_http::Reply) -> Bool { r.status == READ_LATER }
+
+let READS_KEPT : Mutex[Map[String, Array[LaneRead]]] = Mutex::new(Map::new())
+
+fn names_copy(names : Map[String, String]) -> ImmArray[(String, String)] {
+  let out : Array[(String, String)] = []
+  for k in names.keys() {
+    match names.get(k) {
+      Some(v) => out.push((own_str(k), own_str(v)))
+      None => ()
+    }
+  }
+  out.to_imm()
+}
+
+/// An op's read, its fields carried as text.
+fn op_asked(op : String, fields : Array[(String, base_codec::Json)], lang : String) -> LaneAsked {
+  LaneAsked::Op(own_str(op), base_codec::json_stringify(base_codec::json_obj(fields)), own_str(lang))
+}
+
+/// Keeps a read for the lane, answering `ask` (by `after`) once handed on (`hand_reads`); the reply to hand up in its
+/// stead, as the actor's function would its answer.
+fn read_later(owner : TurnOwner, ask : host_mesh::MemberAsk, what : LaneAsked, after~ : LaneAfter = LaneAfter::Answer, wait~ : ReadWait = ReadWait::WaitShown) -> host_http::Reply {
+  read_later_at(owner.data, owner.names, ask, what, after=after, wait=wait)
+}
+
+fn read_later_at(data : String, names : Map[String, String], ask : host_mesh::MemberAsk, what : LaneAsked, after~ : LaneAfter = LaneAfter::Answer, wait~ : ReadWait = ReadWait::WaitShown) -> host_http::Reply {
+  keep_read(data, LaneRead::{ what: what, to: LaneTo::Member(ask, after), data: own_str(data), names: names_copy(names), wait: wait, cancel: host_runtime::CancelToken::any(ask.cancel, active_read_cancel()) })
+}
+
+/// `read_later` of an op, the actor's `answer_read` that was.
+fn op_later(owner : TurnOwner, ask : host_mesh::MemberAsk, lang : String, op : String, fields : Array[(String, base_codec::Json)], after~ : LaneAfter = LaneAfter::Answer) -> host_http::Reply {
+  read_later(owner, ask, op_asked(op, fields, lang), after=after)
+}
+
+/// `read_later` of a route as `GET path` reads it for the asker (a write answered with its view).
+fn view_later(owner : TurnOwner, ask : host_mesh::MemberAsk, path : String, after~ : LaneAfter = LaneAfter::Answer) -> host_http::Reply {
+  read_later(owner, ask, LaneAsked::Route(path, "", None), after=after)
+}
+
+fn keep_read(data : String, r : LaneRead) -> host_http::Reply {
+  let kept = READS_KEPT.lock()
+  let mine = match kept.get(data) { Some(a) => a; None => [] }
+  mine.push(r)
+  kept.set(data, mine)
+  READS_KEPT.unlock()
+  later_reply(data)
+}
+
+/// Hands the reads kept for `data`'s store to its lane (refused busy where none was started).
+fn hand_reads(data : String) -> Unit {
+  let kept = READS_KEPT.lock()
+  let mine = match kept.get(data) { Some(a) => a; None => [] }
+  let _ = kept.remove(data)
+  READS_KEPT.unlock()
+  if mine.length() == 0 { return }
+  let lane = member_read_lane_for(data)
+  let inline = read_lane_inline(data)
+  for r in mine {
+    match lane {
+      Some(l) => {
+        let job = LaneJob::Read(r)
+        match job.asker() {
+          // (tests: the read as before the lane, the actor going on only once it was answered)
+          Some(t) if inline => {
+            let ran : Channel[Bool] = Channel::new(1)
+            let ws = l.waited.lock()
+            ws.push((t, ran))
+            l.waited.unlock()
+            if l.submit(job) { let _ = ran.recv() } else { l.ran(Some(t)) }
+          }
+          _ => { let _ = l.submit(job) }
+        }
+      }
+      None => LaneJob::Read(r).refuse(lane_stopping())
+    }
+  }
+}
+
+// (tests: the stores whose actor waits for each member read it hands on, as before the lane: `set_read_lane_inline`)
+let READ_LANE_INLINE : Mutex[Array[String]] = Mutex::new([])
+
+fn read_lane_inline(data : String) -> Bool {
+  let all = READ_LANE_INLINE.lock()
+  let on = all.length() > 0 && all.contains(canonical_db_path(data + "/stillfail.db"))
+  READ_LANE_INLINE.unlock()
+  on
+}
+
+/// Tests only (host_connects/tests; `scripts/check.sh` refuses a call elsewhere): `data`'s sessions actor waits for
+/// each member read it hands the lane until it was answered, so its reads and their answers come in the order they did
+/// when the actor read them itself: the reference the read lane's equivalence runs against.
+pub fn set_read_lane_inline(data : String, on : Bool) -> Unit {
+  let key = canonical_db_path(data + "/stillfail.db")
+  let all = READ_LANE_INLINE.lock()
+  let kept : Array[String] = []
+  for x in all { if x != key { kept.push(x) } }
+  all.clear()
+  for x in kept { all.push(x) }
+  if on { all.push(key) }
+  READ_LANE_INLINE.unlock()
+}
+
+/// Tests: the reads kept for `data`, taken.
+fn take_kept_reads(data : String) -> Array[LaneRead] {
+  let kept = READS_KEPT.lock()
+  let mine = match kept.get(data) { Some(a) => a; None => [] }
+  let _ = kept.remove(data)
+  READS_KEPT.unlock()
+  mine
+}
+
+/// What a device's GET waits as, inferred from where it came (the contract's A2 while no device says it): a page of a
+/// thread past what is shown (`after`, `from`, `to`) and a timeline's brief stretch filled in are `sync`, the rest
+/// `shown`.
+fn read_wait_of(path : String, query : String) -> ReadWait {
+  let pairs = reader_serve_query_keys(query)
+  let parts = path.split("/")
+  if parts.length() == 4 && parts[1] == "threads" && (parts[3] == "entries" || parts[3] == "letters") {
+    if pairs.contains("after") || pairs.contains("from") || pairs.contains("to") { return ReadWait::WaitSync }
+  }
+  if parts.length() == 4 && parts[1] == "sessions" && parts[3] == "timeline" && pairs.contains("from") && pairs.contains("to") && pairs.contains("brief=1") {
+    return ReadWait::WaitSync
+  }
+  ReadWait::WaitShown
+}
+
+fn reader_serve_query_keys(query : String) -> Array[String] {
+  let out : Array[String] = []
+  for kv in query.split("&") {
+    if kv == "" { continue }
+    let eq = kv.index_of("=")
+    let k = if eq >= 0 { kv.slice(0, eq) } else { kv }
+    out.push(k)
+    if kv == "brief=1" { out.push("brief=1") }
+  }
+  out
+}
+
+// ---- what reads need brought on first, bounded on a lane thread ----
+
+/// At most `BRING_STEPS` steps and `BRING_MS` of the clock a read brings on of what it needs inline (`bring_on`'s own
+/// loops, not `ReadIndexBuilder`'s): past either it is answered 503 as not ready and the rest is the builder's.
+let BRING_STEPS : Int = 32
+let BRING_MS : Int64 = 200L
+
+struct BringBudget {
+  mut steps : Int
+  until : Int64
+  now : () -> Int64
+  // (a `shown` read's writes go before the builder's background ones: `begin_active_fg_write`)
+  shown : Bool
+  // (whether it waits on another thread's bringing back: the cloud archive's, a legacy store's edits, every said state
+  // it needs; a member's read was answered 503 at once on the actor, the events' reads of the wait pool waited)
+  waits : Bool
+  // (a member's read waits for the builder's said state this long, as the wait pool's deferred read of it did)
+  said_ms : Int64
+}
+
+/// A member's read on the lane.
+fn BringBudget::lane(w : World, shown : Bool) -> BringBudget {
+  BringBudget::with_clock(fn() -> Int64 { clock_now_ms(w) }, shown)
+}
+
+fn BringBudget::with_clock(now : () -> Int64, shown : Bool, waits~ : Bool = false) -> BringBudget {
+  BringBudget::{ steps: BRING_STEPS, until: now() + BRING_MS, now: now, shown: shown, waits: waits, said_ms: if waits { 0L } else { MEMBER_SAID_WAIT_BUDGET_MS } }
+}
+
+/// What a wait pool's read brings on: all of it, waiting as long as it takes (comma_outflow_job.pion).
+fn BringBudget::whole() -> BringBudget {
+  BringBudget::{ steps: 2147483647, until: 9223372036854775807L, now: fn() -> Int64 { 0L }, shown: false, waits: true, said_ms: 0L }
+}
+
+/// The bring budget `MemberReadLane::run` gives `SharedOf` and `SessionsOf` event reads: unbounded steps and wall
+/// time (still bounded by each job's `CancelToken` and handover drain deadline) so heavy load never triggers
+/// `BRING_OVER` 503 and `fail_shared()`.
+fn lane_events_bring_budget() -> BringBudget {
+  BringBudget::whole()
+}
+
+/// Whether one more step may be taken (counted as it is).
+fn BringBudget::take(self : BringBudget) -> Bool {
+  if self.steps <= 0 || self.now() >= self.until { return false }
+  self.steps = self.steps - 1
+  true
+}
+
+let BRING_OVER : String = "what this read needs is still being prepared"
+
+/// A refusal `config_lang`'s words for a batch row moved: read on the lane thread (`member_batch.pion`).
+fn moved_text_of(w : World, data : String) -> () -> String {
+  fn() -> String { host_upkeep::config_lang(w, data).tr("station.move.movedThere", []) }
+}
+
+/// Tests only (host_connects/tests; `scripts/check.sh` refuses a call elsewhere): a member's read of `path_query` as
+/// the sessions actor answered it before the read lane, on `db` (a connection of the test's on the same store): the
+/// same reader route and readops, its asker's projection left out (what the full-route equivalence compares against).
+pub fn read_as_actor_did(db : sql_db::Db, data : String, names : Array[(String, String)], viewer : host_mesh::Viewer, method : String, path_query : String, headers : String, body : String, now_ms : Int64) -> host_http::Reply {
+  let at = path_query.index_of("?")
+  let path = if at >= 0 { path_query.slice(0, at) } else { path_query }
+  let query = if at >= 0 { path_query.slice(at + 1, path_query.length()) } else { "" }
+  let changed = if method == "POST" && path.starts_with("/changed/") { Some(body) } else { None }
+  match member_read_view_at(ReadConn::of(db), data, names_of(names.to_imm()), viewer, headers, path, query, now_ms, changed=changed) {
+    Some(r) => r
+    None => no_route(method, path, "this station does not serve " + method + " /admin/api" + path + " yet")
+  }
+}
+
+/// Tests only (as `read_as_actor_did`): one of the reader's reads by its op, as the actor answered it before.
+pub fn read_op_as_actor_did(db : sql_db::Db, data : String, names : Array[(String, String)], lang : String, op : String, fields : Array[(String, base_codec::Json)], now_ms : Int64) -> host_http::Reply {
+  answer_read_at(ReadConn::of(db), data, names_of(names.to_imm()), lang, op, fields, now_ms)
+}
+
+/// Tests only (tests/hub_rig; `scripts/check.sh` refuses a call elsewhere): `answer_read_at_with_cancel` on a test's
+/// own `sql_db::Db` connection (unbounded `BringBudget::whole()` when `bring_cancel` is `Some(_)`, as before the lane).
+pub fn answer_read_at_with_cancel_for_test(
+  db : sql_db::Db,
+  data : String,
+  names : Map[String, String],
+  lang : String,
+  op : String,
+  fields : Array[(String, base_codec::Json)],
+  now_ms : Int64,
+  cancel : host_runtime::CancelToken,
+  bring_cancel~ : Option[host_runtime::CancelToken] = None,
+) -> host_http::Reply {
+  let tok = match bring_cancel { Some(c) => c; None => cancel }
+  let bring = if bring_cancel is Some(_) { Some(BringBudget::whole()) } else { None }
+  answer_read_at_with_cancel(ReadConn::of(db), data, names, lang, op, fields, now_ms, tok, bring=bring)
+}

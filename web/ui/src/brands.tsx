@@ -1,7 +1,7 @@
 
 
 /** The agent runtimes a mark is drawn for (still.fail's RuntimeKind). */
-type RuntimeMarkKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro";
+type RuntimeMarkKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro" | "fx" | "acp" | "mar";
 /** A mark stands on its own: no baseline room under it, never squeezed in a row. */
 const BLOCK = { display: "block", flex: "none" } as const;
 
@@ -40,13 +40,36 @@ export function WeixinLogo({ size = 16 }: { size?: number; strokeWidth?: number 
   );
 }
 
+/** Telegram's mark in its own blue: the official logo's paper plane in white on a disc (its gradient as one colour). */
+export function TelegramLogo({ size = 16 }: { size?: number; strokeWidth?: number }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className="telegram-logo">
+      <path fill="#26A5E4" d="M12 0C18.6274 0 24 5.3726 24 12C24 18.6274 18.6274 24 12 24C5.3726 24 0 18.6274 0 12C0 5.3726 5.3726 0 12 0Z" />
+      <path fill="#FFFFFF" d="M5.432 11.873C8.93 10.349 11.263 9.344 12.43 8.859C15.763 7.473 16.455 7.232 16.906 7.224C17.006 7.222 17.228 7.247 17.371 7.364C17.493 7.462 17.526 7.595 17.542 7.689C17.558 7.782 17.578 7.995 17.562 8.161C17.382 10.058 16.6 14.663 16.203 16.788C16.034 17.688 15.703 17.989 15.383 18.019C14.686 18.083 14.157 17.558 13.482 17.116C12.425 16.423 11.829 15.992 10.804 15.317C9.619 14.536 10.387 14.107 11.062 13.406C11.239 13.222 14.309 10.429 14.369 10.176C14.376 10.144 14.383 10.026 14.313 9.964C14.243 9.901 14.139 9.923 14.064 9.94C13.958 9.964 12.271 11.079 9.003 13.285C8.524 13.614 8.09 13.774 7.701 13.766C7.273 13.757 6.449 13.524 5.836 13.325C5.084 13.08 4.487 12.951 4.539 12.536C4.566 12.32 4.864 12.099 5.432 11.873Z" />
+    </svg>
+  );
+}
+
 /**
  * The agent runtimes' marks: Claude's in its orange, OpenAI's (Codex), DeepSeek Harness's, xAI's (Grok Build), Cursor's and
  * Devin's in the text colour. Claude's, OpenAI's and Cursor's paths from simple-icons (CC0); DeepSeek Harness's from its
- * repository (MIT); xAI's the maker mark Grok's models have (public/models/xai.svg); Devin's from devin.ai's favicon; the Antigravity CLI's arch mark (antigravity.google) in Google's blue; Pi's a
- * lowercase π of our own (apps/mbui's maker_pi.xml) in the text colour.
+ * repository (MIT); xAI's the maker mark Grok's models have (public/models/xai.svg); Devin's from devin.ai's favicon; the Antigravity CLI's arch mark (antigravity.google) in Google's blue; Pi's
+ * its squares in coral, blue and yellow (pi.dev/logo.svg, the app's maker_pi).
  */
 export function RuntimeLogo({ runtime, size = 16, className }: { runtime: RuntimeMarkKind; size?: number; className?: string }) {
+  if (runtime === "mar") return (
+    <svg width={size} height={size} viewBox="0 0 1024 1024" aria-label="Monoid Agent Runtime" role="img" style={BLOCK} className={className}>
+      <rect width="1024" height="1024" rx="224" fill="#1C1D20" />
+      <g fill="white"><circle cx="332" cy="487" r="68" /><circle cx="692" cy="487" r="68" /></g>
+      <path stroke="#F6BC9F" strokeWidth="80" strokeLinecap="round" d="M183 734h68m522 0h68" />
+    </svg>
+  );
+  if (runtime === "acp") return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-label="ACP" role="img" style={BLOCK} className={className}><path fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" d="M4 17l6-5-6-5M12 19h8" /></svg>
+  );
+  if (runtime === "fx") return (
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-label="fx" role="img" style={BLOCK} className={className}><path fill="currentColor" d="M 11.034 0 C 11.847 0 12.801 0.218 13.363 0.472 L 13.68 0.617 L 12.909 2.866 L 12.54 2.731 C 12.112 2.572 11.657 2.431 11.126 2.431 C 10.586 2.431 10.249 2.548 9.986 2.818 C 9.701 3.112 9.455 3.637 9.24 4.578 L 9.24 4.578 L 9.24 4.578 L 9.072 5.362 H 11.615 L 14.501 5.377 L 14.541 5.377 L 14.564 5.411 L 17.335 9.482 L 20.087 5.377 H 23.8 L 19.309 11.806 L 23.989 18.423 H 20.486 L 20.463 18.392 L 11.534 6.228 L 11.258 7.6 H 8.6 L 6.08 19.571 C 5.809 20.878 5.387 21.975 4.709 22.749 C 4.015 23.54 3.081 23.962 1.872 23.962 C 1.232 23.962 0.704 23.863 0.267 23.709 L 0.011 23.618 V 21.105 L 0.112 21.138 L 0.517 21.274 C 0.924 21.409 1.267 21.508 1.687 21.508 C 1.901 21.508 2.081 21.466 2.24 21.382 C 2.398 21.297 2.54 21.169 2.669 20.991 C 2.943 20.614 3.161 20.02 3.343 19.18 L 5.783 7.6 H 3.646 L 3.937 6.068 L 3.98 6.054 L 6.254 5.303 L 6.458 4.406 C 6.823 2.802 7.323 1.683 8.083 0.972 C 8.857 0.248 9.84 0 11.034 0 Z M 16.587 15.243 L 14.446 18.5 H 10.518 L 14.589 12.618 L 16.587 15.243 Z" /></svg>
+  );
   if (runtime === "kiro") return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-label="Kiro" role="img" style={BLOCK} className={className}><path fill="currentColor" fillRule="evenodd" d="M12 2.5C7.58 2.5 4 6.08 4 10.5v8.7c0 1.4 1.65 2.15 2.72 1.24l2.23-1.89c.53-.45 1.32-.45 1.85 0L12 19.55l1.2-1c.53-.45 1.32-.45 1.85 0l2.23 1.89c1.07.91 2.72.16 2.72-1.24v-8.7C20 6.08 16.42 2.5 12 2.5ZM9.5 8.5c.55 0 1 .45 1 1v2c0 .55-.45 1-1 1s-1-.45-1-1v-2c0-.55.45-1 1-1Zm5 0c.55 0 1 .45 1 1v2c0 .55-.45 1-1 1s-1-.45-1-1v-2c0-.55.45-1 1-1Z" /></svg>
   );
@@ -57,7 +80,7 @@ export function RuntimeLogo({ runtime, size = 16, className }: { runtime: Runtim
   );
   if (runtime === "hermes") return <svg width={size} height={size} viewBox="0 0 24 24" role="img" aria-label="Hermes Agent"><path fill="none" stroke="currentColor" strokeWidth="2" d="M6 4v16M18 4v16M6 12h12" /></svg>;
   if (runtime === "pi") return (
-    <svg width={size} height={size} viewBox="0 0 24 24" aria-label="Pi" role="img" style={BLOCK} className={className}><path fill="currentColor" d="M20.5 4.5H8.2C6.3 4.5 4.9 5.2 3.8 6.6L3 7.7l1.6 1.1.7-.9C6 7.4 6.9 7 8.2 7h12.3zM8.5 6c0 6-.9 9.8-3.3 13.2l2.1 1.4C9.9 16.8 11 12.6 11 6zM15 6v10.3c0 2.6 1.2 4 3.4 4 1 0 1.8-.3 2.5-.9l-.9-1.8c-.4.3-.9.4-1.3.4-.8 0-1.2-.6-1.2-1.9V6z" /></svg>
+    <svg width={size} height={size} viewBox="0 0 24 24" aria-label="Pi" role="img" style={BLOCK} className={className} data-depicts><path fill="#F09082" d="M2 2h15v10h-5V7H2z" /><path fill="#4D9ABF" d="M2 7h5v5h5v5H7v5H2z" /><path fill="#F1BE58" d="M17 12h5v10h-5z" /></svg>
   );
   if (runtime === "agy") return (
     <svg width={size} height={size} viewBox="0 0 24 24" aria-label="Antigravity CLI" role="img" style={BLOCK} className={className} data-depicts><path fill="#3186FF" d="M 20.288 21.016 C 21.427 21.87 23.136 21.301 21.57 19.734 C 16.871 15.179 17.868 2.65 12.031 2.65 C 6.195 2.65 7.191 15.179 2.493 19.735 C 0.784 21.443 2.635 21.869 3.774 21.015 C 8.187 18.026 7.902 12.758 12.032 12.758 C 16.16 12.758 15.875 18.026 20.288 21.016 Z" /></svg>

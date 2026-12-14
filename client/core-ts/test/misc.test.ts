@@ -243,6 +243,12 @@ test("keeps_what_is_under_way_with_its_plain_params", () => {
   assert.deepEqual(doing.value(() => false), { doing: [] });
 });
 
+test("keeps_a_bot_token_out_of_what_is_under_way", () => {
+  const doing = new Doing();
+  doing.start("telegram.setToken", { station: "w/s", id: "b", botToken: "123456:secret" }, 1000);
+  assert.deepEqual(doing.value(() => false), { doing: [{ call: "telegram.setToken", params: { station: "w/s", id: "b" }, since: 1000, stage: "running" }] });
+});
+
 // views/marks.rs
 const agentIn = (status: string): J => (status === "running" ? { key: "k", process: "running" } : status === "blocked" ? { key: "k", lastTurn: { declared: "block" } } : { key: "k" });
 
@@ -286,6 +292,7 @@ test("a_phones_bottom_bars_read_whole_from_what_is_kept", () => {
   assert.deepEqual(barsOf({ sets: [["x"], ["files"]], current: 1 }), { sets: [["files"]], current: 0 }, "a bar with nothing known goes");
   assert.deepEqual(barsOf({ sets: [["chats", "decisions"], ["decisions"]], current: 1 }), { sets: [["chats"]], current: 0 }, "奏, kept by an older build, is gone");
   assert.deepEqual(barsOf({ sets: [["chats"], ["files"]], current: 1 }), { sets: [["chats"], ["files"]], current: 1 });
+  assert.deepEqual(barsOf({ sets: [["attention", "chats"]], current: 0 }), { sets: [["attention", "chats"]], current: 0 }, "待处理 a place of its own");
 });
 test("each_workspaces_bottom_bars_go_out_whole", () => {
   const out = shown({ barsBy: { a: { sets: [["files", "nope"]], current: 4 }, b: "junk" } }) as { barsBy: Record<string, unknown> };

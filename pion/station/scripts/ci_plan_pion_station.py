@@ -20,13 +20,23 @@ Modes:
   --all    Enable every key (workflow_dispatch, or git diff fallback).
   --main   Enable every key (`main` push keeps 100% coverage).
   (branch) Scope jobs to the `merge-base..HEAD` diff.
+
+Which gates a JS/TS file outside `station/` feeds is derived from the repository,
+never from hand-written path prefixes (which drift when shared files move): the
+static relative import closure of every gate test routes to that test's gates, and
+the closure of every `station/src` file (the station processes gate tests spawn,
+not always import) routes to all gates. Changed paths nothing reaches and no rule
+names (docs, other apps) do not widen the plan.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
+
+DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 GATE_JOB_TO_KEY = {
     "gate-data-2": "gate_data_2",
@@ -68,13 +78,11 @@ BUILD_AND_GATES_PREFIXES = (
     "client/shell/",
 )
 
-SHARED_STATION_TEST_PREFIXES = (
-    "shared/",
+# Wasm and vendored assets gate tests and the station load by path (`readFileSync`,
+# `WebAssembly.compile`), not by an import statement the closure sees.
+NON_IMPORT_ASSET_PREFIXES = (
     "vendor/",
-    "rules/",
     "pion/rules/js/",
-    "client/core-ts/",
-    "client/i18n/",
 )
 
 SHARED_STATION_TEST_EXACT = frozenset({
@@ -85,6 +93,60 @@ SHARED_STATION_TEST_EXACT = frozenset({
 })
 
 DOC_FILENAMES = frozenset({"README.md", "AGENTS.md", "CLAUDE.md"})
+
+# Paths routed by their own rules below (all gates), never by the import map.
+IMPORT_MAP_EXEMPT_PREFIXES = (
+    "station/",
+    "pion/station-host/tests/e2e/",
+)
+
+# Files whose import statements are read.
+SOURCE_SUFFIXES = frozenset({".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx"})
+# Tried, in order, for a specifier without a suffix.
+RESOLVE_SUFFIXES = (".ts", ".mts", ".cts", ".tsx", ".mjs", ".js", ".cjs", ".json")
+RESOLVE_INDEXES = ("index.ts", "index.mts", "index.mjs", "index.js")
+# A specifier ending otherwise (`./x.test`, `./x.config`) has no suffix of its own yet.
+_KNOWN_SUFFIXES = SOURCE_SUFFIXES | frozenset(RESOLVE_SUFFIXES)
+# TypeScript ESM: a `.js` specifier names the `.ts` source beside it.
+TS_SUFFIX_REMAP = {
+    ".js": (".ts", ".tsx"),
+    ".mjs": (".mts",),
+    ".cjs": (".cts",),
+}
+# Recorded for a specifier nothing on disk answers (a deleted file still imported).
+UNRESOLVED_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
+
+# A quoted relative specifier, then what loads it is read from the text right before (and,
+# for `new URL`, after) it: one scan for quotes instead of one per statement form.
+_RELATIVE_SPEC_RE = re.compile(r"""(['"`])(\.{1,2}(?:/[^'"`\n]*)?)\1""")
+_SPEC_LOOKBEHIND = 64
+_SPEC_LOADER_RE = re.compile(
+    r"""(?:"""
+    # import/export ... from './x' (multi-line, `import type`, `export *`)
+    r"""\bfrom"""
+    # import './x'
+    r"""|\bimport"""
+    # import('./x'), require('./x'), require.resolve('./x')
+    r"""|\b(?:import|require(?:\.resolve)?)\s*\("""
+    # new URL('./x', import.meta.url), checked after by _URL_BASE_RE
+    r"""|(?P<url>\bnew\s+URL\s*\()"""
+    r""")\s*\Z"""
+)
+_URL_BASE_RE = re.compile(r"""\s*,\s*import\.meta\.url\b""")
+
+
+def import_specs(text: str) -> list[str]:
+    """Relative specifiers `text` loads by import, export, import(), require() or new URL(_, import.meta.url)."""
+    specs: list[str] = []
+    for m in _RELATIVE_SPEC_RE.finditer(text):
+        start = m.start()
+        loader = _SPEC_LOADER_RE.search(text[max(0, start - _SPEC_LOOKBEHIND):start])
+        if loader is None:
+            continue
+        if loader.group("url") is not None and _URL_BASE_RE.match(text, m.end()) is None:
+            continue
+        specs.append(m.group(2))
+    return specs
 
 
 def _normalize_path(raw: str) -> str:
@@ -140,12 +202,152 @@ def _finalize(out: dict[str, bool]) -> dict[str, bool]:
     return out
 
 
+def _repo_rel(abs_path: str, root: str) -> str | None:
+    rel = os.path.relpath(abs_path, root)
+    if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep) or os.path.isabs(rel):
+        return None
+    return rel.replace(os.sep, "/")
+
+
+def _resolve(from_file: Path, spec: str, repo_root: Path) -> tuple[Path | None, list[str]]:
+    """Resolve a relative specifier: (file on disk, or None with the repo paths it could have named)."""
+    spec = spec.split("?", 1)[0].split("#", 1)[0]
+    root = os.path.normpath(str(repo_root))
+    base = os.path.normpath(os.path.join(str(from_file.parent), spec))
+    if _repo_rel(base, root) is None:
+        return None, []
+    indexes = [os.path.join(base, name) for name in RESOLVE_INDEXES]
+    if spec in (".", "..") or spec.endswith("/"):
+        # A directory: only its barrel.
+        for cand in indexes:
+            if os.path.isfile(cand):
+                return Path(cand), []
+        return None, [r for r in (_repo_rel(u, root) for u in indexes) if r is not None]
+    stem, suffix = os.path.splitext(base)
+    candidates = [base]
+    if suffix not in _KNOWN_SUFFIXES:
+        candidates += [base + ext for ext in RESOLVE_SUFFIXES]
+        candidates += indexes
+    if suffix in TS_SUFFIX_REMAP:
+        candidates += [stem + ext for ext in TS_SUFFIX_REMAP[suffix]]
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return Path(cand), []
+    unresolved = [base]
+    if suffix in TS_SUFFIX_REMAP:
+        unresolved += [stem + ext for ext in TS_SUFFIX_REMAP[suffix]]
+    elif suffix not in _KNOWN_SUFFIXES:
+        unresolved += [base + ext for ext in UNRESOLVED_SUFFIXES] + indexes
+    return None, [r for r in (_repo_rel(u, root) for u in unresolved) if r is not None]
+
+
+def resolve_relative_import(from_file: Path, spec: str, repo_root: Path) -> Path | None:
+    """The repo file a relative `spec` in `from_file` loads, or None when none is on disk."""
+    return _resolve(from_file, spec, repo_root)[0]
+
+
+class _ImportGraph:
+    """Relative imports between repo files, keyed by repo-relative path; each file read once."""
+
+    def __init__(self, repo_root: Path) -> None:
+        self.root = os.path.normpath(str(repo_root))
+        self.repo_root = Path(self.root)
+        self._edges: dict[str, tuple[list[str], list[str]]] = {}
+
+    def direct(self, rel: str) -> tuple[list[str], list[str]]:
+        """(files on disk `rel` loads, repo paths it imports that nothing on disk answers)."""
+        cached = self._edges.get(rel)
+        if cached is not None:
+            return cached
+        found: list[str] = []
+        missing: list[str] = []
+        path = self.repo_root / rel
+        if path.suffix in SOURCE_SUFFIXES:
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                text = ""
+            seen: set[str] = set()
+            for spec in import_specs(text):
+                if "${" in spec or spec in seen:
+                    continue
+                seen.add(spec)
+                target, unresolved = _resolve(path, spec, self.repo_root)
+                target_rel = _repo_rel(str(target), self.root) if target is not None else None
+                if target_rel is not None:
+                    found.append(target_rel)
+                else:
+                    missing.extend(unresolved)
+        self._edges[rel] = (found, missing)
+        return found, missing
+
+    def closure(self, entries: list[str]) -> set[str]:
+        """Paths `entries` load transitively (themselves included), plus imports missing on disk."""
+        visited: set[str] = set()
+        missing: set[str] = set()
+        stack = list(entries)
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            found, gone = self.direct(cur)
+            missing.update(gone)
+            stack.extend(t for t in found if t not in visited)
+        return visited | missing
+
+
+def build_gate_import_map(
+    gate_tests: dict[str, set[str]],
+    repo_root: Path,
+) -> dict[str, set[str]] | None:
+    """Map each repo path to the gates whose tests (or spawned station) load it; None means fail open."""
+    repo_root = repo_root.resolve()
+    station_src = repo_root / "station" / "src"
+    if not repo_root.is_dir() or not station_src.is_dir():
+        return None
+    graph = _ImportGraph(repo_root)
+    deps: dict[str, set[str]] = {}
+    for test_path, gates in gate_tests.items():
+        if not (repo_root / test_path).is_file():
+            return None
+        for dep in graph.closure([test_path]):
+            deps.setdefault(dep, set()).update(gates)
+    station_entries: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(station_src):
+        dirnames[:] = [d for d in dirnames if d != "node_modules"]
+        for name in filenames:
+            if os.path.splitext(name)[1] in SOURCE_SUFFIXES:
+                rel = _repo_rel(os.path.join(dirpath, name), graph.root)
+                if rel is not None:
+                    station_entries.append(rel)
+    for dep in graph.closure(station_entries):
+        if not dep.startswith("station/"):
+            deps.setdefault(dep, set()).update(ALL_GATE_KEYS)
+    return deps
+
+
+_GATE_DEPS_CACHE: dict[tuple[str, frozenset], dict[str, set[str]] | None] = {}
+
+
+def _cached_gate_deps(gate_tests: dict[str, set[str]], repo_root: Path) -> dict[str, set[str]] | None:
+    key = (
+        str(repo_root.resolve()),
+        frozenset((t, frozenset(g)) for t, g in gate_tests.items()),
+    )
+    if key not in _GATE_DEPS_CACHE:
+        _GATE_DEPS_CACHE[key] = build_gate_import_map(gate_tests, repo_root)
+    return _GATE_DEPS_CACHE[key]
+
+
 def plan(
     paths: list[str],
     gate_tests: dict[str, set[str]],
     *,
     main: bool = False,
     force_all: bool = False,
+    gate_deps: dict[str, set[str]] | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, bool]:
     if force_all or main:
         return _all_true()
@@ -153,6 +355,12 @@ def plan(
     cleaned = [_normalize_path(p) for p in paths if p.strip()]
     if not cleaned:
         return _all_true()
+
+    if gate_deps is None:
+        gate_deps = _cached_gate_deps(gate_tests, repo_root or DEFAULT_REPO_ROOT)
+        if gate_deps is None:
+            # The import map could not be built: nothing may be skipped.
+            return _all_true()
 
     out = {k: False for k in ALL_OUTPUT_KEYS}
     matched_any_known = False
@@ -168,6 +376,12 @@ def plan(
 
         if p.startswith("pion/base/packages/base_codec/"):
             return _all_true()
+
+        if p in gate_deps and not p.startswith(IMPORT_MAP_EXEMPT_PREFIXES):
+            # Loaded by these gates' tests or by the station they spawn; later rules may widen.
+            for k in gate_deps[p]:
+                out[k] = True
+            matched_any_known = True
 
         if p.startswith("pion/base/"):
             out["run_pion_base_unit"] = True
@@ -198,13 +412,14 @@ def plan(
             matched_any_known = True
             continue
 
-        if p in SHARED_STATION_TEST_EXACT or p.startswith(SHARED_STATION_TEST_PREFIXES):
+        if p in SHARED_STATION_TEST_EXACT or p.startswith(NON_IMPORT_ASSET_PREFIXES):
             _enable_all_gates(out)
             matched_any_known = True
             continue
 
         if p in gate_tests:
-            for k in gate_tests[p]:
+            # Its own gates, plus any gate whose test imports it.
+            for k in gate_tests[p] | gate_deps.get(p, set()):
                 out[k] = True
             matched_any_known = True
             continue
@@ -246,6 +461,11 @@ def main(argv: list[str] | None = None) -> int:
         default=".github/workflows/pion-station.yml",
         help="Path to pion-station.yml for extracting gate-* test mappings",
     )
+    ap.add_argument(
+        "--repo-root",
+        default=None,
+        help="Repository root for the import closure (default: from --workflow, else this script's repo)",
+    )
     args = ap.parse_args(argv)
 
     gate_tests: dict[str, set[str]] = {}
@@ -258,8 +478,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{k}={'true' if res[k] else 'false'}")
         return 0
 
-    paths = [] if (args.force_all or args.main) else read_paths_from_stream(args.nul)
-    res = plan(paths, gate_tests, main=args.main, force_all=args.force_all)
+    if args.force_all or args.main:
+        res = _all_true()
+    else:
+        if args.repo_root is not None:
+            repo_root = Path(args.repo_root)
+        elif wf_path.resolve().parent.parent.name == ".github":
+            repo_root = wf_path.resolve().parents[2]
+        else:
+            repo_root = DEFAULT_REPO_ROOT
+        paths = read_paths_from_stream(args.nul)
+        gate_deps = build_gate_import_map(gate_tests, repo_root)
+        if gate_deps is None:
+            res = _all_true()
+        else:
+            res = plan(paths, gate_tests, gate_deps=gate_deps, repo_root=repo_root)
     for k in ALL_OUTPUT_KEYS:
         print(f"{k}={'true' if res[k] else 'false'}")
     return 0

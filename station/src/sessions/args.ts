@@ -128,10 +128,36 @@ export function firstLine(text: string): string {
 
 const isObject = (v: Json) => v !== null && typeof v === "object" && !Array.isArray(v);
 
+// non-ui: explicit recommended tag matcher
+const EXPLICIT_RECOMMENDED_TAGS = new Set(["推荐", "强烈推荐", "最推荐", "默认推荐", "推薦", "強烈推薦", "最推薦", "默認推薦", "recommended", "strongly recommended", "推奨", "おすすめ", "추천"]);
+// non-ui: explicit recommended tag brackets
+const RECOMMENDED_BRACKETS: ReadonlyArray<readonly [string, string]> = [["(", ")"], ["（", "）"], ["[", "]"], ["【", "】"]];
+
+function isExplicitRecommendedTag(raw: string): boolean {
+  const inner = raw.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
+  return EXPLICIT_RECOMMENDED_TAGS.has(inner);
+}
+
+export function hasExplicitRecommendedTag(label: string): boolean {
+  const s = label.trim();
+  for (const [open, close] of RECOMMENDED_BRACKETS) {
+    if (s.startsWith(open)) {
+      const end = s.indexOf(close, open.length);
+      if (end > open.length && isExplicitRecommendedTag(s.slice(open.length, end))) return true;
+    }
+    if (s.endsWith(close)) {
+      const start = s.lastIndexOf(open, s.length - close.length - 1);
+      if (start >= 0 && isExplicitRecommendedTag(s.slice(start + open.length, s.length - close.length))) return true;
+    }
+  }
+  return false;
+}
+
 /// The answers an options card offers (its `options`, or chat_post `options` as said before cards), as kept with its
-/// post: `[{label, detail?, recommended?, action?}]`, each label trimmed. 1 to 6, labels not empty and not repeated, at
-/// most one recommended. A runtime whose tool list is from before the parameter sends it as JSON text: read too.
-export function optionsArg(value: Json): Json[] | null {
+/// post: `[{label, detail?, recommended?, action?}]`, each label trimmed. 1 to 6 (2 to 6 when `multiple` is true),
+/// labels not empty and not repeated, at most one recommended (0..N when `multiple`), no `action: "close"` when
+/// `multiple`. A runtime whose tool list is from before the parameter sends it as JSON text: read too.
+export function optionsArg(value: Json, multiple = false): Json[] | null {
   let parsed: Json = undefined;
   if (typeof value === "string" && value.trim() !== "") {
     try {
@@ -143,7 +169,14 @@ export function optionsArg(value: Json): Json[] | null {
   const list = parsed !== undefined ? parsed : value;
   if (list === undefined || list === null || typeof list === "string") return null;
   if (!Array.isArray(list)) throw new Error("options must be an array of {label, detail?, recommended?}");
-  if (list.length === 0 || list.length > MAX_OPTIONS) throw new Error(`options must have 1 to ${MAX_OPTIONS} answers, got ${list.length}`);
+  const minOptions = multiple ? 2 : 1;
+  if (list.length < minOptions || list.length > MAX_OPTIONS) {
+    throw new Error(
+      multiple
+        ? `options must have 2 to ${MAX_OPTIONS} answers when card.multiple is true, got ${list.length}`
+        : `options must have 1 to ${MAX_OPTIONS} answers, got ${list.length}`,
+    );
+  }
   const out: Json[] = [];
   const labels: string[] = [];
   list.forEach((given, i) => {
@@ -161,12 +194,26 @@ export function optionsArg(value: Json): Json[] | null {
     if (detail !== "") kept.detail = detail;
     if (o.recommended === true || o.recommended === "true") kept.recommended = true;
     if (o.action !== undefined) {
-      if (o.action === "reply" || o.action === "close") kept.action = o.action;
-      else throw new Error(`options[${i}].action must be reply or close`);
+      if (o.action === "reply" || o.action === "close") {
+        if (multiple && o.action === "close") throw new Error(`options[${i}].action cannot be "close" when card.multiple is true`);
+        kept.action = o.action;
+      } else throw new Error(`options[${i}].action must be reply or close`);
     }
     out.push(kept);
   });
-  if (out.filter((o) => o.recommended !== undefined).length > 1) throw new Error("only one option may be recommended");
+  const recCount = out.filter((o) => o.recommended !== undefined).length;
+  if (!multiple && recCount > 1) throw new Error("only one option may be recommended");
+  if (recCount === 0) {
+    const tagged: number[] = [];
+    out.forEach((o, i) => {
+      if (hasExplicitRecommendedTag(o.label)) tagged.push(i);
+    });
+    if (multiple) {
+      for (const idx of tagged) out[idx].recommended = true;
+    } else if (tagged.length === 1) {
+      out[tagged[0]].recommended = true;
+    }
+  }
   return out;
 }
 
@@ -195,11 +242,24 @@ export function cardArg(card: Json, options: Json): Json | null {
   if (legacy !== null) throw new Error('give the options in card ({"type": "options", "options": [...]}), not also as options');
   if (!isObject(given)) throw new Error(shape);
   const kind = given.type === undefined ? "" : jsString(given.type).trim();
+  if (given.multiple !== undefined && given.multiple !== null && typeof given.multiple !== "boolean") {
+    throw new Error("card.multiple must be a boolean");
+  }
+  const multiple = given.multiple === true;
+  if (multiple && kind !== "options") {
+    throw new Error('card.multiple is only allowed when card.type is "options"');
+  }
   let kept: Json;
   if (kind === "options") {
-    const options = optionsArg(given.options);
-    if (options === null) throw new Error(`an options card has options: 1 to ${MAX_OPTIONS} answers {label, detail?, recommended?}`);
-    kept = optionsCard(options);
+    const options = optionsArg(given.options, multiple);
+    if (options === null) {
+      throw new Error(
+        multiple
+          ? `a multi-select options card has options: 2 to ${MAX_OPTIONS} answers {label, detail?, recommended?}`
+          : `an options card has options: 1 to ${MAX_OPTIONS} answers {label, detail?, recommended?}`,
+      );
+    }
+    kept = multiple ? { type: "options", options, multiple: true } : optionsCard(options);
   } else if (kind === "text") {
     const placeholder = given.placeholder === undefined ? "" : jsString(given.placeholder).trim();
     if (chars(placeholder) > MAX_PLACEHOLDER) throw new Error(`a text card's placeholder is at most ${MAX_PLACEHOLDER} characters: a hint of what to write`);
@@ -227,22 +287,27 @@ export function cardArg(card: Json, options: Json): Json | null {
   return kept;
 }
 
-/// What chat_post says of the answers it offered, in the order and with the numbers the card shows them (the recommended
-/// one last, as the clients' optionsShown puts it).
-export function optionsSaid(options: Json): string {
+/// What chat_post says of the answers it offered, in the order and with the numbers the card shows them (for single
+/// select, the recommended one last, as the clients' optionsShown puts it; for multi-select, original order).
+export function optionsSaid(options: Json, multiple = false): string {
   const all: Json[] = Array.isArray(options) ? options : [];
-  const shown = [...all.filter((o) => o?.recommended === undefined), ...all.filter((o) => o?.recommended !== undefined)];
+  const shown = multiple
+    ? all
+    : [...all.filter((o) => o?.recommended === undefined), ...all.filter((o) => o?.recommended !== undefined)];
   const labels = shown.map((o: Json, i) => {
     const label = `${i + 1}. ${typeof o?.label === "string" ? o.label : ""}`;
     return o?.recommended !== undefined ? `${label} (recommended)` : label;
   });
+  if (multiple) {
+    return ` People can pick one or more, numbered as the card shows them: ${labels.join("; ")}; their reply reaches you as their message quoting this one with the chosen option labels. A message in the chat also closes the card, but may be a clarification rather than an answer.`;
+  }
   return ` People can pick, numbered as the card shows them: ${labels.join("; ")}; a reply option reaches you as their message quoting this one with the option's label (action=close ends the wait silently: you are told the choice with what you are next handed). A message in the chat also closes the card, but may be a clarification rather than an answer.`;
 }
 
 /// What chat_post says of the card it posted.
 export const cardSaid = (card: Json): string =>
   card?.type === "options"
-    ? optionsSaid(card.options)
+    ? optionsSaid(card.options, card.multiple === true)
     : card?.type === "login"
       ? " People finish the login from the card (or its link) in their own browser; when it ends you get a station notice and the card closes."
       : " People can write their answer in the card's field; it reaches you as their message quoting this one. A message in the chat also closes the card, but may be a clarification rather than an answer.";

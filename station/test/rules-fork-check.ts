@@ -1,6 +1,5 @@
 // What rules-fork.test.ts runs in its worker threads: the rules' fork choice, a person's log, a workspace's bodies,
-// list and state (rules/src/lock/chain.mbt, person.mbt, body.mbt, roster.mbt, state4.mbt, lock.mbt's `moved`, as
-// rules/js/rules.js exports them) against the models' keepers (lock-fork-choice-model.ts `Keeper`,
+// list and state (pion/rules) against the models' keepers (lock-fork-choice-model.ts `Keeper`,
 // lock-roster4-model.ts `World4` under its defaults, its list round three's `roster`, `grounded`), on the worlds the
 // models draw. The workspace lock: at each quarter of a world and at its end, for every keeper, the rules' active chain
 // of what it stores (shuffled, with every entry a relay forged beside it) is its own. Person logs and a workspace (the
@@ -17,11 +16,10 @@ import { type Family, type Keeper, type Variant, World, drawSteps, hashOf, signe
 import { type Holder, V3, type V3v, drawSteps3, effect, spec, stationKeys3, v3Name } from "./lock-roster-model.ts";
 import { type Body, type D4, type D4Member, type W4Options, WS2, World4, bodyHash, tagOf, d4Diff, d4Said, look4, m2, m5Clock, m6, m7, m8, m9, revoked, unsigned } from "./lock-roster4-model.ts";
 import { Rng, WS } from "./lock-world-sim.ts";
-// @ts-ignore: the MoonBit build's JS, untyped
-import * as moonbit from "../../rules/js/rules.js";
-import * as routed from "../../shared/rules-runtime.ts";
-/// By STILLFAIL_RULES_MODE (pion by default in Node); pion/rules/test/parity.test.mjs intercepts rules.js via __PION_RULES_DUAL__.
-const rules: Record<string, any> = "__PION_RULES_DUAL__" in globalThis || routed.rulesShadowStats().mode === "moonbit" ? moonbit : routed;
+import * as runtime from "../../shared/rules-runtime.ts";
+
+// Only the parity worker replaces these functions, in its own thread.
+export const rules = { ...runtime };
 
 /// The stations' own cryptography, a signature's check kept by what it checked (a world checks the same ones again and
 /// again; Ed25519 says the same of the same bytes).
@@ -53,7 +51,7 @@ function shuffled<T>(xs: T[], r: Rng): T[] {
   return out;
 }
 
-export type Out = { worlds: number; checks: number; branched: number; refusedSeen: number; statements: number; differ: string[]; more: More; rules?: { calls: number; mismatches: number } };
+export type Out = { worlds: number; checks: number; branched: number; refusedSeen: number; statements: number; differ: string[]; more: More };
 const fresh = (): Out => ({ worlds: 0, checks: 0, branched: 0, refusedSeen: 0, statements: 0, differ: [], more: more0() });
 
 /// The rules' chain of `given` from `genesis`, against `active`; what it said of what is not on it, counted.
@@ -415,10 +413,6 @@ export const runJob = (j: Job): Out =>
 
 if (!isMainThread && (workerData as { rulesFork?: boolean } | null)?.rulesFork === true) {
   parentPort!.on("message", (m: { id: number; job: Job }) => {
-    // What this job asked the rules through shadow or Pion (STILLFAIL_RULES_MODE), for rules-fork.test.ts to say.
-    const before = routed.rulesShadowStats();
-    const out = runJob(m.job);
-    const after = routed.rulesShadowStats();
-    parentPort!.postMessage({ id: m.id, out: { ...out, rules: { calls: after.calls - before.calls, mismatches: after.mismatches - before.mismatches } } });
+    parentPort!.postMessage({ id: m.id, out: runJob(m.job) });
   });
 }

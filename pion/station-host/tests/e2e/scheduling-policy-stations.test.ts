@@ -40,6 +40,10 @@ async function plane(stateOf: (station: string) => object, withHub: boolean) {
   const hubs = new Map<WebSocket, string>();
   const items = new Map<string, Item>();
   const puts: Item[] = [];
+  // (each put's hub connection, by the welcome that opened it: a station welcomed again puts its describe again)
+  const welcomed = new Map<WebSocket, number>();
+  const putOn = new Map<Item, number>();
+  let welcomes = 0;
   const syncs: { station: string; kinds: string[]; afterSeq: number }[] = [];
   const asked = new Map<string, { from: WebSocket; id: string; fan?: { id: string; answers: Record<string, object>; left: number }; station?: string }>();
   let seq = 0;
@@ -78,6 +82,7 @@ async function plane(stateOf: (station: string) => object, withHub: boolean) {
         const say = (frame: object) => { if (ws.readyState === 1) ws.send(JSON.stringify(frame)); };
         if (f.type === "hello") {
           hubs.set(ws, f.station);
+          welcomed.set(ws, ++welcomes);
           say({ type: "welcome", protocol: 1, hubId: "test", station: f.station, epoch: f.epoch, caps: ["streams-v1"] });
         } else if (f.type === "ping") say({ type: "pong", id: f.id });
         else if (f.type === "state.sync") {
@@ -89,6 +94,7 @@ async function plane(stateOf: (station: string) => object, withHub: boolean) {
           const item: Item = { kind: f.kind, key: f.key, from, seq: ++seq, value: f.value, deleted: false };
           items.set(`${f.kind}\n${f.key}`, item);
           puts.push(item);
+          putOn.set(item, welcomed.get(ws) ?? 0);
           say({ type: "state.put.ok", id: f.id, seq: item.seq });
           for (const [other] of hubs) if (other !== ws && other.readyState === 1) other.send(JSON.stringify({ type: "state.event", workspace: f.workspace, ...item }));
         } else if (f.type === "ask") {
@@ -132,7 +138,9 @@ async function plane(stateOf: (station: string) => object, withHub: boolean) {
   const recordsOf = (station: string) => puts.filter((i) => i.kind === KIND && i.key === station);
   /// What `station` said of itself to the hub, each time it changed: its `describe` records.
   const describesOf = (station: string) => puts.filter((i) => i.kind === "describe" && i.key === station).map((i) => i.value);
-  return { origin: `http://${authority}`, state, push, puts, syncs, recordsOf, describesOf, onHub: (station: string) => [...hubs.values()].includes(station) };
+  /// Those, each with the hub connection it was put on.
+  const describedOn = (station: string) => puts.filter((i) => i.kind === "describe" && i.key === station).map((i) => ({ value: i.value, conn: putOn.get(i) ?? 0 }));
+  return { origin: `http://${authority}`, state, push, puts, syncs, recordsOf, describesOf, describedOn, onHub: (station: string) => [...hubs.values()].includes(station) };
 }
 
 /// A fake Claude Code whose every turn stays under way until `<out>/release` is there (then ends as answered), or, while
@@ -142,8 +150,8 @@ function heldClaude(dir: string) {
   writeFileSync(join(dir, "claude"), `#!/bin/sh
 sid=""; cfg=""; listed=0
 while [ $# -gt 0 ]; do case "$1" in --session-id|--resume) sid="$2"; shift ;; --mcp-config) cfg="$2"; shift ;; esac; shift; done
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
-[ -z "$url" ] && [ -f "$cfg" ] && url=$(/usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p' "$cfg")
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
+[ -z "$url" ] && [ -f "$cfg" ] && url=$(/usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p' "$cfg")
 while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
   if [ "$listed" = "0" ] && [ -n "$url" ] && [ -n "$STILLFAIL_MCP_TOKEN" ]; then
@@ -363,6 +371,8 @@ test("a chat is placed on the main station while its account has a session free,
       assert.ok(sent.status < 300, sent.text);
     };
     const running = () => rows<{ n: number }>(w.a.data, "SELECT COUNT(*) AS n FROM sessions WHERE running = 1")[0]!.n;
+    // (what the main station said before its first turn: counted below from the idle summary on)
+    const before = w.p.describesOf(w.a.id).length;
     for (let i = 0; i < 7; i++) await begin();
     await given("seven turns under way", () => running() === 7, w.detail);
     await given("7 of 8 said", () => summaryOf(w.a.id)?.[0]?.activeSessions === 7, () => `${JSON.stringify(summaryOf(w.a.id))}\n${w.detail()}`);
@@ -376,9 +386,23 @@ test("a chat is placed on the main station while its account has a session free,
     assert.ok(why !== undefined && why.detail.startsWith("8/8 "), JSON.stringify(spilled.trace.filteredOut));
     assert.equal(await placed(toA), w.b.id, "the main station itself sends the chat away");
     // (told to the hub as the count changed, turns begun together told together: never more than once a turn, and
-    // never the same count twice)
-    const counts = w.p.describesOf(w.a.id).map((d) => d.scheduling?.accountSummary?.[0]?.activeSessions).filter((n) => typeof n === "number") as number[];
-    assert.ok(counts[0] === 0 && counts.at(-1) === 8 && counts.every((n, i) => i === 0 || n > counts[i - 1]!), `each describe a new count, rising to 8: ${JSON.stringify(counts)}`);
+    // never the same count twice). A describe is the station's whole word: on one hub connection never put twice the
+    // same, its load apart (a load "first sample pending" is no moment's load); put again only as the connection is
+    // welcomed again, or for another of its fields. From the idle summary before the first turn on, the summary changes
+    // only by a count higher than the last, up to 8.
+    const said = w.p.describedOn(w.a.id);
+    const word = (d: any) => { const { load, ...rest } = d; return JSON.stringify(load?.unavailable === undefined ? rest : d); };
+    const summary = (d: any) => JSON.stringify(d.scheduling?.accountSummary ?? null);
+    const others = (d: any) => { const { scheduling, ...rest } = JSON.parse(word(d)); const { accountSummary: _s, ...sched } = scheduling ?? {}; return JSON.stringify([rest, sched]); };
+    const twice = said.findIndex((d, i) => i > 0 && d.conn === said[i - 1]!.conn && word(d.value) === word(said[i - 1]!.value));
+    assert.equal(twice, -1, `a describe put twice the same on one hub connection: ${JSON.stringify(said.slice(twice - 1, twice + 1))}`);
+    const counts: unknown[] = [said[before - 1]?.value.scheduling?.accountSummary?.[0]?.activeSessions];
+    for (let i = before; i < said.length; i++) {
+      const [d, last] = [said[i]!, said[i - 1]!];
+      if (summary(d.value) !== summary(last.value)) counts.push(d.value.scheduling?.accountSummary?.[0]?.activeSessions);
+      else assert.ok(d.conn !== last.conn || others(d.value) !== others(last.value), `a describe put again with nothing new: ${JSON.stringify([last, d])}`);
+    }
+    assert.ok(counts[0] === 0 && counts.at(-1) === 8 && counts.every((n, i) => typeof n === "number" && (i === 0 || n > (counts[i - 1] as number))), `each describe a new count, rising to 8: ${JSON.stringify(counts)}`);
 
     // The standby moves to another egress group while its account stays bound to the east: no station may run the
     // chat, and it is refused rather than run across egress groups.

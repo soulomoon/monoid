@@ -1,0 +1,212 @@
+// Real-SQLite verification & deterministic COMMIT-reduction gate for Burst/soon SAVEPOINT
+// merging and deferred history entry batching.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn sbs_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("sql_burst_soon: " + msg)
+  }
+}
+
+fn sbs_count(sh : sqlite_shell::SqliteShell, from : Int, stmt : String) -> Int {
+  let mut n = 0
+  for i in from..<sh.ran.length() {
+    if sh.ran[i] == stmt { n += 1 }
+  }
+  n
+}
+
+fn sbs_meta(db : sql::Sql, key : String) -> Option[String] {
+  match db.all("SELECT value FROM meta WHERE key = ?", params=[base_codec::json_str(key)]) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_opt_text(rows[0], 0)
+    _ => None
+  }
+}
+
+fn sbs_entry_page(th : Int, from_n : Int, to_n : Int, last : Int) -> base_codec::Json {
+  let es : Array[base_codec::Json] = []
+  for n in from_n..=to_n {
+    es.push(base_codec::json_obj([
+      ("thread", base_codec::json_int(th)),
+      ("n", base_codec::json_int(n)),
+      ("kind", base_codec::json_str("message")),
+      ("authorKind", base_codec::json_str("agent")),
+      ("author", base_codec::json_str("bot")),
+      ("at", base_codec::json_int(1000 + n)),
+      ("text", base_codec::json_str("msg " + n.to_string())),
+    ]))
+  }
+  base_codec::json_obj([
+    ("last", base_codec::json_int(last)),
+    ("entries", base_codec::json_arr(es)),
+  ])
+}
+
+test "real SQLite: Burst SAVEPOINT merges with soon into 1 COMMIT and isolates rollback" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "sbs-real")
+  let db = core.db
+  let schedule = fn(_ready : () -> Unit) -> (() -> Unit) { fn() -> Unit {} }
+
+  // 1) soon + successful Burst => single COMMIT, both rows durable on a second connection.
+  let start1 = sh.ran.length()
+  let _ = match db.run_soon("INSERT OR REPLACE INTO meta (key, value) VALUES ('sbs_soon_1', 'ok')", [], schedule) {
+    sql::SqlResult::Ok(n) => n
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let b1 = sql::Burst::new(db)
+  let _ = match b1.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    b.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('sbs_burst_1', 'ok')")
+  }) {
+    sql::SqlResult::Ok(n) => n
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  sbs_must(sbs_count(sh, start1, "COMMIT") == 1, "merged soon+Burst must emit 1 COMMIT")
+  let other1 = prb_open(sh, "sbs-real")
+  sbs_must(sbs_meta(other1, "sbs_soon_1") == Some("ok"), "soon row durable")
+  sbs_must(sbs_meta(other1, "sbs_burst_1") == Some("ok"), "burst row durable")
+  other1.close()
+
+  // 2) soon + failing Burst => ROLLBACK TO SAVEPOINT drops only Burst's row; prior soon row survives and commits.
+  let start2 = sh.ran.length()
+  let losses0 = db.soon_rollback_count()
+  let _ = match db.run_soon("INSERT OR REPLACE INTO meta (key, value) VALUES ('sbs_soon_2', 'keep')", [], schedule) {
+    sql::SqlResult::Ok(n) => n
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let b2 = sql::Burst::new(db)
+  match b2.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match b.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('sbs_burst_2', 'drop')") {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+    // Violate NOT NULL / invalid SQL to fail inside the savepoint.
+    match b.run("INSERT INTO no_such_table_sbs VALUES (1)") {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+    }
+  }) {
+    sql::SqlResult::Err(_) => ()
+    sql::SqlResult::Ok(_) => panic("expected savepoint failure")
+  }
+  sbs_must(db.soon_rollback_count() == losses0, "savepoint rollback does not increment soon_losses")
+  sbs_must(sbs_meta(db, "sbs_soon_2") == Some("keep"), "prior soon row still visible on same conn")
+  sbs_must(sbs_meta(db, "sbs_burst_2").is_none(), "rolled-back burst row gone on same conn")
+  let _ = match db.flush_soon() {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  sbs_must(sbs_count(sh, start2, "COMMIT") == 1, "single COMMIT for surviving soon write")
+  let other2 = prb_open(sh, "sbs-real")
+  sbs_must(sbs_meta(other2, "sbs_soon_2") == Some("keep"), "surviving soon row durable")
+  sbs_must(sbs_meta(other2, "sbs_burst_2").is_none(), "rolled-back burst row absent on disk")
+  other2.close()
+
+  // 3) soon + Burst with COMMIT failure => whole tx rolled back, both rows absent on disk, next tx succeeds.
+  let losses1 = db.soon_rollback_count()
+  let _ = match db.run_soon("INSERT OR REPLACE INTO meta (key, value) VALUES ('sbs_soon_3', 'lost')", [], schedule) {
+    sql::SqlResult::Ok(n) => n
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  sh.fail_commits = 1
+  let b3 = sql::Burst::new(db)
+  match b3.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    b.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('sbs_burst_3', 'lost')")
+  }) {
+    sql::SqlResult::Err(_) => ()
+    sql::SqlResult::Ok(_) => panic("expected COMMIT failure")
+  }
+  sbs_must(db.soon_rollback_count() == losses1 + 1L, "COMMIT failure increments soon_losses")
+  let other3 = prb_open(sh, "sbs-real")
+  sbs_must(sbs_meta(other3, "sbs_soon_3").is_none() && sbs_meta(other3, "sbs_burst_3").is_none(), "failed COMMIT rolled back both rows")
+  other3.close()
+  sh.dispose()
+}
+
+test "real SQLite: history entries coalesce via in_soon_tx, invalidate on rollback, and mixed Burst+soon COMMIT gate" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "sbs-history")
+  prb_exec(core.db, "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES ('ws/a', 7, 1, 200, 0, 0, 1000, 1000, 'chat', 's1', '{}')")
+
+  // 1) Consecutive history pages coalesce into 1 COMMIT after 2000ms.
+  let start = sh.ran.length()
+  for p in 0..<4 {
+    let from_n = 1 + p * 50
+    let to_n = from_n + 49
+    let _ = core.history_apply_entries_group(OR_ST, [(7, TRead::Range(from_n, to_n, false), sbs_entry_page(7, from_n, to_n, 200))], true)
+  }
+  sbs_must(sbs_count(sh, start, "COMMIT") == 0, "4 history pages deferred before 2000ms")
+  heard_elapsed(core, 1999)
+  sbs_must(sbs_count(sh, start, "COMMIT") == 0, "still deferred at 1999ms")
+  heard_elapsed(core, 1)
+  sbs_must(sbs_count(sh, start, "COMMIT") == 1, "4 history pages committed in 1 COMMIT at 2000ms")
+  let other = prb_open(sh, "sbs-history")
+  sbs_must(prb_count(other, "SELECT count(*) FROM entry WHERE station = 'ws/a' AND thread = 7") == 200, "all 200 entries durable")
+  other.close()
+
+  // 2) Deferred history COMMIT failure clears non-gen link state (`asked`, `hole_probes`) and `entry_spans`.
+  let link = core.history_link(OR_ST)
+  link.asked.set("/threads/7/entries?from=201&to=250", true)
+  link.hole_probes.push(7)
+  let losses = core.db.soon_rollback_count()
+  let _ = core.history_apply_entries_group(OR_ST, [(7, TRead::Range(201, 250, false), sbs_entry_page(7, 201, 250, 250))], true)
+  sh.fail_commits = 1
+  heard_elapsed(core, 2000)
+  sbs_must(core.db.soon_rollback_count() == losses + 1L, "deferred history commit failed")
+  let _ = core.history_entries_read(OR_ST, 7)
+  sbs_must(link.asked.length() == 0 && link.hole_probes.length() == 0, "history_sync_losses cleared asked and hole_probes")
+  sbs_must(prb_count(core.db, "SELECT count(*) FROM entry WHERE station = 'ws/a' AND thread = 7") == 200, "rolled-back page 5 absent")
+
+  // 3) Mixed workload scale gate: 20 rounds of (heard_put_soon + Burst write) + 20 consecutive history pages.
+  // Compare apples-to-apples on real SQLite:
+  // - Baseline (pre-fix pattern: flush_soon before each Burst + per-page flush_soon): 60 COMMITs.
+  // - Optimized (SAVEPOINT merged Burst + coalesced history batch): 21 COMMITs (-65%).
+  let base_start = sh.ran.length()
+  for i in 1..=20 {
+    heard_event(core.events, i, "workload")
+    let _ = core.db.flush_soon()
+    let b = sql::Burst::new(core.db)
+    let _ = match b.in_tx(fn(tx : sql::Burst) -> sql::SqlResult[Int] {
+      tx.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[base_codec::json_str("base_" + i.to_string()), base_codec::json_str("v")])
+    }) {
+      sql::SqlResult::Ok(n) => n
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
+  }
+  for p in 0..<20 {
+    let from_n = 201 + p * 5
+    let to_n = from_n + 4
+    let _ = core.history_apply_entries_group(OR_ST, [(7, TRead::Range(from_n, to_n, false), sbs_entry_page(7, from_n, to_n, 300))], true)
+    let _ = core.db.flush_soon()
+  }
+  let base_commits = sbs_count(sh, base_start, "COMMIT")
+
+  let mix_start = sh.ran.length()
+  for i in 21..=40 {
+    heard_event(core.events, i, "workload")
+    let b = sql::Burst::new(core.db)
+    let _ = match b.in_tx(fn(tx : sql::Burst) -> sql::SqlResult[Int] {
+      tx.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[base_codec::json_str("mix_" + i.to_string()), base_codec::json_str("v")])
+    }) {
+      sql::SqlResult::Ok(n) => n
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
+  }
+  for p in 0..<20 {
+    let from_n = 301 + p * 5
+    let to_n = from_n + 4
+    let _ = core.history_apply_entries_group(OR_ST, [(7, TRead::Range(from_n, to_n, false), sbs_entry_page(7, from_n, to_n, 400))], true)
+  }
+  heard_elapsed(core, 2000)
+  let mix_commits = sbs_count(sh, mix_start, "COMMIT")
+  sbs_must(base_commits == 60, "baseline pattern must emit 60 COMMITs, got " + base_commits.to_string())
+  sbs_must(mix_commits == 21, "expected 21 COMMITs in mixed workload, got " + mix_commits.to_string())
+  sh.dispose()
+}

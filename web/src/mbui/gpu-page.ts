@@ -6,7 +6,7 @@
 // (--safe-top …), which mbui.html sets.
 import interLatin from "@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?url";
 import { productOf } from "../../../client/i18n/brand.ts";
-import { browserOf, guideFor, langFor, type Words } from "./gpu.ts";
+import { browserOf, type Guide, guideFor, jspiGuideFor, type Lang, langFor, type Words } from "./gpu.ts";
 
 // The card's corner is 26; what sits in its corners (the steps' panel, 重试) is 6 in from its edge, so theirs is 20.
 const STYLE = `
@@ -120,11 +120,7 @@ try {
   kept = null;
 }
 
-/** Puts the page up in place of the app (start.ts, where hasWebgl2 says no). */
-export function showGpuGuide(): void {
-  const lang = langFor(navigator.language || "", kept);
-  // (the product this host is: monoid on monoid's, client/i18n/brand.ts)
-  const g = guideFor(browserOf(navigator.userAgent, "brave" in navigator), lang, productOf(location.hostname).name);
+function renderGuide(g: Guide, lang: Lang): void {
   document.documentElement.lang = lang === "zh" ? "zh-CN" : lang;
   const style = el("style");
   style.textContent = STYLE;
@@ -178,4 +174,19 @@ export function showGpuGuide(): void {
   card.append(head, list, note, retry);
   page.append(card);
   document.body.append(page);
+}
+
+/** Puts the page up in place of the app (start.ts, where hasWebgl2 says no). */
+export function showGpuGuide(): void {
+  const lang = langFor(navigator.language || "", kept);
+  // (the product this host is: monoid on monoid's, client/i18n/brand.ts)
+  const g = guideFor(browserOf(navigator.userAgent, "brave" in navigator), lang, productOf(location.hostname).name);
+  renderGuide(g, lang);
+}
+
+/** Puts the upgrade guide up in place of the app (start.ts, where hasWasmJspi says no). */
+export function showJspiGuide(): void {
+  const lang = langFor(navigator.language || "", kept);
+  const g = jspiGuideFor(browserOf(navigator.userAgent, "brave" in navigator), lang, productOf(location.hostname).name);
+  renderGuide(g, lang);
 }

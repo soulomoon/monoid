@@ -215,6 +215,8 @@ export const SPEED_SAID_MS = 60_000;
 export const BULK_BYTES = 4 * 1024 * 1024;
 /// Throughput below which a bulk way is considered slow and triggers on-demand relay exploration.
 export const BULK_SLOW_BPS = 512 * 1024;
+/// How long a speed of `bps` counts (`SPEED_KEPT_MS`, `SPEED_SLOW_KEPT_MS`).
+const speedTtl = (bps: number): number => (bps < BULK_SLOW_BPS ? SPEED_SLOW_KEPT_MS : SPEED_KEPT_MS);
 /// Assumed throughput for an unmeasured direct or relay way when scoring bulk candidates.
 export const BULK_PROBE_BPS = 1024 * 1024;
 export const BULK_RELAY_PROBE_BPS = 256 * 1024;
@@ -327,6 +329,8 @@ export function endpointId(address: string): string {
   const at = address.lastIndexOf("/");
   return at >= 0 ? address.slice(at + 1) : address;
 }
+
+const NO_ADDRS: readonly string[] = [];
 
 /// The ways to a station as last measured.
 export type Measured = { measuring: boolean; relays: [string, number | null][]; moved: string | null };
@@ -1208,6 +1212,9 @@ export type MeshEnv = {
   /// Program-owned admission to additional transports, on the same endpoint.
   prepare?(address: string, endpoint: IrohEndpoint, trace?: PrepareTrace): Effect.Effect<string | undefined, CoreError>;
   linked?(address: string, link: Link, endpoint: IrohEndpoint, hold?: Effect.Effect<void, never, Scope.Scope>): Effect.Effect<void, CoreError>;
+  /// Told as a wake of every station takes the network for changed (another network, a retry, a sleep of at least
+  /// `LONG_SLEEP_RECONNECT_RELAYS_MS`), before the endpoint is: links from before it may be half-open and silent.
+  onNetworkWake?(): void;
   wakes: Wakes;
   /// The protocol its links are dialled on (what the peer's endpoint takes).
   alpn: Uint8Array;
@@ -1277,6 +1284,8 @@ export class Mesh {
   /// put on.
   #relayToken: RelayToken | null = null;
   readonly #links = new Map<string, Opening>();
+  /// Each station's addresses in `#links`, in the order they were set: one alone as itself, a Set only while it has more.
+  readonly #byStation = new Map<string, string | Set<string>>();
   readonly #reclaim = new Map<string, ReclaimState>();
   readonly #released = new WeakSet<Link>();
   readonly #dialEpoch = new WeakMap<Link, Deferred.Deferred<void>>();
@@ -1405,6 +1414,12 @@ export class Mesh {
   #daysChanged = false;
   /// By station id, then relay (`relayKey`): how fast replies came that way.
   readonly #speeds: Record<string, Record<string, Speed>>;
+  /// At or before when the soonest of `#speeds` expires: 0 with none (`noteSpeed` sweeps only once it is due; one too
+  /// early costs a sweep that finds none).
+  #nextSpeedExpiry = 0;
+  /// Whether `#speeds` are being written (`#keepSpeeds`), and whether they changed since that write read them.
+  #speedsSaving = false;
+  #speedsDirty = false;
   /// By station id and relay: what replies brought that way in this run (`timed`).
   readonly #came = new Map<string, number>();
   /// When each station's way through each relay last had its speed told (`mesh.speed`), by `#came`'s keys.
@@ -1439,6 +1454,8 @@ export class Mesh {
     this.#secret = secret;
     this.#days = days;
     this.#speeds = speeds;
+    // (those kept are swept at the first speed noted, which finds the soonest)
+    this.#nextSpeedExpiry = Object.keys(speeds).length > 0 ? 1 : 0;
     this.#said = said;
     this.#quality = quality;
     this.#healthSince = this.now();
@@ -1561,6 +1578,40 @@ export class Mesh {
     });
   }
 
+  #setOpening(addr: string, opening: Opening): void {
+    const size = this.#links.size;
+    this.#links.set(addr, opening);
+    if (this.#links.size === size) return;
+    const id = endpointId(addr);
+    const at = this.#byStation.get(id);
+    if (at === undefined) this.#byStation.set(id, addr);
+    else if (typeof at === "string") this.#byStation.set(id, new Set([at, addr]));
+    else at.add(addr);
+  }
+
+  #removeOpening(addr: string): void {
+    if (!this.#links.delete(addr)) return;
+    const id = endpointId(addr);
+    const at = this.#byStation.get(id);
+    if (typeof at === "string") this.#byStation.delete(id);
+    else if (at !== undefined) {
+      at.delete(addr);
+      if (at.size === 1) this.#byStation.set(id, at.values().next().value!);
+    }
+  }
+
+  #clearOpenings(): void {
+    this.#links.clear();
+    this.#byStation.clear();
+  }
+
+  /// The station's addresses as they stand, a copy where it has several: a synchronous callback may change its links
+  /// while a caller walks them, so each caller reads every opening from `#links` as it reaches it and skips one gone.
+  #stationAddrs(id: string): readonly string[] {
+    const at = this.#byStation.get(id);
+    return at === undefined ? NO_ADDRS : typeof at === "string" ? [at] : [...at];
+  }
+
   #openLinks(): [string, Link][] {
     const out: [string, Link][] = [];
     for (const [addr, o] of this.#links) if (o.result && "ok" in o.result && o.result.ok.usable()) out.push([addr, o.result.ok]);
@@ -1596,7 +1647,10 @@ export class Mesh {
     if (ways !== undefined) for (const w of ways) snapped.add(w.link);
     if (includeSiblings) {
       const id = endpointId(addr);
-      for (const [a, o] of this.#links) if (endpointId(a) === id && o.result && "ok" in o.result) snapped.add(o.result.ok);
+      for (const a of this.#stationAddrs(id)) {
+        const o = this.#links.get(a);
+        if (o?.result && "ok" in o.result) snapped.add(o.result.ok);
+      }
     }
     for (const l of snapped) l.beginSnap();
     try {
@@ -1638,7 +1692,10 @@ export class Mesh {
   /// What the station's links carried on this device today, both ways (in every workspace it is reached in).
   today(addr: string): [number, number] {
     const id = endpointId(addr);
-    for (const [a, o] of this.#links) if (endpointId(a) === id && o.result && "ok" in o.result) this.#count(a, o.result.ok);
+    for (const a of this.#stationAddrs(id)) {
+      const o = this.#links.get(a);
+      if (o?.result && "ok" in o.result) this.#count(a, o.result.ok);
+    }
     const d = this.#days[id];
     return d && d.day === this.#localDay() ? [d.rx, d.tx] : [0, 0];
   }
@@ -1670,8 +1727,7 @@ export class Mesh {
   speed(addr: string, relay: string): number | null {
     const s = this.#speeds[endpointId(addr)]?.[relayKey(relay)];
     if (s === undefined) return null;
-    const ttl = s.bps < BULK_SLOW_BPS ? SPEED_SLOW_KEPT_MS : SPEED_KEPT_MS;
-    return this.#env.host.nowMs() - s.at < ttl ? s.bps : null;
+    return this.#env.host.nowMs() - s.at < speedTtl(s.bps) ? s.bps : null;
   }
 
   /// `bytes` from a station came through `relay` in `ms`. The fastest seen lately counts (SPEED_FRESH_MS): a reply also
@@ -1710,11 +1766,10 @@ export class Mesh {
     }
     const slower = before === null || nextBps < before;
     of[key] = { bps: nextBps, at: now };
-    for (const [sid, relays] of Object.entries(this.#speeds)) {
-      for (const [r, s] of Object.entries(relays)) if (now - s.at >= (s.bps < BULK_SLOW_BPS ? SPEED_SLOW_KEPT_MS : SPEED_KEPT_MS)) delete relays[r];
-      if (Object.keys(relays).length === 0) delete this.#speeds[sid];
-    }
-    this.#env.runner.fork(Effect.ignore(this.#env.host.storageSet(SPEED_KEY, toJsonBytes(this.#speeds)), { log: "Unhandled", message: "speeds kept" }));
+    const exp = now + speedTtl(nextBps);
+    if (this.#nextSpeedExpiry === 0 || exp < this.#nextSpeedExpiry) this.#nextSpeedExpiry = exp;
+    if (now >= this.#nextSpeedExpiry) this.#sweepSpeeds(now);
+    this.#keepSpeeds();
     const via = this.current(addr)?.via() ?? null;
     if (slower && via !== null && relayKey(via) === key) this.#choose(addr, "slow");
     if (nextBps < BULK_SLOW_BPS) this.#maybeExploreBulk(addr);
@@ -1742,13 +1797,47 @@ export class Mesh {
     span.end();
   }
 
+  /// Lets go of every speed expired by `now`, and finds when the soonest of those left expires.
+  #sweepSpeeds(now: number): void {
+    let soonest = 0;
+    for (const [sid, relays] of Object.entries(this.#speeds)) {
+      for (const [r, s] of Object.entries(relays)) {
+        const exp = s.at + speedTtl(s.bps);
+        if (now - s.at >= speedTtl(s.bps)) delete relays[r];
+        else if (Number.isFinite(exp) && (soonest === 0 || exp < soonest)) soonest = exp;
+      }
+      if (Object.keys(relays).length === 0) delete this.#speeds[sid];
+    }
+    this.#nextSpeedExpiry = soonest;
+  }
+
+  /// Writes `#speeds` as they are when the write begins: one asked while one is under way only marks them changed, and
+  /// that write is followed by one more, so a burst of speeds costs two writes at most and the last one written is the
+  /// latest.
+  #keepSpeeds(): void {
+    if (this.#speedsSaving) {
+      this.#speedsDirty = true;
+      return;
+    }
+    this.#speedsSaving = true;
+    this.#env.runner.fork(this.#writeSpeeds().pipe(Effect.ensuring(Effect.sync(() => void (this.#speedsSaving = false)))));
+  }
+
+  #writeSpeeds(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      this.#speedsDirty = false;
+      return Effect.ignore(this.#env.host.storageSet(SPEED_KEY, toJsonBytes(this.#speeds)), { log: "Unhandled", message: "speeds kept" });
+    }).pipe(Effect.flatMap(() => (this.#speedsDirty ? this.#writeSpeeds() : Effect.void)));
+  }
+
   /// The speeds seen on every way let go (the device on another network now).
   #forgetSpeeds(): void {
     this.#slowSeen.clear();
     this.#bulkExploredAt.clear();
     if (Object.keys(this.#speeds).length === 0) return;
     for (const id of Object.keys(this.#speeds)) delete this.#speeds[id];
-    this.#env.runner.fork(Effect.ignore(this.#env.host.storageSet(SPEED_KEY, toJsonBytes(this.#speeds)), { log: "Unhandled", message: "speeds kept" }));
+    this.#nextSpeedExpiry = 0;
+    this.#keepSpeeds();
   }
 
   /// Persists the relay quality & preferred-relay profile when modified.
@@ -2067,7 +2156,7 @@ export class Mesh {
     if (prev?.controls) for (const c of prev.controls) cancelDial(c);
     const done = Deferred.makeUnsafe<Link, CoreError>();
     Deferred.doneUnsafe(done, Effect.succeed(next));
-    this.#links.set(addr, { done, result: { ok: next }, controls: control ? [control] : [] });
+    this.#setOpening(addr, { done, result: { ok: next }, controls: control ? [control] : [] });
     this.#retire(addr, (this.#ways.get(addr) ?? []).find((w) => w.link === old) ?? new Way(old));
     this.#adopt(addr, next);
     commitDial(control);
@@ -2186,14 +2275,14 @@ export class Mesh {
     const seen = new Set<Link>();
     const out: [string, Link][] = [];
     for (const [addr, o] of this.#links) {
-      if (o.result && "ok" in o.result && o.result.ok.usable() && o.result.ok.pinned === null && o.result.ok.endpoint === this.#endpoint) {
+      if (o.result && "ok" in o.result && this.#openOnMain(o.result.ok)) {
         seen.add(o.result.ok);
         out.push([addr, o.result.ok]);
       }
     }
     for (const [addr, ways] of this.#ways) {
       for (const w of ways) {
-        if (!seen.has(w.link) && w.link.usable() && w.link.pinned === null && w.link.endpoint === this.#endpoint) {
+        if (!seen.has(w.link) && this.#openOnMain(w.link)) {
           seen.add(w.link);
           out.push([addr, w.link]);
         }
@@ -2202,8 +2291,18 @@ export class Mesh {
     return out;
   }
 
+  #openOnMain(link: Link): boolean {
+    return link.usable() && link.pinned === null && link.endpoint === this.#endpoint;
+  }
+
   #anyOpen(): boolean {
-    return this.#openMainLinks().length > 0 || this.#peersOpen(this.#endpoint);
+    for (const o of this.#links.values()) {
+      if (o.result && "ok" in o.result && this.#openOnMain(o.result.ok)) return true;
+    }
+    for (const ways of this.#ways.values()) {
+      for (const w of ways) if (this.#openOnMain(w.link)) return true;
+    }
+    return this.#peersOpen(this.#endpoint);
   }
 
   #isStuck(endpoint = this.#endpoint): boolean {
@@ -2582,8 +2681,9 @@ export class Mesh {
     const check = this.#env.idle;
     if (typeof check !== "function") return false;
     let any = false;
-    for (const [a, o] of this.#links) {
-      if (endpointId(a) !== id) continue;
+    for (const a of this.#stationAddrs(id)) {
+      const o = this.#links.get(a);
+      if (o === undefined) continue;
       if (o.result === null) return false;
       if ("ok" in o.result && o.result.ok.usable()) {
         any = true;
@@ -2635,8 +2735,7 @@ export class Mesh {
   }
 
   #hasStationLinks(id: string): boolean {
-    for (const [a] of this.#links) if (endpointId(a) === id) return true;
-    return false;
+    return this.#byStation.has(id);
   }
 
   #activeStationIds(): Set<string> {
@@ -2656,8 +2755,9 @@ export class Mesh {
   /// it has an empty `off` list (nothing turned off: official relays, custom relays, `direct`, `lan`, `tailnet`, `ours`).
   #stationEligibleForHot(id: string): boolean {
     let hasOpen = false;
-    for (const [a, o] of this.#links) {
-      if (endpointId(a) !== id) continue;
+    for (const a of this.#stationAddrs(id)) {
+      const o = this.#links.get(a);
+      if (o === undefined) continue;
       if ((this.#off.get(a)?.length ?? 0) > 0 || !this.#mainOn(a)) return false;
       if (o.result === null) return false;
       if ("ok" in o.result && o.result.ok.usable()) {
@@ -2682,8 +2782,9 @@ export class Mesh {
     };
     for (const r of this.relays) add(r);
     for (const e of this.entries) add(e);
-    for (const [a, o] of this.#links) {
-      if (endpointId(a) !== id) continue;
+    for (const a of this.#stationAddrs(id)) {
+      const o = this.#links.get(a);
+      if (o === undefined) continue;
       for (const r of this.#theirs.get(a) ?? []) add(r);
       if (o.result && "ok" in o.result && o.result.ok.pinned === null && o.result.ok.usable()) {
         for (const p of o.result.ok.conn.paths()) if (p.relay !== null) add(p.relay);
@@ -2702,11 +2803,11 @@ export class Mesh {
     if (
       this.#mainDialing > 0 ||
       this.#dialing > 0 ||
-      (this.#env.takes?.length ?? 0) > 0 ||
-      [...this.#links.values()].some((o) => o.result === null)
+      (this.#env.takes?.length ?? 0) > 0
     ) {
       return [...this.relays];
     }
+    for (const o of this.#links.values()) if (o.result === null) return [...this.relays];
     const mainStations = this.#openMainStationIds();
     if (mainStations.size === 0) {
       const standby = this.#links.size === 0 && [...this.#reclaim.values()].some((state) => state.onDemand && state.standby);
@@ -3007,8 +3108,9 @@ export class Mesh {
     const now = this.now();
     if (now - (this.#relaxedAt.get(id) ?? -Infinity) < HOT_SETTLE_MS) return;
     const mainLinks: [string, Link][] = [];
-    for (const [a, o] of this.#links) {
-      if (endpointId(a) !== id) continue;
+    for (const a of this.#stationAddrs(id)) {
+      const o = this.#links.get(a);
+      if (o === undefined) continue;
       if (o.result === null || (this.#off.get(a)?.length ?? 0) > 0 || !this.#mainOn(a)) return;
       if (!("ok" in o.result) || !o.result.ok.usable()) continue;
       const l = o.result.ok;
@@ -3349,7 +3451,7 @@ export class Mesh {
     return Effect.andThen(state.lock.withPermits(1)(Effect.sync(() => {
       if ((timer !== undefined && state.timer !== timer) || !this.#canRelease(addr, state)) return false;
       const opening = this.#links.get(addr);
-      this.#links.delete(addr);
+      this.#removeOpening(addr);
       const links = new Set((this.#ways.get(addr) ?? []).map((way) => way.link));
       if (opening?.result && "ok" in opening.result) links.add(opening.result.ok);
       for (const [link, owner] of this.#retiring) if (owner === addr) {
@@ -3445,7 +3547,7 @@ export class Mesh {
       const opening: Opening = { done: Deferred.makeUnsafe<Link, CoreError>(), result: null, controls: [firstControl, hedgeControl] };
       const before = this.#links.get(addr);
       if (before?.controls) for (const c of before.controls) cancelDial(c);
-      this.#links.set(addr, opening);
+      this.#setOpening(addr, opening);
       if (this.#hot.has(endpointId(addr))) this.#relaxStation(endpointId(addr));
       if (before?.result && "ok" in before.result) this.#count(addr, before.result.ok);
       this.#notify();
@@ -3602,7 +3704,7 @@ export class Mesh {
     const opening = this.#links.get(addr);
     if (opening?.controls) for (const c of opening.controls) cancelDial(c);
     cancelDial(this.#hedges.get(addr)?.control);
-    this.#links.delete(addr);
+    this.#removeOpening(addr);
     this.#rescued.delete(addr);
     this.#wakeSteer(addr);
     this.#notify();
@@ -3684,7 +3786,7 @@ export class Mesh {
       }
       this.#pinned.clear();
       const links = [...this.#links];
-      this.#links.clear();
+      this.#clearOpenings();
       for (const ways of this.#ways.values()) for (const w of ways) w.link.conn.close(0, "device key replaced");
       this.#ways.clear();
       this.#notify();
@@ -4215,7 +4317,10 @@ export class Mesh {
   #besideOf(addr: string): string {
     const id = endpointId(addr);
     const out: string[] = [];
-    for (const [a, o] of this.#links) if (a !== addr && endpointId(a) === id && o.result && "ok" in o.result && o.result.ok.closed() === null) out.push(`${a.slice(0, a.length - id.length - 1)}: ${o.result.ok.paths()}`);
+    for (const a of this.#stationAddrs(id)) {
+      const o = this.#links.get(a);
+      if (a !== addr && o?.result && "ok" in o.result && o.result.ok.closed() === null) out.push(`${a.slice(0, a.length - id.length - 1)}: ${o.result.ok.paths()}`);
+    }
     return out.join(" | ");
   }
 
@@ -4517,7 +4622,7 @@ export class Mesh {
     const prev = this.#links.get(addr);
     const done = Deferred.makeUnsafe<Link, CoreError>();
     Deferred.doneUnsafe(done, Effect.succeed(way.link));
-    this.#links.set(addr, { done, result: { ok: way.link }, controls: prev?.controls });
+    this.#setOpening(addr, { done, result: { ok: way.link }, controls: prev?.controls });
     if (before !== null) this.#count(addr, before);
     const via = way.link.via();
     this.#moved.set(addr, via !== null ? relayHost(via) : "direct");
@@ -5456,6 +5561,7 @@ export class Mesh {
           wake.retry ||
           wake.away >= LONG_SLEEP_RECONNECT_RELAYS_MS ||
           (this.#stuck !== null && this.#stuck.endpoint === this.#endpoint && !this.#anyOpen());
+        if (target === null && (wake.network || wake.retry || wake.away >= LONG_SLEEP_RECONNECT_RELAYS_MS)) this.#env.onNetworkWake?.();
         const pinnedTold = this.#notifyNetworkChange(reconnectRelays, target);
         const openMainCount = this.#openMainLinks().length;
         const openTotalCount = this.#openLinks().length;
@@ -5787,7 +5893,7 @@ export class Mesh {
       for (const h of this.#hedges.values()) cancelDial(h.control);
       for (const addr of [...this.#steerWakes.keys()]) this.#wakeSteer(addr);
       for (const [, o] of this.#links) if (o.result && "ok" in o.result) o.result.ok.close();
-      this.#links.clear();
+      this.#clearOpenings();
       this.#stationSyncLocks.clear();
       this.#relaySyncLocks.clear();
       this.#notify();

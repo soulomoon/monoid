@@ -1,0 +1,146 @@
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn tr_log_text(text : String) -> base_codec::Json {
+  base_codec::json_obj([("kind", base_codec::json_str("assistant")), ("text", base_codec::json_str(text))])
+}
+
+test "transcript log publishes once, shares equal values, and internal history and activity do not publish" {
+  let rt = effect::Runtime::new()
+  let (core, _) = tr_core(rt, TrStation::new())
+  let st = tr_st()
+  let key = "k1"
+  let _ = core.transcript_view_or_new(st, key)
+  let cache = core.live_timeline_of(st, key)
+  let row = tr_log_text("original")
+  let initial = [(0, row), (1, tr_log_text("same"))]
+  core.transcript_put_db(st, key, initial, None)
+  let first_history = core.history_value(st, key)
+  let old_history = base_codec::json_stringify(first_history)
+  tr_must(!cache.published && cache.timeline.length() == 0, "history made a live snapshot")
+  let first = core.live_value(st, key)
+  let old_live = base_codec::json_stringify(first)
+  let old = present::hw_arr(first, "timeline")
+  tr_must(old.length() == 2 && physical_equal(old, cache.timeline), "first publication")
+  let reads = core.transcripts.timeline_reads
+  let scans = core.transcripts.activity_scans
+  core.transcript_put_db(st, key, [(0, tr_log_text("original"))], None)
+  tr_must(physical_equal(old, present::hw_arr(core.live_value(st, key), "timeline")), "equal write changed snapshot")
+  let memo = match core.transcripts.histories.get(tk(st, key)) { Some(m) => m; None => panic("history absent") }
+  let scanned = memo.scan.entries_scanned
+  for i in 2..<11 {
+    core.transcript_put_db(st, key, [(i, tr_log_text(i.to_string()))], None)
+    let fields = core.live_fields(st, key, cache)
+    tr_must(present::hw_arr(fields, "timeline").length() == 0, "internal fields expose mutable data")
+    let _ = cache.log.card(base_codec::json_obj([]), fields, [], "en")
+    tr_must(!cache.published && physical_equal(cache.timeline, old), "internal read published")
+  }
+  let _ = core.history_value(st, key)
+  tr_must(memo.scan.entries_scanned == scanned + 9 && !cache.published, "unread suffix only")
+  tr_must(core.transcripts.activity_scans == scans && core.transcripts.timeline_reads == reads, "text append paired or reloaded")
+  let current = present::hw_arr(core.live_value(st, key), "timeline")
+  tr_must(current.length() == 11 && physical_equal(current[0], old[0]), "new snapshot kept prefix objects")
+  tr_must(physical_equal(current, present::hw_arr(core.live_value(st, key), "timeline")), "same version did not reuse snapshot")
+  core.transcript_put_db(st, key, [(11, tr_log_text("final")), (12, tr_log_text("last"))], None)
+  let appended = present::hw_arr(core.live_value(st, key), "timeline")
+  tr_must(appended.length() == 13 && present::hw_s(appended[11], "text") == "final" && physical_equal(appended[0], row), "append in order")
+  core.transcript_put_db(st, key, [(4, tr_log_text("replacement"))], None)
+  let replaced = present::hw_arr(core.live_value(st, key), "timeline")
+  tr_must(present::hw_s(replaced[4], "text") == "replacement" && present::hw_s(appended[4], "text") == "4", "published entries changed")
+  tr_must(core.transcripts.timeline_reads == reads, "replace read SQLite")
+  tr_must(base_codec::json_stringify(first) == old_live && base_codec::json_stringify(first_history) == old_history, "escaped log array")
+  core.transcripts.timelines.remove(tk(st, key))
+  let reread = present::hw_arr(core.live_value(st, key), "timeline")
+  tr_must(base_codec::json_eq(base_codec::json_arr(replaced), base_codec::json_arr(reread)), "database and log disagree after replacement")
+  let _ = core.history_value(st, key)
+  tr_must(memo.scan.entries_scanned == scanned + 9 + 13, "evicted segment survived")
+  core.stop()
+}
+
+test "transcript log loses proof on holes, earlier pages, direct writes, cuts, eviction and database changes" {
+  let rt = effect::Runtime::new()
+  let (core, _) = tr_core(rt, TrStation::new())
+  let st = tr_st()
+  let k = tk(st, "k1")
+  let put = fn(i : Int, text : String) -> Unit { core.transcript_put_db(st, "k1", [(i, tr_log_text(text))], None) }
+  let read = fn() -> LiveTimeline { core.live_timeline_of(st, "k1") }
+  let _ = read()
+  put(2, "two")
+  tr_must(core.transcripts.timelines.get(k).is_none(), "gap accepted")
+  let tail = read()
+  tr_must(tail.from == 2, "gap suffix")
+  put(1, "one")
+  tr_must(core.transcripts.timelines.get(k).is_none(), "backfill accepted")
+  core.transcripts.firsts.set(k, 1)
+  let older = read()
+  tr_must(older.from == 1 && !physical_equal(older.log, tail.log), "backfill identity")
+  let _ = store::transcript_put(core.db, st, "k1", [(1, tr_log_text("bypassed"))], None)
+  put(3, "three")
+  let changed = read()
+  tr_must(!physical_equal(older.log, changed.log) && present::hw_s(changed.log.snapshot()[0], "text") == "bypassed", "bypass hidden by later commit")
+  core.transcript_put_db(st, "k1", [], Some(1))
+  let cut = read()
+  tr_must(cut.end == 2 && !physical_equal(cut.log, changed.log), "cut identity")
+  for i in 0..<32 { let _ = core.live_timeline_of(st, "other-" + i.to_string()) }
+  let again = read()
+  tr_must(!physical_equal(cut.log, again.log), "eviction identity")
+  let other = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(other.sh, "other-account") {
+    sql::SqlResult::Ok(d) => d
+    _ => panic("open other")
+  }
+  match core.switch_account_db(db, "u-alice") { Ok(_) => (); Err(e) => panic(e) }
+  let blank = read()
+  tr_must(blank.end == 0 && !physical_equal(blank.log, again.log), "different database inherited identity")
+  core.stop()
+}
+
+// Start with two committed rows. Every position in the batch is in range,
+// so only the order of the writes can invalidate the cached log.
+fn tr_log_reload(key : String, batch : Array[(Int, base_codec::Json)], expected : String) -> Unit {
+  let rt = effect::Runtime::new()
+  let core = tub_open(rt, sqlite_shell::SqliteShell::new(rt), key, [])
+  let st = TUB_ST
+  core.transcript_put_db(st, key, [(0, tr_log_text("A")), (1, tr_log_text("one"))], None)
+  let old = core.live_value(st, key)
+  let bytes = base_codec::json_stringify(old)
+  let cache = core.live_timeline_of(st, key)
+  let reads = core.transcripts.timeline_reads
+  core.transcript_put_db(st, key, batch, None)
+  tr_must(core.transcripts.timelines.get(tk(st, key)).is_none(), "kept an unordered batch")
+  tr_must(base_codec::json_eq(base_codec::json_arr(cache.log.snapshot()), base_codec::json_arr(cache.timeline)), "changed log before eviction")
+  let db = store::transcript_range(core.db, st, key, 0, 1)
+  let rows = present::hw_arr(core.live_value(st, key), "timeline")
+  tr_must(core.transcripts.timeline_reads == reads + 1 && rows.length() == 2, "did not reload both rows")
+  tr_must(present::hw_s(rows[0], "text") == expected, "changed the write order")
+  for i in 0..<2 {
+    match db.get(i) {
+      Some(row) => tr_must(base_codec::json_eq(rows[i], row), "cached row differs from SQLite")
+      None => panic("missing SQLite row")
+    }
+  }
+  let fresh = core.live_timeline_of(st, key)
+  core.transcript_put_db(st, key, [(2, tr_log_text("two"))], None)
+  let next = present::hw_arr(core.live_value(st, key), "timeline")
+  tr_must(physical_equal(fresh, core.live_timeline_of(st, key)) && core.transcripts.timeline_reads == reads + 1, "append reloaded")
+  tr_must(next.length() == 3 && rows.length() == 2 && physical_equal(next[0], rows[0]), "append replaced the prefix")
+  tr_must(base_codec::json_stringify(old) == bytes, "changed the old snapshot")
+  core.stop()
+}
+
+test "transcript log reloads descending writes from SQLite before the next append" {
+  tr_log_reload("descending", [(1, tr_log_text("second")), (0, tr_log_text("first"))], "first")
+}
+
+test "transcript log reloads repeated positions from SQLite before the next append" {
+  tr_log_reload("repeated", [(0, tr_log_text("B")), (0, tr_log_text("C"))], "C")
+}
+
+test "transcript log keeps the SQLite write of B when the batch restores the original A" {
+  // The store compares both values with the original A and skips the second write.
+  tr_log_reload("original", [(0, tr_log_text("B")), (0, tr_log_text("A"))], "B")
+}

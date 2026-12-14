@@ -1211,7 +1211,7 @@ test("builders_requested static SQLite transaction guard: 0 violations and catch
   const files = readdirSync(srcDir)
     .filter((f) => f.endsWith(".pion") && !f.endsWith("_test.pion"))
     .sort();
-  assert.deepStrictEqual(files, ["cc_index.pion", "said.pion", "turn_counts.pion", "usage_check.pion"]);
+  assert.deepStrictEqual(files, ["cc_index.pion", "said.pion", "sidebar_said.pion", "turn_counts.pion", "usage_check.pion"]);
 
   for (const file of files) {
     const src = readFileSync(join(srcDir, file), "utf8");
@@ -1228,6 +1228,7 @@ test("builders_requested static SQLite transaction guard: 0 violations and catch
   const mutations: Array<{ file: string; needle: string; inject: string; wantKw: string }> = [
     { file: "turn_counts.pion", needle: "fn(tx : sql_db::Db)", inject: 'let _ = tx.exec("COMMIT")', wantKw: "COMMIT" },
     { file: "said.pion", needle: "fn(sp : sql_db::Db)", inject: 'let _ = sp.exec("RELEASE [said_scan]")', wantKw: "RELEASE" },
+    { file: "sidebar_said.pion", needle: "fn(tx : sql_db::Db)", inject: 'let _ = tx.exec("ROLLBACK")', wantKw: "ROLLBACK" },
     { file: "cc_index.pion", needle: "fn(tx : sql_db::Db)", inject: 'let _ = tx.exec("BEGIN IMMEDIATE")', wantKw: "BEGIN" },
     { file: "cc_index.pion", needle: "pub fn cc_latest_step(", inject: 'let _ = db.exec("ROLL" + "BACK")', wantKw: "ROLLBACK" },
     { file: "usage_check.pion", needle: "pub fn usage_complete(", inject: 'let _ = db.exec("SAVEPOINT \\"bad_sp\\"")', wantKw: "SAVEPOINT" },

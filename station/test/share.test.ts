@@ -10,7 +10,7 @@ import { ConfigFile } from "../src/ops/config.ts";
 import type { profileFetch } from "../src/ops/agent-env.ts";
 import { BorrowedCopilotLeases, CopilotLeases, readCopilotLease } from "../src/share/copilot.ts";
 import { RenewRefused, ShareNotLent } from "../src/accounts/console.ts";
-import { Sharing, shareRefusal } from "../src/share/index.ts";
+import { Sharing, shareRefusal, whyNotShared } from "../src/share/index.ts";
 import { agyAccountFile, agyToken } from "../src/agents/agy.ts";
 import { NoLink, Refused } from "../src/mesh/bus.ts";
 import { memory } from "./reference/memory.ts";
@@ -194,6 +194,30 @@ test("a shared key profile is copied to the other station, key and all; stopping
   await settle(a, b);
   assert.equal(b.config.raw().profiles.length, 0);
   assert.equal(a.config.raw().profiles[0].share, undefined);
+});
+
+test("a shared allowlist refuses old peers and copies with a stale selection", async () => {
+  const cloud = new FakeCloud();
+  const all = new Map<string, Station>();
+  const allowedModels = ["OpenAI/GPT-OSS-120B"];
+  const a = station(cloud, A, () => all, [{ ...KEY, modelPolicy: "allowlist", allowedModels }]);
+  const b = station(cloud, B, () => all);
+  all.set(A, a).set(B, b);
+  await a.sharing.shareProfile(KEY.id, true, null);
+  await settle(a, b);
+  const id = a.config.raw().profiles[0].share.id;
+  const copy = b.config.raw().profiles[0];
+  assert.deepEqual(copy.allowedModels, allowedModels);
+  assert.equal(b.sharing.needsRemoteSlot(copy), true);
+  const old = await a.sharing.handle(B, { method: "share.get", id }, "w");
+  assert.equal(old.enabled, false);
+  assert.equal(old.profile.access.key, undefined);
+  for (const method of ["share.slotClaim", "share.lend", "share.copilotLease"]) {
+    await assert.rejects(a.sharing.handle(B, { method, id, session: "old" }, "w"), /disabled on its host/);
+  }
+  assert.deepEqual(await b.sharing.claimBorrowedSlot(copy, "current"), { ok: true });
+  a.config.update((raw) => { raw.profiles[0].allowedModels = []; });
+  await assert.rejects(b.sharing.claimBorrowedSlot(copy, "stale"), /disabled on its host/);
 });
 
 test("a station left out of a share's stations does not get it, and refuses to be asked for it", async () => {
@@ -1580,6 +1604,39 @@ test("cross-station concurrency slots: long-turn lease renewal keeps slot alive,
   await c.sharing.close();
 });
 
+test("cross-station concurrency slots: a borrower refused as full is told when the slot opens, though the host never got to tell it of the share", async () => {
+  const C = "c".repeat(64);
+  const cloud = new FakeCloud();
+  cloud.peers = [{ id: A, name: "host" }, { id: B, name: "peer-b" }, { id: C, name: "peer-c" }];
+  const time = testClock();
+  const all = new Map<string, Station>();
+  let cFreed = 0;
+  const a = station(cloud, A, () => all, [{ ...SUB, maxConcurrentSessions: 1 }], undefined, { clock: time.clock });
+  const b = station(cloud, B, () => all, [], undefined, { clock: time.clock });
+  const c = station(cloud, C, () => all, [], undefined, { clock: time.clock, onSlotFreed: () => { cFreed++; } });
+  all.set(A, a).set(B, b).set(C, c);
+  await a.sharing.shareProfile("max", true, null);
+  await settle(a, b, c);
+  const bProfile = b.config.raw().profiles[0];
+  const cProfile = c.config.raw().profiles[0];
+  // The host's tell to C failed (C had not admitted it yet): C holds its copy, the host does not count it as told.
+  const hosted = (a.sharing as unknown as { readState(): { hosted: Record<string, { told: Record<string, number> }> } }).readState().hosted;
+  delete hosted[cProfile.share.id]!.told[C];
+
+  assert.deepEqual(await b.sharing.claimBorrowedSlot(bProfile, "b-1"), { ok: true });
+  assert.deepEqual(await c.sharing.claimBorrowedSlot(cProfile, "c-1"), { ok: false, capped: true, active: 1, cap: 1, protection: false });
+  assert.equal(c.sharing.remoteActive(cProfile.id), 1, "C knows the account full");
+  b.sharing.releaseBorrowedSlot("b-1");
+  // (no reconcile: one would tell C of the share again, and its copy's read would carry the count)
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(c.sharing.remoteActive(cProfile.id), 0, "C told the slot opened");
+  assert.ok(cFreed > 0, "C woken to start what waited");
+
+  await a.sharing.close();
+  await b.sharing.close();
+  await c.sharing.close();
+});
+
 test("cross-station concurrency slots: older host refusing share.slotClaim falls back cleanly, and sibling profiles share one accountKey cap", async () => {
   const cloud = new FakeCloud();
   const time = testClock();
@@ -1622,6 +1679,18 @@ test("cross-station concurrency slots: older host refusing share.slotClaim falls
     return origAsk(_to, _ws, req);
   };
   assert.deepEqual(await b.sharing.claimBorrowedSlot(bp1, "s-old-host"), { ok: true, fallback: true });
+  assert.equal(b.sharing.needsRemoteSlot(bp1), false);
+  assert.equal(b.sharing.needsRemoteSlot(bp2), false);
+  assert.equal(b.sharing.remoteCap(bp2.id), 2);
+  const restricted = { ...bp1, modelPolicy: "allowlist", allowedModels: ["opus"] };
+  assert.equal(b.sharing.needsRemoteSlot(restricted), true);
+  await assert.rejects(b.sharing.claimBorrowedSlot(restricted, "strict"), /disabled on its host/);
+
+  (b.sharing as any).deps.ask = origAsk;
+  b.sharing.releaseBorrowedSlot("s1");
+  b.sharing.releaseBorrowedSlot("s2");
+  await b.sharing.handle(A, { method: "share.slots", id: bp1.share.id, active: 0, cap: 2, slotEpoch: "upgraded" });
+  assert.equal(b.sharing.needsRemoteSlot(bp2), true);
 
   await a.sharing.close();
   await b.sharing.close();
@@ -1655,6 +1724,7 @@ test("cross-station concurrency slots: a host slow to answer share.slotClaim doe
   assert.deepEqual(await claim, { ok: true, fallback: true }, "the turn starts under the local cap after 3 s");
   assert.equal(b.sharing.hasBorrowedSlot("s-slow"), true);
   assert.equal(b.sharing.isHostUnreachable(bp), false, "a slow host is not marked unreachable");
+  assert.equal(b.sharing.needsRemoteSlot(bp), true, "a slow answer does not prove the host lacks slots");
 
   // The turn ends before the host's answer comes; the late slot is given back.
   b.sharing.releaseBorrowedSlot("s-slow");
@@ -2309,4 +2379,36 @@ test("queued newer generation still runs when an in-flight lane throws to outer 
 
   await a.sharing.close();
   await b.sharing.close();
+});
+
+test("a login that cannot be shared says why with the code of its words, and the words as they were", () => {
+  const sub = (runtime: string) => ({ id: "p", runtime, access: { kind: "subscription" } });
+  const cases: [any, string, string][] = [
+    [sub("grok"), "a SuperGrok subscription cannot be shared with other stations yet", "SuperGrok"],
+    [sub("cursor"), "a Cursor account cannot be shared with other stations yet", "Cursor"],
+    [sub("devin"), "a Devin account cannot be shared with other stations yet", "Devin"],
+    [sub("kiro"), "a Kiro account cannot be shared with other stations yet", "Kiro"],
+    [{ id: "p", runtime: "pi", access: { kind: "subscription" } }, "a Google AI Ultra sign-in cannot be shared with other stations yet", "Google AI Ultra"],
+    [{ id: "p", access: { kind: "api-provider", provider: "kimi-code", login: true } }, "a Kimi Code sign-in cannot be shared with other stations yet", "Kimi Code"],
+  ];
+  for (const [profile, text, name] of cases) {
+    assert.deepEqual(whyNotShared(profile), { text, code: { key: "station.refused.share.notYet", args: { name } } });
+    assert.equal(shareRefusal(profile), text);
+  }
+  const served = whyNotShared({ id: "p", runtime: "claude", access: { kind: "api-provider", provider: "portato" } });
+  assert.deepEqual(served, { text: "a model server this station runs serves this station's sessions alone", code: { key: "station.refused.share.servedStays" } });
+  // a colab account: named by the adapter's name; a service the registry does not know: the unnamed words
+  assert.deepEqual(whyNotShared({ id: "c", access: { kind: "service", service: "colab" } }), {
+    text: "a colab service account stays on its host station and cannot be shared with other stations",
+    code: { key: "station.refused.share.serviceNamedStays", args: { service: "Google Colab" } },
+  });
+  assert.deepEqual(whyNotShared({ id: "c", access: { kind: "service" } }), {
+    text: "a service account stays on its host station and cannot be shared with other stations",
+    code: { key: "station.refused.share.serviceStays" },
+  });
+  // words no key names: a copy of another station's, an adapter's own
+  assert.deepEqual(whyNotShared({ id: "c", runtime: "codex", share: { borrowed: true } }), { text: "this profile is another station's" });
+  const own = new Map([["x", { id: "x", name: "X", shareRefusal: () => "x stays" } as any]]);
+  assert.deepEqual(whyNotShared({ id: "c", access: { kind: "service", service: "x" } }, own), { text: "x stays" });
+  assert.equal(whyNotShared({ id: "c", runtime: "codex", access: { kind: "subscription" } }), null);
 });

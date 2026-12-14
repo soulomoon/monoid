@@ -3,7 +3,7 @@
 // Slack workspace share its names; a Feishu, Comma or group connect itself: its people's ids are its app's own, its Comma
 // Group's or its IM server's). The surfaces write
 // them; the readers read them (read/slack-known.ts).
-export const NAMES_FILE = { slack: "slack-names.json", feishu: "feishu-names.json", comma: "comma-names.json", group: "group-names.json", weixin: "weixin-names.json" } as const;
+export const NAMES_FILE = { slack: "slack-names.json", feishu: "feishu-names.json", comma: "comma-names.json", group: "group-names.json", weixin: "weixin-names.json", telegram: "telegram-names.json" } as const;
 
 /// The connects of other stations whose chats run on this one, as their stations described them (connects/remote.ts).
 export const REMOTE_FILE = "remote-connects.json";

@@ -1,5 +1,6 @@
 import "base_codec"
 import "station_replica"
+import "host_runtime"
 
 // What the store said changed, given to the export as a pass (copies.ts `tell`, `#pass`): gathered a second, the
 // transcripts thirty, what was told going with the next pass a while after one failed.
@@ -10,6 +11,15 @@ fn Copies::gather(self : Copies, now : Int64) -> Unit {
 
 fn Copies::gather_transcripts(self : Copies, now : Int64) -> Unit {
   if self.transcripts_at < 0L && self.retry_at < 0L { self.transcripts_at = now + TRANSCRIPT_GATHER_MS }
+}
+
+fn Copies::removal_notice(self : Copies, rest : String, now : Int64) -> Unit {
+  let j = match base_codec::json_parse(rest) { Ok(j) => j; Err(_) => return }
+  let ws = match jstr(j,"ws") { "" => base_codec::json_null(); s => base_codec::json_str(s) }
+  self.removed_sessions.push(base_codec::json_obj([("key",jget(j,"key")),("ws",ws),("tails",jget(j,"tails"))]))
+  match jget(j,"threads") { Arr(ids) => { for t in ids { self.removed_threads.push(base_codec::json_obj([("id",t),("ws",ws)])) } }; _ => () }
+  self.gather(now)
+  self.gather_transcripts(now)
 }
 
 fn Copies::told(self : Copies, rows : String, now : Int64) -> Unit {
@@ -56,8 +66,17 @@ fn Copies::told_json(self : Copies) -> base_codec::Json {
     ("removedSessions",base_codec::json_arr(self.removed_sessions.copy())),("removedThreads",base_codec::json_arr(self.removed_threads.copy())),
     ("marks",base_codec::json_arr(self.marks.copy())),
   ]
-  if self.want_transcripts { fields.push(("transcripts",base_codec::json_bool(true))) }
+  if self.want_transcripts || self.removed_sessions.length() > 0 { fields.push(("transcripts",base_codec::json_bool(true))) }
+  // (no place wants the transcripts: the export packs none, copies.ts `#wantsTranscripts`)
+  fields.push(("noTranscripts",base_codec::json_bool(!self.wants_transcripts())))
   base_codec::json_obj(fields)
+}
+
+// Whether any place wants this station's transcripts: only an S3 target with `includeTranscripts` (keepers hold the
+// chats alone, copies.ts `#wantsTranscripts`).
+fn Copies::wants_transcripts(self : Copies) -> Bool {
+  for t in self.backup.s3 { if t.include_transcripts { return true } }
+  false
 }
 
 fn Copies::told_clear(self : Copies) -> Unit {
@@ -82,13 +101,23 @@ fn Copies::export(self : Copies, ask : base_codec::Json) -> Result[base_codec::J
   ask_export(self.exports, fn() -> Bool { self.stop.load() != 0 }, ask)
 }
 
-fn ask_export(exports : Channel[ExportAsk], stopped : () -> Bool, ask : base_codec::Json) -> Result[base_codec::Json,String] {
+fn ask_export(exports : host_runtime::BoundedChan[ExportAsk], stopped : () -> Bool, ask : base_codec::Json, until_us : Int64 = 0L) -> Result[base_codec::Json,String] {
   if stopped() { return Err("station stopping") }
+  if until_us > 0L && clock_monotonic_us() >= until_us { return Err("replica export deadline passed") }
   let reply : Channel[Result[String,String]] = Channel::new(1)
-  if !exports.send(ExportAsk::{line:base_codec::json_stringify(ask),reply:reply}) { return Err("the export is not running") }
+  let msg = ExportAsk::{line:base_codec::json_stringify(ask),reply:reply}
+  if until_us > 0L && (stopped() || clock_monotonic_us() >= until_us) { return Err("replica export stopped") }
+  if until_us > 0L {
+    if !exports.try_send(move msg) { return Err("replica export queue is not available") }
+  } else if !exports.send(move msg) { return Err("the export is not running") }
   while !stopped() {
-    match reply.recv_timeout(250L) {
-      Ok(Some(Ok(text))) => return match base_codec::json_parse(text) { Ok(j) => Ok(j); Err(_) => Err("the export answered nothing readable") }
+    let left = if until_us > 0L { (until_us-clock_monotonic_us())/1000L } else { 250L }
+    if left <= 0L { return Err("replica export deadline passed") }
+    match reply.recv_timeout(if left < 250L { left } else { 250L }) {
+      Ok(Some(Ok(text))) => {
+        if until_us > 0L && (stopped() || clock_monotonic_us() >= until_us) { return Err("replica export stopped") }
+        return match base_codec::json_parse(text) { Ok(j) => Ok(j); Err(_) => Err("the export answered nothing readable") }
+      }
       Ok(Some(Err(e))) => return Err(e)
       Ok(None) => return Err("the export is not running")
       Err(_) => ()
@@ -104,41 +133,73 @@ fn Copies::retry_after_failure_at(self : Copies, now : Int64) -> Unit {
   self.retry_at = now + (if wait > RETRY_MOST_MS { RETRY_MOST_MS } else { wait })
 }
 
-fn Copies::retry_after_failure(self : Copies, w : World) -> Unit {
-  self.retry_after_failure_at(self.now_ms(w))
-}
-
 fn Copies::pass_export_with(
   self : Copies,
   now_ms : () -> Int64,
   do_export : (base_codec::Json) -> Result[base_codec::Json, String],
   log_err : (String) -> Unit,
+  stamps : base_codec::Json = base_codec::json_null(),
 ) -> Option[Array[String]] {
+  let pass = self.pass_export_step(now_ms, do_export, log_err)?
+  if !pass.more && pass.removing {
+    let saved = if stamps is Obj(_) { base_codec::json_stringify(stamps) } else { "" }
+    let _ = self.handle.deletion_stamps.lock()
+    self.handle.deletion_stamps.set(saved)
+    self.handle.deletion_stamps.unlock()
+  }
+  // The worker can take the final verified head during its own close.
+  if self.stop.load() != COPIES_STOPPED && self.backup.s3.length() > 0 && !pass.more && stamps is Obj(_) {
+    self.handle.s3.heads(pass.heads,urgent=pass.removing,stamps=stamps)
+  }
+  Some(pass.workspaces)
+}
+
+struct CopyExportPass {
+  heads : base_codec::Json
+  workspaces : Array[String]
+  more : Bool
+  removing : Bool
+}
+
+fn Copies::pass_export_step(
+  self : Copies, now_ms : () -> Int64, do_export : (base_codec::Json) -> Result[base_codec::Json, String],
+  log_err : (String) -> Unit,
+) -> Option[CopyExportPass] {
   self.gather_at = -1L
+  let removing = self.removals_pending()
+  if removing { self.remember_removal_bases() }
   let told = self.told_json()
+  if self.removed_sessions.length() > 0 { self.transcripts_at = -1L }
   self.told_clear()
   match do_export(base_codec::json_obj([("type", base_codec::json_str("pass")), ("told", told)])) {
     Ok(passed) => {
-      if self.stop.load() != 0 { return None }
+      if self.stop.load() == COPIES_STOPPED { return None }
       self.retry_at = -1L
       self.export_tries = 0
       let wss : Array[String] = []
       let heads = jget(passed, "heads")
+      let more = jtrue(passed, "more")
       match heads {
         Obj(_) => { for ws in self.workspaces {
           match station_replica::as_head(jget(heads, ws)) {
-            Some(head) => { self.heads.set(ws, head); if head.batches.length() > 0 { wss.push(ws) } }
+            Some(head) => {
+              debug_assert(!head.partial, "the local exporter never emits a partial head")
+              self.heads.set(ws, head)
+              if !more && (self.removal_bases.contains(ws) || self.peer_deletions.contains(ws)) { self.finish_peer_deletion(ws,head) }
+              if publishable_head(head) { wss.push(ws) }
+            }
             None => ()
           }
         } }
         _ => ()
       }
-      if self.backup.s3.length() > 0 { self.handle.s3.heads(heads) }
-      if jtrue(passed, "more") { self.gather_at = now_ms() }
-      Some(wss)
+      if !more { self.removal_bases.clear() }
+      self.removal_more = removing && more
+      if more { self.gather_at = now_ms() }
+      Some(CopyExportPass::{ heads: heads, workspaces: wss, more: more, removing: removing })
     }
     Err(e) => {
-      if self.stop.load() != 0 { return None }
+      if self.stop.load() == COPIES_STOPPED { return None }
       log_err("copies: an export failed: " + e)
       // (what was told goes with the next one, a while from now)
       self.merge(told)
@@ -150,20 +211,58 @@ fn Copies::pass_export_with(
 
 // A pass of the export, its heads kept; the workspaces whose head names batches (those to bring to their keepers),
 // or None where it failed.
-fn Copies::pass_export(self : Copies, w : World) -> Option[Array[String]] {
+fn Copies::pass_export(self : Copies, w : World, draining : Bool = false) -> Option[Array[String]] {
+  let stop = self.stop.load()
+  if stop == COPIES_STOPPED || (stop == COPIES_DRAINING && !draining) { return None }
+  let until_us = if draining {
+    let deadline = self.handle.deletion_until_us.lock()
+    self.handle.deletion_until_us.unlock()
+    deadline
+  } else { 0L }
   self.read_backup(w)
-  self.pass_export_with(
+  self.pass_export_stamped(
     fn() -> Int64 { self.now_ms(w) },
-    fn(ask : base_codec::Json) -> Result[base_codec::Json, String] { self.export(ask) },
-    fn(msg : String) -> Unit { io_eprintln(w, msg) },
+    fn(ask) { ask_export(self.exports,fn() -> Bool { self.stop.load() == COPIES_STOPPED },ask,until_us=until_us) },
+    fn(msg) { io_eprintln(w,msg) },
+    draining,
   )
+}
+
+fn Copies::pass_export_stamped(
+  self : Copies, now_ms : () -> Int64, do_export : (base_codec::Json) -> Result[base_codec::Json,String],
+  log_err : (String) -> Unit, draining : Bool,
+) -> Option[Array[String]] {
+  let mut partial = false
+  let stamps = match self.live_stamps(if draining { 0 } else { 5000 },refused=fn(slot,why) {
+    partial = true
+    log_err(backup_stamp_error(slot,why))
+  }) {
+    Ok(v) => v
+    Err(e) => {
+      log_err("copies: cannot read backup progress: "+e)
+      if !draining {
+        self.gather_at = -1L
+        self.retry_after_failure_at(now_ms())
+        return None
+      }
+      // Finish the local export. The retirement request stays pending.
+      base_codec::json_null()
+    }
+  }
+  let tries = self.export_tries
+  let pass = self.pass_export_with(now_ms,do_export,log_err,stamps=stamps)
+  if partial && !draining && pass.is_some() {
+    self.export_tries = tries
+    self.retry_after_failure_at(now_ms())
+  }
+  pass
 }
 
 // One pass (copies.ts `#pass`), then each workspace's keepers brought level with it: at once, or, while a level is
 // under way (a pass it asked for), once that ends.
 fn Copies::pass(self : Copies, w : World) -> Unit {
   match self.pass_export(w) {
-    Some(wss) => { for ws in wss { if self.levelling > 0 { self.relevel.set(ws,true) } else { self.level_all(w,ws) } } }
-    None => ()
+    Some(wss) if self.stop.load() == 0 => { for ws in wss { if self.levelling > 0 { self.relevel.set(ws,true) } else { self.level_all(w,ws) } } }
+    _ => ()
   }
 }

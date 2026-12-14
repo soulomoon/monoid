@@ -25,7 +25,7 @@ fn ClientCore::call_notice_claim(self : ClientCore, id : Int64, params : base_co
   }
   let show = self.notice_claim(param_str(p, "id"))
   if show {
-    self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "notify" })
+    self.push_topic_changes("notify")
   }
   Some(protocol::CoreEvent::Ok(id, base_codec::json_obj([("show", base_codec::json_bool(show))]), None))
 }
@@ -156,10 +156,11 @@ fn ClientCore::call_notice_bring(self : ClientCore, id : Int64, params : base_co
     Some(th) => self.notice_bring_thread(id, st, th, seq, fence)
     None => {
       // (a chat not held yet: found in its session's detail, its threads)
+      let cut = self.revision_cut(st)
       let sent = self.station_get_k(st, history_session_path(session), "session", fn(got : StationGot) -> Unit {
         let said = match got {
           StationGot::Answered(status, body) => {
-            self.session_detail_took(st, session, status, body)
+            self.session_detail_took(st, session, status, body, cut=cut)
             if status >= 200 && status < 300 { body } else { base_codec::json_null() }
           }
           StationGot::NotAnswered(_) => base_codec::json_null()
@@ -193,35 +194,6 @@ fn ClientCore::call_notice_bring(self : ClientCore, id : Int64, params : base_co
 
 fn ClientCore::notice_stale(self : ClientCore, id : Int64) -> protocol::CoreEvent {
   protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "auth_stale", message: i18n::tr(self.lang, "core-misc.auth.stale") })
-}
-
-/// `channels.ts` `pushed` of a thread's entries held (`held`, ascending) as far as its summary says (`last`), `seq`
-/// the message a push is about: nothing where it is held; the page up to it where it is past a page beyond what is
-/// held (read alone); else the next page as `next` reads it with the thread's last raised to it (`bring`'s `latest`,
-/// what is behind brought after it). The read and whether more may follow it.
-pub fn notice_pushed_read(held : Array[Int], last : Int, seq : Option[Int], page : Int) -> Option[(TRead, Bool)] {
-  let mut top = last
-  match seq {
-    Some(n) => {
-      if held.contains(n) {
-        return None
-      }
-      if held.length() > 0 && n > held[held.length() - 1] + page {
-        let from = if n - page + 1 > 1 { n - page + 1 } else { 1 }
-        return Some((TRead::Range(from, n, false), false))
-      }
-      if n > top {
-        top = n
-      }
-    }
-    // (a push of an older station names no message: whatever came after what is held asked, as its summary is as
-    // old, `#unsure`)
-    None => if held.length() > 0 { return Some((TRead::After(held[held.length() - 1]), true)) }
-  }
-  match fill_next(held, top, page) {
-    Some(r) => Some((r, true))
-    None => None
-  }
 }
 
 /// The first thread a session's detail names (`threads[].id`).
@@ -304,11 +276,12 @@ fn ClientCore::notice_bring_thread(self : ClientCore, id : Int64, st : String, t
     sql::SqlResult::Ok(Some(_)) => return self.notice_bring_entries(id, st, th, seq, fence)
     _ => ()
   }
+  let summary_cut = self.revision_cut(st)
   let sent = self.station_get_k(st, "/threads/" + th.to_string(), "thread", fn(got : StationGot) -> Unit {
     match got {
       StationGot::Answered(status, view) =>
       if status >= 200 && status < 300 {
-        let _ = self.put_station_thread_summary(st, th, view)
+        let _ = self.put_station_thread_summary(st, th, view, cut=summary_cut)
       }
       StationGot::NotAnswered(_) => ()
     }
@@ -336,59 +309,61 @@ fn ClientCore::notice_bring_entries(self : ClientCore, id : Int64, st : String, 
     Some(n) => store::history_raise_last(self.db, st, th, n)
     None => ()
   }
-  let held = self.entry_numbers(st, th)
-  let last = store::history_thread_last(self.db, st, th)
-  let (read, more) = match notice_pushed_read(held, last, seq, ENTRIES_PAGE) {
-    Some(r) => r
-    None => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
-  }
-  let raised = match seq {
-    Some(n) => if n > last { n } else { last }
-    None => last
-  }
-  let path = entries_path(th, read)
-  let had = held.length()
-  self.read_entries_page_k(st, th, path, fn(r : Result[Unit, protocol::CoreError]) -> Unit {
-    if !self.notice_stands(st, fence) {
-      self.reply_later(self.notice_stale(id))
-      return
+  self.notice_entry_step(Some(id), st, th, seq, seq.unwrap_or(0), fence, self.entry_walk(st))
+}
+
+/// Only the first page owns the reply. Later pages fill internal holes but never an older prefix.
+fn ClientCore::notice_entry_step(self : ClientCore, reply : Option[Int64], st : String, th : Int, seq : Option[Int], raised : Int, fence : (Int64, String, Int), walk : EntryWalk, probe : Option[Int] = None) -> Option[protocol::CoreEvent] {
+  let answer = fn(stale : Bool) -> Option[protocol::CoreEvent] {
+    match reply {
+      Some(id) => Some(if stale { self.notice_stale(id) } else { protocol::CoreEvent::Ok(id, base_codec::json_null(), None) })
+      None => None
     }
-    self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
-    let came = match r {
-      Ok(_) => self.entry_numbers(st, th).length() > had
-      Err(_) => false
-    }
-    // (more to bring: asked again behind it, not after a read that brought nothing new)
-    if more && came {
-      self.notice_bring_rest(st, th, raised, fence)
+  }
+  if !self.notice_stands(st, fence) || !self.entry_current(st, walk) { return answer(true) }
+  // During the first descent the indexed maximum is recorded after
+  // the point miss. An unchanged generation proves that same miss.
+  match (seq, walk.maximum) {
+    (Some(_), Some((stamp, _))) if stamp == self.db.table_generation("entry") => ()
+    (Some(n), _) if self.entry_present(st, th, n, n) != Some(false) => return answer(false)
+    _ => ()
+  }
+  let top = match self.entry_top(st, th, walk) { Some(n) => n; None => return answer(false) }
+  let last = match self.entry_last(st, th, walk) {
+    Some(n) => if n > raised { n } else { raised }
+    None => return answer(false)
+  }
+  // A successful old-station probe can uncover a different internal hole.
+  // Never reissue the same After, even if the summary is ahead.
+  match probe {
+    Some(old) if top < old || (top == old && last > top) => return answer(false)
+    _ => ()
+  }
+  let far = match seq { Some(n) => top >= 0 && n - top > ENTRIES_PAGE; None => false }
+  let plan = if far {
+    let n = seq.unwrap_or(0)
+    EntryGap::Page(TRead::Range(n - ENTRIES_PAGE + 1, n, false))
+  } else if reply.is_some() && seq.is_none() && top >= 0 {
+    EntryGap::Page(TRead::After(top))
+  } else {
+    self.entry_next(st, th, last, ENTRIES_PAGE, walk, behind=reply.is_none(), known_top=Some(top))
+  }
+  let read = match plan {
+    EntryGap::Page(r) => r
+    EntryGap::More => return self.entry_resume(fn() -> Option[protocol::CoreEvent] {
+      self.notice_entry_step(reply, st, th, seq, raised, fence, walk, probe=probe)
+    })
+    _ => return answer(false)
+  }
+  let _ = self.read_entries_page_k(st, th, entries_path(th, read), fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+    let valid = self.notice_stands(st, fence) && self.entry_current(st, walk)
+    match answer(!valid) { Some(e) => self.reply_later(e); None => () }
+    if valid && !far && r is Ok(_) {
+      let unsure = reply.is_some() && seq.is_none() && top >= 0
+      if unsure || self.entry_progress(st, th, read) {
+        let _ = self.notice_entry_step(None, st, th, None, if reply.is_some() { last } else { raised }, fence, walk, probe=if unsure { Some(top) } else { None })
+      }
     }
   })
   None
-}
-
-/// What is behind of a thread whose latest a push brought, a page a step while it goes further (`channels.ts`
-/// `#page`'s `behind`), each only while what it was asked under stands.
-fn ClientCore::notice_bring_rest(self : ClientCore, st : String, th : Int, last : Int, fence : (Int64, String, Int)) -> Unit {
-  if !self.notice_stands(st, fence) {
-    return
-  }
-  let held = self.entry_numbers(st, th)
-  let top = if store::history_thread_last(self.db, st, th) > last { store::history_thread_last(self.db, st, th) } else { last }
-  if !fill_behind(held, top) {
-    return
-  }
-  let path = match fill_next(held, top, ENTRIES_PAGE) {
-    Some(read) => entries_path(th, read)
-    None => return
-  }
-  let had = held.length()
-  self.read_entries_page_k(st, th, path, fn(r : Result[Unit, protocol::CoreError]) -> Unit {
-    let came = match r {
-      Ok(_) => self.entry_numbers(st, th).length() > had
-      Err(_) => false
-    }
-    if came {
-      self.notice_bring_rest(st, th, last, fence)
-    }
-  })
 }

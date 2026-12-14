@@ -17,6 +17,9 @@ export const work = {
   shapes: 0,
   /// Rows of a log (a thread's entries) read from the database rather than taken as parsed (db/account.ts).
   logRows: 0,
+  /// Messages visited by the chat things and image order projections, before search and output.
+  thingsVisited: 0,
+  imageVisits: 0,
   /// Rows (chats, sessions' summaries, threads, jobs) whose JSON was read from the database for a row kept by its key
   /// (db/account.ts `#cached`, `#byKey`): parsed, or read for nothing where the row was kept already.
   rowJson: 0,
@@ -36,6 +39,10 @@ export const work = {
   /// Rows a workspace's mark made what they say of themselves of (views/marks.ts `rowMade`): those that changed, the
   /// rest kept with the row.
   marked: 0,
+  /// Details made for 待处理: lines rendered, cards checked for quick answers, new items besides their rows.
+  markTexts: 0,
+  markOptions: 0,
+  markItems: 0,
   /// Workspaces' marks made (views/marks.ts `workspaceMark`): each made again only as what it is made of changed.
   workspaceMarks: 0,
   /// Rows a chat list made of its records (views.ts #chatRow): those something shows, each once while its record is as
@@ -56,6 +63,12 @@ export const work = {
   profileRowKept: 0,
   profileRowWritten: 0,
   profileRowMade: 0,
+  usageRollupKept: 0,
+  usageRollupWritten: 0,
+  usageRollupMade: 0,
+  usageRollup30Kept: 0,
+  usageRollup30Written: 0,
+  usageRollup30Made: 0,
   /// Items of keyed lists put through their shape as they go out (output.ts), not taken as made beside them
   /// (conform.ts shapedBeside).
   conformed: 0,
@@ -112,6 +125,10 @@ export const work = {
 };
 
 export type Work = typeof work;
+
+/// Whether a step of what a database keeps up (db/maintenance.ts `Maint`) runs now: its statements are of none of what a
+/// page asked, each bounded by its budget, so a test of what a page reads counts them apart (`maintStatements`).
+export const maintaining = { now: false, steps: 0 };
 
 /// What was only looked at, to find it as it was: one comparison an item, so it follows how much is held, as a change's
 /// `work` must not. Counted apart, for tests to hold: a change of one chat told by a station that makes its list looks

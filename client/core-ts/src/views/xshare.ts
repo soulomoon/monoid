@@ -3,6 +3,7 @@
 // given it is told, through one of its own stations, to trust that station (`PUT /xshare/hosts`). Each workspace's part
 // stays its own: what was asked here and not answered yet is kept in the chat's workspace (workspace.ts `part`), and
 // shown at once over what its station holds (rule 4).
+import { movingRefusal } from "./moving-gate.ts";
 import { SignalMap } from "../reactive.ts";
 import { Effect } from "effect";
 import type { Inner } from "../core.ts";
@@ -16,6 +17,7 @@ import { arr as arrU, get as getU, isObject } from "../util.ts";
 import { ofAddress } from "../workspace.ts";
 import { noRoute } from "../notice-code.ts";
 import * as refs from "../refs.ts";
+import { chatLinkId, mentionLinksIn } from "../refLinks.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -54,8 +56,8 @@ export function markOf(p: Place | undefined, prefix?: string): { [k: string]: st
   const key = (k: string) => (prefix ? `${prefix}${k[0]!.toUpperCase()}${k.slice(1)}` : k);
   return { ...(p?.emoji ? { [key("emoji")]: p.emoji } : {}), ...(p?.icon ? { [key("icon")]: p.icon } : {}) };
 }
-/// What `chat.xshare` asked: the workspaces to share with, and whether their agents may send.
-export type Asked = { to: string[]; write: boolean };
+/// What `chat.xshare` asked: the workspaces to share with, whether their agents may send, and optional idle expiry.
+export type Asked = { to: string[]; write: boolean; idleMs?: number | null };
 
 const PART = "xshare";
 
@@ -116,15 +118,16 @@ export function places(inner: Inner): Place[] {
   return out;
 }
 
-/// The workspaces a chat's thread says it is shared with (none from a station before sharing), and whether to write.
-function held(thread: J): { to: { workspace: string; name: string }[]; write: boolean } {
+/// The workspaces a chat's thread says it is shared with (none from a station before sharing), whether to write, and idleMs.
+function held(thread: J): { to: { workspace: string; name: string }[]; write: boolean; idleMs?: number } {
   const x = get(thread, "xshare");
   if (!isObject(x)) return { to: [], write: false };
   const to = arr(x.to).flatMap((w) => {
     const workspace = str(get(w, "workspace"));
     return workspace === null ? [] : [{ workspace, name: str(get(w, "name")) ?? workspace }];
   });
-  return { to, write: x.write === true };
+  const idleMs = typeof x.idleMs === "number" && Number.isSafeInteger(x.idleMs) && x.idleMs >= 0 ? x.idleMs : undefined;
+  return { to, write: x.write === true, ...(idleMs !== undefined ? { idleMs } : {}) };
 }
 
 /// The session a chat's sharing is kept by on its station: its thread's own (`home`), else (a Slack thread) its first.
@@ -144,6 +147,7 @@ export function shown(env: { places: Place[]; asked: (session: string) => Asked 
   const asked = env.asked(session);
   const ids = asked ? asked.to : now.to.map((w) => w.workspace);
   const write = asked ? asked.write : now.write;
+  const idleMs = ids.length === 0 ? undefined : asked ? (asked.idleMs !== undefined && asked.idleMs !== null ? asked.idleMs : now.idleMs) : now.idleMs;
   const to = ids.map((id) => ({ workspace: id, name: nameOf(id), ...markOf(others.find((p) => p.id === id)) }));
   const role = env.places.find((p) => p.id === scope)?.role ?? null;
   const starter = env.me !== null && (str(get(get(thread, "creator"), "id")) === env.me || str(thread.createdBy) === env.me);
@@ -157,6 +161,7 @@ export function shown(env: { places: Place[]; asked: (session: string) => Asked 
     write,
     may: starter || role === "owner" || role === "admin",
     places: others.map((p) => ({ workspace: p.id, name: p.name, ...markOf(p), on: ids.includes(p.id) })),
+    ...(idleMs !== undefined ? { idleMs } : {}),
   };
 }
 
@@ -169,7 +174,7 @@ const unreached = (e: CoreError) => e.status === undefined;
 /// their agents may send, what it was before, and (`prefer`) the station of a workspace newly given it to tell first.
 /// `add`: one workspace more, the rest as its station keeps them (`chat.xshareAdd`: a row's word of them may be of
 /// another chat that goes by the same key).
-type Asking = { station: string; session: string; thread: number | null; to: string[]; write: boolean; before: { to: { workspace: string; name: string }[]; write: boolean } | null; prefer: string | null; add?: string };
+type Asking = { station: string; session: string; thread: number | null; to: string[]; write: boolean; idleMs?: number | null; before: { to: { workspace: string; name: string }[]; write: boolean } | null; prefer: string | null; add?: string };
 
 /// Shares a chat with the workspaces asked (with those it is shared with that the viewer is not in, kept): its station
 /// told, then each workspace newly given it told to trust that station, through one of its own that answers (`prefer`
@@ -209,7 +214,7 @@ function share(inner: Inner, a: Asking, ctx: J): Effect.Effect<unknown, CoreErro
     }
     // (what was asked before it, kept to be put back where this one asks its station nothing)
     const askedBefore = askedOf(inner, station).get(key);
-    askedOf(inner, station).set(key, { to, write: a.write });
+    askedOf(inner, station).set(key, { to, write: a.write, ...(a.idleMs !== undefined && a.idleMs !== null ? { idleMs: a.idleMs } : {}) });
     // Each workspace newly given it trusts the chat's station, told through one of its own that answers (and each its
     // station shares it with that was not told yet: a sharing asked again finishes what one before left). Written down
     // before its station is asked: it may take it and its answer never come.
@@ -220,7 +225,7 @@ function share(inner: Inner, a: Asking, ctx: J): Effect.Effect<unknown, CoreErro
     const done = yield* Effect.result(
       Effect.gen(function* () {
         // (the conversation shared, so a station refuses where the session's key would give another: 409)
-        const whole = { to: targets, write: a.write, ...(thread !== null ? { thread } : {}) };
+        const whole = { to: targets, write: a.write, ...(thread !== null ? { thread } : {}), ...(a.idleMs !== undefined && a.idleMs !== null ? { idleMs: a.idleMs } : {}) };
         const added = a.add === undefined ? undefined : targets.find((t) => t.workspace === a.add);
         const put = (body: J) => inner.stations.requests.call(addr, "PUT", `/sessions/${encode(a.session)}/xshare`, body, { ctx });
         // One more: as the station keeps the rest, never a list guessed here; a station from before (it asks for `to`)
@@ -291,7 +296,7 @@ function share(inner: Inner, a: Asking, ctx: J): Effect.Effect<unknown, CoreErro
 /// A chat's row in its station's list (by its id, else its agent's session): what says whom it is shared with, who
 /// started it.
 function rowOf(inner: Inner, station: string, id: string): J {
-  return inner.data.chatForSession(station, id);
+  return inner.data.chatFindByIds([[station, id]], { archivedRecords: true, includeAgent: true }).get(`${station}\u0001${id}`)?.row;
 }
 
 /// What a row says of a chat's sharing (`xshare` from stations that know it): the workspaces' ids, whether to write.
@@ -300,16 +305,38 @@ function rowShare(row: J): { to: string[]; write: boolean } {
   return { to: arr(get(x, "to")).filter((w): w is string => typeof w === "string"), write: get(x, "write") === true };
 }
 
-/// The chats of other workspaces a text written on `station` refers to (its marks, refs.ts) that are not shared with
-/// its workspace yet: what sending it would share (`chat.xshareAdd`), with whether the viewer may.
-export function outsideRefs(inner: Inner, station: string, text: string): J[] {
+/// The chats of other workspaces a text written on `station` refers to (its links when `serialized`, else legacy marks)
+/// that are not shared with its workspace yet: what sending it would share (`chat.xshareAdd`), with whether the viewer may.
+export function outsideRefs(inner: Inner, station: string, text: string, serialized = false): J[] {
   const here = ofAddress(station);
   const all = places(inner);
   const out: J[] = [];
-  for (const l of refs.marked(inner.data, station, text)) {
-    const chat = refs.linkedChat(l);
-    if (chat === null || ofAddress(chat.station) === here) continue;
-    const row = rowOf(inner, chat.station, chat.id);
+  const parsed: { l: string; station: string; id: string }[] = [];
+  const seen = new Set<string>();
+  const addTarget = (l: string, st: string, id: string) => {
+    if (ofAddress(st) === here) return;
+    const key = `${st}\u0001${id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    parsed.push({ l, station: st, id });
+  };
+  const origin = inner.host.cloudOrigin();
+  if (serialized) {
+    for (const { link, chat } of mentionLinksIn(text, origin)) addTarget(link, chat.station, chat.id);
+  } else {
+    for (const l of refs.marked(inner.data, station, text, origin)) {
+      const chat = chatLinkId(l, origin) ?? refs.linkedChat(l);
+      if (chat === null) continue;
+      addTarget(l, chat.station, chat.id);
+    }
+  }
+  if (parsed.length === 0) return out;
+  const rows = inner.data.chatFindByIds(
+    parsed.map((p) => [p.station, p.id] as const),
+    { archivedRecords: true, includeAgent: true },
+  );
+  for (const chat of parsed) {
+    const row = rows.get(`${chat.station}\u0001${chat.id}`)?.row;
     // (shared with it already, but its trust of the chat's station not told yet: to be shared again, which tells it)
     if (rowShare(row).to.includes(here) && !owes(inner, chat.station, askedKey(chat.station, str(get(row, "session")) ?? chat.id), here)) continue;
     const place = all.find((p) => p.id === ofAddress(chat.station));
@@ -318,7 +345,7 @@ export function outsideRefs(inner: Inner, station: string, text: string): J[] {
     out.push({
       station: chat.station,
       id: chat.id,
-      title: str(get(row, "title")) ?? l,
+      title: str(get(row, "title")) ?? chat.l,
       workspace: ofAddress(chat.station),
       workspaceName: place?.name ?? ofAddress(chat.station),
       ...markOf(place, "workspace"),
@@ -338,7 +365,7 @@ export function install(inner: Inner): void {
     return Effect.gen(function* () {
       const addr = yield* Effect.try({ try: () => StationAddr.parse(c.station), catch: (e) => e as CoreError });
       if (c.workspace !== null && c.workspace !== addr.workspace) return yield* Effect.fail(CoreError.invalid(t("core-misc.xshare.workspace")));
-      return yield* share(inner, { station: c.station, session: c.session, thread: c.thread, to: c.to, write: c.write, before: null, prefer: null }, ctx);
+      return yield* share(inner, { station: c.station, session: c.session, thread: c.thread, to: c.to, write: c.write, ...(c.idleMs !== undefined ? { idleMs: c.idleMs } : {}), before: null, prefer: null }, ctx);
     });
   };
   handlers.chatXshareAdd = (_inner, call, _progress, _at, ctx) => {
@@ -352,17 +379,27 @@ export function install(inner: Inner): void {
     // told again)
     if ((was.to.includes(c.workspace) && !owes(inner, c.station, askedKey(c.station, session), c.workspace)) || c.workspace === ofAddress(c.station)) return Effect.succeed(null);
     const thread = typeof get(row, "thread") === "number" ? (get(row, "thread") as number) : null;
+    // Both a direct call and outsideShare reach this point with the source row resolved.
+    const refusal = movingRefusal(inner, "chat.xshareAdd", { station: c.station, session, thread });
+    if (refusal !== null) return Effect.fail(refusal);
     const names = places(inner);
     const before = { to: was.to.map((w) => ({ workspace: w, name: names.find((p) => p.id === w)?.name ?? w })), write: was.write };
     return share(inner, { station: c.station, session, thread, to: [...was.to, c.workspace], write: was.write, before, prefer: c.prefer, add: c.workspace }, ctx);
   };
   handlers.chatOutsideRefs = (_inner, call) => {
     const c = call as Of<"chatOutsideRefs">;
-    return Effect.sync(() => ({ chats: outsideRefs(inner, c.station, c.text) }));
+    return Effect.sync(() => ({ chats: outsideRefs(inner, c.station, c.text, c.serialized === true) }));
   };
   handlers.chatOutsideShare = (_inner, call, progress, at, ctx) => {
     const c = call as Of<"chatOutsideShare">;
-    const may = outsideRefs(inner, c.station, c.text).filter((o) => o.may === true);
+    if (c.draftKey && (c.draftId != null || c.contentRev != null)) {
+      try {
+        inner.composers.checkRevision(c.draftKey, c.draftId ?? null, c.contentRev ?? null);
+      } catch (e) {
+        return Effect.fail(e as CoreError);
+      }
+    }
+    const may = outsideRefs(inner, c.station, c.text, c.serialized === true).filter((o) => o.may === true);
     const add = handlers.chatXshareAdd!;
     return Effect.forEach(
       may,

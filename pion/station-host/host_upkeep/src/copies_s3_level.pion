@@ -12,31 +12,39 @@ struct S3Failure {
 fn s3_failed(why : String) -> S3Failure { S3Failure::{ why: why, reason: "error" } }
 
 struct S3Holding {
+  meta : Map[String,station_replica::FileMeta]
   files : Map[String, Bool]
   batches : Map[String, Bool]
+  heads : Map[String, Bool]
+  capped : Bool
   mut head : Option[station_replica::Head]
 }
 
 fn list_s3(client : station_replica::S3Client, base : String) -> Result[S3Holding, S3Failure] {
   let listing = station_replica::S3KnownListing::new(base)
+  let tokens : Map[String,Bool] = Map::new()
   let mut token : Option[String] = None
   while true {
     let raw = s3_request(client, "GET", "", station_replica::s3_known_list_query(base, token), Bytes::new(0))?
     let next = match listing.take_page(raw.to_string()) { Ok(v) => v; Err(_) => return Err(s3_failed("Invalid S3 ListObjectsV2 response")) }
     if next is None { break }
-    if next == token { return Err(s3_failed("Repeated S3 continuation token")) }
+    let value = next.unwrap_or("")
+    if value == "" || tokens.contains(value) { return Err(s3_failed("Repeated S3 continuation token")) }
+    tokens.set(value,true)
     token = next
   }
   let files : Map[String, Bool] = Map::new()
   let batches : Map[String, Bool] = Map::new()
+  let heads : Map[String, Bool] = Map::new()
   for tag in listing.file_tags { files.set(tag, true) }
   for batch in listing.batches { batches.set(batch, true) }
-  Ok(S3Holding::{ files: files, batches: batches, head: None })
+  for g in listing.heads { heads.set(g, true) }
+  Ok(S3Holding::{ meta:Map::new(),files: files, batches: batches, heads: heads, capped: listing.capped, head: None })
 }
 
 fn s3_head_key(h : station_replica::Head) -> String { "head/" + h.gen }
 
-fn s3_read_head(client : station_replica::S3Client, base : String, key : Bytes, own : station_replica::Head) -> Result[Option[station_replica::Head], S3Failure] {
+fn s3_read_head(client : station_replica::S3Client, base : String, key : Bytes, own : station_replica::Head, meta : Map[String,station_replica::FileMeta] = Map::new()) -> Result[Option[station_replica::Head], S3Failure] {
   let path = s3_head_key(own)
   let sealed = match client.object_request("GET", base + path + ".enc", Map::new(), Bytes::new(0)) {
     Ok(data) => data
@@ -46,7 +54,11 @@ fn s3_read_head(client : station_replica::S3Client, base : String, key : Bytes, 
   }
   let ctx = station_replica::Sfb1Context::{ws:own.workspace,origin:station_replica::s3_origin_tag(key,own.origin),logical_path:path}
   let head = match station_replica::sfb1_open(key, ctx, sealed) {
-    Ok(plain) => match base_codec::json_parse(plain.to_string()) { Ok(j) => station_replica::as_head(j); Err(_) => None }
+    Ok(plain) => match base_codec::json_parse(plain.to_string()) { Ok(j) => {
+      let parsed = match station_replica::head_file_meta(j) { Ok(m) => m; Err(e) => return Err(s3_failed(e)) }
+      for h in parsed.keys() { meta.set(h,parsed[h]) }
+      station_replica::as_head(j)
+    }; Err(_) => None }
     Err(_) => None
   }
   match head {
@@ -74,8 +86,248 @@ fn S3Level::put(self : S3Level, ws : String, origin : String, logical : String, 
 
 fn S3Level::put_head(self : S3Level, head : station_replica::Head, known : S3Holding) -> Result[Unit, S3Failure] {
   let path = s3_head_key(head)
-  self.put(head.workspace, station_replica::s3_origin_tag(self.key,head.origin), path, path, station_replica::head_to_bytes(head))?
+  let meta : Map[String,station_replica::FileMeta] = Map::new()
+  for h in head.files.keys() {
+    match known.meta.get(h) { Some(m) => meta.set(h,m); None => () }
+  }
+  let bytes = base_codec::json_stringify(station_replica::head_with_file_meta(head,meta)).to_bytes()
+  self.put(head.workspace, station_replica::s3_origin_tag(self.key,head.origin), path, path, bytes)?
   known.head = Some(head)
+  known.heads.set(head.gen, true)
+  Ok(())
+}
+
+fn s3_delete_keys(client : station_replica::S3Client, keys : Array[String]) -> Result[Array[String], S3Failure] {
+  if keys.length() == 0 { return Ok([]) }
+  let res = match client.delete_objects(keys) {
+    Ok(r) => r
+    Err(Offline) => return Err(S3Failure::{ why: "S3 DeleteObjects failed or timed out", reason: "offline" })
+    Err(_) => return Err(s3_failed("S3 DeleteObjects failed"))
+  }
+  let removed : Array[String] = []
+  for k in res.deleted { removed.push(k) }
+  for err in res.errors {
+    if err.code == "NoSuchKey" {
+      removed.push(err.key)
+    } else {
+      return Err(s3_failed("S3 DeleteObjects failed for " + err.key + " (" + err.code + ")"))
+    }
+  }
+  Ok(removed)
+}
+
+fn s3_gen_made(gen : String) -> Int64 {
+  let parts = gen.split("-")
+  let head = if parts.length() > 0 { parts[0] } else { "" }
+  let bytes = head.to_bytes()
+  let mut acc = 0L
+  for i in 0..<bytes.length() {
+    let b = bytes[i].to_int()
+    let d = if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 97 && b <= 122 { b - 97 + 10 }
+    else if b >= 65 && b <= 90 { b - 65 + 10 }
+    else { return 0L }
+    acc = acc * 36L + d.to_int64()
+  }
+  acc
+}
+
+/// Reads, decrypts, and verifies `head/<g>.enc` on S3 (matching TS `S3Place.#loadKnown`).
+fn s3_verify_head_gen(level : S3Level, ws : String, origin : String, g : String, meta : Map[String,station_replica::FileMeta] = Map::new()) -> Result[Option[station_replica::Head], S3Failure] {
+  let path = "head/" + g
+  let sealed = match level.client.object_request("GET", level.base + path + ".enc", Map::new(), Bytes::new(0)) {
+    Ok(data) => data
+    Err(NotFound) => return Ok(None)
+    Err(Offline) => return Err(S3Failure::{ why: "S3 request failed or timed out", reason: "offline" })
+    Err(_) => return Ok(None)
+  }
+  let ctx = station_replica::Sfb1Context::{ ws: ws, origin: station_replica::s3_origin_tag(level.key, origin), logical_path: path }
+  let parsed = match station_replica::sfb1_open(level.key, ctx, sealed) {
+    Ok(plain) => match base_codec::json_parse(plain.to_string()) { Ok(j) => {
+      let parsed = match station_replica::head_file_meta(j) { Ok(m) => m; Err(e) => return Err(s3_failed(e)) }
+      for h in parsed.keys() { meta.set(h,parsed[h]) }
+      station_replica::as_head(j)
+    }; Err(_) => None }
+    Err(_) => None
+  }
+  match parsed {
+    Some(h) if h.v == 1 && h.workspace == ws && h.origin == origin && h.gen == g => Ok(Some(h))
+    _ => Ok(None)
+  }
+}
+
+/// Reads and decrypts a manifest object (`files/<hash>`) on S3 for recursive transcriptManifest verification.
+fn s3_read_manifest_obj(level : S3Level, ws : String, origin : String, hash : String) -> Result[Bytes, String] {
+  let tag = station_replica::s3_file_tag(level.key, hash)
+  let sealed = match level.client.object_request("GET", level.base + "files/" + tag + ".enc", Map::new(), Bytes::new(0)) {
+    Ok(data) => data
+    Err(_) => return Err("cannot read S3 manifest object " + hash)
+  }
+  let ctx = station_replica::Sfb1Context::{ ws: ws, origin: origin, logical_path: "files/" + hash }
+  station_replica::sfb1_open(level.key, ctx, sealed)
+}
+
+/// Collects all file tags referenced by a verified head (files, transcript_files, and recursive transcript_manifest).
+/// Fails closed (returns `Err`) if any manifest root or leaf cannot be read, decrypted, or verified.
+fn s3_collect_head_tags(level : S3Level, h : station_replica::Head, out : Map[String, Bool], cas : Map[String,Bool] = Map::new()) -> Result[Unit, String] {
+  let pin = fn(hash : String) -> Unit {
+    cas.set(station_replica::cas_key(level.client.target.prefix,level.key,h.workspace,h.origin,hash),true)
+  }
+  for hash in h.files.keys() { out.set(station_replica::s3_file_tag(level.key, hash), true) }
+  match h.transcript_files {
+    Some(tf) => { for hash in tf.keys() { pin(hash); out.set(station_replica::s3_file_tag(level.key, hash), true) } }
+    None => ()
+  }
+  match h.transcript_manifest {
+    Some(root_hash) => {
+      out.set(station_replica::s3_file_tag(level.key, root_hash), true)
+      let budget = station_replica::ManifestBudget::new()
+      let root_bytes = s3_read_manifest_obj(level, h.workspace, h.origin, root_hash)?
+      let parsed_root = station_replica::parse_root_manifest(root_bytes, root_hash, budget)?
+      for bucket in parsed_root.buckets.keys() {
+        let leaf_hash = match parsed_root.buckets.get(bucket) { Some(v) => v; None => continue }
+        out.set(station_replica::s3_file_tag(level.key, leaf_hash), true)
+        let leaf_bytes = s3_read_manifest_obj(level, h.workspace, h.origin, leaf_hash)?
+        let parsed_leaf = station_replica::parse_leaf_manifest(leaf_bytes, leaf_hash, bucket, budget)?
+        for chunk in parsed_leaf.files.keys() {
+          pin(chunk)
+          out.set(station_replica::s3_file_tag(level.key, chunk), true)
+        }
+      }
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+/// Verifies every listed `head/*.enc` and recursively expands any `transcript_manifest` (root + leaves).
+/// Returns `Ok(Some(verified_heads))` when all heads & manifests verify cleanly, or `Ok(None)` fail-closed
+/// if ANY head or manifest is corrupted/unreadable (matching TS `S3Place.#loadKnown` `hasUnverifiedHead`).
+fn s3_verify_all_heads(
+  level : S3Level,
+  head : station_replica::Head,
+  known : S3Holding,
+) -> Result[Option[(Map[String, station_replica::Head], Map[String, Map[String, Bool]])], S3Failure] {
+  let heads : Map[String, station_replica::Head] = Map::new()
+  let tags_by_gen : Map[String, Map[String, Bool]] = Map::new()
+  for g in known.heads.keys() {
+    let h = if g == head.gen {
+      match known.head {
+        Some(kh) if kh.gen == head.gen => kh
+        _ => match s3_verify_head_gen(level, head.workspace, head.origin, g)? { Some(v) => v; None => return Ok(None) }
+      }
+    } else {
+      match s3_verify_head_gen(level, head.workspace, head.origin, g)? { Some(v) => v; None => return Ok(None) }
+    }
+    let tags : Map[String, Bool] = Map::new()
+    match s3_collect_head_tags(level, h, tags) {
+      Ok(()) => ()
+      Err(_) => return Ok(None)
+    }
+    heads.set(g, h)
+    tags_by_gen.set(g, tags)
+  }
+  Ok(Some((heads, tags_by_gen)))
+}
+
+/// Retires older generations' `head/<oldGen>.enc` and `log/<oldGen>/*.enc` once `current_gen` is fully synced
+/// and all listed heads verified cleanly.
+fn retire_old_s3_gens(
+  level : S3Level,
+  current_gen : String,
+  known : S3Holding,
+  tags_by_gen : Map[String, Map[String, Bool]],
+) -> Result[Unit, S3Failure] {
+  let cur_made = s3_gen_made(current_gen)
+  let old_gens : Array[String] = []
+  for g in known.heads.keys() {
+    if g != current_gen && s3_gen_made(g) <= cur_made {
+      old_gens.push(g)
+    }
+  }
+  if old_gens.length() == 0 { return Ok(()) }
+  let keys : Array[String] = []
+  let old_batch_rels : Array[String] = []
+  for g in old_gens {
+    keys.push(level.base + "head/" + g + ".enc")
+    let prefix = g + "/"
+    for rel in known.batches.keys() {
+      if rel.starts_with(prefix) {
+        keys.push(level.base + "log/" + rel + ".enc")
+        old_batch_rels.push(rel)
+      }
+    }
+  }
+  let _ = s3_delete_keys(level.client, keys)?
+  for g in old_gens {
+    let _ = known.heads.remove(g)
+    let _ = tags_by_gen.remove(g)
+  }
+  for rel in old_batch_rels { let _ = known.batches.remove(rel) }
+  Ok(())
+}
+
+/// Drops obsolete batches of `head.gen` and prunes orphan `files/<tag>.enc` not referenced by any verified head
+/// (matching TS `S3Place.drop()` + `S3Place.pruneOrphans()`).
+fn drop_and_prune_s3(
+  level : S3Level,
+  head : station_replica::Head,
+  known : S3Holding,
+  tx : Bool,
+  chunks : Map[String, Int64],
+  tags_by_gen : Option[Map[String, Map[String, Bool]]],
+) -> Result[Unit, S3Failure] {
+  // 1. Drop obsolete batches of the current generation.
+  let wanted_batches : Map[String, Bool] = Map::new()
+  for b in head.batches { wanted_batches.set(head.gen + "/" + b, true) }
+  let gen_prefix = head.gen + "/"
+  let drop_batch_keys : Array[String] = []
+  let drop_batch_rels : Array[String] = []
+  for rel in known.batches.keys() {
+    if rel.starts_with(gen_prefix) && !wanted_batches.contains(rel) {
+      drop_batch_keys.push(level.base + "log/" + rel + ".enc")
+      drop_batch_rels.push(rel)
+    }
+  }
+  if drop_batch_keys.length() > 0 {
+    let _ = s3_delete_keys(level.client, drop_batch_keys)?
+    for rel in drop_batch_rels { let _ = known.batches.remove(rel) }
+  }
+  // 2. Prune unreferenced / orphan `files/<tag>.enc` only when listing was complete and all heads verified cleanly.
+  if known.capped { return Ok(()) }
+  let verified_tags = match tags_by_gen {
+    Some(m) => m
+    None => return Ok(())
+  }
+  let wanted_tags : Map[String, Bool] = Map::new()
+  for h in head.files.keys() { wanted_tags.set(station_replica::s3_file_tag(level.key, h), true) }
+  if tx {
+    for h in chunks.keys() { wanted_tags.set(station_replica::s3_file_tag(level.key, h), true) }
+  }
+  for g in verified_tags.keys() {
+    match verified_tags.get(g) {
+      Some(gt) => { for tag in gt.keys() { wanted_tags.set(tag, true) } }
+      None => ()
+    }
+  }
+  let drop_file_keys : Array[String] = []
+  let key_to_tag : Map[String, String] = Map::new()
+  for tag in known.files.keys() {
+    if !wanted_tags.contains(tag) {
+      let k = level.base + "files/" + tag + ".enc"
+      drop_file_keys.push(k)
+      key_to_tag.set(k, tag)
+    }
+  }
+  if drop_file_keys.length() > 0 {
+    let removed = s3_delete_keys(level.client, drop_file_keys)?
+    for k in removed {
+      match key_to_tag.get(k) {
+        Some(tag) => { let _ = known.files.remove(tag) }
+        None => ()
+      }
+    }
+  }
   Ok(())
 }
 
@@ -100,6 +352,7 @@ fn level_s3(
   level : S3Level, data : String, head : station_replica::Head, known : S3Holding,
   sources : (Array[String]) -> Result[Map[String,String], String],
   published : (Int64) -> Unit,
+  retire_older_gens : Bool = false,
 ) -> Result[Int, S3Failure] {
   // A restarted host can be running from an older local copy. Keep the head that S3 already holds.
   match known.head {
@@ -154,7 +407,21 @@ fn level_s3(
       None if chunks.contains(hash) => return Err(s3_failed("A transcript chunk in the local copy is unavailable or changed"))
       None => { missing += 1; return Ok(()) }
     }
-    level.put(ws, origin, "files/" + hash, "files/" + tag, bytes)?
+    let (stored,payload) = if head.files.contains(hash) {
+      let (m,packed) = cas_pack(bytes)
+      if m.orig_sha256 != hash || m.orig_size != head.files[hash] { return Err(s3_failed("attachment changed during export")) }
+      known.meta.set(hash,m)
+      (m.stored_sha256,packed)
+    } else { (hash,bytes) }
+    let remote = station_replica::cas_key(level.client.target.prefix,level.key,ws,origin,stored)
+    let present = match cas_exists(level.client,remote) { Ok(b) => b; Err(e) => return Err(s3_failed(e)) }
+    if !present {
+      let ctx = station_replica::Sfb1Context::{ws:ws,origin:origin,logical_path:"cas/" + stored}
+      let salt = match ca_nonce() { Ok(b) => b; Err(e) => return Err(s3_failed(e)) }
+      let sealed = match station_replica::sfb1_seal(level.key,ctx,payload,salt) { Ok(b) => b; Err(e) => return Err(s3_failed(e)) }
+      if host_runtime::cancelled(level.stop) { return Err(s3_failed("S3 backup cancelled")) }
+      let _ = s3_request(level.client,"PUT",remote,Map::new(),sealed)?
+    }
     known.files.set(tag, true)
     Ok(())
   }
@@ -177,6 +444,35 @@ fn level_s3(
   if !full {
     level.put_head(wire_head(head, tf, None), known)?
   }
+  let mut has_other_gen = false
+  for g in known.heads.keys() {
+    if g != head.gen { has_other_gen = true; break }
+  }
+  let mut has_candidate_orphan = false
+  if !known.capped {
+    let quick_wanted : Map[String, Bool] = Map::new()
+    for h in head.files.keys() { quick_wanted.set(station_replica::s3_file_tag(level.key, h), true) }
+    if tx {
+      for h in chunks.keys() { quick_wanted.set(station_replica::s3_file_tag(level.key, h), true) }
+    }
+    for tag in known.files.keys() {
+      if !quick_wanted.contains(tag) { has_candidate_orphan = true; break }
+    }
+  }
+  let verified_tags : Option[Map[String, Map[String, Bool]]] = if !known.capped && (has_other_gen || has_candidate_orphan) {
+    match s3_verify_all_heads(level, head, known)? {
+      Some((_, tags_by_gen)) => {
+        if missing == 0 && retire_older_gens && has_other_gen {
+          retire_old_s3_gens(level, head.gen, known, tags_by_gen)?
+        }
+        Some(tags_by_gen)
+      }
+      None => None
+    }
+  } else {
+    None
+  }
+  drop_and_prune_s3(level, head, known, tx, chunks, verified_tags)?
   published(head.to)
   Ok(missing)
 }

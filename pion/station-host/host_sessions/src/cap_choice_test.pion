@@ -1,0 +1,634 @@
+import "base_codec"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_store"
+import "station_sys"
+
+fn cap_example(borrowed~ : String = "", limit~ : Int = 1, alias~ : Bool = false) -> (station_store::Store, TurnOwner) {
+  let dir = station_sys::tmpdir() + "/sf-cap-choice-" + station_sys::random_hex(8).unwrap_or("x")
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let share = "\"share\":{\"id\":\"s\",\"host\":\"remote\",\"borrowed\":true},"
+  let extra = if alias { "{\"id\":\"alias\",\"name\":\"alias\",\"runtime\":\"claude\",\"home\":\"alias\",\"models\":[\"opus\"],\"access\":{\"kind\":\"subscription\"}}," } else { "" }
+  let cfg = "{\"profiles\":[" + extra +
+  "{" + (if borrowed == "cc" { share } else { "" }) + "\"id\":\"cc\",\"name\":\"A\",\"runtime\":\"claude\",\"home\":\"cc\",\"models\":[\"opus\"],\"maxConcurrentSessions\":" + limit.to_string() + ",\"newAccountProtection\":true,\"access\":{\"kind\":\"subscription\"}}," +
+  "{" + (if borrowed == "cc2" { share } else { "" }) + "\"id\":\"cc2\",\"name\":\"B\",\"runtime\":\"claude\",\"home\":\"cc2\",\"models\":[\"opus\"],\"maxConcurrentSessions\":1,\"access\":{\"kind\":\"subscription\"}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes()), "write config")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(store.db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,profile_pinned,model,workspace,token,created_at,last_active_at,ws,runtime_session_id) VALUES('chat','ember','chat','claude','cc',0,'opus','/w','tok',1,1,'W1','rs');" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','C','100.1','chat',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat','ember',1);" +
+    "INSERT INTO turns(id,session_key,kind,outcome,profile,thread,started_at,ended_at) VALUES('first','chat','message','completed','cc',1,10,50);" +
+    "INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,1,'message','100.2','person','lin@example.com','continue',60);" +
+    "INSERT INTO deliveries(thread,n,session) VALUES(1,1,'chat');",
+  ).is_ok(), "seed")
+  debug_assert(station_store::ran_in(store.db, "chat", "rs", Some("cc"), 20L).is_ok(), "runtime session")
+  let owner = wt_test_owner(dir)
+  owner.active.set("busy", nac_fake_running("cc", "busy", 1L))
+  (store, owner)
+}
+
+fn cap_row(db : sql_db::Db) -> Map[String, base_codec::Json] { ma_row(db, "SELECT * FROM sessions WHERE key='chat'") }
+
+fn cap_close(store : station_store::Store, owner : TurnOwner) -> Unit {
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(owner.data)
+}
+
+fn cap_reply(db : sql_db::Db) -> Unit {
+  debug_assert(db.exec("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(1,3,'message','100.3','person','lin@example.com','also this',110); INSERT INTO deliveries(thread,n,session) VALUES(1,3,'chat');").is_ok(), "reply")
+}
+
+test "cap choice: a reply waits through restart and both messages run once on the original account" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "existing conversation stays queued")
+  let paused = ma_row(db, "SELECT t.profile,t.about_thread,t.about_n,e.notice FROM turns t JOIN entries e ON e.thread=t.about_thread AND e.n=t.about_n AND e.ts=t.about_ts WHERE t.detail='other: session_cap'")
+  debug_assert(text_column(paused, "profile") == "cc" && int_column(paused, "about_thread") == 1L && int_column(paused, "about_n") == 2L, "bound pause")
+  debug_assert(cap_offered(paused) && text_column(paused, "notice").contains("accountCapProtectionChoice"), "protection choice")
+  let after = wt_test_owner(owner.data)
+  after.active.set("busy", nac_fake_running("cc", "busy", 1L))
+  debug_assert(nac_run_deliver(db, after, 105L).length() == 0, "restart still full")
+  debug_assert(int_column(ma_row(db, "SELECT count(*) AS c FROM turns"), "c") == 2L, "same pause, no duplicate")
+  cap_reply(db)
+  debug_assert(nac_run_deliver(db, after, 120L).length() == 0 && cap_admitted(db, "chat") == "", "reply neither moves nor jumps")
+  let _ = after.active.remove("busy")
+  let prompts : Array[String] = []
+  debug_assert(nac_run_deliver(db, after, 130L, prompts=prompts).length() == 1 && after.active["chat"].profile == "cc", "owner released")
+  debug_assert(prompts.length() == 1 && prompts[0].contains("continue") && prompts[0].contains("also this"), "both messages together")
+  let _ = after.active.remove("chat")
+  debug_assert(nac_run_deliver(db, after, 140L).length() == 0 && !request_cap_choice(db, after, cap_row(db), "chat", 1L, 2L), "no replay")
+  cap_close(store, owner)
+}
+
+test "cap choice: context seeks only turns ending within this runtime session" {
+  for scale in [1, 3] {
+    let (store, owner) = cap_example()
+    let db = store.db
+    let others = (200 * scale).to_string()
+    let earlier = (1000 * scale).to_string()
+    debug_assert(db.exec(
+      "DELETE FROM turns; UPDATE runtime_sessions SET at=10000; " +
+      "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat','old','cc',0,'claude');" +
+      "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<" + earlier + ") " +
+      "INSERT INTO turns(id,session_key,kind,profile,started_at,ended_at,outcome) SELECT 'old-'||i,'chat','input','cc',10000-i,10000-i,'completed' FROM seq;" +
+      "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i+1<" + others + ") " +
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,runtime_session_id) " +
+      "SELECT 'other-'||i,'ember','chat','claude','cc','/w','other-'||i,0,0,'rs' FROM seq;" +
+      "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) SELECT key,'rs','cc',10000,'claude' FROM sessions WHERE key LIKE 'other-%';" +
+      "INSERT INTO turns(id,session_key,kind,profile,started_at,ended_at,outcome) " +
+      "SELECT key,key,'input','cc',10000+CAST(substr(key,7) AS INTEGER),10000+CAST(substr(key,7) AS INTEGER),'completed' FROM sessions WHERE key LIKE 'other-%';" +
+      "INSERT INTO turns(id,session_key,kind,profile,started_at,ended_at,outcome,detail) VALUES('queued','chat','input','cc',10001,10001,'failed','other: session_cap')",
+    ).is_ok(), "seed " + others + " unrelated sessions and " + earlier + " earlier turns")
+    let row = cap_row(db)
+    let check = fn(expected : Bool) -> Unit {
+      debug_assert(cap_has_context(db, row, "chat", "cc") == expected, "current transcript only at scale " + scale.to_string())
+      let plan = aaa_explain(db, CAP_CONTEXT_SQL, [sql_db::row_val(row, "key"), sql_db::row_val(row, "profile"), sql_db::row_val(row, "runtime_session_id"), sql_db::row_val(row, "runtime")])
+      debug_assert(plan.contains("SEARCH s ") && plan.contains("SEARCH r ") && plan.contains("SEARCH prior ") && plan.contains("(session_key=?)") && plan.contains("SEARCH t USING INDEX turns_by_end (session_key=? AND ended_at>?)") && !plan.contains("SCAN") && !plan.contains("TEMP B-TREE"), "bounded context seek: " + plan)
+    }
+    check(false)
+    debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,profile,started_at,ended_at,outcome) VALUES('first','chat','input','cc',10000,10000,'completed')").is_ok(), "first turn at inclusive boundary")
+    check(true)
+    debug_assert(db.exec("UPDATE runtime_sessions SET at=10001 WHERE session_key='chat' AND id='rs'").is_ok(), "move boundary past first turn")
+    check(false)
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: imported transcripts wait at eight of eight until release or an explicit switch" {
+  for setup in ["DELETE FROM runtime_sessions; UPDATE sessions SET cwd='/work'", "DELETE FROM runtime_sessions", "UPDATE sessions SET cwd='/work'"] {
+    for action in ["release", "switch", "release before processing"] {
+      let (store, owner) = cap_example(limit=8)
+      let db = store.db
+      debug_assert(db.exec("DELETE FROM turns; " + setup).is_ok(), "import " + setup)
+      for i in 1..<8 { owner.active.set("s" + i.to_string(), nac_fake_running("cc", "s" + i.to_string(), 1L)) }
+      debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && has_pending_delivery(db, "chat"), "keep imported input")
+      let paused = match owner.failover.cap_queue.get("chat") { Some(i) => i; None => panic("missing pause") }
+      debug_assert(paused.profile_id == "cc" && paused.offered && paused.active == 8 && paused.cap == 8, "original account at capacity")
+      debug_assert(cap_offered(ma_row(db, "SELECT notice FROM entries WHERE thread=1 AND n=2")), "choice offered")
+      if action != "release" {
+        debug_assert(request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "explicit request")
+      }
+      if action == "switch" {
+        debug_assert(nac_run_deliver(db, owner, 110L).length() == 1 && owner.active["chat"].profile == "cc2", "switched")
+        debug_assert(ran_on(db, "chat", "rs", "") == "cc", "old transcript source recorded")
+      } else {
+        let _ = owner.active.remove("busy")
+        debug_assert(nac_run_deliver(db, owner, 110L).length() == 1 && owner.active["chat"].profile == "cc", "resumed")
+        debug_assert(text_column(cap_row(db), "runtime_session_id") == "rs", "same transcript")
+      }
+      let changes = int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%runAccountChanged%'"), "c")
+      debug_assert(changes == (if action == "switch" { 1L } else { 0L }) && !has_pending_delivery(db, "chat"), "one delivery and a notice only on switching")
+      let _ = owner.active.remove("chat")
+      debug_assert(nac_run_deliver(db, owner, 120L).length() == 0 && !owner.failover.cap_queue.is_queued("chat"), "no replay")
+      cap_close(store, owner)
+    }
+  }
+}
+
+test "cap choice: an interrupted first open preserves the sole imported id without a directory" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(db.exec("DELETE FROM turns; DELETE FROM runtime_sessions").is_ok(), "unopened import")
+  runtime_session_opening(db, "chat", cap_row(db), 70L)
+  let source = ma_row(db, "SELECT profile IS NULL AS unknown FROM runtime_sessions WHERE session_key='chat' AND id='rs'")
+  debug_assert(int_column(source, "unknown") == 1L, "opening recorded no profile")
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && has_pending_delivery(db, "chat"), "wait on A before any completed turn")
+  debug_assert(cap_offered(ma_row(db, "SELECT notice FROM entries WHERE thread=1 AND n=2")), "offer a choice")
+  let _ = owner.active.remove("busy")
+  debug_assert(nac_run_deliver(db, owner, 110L).length() == 1 && owner.active["chat"].profile == "cc" && text_column(cap_row(db), "runtime_session_id") == "rs", "resume same transcript")
+  cap_close(store, owner)
+}
+
+test "cap choice: an import cannot override a conflicting source and a recorded warm start still spills" {
+  for setup in ["UPDATE sessions SET cwd='/work',runtime_session_id=NULL", "UPDATE sessions SET cwd='/work'; UPDATE runtime_sessions SET profile='other'", "UPDATE sessions SET cwd='/work'; UPDATE runtime_sessions SET runtime='codex'", "UPDATE runtime_sessions SET profile=NULL; INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat','prior','cc',0,'claude')", "UPDATE runtime_sessions SET profile='cc'"] {
+    let (store, owner) = cap_example(limit=8)
+    let db = store.db
+    debug_assert(db.exec("DELETE FROM turns; " + setup).is_ok(), "setup " + setup)
+    for i in 1..<8 { owner.active.set("s" + i.to_string(), nac_fake_running("cc", "s" + i.to_string(), 1L)) }
+    debug_assert(nac_run_deliver(db, owner, 100L).length() == 1 && owner.active["chat"].profile == "cc2", "no matching transcript " + setup)
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: consecutive refusals tell once and a later click can switch" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued")
+  owner.active.set("other", nac_fake_running("cc2", "other", 2L))
+  for now in [110L, 120L] {
+    debug_assert(request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "retry")
+    debug_assert(nac_run_deliver(db, owner, now).length() == 0 && has_pending_delivery(db, "chat"), "still queued")
+  }
+  debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%accountCapChoiceUnavailable%'"), "c") == 1L, "one refusal")
+  let _ = owner.active.remove("other")
+  debug_assert(nac_run_deliver(db, owner, 130L).length() == 0, "no deferred authorization")
+  debug_assert(request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "try after release")
+  debug_assert(nac_run_deliver(db, owner, 140L).length() == 1 && owner.active["chat"].profile == "cc2", "later click succeeds")
+  cap_close(store, owner)
+}
+
+test "cap choice: a restored ordinary pause needs a new reply even if another account is now free" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  owner.active.set("other", nac_fake_running("cc2", "other", 2L))
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "both full")
+  let notice = text_column(ma_row(db, "SELECT notice FROM entries WHERE thread=1 AND n=2"), "notice")
+  debug_assert(notice.contains("accountCapProtectionPaused"), "ordinary pause")
+  let after = wt_test_owner(owner.data)
+  after.active.set("busy", nac_fake_running("cc", "busy", 1L))
+  for now in [102L, 104L, 106L] {
+    debug_assert(nac_run_deliver(db, after, now).length() == 0 && after.failover.cap_queue.is_queued("chat"), "original input stays queued")
+    debug_assert(cap_admitted(db, "chat") == "" && has_pending_delivery(db, "chat"), "no forced admission")
+    debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries"), "c") == 2L, "no new notice")
+  }
+  cap_reply(db)
+  let prompts : Array[String] = []
+  debug_assert(nac_run_deliver(db, after, 120L, prompts=prompts).length() == 1 && after.active["chat"].profile == "cc" && cap_admitted(db, "chat") == "cc", "new reply jumps on A")
+  debug_assert(prompts.length() == 1 && prompts[0].contains("continue") && prompts[0].contains("also this") && !has_pending_delivery(db, "chat"), "both delivered together")
+  cap_close(store, owner)
+}
+
+test "cap choice: a mismatched notice timestamp cannot authorize a switch even after restart" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued")
+  debug_assert(db.exec("UPDATE turns SET about_ts='wrong' WHERE detail='other: session_cap'").is_ok(), "stale about")
+  let row = cap_row(db)
+  debug_assert(!request_cap_choice(db, owner, row, "chat", 1L, 2L), "same thread and seq are insufficient")
+  let after = wt_test_owner(owner.data)
+  after.active.set("busy", nac_fake_running("cc", "busy", 1L))
+  debug_assert(nac_run_deliver(db, after, 105L).length() == 0, "still queued")
+  let restored = match after.failover.cap_queue.get("chat") { Some(i) => i; None => panic("missing pause") }
+  debug_assert(!restored.offered && !request_cap_choice(db, after, row, "chat", 1L, 2L), "stale notice not restored")
+  debug_assert(nac_run_deliver(db, after, 110L).length() == 0 && after.failover.cap_queue.is_queued("chat") && cap_admitted(db, "chat") == "", "stale notice cannot force admission")
+  cap_close(store, owner)
+}
+
+test "cap choice: a suspended turn keeps its place until the same notice can switch once" {
+  for carry in [false, true] {
+    let (store, owner) = cap_example()
+    let db = store.db
+    debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued")
+    let queue = owner.failover.cap_queue
+    let paused = match queue.get("chat") { Some(i) => i; None => panic("missing pause") }
+    let launch = failover_launch(cap_row(db), nac_fake_running("cc", "chat", 1L), [], None)
+    if carry {
+      owner.failover.pending_afresh_carry.set("chat", ("job", launch))
+    } else {
+      owner.failover.pending_borrowed_failover.set("chat", launch)
+    }
+    debug_assert(!request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "suspended turn blocks the choice")
+    let kept = match queue.get("chat") { Some(i) => i; None => panic("lost queue position") }
+    debug_assert(queue.len() == 1 && kept.turn == paused.turn && kept.choice.is_none(), "same pause, no deferred choice")
+    debug_assert(text_column(cap_row(db), "profile") == "cc" && has_pending_delivery(db, "chat"), "original account and input")
+    let _ = owner.failover.pending_afresh_carry.remove("chat")
+    let _ = owner.failover.pending_borrowed_failover.remove("chat")
+    debug_assert(request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "same notice now accepted")
+    debug_assert(nac_run_deliver(db, owner, 110L).length() == 1 && owner.active["chat"].profile == "cc2", "switched")
+    let _ = owner.active.remove("chat")
+    debug_assert(!request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L) && nac_run_deliver(db, owner, 120L).length() == 0, "no replay")
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: only the latest bound request switches with original pending input" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued")
+  let row = cap_row(db)
+  debug_assert(!request_cap_choice(db, owner, row, "chat", 2L, 2L) && !request_cap_choice(db, owner, row, "chat", 1L, 3L), "wrong about")
+  debug_assert(request_cap_choice(db, owner, row, "chat", 1L, 2L) && !request_cap_choice(db, owner, row, "chat", 1L, 2L), "one request")
+  let prompts : Array[String] = []
+  debug_assert(nac_run_deliver(db, owner, 110L, prompts=prompts).length() == 1 && owner.active["chat"].profile == "cc2", "normal delivery on B")
+  debug_assert(prompts.length() == 1 && prompts[0].contains("continue") && !has_pending_delivery(db, "chat"), "original message consumed")
+  debug_assert(cap_admitted(db, "chat") == "" && !owner.failover.cap_queue.is_queued("chat"), "no forced admission")
+  let (note, resume, plan, prompt) = build_turn_prompt(db, owner, cap_row(db), "chat", prompts[0], false)
+  debug_assert(note.is_some() && resume == "" && text_column(plan, "runtime_session_id") == "" && prompt.contains("session_history with chat chat") && prompt.contains("continue"), "a returning chat starts fresh with read-back instructions")
+  debug_assert(!request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "stale click")
+  debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%runAccountChanged%'"), "c") == 1L, "one switch notice")
+  debug_assert(!candidate_health_at(db, "cc", Some(owner), 115L).spent, "old profile not spent")
+  cap_close(store, owner)
+}
+
+test "cap choice: last slot lost, stopped and stale profile keep the original notice harmless" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued")
+  let row = cap_row(db)
+  debug_assert(request_cap_choice(db, owner, row, "chat", 1L, 2L), "accepted")
+  owner.active.set("other", nac_fake_running("cc2", "other", 2L))
+  debug_assert(nac_run_deliver(db, owner, 110L).length() == 0 && owner.failover.cap_queue.is_queued("chat") && has_pending_delivery(db, "chat"), "B filled, still waiting")
+  debug_assert(text_column(cap_row(db), "profile") == "cc" && cap_admitted(db, "chat") == "", "unchanged")
+  debug_assert(text_column(ma_row(db, "SELECT notice FROM entries WHERE n=3"), "notice").contains("accountCapChoiceUnavailable"), "told once")
+  debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%runAccountChanged%'"), "c") == 0L, "no switch notice")
+  let _ = owner.active.remove("other")
+  debug_assert(nac_run_deliver(db, owner, 120L).length() == 0, "no deferred permission")
+  debug_assert(db.exec("UPDATE sessions SET profile='cc2'").is_ok() && !request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "different profile")
+  debug_assert(db.exec("UPDATE sessions SET profile='cc'").is_ok() && stop_waiting_session(db, owner, "chat"), "stop")
+  debug_assert(!request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "stopped")
+  cap_close(store, owner)
+}
+
+test "cap choice: warm first turn spills, and a pinned, aliased or restricted backup offers no switch" {
+  for setup in ["DELETE FROM turns", "UPDATE runtime_sessions SET profile='elsewhere'", "UPDATE runtime_sessions SET runtime='codex'", "UPDATE sessions SET profile_pinned=1", "UPDATE sessions SET profiles='[\"cc\"]'", "INSERT INTO profile_status(profile,check_json) VALUES('cc','{\"state\":\"ok\",\"account\":\"same\"}'),('cc2','{\"state\":\"ok\",\"account\":\"same\"}')"] {
+    let (store, owner) = cap_example()
+    let db = store.db
+    debug_assert(db.exec(setup).is_ok(), "seed " + setup)
+    let started = nac_run_deliver(db, owner, 100L)
+    if setup == "DELETE FROM turns" || setup.starts_with("UPDATE runtime_sessions") {
+      debug_assert(started.length() == 1 && owner.active["chat"].profile == "cc2", "no existing context " + setup)
+    } else {
+      debug_assert(started.length() == 0 && !cap_offered(ma_row(db, "SELECT notice FROM entries WHERE n=2")), "ordinary pause " + setup)
+      debug_assert(!request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "not offered")
+    }
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: a real owner grant alone confirms a borrowed slot" {
+  let b = Borrowing::new(None)
+  for reply in ["{\"ok\":true,\"fallback\":true}", "{\"ok\":false,\"capped\":true}", "{}", "{\"ok\":true}"] {
+    b.slot_ready.set("chat", ("borrowed", Ok(reply)))
+    debug_assert(b.confirmed_slot("chat", "borrowed") == (reply == "{\"ok\":true}"), "owner answer " + reply)
+    debug_assert(!b.confirmed_slot("chat", "other"), "wrong account")
+  }
+}
+
+test "cap choice: old source without profile and an unrelated failure keep the original context" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(db.exec("UPDATE runtime_sessions SET profile=NULL; INSERT INTO turns(id,session_key,kind,outcome,thread,started_at,ended_at) VALUES('later','chat','message','failed',1,55,58)").is_ok(), "legacy history")
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && cap_offered(ma_row(db, "SELECT notice FROM entries WHERE n=2")), "earlier actual turn wins")
+  let body = "{\"thread\":1,\"seq\":2}"
+  debug_assert(retry_failed_preflight(db, owner, "chat", body).is_ok(), "current pause")
+  debug_assert(db.exec("UPDATE sessions SET profile='cc2'").is_ok() && retry_failed_preflight(db, owner, "chat", body).is_err(), "old retry cannot jump on B")
+  debug_assert(db.exec("UPDATE sessions SET profile='cc'").is_ok(), "restore")
+  owner.failover.cap_queue.force_jump("chat", profile="cc")
+  debug_assert(nac_run_deliver(db, owner, 110L).length() == 1 && owner.active["chat"].profile == "cc" && cap_admitted(db, "chat") == "cc", "retry jumps only on A")
+  cap_close(store, owner)
+}
+
+fn cap_answer(owner : TurnOwner, id : String, raw : String, now : Int64) -> Unit {
+  let ch : Channel[Result[String,String]] = Channel::new(1)
+  owner.borrow.slot_asking.set("chat", (id, ch))
+  let _ = ch.send(Ok(raw))
+  debug_assert(owner.borrow.drain_slots(now), "owner answer")
+}
+
+test "cap choice: a borrowed follow-up waits for its original account when the owner is full" {
+  for kind in ["nudge", "title"] {
+    let (store, owner) = cap_example(borrowed="cc")
+    let db = store.db
+    let _ = owner.active.remove("busy")
+    let engine = r2_test_engine(owner.data, owner.events)
+    r2_seed_turn(db, "chat", "follow", "cc", kind, 80L)
+    let starts : Array[String] = []
+    let on_start = fn(row : Map[String, base_codec::Json], turn : String, prompt : String, tried : Array[String]) -> Result[Unit, String] {
+      let id = text_column(row, "profile")
+      starts.push(prompt)
+      owner.borrow.take_slot("chat", id)?
+      let run = r2_make_run(id, turn, tried)
+      run.thread_id = 0L
+      owner.active.set("chat", run)
+      Ok(())
+    }
+    let result = if kind == "nudge" {
+      jno_must_run(db, "UPDATE sessions SET running=1 WHERE key='chat'", [])
+      let run = r2_make_run("cc", "first", ["cc"])
+      run.thread_id = 1L
+      run.trigger_ts = "100.1"
+      start_nudge_with(None, None, engine, db, owner, "chat", cap_row(db), "follow", station_drivers::NUDGE, run, 80L, on_start=Some(on_start))
+    } else {
+      start_title_with(None, None, engine, db, owner, "chat", cap_row(db), "follow", "CHAT/chat", 1L, "100.1", 80L, on_start=Some(on_start))
+    }
+    debug_assert(result.is_ok(), kind + " accepted")
+    let launch = match owner.failover.pending_borrowed_failover.get("chat") { Some(p) => p; None => panic("missing " + kind) }
+    let words = if kind == "nudge" { station_drivers::NUDGE } else { name_untitled_words("CHAT/chat") }
+    debug_assert(text_column(launch.row, "profile") == "cc" && launch.turn == "follow" && launch.prompt == user_line(words), kind + " account, turn and prompt")
+    debug_assert(launch.thread_id == 1L && launch.trigger_ts == "100.1", kind + " thread and trigger")
+    cap_answer(owner, "cc", "{\"ok\":false,\"capped\":true}", 90L)
+    settle_borrowed_failover_waiters(None, None, engine, db, owner, 100L)
+    settle_borrowed_failover_waiters(None, None, engine, db, owner, 110L)
+    let row = cap_row(db)
+    let profile = text_column(row, "profile")
+    debug_assert(profile == "cc", "expected original profile cc, got " + profile)
+    debug_assert(text_column(row, "runtime_session_id") == "rs" && has_pending_delivery(db, "chat"), "context and delivery preserved")
+    debug_assert(starts.length() == 0 && !owner.active.contains("chat") && !owner.borrow.slot_held.contains("chat"), "no early start or slot")
+    let waiting = match owner.failover.pending_borrowed_failover.get("chat") { Some(p) => p; None => panic("lost " + kind) }
+    debug_assert(waiting.turn == launch.turn && text_column(waiting.row, "profile") == "cc", "same " + kind + " suspended")
+    cap_answer(owner, "cc", "{\"ok\":true}", 120L)
+    owner.borrow.lent.set(lend_key("cc", "W1"), Ok(""))
+    settle_borrowed_failover_waiters(None, None, engine, db, owner, 130L)
+    settle_borrowed_failover_waiters(None, None, engine, db, owner, 140L)
+    debug_assert(starts == [launch.prompt] && !has_suspended_turn(owner, "chat"), "original prompt started once")
+    let active = owner.active["chat"]
+    debug_assert(active.profile == "cc" && active.turn == launch.turn && owner.borrow.slot_held.get("chat") == Some("cc"), "same account, turn and slot")
+    debug_assert(active.thread_id == launch.thread_id && active.trigger_ts == launch.trigger_ts, "original thread and trigger")
+    debug_assert(has_pending_delivery(db, "chat") && text_column(cap_row(db), "runtime_session_id") == "rs", kind + " leaves the next message pending")
+    owner.borrow.release_slot("chat")
+    let _ = owner.active.remove("chat")
+    engine.close()
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: a remote rejection waits on the same account until its owner grants a retry" {
+  let (store, owner) = cap_example(borrowed="cc")
+  let db = store.db
+  let _ = owner.active.remove("busy")
+  cap_answer(owner, "cc", "{\"ok\":false,\"capped\":true}", 90L)
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "owner refused after pick")
+  let paused = match owner.failover.cap_queue.get("chat") { Some(i) => i; None => panic("missing queue") }
+  debug_assert(paused.active == 1 && paused.cap == 1, "legacy refusal uses the configured limit")
+  debug_assert(nac_run_deliver(db, owner, 105L).length() == 0 && owner.borrow.is_slot_capped(105L, "chat", "cc"), "no repeated ask")
+  owner.borrow.slot_capped.clear()
+  cap_answer(owner, "cc", "{\"ok\":true,\"fallback\":true}", 110L)
+  debug_assert(nac_run_deliver(db, owner, 115L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "fallback cannot start it")
+  owner.borrow.slot_capped.clear()
+  cap_answer(owner, "cc", "{\"ok\":true}", 120L)
+  debug_assert(nac_run_deliver(db, owner, 125L).length() == 1 && owner.active["chat"].profile == "cc" && cap_admitted(db, "chat") == "", "owner opened")
+  cap_close(store, owner)
+}
+
+test "cap choice: a borrowed pause survives restart and timeout before any slot snapshot" {
+  for configured in [false, true] {
+    let (store, owner) = cap_example(borrowed="cc")
+    let db = store.db
+    let _ = owner.active.remove("busy")
+    if !configured {
+      let path = owner.data + "/config.json"
+      let cfg = match station_sys::read_file_strict(path) { Ok(b) => b.to_string(); Err(_) => panic("config") }
+      debug_assert(station_sys::write_file_atomic(path, cfg.split("\"maxConcurrentSessions\":1,").join("").to_bytes()), "no configured cap")
+    }
+    let config = match failover_disk_json(None, owner.data + "/config.json") { Ok(c) => c; Err(e) => panic(e) }
+    debug_assert(cap_any_configured(owner.borrow.slots_snapshot(), config) == configured, "exercise both fast paths")
+    cap_answer(owner, "cc", "{\"ok\":false,\"capped\":true,\"active\":8,\"cap\":8}", 90L)
+    debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "owner capped")
+    let after = wt_test_owner(owner.data)
+    cap_answer(after, "cc", "{\"ok\":true,\"fallback\":true}", 110L)
+    debug_assert(nac_run_deliver(db, after, 115L).length() == 0 && has_pending_delivery(db, "chat"), "timeout cannot admit after restart")
+    let restored = match after.failover.cap_queue.get("chat") { Some(i) => i; None => panic("missing restored queue") }
+    debug_assert(restored.offered && restored.profile_id == "cc" && restored.active == 8 && restored.cap == 8, "restore the original notice")
+    debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries"), "c") == 2L && cap_admitted(db, "chat") == "", "no repost or forced admission")
+    cap_answer(after, "cc", "{\"ok\":true}", 120L)
+    let prompts : Array[String] = []
+    debug_assert(nac_run_deliver(db, after, 125L, prompts=prompts).length() == 1 && after.active["chat"].profile == "cc", "real grant")
+    debug_assert(prompts.length() == 1 && prompts[0].contains("continue") && !has_pending_delivery(db, "chat") && !after.failover.cap_queue.is_queued("chat"), "one original delivery")
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: lost remote target keeps the input for a later explicit request" {
+  let (store, owner) = cap_example(borrowed="cc2")
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued")
+  let row = cap_row(db)
+  debug_assert(request_cap_choice(db, owner, row, "chat", 1L, 2L), "accepted")
+  let ch : Channel[Result[String,String]] = Channel::new(1)
+  owner.borrow.slot_asking.set("chat", ("cc2", ch))
+  debug_assert(nac_run_deliver(db, owner, 105L).length() == 0 && text_column(cap_row(db), "profile") == "cc", "nothing committed yet")
+  let _ = ch.send(Ok("{\"ok\":false,\"capped\":true}"))
+  debug_assert(owner.borrow.drain_slots(110L), "owner refused")
+  debug_assert(nac_run_deliver(db, owner, 115L).length() == 0 && has_pending_delivery(db, "chat") && text_column(cap_row(db), "profile") == "cc", "still on A")
+  debug_assert(request_cap_choice(db, owner, row, "chat", 1L, 2L), "fresh request")
+  cap_answer(owner, "cc2", "{\"ok\":true}", 120L)
+  debug_assert(nac_run_deliver(db, owner, 125L).length() == 1 && owner.active["chat"].profile == "cc2" && !has_pending_delivery(db, "chat"), "one normal start on B")
+  cap_close(store, owner)
+}
+
+test "cap choice: only a confirmed warm first turn can omit read-back instructions" {
+  for setup in [
+    "DELETE FROM turns WHERE id='current'",
+    "INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('chat','prior','cc',1,'claude')",
+    "UPDATE runtime_sessions SET runtime='codex'",
+    "UPDATE sessions SET cwd='/work'",
+  ] {
+    let (store, owner) = cap_example()
+    let db = store.db
+    debug_assert(db.exec("DELETE FROM turns; UPDATE sessions SET profile='cc2'; INSERT INTO turns(id,session_key,kind,profile,started_at) VALUES('current','chat','message','cc2',100); " + setup).is_ok(), "setup " + setup)
+    let (_, resume, _, prompt) = build_turn_prompt(db, owner, cap_row(db), "chat", user_line("continue"), false, turn="current")
+    debug_assert(resume == "" && prompt.contains("session_history with chat chat"), "keep read-back for " + setup)
+    cap_close(store, owner)
+  }
+}
+
+fn cap_warm_prompt(active : Int) -> Unit {
+  let (store, owner) = cap_example(limit=8)
+  let db = store.db
+  debug_assert(db.exec("DELETE FROM turns").is_ok(), "warm start only")
+  for i in 1..<active { owner.active.set("s" + i.to_string(), nac_fake_running("cc", "s" + i.to_string(), 1L)) }
+  let prompts : Array[String] = []
+  debug_assert(nac_run_deliver(db, owner, 100L, prompts=prompts).length() == 1 && owner.active["chat"].profile == "cc2", "first message on B")
+  // start_runner builds the prompt after the current turn has been inserted.
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,kind,profile,started_at) VALUES('current','chat','message','cc2',100)").is_ok(), "current turn")
+  let row = cap_row(db)
+  debug_assert(text_column(row, "runtime_session_id") == "rs" && ran_on(db, "chat", "rs", "") == "cc", "keep A's source")
+  let (note, resume, plan, prompt) = build_turn_prompt(db, owner, row, "chat", prompts[0], false, turn="current")
+  debug_assert(note.is_some() && resume == "" && text_column(plan, "runtime_session_id") == "", "open fresh on B")
+  debug_assert(prompt == prompts[0] && prompt.contains("continue"), "nothing to read back: " + prompt)
+  cap_close(store, owner)
+}
+
+test "cap choice: a warm first message at seven of eight starts without a history prompt" {
+  cap_warm_prompt(7)
+}
+
+test "cap choice: a warm first message at eight of eight starts without a history prompt" {
+  cap_warm_prompt(8)
+}
+
+test "cap choice: an inherited last slot moves only a warm first message, never a returning or reconfigured chat" {
+  for setup in [
+    "DELETE FROM turns",
+    "DELETE FROM turns; UPDATE sessions SET runtime_session_id=NULL",
+    "DELETE FROM turns; UPDATE sessions SET cwd='/project'",
+    "DELETE FROM turns; DELETE FROM runtime_sessions",
+    "DELETE FROM turns; UPDATE runtime_sessions SET profile=NULL",
+    "DELETE FROM turns; UPDATE runtime_sessions SET profile='elsewhere'",
+    "UPDATE runtime_sessions SET profile='elsewhere'",
+    "UPDATE sessions SET profile_pinned=1; DELETE FROM turns",
+    "UPDATE sessions SET profiles='[\"cc\"]'; DELETE FROM turns",
+    "SELECT 1",
+  ] {
+    let (store, owner) = cap_example(limit=2)
+    let db = store.db
+    debug_assert(db.exec(setup).is_ok(), "prepare " + setup)
+    let expected = if setup == "DELETE FROM turns" || setup == "DELETE FROM turns; UPDATE sessions SET runtime_session_id=NULL" { "cc2" } else { "cc" }
+    debug_assert(nac_run_deliver(db, owner, 100L).length() == 1 && owner.active["chat"].profile == expected, "inherited profile " + setup)
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: an alias outside the allowed list counts on creation and again when six of eight becomes seven" {
+  let (store, owner) = cap_example(limit=8, alias=true)
+  let db = store.db
+  debug_assert(db.exec("DELETE FROM turns; UPDATE sessions SET profiles='[\"cc\",\"cc2\"]'; INSERT INTO profile_status(profile,check_json) VALUES('cc','{\"state\":\"ok\",\"account\":\"same\"}'),('alias','{\"state\":\"ok\",\"account\":\"same\"}')").is_ok(), "aliases")
+  for i in 1..<7 { owner.active.set("s" + i.to_string(), nac_fake_running("alias", "s" + i.to_string(), 1L)) }
+  let cfg = match failover_disk_json(None, owner.data + "/config.json") { Ok(c) => c; Err(e) => panic(e) }
+  let pick = select_profile_with_config(None, db, owner, cfg, Some("W1"), 95L, "claude", Some("opus"), Some("W1"), ["cc", "cc2"], [], true, new_chat=true)
+  debug_assert(match pick { Ok(p) => p.id == "cc2"; Err(_) => false }, "creation counts the alias")
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 1 && owner.active["chat"].profile == "cc2", "inherited profile rechecked")
+  cap_close(store, owner)
+}
+
+test "cap choice: a click before the first delivery after restart restores only the bound notice" {
+  let (store, owner) = cap_example()
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "queued")
+  let after = wt_test_owner(owner.data)
+  after.active.set("busy", nac_fake_running("cc", "busy", 1L))
+  let row = cap_row(db)
+  debug_assert(!request_cap_choice(db, after, row, "chat", 1L, 1L) && after.failover.cap_queue.len() == 0, "wrong click restores nothing")
+  debug_assert(request_cap_choice(db, after, row, "chat", 1L, 2L) && after.failover.cap_queue.len() == 1, "early click restores only this pause")
+  debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries"), "c") == 2L, "no extra notice")
+  debug_assert(nac_run_deliver(db, after, 110L).length() == 1 && after.active["chat"].profile == "cc2" && !has_pending_delivery(db, "chat"), "original batch on B")
+  cap_close(store, owner)
+}
+
+test "cap choice: a remote denial carries the owner's counts and protection" {
+  let (store, owner) = cap_example(borrowed="cc")
+  let db = store.db
+  let _ = owner.active.remove("busy")
+  cap_answer(owner, "cc", "{\"ok\":false,\"capped\":true,\"active\":8,\"cap\":8,\"protection\":true}", 90L)
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0, "denied")
+  let notice = text_column(ma_row(db, "SELECT notice FROM entries WHERE n=2"), "notice")
+  debug_assert(notice.contains("accountCapProtectionChoice") && notice.contains("\"active\":8") && notice.contains("\"cap\":8"), "actual counts: " + notice)
+  cap_close(store, owner)
+}
+
+test "cap choice: a locally full account needs no RPC and cannot use a grant arriving late" {
+  let (store, owner) = cap_example(borrowed="cc")
+  let db = store.db
+  debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && owner.failover.cap_queue.is_queued("chat"), "local queue")
+  debug_assert(!owner.borrow.slot_asking.contains("chat") && !owner.borrow.slot_capped.contains("chat"), "no claim or fallback")
+  cap_answer(owner, "cc", "{\"ok\":true}", 110L)
+  debug_assert(nac_run_deliver(db, owner, 115L).length() == 0 && !owner.borrow.slot_ready.contains("chat"), "late grant released")
+  let _ = owner.active.remove("busy")
+  cap_answer(owner, "cc", "{\"ok\":true,\"fallback\":true,\"unsupported\":true}", 120L)
+  debug_assert(nac_run_deliver(db, owner, 125L).length() == 1 && owner.active["chat"].profile == "cc", "legacy local opening resumes A")
+  cap_close(store, owner)
+}
+
+test "cap choice: only explicit lack of slot support permits a local-only move" {
+  for legacy in [false, true] {
+    let (store, owner) = cap_example(borrowed="cc2")
+    let db = store.db
+    debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "choice")
+    cap_answer(owner, "cc2", if legacy { "{\"ok\":true,\"fallback\":true,\"unsupported\":true}" } else { "{\"ok\":true,\"fallback\":true}" }, 105L)
+    let started = nac_run_deliver(db, owner, 110L)
+    if legacy {
+      debug_assert(started.length() == 1 && owner.active["chat"].profile == "cc2", "legacy target")
+    } else {
+      debug_assert(started.length() == 0 && owner.failover.cap_queue.is_queued("chat") && has_pending_delivery(db, "chat"), "timeout stays on A")
+    }
+    cap_close(store, owner)
+  }
+}
+
+test "cap choice: a refused B and all its aliases are skipped for C in the same request" {
+  for failure in ["slot", "lend"] {
+    let (store, owner) = cap_example(borrowed="cc2")
+    let db = store.db
+    debug_assert(db.exec("INSERT INTO profile_status(profile,check_json) VALUES('cc2','{\"state\":\"ok\",\"account\":\"same\"}'),('alias','{\"state\":\"ok\",\"account\":\"same\"}')").is_ok(), "account identities")
+    debug_assert(nac_run_deliver(db, owner, 100L).length() == 0 && request_cap_choice(db, owner, cap_row(db), "chat", 1L, 2L), "choice")
+    let ch : Channel[Result[String,String]] = Channel::new(1)
+    owner.borrow.slot_asking.set("chat", ("cc2", ch))
+    debug_assert(nac_run_deliver(db, owner, 105L).length() == 0, "waiting on B")
+    let path = owner.data + "/config.json"
+    let cfg = match station_sys::read_file_strict(path) { Ok(b) => b.to_string(); Err(_) => panic("config") }
+    let extra = "{\"id\":\"alias\",\"runtime\":\"claude\",\"home\":\"alias\",\"models\":[\"opus\"],\"access\":{\"kind\":\"subscription\"}},{\"id\":\"cc3\",\"runtime\":\"claude\",\"home\":\"cc3\",\"models\":[\"opus\"],\"access\":{\"kind\":\"subscription\"}},"
+    debug_assert(station_sys::write_file_atomic(path, cfg.replace("\"profiles\":[", "\"profiles\":[" + extra).to_bytes()), "another profile and C appeared")
+    if failure == "slot" {
+      let _ = ch.send(Ok("{\"ok\":false,\"capped\":true}"))
+      debug_assert(owner.borrow.drain_slots(110L), "B refused")
+    } else {
+      owner.borrow.lent.set(lend_key("cc2", "W1"), Err("refused"))
+    }
+    debug_assert(nac_run_deliver(db, owner, 115L).length() == 1 && owner.active["chat"].profile == "cc3", "C accepted after " + failure)
+    debug_assert(!has_pending_delivery(db, "chat") && !owner.failover.cap_queue.is_queued("chat") && !owner.borrow.slot_asking.contains("chat"), "one use")
+    debug_assert(int_column(ma_row(db, "SELECT COUNT(*) AS c FROM entries WHERE notice LIKE '%accountCapChoiceUnavailable%'"), "c") == 0L, "no premature failure")
+    cap_close(store, owner)
+  }
+}
+
+fn cap_pool_config(owner : TurnOwner) -> base_codec::Json {
+  let path = owner.data + "/config.json"
+  let raw = read_text(path)
+  let cfg = raw.split("\"borrowed\":true").join("\"borrowed\":true,\"origin\":\"pool\",\"hostWorkspace\":\"pool-ws\",\"workspaces\":[\"W1\"]")
+  debug_assert(raw != cfg && station_sys::write_file_atomic(path, cfg.to_bytes()), "mark the borrowed profile as a pool copy")
+  match failover_disk_json(None, path) { Ok(c) => c; Err(e) => panic(e) }
+}
+
+test "cap choice: pool copy is cap-queued normally when full" {
+  let (store, owner) = cap_example(borrowed="cc")
+  let db = store.db
+  let cfg = cap_pool_config(owner)
+  let row = cap_row(db)
+  debug_assert(cap_check_and_enqueue(None, db, owner, cfg, Some("W1"), row, "chat", "claude", "cc", false, 110L).is_none(), "full pool copy must wait in cap queue")
+  debug_assert(owner.failover.cap_queue.is_queued("chat"), "chat remains queued while pool copy is at cap")
+  cap_close(store, owner)
+}
+
+test "cap choice: pool copy as alternative offers switch in authorized workspace and excludes outside" {
+  // 1) In workspace W1 (listed in pool copy's share.workspaces), switching to cc2 is offered.
+  let (store1, owner1) = cap_example(borrowed="cc2")
+  let db1 = store1.db
+  let cfg1 = cap_pool_config(owner1)
+  let row1 = cap_row(db1)
+  debug_assert(cap_check_and_enqueue(None, db1, owner1, cfg1, Some("W1"), row1, "chat", "claude", "cc", false, 100L).is_none(), "wait on full account")
+  debug_assert(owner1.failover.cap_queue.is_queued("chat") && cap_offered(ma_row(db1, "SELECT notice FROM entries WHERE n=2")), "switch to pool copy offered in W1")
+  cap_close(store1, owner1)
+
+  // 2) In workspace W2 (not listed in pool copy's share.workspaces), no switch is offered.
+  let (store2, owner2) = cap_example(borrowed="cc2")
+  let db2 = store2.db
+  debug_assert(db2.exec("UPDATE sessions SET ws='W2' WHERE key='chat';").is_ok(), "set session ws to W2")
+  let cfg2 = cap_pool_config(owner2)
+  let row2 = cap_row(db2)
+  debug_assert(cap_check_and_enqueue(None, db2, owner2, cfg2, Some("W2"), row2, "chat", "claude", "cc", false, 100L).is_none(), "wait on full account")
+  debug_assert(owner2.failover.cap_queue.is_queued("chat") && !cap_offered(ma_row(db2, "SELECT notice FROM entries WHERE n=2")), "ordinary pause outside pool workspace")
+  debug_assert(!request_cap_choice(db2, owner2, row2, "chat", 1L, 2L) && has_pending_delivery(db2, "chat"), "no switch to pool copy outside share.workspaces")
+  cap_close(store2, owner2)
+}

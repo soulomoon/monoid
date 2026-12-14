@@ -8,7 +8,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { signedBytes as rigSignedBytes, wellFormed } from "../../../../client/core-ts/src/rig-form.ts";
+import { signedBytes as rigSignedBytes, wellFormed } from "../../../../shared/rig-form.ts";
 import { entryHash, personFold, signedBytes as entryBytes } from "../../../../shared/lock.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));

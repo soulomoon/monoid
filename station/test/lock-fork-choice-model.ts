@@ -13,7 +13,7 @@
 // lacks. Whether an entry follows its parent is the rules' alone, so it is worked out once for the world and kept by
 // the entry's hash and signature (`Rules`): every keeper would work it out the same.
 //
-// The faults are those of rules/protocol/lock.spthy: what is between keepers (the cloud, other stations) drops, delays,
+// The faults are those of pion/rules/protocol/lock.spthy: what is between keepers (the cloud, other stations) drops, delays,
 // reorders and replays messages and never makes a valid signature; a device whose trust was revoked has its key in other
 // hands, which sign entries valid after any parent they know (one from before the revocation) and bring them to whichever
 // keepers they reach.

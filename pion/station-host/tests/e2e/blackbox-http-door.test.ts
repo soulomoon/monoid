@@ -1,6 +1,8 @@
-// Black-box QUIC member-door parity tests for `station/test/door.test.ts:254-273`:
-// live backpressured QUIC control-stream write-queue stall/drain, deaf-peer refusal fail-open close,
-// and expiring-credential close under unread control-stream replies against `stillfail-station-pion`.
+// Black-box QUIC member-door parity tests for `station/test/door.test.ts` against `stillfail-station-pion`: a refused
+// hello's line, the control stream's end, nothing answered meanwhile and the door's close with the refusal's reason,
+// said once, whether the other end reads it, closes it or takes in nothing; renewals refused by an error answered
+// while the connection goes on; live backpressured QUIC control-stream write-queue stall/drain, and expiring-credential
+// close under unread control-stream replies.
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -63,11 +65,50 @@ test("blackbox QUIC door: backpressured control-stream write-queue drain, deaf-p
   });
   const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
   const bound = () => addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
-  const eps = [await bound(), await bound(), await bound()];
+  const eps = [await bound(), await bound(), await bound(), await bound(), await bound()];
+  const within = <T>(p: Promise<T>, what: string) => Promise.race([p, new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`${what} not within 10s`)), 10000))]);
   try {
     const port = await given("mesh listening", () => station.meshPort(), station.err);
     await given("online at the plane", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
     const at = `127.0.0.1:${port}`;
+    // What the station says of a connection whose serving failed (a refused hello's): once a connection.
+    const ended = () => (station.said().match(/^(?:\S+ +INFO mesh: )?connection ended\b/gm) ?? []).length;
+    const endedBefore = ended();
+
+    // 0a. A refused hello read whole: its line, then the control stream's end; a request asked meanwhile is not
+    //     answered; the connection closed by the door with the refusal's reason; its end said once.
+    {
+      const conn = await eps[3]!.connect({ id: a.id, relays: [], ips: [at] }, ADMIN_ALPN);
+      const ctrl = await conn.openBi();
+      await writeLine(ctrl, { credential: "bad.jwt.token" });
+      const reader = new LineReader(ctrl);
+      const refusal = await reader.line();
+      assert.equal(typeof refusal.error, "string", JSON.stringify(refusal));
+      assert.equal(refusal.ok, undefined);
+      assert.equal((await within(reader.rest(), "the control stream's end")).length, 0, "nothing after the refusal: the control stream is finished");
+      const asked = await conn.openBi().catch(() => null);
+      let answered: unknown = null;
+      if (asked !== null) {
+        await writeLine(asked, { method: "GET", path: "/admin/api/overview", headers: {} }).catch(() => {});
+        await asked.finish().catch(() => {});
+        answered = await within(new LineReader(asked).line().catch(() => null), "the unasked stream's end");
+      }
+      assert.equal(answered, null, "what a refused connection asks is not answered");
+      const why = await within(conn.closed(), "the refused connection's close");
+      assert.ok(String(why).includes("credential_refused"), `closed with the refusal's reason: ${JSON.stringify(why)}`);
+      await given("its end said", () => ended() === endedBefore + 1, station.err);
+    }
+
+    // 0b. A refused hello's connection the other end closes once it read the refusal (as a device does): gone, its
+    //     end said once.
+    {
+      const conn = await eps[4]!.connect({ id: a.id, relays: [], ips: [at] }, ADMIN_ALPN);
+      const ctrl = await conn.openBi();
+      await writeLine(ctrl, { credential: "bad.jwt.token" });
+      assert.equal(typeof (await new LineReader(ctrl).line()).error, "string");
+      conn.close(0, "credential refused");
+      await given("its end said", () => ended() === endedBefore + 2, station.err);
+    }
 
     // 1. Deaf peer sends a refused hello and NEVER reads from the control stream:
     //    station closes the QUIC connection via fail-open cap with `credential_refused` and stays healthy.
@@ -88,6 +129,17 @@ test("blackbox QUIC door: backpressured control-stream write-queue drain, deaf-p
     const goodCred = signJwt("w1", eps[1]!.id(), 3600);
     const member = await openAdminConn(eps[1]!, a.id, at, goodCred);
     assert.equal(member.helloReply.ok, true);
+
+    // A renewal let in, one refused (another device's credential) answered why while the connection goes on as it was
+    // let in, the control stream read on, and requests answered.
+    await writeLine(member.ctrl, { credential: goodCred });
+    assert.equal((await member.ctrlReader.line()).ok, true, "a renewal let in");
+    await writeLine(member.ctrl, { credential: signJwt("w1", eps[0]!.id(), 3600) });
+    const another = await member.ctrlReader.line();
+    assert.equal(typeof another.error, "string", JSON.stringify(another));
+    await writeLine(member.ctrl, { credential: goodCred });
+    assert.equal((await member.ctrlReader.line()).ok, true, "the control stream is read on");
+    assert.equal((await adminRaw(member.conn, "GET", "/overview", { "stillfail-lang": "en" })).status, 200, "served as it was let in");
 
     const RENEWAL_LINE = Buffer.from('{"credential":"x"}\n', "utf8");
     const BURST = 150_000;
@@ -150,6 +202,9 @@ test("blackbox QUIC door: backpressured control-stream write-queue drain, deaf-p
     // Station remains responsive after both deaf refusal and unread-control expiry closes.
     const ovAfter = await adminRaw(member.conn, "GET", "/overview", { "stillfail-lang": "en" });
     assert.equal(ovAfter.status, 200);
+    // The deaf refused hello's end said once too, and none of the three said again.
+    await given("the deaf one's end said", () => ended() === endedBefore + 3, station.err);
+
   } finally {
     await Promise.all(eps.map((e) => e.close()));
     await station.stop();

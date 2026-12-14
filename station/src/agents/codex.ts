@@ -1,4 +1,4 @@
-import type { ModelSpeed } from "../../../client/core-ts/src/model-speed.ts";
+import type { ModelSpeed } from "../../../shared/model-speed.ts";
 // Codex driver: one shared `codex app-server` per profile, under a runner whose id comes
 // from the profile, one thread per session.
 //
@@ -15,8 +15,9 @@ import { walkBounded, type WalkOptions } from "../ops/walk.ts";
 import { rememberCodexRolloutSoon } from "../read/transcript-soon.ts";
 import { linkCodexAuthSoon, type Env } from "./machine-logins.ts";
 import { ackedOffset, bytesWithin, debug, findRunner, outFile, runnerId } from "./process.ts";
-import { AgentsHost, HostedProcess, type Heard, type Router } from "./mb-agents.ts";
-import { accessKind, codexOverrides, expandRoute, isMachine, profileEnv, profileFast, profileModel, profileVia } from "./profiles.ts";
+import { AgentsHost, HostedProcess, type Heard, type Router, type StartGuard } from "./mb-agents.ts";
+import { accessKind, codexOverrides, expandRoute, isMachine, keyFile, profileEnv, profileFast, profileModel, profileVia } from "./profiles.ts";
+import { platform } from "../platform/index.ts";
 import { cleanEnv, type AgentDriver, type AgentSession, type OpenOptions, type Profile, type RuntimeEvent, type TurnOutcome } from "./runtime.ts";
 import { liveRunners, listeningSoon, type RunnerInfo } from "./runner.ts";
 import { REPO_RULES_COMMAND } from "./repo-rules.ts";
@@ -145,13 +146,13 @@ function hostSignature(profile: Profile): string {
     sorted(Object.entries(profileEnv(profile, "codex"))),
     // The station's variables for its agents: changed, the app-server starts again with them once no turn runs on it.
     sorted(Object.entries(agentEnv())),
-    sorted(codexOverrides(accessKind(profile), profileModel(profile), profileVia(profile))),
+    sorted(codexOverrides(accessKind(profile), profileModel(profile), profileVia(profile), keyFile(profile))),
   ]);
 }
 
 function hostArgs(profile: Profile): string[] {
   const args = ["app-server"];
-  for (const [k, v] of codexOverrides(accessKind(profile), profileModel(profile), profileVia(profile))) args.push("-c", `${k}=${v}`);
+  for (const [k, v] of codexOverrides(accessKind(profile), profileModel(profile), profileVia(profile), keyFile(profile))) args.push("-c", `${k}=${v}`);
   args.push("--listen", "stdio://");
   return args;
 }
@@ -218,6 +219,9 @@ class Host {
   private readonly routers = new Map<string, Router>();
   /// After a crash: where each thread stood when the station that crashed stopped acknowledging.
   recovered = new Map<string, Recovered>();
+  /// Nested batches share one queue of callbacks.
+  private hearing = 0;
+  private readonly heardThen: (() => void)[] = [];
   /// When it was last asked for (a session opening on it, a request of the driver's) or a turn on it ended: by the
   /// driver's clock (`idleLater`).
   usedAt = 0;
@@ -269,6 +273,32 @@ class Host {
   /// What the program read up to `to`: the lines for here, the turns' starts and ends of threads none of its sessions
   /// has, each session's thread's events. true: a batch of it was taken by an actor in the program (which acknowledges).
   private heard(heard: Heard): boolean {
+    this.hearing++;
+    try {
+      return this.heardNow(heard);
+    } finally {
+      if (--this.hearing === 0 && this.heardThen.length) this.afterHeard();
+    }
+  }
+
+  /// Drain only after the actor has taken the batch. Closing its thread first would
+  /// discard the turn end and leave the actor waiting for the switch.
+  whenHeard(then: () => void) {
+    if (this.hearing > 0) this.heardThen.push(then);
+    else then();
+  }
+
+  private afterHeard() {
+    for (const then of this.heardThen.splice(0)) {
+      try {
+        then();
+      } catch (error) {
+        log.warn("agents::codex", "a callback after a Codex batch failed", { profile: this.profile, error: String(error) });
+      }
+    }
+  }
+
+  private heardNow(heard: Heard): boolean {
     if (heard.to > this.readTo) this.readTo = heard.to;
     if (this.keptFrom >= 0 && heard.to - this.keptFrom > KEPT_MOST) this.reckon(heard.to);
     for (const l of heard.lines ?? []) this.onLine(l.text);
@@ -302,7 +332,7 @@ class Host {
 
   /// `cwd`: where it runs, its profile's home.
   /// `id`: its runner's (`runnerId`, or another while one of the same key is being replaced: `runnerFor`).
-  static async start(profile: Profile, key: string, command: string, data: string, env: Env, caBundle: string, lent: CodexDriverOptions["lent"], cwd = profile.home, id: string, agents: AgentsHost): Promise<Host> {
+  static async start(profile: Profile, key: string, command: string, data: string, env: Env, caBundle: string, lent: CodexDriverOptions["lent"], cwd = profile.home, id: string, agents: AgentsHost, guard: StartGuard<Host>): Promise<Host> {
     await mkdir(profile.home, { recursive: true });
     if (isMachine(profile)) await linkCodexAuthSoon(profile.home, env);
     const until = lent?.borrowed(profile) ? await lent.write(profile) : null;
@@ -312,7 +342,13 @@ class Host {
     const host = new Host(profile.id, hostSignature(profile), 1, false, key);
     host.lentUntil = until;
     const label = `codex app-server ${key}`;
-    host.proc = await HostedProcess.start(agents, data, id, command, hostArgs(profile), childEnv, cwd, host.hostedOptions(label), null);
+    await HostedProcess.start(agents, data, id, command, hostArgs(profile), childEnv, cwd, host.hostedOptions(label), null, {
+      ...guard,
+      started: (proc) => {
+        host.proc = proc;
+        guard.started(host);
+      },
+    });
     return host;
   }
 
@@ -329,19 +365,21 @@ class Host {
       host.turnFrom.set(BEFORE, from);
     }
     host.proc = HostedProcess.adopt(agents, info, host.hostedOptions(`codex app-server ${profile}`, true), null, null);
-    // (armed once there is a process to let go of, called off as it exits or is handed over)
-    host.stopOrphans = wall.after(ORPHANS_MS, () => {
-      if (host.proc.hasExited()) return;
-      if (host.turnFrom.delete(BEFORE)) host.reckon(from!);
-      // (what came for a thread nobody took up let go: the program says how much in the log)
-      if (!host.proc.handed()) host.proc.orphansOff();
-    });
     if (from !== undefined) host.reckon(from);
     return host;
   }
 
   alive() {
     return !this.proc.hasExited() && !this.proc.handed();
+  }
+
+  /// Discard events held for threads no session adopted, before a fresh open can replay them.
+  endOrphans() {
+    this.stopOrphans();
+    this.stopOrphans = () => {};
+    if (this.proc.hasExited() || this.proc.handed()) return;
+    if (this.turnFrom.delete(BEFORE)) this.reckon(this.handedFrom);
+    if (this.proc.orphans) this.proc.orphansOff();
   }
 
   /// A thread's sink, its live steps as they stand: the program reads its notifications for it from now on, and what
@@ -351,6 +389,8 @@ class Host {
     this.lives.set(threadId, live);
     const valid = router !== null && this.proc.acceptsRouter(router) ? router : null;
     if (valid !== null) this.routers.set(threadId, valid);
+    // During adoption the actor queues batches until it has restored its state.
+    if (valid !== null) this.proc.holdFor(valid);
     this.proc.thread(threadId, live, valid !== null);
   }
 
@@ -632,8 +672,9 @@ export class CodexDriver implements AgentDriver {
   /// App-servers being replaced while turns run on them (`drain`): out of `hosts`, each ending after its last turn.
   private draining = new Set<Host>();
   private hostQueue: Promise<unknown> = Promise.resolve();
-  /// Shut down for good (`shutdown`): no step of `serial` runs after.
+  /// A handover stops even a step already inside `serial`. The next station may own the runner at any await.
   private stopped = false;
+  private detached = false;
   /// The runners of app-servers being started or taken up in the step of `serial` running: not yet in `hosts`.
   private readonly claimed = new Set<string>();
   /// The runners of app-servers this driver ended (`end`), by id and runner pid: one still on its way out (its runner
@@ -736,7 +777,8 @@ export class CodexDriver implements AgentDriver {
       log.info("agents::codex", "codex was updated under its app-server; restarting it", { profile: host.profile, key, running: host.version, installed });
     } else {
       const output = await this.outgrown(host);
-      if (output === null) return;
+      // A session can start a turn while stat reads the output size.
+      if (this.stopped || output === null || host.turns.size > 0 || host.opening > 0) return;
       log.info("agents::codex", "its app-server's output has grown long, or its runner is from before; restarting it", { profile: host.profile, key, bytes: output, keeps: host.proc.info.keeps === true });
     }
     // No turn begins on it from here (`prompt` looks again after its last await): one waiting there opens again elsewhere.
@@ -784,9 +826,30 @@ export class CodexDriver implements AgentDriver {
     });
   }
 
+  /// A profile is no longer available on this station (deleted, disabled, or withdrawn): retire every shared
+  /// app-server for `profileId`. Moves it out of `hosts` and marks it draining so no new turn can join; ends it
+  /// immediately once idle, or as soon as any residual turn finishes (never waiting `WARM_MS`).
+  async retireProfile(profileId: string): Promise<void> {
+    const draining: Host[] = [];
+    await this.serial(async () => {
+      for (const [key, host] of [...this.hosts]) {
+        if (host.profile !== profileId) continue;
+        host.draining = true;
+        this.hosts.delete(key);
+        this.draining.add(host);
+        draining.push(host);
+      }
+      for (const host of this.draining) {
+        if (host.profile === profileId && !draining.includes(host)) draining.push(host);
+      }
+    });
+    await Promise.all(draining.map((host) => this.drain(host)));
+  }
+
   /// A turn ended on a host: if Codex was updated under it or its output has grown too long, it is replaced now that it
   /// may be idle.
   hostIdle(host: Host) {
+    if (this.stopped) return;
     if (host.draining) return void this.drain(host).catch((error) => log.warn("agents::codex", "a codex app-server being replaced not let go of", { profile: host.profile, error: String(error) }));
     if (this.hosts.get(host.key) !== host) return;
     // Outgrown with turns running all the while (a profile's app-server, which many chats share: on ccvm one went 19
@@ -818,6 +881,7 @@ export class CodexDriver implements AgentDriver {
   /// An app-server being replaced lets go of its threads with no turn running (closed: opened again on the new one with
   /// their next turn), and ends once none is left.
   private async drain(host: Host) {
+    if (this.stopped) return;
     // Each closed at once (its session refuses a turn from then on: `prompt`), then unsubscribed: no turn starts on it
     // in between. Resumed elsewhere, it is let go of there first (`releasedElsewhere`), whatever became of this.
     const releases: Promise<unknown>[] = [];
@@ -834,6 +898,7 @@ export class CodexDriver implements AgentDriver {
     // Held as this driver's until it and its runner are gone: one let go of first, while it ended, was taken up again
     // as left by a station before (`leftRunners`) by a host asked for meanwhile, and then killed under it.
     await this.serial(async () => {
+      if (!this.draining.has(host) || host.opening || host.threads.size || host.turns.size) return;
       if (host.alive()) await this.end(host);
       else await host.proc.released();
       this.draining.delete(host);
@@ -860,12 +925,36 @@ export class CodexDriver implements AgentDriver {
     }
   }
 
+  /// Keep the process and its buffered output until every session has had a chance to attach.
+  /// A draining host may briefly have no threads between two adoptions.
+  private adopted(host: Host) {
+    if (this.options.takenUp) {
+      host.opening++;
+      const release = () => {
+        if (this.stopped) return;
+        host.endOrphans();
+        this.let(host);
+        if (!host.draining && host.alive()) this.hostIdle(host);
+      };
+      void this.options.takenUp.then(release, release);
+    } else {
+      host.stopOrphans = wall.after(ORPHANS_MS, () => host.endOrphans());
+    }
+    return host;
+  }
+
+  private afterTakeUp(done: () => void) {
+    if (this.options.takenUp) void this.options.takenUp.then(done, done);
+    else wall.after(ORPHANS_MS, done);
+  }
+
   /// One taken up as being replaced (handed over so, or left by a station that crashed beside a newer one): what of it
   /// no session took up a while after is let go of, and it ends once nothing runs on it.
   private keepDraining(host: Host) {
     host.draining = true;
     this.draining.add(host);
-    wall.after(ORPHANS_MS, () => {
+    this.afterTakeUp(() => {
+      if (this.stopped) return;
       for (const thread of [...host.turns]) if (!host.threads.has(thread)) host.turns.delete(thread);
       for (const thread of [...host.turnsKept().keys()]) if (!host.threads.has(thread)) host.forget(thread);
       void this.drain(host).catch((error) => log.warn("agents::codex", "a codex app-server being replaced not let go of", { profile: host.profile, error: String(error) }));
@@ -883,6 +972,7 @@ export class CodexDriver implements AgentDriver {
     const runners = live.filter((r) => (r.id === base || r.id.startsWith(`${base}.`)) && !this.ended.has(`${r.id}:${r.runner}`));
     const heard = await Promise.all(runners.map(listeningSoon));
     // (who holds which runner looked at after the last await)
+    this.checkRunning();
     const held = new Set([...this.hosts.values(), ...this.draining].map((h) => h.proc.info.id));
     const left = runners
       .filter((r, i) => heard[i] && !held.has(r.id) && !this.ended.has(`${r.id}:${r.runner}`))
@@ -893,17 +983,23 @@ export class CodexDriver implements AgentDriver {
 
   /// What an earlier station left of a host key taken up: the newest as its app-server, any older as being replaced.
   private async takeUpLeft(profile: Profile, key: string): Promise<Host | null> {
+    this.checkRunning();
     const left = await this.leftRunners(key);
+    this.checkRunning();
     const newest = left.pop();
     if (newest === undefined) return null;
-    for (const older of left) this.keepDraining(await this.takeUp(profile, older, key));
-    return this.takeUp(profile, newest, key);
+    for (const older of left) {
+      await this.takeUp(profile, older, key, true);
+      this.checkRunning();
+    }
+    return this.takeUp(profile, newest, key, false);
   }
 
   /// Handed over: an app-server being replaced that no session handed over is on (its last threads being let go of as
   /// the station before stopped) is taken up as such once the sessions are, and ends.
   private sweepLeft(profile: Profile, key: string) {
-    wall.after(ORPHANS_MS, () => {
+    this.afterTakeUp(() => {
+      if (this.stopped) return;
       void this.serial(async () => {
         for (const info of await this.leftRunners(key)) this.keepDraining(this.holdLeft(profile, info, key));
       }).catch((error) => log.warn("agents::codex", "a codex app-server left being replaced not taken up", { key, error: String(error) }));
@@ -914,7 +1010,8 @@ export class CodexDriver implements AgentDriver {
   /// its output not read again. Read, a runner from before `keep` is read from its start, on the station's thread; on
   /// ccvm one was 5 GB (2026-11-04).
   private holdLeft(profile: Profile, info: RunnerInfo, key: string): Host {
-    const host = Host.adopt(profile.id, info, JSON.stringify(info.args) === JSON.stringify(hostArgs(profile)) ? hostSignature(profile) : "unknown", wall.now(), true, undefined, key, undefined, this.agents);
+    this.checkRunning();
+    const host = this.adopted(Host.adopt(profile.id, info, JSON.stringify(info.args) === JSON.stringify(hostArgs(profile)) ? hostSignature(profile) : "unknown", wall.now(), true, undefined, key, undefined, this.agents));
     readVersion(host, outFile(this.data, info.id));
     return host;
   }
@@ -923,12 +1020,14 @@ export class CodexDriver implements AgentDriver {
   private async runnerFor(key: string): Promise<string> {
     const base = runnerId("codex", key);
     const id = (await findRunner(this.data, base)) ? `${base}.${wall.now().toString(36)}` : base;
+    this.checkRunning();
     this.claimed.add(id);
     return id;
   }
 
   /// Ends an app-server of one session's whose last thread was let go.
   retire(host: Host): Promise<void> {
+    if (this.stopped) return Promise.resolve();
     return this.serial(async () => {
       if (this.hosts.get(host.key) === host) this.hosts.delete(host.key);
       host.draining = true;
@@ -936,11 +1035,19 @@ export class CodexDriver implements AgentDriver {
     });
   }
 
+  private checkRunning() {
+    if (!this.stopped) return;
+    throw new Error("codex app-server not started: the station's agents were let go");
+  }
+
   /// One at a time, as Rust's hosts mutex: starting, replacing and taking up hosts. What a step claimed (a runner it
   /// starts or takes up) is in `hosts` or `draining` once it is done, or nobody's. None once the driver is shut down for
   /// good: an app-server it started then nobody would end.
   private serial<T>(work: () => Promise<T>): Promise<T> {
-    const step = () => (this.stopped ? Promise.reject(new Error("codex app-server not started: the station's agents were let go")) : work()).finally(() => this.claimed.clear());
+    const step = () => {
+      this.checkRunning();
+      return work().finally(() => this.claimed.clear());
+    };
     const next = this.hostQueue.then(step, step);
     this.hostQueue = next.catch(() => {});
     return next;
@@ -1003,7 +1110,10 @@ export class CodexDriver implements AgentDriver {
   private async lease<T>(profile: Profile, work: (host: Host) => Promise<T>, session?: string, cwd?: string, mcpUrl?: string): Promise<T> {
     const host = await this.host(profile, session, cwd, mcpUrl);
     try {
-      return await work(host);
+      this.checkRunning();
+      const result = await work(host);
+      this.checkRunning();
+      return result;
     } finally {
       this.let(host);
     }
@@ -1011,6 +1121,7 @@ export class CodexDriver implements AgentDriver {
 
   /// A lease let go (`lease`).
   private let(host: Host) {
+    if (this.stopped) return;
     host.opening--;
     // Being replaced meanwhile (`host`, `hostIdle`): what `drain` left for this lease let go of now.
     if (host.draining && host.opening === 0 && this.draining.has(host)) {
@@ -1022,11 +1133,14 @@ export class CodexDriver implements AgentDriver {
 
   /// A profile's app-server, counted as opening on it (`lease`) in the same step that found it: nothing ends it between.
   private async host(profile: Profile, session?: string, cwd?: string, mcpUrl?: string): Promise<Host> {
+    this.checkRunning();
     await this.options.takenUp;
+    this.checkRunning();
     const installed = await this.installedVersion();
     const key = this.hostKey(profile.id, session);
     const result = await this.serial(async () => {
       await this.retireStale(key, installed);
+      this.checkRunning();
       let replaced: Host | null = null;
       let discarded = false;
       const current = this.hosts.get(key);
@@ -1051,7 +1165,10 @@ export class CodexDriver implements AgentDriver {
         }
       }
       const kept = discarded ? undefined : current;
-      if (kept && kept.alive()) await this.renewLent(kept, profile);
+      if (kept && kept.alive()) {
+        await this.renewLent(kept, profile);
+        this.checkRunning();
+      }
       if (kept && kept.alive() && kept.signature !== hostSignature(profile)) {
         // The profile (or the station's variables for its agents) changed. Replace the process once no turn runs on it,
         // as when Codex was updated under it: its other threads are closed, to be opened again on the new one with their
@@ -1080,13 +1197,27 @@ export class CodexDriver implements AgentDriver {
       // Its app-server exited: its runner, on its way out, is not one to take up.
       if (alive) await alive.proc.released();
       // One an earlier station left running (its threads may be taken up yet) is taken up rather than replaced.
-      const taken = await this.takeUpLeft(profile, key);
-      const left = taken !== null;
-      const host = taken ?? (await Host.start(profile, key, this.command, this.data, this.env, this.caBundle, this.options.lent, key === profile.id ? profile.home : cwd, await this.runnerFor(key), this.agents));
-      // Taken up on a borrowed login: when that one runs out, as its auth.json says.
-      if (left && this.options.lent?.borrowed(profile)) host.lentUntil = await lentExpiry(profile.home);
-      this.hosts.set(key, host);
-      host.opening++;
+      let host = await this.takeUpLeft(profile, key);
+      this.checkRunning();
+      if (!host) {
+        const id = await this.runnerFor(key);
+        this.checkRunning();
+        host = await Host.start(profile, key, this.command, this.data, this.env, this.caBundle, this.options.lent, key === profile.id ? profile.home : cwd, id, this.agents, {
+          wanted: () => !this.stopped,
+          detached: () => this.detached,
+          started: (started) => {
+            this.hosts.set(key, started);
+            started.opening++;
+          },
+        });
+        this.checkRunning();
+      } else {
+        host.opening++;
+        if (this.options.lent?.borrowed(profile)) {
+          host.lentUntil = await lentExpiry(profile.home);
+          this.checkRunning();
+        }
+      }
       return { host, replaced };
     });
     if (result.replaced) {
@@ -1094,6 +1225,7 @@ export class CodexDriver implements AgentDriver {
       void this.drain(replaced).catch((error) => log.warn("agents::codex", "a codex app-server being replaced not let go of", { profile: replaced.profile, error: String(error) }));
     }
     try {
+      this.checkRunning();
       await result.host.ensureReady();
     } catch (error) {
       this.let(result.host);
@@ -1104,9 +1236,10 @@ export class CodexDriver implements AgentDriver {
 
   /// An app-server a runner keeps, with no snapshot: what the previous station had handled of it is read again to know
   /// where each thread stands, from where the earliest turn running then began (its runner keeps it: `ackedOffset`).
-  private async takeUp(profile: Profile, info: RunnerInfo, key = profile.id): Promise<Host> {
+  private async takeUp(profile: Profile, info: RunnerInfo, key: string, draining: boolean): Promise<Host> {
     const out = outFile(this.data, info.id);
-    const { at, keep } = await ackedOffset(info, out, this.options.clock ? this.time : undefined);
+    const { at, keep } = await ackedOffset(info, out, this.options.clock ? this.time : undefined, () => !this.stopped);
+    this.checkRunning();
     const recovered = new Map<string, Recovered>();
     const began = new Map<string, number>();
     // (each thread's live steps read again by the program, which is given what they are made of: stillfail-pion
@@ -1124,6 +1257,7 @@ export class CodexDriver implements AgentDriver {
           read = 0;
           told = lineAt;
           this.options.taking?.();
+          this.checkRunning();
           replay.feed(notices);
           notices = [];
           await new Promise((resolve) => setImmediate(resolve));
@@ -1162,8 +1296,9 @@ export class CodexDriver implements AgentDriver {
     for (const [thread, r] of recovered) r.live = (lives[thread] as CodexLiveState | undefined) ?? NO_LIVE;
     // Its signature is the profile's if it runs with what the profile says now (the arguments carry the overrides).
     const same = JSON.stringify(info.args) === JSON.stringify(hostArgs(profile));
+    this.checkRunning();
     // Ids above any the previous station can have sent.
-    const host = Host.adopt(profile.id, info, same ? hostSignature(profile) : "unknown", wall.now(), true, recovered, key, undefined, this.agents);
+    const host = this.adopted(Host.adopt(profile.id, info, same ? hostSignature(profile) : "unknown", wall.now(), true, recovered, key, undefined, this.agents));
     readVersion(host, out);
     for (const [thread, r] of recovered) {
       if (!r.busy) continue;
@@ -1171,6 +1306,8 @@ export class CodexDriver implements AgentDriver {
       host.running(thread, began.get(thread) ?? 0);
     }
     host.reckon(at);
+    if (draining) this.keepDraining(host);
+    else this.hosts.set(key, host);
     return host;
   }
 
@@ -1189,10 +1326,12 @@ export class CodexDriver implements AgentDriver {
   }
 
   async open(options: OpenOptions, events: (event: RuntimeEvent) => void): Promise<AgentSession> {
+    this.checkRunning();
     // A text-only request uses no tools.
     if (!options.textOnly) {
       const env = keepLocal({ ...cleanEnv(SCRUBBED), ...expandRoute(profileEnv(options.profile, "codex"), options.profile.id), CODEX_HOME: options.profile.home });
       const missing = await (this.options.missingHost ?? findMissingCodexHost)(this.command, env);
+      this.checkRunning();
       if (missing) {
         this.options.incompleteInstallation?.();
         throw new Said(code("station.updates.codexMissingHostChat"));
@@ -1203,6 +1342,8 @@ export class CodexDriver implements AgentDriver {
 
   /// A session opened on `host`, its profile's app-server.
   private async openOn(host: Host, options: OpenOptions, events: (event: RuntimeEvent) => void): Promise<AgentSession> {
+    // A fresh session must not replay the previous turn.
+    host.endOrphans();
     const model = options.model ?? profileModel(options.profile);
     const skillsOff = await hostSkillsOff(this.hostSkills, { now: () => this.time.now() });
     const config: Json = options.textOnly ? {
@@ -1305,6 +1446,7 @@ export class CodexDriver implements AgentDriver {
     const remembered = session.rememberTranscript(opened?.thread?.path);
     session.running = { model, effort: options.effort };
     session.toolsUrl = options.mcpUrl;
+    this.checkRunning();
     host.addThread(threadId, session.sink(), NO_LIVE);
     await remembered;
     return session;
@@ -1317,14 +1459,26 @@ export class CodexDriver implements AgentDriver {
     const key = handed?.host.key ?? this.hostKey(profileId, options.key);
     // (counted as opening on it until its session is on it: `lease`)
     const leased = await this.serial(async () => {
-      const host = await this.adoptedHost(options, handed, profileId, key);
+      let host = await this.adoptedHost(options, handed, profileId, key);
+      this.checkRunning();
+      if (!handed && options.codexRunner) {
+        // Pion names the runner. A newer app-server for this profile may already have replaced it.
+        const exact = [host, ...this.draining].find((h) => h.key === key && h.proc.info.id === options.codexRunner && h.alive());
+        if (!exact) throw new Error("the handed Codex runner is gone");
+        host = exact;
+      } else if (!handed && options.resume) {
+        const thread = options.resume;
+        host = [...this.draining].find((h) => h.key === key && h.recovered.get(thread)?.busy) ?? host;
+      }
       host.opening++;
       return host;
     });
     try {
-      const session = this.adoptOn(leased, options, handed, events, key);
+      this.checkRunning();
+      const session = this.adoptOn(leased, options, handed, events);
       // (where its transcript is, as the station before was told it: known before it is handed on again)
       await session.transcriptKnown;
+      this.checkRunning();
       return session;
     } finally {
       this.let(leased);
@@ -1338,9 +1492,10 @@ export class CodexDriver implements AgentDriver {
       const already = [...this.draining].find((h) => h.proc.info.id === handed.host.runner);
       if (already) return already;
       const info = await findRunner(this.data, handed.host.runner);
+      this.checkRunning();
       if (!info) throw new Error(`codex app-server ${key} was not taken up: no runner keeps it`);
       this.claimed.add(info.id);
-      const host = Host.adopt(profileId, info, handed.host.signature, handed.host.nextId, handed.host.ready, undefined, key, handed.host.keep ?? 0, this.agents);
+      const host = this.adopted(Host.adopt(profileId, info, handed.host.signature, handed.host.nextId, handed.host.ready, undefined, key, handed.host.keep ?? 0, this.agents));
       readVersion(host, outFile(this.data, info.id));
       this.keepDraining(host);
       return host;
@@ -1355,21 +1510,25 @@ export class CodexDriver implements AgentDriver {
     let host: Host | null;
     if (handed) {
       const info = await findRunner(this.data, handed.host.runner);
+      this.checkRunning();
       if (!info) throw new Error(`codex app-server ${key} was not taken up: no runner keeps it`);
       this.claimed.add(info.id);
-      host = Host.adopt(profileId, info, handed.host.signature, handed.host.nextId, handed.host.ready, undefined, key, handed.host.keep ?? 0, this.agents);
+      host = this.adopted(Host.adopt(profileId, info, handed.host.signature, handed.host.nextId, handed.host.ready, undefined, key, handed.host.keep ?? 0, this.agents));
       this.sweepLeft(options.profile, key);
       if (handed.host.loginStale) host.loginStale = true;
       if (handed.host.runtimeStale) host.runtimeStale = true;
       readVersion(host, outFile(this.data, info.id));
-    } else host = await this.takeUpLeft(options.profile, key);
+      this.hosts.set(key, host);
+    } else {
+      host = await this.takeUpLeft(options.profile, key);
+      this.checkRunning();
+    }
     if (!host) throw new Error(`codex app-server ${key} was not taken up: no runner keeps it`);
-    this.hosts.set(key, host);
     return host;
   }
 
   /// A session taken up on `host`.
-  private adoptOn(host: Host, options: OpenOptions, handed: CodexSnapshot | null, events: (event: RuntimeEvent) => void, key: string): CodexSession {
+  private adoptOn(host: Host, options: OpenOptions, handed: CodexSnapshot | null, events: (event: RuntimeEvent) => void): CodexSession {
     let session: CodexSession;
     if (handed) {
       session = new CodexSession(this, handed.threadId, host, options.profile, { busy: handed.busy, turnId: handed.turnId, closed: false }, handed.live ?? NO_LIVE, events);
@@ -1380,14 +1539,14 @@ export class CodexDriver implements AgentDriver {
     } else {
       const threadId = options.resume;
       if (threadId === undefined) throw new Error("a codex thread is taken up by its id (resume)");
-      // Its turn running on one being replaced (left by a station that crashed beside a newer one): it goes on there.
-      host = [...this.draining].find((h) => h.key === key && h.recovered.get(threadId)?.busy) ?? host;
       const r = host.recovered.get(threadId);
       host.recovered.delete(threadId);
       session = new CodexSession(this, threadId, host, options.profile, { busy: r?.busy ?? false, turnId: r?.turnId ?? null, closed: false }, r?.live ?? NO_LIVE, events);
       // A turn is running that this station did not start.
       if (r?.busy) events({ type: "turnStarted" });
     }
+    if (options.codexInterruptPending) session.waitForInterrupt();
+    this.checkRunning();
     host.addThread(session.id(), session.sink(), session.liveNow(), options.router ?? null);
     session.recoverTranscript();
     if (session.busy()) {
@@ -1396,7 +1555,7 @@ export class CodexDriver implements AgentDriver {
       if (handed) host.running(session.id(), host.handedFrom);
     }
     // Left running by a station from before Codex was updated: replaced once the sessions on it are taken up and idle.
-    wall.after(ORPHANS_MS, () => this.hostIdle(host));
+    if (!this.options.takenUp) wall.after(ORPHANS_MS, () => this.hostIdle(host));
     return session;
   }
 
@@ -1455,6 +1614,9 @@ export class CodexDriver implements AgentDriver {
   }
 
   detach() {
+    this.detached = true;
+    this.stopped = true;
+    this.claimed.clear();
     for (const host of [...this.hosts.values(), ...this.draining]) host.detach();
     this.hosts.clear();
     this.draining.clear();
@@ -1538,7 +1700,28 @@ export class CodexSession implements AgentSession {
     this.events = events;
   }
 
+  // A prompt may have been sent before Codex reported its turn id. The next end cancels
+  // this interrupt even if no start arrived, so a later turn cannot inherit it.
+  private pendingInterrupt = false;
+
+  interruptPending() {
+    return this.pendingInterrupt;
+  }
+
+  waitForInterrupt() {
+    this.state.busy = true;
+    this.pendingInterrupt = true;
+    this.interruptIfReady();
+  }
+
+  private interruptIfReady() {
+    if (!this.pendingInterrupt || !this.state.turnId) return;
+    this.pendingInterrupt = false;
+    void this.abort().catch(() => {});
+  }
+
   private endTurn(outcome: TurnOutcome, routed = false) {
+    this.pendingInterrupt = false;
     this.state.busy = false;
     this.state.turnId = null;
     this.host.turns.delete(this.threadId);
@@ -1547,7 +1730,8 @@ export class CodexSession implements AgentSession {
     // (given its actor by the program: here only what the station's own parts take of it)
     if (routed) ended.routed = true;
     this.events(ended as RuntimeEvent);
-    this.driver.hostIdle(this.host);
+    // The actor needs the turn end before the driver can close the thread.
+    this.host.whenHeard(() => this.driver.hostIdle(this.host));
   }
 
   /// A thread's share of its app-server's notifications, as the program read them (stillfail-pion `events`): its live
@@ -1570,6 +1754,7 @@ export class CodexSession implements AgentSession {
           const was = this.state.busy;
           this.state.busy = true;
           this.host.turns.add(this.threadId);
+          this.interruptIfReady();
           if (!was) given({ type: "turnStarted" });
         } else if (e?.type === "turnEnded") {
           if (at) this.host.noteTurn(this.threadId, false, at.from, at.to);
@@ -1636,6 +1821,11 @@ export class CodexSession implements AgentSession {
 
   busy() {
     return this.state.busy;
+  }
+
+  /// The id Codex gave the turn running on its thread (none while it has not said one, or none runs).
+  runningTurnId(): string | null {
+    return this.state.busy ? this.state.turnId : null;
   }
 
   async prompt(text: string) {
@@ -1731,6 +1921,7 @@ export class CodexSession implements AgentSession {
 
   async abort() {
     if (this.state.closed || !this.state.busy) return;
+    if (this.pendingInterrupt) return;
     if (this.state.turnId === null) throw new Error("codex has not reported its running turn id");
     try {
       await this.host.request("turn/interrupt", { threadId: this.threadId, turnId: this.state.turnId });

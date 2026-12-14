@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 import { type IdbFactory, parseStoredAccounts, probeAuth } from "../web/src/mbui/auth-probe.ts";
 import { type BootPorts, decideBootAction, TAB_WORKSPACE_KEY, TAB_WORKSPACE_LINK_KEY, isPageRevisit, isSharePopup, stayedRoute, stayInWeb, webStep } from "../web/src/mbui/boot-gate.ts";
-import { handoffWords, type Lang } from "../web/src/mbui/gpu.ts";
+import { browserOf, handoffWords, hasWasmJspi, jspiGuideFor, type Lang } from "../web/src/mbui/gpu.ts";
 import { LINK_OPENS_APP, LINK_OPENS_KEY, STAY_IN_WEB_KEY } from "../web/src/mbui/link-handoff.ts";
 import { PENDING } from "../web/src/mbui/referral.ts";
 
@@ -107,6 +107,7 @@ test("storage refused is not known, never signed out", async () => {
   const idb: IdbFactory = { open: () => { opened++; throw new Error("not asked"); } };
   const refused = () => { throw new DOMException("denied", "SecurityError"); };
   assert.equal(await probeAuth({ readHanded: refused, indexedDB: idb }), "unknown");
+  assert.equal(await probeAuth({ readHanded: () => null, indexedDB: idb }), "unknown");
   assert.equal(opened, 0);
   assert.equal(await probeAuth({ readHanded: none, indexedDB: undefined }), "unknown");
 });
@@ -193,9 +194,9 @@ class Kept {
   removeItem(k: string) { this.items.delete(k); }
 }
 
-function page(url: string, o: { stayed?: string | null | undefined; ua?: string; auth?: "signed-in" | "signed-out" | "unknown"; gl?: boolean; local?: Kept; session?: Kept; webdriver?: boolean; state?: unknown; nav?: string } = {}) {
+function page(url: string, o: { stayed?: string | null | undefined; ua?: string; auth?: "signed-in" | "signed-out" | "unknown"; gl?: boolean; jspi?: boolean; local?: Kept; session?: Kept; webdriver?: boolean; state?: unknown; nav?: string } = {}) {
   const u = new URL(url);
-  const calls = { probe: 0, gl: 0, replaced: [] as string[] };
+  const calls = { probe: 0, gl: 0, jspi: 0, replaced: [] as string[] };
   const ports: BootPorts = {
     where: { href: u.href, hostname: u.hostname, pathname: u.pathname, search: u.search, hash: u.hash },
     replace: (to) => { calls.replaced.push(to); },
@@ -209,6 +210,7 @@ function page(url: string, o: { stayed?: string | null | undefined; ua?: string;
     navType: o.nav ?? "navigate",
     now: 1_000,
     probeAuth: async () => { calls.probe++; return o.auth ?? "signed-in"; },
+    hasWasmJspi: () => { calls.jspi++; return o.jspi ?? true; },
     hasWebgl2: () => { calls.gl++; return o.gl ?? true; },
   };
   return { ports, calls };
@@ -222,6 +224,7 @@ test("a link its person chose to open in the desktop app goes there before sign-
   });
   assert.deepEqual(await decideBootAction(ports), { kind: "handoff", desktopUrl: "stillfail://o/ws1/st1/s-c1?service=j-web#m", routeKey: "/o/ws1/st1/s-c1?service=j-web", where: ports.where });
   assert.equal(calls.probe, 0);
+  assert.equal(calls.jspi, 0);
   assert.equal(calls.gl, 0);
 });
 
@@ -387,5 +390,70 @@ test("signed out, the tab's workspace an earlier session kept is forgotten befor
       await decideBootAction(page(url, { auth, session: signedIn }).ports);
       assert.equal(signedIn.getItem(TAB_WORKSPACE_KEY), "w-old", `${url} ${auth}`);
     }
+  }
+});
+
+test("without WebAssembly JSPI, the boot gate shows the browser upgrade guide instead of booting or signing in", async () => {
+  for (const auth of ["signed-in", "unknown", "signed-out"] as const) {
+    const { ports, calls } = page("https://app.still.fail/", { auth, jspi: false });
+    assert.deepEqual(await decideBootAction(ports), { kind: "jspi-guide" }, auth);
+    assert.equal(calls.jspi, 1);
+    assert.equal(calls.gl, 0);
+  }
+  for (const [url, webdriver] of [["https://app.still.fail/o/ws1/st1/s-c1", true], ["https://app.still.fail/share?popup=1&ext=abc", false]] as const) {
+    const { ports } = page(url, { auth: "signed-out", webdriver, jspi: false });
+    assert.deepEqual(await decideBootAction(ports), { kind: "jspi-guide" }, url);
+  }
+  // Desktop app handoff and signed-out offer still take precedence over browser JSPI checks.
+  const { ports: handoffPorts, calls: handoffCalls } = page("https://app.still.fail/o/ws1/st1/s-c1", {
+    auth: "signed-out",
+    jspi: false,
+    local: new Kept({ [LINK_OPENS_KEY]: LINK_OPENS_APP }),
+  });
+  assert.equal((await decideBootAction(handoffPorts)).kind, "handoff");
+  assert.equal(handoffCalls.jspi, 0);
+  const { ports: offerPorts, calls: offerCalls } = page("https://app.still.fail/invite#token", {
+    auth: "signed-out",
+    jspi: false,
+  });
+  assert.equal((await decideBootAction(offerPorts)).kind, "offer-signed-out");
+  assert.equal(offerCalls.jspi, 0);
+});
+
+test("hasWasmJspi detects Suspending and promising, and jspiGuideFor renders every language", () => {
+  assert.equal(hasWasmJspi({ Suspending() {}, promising() {} }), true);
+  assert.equal(hasWasmJspi({ Suspending() {} }), false);
+  assert.equal(hasWasmJspi({ promising() {} }), false);
+  assert.equal(hasWasmJspi({}), false);
+  assert.equal(hasWasmJspi(null), false);
+  for (const lang of ["zh", "zh-TW", "en", "ja", "ko"] as Lang[]) {
+    const g = jspiGuideFor(browserOf(DESKTOP_UA), lang, "monoid");
+    const serialized = JSON.stringify(g);
+    assert.doesNotMatch(serialized, /web-boot\.|\{\w+\}|\[\[|\]\]/, lang);
+    assert.ok(g.title.trim().length > 0, lang);
+    assert.ok(g.lead.includes("monoid") && g.lead.includes("WebAssembly JSPI"), lang);
+    assert.ok(serialized.includes("Chrome 137+") && serialized.includes("Safari 27+"), lang);
+  }
+});
+
+test("jspiGuideFor uses leadOther for mobile/unknown browsers instead of awkward browser-name phrasing", () => {
+  const androidChromeUa =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36";
+  for (const ua of [androidChromeUa, "CustomBrowser/1.0"]) {
+    const b = browserOf(ua);
+    assert.deepEqual(b, { kind: "other" }, ua);
+    for (const lang of ["zh", "zh-TW", "en", "ja", "ko"] as Lang[]) {
+      const g = jspiGuideFor(b, lang, "monoid");
+      const serialized = JSON.stringify(g);
+      assert.doesNotMatch(serialized, /web-boot\.|\{\w+\}|\[\[|\]\]/, `${lang} ${ua}`);
+      assert.ok(g.lead.includes("monoid") && g.lead.includes("WebAssembly JSPI"), `${lang} ${ua}`);
+      assert.doesNotMatch(
+        g.lead,
+        /当前版本的\s*这个浏览器|目前版本的\s*這個瀏覽器|This version of This browser|このバージョンの\s*このブラウザ|현재 버전의\s*이 브라우저/i,
+        `${lang} ${ua}`,
+      );
+    }
+    assert.ok(jspiGuideFor(b, "zh", "monoid").lead.includes("当前浏览器还不支持"), ua);
+    assert.ok(jspiGuideFor(b, "en", "monoid").lead.includes("This browser does not support it yet"), ua);
   }
 });

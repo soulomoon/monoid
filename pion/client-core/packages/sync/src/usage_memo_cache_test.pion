@@ -1,0 +1,223 @@
+// Regression tests for `UsageMemoState`, `station_usage_gen` preservation across overview writes,
+// fail-open invalidation on external raw `station(kind='usage')` SQL writes, and eviction on unsubscribe.
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "store"
+
+fn umc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("usage_memo_cache_test failed: " + msg)
+  }
+}
+
+fn umc_usage_doc(day : String, cost : Double, calls : Int) -> base_codec::Json {
+  base_codec::json_obj([
+    ("since", base_codec::json_int64(1788220800000L)),
+    ("from", base_codec::json_int64(1788220800000L)),
+    ("reading", base_codec::json_bool(false)),
+    ("threads", base_codec::json_obj([
+      ("7", base_codec::json_obj([("title", base_codec::json_str("Bench Chat")), ("surface", base_codec::json_str("ember")), ("home", base_codec::json_str("chat:c-7"))])),
+    ])),
+    ("people", base_codec::json_obj([
+      ("lin@example.com", base_codec::json_obj([("id", base_codec::json_str("lin@example.com")), ("name", base_codec::json_str("Lin")), ("email", base_codec::json_str("lin@example.com"))])),
+    ])),
+    ("profiles", base_codec::json_obj([
+      ("p1", base_codec::json_obj([("name", base_codec::json_str("Lin Sub")), ("runtime", base_codec::json_str("claude")), ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))]))])),
+    ])),
+    ("rows", base_codec::json_arr([
+      base_codec::json_obj([
+        ("day", base_codec::json_str(day)),
+        ("session", base_codec::json_str("chat:c-7")),
+        ("thread", base_codec::json_int(7)),
+        ("person", base_codec::json_str("lin@example.com")),
+        ("profile", base_codec::json_str("p1")),
+        ("runtime", base_codec::json_str("claude")),
+        ("model", base_codec::json_str("claude-opus-5-5")),
+        ("calls", base_codec::json_int(calls)),
+        ("input", base_codec::json_int(1000)),
+        ("cacheRead", base_codec::json_int(4000)),
+        ("cacheWrite", base_codec::json_int(0)),
+        ("output", base_codec::json_int(200)),
+        ("cost", base_codec::json_num(cost)),
+      ]),
+    ])),
+  ])
+}
+
+test "usage memo skips SQLite usage reads on overview/quota updates, updates in-place on live write, and fails open on raw SQL writes" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let sim = SimAccountDb::new(rt)
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let now = 1790913600000L
+  core.set_choose_host(fn(_a : String) -> Bool { true }, fn() -> Int64 { now })
+  let st_addr = CH_WS + "/st1"
+  let (today, _) = usage_day_of(now, 0)
+
+  // Seed station_fit verification so real-DB gen-guarded caching is active (mirrors open_schema).
+  core.db.verified_tables.set("station_fit", true)
+  let mk_ov = fn(pct : Int) -> String {
+    "{\"id\":\"st1\",\"name\":\"Station 1\",\"online\":true,\"profiles\":[{\"id\":\"p1\",\"name\":\"Lin Sub\",\"email\":\"lin@example.com\",\"runtime\":\"claude\",\"planText\":\"Max 20x\",\"enabled\":true,\"access\":{\"kind\":\"subscription\"},\"quota\":{\"state\":\"ok\",\"windows\":[{\"label\":\"5h\",\"usedPercent\":" + pct.to_string() + ",\"resetsAt\":" + (now + 3600000L).to_string() + ",\"minutes\":300}]}}]}"
+  }
+  ch_overview(core, "st1", mk_ov(10))
+  let _ = store::upsert_station_doc(core.db, st_addr, "usage", base_codec::json_stringify(umc_usage_doc(today, 12.0, 2)), confirmed=Some(now))
+
+  let usage_sql_reads = [0]
+  core.db.trace_reads = Some(fn(sql_text : String) -> Unit {
+    if sql_text == store::sql_station_doc_one() {
+      usage_sql_reads[0] += 1
+    }
+  })
+
+  // 1) Cold usage open warms docs, view_cache, and summary_cache.
+  let topic_json = "{\"topic\":\"usage\",\"scope\":\"" + CH_WS + "\",\"days\":7}"
+  let topic = match protocol::parse_topic(match base_codec::json_parse(topic_json) { base_codec::JsonParseResult::Ok(j) => j; _ => panic("bad topic") }) {
+    Some(t) => t
+    None => panic("bad topic")
+  }
+  let v0 = ch_topic(core, 1, topic_json)
+  umc_must(present::cj_string(present::cj_arr(v0, "tiles")[0], "value") == Some("$12.00"), "cold usage cost $12.00")
+  umc_must(usage_sql_reads[0] >= 1, "cold usage must read station doc from SQLite, got " + usage_sql_reads[0].to_string())
+  let vkey = CH_WS + "\u{0}" + protocol::topic_key(topic)
+  let core_view0 = match core.usage_memo.view_cache.get(vkey) { Some(k) => k.core.view; None => panic("view_cache not warmed") }
+  let doc_rev0 = match core.usage_memo.docs.get(st_addr) { Some(d) => d.rev; None => panic("usage_memo.docs not warmed") }
+
+  // 2) Quota-only overview write via upsert_station_doc(kind="overview") preserves station_usage_gen -> usage doc cache hit (same rev) & view_cache hit!
+  let _ = store::upsert_station_doc(core.db, st_addr, "overview", mk_ov(65), confirmed=Some(now))
+  let v1 = core.usage_topic_value(topic, false)
+  let doc_rev1 = match core.usage_memo.docs.get(st_addr) { Some(d) => d.rev; None => panic("usage_memo.docs evicted on overview write") }
+  umc_must(doc_rev1 == doc_rev0, "overview write must preserve station_usage_gen and reuse cached usage doc")
+  let core_view1 = match core.usage_memo.view_cache.get(vkey) { Some(k) => k.core.view; None => panic("view_cache evicted unexpectedly") }
+  umc_must(physical_equal(core_view0, core_view1), "quota-only overview update must reuse usage_view_core pointer")
+  umc_must(present::cj_string(present::cj_arr(v1, "tiles")[0], "value") == Some("$12.00"), "cost preserved across quota update")
+
+  // 2b) StationContact::queue (`memory\nlastSeen` via run_soon) must preserve station_usage_gen, station_brief, and station_overview_gen_sync.
+  usage_sql_reads[0] = 0
+  let ov_gen0 = store::station_overview_gen_sync(core.db)
+  let contact = core.station_contact(st_addr)
+  contact.heard(now + 1000L, rt, core.station_contact_due)
+  let _ = core.db.flush_soon()
+  let ov_gen1 = store::station_overview_gen_sync(core.db)
+  umc_must(ov_gen1 == ov_gen0, "contact lastSeen write must preserve station_overview_gen_sync")
+  let v1b = core.usage_topic_value(topic, false)
+  let doc_rev1b = match core.usage_memo.docs.get(st_addr) { Some(d) => d.rev; None => panic("usage_memo.docs evicted on contact write") }
+  umc_must(doc_rev1b == doc_rev1 && usage_sql_reads[0] == 0, "contact lastSeen write must preserve station_usage_gen with 0 SQLite usage reads")
+  umc_must(present::cj_string(present::cj_arr(v1b, "tiles")[0], "value") == Some("$12.00"), "cost preserved across contact write")
+
+  // 2c) Overview write MUST bump station_overview_gen_sync while preserving station_usage_gen.
+  let _ = store::upsert_station_doc(core.db, st_addr, "overview", mk_ov(70), confirmed=Some(now))
+  let ov_gen2 = store::station_overview_gen_sync(core.db)
+  umc_must(ov_gen2 != ov_gen1, "overview write must bump station_overview_gen_sync")
+
+  // 3) Live ClientCore write_held_station_usage_json updates usage_memo.docs in-place AND preserves profile_rows_memo/brief -> 0 SQLite station_doc reads!
+  usage_sql_reads[0] = 0
+  let _ = core.write_held_station_usage_json(st_addr, umc_usage_doc(today, 35.0, 5))
+  let v2 = core.usage_topic_value(topic, false)
+  let doc_rev2 = match core.usage_memo.docs.get(st_addr) { Some(d) => d.rev; None => panic("usage_memo.docs missing after live write") }
+  umc_must(doc_rev2 > doc_rev1, "live usage write must advance cached usage doc rev in-place")
+  umc_must(usage_sql_reads[0] == 0, "in-place live write must incur 0 station_doc SQLite reads, got " + usage_sql_reads[0].to_string())
+  umc_must(present::cj_string(present::cj_arr(v2, "tiles")[0], "value") == Some("$35.00"), "live write must update cost to $35.00")
+
+  // 3b) Failed SQLite write (e.g. SQLITE_FULL) must NOT populate usage_memo with uncommitted doc; next read falls back to persisted DB ($35.00).
+  usage_sql_reads[0] = 0
+  sim.fail_sql_contains = store::sql_station_doc_put()
+  let _ = core.write_held_station_usage_json(st_addr, umc_usage_doc(today, 999.0, 99))
+  sim.fail_sql_contains = ""
+  let held_after_fail = core.read_held_station_usage_json(st_addr)
+  let v2b = core.usage_topic_value(topic, false)
+  umc_must(usage_sql_reads[0] >= 1, "failed write must fail-open and re-read persisted DB doc")
+  umc_must(present::cj_num(present::cj_arr(held_after_fail, "rows")[0], "cost") == Some(35.0), "read_held_station_usage_json must stay at persisted $35.00 after failed write")
+  umc_must(present::cj_string(present::cj_arr(v2b, "tiles")[0], "value") == Some("$35.00"), "usage view must stay at persisted $35.00 after failed write")
+
+  // 4) External raw store::upsert_station_doc(kind="usage") bypasses ClientCore -> fail-open cache miss reads fresh DB value!
+  usage_sql_reads[0] = 0
+  let _ = store::upsert_station_doc(core.db, st_addr, "usage", base_codec::json_stringify(umc_usage_doc(today, 88.0, 9)), confirmed=Some(now))
+  let v3 = core.usage_topic_value(topic, false)
+  let doc_rev3 = match core.usage_memo.docs.get(st_addr) { Some(d) => d.rev; None => panic("usage_memo.docs missing after external write") }
+  umc_must(doc_rev3 > doc_rev2, "external raw usage write must invalidate and reload usage doc")
+  umc_must(usage_sql_reads[0] >= 1, "external raw usage write must fail-open and re-read SQLite, got " + usage_sql_reads[0].to_string())
+  umc_must(present::cj_string(present::cj_arr(v3, "tiles")[0], "value") == Some("$88.00"), "external write must update cost to $88.00")
+
+  // 5) Unsubscribing the last usage topic removes the unsubscribed view_cache entry while keeping
+  // bounded LRU `docs`/`rollups`/`summary_cache` warm across tab switches; workspace drop clears them.
+  let _ = core.handle_wire("{\"id\":1,\"unsubscribe\":true}")
+  umc_must(core.usage_memo.view_cache.length() == 0, "unsubscribe removes unsubscribed view_cache entry")
+  umc_must(core.usage_memo.docs.length() >= 1, "unsubscribe keeps bounded LRU docs warm across tab switches, got " + core.usage_memo.docs.length().to_string())
+  core.usage_memo.drop_workspace(CH_WS, [])
+  umc_must(core.usage_memo.docs.length() == 0 && core.usage_memo.rollups.length() == 0 && core.usage_memo.summary_cache.length() == 0, "workspace drop clears usage_memo caches")
+}
+
+test "P2-9 & P2-12: read_station_usage_meta invalidates both caches on external write and UsageMemoState LRU promotes MRU on hit" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let sim = SimAccountDb::new(rt)
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let now = 1790913600000L
+  core.set_choose_host(fn(_a : String) -> Bool { true }, fn() -> Int64 { now })
+  let st_addr = CH_WS + "/st1"
+  let (today, _) = usage_day_of(now, 0)
+  core.db.verified_tables.set("station_fit", true)
+
+  // Warm both docs and rollups via 30d usage topic read, then live write.
+  ch_overview(core, "st1", "{\"id\":\"st1\",\"name\":\"Station 1\",\"online\":true,\"profiles\":[]}")
+  let _ = store::upsert_station_doc(core.db, st_addr, "usage", base_codec::json_stringify(umc_usage_doc(today, 5.0, 1)), confirmed=Some(now))
+  let _ = ch_topic(core, 1, "{\"topic\":\"usage\",\"scope\":\"" + CH_WS + "\",\"days\":30}")
+  let _ = core.write_held_station_usage_json(st_addr, umc_usage_doc(today, 10.0, 1))
+  umc_must(core.usage_memo.docs.get(st_addr).is_some(), "docs warmed")
+  umc_must(core.usage_memo.get_rollup(st_addr, present::usage_rollup_key(core.utc_offset_min)).is_some() && core.usage_memo.get_rollup(st_addr, present::usage_rollup_key(core.utc_offset_min, days=30)).is_some(), "rollups warmed (7 and 30 days)")
+
+  // P2-9: External raw SQLite write -> read_station_usage_meta detects generation change and clears BOTH docs and rollups!
+  let _ = store::upsert_station_doc(core.db, st_addr, "usage", base_codec::json_stringify(umc_usage_doc(today, 99.0, 9)), confirmed=Some(now + 1000L))
+  let _ = core.read_station_usage_meta(st_addr, 0)
+  umc_must(core.usage_memo.docs.length() == 0 && core.usage_memo.rollups.length() == 0, "P2-9: read_station_usage_meta cleared stale docs and rollups after external write")
+
+  // P2-12: True LRU MRU promotion across 65 stations (cap = 64).
+  let memo = UsageMemoState::new()
+  let mk_entry = fn(i : Int) -> UsageDocCached {
+    let j = base_codec::json_int(i)
+    UsageDocCached::{ raw_json: None, raw_doc: j, read: present::UsageRead::Said(j), index: None, rev: i.to_int64() }
+  }
+  for i in 0..<64 {
+    memo.put_doc("ws/s" + i.to_string(), mk_entry(i))
+  }
+  // Touch s0 so it is promoted to MRU; s1 becomes the oldest LRU entry.
+  umc_must(memo.get_doc("ws/s0").is_some(), "s0 present before promotion")
+  // Insert s64 -> must evict s1, NOT s0!
+  memo.put_doc("ws/s64", mk_entry(64))
+  umc_must(memo.docs.length() == 64, "LRU bounded at 64")
+  umc_must(memo.docs.get("ws/s0").is_some(), "P2-12: MRU-promoted s0 survived eviction")
+  umc_must(memo.docs.get("ws/s1").is_none(), "P2-12: oldest untouched s1 was evicted")
+  umc_must(memo.doc_lru.length() == memo.docs.length() && memo.doc_lru.length() == 64, "P2-2: doc_lru exact length")
+
+  // P2-2: Repeated writes + remove_rollup + clear_entries + 65th station keep both doc_lru and rollup_lru strictly in sync with zero duplicates.
+  let assert_lru_unique = fn(arr : Array[String], expected_len : Int, label : String) -> Unit {
+    umc_must(arr.length() == expected_len, label + " len=" + arr.length().to_string() + " expected=" + expected_len.to_string())
+    let seen : Map[String, Bool] = Map::new()
+    for k in arr {
+      umc_must(!seen.contains(k), label + " duplicate key: " + k)
+      seen.set(k, true)
+    }
+  }
+  for i in 0..<64 {
+    let k = "ws/r" + i.to_string()
+    memo.put_rollup(k, "7:0", mk_entry(i))
+    memo.put_rollup(k, "7:0", mk_entry(i + 100))
+  }
+  assert_lru_unique(memo.rollup_lru, 64, "rollup_lru after repeated writes")
+  memo.remove_rollup("ws/r5")
+  assert_lru_unique(memo.rollup_lru, 63, "rollup_lru after remove_rollup")
+  memo.clear_entries()
+  assert_lru_unique(memo.doc_lru, 0, "doc_lru after clear_entries")
+  assert_lru_unique(memo.rollup_lru, 0, "rollup_lru after clear_entries")
+  for i in 0..<64 {
+    memo.put_rollup("ws/r" + i.to_string(), "7:0", mk_entry(i))
+  }
+  let _ = memo.get_rollup("ws/r0", "7:0")
+  memo.put_rollup("ws/r64", "7:0", mk_entry(64))
+  assert_lru_unique(memo.rollup_lru, 64, "rollup_lru after 65th insert")
+  umc_must(memo.rollups.get(usage_rollup_memo_key("ws/r0", "7:0")).is_some(), "P2-2: promoted r0 survived")
+  umc_must(memo.rollups.get(usage_rollup_memo_key("ws/r1", "7:0")).is_none(), "P2-2: oldest r1 evicted")
+}

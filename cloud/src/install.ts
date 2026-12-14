@@ -175,8 +175,18 @@ const APP_FILES: [RegExp, string][] = [
  * own apps' builds alone (monoid's: RELEASES_UPSTREAM) reads these from still.fail's when it has none (releases.ts
  * upstreamRelease); never an app's feed or build, which would update its apps to another product's.
  */
+/**
+ * Monoid's L4ES system images, each build content-addressed by its file's sha256, which L4ES's nodes fetch from this
+ * cloud's `/releases/` (scripts/l4es-image-put.ts): the station's (station/l4es, `.github/workflows/monoid-station-image.yml`,
+ * with the manifest naming the one a new serverless station gets, l4es.ts `stationImage`), and the relay's and the TCP
+ * entry's (cloud/l4es, put by hand).
+ */
+export const L4ES_IMAGE = /^l4es\/monoid-(station|relay|entry)-[0-9a-f]{64}\.erofs\.zst$/;
+export const L4ES_IMAGE_MANIFEST = "l4es/monoid-station.json";
+
 export function sharedRelease(file: string): boolean {
   if (TUI_FEED.test(file) || TUI_ARCHIVE.test(file)) return true;
+  if (L4ES_IMAGE.test(file) || file === L4ES_IMAGE_MANIFEST) return true;
   return RELEASE_FILE.test(file) || BETA_RELEASE_FILE.test(file) || STATION_ARCHIVE.test(file) || STATION_INCLUDED.test(file) || NODE_FILE.test(file) || /^(station(-beta)?|rescue)\.json$|^(fonts|natives|relay|rescue)\//.test(file);
 }
 
@@ -184,6 +194,8 @@ export function sharedRelease(file: string): boolean {
 export function releaseType(file: string): string | null {
   if (TUI_FEED.test(file)) return "application/json";
   if (TUI_ARCHIVE.test(file)) return "application/gzip";
+  if (L4ES_IMAGE.test(file)) return "application/zstd";
+  if (file === L4ES_IMAGE_MANIFEST) return "application/json";
   const archive = file.endsWith(".zip") ? "application/zip" : file.endsWith(".tar.xz") ? "application/x-xz" : "application/gzip";
   if (RELEASE_FILE.test(file) || BETA_RELEASE_FILE.test(file)) return archive;
   if (STATION_ARCHIVE.test(file)) return file.endsWith(".delta") ? "application/octet-stream" : archive;
@@ -1135,17 +1147,56 @@ elif [ -z "\${STILLFAIL_CONTAINER:-}" ] && { [ -f "$cur/stillfail.pid" ] || [ -n
 fi
 
 swapped=""
+# Atomically exchange two directories on the same filesystem so $app is never absent between renames
+# (macOS renamex_np RENAME_SWAP=0x2, Linux renameat2 AT_FDCWD=-100 RENAME_EXCHANGE=0x2, or GNU mv --exchange).
+exchange_dirs() {
+  if command -v python3 >/dev/null 2>&1 && python3 -c '
+import ctypes, os, sys
+try:
+    libc = ctypes.CDLL(None)
+    a, b = os.fsencode(sys.argv[1]), os.fsencode(sys.argv[2])
+    if sys.platform == "darwin":
+        fn = libc.renamex_np
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(a, b, 2)
+    elif sys.platform.startswith("linux"):
+        fn = libc.renameat2
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        fn.restype = ctypes.c_int
+        rc = fn(-100, a, -100, b, 2)
+    else:
+        rc = -1
+    sys.exit(0 if rc == 0 else 1)
+except Exception:
+    sys.exit(1)
+' "$1" "$2" 2>/dev/null; then
+    return 0
+  fi
+  mv --exchange "$1" "$2" 2>/dev/null
+}
+
 swap_app() {
   mkdir -p "$data"
   rm -rf "$app.old" "$app.new"
   # Stage on $data's filesystem before moving $app aside: when $tmp is on another mount (e.g.
   # tmpfs /tmp vs btrfs /data), mv falls back to a multi-second recursive copy; staging into
-  # $app.new first keeps $app live until both same-filesystem renames complete immediately.
+  # $app.new first keeps $app live until the same-filesystem swap completes.
   if ! mv "$tmp/stillfail" "$app.new"; then
     rm -rf "$app.new"
     return 1
   fi
   if [ -d "$app" ]; then
+    if exchange_dirs "$app.new" "$app"; then
+      if ! mv "$app.new" "$app.old"; then
+        if exchange_dirs "$app.new" "$app"; then
+          rm -rf "$app.new"
+        fi
+        return 1
+      fi
+      swapped=yes
+      return 0
+    fi
     if ! mv "$app" "$app.old"; then
       rm -rf "$app.new"
       return 1
@@ -1191,8 +1242,12 @@ if [ -n "$pid" ] && [ -n "$(said handoff)" ] && [ -n "$(said renew)" ] && same_s
     # back, for the Node serving on it (one that did not get ready) or the one the launcher starts after a while (one
     # that did not take over, its old one gone; Times::rollback).
     rm -rf "$app.failed"
-    mv "$app" "$app.failed" && { mv "$app.old" "$app" || mv "$app.failed" "$app"; }
-    rm -rf "$app.failed"
+    if [ -d "$app" ] && [ -d "$app.old" ] && exchange_dirs "$app.old" "$app"; then
+      rm -rf "$app.old"
+    else
+      mv "$app" "$app.failed" && { mv "$app.old" "$app" || mv "$app.failed" "$app"; }
+      rm -rf "$app.failed"
+    fi
     echo "${say("cloud.install.handoff.keptOld", { why: '$(cat "$data/run/handoff-failed")' })}" >&2
     exit 1
   elif [ -f "$data/run/handoff-failed" ]; then
@@ -1236,7 +1291,10 @@ rollback_restart() {
       [ -n "\${new_pid:-}" ] && stop_pid "$new_pid"
       rm -rf "$app.failed"
       rb_restored=""
-      if mv "$app" "$app.failed"; then
+      if [ -d "$app" ] && exchange_dirs "$app.old" "$app"; then
+        rm -rf "$app.old"
+        rb_restored=yes
+      elif mv "$app" "$app.failed"; then
         if mv "$app.old" "$app"; then
           rm -rf "$app.failed"
           rb_restored=yes

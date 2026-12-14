@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { log } from "../ops/log.ts";
 import { BYTES, NoLink, Refused, bytesOf, type PeerCall, type Rtt } from "./bus.ts";
 import { AskRefused, HubError, type HubClient } from "./hub-client.ts";
-import { HUB_PEER, STREAM_ONLY_METHODS, TELL_METHODS, WAKE_METHODS, isReplyTooLarge } from "./hub-protocol.ts";
+import { HUB_PEER, STREAM_ONLY_METHODS, TELL_METHODS, askWakes, isReplyTooLarge } from "./hub-protocol.ts";
 
 type Json = any;
 type Extras = { rtts?: () => Rtt[]; connected?: (key: string) => boolean; close?: () => void; arrived?: (conn: any) => void };
@@ -40,7 +40,10 @@ export function wrapPeerCallWithHub<C extends PeerCall & Extras>(hub: HubClient,
   const viaHub = { asked: 0, told: 0, iroh: 0 };
   const byIroh = (station: string, workspace: string | null, request: Json) => {
     viaHub.iroh++;
-    return iroh(station, workspace, request);
+    // (`wake` is for the hub alone: a station reached directly is awake, and never sees it)
+    if (request?.wake === undefined) return iroh(station, workspace, request);
+    const { wake: _wake, ...unmarked } = request;
+    return iroh(station, workspace, unmarked);
   };
   const call: PeerCall = async (station, workspace, request) => {
     if (station === HUB_PEER && routing.mirror !== undefined) return routing.mirror(station, workspace, request);
@@ -52,10 +55,12 @@ export function wrapPeerCallWithHub<C extends PeerCall & Extras>(hub: HubClient,
       throw new NoLink("the hub is not connected");
     }
     const method = typeof request?.method === "string" ? request.method : "";
-    const body = { ...request, ...(typeof request?.workspace === "string" || workspace === null ? {} : { workspace }) };
+    // (`wake` is the hub frame's own, never a parameter of the method: the station asked never sees it)
+    const { wake: _wake, ...unmarked } = request ?? {};
+    const body = { ...unmarked, ...(typeof request?.workspace === "string" || workspace === null ? {} : { workspace }) };
     try {
       viaHub.asked++;
-      return await hub.ask(ws, station, body, { wake: WAKE_METHODS.has(method) });
+      return await hub.ask(ws, station, body, { wake: askWakes(request) });
     } catch (e) {
       if (!(e instanceof HubError)) throw e;
       switch (e.code) {

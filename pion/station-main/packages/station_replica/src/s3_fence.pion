@@ -1,0 +1,301 @@
+// The conditional PUT of fence.enc publishes one root, owner and deletion log.
+// Only stage immutable keys. A stale writer must never delete or overwrite a reusable key.
+// Wire format and replay order match station/src/replica/s3-fence.ts.
+import "crypto"
+import "station_common"
+
+pub struct S3Tombstone {
+  pub session_tag : String
+  pub deleted_at : Int64
+  pub archive_id : Option[String]
+}
+
+pub struct FencePin {
+  pub owner : String
+  pub epoch : Int64
+  pub revision : Int64
+  pub hash : String
+  pub ledger : Option[String]
+}
+
+pub struct FenceState {
+  pub pin : FencePin
+  pub root : Option[String]
+  pub etag : String
+  binding : String
+}
+
+pub struct S3Fence {
+  pub base : String
+  client : S3Client
+  key : Bytes
+  ws : String
+  origin : String
+  binding : String
+  source : String
+  nonce : () -> Result[Bytes, String]
+}
+
+fn fence_invalid() -> S3ErrorKind {
+  S3ErrorKind::ProtocolError("Invalid S3 fence or deletion log")
+}
+
+fn fence_result[T](r : Result[T, String]) -> Result[T, S3ErrorKind] {
+  match r {
+    Ok(v) => Ok(v)
+    Err(msg) => Err(S3ErrorKind::ProtocolError(msg))
+  }
+}
+
+/// Supply a fresh random SFB1 salt on each call (host_upkeep ca_nonce).
+pub fn S3Fence::new(client : S3Client, ws : String, origin : String, nonce : () -> Result[Bytes, String]) -> Result[S3Fence, S3ErrorKind] {
+  let t = client.target
+  if !is_workspace(ws) || !is_station(origin) || !is_hex64(t.encryption_key) { return Err(fence_invalid()) }
+  let key = match crypto::hex_to_bytes(t.encryption_key) {
+    Some(data) => data
+    None => return Err(fence_invalid())
+  }
+  let base = cloud_archive_base(key, t.prefix, ws, origin)
+  let binding = crypto::sha256_hex((t.bucket + "\n" + base).to_bytes())
+  let source = crypto::sha256_hex((t.endpoint + "\n" + binding).to_bytes())
+  Ok(S3Fence::{ nonce: nonce, source: source, base: base, client: client, key: key, ws: ws, origin: origin, binding: binding })
+}
+
+pub fn S3Fence::session_tag(self : S3Fence, key : String, created_at : Int64) -> Result[String, S3ErrorKind] {
+  if created_at < 0L || created_at > s3_safe_int { return Err(fence_invalid()) }
+  Ok(crypto::hmac_sha256_hex(self.key, ("session\n" + self.binding + "\n" + created_at.to_string() + "\n" + key).to_bytes()))
+}
+
+fn S3Fence::ctx(self : S3Fence, name : String) -> Sfb1Context {
+  Sfb1Context::{ ws: self.ws, origin: self.origin, logical_path: "archive/" + self.binding + "/" + name }
+}
+
+fn S3Fence::seal(self : S3Fence, name : String, text : String) -> Result[Bytes, S3ErrorKind] {
+  let salt = fence_result((self.nonce)())?
+  fence_result(sfb1_seal(self.key, self.ctx(name), text.to_bytes(), salt))
+}
+
+fn fence_num(s : String) -> Result[Int64, S3ErrorKind] {
+  let n = s3_decimal(s)
+  if n < 0L || s != n.to_string() { return Err(fence_invalid()) }
+  Ok(n)
+}
+
+fn fence_hash(s : String) -> Result[Option[String], S3ErrorKind] {
+  if s == "-" { return Ok(None) }
+  if !is_hex64(s) { return Err(fence_invalid()) }
+  Ok(Some(s))
+}
+
+fn fence_event_line(e : S3Tombstone) -> Result[String, S3ErrorKind] {
+  if !is_hex64(e.session_tag) || e.deleted_at < 0L || e.deleted_at > s3_safe_int { return Err(fence_invalid()) }
+  match e.archive_id {
+    Some(id) => if !station_common::is_lower_hex_len(id, 32) { return Err(fence_invalid()) }
+    None => ()
+  }
+  Ok(e.session_tag + " " + e.deleted_at.to_string() + " " + e.archive_id.unwrap_or("-"))
+}
+
+fn fence_event(line : String) -> Result[S3Tombstone, S3ErrorKind] {
+  let parts = line.split(" ")
+  if parts.length() != 3 { return Err(fence_invalid()) }
+  let event = S3Tombstone::{
+    session_tag: parts[0],
+    deleted_at: fence_num(parts[1])?,
+    archive_id: if parts[2] == "-" { None } else { Some(parts[2]) },
+  }
+  if fence_event_line(event)? != line { return Err(fence_invalid()) }
+  Ok(event)
+}
+
+fn valid_pin(p : FencePin) -> Bool {
+  is_station(p.owner) && p.epoch >= 1L && p.revision >= p.epoch && p.revision <= s3_safe_int && is_hex64(p.hash) &&
+  (p.ledger is None || is_hex64(p.ledger.unwrap_or("")))
+}
+
+/// Apply pages idempotently, newest first. Persist the pin only after replay and cache invalidation succeed.
+pub fn S3Fence::read(
+  self : S3Fence,
+  pin : Option[FencePin],
+  apply : (Array[S3Tombstone]) -> Result[Unit, String],
+) -> Result[Option[FenceState], S3ErrorKind] {
+  let obj = match self.client.get_versioned(self.base + "/fence.enc", 4096) {
+    Ok(v) => v
+    Err(NotFound) if pin is None => return Ok(None)
+    Err(e) => return Err(e)
+  }
+  let fields = fence_result(sfb1_open(self.key, self.ctx("fence"), obj.body))?.to_string().split(" ")
+  if fields.length() != 6 || fields[0] != "F1" { return Err(fence_invalid()) }
+  let current = FencePin::{
+    owner: fields[1],
+    epoch: fence_num(fields[2])?,
+    revision: fence_num(fields[3])?,
+    hash: crypto::sha256_hex(obj.body),
+    ledger: fence_hash(fields[5])?,
+  }
+  if !valid_pin(current) { return Err(fence_invalid()) }
+  let root = fence_hash(fields[4])?
+  let mut stop : Option[String] = None
+  let mut floor_epoch = 1L
+  let mut floor_revision = 0L
+  match pin {
+    Some(old) => {
+      if !valid_pin(old) || current.epoch < old.epoch || current.revision - old.revision < current.epoch - old.epoch ||
+      (current.epoch == old.epoch && current.owner != old.owner) || (current.revision == old.revision && current.hash != old.hash) {
+        return Err(S3ErrorKind::ProtocolError("S3 fence rollback or fork"))
+      }
+      stop = old.ledger
+      floor_epoch = old.epoch
+      floor_revision = old.revision
+    }
+    None => ()
+  }
+  let mut next = current.ledger
+  let mut max_epoch = current.epoch
+  let mut max_revision = current.revision
+  while next != stop {
+    let hash = match next {
+      Some(v) => v
+      None => return Err(fence_invalid())
+    }
+    let page = self.client.get_versioned(self.base + "/" + hash + "/tombstones.enc", 65536)?
+    if crypto::sha256_hex(page.body) != hash { return Err(fence_invalid()) }
+    let lines = fence_result(sfb1_open(self.key, self.ctx("tombstones"), page.body))?.to_string().split("\n")
+    if lines.length() < 2 || lines.length() > 513 { return Err(fence_invalid()) }
+    let header = lines[0].split(" ")
+    if header.length() != 4 || header[0] != "T1" { return Err(fence_invalid()) }
+    let epoch = fence_num(header[1])?
+    let revision = fence_num(header[2])?
+    if epoch < floor_epoch || epoch > max_epoch || revision <= floor_revision || revision > max_revision || revision <= epoch {
+      return Err(fence_invalid())
+    }
+    next = fence_hash(header[3])?
+    max_epoch = epoch
+    max_revision = revision - 1L
+    let events : Array[S3Tombstone] = []
+    for i in 1..<lines.length() { events.push(fence_event(lines[i])?) }
+    fence_result(apply(events))?
+  }
+  Ok(Some(FenceState::{ pin: current, root: root, etag: obj.etag, binding: self.source }))
+}
+
+// Only 412 shows that the target checked the condition. A race (409) proves nothing.
+fn S3Client::refused(self : S3Client, key : String, body : Bytes, tag : Option[String]) -> Result[Bool, S3ErrorKind] {
+  match self.put_conditional(key, body, tag) {
+    Err(HttpError(412, _)) => Ok(true)
+    Err(e) => Err(e)
+    Ok(_) => Ok(false)
+  }
+}
+
+fn S3Fence::probe_conditions(self : S3Fence) -> Result[Unit, S3ErrorKind] {
+  let client = self.client
+  if client.conditions_checked.get(self.binding) is Some(true) { return Ok(()) }
+  let tag = fn(part : String) -> String {
+    crypto::hmac_sha256_hex(self.key, ("probe/v1/" + part + "/" + self.binding).to_bytes())
+  }
+  let key = self.base + "/" + tag("key") + ".probe"
+  let first = tag("0")
+  let alternate = tag("1")
+  let body = first.to_bytes()
+  // Check the marker before any writes. A target can ignore even the first precondition.
+  let (etag, changed) = match client.get_versioned(key, 4096) {
+    Err(NotFound) => (client.put_conditional(key, body, None)?, alternate)
+    Err(e) => return Err(e)
+    Ok(obj) => {
+      let marker = obj.body.to_string()
+      if marker != first && marker != alternate { return Err(S3ErrorKind::ProtocolError("Unexpected S3 probe marker")) }
+      (strong_tag(obj.etag)?, if marker == first { alternate } else { first })
+    }
+  }
+  let _ = client.verify_conditions(key, body, changed.to_bytes(), etag)?
+  client.conditions_checked.set(self.binding, true)
+  Ok(())
+}
+
+fn S3Client::verify_conditions(self : S3Client, key : String, body : Bytes, changed : Bytes, etag : String) -> Result[String, S3ErrorKind] {
+  if !self.refused(key, body, None)? {
+    return Err(S3ErrorKind::ProtocolError("S3 ignored If-None-Match"))
+  }
+  // Replace the marker and try the old tag. A constant ETag cannot fence a stale writer.
+  let current = self.put_conditional(key, changed, Some(etag))?
+  if current == etag || !self.refused(key, body, Some(etag))? {
+    return Err(S3ErrorKind::ProtocolError("S3 ignored If-Match"))
+  }
+  Ok(current)
+}
+
+pub fn S3Fence::claim(self : S3Fence, owner : String) -> Result[FenceState, S3ErrorKind] {
+  if owner != self.origin { return Err(fence_invalid()) }
+  self.publish(None, owner, 1L, None, [])
+}
+
+/// Only a verified restore can name its former station. Never claim on an ordinary retry.
+pub fn S3Fence::claim_formerly(
+  self : S3Fence,
+  previous : Option[FenceState],
+  owner : String,
+  expected_owner : String,
+) -> Result[FenceState, S3ErrorKind] {
+  if owner == expected_owner { return Err(fence_invalid()) }
+  match previous {
+    None => {
+      if expected_owner != self.origin { return Err(fence_invalid()) }
+      self.publish(None, owner, 2L, None, [])
+    }
+    Some(old) => {
+      if old.pin.owner != expected_owner { return Err(fence_invalid()) }
+      self.publish(previous, owner, old.pin.epoch + 1L, old.root, [])
+    }
+  }
+}
+
+pub fn S3Fence::commit(
+  self : S3Fence,
+  previous : FenceState,
+  owner : String,
+  root : Option[String],
+  events : Array[S3Tombstone],
+) -> Result[FenceState, S3ErrorKind] {
+  if previous.pin.owner != owner { return Err(S3ErrorKind::ProtocolError("S3 fence owner changed")) }
+  self.publish(Some(previous), owner, previous.pin.epoch, root, events)
+}
+
+fn S3Fence::publish(
+  self : S3Fence,
+  previous : Option[FenceState],
+  owner : String,
+  epoch : Int64,
+  root : Option[String],
+  events : Array[S3Tombstone],
+) -> Result[FenceState, S3ErrorKind] {
+  if !is_station(owner) || events.length() > 512 || (root is Some(_) && !is_hex64(root.unwrap_or(""))) { return Err(fence_invalid()) }
+  let mut revision = epoch
+  let mut ledger : Option[String] = None
+  let mut condition : Option[String] = None
+  match previous {
+    Some(old) => {
+      if old.binding != self.source || old.pin.revision >= s3_safe_int { return Err(fence_invalid()) }
+      condition = Some(strong_tag(old.etag)?)
+      revision = old.pin.revision + 1L
+      ledger = old.pin.ledger
+    }
+    None => ()
+  }
+  let counter = epoch.to_string() + " " + revision.to_string()
+  let page = StringBuilder()
+  page.write_string("T1 " + counter + " " + ledger.unwrap_or("-"))
+  for event in events { page.write_string("\n" + fence_event_line(event)?) }
+  self.probe_conditions()?
+  if events.length() > 0 {
+    let sealed = self.seal("tombstones", page.to_string())?
+    let hash = crypto::sha256_hex(sealed)
+    let _ = self.client.put_conditional(self.base + "/" + hash + "/tombstones.enc", sealed, None)?
+    ledger = Some(hash)
+  }
+  let wire = "F1 " + owner + " " + counter + " " + root.unwrap_or("-") + " " + ledger.unwrap_or("-")
+  let body = self.seal("fence", wire)?
+  let etag = self.client.put_conditional(self.base + "/fence.enc", body, condition)?
+  let pin = FencePin::{ owner: owner, epoch: epoch, revision: revision, hash: crypto::sha256_hex(body), ledger: ledger }
+  Ok(FenceState::{ pin: pin, root: root, etag: etag, binding: self.source })
+}

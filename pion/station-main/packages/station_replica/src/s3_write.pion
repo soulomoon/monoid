@@ -1,0 +1,186 @@
+// A write identifies the complete stored bytes. Part tags belong only to the completion request.
+import "crypto"
+import "station_common"
+
+pub struct S3Write {
+  pub size : Int64
+  pub sha256 : String
+  pub etag : Option[String]
+}
+
+fn write_tag(tag : Option[String]) -> Option[String] {
+  match tag {
+    Some(t) if strong_tag(t).is_ok() => tag
+    _ => None
+  }
+}
+
+pub fn S3Client::put_tracked(self : S3Client, key : String, body : Bytes) -> Result[S3Write, S3ErrorKind] {
+  let (_, tag) = self.put_body(key, body)?
+  Ok(S3Write::{ size: body.length().to_int64(), sha256: crypto::sha256_hex(body), etag: tag })
+}
+
+fn S3Client::put_body(self : S3Client, key : String, body : Bytes) -> Result[(Bytes, Option[String]), S3ErrorKind] {
+  if body.length() <= self.multipart_threshold || body.length() == 0 {
+    let extra : Map[String, String] = Map::new()
+    extra.set("content-type", "application/octet-stream")
+    extra.set("accept-encoding", "identity")
+    let res = self.request("PUT", key, Map::new(), body, extra, limit=65536)?
+    let tag = put_result(res)?
+    return Ok((res.body, write_tag(tag)))
+  }
+  let id = self.start_multipart(key)?
+  let result = self.put_parts(key, id, body)
+  if result.is_err() { self.abort_multipart(key, id) }
+  result
+}
+
+// Every response read through s3_check_body comes of a request asking for identity (R2 compresses its XML answers).
+fn put_result(res : S3HttpResponse) -> Result[Option[String], S3ErrorKind] {
+  if res.status != 200 { return Err(s3_status_error(res.status, res.body)) }
+  if header_get_ci(res.headers, "content-range").is_some() { return Err(S3ErrorKind::ProtocolError("Unexpected S3 PUT range")) }
+  s3_check_body(res, 0)?
+  Ok(header_get_ci(res.headers, "etag"))
+}
+
+fn S3Client::start_multipart(self : S3Client, key : String) -> Result[String, S3ErrorKind] {
+  let query : Map[String, String] = Map::new()
+  query.set("uploads", "")
+  let extra : Map[String, String] = Map::new()
+  extra.set("content-type", "application/octet-stream")
+  extra.set("accept-encoding", "identity")
+  let res = self.request("POST", key, query, Bytes::new(0), extra, limit=65536)?
+  if res.status != 200 { return Err(s3_status_error(res.status, res.body)) }
+  s3_check_body(res, 65536)?
+  match extract_xml_tag(res.body.to_string(), "UploadId") {
+    Some(id) if id != "" => Ok(id)
+    _ => Err(S3ErrorKind::ProtocolError("S3 CreateMultipartUpload returned no UploadId"))
+  }
+}
+
+fn S3Client::upload_part(self : S3Client, key : String, id : String, number : Int, body : Bytes) -> Result[String, S3ErrorKind] {
+  let query : Map[String, String] = Map::new()
+  query.set("partNumber", number.to_string())
+  query.set("uploadId", id)
+  let extra : Map[String, String] = Map::new()
+  extra.set("accept-encoding", "identity")
+  let res = self.request("PUT", key, query, body, extra, limit=65536)?
+  match put_result(res)? {
+    Some(tag) if tag != "" => Ok(if tag.contains("<") || tag.contains(">") || tag.contains("&") { escape_xml(tag) } else { tag })
+    _ => Err(S3ErrorKind::ProtocolError("Invalid S3 part ETag"))
+  }
+}
+
+fn S3Client::put_parts(self : S3Client, key : String, id : String, body : Bytes) -> Result[(Bytes, Option[String]), S3ErrorKind] {
+  let size = if self.multipart_part_size > 0 { self.multipart_part_size } else { multipart_part_size }
+  let parts : Array[(Int, String)] = []
+  let mut offset = 0
+  while offset < body.length() {
+    let end = if body.length() - offset > size { offset + size } else { body.length() }
+    let number = parts.length() + 1
+    let tag = self.upload_part(key, id, number, station_common::bytes_slice(body, offset, end))?
+    parts.push((number, tag))
+    offset = end
+  }
+  self.complete_multipart(key, id, parts)
+}
+
+fn S3Client::complete_multipart(self : S3Client, key : String, id : String, parts : Array[(Int, String)]) -> Result[(Bytes, Option[String]), S3ErrorKind] {
+  let sb = StringBuilder::new()
+  sb.write_string("<CompleteMultipartUpload>")
+  for part in parts {
+    sb.write_string("<Part><PartNumber>" + part.0.to_string() + "</PartNumber><ETag>" + part.1 + "</ETag></Part>")
+  }
+  sb.write_string("</CompleteMultipartUpload>")
+  let query : Map[String, String] = Map::new()
+  query.set("uploadId", id)
+  let extra : Map[String, String] = Map::new()
+  extra.set("content-type", "application/xml")
+  extra.set("accept-encoding", "identity")
+  let res = self.request("POST", key, query, sb.to_string().to_bytes(), extra, limit=65536)?
+  if res.status != 200 { return Err(s3_status_error(res.status, res.body)) }
+  s3_check_body(res, 65536)?
+  if header_get_ci(res.headers, "content-range").is_some() { return Err(S3ErrorKind::ProtocolError("Unexpected S3 completion range")) }
+  let tag = completed_tag(res.body.to_string(), key, self.target.bucket)?
+  let header = header_get_ci(res.headers, "etag")
+  if tag.is_some() && header.is_some() && tag != header { return Err(S3ErrorKind::ProtocolError("Conflicting S3 CompleteMultipartUpload ETags")) }
+  Ok((res.body, tag))
+}
+
+// A successful HTTP status can precede an XML Error. Read just the flat S3 result grammar.
+// A self-closing result is a successful upload without a version tag.
+fn completed_tag(xml : String, key : String, bucket : String) -> Result[Option[String], S3ErrorKind] {
+  let invalid = S3ErrorKind::ProtocolError("Invalid S3 CompleteMultipartUpload response")
+  let tokens = xml.trim().split("<")
+  if tokens.length() < 2 || tokens[0] != "" { return Err(invalid) }
+  let mut i = 1
+  if tokens[i].starts_with("?xml ") {
+    if !tokens[i].trim().ends_with("?>") || tokens[i].index_of(">") != tokens[i].trim().length() - 1 { return Err(invalid) }
+    i += 1
+  }
+  if i >= tokens.length() { return Err(invalid) }
+  let opening = tokens[i].trim()
+  if opening.index_of(">") != opening.length() - 1 || opening.length() == 0 { return Err(invalid) }
+  let empty = opening.ends_with("/>")
+  let start = opening.slice(0, opening.length() - (if empty { 2 } else { 1 })).trim()
+  let mut end = 0
+  while end < start.length() && !is_xml_ws(start.code_unit_at(end)) { end += 1 }
+  let root = start.slice(0, end)
+  if result_name(root) != "CompleteMultipartUploadResult" { return Err(invalid) }
+  let mut attrs = start.slice(end, start.length()).trim()
+  while attrs != "" {
+    let eq = attrs.index_of("=")
+    if eq < 1 { return Err(invalid) }
+    let name = attrs.slice(0, eq).trim()
+    if name != "xmlns" && !(name.starts_with("xmlns:") && result_name(name) != "") { return Err(invalid) }
+    let value = attrs.slice(eq + 1, attrs.length()).trim()
+    if !value.starts_with("\"") && !value.starts_with("'") { return Err(invalid) }
+    let tail = value.slice(1, value.length())
+    let close = tail.index_of(value.slice(0, 1))
+    if close < 0 { return Err(invalid) }
+    attrs = tail.slice(close + 1, tail.length()).trim()
+  }
+  i += 1
+  if empty {
+    if i != tokens.length() { return Err(invalid) }
+    return Ok(None)
+  }
+  let last = tokens.length() - 1
+  if i > last || tokens[last] != "/" + root + ">" { return Err(invalid) }
+  let fields : Map[String, String] = Map::new()
+  while i < last {
+    let item = tokens[i]
+    let gt = item.index_of(">")
+    if gt <= 0 || i + 1 >= last { return Err(invalid) }
+    let tag = item.slice(0, gt).trim()
+    let name = result_name(tag)
+    if name == "" || name == "Error" || name == "Code" || name == "Message" ||
+    fields.contains(name) || tokens[i + 1].trim() != "/" + tag + ">" { return Err(invalid) }
+    let raw = item.slice(gt + 1, item.length())
+    let entities = raw.split("&")
+    for j in 1..<entities.length() {
+      let part = entities[j]
+      let semi = part.index_of(";")
+      if semi < 1 { return Err(invalid) }
+      let ref = "&" + part.slice(0, semi + 1)
+      if unescape_xml(ref) == ref { return Err(invalid) }
+    }
+    fields.set(name, unescape_xml(raw))
+    i += 2
+  }
+  if fields.get("Key").unwrap_or(key) != key || fields.get("Bucket").unwrap_or(bucket) != bucket { return Err(invalid) }
+  Ok(write_tag(fields.get("ETag")))
+}
+
+fn result_name(tag : String) -> String {
+  let parts = tag.split(":")
+  if parts.length() > 2 { return "" }
+  for part in parts {
+    if part == "" { return "" }
+    for i in 0..<part.length() {
+      let c = part.code_unit_at(i)
+      if !is_xml_ns_char(c) || (i == 0 && c < 65) { return "" }
+    }
+  }
+  parts[parts.length() - 1]
+}

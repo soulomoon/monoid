@@ -3,7 +3,7 @@
 // has are read from the same header (shownFactsSoon), so a message carries them and a page shows them before it reads the
 // film's head and its end.
 import { open } from "node:fs/promises";
-import { type Facts, facts, readAsync, readSync } from "../../../client/core-ts/src/mediaFacts.ts";
+import { type Facts, facts, readAsync, readSync } from "../../../shared/mediaFacts.ts";
 
 export type { Facts };
 

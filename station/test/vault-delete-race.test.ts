@@ -122,7 +122,7 @@ for (const recursive of [false, true]) test(`old prepared writes cannot restore 
     old.exec(`PRAGMA journal_mode=WAL; PRAGMA recursive_triggers=${recursive ? "ON" : "OFF"};
       CREATE TABLE vaults (ws TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));
       CREATE TABLE vault_items (ws TEXT NOT NULL, vault TEXT NOT NULL, id TEXT NOT NULL, version INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,vault,id));
-      CREATE TABLE vault_boxes (ws TEXT NOT NULL, device TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,device));`);
+      CREATE TABLE vault_box_signers (ws TEXT NOT NULL, device TEXT NOT NULL, signer TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,device,signer));`);
     const saveVault = old.prepare("INSERT INTO vaults (ws, id, seq, body) VALUES (?, ?, ?, ?) ON CONFLICT (ws, id) DO UPDATE SET seq = excluded.seq, body = excluded.body");
     const saveItem = old.prepare("INSERT INTO vault_items (ws, vault, id, version, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (ws, vault, id) DO UPDATE SET version = excluded.version, body = excluded.body");
     const vault = { ws: "w", id: "v", seq: 0, members: ["alice"] };

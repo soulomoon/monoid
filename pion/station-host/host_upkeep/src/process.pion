@@ -1,21 +1,30 @@
+import "host_shim"
+import "proc"
 import "host_runtime"
 
-extern "C" fn upkeep_command(packed : Ptr, len : Int, argc : Int, cancel : Int, timeout : Int, size : Ptr) -> Ptr
+extern "C" fn upkeep_command_stdin(packed : Ptr, len : Int, argc : Int, stdin_path : Ptr, cancel : Int, timeout : Int, size : Ptr) -> Ptr
+extern "C" fn upkeep_git_query(packed : Ptr, len : Int, argc : Int, timeout : Int, size : Ptr, exit_code : Ptr) -> Ptr
 
-fn command_with_fd(args : Array[String], fd : Int, timeout : Int) -> Result[String,String] {
+fn pack_command(args : Array[String]) -> Result[String, String] {
   let sb = StringBuilder()
   for arg in args {
     if arg.contains("\x00") { return Err("invalid process argument") }
     sb.write_string(arg)
     sb.write_char(0.unsafe_to_char())
   }
-  let buf = sb.to_string()
+  Ok(sb.to_string())
+}
+
+fn command_with_stdin_fd(args : Array[String], stdin_path : String, fd : Int, timeout : Int) -> Result[String,String] {
+  if stdin_path.contains("\x00") { return Err("invalid stdin path") }
+  let buf = pack_command(args)?
   let size = ptr_alloc(4L)
-  let p = upkeep_command(buf.as_cstr(),buf.to_bytes().length(),args.length(),fd,timeout,size)
+  let p = upkeep_command_stdin(buf.as_cstr(),buf.to_bytes().length(),args.length(),stdin_path.as_cstr(),fd,timeout,size)
   let n = ptr_read_i32(size,0L)
   ptr_free(size)
   if ptr_is_null(p) {
     if n == -2 { return Err("ENOENT: " + args[0]) }
+    if n < -1000 { return Err("exit " + (-1000 - n).to_string()) }
     return Err(args[0] + " failed or was cancelled")
   }
   let text = bytes_from_ptr(p,n).to_string()
@@ -23,10 +32,34 @@ fn command_with_fd(args : Array[String], fd : Int, timeout : Int) -> Result[Stri
   Ok(text)
 }
 
+fn command_with_fd(args : Array[String], fd : Int, timeout : Int) -> Result[String,String] {
+  command_with_stdin_fd(args, "", fd, timeout)
+}
+
+// The Git probe keeps its output together with the exit code, including diagnostics.
+fn git_query(args : Array[String], timeout : Int) -> Option[(Int, String)] {
+  let buf = match pack_command(args) { Ok(packed) => packed; Err(_) => return None }
+  let size = ptr_alloc(4L)
+  let exit_code = ptr_alloc(4L)
+  let p = upkeep_git_query(buf.as_cstr(), buf.to_bytes().length(), args.length(), timeout, size, exit_code)
+  let n = ptr_read_i32(size, 0L)
+  let code = ptr_read_i32(exit_code, 0L)
+  ptr_free(size)
+  ptr_free(exit_code)
+  if ptr_is_null(p) { return None }
+  let text = bytes_from_ptr(p, n).to_string()
+  ptr_free(p)
+  Some((code, text))
+}
+
 pub fn command(w : World, token : host_runtime::CancelToken, args : Array[String], timeout : Int) -> Result[String,String] {
+  command_with_stdin(w, token, args, "", timeout)
+}
+
+pub fn command_with_stdin(w : World, token : host_runtime::CancelToken, args : Array[String], stdin_path : String, timeout : Int) -> Result[String,String] {
   let fd = host_runtime::subscribe(token)
   if fd < 0 { return Err("cannot subscribe to process cancellation") }
-  let res = command_with_fd(args, fd, timeout)
+  let res = command_with_stdin_fd(args, stdin_path, fd, timeout)
   host_runtime::unsubscribe(w,token,fd)
   res
 }
@@ -35,4 +68,54 @@ pub fn command(w : World, token : host_runtime::CancelToken, args : Array[String
 /// (`token`) ending it at once: a command other parts run off their actor (a link preview's `gh api`).
 pub fn run_output(w : World, token : host_runtime::CancelToken, args : Array[String], timeout : Int) -> Result[String,String] {
   command(w, token, args, timeout)
+}
+
+// Shared by runtime updates and the MAR probe before a new runner starts.
+pub fn run_lines(w : World, stop : host_runtime::CancelToken, argv : Array[String], opts : proc::SpawnOptions, limit_ms : Int64, on_line : (String) -> Unit) -> (Bool, String, Int) {
+  let child = match proc::child_spawn(w, argv, opts) { Ok(c) => c; Err(e) => return (false, e + "\n", -1) }
+  proc::child_close_stdin(w, child)
+  let said_all = StringBuilder()
+  let carry = ["", ""]
+  let open = [true, true]
+  let deadline = clock_now_ms(w) + limit_ms
+  let take = fn(which : Int, chunk : Bytes) -> Unit {
+    let text = carry[which] + host_shim::decode_utf8_lossy_bytes(chunk)
+    let parts = text.split("\n")
+    for i in 0..<(parts.length() - 1) { on_line(parts[i]); said_all.write_string(parts[i] + "\n") }
+    carry[which] = parts[parts.length() - 1]
+  }
+  while open[0] || open[1] {
+    if host_runtime::cancelled(stop) || clock_now_ms(w) >= deadline {
+      let timed_out = !host_runtime::cancelled(stop)
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      return (false, said_all.to_string(), if timed_out { -2 } else { -1 })
+    }
+    for which in [0, 1] {
+      if !open[which] { continue }
+      // (each stream waited on a little in turn: a command's output is another program's, read as it comes)
+      let got = if which == 0 { proc::child_read_stdout_timeout(w, child, 65536, 100) } else { proc::child_read_stderr_timeout(w, child, 65536, 100) }
+      match got { Ok(Data(b)) => take(which, b); Ok(Timeout) => (); Ok(Eof) | Err(_) => open[which] = false }
+    }
+  }
+  for which in [0, 1] { if carry[which] != "" { on_line(carry[which]); said_all.write_string(carry[which] + "\n") } }
+  // Wait for exit with deadline + stop polling so a child that closed stdout/stderr but stays alive cannot hang shutdown.
+  while true {
+    match proc::child_try_wait(w, child) {
+      Ok(Some(Exited(c))) => { proc::child_close(w, child); return (c == 0, said_all.to_string(), c) }
+      Ok(Some(_)) => { proc::child_close(w, child); return (false, said_all.to_string(), -1) }
+      Err(_) => { proc::child_close(w, child); return (false, said_all.to_string(), -1) }
+      Ok(None) => ()
+    }
+    if host_runtime::cancelled(stop) || clock_now_ms(w) >= deadline {
+      let timed_out = !host_runtime::cancelled(stop)
+      let _ = proc::child_kill_tree(w, child)
+      let _ = proc::child_wait(w, child)
+      proc::child_close(w, child)
+      return (false, said_all.to_string(), if timed_out { -2 } else { -1 })
+    }
+    sleep_ms(w, 50) // timer: poll child exit after stdout/stderr EOF until stop or deadline
+  }
+  (false, said_all.to_string(), -1)
 }

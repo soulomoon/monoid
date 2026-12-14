@@ -15,12 +15,17 @@ test("a local Mac archive goes only after the uploaded bytes have been checked",
   const bin = join(tmp, "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "curl"), `#!/bin/sh
-out= upload=
+out= upload= status=
 while [ "$#" -gt 0 ]; do
-  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; esac
+  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -w) shift; status=$1 ;; esac
   shift
 done
-if [ -n "$upload" ]; then
+if [ -n "$status" ]; then
+  # (release-put.sh looking at what a name written once holds before it puts it)
+  [ -f "$FAKE_OBJECT" ] || { printf 404; exit 0; }
+  if [ "\${FAKE_GET:-}" = corrupt ]; then printf wrong > "$out"; else cp "$FAKE_OBJECT" "$out"; fi
+  printf 200
+elif [ -n "$upload" ]; then
   [ "\${FAKE_PUT:-}" != fail ] || exit 1
   cp "$upload" "$FAKE_OBJECT"
 elif [ -n "$out" ]; then
@@ -52,6 +57,8 @@ fi
   assert.equal(existsSync(source), false);
   assert.equal(existsSync(stage), false);
 
+  // (not there yet: the same bytes there are not put again, test/release-write-once.test.ts)
+  rmSync(object);
   prepare();
   result = run({ FAKE_PUT: "fail" });
   assert.notEqual(result.status, 0, result.stderr);

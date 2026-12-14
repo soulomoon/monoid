@@ -15,12 +15,13 @@ import * as looks from "../looks.ts";
 import { t } from "../i18n.ts";
 import * as ops from "../ops.ts";
 import * as prefs from "../prefs.ts";
+import { mergeModelPatches, modelDeltaValid, MODEL_DELTA_FIELDS, modelReplacements, type ModelPatch } from "../profile-model-edits.ts";
 import * as refs from "../refs.ts";
 import type { SpanContext } from "../trace.ts";
 import { StationAddr } from "../station/addr.ts";
 import { ofAddress } from "../workspace.ts";
 import { MOVED } from "../station/requests.ts";
-import type { SendTraceHandle } from "../station/send-trace.ts";
+import type { SendFailure, SendTraceHandle } from "../station/send-trace.ts";
 import { arr as arrU, get as getU, hex, isObject, utf8 } from "../util.ts";
 import { keptCode } from "../notice-code.ts";
 import { PENDING_PREFIX, sentAs, type Change } from "./local.ts";
@@ -48,31 +49,22 @@ const unreachedCode = (error: CoreError) => error.code === "host" || error.code 
 const parse = (station: string) => Effect.try({ try: () => StationAddr.parse(station), catch: asCoreError });
 
 /// What goes out of a message written here, with the key that makes it go once however often it is sent.
-function outgoing(inner: Inner, station: string, text: string, attachments: unknown, quotes: unknown, client: string | null, uploads: { id: string; name: string; size: number; width?: number; height?: number }[] = []): J {
+function outgoing(inner: Inner, station: string, text: string, attachments: unknown, quotes: unknown, client: string | null, uploads: { id: string; name: string; size: number; width?: number; height?: number }[] = [], serialized = false): J {
   const key = new Uint8Array(16);
   inner.host.randomBytes(key);
   // An image's size the page had not heard of yet when it sent it: as the core has read it since.
   uploads = uploads.map((u) => u.width && u.height ? u : { ...u, ...inner.composers.sizeOf(u.id) });
   // And how far it has gone already: its card goes on from there.
   uploads = uploads.map((u) => ({ ...u, ...inner.composers.sentOf(u.id) }));
-  const message: J = { text: refs.expand(inner.data, station, text), attachments, quotes, queued: true, ...(uploads.length ? { uploads } : {}), idem: hex(key) };
+  const message: J = { text: serialized ? text : refs.expand(inner.data, station, text, inner.host.cloudOrigin()), attachments, quotes, queued: true, ...(uploads.length ? { uploads } : {}), idem: hex(key) };
   const from = client ?? prefs.sentFrom(inner.data);
   if (from !== null && from !== "") message.client = from;
   return message;
 }
 
-/// One profile's `profileModels` writes: the one on the wire (`tail`) and those coalesced behind it (`pending`).
-type ProfileModelsSlot = {
-  tail: Deferred.Deferred<unknown, CoreError>;
-  tailDone: boolean;
-  pending: {
-    op: ops.Request;
-    body: Record<string, unknown>;
-    // What the writes waiting in it change, later ones over earlier: all the overlay keeps where the write before fails.
-    edit: { models?: unknown; disabledModels?: unknown };
-    done: Deferred.Deferred<unknown, CoreError>;
-  } | null;
-};
+/// One profile's model writes. A sent batch is immutable while the next batch collects new intents.
+type ModelBatch = { body: ModelPatch; done: Deferred.Deferred<unknown, CoreError> };
+type ProfileModelsSlot = { wire: ModelBatch | null; next: ModelBatch | null };
 
 export class ViewCalls {
   readonly #inner: Inner;
@@ -163,11 +155,11 @@ export class ViewCalls {
     return item.trace;
   }
 
-  #failPendingTraces(queueKey: string): void {
+  #failPendingTraces(queueKey: string, why: SendFailure): void {
     for (const [id, item] of [...this.#pendingTraces]) {
       if (item.queueKey !== queueKey) continue;
       this.#pendingTraces.delete(id);
-      item.trace.failed();
+      item.trace.failed(why);
     }
   }
 
@@ -272,14 +264,17 @@ export class ViewCalls {
     return Effect.gen({ self: this }, function* () {
       let entry = this.#local.outboxGet(station, thread, id);
       if (entry === undefined) {
-        trace?.failed();
+        trace?.failed("outbox_missing");
         return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_outbox")));
       }
       let restoring = false;
+      // (the step it is at: where it failed, if it fails, said as its trace's `error.type`)
+      const stage: { step: SendFailure } = { step: "waiting_station" };
       const result = yield* Effect.result(Effect.gen({ self: this }, function* () {
         // Its station down: not tried (each try waits for a station that is not there), sent once it is reached.
         if ((!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) && !this.#inner.stations.sleeping(station)) return yield* Effect.fail(new CoreError("mesh", t("core-misc.call.waitingStation")));
         if (entry.uploads?.length) {
+          stage.step = "upload_failed";
           const files = yield* this.#inner.composers.uploaded(station, entry.uploads, retry);
           // The user may discard the queued message while its uploads are running.
           if (!this.#local.outboxGet(station, thread, id)) return null;
@@ -294,8 +289,10 @@ export class ViewCalls {
           }
         }
         if (!this.#local.outboxGet(station, thread, id)) return null;
+        stage.step = "invalid_station";
         yield* parse(station);
         if (typeof entry.restore === "string") {
+          stage.step = "restore_failed";
           restoring = true;
           yield* this.#restore(station, thread, entry.restore, ctx);
           restoring = false;
@@ -305,15 +302,19 @@ export class ViewCalls {
           entry = this.#local.outboxGet(station, thread, id)!;
         }
         this.#local.outboxDelivering(station, thread, id);
+        stage.step = "post_failed";
         return yield* this.#inner.stations.post(station, thread, sentAs(entry), ctx, typeof entry.idem === "string" ? entry.idem : undefined);
       }));
-      // Aimed meanwhile at the chat's copy on the station it went to (views/moved.ts): what came of it said there; one
-      // its station answered so sent there, never shown failed.
+      // (where it failed, for its trace alone: its POST refused where the station's answer said a status, else the step
+      // it was at; the Hub not waking the station says none)
+      const failedAt = (failure: CoreError): SendFailure => stage.step === "post_failed" && failure.status !== undefined ? "post_refused" : stage.step;
+      // If the chat moved while its POST was out, the answer belongs to the copy there (views/moved.ts).
       const now = this.#local.outboxGet(station, thread, id) === undefined ? this.#inner.data.chatNow(station, { thread }) : null;
       const there = now !== null && now.thread !== null && this.#local.outboxGet(now.station, now.thread, id) !== undefined ? now : null;
       if (result._tag === "Success") {
         if (result.success === null) {
-          trace?.failed();
+          // (gone from its outbox meanwhile: whether the person dropped it is not known here)
+          trace?.failed("outbox_missing");
           return null;
         }
         if (there !== null) {
@@ -330,8 +331,19 @@ export class ViewCalls {
       if (there !== null) {
         trace?.bindStation(there.station);
         trace?.bindThread(there.thread!);
-        return yield* this.deliver(there.station, there.thread!, id, ctx, retry, trace);
       }
+      // The source refused this write during the move. Only the person may send it again.
+      if (result.failure.status === 409 && result.failure.coded?.key === "station.refused.chat.moving") {
+        const at = there?.station ?? station;
+        const lane = there?.thread ?? thread;
+        const current = this.#local.outboxGet(at, lane, id);
+        if (current?.state === "sending" && current.seq == null && current.idem === entry.idem) {
+          this.#local.outboxState(at, lane, id, result.failure.message, false, false, keptCode(result.failure));
+        }
+        trace?.failed(failedAt(result.failure));
+        return yield* Effect.fail(result.failure);
+      }
+      if (there !== null) return yield* this.deliver(there.station, there.thread!, id, ctx, retry, trace);
       if (result.failure.code === MOVED) {
         const moved = this.#inner.data.chatNow(station, { thread });
         if (moved !== null && moved.thread !== null) {
@@ -345,7 +357,7 @@ export class ViewCalls {
       // station): sent again, it would be refused again.
       // Not reached (no answer at all): sent again once its station is (`stationBack`).
       this.#local.outboxState(station, thread, id, result.failure.message, !restoring && result.failure.status === 400, result.failure.status === undefined && unreachedCode(result.failure), keptCode(result.failure));
-      trace?.failed();
+      trace?.failed(failedAt(result.failure));
       return yield* Effect.fail(result.failure);
     });
   }
@@ -367,7 +379,7 @@ export class ViewCalls {
     // Its station down as it was asked for: asked once it is reached again (`stationBack`).
     if ((!this.#inner.stations.reachable(station) || this.#inner.stations.down(station)) && !this.#inner.stations.sleeping(station)) {
       this.#local.pendingFailed(key, t("core-misc.call.waitingStation"), true);
-      this.#failPendingTraces(`p:${key}`);
+      this.#failPendingTraces(`p:${key}`, "waiting_station");
       return;
     }
     this.#inner.runner.fork(
@@ -388,7 +400,7 @@ export class ViewCalls {
           // The station may have made the chat before its connection went away. It recognizes this request by its
           // client key, so the first message can continue to that same chat when the station comes back.
           this.#local.pendingFailed(key, made.failure.message, made.failure.status === undefined && unreachedCode(made.failure), keptCode(made.failure));
-          this.#failPendingTraces(`p:${key}`);
+          this.#failPendingTraces(`p:${key}`, "pending_failed");
           return;
         }
         const [session, thread, answer] = made.success;
@@ -433,7 +445,7 @@ export class ViewCalls {
             return;
           }
           this.#local.firstFailed(station, key, made.failure.message, keptCode(made.failure));
-          this.#failPendingTraces(`f:${station}\u0000${key}`);
+          this.#failPendingTraces(`f:${station}\u0000${key}`, "first_send_failed");
           return;
         }
         for (const [id] of this.#local.firstMade(station, key, made.success)) {
@@ -569,7 +581,7 @@ export class ViewCalls {
     };
     handlers.chatSend = (_inner, call, _p, at, ctx) => {
       const c = call as Of<"chatSend">;
-      return Effect.andThen(parse(c.station), Effect.andThen(ready(c.station), Effect.suspend(() => send(c.station, c.thread, outgoing(inner, c.station, c.text, c.attachments, c.quotes, c.client, c.uploads), ctx, at))));
+      return Effect.andThen(parse(c.station), Effect.andThen(ready(c.station), Effect.suspend(() => send(c.station, c.thread, outgoing(inner, c.station, c.text, c.attachments, c.quotes, c.client, c.uploads, c.serialized === true), ctx, at))));
     };
     handlers.chatCc = (_inner, call) => {
       const c = call as Of<"chatCc">;
@@ -577,7 +589,7 @@ export class ViewCalls {
     };
     handlers.chatsWindow = (_inner, call) => {
       const c = call as Of<"chatsWindow">;
-      return Effect.sync(() => (views.setChatsWindow(c.list, c.rows), null));
+      return Effect.sync(() => (views.setChatsWindow(c.list, c.rows, c.group, c.groupRows), null));
     };
     handlers.chatWindow = (_inner, call) => {
       const c = call as Of<"chatWindow">;
@@ -603,7 +615,7 @@ export class ViewCalls {
     handlers.chatSendTo = (_inner, call, _p, at, ctx) => {
       const c = call as Of<"chatSendTo">;
       return Effect.andThen(ready(c.station), Effect.suspend((): Effect.Effect<unknown, CoreError> => {
-        const message = outgoing(inner, c.station, c.text, c.attachments, c.quotes, c.client, c.uploads);
+        const message = outgoing(inner, c.station, c.text, c.attachments, c.quotes, c.client, c.uploads, c.serialized === true);
         const restore = this.#restoreTarget(c.station, null, c.session);
         if (restore !== null) message.restore = restore;
         const pending = local.pendingThread(c.station, c.session);
@@ -696,11 +708,11 @@ export class ViewCalls {
         else if (pending === null) {
           const uploads = local.pendingDiscard(c.session, c.id);
           if (uploads.length > 0) inner.composers.release(uploads);
-          this.#takeTrace(c.id)?.failed();
+          this.#takeTrace(c.id)?.failed("discarded");
         } else if (local.firstWaits(c.station, c.session)) {
           const uploads = local.firstDiscard(c.station, c.session, c.id);
           if (uploads.length > 0) inner.composers.release(uploads);
-          this.#takeTrace(c.id)?.failed();
+          this.#takeTrace(c.id)?.failed("discarded");
         } else return Effect.fail(CoreError.invalid(t("core-misc.call.no_chat")));
         return Effect.succeed(null);
       });
@@ -777,20 +789,22 @@ export class ViewCalls {
       return Effect.gen(function* () {
         yield* ready(c.station);
         const card = yield* self.#pendingCard(c.station, c.thread, c.seq);
-        const picked = decisions.resolveOption(card, c.option);
-        if (picked === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_option")));
-        if (picked.closes) {
+        const pickedOptions = c.options ?? (c.option !== undefined ? [c.option] : []);
+        const picked = decisions.resolveOptions(card, pickedOptions);
+        if (picked === null || picked.length === 0) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_option")));
+        if (picked.length === 1 && picked[0]!.closes) {
+          const single = picked[0]!;
           // (the card's own label and its id: the station keeps and decides by those, not by the words shown here)
-          const op = yield* request("decision.close", { station: c.station, thread: c.thread, seq: c.seq, option: picked.label, ...(picked.id !== undefined ? { optionId: picked.id } : {}) });
-          const change = local.changing(c.station, c.thread, "", { card: null, decision: null }, null);
+          const op = yield* request("decision.close", { station: c.station, thread: c.thread, seq: c.seq, option: single.label, ...(single.id !== undefined ? { optionId: single.id } : {}) });
+          const change = local.changing(c.station, c.thread, "", { card: null, decision: null }, null, c.seq);
           const result = yield* Effect.result(handlers.op!(inner, { kind: "op", op }, progress, at, ctx));
           local.changed(change, result._tag === "Success", inner.data.rowsRev(c.station));
           return yield* settle(result);
         }
-        const answer = decisions.answer(card, c.option);
+        const answer = decisions.answer(card, pickedOptions);
         if (answer === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.no_option")));
         const [text, quotes] = answer;
-        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, [], quotes, null), ctx, at);
+        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, [], quotes, null, [], c.serialized === true), ctx, at);
       });
     };
     handlers.decisionReply = (_inner, call, _p, at, ctx) => {
@@ -803,7 +817,7 @@ export class ViewCalls {
         const reply = decisions.reply(card, c.text, extras);
         if (reply === null) return yield* Effect.fail(CoreError.invalid(t("core-misc.call.reply_in_chat")));
         const [text, quotes] = reply;
-        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, c.attachments, [...quotes, ...arr(c.quotes)], null, c.uploads), ctx, at);
+        return yield* send(c.station, c.thread, outgoing(inner, c.station, text, c.attachments, [...quotes, ...arr(c.quotes)], null, c.uploads, c.serialized === true), ctx, at);
       });
     };
     handlers.decisionDismiss = (_inner, call, progress, at, ctx) => {
@@ -823,88 +837,70 @@ export class ViewCalls {
     handlers.chatRefsKeep = (_inner, call) => {
       const c = call as Of<"chatRefsKeep">;
       return Effect.sync(() => {
-        refs.keep(inner.data, c.links);
+        refs.keep(inner.data, c.links, undefined, inner.host.cloudOrigin());
         return null;
       });
     };
     handlers.profileModels = (_inner, call, progress, at, ctx) => {
       const c = call as Of<"profileModels">;
-      const self = this;
       return Effect.suspend((): Effect.Effect<unknown, CoreError> => {
         if (!("station" in c.op.target)) return Effect.fail(CoreError.invalid(t("core-misc.params.missing_station")));
         const station = c.op.target.station;
         const key = JSON.stringify([station, c.id]);
-        inner.data.beginModels(station, c.id, c.models, c.disabledModels);
-        const slot = self.#profileModels.get(key);
-        // A write that failed with later ones waiting: the overlay shows only what those still change, not what failed.
-        const failedBefore = (s: ProfileModelsSlot) => {
-          if (s.pending === null) return;
-          inner.data.endModels(station, c.id);
-          inner.data.beginModels(station, c.id, s.pending.edit.models, s.pending.edit.disabledModels);
+        const body = isObject(c.op.body) ? c.op.body : {};
+        const slot = this.#profileModels.get(key) ?? { wire: null, next: null };
+        const show = () => {
+          inner.data.showModelPatches(station, c.id, [slot.wire, slot.next].flatMap((batch) => batch === null ? [] : [batch.body]));
+          if (slot.wire === null && slot.next === null) this.#profileModels.delete(key);
         };
-        if (slot !== undefined) {
-          const patch = isObject(c.op.body) ? c.op.body : {};
-          if (slot.pending !== null) {
-            slot.pending.body = { ...slot.pending.body, ...patch };
-            slot.pending.op = { ...c.op, body: slot.pending.body };
-            if (c.models !== undefined) slot.pending.edit.models = c.models;
-            if (c.disabledModels !== undefined) slot.pending.edit.disabledModels = c.disabledModels;
-            return Deferred.await(slot.pending.done);
+        if (slot.next !== null) {
+          const next = slot.next.body;
+          if (next.modelPolicy !== undefined || body.modelPolicy !== undefined || next.expectedPolicy !== body.expectedPolicy) {
+            return Effect.fail(CoreError.invalid(t("core-misc.params.bad_models")));
           }
-          const body = { ...patch };
-          const batch = {
-            op: { ...c.op, body },
-            body,
-            edit: { models: c.models, disabledModels: c.disabledModels },
-            done: Deferred.makeUnsafe<unknown, CoreError>(),
-          };
-          slot.pending = batch;
-          const wait = slot.tail;
-          let started = false;
-          return Effect.andThen(
-            Effect.ignore(Deferred.await(wait)),
-            Effect.suspend(() => {
-              started = true;
-              if (slot.pending === batch) slot.pending = null;
-              slot.tail = batch.done;
-              slot.tailDone = false;
-              return handlers.op!(inner, { kind: "op", op: batch.op }, progress, at, ctx);
-            }),
-          ).pipe(
-            Effect.onExit((exit) => Effect.sync(() => {
-              if (!started) {
-                if (slot.pending === batch) slot.pending = null;
-                Deferred.doneUnsafe(batch.done, exit);
-                if (slot.tailDone && slot.pending === null && self.#profileModels.get(key) === slot) {
-                  self.#profileModels.delete(key);
-                  inner.data.endModels(station, c.id);
-                }
-                return;
-              }
-              slot.tailDone = true;
-              if (Exit.isFailure(exit)) failedBefore(slot);
-              Deferred.doneUnsafe(batch.done, exit);
-              if (slot.tail === batch.done && slot.pending === null && self.#profileModels.get(key) === slot) {
-                self.#profileModels.delete(key);
-                inner.data.endModels(station, c.id);
-              }
-            })),
-          );
+          slot.next.body = mergeModelPatches(slot.next.body, body);
+          show();
+          return Deferred.await(slot.next.done);
         }
-        const done = Deferred.makeUnsafe<unknown, CoreError>();
-        const own: ProfileModelsSlot = { tail: done, tailDone: false, pending: null };
-        self.#profileModels.set(key, own);
-        return handlers.op!(inner, { kind: "op", op: c.op }, progress, at, ctx).pipe(
-          Effect.onExit((exit) => Effect.sync(() => {
-            own.tailDone = true;
-            if (Exit.isFailure(exit)) failedBefore(own);
-            Deferred.doneUnsafe(done, exit);
-            if (own.tail === done && own.pending === null && self.#profileModels.get(key) === own) {
-              self.#profileModels.delete(key);
-              inner.data.endModels(station, c.id);
+        const batch: ModelBatch = { body: mergeModelPatches({}, body), done: Deferred.makeUnsafe() };
+        if (slot.wire !== null) slot.next = batch;
+        else slot.wire = batch;
+        this.#profileModels.set(key, slot);
+        show();
+        const send = Effect.suspend(() => {
+          if (slot.next === batch) {
+            slot.next = null;
+            slot.wire = batch;
+            show();
+          }
+          const patch = { ...batch.body };
+          const overview = inner.data.overviewModelFields(station);
+          const legacy = get(overview, "profileModelDelta") !== true;
+          if (["modelPolicy", "expectedPolicy", "allowedModels"].some((key) => patch[key] !== undefined) &&
+              get(overview, "profileModelPolicy") !== true) {
+            return Effect.fail(CoreError.invalid(t("web-pages.profiles.modelsUpdateStation")));
+          }
+          if (!modelDeltaValid(patch)) return Effect.fail(CoreError.invalid(t("core-misc.params.bad_models")));
+          if (legacy) {
+            const replacements = modelReplacements(inner.data.confirmedProfile(station, c.id), patch);
+            if (Object.values(replacements).some((items) => Array.isArray(items) && items.length > 200)) {
+              return Effect.fail(CoreError.invalid(t("web-pages.profiles.modelsUpdateStation")));
             }
-          })),
-        );
+            if (MODEL_DELTA_FIELDS.some((field) => patch[field] !== undefined)) {
+              for (const field of MODEL_DELTA_FIELDS) delete patch[field];
+              Object.assign(patch, replacements);
+            }
+          }
+          return handlers.op!(inner, { kind: "op", op: { ...c.op, body: ops.profileInput(patch) } }, progress, at, ctx);
+        });
+        const wire = slot.wire;
+        const run = wire !== null && wire !== batch ? Effect.andThen(Effect.ignore(Deferred.await(wire.done)), send) : send;
+        return run.pipe(Effect.onExit((exit) => Effect.sync(() => {
+          if (slot.wire === batch) slot.wire = null;
+          if (slot.next === batch) slot.next = null;
+          show();
+          Deferred.doneUnsafe(batch.done, exit);
+        })));
       });
     };
     handlers.profilesReorder = (_inner, call, progress, at, ctx) => {

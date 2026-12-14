@@ -1,0 +1,536 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_requested"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_sys"
+
+// The read lane against the sessions actor's own reads (contract v3 §1), on the real actor, a store on disk and real
+// threads: one seeded store copied twice, one station whose actor waits for each read it hands on till it is answered
+// (`set_read_lane_inline`: the reads and answers in the order the actor gave them when it read them itself), one
+// with the lane as it runs. Each route the lane answers (`read_lane_routes`, generated from the member door's routes)
+// is asked as written and with a part no route has, a keyed write once more with its key, in the same order on both;
+// for each ask both give the same answer, the same messages to the plane before it in the same order (what was
+// drained and told, the asker's activity told the workspace), and the same change to every table of the store.
+// Times and generated ids are read as one (`eqv_norm`): the two stations run at different moments.
+
+let EQV_WAIT_MS : Int64 = 3000L
+
+// Tables only a builder's own thread writes, whenever it runs (the usage counter's), and the transcripts' lengths the
+// actor writes as the store lets it (put off while another writer holds it): no ask's doing at that ask, in neither
+// account. What the actor took of the lengths is counted instead (`ends`).
+fn eqv_background(name : String) -> Bool { name == "usage_counter" || name == "transcript_lengths" }
+
+// What is the process's and not the station's: the handle tables' counts, which the stations before this one moved.
+fn eqv_unhandled(s : String) -> String {
+  let at = s.index_of("\"handles\":{")
+  if at < 0 { return s }
+  let rest = s.slice(at, s.length())
+  let end = rest.index_of("}")
+  if end < 0 { return s }
+  s.slice(0, at) + "\"handles\":H" + rest.slice(end + 1, rest.length())
+}
+
+fn eqv_part(prev : String) -> String {
+  match prev {
+    "sessions" | "calls" => "s1"
+    "threads" => "2"
+    "jobs" => "j1"
+    "processes" => "4242"
+    "profiles" => "cc"
+    _ => "x1"
+  }
+}
+
+// The route's path with each part filled as the seeded store has it.
+fn eqv_fill(path : String) -> String {
+  let parts = path.split("/")
+  let out : Array[String] = []
+  for i in 0..<parts.length() {
+    if parts[i] == ":p" { out.push(eqv_part(if i > 0 { parts[i - 1] } else { "" })) } else { out.push(parts[i]) }
+  }
+  out.join("/")
+}
+
+fn eqv_reads(method : String) -> Bool { method == "GET" || method == "HEAD" }
+
+fn eqv_body(method : String, path : String) -> String {
+  if path == "/batch" { return "{\"gets\":[\"/threads/1/entries\",\"/sessions/s1\",\"/chats\",\"/jobs/j1\"]}" }
+  if eqv_reads(method) { "" } else { "{}" }
+}
+
+// Times (13-digit milliseconds and 10-digit seconds of these years) and generated ids (8-4-4-4-12 hex) read as one.
+fn eqv_norm(s : String) -> String {
+  let sb = StringBuilder()
+  let n = s.length()
+  let mut i = 0
+  let is_digit = fn(c : Int) -> Bool { c >= 48 && c <= 57 }
+  let is_hex = fn(c : Int) -> Bool { (c >= 48 && c <= 57) || (c >= 97 && c <= 102) }
+  while i < n {
+    let c = s.code_unit_at(i)
+    if is_digit(c) && (i == 0 || !is_digit(s.code_unit_at(i - 1))) {
+      let mut j = i
+      while j < n && is_digit(s.code_unit_at(j)) { j += 1 }
+      let run = s.slice(i, j)
+      if (run.length() == 13 || run.length() == 10) && run.starts_with("17") {
+        sb.write_string("T")
+        i = j
+        continue
+      }
+    }
+    if is_hex(c) && i + 36 <= n && (i == 0 || !is_hex(s.code_unit_at(i - 1))) {
+      let mut ok = true
+      for k in 0..<36 {
+        let d = s.code_unit_at(i + k)
+        let dash = k == 8 || k == 13 || k == 18 || k == 23
+        if dash { if d != 45 { ok = false } } else if !is_hex(d) { ok = false }
+      }
+      if ok {
+        sb.write_string("U")
+        i += 36
+        continue
+      }
+    }
+    sb.write_string(s.slice(i, i + 1))
+    i += 1
+  }
+  sb.to_string()
+}
+
+// A store's own directory read as `DATA` before times and ids are read as one: the directory may hold a run of digits
+// `eqv_norm` takes for a time (the clock it was named by read 17…), and once read as `T` it is no longer found whole.
+fn eqv_clean(s : String, data : String) -> String { eqv_norm(s.replace(data, "DATA")) }
+
+// An event stream's ids begin with what its station drew as it started (`id: 7278430a.18`): read as one.
+fn eqv_event_ids(s : String) -> String {
+  let parts = s.split("id: ")
+  if parts.length() < 2 { return s }
+  let out : Array[String] = [parts[0]]
+  for i in 1..<parts.length() {
+    let p = parts[i]
+    let dot = p.index_of(".")
+    out.push(if dot == 8 { "E" + p.slice(8, p.length()) } else { p })
+  }
+  out.join("id: ")
+}
+
+fn eqv_hash(s : String) -> String {
+  let mut h : Int64 = 1469598103934665603L
+  for i in 0..<s.length() {
+    h = (h ^ s.code_unit_at(i).to_int64()) * 1099511628211L
+  }
+  h.to_string()
+}
+
+// Every table of the store: its rows (each as JSON, keys sorted, times and ids read as one) counted and hashed.
+fn eqv_digest(db : sql_db::Db, data : String) -> Result[Map[String, String], String] {
+  let out : Map[String, String] = Map::new()
+  let tables = match db.all("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name", []) { Ok(r) => r; Err(e) => return Err(e.message) }
+  for t in tables {
+    let name = match sql_db::row_val(t, "name") { Str(s) => s; _ => continue }
+    if eqv_background(name) { continue }
+    let rows = match db.all("SELECT * FROM \"" + name.replace("\"", "\"\"") + "\"", []) { Ok(r) => r; Err(e) => return Err(name + ": " + e.message) }
+    let lines : Array[String] = []
+    for r in rows {
+      let keys : Array[String] = []
+      for k in r.keys() { keys.push(k) }
+      keys.sort()
+      let fields : Array[(String, base_codec::Json)] = []
+      for k in keys { fields.push((k, sql_db::row_val(r, k))) }
+      lines.push(eqv_clean(base_codec::json_stringify(base_codec::json_obj(fields)), data))
+    }
+    lines.sort()
+    out.set(name, rows.length().to_string() + ":" + eqv_hash(lines.join("\n")))
+  }
+  Ok(out)
+}
+
+fn eqv_changed(before : Map[String, String], after : Map[String, String]) -> String {
+  let keys : Array[String] = []
+  for k in after.keys() { keys.push(k) }
+  for k in before.keys() { if !after.contains(k) { keys.push(k) } }
+  keys.sort()
+  let out : Array[String] = []
+  for k in keys {
+    let a = before.get(k).unwrap_or("-")
+    let b = after.get(k).unwrap_or("-")
+    if a != b { out.push(k + "=" + b) }
+  }
+  out.join(",")
+}
+
+fn eqv_kind(m : host_mesh::PlaneMessage, tok : Int64, data : String) -> String {
+  match m {
+    host_mesh::PlaneMessage::Told(t, st, _, body) => if t == tok { "told " + st.to_string() + " " + eqv_clean(body, data) } else { "told-other " + st.to_string() }
+    host_mesh::PlaneMessage::Streamed(t, st, _, first, _) => if t == tok { "streamed " + st.to_string() + " " + eqv_clean(first, data) } else { "streamed-other" }
+    host_mesh::PlaneMessage::More(t, text, end) => if t == tok { "more " + end.to_string() + " " + eqv_clean(text, data) } else { "more-other " + eqv_clean(text, data) }
+    host_mesh::PlaneMessage::ReadyForMore(t) => if t == tok { "ready" } else { "ready-other" }
+    host_mesh::PlaneMessage::MoreMany(_, text) => "more-many " + eqv_clean(text, data)
+    host_mesh::PlaneMessage::Ask(_, method, _, _, _, _) => "ask " + method
+    host_mesh::PlaneMessage::AskBackground(_, method, _, _, _, _) => "ask-background " + method
+    host_mesh::PlaneMessage::Forward(what, _) => "forward " + eqv_clean(what, data)
+    host_mesh::PlaneMessage::Completion(_, a, b, _) => "completion " + a + " " + eqv_clean(b, data)
+    host_mesh::PlaneMessage::List(_, what, _) => "list " + what
+    host_mesh::PlaneMessage::AskMetered(_, method, _, _, _, _) => "ask-metered " + method
+    host_mesh::PlaneMessage::Roster(_, _) => "roster"
+    host_mesh::PlaneMessage::Rosters(_) => "rosters"
+    host_mesh::PlaneMessage::Watch(_) => "watch"
+    host_mesh::PlaneMessage::WatchRostersLatch(_) => "watch"
+    host_mesh::PlaneMessage::WatchMemberAuthority(_) => "watch"
+    host_mesh::PlaneMessage::WatchSaid(_) => "watch"
+    host_mesh::PlaneMessage::Own(what) => "own " + eqv_clean(what, data)
+    host_mesh::PlaneMessage::Fanout(a, b, _, _) => "fanout " + a + " " + eqv_clean(b, data)
+    host_mesh::PlaneMessage::ConnectorAsk(a, b, _, _) => "connector-ask " + a + " " + b
+    host_mesh::PlaneMessage::ConnectorRetry(_, a) => "connector-retry " + a
+    _ => "plane"
+  }
+}
+
+// What `unseen_path` asks, written out here: the only statements a member's read may run on the sessions actor's own
+// connection (its gate, as Node's main thread asks api/seen.ts `elsewhere`), beside the routes the actor still reads
+// itself (`EQV_ACTOR_READS`). A statement added to the gate fails this until it is written here too.
+fn eqv_gate_sqls() -> Array[String] {
+  [
+    "SELECT ws FROM sessions WHERE key=?1",
+    "SELECT session FROM thread_sessions WHERE thread=?1",
+    "SELECT 1 FROM threads WHERE id=?1",
+    "SELECT session_key FROM jobs WHERE id=?1",
+    "SELECT h.station,h.ws,h.thread,h.there FROM handed_over h JOIN sessions s ON s.key=h.session WHERE h.session=?1 AND s.ws LIKE 'handed:%'",
+  ]
+}
+
+// The member reads the actor still reads on its own connection (the pull request's table of what stays): a read
+// route of these globs may run other reads there, no other may (`*` a part; `zz-none` the case's action no route has,
+// answered by the actor's `thread_named`).
+fn eqv_actor_reads() -> Array[String] {
+  ["/status", "/preset-projects", "/progress", "/inbox-state", "/scheduling/replay-samples", "/sessions/*/skills", "/workspace-settings", "/threads/*/zz-none"]
+}
+
+fn eqv_glob(glob : String, path : String) -> Bool {
+  let g = glob.split("/")
+  let p = path.split("/")
+  if g.length() != p.length() { return false }
+  for i in 0..<g.length() { if g[i] != "*" && g[i] != p[i] { return false } }
+  true
+}
+
+// A member's read as the actor tells them apart (member_actor_meter.pion `is_member_read_ask`).
+fn eqv_member_read(method : String, path : String) -> Bool {
+  method == "GET" || method == "HEAD" || method == "POST" && (path == "/batch" || path.starts_with("/changed/"))
+}
+
+// The most statements the gate runs for `path`: a session's one lookup; a job's and its session's; a thread's sessions
+// (`members`) each, its own lookups and the threads' one when it has none; nothing for anything else.
+fn eqv_gate_most(path : String, members : Int) -> Int {
+  let parts = path.split("/")
+  if parts.length() < 3 { return 0 }
+  match parts[1] {
+    "sessions" => 1
+    "jobs" => 2
+    "threads" => 3 + members
+    _ => 0
+  }
+}
+
+// The lane's account of the actor's connection: (gate, other reads, writes, lost).
+fn eqv_actor_counts(data : String) -> (Int, Int, Int, Int) {
+  let st = match host_sessions::member_read_lane_for(data) { Some(l) => l.status_json(); None => return (-1, -1, -1, -1) }
+  let n = fn(k : String) -> Int { match base_codec::json_get(st, k) { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => -1 } }
+  (n("actorGate"), n("actorReads"), n("actorWrites"), n("actorLost"))
+}
+
+fn eqv_actor_prints(data : String) -> String {
+  match host_sessions::member_read_lane_for(data) {
+    Some(l) => match base_codec::json_get(l.status_json(), "actorReadPrints") { Some(j) => base_codec::json_stringify(j); None => "" }
+    None => ""
+  }
+}
+
+// One station's account of the asks, a line each.
+fn eqv_run(w : World, base : String, name : String, inline : Bool, wrong : Array[String]) -> Result[Array[String], String] {
+  let data = base + "/read-lane-equiv-" + name
+  let now_ms = clock_now_ms(w)
+  mrl_seed(data, now_ms - (now_ms % 86400000L))?
+  // (the read indexes made as the station's store opens, as host_main's schema makes them)
+  let idx = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let made = host_sessions::read_indexes(idx)
+  // (the session list, its bindings and each session's chats (the cc index) built, as the station's builder has them
+  // before members read: what a read brings on itself races the actor's and the builder's writes on the lane and not
+  // inline, the read lane's own cases' to show (`bring_on` held off by another writer: 503, the builder's))
+  let mut built : Result[Unit, String] = made
+  let cc = builders_requested::Cc::new()
+  for which in [0, 1, 2, 3] {
+    let mut done = false
+    while built.is_ok() && !done {
+      let step = match which {
+        0 => builders_index::session_list_step(idx, limit=256)
+        1 => builders_core::session_bindings_step(idx, limit=256)
+        2 => cc.step(idx, "s1", existing=true, limit=64)
+        _ => cc.step(idx, "s2", existing=true, limit=64)
+      }
+      match step { Ok(d) => done = d; Err(Sql(e)) => built = Err(e.message); Err(_) => built = Err("index step") }
+    }
+  }
+  idx.close()
+  if let Err(e) = built { return Err(name + ": read indexes: " + e) }
+  host_sessions::set_read_lane_inline(data, inline)
+  let admin_box = w7b_pub_box()?
+  let events_box = w7b_pub_box()?
+  let req_box = w7b_req_box()?
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop_actor = host_runtime::CancelToken::new()
+  let plane = host_mesh::PlaneInbox::new()
+  let outcome : Channel[Result[String, String]] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+    let res : Result[String, String] = (fn() -> Result[String, String] {
+      if ready.recv() != Some(true) { return Err(name + ": host_sessions::run not ready") }
+      let _ = req_box.send(host_sessions::Request::Serving)
+      host_sessions::wake()
+      let (mq_opt, _) = w7b_drain_plane_queues(w, plane)
+      let (mq, mq_wid) = match mq_opt { Some(pair) => pair; None => return Err(name + ": missing MemberQueue") }
+      let viewer = mrl_viewer()
+      let chk = match sql_db::Db::attach(data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+      let lines : Array[String] = []
+      let mut tok = 9000L
+      let mut digest = eqv_digest(chk, data)?
+      let ends_now = fn() -> Int { match host_sessions::member_read_lane_for(data) { Some(l) => l.timeline_ends_taken(); None => 0 } }
+      let mut ends = ends_now()
+      // (what the actor's connection ran: settled for an ask once the actor answered the ask after it, the barrier,
+      // which itself runs no statement there (checked first))
+      let mut counts = eqv_actor_counts(data)
+      let members_of = fn(path : String) -> Int {
+        let parts = path.split("/")
+        if parts.length() < 3 || parts[1] != "threads" { return 0 }
+        match sql_db::parse_int64_strict(parts[2]) {
+          Some(n) => match chk.first("SELECT count(*) AS n FROM thread_sessions WHERE thread=?1", [sql_db::int64_to_json(n)]) { Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int(); _ => 0 }; _ => 0 }
+          None => 0
+        }
+      }
+      // Asks once and takes what the plane is told until its answer (a stream: its end, or its first part where it
+      // goes on), standing in for the door: each wish for more is given room at once.
+      let ask_as = fn(viewer : host_mesh::Viewer, method : String, path : String, headers : String, body : String, label : String) -> Unit {
+        let t = tok
+        tok += 1L
+        let _ = mq.put(host_mesh::MemberNote::Asked(host_mesh::MemberAsk::new(viewer, method, path, headers, body, t, plane)))
+        w7b_wake_mesh(mq_wid)
+        let seen : Array[String] = []
+        let deadline = clock_monotonic_us() + EQV_WAIT_MS * 1000L
+        let mut done = false
+        while !done && clock_monotonic_us() < deadline {
+          match plane.input.recv_timeout(200L) {
+            Ok(Some(m)) => {
+              let k = eqv_event_ids(eqv_unhandled(eqv_kind(m, t, data)))
+              // (the plane asked for rosters or registered startup watches (Watch, WatchRostersLatch,
+              // WatchMemberAuthority, WatchSaid) at its own time: no ask's doing)
+              if k != "roster" && k != "rosters" && k != "watch" { seen.push(k) }
+              if k.starts_with("told ") || k.starts_with("more true") { done = true }
+              if k.starts_with("streamed ") && path == "/events" { done = true }
+              // (as the door: room for one more each time the answer asks for it, never otherwise)
+              if k == "ready" {
+                let _ = mq.put(host_mesh::MemberNote::Ready(t))
+                w7b_wake_mesh(mq_wid)
+              }
+            }
+            _ => ()
+          }
+        }
+        if !done { seen.push("no answer") }
+        let q = path.index_of("?")
+        let bare = if q >= 0 { path.slice(0, q) } else { path }
+        let segs = bare.split("/")
+        let mut expects_timeline_end = false
+        if method == "GET" && segs.length() == 4 && segs[1] == "sessions" && segs[3] == "timeline" {
+          for s in seen {
+            if s.starts_with("told 200 ") && s.contains("\"end\":") {
+              expects_timeline_end = true
+              break
+            }
+          }
+        }
+        // (`TimelineEnd` crosses to the actor via `box`, a separate queue from `mq` where `GET /devices` enters:
+        // wait for the actor to consume it and persist `transcript_lengths` before the `GET /devices` barrier so
+        // `ends+1` and transient `SQLITE_BUSY` retries cannot spill to a later ask)
+        if expects_timeline_end {
+          let edead = clock_monotonic_us() + EQV_WAIT_MS * 1000L
+          while ends_now() == ends && clock_monotonic_us() < edead {
+            sleep_ms(w, 10)
+          }
+          while clock_monotonic_us() < edead {
+            match chk.first("SELECT 1 FROM transcript_lengths WHERE session=?1", [base_codec::json_str(segs[2])]) {
+              Ok(Some(_)) => break
+              _ => sleep_ms(w, 10)
+            }
+          }
+        }
+        // (what the read told back to the actor taken before the store is looked at: one more ask of the actor's own,
+        // answered after every request queued before it)
+        let b = tok
+        tok += 1L
+        let _ = mq.put(host_mesh::MemberNote::Asked(host_mesh::MemberAsk::new(viewer, "GET", "/devices", "{}", "", b, plane)))
+        w7b_wake_mesh(mq_wid)
+        let bdead = clock_monotonic_us() + EQV_WAIT_MS * 1000L
+        let mut bdone = false
+        while !bdone && clock_monotonic_us() < bdead {
+          match plane.input.recv_timeout(200L) {
+            Ok(Some(host_mesh::PlaneMessage::Told(bt, _, _, _))) if bt == b => bdone = true
+            Ok(Some(m)) => {
+              let k = eqv_event_ids(eqv_unhandled(eqv_kind(m, t, data)))
+              if k != "roster" && k != "rosters" && k != "watch" { seen.push(k) }
+            }
+            _ => ()
+          }
+        }
+        if !bdone { seen.push("no barrier") }
+        let after = match eqv_digest(chk, data) { Ok(d) => d; Err(e) => { seen.push("digest: " + e); digest } }
+        let ends_after = ends_now()
+        let took = if ends_after != ends { " | ends+" + (ends_after - ends).to_string() } else { "" }
+        let c = eqv_actor_counts(data)
+        let (g, r, wr, l) = (c.0 - counts.0, c.1 - counts.1, c.2 - counts.2, c.3 - counts.3)
+        counts = c
+        let mut kept = false
+        for gl in eqv_actor_reads() { if eqv_glob(gl, bare) { kept = true } }
+        if eqv_member_read(method, bare) && !kept {
+          let most = eqv_gate_most(bare, members_of(bare))
+          if l != 0 { wrong.push(name + " " + label + ": the meter lost some of what the actor ran") }
+          if g > most { wrong.push(name + " " + label + ": the gate ran " + g.to_string() + " statements, at most " + most.to_string()) }
+          if r != 0 { wrong.push(name + " " + label + ": " + r.to_string() + " other reads on the actor's connection " + eqv_actor_prints(data)) }
+        }
+        // (a route the actor answers itself reads there as it did before the lane, whatever it read: not the lane's to
+        // account for, so what it ran there is no part of the comparison (its first answer reads what its overview has
+        // not yet kept, at a time no ask sets))
+        let ran = if kept { "actor answers it" } else { "actor g" + g.to_string() + " r" + r.to_string() + " w" + wr.to_string() }
+        lines.push(label + " | " + seen.join(" ; ") + " | " + eqv_changed(digest, after) + took + " | " + ran)
+        digest = after
+        ends = ends_after
+      }
+      let ask = fn(method : String, path : String, headers : String, body : String, label : String) -> Unit {
+        ask_as(viewer, method, path, headers, body, label)
+      }
+      let hdrs = "{\"stillfail-lang\":\"en\"}"
+      ask("GET", "/status", hdrs, "", "first GET /status")
+      // (the gate the station says it holds the actor's connection to, read once the lane is up: its first answer)
+      let gate_whitelist : Array[String] = []
+      for q in eqv_gate_sqls() { gate_whitelist.push(sql_db::fingerprint_of(q)) }
+      gate_whitelist.sort()
+      let gate_said : Array[String] = []
+      match host_sessions::member_read_lane_for(data) {
+        Some(l) => match base_codec::json_get(l.status_json(), "actorGatePrints") {
+          Some(base_codec::Json::Arr(a)) => { for x in a { match x { base_codec::Json::Str(t) => gate_said.push(t); _ => () } } }
+          _ => ()
+        }
+        None => ()
+      }
+      gate_said.sort()
+      if gate_said.join(",") != gate_whitelist.join(",") { wrong.push(name + ": the station's gate is not the one written here: " + gate_said.join(",") + " vs " + gate_whitelist.join(",")) }
+      // (the barrier alone: it must run nothing on the actor's connection, or the counts above are not one ask's)
+      let c0 = eqv_actor_counts(data)
+      ask("GET", "/devices", hdrs, "", "the barrier GET /devices")
+      let c1 = eqv_actor_counts(data)
+      if c1.0 != c0.0 || c1.1 != c0.1 || c1.2 != c0.2 { wrong.push(name + ": the barrier ran statements on the actor's connection") }
+      // A member of another workspace: told the session, thread or job is none for them, as before the lane.
+      let stranger = host_mesh::Viewer::{ sub: "u9", email: "kai@example.com", name: "Kai", role: "member", workspace: "ws9", device: "d9", home: false, lock_base: None, lock_proof: None }
+      for path in ["/sessions/s1", "/sessions/s1/transcript", "/threads/2/entries", "/threads/1", "/jobs/j1", "/jobs/j1/log"] {
+        ask_as(stranger, "GET", path, hdrs, "", "unseen GET " + path)
+      }
+      let routes = read_lane_routes()
+      let ordered : Array[(String, String)] = []
+      for r in routes { if eqv_reads(r.0) && r.1 != "/events" { ordered.push(r) } }
+      for r in routes { if !eqv_reads(r.0) { ordered.push(r) } }
+      let mut n = 0
+      for r in ordered {
+        let (method, route) = r
+        for path in [eqv_fill(route), eqv_fill(route) + "/zz-none"] {
+          n += 1
+          if eqv_reads(method) {
+            ask(method, path, hdrs, "", method + " " + path)
+          } else {
+            let keyed = "{\"stillfail-lang\":\"en\",\"idempotency-key\":\"eqv-" + n.to_string() + "\"}"
+            ask(method, path, keyed, eqv_body(method, path), method + " " + path)
+            // (the same keyed write again: answered once, as it was)
+            ask(method, path, keyed, eqv_body(method, path), method + " " + path + " again")
+            if path == "/batch" {
+              let lines_hdrs = "{\"stillfail-lang\":\"en\",\"accept\":\"application/x-ndjson\"}"
+              ask(method, path, lines_hdrs, eqv_body(method, path), method + " " + path + " by lines")
+            }
+          }
+        }
+      }
+      // (the members' event stream last: opened, then a write it is told of)
+      ask("GET", "/events", hdrs, "", "GET /events")
+      ask("PUT", "/threads/1/keep", hdrs, "{}", "PUT /threads/1/keep with /events open")
+      chk.close()
+      Ok(lines.join("\n"))
+    })()
+    host_runtime::cancel(stop_actor)
+    req_box.stop()
+    host_sessions::wake()
+    let _ = outcome.send(res)
+  })
+  host_sessions::set_read_lane_inline(data, false)
+  match outcome.try_recv() {
+    Ok(Some(Ok(text))) => Ok(text.split("\n"))
+    Ok(Some(Err(e))) => Err(e)
+    _ => Err(name + ": scope produced no outcome")
+  }
+}
+
+// The store's directory is read as `DATA` whole whatever digits it holds, and the times and ids beside it still as one.
+fn eqv_clean_check() -> Result[Unit, String] {
+  for data in ["/tmp/t_1733839131/host_connects_int_6925_1733839131/read-lane-equiv-inline", "/tmp/t_1797218014492/host_connects_int_6925_1797218014492/read-lane-equiv-lane"] {
+    let body = "{\"path\":\"" + data + "/agent/MEMORY.md\",\"at\":1797218014492,\"s\":1733839131,\"id\":\"0f8e2c1a-1b2c-4d5e-8f90-a1b2c3d4e5f6\"}"
+    let want = "told 200 {\"path\":\"DATA/agent/MEMORY.md\",\"at\":T,\"s\":T,\"id\":\"U\"}"
+    let got = eqv_kind(host_mesh::PlaneMessage::Told(7L, 200, "", body), 7L, data)
+    if got != want { return Err("eqv_kind read " + data + " as\n    " + got + "\n  not\n    " + want) }
+  }
+  Ok(())
+}
+
+fn test_member_read_lane_equivalence(w : World, base : String) -> Result[Unit, String] {
+  eqv_clean_check()?
+  let wrong : Array[String] = []
+  let before = eqv_run(w, base, "inline", true, wrong)?
+  let after = eqv_run(w, base, "lane", false, wrong)?
+  // (both accounts kept where STILLFAIL_READ_LANE_EQUIV_OUT names a directory, for a person to read)
+  let out = match env_get(w, "STILLFAIL_READ_LANE_EQUIV_OUT") { Some(d) if d != "" => d; _ => base }
+  let _ = station_sys::write_file_atomic(out + "/read-lane-equiv-inline.txt", (before.join("\n") + "\n").to_bytes())
+  let _ = station_sys::write_file_atomic(out + "/read-lane-equiv-lane.txt", (after.join("\n") + "\n").to_bytes())
+  if before.length() != after.length() { return Err("asks: " + before.length().to_string() + " as the actor read them, " + after.length().to_string() + " on the lane") }
+  let diffs : Array[String] = []
+  for i in 0..<before.length() {
+    if before[i] != after[i] && diffs.length() < 5 {
+      diffs.push("as the actor read it: " + before[i] + "\n    on the lane:        " + after[i])
+    }
+  }
+  if diffs.length() > 0 { return Err("the read lane answers otherwise than the actor did (" + out + "/read-lane-equiv-*.txt):\n  " + diffs.join("\n  ")) }
+  // (what a member's read ran on the actor's connection: the gate alone, within its bound, but where it stays)
+  if wrong.length() > 0 { return Err("the actor's connection served members' reads otherwise than allowed:\n  " + wrong.join("\n  ")) }
+  for l in after {
+    if !l.starts_with("unseen GET ") { continue }
+    match eqv_unseen_said(l) { Some(e) => return Err(e); None => () }
+  }
+  let routes = read_lane_routes().length()
+  if routes < 40 { return Err("the read lane's routes: only " + routes.to_string() + " found, the generator lost them") }
+  Ok(())
+}
+
+// What a member of another workspace is told, byte for byte, as `unseen_path` told it before the lane.
+fn eqv_unseen_said(line : String) -> Option[String] {
+  let session = "told 404 {\"error\":\"no such chat in this workspace\",\"errorCode\":{\"key\":\"station.refused.chat.gone\"}}"
+  let thread = "told 404 {\"error\":\"no such thread in this workspace\",\"errorCode\":{\"key\":\"station.refused.chat.gone\"}}"
+  let job = "told 404 {\"error\":\"no job j1\"}"
+  let want = if line.starts_with("unseen GET /sessions/") { session } else if line.starts_with("unseen GET /threads/") { thread } else { job }
+  if line.contains(" | " + want + " | ") { None } else { Some("an unseen read told otherwise than before: " + line + "\n  want: " + want) }
+}

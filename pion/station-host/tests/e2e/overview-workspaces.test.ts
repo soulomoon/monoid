@@ -12,7 +12,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { loadAddon, type Connection } from "../../../../station/src/mesh/endpoint.ts";
-import { conformTy } from "../../../../client/core-ts/src/conform.ts";
+import { conformTy } from "../../../../shared/conform.ts";
 import * as present from "../../../../client/core-ts/src/present.ts";
 import { adminCall, LineReader, makeGrantKeysAndSigner, openAdminConn, writeLine } from "./member-door.ts";
 import { stationDir, fresh, plane, launch, given, readJson, binOf, http, setupRetireHarness, skip } from "./fault-replica-retire-harness.ts";

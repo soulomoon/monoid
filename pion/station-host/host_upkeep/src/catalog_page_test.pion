@@ -1,0 +1,203 @@
+import "base_codec"
+import "crypto"
+import "station_replica"
+
+fn page_value(n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_byte(97.to_byte()) }
+  sb.to_string()
+}
+
+fn catalog_test_access(owner : String = CA_ORIGIN, formerly : Bool = false) -> CatalogAccess {
+  CatalogAccess::{
+    owner:owner, formerly:formerly, pin:None, check:fn(){ Ok(()) },
+    save:fn(_pin,_clear){ Ok(()) }, replay:empty_catalog_replay,
+  }
+}
+
+test "catalog page reads a Node frame and rejects malformed input" {
+  let plain = ("P1\n[\"k\",\"" + page_value(200) + "\"]").to_bytes()
+  let node = base_codec::hex_decode("5a43310a000000d328b52ffd00509d00006050310a5b226b222c2261225d0100440a2001").unwrap_or(Bytes::new(0))
+  let wire = match catalog_pack_page(plain) { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(wire.length() < plain.length(), "compressible leaf")
+  for data in [node,wire,plain] {
+    let got = match catalog_unpack_page("P1",data) { Ok(b) => b; Err(e) => panic(e) }
+    debug_assert(got.to_string() == plain.to_string(), "same plaintext")
+    debug_assert(catalog_unpack_page("C1",data).is_err(), "no leaf as root")
+  }
+  let small = "C1".to_bytes()
+  match catalog_pack_page(small) { Ok(b) => debug_assert(b.to_string()=="C1","no expansion"); Err(e) => panic(e) }
+  debug_assert(catalog_unpack_page("P1",node.slice(0,node.length()-1)).is_err(),"truncated block")
+  debug_assert(catalog_unpack_page("P1",bytes_concat([node,node],node.length()*2)).is_err(),"trailing frame")
+  node[13] = 81.to_byte()
+  debug_assert(catalog_unpack_page("P1",node).is_err(),"window over one MiB")
+  node[13] = 80.to_byte()
+  for n in [210,212] {
+    node[7] = n.to_byte()
+    debug_assert(catalog_unpack_page("P1",node).is_err(),"wrong length")
+  }
+  node[4] = 5.to_byte()
+  debug_assert(catalog_unpack_page("P1",node).is_err(),"above hard limit")
+}
+
+test "catalog page routes only stored references by the chunk prefix" {
+  let h = crypto::sha256_hex("abc".to_bytes())
+  debug_assert(catalog_route("c:"+h) == "B389f03b8992bba2a42f901ae3f77343df26accbe5a138782f5820d9387730016", "chunk route")
+  debug_assert(catalog_route("f:"+h) == "B389f03b8d1d0a7663bee3ac283c28cb7819a525b5ef3cd55685fd866f2761400", "live reference route")
+  debug_assert(catalog_route("b:s:"+h) == "B389f03b8a7d60c43ec5beba0097b8634ed7a9a8bd3564b3d16dae64ccf44f20d", "stored entry route")
+  for key in ["b:r:"+h,"p:"+h,"f:"+h.slice(1,64),"b:s:"+h+"0","f:A"+h.slice(1,64),"b:s:"+h+"\n"] {
+    debug_assert(catalog_route(key) == "B"+crypto::sha256_hex(key.to_bytes()), "keep the original hash")
+  }
+}
+
+test "catalog page reads both bundle members after a split beyond eight digits" {
+  let bucket = CaBucket::new()
+  let target = ca_backup_cfg(true,true,15,"kept").s3[0]
+  let client = station_replica::S3Client::new(target,fn(){ 1700000000000L },bucket.send("kept"))
+  let access = CatalogAccess::{
+    owner:CA_ORIGIN, formerly:false, pin:None, check:fn(){ Ok(()) },
+    save:fn(_pin,_clear){ Ok(()) }, replay:empty_catalog_replay,
+  }
+  let writer = live_ok(Catalog::open(client,"ws",CA_ORIGIN,Some(access)))
+  let items = ["abc".to_bytes(),"def".to_bytes()]
+  for data in items {
+    live_ok(writer.stage_small(crypto::sha256_hex(data),data.length(),"s",fn(){ Ok(data) }))
+  }
+  let h = crypto::sha256_hex(items[0])
+  let large = page_value(4194304)
+  live_ok(writer.set("f:"+h,Some(large)))
+  live_ok(writer.commit([],1700000000000L))
+  let cold = live_ok(Catalog::open(client,"ws",CA_ORIGIN,None))
+  debug_assert(cold.bucket("c:"+h).starts_with("B389f03b89"), "chunk leaf")
+  debug_assert(cold.bucket("f:"+h).starts_with("B389f03b8d"), "live reference leaf")
+  debug_assert(cold.bucket("b:s:"+h).starts_with("B389f03b8a"), "stored entry leaf")
+  debug_assert(live_ok(cold.get("f:"+h)).unwrap_or("") == large, "live reference survives")
+  for data in items {
+    let hash = crypto::sha256_hex(data)
+    let id = live_ok(cold.get("c:"+hash)).unwrap_or("")
+    debug_assert(id == "b:s:"+hash, "point to the stored entry")
+    debug_assert(live_ok(cold.read_small(id)) == data, "read the member bytes")
+  }
+  debug_assert(live_ok(cold.get("b:s:"+h)) == live_ok(cold.get("b:s:"+crypto::sha256_hex(items[1]))), "both entries share one bundle")
+}
+
+test "catalog page splits before encoding a large parent and reads the new root" {
+  let objects : Map[String,Bytes] = Map::new()
+  let client = station_replica::S3Client::new(test_s3_target(),fn() -> Int64 { 1700000000000L },
+    fn(method,url,headers,body) {
+      let old = objects.get(url)
+      let tag = fn(b : Bytes) -> String { "\"" + crypto::sha256_hex(b) + "\"" }
+      let data = if method == "GET" {
+        match old { Some(b) => b; None => return test_s3_reply(404,Bytes::new(0)) }
+      } else {
+        let etag = match old { Some(b) => tag(b); None => "" }
+        if (headers.contains("if-none-match") && old.is_some()) || headers.get("if-match").unwrap_or(etag) != etag {
+          return test_s3_reply(412,Bytes::new(0))
+        }
+        objects.set(url,body)
+        body
+      }
+      let h : Map[String,String] = Map::new()
+      h.set("ETag",tag(data))
+      Ok(station_replica::S3HttpResponse::{ status:200,headers:h,body:if method=="GET" { data } else { Bytes::new(0) } })
+  })
+  let access = CatalogAccess::{
+    owner:ORIGIN, formerly:false, pin:None, check:fn(){ Ok(()) },
+    save:fn(_pin,_clear){ Ok(()) }, replay:empty_catalog_replay,
+  }
+  let writer = match Catalog::open(client,"w1",ORIGIN,Some(access)) { Ok(c) => c; Err(e) => panic(e) }
+  let value = page_value(262144)
+  for i in 0..<16 {
+    match writer.set("k"+i.to_string(),Some(value)) { Ok(_) => (); Err(e) => panic(e) }
+  }
+  let put = fn(k : String, v : String) {
+    match writer.set(k,Some(v)) { Ok(_) => (); Err(e) => panic(e) }
+  }
+  let gen = "ab-12345678"
+  let head = writer.allocate("head")
+  put("h:"+gen,head)
+  put("g:"+gen,ORIGIN)
+  put("d:"+ORIGIN,"10 0 "+ORIGIN+" "+ORIGIN+" 900 240")
+  debug_assert(writer.set("d:"+gen,Some(ORIGIN)).is_err(),"no generation in a marker")
+  debug_assert(writer.set("d:"+ORIGIN,Some("10 2 "+ORIGIN+" "+ORIGIN+" 900 240")).is_err(),"invalid half flag")
+  put("a:one",page_value(4194304))
+  put("m:one","tags")
+  match writer.commit([],1700000000000L) { Ok(_) => (); Err(e) => panic(e) }
+  debug_assert(writer.loaded.length()==0, "drop dirty pages")
+  let reader = match Catalog::open(client,"w1",ORIGIN,None) { Ok(c) => c; Err(e) => panic(e) }
+  debug_assert(reader.pages.length()>2,"4 MiB plain limit")
+  for prefix in ["d:","g:","h:"] {
+    match reader.entries(prefix) { Ok(rows) => debug_assert(rows.length()==1,"root row"); Err(e) => panic(e) }
+  }
+  debug_assert(reader.loaded.length()==0,"idle checks need no leaves")
+  match reader.entries("a:") {
+    Ok(rows) => debug_assert(rows.length()==1 && rows[0].1.length()==4194304,"large manifest")
+    Err(e) => panic(e)
+  }
+  debug_assert(reader.loaded.length()==2,"skip unrelated leaves")
+  match reader.get("m:one") { Ok(Some(tags)) => debug_assert(tags=="tags","tag leaf"); _ => panic("missing tags") }
+  debug_assert(reader.bucket("a:one").length()==10 && reader.bucket("a:one")!=reader.bucket("m:one"),"split a pair")
+  for i in 0..<16 {
+    match reader.get("k"+i.to_string()) { Ok(Some(v)) => debug_assert(v==value,"read after split"); _ => panic("missing row") }
+  }
+}
+
+test "catalog page rejects duplicate rows in an authenticated compressed leaf" {
+  let bucket = CaBucket::new()
+  let target = ca_backup_cfg(true,true,15,"kept").s3[0]
+  let client = station_replica::S3Client::new(target,fn(){ 1700000000000L },bucket.send("kept"))
+  let row = "\n[\"key\",\"" + page_value(200) + "\"]"
+  for duplicate in [false,true] {
+    let writer = live_ok(Catalog::open(client,"ws",CA_ORIGIN,Some(catalog_test_access())))
+    let plain = ("P1"+row+(if duplicate { row } else { "" })).to_bytes()
+    let wire = live_ok(catalog_pack_page(plain))
+    debug_assert(wire.slice(0,4).to_string()=="ZC1\n" && live_ok(catalog_unpack_page("P1",wire))==plain,
+      "valid compressed frame")
+    let leaf = live_ok(writer.write_page("P1",wire))
+    let root = live_ok(writer.write_page("C1",("C1\n[\"\",\""+leaf+"\"]").to_bytes()))
+    let state = match writer.state { Some(s) => s; None => panic("missing fence") }
+    let _ = live_ok(catalog_s3(writer.fence.commit(state,state.pin.owner,Some(root),[])))
+    let reader = live_ok(Catalog::open(client,"ws",CA_ORIGIN,None))
+    if duplicate {
+      debug_assert(reader.get("key").is_err(),"refuse a duplicate key after opening the leaf")
+    } else {
+      debug_assert(live_ok(reader.get("key"))==Some(page_value(200)),"read an authenticated compressed row")
+    }
+  }
+}
+
+fn catalog_page_noise(seed : String, size : Int) -> String {
+  let bytes = Bytes::new(size)
+  for offset in 0..<((size+31)/32) {
+    let block = crypto::sha256((seed+":"+offset.to_string()).to_bytes())
+    let start = offset*32
+    for i in start..<(if start+32<size { start+32 } else { size }) { bytes[i] = block[i-start] }
+  }
+  base_codec::base64_encode(bytes)
+}
+
+test "catalog page splits on the wire limit and keeps one large row" {
+  for fixture in [(1,600000),(2,360000)] {
+    let (count, size) = fixture
+    let bucket = CaBucket::new()
+    let target = ca_backup_cfg(true,true,15,"kept").s3[0]
+    let client = station_replica::S3Client::new(target,fn(){ 1700000000000L },bucket.send("kept"))
+    let writer = live_ok(Catalog::open(client,"ws",CA_ORIGIN,Some(catalog_test_access())))
+    let rows : Map[String,String] = Map::new()
+    for i in 0..<count {
+      let key = "key"+i.to_string()
+      let value = catalog_page_noise(key,size)
+      rows.set(key,value)
+      live_ok(writer.set(key,Some(value)))
+    }
+    let plain = catalog_encode("P1",rows)
+    debug_assert(plain.length()<catalog_leaf_plain && live_ok(catalog_pack_page(plain)).length()>catalog_leaf_wire,
+      "only the wire limit is exceeded")
+    live_ok(writer.commit([]))
+    let reader = live_ok(Catalog::open(client,"ws",CA_ORIGIN,None))
+    debug_assert(reader.pages.length()==count,"one leaf per row")
+    for key in rows.keys() {
+      debug_assert(live_ok(reader.get(key))==rows.get(key),"read back every row")
+    }
+  }
+}

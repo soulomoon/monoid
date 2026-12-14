@@ -102,7 +102,7 @@ before(() => {
   const { lib: shellLib, extra } = findShellLib();
   const staticLib = path.join(buildDir, "libpion_core_runtime.a");
   execFileSync(pioncBin, ["build", "--no-main", "--emit-staticlib", staticLib, "pion/client-core/packages/core_runtime"], { cwd: repoRoot, stdio: "pipe" });
-  const inc = [`-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`];
+  const inc = [`-I${path.join(repoRoot, "pion/client-core/packages/core_abi/native")}`, `-I${path.join(repoRoot, "pion/app/native")}`];
   const cc = (src, out, flags = []) => execFileSync("cc", ["-O1", "-Wall", "-Wextra", "-Werror", ...flags, ...inc, "-c", path.join(repoRoot, src), "-o", out], { cwd: repoRoot, stdio: "pipe" });
   const objs = [
     ["pion/base/packages/shell/native/shell_pion.c", []],
@@ -138,8 +138,8 @@ class Driver {
     this.waiters = [];
     this.stderr = "";
     this.proc.stderr.on("data", (d) => (this.stderr += d.toString("utf8")));
-    this.proc.stdout.on("data", (chunk) => {
-      this.buf += chunk.toString("utf8");
+    this.proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+      this.buf += chunk;
       for (let nl; (nl = this.buf.indexOf("\n")) >= 0; ) {
         const line = this.buf.slice(0, nl).trim();
         this.buf = this.buf.slice(nl + 1);

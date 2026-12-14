@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as httpServer, request } from "node:http";
 import { type AddressInfo, createServer as netServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -16,8 +16,9 @@ import { DatabaseSync } from "node:sqlite";
 import { after } from "node:test";
 import type { WebSocket } from "ws";
 const { WebSocketServer } = createRequire(new URL("../../../../station/package.json", import.meta.url))("ws") as typeof import("ws");
+import type { RunnerInfo } from "../../../../station/src/agents/runner.ts";
 import { mbStationBinary } from "../../../../station/test/mb-harness.ts";
-import { Store } from "../../../../station/src/store/store.ts";
+import type { Store } from "../../../../station/src/store/store.ts";
 
 export const binary = mbStationBinary();
 export const runner = process.env.STILLFAIL_RUNNER ?? "";
@@ -37,6 +38,7 @@ export const dirs: string[] = [];
 export const fresh = (what: string) => {
   const dir = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), `sfrr-${what}-`));
   dirs.push(dir);
+  owned.add(realpathSync(dir));
   return dir;
 };
 export const children: ChildProcess[] = [];
@@ -71,8 +73,37 @@ function makeWritableTree(p: string): void {
   }
 }
 
-/// Registers the cleanup of this file's process once: closers run, children killed, their runners' process groups
-/// ended, the directories `fresh` made removed. Each test file calls it at its top.
+const validPid = (pid: unknown) => typeof pid === "number" && Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff;
+const owned = new Set<string>();
+const launched = new Set<string>();
+
+/// Ask this station's runner to end its own child while it still holds it. A stale info file alone
+/// cannot identify a process. Derive the socket from the test directory as native/runner does.
+async function endAgent(data: string, file: string) {
+  const dir = join(data, "run", "runners");
+  const id = file.slice(0, -5);
+  if (!id || realpathSync(dir) !== join(data, "run", "runners")) return;
+  const info: RunnerInfo = JSON.parse(readFileSync(join(dir, file), "utf8"));
+  if (info.id !== id || !validPid(info.runner) || !validPid(info.pid) || info.pgid !== info.pid) return;
+  const direct = join(dir, id + ".sock");
+  let socket = direct;
+  if (!existsSync(direct)) {
+    const hash = createHash("sha256").update(dir).update("\0").update(id).digest("hex").slice(0, 24);
+    const short = `/tmp/sf-r-${process.geteuid!()}`;
+    const st = lstatSync(short);
+    if (!st.isDirectory() || st.uid !== process.geteuid!() || (st.mode & 0o777) !== 0o700) return;
+    socket = join(short, hash + ".sock");
+  }
+  if (!lstatSync(socket).isSocket() || realpathSync(info.socket) !== realpathSync(socket)) return;
+  const { RunnerConnection } = await import("../../../../station/src/agents/runner.ts");
+  const conn = new RunnerConnection({ ...info, socket }, () => {});
+  if (!(await conn.opened)) return;
+  conn.signal("KILL", false);
+  conn.done();
+  await conn.closed;
+}
+
+/// Close the stations and their agents before removing the directories this test made.
 export function setupRetireHarness(): void {
   if (registered) return;
   registered = true;
@@ -82,19 +113,15 @@ export function setupRetireHarness(): void {
         c();
       } catch {}
     }
-    const left = children.filter((c) => c.exitCode === null && c.signalCode === null);
+    const left = children.filter((c) => validPid(c.pid) && c.exitCode === null && c.signalCode === null);
     for (const c of left) c.kill("SIGKILL");
     await Promise.all(left.map((c) => (c.exitCode === null && c.signalCode === null ? new Promise<void>((r) => c.once("exit", () => r())) : undefined)));
-    // (what a run left: its agents' runners and their process groups, by what their files say)
-    for (const d of dirs) {
-      const runners = join(d, "run", "runners");
+    for (const data of launched) {
+      const runners = join(data, "run", "runners");
       if (!existsSync(runners)) continue;
       for (const f of readdirSync(runners).filter((n) => n.endsWith(".json"))) {
-        try {
-          const info = JSON.parse(readFileSync(join(runners, f), "utf8"));
-          if (typeof info.pgid === "number") try { process.kill(-info.pgid, "SIGKILL"); } catch {}
-          if (typeof info.runner === "number") try { process.kill(info.runner, "SIGKILL"); } catch {}
-        } catch {}
+        // A runner may already have removed its files.
+        try { await endAgent(data, f); } catch {}
       }
     }
     if (process.env.STATION_KEEP !== "1") {
@@ -138,6 +165,21 @@ export const sha = (b: Buffer | string) => createHash("sha256").update(b).digest
 
 export const TOOLS = ["sh", "ps", "mv", "cat", "curl", "sleep", "echo", "printf", "env", "git", "ls", "find", "sort", "rm", "mkdir", "cp", "dirname", "basename", "sed", "tr", "head", "wc", "uname", "lsof"];
 
+/// What binOf's fake Claude Code was prompted with, under `FAKE_OUT` `out`, oldest first: each prompt's words as one
+/// text (a station notice comes as `<message via="station" …>`, sessions/chat.ts).
+export function promptsIn(out: string): string[] {
+  const words = (v: unknown): string[] => typeof v === "string" ? [v] : Array.isArray(v) ? v.flatMap(words) : v !== null && typeof v === "object" ? Object.values(v).flatMap(words) : [];
+  const files = existsSync(out) ? readdirSync(out).filter((f) => /^prompt-.*-\d+\.json$/.test(f)) : [];
+  const n = (f: string) => Number(/-(\d+)\.json$/.exec(f)![1]);
+  return files.sort((x, y) => n(x) - n(y)).map((f) => { try { return words(JSON.parse(readFileSync(join(out, f), "utf8"))).join("\n"); } catch { return ""; } });
+}
+
+/// The last station notice an agent was told matching `re`, or null.
+export function toldAgent(out: string, re: RegExp): string | null {
+  const notices = promptsIn(out).flatMap((p) => [...p.matchAll(/<message via="station"[^>]*>\n([\s\S]*?)\n<\/message>/g)].map((m) => m[1]!));
+  return notices.filter((t) => re.test(t)).at(-1) ?? null;
+}
+
 /// A PATH of the tools a station runs, Node not among them, with a fake Claude Code whose every prompt posts
 /// `<prefix>-<n>` and all_done to the thread it was asked in (n counts a session's prompts across its processes and
 /// stations), keeping a transcript where Claude Code keeps one so the session can be taken up elsewhere.
@@ -161,7 +203,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$sid" ] && printf '%s %s %s\\n' "$FAKE_STATION" "$mode" "$sid" >> "$FAKE_OUT/started"
 if [ -n "$CLAUDE_CONFIG_DIR" ]; then /bin/mkdir -p "$CLAUDE_CONFIG_DIR/projects/fake" && printf '{"sessionId":"%s"}\\n' "$sid" >> "$CLAUDE_CONFIG_DIR/projects/fake/$sid.jsonl"; fi
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
 say() { printf '%s\\n' "$1"; }
 while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
@@ -202,14 +244,21 @@ export const cloudJson = (data: string, o: { origin: string; id: string; name: s
 };
 
 /// The control plane of the test's: its HTTP answered `{}`, its presence socket given each station its state.
-export async function plane(stateOf: (station: string) => object) {
+/// The control plane a station dials: its presence socket says `stateOf(station)` as it connects and on `push()`, and
+/// `send(frame)` says one frame more (a `revoke`); `http`, given, answers its requests (path, body) where `{}` would not.
+export async function plane(stateOf: (station: string) => object, http?: (path: string, body: string) => [number, unknown] | null) {
   const sockets = new Map<WebSocket, string>();
   const sendState = (ws: WebSocket, station: string) => {
     if (ws.readyState === 1) ws.send(JSON.stringify({ type: "state", relay_urls: [], revocations: [], ...stateOf(station) }));
   };
   const server = httpServer((req, res) => {
-    req.resume();
-    req.on("end", () => res.writeHead(200, { "content-type": "application/json" }).end("{}"));
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const said = http?.(String(req.url ?? ""), Buffer.concat(chunks).toString("utf8")) ?? null;
+      const [status, body] = said ?? [200, {}];
+      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    });
   });
   const wss = new WebSocketServer({ noServer: true });
   server.on("upgrade", (req, socket, head) => {
@@ -236,7 +285,10 @@ export async function plane(stateOf: (station: string) => object) {
   const push = () => {
     for (const [ws, station] of sockets) sendState(ws, station);
   };
-  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, push };
+  const send = (frame: object) => {
+    for (const ws of sockets.keys()) if (ws.readyState === 1) ws.send(JSON.stringify(frame));
+  };
+  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, push, send };
 }
 
 export type Launched = {
@@ -245,6 +297,8 @@ export type Launched = {
   stop: () => Promise<void>;
   kill: () => Promise<void>;
   err: () => string;
+  /// Everything it said so far (stdout and stderr), not only the tail `err` gives.
+  said: () => string;
   alive: () => boolean;
   meshPort: () => number | null;
 };
@@ -269,6 +323,8 @@ export async function launch(data: string, app: string, env: Record<string, stri
     },
   });
   children.push(child);
+  const own = realpathSync(data);
+  if (owned.has(own)) launched.add(own);
   mcp.close();
   loop.close();
   const said: any[] = [];
@@ -290,7 +346,7 @@ export async function launch(data: string, app: string, env: Record<string, stri
     assert.equal(await ended, 0, tail());
   };
   const kill = async () => {
-    if (!alive()) return;
+    if (!alive() || !validPid(child.pid)) return;
     child.kill("SIGKILL");
     await ended;
   };
@@ -301,7 +357,7 @@ export async function launch(data: string, app: string, env: Record<string, stri
     }
     return port;
   };
-  return { child, door, stop, kill, err: tail, alive, meshPort };
+  return { child, door, stop, kill, err: tail, said: () => err, alive, meshPort };
 }
 
 export type Answer = { status: number; text: string; json: any };
@@ -319,6 +375,10 @@ export function http(port: number, path: string, o: { method?: string; body?: un
         let json: any = null;
         try { json = text === "" ? null : JSON.parse(text); } catch {}
         resolve({ status: res.statusCode!, text, json });
+      });
+      // (an answer cut short ends its request at once, saying how much came, not when the test's own time is out)
+      res.on("close", () => {
+        if (!res.complete) reject(new Error(`${path}: answer cut after ${Buffer.concat(chunks).length} of ${res.headers["content-length"] ?? "?"} bytes`));
       });
     });
     req.on("error", reject);
@@ -376,6 +436,8 @@ export const handedTo = (data: string, key: string) => rows<{ station: string }>
 /// beside it), as a person's data directory on another disk is.
 /// `grantKeys`: the keys members' credentials are signed with (member-door.ts), where the test asks over the member door.
 export async function pair(names: [string, string], configs: [object, object], env: [Record<string, string>, Record<string, string>] = [{}, {}], named: [boolean, boolean] = [false, false], grantKeys: unknown = null) {
+  // Only tests that start a pair need to load Store and its dependencies.
+  const { Store } = await import("../../../../station/src/store/store.ts");
   const [a, b] = [stationDir(configs[0]), stationDir(configs[1])];
   const linked = (data: string, i: 0 | 1) => {
     if (!named[i]) return data;
@@ -455,7 +517,7 @@ export async function pair(names: [string, string], configs: [object, object], e
   };
   /// How each runtime process began, in order: its station, `new` or `resume`, its runtime session.
   const started = () => (existsSync(join(out, "started")) ? readFileSync(join(out, "started"), "utf8").trim().split("\n") : []);
-  return { a, b, stations: [first, second] as [Launched, Launched], start, store, started };
+  return { a, b, stations: [first, second] as [Launched, Launched], start, store, started, out };
 }
 
 /// The texts of the messages of a thread, as the station's admin API reads them.

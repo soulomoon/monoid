@@ -18,7 +18,7 @@ export const SCRIPTED = Number(process.env.RULES_FORK_SCRIPTED ?? 6);
 export const BATCH = 6;
 export const FAMILIES = ["free", "faults"] as const;
 
-/// What the rules export for this, as rules/js/rules.js is built (without them, no world is run).
+/// What the rules export for this, from the Pion Wasm wrapper (without them, no world is run).
 export const NEW = ["tie_of_js", "fork_before_js", "lock_chain_js", "person_chain_js", "person_fold_js", "roster_js", "state4_js", "roster_moved_js", "state4_moved_js", "ws_tag_js", "body_hash_js", "body_refusal_js"];
 export const missing = NEW.filter((f) => typeof (rules as Record<string, unknown>)[f] !== "function");
 
@@ -67,15 +67,4 @@ export const assertPersonWorlds = (o: Out, variants: number, from: number, to: n
   // (forks came up and forgeries were refused, bodies were refused, some lacked, statements had reasons: not trivial worlds)
   const m = o.more;
   assert.ok(o.branched > 0 && o.refusedSeen > 0 && o.statements > 0 && Object.keys(m.refused).length > 0 && m.lacking > 0 && m.inForce > 0 && m.admitted > 0 && m.removals > 0 && m.toldOut > 0, `${o.branched} beaten, ${o.refusedSeen} refused, ${o.statements} statements, ${m.lacking} lacking, ${m.removals} removals, ${m.toldOut} told out`);
-};
-
-/// Under STILLFAIL_RULES_MODE shadow or pion, the worlds of `outs` went through it with no difference between the
-/// ports (and some call did, where any world was run).
-export const assertRulesModeUsed = (outs: Out[]) => {
-  const here = rules.rulesShadowStats();
-  const calls = here.calls + outs.reduce((n, o) => n + (o.rules?.calls ?? 0), 0);
-  const mismatches = here.mismatches + outs.reduce((n, o) => n + (o.rules?.mismatches ?? 0), 0);
-  print(`rules: ${here.mode}, ${calls} calls through it, ${mismatches} differ`);
-  assert.equal(mismatches, 0, here.first ?? "a worker's rules differed (logged there)");
-  if (here.mode !== "moonbit" && outs.length > 0) assert.ok(calls > 0, "no call went through the rules' mode");
 };

@@ -2,6 +2,7 @@
 
 import "base_codec"
 import "effect"
+import "present"
 import "sql"
 import "shell"
 import "store"
@@ -31,7 +32,9 @@ pub fn StationEvents::apply_marks_to_db(
   if !valid_station_marks(answer) {
     return sql::SqlResult::Err(shell::ShellError::{ message: "malformed_chat_marks" })
   }
-  let payload = retell_station_marks(answer, journal)
+  // (what the station took of reads asked here never taken lower by an answer read before it; a read still on its way
+  // is not the station's: its rows are shown read again over this, `sync_viewer_marks_from_payload`)
+  let payload = floor_station_reads(retell_station_marks(answer, journal), self.woke.reads_confirmed, is_whole, scoped_threads)
   let staged = if is_whole { self.staged_shared } else { None }
   let ready = match staged {
     Some(snapshot) if snapshot.fence == shared_fence => Some(snapshot)
@@ -58,8 +61,7 @@ pub fn StationEvents::apply_marks_to_db(
   let staged_ids : Array[String] = []
   let staged_first = [false]
   self.rows_told_clear()
-  let burst = sql::Burst::new(self.db)
-  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[(SharedViewer, Bool)] {
+  let res = self.mirror_in_tx(fn(b : sql::Burst) -> sql::SqlResult[(SharedViewer, Bool)] {
     let (was_hidden_known, was_muted_known) = self.shared_visibility_in_burst(b)
     let targets = if is_whole {
       match self.apply_whole_marks_in_burst(b, payload, affected, seen) {
@@ -335,23 +337,42 @@ pub fn StationEvents::apply_marks_to_db(
   }
 }
 
-/// Apply a batch of parsed real Station SSE events in a SINGLE `sql::Burst` transaction,
-/// matching `client/core-ts/src/station/sync.ts:1848-2164`.
-/// Advances `self.last_event_id` ONLY after the SQLite transaction commits successfully.
+/// Apply a batch of raw Station SSE events in a SINGLE `sql::Burst` transaction,
+/// parsing each event at most once before coalescing and applying.
 pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire::Event], already_coalesced : Bool = false) -> sql::SqlResult[Int] {
+  if events.length() == 0 {
+    return sql::SqlResult::Ok(0)
+  }
+  let parsed : Array[ParsedSseEvent] = []
+  for i in 0..<events.length() {
+    parsed.push(ParsedSseEvent::{ ev: events[i], payload: None })
+  }
+  self.apply_sse_batch_parsed(parsed, already_coalesced=already_coalesced)
+}
+
+/// Apply a batch of pre-parsed real Station SSE events in a SINGLE `sql::Burst` transaction,
+/// matching `client/core-ts/src/station/sync.ts:1848-2164`.
+/// Commit business writes before publishing events. A position alone can share a later commit.
+fn StationEvents::apply_sse_batch_parsed(self : StationEvents, events : Array[ParsedSseEvent], already_coalesced : Bool = false) -> sql::SqlResult[Int] {
   if events.length() == 0 {
     return sql::SqlResult::Ok(0)
   }
   let changed_chats : Array[String] = []
   let retold_marks : Array[SharedMarkChange] = []
   let deferred_rows : Array[(String, Option[base_codec::Json])] = []
+  let before_entry = self.db.table_generation("entry")
+  let replaced : Array[(Int, Int)] = []
   let pending_events : Array[CoreEvent] = []
   let batch_updates : Array[base_codec::Json] = []
   let overview_told : Array[(String, base_codec::Json)] = []
   let missed_flag : Array[Bool] = [false]
+  // The station recomputes a device's overview after replay-end. Only a committed, live move update
+  // can confirm it, even where its value is identical to what the last stream told.
+  let moves_told = if self.move_read_after.is_some() { Some([false]) } else { None }
   let marks_dirty : Array[(String, base_codec::Json)] = []
   let newly_dirty : Array[Int] = []
   self.partial_reads.clear()
+  self.told_reads.clear()
   let lock_payloads : Array[base_codec::Json] = []
   let staged_job_ops : Array[StagedJobOp] = []
   let workload_flag : Array[Bool] = [false]
@@ -365,16 +386,24 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
   let mut pending_last_event_id : Option[String] = None
   let hold_shared = self.marks_pending || self.shared_refetch || (self.shared_viewer.is_none() && self.is_running())
   // (where the device is, as it was before this burst: put back where its writes are rolled back)
+  self.heard_sync_soon_losses()
+  self.mirror_sync_soon_losses()
   let cursor_was = self.cursor.copy()
+  let deferred_heard : Array[Option[String]] = [None]
+  let staged = HeardStaged::new(self.db)
   // (rows told before a station's are listed are where it starts from, as none is told then: `chats.ts` `putChat`)
   let unlisted : Array[Bool] = [false]
   self.rows_told_clear()
+  self.readings_batch_begun()
   self.burst_overview_delta = None
+  self.burst_rows_writes.clear()
   // Advance the SSE cursor for every received event first, and validate JSON + workspace scope
   // BEFORE coalescing so corrupt or other-workspace frames can never overwrite valid events.
-  let valid_events : Array[wire::Event] = []
+  // Pre-parsed items (`payload.is_some()` or already validated by `prepare_sse_chunk_parsed`) skip re-parsing.
+  let valid_events : Array[ParsedSseEvent] = []
   for i in 0..<events.length() {
-    let ev = events[i]
+    let item = events[i]
+    let ev = item.ev
     match ev.id {
       Some(eid) => {
         if eid.length() > 0 {
@@ -384,41 +413,47 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
       }
       None => ()
     }
-    if !self.sse_event_valid_for_ws(ev) {
+    if ev.name.length() == 0 {
       continue
     }
-    valid_events.push(ev)
+    if item.payload.is_some() || ev.name == "workload" {
+      valid_events.push(item)
+    } else {
+      match self.parse_sse_event_for_ws(ev) {
+        Some(pe) => valid_events.push(pe)
+        None => ()
+      }
+    }
   }
   let told = if already_coalesced {
-    let direct : Array[Option[wire::Event]] = []
+    let direct : Array[Option[ParsedSseEvent]] = []
     for i in 0..<valid_events.length() {
       direct.push(Some(valid_events[i]))
     }
     direct
   } else {
-    coalesce_sse_burst(valid_events)
+    coalesce_sse_burst_parsed(valid_events)
   }
-  let burst = sql::Burst::new(self.db)
-  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+  let burst_wrote = [false]
+  let mirror_losses_before = self.mirror.soon_losses
+  let res = self.mirror_in_tx(fn(b : sql::Burst) -> sql::SqlResult[Int] {
+    let held_marks = HeldMarksCache::new()
     let mut applied = 0
     for i in 0..<told.length() {
-      let ev = match told[i] {
+      let item = match told[i] {
         Some(e) => e
         None => continue
       }
+      let ev = item.ev
       let ev_name = ev.name
-      let ev_data = ev.data
       if ev_name == "workload" {
         workload_flag[0] = true
         applied += 1
         continue
       }
-      if ev_data.length() == 0 {
-        continue
-      }
-      let payload = match base_codec::json_parse(ev_data) {
-        base_codec::JsonParseResult::Ok(j) => j
-        base_codec::JsonParseResult::Err(_) => continue
+      let payload = match item.payload {
+        Some(j) => j
+        None => continue
       }
       let ev_again = match (ev.id, self.woke.told_head) {
         (Some(eid), Some(head)) => store::cursor_up_to(eid, head)
@@ -461,13 +496,15 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
       if searched_event(ev_name) {
         (self.on_searched)()
       }
-      match self.apply_one_sse_event(b, ev_name, payload, changed_chats, pending_events, missed_flag, marks_dirty, newly_dirty, lock_payloads, staged_job_ops) {
+      let first = replaced.length()
+      match self.apply_one_sse_event(b, ev_name, payload, changed_chats, pending_events, missed_flag, marks_dirty, newly_dirty, lock_payloads, staged_job_ops, replaced=replaced, live_moves=if ev_again { None } else { moves_told }, held_marks=Some(held_marks)) {
         sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
         sql::SqlResult::Ok(n) => {
           applied += n
           if ev_name == "overview" || ev_name == "overview-patch" { overview_told.push((ev_name, payload)) }
+          let appended = unreplaced(payload, replaced, first)
           if ev_name == "thread" && !ev_again {
-            match (j_opt_u64(payload, "id"), base_codec::json_get(payload, "entries")) {
+            match (j_opt_u64(payload, "id"), base_codec::json_get(appended, "entries")) {
               (Some(th_u64), Some(base_codec::Json::Arr(xs))) => {
                 let seqs : Array[Int] = []
                 for xi in 0..<xs.length() {
@@ -487,8 +524,8 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
           }
           if n > 0 {
             record_written_overview_updates(ev_name, payload, batch_updates)
-            if trace_sends && !ev_again && (ev_name == "session" || ev_name == "thread") {
-              memory_events.push((if ev_name == "session" { "send-session" } else { "send-thread" }, payload, false))
+            if trace_sends && !ev_again && (ev_name == "session" || (ev_name == "thread" && (first == replaced.length() || present::cj_arr(appended, "entries").length() > 0))) {
+              memory_events.push((if ev_name == "session" { "send-session" } else { "send-thread" }, appended, false))
             }
             if ev_name == "session" && j_opt_str(payload, "from").is_some() {
               memory_events.push(("session-came", payload, false))
@@ -537,7 +574,8 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
     let shared_not_saved = hold_shared && (deferred_rows.length() > 0 || self.shared_events.length() > 0)
     if !missed_flag[0] && !shared_not_saved {
       match self.cursor.to_keep() {
-        Some(id) => match store::heard_put_in_burst(b, self.workspace, self.heard_address(), id) {
+        Some(id) if !b.is_open() && self.heard_commit_timer.is_some() => deferred_heard[0] = Some(id)
+        Some(id) => match self.heard_keep_in_burst(b, staged, id) {
           sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
           sql::SqlResult::Ok(_) => ()
         }
@@ -550,19 +588,60 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
         sql::SqlResult::Ok(l) => unlisted[0] = !l
       }
     }
+    burst_wrote[0] = b.is_open()
     sql::SqlResult::Ok(applied)
-  })
-  match res {
+  }, released=Some(self.heard_released(staged)))
+  // Only an empty burst can defer its position. A failed write must take
+  // the same rollback path before any in-memory changes are published.
+  let saved = match (res, deferred_heard[0]) {
+    (sql::SqlResult::Ok(applied), Some(id)) => match self.heard_store(id) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(applied)
+    }
+    _ => res
+  }
+  match saved {
     sql::SqlResult::Err(e) => {
       self.burst_rolled_back()
+      store::thread_reads_failed(self.db, self.station)
       self.partial_reads.clear()
+      self.told_reads.clear()
       self.clear_overview_baselines()
-      self.cursor.put_back(cursor_was)
+      if self.mirror.soon_losses == mirror_losses_before { self.cursor.put_back(cursor_was) }
       self.rows_told_clear()
+      // (its readings held in memory: as they were before it, whatever it moved of them)
+      self.readings_batch_ended(false)
+      self.tell_readings(false)
       sql::SqlResult::Err(e)
     }
     sql::SqlResult::Ok(applied) => {
+      self.note_sse_burst_written(burst_wrote[0])
+      let after_entry = self.db.table_generation("entry")
+      if before_entry != after_entry {
+        let threads = removed_peek_threads.copy()
+        let numbers : Array[(Int, Int)] = []
+        for pair in replaced {
+          threads.push(pair.0)
+          numbers.push(pair)
+        }
+        for ev in pending_events {
+          match ev {
+            CoreEvent::EntryAdded(_, th, entry, _) => {
+              threads.push(th)
+              numbers.push((th, entry.n))
+            }
+            _ => ()
+          }
+        }
+        if removed_peek_threads.length() == 0 && numbers.length() > 0 { (self.on_entry_numbers)(before_entry, after_entry, numbers) }
+        if threads.length() > 0 { (self.on_entries_committed)(before_entry, after_entry, threads) }
+      }
       self.burst_committed()
+      if replaced.length() > 0 { self.replacements_committed(replaced) }
+      for th in removed_peek_threads {
+        self.revisions.running.remove(th)
+        self.revisions.moved(th)
+      }
       self.retell_overview(overview_told)
       for item in deferred_rows { self.shared_events.set(item.0, item.1) }
       if retold_marks.length() > 0 {
@@ -580,16 +659,7 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
       for i in 0..<staged_job_ops.length() {
         self.apply_committed_job_op(staged_job_ops[i])
       }
-      if changed_chats.length() > 0 {
-        self.outbox.tell(CoreEvent::ChatsChanged(self.station, changed_chats))
-      }
-      self.take_rows_told(unlisted[0])
-      if changed_chats.length() > 0 {
-        match self.woke.on_chats_changed {
-          Some(cb) => cb(self.station, changed_chats)
-          None => ()
-        }
-      }
+      self.publish_changed_rows(changed_chats, unlisted[0])
       if live_thread_entries.length() > 0 {
         match self.woke.on_live_entries {
           Some(cb) => {
@@ -629,6 +699,12 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
         cb(self.station, changed, batch_updates)
         self.burst_overview_delta = None
       }
+      self.readings_batch_ended(true)
+      match moves_told {
+        Some(seen) if seen[0] => (self.on_memory_event)("moves-current", base_codec::json_null())
+        _ => ()
+      }
+      self.tell_readings(overview_written)
       for i in 0..<lock_payloads.length() {
         let _ = self.notify_lock_payload_result(lock_payloads[i])
       }
@@ -645,6 +721,12 @@ pub fn StationEvents::apply_sse_batch(self : StationEvents, events : Array[wire:
       self.partial_reads.clear()
       for th in partial {
         let cb = self.on_read_partial
+        cb(th)
+      }
+      let told = self.told_reads.copy()
+      self.told_reads.clear()
+      for th in told {
+        let cb = self.on_read_told
         cb(th)
       }
       if missed_flag[0] {
@@ -699,183 +781,6 @@ fn StationEvents::stream_loop_after_wait_k(self : StationEvents, rt : effect::Ru
 }
 
 /// Runs directly inside `self.stream_fiber` (NEVER spawns an orphan reconnect fiber!).
-fn StationEvents::mark_stopped_if_not_paused(self : StationEvents) -> Unit {
-  if !self.paused_for_admission {
-    self.set_state(ConnectionState::Disconnected("stopped"))
-  }
-}
-
-/// Double-checks `self.stopped || effect::is_interrupted()` before and after backoff sleep.
-fn StationEvents::schedule_reconnect_k(
-  self : StationEvents,
-  rt : effect::Runtime,
-  tried_at : Int64,
-  k : (effect::Exit[Unit]) -> Unit,
-) -> Unit {
-  if self.stopped || effect::is_interrupted() {
-    self.mark_stopped_if_not_paused()
-    k(effect::Exit::Interrupted)
-    return
-  }
-  // (a stream that took over and did not open is opened as any other: what it may have missed is read)
-  self.clear_handover()
-  let wait_from = rt.now()
-  // The SSE open watchdog may end the stream while a bounded lock retry is still due.
-  let retry_at = match self.woke.mesh_lock_retry_at {
-    Some(at) => at()
-    None => None
-  }
-  let delay = match retry_at {
-    Some(at) => if at > wait_from { (at - wait_from).to_int() } else { 0 }
-    None => self.compute_reconnect_delay_ms(tried_at)
-  }
-  if self.is_recording() {
-    let reason = self.reconnect_wait_reason(tried_at)
-    let misses = self.attempts
-    let why = match self.link.message(self.shared_lang) { Some(m) => m; None => "" }
-    self.record_line("link wait", fn() -> String {
-      record_station_tag(self.heard_address()) + " " + ((delay + 500) / 1000).to_string() + "s (" + reason + ") misses=" + misses.to_string() + " why=" + record_said(why)
-    })
-  }
-  self.set_state(ConnectionState::Reconnecting(delay))
-  self.wait_or_wake_k(rt, delay, fn(sex : effect::Exit[(Bool, Bool)]) -> Unit {
-    if self.stopped || effect::is_interrupted() {
-      self.mark_stopped_if_not_paused()
-      k(effect::Exit::Interrupted)
-      return
-    }
-    match sex {
-      effect::Exit::Interrupted => {
-        self.mark_stopped_if_not_paused()
-        k(effect::Exit::Interrupted)
-      }
-      effect::Exit::Succeeded((ui_woken, back_woken)) => {
-        if self.is_recording() {
-          let elapsed_s = (rt.now() - wait_from + 500L) / 1000L
-          let by_what = if ui_woken {
-            "a wake (UI back, network, retry)"
-          } else if back_woken {
-            "the cloud or its pings (back)"
-          } else {
-            "its time"
-          }
-          self.record_line("link woke", fn() -> String {
-            record_station_tag(self.heard_address()) + " by " + by_what + " after " + elapsed_s.to_string() + "s"
-          })
-        }
-        // (taken out of its wait by a UI wake or back signal: `#retrying`; UI wake also clears streaks and waits `#behindInView`)
-        if ui_woken || back_woken {
-          self.link.woken()
-        }
-        if ui_woken {
-          self.woke.brief_streak = 0
-          self.woke.costly_streak = 0
-          self.woke.auth_rotate_streak = 0
-          // (woken with the others: of a workspace not in view, behind those of the one in view, `link.ts`)
-          self.behind_in_view_k(rt, k)
-          return
-        }
-        self.stream_loop_k(rt, k)
-      }
-      _ => self.stream_loop_k(rt, k)
-    }
-  })
-}
-
-/// Process a parsed SSE chunk segmented at `event: lock` boundaries under `stream_cap`:
-/// - `event: lock` control frames are ALWAYS dispatched immediately (never blocked by `authGen`),
-///   including both inline `entries` and real station `{workspace, head}` notifications.
-/// - Non-`lock` data segments before and after any `event: lock` are validated against
-///   `stream_cap.is_valid(tracker)` right before commit: if `stream_cap` is stale (including
-///   when an earlier `event: lock` in the SAME chunk bumped `authGen`), subsequent data events
-///   are dropped with 0 SQLite writes and without advancing `last_event_id`, returning `Ok(false)`
-///   so the stream immediately reconnects with a fresh `WorkspaceCapability`.
-fn StationEvents::process_sse_chunk_with_cap(
-  self : StationEvents,
-  evs : Array[wire::Event],
-  stream_cap : Option[WorkspaceCapability],
-  expected_link_uid : Int = 0,
-  already_coalesced : Bool = false,
-) -> Result[Bool, String] {
-  let is_stale = fn() -> Bool {
-    if !self.is_admitted_for_current_auth() {
-      return true
-    }
-    if expected_link_uid != 0 && self.current_serving_link_uid() != expected_link_uid {
-      return true
-    }
-    match (self.auth, stream_cap) {
-      (Some(tracker), Some(cap)) => !cap.is_valid(tracker)
-      _ => false
-    }
-  }
-  let has_meaningful_data = fn(seg : Array[wire::Event]) -> Bool {
-    for i in 0..<seg.length() {
-      if seg[i].data.length() > 0 || seg[i].id.is_some() {
-        return true
-      }
-    }
-    false
-  }
-  let segment : Array[wire::Event] = []
-  let mut need_reconnect = false
-  let flush_segment = fn() -> Result[Unit, String] {
-    if segment.length() == 0 {
-      return Ok(())
-    }
-    if need_reconnect || is_stale() {
-      if has_meaningful_data(segment) {
-        need_reconnect = true
-      }
-      segment.clear()
-      return Ok(())
-    }
-    match self.apply_sse_batch(segment, already_coalesced=already_coalesced) {
-      sql::SqlResult::Ok(_) => {
-        self.woke.sql_replay_wait_ms = 0
-        segment.clear()
-        Ok(())
-      }
-      sql::SqlResult::Err(e) => {
-        self.woke.sql_failed_in_stream = true
-        segment.clear()
-        Err(e.to_string())
-      }
-    }
-  }
-  for i in 0..<evs.length() {
-    let ev = evs[i]
-    if ev.name == "lock" {
-      match flush_segment() {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-      // A lock control frame queues its own read. Keep the in-run cursor, with its durable checkpoint left to a
-      // normal batch, and never move past a data segment the old capability could not commit.
-      if !need_reconnect && !is_stale() {
-        match ev.id {
-          Some(id) if id.length() > 0 => {
-            self.cursor.heard(id)
-            self.last_event_id = Some(id)
-          }
-          _ => ()
-        }
-      }
-      self.dispatch_lock_sse_event(ev)
-    } else if need_reconnect {
-      if ev.data.length() > 0 || ev.id.is_some() {
-        need_reconnect = true
-      }
-    } else {
-      segment.push(ev)
-    }
-  }
-  match flush_segment() {
-    Ok(_) => Ok(!need_reconnect)
-    Err(e) => Err(e)
-  }
-}
-
 fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : (effect::Exit[Unit]) -> Unit) -> Unit {
   // (what a stream before said it tells again is that stream's alone: one whose heads never come tells nothing again)
   self.woke.told_head = None
@@ -897,6 +802,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
     return
   }
   self.paused_for_admission = false
+  if self.waits_for_mesh_lock(rt, k) { return }
   if self.reopening {
     self.reopening = false
   } else if !self.handing_over {
@@ -907,19 +813,49 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
     self.next_hub_bypass = false
     headers.push((HUB_BYPASS_HEADER, "1"))
   }
-  let opening = match self.woke.reports {
+  // (a stream of its own, `link.ts`' new `#follow`: `station.connect`; one opened again says how the one before ended)
+  let follow_first = self.handoff.first
+  self.handoff.first = false
+  let previous = if follow_first { None } else { self.handoff.previous }
+  self.handoff.previous = None
+  let my_epoch = self.stream_epoch
+  // (a new one opened in the place of one open: gone on on, its opening's span the one begun as it was asked for,
+  // `station_events_handoff.pion`)
+  let adopt = self.take_probe(my_epoch)
+  if adopt.is_none() { self.handoff.skip_through = None }
+  let adopted_trace = match adopt {
+    Some(p) => {
+      let t = p.trace
+      p.trace = None
+      t
+    }
+    None => None
+  }
+  let opening = if adopt.is_some() { adopted_trace } else { match self.woke.reports {
     Some(r) if r.enabled => {
       r.fresh.on_try(self.station)
-      let t = r.begin_station_trace(self.station, self.stream_no() > 0)
+      // (`link.ts` `first`: one after any before it, one that failed to open too, is a reconnect)
+      let t = r.begin_station_trace(self.station, !follow_first && (self.stream_no() > 0 || previous.is_some()))
+      match previous {
+        Some((why, lasted)) => {
+          t.put("stillfail.previous.end", base_codec::json_str(why))
+          t.put("stillfail.previous.lasted_ms", base_codec::json_int64(lasted))
+        }
+        None => ()
+      }
       headers.push(t.header())
       Some((r, t))
     }
     _ => None
-  }
-  let sent_since_cursor = self.last_event_id
+  } }
+  let sent_since_cursor = match adopt { Some(p) => p.since; None => self.last_event_id }
   let sent_since = sent_since_cursor.is_some()
-  let path = events_path(self.wants_host, self.wants_open, self.last_event_id, logins=self.wants_logins, logs=self.wants_logs)
-  let my_epoch = self.stream_epoch
+  let path = match adopt {
+    Some(p) => p.path
+    None => events_path(self.wants_host, self.wants_open, self.last_event_id, logins=self.wants_logins, logs=self.wants_logs)
+  }
+  self.handoff.wants_said = wants_of_path(path)
+  self.handoff.first_done = false
   let stream_account_epoch = self.current_account_epoch()
   let stream_link_uid_box : Array[Int] = [self.current_serving_link_uid()]
   let stream_cap : Option[WorkspaceCapability] = match self.auth {
@@ -950,7 +886,8 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
   let has_replay_end : Array[Bool] = [false]
   let saw_made : Array[Bool] = [false]
   let local_health : Array[Option[effect::Fiber[Unit]]] = [None]
-  let pending_evs : Array[wire::Event] = []
+  let local_replaced : Array[Option[effect::Fiber[Unit]]] = [None]
+  let pending_evs : Array[ParsedSseEvent] = []
   let pending_head : Array[Int] = [0]
   let burst_draining : Array[Bool] = [false]
   let burst_fiber : Array[Option[effect::Fiber[Unit]]] = [None]
@@ -968,6 +905,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
       self.woke.health_watch = None
     }
   }
+  let stop_local_replaced = fn() -> Unit { stop_fiber(local_replaced[0]); local_replaced[0] = None }
   let stop_local_burst = fn() -> Unit {
     pending_evs.clear()
     pending_head[0] = 0
@@ -982,7 +920,8 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
     }
   }
   let span_closed : Array[Bool] = [false]
-  let emit_open_span = fn(status_code : Int, interrupted : Bool) -> Unit {
+  // (`why`: what failed an opening not let go of, said once by the first of its ends; none where it opened or was let go)
+  let emit_open_span = fn(status_code : Int, interrupted : Bool, why : Option[OpenFailure]) -> Unit {
     if span_closed[0] {
       return
     }
@@ -990,7 +929,14 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
     match opening {
       Some((r, t)) => {
         t.failed = status_code == 2
-        if interrupted { t.put("stillfail.cancelled", base_codec::json_bool(true)) }
+        if interrupted {
+          t.put("stillfail.cancelled", base_codec::json_bool(true))
+        } else if t.failed {
+          match why {
+            Some(w) => w.put(t)
+            None => ()
+          }
+        }
         r.end_span(t)
       }
       None => ()
@@ -1006,13 +952,14 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
     }
   }
   let rates_supported = [false]
+  let usage_days = [false]
   let child = rt.fork_quiet_named("sse-stream:" + self.station, fn(ck : (effect::Exit[Unit]) -> Unit) -> Unit {
     let on_headers = fn(resp_headers : Array[(String, String)]) -> Unit {
       if aborted[0] || self.stopped || self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch {
         return
       }
       if station_too_old(resp_headers, path) {
-        emit_open_span(2, false)
+        emit_open_span(2, false, Some(OpenFailure::StationTooOld))
         ended_err[0] = Some(effect::EffectError::Custom("events stream status 426: station_too_old"))
         aborted[0] = true
         self.cancel_active_stream()
@@ -1026,10 +973,19 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
       }
       stream_resumed[0] = sent_since && header_said(resp_headers, "stillfail-resumed") == Some("1")
       match opening {
-        Some((_, t)) => t.put("stillfail.resumed", base_codec::json_bool(stream_resumed[0]))
+        Some((_, t)) => {
+          t.put("stillfail.resumed", base_codec::json_bool(stream_resumed[0]))
+          // (taken up from where a core before this one was, `link.ts`; and why a stream come back reads its marks)
+          if self.cursor.restored { t.put("stillfail.restored", base_codec::json_bool(true)) }
+          // (a stream taken over reads no marks: `on_connected` is not run for it)
+          match (if stream_resumed[0] && !self.handing_over { self.marks_read_cause() } else { None }) {
+            Some(cause) => t.put("stillfail.marks_read", base_codec::json_str(cause))
+            None => ()
+          }
+        }
         None => ()
       }
-      emit_open_span(1, false)
+      emit_open_span(1, false, None)
       match header_said(resp_headers, BUILD_HEADER) {
         Some(b) => {
           has_build_header[0] = true
@@ -1038,11 +994,15 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
         None => ()
       }
       rates_supported[0] = header_said(resp_headers, "stillfail-live-rates") == Some("1")
+      usage_days[0] = header_said(resp_headers, "stillfail-usage-days") == Some("1")
       has_replay_end[0] = header_said(resp_headers, "stillfail-replay-end") == Some("1")
       self.woke.told_head = if stream_resumed[0] { header_said(resp_headers, "stillfail-head") } else { None }
       // (by the Hub or not, as it opened: `link.ts` `link.viaHub`)
       self.hub_live = hub_watched[0]
       self.back_opened(rt.now(), stream_resumed[0], hub_watched[0])
+      if local_replaced[0].is_none() && !hub_watched[0] {
+        local_replaced[0] = self.watch_replaced(rt, my_epoch, hub_watched, aborted, ended, done_sig)
+      }
     }
     let on_chunk = fn(chunk : Bytes) -> Unit {
       if aborted[0] || self.stopped || self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch {
@@ -1053,6 +1013,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
         self.paused_for_admission = true
         self.clear_handover()
         aborted[0] = true
+        if !opened_box[0] { emit_open_span(2, true, None) }
         self.cancel_active_stream()
         let _ = done_sig.succeed(false)
         return
@@ -1078,6 +1039,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
       if !hub_watched[0] && stream_link_uid_box[0] != 0 && cur_uid != stream_link_uid_box[0] {
         ended[0] = ENDED_REPLACED
         aborted[0] = true
+        if !opened_box[0] { emit_open_span(2, true, None) }
         self.cancel_active_stream()
         let _ = done_sig.succeed(true)
         return
@@ -1093,19 +1055,24 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
         }
         self.woke.hub_watched_last = hub_watched[0]
         self.woke.missed_in_stream = false
-        emit_open_span(1, false)
+        emit_open_span(1, false, None)
         self.attempts = 0
         self.stream_numbered()
         self.live_rates.clear()
         self.live_rates_supported = rates_supported[0]
+        self.usage_days_supported = Some(usage_days[0])
+        let was_online = self.link.state == "online"
         if self.handing_over {
           // (taken over from a stream open and heard: the records are current, its link stays as it was)
           self.handing_over = false
           self.last_stream_resumed = false
+          if self.link.state != "online" {
+            self.link.opened()
+            self.set_state(ConnectionState::Connected)
+          }
         } else {
           snapshotted[0] = !stream_resumed[0]
           self.last_stream_resumed = stream_resumed[0]
-          let was_online = self.link.state == "online"
           if !was_online {
             match self.woke.reports { Some(r) => r.fresh.opening.set(self.station, true); None => () }
           }
@@ -1115,6 +1082,10 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
           on_conn()
           match self.woke.reports { Some(r) => r.fresh.opening.remove(self.station); None => () }
         }
+        if was_online { self.resume_move_read() }
+        // (its first round done: what it was wanted for meanwhile asked now, `reconcile_wants`)
+        self.handoff.first_done = true
+        self.reconcile_wants(rt)
         let memory = self.on_memory_event
         memory("live-rates-opened", base_codec::Json::Null)
         // Start mesh healthChange watcher only when NOT via Hub (`link.ts:1043-1058`, `#10279`).
@@ -1123,7 +1094,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
           match self.woke.mesh_health_k {
             Some(hk) => {
               let hf = rt.fork_quiet_named("sse-health:" + self.station, fn(wk : (effect::Exit[Unit]) -> Unit) -> Unit {
-                self.run_health_watch_k(hk, my_epoch, true, wk)
+                self.run_health_watch_k(rt, hk, my_epoch, true, wk)
               })
               local_health[0] = Some(hf)
               if self.stream_epoch == my_epoch {
@@ -1138,6 +1109,8 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
         // restore Connected immediately without re-running initial snapshot / `on_connected`.
         self.link.opened()
         self.set_state(ConnectionState::Connected)
+        // (what it was wanted for meanwhile asked now)
+        self.reconcile_wants(rt)
       }
       match parser.feed(chunk) {
         wire::FeedResult::Ok(raw_evs) => {
@@ -1151,6 +1124,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
                 established[0] = true
                 if hub_watched[0] {
                   self.stop_idle_watch()
+                  self.note_hub_established()
                 }
                 break
               }
@@ -1162,7 +1136,9 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
               break
             }
           }
-          let evs = self.prepare_sse_chunk(raw_evs)
+          // (what a stream taken over tells again of what the one before told, not told twice: let go of by its own
+          // `id:` before anything makes events of a chunk one or says their ids again, `prepare_sse_chunk`)
+          let evs = self.prepare_sse_chunk_parsed(self.handoff_skip(raw_evs))
           let expected_uid = if hub_watched[0] { 0 } else { stream_link_uid_box[0] }
           let abort_stream = fn() -> Unit {
             let link_swapped = !hub_watched[0] && stream_link_uid_box[0] != 0 && self.current_serving_link_uid() != stream_link_uid_box[0]
@@ -1184,7 +1160,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
           }
           let limit = if self.woke.burst_slice_limit > 0 { self.woke.burst_slice_limit } else { DEFAULT_EVENTS_BURST_SLICE }
           if !burst_draining[0] && evs.length() <= limit && self.woke.is_page_waiting.is_none() {
-            match self.process_sse_chunk_with_cap(evs, stream_cap, expected_link_uid=expected_uid, already_coalesced=true) {
+            match self.process_sse_chunk_with_cap_parsed(evs, stream_cap, expected_link_uid=expected_uid, already_coalesced=true) {
               Ok(true) => ()
               Ok(false) | Err(_) => abort_stream()
             }
@@ -1225,21 +1201,21 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
       match ex {
         effect::Exit::Interrupted => {
           if !opened_box[0] {
-            emit_open_span(2, true)
+            emit_open_span(2, true, None)
           }
           let reconnect = aborted[0] && !self.paused_for_admission && self.is_admitted_for_current_auth()
           let _ = done_sig.succeed(reconnect)
           ck(effect::Exit::Interrupted)
         }
         effect::Exit::Succeeded(_) | effect::Exit::Failed(_) => {
+          if !opened_box[0] {
+            // EOF and a read error both fail a pending open unless we let the stream go.
+            let cancelled = aborted[0] || self.stopped || self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch
+            emit_open_span(2, cancelled, Some(match ex { effect::Exit::Failed(e) => open_failed_of(e); _ => OpenFailure::Eof }))
+          }
           match ex {
-            effect::Exit::Failed(e) => {
-              if !opened_box[0] {
-                emit_open_span(2, false)
-              }
-              ended_err[0] = Some(e)
-            }
-            _ => if !opened_box[0] { emit_open_span(1, false) }
+            effect::Exit::Failed(e) => ended_err[0] = Some(e)
+            _ => ()
           }
           if hub_watched[0] && !established[0] && opened_box[0] && !aborted[0] && !self.stopped && self.stream_epoch == my_epoch {
             self.next_hub_bypass = true
@@ -1256,27 +1232,44 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
         }
       }
     }
-    match ev_stream {
-      Some(es) => match es.open_live_k {
-        Some(open) => open(path, headers, on_headers, on_chunk, fn() -> Unit {
-          if !aborted[0] && self.stream_epoch == my_epoch {
-            hub_watched[0] = true
-            self.woke.hub_watched_last = true
-            if established[0] {
-              self.stop_idle_watch()
-            }
-            stop_local_health()
-          }
-        }, on_done)
-        None => (es.open_k)(path, headers, on_headers, on_chunk, on_done)
+    let on_hub = fn() -> Unit {
+      if !aborted[0] && self.stream_epoch == my_epoch {
+        hub_watched[0] = true
+        self.woke.hub_watched_last = true
+        if established[0] {
+          self.stop_idle_watch()
+          self.note_hub_established()
+        }
+        stop_local_health()
+        stop_local_replaced()
       }
-      None => stream_fn(path, headers, on_chunk, on_done)
+    }
+    match adopt {
+      Some(p) => {
+        // (opened in the fiber that asked it: let go of as this one is)
+        let gone : effect::Deferred[Unit] = effect::Deferred::new()
+        p.attach(ProbeSink::{ on_headers, on_chunk, on_hub, on_done: fn(ex : effect::Exit[Unit]) -> Unit {
+          let _ = gone.succeed(())
+          on_done(ex)
+        } })
+        gone.wait_k(fn(gex : effect::Exit[Unit]) -> Unit {
+          if gex is effect::Exit::Interrupted { self.probe_cancel(p) }
+        })
+      }
+      None => match ev_stream {
+        Some(es) => match es.open_live_k {
+          Some(open) => open(path, headers, on_headers, on_chunk, on_hub, on_done)
+          None => (es.open_k)(path, headers, on_headers, on_chunk, on_done)
+        }
+        None => stream_fn(path, headers, on_chunk, on_done)
+      }
     }
   })
   if aborted[0] || self.stopped {
     child.interrupt()
   } else {
     self.active_stream_fiber = Some(child)
+    self.arm_stream_sql_fail(aborted, my_epoch, done_sig)
     // (silent `STREAM_IDLE_MS`, it is let go and opened again: `idle`)
     self.stop_idle_watch()
     if !hub_watched[0] || !established[0] {
@@ -1292,7 +1285,12 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
                   self.next_hub_bypass = true
                 }
                 ended[0] = if frozen { ENDED_IDLE_FROZEN } else { ENDED_IDLE }
+                // The deadline failed this open. Cancelling the transport may call back immediately or never.
+                if !opened_box[0] {
+                  emit_open_span(2, self.current_account_epoch() != stream_account_epoch, Some(OpenFailure::Timeout))
+                }
                 aborted[0] = true
+                self.way_gone_silent(hub_watched[0])
                 self.cancel_active_stream()
                 let _ = done_sig.succeed(true)
               }
@@ -1311,23 +1309,29 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
     stop_local_burst()
     if self.stream_epoch != my_epoch || self.current_account_epoch() != stream_account_epoch {
       if !opened_box[0] {
-        emit_open_span(2, true)
+        emit_open_span(2, true, None)
       }
       // Only stop THIS expired stream's own health watcher — never clobber a newer stream's watcher!
       stop_local_health()
+      stop_local_replaced()
       k(effect::Exit::Interrupted)
       return
     }
     self.cancel_marks_retry()
     self.stop_idle_watch()
     stop_local_health()
+    stop_local_replaced()
     self.active_stream_fiber = None
     self.active_cancel = None
+    self.mirror.on_stream_sql_fail = None
+    // (a new one opening in its place let go of with it: the next opened asks for what is wanted now, from where this
+    // one was, and what it held is told again on it)
+    self.handoff_drop()
     // (none open now: `link.ts` `link.viaHub = false` as it ends)
     self.hub_live = false
     if self.stopped || effect::is_interrupted() {
       if !opened_box[0] {
-        emit_open_span(2, true)
+        emit_open_span(2, true, None)
       }
       self.mark_stopped_if_not_paused()
       k(effect::Exit::Interrupted)
@@ -1363,6 +1367,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
           let auth_rotated = ended[0] == ENDED_AUTH_ROTATED
           let post_freeze_idle = ended[0] == ENDED_IDLE_FROZEN
           let lasted = if opened_at[0] >= 0L { rt.now() - opened_at[0] } else { 0L }
+          self.handoff.previous = Some((if opened_box[0] { ended_code(ended[0], ended_err[0].is_some()) } else { "open_failed" }, lasted))
           let mut auth_fast = false
           if opened_box[0] && auth_rotated {
             let paid_snapshot = snapshotted[0] || self.woke.missed_in_stream
@@ -1412,7 +1417,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
               let misses = self.attempts
               let cloud = if self.cloud_is_down() { "down" } else { "up" }
               let st_state = self.link.state
-              let err_msg = match self.link.message(self.shared_lang) {
+              let err_msg = match self.link.message(self.shared_lang, origin=self.shared_origin) {
                 Some(m) => m
                 None => match ended_err[0] { Some(e) => effect_error_text(e); None => "disconnected" }
               }
@@ -1446,6 +1451,7 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
         }
       }
       effect::Exit::Failed(_) => {
+        self.handoff.previous = Some((if opened_box[0] { "failed" } else { "open_failed" }, if opened_at[0] >= 0L { rt.now() - opened_at[0] } else { 0L }))
         if !opened_box[0] {
           self.attempts += 1
         }
@@ -1460,4 +1466,35 @@ fn StationEvents::stream_loop_k(self : StationEvents, rt : effect::Runtime, k : 
 fn searched_event(name : String) -> Bool {
   name == "session" || name == "session-removed" || name == "thread" || name == "thread-removed" || name == "job" ||
   name == "job-removed"
+}
+
+fn sse_event_establishes_stream(
+  ev : wire::Event,
+  stream_resumed : Bool,
+  has_build_header : Bool,
+  has_replay_end : Bool,
+  saw_made : Bool,
+) -> Bool {
+  if stream_resumed {
+    if has_replay_end {
+      ev.name == "replay-end"
+    } else {
+      ev.name.length() > 0 || match ev.id {
+        Some(id) => id.length() > 0
+        None => false
+      }
+    }
+  } else {
+    match ev.id {
+      Some(ev_id) if ev_id.length() > 0 => true
+      _ =>
+      !has_build_header &&
+      !saw_made &&
+      ev.name.length() > 0 &&
+      ev.name != "made" &&
+      ev.name != "missed" &&
+      ev.name != "login-screen" &&
+      ev.name != "log"
+    }
+  }
 }

@@ -1,0 +1,213 @@
+// A changed thread list (`POST /changed/threads`) writes its rows a batch a statement (`ThreadRowBatch`) and unlists
+// what it no longer names a batch a statement (`unlist_threads`), each recorded on the thread watch as its one-row
+// statements were (`store::thread_run_batch`), so writes between its slices are kept and no stale digest is left.
+import "base_codec"
+import "effect"
+import "sqlite_shell"
+import "sql"
+import "store"
+
+let TLB_UPSERT_MANY : String = "INSERT OR REPLACE INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?), "
+let TLB_UNLIST_MANY : String = "UPDATE thread SET listed = 0 WHERE station = ? AND id IN ("
+let TLB_UNLIST_ONE : String = "UPDATE thread SET listed = 0 WHERE station = ? AND id = ?"
+let TLB_READ_ONE : String = "SELECT listed, json, last, read, unread FROM thread"
+
+fn tlb_changed(n : Int, last : Int) -> Array[base_codec::Json] {
+  let rows : Array[base_codec::Json] = []
+  for i in 1..=n {
+    rows.push(base_codec::json_obj([
+      ("id", base_codec::json_int(i)),
+      ("last", base_codec::json_int(last)),
+      ("read", base_codec::json_int(4)),
+      ("unread", base_codec::json_int(last - 4)),
+      ("lastMessage", base_codec::json_obj([("text", base_codec::json_str("m" + i.to_string())), ("createdAt", base_codec::json_int(1000 + i))])),
+      ("sessions", base_codec::json_arr([base_codec::json_obj([("session", base_codec::json_str("u" + i.to_string()))])])),
+    ]))
+  }
+  rows
+}
+
+/// A first whole list of `n` threads, so the next read offers what it holds and asks `POST /changed/threads`.
+fn tlb_seed(core : ClientCore, rt : effect::Runtime, fs : FileStation, n : Int) -> Unit {
+  let link = core.history_link(DL_ST)
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs, path="GET /threads?archived=0")
+  fs.reply(200, [], base_codec::json_stringify(base_codec::json_arr(tl_rows(n, false))).to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(answers == [true] && link.thread_held.is_some(), "first GET /threads built ThreadHeld")
+}
+
+fn tlb_count(ran : Array[String], pred : (String) -> Bool) -> Int {
+  let mut n = 0
+  for q in ran { if pred(q) { n += 1 } }
+  n
+}
+
+test "thread list batch write: 300 changed threads apply in 10 slices with batched upserts and 100 threads unlisted in 2 statements" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  let link = core.history_link(DL_ST)
+  tlb_seed(core, rt, fs, 400)
+
+  // The station names 1..300 changed; 301..400 are gone from its list.
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+  sh.ran.clear()
+  sh.ran_steps.clear()
+  fs.reply(200, [], tl_changed_body(tlb_changed(300, 12)))
+  let mut slices = 0
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") {
+      slices += 1
+      if slices < 10 { hrb_must(answers.length() == 0, "published before the last slice") }
+    }
+    answers.length() == 0
+  })
+  let ran = sh.ran.copy()
+  let _ = rt.run_ready()
+  hrb_must(answers == [true], "POST /changed/threads published")
+  hrb_must(slices == 10, "300 rows apply in 10 slices (32 x 9 + 12), got " + slices.to_string())
+
+  let one_reads = tlb_count(ran, fn(q : String) -> Bool { q.starts_with(TLB_READ_ONE) })
+  let one_upserts = tlb_count(ran, fn(q : String) -> Bool { q == sql_thread_upsert() })
+  let many_upserts = tlb_count(ran, fn(q : String) -> Bool { q.starts_with(TLB_UPSERT_MANY) })
+  let one_unlists = tlb_count(ran, fn(q : String) -> Bool { q == TLB_UNLIST_ONE })
+  let many_unlists = tlb_count(ran, fn(q : String) -> Bool { q.starts_with(TLB_UNLIST_MANY) })
+  let total = ran.length()
+  let counts = " (reads " + one_reads.to_string() + ", one-row upserts " + one_upserts.to_string() + ", batched upserts " +
+  many_upserts.to_string() + ", one-row unlists " + one_unlists.to_string() + ", batched unlists " + many_unlists.to_string() +
+  ", statements " + total.to_string() + ")"
+  cw_say("changed threads 300: slices " + slices.to_string() + counts)
+  hrb_must(one_reads == 0, "no one-row thread read" + counts)
+  hrb_must(one_upserts == 0, "no one-row upsert" + counts)
+  // 32 rows a slice go in 1 statement of 32; the last 12 in 1 statement of 12.
+  hrb_must(many_upserts == 10 && many_upserts <= 15, "300 rows upserted in 10 statements" + counts)
+  hrb_must(one_unlists == 0 && many_unlists == 2, "100 threads unlisted in 2 statements of 64 + 36" + counts)
+  hrb_must(total < 100, "the whole apply stays under 100 statements" + counts)
+
+  let station = base_codec::json_str(DL_ST)
+  let kept = pcb_ok(core.db.all("SELECT COUNT(*) FROM thread WHERE station = ? AND listed = 1 AND last = 12 AND id <= 300", params=[station]))
+  hrb_must(sql::col_int(kept[0], 0) == 300, "all 300 changed rows written")
+  let gone = pcb_ok(core.db.all("SELECT COUNT(*) FROM thread WHERE station = ? AND listed = 0 AND id > 300", params=[station]))
+  hrb_must(sql::col_int(gone[0], 0) == 100, "all 100 gone threads unlisted")
+  let members = pcb_ok(core.db.all("SELECT session FROM thread_member WHERE station = ? AND thread = 77", params=[station]))
+  hrb_must(members.length() == 1 && sql::col_text(members[0], 0) == "u77", "members replaced beside the batched row")
+  let sort = pcb_ok(core.db.all("SELECT sort_at, first_member FROM thread WHERE station = ? AND id = 77", params=[station]))
+  hrb_must(sql::col_int(sort[0], 0) == 1077 && sql::col_text(sort[0], 1) == "u77", "derived columns written by the batch")
+  match link.thread_held {
+    Some(h) => hrb_must(h.sums.length() == 300 && h.sums.contains(300) && !h.sums.contains(301), "the next offer holds the 300 listed threads alone")
+    None => panic("ThreadHeld rebuilt after the batched apply")
+  }
+  sh.dispose()
+}
+
+test "thread list batch write: a new message, a read and a removal between slices are kept and leave no digest" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  let link = core.history_link(DL_ST)
+  tlb_seed(core, rt, fs, 300)
+  let station = base_codec::json_str(DL_ST)
+  let digests = pcb_ok(core.db.all("SELECT COUNT(*) FROM thread_digest WHERE station = ?", params=[station]))
+  hrb_must(sql::col_int(digests[0], 0) == 300, "first list persisted its digests")
+
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+  fs.reply(200, [], tl_changed_body(tlb_changed(300, 12)))
+  let first = [0]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") { first[0] += 1 }
+    first[0] == 0
+  })
+  hrb_must(answers.length() == 0, "still applying after the first slice")
+
+  // Rows of later slices move under the list: 250 a new message, 260 read further, 270 removed.
+  let msg = base_codec::json_obj([
+    ("id", base_codec::json_int(250)),
+    ("last", base_codec::json_int(99)),
+    ("read", base_codec::json_int(4)),
+    ("unread", base_codec::json_int(95)),
+    ("members", base_codec::json_arr([base_codec::json_str("live")])),
+  ])
+  hrb_must(core.events.put_thread_one(msg, listed=Some(1)), "new message on 250")
+  let moved = core.events.mirror_in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match set_read_in_burst(b, DL_ST, 260, 11) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+    match core.events.apply_sse_thread_removed(b, base_codec::json_obj([("id", base_codec::json_int(270))]), []) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+    }
+  })
+  hrb_must(moved is sql::SqlResult::Ok(_), "read on 260 and removal of 270")
+
+  let _ = rt.run_ready()
+  hrb_must(answers == [true], "changed list published")
+  let r250 = pcb_ok(core.db.all("SELECT last, listed FROM thread WHERE station = ? AND id = 250", params=[station]))
+  hrb_must(r250.length() == 1 && sql::col_int(r250[0], 0) == 99 && sql::col_int(r250[0], 1) == 1, "new message on 250 kept")
+  let r260 = pcb_ok(core.db.all("SELECT read FROM thread WHERE station = ? AND id = 260", params=[station]))
+  hrb_must(r260.length() == 1 && sql::col_int(r260[0], 0) == 11, "read on 260 kept")
+  let r270 = pcb_ok(core.db.all("SELECT 1 FROM thread WHERE station = ? AND id = 270", params=[station]))
+  hrb_must(r270.length() == 0, "removed 270 stays removed")
+  let r100 = pcb_ok(core.db.all("SELECT last FROM thread WHERE station = ? AND id = 100", params=[station]))
+  hrb_must(sql::col_int(r100[0], 0) == 12, "untouched rows take the list")
+
+  let stale = pcb_ok(core.db.all("SELECT id FROM thread_digest WHERE station = ? AND id IN (250, 260, 270)", params=[station]))
+  hrb_must(stale.length() == 0, "no digest kept for a row written under the list")
+  let kept = pcb_ok(core.db.all("SELECT COUNT(*) FROM thread_digest WHERE station = ?", params=[station]))
+  hrb_must(sql::col_int(kept[0], 0) == 297, "digests persisted for the 297 rows the list alone wrote, got " + sql::col_int(kept[0], 0).to_string())
+  match link.thread_held {
+    Some(h) => hrb_must(h.partial && !h.sums.contains(250) && !h.sums.contains(260) && !h.sums.contains(270), "the next offer omits rows moved under the list")
+    None => panic("ThreadHeld rebuilt")
+  }
+  sh.dispose()
+}
+
+test "thread list batch write: a batched statement keeps the watch's coverage and records every row it names" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let rows : Array[base_codec::Json] = []
+  for i in 1..=100 {
+    rows.push(base_codec::json_obj([("id", base_codec::json_int(i)), ("last", base_codec::json_int(1)), ("members", base_codec::json_arr([]))]))
+  }
+  hrb_must(core.events.put_threads_listed(rows), "seed 100 listed threads")
+  let watch = match store::watch_thread_list(core.db, DL_ST) { Some(w) => w; None => panic("thread watch") }
+  let gen = core.db.table_generation("thread")
+  let ids : Array[Int] = []
+  for i in 1..=100 { ids.push(i) }
+  let unlisted = core.events.mirror_in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match unlist_threads(b, DL_ST, ids, true) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+    // A one-row write after the batch still extends the same coverage.
+    match store::thread_run(b, DL_ST, 7, "row", TLB_UNLIST_ONE, params=[base_codec::json_str(DL_ST), base_codec::json_int(7)]) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+    }
+  })
+  hrb_must(unlisted is sql::SqlResult::Ok(_), "batched unlist")
+  hrb_must(store::thread_covered(core.db, DL_ST, gen), "coverage holds across the batched statements")
+  match store::thread_since(core.db, DL_ST, gen) {
+    Some(w) => {
+      hrb_must(w.rows.length() == 100, "every unlisted row recorded, got " + w.rows.length().to_string())
+      hrb_must(w.rows.get(1) == Some("row") && w.rows.get(64) == Some("row") && w.rows.get(65) == Some("row") && w.rows.get(100) == Some("row"), "both batches recorded")
+    }
+    None => panic("watch lost across a batched statement")
+  }
+  let listed = pcb_ok(core.db.all("SELECT COUNT(*) FROM thread WHERE station = ? AND listed = 1", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(sql::col_int(listed[0], 0) == 0, "all 100 unlisted")
+  watch.release()
+  sh.dispose()
+}

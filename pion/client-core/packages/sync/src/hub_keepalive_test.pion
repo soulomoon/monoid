@@ -1,7 +1,8 @@
 // The Hub WebSocket's keepalive on a clock the test moves (`heartbeat_k`, 1:1 with `client/core-ts/test/
 // hub-keepalive.test.ts`): a wake that comes late (the app in the background, the machine asleep) never closes a
 // healthy socket on its silence alone; it sends a probe, and only two wakes in a row with nothing heard (the second
-// `HUB_PROBE_GRACE_MS` after the first) give it up. No wake judges anything before the welcome.
+// `HUB_PROBE_GRACE_MS` after the first) give it up, a burst still coming down holding that grace open a grace at a time
+// (`HUB_PROBE_BUSY_BYTES`), never past `HUB_PING_MS`. No wake judges anything before the welcome.
 import "base_codec"
 import "effect"
 
@@ -187,7 +188,7 @@ test "hub keepalive: control ping and pong bypass binary outgoing permit and nev
   h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
   let link = match h.pool.link("a") { Some(l) => l; None => panic("link missing") }
   // Hold the binary outgoing semaphore indefinitely.
-  hub_must(link.outgoing.try_acquire(), "reserve binary outgoing permit")
+  hub_must(hub_hold_writer(link), "reserve binary outgoing permit")
   let before = h.text.length()
   // Server ping -> client must reply pong immediately without blocking on outgoing.
   h.control("{\"type\":\"ping\",\"id\":\"srv-1\"}")
@@ -198,7 +199,7 @@ test "hub keepalive: control ping and pong bypass binary outgoing permit and nev
   h.drain()
   hub_must(h.text.length() == before + 2 && j_str(h.text[h.text.length() - 1], "type") == "ping",
     "heartbeat ping bypasses outgoing semaphore")
-  link.outgoing.release()
+  hub_release_writer(link)
   h.stop()
 }
 
@@ -236,4 +237,239 @@ test "hub keepalive: cold-start handshake and response head share one req_timeou
   hub_must(h.fallback.length() == 1 && out.length() == 1,
     "cold-start handshake + head must share one 30s budget and fall back to P2P at 30s (not 38s)")
   h.stop()
+}
+
+fn hub_dials(h : FakeHub) -> Int {
+  let mut n = 0
+  for call in h.calls {
+    if call.op == "ws.open" { n += 1 }
+  }
+  n
+}
+
+test "hub keepalive: a check wake with the Hub down dials at once instead of waiting out a backoff grown while away, the backoff begun anew" {
+  let h = FakeHub::new()
+  h.refuse_open = true
+  h.pool.probe_connectors("a")
+  h.drain()
+  hub_must(hub_dials(h) == 1, "the first dial")
+  // Away: the probe's backoff grows to its most (2, 5, 15, 30 s).
+  for delay in [2000, 5000, 15000, 30000] {
+    h.rt.advance(delay)
+    h.drain()
+  }
+  h.rt.advance(10000)
+  h.drain()
+  let away = hub_dials(h)
+  hub_must(away == 5, "dialled at each step of the backoff while away")
+  // Back in front, the Hub still down: one dial at once, the next after the first step, not 20 s on.
+  h.pool.note_wake(false, true)
+  h.drain()
+  hub_must(hub_dials(h) == away + 1, "the wake dials at once")
+  h.rt.advance(1999)
+  h.drain()
+  hub_must(hub_dials(h) == away + 1, "then waits the backoff's first step")
+  h.rt.advance(1)
+  h.drain()
+  hub_must(hub_dials(h) == away + 2, "the backoff begun anew")
+  // The Hub back: a wake reaches it within one round trip.
+  h.refuse_open = false
+  h.pool.note_wake(false, true)
+  h.drain()
+  hub_must(h.opened == 1, "dialled at once")
+  h.handshake()
+  h.stop()
+}
+
+test "hub keepalive: a socket its probe finds dead is dialled again at once, not after a backoff" {
+  let l = LateHub::new()
+  l.connected()
+  l.pass(HUB_PING_MS)
+  l.pass(HUB_PING_MS)
+  l.pass(HUB_PROBE_GRACE_MS)
+  hub_must(l.h.closed == 1, "two wakes with nothing heard let the socket go")
+  l.pass(0)
+  hub_must(l.h.opened == 2, "dialled again at once")
+  l.h.stop()
+}
+
+test "hub keepalive: a check wake gives up a handshake begun before the device went away and dials again at once" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/overview", out)
+  h.drain()
+  hub_must(h.opened == 1, "a dial, its welcome not come")
+  h.rt.advance(3000)
+  h.drain()
+  // Away 5 s: the dial began 3 s ago, after the device went away, and is left to its own deadline.
+  h.pool.note_wake(false, true, away=5000L)
+  h.drain()
+  hub_must(h.opened == 1 && h.closed == 0, "a handshake begun since is kept")
+  // Away 1 s: the dial began before, so it is given up and dialled again at once.
+  h.pool.note_wake(false, true, away=1000L)
+  h.drain()
+  hub_must(h.closed == 1 && h.opened == 2, "the old handshake given up, dialled again at once")
+  h.handshake()
+  h.stop()
+}
+
+// ── A probe's grace while a burst comes down (`heartbeat_k` `HUB_PROBE_BUSY_BYTES`, 1:1 with hub-keepalive.test.ts) ──
+//
+// A socket busy carrying a burst can hold its `pong` behind it. While each `HUB_PROBE_GRACE_MS` brings
+// `HUB_PROBE_BUSY_BYTES`, a probe under suspicion waits one grace more, never past `HUB_PING_MS` from it; drips alone
+// and a burst that stopped give the socket up as before.
+
+/// A second's worth of a burst (100 KB: 500 KB a grace, as sockets given up on 2026-12-10 carried).
+fn hk_burst() -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"type\":\"replayed\",\"pad\":\"")
+  for _ in 0..<100000 { sb.write_string("x") }
+  sb.write_string("\"}")
+  sb.to_string()
+}
+
+let HK_DRIP : String = "{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"station\",\"status\":\"online\",\"at\":1}"
+
+/// A second at a time for `ms`: `frame` comes down each second (none: nothing), the last probe answered at `pong_after`
+/// (-1: never); when the socket closed (ms from the start), or -1.
+fn LateHub::busy(self : LateHub, ms : Int, frame : Option[String], pong_after : Int = -1) -> Int {
+  let from = self.clock[0]
+  let id = j_str(self.last_ping(), "id")
+  let mut at = 0
+  while at < ms {
+    if at == pong_after {
+      self.h.control("{\"type\":\"pong\",\"id\":\"" + id + "\"}")
+    }
+    match frame {
+      Some(f) => self.h.control(f)
+      None => ()
+    }
+    self.pass(1000)
+    if self.h.closed > 0 { return (self.clock[0] - from).to_int() }
+    at += 1000
+  }
+  -1
+}
+
+fn LateHub::last_ping(self : LateHub) -> base_codec::Json {
+  let mut i = self.h.text.length() - 1
+  while i >= 0 {
+    if j_str(self.h.text[i], "type") == "ping" { return self.h.text[i] }
+    i -= 1
+  }
+  base_codec::Json::Null
+}
+
+/// Connected, the read it was opened for answered (no head left to miss).
+fn LateHub::connected_answered(self : LateHub) -> Unit {
+  self.connected()
+  self.h.frame(hub_test_res(self.h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+}
+
+/// Connected, its first probe unanswered a whole wake: under suspicion, the second probe just sent.
+fn LateHub::suspected(self : LateHub, frame : String) -> Unit {
+  self.connected_answered()
+  hub_must(self.busy(2 * HUB_PING_MS, Some(frame)) == -1, "kept while only suspected")
+  hub_must(self.pings() == 2 && !self.h.station.hub_alive(), "under suspicion, the second probe out")
+}
+
+test "hub keepalive: a probe under suspicion answered 8s or 20s late behind a burst keeps the socket" {
+  for delay in [8000, 20000] {
+    let l = LateHub::new()
+    let burst = hk_burst()
+    l.suspected(burst)
+    let closed = l.busy(delay + 2000, Some(burst), pong_after=delay)
+    hub_must(closed == -1, "let go of " + closed.to_string() + " ms after its probe, its pong on the way")
+    hub_must(l.h.station.hub_alive() && l.h.opened == 1, "the round trip clears the suspicion")
+    l.h.stop()
+  }
+}
+
+test "hub keepalive: a missed head's probe answered 8s or 20s late behind a burst keeps the socket" {
+  for delay in [8000, 20000] {
+    let l = LateHub::new()
+    let burst = hk_burst()
+    l.connected_answered()
+    let out : Array[effect::Exit[HttpReply]] = []
+    l.h.get("/slow", out)
+    hub_must(l.busy(HUB_REQ_TIMEOUT_MS, Some(burst)) == -1, "kept till the head's deadline")
+    hub_must(!l.h.station.hub_alive(), "the missed head put the socket under suspicion")
+    let closed = l.busy(delay + 2000, Some(burst), pong_after=delay - 1000)
+    hub_must(closed == -1, "let go of " + closed.to_string() + " ms after the head's deadline, its pong on the way")
+    hub_must(l.h.station.hub_alive() && l.h.opened == 1, "the round trip clears the suspicion")
+    l.h.stop()
+  }
+}
+
+test "hub keepalive: a probe under suspicion with only drips coming down gives the socket up after the grace, as before" {
+  let l = LateHub::new()
+  l.suspected(HK_DRIP)
+  let closed = l.busy(HUB_PING_MS, Some(HK_DRIP))
+  hub_must(closed > 0 && closed <= HUB_PROBE_GRACE_MS, "let go of " + closed.to_string() + " ms after its probe")
+  l.h.stop()
+}
+
+test "hub keepalive: a burst that never brings the round trip holds a probe HUB_PING_MS at most" {
+  let l = LateHub::new()
+  let burst = hk_burst()
+  l.suspected(burst)
+  let closed = l.busy(2 * HUB_PING_MS, Some(burst))
+  hub_must(closed > HUB_PING_MS - HUB_PROBE_GRACE_MS && closed <= HUB_PING_MS, "let go of " + closed.to_string() + " ms after its probe")
+  // (let go of for its probe: dialled again at once, as one given up after its grace alone)
+  l.pass(0)
+  hub_must(l.h.opened == 2, "dialled again at once")
+  l.h.stop()
+}
+
+test "hub keepalive: a burst that stops gives the socket up at the end of the grace it stopped in or the next" {
+  for stop in [10000, 12000] {
+    let l = LateHub::new()
+    let burst = hk_burst()
+    l.suspected(burst)
+    hub_must(l.busy(stop, Some(burst)) == -1, "held while the burst comes")
+    let closed = l.busy(HUB_PING_MS, None)
+    let rem = stop % HUB_PROBE_GRACE_MS
+    let most = if rem == 0 { HUB_PROBE_GRACE_MS } else { 2 * HUB_PROBE_GRACE_MS - rem }
+    hub_must(closed > 0 && closed <= most && stop + closed < HUB_PING_MS, "let go of " + closed.to_string() + " ms after the burst stopped")
+    l.h.stop()
+  }
+}
+
+/// Under suspicion, `frame` each second and a wake (`note_wake(false, true)`) every `gap` ms of the probe's grace and
+/// after; when the socket closed (ms from the start), or -1.
+fn LateHub::busy_woken(self : LateHub, ms : Int, frame : String, gap : Int) -> Int {
+  let from = self.clock[0]
+  let mut at = 0
+  while at < ms {
+    if at > 0 && at % gap == 0 {
+      self.h.pool.note_wake(false, true)
+    }
+    self.h.control(frame)
+    self.pass(1000)
+    if self.h.closed > 0 { return (self.clock[0] - from).to_int() }
+    at += 1000
+  }
+  -1
+}
+
+test "hub keepalive: a wake while a probe under suspicion waits never lengthens its grace" {
+  // (one wake inside the grace, and wakes closer together than it: only a new probe begins a window, `start_probe`)
+  for gap in [4000, 2000, 1000] {
+    let l = LateHub::new()
+    l.suspected(HK_DRIP)
+    let closed = l.busy_woken(HUB_PING_MS, HK_DRIP, gap)
+    hub_must(closed > 0 && closed <= HUB_PROBE_GRACE_MS, "woken every " + gap.to_string() + " ms: let go of " + closed.to_string() + " ms after its probe")
+    l.h.stop()
+  }
+}
+
+test "hub keepalive: a wake while a burst holds a probe under suspicion holds it as before, HUB_PING_MS at most" {
+  for gap in [4000, 1000] {
+    let l = LateHub::new()
+    let burst = hk_burst()
+    l.suspected(burst)
+    let closed = l.busy_woken(2 * HUB_PING_MS, burst, gap)
+    hub_must(closed > HUB_PING_MS - HUB_PROBE_GRACE_MS && closed <= HUB_PING_MS, "woken every " + gap.to_string() + " ms: let go of " + closed.to_string() + " ms after its probe")
+    l.h.stop()
+  }
 }

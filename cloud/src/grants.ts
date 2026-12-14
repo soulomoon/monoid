@@ -8,6 +8,14 @@
 // credentials remain valid until expiry or revocation.
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { importJWK, SignJWT, type JWK } from "jose";
+import {
+  GRANT_MLDSA87_ALG,
+  GRANT_MLDSA87_KID,
+  GRANT_MLDSA87_KTY,
+  MLDSA87_SEED_BYTES,
+  decodeBase64UrlStrict,
+  encodeBase64Url,
+} from "../../shared/pq-sig.ts";
 import { nowSeconds } from "./auth";
 import type { Env } from "./env";
 
@@ -32,18 +40,102 @@ function privateJwk(env: Env): JWK & { kid: string } {
   return { ...jwk, kid: jwk.kid ?? "grant-1" };
 }
 
-/** The public half, as stations fetch it. */
-export function grantKeys(env: Env): { keys: JWK[] } {
-  const { d: _secret, ...rest } = privateJwk(env);
-  return { keys: [{ ...rest, alg: "EdDSA", use: "sig" }] };
+export type GrantAlg = "EdDSA" | typeof GRANT_MLDSA87_ALG;
+
+export interface GrantMldsa87Jwk {
+  kty: typeof GRANT_MLDSA87_KTY;
+  alg: typeof GRANT_MLDSA87_ALG;
+  kid: string;
+  use: "sig";
+  pub: string;
 }
 
-export async function signCredential(env: Env, claims: MemberClaims): Promise<{ credential: string; issued_at: number; expires_at: number }> {
-  const jwk = privateJwk(env);
-  const key = await importJWK(jwk, "EdDSA");
+let cachedPqSeed: string | null = null;
+let cachedPqPub: string | null = null;
+
+function mldsa87GrantKeyPair(env: Env): { publicKey: Uint8Array; secretKey: Uint8Array; kid: string } | null {
+  const rawSeed = env.GRANT_MLDSA87_SEED?.trim();
+  if (!rawSeed) return null;
+  const seed = decodeBase64UrlStrict(rawSeed);
+  if (!seed || seed.length !== MLDSA87_SEED_BYTES) throw new Error("grant ml-dsa-87 seed misconfigured");
+  try {
+    const kp = ml_dsa87.keygen(seed);
+    cachedPqSeed = rawSeed;
+    cachedPqPub = encodeBase64Url(kp.publicKey);
+    return { ...kp, kid: GRANT_MLDSA87_KID };
+  } finally {
+    seed.fill(0);
+  }
+}
+
+function mldsa87GrantPublicB64(env: Env): string | null {
+  const rawSeed = env.GRANT_MLDSA87_SEED?.trim();
+  if (!rawSeed) return null;
+  if (cachedPqSeed === rawSeed && cachedPqPub !== null) return cachedPqPub;
+  const kp = mldsa87GrantKeyPair(env);
+  if (!kp) return null;
+  try {
+    return cachedPqPub!;
+  } finally {
+    kp.secretKey.fill(0);
+  }
+}
+
+function signMldsa87Jwt(
+  env: Env,
+  typ: string,
+  payload: Record<string, unknown>,
+): string {
+  const kp = mldsa87GrantKeyPair(env);
+  if (!kp) throw new Error("grant ml-dsa-87 key not configured");
+  try {
+    const enc = new TextEncoder();
+    const head = encodeBase64Url(enc.encode(JSON.stringify({ alg: GRANT_MLDSA87_ALG, typ, kid: kp.kid })));
+    const body = encodeBase64Url(enc.encode(JSON.stringify(payload)));
+    const sig = ml_dsa87.sign(enc.encode(`${head}.${body}`), kp.secretKey);
+    return `${head}.${body}.${encodeBase64Url(sig)}`;
+  } finally {
+    kp.secretKey.fill(0);
+  }
+}
+
+/** The public half, as stations fetch it (Ed25519 OKP JWK, plus ML-DSA-87 AKP JWK when configured). */
+export function grantKeys(env: Env): { keys: (JWK | GrantMldsa87Jwk)[] } {
+  const { d: _secret, ...rest } = privateJwk(env);
+  const keys: (JWK | GrantMldsa87Jwk)[] = [{ ...rest, alg: "EdDSA", use: "sig" }];
+  const pqPub = mldsa87GrantPublicB64(env);
+  if (pqPub !== null) {
+    keys.push({
+      kty: GRANT_MLDSA87_KTY,
+      alg: GRANT_MLDSA87_ALG,
+      kid: GRANT_MLDSA87_KID,
+      use: "sig",
+      pub: pqPub,
+    });
+  }
+  return { keys };
+}
+
+export async function signCredential(
+  env: Env,
+  claims: MemberClaims,
+  alg: GrantAlg = "EdDSA",
+): Promise<{ credential: string; issued_at: number; expires_at: number }> {
   const now = nowSeconds();
   const expires = now + MEMBER_TTL_SEC;
   const { sub, ...rest } = claims;
+  if (alg === GRANT_MLDSA87_ALG) {
+    const credential = signMldsa87Jwt(env, "stillfail-member+jwt", {
+      ...rest,
+      iss: CREDENTIAL_ISSUER,
+      sub,
+      iat: now,
+      exp: expires,
+    });
+    return { credential, issued_at: now, expires_at: expires };
+  }
+  const jwk = privateJwk(env);
+  const key = await importJWK(jwk, "EdDSA");
   const credential = await new SignJWT(rest)
     .setProtectedHeader({ alg: "EdDSA", typ: "stillfail-member+jwt", kid: jwk.kid })
     .setIssuer(CREDENTIAL_ISSUER)
@@ -66,11 +158,15 @@ export async function signCredential(env: Env, claims: MemberClaims): Promise<{ 
 export const RELAY_TOKEN_TYPE = "stillfail-relay+jwt";
 export const RELAY_TOKEN_TTL_SEC = 30 * 24 * 60 * 60;
 
-export async function signRelayToken(env: Env, endpoint: string, whose: { acc: string } | { st: string }): Promise<{ token: string; expires_at: number }> {
-  const jwk = privateJwk(env);
-  const key = await importJWK(jwk, "EdDSA");
+export async function signRelayToken(
+  env: Env,
+  endpoint: string,
+  whose: { acc: string } | { st: string },
+): Promise<{ token: string; expires_at: number }> {
   const now = nowSeconds();
   const expires = now + RELAY_TOKEN_TTL_SEC;
+  const jwk = privateJwk(env);
+  const key = await importJWK(jwk, "EdDSA");
   const token = await new SignJWT({ ...whose })
     .setProtectedHeader({ alg: "EdDSA", typ: RELAY_TOKEN_TYPE, kid: jwk.kid })
     .setIssuer(CREDENTIAL_ISSUER)
@@ -206,4 +302,61 @@ export function signHubJwtWithSeed(seedB64: string, claims: HubJwtClaims, kid?: 
   );
   const sig = ml_dsa87.sign(enc.encode(`${head}.${body}`), kp.secretKey);
   return { token: `${head}.${body}.${b64urlEncode(sig)}`, expires_at: exp };
+}
+
+/**
+ * A station's membership token: which workspaces the cloud lists it in as a whole station its workspace's lock lets in
+ * (never one only as a rig, never one whose lock moved to its people's logs), so a station of another workspace (an
+ * account pool's, station/src/share/pool.ts) can check offline that the station at the other end of the mesh is of the
+ * workspace it says, with the grant keys it pinned already. Signed with the credentials' key under a type of its own
+ * (never taken for a member's credential or a relay token, nor the other way round), naming the station (`st`), its
+ * workspaces sorted (`ws`) and the origin it is told on (`aud`: a beta's never passes for a production one's).
+ *
+ * It lasts MEMBERSHIP_TTL_SEC: given as the presence socket opens, again as its workspaces change and once half its
+ * life has gone (membership.ts). A lease the console takes back ends at once (the pool refuses it); an honest station
+ * taken out of a workspace is given a token without it at once; a station taken out that keeps an old token and is cut
+ * off from the cloud can show it for at most MEMBERSHIP_TTL_SEC more.
+ */
+export const MEMBERSHIP_TOKEN_TYPE = "stillfail-membership+jwt";
+export const MEMBERSHIP_TTL_SEC = 10 * 60;
+
+export async function signMembershipToken(env: Env, origin: string, station: string, workspaces: string[]): Promise<{ token: string; expires_at: number }> {
+  const now = nowSeconds();
+  const expires = now + MEMBERSHIP_TTL_SEC;
+  const jwk = privateJwk(env);
+  const key = await importJWK(jwk, "EdDSA");
+  const token = await new SignJWT({ st: station, ws: [...new Set(workspaces)].sort() })
+    .setProtectedHeader({ alg: "EdDSA", typ: MEMBERSHIP_TOKEN_TYPE, kid: jwk.kid })
+    .setIssuer(CREDENTIAL_ISSUER)
+    .setAudience(origin)
+    .setIssuedAt(now)
+    .setExpirationTime(expires)
+    .sign(key);
+  return { token, expires_at: expires };
+}
+
+/** The workspaces a station's state frame lists it in as a whole station its lock lets in (its home and each other,
+ * never a rig's nor one `membership_excluded`), sorted. */
+export function wholeWorkspacesOf(frame: string): string[] | null {
+  let state: { type?: unknown; workspace?: unknown; rig?: unknown; membership_excluded?: unknown; workspaces?: unknown };
+  try {
+    state = JSON.parse(frame);
+  } catch {
+    return null;
+  }
+  if (state?.type !== "state") return null;
+  const out = new Set<string>();
+  const add = (w: { workspace?: unknown; rig?: unknown; membership_excluded?: unknown } | null | undefined) => {
+    if (w && typeof w.workspace === "string" && w.workspace !== "" && w.rig === undefined && w.membership_excluded !== true) out.add(w.workspace);
+  };
+  add(state);
+  if (Array.isArray(state.workspaces)) for (const w of state.workspaces) add(w);
+  return [...out].sort();
+}
+
+/** A station's membership token as a frame of its presence socket: `{ type: "membership", token, expires_at }`, which
+ * a station from before it ignores. */
+export async function membershipFrame(env: Env, origin: string, station: string, workspaces: string[]): Promise<string> {
+  const { token, expires_at } = await signMembershipToken(env, origin, station, workspaces);
+  return JSON.stringify({ type: "membership", token, expires_at });
 }

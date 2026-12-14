@@ -1,7 +1,9 @@
-// Where external http(s) links open on this device (the prefs' `openLinks`): `system`, `app`, or none for the built-in browser; refused where wrong.
+// Retired device preference `openLinks` is rejected on `prefs.set` and dropped when still present in stored prefs.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Core } from "../src/core.ts";
+import type { Data } from "../src/data.ts";
+import * as prefs from "../src/prefs.ts";
 import type { FakeHost } from "../src/testing.ts";
 import { apply, call, subscribe, v } from "./helpers.ts";
 import { started } from "./station-fixture.ts";
@@ -18,7 +20,7 @@ async function ask(host: FakeHost, core: Core, ui: number, id: number, name: str
   return m as J;
 }
 
-test("openLinks_is_kept_system_or_app_on_this_device_and_none_goes_back_to_default", async () => {
+test("retired_openLinks_pref_is_rejected_on_set", async () => {
   const { host, core } = await started();
   const ui = core.connect();
   subscribe(core, ui, 1, { topic: "prefs" });
@@ -26,18 +28,17 @@ test("openLinks_is_kept_system_or_app_on_this_device_and_none_goes_back_to_defau
   const values = new Map();
   apply(host, values);
   assert.equal(v(values, 1).openLinks, undefined);
-  await ask(host, core, ui, 2, "prefs.set", { openLinks: "system" });
-  apply(host, values);
-  assert.equal(v(values, 1).openLinks, "system");
-  await ask(host, core, ui, 3, "prefs.set", { openLinks: "app" });
-  apply(host, values);
-  assert.equal(v(values, 1).openLinks, "app");
-  for (const [id, bad] of [[4, { openLinks: "browser" }], [5, { openLinks: true }], [6, { openLinks: "" }]] as [number, J][]) {
+  for (const [id, bad] of [[2, { openLinks: "system" }], [3, { openLinks: "app" }], [4, { openLinks: null }]] as [number, J][]) {
     assert.equal((await ask(host, core, ui, id, "prefs.set", bad)).error.code, "invalid_params");
   }
   apply(host, values);
-  assert.equal(v(values, 1).openLinks, "app");
-  await ask(host, core, ui, 7, "prefs.set", { openLinks: null });
-  apply(host, values);
   assert.equal(v(values, 1).openLinks, undefined);
+});
+
+test("retired_openLinks_is_dropped_on_next_prefs_write", () => {
+  let kept: J = { openLinks: "system" };
+  const data = { get: () => kept, set: (_: unknown, val: unknown) => (kept = val) } as unknown as Data;
+  prefs.set(data, { motion: "reduce" }, false, 0);
+  assert.equal("openLinks" in kept, false);
+  assert.equal(kept.motion, "reduce");
 });

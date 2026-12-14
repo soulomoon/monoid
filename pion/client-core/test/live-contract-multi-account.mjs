@@ -132,7 +132,18 @@ export function registerMultiAccountTests({ Loopback, Core, signedIn, signedInTo
       const companyBoard = await core.call(31, "composer.text", { key: `new:${WS_COMPANY}:board:card-7`, station: `${WS_COMPANY}/${STATION_ID}`, text: "company board note" });
       assert.ok(!companyBoard.error, `secondary board composer.text must succeed: ${JSON.stringify(companyBoard)}`);
       assert.ok(!core.messages.some((m) => typeof m.id === "number" && m.id < 0), "nothing said of the slots' own shadows");
-      await core.stop();
+      // (each account's station's chat shown by its own slot before the core stops: what was waited on above is the
+      // station hearing `GET /chats?shared=1`, not the core taking its answer, which a wake does after the app's
+      // messages, never the messages themselves. A slot lists the loopback station, linked under its bare address,
+      // only as its own workspace is the one in view (`station_briefs_for_scope`), so each is looked at in turn, as a
+      // person switching workspaces does)
+      state.step = "each account's station's chat shown";
+      core.send({ id: 32, subscribe: { topic: "chats", scope: WS_COMPANY } });
+      core.send({ id: 33, subscribe: { topic: "chats", scope: WS } });
+      await core.waitFor((m) => m.id === 33 && titlesOf(viewOf(core, 33)).length > 0, "the personal station's chat shown");
+      assert.ok(!(await core.call(34, "prefs.set", { workspace: WS_COMPANY })).error, "the company's workspace looked at");
+      await core.waitFor((m) => m.id === 32 && titlesOf(viewOf(core, 32)).length > 0, "the company's station's chat shown");
+      await core.close();
       // each account's station read and kept by its own slot, in its own database
       for (const [name, sub, binding] of [["account-u-live.db", "u-live", WS], ["account-u-company.db", "u-company", WS_COMPANY]]) {
         const { DatabaseSync } = await import("node:sqlite");
@@ -204,7 +215,7 @@ export function registerMultiAccountTests({ Loopback, Core, signedIn, signedInTo
       assert.ok(!titlesOf(viewOf(core, 13)).includes("Personal plan") && !titlesOf(viewOf(core, 14)).includes("Company plan"), "each its own");
       core.send({ id: 15, subscribe: { topic: "workspaceMarks" } });
       await core.waitFor((m) => m.id === 15 && Object.keys(viewOf(core, 15)?.workspaces ?? {}).length === 2, "both workspaces marked");
-      await core.stop();
+      await core.close();
       state.step = "the TypeScript core again";
       tsReadsBack(dbFile(dataDir, "account-u-company.db"), "u-company", (a) => {
         assert.equal(a.docs.workspace(WS_COMPANY)?.name, "Company Workspace");

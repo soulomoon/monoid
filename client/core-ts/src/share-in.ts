@@ -152,11 +152,8 @@ export class ShareIn implements Owner {
     return topic.topic === "shareIn";
   }
 
-  #rows(scope: string): J[] | null {
-    // (the list whole, not a page's window of it)
-    const chats = this.#inner.views?.chatsWhole(scope);
-    if (chats === undefined || !("ok" in chats)) return null;
-    return open(arr(refs.search(chats.ok, "", null, null, undefined).items));
+  #rows(scope: string, query: string): J[] | null {
+    return this.#inner.views?.shareInRows(scope, query, LISTED) ?? null;
   }
 
   /// The scope's stations up now, each `{ station, name }`; null while not known.
@@ -170,7 +167,7 @@ export class ShareIn implements Owner {
     const scope = topic.scope as string;
     const source = String(topic.source ?? "");
     const query = String(topic.query ?? "");
-    const all = this.#rows(scope);
+    const all = this.#rows(scope, "");
     const stations = this.#stations(scope) ?? [];
     const site = siteOf(source);
     const view: J = { site, items: [], stations, loading: all === null };
@@ -179,11 +176,29 @@ export class ShareIn implements Owner {
     const on = stations.find((s) => s.station === `${scope}/${last}`) ?? stations[0];
     if (on !== undefined) view.newOn = on.station;
     if (all === null) return { ok: view };
-    const k = keptRow(all, kept(this.#inner, scope, site));
-    const found = query.trim() === "" ? all : open(arr(refs.search({ days: [{ items: all }] }, query, null, null, undefined).items));
-    const rest = found.filter((r) => r !== k);
+    const keptRec = kept(this.#inner, scope, site);
+    let k = keptRow(all, keptRec);
+    if (k === undefined && isObject(keptRec) && typeof keptRec.station === "string" && typeof keptRec.id === "string") {
+      k = this.#inner.views?.shareInTarget(scope, keptRec.station, keptRec.id) ?? undefined;
+    }
+    let found: J[];
+    if (query.trim() === "") {
+      found = all;
+    } else {
+      const qRows = this.#rows(scope, query);
+      if (qRows === null) {
+        view.loading = true;
+        return { ok: view };
+      }
+      found = qRows;
+    }
+    if (k !== undefined && query.trim() !== "" && !found.some((r) => r.station === k!.station && r.id === k!.id)) {
+      if (arr(refs.search({ days: [{ items: [k] }] }, query, null, null, undefined).items).length > 0) found.push(k);
+    }
+    const rest = found.filter((r) => k === undefined || r.station !== k.station || r.id !== k.id);
     // (each whole, as the list's rows were before they were what a row draws: views.ts wholeFor)
-    view.items = (k !== undefined && found.includes(k) ? [k, ...rest] : rest).slice(0, LISTED).map((r) => this.#inner.views?.wholeFor(r) ?? r);
+    const kMatches = k !== undefined && (query.trim() === "" || found.some((r) => r.station === k!.station && r.id === k!.id));
+    view.items = (kMatches ? [k, ...rest] : rest).slice(0, LISTED).map((r) => this.#inner.views?.wholeFor(r) ?? r);
     if (k !== undefined) view.kept = { station: k.station, id: k.id, text: site !== null ? t("core-logic.shareIn.kept", { site }) : t("core-logic.shareIn.kept_text") };
     if (stations.length === 0 && all.length === 0) view.note = t("core-logic.shareIn.none");
     return { ok: view };
@@ -203,7 +218,7 @@ export class ShareIn implements Owner {
       this.#inner.choose.pickNew(scope, { station: id, ...(this.#inner.choose.allows(scope, id) ? {} : { preset: "", presetStation: "" }) });
       key = newKey ?? `new:${scope}`;
     } else {
-      row = (this.#rows(scope) ?? []).find((r) => r.station === target.station && r.id === target.id);
+      row = this.#inner.views?.shareInTarget(scope, target.station, target.id) ?? undefined;
       if (row === undefined) throw CoreError.invalid(t("core-views.error.no_chat"));
       key = `${target.station}:${row.session}`;
     }

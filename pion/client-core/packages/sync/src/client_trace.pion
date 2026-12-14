@@ -98,8 +98,9 @@ fn ClientReports::may_send_sampled(r : ClientReports, generation : Int64) -> Boo
   r.on == Some(true) && generation == r.generation
 }
 
+/// A span ended is said as it was (`trace.ts` `end()`): its attributes go out by reference with it, so nothing is put after.
 fn ClientSpan::put(s : ClientSpan, key : String, value : base_codec::Json) -> Unit {
-  if s.sampled {
+  if s.sampled && !s.ended {
     base_codec::json_obj_set(s.attrs, key, value)
   }
 }
@@ -155,6 +156,33 @@ pub fn ClientCore::client_span_count(self : ClientCore) -> Int {
   self.client_reports.spans.length()
 }
 
+/// `route.ts` `queryKeys`: the names a request path's query asks by, in order, each once (`after,limit`, `from,to`):
+/// what read it was without what it read (no value, no id). None of a preview's: the service behind it owns its query.
+fn client_trace_query_keys(path : String) -> String {
+  let q = path.split("#")[0]
+  if q.starts_with("/preview/") || q.starts_with("/admin/api/preview/") {
+    return ""
+  }
+  let parts = q.split("?")
+  if parts.length() < 2 {
+    return ""
+  }
+  let keys : Array[String] = []
+  // (everything after the first `?`, as `indexOf` takes it)
+  let rest = q.slice(parts[0].length() + 1, q.length())
+  for pair in rest.split("&") {
+    let key = pair.split("=")[0]
+    let mut seen = key.length() == 0
+    for k in keys {
+      if k == key { seen = true }
+    }
+    if !seen {
+      keys.push(key)
+    }
+  }
+  keys.join(",")
+}
+
 // trace.ts routeBy and route.ts's collection list. Scan the escaped path exactly as it goes on the wire.
 fn client_trace_route(path : String) -> String {
   let bare = path.split("?")[0].split("#")[0]
@@ -181,7 +209,7 @@ fn client_trace_route(path : String) -> String {
     }
     let id = segment != "" && (after_collection || !word || !letters)
     after_collection = !id && match segment {
-      "sessions" | "threads" | "connects" | "profiles" | "logins" | "workspaces" | "stations" | "members" | "enrollments" | "accounts" => true
+      "sessions" | "threads" | "connects" | "profiles" | "logins" | "workspaces" | "stations" | "members" | "enrollments" | "accounts" | "asks" => true
       _ => false
     }
     if i > 0 {
@@ -200,7 +228,23 @@ fn ClientReports::http_span(r : ClientReports, method : String, path : String, p
   span
 }
 
-fn ClientReports::end_http_span(r : ClientReports, span : ClientSpan, status : Int, size : Int, failed : Bool = false, cancelled : Bool = false) -> Unit {
+fn ClientReports::end_http_span(
+  r : ClientReports,
+  span : ClientSpan,
+  status : Int,
+  size : Int,
+  failed : Bool = false,
+  cancelled : Bool = false,
+  error_type : Option[String] = None,
+) -> Unit {
+  if span.ended {
+    return
+  }
+  // (why it failed, one of `client_allowed_error_type`'s words alone: `requests.ts` sets `error.type` to the error's code)
+  match error_type {
+    Some(code) if failed && !cancelled && client_allowed_error_type(code) => span.put("error.type", base_codec::json_str(code))
+    _ => ()
+  }
   if status > 0 {
     span.put("http.response.status_code", base_codec::json_int(status))
     if size >= 0 {
@@ -230,6 +274,72 @@ fn client_path_category(path : String) -> String {
   }
 }
 
+/// The code a failure says as its span's `error.type` (`requests.ts`, `link.ts`: `error.code`): the mesh's own code, or
+/// what the Hub said as `hub-wire.ts`' `CoreError` codes say it, a station's refusal for its lock by its kind alone, the
+/// transport gone, a station's answer by its status (401, 403, 429, 5xx: never 404 or 426, which `link_426_old` reads),
+/// or the text of a failure that is one of the codes alone; only ever one of `client_allowed_error_type`'s words, never
+/// what a station or an error said otherwise.
+fn client_error_type_of(e : effect::EffectError) -> Option[String] {
+  if e is effect::EffectError::BothFailed(a, _) {
+    return client_error_type_of(a)
+  }
+  let code = match mesh::mesh_error_of(e) {
+    Some(me) => me.code
+    None =>
+    match e {
+      effect::EffectError::Custom(text) =>
+      if text == HUB_UNAVAILABLE {
+        "hub_down"
+      } else if text == "hub_rst:1" {
+        "station_offline"
+      } else if text == "hub_rst:4" {
+        "workspace_locked"
+      } else if text == "hub_rst:6" {
+        "unsupported"
+      } else if text.starts_with("lock_unconfirmed:") || text.starts_with(LINK_UNCONFIRMED) {
+        "lock_unconfirmed"
+      } else if text.starts_with(LINK_OTHER_LOCK) {
+        "lock_other"
+      } else if text.starts_with("lock_station:") {
+        "lock_station"
+      } else if text == "not_connected" || text == "mesh transport closed" || text == "mesh_not_started" {
+        "mesh"
+      } else {
+        match events_stream_status(e) {
+          401 => "unauthorized"
+          403 => "forbidden"
+          429 => "rate_limited"
+          s if s >= 500 => "server_error"
+          _ => text
+        }
+      }
+      _ => return None
+    }
+  }
+  if client_allowed_error_type(code) { Some(code) } else { None }
+}
+
+fn client_allowed_error_type(code : String) -> Bool {
+  match code {
+    "mesh" | "host" | "invalid_params" | "unauthorized" | "forbidden" | "signed_out" |
+    "rate_limited" | "not_beta" | "cred_epoch_changed" | "credential_failed" | "credential_refused" | "auth_stale" |
+    "p2p_not_dialed" | "station_sleeping" | "station_wake_failed" | "hub_down" | "hub_timeout" |
+    "station_offline" | "workspace_locked" | "unsupported" | "timeout" | "cancelled" |
+    "lock_unconfirmed" | "lock_station" | "lock_other" | "server_error" => true
+    _ => false
+  }
+}
+
+/// The causes a `mesh.connect` span may say (`stillfail.cause`): a leaf admission's own words alone, never a cause's
+/// free text (`link.pion`'s `connection closed: …`).
+fn client_allowed_mesh_cause(cause : String) -> Bool {
+  match cause {
+    "leaf_no_ingress" | "leaf_handover_timeout" | "leaf_lock_timeout" | "leaf_join_timeout" | "leaf_post_timeout" |
+    "leaf_refused" | "leaf_response_too_large" | "leaf_wrong_target" => true
+    _ => false
+  }
+}
+
 pub fn ClientCore::client_mesh_trace(self : ClientCore) -> mesh::Trace {
   let reports = self.client_reports
   if !reports.enabled { return mesh::Trace::none() }
@@ -240,8 +350,8 @@ pub fn ClientCore::client_mesh_trace(self : ClientCore) -> mesh::Trace {
       mesh::Span::{
         traceparent_at_send: fn() -> Option[String] { Some(s.header(live=reports.may_send_sampled(s.generation)).1) },
         set_fn: fn(key, value) {
-          if key == "error.type" && value is mesh::SpanValue::Str("mesh") {
-            s.put(key, mesh_trace_value(value))
+          if key == "error.type" && value is mesh::SpanValue::Str(code) && client_allowed_error_type(code) {
+            s.put(key, base_codec::json_str(code))
           }
         },
         own_fn: fn(key, value) {
@@ -255,6 +365,9 @@ pub fn ClientCore::client_mesh_trace(self : ClientCore) -> mesh::Trace {
             "hub_fallback_code" => if value is mesh::SpanValue::Str(code) {
               s.put("stillfail.hub_fallback_code", base_codec::json_str(code))
             }
+            "cause" => if value is mesh::SpanValue::Str(code) && client_allowed_mesh_cause(code) {
+              s.put("stillfail.cause", base_codec::json_str(code))
+            }
             "from.score" | "from.missed" | "to.score" | "direct_held_ms" | "onto_ms" |
             "dialled_ms" | "credential_ms" | "bytes" | "ms" | "bps" =>
             if value is mesh::SpanValue::Int(_) { s.put("stillfail." + key, mesh_trace_value(value)) }
@@ -263,7 +376,7 @@ pub fn ClientCore::client_mesh_trace(self : ClientCore) -> mesh::Trace {
             _ => ()
           }
         },
-        fail_fn: fn() { s.failed = true },
+        fail_fn: fn() { if !s.ended { s.failed = true } },
         end_fn: fn() { reports.end_span(s) },
       }
     },
@@ -310,7 +423,7 @@ fn ClientCore::trace_call(
 ) -> Option[protocol::CoreEvent] {
   let r = self.client_reports
   if !r.enabled || name.starts_with("client.") {
-    return self.handle_call(req, id, name, params, bytes)
+    return self.call_answered_now(id, self.handle_call(req, id, name, params, bytes))
   }
   let span = r.start_span(name, 1)
   let before = r.current
@@ -320,9 +433,19 @@ fn ClientCore::trace_call(
   }
   let answer = self.handle_call(req, id, name, params, bytes)
   r.current = before
+  self.call_answered_now(id, answer)
+}
+
+/// What `handle_call` answered call `id` at once: an answer settles its span and its row on `doing` (`finish_call`);
+/// none (answered later) says its row under way.
+fn ClientCore::call_answered_now(self : ClientCore, id : Int64, answer : Option[protocol::CoreEvent]) -> Option[protocol::CoreEvent] {
   match answer {
-    Some(ev) => r.finish_call_span(ev)
-    None => ()
+    Some(ev) =>
+    match ev {
+      protocol::CoreEvent::Ok(_, _, _) | protocol::CoreEvent::Err(_, _) => self.finish_call(ev)
+      _ => self.call_doing_said(id)
+    }
+    None => self.call_doing_said(id)
   }
   answer
 }
@@ -330,11 +453,14 @@ fn ClientCore::trace_call(
 fn ClientReports::finish_call_span(r : ClientReports, event : protocol::CoreEvent) -> Unit {
   let (id, error) = match event {
     protocol::CoreEvent::Ok(id, _, _) => (id, "")
-    protocol::CoreEvent::Err(id, e) => (id, e.code)
+    protocol::CoreEvent::Err(id, e) | protocol::CoreEvent::CodedErr(id, e, _, _) => (id, e.code)
     _ => return
   }
   let span = match r.calls.get(id) { Some(s) => s; None => return }
   r.calls.remove(id)
+  if span.ended {
+    return
+  }
   if error == "unknown_call" || (error == "" && span.children == 0 && r.trace_now() - span.start_ms < 100L) {
     return
   }
@@ -398,7 +524,7 @@ fn client_span_hooks(reports : ClientReports, span : ClientSpan) -> mesh::Span {
     traceparent_at_send: fn() -> Option[String] { Some(span.header(live=reports.may_send_sampled(span.generation)).1) },
     set_fn: fn(key, value) { span.put(key, mesh_trace_value(value)) },
     own_fn: fn(key, value) { span.put("stillfail." + key, mesh_trace_value(value)) },
-    fail_fn: fn() { span.failed = true },
+    fail_fn: fn() { if !span.ended { span.failed = true } },
     end_fn: fn() { reports.end_span(span) },
   }
 }

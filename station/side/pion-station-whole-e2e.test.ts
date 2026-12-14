@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
 import { WebSocketServer } from "ws";
+import { psField } from "../test/child-processes.ts";
 import { type Entry, apply as lockApply, endpointBytes, entryHash, genesis as lockGenesis, signedBytes } from "../../shared/lock.ts";
 import { loadMesh, type Connection, type Endpoint } from "../src/mesh/native.ts";
 import { PEER_ALPN, PEER_BYTES_ALPN } from "../src/mesh/peer.ts";
@@ -165,8 +166,7 @@ function readProcCmdline(pid: number): string {
     return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
   } catch {
     if (process.platform === "darwin") {
-      const r = spawnSync("ps", ["-p", String(pid), "-o", "args="], { encoding: "utf8" });
-      if (r.status === 0) return r.stdout.trim();
+      return psField(pid, "args");
     }
     return "";
   }
@@ -6099,7 +6099,7 @@ test("Wave 17G-1: stillfail/admin/1 0-RTT early stream replay, out-of-order cont
 });
 
 test("W17G-2: /admin/api path normalization and production readops_* parity (entries, letters, chats, changed/*, sessions, threads, openJobs)", { skip: "obsolete pion/station-main direct-daemon POST /admin/api/changed/shared route (served by stillfail-pion front; member reads covered by pion/station-host/tests/e2e/member-reads.test.ts)" }, async (t) => {
-  const { digest } = await import("../../client/core-ts/src/digest.ts");
+  const { digest } = await import("../../shared/digest.ts");
   const addon = resolveMeshAddon();
   const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
   const root = mkdtempSync(join(tmpdir(), "sf-w17g2-e2e-"));

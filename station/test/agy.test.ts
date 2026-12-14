@@ -1,18 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, watch, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { after, test } from "node:test";
-import { AGY_SKILL_BUDGET, AGY_STALL_MS, AGY_STOP_COMMAND, AGY_STOP_HOOK, agyExperimentsFailed, agyLogFile, agySkillBytes, agySkills, agySkillsFitted, agyWithOmittedSkills, refreshAgySkillLinks, AGY_CATALOG_RETRY_MS, AGY_FILE_TOKENS, AGY_TOOL_BUDGET, AGY_TOOL_CEILING, AGY_TOOL_WRAP, AgyDriver, AgyNoCatalog, AgyNoExperiments, SESSIONS, agyAccountFile, agyBringIn, agyHasCustomUpstreamEnv, agyIsConsumerToken, agyRunnerIsProxied, agyVersionSupportsProxy, agyRebase, agyRebased, agyLentFile, agyPlan, agyPlanIn, agyRenew, agySessionPlan, agyTakeBack, agyTokenReady, agyKeychain, goKeyringValue, isUnixSocketListening, probeAgyProxyVersion, readLinuxAgyKeyring, agyBaseModel, agyCatalog, agyConversations, agyEnv, agyHome, agyToken, agyVariant, classifyFailure, geminiDir, noticeFailure, readBoundedRegularFile, type AgyVersionProbeChild } from "../src/agents/agy.ts";
+import { AGY_SKILL_BUDGET, AGY_STALL_MS, AgyUnreached, agyUnreached, agyUnopenedLines, AGY_STOP_COMMAND, AGY_STOP_HOOK, AGY_TERMINAL_NOTICE_GRACE_MS, agyExperimentsFailed, agyLogFile, agySkillBytes, agySkills, agySkillsFitted, agyWithOmittedSkills, refreshAgySkillLinks, AGY_CATALOG_RETRY_MS, AGY_FILE_TOKENS, AGY_TOOL_BUDGET, AGY_TOOL_CEILING, AGY_TOOL_WRAP, AgyDriver, AgyNoCatalog, AgyNoExperiments, SESSIONS, AGY_BRING_TRIES, agyAccountFile, agyBringIn, agyHasCustomUpstreamEnv, agyIsConsumerToken, agyRunnerIsProxied, agyVersionSupportsProxy, agyRebase, agyRebased, agyLentFile, agyPlan, agyPlanIn, agyRenew, agySessionPlan, agyTakeBack, agyTokenReady, agyKeychain, goKeyringValue, isUnixSocketListening, probeAgyProxyVersion, readLinuxAgyKeyring, agyBaseModel, agyCatalog, agyConversations, agyEnv, agyHome, agyToken, agyVariant, classifyFailure, geminiDir, noticeFailure, readBoundedRegularFile, type AgyVersionProbeChild } from "../src/agents/agy.ts";
 import { stationPionBinary } from "../src/read/mb-reader.ts";
 import { mcpSocket, mcpUnixUrl, openAgentsDoor } from "../src/tools/http.ts";
 import { REPO_RULES_HOOK } from "../src/agents/repo-rules.ts";
-import { ACP_PROXY_MAX_REARMS, ACP_STALL_MS } from "../src/agents/acp.ts";
+import { ACP_PROXY_MAX_REARMS, ACP_STALL_MS, MCP_SCOPE_HEADER, splitMcpServers } from "../src/agents/acp.ts";
 import { STOP_GRACE_MS } from "../src/agents/own-process.ts";
 import type { OpenOptions, RuntimeEvent } from "../src/agents/runtime.ts";
 import { allLeft } from "../src/agents/runner.ts";
@@ -36,6 +36,7 @@ import { transcriptPath, readTimeline, isPosting } from "./reference/transcript.
 import { callsOf } from "./usage-counter-reference.ts";
 import { CHAT_CREATE } from "../src/tools/chat.ts";
 import { failureOf, ModelUnsupportedError } from "../src/agents/runtime.ts";
+import { hearLines } from "../src/ops/log.ts";
 import { cannotStartWords, isNonSessionOpenError } from "../src/sessions/actor.ts";
 import { settle, testClock } from "./hub-fakes.ts";
 import { CORE, HIDDEN, INDIRECT, McpEndpoint } from "../src/tools/mcp.ts";
@@ -49,7 +50,9 @@ after(async () => {
 });
 const fake = `${fileURLToPath(new URL("./fake", import.meta.url))}${delimiter}${process.env.PATH}`;
 let n = 0;
-function setup(env: Record<string, string> = {}, extra: { agyFastReset?: boolean } = {}) {
+// (`homes`: the profile's home in the station's own `<data>/homes`, where a conversation brought in goes from the home
+// it came from, agy.ts `agyBringIn`)
+function setup(env: Record<string, string> = {}, extra: { agyFastReset?: boolean; homes?: boolean } = {}) {
   const id = ++n;
   const dump = join(data, `dump-${id}`);
   const options: OpenOptions = {
@@ -57,7 +60,7 @@ function setup(env: Record<string, string> = {}, extra: { agyFastReset?: boolean
     profile: {
       id: "ag",
       runtime: "agy",
-      home: join(data, `home-${id}`),
+      home: extra.homes ? join(data, "homes", `home-${id}`) : join(data, `home-${id}`),
       access: { kind: "api-provider", provider: "google", key: "gemini-key" },
       ...(extra.agyFastReset !== undefined ? { agyFastReset: extra.agyFastReset } : {}),
       env: { PATH: fake, FAKE_DUMP: dump, ...env },
@@ -76,6 +79,14 @@ async function until(f: () => boolean | Promise<boolean>) {
     await new Promise((r) => setTimeout(r, 20));
   }
 }
+/// Settles once every process that opened `fifo` for writing has ended (its reader sees the end).
+const fifoClosed = (fifo: string) =>
+  new Promise<void>((resolve, reject) => {
+    const r = createReadStream(fifo);
+    r.on("data", () => {});
+    r.once("end", () => resolve());
+    r.once("error", reject);
+  });
 // How many processes went deaf for a marker file (fake/agy.mjs `wentDeaf`): a stall test moves its clock only after the
 // process it ends has taken its marker. The fake writes the prompt to `.rpc` and says its first chunks before it takes
 // the marker, so a process ended in between left the marker to the next process, which then went deaf in its place.
@@ -116,7 +127,7 @@ test("a Gemini key runs the Antigravity CLI in its profile's files, with the sta
   const started = JSON.parse(readFileSync(dump, "utf8").trim().split("\n")[0]!);
   assert.deepEqual(started.args, ["acp", "--gemini-dir", geminiDir(options.profile.home), "--dangerously-skip-permissions", "--disable-telemetry"]);
   assert.equal(started.key, "gemini-key");
-  assert.equal(started.updates, "1");
+  assert.equal(started.updates, "true", "agy takes only \"true\" to keep its updater off");
   const opened = rpc(dump).find((m) => m.method === "session/new").params;
   assert.equal(opened.mcpServers[0].headers[0].value, "Bearer test-token");
   assert.equal(opened._meta.antigravity.systemPrompt.append, "Use chat_post to answer.");
@@ -151,8 +162,45 @@ test("a Gemini key runs the Antigravity CLI in its profile's files, with the sta
   await resumed.dispose();
 });
 
-test("a conversation the station kept but its CLI does not is not taken up: failed before anything starts, so the session goes on afresh; one another home of the station keeps is brought in and taken up", async () => {
+test("each third-party server an Antigravity session is given is its own MCP server beside stillfail, on session/new and session/load alike", async () => {
   const { options, events, driver, dump } = setup();
+  const servers = ["cft=cft", "github", "a b=open loop@st1", "cft=other"];
+  const session = await driver.open({ ...options, mcpServers: servers }, (e) => events.push(e));
+  const auth = [{ name: "Authorization", value: "Bearer test-token" }];
+  const want = [
+    { type: "http", name: "stillfail", url: "http://127.0.0.1:12345/mcp/core", headers: auth },
+    { type: "http", name: "sf-cft", url: "http://127.0.0.1:12345/mcp/x/cft%3Dcft", headers: auth },
+    { type: "http", name: "sf-github", url: "http://127.0.0.1:12345/mcp/x/github", headers: auth },
+    { type: "http", name: "sf-a b", url: "http://127.0.0.1:12345/mcp/x/a%20b%3Dopen%20loop%40st1", headers: auth },
+  ];
+  assert.deepEqual(rpc(dump).find((m) => m.method === "session/new").params.mcpServers, want);
+  const id = session.id();
+  await session.dispose();
+  const resumed = await driver.open({ ...options, mcpServers: servers, resume: id }, (e) => events.push(e));
+  assert.deepEqual(rpc(dump).filter((m) => m.method === "session/load").at(-1).params.mcpServers, want);
+  await resumed.dispose();
+  // A session given no local tools mounts no server but the station's own.
+  const bare = await driver.open({ ...options, mcpServers: servers, noLocalTools: true }, (e) => events.push(e));
+  assert.deepEqual(rpc(dump).filter((m) => m.method === "session/new").at(-1).params.mcpServers, [want[0]]);
+  await bare.dispose();
+});
+
+test("over unix:// every mount keeps the socket's URL and names its scope in X-Stillfail-Mcp-Scope", () => {
+  const url = "unix:///data/run/mcp.sock";
+  const got = splitMcpServers(url, "tok", ["cft=cft", "a b@st1"]);
+  const auth = { name: "Authorization", value: "Bearer tok" };
+  assert.deepEqual(got, [
+    { type: "http", name: "stillfail", url, headers: [auth, { name: MCP_SCOPE_HEADER, value: "core" }] },
+    { type: "http", name: "sf-cft", url, headers: [auth, { name: MCP_SCOPE_HEADER, value: "x:cft%3Dcft" }] },
+    { type: "http", name: "sf-a b", url, headers: [auth, { name: MCP_SCOPE_HEADER, value: "x:a%20b%40st1" }] },
+  ]);
+  assert.ok(got.every((m) => m.url.startsWith("unix://")), "no mount falls back to HTTP");
+  // (an address already at `/mcp/core` is the same door)
+  assert.equal(splitMcpServers("http://127.0.0.1:1/mcp/core", "tok", [])[0].url, "http://127.0.0.1:1/mcp/core");
+});
+
+test("a conversation the station kept but its CLI does not is not taken up: failed before anything starts, so the session goes on afresh; one another home of the station keeps is brought in and taken up", async () => {
+  const { options, events, driver, dump } = setup({}, { homes: true });
   const session = await driver.open(options, (e) => events.push(e));
   await session.prompt("hello");
   await until(() => ended(events).length === 1);
@@ -168,7 +216,7 @@ test("a conversation the station kept but its CLI does not is not taken up: fail
   const before = started();
   await assert.rejects(driver.open({ ...options, resume: id }, (e) => events.push(e)), /no Antigravity conversation .* in its CLI's store/);
   assert.equal(started(), before, "no process started for it");
-  const other = join(data, `moved-from-${id}`);
+  const other = join(data, "homes", `moved-from-${id}`);
   mkdirSync(agyConversations(other), { recursive: true });
   mkdirSync(join(cli(other), "brain", id, "notes"), { recursive: true });
   mkdirSync(join(cli(other), "annotations"), { recursive: true });
@@ -183,7 +231,7 @@ test("a conversation the station kept but its CLI does not is not taken up: fail
   assert.equal(readFileSync(`${own}-wal`, "utf8"), "wal");
   assert.equal(readFileSync(join(cli(options.profile.home), "brain", id, "notes", "plan.md"), "utf8"), "plan");
   assert.equal(readFileSync(join(cli(options.profile.home), "annotations", `${id}.pbtxt`), "utf8"), "seen");
-  assert.ok(existsSync(join(agyConversations(other), `${id}.db`)), "copied: the home it came from keeps its own");
+  assert.ok(!existsSync(join(agyConversations(other), `${id}.db`)) && !existsSync(join(cli(other), "brain", id)), "brought: kept in this home alone, none left where it came from");
   await resumed.prompt("again");
   await until(() => ended(events).length === 1);
   await resumed.dispose();
@@ -270,8 +318,9 @@ test("a conversation moved here from a station whose data directory is another (
   assert.deepEqual(read()[0], meta);
 });
 
-test("a conversation that went from one profile to another and back (P1, P2, P1): the home that wrote it last is brought in whole, what P1 kept of it before gone, its old -wal and -shm too; one P1 wrote last stays as it is", async () => {
-  const homes = mkdtempSync(join(data, "bring-"));
+test("a conversation that went from one profile to another and back (P1, P2, P1): the home that wrote it last is brought in whole and let go there, what P1 kept of it before gone, its old -wal and -shm too; one P1 wrote last stays as it is", async () => {
+  const station = mkdtempSync(join(data, "bring-"));
+  const homes = join(station, "homes");
   const id = "conv-1";
   const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
   const put = (name: string, rel: string, text: string, at: number) => {
@@ -291,7 +340,7 @@ test("a conversation that went from one profile to another and back (P1, P2, P1)
   put("P2", `brain/${id}/plan.md`, "plan", 1_700_000_100);
   // (another conversation of P1's is not touched)
   put("P1", "conversations/other.db-wal", "other wal", 1_700_000_000);
-  assert.equal(await agyBringIn(join(homes, "P1"), id), "P2");
+  assert.equal(await agyBringIn(join(homes, "P1"), id, station), "P2");
   const conv = join(cli("P1"), "conversations");
   assert.equal(readFileSync(join(conv, `${id}.db`), "utf8"), "new db");
   assert.ok(!existsSync(join(conv, `${id}.db-wal`)), "P1's old -wal is not left beside P2's database");
@@ -300,15 +349,498 @@ test("a conversation that went from one profile to another and back (P1, P2, P1)
   assert.deepEqual(readdirSync(join(cli("P1"), "brain", id)), ["plan.md"], "its brain as P2's, nothing P2 no longer has");
   assert.ok(!existsSync(join(cli("P1"), "annotations", `${id}.pbtxt`)), "nor an annotation P2 has none of");
   assert.equal(readFileSync(join(conv, "other.db-wal"), "utf8"), "other wal");
-  assert.equal(await agyBringIn(join(homes, "P1"), id), null, "brought: P1's is as late as P2's, nothing brought again");
-  // P2 writes on with its -wal: brought with it.
+  assert.ok(!existsSync(join(cli("P2"), "conversations", `${id}.db`)) && !existsSync(join(cli("P2"), "brain", id)), "brought: gone from P2, kept in one home alone");
+  assert.equal(await agyBringIn(join(homes, "P1"), id, station), null, "brought: nothing left to bring again");
+  // P2 takes it on again and writes on with its -wal: brought with it.
+  put("P2", `conversations/${id}.db`, "new db", 1_700_000_200);
   put("P2", `conversations/${id}.db-wal`, "new wal", 1_700_000_200);
-  assert.equal(await agyBringIn(join(homes, "P1"), id), "P2");
+  assert.equal(await agyBringIn(join(homes, "P1"), id, station), "P2");
   assert.equal(readFileSync(join(conv, `${id}.db-wal`), "utf8"), "new wal");
   // P1 writes it last: it stays as it is.
   put("P1", `conversations/${id}.db-wal`, "P1 wal", 1_700_000_300);
-  assert.equal(await agyBringIn(join(homes, "P1"), id), null);
+  assert.equal(await agyBringIn(join(homes, "P1"), id, station), null);
   assert.equal(readFileSync(join(conv, `${id}.db-wal`), "utf8"), "P1 wal");
+});
+
+test("a conversation brought in from homes not the station's own (another directory, or no data directory named) is copied and never let go there", async () => {
+  const station = mkdtempSync(join(data, "bring-station-"));
+  mkdirSync(join(station, "homes"));
+  const outside = mkdtempSync(join(data, "bring-outside-"));
+  const id = "conv-out";
+  const from = join(geminiDir(join(outside, "P2")), "antigravity-cli");
+  mkdirSync(join(from, "conversations"), { recursive: true });
+  mkdirSync(join(from, "brain", id), { recursive: true });
+  writeFileSync(join(from, "conversations", `${id}.db`), "theirs");
+  writeFileSync(join(from, "brain", id, "plan.md"), "plan");
+  for (const [to, named] of [["P1", station], ["P3", null]] as const) {
+    assert.equal(await agyBringIn(join(outside, to), id, named), "P2", `${to}: brought`);
+    assert.equal(readFileSync(join(geminiDir(join(outside, to)), "antigravity-cli", "conversations", `${id}.db`), "utf8"), "theirs");
+    assert.equal(readFileSync(join(from, "conversations", `${id}.db`), "utf8"), "theirs", `${to}: still where it came from`);
+    assert.ok(existsSync(join(from, "brain", id, "plan.md")), `${to}: its brain too`);
+    // (the copy goes, so that the next is brought from P2 again: a copy keeps P2's times, which on Linux tie to the
+    // nanosecond, and the first by name of homes written as last is taken)
+    rmSync(join(outside, to), { recursive: true, force: true });
+  }
+});
+
+test("a conversation another home's CLI writes while it is copied is put in place only from a copy taken while nothing wrote it; one written each time is not brought, and what was here stays as it was", async () => {
+  const station = mkdtempSync(join(data, "bring-busy-"));
+  const homes = join(station, "homes");
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const put = (name: string, rel: string, text: string, at: number) => {
+    const path = join(cli(name), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  const id = "conv-busy";
+  put("P1", `conversations/${id}.db`, "mine", 1_700_000_000);
+  put("P1", `brain/${id}/plan.md`, "my plan", 1_700_000_000);
+  put("P2", `conversations/${id}.db`, "theirs", 1_700_000_100);
+  put("P2", `brain/${id}/plan.md`, "their plan", 1_700_000_100);
+  let writes = 0;
+  // P2's CLI writes on as each copy is taken.
+  const writing = async () => {
+    writes++;
+    appendFileSync(join(cli("P2"), "conversations", `${id}.db`), "+");
+  };
+  await assert.rejects(agyBringIn(join(homes, "P1"), id, station, { copied: writing }), /while it was copied/);
+  assert.equal(writes, AGY_BRING_TRIES, "copied again as many times as it may be");
+  const conv = join(cli("P1"), "conversations");
+  assert.equal(readFileSync(join(conv, `${id}.db`), "utf8"), "mine", "what was here stays as it was");
+  assert.equal(readFileSync(join(cli("P1"), "brain", id, "plan.md"), "utf8"), "my plan", "its brain too");
+  assert.deepEqual(readdirSync(conv), [`${id}.db`], "no copy left beside it");
+  assert.ok(existsSync(join(cli("P2"), "conversations", `${id}.db`)), "nor let go where it came from");
+  // Written as the first copy was taken alone: the next copy is put in place, all of what is there now.
+  writes = 0;
+  const once = async () => {
+    if (writes++ === 0) appendFileSync(join(cli("P2"), "conversations", `${id}.db`), "!");
+  };
+  assert.equal(await agyBringIn(join(homes, "P1"), id, station, { copied: once }), "P2");
+  assert.equal(writes, 2);
+  assert.equal(readFileSync(join(conv, `${id}.db`), "utf8"), `theirs${"+".repeat(AGY_BRING_TRIES)}!`);
+  assert.equal(readFileSync(join(cli("P1"), "brain", id, "plan.md"), "utf8"), "their plan");
+  assert.deepEqual(readdirSync(conv), [`${id}.db`]);
+});
+
+test("a conversation whose brain is written as it is copied (an agent's background work in its scratch) is copied again and brought in with what was written last; one written each time is not brought, what was here and there staying as it was", async () => {
+  const station = mkdtempSync(join(data, "bring-brain-"));
+  const homes = join(station, "homes");
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-brain";
+  const dbOf = (name: string) => join(cli(name), "conversations", `${id}.db`);
+  const note = (name: string) => join(cli(name), "brain", id, "scratch", "note.md");
+  const put = (path: string, text: string, at: number) => {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  put(dbOf("P2"), "theirs", 1_700_000_100);
+  put(note("P2"), "before", 1_700_000_100);
+  // Written once, as the first copy was taken: the next copy is brought, with what was written last, and P2 lets it go.
+  let writes = 0;
+  const once = async () => {
+    if (writes++ === 0) writeFileSync(note("P2"), "last-write");
+  };
+  assert.equal(await agyBringIn(join(homes, "P1"), id, station, { copied: once }), "P2");
+  assert.equal(writes, 2, "copied again");
+  assert.equal(readFileSync(note("P1"), "utf8"), "last-write", "brought with what was written last");
+  assert.ok(!existsSync(dbOf("P2")) && !existsSync(join(cli("P2"), "brain", id)), "let go where it came from");
+  // P1 writes on and P2 takes it back: what was written last is still there.
+  put(dbOf("P1"), "mine", 1_700_000_200);
+  assert.equal(await agyBringIn(join(homes, "P2"), id, station), "P1");
+  assert.equal(readFileSync(note("P2"), "utf8"), "last-write");
+  // Written each time it is copied: not brought, nothing here or there touched.
+  put(dbOf("P1"), "P1 again", 1_700_000_300);
+  put(note("P1"), "P1 note", 1_700_000_300);
+  writes = 0;
+  const always = async () => writeFileSync(note("P1"), `write ${++writes}`);
+  await assert.rejects(agyBringIn(join(homes, "P2"), id, station, { copied: always }), /while it was copied/);
+  assert.equal(writes, AGY_BRING_TRIES);
+  assert.equal(readFileSync(dbOf("P2"), "utf8"), "mine", "what was here stays as it was");
+  assert.equal(readFileSync(note("P2"), "utf8"), "last-write", "its brain too");
+  assert.deepEqual(readdirSync(join(cli("P2"), "conversations")), [`${id}.db`], "no copy left beside it");
+  assert.deepEqual(readdirSync(join(cli("P2"), "brain")), [id], "nor beside its brain");
+  assert.equal(readFileSync(note("P1"), "utf8"), `write ${AGY_BRING_TRIES}`, "kept where it came from, as written last");
+});
+
+test("a conversation taken there and back (P2, P1, P2), its scratch written as it went to P1, comes back with what was written last, its brain small or too large to look through whole", async () => {
+  for (const deep of [false, true]) {
+    const station = mkdtempSync(join(data, `bring-back-${deep ? "deep" : "small"}-`));
+    const homes = join(station, "homes");
+    const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+    const id = "conv-back";
+    const dbOf = (name: string) => join(cli(name), "conversations", `${id}.db`);
+    const scratch = (name: string) => join(cli(name), "brain", id, "scratch");
+    const put = (path: string, text: string, at: number) => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+      utimesSync(path, at, at);
+    };
+    put(dbOf("P2"), "theirs", 1_700_000_100);
+    put(join(scratch("P2"), "note.md"), "before", 1_700_000_100);
+    // (a checkout deeper than the brain is looked through)
+    if (deep) put(join(scratch("P2"), ...Array.from({ length: 34 }, (_, i) => `d${i}`), "source.ts"), "deep", 1_700_000_100);
+    let writes = 0;
+    const once = async () => {
+      if (writes++ === 0) writeFileSync(join(scratch("P2"), "note.md"), "last-write");
+    };
+    assert.equal(await agyBringIn(join(homes, "P1"), id, station, { copied: once }), "P2", `${deep}: to P1`);
+    put(dbOf("P1"), "P1 wrote on", 1_700_000_200);
+    assert.equal(await agyBringIn(join(homes, "P2"), id, station), "P1", `${deep}: back to P2`);
+    assert.equal(readFileSync(dbOf("P2"), "utf8"), "P1 wrote on", `${deep}: what P1 wrote on`);
+    assert.equal(readFileSync(join(scratch("P2"), "note.md"), "utf8"), "last-write", `${deep}: and what was written last in its scratch`);
+  }
+});
+
+test("a conversation brought in keeps the links of its brain as they say: one relative to it still reads its file once the home it came from let it go", { skip: process.platform === "win32" && "links need privileges on Windows" }, async () => {
+  const station = mkdtempSync(join(data, "bring-links-"));
+  const homes = join(station, "homes");
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-links";
+  const scratch = (name: string) => join(cli(name), "brain", id, "scratch");
+  mkdirSync(join(cli("P2"), "conversations"), { recursive: true });
+  writeFileSync(join(cli("P2"), "conversations", `${id}.db`), "theirs");
+  mkdirSync(scratch("P2"), { recursive: true });
+  writeFileSync(join(scratch("P2"), "plan.md"), "the plan");
+  symlinkSync("plan.md", join(scratch("P2"), "latest"));
+  assert.equal(await agyBringIn(join(homes, "P1"), id, station), "P2");
+  assert.ok(!existsSync(join(cli("P2"), "brain", id)), "let go where it came from");
+  assert.equal(readlinkSync(join(scratch("P1"), "latest")), "plan.md", "the link as it said");
+  assert.equal(readFileSync(join(scratch("P1"), "latest"), "utf8"), "the plan", "and it reads its file here");
+});
+
+test("bringing a conversation refuses when the destination brain is a symlink to an outside directory, leaving outside files, destination db/annotations, and source untouched with no .bringing leftovers", { skip: process.platform === "win32" && "links need privileges on Windows" }, async () => {
+  const station = mkdtempSync(join(data, "bring-dest-symlink-"));
+  const homes = join(station, "homes");
+  const outside = mkdtempSync(join(data, "bring-outside-brain-"));
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-dest-link";
+  const put = (name: string, rel: string, text: string, at: number) => {
+    const path = join(cli(name), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  mkdirSync(join(outside, "scratch"), { recursive: true });
+  writeFileSync(join(outside, "outside.txt"), "keep");
+  put("P1", `conversations/${id}.db`, "old db", 1_700_000_000);
+  put("P1", `annotations/${id}.pbtxt`, "old ann", 1_700_000_000);
+  mkdirSync(join(cli("P1"), "brain"), { recursive: true });
+  symlinkSync(outside, join(cli("P1"), "brain", id));
+  put("P2", `conversations/${id}.db`, "new db", 1_700_000_100);
+  put("P2", `annotations/${id}.pbtxt`, "new ann", 1_700_000_100);
+  put("P2", `brain/${id}/plan.md`, "plan", 1_700_000_100);
+  await assert.rejects(agyBringIn(join(homes, "P1"), id, station), /brain/);
+  assert.equal(readFileSync(join(outside, "outside.txt"), "utf8"), "keep", "outside directory file stays untouched");
+  assert.ok(!existsSync(join(outside, "plan.md")), "nothing moved into symlink target");
+  assert.equal(readFileSync(join(cli("P1"), "conversations", `${id}.db`), "utf8"), "old db", "P1 db untouched");
+  assert.equal(readFileSync(join(cli("P1"), "annotations", `${id}.pbtxt`), "utf8"), "old ann", "P1 annotations untouched");
+  assert.ok(lstatSync(join(cli("P1"), "brain", id)).isSymbolicLink(), "P1 brain link untouched");
+  assert.deepEqual(readdirSync(join(cli("P1"), "conversations")), [`${id}.db`], "no .bringing left beside db");
+  assert.deepEqual(readdirSync(join(cli("P1"), "annotations")), [`${id}.pbtxt`], "no .bringing left beside annotations");
+  assert.deepEqual(readdirSync(join(cli("P1"), "brain")), [id], "no .bringing left beside brain");
+  assert.ok(existsSync(join(cli("P2"), "conversations", `${id}.db`)), "source untouched");
+});
+
+test("bringing a conversation refuses where another file system is mounted in the destination brain, or is that brain, leaving what is mounted, the destination's db, annotations and scratch, and the source as they were, with no .bringing left", { skip: (process.platform !== "linux" || process.getuid?.() !== 0) && "mounting a file system needs root on Linux" }, async (t) => {
+  for (const whole of [false, true]) {
+    const station = mkdtempSync(join(data, `bring-mounted-${whole ? "brain" : "in"}-`));
+    const homes = join(station, "homes");
+    const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+    const id = "conv-mounted";
+    const put = (name: string, rel: string, text: string, at: number) => {
+      const path = join(cli(name), rel);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+      utimesSync(path, at, at);
+    };
+    put("P1", `conversations/${id}.db`, "old db", 1_700_000_000);
+    put("P1", `annotations/${id}.pbtxt`, "old ann", 1_700_000_000);
+    const brain = join(cli("P1"), "brain", id);
+    const mounted = whole ? brain : join(brain, "logs");
+    mkdirSync(mounted, { recursive: true });
+    put("P2", `conversations/${id}.db`, "new db", 1_700_000_100);
+    put("P2", `annotations/${id}.pbtxt`, "new ann", 1_700_000_100);
+    put("P2", `brain/${id}/plan.md`, "plan", 1_700_000_100);
+    put("P2", `brain/${id}/logs/new.md`, "new log", 1_700_000_100);
+    if (spawnSync("mount", ["-t", "tmpfs", "-o", "size=1m", "tmpfs", mounted], { stdio: "ignore" }).status !== 0) {
+      t.skip("tmpfs cannot be mounted here");
+      return;
+    }
+    try {
+      writeFileSync(join(mounted, "theirs.md"), "theirs");
+      put("P1", `brain/${id}/scratch/note.md`, "mine", 1_700_000_000);
+      assert.notEqual(lstatSync(mounted).dev, lstatSync(join(cli("P1"), "conversations")).dev);
+      await assert.rejects(agyBringIn(join(homes, "P1"), id, station), /file system/);
+      assert.equal(readFileSync(join(mounted, "theirs.md"), "utf8"), "theirs", "what is mounted stays");
+      assert.ok(!existsSync(join(brain, "plan.md")), "nothing brought into the brain");
+      assert.equal(readFileSync(join(brain, "scratch", "note.md"), "utf8"), "mine", "P1 scratch stays");
+      assert.equal(readFileSync(join(cli("P1"), "conversations", `${id}.db`), "utf8"), "old db", "P1 db untouched");
+      assert.equal(readFileSync(join(cli("P1"), "annotations", `${id}.pbtxt`), "utf8"), "old ann", "P1 annotations untouched");
+      assert.deepEqual(readdirSync(join(cli("P1"), "conversations")), [`${id}.db`], "no .bringing left beside db");
+      assert.deepEqual(readdirSync(join(cli("P1"), "annotations")), [`${id}.pbtxt`], "no .bringing left beside annotations");
+      assert.deepEqual(readdirSync(join(cli("P1"), "brain")), [id], "no .bringing left beside brain");
+      assert.equal(readFileSync(join(cli("P2"), "conversations", `${id}.db`), "utf8"), "new db", "source untouched");
+      assert.equal(readFileSync(join(cli("P2"), "brain", id, "logs", "new.md"), "utf8"), "new log", "source brain untouched");
+    } finally {
+      spawnSync("umount", [mounted], { stdio: "ignore" });
+    }
+  }
+});
+
+test("bringing a conversation refuses when the destination brain is too deep to look through whole, leaving existing brain files, db, annotations, scratch, and source untouched with no .bringing leftovers", async () => {
+  const station = mkdtempSync(join(data, "bring-deep-"));
+  const homes = join(station, "homes");
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-deep";
+  const put = (name: string, rel: string, text: string, at: number) => {
+    const path = join(cli(name), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  put("P1", `conversations/${id}.db`, "old db", 1_700_000_000);
+  put("P1", `annotations/${id}.pbtxt`, "old ann", 1_700_000_000);
+  put("P1", `brain/${id}/scratch/note.md`, "mine", 1_700_000_000);
+  put("P1", `brain/${id}/plan.md`, "old plan", 1_700_000_000);
+  const deepDir = join(cli("P1"), "brain", id, ...Array.from({ length: 260 }, () => "d"));
+  mkdirSync(deepDir, { recursive: true });
+  put("P2", `conversations/${id}.db`, "new db", 1_700_000_100);
+  put("P2", `annotations/${id}.pbtxt`, "new ann", 1_700_000_100);
+  put("P2", `brain/${id}/new.md`, "new plan", 1_700_000_100);
+  await assert.rejects(agyBringIn(join(homes, "P1"), id, station), /file system|truncated|looked at/i);
+  assert.equal(readFileSync(join(cli("P1"), "brain", id, "plan.md"), "utf8"), "old plan", "P1 plan.md untouched");
+  assert.ok(!existsSync(join(cli("P1"), "brain", id, "new.md")), "nothing brought into P1 brain");
+  assert.equal(readFileSync(join(cli("P1"), "brain", id, "scratch", "note.md"), "utf8"), "mine", "P1 scratch untouched");
+  assert.equal(readFileSync(join(cli("P1"), "conversations", `${id}.db`), "utf8"), "old db", "P1 db untouched");
+  assert.equal(readFileSync(join(cli("P1"), "annotations", `${id}.pbtxt`), "utf8"), "old ann", "P1 annotations untouched");
+  assert.deepEqual(readdirSync(join(cli("P1"), "conversations")), [`${id}.db`], "no .bringing left beside db");
+  assert.deepEqual(readdirSync(join(cli("P1"), "annotations")), [`${id}.pbtxt`], "no .bringing left beside annotations");
+  assert.deepEqual(readdirSync(join(cli("P1"), "brain")), [id], "no .bringing left beside brain");
+  assert.equal(readFileSync(join(cli("P2"), "conversations", `${id}.db`), "utf8"), "new db", "source db untouched");
+  assert.equal(readFileSync(join(cli("P2"), "annotations", `${id}.pbtxt`), "utf8"), "new ann", "source annotations untouched");
+  assert.equal(readFileSync(join(cli("P2"), "brain", id, "new.md"), "utf8"), "new plan", "source brain untouched");
+});
+
+test("bringing a conversation atomically replaces the destination brain even when an unwritable non-empty subdirectory lives inside it, keeping scratch and never half-deleting", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "non-root POSIX directory permissions required" }, async () => {
+  const station = mkdtempSync(join(data, "bring-locked-subdir-"));
+  const homes = join(station, "homes");
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-locked-subdir";
+  const put = (name: string, rel: string, text: string, at: number) => {
+    const path = join(cli(name), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  put("P1", `conversations/${id}.db`, "old db", 1_700_000_000);
+  put("P1", `annotations/${id}.pbtxt`, "old ann", 1_700_000_000);
+  put("P1", `brain/${id}/plan.md`, "old plan", 1_700_000_000);
+  put("P1", `brain/${id}/scratch/note.md`, "mine", 1_700_000_000);
+  put("P1", `brain/${id}/locked/file.txt`, "locked file", 1_700_000_000);
+  const lockedDir = join(cli("P1"), "brain", id, "locked");
+  put("P2", `conversations/${id}.db`, "new db", 1_700_000_100);
+  put("P2", `annotations/${id}.pbtxt`, "new ann", 1_700_000_100);
+  put("P2", `brain/${id}/new.md`, "new plan", 1_700_000_100);
+  chmodSync(lockedDir, 0o555);
+  try {
+    assert.equal(await agyBringIn(join(homes, "P1"), id, station), "P2");
+    assert.equal(readFileSync(join(cli("P1"), "conversations", `${id}.db`), "utf8"), "new db", "P1 db updated");
+    assert.equal(readFileSync(join(cli("P1"), "annotations", `${id}.pbtxt`), "utf8"), "new ann", "P1 annotations updated");
+    assert.equal(readFileSync(join(cli("P1"), "brain", id, "new.md"), "utf8"), "new plan", "P1 brain updated");
+    assert.equal(readFileSync(join(cli("P1"), "brain", id, "scratch", "note.md"), "utf8"), "mine", "P1 scratch preserved");
+    assert.ok(!readdirSync(join(cli("P1"), "conversations")).some((name) => name.includes(".bringing")), "no .bringing left beside db");
+    assert.ok(!readdirSync(join(cli("P1"), "annotations")).some((name) => name.includes(".bringing")), "no .bringing left beside annotations");
+    assert.ok(!readdirSync(join(cli("P1"), "brain")).some((name) => name.includes(".bringing")), "no .bringing left beside brain");
+  } finally {
+    const brainRoot = join(cli("P1"), "brain");
+    if (existsSync(brainRoot)) {
+      for (const entry of readdirSync(brainRoot)) {
+        const candidate = join(brainRoot, entry, "locked");
+        if (existsSync(candidate)) chmodSync(candidate, 0o700);
+      }
+    }
+  }
+});
+
+test("bringing a conversation rolls back completely when moving scratch out of an unwritable destination brain fails, leaving destination and source intact with no .bringing or .replacing leftovers", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "non-root POSIX directory permissions required" }, async () => {
+  const station = mkdtempSync(join(data, "bring-locked-brain-"));
+  const homes = join(station, "homes");
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-locked-brain";
+  const put = (name: string, rel: string, text: string, at: number) => {
+    const path = join(cli(name), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  put("P1", `conversations/${id}.db`, "old db", 1_700_000_000);
+  put("P1", `annotations/${id}.pbtxt`, "old ann", 1_700_000_000);
+  put("P1", `brain/${id}/plan.md`, "old plan", 1_700_000_000);
+  put("P1", `brain/${id}/scratch/note.md`, "mine", 1_700_000_000);
+  put("P2", `conversations/${id}.db`, "new db", 1_700_000_100);
+  put("P2", `annotations/${id}.pbtxt`, "new ann", 1_700_000_100);
+  put("P2", `brain/${id}/new.md`, "new plan", 1_700_000_100);
+  const brainDir = join(cli("P1"), "brain", id);
+  chmodSync(brainDir, 0o555);
+  try {
+    await assert.rejects(agyBringIn(join(homes, "P1"), id, station), /EACCES|EPERM|permission/i);
+    assert.equal(readFileSync(join(cli("P1"), "brain", id, "plan.md"), "utf8"), "old plan", "P1 plan.md intact");
+    assert.equal(readFileSync(join(cli("P1"), "brain", id, "scratch", "note.md"), "utf8"), "mine", "P1 scratch intact");
+    assert.equal(readFileSync(join(cli("P1"), "conversations", `${id}.db`), "utf8"), "old db", "P1 db intact");
+    assert.equal(readFileSync(join(cli("P1"), "annotations", `${id}.pbtxt`), "utf8"), "old ann", "P1 annotations intact");
+    assert.deepEqual(readdirSync(join(cli("P1"), "conversations")), [`${id}.db`], "no .bringing left beside db");
+    assert.deepEqual(readdirSync(join(cli("P1"), "annotations")), [`${id}.pbtxt`], "no .bringing left beside annotations");
+    assert.deepEqual(readdirSync(join(cli("P1"), "brain")), [id], "no .bringing or .replacing left beside brain");
+    assert.equal(readFileSync(join(cli("P2"), "conversations", `${id}.db`), "utf8"), "new db", "P2 db intact");
+    assert.equal(readFileSync(join(cli("P2"), "annotations", `${id}.pbtxt`), "utf8"), "new ann", "P2 annotations intact");
+    assert.equal(readFileSync(join(cli("P2"), "brain", id, "new.md"), "utf8"), "new plan", "P2 brain intact");
+  } finally {
+    const brainRoot = join(cli("P1"), "brain");
+    if (existsSync(brainRoot)) {
+      for (const entry of readdirSync(brainRoot)) {
+        chmodSync(join(brainRoot, entry), 0o700);
+      }
+    }
+  }
+});
+
+test("bringing a conversation rolls back brain, scratch, annotations, and db together when removing an old annotation fails on a read-only annotations directory", { skip: (process.platform === "win32" || process.getuid?.() === 0) && "non-root POSIX directory permissions required" }, async () => {
+  const station = mkdtempSync(join(data, "bring-locked-annotations-"));
+  const homes = join(station, "homes");
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-locked-annotations";
+  const put = (name: string, rel: string, text: string, at: number) => {
+    const path = join(cli(name), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  put("P1", `conversations/${id}.db`, "old db", 1_700_000_000);
+  put("P1", `annotations/${id}.pbtxt`, "old ann", 1_700_000_000);
+  put("P1", `brain/${id}/plan.md`, "old plan", 1_700_000_000);
+  put("P1", `brain/${id}/scratch/note.md`, "mine", 1_700_000_000);
+  put("P2", `conversations/${id}.db`, "new db", 1_700_000_100);
+  put("P2", `brain/${id}/plan.md`, "new plan", 1_700_000_100);
+  const annDir = join(cli("P1"), "annotations");
+  chmodSync(annDir, 0o555);
+  try {
+    await assert.rejects(agyBringIn(join(homes, "P1"), id, station), /EACCES|EPERM|permission/i);
+    assert.equal(readFileSync(join(cli("P1"), "conversations", `${id}.db`), "utf8"), "old db", "P1 db intact");
+    assert.equal(readFileSync(join(cli("P1"), "annotations", `${id}.pbtxt`), "utf8"), "old ann", "P1 annotations intact");
+    assert.equal(readFileSync(join(cli("P1"), "brain", id, "plan.md"), "utf8"), "old plan", "P1 brain plan.md rolled back");
+    assert.equal(readFileSync(join(cli("P1"), "brain", id, "scratch", "note.md"), "utf8"), "mine", "P1 scratch intact");
+    assert.equal(readFileSync(join(cli("P2"), "conversations", `${id}.db`), "utf8"), "new db", "P2 db intact");
+    assert.equal(readFileSync(join(cli("P2"), "brain", id, "plan.md"), "utf8"), "new plan", "P2 brain intact");
+    assert.deepEqual(readdirSync(join(cli("P1"), "conversations")), [`${id}.db`], "no .bringing or .replacing left beside db");
+    assert.deepEqual(readdirSync(join(cli("P1"), "annotations")), [`${id}.pbtxt`], "no .bringing or .replacing left beside annotations");
+    assert.deepEqual(readdirSync(join(cli("P1"), "brain")), [id], "no .bringing or .replacing left beside brain");
+  } finally {
+    if (existsSync(annDir)) chmodSync(annDir, 0o700);
+  }
+});
+
+test("bringing a conversation for the first time refuses when the destination brain parent directory is a symlink to an outside directory, creating no conversations directory or .bringing files", { skip: process.platform === "win32" && "links need privileges on Windows" }, async () => {
+  const station = mkdtempSync(join(data, "bring-parent-symlink-"));
+  const homes = join(station, "homes");
+  const outside = mkdtempSync(join(data, "bring-outside-parent-"));
+  const cli = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli");
+  const id = "conv-parent-link";
+  const put = (name: string, rel: string, text: string, at: number) => {
+    const path = join(cli(name), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  writeFileSync(join(outside, "outside.txt"), "keep");
+  mkdirSync(cli("P1"), { recursive: true });
+  symlinkSync(outside, join(cli("P1"), "brain"));
+  put("P2", `conversations/${id}.db`, "new db", 1_700_000_100);
+  put("P2", `annotations/${id}.pbtxt`, "new ann", 1_700_000_100);
+  put("P2", `brain/${id}/plan.md`, "plan", 1_700_000_100);
+  await assert.rejects(agyBringIn(join(homes, "P1"), id, station), /brain/);
+  assert.deepEqual(readdirSync(outside), ["outside.txt"], "outside directory has no added files");
+  assert.equal(readFileSync(join(outside, "outside.txt"), "utf8"), "keep", "outside file untouched");
+  assert.ok(!existsSync(join(cli("P1"), "conversations")), "no conversations directory created in P1");
+  assert.deepEqual(readdirSync(cli("P1")), ["brain"], "no .bringing or other entries created in P1");
+  assert.ok(lstatSync(join(cli("P1"), "brain")).isSymbolicLink(), "P1 brain parent link untouched");
+  assert.equal(readFileSync(join(cli("P2"), "conversations", `${id}.db`), "utf8"), "new db", "source db untouched");
+  assert.equal(readFileSync(join(cli("P2"), "brain", id, "plan.md"), "utf8"), "plan", "source brain untouched");
+});
+
+test("bringing a conversation into a custom profile (data = null) refuses when the destination brain parent directory is a symlink to an outside directory, leaving outside files and custom profile untouched with no .bringing leftovers", { skip: process.platform === "win32" && "links need privileges on Windows" }, async () => {
+  const customRoot = mkdtempSync(join(data, "bring-custom-"));
+  const customHome = join(customRoot, "custom-home");
+  const sourceHome = join(customRoot, "source-home");
+  const outside = mkdtempSync(join(data, "bring-outside-custom-"));
+  const cli = (home: string) => join(geminiDir(home), "antigravity-cli");
+  const id = "conv-custom-link";
+  const put = (home: string, rel: string, text: string, at: number) => {
+    const path = join(cli(home), rel);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text);
+    utimesSync(path, at, at);
+  };
+  mkdirSync(join(outside, id), { recursive: true });
+  writeFileSync(join(outside, "outside.txt"), "keep");
+  writeFileSync(join(outside, id, "existing.txt"), "keep leaf");
+  put(customHome, `conversations/${id}.db`, "old custom db", 1_700_000_000);
+  put(customHome, `annotations/${id}.pbtxt`, "old custom ann", 1_700_000_000);
+  symlinkSync(outside, join(cli(customHome), "brain"));
+  put(sourceHome, `conversations/${id}.db`, "new source db", 1_700_000_100);
+  put(sourceHome, `annotations/${id}.pbtxt`, "new source ann", 1_700_000_100);
+  put(sourceHome, `brain/${id}/plan.md`, "plan", 1_700_000_100);
+  await assert.rejects(agyBringIn(customHome, id, null), /brain/);
+  assert.equal(readFileSync(join(outside, "outside.txt"), "utf8"), "keep", "outside file untouched");
+  assert.equal(readFileSync(join(outside, id, "existing.txt"), "utf8"), "keep leaf", "outside leaf untouched");
+  assert.ok(!existsSync(join(outside, id, "plan.md")), "nothing moved into outside target");
+  assert.equal(readFileSync(join(cli(customHome), "conversations", `${id}.db`), "utf8"), "old custom db", "custom db untouched");
+  assert.equal(readFileSync(join(cli(customHome), "annotations", `${id}.pbtxt`), "utf8"), "old custom ann", "custom annotations untouched");
+  assert.ok(lstatSync(join(cli(customHome), "brain")).isSymbolicLink(), "custom brain link untouched");
+  assert.deepEqual(readdirSync(join(cli(customHome), "conversations")), [`${id}.db`], "no .bringing left beside custom db");
+  assert.deepEqual(readdirSync(join(cli(customHome), "annotations")), [`${id}.pbtxt`], "no .bringing left beside custom annotations");
+  assert.deepEqual(readdirSync(outside).sort(), [id, "outside.txt"], "no .bringing left inside outside brain target");
+  assert.equal(readFileSync(join(cli(sourceHome), "conversations", `${id}.db`), "utf8"), "new source db", "source untouched");
+});
+
+test("brought in from SQLite as its CLI left it: a -wal not yet checkpointed opens here with its rows and goes from there; a write left half done (-journal) is rolled back here and stays there", async () => {
+  const station = mkdtempSync(join(data, "bring-sqlite-"));
+  const homes = join(station, "homes");
+  const conv = (name: string) => join(geminiDir(join(homes, name)), "antigravity-cli", "conversations");
+  const rows = (file: string) => {
+    const db = new DatabaseSync(file);
+    try {
+      return (db.prepare("SELECT v FROM t ORDER BY v").all() as { v: number }[]).map((r) => r.v);
+    } finally {
+      db.close();
+    }
+  };
+  const made = mkdtempSync(join(data, "sqlite-made-"));
+  // P2's CLI wrote its rows into its -wal and ended before a checkpoint: the database file has no table yet.
+  const walId = "conv-wal";
+  const w = new DatabaseSync(join(made, "w.db"));
+  w.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t (v INTEGER); INSERT INTO t VALUES (1), (2), (3);");
+  mkdirSync(conv("P2"), { recursive: true });
+  for (const s of ["", "-wal"]) writeFileSync(join(conv("P2"), `${walId}.db${s}`), readFileSync(join(made, `w.db${s}`)));
+  w.close();
+  assert.ok(statSync(join(conv("P2"), `${walId}.db-wal`)).size > 0, "its rows are in its -wal");
+  assert.equal(await agyBringIn(join(homes, "P1"), walId, station), "P2");
+  assert.deepEqual(rows(join(conv("P1"), `${walId}.db`)), [1, 2, 3], "opened here: every row its -wal held");
+  assert.ok(!existsSync(join(conv("P2"), `${walId}.db`)) && !existsSync(join(conv("P2"), `${walId}.db-wal`)), "let go where it came from");
+  // P3's CLI was ended in the middle of a write: pages of it in the database, what was there before in its -journal.
+  const halfId = "conv-half";
+  const j = new DatabaseSync(join(made, "j.db"));
+  j.exec("PRAGMA journal_mode=DELETE; CREATE TABLE t (v INTEGER, pad BLOB); INSERT INTO t VALUES (1, NULL), (2, NULL), (3, NULL);");
+  j.exec("PRAGMA cache_size=1; BEGIN; WITH RECURSIVE c(x) AS (SELECT 100 UNION ALL SELECT x + 1 FROM c WHERE x < 2100) INSERT INTO t SELECT x, randomblob(1000) FROM c;");
+  mkdirSync(conv("P3"), { recursive: true });
+  for (const s of ["", "-journal"]) writeFileSync(join(conv("P3"), `${halfId}.db${s}`), readFileSync(join(made, `j.db${s}`)));
+  j.exec("ROLLBACK");
+  j.close();
+  assert.ok(statSync(join(conv("P3"), `${halfId}.db-journal`)).size > 0, "a -journal left by the write");
+  assert.equal(await agyBringIn(join(homes, "P1"), halfId, station), "P3");
+  assert.deepEqual(rows(join(conv("P1"), `${halfId}.db`)), [1, 2, 3], "opened here: the half-done write rolled back");
+  assert.ok(existsSync(join(conv("P3"), `${halfId}.db`)) && existsSync(join(conv("P3"), `${halfId}.db-journal`)), "not shown to be all of it: it stays where it came from");
 });
 
 test("a process that could not reach its backend as the machine came up (no models) is opened again after a wait on the clock; the conversation resumed with its model, never refused as an unknown model", async () => {
@@ -386,6 +918,108 @@ test("a process that never reaches its backend fails as the network after its wa
   // As any failure of the network is said ("connection failed"): the station's words for it, then what was said.
   assert.equal(words.split("\n")[0], cannotStartWords(new Error("connection failed")).split("\n")[0]);
   assert.notEqual(words.split("\n")[0], cannotStartWords(new Error("Unknown model ID: gemini-3.1-pro")).split("\n")[0]);
+});
+
+test("an opening that offers no models, its log naming no dial to its model service that failed, is not said as that service not reached: its start goes to a person after its tries", async () => {
+  const { options, events } = setup({ FAKE_AGY_OFFLINE: "100" });
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+  let failed: unknown = null;
+  const opening = driver.open({ ...options, model: "gemini-3.1-pro" }, (e) => events.push(e)).then(() => assert.fail("opened"), (e) => (failed = e));
+  for (const [i, wait] of AGY_CATALOG_RETRY_MS.entries()) {
+    await Promise.race([time.begun(i + 1), opening]);
+    await time.adjust(wait);
+  }
+  await opening;
+  assert.ok(failed instanceof AgyNoCatalog, String(failed));
+  assert.notEqual((failed as { unreached?: boolean }).unreached, true, "a key or an endpoint set wrong gives an empty catalog too");
+  assert.equal(failureOf((failed as Error).message), "network", "still said in the network's words");
+});
+
+test("a process whose log says it could not dial its backend as it opens fails its opening at once as the network, never waiting for the station's deadline nor opening again", async () => {
+  const { options, dump } = setup({ FAKE_AGY_UNREACHED: "1" });
+  const profile = { ...options.profile, access: { kind: "subscription" as const } };
+  mkdirSync(dirname(agyToken(profile.home)), { recursive: true });
+  writeFileSync(agyToken(profile.home), JSON.stringify({ token: { access_token: "ya29.consumer" }, auth_method: "consumer" }));
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+  const heard: { message: string; fields: Record<string, unknown> }[] = [];
+  hearLines((line) => void heard.push({ message: line.message, fields: line.fields as Record<string, unknown> }));
+  let failed: unknown = null;
+  try {
+    await driver.open({ ...options, profile, model: "gemini-3.1-pro" }, () => {}).then(() => assert.fail("opened"), (e) => (failed = e));
+  } finally {
+    hearLines(null);
+  }
+  assert.ok(failed instanceof AgyUnreached, String(failed));
+  assert.equal((failed as { unreached?: boolean }).unreached, true, "said to the program as its model service not reached");
+  assert.match((failed as Error).message, /dial tcp: lookup daily-cloudcode-pa\.googleapis\.com: i\/o timeout/);
+  assert.equal(failureOf((failed as Error).message), "network");
+  assert.equal(isNonSessionOpenError(failed), true, "the conversation it resumes is kept");
+  assert.equal(time.asked(), 0, "no wait to open again: a process opened again would wait on the same lookups");
+  const starts = readFileSync(dump, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(starts.length, 1, "one process");
+  assert.equal(existsSync(starts[0].stateDir), false, "its state directory gone with it");
+  // Its log's last errors were said as it went (never a prompt: none was sent).
+  const told = heard.find((h) => h.message === "a process ended before it opened; its log's last errors");
+  assert.ok(told, JSON.stringify(heard.map((h) => h.message)));
+  assert.deepEqual((told!.fields.lines as string[]).map((l) => l.slice(0, 5)), ["E1210", "E1210"]);
+});
+
+test("what an Antigravity CLI log says of its backend as it opens: only a dial that failed before a conversation was made, never one to this machine", () => {
+  const head = "I1210 17:31:30.818812      51 boot.go:65] Booting backend (overlay=false)";
+  const notSignedIn = "E1210 17:31:30.834655      98 errorreport.go:282] error getting token source: You are not logged into Antigravity.";
+  const lookup = 'E1210 17:16:40.437252     176 errorreport.go:282] failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": dial tcp: lookup daily-cloudcode-pa.googleapis.com: i/o timeout';
+  const refused = 'W1210 17:16:40.437265     176 cache.go:201] Failed to refresh cache in background: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": dial tcp 142.250.66.10:443: connect: connection refused';
+  const ownTools = "E1210 17:31:31.000000      51 mcp.go:90] failed to connect: dial tcp 127.0.0.1:40565: connect: connection refused";
+  const created = "I1210 17:31:34.274596      51 server.go:1269] Created conversation fc7b1a64-1107-4e87-a62e-eb3d78bfbfc0 (backend=BACKEND_TYPE_UNSPECIFIED)";
+  assert.equal(agyUnreached([head, notSignedIn].join("\n")), null, "not signed in yet is no dial");
+  assert.match(agyUnreached([head, notSignedIn, lookup].join("\n"))!, /^failed to get load code assist response: .*i\/o timeout$/);
+  assert.match(agyUnreached([head, refused].join("\n"))!, /connection refused$/);
+  assert.equal(agyUnreached([head, ownTools].join("\n")), null, "the station's own tools are not its backend");
+  assert.equal(agyUnreached([head, lookup, created].join("\n")), null, "once a conversation is made it opened");
+  assert.equal(agyUnreached(lookup.replace(/^E/, "I")), null, "an error or a warning only");
+  assert.deepEqual(agyUnopenedLines([head, notSignedIn, lookup, ""].join("\n")), [notSignedIn, lookup]);
+});
+
+test("a dial that failed is its model service not reached only where it names a googleapis.com host: one to a person's MCP server or a proxy never gives an opening up", () => {
+  const head = "I1210 17:31:30.818812      51 boot.go:65] Booting backend (overlay=false)";
+  const mcp = 'W1210 17:31:31.000000      51 mcp.go:90] failed to connect to MCP server "tracker": Post "https://mcp.example.net/sse": dial tcp 203.0.113.7:443: connect: connection refused';
+  const proxy = "E1210 17:31:31.100000      51 transport.go:44] proxyconnect tcp: dial tcp: lookup proxy.example.net: i/o timeout";
+  const code = 'E1210 17:16:40.437252     176 errorreport.go:282] failed to get load code assist response: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": dial tcp: lookup daily-cloudcode-pa.googleapis.com: i/o timeout';
+  const key = 'W1210 17:16:41.000000     176 client.go:120] Post "https://generativelanguage.googleapis.com/v1beta/models": dial tcp 142.250.66.10:443: connect: connection refused';
+  assert.equal(agyUnreached([head, mcp].join("\n")), null, "a person's own MCP server is not its model service");
+  assert.equal(agyUnreached([head, proxy].join("\n")), null, "nor a proxy named alone");
+  assert.match(agyUnreached([head, mcp, code].join("\n"))!, /daily-cloudcode-pa\.googleapis\.com: i\/o timeout$/);
+  assert.match(agyUnreached([head, key].join("\n"))!, /connection refused$/, "an API key's model service too");
+});
+
+test("a process that ends by itself before it opened, its log saying it could not dial its model service, fails its opening as such, its log's errors said before its state directory goes", async () => {
+  const { options, dump } = setup({ FAKE_AGY_UNREACHED: "exit" });
+  const profile = { ...options.profile, access: { kind: "subscription" as const } };
+  mkdirSync(dirname(agyToken(profile.home)), { recursive: true });
+  writeFileSync(agyToken(profile.home), JSON.stringify({ token: { access_token: "ya29.consumer" }, auth_method: "consumer" }));
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+  const heard: { message: string; fields: Record<string, unknown> }[] = [];
+  hearLines((line) => void heard.push({ message: line.message, fields: line.fields as Record<string, unknown> }));
+  let failed: unknown = null;
+  try {
+    await driver.open({ ...options, profile, model: "gemini-3.1-pro" }, () => {}).then(() => assert.fail("opened"), (e) => (failed = e));
+  } finally {
+    hearLines(null);
+  }
+  assert.ok(failed instanceof AgyUnreached, String(failed));
+  assert.equal((failed as { unreached?: boolean }).unreached, true, "said to the program as its model service not reached");
+  const starts = readFileSync(dump, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(starts.length, 1, "one process");
+  assert.equal(existsSync(starts[0].stateDir), false, "its state directory gone with it");
+  const told = heard.filter((h) => h.message === "a process ended before it opened; its log's last errors");
+  assert.equal(told.length, 1, JSON.stringify(heard.map((h) => h.message)));
+  assert.deepEqual((told[0]!.fields.lines as string[]).map((l) => l.slice(0, 5)), ["E1210", "E1210"]);
 });
 
 test("an opening given up (node.cancelOpen: timed out, stopped, closed) during its wait to open again ends there at once: no clock moved, no process started again", async () => {
@@ -736,6 +1370,7 @@ test("agy defaults to 15-minute ACP_STALL_MS without auto-reopen or backgrounded
   if (out1?.kind === "failed") {
     assert.equal(out1.reason, "network");
     assert.equal("stalled" in out1, false, "default agy must not set stalled: true");
+    assert.equal(out1.silent, true, "default agy stall is left to a person, never tried again by itself");
     assert.match(out1.message, /15 minutes/);
   }
 
@@ -848,6 +1483,7 @@ test("agyFastReset passive wait after assistant text on a backgrounded call is b
       kind: "failed",
       reason: "network",
       message: `Antigravity CLI heard nothing from its model for ${ACP_STALL_MS / 60_000} minutes while waiting on a backgrounded call: its process was ended`,
+      silent: true,
     },
   };
 
@@ -1053,7 +1689,7 @@ test("agyFastReset passive wait after assistant text on a backgrounded call is b
   await until(() => closed(hoF2tLater));
   assert.deepEqual(
     ended(hoF2tLater),
-    [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: "Antigravity CLI heard nothing from its model for 15 minutes with no tool running: its process was ended" } }],
+    [{ type: "turnEnded", outcome: { kind: "failed", reason: "network", message: "Antigravity CLI heard nothing from its model for 15 minutes with no tool running: its process was ended", silent: true } }],
     "false->true handover stalls at 15m without stalled: true after bg1 ends",
   );
 });
@@ -1103,6 +1739,7 @@ test("non-agy ACP session keeps 15-minute stall timeout and omits stalled flag s
     assert.equal(outcome.kind, "failed");
     assert.equal(outcome.reason, "network");
     assert.equal("stalled" in outcome, false, "non-agy stall must not set stalled: true");
+    assert.equal(outcome.kind === "failed" && outcome.silent, true, "left to a person, never tried again by itself");
     assert.match(outcome.message, /15 minutes/);
   } finally {
     await plainDriver.shutdown();
@@ -1501,6 +2138,35 @@ test("a borrowed Google account: a process opens on a sign-in lent anew once the
   await assert.rejects(away.open({ ...options, profile }, () => {}), /未能借出/);
 });
 
+test("a borrowed Google account whose host cannot be asked yet (the mesh not attached) opens at once on a sign-in that lasts long enough, lent anew behind it; one about to run out still waits", async () => {
+  const { options } = setup();
+  const profile = { ...options.profile, access: { kind: "subscription" }, share: { borrowed: true, host: "h", id: "sh" } };
+  const signIn = (minutes: number) => JSON.stringify({ token: { access_token: `a${minutes}`, expiry: new Date(Date.now() + minutes * 60_000).toISOString() }, auth_method: "consumer" });
+  // (the host's answer never comes while the mesh is not there)
+  let asked = 0;
+  let answer: ((ms: number) => void) | null = null;
+  const driver = new AgyDriver({ data, lent: { borrowed: () => true, reachable: () => false, write: (p) => {
+    asked++;
+    return new Promise<number>((resolve) => (answer = (ms) => { writeFileSync(agyToken(p.home), signIn(55)); resolve(ms); }));
+  } } });
+  drivers.push(driver);
+  mkdirSync(join(geminiDir(profile.home), "antigravity-cli"), { recursive: true });
+  writeFileSync(agyToken(profile.home), signIn(20));
+  const session = await driver.open({ ...options, profile }, () => {});
+  assert.equal(asked, 1, "lent anew behind it");
+  assert.equal(JSON.parse(readFileSync(agyToken(profile.home), "utf8")).token.access_token, "a20", "opened on the one it had");
+  await session.dispose();
+  answer!(Date.now() + 55 * 60_000);
+  // 3 minutes left: too little to start on, so its opening waits on the host as before.
+  writeFileSync(agyToken(profile.home), signIn(3));
+  let opened = false;
+  const opening = driver.open({ ...options, profile }, () => {}).then((s) => { opened = true; return s; });
+  await until(() => asked === 2);
+  assert.equal(opened, false, "waits on its host");
+  answer!(Date.now() + 55 * 60_000);
+  await (await opening).dispose();
+});
+
 test("steering mid-turn injects a prompt, completes once on the steered prompt, and keeps both prompts' usage", async () => {
   const { options, events, driver } = setup();
   const s = await driver.open({ ...options, model: "gemini-3.1-pro" }, (e) => events.push(e));
@@ -1589,6 +2255,7 @@ test("the Antigravity catalog reports the plan and groups thinking levels by mod
       setSessionProfile: () => {},
       lastTurn: () => ({ endedAt: 1000 }),
       recentlyCompacted: () => false,
+      capAdmitted: () => null,
       compactionsReady: () => false,
       lastContexts: () => [],
       compactionPoints: () => new Map(),
@@ -2074,7 +2741,7 @@ test("which profiles run it, and none of the machine's Google accounts", (t) => 
 test("a Google account: signed in in its terminal interface (the way chosen, Google's page relayed, the code pasted back), in the profile's files; then checked, and its sessions run on it", { skip: process.platform === "win32" && "no terminal to sign in in" }, async () => {
   const home = join(data, "google");
   const dump = join(data, "google-dump");
-  const env = { ...process.env, PATH: fake, FAKE_DUMP: dump, GEMINI_API_KEY: "machine-key", SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 22" } as Record<string, string>;
+  const env = { ...process.env, PATH: fake, FAKE_DUMP: dump, AGY_UNIFIED_LOGIN: "1", GEMINI_API_KEY: "machine-key", SSH_CONNECTION: "10.0.0.1 22 10.0.0.2 22" } as Record<string, string>;
   const logins = new LoginManager(data, { claude: "claude", codex: "codex", agy: "agy" }, () => env);
   const wait = async (state: LoginState) => until(() => logins.get("g")?.state === state);
   const check = () => checkProfile({ runtime: "agy", kind: "subscription", key: "", via: {}, home, env, machine: false, lang: "en" });
@@ -2084,9 +2751,11 @@ test("a Google account: signed in in its terminal interface (the way chosen, Goo
     await wait("needs_code");
     assert.match(logins.get("g")!.url ?? "", /^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?.*redirect_uri=https%3A%2F%2Fantigravity\.google%2Foauth-callback/);
     const run = JSON.parse(readFileSync(dump, "utf8").trim().split("\n").at(-1)!);
+    assert.equal(run.unifiedLogin, "0");
     // Its HOME an empty directory of its own (its sign-in copied into the profile's agy/ once done), its sign-in kept in a
     // file there (AGY_FILE_TOKENS), its question to the terminal answered; none of the machine's keys.
     assert.deepEqual([run.args, run.home, run.remote, run.key, run.fileTokens, run.forceFileTokens], [[], run.home, null, null, AGY_FILE_TOKENS.SSH_CLIENT, AGY_FILE_TOKENS.AGY_CLI_FORCE_FILE_TOKEN_STORAGE]);
+    assert.equal(run.updates, "true");
     // (its run and its manager's mark: one before it, or another manager's with the same run, is not taken for it)
     const g1 = join(data, "run", "agy-login", "g-1-");
     assert.ok(run.home.startsWith(g1) && /^[0-9a-f]{8}$/.test(run.home.slice(g1.length)), run.home);
@@ -2106,6 +2775,7 @@ test("a Google account: signed in in its terminal interface (the way chosen, Goo
   const { options, driver } = setup();
   const signed = { ...options, profile: { ...options.profile, home, access: { kind: "subscription" } } };
   assert.equal(agyEnv(signed).GEMINI_API_KEY, undefined);
+  assert.equal(agyEnv({ ...signed, profile: { ...signed.profile, env: { AGY_UNIFIED_LOGIN: "1" } } }).AGY_UNIFIED_LOGIN, "1");
   const s = await driver.open(signed, () => {});
   await s.dispose();
 });
@@ -2113,13 +2783,15 @@ test("a Google account: signed in in its terminal interface (the way chosen, Goo
 test("a company's Google account: signed in by Google Cloud's way, its licence chosen, not done on its first file with only a token", { skip: process.platform === "win32" && "no terminal to sign in in" }, async () => {
   const home = join(data, "company");
   const dump = join(data, "company-dump");
-  const env = { ...process.env, PATH: fake, FAKE_DUMP: dump, FAKE_AGY_LICENSES: "1" } as Record<string, string>;
+  const env = { ...process.env, PATH: fake, FAKE_DUMP: dump, AGY_UNIFIED_LOGIN: "1", FAKE_AGY_LICENSES: "1" } as Record<string, string>;
   const logins = new LoginManager(data, { claude: "claude", codex: "codex", agy: "agy" }, () => env);
   const wait = async (state: LoginState) => until(() => logins.get("c")?.state === state);
   try {
     await logins.start({ id: "c", runtime: "agy", home, enterprise: true }, "en");
     await wait("needs_code");
     assert.match(logins.get("c")!.url ?? "", /^https:\/\/accounts\.google\.com\/o\/oauth2\/auth\?/);
+    const run = JSON.parse(readFileSync(dump, "utf8").trim().split("\n").at(-1)!);
+    assert.equal(run.unifiedLogin, "0");
     await logins.submitCode("c", "4/0Ab-company", "en");
     await wait("done");
     // Its second way (the arrow down, then Enter), Continue with Google Cloud, the code, then its licence.
@@ -2390,6 +3062,7 @@ test("signed in again over a sign-in there is (a person's and a company's): `agy
       await logins.start({ id: "a", runtime: "agy", home, ...(enterprise ? { enterprise } : {}) }, "en");
       await wait("needs_code");
       const run = JSON.parse(readFileSync(dump, "utf8").trim().split("\n").at(-1)!);
+      assert.equal(run.unifiedLogin, "0");
       assert.equal(run.fileTokens, AGY_FILE_TOKENS.SSH_CLIENT);
       assert.equal(run.forceFileTokens, AGY_FILE_TOKENS.AGY_CLI_FORCE_FILE_TOKEN_STORAGE);
       assert.ok(run.home.startsWith(join(data, "run", "agy-login")), run.home);
@@ -2537,6 +3210,40 @@ test("a company's sign-in that `agy` refuses after its code ends at once saying 
   }
 });
 
+test("a sign-in menu this station does not answer (`agy`'s unified one, or a plan asked after its code) fails at once saying what it shows, its clock never moved, its HOME gone", { skip: process.platform === "win32" && "no terminal to sign in in" }, async () => {
+  const time = testClock();
+  const left = join(data, "run", "agy-login");
+  const stages = (id: string) => (existsSync(left) ? readdirSync(left).filter((n) => n.startsWith(`${id}-`)) : []);
+  const [prefix, suffix] = tr("en", "station.login.agyUnsupportedMenu", { screen: "\u0000" }).split("\u0000");
+  for (const [id, mode, enterprise, shown] of [
+    ["um", "menu", false, /Sign in to your account.*Continue with Google.*Use enterprise SSO/],
+    ["ue", "menu", true, /Sign in to your account.*Use enterprise SSO/],
+    ["up", "plan", false, /Select a plan:/],
+    ["uf", "plan-for", false, /Select a plan for lin@example\.com:/],
+  ] as const) {
+    const env = { ...process.env, PATH: fake, FAKE_DUMP: join(data, `${id}-dump`), FAKE_AGY_UNIFIED: mode } as Record<string, string>;
+    const logins = new LoginManager(data, { claude: "claude", codex: "codex", agy: "agy" }, () => env, time.clock);
+    try {
+      await logins.start({ id, runtime: "agy", home: join(data, id), enterprise }, "en");
+      if (mode !== "menu") {
+        await until(() => logins.get(id)?.state === "needs_code");
+        await logins.submitCode(id, "4/0Ab-plan", "en");
+      }
+      await until(() => logins.get(id)?.state === "failed");
+      const error = logins.get(id)!.error ?? "";
+      assert.ok(error.startsWith(prefix) && error.endsWith(suffix), error);
+      const screen = error.slice(prefix.length, error.length - suffix.length);
+      assert.match(screen, shown);
+      assert.ok([...screen].length <= 301, screen);
+      // (no sign-in written in the profile)
+      assert.equal(existsSync(agyToken(join(data, id))), false);
+      await until(() => stages(id).length === 0);
+    } finally {
+      await logins.close();
+    }
+  }
+});
+
 test("a Google account's tier, as people know its plan; a sign-in's file whole only with a company's licence or project; renewed and lent with what it holds", async () => {
   const plans = [
     ["free-tier", "Free"],
@@ -2579,9 +3286,20 @@ test("a Google account's tier, as people know its plan; a sign-in's file whole o
   assert.deepEqual(JSON.parse(agyLentFile({ token: { access_token: "a", refresh_token: "r" }, email: null, auth_method: null })), { token: { access_token: "a" }, auth_method: "consumer" });
   // Renewed by `agy models`, which writes back its token alone: the company's project and tier kept.
   const home = join(data, "renew-company");
+  const renewDump = join(data, "renew-company.dump");
   mkdirSync(join(geminiDir(home), "antigravity-cli"), { recursive: true });
   writeFileSync(agyToken(home), JSON.stringify({ ...stored, token: { access_token: "old", refresh_token: "r", expiry: "2020-01-01T00:00:00Z" } }));
-  await agyRenew(home, join(fileURLToPath(new URL("./fake", import.meta.url)), "agy"));
+  const prevDump = process.env.FAKE_DUMP;
+  process.env.FAKE_DUMP = renewDump;
+  try {
+    await agyRenew(home, join(fileURLToPath(new URL("./fake", import.meta.url)), "agy"));
+  } finally {
+    if (prevDump === undefined) delete process.env.FAKE_DUMP; else process.env.FAKE_DUMP = prevDump;
+  }
+  const renewEnv = JSON.parse(readFileSync(renewDump, "utf8").trim().split("\n")[0]!);
+  assert.equal(renewEnv.home, join(agyHome(home), "renewing"));
+  assert.equal(renewEnv.userProfile, join(agyHome(home), "renewing"));
+  assert.equal(renewEnv.updates, "true");
   const renewed = JSON.parse(readFileSync(agyToken(home), "utf8"));
   assert.deepEqual([renewed.token.access_token, renewed.token.refresh_token, renewed.project_id, renewed.region, renewed.user_tier, renewed.tier_display_name], ["renewed", "r", "p", "us-central1", "gcp-ge-ultra-tier", "Gemini Enterprise Ultra"]);
 });
@@ -2599,7 +3317,7 @@ test("a Google account's sign-in: refused at once where there is no terminal; wi
   }
   const q = await checkQuota({ id: "p", runtime: "agy", home: join(data, "no-signin"), access: { kind: "subscription" } } as never, {}, undefined, undefined, "en");
   assert.deepEqual([q.state, q.detail], ["unavailable", tr("en", "station.quota.signInExpired")]);
-  assert.equal(loginCommand("agy", "/h"), `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 SSH_CLIENT='${AGY_FILE_TOKENS.SSH_CLIENT}' HOME=/h/agy agy`);
+  assert.equal(loginCommand("agy", "/h"), `AGY_UNIFIED_LOGIN=0 AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 SSH_CLIENT='${AGY_FILE_TOKENS.SSH_CLIENT}' HOME=/h/agy agy`);
 });
 
 test("an Antigravity CLI account's Gemini and Claude / GPT windows weigh only on their own models in the pool", () => {
@@ -2629,6 +3347,7 @@ test("an Antigravity CLI account's Gemini and Claude / GPT windows weigh only on
       },
       lastTurn: () => ({ endedAt: 1000 }),
       recentlyCompacted: () => false,
+      capAdmitted: () => null,
       compactionsReady: () => false,
       lastContexts: () => [],
       compactionPoints: () => new Map(),
@@ -2712,6 +3431,7 @@ function agyPool(models: string[]) {
       },
       lastTurn: () => ({ endedAt: 1000 }),
       recentlyCompacted: () => t.compacted,
+      capAdmitted: () => null,
       compactionsReady: () => false,
       lastContexts: () => [],
       compactionPoints: () => new Map(),
@@ -3175,6 +3895,7 @@ test("a Claude session at max effort crossing runtimes to Antigravity CLI lands 
       ranIn: () => {},
       lastTurn: () => ({ endedAt: 1000 }),
       recentlyCompacted: () => false,
+      capAdmitted: () => null,
       compactionsReady: () => false,
       lastContexts: () => [],
       compactionPoints: () => new Map(),
@@ -3574,6 +4295,7 @@ test("agy subscription falls back to google-vertex when spent (notifying billedF
       },
       lastTurn: () => ({ endedAt: 1000 }),
       recentlyCompacted: () => false,
+      capAdmitted: () => null,
       compactionsReady: () => false,
       lastContexts: () => [],
       compactionPoints: () => new Map(),
@@ -3646,6 +4368,7 @@ test("agy scopeSpent is not cleared by a near-exhausted or unavailable quota pol
       },
       lastTurn: () => ({ endedAt: 1000 }),
       recentlyCompacted: () => false,
+      capAdmitted: () => null,
       compactionsReady: () => false,
       lastContexts: () => [],
       compactionPoints: () => new Map(),
@@ -4001,9 +4724,14 @@ test("Antigravity subscription empty catalog surfaces invalid_grant or verificat
     return { ...built, options: { ...built.options, profile: subProfile } };
   };
 
-  // 1. Revoked OAuth token (`invalid_grant`): fails immediately as auth, never retries AGY_CATALOG_RETRY_MS.
+  // 1. Revoked OAuth token (`invalid_grant`): fails immediately as auth, never retries AGY_CATALOG_RETRY_MS. What its
+  // `agy -p /usage` left running (its updater) ends with it, the probe ended as a group (FB-152).
+  const childFifo = join(data, "probe-child.fifo");
+  spawnSync("mkfifo", [childFifo]);
+  const childGone = fifoClosed(childFifo);
   const revoked = mkSub({
     FAKE_AGY_OFFLINE: "100",
+    FAKE_AGY_CHILD: childFifo,
     FAKE_AGY_USAGE_ERROR: 'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": oauth2: "invalid_grant" "Bad Request"',
   });
   const time1 = testClock();
@@ -4020,6 +4748,15 @@ test("Antigravity subscription empty catalog surfaces invalid_grant or verificat
   assert.equal(classifyFailure((err1 as Error).message), "auth");
   assert.equal(failureOf((err1 as Error).message), "auth");
   assert.equal(isNonSessionOpenError(err1), true);
+  const usageLine = readFileSync(revoked.dump, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l))
+    .find((l) => Array.isArray(l.args) && l.args.includes("/usage"));
+  assert.equal(usageLine?.home, agyHome(revoked.options.profile.home));
+  assert.equal(usageLine?.userProfile, agyHome(revoked.options.profile.home));
+  assert.equal(usageLine?.updates, "true");
+  await childGone;
 
   // 2. Account verification gate (`Verify your account`): fails immediately with verification link, no retries.
   const verifyUrl = "https://accounts.google.com/v3/signin/continue?plt=test-token";
@@ -4241,7 +4978,7 @@ test("agyIsConsumerToken, agyHasCustomUpstreamEnv, agyVersionSupportsProxy, and 
   assert.equal(startNoSock.agyProxyUrl, null, "proxy must stay off when <data>/run/mcp.sock is not listening");
   assert.equal(startNoSock.nodeDebug, "http", "diagnostic env preserved when proxy is inactive");
   const openNoSock = readFileSync(`${noSockSub.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
-  assert.equal(openNoSock?.params?.mcpServers?.[0]?.url, noSockSub.options.mcpUrl);
+  assert.equal(openNoSock?.params?.mcpServers?.[0]?.url, `${noSockSub.options.mcpUrl}/core`);
   await sNoSock.dispose();
 
   if (process.platform !== "win32") {
@@ -4289,7 +5026,7 @@ test("agyIsConsumerToken, agyHasCustomUpstreamEnv, agyVersionSupportsProxy, and 
     assert.equal(startNoBin.nodeDebug, "http", "diagnostic env preserved when binary is absent");
     assert.equal(existsSync(`${noBinSub.dump}.version`), false, "agy --version must NOT be probed when binary is absent");
     const openNoBin = readFileSync(`${noBinSub.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
-    assert.equal(openNoBin?.params?.mcpServers?.[0]?.url, noBinSub.options.mcpUrl, "fail-open keeps HTTP MCP URL");
+    assert.equal(openNoBin?.params?.mcpServers?.[0]?.url, `${noBinSub.options.mcpUrl}/core`, "fail-open keeps HTTP MCP URL");
     await sNoBin.dispose();
 
     const proxyDriver = new AgyDriver({ data, upstreamProxy: true, proxyBinary: testProxyBin });
@@ -4308,7 +5045,7 @@ test("agyIsConsumerToken, agyHasCustomUpstreamEnv, agyVersionSupportsProxy, and 
     assert.equal(existsSync(`${defaultOff.dump}.version`), false, "agy --version must NOT be probed when agyFastReset is unset");
     assert.equal(existsSync(join(data, "run", "agy-state", runnerId("agy", defaultOff.options.key))), false, "direct launch must not eagerly mkdir proxy stateDir");
     const openDefaultOff = readFileSync(`${defaultOff.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
-    assert.equal(openDefaultOff?.params?.mcpServers?.[0]?.url, defaultOff.options.mcpUrl, "default off keeps HTTP MCP URL");
+    assert.equal(openDefaultOff?.params?.mcpServers?.[0]?.url, `${defaultOff.options.mcpUrl}/core`, "default off keeps HTTP MCP URL");
     await sDefaultOff.dispose();
 
     // 1. Turned on (`agyFastReset: true`): consumer subscription wraps with `stillfail-station-pion agy-upstream-proxy`,
@@ -4340,6 +5077,7 @@ test("agyIsConsumerToken, agyHasCustomUpstreamEnv, agyVersionSupportsProxy, and 
       const rpcs = readFileSync(`${sub.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l));
       const openRpc = rpcs.find((r) => r.method === "session/new");
       assert.equal(openRpc?.params?.mcpServers?.[0]?.url, expectedUnixUrl, "session/new must route station MCP over unix://<data>/run/mcp.sock");
+      assert.deepEqual(openRpc?.params?.mcpServers?.[0]?.headers?.[1], { name: MCP_SCOPE_HEADER, value: "core" }, "stillfail names its scope over unix://");
       assert.equal(statSync(mcpSocket(data)).mode & 0o777, 0o600);
       assert.equal(s1.toolsUrl, sub.options.mcpUrl, "toolsUrl continues tracking the station HTTP MCP URL");
       const sid1 = s1.id();
@@ -4392,7 +5130,7 @@ test("agyIsConsumerToken, agyHasCustomUpstreamEnv, agyVersionSupportsProxy, and 
       assert.equal(startToggledOff.nodeDebug, "http", "diagnostic env preserved when agyFastReset is toggled off");
       assert.equal(existsSync(`${toggledOff.dump}.version`), false, "agy --version must NOT be probed when agyFastReset is false");
       const openToggledOff = readFileSync(`${toggledOff.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
-      assert.equal(openToggledOff?.params?.mcpServers?.[0]?.url, toggledOff.options.mcpUrl, "toggled off restores HTTP MCP URL");
+      assert.equal(openToggledOff?.params?.mcpServers?.[0]?.url, `${toggledOff.options.mcpUrl}/core`, "toggled off restores HTTP MCP URL");
       await sToggledOff.dispose();
     } else {
       assert.equal(start1.agyProxyUrl, null, "Windows falls back directly to agy");
@@ -4407,7 +5145,7 @@ test("agyIsConsumerToken, agyHasCustomUpstreamEnv, agyVersionSupportsProxy, and 
       assert.equal(startU.agyProxyUrl, null, `unverified agy version ${ver} must skip proxy`);
       assert.equal(startU.nodeDebug, "http", `diagnostic env must stay intact when proxy is inactive (${ver})`);
       const openU = readFileSync(`${unver.dump}.rpc`, "utf8").trim().split("\n").map((l) => JSON.parse(l)).find((r) => r.method === "session/new");
-      assert.equal(openU?.params?.mcpServers?.[0]?.url, unver.options.mcpUrl, "direct agy uses station HTTP MCP URL");
+      assert.equal(openU?.params?.mcpServers?.[0]?.url, `${unver.options.mcpUrl}/core`, "direct agy uses station HTTP MCP URL");
       await su.dispose();
     }
 
@@ -5082,4 +5820,86 @@ test("Antigravity open() retries consumer subscriptions on AGY_CATALOG_RETRY_MS 
 
   // Sanity: AgyNoExperiments classifies as network when thrown directly.
   assert.equal(failureOf(new AgyNoExperiments().message), "network");
+});
+
+test("agy handover preserves elapsed silence budget, fatal notice hang ends in 15s as auth, and expired-lease stall classifies as auth", async () => {
+  const time = testClock();
+  const driver = new AgyDriver({ data, clock: time.clock });
+  drivers.push(driver);
+  const ended = (ev: RuntimeEvent[]) => ev.filter((e): e is Extract<RuntimeEvent, { type: "turnEnded" }> => e.type === "turnEnded");
+  const closed = (ev: RuntimeEvent[]) => ev.some((e) => e.type === "closed");
+  const heardDelta = (ev: RuntimeEvent[], text: string) => ev.some((e) => e.type === "live" && e.event.kind === "delta" && e.event.text.includes(text));
+
+  // 1. Handover mid-silent-turn subtracts already-elapsed silence instead of resetting the 15-minute stall budget.
+  const ho = setup();
+  const sHo = await driver.open(ho.options, (e) => ho.events.push(e));
+  await sHo.prompt("deaf");
+  await until(() => heardDelta(ho.events, "first "));
+  await settle(5);
+  const preElapsed = 10 * 60_000;
+  await time.adjust(preElapsed);
+  await settle(20);
+  assert.deepEqual(ended(ho.events), [], "still alive after 10m of silence before handover");
+  await driver.freeze();
+  const snap = sHo.snapshot();
+  assert.equal(typeof snap.silentSince, "number", "snapshot persists silentSince on busy silent turn");
+  sHo.detach();
+  await allLeft();
+  const next = new AgyDriver({ data, clock: time.clock });
+  drivers.push(next);
+  const hoLater: RuntimeEvent[] = [];
+  await next.adopt(ho.options, snap, (e) => hoLater.push(e));
+  await settle(5);
+  await time.adjust(ACP_STALL_MS - preElapsed - 1);
+  await settle(20);
+  assert.deepEqual(ended(hoLater), [], "still alive 1 ms before remaining 5m ceiling");
+  await time.adjust(1);
+  await until(() => closed(hoLater));
+  assert.equal(ended(hoLater).length, 1);
+  const hoOutcome = ended(hoLater)[0]!.outcome;
+  assert.equal(hoOutcome.kind, "failed");
+  if (hoOutcome.kind === "failed") {
+    assert.equal(hoOutcome.reason, "network");
+    assert.equal(hoOutcome.silent, true);
+  }
+
+  // 2. Fatal `⚠ agent executor error: ... oauth2: token expired` that hangs without replying to session/prompt
+  //    ends in AGY_TERMINAL_NOTICE_GRACE_MS (15s) and classifies as `auth` instead of waiting 15m as `network, silent`.
+  const oauthHang = setup();
+  const sOauth = await driver.open(oauthHang.options, (e) => oauthHang.events.push(e));
+  await sOauth.prompt("oauth2-expired-hang");
+  await until(() => heardDelta(oauthHang.events, "oauth2: token expired"));
+  await settle(5);
+  await time.adjust(AGY_TERMINAL_NOTICE_GRACE_MS - 1);
+  await settle(20);
+  assert.deepEqual(ended(oauthHang.events), [], "still alive 1 ms before AGY_TERMINAL_NOTICE_GRACE_MS");
+  await time.adjust(1);
+  await until(() => closed(oauthHang.events));
+  assert.equal(ended(oauthHang.events).length, 1);
+  const oauthOutcome = ended(oauthHang.events)[0]!.outcome;
+  assert.equal(oauthOutcome.kind, "failed");
+  if (oauthOutcome.kind === "failed") {
+    assert.equal(oauthOutcome.reason, "auth", "fatal oauth2 notice hang must classify as auth");
+    assert.match(oauthOutcome.message, /oauth2: token expired and refresh token is not set/);
+    assert.equal("silent" in oauthOutcome, false, "real auth failure must not be marked silent");
+  }
+
+  // 3. Silent stall on an already-expired borrowed lease classifies as `auth` so actors trigger borrowed-lease reopen.
+  const lentStall = setup();
+  const sLent = await driver.open(lentStall.options, (e) => lentStall.events.push(e));
+  sLent.signInUntil = Date.now() - 60_000;
+  sLent.signInOpenedAt = Date.now() - 3_600_000;
+  await sLent.prompt("deaf");
+  await until(() => heardDelta(lentStall.events, "first "));
+  await settle(5);
+  await time.adjust(ACP_STALL_MS);
+  await until(() => closed(lentStall.events));
+  assert.equal(ended(lentStall.events).length, 1);
+  const lentOutcome = ended(lentStall.events)[0]!.outcome;
+  assert.equal(lentOutcome.kind, "failed");
+  if (lentOutcome.kind === "failed") {
+    assert.equal(lentOutcome.reason, "auth", "silent stall on expired borrowed lease must classify as auth");
+    assert.equal(lentOutcome.message, "Antigravity CLI sign-in expired");
+    assert.equal("silent" in lentOutcome, false);
+  }
 });

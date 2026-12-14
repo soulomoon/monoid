@@ -2,17 +2,18 @@
 // What the app carries of still.fail's other sources, held to them (the MoonBit app's scripts/strings and
 // scripts/webassets.py, retired with it):
 //   - the words: each package's five tables (packages/sfbase and packages/settings, src/00_init_order.pion), one
-//     string each beside the keys they share (`words_keys`, `\u{1e}` between keys, in their UTF-8 bytes' order: a key is
-//     found by halving them): `zh_packed`, `en_packed`,
-//     `zh_tw_packed`, `ja_packed`, `ko_packed` say each key's words in its order, `\u{1e}` between keys and a count's
-//     of one after `\u{1f}` where its language has one (each key written once for all five, unpacked only as its
-//     language is first said: sfbase's and settings' `lazy_words_table`). Each key's words are what
-//     client/i18n/catalog/<lang> says (a count's: its `other`, then its `one`). A word is added by adding its key to
-//     `words_keys` (this writes its words in the five), and changed in the catalog alone. A key of the catalog that the
-//     app's or pion/ui's sources name as a string and the tables it is looked up in lack fails it (the app would show
-//     the key itself): `sf::t` looks in both packages' tables, what settings' own `tr`, `fill`, `fill_named`, `said`,
-//     `said_in`, `localized` and `localized_in` are given in settings' alone (a key they get by a name is held to
-//     both). A key put together as it runs is not seen here.
+//     string each beside the keys they share (`words_keys`, in their UTF-8 bytes' order: a key is found by halving
+//     them): `zh_packed`, `en_packed`, `zh_tw_packed`, `ja_packed`, `ko_packed` say each key's words in its order, and a
+//     count's of one after `\u{1f}` where its language has one (each key written once for all five, unpacked only as
+//     its language is first said: sfbase's and settings' `lazy_words_table`). Each of the six is written one entry a
+//     line, each ended by `\u{1e}` and joined by `+`, closed by a line `""` (pionc folds them into one string), so two
+//     changes that add different keys touch different lines and merge as they are. Each key's words are what
+//     client/i18n/catalog/<lang> says (a count's: its `other`, then its `one`). A word is added by adding its key's line
+//     to `words_keys` (this writes its words in the five), and changed in the catalog alone. A key of the catalog that
+//     the app's or pion/ui's sources name as a string and the tables it is looked up in lack fails it (the app would
+//     show the key itself): `sf::t` looks in both packages' tables, what settings' own `tr`, `fill`, `fill_named`,
+//     `said`, `said_in`, `localized` and `localized_in` are given in settings' alone (a key they get by a name is held
+//     to both). A key put together as it runs is not seen here.
 //   - the web's own files a page of the app's carries (packages/sfbase/src/00_init_order.pion, each as `#|` lines):
 //     viz_css web/src/viz/viz.css, viz_bridge web/src/viz/bridge.js, viz_components web/src/viz/components.js,
 //     page_js pion/app/assets/preview/page.js, viz_icons design/icons/*.svg (each one's inside by its name, as JSON).
@@ -99,16 +100,32 @@ function unquote(s, i) {
 const body = (s) =>
   s.replace(/[\\"\n\t\r\u{1e}\u{1f}]/gu, (c) => ({ "\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r", "\u{1e}": "\\u{1e}", "\u{1f}": "\\u{1f}" })[c]);
 
-// a string's line (`let <ident> : String = "…"`): its words, or undefined when the line is not there; `whole` when the
-// literal ends the line (nothing put after it)
-const stringAt = (ls, ident) => {
-  const pre = `let ${ident} : String = "`;
-  const at = ls.findIndex((l) => l.startsWith(pre));
-  if (at < 0) return [at, undefined, false];
-  const [text, end] = unquote(ls[at], pre.length);
-  return [at, text, end === ls[at].length];
+// A table (`let <ident> : String =`, then each entry's line `"<entry>\u{1e}" +`, then a line `""`): `at` its
+// declaration's line (-1: none), `end` its `""` line (-1: none after it but entry lines), `entries` each line's entry,
+// undefined where a line between is not one entry so (`bad`: the first such line).
+const ENTRY_END = '\\u{1e}" +';
+const tableAt = (ls, ident) => {
+  const at = ls.indexOf(`let ${ident} : String =`);
+  if (at < 0) return { at, end: -1 };
+  let end = at + 1;
+  while (end < ls.length && ls[end] !== '""' && ls[end].startsWith('"')) end++;
+  if (ls[end] !== '""') return { at, end: -1 };
+  const entries = [];
+  for (let i = at + 1; i < end; i++) {
+    const l = ls[i];
+    let entry;
+    if (l.endsWith(ENTRY_END)) {
+      try {
+        const [text, after] = unquote(l, 1);
+        if (after === l.length - 2 && text.endsWith("\u{1e}") && !text.slice(0, -1).includes("\u{1e}")) entry = text.slice(0, -1);
+      } catch {}
+    }
+    if (entry === undefined) return { at, end, bad: i };
+    entries.push(entry);
+  }
+  return { at, end, entries };
 };
-// whether the declaration at `at` goes on past its line: the next line that is not blank or a comment starts no
+// whether the declaration ending at `at` goes on past its line: the next line that is not blank or a comment starts no
 // declaration of its own (Pion reads a `+ "…"` there as more of the string)
 const DECL = /^(let |pub |fn |struct |enum |type |impl |trait |import |const |#)/;
 const continues = (ls, at) => {
@@ -116,8 +133,7 @@ const continues = (ls, at) => {
   while (i < ls.length && (ls[i].trim() === "" || ls[i].trimStart().startsWith("//"))) i++;
   return i < ls.length && !DECL.test(ls[i]);
 };
-const writeString = (ident, text) => `let ${ident} : String = "${body(text)}"`;
-const split = (text, sep) => (text === "" ? [] : text.split(sep));
+const writeTable = (ident, entries) => [`let ${ident} : String =`, ...entries.map((e) => `"${body(e)}\\u{1e}" +`), '""'];
 const byBytes = (a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 
 const cats = new Map(LANGS.map(([, dir]) => [dir, catalog(dir)]));
@@ -139,11 +155,12 @@ const tableKeys = new Map();
 for (const pkg of PACKAGES) {
   const rel = `${pkg}/src/00_init_order.pion`;
   const ls = lines(rel);
-  const [keysAt, keysText, keysWhole] = stringAt(ls, "words_keys");
-  if (keysText === undefined) { fatal.push(`${rel}: no words_keys`); continue; }
-  if (!keysWhole) { fatal.push(`${rel}: words_keys is more than one string literal`); continue; }
-  if (continues(ls, keysAt)) { fatal.push(`${rel}: words_keys continues on the next line`); continue; }
-  let keys = split(keysText, "\u{1e}");
+  const shape = (ident) => `${ident} is not one entry a line (\`"<entry>\\u{1e}" +\`) closed by a line \`""\``;
+  const kt = tableAt(ls, "words_keys");
+  if (kt.at < 0) { fatal.push(`${rel}: no words_keys (a line \`let words_keys : String =\`)`); continue; }
+  if (kt.entries === undefined) { fatal.push(`${rel}:${(kt.bad ?? kt.at) + 1}: ${shape("words_keys")}`); continue; }
+  if (continues(ls, kt.end)) { fatal.push(`${rel}: words_keys continues on the next line`); continue; }
+  let keys = kt.entries;
   const seen = new Set();
   for (const k of keys) {
     if (k === "" || /[\u{1e}\u{1f}]/u.test(k) || seen.has(k)) fatal.push(`${rel}: words_keys says ${JSON.stringify(k)} (each key once, not empty)`);
@@ -153,14 +170,14 @@ for (const pkg of PACKAGES) {
   const ordered = [...keys].sort(byBytes);
   if (ordered.some((k, i) => k !== keys[i])) {
     problems.push(`${rel}: words_keys is not in its keys' byte order`);
-    ls[keysAt] = writeString("words_keys", ordered.join("\u{1e}"));
+    ls.splice(kt.at, kt.end + 1 - kt.at, ...writeTable("words_keys", ordered));
     keys = ordered;
   }
   tableKeys.set(pkg, seen);
   for (const [ident, dir] of LANGS) {
-    const [at, have] = stringAt(ls, `${ident}_packed`);
-    if (at < 0) { fatal.push(`${rel}: no ${ident}_packed`); continue; }
-    if (continues(ls, at)) { fatal.push(`${rel}: ${ident}_packed continues on the next line`); continue; }
+    const t = tableAt(ls, `${ident}_packed`);
+    if (t.at < 0 || t.end < 0) { fatal.push(`${rel}: no ${ident}_packed (a line \`let ${ident}_packed : String =\`, closed by a line \`""\`)`); continue; }
+    if (continues(ls, t.end)) { fatal.push(`${rel}: ${ident}_packed continues on the next line`); continue; }
     const cat = cats.get(dir);
     const want = [];
     for (const k of keys) {
@@ -171,13 +188,12 @@ for (const pkg of PACKAGES) {
       if (/[\u{1e}\u{1f}]/u.test(w + (one ?? ""))) { fatal.push(`client/i18n/catalog/${dir}: ${k}'s words hold U+001E or U+001F`); continue; }
       want.push(one === undefined ? w : w + "\u{1f}" + one);
     }
-    const text = want.join("\u{1e}");
-    const line = writeString(`${ident}_packed`, text);
-    if (line !== ls[at]) {
-      const old = split(have, "\u{1e}");
+    const table = writeTable(`${ident}_packed`, want);
+    if (table.join("\n") !== ls.slice(t.at, t.end + 1).join("\n")) {
+      const old = t.entries ?? [];
       const differ = keys.filter((_, i) => old[i] !== want[i]).slice(0, 5);
       problems.push(`${rel}: ${ident}_packed is not what client/i18n/catalog/${dir} says${differ.length ? ` (${differ.join(", ")}…)` : ""}`);
-      ls[at] = line;
+      ls.splice(t.at, t.end + 1 - t.at, ...table);
     }
   }
 }
@@ -192,7 +208,16 @@ function strings(src) {
   // (the open brackets: a call's name for its `(`, `\{` where a string's expression ends at its `}`)
   const open = [];
   const called = () => open.findLast((o) => o === "sf::t" || o === "sf::t_around" || OWN.has(o)) ?? "";
-  const lineAt = (i) => { let n = 1; for (let k = src.indexOf("\n"); k >= 0 && k < i; k = src.indexOf("\n", k + 1)) n++; return n; };
+  // (the line `i` is on, counted on from the last one asked: strings are said in order, so each \n is passed once)
+  let lineN = 1;
+  let lineK = src.indexOf("\n");
+  let lineFrom = 0;
+  const lineAt = (i) => {
+    if (i < lineFrom) [lineN, lineK] = [1, src.indexOf("\n")];
+    for (; lineK >= 0 && lineK < i; lineK = src.indexOf("\n", lineK + 1)) lineN++;
+    lineFrom = i;
+    return lineN;
+  };
   const say = (text, i) => { if (/^[\w.-]+$/.test(text)) out.push([text, lineAt(i), called()]); };
   let i = 0;
   // (from inside a string at `i`, begun there or gone on after an expression in it; `from` -1 in the second)

@@ -1,0 +1,157 @@
+// Real-SQLite tests for `session_detail` split table, triggers, TS<->Pion compatibility,
+// `history_sessions_to_read`, write-amplification isolation, and batched `maint_session_detail_migrate`.
+import "base_codec"
+import "effect"
+import "sqlite_shell"
+import "sql"
+import "store"
+
+fn sd_sq_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("session_detail_sqlite_test failed: " + msg)
+  }
+}
+
+fn sd_sq_json(s : String) -> base_codec::Json {
+  match base_codec::json_parse(s) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(e) => panic("bad json: " + e)
+  }
+}
+
+test "session_detail split table: TS write -> Pion read/no-refetch, Pion write -> session.detail NULL, triggers invalidate" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let h = pcb_ok(store::open_account_db(sh.sh, "sd-compat"))
+  let db = h.db
+  sd_sq_must(db.verified_tables.contains("session_detail"), "verified on open")
+
+  // 1. Simulate core-ts writing detail into session_detail while leaving session.detail NULL.
+  let summary_json = "{\"key\":\"s-ts\",\"turns\":2,\"workMs\":150}"
+  let detail_json = "{\"session\":{\"key\":\"s-ts\"},\"turns\":[{\"kind\":\"user\"},{\"kind\":\"agent\"}],\"jobs\":[{\"id\":\"j1\",\"status\":\"run\"}],\"threadIds\":[]}"
+  let _ = pcb_ok(db.run(
+    "INSERT INTO session (station, key, listed, ord, summary, detail) VALUES ('st1', 's-ts', 1, 0, ?, NULL)",
+    params=[base_codec::json_str(summary_json)],
+  ))
+  let _ = pcb_ok(db.run(
+    "INSERT INTO session_detail (station, key, detail) VALUES ('st1', 's-ts', ?)",
+    params=[base_codec::json_str(detail_json)],
+  ))
+
+  // Pion must see it as held (no re-fetch) and read full detail + jobs.
+  let to_read = store::history_sessions_to_read(db, "st1", ["s-ts"])
+  sd_sq_must(to_read.length() == 1 && to_read[0].0 == "s-ts" && !to_read[0].1, "core-ts session_detail must be seen as held without refetch")
+  let got = store::session_detail(db, "st1", "s-ts")
+  sd_sq_must(got.is_some(), "Pion reads core-ts session_detail")
+  let jobs = store::session_jobs(db, "st1", "s-ts")
+  sd_sq_must(match jobs { Some(js) => js.length() == 1; None => false }, "Pion session_jobs reads from session_detail")
+
+  // 2. Pion writes detail via session_detail_put -> lands in session_detail, session.detail stays NULL.
+  let put_ok = store::session_detail_put(db, "st1", "s-pion", sd_sq_json("{\"session\":{\"key\":\"s-pion\"},\"jobs\":[{\"id\":\"j2\"}],\"threads\":[]}"))
+  sd_sq_must(put_ok, "session_detail_put reports changed")
+  let inline_rows = pcb_ok(db.all("SELECT detail FROM session WHERE station = 'st1' AND key = 's-pion'"))
+  sd_sq_must(inline_rows.length() == 1 && sql::col_opt_text(inline_rows[0], 0).is_none(), "session.detail stays NULL on Pion write")
+  let split_rows = pcb_ok(db.all("SELECT detail FROM session_detail WHERE station = 'st1' AND key = 's-pion'"))
+  sd_sq_must(split_rows.length() == 1 && sql::col_opt_text(split_rows[0], 0).is_some(), "session_detail holds Pion payload")
+
+  // Idempotent re-write returns false.
+  let put_again = store::session_detail_put(db, "st1", "s-pion", sd_sq_json("{\"session\":{\"key\":\"s-pion\"},\"jobs\":[{\"id\":\"j2\"}],\"threads\":[]}"))
+  sd_sq_must(!put_again, "identical session_detail_put is no-op")
+
+  // Job patch in burst updates session_detail without writing session.detail.
+  let patched = pcb_ok(sql::Burst::new(db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
+    store::session_detail_job_in_burst(b, "st1", "s-pion", sd_sq_json("{\"id\":\"j3\",\"status\":\"ok\"}"))
+  }))
+  sd_sq_must(patched, "job patch succeeded")
+  let jobs_after = store::session_jobs(db, "st1", "s-pion")
+  sd_sq_must(match jobs_after { Some(js) => js.length() == 2; None => false }, "job patch visible in session_jobs")
+  let inline_after = pcb_ok(db.all("SELECT detail FROM session WHERE station = 'st1' AND key = 's-pion'"))
+  sd_sq_must(sql::col_opt_text(inline_after[0], 0).is_none(), "job patch leaves session.detail NULL")
+
+  // 3. Triggers: legacy UPDATE of session.detail invalidates session_detail; DELETE FROM session deletes session_detail.
+  let _ = pcb_ok(db.run("UPDATE session SET detail = '{\"legacy\":1}' WHERE station = 'st1' AND key = 's-ts'"))
+  let after_upd = pcb_ok(db.all("SELECT count(*) FROM session_detail WHERE station = 'st1' AND key = 's-ts'"))
+  sd_sq_must(sql::col_int(after_upd[0], 0) == 0, "session_detail_sync_upd clears stale session_detail")
+  let _ = pcb_ok(db.run("DELETE FROM session WHERE station = 'st1' AND key = 's-pion'"))
+  let after_del = pcb_ok(db.all("SELECT count(*) FROM session_detail WHERE station = 'st1' AND key = 's-pion'"))
+  sd_sq_must(sql::col_int(after_del[0], 0) == 0, "session_detail_sync_del removes session_detail on delete")
+
+  // 4. Re-opening on the same DB writes 0 DDL statements for session_detail.
+  let before_reopen = sh.ran.length()
+  let h2 = pcb_ok(store::open_account_db(sh.sh, "sd-compat"))
+  sd_sq_must(h2.db.verified_tables.contains("session_detail"), "verified on reopen")
+  for i in before_reopen..<sh.ran.length() {
+    let q = sh.ran[i]
+    if q.contains("CREATE TABLE IF NOT EXISTS session_detail") || q.contains("CREATE TRIGGER session_detail_sync_") {
+      panic("reopen recreated session_detail DDL: " + q)
+    }
+  }
+  sh.dispose()
+}
+
+test "session_detail summary updates never touch session_detail and maint migrates legacy rows in batches" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let h = pcb_ok(store::open_account_db(sh.sh, "sd-maint"))
+  let db = h.db
+
+  // Seed 5 legacy inline session.detail rows (simulating pre-upgrade DB).
+  for i in 0..<5 {
+    let k = "legacy-" + i.to_string()
+    let _ = pcb_ok(db.run(
+      "INSERT INTO session (station, key, listed, ord, summary, detail) VALUES ('st1', ?, 1, ?, ?, ?)",
+      params=[
+        base_codec::json_str(k),
+        base_codec::json_int(i),
+        base_codec::json_str("{\"key\":\"" + k + "\",\"turns\":1,\"workMs\":10}"),
+        base_codec::json_str("{\"session\":{\"key\":\"" + k + "\"},\"turns\":[{\"kind\":\"user\"}],\"threadIds\":[]}"),
+      ],
+    ))
+  }
+
+  // Reopen must NOT migrate legacy rows on cold open (v13 fast-open).
+  let h2 = pcb_ok(store::open_account_db(sh.sh, "sd-maint"))
+  let db2 = h2.db
+  let still_legacy = pcb_ok(db2.all("SELECT count(*) FROM session WHERE detail IS NOT NULL"))
+  sd_sq_must(sql::col_int(still_legacy[0], 0) == 5, "fast-open leaves all 5 legacy rows untouched")
+  sd_sq_must(store::maint_session_detail_pending(db2), "maint detects pending legacy rows")
+
+  // Legacy rows remain readable via COALESCE before migration.
+  let to_read = store::history_sessions_to_read(db2, "st1", ["legacy-0", "legacy-4"])
+  sd_sq_must(to_read.length() == 2 && !to_read[0].1 && !to_read[1].1, "legacy rows readable before migration")
+  sd_sq_must(store::session_detail(db2, "st1", "legacy-0").is_some(), "COALESCE reads legacy detail")
+
+  // Migrate in batches of 2: 5 rows -> 2, 2, 1 (More(true), More(true), More(false)).
+  match store::maint_session_detail_migrate(db2, None, 2) {
+    store::MaintStepped::More(true) => ()
+    _ => panic("batch 1 should return More(true)")
+  }
+  sd_sq_must(sql::col_int(pcb_ok(db2.all("SELECT count(*) FROM session WHERE detail IS NOT NULL"))[0], 0) == 3, "3 left after batch 1")
+  match store::maint_session_detail_migrate(db2, None, 2) {
+    store::MaintStepped::More(true) => ()
+    _ => panic("batch 2 should return More(true)")
+  }
+  sd_sq_must(sql::col_int(pcb_ok(db2.all("SELECT count(*) FROM session WHERE detail IS NOT NULL"))[0], 0) == 1, "1 left after batch 2")
+  match store::maint_session_detail_migrate(db2, None, 2) {
+    store::MaintStepped::More(false) => ()
+    _ => panic("batch 3 should return More(false)")
+  }
+  sd_sq_must(!store::maint_session_detail_pending(db2), "no legacy rows pending after batch 3")
+  sd_sq_must(sql::col_int(pcb_ok(db2.all("SELECT count(*) FROM session_detail"))[0], 0) == 5, "all 5 rows in session_detail")
+
+  // Summary updates 20 times with a 120 KB detail must never touch session_detail.
+  let pad = StringBuilder::new()
+  for _ in 0..<1200 {
+    pad.write_string("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123")
+  }
+  let big_detail = "{\"session\":{\"key\":\"big\"},\"pad\":\"" + pad.to_string() + "\",\"threads\":[]}"
+  sd_sq_must(store::session_detail_put(db2, "st1", "big", sd_sq_json(big_detail)), "put 120KB detail")
+  let _ = pcb_ok(db2.exec("CREATE TEMP TRIGGER forbid_sd_ins BEFORE INSERT ON session_detail BEGIN SELECT RAISE(ABORT, 'touched session_detail'); END"))
+  let _ = pcb_ok(db2.exec("CREATE TEMP TRIGGER forbid_sd_upd BEFORE UPDATE ON session_detail BEGIN SELECT RAISE(ABORT, 'touched session_detail'); END"))
+  let _ = pcb_ok(db2.exec("CREATE TEMP TRIGGER forbid_sd_del BEFORE DELETE ON session_detail BEGIN SELECT RAISE(ABORT, 'touched session_detail'); END"))
+  for step in 0..<20 {
+    store::sessions_put(db2, "st1", [sd_sq_json("{\"key\":\"big\",\"turns\":" + (step + 1).to_string() + ",\"workMs\":" + (step * 100).to_string() + "}")])
+  }
+  sd_sq_must(store::session_detail(db2, "st1", "big").is_some(), "120KB detail intact after 20 summary updates")
+  sh.dispose()
+}

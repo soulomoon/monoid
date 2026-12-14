@@ -1,15 +1,16 @@
+import "host_native"
 // Single-source rig-workspace authorization gate and lightweight pure-rig `RemoteHost` runner.
 // Shared by both whole/mixed-role stations (`Remoting::serve`) and pure-rig daemons (`serve_rig`),
 // delegating `task.*`, `file.*`, `sync.*`, `session.*` to `RemoteHost` + `JobsHost` and `rig.*` to `DevicesService`.
 
 import "base_codec"
-import "host_connects"
 import "host_devices"
 import "host_http"
 import "host_mesh"
 import "host_runtime"
 import "host_shim"
 import "station_common"
+import "station_jobs"
 import "station_sessions_host"
 import "station_sys"
 
@@ -65,8 +66,8 @@ pub fn rig_workspace_role(data : String, ws : String) -> WorkspaceRole {
   if ws.length() == 0 {
     return WorkspaceRole::Unknown("empty workspace")
   }
-  let raw = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
-    Ok(b) => b.to_string()
+  let raw = match host_native::cloud_snapshot(data) {
+    Ok(b) => b.raw
     Err(_) => return WorkspaceRole::Unknown("cannot read cloud.json")
   }
   let fs = match base_codec::json_parse(raw) {
@@ -195,23 +196,41 @@ pub fn parse_remote_job_owner(owner_key : String) -> Option[(String, String, Str
 }
 
 fn Remoting::has_active_rig_jobs(self : Remoting) -> Bool {
-  for j in self.jobs.list(None) {
-    if (j.state is Running || j.state is Queued) && j.session.starts_with("remote:") {
-      return true
-    }
-  }
-  false
+  self.jobs.has_active_remote_jobs()
 }
 
-/// Derives active rig-workspace jobs directly from `self.jobs.list(None)` (covering adopted jobs after restart,
-/// zero overhead when no remote jobs are running/queued). Renews `idle` grants (`touch = true`, 1:1 with
-/// `station/src/rig/grants.ts:758`) while tasks are active, and stops only running/queued jobs on revocation,
-/// expiry, workspace leave, or unreadable `cloud.json` while preserving the work directory.
+/// Renew idle grants while tasks are active. The decision is shared only within
+/// this pass and only by jobs with the exact same remote owner.
 fn Remoting::reconcile_rig_revocations(self : Remoting, w : World) -> Unit {
   let hosts = match self.hosts { Some(h) => h; None => return }
+  // Keep the workspace role for this pass only. Each session still needs its own grant.
+  let roles : Map[String, WorkspaceRole] = Map::new()
+  reconcile_rig_jobs(self.jobs, fn(ws : String, peer : String, session : String) -> Bool {
+    let role = match roles.get(ws) {
+      Some(r) => r
+      None => { let r = rig_workspace_role(self.data, ws); roles.set(ws, r); r }
+    }
+    match role {
+      WorkspaceRole::Full(_) => true
+      WorkspaceRole::Unknown(_) => false
+      WorkspaceRole::Rig(station_id) =>
+      check_rig_session_grant_auth(self.devices, station_id, ws, peer, session, true) is Ok(_)
+    }
+  }, fn(id : String) -> Unit {
+    let _ = hosts.jobs.stop(id, fn(_ : Result[base_codec::Json, String]) -> Unit { () })
+  })
+}
+
+fn reconcile_rig_jobs(
+  jobs : station_jobs::JobManager,
+  allowed : (String, String, String) -> Bool,
+  stop : (String) -> Unit,
+) -> Unit {
   let checked : Map[String, Bool] = Map::new()
-  for j in self.jobs.list(None) {
+  for j in jobs.active_remote_jobs() {
+    // Stopping the previous job may already have ended or replaced this one.
     if !(j.state is Running || j.state is Queued) { continue }
+    match jobs.get(j.id) { Some(current) if physical_equal(current, j) => (); _ => continue }
     let (ws, peer, session) = match parse_remote_job_owner(j.session) {
       Some(t) => t
       None => continue
@@ -219,19 +238,12 @@ fn Remoting::reconcile_rig_revocations(self : Remoting, w : World) -> Unit {
     let still_ok = match checked.get(j.session) {
       Some(v) => v
       None => {
-        let ok = match rig_workspace_role(self.data, ws) {
-          WorkspaceRole::Full(_) => true
-          WorkspaceRole::Unknown(_) => false
-          WorkspaceRole::Rig(station_id) =>
-          check_rig_session_grant_auth(self.devices, station_id, ws, peer, session, true) is Ok(_)
-        }
+        let ok = allowed(ws, peer, session)
         checked.set(j.session, ok)
         ok
       }
     }
-    if !still_ok {
-      let _ = hosts.jobs.stop(j.id, fn(_ : Result[base_codec::Json, String]) -> Unit { () })
-    }
+    if !still_ok { stop(j.id) }
   }
 }
 
@@ -396,10 +408,9 @@ fn open_rig_remoting(
   plane : Option[host_mesh::PlaneInbox],
   requests : host_runtime::Mailbox[Request],
   dummy_admin : host_runtime::Mailbox[host_http::Publication],
-  comma_bridge : host_connects::CommaBridge,
   devices : Option[host_devices::DevicesService] = None,
 ) -> (Remoting, WaitPool) {
-  let remoting = open_remoting(w, engine, data, "", mcp_port, db, jobs, notices, plane, requests, dummy_admin, None, comma_bridge, devices=devices, rig_only=true)
+  let remoting = open_remoting(w, engine, data, "", mcp_port, db, jobs, notices, plane, requests, dummy_admin, None, devices=devices, rig_only=true)
   let waits = attach_rig_jobs_ends(remoting.jobs_ends)
   remoting.place_waits = Some(waits)
   (remoting, waits)
@@ -429,18 +440,19 @@ pub fn run_rig_remoting(
     None => { engine.close(); requests.release(w); dummy_admin.release(w); let _ = ready.send(false); return Err("rig database closed") }
   }
   let _ = devices.sync_rigs_from_cloud_json(data)
-  let schedule = JobSchedule::{ adopted: Map::new(), stop_waiters: Map::new(), pending_starts: [], next_check: 0L, through: -1L, hooks: None }
+  let schedule = JobSchedule::new()
   let notices = InboxNotices::new()
   let fence_probe = JobFenceProbeTask::new()
   let jobs = open_jobs(w, data, mcp_port, db, schedule, notices, resolve_fence=Some(fn() -> Option[station_jobs::JobFence] { fence_probe.resolve(w, stop) }))
-  let comma_bridge = host_connects::CommaBridge::new()
-  let (remoting, waits) = open_rig_remoting(w, engine, data, mcp_port, db, jobs, notices, Some(plane), requests, dummy_admin, comma_bridge, devices=Some(devices.clone()))
+  let (remoting, waits) = open_rig_remoting(w, engine, data, mcp_port, db, jobs, notices, Some(plane), requests, dummy_admin, devices=Some(devices.clone()))
   jobs.fence_pending = !jobs.fence_resolved
   let dev_ev = host_devices::DeviceEventsQueue::new()
   devices.subscribe_device_events(dev_ev)
   let mut last_reconcile = 0L
+  let upkeep_gate = JobUpkeepGate::new()
   scope(w, fn(s : Scope) -> Unit {
     waits.start(w, s, None)
+    remoting.trees.pool.start(w, s, None)
     let (spool_ch, spool_gate) = spawn_rig_spool_checker(w, s, data, Some(devices.clone()))
     let sent : Mutex[Map[String,Sent]] = Mutex::new(Map::new())
     let commands : Channel[IncomingGrant] = Channel::new(8)
@@ -477,7 +489,10 @@ pub fn run_rig_remoting(
       engine.tr.drain()
       let now = remote_now()
       remoting.fire(now)
+      upkeep_gate.poll(waits, requests, data, jobs, now)
       let had_dev_ev = dev_ev.drain().length() > 0
+      // (a rig runs no agent's chat: nobody here to tell)
+      let _ = dev_ev.drain_notices()
       if had_dev_ev || (remoting.has_active_rig_jobs() && now - last_reconcile >= 250L) {
         last_reconcile = now
         remoting.reconcile_rig_revocations(w)
@@ -488,7 +503,7 @@ pub fn run_rig_remoting(
       let wait_ms = schedule.delay(jobs, clock_now_ms(w), base_wait, on_adopted_ended=Some(fn() -> Unit { remoting.resume_jobs_queue() }))
       match engine.wait(wait_ms) {
         None => ()
-        Some(Sys(id, _)) if id == 1L => drain_rig_notices(remoting, requests, on_fence=fn() -> Unit {
+        Some(Sys(id, _)) if id == 1L => drain_rig_notices(remoting, requests, upkeep_gate, waits, fn() -> Unit {
           match fence_probe.ready_result() {
             Ready(f) => {
               remoting.set_job_fence(f)
@@ -532,17 +547,7 @@ pub fn run_rig_remoting(
     }
     host_runtime::cancel(stop)
     waits.stop()
-    requests.stop()
-    while true {
-      match requests.receive() {
-        Some(Http(_, done)) => { let _ = done.send(reply(503, "the rig is stopping")) }
-        Some(RemoteJobsEndsDone(req_id, _)) => remoting.finish_jobs_ends(req_id, Err("the rig is stopping"))
-        Some(PlaceDrain) => remoting.drain_place_checks()
-        None => break
-        Some(_) => ()
-      }
-    }
-    host_runtime::cancel(stop)
+    drain_rig_stopping(remoting, requests, upkeep_gate)
     commands.close()
     spool_ch.close()
     dev_ev.close()
@@ -553,4 +558,18 @@ pub fn run_rig_remoting(
   requests.release(w)
   dummy_admin.release(w)
   Ok(())
+}
+
+fn drain_rig_stopping(remoting : Remoting, requests : host_runtime::Mailbox[Request], gate : JobUpkeepGate) -> Unit {
+  gate.close()
+  requests.stop()
+  while true {
+    match requests.receive() {
+      Some(Http(_, done)) => { let _ = done.send(reply(503, "the rig is stopping")) }
+      Some(RemoteJobsEndsDone(req_id, _)) => remoting.finish_jobs_ends(req_id, Err("the rig is stopping"))
+      Some(PlaceDrain) => remoting.drain_place_checks()
+      None => break
+      Some(req) => refuse_stopping(req)
+    }
+  }
 }

@@ -19,7 +19,7 @@ import { ensureSaid } from "../src/db/schema.ts";
 import { current as currentLang, holdLanguage, setCurrent as setLanguage, t as words } from "../src/i18n.ts";
 import { forgetMarkdownHere, markdown, mdKey, olderMdKeys, refreshMarkdown } from "../src/markdown.ts";
 import { spent, spentClock } from "../src/spent.ts";
-import { ed25519Ok, forgetVerifiedHere, keepVerified } from "../src/vault/verified.ts";
+import { boundedKept, ed25519Ok, forgetVerifiedHere, keepVerified, VERIFIED_KEPT_MOST } from "../src/vault/verified.ts";
 import { work } from "../src/work.ts";
 import { link, overview, rows, sessions, setup, threads, ui, workspace } from "./views-rig.ts";
 
@@ -442,12 +442,12 @@ test("chat_opened_memoized_across_parent_streaming_and_row_updates", async () =>
     people: [],
     firstText: null,
   };
-  let namedManyCalls = 0;
-  const origNamedMany = t.data.chatNamedMany.bind(t.data);
-  t.data.chatNamedMany = ((targets: J, opts?: J) => {
-    namedManyCalls++;
-    return origNamedMany(targets, opts);
-  }) as typeof t.data.chatNamedMany;
+  let findByIdsCalls = 0;
+  const origFindByIds = t.data.chatFindByIds.bind(t.data);
+  t.data.chatFindByIds = ((targets: J, opts?: J) => {
+    findByIdsCalls++;
+    return origFindByIds(targets, opts);
+  }) as typeof t.data.chatFindByIds;
 
   const CHAT = { topic: "chat", station: st, thread: 7, session: null };
   t.set(sessions(st), [agent("parent-0", true)]);
@@ -465,11 +465,11 @@ test("chat_opened_memoized_across_parent_streaming_and_row_updates", async () =>
   const firstView = value(t, CHAT);
   assert.ok(firstView, "chat view must hydrate");
   assert.equal(firstView.opened.length, 60);
-  const initCalls = namedManyCalls;
-  assert.ok(initCalls >= 1, "initial open runs chatNamedMany");
+  const initCalls = findByIdsCalls;
+  assert.ok(initCalls >= 1, "initial open runs chatFindByIds");
 
   // 1) Parent chat streams 10 new messages AND updates parent row (`last`/`lastActiveAt`) with structurally identical `opened`:
-  //    `#opened` must do 0 SQLite/chatNamedMany work and keep the exact same `opened` array reference.
+  //    `#opened` must do 0 SQLite/chatFindByIds work and keep the exact same `opened` array reference.
   let fakeNow = 1000;
   spentClock(() => (fakeNow += 5));
   const spentBefore = spent["chat.opened"] ?? 0;
@@ -482,7 +482,7 @@ test("chat_opened_memoized_across_parent_streaming_and_row_updates", async () =>
       await t.read(u, 1);
     }
     const afterStream = value(t, CHAT);
-    assert.equal(namedManyCalls, initCalls, "streaming parent messages and parent row metadata must not re-run chatNamedMany");
+    assert.equal(findByIdsCalls, initCalls, "streaming parent messages and parent row metadata must not re-run chatFindByIds");
     assert.equal(spent["chat.opened"] ?? 0, spentBefore, "cached #opened hit must not record recomputation time");
     assert.equal(afterStream.opened, firstView.opened, "unchanged opened list preserves exact array reference");
   } finally {
@@ -494,14 +494,14 @@ test("chat_opened_memoized_across_parent_streaming_and_row_updates", async () =>
   t.set(rows(st), [parentRow({ last: { seq: 11, text: "流式消息 11" } }), ...subRows]);
   await t.read(u, 1);
   const afterRename = value(t, CHAT);
-  assert.equal(namedManyCalls, initCalls + 1, "sub-chat title change must recompute #opened once");
+  assert.equal(findByIdsCalls, initCalls + 1, "sub-chat title change must recompute #opened once");
   assert.equal(afterRename.opened.find((x: J) => x.session === "sub-0")?.title, "改名后的子会话 0");
 
   // 3) Moving a sub-chat to another station (`putMoved`) MUST invalidate and follow `chatNow`.
   t.data.putMoved(st, "sub-1", { station: st2, thread: 101, there: 501, at: Math.trunc(now) });
   await t.read(u, 1);
   const afterMove = value(t, CHAT);
-  assert.equal(namedManyCalls, initCalls + 2, "sub-chat move must recompute #opened once");
+  assert.equal(findByIdsCalls, initCalls + 2, "sub-chat move must recompute #opened once");
   assert.equal(afterMove.opened.find((x: J) => x.session === "sub-1")?.station, st2);
 
   // 4) Language change MUST invalidate `#opened` so localized archived notes update.
@@ -511,14 +511,14 @@ test("chat_opened_memoized_across_parent_streaming_and_row_updates", async () =>
     t.store.invalidate(CHAT);
     await t.read(u, 1);
     const afterLang = value(t, CHAT);
-    assert.equal(namedManyCalls, initCalls + 3, "language change must recompute #opened once");
+    assert.equal(findByIdsCalls, initCalls + 3, "language change must recompute #opened once");
     assert.equal(afterLang.opened.find((x: J) => x.session === "sub-20")?.note, words("core-views.search.archived"));
   } finally {
     setLanguage(prevLang);
   }
 });
 
-test("chat_opened_ignores_link_flaps_and_skips_namedMany_on_subchat_runtime_state_updates", async () => {
+test("chat_opened_ignores_link_flaps_and_skips_findByIds_on_subchat_runtime_state_updates", async () => {
   const { t, u, now } = await listed(["a", "b"], 5);
   const st = "ws/a";
   const st2 = "ws/b";
@@ -593,12 +593,12 @@ test("chat_opened_ignores_link_flaps_and_skips_namedMany_on_subchat_runtime_stat
     firstText: null,
   };
 
-  let namedManyCalls = 0;
-  const origNamedMany = t.data.chatNamedMany.bind(t.data);
-  t.data.chatNamedMany = ((targets: J, opts?: J) => {
-    namedManyCalls++;
-    return origNamedMany(targets, opts);
-  }) as typeof t.data.chatNamedMany;
+  let findByIdsCalls = 0;
+  const origFindByIds = t.data.chatFindByIds.bind(t.data);
+  t.data.chatFindByIds = ((targets: J, opts?: J) => {
+    findByIdsCalls++;
+    return origFindByIds(targets, opts);
+  }) as typeof t.data.chatFindByIds;
 
   const CHAT = { topic: "chat", station: st, thread: 7, session: null };
   t.set(sessions(st), [agent("parent-0", true)]);
@@ -616,7 +616,7 @@ test("chat_opened_ignores_link_flaps_and_skips_namedMany_on_subchat_runtime_stat
   const firstView = value(t, CHAT);
   assert.ok(firstView, "chat view must hydrate");
   assert.equal(firstView.opened.length, 60);
-  const initCalls = namedManyCalls;
+  const initCalls = findByIdsCalls;
   const firstUnfound = firstView.opened.find((x: J) => x.session === "sub-19");
   const firstArchived = firstView.opened.find((x: J) => x.session === "sub-20");
   const firstUntouchedActive = firstView.opened.find((x: J) => x.session === "sub-1");
@@ -633,7 +633,7 @@ test("chat_opened_ignores_link_flaps_and_skips_namedMany_on_subchat_runtime_stat
       await t.read(u, 0);
     }
     const afterFlap = value(t, CHAT);
-    assert.equal(namedManyCalls, initCalls, "station link flaps must not re-run chatNamedMany");
+    assert.equal(findByIdsCalls, initCalls, "station link flaps must not re-run chatFindByIds");
     assert.equal(spent["chat.opened"] ?? 0, spentBeforeFlap, "station link flaps must not recompute #opened");
     assert.equal(afterFlap.opened, firstView.opened, "station link flaps preserve exact opened array reference");
   } finally {
@@ -641,7 +641,7 @@ test("chat_opened_ignores_link_flaps_and_skips_namedMany_on_subchat_runtime_stat
   }
 
   // 2) Active sub-chat runtime state updates (process/last/lastActiveAt, without changing title/ord/session/archived)
-  //    must NOT re-run Stage 1 (`chatNamedMany` = 0 extra calls), must promote rank accurately, and must preserve exact
+  //    must NOT re-run Stage 1 (`chatFindByIds` = 0 extra calls), must promote rank accurately, and must preserve exact
   //    item object references for untouched active, unfound, and archived entries.
   for (let tick = 1; tick <= 10; tick++) {
     subRows[0] = {
@@ -654,7 +654,7 @@ test("chat_opened_ignores_link_flaps_and_skips_namedMany_on_subchat_runtime_stat
     await t.read(u, 1);
   }
   const afterStateTick = value(t, CHAT);
-  assert.equal(namedManyCalls, initCalls, "sub-chat runtime state updates must skip Stage 1 chatNamedMany");
+  assert.equal(findByIdsCalls, initCalls, "sub-chat runtime state updates must skip Stage 1 chatFindByIds");
   assert.equal(afterStateTick.opened[0].session, "sub-0", "running sub-chat must promote ahead of idle/archived sub-chats");
   assert.equal(afterStateTick.opened[0].mark, "run", "running sub-chat must show run mark");
   assert.equal(afterStateTick.opened.find((x: J) => x.session === "sub-1"), firstUntouchedActive, "untouched active sub-chat preserves exact item reference");
@@ -666,7 +666,7 @@ test("chat_opened_ignores_link_flaps_and_skips_namedMany_on_subchat_runtime_stat
   t.set({ topic: "archivedRows", station: st }, [{ ...subRows[2], archived: { at: Math.trunc(now) + 20_000 } }, ...archivedSubs]);
   await t.read(u, 1);
   const afterArchive = value(t, CHAT);
-  assert.equal(namedManyCalls, initCalls + 1, "archiving a sub-chat must invalidate Stage 1 once");
+  assert.equal(findByIdsCalls, initCalls + 1, "archiving a sub-chat must invalidate Stage 1 once");
   assert.equal(afterArchive.opened.find((x: J) => x.session === "sub-2")?.archived, true);
 });
 
@@ -765,6 +765,28 @@ test("verified_cache_hot_hit_skips_kept_get_and_persists_once_per_store", () => 
     assert.equal(ed25519Ok(sig, msg, pub), true);
     assert.equal(gets2, 1, "new backing store is checked once then skipped on hot hits");
     assert.equal(puts2, 1);
+  } finally {
+    keepVerified(null);
+    forgetVerifiedHere();
+  }
+});
+
+test("verified_kept_table_is_bounded_and_a_table_read_over_it_is_cut_at_its_next_write", () => {
+  // the device's table as `Data` keeps it (keys in the order first written), read over the bound
+  const table: Record<string, boolean> = {};
+  for (let i = 0; i < VERIFIED_KEPT_MOST + 2; i++) table[`k${i}`] = i % 2 === 0;
+  const kept = boundedKept({ get: (k) => table[k], put: (k, ok) => void (ok === undefined ? delete table[k] : (table[k] = ok)), keys: () => Object.keys(table) });
+  assert.equal(kept.get("k0"), true, "read whole until written");
+  forgetVerifiedHere();
+  keepVerified(kept);
+  try {
+    const priv = new Uint8Array(32).fill(9);
+    const msg = new TextEncoder().encode("verified-bounded-test");
+    assert.equal(ed25519Ok(ed25519.sign(msg, priv), msg, ed25519.getPublicKey(priv)), true);
+    const keys = Object.keys(table);
+    assert.equal(keys.length, VERIFIED_KEPT_MOST, "cut to the bound as one more is written");
+    assert.equal(keys[0], "k3", "the oldest written let go first");
+    assert.equal(table[keys[keys.length - 1]], true, "the new verdict last");
   } finally {
     keepVerified(null);
     forgetVerifiedHere();

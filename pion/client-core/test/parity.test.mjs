@@ -64,8 +64,8 @@ class ParityClient {
     this.proc.stderr.on("data", (d) => {
       this.stderr += d.toString("utf8");
     });
-    this.proc.stdout.on("data", (chunk) => {
-      this.buf += chunk.toString("utf8");
+    this.proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+      this.buf += chunk;
       let nl;
       while ((nl = this.buf.indexOf("\n")) >= 0) {
         const line = this.buf.slice(0, nl);
@@ -117,18 +117,22 @@ const counts = {
 };
 
 before(() => {
-  builtBin = path.join(os.tmpdir(), `pion-client-core-parity-cli-${process.pid}`);
-  execFileSync(pioncBin, ["build", "-o", builtBin, "pion/client-core/packages/parity_cli"], {
-    cwd: repoRoot,
-    stdio: "pipe",
-  });
+  // (one build shared by the suites a run takes together, `PION_PARITY_BIN`, else its own)
+  if (process.env.PION_PARITY_BIN) builtBin = process.env.PION_PARITY_BIN;
+  else {
+    builtBin = path.join(os.tmpdir(), `pion-client-core-parity-cli-${process.pid}`);
+    execFileSync(pioncBin, ["build", "-o", builtBin, "pion/client-core/packages/parity_cli"], {
+      cwd: repoRoot,
+      stdio: "pipe",
+    });
+  }
   assert.ok(fs.existsSync(builtBin), "parity_cli binary not found after pionc build");
   rpc = new ParityClient(builtBin);
 });
 
 after(() => {
   if (rpc) rpc.close();
-  if (builtBin && fs.existsSync(builtBin)) {
+  if (builtBin && builtBin !== process.env.PION_PARITY_BIN && fs.existsSync(builtBin)) {
     try { fs.unlinkSync(builtBin); } catch {}
   }
   console.log("Parity test call counts (0 diffs):", counts);
@@ -428,6 +432,166 @@ test("Module B: collections.ts (all SPECS, keyOf, diffKeyed, applyKeyed, heavier
 });
 
 // ---------------------------------------------------------------------------
+// Module B2: an array that grew with its last item changed (`delta.ts` `grown`, `delta.pion` `diff_grown`): a
+// streamed reply's real Markdown tree (`md.ast`) crossing block after block, as `delta.diff` and as the `chat` topic's
+// keyed diff, and seeded arrays whose items change and grow. The ops are the same bytes in both cores (keys in order)
+// and each core's applier makes the next value of them.
+// ---------------------------------------------------------------------------
+test("Module B2: a grown array's changed last item and append — streamed Markdown + 300 seeded fuzz", async () => {
+  const canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
+  const same = async (oldV, nextV, topic, label) => {
+    const tsOps = topic ? collectionsTs.diffKeyed(oldV, nextV, collectionsTs.specOf({ topic })) : deltaTs.diff(oldV, nextV);
+    const piOps = topic ? await rpc.call("collections.diffKeyed", { old: oldV, next: nextV, topic }) : await rpc.call("delta.diff", { old: oldV, next: nextV });
+    assert.equal(canon(piOps), canon(tsOps), `${label}: ops differ`);
+    const tsApplied = topic ? collectionsTs.applyKeyed(structuredClone(oldV), tsOps) : deltaTs.apply(structuredClone(oldV), tsOps);
+    const piApplied = await rpc.call(topic ? "collections.applyKeyed" : "delta.apply", { value: oldV, ops: piOps });
+    assert.equal(canon(tsApplied), canon(nextV), `${label}: TS apply`);
+    assert.equal(canon(piApplied), canon(nextV), `${label}: Pion apply`);
+    counts.moduleB += 3;
+    return tsOps;
+  };
+  const rng = makeRng(20261213);
+  const words = ["delta", "`diff_at`", "**hot**", "_stream_", "[docs](https://example.com/a)", "UI 线程", "$x^2$", "~~old~~", "😀"];
+  const sentence = (n) => Array.from({ length: n }, () => rng.pick(words)).join(" ") + ".";
+  const kinds = [
+    () => "## " + sentence(3),
+    () => sentence(30),
+    () => "```ts\n" + Array.from({ length: 6 }, (_, i) => `const v${i} = f(${i});`).join("\n") + "\n```",
+    () => Array.from({ length: 4 }, () => "- " + sentence(6)).join("\n"),
+    () => "| a | b |\n|---|---|\n" + Array.from({ length: 5 }, (_, i) => `| ${i} | ${sentence(3)} |`).join("\n"),
+  ];
+  const blocks = Array.from({ length: 16 }, (_, i) => kinds[i % kinds.length]());
+  const snaps = [];
+  for (let k = 4; k < 16; k++) snaps.push([...blocks.slice(0, k), blocks[k].slice(0, Math.floor(blocks[k].length / 2))].join("\n\n"));
+  const trees = [];
+  for (const text of snaps) trees.push({ text, md: await rpc.call("md.ast", { text }) });
+  const message = (seq, t) => ({ seq, outgoing: false, thread: 1, text: t.text, attachments: [], md: t.md });
+  const earlier = [message(1, trees[0]), message(2, trees[1])];
+  let patched = 0;
+  for (let i = 1; i < trees.length; i++) {
+    const md = await same({ md: trees[i - 1].md }, { md: trees[i].md }, null, `md step ${i}`);
+    if (md.some((op) => "append" in op) && md.some((op) => op.path.length > 1)) patched++;
+    const chat = (t) => ({ messages: [...earlier, message(3, t)], outbox: [], opened: [] });
+    await same(chat(trees[i - 1]), chat(trees[i]), "chat", `chat step ${i}`);
+  }
+  assert.ok(patched >= trees.length - 2, `the streamed steps patch and append (${patched} of ${trees.length - 1})`);
+  // a keyed list whose key is there twice, grown: by place, its changed item with the items' spec
+  await same([{ station: "s", id: "1", title: "a" }, { station: "s", id: "1", title: "b" }], [{ station: "s", id: "1", title: "a" }, { station: "s", id: "1", title: "c" }, { station: "s", id: "2", title: "d" }], "chatRows", "duplicate keys grown");
+  const item = (depth) => {
+    const k = rng.int(0, depth > 1 ? 2 : 4);
+    if (k === 0) return rng.int(0, 99);
+    if (k === 1 || k === 2) return sentence(rng.int(0, 6));
+    if (k === 3) return Array.from({ length: rng.int(0, 5) }, () => item(depth + 1));
+    return { a: item(depth + 1), b: sentence(rng.int(1, 4)) };
+  };
+  const change = (v, depth) => {
+    if (Array.isArray(v) && v.length > 0 && rng.next() < 0.6) {
+      const out = v.slice();
+      const at = rng.next() < 0.7 ? out.length - 1 : rng.int(0, out.length - 1);
+      out[at] = change(out[at], depth + 1);
+      if (rng.next() < 0.5) for (let n = rng.int(1, 2); n > 0; n--) out.push(item(depth + 1));
+      return out;
+    }
+    if (v !== null && typeof v === "object" && !Array.isArray(v)) return { ...v, a: change(v.a, depth + 1) };
+    return item(depth);
+  };
+  let grownRounds = 0;
+  for (let round = 0; round < 300; round++) {
+    const old = Array.from({ length: rng.int(1, 8) }, () => item(0));
+    const next = old.slice();
+    // mostly the last item alone (a streamed reply's), else any (whole)
+    if (rng.next() < 0.7) next[next.length - 1] = change(next[next.length - 1], 0);
+    else for (let n = rng.int(1, Math.min(3, old.length)); n > 0; n--) {
+      const at = rng.int(0, next.length - 1);
+      next[at] = change(next[at], 0);
+    }
+    for (let n = rng.int(1, 3); n > 0; n--) next.push(item(0));
+    const ops = await same({ md: old }, { md: next }, null, `fuzz round ${round}`);
+    if (ops.some((op) => "append" in op) && ops.some((op) => !("append" in op))) grownRounds++;
+    await same({ messages: [{ seq: 1, outgoing: false, md: old }], outbox: [], opened: [] }, { messages: [{ seq: 1, outgoing: false, md: next }], outbox: [], opened: [] }, "chat", `fuzz chat round ${round}`);
+  }
+  assert.ok(grownRounds >= 60, `rounds patched and appended: ${grownRounds} of 300`);
+});
+
+// ---------------------------------------------------------------------------
+// Module B3: a long string grown at its end (`delta.ts` `grownString`, `delta.pion` `diff_at`'s strings): a streamed
+// reply's text appended word by word beside its Markdown tree's patch and append, strings at the 32-byte bound in every
+// kind of letter (counted in UTF-16 units by one core and UTF-8 bytes by the other), and seeded strings grown, cut and
+// changed. The ops are the same bytes in both cores and each core's applier makes the next value of them.
+// ---------------------------------------------------------------------------
+test("Module B3: a long string grown at its end — streamed replies, the 32-byte bound + 400 seeded fuzz", async () => {
+  const canon = (v) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((k) => [k, x[k]])) : x));
+  const same = async (oldV, nextV, topic, label) => {
+    const tsOps = topic ? collectionsTs.diffKeyed(oldV, nextV, collectionsTs.specOf({ topic })) : deltaTs.diff(oldV, nextV);
+    const piOps = topic ? await rpc.call("collections.diffKeyed", { old: oldV, next: nextV, topic }) : await rpc.call("delta.diff", { old: oldV, next: nextV });
+    assert.equal(canon(piOps), canon(tsOps), `${label}: ops differ`);
+    const tsApplied = topic ? collectionsTs.applyKeyed(structuredClone(oldV), tsOps) : deltaTs.apply(structuredClone(oldV), tsOps);
+    const piApplied = await rpc.call(topic ? "collections.applyKeyed" : "delta.apply", { value: oldV, ops: piOps });
+    assert.equal(canon(tsApplied), canon(nextV), `${label}: TS apply`);
+    assert.equal(canon(piApplied), canon(nextV), `${label}: Pion apply`);
+    counts.moduleB += 3;
+    return tsOps;
+  };
+  const appended = (ops) => ops.filter((op) => typeof op.append === "string").length;
+  // the bound, in every kind of letter: [old, grown by, appends?]
+  const bound = [
+    ["x".repeat(29), "y", false],
+    ["x".repeat(30), "y", true],
+    ["中".repeat(9), "文", false],
+    ["中".repeat(10), "文", true],
+    ["😀".repeat(7), "!", false],
+    ["😀".repeat(7) + "ab", "!", true],
+    ["😀".repeat(8), "!", true],
+    ['line one\nline two\nline "3"', "!", true],
+    ['line one\nline two\nline "33', "!", false],
+    ["\u0001".repeat(5), "x", true],
+    ["\u0001".repeat(4), "x", false],
+    ["é".repeat(15), "é", true],
+    ["é".repeat(14), "é", false],
+    ["\u2028".repeat(10), "x", true],
+    ["a", "b", false],
+    ["", "abc", false],
+  ];
+  for (const [old, more, appends] of bound) {
+    const ops = await same({ t: old }, { t: old + more }, null, `bound ${JSON.stringify(old)}`);
+    assert.equal(appended(ops), appends ? 1 : 0, `bound ${JSON.stringify(old)}: ${JSON.stringify(ops)}`);
+    await same({ messages: [{ seq: 1, outgoing: false, text: old }], outbox: [], opened: [] }, { messages: [{ seq: 1, outgoing: false, text: old + more }], outbox: [], opened: [] }, "chat", `bound chat ${JSON.stringify(old)}`);
+  }
+  // a streamed reply: its text grows a few words at a time, crossing blocks now and then
+  const rng = makeRng(20261214);
+  const words = ["delta", "`diff_at`", "**hot**", "_stream_", "[docs](https://example.com/a)", "UI 线程", "$x^2$", "😀", "\"quoted\"", "tab\there", "中文字符"];
+  let text = "## A reply\n\n" + Array.from({ length: 40 }, () => rng.pick(words)).join(" ");
+  const earlier = [{ seq: 1, outgoing: true, thread: 1, text: "a question", attachments: [], md: await rpc.call("md.ast", { text: "a question" }) }];
+  const message = async (t) => ({ seq: 2, outgoing: false, thread: 1, text: t, attachments: [], md: await rpc.call("md.ast", { text: t }) });
+  let prev = await message(text);
+  let textAppends = 0;
+  for (let step = 0; step < 40; step++) {
+    text += (rng.next() < 0.15 ? "\n\n" : " ") + Array.from({ length: rng.int(1, 6) }, () => rng.pick(words)).join(" ");
+    const next = await message(text);
+    const ops = await same({ messages: [...earlier, prev], outbox: [], opened: [] }, { messages: [...earlier, next], outbox: [], opened: [] }, "chat", `stream step ${step}`);
+    const inner = ops.flatMap((op) => op.ops ?? [op]);
+    if (inner.some((op) => op.path.length === 1 && op.path[0] === "text" && typeof op.append === "string")) textAppends++;
+    await same({ text: prev.text, md: prev.md }, { text: next.text, md: next.md }, null, `stream plain step ${step}`);
+    prev = next;
+  }
+  assert.equal(textAppends, 40, "every streamed step appends to the text");
+  // seeded strings grown, cut (by letters: a half of a surrogate pair is U+FFFD in the Pion core) and changed, alone and
+  // inside values
+  const pieces = ["a", "z", " ", '"', "\\", "\n", "\t", "\u0001", "\u001f", "中文", "😀", "é", "\u2028", "\uffff", "ab", "word "];
+  const piece = (n) => Array.from({ length: n }, () => rng.pick(pieces)).join("");
+  let appends = 0;
+  for (let round = 0; round < 400; round++) {
+    const old = piece(rng.int(0, 20));
+    const k = rng.next();
+    const next = k < 0.6 ? old + piece(rng.int(1, 4)) : k < 0.75 ? Array.from(old).slice(0, -rng.int(1, 3)).join("") : k < 0.9 ? piece(1) + old + piece(1) : piece(rng.int(0, 20));
+    const ops = await same({ s: old, n: [old] }, { s: next, n: [next] }, null, `fuzz ${round}`);
+    if (appended(ops) > 0) appends++;
+    await same([{ station: "s", id: "1", title: old }], [{ station: "s", id: "1", title: next }], "chatRows", `fuzz keyed ${round}`);
+  }
+  assert.ok(appends >= 100, `fuzz rounds that appended: ${appends} of 400`);
+});
+
+// ---------------------------------------------------------------------------
 // Module C: protocol.ts + digest.ts vs packages/protocol/src/{protocol,delta}.pion
 // ---------------------------------------------------------------------------
 test("Module C: protocol.ts (all 103 TOPICS, parseClientMessage, topicKey, topicStation, isView) + digest.ts", async () => {
@@ -654,6 +818,10 @@ test("Module D: presets, stars, boardDrafts — vectors + 200 seeded fuzz", asyn
   const validStars = [
     {},
     { "claude/opus": { on: true, rev: 1, at: 0 }, "gpt/sol": { on: false, rev: 3, at: 999 } },
+    Object.fromEntries([
+      ...Array.from({ length: 2000 }, (_, i) => [`live-${i}`, { on: true, rev: 1, at: i }]),
+      ...Array.from({ length: 500 }, (_, i) => [`gone-${i}`, { on: false, rev: 2, at: i }]),
+    ]),
   ];
   for (const raw of validStars) {
     assert.deepEqual(await rpc.call("stars.starsOf", { raw }), presetRecordsTs.starsOf(raw));
@@ -665,7 +833,8 @@ test("Module D: presets, stars, boardDrafts — vectors + 200 seeded fuzz", asyn
     { m: { on: "yes", rev: 1, at: 0 } },
     { m: { on: true, rev: 0, at: 0 } },
     { m: { on: true, rev: 1, at: -1 } },
-    Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`m${i}`, { on: true, rev: 1, at: i }])),
+    Object.fromEntries(Array.from({ length: 2001 }, (_, i) => [`m${i}`, { on: true, rev: 1, at: i }])),
+    Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`g${i}`, { on: false, rev: 1, at: i }])),
   ];
   for (const raw of invalidStars) {
     let tsErr = null;
@@ -705,43 +874,57 @@ test("Module D: presets, stars, boardDrafts — vectors + 200 seeded fuzz", asyn
     counts.moduleD++;
   }
 
-  // 4. Eviction stress (>200 gone presets, >200 stars, >200 live + >200 gone drafts)
+  // 4. Separate active (2000) & tombstone (500) pool eviction + refusal parity
   const rng = makeRng(424242);
-  const manyGone = Array.from({ length: 240 }, (_, i) => ({
+  const manyGone = Array.from({ length: 540 }, (_, i) => ({
     id: `g-${i}`, owner: i % 3 === 0 ? "alice" : "bob", rev: rng.int(1, 5), gone: true, updatedAt: rng.int(1, 50),
   }));
   assert.deepEqual(await rpc.call("presets.goneKept", { gone: manyGone }), presetRecordsTs.goneKept(manyGone));
   const manyRecMap = Object.fromEntries(
-    Array.from({ length: 230 }, (_, i) => [
+    Array.from({ length: 530 }, (_, i) => [
       `g-${i}`,
       { id: `g-${i}`, owner: "alice", rev: rng.int(1, 4), gone: true, updatedAt: rng.int(1, 40) },
     ]),
   );
   assert.deepEqual(await rpc.call("presets.recordsKept", { records: manyRecMap }), presetRecordsTs.recordsKept(manyRecMap));
 
-  const starsA = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`m-${i}`, { on: i % 2 === 0, rev: rng.int(1, 3), at: rng.int(0, 100) }]));
-  const starsB = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`m-${i + 80}`, { on: i % 3 === 0, rev: rng.int(1, 3), at: rng.int(0, 100) }]));
-  assert.deepEqual(await rpc.call("stars.mergeStars", { kept: starsA, given: starsB }), presetRecordsTs.mergeStars(starsA, starsB));
+  const starsA = Object.fromEntries([
+    ...Array.from({ length: 1200 }, (_, i) => [`live-${i}`, { on: true, rev: rng.int(1, 3), at: rng.int(0, 100) }]),
+    ...Array.from({ length: 350 }, (_, i) => [`gone-${i}`, { on: false, rev: rng.int(1, 3), at: rng.int(0, 100) }]),
+  ]);
+  const starsB = Object.fromEntries([
+    ...Array.from({ length: 800 }, (_, i) => [`live-${i + 1200}`, { on: true, rev: rng.int(1, 3), at: rng.int(0, 100) }]),
+    ...Array.from({ length: 250 }, (_, i) => [`gone-${i + 300}`, { on: false, rev: rng.int(1, 3), at: rng.int(0, 100) }]),
+  ]);
+  const tsMergedStars = presetRecordsTs.mergeStars(starsA, starsB);
+  assert.deepEqual(await rpc.call("stars.mergeStars", { kept: starsA, given: starsB }), tsMergedStars);
+  let tsStarsOverErr = null;
+  try { presetRecordsTs.mergeStars(tsMergedStars, { "live-over": { on: true, rev: 1, at: 999 } }); } catch (e) { tsStarsOverErr = e.message; }
+  assert.equal((await rpc.callRaw("stars.mergeStars", { kept: tsMergedStars, given: { "live-over": { on: true, rev: 1, at: 999 } } })).err, tsStarsOverErr);
 
   const keptDrafts = Object.fromEntries(
-    Array.from({ length: 180 }, (_, i) => [
+    Array.from({ length: 1950 }, (_, i) => [
       `d-${i}`,
       { id: `d-${i}`, owner: "alice", rev: 1, at: rng.int(1, 500), updatedAt: rng.int(1, 500), title: `t${i}`, station: "ws/s1", stationName: "S1", files: [] },
     ]),
   );
   const givenDrafts = [
-    ...Array.from({ length: 60 }, (_, i) => ({
-      id: `d-${150 + i}`, owner: "alice", rev: rng.int(1, 3), at: rng.int(1, 500), updatedAt: rng.int(1, 500), title: `n${i}`, station: "ws/s1", stationName: "S1", files: [],
+    ...Array.from({ length: 50 }, (_, i) => ({
+      id: `d-${1950 + i}`, owner: "alice", rev: rng.int(1, 3), at: rng.int(1, 500), updatedAt: rng.int(1, 500), title: `n${i}`, station: "ws/s1", stationName: "S1", files: [],
     })),
-    ...Array.from({ length: 220 }, (_, i) => ({
+    ...Array.from({ length: 520 }, (_, i) => ({
       id: `gd-${i}`, owner: "alice", rev: rng.int(1, 3), gone: true, updatedAt: rng.int(1, 100),
     })),
   ];
   const tsMergedDrafts = boardDraftsTs.mergeDrafts(keptDrafts, givenDrafts);
   const piMergedDrafts = await rpc.call("drafts.mergeDrafts", { kept: keptDrafts, given: givenDrafts });
-  assert.deepEqual(piMergedDrafts, tsMergedDrafts, "mergeDrafts eviction >200 live + >200 gone");
+  assert.deepEqual(piMergedDrafts, tsMergedDrafts, "mergeDrafts 2000 live + >500 gone");
   assert.deepEqual(await rpc.call("drafts.liveDrafts", { drafts: tsMergedDrafts }), boardDraftsTs.liveDrafts(tsMergedDrafts));
-  counts.moduleD += 5;
+  const overDraft = [{ id: "d-overflow", owner: "alice", rev: 1, at: 999, updatedAt: 999, title: "over", station: "ws/s1", stationName: "S1", files: [] }];
+  let tsDraftsOverErr = null;
+  try { boardDraftsTs.mergeDrafts(tsMergedDrafts, overDraft); } catch (e) { tsDraftsOverErr = e.message; }
+  assert.equal((await rpc.callRaw("drafts.mergeDrafts", { kept: tsMergedDrafts, given: overDraft })).err, tsDraftsOverErr);
+  counts.moduleD += 7;
 
   // 5. 200 seeded random concurrent merge / lacking / newer fuzz rounds
   for (let round = 0; round < 200; round++) {

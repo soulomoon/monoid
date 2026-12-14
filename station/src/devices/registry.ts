@@ -5,7 +5,7 @@
 // 2026-11-10). One that should need its owner's approval is attached to a station that only runs tasks (rig/grants.ts).
 import { randomBytes } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { type Device, type DeviceKind, type DeviceProtocol, deviceRefusal } from "../../../client/core-ts/src/rig-form.ts";
+import { type Device, type DeviceKind, type DeviceProtocol, deviceRefusal } from "../../../shared/rig-form.ts";
 
 /// A device as kept: what it is, its workspace, whose it is, when it was added.
 export type Kept = Device & { ws: string; owner: string; owner_email: string; owner_name: string; at: number };

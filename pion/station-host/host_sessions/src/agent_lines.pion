@@ -1,0 +1,223 @@
+import "base_codec"
+import "pieces"
+
+let AGENT_FRAME_MAX_BYTES : Int = 16 * 1024 * 1024
+let CODEX_FRAME_MAX_BYTES : Int = 32 * 1024 * 1024
+
+// codex.ts UNTOLD. Neither notification changes the state of a turn.
+let CODEX_DROP_PREFIXES : Array[Bytes] = [
+  "{\"method\":\"turn/diff/updated\"".to_bytes(),
+  "{\"method\":\"item/commandExecution/outputDelta\"".to_bytes(),
+]
+
+enum ScannedLine {
+  Whole(Bytes)
+  Skipped(Int64, String, Bool)
+}
+
+// A runner counts the LF too, including after a CR.
+fn ScannedLine::wire_bytes(self : ScannedLine) -> Int64 {
+  match self { Whole(b) => b.length().to_int64() + 1L; Skipped(n,_,_) => n }
+}
+
+struct BoundedLineScanner {
+  parts : pieces::Pieces
+  max_bytes : Int
+  drop_prefixes : Array[Bytes]
+  mut skipping : Bool
+  mut skip_oversized : Bool
+  mut skip_bytes : Int64
+  head : Array[Byte]
+}
+
+fn BoundedLineScanner::new(max_bytes : Int, drop_prefixes~ : Array[Bytes] = []) -> BoundedLineScanner {
+  BoundedLineScanner::{ parts: pieces::Pieces::new(), max_bytes: max_bytes, drop_prefixes: drop_prefixes,
+    skipping: false, skip_oversized: false, skip_bytes: 0L, head: [] }
+}
+
+fn BoundedLineScanner::pending_bytes(self : BoundedLineScanner) -> Int64 {
+  self.parts.size.to_int64() + self.skip_bytes
+}
+
+// Group short reads into blocks. Even one byte per read must not cost one allocation per byte.
+let LINE_BLOCK : Int = 16384
+
+fn BoundedLineScanner::save(self : BoundedLineScanner, bytes : Bytes, start : Int, end : Int) -> Unit {
+  let mut at = start
+  while at < end {
+    let offset = self.parts.size % LINE_BLOCK
+    if offset == 0 { self.parts.parts.push(Bytes::new(LINE_BLOCK)) }
+    let block = self.parts.parts[self.parts.parts.length()-1]
+    let n = if end-at < LINE_BLOCK-offset { end-at } else { LINE_BLOCK-offset }
+    for i in 0..<n { block[offset+i] = bytes[at+i] }
+    self.parts.size += n
+    at += n
+  }
+}
+
+// Check each prefix only on the read that first brings enough bytes. A prefix fits in the first block.
+fn BoundedLineScanner::drop(self : BoundedLineScanner, bytes : Bytes, start : Int, end : Int) -> Bool {
+  let saved = self.parts.size
+  for prefix in self.drop_prefixes {
+    let n = prefix.length()
+    if n <= saved || n-saved > end-start || n > self.max_bytes { continue }
+    let mut i = 0
+    while i < n {
+      let b = if i < saved { self.parts.parts[i / LINE_BLOCK][i % LINE_BLOCK] } else { bytes[start+(i-saved)] }
+      if b != prefix[i] { break }
+      i += 1
+    }
+    if i == n { return true }
+  }
+  false
+}
+
+fn BoundedLineScanner::segment(self : BoundedLineScanner, bytes : Bytes, start : Int, end : Int) -> Unit {
+  let n = end-start
+  if !self.skipping {
+    let drop = self.drop(bytes,start,end)
+    if !drop && n <= self.max_bytes - self.parts.size { return }
+    self.skipping = true
+    self.skip_oversized = !drop
+    self.skip_bytes = self.parts.size.to_int64()
+    for i in 0..<self.parts.size {
+      if i == 256 { break }
+      self.head.push(self.parts.parts[0][i])
+    }
+    self.parts.parts.clear()
+    self.parts.size = 0
+  }
+  let mut i = start
+  while i < end && self.head.length() < 256 {
+    self.head.push(bytes[i])
+    i += 1
+  }
+  self.skip_bytes += n.to_int64()
+}
+
+fn BoundedLineScanner::finish(self : BoundedLineScanner, bytes : Bytes, start : Int, end : Int) -> ScannedLine {
+  if self.skipping {
+    let head = Bytes::new(self.head.length())
+    for i in 0..<head.length() { head[i] = self.head[i] }
+    let line = ScannedLine::Skipped(self.skip_bytes + 1L, head.to_string(), self.skip_oversized)
+    self.head.clear()
+    self.skip_bytes = 0L
+    self.skipping = false
+    self.skip_oversized = false
+    return line
+  }
+  if self.parts.size == 0 { return ScannedLine::Whole(slice_bytes(bytes,start,end-start)) }
+  let line = Bytes::new(self.parts.size + (end-start))
+  let mut at = 0
+  for block in self.parts.parts {
+    let left = self.parts.size-at
+    let n = if left < LINE_BLOCK { left } else { LINE_BLOCK }
+    for i in 0..<n { line[at+i] = block[i] }
+    at += n
+  }
+  for i in start..<end { line[at+(i-start)] = bytes[i] }
+  self.parts.parts.clear()
+  self.parts.size = 0
+  ScannedLine::Whole(line)
+}
+
+// A short-lived probe may end its last line at EOF. A runner never uses this path.
+fn BoundedLineScanner::rest(self : BoundedLineScanner) -> Option[Bytes] {
+  if self.skipping || self.parts.size == 0 { return None }
+  match self.finish(Bytes::new(0),0,0) { Whole(b) => Some(b); _ => None }
+}
+
+// Only LF commits a line. A handover while skipping must replay from the start of that line.
+fn BoundedLineScanner::push(self : BoundedLineScanner, bytes : Bytes) -> (Array[ScannedLine],Int64) {
+  let lines : Array[ScannedLine] = []
+  let mut taken = 0L
+  let mut start = 0
+  for i in 0..<bytes.length() {
+    if bytes[i].to_int() != 10 { continue }
+    self.segment(bytes,start,i)
+    let line = self.finish(bytes,start,i)
+    lines.push(line)
+    taken += line.wire_bytes()
+    start = i+1
+  }
+  if start < bytes.length() {
+    self.segment(bytes,start,bytes.length())
+    if !self.skipping { self.save(bytes,start,bytes.length()) }
+  }
+  (lines,taken)
+}
+
+// Codex, ACP and the bridges put id, type, ev and method near the start of a line.
+// Inspect only the first 256 bytes. Keep complete top-level fields and mark a cut
+// result, error or method by its key. Never guess a partial id or read one from params.
+fn rpc_head(head : String) -> base_codec::Json {
+  let mut depth = 0
+  let mut quoted = false
+  let mut escape = false
+  let mut key_start = 0
+  let mut trunc_key = ""
+  let mut end = 0
+  for i in 0..<head.length() {
+    let c = head.code_unit_at(i)
+    if quoted {
+      if escape { escape = false }
+      else if c == 92 { escape = true }
+      else if c == 34 { quoted = false }
+    } else if c == 34 { quoted = true }
+    else if c == 123 || c == 91 {
+      depth += 1
+      if depth == 1 && c == 123 { key_start = i+1 }
+    } else if c == 125 || c == 93 {
+      depth -= 1
+      if depth == 0 { end = i; trunc_key = ""; break }
+    } else if depth == 1 && c == 44 {
+      end = i
+      key_start = i+1
+      trunc_key = ""
+    } else if depth == 1 && c == 58 {
+      trunc_key = head.slice(key_start,i).trim()
+    }
+  }
+  if key_start == 0 { return base_codec::json_null() }
+  let marker = match trunc_key {
+    "\"method\"" => "\"method\":\"unsupported\""
+    "\"result\"" => "\"result\":true"
+    "\"error\"" => "\"error\":true"
+    _ => ""
+  }
+  let prefix = if end == 0 { "{" } else { head.slice(0,end) }
+  let comma = if end > 0 && marker != "" { "," } else { "" }
+  match base_codec::json_parse(prefix + comma + marker + "}") {
+    Ok(obj) => obj
+    Err(_) => base_codec::json_null()
+  }
+}
+
+fn rpc_int_id(frame : base_codec::Json) -> Option[Int] {
+  match prop(frame,"id") {
+    Num(n,"") if n >= -2147483648.0 && n <= 2147483647.0 => Some(n.to_int())
+    _ => None
+  }
+}
+
+fn extract_json_rpc_int_id(head : String) -> Option[Int] {
+  rpc_int_id(rpc_head(head))
+}
+
+fn extract_json_rpc_str_id(head : String) -> Option[String] {
+  match prop(rpc_head(head),"id") { Str(s) => Some(s); _ => None }
+}
+
+fn unsupported_rpc(id : base_codec::Json, message : String = "unsupported app-server request") -> String {
+  RpcFailure::{ jsonrpc: "2.0", id: id, error: RpcError::{ code: -32601, message: message } }.to_json() + "\n"
+}
+
+// Only complete frames may reach a notification handler. A skipped reply or
+// server request still needs to release its caller, even in a short-lived probe.
+fn ScannedLine::rpc_frame(self : ScannedLine) -> Option[(base_codec::Json,Bool)] {
+  match self {
+    Whole(b) => match base_codec::json_parse(b.to_string()) { Ok(f) => Some((f,false)); Err(_) => None }
+    Skipped(_,head,true) => Some((rpc_head(head),true))
+    Skipped(_,_,false) => None
+  }
+}

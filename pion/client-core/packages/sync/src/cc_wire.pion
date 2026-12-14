@@ -5,6 +5,12 @@ import "outbox"
 import "protocol"
 
 fn ClientCore::set_output_in_view(self : ClientCore, in_view : Bool) -> Unit {
+  if in_view {
+    match self.inbox_wake_at {
+      Some(t) if self.choose_now() >= t => self.inbox_check_moments()
+      _ => ()
+    }
+  }
   for change in self.router.set_in_view(in_view) {
     let (topic, event) = change
     let (json, bytes) = self.encode_sub_event(topic, event)
@@ -27,7 +33,7 @@ pub fn ClientCore::refresh_topic(self : ClientCore, topic_name : String) -> Arra
 /// does for the core's own subscriptions; a test driver without the runtime tells its subscriptions so.
 pub fn ClientCore::refresh_topic_out(self : ClientCore, name : String, include : (protocol::Topic) -> Bool = fn(_topic) { true }) -> Unit {
   if protocol::evaluate_topic_policy(protocol::Topic::{ name, params: [] }).lazy_when_idle {
-    self.queue_view_refresh(fn(t : protocol::Topic) -> Bool { t.name == name && include(t) })
+    self.queue_view_refresh(fn(t : protocol::Topic) -> Bool { t.name == name && include(t) }, name=Some(name))
     return
   }
   for sent in self.router.refresh_topic_with_topics(name, include=include) {
@@ -45,6 +51,14 @@ fn ClientCore::push_topic_changes(self : ClientCore, name : String) -> Unit {
   }
 }
 
+fn ClientCore::push_topic_changes_where(self : ClientCore, name : String, include : (protocol::Topic) -> Bool) -> Unit {
+  for sent in self.router.refresh_topic_with_topics(name, include=include) {
+    let (topic, ev) = sent
+    let (json, bytes) = self.encode_sub_event(topic, ev)
+    self.emit_wire_out(json, bytes=bytes)
+  }
+}
+
 /// Refresh all active subscriptions matching `topic_name`, returning `(Topic, CoreEvent)` pairs
 /// so outbound callers can stamp exact `WireOutGen` envelopes.
 pub fn ClientCore::refresh_topic_with_topics(
@@ -55,55 +69,53 @@ pub fn ClientCore::refresh_topic_with_topics(
   self.router.refresh_topic_with_topics(topic_name,include=include)
 }
 
-/// Refresh active per-chat metadata subscriptions (`chatRow`, `chatPeek`, `chatJobs`, `imageNear`)
+/// Refresh active per-chat metadata subscriptions (`chatRow`, `chatWatch`, `chatPeek`, `chatJobs`)
 /// affected by `changed_keys` (including `new:<clientKey>` subscriptions whose `made` row arrived after `POST /sessions`).
 pub fn ClientCore::refresh_chat_row_topics_for(
   self : ClientCore,
   all_dirty : Bool,
   changed_keys : Array[(String, String)],
 ) -> Array[(protocol::Topic, protocol::CoreEvent)] {
-  let out : Array[(protocol::Topic, protocol::CoreEvent)] = []
-  let subs = self.router.active_subs_snapshot()
-  for i in 0..<subs.length() {
-    let (sid, topic) = subs[i]
-    if topic.name != "chatRow" && topic.name != "chatWatch" && topic.name != "chatPeek" && topic.name != "chatJobs" && topic.name != "imageNear" {
-      continue
+  self.refresh_indexed_chat_rows(all_dirty, changed_keys, None)
+}
+
+// A station commit already collected the exact ids for the outbox. A mixed
+// frame (or named aliases) needs its own buckets, with bare names resolved
+// at refresh time, since the station bindings can change before a drain.
+fn ClientCore::chat_row_index(
+  self : ClientCore,
+  keys : Array[(String, String)],
+  row_ids : Option[Map[String, Bool]],
+) -> Map[String, Map[String, Bool]] {
+  // Page work normally counts only page reads. Tests opt into row work
+  // separately, once per batch, outside the subscriber loop.
+  let measure = match self.chat_page_reads.work {
+    Some(work) => work.contains("rowIndex")
+    None => false
+  }
+  let index : Map[String, Map[String, Bool]] = Map::new()
+  match row_ids {
+    Some(ids) => {
+      if measure { self.chat_page_reads.count_work("rowReuse", ids.length()) }
+      let st = self.membership.canonicalize(keys[0].0, fallback_ws=self.workspace)
+      index.set(st, ids)
+      return index
     }
-    let mut hit = all_dirty
-    if !hit {
-      let tst = topic_text(topic, "station")
-      let eff_st = self.membership.canonicalize(if tst.length() > 0 { tst } else { self.station }, fallback_ws=self.workspace)
-      let sess = topic_text(topic, "session")
-      let key = if sess.length() > 0 { sess } else { topic_text(topic, "key") }
-      let resolved_new : Option[Option[(String, Int)]] = if key.starts_with("new:") {
-        Some(self.resolve_made_pending_session(eff_st, key))
-      } else {
-        None
-      }
-      for k in 0..<changed_keys.length() {
-        let (cst, cid) = changed_keys[k]
-        let canon_cst = self.membership.canonicalize(cst, fallback_ws=self.workspace)
-        if eff_st == canon_cst {
-          if key.length() == 0 || key == cid {
-            hit = true
-            break
-          }
-          match resolved_new {
-            Some(Some((made_sess, _))) => if made_sess == cid { hit = true; break }
-            Some(None) => { hit = true; break }
-            None => ()
-          }
-        }
-      }
-    }
-    if hit {
-      match self.router.refresh_sub(sid) {
-        Some(ev) => out.push((topic, ev))
-        None => ()
+    None => ()
+  }
+  if measure { self.chat_page_reads.count_work("rowIndex", keys.length()) }
+  for pair in keys {
+    let st = self.membership.canonicalize(pair.0, fallback_ws=self.workspace)
+    match index.get(st) {
+      Some(ids) => ids.set(pair.1, true)
+      None => {
+        let ids : Map[String, Bool] = Map::new()
+        ids.set(pair.1, true)
+        index.set(st, ids)
       }
     }
   }
-  out
+  index
 }
 
 /// Refresh all active subscriptions matching `topic_name` and encode each with unified `WireOutGen`.
@@ -220,7 +232,7 @@ pub fn ClientCore::encode_call_event(
       Some(g) => protocol::encode_sub_event_with_auth(ev, g)
       None => protocol::encode_core_event(ev)
     }
-    protocol::CoreEvent::Ok(id, _, _) | protocol::CoreEvent::Err(id, _) =>
+    protocol::CoreEvent::Ok(id, _, _) | protocol::CoreEvent::Err(id, _) | protocol::CoreEvent::CodedErr(id, _, _, _) =>
     match self.take_call_wire_gen(id) {
       Some(g) => protocol::encode_sub_event_with_auth(ev, g)
       None => protocol::encode_core_event(ev)
@@ -237,6 +249,9 @@ pub fn ClientCore::encode_sub_event(
   ev : protocol::CoreEvent,
 ) -> (String, Option[Bytes]) {
   let gen = self.auth.wire_out_gen(topic)
+  if topic.name == "chat" {
+    return encode_chat_previews(ev, gen)
+  }
   protocol::encode_sub_event_with_auth(ev, gen)
 }
 
@@ -281,6 +296,11 @@ fn ClientCore::sub_matches_auth_boundary(self : ClientCore, sid : Int64, topic :
   if self.auth.matches_topic(topic, ev) {
     return true
   }
+  match (self.chat_page_reads.deps.subscribers.get(sid), ev.source()) {
+    (Some(page), AuthBoundaryEvent::Workspace(ws, _)) | (Some(page), AuthBoundaryEvent::WorkspaceAndVault(ws, _, _)) =>
+    if page.keys.contains("auth:" + ws) { return true }
+    _ => ()
+  }
   match self.chat_row_dest_ws.get(sid) {
     Some(dest_ws) => match ev.source() {
       AuthBoundaryEvent::Global(_, _) => true
@@ -321,17 +341,34 @@ fn ClientCore::handle_auth_boundary(self : ClientCore, ev : AuthBoundaryEvent) -
   // 1a. What turning a lock on would sign, read under the authorization before: read again as it is next shown.
   match source {
     AuthBoundaryEvent::Global(_, _) => {
+      self.etag_cache.clear()
+      self.reconnect_bg_clear()
+      self.puts_let_go(self.drop_project_lanes(None))
       self.station_searches.clear()
+      self.station_searches.workspace_docs.clear()
       self.archive_forget_where(fn(_station : String) -> Bool { true })
       self.fence_station_observations(None)
       self.workspace_marks.clear()
       self.profiles_overview.clear()
       self.clear_profile_rows_memos()
+      self.pc.forget_parsed_all()
       self.drop_lock_drafts(None)
       self.station_presets_forget(None)
       self.station_memory_forget_kept(None)
     }
     AuthBoundaryEvent::Workspace(ws, _) | AuthBoundaryEvent::WorkspaceAndVault(ws, _, _) => {
+      self.etag_cache.forget_workspace(ws)
+      self.reconnect_bg_forget_workspace(ws)
+      self.puts_let_go(self.drop_project_lanes(Some(ws)))
+      match self.station_searches.workspace_docs.get(ws) {
+        Some(record) => {
+          record.project_roster = None
+          record.display_names = None
+        }
+        None => ()
+      }
+      // (its kept profiles as parsed here: read again under the authorization now)
+      self.pc.forget_parsed(ws)
       self.archive_forget_where(fn(st : String) -> Bool { self.membership.station_workspace(st, fallback_ws=self.workspace) == ws })
       if self.membership.has_pending_auth_confirm(ws) {
         for st in self.collect_stations_to_purge(ws) {
@@ -340,9 +377,9 @@ fn ClientCore::handle_auth_boundary(self : ClientCore, ev : AuthBoundaryEvent) -
       }
       // (its permissions to be confirmed again: nothing heard or shown of its chats kept, nothing noticed meanwhile)
       if self.membership.has_pending_auth_confirm(ws) {
-        self.workspace_marks.forget_workspace(ws, [])
+        self.workspace_marks.forget_workspace(ws, [], keep_sent_in=true)
         self.profiles_overview.forget_workspace(ws)
-        self.forget_profile_rows_workspace(ws)
+        self.forget_profile_rows_workspace(ws, drop_parts=true)
         self.notices_drop_workspace(ws)
       }
       self.search_drop_workspace(ws)
@@ -387,6 +424,7 @@ fn ClientCore::handle_auth_boundary(self : ClientCore, ev : AuthBoundaryEvent) -
   for i in 0..<subs.length() {
     let (sid, st) = subs[i]
     if self.sub_matches_auth_boundary(sid, st, ev) {
+      self.chat_page_reads.things_cards.remove(sid)
       self.router.invalidate_sub_cache_by_id(sid)
       match self.router.refresh_sub_force(sid) {
         Some((topic, sev)) => {

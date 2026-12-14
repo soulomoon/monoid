@@ -28,19 +28,12 @@ export type AdbCall =
   /// asking; a device taken off; the lock pinned here left, and one begun anew.
   /// (`sub`: whose: a device may be signed in to several accounts, each with a lock of its own.)
   | { kind: "personalOpen"; sub: string }
-  /// `elsewhere`: asked from the notice of devices their stations keep beside this device's (the vaults'
-  /// `elsewhereText`): that join only, never another.
-  | { kind: "personalJoin"; sub: string; elsewhere?: true }
+  | { kind: "personalJoin"; sub: string }
   | { kind: "personalCode"; code: string }
   | { kind: "personalCancel" }
   | { kind: "personalRemove"; sub: string; key: string }
   | { kind: "personalPendingDismiss"; sub: string; id: string }
   | { kind: "personalForget"; sub: string }
-  /// `roots`: the geneses the card it was pressed on showed (the vaults' `elsewhereRoots`): only those turned down.
-  | { kind: "personalNotMine"; sub: string; roots: string[] }
-  /// 撤销 of the last 这不是我的 (the vaults' `elsewhereUndoText`).
-  /// `batch`: the press its card showed (the vaults' `elsewhereUndoBatch`): only that one is undone.
-  | { kind: "personalNotMineUndo"; sub: string; batch: number }
   | { kind: "personalRestart"; sub: string }
   /// The grants made before they were signed, signed now at one go (the person asked once).
   | { kind: "personalConfirm" }
@@ -82,7 +75,7 @@ export function parseAdb(name: string, params: unknown): AdbCall | null {
     case "adb.personalOpen":
       return { kind: "personalOpen", sub: text("sub") };
     case "adb.personalJoin":
-      return { kind: "personalJoin", sub: text("sub"), ...(get(params, "elsewhere") === true ? { elsewhere: true as const } : {}) };
+      return { kind: "personalJoin", sub: text("sub") };
     case "adb.personalCode":
       return { kind: "personalCode", code: text("code") };
     case "adb.personalCancel":
@@ -93,10 +86,6 @@ export function parseAdb(name: string, params: unknown): AdbCall | null {
       return { kind: "personalPendingDismiss", sub: text("sub"), id: text("id") };
     case "adb.personalForget":
       return { kind: "personalForget", sub: text("sub") };
-    case "adb.personalNotMineUndo":
-      return { kind: "personalNotMineUndo", sub: text("sub"), batch: typeof get(params, "batch") === "number" ? (get(params, "batch") as number) : -1 };
-    case "adb.personalNotMine":
-      return { kind: "personalNotMine", sub: text("sub"), roots: (arr(get(params, "roots")) ?? []).filter((r): r is string => typeof r === "string" && /^[0-9a-f]{64}$/.test(r)).slice(0, 64) };
     case "adb.personalRestart":
       return { kind: "personalRestart", sub: text("sub") };
     case "adb.personalConfirm":

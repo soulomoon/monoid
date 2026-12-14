@@ -15,11 +15,8 @@ export const STALE_BUILD_MS = 7 * 86_400_000;
 
 declare const __STILLFAIL_BUILT_AT__: number | undefined;
 
-/// The oldest station build talked to; 0: any. 6968 said its build first (#3612), told every stream it leaves the
-/// sidebar to the device and keeps its marks (`made`), and told no `thread-view` or `chat` to one that makes them.
-/// 7143 (#3794) makes the chat list once for everyone (`GET /chats?shared=1`, `chat-shared`, `chat-shared-removed`):
-/// station/sync.ts and rows-made.ts keep no other way of making the sidebar since.
-export const OLDEST_STATION = 7143;
+/// Station 9129 (#6203) serves /presets/kept, /presets/others and /stars and opens chats with presetCopy.
+export const OLDEST_STATION = 9129;
 
 /// A build under this is no release's count of commits, and is not held to the floor: a station run from the sources
 /// says `0.1.0` (station/src/ops/version.ts).

@@ -3,9 +3,12 @@ import { exportJWK, exportPKCS8, generateKeyPair, jwtVerify, SignJWT } from "jos
 import { ulid } from "ulid";
 import { digest, randomSecret, type Tokens } from "../src/auth.ts";
 import type { MailMessage } from "../src/mail.ts";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { brotliCompressSync } from "node:zlib";
 import { NOW_MS, workerScripts } from "./bundles.ts";
+
+const rulesWasmBytes = readFileSync(new URL("../../pion/rules/js/rules.wasm", import.meta.url));
 
 // workerd keeps a WebSocket's TCP connection open some ten seconds after a close the Worker began (Cloudflare does
 // not), and the ws client miniflare hands sockets through says "close" only once it ends: a test waiting on a close
@@ -37,6 +40,8 @@ export interface OutboundRequest {
 
 /** The OpenID provider the harness's `oidc` puts in Google's place. */
 export const OIDC_ISSUER = "https://sso.example.test";
+/** The stand-in L4ES's client for this cloud (an id L4ES made up, its secret). */
+export const L4ES_CLIENT = { id: "cl_3f9a7c1e2b", secret: "s3cret:with/odd+chars" };
 
 /** The Cloudflare Access team the harness's `access` puts in front of the console. */
 const ACCESS_TEAM = "https://team.cloudflareaccess.example";
@@ -115,7 +120,9 @@ export async function harness(
     /** The other product's origins answered as that product (GUESTS, guests.ts), and the secret forwarded requests carry. */
     guests?: unknown[];
     forwardSecret?: string;
-    l4es?: { origins?: string; respond: (request: OutboundRequest) => { status: number; body?: string; headers?: Record<string, string> } };
+    /** A stand-in L4ES service at `origin` (L4ES_ORIGIN, https://l4es.afk.surf by default). */
+    /** Its client there (L4ES_CLIENT_ID, L4ES_CLIENT_SECRET): `L4ES_CLIENT` unless said, none with `client: null`. */
+    l4es?: { origin?: string; client?: { id: string; secret: string } | null; respond: (request: OutboundRequest) => { status: number; body?: string; headers?: Record<string, string> } };
     hubIdentity?: (request: OutboundRequest) => { status: number; body?: string; headers?: Record<string, string> };
     /** Moved into another cloud (FORWARD_TO): where its requests go, answered by `push` as every other outbound one. */
     forwardTo?: string;
@@ -200,7 +207,10 @@ export async function harness(
       }, {
         ...common,
         name: "api",
-        script: scripts.api,
+        modules: [
+          { type: "ESModule", path: "api.js", contents: scripts.api },
+          { type: "CompiledWasm", path: "rules.wasm", contents: rulesWasmBytes },
+        ],
         routes: [...[...hosts, betaHost].flatMap((host) => [`${host}/v1/*`, `${host}/healthz*`, `${host}/install.sh*`, `${host}/install-tui.sh*`, `${host}/install.ps1*`, `${host}/releases/*`, `${host}/.well-known/*`, `${host}/__test/*`]), ...adminHosts.map((host) => `${host}/v1/*`)],
         bindings: {
         PUBLIC_ORIGIN: origin,
@@ -225,7 +235,8 @@ export async function harness(
                 ...(options.access.aud ? { ACCESS_AUD: "test-access-aud" } : {}),
               }
             : {}),
-        ...(options.l4es?.origins !== undefined ? { L4ES_ALLOWED_ORIGINS: options.l4es.origins } : {}),
+        ...(options.l4es?.origin !== undefined ? { L4ES_ORIGIN: options.l4es.origin } : {}),
+        ...(options.l4es && options.l4es.client !== null ? { L4ES_CLIENT_ID: (options.l4es.client ?? L4ES_CLIENT).id, L4ES_CLIENT_SECRET: (options.l4es.client ?? L4ES_CLIENT).secret } : {}),
         ...(options.upstream ? { RELEASES_UPSTREAM: "https://upstream.test/releases" } : {}),
         ...(options.releaseKeys ? { STILLFAIL_RELEASE_KEYS: options.releaseKeys } : {}),
         CHANGELOG_CACHE_SECONDS: String(options.changelogCacheSeconds ?? 0),
@@ -265,7 +276,7 @@ export async function harness(
           const answer = options.hubIdentity({ url: url.href, method: request.method, headers: Object.fromEntries(request.headers), body: new Uint8Array(await request.arrayBuffer()) });
           return new MFResponse(answer.body ?? null, { status: answer.status, headers: { "content-type": "application/json", ...answer.headers } });
         }
-        if (options.l4es && (options.l4es.origins ?? "https://sandbox.l4es.dev").split(",").includes(url.origin)) {
+        if (options.l4es && (options.l4es.origin ?? "https://l4es.afk.surf") === url.origin) {
           const answer = options.l4es.respond({ url: url.href, method: request.method, headers: Object.fromEntries(request.headers), body: new Uint8Array(await request.arrayBuffer()) });
           return new MFResponse(answer.body ?? null, { status: answer.status, headers: answer.headers ?? {} });
         }
@@ -592,7 +603,7 @@ export const STAND_IN_FILES: Record<string, string> = {
   "/preview/404.html": "这是 still.fail 的预览地址",
 };
 
-/** The files the build brotlis beside them (pion/app/scripts/web-app.sh): app.js's, not host.js's (a build without one). */
+/** Model cloud/pack-web.ts with a Brotli copy of app.js and a missing copy of host.js. */
 const STAND_IN_PACKED: Record<string, string> = { "/web/mbui/app.js.br": "/web/mbui/app.js" };
 
 function standInAssets(request: Request): Response {

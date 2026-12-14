@@ -1,0 +1,246 @@
+// Real-SQLite verification & deterministic COMMIT-reduction tests for station-authoritative
+// cache/mirror writes coalesced via `in_soon_tx`:
+// 1. `letters_put` (200 letters) + `letters_told` (letter + `put_thread_json`)
+// 2. `cc_station_usage` (`write_held_station_usage_json` + 7d/30d rollups)
+// 3. `cc_station_file_whole` (`keep_file` batching, eviction, single-DDL caching, DROP TABLE recovery, `kept_file`, `drop_kept_file`)
+// 4. Mixed burst across `workload`, `on_jobs_listed`, `observations`, `screens_kept`, and `drive`
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn cws_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("cache_writes_soon: " + msg)
+  }
+}
+
+fn cws_count_prefix(sh : sqlite_shell::SqliteShell, from : Int, prefix : String) -> Int {
+  let mut n = 0
+  for i in from..<sh.ran.length() {
+    if sh.ran[i].starts_with(prefix) { n += 1 }
+  }
+  n
+}
+
+fn cws_letters_payload(th : Int, from_n : Int, to_n : Int) -> base_codec::Json {
+  let ls : Array[base_codec::Json] = []
+  for n in from_n..=to_n {
+    ls.push(base_codec::json_obj([
+      ("n", base_codec::json_int(n)),
+      ("from", base_codec::json_str("peer-" + n.to_string())),
+      ("text", base_codec::json_str("letter body " + n.to_string())),
+      ("at", base_codec::json_int(2000 + n)),
+    ]))
+  }
+  base_codec::json_obj([
+    ("id", base_codec::json_int(th)),
+    ("letters", base_codec::json_arr(ls)),
+  ])
+}
+
+test "real SQLite: letters_put (200) and letters_told coalesce in soon tx with 0 immediate COMMITs and 1 after flush_soon" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "cws-letters")
+  prb_exec(core.db, "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES ('ws/a', 11, 1, 10, 0, 0, 1000, 1000, 'chat', 's1', '{\"id\":11,\"letters\":0,\"lettersLast\":0}')")
+  let _ = core.db.flush_soon()
+
+  let start = sh.ran.length()
+  core.letters_put(OR_ST, 11, cws_letters_payload(11, 1, 200))
+  cws_must(sbs_count(sh, start, "COMMIT") == 0, "letters_put(200) must emit 0 immediate COMMITs, got " + sbs_count(sh, start, "COMMIT").to_string())
+
+  // Update summary to lettersLast=200 via letters_told adding 201..205 in the same soon tx.
+  prb_exec(core.db, "UPDATE thread SET json = '{\"id\":11,\"letters\":200,\"lettersLast\":200}' WHERE station = 'ws/a' AND id = 11")
+  let start2 = sh.ran.length()
+  core.letters_told(OR_ST, cws_letters_payload(11, 201, 205))
+  cws_must(sbs_count(sh, start2, "COMMIT") == 0, "letters_told must emit 0 immediate COMMITs, got " + sbs_count(sh, start2, "COMMIT").to_string())
+
+  match core.db.flush_soon() {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  cws_must(sbs_count(sh, start2, "COMMIT") == 1, "flush_soon must emit exactly 1 COMMIT, got " + sbs_count(sh, start2, "COMMIT").to_string())
+
+  let other = prb_open(sh, "cws-letters")
+  cws_must(prb_count(other, "SELECT count(*) FROM letter WHERE station = 'ws/a' AND thread = 11") == 205, "all 205 letters durable")
+  match store::get_thread(other, OR_ST, 11) {
+    sql::SqlResult::Ok(Some(rec)) => {
+      cws_must(rec.json.contains("\"lettersLast\":205"), "thread summary lettersLast updated: " + rec.json)
+      cws_must(rec.json.contains("\"letters\":205"), "thread summary letters updated: " + rec.json)
+    }
+    _ => panic("thread 11 missing on second connection")
+  }
+  other.close()
+  sh.dispose()
+}
+
+test "real SQLite: cc_station_usage writes usage + 7d/30d rollups in 0 immediate COMMITs and 1 after flush_soon" {
+  let now = 1796986800000L
+  let rt = effect::Runtime::new_at(None, now)
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let h = match store::open_account_db(sh.sh, "cws-usage") {
+    sql::SqlResult::Ok(x) => x
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let core = ClientCore::new(OPS_WS, OPS_WS + "/st0", rt, h.db, CarryStation::new().transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_choose_host(fn(_a : String) -> Bool { true }, fn() -> Int64 { now })
+  let _ = core.db.flush_soon()
+
+  let start = sh.ran.length()
+  for i in 0..<4 {
+    let addr = OPS_WS + "/st" + i.to_string()
+    let doc = us1_sixty_days(now, core.utc_offset_min, i, 30)
+    let ok = core.write_held_station_usage_json(addr, doc, tag=Some(("etag-" + i.to_string(), "scope")))
+    cws_must(ok, "write_held_station_usage_json ok for st" + i.to_string())
+  }
+  cws_must(sbs_count(sh, start, "COMMIT") == 0, "4 station usage+rollup writes must emit 0 immediate COMMITs, got " + sbs_count(sh, start, "COMMIT").to_string())
+
+  match core.db.flush_soon() {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  cws_must(sbs_count(sh, start, "COMMIT") == 1, "flush_soon must emit exactly 1 COMMIT for all 4 stations' usage+rollups, got " + sbs_count(sh, start, "COMMIT").to_string())
+
+  let other = prb_open(sh, "cws-usage")
+  cws_must(prb_count(other, "SELECT count(*) FROM station WHERE kind = 'usage'") == 4, "4 usage docs durable")
+  cws_must(prb_count(other, "SELECT count(*) FROM usage_rollup") == 4, "4 7d rollups durable")
+  cws_must(prb_count(other, "SELECT count(*) FROM usage_rollup_30") == 4, "4 30d rollups durable")
+  other.close()
+  sh.dispose()
+}
+
+test "real SQLite: keep_file batching, eviction, single-DDL caching, DROP TABLE recovery, kept_file & drop_kept_file" {
+  let now = [100000000L]
+  let rt = effect::Runtime::new_at(None, now[0])
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "cws-file-kept")
+  core.drive_kept = DriveKept::none(fn() -> Int64 { now[0] })
+  let _ = core.db.flush_soon()
+
+  // Seed 64 entries totaling 64 MiB (each size=1 MiB, empty bytes) so next keep_file triggers eviction.
+  let _ = core.db.exec(FILE_KEPT_DDL)
+  core.db.verified_tables.remove("file_kept")
+  let seed_b = sql::Burst::new(core.db)
+  let _ = match seed_b.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for i in 0..<64 {
+      match b.run(FILE_KEPT_PUT, params=[
+        kj_str(OR_ST), kj_str("s0"), kj_str("seed-" + i.to_string()), kj_str("thumb"),
+        kj_str("image/png"), kj_int(1048576L), kj_int(1000L + i.to_int64()), kj_str(""),
+      ]) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+    sql::SqlResult::Ok(())
+  }) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+
+  let start = sh.ran.length()
+  let body = "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo="
+  for i in 0..<20 {
+    now[0] = now[0] + 10L
+    core.keep_file(OR_ST, "s1", "thumb-" + i.to_string() + ".png", "thumb", "image/png", body)
+  }
+  cws_must(sbs_count(sh, start, "COMMIT") == 0, "20 keep_file writes + eviction must emit 0 immediate COMMITs")
+  let ddl_count = cws_count_prefix(sh, start, "CREATE TABLE IF NOT EXISTS file_kept")
+  cws_must(ddl_count == 1, "FILE_KEPT_DDL must run at most once across 20 keep_file calls, got " + ddl_count.to_string())
+
+  // Advance clock past FILE_SHOWN_EVERY and touch kept_file + drop_kept_file in the same soon tx.
+  now[0] = now[0] + FILE_SHOWN_EVERY + 1000L
+  let hit = core.kept_file(OR_ST, "s1", "thumb-0.png", "thumb")
+  cws_must(hit == Some(("image/png", body)), "kept_file readback inside soon tx")
+  core.drop_kept_file(OR_ST, "s1", "thumb-1.png", "thumb")
+  cws_must(sbs_count(sh, start, "COMMIT") == 0, "kept_file + drop_kept_file must emit 0 immediate COMMITs")
+
+  match core.db.flush_soon() {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  cws_must(sbs_count(sh, start, "COMMIT") == 1, "flush_soon must emit 1 COMMIT for all keep_file + eviction + used + drop")
+
+  let other = prb_open(sh, "cws-file-kept")
+  cws_must(prb_count(other, "SELECT count(*) FROM file_kept WHERE session = 's1'") == 19, "19 s1 thumbs durable (20 kept - 1 dropped)")
+  cws_must(prb_count(other, "SELECT count(*) FROM file_kept WHERE session = 's0'") < 64, "eviction removed oldest s0 rows")
+  other.close()
+
+  // Verify DROP TABLE file_kept runtime recovery when verified_tables still has "file_kept".
+  prb_exec(core.db, "DROP TABLE file_kept")
+  let rec_start = sh.ran.length()
+  core.keep_file(OR_ST, "s2", "recovered.png", "thumb", "image/png", body)
+  cws_must(sbs_count(sh, rec_start, "COMMIT") == 0, "recovered keep_file emits 0 immediate COMMITs")
+  match core.db.flush_soon() {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  cws_must(sbs_count(sh, rec_start, "COMMIT") == 1, "recovered keep_file commits in 1 COMMIT")
+  let other2 = prb_open(sh, "cws-file-kept")
+  cws_must(prb_count(other2, "SELECT count(*) FROM file_kept WHERE session = 's2' AND name = 'recovered.png'") == 1, "recovered row durable")
+  other2.close()
+  sh.dispose()
+}
+
+test "real SQLite: mixed burst across workload, jobs_listed, observations, screens_kept, and drive commits in 1 COMMIT" {
+  let now = 1796986800000L
+  let rt = effect::Runtime::new_at(None, now)
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let st = CarryStation::new()
+  let h = match store::open_account_db(sh.sh, "cws-mixed") {
+    sql::SqlResult::Ok(x) => x
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let core = ClientCore::new(OPS_WS, OPS_WS + "/st0", rt, h.db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_choose_host(fn(_a : String) -> Bool { true }, fn() -> Int64 { now })
+  let addr = OPS_WS + "/st0"
+  let _ = core.db.flush_soon()
+
+  let start = sh.ran.length()
+  // 1) jobs_listed
+  (core.events.on_jobs_listed)()
+  // 2) observations (keep + forget)
+  core.keep_observation(addr, "linkPreview\nhttps://example.com/a", base_codec::json_obj([("title", base_codec::json_str("A"))]))
+  core.keep_observation(addr, "linkPreview\nhttps://example.com/b", base_codec::json_obj([("title", base_codec::json_str("B"))]))
+  core.forget_observation(addr, "linkPreview\nhttps://example.com/b")
+  // 3) screens_kept (keep + unkeep)
+  core.station_memory_keep("screens", addr, MemoryList::{ list: [base_codec::json_obj([("id", base_codec::json_str("scr1"))])], outdated: false, browser: false, gen: 0 })
+  core.station_memory_unkeep("terminals", addr)
+  // 4) drive_took (2xx upsert)
+  let dtopic = protocol::Topic::{
+    name: "drive",
+    params: [("station", base_codec::json_str(addr)), ("root", base_codec::json_str("home")), ("path", base_codec::json_str(""))],
+  }
+  core.drive_took(dtopic, protocol::topic_key(dtopic), StationGot::Answered(200, base_codec::json_obj([("entries", base_codec::json_arr([]))])))
+  // 5) workload (2xx fetch via CarryStation)
+  let wl_body = "{\"from\":1000,\"to\":2000,\"stepMs\":60000,\"asOf\":2000,\"series\":[]}"
+  core.fetch_station_workload(addr, 1000L, 2000L, 60000, false)
+  let _ = rt.run_ready()
+  match us1_open(st, "/usage/workload") {
+    Some(w) => st.answer(w, 200, wl_body)
+    None => panic("expected inflight /usage/workload request")
+  }
+  let _ = rt.run_ready()
+
+  cws_must(sbs_count(sh, start, "COMMIT") == 0, "mixed cache burst must emit 0 immediate COMMITs, got " + sbs_count(sh, start, "COMMIT").to_string())
+  match core.db.flush_soon() {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  cws_must(sbs_count(sh, start, "COMMIT") == 1, "mixed cache burst must emit exactly 1 COMMIT after flush_soon, got " + sbs_count(sh, start, "COMMIT").to_string())
+
+  let other = prb_open(sh, "cws-mixed")
+  cws_must(prb_count(other, "SELECT count(*) FROM list WHERE station = '" + addr + "' AND list = 'jobs'") == 1, "list('jobs') durable")
+  cws_must(prb_count(other, "SELECT count(*) FROM station WHERE address = '" + addr + "' AND kind = 'memory\nlinkPreview\nhttps://example.com/a'") == 1, "observation durable")
+  cws_must(prb_count(other, "SELECT count(*) FROM station WHERE address = '" + addr + "' AND kind = 'memory\nlinkPreview\nhttps://example.com/b'") == 0, "forgotten observation removed")
+  cws_must(prb_count(other, "SELECT count(*) FROM station WHERE address = '" + addr + "' AND kind = 'memory\nscreens'") == 1, "screens_kept durable")
+  cws_must(prb_count(other, "SELECT count(*) FROM station WHERE address = '" + addr + "' AND kind = 'drive\nhome\n'") == 1, "drive folder durable")
+  cws_must(prb_count(other, "SELECT count(*) FROM station WHERE address = '" + addr + "' AND kind = 'memory\nworkload\n1000\n2000\n60000'") == 1, "workload durable")
+  other.close()
+  sh.dispose()
+}

@@ -3,6 +3,8 @@
 // across transient failures, and attaches it to host samples once known.
 
 import "base_codec"
+import "host_runtime"
+import "net"
 import "station_common"
 
 pub let EGRESS_TRACE_URL : String = "https://www.cloudflare.com/cdn-cgi/trace"
@@ -73,25 +75,31 @@ struct EgressState {
   mut looked : Bool
 }
 
+/// `ask` is given the descriptor a stop wakes (-1 for none), which ends its wait for the answer at once.
 pub struct EgressLook {
   state : Mutex[EgressState]
-  ask : () -> Result[String, String]
+  ask : (Int) -> Result[String, String]
 }
 
-pub fn EgressLook::new(ask : () -> Result[String, String]) -> EgressLook {
+pub fn EgressLook::new(ask : (Int) -> Result[String, String]) -> EgressLook {
   EgressLook::{
     state: Mutex::new(EgressState::{ seen: None, looking: false, last_look_ms: 0L, looked: false }),
     ask: ask,
   }
 }
 
-pub fn EgressLook::default_cloudflare() -> EgressLook {
-  EgressLook::new(fn() -> Result[String, String] {
+pub fn EgressLook::default_cloudflare() -> EgressLook { EgressLook::trace_at(EGRESS_TRACE_URL) }
+
+/// Asks `url` for a Cloudflare trace, for at most `EGRESS_WAIT_MS` or until the stop `wake` names.
+pub fn EgressLook::trace_at(url : String) -> EgressLook {
+  EgressLook::new(fn(wake : Int) -> Result[String, String] {
     let empty = Bytes::new(0)
     let out = ptr_alloc(8L)
     ptr_write_i32(out, 0L, 0)
     ptr_write_i32(out, 4L, 0)
-    let raw = hn_http_bytes("GET".as_cstr(), EGRESS_TRACE_URL.as_cstr(), "".as_cstr(), bytes_data_ptr(empty), 0, -1, EGRESS_WAIT_MS, 65536, out, ptr_offset(out, 4L))
+    // (through the proxy agentEnv names, as the agents' requests go out: egress.ts `profileFetch`)
+    let (mode, proxy) = egress_now(AGENT_EGRESS, url)
+    let raw = hn_http_bytes_via("GET".as_cstr(), url.as_cstr(), "".as_cstr(), bytes_data_ptr(empty), 0, wake, EGRESS_WAIT_MS, 65536, mode, proxy.as_cstr(), out, ptr_offset(out, 4L))
     let status = ptr_read_i32(out, 0L)
     let n = ptr_read_i32(out, 4L)
     ptr_free(out)
@@ -115,7 +123,7 @@ pub fn EgressLook::now(self : EgressLook) -> Option[Egress] {
 }
 
 /// Claims a background lookup slot if never checked or `EGRESS_EVERY_MS` (30m) has elapsed.
-/// Returns `true` when the caller should run `run_started()` asynchronously off the request thread.
+/// Returns `true` when the caller should run `run_started_until()` asynchronously off the request thread.
 pub fn EgressLook::start_if_due(self : EgressLook, now_ms : Int64) -> Bool {
   let st = self.state.lock()
   let due = !st.looked || (now_ms - st.last_look_ms) >= EGRESS_EVERY_MS
@@ -130,9 +138,10 @@ pub fn EgressLook::start_if_due(self : EgressLook, now_ms : Int64) -> Bool {
   true
 }
 
-/// Completes a lookup claimed by `start_if_due`; a failed lookup retains the last-good reading.
-pub fn EgressLook::run_started(self : EgressLook) -> Unit {
-  let res = (self.ask)()
+/// Completes a lookup claimed by `start_if_due`, given up as `wake` (a stop's descriptor, -1 for none) says; a failed
+/// lookup retains the last-good reading.
+pub fn EgressLook::run_started(self : EgressLook, wake : Int) -> Unit {
+  let res = (self.ask)(wake)
   let st = self.state.lock()
   match res {
     Ok(body) => st.seen = egress_of(body)
@@ -142,8 +151,22 @@ pub fn EgressLook::run_started(self : EgressLook) -> Unit {
   self.state.unlock()
 }
 
-/// Runs one lookup at a time; a failed lookup retains the last-good reading.
-pub fn EgressLook::look(self : EgressLook) -> Unit {
+/// `run_started` until `stop`: a station stopping never waits on Cloudflare's answer.
+pub fn EgressLook::run_started_until(self : EgressLook, w : World, stop : host_runtime::CancelToken) -> Unit {
+  let wake = if host_runtime::cancelled(stop) { -1 } else { host_runtime::subscribe(stop) }
+  if wake < 0 {
+    // (stopping, or no descriptor to stop it by: not asked, the claim let go)
+    let st = self.state.lock()
+    st.looking = false
+    self.state.unlock()
+    return
+  }
+  self.run_started(wake)
+  host_runtime::unsubscribe(w, stop, wake)
+}
+
+/// Runs one lookup at a time, given up as `wake` says; a failed lookup retains the last-good reading.
+pub fn EgressLook::look(self : EgressLook, wake : Int) -> Unit {
   let st = self.state.lock()
   if st.looking {
     self.state.unlock()
@@ -153,7 +176,7 @@ pub fn EgressLook::look(self : EgressLook) -> Unit {
   st.looked = true
   self.state.unlock()
 
-  let res = (self.ask)()
+  let res = (self.ask)(wake)
 
   let st2 = self.state.lock()
   match res {
@@ -162,4 +185,36 @@ pub fn EgressLook::look(self : EgressLook) -> Unit {
   }
   st2.looking = false
   self.state.unlock()
+}
+
+/// The station's own look (services.ts `new Host(..., new EgressLook())`): followed from the start, read by every host
+/// sample, the members' `GET /host` and the local `/admin-api/host` alike.
+pub let STATION_EGRESS : EgressLook = EgressLook::default_cloudflare()
+
+/// Looks now and every `EGRESS_EVERY_MS` after until `stop` (egress.ts `follow`), on the caller's thread.
+pub fn follow_egress(w : World, stop : host_runtime::CancelToken) -> Unit {
+  // (the first look goes out as the agents' requests do, so it waits for agentEnv's proxy to be told)
+  let told : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, AGENT_EGRESS_TOLD)
+  match told {
+    Ok(r) => {
+      let stopping = host_runtime::subscribe(stop)
+      if stopping >= 0 { let _ = r.add(w, stopping, 0, net::EV_READ) }
+      while !host_runtime::cancelled(AGENT_EGRESS_TOLD) && !host_runtime::cancelled(stop) {
+        if r.wait(w, -1) is Err(_) { break }
+      }
+      if stopping >= 0 { r.remove(w, stopping); host_runtime::unsubscribe(w, stop, stopping) }
+      r.close(w)
+    }
+    Err(_) => ()
+  }
+  let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
+  let poll = match opened { Ok(p) => p; Err(_) => return }
+  while !host_runtime::cancelled(stop) {
+    // (claimed as a sample's would claim it, so `/admin-api/host` starts none of its own meanwhile)
+    if STATION_EGRESS.start_if_due(clock_now_ms(w)) { STATION_EGRESS.run_started_until(w, stop) }
+    // timer: an external system without push (Cloudflare's trace)
+    // (a moment past the half hour, so a wake a little early never finds the look not yet due)
+    let _ = poll.wait(w, EGRESS_EVERY_MS.to_int() + 1000)
+  }
+  poll.close(w)
 }

@@ -361,11 +361,155 @@ pub fn file_line(path : String, hash : String, size : Double) -> String {
   js_json::stringify(jval_obj([("file", jval_str(hash)), ("size", jval_num(size)), ("path", jval_str(path))]))
 }
 
-let FOLD_SCHEMA : String = "CREATE TABLE IF NOT EXISTS rows (tbl INTEGER NOT NULL, k TEXT NOT NULL, seq INTEGER NOT NULL, line TEXT NOT NULL, thread INTEGER, session TEXT, message INTEGER NOT NULL, PRIMARY KEY (tbl, k)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS rows_order ON rows (tbl, seq); CREATE INDEX IF NOT EXISTS rows_thread ON rows (thread) WHERE thread IS NOT NULL; CREATE INDEX IF NOT EXISTS rows_session ON rows (session) WHERE session IS NOT NULL; CREATE TABLE IF NOT EXISTS attached (tbl INTEGER NOT NULL, k TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (tbl, k, path)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS attached_path ON attached (path); CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, seq INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS files_order ON files (seq); CREATE TABLE IF NOT EXISTS transcripts (path TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS transcripts_order ON transcripts (seq); CREATE TABLE IF NOT EXISTS tr_dels (path TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS dels (tk TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS gone (line TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;"
+// `rows`, `files` and `transcripts` are rowid tables with their big text last: a key, a thread or a session is read
+// off the table's own page without the line's overflow chain, and a secondary index holds a rowid, not the whole key.
+// Each output is one statement walking its order index (`rows_order`, `files_order`, `transcripts_order`: a few bytes
+// a row), never a sort: a sort copies every line into a temporary B-tree, a fold's size on disk again and its sorter's
+// memory on top of the page cache, which the export's heap bound (1 MiB of cache) does not leave. A line short enough
+// to sit on its row's page is read by any scan of the table, so `counts` reads the messages from `rows_message`.
+let FOLD_SCHEMA : String = "CREATE TABLE IF NOT EXISTS rows (tbl INTEGER NOT NULL, k TEXT NOT NULL, seq INTEGER NOT NULL, thread INTEGER, session TEXT, message INTEGER NOT NULL, line TEXT NOT NULL, UNIQUE (tbl, k)); CREATE INDEX IF NOT EXISTS rows_order ON rows (tbl, seq); CREATE INDEX IF NOT EXISTS rows_thread ON rows (thread) WHERE thread IS NOT NULL; CREATE INDEX IF NOT EXISTS rows_session ON rows (session) WHERE session IS NOT NULL; CREATE INDEX IF NOT EXISTS rows_message ON rows (message) WHERE message = 1; CREATE TABLE IF NOT EXISTS attached (tbl INTEGER NOT NULL, k TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (tbl, k, path)) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS attached_path ON attached (path); CREATE TABLE IF NOT EXISTS evicted_threads (thread INTEGER PRIMARY KEY) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS files (path TEXT UNIQUE NOT NULL, seq INTEGER NOT NULL, hash TEXT NOT NULL, size INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS files_order ON files (seq); CREATE TABLE IF NOT EXISTS transcripts (path TEXT UNIQUE NOT NULL, seq INTEGER NOT NULL, line TEXT NOT NULL); CREATE INDEX IF NOT EXISTS transcripts_order ON transcripts (seq); CREATE TABLE IF NOT EXISTS tr_dels (path TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS dels (tk TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL) WITHOUT ROWID; CREATE TABLE IF NOT EXISTS gone (line TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;"
 
 pub struct Folded {
   db : sql_db::Db
   mut seq : Int64
+  // Whether `attached`, `dels`, `tr_dels` and `evicted_threads` may hold a row: the fold starts on empty tables and only
+  // `Folded::apply` writes them, so a delete from one never written is skipped.
+  mut has_attached : Bool
+  mut has_dels : Bool
+  mut has_tr_dels : Bool
+  mut has_evicted : Bool
+  // Bounded write buffers: `rows` and `transcripts` upserts are written a statement per chunk (`Folded::flush`), and
+  // every read of the fold flushes them first, as does a delete from the table they write.
+  mut pending_rows : Array[Array[base_codec::Json]]
+  mut pending_row_bytes : Int
+  mut pending_transcripts : Array[Array[base_codec::Json]]
+  mut pending_tr_bytes : Int
+}
+
+let PENDING_ROWS_MOST : Int = 100 // 7 parameters a row: 700 < SQLite's 999
+let PENDING_ROW_BYTES_MOST : Int = 1048576
+let PENDING_TRANSCRIPTS_MOST : Int = 200 // 3 parameters a row: 600 < 999
+let PENDING_TR_BYTES_MOST : Int = 524288
+
+let ROWS_UPSERT_HEAD : String = "INSERT INTO rows (tbl, k, seq, line, thread, session, message) VALUES "
+let ROWS_UPSERT_TAIL : String = " ON CONFLICT (tbl, k) DO UPDATE SET seq = excluded.seq, line = excluded.line, thread = excluded.thread, session = excluded.session, message = excluded.message"
+let TRANSCRIPTS_UPSERT_HEAD : String = "INSERT INTO transcripts (path, seq, line) VALUES "
+let TRANSCRIPTS_UPSERT_TAIL : String = " ON CONFLICT (path) DO UPDATE SET seq = excluded.seq, line = excluded.line"
+
+/// The largest chunk of at most `most` rows to write out of `left`: `most` itself, else a power of two, so a fold's
+/// statements take few shapes (the prepared statement cache keeps them) however many rows are left at a flush.
+fn pending_chunk(left : Int, most : Int) -> Int {
+  if left >= most {
+    return most
+  }
+  let mut n = 1
+  while n * 2 <= left {
+    n = n * 2
+  }
+  n
+}
+
+fn upsert_sql(head : String, tail : String, row : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string(head)
+  for i in 0..<n {
+    if i > 0 {
+      sb.write_string(", ")
+    }
+    sb.write_string(row)
+  }
+  sb.write_string(tail)
+  sb.to_string()
+}
+
+/// Writes `pending` a multi-row upsert per chunk, in order: SQLite applies a statement's `VALUES` rows one after
+/// another, so a key met twice ends as its later row, as statements a row each would leave it.
+fn flush_pending(
+  db : sql_db::Db,
+  pending : Array[Array[base_codec::Json]],
+  most : Int,
+  head : String,
+  tail : String,
+  row : String,
+) -> Result[Unit, String] {
+  let mut at = 0
+  while at < pending.length() {
+    let n = pending_chunk(pending.length() - at, most)
+    let params : Array[base_codec::Json] = []
+    for i in at..<(at + n) {
+      let r = pending[i]
+      for j in 0..<r.length() {
+        params.push(r[j])
+      }
+    }
+    match db.run(upsert_sql(head, tail, row, n), params) {
+      Ok(_) => ()
+      Err(e) => return Err(e.message)
+    }
+    at = at + n
+  }
+  Ok(())
+}
+
+fn Folded::flush_rows(self : Folded) -> Result[Unit, String] {
+  if self.pending_rows.length() == 0 {
+    return Ok(())
+  }
+  let pending = self.pending_rows
+  self.pending_rows = []
+  self.pending_row_bytes = 0
+  flush_pending(self.db, pending, PENDING_ROWS_MOST, ROWS_UPSERT_HEAD, ROWS_UPSERT_TAIL, "(?, ?, ?, ?, ?, ?, ?)")
+}
+
+fn Folded::flush_transcripts(self : Folded) -> Result[Unit, String] {
+  if self.pending_transcripts.length() == 0 {
+    return Ok(())
+  }
+  let pending = self.pending_transcripts
+  self.pending_transcripts = []
+  self.pending_tr_bytes = 0
+  flush_pending(self.db, pending, PENDING_TRANSCRIPTS_MOST, TRANSCRIPTS_UPSERT_HEAD, TRANSCRIPTS_UPSERT_TAIL, "(?, ?, ?)")
+}
+
+/// Writes what the fold holds unwritten; before anything reads `folded.db` itself.
+pub fn Folded::flush(self : Folded) -> Result[Unit, String] {
+  self.flush_rows()?
+  self.flush_transcripts()
+}
+
+fn Folded::push_row(
+  self : Folded,
+  tbl : Int,
+  key : String,
+  seq : Int64,
+  line : String,
+  thread : base_codec::Json,
+  session : base_codec::Json,
+  is_msg : Bool,
+) -> Result[Unit, String] {
+  self.pending_rows.push([
+    base_codec::json_int(tbl),
+    base_codec::json_str(key),
+    base_codec::json_int64(seq),
+    base_codec::json_str(line),
+    thread,
+    session,
+    base_codec::json_int(if is_msg { 1 } else { 0 }),
+  ])
+  self.pending_row_bytes = self.pending_row_bytes + line.length() + key.length()
+  if self.pending_rows.length() >= PENDING_ROWS_MOST || self.pending_row_bytes >= PENDING_ROW_BYTES_MOST {
+    return self.flush_rows()
+  }
+  Ok(())
+}
+
+fn Folded::push_transcript(self : Folded, path : base_codec::Json, seq : Int64, line : String) -> Result[Unit, String] {
+  self.pending_transcripts.push([path, base_codec::json_int64(seq), base_codec::json_str(line)])
+  self.pending_tr_bytes = self.pending_tr_bytes + line.length()
+  if self.pending_transcripts.length() >= PENDING_TRANSCRIPTS_MOST || self.pending_tr_bytes >= PENDING_TR_BYTES_MOST {
+    return self.flush_transcripts()
+  }
+  Ok(())
 }
 
 /// Scoped temporary folder DB (`Folded::with_open`), strictly enforcing Windows-safe order:
@@ -405,7 +549,18 @@ pub fn Folded::with_open[T](
       return Err(e.message)
     }
   }
-  let folded = Folded::{ db: db, seq: 0.to_int64() }
+  let folded = Folded::{
+    db: db,
+    seq: 0.to_int64(),
+    has_attached: false,
+    has_dels: false,
+    has_tr_dels: false,
+    has_evicted: false,
+    pending_rows: [],
+    pending_row_bytes: 0,
+    pending_transcripts: [],
+    pending_tr_bytes: 0,
+  }
   let res = db.with_temp_write_tx(
     fn(e : sql_db::SqlError) -> String { e.message },
     fn() -> Result[T, String] { f(folded) },
@@ -428,7 +583,7 @@ pub fn Folded::with_open[T](
 }
 
 pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
-  match folded_apply_fast(self.db, self.seq + 1.to_int64(), line) {
+  match folded_apply_fast(self, self.seq + 1.to_int64(), line) {
     Ok(true) => {
       self.seq = self.seq + 1.to_int64()
       return Ok(())
@@ -473,28 +628,34 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
         }
       }
       let is_msg = table == "entries" && opt_str_is(text_of(jval_get(row, "kind")), "message")
-      match db.run(
-        "INSERT INTO rows (tbl, k, seq, line, thread, session, message) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tbl, k) DO UPDATE SET seq = excluded.seq, line = excluded.line, thread = excluded.thread, session = excluded.session, message = excluded.message",
-        [
-          base_codec::json_int(tbl),
-          base_codec::json_str(key),
-          base_codec::json_int64(seq),
-          base_codec::json_str(line),
-          thread,
-          session,
-          base_codec::json_int(if is_msg { 1 } else { 0 }),
-        ],
-      ) {
-        Ok(_) => ()
-        Err(e) => return Err(e.message)
+      match self.push_row(tbl, key, seq, line, thread, session, is_msg) {
+        Ok(()) => ()
+        Err(e) => return Err(e)
       }
-      match db.run("DELETE FROM attached WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), base_codec::json_str(key)]) {
-        Ok(_) => ()
-        Err(e) => return Err(e.message)
+      // Only `entries` and `letters` rows name attachments.
+      if self.has_attached && (table == "entries" || table == "letters") {
+        match db.run("DELETE FROM attached WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), base_codec::json_str(key)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
+      }
+      if table == "threads" {
+        match jval_get(row, "cloud_evicted_at") {
+          Some(js_json::JValue::Num(_)) => {
+            self.has_evicted = true
+            let _ = db.run("INSERT OR IGNORE INTO evicted_threads (thread) VALUES (?)", [thread])
+          }
+          _ => {
+            if self.has_evicted {
+              let _ = db.run("DELETE FROM evicted_threads WHERE thread = ?", [thread])
+            }
+          }
+        }
       }
       if table == "entries" || table == "letters" {
         let paths = attached_paths(row)
         for i in 0..<paths.length() {
+          self.has_attached = true
           match db.run(
             "INSERT OR IGNORE INTO attached (tbl, k, path) VALUES (?, ?, ?)",
             [base_codec::json_int(tbl), base_codec::json_str(key), base_codec::json_str(paths[i])],
@@ -504,9 +665,11 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
           }
         }
       }
-      match db.run("DELETE FROM dels WHERE tk = ?", [base_codec::json_str(table + "|" + key)]) {
-        Ok(_) => ()
-        Err(e) => return Err(e.message)
+      if self.has_dels {
+        match db.run("DELETE FROM dels WHERE tk = ?", [base_codec::json_str(table + "|" + key)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
       }
       return Ok(())
     }
@@ -527,14 +690,21 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
         Ok(k) => k
         Err(e) => return Err(e)
       }
+      match self.flush_rows() {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
       match db.run("DELETE FROM rows WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), base_codec::json_str(key)]) {
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
-      match db.run("DELETE FROM attached WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), base_codec::json_str(key)]) {
-        Ok(_) => ()
-        Err(e) => return Err(e.message)
+      if self.has_attached {
+        match db.run("DELETE FROM attached WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), base_codec::json_str(key)]) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
       }
+      self.has_dels = true
       match db.run(
         "INSERT INTO dels (tk, seq, line) VALUES (?, ?, ?) ON CONFLICT (tk) DO UPDATE SET seq = excluded.seq, line = excluded.line",
         [base_codec::json_str(table + "|" + key), base_codec::json_int64(seq), base_codec::json_str(line)],
@@ -552,7 +722,11 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
       let column = if is_session { "session" } else { "thread" }
       let value = if is_session { jval_param(jval_get(rec, "key")) } else { jval_param(jval_get(rec, "id")) }
       let tbls = if is_session { session_of_tbls() } else { thread_of_tbls() }
-      let rows = match db.all("SELECT tbl, k FROM rows WHERE " + column + " = ?", [value]) {
+      match self.flush_rows() {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
+      let rows = match db.all("SELECT rowid AS id, tbl, k FROM rows WHERE " + column + " = ?", [value]) {
         Ok(rs) => rs
         Err(e) => return Err(e.message)
       }
@@ -569,13 +743,19 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
           Some(kv) => kv
           None => base_codec::json_null()
         }
-        match db.run("DELETE FROM rows WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), k]) {
+        let id = match r.get("id") {
+          Some(v) => v
+          None => base_codec::json_null()
+        }
+        match db.run("DELETE FROM rows WHERE rowid = ?", [id]) {
           Ok(_) => ()
           Err(e) => return Err(e.message)
         }
-        match db.run("DELETE FROM attached WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), k]) {
-          Ok(_) => ()
-          Err(e) => return Err(e.message)
+        if self.has_attached {
+          match db.run("DELETE FROM attached WHERE tbl = ? AND k = ?", [base_codec::json_int(tbl), k]) {
+            Ok(_) => ()
+            Err(e) => return Err(e.message)
+          }
         }
       }
       match db.run(
@@ -605,16 +785,15 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
   match jval_get(rec, "tr") {
     Some(tr_path) => {
       let p = jval_param(Some(tr_path))
-      match db.run(
-        "INSERT INTO transcripts (path, seq, line) VALUES (?, ?, ?) ON CONFLICT (path) DO UPDATE SET seq = excluded.seq, line = excluded.line",
-        [p, base_codec::json_int64(seq), base_codec::json_str(line)],
-      ) {
-        Ok(_) => ()
-        Err(e) => return Err(e.message)
+      match self.push_transcript(p, seq, line) {
+        Ok(()) => ()
+        Err(e) => return Err(e)
       }
-      match db.run("DELETE FROM tr_dels WHERE path = ?", [p]) {
-        Ok(_) => ()
-        Err(e) => return Err(e.message)
+      if self.has_tr_dels {
+        match db.run("DELETE FROM tr_dels WHERE path = ?", [p]) {
+          Ok(_) => ()
+          Err(e) => return Err(e.message)
+        }
       }
       return Ok(())
     }
@@ -623,10 +802,15 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
   match jval_get(rec, "tr_del") {
     Some(tr_path) => {
       let p = jval_param(Some(tr_path))
+      match self.flush_transcripts() {
+        Ok(()) => ()
+        Err(e) => return Err(e)
+      }
       match db.run("DELETE FROM transcripts WHERE path = ?", [p]) {
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
+      self.has_tr_dels = true
       match db.run(
         "INSERT INTO tr_dels (path, seq, line) VALUES (?, ?, ?) ON CONFLICT (path) DO UPDATE SET seq = excluded.seq, line = excluded.line",
         [p, base_codec::json_int64(seq), base_codec::json_str(line)],
@@ -642,60 +826,26 @@ pub fn Folded::apply(self : Folded, line : String) -> Result[Unit, String] {
 }
 
 pub fn Folded::each_row(self : Folded, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  self.flush_rows()?
   folded_each_row_stream(self.db, f)
 }
 
 pub fn Folded::each_named_file(self : Folded, f : (String, String, Double) -> Result[Unit, String]) -> Result[Unit, String] {
-  let mut seq = 0.0
-  while true {
-    let rows = match self.db.all(
-      "SELECT f.seq, f.path, f.hash, f.size FROM files f WHERE f.seq > ? AND EXISTS (SELECT 1 FROM attached a WHERE a.path = f.path) ORDER BY f.seq LIMIT ?",
-      [sql_db::double_to_json(seq), base_codec::json_int(PAGE_SIZE)],
-    ) {
-      Ok(rs) => rs
-      Err(e) => return Err(e.message)
-    }
-    for i in 0..<rows.length() {
-      let r = rows[i]
-      match f(field_text(r, "path"), field_text(r, "hash"), field_num(r, "size")) {
-        Ok(()) => ()
-        Err(e) => return Err(e)
-      }
-      seq = field_num(r, "seq")
-    }
-    if rows.length() < PAGE_SIZE {
-      break
-    }
-  }
-  Ok(())
+  self.flush_rows()?
+  fold_stream(
+    self.db,
+    "SELECT f.path, f.hash, f.size FROM files f WHERE EXISTS (SELECT 1 FROM attached a LEFT JOIN rows r ON r.tbl = a.tbl AND r.k = a.k WHERE a.path = f.path AND (r.thread IS NULL OR NOT EXISTS (SELECT 1 FROM evicted_threads e WHERE e.thread = r.thread))) ORDER BY f.seq",
+    fn(cur : sql_db::RowCursor) -> Result[Unit, String] { f(cur.str(0), cur.str(1), cur.double(2)) },
+  )
 }
 
 pub fn Folded::each_transcript(self : Folded, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
-  let mut seq = 0.0
-  while true {
-    let rows = match self.db.all(
-      "SELECT seq, line FROM transcripts WHERE seq > ? ORDER BY seq LIMIT ?",
-      [sql_db::double_to_json(seq), base_codec::json_int(PAGE_SIZE)],
-    ) {
-      Ok(rs) => rs
-      Err(e) => return Err(e.message)
-    }
-    for i in 0..<rows.length() {
-      let r = rows[i]
-      match f(field_text(r, "line")) {
-        Ok(()) => ()
-        Err(e) => return Err(e)
-      }
-      seq = field_num(r, "seq")
-    }
-    if rows.length() < PAGE_SIZE {
-      break
-    }
-  }
-  Ok(())
+  self.flush_transcripts()?
+  fold_stream(self.db, "SELECT line FROM transcripts ORDER BY seq", fn(cur : sql_db::RowCursor) -> Result[Unit, String] { f(cur.str(0)) })
 }
 
 pub fn Folded::records(self : Folded, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
+  self.flush()?
   match self.each_row(f) {
     Ok(()) => ()
     Err(e) => return Err(e)
@@ -710,56 +860,15 @@ pub fn Folded::records(self : Folded, f : (String) -> Result[Unit, String]) -> R
 }
 
 pub fn Folded::partial(self : Folded, f : (String) -> Result[Unit, String]) -> Result[Unit, String] {
-  let del_tables = ["gone", "dels", "tr_dels"]
-  for ti in 0..<del_tables.length() {
-    let table = del_tables[ti]
-    let mut seq = 0.0
-    while true {
-      let rows = match self.db.all(
-        "SELECT seq, line FROM " + table + " WHERE seq > ? ORDER BY seq LIMIT ?",
-        [sql_db::double_to_json(seq), base_codec::json_int(PAGE_SIZE)],
-      ) {
-        Ok(rs) => rs
-        Err(e) => return Err(e.message)
-      }
-      for i in 0..<rows.length() {
-        let r = rows[i]
-        match f(field_text(r, "line")) {
-          Ok(()) => ()
-          Err(e) => return Err(e)
-        }
-        seq = field_num(r, "seq")
-      }
-      if rows.length() < PAGE_SIZE {
-        break
-      }
-    }
-  }
-  match self.each_row(f) {
-    Ok(()) => ()
-    Err(e) => return Err(e)
-  }
-  let mut seq = 0.0
-  while true {
-    let rows = match self.db.all(
-      "SELECT seq, path, hash, size FROM files WHERE seq > ? ORDER BY seq LIMIT ?",
-      [sql_db::double_to_json(seq), base_codec::json_int(PAGE_SIZE)],
-    ) {
-      Ok(rs) => rs
-      Err(e) => return Err(e.message)
-    }
-    for i in 0..<rows.length() {
-      let r = rows[i]
-      match f(file_line(field_text(r, "path"), field_text(r, "hash"), field_num(r, "size"))) {
-        Ok(()) => ()
-        Err(e) => return Err(e)
-      }
-      seq = field_num(r, "seq")
-    }
-    if rows.length() < PAGE_SIZE {
-      break
-    }
-  }
+  self.flush()?
+  let line = fn(cur : sql_db::RowCursor) -> Result[Unit, String] { f(cur.str(0)) }
+  fold_stream(self.db, "SELECT line FROM gone ORDER BY seq", line)?
+  fold_stream(self.db, "SELECT line FROM dels ORDER BY seq", line)?
+  fold_stream(self.db, "SELECT line FROM tr_dels ORDER BY seq", line)?
+  self.each_row(f)?
+  fold_stream(self.db, "SELECT path, hash, size FROM files ORDER BY seq", fn(cur : sql_db::RowCursor) -> Result[Unit, String] {
+    f(file_line(cur.str(0), cur.str(1), cur.double(2)))
+  })?
   self.each_transcript(f)
 }
 
@@ -771,6 +880,7 @@ fn Folded::count_q(self : Folded, sql : String, params : Array[base_codec::Json]
 }
 
 pub fn Folded::counts(self : Folded) -> Result[(Double, Double), String] {
+  self.flush()?
   let chats = match self.count_q("SELECT COUNT(*) AS n FROM rows WHERE tbl = ?", [base_codec::json_int(order_of("threads"))]) {
     Ok(n) => n
     Err(e) => return Err(e)

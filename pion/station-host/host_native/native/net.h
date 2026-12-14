@@ -92,5 +92,16 @@ typedef struct {
 // 1 when a response came whole (whatever its status), else 0 with `error` set where it is known.
 int hn_http(const hn_request *rq, hn_response *rs);
 void hn_response_free(hn_response *rs);
+// A request whose proxy its caller says (an agent environment's, host_connects' HttpProxyMode): `proxy_mode` 0 the
+// environment's, 1 `proxy`, 2 none, never the environment's. The Pion host's bytes, whole answer and stream (http.c).
+void *hn_http_bytes_via(const char *method, const char *url, const char *headers, const void *body, int32_t body_len,
+                        int wake, int32_t timeout_ms, int32_t most, int32_t proxy_mode, const char *proxy,
+                        int32_t *status, int32_t *body_out_len);
+void *hn_http_full_via(const char *method, const char *url, const char *headers, const void *body, int32_t body_len,
+                       int wake, int32_t timeout_ms, int32_t most, int32_t proxy_mode, const char *proxy,
+                       int32_t *status, int32_t *head_out_len, int32_t *body_out_len);
+int64_t hn_http_stream_open_via(const char *method, const char *url, const char *headers, int wake, int32_t timeout_ms,
+                                int32_t proxy_mode, const char *proxy, int32_t *out_status, char *out_err,
+                                int32_t out_err_cap);
 
 #endif

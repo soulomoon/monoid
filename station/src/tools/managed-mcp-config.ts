@@ -3,6 +3,18 @@
 import { createHash } from "node:crypto";
 import { ENV_NAME, MOST_VALUE, maskValue } from "../ops/agent-env.ts";
 import { type Content, INDIRECT, SPEAKS, SPEAKS_WRITING } from "./mcp.ts";
+import { CLAUDE_MAX_FULL_TOOL_NAME_LEN, CLAUDE_MCP_SERVER_PREFIX } from "./mcp-mounts.ts";
+
+export {
+  CLAUDE_MAX_FULL_TOOL_NAME_LEN,
+  CLAUDE_MCP_SERVER_PREFIX,
+  MAX_MOUNT_DISPLAY_LEN,
+  MIN_LOCAL_TOOL_NAME_LEN,
+  mountDisplayName,
+  mountOf,
+  parseMount,
+  piMountName,
+} from "./mcp-mounts.ts";
 
 /// Maximum number of managed MCP servers configured on one station.
 export const MOST_SERVERS = 32;
@@ -11,7 +23,7 @@ export const MOST_ENTRIES = 32;
 /// Maximum command arguments per stdio server.
 export const MOST_ARGS = 64;
 /// Maximum tools exposed by a single managed MCP server.
-export const MOST_TOOLS_PER_SERVER = 128;
+export const MOST_TOOLS_PER_SERVER = 512;
 /// Maximum length of an exported tool name (leaves room for runtime prefixes like `mcp__stillfail__`, 16 chars, under Claude's 64-char limit).
 export const MAX_TOOL_NAME_LEN = 48;
 /// Maximum serialized bytes of a single tool call result before truncation.
@@ -57,10 +69,103 @@ export type ManagedMcpServerView = {
   status: ManagedMcpStatus;
   toolCount: number;
   tools: string[];
+  toolsTruncated: boolean;
   error: string | null;
 };
 
 const isObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/// Adapt only schema positions. Defaults, examples and enum values can contain arbitrary JSON.
+/// Keep this in sync with station_tools::normalize_tool_schema.
+/// Rewritten: the root (an object, its `properties` taking those of its `allOf`/`anyOf`/`oneOf` branches it lacks, the
+/// first branch's first, never their `required`; `not` dropped) and, nested to 32 levels, `properties`, `required`,
+/// `const`, `prefixItems`, `items`, `$defs`, `definitions`, `additionalProperties`, `anyOf`, `oneOf`, `allOf`. Left as
+/// they are: `patternProperties`, `dependentSchemas`, `if`/`then`/`else` and draft-07 array `items`.
+export function normalizeToolSchema(schema: unknown): Record<string, unknown> {
+  const root = isObject(schema) ? schema : {};
+  const out: Record<string, unknown> = { type: "object", ...root };
+  out.type = "object";
+  // A Map, so a property named __proto__ is kept as one and each name is looked up once.
+  const props = new Map<string, unknown>(isObject(out.properties) ? Object.entries(out.properties) : []);
+  branchProperties(root, props, 0);
+  out.properties = Object.fromEntries(props);
+  for (const key of ["anyOf", "oneOf", "allOf", "not", "$schema"]) delete out[key];
+  return normalizeSchemaNode(out, 0);
+}
+
+const UNIONS = ["allOf", "anyOf", "oneOf"];
+
+/// The properties of a schema's union branches (theirs, then their own branches') not yet in `props`.
+function branchProperties(schema: Record<string, unknown>, props: Map<string, unknown>, depth: number) {
+  if (depth >= 32) return;
+  for (const key of UNIONS) {
+    const choices = schema[key];
+    if (!Array.isArray(choices)) continue;
+    for (const choice of choices) {
+      if (!isObject(choice)) continue;
+      if (isObject(choice.properties)) {
+        for (const [k, v] of Object.entries(choice.properties)) if (!props.has(k)) props.set(k, v);
+      }
+      branchProperties(choice, props, depth + 1);
+    }
+  }
+}
+
+function normalizeSchemaNode(schema: Record<string, unknown>, depth: number): Record<string, unknown> {
+  // Cut off the subtree so later catalog hashing also has bounded recursion.
+  if (depth >= 32) return {};
+  const out = { ...schema };
+  const child = (v: unknown) => isObject(v) ? normalizeSchemaNode(v, depth + 1) : v;
+
+  if (Object.hasOwn(out, "const")) {
+    const v = out.const;
+    delete out.const;
+    if (!Object.hasOwn(out, "enum")) {
+      out.enum = [v];
+      if (!Object.hasOwn(out, "type")) out.type = v === null ? "null" : Array.isArray(v) ? "array" : typeof v;
+    }
+  }
+
+  const props = out.properties;
+  if (Object.hasOwn(out, "required")) {
+    const keys = isObject(props) && Array.isArray(out.required)
+      ? out.required.filter((k) => typeof k === "string" && Object.hasOwn(props, k))
+      : [];
+    if (keys.length) out.required = [...new Set(keys)];
+    else delete out.required;
+  }
+  // A union left with no schema in it says nothing: it goes, and does not keep `type` off the node.
+  for (const key of UNIONS) {
+    const choices = out[key];
+    if (Array.isArray(choices) && !choices.some(isObject)) delete out[key];
+  }
+  if (isObject(props) && !Object.hasOwn(out, "type") && !UNIONS.some((k) => Object.hasOwn(out, k))) {
+    out.type = "object";
+  }
+
+  if (out.type === "array" || (Array.isArray(out.type) && out.type.includes("array"))) {
+    const prefix = out.prefixItems;
+    if (Array.isArray(prefix)) delete out.prefixItems;
+    if (!Object.hasOwn(out, "items")) {
+      const types = Array.isArray(prefix) ? prefix.map(child).map((v) => isObject(v) ? v.type : undefined) : [];
+      const type = types[0];
+      out.items = typeof type === "string" && types.every((t) => t === type) ? { type } : {};
+    }
+  }
+
+  for (const key of ["properties", "$defs", "definitions"]) {
+    const fields = out[key];
+    if (isObject(fields)) out[key] = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, child(v)]));
+  }
+  for (const key of ["items", "additionalProperties"]) {
+    if (isObject(out[key])) out[key] = child(out[key]);
+  }
+  for (const key of UNIONS) {
+    const choices = out[key];
+    if (Array.isArray(choices)) out[key] = choices.filter(isObject).map(child);
+  }
+  return out;
+}
 
 export function isRemoteConfig(entry: ManagedMcpServerConfig): entry is RemoteMcpServerConfig {
   return "type" in entry && (entry.type === "http" || entry.type === "sse");
@@ -250,10 +355,11 @@ function maskMap(map: Record<string, string> | undefined): Record<string, string
 export function maskServerView(
   name: string,
   entry: ManagedMcpServerConfig,
-  runtime: { status: ManagedMcpStatus; tools: string[]; error: string | null },
+  runtime: { status: ManagedMcpStatus; tools: string[]; toolsTruncated?: boolean; error: string | null },
 ): ManagedMcpServerView {
   const enabled = entry.enabled !== false;
   const shared = entry.shared === true;
+  const toolsTruncated = enabled ? runtime.toolsTruncated === true : false;
   if (isRemoteConfig(entry)) {
     const headers = maskMap(entry.headers);
     return {
@@ -266,6 +372,7 @@ export function maskServerView(
       status: enabled ? runtime.status : "disabled",
       toolCount: runtime.tools.length,
       tools: runtime.tools,
+      toolsTruncated,
       error: runtime.error,
     };
   }
@@ -281,6 +388,7 @@ export function maskServerView(
     status: enabled ? runtime.status : "disabled",
     toolCount: runtime.tools.length,
     tools: runtime.tools,
+    toolsTruncated,
     error: runtime.error,
   };
 }
@@ -295,6 +403,7 @@ export function managedMcpConfigView(raw: unknown): ManagedMcpServerView[] {
       return maskServerView(name, entry, {
         status: entry.enabled === false ? "disabled" : "stopped",
         tools: [],
+        toolsTruncated: false,
         error: null,
       });
     });
@@ -317,28 +426,46 @@ export function canonicalJson(value: unknown): string {
 /// Deterministic, order-independent, runtime-safe exported tool names (`^[a-zA-Z0-9_-]{1,48}$`) for one server.
 /// Any tool whose sanitized name exceeds `MAX_TOOL_NAME_LEN` or collides with another tool on the same server receives
 /// a hash suffix derived solely from `(server, originalToolName)`, so reordering upstream tools never swaps names.
-export function exportedToolNames(server: string, tools: readonly string[]): Map<string, string> {
+
+function mapToolNames(server: string, tools: readonly string[], prefix: string, maxLen: number): Map<string, string> {
+  const cap = Math.max(1, maxLen);
   const rawByTool = new Map<string, string>();
   const counts = new Map<string, number>();
   for (const tool of tools) {
     const sanitized = tool.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+|_+$/g, "") || "tool";
-    const candidate = `${server}__${sanitized}`;
+    const candidate = `${prefix}${sanitized}`;
     rawByTool.set(tool, candidate);
     counts.set(candidate, (counts.get(candidate) ?? 0) + 1);
   }
   const out = new Map<string, string>();
   for (const tool of tools) {
     const candidate = rawByTool.get(tool)!;
-    if (candidate.length <= MAX_TOOL_NAME_LEN && (counts.get(candidate) ?? 0) === 1) {
+    if (candidate.length <= cap && (counts.get(candidate) ?? 0) === 1) {
       out.set(tool, candidate);
     } else {
       const hash = createHash("sha256").update(`${server}\0${tool}`).digest("hex").slice(0, 8);
       const suffix = `_${hash}`;
-      const prefixMax = MAX_TOOL_NAME_LEN - suffix.length;
-      out.set(tool, `${candidate.slice(0, prefixMax)}${suffix}`);
+      if (cap <= suffix.length) {
+        out.set(tool, hash.slice(0, cap));
+      } else {
+        const prefixMax = cap - suffix.length;
+        out.set(tool, `${candidate.slice(0, prefixMax)}${suffix}`);
+      }
     }
   }
   return out;
+}
+
+/// Computes deterministic per-server bare tool names for `/mcp/x/<server>`, keeping the full Claude name
+/// `mcp__sf-<server>__<tool>` within `CLAUDE_MAX_FULL_TOOL_NAME_LEN` (64 chars) and `<= MAX_TOOL_NAME_LEN`.
+export function localToolNames(server: string, tools: readonly string[]): Map<string, string> {
+  const runtimePrefixLen = `mcp__${CLAUDE_MCP_SERVER_PREFIX}${server}__`.length;
+  const budget = Math.max(1, Math.min(MAX_TOOL_NAME_LEN, CLAUDE_MAX_FULL_TOOL_NAME_LEN - runtimePrefixLen));
+  return mapToolNames(server, tools, "", budget);
+}
+
+export function exportedToolNames(server: string, tools: readonly string[]): Map<string, string> {
+  return mapToolNames(server, tools, `${server}__`, MAX_TOOL_NAME_LEN);
 }
 
 function truncateUtf8(str: string, maxBytes: number): string {

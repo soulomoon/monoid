@@ -105,7 +105,7 @@ export function kindsOf(v: J, base: Kinds = ALL_KINDS): Kinds {
 
 /// A notice's body with `preview` off: what kind of thing happened, not what was said.
 function hidden(kind: unknown): string {
-  return t(kind === "wait" || kind === "block" ? "core-misc.notice.hidden.wait" : kind === "failed" ? "core-misc.notice.hidden.failed" : kind === "message" ? "core-misc.notice.hidden.message" : kind === "billed" ? "core-misc.notice.hidden.billed" : "core-misc.notice.hidden.done");
+  return t(kind === "wait" || kind === "block" || kind === "approve" ? "core-misc.notice.hidden.wait" : kind === "failed" ? "core-misc.notice.hidden.failed" : kind === "message" ? "core-misc.notice.hidden.message" : kind === "billed" ? "core-misc.notice.hidden.billed" : "core-misc.notice.hidden.done");
 }
 
 function is(c: ChatOf, station: string, thread: number | null, session: string | null): boolean {
@@ -117,6 +117,15 @@ type Focus = { visible: boolean; hid: boolean; focused: boolean; chat: ChatOf | 
 
 function workspaceOf(f: Focus): string | null {
   return f.workspace ?? (f.chat ? ofAddress(f.chat.station) : null);
+}
+
+/// The workspaces a window looks at: the one it says and that of the chat it shows, which may be another's (a chat
+/// opened from a link, a search of every workspace or a leader's sub-chat): its stations are followed while it is shown
+/// (`StationsSync.linksWorkspace` with `prefs.otherWorkspaces` off), or its execution history is never read.
+function workspacesOf(f: Focus): string[] {
+  const said = workspaceOf(f);
+  const ofChat = f.chat ? ofAddress(f.chat.station) : null;
+  return [...(said !== null ? [said] : []), ...(ofChat !== null && ofChat !== said ? [ofChat] : [])];
 }
 
 /// A chat shown: from when, and up to where it had been read then.
@@ -295,7 +304,7 @@ export class Attend {
   /// then only with `done: always`).
   wants(kind: unknown, inFront: boolean): boolean {
     const k = this.#settings.kinds;
-    if (kind === "wait" || kind === "block") return k.wait;
+    if (kind === "wait" || kind === "block" || kind === "approve") return k.wait;
     if (kind === "failed") return k.failed;
     if (kind === "message") return k.message;
     if (kind === "billed") return k.billed;
@@ -315,7 +324,7 @@ export class Attend {
 
   /// The workspaces the viewer is in, without recording a reactive read; null while no UI says.
   currentWorkspaces(): Set<string> | null {
-    const ofUis = (inView: boolean) => new Set(this.#windows().filter((f) => f.visible || !inView).flatMap((f) => (workspaceOf(f) !== null ? [workspaceOf(f)!] : [])));
+    const ofUis = (inView: boolean) => new Set(this.#windows().filter((f) => f.visible || !inView).flatMap(workspacesOf));
     const shown = ofUis(true);
     const all = shown.size === 0 ? ofUis(false) : shown;
     return all.size > 0 ? all : null;

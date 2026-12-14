@@ -1,4 +1,5 @@
 import "base_codec"
+import "host_upkeep"
 import "host_shim"
 import "station_drivers"
 import "station_jobs"
@@ -21,6 +22,10 @@ struct AcpAsk {
 
 let AGY_NO_CATALOG_ERR : String = "Antigravity CLI could not load its model catalog: connection failed"
 let AGY_NO_EXPERIMENTS_ERR : String = "Antigravity CLI could not load its experiments: connection failed"
+let AGY_UNREACHED_ERR : String = "Antigravity CLI could not reach its model service: connection failed"
+// How much of an Antigravity CLI startup log is read for an opening that ended before it opened (its end: agy.ts
+// `AGY_STARTUP_LOG_MAX`).
+let AGY_STARTUP_LOG_MAX : Int64 = 262144L
 
 // What a refused agy login's words are as a turn's failure: a sign-in's (the notice and failover say so) where the
 // station's failure words say auth, as agy.ts `failureOf` classifies the error `AgyDriver.begin` throws.
@@ -87,6 +92,17 @@ struct AcpRun {
   mut last_call : String
   // Grok Build: each model's window, as the opening said it.
   windows : Map[String,Int]
+  // fx: the hash of the station's instructions, whether they go with its next prompt (a session resumed whose
+  // instructions changed, or whose system prompt could not carry them: fx.ts `FxStart.instructions`), its session,
+  // and the station's data directory (the words a refusal is said in).
+  fx_hash : String
+  mut fx_due : Bool
+  mut fx_sid : String
+  // (the instructions just gone with a prompt, noted once that prompt is written: `fx_given`)
+  mut fx_said : Bool
+  mut generic_prompt : Bool
+  mut generic_mcp : base_codec::Json
+  data : String
 }
 
 fn AcpRun::of(spec : station_drivers::DriverLaunchSpec, input : RunnerInput) -> AcpRun {
@@ -131,7 +147,7 @@ fn AcpRun::of(spec : station_drivers::DriverLaunchSpec, input : RunnerInput) -> 
   let key = match spec.runtime { Devin => devin_key(input.profile_home); _ => None }
   match key { Some(k) => secrets.push(k); None => () }
   let init_model = if spec.runtime is Devin && input.model != "" { station_sessions::devin_fusion_base(input.model) } else { input.model }
-  AcpRun::{runtime:runtime,label:station_drivers::runtime_label(spec.runtime),home:input.profile_home,asked:input.model,effort:input.effort,instructions:input.instructions,meta:meta,opening:opening,header:header,keeps:!(spec.runtime is Grok),secrets:secrets,agy_log:agy_log,agy_consumer:agy_consumer,agy_retry_experiments:false,devin_key:key,options:base_codec::json_null(),model:init_model,context:[0,0],devin_run:"",calls:0,last_call:"",windows:Map::new()}
+  AcpRun::{runtime:runtime,label:station_drivers::runtime_label(spec.runtime),home:input.profile_home,asked:input.model,effort:input.effort,instructions:input.instructions,meta:meta,opening:opening,header:header,keeps:!(spec.runtime is Grok),secrets:secrets,agy_log:agy_log,agy_consumer:agy_consumer,agy_retry_experiments:false,devin_key:key,options:base_codec::json_null(),model:init_model,context:[0,0],devin_run:"",calls:0,last_call:"",windows:Map::new(),fx_hash:if spec.runtime is Fx || spec.runtime is Acp { station_drivers::fx_instructions_hash(input.instructions) } else { "" },fx_due:false,fx_sid:"",fx_said:false,generic_prompt:false,generic_mcp:base_codec::json_arr([]),data:input.data}
 }
 
 // The key a Devin profile's sign-in left (devin.ts `devinKey`).
@@ -143,7 +159,7 @@ fn devin_key(home : String) -> Option[String] {
 }
 
 fn is_acp_runtime(rt : String) -> Bool {
-  rt == "agy" || rt == "devin" || rt == "hermes" || rt == "kiro" || rt == "grok"
+  rt == "agy" || rt == "devin" || rt == "hermes" || rt == "kiro" || rt == "grok" || rt == "fx" || rt == "acp"
 }
 
 // What must be there before the process starts (each driver's `starting`): Devin's configuration, store and folder of
@@ -159,11 +175,15 @@ fn acp_prepare_launch(kind : station_drivers::RuntimeKind, profile : station_dri
     }
     Kiro => {
       if !station_sys::mkdir_p(home + "/kiro/sessions") || !station_sys::mkdir_p(home + "/kiro/data") { return Err("cannot create Kiro directories") }
+      // (a sign-in a station that ended mid-sign-in set aside, put back unless one is under way: kiro.ts `restoreSignIn`)
+      if profile.access_kind is station_drivers::AccessKind::Subscription { let _ = kiro_restore_if_idle(home) }
       station_drivers::prepare_kiro_mac_home_for_spec(kiro_mac_fs(),profile,spec,"/",station_sys::os_name(),station_sys::homedir())?
       materialize_rules_folder(station_drivers::plan_kiro_steering_folder(home,key,instructions,skills,"/"))
     }
     Hermes => if station_sys::mkdir_p(home + "/hermes/sessions") { Ok(()) } else { Err("cannot create Hermes sessions directory") }
     Grok => if station_sys::mkdir_p(home + "/grok") { Ok(()) } else { Err("cannot create Grok Build home") }
+    Acp => prepare_generic_acp(home)
+    Fx => if station_sys::mkdir_p(station_drivers::fx_sessions(home,"/")) && station_sys::mkdir_p(fx_home_abs(home)) { Ok(()) } else { Err("cannot create fx directories") }
     _ => Ok(())
   }
 }
@@ -215,7 +235,7 @@ fn grok_session_dir(home : String, sid : String) -> Option[String] {
 }
 
 fn AcpRun::session_valid(self : AcpRun, sid : String) -> Bool {
-  if self.runtime == "agy" { station_drivers::is_valid_agy_session_id(sid) } else { kept_sid_valid(sid) }
+  if self.runtime == "acp" { sid != "" } else if self.runtime == "agy" { station_drivers::is_valid_agy_session_id(sid) } else { kept_sid_valid(sid) }
 }
 
 // Whether the session asked for may be loaded (each driver's `starting`): the station keeps its transcript, and Antigravity
@@ -234,6 +254,7 @@ fn AcpRun::resumable(self : AcpRun, input : RunnerInput, sid : String) -> Bool {
 fn AcpRun::initialized(self : AcpRun, result : base_codec::Json) -> Result[Array[AcpAsk],String] {
   match self.runtime {
     "hermes" => { station_drivers::hermes_version_ok(result)?; Ok([]) }
+    "fx" => if station_drivers::fx_version_ok(result) { Ok([]) } else { Err(failover_words_for(None,self.data).tr("station.fx.tooOld",[("version",station_drivers::FX_MIN_VERSION)])) }
     "devin" => match self.devin_key {
       Some(key) => Ok([acp_ask("auth","authenticate",base_codec::json_obj([("methodId",base_codec::json_str("devin-browser")),("_meta",base_codec::json_obj([("api_key",base_codec::json_str(key))]))]))])
       None => Ok([])
@@ -286,6 +307,15 @@ fn AcpRun::opened(self : AcpRun, sid : String, res : base_codec::Json) -> Result
     }
     "hermes" => if self.asked != "" { Ok([acp_set_model(sid,self.asked)]) } else { Ok([]) }
     "kiro" => Ok(kiro_tune(self,sid,res))
+    "fx" => Ok(fx_tune(self,sid,res))
+    "acp" => {
+      self.absorb(prop(res,"configOptions"))
+      let picker = station_drivers::kiro_option(self.options,"model")
+      let current = match picker { Some(m) => field(m,"currentValue"); None => field(prop(res,"models"),"currentModelId") }
+      if self.asked == "" { self.model = current; return Ok([]) }
+      if current == self.asked { return Ok(fx_thought(self,sid)) }
+      Ok([match picker { Some(m) => acp_set_option(sid,field(m,"id"),self.asked); None => acp_set_model(sid,self.asked) }])
+    }
     "grok" => {
       let models = prop(res,"models")
       if field(models,"currentModelId") != "" { self.model = field(models,"currentModelId") }
@@ -327,6 +357,91 @@ fn kiro_tune(run : AcpRun, sid : String, res : base_codec::Json) -> Array[AcpAsk
   out
 }
 
+// fx's model and effort (fx.ts `ready`, `set`): its config options known by category, the model set first by its
+// option's id (its effort chosen once its answer says the options the model has: `followed`), else the effort at once;
+// no effort asked is the model's own (`auto`).
+fn fx_tune(run : AcpRun, sid : String, res : base_codec::Json) -> Array[AcpAsk] {
+  run.absorb(prop(res,"configOptions"))
+  let picker = match station_drivers::kiro_option(run.options,"model") { Some(p) => p; None => return [] }
+  if run.model == "" { run.model = field(picker,"currentValue") }
+  if run.asked != "" && field(picker,"currentValue") != run.asked {
+    run.model = run.asked
+    return [acp_set_option(sid,field(picker,"id"),run.asked)]
+  }
+  fx_thought(run,sid)
+}
+
+fn fx_thought(run : AcpRun, sid : String) -> Array[AcpAsk] {
+  let thought = match (if run.runtime == "acp" { generic_thought(run.options) } else { station_drivers::kiro_option(run.options,"thought_level") }) { Some(t) => t; None => return [] }
+  if run.runtime == "acp" && run.effort == "" { return [] }
+  let level = if run.effort != "" { run.effort } else { "auto" }
+  if field(thought,"currentValue") == level || !station_drivers::kiro_choices(thought).contains(level) { return [] }
+  [acp_set_option(sid,field(thought,"id"),level)]
+}
+
+// What fx's session is opened with of the station's instructions (fx.ts `starting`): a new one's system prompt where it
+// fits; a resumed one keeps what it began with, the instructions going with its next prompt where they changed since
+// (as the hash noted beside its transcript says) or did not fit.
+fn AcpRun::fx_opening(self : AcpRun, load : Bool, sid : String) -> Array[(String,base_codec::Json)] {
+  if self.runtime == "acp" {
+    if load || self.instructions == "" { return [] }
+    self.fx_due = !self.generic_prompt || self.instructions.to_bytes().length() > station_drivers::FX_SYSTEM_PROMPT_MOST
+    if self.fx_due { return [] }
+    return [("systemPrompt",base_codec::json_obj([
+      ("mode",base_codec::json_str("append")),
+      ("content",base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("text")),("text",base_codec::json_str(self.instructions))])])),
+    ]))]
+  }
+  if self.runtime != "fx" { return [] }
+  if load {
+    // (a note that cannot be read, or is not a hash, is none: the instructions go again, noted anew)
+    let given = match station_sys::read_file_strict(station_drivers::fx_instructions_file(self.home,sid,"/")) { Ok(b) => station_drivers::fx_hash_in(b.to_string()); Err(_) => None }
+    self.fx_due = self.instructions != "" && given != Some(self.fx_hash)
+    return []
+  }
+  if self.instructions == "" { self.fx_due = false; return [] }
+  if self.instructions.to_bytes().length() > station_drivers::FX_SYSTEM_PROMPT_MOST { self.fx_due = true; return [] }
+  self.fx_due = false
+  [("systemPrompt",base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("text")),("text",base_codec::json_str(self.instructions))])]))]
+}
+
+// How a session the station keeps is taken up (acp.ts `AcpStart.resumeMethod`): fx's goes on without saying its history.
+fn AcpRun::resume_method(self : AcpRun) -> String {
+  if self.runtime == "fx" { "session/resume" } else { "session/load" }
+}
+
+// fx's session named: the instructions it now has noted beside its transcript (fx.ts `#noteGiven`), when its system
+// prompt carried them.
+fn AcpRun::fx_named(self : AcpRun, sid : String, new_session : Bool) -> Unit {
+  if self.runtime != "fx" && self.runtime != "acp" { return }
+  self.fx_sid = sid
+  if self.runtime == "acp" && !new_session && self.instructions != "" {
+    let given = match station_sys::read_file_under_nofollow_capped(generic_acp_dir(self.home),sid + ".instructions",65L) { Ok(b) => station_drivers::fx_hash_in(b.to_string()); Err(_) => None }
+    self.fx_due = given != Some(self.fx_hash)
+  }
+  if new_session && !self.fx_due && self.instructions != "" { self.fx_note() }
+}
+
+// The note of the instructions it has (fx.ts `#noteGiven`): a cache, written whole and private; one not written is
+// none, the instructions then going again.
+fn AcpRun::fx_note(self : AcpRun) -> Unit {
+  if self.fx_sid == "" { return }
+  if self.runtime == "acp" {
+    let _ = station_sys::write_atomic_under_nofollow(generic_acp_dir(self.home),self.fx_sid + ".instructions",(self.fx_hash + "\n").to_bytes(),384)
+    return
+  }
+  match host_upkeep::write_private(station_drivers::fx_instructions_file(self.home,self.fx_sid,"/"),self.fx_hash + "\n") {
+    Ok(_) => ()
+    Err(_) => { let _ = host_shim::write_stderr_line("agents::fx: the instructions given were not noted") }
+  }
+}
+
+// The prompt that carried the instructions written to fx: now they are noted (never before: a station ending between
+// the two says them again, never not at all).
+fn AcpRun::fx_given(self : AcpRun) -> Unit {
+  if self.fx_said { self.fx_said = false; self.fx_note() }
+}
+
 // Kiro's effort by its config options as they stand (kiro.ts `set`): the one asked, else the model's own default; not
 // sent where the model offers no such level, or it is the one in use.
 fn kiro_thought(run : AcpRun, sid : String, model : String) -> Array[AcpAsk] {
@@ -338,12 +453,40 @@ fn kiro_thought(run : AcpRun, sid : String, model : String) -> Array[AcpAsk] {
 
 // Kiro's config options said anew (kiro.ts `absorb`); anything but a list leaves them as they were.
 fn AcpRun::absorb(self : AcpRun, options : base_codec::Json) -> Unit {
-  match options { Arr(_) => self.options = options; _ => () }
+  match options {
+    Arr(_) => {
+      self.options = options
+      if self.runtime == "acp" {
+        let current = match station_drivers::kiro_option(options,"model") { Some(opt) => field(opt,"currentValue"); None => "" }
+        if current != "" { self.model = current }
+      }
+    }
+    _ => ()
+  }
 }
 
 // What an answered ask leads to (kiro.ts `set`): Kiro's options its answer says taken; its model set, the effort the
 // model now offers; its effort levels said, the effort set where the model has it and it is not in use.
 fn AcpRun::followed(self : AcpRun, ask : AcpAsk, res : base_codec::Json, sid : String) -> Array[AcpAsk] {
+  if self.runtime == "acp" {
+    if ask.method == "session/set_model" { self.model = field(ask.params,"modelId") }
+    self.absorb(prop(res,"configOptions"))
+    if ask.method == "session/set_model" { return fx_thought(self,sid) }
+    match station_drivers::kiro_option(self.options,"model") {
+      Some(p) if ask.method == "session/set_config_option" && field(ask.params,"configId") == field(p,"id") => {
+        if !(prop(res,"configOptions") is Arr(_)) { self.model = field(ask.params,"value") }
+        return fx_thought(self,sid)
+      }
+      _ => return []
+    }
+  }
+  if self.runtime == "fx" {
+    self.absorb(prop(res,"configOptions"))
+    match station_drivers::kiro_option(self.options,"model") {
+      Some(p) if ask.method == "session/set_config_option" && field(ask.params,"configId") == field(p,"id") => return fx_thought(self,sid)
+      _ => return []
+    }
+  }
   if self.runtime != "kiro" { return [] }
   self.absorb(prop(res,"configOptions"))
   if ask.method == "session/set_config_option" {
@@ -363,7 +506,14 @@ fn AcpRun::followed(self : AcpRun, ask : AcpAsk, res : base_codec::Json, sid : S
 // What a message of the person's is given to it as (acp.ts `promptText`): Hermes Agent has the station's instructions
 // before it, ACP having no system prompt of a client's.
 fn AcpRun::prompt_text(self : AcpRun, text : String) -> String {
-  if self.runtime == "hermes" { station_drivers::hermes_prompt_text(self.instructions,text) } else { text }
+  if self.runtime == "hermes" { return station_drivers::hermes_prompt_text(self.instructions,text) }
+  // (fx: the station's instructions once, where its session does not have them as they are: fx.ts `promptText`)
+  if (self.runtime == "fx" || self.runtime == "acp") && self.fx_due {
+    self.fx_due = false
+    self.fx_said = true
+    return station_drivers::fx_context(self.instructions,text)
+  }
+  text
 }
 
 // A `session/update` heard (`params`; acp.ts `updated`): Kiro's options said anew whenever they are (kiro.ts `heard`, of
@@ -372,7 +522,7 @@ fn AcpRun::prompt_text(self : AcpRun, text : String) -> String {
 // turn's spend survives a crash.
 fn AcpRun::updated(self : AcpRun, kept : KeptTranscript, params : base_codec::Json, sid : String, prompt : String) -> Unit {
   let update = prop(params,"update")
-  if field(update,"sessionUpdate") == "config_option_update" && self.runtime == "kiro" {
+  if field(update,"sessionUpdate") == "config_option_update" && (self.runtime == "kiro" || self.runtime == "fx" || self.runtime == "acp") {
     match prop(params,"sessionId") { Str(from) if sid != "" && from != sid => (); _ => self.absorb(prop(update,"configOptions")) }
     return
   }
@@ -401,6 +551,8 @@ fn AcpRun::updated(self : AcpRun, kept : KeptTranscript, params : base_codec::Js
 fn AcpRun::answered(self : AcpRun, kept : KeptTranscript, prompt : String, answer : base_codec::Json, sid : String) -> Unit {
   match self.runtime {
     "agy" | "kiro" => kept.usage(prompt,answer,self.model,self.context[0],self.context[1])
+    "acp" => match generic_usage(answer) { Some(u) => kept.usage_of(prompt,u,self.model,self.context[0],self.context[1]); None => () }
+    "fx" => match station_drivers::fx_turn_usage(answer) { Some(u) => kept.usage_of(prompt,u,self.model,self.context[0],self.context[1]); None => () }
     "grok" => {
       let model = match prop(prop(prop(answer,"result"),"_meta"),"modelId") { Str(m) => m; _ => self.model }
       let line = match grok_usage_line(answer,host_shim::wall_ms(),self.windows.get(model)) { Some(l) => l; None => return }

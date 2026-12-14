@@ -246,7 +246,7 @@ export const AdbLive = Layer.effectDiscard(
           if (share === undefined) return "Granted, but the phone is not lent to this station right now: call phone_use to see why.";
           const workspace = store.getSession(session)?.workspace;
           if (workspace === undefined) throw new Error(`unknown session ${session}`);
-          const { name, size } = await staged(workspace, typeof args.path === "string" ? args.path : "");
+          const { name, size } = await staged(workspace, typeof args.path === "string" ? args.path : "", hub.config().dataDir, session);
           grants.used(grant.id, true);
           const r = await fetchOnPhone(share.conn, session, name, size, () => grants.used(grant.id, true), signal);
           if ("path" in r) return `On the phone at ${r.path} (${size} bytes). pm cannot read that folder: to install an APK, adb … shell 'cp ${r.path} /data/local/tmp/a.apk && pm install -r /data/local/tmp/a.apk'.`;

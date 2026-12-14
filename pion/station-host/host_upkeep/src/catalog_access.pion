@@ -1,0 +1,397 @@
+// The station's side of the S3 fence. The Node station reads the same pin and delete queue.
+import "base_codec"
+import "crypto"
+import "host_shim"
+import "sql_db"
+import "station_common"
+import "station_replica"
+import "station_store"
+
+pub struct CatalogPending {
+  pub legacy : Bool
+  pub compaction : Bool
+}
+
+pub struct CatalogReplay {
+  pub sync : (station_replica::FencePin,CatalogPending,Bool) -> Result[Unit,String]
+  pub stage : (CatalogPending) -> Unit
+  pub observe : (Array[station_replica::S3Tombstone]) -> Result[Unit,String]
+  pub submit : () -> Result[Unit,String]
+}
+
+pub struct CatalogAccess {
+  pub owner : String
+  pub formerly : Bool
+  pub pin : Option[station_replica::FencePin]
+  pub replay : (station_replica::NormalizedS3Target, String, String) -> CatalogReplay
+  pub save : (station_replica::FencePin, Bool) -> Result[Unit, String]
+  pub check : () -> Result[Unit, String]
+}
+
+fn catalog_sql[T](r : Result[T, sql_db::SqlError]) -> Result[T, String] {
+  match r { Ok(v) => Ok(v); Err(e) => Err(e.message) }
+}
+
+pub fn delete_target_scope(t : station_replica::NormalizedS3Target) -> String {
+  crypto::sha256_hex((t.endpoint + "\n" + t.bucket + "\n" + t.prefix + "\n" + t.encryption_key).to_bytes())
+}
+
+pub fn local_fence(t : station_replica::NormalizedS3Target, ws : String, origin : String) -> Result[station_replica::S3Fence, String] {
+  let client = station_replica::S3Client::new(t, fn() -> Int64 { 0L },
+    fn(_ : String, _ : String, _ : Map[String, String], _ : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+      Err("Local replay cannot make S3 requests.")
+  })
+  match station_replica::S3Fence::new(client, ws, origin, ca_nonce) {
+    Ok(f) => Ok(f)
+    Err(_) => Err("Invalid backup domain.")
+  }
+}
+
+fn assert_target(id : String, ws : String, origin : String, archive : String, manifest : String,
+  domain : String, target : station_replica::NormalizedS3Target) -> Result[Unit, String] {
+  if !station_replica::is_station(origin) || !station_replica::is_workspace(ws) ||
+  (domain == "" && id != target.id) || (domain != "" && domain != delete_target_scope(target)) {
+    return Err("The backup target changed. Restore its settings before cleanup.")
+  }
+  if domain != "" { return Ok(()) }
+  // A legacy receipt needs its original path. The caller must also authenticate the manifest.
+  let fence = local_fence(target, ws, origin)?
+  if station_common::is_lower_hex_len(archive, 32) && manifest == fence.base + "/conv/" + archive + "/manifest.json.enc" { return Ok(()) }
+  Err("Cannot verify the original backup target. Keep the archive.")
+}
+
+pub fn assert_delete_target(item : station_store::CloudDeleteItem, target : station_replica::NormalizedS3Target) -> Result[Unit, String] {
+  assert_target(item.target_id, item.ws, item.origin, item.archive_id, item.manifest_key, item.target_scope, target)
+}
+
+pub fn receipt_target_scope(db : sql_db::Db, r : station_store::CloudReceipt) -> Result[String, String] {
+  let row = catalog_sql(db.first(
+    "SELECT target_scope,manifest_key,manifest_sha256 FROM cloud_archives WHERE conversation_key=?1 AND target_id=?2 AND ws=?3 AND archive_id=?4 AND origin=?5",
+    [base_codec::json_str(r.conversation_key), base_codec::json_str(r.target_id), base_codec::json_str(r.ws),
+      base_codec::json_str(r.archive_id), base_codec::json_str(r.origin)],
+  ))?
+  match row {
+    None => Err("The archive receipt changed. Read it again.")
+    Some(data) => {
+      if text_of(data, "manifest_key") != r.manifest_key || text_of(data, "manifest_sha256") != r.manifest_sha256 { return Err("The archive receipt changed. Read it again.") }
+      match sql_db::row_val(data, "target_scope") {
+        Str(v) => Ok(v)
+        _ => Err("Cannot read the backup target.")
+      }
+    }
+  }
+}
+
+pub fn assert_receipt_target(
+  db : sql_db::Db, r : station_store::CloudReceipt, target : station_replica::NormalizedS3Target, caller_origin : String = "",
+) -> Result[Unit, String] {
+  let domain = receipt_target_scope(db, r)?
+  // Older stations used short names. Never open a write fence under one.
+  let sealer = if r.origin == "" { caller_origin } else { r.origin }
+  if domain == "" && !station_replica::is_station(r.origin) && station_replica::is_workspace(sealer) &&
+  r.target_id == target.id && station_replica::is_workspace(r.ws) && station_common::is_lower_hex_len(r.archive_id, 32) &&
+  station_replica::is_hex64(target.encryption_key) {
+    if let Some(key) = crypto::hex_to_bytes(target.encryption_key) {
+      let base = station_replica::cloud_archive_base(key, target.prefix, r.ws, sealer)
+      if r.manifest_key == station_replica::cloud_manifest_key(base, r.archive_id) { return Ok(()) }
+    }
+  }
+  assert_target(r.target_id, r.ws, r.origin, r.archive_id, r.manifest_key, domain, target)
+}
+
+pub fn cloud_catalog_scopes(db : sql_db::Db, target : station_replica::NormalizedS3Target) -> Result[Array[(String, String)], String] {
+  let rows = catalog_sql(db.all("SELECT ws,origin FROM cloud_fence_pins WHERE target_scope=?1 ORDER BY ws,origin",
+    [base_codec::json_str(delete_target_scope(target))]))?
+  let out : Array[(String, String)] = []
+  for row in rows { out.push((text_of(row, "ws"), text_of(row, "origin"))) }
+  Ok(out)
+}
+
+pub fn export_watermark(db : sql_db::Db, ws : String) -> Result[Int64, String] {
+  let r = catalog_sql(db.first("SELECT MAX(requested_at) AS n FROM replica_retire_old_gens WHERE target_id IN ('*','!') AND ws IN (?1,'')", [base_codec::json_str(ws)]))?
+  match r { Some(row) => Ok(row_i64_opt_j(row, "n").unwrap_or(0L)); None => Ok(0L) }
+}
+
+pub fn cloud_tier(db : sql_db::Db, session : String) -> Result[(String, String), String] {
+  let key = base_codec::json_str(session)
+  if catalog_sql(db.first(
+    "SELECT 1 FROM pins WHERE session=?1 UNION ALL SELECT 1 FROM thread_sessions t JOIN kept_chats k ON k.thread=t.thread WHERE t.session=?1 LIMIT 1",
+    [key],
+  ))?.is_some() { return Ok(("T2", "")) }
+  if catalog_sql(db.has_schema("table", "cmft_short_lived"))? {
+    if let Some(r) = catalog_sql(db.first("SELECT due FROM cmft_short_lived WHERE session=?1 AND version=1", [key]))? {
+      if let Some(due) = row_i64_opt_j(r, "due") {
+        if catalog_sql(db.first(station_store::CMFT_READY, [key, sql_db::int64_to_json(due)]))?.is_some() {
+          return Ok(("T0", (due / 86400000L).to_string()))
+        }
+      }
+    }
+  }
+  Ok(("T1", ""))
+}
+
+fn read_catalog_pin(db : sql_db::Db, domain : String, binding : String, ws : String, origin : String) -> Result[Option[station_replica::FencePin], sql_db::SqlError] {
+  let row = db.first("SELECT * FROM cloud_fence_pins WHERE scope=?1", [base_codec::json_str(domain)])?
+  match row {
+    None => Ok(None)
+    Some(r) if text_of(r, "target_scope") != binding || text_of(r, "ws") != ws || text_of(r, "origin") != origin =>
+    Err(sql_db::sql_error(1, "The backup endpoint changed. Restore its settings before cleanup."))
+    Some(r) => Ok(Some(station_replica::FencePin::{
+      owner: text_of(r, "owner"), epoch: row_i64_opt_j(r, "epoch").unwrap_or(0L),
+      revision: row_i64_opt_j(r, "revision").unwrap_or(0L), hash: text_of(r, "hash"),
+      ledger: match sql_db::row_val(r, "ledger") { Null => None; _ => Some(text_of(r, "ledger")) },
+    }))
+  }
+}
+
+fn update_pending(t : sql_db::Db, target : station_replica::NormalizedS3Target, ws : String, origin : String,
+  pending : CatalogPending,reserve : Bool = false) -> Result[Unit,sql_db::SqlError] {
+  let args = [base_codec::json_str(delete_target_scope(target)),base_codec::json_str(ws),base_codec::json_str(origin)]
+  let row = t.first("SELECT pending_legacy,pending_compaction FROM cloud_catalog_upkeep WHERE target_scope=?1 AND ws=?2 AND origin=?3",args)?
+  let old = match row {
+    None => CatalogPending::{legacy:false,compaction:false}
+    Some(r) => CatalogPending::{legacy:row_i64_opt_j(r,"pending_legacy")==Some(1L),compaction:row_i64_opt_j(r,"pending_compaction")==Some(1L)}
+  }
+  let legacy = pending.legacy || (reserve && old.legacy)
+  let dirty = pending.compaction || (reserve && old.compaction)
+  if legacy==old.legacy && dirty==old.compaction { return Ok(()) }
+  let flag = if legacy { 1L } else { 0L }
+  let compact = if dirty { 1L } else { 0L }
+  args.push(base_codec::json_str(target.id))
+  args.push(sql_db::int64_to_json(flag))
+  args.push(sql_db::int64_to_json(compact))
+  let _ = t.run("INSERT INTO cloud_catalog_upkeep(target_scope,ws,origin,target_id,pending_legacy,pending_compaction) VALUES(?1,?2,?3,?4,?5,?6) " +
+    "ON CONFLICT(target_scope,ws,origin) DO UPDATE SET target_id=excluded.target_id,pending_legacy=excluded.pending_legacy,pending_compaction=excluded.pending_compaction",args)?
+  Ok(())
+}
+
+fn save_catalog_pin(db : sql_db::Db, domain : String, expected : Option[station_replica::FencePin], pin : station_replica::FencePin,
+  clear : Bool, ws : String, origin : String, target : station_replica::NormalizedS3Target, pending : Option[CatalogPending]) -> Result[Unit, String] {
+  catalog_sql(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let current = read_catalog_pin(t, domain, delete_target_scope(target), ws, origin)?
+    let valid = match (current, expected) {
+      (None, None) => true
+      (Some(c), Some(e)) => c.hash == e.hash && pin.epoch >= c.epoch && pin.revision - c.revision >= pin.epoch - c.epoch &&
+      (pin.epoch != c.epoch || pin.owner == c.owner) && (pin.revision != c.revision || (pin.hash == c.hash && pin.ledger == c.ledger))
+      _ => false
+    }
+    if !valid || !same_catalog_pin(current, expected) || !station_replica::is_station(pin.owner) || !station_replica::is_hash(pin.hash) ||
+    pin.epoch < 1L || pin.revision < pin.epoch || pin.revision > 9007199254740991L ||
+    (pin.ledger.is_some() && !station_replica::is_hash(pin.ledger.unwrap_or(""))) {
+      return Err(sql_db::sql_error(1, "The backup pin changed. Open the catalog again."))
+    }
+    if clear {
+      let _ = t.run("DELETE FROM cloud_archive_objects WHERE target_id IN (?1,?2)",
+        [base_codec::json_str(target.id), base_codec::json_str(station_replica::cloud_target_scope(target))])?
+      station_store::mark_retire_old_gens_in_tx(t, ws, host_shim::wall_ms(), invalidate_only=true)?
+    }
+    let _ = t.run("INSERT OR REPLACE INTO cloud_fence_pins(scope,owner,epoch,revision,hash,ledger,target_scope,ws,origin,target_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)", [
+      base_codec::json_str(domain), base_codec::json_str(pin.owner), sql_db::int64_to_json(pin.epoch), sql_db::int64_to_json(pin.revision),
+      base_codec::json_str(pin.hash), match pin.ledger { None => base_codec::json_null(); Some(v) => base_codec::json_str(v) },
+      base_codec::json_str(delete_target_scope(target)), base_codec::json_str(ws), base_codec::json_str(origin), base_codec::json_str(target.id),
+    ])?
+    if let Some(flag) = pending { update_pending(t,target,ws,origin,flag)? }
+    Ok(())
+  }))
+}
+
+struct CatalogSession {
+  group : String
+  key : String
+  created : Int64
+  home : Bool
+}
+
+fn session_tags(db : sql_db::Db, ws : String, fence : station_replica::S3Fence,
+  check : () -> Result[Unit, String], fallback : String = "") -> Result[Map[String,CatalogSession],String] {
+  let tags : Map[String,CatalogSession] = Map::new()
+  let mut after = ""
+  let home = match cloud_delete_routes() { Some(r) => r.home; None => fallback }
+  while true {
+    check()?
+    let rows = catalog_sql(db.all("SELECT key,created_at,ws,conv FROM sessions WHERE key>?1 ORDER BY key LIMIT 256", [base_codec::json_str(after)]))?
+    for row in rows {
+      after = text_of(row, "key")
+      let row_ws = text_of(row, "ws")
+      if row_ws != ws && (row_ws != "" || ws != home) { continue }
+      let created = row_i64_opt_j(row, "created_at").unwrap_or(-1L)
+      let tag = match fence.session_tag(after, created) {
+        Ok(v) => v
+        Err(_) => return Err("Invalid session creation time.")
+      }
+      let conv = text_of(row,"conv")
+      tags.set(tag,CatalogSession::{group:if conv == "" { after } else { conv }, key:after, created:created, home:row_ws == ""})
+    }
+    if rows.length() < 256 { break }
+  }
+  Ok(tags)
+}
+
+struct CatalogRead {
+  db : Option[sql_db::Db]
+  pin : Option[station_replica::FencePin]
+  check : () -> Result[Unit,String]
+  observer : (station_replica::NormalizedS3Target,String,String) -> Result[(Array[station_replica::S3Tombstone]) -> Result[Unit,String],String]
+  deleted : Map[String,Bool]
+}
+
+fn CatalogRead::allowed(self : CatalogRead, members : Array[String]) -> Bool {
+  for key in members { if self.deleted.contains(key) { return false } }
+  true
+}
+
+// Live restores read the local pin from a short-lived connection. Their full
+// deletion filter runs against the staged database, not this station's rows.
+fn catalog_read(db : Option[sql_db::Db], target : station_replica::NormalizedS3Target, ws : String, origin : String,
+  data : String = "") -> Result[CatalogRead,String] {
+  let fence = local_fence(target,ws,origin)?
+  let domain = crypto::sha256_hex((target.bucket + "\n" + fence.base).to_bytes())
+  let binding = delete_target_scope(target)
+  let load = fn() -> Result[Option[station_replica::FencePin],String] {
+    if let Some(d) = db { return catalog_sql(read_catalog_pin(d,domain,binding,ws,origin)) }
+    let d = catalog_sql(sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000))?
+    let result = catalog_sql(read_catalog_pin(d,domain,binding,ws,origin))
+    d.close()
+    result
+  }
+  let pin = load()?
+  let check = fn() -> Result[Unit,String] {
+    match (pin,load()?) {
+      (None,None) => Ok(())
+      (Some(a),Some(b)) if a.hash == b.hash => Ok(())
+      _ => Err("The backup pin changed. Open the catalog again.")
+    }
+  }
+  let deleted : Map[String,Bool] = Map::new()
+  let observer = fn(t : station_replica::NormalizedS3Target, workspace : String, sealer : String) -> Result[(Array[station_replica::S3Tombstone]) -> Result[Unit,String],String] {
+    if ws != workspace || origin != sealer || binding != delete_target_scope(t) { return Err("The backup source changed. Open the catalog again.") }
+    let mut tags : Option[Map[String,CatalogSession]] = None
+    Ok(fn(events : Array[station_replica::S3Tombstone]) -> Result[Unit,String] {
+      if let Some(d) = db {
+        let rows = match tags {
+          Some(m) => m
+          None => {
+            let m = session_tags(d,ws,fence,check,fallback=ws)?
+            tags = Some(m)
+            m
+          }
+        }
+        for event in events {
+          if let Some(s) = rows.get(event.session_tag) { deleted.set(s.key,true) }
+        }
+      }
+      Ok(())
+    })
+  }
+  Ok(CatalogRead::{ db:db, pin:pin, check:check, observer:observer, deleted:deleted })
+}
+
+fn same_catalog_pin(a : Option[station_replica::FencePin], b : Option[station_replica::FencePin]) -> Bool {
+  match (a,b) {
+    (None,None) => true
+    (Some(x),Some(y)) => x.hash == y.hash && x.owner == y.owner && x.ledger == y.ledger &&
+    x.epoch == y.epoch && x.revision == y.revision
+    _ => false
+  }
+}
+
+fn submit_catalog_matches(db : sql_db::Db, ws : String, fence : station_replica::S3Fence, matches : Array[CatalogSession],
+  target : station_replica::NormalizedS3Target, origin : String, owner : String, snapshot : Option[station_store::DeleteRoutes]) -> Result[Unit,String] {
+  let database = replay_database(db)?
+  let binding = delete_target_scope(target)
+  if !delete_routes_current(snapshot) { return Err("The backup source changed. Retry backup replay.") }
+  if matches.length() > 0 {
+    let routes = match snapshot { Some(r) => r; None => return Err("Session cleanup is unavailable.") }
+    if routes.owner != owner || catalog_sql(db.first(
+      "SELECT 1 FROM json_each(?1) WHERE json_extract(value,'$[0]')=?2 AND json_extract(value,'$[1]')=?3 AND json_extract(value,'$[2]')=?4",
+      [base_codec::json_str(routes.destinations), base_codec::json_str(target.id), base_codec::json_str(binding), base_codec::json_str(origin)]))?.is_none() {
+      return Err("The backup source changed. Retry backup replay.")
+    }
+    let start = replay_start(database, fence.base + binding, matches.length())
+    for i in 0..<matches.length() {
+      if i == 8 { break }
+      let m = matches[(start + i) % matches.length()]
+      let item = station_store::CloudReplay::{
+        group: m.group, key: m.key, created: m.created, ws: ws, home: m.home, target_scope: binding, origin: origin,
+        target_id: target.id, base: fence.base, routes: routes, database: database,
+      }
+      if catalog_sql(station_store::cloud_replay_matches(db,item))? { submit_cloud_replay(item)? }
+    }
+  }
+  if matches.length() > 0 || cloud_replay_busy(database, ws, binding, origin) { return Err("Session cleanup pending. Retry backup replay.") }
+  Ok(())
+}
+
+pub fn catalog_access(db : sql_db::Db, target : station_replica::NormalizedS3Target, ws : String, origin : String,
+  owner : String, formerly : Array[String], backup : () -> station_replica::NormalizedBackupConfig) -> Result[CatalogAccess, String] {
+  let fence = local_fence(target, ws, origin)?
+  let domain = crypto::sha256_hex((target.bucket + "\n" + fence.base).to_bytes())
+  let prior = formerly.contains(origin)
+  let initial = catalog_sql(read_catalog_pin(db, domain, delete_target_scope(target), ws, origin))?
+  let mut expected = initial
+  let mut pending : Option[CatalogPending] = None
+  let mut failed = false
+  let check = fn() -> Result[Unit, String] {
+    if !failed && (owner == origin || prior) {
+      for t in backup().s3 {
+        if t.id == target.id && delete_target_scope(t) == delete_target_scope(target) { return Ok(()) }
+      }
+    }
+    Err("The backup configuration or replay changed. Open the catalog again.")
+  }
+  Ok(CatalogAccess::{
+    owner: owner, formerly: prior, pin: expected, check: check,
+    replay: fn(source : station_replica::NormalizedS3Target, workspace : String, from_origin : String) -> CatalogReplay {
+      let routes = cloud_delete_routes()
+      let matches : Array[CatalogSession] = []
+      let groups : Map[String,Bool] = Map::new()
+      let mut tags : Option[Map[String,CatalogSession]] = None
+      CatalogReplay::{
+        stage: fn(flag) { pending = Some(flag) },
+        sync: fn(pin,flag,reserve) {
+          check()?
+          catalog_sql(db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+            let current = read_catalog_pin(t,domain,delete_target_scope(target),ws,origin)?
+            if !same_catalog_pin(expected,Some(pin)) || !same_catalog_pin(current,Some(pin)) { return Err(sql_db::sql_error(1,"The backup pin changed. Open the catalog again.")) }
+            update_pending(t,target,ws,origin,flag,reserve=reserve)
+          }))
+        },
+        observe: fn(events : Array[station_replica::S3Tombstone]) -> Result[Unit,String] {
+          let index = match tags {
+            Some(items) => items
+            None => {
+              let items = session_tags(db,ws,fence,check)?
+              tags = Some(items)
+              items
+            }
+          }
+          for event in events {
+            if let Some(item) = index.get(event.session_tag) {
+              if groups.contains(item.group) { continue }
+              groups.set(item.group,true)
+              matches.push(item)
+            }
+          }
+          Ok(())
+        },
+        submit: fn() -> Result[Unit,String] {
+          let current = catalog_sql(read_catalog_pin(db,domain,delete_target_scope(target),ws,origin))?
+          if source.id != target.id || delete_target_scope(source) != delete_target_scope(target) ||
+          workspace != ws || from_origin != origin || !same_catalog_pin(current,initial) {
+            return Err("The backup source or pin changed. Open the catalog again.")
+          }
+          if tags.is_none() { return Ok(()) }
+          let result = submit_catalog_matches(db,ws,fence,matches,target,origin,owner,routes)
+          if result.is_err() { failed = true }
+          result
+        },
+      }
+    },
+    save: fn(pin : station_replica::FencePin, clear : Bool) -> Result[Unit, String] {
+      check()?
+      save_catalog_pin(db, domain, expected, pin, clear, ws, origin, target, pending)?
+      expected = Some(pin)
+      Ok(())
+    },
+  })
+}

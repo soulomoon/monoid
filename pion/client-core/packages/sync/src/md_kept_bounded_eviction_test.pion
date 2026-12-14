@@ -1,0 +1,127 @@
+// Deterministic real-SQLite regression tests for bounded cooperative `md_kept` eviction:
+// - At most 1 page (`md_evict_page()` = 128 rows) evicted per flush turn.
+// - Hysteresis `evicting()` stays true across turns until total size <= 80% of 32 MiB (25.6 MiB),
+//   continuing even when subsequent turns have 0 new puts.
+// - `allow_evict=false` flushes pending writes without evicting (used on close / slot teardown).
+// - Multi-station `MdStores::flush_stations` evicts at most 1 page per transaction.
+// - Commit rollback resets `evicting()` to false (fail-closed).
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn mbe_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("md_kept_bounded_eviction: " + msg)
+  }
+}
+
+fn mbe_pad(n : Int) -> String {
+  let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" // 64 B
+  let sb = StringBuilder::new()
+  let mut rem = n
+  while rem >= 64 {
+    sb.write_string(chunk)
+    rem -= 64
+  }
+  while rem > 0 {
+    sb.write_string("x")
+    rem -= 1
+  }
+  sb.to_string()
+}
+
+fn mbe_count(db : sql::Sql) -> Int {
+  match db.all("SELECT count(*) FROM md_kept", params=[]) {
+    sql::SqlResult::Ok(rs) => sql::col_int(rs[0], 0)
+    sql::SqlResult::Err(e) => panic("count md_kept: " + e.message)
+  }
+}
+
+fn mbe_total_bytes(db : sql::Sql) -> Int64 {
+  match db.all("SELECT coalesce(sum(size), 0) FROM md_kept", params=[]) {
+    sql::SqlResult::Ok(rs) => sql::col_int64(rs[0], 0)
+    sql::SqlResult::Err(e) => panic("sum md_kept: " + e.message)
+  }
+}
+
+fn mbe_count_select_limit(ran : Array[String], from_idx : Int) -> Int {
+  let needle = store::sql_md_by_use_limit()
+  let mut n = 0
+  for i in from_idx..<ran.length() {
+    if ran[i] == needle { n += 1 }
+  }
+  n
+}
+
+test "md_kept bounded eviction: 600 x 60 KiB rows evict across 2 cooperative turns of <=128 rows, respects allow_evict=false, multi-station cap, and rollback" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let db = match sql::Sql::open(s.sh, "acct-mbe-1") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open db: " + e.message)
+  }
+  match store::migrate(db) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("migrate: " + e.message)
+  }
+  match store::ensure_md_kept_counted(db) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("ensure_md_kept_counted: " + e.message)
+  }
+  let stores = store::MdStores::new(db, "ws1/st-a")
+  let st_a = stores.for_station("ws1/st-a")
+  let payload = "\"" + mbe_pad(60 * 1024 - 2) + "\"" // 61,440 B (60 KiB)
+  let target : Int64 = store::md_kept_most().to_int64() * 80L / 100L
+
+  // 1) Put 600 rows (~36.86 MiB > 32 MiB) and flush with allow_evict=false: 0 rows evicted, evicting() == true.
+  for i in 0..<600 {
+    st_a.put_prepared("16.1.k" + i.to_string(), payload, "t:1", (1000 + i).to_int64())
+  }
+  mbe_must(st_a.flush_turn(allow_evict=false) is sql::SqlResult::Ok(true), "flush allow_evict=false succeeds")
+  mbe_must(mbe_count(db) == 600, "allow_evict=false evicts 0 rows, got=" + mbe_count(db).to_string())
+  mbe_must(st_a.evicting() && stores.evicting(), "evicting() is true after exceeding 32 MiB")
+  mbe_must(!st_a.pending(), "pending() remains false once buffered puts are flushed")
+
+  // 2) Turn 1 with allow_evict=true (0 new puts!): evicts at most 1 page (exact 128 rows) and stays evicting.
+  let ran1 = s.ran.length()
+  mbe_must(stores.flush_stations(["ws1/st-a"]) is sql::SqlResult::Ok(true), "evict turn 1 succeeds")
+  let count_after_1 = mbe_count(db)
+  mbe_must(count_after_1 == 600 - store::md_evict_page(), "turn 1 evicts exact 128 rows, got remaining=" + count_after_1.to_string())
+  mbe_must(mbe_count_select_limit(s.ran, ran1) == 1, "turn 1 runs exact 1 SELECT ... LIMIT 128")
+  mbe_must(stores.evicting(), "evicting() remains true while size > 25.6 MiB")
+
+  // 3) Turn 2 with allow_evict=true (0 new puts!): evicts remaining rows to <= 25.6 MiB and clears evicting().
+  let ran2 = s.ran.length()
+  mbe_must(stores.flush_stations(["ws1/st-a"]) is sql::SqlResult::Ok(true), "evict turn 2 succeeds")
+  let bytes_after_2 = mbe_total_bytes(db)
+  mbe_must(bytes_after_2 <= target, "turn 2 reduces total size <= 25.6 MiB, got=" + bytes_after_2.to_string())
+  mbe_must(mbe_count_select_limit(s.ran, ran2) == 1, "turn 2 runs exact 1 SELECT ... LIMIT 128")
+  mbe_must(!stores.evicting(), "evicting() clears once size <= target")
+
+  // 4) No-op turn when neither pending nor evicting.
+  mbe_must(stores.flush_stations(["ws1/st-a"]) is sql::SqlResult::Ok(false), "idle flush returns Ok(false)")
+
+  // 5) Multi-station single-transaction flush_stations evicts at most 1 page (128 rows) even when both stations put.
+  let st_b = stores.for_station("ws1/st-b")
+  for i in 0..<180 {
+    st_a.put_prepared("16.1.a2_" + i.to_string(), payload, "t:2", (5000 + i).to_int64())
+    st_b.put_prepared("16.1.b2_" + i.to_string(), payload, "t:3", (6000 + i).to_int64())
+  }
+  let before_multi = mbe_count(db)
+  let ran3 = s.ran.length()
+  mbe_must(stores.flush_stations(["ws1/st-a", "ws1/st-b"]) is sql::SqlResult::Ok(true), "multi-station flush succeeds")
+  let after_multi = mbe_count(db)
+  mbe_must(before_multi + 360 - after_multi == store::md_evict_page(), "multi-station flush evicts exact 1 page (128 rows)")
+  mbe_must(mbe_count_select_limit(s.ran, ran3) == 1, "multi-station flush runs exact 1 SELECT ... LIMIT 128")
+  mbe_must(stores.evicting(), "multi-station flush keeps evicting() true for remaining pages")
+
+  // 6) Rollback resets evicting() to false (fail-closed).
+  s.fail_commits = 1
+  let rb_res = stores.flush_stations(["ws1/st-a"])
+  mbe_must(rb_res is sql::SqlResult::Err(_), "simulated commit failure returns Err")
+  mbe_must(!stores.evicting(), "rollback resets evicting() to false")
+  s.dispose()
+}

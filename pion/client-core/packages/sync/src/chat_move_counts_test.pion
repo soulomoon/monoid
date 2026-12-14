@@ -1,0 +1,120 @@
+// Inspect the stations bound to each aggregate. A single SQL statement can read every station.
+import "base_codec"
+import "effect"
+import "present"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "views"
+import "wire"
+
+test "chat move counts in one cross-station list follow the committed stream" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let reads : Array[String] = []
+  let sh = shell::Shell::stood_in(rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let stmt = j_str(args, "sql")
+      if stmt.contains("FROM chat_counts AS b WHERE b.station IN") || stmt.contains("sum(t.state IS 'run')") {
+        reads.push(sql::col_text(present::cj_arr(args, "params"), 0))
+      }
+      s.sh.ask(op, args)
+    },
+    fn(n : Int) -> Bytes { s.sh.random(n) },
+  )
+  let db = match store::open_account_db(sh, "move-counts") {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let core = ClientCore::new("ws", TS_ST, rt, db, SimStation::new(rt).transport(), fn() -> Unit {})
+  let stations = [cf_brief(TS_ST,"Maple"),cf_brief("ws/b","Willow")]
+  for st in [TS_ST,"ws/b"] { cf_put(core,st,8,8) }
+  cf_put(core,"ws/b",1,1)
+  mt_run(db, "INSERT INTO changing (station,id,json) VALUES ('ws/b',1,'{\"kind\":\"rename\",\"thread\":1,\"title\":\"local\"}')")
+  let away = wire::Event::{ name: "chat-moved", id: None, data: "{\"session\":\"c-8\",\"station\":\"c\",\"thread\":8,\"there\":7}" }
+  let back = wire::Event::{ name: "chat-moved", id: None, data: "{\"session\":\"c-8\",\"station\":null}" }
+  let both = "[\"ws/a\",\"ws/b\"]"
+  let source = "[\"ws/a\"]"
+  let other = "[\"ws/b\"]"
+  let check = fn(why : String, wanted : String, tags : String, rows : Int) -> Unit {
+    ts_must(mt_rows(db, "SELECT station FROM chat WHERE session='c-8'").length() == rows, why + " same id across stations")
+    for mode in ["list","groups","tag"] {
+      let filter = views::ChatFilter::{ ..views::chat_filter_none(), group_by_project: mode == "groups", tag: if mode == "tag" { Some("deploy") } else { None } }
+      let read = fn(memo : views::RowsMemo) -> base_codec::Json {
+        match views::project_chats(db, "ws", stations, rt.now(), memo, core.viewer_marks, window_limit=1, filter~) {
+          sql::SqlResult::Ok(j) => j
+          sql::SqlResult::Err(e) => panic(e.message)
+        }
+      }
+      reads.clear()
+      let got = read(core.rows_memo)
+      let bound = reads.join(";")
+      let cold = read(views::RowsMemo::new())
+      ts_must(base_codec::json_eq(got,cold), why + " cold disagreement: " + mode)
+      let expected = if mode == "tag" { tags } else if mode == "groups" && wanted != "" { wanted + ";" + wanted } else { wanted }
+      ts_must(bound == expected, why + " " + mode + " read " + bound + " expected " + expected)
+    }
+  }
+  check("cold",both,both,2)
+  let tag_gen = db.table_generation("chat_tag")
+  ts_must(core.events.apply_sse_batch([away]) is sql::SqlResult::Ok(1), "move")
+  check("move",source,if db.table_generation("chat_tag") == tag_gen { source } else { both },1)
+  ts_must(core.events.apply_sse_batch([away]) is sql::SqlResult::Ok(1), "replay")
+  check("replay",source,source,1)
+  ts_must(core.events.apply_sse_batch([back]) is sql::SqlResult::Ok(1), "return")
+  check("return",source,source,1)
+  mt_run(db, "DELETE FROM changing WHERE station='ws/b'")
+  check("remove overlay",other,other,1)
+  mt_run(db, "UPDATE chat_tag SET hidden=hidden WHERE station='ws/b'")
+  check("tag generation","",both,1)
+  let put = wire::Event::{ name: "chat-shared", id: None, data: cf_doc(8,"c-8",8) }
+  ts_must(core.events.apply_sse_batch([put]) is sql::SqlResult::Ok(1), "returned row")
+  check("restored","",source,2)
+  let _ = db.flush_soon()
+  s.fail_commits = 1
+  ts_must(core.events.apply_sse_batch([away]) is sql::SqlResult::Ok(1), "buffered move")
+  ts_must(db.flush_soon() is sql::SqlResult::Err(_), "failed commit")
+  core.events.handle_deferred_commit_loss()
+  ts_must(mt_rows(db, "SELECT session FROM moved").length() == 0, "rollback kept the route home")
+  check("rollback",both,both,2)
+  check("warm","","",2)
+  s.dispose()
+}
+
+test "chat move counts keep a renamed group and recover the next project maximum" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = ts_core(rt, s, "group-latest")
+  let write = fn(id : String, title : String, at : Int) -> Unit {
+    let data = "{\"id\":\"" + id + "\",\"title\":\"" + title + "\",\"project\":\"p\",\"lastActiveAt\":" + at.to_string() + "}"
+    ts_must(core.events.apply_sse_batch([wire::Event::{ name: "chat-shared", id: None, data }]) is sql::SqlResult::Ok(1), "group row")
+  }
+  let read = fn(memo : views::RowsMemo) -> base_codec::Json {
+    let filter = views::ChatFilter::{ ..views::chat_filter_none(), group_by_project: true }
+    match views::project_chats(core.db, "ws", [cf_brief(TS_ST,"Maple")], rt.now(), memo, core.viewer_marks, filter~) {
+      sql::SqlResult::Ok(j) => j
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
+  }
+  let check = fn(why : String, latest : Int, totals : Int, lookups : Int) -> Unit {
+    let start = s.ran.length()
+    let hot = read(core.rows_memo)
+    let sums = co_ran(s,start,"FROM chat_counts AS b WHERE b.station IN")
+    let points = co_ran(s,start,"SELECT k.key, (SELECT c.last_active FROM chat")
+    ts_must(base_codec::json_eq(hot, read(views::RowsMemo::new())), why + " cold list")
+    let groups = present::cj_arr(hot,"groups")
+    ts_must(groups.length() == 1 && j_int(groups[0],"chatCount") == 2 && j_int(groups[0],"latestActiveAt") == latest, why + " totals")
+    ts_must(sums == totals && points == lookups, why + " group reads " + sums.to_string() + "/" + points.to_string())
+  }
+  write("a","first",90)
+  write("b","second",80)
+  check("cold",90,2,0)
+  write("a","renamed",90)
+  check("rename",90,0,0)
+  write("a","renamed",70)
+  check("maximum falls",80,0,1)
+  check("warm",80,0,0)
+  s.dispose()
+}

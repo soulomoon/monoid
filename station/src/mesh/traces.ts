@@ -1,19 +1,48 @@
 // The station's traces: the mesh's own spans (a request stream from accepted to fully
 // answered; an event stream's to its head), under the caller's trace when it records one. Batched, sent at most every
 // 3 s to the control plane (still.fail cloud's `/v1/telemetry/traces`, signed with the station's key; the cloud forwards
-// them to Google Cloud; ControlPlane.traces). A batch that cannot be sent is tried once more at the next flush (unless
-// the plane refused it with a 4xx), then dropped, said at most every 10 min. The config (telemetry.traces, read at
-// start) turns them off (`false`) or keeps every span (`true`); unset, only a failed or slow span is kept (`tailOnly`).
+// them to Google Cloud; ControlPlane.traces). A batch that cannot be sent is retried with bounded exponential backoff
+// across transient network/5xx/429 failures (permanent 4xx refusals drop at once), then dropped, said at most every
+// 10 min. The config (telemetry.traces, read at start) turns them off (`false`) or keeps every span (`true`); unset,
+// only a failed or slow span is kept (`tailOnly`).
 import { randomBytes } from "node:crypto";
 import { Clock, Effect, Exit, FiberSet, Scope } from "effect";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
+import { describeError } from "../ops/log-export.ts";
 
 const EXPORT_MS = 3_000;
+/// Exponential backoff delays (ms) after a transient export failure (4 retries across 45 s before dropping).
+const RETRY_DELAYS_MS = [3_000, 6_000, 12_000, 24_000] as const;
+/// Default backoff (ms) when the control plane answers HTTP 429 without a Retry-After header.
+const RATE_LIMIT_MS = 60_000;
+const MIN_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 120_000;
 const MAX_BUFFER = 2_000;
 const MAX_BATCH = 500;
 /// The least time between two `traces dropped` lines (monotonic ns).
 const DROP_WARN_NS = 600_000_000_000n;
+
+function httpStatus(error: unknown, message: string): number | null {
+  const status = (error as { status?: unknown })?.status;
+  if (typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599) return status;
+  const match = /\banswered (\d{3})\b/.exec(message);
+  return match ? Number(match[1]) : null;
+}
+
+function isPermanentRefusal(status: number | null): boolean {
+  return status !== null && status >= 400 && status < 500 && status !== 429;
+}
+
+function retryDelayMs(error: unknown, status: number | null, retryIndex: number): number {
+  const base = RETRY_DELAYS_MS[retryIndex] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
+  if (status !== 429) return base;
+  const raw = (error as { retryAfterMs?: unknown })?.retryAfterMs;
+  const hinted = typeof raw === "number" && Number.isFinite(raw) && raw > 0
+    ? Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, raw))
+    : RATE_LIMIT_MS;
+  return Math.max(base, hinted);
+}
 
 /// A W3C trace context: the trace, the caller's span, whether it is recorded.
 export type Parent = { trace: string; span: string; sampled: boolean };
@@ -62,11 +91,15 @@ export class Traces {
   readonly spans: unknown[] = [];
   /// A flush is due (its wait is running).
   private armed = false;
+  /// A flush is currently sending to `sink` (prevents overlapping flush fibers).
+  private flushing = false;
   /// Only failed or slow spans are kept (`slowMs` or longer).
   readonly tailOnly: boolean;
   readonly slowMs: number;
-  /// The batch at the head was put back after a failure: a second failure drops it.
-  private retrying = false;
+  /// Consecutive transient failures on the batch at the head (`0` = fresh batch).
+  private retries = 0;
+  /// Spans dropped because the buffer reached `MAX_BUFFER` before the next flush succeeded or dropped.
+  private overflowed = 0;
   /// When `traces dropped` was said last (monotonic ns).
   private droppedAt: bigint | null = null;
   private closed = false;
@@ -174,44 +207,68 @@ export class Traces {
   private record(span: unknown) {
     if (!this.enabled) return;
     if (this.spans.length < MAX_BUFFER) this.spans.push(span);
+    else this.overflowed++;
     this.arm();
   }
 
-  /// The next flush, EXPORT_MS from now, unless one is due already.
-  private arm() {
-    if (this.armed || this.closed) return;
+  /// The next flush, `delayMs` from now, unless one is due or already running.
+  private arm(delayMs = EXPORT_MS) {
+    if (this.armed || this.flushing || this.closed) return;
     this.armed = true;
-    void this.run(Effect.sleep(EXPORT_MS).pipe(Effect.andThen(Effect.promise(() => this.flush())))).catch(() => {});
+    void this.run(Effect.sleep(delayMs).pipe(Effect.andThen(Effect.promise(() => this.flush())))).catch(() => {});
+  }
+
+  private warnDropped(error: string, count: number) {
+    const now = process.hrtime.bigint();
+    if (this.droppedAt === null || now - this.droppedAt >= DROP_WARN_NS) {
+      this.droppedAt = now;
+      log.warn("telemetry", "traces dropped", { error, count });
+    }
   }
 
   private async flush() {
     this.armed = false;
-    while (this.spans.length > 0) {
-      const batch = this.spans.splice(0, MAX_BATCH);
-      if (this.sink === null) continue;
-      try {
-        await this.sink(batch);
-        this.retrying = false;
-      } catch (error) {
-        const message = (error as Error).message;
-        // (a 4xx is the plane's refusal: sending it again is refused again)
-        if (!this.retrying && !message.includes("answered 4")) {
-          const kept = batch.concat(this.spans).slice(0, MAX_BUFFER);
-          this.spans.length = 0;
-          this.spans.push(...kept);
-          this.retrying = true;
+    if (this.flushing || this.closed) return;
+    this.flushing = true;
+    let nextDelayMs = EXPORT_MS;
+    try {
+      while (this.spans.length > 0 && !this.closed) {
+        const batch = this.spans.splice(0, MAX_BATCH);
+        if (this.sink === null) continue;
+        try {
+          await this.sink(batch);
+          this.retries = 0;
+          if (this.overflowed > 0) {
+            const overflowed = this.overflowed;
+            this.overflowed = 0;
+            this.warnDropped("trace buffer full", overflowed);
+          }
+        } catch (error) {
+          if (this.closed) break;
+          const message = describeError(error);
+          const status = httpStatus(error, message);
+          // (a 4xx other than 429 is the plane's refusal: sending it again is refused again)
+          if (!isPermanentRefusal(status) && this.retries < RETRY_DELAYS_MS.length) {
+            const combined = batch.concat(this.spans);
+            if (combined.length > MAX_BUFFER) this.overflowed += combined.length - MAX_BUFFER;
+            const kept = combined.slice(0, MAX_BUFFER);
+            this.spans.length = 0;
+            this.spans.push(...kept);
+            nextDelayMs = retryDelayMs(error, status, this.retries);
+            this.retries++;
+            break;
+          }
+          this.retries = 0;
+          const dropped = batch.length + this.overflowed;
+          this.overflowed = 0;
+          this.warnDropped(message, dropped);
           break;
         }
-        this.retrying = false;
-        const now = process.hrtime.bigint();
-        if (this.droppedAt === null || now - this.droppedAt >= DROP_WARN_NS) {
-          this.droppedAt = now;
-          log.warn("telemetry", "traces dropped", { error: message, count: batch.length });
-        }
-        break;
       }
+    } finally {
+      this.flushing = false;
+      if (this.spans.length > 0 && !this.closed) this.arm(nextDelayMs);
     }
-    if (this.spans.length > 0) this.arm();
   }
 
   /// Sends batches to `sink` (the control plane's).

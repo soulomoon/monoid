@@ -1,4 +1,5 @@
-import { modelSpeed } from "../../../client/core-ts/src/model-speed.ts";
+import { profileNamed } from "./config.ts";
+import { modelSpeed } from "../../../shared/model-speed.ts";
 // Chats an agent opens for another (chat_create): a new session in a still.fail chat of its own, on this station or on
 // another of the workspace (`session.create` there, its files and first message after it as session_send sends them).
 // The chat begins with the opener's message, headed as its opening; its starter is the person who started the opener's
@@ -27,7 +28,7 @@ import { USED_WITHIN_MS, askWhich, candidates, choose } from "./model-choice.ts"
 import { sameModel } from "./config.ts";
 import { contextAsked } from "./context-cap.ts";
 import { type Preset, type PresetCopy, type PresetModel, type Presets, presetCopyInput } from "./presets.ts";
-import { presetProjectsOf } from "../../../client/core-ts/src/preset-records.ts";
+import { presetProjectsOf } from "../../../shared/preset-records.ts";
 import { STATION_AUTHOR } from "../store/rows.ts";
 import { markNotice } from "./chat.ts";
 
@@ -194,9 +195,10 @@ function usualEffort(hub: Hub, createdBy: string, runtime: RuntimeName, model: s
 /// most here, of the models the profiles of workspace `ws` run (of `runtime` when given). Throws, naming them, when
 /// that is not one model: the opener's agent asks the person.
 function chosenHere(hub: Hub, createdBy: string, ws: string | null, runtime: RuntimeName | null): { runtime: RuntimeName; model: string | null } {
-  const cands = candidates(hub.profilesIn(ws), runtime);
+  const available = hub.profilesIn(ws).filter((p) => runtime === "acp" || !p.runtimes.includes("acp"));
+  const cands = candidates(available, runtime);
   if (cands.length === 0) throw new Error(runtime !== null ? `no ${runtime} profile on the station it is opened on` : "no profile on the station it is opened on");
-  const c = choose(cands, hub.store.modelsUsedBy(createdBy, hub.now() - USED_WITHIN_MS), candidates(hub.profilesIn(ws), runtime, true));
+  const c = choose(cands, hub.store.modelsUsedBy(createdBy, hub.now() - USED_WITHIN_MS), candidates(available, runtime, true));
   if ("ask" in c) throw new Error(askWhich(c.ask, "the station it is opened on"));
   return { runtime: c.pick.runtime as RuntimeName, model: c.pick.model };
 }
@@ -307,6 +309,7 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
   const runtime = given(args, "runtime");
   if (runtime !== null && !RUNTIMES.includes(runtime as RuntimeName)) throw new Error(`runtime must be one of ${RUNTIMES.join(", ")}`);
   const model = given(args, "model");
+  const profile = given(args, "profile");
   const effort = given(args, "effort");
   if (args.fast !== undefined && args.fast !== null && typeof args.fast !== "boolean") throw new Error("fast must be true or false");
   const fast = typeof args.fast === "boolean" ? args.fast : null;
@@ -318,7 +321,7 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
   // given beside it; where it names stations, the chat opens on one of them (the one, where it names one).
   const presetName = given(args, "preset");
   const preset = presetName === null ? null : await presetNamed(hub, row.ws ?? null, presetName);
-  if (preset?.model && (runtime !== null || model !== null || effort !== null || fast !== null || speed !== null || context !== null)) {
+  if (preset?.model && (profile !== null || runtime !== null || model !== null || effort !== null || fast !== null || speed !== null || context !== null)) {
     throw new Error(`the preset ${preset.name} runs ${preset.model.model} as it says (its runtime, effort, Fast and context too): leave runtime, model, effort, fast, speed and context out, or leave preset out to choose them yourself`);
   }
   const bindsTo = preset === null ? [] : presetStations(preset);
@@ -427,7 +430,11 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
   };
   if (there === null) {
     const bound = preset?.model ? boundHere(hub, row.ws ?? null, preset.model, preset.name) : null;
-    const chosen = bound !== null ? bound.choice : model === null ? chosenHere(hub, createdBy, row.ws ?? null, runtime as RuntimeName | null) : choice;
+    const selected = profile === null ? null : profileNamed(hub.profilesIn(row.ws ?? null), profile);
+    const chosen = bound !== null ? bound.choice
+      : selected !== null ? { ...choice, runtime: (runtime ?? (selected.runtimes.length === 1 ? selected.runtimes[0]! : row.runtime)) as RuntimeName }
+      : runtime === "acp" ? choice
+      : model === null ? chosenHere(hub, createdBy, row.ws ?? null, runtime as RuntimeName | null) : choice;
     const prefProj = presetProjectPref();
     const more = {
       ...(preset !== null ? { preset: preset.id } : {}),
@@ -435,6 +442,7 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
       fast,
       ...(speed ? { speed } : {}),
       context,
+      ...(selected !== null ? { profile: selected.id } : {}),
       ...bound?.more,
     };
     const [child, chat] = await makeChat(hub, { ...choice, ...chosen, title, createdBy, ...(callerSub !== null ? { createdBySub: callerSub } : {}), ws: row.ws ?? null }, more);
@@ -480,7 +488,8 @@ async function chatCreateNow(hub: Hub, key: string, args: Args): Promise<string>
   }
   const request: Json = {
     method: preset?.model?.tui ? CREATE_PRESET_TUI : preset !== null ? (speed !== null || preset.model?.speed ? CREATE_PRESET_SPEED : CREATE_PRESET) : speed !== null ? CREATE_SPEED : CREATE,
-    session: key, key: k, title, ...choice, choose: model === null, runtimeGiven: runtime !== null, createdBy,
+    session: key, key: k, title, ...choice, choose: model === null && runtime !== "acp" && profile === null, runtimeGiven: runtime !== null, createdBy,
+    ...(profile !== null ? { profile } : {}),
     ...(callerSub !== null ? { createdBySub: callerSub } : {}),
     from: { title: from, link: fromLink }, led,
     ...(fast !== null ? { fast } : {}),
@@ -539,8 +548,11 @@ async function createForPeerNow(hub: Hub, peer: string, request: Json, ws: strin
   const copy = request?.method === CREATE_PRESET || request?.method === CREATE_PRESET_SPEED || request?.method === CREATE_PRESET_TUI ? presetCopyInput(request?.presetCopy) : null;
   const bound = copy?.model ? boundHere(hub, ws, copy.model, copy.name) : null;
   // Its opener named no model: what its starter uses most here (an opener from before this sends its own, inherited).
+  const namedProfile = given(request, "profile");
+  const selected = namedProfile === null ? null : profileNamed(hub.profilesIn(ws), namedProfile);
   const chosen = bound !== null ? bound.choice
-    : request?.choose === true && model === null ? chosenHere(hub, createdBy, ws, request?.runtimeGiven === true ? (runtime as RuntimeName) : null)
+    : selected !== null ? { runtime: (request.runtimeGiven !== true && selected.runtimes.length === 1 ? selected.runtimes[0]! : runtime) as RuntimeName, model }
+    : request?.choose === true && runtime !== "acp" && model === null ? chosenHere(hub, createdBy, ws, request?.runtimeGiven === true ? (runtime as RuntimeName) : null)
     : { runtime: runtime as RuntimeName, model };
   const reqProject: string | null | undefined =
     request?.project === null ? null : typeof request?.project === "string" ? request.project : undefined;
@@ -548,6 +560,7 @@ async function createForPeerNow(hub: Hub, peer: string, request: Json, ws: strin
     fast: typeof request?.fast === "boolean" ? (request.fast as boolean) : null,
     speed: modelSpeed(request?.speed),
     context: contextAsked(request?.context ?? undefined, stationLang()) ?? null,
+    ...(selected !== null ? { profile: selected.id } : {}),
     ...(copy !== null ? { presetCopy: copy } : {}),
     ...(reqProject !== undefined ? { project: reqProject } : {}),
     ...bound?.more,
@@ -663,6 +676,8 @@ export function noticeForPeer(hub: Hub, peer: string, request: Json, ws: string 
   // (or one opened here and handed to that station since: its row here still names it this station's own, '')
   const record = hub.store.openedBy(parent).find((o) => o.child === child && (o.childStation === peer || (o.childStation === "" && hub.store.handedTo(child)?.station === peer)));
   if (!record) throw new Error(`${parent} opened no chat ${child} on that station`);
+  // (handed to a person since: its opener hears no more of it, as the Pion station does (peer_chat_writes.pion))
+  if (record.led === false) return { told: false };
   hub.store.setOpenedState(record.childStation, child, state);
   const title = given(request, "title") ?? record.title ?? child;
   hub.notify(parent, notice(title, record.link, state, given(request, "words"), record.led));

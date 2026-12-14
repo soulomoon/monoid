@@ -51,10 +51,58 @@ fn ClientCore::wire_station_hooks(
   let rt = self.rt
   let local_outbox = self.local_outbox
   let target_ws = events.workspace
+  let reads = self.chat_page_reads
+  let db = self.db
+  let history = self.history
+  sync.set_etag_cache(self.etag_cache)
+  events.on_entry_numbers = fn(before, after, numbers) -> Unit {
+    if db.is_read_only() { return }
+    history.entry_suffix_committed(db.id, station, before, after, numbers)
+    history.entry_span_committed_pairs(db, station, before, after, numbers)
+    if reads.entry_runs.length() == 0 || after <= before { return }
+    // Only a complete, ordered run can carry this prefix across the commit. The
+    // following on_entries_committed also handles deletes and unnumbered writes.
+    for pair in numbers {
+      let key = station + "\u{1}" + pair.0.to_string()
+      match reads.entry_runs.get(key) {
+        Some(c) if c.db_id == db.id && (c.entry_gen == before || c.entry_gen == after) && c.through < 2147483647 && pair.1 == c.through + 1 => {
+          c.entry_gen = after
+          c.through = pair.1
+          match c.span {
+            Some((n, lo, _)) => c.span = Some((n + 1, if n == 0 { pair.1 } else { lo }, pair.1))
+            None => ()
+          }
+        }
+        Some(_) => reads.entry_runs.remove(key)
+        None => ()
+      }
+    }
+  }
+  events.on_entries_committed = fn(before, after, threads) -> Unit {
+    if db.is_read_only() || reads.entry_runs.length() == 0 { return }
+    for th in threads {
+      let key = station + "\u{1}" + th.to_string()
+      match reads.entry_runs.get(key) {
+        Some(c) if after > before && c.db_id == db.id && c.entry_gen == after => ()
+        _ => reads.entry_runs.remove(key)
+      }
+    }
+    for key in reads.entry_runs.keys() {
+      match reads.entry_runs.get(key) {
+        Some(c) if c.db_id == db.id && c.entry_gen == before => c.entry_gen = after
+        _ => ()
+      }
+    }
+  }
   let pages = self.chat_pages
+  events.on_revision_due = fn(th) {
+    if !events.revisions.running.contains(th) { events.revisions.moved(th) }
+    self.revision_due(events, th, false)
+  }
   events.on_entry_written = fn(th : Int, n : Int) -> Unit { invalidate_chat_entry(pages, station, th, n) }
   events.log_indices = Some(self.log_indices)
   events.shared_lang = self.lang
+  events.shared_origin = self.cloud_origin
   let contacts = self.station_contacts
   let clock = self.choose.wall_now
   let contact_due = self.station_contact_due
@@ -111,8 +159,12 @@ fn ClientCore::wire_station_hooks(
     self.behind_in_view_k(Some(target_ws), views::OTHER_WORKSPACE_MOST_MS, go, on_cancel=go)
   })
   sync.set_auth_tracker(self.auth)
+  let chat_pages = self.chat_pages
   events.set_hooks(
     fn(b : sql::Burst, th : Int, n : Int, ck : String) -> sql::SqlResult[Unit] {
+      if chat_page_hides_entry(chat_pages, station, th, n) {
+        return sql::SqlResult::Ok(())
+      }
       local_outbox.reconcile_entry_in_burst(b, th, n, ck, station=Some(station))
     },
     fn(b : sql::Burst, cid : String, ck : String) -> sql::SqlResult[Unit] {
@@ -127,6 +179,7 @@ fn ClientCore::wire_station_hooks(
       !events.heard_needs_refresh()
       if can_resume {
         let was_restored = events.take_restored()
+        // (the same three `StationEvents::marks_read_cause` says, in its order, on the stream's span)
         if was_restored || events.shared_viewer.is_none() || events.marks_pending {
           self.schedule_marks_read(station, sync, [], [], true, at_once=true)
         }
@@ -221,7 +274,10 @@ fn ClientCore::wire_station_hooks(
     is_removal : Bool,
   ) -> Unit {
     if is_removal {
+      // A pending detail can answer after the deletion commits but before the frame drains.
+      for key in sessions { self.transcripts.detail_reading.remove(tk(station, key)) }
       for th in threads {
+        self.history_caught_up(station, th, true)
         let key = chat_page_key(station, th)
         if self.chat_pages.get(key).is_some() {
           self.chat_pages.remove(key)
@@ -244,6 +300,7 @@ fn ClientCore::wire_station_hooks(
   events.set_marks_dirty_hook(fn(ev_name : String, payload : base_codec::Json) -> Unit {
     if ev_name == "chat-changed" {
       let thread = proto_int(payload, "thread")
+      if thread is Some(th) && th > 0 { self.revision_due(events, th, true) }
       let session = proto_str(payload, "session")
       if thread.is_some() || session.is_some() {
         self.check_restores(station, matching_thread=thread, matching_session=session)
@@ -289,10 +346,19 @@ fn ClientCore::wire_station_hooks(
     let want_whole = scoped_sessions.length() == 0 && scoped_threads.length() == 0
     self.schedule_marks_read(station, sync, scoped_sessions, scoped_threads, want_whole)
   })
+  // (a read the station told: the page of its thread says how far it is read now; its row and the marks go by the
+  // read's own `ThreadReadChanged`)
+  events.set_read_told_hook(fn(th : Int) -> Unit {
+    // (as a page's focus moving tells it: the router's pages and, through the drain, the runtime's own, a chat's page
+    // asked by its thread, its session or its key alike)
+    self.focus_chats_told([(station, Some(th), None)])
+  })
   // (read to its middle on another device: its summary read again, as a read here to its middle is: `putRead`)
   events.set_read_partial_hook(fn(th : Int) -> Unit {
     self.schedule_read_summary(station, th, self.rt.now())
   })
+  // (a thread its events could not bring up to date: what came after what is held read, a page at a time and a few
+  // pages at most (`fetch_thread_k`), never its log whole; the history brings what is further behind)
   events.set_thread_dirty_hook(fn(th : Int) -> Unit {
     let _ = rt.fork_quiet_named("dirty-thread:" + station + ":" + th.to_string(), fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
       sync.fetch_thread_k(th, effect::priority_shown(), false, fn(_ex : effect::Exit[Int]) -> Unit {
@@ -338,6 +404,10 @@ fn ClientCore::wire_station_hooks(
     }
     let rid = j_str(doc, "id")
     if rid.length() > 0 { staged_row_sessions.set(rid, true) }
+    let client_key = j_str(doc, "clientKey")
+    if client_key != "" {
+      staged_row_sessions.set(if client_key.starts_with("new:") { client_key } else { "new:" + client_key }, true)
+    }
     let rsess = j_str(doc, "session")
     if rsess.length() > 0 { staged_row_sessions.set(rsess, true) }
     match base_codec::json_get(doc, "thread") {
@@ -363,13 +433,23 @@ fn ClientCore::wire_station_hooks(
   self.ensure_search_chat_observer()
   let chat_gen_cell = self.station_searches.chat_table_gen
   events.chat_gen_of = Some(fn() -> Int64 { chat_gen_cell.gen })
-  events.on_search_rows_committed = fn(st : String, rows : Array[RowTold], before_gen : Int64, after_gen : Int64) -> Unit {
-    self.search_chats_committed(st, rows, before_gen, after_gen)
-  }
-  events.on_opened_rows_committed = fn(st : String, rows : Array[RowTold], before_gen : Int64, after_gen : Int64, archived_touched : Bool) -> Unit {
+  events.set_heard_commit_timer(heard_commit_timer(self.rt))
+  events.set_mirror_commit_timer(mirror_commit_timer(self.rt))
+  events.set_should_flush_soon(fn() -> Bool { self.local_outbox.has_staged_pending() })
+  // A workspace reset can replace the memo while the stream stays open.
+  events.count_read = Some(fn(st : String) -> views::CountRead { self.rows_memo.count_read(st, !self.db.indexes_later.contains("chat_tag_row")) })
+  events.rd.held = self.overview_readings
+  events.rd.on_changed = fn(st : String) -> Unit { self.overview_readings_changed(st) }
+  events.on_opened_rows_committed = fn(st : String, rows : Array[RowTold], before_gen : Int64, after_gen : Int64, archived_touched : Bool, span : (Int64, Int64)) -> Unit {
+    // Apply the whole batch before a move or outbox callback can read the list again.
+    self.rows_memo.count_commit(Some(span))
+    for row in rows {
+      self.rows_memo.row_told(st, row.id, row.before, row.after, counts=row.counts)
+    }
     self.opened_chats_committed(st, rows, before_gen, after_gen, archived_touched)
   }
-  events.on_rows_untracked = fn(st : String) -> Unit {
+  events.on_rows_untracked = fn(st : String, span : Option[(Int64, Int64)]) -> Unit {
+    self.rows_memo.count_commit(span)
     self.rows_memo.invalidate_station(st)
   }
   events.on_rows_archived = fn(st : String, projects_changed : Bool, tags_changed : Bool) -> Unit {
@@ -382,7 +462,6 @@ fn ClientCore::wire_station_hooks(
     self.local_outbox.retire_renamed_rows(st, rows)
     let _ = self.local_outbox.activate_restore_guards(st, rows)
     for row in rows {
-      self.rows_memo.row_told(st, row.id, row.before, row.after)
       staged_row_sessions.set(row.id, true)
       note_row_doc(row.before)
       note_row_doc(row.after)
@@ -401,16 +480,21 @@ fn ClientCore::wire_station_hooks(
     }
   })
   events.woke.on_burst_committed = Some(fn() -> Unit {
+    // The same transaction may transfer a pending alias and list its row.
+    // Finish both notifications before answering the session's image page.
+    let deps = self.chat_page_reads.deps
+    let prior = deps.committing_rows
+    deps.committing_rows = events.rows_told.length() > 0
     local_outbox.commit_staged_pending(rt=Some(rt))
+    deps.committing_rows = prior
   })
   events.woke.on_burst_rolled_back = Some(fn() -> Unit {
     local_outbox.rollback_staged_pending()
   })
-  events.woke.on_chats_changed = Some(fn(st : String, ids : Array[String]) -> Unit {
+  events.woke.on_chats_changed = Some(fn(st : String, ids : Array[String], commit : RowCommit) -> Unit {
     let drawn_pages = self.forget_drawn_chats_pages(st, ids)
     self.workspace_marks_changed(st, ids)
     self.classify_rows_changed(st)
-    self.local_outbox.settle_rows_changed(st)
     let batch_threads : Map[Int, Bool] = Map::new()
     for th in staged_row_threads.keys() { batch_threads.set(th, true) }
     staged_row_threads.clear()
@@ -418,28 +502,30 @@ fn ClientCore::wire_station_hooks(
     for sk in staged_row_sessions.keys() { batch_sessions.set(sk, true) }
     staged_row_sessions.clear()
     let changed : Array[(String, String)] = []
+    let ids_set : Map[String, Bool] = Map::new()
     for i in 0..<ids.length() {
       changed.push((st, ids[i]))
       batch_sessions.set(ids[i], true)
+      ids_set.set(ids[i], true)
     }
+    self.local_outbox.settle_rows_changed(st, changed_ids=Some(ids_set), changed_threads=Some(batch_threads), changed_sessions=Some(batch_sessions))
     let sc = self.prepare_chats_changed_scope(
       st, ids,
       preset_threads=Some(batch_threads),
       preset_sessions=Some(batch_sessions),
       preset_drawn=Some(drawn_pages),
+      // Both the immediate and the frame refresh treat this shared set as read-only.
+      row_ids=Some(ids_set),
     )
-    if self.pending_chats_changed_scopes.length() >= 64 {
-      let trimmed : Array[(String, ChatsChangedScope)] = []
-      for i in 1..<self.pending_chats_changed_scopes.length() {
-        trimmed.push(self.pending_chats_changed_scopes[i])
-      }
-      self.pending_chats_changed_scopes.clear()
-      for pair in trimmed {
-        self.pending_chats_changed_scopes.push(pair)
-      }
+    commit.changed = Some(sc)
+    self.page_rows_changed(sc)
+    if self.is_frame_driven() {
+      self.chat_rows_moved.set(st, self.chat_rows_moved.get(st).unwrap_or(0L) + 1L)
+      self.search_station_changed(st)
+      return
     }
-    self.pending_chats_changed_scopes.push((chats_changed_scope_sig(st, ids), sc))
-    self.refresh_chat_rows_and_fleet_for_station(st, ids.length() == 0, changed)
+    self.push_dirty_pages(true)
+    self.refresh_chat_rows_and_fleet_for_station(st, ids.length() == 0, changed, row_ids=sc.row_ids)
     self.refresh_chats_after_station_rows(st, changed)
     let ep = self.account_epoch
     let run_ep = self.run_epoch
@@ -450,21 +536,61 @@ fn ClientCore::wire_station_hooks(
       self.refresh_deferred_chats_changed(sc)
     })
   })
+  events.needs_move_read = fn(st : String, seq : Int) -> Bool {
+    match events.move_read_after {
+      Some(after) if after <= seq => return true
+      _ => ()
+    }
+    match self.device_pages.moves_asked.get(st) {
+      Some(by) => {
+        for key in by.keys() {
+          match by.get(key) {
+            Some(asked) => match asked.read_after {
+              Some(after) if after <= seq => return true
+              _ => ()
+            }
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+    false
+  }
+  events.set_on_overview_read(fn(st : String, seq : Int) -> Unit {
+    self.puts_known(st)
+    // (a move of a chat asked here confirmed by a read begun after it: cc_moving_gate.pion)
+    self.moves_asked_confirmed(st, seq)
+  })
   events.set_on_overview_written(fn(st : String, changed : Array[String], batch_updates : Array[base_codec::Json]) -> Unit {
     let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
     let delta = self.station_overview_delta(st)
-    self.invalidate_overview_cache(st)
+    self.invalidate_overview_cache(st, bump_row=overview_changes_station_row(changed, delta=delta))
+    for p in events.burst_rows_writes {
+      self.rows_account_step(st, p.0, p.1)
+    }
+    events.burst_rows_writes.clear()
     self.forget_drawn_stations(ws)
     self.choose_overview_came(st, changed=Some(changed), delta=delta)
     self.forms_station_changed(st)
+    match delta {
+      Some(d) if !d.pc_changed => ()
+      _ => self.pc_station_written(ws)
+    }
+    let refresh_updates = overview_changes_updates(changed, delta)
+    let refresh_settings = overview_changes_settings_page(changed, delta)
+    self.puts_known(st)
     if changed.contains("origin") {
       self.station_origin_noted(st)
     }
     if batch_updates.length() > 0 {
       self.software_batch_updates(st, batch_updates)
     }
-    if changed.contains("software") || overview_changes_model(changed, delta=delta) {
+    if refresh_updates {
       self.arm_station_updates_stale_wake()
+    }
+    if self.is_frame_driven() {
+      return
     }
     if overview_changes_chats(changed) { self.refresh_chats_after_overview(ws) }
     let include = fn(t : protocol::Topic) -> Bool {
@@ -474,20 +600,21 @@ fn ClientCore::wire_station_hooks(
       } else if t.name == "stationPart" {
         let tst = topic_text(t, "station")
         (if tst.length() > 0 { tst } else { self.station }) == st && overview_changes_station_part(changed, topic_text(t, "part"), delta=delta)
-      } else if (t.name == "chatRow" || t.name == "chatWatch") && changed.contains("part") {
-        let address = topic_text(t, "station")
-        let source = self.membership.canonicalize(if address.length() > 0 { address } else { self.station }, fallback_ws=self.workspace)
-        if source == st { return true }
-        match store::resolve_chat_now(self.db, source, topic_text(t, "session")) {
-          sql::SqlResult::Ok(Some(to)) => to.station == st
-          _ => false
-        }
+      } else if (t.name == "chat" || t.name == "chatRow" || t.name == "chatWatch") && changed.contains("part") {
+        self.chat_topic_at(t, st)
+      } else if t.name == "chatGpus" {
+        let tst = topic_text(t, "station")
+        let eff = present::choose_scope_of(if tst.length() > 0 { tst } else { self.station })
+        ((ws.length() == 0 || eff == ws) && (changed.contains("profiles") || overview_changes_profiled(changed, delta=delta))) ||
+        (changed.contains("part") && self.chat_topic_at(t, st))
       } else if t.name == "profiles" || t.name == "profile" || t.name == "profilesOverview" || t.name == "usage" {
         // (an account's page is of the workspace's accounts whole, `views.ts` `#profileOf`)
         let sc = topic_text(t, "scope")
         let eff = if sc.length() > 0 { sc } else { self.workspace }
         (ws.length() == 0 || eff == ws) && (changed.contains("profiles") || overview_changes_profiled(changed, delta=delta))
       } else if t.name == "stationUpdates" || t.name == "fleet" || t.name == "settings" {
+        if t.name == "stationUpdates" && !refresh_updates { return false }
+        if t.name == "settings" && !refresh_settings { return false }
         // (the workspace's settings count the stations whose overviews say their automatic decisions and archiving,
         // `views.ts` `settings`)
         let sc = topic_text(t, "scope")
@@ -498,7 +625,7 @@ fn ClientCore::wire_station_hooks(
       }
     }
     self.queue_view_refresh(include)
-    self.push_subs_where(fn(t) { !protocol::evaluate_topic_policy(t).lazy_when_idle && include(t) })
+    self.push_subs_changed_where(fn(t) { !protocol::evaluate_topic_policy(t).lazy_when_idle && include(t) })
   })
 }
 
@@ -515,15 +642,19 @@ fn ClientCore::refresh_chat_rows_and_fleet_for_station(
   st : String,
   all_dirty : Bool,
   changed : Array[(String, String)],
+  row_ids : Option[Map[String, Bool]] = None,
 ) -> Unit {
   self.chat_rows_moved.set(st, self.chat_rows_moved.get(st).unwrap_or(0L) + 1L)
-  let deltas = self.refresh_chat_row_topics_for(all_dirty, changed)
+  self.search_station_changed(st)
+  if self.is_frame_driven() {
+    return
+  }
+  let deltas = self.refresh_indexed_chat_rows(all_dirty, changed, row_ids)
   for i in 0..<deltas.length() {
     let (t, ev) = deltas[i]
     let (j, b) = self.encode_sub_event(t, ev)
     self.emit_wire_out(j, bytes=b)
   }
-  self.search_station_changed(st)
   self.push_subs_where(fn(t : protocol::Topic) -> Bool {
     (t.name == "search" || t.name == "chatSearch") && self.search_matches_station(t, st)
   })
@@ -555,11 +686,9 @@ pub struct ChatsChangedScope {
   pub has_unfound_ids : Bool
   pub batch_threads : Map[Int, Bool]
   pub batch_sessions : Map[String, Bool]
+  // Exact committed ids. batch_sessions also names agents, openers and aliases.
+  row_ids : Option[Map[String, Bool]]
   pub drawn_pages : Map[String, Bool]
-}
-
-fn chats_changed_scope_sig(st : String, ids : Array[String]) -> String {
-  st + "\u{1}" + ids.join("\u{1}")
 }
 
 pub fn ClientCore::prepare_chats_changed_scope(
@@ -569,6 +698,7 @@ pub fn ClientCore::prepare_chats_changed_scope(
   preset_threads : Option[Map[Int, Bool]] = None,
   preset_sessions : Option[Map[String, Bool]] = None,
   preset_drawn : Option[Map[String, Bool]] = None,
+  row_ids : Option[Map[String, Bool]] = None,
 ) -> ChatsChangedScope {
   let drawn_pages = match preset_drawn {
     Some(d) => d
@@ -630,6 +760,10 @@ pub fn ClientCore::prepare_chats_changed_scope(
               }
               let rs = j_str(doc, "session")
               if rs.length() > 0 { batch_sessions.set(rs, true) }
+              for agent in present::cj_arr(doc, "agents") {
+                let key = j_str(agent, "key")
+                if key.length() > 0 { batch_sessions.set(key, true) }
+              }
             }
             base_codec::JsonParseResult::Err(_) => ()
           }
@@ -645,40 +779,32 @@ pub fn ClientCore::prepare_chats_changed_scope(
     has_unfound_ids,
     batch_threads,
     batch_sessions,
+    row_ids,
     drawn_pages,
   }
 }
 
-pub fn ClientCore::take_chats_changed_scope(self : ClientCore, st : String, ids : Array[String]) -> ChatsChangedScope {
-  let sig = chats_changed_scope_sig(st, ids)
-  let mut matched : Option[ChatsChangedScope] = None
-  let rest : Array[(String, ChatsChangedScope)] = []
-  for pair in self.pending_chats_changed_scopes {
-    if matched.is_none() && pair.0 == sig {
-      matched = Some(pair.1)
-    } else {
-      rest.push(pair)
-    }
-  }
-  if matched.is_some() {
-    self.pending_chats_changed_scopes.clear()
-    for pair in rest {
-      self.pending_chats_changed_scopes.push(pair)
-    }
-  }
-  match matched {
-    Some(sc) => {
-      let late_drawn = self.forget_drawn_chats_pages(st, ids)
-      for pk in late_drawn.keys() {
-        sc.drawn_pages.set(pk, true)
+fn ClientCore::event_chat_scope(self : ClientCore, ev : CoreEvent, st : String, ids : Array[String]) -> ChatsChangedScope {
+  match ev {
+    CoreEvent::RowsCommitted(_, _, commit) => match commit.changed {
+      Some(sc) => {
+        // Late references affect the parent chat's linked titles, opened
+        // list and lineage. Its four subpages consume none of these fields.
+        let late = self.forget_drawn_chats_pages(st, ids)
+        for pk in self.take_pending_drawn_pages(st).keys() { late.set(pk, true) }
+        for pk in late.keys() {
+          sc.drawn_pages.set(pk, true)
+        }
+        return sc
       }
-      for pk in self.take_pending_drawn_pages(st).keys() {
-        sc.drawn_pages.set(pk, true)
-      }
-      sc
+      None if commit.moved => return self.prepare_chats_changed_scope(st, ids)
+      None => ()
     }
-    None => self.prepare_chats_changed_scope(st, ids)
+    _ => ()
   }
+  let sc = self.prepare_chats_changed_scope(st, ids)
+  self.page_rows_changed(sc)
+  sc
 }
 
 pub fn ClientCore::chat_sub_matches_changed_scope(
@@ -702,8 +828,8 @@ pub fn ClientCore::chat_sub_matches_changed_scope(
         return true
       }
       if sc.has_unfound_ids {
-        match store::get_chat_by_thread(self.db, res_st, res_th) {
-          sql::SqlResult::Ok(Some(rec)) => return sc.batch_sessions.get(rec.id).is_some()
+        match store::get_chat_id_by_thread(self.db, res_st, res_th) {
+          sql::SqlResult::Ok(Some(id)) => return sc.batch_sessions.get(id).is_some()
           _ => ()
         }
       }
@@ -783,206 +909,6 @@ fn ClientCore::refresh_deferred_chats_changed(self : ClientCore, sc : ChatsChang
   }
 }
 
-fn workload_cache_key_cc(station : String, from_ms : Int64, to_ms : Int64, step_ms : Int) -> String {
-  station + "\n" + from_ms.to_string() + "\n" + to_ms.to_string() + "\n" + step_ms.to_string()
-}
-
-pub fn ClientCore::get_station_workload(
-  self : ClientCore,
-  station : String,
-  from_ms : Int64,
-  to_ms : Int64,
-  step_ms : Int,
-) -> Option[base_codec::Json] {
-  self.station_workloads.get(workload_cache_key_cc(station, from_ms, to_ms, step_ms))
-}
-
-pub fn ClientCore::put_station_workload(
-  self : ClientCore,
-  station : String,
-  from_ms : Int64,
-  to_ms : Int64,
-  step_ms : Int,
-  doc : base_codec::Json,
-) -> Unit {
-  let k = workload_cache_key_cc(station, from_ms, to_ms, step_ms)
-  let prefix = station + "\n"
-  let next_keys : Array[String] = []
-  let mut station_count = 0
-  for i in 0..<self.station_workload_keys.length() {
-    let cur = self.station_workload_keys[i]
-    if cur == k {
-      continue
-    }
-    next_keys.push(cur)
-    if cur.starts_with(prefix) {
-      station_count += 1
-    }
-  }
-  while station_count >= 8 {
-    let mut dropped = false
-    let trimmed : Array[String] = []
-    for i in 0..<next_keys.length() {
-      let cur = next_keys[i]
-      if !dropped && cur.starts_with(prefix) {
-        self.station_workloads.remove(cur)
-        station_count -= 1
-        dropped = true
-      } else {
-        trimmed.push(cur)
-      }
-    }
-    next_keys.clear()
-    for i in 0..<trimmed.length() {
-      next_keys.push(trimmed[i])
-    }
-    if !dropped {
-      break
-    }
-  }
-  next_keys.push(k)
-  self.station_workload_keys.clear()
-  for i in 0..<next_keys.length() {
-    self.station_workload_keys.push(next_keys[i])
-  }
-  self.station_workloads.set(k, doc)
-}
-
-fn ClientCore::emit_usage_workload_deltas(self : ClientCore) -> Unit {
-  self.queue_view_refresh(fn(t) { t.name == "usageWorkload" })
-}
-
-fn ClientCore::fetch_station_workload(
-  self : ClientCore,
-  station : String,
-  from_ms : Int64,
-  to_ms : Int64,
-  step_ms : Int,
-  force : Bool,
-) -> Unit {
-  let k = workload_cache_key_cc(station, from_ms, to_ms, step_ms)
-  if self.station_workloads_inflight.get(k).is_some() {
-    if force {
-      self.station_workloads_pending.set(k, true)
-    }
-    return
-  }
-  let sync_opt = if station == self.station {
-    Some(self.sync)
-  } else {
-    self.extra_sync.get(station)
-  }
-  let sync = match sync_opt {
-    Some(s) => s
-    None => return
-  }
-  let prev_seq = match self.station_workloads_seq.get(k) {
-    Some(n) => n
-    None => 0
-  }
-  let req_seq = prev_seq + 1
-  self.station_workloads_seq.set(k, req_seq)
-  let epoch_at_start = self.account_epoch
-  let ws = sync.workspace
-  let gen_at_start = self.auth.workspace_auth_gen(ws)
-  let tep_at_start = sync.transport_epoch
-  self.station_workloads_inflight.set(k, req_seq)
-  let now_ms = self.rt.now()
-  let clamped = if now_ms < from_ms { from_ms } else if now_ms > to_ms { to_ms } else { now_ms }
-  let path = "/usage/workload?from=" + from_ms.to_string() + "&to=" + to_ms.to_string() + "&stepMs=" + step_ms.to_string() + "&asOf=" + clamped.to_string()
-  let req_fn = sync.transport.request_k
-  let _ = self.rt.fork_quiet_named("workload:" + station, fn(done_k : (effect::Exit[Unit]) -> Unit) -> Unit {
-    req_fn("GET", path, [], "".to_bytes(), fn(rex : effect::Exit[HttpReply]) -> Unit {
-      match self.station_workloads_inflight.get(k) {
-        Some(active_seq) => if active_seq == req_seq { self.station_workloads_inflight.remove(k) }
-        None => ()
-      }
-      let cur_seq = match self.station_workloads_seq.get(k) {
-        Some(n) => n
-        None => -1
-      }
-      let cur_sync_same = if station == self.station {
-        self.sync.transport_epoch == tep_at_start
-      } else {
-        match self.extra_sync.get(station) {
-          Some(cs) => cs.transport_epoch == tep_at_start
-          None => false
-        }
-      }
-      if self.account_epoch != epoch_at_start || self.auth.workspace_auth_gen(ws) != gen_at_start || !cur_sync_same || cur_seq != req_seq {
-        self.station_workloads_pending.remove(k)
-        done_k(effect::Exit::Succeeded(()))
-        return
-      }
-      match rex {
-        effect::Exit::Succeeded(reply) => {
-          if reply.status == 404 {
-            self.put_station_workload(station, from_ms, to_ms, step_ms, base_codec::json_obj([("unsupported", base_codec::json_bool(true))]))
-            self.emit_usage_workload_deltas()
-          } else if reply.status >= 200 && reply.status < 300 {
-            let body_s = bytes_to_str(reply.body)
-            match base_codec::json_parse(body_s) {
-              base_codec::JsonParseResult::Ok(doc) => {
-                self.put_station_workload(station, from_ms, to_ms, step_ms, doc)
-                self.emit_usage_workload_deltas()
-              }
-              base_codec::JsonParseResult::Err(_) => ()
-            }
-          }
-        }
-        _ => ()
-      }
-      if self.station_workloads_pending.get(k).is_some() {
-        self.station_workloads_pending.remove(k)
-        self.fetch_station_workload(station, from_ms, to_ms, step_ms, false)
-      }
-      done_k(effect::Exit::Succeeded(()))
-    })
-  })
-}
-
-fn ClientCore::refresh_station_workloads_shown(self : ClientCore, station : String) -> Unit {
-  if !self.live {
-    return
-  }
-  let subs = self.router.active_subs_snapshot()
-  let now_ms = self.rt.now()
-  for i in 0..<subs.length() {
-    let (_sid, topic) = subs[i]
-    if topic.name == "usageWorkload" {
-      let ws_scope = match topic.param("scope") {
-        Some(base_codec::Json::Str(s)) => s
-        _ => self.workspace
-      }
-      if ws_scope.length() > 0 && !station.starts_with(ws_scope + "/") && station != self.station {
-        continue
-      }
-      let days = match topic.param("days") {
-        Some(base_codec::Json::Num(n, _)) => n.to_int()
-        _ => 7
-      }
-      let day_opt = match topic.param("day") {
-        Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
-        _ => None
-      }
-      let win = views::workload_window(days, day_opt, now_ms, self.utc_offset_min, offset_at=self.utc_offset_at)
-      self.fetch_station_workload(station, win.from_ms, win.to_ms, win.step_ms, true)
-    }
-  }
-}
-
-fn push_unique_str_cc(xs : Array[String], v : String) -> Unit {
-  if v.length() == 0 {
-    return
-  }
-  for i in 0..<xs.length() {
-    if xs[i] == v {
-      return
-    }
-  }
-  xs.push(v)
-}
-
 fn push_unique_int_cc(xs : Array[Int], v : Int) -> Unit {
   for i in 0..<xs.length() {
     if xs[i] == v {
@@ -1036,11 +962,23 @@ fn ClientCore::schedule_marks_read(
     mw.whole_retry_attempt = 0
     sync.events.marks_pending = true
   }
-  for i in 0..<sessions.length() {
-    push_unique_str_cc(mw.sessions, sessions[i])
+  if sessions.length() > 0 {
+    let seen_s : Map[String, Bool] = Map::new()
+    for i in 0..<mw.sessions.length() { seen_s.set(mw.sessions[i], true) }
+    for i in 0..<sessions.length() {
+      push_unique_str(mw.sessions, seen_s, sessions[i])
+    }
   }
-  for i in 0..<threads.length() {
-    push_unique_int_cc(mw.threads, threads[i])
+  if threads.length() > 0 {
+    let seen_t : Map[Int, Bool] = Map::new()
+    for i in 0..<mw.threads.length() { seen_t.set(mw.threads[i], true) }
+    for i in 0..<threads.length() {
+      let th = threads[i]
+      if !seen_t.contains(th) {
+        seen_t.set(th, true)
+        mw.threads.push(th)
+      }
+    }
   }
   if mw.in_flight {
     return
@@ -1164,20 +1102,74 @@ fn ClientCore::drain_marks_wanted(
   })
 }
 
-fn ClientCore::mark_row_dirty(self : ClientCore, station : String, chat_id : String) -> Unit {
-  if chat_id.length() == 0 {
-    return
-  }
-  self.rows_memo.invalidate_station(station)
-  for i in 0..<self.pending_dirty_rows.length() {
-    if self.pending_dirty_rows[i].0 == station && self.pending_dirty_rows[i].1 == chat_id {
-      return
+// Raw station and chat IDs are independent keys. The ordered buffer
+// owns the order, the index lives only until the next drain or reset.
+let DIRTY_LINEAR : Int = 16
+
+fn add_dirty_key(index : Map[String, Map[String, Bool]], st : String, id : String) -> Bool {
+  let ids = match index.get(st) {
+    Some(existing) => existing
+    None => {
+      let fresh : Map[String, Bool] = Map::new()
+      index.set(st, fresh)
+      fresh
     }
   }
-  self.pending_dirty_rows.push((station, chat_id))
+  if ids.contains(id) { return false }
+  ids.set(id, true)
+  true
+}
+
+fn dirty_row_index(rows : Array[(String, String)]) -> Map[String, Map[String, Bool]] {
+  let index : Map[String, Map[String, Bool]] = Map::new()
+  for row in rows { let _ = add_dirty_key(index, row.0, row.1) }
+  index
+}
+
+fn take_dirty_key(index : Map[String, Map[String, Bool]], row : (String, String)) -> Bool {
+  if index.get(row.0) is Some(ids) && ids.contains(row.1) {
+    ids.remove(row.1)
+    return true
+  }
+  false
+}
+
+fn ClientCore::clear_dirty_rows(self : ClientCore) -> Unit {
+  self.pending_dirty_rows.clear()
+  self.pending_dirty_index = None
+  self.pending_dirty_stations.clear()
+}
+
+fn ClientCore::mark_row_dirty(self : ClientCore, station : String, chat_id : String) -> Unit {
+  if chat_id.length() == 0 { return }
+  self.rows_memo.invalidate_station(station)
+  let rows = self.pending_dirty_rows
+  if rows.length() < DIRTY_LINEAR {
+    for row in rows {
+      if row.0 == station && row.1 == chat_id { return }
+    }
+  } else {
+    let index = match self.pending_dirty_index {
+      Some(existing) => existing
+      None => {
+        let fresh = dirty_row_index(rows)
+        self.pending_dirty_index = Some(fresh)
+        fresh
+      }
+    }
+    if !add_dirty_key(index, station, chat_id) { return }
+  }
+  rows.push((station, chat_id))
 }
 
 fn ClientCore::mark_thread_rows_dirty(self : ClientCore, station : String, thread : Int) -> Unit {
+  if !self.try_mark_thread_rows_dirty(station, thread) {
+    self.rows_memo.invalidate_station(station)
+    self.pending_dirty_stations.set(station, true)
+  }
+}
+
+fn ClientCore::try_mark_thread_rows_dirty(self : ClientCore, station : String, thread : Int) -> Bool {
   match self.db.all("SELECT id FROM chat WHERE station = ? AND thread = ?", params=[
     base_codec::json_str(station),
     base_codec::json_int(thread),
@@ -1186,9 +1178,15 @@ fn ClientCore::mark_thread_rows_dirty(self : ClientCore, station : String, threa
       for i in 0..<rows.length() {
         self.mark_row_dirty(station, sql::col_text(rows[i], 0))
       }
+      true
     }
-    sql::SqlResult::Err(_) => ()
+    sql::SqlResult::Err(_) => false
   }
+}
+
+enum ViewerMarkTarget {
+  Thread(Int)
+  Pin(String)
 }
 
 fn ClientCore::sync_viewer_marks_from_payload(
@@ -1201,35 +1199,82 @@ fn ClientCore::sync_viewer_marks_from_payload(
   scoped_threads : Array[Int],
 ) -> Unit {
   let prefix = station + ":"
-  self.note_confirmed_marks_payload(station, payload, is_whole, scoped_threads)
+  let marks = self.viewer_marks
+  let before : Map[Int, (Option[Int], Bool, Bool, Bool)] = Map::new()
+  let pins : Map[String, Option[Int64]] = Map::new()
+  let order : Array[ViewerMarkTarget] = []
+  let value = fn(tid : Int) -> (Option[Int], Bool, Bool, Bool) {
+    let key = prefix + tid.to_string()
+    (marks.reads.get(key), marks.kept.contains(key), marks.hidden.contains(key), marks.muted.contains(key))
+  }
+  let remember = fn(tid : Int) -> Unit {
+    if !before.contains(tid) { before.set(tid, value(tid)) }
+  }
+  let touch = fn(tid : Int) -> Unit {
+    remember(tid)
+    order.push(ViewerMarkTarget::Thread(tid))
+  }
+  let pin = fn(id : String) -> Unit {
+    if !pins.contains(id) { pins.set(id, marks.pins.get(prefix + id)) }
+    order.push(ViewerMarkTarget::Pin(id))
+  }
+  // (a read on its way here, or parked, stays as asked over what the station said before it came: its mark, as its rows
+  // are made, `StationEvents::shown_read_mark`)
+  let held_pref = station + "\u{01}"
+  let asked_now : Map[String, Int] = Map::new()
+  for hk in self.read_recovery.held_reads.keys() {
+    match self.read_recovery.held_reads.get(hk) { Some(h) => asked_now.set(hk, h); None => () }
+  }
+  // (and one parked till its stream opens: `park_read`)
+  for hk in self.read_recovery.parked.keys() {
+    match self.read_recovery.queued_target.get(hk) {
+      Some(q) if q > asked_now.get(hk).unwrap_or(-1) => asked_now.set(hk, q)
+      _ => ()
+    }
+  }
+  // Confirmation can already overlay a held read. Save those values
+  // before it runs. Scoped updates otherwise snapshot only what they touch.
+  let overlays : Array[(Int, Int)] = []
+  for hk in asked_now.keys() {
+    if hk.starts_with(held_pref) {
+      match (base_codec::parse_int64_str(hk.slice(held_pref.length(), hk.length())), asked_now.get(hk)) {
+        (Some(tid), Some(held)) => {
+          remember(tid.to_int())
+          overlays.push((tid.to_int(), held))
+        }
+        _ => ()
+      }
+    }
+  }
+  let flags = [("kept", marks.kept), ("hidden", marks.hidden), ("muted", marks.muted)]
   if is_whole {
-    let clear_prefix = fn(m : Map[String, Bool]) -> Unit {
-      let ks = m.keys()
-      for i in 0..<ks.length() {
-        if ks[i].starts_with(prefix) {
-          m.remove(ks[i])
+    // Every writer keys thread marks by prefix + tid.to_string().
+    for keys in [marks.reads.keys(), marks.kept.keys(), marks.hidden.keys(), marks.muted.keys()] {
+      for k in keys {
+        if k.starts_with(prefix) && base_codec::parse_int64_str(k.slice(prefix.length(), k.length())) is Some(tid) {
+          remember(tid.to_int())
         }
       }
     }
-    let rks = self.viewer_marks.reads.keys()
-    for i in 0..<rks.length() {
-      if rks[i].starts_with(prefix) {
-        self.viewer_marks.reads.remove(rks[i])
-      }
+    for k in marks.pins.keys() {
+      if k.starts_with(prefix) { pins.set(k.slice(prefix.length(), k.length()), marks.pins.get(k)) }
     }
-    let pks = self.viewer_marks.pins.keys()
-    for i in 0..<pks.length() {
-      if pks[i].starts_with(prefix) {
-        self.viewer_marks.pins.remove(pks[i])
-      }
+  }
+  self.note_confirmed_marks_payload(station, payload, is_whole, scoped_threads)
+  if is_whole {
+    for tid in before.keys() {
+      let key = prefix + tid.to_string()
+      marks.reads.remove(key)
+      for field in flags { field.1.remove(key) }
     }
-    clear_prefix(self.viewer_marks.kept)
-    clear_prefix(self.viewer_marks.hidden)
-    clear_prefix(self.viewer_marks.muted)
-    clear_prefix(self.viewer_marks.dismissed)
+    for id in pins.keys() { marks.pins.remove(prefix + id) }
+    for k in marks.dismissed.keys() {
+      if k.starts_with(prefix) { marks.dismissed.remove(k) }
+    }
   } else {
     for ti in 0..<scoped_threads.length() {
       let tid = scoped_threads[ti]
+      touch(tid)
       let tk = prefix + tid.to_string()
       self.viewer_marks.reads.remove(tk)
       self.viewer_marks.kept.remove(tk)
@@ -1242,13 +1287,12 @@ fn ClientCore::sync_viewer_marks_from_payload(
           self.viewer_marks.dismissed.remove(dks[di])
         }
       }
-      self.mark_thread_rows_dirty(station, tid)
     }
     for si in 0..<scoped_sessions.length() {
       let sess = scoped_sessions[si]
       if sess.length() > 0 {
-        self.viewer_marks.pins.remove(prefix + sess)
-        self.mark_row_dirty(station, sess)
+        pin(sess)
+        marks.pins.remove(prefix + sess)
       }
     }
   }
@@ -1259,14 +1303,18 @@ fn ClientCore::sync_viewer_marks_from_payload(
         match (base_codec::parse_int64_str(th_s), val_j) {
           (Some(th_i64), base_codec::Json::Num(n, _)) => {
             let tid = th_i64.to_int()
-            self.viewer_marks.set_read(station, tid, n.to_int())
-            self.mark_thread_rows_dirty(station, tid)
+            touch(tid)
+            marks.set_read(station, tid, n.to_int())
           }
           _ => ()
         }
       }
     }
     _ => ()
+  }
+  for row in overlays {
+    touch(row.0)
+    marks.set_read(station, row.0, row.1)
   }
   match base_codec::json_get(payload, "pins") {
     Some(base_codec::Json::Obj(fs)) => {
@@ -1282,8 +1330,8 @@ fn ClientCore::sync_viewer_marks_from_payload(
             } else {
               n.to_int64()
             }
-            self.viewer_marks.set_pin(station, sess, Some(at_v))
-            self.mark_row_dirty(station, sess)
+            pin(sess)
+            marks.set_pin(station, sess, Some(at_v))
           }
           _ => ()
         }
@@ -1291,50 +1339,19 @@ fn ClientCore::sync_viewer_marks_from_payload(
     }
     _ => ()
   }
-  match base_codec::json_get(payload, "kept") {
-    Some(base_codec::Json::Arr(xs)) => {
-      for i in 0..<xs.length() {
-        match xs[i] {
-          base_codec::Json::Num(n, _) => {
+  for field in flags {
+    match base_codec::json_get(payload, field.0) {
+      Some(base_codec::Json::Arr(xs)) => {
+        for x in xs {
+          if x is base_codec::Json::Num(n, _) {
             let tid = n.to_int()
-            self.viewer_marks.kept.set(prefix + tid.to_string(), true)
-            self.mark_thread_rows_dirty(station, tid)
+            touch(tid)
+            field.1.set(prefix + tid.to_string(), true)
           }
-          _ => ()
         }
       }
+      _ => ()
     }
-    _ => ()
-  }
-  match base_codec::json_get(payload, "hidden") {
-    Some(base_codec::Json::Arr(xs)) => {
-      for i in 0..<xs.length() {
-        match xs[i] {
-          base_codec::Json::Num(n, _) => {
-            let tid = n.to_int()
-            self.viewer_marks.hidden.set(prefix + tid.to_string(), true)
-            self.mark_thread_rows_dirty(station, tid)
-          }
-          _ => ()
-        }
-      }
-    }
-    _ => ()
-  }
-  match base_codec::json_get(payload, "muted") {
-    Some(base_codec::Json::Arr(xs)) => {
-      for i in 0..<xs.length() {
-        match xs[i] {
-          base_codec::Json::Num(n, _) => {
-            let tid = n.to_int()
-            self.viewer_marks.muted.set(prefix + tid.to_string(), true)
-            self.mark_thread_rows_dirty(station, tid)
-          }
-          _ => ()
-        }
-      }
-    }
-    _ => ()
   }
   match base_codec::json_get(payload, "dismissed") {
     Some(base_codec::Json::Arr(xs)) => {
@@ -1363,6 +1380,9 @@ fn ClientCore::sync_viewer_marks_from_payload(
       if next_selves.length() > 0 && !str_arrays_equal_cc(self.viewer_marks.selves, next_selves) {
         let prev = self.viewer_marks
         self.viewer_marks = views::ViewerMarks::{ ..prev, selves: next_selves }
+        // A new viewer identity can change any row, even on another station.
+        self.rows_memo = views::RowsMemo::new()
+        self.clear_dirty_rows()
         self.events.set_viewer_selves(next_selves)
         let eks = self.extra_events.keys()
         for i in 0..<eks.length() {
@@ -1375,6 +1395,28 @@ fn ClientCore::sync_viewer_marks_from_payload(
     }
     _ => ()
   }
+  // Keep first-touch order across threads and pins. A whole replacement
+  // may also remove keys that never occur in this payload.
+  let flush_thread = fn(tid : Int) -> Unit {
+    if before.get(tid) is Some(old) {
+      before.remove(tid)
+      if old != value(tid) { self.mark_thread_rows_dirty(station, tid) }
+    }
+  }
+  let flush_pin = fn(id : String) -> Unit {
+    if pins.get(id) is Some(old) {
+      pins.remove(id)
+      if old != marks.pins.get(prefix + id) { self.mark_row_dirty(station, id) }
+    }
+  }
+  for target in order {
+    match target {
+      ViewerMarkTarget::Thread(tid) => flush_thread(tid)
+      ViewerMarkTarget::Pin(id) => flush_pin(id)
+    }
+  }
+  for tid in before.keys() { flush_thread(tid) }
+  for id in pins.keys() { flush_pin(id) }
   for i in 0..<affected.length() {
     let tag = affected[i]
     if !tag.starts_with("thread:") && !tag.starts_with("dismissed:") {

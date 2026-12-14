@@ -81,6 +81,43 @@ pub struct Times {
 /// loopback port. Until then it is not "up" for station.json (an installer's handover is not done).
 const TAKEN_OVER: [&str; 2] = ["admin", "mcp"];
 
+/// Why the Node serving was given up for not taking over, said as its `node_crashed` `reason`: fixed words of the
+/// launcher's own (never what the Node said, nor a port), so a launcher's kill (Windows ends it `exited with 1`) is
+/// told apart from an exit of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TakeFailed {
+    /// `take` passed (its last `taking` too) with these of TAKEN_OVER not served yet.
+    MissingAdmin,
+    MissingMcp,
+    MissingAdminMcp,
+    /// `take` passed serving every entrance: the one before was not gone yet.
+    OldNotGone,
+    /// It said `failed` (Node: its agents' side did not start).
+    Reported,
+}
+
+impl TakeFailed {
+    fn timed_out(served: &[(String, u16)]) -> TakeFailed {
+        let serves = |name: &str| served.iter().any(|(n, _)| n == name);
+        match (serves(TAKEN_OVER[0]), serves(TAKEN_OVER[1])) {
+            (false, false) => TakeFailed::MissingAdminMcp,
+            (false, true) => TakeFailed::MissingAdmin,
+            (true, false) => TakeFailed::MissingMcp,
+            (true, true) => TakeFailed::OldNotGone,
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            TakeFailed::MissingAdmin => "take_timeout_missing_admin",
+            TakeFailed::MissingMcp => "take_timeout_missing_mcp",
+            TakeFailed::MissingAdminMcp => "take_timeout_missing_admin_mcp",
+            TakeFailed::OldNotGone => "take_timeout_old_not_gone",
+            TakeFailed::Reported => "take_failed_reported",
+        }
+    }
+}
+
 /// Starts in a row that end before Node says ready, after which the launcher gives up (the service starts it again).
 pub const START_FAILURES: u32 = 5;
 
@@ -340,6 +377,8 @@ pub struct Node<P> {
     handed: bool,
     /// Being ended for not taking over.
     given_up: bool,
+    /// Why, as first found (kept to its end, whatever it says after).
+    take_failure: Option<TakeFailed>,
     /// It says it is alive (`{"heartbeat":true}`): held to it once it has taken over.
     heartbeats: bool,
     /// When it last said so (or took over, or was taken up).
@@ -679,6 +718,7 @@ impl<O: Os> Lifecycle<O> {
             taken: false,
             handed: false,
             given_up: false,
+            take_failure: None,
             heartbeats: false,
             heartbeat_at: None,
             wake_extended: false,
@@ -821,10 +861,15 @@ impl<O: Os> Lifecycle<O> {
 
     /// The Node serving did not take over (`why`): ended, and started again as after a crash; after a handover, once
     /// the installer has had the time to put the release before back.
-    fn take_failed(&mut self, why: &str) {
+    fn take_failed(&mut self, why: &str, reason: TakeFailed) {
         let Some(node) = self.current.as_mut() else { return };
         node.take_by = None;
         node.given_up = true;
+        // One ended already for not saying it was ready in time (a late ready gave it a time to take over) ends for
+        // that, not for not taking over: no reason of this.
+        if !node.startup_timed_out {
+            node.take_failure.get_or_insert(reason);
+        }
         let pid = node.process.pid();
         log::warn(&format!("Node {pid} did not take over: {why}; ending it"));
         if node.handed {
@@ -872,6 +917,7 @@ impl<O: Os> Lifecycle<O> {
             taken: true,
             handed: false,
             given_up: false,
+            take_failure: None,
             heartbeats,
             heartbeat_at: heartbeats.then_some(now),
             wake_extended: false,
@@ -1166,7 +1212,7 @@ impl<O: Os> Lifecycle<O> {
             // It could not take over (Node: the agents' side did not start).
             // Before or after ready; not one being ended already.
             if slot == Slot::Current && self.current.as_ref().is_some_and(|n| !n.taken && !n.given_up) {
-                self.take_failed(why);
+                self.take_failed(why, TakeFailed::Reported);
             } else {
                 log::warn(&format!("Node failed: {why}"));
             }
@@ -1662,6 +1708,9 @@ impl<O: Os> Lifecycle<O> {
             if let Some(ready) = node.ready {
                 fields["uptimeMs"] = (self.os.now().saturating_duration_since(ready).as_millis() as u64).into();
             }
+            if let Some(reason) = node.take_failure {
+                fields["reason"] = reason.word().into();
+            }
             self.record("node_crashed", fields, true);
         }
         let abnormal_pion = node.is_pion
@@ -1764,10 +1813,11 @@ impl<O: Os> Lifecycle<O> {
             }
         }
         if self.stopping.is_none()
-            && let Some(by) = self.current.as_ref().and_then(|n| n.take_by)
-            && now >= by
+            && let Some(node) = self.current.as_ref()
+            && node.take_by.is_some_and(|by| now >= by)
         {
-            self.take_failed(&format!("not within {} s", self.times.take.as_secs_f32()));
+            let reason = TakeFailed::timed_out(&node.served);
+            self.take_failed(&format!("not within {} s", self.times.take.as_secs_f32()), reason);
         }
         if self.stopping.is_none() && self.current.as_ref().and_then(|n| n.kill_by).is_some_and(|by| now >= by) {
             // Killed (hung, or not taking over), and its end not seen: let go, and one started in its place.
@@ -3202,6 +3252,215 @@ mod tests {
         station.stop();
         station.ended(station.last(), EXITED_0);
         assert_eq!(station.events().len(), 1);
+    }
+
+    impl Lifecycle<Fake> {
+        /// The one `node_crashed` recorded, with no other event.
+        fn crash_event(&self) -> Value {
+            let events: Vec<Value> = self.events().into_iter().filter(|e| e["kind"] != "handoff_failed").collect();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["kind"], "node_crashed");
+            events[0].clone()
+        }
+    }
+
+    #[test]
+    fn a_node_given_up_for_not_taking_over_says_what_it_did_not_serve_on_either_platform() {
+        // Windows' kill ends it `exited with 1`, the same as an exit of its own; Unix', by signal 9.
+        for (name, how) in [("takewhy-win", EXITED_1), ("takewhy-unix", KILLED)] {
+            for (case, serves, reason) in [
+                ("none", vec![], "take_timeout_missing_admin_mcp"),
+                ("mcp", vec![serving("mcp", 5001)], "take_timeout_missing_admin"),
+                ("admin", vec![serving("admin", 5002)], "take_timeout_missing_mcp"),
+            ] {
+                let mut station = station(&format!("{name}-{case}"), false);
+                let node = station.last();
+                station.heard(node, std::iter::once(ready("0.1.0")).chain(serves).collect());
+                station.pass(s(90) - MS);
+                assert!(station.os.killed.is_empty() && station.events().is_empty());
+                station.pass(MS);
+                assert_eq!(station.os.killed, [node]);
+                station.pass(s(1));
+                station.ended(node, how);
+                let e = station.crash_event();
+                assert_eq!((e["how"].as_str(), e["taken"].as_bool(), e["reason"].as_str()), (Some(how), Some(false), Some(reason)), "{case}");
+                assert_eq!((e["pid"].as_u64(), e["version"].as_str(), e["uptimeMs"].as_u64(), e["failures"].as_u64()), (Some(node as u64), Some("0.1.0"), Some(91_000), Some(0)));
+                // Started again as before (one that never took over counts towards giving up).
+                assert_eq!(station.failures, 1);
+                station.pass(s(1));
+                assert_ne!(station.last(), node);
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_given_up_after_saying_it_is_taking_over_is_judged_when_its_last_time_runs_out() {
+        let mut station = station("takewhy-taking", false);
+        let node = station.last();
+        station.said(Slot::Current, ready("0.1.0"));
+        for _ in 0..3 {
+            station.pass(s(90) - MS);
+            station.said(Slot::Current, json!({"taking": true}));
+        }
+        // mcp served late in its extended time: only admin is missing when it runs out.
+        station.said(Slot::Current, serving("mcp", 5001));
+        station.pass(s(90) - MS);
+        assert!(station.os.killed.is_empty());
+        station.pass(MS);
+        assert_eq!(station.os.killed, [node]);
+        // What it says as it goes changes nothing: served, taking, failed, and failed again.
+        station.said(Slot::Current, serving("admin", 5002));
+        station.said(Slot::Current, json!({"taking": true}));
+        station.said(Slot::Current, json!({"failed": "late"}));
+        station.said(Slot::Current, json!({"failed": "again"}));
+        assert!(!station.current.as_ref().unwrap().taken);
+        station.ended(node, EXITED_1);
+        let e = station.crash_event();
+        assert_eq!(e["reason"], "take_timeout_missing_admin");
+        assert_eq!(e["uptimeMs"].as_u64(), Some(4 * 90_000 - 3));
+    }
+
+    #[test]
+    fn a_node_that_says_it_failed_to_take_over_is_recorded_so_with_none_of_its_words() {
+        let mut station = station("takewhy-failed", false);
+        let node = station.last();
+        station.said(Slot::Current, ready("0.1.0"));
+        station.said(Slot::Current, serving("mcp", 5001));
+        let said = "admin mcp take_timeout_missing_admin port 6002 /Users/someone \"x\"\n✓";
+        station.said(Slot::Current, json!({"failed": said}));
+        assert_eq!(station.os.killed, [node]);
+        // Its old limit passing as it goes, or saying it again, makes no reason of its own.
+        station.pass(s(5));
+        station.said(Slot::Current, json!({"failed": "again"}));
+        station.ended(node, EXITED_1);
+        let e = station.crash_event();
+        assert_eq!(e["reason"], "take_failed_reported");
+        let text = station.file(EVENTS).unwrap();
+        for word in ["6002", "someone", "✓", "missing_admin"] {
+            assert!(!text.contains(word), "{word} in {text}");
+        }
+    }
+
+    #[test]
+    fn a_node_that_ends_of_itself_before_taking_over_has_no_reason() {
+        for (name, how) in [("takewhy-self-1", EXITED_1), ("takewhy-self-70", EXITED_70)] {
+            let mut station = station(name, false);
+            let node = station.last();
+            station.said(Slot::Current, ready("0.1.0"));
+            station.said(Slot::Current, serving("admin", 5002));
+            // Its last moment, its limit not reached: its end is its own.
+            station.pass(s(90) - MS);
+            station.ended(node, how);
+            assert!(station.os.killed.is_empty());
+            let e = station.crash_event();
+            assert_eq!((e["how"].as_str(), e["taken"].as_bool()), (Some(how), Some(false)));
+            assert!(e.get("reason").is_none(), "{e}");
+        }
+        // Ended before it was ready, and after it had taken over: none either.
+        let mut station = station("takewhy-self-taken", false);
+        let node = station.last();
+        station.ended(node, EXITED_1);
+        assert!(station.crash_event().get("reason").is_none());
+        station.pass(s(1));
+        let node = station.last();
+        station.up(Slot::Current, "0.1.0", 5000);
+        station.pass(s(90));
+        std::fs::remove_file(station.run.join(EVENTS)).unwrap();
+        station.ended(node, EXITED_1);
+        let e = station.crash_event();
+        assert_eq!(e["taken"], true);
+        assert!(e.get("reason").is_none(), "{e}");
+    }
+
+    #[test]
+    fn a_reason_stays_with_its_node_and_none_after_it() {
+        // A handover whose new Node does not take over: its reason, the handover's failure as before.
+        let mut station = station("takewhy-generations", false);
+        let old = station.last();
+        station.up(Slot::Current, "0.1.0", 5000);
+        station.start_next();
+        let new = station.last();
+        station.said(Slot::Next, ready("0.2.0"));
+        station.said(Slot::Current, serving("admin", 6002));
+        station.ended(old, EXITED_0);
+        station.pass(s(90));
+        assert_eq!(station.os.killed, [new]);
+        station.ended(new, EXITED_1);
+        let events = station.events();
+        assert_eq!(events.iter().map(|e| e["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["handoff_failed", "node_crashed"]);
+        assert_eq!((events[1]["pid"].as_u64(), events[1]["reason"].as_str()), (Some(new as u64), Some("take_timeout_missing_mcp")));
+        assert_eq!(events[0]["reason"].as_str(), Some("the new station did not take over: not within 90 s"), "unchanged");
+        // The one started in its place, and the one it hands over to, carry none of it.
+        station.pass(s(10));
+        let again = station.last();
+        station.up(Slot::Current, "0.1.0", 7000);
+        station.start_next();
+        let next = station.last();
+        station.said(Slot::Next, ready("0.2.0"));
+        station.serves(Slot::Current, 8000);
+        station.ended(again, EXITED_0);
+        assert_eq!(station.serving(), next);
+        assert!(station.current.as_ref().unwrap().taken);
+        station.pass(s(5));
+        std::fs::remove_file(station.run.join(EVENTS)).unwrap();
+        station.ended(next, EXITED_1);
+        let e = station.crash_event();
+        assert_eq!(e["pid"].as_u64(), Some(next as u64));
+        assert!(e.get("reason").is_none(), "{e}");
+    }
+
+    #[test]
+    fn a_node_serving_all_while_the_one_before_is_not_gone_says_so_and_keeps_it_when_abandoned() {
+        let mut station = station("takewhy-oldthere", false);
+        // The one before slower to go than the new one's limit to take over.
+        station.times.exit = s(120);
+        station.up(Slot::Current, "0.1.0", 5000);
+        station.start_next();
+        let new = station.last();
+        station.said(Slot::Next, ready("0.2.0"));
+        station.serves(Slot::Current, 6000);
+        assert_eq!(station.serving(), new);
+        assert!(station.current.as_ref().unwrap().serves_all() && station.retiring.is_some());
+        station.pass(s(90));
+        assert_eq!(station.os.killed, [new]);
+        // Its end never seen: let go after the kill's grace, recorded with what it was given up for.
+        station.pass(s(10));
+        let e = station.events().into_iter().find(|e| e["kind"] == "node_crashed").unwrap();
+        assert_eq!((e["pid"].as_u64(), e["how"].as_str(), e["reason"].as_str()), (Some(new as u64), Some("did not exit after SIGKILL"), Some("take_timeout_old_not_gone")));
+        // Ending late, as no Node of the launcher's any more: nothing more.
+        let count = station.events().len();
+        station.ended(new, EXITED_1);
+        assert_eq!(station.events().len(), count);
+    }
+
+    #[test]
+    fn a_pion_killed_as_not_ready_that_says_ready_late_and_does_not_take_over_has_no_reason() {
+        // Its kill's grace longer than the time to take over its late ready gives it: that time runs out first.
+        for (case, serves) in [("none", false), ("all", true)] {
+            let mut station = pion_station(&format!("takewhy-startup-{case}"), "0.1.0", false);
+            station.times.kill_grace = s(120);
+            let stuck = station.last();
+            station.pass(s(60));
+            assert_eq!(station.os.killed, [stuck], "{case}");
+            assert!(station.current.as_ref().unwrap().startup_timed_out);
+            // Ready after all, and (with every entrance served and no Node before it) taken over but for its kill.
+            station.said(Slot::Current, ready("0.1.0"));
+            if serves {
+                station.serves(Slot::Current, 5000);
+                assert!(station.current.as_ref().unwrap().serves_all() && station.retiring.is_none());
+            }
+            assert!(!station.current.as_ref().unwrap().taken);
+            station.pass(s(90));
+            // Its time to take over passed as before (ended again), with no reason of taking over kept.
+            assert_eq!(station.os.killed, [stuck, stuck], "{case}");
+            assert_eq!(station.current.as_ref().unwrap().take_failure, None, "{case}");
+            station.ended(stuck, KILLED);
+            let e = station.crash_event();
+            assert_eq!((e["pid"].as_u64(), e["how"].as_str(), e["taken"].as_bool()), (Some(stuck as u64), Some(KILLED), Some(false)), "{case}");
+            assert!(e.get("reason").is_none(), "{case}: {e}");
+            // Counted towards G6 as the startup ready timeout it was.
+            assert_eq!(station.pion_breaker.crashes.iter().map(|c| c.how.as_str()).collect::<Vec<_>>(), ["startup ready timeout"], "{case}");
+        }
     }
 
     #[test]

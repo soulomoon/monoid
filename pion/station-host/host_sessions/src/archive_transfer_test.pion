@@ -1,0 +1,124 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// This fixture uses actual transfer locks, a real copy and rollback. Only
+// the isolated callback replaces empty_workspace. No mount or chmod needed.
+fn archive_transfer_case(incoming : Bool) -> Unit {
+  let base = lw_temp_dir(if incoming { "archive-in" } else { "archive-out" })
+  let data = station_sys::realpath(base).unwrap_or(base)
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let jobs = activity_test_jobs(data)
+  let a = lw_mk_room(data, "a")
+  let b = lw_mk_room(data, "b")
+  let source = a + "/uploads/source"
+  let dest = b + "/uploads/copy"
+  debug_assert(station_sys::mkdir_p(a + "/uploads") && station_sys::mkdir_p(b + "/uploads"), "upload roots")
+  debug_assert(station_sys::write_file_atomic(source, "keep".to_bytes()), "source")
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", "{}".to_bytes()), "default age")
+  for pair in [("a",a), ("b",b)] {
+    let (k,w) = pair
+    debug_assert(db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,archived_at) VALUES(?1,'chat',?1,'claude','cc',?2,?1,0,1,1,2)",
+      [base_codec::json_str(k), base_codec::json_str(w)],
+    ).is_ok(), "archived")
+  }
+  let key = if incoming { "b" } else { "a" }
+  let ws = if incoming { b } else { a }
+  let target = del_dirname(ws)
+  let other = del_dirname(if incoming { a } else { b })
+  let files = [station_store::UploadTransfer::{thread:1L, from:source, to:dest, owner:"b"}]
+  let step = fn(moving : Bool) -> Unit {
+    let mut leased = 0
+    let mut admitted = 0
+    let attempted = visit_archive(db, owner.stop, data, key, 2L, ws, false,
+      fn() -> Option[(Int64, Int64)] { None },
+      fn(_k : String, r : String) -> Bool { host_upkeep::holds_more(r) },
+      fn(k : String, at : Int64, w : String, r : String) -> Option[ImmArray[String]] {
+        let paths = lease_archive(db, jobs, owner, k, at, w, r)
+        debug_assert(paths.is_some(), "a real lease before the transfer lock")
+        leased += 1
+        paths
+      },
+      fn(k : String, r : String) -> Unit {
+        debug_assert(owner.rooms.held(k) && owner.rooms.held(r), "both leases released once")
+        if !moving { debug_assert(lock_free(r), "unlock before handing back leases") }
+        owner.rooms.end(r)
+        owner.rooms.end(k)
+      },
+      fn(k : String, r : String, w : String) -> Unit {
+        debug_assert(!moving && k == key && target == r && w == ws, "only admitted target")
+        debug_assert(!lock_free(r) && lock_free(other), "one room locked")
+        debug_assert(lock_shared(data, files).is_err(), "a competing transfer cannot take either direction")
+        debug_assert(lock_free(other), "sorted prefix released on refusal")
+        debug_assert(station_sys::unlink(w + "/nested/file.txt"), "private sentinel")
+        debug_assert(!lock_free(r), "locked to end of callback")
+        admitted += 1
+      }, 7L * 86400000L)
+    debug_assert(leased == 1 && !owner.rooms.has_active_leases(), "leases balanced")
+    debug_assert(attempted != moving && admitted == (if moving { 0 } else { 1 }), "visits")
+  }
+  let transfer_locks = cold_ok(lock_shared(data,files), "hold transfer")
+  debug_assert(transfer_locks.length() == 2, "source and destination")
+  debug_assert(copy_shared_plan(data,files,owner.stop).is_ok(), "copy")
+  step(true)
+  debug_assert(!lock_free(target) && !lock_free(other), "transfer retains both locks")
+  debug_assert(lw_read(ws + "/nested/file.txt") == "hello" && lw_read(dest) == "keep", "busy leaves content")
+  rollback_shared(data,files)
+  unlock_shared(transfer_locks)
+  step(false)
+  debug_assert(lock_free(target) && lock_free(other), "released")
+  debug_assert(lw_read(source) == "keep" && station_sys::lstat_raw_err(dest) is Err(-2), "rollback and uploads")
+  db.close()
+  lw_rm(base)
+}
+
+test "archive transfer: incoming and outgoing rooms exclude cleanup in both orders" {
+  archive_transfer_case(true)
+  archive_transfer_case(false)
+}
+
+test "archive transfer: busy first room lets the next room proceed in the same page" {
+  let base = lw_temp_dir("archive-busy")
+  let data = station_sys::realpath(base).unwrap_or(base)
+  let db = wt_setup_db(data)
+  let owner = wt_test_owner(data)
+  let jobs = activity_test_jobs(data)
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", "{}".to_bytes()), "default age")
+  for key in ["busy", "next"] {
+    let ws = lw_mk_room(data, key)
+    debug_assert(db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,archived_at) VALUES(?1,'chat',?1,'claude','cc',?2,?1,0,1,1,2)",
+      [base_codec::json_str(key), base_codec::json_str(ws)],
+    ).is_ok(), "archived")
+  }
+  let busy = data + "/sessions/chat/busy"
+  let lock = match station_sys::flock_try_nofollow(busy + "/archive.lock", true) {
+    Acquired(handle) => handle
+    _ => panic("hold first room")
+  }
+  let order : Array[String] = []
+  let age = 7L * 86400000L
+  let sweep = ArchiveSweep::new(age + 3L, age)
+  let step = fn() -> ArchiveStep {
+    test_archive_page(sweep, db, jobs, owner,
+      fn() -> Option[(Int64, Int64)] { None },
+      fn(_k : String, r : String) -> Bool { host_upkeep::holds_more(r) },
+      fn(key : String, room : String, _ws : String) -> Unit {
+        debug_assert(!owner.rooms.held("busy") && !owner.rooms.held(busy), "busy leases released")
+        debug_assert(!lock_free(room) && owner.rooms.held(key), "next admitted")
+        order.push(key)
+    })
+  }
+  debug_assert(step() is More && order == ["next"], "busy skipped in one turn")
+  let _ = lock.unlock()
+  debug_assert(step() is Done(None) && order == ["next"], "no retry during the same sweep")
+  debug_assert(lock_free(busy) && !owner.rooms.has_active_leases(), "no locks retained")
+  debug_assert(lw_read(busy + "/workspace/nested/file.txt") == "hello", "first room untouched")
+  db.close()
+  lw_rm(base)
+}

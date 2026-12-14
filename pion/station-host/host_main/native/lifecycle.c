@@ -24,6 +24,9 @@
 #include <stdatomic.h>
 #include <sys/event.h>
 #else
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sys/inotify.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
@@ -337,6 +340,26 @@ int host_launcher_pipe(const char *name) {
 }
 
 int host_local_mode(void) { return (int)umask(0077); }
+
+// Tune glibc malloc arena cap before worker threads spawn on Linux without mutating
+// the process environment (so child processes never inherit MALLOC_ARENA_MAX).
+// Respects an explicit non-empty MALLOC_ARENA_MAX; returns 1 when applied, 0 otherwise.
+int32_t host_tune_allocator(int32_t arena_max) {
+  if (arena_max <= 0) return 0;
+  const char *env = getenv("MALLOC_ARENA_MAX");
+  if (env && env[0] != '\0') return 0;
+#if defined(__linux__) && defined(__GLIBC__) && defined(M_ARENA_MAX)
+  return mallopt(M_ARENA_MAX, (int)arena_max) == 1 ? 1 : 0;
+#else
+  return 0;
+#endif
+}
+
+int32_t host_set_env(const char *name, const char *value, int32_t set) {
+  if (!name || !*name) return -1;
+  if (!set) return unsetenv(name);
+  return setenv(name, value ? value : "", 1);
+}
 
 // N1 used this path for an array of local admin events. Node writes a JSON
 // object containing viewer-scoped mesh history there. Keep it for Node.
@@ -937,4 +960,22 @@ int host_proc_exe_basename(int pid, char *buf, int cap) {
   if (WideCharToMultiByte(CP_UTF8, 0, base, -1, buf, cap, NULL, NULL) != len) return -1;
   return len - 1;
 }
+
+int32_t host_tune_allocator(int32_t arena_max) {
+  (void)arena_max;
+  return 0;
+}
+
+int32_t host_set_env(const char *name, const char *value, int32_t set) {
+  if (!name || !*name) return -1;
+  return _putenv_s(name, (set && value) ? value : "") == 0 ? 0 : -1;
+}
 #endif
+
+extern int sqlite3_config(int, ...);
+enum { SQLITE_CONFIG_MEMSTATUS = 9 };
+
+// SQLite takes a global lock to count allocations across connections.
+int32_t host_disable_sqlite_memstatus(void) {
+  return sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 0);
+}

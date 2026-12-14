@@ -8,6 +8,15 @@ import "sqlite_ffi"
 
 pub let KEPT_MOST : Int = 256
 
+/// What a long-lived read connection runs as it opens (`reader_data::Reader::db_now`, the members' read lane's
+/// `ReadConn::attach` in station-host): a page cache of 16 MiB (SQLite's default is 2 MiB; the writer keeps 32 MiB) and
+/// temporary b-trees (a `DISTINCT`, an `ORDER BY` with no index, `IN (SELECT ...)`) in memory, not in a file.
+/// The cache is a ceiling filled only as pages are read, so the most it holds is 16 MiB a read connection. The Pion
+/// station keeps at most 4 lane connections (fast `clamp(cores - 1, 1, 2)` + slow 1 or 2): 4 x 16 MiB = 64 MiB. The Node
+/// station keeps one in each `stillfail-pion --data` reader, of 8 + 2 x `STILLFAIL_READERS` (2 unless set: read/pool.ts
+/// lines) = 12: 12 x 16 MiB = 192 MiB. Either is far under the 20 GiB a station's memory may reach.
+pub let READ_CONN_PRAGMAS : String = "PRAGMA cache_size = -16384; PRAGMA temp_store = MEMORY;"
+
 pub fn safe_most() -> Int64 {
   // 2^53 - 1 = 9007199254740991
   (1.to_int64() << 53.to_int64()) - 1.to_int64()
@@ -34,16 +43,149 @@ fn is_tx_control_sql(sql : String) -> Bool {
   sql.starts_with("RELEASE ")
 }
 
+/// Whether `sql` begins or ends a transaction or savepoint, whatever its case (schema.pion `schema_note`).
+fn is_tx_word(sql : String) -> Bool {
+  let t = sql.trim()
+  let words = ["BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"]
+  for w in words {
+    if t.length() >= w.length() {
+      let mut same = true
+      for i in 0..<w.length() {
+        let c = t.code_unit_at(i)
+        if (if c >= 97 && c <= 122 { c - 32 } else { c }) != w.code_unit_at(i) {
+          same = false
+          break
+        }
+      }
+      if same {
+        return true
+      }
+    }
+  }
+  false
+}
+
 struct KeptStmt {
   stmt : sqlite_ffi::Stmt
+  /// The SQL it was prepared from (its key in `Kept`) and its slot in `Kept`'s recency list.
+  sql : String
+  mut slot : Int
   names : Array[String]
   reads_only : Bool
+  /// Its SQL's fingerprint (meter.pion) and its entry in the connection's meter, made as it is prepared and again
+  /// after each take of the meter (`meter_done`).
+  print : sqlite_ffi::Print
+  mut entry : Int
+}
+
+/// A connection's prepared statements, least recently used let go first, one at a time (`Db::prepared`): a connection
+/// over its most never finalizes every statement at once, so the statements it runs again and again stay prepared
+/// however many one-off ones pass through. Recency is a doubly linked list over slot indices (`prev`/`next`, -1 for
+/// none; `head` the one used last, `tail` the one let go next), so a use and a letting go are O(1) and no statement
+/// refers to another (no RC cycle).
+struct Kept {
+  by_sql : Map[String, KeptStmt]
+  slots : Array[Option[KeptStmt]]
+  prev : Array[Int]
+  next : Array[Int]
+  free : Array[Int]
+  mut head : Int
+  mut tail : Int
+  mut live : Int
+}
+
+fn Kept::new() -> Kept {
+  Kept::{ by_sql: Map::new(), slots: [], prev: [], next: [], free: [], head: -1, tail: -1, live: 0 }
+}
+
+fn Kept::unlink(self : Kept, s : Int) -> Unit {
+  let p = self.prev[s]
+  let n = self.next[s]
+  if p >= 0 { self.next[p] = n } else { self.head = n }
+  if n >= 0 { self.prev[n] = p } else { self.tail = p }
+  self.prev[s] = -1
+  self.next[s] = -1
+}
+
+fn Kept::to_front(self : Kept, s : Int) -> Unit {
+  self.prev[s] = -1
+  self.next[s] = self.head
+  if self.head >= 0 { self.prev[self.head] = s } else { self.tail = s }
+  self.head = s
+}
+
+/// `sql`'s statement, now the one used last.
+fn Kept::take(self : Kept, sql : String) -> Option[KeptStmt] {
+  match self.by_sql.get(sql) {
+    Some(k) => {
+      if self.head != k.slot {
+        self.unlink(k.slot)
+        self.to_front(k.slot)
+      }
+      Some(k)
+    }
+    None => None
+  }
+}
+
+fn Kept::add(self : Kept, k : KeptStmt) -> Unit {
+  let s = match self.free.pop() {
+    Some(f) => f
+    None => {
+      self.slots.push(None)
+      self.prev.push(-1)
+      self.next.push(-1)
+      self.slots.length() - 1
+    }
+  }
+  k.slot = s
+  self.slots[s] = Some(k)
+  self.to_front(s)
+  self.by_sql.set(k.sql, k)
+  self.live = self.live + 1
+}
+
+/// Finalizes the statement used least recently. Called only while no streaming cursor steps on the connection
+/// (`iter_depth == 0`): every other statement is reset as its call ends, so none let go here is stepping.
+fn Kept::drop_last(self : Kept) -> Unit {
+  let s = self.tail
+  if s < 0 { return }
+  self.unlink(s)
+  match self.slots[s] {
+    Some(k) => {
+      self.by_sql.remove(k.sql)
+      let _ = k.stmt.finalize()
+    }
+    None => ()
+  }
+  self.slots[s] = None
+  self.free.push(s)
+  self.live = self.live - 1
+}
+
+/// Finalizes every statement (the connection closing, or its schema replaced whole by a backup).
+fn Kept::drop_all(self : Kept) -> Unit {
+  for i in 0..<self.slots.length() {
+    match self.slots[i] {
+      Some(k) => { let _ = k.stmt.finalize() }
+      None => ()
+    }
+  }
+  self.by_sql.clear()
+  self.slots.clear()
+  self.prev.clear()
+  self.next.clear()
+  self.free.clear()
+  self.head = -1
+  self.tail = -1
+  self.live = 0
 }
 
 pub struct Db {
   raw : sqlite_ffi::Db
-  mut kept : Map[String, KeptStmt]
-  mut kept_list : Array[KeptStmt]
+  kept : Kept
+  /// How many statements this connection prepared (each a miss of `kept`).
+  mut prepares : Int
   mut changed : Int
   mut closed : Bool
   mut observer : Option[(String, Array[base_codec::Json], Int, Int) -> Unit]
@@ -51,37 +193,31 @@ pub struct Db {
   mut timing_clock : Option[() -> Int64]
   mut timing_global : Bool
   mut timing_label : String
-  mut snapshot_depth : Int
-  mut schema_cache : Option[Map[String, Option[String]]]
+  /// What `sqlite_master` holds, kept across reads while SQLite's schema cookie stays as it was (schema.pion).
+  schema : SchemaKnown
+  /// Whether a table has a column (`has_column`, keyed `table.column`), kept as `schema` is, under `cols_cookie`.
+  cols : Map[String, Bool]
+  mut cols_cookie : Int64
   mut iter_depth : Int
-}
-
-fn Db::enter_schema_snapshot(self : Db) -> Unit {
-  if self.snapshot_depth == 0 {
-    self.schema_cache = Some(Map::new())
-  }
-  self.snapshot_depth = self.snapshot_depth + 1
-}
-
-fn Db::leave_schema_snapshot(self : Db) -> Unit {
-  if self.snapshot_depth > 0 {
-    self.snapshot_depth = self.snapshot_depth - 1
-  }
-  if self.snapshot_depth == 0 {
-    self.schema_cache = None
-  }
-}
-
-fn Db::invalidate_schema_cache_for_prepared(self : Db, sql : String, reads_only : Bool) -> Unit {
-  if self.schema_cache is Some(_) && (!reads_only || !is_pure_read_sql(sql)) {
-    self.schema_cache = Some(Map::new())
-  }
-}
-
-fn Db::invalidate_schema_cache_if_needed(self : Db, sql : String) -> Unit {
-  if self.schema_cache is Some(_) && !is_tx_control_sql(sql) {
-    self.schema_cache = Some(Map::new())
-  }
+  /// A budget armed on the connection by a call `*_within` (meter.pion's contract): no test ceiling armed beside it.
+  mut armed : Bool
+  /// The test's ceiling armed for the statement stepping now (`meter_start`), and whether it ran out.
+  mut strict_armed : Bool
+  mut strict_out : Option[String]
+  /// The fingerprints of `exec`'s statements and of those run under a budget, with their meter entries (`print_for`).
+  exec_prints : Map[String, (sqlite_ffi::Print, Int)]
+  /// When the statement measured last ended (µs, -1 once read): the timing's end (`timing_end`), one clock read for both.
+  mut ended_us : Int64
+  /// An armed budget ran out (`*_within`): till the call that armed it ends, every new query and write fails
+  /// (`preempted_error`) and only what closes a transaction runs, so a read that swallowed the error makes no answer
+  /// of what it did not read.
+  mut sticky : Bool
+  /// How many prepared statements this connection keeps (`KEPT_MOST` unless `set_kept_most` said fewer), the least
+  /// recently used let go first (`Kept`): every kept one holds a slot of `sqlite_ffi`'s process-wide statement table.
+  mut kept_most : Int
+  /// The word this connection was stopped on (`stop_on`): once said, no new statement starts here (only what closes a
+  /// transaction), and SQLite gives up the one running at its next look.
+  mut stop_word : Option[Ptr]
 }
 
 pub fn Db::set_query_observer(
@@ -496,8 +632,8 @@ fn open_db(path : String, extra_flags : Int, wait_ms : Int) -> Result[Db, SqlErr
   }
   let db = Db::{
     raw: raw,
-    kept: Map::new(),
-    kept_list: [],
+    kept: Kept::new(),
+    prepares: 0,
     changed: 0,
     closed: false,
     observer: None,
@@ -505,9 +641,18 @@ fn open_db(path : String, extra_flags : Int, wait_ms : Int) -> Result[Db, SqlErr
     timing_clock: None,
     timing_global: false,
     timing_label: "",
-    snapshot_depth: 0,
-    schema_cache: None,
+    schema: SchemaKnown::new(),
+    cols: Map::new(),
+    cols_cookie: -1L,
     iter_depth: 0,
+    armed: false,
+    strict_armed: false,
+    strict_out: None,
+    exec_prints: Map::new(),
+    ended_us: -1L,
+    sticky: false,
+    kept_most: KEPT_MOST,
+    stop_word: None,
   }
   match db.exec("PRAGMA synchronous = NORMAL;") {
     Ok(_) => Ok(db)
@@ -533,8 +678,8 @@ pub fn Db::create(path : String, wait_ms : Int = 250) -> Result[Db, SqlError] {
 pub fn Db::mock_for_test(handle : Int64) -> Db {
   Db::{
     raw: sqlite_ffi::Db::{ handle: handle },
-    kept: Map::new(),
-    kept_list: [],
+    kept: Kept::new(),
+    prepares: 0,
     changed: 0,
     closed: false,
     observer: None,
@@ -542,9 +687,18 @@ pub fn Db::mock_for_test(handle : Int64) -> Db {
     timing_clock: None,
     timing_global: false,
     timing_label: "",
-    snapshot_depth: 0,
-    schema_cache: None,
+    schema: SchemaKnown::new(),
+    cols: Map::new(),
+    cols_cookie: -1L,
     iter_depth: 0,
+    armed: false,
+    strict_armed: false,
+    strict_out: None,
+    exec_prints: Map::new(),
+    ended_us: -1L,
+    sticky: false,
+    kept_most: KEPT_MOST,
+    stop_word: None,
   }
 }
 
@@ -557,22 +711,122 @@ pub fn Db::close(self : Db) -> Unit {
     return
   }
   self.closed = true
-  for i in 0..<self.kept_list.length() {
-    let _ = self.kept_list[i].stmt.finalize()
-  }
-  self.kept = Map::new()
-  self.kept_list = []
-  self.snapshot_depth = 0
-  self.schema_cache = None
+  self.kept.drop_all()
+  self.schema.forget()
+  self.forget_cols()
   let _ = self.raw.close()
 }
 
+/// Keeps at most `most` prepared statements on this connection (1 at least, `KEPT_MOST` at most): a connection that
+/// lives as long as the process and is one of several (the members' read lane's) takes fewer of the statement table.
+pub fn Db::set_kept_most(self : Db, most : Int) -> Unit {
+  self.kept_most = if most < 1 { 1 } else if most > KEPT_MOST { KEPT_MOST } else { most }
+}
+
+/// A stop word for `Db::stop_on`, not said yet: never freed, as a connection may read it till it closes.
+pub fn stop_word() -> Ptr {
+  sqlite_ffi::alloc_len_buf()
+}
+
+/// `word` said (any thread): every connection stopped on it gives up what it runs and waits for.
+pub fn stop_word_say(word : Ptr) -> Unit {
+  sqlite_ffi::word_store(word, 1L)
+}
+
+/// Whether `word` was said.
+pub fn stop_word_said(word : Ptr) -> Bool {
+  sqlite_ffi::word_load(word) > 0L
+}
+
+/// `sqlite_ffi::Db::stop_on`: while `word` is above 0 every statement here fails and every wait for a lock gives up (a
+/// `*_within` call ends `Out`, `by` "stop"). Called by the connection's thread outside any `*_within` call.
+pub fn Db::stop_on(self : Db, word : Ptr) -> Bool {
+  if self.raw.stop_on(word) != 0 { return false }
+  self.stop_word = Some(word)
+  true
+}
+
+/// Whether the word this connection was stopped on was said: a statement is not begun then (`exec`, `prepared`).
+fn Db::stop_said(self : Db) -> Bool {
+  match self.stop_word { Some(w) => stop_word_said(w); None => false }
+}
+
+/// The connection's handle in `sqlite_ffi`'s table: which connection this is, for counting what ran on whose.
+pub fn Db::id(self : Db) -> Int64 {
+  self.raw.handle
+}
+
+/// `sqlite_ffi::table_use`: connections now, most at once, statements now, most at once.
+pub fn table_use() -> (Int64, Int64, Int64, Int64) {
+  sqlite_ffi::table_use()
+}
+
+/// What `has_column` kept let go (a backup replacing the schema whole, or the connection closing).
+fn Db::forget_cols(self : Db) -> Unit {
+  self.cols.clear()
+  self.cols_cookie = -1L
+}
+
+/// Whether `table` has a column named `column` (`pragma_table_info`), kept across reads as what `has_schema` answers
+/// is (schema.pion): while the schema cookie stays, and nothing seen while this connection has a write of its own open.
+/// A read asking it of every page (readops' `/entries`) asks SQLite once.
+pub fn Db::has_column(self : Db, table : String, column : String) -> Result[Bool, SqlError] {
+  let sql = "SELECT 1 AS x FROM pragma_table_info(?1) WHERE name = ?2 LIMIT 1"
+  let params = [base_codec::json_str(table), base_codec::json_str(column)]
+  if !self.schema_usable()? {
+    return match self.first(sql, params) { Ok(r) => Ok(r is Some(_)); Err(e) => Err(e) }
+  }
+  if self.cols_cookie != self.schema.cookie {
+    self.cols.clear()
+    self.cols_cookie = self.schema.cookie
+  }
+  let key = table + "." + column
+  match self.cols.get(key) {
+    Some(b) => return Ok(b)
+    None => ()
+  }
+  let has = match self.first(sql, params) { Ok(r) => r is Some(_); Err(e) => return Err(e) }
+  if self.schema_still()? && self.cols_cookie == self.schema.cookie {
+    self.cols.set(key, has)
+  }
+  Ok(has)
+}
+
 pub fn Db::kept_len(self : Db) -> Int {
-  self.kept_list.length()
+  self.kept.live
+}
+
+/// How many statements this connection prepared since it opened: each one a miss of its statement cache.
+pub fn Db::prepares(self : Db) -> Int {
+  self.prepares
 }
 
 pub fn Db::autocommit(self : Db) -> Bool {
   self.raw.autocommit()
+}
+
+/// This store made, page for page, what `src` is (`sqlite_ffi::Db::backup_from`): whole or, failing, unchanged.
+/// Neither may have a transaction open, and no streaming cursor (`each_row` / `each_ordered`) may be stepping on this
+/// connection. On success, what this connection knew of its schema and its prepared statement cache are cleared so
+/// statements prepare again against the new schema.
+pub fn Db::backup_from(self : Db, src : Db) -> Result[Unit, SqlError] {
+  if self.closed || src.closed {
+    return Err(sql_error(21, "backup over a closed connection"))
+  }
+  if self.iter_depth > 0 {
+    return Err(sql_error(21, "backup while a cursor is stepping on this connection"))
+  }
+  self.changed = self.changed + 1
+  let done = self.raw.backup_from(src.raw)
+  self.schema.forget()
+  self.forget_cols()
+  match done {
+    Ok(_) => {
+      self.kept.drop_all()
+      Ok(())
+    }
+    Err(e) => Err(sql_error(e.code, e.message))
+  }
 }
 
 pub fn Db::total_changes(self : Db) -> Int64 {
@@ -580,20 +834,61 @@ pub fn Db::total_changes(self : Db) -> Int64 {
 }
 
 pub fn Db::exec(self : Db, sql : String) -> Result[Unit, SqlError] {
+  if (self.sticky || self.stop_said()) && !closes_tx(sql) {
+    return Err(preempted_error())
+  }
   self.changed = self.changed + 1
-  self.invalidate_schema_cache_if_needed(sql)
-  let t0 = self.timing_now()
+  let was_auto = self.raw.autocommit()
   match self.observer {
     Some(cb) => cb(sql, [], 0, 0)
     None => ()
   }
-  match self.raw.exec(sql) {
+  // (the test's ceiling armed where nothing else is, as for a prepared statement: `meter_start`)
+  let ms0 = self.meter_start()
+  let off = ms0 < 0L
+  let began = if off { -1L } else { ms0 / 2L }
+  let strict = !off && (ms0 & 1L) == 1L
+  let t0 = self.timing_t0(ms0)
+  let done = self.raw.exec(sql)
+  self.schema_after_exec(sql, was_auto)
+  let mut over : Option[String] = None
+  if !off {
+    // (sqlite3_exec's statements are its own: their steps as an armed budget saw them)
+    let steps = if self.armed || strict { self.raw.budget_steps() } else { 0L }
+    let by = if strict {
+      self.strict_armed = false
+      self.raw.budget_disarm()
+    } else if self.armed {
+      self.raw.budget_by()
+    } else {
+      0
+    }
+    let failed_rc = match done { Ok(_) => 0; Err(e) => e.code }
+    let ended = clock_monotonic_us()
+    self.ended_us = ended
+    let (p, entry) = self.print_for(sql)
+    let out = budget_stopped(failed_rc, by)
+    if out && self.armed {
+      // (a write interrupted rolled its transaction back whole: nothing after it goes on as if it stood)
+      self.sticky = true
+    }
+    if out && strict {
+      over = Some("over the test budget of " + sqlite_ffi::meter_strict().to_string() + " steps: " + p.fp + " " + p.text)
+    }
+    if self.raw.meter_note_exec(entry, steps, ended - began, ended, out) == sqlite_ffi::METER_STALE {
+      // (the meter taken since its entry was looked up: looked up again, for this one and those after)
+      let again = self.raw.meter_entry(p)
+      self.exec_prints.set(sql, (p, again))
+      let _ = self.raw.meter_note_exec(again, steps, ended - began, ended, out)
+    }
+  }
+  match done {
     Ok(_) => {
       self.timing_finish("exec", sql, t0, -1, None)
       Ok(())
     }
     Err(e) => {
-      let msg = self.errmsg()
+      let msg = match over { Some(m) => m; None => self.errmsg() }
       self.timing_finish("exec", sql, t0, -1, Some(msg))
       Err(SqlError::{ code: e.code, message: msg })
     }
@@ -624,7 +919,10 @@ fn bind_number(stmt : sqlite_ffi::Stmt, at : Int, d : Double, repr : String) -> 
 // un-normalized `base_codec::json_parse` output, which keeps `repr` on `1.0` and
 // would bind it as REAL).
 fn Db::prepared(self : Db, sql : String, params : Array[base_codec::Json]) -> Result[KeptStmt, SqlError] {
-  let kept = match self.kept.get(sql) {
+  if self.sticky || self.stop_said() {
+    return Err(preempted_error())
+  }
+  let kept = match self.kept.take(sql) {
     Some(k) => k
     None => {
       let stmt = match self.raw.prepare(sql) {
@@ -636,18 +934,26 @@ fn Db::prepared(self : Db, sql : String, params : Array[base_codec::Json]) -> Re
       for i in 0..<col_count {
         names.push(decode_utf8_lossy_bytes(stmt.column_name_bytes(i)))
       }
-      // Defer cache eviction while a streaming cursor (`each_row` / `each_ordered`) is actively stepping
-      // so nested queries inside the callback never finalize the in-flight statement.
-      if self.iter_depth == 0 && self.kept_list.length() >= KEPT_MOST {
-        for i in 0..<self.kept_list.length() {
-          let _ = self.kept_list[i].stmt.finalize()
+      self.prepares = self.prepares + 1
+      // Over its most, the statements used least recently are let go one by one (back to the most, as nested
+      // queries may have grown it past). Never while a streaming cursor (`each_row` / `each_ordered`) steps: the one
+      // it steps, and those of the cursors around it, may be any of them; the cache grows till the cursor ends.
+      if self.iter_depth == 0 {
+        while self.kept.live >= self.kept_most {
+          self.kept.drop_last()
         }
-        self.kept = Map::new()
-        self.kept_list = []
       }
-      let k = KeptStmt::{ stmt: stmt, names: names, reads_only: stmt.readonly() }
-      self.kept.set(sql, k)
-      self.kept_list.push(k)
+      let p = sqlite_ffi::print_of(sql)
+      let k = KeptStmt::{
+        stmt: stmt,
+        sql: sql,
+        slot: -1,
+        names: names,
+        reads_only: stmt.readonly(),
+        print: p,
+        entry: self.raw.meter_entry(p),
+      }
+      self.kept.add(k)
       k
     }
   }
@@ -712,8 +1018,8 @@ fn read_column_value(stmt : sqlite_ffi::Stmt, index : Int, len_buf : Ptr) -> bas
 /// Execute a non-query statement with parameters; returns number of changed rows.
 pub fn Db::run(self : Db, sql : String, params : Array[base_codec::Json]) -> Result[Int, SqlError] {
   self.changed = self.changed + 1
-  self.invalidate_schema_cache_if_needed(sql)
-  let t0 = self.timing_now()
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
   let kept = match self.prepared(sql, params) {
     Ok(k) => k
     Err(e) => {
@@ -721,19 +1027,14 @@ pub fn Db::run(self : Db, sql : String, params : Array[base_codec::Json]) -> Res
         Some(obs) => obs(sql, params, -1, 0)
         None => ()
       }
+      self.meter_abort(ms0)
       self.timing_finish("run", sql, t0, -1, Some(e.message))
       return Err(e)
     }
   }
-  if self.observer.is_some() {
-    let _ = kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  }
+  self.schema_note(sql, kept.reads_only)
   let rc = kept.stmt.step()
-  let obs_vm = if self.observer.is_some() {
-    kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  } else {
-    0
-  }
+  let obs_vm = self.meter_done(kept, ms0, rc)
   let outcome : Result[Int, SqlError] = if rc == sqlite_ffi::SQLITE_ROW {
     Err(
       SqlError::{
@@ -742,7 +1043,7 @@ pub fn Db::run(self : Db, sql : String, params : Array[base_codec::Json]) -> Res
       },
     )
   } else if rc != sqlite_ffi::SQLITE_DONE {
-    Err(SqlError::{ code: rc, message: self.errmsg() })
+    Err(self.stmt_error(rc))
   } else {
     Ok(self.raw.changes())
   }
@@ -772,7 +1073,8 @@ fn Db::all_timed(
   sql : String,
   params : Array[base_codec::Json],
 ) -> Result[Array[Map[String, base_codec::Json]], SqlError] {
-  let t0 = self.timing_now()
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
   let kept = match self.prepared(sql, params) {
     Ok(k) => k
     Err(e) => {
@@ -780,6 +1082,7 @@ fn Db::all_timed(
         Some(obs) => obs(sql, params, -1, 0)
         None => ()
       }
+      self.meter_abort(ms0)
       self.timing_finish(op, sql, t0, -1, Some(e.message))
       return Err(e)
     }
@@ -787,10 +1090,7 @@ fn Db::all_timed(
   if !kept.reads_only {
     self.changed = self.changed + 1
   }
-  self.invalidate_schema_cache_for_prepared(sql, kept.reads_only)
-  if self.observer.is_some() {
-    let _ = kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  }
+  self.schema_note(sql, kept.reads_only)
   let len_buf = sqlite_ffi::alloc_len_buf()
   let rows : Array[Map[String, base_codec::Json]] = []
   let ncols = kept.names.length()
@@ -805,7 +1105,8 @@ fn Db::all_timed(
     } else if rc == sqlite_ffi::SQLITE_DONE {
       break
     } else {
-      let err = SqlError::{ code: rc, message: self.errmsg() }
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
       sqlite_ffi::free_ptr(len_buf)
       reset_stmt(kept.stmt)
       self.timing_finish(op, sql, t0, -1, Some(err.message))
@@ -813,11 +1114,7 @@ fn Db::all_timed(
     }
   }
   sqlite_ffi::free_ptr(len_buf)
-  let obs_vm = if self.observer.is_some() {
-    kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  } else {
-    0
-  }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
   reset_stmt(kept.stmt)
   match self.observer {
     Some(obs) => obs(sql, params, rows.length(), obs_vm)
@@ -971,7 +1268,8 @@ pub fn Db::all_rows(
   sql : String,
   params : Array[base_codec::Json],
 ) -> Result[Array[Array[base_codec::Json]], SqlError] {
-  let t0 = self.timing_now()
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
   let kept = match self.prepared(sql, params) {
     Ok(k) => k
     Err(e) => {
@@ -979,6 +1277,7 @@ pub fn Db::all_rows(
         Some(obs) => obs(sql, params, -1, 0)
         None => ()
       }
+      self.meter_abort(ms0)
       self.timing_finish("all", sql, t0, -1, Some(e.message))
       return Err(e)
     }
@@ -986,10 +1285,7 @@ pub fn Db::all_rows(
   if !kept.reads_only {
     self.changed = self.changed + 1
   }
-  self.invalidate_schema_cache_for_prepared(sql, kept.reads_only)
-  if self.observer.is_some() {
-    let _ = kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  }
+  self.schema_note(sql, kept.reads_only)
   let len_buf = sqlite_ffi::alloc_len_buf()
   let rows : Array[Array[base_codec::Json]] = []
   let ncols = kept.names.length()
@@ -1004,7 +1300,8 @@ pub fn Db::all_rows(
     } else if rc == sqlite_ffi::SQLITE_DONE {
       break
     } else {
-      let err = SqlError::{ code: rc, message: self.errmsg() }
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
       sqlite_ffi::free_ptr(len_buf)
       reset_stmt(kept.stmt)
       self.timing_finish("all", sql, t0, -1, Some(err.message))
@@ -1012,11 +1309,7 @@ pub fn Db::all_rows(
     }
   }
   sqlite_ffi::free_ptr(len_buf)
-  let obs_vm = if self.observer.is_some() {
-    kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  } else {
-    0
-  }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
   reset_stmt(kept.stmt)
   match self.observer {
     Some(obs) => obs(sql, params, rows.length(), obs_vm)
@@ -1033,7 +1326,8 @@ pub fn Db::all_ordered(
   sql : String,
   params : Array[base_codec::Json],
 ) -> Result[Array[Array[(String, base_codec::Json)]], SqlError] {
-  let t0 = self.timing_now()
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
   let kept = match self.prepared(sql, params) {
     Ok(k) => k
     Err(e) => {
@@ -1041,6 +1335,7 @@ pub fn Db::all_ordered(
         Some(obs) => obs(sql, params, -1, 0)
         None => ()
       }
+      self.meter_abort(ms0)
       self.timing_finish("all", sql, t0, -1, Some(e.message))
       return Err(e)
     }
@@ -1048,10 +1343,7 @@ pub fn Db::all_ordered(
   if !kept.reads_only {
     self.changed = self.changed + 1
   }
-  self.invalidate_schema_cache_for_prepared(sql, kept.reads_only)
-  if self.observer.is_some() {
-    let _ = kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  }
+  self.schema_note(sql, kept.reads_only)
   let len_buf = sqlite_ffi::alloc_len_buf()
   let rows : Array[Array[(String, base_codec::Json)]] = []
   let ncols = kept.names.length()
@@ -1078,7 +1370,8 @@ pub fn Db::all_ordered(
     } else if rc == sqlite_ffi::SQLITE_DONE {
       break
     } else {
-      let err = SqlError::{ code: rc, message: self.errmsg() }
+      let _ = self.meter_done(kept, ms0, rc)
+      let err = self.stmt_error(rc)
       sqlite_ffi::free_ptr(len_buf)
       reset_stmt(kept.stmt)
       self.timing_finish("all", sql, t0, -1, Some(err.message))
@@ -1086,11 +1379,7 @@ pub fn Db::all_ordered(
     }
   }
   sqlite_ffi::free_ptr(len_buf)
-  let obs_vm = if self.observer.is_some() {
-    kept.stmt.status(sqlite_ffi::SQLITE_STMTSTATUS_VM_STEP, true)
-  } else {
-    0
-  }
+  let obs_vm = self.meter_done(kept, ms0, sqlite_ffi::SQLITE_DONE)
   reset_stmt(kept.stmt)
   match self.observer {
     Some(obs) => obs(sql, params, rows.length(), obs_vm)
@@ -1162,9 +1451,7 @@ pub fn Db::deferred_tx_err[T, E](
     Ok(_) => ()
     Err(e) => return Err(map_sql(e))
   }
-  self.enter_schema_snapshot()
   let res = f()
-  self.leave_schema_snapshot()
   match res {
     Ok(v) => {
       match self.exec("COMMIT") {
@@ -1215,9 +1502,7 @@ pub fn Db::read_snapshot_err[T, E](
     Ok(_) => ()
     Err(e) => return Err(map_sql(e))
   }
-  self.enter_schema_snapshot()
   let res = f()
-  self.leave_schema_snapshot()
   match self.exec("COMMIT") {
     Ok(_) => ()
     Err(_) => {
@@ -1358,50 +1643,10 @@ pub fn Db::savepoint_swallow_err[T, E](
 }
 
 pub fn Db::schema_version(self : Db) -> Result[base_codec::Json, SqlError] {
-  match self.first("PRAGMA schema_version", []) {
-    Ok(Some(r)) => Ok(row_val(r, "schema_version"))
-    Ok(None) => Ok(base_codec::json_null())
+  match self.schema_cookie() {
+    Ok(c) => Ok(int64_to_json(c))
     Err(e) => Err(e)
   }
-}
-
-pub fn Db::has_schema(self : Db, kind : String, name : String) -> Result[Bool, SqlError] {
-  match self.sqlite_master_sql(kind, name) {
-    Ok(Some(_)) => Ok(true)
-    Ok(None) => Ok(false)
-    Err(e) => Err(e)
-  }
-}
-
-pub fn Db::sqlite_master_sql(self : Db, kind : String, name : String) -> Result[Option[String], SqlError] {
-  let cache_key = kind + ":" + name
-  match self.schema_cache {
-    Some(cache) => {
-      match cache.get(cache_key) {
-        Some(cached) => return Ok(cached)
-        None => ()
-      }
-    }
-    None => ()
-  }
-  let res = match self.first(
-    "SELECT sql FROM sqlite_master WHERE type=? AND name=?",
-    [base_codec::json_str(kind), base_codec::json_str(name)],
-  ) {
-    Ok(Some(r)) => {
-      match r.get("sql") {
-        Some(base_codec::Json::Str(s)) => Some(s)
-        _ => Some("")
-      }
-    }
-    Ok(None) => None
-    Err(e) => return Err(e)
-  }
-  match self.schema_cache {
-    Some(cache) => cache.set(cache_key, res)
-    None => ()
-  }
-  Ok(res)
 }
 
 /// Whether `entries_target` is a valid BINARY `(thread, target)` index usable with `INDEXED BY entries_target`.
@@ -1431,5 +1676,98 @@ pub fn Db::has_old_edit_index(self : Db) -> Result[Bool, SqlError] {
   ) {
     Ok(_) => Ok(true)
     Err(_) => Ok(false)
+  }
+}
+
+// The budgeted transactions of meter.pion (`Db::*_within`): here, as every transaction this package begins is.
+
+/// Whether `sql` only closes a transaction or savepoint (what runs after a budget ran out).
+fn closes_tx(sql : String) -> Bool {
+  let t = sql.trim()
+  t == "COMMIT" || t == "ROLLBACK" || t == "END" || t.starts_with("RELEASE ") || t.starts_with("ROLLBACK TO ")
+}
+
+/// `f` as a step of its own under `budget`: `BEGIN IMMEDIATE`, `f`, `COMMIT`, the budget armed throughout. Refused
+/// (`in_transaction`) while a transaction is open on the connection, which an interrupted write would roll back with
+/// it; out of its budget, the step rolled back whole.
+pub fn Db::tx_within[T](self : Db, b : Budget, f : (Db) -> Result[T, SqlError]) -> Within[T] {
+  if self.armed {
+    return Within::Refused("step_open")
+  }
+  if !self.raw.autocommit() {
+    return Within::Refused("in_transaction")
+  }
+  let spent = spent_at_start(b)
+  if spent != 0 {
+    return Within::Out(Preempted::{ by: by_name(spent), steps: 0L, ms: 0L, fp: "" })
+  }
+  let t0 = clock_monotonic_us()
+  self.arm(b)
+  match self.exec("BEGIN IMMEDIATE") {
+    Ok(_) => ()
+    Err(e) => return self.begin_failed(e, t0)
+  }
+  let body = f(self)
+  let by = self.raw.budget_by()
+  if by != 0 {
+    let out = self.preempted_by(by, t0, "")
+    // (let go of before the step is ended, which the spent budget would stop again)
+    let _ = self.disarm()
+    if !self.raw.autocommit() {
+      let _ = self.exec("ROLLBACK")
+    }
+    return Within::Out(out)
+  }
+  let _ = self.disarm()
+  match body {
+    Err(e) => {
+      let _ = self.exec("ROLLBACK")
+      Within::Failed(e)
+    }
+    Ok(v) =>
+    match self.exec("COMMIT") {
+      Ok(_) => Within::Done(v)
+      Err(e) => {
+        let _ = self.rollback_if_in_tx()
+        Within::Failed(e)
+      }
+    }
+  }
+}
+
+/// `f` as a read snapshot under `budget` (`BEGIN`, `f`, `COMMIT`, as `read_snapshot_err`), its end made whatever `f`
+/// did: out of its budget, every query `f` asks after that fails, the snapshot is closed, and the answer is `Out`
+/// whatever `f` made of the error (a read that swallowed it answers nothing). Refused while a transaction is open.
+pub fn Db::read_snapshot_within[T](self : Db, b : Budget, f : () -> T) -> Within[T] {
+  if self.armed {
+    return Within::Refused("step_open")
+  }
+  if !self.raw.autocommit() {
+    return Within::Refused("in_transaction")
+  }
+  let spent = spent_at_start(b)
+  if spent != 0 {
+    return Within::Out(Preempted::{ by: by_name(spent), steps: 0L, ms: 0L, fp: "" })
+  }
+  let t0 = clock_monotonic_us()
+  self.arm(b)
+  match self.exec("BEGIN") {
+    Ok(_) => ()
+    Err(e) => return self.begin_failed(e, t0)
+  }
+  let res = f()
+  let by = self.raw.budget_by()
+  let out = if by != 0 { Some(self.preempted_by(by, t0, "")) } else { None }
+  // (let go of before the snapshot is ended, which the spent budget would stop again)
+  let _ = self.disarm()
+  match self.exec("COMMIT") {
+    Ok(_) => ()
+    Err(_) => {
+      let _ = self.rollback_if_in_tx()
+    }
+  }
+  match out {
+    Some(p) => Within::Out(p)
+    None => Within::Done(res)
   }
 }

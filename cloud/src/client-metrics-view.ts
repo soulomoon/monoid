@@ -118,7 +118,7 @@ function rollingHistogramSeries(kind: Histogram, buckets: (Metrics | null)[], ra
 }
 
 const SERIES_HIST_KEYS: Histogram[] = [
-  "first_page", "first_page_ready", "back_contact", "chat_open", "chat_send", "mesh_connect", "mesh_speed",
+  "first_page", "first_page_ready", "back_contact", "chat_open", "chat_send", "mesh_connect", "mesh_speed", "interaction",
 ];
 
 function rangeView(now: number, range: Range, samples: Sample[], dims: DimSample[]) {

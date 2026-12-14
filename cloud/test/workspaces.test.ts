@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import test from "node:test";
 import { importJWK, jwtVerify } from "jose";
 import { DirectoryDb } from "../src/directory/db.ts";
@@ -244,6 +247,30 @@ test("an account over its requests a minute is told to wait (429), not that it i
   }
 });
 
+test("an account over its requests a minute is told to wait until the minute ends, as its devices retry by it", async () => {
+  // (2026-12-10: every refusal said 60 s while the minute's window ended sooner, and the devices, reading none of it,
+  // asked again every 10 s, 41 workspaces' views a time, until the minute turned)
+  const h = await harness();
+  try {
+    const alice = h.as(await h.login("alice"));
+    const ws = (await (await alice("POST", "/v1/workspaces", { name: "Home" })).json() as any).id as string;
+    const later = (seconds: number) => h.fetch("/__test/later", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ seconds }) });
+    // NOW_MS is 30 s into its minute.
+    let n = 0;
+    let last = await alice("GET", `/v1/workspaces/${ws}`);
+    while (last.status === 200 && n++ < 130) last = await alice("GET", `/v1/workspaces/${ws}`);
+    assert.deepEqual([n, last.status, last.headers.get("retry-after")], [119, 429, "30"], "the 121st of the minute (the workspace made took one)");
+    assert.equal((await alice("GET", "/v1/me")).headers.get("retry-after"), "30", "the account's own object says the same");
+    assert.equal((await later(29)).status, 200);
+    const end = await alice("GET", `/v1/workspaces/${ws}`);
+    assert.deepEqual([end.status, end.headers.get("retry-after")], [429, "1"], "the minute's last second");
+    assert.equal((await later(1)).status, 200);
+    assert.deepEqual([(await alice("GET", `/v1/workspaces/${ws}`)).status, (await alice("GET", "/v1/me")).status], [200, 200], "the next minute");
+  } finally {
+    await h.close();
+  }
+});
+
 test("the locks kept for the stations from before use up none of an account's requests a minute, and have a minute of their own", async () => {
   // (the locks' end to end, 2026-11-10: what a person's devices signed was sent here too, not waited on, 44 requests
   // of the account's 123 that minute, and the owner's next change, a member added, was refused, 429)
@@ -459,25 +486,115 @@ test("mutators return WorkspaceView matching GET /v1/workspaces/:id without chan
   }
 });
 
+function directoryDb(sqlite: DatabaseSync) {
+  const sql = {
+    exec(query: string, ...args: SQLInputValue[]) {
+      if (/^\s*(SELECT|PRAGMA)\b/i.test(query)) {
+        const rows = sqlite.prepare(query).all(...args);
+        return { toArray: () => rows };
+      }
+      if (args.length === 0) sqlite.exec(query);
+      else sqlite.prepare(query).run(...args);
+      return { toArray: () => [] };
+    },
+  };
+  return new DirectoryDb({ storage: { sql } } as unknown as DurableObjectState, {} as Env);
+}
+
+test("station and rig views seek one workspace and keep enrollment order across workspaces for admin", (t) => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const db = directoryDb(sqlite);
+    initSchema(db, { freePlan() {}, stationMembers() {}, stationCapFloor() {} });
+    // z joined home first by rowid. An earlier rig does not make a's first full membership a join.
+    sqlite.exec(`INSERT INTO users (sub, email, name, created_at) VALUES ('bob', 'bob@example.test', 'Bob', 1);
+      INSERT INTO stations (id, last_seen, version) VALUES ('r2', 30, 'v2');
+      INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by, rig) VALUES
+        ('home', 'z', 'shared', 20, 'bob', NULL),
+        ('home', 'a', 'old rig', 5, 'bob', 1),
+        ('lab', 'z', 'shared', 20, 'bob', NULL),
+        ('lab', 'a', 'shared', 20, 'bob', NULL),
+        ('lab', 'b', 'early', 10, 'bob', NULL),
+        ('', 'b', 'first', 5, 'bob', NULL),
+        ('lab', 'r2', 'build', 10, 'bob', 1),
+        ('lab', 'r1', 'build', 10, 'gone', 1)`);
+
+    const reads = t.mock.method(db, "rows");
+    const stations = db.stationViews("lab");
+    const rigs = db.rigViews("lab");
+    assert.equal(reads.mock.callCount(), 2);
+    for (const call of reads.mock.calls) {
+      const [query, workspace] = call.arguments;
+      assert.equal(workspace, "lab");
+      const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${query}`).all(workspace).map((r) => r.detail).join(" | ");
+      assert.match(plan, /SEARCH m USING .*\(workspace=\?\)/);
+      assert.doesNotMatch(plan, /SCAN m\b/);
+    }
+
+    assert.deepEqual(stations.map(({ id, name, joined }) => [id, name, joined]), [
+      ["b", "early", true], ["z", "shared", true], ["a", "shared", undefined],
+    ]);
+    assert.deepEqual(rigs, [
+      { id: "r2", name: "build", enrolled_at: 10, owner: "bob", owner_email: "bob@example.test", owner_name: "Bob", last_seen: 30, version: "v2" },
+      { id: "r1", name: "build", enrolled_at: 10, owner: "gone", owner_email: "", owner_name: "", last_seen: null, version: null },
+    ]);
+    assert.deepEqual(db.stationViews("").map((s) => s.id), ["b"]);
+    assert.deepEqual(db.rigViews(""), []);
+    assert.deepEqual(db.rigsTold(""), {});
+    assert.deepEqual(db.stationViews(null).map(({ workspace, id, joined }) => [workspace, id, joined]), [
+      ["", "b", undefined], ["lab", "b", true], ["home", "z", undefined], ["lab", "z", true], ["lab", "a", undefined],
+    ]);
+    assert.deepEqual(db.rigViews(null).map((r) => ({ ...r })), [
+      { workspace: "home", id: "a", name: "old rig", enrolled_at: 5, owner: "bob", owner_email: "bob@example.test", owner_name: "Bob", last_seen: null, version: null },
+      ...rigs.map((rig) => ({ workspace: "lab", ...rig })),
+    ]);
+  } finally {
+    sqlite.close();
+  }
+});
+
+test("a Directory from before rigs finds the first remaining whole membership after reopening", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "station-home-"));
+  const sqlite = new DatabaseSync(join(dir, "directory.sqlite"));
+  try {
+    sqlite.exec(`CREATE TABLE station_members (workspace TEXT NOT NULL, station TEXT NOT NULL, name TEXT NOT NULL,
+      emoji TEXT, icon TEXT, enrolled_at INTEGER NOT NULL, enrolled_by TEXT NOT NULL, PRIMARY KEY (workspace, station));
+      INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by) VALUES
+        ('z', 's', 'one', 20, 'bob'), ('a', 's', 'two', 20, 'bob'), ('last', 's', 'three', 20, 'bob')`);
+    const migrations = { freePlan() {}, stationMembers() {}, stationCapFloor() {} };
+    initSchema(directoryDb(sqlite), migrations);
+    sqlite.exec(`INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by, rig)
+      VALUES ('rig', 's', 'build', 10, 'bob', 1)`);
+    sqlite.close();
+    sqlite.open();
+    const db = directoryDb(sqlite);
+    initSchema(db, migrations);
+    const reads = t.mock.method(db, "rows");
+    assert.equal(db.stationViews("last")[0].joined, true);
+    const [query, workspace] = reads.mock.calls[0].arguments;
+    assert.equal(workspace, "last");
+    const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${query}`).all(workspace).map((r) => r.detail).join(" | ");
+    assert.match(plan, /SEARCH o USING (?:COVERING )?INDEX station_members_whole_by_station \(station=\?\)/);
+
+    const all = () => db.stationViews(null).map(({ workspace, joined }) => [workspace, joined]);
+    assert.deepEqual(all(), [["z", undefined], ["a", true], ["last", true]]);
+    sqlite.exec("DELETE FROM station_members WHERE workspace = 'z'");
+    assert.deepEqual(all(), [["a", undefined], ["last", true]]);
+    sqlite.exec("UPDATE station_members SET rig = 1 WHERE workspace = 'a'");
+    assert.deepEqual(all(), [["last", undefined]]);
+    assert.ok(!("joined" in db.stationViews("last")[0]));
+    sqlite.exec("UPDATE station_members SET rig = NULL WHERE workspace = 'a'");
+    assert.deepEqual(all(), [["a", undefined], ["last", true]]);
+  } finally {
+    if (sqlite.isOpen) sqlite.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("initSchema creates indexes for hot Directory lookups and stays idempotent", () => {
   const sqlite = new DatabaseSync(":memory:");
   try {
-    const sql = {
-      exec(query: string, ...args: unknown[]) {
-        if (args.length === 0 && !/^\s*(SELECT|PRAGMA)\b/i.test(query)) {
-          sqlite.exec(query);
-          return { toArray: () => [] };
-        }
-        const stmt = sqlite.prepare(query);
-        if (/^\s*(SELECT|PRAGMA)\b/i.test(query)) {
-          const rows = stmt.all(...(args as any[]));
-          return { toArray: () => rows };
-        }
-        stmt.run(...(args as any[]));
-        return { toArray: () => [] };
-      },
-    };
-    const db = new DirectoryDb({ storage: { sql } } as unknown as DurableObjectState, {} as Env);
+    const db = directoryDb(sqlite);
     const migrations = { freePlan() {}, stationMembers() {}, stationCapFloor() {} };
     initSchema(db, migrations);
     initSchema(db, migrations);
@@ -509,27 +626,39 @@ test("initSchema creates indexes for hot Directory lookups and stays idempotent"
   }
 });
 
+test("deleteAccount's email sweeps and createInviteCode's read of its one code search by index", () => {
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    const db = directoryDb(sqlite);
+    initSchema(db, { freePlan() {}, stationMembers() {}, stationCapFloor() {} });
+    const plan = (query: string, ...args: SQLInputValue[]) =>
+      (sqlite.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...args) as { detail: string }[]).map((r) => r.detail).join(" | ");
+    for (const [table, index] of [
+      ["pending", "pending_by_lower_email"],
+      ["added", "added_by_lower_email"],
+      ["invitations", "invitations_by_lower_email"],
+      ["added_mail_retries", "added_mail_retries_by_lower_email"],
+    ] as const) {
+      const detail = plan(`DELETE FROM ${table} WHERE lower(email) = lower(?)`, "A@B.c");
+      assert.match(detail, new RegExp(`SEARCH ${table} USING (?:COVERING )?INDEX ${index}`), `${table}: ${detail}`);
+    }
+    const one = plan("SELECT c.code FROM invite_codes c WHERE c.code IN (SELECT value FROM json_each(?))", JSON.stringify(["abc"]));
+    assert.match(one, /SEARCH c USING (?:COVERING )?INDEX sqlite_autoindex_invite_codes_1/, one);
+    assert.doesNotMatch(one, /SCAN c\b/, one);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("initSchema notes the station identities and whole-station beginnings from before referrals, once", () => {
   const sqlite = new DatabaseSync(":memory:");
   try {
-    const sql = {
-      exec(query: string, ...args: unknown[]) {
-        if (args.length === 0 && !/^\s*(SELECT|PRAGMA)\b/i.test(query)) {
-          sqlite.exec(query);
-          return { toArray: () => [] };
-        }
-        const stmt = sqlite.prepare(query);
-        if (/^\s*(SELECT|PRAGMA)\b/i.test(query)) return { toArray: () => stmt.all(...(args as any[])) };
-        stmt.run(...(args as any[]));
-        return { toArray: () => [] };
-      },
-    };
     // A Directory from before referrals: a whole station of bob's (in two workspaces) and a rig of carol's.
     sqlite.exec(`CREATE TABLE users (sub TEXT PRIMARY KEY, email TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', picture TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, last_seen INTEGER, admitted TEXT, beta INTEGER);
       CREATE TABLE station_members (workspace TEXT NOT NULL, station TEXT NOT NULL, name TEXT NOT NULL, emoji TEXT, icon TEXT, enrolled_at INTEGER NOT NULL, enrolled_by TEXT NOT NULL, rig INTEGER, PRIMARY KEY (workspace, station));
       INSERT INTO users (sub, email, created_at) VALUES ('bob', 'bob@example.test', 1), ('carol', 'carol@example.test', 1), ('dave', 'dave@example.test', 1);
       INSERT INTO station_members (workspace, station, name, enrolled_at, enrolled_by, rig) VALUES ('w1', 's1', 'a', 20, 'bob', NULL), ('w2', 's1', 'a', 10, 'bob', NULL), ('w1', 'r1', 'b', 30, 'carol', 1);`);
-    const db = new DirectoryDb({ storage: { sql } } as unknown as DurableObjectState, {} as Env);
+    const db = directoryDb(sqlite);
     const migrations = { freePlan() {}, stationMembers() {}, stationCapFloor() {} };
     initSchema(db, migrations);
     sqlite.exec("UPDATE users SET first_station_at = 99 WHERE sub = 'bob'");

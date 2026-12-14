@@ -26,6 +26,44 @@ export interface Asked { cache?: RequestCache; id: number; method: string; path:
 /** One request of the frame's, answered whole. */
 export interface Answer { status: number; headers: [string, string][]; body: Uint8Array }
 
+type BridgeOptions = {
+  call: Call;
+  station: string;
+  service: number;
+  serve?: () => ((asked: Asked) => Promise<Answer>) | undefined;
+  streams: boolean;
+};
+
+type PreviewWindow = { postMessage(message: unknown, targetOrigin: string, transfer: Transferable[]): void };
+
+/** Connect to each new document of the preview frame. A reload replaces the old bridge. */
+export function attachPreviewFrame(
+  frame: () => PreviewWindow | null | undefined,
+  origin: string,
+  nonce: string,
+  options: Omit<BridgeOptions, "streams">,
+  messages: Pick<EventTarget, "addEventListener" | "removeEventListener"> = window,
+): () => void {
+  let stop: (() => void) | undefined;
+  const onMessage = (event: Event) => {
+    const message = event as MessageEvent;
+    const peer = frame();
+    if (!peer || message.origin !== origin || message.source !== peer || message.data?.nonce !== nonce) return;
+    if (!fromPreview(message.data, "ready")) return;
+    stop?.();
+    const { port1, port2 } = new MessageChannel();
+    const streams = message.data.streams === true;
+    stop = bridge(port1, { ...options, streams });
+    peer.postMessage({ type: toPreview("port"), streams }, origin, [port2]);
+  };
+  messages.addEventListener("message", onMessage);
+  return () => {
+    messages.removeEventListener("message", onMessage);
+    stop?.();
+    stop = undefined;
+  };
+}
+
 /// Bytes the core gave as a buffer of their own, to hand on (transferred) to the frame.
 const owned = (bytes: Uint8Array | undefined): Uint8Array<ArrayBuffer> =>
   bytes === undefined ? new Uint8Array() : bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes as Uint8Array<ArrayBuffer> : bytes.slice();
@@ -37,8 +75,7 @@ const failure = (error: unknown) => t("web-main.preview.fetchFailed", { error: e
  * `serve` answers the requests here instead of the station (a visualization); `streams`: the frame takes answers as
  * they come and asks for sockets.
  */
-export function bridge(port: MessagePort, { call, station, service, serve, streams }:
-  { call: Call; station: string; service: number; serve?: () => ((asked: Asked) => Promise<Answer>) | undefined; streams: boolean }): () => void {
+export function bridge(port: MessagePort, { call, station, service, serve, streams }: BridgeOptions): () => void {
   // What is under way, by request id (`r<id>`) or socket (`s<sid>`): stopped when its page gives it up, or with the frame.
   const running = new Map<string, AbortController>();
   const cache = new PreviewCache();

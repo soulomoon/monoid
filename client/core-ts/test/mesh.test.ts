@@ -18,7 +18,7 @@ import { loadAddon, nodeIroh } from "../src/hosts/node-iroh.ts";
 import { holdLanguage, t } from "../src/i18n.ts";
 import type { BindOptions, Iroh, IrohConnection } from "../src/iroh.ts";
 import { onARelay, ONTO_MAX_MS, ADDRESSES_KEY, BULK_SLOW_BPS, clearlyBetter, CONNECT_TIMEOUT_MS, cost, DEVICE_KEY, DIRECT, DIRECT_HOLD_MAX_MS, EXPLORE_MS, FALLBACK_ONTO_GRACE_MS, fencedOf, HANDSHAKE_RESCUE_COOLDOWN_MS, HEDGE_DIAL_MS, HEDGE_FLOOR_MS, HEDGE_MAX_MS, HOT_RELAYS, HOT_SETTLE_MS, IDLE_HOT_RELAYS, IDLE_TICK_MS, KEEP_WAYS, LAN, lossPenaltyMs, MAIN_RECOVER_MS, Mesh, MIN_STAY_MS, PING_TIMEOUT_MS, PROBE_MS, RACE_GRACE_MS, REBIND_MS,
-  LONG_SLEEP_RECONNECT_RELAYS_MS, WAKE_PROBE_HEAD_START_MS, REDIAL_MAIN_MS, RELAY_QUALITY_KEY, RELAY_TOKEN_KEY, RENEW_MS, RETIRE_MS, SPEED_CRAWL_MIN_BYTES, SPEED_FRESH_MS, SPEED_KEPT_MS, SPEED_MIN_BYTES, SPEED_SAID_MS, SPEED_SLOW_KEPT_MS, SPEED_SLOW_MIN_BYTES, SPEED_SLOW_MIN_MS, TAILNET, TALLY_EVERY_MS, TICK_MS, WAKE_HEDGE_DIAL_MS, WOKEN_ANSWER_MIN_MS, type CredentialSource, type Link } from "../src/mesh.ts";
+  LONG_SLEEP_RECONNECT_RELAYS_MS, WAKE_PROBE_HEAD_START_MS, REDIAL_MAIN_MS, RELAY_QUALITY_KEY, RELAY_TOKEN_KEY, RENEW_MS, RETIRE_MS, SPEED_CRAWL_MIN_BYTES, SPEED_FRESH_MS, SPEED_KEPT_MS, SPEED_KEY, SPEED_MIN_BYTES, SPEED_SAID_MS, SPEED_SLOW_KEPT_MS, SPEED_SLOW_MIN_BYTES, SPEED_SLOW_MIN_MS, TAILNET, TALLY_EVERY_MS, TICK_MS, WAKE_HEDGE_DIAL_MS, WOKEN_ANSWER_MIN_MS, type CredentialSource, type Link } from "../src/mesh.ts";
 import { claimBy, lockClaim } from "../src/lock.ts";
 import { TRACES } from "../src/route.ts";
 import { keptFirst } from "../src/station/calls.ts";
@@ -149,6 +149,26 @@ function wireOf(s: Sim, mesh: Mesh) {
 }
 
 const network = (host: FakeHost) => new Wake(host.nowMs(), 0, true, false);
+
+sim("a wake that takes the network for changed tells the program once (onNetworkWake); a check, a short sleep or one station's wake does not", async (s) => {
+  let told = 0;
+  const mesh = await s.run(Mesh.make({ ...env(s), onNetworkWake: () => { told++; } }, []));
+  try {
+    const wake = async (w: Wake) => { s.wakes.wake(w); await s.time.pass(10); };
+    await wake(network(s.host));
+    assert.equal(told, 1, "another network");
+    await wake(new Wake(s.time.now(), LONG_SLEEP_RECONNECT_RELAYS_MS, false, false));
+    assert.equal(told, 2, "a sleep of LONG_SLEEP_RECONNECT_RELAYS_MS");
+    await wake(new Wake(s.time.now(), 0, false, true));
+    assert.equal(told, 3, "a retry");
+    await wake(new Wake(s.time.now(), 120_000, false, false));
+    await wake(new Wake(s.time.now(), 10_000, false, false));
+    await wake(new Wake(s.time.now(), 0, true, false, "ws/" + "ab".repeat(32)));
+    assert.equal(told, 3, "a short sleep, a check of the links or one station's wake leaves the links from before it alone");
+  } finally {
+    await s.run(mesh.close());
+  }
+});
 
 sim("an on-demand link holds a bulk body through EOF and reopens a released link", async (s) => {
   const relay = s.relay("https://192.0.2.1/");
@@ -616,7 +636,7 @@ sim("a_mesh_to_stations_is_given_what_the_mesh_said_itself", async (s) => {
   const { relayHandOn, ...given } = STATION_MESH;
   assert.deepEqual({ ...given, alpn: text(STATION_MESH.alpn) }, { alpn: "stillfail/admin/1", says: { protocol: 2 }, lookup: true, addressesKey: "station-addresses" });
   assert.equal(text(relayHandOn("ab", "h.p.s")), "stillfail-relay-delegate/1:ab:h.p.s");
-  assert.deepEqual(TRACES, { scope: "stillfail-core", own: "stillfail.", service: { name: "stillfail-native", os: "macos" } });
+  assert.deepEqual(TRACES, { scope: "stillfail-core", own: "stillfail.", service: { name: "stillfail-native", os: "macos" }, resource: { "stillfail.core_kind": "ts" } });
   const binds: BindOptions[] = [];
   const relay = s.relay("https://a.relay.test/");
   const station = await s.station();
@@ -632,7 +652,7 @@ sim("a_mesh_to_stations_is_given_what_the_mesh_said_itself", async (s) => {
   await s.until(() => s.host.storage.has("station-addresses"));
   assert.equal(text(s.host.storage.get("station-addresses")!), JSON.stringify({ [station.id()]: { lan: ["10.1.2.3:4567"], tailnet: [] } }));
   await s.until(() => (e.tracer.flush(), said.length > 0));
-  assert.deepEqual(said[0], { resource: { "service.name": "stillfail-native", "os.type": "macos" }, scope: "stillfail-core" });
+  assert.deepEqual(said[0], { resource: { "service.name": "stillfail-native", "os.type": "macos", "stillfail.core_kind": "ts" }, scope: "stillfail-core" });
   await close(s, station, mesh);
 });
 
@@ -3327,6 +3347,65 @@ sim("unmeasured_high_rtt_relay_loses_bulk_score_and_is_excluded_from_fast_bulk_l
   assert.equal(fallback.length, 1, "fallback must keep 1 best unmeasured way when no fast way exists");
   assert.equal(fallback[0]!.via(), high);
   await close(s, station, mesh);
+});
+
+/// A mesh whose kept speeds' writes are told to `writes` as they begin (each the JSON written), each taking 5 ms as a
+/// device's storage does.
+async function speedsMesh(s: Sim, writes: string[]) {
+  const host = new Proxy(s.host, {
+    get(target, p) {
+      if (p === "storageSet") {
+        return (key: string, bytes: Uint8Array) => {
+          if (key !== SPEED_KEY) return target.storageSet(key, bytes);
+          writes.push(new TextDecoder().decode(bytes));
+          return Effect.andThen(Effect.sleep(5), target.storageSet(key, bytes));
+        };
+      }
+      const v = Reflect.get(target, p, target);
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+  return s.run(Mesh.make({ ...env(s), host }, []));
+}
+
+sim("speeds_noted_in_a_burst_are_written_at_most_twice_the_last_write_whole", async (s) => {
+  const writes: string[] = [];
+  const mesh = await speedsMesh(s, writes);
+  const ids = Array.from({ length: 10 }, (_, i) => `w/${String(i).padStart(64, "a")}`);
+  for (const id of ids) mesh.noteSpeed(id, "https://r.relay.test/", SPEED_MIN_BYTES, 100);
+  await s.run(Effect.sleep(20));
+  assert.equal(writes.length, 2, `a burst of ${ids.length} written ${writes.length} times`);
+  assert.deepEqual(JSON.parse(writes[writes.length - 1]!), JSON.parse(new TextDecoder().decode(s.host.storage.get(SPEED_KEY)!)), "the last write is what is kept");
+  // (a speed after the burst settled is written again)
+  const before = writes.length;
+  mesh.noteSpeed(ids[0]!, "https://other.relay.test/", SPEED_MIN_BYTES, 100);
+  await s.run(Effect.sleep(20));
+  assert.equal(writes.length, before + 1, "written once more");
+  assert.ok(writes[writes.length - 1]!.includes("other.relay.test"));
+  await s.run(mesh.close());
+});
+
+sim("expired_speeds_are_swept_only_once_the_soonest_is_due", async (s) => {
+  const writes: string[] = [];
+  const mesh = await speedsMesh(s, writes);
+  const slow = `w/${"b".repeat(64)}`;
+  const fast = `w/${"c".repeat(64)}`;
+  const relay = "https://r.relay.test/";
+  mesh.noteSpeed(slow, relay, SPEED_MIN_BYTES, 2_000); // below BULK_SLOW_BPS: kept SPEED_SLOW_KEPT_MS
+  mesh.noteSpeed(fast, relay, SPEED_MIN_BYTES, 100);
+  const kept = () => JSON.parse(new TextDecoder().decode(s.host.storage.get(SPEED_KEY)!)) as Record<string, unknown>;
+  await s.until(() => s.host.storage.has(SPEED_KEY) && Object.keys(kept()).length === 2);
+  await s.run(Effect.sleep(SPEED_SLOW_KEPT_MS - 1_000));
+  mesh.noteSpeed(`w/${"d".repeat(64)}`, relay, SPEED_MIN_BYTES, 100);
+  await s.until(() => Object.keys(kept()).length === 3);
+  assert.ok(Object.keys(kept()).some((k) => k.includes("bbbb")), "the slow speed is kept until it expires");
+  assert.notEqual(mesh.speed(slow, relay), null);
+  await s.run(Effect.sleep(1_000));
+  assert.equal(mesh.speed(slow, relay), null, "expired");
+  mesh.noteSpeed(`w/${"e".repeat(64)}`, relay, SPEED_MIN_BYTES, 100);
+  await s.until(() => Object.keys(kept()).length === 3 && !Object.keys(kept()).some((k) => k.includes("bbbb")));
+  assert.notEqual(mesh.speed(fast, relay), null, "the fast speed is kept");
+  await s.run(mesh.close());
 });
 
 sim("bulk_timed_records_crawl_at_5s_8kib_and_penalizes_midstream_disconnect", async (s) => {

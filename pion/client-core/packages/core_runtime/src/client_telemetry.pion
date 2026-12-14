@@ -16,10 +16,12 @@ struct ClientTelemetry {
   mut retry : Int64
   mut unsent : Array[base_codec::Json]
   mut sending : Option[effect::Fiber[Unit]]
+  /// The core thread's latest steps, so a chat's opening can say what held it while it waited (`core_steps.pion`).
+  steps : CoreSteps
 }
 
 fn ClientTelemetry::new() -> ClientTelemetry {
-  ClientTelemetry::{ generation: 0L, due: None, retry: 0L, unsent: [], sending: None }
+  ClientTelemetry::{ generation: 0L, due: None, retry: 0L, unsent: [], sending: None, steps: CoreSteps::new() }
 }
 
 fn ClientTelemetry::clear(t : ClientTelemetry, generation : Int64) -> Unit {
@@ -70,7 +72,10 @@ fn otlp_span(span : base_codec::Json) -> base_codec::Json {
 
 fn client_otlp_batch(sess : RuntimeSession, spans : Array[base_codec::Json]) -> (Bytes, Int) {
   let web = sess.core.device_app == "web"
-  let attrs = [otlp_attribute("service.name", base_codec::json_str(if web { "stillfail-web" } else { "stillfail-native" }))]
+  let attrs = [
+    otlp_attribute("service.name", base_codec::json_str(if web { "stillfail-web" } else { "stillfail-native" })),
+    otlp_attribute("stillfail.core_kind", base_codec::json_str("pion")),
+  ]
   let os = if web { "browser" } else { sess.core.device_os }
   if os != "" {
     attrs.push(otlp_attribute("os.type", base_codec::json_str(os)))
@@ -291,17 +296,80 @@ fn client_startup_step(sess : RuntimeSession, key : String, spent : Int64) -> Un
 }
 
 struct ChatOpeningTrace {
+  read_parent : Option[sync::ChatOpenReadParent]
+  holders : protocol::SubOrder
   span : mesh::Span
   generation : Int64
   mut computes : Int64
   mut work_ms : Int64
+  /// Of its turns: the core thread's CPU time (beside `work_ms`, the clock's: what is not CPU was waited), and the
+  /// statements asked and the µs they took (`sql::statements`: every statement asked of the shell, any database's, not
+  /// the account's database's alone).
+  mut cpu_us : Int64
+  /// Whether the thread's CPU time was known at each turn's ends (`pion_core_thread_cpu_us` -1: not; `cpu_ms` unsaid).
+  mut cpu_known : Bool
+  mut sql_n : Int64
+  mut sql_us : Int64
+  /// The core it is made by: where its time went is read of it as it ends (`spent`, `md_fresh_chars`).
+  core : sync::ClientCore
+  /// What the core had spent on each part (µs) and read afresh of Markdown as it began (`store.ts` `spentFrom`, `mdFrom`).
+  spent_from : Map[String, Int64]
+  /// The statements each part had asked as it began (`spent_sql_now`).
+  sql_from : Map[String, Int64]
+  md_from : Int64
+  /// How much Markdown it had read, kept and typeset as it began (`spent_counts`).
+  counts_from : Map[String, Int64]
+}
+
+/// Where the core's time went while a chat opened, by part (`store.ts` `spentSince`): this chat's making and whatever
+/// else ran meanwhile, each part that took half a millisecond or more; and the Markdown read afresh meanwhile.
+fn chat_open_trace_spent(t : ChatOpeningTrace) -> Unit {
+  let now = t.core.spent_now()
+  for part in now.keys() {
+    let us = now.get(part).unwrap_or(0L) - t.spent_from.get(part).unwrap_or(0L)
+    if us >= 500L {
+      (t.span.own_fn)("ms." + part, mesh::SpanValue::Int((us + 500L) / 1000L))
+    }
+  }
+  (t.span.own_fn)("md_chars", mesh::SpanValue::Int(t.core.md_fresh_chars() - t.md_from))
+  // (how much of what its Markdown parts did: rows and bytes of `md_kept` read, trees read of them, formulas typeset)
+  let counts = t.core.spent_counts()
+  for k in counts.keys() {
+    let n = counts.get(k).unwrap_or(0L) - t.counts_from.get(k).unwrap_or(0L)
+    if n > 0L {
+      (t.span.own_fn)("n." + k, mesh::SpanValue::Int(n))
+    }
+  }
+  // (the largest single tree it read: what one message alone cost it)
+  let most = t.core.md_tree_max()
+  if most > 0L {
+    (t.span.own_fn)("n.md.tree_max_bytes", mesh::SpanValue::Int(most))
+  }
+  // (the statements each part asked)
+  let sql_now = t.core.spent_sql_now()
+  for k in sql_now.keys() {
+    let n = sql_now.get(k).unwrap_or(0L) - t.sql_from.get(k).unwrap_or(0L)
+    if n > 0L {
+      (t.span.own_fn)("n.sql." + k, mesh::SpanValue::Int(n))
+    }
+  }
+  // (what its view's making, its making and its answer took beyond their parts: `chat_rests`)
+  let part = fn(k : String) -> Int64 { now.get(k).unwrap_or(0L) - t.spent_from.get(k).unwrap_or(0L) }
+  for r in chat_rests(part) {
+    if r.1 >= 500L { (t.span.own_fn)(r.0, mesh::SpanValue::Int((r.1 + 500L) / 1000L)) }
+  }
 }
 
 fn chat_open_trace_finish(trace : Option[ChatOpeningTrace], failed : Bool, cancelled : Bool = false) -> Unit {
   match trace {
     Some(t) => {
+      match t.read_parent { Some(p) => p.retire(); None => () }
       (t.span.own_fn)("computes", mesh::SpanValue::Int(t.computes))
       (t.span.own_fn)("work_ms", mesh::SpanValue::Int(t.work_ms))
+      if t.cpu_known && t.computes > 0L { (t.span.own_fn)("cpu_ms", mesh::SpanValue::Int((t.cpu_us + 500L) / 1000L)) }
+      (t.span.own_fn)("n.sql", mesh::SpanValue::Int(t.sql_n))
+      (t.span.own_fn)("ms.sql", mesh::SpanValue::Int((t.sql_us + 500L) / 1000L))
+      chat_open_trace_spent(t)
       if failed { (t.span.fail_fn)() }
       if cancelled { (t.span.own_fn)("cancelled", mesh::SpanValue::Flag(true)) }
       (t.span.end_fn)()
@@ -309,3 +377,56 @@ fn chat_open_trace_finish(trace : Option[ChatOpeningTrace], failed : Bool, cance
     None => ()
   }
 }
+
+/// Where a turn of the core's thread began, beside its clock: the thread's CPU time and the statements asked so far.
+struct TurnMark {
+  cpu_us : Int64
+  sql_n : Int64
+  sql_us : Int64
+}
+
+fn turn_mark(sess : RuntimeSession) -> TurnMark {
+  let t = sql::statements(sess.sh)
+  TurnMark::{ cpu_us: pion_core_thread_cpu_us(), sql_n: t.calls, sql_us: t.us }
+}
+
+/// A turn of a chat's opening, begun at `began` (`mark`), ended at `now`: counted in `t`.
+fn ChatOpeningTrace::took(self : ChatOpeningTrace, sess : RuntimeSession, now : Int64, began : Int64, mark : TurnMark) -> Unit {
+  let ge0 = fn(x : Int64) -> Int64 { if x > 0L { x } else { 0L } }
+  self.computes += 1L
+  self.work_ms += now - began
+  let cpu = pion_core_thread_cpu_us()
+  if cpu < 0L || mark.cpu_us < 0L { self.cpu_known = false } else { self.cpu_us += ge0(cpu - mark.cpu_us) }
+  let t = sql::statements(sess.sh)
+  self.sql_n += ge0(t.calls - mark.sql_n)
+  self.sql_us += ge0(t.us - mark.sql_us)
+}
+
+/// What `chat.project` holds beside the view's own making, none within another: the Markdown it read itself
+/// (`chat.project.md`: what it read, parsed and typeset, formulas among them, less what its parts read), the reads it
+/// was made with and what they read. The Markdown read as its entries were (`md_kept` preloaded) is `chat.entries`'.
+let CHAT_PROJECT_PARTS : Array[String] = [
+  "chat.project.md", "chat.project.reads", "chat.project.agents", "chat.project.people", "chat.project.notices",
+  "chat.project.elsewhere",
+]
+
+/// What a chat's projection, its making and its answer took beyond their parts, `part` what each part took: each whole
+/// less its parts, which lie within it and none within another.
+fn chat_rests(part : (String) -> Int64) -> Array[(String, Int64)] {
+  let less = fn(whole : String, parts : Array[String]) -> Int64 {
+    let mut r = part(whole)
+    for p in parts { r = r - part(p) }
+    r
+  }
+  [
+    ("ms.chat.project_rest", less("chat.project", CHAT_PROJECT_PARTS)),
+    ("ms.chat.make_rest", less("chat.make", CHAT_MAKE_PARTS)),
+    ("ms.chat.answer_rest", less("chat.answer", ["chat.make", "chat.tabs", "chat.shape"])),
+  ]
+}
+
+/// The parts of `chat.make`, one after another (`chat.opened` within `chat.with_opened`).
+let CHAT_MAKE_PARTS : Array[String] = [
+  "chat.gate", "chat.sync", "chat.entries", "chat.overview", "chat.project", "chat.draw", "chat.with_opened",
+  "chat.cards", "chat.share", "chat.agents", "chat.station", "chat.attend",
+]

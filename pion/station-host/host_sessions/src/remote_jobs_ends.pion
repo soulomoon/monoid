@@ -8,19 +8,20 @@ import "station_sessions_host"
 import "station_sys"
 
 // Off-actor `store.jobsEnds` reader for `#remote` (`jobs/remote.ts` `readJobsEnds`).
-// Runs SQLite reads on a dedicated `PRAGMA query_only = ON` connection inside `WaitPool`
-// and overlays live in-memory `JobManager` entries back on the sessions actor.
+// Runs SQLite reads on the members' read lane's `query_only` connection (slow queue; a rig's on its wait pool)
+// and overlays live in-memory `JobManager` entries back on the sessions actor with zero actor-thread SQL.
 
 struct RemoteJobsEndsJob {
   id : Int64
   db_path : String
-  ids : Array[String]
+  ids : ImmArray[String]
+  with_notices : Bool
   box : host_runtime::Mailbox[Request]
 }
 
 struct RemoteJobsEndsDesk {
   mut waits : Option[WaitPool]
-  waiters : Map[Int64, (Array[String], (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit)]
+  waiters : Map[Int64, (Array[String], Bool, (Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit)]
   mut next : Int64
 }
 
@@ -48,34 +49,29 @@ fn extract_jobs_ends_ids(ids_json : base_codec::Json) -> Array[String] {
   out
 }
 
-fn query_remote_jobs_ends_db(db : sql_db::Db, ids : Array[String]) -> Result[base_codec::Json, String] {
+fn query_remote_jobs_ends_db(db : sql_db::Db, ids : Array[String], with_notices : Bool = false) -> Result[base_codec::Json, String] {
   let id_jsons : Array[base_codec::Json] = []
   for id in ids { id_jsons.push(base_codec::json_str(id)) }
-  match readops_core::jobs_ends(db, base_codec::json_obj([("ids", base_codec::json_arr(id_jsons))])) {
+  let args = if with_notices {
+    base_codec::json_obj([("ids", base_codec::json_arr(id_jsons)), ("withNotices", base_codec::json_bool(true))])
+  } else {
+    base_codec::json_obj([("ids", base_codec::json_arr(id_jsons))])
+  }
+  match readops_core::jobs_ends(db, args) {
     Ok(v) => Ok(v)
     Err(e) => Err(readops_core::read_error_message(e))
   }
 }
 
-fn query_remote_jobs_ends_ro(db_path : String, ids : Array[String]) -> Result[base_codec::Json, String] {
-  if ids.length() == 0 { return Ok(base_codec::json_obj([])) }
-  let ro = match sql_db::Db::attach(db_path, wait_ms=250) {
-    Ok(d) => d
-    Err(e) => return Err(e.message)
-  }
-  match ro.exec("PRAGMA query_only = ON;") {
-    Ok(_) => ()
-    Err(e) => {
-      let _ = ro.close()
-      return Err(e.message)
-    }
-  }
-  let res = query_remote_jobs_ends_db(ro, ids)
-  let _ = ro.close()
-  res
-}
-
-fn overlay_jobs_ends(db_json : base_codec::Json, jobs : station_jobs::JobManager, ids : Array[String]) -> base_codec::Json {
+// Pure in-memory overlay on the sessions actor: overlays `state` and `endedAt` from `JobManager` while
+// preserving the off-actor DB `notices` array (never touches SQLite on the actor thread, even when
+// `JobManager::relaunch` has loaded thousands of recently-finished jobs into memory).
+fn overlay_jobs_ends(
+  db_json : base_codec::Json,
+  jobs : station_jobs::JobManager,
+  ids : Array[String],
+  with_notices : Bool = false,
+) -> base_codec::Json {
   match db_json {
     base_codec::Json::Obj(pairs) => {
       let merged : Array[(String, base_codec::Json)] = []
@@ -87,10 +83,25 @@ fn overlay_jobs_ends(db_json : base_codec::Json, jobs : station_jobs::JobManager
       for id in ids {
         match jobs.get(id) {
           Some(j) => {
-            let entry = base_codec::json_obj([
-              ("state", base_codec::json_str(state_name(j.state))),
-              ("endedAt", opt_i64(j.ended_at)),
-            ])
+            let entry = if with_notices {
+              let notices_json = match at.get(id) {
+                Some(idx) => match base_codec::json_get(merged[idx].1, "notices") {
+                  Some(base_codec::Json::Arr(ns)) => base_codec::json_arr(ns)
+                  _ => base_codec::json_arr([])
+                }
+                None => base_codec::json_arr([])
+              }
+              base_codec::json_obj([
+                ("state", base_codec::json_str(state_name(j.state))),
+                ("endedAt", opt_i64(j.ended_at)),
+                ("notices", notices_json),
+              ])
+            } else {
+              base_codec::json_obj([
+                ("state", base_codec::json_str(state_name(j.state))),
+                ("endedAt", opt_i64(j.ended_at)),
+              ])
+            }
             match at.get(id) {
               Some(idx) => merged[idx] = (id, entry)
               None => {
@@ -112,31 +123,59 @@ fn remote_store_jobs_ends(
   db : sql_db::Db,
   jobs : station_jobs::JobManager,
   ids_json : base_codec::Json,
+  with_notices : Bool = false,
 ) -> Result[base_codec::Json, String] {
   let ids = extract_jobs_ends_ids(ids_json)
   if ids.length() == 0 { return Ok(base_codec::json_obj([])) }
-  let raw = match query_remote_jobs_ends_db(db, ids) {
+  let raw = match query_remote_jobs_ends_db(db, ids, with_notices=with_notices) {
     Ok(v) => v
     Err(e) => return Err(e)
   }
-  Ok(overlay_jobs_ends(raw, jobs, ids))
+  Ok(overlay_jobs_ends(raw, jobs, ids, with_notices=with_notices))
 }
 
 fn RemoteJobsEndsJob::run_with(
   self : RemoteJobsEndsJob,
   lookup : (Array[String]) -> Result[base_codec::Json, String],
 ) -> Unit {
-  let res = match lookup(self.ids) {
+  let res = match lookup(self.ids.to_array()) {
     Ok(v) => Ok(base_codec::json_stringify(v))
     Err(e) => Err(e)
   }
   if self.box.send(Request::RemoteJobsEndsDone(self.id, res)) { wake() }
 }
 
+// On a wait pool's thread, a connection of its own (a rig's).
 fn RemoteJobsEndsJob::run(self : RemoteJobsEndsJob) -> Unit {
   let db_path = self.db_path
+  let with_notices = self.with_notices
   self.run_with(fn(ids : Array[String]) -> Result[base_codec::Json, String] {
-    query_remote_jobs_ends_ro(db_path, ids)
+    if ids.length() == 0 { return Ok(base_codec::json_obj([])) }
+    let ro = match sql_db::Db::attach(db_path, wait_ms=250) { Ok(d) => d; Err(e) => return Err(e.message) }
+    let res = match ro.exec("PRAGMA query_only = ON;") {
+      Ok(_) => query_remote_jobs_ends_db(ro, ids, with_notices=with_notices)
+      Err(e) => Err(e.message)
+    }
+    ro.close()
+    res
+  })
+}
+
+// On the members' read lane's connection (`LaneJob::JobsEnds`).
+fn RemoteJobsEndsJob::run_on(self : RemoteJobsEndsJob, conn : ReadConn) -> Unit {
+  let with_notices = self.with_notices
+  self.run_with(fn(ids : Array[String]) -> Result[base_codec::Json, String] {
+    if ids.length() == 0 { return Ok(base_codec::json_obj([])) }
+    if READ_INDEXES_MADE.load() == 0 {
+      match active_read_index_builder_for(conn.file()) {
+        Some(b) if b.started.load() != 0 => match b.prepare_read_indexes(host_runtime::CancelToken::new()) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        _ => ()
+      }
+    }
+    query_remote_jobs_ends_db(conn.db, ids, with_notices=with_notices)
   })
 }
 
@@ -158,18 +197,24 @@ fn RemoteJobsEndsDesk::start(
     reply(Ok(base_codec::json_obj([])))
     return
   }
+  let with_notices = match arg(args, 2) {
+    Bool(true) => true
+    _ => false
+  }
   match self.waits {
     Some(waits) => {
       self.next += 1L
       let req_id = self.next
-      self.waiters.set(req_id, (ids, reply))
-      let job = RemoteJobsEndsJob::{ id: req_id, db_path: data + "/stillfail.db", ids: ids, box: box }
-      if !waits.submit(Job::RemoteJobsEnds(job)) {
+      self.waiters.set(req_id, (ids, with_notices, reply))
+      let job = RemoteJobsEndsJob::{ id: req_id, db_path: data + "/stillfail.db", ids: ids.to_imm(), with_notices: with_notices, box: box }
+      // (a full station's on its members' read lane, a rig's on its wait pool)
+      let taken = match member_read_lane_for(data) { Some(l) => l.submit(LaneJob::JobsEnds(job), quiet=true); None => waits.submit(Job::RemoteJobsEnds(job)) }
+      if !taken {
         self.waiters.remove(req_id)
         reply(Err(rpc_err("the station is busy; ask again shortly")))
       }
     }
-    None => match remote_store_jobs_ends(db, jobs, arg(args, 0)) {
+    None => match remote_store_jobs_ends(db, jobs, arg(args, 0), with_notices=with_notices) {
       Ok(res) => reply(Ok(res))
       Err(msg) => reply(Err(rpc_err(msg)))
     }
@@ -183,11 +228,11 @@ fn RemoteJobsEndsDesk::finish(
   res : Result[String, String],
 ) -> Unit {
   match self.waiters.get(req_id) {
-    Some((ids, done)) => {
+    Some((ids, with_notices, done)) => {
       self.waiters.remove(req_id)
       match res {
         Ok(raw) => match base_codec::json_parse(raw) {
-          Ok(db_json) => done(Ok(overlay_jobs_ends(db_json, jobs, ids)))
+          Ok(db_json) => done(Ok(overlay_jobs_ends(db_json, jobs, ids, with_notices=with_notices)))
           Err(e) => done(Err(rpc_err("invalid jobsEnds payload: " + e)))
         }
         Err(msg) => done(Err(rpc_err(msg)))
@@ -200,7 +245,7 @@ fn RemoteJobsEndsDesk::finish(
 fn RemoteJobsEndsDesk::close(self : RemoteJobsEndsDesk) -> Unit {
   for req_id in self.waiters.keys() {
     match self.waiters.get(req_id) {
-      Some((_, done)) => {
+      Some((_, _, done)) => {
         self.waiters.remove(req_id)
         done(Err(rpc_err("station stopping")))
       }

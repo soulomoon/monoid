@@ -1,0 +1,531 @@
+// Regression and semantic-equivalence tests for Wave #14 steady-state `vault_took_station` optimizations:
+// zero redundant crypto verification, zero false-dirty serialization, O(V+I)/O(I) item merging, and
+// preservation of all security boundaries (including `extraBoxes`/`extraAsks` promotion and `before` settling).
+import "base_codec"
+import "effect"
+import "form"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "vault_core"
+
+fn vss_pad3(n : Int) -> String {
+  if n < 10 {
+    "00" + n.to_string()
+  } else if n < 100 {
+    "0" + n.to_string()
+  } else {
+    n.to_string()
+  }
+}
+
+fn vss_vid(n : Int) -> String {
+  "v_01J00000000000000000000" + vss_pad3(n)
+}
+
+fn vss_iid(n : Int) -> String {
+  "i_01J00000000000000000000" + vss_pad3(n)
+}
+
+fn vss_roster(core : ClientCore, n_members : Int) -> Unit {
+  let members : Array[base_codec::Json] = [
+    base_codec::json_obj([
+      ("sub", base_codec::json_str("u-alice")),
+      ("email", base_codec::json_str("alice@example.com")),
+      ("name", base_codec::json_str("Alice")),
+      ("role", base_codec::json_str("owner")),
+    ]),
+  ]
+  for m in 0..<n_members {
+    let sub = "u-mem-" + vss_pad3(m)
+    members.push(base_codec::json_obj([
+      ("sub", base_codec::json_str(sub)),
+      ("email", base_codec::json_str(sub + "@example.com")),
+      ("name", base_codec::json_str("Member " + m.to_string())),
+      ("role", base_codec::json_str(if m == 0 { "admin" } else { "member" })),
+    ]))
+  }
+  let view = base_codec::json_obj([
+    ("id", base_codec::json_str(LW_WS)),
+    ("name", base_codec::json_str("Team")),
+    ("locked", base_codec::json_bool(false)),
+    ("members", base_codec::json_arr(members)),
+    ("stations", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str(LW_ST)), ("name", base_codec::json_str(LW_ST))]),
+    ])),
+  ])
+  let _ = core.db.run(sql_workspace_put(), params=[
+    base_codec::json_str(LW_WS),
+    base_codec::json_str(base_codec::json_stringify(view)),
+    base_codec::json_int64(1000L),
+  ])
+}
+
+fn vss_vault(vid : String, sign : Bytes, cert : base_codec::Json, key : Bytes, epoch : Int64, seq : Int64, members : Array[String]) -> base_codec::Json {
+  let ctx = vault_core::key_context(LW_WS, vid, epoch)
+  let box_pub = vj_text(cert, "box")
+  let wrapped = match vault_core::try_seal_with(box_pub, key, ctx, lw_seed(414)) {
+    Some(w) => w
+    None => panic("seal")
+  }
+  let ms : Array[base_codec::Json] = []
+  for m in members {
+    ms.push(base_codec::json_str(m))
+  }
+  let body = base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", base_codec::json_str(LW_WS)),
+    ("id", base_codec::json_str(vid)),
+    ("seq", base_codec::json_int64(seq)),
+    ("scope", base_codec::json_str("workspace")),
+    ("owner", base_codec::json_str("u-alice")),
+    ("name", base_codec::json_str("Vault " + vid)),
+    ("members", base_codec::json_arr(ms)),
+    ("epoch", base_codec::json_int64(epoch)),
+    ("keys", base_codec::json_arr([
+      base_codec::json_obj([("cert", cert), ("wrapped", base_codec::json_str(wrapped))]),
+    ])),
+    ("at", base_codec::json_int(500)),
+  ])
+  match vault_core::sign_record(sign, vault_core::tag_vault, codec_to_form(body)) {
+    Ok(s) => form_to_codec(s)
+    Err(e) => panic(e)
+  }
+}
+
+fn vss_item(vid : String, iid : String, sign : Bytes, key : Bytes, version : Int64, epoch : Int64, secret : String) -> base_codec::Json {
+  let plain = ("{\"kind\":\"token\",\"name\":\"Tok\",\"fields\":{\"value\":\"" + secret + "\"}}").to_bytes()
+  let ct = match vault_core::encrypt_with(key, plain, vault_core::item_context(LW_WS, vid, iid, version, epoch), lw_seed(416).slice(0, 12)) {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  let body = base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    ("ws", base_codec::json_str(LW_WS)),
+    ("vault", base_codec::json_str(vid)),
+    ("id", base_codec::json_str(iid)),
+    ("version", base_codec::json_int64(version)),
+    ("epoch", base_codec::json_int64(epoch)),
+    ("ct", base_codec::json_str(ct)),
+    ("at", base_codec::json_int(501)),
+  ])
+  match vault_core::sign_record(sign, vault_core::tag_item, codec_to_form(body)) {
+    Ok(s) => form_to_codec(s)
+    Err(e) => panic(e)
+  }
+}
+
+fn vss_read_station(core : ClientCore) -> Unit {
+  let mut done = 0
+  core.vault_read_station_k(vt_addr(), true, fn() -> Unit { done += 1 })
+  let _ = core.rt.run_ready()
+  vt_must(done == 1, "station read completes")
+}
+
+fn vss_build_scale_world(rt : effect::Runtime) -> (ClientCore, VtStation) {
+  vss_build_world_of(rt, sqlite_shell::SqliteShell::new(rt), 20)
+}
+
+/// The world of `vss_build_scale_world` with `n_vaults` vaults (each of 6 items, an ask, a join and its dismissal) on `s`.
+fn vss_build_world_of(rt : effect::Runtime, s : sqlite_shell::SqliteShell, n_vaults : Int) -> (ClientCore, VtStation) {
+  let st = VtStation::new()
+  let core = vjm_open(rt, s, st)
+  vss_roster(core, 12)
+  let k = lw_keys()
+  let alice_dev = lw_pub_hex(k.a1_base)
+  let alice_cert = vs_cert(k.a1_sign, alice_dev, 41, 100)
+  core.vault.box = Some(Some(vs_box_of(41)))
+  st.boxes.push(alice_cert)
+
+  let chains_fs : Array[(String, base_codec::Json)] = []
+  let roles_fs : Array[(String, base_codec::Json)] = []
+  let mem_subs : Array[String] = []
+  let mem_devs : Array[String] = []
+  let mem_signs : Array[Bytes] = []
+
+  for m in 0..<12 {
+    let sub = "u-mem-" + vss_pad3(m)
+    let p_seed = lw_seed(700 + m * 4)
+    let d1_base = lw_pub_hex(lw_seed(701 + m * 4))
+    let d1_sign = lw_seed(702 + m * 4)
+    let d2_base = lw_pub_hex(lw_seed(703 + m * 4))
+    let d2_sign = lw_seed(750 + m * 4)
+    let g = lw_entry(p_seed, "person:" + sub, 0, None, 10.0, "genesis", form::Json::Obj([
+      ("sub", lw_s(sub)),
+      ("device", form::Json::Obj([
+        ("id", lw_s(d1_base)),
+        ("label", lw_s("Laptop")),
+        ("key", lw_s(ed25519_key_id(p_seed))),
+        ("sign_key", lw_s(ed25519_key_id(d1_sign))),
+      ])),
+    ]))
+    let e1 = lw_entry(p_seed, "person:" + sub, 1, Some(lw_hash(g)), 20.0, "device", form::Json::Obj([
+      ("id", lw_s(d2_base)),
+      ("label", lw_s("Phone")),
+      ("key", lw_s(ed25519_key_id(d2_sign))),
+      ("sign_key", lw_s(ed25519_key_id(d2_sign))),
+    ]))
+    chains_fs.push((sub, lw_codec([g, e1])))
+    roles_fs.push((sub, base_codec::json_str(if m == 0 { "admin" } else { "member" })))
+    st.boxes.push(vs_cert(d1_sign, d1_base, 800 + m * 2, 200 + m))
+    st.boxes.push(vs_cert(d2_sign, d2_base, 801 + m * 2, 201 + m))
+    mem_subs.push(sub)
+    mem_devs.push(d1_base)
+    mem_signs.push(d1_sign)
+  }
+  st.boxes_more.push(("chains", base_codec::json_obj(chains_fs)))
+  st.boxes_more.push(("roles", base_codec::json_obj(roles_fs)))
+
+  let vkey = lw_seed(642)
+  let mut iid_seq = 1
+  for vi in 1..=n_vaults {
+    let vid = vss_vid(vi)
+    let v = vss_vault(vid, k.a1_sign, alice_cert, vkey, 1L, 1L, ["u-alice", mem_subs[0]])
+    st.vaults.set(vid, v)
+    for _ in 0..<6 {
+      let iid = vss_iid(iid_seq)
+      iid_seq += 1
+      let it = vss_item(vid, iid, k.a1_sign, vkey, 1L, 1L, "sec-" + iid)
+      st.items.set(vid + "/" + iid, it)
+    }
+    let ask = vs_signed(mem_signs[0], vault_core::tag_ask, [
+      ("v", form::Json::Num(1.0)),
+      ("ws", lw_s(LW_WS)),
+      ("vault", lw_s(vid)),
+      ("device", lw_s(mem_devs[0])),
+      ("box", lw_s(vs_box_of(800))),
+      ("at", form::Json::Num((300 + vi).to_double())),
+    ])
+    st.asks.push(ask)
+    let joiner_idx = (vi % 11) + 1
+    let join = vs_signed(mem_signs[joiner_idx], vault_core::tag_join, [
+      ("v", form::Json::Num(1.0)),
+      ("ws", lw_s(LW_WS)),
+      ("vault", lw_s(vid)),
+      ("sub", lw_s(mem_subs[joiner_idx])),
+      ("device", lw_s(mem_devs[joiner_idx])),
+      ("box", lw_s(vs_box_of(800 + joiner_idx * 2))),
+      ("state", lw_s("pending")),
+      ("at", form::Json::Num((400 + vi).to_double())),
+    ])
+    st.joins.push(join)
+    let dismiss = vs_signed(k.a1_sign, vault_core::tag_join_dismiss, [
+      ("v", form::Json::Num(1.0)),
+      ("ws", lw_s(LW_WS)),
+      ("vault", lw_s(vid)),
+      ("sub", lw_s(mem_subs[joiner_idx])),
+      ("upTo", form::Json::Num((350 + vi).to_double())),
+      ("at", form::Json::Num((351 + vi).to_double())),
+    ])
+    st.dismisses.push(dismiss)
+  }
+  st.requests.push(vs_request("r_steady_1", vss_vid(1), vss_iid(1), []))
+
+  // Two cold syncs: first ingests memberChains; second ingests joins signed by those newly learned member chains.
+  vss_read_station(core)
+  vss_read_station(core)
+  (core, st)
+}
+
+test "vault_sync_steadystate: realistic scale steady-state does 0 DB writes and 0 redundant crypto verifies" {
+  let rt = effect::Runtime::new()
+  let (core, _st) = vss_build_scale_world(rt)
+
+  // Verify all 8 record categories populated on initial cold sync.
+  let h0 = vjm_held(core)
+  vt_must(h0.map("memberChains").length() == 12, "12 member chains held")
+  vt_must(h0.map("boxes").length() == 25, "25 boxes held")
+  vt_must(h0.map("vaults").length() == 20, "20 vaults held")
+  vt_must(h0.map("asks").length() == 20, "20 asks held")
+  vt_must(h0.map("joins").length() == 20, "20 joins held")
+  vt_must(h0.map("joinDismisses").length() == 20, "20 dismisses held")
+  vt_must(h0.map("requests").length() == 1, "1 pending request held")
+  let mut total_items = 0
+  for vi in 1..<21 {
+    total_items += core.vault_items_or_none(LW_WS, vss_vid(vi)).length()
+  }
+  vt_must(total_items == 120, "120 items held across 20 vaults")
+
+  let verifies = [0]
+  core.set_vault_verification(None, vault_core::HostCheck::{
+    check: fn(_alg : String, _key : Bytes, _sig : Bytes, _msg : Bytes) -> Option[Bool] {
+      verifies[0] += 1
+      None
+    },
+  })
+  // Warm up lock view once after installing HostCheck.
+  let _ = core.vault_lock_of(LW_WS)
+  verifies[0] = 0
+
+  let gen_before = core.db.table_generation("workspace_pref")
+  for _ in 0..<7 {
+    vss_read_station(core)
+  }
+  let gen_after = core.db.table_generation("workspace_pref")
+  vt_must(gen_after == gen_before, "7 steady-state syncs must do 0 workspace_pref writes, got " + (gen_after - gen_before).to_string())
+  vt_must(verifies[0] == 0, "7 warm steady-state syncs must do 0 host verifies, got " + verifies[0].to_string())
+
+  // Clear in-memory signature verification cache, warm only personal_lock_cache (lock view),
+  // then run steady-state sync: all 12 memberChains, 25 boxes, 20 vaults, 120 items, 20 asks,
+  // 20 joins, 20 dismisses do 0 merge verifies (only `vault_box_for` checks this device's own cert once = 1).
+  core.lock_writes.verified.forget_here()
+  let _ = core.vault_lock_of(LW_WS)
+  verifies[0] = 0
+  vss_read_station(core)
+  vt_must(verifies[0] <= 1, "steady-state sync after signature-cache clear must do <=1 verify (own box_for), got " + verifies[0].to_string())
+  vt_must(core.db.table_generation("workspace_pref") == gen_before, "still 0 workspace_pref writes")
+  core.stop()
+}
+
+/// What `ran` says from `from` on: statements, those that write, and transactions begun or ended.
+fn vss_tally(ran : Array[String], from : Int) -> (Int, Int, Int) {
+  let mut writes = 0
+  let mut txns = 0
+  for i in from..<ran.length() {
+    let head = ran[i].trim()
+    if head.starts_with("INSERT") || head.starts_with("UPDATE") || head.starts_with("DELETE") || head.starts_with("REPLACE") {
+      writes += 1
+    } else if head.starts_with("BEGIN") || head.starts_with("COMMIT") || head.starts_with("SAVEPOINT") || head.starts_with("RELEASE") {
+      txns += 1
+    }
+  }
+  (ran.length() - from, writes, txns)
+}
+
+test "vault_sync_steadystate: at 1x and 3x the vaults a steady read verifies nothing, writes nothing and asks as many statements" {
+  let asked : Array[Int] = []
+  for n in [20, 60] {
+    let rt = effect::Runtime::new()
+    let s = sqlite_shell::SqliteShell::new(rt)
+    let (core, _st) = vss_build_world_of(rt, s, n)
+    let mut items = 0
+    for vi in 1..=n {
+      items += core.vault_items_or_none(LW_WS, vss_vid(vi)).length()
+    }
+    vt_must(items == 6 * n, n.to_string() + " vaults: every item held")
+    let verifies = [0]
+    core.set_vault_verification(None, vault_core::HostCheck::{
+      check: fn(_alg : String, _key : Bytes, _sig : Bytes, _msg : Bytes) -> Option[Bool] {
+        verifies[0] += 1
+        None
+      },
+    })
+    let _ = core.vault_lock_of(LW_WS)
+    vss_read_station(core)
+    verifies[0] = 0
+    let gen_before = core.db.table_generation("workspace_pref")
+    let mut per_read = -1
+    for _ in 0..<3 {
+      let from = s.ran.length()
+      vss_read_station(core)
+      let (statements, writes, txns) = vss_tally(s.ran, from)
+      vt_must(writes == 0, n.to_string() + " vaults: a steady read writes nothing, wrote " + writes.to_string())
+      vt_must(txns == 0, n.to_string() + " vaults: a steady read begins and commits nothing, " + txns.to_string())
+      vt_must(per_read < 0 || statements == per_read, n.to_string() + " vaults: each steady read asks as many statements")
+      per_read = statements
+    }
+    vt_must(verifies[0] == 0, n.to_string() + " vaults: steady reads verify nothing, verified " + verifies[0].to_string())
+    vt_must(core.db.table_generation("workspace_pref") == gen_before, n.to_string() + " vaults: nothing of the vault written")
+    asked.push(per_read)
+    core.stop()
+    s.dispose()
+  }
+  vt_must(asked[1] == asked[0], "a steady read asks as many statements at 60 vaults as at 20: " + asked[0].to_string() + " → " + asked[1].to_string())
+}
+
+test "vault_sync_steadystate: VaultHeldEdit put/set_in keep dirty=false on identical values and dirty=true on real edits" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let core = vjm_open(rt, sqlite_shell::SqliteShell::new(rt), st)
+  let _ = core.vault_change(LW_WS, fn(h : VaultHeldEdit) -> Unit {
+    h.set_in("at", vss_vid(1), Some(base_codec::json_str(LW_ST)))
+    h.put("keeps", base_codec::json_arr([base_codec::json_str(LW_ST)]))
+  })
+  let h = vjm_held(core)
+  vt_must(!h.dirty, "fresh edit starts clean")
+  h.set_in("at", vss_vid(1), Some(base_codec::json_str(LW_ST)))
+  h.set_in("at", vss_vid(99), None)
+  h.put("keeps", base_codec::json_arr([base_codec::json_str(LW_ST)]))
+  vt_must(!h.dirty, "identical put/set_in and absent delete must keep dirty=false")
+  h.set_in("at", vss_vid(1), Some(base_codec::json_str("st-other")))
+  vt_must(h.dirty, "changed value must mark dirty=true")
+  core.stop()
+}
+
+test "vault_sync_steadystate: extraBoxes and extraAsks promote when primary becomes invalid after lock update" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let core = vjm_open(rt, sqlite_shell::SqliteShell::new(rt), st)
+  vss_roster(core, 1)
+  let k = lw_keys()
+  let alice_dev = lw_pub_hex(k.a1_base)
+  let alice_cert = vs_cert(k.a1_sign, alice_dev, 41, 100)
+  let vid = vss_vid(1)
+  let vkey = lw_seed(642)
+
+  // Member 0 has one device ID with two signing keys in their chain initially (old_sign and new_sign).
+  let sub = "u-mem-000"
+  let p_seed = lw_seed(910)
+  let dev_id = lw_pub_hex(lw_seed(911))
+  let old_sign = lw_seed(912)
+  let new_sign = lw_seed(913)
+  let g = lw_entry(p_seed, "person:" + sub, 0, None, 10.0, "genesis", form::Json::Obj([
+    ("sub", lw_s(sub)),
+    ("device", form::Json::Obj([
+      ("id", lw_s(dev_id)),
+      ("label", lw_s("Laptop")),
+      ("key", lw_s(ed25519_key_id(p_seed))),
+      ("sign_key", lw_s(ed25519_key_id(old_sign))),
+    ])),
+  ]))
+  let rotate = lw_entry(p_seed, "person:" + sub, 1, Some(lw_hash(g)), 20.0, "device", form::Json::Obj([
+    ("id", lw_s(dev_id)),
+    ("label", lw_s("Laptop")),
+    ("key", lw_s(ed25519_key_id(new_sign))),
+    ("sign_key", lw_s(ed25519_key_id(new_sign))),
+  ]))
+  // Step 1: initial chain has only old_sign -> cert_old/ask_old become primary.
+  st.boxes_more.push(("chains", base_codec::json_obj([(sub, lw_codec([g]))])))
+  let cert_old = vs_cert(old_sign, dev_id, 920, 200)
+  let cert_new = vs_cert(new_sign, dev_id, 921, 150)
+  let ask_old = vs_signed(old_sign, vault_core::tag_ask, [
+    ("v", form::Json::Num(1.0)), ("ws", lw_s(LW_WS)), ("vault", lw_s(vid)),
+    ("device", lw_s(dev_id)), ("box", lw_s(vs_box_of(920))), ("at", form::Json::Num(200.0)),
+  ])
+  let ask_new = vs_signed(new_sign, vault_core::tag_ask, [
+    ("v", form::Json::Num(1.0)), ("ws", lw_s(LW_WS)), ("vault", lw_s(vid)),
+    ("device", lw_s(dev_id)), ("box", lw_s(vs_box_of(921))), ("at", form::Json::Num(150.0)),
+  ])
+  st.vaults.set(vid, vss_vault(vid, k.a1_sign, alice_cert, vkey, 1L, 1L, ["u-alice", sub]))
+  st.boxes.push(alice_cert)
+  st.boxes.push(cert_old)
+  st.asks.push(ask_old)
+
+  vss_read_station(core)
+  let h1 = vjm_held(core)
+  vt_must(vj_sig_key(h1.get_in("boxes", dev_id).unwrap_or(base_codec::json_null())) == ed25519_key_id(old_sign), "old cert starts as primary")
+  let asks1 = h1.get_in("asks", vid).unwrap_or(base_codec::json_null())
+  vt_must(vj_sig_key(base_codec::json_get(asks1, dev_id).unwrap_or(base_codec::json_null())) == ed25519_key_id(old_sign), "old ask starts as primary")
+
+  // Step 2: lock rotates to new_sign (old_sign is no longer current), and station serves cert_new/ask_new with smaller `at`.
+  // Because p_key != c_key and primary is now invalid, vault_merge_box/vault_merge_ask must NOT skip and must promote new_sign!
+  st.boxes_more.clear()
+  st.boxes_more.push(("chains", base_codec::json_obj([(sub, lw_codec([g, rotate]))])))
+  st.boxes.push(cert_new)
+  st.asks.push(ask_new)
+
+  vss_read_station(core)
+  let h2 = vjm_held(core)
+  vt_must(vj_sig_key(h2.get_in("boxes", dev_id).unwrap_or(base_codec::json_null())) == ed25519_key_id(new_sign), "valid replacement cert promoted to primary")
+  vt_must(h2.get_in("extraBoxes", dev_id).is_none(), "extraBoxes cleaned after promotion")
+  let asks2 = h2.get_in("asks", vid).unwrap_or(base_codec::json_null())
+  vt_must(vj_sig_key(base_codec::json_get(asks2, dev_id).unwrap_or(base_codec::json_null())) == ed25519_key_id(new_sign), "valid replacement ask promoted to primary")
+  vt_must(h2.get_in("extraAsks", vid).is_none(), "extraAsks cleaned after promotion")
+  core.stop()
+}
+
+test "vault_sync_steadystate: rekey populates before, keeps used epoch, and settles unused epoch once items migrate" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let core = vjm_open(rt, sqlite_shell::SqliteShell::new(rt), st)
+  vss_roster(core, 1)
+  let k = lw_keys()
+  let alice_dev = lw_pub_hex(k.a1_base)
+  let alice_cert = vs_cert(k.a1_sign, alice_dev, 41, 100)
+  let vid = vss_vid(1)
+  let iid = vss_iid(1)
+  let vkey1 = lw_seed(642)
+  let vkey2 = lw_seed(643)
+
+  st.boxes.push(alice_cert)
+  st.vaults.set(vid, vss_vault(vid, k.a1_sign, alice_cert, vkey1, 1L, 1L, ["u-alice"]))
+  st.items.set(vid + "/" + iid, vss_item(vid, iid, k.a1_sign, vkey1, 1L, 1L, "v1"))
+  vss_read_station(core)
+  vt_must(vjm_held(core).get_in("before", vid).is_none(), "no before envelope initially")
+
+  // Rekey vault to epoch 2 while item is still on epoch 1: before["1"] must be kept.
+  st.vaults.set(vid, vss_vault(vid, k.a1_sign, alice_cert, vkey2, 2L, 2L, ["u-alice"]))
+  vss_read_station(core)
+  let b1 = vjm_held(core).get_in("before", vid).unwrap_or(base_codec::json_null())
+  vt_must(base_codec::json_get(b1, "1").is_some(), "before['1'] kept while epoch-1 item remains")
+
+  // Migrate item to epoch 2: vault_settle_before_with must drop before["1"] cleanly.
+  st.items.set(vid + "/" + iid, vss_item(vid, iid, k.a1_sign, vkey2, 2L, 2L, "v2"))
+  vss_read_station(core)
+  vt_must(vjm_held(core).get_in("before", vid).is_none(), "before['1'] settled once all items moved to epoch 2")
+
+  // Subsequent steady-state sync with empty before does 0 DB writes.
+  let gen_before = core.db.table_generation("workspace_pref")
+  vss_read_station(core)
+  vt_must(core.db.table_generation("workspace_pref") == gen_before, "steady-state after settle does 0 writes")
+  core.stop()
+}
+
+test "vault_sync_steadystate: ownStationChains and memberChains skip fold on identical input and still accept updates" {
+  let rt = effect::Runtime::new()
+  let st = VtStation::new()
+  let core = vjm_open(rt, sqlite_shell::SqliteShell::new(rt), st)
+  vss_roster(core, 1)
+  let sub = "u-mem-000"
+  let p_seed = lw_seed(950)
+  let d1_base = lw_pub_hex(lw_seed(951))
+  let d1_sign = lw_seed(952)
+  let g = lw_entry(p_seed, "person:" + sub, 0, None, 10.0, "genesis", form::Json::Obj([
+    ("sub", lw_s(sub)),
+    ("device", form::Json::Obj([
+      ("id", lw_s(d1_base)),
+      ("label", lw_s("Laptop")),
+      ("key", lw_s(ed25519_key_id(p_seed))),
+      ("sign_key", lw_s(ed25519_key_id(d1_sign))),
+    ])),
+  ]))
+  let own_seed = lw_seed(960)
+  let own_dev = lw_pub_hex(lw_seed(961))
+  let own_g = lw_entry(own_seed, "person:u-alice", 0, None, 10.0, "genesis", form::Json::Obj([
+    ("sub", lw_s("u-alice")),
+    ("device", form::Json::Obj([
+      ("id", lw_s(own_dev)),
+      ("label", lw_s("Old Alice")),
+      ("key", lw_s(ed25519_key_id(own_seed))),
+      ("sign_key", lw_s(ed25519_key_id(own_seed))),
+    ])),
+  ]))
+  st.boxes_more.push(("chains", base_codec::json_obj([(sub, lw_codec([g]))])))
+  st.boxes_more.push(("ownChains", base_codec::json_arr([lw_codec([own_g])])))
+  vss_read_station(core)
+  vt_must(vjm_held(core).map("memberChains").length() == 1, "member chain stored")
+  vt_must(vjm_held(core).map("ownStationChains").length() == 1, "own station chain stored")
+
+  // Identical sync: 0 verifies after cache clear, 0 writes.
+  let verifies = [0]
+  core.set_vault_verification(None, vault_core::HostCheck::{
+    check: fn(_alg : String, _key : Bytes, _sig : Bytes, _msg : Bytes) -> Option[Bool] {
+      verifies[0] += 1
+      None
+    },
+  })
+  core.lock_writes.verified.forget_here()
+  let _ = core.vault_lock_of(LW_WS)
+  verifies[0] = 0
+  let gen_before = core.db.table_generation("workspace_pref")
+  vss_read_station(core)
+  vt_must(verifies[0] == 0, "identical memberChains + ownStationChains do 0 verifies, got " + verifies[0].to_string())
+  vt_must(core.db.table_generation("workspace_pref") == gen_before, "identical chains do 0 writes")
+
+  // Extend member chain by 1 entry: must fold and persist the updated chain.
+  let d2_base = lw_pub_hex(lw_seed(953))
+  let d2_sign = lw_seed(954)
+  let e1 = lw_entry(p_seed, "person:" + sub, 1, Some(lw_hash(g)), 20.0, "device", form::Json::Obj([
+    ("id", lw_s(d2_base)),
+    ("label", lw_s("Phone")),
+    ("key", lw_s(ed25519_key_id(d2_sign))),
+    ("sign_key", lw_s(ed25519_key_id(d2_sign))),
+  ]))
+  st.boxes_more.clear()
+  st.boxes_more.push(("chains", base_codec::json_obj([(sub, lw_codec([g, e1]))])))
+  st.boxes_more.push(("ownChains", base_codec::json_arr([lw_codec([own_g])])))
+  vss_read_station(core)
+  let updated = vj_arr(vjm_held(core).get_in("memberChains", sub))
+  vt_must(updated.length() == 2, "extended member chain persisted")
+  core.stop()
+}

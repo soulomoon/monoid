@@ -1,0 +1,89 @@
+// Exercise actual old columns (including values absent in chat.json), a repeated key and rollback.
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "wire"
+import "views"
+
+test "chat count deltas use the first and last columns of a committed burst" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = ts_core(rt, s, "counts")
+  let events = core.events
+  events.count_read = Some(fn(_ : String) -> views::CountRead { views::CountRead::Window(false) })
+  let told : Array[RowTold] = []
+  events.set_on_rows_changed(fn(_st, rows, _first) -> Unit { for row in rows { told.push(row) } })
+  let put = fn(raw : String) -> wire::Event { wire::Event::{ name: "chat-shared", id: None, data: raw } }
+  let run = put("{\"id\":\"a\",\"agents\":[{\"key\":\"a\",\"process\":\"running\"}]}")
+  let stop = put("{\"id\":\"a\",\"agents\":[],\"unread\":true}")
+  mt_run(core.db, "INSERT INTO chat (station,id,archived,ord,json,mine,state,running,waiting,tone,asks,thread,session,project) VALUES ('ws/a','a',0,0,'{\"id\":\"a\",\"unread\":true,\"project\":\"stale\",\"thread\":1,\"session\":\"stale\"}',1,NULL,1,1,'alert',1,99,'other','held')")
+  mt_run(core.db, "CREATE TEMP TRIGGER refuse_bad BEFORE INSERT ON chat WHEN new.id='bad' BEGIN SELECT RAISE(ABORT,'bad'); END")
+  let failed = events.apply_sse_batch([run, put("{\"id\":\"bad\"}")], already_coalesced=true)
+  ts_must(failed is sql::SqlResult::Err(_) && told.length() == 0, "rolled back rows never reach a reader")
+  let applied = events.apply_sse_batch([run, stop], already_coalesced=true)
+  ts_must(applied is sql::SqlResult::Ok(2) && told.length() == 1, "one delta for both writes")
+  let row = told[0]
+  let delta = match row.counts { Some(d) => d; None => panic("no delta") }
+  let old = match delta.old { Some(c) => c; None => panic("missing old columns") }
+  let new = match delta.next { Some(c) => c; None => panic("missing new columns") }
+  ts_must(old.mine && !old.run && old.group_run && old.waiting && old.ask && old.alert && !old.done, "old columns survived the first write")
+  ts_must(!old.unread && old.project == Some("held") && old.thread == Some(99L) && old.session == Some("other"), "SQL wins over stale JSON")
+  ts_must(j_bool(row.before.unwrap_or(base_codec::Json::Null), "unread"), "legacy JSON still contains unread")
+  ts_must(new.mine && !new.run && !new.group_run && !new.waiting && !new.ask && !new.alert && new.done, "final columns include inherited mine")
+  ts_must(!j_has(row.before.unwrap_or(base_codec::Json::Null), "mine") && !j_has(row.after.unwrap_or(base_codec::Json::Null), "tone"), "columns stay off the wire")
+  let gone = wire::Event::{ name: "chat-shared-removed", id: None, data: "{\"id\":\"a\"}" }
+  ts_must(events.apply_sse_batch([gone]) is sql::SqlResult::Ok(_) && told.length() == 2, "notify removal")
+  ts_must(told[1].after.is_none(), "no remaining contribution")
+  ts_must(match told[1].counts { Some(d) => d.next.is_none() && (match d.old { Some(c) => c.mine && c.done; None => false }); None => false }, "removal keeps the actual previous columns")
+  // The projected JSON has no ord. The second write changes only the SQL tiebreaker.
+  let shared = put("{\"id\":\"tie\",\"mineOf\":[],\"lastActiveAt\":200,\"agents\":[]}")
+  ts_must(events.apply_sse_batch([shared]) is sql::SqlResult::Ok(_), "insert the shared row")
+  mt_run(core.db, "UPDATE chat SET ord = 20 WHERE id='tie'")
+  ts_must(events.apply_sse_batch([shared]) is sql::SqlResult::Ok(_) && told.length() == 4, "ord-only write")
+  let tie = told[3]
+  ts_must(base_codec::json_eq(tie.before.unwrap_or(base_codec::Json::Null), tie.after.unwrap_or(base_codec::Json::Null)), "the JSON did not change")
+  ts_must(match tie.counts { Some(d) => match (d.old, d.next) { (Some(a), Some(b)) => a.ord == 20.0 && b.ord == -200.0; _ => false }; None => false }, "the window must read the new SQL order")
+  mt_run(core.db, "INSERT INTO chat (station,id,archived,ord,json,mine) VALUES ('ws/a','inherited',0,0,'{\"id\":\"inherited\",\"mine\":null,\"title\":\"old\"}',1)")
+  let renamed = put("{\"id\":\"inherited\",\"mine\":null,\"title\":\"new\"}")
+  ts_must(events.apply_sse_batch([renamed]) is sql::SqlResult::Ok(_) && told.length() == 5, "notify the title change")
+  ts_must(match told[4].counts { Some(d) => match (d.old, d.next) { (Some(a), Some(b)) => a.mine && b.mine; _ => false }; None => false }, "both rows inherit the viewer flag")
+  s.dispose()
+}
+
+test "chat count deltas read old columns only once requested for a burst" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = ts_core(rt, s, "counts-demand")
+  let events = core.events
+  let seen : Array[Bool] = []
+  let queries : Array[String] = []
+  let held : Map[String, Bool] = Map::new()
+  events.count_read = Some(fn(st : String) -> views::CountRead {
+    queries.push(st)
+    if held.contains(st) { views::CountRead::Window(false) } else { views::CountRead::Skip }
+  })
+  events.set_on_rows_changed(fn(_st, rows, _first) -> Unit {
+    for row in rows { seen.push(row.counts.is_some()) }
+  })
+  let burst = fn(title : String) -> Unit {
+    let batch : Array[wire::Event] = []
+    for id in ["a", "b"] {
+      let data = "{\"id\":\"" + id + "\",\"title\":\"" + title + "\"}"
+      batch.push(wire::Event::{ name: "chat-shared", id: None, data })
+    }
+    ts_must(events.apply_sse_batch(batch, already_coalesced=true) is sql::SqlResult::Ok(2), "apply two rows")
+  }
+  burst("empty")
+  held.set("ws/b", true)
+  burst("elsewhere")
+  held.set("ws/a", true)
+  burst("cached")
+  held.remove("ws/a")
+  burst("evicted")
+  ts_must(queries.length() == 4, "check demand once per burst")
+  for st in queries { ts_must(st == "ws/a", "check only the station that wrote") }
+  ts_must(seen.length() == 8, "report both rows of each burst")
+  for i in 0..<seen.length() { ts_must(seen[i] == (i == 4 || i == 5), "only the cached station needs old columns") }
+  s.dispose()
+}

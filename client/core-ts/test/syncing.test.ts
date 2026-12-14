@@ -38,7 +38,7 @@ test("the_chats_say_they_are_syncing_until_what_came_while_away_is_here", async 
   const { host } = await away();
   const asked: (() => void)[] = [];
   // (its chats' summaries answered once let go)
-  const lists = host.hold("/admin/api/changed/threads");
+  const lists = host.hold("/admin/api/changed/threads?archived=0");
   stationLater(host, (req) => {
     const brought = said(req.url);
     if (brought === null) return undefined;

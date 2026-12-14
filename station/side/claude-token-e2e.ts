@@ -186,13 +186,18 @@ function run(s: Station) {
   const log = openSync(join(s.data, "../station.log"), "a");
   spawn(native("launcher"), ["run", "--app", join(s.data, "../app"), "--data", s.data], { env: env(s.dump), stdio: ["ignore", log, log] });
 }
+/// The fake Claude may still be appending the last record. Read it once its newline arrives.
+function dumpRecords(s: Station): { argv: string[]; env: Record<string, string>; pid: number }[] {
+  if (!existsSync(s.dump)) return [];
+  const lines = readFileSync(s.dump, "utf8").split("\n");
+  lines.pop();
+  return lines.filter(Boolean).map((line) => JSON.parse(line));
+}
 /// What the fake claude was started with on a station: one record per process, in order.
 /// (the turns', not a probe's such as `claude --version`.)
-const starts = (s: Station): { argv: string[]; env: Record<string, string>; pid: number }[] =>
-  (existsSync(s.dump) ? readFileSync(s.dump, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []).filter((r) => r.argv?.includes("--input-format"));
+const starts = (s: Station) => dumpRecords(s).filter((r) => r.argv?.includes("--input-format"));
 /// The probes of token logins' allowances the station ran (accounts/claude-probe.ts: `-p ok`, no session kept).
-const probes = (s: Station): { argv: string[]; env: Record<string, string>; pid: number }[] =>
-  (existsSync(s.dump) ? readFileSync(s.dump, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []).filter((r) => r.argv?.includes("--no-session-persistence"));
+const probes = (s: Station) => dumpRecords(s).filter((r) => r.argv?.includes("--no-session-persistence"));
 /// Whether what a station keeps of its chats (its database) holds `text`.
 const said = (s: Station, text: string): boolean => {
   try {

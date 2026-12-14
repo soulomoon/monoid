@@ -10,7 +10,12 @@ import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { Admin } from "../src/api/admin.ts";
+import { Hub } from "../src/sessions/hub.ts";
+import { InternalChat } from "../src/sessions/internal.ts";
+import { log } from "../src/ops/log.ts";
+import { hubConfig } from "../src/sessions/config.ts";
 import { createZstdDecompress, zstdDecompressSync } from "node:zlib";
 import { RUNTIME_KINDS } from "../src/agents/runtime.ts";
 import { withFront } from "../src/mesh/front.ts";
@@ -566,9 +571,11 @@ test("`--serve` as its golden answers: framing, viewer gating, local reads, batc
         JSON.stringify({ gets: [`/threads/${fix.thread}`, "/sessions/s0", "/chats"] }),
       ))!;
       assert.equal(batchOk.head.status, 200);
+      assert.equal(batchOk.head.headers.etag, undefined, `${label}: POST /batch must not emit universal GET ETag`);
       const batchParsed = JSON.parse(batchOk.text);
       assert.equal(batchParsed.answers.length, 3);
       assert.equal(batchParsed.answers[0].status, 200);
+      assert.equal(batchParsed.answers[0].body?.id, fix.thread, `${label}: POST /batch answer body must be real JSON`);
       assert.equal(batchParsed.answers[1].status, 200);
       assert.equal(batchParsed.answers[2].status, 400);
 
@@ -730,6 +737,7 @@ test("`--serve` as its golden answers: framing, viewer gating, local reads, batc
         JSON.stringify({ title: emoji85 }),
       ))!;
       assert.equal(threadTitle.head.status, 200);
+      assert.equal(threadTitle.head.headers.etag, undefined, `${label}: PUT /threads/:id/title must not emit universal GET ETag`);
       assert.equal(JSON.parse(threadTitle.text).title, emoji80);
 
       // Lone UTF-16 surrogate in authorized write JSON must be strictly rejected with 400 (DB title untouched)
@@ -925,6 +933,425 @@ test("`--serve` as its golden answers: framing, viewer gating, local reads, batc
   assert.deepEqual(JSON.parse(JSON.stringify(pionOut)), JSON.parse(readFileSync(GOLDEN, "utf8")), "--serve answers as its golden ones, JSON for JSON");
 });
 
+async function sendFramed(sockPath: string, connId: number, head: Record<string, unknown>, body = "") {
+  const payload = Buffer.from(`${JSON.stringify(head)}\n${body}`, "utf8");
+  const wire = Buffer.concat([encodeStreamHead(connId), encodeFrames(payload)]);
+  const raw = await new Promise<Buffer>((resolve, reject) => {
+    const sock = createConnection(sockPath);
+    const chunks: Buffer[] = [];
+    sock.on("data", (c: Buffer) => chunks.push(c));
+    sock.on("end", () => resolve(Buffer.concat(chunks)));
+    sock.on("error", reject);
+    sock.on("connect", () => sock.write(wire));
+  });
+  return decodeFramedResponse(raw)!;
+}
+
+/// Real worker, socket, SQLite database and claim table. Only replace the actors that would start a runtime.
+async function servedChat(t: TestContext, binary: string, viewer = BASE_VIEWER) {
+  const dir = mkdtempSync(join(tmpdir(), "served-chat-"));
+  const { thread, cardThread, cardN } = buildFixture(dir);
+  const file = join(dir, "stillfail.db");
+  const store = Store.open(file, join(dir, "archive"));
+  const other = new DatabaseSync(file);
+  const readers = readersOf(dir, binary);
+  const config = hubConfig({}, dir);
+  const hub = new Hub({ config: () => config, store, internal: new InternalChat(), chats: () => undefined, drivers: [], mcpUrl: "", workspaces: () => ["ws"] });
+  const admin = new Admin(readers, { store, agents: () => ({ hub, takenUp: Promise.resolve() }) as never });
+  const served = new Served(binary, dir, async () => ({ status: 501, headers: {}, body: Buffer.alloc(0) }), () => {});
+  t.after(async () => {
+    await served.close();
+    await hub.shutdown();
+    await readers.close();
+    other.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  let socket: string | undefined;
+  served.changed = (changes) => store.told(changes);
+  const calls: string[] = [];
+  hub.actor = ({ key }) => {
+    const act = (what: string) => {
+      calls.push(key + " " + what);
+      if (key === "s0") throw new Error("actor unavailable");
+      if (key === "s1") return Promise.reject(new Error("actor stopped"));
+      return Promise.resolve();
+    };
+    return { key, kick: () => act("kick"), stop: () => act("stop"), compact: (say = false) => act("compact " + say).then(() => null), clear: (say = false) => act("clear " + say).then(() => null) } as ReturnType<Hub["actor"]>;
+  };
+  const post = async (id: number, key: string, body: object, hooks: { expectMoving?: boolean; claimed?: () => void | Promise<void>; committed?: (n: number) => void } = {}) => {
+    if (socket === undefined) {
+      [socket] = await served.start();
+      served.viewer(42, viewer);
+    }
+    // The socket reply and the program's stdout can arrive in either order. Wait for both.
+    const done = Promise.withResolvers<string | null>();
+    let failure: unknown;
+    let reachedClaim = false;
+    served.says = {
+      claim: async (...args) => {
+        reachedClaim = true;
+        const got = await admin.claimSay(...args);
+        if (!("ts" in got)) {
+          done.resolve("kept" in got ? got.kept.body.toString() : null);
+          return got;
+        }
+        await hooks.claimed?.();
+        return { ts: got.ts, settle: (a) => { got.settle(a); done.resolve(a?.body.toString() ?? null); } };
+      },
+      said: (...args) => {
+        try {
+          hooks.committed?.(args[1]);
+          other.exec("BEGIN IMMEDIATE");
+          try {
+            admin.saidElsewhere(...args);
+          } finally {
+            other.exec("ROLLBACK");
+          }
+        } catch (e) {
+          failure = e;
+        }
+      },
+    };
+    const reply = await sendFramed(socket, 42, {
+      method: "POST", path: `/admin/api/threads/${id}/messages`, headers: { ...BASE_HEADERS, "idempotency-key": key },
+    }, JSON.stringify(body));
+    assert.ok(reachedClaim, "request never reached claim: " + reply.head.status + " " + reply.text);
+    if (hooks.expectMoving) assert.equal(reply.head.status, 503, reply.text);
+    else assert.ok([200, 500].includes(reply.head.status), reply.text);
+    assert.equal(await done.promise, reply.head.status === 200 ? reply.text : null);
+    if (failure) throw failure;
+    return reply;
+  };
+  const joinSession = (id: number, key: string, at = 1) =>
+    store.db.prepare("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES (?,?,'chat',?)").run(id, key, at);
+  return { dir, hub, admin, thread, cardThread, cardN, store, other, post, calls, joinSession };
+}
+
+test("served chat commits its ordered deliveries before Node wakes actors under a second writer", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { thread, store, post, calls, joinSession } = await servedChat(t, binary);
+  const db = store.db;
+  joinSession(thread, "s2", 2);
+  for (const key of ["s0", "s1", "s3", "s4", "missing"]) joinSession(thread, key);
+  db.prepare("UPDATE sessions SET last_active_at = ? WHERE key = 's1'").run(Number.MAX_SAFE_INTEGER);
+  const notified: string[] = [];
+  store.subscribe((change) => {
+    if (change.type === "session") notified.push(change.key);
+    if (change.type === "thread" && change.entries.length) notified.push("message");
+  });
+  const warnings: unknown[] = [];
+  t.mock.method(log, "warn", (at: string, message: string, fields?: unknown) => {
+    if (at === "hub") warnings.push({ message, fields });
+  });
+  const saved: number[] = [];
+  const reply = await post(thread, "delivery", { text: "hello" }, {
+    claimed() {
+      db.prepare("UPDATE thread_sessions SET left_at = 1 WHERE thread = ? AND session = 's3'").run(thread);
+      db.exec("UPDATE sessions SET archived_at = 1, archived_by = 'manual' WHERE key = 's4'");
+    },
+    committed(n) {
+      saved.push(n);
+      assert.deepEqual(db.prepare("SELECT session FROM deliveries WHERE thread = ? AND n = ? AND delivered_at IS NULL ORDER BY rowid").all(thread, n).map((r) => r.session), ["s0", "s1", "s2"]);
+      assert.deepEqual(store.sessionsWithPending().sort(), ["s0", "s1", "s2"]);
+      assert.equal(store.getSession("s0")!.lastActiveAt, db.prepare("SELECT at FROM entries WHERE thread = ? AND n = ?").get(thread, n)!.at);
+      assert.equal(store.getSession("s1")!.lastActiveAt, Number.MAX_SAFE_INTEGER);
+      assert.equal(store.getSession("s3")!.lastActiveAt, 1003);
+      assert.equal(store.getSession("s4")!.lastActiveAt, 1004);
+    },
+  });
+  assert.equal(reply.head.status, 200, reply.text);
+  assert.deepEqual(notified, ["message", "s0", "s1", "s2"]);
+  assert.deepEqual(calls, ["s0 kick", "s1 kick", "s2 kick"]);
+  db.exec("UPDATE sessions SET archived_at = NULL, archived_by = NULL WHERE key = 's4'");
+  assert.equal((await post(thread, "delivery", { text: "hello" })).text, reply.text);
+  assert.equal(calls.length, 3);
+  assert.equal(store.pendingCount("s2"), 1);
+  const command = await post(thread, "stop", { text: "<@A> -STOP" }, { committed(n) { saved.push(n); } });
+  assert.equal(command.head.status, 200, command.text);
+  assert.deepEqual(calls.slice(3), ["s0 stop", "s1 stop", "s4 stop", "s2 stop"]);
+  assert.equal(saved.length, 2);
+  assert.deepEqual(warnings, saved.flatMap((n) => [
+    { message: "could not wake a session for a saved message", fields: { thread, n, target: 0 } },
+    { message: "session failed to take a saved message", fields: { thread, n } },
+  ]));
+});
+
+test("served chat checks the workspace again at commit and skips missing and departed recipients", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { thread, store, post, calls, joinSession } = await servedChat(t, binary, { ...BASE_VIEWER, home: false });
+  const db = store.db;
+  db.exec("UPDATE sessions SET ws = 'ws' WHERE key = 's2'");
+  joinSession(thread, "s2");
+  joinSession(thread, "missing");
+  joinSession(thread, "elsewhere");
+  store.leaveThread(thread, "elsewhere");
+  const moved = await post(thread, "changed", { text: "retry" }, { claimed() {
+    db.exec("UPDATE sessions SET ws = 'handed:ws' WHERE key = 's2'");
+  } });
+  assert.equal(moved.head.status, 500, moved.text);
+  assert.equal(db.prepare("SELECT 1 FROM entries WHERE thread = ? AND text = 'retry'").get(thread), undefined);
+  assert.deepEqual(calls, []);
+  db.exec("UPDATE sessions SET ws = 'ws' WHERE key = 's2'");
+  const retried = await post(thread, "changed", { text: "retry" });
+  assert.equal(retried.head.status, 200, retried.text);
+  assert.deepEqual(calls, ["s2 kick"]);
+  assert.deepEqual(store.sessionsWithPending(), ["s2"]);
+});
+
+test("served chat rolls back the message, deliveries, activity, card and read together and releases the key", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { cardThread: id, cardN, store, post, calls, joinSession } = await servedChat(t, binary);
+  joinSession(id, "s2");
+  joinSession(id, "s3");
+  const db = store.db;
+  const body = { text: "ReplyIt", quotes: [{ author: "s0", text: "choose", ts: "5.000001", role: "agent" }] };
+  const read = () => db.prepare("SELECT n FROM reads WHERE thread = ? AND viewer = ?").get(id, BASE_VIEWER.email)?.n;
+  const pending = () => db.prepare("SELECT n FROM pending_cards WHERE thread = ?").get(id)?.n;
+  const seen = Promise.withResolvers<number>();
+  store.subscribe((change) => { if (change.type === "read" && change.thread === id) seen.resolve(change.n); });
+  for (const where of ["deliveries WHEN NEW.session = 's3'", "reads"]) {
+    db.exec(`CREATE TRIGGER refuse BEFORE INSERT ON ${where} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+    const failed = await post(id, "reply", body);
+    assert.equal(failed.head.status, 500, failed.text);
+    assert.match(failed.text, /injected failure/);
+    assert.equal(db.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(id)!.n, cardN);
+    assert.equal(db.prepare("SELECT 1 FROM deliveries WHERE thread = ?").get(id), undefined);
+    assert.equal(store.getSession("s2")!.lastActiveAt, 1002);
+    assert.equal(pending(), cardN);
+    assert.equal(read(), undefined);
+    assert.deepEqual(calls, []);
+    db.exec("DROP TRIGGER refuse");
+  }
+  const ok = await post(id, "reply", body, { committed() {
+    assert.equal(read(), cardN);
+    assert.equal(pending(), undefined);
+  } });
+  assert.equal(ok.head.status, 200, ok.text);
+  assert.equal(await seen.promise, cardN);
+  assert.deepEqual(calls, ["s2 kick", "s3 kick"]);
+});
+
+test("served chat fails cleanly without orphan rows or crashing when another SQLite connection holds BEGIN IMMEDIATE", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { thread, store, other, post, calls, joinSession } = await servedChat(t, binary);
+  joinSession(thread, "s2");
+  const db = store.db;
+  const before = db.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(thread)!.n;
+  let locked = false;
+  let failed;
+  try {
+    failed = await post(thread, "busy-lock", { text: "locked write" }, {
+      claimed() {
+        other.exec("BEGIN IMMEDIATE");
+        locked = true;
+      },
+    });
+  } finally {
+    if (locked) other.exec("ROLLBACK");
+  }
+  assert.equal(failed.head.status, 500, failed.text);
+  assert.match(failed.text, /locked|busy/i);
+  assert.equal(db.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(thread)!.n, before);
+  assert.equal(db.prepare("SELECT 1 FROM deliveries WHERE thread = ?").get(thread), undefined);
+  assert.equal(store.pendingCount("s2"), 0);
+  assert.deepEqual(calls, []);
+  const ok = await post(thread, "busy-lock", { text: "locked write" });
+  assert.equal(ok.head.status, 200, ok.text);
+  const { n } = JSON.parse(ok.text) as { n: number };
+  assert.equal(db.prepare("SELECT text FROM entries WHERE thread = ? AND n = ?").get(thread, n)?.text, "locked write");
+  assert.equal(store.deliveryPending(thread, n, "s2"), true);
+  assert.deepEqual(calls, ["s2 kick"]);
+});
+
+test("served chat never queues commands as prompts or wakes a later member", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { thread, store, post, calls, joinSession } = await servedChat(t, binary);
+  const db = store.db;
+  const changed = await post(thread, "empty", { text: "first" }, { claimed: () => { joinSession(thread, "elsewhere"); } });
+  assert.equal(changed.head.status, 500, changed.text);
+  assert.equal(db.prepare("SELECT 1 FROM entries WHERE thread = ? AND text = 'first'").get(thread), undefined);
+  db.prepare("DELETE FROM thread_sessions WHERE thread = ? AND session = 'elsewhere'").run(thread);
+  const empty = await post(thread, "empty", { text: "first" }, { committed: () => { joinSession(thread, "s2"); } });
+  assert.equal(empty.head.status, 200, empty.text);
+  assert.deepEqual(calls, []);
+  assert.equal(store.pendingCount("s2"), 0);
+  const counts: number[] = [];
+  store.subscribe((c) => { if (c.type === "session" && c.pending !== undefined) counts.push(c.pending); });
+  for (const [text, action] of [[" <@A> <@b2>  -StOp ", "stop"], ["-COMPACT", "compact true"], ["-clear", "clear true"]]) {
+    const command = await post(thread, action, { text }, { committed(n) {
+      assert.ok(store.wasDelivered(thread, n, "s2"));
+      assert.equal(store.deliveryPending(thread, n, "s2"), false);
+    } });
+    assert.equal(command.head.status, 200, command.text);
+    assert.equal((await post(thread, action, { text })).text, command.text);
+    assert.deepEqual(calls.splice(0), ["s2 " + action]);
+    assert.deepEqual(store.sessionsWithPending(), []);
+  }
+  assert.deepEqual(counts, [0, 0, 0]);
+  joinSession(thread, "s3");
+  joinSession(thread, "s4");
+  const result = await post(thread, "ordinary", { text: "-stop later" }, { committed() {
+    db.prepare("UPDATE thread_sessions SET left_at = 1 WHERE thread = ? AND session = 's3'").run(thread);
+    db.exec("UPDATE sessions SET archived_at = 1, archived_by = 'manual' WHERE key = 's4'");
+    joinSession(thread, "s0");
+  } });
+  assert.equal(result.head.status, 200, result.text);
+  assert.deepEqual(calls, ["s2 kick"]);
+  assert.equal(store.pendingCount("s2"), 1);
+  assert.equal(store.pendingCount("s0"), 0);
+});
+
+test("served chat sends commands once to a held actor and keeps only ordinary messages pending", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { hub, thread, store, post, calls, joinSession } = await servedChat(t, binary);
+  joinSession(thread, "s2");
+  await hub.holdChat("s2", "moving");
+  assert.equal(hub.handedOver("s2"), true);
+  const ordinary = await post(thread, "ordinary", { text: "wait here" });
+  assert.equal(ordinary.head.status, 200, ordinary.text);
+  assert.deepEqual(calls, []);
+  assert.equal(store.pendingCount("s2"), 1);
+  for (const [text, action] of [["-stop", "stop"], ["-compact", "compact true"], ["-clear", "clear true"]]) {
+    const reply = await post(thread, action, { text }, { committed(n) {
+      assert.ok(store.wasDelivered(thread, n, "s2"));
+      assert.equal(store.deliveryPending(thread, n, "s2"), false);
+    } });
+    assert.equal(reply.head.status, 200, reply.text);
+    assert.equal((await post(thread, action, { text })).text, reply.text);
+    assert.deepEqual(calls.splice(0), ["s2 " + action]);
+    assert.equal(store.pendingCount("s2"), 1);
+  }
+  assert.ok(hub.releaseChat("s2"));
+  assert.deepEqual(calls, ["s2 kick"]);
+});
+
+test("served chat refuses a new claim in a quiet workspace before the reader writes", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { hub, thread, store, post, calls, joinSession } = await servedChat(t, binary);
+  joinSession(thread, "s2");
+  await hub.quiet("ws");
+  const last = () => store.db.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(thread)!.n;
+  const before = last();
+  const reply = await post(thread, "moving", { text: "wait here" }, { expectMoving: true });
+  assert.equal(reply.head.status, 503);
+  assert.match(reply.text, /moving this workspace/);
+  assert.equal(last(), before);
+  assert.equal(store.pendingCount("s2"), 0);
+  hub.unquiet("ws");
+  assert.deepEqual(calls, []);
+});
+
+for (const [text, action] of [["wait here", null], ["-stop", "stop"], ["-compact", "compact true"], ["-clear", "clear true"]] as const) {
+  test(`served chat goes quiet after the claim for ${action ?? "an ordinary message"}`, async (t) => {
+    const binary = resolvePion();
+    if (!binary) return t.skip("requires the station reader");
+    const { hub, thread, store, post, calls, joinSession } = await servedChat(t, binary);
+    joinSession(thread, "s2");
+    const reply = await post(thread, "moving", { text }, {
+      claimed: () => hub.quiet("ws"),
+      committed(n) {
+        assert.ok(hub.quietIn("ws"));
+        assert.ok(hub.handedOver("s2"));
+        assert.ok(store.wasDelivered(thread, n, "s2"));
+        assert.equal(store.deliveryPending(thread, n, "s2"), action === null);
+      },
+    });
+    assert.equal(reply.head.status, 200, reply.text);
+    assert.ok(hub.quietIn("ws"));
+    assert.deepEqual(calls, action === null ? [] : ["s2 " + action]);
+    assert.equal(store.pendingCount("s2"), action === null ? 1 : 0);
+    hub.unquiet("ws");
+    assert.deepEqual(calls, ["s2 " + (action ?? "kick")]);
+    assert.equal((await post(thread, "moving", { text })).text, reply.text);
+    assert.equal(calls.length, 1);
+    assert.equal(store.pendingCount("s2"), action === null ? 1 : 0);
+  });
+}
+
+test("served chat warns without identifying the recipient when a command loses its target", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { hub, thread, store, post, calls, joinSession } = await servedChat(t, binary);
+  joinSession(thread, "s2");
+  await hub.holdChat("s2", "moving");
+  const warnings: unknown[] = [];
+  t.mock.method(log, "warn", (at: string, message: string, fields?: unknown) => {
+    if (at === "hub") warnings.push({ message, fields });
+  });
+  let number = 0;
+  const reply = await post(thread, "moving", { text: "<@A> -STOP" }, { committed(n) {
+    number = n;
+    store.setSessionsWs(null, "handed:ws");
+  } });
+  assert.equal(reply.head.status, 200, reply.text);
+  assert.ok(hub.releaseChat("s2"));
+  assert.equal(store.pendingCount("s2"), 0);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(warnings, [{ message: "saved command lost its target", fields: { thread, n: number, target: 0 } }]);
+});
+
+test("served chat tolerates an actor whose kick returns undefined synchronously", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { hub, thread, store, post, joinSession } = await servedChat(t, binary);
+  joinSession(thread, "s2");
+  const syncCalls: string[] = [];
+  hub.actor = (({ key }: { key: string }) => ({
+    kick() { syncCalls.push(key + " kick"); },
+    stop() { syncCalls.push(key + " stop"); },
+    compact() {},
+    clear() {},
+  })) as unknown as typeof hub.actor;
+  const warnings: unknown[] = [];
+  t.mock.method(log, "warn", (at: string, message: string, fields?: unknown) => {
+    if (at === "hub") warnings.push({ message, fields });
+  });
+  const reply = await post(thread, "sync-void-kick", { text: "hello" });
+  assert.equal(reply.head.status, 200, reply.text);
+  assert.deepEqual(syncCalls, ["s2 kick"]);
+  assert.equal(store.pendingCount("s2"), 1);
+  assert.deepEqual(warnings, []);
+});
+
+test("served chat leaves delivery to an older Node that answers a claim with only a timestamp", async (t) => {
+  const binary = resolvePion();
+  if (!binary) return t.skip("requires the station reader");
+  const { dir, admin, thread, store, calls, joinSession } = await servedChat(t, binary);
+  joinSession(thread, "s2");
+  const srv = new RawServeHarness(binary, dir, join(dir, "legacy.sock"));
+  try {
+    await srv.waitListening();
+    srv.tell({ set: DEFAULT_SET, wall: 1750000000000 });
+    srv.tell({ viewer: { conn: 20, viewer: BASE_VIEWER, moved: false, floor: null } });
+    const response = srv.request(20, {
+      method: "POST", path: `/admin/api/threads/${thread}/messages`, headers: BASE_HEADERS,
+    }, JSON.stringify({ text: "hello" }));
+    const claim = await srv.nextMessage((m) => typeof m.claim === "number");
+    srv.tell({ claimed: claim.claim, ts: "1750000010.000001" });
+    assert.equal((await response)?.head.status, 200);
+    assert.equal(claim.enqueue, true);
+    assert.equal("candidate" in claim, false);
+    const { said } = await srv.nextMessage((m) => m.of === claim.claim && m.said !== undefined);
+    assert.equal("targets" in said, false);
+    assert.equal(said.thread, thread);
+    assert.equal(store.wasDelivered(thread, said.n, "s2"), false);
+    assert.equal(store.getSession("s2")!.lastActiveAt, 1002);
+    admin.saidElsewhere(said.thread, said.n, said.text, said.row);
+    assert.equal(store.deliveryPending(thread, said.n, "s2"), true);
+    assert.deepEqual(calls, ["s2 kick"]);
+  } finally {
+    await srv.close();
+  }
+});
+
 test("Real Served integration: spawns the station's stillfail-pion --serve (verified via MbProcess.live()) and answers requests, over the mesh front too", async (t) => {
   const pionBin = resolvePion();
   if (!pionBin) {
@@ -1004,20 +1431,6 @@ test("Real Served integration: spawns the station's stillfail-pion --serve (veri
 
   // 3. Send real framed requests directly over the Served Unix socket (works with or without mesh.node)
   served.viewer(42, BASE_VIEWER);
-  const sendFramed = async (sockPath: string, connId: number, head: Record<string, unknown>) => {
-    const payload = Buffer.from(`${JSON.stringify(head)}\n`, "utf8");
-    const wire = Buffer.concat([encodeStreamHead(connId), encodeFrames(payload)]);
-    const raw = await new Promise<Buffer>((resolve, reject) => {
-      const sock = createConnection(sockPath);
-      const chunks: Buffer[] = [];
-      sock.on("data", (c: Buffer) => chunks.push(c));
-      sock.on("end", () => resolve(Buffer.concat(chunks)));
-      sock.on("error", reject);
-      sock.on("connect", () => sock.write(wire));
-    });
-    return decodeFramedResponse(raw)!;
-  };
-
   const directSessions = await sendFramed(paths[0], 42, {
     method: "GET",
     path: "/admin/api/sessions",

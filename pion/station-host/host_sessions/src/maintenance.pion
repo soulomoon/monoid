@@ -1,3 +1,4 @@
+import "station_store"
 import "host_mesh"
 import "host_runtime"
 import "host_upkeep"
@@ -7,12 +8,19 @@ import "station_jobs"
 import "station_sys"
 
 pub enum CloseWaiter {
+  Replay(station_store::CloudReplay, Option[World])
+  Retention
   Local(host_http::Pending)
   Member(host_mesh::MemberAsk)
 }
 
 fn CloseWaiter::answer(self : CloseWaiter, r : host_http::Reply) -> Unit {
   match self {
+    Replay(item, world) => {
+      if r.status != 200 { if let Some(w) = world { io_eprintln(w, "Session cleanup during backup replay failed: " + r.body) } }
+      host_upkeep::finish_cloud_replay(item)
+    }
+    Retention => ()
     Local(done) => { let _ = done.send(r) }
     Member(ask) => {
       let body = if r.status == 200 { "{\"ok\":true}" } else { r.body }
@@ -34,12 +42,15 @@ struct RoomUses {
   closing : Mutex[Map[String,Bool]]
   close_waiters : Mutex[Map[String,Array[CloseWaiter]]]
   recovery_deferred : Mutex[Map[String,(String,Int64)]]
+  writes : Mutex[Map[String,Int]]
   turn_waiters : Mutex[Map[String,Array[(Int64,Channel[Bool])]]]
   turn_waiter_seq : AtomicInt
   pack_control : Option[host_upkeep::ColdPackControl]
   usage_waits : Mutex[Map[String,Int64]]
   delete_ops : Mutex[Map[String,Int64]]
   delete_op_seq : AtomicInt
+  cascades : Mutex[Map[Int64,CascadeDeleteState]]
+  cascade_usage_waits : Mutex[Map[String,Int64]]
 }
 
 fn RoomUses::new(pack_control : Option[host_upkeep::ColdPackControl] = None) -> RoomUses {
@@ -50,13 +61,88 @@ fn RoomUses::new(pack_control : Option[host_upkeep::ColdPackControl] = None) -> 
     closing: Mutex::new(Map::new()),
     close_waiters: Mutex::new(Map::new()),
     recovery_deferred: Mutex::new(Map::new()),
+    writes: Mutex::new(Map::new()),
     turn_waiters: Mutex::new(Map::new()),
     turn_waiter_seq: AtomicInt::new(0),
     pack_control,
     usage_waits: Mutex::new(Map::new()),
     delete_ops: Mutex::new(Map::new()),
     delete_op_seq: AtomicInt::new(0),
+    cascades: Mutex::new(Map::new()),
+    cascade_usage_waits: Mutex::new(Map::new()),
   }
+}
+
+fn RoomUses::is_busy_for_cascade(self : RoomUses, key : String) -> Bool {
+  let counts = self.counts.lock()
+  let busy_count = counts.get(key).unwrap_or(0) != 0
+  self.counts.unlock()
+  if busy_count { return true }
+  let closing = self.closing.lock()
+  let is_closing = closing.contains(key)
+  self.closing.unlock()
+  if is_closing { return true }
+  let stopped = self.stopped.lock()
+  let is_stopped = stopped.contains(key)
+  self.stopped.unlock()
+  is_stopped
+}
+
+fn RoomUses::mark_cascade_closing(self : RoomUses, key : String) -> Bool {
+  let counts = self.counts.lock()
+  let closing = self.closing.lock()
+  let stopped = self.stopped.lock()
+  let ok = counts.get(key).unwrap_or(0) == 0 && !closing.contains(key) && !stopped.contains(key)
+  if ok { closing.set(key, true) }
+  self.stopped.unlock()
+  self.closing.unlock()
+  self.counts.unlock()
+  ok
+}
+
+fn RoomUses::clear_cascade_closing(self : RoomUses, keys : Array[String]) -> Unit {
+  if keys.length() == 0 { return }
+  let closing = self.closing.lock()
+  for k in keys { let _ = closing.remove(k) }
+  self.closing.unlock()
+}
+
+fn RoomUses::set_cascade_usage_wait(self : RoomUses, key : String, op_id : Int64) -> Unit {
+  let m = self.cascade_usage_waits.lock()
+  m.set(key, op_id)
+  self.cascade_usage_waits.unlock()
+}
+
+fn RoomUses::take_cascade_usage_wait(self : RoomUses, key : String) -> Option[Int64] {
+  let m = self.cascade_usage_waits.lock()
+  let out = m.get(key)
+  if out.is_some() { let _ = m.remove(key) }
+  self.cascade_usage_waits.unlock()
+  out
+}
+
+fn RoomUses::drain_cascades_stopping(self : RoomUses) -> Array[CascadeWaiter] {
+  let map = self.cascades.lock()
+  let cuw = self.cascade_usage_waits.lock()
+  let closing = self.closing.lock()
+  let all : Array[CascadeWaiter] = []
+  let ids = map.keys()
+  for id in ids {
+    match map.get(id) {
+      Some(st) => {
+        for k in st.closing_keys { let _ = closing.remove(k) }
+        all.push(st.waiter)
+      }
+      None => ()
+    }
+    let _ = map.remove(id)
+  }
+  let ukeys = cuw.keys()
+  for k in ukeys { let _ = cuw.remove(k) }
+  self.closing.unlock()
+  self.cascade_usage_waits.unlock()
+  self.cascades.unlock()
+  all
 }
 
 fn RoomUses::cancel_pack(self : RoomUses, key : String) -> Unit {
@@ -312,7 +398,7 @@ fn RoomUses::drain_close_waiters_stopping(self : RoomUses) -> Array[CloseWaiter]
 
 fn RoomUses::has_active_leases(self : RoomUses) -> Bool {
   let counts = self.counts.lock()
-  let active = counts.keys().length() > 0
+  let active = counts.length() > 0
   self.counts.unlock()
   active
 }
@@ -379,29 +465,33 @@ fn RoomUses::held_excluding_restore(self : RoomUses,key : String) -> Bool {
   is_stopped
 }
 
-fn RoomUses::held_path(self : RoomUses, path : String) -> Bool {
+fn room_overlap(a : String, b : String, win : Bool) -> Bool {
+  is_path_within_root_for(a, b, win) || is_path_within_root_for(b, a, win)
+}
+
+// The actor grants path leases and admits jobs in serial. A worker can
+// release one after the snapshot, which can only refuse a start.
+fn RoomUses::held_path(self : RoomUses, path : String, resolve : (String) -> Option[String] = station_sys::realpath) -> Bool {
   if path == "" { return false }
+  let win = station_sys::os_name() == "win32"
+  let paths : Array[String] = []
   let counts = self.counts.lock()
-  let mut hit = false
   for k in counts.keys() {
-    if counts.get(k) == Some(-1) && k.starts_with("/") && same_room(path, k) {
-      hit = true
-      break
-    }
+    if counts.get(k) == Some(-1) && is_abs_path_for(k, win) { paths.push(k) }
   }
   self.counts.unlock()
-  hit
+  if paths.length() == 0 { return false }
+  let cwd = match resolve(path) { Some(p) => p; None => return true }
+  for k in paths {
+    if room_overlap(k, cwd, win) { return true }
+  }
+  false
 }
 
 fn lease_orphan_path(jobs : station_jobs::JobManager, owner : TurnOwner, room_path : String) -> Bool {
   if room_path == "" { return false }
   let real_room = station_sys::realpath(room_path).unwrap_or(room_path)
-  for j in jobs.list() {
-    if !same_room(j.cwd, real_room) { continue }
-    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() || (j.port.is_some() && j.state is Exited) || j.stop_deadline_at.is_some() {
-      return false
-    }
-  }
+  if jobs.any_room_job(fn(j : station_jobs::JobRecord) -> Bool { same_room(j.cwd, real_room) }) { return false }
   owner.rooms.start(real_room, true)
 }
 
@@ -429,22 +519,25 @@ fn same_room(path : String,ws : String) -> Bool {
 }
 
 fn lease_room(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String,at : Int64,archived : Bool) -> Bool {
-  if owner.active.contains(key) || owner.warm.contains(key) || has_auth_recheck_waiter(owner, key) { return false }
+  if owner.active.contains(key) || owner.warm.contains(key) || has_suspended_turn(owner, key) { return false }
   let check = if archived { "archived_at=?2" } else { "last_active_at=?2 AND archived_at IS NULL" }
   let args = [base_codec::json_str(key),base_codec::json_int64(at)]
   let row = match db.first("SELECT workspace FROM sessions WHERE key=?1 AND COALESCE(running,0)=0 AND " + check,args) { Ok(Some(r)) => r; _ => return false }
   let ws = match station_sys::realpath(text_column(row,"workspace")) { Some(s) => s; None => return false }
-  for j in jobs.list() {
-    if j.session != key && !same_room(j.cwd,ws) { continue }
-    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() || (j.port.is_some() && j.state is Exited) || j.stop_deadline_at.is_some() { return false }
-  }
+  if jobs.any_room_job(fn(j : station_jobs::JobRecord) -> Bool { j.session == key || same_room(j.cwd, ws) }) { return false }
   owner.rooms.start(key,true)
+}
+
+fn RoomUses::writing(self : RoomUses, key : String) -> Bool {
+  let busy = self.writes.lock().contains(key)
+  self.writes.unlock()
+  busy
 }
 
 // A chat held while it is handed over (sessions/hub.ts `holdChat`): not in a turn, its warm runner ended, then leased as
 // an idle room is, so no turn starts until it is let go.
 fn hold_for_move(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String) -> Bool {
-  if owner.active.contains(key) || has_auth_recheck_waiter(owner, key) { return false }
+  if owner.active.contains(key) || has_suspended_turn(owner, key) || owner.rooms.writing(key) { return false }
   detach_warm_for_retry(owner,key)
   let at = match db.first("SELECT last_active_at FROM sessions WHERE key=?1",[base_codec::json_str(key)]) { Ok(Some(r)) => match sql_db::row_val(r,"last_active_at") { Num(d,_) => d.to_int64(); _ => return false }; _ => return false }
   lease_room(db,jobs,owner,key,at,false)
@@ -454,17 +547,14 @@ fn hold_for_move(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwn
 fn hold_for_stopped(db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String) -> Bool {
   if owner.rooms.held(key) {
     // Already stopped: idempotent. Already held for maintenance/handover: still mark stopped orthogonally.
-    if owner.active.contains(key) || has_auth_recheck_waiter(owner, key) { return false }
+    if owner.active.contains(key) || has_suspended_turn(owner, key) { return false }
     return owner.rooms.start_stopped(key)
   }
-  if owner.active.contains(key) || has_auth_recheck_waiter(owner, key) { return false }
+  if owner.active.contains(key) || has_suspended_turn(owner, key) { return false }
   detach_warm_for_retry(owner,key)
   let row = match db.first("SELECT workspace FROM sessions WHERE key=?1 AND COALESCE(running,0)=0 AND archived_at IS NULL",[base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => return false }
   let ws = match station_sys::realpath(text_column(row,"workspace")) { Some(s) => s; None => return false }
-  for j in jobs.list() {
-    if j.session != key && !same_room(j.cwd,ws) { continue }
-    if station_jobs::job_state_is_up(j.state) || j.next_restart_at.is_some() || (j.port.is_some() && j.state is Exited) || j.stop_deadline_at.is_some() { return false }
-  }
+  if jobs.any_room_job(fn(j : station_jobs::JobRecord) -> Bool { j.session == key || same_room(j.cwd, ws) }) { return false }
   owner.rooms.start_stopped(key)
 }
 
@@ -482,9 +572,9 @@ fn release_room(box : host_runtime::Mailbox[Request], rooms : RoomUses, key : St
   }
 }
 
-fn handle_release(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String,serving : Bool,connects : Option[host_connects::ConnectsHandle],passwords : Option[host_passwords::PasswordsService],copies : Option[host_upkeep::CopiesHandle],devices : Option[host_devices::DevicesService] = None) -> Unit {
+fn handle_release(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String,serving : Bool,connects : Option[host_connects::ConnectsHandle],passwords : Option[host_passwords::PasswordsService],copies : Option[host_upkeep::CopiesHandle],devices : Option[host_devices::DevicesService] = None,remoting : Option[Remoting] = None) -> Unit {
   owner.rooms.end(key)
-  complete_pending_closes_at(Some(w), clock_now_ms(w), db, jobs, owner, key, connects, passwords, copies, devices=devices)
+  complete_pending_closes_at(Some(w), clock_now_ms(w), db, jobs, owner, key, connects, passwords, copies, devices=devices, remoting=remoting)
   if !owner.rooms.held(key) {
     match owner.rooms.take_deferred_recovery(key) {
       Some((turn, tid)) => launch_auto_resume_turn(w, s, engine, db, owner, key, turn, tid)
@@ -495,9 +585,9 @@ fn handle_release(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,job
   }
 }
 
-fn handle_release_stopped(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String,serving : Bool,connects : Option[host_connects::ConnectsHandle],passwords : Option[host_passwords::PasswordsService],copies : Option[host_upkeep::CopiesHandle],devices : Option[host_devices::DevicesService] = None) -> Unit {
+fn handle_release_stopped(w : World,s : Scope,engine : SessionEngine,db : sql_db::Db,jobs : station_jobs::JobManager,owner : TurnOwner,key : String,serving : Bool,connects : Option[host_connects::ConnectsHandle],passwords : Option[host_passwords::PasswordsService],copies : Option[host_upkeep::CopiesHandle],devices : Option[host_devices::DevicesService] = None,remoting : Option[Remoting] = None) -> Unit {
   owner.rooms.end_stopped(key)
-  complete_pending_closes_at(Some(w), clock_now_ms(w), db, jobs, owner, key, connects, passwords, copies, devices=devices)
+  complete_pending_closes_at(Some(w), clock_now_ms(w), db, jobs, owner, key, connects, passwords, copies, devices=devices, remoting=remoting)
   if !owner.rooms.held(key) {
     match owner.rooms.take_deferred_recovery(key) {
       Some((turn, tid)) => launch_auto_resume_turn(w, s, engine, db, owner, key, turn, tid)
@@ -525,17 +615,26 @@ fn restore_arrived_holds(db : sql_db::Db,jobs : station_jobs::JobManager,owner :
   }
 }
 
-fn exclusive_paths(db : sql_db::Db,key : String) -> Bool {
+fn exclusive_paths(
+  db : sql_db::Db, key : String, stop : Option[host_runtime::CancelToken] = None, archive_room : Option[String] = None,
+) -> Bool {
   let ws = match db.first("SELECT workspace FROM sessions WHERE key=?",[base_codec::json_str(key)]) {
     Ok(Some(row)) => match station_sys::realpath(text_column(row,"workspace")) { Some(p) => p; None => return false }
     _ => return false
   }
+  if let Some(room) = archive_room {
+    if archive_path_name(ws) != room + "/workspace" { return false }
+  }
   // Other sessions may share this room through an explicit cwd or a symlink.
   let mut after = ""
   while true {
+    if let Some(t) = stop { if host_runtime::cancelled(t) { return false } }
     let rows = match db.all("SELECT key,workspace,cwd FROM sessions WHERE key>?1 AND key<>?2 ORDER BY key LIMIT 256",[base_codec::json_str(after),base_codec::json_str(key)]) { Ok(rs) => rs; _ => return false }
     for r in rows {
-      if same_room(text_column(r,"workspace"),ws) || same_room(text_column(r,"cwd"),ws) { return false }
+      if let Some(room) = archive_room {
+        if archive_conflict(text_column(r,"workspace"), room, missing_workspace=true) ||
+        archive_conflict(text_column(r,"cwd"), room) { return false }
+      } else if same_room(text_column(r,"workspace"),ws) || same_room(text_column(r,"cwd"),ws) { return false }
       after = text_column(r,"key")
     }
     if rows.length() < 256 { break }

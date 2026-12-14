@@ -342,8 +342,13 @@ test("a move asked again binds a connect to its login as the station it goes to 
   await stop();
 });
 
+// That station still shares the login, but marked its machine's own login it is no account `move.accounts` takes a
+// connect's login to be: nothing of the share changes, so the copy here stays as it is, and the move asked again is told
+// that station has none of it. (Its share taken back instead, its word reaching this station before or after the move
+// asks is up to the two stations' share passes, and a move asked once the copy here is gone binds by what it kept: the
+// problem of a connect bound by an id there, the Pion station's to take up.)
 test("a move asked again keeps a connect here once the station it goes to no longer hosts its login", { skip, timeout: 120_000 }, async () => {
-  const { a, b, second, stop } = await retriedAfter((login) => { delete login.share; });
+  const { a, b, second, stop } = await retriedAfter((login) => { login.machine = true; });
   assert.match(String(second.failed?.error), /not known/, JSON.stringify(second));
   assert.deepEqual(readJson(join(a.data, "config.json")).connects.map((c: any) => c.id), ["f1"]);
   assert.deepEqual(readJson(join(b.data, "config.json")).connects ?? [], []);

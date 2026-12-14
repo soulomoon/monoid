@@ -3,6 +3,7 @@
 
 import "base_codec"
 import "host_mesh"
+import "readops_core"
 import "sql_db"
 import "station_sys"
 
@@ -304,29 +305,81 @@ fn ProcessMemoryDedup::get_or_measure(
 let OVERVIEW_DECISIONS_DEDUP : DecisionsDedup = DecisionsDedup::new()
 let OVERVIEW_MEMORY_DEDUP : ProcessMemoryDedup = ProcessMemoryDedup::new()
 
-fn overview_decisions_stamp(db : sql_db::Db, data : String, ws : Option[String]) -> String {
-  let dec_sig = match db.first("SELECT COALESCE(MAX(id), 0) AS i, COALESCE(MAX(created_at), 0) AS m FROM decision_checks", []) {
-    Ok(Some(r)) => int_column(r, "i").to_string() + ":" + int_column(r, "m").to_string()
+// These two extrema can belong to different rows. Separate scalar lookups let SQLite
+// seek both ends in one snapshot. A legacy copy can still be filling when it exists.
+let DECISION_STAMP_SQL : String = "SELECT COALESCE((SELECT MAX(id) FROM decision_checks), 0) AS i, COALESCE((SELECT MAX(created_at) FROM decision_checks), 0) AS m"
+let LEGACY_DECISION_STAMP_SQL : String = "SELECT COALESCE((SELECT MAX(id) FROM decision_checks), 0) AS i, COALESCE(CASE WHEN EXISTS (SELECT 1 FROM legacy_decision_time_meta WHERE id=1 AND version=1 AND complete=1) THEN (SELECT MAX(created_at) FROM legacy_decision_time INDEXED BY legacy_decision_time_at) ELSE (SELECT MAX(created_at) FROM decision_checks) END, 0) AS m"
+
+fn overview_checks_stamp(db : sql_db::Db) -> String {
+  let legacy = readops_core::has_legacy_decision_time(db).unwrap_or(false) && db.has_schema("index", "legacy_decision_time_at").unwrap_or(false)
+  let row = if legacy {
+    match db.first(LEGACY_DECISION_STAMP_SQL, []) {
+      Err(_) => db.first(DECISION_STAMP_SQL, [])
+      ok => ok
+    }
+  } else {
+    db.first(DECISION_STAMP_SQL, [])
+  }
+  match row {
+    Ok(Some(r)) => base_codec::json_stringify(sql_db::row_val(r, "i")) + ":" + base_codec::json_stringify(sql_db::row_val(r, "m"))
     _ => "0:0"
   }
-  let pol_sig = match ws {
-    Some(ws_id) => match db.first("SELECT COUNT(*) AS c, COALESCE(MAX(at), 0) AS u, COALESCE(MAX(id), 0) AS i FROM archive_policy WHERE ws = ?1", [base_codec::json_str(ws_id)]) {
-      Ok(Some(r)) => int_column(r, "c").to_string() + ":" + int_column(r, "u").to_string() + ":" + int_column(r, "i").to_string()
-      _ => "0:0:0"
-    }
-    None => match db.first("SELECT COUNT(*) AS c, COALESCE(MAX(at), 0) AS u, COALESCE(MAX(id), 0) AS i FROM archive_policy WHERE ws IS NULL", []) {
-      Ok(Some(r)) => int_column(r, "c").to_string() + ":" + int_column(r, "u").to_string() + ":" + int_column(r, "i").to_string()
-      _ => "0:0:0"
-    }
-  }
-  let cfg = match failover_disk_json(None, data + "/config.json") { Ok(c) => c; Err(_) => base_codec::json_obj([]) }
-  let ad = base_codec::json_stringify(prop(cfg, "automaticDecisions"))
-  let models_sig = base_codec::json_stringify(prop(cfg, "profiles"))
-  dec_sig + "|" + pol_sig + "|" + ad + "|" + models_sig
 }
 
-/// Top-level cached/coalesced `automaticDecisions` overview builder wired into `overview_admin.pion`.
-fn overview_decisions_view_cached(w : World, db : sql_db::Db, data : String, viewer : Option[host_mesh::Viewer]) -> base_codec::Json {
+// A replacement can keep both id and at. Keep the three text fields framed as JSON
+// in this scope's stamp, including the exact policy and the displayed change.
+fn overview_decisions_stamp_with(db : sql_db::Db, key : Option[String], checks : String, config : String) -> String {
+  let policy = match dec_latest_policy(db, key) {
+    Ok(Some(r)) => {
+      let fields = base_codec::json_arr([sql_db::row_val(r, "policy"), sql_db::row_val(r, "author"), sql_db::row_val(r, "summary")])
+      "1:" + base_codec::json_stringify(sql_db::row_val(r, "at")) + ":" + base_codec::json_stringify(sql_db::row_val(r, "id")) + "|" + base_codec::json_stringify(fields)
+    }
+    _ => "0:0:0"
+  }
+  checks + "|" + policy + "|" + config
+}
+
+fn overview_decisions_stamp(db : sql_db::Db, key : Option[String], config : String) -> String {
+  overview_decisions_stamp_with(db, key, overview_checks_stamp(db), config)
+}
+
+// The config signature, decision checks stamp, and unscoped list of decision models
+// are common to managers in this publication. A hit needs no models and a member needs none.
+struct OverviewDecisions {
+  cfg : base_codec::Json
+  mut signature : Option[String]
+  mut checks_stamp : Option[String]
+  mut models : Option[Array[base_codec::Json]]
+}
+
+fn OverviewDecisions::new(cfg : base_codec::Json) -> OverviewDecisions {
+  OverviewDecisions::{ cfg, signature: None, checks_stamp: None, models: None }
+}
+
+fn OverviewDecisions::config_stamp(self : OverviewDecisions) -> String {
+  if self.signature is Some(sig) { return sig }
+  let sig = base_codec::json_stringify(base_codec::json_arr([prop(self.cfg, "automaticDecisions"), prop(self.cfg, "profiles")]))
+  self.signature = Some(sig)
+  sig
+}
+
+fn OverviewDecisions::checks_stamp(self : OverviewDecisions, db : sql_db::Db) -> String {
+  if self.checks_stamp is Some(st) { return st }
+  let st = overview_checks_stamp(db)
+  self.checks_stamp = Some(st)
+  st
+}
+
+fn overview_decisions_view_cached(
+  db : sql_db::Db,
+  data : String,
+  viewer : Option[host_mesh::Viewer],
+  cloud : base_codec::Json,
+  inputs : OverviewDecisions,
+  now : Int64,
+  load_models : () -> Array[base_codec::Json],
+  report : (String) -> Unit,
+) -> base_codec::Json {
   let manages = match viewer { Some(v) => v.manages(); None => true }
   if !manages {
     return base_codec::json_obj([
@@ -338,15 +391,22 @@ fn overview_decisions_view_cached(w : World, db : sql_db::Db, data : String, vie
   }
   let home = match viewer { Some(v) => v.home; None => true }
   let ws_str = match viewer { Some(v) => v.workspace; None => "" }
-  let ws_opt = match viewer { Some(v) if !v.home => Some(v.workspace); _ => None }
+  let home_id = if matches_null(prop(cloud, "removed_at")) { optional(field(cloud, "workspace")) } else { None }
+  let key = if home { None } else { dec_policy_ws_with_home(home_id, ws_str) }
   let whose = overview_decisions_key(data, true, home, ws_str)
-  let stamp = overview_decisions_stamp(db, data, ws_opt)
-  let now = clock_now_ms(w)
-  match OVERVIEW_DECISIONS_DEDUP.get_or_compute(whose, stamp, now, fn() -> Result[base_codec::Json, String] {
-    Ok(automatic_decisions_view(w, db, data, viewer))
-  }) {
+  let stamp = overview_decisions_stamp_with(db, key, inputs.checks_stamp(db), inputs.config_stamp())
+  let models = fn() -> Array[base_codec::Json] {
+    if inputs.models is Some(rows) { return rows }
+    let rows = load_models()
+    inputs.models = Some(rows)
+    rows
+  }
+  let build = fn() -> base_codec::Json {
+    automatic_decisions_view(db, scope_of(viewer), key, inputs.cfg, now, models, report)
+  }
+  match OVERVIEW_DECISIONS_DEDUP.get_or_compute(whose, stamp, now, fn() -> Result[base_codec::Json, String] { Ok(build()) }) {
     Ok(j) => j
-    Err(_) => automatic_decisions_view(w, db, data, viewer)
+    Err(_) => build()
   }
 }
 

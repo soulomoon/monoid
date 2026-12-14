@@ -7,8 +7,9 @@
 // it again as its record is written, in the same burst; counting it (work.ts `<name>Kept`, `Written`, `Made`).
 // test/kept.test.ts holds every declaration to what it says.
 import type { Sql, SqlRow, SqlValue } from "../host.ts";
+import { isUsageRollup } from "../views/usage-rollup.ts";
 import { work } from "../work.ts";
-import type { SchemaSnapshot } from "./schema.ts";
+import { schemaStep, type SchemaSnapshot } from "./schema.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -31,7 +32,7 @@ export type Kept<V> = {
   readonly older?: readonly string[];
   /// What it is made of: the records of `table` (those `of` says, of a trigger's row `new` or `old`), its owner's
   /// columns there in the order of the kept table's, and the column whose change makes it another record (none: any).
-  readonly source: { readonly table: string; readonly owner: readonly string[]; readonly of?: (row: string) => string; readonly by?: string };
+  readonly source: { readonly table: string; readonly kind?: string; readonly owner: readonly string[]; readonly of?: (row: string) => string; readonly by?: string };
   /// When it is made: `read`, as a reader first reads it, then again at every write of its record (a write costs by
   /// what was shown, not by how many records there are); `written`, at every write of its record.
   readonly policy: "read" | "written";
@@ -52,10 +53,11 @@ export type Kept<V> = {
 
 /// How the views make a declaration's value: `key`, what else an owner's is made with now (null: not there yet);
 /// `make`, its value of `record` (as account.ts holds it), null where it is not one to keep; `taken`, a value read
-/// back from its columns made what one made is (frozen, its shape beside it).
+/// back from its columns made what one made is (frozen, its shape beside it). `together`: the declarations whose values are
+/// made of the same record in this one turn (this one among them), so a maker may make theirs in the same pass.
 export type Maker<V> = {
   key(owner: Owner): string | null;
-  make(owner: Owner, record: J): V | null;
+  make(owner: Owner, record: J, together?: ReadonlySet<AnyKept>): V | null;
   taken?(value: V): void;
 };
 
@@ -64,6 +66,17 @@ export type Maker<V> = {
 export type ListRow = { readonly state: string | null; readonly whole: J; readonly sent: J };
 
 const json = (v: SqlValue): J => (typeof v === "string" ? JSON.parse(v) : undefined);
+
+function takeUsageRollup(c: readonly SqlValue[]): J | undefined {
+  if (typeof c[0] !== "string") return undefined;
+  let v: unknown;
+  try {
+    v = json(c[0]);
+  } catch {
+    return undefined;
+  }
+  return isUsageRollup(v) ? v : undefined;
+}
 
 /// The registry: every value kept beside its record. A new one is a declaration here and an entry of
 /// test/kept.test.ts's table.
@@ -90,7 +103,7 @@ export const KEPT = {
     owner: ["address"],
     key: "shapes",
     columns: [["readable", "INTEGER NOT NULL"]],
-    source: { table: "station", owner: ["address"], of: (row) => `${row}.kind = 'overview'`, by: "json" },
+    source: { table: "station", kind: "overview", owner: ["address"], of: (row) => `${row}.kind = 'overview'`, by: "json" },
     policy: "written",
     each: "key",
     making: 1,
@@ -118,6 +131,39 @@ export const KEPT = {
     overlaid: true,
     put: (v) => [JSON.stringify(v)],
     take: (c) => (typeof c[0] === "string" ? json(c[0]) : undefined),
+  } satisfies Kept<J>,
+  /// Compact 7-day usage rollup kept beside each station's 60-day usage document (`station.kind = 'usage'`),
+  /// written alongside `station.json` and invalidated automatically by SQLite triggers when `station.json` changes.
+  usageRollup: {
+    name: "usageRollup",
+    table: "usage_rollup",
+    owner: ["address"],
+    key: "key",
+    columns: [["json", "TEXT NOT NULL"]],
+    source: { table: "station", kind: "usage", owner: ["address"], of: (row) => `${row}.kind = 'usage'`, by: "json" },
+    policy: "written",
+    each: "owner",
+    making: 6,
+    told: "stationUsage",
+    put: (v) => [JSON.stringify(v)],
+    take: takeUsageRollup,
+  } satisfies Kept<J>,
+  /// The 30-day usage rollup, beside the 7-day one in a table of its own (`usage_rollup_30`): made of the same
+  /// 60-day document as it is written, so a database from before keeps its 7-day table as it was (no table made again,
+  /// no row moved as it opens) and makes this one empty, filled in the background (`usage.rollup`).
+  usageRollup30: {
+    name: "usageRollup30",
+    table: "usage_rollup_30",
+    owner: ["address"],
+    key: "key",
+    columns: [["json", "TEXT NOT NULL"]],
+    source: { table: "station", kind: "usage", owner: ["address"], of: (row) => `${row}.kind = 'usage'`, by: "json" },
+    policy: "written",
+    each: "owner",
+    making: 6,
+    told: "stationUsage",
+    put: (v) => [JSON.stringify(v)],
+    take: takeUsageRollup,
   } satisfies Kept<J>,
 } as const;
 
@@ -155,8 +201,10 @@ export function keptTriggers(d: AnyKept): [string, string][] {
 /// otherwise: an earlier core's) made again, its values with it. Where a trigger was missing or not this core's (an
 /// older core made its record's table again, its triggers with it), or what is kept was made otherwise (`making`, as
 /// the database's `meta` says it was made: none said, a database from before, whose values' keys say it), every value
-/// kept goes, nothing left that a record outlived.
-export function openKept(sql: Sql, d: AnyKept, snapshot?: SchemaSnapshot): void {
+/// kept goes, nothing left that a record outlived. `makings`: every declaration's `meta` read at once with the open's
+/// other keys (account.ts), so an open reads no statement for them (as Pion's `ensure_kept_rows` reads its snapshot); a
+/// key not in it is none. Without it, each is read on its own; within the transaction it is read again either way.
+export function openKept(sql: Sql, d: AnyKept, snapshot?: SchemaSnapshot, makings?: ReadonlyMap<string, unknown>): void {
   const pk = d.each === "owner" ? d.owner : [...d.owner, d.key];
   const columns = [...d.owner.map((c) => `${c} TEXT NOT NULL`), `${d.key} TEXT NOT NULL`, ...d.columns.map(([c, ty]) => `${c} ${ty}`), ...(d.older ?? []).map((c) => `${c} TEXT`)];
   const table = `CREATE TABLE ${d.table} (${columns.join(", ")}, PRIMARY KEY (${pk.join(", ")}))${d.each === "key" ? " WITHOUT ROWID" : ""}`;
@@ -177,12 +225,11 @@ export function openKept(sql: Sql, d: AnyKept, snapshot?: SchemaSnapshot): void 
           });
         })();
     if (triggersOk) {
-      const making = sql.all("SELECT value FROM meta WHERE key = ?", [at])[0]?.[0];
+      const making = makings !== undefined ? makings.get(at) : sql.all("SELECT value FROM meta WHERE key = ?", [at])[0]?.[0];
       if (making === String(d.making)) return;
     }
   }
-  sql.exec("BEGIN IMMEDIATE");
-  try {
+  schemaStep(sql, () => {
     const was = sql.all("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", [d.table])[0]?.[0];
     const ours = was !== undefined && spaced(String(was)) === spaced(table);
     if (was !== undefined && !ours) sql.exec(`DROP TABLE ${d.table}`);
@@ -199,15 +246,7 @@ export function openKept(sql: Sql, d: AnyKept, snapshot?: SchemaSnapshot): void 
     const making = sql.all("SELECT value FROM meta WHERE key = ?", [at])[0]?.[0];
     if (remade || (making !== undefined && making !== String(d.making))) sql.exec(`DELETE FROM ${d.table}`);
     if (making !== String(d.making)) sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [at, String(d.making)]);
-    sql.exec("COMMIT");
-  } catch (e) {
-    try {
-      sql.exec("ROLLBACK");
-    } catch {
-      // Rolled back already.
-    }
-    throw e;
-  }
+  });
 }
 
 /// What a database gives the kept values: its connection, its burst (`write`: runs in the burst's transaction, none in a
@@ -218,8 +257,8 @@ export type KeptHost = {
   write(fn: () => void): void;
   run(sql: string, params: readonly SqlValue[]): void;
   readonly cache: { get(key: string): J; set(key: string, value: J): void; delete(key: string): void };
-  held(source: string, owner: Owner): J;
-  record(source: string, owner: Owner): J;
+  held(d: AnyKept, owner: Owner): J;
+  record(d: AnyKept, owner: Owner): J;
 };
 
 /// A record about to be written: the declarations it is the record of, and whether each makes its value again.
@@ -237,16 +276,38 @@ export class KeptValues {
   /// The owners that have a value kept (`read` declarations), by declaration and the owner's first column: read of the
   /// table once a run, before the first write of one of its records (whose triggers take it), and kept since.
   readonly #held = new Map<string, Set<string>>();
+  /// Owners whose persisted row failed decoding/validation (e.g. corrupt `usage_rollup` JSON) and must be rebuilt.
+  readonly #corruptOwners = new Map<AnyKept, Set<string>>();
+
+  #noteCorrupt(d: AnyKept, owner: Owner): void {
+    if ((d !== (KEPT.usageRollup as AnyKept) && d !== (KEPT.usageRollup30 as AnyKept)) || owner.length !== 1) return;
+    let set = this.#corruptOwners.get(d);
+    if (set === undefined) {
+      set = new Set<string>();
+      this.#corruptOwners.set(d, set);
+    }
+    set.add(owner[0]!);
+  }
+
+  #clearCorrupt(d: AnyKept, owner: Owner): void {
+    if (owner.length !== 1) return;
+    const set = this.#corruptOwners.get(d);
+    if (set !== undefined) {
+      set.delete(owner[0]!);
+      if (set.size === 0) this.#corruptOwners.delete(d);
+    }
+  }
 
   constructor(host: KeptHost) {
     this.#host = host;
   }
 
   /// Each declaration's table made where missing (openKept). One that cannot be made keeps nothing this time.
-  open(declarations: readonly AnyKept[], snapshot?: SchemaSnapshot): void {
+  /// `makings`: their `meta` (`kept <table>`), read with the open's other keys (account.ts), none of them missing.
+  open(declarations: readonly AnyKept[], snapshot?: SchemaSnapshot, makings?: ReadonlyMap<string, unknown>): void {
     for (const d of declarations) {
       try {
-        openKept(this.#host.sql, d, snapshot);
+        openKept(this.#host.sql, d, snapshot, makings);
         this.#ready.add(d);
       } catch {
         // No room to make it (or its record's table is missing): made as it is read, this time.
@@ -310,10 +371,21 @@ export class KeptValues {
     return v;
   }
 
+  /// An owner's value under `key` as read or kept this run, never read: null where this run does not know it.
+  known<V>(d: Kept<V>, owner: Owner, key: string): { value: V | undefined } | null {
+    const k = d as AnyKept;
+    if (!this.keeps(k)) return null;
+    return this.#cached(k, owner, key) as { value: V | undefined } | null;
+  }
+
   /// An owner's value under `key` as the database holds it (read, the cache not looked at).
   stored<V>(d: Kept<V>, owner: Owner, key: string): V | undefined {
+    const k = d as AnyKept;
     const r = this.#host.sql.all(`SELECT ${d.columns.map(([c]) => `k.${c}`).join(", ")} FROM ${d.table} AS k WHERE ${d.owner.map((c) => `k.${c} = ?`).join(" AND ")} AND k.${d.key} = ?`, [...owner, key])[0];
-    return r === undefined ? undefined : this.#take(d as AnyKept, r);
+    if (r === undefined) return undefined;
+    const v = this.#take(k, r);
+    if (v === undefined) this.#noteCorrupt(k, owner);
+    return v;
   }
 
   /// The values of `owners` kept under their keys (`keys`, each owner's): those read or kept this run, the rest read by
@@ -339,6 +411,7 @@ export class KeptValues {
     for (const i of missing) {
       const r = read.get(owners[i].join("\u0001"));
       const v = r === undefined ? undefined : this.#take(k, r.slice(n));
+      if (r !== undefined && v === undefined) this.#noteCorrupt(k, owners[i]);
       this.#host.cache.set(this.#cacheKey(k, owners[i]), { key: keys[i], value: v });
       out[i] = v;
     }
@@ -372,7 +445,7 @@ export class KeptValues {
   keep<V>(d: Kept<V>, owner: Owner, record: J, key: string, value: V): void {
     const k = d as AnyKept;
     if (!this.keeps(k)) return;
-    if (record === undefined || this.#host.held(d.source.table, owner) !== record) return;
+    if (record === undefined || this.#host.held(k, owner) !== record) return;
     const c = this.#cached(k, owner, key);
     if (c !== null && c.value !== undefined) return;
     this.#host.write(() => this.#put(k, owner, key, value));
@@ -383,6 +456,7 @@ export class KeptValues {
     const columns = [...d.owner, d.key, ...d.columns.map(([c]) => c)];
     this.#host.run(`INSERT OR REPLACE INTO ${d.table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`, [...owner, key, ...d.put(value)]);
     this.#host.cache.set(this.#cacheKey(d, owner), { key, value });
+    this.#clearCorrupt(d, owner);
     if (d.policy === "read") this.#heldOf(d, owner).add(owner[owner.length - 1]);
   }
 
@@ -397,12 +471,86 @@ export class KeptValues {
     return held;
   }
 
+  /// Current key produced by `d`'s maker, or `null` if none is registered.
+  makerKeyOf(d: AnyKept): string | null {
+    return this.#makers.get(d)?.key([""]) ?? null;
+  }
+
+  /// Backfill one missing kept row for `d` after cursor `after` (used by `usage.rollup` maintenance on upgraded
+  /// or timezone-changed DBs). Advances `nextAfter` past bad/unbuildable rows so one corrupt station never stalls
+  /// remaining stations; write failures propagate to the maintenance executor (never swallowed).
+  backfillOne(
+    d: AnyKept,
+    loadRecord: (owner: Owner) => J,
+    after = "",
+    validate?: (built: J) => boolean,
+  ): { more: boolean; nextAfter: string; addr?: string; fallback?: boolean } {
+    return this.backfillSome([d], loadRecord, after, validate);
+  }
+
+  /// `backfillOne` of declarations of one record (the 7- and 30-day rollups of a station's 60 days, each of the same
+  /// source): the first owner after `after` lacking any of their values (one statement, a join a declaration, walking
+  /// the source by its key to the first such: every owner looked at once over a whole backfill) or holding one that
+  /// could not be read has its record read once, and only the values it lacks made of it and written, together.
+  backfillSome(
+    ds: readonly AnyKept[],
+    loadRecord: (owner: Owner) => J,
+    after = "",
+    validate?: (built: J) => boolean,
+  ): { more: boolean; nextAfter: string; addr?: string; fallback?: boolean } {
+    const live: [AnyKept, Maker<J>, string][] = [];
+    for (const d of ds) {
+      if (!this.#ready.has(d)) continue;
+      const maker = this.#makers.get(d);
+      if (!maker || d.owner.length !== 1 || d.source.kind === undefined) continue;
+      const key = maker.key([""]);
+      if (key !== null) live.push([d, maker, key]);
+    }
+    if (live.length === 0) return { more: false, nextAfter: "" };
+    const src = live[0]![0].source;
+    const srcCol = src.owner[0]!;
+    let corruptAddr: string | null = null;
+    for (const [d] of live) for (const a of this.#corruptOwners.get(d) ?? []) if (a > after && (corruptAddr === null || a < corruptAddr)) corruptAddr = a;
+    const joins = live.map(([d], i) => `LEFT JOIN ${d.table} r${i} ON r${i}.${d.owner[0]} = s.${srcCol} AND r${i}.${d.key} = ?`).join(" ");
+    const lacks = live.map(([d], i) => `r${i}.${d.owner[0]} IS NULL`);
+    const rows = this.#host.sql.all(
+      `SELECT s.${srcCol}, ${lacks.join(", ")} FROM ${src.table} s ${joins} WHERE s.kind = ? AND s.${srcCol} > ? AND (${lacks.join(" OR ")}) ORDER BY s.${srcCol} LIMIT 1`,
+      [...live.map(([, , key]) => key), src.kind!, after],
+    );
+    const missingAddr = rows.length > 0 ? String(rows[0]![0]) : null;
+    const fromMissing = missingAddr !== null && (corruptAddr === null || missingAddr <= corruptAddr);
+    const at = fromMissing ? missingAddr! : corruptAddr;
+    if (at === null) return { more: false, nextAfter: "" };
+    // (what it lacks: no value under its key, or one that could not be read)
+    const lacking = live.filter(([d], i) => (fromMissing && Number(rows[0]![i + 1]) === 1) || (this.#corruptOwners.get(d)?.has(at) ?? false));
+    let rec: J;
+    try {
+      rec = loadRecord([at]);
+    } catch {
+      rec = undefined;
+    }
+    const made: [AnyKept, string, J][] = [];
+    const round = new Set(lacking.map(([d]) => d));
+    for (const [d, maker, key] of lacking) {
+      const built = rec === undefined ? null : maker.make([at], rec, round);
+      if (built === null || built === undefined || (validate !== undefined && !validate(built))) {
+        for (const [dd] of live) this.#clearCorrupt(dd, [at]);
+        return { more: true, nextAfter: at, addr: at, fallback: true };
+      }
+      made.push([d, key, built]);
+    }
+    this.#host.write(() => {
+      for (const [d, key, built] of made) this.#put(d, [at], key, built);
+    });
+    return { more: true, nextAfter: at, addr: at, fallback: false };
+  }
+
   /// A record of `source` about to be written (before it is, whose triggers take what was kept): which of its
   /// declarations make their value again as it is written (`written`; `read`, where one was kept).
-  writing(source: string, owner: Owner): Writing {
+  writing(source: string, owner: Owner, kind?: string): Writing {
     const makes: [AnyKept, boolean][] = [];
     for (const d of this.#ready) {
-      if (d.source.table !== source || !this.#makers.has(d)) continue;
+      if (d.source.table !== source || (d.source.kind !== undefined && d.source.kind !== kind) || !this.#makers.has(d)) continue;
       makes.push([d, d.policy === "written" || this.#heldOf(d, owner).has(owner[owner.length - 1])]);
     }
     return { owner, makes };
@@ -413,6 +561,7 @@ export class KeptValues {
   /// again where `writing` said so, in the burst.
   wrote(w: Writing, record: () => J): void {
     const owner = w.owner;
+    const round = new Set(w.makes.filter(([, makes]) => makes).map(([d]) => d));
     for (const [d, makes] of w.makes) {
       this.#host.cache.delete(this.#cacheKey(d, owner));
       if (!makes) continue;
@@ -424,7 +573,7 @@ export class KeptValues {
       const maker = this.#makers.get(d)!;
       const key = maker.key(owner);
       if (key === null) continue;
-      const value = maker.make(owner, now);
+      const value = maker.make(owner, now, round);
       if (value === null) continue;
       (work as Record<string, number>)[`${d.name}Made`]++;
       this.#put(d, owner, key, value);
@@ -434,17 +583,19 @@ export class KeptValues {
   /// What is held of the table is not known any more (a burst rolled back, a station forgotten).
   forget(): void {
     this.#held.clear();
+    this.#corruptOwners.clear();
   }
 
   /// A station forgotten: every value kept of it goes.
   forgetStation(station: string): void {
     for (const d of this.#ready) this.#host.run(`DELETE FROM ${d.table} WHERE ${d.owner[0]} = ?`, [station]);
     this.#held.clear();
+    for (const set of this.#corruptOwners.values()) set.delete(station);
   }
 
   /// An owner's record as its database reads it now, of the source of `d` (test/kept.test.ts: what is kept is what is
   /// made of it).
   record(d: AnyKept, owner: Owner): J {
-    return this.#host.record(d.source.table, owner);
+    return this.#host.record(d, owner);
   }
 }

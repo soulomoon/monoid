@@ -215,3 +215,18 @@ test("a Claude token sign-in: an existing profile is signed in again with the to
   assert.ok(answers(drain(host, values), 11)?.error, "a borrowed profile's refusal is the call's error");
   core.close();
 });
+
+test("a sign-in to a plan of its runtime's (Google AI Ultra) sends its plan with its runtime: what the station saves it with", async () => {
+  const { host, core } = await started(base());
+  const sent: unknown[] = [];
+  stationReplies(host, (req) => {
+    const path = req.url.replace("https://stillfail.test/admin/api", "");
+    if (req.method !== "POST" || path !== "/logins") return undefined;
+    sent.push(JSON.parse(new TextDecoder().decode(req.body!)));
+    return { id: "login-1", job: { ...job("starting"), runtime: "pi" } };
+  });
+  const ui = core.connect();
+  call(core, ui, 10, "login.new", { station: ST, runtime: "pi", plan: "google-ai-ultra" });
+  await host.settle();
+  assert.deepEqual(sent, [{ runtime: "pi", plan: "google-ai-ultra" }]);
+});

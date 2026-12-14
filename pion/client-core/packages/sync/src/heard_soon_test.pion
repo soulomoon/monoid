@@ -1,0 +1,226 @@
+// Count actual transaction boundaries on the account connection. Read back every
+// position before the next event, including while the transaction is still open.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+fn heard_check(ok : Bool, why : String) -> Unit {
+  if !ok { panic("heard: " + why) }
+}
+
+fn heard_count(sh : sqlite_shell::SqliteShell, start : Int, stmt : String) -> Int {
+  let mut n = 0
+  for i in start..<sh.ran.length() {
+    if sh.ran[i] == stmt { n += 1 }
+  }
+  n
+}
+
+fn heard_prefs_put(sh : sqlite_shell::SqliteShell, start : Int) -> Int {
+  let mut n = 0
+  for i in start..<sh.ran.length() {
+    if sh.ran[i].starts_with("INSERT OR REPLACE INTO workspace_pref (workspace, key, json) VALUES") { n += 1 }
+  }
+  n
+}
+
+fn heard_event(ev : StationEvents, n : Int, name : String, data : String = "{}") -> Unit {
+  let id = "af." + n.to_string()
+  match ev.apply_sse_batch([wire::Event::{ id: Some(id), name, data }]) {
+    sql::SqlResult::Err(e) => panic("heard " + name + ": " + e.message)
+    sql::SqlResult::Ok(_) => ()
+  }
+  heard_check(store::heard_read(ev.db, ev.workspace, ev.heard_address()) == Some(id), name + " visible at " + id)
+}
+
+fn heard_elapsed(core : ClientCore, ms : Int) -> Unit {
+  let _ = core.rt.run_ready()
+  core.rt.advance(ms)
+  let _ = core.rt.run_ready()
+  core.drain_station_observations()
+}
+
+fn heard_group(stations : Int, each : Int) -> Unit {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-many")
+  or_overview(core, 1)
+  let _ = core.db.flush_soon()
+  let events = [core.events]
+  for i in 1..<stations {
+    let ev = StationEvents::new("ws", "ws/other" + i.to_string(), core.db, core.outbox, SimStation::new(rt).transport())
+    ev.set_heard_commit_timer(heard_commit_timer(rt))
+    events.push(ev)
+  }
+  let gen = core.db.table_generation("station")
+  let start = sh.ran.length()
+  for i in 0..<each {
+    for j in 0..<stations {
+      let n = i + 1 + j * 100
+      let ev = events[j]
+      match i % 5 {
+        0 => heard_event(ev, n, "usage", "{\"from\":1}")
+        1 => heard_event(ev, n, "live", "{\"key\":\"k\",\"type\":\"step\"}")
+        2 => heard_event(ev, n, "progress")
+        3 => heard_event(ev, n, "workload")
+        _ => if j == 0 {
+          heard_event(ev, n, "overview-patch", "{\"set\":{\"machine\":{\"cpu\":" + n.to_string() + "}}}")
+        } else {
+          heard_event(ev, n, "workload")
+        }
+      }
+    }
+  }
+  heard_check(core.db.table_generation("station") == gen, "readings stay in memory")
+  heard_check(heard_prefs_put(sh, start) == 0, "positions held for the commit")
+  heard_check(heard_count(sh, start, "BEGIN IMMEDIATE") == 1, "one shared transaction")
+  heard_elapsed(core, 4999)
+  heard_check(heard_count(sh, start, "COMMIT") == 0, "no early commit")
+  heard_elapsed(core, 1)
+  heard_check(heard_count(sh, start, "COMMIT") == 1, "one commit at five seconds")
+  heard_check(heard_prefs_put(sh, start) == (stations + store::HEARD_BATCH_ROWS - 1) / store::HEARD_BATCH_ROWS, "the latest of each written once, together")
+  for j in 0..<stations {
+    heard_check(store::heard_read(core.db, "ws", events[j].heard_address()) == Some("af." + (each + j * 100).to_string()), "latest position per station")
+  }
+  sh.dispose()
+}
+
+test "heard: 20 memory events commit once after five seconds" {
+  heard_group(1, 20)
+}
+
+test "heard: three stations share one commit for 30 events" {
+  heard_group(3, 10)
+}
+
+fn heard_reopen(sh : sqlite_shell::SqliteShell, name : String) -> Option[String] {
+  let other = match sql::Sql::open(sh.sh, name) {
+    sql::SqlResult::Ok(db) => db
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let id = store::heard_read(other, "ws", OR_ST)
+  other.close()
+  id
+}
+
+test "heard: thread data and position commit or roll back together" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-thread")
+  let ev = core.events
+  let _ = core.db.flush_soon()
+  let start = sh.ran.length()
+  heard_event(ev, 1, "thread", "{\"id\":7,\"entries\":[{\"n\":1,\"kind\":\"msg\",\"text\":\"first\"}]}")
+  heard_check(heard_count(sh, start, "COMMIT") == 0 && heard_count(sh, start, "BEGIN IMMEDIATE") == 1, "deferred in one shared transaction")
+  heard_elapsed(core, 2000)
+  heard_check(heard_count(sh, start, "COMMIT") == 1 && heard_count(sh, start, "BEGIN IMMEDIATE") == 1, "just one transaction")
+  heard_check(heard_reopen(sh, "heard-thread") == Some("af.1"), "position committed at 2000ms")
+  sh.fail_commits = 1
+  let next = wire::Event::{ id: Some("af.2"), name: "thread", data: "{\"id\":7,\"entries\":[{\"n\":2,\"kind\":\"msg\",\"text\":\"second\"}]}" }
+  heard_check(ev.apply_sse_batch([next]) is sql::SqlResult::Ok(_), "buffered before deferred commit")
+  heard_elapsed(core, 2000)
+  heard_check(store::history_entry_numbers(core.db, OR_ST, 7) == [1], "second entry rolled back")
+  heard_check(ev.last_event_id == Some("af.1") && ev.cursor.since() == Some("af.1"), "stream position restored")
+  heard_check(heard_reopen(sh, "heard-thread") == Some("af.1"), "durable position restored")
+  sh.dispose()
+}
+
+test "heard: a delayed commit failure offers the same position again" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-loss")
+  let losses = core.db.soon_rollback_count()
+  heard_event(core.events, 1, "workload")
+  sh.fail_commits = 1
+  heard_elapsed(core, 5000)
+  heard_check(core.db.soon_rollback_count() == losses + 1L, "delayed commit rolled back")
+  heard_check(store::heard_read(core.db, "ws", OR_ST).is_none(), "lost write no longer visible")
+  // Repeating the ID cannot move the cursor. Only forgetting the lost write can save it.
+  heard_event(core.events, 1, "workload")
+  heard_elapsed(core, 5000)
+  heard_check(heard_reopen(sh, "heard-loss") == Some("af.1"), "same id committed")
+  sh.dispose()
+}
+
+test "heard: a refused cursor write restores the prior readings and stream position" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-refused")
+  or_overview(core, 1)
+  let _ = core.db.flush_soon()
+  let ev = core.events
+  heard_event(ev, 1, "overview-patch", "{\"set\":{\"machine\":{\"cpu\":2}}}")
+  let held = ev.rd.held.of(core.db.id, OR_ST)
+  heard_check(held.length() > 0, "first readings held")
+  // (a position is held for the batch's commit, so the write that can be refused is the batch's opening)
+  let _ = core.db.flush_soon()
+  sh.refuse.set("sql.exec", "write refused")
+  let next = wire::Event::{ id: Some("af.2"), name: "overview-patch", data: "{\"set\":{\"machine\":{\"cpu\":3}}}" }
+  heard_check(ev.apply_sse_batch([next]) is sql::SqlResult::Err(_), "write error returned to the stream")
+  sh.refuse.remove("sql.exec")
+  heard_check(ev.cursor.since() == Some("af.1") && ev.last_event_id == Some("af.1"), "unpublished id")
+  heard_check(base_codec::json_stringify(base_codec::json_obj(ev.rd.held.of(core.db.id, OR_ST))) == base_codec::json_stringify(base_codec::json_obj(held)), "readings restored")
+  heard_check(store::heard_read(core.db, "ws", OR_ST) == Some("af.1"), "only the committed position read back")
+  heard_event(ev, 2, "workload")
+  heard_elapsed(core, 5000)
+  heard_check(heard_reopen(sh, "heard-refused") == Some("af.2"), "the next id kept")
+  sh.dispose()
+}
+
+test "heard: a fresh reading forgets a pending position until the last list is paid" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-reading")
+  let ev = core.events
+  heard_event(ev, 5, "workload")
+  let epoch = ev.heard_reading()
+  heard_check(store::heard_read(core.db, "ws", OR_ST).is_none(), "reading clears the pending position")
+  heard_elapsed(core, 5000)
+  heard_check(heard_reopen(sh, "heard-reading").is_none(), "old deadline cannot restore it")
+  for list in HEARD_LISTS { ev.heard_list_read(list, epoch, list != "marks") }
+  heard_check(store::heard_read(core.db, "ws", OR_ST).is_none(), "missing list blocks the position")
+  let start = sh.ran.length()
+  ev.heard_list_read("marks", epoch, true)
+  heard_check(store::heard_read(core.db, "ws", OR_ST) == Some("af.5"), "last list restores position")
+  heard_check(heard_count(sh, start, "COMMIT") == 0, "reading can defer its commit too")
+  heard_elapsed(core, 5000)
+  heard_check(heard_count(sh, start, "COMMIT") == 1 && heard_reopen(sh, "heard-reading") == Some("af.5"), "last list committed")
+  sh.dispose()
+}
+
+test "heard: core stop commits early and cancels the old deadline" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-stop")
+  let start = sh.ran.length()
+  heard_event(core.events, 7, "workload")
+  heard_check(heard_count(sh, start, "COMMIT") == 0, "still pending")
+  core.stop()
+  heard_check(heard_count(sh, start, "COMMIT") == 1 && heard_reopen(sh, "heard-stop") == Some("af.7"), "committed on stop")
+  heard_elapsed(core, 5000)
+  heard_check(heard_count(sh, start, "COMMIT") == 1, "no second commit")
+  sh.dispose()
+}
+
+test "heard: a workspace memory purge runs no SQL with a pending position" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "heard-purge")
+  heard_check(store::set_sync_tag(core.db, OR_ST, "overview", "v1", "ws") is sql::SqlResult::Ok(_), "save the overview tag")
+  heard_event(core.events, 1, "workload")
+  heard_check(core.db.in_transaction() is sql::SqlResult::Ok(true), "pending position")
+  let start = sh.ran.length()
+  core.purge_workspace_memory("ws", [OR_ST])
+  heard_check(sh.ran.length() == start, "the purge ran no statements")
+  heard_check(core.events.cursor.since().is_none() && !core.events.heard_pending_commit, "stream state discarded")
+  heard_check(core.db.in_transaction() is sql::SqlResult::Ok(true), "the account still owns the transaction")
+  heard_check(store::get_sync_tag(core.db, OR_ST, "overview") is sql::SqlResult::Ok(Some(_)), "the drop transaction owns tag deletion")
+  core.events.reset_state()
+  heard_check(store::get_sync_tag(core.db, OR_ST, "overview") is sql::SqlResult::Ok(None), "a normal reset clears the tag")
+  core.stop()
+  sh.dispose()
+}

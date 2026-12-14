@@ -4,7 +4,6 @@
 
 import "base_codec"
 import "station_common"
-import "builders_core"
 import "crypto"
 import "form"
 import "js_json"
@@ -40,15 +39,35 @@ fn note_in_mem_home_ws(data : String, ws : String, disk_gen : Int64) -> Int64 {
   next
 }
 
-fn read_cloud_home_gen_disk(data : String) -> Int64 {
-  match station_ops::read_text_strict(state_path(data)) {
-    Some(text) => match base_codec::json_parse(text) {
-      Ok(j) => match json_int64_opt(base_codec::json_get(j, "homeGen")) {
-        Some(g) if g >= 0L => g
-        _ => 0L
-      }
-      Err(_) => 0L
+// Install the host's read-only projection at startup. Other embeddings keep
+// their strict disk reader. A supplied CloudFs always takes precedence.
+let HOME_GEN_READER : Mutex[Option[(String) -> Int64]] = Mutex::new(None)
+
+pub fn set_home_gen_reader(reader : Option[(String) -> Int64]) -> Unit {
+  let _ = HOME_GEN_READER.lock()
+  HOME_GEN_READER.set(reader)
+  HOME_GEN_READER.unlock()
+}
+
+pub fn disk_home_gen(j : base_codec::Json) -> Int64 {
+  match json_int64_opt(base_codec::json_get(j, "homeGen")) {
+    Some(g) if g >= 0L => g
+    _ => 0L
+  }
+}
+
+fn read_cloud_home_gen_disk(data : String, fs : Option[CloudFs]) -> Int64 {
+  let path = state_path(data)
+  let raw = match fs {
+    Some(io) => match (io.read_text)(path) { Ok(text) => text; Err(_) => None }
+    None => {
+      let reader = HOME_GEN_READER.lock()
+      HOME_GEN_READER.unlock()
+      match reader { Some(f) => return f(path); None => station_ops::read_text_strict(path) }
     }
+  }
+  match raw {
+    Some(text) => match base_codec::json_parse(text) { Ok(j) => disk_home_gen(j); Err(_) => 0L }
     None => 0L
   }
 }
@@ -61,8 +80,8 @@ fn sync_station_brand(state : Option[CloudState]) -> Unit {
   let _ = station_ops::set_station_cloud(origin)
 }
 
-pub fn home_workspace_gen(data : String) -> Int64 {
-  let disk_gen = read_cloud_home_gen_disk(data)
+pub fn home_workspace_gen(data : String, fs : Option[CloudFs] = None) -> Int64 {
+  let disk_gen = read_cloud_home_gen_disk(data, fs)
   let m = HOME_WS_STATE.lock()
   let mem_gen = match m.get(data) {
     Some((_, g)) => g
@@ -396,23 +415,6 @@ pub fn bodies_path(data : String, ws : String, sep : String = "/") -> String {
 
 pub fn person_chains_path(data : String, sep : String = "/") -> String {
   nodepath::join(sep, [mesh_dir(data, sep=sep), "person-chains.json"])
-}
-
-/// Build a production signature verifier backed by `client/shell`'s `libcrux` `crypto.verify` op.
-pub fn shell_verifier_of_client(
-  client : builders_core::ShellClient,
-) -> (String, Bytes, Bytes, Bytes) -> Bool {
-  station_rules_bridge::shell_verifier(fn(op : String, args_json : String) -> String {
-    let args = match base_codec::json_parse(args_json) {
-      base_codec::JsonParseResult::Ok(j) => j
-      base_codec::JsonParseResult::Err(_) => base_codec::json_obj([])
-    }
-    // sync: delegate cryptographic signature verification to client/shell libcrux
-    match client.shell_sync_json(op, args) {
-      Ok(v) => base_codec::json_stringify(base_codec::json_obj([("value", v)]))
-      Err(_) => "{\"value\":false}"
-    }
-  })
 }
 
 // ── Filesystem capability (in-memory for tests, ShellClient for production) ──
@@ -1555,7 +1557,8 @@ pub struct CloudStore {
   pub mut plane_lock_seq : Option[Int64]
   pub mut plane_lock_seqs : Map[String, Option[Int64]]
   pub mut plane_lock_hashes : Map[String, String]
-  pub mut plane_parted : Map[String, String]
+  pub mut plane_lock_sent : Map[String, String]
+  pub mut warn_lock : (String) -> Unit
   // presence.ts `planeTeller`'s `told`: how far each workspace's chain went as the plane was last told of it on this
   // socket (`plane_tell`).
   pub mut plane_told : Map[String, Int64]
@@ -1579,6 +1582,9 @@ pub struct CloudStore {
   mut last_lock_raw : LockFileState
   mut joined_cached_raw : Map[String, LockFileState]
   mut joined_lock_raw : Map[String, LockFileState]
+  // What host_mesh found of a rig's add under a lock (`rig_holds_cached`): its key names everything the answer reads
+  // (the lock's word, its person's chain head and the add's text), its value the times it holds between.
+  pub rig_hold_cache : station_common::BoundedFifoMap[(Double, Double, Bool)]
   pub mut on_person_chains_saved : Option[() -> Unit]
 }
 
@@ -1650,7 +1656,8 @@ pub fn CloudStore::open(
     plane_lock_seq: None,
     plane_lock_seqs: Map::new(),
     plane_lock_hashes: Map::new(),
-    plane_parted: Map::new(),
+    plane_lock_sent: Map::new(),
+    warn_lock: fn(_ : String) -> Unit { () },
     plane_told: Map::new(),
     home_plane: None,
     moved_offered: Map::new(),
@@ -1672,6 +1679,7 @@ pub fn CloudStore::open(
     last_lock_raw: initial_lock_raw,
     joined_cached_raw: Map::new(),
     joined_lock_raw: initial_joined_lock_raw,
+    rig_hold_cache: station_common::BoundedFifoMap::new(512),
     on_person_chains_saved: None,
   }
   let _ = note_in_mem_home_ws(
@@ -1973,6 +1981,44 @@ pub fn CloudStore::lock_of(self : CloudStore, ws : Option[String]) -> Option[Kep
     self.joined_locks.set(w, read)
   }
   read
+}
+
+/// Whether `read_lock` would read the lock kept for `ws` on disk now as the one this store holds (the same head, or
+/// none for both), with a broken lock on either side read as not: what `lock.json` reads as is decided by its text and
+/// its `.off` alone, so a text unchanged since the store read it is answered by the `.off` without folding or
+/// verifying the chain again; a text that changed is read and folded as `read_lock` does.
+pub fn CloudStore::disk_lock_matches_loaded(self : CloudStore, ws : Option[String] = None) -> Bool {
+  let loaded = self.lock_of(ws)
+  let loaded_head = match loaded {
+    Some(l) => match l.state { Some(st) => Some(st.head); None => return false }
+    None => None
+  }
+  let home = self.is_home(ws) || ws is None
+  let path = self.lock_file(ws)
+  let cur = read_lock_file_state(path, self.fs)
+  let cached = if home { Some(self.cached_lock_raw) } else { self.joined_cached_raw.get(ws.unwrap_or("")) }
+  match cached {
+    Some(was) if lock_file_state_eq(cur, was) => match cur {
+      LockFileState::Missing => return loaded_head is None
+      LockFileState::ReadErr => return false
+      LockFileState::Text(_) => match loaded {
+        Some(l) => match l.state {
+          Some(st) if !st.disabled => return match read_off(path, self.fs) {
+            Ok(None) => true
+            Ok(Some(off)) => !station_common::str_array_contains(off.genesis, st.genesis)
+            Err(_) => false
+          }
+          _ => ()
+        }
+        None => ()
+      }
+    }
+    _ => ()
+  }
+  match read_lock_from_state(path, cur, self.fs, verify_fn=self.verify_fn) {
+    Some(l) => match l.state { Some(st) => loaded_head == Some(st.head); None => false }
+    None => loaded_head is None
+  }
 }
 
 pub fn CloudStore::chain(self : CloudStore, ws : Option[String] = None) -> Option[KeptLock] {
@@ -2895,75 +2941,6 @@ pub fn CloudStore::syncing_moved(
   false
 }
 
-/// Whether `peer` is excluded by an in-force `station.remove` statement in `ws` (1:1 with Node `Cloud.outOf`:
-/// checks `roster_moved`'s `in_force` removals and verifies leaving them out restores `peer` to `stations`, so
-/// cancelled, unauthorized, or historical non-in-force removals never block a legitimate station from bootstrapping).
-pub fn CloudStore::is_removed_station(
-  self : CloudStore,
-  now_secs : Double,
-  peer : String,
-  ws : Option[String] = None,
-) -> Bool {
-  if peer.length() == 0 {
-    return false
-  }
-  let kl = match self.chain(ws=ws) {
-    Some(l) => l
-    None => return false
-  }
-  match kl.state {
-    Some(s) if s.moved is Some(_) => ()
-    _ => return false
-  }
-  let eff = match self.locked(now_secs, ws=ws) {
-    Some(e) => e
-    None => return false
-  }
-  if eff.waiting {
-    return false
-  }
-  match eff.state {
-    Some(st) => if st.stations.contains(peer) { return false }
-    None => return false
-  }
-  let id = self.id_of(ws)
-  let chains : Array[Array[form::Json]] = []
-  for i in 0..<self.person_chains.length() {
-    chains.push(self.person_chains[i].1)
-  }
-  let bodies_store = self.bodies(ws=ws)
-  let kept_bodies = bodies_store.values()
-  let r0 = station_rules_bridge::roster_moved(id, kl.entries, chains, kept_bodies, [], verify_fn=self.verify_fn)
-  let removals : Array[String] = []
-  for i in 0..<r0.in_force.length() {
-    let (_, bh) = r0.in_force[i]
-    match bodies_store.get(bh) {
-      Some(b) => {
-        let is_rem = match form::json_field(Some(b), "kind") {
-          Some(form::Json::Str(k)) => k == "station.remove"
-          _ => false
-        }
-        if is_rem {
-          match form::json_field(Some(b), "key") {
-            Some(form::Json::Str(k)) if k == peer => {
-              if !station_common::str_array_contains(removals, bh) {
-                removals.push(bh)
-              }
-            }
-            _ => ()
-          }
-        }
-      }
-      None => ()
-    }
-  }
-  if removals.length() == 0 {
-    return false
-  }
-  let r1 = station_rules_bridge::roster_moved(id, kl.entries, chains, kept_bodies, removals, verify_fn=self.verify_fn)
-  station_common::str_array_contains(r1.stations, peer)
-}
-
 /// Effective roster state for `ws`: while a moved workspace is `waiting`, falls back to the pinned
 /// pre-move chain's roster so stations can still sync logs and bodies (`Cloud.rosterOf`).
 pub fn CloudStore::roster_of(
@@ -3436,22 +3413,6 @@ pub fn CloudStore::membership(self : CloudStore, ws : String, now_secs : Double)
     i = i + 1
   }
   None
-}
-
-pub fn CloudStore::is_rig_only(self : CloudStore, now_secs : Double) -> Bool {
-  let ms = self.memberships(now_secs)
-  if ms.length() == 0 {
-    return false
-  }
-  let mut i = 0
-  while i < ms.length() {
-    match ms[i].rig {
-      None => return false
-      Some(_) => ()
-    }
-    i = i + 1
-  }
-  true
 }
 
 pub fn CloudStore::full_memberships(self : CloudStore, now_secs : Double) -> Array[Membership] {

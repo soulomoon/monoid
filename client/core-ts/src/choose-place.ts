@@ -7,9 +7,16 @@
 // refusal, a station not up or task-only, an answer that is not one, a station failing, the workspace's permissions
 // changed meanwhile) places nothing: nothing is made, never the policy got round. `newChat.create` of a key never
 // placed asks once itself and makes the chat only where it was to be made (choose-calls.ts).
+// What a station's link says of the route alone is kept (`Choose.placeRoutes`, a station's own, let go of as its link
+// comes up again: `placeStationBack`): one that answered 404, 405 or 501 on its link now is a station from before, so
+// a new chat sent there is made where it was to be made at once, nothing asked (the answer never read what was
+// picked). The page asks ahead (`ahead`) as its first words or files are put in, of a station whose route is not
+// known on its link and which does not say the policy is in force, only to learn it: its answer is dropped (a
+// `shadow` station keeps one observation more a link). Every other send asks as before, a station with the route
+// included. (to go with the new chat's remaking: its chat addressed by its key, its station settled after it is sent)
 // pion/client-core cc_choose_place.pion is 1:1 with it.
 import { Effect } from "effect";
-import type { Choose, Placement } from "./choose.ts";
+import type { Choose, Placement, PlaceRoute } from "./choose.ts";
 import type { Inner } from "./core.ts";
 import { CoreError } from "./error.ts";
 import { t } from "./i18n.ts";
@@ -28,13 +35,16 @@ const BEFORE = [404, 405, 501];
 const CARRIED = ["runtime", "model", "effort", "fast", "speed", "tui", "context"];
 
 /// Where a new chat of scope `scope` by key `key` goes, shown on `station` ("": no station up was shown): the station it
-/// is to be made on and its name. Not automatic assignment: `station` as it is, nothing asked.
-export function placeNew(inner: Inner, choose: Choose, scope: string, station: string, key: string, oName: string): Effect.Effect<{ station: string; name: string | null }, CoreError> {
+/// is to be made on and its name. Not automatic assignment: `station` as it is, nothing asked. `ahead`: asked as the
+/// page's first words or files are put in, before they are sent, to learn the route alone (null answered).
+export function placeNew(inner: Inner, choose: Choose, scope: string, station: string, key: string, oName: string, ahead = false): Effect.Effect<{ station: string; name: string | null } | null, CoreError> {
   return Effect.suspend(() => {
     if (oName !== "new" || !choose.autoMode(scope)) {
+      if (ahead) return Effect.succeed(null);
       if (station === "") return Effect.fail(CoreError.invalid(t("core-logic.choose.error.auto_empty")));
       return Effect.succeed({ station, name: null });
     }
+    if (ahead) return Effect.as(Effect.ignore(decide(inner, choose, scope, station, key, oName, true)), null);
     return Effect.map(decide(inner, choose, scope, station, key, oName), (p) => {
       choose.place(key, p);
       return { station: p.station, name: nameOf(choose, scope, p.station) };
@@ -60,7 +70,16 @@ function nameOf(choose: Choose, scope: string, station: string): string | null {
   return typeof s?.name === "string" && s.name !== "" ? s.name : null;
 }
 
-function decide(inner: Inner, choose: Choose, scope: string, station: string, key: string, oName: string): Effect.Effect<Placement, CoreError> {
+/// Station `station`'s link come up again: what it said of the route on the one before known no more.
+export function placeStationBack(choose: Choose, station: string): void {
+  choose.placeRoutes.set(station, { link: (choose.placeRoutes.get(station)?.link ?? 0) + 1 });
+}
+
+function routeOf(choose: Choose, at: string): PlaceRoute {
+  return choose.placeRoutes.get(at) ?? { link: 0 };
+}
+
+function decide(inner: Inner, choose: Choose, scope: string, station: string, key: string, oName: string, ahead = false): Effect.Effect<Placement, CoreError> {
   return Effect.suspend(() => {
     // (asked of the station shown where it says the policy is in force, else of one up that says so, else of the one
     // shown, else of any up; what is picked read as on the station shown)
@@ -69,6 +88,11 @@ function decide(inner: Inner, choose: Choose, scope: string, station: string, ke
     const asked = (shown !== undefined && choose.enforcing(shown) ? shown : undefined) ?? choose.upIn(scope, null, true) ?? shown ?? choose.upIn(scope, null);
     if (asked === undefined) return Effect.fail(CoreError.invalid(t("core-logic.choose.error.auto_empty")));
     const at: string = asked.station;
+    const route = routeOf(choose, at);
+    // (asked ahead only to learn the route: of a station whose route is not known on its link nor asked ahead on it,
+    // never of one saying the policy is in force, whose placement holds room for a chat not sent)
+    if (ahead && (route.route !== undefined || route.ahead === true || choose.enforcing(asked))) return Effect.fail(CoreError.invalid(t("core-logic.choose.error.auto_empty")));
+    if (ahead) choose.placeRoutes.set(at, { ...route, ahead: true });
     const preview = choose.preview(typeof shown?.station === "string" ? shown.station : at, oName);
     const picked = choose.pickedNow(scope);
     const sticky = choose.autoRecent(scope);
@@ -79,12 +103,21 @@ function decide(inner: Inner, choose: Choose, scope: string, station: string, ke
     if (sticky !== undefined) request.stickyStation = sticky;
     const gen = inner.store.authGen.workspaceAuthGen(scope);
     const failed = (error: string) => CoreError.invalid(t("core-logic.choose.error.place_failed", { error }));
+    // (a station from before on its link now: where it was to be made, nothing asked, as its 404 would say below;
+    // never one saying the policy is in force, whatever it said before)
+    if (!ahead && route.route === false && station !== "" && !choose.enforcing(asked)) return Effect.succeed({ station, policy: false, gen });
     const call = Effect.flatMap(
       Effect.try({ try: () => inner.stations.link(at)?.addr ?? StationAddr.parse(at), catch: (e) => (e instanceof CoreError ? e : failed(String(e))) }),
       (addr) => inner.stations.requests.call(addr, "POST", "/scheduling/place", { request }, { quiet: true }),
     );
     return Effect.flatMap(
-      Effect.match(call, { onFailure: (e): { e: CoreError } => ({ e }), onSuccess: (answer): { answer: J } => ({ answer }) }),
+      Effect.map(Effect.match(call, { onFailure: (e): { e: CoreError } => ({ e }), onSuccess: (answer): { answer: J } => ({ answer }) }), (got) => {
+        // (what its link now says of the route, where it answered at all on the link it was asked on)
+        const now = routeOf(choose, at);
+        const status = "e" in got ? got.e.status : 200;
+        if (now.link === route.link && status !== undefined) choose.placeRoutes.set(at, { ...now, route: !BEFORE.includes(status) });
+        return got;
+      }),
       (got): Effect.Effect<Placement, CoreError> => {
         // (what it was asked under gone meanwhile: its answer dropped, nothing made)
         if (inner.store.authGen.workspaceAuthGen(scope) !== gen) return Effect.fail(new CoreError("auth_stale", t("core-misc.auth.stale")));

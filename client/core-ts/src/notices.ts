@@ -22,7 +22,7 @@ const arr = (v: unknown): J[] => arrU(v) ?? [];
 const get = (v: unknown, k: string): J => getU(v, k);
 
 /// How many notices a workspace holds, and the plain topic.
-const KEEP = 20;
+export const KEEP = 50;
 /// How long a notice's body may be, in characters.
 export const BODY = 140;
 
@@ -31,7 +31,7 @@ export const BODY = 140;
 type Seen = { state: string | null; seq: number; decision: number | null; pending: boolean; told: number | null };
 
 /// What a workspace has heard of its chats: how the rows that changed this run stood when last looked at.
-type Heard = { seen: Map<string, Map<string, Seen>>; items: J[] };
+type Heard = { seen: Map<string, Map<string, Seen>>; items: J[]; loaded: boolean };
 
 /// A row that changed: as it was and as it is (undefined: not there).
 export type Changed = { id: string; before: J | undefined; after: J | undefined };
@@ -43,6 +43,9 @@ export type NoticesEnv = {
   slackUsers: (station: string) => string[];
   emailOf: (workspace: string) => string | null;
   now: () => number;
+  stationNameOf?: (station: string) => string | null;
+  load?: (workspace: string) => J[];
+  save?: (workspace: string, items: J[]) => void;
 };
 
 export class Notices {
@@ -55,15 +58,36 @@ export class Notices {
   }
 
   #heard(w: Workspace): Heard {
-    return w.part<Heard>("heard", () => ({ seen: new Map(), items: [] }));
+    const h = w.part<Heard>("heard", () => ({ seen: new Map(), items: [], loaded: false }));
+    if (!h.loaded) {
+      h.loaded = true;
+      if (this.#env.load !== undefined) {
+        const kept = this.#env.load(w.id);
+        if (kept.length > 0) h.items.push(...kept.slice(Math.max(kept.length - KEEP, 0)));
+      }
+    }
+    return h;
+  }
+
+  /// Appends a system notice (`billed` / `connect_error` / `profile_login` / `invite`) into the workspace's ring buffer.
+  recordSystem(notice: J): J {
+    const ws = typeof get(notice, "workspace") === "string" ? notice.workspace : "";
+    if (ws === "") return structuredClone(notice);
+    const its = this.#env.workspaces.of(ws);
+    const items = this.#heard(its).items;
+    items.push(notice);
+    while (items.length > KEEP) items.shift();
+    this.#env.save?.(ws, items);
+    this.#seen.touch();
+    return structuredClone(notice);
   }
 
   /// A workspace's notices; with none given, every workspace's, the latest KEEP.
   value(workspace: string | null): J {
     this.#seen.read();
     if (workspace !== null) {
-      const w = this.#env.workspaces.get(workspace);
-      return { items: w ? structuredClone(this.#heard(w).items) : [] };
+      const w = this.#env.workspaces.of(workspace);
+      return { items: structuredClone(this.#heard(w).items) };
     }
     const all = this.#env.workspaces.all().flatMap((w) => structuredClone(this.#heard(w).items));
     const n = (v: J) => {
@@ -123,12 +147,14 @@ export class Notices {
     const at = station.indexOf("/");
     const [workspace, id] = at >= 0 ? [station.slice(0, at), station.slice(at + 1)] : ["", station];
     const session = typeof get(row, "id") === "string" ? row.id : "";
+    const stationName = this.#env.stationNameOf?.(station) ?? null;
     const notice = {
       id: localId("n"),
       kind,
       station,
       workspace,
       stationId: id,
+      ...(stationName !== null && stationName !== "" ? { stationName } : {}),
       session,
       thread: get(row, "thread") ?? null,
       seq: seq !== null && seq > 0 ? seq : null,
@@ -141,6 +167,7 @@ export class Notices {
     const items = this.#heard(into).items;
     items.push(notice);
     while (items.length > KEEP) items.shift();
+    this.#env.save?.(workspace, items);
     return structuredClone(notice);
   }
 }

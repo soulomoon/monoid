@@ -160,7 +160,12 @@ const FRAME = `<!doctype html>
     worker.postMessage({ type: "stillfail-preview-frame", nonce });
     inner = document.createElement("iframe");
     inner.src = params.get("path") || "/";
-    inner.addEventListener("load", () => { report(); moving = false; });
+    const landed = () => { report(); moving = false; };
+    inner.addEventListener("load", () => {
+      // Back and Forward between anchors change the hash without loading a document.
+      inner.contentDocument?.defaultView?.addEventListener("hashchange", landed);
+      landed();
+    });
     document.body.append(inner);
     // Marking the page for a chat (annotate.js, web/src/annotate/frame.ts), when it loaded.
     annotator()?.attach(inner, nonce);
@@ -214,34 +219,54 @@ async function relay(event, url) {
   if (!frame) return plain(502, ${browserWords("cloud.preview.gone")});
   const request = event.request;
   const body = request.method === "GET" || request.method === "HEAD" ? null : new Uint8Array(await request.arrayBuffer());
+  const signal = request.signal;
+  if (signal?.aborted) throw signal.reason;
   const channel = new MessageChannel();
   // The answer as it comes (web/src/previewBridge.ts): its head, then its body into a stream; or whole (an older client).
   let body$ = null;
   let settled = false;
+  let rejectHead;
+  const close = () => {
+    settled = true;
+    signal?.removeEventListener("abort", aborted);
+    channel.port1.close();
+  };
   const stop = () => {
     if (settled) return;
-    settled = true;
     channel.port1.postMessage({ cancel: true });
+    close();
+  };
+  const aborted = () => {
+    stop();
+    rejectHead(signal.reason);
+    body$.error(signal.reason);
   };
   const stream = new ReadableStream({ start(c) { body$ = c; }, cancel: stop });
-  request.signal?.addEventListener("abort", () => { stop(); try { body$.error(new Error("aborted")); } catch {} });
-  const head = new Promise((resolve) => {
+  const head = new Promise((resolve, reject) => {
+    rejectHead = reject;
     channel.port1.onmessage = (m) => {
       const reply = m.data;
       if (reply.head) return resolve(reply.head);
       if (reply.chunk) { try { body$.enqueue(reply.chunk); } catch {} return; }
-      if (reply.end) { settled = true; try { body$.close(); } catch {} return; }
+      if (reply.end) { close(); body$.close(); return; }
       if (reply.error) {
-        settled = true;
-        try { body$.error(new Error(reply.error)); } catch {}
+        close();
+        body$.error(new Error(reply.error));
         return resolve({ error: reply.error });
       }
       // Whole.
-      settled = true;
+      close();
       resolve({ status: reply.status, headers: reply.headers, whole: reply.body });
     };
   });
-  frame.postMessage({ type: "stillfail-preview-fetch", streams: true, cache: request.cache, method: request.method, path: url.pathname + url.search, headers: [...request.headers], body }, [channel.port2, ...(body ? [body.buffer] : [])]);
+  signal?.addEventListener("abort", aborted);
+  try {
+    frame.postMessage({ type: "stillfail-preview-fetch", streams: true, cache: request.cache, method: request.method, path: url.pathname + url.search, headers: [...request.headers], body }, [channel.port2, ...(body ? [body.buffer] : [])]);
+  } catch (error) {
+    close();
+    channel.port2.close();
+    throw error;
+  }
   const reply = await head;
   if (reply.error) return plain(502, reply.error);
   const empty = request.method === "HEAD" || [101, 204, 205, 304].includes(reply.status);

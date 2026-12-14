@@ -1,0 +1,200 @@
+import "base_codec"
+import "crypto"
+import "host_shim"
+import "station_sys"
+
+// Of each connect moved here that is not routed, the chats of it still on their way here (station/src/connects/
+// workspace.ts `awaiting`, `await`, `keepFor`, `arrived`, `saveAwaiting`): `<data>/replica/awaiting.json` (connect id to
+// the session keys it waits for, Node's bytes) and, beside it, what its platform said meanwhile, one `ChatEvent` a line
+// in `<data>/replica/awaiting/<sha256(id)[:32]>.jsonl`, in the order it came. Either engine reads what the other wrote.
+// What is kept goes, in order, once no chat of its connect is still on its way (`awaiting_arrived`). One lock for all
+// that the files change under (`inAwaiting`): a take, a message kept and a chat arriving never write over each other.
+
+struct Awaiting {
+  // Its connects, as they first came (Node's Map order, which awaiting.json keeps); those waiting for nothing any more
+  // are left out of `waits` alone.
+  ids : Array[String]
+  waits : Map[String, Array[String]]
+  // Whether awaiting.json may be written: one there that could not be read is never written over.
+  writable : Bool
+}
+
+let AWAITING : Mutex[Map[String, Awaiting]] = Mutex::new(Map::new())
+
+fn awaiting_json(data : String) -> String { data + "/replica/awaiting.json" }
+
+// Where what connect `id` said meanwhile is kept (workspace.ts `awaitingFile`).
+pub fn awaiting_file(data : String, id : String) -> String {
+  data + "/replica/awaiting/" + crypto::sha256_hex(id.to_bytes()).slice(0, 32) + ".jsonl"
+}
+
+// awaiting.json as the station starts (workspace.ts' constructor): none, empty or not JSON, nothing waits; a connect of
+// no key, or keys not a list, is none. One that cannot be read waits for nothing and is never written over.
+fn awaiting_read(data : String) -> Awaiting {
+  let out = Awaiting::{ ids: [], waits: Map::new(), writable: true }
+  let raw = match station_sys::read_file_strict(awaiting_json(data)) {
+    Ok(b) => b.to_string()
+    Err(NotFound) => return out
+    Err(_) => {
+      awaiting_say(awaiting_json(data) + " cannot be read: the chats on their way here are not waited for")
+      return Awaiting::{ ..out, writable: false }
+    }
+  }
+  match base_codec::json_parse(raw) {
+    Ok(Obj(fields)) => {
+      for kv in fields {
+        let (id, keys) = kv
+        let kept : Array[String] = []
+        match keys { Arr(ks) => { for k in ks { match k { Str(s) if s != "" && !kept.contains(s) => kept.push(s); _ => () } } }; _ => () }
+        if id == "" || kept.length() == 0 || out.waits.contains(id) { continue }
+        out.ids.push(id)
+        out.waits.set(id, kept)
+      }
+    }
+    Ok(_) => ()
+    Err(e) => awaiting_say(awaiting_json(data) + " is not JSON (" + e + "): nothing kept for chats on their way")
+  }
+  out
+}
+
+// What waits at `data`, read once a process (`f` under the lock).
+fn in_awaiting(data : String, f : (Awaiting) -> Unit) -> Unit {
+  AWAITING.with_lock(fn(m : Map[String, Awaiting]) -> Unit {
+    let a = match m.get(data) {
+      Some(a) => a
+      None => { let a = awaiting_read(data); m.set(data, a); a }
+    }
+    f(a)
+  })
+}
+
+// awaiting.json written whole, in the connects' order (workspace.ts `saveAwaiting`: a file beside it put in its place).
+fn awaiting_save(data : String, a : Awaiting) -> Result[Unit, String] {
+  if !a.writable { return Err(awaiting_json(data) + " cannot be read: not written over") }
+  let fields : Array[(String, base_codec::Json)] = []
+  for id in a.ids {
+    match a.waits.get(id) {
+      Some(ks) => {
+        let keys : Array[base_codec::Json] = []
+        for k in ks { keys.push(base_codec::json_str(k)) }
+        fields.push((id, base_codec::json_arr(keys)))
+      }
+      None => ()
+    }
+  }
+  if !station_sys::mkdir_p(data + "/replica") { return Err("cannot make " + data + "/replica") }
+  if station_sys::write_file_atomic(awaiting_json(data), base_codec::json_stringify(base_codec::json_obj(fields)).to_bytes(), mode=384) { Ok(()) } else { Err("cannot write " + awaiting_json(data)) }
+}
+
+// Connect `id` keeps what it says for chats `keys` until each is here (workspace.ts `await`), merged into what it waits
+// for already: whether it waited for none before (so a take that fails after lets it go again, `awaiting_drop`).
+pub fn awaiting_add(data : String, id : String, keys : Array[String]) -> Result[Bool, String] {
+  let mut out : Result[Bool, String] = Ok(false)
+  in_awaiting(data, fn(a : Awaiting) -> Unit {
+    let had = a.waits.get(id)
+    let merged : Array[String] = []
+    for k in had.unwrap_or([]) { merged.push(k) }
+    for k in keys { if k != "" && !merged.contains(k) { merged.push(k) } }
+    if id == "" || merged.length() == 0 { return }
+    a.waits.set(id, merged)
+    if !a.ids.contains(id) { a.ids.push(id) }
+    out = match awaiting_save(data, a) {
+      Ok(_) => Ok(had.is_none())
+      Err(e) => {
+        // (not kept on disk: not waited for either, as it was)
+        match had { Some(ks) => a.waits.set(id, ks); None => { let _ = a.waits.remove(id) } }
+        Err(e)
+      }
+    }
+  })
+  out
+}
+
+// Connect `id` waits for none of its chats any more, what it kept dropped: a take that failed once it was waited for.
+pub fn awaiting_drop(data : String, id : String) -> Unit {
+  in_awaiting(data, fn(a : Awaiting) -> Unit {
+    if !a.waits.contains(id) { return }
+    let _ = a.waits.remove(id)
+    match awaiting_save(data, a) { Err(e) => awaiting_say(e); Ok(_) => () }
+    let _ = station_sys::unlink(awaiting_file(data, id))
+  })
+}
+
+// Whether connect `id` waits for chats on their way here.
+pub fn awaiting_has(data : String, id : String) -> Bool {
+  let mut has = false
+  in_awaiting(data, fn(a : Awaiting) -> Unit { has = a.waits.contains(id) })
+  has
+}
+
+// Every session key a connect here waits for, once each.
+pub fn awaiting_keys(data : String) -> Array[String] {
+  let out : Array[String] = []
+  in_awaiting(data, fn(a : Awaiting) -> Unit {
+    for id in a.ids { match a.waits.get(id) { Some(ks) => { for k in ks { if !out.contains(k) { out.push(k) } } }; None => () } }
+  })
+  out
+}
+
+// What connect `id`'s platform said, `event` (a `ChatEvent` as JSON), kept for its chats on their way (workspace.ts
+// `keepFor`): true once it is on disk, false where it waits for none (the caller takes it as it would any), an error
+// where it waits but the line could not be written (not taken: its platform gives it again).
+pub fn awaiting_keep_event(data : String, id : String, event : base_codec::Json) -> Result[Bool, String] {
+  let mut out : Result[Bool, String] = Ok(false)
+  in_awaiting(data, fn(a : Awaiting) -> Unit {
+    if !a.waits.contains(id) { return }
+    if !station_sys::mkdir_p(data + "/replica/awaiting") { out = Err("cannot make " + data + "/replica/awaiting"); return }
+    // (the file whole again with the line after what it had: never a line half written)
+    let file = awaiting_file(data, id)
+    let had = match station_sys::read_file_strict(file) {
+      Ok(b) => b.to_string()
+      Err(NotFound) => ""
+      Err(_) => { out = Err("cannot read " + file); return }
+    }
+    out = if station_sys::write_file_atomic(file, (had + base_codec::json_stringify(event) + "\n").to_bytes(), mode=384) { Ok(true) } else { Err("cannot write " + file) }
+  })
+  out
+}
+
+// Chats `keys` are here now: each connect waiting for no more of its chats takes what it kept (workspace.ts `arrived`),
+// its kept lines read and their file gone once awaiting.json says it waits no more, given back in order with its id,
+// a connect at a time as they came. The lines are as written: one that is not JSON is the caller's to pass over.
+pub fn awaiting_arrived(data : String, keys : Array[String]) -> Array[(String, Array[String])] {
+  let out : Array[(String, Array[String])] = []
+  let ks : Array[String] = []
+  for k in keys { if k != "" { ks.push(k) } }
+  if ks.length() == 0 { return out }
+  in_awaiting(data, fn(a : Awaiting) -> Unit {
+    let mut changed = false
+    for id in a.ids.copy() {
+      let had = match a.waits.get(id) { Some(ks) => ks; None => continue }
+      let left : Array[String] = []
+      for k in had { if !ks.contains(k) { left.push(k) } }
+      if left.length() == had.length() { continue }
+      changed = true
+      if left.length() > 0 { a.waits.set(id, left); continue }
+      let _ = a.waits.remove(id)
+      // (said so on disk before what it kept is read and taken: a stop after takes nothing twice)
+      match awaiting_save(data, a) { Err(e) => awaiting_say(e); Ok(_) => changed = false }
+      let file = awaiting_file(data, id)
+      let lines : Array[String] = []
+      match station_sys::read_file_strict(file) {
+        Ok(b) => { for l in b.to_string().split("\n") { if l != "" { lines.push(l) } } }
+        Err(NotFound) => ()
+        Err(_) => awaiting_say("what connect " + id + " kept for its chats on their way cannot be read: " + file)
+      }
+      let _ = station_sys::unlink(file)
+      out.push((id, lines))
+    }
+    if changed { match awaiting_save(data, a) { Err(e) => awaiting_say(e); Ok(_) => () } }
+  })
+  out
+}
+
+// What waits at `data` read again from disk as the next process would (a test's restart).
+pub fn awaiting_reread(data : String) -> Unit {
+  AWAITING.with_lock(fn(m : Map[String, Awaiting]) -> Unit { let _ = m.remove(data) })
+}
+
+// A line of the station's log of what was kept for chats on their way.
+fn awaiting_say(line : String) -> Unit { let _ = host_shim::write_stderr_line("connects: " + line) }

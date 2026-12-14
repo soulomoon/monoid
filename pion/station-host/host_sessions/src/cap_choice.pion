@@ -1,0 +1,214 @@
+// The account change a person asks for on a session_cap notice (actor.ts reassign).
+// Keep it with that FIFO entry. Only deliver_pending can apply it, on the original batch.
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_drivers"
+import "station_ops"
+
+struct CapChoice {
+  thread : Int64
+  seq : Int64
+  mut target : String
+  mut account : String
+  failed : Map[String, Bool]
+}
+
+// A machine import has a transcript before any local turn. It sets the id directly
+// (AGY can omit cwd), whereas even a warm start records the source before setting
+// the id. A first open interrupted before it reports the profile leaves just
+// that imported id with no owner. A second id makes that inference unsafe.
+let CAP_CONTEXT_SQL : String =
+"SELECT 1 FROM sessions s LEFT JOIN runtime_sessions r ON r.session_key=s.key AND r.id=?3 " +
+"WHERE s.key=?1 AND (r.profile IS NULL OR r.profile=?2) AND (r.runtime IS NULL OR r.runtime=?4) " +
+"AND (s.cwd<>'' OR r.id IS NULL OR (r.profile IS NULL AND NOT EXISTS (" +
+"SELECT 1 FROM runtime_sessions prior WHERE prior.session_key=s.key AND prior.id<>r.id)) " +
+"OR EXISTS (SELECT 1 FROM turns t WHERE t.session_key=s.key " +
+"AND t.ended_at>=COALESCE(r.at,0) AND t.detail IS NOT 'other: session_cap' " +
+"AND (t.profile=?2 OR (t.profile IS NULL AND r.profile=?2 AND t.outcome='completed'))))"
+
+fn cap_has_context(db : sql_db::Db, row : Map[String, base_codec::Json], key : String, profile : String) -> Bool {
+  let id = text_column(row, "runtime_session_id")
+  if id == "" { return false }
+  match db.first(
+    CAP_CONTEXT_SQL,
+    [base_codec::json_str(key), base_codec::json_str(profile), base_codec::json_str(id), sql_db::row_val(row, "runtime")],
+  ) {
+    Ok(None) => false
+    _ => true
+  }
+}
+
+fn cap_first_turn(db : sql_db::Db, key : String) -> Bool {
+  match db.first("SELECT 1 FROM turns WHERE session_key=?1 AND ended_at IS NOT NULL AND COALESCE(detail,'')!='other: session_cap' LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(None) => true
+    _ => false
+  }
+}
+
+// A strict move stays inside the configured subset even when the general failover would
+// borrow outside it. Exclude every alias of the account left and every full account before
+// ranking, so neither can hide another eligible subscription.
+fn cap_alternative(
+  w : Option[World], db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, home : Option[String],
+  row : Map[String, base_codec::Json], rt : String, profile : String, now : Int64,
+  target~ : String = "", new_chat~ : Bool = false, cap_failed~ : Option[Map[String, Bool]] = None,
+) -> Option[station_drivers::Profile] {
+  let listed = parse_session_profiles(row)
+  if target != "" && listed.length() > 0 && !listed.contains(target) { return None }
+  let model = match optional(text_column(row, "model")) {
+    Some(m) => Some(m)
+    None => match parse_profile_config(cfg, owner.data, profile, rt) { Ok(p) => p.model; Err(_) => return None }
+  }
+  let account = resolve_account_key_by_id(w, db, cfg, owner.data, profile, rt)
+  match select_profile_with_config(
+    w, db, owner, cfg, home, now, rt, model, optional(text_column(row, "ws")),
+    if target == "" { listed } else { [target] }, [profile], true, only_paid=true,
+    moving=true, cap_from=account, cap_failed~, new_chat~, keep_default=text_column(row, "model") == "", require_ultrafast=text_column(row, "speed") == "ultrafast",
+  ) {
+    Ok(p) => Some(p)
+    Err(_) => None
+  }
+}
+
+// About points at a station entry, not a turn's free-form text. A legacy pause has no
+// profile or no Choice code. It keeps Retry, never Switch.
+fn cap_offered(r : Map[String, base_codec::Json]) -> Bool {
+  let code = match base_codec::json_parse(text_column(r, "notice")) { Ok(j) => station_ops::notice_key(j); _ => None }
+  cap_choice_code(code)
+}
+
+fn cap_choice_code(code : Option[String]) -> Bool {
+  code == Some("station.notice.accountCapChoice") || code == Some("station.notice.accountCapProtectionChoice")
+}
+
+// Recover the pause without posting again. A legacy notice can wait but cannot
+// authorize a switch. Only a new reply after recovery can jump that queue.
+fn cap_restored_pause(db : sql_db::Db, key : String, profile : String, r : Map[String, base_codec::Json]) -> CapPausedInfo {
+  let code = match base_codec::json_parse(text_column(r, "notice")) { Ok(j) => j; _ => base_codec::json_null() }
+  let args = prop(code, "args")
+  let notice = station_ops::notice_key(code)
+  let offered = cap_choice_code(notice)
+  CapPausedInfo::{
+    profile_id: profile, profile_name: field(args, "profile"), newest: if offered { "" } else { cap_latest_person_msg(db, key) },
+    turn: text_column(r, "id"), offered, choice: None,
+    active: json_int(prop(args, "active")).unwrap_or(0L).to_int(), cap: json_int(prop(args, "cap")).unwrap_or(0L).to_int(),
+    protection: notice == Some("station.notice.accountCapProtectionChoice") || notice == Some("station.notice.accountCapProtectionPaused"),
+  }
+}
+
+fn cap_choice_current(
+  db : sql_db::Db, owner : TurnOwner, row : Map[String, base_codec::Json], key : String,
+  info : Option[CapPausedInfo], choice : CapChoice,
+) -> Option[CapPausedInfo] {
+  let profile = text_column(row, "profile")
+  if profile == "" || row_flag(row, "profile_pinned") == Some(true) || int_column(row, "archived_at") >= 0L || owner.active.contains(key) || owner.stopping.contains(key) || has_suspended_turn(owner, key) || owner.rooms.held(key) { return None }
+  let r = match db.first(CAP_LATEST_NOTICE_SQL, [base_codec::json_str(key)]) { Ok(Some(r)) => r; _ => return None }
+  let turn = text_column(r, "id")
+  if text_column(r, "profile") != profile || text_column(r, "outcome") != "failed" || text_column(r, "detail") != "other: session_cap" || int_column(r, "about_thread") != choice.thread || int_column(r, "about_n") != choice.seq { return None }
+  if !cap_offered(r) || !has_pending_delivery(db, key, Some(owner.notices)) || !cap_has_context(db, row, key, profile) { return None }
+  match info {
+    Some(i) => if i.turn == turn && i.profile_id == profile && i.offered { Some(i) } else { None }
+    None => Some(cap_restored_pause(db, key, profile, r))
+  }
+}
+
+fn request_cap_choice(db : sql_db::Db, owner : TurnOwner, row : Map[String, base_codec::Json], key : String, thread : Int64, seq : Int64) -> Bool {
+  let queue = owner.failover.cap_queue
+  let prior = queue.get(key)
+  let choice = CapChoice::{ thread, seq, target: "", account: "", failed: Map::new() }
+  let info = match cap_choice_current(db, owner, row, key, prior, choice) { Some(i) => i; None => return false }
+  if info.choice.is_some() || (prior.is_none() && !queue.enqueue(key, info)) { return false }
+  info.choice = Some(choice)
+  true
+}
+
+fn cap_choice_unavailable(db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, key : String, info : CapPausedInfo, thread : Int64, now : Int64) -> Unit {
+  info.choice = None
+  owner.borrow.release_slot(key)
+  let code = "station.notice.accountCapChoiceUnavailable"
+  let text = cap_words_from_cfg(cfg).tr(code, [])
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+    let entry = t.first("SELECT author_kind,notice FROM entries WHERE thread=?1 ORDER BY n DESC LIMIT 1", [sql_db::int64_to_json(thread)])?
+    if let Some(last) = entry {
+      if text_column(last, "author_kind") == "station" {
+        if let Ok(notice) = base_codec::json_parse(text_column(last, "notice")) {
+          if station_ops::notice_key(notice) == Some(code) { return Ok(false) }
+        }
+      }
+    }
+    post_session_notice_in_tx(t, text, key, code, false, now)
+  })
+}
+
+// Keep the original delivery pending through login and slot checks. A refusal
+// consumes this account (including its aliases) for this one request.
+fn cap_target_ready(
+  w : Option[World], owner : TurnOwner, row : Map[String, base_codec::Json], key : String,
+  rt : String, profile : station_drivers::Profile, now : Int64,
+) -> CapSlot {
+  let next = profile.id
+  let ws = text_column(row, "ws")
+  if let Some(world) = w {
+    if owner.borrow.waits(world, owner, next, rt, ws, local=false) { return SlotWaiting }
+    if rt == "claude" && !profile.borrowed {
+      if let Some((dir, machine)) = local_claude_login(world, owner.data, next) {
+        match owner.borrow.claude_login(world, owner, next, dir, machine, tui=int_column(row, "tui") == 1L) {
+          LoginWaiting => return SlotWaiting
+          LoginRefused(_) => return SlotRefused
+          LoginReady(_, _) => ()
+        }
+      }
+    }
+  }
+  if profile.borrowed {
+    if owner.borrow.lent.get(lend_key(next, ws)) is Some(Err(_)) { return SlotRefused }
+    return owner.borrow.cap_slot(now, key, next, ws=ws)
+  }
+  SlotGranted
+}
+
+fn apply_cap_choice(
+  w : Option[World], db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, home : Option[String],
+  row : Map[String, base_codec::Json], key : String, rt : String, info : CapPausedInfo, choice : CapChoice, now : Int64,
+) -> Option[String] {
+  if cap_choice_current(db, owner, row, key, Some(info), choice).is_none() {
+    info.choice = None
+    owner.borrow.release_slot(key)
+    return None
+  }
+  // The actor comes back here on each reply. Revalidate an in-flight pick
+  // before spending its grant. Each refusal removes a distinct account.
+  while true {
+    let candidate = cap_alternative(w, db, owner, cfg, home, row, rt, info.profile_id, now, target=choice.target, cap_failed=Some(choice.failed))
+    if let Some(profile) = candidate {
+      let next = profile.id
+      let account = resolve_account_key(db, profile)
+      if choice.target == "" { choice.target = next; choice.account = account }
+      if choice.account == account {
+        match cap_target_ready(w, owner, row, key, rt, profile, now) {
+          SlotWaiting => return None
+          SlotRefused => ()
+          SlotGranted => {
+            match commit_account_switch_tx(db, owner, key, info.profile_id, next, now) {
+              Some((updated, _)) => {
+                for c in updated.keys() { row.set(c, updated[c]) }
+                match owner.warm.get(key) { Some(r) => host_runtime::cancel(r.stop); None => () }
+                let _ = owner.failover.cap_queue.remove(key)
+                post_account_switch_notice(w, db, owner.data, key, profile_label_in_cfg(cfg, info.profile_id), profile_label_in_cfg(cfg, next), now)
+                return Some(next)
+              }
+              None => break
+            }
+          }
+        }
+      }
+    }
+    if choice.target == "" || choice.failed.contains(choice.account) { break }
+    choice.failed.set(choice.account, true)
+    choice.target = ""
+    owner.borrow.release_slot(key)
+  }
+  cap_choice_unavailable(db, owner, cfg, key, info, choice.thread, now)
+  None
+}

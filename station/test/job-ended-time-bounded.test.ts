@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { BATCH } from "../src/store/job-ended-time.ts";
+import { BATCH, hasJobEndedTime, installJobEndedTime, retireJobEndedTime } from "../src/store/job-ended-time.ts";
 import { buildJobEndedTime } from "../src/store/legacy-said-builder.ts";
 import { Store } from "../src/store/store.ts";
 import { jobEndedTimeReady, jobEndedTimeStep } from "./reference/backfill/job-ended-time.ts";
@@ -35,18 +35,34 @@ const fill = (db: DatabaseSync, n: number) => {
 
 const dropLookup = (db: DatabaseSync) =>
   db.exec(`
-    DROP TRIGGER job_ended_time_before_add;
-    DROP TRIGGER job_ended_time_add;
-    DROP TRIGGER job_ended_time_before_change;
-    DROP TRIGGER job_ended_time_change;
-    DROP TRIGGER job_ended_time_drop;
-    DROP TRIGGER job_ended_time_id_add;
-    DROP TRIGGER job_ended_time_id_drop;
-    DROP TRIGGER job_ended_time_id_change;
-    DROP TABLE job_ended_by_time;
-    DROP TABLE job_ended_time_by_id;
-    DROP TABLE job_ended_time_replaced;
-    DROP TABLE job_ended_time_meta;
+    DROP TRIGGER IF EXISTS job_ended_time_before_add;
+    DROP TRIGGER IF EXISTS job_ended_time_add;
+    DROP TRIGGER IF EXISTS job_ended_time_before_change;
+    DROP TRIGGER IF EXISTS job_ended_time_change;
+    DROP TRIGGER IF EXISTS job_ended_time_drop;
+    DROP TRIGGER IF EXISTS job_ended_time_id_add;
+    DROP TRIGGER IF EXISTS job_ended_time_id_drop;
+    DROP TRIGGER IF EXISTS job_ended_time_id_change;
+    DROP TABLE IF EXISTS job_ended_by_time;
+    DROP TABLE IF EXISTS job_ended_time_by_id;
+    DROP TABLE IF EXISTS job_ended_time_replaced;
+    DROP TABLE IF EXISTS job_ended_time_meta;
+  `);
+
+const dropWorkload = (db: DatabaseSync) =>
+  db.exec(`
+    DROP TRIGGER IF EXISTS job_workload_before_add;
+    DROP TRIGGER IF EXISTS job_workload_add;
+    DROP TRIGGER IF EXISTS job_workload_before_change;
+    DROP TRIGGER IF EXISTS job_workload_change;
+    DROP TRIGGER IF EXISTS job_workload_drop;
+    DROP TRIGGER IF EXISTS job_workload_id_add;
+    DROP TRIGGER IF EXISTS job_workload_id_drop;
+    DROP TRIGGER IF EXISTS job_workload_id_change;
+    DROP TABLE IF EXISTS job_workload_ended;
+    DROP TABLE IF EXISTS job_workload_by_id;
+    DROP TABLE IF EXISTS job_workload_replaced;
+    DROP TABLE IF EXISTS job_workload_meta;
   `);
 
 function oldStore(path: string, n: number) {
@@ -54,6 +70,7 @@ function oldStore(path: string, n: number) {
   try {
     fill(store.db, n);
     dropLookup(store.db);
+    dropWorkload(store.db);
   } finally {
     store.close();
   }
@@ -83,14 +100,22 @@ function withDir(f: (dir: string) => Promise<void> | void) {
   };
 }
 
-test("a store of at most BATCH jobs populates job_ended_by_time immediately at open", withDir((dir) => {
+test("a store of at most BATCH jobs retires job_ended_by_time at open once job_workload_meta.complete=1, while installJobEndedTime still populates directly", withDir((dir) => {
   const path = join(dir, "stillfail.db");
   oldStore(path, BATCH);
   const store = Store.open(path);
   try {
+    // Small stores complete job_workload_ended immediately at open, so transitional job_ended_by_time is retired.
+    assert.equal(hasJobEndedTime(store.db), false);
+    // Direct installJobEndedTime still populates immediately for legacy callers.
+    installJobEndedTime(store.db);
     assert.deepEqual(meta(store.db), { complete: 1, cursor: null, end_id: null });
     assert.deepEqual(byTime(store.db), expectedEnded(store.db));
     assert.deepEqual(byId(store.db), expectedEnded(store.db));
+    // Re-retiring when job_workload_meta.complete=1 drops all 4 tables and 8 triggers.
+    assert.equal(retireJobEndedTime(store.db), true);
+    assert.equal(hasJobEndedTime(store.db), false);
+    assert.equal(retireJobEndedTime(store.db), false);
   } finally {
     store.close();
   }
@@ -140,6 +165,7 @@ test("a larger old store opens with job_ended_by_time empty and backfills in bou
 test("every way a job is written keeps job_ended_by_time and job_ended_time_by_id in sync with jobs", () => {
   const store = Store.open(":memory:");
   const db = store.db;
+  installJobEndedTime(db);
   const same = (what: string) => {
     const exp = expectedEnded(db);
     assert.deepEqual(byTime(db), exp, `${what} (by_time)`);

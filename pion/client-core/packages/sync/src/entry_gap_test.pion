@@ -1,0 +1,1108 @@
+// Actual SQLite under a controlled station. Observe the SQL boundary, including returned row counts.
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+struct GapMeter {
+  mut coverage : Int
+  mut fail_last : Bool
+  mut lasts : Int
+  mut reads : Int
+  mut rows : Int
+  mut peak : Int
+  mut max_calls : Int
+  mut desc_calls : Int
+  mut desc_rows : Int
+  mut fail : Bool
+}
+
+fn GapMeter::clear(self : GapMeter) -> Unit {
+  self.coverage = 0
+  self.lasts = 0
+  self.reads = 0
+  self.rows = 0
+  self.peak = 0
+  self.max_calls = 0
+  self.desc_calls = 0
+  self.desc_rows = 0
+}
+
+fn gap_core(rt : effect::Runtime, remote : ChStation) -> (ClientCore, sqlite_shell::SqliteShell, GapMeter) {
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let meter = GapMeter::{ coverage: 0, fail_last: false, lasts: 0, reads: 0, rows: 0, peak: 0, max_calls: 0, desc_calls: 0, desc_rows: 0, fail: false }
+  let wrapped = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let stmt = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+      if stmt.starts_with("SELECT last FROM thread") {
+        meter.lasts += 1
+        if meter.fail_last { return shell::AskResult::Err(shell::ShellError::{ message: "database is locked" }) }
+      }
+      if stmt.starts_with("SELECT count(*), ") && stmt.contains("FROM entry WHERE") { meter.coverage += 1 }
+      if op != "sql.all" || !stmt.contains("FROM entry WHERE") { return sh.answer(op, args) }
+      let maximum = stmt == "SELECT n FROM entry WHERE station = ? AND thread = ? ORDER BY n DESC LIMIT 1"
+      if maximum { meter.max_calls += 1 }
+      let window = !maximum && stmt.contains(" DESC")
+      if window { meter.desc_calls += 1 }
+      if meter.fail { return shell::AskResult::Err(shell::ShellError::{ message: "database is locked" }) }
+      let res = sh.answer(op, args)
+      match res {
+        shell::AskResult::Ok(base_codec::Json::Arr(xs)) => {
+          if window { meter.desc_rows += xs.length() }
+          meter.reads += 1
+          meter.rows += xs.length()
+          if xs.length() > meter.peak { meter.peak = xs.length() }
+        }
+        _ => ()
+      }
+      res
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match store::open_account_db(wrapped, "gap") {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(_) => panic("gap open")
+  }
+  let st = ch_st("st1")
+  let core = ClientCore::new(CH_WS, st, rt, db, remote.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "lin@example.com", [(CH_WS, "Core", "owner")]), req_seq=1L)
+  core.set_viewer("lin@example.com", sub="u-alice", role="owner")
+  core.set_online(true)
+  core.attach_station_transport(st, remote.transport(), workspace=CH_WS)
+  core.note_station_link(st, ConnectionState::Connected)
+  cr_thread(core, 1, [])
+  meter.clear()
+  (core, sh, meter)
+}
+
+fn gap_seed(core : ClientCore, lo : Int, hi : Int) -> Unit {
+  match core.db.run("WITH RECURSIVE seq(n) AS (VALUES (?) UNION ALL SELECT n+1 FROM seq WHERE n < ?) INSERT INTO entry (station, thread, n, json) SELECT ?, 7, n, '{}' FROM seq", params=[base_codec::json_int(lo), base_codec::json_int(hi), base_codec::json_str(ch_st("st1"))]) {
+    sql::SqlResult::Err(e) => panic(e.message)
+    _ => ()
+  }
+}
+
+fn gap_notice(core : ClientCore, n : Option[Int]) -> Bool {
+  core.notice_bring_entries(1L, ch_st("st1"), 7, n, (core.account_epoch, CH_WS, core.auth.workspace_auth_gen(CH_WS))).is_some()
+}
+
+test "entry gap held notification is one point lookup" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, meter) = gap_core(rt, remote)
+  let samples : Array[String] = []
+  let mut ok = true
+  for n in [50, 300, 3000, 30000] {
+    let _ = core.db.exec("DELETE FROM entry")
+    gap_seed(core, 1, n)
+    meter.clear()
+    ch_must(gap_notice(core, Some(n)), "held answered now")
+    rt.tick()
+    samples.push("entry hit n=" + n.to_string() + " queries=" + meter.reads.to_string() + " rows=" + meter.rows.to_string() + " max=" + meter.peak.to_string())
+    if meter.reads != 1 || meter.rows != 1 || core.log_indices.total != 0 { ok = false }
+    ch_must(store::history_thread_last(core.db, ch_st("st1"), 7) == n && remote.asked.length() == 0, "raised without a GET")
+  }
+  sh.dispose()
+  ch_must(ok, "held notification materialized history " + samples.join("; "))
+}
+
+test "entry gap quiet duplicate updates the row but does not ask again" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, _) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  gap_seed(core, 51, 100)
+  let slot = core.chat_open_slot_for(st, 7)
+  core.start_silent_older_backfill(st, 7)
+  rt.tick()
+  remote.answer("GET", "/threads/7/entries?from=1&to=50", 200, nc_page(51, 51, 100))
+  rt.tick()
+  let extra = pt_unanswered(remote)
+  match store::log_range(core.db, "entry", st, 7, 51, 51) {
+    sql::SqlResult::Ok(xs) => ch_must(xs.length() == 1 && xs[0].1.contains("a51"), "quiet rewrite applied")
+    _ => panic("quiet rewrite unreadable")
+  }
+  sh.dispose()
+  ch_must(extra == "" && slot.backfill_req == 0L, "unexpected repeat " + extra)
+}
+
+test "entry gap concurrent lower ceiling and bring retain independent progress" {
+  let rt = effect::Runtime::new()
+  let (core, sh, meter) = gap_core(rt, ChStation::new())
+  let st = ch_st("st1")
+  gap_seed(core, 1, 10000)
+  gap_seed(core, 20000, 30000)
+  let lower = core.entry_walk(st)
+  let higher = core.entry_walk(st)
+  let mut low_done = false
+  let mut high_done = false
+  for _ in 0..<(30000 / HISTORY_HOLE_WINDOW + 2) {
+    if !low_done {
+      match core.said_suffix(st, 7, 9000, 30000, 30000, lower) {
+        GapSuffix::Found(n, _) => { ch_must(n == 1, "lower ceiling"); low_done = true }
+        GapSuffix::More => ()
+        _ => panic("lower ceiling failed")
+      }
+    }
+    if !high_done {
+      match core.entry_next(st, 7, 30000, SAID_PAGE, higher) {
+        EntryGap::Page(TRead::Range(19950, 19999, false)) => high_done = true
+        EntryGap::More => ()
+        _ => panic("higher gap failed")
+      }
+    }
+    if low_done && high_done { break }
+  }
+  sh.dispose()
+  ch_must(low_done && high_done && meter.rows < 20000, "interleaved reads restarted")
+}
+
+/// `channels.ts` `pushed` of a thread's entries held (`held`, ascending) as far as its summary says (`last`), `seq`
+/// the message a push is about: nothing where it is held; the page up to it where it is past a page beyond what is
+/// held (read alone); else the next page as `next` reads it with the thread's last raised to it (`bring`'s `latest`,
+/// what is behind brought after it). The read and whether more may follow it.
+fn notice_pushed_read(held : Array[Int], last : Int, seq : Option[Int], page : Int) -> Option[(TRead, Bool)] {
+  let mut top = last
+  match seq {
+    Some(n) => {
+      if held.contains(n) {
+        return None
+      }
+      if held.length() > 0 && n > held[held.length() - 1] + page {
+        let from = if n - page + 1 > 1 { n - page + 1 } else { 1 }
+        return Some((TRead::Range(from, n, false), false))
+      }
+      if n > top {
+        top = n
+      }
+    }
+    // (a push of an older station names no message: whatever came after what is held asked, as its summary is as
+    // old, `#unsure`)
+    None => if held.length() > 0 { return Some((TRead::After(held[held.length() - 1]), true)) }
+  }
+  match fill_next(held, top, page) {
+    Some(r) => Some((r, true))
+    None => None
+  }
+}
+
+/// The oldest entry from which a thread's log is held whole up to `top` (`saidMine`'s `low`): `numbers` the entries
+/// held, in order; `whole` where all of it is on the device.
+fn said_low(numbers : Array[Int], top : Int, whole : Bool) -> Int {
+  // (how many held in `from..top`: a count of each, as `logCount` says it)
+  let count = fn(from : Int) -> Int {
+    let mut c = 0
+    for n in numbers {
+      if n >= from && n <= top {
+        c += 1
+      }
+    }
+    c
+  }
+  let is_whole = fn(from : Int) -> Bool { from > top || count(from) == top - from + 1 }
+  let mut lo = 1
+  let mut hi = if whole { 1 } else { top + 1 }
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if is_whole(mid) {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  lo
+}
+
+fn gap_path(read : Option[TRead]) -> String {
+  match read { Some(r) => entries_path(7, r); None => "" }
+}
+
+fn gap_result(plan : EntryGap) -> String {
+  match plan {
+    EntryGap::Page(r) => entries_path(7, r)
+    EntryGap::Done => ""
+    _ => panic("expected a complete plan")
+  }
+}
+
+test "entry gap compares sparse logs, zero, ceiling, behind and notification paths with the array planners" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, _) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  for mask in 0..<64 {
+    let _ = core.db.exec("DELETE FROM entry")
+    let numbers : Array[Int] = []
+    for i in 0..<6 {
+      if (mask & (1 << i)) != 0 {
+        numbers.push(i)
+        gap_seed(core, i, i)
+      }
+    }
+    let high = if numbers.length() == 0 { -1 } else { numbers[numbers.length() - 1] }
+    for last in [0, 3, 8] {
+      let of = if last > high { last } else { high }
+      let expected = gap_path(fill_next(numbers, last, ENTRIES_PAGE))
+      let detail = "mask " + mask.to_string() + " last " + last.to_string()
+      ch_must(gap_result(core.entry_next(st, 7, last, ENTRIES_PAGE, core.entry_walk(st))) == expected, "next " + detail)
+      let behind = if fill_behind(numbers, last) { expected } else { "" }
+      ch_must(gap_result(core.entry_next(st, 7, last, ENTRIES_PAGE, core.entry_walk(st), behind=true)) == behind, "behind " + detail)
+      for top in 0..=8 {
+        let low = said_low(numbers, top, fill_next(numbers, last, ENTRIES_PAGE) is None)
+        let walk = core.entry_walk(st)
+        let suffix = core.said_suffix(st, 7, top, high, of, walk)
+        let result = match suffix {
+          GapSuffix::Found(n, _) => n
+          GapSuffix::Missing => top + 1
+          _ => panic("unexpected suffix")
+        }
+        ch_must(low == result, "ceiling " + top.to_string() + " " + detail + " low " + result.to_string() + " expected " + low.to_string())
+      }
+    }
+    for seq in [None, Some(0), Some(1), Some(4), Some(5), Some(55), Some(56)] {
+      cr_thread(core, 3, [])
+      let expected = notice_pushed_read(numbers, 3, seq, ENTRIES_PAGE)
+      let answered = gap_notice(core, seq)
+      rt.tick()
+      match expected {
+        None => ch_must(answered && pt_unanswered(remote) == "", "held")
+        Some((r, _)) => {
+          let path = entries_path(7, r)
+          ch_must(!answered && pt_unanswered(remote) == path, "expected " + path + " got " + pt_unanswered(remote))
+          remote.answer("GET", path, 200, "{\"last\":3,\"entries\":[]}")
+          rt.tick()
+          let _ = ch_later(core, 1)
+          if seq.is_none() && high >= 3 && fill_behind(numbers, 3) {
+            let hole = gap_path(fill_next(numbers, 3, ENTRIES_PAGE))
+            ch_must(pt_unanswered(remote) == hole, "old probe to " + hole)
+            remote.answer("GET", hole, 200, "{\"last\":3,\"entries\":[]}")
+            rt.tick()
+          }
+          ch_must(pt_unanswered(remote) == "", "empty response stops")
+        }
+      }
+      remote.asked.clear()
+      remote.answered.clear()
+      remote.heads.clear()
+    }
+  }
+  sh.dispose()
+}
+
+test "entry gap notice first answer, range progress, unrelated writes and far jump" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, _) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  gap_seed(core, 1, 2)
+  gap_seed(core, 110, 110)
+  ch_must(!gap_notice(core, Some(160)), "one page still After")
+  rt.tick()
+  ch_must(core.drain_pending_wire_events().length() == 0, "not answered before the first page")
+  remote.answer("GET", "/threads/7/entries?after=110&limit=50", 200, nc_page(111, 160, 160))
+  rt.tick()
+  ch_must(base_codec::json_stringify(ch_later(core, 1)) == "{\"id\":1,\"ok\":null}", "answered at first page")
+  let path = "/threads/7/entries?from=60&to=109"
+  ch_must(pt_unanswered(remote) == path, "highest gap")
+  let _ = store::log_put(core.db, "entry", st, 8, [(109, "{}")])
+  let _ = store::log_put(core.db, "entry", ch_st("st2"), 7, [(109, "{}")])
+  gap_seed(core, 5, 5)
+  remote.answer("GET", path, 200, nc_page(110, 110, 160))
+  rt.tick()
+  ch_must(pt_unanswered(remote) == "", "unrelated keys did not fill the requested range")
+  ch_must(!gap_notice(core, Some(211)), "far jump")
+  rt.tick()
+  remote.answer("GET", "/threads/7/entries?from=162&to=211", 200, nc_page(162, 211, 211))
+  rt.tick()
+  let _ = ch_later(core, 1)
+  ch_must(pt_unanswered(remote) == "", "far jump reads exactly one page")
+  sh.dispose()
+}
+
+test "entry gap SQL failure, rollback, deletion and access loss cannot advance a walk" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, meter) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  meter.fail = true
+  ch_must(gap_notice(core, Some(10)), "failure is not Latest")
+  ch_must(core.entry_next(st, 7, 20, ENTRIES_PAGE, core.entry_walk(st)) is EntryGap::Failed, "failed max")
+  meter.fail = false
+  gap_seed(core, 1, 1000)
+  let walk = core.entry_walk(st)
+  ch_must(core.entry_next(st, 7, 1000, ENTRIES_PAGE, walk) is EntryGap::More, "yield")
+  let _ = core.db.exec("DELETE FROM entry WHERE n = 999")
+  ch_must(gap_result(core.entry_next(st, 7, 1000, ENTRIES_PAGE, walk)) == "/threads/7/entries?from=999&to=999", "deletion invalidated proof")
+  sh.fail_commits = 1
+  let read = TRead::Range(999, 999, false)
+  let _ = core.history_apply(st, HistoryRead::Entries(7, read), 200, dk_parse(nc_page(999, 999, 1000)))
+  // (the page waits in the account's deferred transaction: its commit, failing, rolls it back)
+  let _ = core.db.flush_soon()
+  ch_must(!core.entry_progress(st, 7, read), "rolled back")
+  gap_seed(core, 999, 999)
+  ch_must(core.entry_progress(st, 7, read), "concurrent fill is real progress")
+  let slot = core.chat_open_slot_for(st, 7)
+  core.start_silent_older_backfill(st, 7)
+  ch_must(slot.backfill_req != 0L && remote.asked.length() == 0, "slot reserved across yield")
+  core.close_chat_open_slot(st, 7)
+  let _ = core.chat_open_slot_for(st, 7)
+  rt.tick()
+  ch_must(remote.asked.length() == 0, "replacement slot")
+  ch_must(!gap_notice(core, None), "old station")
+  rt.tick()
+  let _ = core.membership.install_pending_auth_confirm(CH_WS, core.auth.workspace_auth_gen(CH_WS).to_int64(), 2L)
+  remote.answer("GET", "/threads/7/entries?after=1000&limit=50", 200, nc_page(1001, 1001, 1001))
+  rt.tick()
+  ch_must(ch_s(ch_at(ch_later(core, 1), ["error"]), "code") == "auth_stale", "revoked")
+  ch_must(!core.entry_progress(st, 7, TRead::After(1000)), "revoked page discarded")
+  sh.dispose()
+}
+
+test "entry gap max ceiling never wraps or shows a body after a failed read" {
+  let rt = effect::Runtime::new()
+  let (core, sh, meter) = gap_core(rt, ChStation::new())
+  let st = ch_st("st1")
+  let limit = 2147483647
+  cr_thread(core, limit, [cr_said(limit, "")])
+  let walk = core.entry_walk(st)
+  match core.said_suffix(st, 7, limit, limit, limit, walk) {
+    GapSuffix::Found(n, _) => ch_must(n == limit, "max key")
+    _ => panic("expected max key")
+  }
+  meter.fail = true
+  let asked = "{\"station\":\"" + st + "\",\"thread\":7,\"ceiling\":2147483647}"
+  let got = ch_ok(core, 8, "chat.said.mine", asked)
+  ch_must(present::cj_arr(got, "items").length() == 0 && present::cj_true(got, "waiting"), "no failed-read body")
+  sh.dispose()
+}
+
+test "entry gap fixed inputs bound the cold walk and never rescan a confirmed suffix across four pages" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, meter) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  for size in [50, 300, 3000, 30000] {
+    let _ = core.db.exec("DELETE FROM entry")
+    gap_seed(core, 1, 1)
+    gap_seed(core, 202, size + 201)
+    meter.clear()
+    let slot = core.chat_open_slot_for(st, 7)
+    core.start_silent_older_backfill(st, 7)
+    core.start_silent_older_backfill(st, 7)
+    rt.tick()
+    let count = 1 + (size - 1) / HISTORY_HOLE_WINDOW + 1
+    let peak = if size < HISTORY_HOLE_WINDOW { size } else { HISTORY_HOLE_WINDOW }
+    ch_must(meter.lasts == 1 && meter.reads == count && meter.peak == peak && meter.rows == size + 1, "cold " + size.to_string() + " reads/peak/rows " + meter.reads.to_string() + "/" + meter.peak.to_string() + "/" + meter.rows.to_string())
+    meter.clear()
+    for page in 0..<4 {
+      let end = 201 - page * 50
+      let path = entries_path(7, TRead::Range(end - 49, end, false))
+      ch_must(remote.count("GET", path) == 1, "one request for " + path)
+      remote.answer("GET", path, 200, nc_page(end - 49, end, size + 201))
+      rt.tick()
+    }
+    ch_must(slot.backfill_req == 0L && pt_unanswered(remote) == "" && remote.asked.length() == 4, "four pages")
+    ch_must(meter.peak <= 1 && meter.rows <= 12 && meter.reads <= 12, "suffix scanned again " + size.to_string() + " reads/peak/rows " + meter.reads.to_string() + "/" + meter.peak.to_string() + "/" + meter.rows.to_string())
+    ch_must(core.log_indices.total == 0, "no full keys retained")
+    remote.asked.clear()
+    remote.answered.clear()
+    remote.heads.clear()
+  }
+  core.history.clear()
+  ch_must(core.history.entry_spans.length() == 0 && core.history.suffixes.length() == 0 && core.history.active_suffixes.length() == 0, "release proofs")
+  sh.dispose()
+}
+
+test "entry gap batch and single GET keep order, skip prefixes on duplicates and abandon stale scans" {
+  for legacy in [false, true] {
+    let rt = effect::Runtime::new()
+    let remote = ChStation::new()
+    let (core, sh, meter) = gap_core(rt, remote)
+    let st = ch_st("st1")
+    gap_seed(core, 1, 1)
+    gap_seed(core, 102, 710)
+    let link = core.history_link(st)
+    link.sweep = 2
+    link.first.push(HistoryRead::Entries(7, TRead::Range(52, 101, false)))
+    if legacy { core.history_each(st, 2) } else { core.history_enqueue(st, 2, 0, false) }
+    rt.tick()
+    for i in 0..<2 {
+      let path = if i == 0 { "/threads/7/entries?from=52&to=101" } else { "/threads/7/entries?from=2&to=51" }
+      let body = if i == 0 { nc_page(52, 101, 710) } else { nc_page(52, 52, 710) }
+      if legacy {
+        remote.answer("GET", path, 200, body)
+      } else {
+        ch_must(remote.body_of("POST", "/batch") == "{\"gets\":[\"" + path + "\"]}", "batch " + path)
+        remote.answer("POST", "/batch", 200, "{\"answers\":[{\"status\":200,\"body\":" + body + "}]}")
+      }
+      rt.tick()
+    }
+    ch_must(remote.asked.length() == 2 && pt_unanswered(remote) == "" && meter.peak <= HISTORY_HOLE_WINDOW, "the duplicate stopped")
+    let _ = core.db.exec("DELETE FROM entry WHERE n = 100")
+    link.first.push(HistoryRead::Entries(7, TRead::Range(52, 101, false)))
+    if legacy { core.history_each(st, 2) } else { core.history_enqueue(st, 2, 0, false) }
+    link.sweep += 1
+    rt.tick()
+    ch_must(remote.asked.length() == 2 && link.queued == 0, "sweep cancelled")
+    sh.dispose()
+  }
+}
+
+test "entry gap old notice probe cannot repeat an After or follow a failure" {
+  for last in [5, 6] {
+    for status in [200, 500] {
+      let rt = effect::Runtime::new()
+      let remote = ChStation::new()
+      let (core, sh, _) = gap_core(rt, remote)
+      cr_thread(core, last, [cr_agent(1), cr_agent(3), cr_agent(4), cr_agent(5)])
+      ch_must(!gap_notice(core, None), "legacy probe")
+      rt.tick()
+      remote.answer("GET", "/threads/7/entries?after=5&limit=50", status, nc_page(5, 5, last))
+      rt.tick()
+      let _ = ch_later(core, 1)
+      if status == 200 && last == 5 {
+        remote.answer("GET", "/threads/7/entries?from=2&to=2", 200, nc_page(2, 2, last))
+        rt.tick()
+      }
+      ch_must(pt_unanswered(remote) == "", "no more requests")
+      sh.dispose()
+    }
+  }
+}
+
+test "entry gap F2A duplicate releases the lane and a failed max cannot ask" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, meter) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  cr_thread(core, 10, [cr_agent(1)])
+  let slot = core.chat_open_slot_for(st, 7)
+  let mut finished = 0
+  let start = fn() -> Unit {
+    core.run_f2a_continuation_k(st, 7, core.account_epoch, slot.slot_id, CH_WS, core.auth.workspace_auth_gen(CH_WS), 0, fn() -> Unit { finished += 1 })
+  }
+  meter.fail = true
+  start()
+  meter.fail = false
+  start()
+  rt.tick()
+  remote.answer("GET", "/threads/7/entries?after=1&limit=50", 200, nc_page(1, 1, 10))
+  rt.tick()
+  ch_must(finished == 2 && remote.asked.length() == 1, "both released")
+  sh.dispose()
+}
+
+test "entry gap app drain cannot run a foreground descent to completion" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, meter) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  gap_seed(core, 1, 1)
+  gap_seed(core, 202, 30201)
+  rt.tick()
+  meter.clear()
+  let mark = rt.ready_mark()
+  ch_must(ch_call(core, 9, "chat.bring", "{\"station\":\"" + st + "\",\"thread\":7}").is_none(), "deferred bring")
+  let _ = rt.run_ready_from(mark)
+  let _ = rt.run_ready_from(mark)
+  ch_must(meter.reads == 2 && meter.rows == 513 && remote.asked.length() == 0, "own drain exhausted a long walk " + meter.reads.to_string())
+  let _ = core.open_chat_page(st, 8, false)
+  let _ = ch_ok(core, 10, "chat.find", "{\"station\":\"" + st + "\",\"thread\":8,\"query\":\"needle\"}")
+  ch_must(remote.asked.length() == 0, "open and search answered first")
+  let mut slices = 0
+  for _ in 0..<2000 {
+    let before = meter.reads
+    let done = rt.tick_while(fn() -> Bool { false })
+    if meter.reads > before {
+      ch_must(meter.reads - before == 1, "one bounded window")
+      slices += 1
+    }
+    if done || remote.asked.length() > 0 { break }
+  }
+  ch_must(slices == 58 && remote.asked.length() == 1, "walk converged in " + slices.to_string())
+  remote.answer("GET", "/threads/7/entries?from=152&to=201", 200, nc_page(202, 202, 30201))
+  rt.tick()
+  let _ = ch_later(core, 9)
+  sh.dispose()
+}
+
+test "entry gap an SSE on another thread between every step keeps the same descent" {
+  for events in [false, true] {
+    let rt = effect::Runtime::new()
+    let (core, sh, meter) = gap_core(rt, ChStation::new())
+    let st = ch_st("st1")
+    gap_seed(core, 1, 1)
+    gap_seed(core, 202, 30201)
+    let walk = core.entry_walk(st)
+    let mut done = false
+    for i in 1..=59 {
+      match core.entry_next(st, 7, 30201, ENTRIES_PAGE, walk) {
+        EntryGap::More => if events {
+          gap_sse(core, 8, i, i)
+        }
+        EntryGap::Page(TRead::Range(152, 201, false)) => { done = i == 59; break }
+        _ => panic("wrong page")
+      }
+    }
+    ch_must(done && meter.peak == HISTORY_HOLE_WINDOW, "SSE reset a walk")
+    sh.dispose()
+  }
+}
+
+test "entry gap account change, shutdown and revoked access during a yield release the slot" {
+  for mode in 0..<3 {
+    let rt = effect::Runtime::new()
+    let remote = ChStation::new()
+    let (core, sh, _) = gap_core(rt, remote)
+    let st = ch_st("st1")
+    gap_seed(core, 1, 1)
+    gap_seed(core, 202, 30201)
+    let slot = core.chat_open_slot_for(st, 7)
+    core.start_silent_older_backfill(st, 7)
+    ch_must(slot.backfill_req != 0L, "reserved")
+    if mode == 0 { core.account_epoch += 1L } else if mode == 1 { core.stop() } else {
+      let _ = core.membership.install_pending_auth_confirm(CH_WS, core.auth.workspace_auth_gen(CH_WS).to_int64(), 2L)
+    }
+    rt.tick()
+    ch_must(remote.asked.length() == 0 && slot.backfill_req == 0L, "stale walk")
+    sh.dispose()
+  }
+}
+
+test "entry gap extend committed suffixes only through adjacent keys in the same database, generation and thread" {
+  let rt = effect::Runtime::new()
+  let (core, sh, _) = gap_core(rt, ChStation::new())
+  let st = ch_st("st1")
+  let h = core.history
+  let a = core.history_suffix(st, 7, 8)
+  let b = core.history_suffix(st, 8, 6)
+  let other = core.history_suffix(ch_st("st2"), 7, 8)
+  let db = core.db.id
+  let gen = a.gen
+  core.history_keep_suffix(entry_span_key(st, 7), a, true)
+  core.history_keep_suffix(entry_span_key(st, 8), b, false)
+  core.history_keep_suffix(entry_span_key(ch_st("st2"), 7), other, false)
+  let items = [(7, 1), (7, 4), (8, 2), (7, 5), (8, 4), (7, 6), (7, 6), (8, 5), (7, 7), (7, 8), (7, 9), (7, 10)]
+  h.entry_suffix_committed(db + 1, st, gen, gen + 1L, items)
+  h.entry_suffix_committed(db, st, gen - 1L, gen + 1L, items)
+  ch_must(a.low == 8 && a.high == 8 && b.low == 6 && a.gen == gen, "stale commit")
+  h.entry_suffix_committed(db, st, gen, gen + 1L, items)
+  ch_must(a.low == 4 && a.high == 10 && b.low == 4 && other.low == 8 && other.gen == gen + 1L, "adjacent keys only")
+  h.entry_suffix_committed(db, st, gen + 1L, gen + 2L, [(7, 2), (7, 11), (7, 3), (7, 3), (8, 3), (8, 6)])
+  ch_must(a.low == 2 && a.high == 11 && b.low == 3 && b.high == 6, "mixed order and rewrites")
+  let edge = core.history_suffix(st, 9, 2147483647)
+  core.history_keep_suffix(entry_span_key(st, 9), edge, false)
+  h.entry_suffix_committed(db, st, edge.gen, edge.gen, [(9, -2147483648), (9, 2147483645), (9, 2147483646), (9, 2147483647)])
+  ch_must(edge.low == 2147483645 && edge.high == 2147483647, "no wrapping through max")
+  sh.dispose()
+}
+
+test "entry gap foreground pages use the numbers hook while grouped and single history use committed pages" {
+  for mode in 0..<3 {
+    let rt = effect::Runtime::new()
+    let (core, sh, _) = gap_core(rt, ChStation::new())
+    let st = ch_st("st1")
+    gap_seed(core, 202, 1000)
+    let suffix = core.history_suffix(st, 7, 1000)
+    suffix.low = 202
+    core.history_keep_suffix(entry_span_key(st, 7), suffix, false)
+    let mut count = 0
+    let previous = core.events.on_entry_numbers
+    core.events.on_entry_numbers = fn(before, after, numbers) -> Unit {
+      count += numbers.length()
+      previous(before, after, numbers)
+    }
+    let read = TRead::Range(152, 201, false)
+    let body = dk_parse(nc_page(152, 201, 1000))
+    if mode == 0 {
+      let _ = core.events.apply_thread_entries(7, body, quiet=true)
+    } else if mode == 1 {
+      let _ = core.history_apply(st, HistoryRead::Entries(7, read), 200, body)
+    } else {
+      let _ = core.history_apply_entries_group(st, [(7, read, body)], true)
+    }
+    let expected = if mode == 0 { 50 } else { 0 }
+    ch_must(count == expected && suffix.low == 152 && suffix.high == 1000, "commit path " + mode.to_string() + " " + count.to_string() + " " + suffix.low.to_string())
+    sh.dispose()
+  }
+}
+
+fn gap_sse(core : ClientCore, thread : Int, seq : Int, last : Int) -> Unit {
+  let n = seq.to_string()
+  let th = thread.to_string()
+  let event = wire::Event::{ id: Some("abcdef." + n), name: "thread", data: "{\"id\":" + th + ",\"last\":" + last.to_string() + ",\"entries\":[{\"thread\":" + th + ",\"n\":" + n + ",\"text\":\"hello\"}]}" }
+  match core.events.apply_sse_batch([event]) {
+    sql::SqlResult::Ok(_) => ch_must(core.entry_present(ch_st("st1"), thread, seq, seq) == Some(true), "SSE committed")
+    _ => panic("SSE failed")
+  }
+}
+
+test "entry gap composer stops at the highest gap with another thread committing between every turn" {
+  let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+  let st = ch_st("st1")
+  gap_seed(core, 0, 1000)
+  gap_seed(core, 1002, 3000)
+  let walk = core.entry_walk(st)
+  let mut done = false
+  for i in 1..=8 {
+    match gap_said_step(core, meter, st, 3000, 3000, 3000, walk) {
+      GapSuffix::More => gap_sse(core, 8, i, i)
+      GapSuffix::Found(1002, Some(1000)) => { done = true; break }
+      _ => panic("wrong suffix")
+    }
+  }
+  ch_must(done, "suffix stalled after eight turns")
+  // imageNear needs every positive key just like the composer.
+  match core.page_entry_step(st, 7, 3000) {
+    HoleStep::Found(Some(HistoryRead::Entries(7, TRead::Range(1001, 1001, false)))) => ()
+    _ => panic("zero counted as a missing image entry")
+  }
+  sh.dispose()
+}
+
+fn gap_evict(core : ClientCore, st : String) -> Unit {
+  for th in 10..<(10 + ENTRY_SUFFIX_CACHE_LIMIT) {
+    let c = core.history_suffix(st, th, 1)
+    core.history_keep_suffix(entry_span_key(st, th), c, false)
+  }
+  ch_must(!core.history.suffixes.contains(entry_span_key(st, 7)), "cursor evicted")
+}
+
+test "entry gap highest walk survives LRU eviction every turn" {
+  let (core, sh, _) = gap_core(effect::Runtime::new(), ChStation::new())
+  let st = ch_st("st1")
+  gap_seed(core, 1, 1)
+  gap_seed(core, 1002, 3000)
+  let walk = core.entry_walk(st)
+  let mut done = false
+  for _ in 0..<5 {
+    match core.entry_next(st, 7, 3000, ENTRIES_PAGE, walk) {
+      EntryGap::More => {
+        gap_evict(core, st)
+      }
+      EntryGap::Page(TRead::Range(952, 1001, false)) => { done = true; break }
+      _ => panic("wrong hole after eviction")
+    }
+  }
+  sh.dispose()
+  ch_must(done, "highest walk stalled after five turns")
+}
+
+fn gap_said_step(core : ClientCore, meter : GapMeter, st : String, top : Int, high : Int, of : Int, walk : EntryWalk) -> GapSuffix {
+  meter.clear()
+  let step = core.said_suffix(st, 7, top, high, of, walk)
+  ch_must(meter.max_calls <= 1, "maximum reads in one step " + meter.max_calls.to_string())
+  ch_must(meter.desc_calls <= 1, "descending calls in one step " + meter.desc_calls.to_string())
+  ch_must(meter.desc_rows <= HISTORY_HOLE_WINDOW, "total descending rows in one step " + meter.desc_rows.to_string())
+  step
+}
+
+fn gap_check_deleted(core : ClientCore, meter : GapMeter, st : String, walk : EntryWalk) -> Unit {
+  ch_must(gap_said_step(core, meter, st, 3000, 3000, 3000, walk) is GapSuffix::Found(3000, Some(2998)), "stale suffix after deletion")
+}
+
+test "entry gap filling the upper or lower hole rechecks the highest gap during and after a walk" {
+  for fill in [501, 1001] {
+    for during in [false, true] {
+      let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+      let st = ch_st("st1")
+      gap_seed(core, 0, 500)
+      gap_seed(core, 502, 1000)
+      gap_seed(core, 1002, 3000)
+      let walk = core.entry_walk(st)
+      let mut filled = false
+      let mut done = false
+      for i in 1..=16 {
+        match gap_said_step(core, meter, st, 3000, 3000, 3000, walk) {
+          GapSuffix::More => if during && i == 2 {
+            gap_sse(core, 7, fill, 3000)
+            filled = true
+          }
+          GapSuffix::Found(1002, _) if !during && !filled => {
+            gap_sse(core, 7, fill, 3000)
+            filled = true
+          }
+          GapSuffix::Found(502, Some(500)) if filled && fill == 1001 => { done = true; break }
+          GapSuffix::Found(1002, Some(1000)) if filled && fill == 501 => { done = true; break }
+          _ => panic("stale suffix")
+        }
+      }
+      ch_must(done, "filled one of two holes")
+      let _ = core.db.exec("DELETE FROM entry WHERE n = 2999")
+      gap_check_deleted(core, meter, st, walk)
+      sh.dispose()
+    }
+  }
+}
+
+test "entry gap composer drops stale progress on deletion or a database switch" {
+  for swap in [false, true] {
+    let rt = effect::Runtime::new()
+    let (core, sh, meter) = gap_core(rt, ChStation::new())
+    let st = ch_st("st1")
+    gap_seed(core, 0, 1000)
+    gap_seed(core, 1002, 3000)
+    let walk = core.entry_walk(st)
+    for _ in 0..<2 {
+      ch_must(gap_said_step(core, meter, st, 3000, 3000, 3000, walk) is GapSuffix::More, "suffix in progress")
+    }
+    if swap {
+      let fresh = match store::open_account_db(sh.sh, "gap-new") {
+        sql::SqlResult::Ok(h) => h.db
+        sql::SqlResult::Err(_) => panic("new database")
+      }
+      ch_must(core.switch_account_db(fresh, "u-alice", emit_auth_boundary=false) is Ok(_), "switched")
+      ch_must(!core.entry_current(st, walk), "old walk cancelled")
+      ch_must(gap_said_step(core, meter, st, 3000, 3000, 3000, walk) is GapSuffix::Failed, "old suffix rejected")
+      ch_must(core.entry_next(st, 7, 3000, ENTRIES_PAGE, core.entry_walk(st)) is EntryGap::Page(TRead::Latest), "new database empty")
+    } else {
+      let _ = core.db.exec("DELETE FROM entry WHERE n = 2999")
+      gap_check_deleted(core, meter, st, walk)
+    }
+    sh.dispose()
+  }
+}
+
+test "entry gap two holes and a lower ceiling keep moving under unrelated SSE writes" {
+  let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+  let st = ch_st("st1")
+  gap_seed(core, 0, 100)
+  gap_seed(core, 102, 2000)
+  gap_seed(core, 2002, 3000)
+  let walk = core.entry_walk(st)
+  let mut done = false
+  for i in 1..=14 {
+    match gap_said_step(core, meter, st, 1500, 3000, 3000, walk) {
+      GapSuffix::More => gap_sse(core, 8, i, i)
+      GapSuffix::Found(102, _) => { done = true; break }
+      _ => panic("wrong lower ceiling")
+    }
+  }
+  sh.dispose()
+  ch_must(done, "lower ceiling stalled")
+}
+
+test "entry gap evicted walks survive intervening commits even with no shared proofs" {
+  let mut stalled = ""
+  for empty in [false, true] {
+    for zero in [false, true] {
+      let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+      let st = ch_st("st1")
+      gap_seed(core, if zero { 0 } else { 1 }, 1000)
+      gap_seed(core, 1002, 3000)
+      let walk = core.entry_walk(st)
+      let mut done = false
+      for i in 1..=8 {
+        if zero {
+          match gap_said_step(core, meter, st, 3000, 3000, 3000, walk) {
+            GapSuffix::More => ()
+            GapSuffix::Found(1002, Some(1000)) => { done = true; break }
+            _ => panic("wrong suffix")
+          }
+        } else {
+          match core.entry_next(st, 7, 3000, ENTRIES_PAGE, walk) {
+            EntryGap::More => ()
+            EntryGap::Page(TRead::Range(1001, 1001, false)) => { done = true; break }
+            _ => panic("wrong highest gap")
+          }
+        }
+        if empty { core.history.suffixes.clear() } else { gap_evict(core, st) }
+        gap_sse(core, 8, i, i)
+      }
+      sh.dispose()
+      if !done {
+        stalled = stalled + (if empty { " empty" } else { " LRU" })
+        stalled = stalled + (if zero { "/zero" } else { "/highest" })
+      }
+    }
+  }
+  ch_must(stalled == "", "eviction plus SSE stalled after eight turns" + stalled)
+}
+
+test "entry gap an evicted suffix rechecks its gap after a committed fill" {
+  let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+  let st = ch_st("st1")
+  gap_seed(core, 0, 500)
+  gap_seed(core, 502, 1000)
+  gap_seed(core, 1002, 3000)
+  let walk = core.entry_walk(st)
+  for i in 0..<3 {
+    ch_must(gap_said_step(core, meter, st, 3000, 3000, 3000, walk) is GapSuffix::More, "walk to separator")
+    if i == 0 {
+      ch_must(meter.max_calls == 1 && meter.desc_calls == 1 && meter.desc_rows == HISTORY_HOLE_WINDOW, "cold maximum and one full window")
+    }
+  }
+  ch_must(gap_said_step(core, meter, st, 3000, 3000, 3000, walk) is GapSuffix::Found(1002, Some(1000)), "highest gap")
+  gap_evict(core, st)
+  gap_sse(core, 7, 1001, 3000)
+  let mut done = false
+  for _ in 0..<4 {
+    match gap_said_step(core, meter, st, 3000, 3000, 3000, walk) {
+      GapSuffix::More => ()
+      GapSuffix::Found(502, Some(500)) => { done = true; break }
+      _ => panic("filled separator counted as a gap")
+    }
+  }
+  sh.dispose()
+  ch_must(done, "resumed from the upper run")
+}
+
+test "entry gap only a continuous run of committed upserts preserves evicted keys" {
+  for mode in ["history", "unknown", "delete", "rollback", "clear"] {
+    let (core, sh, _) = gap_core(effect::Runtime::new(), ChStation::new())
+    let st = ch_st("st1")
+    gap_seed(core, 2, 3000)
+    let walk = core.entry_walk(st)
+    ch_must(core.entry_next(st, 7, 3000, ENTRIES_PAGE, walk) is EntryGap::More, "first window")
+    let first = match walk.proof { Some(p) => p; None => panic("no proof") }
+    core.history.suffixes.clear()
+    gap_sse(core, 8, 1, 1)
+    if mode == "delete" {
+      let _ = core.db.exec("DELETE FROM entry WHERE n = 2999")
+    } else if mode == "unknown" {
+      gap_seed(core, 1, 1)
+    } else if mode == "clear" {
+      core.history.clear()
+    } else {
+      if mode == "rollback" { sh.fail_commits = 1 }
+      let read = TRead::Range(1, 1, false)
+      let _ = core.history_apply(st, HistoryRead::Entries(7, read), 200, dk_parse(nc_page(1, 1, 3000)), window=[true])
+      let _ = core.db.flush_soon()
+      ch_must(core.entry_present(st, 7, 1, 1) == Some(mode == "history"), "page commit")
+    }
+    core.history.suffixes.clear()
+    ch_must(core.history.active_suffixes.length() == 0, "no background proof")
+    gap_sse(core, 8, 2, 2)
+    gap_sse(core, 8, 3, 3)
+    let next = core.entry_next(st, 7, 3000, ENTRIES_PAGE, walk)
+    if mode == "delete" {
+      ch_must(gap_result(next) == "/threads/7/entries?from=2999&to=2999", "deletion remained visible")
+    } else {
+      let expected = if mode == "history" { first.low - HISTORY_HOLE_WINDOW } else { first.low }
+      ch_must(next is EntryGap::More, "second window")
+      match walk.proof {
+        Some(p) => ch_must(p.low == expected, "wrong resume point after " + mode + " " + p.low.to_string())
+        None => panic("lost proof")
+      }
+    }
+    sh.dispose()
+  }
+}
+
+test "entry gap walks advance under single and batched appends to the same thread" {
+  let mut stalled = ""
+  for mode in ["evicted", "pair", "kept"] {
+    for zero in [false, true] {
+      let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+      let st = ch_st("st1")
+      gap_seed(core, if zero { 0 } else { 1 }, 1000)
+      gap_seed(core, 1002, 3000)
+      let walk = core.entry_walk(st)
+      let mut high = 3000
+      let mut done = false
+      for _ in 0..<8 {
+        if zero {
+          match gap_said_step(core, meter, st, high, high, high, walk) {
+            GapSuffix::More => ()
+            GapSuffix::Found(1002, Some(1000)) => { done = true; break }
+            _ => panic("wrong growing suffix")
+          }
+        } else {
+          match core.entry_next(st, 7, high, ENTRIES_PAGE, walk) {
+            EntryGap::More => ()
+            EntryGap::Page(TRead::Range(1001, 1001, false)) => { done = true; break }
+            _ => panic("wrong growing suffix")
+          }
+        }
+        if mode != "kept" { gap_evict(core, st) }
+        if mode == "evicted" {
+          high += 1
+          gap_sse(core, 7, high, high)
+        } else {
+          high += 2
+          let body = dk_parse(nc_page(high - 1, high, high))
+          ch_must(core.events.apply_thread_entries(7, body, quiet=true) is sql::SqlResult::Ok(2), "two committed keys")
+        }
+      }
+      ch_must(meter.peak <= HISTORY_HOLE_WINDOW, "one bounded descent")
+      sh.dispose()
+      if !done { stalled = stalled + " " + mode + (if zero { "/zero" } else { "/highest" }) }
+    }
+  }
+  ch_must(stalled == "", "adjacent appends stalled after eight turns" + stalled)
+}
+
+test "entry gap joins only adjacent evicted tails at the largest key" {
+  for delta in [2, 1] {
+    let (core, sh, _) = gap_core(effect::Runtime::new(), ChStation::new())
+    let st = ch_st("st1")
+    let limit = 2147483647
+    let high = limit - delta
+    gap_seed(core, high - 700, high)
+    let walk = core.entry_walk(st)
+    ch_must(core.entry_next(st, 7, high, ENTRIES_PAGE, walk) is EntryGap::More, "first window")
+    gap_evict(core, st)
+    gap_sse(core, 7, limit, limit)
+    let next = core.entry_next(st, 7, limit, ENTRIES_PAGE, walk)
+    let expected = if delta == 1 { TRead::Range(high - 750, high - 701, false) } else { TRead::Range(limit - 1, limit - 1, false) }
+    ch_must(gap_result(next) == entries_path(7, expected), "overlap and gap at max")
+    sh.dispose()
+  }
+}
+
+test "entry gap zero with one missing tail beyond the local maximum uses the actual upper run" {
+  let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+  let st = ch_st("st1")
+  gap_seed(core, 0, 500)
+  gap_seed(core, 502, 900)
+  for top in [901, 900, 600, 500] {
+    let walk = core.entry_walk(st)
+    match gap_said_step(core, meter, st, top, 900, 901, walk) {
+      GapSuffix::Missing if top == 901 => ()
+      GapSuffix::Found(502, Some(500)) if top == 900 || top == 600 => ()
+      GapSuffix::Found(1, _) if top == 500 => ()
+      _ => panic("wrong upper run below latest")
+    }
+  }
+  sh.dispose()
+}
+
+test "entry gap zero never covers an edit or the missing last entry" {
+  for tail in [false, true] {
+    let rt = effect::Runtime::new()
+    let remote = ChStation::new()
+    let (core, sh, meter) = gap_core(rt, remote)
+    let st = ch_st("st1")
+    let hole = if tail { 901 } else { 501 }
+    let high = if tail { 900 } else { 901 }
+    gap_seed(core, 0, hole - 1)
+    if !tail { gap_seed(core, 502, high) }
+    cr_thread(core, 901, [cr_said(500, "")])
+    for cached in [false, true] {
+      if cached { core.entry_span_put(st, 7, core.db.table_generation("entry"), Some((0, high, 901))) }
+      for top in [500, 501, 901, 902] {
+        let step = gap_said_step(core, meter, st, top, high, 901, core.entry_walk(st))
+        if top == 500 || (tail && top == 501) {
+          ch_must(step is GapSuffix::Found(1, _), "held through ceiling")
+        } else if !tail && top == 901 {
+          ch_must(step is GapSuffix::Found(502, Some(500)), "zero must not cover edit 501")
+        } else {
+          ch_must(step is GapSuffix::Missing, "missing ceiling " + top.to_string())
+        }
+      }
+    }
+    meter.clear()
+    let params = "{\"station\":\"" + st + "\",\"thread\":7,\"ceiling\":901}"
+    ch_must(ch_call(core, 10, "chat.said.mine", params).is_none(), "do not report unedited text")
+    ch_must(meter.max_calls <= 1 && meter.desc_calls <= 1 && meter.desc_rows <= HISTORY_HOLE_WINDOW, "one window before yielding")
+    let _ = rt.run_ready()
+    let path = if tail { "/threads/7/entries?after=900&limit=50" } else { "/threads/7/entries?from=501&to=501" }
+    ch_must(pt_unanswered(remote) == path, "missing edit " + pt_unanswered(remote))
+    let edit = "{\"thread\":7,\"n\":" + hole.to_string() + ",\"kind\":\"edit\",\"target\":500,\"ts\":\"501.0\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"edited\",\"at\":1767605901000}"
+    remote.answer("GET", path, 200, "{\"last\":901,\"entries\":[" + edit + "]}")
+    let _ = rt.run_ready()
+    // Filling the hole can leave another suffix window for the next turn.
+    rt.advance(0)
+    ch_must(remote.asked.length() == 1 && remote.count("GET", path) == 1, "one edit request")
+    let replies : Array[base_codec::Json] = []
+    for e in core.drain_pending_wire_events() {
+      let frame = dk_parse(e.0)
+      if present::cj_num(frame, "id") == Some(10.0) { replies.push(frame) }
+    }
+    ch_must(replies.length() == 1, "edit replies " + replies.length().to_string())
+    let got = replies[0]
+    let ok = match base_codec::json_get(got, "ok") { Some(v) => v; None => panic("refused edit") }
+    ch_must(cr_keys(ok) == "s:500=edited" && present::cj_true(ok, "first"), "after edit " + cr_s(ok))
+    sh.dispose()
+  }
+}
+
+fn gap_coverage_value(v : base_codec::Json, held : Int, of : Int, whole : Bool) -> Unit {
+  let flag = match base_codec::json_get(v, "whole") { Some(base_codec::Json::Bool(b)) => b == whole; _ => false }
+  ch_must(flag && present::cj_num(v, "held") == Some(held.to_double()) && present::cj_num(v, "of") == Some(of.to_double()), "coverage " + cr_s(v))
+}
+
+test "entry gap coverage refuses to count zero as the missed edit in bring, find and outline" {
+  let rt = effect::Runtime::new()
+  let remote = ChStation::new()
+  let (core, sh, meter) = gap_core(rt, remote)
+  let st = ch_st("st1")
+  gap_seed(core, 0, 500)
+  gap_seed(core, 502, 901)
+  cr_thread(core, 901, [cr_said(500, "")])
+  let args = "{\"station\":\"" + st + "\",\"thread\":7"
+  let topic = protocol::Topic::{ name: "chatOutline", params: [
+    ("station", base_codec::json_str(st)), ("thread", base_codec::json_int(7)),
+  ] }
+  for filled in [false, true] {
+    let count = if filled { 902 } else { 901 }
+    let path = "/threads/7/entries?from=501&to=501"
+    meter.clear()
+    ch_must(ch_call(core, 11, "chat.bring", args + "}").is_none(), "bring deferred")
+    let _ = rt.run_ready()
+    ch_must(pt_unanswered(remote) == path, "only 501 missing")
+    let page = if filled { nc_page(501, 501, 901) } else { "{\"last\":901,\"entries\":[]}" }
+    remote.answer("GET", path, 200, page)
+    let _ = rt.run_ready()
+    gap_coverage_value(ch_ok_later(ch_later(core, 11)), count, 901, filled)
+    ch_must(meter.coverage == 1, "one bring count")
+    meter.clear()
+    gap_coverage_value(ch_ok(core, 12, "chat.find", args + ",\"query\":\"needle\",\"bring\":false}"), count, 901, filled)
+    ch_must(meter.coverage == 0, "search reused coverage")
+    meter.clear()
+    match core.evaluate_chat_outline_topic(13L, topic) {
+      Some(protocol::CoreEvent::Value(_, v, _)) => gap_coverage_value(v, count, 901, filled)
+      _ => panic("missing outline")
+    }
+    ch_must(meter.coverage == 0, "outline reused coverage")
+  }
+  sh.dispose()
+}
+
+test "entry gap coverage distinguishes an empty log, zero, missing tail, null last and failed reads" {
+  let (core, sh, meter) = gap_core(effect::Runtime::new(), ChStation::new())
+  let st = ch_st("st1")
+  let check = fn(count : Int, of : Int, whole : Bool, scans : Int) -> Unit {
+    meter.clear()
+    let (n, latest, complete) = core.chat_held(st, 7)
+    ch_must(n == count && latest == of && complete == whole, "held " + n.to_string() + " of " + latest.to_string() + " whole " + (if complete { "true" } else { "false" }))
+    ch_must(meter.coverage == scans && meter.lasts == 1 && meter.reads <= scans, "coverage/lasts/reads " + meter.coverage.to_string() + "/" + meter.lasts.to_string() + "/" + meter.reads.to_string())
+  }
+  cr_thread(core, 0, [])
+  check(0, 0, false, 1)
+  ch_must(meter.reads == 1 && meter.rows == 0, "empty coverage returns no row")
+  gap_seed(core, 0, 0)
+  check(1, 0, true, 1)
+  ch_must(meter.reads == 1 && meter.rows == 1, "zero is an entry")
+  gap_seed(core, 1, 900)
+  cr_thread(core, 901, [])
+  check(901, 901, false, 1)
+  gap_seed(core, 901, 901)
+  check(902, 901, true, 1)
+  ch_must(core.db.exec("DELETE FROM entry WHERE n = 0") is sql::SqlResult::Ok(_), "drop zero")
+  check(901, 901, true, 1)
+  // exec invalidates every table. A single run on thread leaves entry alone.
+  ch_must(core.db.exec("UPDATE thread SET last = NULL WHERE id = 7") is sql::SqlResult::Ok(_), "null summary")
+  check(901, 901, true, 1)
+  ch_must(core.db.run("DELETE FROM thread WHERE id = 7") is sql::SqlResult::Ok(1), "drop summary")
+  check(901, 901, true, 0)
+  meter.fail_last = true
+  check(901, 901, false, 0)
+  meter.fail_last = false
+  cr_thread(core, 901, [])
+  ch_must(core.db.exec("DELETE FROM entry WHERE n = 901") is sql::SqlResult::Ok(_), "drop tail")
+  meter.fail = true
+  check(0, 901, false, 1)
+  meter.fail = false
+  check(900, 901, false, 1)
+  check(900, 901, false, 0)
+  sh.dispose()
+}

@@ -1,0 +1,337 @@
+// PR-b real-SQLite tests (`sqlite_shell`, CI job `pion-client-core-test`):
+// R1 (`ALTER TABLE chat_tag ADD COLUMN`), P3 (`chat_unmade` `WHERE made IS NULL`),
+// paginated `chat.derive`, `chat.remake` (mid-run per-row consistency), `said.fill`,
+// `slack.fill`, `slack.who`, and `slack.identity`.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn prb_must(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic("prb: " + what)
+  }
+}
+
+fn prb_open(sh : sqlite_shell::SqliteShell, name : String) -> sql::Sql {
+  match sql::Sql::open(sh.sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("prb open: " + e.message)
+  }
+}
+
+fn prb_exec(db : sql::Sql, q : String) -> Unit {
+  match db.exec(q) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("prb exec: " + e.message)
+  }
+}
+
+fn prb_count(db : sql::Sql, q : String) -> Int {
+  match db.all(q) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_int(rows[0], 0)
+    sql::SqlResult::Ok(_) => 0
+    sql::SqlResult::Err(e) => panic("prb count: " + e.message)
+  }
+}
+
+test "prb R1: legacy chat_tag is altered in place without dropping rows and matches fresh schema" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let db = prb_open(sh, "prb-r1")
+  let _ = store::migrate(db)
+  prb_exec(
+    db,
+    "CREATE TABLE chat_tag (\n" +
+    "  tag TEXT NOT NULL, pinned_at INTEGER, last_active INTEGER NOT NULL DEFAULT 0,\n" +
+    "  station TEXT NOT NULL, ord REAL NOT NULL DEFAULT 0, id TEXT NOT NULL, archived INTEGER NOT NULL,\n" +
+    "  mine INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, led INTEGER NOT NULL DEFAULT 0, watched INTEGER NOT NULL DEFAULT 0,\n" +
+    "  thread INTEGER, session TEXT, project TEXT, state TEXT, tone TEXT, asks INTEGER NOT NULL DEFAULT 0,\n" +
+    "  PRIMARY KEY (tag, archived, station, id)\n" +
+    ") WITHOUT ROWID",
+  )
+  prb_exec(db, "INSERT INTO chat (station, id, archived, ord, last_active, mine, json) VALUES ('s1', 'c1', 0, 1, 100, 1, '{\"id\":\"c1\",\"tags\":[\"keep-me\"]}')")
+  prb_exec(db, "INSERT INTO chat_tag (tag, station, id, archived) VALUES ('keep-me', 's1', 'c1', 0)")
+  match store::ensure_chat_tag(db, later=true) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("ensure_chat_tag: " + e.message)
+  }
+  prb_must(prb_count(db, "SELECT count(*) FROM chat_tag WHERE tag = 'keep-me'") == 1, "existing row preserved")
+  let cols = match db.all("PRAGMA table_info(chat_tag)") {
+    sql::SqlResult::Ok(rows) => rows.length()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  prb_must(cols == 20, "all 20 columns present after ALTER")
+  sh.dispose()
+}
+
+test "prb paginated chat.remake, chat.derive, said.fill, and slack.identity converge on real SQLite" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let db = prb_open(sh, "prb-pages")
+  let _ = store::migrate(db)
+  match store::ensure_chat_tag(db) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  // Seed 10 chats, plant a stale tag on c00 and a tail orphan on c99.
+  for i in 0..<10 {
+    let id = if i < 10 { "c0" + i.to_string() } else { "c" + i.to_string() }
+    let json = "{\"id\":\"" + id + "\",\"title\":\"T" + i.to_string() + "\",\"tags\":[\"tag-" + i.to_string() + "\"],\"agents\":[{\"key\":\"ag-" + i.to_string() + "\"}]}"
+    let _ = db.run(
+      "INSERT INTO chat (station, id, archived, ord, last_active, mine, made, json) VALUES ('s1', ?, 0, ?, 100, 1, 5, ?)",
+      params=[base_codec::json_str(id), base_codec::json_int(i), base_codec::json_str(json)],
+    )
+  }
+  prb_exec(db, "INSERT OR REPLACE INTO chat_tag (tag, station, id, archived) VALUES ('stale-0', 's1', 'c00', 0)")
+  prb_exec(db, "INSERT OR REPLACE INTO chat_tag (tag, station, id, archived) VALUES ('orphan-tail', 's1', 'c99', 0)")
+  let _ = db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", params=[base_codec::json_str(store::CHAT_REMAKE)])
+
+  // Step 1 (page size 3): cleans stale-0, keeps tag-5 readable mid-run.
+  match store::remake_chat_tags_step_in(db, 3) {
+    sql::SqlResult::Ok(more) => prb_must(more, "remake step 1 has more")
+    sql::SqlResult::Err(e) => panic("remake step 1: " + e.message)
+  }
+  prb_must(prb_count(db, "SELECT count(*) FROM chat_tag WHERE tag = 'stale-0'") == 0, "stale-0 removed")
+  prb_must(prb_count(db, "SELECT count(*) FROM chat_tag WHERE tag = 'tag-5'") == 1, "unreached row still readable")
+
+  let mut r_steps = 1
+  while true {
+    match store::remake_chat_tags_step_in(db, 3) {
+      sql::SqlResult::Ok(true) => r_steps += 1
+      sql::SqlResult::Ok(false) => break
+      sql::SqlResult::Err(e) => panic("remake step: " + e.message)
+    }
+  }
+  prb_must(r_steps >= 3, "multi-page remake")
+  prb_must(prb_count(db, "SELECT count(*) FROM chat_tag WHERE tag = 'orphan-tail'") == 0, "tail orphan removed")
+  prb_must(prb_count(db, "SELECT count(*) FROM chat_tag") == 10, "10 chat_tag rows")
+  prb_must(prb_count(db, "SELECT count(*) FROM chat_agent") == 10, "10 chat_agent rows")
+
+  // Test chat.derive pagination with durable cursor.
+  prb_exec(db, "UPDATE chat SET made = 4")
+  let _ = db.run("DELETE FROM meta WHERE key = ?", params=[base_codec::json_str(store::CHAT_MADE_KEY)])
+  let mut d_steps = 0
+  while true {
+    match store::derive_chat_step_in(db, 3) {
+      sql::SqlResult::Ok(true) => d_steps += 1
+      sql::SqlResult::Ok(false) => break
+      sql::SqlResult::Err(e) => panic("derive step: " + e.message)
+    }
+  }
+  prb_must(d_steps >= 3, "multi-page derive")
+  prb_must(prb_count(db, "SELECT count(*) FROM chat WHERE made = 5") == 10, "all 10 chats derived")
+
+  // Test said.fill pagination by composite key (station, thread, n).
+  for i in 1..<11 {
+    let json = "{\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"p1\",\"at\":" + (i * 10).to_string() + ",\"text\":\"msg " + i.to_string() + "\"}"
+    let _ = db.run("INSERT INTO entry (station, thread, n, json) VALUES ('s1', 1, ?, ?)", params=[base_codec::json_int(i), base_codec::json_str(json)])
+  }
+  match store::ensure_said(db, defer_non_empty=true) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("ensure_said: " + e.message)
+  }
+  prb_must(prb_count(db, "SELECT count(*) FROM said") == 0, "0 said rows before said.fill")
+  let mut s_steps = 0
+  while true {
+    match store::said_fill_step_in(db, 3) {
+      sql::SqlResult::Ok(true) => s_steps += 1
+      sql::SqlResult::Ok(false) => break
+      sql::SqlResult::Err(e) => panic("said_fill step: " + e.message)
+    }
+  }
+  prb_must(s_steps >= 3, "multi-page said.fill")
+  prb_must(prb_count(db, "SELECT count(*) FROM said") == 10, "all 10 entries in said")
+
+  // Test slack.identity pagination with durable cursor.
+  prb_exec(db, store::SLACK_SAID_DDL)
+  for i in 1..<8 {
+    let _ = db.run("INSERT INTO transcript (station, session, i, json) VALUES ('s1', 'sess', ?, ?)", params=[base_codec::json_int(i), base_codec::json_str("{\"agentIdentity\":{\"model\":\"m" + i.to_string() + "\"}}")])
+    let _ = db.run("INSERT INTO slack_said (station, session, i, k, out, at, dest, text) VALUES ('s1', 'sess', ?, 0, 1, ?, 'C1', 'hi')", params=[base_codec::json_int(i), base_codec::json_int(i * 10)])
+  }
+  let _ = db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", params=[base_codec::json_str(store::SLACK_IDENTITY_FILL_KEY)])
+  let mut id_steps = 0
+  while true {
+    match store::slack_identity_fill_step_in(db, 3) {
+      sql::SqlResult::Ok(true) => id_steps += 1
+      sql::SqlResult::Ok(false) => break
+      sql::SqlResult::Err(e) => panic("slack_identity step: " + e.message)
+    }
+  }
+  prb_must(id_steps >= 2, "multi-page slack.identity")
+  prb_must(prb_count(db, "SELECT count(*) FROM slack_said WHERE agent_identity IS NOT NULL") == 7, "all 7 agent_identity filled")
+
+  // Test slack.who pagination clears stale slack_who rows on fresh start ("1") and fills across pages.
+  let _ = store::ensure_slack_who(db)
+  let _ = db.run("INSERT OR REPLACE INTO slack_who (station, user, first, who, at) VALUES ('s1', 'U_STALE', 1, 'Ghost', 999999)", params=[])
+  for i in 1..<6 {
+    let _ = db.run(
+      "INSERT OR REPLACE INTO slack_said (station, session, i, k, out, user, who, at, dest, text) VALUES ('s1', 'sess-w', ?, 0, 0, ?, ?, ?, 'C1', 'hi')",
+      params=[base_codec::json_int(i), base_codec::json_str("U" + i.to_string()), base_codec::json_str("Name" + i.to_string()), base_codec::json_int(i * 100)],
+    )
+  }
+  let _ = db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", params=[base_codec::json_str(store::SLACK_WHO_FILL_KEY)])
+  let mut who_steps = 0
+  while true {
+    match store::slack_who_fill_step_in(db, 2) {
+      sql::SqlResult::Ok(true) => who_steps += 1
+      sql::SqlResult::Ok(false) => break
+      sql::SqlResult::Err(e) => panic("slack_who step: " + e.message)
+    }
+  }
+  prb_must(who_steps >= 2, "multi-page slack.who")
+  prb_must(prb_count(db, "SELECT count(*) FROM slack_who WHERE user = 'U_STALE'") == 0, "stale slack_who cleared")
+  prb_must(prb_count(db, "SELECT count(*) FROM slack_who WHERE station = 's1'") == 5, "all 5 fresh slack_who filled")
+  sh.dispose()
+}
+
+fn prb_counts_open(sh : sqlite_shell::SqliteShell, ready : Bool, readonly : Bool) -> sql::Sql {
+  let handle = match store::open_account_db(sh.sh, "prb-counts") {
+    sql::SqlResult::Err(e) => panic(e.message)
+    sql::SqlResult::Ok(h) => h
+  }
+  prb_must(handle.read_only == readonly, "counts read only")
+  prb_must(handle.db.verified_tables.contains("chat_counts") == ready, "counts readiness")
+  handle.db
+}
+
+fn prb_counts_read(db : sql::Sql, q : store::ChatWindowQuery) -> Unit {
+  let counts : Map[String, (Int, Int)] = Map::new()
+  let f = store::chat_list_filter_none()
+  match store::read_chat_counts(db, q, f, counts) {
+    sql::SqlResult::Err(e) => panic(e.message)
+    sql::SqlResult::Ok(_) => ()
+  }
+  let (total, runs) = counts.get("s").unwrap_or((-1, -1))
+  prb_must(total == 1 && runs == 0, "only the row with no state remains")
+  prb_must(counts.get("empty").unwrap_or((-1, -1)).0 == 0, "empty station")
+  match store::query_chat_group_sums(db, q, f) {
+    sql::SqlResult::Err(e) => panic(e.message)
+    sql::SqlResult::Ok(rows) => {
+      prb_must(rows.length() == 1 && rows[0].chat_count == 1 && rows[0].running == 1, "group running fallback")
+      prb_must(rows[0].unclassified && rows[0].latest == 7L, "latest excludes both overlays")
+    }
+  }
+}
+
+test "chat_counts: upgrade, read only, interruption, overlapping overlays and a failed read on real SQLite" {
+  let sh = sqlite_shell::SqliteShell::new(effect::Runtime::new())
+  let fresh = prb_counts_open(sh, true, false)
+  let sep = StringBuilder::new()
+  sep.write_byte(1 as Byte)
+  let key = "s" + sep.to_string()
+  let q = store::ChatWindowQuery::{
+    stations: ["s", "empty"],
+    mine: false,
+    hidden: 0,
+    watching: false,
+    apart_threads: [key + "7"],
+    apart_sessions: [key + "k"],
+    limit: 30,
+  }
+  prb_exec(fresh, "INSERT INTO chat(station,id,archived,ord,last_active,thread,session,state,running,json,made) VALUES ('s','a',0,1,7,8,'x',NULL,1,'{}',5),('s','b',0,2,9,7,'k','run',0,'{}',5)")
+  prb_counts_read(fresh, q)
+  prb_exec(fresh, "PRAGMA user_version=99")
+  fresh.close()
+  let valid = prb_counts_open(sh, true, true)
+  valid.close()
+  let changed = prb_open(sh, "prb-counts")
+  prb_exec(changed, "DROP TRIGGER chat_counts_drop; CREATE TRIGGER chat_counts_drop AFTER DELETE ON chat BEGIN SELECT 1; END")
+  changed.close()
+  let drift = prb_counts_open(sh, false, true)
+  prb_counts_read(drift, q)
+  drift.close()
+  let raw = prb_open(sh, "prb-counts")
+  prb_exec(raw, "DROP TRIGGER chat_counts_put; DROP TRIGGER chat_counts_set; DROP TRIGGER chat_counts_drop; DROP TABLE chat_counts")
+  raw.close()
+  let missing = prb_counts_open(sh, false, true)
+  prb_counts_read(missing, q)
+  missing.close()
+  let older = prb_open(sh, "prb-counts")
+  prb_exec(older, "PRAGMA user_version=1")
+  older.close()
+  let upgrade = prb_counts_open(sh, false, false)
+  prb_must(prb_count(upgrade, "SELECT count(*) FROM chat_counts") == 0, "no eager refill")
+  prb_must(prb_count(upgrade, "SELECT count(*) FROM meta WHERE key='chat_counts_rebuild'") == 1, "persistent marker")
+  prb_counts_read(upgrade, q)
+  prb_exec(upgrade, "PRAGMA user_version=99")
+  upgrade.close()
+  let marked = prb_counts_open(sh, false, true)
+  prb_counts_read(marked, q)
+  marked.close()
+  let reset = prb_open(sh, "prb-counts")
+  prb_exec(reset, "PRAGMA user_version=1")
+  reset.close()
+  let db = prb_counts_open(sh, false, false)
+  match store::maint_chat_counts(db, None) {
+    store::MaintStepped::More(false) => ()
+    _ => panic("failed to rebuild counts")
+  }
+  prb_must(db.verified_tables.contains("chat_counts"), "committed")
+  prb_must(prb_count(db, "SELECT n FROM chat_counts") == 2, "bucket refilled")
+  prb_must(prb_count(db, "SELECT count(*) FROM meta WHERE key='chat_counts_rebuild'") == 0, "marker removed")
+  prb_counts_read(db, q)
+  prb_exec(db, "DROP TABLE chat_counts")
+  let out : Map[String, (Int, Int)] = Map::new()
+  match store::read_chat_counts(db, q, store::chat_list_filter_none(), out) {
+    sql::SqlResult::Err(_) => prb_must(!out.contains("s"), "no result on error")
+    _ => panic("missing chat_counts must fail")
+  }
+  db.close()
+  sh.dispose()
+}
+
+test "chat_counts: legacy replace waits for a rebuild after derive" {
+  let sh = sqlite_shell::SqliteShell::new(effect::Runtime::new())
+  let db = prb_counts_open(sh, true, false)
+  prb_exec(db, "PRAGMA recursive_triggers=OFF; INSERT INTO chat(station,id,archived,ord,json,made) VALUES ('s','a',0,1,'{}',5); INSERT OR REPLACE INTO chat(station,id,archived,ord,json) VALUES ('s','a',0,1,'{}'); PRAGMA user_version=99")
+  prb_must(prb_count(db, "SELECT sum(n) FROM chat_counts") == 2, "skipped DELETE")
+  db.close()
+  let ro = prb_counts_open(sh, false, true)
+  prb_must(prb_count(ro, "SELECT count(*) FROM meta WHERE key='chat_counts_rebuild'") == 0, "read only")
+  ro.close()
+  let raw = prb_open(sh, "prb-counts")
+  prb_exec(raw, "PRAGMA user_version=1")
+  raw.close()
+  let legacy = prb_counts_open(sh, false, false)
+  prb_must(prb_count(legacy, "SELECT count(*) FROM meta WHERE key='chat_counts_rebuild'") == 1, "legacy marker")
+  match store::maint_chat_counts(legacy, None) {
+    store::MaintStepped::More(false) => ()
+    _ => panic("failed to rebuild legacy counts")
+  }
+  prb_must(prb_count(legacy, "SELECT sum(n) FROM chat_counts") == 1, "one live row")
+  legacy.close()
+  sh.dispose()
+}
+
+test "chat_counts: filtered list and groups agree with fallback on overlapping overlays" {
+  let sh = sqlite_shell::SqliteShell::new(effect::Runtime::new())
+  let db = prb_counts_open(sh, true, false)
+  let sep = StringBuilder::new()
+  sep.write_byte(1 as Byte)
+  let key = "s" + sep.to_string()
+  let q = store::ChatWindowQuery::{ stations: ["s"], mine: false, hidden: 1, watching: true, apart_threads: [key + "7"], apart_sessions: [key + "k"], limit: 30 }
+  prb_exec(db, "INSERT INTO chat(station,id,archived,ord,project,thread,session,hidden,watched,unread,state,asks,tone,last_active,json,made) VALUES " +
+    "('s','a',0,1,NULL,1,'a',1,1,1,'run',1,'done',11,'{}',5),('s','b',0,2,'P',2,'b',1,1,1,'idle',0,'alert',12,'{}',5)," +
+    "('s','x',0,3,NULL,7,'k',1,1,1,'run',1,'done',21,'{}',5),('s','y',0,4,'P',7,'k',1,1,1,'run',1,'done',22,'{}',5)," +
+    "('s','c',0,5,'P',3,'c',0,1,1,'run',1,'done',31,'{}',5),('s','d',0,6,NULL,4,'d',1,0,1,'run',1,'done',32,'{}',5),('s','e',0,7,'P',5,'e',1,1,0,'run',1,'done',33,'{}',5)")
+  for ready in [true, false] {
+    if !ready { db.verified_tables.remove("chat_counts") }
+    for mode in [1, 2] {
+      let f = store::ChatListFilter::{ unread: true, project_mode: mode, project: "P", tag: None }
+      let counts : Map[String, (Int, Int)] = Map::new()
+      match store::read_chat_counts(db, q, f, counts) { sql::SqlResult::Err(e) => panic(e.message); _ => () }
+      let (n, run) = counts.get("s").unwrap_or((-1, -1))
+      let rows = match store::query_chat_group_sums(db, q, f) { sql::SqlResult::Err(e) => panic(e.message); sql::SqlResult::Ok(r) => r }
+      prb_must(n == 1 && run == 2 - mode && rows.length() == 1, "one filtered row")
+      let g = rows[0]
+      prb_must(g.unclassified == (mode == 1) && g.project == (if mode == 1 { "" } else { "P" }), "project")
+      prb_must(g.chat_count == n && g.running == run && g.asking == run && g.unread == run && g.alert == 1 - run, "metrics")
+      prb_must(g.latest == (if mode == 1 { 11L } else { 12L }), "latest after overlay")
+    }
+  }
+  db.close()
+  sh.dispose()
+}

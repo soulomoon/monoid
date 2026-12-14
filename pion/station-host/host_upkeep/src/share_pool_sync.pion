@@ -1,0 +1,465 @@
+import "base_codec"
+import "host_mesh"
+import "station_common"
+import "station_sys"
+
+// Account pool consumer synchronization (station/src/share/index.ts):
+// inbound pool notices (`share.changed`, `share.slots`, `share.copilotInvalidate`), placement barrier,
+// workspace narrowing & teardown, and `share.list` polling with exponential backoff.
+
+fn Sharing::drop_held_as(self : Sharing, id : String, ases : Array[String]) -> Unit {
+  let gone : Array[String] = []
+  for session in self.slots.borrowed_held.keys() {
+    let held = self.slots.borrowed_held[session]
+    if held.share_id == id && held.as_ws != "" && !ases.contains(held.as_ws) { gone.push(session) }
+  }
+  for s in gone { let _ = self.slots.borrowed_held.remove(s) }
+  if self.slots.borrowed_held.length() == 0 { self.slots.next_renew_at = -1L }
+}
+
+// Narrows a pool copy's `share.workspaces` in config.json immediately and clears `poolLocal` when its workspace set
+// changes (index.ts `narrowPoolCopy`).
+fn Sharing::narrow_pool_copy(self : Sharing, w : Option[World], id : String, ases : Array[String]) -> Result[Unit, String] {
+  update_profiles(w, self.data, fn(list : Array[base_codec::Json]) -> Result[Array[base_codec::Json], String] {
+    let out : Array[base_codec::Json] = []
+    for p in list {
+      let s = jget(p, "share")
+      if jstr(s, "id") == id && jstr(s, "origin") == "pool" {
+        let pf = obj_fields(pool_clone(p))
+        let sf = obj_fields(pool_clone(s))
+        let prev_ws = json_strings(jget(s, "workspaces"))
+        base_codec::json_obj_set(sf, "workspaces", station_common::json_str_arr(ases))
+        if !pool_same_workspace_set(prev_ws, ases) { remove_key(sf, "poolLocal") }
+        base_codec::json_obj_set(pf, "share", base_codec::json_obj(sf))
+        out.push(base_codec::json_obj(pf))
+      } else {
+        out.push(p)
+      }
+    }
+    Ok(out)
+  })
+}
+
+// Settles any parked `share.changed` pool waiters for `id` with `gen <= done_gen`.
+fn Sharing::settle_pool_waiters(self : Sharing, w : Option[World], id : String, done_gen : Int) -> Unit {
+  let _ = w
+  let list = match self.pool_c.waiters.get(id) { Some(xs) => xs; None => return }
+  let keep : Array[PoolChangeWaiter] = []
+  let settle : Array[PoolChangeWaiter] = []
+  for item in list {
+    if item.gen <= done_gen { settle.push(item) } else { keep.push(item) }
+  }
+  if keep.length() > 0 { self.pool_c.waiters.set(id, keep) } else { let _ = self.pool_c.waiters.remove(id) }
+  if settle.length() == 0 { return }
+  let placed_had = match self.state.borrowed.get(id) { Some(h) => Some(base_codec::json_obj(h)); None => None }
+  let mut has_profile = false
+  for p in config_profiles_disk(self.data) {
+    let s = jget(p, "share")
+    if jstr(s, "id") == id && jstr(s, "origin") == "pool" { has_profile = true; break }
+  }
+  for item in settle {
+    let ok = match placed_had {
+      Some(ph) => has_profile && jtrue(ph, "pool") && !jtrue(ph, "stale") && base_codec::json_eq(jget(ph, "version"), item.version) && pool_ases(ph).contains(item.ws)
+      None => false
+    }
+    if ok {
+      answer_json(item.req, base_codec::json_obj([("heard", base_codec::json_bool(true))]))
+    } else {
+      item.req.answer(Err("the lease's copy is not in place here yet"))
+    }
+  }
+}
+
+// Immediately fetches a pool copy via `share.get` (outside `pass()`'s `outstanding` counter).
+fn Sharing::fetch_pool_copy(self : Sharing, w : Option[World], id : String, gen : Int) -> Unit {
+  let had = match self.state.borrowed.get(id) {
+    Some(h) => base_codec::json_obj(h)
+    None => { self.settle_pool_waiters(w, id, gen); return }
+  }
+  let host = jstr(had, "host")
+  match self.pool_link_of(host, id=id) {
+    Some((host_ws, as_ws)) => {
+      let req = self.pool_decorate_request(share_request("share.get", id), as_ws)
+      self.ask(host, Some(host_ws), req, PoolGet(id, host, gen))
+    }
+    None => self.settle_pool_waiters(w, id, gen)
+  }
+}
+
+// A pool station's `gone` of share `id` for workspace `ws` (index.ts `poolGone`).
+fn Sharing::pool_gone(self : Sharing, w : Option[World], peer : String, id : String, ws : String) -> Result[base_codec::Json, String] {
+  let heard = base_codec::json_obj([("heard", base_codec::json_bool(true))])
+  match self.state.borrowed.get(id) {
+    Some(h) => {
+      let had = base_codec::json_obj(h)
+      if !jtrue(had, "pool") || jstr(had, "host") != peer { return Err("only the station that has it says so") }
+      let left : Array[String] = []
+      for x in pool_ases(had) { if x != ws { left.push(x) } }
+      self.bump(id)
+      if left.length() > 0 {
+        sh_log(w, "share: an account pool took its lease back for one workspace; the copy serves the others: " + id)
+        self.narrow_pool_copy(w, id, left)?
+        base_codec::json_obj_set(h, "as", base_codec::json_str(left[0]))
+        base_codec::json_obj_set(h, "ases", station_common::json_str_arr(left))
+        base_codec::json_obj_set(h, "stale", base_codec::json_bool(true))
+        self.state.save(w, self.data)?
+        self.drop_held_as(id, left)
+        self.settle_pool_waiters(w, id, 2147483647)
+        self.pass(w)
+        return Ok(heard)
+      }
+      sh_log(w, "share: an account pool took its lease back; the copy and what was lent are taken away: " + id)
+      self.forget_copy(w, id)?
+      self.pool_reach()
+      return Ok(heard)
+    }
+    None => {
+      let mut orphan = false
+      let homes : Array[String] = []
+      for p in config_profiles_disk(self.data) {
+        let s = jget(p, "share")
+        if jstr(s, "id") == id && jtrue(s, "borrowed") && jstr(s, "origin") == "pool" {
+          orphan = true
+          homes.push(home_of(self.data, p))
+        }
+      }
+      if orphan {
+        for home in homes { let _ = unlent(home) }
+        update_profiles(w, self.data, fn(list : Array[base_codec::Json]) -> Result[Array[base_codec::Json], String] {
+          let out : Array[base_codec::Json] = []
+          for p in list {
+            let s = jget(p, "share")
+            if !(jstr(s, "id") == id && jtrue(s, "borrowed") && jstr(s, "origin") == "pool") { out.push(p) }
+          }
+          Ok(out)
+        })?
+      }
+      Ok(heard)
+    }
+  }
+}
+
+// Takes away or narrows any pool copy whose pool host is no longer trusted for some or all of its workspaces
+// (index.ts `dropUntrustedPool`).
+fn Sharing::drop_untrusted_pool(self : Sharing, w : Option[World]) -> Bool {
+  let mut dropped = false
+  for id in self.state.borrowed.keys() {
+    let h = match self.state.borrowed.get(id) { Some(x) => x; None => continue }
+    let had = base_codec::json_obj(h)
+    if !jtrue(had, "pool") { continue }
+    let ases = pool_ases(had)
+    let trusted = self.pool_trusted(had)
+    if trusted.length() == ases.length() && trusted.length() > 0 { continue }
+    if trusted.length() > 0 {
+      match self.narrow_pool_copy(w, id, trusted) {
+        Ok(_) => {
+          base_codec::json_obj_set(h, "as", base_codec::json_str(trusted[0]))
+          base_codec::json_obj_set(h, "ases", station_common::json_str_arr(trusted))
+          base_codec::json_obj_set(h, "stale", base_codec::json_bool(true))
+          let _ = self.state.save(w, self.data)
+          self.drop_held_as(id, trusted)
+          self.settle_pool_waiters(w, id, 2147483647)
+          dropped = true
+        }
+        Err(e) => { self.pending = true; sh_log(w, "share: " + e) }
+      }
+      continue
+    }
+    sh_log(w, "share: an account pool is no longer trusted; its copy and what was lent are taken away: " + id)
+    match self.forget_copy(w, id) {
+      Ok(_) => dropped = true
+      Err(e) => { self.pending = true; sh_log(w, "share: " + e) }
+    }
+  }
+  if dropped { self.pool_reach() }
+  dropped
+}
+
+fn Sharing::pool_share_conflict(self : Sharing, peer : String, id : String) -> Option[String] {
+  match self.state.borrowed.get(id) {
+    Some(h) => {
+      let ho = base_codec::json_obj(h)
+      if !jtrue(ho, "pool") || jstr(ho, "host") != peer {
+        return Some("only the station that has it says so")
+      }
+      None
+    }
+    None => {
+      if self.state.hosted.contains(id) {
+        return Some("this station has a share of that id of its own")
+      }
+      for p in config_profiles_disk(self.data) {
+        let s = jget(p, "share")
+        if jstr(s, "id") == id && jstr(s, "origin") != "pool" {
+          return Some("this station has a share of that id of its own")
+        }
+      }
+      None
+    }
+  }
+}
+
+// Applies a pool `share.changed` update (either pushed by the pool with `wait_req = Some(req)` or synthesized by
+// `share.list` with `wait_req = None`).
+fn Sharing::heard_from_pool_change(
+  self : Sharing,
+  w : Option[World],
+  peer : String,
+  host : base_codec::Json,
+  id : String,
+  ws : String,
+  request : base_codec::Json,
+  wait_req : Option[host_mesh::PeerRequest],
+) -> Unit {
+  match self.pool_share_conflict(peer, id) {
+    Some(err) => {
+      match wait_req { Some(r) => r.answer(Err(err)); None => () }
+      return
+    }
+    None => ()
+  }
+  let version = num_or0(jget(request, "version"))
+  match self.state.borrowed.get(id) {
+    Some(h) => {
+      let was = base_codec::json_obj(h)
+      if !jtrue(was, "pool") || jstr(was, "host") != peer {
+        match wait_req { Some(r) => r.answer(Err("only the station that has it says so")); None => () }
+        return
+      }
+      if base_codec::json_eq(jget(was, "version"), version) && !jtrue(was, "stale") && pool_ases(was).contains(ws) {
+        match wait_req { Some(r) => answer_json(r, base_codec::json_obj([("heard", base_codec::json_bool(true))])); None => () }
+        return
+      }
+    }
+    None => ()
+  }
+  let ases : Array[String] = []
+  match self.state.borrowed.get(id) {
+    Some(h) => { for x in pool_ases(base_codec::json_obj(h)) { if !ases.contains(x) { ases.push(x) } } }
+    None => ()
+  }
+  if !ases.contains(ws) { ases.push(ws) }
+  self.borrowed_copilot.forget(id)
+  let made : Array[(String, base_codec::Json)] = match self.state.borrowed.get(id) {
+    Some(h) => h
+    None => [("version", base_codec::json_int(-1)), ("hash", base_codec::json_str(""))]
+  }
+  base_codec::json_obj_set(made, "kind", base_codec::json_str("profile"))
+  base_codec::json_obj_set(made, "name", base_codec::json_str(if jstr(request, "name") != "" { jstr(request, "name") } else { id }))
+  base_codec::json_obj_set(made, "host", base_codec::json_str(peer))
+  base_codec::json_obj_set(made, "allow", base_codec::json_null())
+  base_codec::json_obj_set(made, "stale", base_codec::json_bool(true))
+  base_codec::json_obj_set(made, "pool", base_codec::json_bool(true))
+  base_codec::json_obj_set(made, "hostWorkspace", base_codec::json_str(jstr(host, "workspace")))
+  base_codec::json_obj_set(made, "as", base_codec::json_str(ases[0]))
+  base_codec::json_obj_set(made, "ases", station_common::json_str_arr(ases))
+  let pname = jstr(host, "name")
+  if pname != "" { base_codec::json_obj_set(made, "poolName", base_codec::json_str(pname)) } else { remove_key(made, "poolName") }
+  self.state.borrowed.set(id, made)
+  // (a lease told again or for one more workspace: a lend asked of its host before still stands)
+  self.refresh(id)
+  let gen = self.gens.get(id).unwrap_or(0)
+  match self.state.save(w, self.data) {
+    Err(e) => {
+      match wait_req { Some(r) => r.answer(Err(e)); None => () }
+      return
+    }
+    Ok(_) => ()
+  }
+  self.pool_reach()
+  match wait_req {
+    Some(r) => {
+      let ws_list = match self.pool_c.waiters.get(id) { Some(xs) => xs; None => { let xs : Array[PoolChangeWaiter] = []; self.pool_c.waiters.set(id, xs); xs } }
+      ws_list.push(PoolChangeWaiter::{ req: r, ws: ws, version: version, gen: gen })
+    }
+    None => ()
+  }
+  self.fetch_pool_copy(w, id, gen)
+}
+
+// Handles an incoming `outside` notice from an account pool station (`share.changed`, `share.slots`,
+// `share.copilotInvalidate`, index.ts `handleOutside` + `heardFromPool`).
+fn Sharing::heard_from_pool(
+  self : Sharing,
+  w : Option[World],
+  req : host_mesh::PeerRequest,
+  method : String,
+  id : String,
+  request : base_codec::Json,
+) -> Unit {
+  let ws = if req.workspace != "" { req.workspace } else { self.rosters.home }
+  if ws == "" { req.answer(Err(NOT_THERE)); return }
+  let from_ws = match jget(request, "from") { Str(s) => s; _ => "" }
+  if !jtrue(request, "pool") || !(jget(request, "from") is Str(_)) {
+    req.answer(Err("a notice across workspaces says the pool it is of"))
+    return
+  }
+  let host = match self.pool_host_of(req.peer, workspace=from_ws, as_ws=ws) {
+    Some(h) => h
+    None => { req.answer(Err("this station takes no account pool's word from that station")); return }
+  }
+  match self.pool_share_conflict(req.peer, id) {
+    Some(err) => { req.answer(Err(err)); return }
+    None => ()
+  }
+  let had = self.state.borrowed.get(id)
+  if method == "share.copilotInvalidate" {
+    if had.is_some() { self.borrowed_copilot.forget(id) }
+    answer_json(req, base_codec::json_obj([("heard", base_codec::json_bool(true))]))
+    return
+  }
+  if method == "share.slots" {
+    if had.is_none() {
+      answer_json(req, base_codec::json_obj([("heard", base_codec::json_bool(false))]))
+    } else {
+      answer_json(req, self.heard_slots(req.peer, id, request))
+    }
+    return
+  }
+  if !pool_is_share(id) { req.answer(Err("bad share id")); return }
+  if jtrue(request, "gone") {
+    match self.pool_gone(w, req.peer, id, ws) {
+      Ok(v) => answer_json(req, v)
+      Err(e) => req.answer(Err(e))
+    }
+    return
+  }
+  if jstr(request, "kind") != "profile" { req.answer(Err("an account pool lends profiles alone")); return }
+  if jget(request, "host") is Str(_) { req.answer(Err("an account pool's lease does not move")); return }
+  self.heard_from_pool_change(w, req.peer, host, id, ws, request, Some(req))
+}
+
+// Asks every trusted pool what this station may borrow (`share.list`), coalescing overlapping triggers (index.ts
+// `poolListSoon`).
+fn Sharing::pool_list_soon(self : Sharing, w : Option[World]) -> Unit {
+  if self.pool_role() == "pool" { return }
+  if self.pool_c.listing > 0 {
+    self.pool_c.list_again = true
+    return
+  }
+  self.pool_c.list_retry_at = -1L
+  self.pool_list_once(w)
+}
+
+fn Sharing::pool_list_once(self : Sharing, w : Option[World]) -> Unit {
+  let _ = w
+  if self.pool_role() == "pool" { return }
+  let home = self.rosters.home
+  let targets : Array[(String, String, String)] = []
+  for h in pool_array(self.pool, "hosts") {
+    let as_ws = if jstr(h, "consumerWorkspace") != "" { jstr(h, "consumerWorkspace") } else { home }
+    if as_ws == "" { continue }
+    let in_ws = self.rosters.workspaces.contains(as_ws) || (as_ws == home && !self.rosters.removed && self.rosters.known)
+    if !in_ws { continue }
+    targets.push((jstr(h, "station"), jstr(h, "workspace"), as_ws))
+  }
+  if targets.length() == 0 {
+    self.pool_c.list_retry_ms = POOL_LIST_RETRY_MS
+    self.pool_c.list_retry_at = -1L
+    return
+  }
+  self.pool_c.list_failed = false
+  self.pool_c.listing = targets.length()
+  for t in targets {
+    let req = self.pool_decorate_request(base_codec::json_obj([("method", base_codec::json_str("share.list"))]), t.2)
+    self.ask(t.0, Some(t.1), req, PoolList(t.0, t.1, t.2))
+  }
+}
+
+fn Sharing::pool_listed_one(
+  self : Sharing,
+  w : Option[World],
+  station : String,
+  host_ws : String,
+  as_ws : String,
+  result : Result[host_mesh::PeerAnswer, String],
+  unreached : Bool,
+) -> Unit {
+  let mut listed : Option[Array[base_codec::Json]] = None
+  match result {
+    Ok(a) => {
+      match jget(a.json(), "shares") {
+        Arr(xs) => {
+          let good : Array[base_codec::Json] = []
+          for x in xs {
+            let sid = jstr(x, "id")
+            let v_ok = match jget(x, "version") { Num(n, _) if n >= 0.0 && n <= 9007199254740991.0 && n.to_int64().to_double() == n => true; _ => false }
+            if pool_is_share(sid) && v_ok { good.push(x) }
+          }
+          listed = Some(good)
+        }
+        _ => ()
+      }
+    }
+    Err(e) => {
+      if unreached {
+        self.pool_c.list_failed = true
+      } else if e.contains(NOT_FOR_IT) {
+        listed = Some([])
+      }
+    }
+  }
+  match listed {
+    Some(xs) => {
+      match self.pool_host_of(station, workspace=host_ws, as_ws=as_ws) {
+        Some(host) => {
+          let listed_ids : Array[String] = []
+          for x in xs {
+            let sid = jstr(x, "id")
+            listed_ids.push(sid)
+            let up_to_date = match self.state.borrowed.get(sid) {
+              Some(h) => {
+                let had = base_codec::json_obj(h)
+                jtrue(had, "pool") && jstr(had, "host") == station && base_codec::json_eq(jget(had, "version"), jget(x, "version")) && !jtrue(had, "stale") && pool_ases(had).contains(as_ws)
+              }
+              None => false
+            }
+            if !up_to_date {
+              let synth = base_codec::json_obj([
+                ("method", base_codec::json_str("share.changed")),
+                ("id", base_codec::json_str(sid)),
+                ("kind", base_codec::json_str("profile")),
+                ("name", base_codec::json_str(if jstr(x, "name") != "" { jstr(x, "name") } else { sid })),
+                ("version", jget(x, "version")),
+                ("from", base_codec::json_str(host_ws)),
+                ("pool", base_codec::json_bool(true)),
+              ])
+              self.heard_from_pool_change(w, station, host, sid, as_ws, synth, None)
+            }
+          }
+          for id in self.state.borrowed.keys() {
+            let had = match self.state.borrowed.get(id) { Some(h) => base_codec::json_obj(h); None => continue }
+            if !jtrue(had, "pool") || jstr(had, "host") != station || !pool_ases(had).contains(as_ws) || listed_ids.contains(id) { continue }
+            let _ = self.pool_gone(w, station, id, as_ws)
+          }
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+  self.pool_c.listing -= 1
+  if self.pool_c.listing <= 0 {
+    self.pool_c.listing = 0
+    if self.pool_c.list_again {
+      self.pool_c.list_again = false
+      self.pool_list_once(w)
+      return
+    }
+    if !self.pool_c.list_failed {
+      self.pool_c.list_retry_ms = POOL_LIST_RETRY_MS
+      self.pool_c.list_retry_at = -1L
+      return
+    }
+    let wait = self.pool_c.list_retry_ms
+    self.pool_c.list_retry_ms = if wait * 2L > POOL_LIST_RETRY_MOST_MS { POOL_LIST_RETRY_MOST_MS } else { wait * 2L }
+    self.pool_c.list_retry_at = sh_now(w) + wait
+  }
+}
+
+fn Sharing::pool_list_due(self : Sharing, w : Option[World], now : Int64) -> Unit {
+  if self.pool_c.list_retry_at >= 0L && self.pool_c.list_retry_at <= now {
+    self.pool_c.list_retry_at = -1L
+    self.pool_list_soon(w)
+  }
+}

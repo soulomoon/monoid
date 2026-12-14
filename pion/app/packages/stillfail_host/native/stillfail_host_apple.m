@@ -34,25 +34,16 @@ const char *stillfail_host_apple_data_dir(void) {
           URLsForDirectory:NSApplicationSupportDirectory
                  inDomains:NSUserDomainMask]
                            .firstObject;
-#ifdef STILLFAIL_CORE_TS
-      // `client/core-ts`'s own place, as `apps/mbui/src/sfcore/apple_engine.m` `core_data_dir` gives it: still.fail's
-      // desktop app built as itself (Electron's ids) keeps its data where Electron kept it (its core reads Electron's
-      // sealed keys itself, `apple_core.mm`), any other app under its bundle id.
+      // `client/core-ts`'s place, as `apps/mbui/src/sfcore/apple_engine.m` `core_data_dir` gave it, for every core
+      // (the Pion core's, as the Hermes core's was): still.fail's desktop app built as itself
+      // (Electron's ids) keeps its data where Electron and the Hermes core kept it, any other app under its bundle id,
+      // so an installed app's data, sign-in and Keychain items stay where they were. The Pion core takes the Keychain
+      // items and Electron's sealed keys as the Hermes core's `apple_core.mm` kept them (`core_secure_apple.m`,
+      // `electron_sealed.h`); on iOS that is `<bundle id>/core`.
       NSString *app = NSBundle.mainBundle.bundleIdentifier ?: @"mbui";
       NSString *electron = @{@"fail.still.desktop" : @"still.fail", @"fail.still.desktop.beta" : @"youdid.wtf"}[app];
       path = [[support.path stringByAppendingPathComponent:electron ?: app]
           stringByAppendingPathComponent:@"core"];
-#else
-      // The Pion core's place: `apple_core.mm`'s for every app but still.fail's desktop app built as itself, whose
-      // Electron data (`still.fail` / `youdid.wtf`) it is kept apart from. `core_secure_apple.m` takes that app's
-      // sealed keys (`electron_sealed.h`) as `secure.*` asks for them, the lock signer's and the box key's among them,
-      // but taking an installed Electron app's data whole is not checked end to end yet: until it is, those two ids
-      // keep theirs under the bundle id, and nobody's Electron data is opened by this core. A program with no bundle
-      // (a bare build) keeps its own name, apart from the Hermes core's `mbui`.
-      NSString *app = NSBundle.mainBundle.bundleIdentifier ?: @"stillfail-pion";
-      path = [[support.path stringByAppendingPathComponent:app]
-          stringByAppendingPathComponent:@"core"];
-#endif
     }
     [NSFileManager.defaultManager createDirectoryAtPath:path
                             withIntermediateDirectories:YES

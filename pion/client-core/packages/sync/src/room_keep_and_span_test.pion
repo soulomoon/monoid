@@ -1,0 +1,326 @@
+// The room kept a part of a transcript a step (`room.keep`, `transcript_keep_part`), the entry spans held across
+// batched entry writes (`entry_span_committed`), and the stations' briefs held across an inline overview
+// (`keep_inline_overview`), on real SQLite (`sqlite_shell`, budgets counted in VM steps as the shell counts them).
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+let RK_ACCT : String = "acct-room-keep"
+
+fn rk_must(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic("room keep: " + what)
+  }
+}
+
+fn rk_core(rt : effect::Runtime, s : sqlite_shell::SqliteShell) -> ClientCore {
+  let h = match store::open_account_db(s.sh, RK_ACCT) {
+    sql::SqlResult::Ok(h) => h
+    sql::SqlResult::Err(e) => panic("room keep: open: " + e.message)
+  }
+  let st = FileStation::new()
+  let core = ClientCore::new(OPS_WS, DL_ST, rt, h.db, st.transport(), fn() -> Unit { })
+  let _ = core.set_db_account_sub("u-alice")
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS)
+  core
+}
+
+fn rk_run(db : sql::Sql, q : String, params : Array[base_codec::Json] = []) -> Unit {
+  match db.run(q, params=params) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("room keep: " + q + ": " + e.message)
+  }
+}
+
+fn rk_int(db : sql::Sql, q : String, params : Array[base_codec::Json] = []) -> Int64 {
+  match db.all(q, params=params) {
+    sql::SqlResult::Ok(rows) => if rows.length() == 0 { 0L } else { sql::col_int64(rows[0], 0) }
+    sql::SqlResult::Err(e) => panic("room keep: " + q + ": " + e.message)
+  }
+}
+
+let RK_SESSION : String = "big"
+let RK_ROWS : Int = 1000
+
+/// A transcript of `RK_ROWS` items written, the logs counted.
+fn rk_fill(core : ClientCore) -> Unit {
+  rk_run(
+    core.db,
+    "INSERT INTO transcript (station, session, i, json) SELECT ?, ?, i, json_object('kind', 'text', 'i', i, 'text', printf('%0120d', i)) FROM (WITH RECURSIVE r(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM r WHERE i < ? - 1) SELECT i FROM r)",
+    params=[base_codec::json_str(DL_ST), base_codec::json_str(RK_SESSION), base_codec::json_int(RK_ROWS)],
+  )
+  rk_run(core.db, "DELETE FROM log_bytes")
+  rk_run(core.db, "DELETE FROM log_bytes_done")
+  core.maint_count_logs()
+  let _ = core.maint_run()
+}
+
+/// A transcript of `RK_ROWS` items in a core past its room, the logs counted, the room's keeping begun.
+fn rk_past_room(rt : effect::Runtime, s : sqlite_shell::SqliteShell) -> ClientCore {
+  let core = rk_core(rt, s)
+  let db = core.db
+  rk_fill(core)
+  rk_must(store::transcripts_counted(db), "counted")
+  rk_must(store::transcript_bytes(db, DL_ST, RK_SESSION) > 0L, "its bytes counted")
+  core.set_transcript_room(Some(1L))
+  core.maint_keep(core.transcripts.epoch)
+  core
+}
+
+fn rk_left(db : sql::Sql) -> Int {
+  rk_int(db, "SELECT count(*) FROM transcript WHERE station = ? AND session = ?", params=[base_codec::json_str(DL_ST), base_codec::json_str(RK_SESSION)]).to_int()
+}
+
+fn rk_marked(db : sql::Sql) -> Bool {
+  rk_int(db, "SELECT coalesce(max(evicted), 0) FROM log_use WHERE kind = 'transcript' AND station = ? AND id = ?", params=[base_codec::json_str(DL_ST), base_codec::json_str(RK_SESSION)]) == 1L
+}
+
+test "a long transcript is let go of a part a step, marked as its first part goes, its bytes counted down to none" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = rk_past_room(rt, s)
+  let db = core.db
+  let k = tk(DL_ST, RK_SESSION)
+  let mut steps = 0
+  let mut left = rk_left(db)
+  rk_must(left == RK_ROWS, "all held")
+  while core.maint.keep.is_some() && steps < RK_ROWS {
+    let r = core.transcript_keep_part(None)
+    steps += 1
+    let now_left = rk_left(db)
+    rk_must(left - now_left <= store::TRANSCRIPT_EVICT_CHUNK, "a part at most: " + (left - now_left).to_string())
+    rk_must(rk_marked(db), "marked let go of in the database with its first part")
+    rk_must(core.transcripts.room.evicted.contains(k), "and in memory")
+    if now_left > 0 {
+      rk_must(r is store::MaintStepped::More(true), "more while any is left")
+      rk_must(core.transcripts_let_go().length() == 0, "not told gone till its last part")
+    }
+    left = now_left
+  }
+  rk_must(steps == (RK_ROWS + store::TRANSCRIPT_EVICT_CHUNK - 1) / store::TRANSCRIPT_EVICT_CHUNK, "steps: " + steps.to_string())
+  rk_must(left == 0 && core.maint.keep.is_none(), "all let go of, the keeping ended")
+  rk_must(core.transcripts_let_go() == [k], "told gone once")
+  rk_must(store::transcript_bytes(db, DL_ST, RK_SESSION) == 0L, "its bytes counted down to none")
+  rk_must(store::transcripts_used(db) == Some(0L), "the transcripts take nothing")
+  s.dispose()
+}
+
+/// The VM steps one step of `limit` items takes, of a core of its own made as the one measured.
+fn rk_steps_of(limit : Int) -> Int64 {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = rk_past_room(rt, s)
+  s.ran_steps.clear()
+  s.ran.clear()
+  match store::transcript_evict_chunk_step(core.db, Some(sql::budget(steps=Some(1000000000L))), DL_ST, RK_SESSION, limit=limit) {
+    store::MaintStepped::More(true) => ()
+    _ => panic("room keep: a measured step")
+  }
+  let mut most = 0L
+  for n in s.ran_steps {
+    if n > most { most = n }
+  }
+  s.dispose()
+  most
+}
+
+test "a part out of its step's budget is tried again at half as many: never rolled back again and again" {
+  let whole = rk_steps_of(store::TRANSCRIPT_EVICT_CHUNK)
+  let half = rk_steps_of(store::TRANSCRIPT_EVICT_CHUNK / 2)
+  rk_must(half < whole, "half as many take fewer steps: " + half.to_string() + " < " + whole.to_string())
+  // (a budget a whole part runs out of and half of one does not)
+  let b = Some(sql::budget(steps=Some(whole - 1L)))
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = rk_past_room(rt, s)
+  let db = core.db
+  let mut outs = 0
+  let mut steps = 0
+  let mut left = rk_left(db)
+  while core.maint.keep.is_some() && steps < 4 * RK_ROWS {
+    let r = core.transcript_keep_part(b)
+    steps += 1
+    let now_left = rk_left(db)
+    match r {
+      store::MaintStepped::Out => {
+        outs += 1
+        rk_must(now_left == left, "rolled back whole")
+      }
+      _ => rk_must(left - now_left <= store::TRANSCRIPT_EVICT_CHUNK / 2, "half a part once out: " + (left - now_left).to_string())
+    }
+    left = now_left
+  }
+  let half_chunk = store::TRANSCRIPT_EVICT_CHUNK / 2
+  rk_must(outs == 1, "out of its budget once alone: " + outs.to_string())
+  rk_must(steps == 1 + (RK_ROWS + half_chunk - 1) / half_chunk, "steps: " + steps.to_string())
+  rk_must(left == 0 && core.maint.keep.is_none(), "let go of whole")
+  rk_must(store::transcripts_used(db) == Some(0L), "its bytes counted down to none")
+  s.dispose()
+}
+
+test "a step whose budget a single item outruns ends at one item a step, and a transcript opened meanwhile is left" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = rk_past_room(rt, s)
+  let db = core.db
+  // (no budget at all: out each time, halved down to one item, never below)
+  let none = Some(sql::budget(steps=Some(1L)))
+  for _ in 0..<12 {
+    rk_must(core.transcript_keep_part(none) is store::MaintStepped::Out, "out")
+  }
+  match core.maint.keep {
+    Some(run) => rk_must(run.chunk == 1, "one item a step: " + run.chunk.to_string())
+    None => panic("room keep: still keeping")
+  }
+  rk_must(rk_left(db) == RK_ROWS && !rk_marked(db), "nothing let go of, nothing marked")
+  // (a part let go of, then the chat opened: the rest is left as it is, marked to be read again)
+  rk_must(core.transcript_keep_part(None) is store::MaintStepped::More(true), "one item let go of")
+  rk_must(rk_left(db) == RK_ROWS - 1 && rk_marked(db), "marked with its first part")
+  core.holders.streams.direct.adjust(DL_ST, RK_SESSION, 1)
+  rk_must(core.transcript_keep_part(None) is store::MaintStepped::More(true), "skipped as it is read")
+  rk_must(rk_left(db) == RK_ROWS - 1, "nothing more let go of")
+  match core.maint.keep {
+    Some(run) => rk_must(run.chunk == store::TRANSCRIPT_EVICT_CHUNK, "a whole part for the next transcript")
+    None => ()
+  }
+  s.dispose()
+}
+
+fn rk_batches(ran : Array[String]) -> Int {
+  let mut n = 0
+  for q in ran {
+    if q == store::sql_history_entries_batch() { n += 1 }
+  }
+  n
+}
+
+fn rk_entries(thread : Int, from_n : Int, to_n : Int) -> base_codec::Json {
+  let es : Array[base_codec::Json] = []
+  for n in from_n..=to_n {
+    es.push(base_codec::json_obj([("thread", base_codec::json_int(thread)), ("n", base_codec::json_int(n)), ("kind", base_codec::json_str("message")), ("text", base_codec::json_str("m" + n.to_string()))]))
+  }
+  base_codec::json_obj([("last", base_codec::json_int(to_n)), ("entries", base_codec::json_arr(es))])
+}
+
+/// Five threads of ten entries each, every one's span read once (held).
+fn rk_spans_warm(rt : effect::Runtime, s : sqlite_shell::SqliteShell) -> ClientCore {
+  let core = rk_core(rt, s)
+  for id in 1..=5 {
+    rk_run(core.db, "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, 1, 10, 0, 0, ?, ?, 'chat', 's1', '{}')", params=[
+      base_codec::json_str(DL_ST), base_codec::json_int(id), base_codec::json_int(1000 + id), base_codec::json_int(1000 + id),
+    ])
+    for n in 1..=10 {
+      rk_run(core.db, "INSERT INTO entry (station, thread, n, json) VALUES (?, ?, ?, '{}')", params=[base_codec::json_str(DL_ST), base_codec::json_int(id), base_codec::json_int(n)])
+    }
+  }
+  for id in 1..=5 {
+    let _ = core.history_entries_read(DL_ST, id)
+  }
+  rk_must(core.history.entry_spans.length() == 5, "five spans held: " + core.history.entry_spans.length().to_string())
+  core
+}
+
+fn rk_read_all(core : ClientCore, s : sqlite_shell::SqliteShell) -> Int {
+  s.ran.clear()
+  for id in 1..=5 {
+    let _ = core.history_entries_read(DL_ST, id)
+  }
+  rk_batches(s.ran)
+}
+
+test "a batch of a thread's entries written as history keeps every thread's span, the written one's moved" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = rk_spans_warm(rt, s)
+  let _ = core.history_apply_entries_group(DL_ST, [(1, TRead::Range(11, 30, false), rk_entries(1, 11, 30))], false)
+  rk_must(core.history.entry_spans.length() == 5, "all five held")
+  rk_must(core.history.entry_spans.get(entry_span_key(DL_ST, 1)) == Some(Some((1, 30, 30))), "thread 1 to 30")
+  rk_must(rk_read_all(core, s) == 0, "no thread's span read again")
+  // (a page of a station's events path too: twenty entries in one transaction)
+  match core.events.apply_thread_entries(2, rk_entries(2, 11, 30)) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("room keep: entries: " + e.message)
+  }
+  rk_must(core.history.entry_spans.get(entry_span_key(DL_ST, 2)) == Some(Some((1, 30, 30))), "thread 2 to 30")
+  rk_must(rk_read_all(core, s) == 0, "no thread's span read again after the events' page")
+  // (a write the spans are not told of lets them all go)
+  rk_run(core.db, "INSERT INTO entry (station, thread, n, json) VALUES (?, 3, 11, '{}')", params=[base_codec::json_str(DL_ST)])
+  rk_must(rk_read_all(core, s) == 5, "each read again once")
+  s.dispose()
+}
+
+test "a room step rolled back lets every held span go; let go of a part a step, it is rolled back once alone" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = rk_spans_warm(rt, s)
+  rk_fill(core)
+  rk_must(rk_read_all(core, s) == 5, "read again after the counting")
+  rk_must(rk_read_all(core, s) == 0, "then held")
+  core.set_transcript_room(Some(1L))
+  core.maint_keep(core.transcripts.epoch)
+  let whole = rk_steps_of(store::TRANSCRIPT_EVICT_CHUNK)
+  let b = Some(sql::budget(steps=Some(whole - 1L)))
+  let mut reads = 0
+  let mut outs = 0
+  let mut steps = 0
+  while core.maint.keep.is_some() && steps < 100 {
+    if core.transcript_keep_part(b) is store::MaintStepped::Out { outs += 1 }
+    steps += 1
+    reads += rk_read_all(core, s)
+  }
+  rk_must(core.maint.keep.is_none(), "kept within the room")
+  rk_must(outs == 1, "rolled back once: " + outs.to_string())
+  rk_must(reads == 5 * outs, "the spans read again once a rollback alone: " + reads.to_string())
+  s.dispose()
+}
+
+fn rk_overview(name : String) -> base_codec::Json {
+  base_codec::json_obj([("id", base_codec::json_str("st")), ("name", base_codec::json_str(name)), ("online", base_codec::json_bool(true))])
+}
+
+fn rk_station_reads(ran : Array[String]) -> Int {
+  let mut n = 0
+  for q in ran {
+    if q.contains("FROM station") { n += 1 }
+  }
+  n
+}
+
+test "an overview a call answered with is put in the briefs held: no station read again, its name and confirmed as written" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = rk_core(rt, s)
+  let db = core.db
+  let a = OPS_WS + "/a"
+  let b = OPS_WS + "/b"
+  match store::upsert_station_doc(db, a, "overview", base_codec::json_stringify(rk_overview("A")), confirmed=Some(1L)) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("room keep: " + e.message)
+  }
+  match store::upsert_station_doc(db, b, "overview", base_codec::json_stringify(rk_overview("B")), confirmed=Some(1L)) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("room keep: " + e.message)
+  }
+  let _ = store::station_page_documents(db, OPS_WS, "brief")
+  core.keep_inline_overview(a, rk_overview("A2"))
+  s.ran.clear()
+  let held = match store::station_page_documents(db, OPS_WS, "brief") {
+    sql::SqlResult::Ok(rows) => rows
+    sql::SqlResult::Err(e) => panic("room keep: " + e.message)
+  }
+  rk_must(rk_station_reads(s.ran) == 0, "the briefs held: " + rk_station_reads(s.ran).to_string() + " reads")
+  db.invalidate_caches()
+  let read = match store::station_page_documents(db, OPS_WS, "brief") {
+    sql::SqlResult::Ok(rows) => rows
+    sql::SqlResult::Err(e) => panic("room keep: " + e.message)
+  }
+  rk_must(held.length() == 2 && read.length() == 2, "two stations")
+  for i in 0..<2 {
+    rk_must(held[i].address == read[i].address && held[i].json == read[i].json && held[i].confirmed == read[i].confirmed, "held as read: " + held[i].json + " / " + read[i].json)
+  }
+  rk_must(held[0].json.contains("A2") && held[0].confirmed == Some(core.rt.now()), "the new name and confirmed")
+  s.dispose()
+}

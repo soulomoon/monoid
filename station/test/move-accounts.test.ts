@@ -16,6 +16,7 @@ import { PeerBus, bytesOf, withBytes } from "../src/mesh/bus.ts";
 import type { ConfigFile } from "../src/ops/config.ts";
 import { Fibers } from "../src/ops/fibers.ts";
 import { sizesSoon } from "../src/replica/carry.ts";
+import { flushesOnce } from "../src/replica/sending.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { newSession, say } from "../src/sessions/lifecycle.ts";
 import { Moves } from "../src/move/station.ts";
@@ -45,6 +46,7 @@ function across(v: Json): Json {
 
 type Station = {
   id: string; rig: Rig; bus: PeerBus; moves: Moves; sharing: Sharing; fibers: Fibers;
+  flushes: number;
   /// share.take asked of another station fails (its answer lost on the way).
   failTake: boolean;
   /// share.borrow asked of another station fails (its answer lost on the way).
@@ -92,7 +94,7 @@ function world(profiles: Json[], o: { third?: boolean; slack?: boolean; cUp?: bo
   })) as Cloud;
   const make = (id: string): Station => {
     const rig = new Rig({ place: { workspace: WS, station: id }, workspaces: [WS], fileStore: true, clock: t.clock });
-    const st = { id, rig, failTake: false, failChanged: false, failAccounts: false } as unknown as Station;
+    const st = { id, rig, flushes: 0, failTake: false, failChanged: false, failAccounts: false } as unknown as Station;
     rig.raw.connects = o.slack && id === A ? [{ id: "cl", slack: { botName: "Claude bot" }, bind: { runtime: "claude" } }] : [];
     rig.raw.profiles = id === A ? structuredClone(profiles) : [{ id: "bx", runtime: "codex", home: "homes/bx", env: { OPENAI_API_KEY: "k" } }];
     Object.defineProperty(rig, "config", { get: () => hubConfig(rig.raw, rig.dir), configurable: true });
@@ -149,6 +151,9 @@ function world(profiles: Json[], o: { third?: boolean; slack?: boolean; cUp?: bo
       const hub = rig.hub;
       const moves = new Moves({
         data: rig.dir, store: rig.store, fibers: st.fibers, here: () => id, home: () => WS, roster: () => roster,
+        // Count each station's flushes instead of syncing the whole volume on every hand-over.
+        // sending-flush.test.ts exercises the native flush.
+        flush: flushesOnce ? async (dir) => { assert.ok(existsSync(dir), dir); st.flushes++; } : null,
         ask: (s, r) => (st.failAccounts && r?.method === "move.accounts" ? ((st.failAccounts = false), Promise.reject(new Error("the station was not reached"))) : st.bus.ask(s, r)),
         hub: { holdChat: (k, w, n) => hub.holdChat(k, w, n), releaseChat: (k) => hub.releaseChat(k), wakeChat: (k) => hub.wakeChat(k), busy: (k) => hub.busy(k), turnEnded: (k) => hub.turnEnded(k), drained: (c, ch, ts) => hub.drained(c, ch, ts), wsOf: (k) => hub.wsOf(k) },
         connects: null,
@@ -317,6 +322,7 @@ test("an own Claude login of three chats, one chat moved with its needs: the log
   // (the other has its copy, answered, before the chat's hand-over is begun there)
   assert.ok(a.asks.indexOf("share.borrow answered") >= 0 && a.asks.indexOf("share.borrow answered") < a.asks.indexOf("handover.begin"), `borrowed before the hand-over begins: ${JSON.stringify(a.asks.slice(0, 4))}`);
   assert.deepEqual(out.done, [{ module: "chats", id: one.key }], "the chat alone moved");
+  if (flushesOnce) assert.equal(b.flushes, 2, "B flushed the first and held copies");
   // (and the chat takes its first turn there on the login it found lent)
   await takesTurn(b, one.key, b.rig.store.homeChat(one.key)!.id, "there now?", "a turn there on the lent login");
   assert.deepEqual(out.lent, [{ module: "accounts", id: account }], "its login lent for it");
@@ -351,6 +357,7 @@ test("an own Claude login of three chats, one chat moved with its needs: the log
   const back = await a.moves.scheduler.back(WS, B, { module: "chats", item: one.key });
   await quiet();
   assert.equal(back.failed, null, JSON.stringify(back));
+  if (flushesOnce) assert.equal(a.flushes, 2, "A flushed the first and held copies");
   assert.equal(present(a, "max").share, undefined, "not shared any more");
   assert.equal(b.rig.raw.profiles.some((p: Json) => p.share?.id === share), false, "B keeps no copy");
   assert.deepEqual(lentShares(a), {}, "nothing kept lent");

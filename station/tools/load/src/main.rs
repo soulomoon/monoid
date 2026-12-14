@@ -152,6 +152,7 @@ async fn connect(data: &Path, id: &str, addrs: &str) -> Result<Connection> {
         addr = addr.with_relay_url(relay.clone());
     }
     let mode = if relays.is_empty() { RelayMode::Disabled } else { RelayMode::Custom(iroh::RelayMap::from_iter(relays)) };
+    // pq-exempt: standalone offline load-test generator binary (not shipped in station or client releases).
     let endpoint = Endpoint::builder(Minimal).relay_mode(mode).bind().await?;
     let conn = endpoint.connect(addr, ALPN).await?;
     let (mut send, mut recv) = conn.open_bi().await?;

@@ -1,0 +1,474 @@
+// Chunked whole GET /threads apply (`station_thread_list.pion` + `cc_thread_list.pion`):
+// replaces the full listed-thread table scan (`SELECT id, last, read, unread, json FROM thread WHERE station = ? AND listed = 1`)
+// with bounded 32-row PK lookups (`SQL_THREAD_LIST_SLICE`) yielded via `effect::pause_k`.
+import "base_codec"
+import "effect"
+import "sqlite_shell"
+import "sql"
+import "store"
+
+test "thread list chunked apply: 200 rows use PK slice lookups, yield in 7 slices, preserve mid-flight SSE and revisions, and build ThreadHeld" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  let link = core.history_link(DL_ST)
+
+  // Verify EXPLAIN QUERY PLAN for SQL_THREAD_LIST_SLICE uses primary key seek (no full table scan).
+  let plan_rows = pcb_ok(core.db.all(
+    "EXPLAIN QUERY PLAN " + SQL_THREAD_LIST_SLICE,
+    params=[base_codec::json_str("[1,2]"), base_codec::json_str(DL_ST)],
+  ))
+  let mut saw_pk_seek = false
+  for r in plan_rows {
+    let detail = sql::col_text(r, 3)
+    if detail.contains("SEARCH t USING INDEX sqlite_autoindex_thread_1") {
+      saw_pk_seek = true
+    }
+  }
+  hrb_must(saw_pk_seek, "SQL_THREAD_LIST_SLICE must use sqlite_autoindex_thread_1 PK seek")
+
+  // Seed 200 existing listed threads + 1 obsolete thread (id=999) + higher local entryRevision on id=150.
+  let seed_rows = tl_rows(200, false)
+  let obsolete = base_codec::json_obj([
+    ("id", base_codec::json_int(999)),
+    ("last", base_codec::json_int(1)),
+    ("read", base_codec::json_int(0)),
+    ("unread", base_codec::json_int(1)),
+    ("members", base_codec::json_arr([])),
+  ])
+  seed_rows.push(obsolete)
+  hrb_must(core.events.put_threads_listed(seed_rows), "seed 201 threads")
+  let newer_rev = base_codec::json_obj([
+    ("id", base_codec::json_int(150)),
+    ("last", base_codec::json_int(5)),
+    ("read", base_codec::json_int(5)),
+    ("unread", base_codec::json_int(0)),
+    ("entryRevision", base_codec::json_int(9)),
+    ("members", base_codec::json_arr([base_codec::json_str("s-150")])),
+  ])
+  hrb_must(core.events.put_thread_one(newer_rev, listed=Some(1)), "seed ahead entryRevision on thread 150")
+
+  // Measure legacy full-scan SQLite VM steps on 201 listed threads for comparison.
+  let full_from = sh.ran.length()
+  let _ = pcb_ok(core.db.all("SELECT id, last, read, unread, json FROM thread WHERE station = ? AND listed = 1", params=[base_codec::json_str(DL_ST)]))
+  let legacy_full_steps = sh.ran_steps[full_from]
+
+  // Trigger whole GET /threads for 200 threads (id 1..200; 999 omitted so it must become listed=0).
+  let incoming = tl_rows(200, true)
+  let body = base_codec::json_stringify(base_codec::json_arr(incoming)).to_bytes()
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs, path="GET /threads?archived=0")
+
+  sh.ran.clear()
+  sh.ran_steps.clear()
+  fs.reply(200, [], body)
+
+  // Step through 1st slice (rows 0..32) only: must not have published or marked list('threads') yet.
+  let slice1 = [0]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") { slice1[0] += 1 }
+    slice1[0] == 0
+  })
+  hrb_must(answers.length() == 0, "still chunking after first slice")
+
+  // Inject a concurrent SSE thread write for id=180 (in slice 3) between slice 1 and slice 2!
+  let sse_180 = base_codec::json_obj([
+    ("id", base_codec::json_int(180)),
+    ("last", base_codec::json_int(99)),
+    ("read", base_codec::json_int(99)),
+    ("unread", base_codec::json_int(0)),
+    ("members", base_codec::json_arr([base_codec::json_str("sse-live")])),
+  ])
+  hrb_must(core.events.put_thread_one(sse_180, listed=Some(1)), "mid-flight SSE update for id=180")
+
+  // Finish remaining slices and ThreadHeld digesting.
+  let _ = rt.run_ready()
+  hrb_must(answers == [true], "chunked GET /threads published")
+
+  // 1. Zero legacy full-table scans; exactly 7 PK slice queries (32*6+8); max slice steps << legacy full scan.
+  let mut slice_queries = 0
+  let mut max_slice_steps = 0L
+  for i in 0..<sh.ran.length() {
+    hrb_must(sh.ran[i] != "SELECT id, last, read, unread, json FROM thread WHERE station = ? AND listed = 1", "must never run legacy full listed-thread scan")
+    if sh.ran[i] == SQL_THREAD_LIST_SLICE {
+      slice_queries += 1
+      if sh.ran_steps[i] > max_slice_steps { max_slice_steps = sh.ran_steps[i] }
+    }
+  }
+  hrb_must(slice_queries == 7, "200 rows split into 7 PK slice queries (32*6+8), got " + slice_queries.to_string())
+  hrb_must(max_slice_steps > 0L && max_slice_steps < legacy_full_steps, "max slice steps (" + max_slice_steps.to_string() + ") < legacy full scan (" + legacy_full_steps.to_string() + ")")
+
+  // 2. Mid-flight SSE update on id=180 preserved (last=99), ahead entryRevision on id=150 preserved, obsolete id=999 unlisted.
+  let r180 = pcb_ok(core.db.all("SELECT last, listed FROM thread WHERE station = ? AND id = 180", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r180.length() == 1 && sql::col_int(r180[0], 0) == 99 && sql::col_int(r180[0], 1) == 1, "concurrent SSE row preserved")
+  let r150 = pcb_ok(core.db.all("SELECT json FROM thread WHERE station = ? AND id = 150", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r150.length() == 1 && sql::col_text(r150[0], 0).contains("\"entryRevision\""), "ahead entryRevision preserved on slice 3")
+  let r999 = pcb_ok(core.db.all("SELECT listed FROM thread WHERE station = ? AND id = 999", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r999.length() == 1 && sql::col_int(r999[0], 0) == 0, "obsolete thread 999 marked listed=0 on final slice")
+
+  // 3. ThreadHeld built so next sync uses POST /changed/threads.
+  hrb_must(link.thread_held.is_some(), "ThreadHeld built after chunked apply")
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let _ = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+  sh.dispose()
+}
+
+test "thread list chunked apply: mid-chunk invalidation aborts cleanly without unlisting or writing list cursor" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let link = core.history_link(DL_ST)
+
+  // Seed obsolete thread 999 as listed=1 and ensure list('threads') is not set yet.
+  let seed_999 = base_codec::json_obj([
+    ("id", base_codec::json_int(999)),
+    ("last", base_codec::json_int(1)),
+    ("read", base_codec::json_int(0)),
+    ("unread", base_codec::json_int(1)),
+    ("members", base_codec::json_arr([])),
+  ])
+  hrb_must(core.events.put_thread_one(seed_999, listed=Some(1)), "seed thread 999")
+  let _ = pcb_ok(core.db.run("DELETE FROM list WHERE station = ? AND list = 'threads'", params=[base_codec::json_str(DL_ST)]))
+
+  let body = base_codec::json_stringify(base_codec::json_arr(tl_rows(200, false))).to_bytes()
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs, path="GET /threads?archived=0")
+  fs.reply(200, [], body)
+
+  // Run only the first slice (32 rows), then invalidate the link (`lists_turn += 1`, simulating reconnect/reset).
+  let slice1 = [0]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") { slice1[0] += 1 }
+    slice1[0] == 0
+  })
+  link.lists_turn += 1
+  let _ = rt.run_ready()
+
+  hrb_must(answers.length() == 0, "invalidated chunked apply does not publish")
+  let r999 = pcb_ok(core.db.all("SELECT listed FROM thread WHERE station = ? AND id = 999", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r999.length() == 1 && sql::col_int(r999[0], 0) == 1, "aborted chunked apply must not unlist thread 999")
+  let list_mark = pcb_ok(core.db.all("SELECT 1 FROM list WHERE station = ? AND list = 'threads'", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(list_mark.length() == 0, "aborted chunked apply must not mark list('threads')")
+  sh.dispose()
+}
+
+test "thread list chunked apply: mid-chunk thread_missing_read without generation bump preserves read watermark" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let link = core.history_link(DL_ST)
+
+  // Incoming 200 rows have last=9, read=4, unread=5 on id=180 (slice 3).
+  let body = base_codec::json_stringify(base_codec::json_arr(tl_rows(200, true))).to_bytes()
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs, path="GET /threads?archived=0")
+  fs.reply(200, [], body)
+
+  // Step through slice 1 only, then record a missing-read watermark on id=180 (does NOT bump table_generation).
+  let slice1 = [0]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") { slice1[0] += 1 }
+    slice1[0] == 0
+  })
+  hrb_must(answers.length() == 0, "still chunking after slice 1")
+  let gen_before = core.db.table_generation("thread")
+  store::thread_missing_read(core.db, DL_ST, 180, 9)
+  hrb_must(core.db.table_generation("thread") == gen_before, "thread_missing_read must not bump thread table_generation")
+
+  let _ = rt.run_ready()
+  hrb_must(answers == [true], "chunked GET /threads published")
+  let r180 = pcb_ok(core.db.all("SELECT read, unread FROM thread WHERE station = ? AND id = 180", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(
+    r180.length() == 1 && sql::col_int(r180[0], 0) == 9 && sql::col_int(r180[0], 1) == 0,
+    "mid-chunk thread_missing_read watermark preserved on slice 3",
+  )
+  sh.dispose()
+}
+
+test "thread list chunked apply: mid-chunk thread_reads_failed without generation bump aborts and requests retry" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let link = core.history_link(DL_ST)
+
+  // Seed obsolete thread 999 as listed=1 and ensure list('threads') is not set yet.
+  let seed_999 = base_codec::json_obj([
+    ("id", base_codec::json_int(999)),
+    ("last", base_codec::json_int(1)),
+    ("read", base_codec::json_int(0)),
+    ("unread", base_codec::json_int(1)),
+    ("members", base_codec::json_arr([])),
+  ])
+  hrb_must(core.events.put_thread_one(seed_999, listed=Some(1)), "seed thread 999")
+  let _ = pcb_ok(core.db.run("DELETE FROM list WHERE station = ? AND list = 'threads'", params=[base_codec::json_str(DL_ST)]))
+
+  let body = base_codec::json_stringify(base_codec::json_arr(tl_rows(200, false))).to_bytes()
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let gen = core.db.table_generation("thread")
+  let watch = store::watch_thread_list(core.db, DL_ST)
+  link.thread_watch = watch
+  let results : Array[(Bool, Bool)] = []
+  core.ask_thread_list(DL_ST, link, None, gen, watch, fn() -> Bool { true }, true, fn(ok : Bool, retry : Bool) -> Unit {
+    results.push((ok, retry))
+  })
+  let _ = rt.run_ready()
+  hrb_must(fs.waiting() == 1 && fs.seen[fs.next] == "GET /threads?archived=0", "GET /threads in flight")
+  fs.reply(200, [], body)
+
+  // Step through slice 1 only, then trigger thread_reads_failed (discards watch without bumping table_generation).
+  let slice1 = [0]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") { slice1[0] += 1 }
+    slice1[0] == 0
+  })
+  hrb_must(results.length() == 0, "still chunking after slice 1")
+  let gen_before = core.db.table_generation("thread")
+  store::thread_reads_failed(core.db, DL_ST)
+  hrb_must(core.db.table_generation("thread") == gen_before, "thread_reads_failed must not bump thread table_generation")
+
+  let _ = rt.run_ready()
+  hrb_must(results == [(false, true)], "mid-chunk thread_reads_failed must abort and report retry=true")
+  let r999 = pcb_ok(core.db.all("SELECT listed FROM thread WHERE station = ? AND id = 999", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r999.length() == 1 && sql::col_int(r999[0], 0) == 1, "aborted chunked apply must not unlist thread 999")
+  let list_mark = pcb_ok(core.db.all("SELECT 1 FROM list WHERE station = ? AND list = 'threads'", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(list_mark.length() == 0, "aborted chunked apply must not mark list('threads')")
+  sh.dispose()
+}
+
+fn tl_changed_body(rows : Array[base_codec::Json]) -> Bytes {
+  let order : Array[base_codec::Json] = []
+  for row in rows {
+    order.push(base_codec::json_int(thread_row_id(row).unwrap_or(-1)))
+  }
+  base_codec::json_stringify(base_codec::json_obj([
+    ("order", base_codec::json_arr(order)),
+    ("rows", base_codec::json_arr(rows)),
+  ])).to_bytes()
+}
+
+test "thread list chunked apply: POST /changed/threads 200 rows yield in 7 PK slices, zero N+1 single-row reads, preserve revisions, and unlist removed" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  let link = core.history_link(DL_ST)
+
+  // First sync GET /threads with 201 rows (1..200 + 999) so link.thread_held is populated.
+  let seed_rows = tl_rows(200, false)
+  let obsolete = base_codec::json_obj([
+    ("id", base_codec::json_int(999)),
+    ("last", base_codec::json_int(1)),
+    ("read", base_codec::json_int(0)),
+    ("unread", base_codec::json_int(1)),
+    ("members", base_codec::json_arr([])),
+  ])
+  seed_rows.push(obsolete)
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let first_answers = tl_ask(core, rt, fs, path="GET /threads?archived=0")
+  fs.reply(200, [], base_codec::json_stringify(base_codec::json_arr(seed_rows)).to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(first_answers == [true] && link.thread_held.is_some(), "initial GET /threads built ThreadHeld")
+
+  // Seed ahead entryRevision on id=150 and ahead letterRevision on id=160 while ThreadHeld stays valid.
+  let newer_entry = base_codec::json_obj([
+    ("id", base_codec::json_int(150)),
+    ("last", base_codec::json_int(5)),
+    ("read", base_codec::json_int(5)),
+    ("unread", base_codec::json_int(0)),
+    ("entryRevision", base_codec::json_int(9)),
+    ("members", base_codec::json_arr([base_codec::json_str("s-150")])),
+  ])
+  let newer_letter = base_codec::json_obj([
+    ("id", base_codec::json_int(160)),
+    ("last", base_codec::json_int(6)),
+    ("read", base_codec::json_int(6)),
+    ("unread", base_codec::json_int(0)),
+    ("letterRevision", base_codec::json_int(7)),
+    ("members", base_codec::json_arr([base_codec::json_str("s-160")])),
+  ])
+  hrb_must(core.events.put_thread_one(newer_entry, listed=Some(1)), "seed ahead entryRevision on 150")
+  hrb_must(core.events.put_thread_one(newer_letter, listed=Some(1)), "seed ahead letterRevision on 160")
+
+  // Trigger POST /changed/threads with 200 changed rows (1..200; 999 omitted so it must become listed=0).
+  let changed_rows : Array[base_codec::Json] = []
+  for i in 1..=200 {
+    changed_rows.push(base_codec::json_obj([
+      ("id", base_codec::json_int(i)),
+      ("last", base_codec::json_int(12)),
+      ("read", base_codec::json_int(4)),
+      ("unread", base_codec::json_int(8)),
+      ("members", base_codec::json_arr([base_codec::json_str("u" + i.to_string())])),
+    ]))
+  }
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+
+  sh.ran.clear()
+  sh.ran_steps.clear()
+  fs.reply(200, [], tl_changed_body(changed_rows))
+
+  // Verify 7 rounds of effect::pause_k slicing (32*6+8) before publish.
+  let mut apply_steps = 0
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") {
+      apply_steps += 1
+      if apply_steps < 7 {
+        hrb_must(answers.length() == 0, "must not publish before final slice")
+      }
+    }
+    answers.length() == 0
+  })
+  let _ = rt.run_ready()
+  hrb_must(answers == [true], "chunked POST /changed/threads published")
+  hrb_must(apply_steps == 7, "200 changed rows must run in 7 chunked apply steps, got " + apply_steps.to_string())
+
+  // Assert 7 PK slice lookups and ZERO single-row N+1 read_thread_view_in_burst queries.
+  let mut slice_queries = 0
+  for q in sh.ran {
+    hrb_must(
+      !q.starts_with("SELECT listed, json, last, read, unread FROM thread"),
+      "POST /changed/threads must not run N+1 single-row read_thread_view_in_burst: " + q,
+    )
+    if q == SQL_THREAD_LIST_SLICE {
+      slice_queries += 1
+    }
+  }
+  hrb_must(slice_queries == 7, "200 changed rows split into 7 PK slice queries (32*6+8), got " + slice_queries.to_string())
+
+  // Ahead entryRevision (id=150) & letterRevision (id=160) preserved; deleted thread 999 unlisted.
+  let r150 = pcb_ok(core.db.all("SELECT json FROM thread WHERE station = ? AND id = 150", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r150.length() == 1 && sql::col_text(r150[0], 0).contains("\"entryRevision\":9"), "ahead entryRevision preserved on changed apply")
+  let r160 = pcb_ok(core.db.all("SELECT json FROM thread WHERE station = ? AND id = 160", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r160.length() == 1 && sql::col_text(r160[0], 0).contains("\"letterRevision\":7"), "ahead letterRevision preserved on changed apply")
+  let r999 = pcb_ok(core.db.all("SELECT listed FROM thread WHERE station = ? AND id = 999", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r999.length() == 1 && sql::col_int(r999[0], 0) == 0, "deleted thread 999 unlisted on final slice of changed apply")
+  sh.dispose()
+}
+
+test "thread list chunked apply: POST /changed/threads preserves mid-chunk concurrent writes and aborts on thread_reads_failed" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  let link = core.history_link(DL_ST)
+
+  // Initial GET /threads seeds 1..200 + 999 and builds ThreadHeld.
+  let seed_rows = tl_rows(200, false)
+  seed_rows.push(base_codec::json_obj([
+    ("id", base_codec::json_int(999)),
+    ("last", base_codec::json_int(1)),
+    ("read", base_codec::json_int(0)),
+    ("unread", base_codec::json_int(1)),
+    ("members", base_codec::json_arr([])),
+  ]))
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let init_answers = tl_ask(core, rt, fs, path="GET /threads?archived=0")
+  fs.reply(200, [], base_codec::json_stringify(base_codec::json_arr(seed_rows)).to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(init_answers == [true] && link.thread_held.is_some(), "initial GET /threads built ThreadHeld")
+
+  // Part A: mid-chunk put_thread_one (id=180) and thread_missing_read without generation bump (id=175) are preserved.
+  let changed_a : Array[base_codec::Json] = []
+  for i in 1..=200 {
+    changed_a.push(base_codec::json_obj([
+      ("id", base_codec::json_int(i)),
+      ("last", base_codec::json_int(10)),
+      ("read", base_codec::json_int(4)),
+      ("unread", base_codec::json_int(6)),
+      ("members", base_codec::json_arr([base_codec::json_str("a" + i.to_string())])),
+    ]))
+  }
+  changed_a.push(base_codec::json_obj([
+    ("id", base_codec::json_int(999)),
+    ("last", base_codec::json_int(2)),
+    ("read", base_codec::json_int(0)),
+    ("unread", base_codec::json_int(2)),
+    ("members", base_codec::json_arr([])),
+  ]))
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let answers_a = tl_ask(core, rt, fs, path="POST /changed/threads?archived=0")
+  fs.reply(200, [], tl_changed_body(changed_a))
+
+  let slice_a = [0]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") { slice_a[0] += 1 }
+    slice_a[0] == 0
+  })
+  hrb_must(answers_a.length() == 0, "still chunking POST /changed/threads after slice 1")
+
+  let sse_180 = base_codec::json_obj([
+    ("id", base_codec::json_int(180)),
+    ("last", base_codec::json_int(99)),
+    ("read", base_codec::json_int(99)),
+    ("unread", base_codec::json_int(0)),
+    ("members", base_codec::json_arr([base_codec::json_str("sse-live")])),
+  ])
+  hrb_must(core.events.put_thread_one(sse_180, listed=Some(1)), "mid-chunk SSE put_thread_one on id=180")
+  let gen_before = core.db.table_generation("thread")
+  store::thread_missing_read(core.db, DL_ST, 175, 10)
+  hrb_must(core.db.table_generation("thread") == gen_before, "thread_missing_read must not bump thread table_generation")
+
+  let _ = rt.run_ready()
+  hrb_must(answers_a == [true], "POST /changed/threads with concurrent writes published")
+  let r180 = pcb_ok(core.db.all("SELECT last, listed FROM thread WHERE station = ? AND id = 180", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r180.length() == 1 && sql::col_int(r180[0], 0) == 99 && sql::col_int(r180[0], 1) == 1, "mid-chunk put_thread_one preserved")
+  let r175 = pcb_ok(core.db.all("SELECT read, unread FROM thread WHERE station = ? AND id = 175", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r175.length() == 1 && sql::col_int(r175[0], 0) == 10 && sql::col_int(r175[0], 1) == 0, "mid-chunk thread_missing_read preserved")
+
+  // Part B: mid-chunk thread_reads_failed aborts POST /changed/threads with retry=true and keeps id=999 listed.
+  hrb_must(link.thread_held.is_some(), "ThreadHeld rebuilt after Part A")
+  let changed_b : Array[base_codec::Json] = []
+  for i in 1..=200 {
+    changed_b.push(base_codec::json_obj([
+      ("id", base_codec::json_int(i)),
+      ("last", base_codec::json_int(15)),
+      ("read", base_codec::json_int(4)),
+      ("unread", base_codec::json_int(11)),
+      ("members", base_codec::json_arr([base_codec::json_str("b" + i.to_string())])),
+    ]))
+  }
+  link.lists_turn += 1
+  let _ = core.events.heard_reading()
+  let gen = core.db.table_generation("thread")
+  let watch = store::watch_thread_list(core.db, DL_ST)
+  link.thread_watch = watch
+  let results : Array[(Bool, Bool)] = []
+  core.ask_thread_list(DL_ST, link, link.thread_held, gen, watch, fn() -> Bool { true }, true, fn(ok : Bool, retry : Bool) -> Unit {
+    results.push((ok, retry))
+  })
+  let _ = rt.run_ready()
+  hrb_must(fs.waiting() == 1 && fs.seen[fs.next] == "POST /changed/threads?archived=0", "POST /changed/threads in flight for Part B")
+  fs.reply(200, [], tl_changed_body(changed_b))
+
+  let slice_b = [0]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name().starts_with("thread-list-apply:") { slice_b[0] += 1 }
+    slice_b[0] == 0
+  })
+  hrb_must(results.length() == 0, "still chunking POST /changed/threads Part B after slice 1")
+  let gen_b = core.db.table_generation("thread")
+  store::thread_reads_failed(core.db, DL_ST)
+  hrb_must(core.db.table_generation("thread") == gen_b, "thread_reads_failed must not bump thread table_generation")
+
+  let _ = rt.run_ready()
+  hrb_must(results == [(false, true)], "mid-chunk thread_reads_failed on POST /changed/threads must abort with retry=true")
+  let r999 = pcb_ok(core.db.all("SELECT listed FROM thread WHERE station = ? AND id = 999", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(r999.length() == 1 && sql::col_int(r999[0], 0) == 1, "aborted POST /changed/threads must not unlist thread 999")
+  sh.dispose()
+}

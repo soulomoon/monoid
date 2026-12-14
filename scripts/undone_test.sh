@@ -6,6 +6,9 @@
 # it made runnable made not again (undone), an empty file it added deleted (undone).
 #   sh scripts/undone_test.sh [the script to check, scripts/undone.sh by default]
 set -eu
+# A git hook runs this with the repository's own GIT_DIR and GIT_INDEX_FILE set: each git below would commit into the
+# repository itself, check its worktree out and set its config. The repository here is this test's own.
+for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 if [ -n "${1:-}" ]; then script=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); else script="$(cd "$(dirname "$0")" && pwd)/undone.sh"; fi
 repo=$(mktemp -d)
 trap 'rm -rf "$repo"' EXIT

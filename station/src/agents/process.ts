@@ -61,35 +61,58 @@ export async function endRunner(
   id: string,
   label: string,
   only?: RunnerInfo,
-  timing?: { termGrace?: () => Promise<void>; killWait?: () => Promise<void>; pollSleep?: (ms: number) => Promise<void> },
+  options?: { wanted?: () => boolean; termGrace?: () => Promise<void>; killWait?: () => Promise<void>; pollSleep?: (ms: number) => Promise<void> },
 ): Promise<boolean> {
-  const termGrace = timing?.termGrace ?? (() => sleep(2000));
-  const killWait = timing?.killWait ?? (() => sleep(1000));
-  const pollSleep = timing?.pollSleep ?? sleep;
+  const termGrace = options?.termGrace ?? (() => sleep(2000));
+  const killWait = options?.killWait ?? (() => sleep(1000));
+  const pollSleep = options?.pollSleep ?? sleep;
   const info = await runnerOf(data, id);
   if (!info || info.id !== id || (only !== undefined && (info.runner !== only.runner || info.startedAt !== only.startedAt))) return false;
   if (!(await liveRunner(info))) return false;
-  const listening = await listeningSoon(info);
+  let listening = await listeningSoon(info);
+  const wanted = options?.wanted ?? (() => true);
+  if (!wanted()) return false;
   if (listening) {
     log.warn("agents::process", "ending a runtime process left by a previous run", { label, runner: info.runner, pgid: info.pgid });
-    const conn = new RunnerConnection(info, () => {});
+    const conn = new RunnerConnection(info, () => {}, wanted);
     const sock = socketOf(conn);
-    const closed = new Promise<void>((resolve) => sock.once("close", () => resolve()));
-    sock.on("error", () => {});
-    conn.signal("TERM", true);
-    const exited = await Promise.race([
-      conn.exited.then(() => true),
-      closed.then(() => false),
-      termGrace().then(() => false),
-    ]);
-    if (!sock.destroyed && (!exited || groupAlive(info.pgid))) conn.signal("KILL", true);
-    if (!sock.destroyed) await Promise.race([conn.exited, closed, killWait()]);
-    conn.done();
+    if (!wanted()) {
+      sock.destroy();
+      return false;
+    }
+    const opened = await conn.opened;
+    if (!wanted()) {
+      sock.destroy();
+      return false;
+    }
+    if (!opened) {
+      // The runner can unlink its socket between the check and the connection. Wait for its pid below.
+      listening = false;
+      sock.destroy();
+    } else {
+      conn.signal("TERM", true);
+      const exited = await Promise.race([
+        conn.exited.then(() => true),
+        conn.closed.then(() => false),
+        termGrace().then(() => false),
+      ]);
+      if (!wanted()) {
+        await conn.detach();
+        return false;
+      }
+      if (!sock.destroyed && (!exited || groupAlive(info.pgid))) conn.signal("KILL", true);
+      if (!sock.destroyed) await Promise.race([conn.exited, conn.closed, killWait()]);
+      if (!wanted()) {
+        await conn.detach();
+        return false;
+      }
+      conn.done();
+    }
   } else {
     log.info("agents::process", "waiting for an exiting runner to finish", { label, runner: info.runner });
   }
-  for (let i = 0; i < 300 && pidAlive(info.runner); i++) await pollSleep(10);
-  return listening;
+  for (let i = 0; i < 300 && wanted() && pidAlive(info.runner); i++) await pollSleep(10);
+  return wanted() && listening;
 }
 
 /// Where the runner will start sending stdout from: the end of what the previous station acknowledged; and where of
@@ -100,7 +123,9 @@ export function ackedOffset(
   info: RunnerInfo,
   out: string,
   time: Pick<typeof wall, "after"> = wall,
+  wanted: () => boolean = () => true,
 ): Promise<{ at: number; keep: number | null }> {
+  if (!wanted()) return Promise.resolve({ at: 0, keep: null });
   return new Promise((resolve) => {
     const socket = createConnection(info.socket);
     let carry = "";
@@ -123,7 +148,10 @@ export function ackedOffset(
     };
     socket.on("error", atEnd);
     socket.on("end", atEnd);
-    socket.on("connect", () => socket.write(JSON.stringify({ op: "attach" }) + "\n"));
+    socket.on("connect", () => {
+      if (!wanted()) return finish(0);
+      socket.write(JSON.stringify({ op: "attach" }) + "\n");
+    });
     socket.on("data", (chunk) => {
       if (ending) return;
       carry += chunk.toString("utf8");

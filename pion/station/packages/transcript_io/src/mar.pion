@@ -1,0 +1,217 @@
+// Offline monoid-rpc/1 storage. A logical segment is named by its
+// first event, whether uncompressed or sealed as concatenated zstd frames.
+import "base_codec" as b
+import "builders_core" as core
+import "crypto"
+import "nodepath"
+
+fn session_bytes(id : String) -> Option[Bytes] {
+  if id.length() != 26 || id.code_unit_at(0) > 55 { return None }
+  let out = Bytes::new(16)
+  let mut bits = -2
+  let mut value = 0
+  let mut at = 0
+  for i in 0..<26 {
+    let digit = "0123456789ABCDEFGHJKMNPQRSTVWXYZ".index_of(id.slice(i,i+1))
+    if digit < 0 { return None }
+    value = (value << 5) | digit
+    bits += 5
+    if bits >= 8 {
+      bits -= 8
+      out[at] = (value >> bits).to_byte()
+      at += 1
+      value = value & ((1 << bits)-1)
+    }
+  }
+  Some(out)
+}
+
+pub fn mar_session(id : String) -> Bool { session_bytes(id).is_some() }
+
+// The two check digits are Verhoeff and SHA-256(domain, ULID, seq) mod 10.
+// Compare the id as text throughout. The cursor is not a JS number.
+pub fn mar_sequence(session : String, id : String) -> Option[Int64] {
+  if id.length() != 16 { return None }
+  let raw = match session_bytes(session) { Some(v) => v; None => return None }
+  let mut seq = 0L
+  let mut check = 0
+  let perm = ["0123456789","1576283094","5803796142","8916043527","9453126870","4286573901","2793806415","7046913258"]
+  for i in 0..<16 {
+    let digit = id.code_unit_at(i)-48
+    if digit < 0 || digit > 9 { return None }
+    if i < 14 { seq = seq*10L + digit.to_int64() }
+  }
+  for i in 1..=14 {
+    let a = perm[i%8].code_unit_at(id.code_unit_at(14-i)-48)-48
+    let r = if check < 5 { a } else { 10-a }
+    check = (check+r)%5 + 5*((check/5)^(a/5))
+  }
+  if seq == 0L || id.code_unit_at(14) != "0432156789".code_unit_at(check) { return None }
+  let domain = "monoid-agent:event-id:v1"
+  let n = domain.length()
+  let data = Bytes::new(n+25)
+  data.copy_from_string(0,domain,0,n)
+  raw.blit_to(data,0,n+1,16)
+  for i in 0..<8 { data[n+24-i] = ((seq >> (8*i)) & 255L).to_int().to_byte() }
+  let digest = crypto::sha256(data)
+  let mut digit = 0
+  for i in 0..<32 { digit = (digit*256+digest[i].to_int())%10 }
+  if digit == id.code_unit_at(15)-48 { Some(seq) } else { None }
+}
+
+pub fn mar_file(id : String, dir : String, name : String) -> Bool {
+  if dir == "artifacts" {
+    return name.length() == 35 && name.starts_with("live-") && name.ends_with(".log") && mar_session(name.slice(5,31))
+  }
+  dir == "segments" && name.length() >= 22 &&
+  (name.slice(16,name.length()) == ".jsonl" || name.slice(16,name.length()) == ".jsonl.zst") &&
+  mar_sequence(id,name.slice(0,16)).is_some()
+}
+
+fn mar_number(v : b::Json, k : String) -> Int64 {
+  match b::json_get(v,k) { Some(Num(n,_)) if n == n.floor() => n.to_int64(); _ => -1L }
+}
+
+pub fn mar_committed(id : String, first : String, bytes : Bytes, sealed : Bool) -> Result[Bytes,String] {
+  let seq = match mar_sequence(id,first) { Some(n) => n; None => return Err("Invalid MAR segment identity") }
+  Ok(committed_after(id,seq,bytes,sealed)?.0)
+}
+
+fn committed_after(id : String, first : Int64, bytes : Bytes, sealed : Bool) -> Result[(Bytes,Int64),String] {
+  let mut seq = first
+  let mut next = first
+  let mut from = 0
+  let mut committed = 0
+  let mut index = 0L
+  let mut count = 0L
+  for i in 0..<bytes.length() {
+    if bytes[i].to_int() != 10 { continue }
+    let row = match b::json_parse(bytes.slice(from,i).to_string()) {
+      Ok(v) => v
+      Err(_) => return Err("Invalid MAR event envelope")
+    }
+    let event = match b::json_get(row,"event_id") { Some(Str(s)) => s; _ => "" }
+    if index == 0L { count = mar_number(row,"batch_count") }
+    if mar_sequence(id,event) != Some(seq) || mar_number(row,"schema_version") != 1L ||
+    mar_number(row,"batch_index") != index || count <= 0L || count != mar_number(row,"batch_count") {
+      return Err("Discontinuous MAR event batch")
+    }
+    let data = match b::json_get(row,"event") { Some(Obj(fields)) => b::json_obj(fields); _ => return Err("Missing MAR event") }
+    if seq == 1L {
+      match (b::json_get(data,"type"),b::json_get(data,"session_id")) {
+        (Some(Str("SessionCreated")),Some(Str(s))) if s == id => ()
+        _ => return Err("Wrong MAR session")
+      }
+    }
+    index += 1L
+    seq += 1L
+    from = i+1
+    if index == count { committed = from; next = seq; index = 0L }
+  }
+  if sealed && (committed != bytes.length() || committed == 0) { return Err("Truncated MAR segment") }
+  Ok((if committed == bytes.length() { bytes } else { bytes.slice(0,committed) },next))
+}
+
+pub fn mar_segment(client : core::ShellClient, path : String) -> Result[Bytes,String] {
+  let sep = if path.contains("\\") { "\\" } else { "/" }
+  let name = nodepath::basename(sep,path)
+  let dir = nodepath::dirname(sep,path)
+  let sid = nodepath::basename(sep,nodepath::dirname(sep,dir))
+  if !mar_file(sid,nodepath::basename(sep,dir),name) { return Err("Invalid MAR path") }
+  let logical = if name.ends_with(".zst") { path.slice(0,path.length()-4) } else { path }
+  let first = name.slice(0,16)
+  let sealed = logical+".zst"
+  let packed = meta_size(client,sealed)
+  let mut error = "Missing MAR segment"
+  if packed is Some(n) {
+    // Standard zstd streaming decoder, no seek table or station packing.
+    let pieces : Array[Bytes] = []
+    let mut length = 0
+    let frame = PackedFrame::{at:0L,from:0L,packed:n,size:0L}
+    match stream_frame_zstd(client,sealed,frame,0L,None,false,fn(chunk : Bytes) -> Result[Bool,String] {
+      if length > 201326592-chunk.length() { return Err("Oversized MAR segment") }
+      pieces.push(chunk)
+      length += chunk.length()
+      Ok(true)
+    }) {
+      Ok(_) => {
+        let raw = Bytes::new(length)
+        let mut pos = 0
+        for chunk in pieces { chunk.blit_to(raw,0,pos,chunk.length()); pos += chunk.length() }
+        match mar_committed(sid,first,raw,true) { Ok(v) => return Ok(v); Err(e) => error = e }
+      }
+      Err(e) => error = e
+    }
+  }
+  let size = match meta_size(client,logical) { Some(v) => v; None => return Err(error) }
+  if size > 201326592L { return Err("Oversized MAR segment") }
+  let raw = Bytes::new(size.to_int())
+  let mut pos = 0L
+  while pos < size {
+    let n = if size-pos > 1048576L { 1048576L } else { size-pos }
+    let bytes = bytes_at(client,logical,pos,n)?
+    bytes.blit_to(raw,0,pos.to_int(),n.to_int())
+    pos += n
+  }
+  mar_committed(sid,first,raw,packed.is_some())
+}
+
+// The next event sequence belongs to the committed byte boundary. A sealed
+// stamp is written only after processing the final batch of an immutable file.
+pub struct MarDelta {
+  pub from : Int64
+  pub bytes : Bytes
+  pub stamp : String
+}
+
+fn active_seq(stamp : String) -> Int64 {
+  if !stamp.starts_with("mar:next:") || stamp.length() > 24 { return 0L }
+  let mut n = 0L
+  for i in 9..<stamp.length() {
+    let d = stamp.code_unit_at(i)-48
+    if d < 0 || d > 9 { return 0L }
+    n = n*10L+d.to_int64()
+  }
+  n
+}
+
+fn mar_plan(offset : Int64, stamp : String, packed : Option[Int64], plain : Option[Int64]) -> Option[Int64] {
+  if offset <= 0L { return Some(0L) }
+  if packed is Some(size) {
+    if stamp == "mar:z:"+size.to_string() { return None }
+    return Some(0L)
+  }
+  if plain is Some(size) {
+    if size == offset { return None }
+    if size > offset && active_seq(stamp) > 0L { return Some(offset) }
+  }
+  Some(0L)
+}
+
+pub fn mar_delta(client : core::ShellClient,path : String,offset : Int64,stamp : String) -> Result[Option[MarDelta],String] {
+  let packed = meta_size(client,path+".zst")
+  let plain = if packed.is_some() { None } else { meta_size(client,path) }
+  let from = match mar_plan(offset,stamp,packed,plain) { Some(v) => v; None => return Ok(None) }
+  if packed is Some(size) {
+    let bytes = mar_segment(client,path)?
+    return Ok(Some(MarDelta::{from:0L,bytes,stamp:"mar:z:"+size.to_string()}))
+  }
+  let size = match plain { Some(v) => v; None => return Err("Missing MAR segment") }
+  if size < 0L || size > 201326592L { return Err("Oversized MAR segment") }
+  let sep = if path.contains("\\") { "\\" } else { "/" }
+  let dir = nodepath::dirname(sep,path)
+  let sid = nodepath::basename(sep,nodepath::dirname(sep,dir))
+  let name = nodepath::basename(sep,path)
+  if !mar_file(sid,nodepath::basename(sep,dir),name) { return Err("Invalid MAR path") }
+  let first = if from > 0L { active_seq(stamp) } else { mar_sequence(sid,name.slice(0,16)).unwrap_or(0L) }
+  let raw = Bytes::new((size-from).to_int())
+  let mut pos = from
+  while pos < size {
+    let n = if size-pos > 1048576L { 1048576L } else { size-pos }
+    let bytes = bytes_at(client,path,pos,n)?
+    bytes.blit_to(raw,0,(pos-from).to_int(),n.to_int())
+    pos += n
+  }
+  let (bytes,next) = committed_after(sid,first,raw,false)?
+  Ok(Some(MarDelta::{from,bytes,stamp:"mar:next:"+next.to_string()}))
+}

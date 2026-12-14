@@ -13,6 +13,11 @@ pub fn sql_window_end() -> String {
   "SELECT n, json FROM entry WHERE station = ? AND thread = ? ORDER BY n DESC LIMIT ?"
 }
 
+/// Whether an entry is held after `?` up to `?` (one row at most).
+pub fn sql_entry_between_any() -> String {
+  "SELECT 1 FROM entry WHERE station = ? AND thread = ? AND n > ? AND n <= ? LIMIT 1"
+}
+
 pub fn sql_window_at() -> String {
   "SELECT n, json FROM entry WHERE station = ? AND thread = ? AND n BETWEEN ? AND ? ORDER BY n"
 }
@@ -42,10 +47,11 @@ fn chat_window(
   before : Option[Int] = None,
   limit : Int = 150,
   weighted : Bool = true,
-) -> sql::SqlResult[(Array[Entry], Array[(Int, base_codec::Json)])] {
+) -> sql::SqlResult[(Array[Entry], Array[(Int, base_codec::Json)], Bool)] {
   let station = base_codec::json_str(store.station)
   let id = base_codec::json_int(thread)
   let entries : Array[Entry] = []
+  let mut has_edits = false
   let raw_entries : Array[(Int, base_codec::Json)] = []
   let append = fn(r : Array[base_codec::Json]) -> Entry {
     let n = sql::col_int(r, 0)
@@ -62,7 +68,9 @@ fn chat_window(
     Some(a) => {
       match store.db.all(sql_window_at(), params=[station, id, base_codec::json_int(a - rows), base_codec::json_int(a + rows - 1)]) {
         sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-        sql::SqlResult::Ok(rs) => { for r in rs { let _ = append(r) } }
+        sql::SqlResult::Ok(rs) => {
+          for r in rs { if append(r).kind == "edit" { has_edits = true } }
+        }
       }
     }
     None => {
@@ -91,6 +99,7 @@ fn chat_window(
           }
           expected -= 1
           let e = append(r)
+          if e.kind == "edit" { has_edits = true }
           if e.shown() {
             shown += 1
             weight += entry_min_rows(e)
@@ -108,22 +117,71 @@ fn chat_window(
           sql::SqlResult::Ok(rs) => reversed_page(rs)
         }
       }
-      return sql::SqlResult::Ok((reversed_page(entries), reversed_page(raw_entries)))
+      return sql::SqlResult::Ok((reversed_page(entries), reversed_page(raw_entries), has_edits))
     }
   }
-  sql::SqlResult::Ok((entries, raw_entries))
+  sql::SqlResult::Ok((entries, raw_entries, has_edits))
 }
 
-fn preload_chat_markdown(store : MdStore, entries : Array[Entry]) -> Array[String] {
+// Only an explicit text on an edit of a message in this batch can replace its words.
+// A card without text leaves the preceding text in place (views/chat_messages.pion).
+fn plain_agent_text(e : Entry, raw : base_codec::Json) -> Bool {
+  e.author_kind == "agent" && e.author != "" && !e.letter && e.notice.is_none() &&
+  base_codec::json_get(raw, "noticeCode").is_none() && base_codec::json_get(raw, "text") is Some(base_codec::Json::Str(_))
+}
+
+/// Map each superseded row to the edit replacing it. The message's slot always points
+/// at its latest text edit, so a further edit also retires the intermediate draft.
+/// Use row positions, not text: another message can still need the same words.
+fn replaced_chat_rows(entries : Array[Entry], raw : Array[(Int, base_codec::Json)]) -> Map[Int, Int] {
+  let replaced : Map[Int, Int] = Map::new()
+  let first = entries[0].n
+  for i in 0..<entries.length() {
+    let edit = entries[i]
+    if edit.kind != "edit" || !plain_agent_text(edit, raw[i].1) { continue }
+    let target = match base_codec::json_get(raw[i].1, "target") {
+      Some(base_codec::Json::Num(n, _)) if n >= 1.0 && n < edit.n.to_double() && n == n.floor() => n.to_int()
+      _ => continue
+    }
+    // A window read about an entry can have gaps. Only accept a proven local match.
+    let pos = target - first
+    if pos < 0 || pos >= i { continue }
+    let msg = entries[pos]
+    if msg.n != target || msg.kind != "message" || msg.author != edit.author || !plain_agent_text(msg, raw[pos].1) { continue }
+    match replaced.get(pos) {
+      Some(previous) => replaced.set(previous, i)
+      None => ()
+    }
+    replaced.set(pos, i)
+  }
+  replaced
+}
+
+/// The keys of the page's Markdown, their rows read in one statement: of those not read this run alone, or with `every`
+/// of them all, each answered by its key's row (`open_chat`'s `trees`, whatever this run read before).
+fn preload_chat_markdown(
+  store : MdStore,
+  entries : Array[Entry],
+  raw : Array[(Int, base_codec::Json)],
+  has_edits : Bool,
+  every : Bool = false,
+) -> Array[String] {
+  let replaced = if has_edits && !every { Some(replaced_chat_rows(entries, raw)) } else { None }
   let keyed : Map[String, String] = Map::new()
   let keys : Array[String] = []
+  // (none of those read this run: they are taken by their words, no key made nor row read, `views.ts` `markdownHere`)
+  let trees = store.trees()
   for i in 0..<entries.length() {
+    if replaced is Some(skip) && skip.contains(i) { continue }
     match entries[i].md_words() {
       Some(text) => {
         if keyed.get(text).is_none() {
-          let k = md_key(text)
-          keyed.set(text, k)
-          keys.push(k)
+          let here = trees.has(text)
+          if every || !here {
+            let k = md_key(text)
+            keyed.set(text, k)
+            keys.push(k)
+          }
         }
       }
       None => ()
@@ -133,28 +191,67 @@ fn preload_chat_markdown(store : MdStore, entries : Array[Entry]) -> Array[Strin
   keys
 }
 
+/// Entries read at once by `chat_entry_range`: a window held unbroken past it is read a chunk more at a time, never what
+/// is held past a gap (a chat of `1..38` and `5001..10000` reads 38 entries, not 5000 more).
+let ENTRY_RANGE_CHUNK : Int = 512
+
 /// Read the consecutive entries from an explicit boundary. A missing entry ends the page.
-/// The flag says that the same read found another held entry beyond a gap.
+/// The flag says that an entry is held past the gap, up to `last`.
 pub fn chat_entry_range(store : MdStore, thread : Int, first : Int, last : Int) -> sql::SqlResult[(Array[(Int, base_codec::Json)], Bool)] {
-  match store.db.all(sql_window_at(), params=[base_codec::json_str(store.station), base_codec::json_int(thread), base_codec::json_int(first), base_codec::json_int(last)]) {
-    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(rs) => {
-      let raw : Array[(Int, base_codec::Json)] = []
-      let entries : Array[Entry] = []
-      for r in rs {
-        let n = sql::col_int(r, 0)
-        if n != first + raw.length() { break }
-        let item = match base_codec::json_parse(sql::col_text(r, 1)) {
-          base_codec::JsonParseResult::Ok(j) => j
-          _ => base_codec::json_null()
-        }
-        raw.push((n, item))
-        entries.push(Entry::of_json(n, item))
-      }
-      let _ = preload_chat_markdown(store, entries)
-      sql::SqlResult::Ok((raw, raw.length() < rs.length()))
+  let raw : Array[(Int, base_codec::Json)] = []
+  let entries : Array[Entry] = []
+  let mut has_edits = false
+  let mut lo = first
+  let mut gap = false
+  while lo <= last {
+    let hi = if last - lo >= ENTRY_RANGE_CHUNK { lo + ENTRY_RANGE_CHUNK - 1 } else { last }
+    let rs = match store.db.all(sql_window_at(), params=[base_codec::json_str(store.station), base_codec::json_int(thread), base_codec::json_int(lo), base_codec::json_int(hi)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rs) => rs
     }
+    let before = raw.length()
+    for r in rs {
+      let n = sql::col_int(r, 0)
+      if n != first + raw.length() { break }
+      let item = match base_codec::json_parse(sql::col_text(r, 1)) {
+        base_codec::JsonParseResult::Ok(j) => j
+        _ => base_codec::json_null()
+      }
+      raw.push((n, item))
+      let e = Entry::of_json(n, item)
+      if e.kind == "edit" { has_edits = true }
+      entries.push(e)
+    }
+    if raw.length() - before < rs.length() {
+      // (a later one of this chunk past the gap)
+      gap = true
+      break
+    }
+    if raw.length() - before < hi - lo + 1 {
+      // (it ends in this chunk with nothing after it here: anything held past it up to `last`, by one row looked for;
+      // a window to the chat's end, by the highest held, the key's last)
+      if hi < last {
+        if last == 2147483647 {
+          match log_max_n(store.db, "entry", store.station, thread) {
+            sql::SqlResult::Ok(top) => gap = top > hi
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          }
+        } else {
+          match store.db.all(sql_entry_between_any(), params=[base_codec::json_str(store.station), base_codec::json_int(thread), base_codec::json_int(hi), base_codec::json_int(last)]) {
+            sql::SqlResult::Ok(rows) => gap = rows.length() > 0
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          }
+        }
+      }
+      break
+    }
+    if hi >= last {
+      break
+    }
+    lo = hi + 1
   }
+  let _ = preload_chat_markdown(store, entries, raw, has_edits)
+  sql::SqlResult::Ok((raw, gap))
 }
 
 pub fn older_chat_entries(store : MdStore, thread : Int, before : Int, rows : Option[Int]) -> sql::SqlResult[(Array[(Int, base_codec::Json)], Bool)] {
@@ -162,8 +259,8 @@ pub fn older_chat_entries(store : MdStore, thread : Int, before : Int, rows : Op
   let limit = if rows.is_some() { 150 } else { 50 }
   match chat_window(store, thread, size, None, before=Some(before), limit=limit, weighted=rows.is_some()) {
     sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-    sql::SqlResult::Ok((entries, raw)) => {
-      let _ = preload_chat_markdown(store, entries)
+    sql::SqlResult::Ok((entries, raw, has_edits)) => {
+      let _ = preload_chat_markdown(store, entries, raw, has_edits)
       let mut shown = 0
       for e in entries { if e.shown() { shown += 1 } }
       sql::SqlResult::Ok((raw, raw.length() == before - 1 || raw.length() >= limit || (rows.is_some() && shown >= size)))
@@ -181,8 +278,8 @@ pub fn read_chat_entries(
 ) -> sql::SqlResult[Array[(Int, base_codec::Json)]] {
   match chat_window(store, thread, rows, at, limit=if rows > 150 { rows } else { 150 }, weighted=weighted) {
     sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-    sql::SqlResult::Ok((entries, raw)) => {
-      let _ = preload_chat_markdown(store, entries)
+    sql::SqlResult::Ok((entries, raw, has_edits)) => {
+      let _ = preload_chat_markdown(store, entries, raw, has_edits)
       store.note_opened("entry", thread.to_string(), now)
       sql::SqlResult::Ok(raw)
     }
@@ -198,11 +295,11 @@ pub fn open_chat(
   rows : Int = 30,
   at : Option[Int] = None,
 ) -> sql::SqlResult[ChatOpenView] {
-  let (entries, raw_entries) = match chat_window(store, thread, rows, at) {
+  let (entries, raw_entries, has_edits) = match chat_window(store, thread, rows, at) {
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     sql::SqlResult::Ok(v) => v
   }
-  let keys = preload_chat_markdown(store, entries)
+  let keys = preload_chat_markdown(store, entries, raw_entries, has_edits, every=true)
   let trees : Map[String, String] = Map::new()
   let tree_keys : Array[String] = []
   let unread : Array[String] = []

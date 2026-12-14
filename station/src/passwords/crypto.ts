@@ -16,9 +16,9 @@
 //   `ssh_key` -> `fields.private_key`.
 // - Matched item field name: `matchedName` on `PasswordGrant` and `PasswordHistoryEntry`; `matched: { provider, name, kind }` on `PasswordRequest` and card outcomes.
 // - Request shape: `{ id, ws, session, chat, owner, query, uri?, kind?, reason, command?, mode, hosts, env?, timeout?, box, at, status, decidedAt?, matched?, uses? }`.
-import { type Sig, newBoxPair, openSeal, seal, sealWith, signedBytes, signedOk, signerOf, signersOf } from "../secret-run/seal.ts";
+import { type Sig, newBoxPair, newHybridBoxPair, openSeal, seal, sealWith, signedBytes, signedOk, signerOf, signersOf } from "../secret-run/seal.ts";
 
-export { type Sig, newBoxPair, openSeal, seal, sealWith, signedBytes, signedOk, signerOf, signersOf };
+export { type Sig, newBoxPair, newHybridBoxPair, openSeal, seal, sealWith, signedBytes, signedOk, signerOf, signersOf };
 
 export type PasswordKind = "token" | "login" | "ssh_key";
 export type PasswordMode = "proxy" | "ssh" | "env" | "file";

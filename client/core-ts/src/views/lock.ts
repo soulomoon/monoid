@@ -22,6 +22,8 @@
 // Calls (lockPrompt.<name> {device}), on a new device showing this one's code (views/pair.ts):
 //   deny                    turned away
 //   hide                    its prompt closed: no longer shown, the code still good
+//   approvePending {id}     an approval proved here that did not finish, asked again on the person's press
+//   dismissPending {id}     that one no longer offered
 //
 // A station that refuses this device for the lock (`lock_unconfirmed`) is not asked again until the lock moves on
 // (someone confirmed something): what waits for it then is tried at once.
@@ -33,12 +35,16 @@ import type { Call } from "../core/calls.ts";
 import type { Owner } from "../core/routing.ts";
 import { CoreError } from "../error.ts";
 import { t } from "../i18n.ts";
+import { canUpdateStation } from "./station-updates.ts";
+import { codeWords, validCode } from "../notice-code.ts";
 import { CARRY_BYTES, type Entry, type Head, type LockResetReceipt, Signer, WEB_DEVICE_SECS, entryHash, next, parseLockResetReceipt, readHead, shortCode, signedBytes, verifyLockResetReceipt } from "../lock.ts";
 import * as brand from "../brand.ts";
 import * as format from "../format.ts";
 import * as prefs from "../prefs.ts";
 import type { Topic } from "../protocol.ts";
 import { StationAddr } from "../station/addr.ts";
+import { LockStation } from "../station/mesh-wire.ts";
+import { LIMITED_MS } from "../sync/limited.ts";
 import { Priority } from "../sync/scheduler.ts";
 import type { SpanContext } from "../trace.ts";
 import { equal, get, hex, isObject, sha256, utf8 } from "../util.ts";
@@ -46,6 +52,7 @@ import { type Checked, checkLock, lockChain, signerIn } from "../vault/lock-chec
 import { AGAIN_MOST, againOf, hashOf, keep, links } from "../lock-keep.ts";
 import { preRegBox, levelVaults, levelVaultsOf, tookOut, tookOutMoved, vaultAsks, vaultCome, vaultReady } from "./vault.ts";
 import { laterSleep } from "../runtime.ts";
+import { askManagers, askText, askedIn, newcomerOf, readRequests, readyNewcomer, waitingPeople } from "./lock-newcomers.ts";
 import { Marks } from "../reactive.ts";
 import { ofAddress } from "../workspace.ts";
 import { type Device as PersonDevice, type PersonalEnv, type Stated, type Statements, checkChain, personOf, personRules } from "../personal-lock.ts";
@@ -54,7 +61,7 @@ import { type Said, bindBytes, bodiesOf, byHash, plan, prevOf, rootOf as rootNam
 import { HAND_OVER_FIRST_SECS, HAND_OVER_FROM, type HandOverPlan, type Who, ableBuild, ableLarge, handOverPlan, mayHandOver } from "../lock-handover.ts";
 import { LOGS_BEFORE, MOVED_FROM_BUILD } from "../../../../shared/moved-from.ts";
 import { COUNTED_FROM, OLDEST_STATION, buildOf, ownBuild } from "../station/oldest.ts";
-import { type Act, CLOUD_WRITE_MS, PENDING_MOST, actText, cloudSilent, type Pending, type PendingRow, bounded, chunkLockEntries, isUncertainCloudTransport, pastBound, pendingFields, pendingRow, repeats } from "../lock-pending.ts";
+import { type Act, CLOUD_WRITE_MS, actText, cloudSilent, type Pending, type PendingRow, FAILED_MOST, failedRows, chunkLockEntries, isUncertainCloudTransport, pendingFields, pendingRow } from "../lock-pending.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -81,15 +88,7 @@ export const TAKEN_MS = 15_000;
 /// `added`, `enrolled`); and a person's own lock's, each of their phases (personal-lock.ts `asked`: a device taken off
 /// it or let in, the lock opened, joined or begun anew, a grant or a rig's call signed). Past it a read is not waited
 /// for: the lock is signed as held here (the stations' events keep that level, and no read brings more of ones that do
-/// not answer), and the reads go on behind. An entry signed that no station took nor refused by then is pending
-/// (`Lock.append`), the call answered saying so, and the stations still listened to (TAKEN_MS from when they were
-/// brought it), one taking it then holding it; the cloud's taking it never counts. 2026-11-11
-/// a member added in a locked workspace whose stations were not reached turned its button for minutes; 2026-11-12, with
-/// a workspace's one station asleep, 移除设备, turning safe mode off and approving a device each took 45 s, three waits of
-/// TAKEN_MS, and with the cloud's reads unanswered too never answered; and the same day, the cloud frozen and the
-/// station just started anew, its link back 10 s later, a device let in face to face was never answered: the call had
-/// stopped listening to the stations at 3 s; and with the station asleep and the cloud up, a removal answered as done
-/// though no station would act on it.
+/// not answer). Cloud CAS precedes the local hold and station forwarding.
 export const ASKED_MS = 3_000;
 /// A device of the person's own added this recently is pointed out on their other devices.
 const RECENT_SECS = 7 * 86400;
@@ -215,6 +214,8 @@ type Part = {
   shownUntil: number;
   /// Stations that refused this device for the lock, and the lock's head then.
   refused: Map<string, string | null>;
+  /// Concrete coded refusal (`station.refused.lock.broken` / `needsPersonLock` / `atOdds`) last heard from a refused station.
+  refusedCoded: Map<string, { coded: NonNullable<CoreError["coded"]>; cause?: string }>;
   /// Where the chain moved: the stations whose refusal said this device is left out of the state in force there
   /// (station/src/mesh/serve.ts `leftOf`), each with the devices it said to ask (a hint: whom it dials lets nobody in).
   left: Map<string, string[]>;
@@ -272,48 +273,24 @@ type Part = {
   /// Of an entry signed again, the one it was signed again for (the lost one, or the pending one), by hash: what act
   /// each of this device's entries is (`actsOf`).
   again: Map<string, string>;
-  /// Whether what is pending is being brought to the stations now (`deliver`), and asked again meanwhile.
-  delivering: { running: boolean; again: boolean };
 };
 
-/// What this device signed in a workspace's lock that no station took yet (src/lock-pending.ts), kept on the device
-/// beside the lock held (its own record, `lockPending`, which a core from before never reads: it knows none pending,
-/// and leaves them as they are for this one), never on the chain held.
+/// Include abandoned user actions from older cores. Projection stays read-only until the next hold or dismissal.
 export const pendingHeld = (inner: Inner, ws: string): readonly Pending[] => {
   const r = inner.data.record("lockPending", ws);
-  return isObject(r) && Array.isArray(r.items) ? (r.items as Pending[]) : [];
+  return failedRows(isObject(r) ? r.items : undefined);
 };
-/// This device's entries that were pending and a station took since, each with when its pending act was made (`at`,
-/// the queue's order; the last TOOK_MOST, kept with what is pending, `hold` the one place that notes them). What
-/// `deliver` brings is decided as if made then: one of these made before it decided nothing against it (`againOf`'s
-/// subject null for it); one made after it (or at the same ms) and taken first is the later act and wins, as an act
-/// made and taken directly does (a stale pending one fails against them).
-const TOOK_MOST = 32;
-type Took = { hash: string; at: number };
-const tookHeld = (inner: Inner, ws: string): readonly Took[] => {
-  const r = inner.data.record("lockPending", ws);
-  return isObject(r) && Array.isArray(r.took) ? (r.took as Took[]).filter((x) => isObject(x) && typeof x.hash === "string") : [];
-};
-function putPending(inner: Inner, ws: string, items: readonly Pending[], took: readonly Took[] = tookHeld(inner, ws)): void {
-  const kept = bounded(items);
-  inner.data.put("lockPending", ws, kept.length === 0 && took.length === 0 ? undefined : { items: kept, ...(took.length > 0 ? { took: took.slice(-TOOK_MOST) } : {}) });
+
+function putPending(inner: Inner, ws: string, items: readonly Pending[]): void {
+  const kept = failedRows(items);
+  inner.data.put("lockPending", ws, kept.length ? { items: kept } : undefined);
   touch(inner, ws);
 }
 
-/// The names of the lock's stations, as the workspace's view (else the lock) names them: what a pending entry waits for
-/// (`of`: but one it takes out, whose taking it does not wait for, `Lock.#signed`).
-function stationNames(inner: Inner, ws: string, of?: Entry): string[] {
-  const f = stateOf(inner, ws);
-  const listed = arr(get(view(inner, ws), "stations"));
-  const out = of?.kind === "station.remove" ? str(get(of.body, "key")) : null;
-  return [...f.stations].filter(([key]) => key !== out).map(([key, name]) => str(listed.find((s) => s?.id === key)?.name) || name || key.slice(0, 8));
-}
-
-/// A pending entry's row in the `lock` topic.
-export const pendingRowOf = (inner: Inner, ws: string, p: Pending) => pendingRow(p, stationNames(inner, ws, p.entry));
-
 /// What the signing key of this device is, as loaded (undefined: not loaded yet), per core.
 const signers = new WeakMap<Inner, string | null>();
+/// Cores whose signing key could not be read this run: it is neither none nor to be recovered over (`recover`).
+const signerUnreadable = new WeakSet<Inner>();
 /// The initial read of the kept signing key, while it is still in flight.
 const signerLoads = new WeakMap<Inner, Deferred.Deferred<void>>();
 
@@ -357,6 +334,8 @@ export function lockSeen(inner: Inner): Marks {
 /// (the lock's, and the vault's, whose page waits on it).
 export function signerKnown(inner: Inner, id: string | null, read = true): void {
   signers.set(inner, id);
+  if (id !== null || read) signerUnreadable.delete(inner);
+  else signerUnreadable.add(inner);
   if (read && inner.data.record(KEYS_SHOWN, "signer") !== id) inner.data.put(KEYS_SHOWN, "signer", id);
   lockSeen(inner).touch("self");
   inner.views?.vaultChanged(null);
@@ -370,16 +349,42 @@ const recovering = new WeakMap<Inner, Set<string>>();
 /// The lock names `id` as this device's signing key and this one keeps another (or none): an iOS update moved the
 /// app's home, which the Keychain items were named by, so it is kept still where an earlier install was. Kept as this
 /// one's again, it signs as before, with no other device to approve it.
-function recover(inner: Inner, id: string): void {
+/// While the key cannot be read, nothing is recovered over it (a later view asks again). Recovery is held back
+/// (`Signer.recover`'s `may`) once this core's key changed meanwhile (made, paired, read, or the lock's id already
+/// held), or `ws`'s lock held here no longer names `id` as this device's (`namesSigner`), before it reads and before
+/// it writes. One that failed or was held back is tried again by a later view; one that found none is not.
+function recover(inner: Inner, ws: string, base: string, sub: string | null, id: string): void {
+  if (signerUnreadable.has(inner)) return;
   const tried = recovering.get(inner) ?? new Set<string>();
   recovering.set(inner, tried);
   if (tried.has(id)) return;
   tried.add(id);
+  const before = signers.get(inner);
+  const may = () =>
+    !signerUnreadable.has(inner) && signers.get(inner) === before && signers.get(inner) !== id &&
+    inner.workspaces.owner(ws) === sub && namesSigner(inner, ws, base, sub, id);
   inner.runner.fork(
-    Effect.map(Effect.orElseSucceed(Signer.recover(inner.host, id), () => null), (s) => {
-      if (s) signerKnown(inner, s.id);
+    Effect.matchEffect(Signer.recover(inner.host, id, before ?? null, may), {
+      onFailure: () => Effect.sync(() => void tried.delete(id)),
+      onSuccess: (s) => Effect.sync(() => {
+        if (s === "unsettled") tried.delete(id);
+        else if (s) signerKnown(inner, s.id);
+      }),
     }),
   );
+}
+
+/// Whether `ws`'s lock held here, as `lockView` reads it now, names `id` as the signing key of this app (`base`, of
+/// `sub`): what `recover` was asked under, checked again as it goes (`cc_lock_refusal.pion` `held_app_signer`). Not
+/// known (safe mode off, its settings waited for) is no.
+function namesSigner(inner: Inner, ws: string, base: string, sub: string | null, id: string): boolean {
+  const h = held(inner, ws);
+  if (h?.head == null) return false;
+  const force = inForceOf(inner, ws, h.entries);
+  if (force.f.disabled || force.said === "waiting" || part(inner, ws).waitingAt.size > 0) return false;
+  const ownOf = force.said === "chain" && force.checked !== undefined ? fold(h.entries) : force.f;
+  const d = allFoldedDevices(ownOf).find((d) => d.id === base && (sub === null || d.sub === sub) && live(d, now(inner)) !== undefined);
+  return d?.kind === "app" && d.sign_key === id;
 }
 
 /// What each workspace's lock was read at (its head's hash and the waiting count the workspace view said), per core.
@@ -395,7 +400,7 @@ export function live<D extends { exp?: unknown }>(d: D | undefined, at: number):
 }
 
 const part = (inner: Inner, ws: string): Part =>
-  inner.workspaces.of(ws).part<Part>("lock", () => ({ force: null, plan: null, shownUntil: -Infinity, refused: new Map(), left: new Map(), leftApps: new Map(), waitingAt: new Set(), leftFirst: new Set(), leftSeq: new Map(), approved: false, behind: new Map(), excluded: new Set(), devices: null, probes: new Map(), heads: new Map(), unreachable: new Set(), serving: new Set(), base: bases.get(inner) ?? null, reading: null, turn: Semaphore.makeUnsafe(1), forks: new Set(), deviceKeys: new Set(), deviceKeysSaid: new Set(), shown: new Set(), carried: new Set(), handled: new Set(), tries: new Map(), again: new Map(), delivering: { running: false, again: false } }));
+  inner.workspaces.of(ws).part<Part>("lock", () => ({ force: null, plan: null, shownUntil: -Infinity, refused: new Map(), refusedCoded: new Map(), left: new Map(), leftApps: new Map(), waitingAt: new Set(), leftFirst: new Set(), leftSeq: new Map(), approved: false, behind: new Map(), excluded: new Set(), devices: null, probes: new Map(), heads: new Map(), unreachable: new Set(), serving: new Set(), base: bases.get(inner) ?? null, reading: null, turn: Semaphore.makeUnsafe(1), forks: new Set(), deviceKeys: new Set(), deviceKeysSaid: new Set(), shown: new Set(), carried: new Set(), handled: new Set(), tries: new Map(), again: new Map() }));
 
 /// Whether `station` in `ws` advertised `"device-keys"` in `GET /lock` `serves`.
 export const servesDeviceKeys = (inner: Inner, ws: string, station: string): boolean => part(inner, ws).deviceKeys.has(station);
@@ -831,18 +836,10 @@ export function install(inner: Inner): void {
   hooks.enrolled = enrolled;
   hooks.roster = roster;
   hooks.added = added;
-  hooks.pendingDrop = (inner, ws, id) => {
-    const items = pendingHeld(inner, ws);
-    if (items.some((x) => x.id === id)) return putPending(inner, ws, items.filter((x) => x.id !== id));
-    // (a moved workspace's: statements in the person's own log, their bodies kept here let go of too)
-    const sub = inner.workspaces.owner(ws);
-    const gone = new Set(sub === null ? [] : (inner.adb.personal().dropStated(sub, id) ?? []));
-    if (gone.size === 0) return;
-    inner.data.put("lockBodies", ws, { bodies: bodiesHeld(inner, ws).filter((b) => !gone.has(bodyHash(b) ?? "")) });
-    touch(inner, ws);
-  };
+  hooks.rosterGate = rosterGate;
   hooks.lockRefused = refused;
   hooks.lockWaiting = waiting;
+  hooks.lockRequests = newcomersRead;
   inner.cloudSync.carry = (ws) => carried(inner, ws);
   inner.cloudSync.carryPerson = (ws) => carriedPerson(inner, ws);
   handlers.lock = (core, call, _progress, _at, ctx) => run(core, call as Of, ctx);
@@ -851,8 +848,14 @@ export function install(inner: Inner): void {
   const loaded = Deferred.makeUnsafe<void>();
   signerLoads.set(inner, loaded);
   inner.runner.fork(Effect.ensuring(
-    // (one that could not be read is none this run, not kept as none for the next: `signerShown`)
-    Effect.map(Effect.result(Signer.load(inner.host)), (r) => (r._tag === "Success" ? signerKnown(inner, r.success?.id ?? null) : signerKnown(inner, null, false))),
+    // (one that could not be read is neither none nor recovered over this run, and not kept as none for the next:
+    // `signerShown`; one made, recovered or read meanwhile (`lock.open`, pairing, the vault on a slow start) is newer
+    // than what this read, begun before it, found, and stays)
+    Effect.map(Effect.result(Signer.load(inner.host)), (r) => {
+      if (signers.has(inner)) return;
+      if (r._tag === "Success") signerKnown(inner, r.success?.id ?? null);
+      else signerKnown(inner, null, false);
+    }),
     Effect.sync(() => {
       Deferred.doneUnsafe(loaded, Effect.void);
       inner.startRead("signer");
@@ -864,10 +867,6 @@ export function install(inner: Inner): void {
     const ws = topic.workspace as string;
     // The prompts name the workspaces, and follow the person's role in each.
     lockSeen(inner).touch("prompts");
-    // Its stations may have changed (one taken out): what is pending of its person's own lock is brought as their
-    // stations stand now, the cloud's way where the last was taken out (personal-lock.ts `stationsChanged`).
-    const owner = inner.workspaces.owner(ws);
-    if (owner !== null) inner.adb.personal().stationsChanged(owner);
     const says = cloudSays(view(inner, ws));
     if (says === undefined) return;
     readSaid(inner, ws, says);
@@ -1001,8 +1000,10 @@ function readOfStationStands(inner: Inner, address: string): boolean {
 }
 
 /// The lock read as the workspace view says it moved on (`says`, how far): once for each. One the cloud turned away for
-/// too many asks is not taken as read: it is read again a little later, else it stayed behind until the lock moved on
-/// again (a device put in the lock while its person's devices asked a lot was not let in for minutes).
+/// too many asks is not taken as read: it is read again as the account's gate of the locks' minute opens
+/// (`cloudSync.lockLimits`, sync/limited.ts), else it stayed behind until the lock moved on again (a device put in the
+/// lock while its person's devices asked a lot was not let in for minutes); while that gate is closed none is read,
+/// each waiting for it. The account system's own minute (`cloudSync.limits`) is another: used up, it holds back none.
 function readSaid(inner: Inner, ws: string, says: string): void {
   let at = readAt.get(inner);
   if (!at) readAt.set(inner, (at = new Map()));
@@ -1014,10 +1015,27 @@ function readSaid(inner: Inner, ws: string, says: string): void {
   // but of one turned off: nothing to verify (`offSettled`, the one judgement `readAt` goes by too).
   if (says === "" && !held(inner, ws)?.head && inner.stations?.wire?.hubConfigured?.(ws) === true) return;
   if (offSettled(inner, ws, says)) return;
+  const sub = inner.workspaces.owner(ws);
+  const limits = inner.cloudSync?.lockLimits;
+  const again = () => {
+    const now = cloudSays(view(inner, ws));
+    if (now !== undefined) readSaid(inner, ws, now);
+  };
+  if (sub !== null && limits !== undefined && limits.closed(sub)) {
+    limits.later(sub, `lock/${ws}`, again);
+    return;
+  }
   at.set(ws, says);
   const forget = () => Effect.sync(() => void (at.get(ws) === says && at.delete(ws)));
-  const again = Effect.andThen(Effect.sleep(LIMITED_WAIT), Effect.sync(() => { const now = cloudSays(view(inner, ws)); if (now !== undefined) readSaid(inner, ws, now); })); // timer: a retry after a failure (429)
-  const enqueue = () => inner.scheduler.enqueue("cloud", `lock/${ws}`, Priority.background, Effect.tapError(read(inner, ws), (e) => Effect.andThen(forget(), e.code === "rate_limited" ? Effect.sync(() => void inner.runner.fork(again)) : Effect.void)));
+  // (a refusal of the locks' own minute, cloud/src/api.ts `LOCK_ROUTE`, closes their gate alone, for an unsaid wait, as
+  // `pion/client-core/packages/sync/src/cc_lock_read_cloud.pion` closes it)
+  const limited = () =>
+    Effect.sync(() => {
+      if (sub === null || limits === undefined || inner.workspaces.owner(ws) !== sub) return;
+      limits.closeFor(sub, LIMITED_MS);
+      limits.later(sub, `lock/${ws}`, again);
+    });
+  const enqueue = () => inner.scheduler.enqueue("cloud", `lock/${ws}`, Priority.background, Effect.tapError(read(inner, ws), (e) => Effect.andThen(forget(), e.code === "rate_limited" ? limited() : Effect.void)));
   // Of a workspace not in view whose stations wait to be dialed behind the one in view (link.ts `reconcile`): read once
   // they are, not dialing them itself first (as the app started, every workspace's view came and each read dialed all
   // its stations at once, those of the one in view waiting behind them, 2026-12-04). Their waits are bounded
@@ -1609,8 +1627,6 @@ function readLockOnce(inner: Inner, ws: string, stations: string[], said?: { ref
     carry(inner, ws, served);
     carryBodies(inner, ws, served);
     bringMoved(inner, ws, served);
-    // A station of the lock answered: what is pending here is brought to them now.
-    deliver(inner, ws);
     // What each station gave whole is taken now: its read stands, nothing of it read again as its stream goes on.
     // (the latest read of it begun, and none of what it was asked for still lacked here: a log it gave that did not
     // hold, or one it said it keeps and then did not give, is read again)
@@ -1770,27 +1786,6 @@ function mergeSeen(lists: J[][]): J[] {
   return [...by.values()];
 }
 
-/// What is pending in a workspace's lock (`pendingHeld`) brought to its stations, one of them having just answered a
-/// read (its link opened, its `lock` event, a read): in the turn to sign (`Lock.deliver`), one run at a time, a run
-/// asked for meanwhile made after it. Never on a timer: a station that did not answer is brought it as it is next read.
-export function deliver(inner: Inner, ws: string): void {
-  if (!pendingHeld(inner, ws).some((x) => x.state === "waiting")) return;
-  const sub = inner.workspaces.owner(ws);
-  if (sub === null) return;
-  const d = part(inner, ws).delivering;
-  if (d.running) return void (d.again = true);
-  d.running = true;
-  inner.runner.fork(Effect.ensuring(
-    Effect.gen(function* () {
-      do {
-        d.again = false;
-        yield* Effect.ignore(new Lock(inner, ws, sub, null).deliver(), { log: "Unhandled", message: "pending lock entries brought" });
-      } while (d.again);
-    }),
-    Effect.sync(() => void (d.running = false)),
-  ));
-}
-
 /// What a pending entry does, in words (src/lock-pending.ts `Act`), as the lock held says it: shown only where a person
 /// asked for it (`shown`: a call they wait on), else the core's own; but a handover's `moved`, which is the upgrade of
 /// safe mode the owner's page says (`upgrade`) however it was signed, by `lock.handOver` or by itself (`movedBySelf`).
@@ -1821,28 +1816,20 @@ function actOf(inner: Inner, ws: string, e: Entry, shown: boolean): { act: Act |
   return { act: null, name };
 }
 
-/// What this device keeps of the lock (the chain gone by, then what is aside), each entry a station showed it or took
-/// from it this run (`shown`; never one only this device signed and no station took: a station keeps a fresh entry only
-/// where it goes on from its head, and `keep` says another keeper took it), brought to each station just read that
-/// keeps what a device brings as another keeper's (`serves` `forks`) and lacks some of it, with `keep`: so two stations
-/// that cannot reach each other come level, by this device. Once for each station and what is kept, this run; forked,
-/// waited on by no one, never tried again on a timer (the next read tries again). Only to a station keeping this lock
-/// (its genesis): one that keeps none (reset on its own machine, or the lock turned off there) or another is not given
-/// it back so, which would pin it there again.
+/// Bring only a missing linear suffix of the same root. Only a moved workspace can exchange branches
+/// shown by another keeper, with a station advertising forks. Never pin a station that has no lock.
 function carry(inner: Inner, ws: string, served: readonly { id: string; head: Head | null; known: Entry[] | null }[]): void {
   const h = held(inner, ws);
   if (!h?.head || fold(h.entries).disabled) return;
   const p = part(inner, ws);
-  for (const a of served) for (const e of a.known ?? []) p.shown.add(hashOf(e));
-  const kept = [...h.entries, ...(h.aside ?? [])].filter((e) => p.shown.has(hashOf(e)));
-  if (kept.length === 0) return;
-  const what = hex(sha256(utf8(kept.map(hashOf).join(","))));
-  const mainHashes = new Set(h.entries.map(hashOf));
+  const moved = movedHere(inner, ws);
+  if (moved) for (const a of served) for (const e of a.known ?? []) p.shown.add(hashOf(e));
+  const kept = moved ? [...h.entries, ...(h.aside ?? [])].filter((e) => p.shown.has(hashOf(e))) : [];
+  const what = moved ? hex(sha256(utf8(kept.map(hashOf).join(",")))) : "";
   for (const a of served) {
     if (a.known === null || a.head?.genesis !== h.head.genesis) continue;
-    const has = new Set(a.known.map(hashOf));
-    const canFork = p.forks.has(a.id);
-    if (canFork) {
+    if (moved && p.forks.has(a.id)) {
+      const has = new Set(a.known.map(hashOf));
       if (kept.every((e) => has.has(hashOf(e)))) continue;
       const at = `${a.id}/${what}`;
       if (p.carried.has(at)) continue;
@@ -1850,8 +1837,7 @@ function carry(inner: Inner, ws: string, served: readonly { id: string; head: He
       inner.runner.fork(Effect.ignore(inner.stations.requests.call(new StationAddr(ws, a.id), "POST", "/lock", { entries: kept, keep: true }, { quiet: true }), { log: "Unhandled", message: "lock entries carried to a station" }));
       continue;
     }
-    // Linear catch-up for stations that do not advertise `forks` (e.g., Cloud-committed entries while station was offline).
-    if (a.head.seq >= h.head.seq || !a.known.every((e) => mainHashes.has(hashOf(e)))) continue;
+    if (a.head.seq < 0 || a.head.seq >= h.head.seq || hashOf(h.entries[a.head.seq]!) !== a.head.hash) continue;
     const tail = h.entries.slice(a.head.seq + 1);
     if (tail.length === 0) continue;
     const at = `${a.id}/linear/${h.head.hash}`;
@@ -1961,22 +1947,16 @@ function hold(inner: Inner, ws: string, sub: string, said: Head | null, entries:
       && equal(was.seen ?? null, seen ?? null);
     if (!same) inner.data.put("lock", ws, { head, entries: now.entries, ...(now.aside.length > 0 ? { aside: now.aside } : {}), ...(seen ? { seen } : {}), ...(nextCloudOnly ? { cloudOnly: true } : {}) });
     if (head !== null && !nextCloudOnly && !preserveReset) clearResetGenesis(inner, ws);
-    // What was pending and is on the chain now (a station took it, from this device or from another that carried it):
-    // pending no more, and the cloud sent it now, as what a station took is (`Lock.append`).
-    const pending = pendingHeld(inner, ws);
-    if (pending.length > 0) {
+    // A previously failed action may be back on the selected branch.
+    const record = inner.data.record("lockPending", ws);
+    const items = isObject(record) ? record.items : undefined;
+    const pending = failedRows(items);
+    const migrate = Array.isArray(items) && items.some((x) => isObject(x) && x.state === "waiting");
+    if (pending.length > 0 || migrate) {
       const on = new Set(now.entries.map(hashOf));
       const left = pending.filter((x) => !on.has(hashOf(x.entry)));
-      if (left.length !== pending.length) {
-        putPending(inner, ws, left, [...tookHeld(inner, ws), ...pending.filter((x) => on.has(hashOf(x.entry))).map((x) => ({ hash: hashOf(x.entry), at: x.at }))]);
-        // (not one the cloud was sent as it was signed, `viaCloud`: read of it, perhaps, which put it on)
-        const taken = pending.filter((x) => on.has(hashOf(x.entry)) && x.sent !== true).map((x) => x.entry);
-        if (taken.length > 0) inner.runner.fork(Effect.ignore(mirrorToCloud((body) => inner.provider.request(sub, "POST", `/v1/workspaces/${encodeURIComponent(ws)}/lock`, body, null), taken, now.entries), { log: "Unhandled", message: "lock entries a station took sent to the cloud" }));
-      }
+      if (migrate || left.length !== pending.length) putPending(inner, ws, left);
     }
-    // The lock held names no station (the last taken out): no station's read will ever bring what is pending, so it is
-    // brought now, the cloud's way (`Lock.deliver`).
-    if (head !== null && fold(now.entries).stations.size === 0 && !fold(now.entries).disabled) deliver(inner, ws);
     // checked as it comes, in a turn of its own (views/vault.ts vaultCome), whether it is in safe mode kept (`keepSafe`)
     inner.runner.fork(laterSleep(0).pipe(Effect.andThen(Effect.sync(() => (keepSafe(inner, ws), inner.syncWorkspaceAuth?.(ws), vaultCome(inner, ws))))));
     // (and handed over by itself where all of it is said: `movedBySelf`, in a turn of its own)
@@ -2039,15 +2019,6 @@ function chosen(was: Held | null, said: Head | null, entries: Entry[], parted: E
   }
 }
 
-/// Entries a station already accepted, mirrored to the cloud via `post`; if the cloud is behind or on a losing fork
-/// (`lock_does_not_follow` / `lock_fork`), retry once with `chain.slice(-256)` and `keep: true` so the cloud catches up
-/// (especially on `disable`, after which a station clears its active lock and will not push it over presence).
-function mirrorToCloud(post: (body: unknown) => Effect.Effect<unknown, CoreError>, entries: Entry[], chain?: Entry[]): Effect.Effect<void, CoreError> {
-  const send = Effect.asVoid(post({ entries }));
-  if (!chain || chain.length <= entries.length) return send;
-  return Effect.catch(send, (e) => (e.code === "lock_does_not_follow" || e.code === "lock_fork" ? Effect.asVoid(post({ entries: chain.slice(-256), keep: true })) : Effect.fail(e)));
-}
-
 /// The lock moved on: the stations that refused this device before are tried again now.
 function moved(inner: Inner, ws: string): void {
   const p = part(inner, ws);
@@ -2063,13 +2034,14 @@ export function refusedAgain(inner: Inner, ws: string): void {
   if (!p) return;
   for (const station of [...p.refused.keys()]) {
     p.refused.delete(station);
+    p.refusedCoded.delete(station);
     inner.stations?.cameOnline(`${ws}/${station}`);
   }
 }
 
 /// A station refused this device for the lock: noted, not asked again until the lock moves on. What the refusal says
 /// then: which workspace, and where to approve it.
-function refused(inner: Inner, ws: string, station: string, theirs: unknown, told?: { person?: unknown; entries?: unknown; out?: unknown; left?: unknown; why?: unknown }): CoreError | null {
+function refused(inner: Inner, ws: string, station: string, theirs: unknown, told?: { person?: unknown; entries?: unknown; out?: unknown; left?: unknown; why?: unknown; coded?: CoreError["coded"]; cause?: string }): CoreError | null {
   if (inner.provider.kind !== "stillfail") return null;
   const p = part(inner, ws);
   // (a `lock_station` refusal, which says `why`: waiting for the workspace's settings is noted; it tells nothing of the
@@ -2101,19 +2073,11 @@ function refused(inner: Inner, ws: string, station: string, theirs: unknown, tol
   }
   if (said !== null && !sameLock(h, said)) {
     p.refused.set(station, h?.head?.hash ?? null);
+    p.refusedCoded.delete(station);
     touch(inner, ws);
     return otherLock(inner, ws, station, said);
   }
-  // In the lock as this device holds it: the station has not heard of it yet (from the cloud, or the device that
-  // signed it), and is tried again shortly rather than once the lock moves on, which it may not again for long.
-  // A few times, each a little later (each try asks the station anew); after that, as any station not reached.
-  // Refused for its person's own lock too (off it, as far as it knows): the station may hold an entry that changes
-  // what the workspace's lock says of it which came just after it refused, and each try's refusal tells it
-  // (`heardTail`); else, nobody telling a device it refuses, it never heard (2026-11-12: the entry taking it out landed
-  // 5 ms after the refusal, the cloud frozen). Tried as long as the lock held names it, then held as before.
-  // Where the chain moved and this device was approved here, though the state it holds names nobody (given no logs
-  // yet): so too (2026-11-14, real stations: the trusted device answered before a station took its `member`, and
-  // the device, its chain's head never moving, never asked again).
+  const hasCoded = told?.coded !== undefined && validCode(told.coded) && codeWords(told.coded) !== null;
   const approved = p.approved && movedHere(inner, ws) && told?.left !== undefined;
   if (base !== null && h?.head != null && (!f.disabled || approved) && (approved || live(f.devices.get(base), now(inner)) !== undefined)) {
     const tries = p.behind.get(station) ?? 0;
@@ -2123,17 +2087,22 @@ function refused(inner: Inner, ws: string, station: string, theirs: unknown, tol
       inner.runner.fork(Effect.andThen(Effect.sleep(BEHIND_MS * (tries + 1)), Effect.sync(() => inner.stations?.cameOnline(`${ws}/${station}`)))); // timer: a retry after a failure (a refusal), BEHIND_TRIES at most
       if (off) {
         touch(inner, ws);
+        if (hasCoded) return codedUnconfirmed(told!.coded!, told!.cause, said);
         return unconfirmed(inner, ws, said);
       }
     }
     if (!off) {
+      if (hasCoded) return codedUnconfirmed(told!.coded!, told!.cause, said);
       const err = new CoreError("lock_unconfirmed", t("core-misc.lock.behind"));
       if (said !== null) err.data = { head: said };
       return err;
     }
   }
   p.refused.set(station, h?.head?.hash ?? null);
+  if (hasCoded) p.refusedCoded.set(station, { coded: told!.coded!, cause: told!.cause });
+  else p.refusedCoded.delete(station);
   touch(inner, ws);
+  if (hasCoded) return codedUnconfirmed(told!.coded!, told!.cause, said);
   return unconfirmed(inner, ws, said);
 }
 
@@ -2287,9 +2256,23 @@ function waiting(inner: Inner, ws: string, station: string): CoreError | null {
   if (movedHere(inner, ws) && keeps(inner, ws, station)) return null;
   if (p.refused.get(station) !== (held(inner, ws)?.head?.hash ?? null)) {
     p.refused.delete(station);
+    p.refusedCoded.delete(station);
     return null;
   }
-  return keeps(inner, ws, station) ? unconfirmed(inner, ws) : otherLock(inner, ws, station);
+  if (!keeps(inner, ws, station)) return otherLock(inner, ws, station);
+  const saved = p.refusedCoded.get(station);
+  if (saved !== undefined && codeWords(saved.coded) !== null) return codedUnconfirmed(saved.coded, saved.cause);
+  return unconfirmed(inner, ws);
+}
+
+/// A coded `lock_unconfirmed` refusal (`broken`, `needsPersonLock`, `atOdds`): localized in the active language,
+/// carrying `coded`/`cause`, and preserving `data.head` when `said` is freshly observed from the refusal.
+function codedUnconfirmed(coded: NonNullable<CoreError["coded"]>, cause: string | undefined, said?: Head | null): CoreError {
+  const err = new CoreError("lock_unconfirmed", t("core-logic.mesh.lock_unconfirmed", { reason: codeWords(coded)! }));
+  err.coded = coded;
+  if (cause !== undefined) err.cause = cause;
+  if (said != null) err.data = { head: said };
+  return err;
 }
 
 /// A station of the workspace refused this device for its lock: which workspace, and where it is approved (another
@@ -2632,9 +2615,7 @@ function signsBound(inner: Inner, ws: string): { sub: string; base: string; h: H
 
 /// A device just put on its person's own lock here (face to face, views/pair.ts `approve`): put in each workspace's
 /// lock where the person bound it and this device signs for them, with the key it signs with, so it signs there and its
-/// vault's box is taken as theirs. The person who typed the code waits on it: one ASKED_MS for all of it, past which
-/// what no station took by then pending (see `ASKED_MS`; 2026-11-12: with the one station asleep, 45 s more, three waits of TAKEN_MS;
-/// with the cloud's reads unanswered too, no answer).
+/// vault's box is taken as theirs. The person who typed the code waits on it: one ASKED_MS for the reads.
 export function putOnBound(inner: Inner, sub: string, device: { id: string; label: string; signKey: string | null }): Effect.Effect<void> {
   return Effect.gen(function* () {
     if (device.signKey === null) return;
@@ -2654,10 +2635,7 @@ export function putOnBound(inner: Inner, sub: string, device: { id: string; labe
 /// `withBound`): taken out of each workspace's lock where the person bound it and this device signs for them, so it is
 /// let in there no more and no longer listed. `keepToPerson` would get there too, but only once it has read their lock,
 /// which it must not decide on unread; what this device itself signed off it needs no reading to know, and the person
-/// waits on it: one ASKED_MS for all of it, what no station took by then pending (see `ASKED_MS`; 2026-11-12: with the one
-/// station asleep, 设置 › 安全 listed the device for
-/// 75 s after it was taken off, and for good with the cloud's reads unanswered). An entry refused (another device's got
-/// there first, or what is held here is behind) is let be: the read after says how the lock stands, and `keepToPerson`,
+/// waits one ASKED_MS for reads. After a refusal, `keepToPerson`,
 /// run once `withBound` is over, catches up by reading.
 export function takeOffBound(inner: Inner, sub: string, id: string): Effect.Effect<void> {
   return Effect.gen(function* () {
@@ -3344,7 +3322,9 @@ function personRefusal(e: CoreError): CoreError {
 }
 
 /// `sub`'s own lock brought to station `at` (POST /lock/person): its `person_full` said with that station named, as
-/// the answers a call gathers are not in the stations' order (`answersOf` leaves out those that did not answer).
+/// the answers a call gathers are not in the stations' order (`answersOf` leaves out those that did not answer). What
+/// is brought is pinned only once the cloud's CAS took it, so it is always brought as another keeper's (`keep`): a
+/// station on a branch the rules put below it goes over to it in the same answer instead of refusing it at odds.
 function bringPerson(inner: Inner, sub: string, at: StationAddr, body: unknown): Effect.Effect<unknown, CoreError> {
   return Effect.mapError(inner.stations.requests.call(at, "POST", "/lock/person", body, { quiet: true }), (e) => {
     if (e.code !== "person_full") return e;
@@ -3455,10 +3435,10 @@ function bringStated(inner: Inner, sub: string, chain: Entry[], within: Asked | 
   const mine = new Set(ids);
   for (const other of personStations(inner, sub)) {
     if (other.workspace === stated.ws && mine.has(other.station)) continue;
-    inner.runner.fork(Effect.ignore(inner.stations.requests.call(other, "POST", "/lock/person", { chain }, { quiet: true }), { log: "Unhandled", message: "personal lock brought to a station of another workspace" }));
+    inner.runner.fork(Effect.ignore(inner.stations.requests.call(other, "POST", "/lock/person", { chain, keep: true }, { quiet: true }), { log: "Unhandled", message: "personal lock brought to a station of another workspace" }));
   }
   const hashes = new Set(stated.bodies.map((b) => bodyHash(b)));
-  const answering = answersOf(inner, at.map((a) => bringPerson(inner, sub, a, { chain, bodies: stated.bodies })), tookOrRefused, at.map(String));
+  const answering = answersOf(inner, at.map((a) => bringPerson(inner, sub, a, { chain, keep: true, bodies: stated.bodies })), tookOrRefused, at.map(String));
   const decide = (answers: Result.Result<unknown, CoreError>[]): Effect.Effect<number | null, CoreError> => {
     const took = answers.filter((r) => r._tag === "Success" && !arr(get(r.success, "refused")).some((x) => hashes.has(get(x, "hash") as string))).length;
     if (took > 0) {
@@ -3486,10 +3466,10 @@ const unansweredOf = new WeakMap<Inner, Map<string, string[]>>();
 const UNANSWERED_STATIONS_MAX = 3;
 /// Of each person's own lock, per core (`personalStations` `carry`): what each station showed at its last read (by its
 /// address, the hashes of the chains it keeps), the entries a station showed or took this run, what was carried where.
-const personShown = new WeakMap<Inner, { last: Map<string, Map<string, Set<string>>>; shown: Map<string, Set<string>>; carried: Set<string> }>();
+const personShown = new WeakMap<Inner, { checks: Map<string, "reading" | "done">; last: Map<string, Map<string, Set<string>>>; shown: Map<string, Set<string>>; carried: Set<string> }>();
 function personShownOf(inner: Inner) {
   let m = personShown.get(inner);
-  if (m === undefined) personShown.set(inner, (m = { last: new Map(), shown: new Map(), carried: new Set() }));
+  if (m === undefined) personShown.set(inner, (m = { checks: new Map(), last: new Map(), shown: new Map(), carried: new Set() }));
   return m;
 }
 
@@ -3735,7 +3715,7 @@ export function personalStations(inner: Inner): NonNullable<PersonalEnv["station
       const asked = personStations(inner, sub);
       const answering = answersOf(
         inner,
-        asked.map((at) => Effect.map(bringPerson(inner, sub, at, { chain }), () => at.toString())),
+        asked.map((at) => Effect.map(bringPerson(inner, sub, at, { chain, keep: true }), () => at.toString())),
         tookOrRefused,
         asked.map(String),
       );
@@ -3757,7 +3737,7 @@ export function personalStations(inner: Inner): NonNullable<PersonalEnv["station
       if (stated !== undefined) return bringStated(inner, sub, chain, within, stated);
       const asked = personStations(inner, sub);
       // (done once one took it: the others are brought it all the same, and keep each other level)
-      const answering = answersOf(inner, asked.map((at) => bringPerson(inner, sub, at, { chain })), tookOrRefused, asked.map(String));
+      const answering = answersOf(inner, asked.map((at) => bringPerson(inner, sub, at, { chain, keep: true })), tookOrRefused, asked.map(String));
       const decide = (answers: Result.Result<unknown, CoreError>[]): Effect.Effect<number | null, CoreError> => {
         const took = answers.filter((r) => r._tag === "Success").length;
         if (took > 0) {
@@ -3793,10 +3773,6 @@ export function personalStations(inner: Inner): NonNullable<PersonalEnv["station
       return { ws: of.ws, body: fresh };
     },
     bodyOf: (e) => bodyOfEntry(inner, e),
-    wsNames: (ws) => {
-      const names = arr(get(view(inner, ws), "stations"));
-      return bodyStations(inner, ws, []).map((id) => str(names.find((s) => s?.id === id)?.name) || id.slice(0, 8));
-    },
     // Carry the verified pinned chain to any station read last that lacks entries of it (Cloud-coordinated entries
     // committed while a station was offline/asleep are carried as soon as that station is next read). When `at` is
     // named by its workspace's lock list (`bodyStations`), also attach any matching `ws` statement bodies held locally
@@ -3813,7 +3789,8 @@ export function personalStations(inner: Inner): NonNullable<PersonalEnv["station
         const has = last.get(at.toString());
         if (has === undefined || chain.every((e) => has.has(hashOf(e)))) continue;
         const canFork = part(inner, at.workspace).forks.has(at.station);
-        const linearAhead = has.size > 0 && has.has(genesis) && [...has].every((h) => chainHashes.has(h));
+        // (a station keeping none of it is brought it whole from its genesis: linear, no `keep` needed)
+        const linearAhead = has.size === 0 || (has.has(genesis) && [...has].every((h) => chainHashes.has(h)));
         if (!canFork && !linearAhead) continue;
         const what = `${sub}/${at.toString()}/${head}`;
         if (m.carried.has(what)) continue;
@@ -3874,16 +3851,71 @@ const NONE = { available: false, locked: false, notice: false, role: "member", m
 const NO_PROMPTS = { waiting: [], prompt: null };
 const NO_DRAFT = { available: false, loading: false, canSign: false, owner: false, ready: false, members: [], devices: [], stations: [] };
 
-/// Shown: the lock read again now, what is held showing meanwhile; then what its stations keep (`readStations`), the
-/// devices that came to them (`readSeen`) and, behind a Hub, the person's own lock.
+/// A first read or a hint awaiting a decision. Finishing a page read, even offline, ends only the wait on
+/// screen. It says nothing about what the stations keep: personalOpen still needs its own fresh read.
+function needsPersonalRead(inner: Inner, sub: string): boolean {
+  const personal = inner.adb.personal();
+  return personal.lockKnown?.(sub) === "unverified" ||
+    (typeof personal.heardNone === "function" && !personal.heardNone(sub, true) && personStations(inner, sub).length > 0);
+}
+
+function readPersonalShown(inner: Inner, ws: string): void {
+  const sub = inner.workspaces.owner(ws);
+  if (sub === null) return;
+  const personal = inner.adb.personal();
+  const checks = personShownOf(inner).checks;
+  if (checks.get(sub) === "reading") return;
+  if (!inner.stations.wire.hubConfigured?.(ws) && (personal.standing(sub) !== "none" || !needsPersonalRead(inner, sub))) {
+    // A later background read can supersede the evidence. It must not put this page back into waiting.
+    checks.set(sub, "done");
+    return;
+  }
+  checks.set(sub, "reading");
+  const work = personal.lockKnown(sub) === "unverified" ? personal.verifyHint(sub) : Effect.asVoid(personal.refresh(sub));
+  inner.runner.fork(Effect.ensuring(Effect.ignore(work), Effect.sync(() => {
+    checks.set(sub, "done");
+    for (const [workspace, owner] of inner.workspaces.owned()) {
+      if (owner === sub) lockSeen(inner).touch(`lock ${workspace}`);
+    }
+  })));
+}
+
+/// A page shown reads the person's lock independently of the workspace read. A quiet Hub's passive
+/// `lock` never comes here. The page's `lockLive` does, even when the shell already holds `lock`.
 function readShown(inner: Inner, ws: string): void {
+  readPersonalShown(inner, ws);
   inner.scheduler.enqueue("cloud", `lock/${ws}`, Priority.shown, Effect.tap(read(inner, ws), () => Effect.sync(() => {
-    const sub = inner.workspaces.owner(ws);
-    if (sub !== null && inner.stations.wire.hubConfigured?.(ws)) inner.runner.fork(Effect.ignore(inner.adb.personal().refresh(sub)));
     inner.runner.fork(readStations(inner, ws));
     // (and the devices that came to them, each one's last use shown there: `readSeen`)
     inner.runner.fork(readSeen(inner, ws));
+    // (and, of an owner or admin, the newcomers waiting to be let in: views/lock-newcomers.ts)
+    newcomersRead(inner, ws);
   })));
+}
+
+/// A try to be let into `ws` that found no trusted device open (`none`, views/pair.ts `finishLooking`): where this
+/// device's person is a newcomer, their owners and admins are told they wait (views/lock-newcomers.ts), so they see it
+/// when they next open the app; nobody is told while one of them is open and shows the code.
+export function newcomerUnanswered(inner: Inner, ws: string): void {
+  const sub = inner.workspaces.owner(ws);
+  const base = part(inner, ws).base ?? bases.get(inner) ?? null;
+  if (sub === null || base === null || get(get(lockView(inner, ws), "me"), "newcomer") !== true) return;
+  askManagers(inner, ws, sub, base, () => touch(inner, ws));
+}
+
+/// The asks to be let into `ws` read of the cloud (views/lock-newcomers.ts): of an owner or admin (as the workspace's
+/// view says), every newcomer waiting; of a device that asked, its own (an owner's or admin's word that they are there);
+/// as the lock and 设置 › 安全 show and as the cloud says they changed (`hooks.lockRequests`); none of a workspace not in
+/// safe mode (`safeNow`).
+export function newcomersRead(inner: Inner, ws: string): void {
+  const sub = inner.workspaces.owner(ws);
+  const role = str(get(view(inner, ws), "role"));
+  // (none asked of a workspace not in safe mode: nobody waits there to be let in)
+  if (sub === null || !safeNow(inner, ws)) return;
+  // (a newcomer's device, asked or not this run: its own ask, an owner's or admin's word that they are there, read back
+  // after a restart too)
+  if (sub === null || (role !== "owner" && role !== "admin" && !askedIn(inner, ws) && get(get(lockView(inner, ws), "me"), "newcomer") !== true)) return;
+  inner.runner.fork(readRequests(inner, ws, sub, () => touch(inner, ws)));
 }
 
 /// Whether the `lock` topic subscribed reads nothing of `ws`: a workspace behind a Hub where nothing says there is a
@@ -4062,33 +4094,31 @@ export function lockView(inner: Inner, ws: string): J {
   const signs = mine !== undefined && typeof mine.sign_key === "string" && mine.sign_key === signer;
   // What each device last told the cloud of itself (the latest of its endpoints'): by its base key, or an older
   // client's by the endpoints it used.
-  const seen = h?.seen ?? null;
-  const told = (d: J): J | undefined => {
+  const seen = locked ? h?.seen ?? null : null;
+  const told = (d: J, metadata = seen): J | undefined => {
     let latest: J | undefined;
-    for (const r of seen ?? []) {
+    for (const r of metadata ?? []) {
       if (r.base !== d.id && !(Array.isArray(d.endpoints) && d.endpoints.includes(r.device))) continue;
       if (latest === undefined || (r.last_seen ?? 0) > (latest.last_seen ?? 0)) latest = r;
     }
     return latest;
   };
-  const device = (d: J) => {
+  const device = (d: J, mine = d.id === base, trusted = typeof d.sign_key === "string", metadata = seen) => {
     const kind = d.kind === "web" ? "web" : "app";
     const older = Array.isArray(d.endpoints);
-    const trusted = typeof d.sign_key === "string";
-    const mine = d.id === base;
     const left = typeof d.exp === "number" ? daysLeft(d.exp - at) : null;
     // A device of the viewer's own added lately, shown on their other devices.
     const recent = d.sub === sub && d.id !== base && at - (f.added.get(d.id) ?? 0) < RECENT_SECS;
     // Which one it is, as people tell their devices apart: what it calls itself now (the machine, in its language
     // now; else as when it was approved), and when it was last used: it asks the cloud for a credential at most once a
     // day, on its way to a station; one the cloud would say of and has not in 31 days, not since.
-    const said = told(d);
+    const said = told(d, metadata);
     const lastSeen = typeof said?.last_seen === "number" ? said.last_seen : null;
     if (lastSeen !== null) dayStep(lastSeen, false);
     const label = str(said?.label) || d.label || "";
     const used = mine ? t("web-pages.security.thisDevice")
       : lastSeen !== null ? usedText(at - lastSeen)
-      : seen !== null && (manages || d.sub === sub) ? t("web-pages.security.unused")
+      : metadata !== null && (manages || d.sub === sub) ? t("web-pages.security.unused")
       : null;
     const renewSoon = typeof d.exp === "number" && d.exp - at < RENEW_SECS;
     const { group, app } = prefs.deviceParts(label);
@@ -4165,7 +4195,7 @@ export function lockView(inner: Inner, ws: string): J {
   });
   // (those added who have not signed in yet are the workspace page's, `added`: no one here to show devices of)
   const members = [...f.members].filter(([s]) => !isPending(s)).map(([s, m]) => {
-    const theirs = allFoldedDevices(f).filter((d) => d.sub === s).map(device);
+    const theirs = allFoldedDevices(f).filter((d) => d.sub === s).map((d) => device(d));
     const picture = str(get(people.get(s), "picture"));
     return {
       sub: s, email: m.email, name: str(get(people.get(s), "name")) ?? "", role: m.role, you: s === sub,
@@ -4176,6 +4206,7 @@ export function lockView(inner: Inner, ws: string): J {
     };
   });
   const renew = members.flatMap((m) => (m.you ? m.groups.flatMap((g) => g.devices).filter((d) => d.renewSoon) : []));
+  const waitingNow = locked && !waits ? waitingPeople(inner, ws, manages, allFoldedDevices(f), people, deviceVerifyCode) : [];
   const dismissed = get(get(inner.data.shared({ topic: "prefs" }), "lockNotice"), ws) === true;
   // Let in here by its person's own lock (`onBoundPerson`): no approval in this one makes it sign (views/pair.ts
   // `waitingIn` asks it in no workspace of the kind), so it is offered none. Where that lock does not say the signer
@@ -4188,7 +4219,7 @@ export function lockView(inner: Inner, ws: string): J {
   // (`unsigned`), but where its person's own lock lets it in.
   const lacks = locked && mine !== undefined && mine.kind === "app" && inner.host.appKeys === true && signers.has(inner) && !signs;
   const unsigned = lacks && !boundOwn;
-  if (lacks && typeof mine.sign_key === "string") recover(inner, mine.sign_key);
+  if (lacks && typeof mine.sign_key === "string" && base) recover(inner, ws, base, sub, mine.sign_key);
   // Its person taken out of a moved workspace (`outText`): by whom and whom to ask, what it waits for; not to install an
   // app first, which lets nobody back in.
   const out = outText(inner, ws);
@@ -4208,6 +4239,11 @@ export function lockView(inner: Inner, ws: string): J {
   const replaced = (own || (locked && !waits && !needsApp && !rebound && base !== null && inner.host.appKeys === true && sub !== null && mine !== undefined && !confirmSigner))
     && standing === "replaced";
   const replacedGenesis = replacedWorkspaceLock(inner, ws);
+  // Waiting, its person a newcomer of the lock (no app device of theirs in it, nor taken out, nor a lock of their own
+  // it waits on): only an owner or admin lets it in (views/lock-newcomers.ts).
+  const newcomer = locked && !waits && !needsApp && base !== null && mine === undefined && !own && out === null && !rebound && !replaced
+    && newcomerOf(allFoldedDevices(f), sub);
+  const askNow = newcomer ? askText(inner, ws, base, at) : "";
   const adoptingRoot = pairs.adoptingRoot(inner, ws);
   const pair = adoptingRoot
     ? pairs.mine(inner, ws)
@@ -4325,9 +4361,30 @@ export function lockView(inner: Inner, ws: string): J {
       }
     }
   }
+  // A personal device is identified by its key, even if two registrations name the same machine.
+  const personal = inner.adb.personal();
+  const checking = sub !== null && standing === "none" && personShownOf(inner).checks.get(sub) !== "done" && needsPersonalRead(inner, sub);
+  const ownDevices: J[] = [];
+  if (sub !== null && standing === "member") {
+    const key = personal.keyId?.(sub);
+    for (const d of personal.chain?.(sub)?.devices.values() ?? []) {
+      const mine = d.key === key;
+      const { id, kind, label, signs, machine, nameText, fullText, noteText, appText, lastSeen, usedText } =
+        device({ ...d, sub, kind: "app" }, mine, true, null);
+      ownDevices.push({
+        id, key: d.key, kind, label, signs, mine, machine, nameText, fullText, noteText,
+        ...(appText === undefined ? {} : { appText }),
+        ...(lastSeen === null ? {} : { lastSeen }),
+        ...(usedText === null ? {} : { usedText }),
+        removable: !mine && inner.host.appKeys === true,
+      });
+    }
+    ownDevices.sort(byUse);
+  }
   return {
     available: true,
     locked,
+    ...(sub !== null ? { own: { standing, devices: ownDevices, ...(checking ? { checking: true } : {}) } } : {}),
     // The one-line notice on the settings pages: the owner's, while it is off, until closed.
     notice: role === "owner" && !locked && !dismissed,
     role,
@@ -4341,6 +4398,11 @@ export function lockView(inner: Inner, ws: string): J {
       confirmed: mine !== undefined, daysLeft: typeof mine?.exp === "number" ? daysLeft(mine.exp - at) : null,
       // Not in the lock: it waits to be confirmed, and asks by hand.
       waiting: locked && !waits && !needsApp && base !== null && mine === undefined,
+      // Waiting, its person a newcomer: the lock names no app device of theirs, so only an owner or admin lets it in
+      // (views/lock-newcomers.ts; the page names them, never "your trusted device").
+      ...(newcomer ? { newcomer: true } : {}),
+      // (and, its ask said, what came of it: an owner or admin there now, or nobody told)
+      ...(newcomer && askNow !== "" ? { askText: askNow } : {}),
       ...(unsigned ? { unsigned: true } : {}),
       // (its person's own lock is what it joins: the pair below is that one's)
       ...(!needsApp && !rebound && !replaced && ((own && (mine === undefined || unsigned)) || confirmedOffOwn) ? { ownLock: true } : {}),
@@ -4364,10 +4426,12 @@ export function lockView(inner: Inner, ws: string): J {
     members,
     stations,
     protected: stations.filter((s) => s.protected).length,
-    // What waits on the viewer: their own web devices running out.
+    // What waits on the viewer: their own web devices running out, and, of an owner or admin, the newcomers waiting to be
+    // let in (`waitingPeople`, views/lock-newcomers.ts).
     renew,
-    attention: renew.length,
-    // What this device did that no station took yet: not in effect, and nothing above shows it as if it were.
+    ...(waitingNow.length > 0 ? { waitingPeople: waitingNow } : {}),
+    attention: renew.length + waitingNow.length,
+    // Actions that did not take effect, shown until dismissed or resolved.
     // (and of their own lock: to people there is one safe mode, and this is the page that says what is not in effect)
     ...pendingFields(pendingRows(inner, ws)),
     // What the upgrade of safe mode waits for, on the owner's device that is to hand it over (`upgradeOf`).
@@ -4383,11 +4447,10 @@ export function lockView(inner: Inner, ws: string): J {
   };
 }
 
-/// A workspace's `lock` topic's `pending`: what this device did in the workspace's lock that no station took yet, then
-/// what it did in its person's own lock (`ownPendingRows`).
+/// Dismissible failures of the workspace followed by those of its owner.
 function pendingRows(inner: Inner, ws: string): PendingRow[] {
   const mine = pendingHeld(inner, ws).filter((x) => x.act !== null);
-  return [...mine.map((x) => pendingRowOf(inner, ws, x)), ...ownPendingRows(inner, ws, mine)];
+  return [...mine.map(pendingRow), ...ownPendingRows(inner, ws, mine)];
 }
 
 /// Of a row of the person's own lock in a workspace's `lock` topic, what its id begins with: `lock.pendingDismiss`
@@ -4414,20 +4477,25 @@ function ownPendingRows(inner: Inner, ws: string, mine: readonly Pending[]): Pen
       const id = idOf(item.entry);
       return id === null || !mine.some((w) => w.entry.kind === item.entry.kind && get(w.entry.body, "id") === id);
     })
+    // Bound this workspace's own rows after filtering, including statements inferred from the local fork.
+    .slice(-FAILED_MOST)
     .map(({ row }) => ({ ...row, id: `${OWN_PENDING}${row.id}` }));
 }
 
 /// The `lockPrompts` topic: the new devices showing a code of this one's to type (views/pair.ts), and the members'
 /// devices waiting on this one for a vault's key (views/vault.ts `vaultAsks`), wherever the person is.
 export function promptsView(inner: Inner): J {
-  return { pairing: pairs.shown(inner), asks: vaultAsks(inner) };
+  return { pairing: pairs.shown(inner), asks: vaultAsks(inner), pendingApprovals: pairs.pending(inner) };
 }
 
 /// A `lockPrompt.*` call: `deny {device}`, a new device showing this one's code turned away (views/pair.ts); `hide
-/// {device}`, its prompt closed; `state`, the topic's value (tests, scripts).
+/// {device}`, its prompt closed; `approvePending {id}`, an approval proved here that did not finish, asked again on the
+/// person's press; `dismissPending {id}`, that one no longer offered; `state`, the topic's value (tests, scripts).
 export function runPrompt(inner: Inner, name: string, params: Record<string, unknown>, _ctx: SpanContext | null): Effect.Effect<unknown, CoreError> {
   if (name === "state") return Effect.succeed(promptsView(inner));
-  if (name === "deny") pairs.deny(inner, str(params.device) ?? "");
+  if (name === "approvePending") return pairs.approvePending(inner, str(params.id) ?? "");
+  if (name === "dismissPending") return pairs.dismissPending(inner, str(params.id) ?? "");
+  if (name === "deny") return pairs.deny(inner, str(params.device) ?? "");
   else if (name === "hide") pairs.hide(inner, str(params.device) ?? "");
   else return Effect.fail(CoreError.invalid(`no lockPrompt call ${name}`));
   return Effect.succeed(null);
@@ -4437,8 +4505,12 @@ export function runPrompt(inner: Inner, name: string, params: Record<string, unk
 /// device's own try to be approved, and the calls of that try.
 export const pairs: {
   shown(inner: Inner): J[];
+  /// The approvals proved here that did not finish, offered again (views/pair.ts `pendingShown`), and their calls.
+  pending(inner: Inner): J[];
+  approvePending(inner: Inner, id: string): Effect.Effect<unknown, CoreError>;
+  dismissPending(inner: Inner, id: string): Effect.Effect<null, CoreError>;
   mine(inner: Inner, ws: string): J | null;
-  deny(inner: Inner, device: string): void;
+  deny(inner: Inner, device: string): Effect.Effect<null, CoreError>;
   hide(inner: Inner, device: string): void;
   moved(inner: Inner, ws: string): void;
   reading(inner: Inner, ws: string): void;
@@ -4458,7 +4530,7 @@ export const pairs: {
   /// (views/pair.ts `personalDialled`, `personalUnverified`).
   dialled(inner: Inner, sub: string): readonly PersonDevice[];
   unverified(inner: Inner, sub: string): boolean;
-} = { dialled: (inner, sub) => inner.adb.personal().approvers(sub), unverified: () => false, shown: () => [], mine: () => null, deny: () => {}, hide: () => {}, moved: () => {}, reading: () => {}, run: () => Effect.fail(CoreError.invalid("no face-to-face approval here")), personalBegin: () => Effect.fail(CoreError.invalid("no face-to-face approval here")), beginAdoptRoot: () => Effect.fail(CoreError.invalid("no face-to-face approval here")), adoptingRoot: () => false, adoptingGenesis: () => null, waiting: () => false, active: () => false };
+} = { dialled: (inner, sub) => inner.adb.personal().approvers(sub), unverified: () => false, shown: () => [], pending: () => [], approvePending: () => Effect.fail(CoreError.invalid("no face-to-face approval here")), dismissPending: () => Effect.succeed(null), mine: () => null, deny: () => Effect.succeed(null), hide: () => {}, moved: () => {}, reading: () => {}, run: () => Effect.fail(CoreError.invalid("no face-to-face approval here")), personalBegin: () => Effect.fail(CoreError.invalid("no face-to-face approval here")), beginAdoptRoot: () => Effect.fail(CoreError.invalid("no face-to-face approval here")), adoptingRoot: () => false, adoptingGenesis: () => null, waiting: () => false, active: () => false };
 
 /// The draft of turning it on: the devices that came to the stations (that asked the cloud for credentials, where no
 /// station says), the stations asked whether they understand a lock (GET /lock: one from before answers 404).
@@ -4552,7 +4624,7 @@ function draftView(inner: Inner, ws: string): J {
   };
 }
 
-/// A `lock.*` call. One ASKED_MS for the call on the stations alone, what none took by then pending (see `ASKED_MS`), but
+/// A `lock.*` call. One ASKED_MS for the call on the stations alone, except
 /// where it names a station (`addStation`, `joinStation`: that one's answer is what it is for).
 function run(inner: Inner, c: Of, ctx: SpanContext | null): Effect.Effect<unknown, CoreError> {
   return Effect.gen(function* () {
@@ -4573,7 +4645,7 @@ function run(inner: Inner, c: Of, ctx: SpanContext | null): Effect.Effect<unknow
         prefs.set(inner.data, { lockNotice: { [c.workspace]: true } }, false, inner.host.nowMs());
         touch(inner, c.workspace);
         return null;
-      // A failed pending change, read: dropped (a waiting one stays: it is still to take effect).
+      // A failed pending change, read: dropped.
       case "pendingDismiss": {
         // (one of the person's own lock, as this topic shows it: dropped of that lock)
         if (param("id").startsWith(OWN_PENDING)) {
@@ -4644,6 +4716,18 @@ function run(inner: Inner, c: Of, ctx: SpanContext | null): Effect.Effect<unknow
         // approval lets it in until they are taken out, `reboundIn`; its page says whom to ask)
         if (reboundIn(inner, c.workspace)) return yield* Effect.fail(new CoreError("lock_rebound", t(get(view(inner, c.workspace), "role") === "owner" ? "core-misc.lock.reboundOwner" : "core-misc.lock.reboundMember")));
         return yield* pairs.run(inner, c.name, c.workspace, c.params, firstOnly);
+      // An owner or admin there now to let a newcomer in (`base`, one `waitingPeople` lists): the newcomer told.
+      case "readyNewcomer": {
+        const role = str(get(view(inner, c.workspace), "role"));
+        if (role !== "owner" && role !== "admin") return yield* Effect.fail(CoreError.invalid("only an owner or admin lets a newcomer in"));
+        if (!/^[0-9a-f]{64}$/.test(param("base"))) return yield* Effect.fail(CoreError.invalid("base"));
+        const said = yield* Effect.mapError(readyNewcomer(inner, c.workspace, sub, param("base")), (e) => (e instanceof CoreError ? e : CoreError.invalid(String(e))));
+        // (how many of their devices it reached: none within the minute since the last, `cooled`, or none to reach)
+        const sentSaid = get(said, "sent");
+        const sent = typeof sentSaid === "number" ? sentSaid : 0;
+        // (`off`: the workspace not in safe mode, nothing noted)
+        return { told: sent > 0, sent, ...(get(said, "cooled") === true ? { cooled: true } : {}), ...(get(said, "noted") === false ? { off: true } : {}) };
+      }
       case "pairCode":
       case "pairCancel":
         return yield* pairs.run(inner, c.name, c.workspace, c.params);
@@ -4693,13 +4777,7 @@ function run(inner: Inner, c: Of, ctx: SpanContext | null): Effect.Effect<unknow
         if (own !== null) {
           // (the vaults read first, while the device is still in: views/vault.ts `levelVaults`)
           yield* levelVaultsOf(inner, own.sub, param("device"));
-          const off = yield* withBound(inner, own.sub, Effect.tap(inner.adb.personal().removeDevice(own.sub, own.key, t("core-misc.personal.reason.remove")), () => takeOffBound(inner, own.sub, param("device"))));
-          // (pending on their own lock, or, taken there by a station of another workspace of theirs, in this one's:
-          // said so either way, as this workspace's page shows it)
-          const here = pendingHeld(inner, c.workspace).find((x) => x.state === "waiting" && x.entry.kind === "device.remove" && get(x.entry.body, "id") === param("device"));
-          if (here !== undefined) return { pending: pendingRowOf(inner, c.workspace, here) };
-          // (pending on their own lock alone: its row as this workspace's topic shows it, `ownPendingRows`)
-          return off === null ? null : { pending: { ...off.pending, id: `${OWN_PENDING}${off.pending.id}` } };
+          return yield* withBound(inner, own.sub, Effect.tap(inner.adb.personal().removeDevice(own.sub, own.key, t("core-misc.personal.reason.remove")), () => takeOffBound(inner, own.sub, param("device"))));
         }
         // (where the chain moved, an app device of the person's the chain as it moved carries, not on their own log, is
         // taken off it there, `removeCarried`; a web page of theirs, `web.remove`)
@@ -4870,7 +4948,8 @@ function signerRole(inner: Inner, sub: string, entries: Entry[]): string | null 
 
 /// The workspace's lock, read again for ASKED_MS at most (`within`, the call's) and what is held here taken past that,
 /// where this device signs it for an owner or an admin of it; null otherwise (a web page, one not let in, no lock or
-/// one turned off): the cloud's word is all there is there, as before.
+/// one turned off): the cloud's word alone then, only where the workspace is known out of safe mode
+/// (`rosterChangeRefused`), else the call is refused.
 function managed(inner: Inner, sub: string, ws: string, within: Asked): Effect.Effect<{ entries: Entry[]; role: string } | null> {
   return Effect.gen(function* () {
     if (inner.provider.kind !== "stillfail" || inner.workspaces.owner(ws) !== sub) return null;
@@ -4891,23 +4970,40 @@ function managed(inner: Inner, sub: string, ws: string, within: Asked): Effect.E
 /// the lock still says; an admin made a member there would still sign as an admin. A role given to someone the lock
 /// has not heard of yet (their first device not approved) puts them in it with that role: else the lock made them a
 /// member as their device was approved, whatever they had been given (2026-11-11: made an owner, they were one in the
-/// cloud alone). Where this device signs nothing there, the cloud's word is all there is, as before; once the lock is
-/// to say it, a failure here is the call's, and the cloud is not asked. One ASKED_MS on the stations alone, the lock's
+/// cloud alone). Where this device signs nothing there, the cloud alone only out of safe mode (`rosterChangeRefused`);
+/// in it, refused here (`lock_not_signer`), nothing sent, as the cloud refuses a roster parting from the lock's
+/// (cloud/src/directory/members.ts), but for a member leaving. Once the lock is to say it, a failure here is the call's,
+/// and the cloud is not asked. One ASKED_MS on the stations alone, the lock's
 /// cloud asked too past it (see `ASKED_MS`).
 export function roster(inner: Inner, sub: string, ws: string, what: Roster): Effect.Effect<unknown, CoreError> {
   return Effect.gen(function* () {
+    // (a member leaving, or a rig taken out (its person's, never a station of the lock: cloud/src/directory/stations.ts
+    // holds a whole one to it), goes to the cloud as it is where this device signs nothing for them: nobody is held in a
+    // workspace for want of a trusted device, pion/client-core cc_calls_ops.pion `call_cloud_op`)
+    const leaving = "gone" in what && what.member === sub;
+    if ("station" in what && rigIn(inner, ws, what.station)) return null;
+    // Where the chain moved (held so before, or found so by the read `managed` makes): said in the person's own log.
+    const runMoved = (): Effect.Effect<unknown, CoreError> => Effect.suspend(() => {
+      const force = inForceOf(inner, ws);
+      if (force.said === "off") return !reopenedIn(inner, ws) || leaving ? Effect.succeed(null) : Effect.fail(notTrustedHere());
+      if (leaving && (!saysHere(inner, sub) || !MANAGES.has(force.f.members.get(sub)?.role ?? ""))) return Effect.succeed(null);
+      return rosterMoved(inner, sub, ws, what);
+    });
     if (movedHere(inner, ws)) {
-      if (inForceOf(inner, ws).said === "off") return null;
+      if (inForceOf(inner, ws).said === "off" && !reopenedIn(inner, ws)) return null;
       const within = asked(inner);
       if (lockToRead(inner, ws)) yield* within.wait(Effect.ignore(read(inner, ws), { log: "Unhandled", message: "lock read before a roster change" }));
-      if (movedHere(inner, ws)) {
-        if (inForceOf(inner, ws).said === "off") return null;
-        return yield* rosterMoved(inner, sub, ws, what);
-      }
+      if (movedHere(inner, ws)) return yield* runMoved();
     }
     const within = asked(inner);
     const m = yield* managed(inner, sub, ws, within);
-    if (m === null) return null;
+    if (m === null) {
+      // (a chain not held here before the read: moved, it is said as above)
+      if (movedHere(inner, ws)) return yield* runMoved();
+      // Where this device signs nothing there, the cloud alone only out of safe mode; else refused here, never sent
+      // bare (the cloud would refuse it too: cloud/src/directory/members.ts `lock_role_required`).
+      return leaving || !rosterChangeRefused(inner, sub, ws) ? null : yield* Effect.fail(notSigner());
+    }
     const f = fold(m.entries);
     const lock = new Lock(inner, ws, sub, null, { within, read: true });
     // (the person asked first, as where the chain moved, `rosterMoved`: an unlocked stolen phone changes no roster)
@@ -4923,11 +5019,6 @@ export function roster(inner: Inner, sub: string, ws: string, what: Roster): Eff
         yield* askLinear(inner, ws, "removeMember", "member.remove", { sub: what.member });
         return yield* Effect.andThen(levelVaults(inner, ws), lock.append("member.remove", { sub: what.member }));
       }
-      // Only pending (added here while no station was up): that adding dropped, never having taken effect; signed after
-      // it, a removal would mean nothing, and the adding would take effect once a station is next up.
-      const items = pendingHeld(inner, ws);
-      const left = items.filter((x) => !(x.state === "waiting" && x.entry.kind === "member" && get(x.entry.body, "sub") === what.member));
-      if (left.length !== items.length) putPending(inner, ws, left);
       return null;
     }
     if (member?.role === what.role) return null;
@@ -4935,6 +5026,57 @@ export function roster(inner: Inner, sub: string, ws: string, what: Roster): Eff
     if (email === null) return null;
     yield* askLinear(inner, ws, member !== undefined ? "setRole" : "addMember", "member", { sub: what.member, email }, roleText(what.role));
     return yield* lock.append("member", { sub: what.member, email, role: what.role });
+  });
+}
+
+const MANAGES = new Set(["owner", "admin"]);
+
+/// Whether `station` is one of the workspace's rigs as its view lists them (a tasks-only machine, its person's).
+const rigIn = (inner: Inner, ws: string, station: string): boolean => arr(get(view(inner, ws), "rigs")).some((r) => r?.id === station);
+const notSigner = (): CoreError => new CoreError("lock_not_signer", t("core-misc.lock.notSigner"), 403);
+
+/// Whether a roster change of `ws` as account `sub` cannot go to the cloud alone (pion/client-core cc_calls_ops.pion
+/// `roster_change_refused`, 1:1): unless it is the workspace's own account's and the workspace is known out of safe
+/// mode, failing closed. Out of safe mode: the lock held here (when one is) turned off, else none held and the
+/// cloud's whole view (`members` listed) not saying `locked`. A control plane that keeps no lock (Comma) refuses none.
+export function rosterChangeRefused(inner: Inner, sub: string, ws: string): boolean {
+  if (inner.provider.kind !== "stillfail") return false;
+  if (ws === "" || inner.workspaces.owner(ws) !== sub) return true;
+  const h = held(inner, ws);
+  if (h?.head) {
+    try {
+      return !fold(h.entries).disabled;
+    } catch {
+      return true;
+    }
+  }
+  // (a record kept that cannot be read, or entries kept with no head: never taken as none)
+  const raw = inner.data.record("lock", ws);
+  if ((h === null && raw !== undefined && raw !== null) || (h !== null && h.entries.length > 0)) return true;
+  const v = view(inner, ws);
+  return !Array.isArray(get(v, "members")) || (get(v, "locked") !== undefined && get(v, "locked") !== false);
+}
+
+/// Before people are added to `ws` or a station enrolled there (`workspace.addMembers`, `workspace.enroll`, a
+/// provisioning key; `execute.ts`), whether this device may: out of safe mode, anyone the cloud lets; a linear lock
+/// on, only where this device signs it for an owner or an admin (`added`, `enrolled` sign after the cloud's answer);
+/// where the chain moved, anyone but where it was turned back on and this device is not let in (`reopenedIn`). The
+/// lock read again for ASKED_MS where what is held says no. Refused here, nothing is sent (cc_lock_roster.pion
+/// `roster_managed_for` with `needs_moved_signer` false, 1:1).
+export function rosterGate(inner: Inner, sub: string, ws: string): Effect.Effect<void, CoreError> {
+  return Effect.gen(function* () {
+    const why = (): CoreError | null => {
+      if (!rosterChangeRefused(inner, sub, ws)) return null;
+      if (inner.workspaces.owner(ws) !== sub) return notSigner();
+      const h = held(inner, ws);
+      if (!h?.head) return notSigner();
+      if (movedHere(inner, ws)) return reopenedIn(inner, ws) ? notTrustedHere() : null;
+      return MANAGES.has(signerRole(inner, sub, h.entries) ?? "") ? null : notSigner();
+    };
+    if (why() === null) return;
+    if (lockToRead(inner, ws)) yield* asked(inner).wait(Effect.ignore(read(inner, ws), { log: "Unhandled", message: "lock read before a roster change" }));
+    const still = why();
+    if (still !== null) return yield* Effect.fail(still);
   });
 }
 
@@ -4952,11 +5094,11 @@ function askLinear(inner: Inner, ws: string, act: Act, kind: string, body: J, ro
 /// said again first (`plan`, the model's `adopt`); one that would not do what it means, or would take out someone it
 /// cannot say again, is refused in the words of a change not allowed, nothing asked or signed. Taken, the state made
 /// here is to show what was meant; where it does not (someone decided otherwise meanwhile), it is told as a change that
-/// did not take effect (`notInEffect`). `{pending}` its row where no station of the workspace took it.
+/// did not take effect (`notInEffect`).
 function sayMoved(inner: Inner, sub: string, ws: string, meant: Said[], shown: { act: Act | null; name: string; role?: string }, reason: string, guard?: (f: Folded) => CoreError | null): Effect.Effect<unknown, CoreError> {
   return Effect.gen(function* () {
     const personal = inner.adb.personal();
-    const blocked = guard?.(stateWithOwn(inner, ws, sub, personal.entriesWithPending(sub)));
+    const blocked = guard?.(stateWithOwn(inner, ws, sub, personal.entries(sub)));
     if (blocked) return yield* Effect.fail(blocked);
     const force = inForceOf(inner, ws);
     const root = force.root;
@@ -4984,10 +5126,10 @@ function sayMoved(inner: Inner, sub: string, ws: string, meant: Said[], shown: {
           return plan(ws, root, chains, bodiesHeld(inner, ws), { genesis: own, sub, key }, binding && bind !== null ? [bind, ...meant] : meant, now(inner), moved, rootOut);
         };
         const named = rootOut ? rootNamed(root, logsOf(inner, ws, false)) : undefined;
-        const first = worked(personal.entriesWithPending(sub), true);
+        const first = worked(personal.entries(sub), true);
         if ("why" in first) return yield* Effect.fail(notAllowed());
         const salt = () => saltHex(inner);
-        const r = yield* personal.say(sub, ws, (after) => {
+        yield* personal.say(sub, ws, (after) => {
           const blockedNow = guard?.(stateWithOwn(inner, ws, sub, after));
           if (blockedNow) return blockedNow;
           // (the binding said already, as the seed came in hand: not said again; else said here first)
@@ -4997,7 +5139,6 @@ function sayMoved(inner: Inner, sub: string, ws: string, meant: Said[], shown: {
           return { bodies, shown: p.says.map((_, i) => (i === p.says.length - 1 ? shown : { act: null, name: shown.name })) };
         }, reason, seed);
         touch(inner, ws);
-        if (r !== null) return r;
         // (taken: what is in force here now is what it is made of, this device's bodies and log among it)
         const f = stateOf(inner, ws);
         const last = meant[meant.length - 1]!;
@@ -5038,7 +5179,7 @@ export function movedWorks(inner: Inner, ws: string, sub: string, meant: Said[])
   let own = personal.root(sub), key = personal.keyId(sub);
   let bindKey: string | null = null;
   if (own !== null && key !== null && personal.standing(sub) === "member") {
-    chains.set(own, personal.entriesWithPending(sub));
+    chains.set(own, personal.entries(sub));
     bindKey = bindNeeded(inner, ws, sub)?.key ?? null;
   } else if (own === null && beginsHere(inner, ws, sub)) {
     const b = bindable(inner, ws, sub);
@@ -5203,6 +5344,7 @@ function endConfirmedLock(inner: Inner, ws: string, genesis: string, headHash: s
   if (cur?.head?.genesis !== genesis || cur.head.hash !== headHash) return false;
   letPinnedGo(inner, ws);
   inner.data.put("lock", ws, { head: null, entries: [] });
+  inner.data.put("lockPending", ws, undefined);
   moved(inner, ws);
   lockSeen(inner).touch(`lock ${ws}`, `draft ${ws}`, "prompts");
   inner.views?.vaultChanged(ws);
@@ -5300,6 +5442,7 @@ function probeStationsForAdopt(inner: Inner, ws: string, oldGenesis: string, exp
       (id) =>
         Effect.gen(function* () {
           p.refused.delete(id);
+          p.refusedCoded.delete(id);
           const res = yield* Effect.timeoutOption(
             Effect.result(inner.stations.requests.call(new StationAddr(ws, id), "GET", "/lock", null, { quiet: true, dial: true })),
             ASKED_MS,
@@ -6084,7 +6227,7 @@ function stationLine(inner: Inner, at: StationAddr, text: string): UpgradeLine {
   const v = view(inner, at.workspace);
   const manages = get(v, "role") === "owner" || get(v, "role") === "admin";
   const online = arr(get(v, "stations")).find((s) => s?.id === at.station)?.online !== false;
-  const can = manages && online && get(u, "updatable") === true && (get(u, "newer") === true || get(u, "state") === "failed");
+  const can = manages && online && canUpdateStation(u) && (get(u, "newer") === true || get(u, "state") === "failed");
   return { text, of: "station", station, ...(can ? { canUpdate: true as const } : {}) };
 }
 
@@ -6124,7 +6267,7 @@ function readBound(inner: Inner, ws: string): Effect.Effect<void> {
 /// signed on the chain by the workspace signer (`Lock.append`'s path) once the state as if moved is the chain's list at
 /// its head (src/lock-handover.ts `handOverPlan`, made again in the turn from the head held: `guard`), every station of
 /// the chain serves what a moved chain is made of (`stationsWaited`) and nothing that says nothing holds it back
-/// (`heldBack`). Pending (`{pending}`) while no station took the `moved`. Null: handed over (or it was).
+/// (`heldBack`). Null: handed over (or it was).
 export function handOver(inner: Inner, sub: string, ws: string): Effect.Effect<unknown, CoreError> {
   return Effect.gen(function* () {
     const personal = inner.adb.personal();
@@ -6157,7 +6300,7 @@ export function handOver(inner: Inner, sub: string, ws: string): Effect.Effect<u
       const out = yield* Effect.catch(lock.append("moved", { root: own }, [], false, guard), (e) => (e.code === LACKING ? Effect.succeed(LACKING) : e.code === "lock_moved" && movedHere(inner, ws) ? Effect.succeed(null) : Effect.fail(e)));
       if (out === LACKING) continue;
       touch(inner, ws);
-      return isObject(out) && isObject(out.pending) ? { pending: out.pending } : null;
+      return null;
     }
     return yield* Effect.fail(new CoreError("lock_refused", t("core-misc.lock.changedMeanwhile", { what: nameOf(inner, ws) }), 409));
   });
@@ -6244,8 +6387,8 @@ function checkedChain(entries: readonly Entry[], at: number): Checked {
 const moving = new WeakMap<Inner, Set<string>>();
 
 /// `ws`'s chain handed over with no key in hand (as the lock is held, a turn after, as views/vault.ts `vaultCome` is
-/// run; as the person's own lock changes, a station having taken what was pending): where this device hands it over
-/// by itself (`handingOver`), its own signer on its log, nothing of it pending, and the plan of the chain held and the
+/// run; as the person's own lock changes): where this device hands it over
+/// by itself (`handingOver`), its own signer on its log, and the plan of the chain held and the
 /// log as the stations took it says nothing more and waits for nobody, `moved {root}` is signed by the chain's signer
 /// through `handOver`'s path (`Lock.append` with the same `guard`). Nothing sealed is read, nobody asked; what is not
 /// so waits for the next time (the logs the chain binds are the sync's read of the lock: `readLockOnce`).
@@ -6369,7 +6512,9 @@ function rosterMoved(inner: Inner, sub: string, ws: string, what: Roster): Effec
       if (what.role !== "owner" || f.members.get(sub)?.role === "owner") note(inner, ws, sub, what.member, what.role);
       return Effect.succeed(null);
     }
-    if (lock === undefined) return Effect.fail(lockMoved());
+    // (one the list binds to no log of their own yet: their role is said with that log, so they set up a trusted device
+    // first; `lock_moved` still, as callers go by the code)
+    if (lock === undefined) return Effect.fail(new CoreError("lock_moved", t("core-misc.lock.memberNeedsTrustedDevice"), 409));
     const shown = { act: "setRole" as const, name: n, role: roleText(what.role) };
     return sayMoved(inner, sub, ws, [{ kind: "member.remove", sub: what.member }, { kind: "member", sub: what.member, email: m.email, lock, role: what.role }], shown, actText(shown));
   });
@@ -6669,15 +6814,12 @@ export function added(inner: Inner, sub: string, ws: string, role: string, answe
       const names = toSign.map((w) => whatOf(inner, ws, { v: 1, ws, seq: 0, prev: null, at: 0, kind: "member", body: { sub: w.sub, email: w.email }, sig: { key: "", alg: "Ed25519", sig: "" } }));
       yield* askPerson(inner, actText({ act: "addMember", name: names.join(", ") }));
     }
-    // (the first of them pending, if any: `{pending}`, its row, which the call's answer carries; the page lists them all)
-    let first: unknown = null;
     for (const w of wanted) {
       const has = fold(held(inner, ws)?.entries ?? m.entries).members.get(w.sub);
       if (has?.role === role) continue;
-      const said = yield* lock.append("member", { sub: w.sub, email: w.email, role });
-      if (first === null && isObject(said) && isObject(said.pending)) first = { pending: said.pending };
+      yield* lock.append("member", { sub: w.sub, email: w.email, role });
     }
-    return first;
+    return null;
   });
 }
 
@@ -6776,19 +6918,11 @@ export class Lock {
   /// What a person does (a call): the cloud's "too many requests" waited out (the account's devices share a budget a
   /// minute), not said at once as the call's failure.
   readonly #byHand: boolean;
-  /// A call a person waits on (`run`, a device approved face to face in views/pair.ts `approve`, `roster`, `added`):
-  /// its reads end with that call's ASKED_MS, what no station took by then is pending (see `ASKED_MS`) and shown as
-  /// what the person did (`actOf`). None: a change no one waits on (a person's own lock bound, their devices kept to
-  /// it), which waits for the stations by TAKEN_MS (pending past it, not shown) and reads the cloud as long as it takes
-  /// where no station answers.
+  /// A call a person waits on (`run`, a device approved face to face in views/pair.ts `approve`, `roster`, `added`).
   readonly #within: Asked | null;
   /// Whether the lock is still to be read before the first entry signed (within that wait): not where the call that
   /// made it read it already (`managed`).
   #toRead: boolean;
-  /// The chain with this maker's last entry on, where that is pending (`#pend`): the next it signs goes on from it, as
-  /// one call signs one entry after another reading nothing between (`added` one for each person, `admit` a member
-  /// before their device), the second meaning nothing without the first.
-  #mine: { head: Head; entries: Entry[] } | null = null;
 
   /// `read`: the maker read the lock already, within `within`.
   constructor(inner: Inner, ws: string, sub: string, ctx: SpanContext | null, how: { byHand?: boolean; within?: Asked; read?: boolean } = {}) {
@@ -6938,7 +7072,7 @@ export class Lock {
     );
   }
 
-  /// Commits `adding` (linear tail of `chain`, or `[genesis]`) to Cloud linear CAS FIRST (`cas: true`).
+  /// Commits `adding` (linear tail of `chain`, or `[genesis]`) to Cloud linear CAS first.
   /// - Zero trust in Cloud: any conflict/recovery chain returned by Cloud is verified locally with
   ///   `verifiedWorkspaceChain(ws, ...)` (checking both `ws` scope and `checkLock` signatures) before `hold()`.
   /// - Overall deadline: the entire commit (initial POST, chunked rolling-upgrade catch-up, and lost-response GET) is
@@ -6964,7 +7098,7 @@ export class Lock {
           const rem = yield* remaining();
           if (rem <= 0) return yield* Effect.fail(cloudSilent());
           const budget = rem > reserveGetMs + 1_000 ? rem - reserveGetMs : rem;
-          const o = yield* Effect.timeoutOption(self.#cloud("POST", "/lock", { entries, cas: true }), budget); // timer: shared deadline reserving room for lost-response GET within CLOUD_WRITE_MS
+          const o = yield* Effect.timeoutOption(self.#cloud("POST", "/lock", { entries }), budget); // timer: shared deadline reserving room for lost-response GET within CLOUD_WRITE_MS
           return o._tag === "Some" ? o.value : yield* Effect.fail(cloudSilent());
         });
       const verifyCommitted = (err: CoreError, wanted: readonly Entry[]): Effect.Effect<boolean> =>
@@ -7145,12 +7279,8 @@ export class Lock {
       // held under taken out. An admin makes no owner: a member then, the name left for an owner's device to make theirs.
       const name = pendingOf(email);
       const pending = name === null ? undefined : f.members.get(name);
-      // (held under that name only pending here, no station up as they were added: that adding dropped, and the role it
-      // gave theirs, the name never taking effect)
-      const added = pending !== undefined || name === null ? undefined : pendingHeld(self.#inner, self.ws).find((x) => x.state === "waiting" && x.entry.kind === "member" && get(x.entry.body, "sub") === name);
-      const role = pending?.role ?? str(get(added?.entry.body, "role")) ?? "member";
-      const gives = (pending !== undefined || added !== undefined) && (role !== "owner" || signerRole(self.#inner, self.sub, entries) === "owner");
-      if (added !== undefined) putPending(self.#inner, self.ws, pendingHeld(self.#inner, self.ws).filter((x) => x.id !== added.id));
+      const role = pending?.role ?? "member";
+      const gives = pending !== undefined && (role !== "owner" || signerRole(self.#inner, self.sub, entries) === "owner");
       yield* self.append("member", { sub, email, role: gives ? role : "member" });
       return gives && pending !== undefined ? yield* self.append("member.remove", { sub: name }) : null;
     });
@@ -7362,8 +7492,14 @@ export class Lock {
         // It takes none of this workspace's members, the lock turned on after it joined (and it not in it then): it
         // pins the lock itself once the lock names it, from the cloud (station/src/cloud/presence.ts takeFromPlane), as
         // no device of this workspace may reach it to bring it.
-        if (asked.failure.code === "lock_station" && asked.failure.message === t("core-logic.mesh.lock_station.unpinned")) {
-          // (the cloud is that station's only way to it: pending until it shows it took it, and sent to the cloud too)
+        const unpinned = asked.failure.code === "lock_station" && (
+          (asked.failure instanceof LockStation && asked.failure.why === "unpinned")
+          || (asked.failure.coded !== undefined
+            ? asked.failure.coded.key === "station.refused.lock.leftOutUnpinned"
+            : asked.failure.message === t("core-logic.mesh.lock_station.unpinned"))
+        );
+        if (unpinned) {
+          // (an unpinned station learns the confirmed entry through the cloud)
           const f = fold(held(self.#inner, self.ws)?.entries ?? []);
           if (f.stations.has(station)) return { head: null, stations: {} };
           yield* askLinear(self.#inner, self.ws, "protectStation", "station", { key: station, name: s.name ?? "" });
@@ -7391,35 +7527,8 @@ export class Lock {
     });
   }
 
-  /// One more entry, signed by this app's key, after the chain as the stations keep it: to each station of the lock,
-  /// done once one of them took it (they bring each other level, lock-sync.ts), the call not waiting on the rest: one
-  /// offline held an approval up until asking it gave up, some ten seconds to minutes. Sent to the cloud once a station
-  /// took it, for the stations and devices from before that read it there, never waited on. Taken by none and refused by
-  /// none by the call's ASKED_MS (`within`; a background signer's: TAKEN_MS), it is pending (`#pend`): the call answers
-  /// at once with its row (`{pending}`), and it is brought to the stations as one is next read (`deliver`). The cloud's
-  /// taking an entry never counts, but where the lock names no station at all (`#cloudOnly`). `waitFor`: the stations
-  /// whose answers the call waits for, however long (one just taken in pins only what this device brings it); taken
-  /// by none of them, the call fails.
-  ///
-  /// One entry at a time (the lock's `turn`, its part's, a Semaphore of one): whoever signs here (a person's call, and
-  /// the background's `bindPerson`, `keepToPerson`, `ownLockFor`, `again`) reads first, outside the turn (`#before`),
-  /// then takes its turn, signs after the head held as it begins (or the cloud's, where no station answered the read),
-  /// brings it, and gives the turn up once it is on the chain held (a station took it: held then, `#taken`), refused, or
-  /// pending: so no two entries of this device are ever signed after the same parent while a station may still take the
-  /// first but one pending (which `deliver` signs again where it lost its place) and one signed after a pending one of
-  /// the same call (`#mine`). The worst a call waits for its turn is another's bring: TAKEN_MS behind a background
-  /// signer or a delivery, ASKED_MS behind another call, and a station named in `waitFor`
-  /// as long as it takes to answer (an enrollment's, pressed by hand); that wait counts against the call's ASKED_MS
-  /// (`within.begin`). The turn of a person's own lock (personal-lock.ts `#append`) is never held while this one is
-  /// waited for, nor this one while that one is: neither is taken inside the other (what one does inside its turn forks
-  /// what signs in the other); were one ever to be, it is the person's lock's first.
-  ///
-  /// An entry a station that keeps this lock refused (its 409: not on its head, beaten, below; or the rules), taken by
-  /// none, is the turn's still (`#lost`): that station read, it is done where the chain held has it or the same said
-  /// since its parent; refused where its subject was decided otherwise since, or the rules take it no more after the head
-  /// (`core-misc.lock.changedMeanwhile`); else signed again after the head, AGAIN_MOST times at most; where the read
-  /// moved nothing (its parent the head still), refused in the station's words, as before.
-  ///
+  /// Serialize signing and Cloud CAS. Only confirmed entries are held and sent to stations.
+  /// Re-evaluate conflicts under the same turn before signing again.
   /// `guard`: asked in the turn, of the chain the entry would be signed after, just before it is signed: a CoreError
   /// there is the call's, nothing signed (a handover's `moved`, its target made again from that head, `handOver`).
   append(kind: string, body: unknown, waitFor: string[] = [], viaCloud = false, guard?: (entries: readonly Entry[]) => CoreError | null): Effect.Effect<unknown, CoreError> {
@@ -7436,23 +7545,12 @@ export class Lock {
       const after = yield* self.#before();
       if (self.#within !== null) yield* self.#within.begin();
       const guarded = (): Effect.Effect<Effect.Effect<unknown, CoreError>, CoreError> | null => {
-        const why = guard?.((after ?? self.#mine)?.entries ?? held(self.#inner, self.ws)?.entries ?? []) ?? null;
+        const why = guard?.((after)?.entries ?? held(self.#inner, self.ws)?.entries ?? []) ?? null;
         return why === null ? null : Effect.fail(why);
       };
-      const rest = yield* part(self.#inner, self.ws).turn.withPermits(1)(Effect.suspend(() => self.#ahead(kind, body) ?? guarded() ?? self.#signed(signer, kind, body, waitFor, after ?? self.#mine, 0, null, viaCloud)));
+      const rest = yield* part(self.#inner, self.ws).turn.withPermits(1)(Effect.suspend(() => guarded() ?? self.#signed(signer, kind, body, waitFor, after, 0, null, viaCloud)));
       return yield* rest;
     });
-  }
-
-  /// In the turn, before an entry is signed: one that would only say again what a pending one says answers as that one
-  /// (pending, nothing signed twice); past PENDING_MOST pending, none more is signed, and the call is told to wait for
-  /// the stations. Null: signed.
-  #ahead(kind: string, body: unknown): Effect.Effect<Effect.Effect<unknown, CoreError>, CoreError> | null {
-    const waiting = pendingHeld(this.#inner, this.ws).filter((x) => x.state === "waiting");
-    const same = waiting.find((x) => repeats(x, kind, body));
-    if (same !== undefined) return Effect.succeed(Effect.succeed({ pending: pendingRowOf(this.#inner, this.ws, same) }));
-    if (waiting.length >= PENDING_MOST) return Effect.fail(new CoreError("lock_pending_full", pastBound(stationNames(this.#inner, this.ws))));
-    return null;
   }
 
   /// An entry of this device's the chain held went off (a read moved it to another branch, `hold`): signed again after
@@ -7593,108 +7691,12 @@ export class Lock {
     });
   }
 
-  /// In the turn: legacy pre-CAS pending entries committed via Cloud linear CAS, oldest first (`deliver`).
-  deliver(): Effect.Effect<void, CoreError> {
-    const self = this;
-    const inner = this.#inner;
-    const ws = this.ws;
-    const once = Effect.gen(function* () {
-      // Where the chain moved, nothing pending will be taken after it: each a person asked for is told them as one that
-      // did not take effect, in the words of one let be (`#letBe`), the core's own dropped, none waiting for ever.
-      if (movedHere(inner, ws)) {
-        const items = pendingHeld(inner, ws);
-        if (items.some((x) => x.state === "waiting")) {
-          putPending(inner, ws, items.flatMap((x) => (x.state !== "waiting" ? [x] : x.act === null ? [] : [{ ...x, state: "failed" as const, what: whatOf(inner, ws, x.entry) }])));
-        }
-        return;
-      }
-      const signer = yield* Signer.load(inner.host);
-      const passes = new Map<string, number>();
-      for (;;) {
-        const h = held(inner, ws);
-        const item = pendingHeld(inner, ws).find((x) => x.state === "waiting" && (passes.get(x.id) ?? 0) < 2);
-        if (item === undefined || !h?.head) return;
-        passes.set(item.id, (passes.get(item.id) ?? 0) + 1);
-        const fail = (how: { what?: string; why?: string; as?: "off" }) => Effect.sync(() => putPending(inner, ws, pendingHeld(inner, ws).map((x) => (x.id === item.id ? { ...x, state: "failed" as const, ...how } : x))));
-        const drop = Effect.sync(() => putPending(inner, ws, pendingHeld(inner, ws).filter((x) => x.id !== item.id)));
-        if (h.entries.some((e) => hashOf(e) === hashOf(item.entry))) {
-          yield* drop;
-          continue;
-        }
-        if (fold(h.entries).disabled) {
-          yield* fail({ as: "off" });
-          continue;
-        }
-        let entry = item.entry;
-        // (a handover's `moved` off the head is let go: the next `handOver` works out from the head what it hands over)
-        if (entry.prev !== h.head.hash && entry.kind === "moved") {
-          yield* drop;
-          continue;
-        }
-        if (entry.prev !== h.head.hash) {
-          // (what this device had pending, made before it and taken since, is no decision against it: made in that
-          // order; made after it, it is the later act; at the same ms, taken as the later act, the side where nothing
-          // made after it is undone)
-          // (one of these lost its place since and signed again, `again`, is still that act)
-          const took = new Set(tookHeld(inner, ws).filter((x) => x.at < item.at).map((x) => x.hash));
-          const p = part(inner, ws);
-          const how = againOf(h.entries, h.aside ?? [], entry, (e) => (actsOf(p, e).some((x) => took.has(x)) ? null : subjectOf(e)));
-          if (how === "done") {
-            yield* drop;
-            continue;
-          }
-          const tries = item.tries ?? 0;
-          const again = how === "sign" && tries < AGAIN_MOST && signer !== null && entry.sig?.key === signer.id ? signer.sign(next(ws, h.head, inner.host.nowMs() / 1000, entry.kind, entry.body)) : null;
-          const ok = again === null ? null : yield* Effect.result(checkSigned(h.entries, [...h.entries, again], signer!.id, now(inner)));
-          if (again === null || ok?._tag !== "Success") {
-            yield* fail({ what: whatOf(inner, ws, entry) });
-            continue;
-          }
-          p.again.set(entryHash(again), hashOf(entry));
-          if (item.act !== null) noteAsked(inner, ws, entryHash(again));
-          entry = again;
-          // (a new entry: the cloud not sent it, `sent` no more)
-          putPending(inner, ws, pendingHeld(inner, ws).map((x) => {
-            if (x.id !== item.id) return x;
-            const { sent: _sent, ...rest } = x;
-            return { ...rest, entry: again, tries: tries + 1 };
-          }));
-        }
-        const chain = [...h.entries, entry];
-        const signed: Head = { seq: entry.seq, hash: entryHash(entry), genesis: h.head.genesis };
-        const named = [...fold(chain).stations.keys()];
-        const behind = [...fold(h.entries).stations.keys()].filter((s) => !named.includes(s));
-        // Legacy pre-CAS pending drain: commit via Cloud linear CAS first, then hold and fast-path forward to stations.
-        const committed = yield* Effect.result(self.#commitToCloud(chain, [entry]));
-        if (committed._tag === "Success" && committed.success === "ok") {
-          putPending(inner, ws, pendingHeld(inner, ws).map((x) => (x.id === item.id ? { ...x, entry, sent: true } : x)));
-          yield* self.#taken(signed, chain);
-          const latestChain = held(inner, ws)?.entries ?? chain;
-          if (behind.length > 0) inner.runner.fork(Effect.ignore(self.#bring(latestChain, behind), { log: "Unhandled", message: "pending lock entry brought to a station taken out" }));
-          if (named.length > 0) inner.runner.fork(Effect.ignore(self.#bring(latestChain, named), { log: "Unhandled", message: "pending lock entry brought" }));
-          continue;
-        }
-        if (committed._tag === "Success" && committed.success !== "ok") {
-          continue;
-        }
-        const err = committed._tag === "Failure" ? committed.failure : null;
-        if (err !== null && (err.code === "lock_refused" || err.code === "lock_fork" || err.code === "lock_does_not_follow" || err.code === "lock_exists")) {
-          yield* fail({ why: err.message });
-          continue;
-        }
-        return;
-      }
-    });
-    return part(inner, ws).turn.withPermits(1)(once);
-  }
-
   /// What was committed to Cloud or taken by a station (`#signed`, `open`), held here and known shown (`carry`):
   /// defaults `cloudOnly = true` so Cloud-side commits/readbacks never promote a Cloud-only root to station-confirmed
   /// (only station ACKs / matching station reads pass `cloudOnly = false`).
   #taken(signed: Head, chain: Entry[], cloudOnly = true): Effect.Effect<void> {
     return Effect.suspend(() => {
       part(this.#inner, this.ws).shown.add(signed.hash);
-      this.#mine = null;
       return hold(this.#inner, this.ws, this.sub, signed, chain, SEEN_KEPT, [], false, false, cloudOnly);
     });
   }

@@ -1,0 +1,847 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_native"
+import "host_runtime"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn replay_level(client : station_replica::S3Client, ws : String = "w1") -> S3Level {
+  let t = client.target
+  let key = base_codec::hex_decode(t.encryption_key).unwrap_or(Bytes::new(0))
+  S3Level::{client:client,key:key,base:station_replica::s3_known_base(t.prefix,key,ws,ORIGIN),stop:host_runtime::CancelToken::new()}
+}
+
+fn replay_config() -> base_codec::Json {
+  base_codec::json_obj([("backup",base_codec::json_obj([("s3",base_codec::json_arr([test_target_json()]))]))])
+}
+
+fn replay_catalog(db : sql_db::Db, client : station_replica::S3Client, ws : String = "w1") -> Result[Catalog,String] {
+  let access = catalog_access(db,client.target,ws,ORIGIN,ORIGIN,[],fn() { station_replica::read_backup_config(replay_config()) })?
+  Catalog::open(client,ws,ORIGIN,Some(access))
+}
+
+fn replay_uploads(data : String, key : String, external : Bool) -> String {
+  if external { data+"/session-uploads/"+crypto::sha256_hex(key.to_bytes()).slice(0,24) }
+  else { data+"/sessions/chat/"+key+"/workspace/uploads" }
+}
+
+fn replay_rewrite_batches(shell : builders_core::ShellClient, data : String, head : station_replica::Head,
+  rewrite : (js_json::JValue) -> Option[js_json::JValue], expected : Int) -> station_replica::Head {
+  let files = builders_replica::Files::new(shell,"/")
+  let log = data+"/replica/own/"+head.workspace+"/"+head.gen+"/log/"
+  let batches : Array[String] = []
+  let mut changed = 0
+  for batch in head.batches {
+    let raw = live_ok(files.read(log+batch,zstd=true)).unwrap_or("")
+    let lines : Array[String] = []
+    let mut replaced = false
+    for line in raw.split("\n") {
+      if line == "" { continue }
+      let item = live_ok(js_json::parse(line))
+      match rewrite(item) {
+        Some(row) => {
+          lines.push(js_json::stringify(row))
+          changed += 1
+          replaced = true
+        }
+        _ => lines.push(line)
+      }
+    }
+    if !replaced { batches.push(batch); continue }
+    let (from,to) = match builders_replica::batch_span(batch) { Some(span) => span; None => panic("batch span") }
+    let temp = log+"foreign.writing"
+    let _ = live_ok(files.write(temp,lines.join("\n")+"\n",zstd=true))
+    let name = builders_replica::batch_name(from,to,crypto::sha256_hex(rw3_read_bytes(temp)))
+    debug_assert(station_sys::rename(temp,log+name),"keep a hash-valid old batch")
+    batches.push(name)
+  }
+  debug_assert(changed == expected,"the old batch contains the expected rows")
+  station_replica::Head::{..head,batches:batches}
+}
+
+fn replay_session_workspaces(shell : builders_core::ShellClient, data : String, head : station_replica::Head,
+  workspaces : Map[String,String]) -> station_replica::Head {
+  replay_rewrite_batches(shell,data,head,fn(item) {
+    match rw3_jget(item,"row") {
+      Some(row) if rw3_jstr(item,"r") == "sessions" && workspaces.contains(rw3_jstr(row,"key")) => {
+        let other = builders_replica::jval_set(row,"ws",builders_replica::jval_str(workspaces[rw3_jstr(row,"key")]))
+        Some(builders_replica::jval_set(item,"row",other))
+      }
+      _ => None
+    }
+  },workspaces.length())
+}
+
+fn replay_picture(external : Bool, recipient_external : Bool, departed_ws : String = "'w1'", successor_ws : String = "'w1'",
+  foreign : Array[String] = [], inherit : Bool = true, orphan : Bool = false) -> Unit {
+  let (_,root) = rw3_tmp("shared-live")
+  let src = root+"/src"
+  let dest = root+"/dest"
+  debug_assert(station_sys::mkdir_p(src) && station_sys::mkdir_p(dest),"create stations")
+  debug_assert(host_native::acquire_shell(src),"acquire shell")
+  let shell = builders_core::ShellClient::new()
+  let db = rw3_open_db(src+"/stillfail.db")
+  let ws = if orphan { RW3_HOME } else { "w1" }
+  let shared = rw3_insert_chat(db,src,"chat:a",Some(ws),1).to_string()
+  let private_id = rw3_insert_chat(db,src,"chat:aa",Some(ws),1).to_string()
+  let _ = rw3_insert_chat(db,src,"chat:b",Some(if orphan { RW3_OTHER } else { ws }),0)
+  let legacy : Map[String,String] = Map::new()
+  for key in foreign { legacy.set(key,"other") }
+  if departed_ws == "''" { legacy.set("chat:a","") }
+  else if !orphan { cb_run(db,"UPDATE sessions SET ws="+departed_ws+" WHERE key='chat:a'") }
+  if successor_ws == "''" { legacy.set("chat:b","") }
+  else if !orphan { cb_run(db,"UPDATE sessions SET ws="+successor_ws+" WHERE key='chat:b'") }
+  cb_run(db,"UPDATE thread_sessions SET session='chat:a' WHERE thread="+private_id)
+  cb_run(db,"INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES("+shared+",'chat:b','chat',1,NULL)")
+  if !orphan { cb_run(db,"INSERT INTO thread_sessions(thread,session,connect,joined_at,left_at) VALUES("+shared+",'chat:aa','chat',1,2)") }
+  cb_run(db,"UPDATE threads SET home='chat:a' WHERE id="+shared)
+  cb_run(db,"UPDATE sessions SET conv='chat:a'")
+  for pair in [("chat:a",external),("chat:b",recipient_external)] {
+    let (key,outside) = pair
+    let room = if outside { root+"/repo-"+key.slice(5,key.length()) } else { src+"/sessions/chat/"+key+"/workspace" }
+    debug_assert(station_sys::mkdir_p(room),"create workspace")
+    if outside { cb_run(db,"UPDATE sessions SET workspace='"+room+"' WHERE key='"+key+"'") }
+  }
+  let uploads = replay_uploads(src,"chat:a",external)
+  debug_assert(station_sys::mkdir_p(uploads),"create uploads")
+  let png = base_codec::base64_decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=").unwrap_or(Bytes::new(0))
+  debug_assert(png.length() == 68,"picture bytes")
+  for item in [(shared,"picture.png",png),(private_id,"private.txt","private".to_bytes())] {
+    let (id,name,bytes) = item
+    let path = uploads+"/"+name
+    debug_assert(station_sys::write_file_atomic(path,bytes),"write upload")
+    cb_run(db,"UPDATE entries SET author_kind='agent',author='chat:a',text='"+name+"',attachments=json_array(json_object('path','"+path+"','name','"+name+"','size',"+bytes.length().to_string()+")) WHERE thread="+id)
+  }
+  let rep = src+"/replica"
+  let exp = live_ok(builders_replica::Exporter::new(shell,"/",src+"/stillfail.db",rep,src,ORIGIN,fn() -> Double { 1700000000000.0 }))
+  let places = rw3_places([(ws,"Home")])
+  let home = builders_replica::jval_set(places,"home",builders_replica::jval_str(ws))
+  rw7_ask_places(exp,home)
+  let gen = rw3_jstr(rw7_head(rw7_drain_bounded(exp,rw3_nothing_told()),ws),"gen")
+  let head = match station_replica::as_head(json_of(rw3_read_text(rep+"/own/"+ws+"/"+gen+"/head.json"))) {
+    Some(h) => h
+    None => panic("missing head")
+  }
+  let head = if legacy.length() == 0 { head } else { replay_session_workspaces(shell,src,head,legacy) }
+  let t = test_s3_target()
+  let client = station_replica::S3Client::new(t,fn() -> Int64 { 1700000000000L },CaBucket::new().send(t.bucket))
+  let open = fn() { replay_catalog(db,client,ws=ws) }
+  let sources = fn(hashes : Array[String]) -> Result[Map[String,String],String] {
+    let paths : Map[String,String] = Map::new()
+    let result = exp.sources(hashes)?
+    for hash in hashes { paths.set(hash,rw3_jstr(result,hash)) }
+    Ok(paths)
+  }
+  debug_assert(head.files.length() == 2 && live_ok(live_publish(replay_level(client,ws=ws),src,head,open,sources,fn(_) { () },false,fn(_) { () },None,"",fn(_) { () })) == 0,"publish both files")
+  exp.close()
+  let old = live_ok(live_restore(client,ws,ORIGIN,gen)).1
+  let cat = live_ok(open())
+  let tag = live_ok(catalog_s3(cat.fence.session_tag("chat:a",1L)))
+  live_ok(cat.commit([station_replica::S3Tombstone::{session_tag:tag,deleted_at:1700000001000L,archive_id:None}]))
+  db.close()
+  brd_rm_rf(src)
+  let (view,h) = live_ok(live_restore(client,ws,ORIGIN,gen))
+  debug_assert(h.key == old.key,"the old head still names both files")
+  let get = fn(g : String,name : String) -> Result[Option[Bytes],(String,String)] {
+    match view.read(h,g,name) { Ok(b) => Ok(b); Err(e) => Err(("error",e)) }
+  }
+  let file = dest+"/stillfail.db"
+  rw3_open_db(file).close()
+  debug_assert(station_sys::write_file_atomic(dest+"/config.json",base_codec::json_stringify(replay_config()).to_bytes()),"save config")
+  match stage_restore_copy(dest,ws,ORIGIN,gen,"s3:test",h.head,true,Map::new(),get,catalog=Some(view.cat)) {
+    Ok(_) => ()
+    Err((_,why)) => panic(why)
+  }
+  let _ = live_ok(builders_replica::take_back(shell,"/",dest,file,1700000002000.0))
+  let result = json_of(rw3_read_text(dest+"/replica/restored.json"))
+  debug_assert(jstr(result,"error") == "",jstr(result,"error"))
+  let dir = replay_uploads(dest,"chat:b",recipient_external)
+  let names = station_sys::read_dir(dir).unwrap_or([])
+  let restored = match sql_db::Db::attach(file) { Ok(d) => d; Err(e) => panic(e.message) }
+  let check = fn(sql : String) -> Bool {
+    match restored.first(sql,[]) { Ok(row) => row.is_some(); Err(e) => panic(e.message) }
+  }
+  if orphan {
+    debug_assert(!check("SELECT 1 FROM threads WHERE thread_ts='t-chat:a'") &&
+      !check("SELECT 1 FROM entries WHERE text='picture.png'"),"the old home head must not revive a thread held only by another workspace")
+  } else if !foreign.contains("chat:b") {
+    debug_assert(check("SELECT 1 FROM sessions WHERE key='chat:b' AND ws IS "+successor_ws),"restore preserves the recipient's stored ws")
+  }
+  if !inherit {
+    debug_assert(names.length() == 0 && station_sys::read_dir(replay_uploads(dest,"chat:aa",false)).unwrap_or([]).length() == 0,
+      "the staged picture cannot move across workspaces")
+    restored.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+    return
+  }
+  debug_assert(names.length() == 1 && rw3_read_bytes(dir+"/"+names[0]) == png,"only the shared picture")
+  debug_assert(check("SELECT 1 FROM sessions WHERE key='chat:b' AND conv='chat:b' AND (SELECT count(*) FROM sessions)=2"),"recipient owns conversation")
+  debug_assert(check("SELECT 1 FROM thread_sessions WHERE session='chat:aa' AND left_at IS NOT NULL"),"former member stays out")
+  debug_assert(check("SELECT 1 FROM entries e JOIN threads t ON e.thread=t.id WHERE t.home='chat:b' AND e.author='chat:a' AND e.text='picture.png' AND json_extract(e.attachments,'$[0].name')='picture.png' AND json_extract(e.attachments,'$[0].path')='"+dir+"/"+names[0]+"'"),"keep author and update path")
+  debug_assert(!check("SELECT 1 FROM entries WHERE text='private.txt'") && !check("SELECT 1 FROM sessions WHERE key='chat:a'"),"omit private data")
+  restored.close()
+  debug_assert(station_sys::lstat_raw(replay_uploads(dest,"chat:a",external)).is_none() && station_sys::lstat_raw(replay_uploads(dest,"chat:aa",false)).is_none(),"no uploads for former members")
+  for pair in [("chat:a",external),("chat:b",recipient_external)] {
+    let (key,outside) = pair
+    if outside { debug_assert(station_sys::read_dir(root+"/repo-"+key.slice(5,key.length())) == Some([]),"external workspace stays empty") }
+  }
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "Live replay restores a shared picture from an old head for local and external workspaces" {
+  for a in [false,true] { for b in [false,true] { replay_picture(a,b) } }
+}
+
+test "Live replay binds NULL to the old head workspace and preserves stored workspace values" {
+  replay_picture(false,true,departed_ws="NULL")
+  replay_picture(true,false,successor_ws="NULL")
+  replay_picture(false,true,departed_ws="''",inherit=false)
+  replay_picture(true,false,successor_ws="''",foreign=["chat:aa"],inherit=false)
+}
+
+test "Live replay does not move shared pictures across workspaces in an old head" {
+  replay_picture(false,true,foreign=["chat:b","chat:aa"],inherit=false)
+  replay_picture(true,false,foreign=["chat:a"],inherit=false)
+}
+
+test "Live replay drops a thread with only foreign links from the old home head" {
+  replay_picture(false,false,inherit=false,orphan=true)
+}
+
+test "Replica export retires, republishes and removes a thread across workspaces" {
+  let (_,root) = rw3_tmp("shared-reentry")
+  debug_assert(host_native::acquire_shell(root),"acquire shell")
+  let shell = builders_core::ShellClient::new()
+  let files = builders_replica::Files::new(shell,"/")
+  let db = rw3_open_db(root+"/stillfail.db")
+  let thread = rw3_insert_chat(db,root,"chat:a",None,2)
+  let tid = thread.to_string()
+  let _ = rw3_insert_chat(db,root,"chat:b",Some(RW3_OTHER),0)
+  let members = "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES("+tid+","
+  cb_run(db,members+"'chat:b','chat',1)")
+  cb_run(db,"INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES("+tid+",1,'historic-letter','agent','chat:a','historic letter',1,'{}')")
+  cb_run(db,"INSERT INTO reads(viewer,thread,n,at) VALUES('p@x',"+tid+",2,10)")
+  let image = "picture from the home member"
+  let uploads = replay_uploads(root,"chat:a",false)
+  let picture = uploads+"/a.png"
+  debug_assert(station_sys::mkdir_p(uploads) && station_sys::write_file_atomic(picture,image.to_bytes()),"write the managed attachment")
+  let hash = crypto::sha256_hex(image.to_bytes())
+  cb_run(db,"UPDATE entries SET attachments=json_array(json_object('path','"+picture+"')) WHERE thread="+tid+" AND n=1")
+  let rep = root+"/replica"
+  let exp = live_ok(builders_replica::Exporter::new(shell,"/",root+"/stillfail.db",rep,root,ORIGIN,fn() { 1700000000000.0 }))
+  rw7_ask_places(exp,rw3_places([(RW3_HOME,"Home"),(RW3_OTHER,"Other")]))
+  let records = fn(head : js_json::JValue, ws : String) -> Map[String,Int] {
+    let dir = rep+"/own/"+ws+"/"+rw3_jstr(head,"gen")
+    live_ok(builders_replica::Folded::with_open(files,root+"/check-fold.db",fn(fold) {
+      for item in rw3_jarr(head,"batches") {
+        let name = match item { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => panic("batch name") }
+        for line in builders_replica::batch_lines(files,dir+"/log/"+name)? { fold.apply(line)? }
+      }
+      let rows : Map[String,Int] = Map::new()
+      fold.each_row(fn(line) {
+        let item = js_json::parse(line)?
+        if let Some(row) = rw3_jget(item,"row") {
+          let table = rw3_jstr(item,"r")
+          let key = if table == "threads" { "id" } else { "thread" }
+          if rw3_jnum(row,key) == thread.to_double() {
+            rows.set(table,rows.get(table).unwrap_or(0)+1)
+          }
+        }
+        Ok(())
+      })?
+      Ok(rows)
+    }))
+  }
+  let initial = rw7_drain_bounded(exp,rw3_nothing_told())
+  let before = rw7_head(initial,RW3_HOME)
+  let prior_other = rw7_head(initial,RW3_OTHER)
+  debug_assert(records(before,RW3_HOME).get("entries") == Some(2) && records(prior_other,RW3_OTHER).get("entries") == Some(2),"both heads hold the history")
+  debug_assert(rw7_head_hashes(before).contains(hash) && !rw7_head_hashes(prior_other).contains(hash),"only home holds the picture")
+  let changed = builders_replica::jval_set(rw3_nothing_told(),"threads",js_json::JValue::Arr([js_json::JValue::Num(thread.to_double())]))
+  cb_run(db,"DELETE FROM thread_sessions WHERE session='chat:a'; DELETE FROM sessions WHERE key='chat:a'")
+  let departed = builders_replica::jval_set(changed,"removedSessions",js_json::JValue::Arr([
+    live_ok(js_json::parse("{\"key\":\"chat:a\",\"ws\":null}")),
+  ]))
+  let after = rw7_drain_bounded(exp,departed)
+  let home = rw7_head(after,RW3_HOME)
+  let other = rw7_head(after,RW3_OTHER)
+  debug_assert(records(home,RW3_HOME).length() == 0 && !rw7_head_hashes(home).contains(hash) &&
+    rw3_jnum(home,"chats") < rw3_jnum(before,"chats"),"the workspace that lost its last member retires the thread and picture")
+  debug_assert(records(other,RW3_OTHER).get("entries") == Some(2) &&
+    rw3_jnum(other,"chats") == rw3_jnum(prior_other,"chats") &&
+    !rw7_head_hashes(other).contains(hash),"the retained workspace keeps its chat and never gains the picture")
+  let own = rw3_insert_chat(db,root,"chat:c",Some(RW3_HOME),0).to_string()
+  cb_run(db,"DELETE FROM thread_sessions WHERE thread="+own+"; DELETE FROM threads WHERE id="+own)
+  cb_run(db,members+"'chat:c','chat',2)")
+  let joined = rw7_head(rw7_drain_bounded(exp,changed),RW3_HOME)
+  let rows = records(joined,RW3_HOME)
+  debug_assert(rows.get("threads") == Some(1) && rows.get("thread_sessions") == Some(2) &&
+    rows.get("entries") == Some(2) && rows.get("letters") == Some(1) && rows.get("reads") == Some(1),
+    "reentry republishes unchanged thread rows, links, marks and history")
+  debug_assert(!rw7_head_hashes(joined).contains(hash),"reentry cannot recover a file from the departed member")
+  cb_run(db,"DELETE FROM entries WHERE thread="+tid+"; DELETE FROM letters WHERE thread="+tid+"; DELETE FROM reads WHERE thread="+tid+
+    "; DELETE FROM thread_sessions WHERE thread="+tid+"; DELETE FROM threads WHERE id="+tid)
+  let removed = builders_replica::jval_set(rw3_nothing_told(),"removedThreads",js_json::JValue::Arr([
+    live_ok(js_json::parse("{\"id\":"+tid+",\"ws\":\""+RW3_HOME+"\"}")),
+  ]))
+  let gone = rw7_drain_bounded(exp,removed)
+  debug_assert(records(rw7_head(gone,RW3_HOME),RW3_HOME).length() == 0 &&
+    records(rw7_head(gone,RW3_OTHER),RW3_OTHER).length() == 0,"a named removal retires the thread in every workspace that holds it")
+  exp.close()
+  db.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "Replica export limits shared-thread files to their workspace in both export orders" {
+  for reverse in [false,true] {
+    let (_,root) = rw3_tmp("workspace-export")
+    debug_assert(host_native::acquire_shell(root),"acquire shell")
+    let shell = builders_core::ShellClient::new()
+    let files = builders_replica::Files::new(shell,"/")
+    let db = rw3_open_db(root+"/stillfail.db")
+    let a = rw3_insert_chat(db,root,"chat:a",None,1)
+    let _ = rw3_insert_chat(db,root,"chat:b",Some(RW3_OTHER),0)
+    let _ = rw3_insert_chat(db,root,"chat:external",Some(""),0)
+    cb_run(db,"INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES("+a.to_string()+",'chat:b','chat',1),("+a.to_string()+",'chat:external','chat',1)")
+    let repo = root+"/repo"
+    debug_assert(station_sys::mkdir_p(repo),"create external workspace")
+    cb_run(db,"UPDATE sessions SET workspace='"+repo+"' WHERE key='chat:external'")
+    let scopes = [(RW3_HOME,"chat:a",false),(RW3_OTHER,"chat:b",false),("","chat:external",true)]
+    let paths : Array[String] = []
+    let hashes : Map[String,String] = Map::new()
+    for member in scopes {
+      let (ws,key,external) = member
+      let uploads = replay_uploads(root,key,external)
+      let path = uploads+"/picture.png"
+      debug_assert(station_sys::mkdir_p(uploads) && station_sys::write_file_atomic(path,key.to_bytes()),"create upload")
+      paths.push(path)
+      hashes.set(crypto::sha256_hex(key.to_bytes()),ws)
+    }
+    let attachments = "json_array(json_object('path','"+paths[0]+"'),json_object('path','"+paths[1]+"'),json_object('path','"+paths[2]+"'))"
+    cb_run(db,"UPDATE entries SET text='shared message',attachments="+attachments+" WHERE thread="+a.to_string())
+    let rep = root+"/replica"
+    let exp = live_ok(builders_replica::Exporter::new(shell,"/",root+"/stillfail.db",rep,root,ORIGIN,fn() { 1700000000000.0 }))
+    let both = [(RW3_HOME,"Home"),(RW3_OTHER,"Other")]
+    rw7_ask_places(exp,rw3_places(if reverse { [both[1],both[0]] } else { both }))
+    let out = rw7_drain_bounded(exp,rw3_nothing_told())
+    for ws in [RW3_HOME,RW3_OTHER] {
+      let head = rw7_head(out,ws)
+      let names = rw7_head_hashes(head)
+      debug_assert(names.length() == 1,"only the workspace's attachment hashes, excluding the explicit empty workspace")
+      for hash in names { debug_assert(hashes.get(hash) == Some(ws),"a foreign attachment hash is absent") }
+      let mut saw_message = false
+      let mut records = 0
+      for batch in rw3_jarr(head,"batches") {
+        let name = match batch { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => panic("batch name") }
+        let path = rep+"/own/"+ws+"/"+rw3_jstr(head,"gen")+"/log/"+name
+        for line in live_ok(builders_replica::batch_lines(files,path)) {
+          let item = live_ok(js_json::parse(line))
+          let hash = rw3_jstr(item,"file")
+          if hash != "" {
+            debug_assert(hashes.get(hash) == Some(ws),"file record stays in its workspace")
+            records += 1
+          }
+          match rw3_jget(item,"row") {
+            Some(row) if rw3_jstr(row,"text") == "shared message" => {
+              saw_message = true
+              for attachment in paths {
+                debug_assert(rw3_jstr(row,"attachments").contains(attachment),"message keeps the attachment metadata")
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      debug_assert(saw_message && records == names.length(),"export the message and only its local file records")
+    }
+    exp.close()
+    db.close()
+    host_native::release_shell()
+    brd_rm_rf(root)
+  }
+}
+
+fn replay_preview_log(files : builders_replica::Files, rep : String, ws : String, head : js_json::JValue) -> String {
+  let lines : Array[String] = []
+  let prefix = rep+"/own/"+ws+"/"+rw3_jstr(head,"gen")+"/log/"
+  for batch in rw3_jarr(head,"batches") {
+    let name = match batch {
+      js_json::JValue::Str(u) => js_json::sanitize_str(u)
+      _ => panic("batch name")
+    }
+    for line in live_ok(builders_replica::batch_lines(files,prefix+name)) { lines.push(line) }
+  }
+  lines.join("\n")
+}
+
+fn replay_preview_upload(root : String, key : String, name : String, text : String) -> (String,String) {
+  let dir = replay_uploads(root,key,false)
+  let file = dir+"/"+name
+  debug_assert(station_sys::mkdir_p(dir) && station_sys::write_file_atomic(file,text.to_bytes()),"write preview attachment")
+  (file,text)
+}
+
+fn replay_preview_attachments(items : Array[(String,String)]) -> String {
+  let fields : Array[String] = []
+  for pair in items {
+    let (path,preview) = pair
+    fields.push("json_object('path','"+path+"','inlinePreview','"+preview+"')")
+  }
+  "json_array("+fields.join(",")+")"
+}
+
+fn replay_preview_head(head : js_json::JValue) -> station_replica::Head {
+  match station_replica::as_head(json_of(js_json::stringify(head))) {
+    Some(value) => value
+    None => panic("missing preview head")
+  }
+}
+
+fn replay_legacy_previews(shell : builders_core::ShellClient, src : String, head : station_replica::Head,
+  text : String, attachments : String) -> station_replica::Head {
+  replay_rewrite_batches(shell,src,head,fn(item) {
+    match rw3_jget(item,"row") {
+      Some(row) if rw3_jstr(item,"r") == "entries" && rw3_jstr(row,"text") == text => {
+        let changed = builders_replica::jval_set(row,"attachments",builders_replica::jval_str(attachments))
+        Some(builders_replica::jval_set(item,"row",changed))
+      }
+      _ => None
+    }
+  },1)
+}
+
+fn replay_preview_json(items : Array[(String,String)]) -> String {
+  let values : Array[js_json::JValue] = []
+  for pair in items {
+    let (path,text) = pair
+    values.push(builders_replica::jval_obj([
+      ("path",builders_replica::jval_str(path)),("inlinePreview",builders_replica::jval_str(text)),
+    ]))
+  }
+  values.push(builders_replica::jval_obj([("inlinePreview",builders_replica::jval_str("preview-source-no-path"))]))
+  js_json::stringify(js_json::JValue::Arr(values))
+}
+
+test "Replica preview restore scrubs unauthorized and empty attachment paths from an old head" {
+  let (_,root) = rw3_tmp("preview-restore")
+  let src = root+"/src"
+  let dest = root+"/dest"
+  debug_assert(station_sys::mkdir_p(src) && station_sys::mkdir_p(dest) && host_native::acquire_shell(src),"create stations")
+  let shell = builders_core::ShellClient::new()
+  let db = rw3_open_db(src+"/stillfail.db")
+  let thread = rw3_insert_chat(db,src,"chat:b",None,1).to_string()
+  let b = replay_preview_upload(src,"chat:b","local.html","preview-source-b")
+  let foreign = replay_uploads(src,"chat:a",false)+"/foreign.html"
+  let text = "legacy preview message"
+  cb_run(db,"UPDATE entries SET text='"+text+"',attachments="+replay_preview_attachments([b])+" WHERE thread="+thread)
+  let rep = src+"/replica"
+  let exp = live_ok(builders_replica::Exporter::new(shell,"/",src+"/stillfail.db",rep,src,ORIGIN,fn() { 1700000000000.0 }))
+  rw7_ask_places(exp,rw3_places([(RW3_HOME,"Home")]))
+  let initial = replay_preview_head(rw7_head(rw7_drain_bounded(exp,rw3_nothing_told()),RW3_HOME))
+  let old = replay_legacy_previews(shell,src,initial,text,replay_preview_json([(foreign,"preview-source-a"),b,("","preview-source-empty")]))
+  exp.close()
+  db.close()
+  let target_db = dest+"/stillfail.db"
+  rw3_open_db(target_db).close()
+  let log = rep+"/own/"+RW3_HOME+"/"+old.gen+"/log/"
+  let get = fn(gen : String,name : String) -> Result[Option[Bytes],(String,String)] {
+    if gen != "" { Ok(Some(rw3_read_bytes(log+name))) }
+    else if name == crypto::sha256_hex(b.1.to_bytes()) { Ok(Some(b.1.to_bytes())) }
+    else { Ok(None) }
+  }
+  match stage_restore_copy(dest,RW3_HOME,ORIGIN,old.gen,"peer",old,true,Map::new(),get) {
+    Ok(_) => ()
+    Err((_,why)) => panic(why)
+  }
+  let _ = live_ok(builders_replica::take_back(shell,"/",dest,target_db,1700000002000.0))
+  let restored = rw3_open_db(target_db)
+  let rows = match restored.all("SELECT attachments FROM entries WHERE text=?", [base_codec::json_str(text)]) {
+    Ok(rows) => rows
+    Err(e) => panic(e.message)
+  }
+  debug_assert(rows.length() == 1,"restore the old message")
+  let value = match rows[0].get("attachments") {
+    Some(base_codec::Json::Str(raw)) => raw
+    _ => panic("restored attachments are missing")
+  }
+  let parsed = match live_ok(js_json::parse(value)) {
+    js_json::JValue::Arr(items) => items
+    _ => panic("expected restored attachments")
+  }
+  debug_assert(parsed.length() == 4 && rw3_jstr(parsed[0],"path") == "","restore clears the unauthorized path")
+  let valid = replay_uploads(dest,"chat:b",false)+"/local.html"
+  debug_assert(rw3_jstr(parsed[1],"path") == valid && rw3_jstr(parsed[1],"inlinePreview") == b.1 &&
+    rw3_read_bytes(valid) == b.1.to_bytes(),"restore keeps the local attachment and its source")
+  let foreign_leaks = rw3_jget(parsed[0],"inlinePreview").is_some()
+  let empty_leaks = rw3_jget(parsed[2],"inlinePreview").is_some()
+  let missing_leaks = rw3_jget(parsed[3],"inlinePreview").is_some()
+  restored.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+  debug_assert(!foreign_leaks && !empty_leaks && !missing_leaks,"old head preview must vanish with a stripped, empty, or absent path, got "+
+    foreign_leaks.to_string()+"/"+empty_leaks.to_string()+"/"+missing_leaks.to_string())
+}
+
+test "Replica replay drops only the departed workspace preview after cold eviction" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let root = rig.root
+  let (_,_,wa) = rig.add_archived("sa",1L,1000L,"sid-a")
+  let (_,_,wb) = rig.add_archived("sb",2L,1000L,"sid-b")
+  cb_run(db,"UPDATE sessions SET ws=CASE key WHEN 'sa' THEN 'ws-home' ELSE 'ws' END")
+  cb_run(db,"INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'sb','cl',1)")
+  let a = (wa+"/uploads/a.html","source-from-a")
+  let b = (wb+"/uploads/b.html","source-from-b")
+  for item in [a,b] {
+    debug_assert(station_sys::write_file_atomic(item.0,item.1.to_bytes()),"write preview attachment")
+  }
+  cb_run(db,"INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES"+
+    "(1,3,'m3','message','agent','sa','shared middle',"+replay_preview_attachments([a,b])+",3),"+
+    "(1,4,'m4','message','agent','sb','shared tail','[]',4)")
+  debug_assert(host_native::acquire_shell(root),"acquire shell")
+  let shell = builders_core::ShellClient::new()
+  let files = builders_replica::Files::new(shell,"/")
+  let rep = root+"/replica"
+  let exp = live_ok(builders_replica::Exporter::new(shell,"/",root+"/stillfail.db",rep,root,ORIGIN,fn() { 1700000000000.0 }))
+  rw7_ask_places(exp,rw3_places([(RW3_HOME,"Home"),("ws","Other")]))
+  let before = rw7_head(rw7_drain_bounded(exp,rw3_nothing_told()),"ws")
+  let old = replay_preview_log(files,rep,"ws",before)
+  debug_assert(old.contains(a.1) && old.contains(b.1) && old.contains("shared tail"),"B starts with both previews and the tail")
+
+  // The archive evicts the middle row before Live replays the deletion.
+  let now = 1000L + 20L * CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  let st = station_store::Store::{ db:db, path:root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false }
+  debug_assert(st.delete_session("sa",now=now,apply_uploads=Some(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+    t.exec("UPDATE entries SET attachments=json_remove(json_set(attachments,'$[0].path',''),'$[0].inlinePreview') WHERE thread=1 AND n=3")
+  })).unwrap_or(false),"delete A and detach its upload")
+  let result = live_ok(rig.cloud().upkeep(db,now))
+  debug_assert(result.sealed == 1 && result.evicted == 1,"seal and evict B")
+  debug_assert(cb_count(db,"SELECT COUNT(*) AS c FROM entries WHERE thread=1 AND n<4") == 0 &&
+    cb_count(db,"SELECT COUNT(*) AS c FROM entries WHERE thread=1 AND n=4") == 1,"only the tail remains for replay")
+
+  let told = live_ok(js_json::parse("{\"threads\":[1],\"removedSessions\":[{\"key\":\"sa\",\"ws\":\"ws-home\"}]}"))
+  let after = rw7_head(rw7_drain_bounded(exp,told),"ws")
+  let log = replay_preview_log(files,rep,"ws",after)
+  debug_assert(rw3_jstr(after,"gen") == rw3_jstr(before,"gen") && rw3_jnum(after,"to") > rw3_jnum(before,"to") &&
+    rw3_jarr(after,"batches").length() == 1,"fold the active generation")
+  debug_assert(log.contains("shared middle") && log.contains(b.1) && log.contains("shared tail"),"keep the old row and B's preview")
+  exp.close()
+  db.close()
+  host_native::release_shell()
+  ca_cleanup(root)
+  debug_assert(!log.contains(a.1),"no active batch keeps A's preview after eviction")
+}
+
+test "Replica replay retires a foreign file from the same old head" {
+  let (_,root) = rw3_tmp("scope-fold")
+  let src = root+"/src"
+  debug_assert(station_sys::mkdir_p(src) && host_native::acquire_shell(src),"acquire shell")
+  let shell = builders_core::ShellClient::new()
+  let files = builders_replica::Files::new(shell,"/")
+  let db = rw3_open_db(src+"/stillfail.db")
+  let thread = rw3_insert_chat(db,src,"chat:a",Some(RW3_OTHER),1).to_string()
+  let _ = rw3_insert_chat(db,src,"chat:b",Some(RW3_OTHER),0)
+  let _ = rw3_insert_chat(db,src,"chat:leaving",Some(RW3_OTHER),0)
+  let alias = rw3_insert_chat(db,src,"chat:alias",Some(RW3_OTHER),1).to_string()
+  let _ = rw3_insert_chat(db,src,"chat:repo",Some(RW3_OTHER),0)
+  let _ = rw3_insert_chat(db,src,"chat:external",Some(RW3_OTHER),0)
+  let members = "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES"
+  cb_run(db,members+"("+thread+",'chat:b','chat',1),("+thread+",'chat:leaving','chat',1),("+thread+",'chat:repo','chat',1),("+thread+",'chat:external','chat',1),("+alias+",'chat:leaving','chat',1)")
+  cb_run(db,"UPDATE sessions SET workspace=(SELECT workspace FROM sessions WHERE key='chat:a') WHERE key='chat:alias'")
+  let repo = root+"/repo"
+  debug_assert(station_sys::mkdir_p(repo),"create a shared repository")
+  cb_run(db,"UPDATE sessions SET workspace='"+repo+"' WHERE key IN ('chat:repo','chat:external')")
+  let a_dir = replay_uploads(src,"chat:a",false)
+  let b_dir = replay_uploads(src,"chat:b",false)
+  let a = a_dir+"/foreign.txt"
+  let b = b_dir+"/local.txt"
+  let shared = a_dir+"/shared.txt"
+  let named = repo+"/shared.txt"
+  let tag_dir = replay_uploads(src,"chat:external",true)
+  let tagged = tag_dir+"/private.txt"
+  let old_duplicate = a_dir+"/duplicate.txt"
+  debug_assert(station_sys::mkdir_p(a_dir) && station_sys::mkdir_p(b_dir) && station_sys::mkdir_p(tag_dir),"create uploads")
+  debug_assert(station_sys::write_file_atomic(a,"foreign".to_bytes()) && station_sys::write_file_atomic(b,"local".to_bytes()),"write attachments")
+  debug_assert(station_sys::write_file_atomic(shared,"shared".to_bytes()) &&
+    station_sys::write_file_atomic(named,"repository".to_bytes()) &&
+    station_sys::write_file_atomic(tagged,"tag".to_bytes()) &&
+    station_sys::write_file_atomic(old_duplicate,"local".to_bytes()),"write shared and duplicate attachments")
+  let a_hash = crypto::sha256_hex("foreign".to_bytes())
+  let b_hash = crypto::sha256_hex("local".to_bytes())
+  let attached = fn(tid : String, paths : Array[String]) {
+    let sql : Array[String] = []
+    for path in paths { sql.push("json_object('path','"+path+"')") }
+    cb_run(db,"UPDATE entries SET attachments=json_array("+sql.join(",")+") WHERE thread="+tid)
+  }
+  attached(thread,[a,b,shared,named,tagged,old_duplicate])
+  attached(alias,[shared])
+  let rep = src+"/replica"
+  let exp = live_ok(builders_replica::Exporter::new(shell,"/",src+"/stillfail.db",rep,src,ORIGIN,fn() { 1700000000000.0 }))
+  rw7_ask_places(exp,rw3_places([(RW3_HOME,"Home"),(RW3_OTHER,"Other")]))
+  let initial = rw7_head(rw7_drain_bounded(exp,rw3_nothing_told()),RW3_OTHER)
+  debug_assert(rw7_head_hashes(initial).contains(a_hash) && rw7_head_hashes(initial).contains(b_hash),"seed the two formerly local file records")
+  cb_run(db,"UPDATE sessions SET ws=NULL WHERE key IN ('chat:a','chat:external')")
+  cb_run(db,"DELETE FROM thread_sessions WHERE thread IN ("+thread+","+alias+") AND session='chat:leaving'")
+  debug_assert(station_sys::unlink(b),"the local source is temporarily missing")
+  let told = builders_replica::jval_set(rw3_nothing_told(),"threads",js_json::JValue::Arr([
+    live_ok(js_json::parse(thread)),
+    live_ok(js_json::parse(alias)),
+  ]))
+  let pass = rw7_drain_bounded(exp,told)
+  let head = rw7_head(pass,RW3_OTHER)
+  let gen = rw3_jstr(head,"gen")
+  let batches = rw3_jarr(head,"batches")
+  debug_assert(gen == rw3_jstr(initial,"gen") && rw3_jstr(head,"workspace") == RW3_OTHER,"refold the same generation")
+  debug_assert(batches.length() == 1,"a full fold produces a single replacement batch")
+  let batch = match batches[0] { js_json::JValue::Str(u) => js_json::sanitize_str(u); _ => panic("batch name") }
+  let records : Map[String,String] = Map::new()
+  let mut metadata = false
+  for line in live_ok(builders_replica::batch_lines(files,rep+"/own/"+RW3_OTHER+"/"+gen+"/log/"+batch)) {
+    let item = live_ok(js_json::parse(line))
+    if rw3_jstr(item,"file") != "" { records.set(rw3_jstr(item,"path"),rw3_jstr(item,"file")) }
+    match rw3_jget(item,"row") {
+      Some(row) if rw3_jstr(row,"attachments").contains(a) => metadata = true
+      _ => ()
+    }
+  }
+  debug_assert(metadata && records.get(b) == Some(b_hash) && rw7_head_hashes(head).contains(b_hash),"preserve metadata and the temporarily missing local file")
+  debug_assert(records.contains(shared) && records.contains(named),"keep the same path used by a local thread and keep a repository file")
+  debug_assert(!records.contains(tagged) && !rw7_head_hashes(head).contains(crypto::sha256_hex("tag".to_bytes())),"retire a foreign session's private upload tag")
+  debug_assert(!records.contains(old_duplicate),"retire a foreign path even when a local path shares its hash")
+  let foreign_hash = rw7_head_hashes(head).contains(a_hash)
+  debug_assert(!foreign_hash && !records.contains(a),"foreign path after whole replay, head="+foreign_hash.to_string()+", file="+records.contains(a).to_string()+", rows="+rw3_jnum(pass,"read").to_string())
+  cb_run(db,"UPDATE sessions SET ws='"+RW3_OTHER+"' WHERE key='chat:a'")
+  cb_run(db,"INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,attachments,at) VALUES("+thread+",2,'reattached','message','person','p@x','reattached',json_array(json_object('path','"+a+"')),2)")
+  let rejoined = rw7_head(rw7_drain_bounded(exp,rw3_nothing_told()),RW3_OTHER)
+  debug_assert(rw7_head_hashes(rejoined).contains(a_hash),"the removed sent record permits a later authorized append")
+  exp.close()
+  db.close()
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "Live replay removes the last transcript after a failed delete and a restart" {
+  let (_,root) = rw3_tmp("last-live")
+  let file = root+"/stillfail.db"
+  let bucket = CaBucket::new()
+  let t = test_s3_target()
+  let objects = bucket.objects_in(t.bucket)
+  let send = bucket.send(t.bucket)
+  let now = fn() -> Int64 { 1700000000000L }
+  let logs = root+"/replica/own/w1/"+GEN+"/log"
+  debug_assert(station_sys::mkdir_p(logs) && station_sys::write_file_atomic(logs+"/"+S3_BATCH,"log".to_bytes()),"write batch")
+  let chunk = "last transcript".to_bytes()
+  let hash = crypto::sha256_hex(chunk)
+  let paths : Map[String,String] = Map::new()
+  paths.set(hash,root+"/"+hash)
+  debug_assert(station_sys::write_file_atomic(paths[hash],chunk),"write transcript")
+  let tf : Map[String,Int64] = Map::new()
+  tf.set(hash,chunk.length().to_int64())
+  let first = station_replica::Head::{..test_head(2L,[S3_BATCH],Map::new()),transcript_files:Some(tf)}
+  let empty = station_replica::Head::{..test_head(3L,[],Map::new()),chats:0,messages:0}
+  let publish = fn(client : station_replica::S3Client, head : station_replica::Head) -> Result[Int,String] {
+    let db = rw3_open_db(file)
+    let open = fn() { replay_catalog(db,client) }
+    let result = live_publish(replay_level(client),root,head,open,fn(_) { Ok(paths) },fn(_) { () },head.chats == 0,fn(_) { () },None,"",fn(_) { () })
+    db.close()
+    result
+  }
+  let mut reject = false
+  let mut failed = false
+  let client = station_replica::S3Client::new(t,now,fn(method,url,headers,body) {
+    if reject && method == "POST" && body.to_string().contains("/objects/cas/") {
+      failed = true
+      return test_s3_reply(200,"<DeleteResult></DeleteResult>".to_bytes())
+    }
+    send(method,url,headers,body)
+  })
+  let count = fn(kind : String) -> Int {
+    let mut n = 0
+    for key in objects.keys() { if key.contains("/objects/"+kind+"/") { n += 1 } }
+    n
+  }
+  debug_assert(live_ok(publish(client,first)) == 0 && count("cas") == 1 && count("log") == 1,"published transcript")
+  reject = true
+  debug_assert(publish(client,empty).is_err() && failed && count("cas") == 1,"retain the unacknowledged deletion")
+  // Only the bucket and the on-disk catalog pin survive this restart.
+  let next = station_replica::S3Client::new(t,now,bucket.send(t.bucket))
+  debug_assert(live_ok(publish(next,empty)) == 0 && count("cas") == 0 && count("log") == 0,"retry the deletion")
+  let (_,saved) = live_ok(live_restore(next,"w1",ORIGIN,GEN))
+  debug_assert(saved.head.to == 3L && saved.head.batches.length() == 0 && saved.chunks.length() == 0,"no live transcript")
+  brd_rm_rf(root)
+}
+
+test "an old cold snapshot follows the shared upload after archive cleanup" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let cloud = rig.cloud()
+  let (_, src, _) = rig.add_archived("sa",1L,1000L,"sid-a")
+  let (_, _, wb) = rig.add_archived("sb",2L,1000L,"sid-b")
+  cb_run(db,"UPDATE sessions SET conv='sa' WHERE key='sb'")
+  cb_run(db,"INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'sb','cl',1)")
+  cb_run(db,"UPDATE entries SET attachments=json_array(json_object('path','"+src+"')) WHERE thread=1")
+  cb_run(db,"INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) VALUES(1,1,'1','agent','sa','pic',1,'{}',json_array(json_object('path','"+src+"')))")
+  let now = 1000L + 20L * CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  debug_assert(live_ok(cloud.upkeep(db, now)).evicted == 1,"cold pair")
+  let file = rig.root + "/before.db"
+  cb_run(db,"VACUUM INTO '"+file+"'")
+  let cfg = (cloud.cfg.backup)()
+  let previous = cloud_delete_routes()
+  let routes = Some(delete_routes(CA_ORIGIN,"ws",[],cfg))
+  publish_delete_routes(routes)
+  let st = station_store::Store::{ db:db, path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false }
+  let dest = wb + "/uploads/moved.png"
+  let transfer = station_store::UploadTransfer::{thread:1L,from:src,to:dest,owner:"sb"}
+  debug_assert(st.delete_session("sa",routes=routes,now=now,transfers=[transfer]).unwrap_or(false),"remove original owner")
+  debug_assert(live_ok(cloud.drain_delete_queue(db)) == 1,"publish")
+  live_ok(cloud.compact(db,now,true,workspace="ws"))
+  let rb = ca_receipt(rig,"sb")
+  let (cat,text) = ca_published(cloud,rb)
+  let m = live_ok(cat.manifest(rb.manifest_key,text))
+  debug_assert(m.members == ["sb"] && m.threads.contains(1L),"shared thread survived")
+  let mut found = false
+  for a in m.attachments { if a.session == "sb" && a.name == "moved.png" { found = true } }
+  debug_assert(found && station_sys::lstat_raw(dest).is_none(),"only the rewritten backup has the file")
+  let snap = match sql_db::Db::attach(file) { Ok(d) => d; Err(e) => panic(e.message) }
+  let tasks : Array[station_store::CloudReplay] = []
+  let unbind = live_ok(bind_cloud_replay(snap,fn(item : station_store::CloudReplay) -> Bool { tasks.push(item); true }))
+  debug_assert(cloud.catalog(snap,cfg.s3[0],"ws",CA_ORIGIN).is_err() && tasks.length() == 1 && tasks[0].key == "sa","real pending replay")
+  let check = fn(path : String) -> Unit {
+    for table in ["entries","letters"] {
+      let query = "SELECT 1 FROM " + table + " WHERE thread=1 AND author='sa' AND json_extract(attachments,'$[0].path')=?"
+      debug_assert(snap.first(query,[base_codec::json_str(path)]) is Ok(Some(_)),"retained " + table)
+    }
+  }
+  check(src)
+  let bring = fn() -> Result[Unit,String] {
+    cloud_bring_back(rig.root,CA_ORIGIN,snap,cfg.s3,rig.bucket.send("kept"),now,"sa",true,true,replay_key="sa")
+  }
+  debug_assert(cloud_bring_back(rig.root,CA_ORIGIN,snap,cfg.s3,rig.bucket.send("kept"),now,"sa",true,true).is_err(),"ordinary reads stay separate")
+  let before = match station_store::cloud_receipts(snap,"sa") { Ok(list) => list[0]; Err(e) => panic(e.message) }
+  let reject_changed = fn(sql : String, value : base_codec::Json, original : base_codec::Json) -> Unit {
+    debug_assert(snap.run(sql,[value]).is_ok(),"change snapshot")
+    debug_assert(bring().is_err() && station_sys::lstat_raw(dest).is_none(),"reject changed snapshot")
+    check(src)
+    debug_assert(snap.run(sql,[original]).is_ok(),"restore snapshot")
+  }
+  reject_changed("UPDATE sessions SET created_at=? WHERE key='sb'",base_codec::json_int(2),base_codec::json_int(1))
+  reject_changed("UPDATE cloud_archives SET manifest_sha256=?",base_codec::json_str("wrong"),base_codec::json_str(before.manifest_sha256))
+  reject_changed("UPDATE cloud_archives SET target_scope=?",base_codec::json_str("wrong"),base_codec::json_str(live_ok(receipt_target_scope(snap,before))))
+  live_ok(bring())
+  debug_assert(station_sys::read_file_strict(dest).unwrap_or(Bytes::new(0)).to_string()=="a picture","image back")
+  check(dest)
+  let local = station_store::Store::{ db:snap, path:file, schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false }
+  debug_assert(local.delete_session("sa",routes=routes,replay=Some(tasks[0]),now=now).unwrap_or(false),"finish the replay")
+  check(dest)
+  finish_cloud_replay(tasks[0])
+  debug_assert(cloud.catalog(snap,cfg.s3[0],"ws",CA_ORIGIN).is_ok(),"replay advances after commit")
+  unbind()
+  publish_delete_routes(previous)
+  snap.close()
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "a cold snapshot keeps the shared upload after two separate deletion pages" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let cloud = rig.cloud()
+  let (_, src, _) = rig.add_archived("sa", 1L, 1000L, "sid-a")
+  let (_, unused_b, wb) = rig.add_archived("sb", 2L, 1000L, "sid-b")
+  let (_, unused_c, wc) = rig.add_archived("sc", 3L, 1000L, "sid-c")
+  for path in [unused_b, unused_c] { debug_assert(station_sys::unlink(path), "only the shared upload is sealed") }
+  cb_run(db, "UPDATE sessions SET conv='sa'; UPDATE threads SET home='sa' WHERE id=1;" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'sb','cl',1),(1,'sc','cl',1)")
+  cb_run(db, "UPDATE entries SET attachments=json_array(json_object('path','" + src + "')) WHERE thread=1 AND n=2")
+  cb_run(db, "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) VALUES(1,1,'1','agent','sa','pic',1,'{}',json_array(json_object('path','" + src + "')))")
+  let now = 1000L + 20L * CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  debug_assert(live_ok(cloud.upkeep(db, now)).evicted == 1, "cold trio")
+  let receipt = ca_receipt(rig, "sa")
+  let (before, text) = ca_published(cloud, receipt)
+  let original = live_ok(before.manifest(receipt.manifest_key, text))
+  debug_assert(original.members == ["sa", "sb", "sc"] && original.attachments.length() == 1, "original membership and upload")
+  let original_pack = ca_archived_object(before, original.chat_key)
+  debug_assert(rig.bucket.objects.contains(original_pack), "the old chat was stored")
+  let file = rig.root + "/before.db"
+  cb_run(db, "VACUUM INTO '" + file + "'")
+
+  let cfg = (cloud.cfg.backup)()
+  let previous = cloud_delete_routes()
+  let routes = Some(delete_routes(CA_ORIGIN, "ws", [], cfg))
+  publish_delete_routes(routes)
+  let st = station_store::Store::{ db: db, path: rig.root + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  let mid = wb + "/uploads/via-b.png"
+  let dest = wc + "/uploads/at-c.png"
+  for step in [("sa", src, mid, "sb"), ("sb", mid, dest, "sc")] {
+    let (key, from, to, owner) = step
+    let transfer = station_store::UploadTransfer::{ thread: 1L, from: from, to: to, owner: owner }
+    debug_assert(st.delete_session(key, routes=routes, now=now, transfers=[transfer]).unwrap_or(false), "remove " + key)
+    debug_assert(live_ok(cloud.drain_delete_queue(db)) == 1, "publish " + key + " on its own page")
+  }
+  live_ok(cloud.compact(db, now, true, workspace="ws"))
+  let (cat, after) = ca_published(cloud, ca_receipt(rig, "sc"))
+  let m = live_ok(cat.manifest(receipt.manifest_key, after))
+  debug_assert(m.members == ["sc"] && m.conversation_key == "sc", "C is the surviving owner")
+  debug_assert(m.attachments.length() == 1 && m.attachments[0].session == "sc" && m.attachments[0].name == "at-c.png", "one attachment owned by C")
+  debug_assert(m.attachments[0].sha256 == crypto::sha256_hex("a picture".to_bytes()), "the attachment keeps its content hash")
+  debug_assert(!rig.bucket.objects.contains(original_pack), "the old chat bundle is gone")
+  let pages : Array[Array[String]] = []
+  let pin = match before.state { Some(s) => Some(s.pin); None => panic("initial fence") }
+  let _ = live_ok(catalog_s3(cat.fence.read(pin, fn(events) {
+    let tags : Array[String] = []
+    for event in events { tags.push(event.session_tag) }
+    pages.push(tags)
+    Ok(())
+  })))
+  let tag_a = live_ok(catalog_s3(cat.fence.session_tag("sa", 1L)))
+  let tag_b = live_ok(catalog_s3(cat.fence.session_tag("sb", 1L)))
+  debug_assert(pages == [[tag_b], [tag_a]], "two separately authenticated deletion pages")
+
+  let snap = match sql_db::Db::attach(file) { Ok(d) => d; Err(e) => panic(e.message) }
+  let tasks : Array[station_store::CloudReplay] = []
+  let unbind = live_ok(bind_cloud_replay(snap, fn(item : station_store::CloudReplay) -> Bool { tasks.push(item); true }))
+  let open = fn() -> Result[Catalog, String] { cloud.catalog(snap, cfg.s3[0], "ws", CA_ORIGIN) }
+  let check = fn(path : String) -> Unit {
+    for table in ["entries", "letters"] {
+      let query = "SELECT 1 FROM " + table + " WHERE thread=1 AND author='sa' AND json_extract(attachments,'$[0].path')=?"
+      debug_assert(snap.first(query, [base_codec::json_str(path)]) is Ok(Some(_)), "retained author and path in " + table)
+    }
+  }
+  check(src)
+  for path in [src, mid, dest] { debug_assert(station_sys::lstat_raw(path).is_none(), "attachment starts cold") }
+  let restored = station_store::Store::{ ..st, db: snap, path: file }
+  for _ in 0..<2 {
+    tasks.clear()
+    debug_assert(open().is_err() && tasks.length() == 1, "one pending deletion for the shared chat")
+    let item = tasks[0]
+    debug_assert(item.key == "sa" || item.key == "sb", "only replay removed members")
+    live_ok(cloud_bring_back(rig.root, CA_ORIGIN, snap, cfg.s3, rig.bucket.send("kept"), now, item.group, true, true, replay_key=item.key))
+    check(dest)
+    debug_assert(restored.delete_session(item.key, routes=routes, replay=Some(item), now=now).unwrap_or(false), "commit the replay")
+    finish_cloud_replay(item)
+  }
+  tasks.clear()
+  debug_assert(open().is_ok() && tasks.length() == 0, "the catalog opens after both commits")
+  let members = snap.all("SELECT session FROM thread_sessions WHERE thread=1", []).unwrap_or([])
+  debug_assert(members.length() == 1 && text_of(members[0], "session") == "sc", "only C remains in the shared thread")
+  check(dest)
+  debug_assert(station_sys::read_file_strict(dest).unwrap_or(Bytes::new(0)).to_string() == "a picture", "C can read the bytes")
+  debug_assert(station_sys::read_dir(wc + "/uploads") == Some(["at-c.png"]), "C has one copy")
+  for path in [src, mid] { debug_assert(station_sys::lstat_raw(path).is_none(), "obsolete paths stay absent") }
+  unbind()
+  publish_delete_routes(previous)
+  snap.close()
+  db.close()
+  ca_cleanup(rig.root)
+}

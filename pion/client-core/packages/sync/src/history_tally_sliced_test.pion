@@ -1,0 +1,269 @@
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "shell"
+
+fn ht_seed(core : ClientCore, n : Int) -> Unit {
+  core.events.link.opened()
+  let _ = core.focus_window_said(base_codec::json_obj([("workspace", base_codec::json_str(OPS_WS)), ("visible", base_codec::json_bool(true))]))
+  hrb_must(core.db.exec(store::THREAD_UNREAD) is sql::SqlResult::Ok(_), "unread index")
+  store::thread_unread_seen(core.db)
+  let seeded = core.db.run("WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < ?) INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) SELECT ?, i, 1, 10 + i % 2, 0, 1, i, i, 'chat', 's1', '{}' FROM ids", params=[base_codec::json_int(n), base_codec::json_str(DL_ST)])
+  hrb_must((match seeded { sql::SqlResult::Ok(count) => count == n; _ => false }), "thread count")
+}
+
+fn ht_current(core : ClientCore) -> HistoryCatching {
+  match core.history_link(DL_ST).catching {
+    Some(c) => c
+    None => panic("history tally missing")
+  }
+}
+
+fn ht_check(core : ClientCore, expected : Array[Int]) -> Unit {
+  let c = ht_current(core)
+  hrb_must(c.tallied && !c.tallying && c.behind.length() == expected.length(), "tally size")
+  for id in expected { hrb_must(c.behind.contains(id), "missing " + id.to_string()) }
+}
+
+test "history tally skips all SQL when the stream resumes on an idle lane" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  ht_seed(core, 2048)
+  let link = core.history_link(DL_ST)
+  let epoch = link.catching_epoch
+  sh.ran.clear()
+  core.history_stream_resumed(DL_ST, restored=false)
+  hrb_must(link.catching_epoch == epoch + 1 && link.catching.is_none(), "idle resume")
+  hrb_must(sh.ran.length() == 0, "idle SQL " + sh.ran.join(","))
+  core.stop()
+}
+
+test "history tally matches the old query synchronously for pinned, latest, unread and uncounted spans" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  ht_seed(core, 70)
+  let st = [base_codec::json_str(DL_ST)]
+  hrb_must(core.db.run("UPDATE thread SET unread = (id BETWEEN 4 AND 50), listed = (id != 5), last = CASE WHEN id IN (6,7) THEN 0 WHEN id = 8 THEN 514 ELSE 2 END WHERE station = ?", params=st) is sql::SqlResult::Ok(70), "mix")
+  hrb_must(core.db.run("INSERT INTO chat (station, archived, id, ord, pinned_at, last_active, thread, session, json) VALUES (?, 0, 'pin', 1, 5, 1, 1, 's', '{}')", params=st) is sql::SqlResult::Ok(1), "pin")
+  hrb_must(core.db.run("WITH RECURSIVE ns(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ns WHERE n<513) INSERT INTO entry (station, thread, n, json) SELECT ?, 8, n, '{}' FROM ns", params=st) is sql::SqlResult::Ok(513), "long")
+  hrb_must(core.db.run("INSERT INTO entry (station, thread, n, json) VALUES (?1, 7, -1, '{}'), (?1, 9, 2, '{}')", params=st) is sql::SqlResult::Ok(2), "negative and current")
+  let expected = store::history_threads_behind(core.db, DL_ST, PRIORITY_THREADS)
+  hrb_must(expected.contains(1) && expected.contains(70) && expected.contains(4) && expected.contains(7) && expected.contains(8), "priority, negative, long")
+  for id in [2, 5, 6, 9] { hrb_must(!expected.contains(id), "excluded") }
+  core.history_link(DL_ST).queued = 1
+  sh.ran.clear()
+  core.history_stream_resumed(DL_ST)
+  ht_check(core, expected)
+  hrb_must(hrb_count_batch_queries(sh.ran) == 2, "split the combined IDs into two batches")
+  hrb_must(core.entry_span_cached(DL_ST, 7) == Some(Some((-1, -1, -1))) && core.entry_span_cached(DL_ST, 8) == Some(Some((1, 513, -1))), "uncounted spans cached")
+  sh.ran.clear()
+  core.history_stream_resumed(DL_ST)
+  ht_check(core, expected)
+  hrb_must(hrb_count_batch_queries(sh.ran) == 0, "warm tally skips history_entries_batch for uncounted spans")
+  core.stop()
+}
+
+test "history tally yields between pages and warms the restored history planner" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  ht_seed(core, 250)
+  let expected = store::history_threads_behind(core.db, DL_ST, PRIORITY_THREADS)
+  hrb_must(expected.length() == 250, "unread fixture")
+  sh.ran.clear()
+  core.history_stream_resumed(DL_ST, restored=true)
+  hrb_must(core.history_catching(DL_ST) == Some(-1) && core.history.entry_spans.length() == 64, "first page")
+  let first = sh.ran.length()
+  core.history_tally(DL_ST)
+  hrb_must(sh.ran.length() == first, "no duplicate tally")
+  let _ = rt.run_ready()
+  ht_check(core, expected)
+  hrb_must(hrb_count_batch_queries(sh.ran) == 4 && core.history.entry_spans.length() == 250, "one cold read per page")
+  sh.ran.clear()
+  let _ = rt.fork_quiet_named("warm history", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    core.history_layer_k(DL_ST, store::history_priority_threads(core.db, DL_ST, PRIORITY_THREADS), [], fn() -> Bool { true }, fn(res : Option[Array[HistoryRead]]) -> Unit {
+      hrb_must(res.unwrap_or([]).length() == 250, "warm plan")
+      done(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = rt.run_ready()
+  hrb_must(hrb_count_batch_queries(sh.ran) == 0 && sh.ran.length() > 0, "no new entry reads")
+  core.stop()
+}
+
+test "history tally limits each turn and keeps concurrent completions and boosts" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  ht_seed(core, 250)
+  core.history_link(DL_ST).queued = 1
+  core.history_stream_resumed(DL_ST)
+  let start = ht_current(core)
+  hrb_must(start.tallying && core.history.entry_spans.length() == 64, "first slice")
+  start.boosted.set(246, true)
+  core.history_caught_up(DL_ST, 250, true)
+  core.history_caught_up(DL_ST, 1, true)
+  core.history_caught_up(DL_ST, 248, false)
+  hrb_must(core.db.run("INSERT INTO entry (station, thread, n, json) VALUES (?, 249, 11, '{}')", params=[base_codec::json_str(DL_ST)]) is sql::SqlResult::Ok(1), "caught up")
+  core.history_caught_up(DL_ST, 249, false)
+  sh.ran.clear()
+  core.history_caught_up(DL_ST, 249, false)
+  core.history_caught_up(DL_ST, 250, false)
+  hrb_must(sh.ran.length() == 0, "completed and gone threads need no second lookup")
+  let _ = rt.run_ready()
+  let end = ht_current(core)
+  hrb_must(end.tallied && end.behind.length() == 247 && end.boosted.contains(246) && end.caught.length() == 0, "kept progress")
+  for id in [1, 249, 250] { hrb_must(!end.behind.contains(id), "caught during tally") }
+  core.history_caught_up(DL_ST, 248, true)
+  hrb_must(!end.behind.contains(248), "caught after tally")
+  core.history.entry_spans.clear()
+  core.history_stream_resumed(DL_ST)
+  let sizes = [core.history.entry_spans.length()]
+  let _ = rt.run_ready_while(fn() -> Bool {
+    if rt.last_task_name() == "history-tally" { sizes.push(core.history.entry_spans.length()) }
+    true
+  })
+  hrb_must(sizes == [64, 128, 192, 250], "one batch per turn")
+  core.stop()
+}
+
+test "history tally yields for many pins even with only one unread thread" {
+  for n in [128, 257] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let core = dk_open(rt, sh, FileStation::new())
+    ht_seed(core, n)
+    let st = [base_codec::json_str(DL_ST)]
+    hrb_must(core.db.run("UPDATE thread SET unread = (id = 1) WHERE station = ?", params=st) is sql::SqlResult::Ok(_), "one unread")
+    hrb_must(core.db.run("INSERT INTO chat (station, archived, id, ord, pinned_at, last_active, thread, session, json) SELECT station, 0, 'pin' || id, id, id, id, id, 's' || id, '{}' FROM thread WHERE station = ?", params=st) is sql::SqlResult::Ok(_), "pins")
+    let expected = store::history_threads_behind(core.db, DL_ST, PRIORITY_THREADS)
+    hrb_must(expected.length() == n, "all pins behind")
+    core.history_link(DL_ST).queued = 1
+    core.history_stream_resumed(DL_ST)
+    if n > 128 {
+      hrb_must(core.history_catching(DL_ST) == Some(-1), "large pin set yields")
+      let sizes = [core.history.entry_spans.length()]
+      let _ = rt.run_ready_while(fn() -> Bool {
+        if rt.last_task_name() == "history-tally" { sizes.push(core.history.entry_spans.length()) }
+        true
+      })
+      hrb_must(sizes == [64, 128, 192, 256, 257], "one batch of pins per turn")
+    }
+    ht_check(core, expected)
+    core.stop()
+  }
+}
+
+fn ht_notified(core : ClientCore) -> Bool {
+  for event in core.outbox.take() {
+    match event {
+      CoreEvent::OverlayApplied(st, "", "history_catching") if st == DL_ST => return true
+      _ => ()
+    }
+  }
+  false
+}
+
+test "history tally ends at the first lull even if idle work queues immediately" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  ht_seed(core, 130)
+  let link = core.history_link(DL_ST)
+  core.history_catching_from(DL_ST, false)
+  core.history_lull(DL_ST)
+  hrb_must(core.history_catching(DL_ST) == Some(-1), "still waiting for lists")
+  link.queued = 1
+  core.history_tally(DL_ST)
+  hrb_must(ht_current(core).tallying, "first slice started")
+  let _ = core.outbox.take()
+  link.queued = 0
+  core.history_lull(DL_ST)
+  hrb_must(link.catching.is_none() && ht_notified(core), "lull ends checking now")
+  link.queued = 1
+  sh.ran.clear()
+  let _ = rt.run_ready()
+  hrb_must(sh.ran.length() == 0 && link.catching.is_none() && !ht_notified(core), "no stale tally")
+  core.stop()
+}
+
+test "history tally stops before SQL on an idle lane or a new generation" {
+  for change in ["idle", "catching", "station", "history", "account", "access", "stop"] {
+    let rt = effect::Runtime::new()
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let core = dk_open(rt, sh, FileStation::new())
+    ht_seed(core, 130)
+    core.history_link(DL_ST).queued = 1
+    core.history_stream_resumed(DL_ST)
+    hrb_must(ht_current(core).tallying, "started")
+    match change {
+      "idle" => core.history_link(DL_ST).queued = 0
+      "station" => core.history.drop_stations([DL_ST])
+      "history" => core.history.clear()
+      "account" => core.account_epoch += 1L
+      "stop" => {
+        core.stop()
+        let _ = core.outbox.take()
+      }
+      "access" => { let _ = core.auth.bump_workspace(OPS_WS) }
+      _ => ()
+    }
+    if change == "catching" || change == "station" || change == "history" {
+      core.history_catching_from(DL_ST, true)
+      core.history_link(DL_ST).queued = 1
+    }
+    sh.ran.clear()
+    let _ = rt.run_ready()
+    hrb_must(sh.ran.length() == 0, "no remaining page " + change)
+    if change == "stop" {
+      hrb_must(!ht_notified(core), "no tally notification after stop")
+      continue
+    }
+    if change == "idle" || change == "access" {
+      hrb_must(core.history_catching(DL_ST).is_none(), "idle ends catch")
+    } else {
+      hrb_must(core.history_catching(DL_ST) == Some(-1), "old tally cannot publish " + change)
+    }
+    core.stop()
+  }
+}
+
+test "history tally clears checking after a priority, page, cold or warm read fails" {
+  for failure in ["priority", "page", "next", "cold", "warm"] {
+    let rt = effect::Runtime::new()
+    let armed = [false]
+    let (core, _) = hrb_open_with_hook(rt, fn(_op : String, stmt : String) -> Option[shell::AskResult] {
+      let hit = match failure {
+        "priority" => stmt.starts_with("SELECT t.id, t.sort_at, t.created_at")
+        "cold" => stmt == store::sql_history_entries_batch()
+        "warm" => stmt.starts_with("SELECT k.value, COALESCE(t.last, 0) FROM json_each")
+        _ => stmt.starts_with("SELECT id FROM thread WHERE station = ? AND listed = 1 AND unread")
+      }
+      if armed[0] && hit {
+        armed[0] = false
+        return Some(shell::AskResult::Err(shell::ShellError::{ message: "database is locked" }))
+      }
+      None
+    })
+    ht_seed(core, 130)
+    core.history_link(DL_ST).queued = 1
+    if failure == "warm" {
+      let _ = hs_paths(core, [130])
+      // Spans held, positions not: the warm slice reads `thread.last` alone.
+      core.history.thread_lasts.clear()
+    }
+    armed[0] = failure != "next"
+    core.history_stream_resumed(DL_ST)
+    if failure == "next" {
+      hrb_must(ht_current(core).tallying, "next page due")
+      armed[0] = true
+    }
+    let _ = rt.run_ready()
+    hrb_must(!armed[0] && core.history_catching(DL_ST).is_none(), "failed " + failure)
+    core.stop()
+  }
+}

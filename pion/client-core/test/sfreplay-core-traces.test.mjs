@@ -85,7 +85,7 @@ function findShellLib() {
     }
   } catch {}
   throw new Error(
-    "libstillfail_shell not found; run `sh pion/app/scripts/core.sh apple` first",
+    "libstillfail_shell not found; run `sh pion/app/scripts/core.sh shell-apple` first",
   );
 }
 
@@ -124,23 +124,23 @@ before(() => {
   compileC(path.join(pionRtDir, "pion_rt.c"), pionRtO, [`-I${pionRtDir}`]);
   compileC(path.join(repoRoot, "pion/base/packages/shell/native/shell_pion.c"), shellO, ["-Wall", "-Wextra", "-Werror"]);
   compileC(path.join(repoRoot, "pion/client-core/packages/core_abi/native/core_pion.c"), coreO, [
-    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`, `-I${pionRtDir}`,
+    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "pion/client-core/packages/core_abi/native")}`, `-I${path.join(repoRoot, "pion/app/native")}`, `-I${pionRtDir}`,
   ]);
   compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_runtime_bridge.c"), bridgeO, [
-    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
+    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "pion/client-core/packages/core_abi/native")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
   ]);
   // secure.* (native/core_secure.h): the Keychain on macOS, files elsewhere
   const secureO = path.join(buildDir, "core_secure.o");
   const secureLibs = process.platform === "darwin" ? ["-framework", "Foundation", "-framework", "Security", "-framework", "LocalAuthentication"] : [];
   if (process.platform === "darwin") {
     compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_secure_apple.m"), secureO, [
-      "-Wall", "-Wextra", "-Werror", "-fobjc-arc", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
+      "-Wall", "-Wextra", "-Werror", "-fobjc-arc", `-I${path.join(repoRoot, "pion/client-core/packages/core_abi/native")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
     ]);
   } else {
     compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_secure_posix.c"), secureO, ["-Wall", "-Wextra", "-Werror"]);
   }
   compileC(path.join(repoRoot, "pion/client-core/packages/core_runtime/native/core_runtime_stdio.c"), stdioO, [
-    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
+    "-Wall", "-Wextra", "-Werror", `-I${path.join(repoRoot, "pion/client-core/packages/core_abi/native")}`, `-I${path.join(repoRoot, "pion/app/native")}`,
   ]);
 
   driverBin = path.join(buildDir, "core_runtime_stdio");
@@ -196,8 +196,8 @@ class CoreRuntimeDriver {
     this.proc.stderr.on("data", (d) => {
       this.stderr += d.toString("utf8");
     });
-    this.proc.stdout.on("data", (chunk) => {
-      this.buf += chunk.toString("utf8");
+    this.proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+      this.buf += chunk;
       let nl;
       while ((nl = this.buf.indexOf("\n")) >= 0) {
         const line = this.buf.slice(0, nl).trim();

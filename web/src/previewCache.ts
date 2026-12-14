@@ -30,7 +30,8 @@ export class PreviewCache {
     const policy = directives(headers.get("cache-control"));
     // Do not combine range/explicit conditional requests, authenticated requests, or the caller's own cache policy.
     const eligible = asked.method === "GET" && asked.cache !== "no-store" && !has(policy, "no-store") &&
-      !["range", "if-range", "if-none-match", "if-modified-since", "authorization", "cookie"].some((h) => headers.has(h));
+      !["range", "if-range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since", "authorization", "cookie"]
+        .some((h) => headers.has(h));
     // All request headers are part of the key, a conservative superset of Vary. No cache is shared across frames.
     const key = JSON.stringify([asked.path, [...headers].sort(([a], [b]) => a.localeCompare(b))]);
     const entry = eligible ? this.entries.get(key) : undefined;

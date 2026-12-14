@@ -1,0 +1,572 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+// How much of a runtime's download is in while it installs (updates.ts `fetchNpmBuilds`, `download`,
+// `watchClaudeDownload`, `watchKiroDownload`; npm-builds.ts; kiro-download.ts): an npm package and its build for this
+// machine fetched here first, measured, and put in npm's cache for the install to take; Claude Code's and the Kiro
+// CLI's as their own installers write them, looked at twice a second.
+
+let CLAUDE_RELEASES : String = "https://downloads.claude.ai/claude-code-releases"
+let KIRO_MANIFEST : String = "https://prod.download.cli.kiro.dev/stable/latest/manifest.json"
+/// What the Kiro CLI's installer names its download directory (in the home directory with a dot before).
+let KIRO_STAGING : String = "kiro-cli-install-"
+/// The most an npm build fetched here may be.
+let NPM_BUILD_MOST : Int64 = 1073741824L
+let NPM_FETCH_MS : Int = 600000
+
+/// runtimes.ts `isNpmInstall`: npm (npm.cmd) installing a package.
+fn is_npm_install(plan : How) -> Bool {
+  let program = plan.program
+  let slash = if last_index(program, "/") > last_index(program, "\\") { last_index(program, "/") } else { last_index(program, "\\") }
+  let base = station_common::ascii_lower(program.slice(slash + 1, program.length()))
+  (base == "npm" || base == "npm.cmd") && plan.args.length() > 0 && plan.args[0] == "install"
+}
+
+/// runtimes.ts `pinNpmVersion`: `pkg@latest` as `version`; `online`, npm's index read again (for one cached before
+/// this release: npm then downloads the builds again too, its HTTP cache not having them by their address).
+fn pin_npm_version(plan : How, pkg : String, version : String, online : Bool) -> How {
+  let args : Array[String] = []
+  for a in plan.args { args.push(if a == pkg + "@latest" { pkg + "@" + version } else { a }) }
+  if online { args.push("--prefer-online") }
+  How::{ program: plan.program, args: args.to_imm(), node: plan.node, no_update: plan.no_update }
+}
+
+/// runtimes.ts `noSuchVersion`: npm saying the index it read has no such version (ETARGET).
+fn no_such_version(said_text : String) -> Bool { said_text.contains("ETARGET") || said_text.contains("No matching version found") }
+
+/// npm-builds.ts `registryAsk`.
+fn npm_scope(pkg : String) -> String { if pkg.starts_with("@") && pkg.index_of("/") > 0 { pkg.slice(0, pkg.index_of("/")) } else { "" } }
+
+fn registry_ask(pkg : String) -> Array[String] {
+  let scoped = npm_scope(pkg)
+  if scoped == "" { ["config", "get", "--global", "registry"] } else { ["config", "get", "--global", "registry", scoped + ":registry"] }
+}
+
+/// npm-builds.ts `registryIn`: the registry npm installs `pkg` from, as `npm config get` said it.
+fn registry_in(said_text : String, pkg : String) -> Option[String] {
+  let url = fn(v : String) -> Option[String] {
+    let t = v.trim()
+    if !(t.starts_with("http://") || t.starts_with("https://")) || t.contains(" ") { return None }
+    let mut end = t.length()
+    while end > 0 && t.slice(end - 1, end) == "/" { end = end - 1 }
+    Some(t.slice(0, end))
+  }
+  let lines : Array[String] = []
+  for l in said_text.split("\n") { lines.push(l.trim()) }
+  let scoped = npm_scope(pkg)
+  if scoped == "" {
+    let mut found : Option[String] = None
+    for l in lines { match url(l) { Some(u) => found = Some(u); None => () } }
+    return found
+  }
+  let keyed = fn(k : String) -> Option[String] {
+    for l in lines { if l.starts_with(k + "=") { return url(l.slice(k.length() + 1, l.length())) } }
+    None
+  }
+  match keyed(scoped + ":registry") { Some(u) => Some(u); None => keyed("registry") }
+}
+
+/// npm-builds.ts `muslSoon`.
+fn host_musl() -> Bool {
+  station_sys::os_name() == "linux" && (station_sys::stat_raw("/lib/libc.musl-x86_64.so.1").is_some() || station_sys::stat_raw("/lib/libc.musl-aarch64.so.1").is_some())
+}
+
+fn exact_version(v : String) -> Bool {
+  let parts = v.split(".")
+  if parts.length() < 3 { return false }
+  let digits = fn(x : String) -> Bool { x != "" && x.index_of("-") < 0 && x.index_of("+") < 0 && (match sql_db::parse_int64_strict(x) { Some(n) => n >= 0L; None => false }) }
+  digits(parts[0]) && digits(parts[1]) && parts[2].length() > 0 && digits(parts[2].slice(0, 1))
+}
+
+/// npm-builds.ts `buildSpecs`: which of `optional` may be `pkg`'s build for `platform`, its name and exact version, in
+/// the order to try them: on musl Linux one named for musl, then one named for the platform alone (`any_libc`: taken
+/// where its own document keeps it to no other libc).
+fn npm_build_specs(pkg : String, optional : Option[base_codec::Json], platform : String, musl : Bool) -> Array[(String, String, Bool)] {
+  let specs : Array[(String, String, Bool)] = []
+  let deps = match optional { Some(Obj(fs)) => fs; _ => return specs }
+  let dash = platform.index_of("-")
+  let os = if dash < 0 { platform } else { platform.slice(0, dash) }
+  let arch = if dash < 0 { "" } else { platform.slice(dash + 1, platform.length()) }
+  let names : Array[(String, Bool)] = if musl && os == "linux" { [(pkg + "-" + platform + "-musl", false), (pkg + "-linuxmusl-" + arch, false), (pkg + "-" + platform, true)] } else { [(pkg + "-" + platform, false)] }
+  for named in names {
+    let (name, any_libc) = named
+    match base_codec::json_obj_get(deps, name) {
+      Some(Str(spec)) => {
+        if spec.starts_with("npm:") {
+          let aliased = spec.slice(4, spec.length())
+          let at = last_index(aliased, "@")
+          if at > 0 && exact_version(aliased.slice(at + 1, aliased.length())) { specs.push((aliased.slice(0, at), aliased.slice(at + 1, aliased.length()), any_libc)) }
+        } else if exact_version(spec) {
+          specs.push((name, spec, any_libc))
+        }
+      }
+      _ => ()
+    }
+  }
+  specs
+}
+
+/// npm-builds.ts `npmBuildsOf`: `pkg`'s version at its latest and the tarballs measured of it (`get` reads a document
+/// of the registry).
+fn npm_builds_of(get : (String) -> Option[base_codec::Json], registry : String, pkg : String, platform : String, musl : Bool) -> Option[(String, Array[String])] {
+  let latest = match get(registry + "/" + pkg + "/latest") { Some(j) => j; None => return None }
+  let version = match base_codec::json_get(latest, "version") { Some(Str(v)) if v != "" => v; _ => return None }
+  let tarballs : Array[String] = []
+  match tarball_of(latest) { Some(t) => tarballs.push(t); None => () }
+  for spec in npm_build_specs(pkg, base_codec::json_get(latest, "optionalDependencies"), platform, musl) {
+    let (name, v, any_libc) = spec
+    match get(registry + "/" + name + "/" + v) {
+      Some(doc) => {
+        // (on musl, one named for the platform alone only where it keeps to no other libc)
+        if any_libc && keeps_to_other_libc(doc) { continue }
+        match tarball_of(doc) { Some(t) => { tarballs.push(t); break }; None => () }
+      }
+      None => ()
+    }
+  }
+  if tarballs.length() == 0 { None } else { Some((version, tarballs)) }
+}
+
+fn keeps_to_other_libc(doc : base_codec::Json) -> Bool {
+  match base_codec::json_get(doc, "libc") {
+    Some(Arr(xs)) => {
+      for x in xs { match x { Str("musl") => return false; _ => () } }
+      true
+    }
+    _ => false
+  }
+}
+
+fn tarball_of(doc : base_codec::Json) -> Option[String] {
+  match base_codec::json_get(doc, "dist") {
+    Some(dist) => match base_codec::json_get(dist, "tarball") { Some(Str(t)) if t != "" => Some(t); _ => None }
+    None => None
+  }
+}
+
+fn get_json(w : World, stop : host_runtime::CancelToken, url : String) -> Option[base_codec::Json] {
+  match host_connects::http_request_cancel(w, stop, "GET", url, [("user-agent", "stillfail-station")], "", 15000) {
+    Ok((200, body, _)) => match base_codec::json_parse(body) { Ok(j) => Some(j); Err(_) => None }
+    _ => None
+  }
+}
+
+/// versions.ts `downloading`: how much of a download is in, as the pages say it, and its share when its size is known.
+fn downloading_said(version : String, got : Int64, total : Int64) -> (host_upkeep::Said, Option[Int]) {
+  let mb = fn(b : Int64) -> String { ((b + 500000L) / 1000000L).to_string() }
+  if total > 0L {
+    let g = if got > total { total } else { got }
+    (said("station.updates.downloadingSized", [("version", version), ("got", mb(g)), ("mb", mb(total))]), Some(((g * 100L) / total).to_int()))
+  } else {
+    (said("station.updates.downloadingSoFar", [("version", version), ("mb", mb(got))]), None)
+  }
+}
+
+fn file_size(path : String) -> Option[Int64] {
+  match station_sys::stat_raw(path) {
+    Some(raw) if raw.starts_with("file|") => {
+      let parts = raw.split("|")
+      if parts.length() >= 2 { sql_db::parse_int64_strict(parts[1]) } else { None }
+    }
+    _ => None
+  }
+}
+
+/// A download's size (0: not said): its HEAD's Content-Length, else what a GET of its first byte says of the whole
+/// (`Content-Range: bytes 0-0/<size>`; npm's registry says no length to a HEAD).
+fn content_length(w : World, stop : host_runtime::CancelToken, url : String) -> Int64 {
+  match host_connects::http_request_head_cancel(w, stop, "HEAD", url, [("user-agent", "stillfail-station")], "", 15000) {
+    Ok((200, _, head)) if agy_content_length(head) > 0L => return agy_content_length(head)
+    _ => ()
+  }
+  first_byte_total(w, stop, url)
+}
+
+extern "C" fn hn_http_full(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, status : Ptr, head_len : Ptr, body_out_len : Ptr) -> Ptr
+
+/// What a GET of `url`'s first byte says of the whole (0: nothing). A server ignoring the range (200) is let go of at
+/// the first piece that takes its body past one byte: what it sends is never read whole only to be thrown away.
+fn first_byte_total(w : World, stop : host_runtime::CancelToken, url : String) -> Int64 {
+  if host_runtime::cancelled(stop) { return 0L }
+  let wake = host_runtime::subscribe(stop)
+  if wake < 0 { return 0L }
+  let out = ptr_alloc(12L)
+  let headers = "User-Agent: stillfail-station\nRange: bytes=0-0\n"
+  let raw = hn_http_full("GET".as_cstr(), url.as_cstr(), headers.as_cstr(), ptr_null(), 0, wake, 15000, 1, out, ptr_offset(out, 4L), ptr_offset(out, 8L))
+  host_runtime::unsubscribe(w, stop, wake)
+  if ptr_is_null(raw) {
+    ptr_free(out)
+    return 0L
+  }
+  let status = ptr_read_i32(out, 0L)
+  let head_len = ptr_read_i32(out, 4L)
+  let head = if head_len > 0 { bytes_from_ptr(raw, head_len).to_string() } else { "" }
+  ptr_free(out)
+  ptr_free(raw)
+  if status == 206 { range_total(head) } else { 0L }
+}
+
+/// The whole a `Content-Range` header line says (`bytes 0-0/<size>`; 0: none, or `*`).
+fn range_total(head : String) -> Int64 {
+  for line in head.split("\n") {
+    let t = line.trim()
+    let colon = t.index_of(":")
+    if colon <= 0 || station_common::ascii_lower(t.slice(0, colon).trim()) != "content-range" { continue }
+    let v = t.slice(colon + 1, t.length()).trim()
+    let slash = last_index(v, "/")
+    if slash < 0 { return 0L }
+    return match sql_db::parse_int64_strict(v.slice(slash + 1, v.length()).trim()) { Some(n) if n > 0L => n; _ => 0L }
+  }
+  0L
+}
+
+/// updates.ts `fetchNpmBuilds`: the version of `kind`'s package whose builds (in the registry `plan`'s npm installs it
+/// from) this put in npm's cache, measured as they came; none where they were not (npm then downloads them itself,
+/// unmeasured, and nothing of this one is said any more).
+fn fetch_npm_builds(w : World, s : Scope, stop : host_runtime::CancelToken, door : host_upkeep::UpdatesDoor, works : Works, kind : String, plan : How, path : String) -> Option[String] {
+  let pkg = kind_package(kind)
+  if pkg == "" || !is_npm_install(plan) { return None }
+  let ask = How::{ program: plan.program, args: registry_ask(pkg).to_imm(), node: plan.node, no_update: None }
+  let (_, config, _) = run_lines(w, stop, ask, path, [], 20000L, fn(_line : String) -> Unit { () })
+  // (none said: npm installs it as it would, unmeasured, rather than from a registry it might not use)
+  let registry = match registry_in(config, pkg) { Some(r) => r; None => return None }
+  let (version, tarballs) = match npm_builds_of(fn(url : String) -> Option[base_codec::Json] { get_json(w, stop, url) }, registry, pkg, station_sys_platform(), host_musl()) {
+    Some(b) => b
+    None => return None
+  }
+  let dir = station_sys::tmpdir() + "/stillfail-npm-" + station_sys::random_hex(8).unwrap_or(clock_now_ms(w).to_string())
+  if !station_sys::mkdir_p(dir) { return None }
+  let files : Array[String] = []
+  for i in 0..<tarballs.length() { files.push(dir + "/" + i.to_string() + ".tgz") }
+  let cleanup = fn() -> Unit {
+    for f in files { let _ = station_sys::unlink(f) }
+    let _ = station_sys::rmdir(dir)
+  }
+  let left = fn(why : String) -> Option[String] {
+    cleanup()
+    io_eprintln(w, "updates: a runtime's build not fetched; npm downloads it (" + kind + ": " + why + ")")
+    works.put(door, Work::Progress(kind, said("station.updates.downloading", []), None))
+    None
+  }
+  // (their sizes together, where each says its own)
+  let mut total = 0L
+  for t in tarballs {
+    let n = content_length(w, stop, t)
+    total = if n > 0L && total >= 0L { total + n } else { -1L }
+  }
+  let sized = if total > 0L { total } else { 0L }
+  let first = downloading_said(version, 0L, sized)
+  works.put(door, Work::Progress(kind, first.0, first.1))
+  // The files as the download's thread writes them, looked at twice a second; nothing said of them once it is done
+  // (its end waited for before what comes after is said).
+  let measured = host_runtime::CancelToken::new()
+  let looked : Channel[Bool] = Channel::new(1)
+  let watched = files.to_imm()
+  spawn(s, fn() -> Unit {
+    let mut last = -1L
+    while !host_runtime::cancelled(stop) && !host_runtime::cancelled(measured) {
+      let mut got = 0L
+      for f in watched { got = got + file_size(f).unwrap_or(0L) }
+      if got != last {
+        last = got
+        let (words, pct) = downloading_said(version, got, sized)
+        works.put(door, Work::Progress(kind, words, pct))
+      }
+      // timer: a sample of this machine (the files the download's native thread writes, which says nothing as it goes),
+      // its half second slept in fifths so its end is not held up by it
+      let mut slept = 0
+      while slept < 5 && !host_runtime::cancelled(stop) && !host_runtime::cancelled(measured) {
+        sleep_ms(w, 100)
+        slept = slept + 1
+      }
+    }
+    let _ = looked.send(true)
+  })
+  let mut failed = ""
+  for i in 0..<tarballs.length() {
+    match host_upkeep::fetch_file(w, stop, tarballs[i], "", files[i], NPM_BUILD_MOST, "", NPM_FETCH_MS) {
+      Ok(_) => ()
+      Err(why) => { failed = why; break }
+    }
+  }
+  host_runtime::cancel(measured)
+  let _ = looked.recv()
+  if failed != "" { return left(failed) }
+  if sized > 0L {
+    let whole = downloading_said(version, sized, sized)
+    works.put(door, Work::Progress(kind, whole.0, whole.1))
+  }
+  works.put(door, Work::Progress(kind, said("station.updates.installing", []), None))
+  let args = ["cache", "add"]
+  for f in files { args.push(f) }
+  let add = How::{ program: plan.program, args: args.to_imm(), node: plan.node, no_update: None }
+  let (ok, _, code) = run_lines(w, stop, add, path, [], 120000L, fn(_line : String) -> Unit { () })
+  if !ok { return left("npm cache add: exit " + code.to_string()) }
+  cleanup()
+  Some(version)
+}
+
+/// updates.ts `watchClaudeDownload`: how much of Claude Code's build its own installer has downloaded (into
+/// ~/.claude/downloads, its size in the release's manifest; the zstd one where it writes that), until `watch_stop`
+/// (its installer saying it sets it up) or `stop`.
+/// (as its installers name them: on Windows under %USERPROFILE%, an .exe; on musl Linux its own build)
+fn watch_claude_download(w : World, stop : host_runtime::CancelToken, watch_stop : host_runtime::CancelToken, door : host_upkeep::UpdatesDoor, works : Works, home : String) -> Unit {
+  if home == "" { return }
+  let windows = station_sys::os_name() == "win32"
+  let p = if host_musl() { station_sys_platform() + "-musl" } else { station_sys_platform() }
+  let version = match host_connects::http_request_cancel(w, watch_stop, "GET", CLAUDE_RELEASES + "/latest", [("user-agent", "stillfail-station")], "", 15000) {
+    Ok((200, body, _)) if body.trim() != "" => body.trim()
+    _ => return
+  }
+  let size = fn(name : String) -> Int64 {
+    match get_json(w, watch_stop, CLAUDE_RELEASES + "/" + version + "/" + name) {
+      Some(m) => match base_codec::json_get(m, "platforms") {
+        Some(ps) => match base_codec::json_get(ps, p) {
+          Some(b) => match base_codec::json_get(b, "size") { Some(Num(n, _)) if n > 0.0 => n.to_int64(); _ => 0L }
+          None => 0L
+        }
+        None => 0L
+      }
+      None => 0L
+    }
+  }
+  let plain = size("manifest.json")
+  let zst = size("manifest.zst.json")
+  let file = if windows { home + "\\.claude\\downloads\\claude-" + version + "-" + p + ".exe" } else { home + "/.claude/downloads/claude-" + version + "-" + p }
+  while !host_runtime::cancelled(stop) && !host_runtime::cancelled(watch_stop) {
+    let got = match file_size(file + ".zst") {
+      Some(g) => if zst > 0L { Some((g, zst)) } else { None }
+      None => match file_size(file) { Some(g) if plain > 0L => Some((g, plain)); _ => None }
+    }
+    match got {
+      Some((g, t)) if !host_runtime::cancelled(watch_stop) => {
+        let (words, pct) = downloading_said(version, g, t)
+        works.put(door, Work::Progress("claude", words, pct))
+      }
+      _ => ()
+    }
+    sleep_ms(w, 500) // timer: a sample of this machine (another program, the installer, writing its download says nothing)
+  }
+}
+
+/// kiro-download.ts `kiroPlaces`: where the Kiro CLI's installer may make its download directory.
+fn kiro_places(tmpdir_env : Option[String], home : String) -> Array[String] {
+  match tmpdir_env {
+    Some(t) if t != "" => [t]
+    _ => if home == "" { ["/tmp"] } else { ["/tmp", home] }
+  }
+}
+
+/// kiro-download.ts `kiroStagingNow`: the installer's download directories already there (not this run's).
+fn kiro_staging_now(places : ImmArray[String]) -> Array[String] {
+  let there : Array[String] = []
+  for place in places {
+    for name in station_sys::read_dir(place).unwrap_or([]) { if name.starts_with(KIRO_STAGING) || name.starts_with("." + KIRO_STAGING) { there.push(place + "/" + name) } }
+  }
+  there
+}
+
+/// kiro-download.ts: each package's file name and size, as the Kiro CLI's manifest says them, and its version.
+fn kiro_sizes(manifest : base_codec::Json) -> Option[(String, Map[String, Int64])] {
+  let version = match base_codec::json_get(manifest, "version") { Some(Str(v)) if v != "" => v; _ => return None }
+  let sizes : Map[String, Int64] = Map::new()
+  match base_codec::json_get(manifest, "packages") {
+    Some(Arr(ps)) => {
+      for p in ps {
+        let d = match base_codec::json_get(p, "download") { Some(Str(d)) => d; _ => continue }
+        match base_codec::json_get(p, "size") { Some(Num(n, _)) if n > 0.0 => sizes.set(d.slice(last_index(d, "/") + 1, d.length()), n.to_int64()); _ => () }
+      }
+    }
+    _ => return None
+  }
+  Some((version, sizes))
+}
+
+/// kiro-download.ts `watchKiroDownload`: how much of the Kiro CLI's package its installer has downloaded, in the
+/// directory it makes for it (the first not in `before`), until it is whole, `watch_stop` or `stop`.
+fn watch_kiro_download(w : World, stop : host_runtime::CancelToken, watch_stop : host_runtime::CancelToken, door : host_upkeep::UpdatesDoor, works : Works, places : ImmArray[String], before : ImmArray[String]) -> Unit {
+  let (version, sizes) = match get_json(w, watch_stop, KIRO_MANIFEST) {
+    Some(m) => match kiro_sizes(m) { Some(x) => x; None => return }
+    None => return
+  }
+  let mut dir = ""
+  let mut file = ""
+  let mut total = 0L
+  while !host_runtime::cancelled(stop) && !host_runtime::cancelled(watch_stop) {
+    if dir == "" {
+      for d in kiro_staging_now(places) {
+        let mut seen = false
+        for b in before { if b == d { seen = true } }
+        if dir == "" && !seen { dir = d }
+      }
+    }
+    if dir != "" && file == "" {
+      for name in station_sys::read_dir(dir).unwrap_or([]) {
+        match sizes.get(name) { Some(t) if file == "" => { file = dir + "/" + name; total = t }; _ => () }
+      }
+    }
+    if file != "" {
+      match file_size(file) {
+        Some(g) => {
+          if g >= total {
+            works.put(door, Work::Progress("kiro", said("station.updates.installing", []), None))
+            return
+          }
+          let (words, pct) = downloading_said(version, g, total)
+          works.put(door, Work::Progress("kiro", words, pct))
+        }
+        None => ()
+      }
+    }
+    sleep_ms(w, 500) // timer: a sample of this machine (another program, the installer, writing its download says nothing)
+  }
+}
+
+/// Where Antigravity CLI's installer stages a download (`platform/unix.ts` / `windows.ts` `agyStaging`).
+fn agy_staging_path(os : String, home : String, url : String) -> Option[String] {
+  if home == "" { return None }
+  if os == "win32" {
+    let base = if url.ends_with(".zip") { "agy.zip" } else { "agy.exe" }
+    return Some(home + "\\antigravity\\staging\\" + base)
+  }
+  let base = if url.ends_with(".tar.gz") { "agy.tar.gz" } else { "agy" }
+  Some(home + "/.cache/antigravity/staging/" + base)
+}
+
+/// Current host's Antigravity CLI build target (`platform/index.ts` `agyBuild`).
+fn agy_host_build() -> Option[String] {
+  let os = match station_sys::os_name() {
+    "darwin" => "darwin"
+    "linux" => "linux"
+    "win32" => "windows"
+    _ => return None
+  }
+  let arch = match station_sys::arch_name() {
+    "arm64" => "arm64"
+    "x64" => "amd64"
+    _ => return None
+  }
+  if os == "linux" && (station_sys::stat_raw("/lib/libc.musl-x86_64.so.1").is_some() || station_sys::stat_raw("/lib/libc.musl-aarch64.so.1").is_some()) {
+    return None
+  }
+  Some(os + "_" + arch)
+}
+
+/// Polled staging-file progress watcher (`updates/agy-download.ts` `watchAgyDownload`).
+struct AgyDownloadWatcher {
+  version : String
+  staging_file : String
+  total_bytes : Int64
+  mut stopped : Bool
+  mut last_reported : Int64
+}
+
+fn AgyDownloadWatcher::from_manifest(
+  manifest_json : String,
+  total_bytes : Int64,
+  os : String,
+  home : String,
+) -> Option[AgyDownloadWatcher] {
+  if total_bytes <= 0L { return None }
+  let parsed = match base_codec::json_parse(manifest_json) { Ok(j) => j; Err(_) => return None }
+  let version = match base_codec::json_get(parsed, "version") { Some(Str(s)) if s != "" => s; _ => return None }
+  let url = match base_codec::json_get(parsed, "url") { Some(Str(s)) if s != "" => s; _ => return None }
+  let staging = match agy_staging_path(os, home, url) { Some(p) => p; None => return None }
+  Some(AgyDownloadWatcher::{ version: version, staging_file: staging, total_bytes: total_bytes, stopped: false, last_reported: -1L })
+}
+
+fn AgyDownloadWatcher::stop(self : AgyDownloadWatcher) -> Unit {
+  self.stopped = true
+}
+
+/// Checks the staging file once. Returns `true` if the watcher should keep polling (500ms interval),
+/// `false` once stopped or the download is whole.
+fn AgyDownloadWatcher::tick(self : AgyDownloadWatcher, said : (String, Int64, Int64) -> Unit) -> Bool {
+  if self.stopped { return false }
+  match station_sys::stat_raw(self.staging_file) {
+    Some(raw) if raw.starts_with("file|") => {
+      let parts = raw.split("|")
+      if parts.length() >= 2 {
+        match sql_db::parse_int64_strict(parts[1]) {
+          Some(sz) if sz >= 0L => {
+            let clamped = if sz > self.total_bytes { self.total_bytes } else { sz }
+            if clamped != self.last_reported {
+              self.last_reported = clamped
+              said(self.version, clamped, self.total_bytes)
+            }
+            if clamped >= self.total_bytes {
+              self.stopped = true
+              return false
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  !self.stopped
+}
+
+/// Watches Antigravity CLI's staging file while its installer runs (`updates/agy-download.ts` `watchAgyDownload`).
+fn agy_content_length(headers_raw : String) -> Int64 {
+  for line in headers_raw.split("\n") {
+    let trimmed = line.trim()
+    let colon = trimmed.index_of(":")
+    if colon <= 0 { continue }
+    let key = station_common::ascii_lower(trimmed.slice(0, colon).trim())
+    if key == "content-length" {
+      let raw_val = trimmed.slice(colon + 1, trimmed.length()).trim()
+      match sql_db::parse_int64_strict(raw_val) {
+        Some(n) if n > 0L => return n
+        _ => ()
+      }
+    }
+  }
+  0L
+}
+
+let AGY_MANIFESTS_URL : String = host_connects::AGY_MANIFESTS_URL
+
+fn agy_manifest_url(build : String) -> String {
+  host_connects::agy_manifest_url(None, build)
+}
+
+fn watch_agy_download(
+  w : World,
+  stop : host_runtime::CancelToken,
+  watch_stop : host_runtime::CancelToken,
+  door : host_upkeep::UpdatesDoor,
+  works : Works,
+  home : String,
+) -> Unit {
+  let build = match agy_host_build() { Some(b) => b; None => return }
+  let manifest_url = agy_manifest_url(build)
+  let manifest_body = match host_connects::http_request_cancel(w, watch_stop, "GET", manifest_url, [("user-agent", "stillfail-station")], "", 15000) {
+    Ok((200, body, _)) => body
+    _ => return
+  }
+  let dl_url = match base_codec::json_parse(manifest_body) {
+    Ok(j) => match base_codec::json_get(j, "url") { Some(Str(u)) if u != "" => u; _ => return }
+    Err(_) => return
+  }
+  let total = content_length(w, watch_stop, dl_url)
+  let watcher = match AgyDownloadWatcher::from_manifest(manifest_body, total, station_sys::os_name(), home) {
+    Some(wt) => wt
+    None => return
+  }
+  while !host_runtime::cancelled(stop) && !host_runtime::cancelled(watch_stop) {
+    let keep = watcher.tick(fn(_ver : String, got : Int64, tot : Int64) -> Unit {
+      let pct = if tot > 0L { ((got * 100L) / tot).to_int() } else { 0 }
+      works.put(door, Work::Progress("agy", said("station.updates.downloading", []), Some(pct)))
+    })
+    if !keep { break }
+    sleep_ms(w, 500) // timer: poll agy installer staging file size every 500ms until whole or cancelled
+  }
+  watcher.stop()
+}

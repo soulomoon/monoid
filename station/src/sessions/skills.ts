@@ -11,6 +11,7 @@ import { devinHome } from "../agents/devin.ts";
 import { grokHome } from "../agents/grok.ts";
 import { hermesHome } from "../agents/hermes.ts";
 import { kiroHome } from "../agents/kiro.ts";
+import { fxHome } from "../agents/fx.ts";
 import { isMachine } from "../agents/profiles.ts";
 import { runtimeKind, type Profile, type RuntimeKind } from "../agents/runtime.ts";
 import { BUILTIN_SKILLS, FEEDBACK_SKILL, MOVE_SKILL, SKILL_HOMES, agentHomePaths, siteSkills, workspaceAgentHomePath } from "./agent-home.ts";
@@ -54,6 +55,30 @@ const MAX_SKILLS = 250;
 const MAX_COMMAND_DEPTH = 4;
 const MAX_DESCRIPTION_CHARS = 200;
 const MAX_INVOCATIONS = 5;
+const SKILL_HEAD_CACHE_MAX = 512;
+
+type SkillHeadCacheEntry = {
+  mtimeMs: number;
+  size: number;
+  ino: number;
+  frontmatter: ParsedFrontmatter;
+  fallbackDesc: string;
+  realPath: string;
+};
+
+const skillHeadCache = new Map<string, SkillHeadCacheEntry>();
+let skillHeadReads = 0;
+let skillHeadHits = 0;
+
+export function skillHeadCacheStatsForTest(): { reads: number; hits: number; size: number } {
+  return { reads: skillHeadReads, hits: skillHeadHits, size: skillHeadCache.size };
+}
+
+export function resetSkillHeadCacheForTest(): void {
+  skillHeadCache.clear();
+  skillHeadReads = 0;
+  skillHeadHits = 0;
+}
 
 export type ParsedFrontmatter = {
   name?: string;
@@ -195,10 +220,46 @@ function addSkill(c: Collector, skill: ResolvedSkill): void {
   c.byKey.set(key, { ...skill, name });
 }
 
+async function readSkillHeadCached(
+  filePath: string,
+  st: { mtimeMs: number; size: number; ino: number },
+  canonicalFn: (p: string) => Promise<string>,
+): Promise<SkillHeadCacheEntry | null> {
+  const cached = skillHeadCache.get(filePath);
+  if (cached !== undefined && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.ino === st.ino) {
+    skillHeadHits++;
+    skillHeadCache.delete(filePath);
+    skillHeadCache.set(filePath, cached);
+    return cached;
+  }
+  skillHeadReads++;
+  const head = await readHead(filePath);
+  if (head === null) return null;
+  const { frontmatter, body } = parseSkillFrontmatter(head);
+  const fallbackDesc = frontmatter.description !== undefined ? "" : fallbackDescription(body);
+  const realPath = await canonicalFn(filePath);
+  const entry: SkillHeadCacheEntry = {
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    ino: st.ino,
+    frontmatter,
+    fallbackDesc,
+    realPath,
+  };
+  skillHeadCache.delete(filePath);
+  if (skillHeadCache.size >= SKILL_HEAD_CACHE_MAX) {
+    const oldest = skillHeadCache.keys().next().value;
+    if (oldest !== undefined) skillHeadCache.delete(oldest);
+  }
+  skillHeadCache.set(filePath, entry);
+  return entry;
+}
+
 async function scanSkillDir(
   c: Collector,
   dir: string,
   source: SkillSource,
+  canonicalFn: (p: string) => Promise<string>,
   opts?: {
     skipInside?: (string | null)[];
     classify?: (entryName: string, description: string, realDir: string) => SkillSource;
@@ -213,24 +274,29 @@ async function scanSkillDir(
     const skillMd = join(itemDir, "SKILL.md");
     const st = await stat(skillMd).catch(() => null);
     if (!st?.isFile()) continue;
-    const realDir = await canonical(itemDir);
+    const realDir = await canonicalFn(itemDir);
     if (opts?.skipInside?.some((root) => isInside(realDir, root))) continue;
-    const head = await readHead(skillMd);
-    if (head === null) continue;
-    const { frontmatter, body } = parseSkillFrontmatter(head);
+    const parsed = await readSkillHeadCached(skillMd, st, canonicalFn);
+    if (parsed === null) continue;
+    const { frontmatter, fallbackDesc, realPath } = parsed;
     if (frontmatter.disableSlashCommand === true || frontmatter.userInvocable === false) continue;
     const name = opts?.overrideNames?.get(entry) ?? frontmatter.name ?? entry;
-    const description = compactDescription(frontmatter.description ?? fallbackDescription(body));
+    const description = compactDescription(frontmatter.description ?? fallbackDesc);
     const actualSource = opts?.classify ? opts.classify(entry, description, realDir) : source;
-    addSkill(c, { name, description, source: actualSource, path: await canonical(skillMd) });
+    addSkill(c, { name, description, source: actualSource, path: realPath });
   }
 }
 
-async function scanClaudeCommands(c: Collector, root: string, source: SkillSource): Promise<void> {
+async function scanClaudeCommands(
+  c: Collector,
+  root: string,
+  source: SkillSource,
+  canonicalFn: (p: string) => Promise<string>,
+): Promise<void> {
   const visited = new Set<string>();
   const walk = async (dir: string, depth: number): Promise<void> => {
     if (depth > MAX_COMMAND_DEPTH || c.byKey.size >= MAX_SKILLS) return;
-    const real = await canonical(dir);
+    const real = await canonicalFn(dir);
     if (visited.has(real)) return;
     visited.add(real);
     const entries = (await listDir(dir)).sort();
@@ -250,19 +316,23 @@ async function scanClaudeCommands(c: Collector, root: string, source: SkillSourc
       const rel = relative(root, full).replace(/\\/g, "/");
       const fallbackName = rel.slice(0, -3).split("/").filter(Boolean).join(":");
       if (fallbackName === "") continue;
-      const head = await readHead(full);
-      if (head === null) continue;
-      const { frontmatter, body } = parseSkillFrontmatter(head);
+      const parsed = await readSkillHeadCached(full, resolved, canonicalFn);
+      if (parsed === null) continue;
+      const { frontmatter, fallbackDesc, realPath } = parsed;
       if (frontmatter.disableSlashCommand === true || frontmatter.userInvocable === false) continue;
       const name = frontmatter.name ?? fallbackName;
-      const description = compactDescription(frontmatter.description ?? fallbackDescription(body));
-      addSkill(c, { name, description, source, path: await canonical(full) });
+      const description = compactDescription(frontmatter.description ?? fallbackDesc);
+      addSkill(c, { name, description, source, path: realPath });
     }
   };
   await walk(root, 0);
 }
 
-async function scanAgyPlugins(c: Collector, gemini: string): Promise<void> {
+async function scanAgyPlugins(
+  c: Collector,
+  gemini: string,
+  canonicalFn: (p: string) => Promise<string>,
+): Promise<void> {
   const pluginsRoot = join(gemini, "config", "plugins");
   const pluginDirs = (await listDir(pluginsRoot)).sort();
   if (pluginDirs.length === 0) return;
@@ -287,7 +357,7 @@ async function scanAgyPlugins(c: Collector, gemini: string): Promise<void> {
         if (JSON.parse(metaRaw)?.disabled === true) continue;
       } catch {}
     }
-    await scanSkillDir(c, join(pluginPath, "skills"), "agent");
+    await scanSkillDir(c, join(pluginPath, "skills"), "agent", canonicalFn);
   }
 }
 
@@ -310,12 +380,21 @@ export async function collectSkills(opts: CollectSkillsOptions): Promise<Resolve
   const runtime = opts.runtime;
   const disabled = runtime === "claude" ? CLAUDE_DISABLED_SKILLS : new Set<string>();
   const c: Collector = { byKey: new Map(), disabled };
-  const sharedRoot = opts.workspaceSkillsDir ? await canonical(opts.workspaceSkillsDir) : null;
+  const realCache = new Map<string, Promise<string>>();
+  const canonicalCached = (p: string): Promise<string> => {
+    let hit = realCache.get(p);
+    if (hit === undefined) {
+      hit = canonical(p);
+      realCache.set(p, hit);
+    }
+    return hit;
+  };
+  const sharedRoot = opts.workspaceSkillsDir ? await canonicalCached(opts.workspaceSkillsDir) : null;
   const siteRoot = opts.siteSkillsDir !== undefined
-    ? (opts.siteSkillsDir ? await canonical(opts.siteSkillsDir) : null)
+    ? (opts.siteSkillsDir ? await canonicalCached(opts.siteSkillsDir) : null)
     : (() => {
         const s = siteSkills();
-        return s === null ? null : canonical(s);
+        return s === null ? null : canonicalCached(s);
       })();
   const resolvedSiteRoot = await siteRoot;
   const skipShared = [sharedRoot, resolvedSiteRoot];
@@ -327,26 +406,29 @@ export async function collectSkills(opts: CollectSkillsOptions): Promise<Resolve
     if (opts.cwd) {
       const cwd = opts.cwd;
       if (runtime === "agy") {
-        await scanSkillDir(c, join(cwd, ".agent", "skills"), "session", { skipInside: skipShared });
-        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agent", "skills"), "session", canonicalCached, { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
       } else if (runtime === "claude") {
-        await scanSkillDir(c, join(cwd, ".claude", "skills"), "session", { skipInside: skipShared });
-        await scanClaudeCommands(c, join(cwd, ".claude", "commands"), "session");
-        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".claude", "skills"), "session", canonicalCached, { skipInside: skipShared });
+        await scanClaudeCommands(c, join(cwd, ".claude", "commands"), "session", canonicalCached);
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
       } else if (runtime === "copilot") {
-        await scanSkillDir(c, join(cwd, ".github", "skills"), "session", { skipInside: skipShared });
-        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".github", "skills"), "session", canonicalCached, { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
       } else if (runtime === "cursor") {
-        await scanSkillDir(c, join(cwd, ".cursor", "skills"), "session", { skipInside: skipShared });
-        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".cursor", "skills"), "session", canonicalCached, { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
       } else if (runtime === "devin") {
-        await scanSkillDir(c, join(cwd, ".devin", "skills"), "session", { skipInside: skipShared });
-        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".devin", "skills"), "session", canonicalCached, { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
       } else if (runtime === "kiro") {
-        await scanSkillDir(c, join(cwd, ".kiro", "skills"), "session", { skipInside: skipShared });
-        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".kiro", "skills"), "session", canonicalCached, { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
+      } else if (runtime === "fx") {
+        await scanSkillDir(c, join(cwd, ".fx", "skills"), "session", canonicalCached, { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
       } else {
-        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", { skipInside: skipShared });
+        await scanSkillDir(c, join(cwd, ".agents", "skills"), "session", canonicalCached, { skipInside: skipShared });
       }
     }
     if (opts.presetDirs && opts.presetDirs.length > 0) {
@@ -365,7 +447,7 @@ export async function collectSkills(opts: CollectSkillsOptions): Promise<Resolve
             linked.add(chosen);
             if (chosen !== n) overrides.set(n, chosen);
           }
-          await scanSkillDir(c, dir, "session", { skipInside: skipShared, overrideNames: overrides });
+          await scanSkillDir(c, dir, "session", canonicalCached, { skipInside: skipShared, overrideNames: overrides });
         }
       }
     }
@@ -376,8 +458,8 @@ export async function collectSkills(opts: CollectSkillsOptions): Promise<Resolve
   if (runtime === "agy") {
     const primaryGemini = profileHome ? geminiDir(profileHome) : null;
     if (primaryGemini !== null) {
-      await scanSkillDir(c, join(primaryGemini, "config", "skills"), "agent", { skipInside: skipShared });
-      await scanAgyPlugins(c, primaryGemini);
+      await scanSkillDir(c, join(primaryGemini, "config", "skills"), "agent", canonicalCached, { skipInside: skipShared });
+      await scanAgyPlugins(c, primaryGemini, canonicalCached);
     }
     const builtinCandidates = [
       ...(primaryGemini !== null ? [join(primaryGemini, "antigravity-cli", "builtin", "skills")] : []),
@@ -386,35 +468,37 @@ export async function collectSkills(opts: CollectSkillsOptions): Promise<Resolve
     for (const dir of new Set(builtinCandidates)) {
       const entries = await listDir(dir);
       if (entries.length === 0) continue;
-      await scanSkillDir(c, dir, "agent", { skipInside: skipShared });
+      await scanSkillDir(c, dir, "agent", canonicalCached, { skipInside: skipShared });
       break;
     }
   } else if (runtime === "claude" && opts.profile) {
     const claudeHome = isMachine(opts.profile) ? join(userHome, ".claude") : opts.profile.home;
-    await scanSkillDir(c, join(claudeHome, "skills"), "agent", { skipInside: skipShared });
-    await scanClaudeCommands(c, join(claudeHome, "commands"), "agent");
+    await scanSkillDir(c, join(claudeHome, "skills"), "agent", canonicalCached, { skipInside: skipShared });
+    await scanClaudeCommands(c, join(claudeHome, "commands"), "agent", canonicalCached);
   } else if (runtime === "codex" && profileHome !== null) {
-    await scanSkillDir(c, join(profileHome, "skills"), "agent", { skipInside: skipShared });
-    await scanSkillDir(c, join(profileHome, "skills", ".system"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(profileHome, "skills"), "agent", canonicalCached, { skipInside: skipShared });
+    await scanSkillDir(c, join(profileHome, "skills", ".system"), "agent", canonicalCached, { skipInside: skipShared });
   } else if (runtime === "copilot" && profileHome !== null) {
-    await scanSkillDir(c, join(copilotHome(profileHome), "skills"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(copilotHome(profileHome), "skills"), "agent", canonicalCached, { skipInside: skipShared });
   } else if (runtime === "cursor" && profileHome !== null) {
-    await scanSkillDir(c, join(cursorHome(profileHome), "skills"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(cursorHome(profileHome), "skills"), "agent", canonicalCached, { skipInside: skipShared });
   } else if (runtime === "grok" && profileHome !== null) {
-    await scanSkillDir(c, join(grokHome(profileHome), "skills"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(grokHome(profileHome), "skills"), "agent", canonicalCached, { skipInside: skipShared });
   } else if (runtime === "devin" && profileHome !== null) {
-    await scanSkillDir(c, join(devinHome(profileHome), "skills"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(devinHome(profileHome), "skills"), "agent", canonicalCached, { skipInside: skipShared });
   } else if (runtime === "hermes" && profileHome !== null) {
-    await scanSkillDir(c, join(hermesHome(profileHome), "skills"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(hermesHome(profileHome), "skills"), "agent", canonicalCached, { skipInside: skipShared });
   } else if (runtime === "kiro" && profileHome !== null) {
-    await scanSkillDir(c, join(kiroHome(profileHome), "skills"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(kiroHome(profileHome), "skills"), "agent", canonicalCached, { skipInside: skipShared });
+  } else if (runtime === "fx" && profileHome !== null) {
+    await scanSkillDir(c, join(fxHome(profileHome), "skills"), "agent", canonicalCached, { skipInside: skipShared });
   } else if (runtime === "dsh" && profileHome !== null) {
-    await scanSkillDir(c, join(profileHome, "agents", "skills"), "agent", { skipInside: skipShared });
+    await scanSkillDir(c, join(profileHome, "agents", "skills"), "agent", canonicalCached, { skipInside: skipShared });
   }
 
   // 3. Shared workspace, project memory, and station built-in skills.
   if (opts.workspaceSkillsDir) {
-    await scanSkillDir(c, opts.workspaceSkillsDir, "workspace", {
+    await scanSkillDir(c, opts.workspaceSkillsDir, "workspace", canonicalCached, {
       classify: (entryName, description, realDir) => {
         if (BUILTIN_SET.has(entryName) || isInside(realDir, resolvedSiteRoot)) return "builtin";
         if (description.startsWith(PROJECT_MEMORY_PREFIX)) return "project";

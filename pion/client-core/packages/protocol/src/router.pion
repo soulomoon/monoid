@@ -10,6 +10,7 @@ pub struct ActiveSub {
   pub topic_key : String
   pub keyed : Bool
   pub mut last_value : Option[base_codec::Json]
+  born : Int64
   mut reads_chats : Bool
   mut projected_at : Int64
   mut unseen_change : Bool
@@ -23,6 +24,8 @@ pub struct ActiveSub {
   /// What it was asked with (`have`, `from`) while its first value has not gone yet (it went `Waiting`): taken as
   /// that value goes (`store.ts` `#have` / `#from` till `#first`), let go of by a refusal, a boundary or a switch.
   pub mut asked : Option[(Option[String], Option[Int64])]
+  /// What its `last_value` was made of, where its topic is a retained one (`router_retained.pion`).
+  mut retained_stamp : Option[String]
 }
 
 pub struct Slice1Router {
@@ -30,13 +33,21 @@ pub struct Slice1Router {
   pub md_store : store::MdStore
   pub md_stores : store::MdStores
   pub mut workspace : String
-  subs : Map[Int64, ActiveSub]
-  sub_ids : Array[Int64]
+  subs : Subscriptions[ActiveSub]
+  mut sub_serial : Int64
+  chat_reads : ChatReads
+  on_sub_change : Option[(Int64, Option[Topic], Option[Topic]) -> Unit]
   mut in_view : Bool
   pub kept : KeptValues
+  /// What retained topics' pages were sent last as they were let go of (`router_retained.pion`).
+  retained : RetainedValues
   mut topic_evaluator : Option[(Int64, Topic) -> Option[CoreEvent]]
   /// A topic's `authGen` and `vaultGen` now (`AuthGenTracker::auth_gen_of` / `vault_gen_of`); none: both 0.
   mut gen_of : Option[(Topic) -> (Int64, Int64)]
+  /// Set by a host that says again what a hidden page left behind a topic a step (`core_runtime`'s `FrameRefreshes`):
+  /// shown again, the topics are only noted here (`take_unseen_shown`), each made in its turn (`refresh_unseen_of`).
+  mut unseen_later : Bool
+  unseen_shown : Array[String]
 }
 
 pub fn Slice1Router::new(
@@ -44,6 +55,7 @@ pub fn Slice1Router::new(
   md_store : store::MdStore,
   workspace : String = "default",
   md_stores : Option[store::MdStores] = None,
+  on_sub_change : Option[(Int64, Option[Topic], Option[Topic]) -> Unit] = None,
 ) -> Slice1Router {
   let reg = match md_stores {
     Some(r) => r
@@ -54,12 +66,17 @@ pub fn Slice1Router::new(
     md_store: md_store,
     md_stores: reg,
     workspace: workspace,
-    subs: Map::new(),
-    sub_ids: [],
+    subs: Subscriptions::new(),
+    sub_serial: 0L,
+    chat_reads: ChatReads::new(),
+    on_sub_change,
     in_view: true,
     kept: KeptValues::new(db.shell),
+    retained: RetainedValues::new(),
     topic_evaluator: None,
     gen_of: None,
+    unseen_later: false,
+    unseen_shown: [],
   }
 }
 
@@ -88,6 +105,7 @@ fn Slice1Router::gens(self : Slice1Router, topic : Topic) -> (Int64, Int64) {
 fn Slice1Router::note_sent(self : Slice1Router, sub : ActiveSub, value : Option[base_codec::Json]) -> Unit {
   sub.last_value = value
   sub.last_error = None
+  if sub.kept_token.is_some() { self.subs.note_token(sub.id, false) }
   sub.kept_token = None
   sub.walks.clear()
   sub.last_source = value
@@ -112,8 +130,8 @@ pub fn Slice1Router::md_store_for(self : Slice1Router, station : String) -> stor
 }
 
 /// Flush all pending `md_kept` / `log_use` writes across the shared `store::MdStores` registry.
-pub fn Slice1Router::flush_md_stores(self : Slice1Router) -> Unit {
-  self.md_stores.flush_all()
+pub fn Slice1Router::flush_md_stores(self : Slice1Router, allow_evict : Bool = true) -> Unit {
+  self.md_stores.flush_all(allow_evict=allow_evict)
 }
 
 /// Clear and drop all extra per-station `MdStore`s in the shared `store::MdStores` registry.
@@ -127,19 +145,18 @@ pub fn Slice1Router::switch_db(self : Slice1Router, new_db : sql::Sql) -> Unit {
   self.db = new_db
   self.md_stores.switch_db(new_db)
   self.invalidate_kept_where(fn(_topic) { true })
-  for i in 0..<self.sub_ids.length() {
-    match self.subs.get(self.sub_ids[i]) {
-      Some(sub) => {
-        sub.last_value = None
-        sub.last_error = None
-        sub.kept_token = None
-        sub.walks.clear()
-        sub.last_source = None
-        sub.asked = None
-      }
-      None => ()
-    }
-  }
+  for sub in self.subs.all() { self.reset_sub(sub) }
+}
+
+fn Slice1Router::reset_sub(self : Slice1Router, sub : ActiveSub) -> Unit {
+  sub.last_value = None
+  sub.last_error = None
+  if sub.kept_token.is_some() { self.subs.note_token(sub.id, false) }
+  sub.kept_token = None
+  sub.walks.clear()
+  sub.last_source = None
+  sub.asked = None
+  sub.retained_stamp = None
 }
 
 pub fn Slice1Router::active_sub(self : Slice1Router, id : Int64) -> Option[String] {
@@ -158,14 +175,19 @@ pub fn Slice1Router::active_sub_topic(self : Slice1Router, id : Int64) -> Option
 
 pub fn Slice1Router::active_subs_snapshot(self : Slice1Router) -> Array[(Int64, Topic)] {
   let out : Array[(Int64, Topic)] = []
-  for i in 0..<self.sub_ids.length() {
-    let sid = self.sub_ids[i]
-    match self.subs.get(sid) {
-      Some(s) => out.push((sid, s.topic))
-      None => ()
-    }
-  }
+  for sub in self.subs.all() { out.push((sub.id, sub.topic)) }
   out
+}
+
+/// An independent snapshot in subscription order, restricted to one name.
+pub fn Slice1Router::active_subs_named(self : Slice1Router, name : String) -> Array[(Int64, Topic)] {
+  let out : Array[(Int64, Topic)] = []
+  for sub in self.subs.named(name) { out.push((sub.id, sub.topic)) }
+  out
+}
+
+fn Slice1Router::current(self : Slice1Router, sub : ActiveSub) -> Bool {
+  self.subs.get(sub.id) is Some(now) && physical_equal(now, sub)
 }
 
 pub fn Slice1Router::kept_count(self : Slice1Router) -> Int {
@@ -174,6 +196,8 @@ pub fn Slice1Router::kept_count(self : Slice1Router) -> Int {
 
 pub fn Slice1Router::invalidate_kept_where(self : Slice1Router, pred : (Topic) -> Bool) -> Unit {
   self.kept.invalidate(pred)
+  // (what is kept of the pages let go of goes with it: a boundary, another account's database, a station forgotten)
+  self.retained.forget_where(pred)
 }
 
 /// Clear `last_value` and `last_source` on one subscription by `id`.
@@ -182,12 +206,7 @@ pub fn Slice1Router::invalidate_sub_cache_by_id(self : Slice1Router, id : Int64)
     Some(sub) => {
       self.kept.forget(sub.topic)
       self.clear_active_kept_tokens(sub.topic)
-      sub.last_value = None
-      sub.last_error = None
-      sub.kept_token = None
-      sub.walks.clear()
-      sub.last_source = None
-      sub.asked = None
+      self.reset_sub(sub)
     }
     None => ()
   }
@@ -197,32 +216,8 @@ pub fn Slice1Router::invalidate_sub_cache_by_id(self : Slice1Router, id : Int64)
 /// re-anchoring emits a full fresh `Value` (or `Waiting`) under the new generation.
 pub fn Slice1Router::invalidate_sub_cache_where(self : Slice1Router, pred : (Topic) -> Bool) -> Unit {
   self.kept.invalidate(pred)
-  for i in 0..<self.sub_ids.length() {
-    match self.subs.get(self.sub_ids[i]) {
-      Some(sub) =>
-      if pred(sub.topic) {
-        sub.last_value = None
-        sub.last_error = None
-        sub.kept_token = None
-        sub.walks.clear()
-        sub.last_source = None
-        sub.asked = None
-      }
-      None => ()
-    }
-  }
-}
-
-fn Slice1Router::remove_sub_id(self : Slice1Router, id : Int64) -> Unit {
-  let next : Array[Int64] = []
-  for i in 0..<self.sub_ids.length() {
-    if self.sub_ids[i] != id {
-      next.push(self.sub_ids[i])
-    }
-  }
-  self.sub_ids.clear()
-  for i in 0..<next.length() {
-    self.sub_ids.push(next[i])
+  for sub in self.subs.all() {
+    if pred(sub.topic) && self.current(sub) { self.reset_sub(sub) }
   }
 }
 
@@ -656,7 +651,12 @@ fn Slice1Router::evaluate_topic_value(self : Slice1Router, id : Int64, topic : T
 
 // These are the table names in the store's declared SELECTs. An evaluation served
 // by an in-memory memo retains its previous dependency until the subscription ends.
-fn Slice1Router::evaluate_read(self : Slice1Router, id : Int64, topic : Topic, read_value : Option[() -> CoreEvent] = None) -> (CoreEvent, Bool) {
+// A retained topic's read says what its value was made of too (`router_retained.pion`), as it was made.
+fn Slice1Router::evaluate_read(self : Slice1Router, id : Int64, topic : Topic, read_value : Option[() -> CoreEvent] = None) -> (CoreEvent, Bool, Option[String]) {
+  self.read_stamped(topic, fn() -> (CoreEvent, Bool) { self.evaluate_read_traced(id, topic, read_value) })
+}
+
+fn Slice1Router::evaluate_read_traced(self : Slice1Router, id : Int64, topic : Topic, read_value : Option[() -> CoreEvent]) -> (CoreEvent, Bool) {
   let read = [false]
   let value = self.db.with_read_trace(fn(q : String) -> Unit {
     if !read[0] {
@@ -669,51 +669,9 @@ fn Slice1Router::evaluate_read(self : Slice1Router, id : Int64, topic : Topic, r
 
 /// A pending refresh leaves each subscriber's diff base intact, but it cannot answer a new subscriber.
 pub fn Slice1Router::invalidate_first_reads(self : Slice1Router, include : (Topic) -> Bool) -> Unit {
-  for id in self.sub_ids {
-    match self.subs.get(id) {
-      Some(sub) if include(sub.topic) => sub.projected_at = -1L
-      _ => ()
-    }
+  for sub in self.subs.all() {
+    if include(sub.topic) { sub.projected_at = -1L }
   }
-}
-
-/// Reuse a displayed heavy projection for the first frame of a second subscriber.
-fn Slice1Router::first_read(self : Slice1Router, id : Int64, topic : Topic, key : String) -> (CoreEvent, Bool) {
-  if evaluate_topic_policy(topic).lazy_when_idle {
-    let (ag, vg) = self.gens(topic)
-    let generation = self.db.write_generation()
-    for sid in self.sub_ids {
-      if sid == id { continue }
-      match self.subs.get(sid) {
-        Some(sub) if sub.topic_key == key && sub.auth_gen == ag && sub.vault_gen == vg && sub.projected_at == generation => {
-          match sub.last_source {
-            Some(source) => return (CoreEvent::Value(id, source, None), sub.reads_chats)
-            None => ()
-          }
-        }
-        _ => ()
-      }
-    }
-  }
-  self.evaluate_read(id, topic)
-}
-
-/// A commit to chat also invalidates subscriptions that read through other projections.
-/// The router compares the new answer with the one delivered to each subscriber.
-pub fn Slice1Router::refresh_chat_reads(self : Slice1Router, covered : Array[String]) -> Array[(Topic, CoreEvent)] {
-  let events : Array[(Topic, CoreEvent)] = []
-  for sid in self.sub_ids {
-    match self.subs.get(sid) {
-      Some(sub) if sub.reads_chats && !covered.contains(sub.topic.name) => {
-        match self.refresh_sub(sid) {
-          Some(ev) => events.push((sub.topic, ev))
-          None => ()
-        }
-      }
-      _ => ()
-    }
-  }
-  events
 }
 
 fn Slice1Router::defer_unseen_refresh(self : Slice1Router, sub : ActiveSub) -> Bool {
@@ -753,11 +711,16 @@ pub fn Slice1Router::refresh_sub(self : Slice1Router, id : Int64, read_value : O
   self.refresh_sub_read(sub, self.evaluate_read(id, sub.topic, read_value=read_value))
 }
 
-fn Slice1Router::refresh_sub_read(self : Slice1Router, sub : ActiveSub, read : (CoreEvent, Bool)) -> Option[CoreEvent] {
+fn Slice1Router::refresh_sub_read(self : Slice1Router, sub : ActiveSub, read : (CoreEvent, Bool, Option[String])) -> Option[CoreEvent] {
+  if !self.current(sub) { return None }
   let id = sub.id
-  let (value, reads_chats) = read
-  sub.reads_chats = sub.reads_chats || reads_chats
+  let (value, reads_chats, stamp) = read
+  if reads_chats { self.chat_reads.promote(sub) }
   sub.projected_at = self.db.write_generation()
+  if topic_answers_retained(sub.topic) {
+    // (what this read was made of, noted as it was made: whatever goes to it now is of that)
+    sub.retained_stamp = stamp
+  }
   match value {
     CoreEvent::Value(_, next_val, bytes) => {
       sub.last_error = None
@@ -793,7 +756,7 @@ fn Slice1Router::refresh_sub_read(self : Slice1Router, sub : ActiveSub, read : (
           sub.last_value = Some(kept.value)
           if ops.length() == 0 { return None }
           self.clear_active_kept_tokens(sub.topic)
-          if sub.keyed && change_is_heavier(ops, kept.value, spec) {
+          if profile_models_delta_too_large(sub.topic.name, ops) || (sub.keyed && change_is_heavier(ops, kept.value, spec)) {
             Some(CoreEvent::Value(id, kept.value, bytes))
           } else {
             Some(CoreEvent::Delta(id, ops, None, false))
@@ -853,41 +816,33 @@ pub fn Slice1Router::refresh_topics_matching(
   timing : Option[RefreshTiming] = None,
   deferred_only : Bool = false,
 ) -> Array[(Topic, CoreEvent)] {
-  let projected : Map[String, (CoreEvent, Bool)] = Map::new()
+  self.refresh_candidates(self.subs.all(), include, timing, deferred_only)
+}
+
+/// Snapshot owners across distinct topic names in registration order before any callback runs.
+pub fn Slice1Router::refresh_names_matching(self : Slice1Router, names : Array[String], include : (Topic) -> Bool) -> Array[(Topic, CoreEvent)] {
+  let candidates : Array[ActiveSub] = []
+  for id in self.ids_for_names(names) {
+    if self.subs.get(id) is Some(sub) { candidates.push(sub) }
+  }
+  self.refresh_candidates(candidates, include, None, false)
+}
+
+fn Slice1Router::refresh_candidates(
+  self : Slice1Router, candidates : Array[ActiveSub], include : (Topic) -> Bool,
+  timing : Option[RefreshTiming], deferred_only : Bool,
+) -> Array[(Topic, CoreEvent)] {
+  let projected : Map[String, (CoreEvent, Bool, Option[String])] = Map::new()
   let out : Array[(Topic, CoreEvent)] = []
-  for sid in self.sub_ids {
-    let sub = match self.subs.get(sid) { Some(s) => s; None => continue }
-    if (deferred_only && !sub.unseen_change) || !include(sub.topic) { continue }
+  for sub in candidates {
+    if !self.current(sub) { continue }
+    if (deferred_only && !sub.unseen_change) || !include(sub.topic) || !self.current(sub) { continue }
     // These projections have no subscription-local window or byte payload.
     let result = if evaluate_topic_policy(sub.topic).lazy_when_idle {
       if self.defer_unseen_refresh(sub) { continue }
-      let read = match projected.get(sub.topic_key) {
-        Some(was) => was
-        None => {
-          let start = refresh_tick(timing)
-          let made = self.evaluate_read(sid, sub.topic)
-          match timing {
-            Some(t) => {
-              let spent = (t.now)() - start
-              t.compute += spent
-              t.topics += 1
-              if spent >= t.slowest_ms {
-                t.slowest = sub.topic.name
-                t.slowest_ms = spent
-              }
-            }
-            None => ()
-          }
-          projected.set(sub.topic_key, made)
-          made
-        }
-      }
-      let start = refresh_tick(timing)
-      let update = self.refresh_sub_read(sub, read)
-      match timing { Some(t) => t.diff += (t.now)() - start; None => () }
-      update
+      self.refresh_lazy_read(sub, projected, timing)
     } else {
-      self.refresh_sub(sid)
+      self.refresh_sub(sub.id)
     }
     match result {
       Some(ev) => out.push((sub.topic, ev))
@@ -899,15 +854,7 @@ pub fn Slice1Router::refresh_topics_matching(
 
 /// Refresh all active subscriptions matching `topic_name`, returning pairs for the wire generations.
 pub fn Slice1Router::refresh_topic_with_topics(self : Slice1Router, topic_name : String, include : (Topic) -> Bool = fn(_topic) { true }) -> Array[(Topic, CoreEvent)] {
-  self.refresh_topics_matching(fn(t : Topic) -> Bool { t.name == topic_name && include(t) })
-}
-
-/// Once a page returns, compare each deferred topic with what its subscriber last received.
-pub fn Slice1Router::set_in_view(self : Slice1Router, in_view : Bool) -> Array[(Topic, CoreEvent)] {
-  if in_view == self.in_view { return [] }
-  self.in_view = in_view
-  if !in_view { return [] }
-  self.refresh_topics_matching(fn(_topic) { true }, deferred_only=true)
+  self.refresh_candidates(self.subs.named(topic_name), include, None, false)
 }
 
 /// Force re-evaluation of an active subscription (clearing cached `last_value`/`last_source` first),
@@ -917,13 +864,26 @@ pub fn Slice1Router::refresh_sub_force(self : Slice1Router, id : Int64) -> Optio
     Some(s) => s
     None => return None
   }
+  self.forget_sent(sub)
+  self.force_read(sub, self.evaluate_read(id, sub.topic))
+}
+
+/// What was sent of `sub` let go of: the next it is told goes whole (`refresh_sub_force`).
+fn Slice1Router::forget_sent(self : Slice1Router, sub : ActiveSub) -> Unit {
   self.kept.forget(sub.topic)
   self.clear_active_kept_tokens(sub.topic)
   self.note_sent(sub, None)
   sub.asked = None
   sub.unseen_change = false
-  let (value, reads_chats) = self.evaluate_read(id, sub.topic)
-  sub.reads_chats = sub.reads_chats || reads_chats
+}
+
+/// `read` told `sub` whole, what was sent of it let go of first (`forget_sent`).
+fn Slice1Router::force_read(self : Slice1Router, sub : ActiveSub, read : (CoreEvent, Bool, Option[String])) -> Option[(Topic, CoreEvent)] {
+  let id = sub.id
+  let (value, reads_chats, stamp) = read
+  if !self.current(sub) { return None }
+  if reads_chats { self.chat_reads.promote(sub) }
+  sub.retained_stamp = stamp
   match value {
     CoreEvent::Value(_, next_val, bytes) => {
       self.note_sent(sub, Some(next_val))
@@ -1245,33 +1205,17 @@ fn Slice1Router::handle_stations_list(self : Slice1Router, id : Int64, params : 
 
 /// A new publication retires tokens carried by active subscriptions of this topic.
 pub fn Slice1Router::clear_active_kept_tokens(self : Slice1Router, topic : Topic) -> Unit {
-  let key = topic_key(topic)
-  for id in self.sub_ids {
-    match self.subs.get(id) {
-      Some(other) if other.kept_token.is_some() && topic_key(other.topic) == key => other.kept_token = None
-      _ => ()
-    }
-  }
+  for other in self.subs.take_tokens(topic_key(topic)) { other.kept_token = None }
 }
 
 /// Match a token against the current value held by another active subscription.
 pub fn Slice1Router::active_kept_token(
   self : Slice1Router, topic : Topic, token : String, ag : Int64, vg : Int64, current : base_codec::Json,
 ) -> Bool {
-  let key = topic_key(topic)
-  for id in self.sub_ids {
-    match self.subs.get(id) {
-      Some(other) if other.kept_token == Some(token) && other.auth_gen == ag && other.vault_gen == vg &&
-      topic_key(other.topic) == key => {
-        match other.last_value {
-          Some(v) if physical_equal(v, current) || json_equal(v, current) => return true
-          _ => ()
-        }
-      }
-      _ => ()
-    }
-  }
-  false
+  self.subs.has_token(topic_key(topic), fn(other : ActiveSub) -> Bool {
+    other.kept_token == Some(token) && other.auth_gen == ag && other.vault_gen == vg &&
+    other.last_value is Some(v) && (physical_equal(v, current) || json_equal(v, current))
+  })
 }
 
 /// Take the kept value as the first answer goes. Look up `from` among the current subscriptions.
@@ -1296,6 +1240,7 @@ fn Slice1Router::first_of(
     Some(CoreEvent::Same(_)) => sub.kept_token = have
     _ => sub.kept_token = active_token
   }
+  if sub.kept_token.is_some() { self.subs.note_token(sub.id, true) }
   first
 }
 
@@ -1354,12 +1299,11 @@ pub fn Slice1Router::handle(self : Slice1Router, req : CoreRequest) -> Option[Co
     }
     CoreRequest::Subscribe(id, topic, keyed, from_id, have, _) => {
       let tk = topic_key(topic)
-      let (ev, reads_chats) = self.first_read(id, topic, tk)
-      if self.subs.get(id).is_none() {
-        self.sub_ids.push(id)
-      }
+      let (ev, reads_chats, stamp, retained) = self.first_read(id, topic, tk)
       let (ag, vg) = self.gens(topic)
+      self.sub_serial += 1L
       let sub = ActiveSub::{
+        born: self.sub_serial,
         reads_chats,
         projected_at: self.db.write_generation(),
         id: id,
@@ -1375,11 +1319,24 @@ pub fn Slice1Router::handle(self : Slice1Router, req : CoreRequest) -> Option[Co
         auth_gen: ag,
         vault_gen: vg,
         asked: None,
+        retained_stamp: stamp,
       }
-      self.subs.set(id, sub)
+      // Read the previous owner here, after evaluation (which can re-enter).
+      let previous = match self.subs.get(id) {
+        Some(old) => { self.chat_reads.drop(old); Some(old.topic) }
+        None => None
+      }
+      self.subs.set(id, topic, tk, sub)
+      if reads_chats { self.chat_reads.add(sub) }
+      if self.on_sub_change is Some(change) { change(id, previous, Some(topic)) }
       match ev {
         CoreEvent::Value(_, payload, bytes) => {
           self.note_sent(sub, Some(payload))
+          if retained {
+            // (a kept value: its page made again after, a step of its own, `take_answered_retained`)
+            sub.projected_at = -1L
+            self.retained.answered = Some(id)
+          }
           match self.first_of(sub, payload, have, from_id) {
             Some(first) => Some(first)
             None => Some(CoreEvent::Value(id, payload, bytes))
@@ -1399,9 +1356,10 @@ pub fn Slice1Router::handle(self : Slice1Router, req : CoreRequest) -> Option[Co
       }
     }
     CoreRequest::Unsubscribe(id, _unsub, keep) => {
-      let prev = self.subs.get(id)
-      self.subs.remove(id)
-      self.remove_sub_id(id)
+      let prev = self.subs.remove(id)
+      if prev is Some(old) { self.chat_reads.drop(old) }
+      if prev is Some(old) && self.on_sub_change is Some(change) { change(id, Some(old.topic), None) }
+      match prev { Some(sub) => self.retain_sub(sub); None => () }
       if keep {
         match prev {
           Some(sub) => {

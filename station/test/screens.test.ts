@@ -4686,7 +4686,7 @@ test("multi-workspace screen isolation: GET /screens, /screens/:id/*, answerScre
     let refreshedLangs: string[] = [];
     let events2!: Events;
     events2 = new Events({
-      readers: { read: async () => '{"rows":[]}' } as any,
+      readers: { read: async () => '{"rows":[],"scope":null}' } as any,
       said: () => [],
       subscribe: () => () => {},
       host: async () => ({}),
@@ -4777,4 +4777,47 @@ test("same physical device switching mesh endpoints (same lockId, new viewer.dev
 
   for (const v of [replaced, reopenHeld, takenBack, takeover]) await v.stream.finish();
   for (const v of [replaced, reopenHeld, takenBack, takeover]) await v.served;
+});
+
+// The station's screens told on the event stream (api/events.ts `screens`): made once a language of the streams open
+// and projected for each workspace they and the station's own workspaces name, read of the streams in one walk.
+
+const screensViewer = (workspace: string, home: boolean, n: number): Viewer => ({ sub: `u${n}`, email: `u${n}@example.com`, name: `U${n}`, role: "member", workspace, home, device: `d${n}` });
+
+test("screens are made once a language, in the order the streams name them, and projected once a workspace", async () => {
+  const events = new Events({
+    readers: { read: async () => '{"rows":[]}' } as any,
+    said: () => [],
+    subscribe: () => () => {},
+    host: async () => ({}),
+    jobLog: () => null,
+    logNow: async () => null,
+    sessionExists: () => false,
+    workspaces: () => [{ workspace: "ws-a", home: true }],
+  });
+  const streams = [];
+  for (const [ws, home, lang, n] of [["ws-a", true, "en", 1], ["ws-b", false, "zh", 2], ["ws-c", false, "en", 3], ["ws-b", false, "en", 4]] as const) {
+    streams.push((await events.open(screensViewer(ws, home, n), lang, false, [], [])).body as AsyncIterableIterator<Buffer>);
+  }
+  const made: string[] = [];
+  const projected: string[] = [];
+  events.screens((lang) => {
+    made.push(lang);
+    return (v: InWorkspace) => {
+      projected.push(`${lang}:${v.home ? "home" : v.workspace}`);
+      return { screens: [] };
+    };
+  });
+  assert.deepEqual(made, ["en", "zh"], "once a language, as the streams came");
+  assert.deepEqual(projected, ["en:home", "en:ws-b", "en:ws-c", "zh:home", "zh:ws-b", "zh:ws-c"], "the station's own first, then the streams', each once");
+  // Languages given: only those, the streams' workspaces still each projected.
+  made.length = 0;
+  projected.length = 0;
+  events.screens((lang) => {
+    made.push(lang);
+    return (v: InWorkspace) => (projected.push(`${lang}:${v.home ? "home" : v.workspace}`), { screens: [] });
+  }, ["zh"]);
+  assert.deepEqual(made, ["zh"]);
+  assert.deepEqual(projected, ["zh:home", "zh:ws-b", "zh:ws-c"]);
+  for (const s of streams) await s.return!();
 });

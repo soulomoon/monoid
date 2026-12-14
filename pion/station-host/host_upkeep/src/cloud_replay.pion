@@ -1,0 +1,117 @@
+// A seal can hold the room it needs to close. Notify the sessions actor without
+// waiting. Until the actor finishes, the old ledger pin remains the retry point.
+import "base_codec"
+import "sql_db"
+import "station_store"
+
+struct ReplayHandler {
+  send : (station_store::CloudReplay) -> Bool
+  turns : Map[String,Int]
+}
+
+let REPLAY_HANDLERS : Mutex[Map[String, ReplayHandler]] = Mutex::new(Map::new())
+let ACTIVE_REPLAYS : Mutex[Map[String, station_store::CloudReplay]] = Mutex::new(Map::new())
+
+fn replay_database(db : sql_db::Db) -> Result[String, String] {
+  let rows = catalog_sql(db.all("PRAGMA database_list", []))?
+  for row in rows { if text_of(row, "name") == "main" { return Ok(text_of(row, "file")) } }
+  Err("Cannot identify the session database.")
+}
+
+pub fn bind_cloud_replay(db : sql_db::Db, send : (station_store::CloudReplay) -> Bool) -> Result[() -> Unit, String] {
+  let path = replay_database(db)?
+  if path == "" { return Err("Session cleanup requires a station database.") }
+  let handlers = REPLAY_HANDLERS.lock()
+  handlers.set(path, ReplayHandler::{send:send,turns:Map::new()})
+  REPLAY_HANDLERS.unlock()
+  Ok(fn() -> Unit {
+    let current = REPLAY_HANDLERS.lock()
+    let _ = current.remove(path)
+    let pending = ACTIVE_REPLAYS.lock()
+    for id in pending.keys() {
+      if let Some(r) = pending.get(id) { if r.database == path { let _ = pending.remove(id) } }
+    }
+    ACTIVE_REPLAYS.unlock()
+    REPLAY_HANDLERS.unlock()
+  })
+}
+
+fn replay_id(r : station_store::CloudReplay) -> String {
+  base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(r.database), base_codec::json_str(r.ws),
+    base_codec::json_str(r.key), sql_db::int64_to_json(r.created)]))
+}
+
+// Rotate past failed conversations. Drop the cursor when all groups fit in one batch.
+fn replay_start(database : String, domain : String, count : Int) -> Int {
+  let handlers = REPLAY_HANDLERS.lock()
+  let mut start = 0
+  if let Some(h) = handlers.get(database) {
+    start = h.turns.get(domain).unwrap_or(0) % count
+    if count > 8 { h.turns.set(domain,(start + 1) % count) } else { let _ = h.turns.remove(domain) }
+  }
+  REPLAY_HANDLERS.unlock()
+  start
+}
+
+fn submit_cloud_replay(r : station_store::CloudReplay) -> Result[Unit, String] {
+  let handlers = REPLAY_HANDLERS.lock()
+  let send = match handlers.get(r.database) {
+    Some(f) => f.send
+    None => { REPLAY_HANDLERS.unlock(); return Err("Session cleanup is unavailable.") }
+  }
+  let active = ACTIVE_REPLAYS.lock()
+  let id = replay_id(r)
+  let mut ok = true
+  let mut held = active.contains(id)
+  for other in active.keys() {
+    let item = active[other]
+    if item.database == r.database && item.ws == r.ws && item.group == r.group { held = true }
+  }
+  if !held && active.length() < 8 {
+    active.set(id, r)
+    ok = send(r)
+    if !ok { let _ = active.remove(id) }
+  }
+  ACTIVE_REPLAYS.unlock()
+  REPLAY_HANDLERS.unlock()
+  if ok { Ok(()) } else { Err("Session cleanup is busy. Retry backup replay.") }
+}
+
+pub fn finish_cloud_replay(r : station_store::CloudReplay) -> Unit {
+  let active = ACTIVE_REPLAYS.lock()
+  let _ = active.remove(replay_id(r))
+  ACTIVE_REPLAYS.unlock()
+}
+
+fn cloud_replay_busy(database : String, ws : String, binding : String, origin : String) -> Bool {
+  let active = ACTIVE_REPLAYS.lock()
+  let mut found = false
+  for id in active.keys() {
+    if let Some(r) = active.get(id) {
+      if r.database == database && r.ws == ws && r.target_scope == binding && r.origin == origin { found = true }
+    }
+  }
+  ACTIVE_REPLAYS.unlock()
+  found
+}
+
+// Check the active ledger entry again before reading a replacement manifest.
+// Never hold the replay lock while reading SQLite or the configuration.
+fn pending_cloud_replay(db : sql_db::Db, ws : String, binding : String, origin : String,
+  key : String) -> Option[station_store::CloudReplay] {
+  let database = match replay_database(db) { Ok(path) => path; Err(_) => return None }
+  let active = ACTIVE_REPLAYS.lock()
+  let candidates : Array[station_store::CloudReplay] = []
+  for id in active.keys() {
+    if let Some(r) = active.get(id) {
+      if r.database == database && r.ws == ws && r.target_scope == binding && r.origin == origin && r.key == key {
+        candidates.push(r)
+      }
+    }
+  }
+  ACTIVE_REPLAYS.unlock()
+  for r in candidates {
+    if delete_routes_current(Some(r.routes)) && station_store::cloud_replay_matches(db, r).unwrap_or(false) { return Some(r) }
+  }
+  None
+}

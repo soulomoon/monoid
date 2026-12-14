@@ -129,7 +129,7 @@ export function decisionBody(text: string, card: Json): Json {
     .filter((o: Json) => !seen.has(o.label) && (seen.add(o.label), true))
     .slice(0, OPTIONS_MOST)
     .map((o: Json) => ({ label: o.label, ...(typeof o.detail === "string" && o.detail !== "" ? { detail: cut(o.detail) } : {}), ...(o.recommended === true ? { recommended: true } : {}) }));
-  return { text, input: "options", options, files: [] };
+  return { text, input: "options", options, ...(card?.multiple === true ? { multiple: true } : {}), files: [] };
 }
 
 /// The thread of a space's stream, and the stream of a thread.

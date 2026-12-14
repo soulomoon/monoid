@@ -18,14 +18,14 @@ import { parseCall, cancellable, callStation, counts, type Call } from "./core/c
 import { execute, handlers, hooks, rereadAfterWrite } from "./core/execute.ts";
 import { Router } from "./core/routing.ts";
 import { importFormer } from "./db/import.ts";
-import { Data, holds } from "./data.ts";
+import { Data, type OpenTiming, holds } from "./data.ts";
 import { chatDerive } from "./views/views.ts";
 import { Doing, FAILED_SHOWN_MS, heavy } from "./doing.ts";
 import { DriveKept } from "./drive-kept.ts";
 import { CoreError, HostError, asCoreError, failedIn, hostFailedLine } from "./error.ts";
 import { HEDGE, type Host } from "./host.ts";
 import { t } from "./i18n.ts";
-import { markdown } from "./markdown.ts";
+import { forgetMarkdown, markdown, mdForOrigin } from "./markdown.ts";
 import { AHEAD_AFTER_MS, MdAhead } from "./md-ahead.ts";
 import * as prefs from "./prefs.ts";
 import { Beside, parseClientMessage, topicKey, type CallAuth, type ClientId, type ClientMessage, type CoreMessage, type RequestId, type Topic, type WireGen } from "./protocol.ts";
@@ -37,11 +37,9 @@ import { Store } from "./store.ts";
 import { topicScopeOf } from "./auth-gen.ts";
 import { CloudSync } from "./sync/cloud.ts";
 import { Priority, Scheduler } from "./sync/scheduler.ts";
-import { Kind, SAMPLE, Tracer, service } from "./trace.ts";
-import { UseCounts, builtSink, type UsageSink } from "./use-counts.ts";
-import { ownBuild } from "./station/oldest.ts";
-import { spent, spentClock, spentSince } from "./spent.ts";
-import { checkWith, keepVerified } from "./vault/verified.ts";
+import { Kind, SAMPLE, Tracer } from "./trace.ts";
+import { spent, spentClock, spentSince, sqliteTotalBy, turnBegin, turnEnd } from "./spent.ts";
+import { boundedKept, checkWith, keepVerified } from "./vault/verified.ts";
 import { Wakes, WakingHost } from "./wake.ts";
 import { ofAddress, Workspaces } from "./workspace.ts";
 import { install as installStationCalls } from "./station/calls.ts";
@@ -49,6 +47,7 @@ import { install as installScreens, screenViewAuthOf } from "./screens.ts";
 import { install as installTerminals, terminalViewAuthOf } from "./terminals.ts";
 import { install as installFarview, farviewViewAuthOf } from "./farview.ts";
 import { install as installScheduling } from "./scheduling.ts";
+import { install as installSessionDelete } from "./session-delete.ts";
 import { Composers, install as installComposer } from "./composer.ts";
 import { StationsSync } from "./station/sync.ts";
 import { SendTrace } from "./station/send-trace.ts";
@@ -63,7 +62,6 @@ import { ViewCalls } from "./views/calls.ts";
 import { Attend } from "./attend.ts";
 import { Attention } from "./attention.ts";
 import { Pills } from "./pill.ts";
-import { AdminRelays } from "./sync/admin-relays.ts";
 import type { Choose } from "./choose.ts";
 import { installChoose } from "./choose-calls.ts";
 import { install as installShareIn } from "./share-in.ts";
@@ -96,9 +94,11 @@ import * as presetCalls from "./views/presets.ts";
 import * as projectCalls from "./views/projects.ts";
 import * as boardDraftCalls from "./views/board-drafts.ts";
 import * as progressCalls from "./views/progress.ts";
+import * as inboxStateCalls from "./views/inbox-state.ts";
 import * as workspaceSettingsCalls from "./views/workspace-settings.ts";
 import * as gitIdentityCalls from "./views/git-identity.ts";
 import * as movedChats from "./views/moved.ts";
+import * as movingGate from "./views/moving-gate.ts";
 import { MOVED } from "./station/requests.ts";
 import * as transferCalls from "./views/transfers.ts";
 import * as browseCalls from "./views/browse.ts";
@@ -148,8 +148,6 @@ export type Options = {
   /// Who the accounts are with (account-provider.ts): still.fail cloud unless the embedding app gives another
   /// (`commaAccountProvider`, comma.ts).
   account?: AccountProviderFactory;
-  /// Where what people use is counted to (use-counts.ts): the project this build was given unless a test gives its own.
-  usage?: UsageSink | null;
   /// What the start spent before the core, where its host measured it.
   boot?: Boot;
 };
@@ -165,10 +163,6 @@ export class Inner {
   /// When the core's own first step began (the host's monotonic ms; -1: not yet): the start's span's zero
   /// (`startTrace`), what the app's first page is timed from too (`app.first_page` `since_core_ms`).
   startedAt = -1;
-  /// What people use, counted for still.fail's PostHog project where the app says so (use-counts.ts).
-  useCounts!: UseCounts;
-  /// What app the UI said it is (`client.device`'s `app`): the counts' `app`.
-  deviceApp = "";
   /// Whether client telemetry (error/metric/send-trace spans) is enabled; controlled by `client.reports` (null: not yet
   /// told, the spans made then kept on this device until it is: trace.ts `Tracer.setOn`).
   reporting: boolean | null = null;
@@ -207,6 +201,9 @@ export class Inner {
   deviceId: () => Effect.Effect<string, CoreError> = () =>
     Effect.catch(Effect.map(this.mesh(), (mesh) => mesh.deviceId()), () => readDeviceId(this.host));
   attention!: Attention;
+  /// When the UIs last asked anything of the core (`monotonicMs`): what a database keeps up of one statement waits
+  /// for the device to be idle (db/maintenance.ts `Quiet`).
+  asked = 0;
   choose!: Choose;
   /// A person's presets and starred models as their devices carry them (views/presets.ts).
   presets!: presetCalls.PresetViews;
@@ -214,6 +211,8 @@ export class Inner {
   boardDrafts!: boardDraftCalls.BoardDraftViews;
   /// How a person's agents are asked for progress, as their devices carry it (views/progress.ts).
   progress!: progressCalls.ProgressViews;
+  /// Per-person inbox triage state (dismissed + snoozed) carried across stations (views/inbox-state.ts).
+  inboxState!: inboxStateCalls.InboxStateViews;
   /// Workspace-wide shared settings carried across each workspace's stations (views/workspace-settings.ts).
   workspaceSettings!: workspaceSettingsCalls.WorkspaceSettingsViews;
   /// A person's own Git commit identity carried across all stations of their workspaces (views/git-identity.ts).
@@ -308,6 +307,8 @@ function startTrace(inner: Inner, boot: Boot | undefined): { step: (name: string
   };
 }
 const START_TOLD_MS = 30_000;
+/// How many of the databases' opening steps `core.start` says (`stillfail.ensure.<step>`), the longest: few attributes a span.
+const ENSURE_STEPS_SAID = 5;
 
 /// Process-wide monotonic connection instance counter (seeded from persisted device storage on `Core.make`),
 /// ensuring Core restarts never regress `conn` to a value `<=` the client's previous `conn_id`.
@@ -356,14 +357,9 @@ export class Core {
       inner.tracer = new Tracer(inner.host, inner.runner, options.sample ?? SAMPLE, TRACES, options.reports ?? null);
       inner.reporting = options.reports ?? null;
       inner.sendTrace = new SendTrace(inner.tracer, inner.runner, () => inner.host.monotonicMs(), () => inner.reporting !== false);
-      inner.useCounts = new UseCounts(inner.host, inner.runner, options.usage === undefined ? builtSink() : options.usage, () => inner.accounts.list()[0]?.sub ?? null, () => ({
-        app: inner.deviceApp !== "" ? inner.deviceApp : service.os === "browser" ? "web" : "",
-        os: service.os,
-        build: ownBuild(),
-      }));
-      prefs.setCounted(inner.useCounts.sends);
       prefs.setTraced((options.sample ?? SAMPLE) > 0);
       spentClock(() => inner.host.monotonicMs());
+      sqliteTotalBy(() => inner.host.sqlTotal?.()?.us ?? null);
       // How long this start took, by step, and till what the person's own lock is read from the device (the vaults'
       // pages and cards wait on it, views/vault.ts `lockRead`): a start grown slow says which step grew.
       const start = startTrace(inner, options.boot);
@@ -417,10 +413,15 @@ export class Core {
       // (an archive held for a station that left its workspace is never sent: local.ts `held`)
       inner.data.onForgotten = (station) => inner.views?.local.forgetStation(station);
       inner.data.onSignedOut = (sub, me) => {
+        inner.views?.local.forgetMoves(sub);
         inner.cloudSync?.signedOut(sub, me);
         pluginModules.forgetAccount(inner, sub);
+        vaultCalls.forgetAccount(inner);
       };
-      inner.data.onWorkspaceDropped = (sub, ws) => pluginModules.forgetWorkspace(inner, sub, ws);
+      inner.data.onWorkspaceDropped = (sub, ws) => {
+        pluginModules.forgetWorkspace(inner, sub, ws);
+        vaultCalls.forgetWorkspace(inner, ws);
+      };
       inner.data.onNote = () => inner.status.setDb(inner.data.notes);
       inner.data.onRoomAgain = (kept) => inner.stations?.roomAgain(kept);
       inner.data.onReplay = (affected) => inner.stations?.replayWrites(affected);
@@ -438,12 +439,16 @@ export class Core {
       const firstSubs = defer ? [primarySub] : subs;
       const restSubs = defer ? subs.filter((s) => s !== primarySub) : [];
       inner.data.setOrder(subs, restSubs);
-      const dbTiming = { openMs: 0, ensureMs: 0, importMs: 0 };
+      const dbTiming: OpenTiming = { openMs: 0, ensureMs: 0, importMs: 0, steps: {} };
       yield* inner.data.openAccounts(firstSubs, dbTiming);
       start.set("stillfail.ms.db_device", Math.round(dbDeviceMs));
       start.set("stillfail.ms.db_open", Math.round(dbTiming.openMs));
       start.set("stillfail.ms.db_ensure", Math.round(dbTiming.ensureMs));
       start.set("stillfail.ms.db_import", Math.round(dbTiming.importMs));
+      // (the steps of the databases' opening that took longest, a few: what `db_ensure` went to)
+      const ensured = Object.entries(dbTiming.steps ?? {}).map(([step, ms]) => [step, Math.round(ms)] as const).filter(([, ms]) => ms > 0);
+      ensured.sort((a, b) => b[1] - a[1]);
+      for (const [step, ms] of ensured.slice(0, ENSURE_STEPS_SAID)) start.set(`stillfail.ensure.${step}`, ms);
       start.set("stillfail.db_deferred", restSubs.length);
       start.step("db");
       // Seed monotonic cross-restart connection id counter from device storage and wall clock (microseconds + jitter)
@@ -484,7 +489,7 @@ export class Core {
         return true;
       });
       // (signatures checked once on this device, kept with its own values: vault/verified.ts)
-      keepVerified({ get: (k) => inner.data.device.get("verified", k), put: (k, ok) => void inner.data.device.put("verified", k, ok) });
+      keepVerified(boundedKept({ get: (k) => inner.data.device.get("verified", k), put: (k, ok) => void inner.data.device.put("verified", k, ok), keys: () => inner.data.device.keys("verified") }));
       // (checked by the host's own, where it has one: a native app's shell, libcrux)
       checkWith(inner.host.verify ? (alg, key, signature, message) => inner.host.verify!(alg, key, signature, message) : null);
       // (a device whose prefs say it sends nothing (the settings' switch where the host keeps none of its own: macOS,
@@ -499,7 +504,6 @@ export class Core {
       store.setShaped((path, error) => console.warn(`[shape] dropped ${path}: ${error}`));
       store.setHeld((topic, forUi) => {
         if (topic.topic === "draft") return inner.composers.readDraft(String(topic.station), String(topic.chat));
-        if (topic.topic === "admin" && inner.cloudSync.adminDenial(String(topic.account))) return undefined;
         return forUi ? inner.data.held(topic) : inner.data.shared(topic);
       }, (topic) => inner.data.release(topic));
       inner.data.onChange((topic) => {
@@ -533,6 +537,7 @@ export class Core {
       installTerminals();
       installFarview();
       installScheduling();
+      installSessionDelete();
       inner.composers = new Composers(inner);
       installComposer();
       inner.views = new Views(envOf(inner));
@@ -543,8 +548,29 @@ export class Core {
       // What agents said lately read ahead, kept on the device: a chat opens with its Markdown read (md-ahead.ts).
       const ahead = new MdAhead(inner.data, inner.runner, () => inner.host.nowMs(), (station, of) => inner.data.mdChanged(station, of), () => inner.store.turn());
       inner.data.onOldMd = (station, of, text) => ahead.refresh(station, of, text);
+      inner.data.onClearedAll(() => {
+        ahead.forgetAll();
+        forgetMarkdown();
+      });
       // (what reading and showing them notes of the trees written after what pages wait for: data.ts `flushMd`)
       inner.data.mdTurn = () => inner.store.turn();
+      // (whether the device is idle for what a database keeps up of one statement, and that told: db/maintenance.ts)
+      // (never before a page had its first value and while one waits for its first: store.ts `firstViews`)
+      inner.data.maintFirst = () => inner.store.firstViews();
+      inner.data.maintTurn = () => inner.store.firstAnswered();
+      inner.data.maintQuiet = () => ({ since: inner.asked, hidden: inner.attention?.attend.shown() === false, firstPending: !inner.store.firstViewsOut() });
+      inner.data.maintTold = (event) => {
+        const span = inner.tracer.root("core.maint", Kind.Internal);
+        span.set("stillfail.task", event.task);
+        span.set("stillfail.steps", event.steps);
+        span.set("stillfail.tries", event.tries);
+        span.set("stillfail.opens", event.opens);
+        span.set("stillfail.forced", event.forced);
+        span.set("stillfail.ms", event.ms);
+        span.set("stillfail.outcome", event.outcome);
+        if (event.kind !== undefined) span.set("stillfail.kind", event.kind);
+        span.end();
+      };
       inner.data.onLogChange((table, station, id) => {
         if (table === "entry") ahead.thread(station, Number(id));
       });
@@ -562,9 +588,11 @@ export class Core {
       projectCalls.install(inner);
       inner.boardDrafts = boardDraftCalls.install(inner);
       inner.progress = progressCalls.install(inner);
+      inner.inboxState = inboxStateCalls.install(inner);
       inner.workspaceSettings = workspaceSettingsCalls.install(inner);
       inner.gitIdentity = gitIdentityCalls.install(inner);
       movedChats.install(inner);
+      movingGate.install(inner);
       transferCalls.install(inner);
       browseCalls.install(inner);
       downloads.install(inner);
@@ -619,10 +647,14 @@ export class Core {
             return signer?.id ?? null;
           }) : Effect.succeed(null)),
           ...ownLockEnv(inner),
+          readChanged: (sub) => {
+            for (const [ws, owner] of inner.workspaces.owned()) if (owner === sub) lockSeen(inner).touch(`lock ${ws}`);
+          },
           changed: () => {
             inner.adb.touched();
-            inner.rigs?.touched();
+            pairing.personalChanged(inner);
             for (const [ws] of inner.workspaces.owned()) {
+              inner.rigs?.touched(ws);
               lockSeen(inner).touch(`lock ${ws}`);
               inner.runner.fork(bindPerson(inner, ws));
               inner.runner.fork(keepToPerson(inner, ws));
@@ -777,14 +809,15 @@ export class Core {
           const title = /^https?:\/\//.test(link) ? inner.views?.chatTitleOfLink(link) : undefined;
           return title === undefined ? r : { key: r.key, value: copiedRef(title, link).plain, form: "long" as const };
         };
+        const origin = inner.host.cloudOrigin();
         // Markdown read here for the clients that draw its tree (markdown.ts), as everywhere else.
         const withMd = (parts: ToolPart[]) =>
           parts.map((part) => {
-            if (part.kind === "markdown") return { ...part, md: markdown(part.text) };
+            if (part.kind === "markdown") return { ...part, md: mdForOrigin(markdown(part.text), origin) };
             if (part.kind === "fields") {
               return {
                 ...part,
-                rows: part.rows.map(titled).map((r) => (r.form === "long" ? { ...r, md: markdown(r.value) } : r)),
+                rows: part.rows.map(titled).map((r) => (r.form === "long" ? { ...r, md: mdForOrigin(markdown(r.value), origin) } : r)),
               };
             }
             return part;
@@ -796,7 +829,7 @@ export class Core {
       };
       handlers.words = (_i, call) => {
         const c = call as Extract<Call, { kind: "words" }>;
-        return Effect.sync(() => wordsAnswer(c.what, c.text, c.caret, c.here));
+        return Effect.sync(() => wordsAnswer(c.what, c.text, c.caret, c.here, inner.host.cloudOrigin()));
       };
       handlers.chatFindGo = (_i, call) => {
         const c = call as Extract<Call, { kind: "chatFindGo" }>;
@@ -834,10 +867,6 @@ export class Core {
       inner.router.owners.push(fontFiles);
       handlers.fonts = (_i, call) => fontFiles.run((call as Extract<Call, { kind: "fonts" }>).call);
       hooks.device = (_inner, facts) => inner.changelog.device(facts);
-      const adminRelays = new AdminRelays(inner);
-      inner.router.owners.push(adminRelays);
-      inner.cloudSync.onRelayLoad = (sub) => adminRelays.told(sub);
-      inner.cloudSync.onAdminSubList = (sub, prefix) => adminRelays.told(sub, prefix);
       inner.router.owners.push(new Pills(inner.store, inner.runner, () => inner.host.nowMs(), (station) => inner.views.stationName(station)));
       // The stations every account reaches are linked, as the workspaces say (once a burst of changes settles).
       let reconciling = false;
@@ -1158,9 +1187,24 @@ export class Core {
     this.receive(client, message);
   }
 
-  /// A message from a UI. Answers and values go out through `Host.emit`.
+  /// A message from a UI. Answers and values go out through `Host.emit`; one that held the core long is told
+  /// (store.ts `heldTurn`).
   receive(client: ClientId, message: ClientMessage): void {
+    turnBegin();
+    const t0 = this.inner.host.monotonicMs();
+    try {
+      this.#receive(client, message);
+    } finally {
+      this.inner.store.heldTurn(() => (message.kind === "call" ? `call:${message.call}` : message.kind === "subscribe" ? `subscribe:${message.subscribe.topic}` : message.kind), t0);
+      turnEnd();
+    }
+  }
+
+  #receive(client: ClientId, message: ClientMessage): void {
     const inner = this.inner;
+    inner.asked = inner.host.monotonicMs();
+    // (a whole task waiting out the quiet it was interrupted in looks again: db/maintenance.ts `#cooled`)
+    inner.data?.maintWake();
     switch (message.kind) {
       case "subscribe": {
         const clientGen =
@@ -1199,7 +1243,7 @@ export class Core {
     const asked = heavy(name) ? null : params;
     let call: Call;
     // (what it names aimed where its chat is now: views/moved.ts)
-    const aimed = movedChats.aimed(inner, params);
+    const aimed = name === "copies.handoff" ? params : movedChats.aimed(inner, params);
     try {
       call = parseCall(name, aimed, bytes);
     } catch (e) {
@@ -1254,9 +1298,15 @@ export class Core {
               : {}),
           }
         : undefined;
+    // (what a move of one chat asked now must fail after to have failed: views/moving-gate.ts)
+    const moveBefore = name === "move.start" ? movingGate.beforeMove(inner, aimed) : null;
+    // (a write of a chat going to another station now: refused, saying where it goes: views/moving-gate.ts)
+    const moving = movingGate.movingRefusal(inner, name, aimed);
+    if (moving !== null) {
+      inner.store.emitClient(client, answer(id, { err: moving }, callGen), true);
+      return;
+    }
     // Under way from now until it answers, for every page to show where it is (doing.ts).
-    // What people use (use-counts.ts): each call by its name, but what the UI says of itself (`client.*`).
-    if (!name.startsWith("client.")) inner.useCounts.used(name);
     let doing: number | null = null;
     if (asked !== null && counts(call, name)) {
       doing = inner.doing.start(name, asked, inner.host.nowMs());
@@ -1297,7 +1347,7 @@ export class Core {
     // Its station answered that the chat it names went to another (views/moved.ts): asked there, once.
     const again = (error: CoreError): Effect.Effect<unknown, CoreError> => {
       if (error.code !== MOVED) return Effect.fail(error);
-      const there = movedChats.aimed(inner, params);
+      const there = name === "copies.handoff" ? params : movedChats.aimed(inner, params);
       if (get(there, "station") === get(aimed, "station") && get(there, "thread") === get(aimed, "thread")) return Effect.fail(error);
       return Effect.try({ try: () => parseCall(name, there, bytes), catch: asCoreError }).pipe(
         Effect.flatMap((c) => {
@@ -1373,6 +1423,8 @@ export class Core {
               failed = doing;
             } else inner.doing.end(doing);
           }
+          // (one chat's move its station took: that chat shut from now, views/moving-gate.ts)
+          if (moveBefore !== null && "ok" in result) movingGate.moveTaken(inner, client, moveBefore);
           inner.store.emitClient(client, answer(id, result, callGen), true);
           if (failed !== null) {
             yield* Effect.sleep(FAILED_SHOWN_MS);
@@ -1522,6 +1574,9 @@ export function callAuthTarget(
     case "scheduling":
       // (read-only: what the workspace's stations say of its policy, asked under its permissions)
       return { protectedWrite: false, workspace: ofAddress(call.call.stations[0]!) };
+    case "sessionDelete":
+      // (the preview reads; deleting with them writes on each station of the chat's workspace)
+      return { protectedWrite: call.call.kind === "cascade", workspace: ofAddress(call.call.station) };
     case "farview": {
       if (call.call.kind === "view") {
         return { protectedWrite: false, workspace: ofAddress(call.call.station) };

@@ -1,0 +1,196 @@
+import "base_codec"
+import "station_drivers"
+
+test "borrowed_resume: third tools miss waits on the new account and remembers the old one" {
+  let (st, owner, engine) = borrowed_fixture("tools-switch", runtime="claude")
+  let db = st.db
+  owner.failover.tools.note_process_opened("s", "claude")
+  owner.failover.tools.restarts.set("s", 2)
+  let events : Array[String] = []
+  let handled = actor_handle_ended_with(None, None, engine, db, owner, "s", "t", None, owner.data, 100L, 10L,
+    on_suspended=fn() { events.push("suspended") },
+    on_start=Some(fn(row, turn, _, tried) {
+      events.push(text_column(row, "profile"))
+      owner.active.set("s", r2_make_run("copy", turn, tried))
+      Ok(())
+  }))
+  debug_assert(handled && fo_session_profile(db, "s") == "copy", "tools switch committed")
+  debug_assert(events == ["suspended"] && owner.failover.pending_borrowed_failover.contains("s"), "wait before launch")
+  let launch = owner.failover.pending_borrowed_failover["s"]
+  debug_assert(launch.tried == ["old"] && launch.turn != "t" && launch.prompt.contains(station_drivers::TOOLS_LOST), "new resume turn")
+  borrowed_ready(owner, db, engine)
+  debug_assert(events == ["suspended", "copy"] && owner.active["s"].turn == launch.turn && owner.active["s"].tried == ["old"], "resume on copy")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+test "borrowed_resume: expired login preserves the input that the first process never wrote" {
+  let (st, owner, engine) = borrowed_fixture("auth-reopen", runtime="agy", initial="copy")
+  let db = st.db
+  let run = owner.active["s"]
+  run.opening = true
+  jno_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1)", [])
+  jno_must_run(db, "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,2,'1.2','message','person','lin@example.com','hello',2)", [])
+  jno_must_run(db, "INSERT INTO deliveries(thread,n,session) VALUES(1,2,'s')", [])
+  let mark = InputMark::{ thread: base_codec::json_int(1), n: base_codec::json_int(2), letter: false }
+  run.pending = Some(PendingInput::{ deliveries: [mark], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "1.2" })
+  let events : Array[String] = []
+  let handled = actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some(ACP_LENT_REOPEN + "expired"), owner.data, 100L, 10L,
+    on_suspended=fn() { events.push("suspended") },
+    on_start=Some(fn(row, turn, prompt, tried) {
+      debug_assert(prompt == run.prompt, "resend the unwritten prompt on the new login")
+      events.push(text_column(row, "profile"))
+      owner.active.set("s", r2_make_run("copy", turn, tried))
+      Ok(())
+  }))
+  debug_assert(handled && events == ["suspended"] && owner.failover.pending_borrowed_failover.contains("s"), "suspend auth retry")
+  let launch = owner.failover.pending_borrowed_failover["s"]
+  debug_assert(launch.pending is Some(p) && p.newest == "1.2" && launch.prompt == run.prompt, "retain input while waiting")
+  borrowed_ready(owner, db, engine)
+  let next = owner.active["s"]
+  debug_assert(events == ["suspended", "copy"] && next.turn == launch.turn && next.thread_id == run.thread_id && next.trigger_ts == run.trigger_ts, "resume context")
+  debug_assert(next.pending is Some(input) && input.newest == "1.2", "input restored")
+  debug_assert(db.first("SELECT 1 FROM deliveries WHERE session='s' AND delivered_at IS NULL", []) is Ok(Some(_)), "still undelivered")
+  debug_assert(handle_turn_written(db, owner, "s", next.turn, 410L).is_ok(), "original prompt written")
+  debug_assert(db.first("SELECT 1 FROM deliveries WHERE session='s' AND delivered_at=410", []) is Ok(Some(_)), "Written commits delivery")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+test "borrowed_resume: an immediate reopen resends only an unwritten prompt" {
+  for opening in [true, false] {
+    for auth in [true, false] {
+      let (st, owner, engine) = borrowed_fixture("direct-reopen", runtime="agy")
+      let db = st.db
+      let run = owner.active["s"]
+      run.opening = opening
+      // After Written the same field holds a steer. A continuation cannot acknowledge that steer.
+      run.pending = Some(PendingInput::{ deliveries: [], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "1.2" })
+      let reason = if auth { ACP_LENT_REOPEN } else { ACP_STALL_GO_ON }
+      let expected = if opening { run.prompt } else if auth { user_line(station_drivers::GO_ON_AFTER_AUTH) } else { user_line(station_drivers::GO_ON_AFTER_STALL) }
+      let prompts : Array[String] = []
+      let handled = actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some(reason + "retry"), owner.data, 100L, 10L,
+        on_suspended=fn() { panic("immediate reopen suspended") },
+        on_start=Some(fn(row, turn, prompt, tried) {
+          prompts.push(prompt)
+          owner.active.set("s", r2_make_run(text_column(row, "profile"), turn, tried))
+          Ok(())
+      }))
+      debug_assert(handled && prompts == [expected], "reopen must send the original prompt before Written")
+      let next = owner.active["s"]
+      if opening {
+        debug_assert(next.pending is Some(input) && input.newest == "1.2", "resend carries the original input")
+      } else {
+        debug_assert(next.pending.is_none(), "continuation cannot carry a steer")
+      }
+      engine.close()
+      st.close()
+      jno_rm_dir(owner.data)
+    }
+  }
+}
+
+test "borrowed_resume: delayed tools retry waits and cannot replace a suspended turn" {
+  let (st, owner, engine) = borrowed_fixture("tools-delay", runtime="claude", initial="copy")
+  let db = st.db
+  owner.failover.tools.note_process_opened("s", "claude")
+  owner.failover.tools.restarts.set("s", 1)
+  debug_assert(actor_handle_ended_with(None, None, engine, db, owner, "s", "t", None, owner.data, 100L, 10L,
+    on_suspended=fn() { panic("a retry timer is not a suspended turn") }), "backoff")
+  let item = owner.failover.tools.retry_due["s"]
+  let starts : Array[String] = []
+  let start = Some(fn(row : Map[String, base_codec::Json], turn : String, _prompt : String, tried : Array[String]) -> Result[Unit, String] {
+    starts.push(turn)
+    owner.active.set("s", r2_make_run(text_column(row, "profile"), turn, tried))
+    Ok(())
+  })
+  debug_assert(fire_due_tools_retry_with(None, None, engine, db, owner, 200L, item.due_ms, on_start=start) == 1, "fire retry")
+  debug_assert(starts.length() == 0 && owner.failover.pending_borrowed_failover.contains("s"), "delayed retry suspended")
+  let launch = owner.failover.pending_borrowed_failover["s"]
+  owner.failover.tools.retry_due.set("s", item)
+  debug_assert(fire_due_tools_retry_with(None, None, engine, db, owner, 300L, item.due_ms, on_start=start) == 0, "ignore duplicate")
+  borrowed_ready(owner, db, engine)
+  debug_assert(starts == [launch.turn] && owner.active["s"].trigger_ts == item.trigger_ts, "retry starts once")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+test "borrowed_resume: a failed resume closes the new turn" {
+  let (st, owner, engine) = borrowed_fixture("tools-failed")
+  let db = st.db
+  let _ = owner.active.remove("s")
+  let ok = start_tools_resume_turn(None, None, engine, db, owner, "s", "t", base_codec::json_int(1), 1L, "1.2", 100L, true,
+    on_start=Some(fn(_, _, _, _) { Err("cannot open runner") }))
+  debug_assert(!ok && db.first("SELECT 1 FROM turns WHERE kind='resume' AND outcome='failed' AND ended_at IS NOT NULL", []) is Ok(Some(_)), "failed resume ended")
+  debug_assert(db.first("SELECT 1 FROM turns WHERE ended_at IS NULL", []) is Ok(None), "no open turns")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+fn followup_start(owner : TurnOwner, prompts : Array[String]) -> (Map[String, base_codec::Json], String, String, Array[String]) -> Result[Unit, String] {
+  fn(row, turn, prompt, tried) {
+    let profile = text_column(row, "profile")
+    owner.borrow.take_slot("s", profile)?
+    prompts.push(prompt)
+    let run = r2_make_run(profile, turn, tried)
+    run.thread_id = 0L
+    run.trigger_ts = ""
+    owner.active.set("s", run)
+    Ok(())
+  }
+}
+
+test "borrowed_resume: follow-up nudge waits on the borrowed profile" {
+  let (st, owner, engine) = borrowed_fixture("nudge-wait", initial="copy")
+  let db = st.db
+  let run = owner.active["s"]
+  let _ = owner.active.remove("s")
+  debug_assert(finish_with(None, engine, db, "s", "t", None, 100L, keep_running=true).is_ok(), "finish first")
+  let row = ma_row(db, "SELECT * FROM sessions WHERE key='s'")
+  r2_seed_turn(db, "s", "next", "copy", "nudge", 101L)
+  let prompts : Array[String] = []
+  let result = start_nudge_with(None, None, engine, db, owner, "s", row, "next", station_drivers::NUDGE, run, 101L, on_start=Some(followup_start(owner, prompts)))
+  debug_assert(result.is_ok() && prompts.length() == 0 && owner.failover.pending_borrowed_failover.contains("s"), "suspend nudge")
+  let launch = owner.failover.pending_borrowed_failover["s"]
+  debug_assert(launch.turn == "next" && launch.prompt == user_line(station_drivers::NUDGE) && launch.thread_id == run.thread_id && launch.trigger_ts == run.trigger_ts, "nudge context")
+  borrowed_ready(owner, db, engine)
+  debug_assert(prompts == [launch.prompt] && !has_suspended_turn(owner, "s"), "nudge starts once")
+  let next = owner.active["s"]
+  debug_assert(next.turn == "next" && next.profile == "copy" && next.thread_id == run.thread_id && next.trigger_ts == run.trigger_ts, "active nudge context")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+test "borrowed_resume: follow-up title waits on the borrowed profile" {
+  let (st, owner, engine) = borrowed_fixture("title-wait", initial="copy")
+  let db = st.db
+  let _ = owner.active.remove("s")
+  debug_assert(finish_with(None, engine, db, "s", "t", None, 100L).is_ok(), "finish first")
+  let row = ma_row(db, "SELECT * FROM sessions WHERE key='s'")
+  r2_seed_turn(db, "s", "next", "copy", "title", 101L)
+  let prompts : Array[String] = []
+  let result = start_title_with(None, None, engine, db, owner, "s", row, "next", "CHAT/s", 7L, "1.2", 101L, on_start=Some(followup_start(owner, prompts)))
+  debug_assert(result.is_ok() && prompts.length() == 0 && owner.failover.pending_borrowed_failover.contains("s"), "suspend title")
+  let launch = owner.failover.pending_borrowed_failover["s"]
+  debug_assert(launch.turn == "next" && launch.prompt == user_line(name_untitled_words("CHAT/s")) && launch.thread_id == 7L && launch.trigger_ts == "1.2", "title context")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='s' AND running=1", []) is Ok(Some(_)), "running while waiting")
+  borrowed_ready(owner, db, engine)
+  debug_assert(prompts == [launch.prompt] && !has_suspended_turn(owner, "s"), "title starts once")
+  let next = owner.active["s"]
+  debug_assert(next.turn == "next" && next.profile == "copy" && next.thread_id == 7L && next.trigger_ts == "1.2", "active title context")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='s' AND running=1", []) is Ok(Some(_)), "running after resume")
+  // This store fixture has no publication consumer. Drain the first turn and the title start before its end.
+  engine.tr.drain()
+  let _ = rdl_drain_events(owner.events)
+  jno_must_run(db, "UPDATE turns SET declared='all_done' WHERE id='next'", [])
+  let _ = actor_handle_ended_with(None, None, engine, db, owner, "s", next.turn, None, owner.data, 500L, 50L)
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='s' AND running=0", []) is Ok(Some(_)), "idle after title")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}

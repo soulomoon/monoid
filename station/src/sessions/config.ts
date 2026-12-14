@@ -3,8 +3,9 @@
 // edits apply to the next decision. A profile stays config.json's object (the drivers read its access, env, model…),
 // its home made absolute and what parse_config derives added: name, runtimes, models, backgroundOnMessage.
 import { isAbsolute, join } from "node:path";
-import { afreshThreshold } from "../../../client/core-ts/src/cache-policy.ts";
-import { contextDefaultOf } from "./context-cap.ts";
+import { afreshThreshold } from "../../../shared/cache-policy.ts";
+import { claudeVersionKey } from "../../../shared/shapes/model-key.ts";
+import { contextDefaultOf, CONTEXT_RUNTIMES } from "./context-cap.ts";
 import { agyBaseModel } from "../agents/agy.ts";
 import { devinFusionBase, splitDevinFusion } from "../agents/devin.ts";
 import { runtimeKind, runtimeLabel, type Profile as RuntimeProfile } from "../agents/runtime.ts";
@@ -15,6 +16,40 @@ import type { Lang } from "../ops/i18n.ts";
 import { type NoticeCode, code, render } from "../ops/notice-code.ts";
 
 export type { Runtime };
+
+export type ModelPolicy = "blocklist" | "allowlist";
+
+export type PoolLocalSettings = {
+  disabledModels?: string[];
+  backgroundOnMessage?: boolean;
+  contextDefault?: number;
+  maxConcurrentSessions?: number;
+};
+
+export type PoolBounds = {
+  contextMax?: number;
+  sessionMax?: number;
+};
+
+export function sameWorkspaceSet(a: unknown, b: unknown): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  const sa = new Set(a.filter((w): w is string => typeof w === "string"));
+  const sb = new Set(b.filter((w): w is string => typeof w === "string"));
+  return sa.size === sb.size && [...sa].every((w) => sb.has(w));
+}
+
+/// Match a receiving station's copy by its share and recipient scope. A previously known email must still match.
+export function samePoolCopy(before: any, after: any): boolean {
+  const prev = before?.share;
+  const next = after?.share;
+  return prev?.borrowed === true && prev.origin === "pool" &&
+    next?.borrowed === true && next.origin === "pool" &&
+    prev.id === next.id && prev.host === next.host &&
+    (prev.hostWorkspace ?? undefined) === (next.hostWorkspace ?? undefined) &&
+    sameWorkspaceSet(prev.workspaces, next.workspaces) &&
+    before.runtime === after.runtime &&
+    (!nonEmpty(prev.email) || prev.email === next.email);
+}
 
 export type Profile = RuntimeProfile & {
   /// Shown instead of the id.
@@ -31,6 +66,18 @@ export type Profile = RuntimeProfile & {
   named: string[];
   /// Models explicitly disabled for this profile (omitted when none).
   disabledModels?: string[];
+  /// Locally disabled models for a pool-borrowed profile in blocklist mode (never exposing upstream-disabled models).
+  poolViewDisabledModels?: string[];
+  /// Locally disabled models for a pool-borrowed profile in allowlist mode (blocks specific variants of an upstream-allowed base).
+  poolLocalDisabledModels?: string[];
+  /// Upstream upper bounds for a pool-borrowed subscription profile, precomputed for O(1) `profilesView`.
+  poolBounds?: PoolBounds;
+  modelPolicy?: ModelPolicy;
+  allowedModels?: string[];
+  /// Raw upstream allowlist preserved in original values and order for pool-borrowed profiles (`share/index.ts` `policyFingerprint`).
+  upstreamAllowedModels?: string[];
+  /// Catalog entries excluded by the allowlist, for the account view.
+  excludedModels?: string[];
   model?: string;
   /// A message that reaches a running Claude Code turn first moves what it waits on to the background (absent: on).
   backgroundOnMessage: boolean;
@@ -54,11 +101,20 @@ export type Profile = RuntimeProfile & {
   contextDefault?: number;
 };
 
+export function profileNamed(profiles: Profile[], asked: string): Profile {
+  const id = profiles.find((p) => p.id === asked);
+  if (id !== undefined) return id;
+  const named = profiles.filter((p) => p.name.toLowerCase() === asked.toLowerCase());
+  if (named.length > 1) throw new Error(`Several profiles are named "${asked}": pass one of ${named.map((p) => p.id).join(", ")}`);
+  if (named.length === 0) throw new Error(`No profile "${asked}" on this station`);
+  return named[0]!;
+}
+
 export type ConnectMode = "multi-session" | "single-session";
 
 /// What a connect's bot is on: Slack, Feishu (src/feishu; Lark too), Comma (src/comma: Comma's Tasks), an IM server of
-/// AFK-surf/group (src/group: a member of it), or personal WeChat via ClawBot/iLink (src/weixin).
-export type ConnectKind = "slack" | "feishu" | "comma" | "group" | "weixin";
+/// AFK-surf/group (src/group: a member of it), personal WeChat via ClawBot/iLink (src/weixin), or a Telegram bot (src/telegram).
+export type ConnectKind = "slack" | "feishu" | "comma" | "group" | "weixin" | "telegram";
 
 export type ConnectBind = {
   runtime: Runtime;
@@ -144,6 +200,12 @@ export type HubConfig = {
   /// An Antigravity CLI chat's cache is taken to be over an hour after its last call (cache-policy.ts `AGY_CACHE_MS`);
   /// off, its cache is never taken to be over (Gemini says nothing of it).
   agyColdAfterHour: boolean;
+  /// After a restart that was no update's (a crash, the machine restarted), a turn it cut off is taken up again at once
+  /// rather than left for a person, once: one cut off again on that way is left for them (hub.ts `recover`,
+  /// routes/context.ts). Off unless set.
+  resumeAfterCrash: boolean;
+  /// Automatically start afresh on the next idle turn once compactions reach this count; 0 disables it (routes/context.ts).
+  afreshAfterCompactions: number;
 };
 
 const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
@@ -211,11 +273,42 @@ export function hubConfig(
     delete (base as any).priority;
     delete (base as any).disabledModels;
     delete (base as any).contextDefault;
-    const contextDefault = contextDefaultOf(p.contextDefault);
-    const maxConcurrentSessions =
+    const isPoolBorrowed =
+      p.share !== null &&
+      typeof p.share === "object" &&
+      p.share.borrowed === true &&
+      p.share.origin === "pool";
+    const isPoolSub =
+      isPoolBorrowed &&
+      p.share.policyUpgrade !== true &&
+      p.access !== null &&
+      typeof p.access === "object" &&
+      p.access.kind === "subscription";
+    const poolLocal: PoolLocalSettings | null =
+      isPoolSub && p.share.poolLocal !== null && typeof p.share.poolLocal === "object" && !Array.isArray(p.share.poolLocal)
+        ? p.share.poolLocal
+        : null;
+    const upstreamContextDefault = contextDefaultOf(p.contextDefault);
+    const localContextDefault = poolLocal !== null ? contextDefaultOf(poolLocal.contextDefault) : null;
+    const contextDefault =
+      upstreamContextDefault !== null && localContextDefault !== null
+        ? Math.min(upstreamContextDefault, localContextDefault)
+        : (localContextDefault ?? upstreamContextDefault);
+    const upstreamMaxSessions =
       typeof p.maxConcurrentSessions === "number" && Number.isInteger(p.maxConcurrentSessions) && p.maxConcurrentSessions > 0
         ? p.maxConcurrentSessions
         : undefined;
+    const localMaxSessions =
+      poolLocal !== null &&
+      typeof poolLocal.maxConcurrentSessions === "number" &&
+      Number.isInteger(poolLocal.maxConcurrentSessions) &&
+      poolLocal.maxConcurrentSessions > 0
+        ? poolLocal.maxConcurrentSessions
+        : undefined;
+    const maxConcurrentSessions =
+      upstreamMaxSessions !== undefined && localMaxSessions !== undefined
+        ? Math.min(upstreamMaxSessions, localMaxSessions)
+        : (localMaxSessions ?? upstreamMaxSessions);
     const priority =
       typeof p.priority === "number" && Number.isInteger(p.priority) && p.priority >= 0
         ? p.priority
@@ -233,27 +326,46 @@ export function hubConfig(
     const closedCatalog =
       (p.access !== null && typeof p.access === "object" && p.access.kind === "subscription") ||
       (allRuntimes.length === 1 && allRuntimes[0] === "agy");
+    const isAcp = allRuntimes.includes("acp");
+    const allowlist = p.modelPolicy === "allowlist";
+    const localRawDisabled: string[] =
+      poolLocal !== null && Array.isArray(poolLocal.disabledModels)
+        ? poolLocal.disabledModels.filter((m: unknown): m is string => typeof m === "string" && m.trim() !== "").map((m: string) => m.trim())
+        : [];
+    const upstreamAllowedModels = allowlist && Array.isArray(p.allowedModels)
+      ? p.allowedModels.filter((m: unknown): m is string => typeof m === "string" && m.trim() !== "" && m.trim().length <= 200)
+      : [];
+    const rawUpstreamAllowed = allowlist && isPoolBorrowed ? (Array.isArray(p.allowedModels) ? [...p.allowedModels] : []) : undefined;
+    const upstreamExactAllow = new Set<string>(upstreamAllowedModels.map(concreteModelKey));
+    const localDisabledExact = new Set<string>(localRawDisabled.map(concreteModelKey));
+    const allowedModels =
+      allowlist && poolLocal !== null
+        ? upstreamAllowedModels.filter((m: string) => !concreteModelKeys(allRuntimes, m).some((k) => localDisabledExact.has(k)))
+        : upstreamAllowedModels;
+    const exactAllow = new Set<string>(allowedModels.map(concreteModelKey));
+    const keyOf = (m: string) => (allowlist ? concreteModelKey(m) : isAcp ? m : modelKey(m));
+    const baseKeyOf = (m: string) => (isAcp ? m : baseModelKey(m));
     const isAgy = allRuntimes.includes("agy");
     const isDevin = allRuntimes.includes("devin");
     const allowedList = allowed(String(p.id));
     const offeredSource = closedCatalog && listed !== null && listed.length > 0 ? (allowedList ?? listed) : null;
-    const offered = offeredSource !== null ? new Set(offeredSource.map(baseModelKey)) : null;
+    const offered = offeredSource !== null ? new Set(offeredSource.map(baseKeyOf)) : null;
     const offeredAgyBases = isAgy && offeredSource !== null ? new Set(offeredSource.map((m) => baseModelKey(agyBaseModel(m).model))) : null;
     const isOffered = (m: string): boolean => {
       if (offered === null) return true;
-      if (offered.has(baseModelKey(m))) return true;
+      if (offered.has(baseKeyOf(m))) return true;
       if (offeredAgyBases !== null && offeredAgyBases.has(baseModelKey(agyBaseModel(m).model))) return true;
       return false;
     };
     const named = offered === null ? models : models.filter(isOffered);
     const allOffered = new Map<string, string>();
     for (const m of named) {
-      const k = modelKey(m);
+      const k = keyOf(m);
       if (m !== "" && !allOffered.has(k)) allOffered.set(k, m);
     }
     if (allRuntimes.length > 0) {
       for (const m of listed ?? []) {
-        const k = modelKey(m);
+        const k = keyOf(m);
         if (m !== "" && !allOffered.has(k)) allOffered.set(k, m);
       }
     }
@@ -262,22 +374,22 @@ export function hubConfig(
     const disableable = new Map<string, string>(allOffered);
     if (allRuntimes.length > 0) {
       for (const m of allowedList ?? []) {
-        const k = modelKey(m);
+        const k = keyOf(m);
         if (m !== "" && !disableable.has(k)) disableable.set(k, m);
       }
     }
     const disableableBases = new Set<string>();
     const disableableAgyBases = new Set<string>();
     for (const m of disableable.values()) {
-      disableableBases.add(baseModelKey(m));
+      disableableBases.add(baseKeyOf(m));
       if (isAgy) disableableAgyBases.add(baseModelKey(agyBaseModel(m).model));
     }
     const resolveDisabled = (m: string): string | null => {
       if (disableable.size === 0) return m;
-      const k = modelKey(m);
+      const k = keyOf(m);
       const exact = disableable.get(k);
       if (exact !== undefined) return exact;
-      if (k.includes("[") && disableableBases.has(baseModelKey(m))) return m;
+      if (!isAcp && k.includes("[") && disableableBases.has(baseModelKey(m))) return m;
       if (isDevin) {
         const split = splitDevinFusion(m);
         if (split !== null) {
@@ -293,28 +405,57 @@ export function hubConfig(
       }
       return null;
     };
-    const disabledSeen = new Set<string>();
-    const disabledModels: string[] = [];
-    for (const rawEntry of Array.isArray(p.disabledModels) ? p.disabledModels : []) {
+    const isDisabledBySet = (m: string, set: Set<string>): boolean => {
+      if (isAcp) return set.has(m);
+      const k = modelKey(m);
+      if (set.has(k)) return true;
+      if (k.includes("[") && set.has(baseModelKey(m))) return true;
+      if (isAgy) {
+        const agy = agyBaseModel(m);
+        if (agy.effort !== undefined && set.has(modelKey(agy.model))) return true;
+      }
+      return false;
+    };
+    const upstreamDisabledSeen = new Set<string>();
+    const upstreamDisabledModels: string[] = [];
+    for (const rawEntry of !allowlist && Array.isArray(p.disabledModels) ? p.disabledModels : []) {
       const m = String(rawEntry).trim();
       if (m === "") continue;
       const resolved = resolveDisabled(m);
       if (resolved === null) continue;
-      const k = modelKey(resolved);
-      if (!disabledSeen.has(k)) {
-        disabledSeen.add(k);
-        disabledModels.push(resolved);
+      const k = isAcp ? resolved : modelKey(resolved);
+      if (!upstreamDisabledSeen.has(k)) {
+        upstreamDisabledSeen.add(k);
+        upstreamDisabledModels.push(resolved);
       }
     }
-    const isDisabledEntry = (m: string): boolean => {
-      const k = modelKey(m);
-      if (disabledSeen.has(k)) return true;
-      if (k.includes("[") && disabledSeen.has(baseModelKey(m))) return true;
-      if (isAgy) {
-        const agy = agyBaseModel(m);
-        if (agy.effort !== undefined && disabledSeen.has(modelKey(agy.model))) return true;
+    const localDisabledSeen = new Set<string>();
+    const localDisabledModels: string[] = [];
+    if (!allowlist && poolLocal !== null) {
+      for (const m of localRawDisabled) {
+        const resolved = resolveDisabled(m);
+        if (resolved === null) continue;
+        if (isDisabledBySet(resolved, upstreamDisabledSeen)) continue;
+        const k = isAcp ? resolved : modelKey(resolved);
+        if (!localDisabledSeen.has(k)) {
+          localDisabledSeen.add(k);
+          localDisabledModels.push(resolved);
+        }
       }
-      return false;
+    }
+    const disabledSeen = new Set<string>([...upstreamDisabledSeen, ...localDisabledSeen]);
+    const disabledModels: string[] = [...upstreamDisabledModels, ...localDisabledModels];
+    const isUpstreamDisabledEntry = (m: string): boolean => {
+      if (allowlist) return !concreteModelKeys(allRuntimes, m).some((k) => upstreamExactAllow.has(k));
+      return isDisabledBySet(m, upstreamDisabledSeen);
+    };
+    const isDisabledEntry = (m: string): boolean => {
+      if (allowlist) {
+        const keys = concreteModelKeys(allRuntimes, m);
+        if (poolLocal !== null && keys.some((k) => localDisabledExact.has(k))) return true;
+        return !keys.some((k) => exactAllow.has(k));
+      }
+      return isDisabledBySet(m, disabledSeen);
     };
     // Its own default too: a session started without a model would otherwise ask the tier or a disabled model for it.
     const model = nonEmpty(p.model);
@@ -323,9 +464,23 @@ export function hubConfig(
         ? undefined
         : model;
     const runs: string[] = [];
-    for (const [, m] of allOffered) {
+    const excludedModels: string[] = [];
+    for (const m of allOffered.values()) {
+      if (isPoolBorrowed && isUpstreamDisabledEntry(m)) continue;
       if (!isDisabledEntry(m)) runs.push(m);
+      else if (allowlist) excludedModels.push(m);
     }
+    const visibleNamed = isPoolBorrowed ? named.filter((m) => !isUpstreamDisabledEntry(m)) : named;
+    const backgroundOnMessage =
+      poolLocal !== null && typeof poolLocal.backgroundOnMessage === "boolean"
+        ? poolLocal.backgroundOnMessage
+        : p.backgroundOnMessage !== false;
+    const poolBounds: PoolBounds | undefined = isPoolSub
+      ? {
+          ...(allRuntimes.some((r) => CONTEXT_RUNTIMES.includes(r)) && upstreamContextDefault !== null ? { contextMax: upstreamContextDefault } : {}),
+          ...(upstreamMaxSessions !== undefined ? { sessionMax: upstreamMaxSessions } : {}),
+        }
+      : undefined;
     return {
       ...base,
       id: p.id,
@@ -334,11 +489,15 @@ export function hubConfig(
       ...(service !== undefined ? { service } : {}),
       runtimes,
       models: runs,
-      named,
+      named: visibleNamed,
       ...(disabledModels.length > 0 ? { disabledModels } : {}),
-      model: ownModel,
-      backgroundOnMessage: p.backgroundOnMessage !== false,
-      claudeArtifacts: p.claudeArtifacts !== false,
+      ...(isPoolBorrowed && !allowlist ? { poolViewDisabledModels: localDisabledModels } : {}),
+      ...(allowlist && poolLocal !== null && localRawDisabled.length > 0 ? { poolLocalDisabledModels: localRawDisabled } : {}),
+      ...(poolBounds !== undefined ? { poolBounds } : {}),
+      ...(allowlist ? { modelPolicy: "allowlist", allowedModels, excludedModels, ...(rawUpstreamAllowed !== undefined ? { upstreamAllowedModels: rawUpstreamAllowed } : {}) } : {}),
+      model: allowlist ? (runs.length > 0 ? ownModel ?? runs[0] : undefined) : ownModel,
+      backgroundOnMessage,
+      claudeArtifacts: !(isPoolBorrowed && allRuntimes.includes("claude")) && p.claudeArtifacts !== false,
       enabled: p.enabled !== false,
       ...(Array.isArray(p.withheld) ? { withheld: p.withheld.filter((w: unknown): w is string => typeof w === "string" && w !== "") } : {}),
       ...(maxConcurrentSessions !== undefined ? { maxConcurrentSessions } : {}),
@@ -349,7 +508,7 @@ export function hubConfig(
   });
   const connects: Connect[] = (Array.isArray(raw?.connects) ? raw.connects : []).map((c: any): Connect => {
     const mode: ConnectMode = c.mode === "single-session" ? "single-session" : "multi-session";
-    const kind: ConnectKind = c.kind === "feishu" || c.kind === "comma" || c.kind === "group" || c.kind === "weixin" ? c.kind : "slack";
+    const kind: ConnectKind = c.kind === "feishu" || c.kind === "comma" || c.kind === "group" || c.kind === "weixin" || c.kind === "telegram" ? c.kind : "slack";
     const workerBind = kind === "comma" && c.workerBind !== null && typeof c.workerBind === "object" ? connectBindOf(c.workerBind) : undefined;
     return {
       id: c.id,
@@ -384,18 +543,41 @@ export function hubConfig(
     afreshWhenCold: raw?.afreshWhenCold === true,
     afreshAbove: afreshThreshold(raw?.afreshAbove),
     agyColdAfterHour: raw?.agyColdAfterHour === true,
+    resumeAfterCrash: raw?.resumeAfterCrash === true,
+    afreshAfterCompactions: typeof raw?.afreshAfterCompactions === "number" && Number.isInteger(raw.afreshAfterCompactions) && raw.afreshAfterCompactions >= 0 && raw.afreshAfterCompactions <= 2147483647 ? raw.afreshAfterCompactions : 0,
   };
 }
 
 /// Whether `profile` has explicitly disabled every model it can run (so even a no-model default cannot run on it).
 export const allModelsDisabled = (profile: Profile): boolean =>
-  profile.models.length === 0 && profile.model === undefined && (profile.disabledModels?.length ?? 0) > 0;
+  profile.models.length === 0 && (profile.modelPolicy === "allowlist" ||
+    (profile.model === undefined && (profile.disabledModels?.length ?? 0) > 0));
+
+export const concreteModelKey = (model: string): string => model.trim().toLowerCase();
+
+function concreteModelKeys(runtimes: readonly Runtime[], model: string): string[] {
+  const exact = concreteModelKey(model);
+  if (runtimes.includes("acp")) return [exact];
+  const base = exact.endsWith("[1m]") ? exact.slice(0, -4) : exact;
+  const keys = [exact, base];
+  if (runtimes.includes("agy")) keys.push(agyBaseModel(base).model);
+  if (runtimes.includes("devin")) keys.push(devinFusionBase(base).model);
+  return keys;
+}
 
 /// Whether `model` is explicitly disabled on `profile` (in any spelling, including context variants of a disabled base
 /// and Antigravity effort variants of a disabled base model).
 export function modelDisabled(profile: Profile, model: string): boolean {
+  if (profile.modelPolicy === "allowlist") {
+    const keys = concreteModelKeys(profile.runtimes, model);
+    if ((profile.poolLocalDisabledModels ?? []).some((d) => keys.includes(concreteModelKey(d)))) return true;
+    return !(profile.allowedModels ?? []).some((allowed) => keys.includes(concreteModelKey(allowed)));
+  }
   const disabled = profile.disabledModels;
   if (!disabled || disabled.length === 0) return false;
+  if (profile.runtime === "acp" || (profile.runtimes.length === 1 && profile.runtimes[0] === "acp")) {
+    return disabled.some((d) => d === model);
+  }
   if (disabled.some((d) => sameModel(d, model))) return true;
   const k = modelKey(model);
   if (k.includes("[")) {
@@ -426,7 +608,24 @@ export function refusesModel(profile: Profile, model: string | null | undefined)
 /// Its own spelling of a model it runs, however the model is spelled (gpt-6-astra here may be
 /// openai/gpt-6-astra there).
 export function spelling(profile: Profile, model: string): string | null {
+  if (profile.modelPolicy === "allowlist") {
+    const exact = concreteModelKey(model);
+    const same = profile.models.find((m) => concreteModelKey(m) === exact && !modelDisabled(profile, m));
+    if (same !== undefined) return same;
+    const variants = concreteModelKeys(profile.runtimes, model);
+    if (!modelDisabled(profile, model) && profile.models.some((m) => variants.includes(concreteModelKey(m)))) return model.trim();
+    if (exact.includes("/")) return null;
+    // Provider-free spelling may normalize Claude's version dots. Keep any other qualifier intact.
+    const bare = claudeVersionKey(exact);
+    const aliases = profile.models.filter((m) =>
+      claudeVersionKey(concreteModelKey(m).split("/").at(-1)!) === bare && !modelDisabled(profile, m),
+    );
+    return aliases.length === 1 ? aliases[0]! : null;
+  }
   if (modelDisabled(profile, model)) return null;
+  if (profile.runtime === "acp" || (profile.runtimes.length === 1 && profile.runtimes[0] === "acp")) {
+    return profile.models.find((m) => m === model) ?? null;
+  }
   const direct = profile.models.find((m) => m === model) ?? profile.models.find((m) => sameModel(m, model));
   if (direct !== undefined) return direct;
   if (profile.runtimes.includes("agy")) {
@@ -455,19 +654,21 @@ export const sameModel = (a: string, b: string): boolean => a === b || modelKey(
 /// including home (a null workspace denotes home).
 export const allowedIn = (profile: Profile, ws: string | null, home: string | null): boolean => {
   const at = ws ?? home;
+  if (profile.runtime === "acp" && at !== null && (home === null || at !== home)) return false;
   const share = profile.share as { borrowed?: unknown; workspaces?: unknown } | undefined;
   if (share?.borrowed === true) return at === null || !Array.isArray(share.workspaces) || share.workspaces.includes(at);
   return at === null || !(profile.withheld ?? []).includes(at);
 };
 
 /// Why no profile of `runtime` among `all` (those of the station that run it) serves a workspace's chats, said for
-/// what to do: each one on (`enabled`) a copy another station lends (share/index.ts), which serves only the workspaces
-/// its host is in, so no admin here can allow it; else one withheld from the workspace, for an admin to allow.
+/// what to do: enable one if all are disabled; ask the host to share again if every enabled profile is a borrowed
+/// copy whose host does not serve this workspace; otherwise ask an admin to allow a profile here.
 export const noProfileHere = (lang: Lang, runtime: Runtime, all: Profile[]): string => render(noProfileHereCode(runtime, all), lang);
 
 /// `noProfileHere` as the code it says: the same choice of key and words, so `render` of it is that text.
 export function noProfileHereCode(runtime: Runtime, all: Profile[]): NoticeCode {
   const on = all.filter((p) => p.enabled !== false);
+  if (all.length > 0 && on.length === 0) return code("station.session.allProfilesDisabled", { runtime: runtimeLabel(runtime) });
   const lent = on.length > 0 && on.every((p) => (p.share as { borrowed?: unknown } | undefined)?.borrowed === true);
   return lent
     ? code("station.session.noProfileLent", { runtime: runtimeLabel(runtime), profiles: on.map((p) => p.name).join(", ") })

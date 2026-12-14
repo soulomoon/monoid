@@ -13,8 +13,8 @@
 //   applying in a process apart, release.ts applyApart), shown as the installer's download step is, and hands the
 //   installer what it made (STILLFAIL_ARCHIVE in a temporary stillfail-handed directory); the update is answered as
 //   started meanwhile. A delta not used is a line in the log, and the installer downloads the release as without.
-// - Claude Code and Codex: `--version`, and the latest their npm packages say (Devin: its installer's manifest); updated
-//   the way each was installed.
+// - Claude Code and Codex: `--version`, and the latest their npm packages say (Devin and Antigravity CLI: their installers'
+//   manifests); updated the way each was installed.
 //   Cursor and GitHub Copilot are no command: each its SDK's package, in the station's own npm prefix (agents/cursor.ts,
 //   agents/copilot.ts; Copilot's with its platform's runtime package), its version the package's.
 //   Running agents go on with what they started with; the next process starts the new one.
@@ -42,7 +42,7 @@
 
 import { CANONICAL_CLOUD_ORIGINS, CloudTransport, cloudEntry } from "../cloud/transport.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { access, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { type FSWatcher, createReadStream, createWriteStream, realpathSync, watch } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, parse } from "node:path";
@@ -53,22 +53,26 @@ import { type Lang, Said, stationLang, tr } from "../ops/i18n.ts";
 import { code } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import { forgetShellPaths, withShellCommand } from "../ops/shell-path.ts";
+import { probeMar } from "../agents/mar-bin.ts";
 import type { RuntimeKind } from "../agents/runtime.ts";
 import { platform as machine } from "../platform/index.ts";
 import { holding, onLetGo } from "./holds.ts";
 import { AGY_MANIFESTS, watchAgyDownload } from "./agy-download.ts";
+import { KIRO_MANIFEST, kiroPlaces, kiroStagingNow, watchKiroDownload } from "./kiro-download.ts";
+import { npmBuildsOf, registryAsk, registryIn } from "./npm-builds.ts";
+import { pipeline } from "node:stream/promises";
 import { type Back, applyApart, backTo, earlierIn, planBack, planUpdate, readFeed, readIncluded, takeArchive, takeDelta, verifiedOrNull, type Plan } from "./release.ts";
 import { allowed, type Release } from "../../../shared/release-signed.ts";
 import {
   type AutoUpdateWhen, type OverrideMeta, type ReleaseIncluded, type WaitCondition,
-  conditionsMet, formatWaitCondition, needsIncluded, parseAutoUpdateWhen, parseWaitCondition, readOverrideSoon, readOverrideSync,
+  conditionsMet, formatWaitCondition, needsIncluded, nextUntil, parseAutoUpdateWhen, parseWaitCondition, readOverrideSoon, readOverrideSync,
 } from "./override.ts";
 import { sdkPrefix as cursorPrefix, sdkVersionSoon as cursorVersionSoon } from "../agents/cursor.ts";
 import { sdkPrefix as copilotPrefix, sdkVersionSoon as copilotVersionSoon } from "../agents/copilot.ts";
 import { canSwitchCodexSoon, captureCodexSoon, codexBinarySoon, hasCodexHostSoon, missingCodexHost, restoreCodex, switchCodex, type CodexEntry } from "./codex-repair.ts";
 import {
-  DEVIN_MANIFEST, type Env, type How, type Kind, KINDS, NotFinished, type OwnNode, RUNTIMES, Unable, findCommandSoon, howToInstallSoon, howToUninstallSoon, howToUpdateSoon,
-  isNpmInstall, kindCommand, kindName, kindPackage, linkBesideNpm, npmInstallSoon, ownNode, ownNodeHome, pinNpmVersion, putOwnNodes, putOwnNodesSoon,
+  DEVIN_MANIFEST, FX_LATEST, fxProbeEnv, isVercelFx, type Env, type How, type Kind, KINDS, NotFinished, type OwnNode, RUNTIMES, Unable, findCommandSoon, howToInstallSoon, howToUninstallSoon, howToUpdateSoon,
+  isNpmInstall, kindCommand, kindName, kindPackage, linkBesideNpm, noSuchVersion, npmInstallSoon, ownNode, ownNodeHome, pinNpmVersion, putOwnNodes, putOwnNodesSoon,
   removeOwnNodeLinks, run, runLines,
 } from "./runtimes.ts";
 import {
@@ -155,8 +159,12 @@ export type UpdatesOptions = {
   devinManifest?: string;
   /// Where Claude Code's builds are said (its installer's downloads, for how much of one is in).
   claudeReleases?: string;
-  /// Where the Antigravity CLI's installer reads its builds (agy-download.ts AGY_MANIFESTS), for how much of one is in.
+  /// Where the Antigravity CLI's installer reads its builds (agy-download.ts AGY_MANIFESTS), for its latest version and how much of one is in.
   agyManifests?: string;
+  /// Where the Kiro CLI's installer reads its latest release (kiro-download.ts KIRO_MANIFEST), for how much of one is in.
+  kiroManifest?: string;
+  /// Where fx's installer reads its latest version (runtimes.ts FX_LATEST).
+  fxLatest?: string;
   /// Where Node's builds are (nodejs.org's), for npm where the machine has none (runtimes.ts OwnNode).
   nodeDist?: string;
   /// How many turns run now (the hub's), for what a drain waits on and an automatic update waits for.
@@ -193,6 +201,8 @@ type Item = {
   /// Where the station's PATH finds it (a runtime's command), or where its package is (an SDK's prefix).
   at: string | null;
   repairable: boolean;
+  /// Installed runtime missing a required companion component (e.g. Codex host helper), whether repairable or not.
+  unusable: boolean;
   /// Why it cannot be updated from here.
   note: Words | null;
   /// When an update started, while it runs.
@@ -212,7 +222,7 @@ type Item = {
   earlier: Release[];
 };
 
-const empty = (): Item => ({ installed: false, version: null, latest: null, how: null, uninstall: null, unremovable: null, at: null, repairable: false, note: null, updating: null, progress: null, step: null, percent: null, done: null, failed: null, channel: null, earlier: [] });
+const empty = (): Item => ({ installed: false, version: null, latest: null, how: null, uninstall: null, unremovable: null, at: null, repairable: false, unusable: false, note: null, updating: null, progress: null, step: null, percent: null, done: null, failed: null, channel: null, earlier: [] });
 
 /// What the station's update started from the pages leaves in <data>/run/update.started, for whichever process runs
 /// the station when it ends.
@@ -313,6 +323,8 @@ export class Updates {
   private devinManifest: string;
   private claudeReleases: string;
   private agyManifests: string;
+  private kiroManifest: string;
+  private fxLatest: string;
   private nodeDist: string;
   /// Node being put in place for npm (installNode), while it is.
   private nodeInstalling: Promise<void> | null = null;
@@ -327,11 +339,13 @@ export class Updates {
   private nodeVersion: Promise<string> | null = null;
   /// The asks of `stillfail-station channel` answered one after another (two SIGHUPs never interleave).
   private answering: Promise<void> = Promise.resolve();
-  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty(), dsh: empty(), grok: empty(), cursor: empty(), devin: empty(), hermes: empty(), agy: empty(), pi: empty(), copilot: empty(), kiro: empty(), codebuddy: empty() };
+  private items: Record<Kind, Item> = { station: empty(), claude: empty(), codex: empty(), dsh: empty(), grok: empty(), cursor: empty(), devin: empty(), hermes: empty(), agy: empty(), pi: empty(), copilot: empty(), kiro: empty(), fx: empty(), codebuddy: empty() };
+  marVersion: string | null = null;
   private checkedAt: number | null = null;
   private checking: Promise<void> | null = null;
-  /// The reading asked for while one went on, after it (`check`).
+  /// The reading asked for while one went on, after it (`check`), and whether it reads the runtimes too.
   private again: Promise<void> | null = null;
+  private againRuntimes = false;
   /// Version refusals from several conversations join one update of the machine's Codex.
   private codexRecovery: Promise<void> | null = null;
   private codexUpdateSerial = 0;
@@ -368,7 +382,7 @@ export class Updates {
   private follows = 0;
 
   /// The runtimes whose versions are read (none on a rig).
-  private readonly kinds: readonly RuntimeKind[];
+  private readonly kinds: readonly Exclude<Kind, "station">[];
   /// Local override metadata (<app>/OVERRIDE), read at construction and refreshed in readStation.
   private override: OverrideMeta | null;
   /// Verified latest release on the active channel, and its verified included manifest (when needed by autoUpdateWhen).
@@ -390,6 +404,8 @@ export class Updates {
     this.devinManifest = o.devinManifest ?? DEVIN_MANIFEST;
     this.claudeReleases = o.claudeReleases ?? "https://downloads.claude.ai/claude-code-releases";
     this.agyManifests = o.agyManifests ?? AGY_MANIFESTS;
+    this.kiroManifest = o.kiroManifest ?? KIRO_MANIFEST;
+    this.fxLatest = o.fxLatest ?? FX_LATEST;
     this.nodeDist = o.nodeDist ?? "https://nodejs.org/dist";
     this.timing = { ...TIMING, ...o.timing };
     this.trusted = o.trusted;
@@ -435,6 +451,7 @@ export class Updates {
   /// A runtime a session found not on PATH: read again when the pages still say it is there (removed since the last
   /// check), so what they offer is installing it.
   missing(kind: RuntimeKind) {
+    if (kind === "acp" || kind === "mar") return;
     if (!this.items[kind].installed || this.items[kind].updating !== null) return;
     this.spawn(async () => {
       const read = await this.readRuntime(kind);
@@ -535,7 +552,11 @@ export class Updates {
     if (this.tick) void Effect.runFork(Fiber.interrupt(this.tick));
     // Not read yet (the first reading failed): tried again within a minute, not hours later.
     const every = this.checkedAt === null ? Math.min(FIRST_RETRY_MS, this.timing.every) : this.timing.every;
-    const due = this.lastCheck === null ? 0 : Math.max(0, this.lastCheck + every - this.fibers.now());
+    const now = this.fibers.now();
+    let due = this.lastCheck === null ? 0 : Math.max(0, this.lastCheck + every - now);
+    // An observation window's end (`until`) is looked at as it comes, not at the next reading hours later.
+    const until = nextUntil(this.autoWhen()?.wait ?? [], now);
+    if (until !== null) due = Math.min(due, until - now);
     this.tick = this.fibers.fork(Effect.sleep(due).pipe(Effect.andThen(Effect.promise(() => this.look()))));
   }
 
@@ -543,11 +564,16 @@ export class Updates {
     this.tick = null;
     try {
       const every = this.timing.every;
-      // A reading under way (asked from a page) is waited for, not looked at again and again. Until the station's release
-      // was read (the first reading, or one that failed), it is read too; those after, the runtimes'.
+      // A reading under way (asked from a page) is waited for, not looked at again and again. Until the runtimes were
+      // read (the first reading, or one that failed), all of it; the station's release not read since, it alone; those
+      // after, the runtimes'.
       if (this.checking) await this.checking;
-      else if (this.lastCheck === null || this.items.station.channel === null) await this.check();
+      else if (this.lastCheck === null || this.checkedAt === null) await this.check();
+      else if (this.items.station.channel === null) await this.check(true, false);
       else if (this.fibers.now() - this.lastCheck >= every) await this.check(false);
+      // An observation window just over with no newer release known: the feed read again now, as what was read before
+      // it ended may be hours old.
+      if ((await this.reconcileOverrideWait()) && !this.checking && this.toUpdateTo() === null) await this.check(true, false);
       this.autoUpdate("a newer release read");
     } catch (e) {
       // Not read: tried again when the next reading is due (within a minute while none was), not at once.
@@ -619,6 +645,8 @@ export class Updates {
       const station = kind === "station";
       // Read from another channel than the one it is on now: not yet known.
       const latest = station && item.channel !== channel ? null : item.latest;
+      // Settings can restore the official release. Other clients must not offer to replace a local build.
+      const overridden = station && this.override !== null;
       const [isNewer, downgrade] = station
         ? offer(item.version, latest, channel, this.installed)
         : [item.version !== null && latest !== null && newer(item.version, latest), false];
@@ -634,13 +662,13 @@ export class Updates {
         installed: item.installed,
         version: item.version ?? undefined,
         latest: latest ?? undefined,
-        newer: isNewer,
-        downgrade,
+        newer: !overridden && isNewer,
+        downgrade: !overridden && downgrade,
         earlier: here && station ? this.earlier() : undefined,
         channel: here ? channel : undefined,
         auto: here ? this.auto() : undefined,
         autoAfter: here ? (this.autoAfter() ?? undefined) : undefined,
-        overridden: station && this.override !== null ? true : undefined,
+        overridden: overridden || undefined,
         overrideBase: station ? (this.override?.baseVersion ?? undefined) : undefined,
         overrideKind: station ? this.override?.kind : undefined,
         overrideNote: station ? this.override?.note : undefined,
@@ -664,6 +692,14 @@ export class Updates {
     return own;
   }
 
+  /// Internal view for local bootstrap: adds `unusable` without altering the public `SoftwareVersion` wire shape.
+  bootstrapLines(lang: Lang = stationLang()): (SoftwareVersion & { unusable: boolean })[] {
+    return this.get(lang).map((line) => ({
+      ...line,
+      unusable: this.items[line.id as Kind]?.unusable === true,
+    }));
+  }
+
   /// The releases the station can go back to now (release.ts backTo), as read from the channel it is on.
   private earlier(): string[] {
     const item = this.items.station;
@@ -673,24 +709,40 @@ export class Updates {
 
   /// Reads every version and what is out, now (once at a time); a newer release of the station's channel is installed
   /// when it updates itself. `station`: its own release read too (at the start, asked from a page, a release said to
-  /// be out, an update ended), else the runtimes' only. Asked while a reading goes on: the runtimes' alone is that
+  /// be out, an update ended); `runtimes`: the runtimes' versions too (at the start, asked from a page, when due). A
+  /// release said to be out, a setting changed or an update ended reads the station's feed alone: the runtimes' versions
+  /// (their commands, npm's registry) did not change with it. Asked while a reading goes on: the runtimes' alone is that
   /// reading; with the station's, one more after it (that reading took the station's release as it began, maybe before
-  /// what this is asked for, and goes on while the runtimes' versions come), every such ask meanwhile the same one.
-  check(station = true): Promise<void> {
+  /// what this is asked for, and goes on while the runtimes' versions come), every such ask meanwhile the same one, the
+  /// runtimes read in it if any of them asked for them.
+  check(station = true, runtimes = true): Promise<void> {
+    if (!station && !runtimes) return Promise.resolve();
     if (this.checking) {
       if (!station) return Promise.resolve();
+      this.againRuntimes ||= runtimes;
       this.again ??= this.checking.catch(() => {}).then(() => {
+        const withRuntimes = this.againRuntimes;
+        this.againRuntimes = false;
         this.again = null;
-        return this.check();
+        return this.check(true, withRuntimes);
       });
       return this.again;
     }
-    forgetShellPaths();
-    this.checking = this.read(station).finally(() => (this.checking = null));
+    if (runtimes) forgetShellPaths();
+    this.checking = this.read(station, runtimes).finally(() => (this.checking = null));
     return this.checking;
   }
 
-  private async read(withStation: boolean) {
+  private async readMar() {
+    if (!this.kinds.length) return;
+    const version = (await probeMar(this.env))?.version ?? null;
+    if (!this.closed && version !== this.marVersion) {
+      this.marVersion = version;
+      this.changed();
+    }
+  }
+
+  private async read(withStation: boolean, withRuntimes: boolean) {
     // The station's release is taken as soon as it is read, and updated to where it updates itself: a runtime whose
     // version is slow to come (a command that hangs) holds back neither it nor the pages.
     const station = withStation
@@ -704,10 +756,15 @@ export class Updates {
           this.autoUpdate("a newer release out");
         })()
       : Promise.resolve();
-    const [, ...runtimes] = await Promise.all([station, ...this.kinds.map((kind) => this.safeReadRuntime(kind))]);
-    for (const [i, kind] of this.kinds.entries()) this.applyRead(kind, runtimes[i]!);
-    this.checkedAt = this.fibers.now();
-    this.lastCheck = this.fibers.now();
+    const kinds = withRuntimes ? this.kinds : [];
+    const [, , ...runtimes] = await Promise.all([station, withRuntimes ? this.readMar() : undefined, ...kinds.map((kind) => this.safeReadRuntime(kind))]);
+    for (const [i, kind] of kinds.entries()) this.applyRead(kind, runtimes[i]!);
+    // Only a reading of the runtimes (or of a station with none) is the one `every` counts from: the station's feed
+    // read alone, as often as releases come out, would put the runtimes' next reading off for good.
+    if (withRuntimes || this.kinds.length === 0) {
+      this.checkedAt = this.fibers.now();
+      this.lastCheck = this.fibers.now();
+    }
     this.changed();
     await this.resumeAuto();
     this.autoUpdate("a newer release out");
@@ -784,10 +841,12 @@ export class Updates {
     if (kind === "copilot") return this.readSdk("copilot", copilotPrefix(this.data), await copilotVersionSoon(this.data));
     const env = await withShellCommand(kindCommand(kind), this.env);
     const found = await findCommandSoon(kindCommand(kind), env);
+    // (fx asked as every station-started fx is: never upgrading itself, the station keeps its version)
+    const asked = kind === "fx" ? fxProbeEnv(env) : env;
     let version: string | null = null;
     if (found) {
       try {
-        const [ok, out] = await run(found.onPath, ["--version"], env, 20_000);
+        const [ok, out] = await run(found.onPath, ["--version"], asked, 20_000);
         if (ok) version = versionIn(out);
       } catch {}
     }
@@ -801,8 +860,37 @@ export class Updates {
     if (kind === "hermes") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: null, note: { key: "station.updates.hermesExternal" } };
     // CodeBuddy is installed and updated by its owner, not by the station.
     if (kind === "codebuddy") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: null, note: { key: "station.updates.codebuddyExternal" } };
-    // The Antigravity CLI says no latest version but to itself (`agy update`, which gets it).
-    if (kind === "agy") return { ...empty(), ...removed, installed: found !== null, version, latest: null, how: found ? ((await howToUpdateSoon(kind, found, env)) as How) : ((await howToInstallSoon(kind, this.env)) as How) };
+    // The Antigravity CLI's latest build is said in its installer's per-platform manifest (`agy-download.ts`).
+    if (kind === "agy") {
+      try {
+        const build = await machine.agyBuild();
+        if (build !== null) {
+          const said = await fetchJson(`${this.agyManifests}/${build}.json`);
+          latest = typeof said?.version === "string" && said.version !== "" ? said.version : null;
+        }
+      } catch (e) {
+        log.warn("updates", "the runtime's latest version not read", { runtime: kind, error: (e as Error).message });
+      }
+      const how = found ? await howToUpdateSoon(kind, found, env) : await howToInstallSoon(kind, this.env);
+      return { ...empty(), ...removed, installed: found !== null, version, latest, how: how instanceof Unable ? null : how, note: how instanceof Unable ? { key: how.key, args: how.args } : null };
+    }
+    // fx: only Vercel's (another `fx` on the PATH is none of its, and stays as it is); its installer says its latest.
+    if (kind === "fx") {
+      // (Vercel's by what it prints alone, its exit code not: one installed and not signed in yet is Vercel's too)
+      const own = found !== null && (await run(found.onPath, ["status", "--json"], asked, 20_000).then(([, out]) => isVercelFx(out), () => false));
+      if (found !== null && !own) return { ...empty(), installed: false, version: null, latest: null, how: null, at: found.onPath, note: { key: "station.updates.fxOther", args: { path: found.onPath } } };
+      // (its latest asked only of one installed: an update is what it is for)
+      if (found !== null) {
+        try {
+          const response = await fetch(this.fxLatest, { headers: UA, signal: AbortSignal.timeout(15_000) });
+          if (response.ok) latest = versionIn(await response.text());
+        } catch (e) {
+          log.warn("updates", "the runtime's latest version not read", { runtime: kind, error: (e as Error).message });
+        }
+      }
+      const how = found ? await howToUpdateSoon(kind, found, env) : await howToInstallSoon(kind, this.env);
+      return { ...empty(), ...removed, installed: found !== null, version, latest, how: how instanceof Unable ? null : how, note: how instanceof Unable ? { key: how.key, args: how.args } : null };
+    }
     // Kiro CLI checks and applies updates via `kiro-cli update`.
     if (kind === "kiro") {
       const how = found ? await howToUpdateSoon(kind, found, env) : await howToInstallSoon(kind, this.env);
@@ -828,6 +916,7 @@ export class Updates {
       latest,
       how: how instanceof Unable ? null : how,
       repairable,
+      unusable: missing !== null,
       note: missing ? { key: repairable ? "station.updates.codexMissingHostRepair" : "station.updates.codexMissingHost", args: { path: missing.helper } } : how instanceof Unable ? { key: how.key, args: how.args } : null,
     };
   }
@@ -886,7 +975,7 @@ export class Updates {
       log.info("updates", "the station's updating by itself set", { on });
       this.changed();
     }
-    if (on) await this.check();
+    if (on) await this.check(true, false);
     this.schedule();
   }
 
@@ -894,7 +983,7 @@ export class Updates {
   async setWait(wait: WaitCondition[] | null, lang: Lang = stationLang()) {
     this.refuseStationNote(lang);
     const checkAfter = await this.keepWait(wait);
-    if (checkAfter) await this.check();
+    if (checkAfter) await this.check(true, false);
     this.schedule();
   }
 
@@ -936,7 +1025,7 @@ export class Updates {
   async setChannel(channel: Channel, lang: Lang = stationLang()) {
     this.refuseStationNote(lang);
     await this.keepChannel(channel);
-    await this.check();
+    await this.check(true, false);
   }
 
   /// Keeps `channel` in the config, when it is another one than now.
@@ -958,11 +1047,11 @@ export class Updates {
     const answered = this.answering.then(async () => {
       await answerChannelAsk(runDir, async (channel) => {
         await this.keepChannel(channel);
-        this.spawn(() => this.check());
+        this.spawn(() => this.check(true, false));
       });
       await answerWaitAsk(runDir, async (wait) => {
         const checkAfter = await this.keepWait(wait);
-        if (checkAfter) this.spawn(() => this.check());
+        if (checkAfter) this.spawn(() => this.check(true, false));
       });
     });
     this.answering = answered.catch(() => {});
@@ -997,13 +1086,13 @@ export class Updates {
       if (when === null || when.wait.length === 0) return null;
       if (this.latestRelease === null || this.latestRelease.version !== item.latest) return null;
       if (!allowed(this.latestRelease, buildOf(item.version), this.channel(), this.installed, this.override.baseBuild)) return null;
-      if (!conditionsMet(when.wait, this.latestRelease, this.latestIncluded)) return null;
+      if (!conditionsMet(when.wait, this.latestRelease, this.latestIncluded, this.fibers.now())) return null;
       return this.tried !== item.latest || this.retryDue === item.latest ? item.latest : null;
     }
     if (when !== null) {
       if (when.wait.length === 0) return null;
       if (this.latestRelease === null || this.latestRelease.version !== item.latest) return null;
-      if (!conditionsMet(when.wait, this.latestRelease, this.latestIncluded)) return null;
+      if (!conditionsMet(when.wait, this.latestRelease, this.latestIncluded, this.fibers.now())) return null;
       const [isNewer] = offer(item.version, item.latest, this.channel(), this.installed);
       return isNewer && (this.tried !== item.latest || this.retryDue === item.latest) ? item.latest : null;
     }
@@ -1013,19 +1102,23 @@ export class Updates {
   }
 
   /// Clears `autoUpdateWhen` and restores `restoreAuto` once an override is gone or a non-override wait condition is
-  /// already satisfied by the running official version.
-  private async reconcileOverrideWait() {
-    if (this.override !== null) return;
+  /// already satisfied by the running official version (an observation window's `until` by the clock alone).
+  private async reconcileOverrideWait(): Promise<boolean> {
+    if (this.override !== null) return false;
     const when = this.autoWhen();
-    if (when === null) return;
+    if (when === null) return false;
     let satisfied = when.forOverride === true;
     if (!satisfied && when.wait.length > 0) {
       const version = this.items.station.version;
       const curBuild = buildOf(version);
-      if (version !== null && this.latestRelease !== null && this.latestRelease.version === version && conditionsMet(when.wait, this.latestRelease, this.latestIncluded)) {
+      if (version !== null && this.latestRelease !== null && this.latestRelease.version === version && conditionsMet(when.wait, this.latestRelease, this.latestIncluded, this.fibers.now())) {
         satisfied = true;
-      } else if (curBuild !== null && !needsIncluded(when.wait)) {
+      } else if (!needsIncluded(when.wait)) {
+        // An observation window (`until`) is met by the clock alone, whether or not a release came out meanwhile.
+        const now = this.fibers.now();
         satisfied = when.wait.every((c) => {
+          if (c.kind === "until") return now >= c.value;
+          if (curBuild === null) return false;
           if (c.kind === "version") {
             const n = buildOf(c.value);
             return n !== null && curBuild >= n;
@@ -1038,7 +1131,7 @@ export class Updates {
         });
       }
     }
-    if (!satisfied) return;
+    if (!satisfied) return false;
     await this.config.updateSoon((raw) => {
       delete raw.autoUpdateWhen;
       if (when.restoreAuto) raw.autoUpdate = true;
@@ -1046,6 +1139,7 @@ export class Updates {
     this.lastSetting = this.setting();
     log.info("updates", "auto-update wait settled on official release", { restoredAuto: when.restoreAuto, forOverride: when.forOverride === true });
     this.changed();
+    return true;
   }
 
   /// Updating by itself, turned off as the station went back (backStation), on again once its channel's latest is
@@ -1085,7 +1179,7 @@ export class Updates {
           // A runtime-only reading may already be in flight; wait for it, then read the station's feed too.
           if (this.checking) await this.checking.catch(() => {});
           if (over()) return true;
-          await this.check();
+          await this.check(true, false);
           if (!over()) this.autoUpdate("retrying a failed update");
         } catch (e) {
           log.warn("updates", "the failed update's release not read", { error: (e as Error).message });
@@ -1159,7 +1253,7 @@ export class Updates {
     this.spawn(() => this.uninstallRuntime(kind, how));
   }
 
-  private async uninstallRuntime(kind: RuntimeKind, how: How) {
+  private async uninstallRuntime(kind: Exclude<Kind, "station">, how: How) {
     log.info("updates", "uninstalling a runtime", { runtime: kind, program: how.program, args: how.args });
     let failed: Words | null = null;
     try {
@@ -1364,33 +1458,40 @@ export class Updates {
     this.autoUpdate("a newer release out, waited for a runtime");
   }
 
-  /// Runs `how`, saying where it is as it goes: a download that can be measured, by how much of it is in (Codex's
-  /// build for this machine, fetched here first; Claude Code's and the Antigravity CLI's, as their installers write
-  /// them), else the step the command says it is at (Homebrew's, Claude Code's installer's).
+  /// Runs `how`, saying where it is as it goes: a download that can be measured, by how much of it is in (an npm
+  /// package's build for this machine, fetched here first; Claude Code's, the Antigravity CLI's and the Kiro CLI's, as
+  /// their installers write them), else the step the command says it is at (Homebrew's, Claude Code's installer's).
   private async install(kind: Kind, how: How, givenEnv?: Env): Promise<[boolean, string, number | null]> {
     if (how.node) await this.installNode(kind, how.node);
     const runtimeEnv = givenEnv ?? await withShellCommand(kindCommand(kind), this.env);
-    const npm = isNpmInstall(how);
-    if (kind === "codex" && npm) {
-      const version = await this.fetchCodex(how.program, runtimeEnv);
-      // That version, as npm's cache has its build (`latest` from a cached list could be an older one).
-      if (version !== null) how = pinNpmVersion(how, kindPackage(kind), version);
-    }
     // npm of the station's own Node runs on it (its #! takes the node PATH finds first).
     const env = how.node ? machine.prependPath(runtimeEnv, how.node.bin) : runtimeEnv;
+    // That version, as npm's cache has its builds (`latest` from a cached list could be an older one).
+    const fetched = isNpmInstall(how) && kindPackage(kind) !== "" ? await this.fetchNpmBuilds(kind, how.program, env) : null;
+    const asked = how;
+    if (fetched !== null) how = pinNpmVersion(asked, kindPackage(kind), fetched);
     const installing = { now: false };
     // Claude Code's own installer (not `claude update`, nor Homebrew).
     const own = how.program === "/bin/sh" || how === machine.claudeInstall;
+    const kiroBefore = kind === "kiro" && how === machine.kiroInstall ? await kiroStagingNow(kiroPlaces(env)) : null;
     const stop = kind === "claude" && own ? this.watchClaudeDownload(installing)
       : kind === "agy" && how === machine.agyInstall ? this.watchAgyDownload(env)
+      : kiroBefore !== null ? this.watchKiroDownload(env, kiroBefore)
       : () => {};
+    const said = (line: string) => {
+      const step = stepOf(line);
+      if (step === null) return;
+      if (sameWords(step, INSTALLING)) installing.now = true;
+      this.say(kind, step, null);
+    };
     try {
-      return await runLines(how.program, how.args, env, this.timing.runtimeLimit, (line) => {
-        const step = stepOf(line);
-        if (step === null) return;
-        if (sameWords(step, INSTALLING)) installing.now = true;
-        this.say(kind, step, null);
-      });
+      const ran = await runLines(how.program, how.args, env, this.timing.runtimeLimit, said);
+      // A cached index from before this release, which has not the version fetched: read again (pinNpmVersion).
+      if (fetched !== null && !ran[0] && noSuchVersion(ran[1])) {
+        const online = pinNpmVersion(asked, kindPackage(kind), fetched, true);
+        return await runLines(online.program, online.args, env, this.timing.runtimeLimit, said);
+      }
+      return ran;
     } finally {
       stop();
     }
@@ -1424,7 +1525,7 @@ export class Updates {
       const sums = await fetchText(`${base}/SHASUMS256.txt`);
       const want = sums.split("\n").map((l) => l.trim().split(/\s+/)).find(([, f]) => f === archive)?.[0];
       if (want === undefined) throw new Failed({ key: "station.updates.nodeUnverified" });
-      await this.download(kind, `Node ${node.version}`, `${base}/${archive}`, file);
+      await this.download(kind, `Node ${node.version}`, [`${base}/${archive}`], [file]);
       if ((await sha256(file)) !== want) throw new Failed({ key: "station.updates.nodeUnverified" });
       this.say(kind, INSTALLING, null);
       // (a Node's tree is thousands of files: removed off the station's thread)
@@ -1457,70 +1558,110 @@ export class Updates {
     this.say(kind, words, percent);
   }
 
-  /// Codex's build for this machine (nearly all its install downloads), fetched here so how much is in can be said,
-  /// and put in npm's cache for the install to take: the version fetched; null when it was not (npm then downloads it
-  /// itself, unmeasured).
-  private async fetchCodex(npm: string, env: Env): Promise<string | null> {
-    const p = platform();
-    if (p === null) return null;
-    const pkg = kindPackage("codex");
-    let version: string;
-    let url: string;
+  /// What an npm install of `kind` downloads that can be measured (npm-builds.ts: the package and its build for this
+  /// machine, in the registry that npm installs it from), fetched here so how much is in can be said, and put in npm's
+  /// cache for the install to take: the version fetched; null when it was not (npm then downloads it itself,
+  /// unmeasured).
+  private async fetchNpmBuilds(kind: Kind, npm: string, env: Env): Promise<string | null> {
+    const pkg = kindPackage(kind);
+    let builds;
     try {
-      version = (await fetchJson(`${this.registry}/${pkg}/latest`))?.version;
-      url = (await fetchJson(`${this.registry}/${pkg}/${version}-${p}`))?.dist?.tarball;
-      if (typeof version !== "string" || typeof url !== "string") return null;
+      const [, config] = await run(npm, registryAsk(pkg), env, 20_000, "en");
+      // (none said: npm installs it as it would, unmeasured, rather than from a registry it might not use)
+      const registry = registryIn(config, pkg);
+      if (registry === null) return null;
+      builds = await npmBuildsOf(registry, pkg, platform(), await machine.muslSoon(), (url) => fetchJson(url));
     } catch {
       return null;
     }
-    const file = join(tmpdir(), `stillfail-codex-${version}-${p}.tgz`);
+    if (builds === null) return null;
+    let dir: string | null = null;
     try {
-      await this.download("codex", version, url, file);
-      this.say("codex", INSTALLING, null);
-      const [ok, said] = await run(npm, ["cache", "add", file], env, 120_000);
-      if (ok) return version;
-      log.warn("updates", "Codex's build not put in npm's cache; npm downloads it", { said: tail(said, "en") });
-      return null;
+      dir = await mkdtemp(join(tmpdir(), "stillfail-npm-"));
+      const files = builds.tarballs.map((_, i) => join(dir!, `${i}.tgz`));
+      await this.download(kind, builds.version, builds.tarballs, files);
+      this.say(kind, INSTALLING, null);
+      const [ok, said] = await run(npm, ["cache", "add", ...files], env, 120_000);
+      if (ok) return builds.version;
+      log.warn("updates", "a runtime's build not put in npm's cache; npm downloads it", { runtime: kind, said: tail(said, "en") });
     } catch (e) {
-      log.warn("updates", "Codex's build not fetched; npm downloads it", { error: (e as Error).message });
-      return null;
+      log.warn("updates", "a runtime's build not fetched; npm downloads it", { runtime: kind, error: (e as Error).message });
     } finally {
-      await rm(file, { force: true }).catch(() => {});
+      if (dir !== null) await rm(dir, { recursive: true, force: true }).catch(() => {});
     }
+    // (npm downloads it itself: how much of this one was in is said no more)
+    this.say(kind, { key: "station.updates.downloading" }, null);
+    return null;
   }
 
-  /// Downloads `url` to `to`, saying how much of it is in; a minute without anything coming in ends it.
-  private async download(kind: Kind, version: string, url: string, to: string) {
+  /// Downloads each of `urls` to its `to` at once, saying how much of them all is in (of their sizes together, where
+  /// each says its own); a minute without anything coming in ends it, as does any of them failing (the others
+  /// stopped, each file closed before this ends).
+  private async download(kind: Kind, version: string, urls: string[], to: string[]) {
     const stalled = new AbortController();
     const over = new AbortController();
+    const failed = new AbortController();
     let stall = this.fibers.after(60_000, () => stalled.abort());
     const limit = this.fibers.after(this.timing.runtimeLimit, () => over.abort(new DOMException("timed out", "TimeoutError")));
+    const signal = AbortSignal.any([stalled.signal, over.signal, failed.signal]);
+    // (each one's end waited for; the first to fail stops the others)
+    const all = async <T>(each: Promise<T>[]): Promise<T[]> => {
+      const ended = await Promise.allSettled(each.map((p) => p.catch((e) => (failed.abort(), Promise.reject(e)))));
+      const lost = ended.find((e): e is PromiseRejectedResult => e.status === "rejected");
+      if (lost) throw lost.reason;
+      return ended.map((e) => (e as PromiseFulfilledResult<T>).value);
+    };
     try {
-      const response = await fetch(url, { headers: UA, signal: AbortSignal.any([stalled.signal, over.signal]) });
-      if (!response.ok || !response.body) throw new Error(`${url}: ${response.status}`);
-      const length = Number(response.headers.get("content-length"));
-      const total = Number.isFinite(length) && length > 0 ? length : null;
-      const out = createWriteStream(to);
+      const responses = await all(urls.map(async (url) => {
+        const response = await fetch(url, { headers: UA, signal });
+        if (!response.ok || !response.body) throw new Error(`${url}: ${response.status}`);
+        return response;
+      }));
+      const lengths = responses.map((r) => Number(r.headers.get("content-length")));
+      const total = lengths.every((l) => Number.isFinite(l) && l > 0) ? lengths.reduce((a, b) => a + b, 0) : null;
       let got = 0;
       this.sayDownloading(kind, version, got, total);
-      try {
-        for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+      const fibers = this.fibers;
+      const counted = async function* (body: AsyncIterable<Uint8Array>) {
+        for await (const chunk of body) {
           stall();
-          stall = this.fibers.after(60_000, () => stalled.abort());
-          if (!out.write(chunk)) await new Promise<void>((r) => out.once("drain", () => r()));
+          stall = fibers.after(60_000, () => stalled.abort());
           got += chunk.length;
-          this.sayDownloading(kind, version, got, total);
+          yield chunk;
         }
+      };
+      const say = () => this.sayDownloading(kind, version, got, total);
+      try {
+        await all(responses.map(async (response, i) => {
+          const body = counted(response.body as unknown as AsyncIterable<Uint8Array>);
+          // (a write that fails, a full disk, ends this one as its body's failing does: pipeline closes the file)
+          await pipeline(async function* () {
+            for await (const chunk of body) {
+              yield chunk;
+              say();
+            }
+          }, createWriteStream(to[i]!), { signal });
+        }));
       } catch (e) {
         if (stalled.signal.aborted) throw refused(stationLang(), "station.updates.downloadStalled");
         throw e;
-      } finally {
-        await new Promise<void>((r) => out.end(() => r()));
       }
     } finally {
       stall();
       limit();
     }
+  }
+
+  /// Says how much of the Kiro CLI's package its own installer has downloaded (kiro-download.ts), then that it
+  /// installs it.
+  private watchKiroDownload(env: Env, before: Set<string>): () => void {
+    return watchKiroDownload({
+      manifest: this.kiroManifest,
+      places: kiroPlaces(env),
+      before,
+      after: (ms, f) => this.fibers.after(ms, f),
+      said: (version, got, total) => (got >= total ? this.say("kiro", INSTALLING, null) : this.sayDownloading("kiro", version, got, total)),
+    });
   }
 
   /// Says how much of the Antigravity CLI's build its own installer has downloaded (agy-download.ts), then that it
@@ -1539,15 +1680,15 @@ export class Updates {
   /// release's manifest; the zstd one when the machine has zstd), until it sets it up. Its installer is another
   /// program writing a file: looked at twice a second while it runs. Gives what stops it.
   private watchClaudeDownload(installing: { now: boolean }): () => void {
-    const home = this.env.HOME;
-    const p = platform();
-    if (!home || p === null) return () => {};
+    const build = platform();
+    if (build === null) return () => {};
     let stopped = false;
     let next: (() => void) | null = null;
     void (async () => {
       let version: string;
       let plain: number | null = null;
       let zst: number | null = null;
+      const p = (await machine.muslSoon()) ? `${build}-musl` : build;
       try {
         version = (await fetchText(`${this.claudeReleases}/latest`)).trim();
         const size = (m: any) => (typeof m?.platforms?.[p]?.size === "number" ? m.platforms[p].size : null);
@@ -1557,7 +1698,8 @@ export class Updates {
       } catch {
         return;
       }
-      const file = join(home, ".claude/downloads", `claude-${version}-${p}`);
+      const file = machine.claudeDownload(this.env, version, p);
+      if (file === null) return;
       const len = (f: string) => stat(f).then((s) => s.size, () => null);
       // One look at a time: the next is set going once this one has read the sizes.
       const look = async () => {
@@ -1889,7 +2031,7 @@ export class Updates {
         this.retryDue = null;
         this.retryStation(this.tried);
       }
-      this.spawn(() => this.check());
+      this.spawn(() => this.check(true, false));
       if (done !== null) {
         const shown = done;
         // Unless another update has said something since.

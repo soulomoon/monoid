@@ -44,10 +44,16 @@ export function personalVaultLock(owner: object, ws: string, from: PersonalSourc
 type Folded = {
   genesis: string;
   head: string;
+  retired: boolean;
+  successor: string | null;
+  retiredAt: number;
   nonRemovalAt: number;
   genesisAt: number;
   chain: unknown[];
   devices: { id: string; label: string; sign_key?: string; sign_keys: string[] }[];
+  activeLogKeys: Set<string>;
+  removedLogKeys: Set<string>;
+  signedLogKeys: Set<string>;
   recoveryPubs: Record<string, string>;
   recoverySucceeds: Record<string, PersonSucceed[]>;
 };
@@ -56,22 +62,47 @@ function fold(genesis: string, chain: unknown[], sub: string): Folded | null {
   try {
     const p = personFold(chain, sub) as unknown as {
       head: string;
-      devices: { id: string; label: string; sign_key?: string; sign_keys?: string[] }[];
+      retired?: boolean;
+      successor?: string;
+      devices: { key: string; id: string; label: string; sign_key?: string; sign_keys?: string[] }[];
       recovery_pubs?: Record<string, string>;
       recovery_succeeds?: Record<string, PersonSucceed[]>;
     };
     const first = chain[0] as { at?: unknown } | undefined;
     const genesisAt = typeof first?.at === "number" ? first.at : 0;
-    // Track the newest non-`device.remove` entry timestamp so a late revocation pushed onto a retired root cannot
-    // outrank a newer replacement root in the no-vault/no-box fallback.
+    // Track the newest non-`device.remove`/`chain.retire` entry timestamp so a late revocation pushed onto an older
+    // root cannot outrank a newer replacement root in the no-vault/no-box fallback.
     let nonRemovalAt = genesisAt;
+    let retiredAt = 0;
+    const signedLogKeys = new Set<string>();
+    const rawRemovedKeys = new Set<string>();
     for (const raw of chain) {
-      const e = raw as { kind?: unknown; at?: unknown } | undefined;
-      if (e?.kind !== "device.remove" && typeof e?.at === "number" && e.at > nonRemovalAt) nonRemovalAt = e.at;
+      const e = raw as { kind?: unknown; at?: unknown; body?: { key?: unknown }; sig?: { key?: unknown } } | undefined;
+      if (e?.kind === "device.remove") {
+        if (typeof e?.body?.key === "string" && e.body.key !== "") rawRemovedKeys.add(e.body.key);
+      } else if (e?.kind === "chain.retire") {
+        if (typeof e?.at === "number") retiredAt = e.at;
+      } else if (typeof e?.at === "number" && e.at > nonRemovalAt) {
+        nonRemovalAt = e.at;
+      }
+      if (typeof e?.sig?.key === "string" && e.sig.key !== "") signedLogKeys.add(e.sig.key);
+    }
+    const activeLogKeys = new Set<string>();
+    for (const d of p.devices) {
+      if (typeof d.key === "string" && d.key !== "") activeLogKeys.add(d.key);
+    }
+    const removedLogKeys = new Set<string>();
+    for (const k of rawRemovedKeys) {
+      if (!activeLogKeys.has(k)) removedLogKeys.add(k);
     }
     return {
-      genesis, head: p.head, nonRemovalAt, genesisAt, chain,
+      genesis, head: p.head, retired: p.retired === true,
+      successor: typeof p.successor === "string" && p.successor !== "" ? p.successor : null,
+      retiredAt, nonRemovalAt, genesisAt, chain,
       devices: p.devices.map((d) => ({ id: d.id, label: d.label, ...(typeof d.sign_key === "string" ? { sign_key: d.sign_key } : {}), sign_keys: Array.isArray(d.sign_keys) ? d.sign_keys : [] })),
+      activeLogKeys,
+      removedLogKeys,
+      signedLogKeys,
       recoveryPubs: p.recovery_pubs ?? {},
       recoverySucceeds: p.recovery_succeeds ?? {},
     };
@@ -125,7 +156,7 @@ function bare(
 /// carry the exact same immutable `ed25519:` key in `recoveryPubs[t]`. Traversing the full undirected connected
 /// component makes selection confluent from ANY starting `base` in the component (multi-replace chains `A -> B -> C`,
 /// multi-parent merges `A -> C, B -> C, B -> D -> E`, and concurrent dual-station recoveries `A -> B1, A -> B2`).
-function successionResult(ws: string, sub: string, logs: Folded[], base: Folded): { winner: Folded; component: Folded[] } {
+function successionResult(ws: string, sub: string, logs: Folded[], base: Folded): { winner: Folded | null; component: Folded[] } {
   const t = recoveryWsTag(sub, ws);
   const byGen = new Map<string, Folded>();
   for (const l of logs) byGen.set(l.genesis, l);
@@ -153,8 +184,25 @@ function successionResult(ws: string, sub: string, logs: Folded[], base: Folded)
       }
     }
   }
-  if (outEdges.size === 0) return { winner: base, component: [base] };
-  // Undirected BFS over `outEdges ∪ inEdges` from `base.genesis` to collect the full connected component.
+  // Forward-only directed edges for cryptographically signed `chain.retire { successor }`:
+  // intentionally NOT added to `inEdges` (undirected BFS) because `y` does not counter-sign `x`'s `successor`,
+  // preventing an attacker chain `EVIL1 (successor: A) -> EVIL2` from bridging into `A`'s component.
+  for (const x of logs) {
+    if (!x.retired || x.successor === null || x.successor === x.genesis) continue;
+    const y = byGen.get(x.successor);
+    if (y === undefined) continue;
+    const list = outEdges.get(x.genesis) ?? [];
+    const existing = list.find((e) => e.to === y.genesis);
+    if (existing !== undefined) {
+      if (x.retiredAt > existing.at) existing.at = x.retiredAt;
+    } else {
+      list.push({ to: y.genesis, at: x.retiredAt });
+      outEdges.set(x.genesis, list);
+    }
+  }
+  if (outEdges.size === 0) return { winner: base.retired ? null : base, component: [base] };
+  // Undirected BFS over `outEdges ∪ inEdges` from `base.genesis` to collect the full connected component
+  // (including retired predecessors so `A (retired) -> B (active)` remains connected and verifiable).
   const comp = new Set<string>([base.genesis]);
   const queue: string[] = [base.genesis];
   for (let i = 0; i < queue.length; i++) {
@@ -197,17 +245,25 @@ function successionResult(ws: string, sub: string, logs: Folded[], base: Folded)
     }
     if (!changed) break;
   }
-  const terms = [...comp].filter((g) => !(outEdges.get(g) ?? []).some((e) => comp.has(e.to)));
-  const candidates = (terms.length > 0 ? terms : [...comp]).map((g) => byGen.get(g)!);
-  candidates.sort((a, b) => {
-    const dd = (depth.get(b.genesis) ?? 0) - (depth.get(a.genesis) ?? 0);
-    if (dd !== 0) return dd;
-    const da = (maxAt.get(b.genesis) ?? 0) - (maxAt.get(a.genesis) ?? 0);
-    if (da !== 0) return da;
-    if (b.genesisAt !== a.genesisAt) return b.genesisAt - a.genesisAt;
-    return a.genesis < b.genesis ? -1 : a.genesis > b.genesis ? 1 : 0;
-  });
-  const winner = candidates[0] ?? base;
+  // Compute terminal nodes (out-degree 0) over the FULL directed component BEFORE filtering retired roots:
+  // a superseded predecessor `A` (`A -> B`) has out-degree >= 1 in `comp`, so retiring `B` MUST NEVER fall back to
+  // re-authorizing `A` (Astra R3 P1-1), and a mutual cycle with no terminal sink fails closed (`winner = null`,
+  // Astra R4 P2) while `component` retains all nodes for historical verification.
+  const fullTerms = [...comp].filter((g) => !(outEdges.get(g) ?? []).some((e) => comp.has(e.to)));
+  const activeTerms = fullTerms.filter((g) => !byGen.get(g)!.retired);
+  let winner: Folded | null = null;
+  if (activeTerms.length > 0) {
+    const candidates = activeTerms.map((g) => byGen.get(g)!);
+    candidates.sort((a, b) => {
+      const dd = (depth.get(b.genesis) ?? 0) - (depth.get(a.genesis) ?? 0);
+      if (dd !== 0) return dd;
+      const da = (maxAt.get(b.genesis) ?? 0) - (maxAt.get(a.genesis) ?? 0);
+      if (da !== 0) return da;
+      if (b.genesisAt !== a.genesisAt) return b.genesisAt - a.genesisAt;
+      return a.genesis < b.genesis ? -1 : a.genesis > b.genesis ? 1 : 0;
+    });
+    winner = candidates[0] ?? null;
+  }
   const component = [...comp].map((g) => byGen.get(g)!).sort((a, b) => {
     const dd = (depth.get(b.genesis) ?? 0) - (depth.get(a.genesis) ?? 0);
     if (dd !== 0) return dd;
@@ -217,43 +273,156 @@ function successionResult(ws: string, sub: string, logs: Folded[], base: Folded)
   return { winner, component };
 }
 
-function advanceBySuccession(ws: string, sub: string, logs: Folded[], base: Folded): Folded {
+function advanceBySuccession(ws: string, sub: string, logs: Folded[], base: Folded): Folded | null {
   return successionResult(ws, sub, logs, base).winner;
 }
 
+/// Cryptographic supersede rule (#9639): `x` supersedes `y` iff:
+/// 1. Every active device log key of `y` has cryptographically signed at least one entry in `x`.
+/// 2. `x` does not keep active any device log key that `y` explicitly revoked (`device.remove` and still inactive).
+/// 3. `x` has at least one active device log key that signed on `x` and never signed on `y` (prevents an older
+///    chain with an unrevoked dormant device from superseding a chain whose active set shrank after a revocation).
+function supersedes(x: Folded, y: Folded): boolean {
+  if (x.genesis === y.genesis || y.activeLogKeys.size === 0) return false;
+  for (const k of y.activeLogKeys) {
+    if (!x.signedLogKeys.has(k)) return false;
+  }
+  for (const r of y.removedLogKeys) {
+    if (x.activeLogKeys.has(r)) return false;
+  }
+  let hasNewActiveSigner = false;
+  for (const k of x.activeLogKeys) {
+    if (x.signedLogKeys.has(k) && !y.signedLogKeys.has(k)) {
+      hasNewActiveSigner = true;
+      break;
+    }
+  }
+  return hasNewActiveSigner;
+}
+
+/// Resolve ties among candidate logs that matched a vault or box certificate:
+/// starting from `matched[0]` (preserving `main`'s existing storage-order fallback when no supersede relation exists),
+/// advance only along strict cryptographic supersede edges while:
+/// - accumulating every `removedLogKeys` seen along the path (so multi-hop `A -> B -> C` cannot resurrect a key
+///   revoked on `A`), and
+/// - stopping fail-closed on `cur` whenever multiple incomparable strict successors exist (no unique dominator).
+function pickMatched(matched: readonly Folded[]): Folded {
+  let cur = matched[0]!;
+  if (matched.length === 1) return cur;
+  const visited = new Set<string>([cur.genesis]);
+  const accumulatedRemoved = new Set<string>(cur.removedLogKeys);
+  const resurrectsRemoved = (cand: Folded): boolean => {
+    for (const r of accumulatedRemoved) {
+      if (cand.activeLogKeys.has(r)) return true;
+    }
+    return false;
+  };
+  for (;;) {
+    const nexts = matched.filter(
+      (cand) =>
+        !visited.has(cand.genesis) &&
+        !resurrectsRemoved(cand) &&
+        supersedes(cand, cur) &&
+        !supersedes(cur, cand),
+    );
+    if (nexts.length === 0) break;
+    let next: Folded | undefined;
+    if (nexts.length === 1) {
+      next = nexts[0];
+    } else {
+      const dominators = nexts.filter((u) =>
+        nexts.every((v) => v.genesis === u.genesis || (supersedes(u, v) && !supersedes(v, u))),
+      );
+      if (dominators.length !== 1) break;
+      next = dominators[0];
+    }
+    if (!next) break;
+    visited.add(next.genesis);
+    for (const r of next.removedLogKeys) accumulatedRemoved.add(r);
+    cur = next;
+  }
+  return cur;
+}
+
+/// Fallback ordering when no vault or box certificate matches: `(nonRemovalAt, genesisAt, genesis)` descending.
+function newestLog(candidates: readonly Folded[]): Folded {
+  let best = candidates[0]!;
+  for (let i = 1; i < candidates.length; i++) {
+    const cur = candidates[i]!;
+    if (
+      cur.nonRemovalAt > best.nonRemovalAt ||
+      (cur.nonRemovalAt === best.nonRemovalAt && cur.genesisAt > best.genesisAt) ||
+      (cur.nonRemovalAt === best.nonRemovalAt && cur.genesisAt === best.genesisAt && cur.genesis > best.genesis)
+    ) {
+      best = cur;
+    }
+  }
+  return best;
+}
+
 /// Which of `sub`'s logs is theirs here: the one an own vault of theirs (active first, then tombstones) is signed by,
-/// else the one their newest box certificate checks against, else the newest — then advanced along verified 24-word
-/// recovery succession edges on `person:<sub>` for `(sub, ws)`.
-function chosen(ws: string, sub: string, logs: Folded[], vaults: Vault[] | null, boxes: BoxCert[] | null, certOk: (lock: LockState, cert: BoxCert) => boolean): Folded {
+/// else the one their newest box certificate checks against, else the newest — breaking vault/box ties only by
+/// following strict cryptographic supersede edges from `matched[0]` (preserving existing storage-order fallback when
+/// no supersede relation exists) — then advanced along verified 24-word recovery succession edges on `person:<sub>`
+/// for `(sub, ws)`.
+function chosen(ws: string, sub: string, logs: Folded[], vaults: Vault[] | null, boxes: BoxCert[] | null, certOk: (lock: LockState, cert: BoxCert) => boolean): Folded | null {
+  const activeLogs = logs.filter((l) => !l.retired);
+  if (activeLogs.length === 0) return null;
   if (logs.length === 1) return logs[0]!;
   const hasKey = (l: Folded, key: string | undefined): boolean =>
     typeof key === "string" && l.devices.some((d) => d.sign_keys.includes(key) || d.sign_key === key);
-  let base: Folded | null = null;
+  const resolveIncumbent = (matched: Folded[]): Folded | null => {
+    // Establish the incumbent trust anchor across ALL matching logs (including retired) BEFORE filtering retired,
+    // so an unrelated active chain copying a retired chain's public `sign_key` can NEVER displace the retired anchor,
+    // and retiring a terminal successor `B` (`A -> B`) never falls back to re-authorizing superseded `A` (Astra R3 P1-1).
+    const incumbent = pickMatched(matched);
+    return advanceBySuccession(ws, sub, logs, incumbent);
+  };
   for (const deletedPass of [false, true]) {
+    let anyMatched = false;
+    const resolvedActive: Folded[] = [];
     for (const v of vaults ?? []) {
       if (v.owner !== sub || Boolean(v.deleted) !== deletedPass) continue;
-      const by = logs.find((l) => hasKey(l, v.sig?.key));
-      if (by !== undefined) {
-        base = by;
-        break;
+      const hits: Folded[] = [];
+      for (const l of logs) {
+        if (hasKey(l, v.sig?.key) && !hits.some((m) => m.genesis === l.genesis)) hits.push(l);
+      }
+      if (hits.length === 0) continue;
+      anyMatched = true;
+      const resolved = resolveIncumbent(hits);
+      if (resolved !== null && !resolvedActive.some((m) => m.genesis === resolved.genesis)) {
+        resolvedActive.push(resolved);
       }
     }
-    if (base !== null) break;
+    if (anyMatched) {
+      if (resolvedActive.length === 0) return null;
+      const picked = pickMatched(resolvedActive);
+      return advanceBySuccession(ws, sub, logs, picked);
+    }
   }
-  if (base === null) {
-    const certs = [...(boxes ?? [])].sort((a, b) => b.at - a.at);
-    for (const cert of certs) {
-      const by = logs.find((l) => l.devices.some((d) => d.id === cert.device) && certOk(lockOfOne(ws, sub, l), cert));
-      if (by !== undefined) {
-        base = by;
-        break;
+  let bestAt = -Infinity;
+  let matched: Folded[] = [];
+  for (const cert of boxes ?? []) {
+    if (cert.at < bestAt) continue;
+    const hits = logs.filter((l) => l.devices.some((d) => d.id === cert.device) && certOk(lockOfOne(ws, sub, l), cert));
+    if (hits.length === 0) continue;
+    if (cert.at > bestAt) {
+      bestAt = cert.at;
+      matched = hits;
+    } else {
+      for (const h of hits) {
+        if (!matched.some((m) => m.genesis === h.genesis)) matched.push(h);
       }
     }
   }
-  if (base === null) {
-    base = [...logs].sort((a, b) => a.nonRemovalAt - b.nonRemovalAt || a.genesisAt - b.genesisAt || (a.genesis < b.genesis ? -1 : a.genesis > b.genesis ? 1 : 0)).at(-1)!;
+  if (matched.length > 0) return resolveIncumbent(matched);
+  const liveCandidates: Folded[] = [];
+  for (const l of activeLogs) {
+    const adv = advanceBySuccession(ws, sub, logs, l);
+    if (adv !== null && !liveCandidates.some((c) => c.genesis === adv.genesis)) liveCandidates.push(adv);
   }
-  return advanceBySuccession(ws, sub, logs, base);
+  if (liveCandidates.length === 0) return null;
+  return newestLog(liveCandidates);
 }
 
 function selectLogs(
@@ -292,7 +461,8 @@ function selectLogs(
   const boxes = held === undefined || !several ? null : held.boxes(ws);
   const picked = new Map<string, Folded>();
   for (const [sub, of] of logs) {
-    picked.set(sub, chosen(ws, sub, of, vaults, boxes?.filter((c) => of.some((l) => l.devices.some((d) => d.id === c.device))) ?? null, held?.certOk ?? (() => false)));
+    const pickedLog = chosen(ws, sub, of, vaults, boxes?.filter((c) => of.some((l) => l.devices.some((d) => d.id === c.device))) ?? null, held?.certOk ?? (() => false));
+    if (pickedLog !== null) picked.set(sub, pickedLog);
   }
   return { vaults, picked, logs };
 }

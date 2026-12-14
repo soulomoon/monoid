@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { launcherEventOf, nodeCrashOf, recordNodeCrash, reportLauncherEvents, reportNodeCrash } from "../src/ops/launcher-events.ts";
+import { Effect, Exit } from "effect";
+import { exitWords, launcherEventOf, nodeCrashOf, recordNodeCrash, reportLauncherEvents, reportNodeCrash } from "../src/ops/launcher-events.ts";
 import { tempDir } from "./temp-dir.ts";
 
 function dataWith(lines: string[] | null): string {
@@ -139,4 +140,19 @@ test("a file that is not a crash is passed over and removed", async () => {
     assert.deepEqual(said, [], text);
     assert.deepEqual(readdirSync(join(data, "run")), [], text);
   }
+});
+
+// The station's fiber ended by a defect (a write thrown out of a long-lived fiber): said with the defect's stack, so the
+// next station's log names where it was thrown, not only `Die(Error: database is locked)`.
+test("a fiber ended by a defect: its words carry the error's stack, bounded", () => {
+  function writesInAFiber(): never {
+    throw new Error("database is locked");
+  }
+  const exit = Effect.runSyncExit(Effect.sync(writesInAFiber));
+  const words = exitWords(exit);
+  assert.match(words, /database is locked/);
+  assert.match(words, /writesInAFiber/, "where it was thrown");
+  const long = new Error("x".repeat(10_000));
+  assert.ok(exitWords(Effect.runSyncExit(Effect.die(long))).length <= 4_000, "bounded");
+  assert.equal(exitWords(Exit.succeed(1)), String(Exit.succeed(1)), "a success as it was said");
 });

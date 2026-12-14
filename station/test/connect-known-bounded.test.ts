@@ -17,11 +17,15 @@ test("a connect learns people of the 200 recent threads without reading older pe
     }
     db.exec("COMMIT");
     let visited = 0;
+    let prepares = 0;
     db.function("visit_known_person", (author) => { visited++; return author; });
     Object.defineProperty(store, "db", { configurable: true, value: new Proxy(db, {
       get(target, property) {
-        if (property === "prepare") return (sql: string) => target.prepare(
-          sql.replace("SELECT author FROM thread_people", "SELECT visit_known_person(author) AS author FROM thread_people"));
+        if (property === "prepare") return (sql: string) => {
+          prepares++;
+          return target.prepare(
+            sql.replace("SELECT p.thread, p.author FROM", "SELECT p.thread, visit_known_person(p.author) AS author FROM"));
+        };
         const value = Reflect.get(target, property, target);
         return typeof value === "function" ? value.bind(target) : value;
       },
@@ -31,6 +35,7 @@ test("a connect learns people of the 200 recent threads without reading older pe
       assert.deepEqual(known.map((row) => row.thread), ids.slice(-200).reverse());
       assert.deepEqual(known[0]?.people, ["U249"]);
       assert.equal(visited, 200, `the connect read ${visited} authors`);
+      assert.ok(prepares <= 10, `expected batched O(1) queries instead of 2*N+1, got ${prepares} prepares`);
     } finally { Object.defineProperty(store, "db", { configurable: true, value: db }); }
   } finally { store.close(); }
 });

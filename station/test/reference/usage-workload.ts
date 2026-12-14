@@ -1,6 +1,8 @@
 // Reference TypeScript implementation of `usageWorkload` matching `stillfail-pion`
 // and `pion/station/packages/readops_local/src/usageworkload.pion` byte-for-byte.
 import { JOB_ENDED_TIME_PENDING, hasJobEndedTime, jobEndedTimeReady } from "../../src/store/job-ended-time.ts";
+import { jobWorkloadEndedReady } from "../../src/store/job-workload-ended.ts";
+import { turnWorkloadEndedReady } from "../../src/store/turn-workload-ended.ts";
 import { type InWorkspace, remoteWs, sees } from "../../src/store/rows.ts";
 import type { Json, Store } from "./store.ts";
 import { HttpError } from "./views.ts";
@@ -63,28 +65,54 @@ export function usageWorkload(store: Store, args: Record<string, unknown>): Json
   const bySession = new Map<string, Span[]>();
 
   if (effAsOf > fromMs) {
-    const endedTurns = db
-      .prepare(
-        `SELECT t.session_key, t.kind, t.started_at, t.ended_at, s.ws
-         FROM turns t INDEXED BY turns_ended JOIN sessions s ON s.key = t.session_key
-         WHERE t.ended_at > ? AND t.started_at < ?`,
-      )
-      .all(fromMs, effAsOf) as { session_key: string; kind: string; started_at: number | bigint; ended_at: number | bigint; ws: string | null }[];
-    for (const r of endedTurns) {
-      if (!seesWs(r.ws)) continue;
-      if (r.kind === "title") continue;
-      const s0 = BigInt(r.started_at);
-      const e0 = BigInt(r.ended_at);
-      if (e0 <= s0) continue;
-      const cs = max64(fromMs, s0);
-      const ce = min64(effAsOf, e0);
-      if (ce > cs) {
-        let arr = bySession.get(r.session_key);
-        if (arr === undefined) {
-          arr = [];
-          bySession.set(r.session_key, arr);
+    if (turnWorkloadEndedReady(db)) {
+      const endedTurns = db
+        .prepare(
+          `SELECT w.session_key, w.started_at, w.ended_at, s.ws
+           FROM turn_workload_ended w JOIN sessions s ON s.key = w.session_key
+           WHERE w.ended_at > ? AND w.started_at < ?`,
+        )
+        .all(fromMs, effAsOf) as { session_key: string; started_at: number | bigint; ended_at: number | bigint; ws: string | null }[];
+      for (const r of endedTurns) {
+        if (!seesWs(r.ws)) continue;
+        const s0 = BigInt(r.started_at);
+        const e0 = BigInt(r.ended_at);
+        if (e0 <= s0) continue;
+        const cs = max64(fromMs, s0);
+        const ce = min64(effAsOf, e0);
+        if (ce > cs) {
+          let arr = bySession.get(r.session_key);
+          if (arr === undefined) {
+            arr = [];
+            bySession.set(r.session_key, arr);
+          }
+          arr.push({ start: cs, end: ce });
         }
-        arr.push({ start: cs, end: ce });
+      }
+    } else {
+      const endedTurns = db
+        .prepare(
+          `SELECT t.session_key, t.kind, t.started_at, t.ended_at, s.ws
+           FROM turns t INDEXED BY turns_ended JOIN sessions s ON s.key = t.session_key
+           WHERE t.ended_at > ? AND t.started_at < ? AND t.id IS NOT NULL`,
+        )
+        .all(fromMs, effAsOf) as { session_key: string; kind: string; started_at: number | bigint; ended_at: number | bigint; ws: string | null }[];
+      for (const r of endedTurns) {
+        if (!seesWs(r.ws)) continue;
+        if (r.kind === "title") continue;
+        const s0 = BigInt(r.started_at);
+        const e0 = BigInt(r.ended_at);
+        if (e0 <= s0) continue;
+        const cs = max64(fromMs, s0);
+        const ce = min64(effAsOf, e0);
+        if (ce > cs) {
+          let arr = bySession.get(r.session_key);
+          if (arr === undefined) {
+            arr = [];
+            bySession.set(r.session_key, arr);
+          }
+          arr.push({ start: cs, end: ce });
+        }
       }
     }
 
@@ -199,45 +227,103 @@ export function usageWorkload(store: Store, args: Record<string, unknown>): Json
   }
 
   if (effAsOf > fromMs) {
-    let endedJobs: JobRow[];
-    if (hasJobEndedTime(db)) {
-      if (!jobEndedTimeReady(db)) throw new Error(JOB_ENDED_TIME_PENDING);
-      const jcols = hasRanAt
-        ? "j.id, j.session_key, j.port, j.state, j.exit_code, j.started_at, j.ended_at, j.restarts, j.watch, j.ran_at"
-        : "j.id, j.session_key, j.port, j.state, j.exit_code, j.started_at, j.ended_at, j.restarts, j.watch, NULL AS ran_at";
-      endedJobs = db
-        .prepare(`SELECT ${jcols} FROM job_ended_by_time e CROSS JOIN jobs j ON j.id = e.id WHERE e.ended_at > ? AND j.started_at < ?`)
-        .all(fromMs, effAsOf) as JobRow[];
-    } else {
-      if (db.prepare("SELECT 1 FROM jobs LIMIT 1 OFFSET 64").get() !== undefined) throw new Error(JOB_ENDED_TIME_PENDING);
-      endedJobs = db.prepare(`SELECT ${jobCols} FROM jobs WHERE ended_at > ? AND started_at < ? LIMIT 64`).all(fromMs, effAsOf) as JobRow[];
-    }
-
-    for (const j of endedJobs) {
-      if (BigInt(j.watch ?? 0) !== 0n || (j.port !== null && j.port !== undefined)) continue;
-      const { vis, isRemote } = checkJobVis(j.session_key);
-      if (!vis || j.ended_at === null || j.ended_at === undefined) continue;
-      const endedAt = BigInt(j.ended_at);
-      const startedAt = BigInt(j.started_at);
-      let rawStart: bigint | null = null;
-      if (j.ran_at !== null && j.ran_at !== undefined) {
-        const ra = BigInt(j.ran_at);
-        if (endedAt > ra) rawStart = ra;
-      } else if (BigInt(j.restarts ?? 0) === 0n) {
+    if (jobWorkloadEndedReady(db)) {
+      type WorkloadEndedRow = {
+        id: string;
+        is_remote: number | bigint;
+        scope: string;
+        rr_session: string | null;
+        started_at: number | bigint;
+        ended_at: number | bigint;
+        ran_at: number | bigint | null;
+        restarts: number | bigint;
+        exited_or_code: number | bigint;
+      };
+      const rows = db
+        .prepare(
+          `SELECT id, is_remote, scope, rr_session, started_at, ended_at, ran_at, restarts, exited_or_code
+           FROM job_workload_ended WHERE ended_at > ? AND started_at < ?`,
+        )
+        .all(fromMs, effAsOf) as WorkloadEndedRow[];
+      for (const w of rows) {
+        const isRemote = BigInt(w.is_remote) !== 0n;
+        let vis: boolean;
         if (isRemote) {
-          const rr = remoteRunStmt?.get(j.id, j.session_key) as { at: number | bigint } | undefined;
-          if (rr !== undefined) {
-            const st = max64(startedAt, BigInt(rr.at));
-            if (endedAt > st) rawStart = st;
+          vis = viewerWs.length > 0 && w.scope.length > 0 && w.scope === viewerWs;
+        } else {
+          let cached = sessionVisCache.get(w.scope);
+          if (cached === undefined) {
+            const row = sessWsStmt.get(w.scope) as { ws: string | null } | undefined;
+            cached = row !== undefined ? seesWs(row.ws) : viewerHome;
+            sessionVisCache.set(w.scope, cached);
           }
-        } else if (endedAt > startedAt && (j.state === "exited" || (j.exit_code !== null && j.exit_code !== undefined))) {
-          rawStart = startedAt;
+          vis = cached;
+        }
+        if (!vis) continue;
+        const endedAt = BigInt(w.ended_at);
+        const startedAt = BigInt(w.started_at);
+        let rawStart: bigint | null = null;
+        if (w.ran_at !== null && w.ran_at !== undefined) {
+          const ra = BigInt(w.ran_at);
+          if (endedAt > ra) rawStart = ra;
+        } else if (BigInt(w.restarts) === 0n) {
+          if (isRemote) {
+            const rr = w.rr_session !== null ? (remoteRunStmt?.get(w.id, w.rr_session) as { at: number | bigint } | undefined) : undefined;
+            if (rr !== undefined) {
+              const st = max64(startedAt, BigInt(rr.at));
+              if (endedAt > st) rawStart = st;
+            }
+          } else if (endedAt > startedAt && BigInt(w.exited_or_code) !== 0n) {
+            rawStart = startedAt;
+          }
+        }
+        if (rawStart !== null) {
+          const cs = max64(fromMs, rawStart);
+          const ce = min64(effAsOf, endedAt);
+          if (ce > cs) (isRemote ? taskSpans : jobSpans).push({ start: cs, end: ce });
         }
       }
-      if (rawStart !== null) {
-        const cs = max64(fromMs, rawStart);
-        const ce = min64(effAsOf, endedAt);
-        if (ce > cs) (isRemote ? taskSpans : jobSpans).push({ start: cs, end: ce });
+    } else {
+      let endedJobs: JobRow[];
+      if (hasJobEndedTime(db)) {
+        if (!jobEndedTimeReady(db)) throw new Error(JOB_ENDED_TIME_PENDING);
+        const jcols = hasRanAt
+          ? "j.id, j.session_key, j.port, j.state, j.exit_code, j.started_at, j.ended_at, j.restarts, j.watch, j.ran_at"
+          : "j.id, j.session_key, j.port, j.state, j.exit_code, j.started_at, j.ended_at, j.restarts, j.watch, NULL AS ran_at";
+        endedJobs = db
+          .prepare(`SELECT ${jcols} FROM job_ended_by_time e CROSS JOIN jobs j ON j.id = e.id WHERE e.ended_at > ? AND j.started_at < ?`)
+          .all(fromMs, effAsOf) as JobRow[];
+      } else {
+        if (db.prepare("SELECT 1 FROM jobs LIMIT 1 OFFSET 64").get() !== undefined) throw new Error(JOB_ENDED_TIME_PENDING);
+        endedJobs = db.prepare(`SELECT ${jobCols} FROM jobs WHERE ended_at > ? AND started_at < ? LIMIT 64`).all(fromMs, effAsOf) as JobRow[];
+      }
+
+      for (const j of endedJobs) {
+        if (BigInt(j.watch ?? 0) !== 0n || (j.port !== null && j.port !== undefined)) continue;
+        const { vis, isRemote } = checkJobVis(j.session_key);
+        if (!vis || j.ended_at === null || j.ended_at === undefined) continue;
+        const endedAt = BigInt(j.ended_at);
+        const startedAt = BigInt(j.started_at);
+        let rawStart: bigint | null = null;
+        if (j.ran_at !== null && j.ran_at !== undefined) {
+          const ra = BigInt(j.ran_at);
+          if (endedAt > ra) rawStart = ra;
+        } else if (BigInt(j.restarts ?? 0) === 0n) {
+          if (isRemote) {
+            const rr = remoteRunStmt?.get(j.id, j.session_key) as { at: number | bigint } | undefined;
+            if (rr !== undefined) {
+              const st = max64(startedAt, BigInt(rr.at));
+              if (endedAt > st) rawStart = st;
+            }
+          } else if (endedAt > startedAt && (j.state === "exited" || (j.exit_code !== null && j.exit_code !== undefined))) {
+            rawStart = startedAt;
+          }
+        }
+        if (rawStart !== null) {
+          const cs = max64(fromMs, rawStart);
+          const ce = min64(effAsOf, endedAt);
+          if (ce > cs) (isRemote ? taskSpans : jobSpans).push({ start: cs, end: ce });
+        }
       }
     }
   }

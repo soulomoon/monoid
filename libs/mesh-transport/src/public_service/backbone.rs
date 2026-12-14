@@ -90,7 +90,7 @@ async fn reconcile(owner:&Arc<Scopes>,lane:Lane,incarnation:u64,config:Option<Co
             // unnecessary reverse subscription; crossed simultaneous opens remain bounded.
             if kept.peers.contains_key(relay.node.as_bytes()) {continue;}
             if kept.bootstrap.is_none() {
-                kept.bootstrap=Some(Endpoint::builder(Minimal).secret_key(owner.key.clone())
+                kept.bootstrap=Some(crate::pq_endpoint_builder().secret_key(owner.key.clone())
                     .relay_allowlist(kept.allowed.clone()).relay_mode(if kept.allowed.is_empty(){RelayMode::Disabled}else{RelayMode::custom(kept.allowed.clone())})
                     .bind().await.map_err(|e|e.to_string())?);
             }

@@ -79,10 +79,13 @@ struct SlotSet {
   held : Map[Int64, HeldSub]
   waiting : Array[WaitingSub]
   waiting_calls : Array[WaitingCall]
-  /// The calls let go to another slot than the primary, by id, so a `cancel` reaches it (the last
-  /// `CALLS_KEPT` alone).
+  /// The calls let go to another slot than the primary, by id, so a `cancel` reaches it: those finished let go of
+  /// beyond the last `CALLS_KEPT` as `call_order` passes `call_prune_at` (`note_call`).
   calls : Map[Int64, String]
   call_order : Array[Int64]
+  /// How long `call_order` grows before it is pruned again: twice what the last pruning left, `CALLS_KEPT` at least,
+  /// so calls still open past `CALLS_KEPT` cost a pruning every as many calls again, never one a call.
+  mut call_prune_at : Int
   /// Each workspace's owner as last decided (`recomputeOwners`), to tell a workspace moving between accounts.
   owners_seen : Map[String, String]
   mut reowning : Bool
@@ -121,6 +124,7 @@ fn SlotSet::new() -> SlotSet {
     waiting_calls: [],
     calls: Map::new(),
     call_order: [],
+    call_prune_at: CALLS_KEPT,
     owners_seen: Map::new(),
     reowning: false,
     multi_said: false,
@@ -197,7 +201,7 @@ fn slot_of(sess : RuntimeSession, sub : String) -> Option[RuntimeSession] {
 /// Whether more than one account is (or is to be) running here: what is asked goes to its owner's slot.
 fn slots_multi(sess : RuntimeSession) -> Bool {
   let dev = slot_dev(sess)
-  dev.slots.others.length() > 0 || dev.slots.deferred.length() > 0 || dev.slots.opening.keys().length() > 0
+  dev.slots.others.length() > 0 || dev.slots.deferred.length() > 0 || dev.slots.opening.length() > 0
 }
 
 /// The core holding account `sub`'s own reads (its pending `/v1/me`, its sign-in's): its slot's, else the primary's.
@@ -240,13 +244,14 @@ fn slots_mounted(sess : RuntimeSession) -> Bool {
 /// A new slot's session on `core` (signed out, its `:memory:` database `db`), sharing what the device has once with
 /// `dev`'s.
 fn new_slot_runtime_session(dev : RuntimeSession, db : sql::Sql, core : sync::ClientCore) -> RuntimeSession {
+  core.router.set_unseen_later(true)
   RuntimeSession::{
     ..dev,
     db: db,
     core: core,
     startup_trace: None,
     station_online: Map::new(),
-    runtime_subs: [],
+    runtime_subs: protocol::Subscriptions::new(),
     md_stores: Map::new(),
     mesh_transports: Map::new(),
     sign_out_routes: Map::new(),
@@ -278,6 +283,7 @@ fn new_slot_runtime_session(dev : RuntimeSession, db : sql::Sql, core : sync::Cl
     choice_hydrating: false,
     startup_sync_fiber: None,
     wakes: 0,
+    refreshes: FrameRefreshes::new(),
   }
 }
 
@@ -289,8 +295,11 @@ fn new_slot_session(dev : RuntimeSession) -> Result[RuntimeSession, String] {
   let transport = if is_loopback_http_url(dev.origin) { sync::shell_http_transport(dev.sh, dev.origin) } else { offline_transport() }
   // (one connection, one generation space: what goes out of any account's core said under the same `authGen`s)
   let core = sync::ClientCore::new("", "", dev.core.rt, db, transport, fn() -> Unit {}, shared_auth=Some(dev.core.auth))
+  core.set_maint_web(runtime_web())
+  core.defer_station_wants()
   core.utc_offset_min = dev.core.utc_offset_min
   core.utc_offset_at = Some(fn(at : Int64) -> Int { pion_core_utc_offset_min(at) })
+  core.set_spent_clock_us(Some(fn() -> Int64 { pion_core_mono_us() }))
   let account_prefs = if dev.prefs_unread[0] { seed_core_prefs(db, dev.prefs, core, prefs_read=StorageRead::ReadError("unread"), prefs_unread=true) } else { sync_device_prefs_into_account_db(db, dev.prefs, core_opt=Some(core), preserve_unmentioned_ws=true) }
   core.asks_follow_app(startup_own_app(dev.prefs, db, cached=Some(account_prefs)))
   match dev.core.device_choice_doc() {
@@ -309,6 +318,7 @@ fn new_slot_session(dev : RuntimeSession) -> Result[RuntimeSession, String] {
   core.set_vault_verification(dev.slots.verified, vault_core::HostCheck::{
     check: fn(alg : String, key : Bytes, sig : Bytes, msg : Bytes) -> Option[Bool] { vault_host_verify(dev.sh, alg, key, sig, msg) },
   })
+  core.set_vault_kem(Some(vault_host_kem(dev.sh)))
   match dev.slots.keys_shown {
     Some(fields) => wire_vault_keys_fields(core, dev.sh, dev.device_writes, fields)
     None => ()
@@ -364,6 +374,9 @@ fn new_slot_session(dev : RuntimeSession) -> Result[RuntimeSession, String] {
           keep_foreign_ws=d.accounts.length() > 1 || slots_multi(d),
         )
         d.device_writes.queue(d.sh, "device/prefs", device_prefs_table_doc(d.device_writes.prefs_siblings, dev_doc))
+        // (the device's prefs topic is the primary's: said again as a slot's write changed them, `drain_and_emit`
+        // draining every slot)
+        d.core.device_touch("prefs")
       }
       return Ok(())
     }
@@ -776,7 +789,7 @@ fn retire_slot(slot : RuntimeSession) -> Unit {
     Some(sub) if !slot.core.db.temporary && !slot.core.db.is_read_only() => { let _ = slot.core.replay_pending_me(sub, session_now(slot, sub).unwrap_or("")) }
     _ => ()
   }
-  slot.core.flush_all_md_stores()
+  slot.core.flush_all_md_stores(allow_evict=false)
   slot.core.clear_all_md_stores()
   slot.core.stop()
   slot.core.leave_shared_auth()
@@ -1029,12 +1042,7 @@ fn sign_out_slot(sess : RuntimeSession, sub : String) -> Bool {
 
 /// Whether subscription `id` is one slot `sess` answers (its own or its core's router's).
 fn is_held_by(sess : RuntimeSession, id : Int64) -> Bool {
-  for s in sess.runtime_subs {
-    if s.id == id {
-      return true
-    }
-  }
-  sess.core.router.active_sub_topic(id).is_some()
+  sess.runtime_subs.get(id).is_some() || sess.core.router.active_sub_topic(id).is_some()
 }
 
 fn prefs_map_to_json(m : Map[String, base_codec::Json]) -> base_codec::Json {

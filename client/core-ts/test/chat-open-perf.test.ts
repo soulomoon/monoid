@@ -148,15 +148,20 @@ test("who_was_heard_in_slack_is_what_the_messages_kept_say_as_some_go_and_as_it_
   assert.ok(!t.data.slackNames(ST).some(([id]) => id === "U88"));
   const now = reference(sql, ST);
   t.store.runner.shutdown();
-  // A core from before slack_who: it is made and filled as the database opens.
+  // A core from before slack_who: the table is made as the database opens and filled in paginated maintenance steps.
   sql.exec("DROP TABLE slack_who");
   const again = setup({ host: t.host });
+  await Effect.runPromise(again.data.maintained);
   assert.deepEqual(again.data.slackNames(ST), now);
-  // A core that kept it while a core from before wrote slack_said: filled anew with slack_said.
+  // A core that kept slack_who while a core from before wrote slack_said: stale rows are cleared and slack_who is filled
+  // anew in paginated maintenance steps after slack.fill.
+  sql.run("INSERT OR REPLACE INTO slack_who (station, user, first, who, at) VALUES (?, 'U_STALE', 1, 'Ghost', 999999)", [ST]);
   sql.exec("DROP TABLE slack_said");
   again.store.runner.shutdown();
   const anew = setup({ host: t.host });
+  await Effect.runPromise(anew.data.maintained);
   assert.deepEqual(anew.data.slackNames(ST), reference(sql, ST));
+  assert.ok(!anew.data.slackNames(ST).some(([id]) => id === "U_STALE"));
   anew.store.runner.shutdown();
 });
 

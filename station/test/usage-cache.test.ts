@@ -10,7 +10,7 @@ import {
 } from "./reference/backfill/usage-cache.ts";
 import { readCacheBuckets } from "../src/store/profile-hours.ts";
 import { QUARTER_MS, installUsage15m } from "../src/store/usage-15m.ts";
-import { key as modelKey } from "../../client/core-ts/src/shapes/model-key.ts";
+import { key as modelKey } from "../../shared/shapes/model-key.ts";
 
 type Call = {
   id: string; at: number; session: string; profile: string; runtime: string; model: string; subagent: number; fast: number;

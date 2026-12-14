@@ -1,0 +1,263 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// A member's message written under an idempotency key keeps its answer in the store, in the message's own transaction
+// (`kept_sends`: viewer, workspace, thread, key, each a column of its own, never the slot with its NULs), so a retry
+// after this process ended however it ended (a crash, the launcher's kill) is answered as the first was and nothing is
+// written, delivered or told again; one that fails to keep it rolls the message back. Node's station reads the table
+// as it takes a station up (sessions/hub.ts `takeUpKeptSends`) and never writes it; a hand-over still hands Node's
+// `run/kept-sends.json` on, once (`OnceBook::stopping`). The rows are read into the book once as the sessions actor
+// starts (`recover`), each looked for there by its key; those past their ten minutes go from the store a few at a time
+// by the `at` index, at the earliest kept one's end (`sweep`), so quiet keeps none for ever.
+
+// A new message's answer replaces whatever its key kept (one past its ten minutes not swept yet); one handed in or taken
+// up from a file only one past its time (`?9`), never a write this station kept (admin.ts `keepSends`).
+let KEPT_SEND_PUT : String = "INSERT INTO kept_sends(viewer, workspace, thread, key, at, status, headers, body) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(viewer, workspace, thread, key) DO UPDATE SET at=excluded.at, status=excluded.status, headers=excluded.headers, body=excluded.body"
+let KEPT_SEND_PUT_STALE : String = KEPT_SEND_PUT + " WHERE kept_sends.at <= ?9"
+let KEPT_SENDS_PAGE : String = "SELECT rowid AS r, viewer, workspace, thread, key, at, status, headers, body FROM kept_sends INDEXED BY kept_sends_at WHERE at >= ?1 AND (at > ?1 OR rowid > ?2) ORDER BY at, rowid LIMIT ?3"
+let KEPT_SENDS_SWEEP : String = "DELETE FROM kept_sends WHERE rowid IN (SELECT rowid FROM kept_sends INDEXED BY kept_sends_at WHERE at <= ?1 ORDER BY at LIMIT ?2)"
+let KEPT_SENDS_FIRST : String = "SELECT MIN(at) AS m FROM kept_sends"
+let KEPT_SENDS_PAGE_MOST : Int = 512
+let KEPT_SENDS_SWEEP_MOST : Int = 64
+// A sweep the store refused is tried again after this long.
+let KEPT_SENDS_SWEEP_BACKOFF_MS : Int64 = 60000L
+
+// The table and its index made where the store has none (one Node made, or from before it): as the sessions actor
+// starts, as `sched_policy_ensure` does, and before a send handed in is kept.
+pub fn kept_sends_ensure(db : sql_db::Db) -> Result[Unit, String] {
+  match db.exec(station_store::KEPT_SENDS_DDL) { Ok(_) => Ok(()); Err(e) => Err("cannot make the kept sends' table: " + e.message) }
+}
+
+// A message's slot as its columns: viewer, workspace, thread and key, or None for one the store does not keep (not a
+// message, a thread not said as Node says it, a key with a NUL: kept in memory alone, as before).
+fn send_slot_parts(slot : String) -> Option[(String, String, Int64, String)] {
+  let parts = slot.split("\u{0}")
+  if parts.length() != 5 || parts[2] != "POST" || parts[0] == "" || parts[4] == "" { return None }
+  let p = parts[3].split("/")
+  if p.length() != 4 || p[0] != "" || p[1] != "threads" || p[3] != "messages" { return None }
+  match sql_db::parse_int64_strict(p[2]) {
+    Some(n) if n > 0L && n.to_string() == p[2] => Some((parts[0], parts[1], n, parts[4]))
+    _ => None
+  }
+}
+
+fn kept_send_params(slot : String, k : KeptWrite) -> Option[Array[base_codec::Json]] {
+  match send_slot_parts(slot) {
+    Some((viewer, ws, thread, key)) => Some([
+      base_codec::json_str(viewer), base_codec::json_str(ws), sql_db::int64_to_json(thread), base_codec::json_str(key),
+      sql_db::int64_to_json(k.at), base_codec::json_int(k.status), base_codec::json_str(base_codec::json_stringify(base_codec::json_obj(told_headers(k.kind)))),
+      base_codec::json_str(k.body),
+    ])
+    None => None
+  }
+}
+
+// A message's write under way under its key, kept with it in its transaction (`put`), then here (`kept`).
+pub struct OnceReceipt {
+  slot : String
+  book : OnceBook
+}
+
+/// The receipt of this ask's message, when it is a keyed message the store keeps (`OnceBook::take` gave it its slot).
+pub fn MemberAsk::send_receipt(self : MemberAsk) -> Option[OnceReceipt] {
+  match self.once {
+    Some((slot, book)) if send_slot_parts(slot).is_some() => Some(OnceReceipt::{ slot: slot, book: book })
+    _ => None
+  }
+}
+
+/// The message's answer (`body`, 200, JSON) kept at `at` in the transaction `t` that writes it: an error rolls it back.
+pub fn OnceReceipt::put(self : OnceReceipt, t : sql_db::Db, at : Int64, body : String) -> Result[Unit, sql_db::SqlError] {
+  let k = KeptWrite::{ at: at, status: 200, kind: "application/json", body: body, body_hash: "" }
+  match kept_send_params(self.slot, k) {
+    Some(params) => { let _ = t.run(KEPT_SEND_PUT, params)?; Ok(()) }
+    None => Ok(())
+  }
+}
+
+/// Once its transaction is in: the same answer, at the same time, kept here before it is given (its answer then finds
+/// it so and leaves it), and the store's sweep due by its end.
+pub fn OnceReceipt::kept(self : OnceReceipt, at : Int64, body : String) -> Unit {
+  let b = self.book
+  let m = b.slots.lock()
+  let a = b.ages.lock()
+  m.set(self.slot, KeptWrite::{ at: at, status: 200, kind: "application/json", body: body, body_hash: "" })
+  a.push(at, self.slot)
+  a.prune(m, at)
+  if a.due < 0L || at + ONCE_KEEP_MS < a.due { a.due = at + ONCE_KEEP_MS }
+  b.ages.unlock()
+  b.slots.unlock()
+}
+
+// Sends handed in, into the store (none it keeps as its own replaced), in one transaction on a connection of its own
+// (a hand-over's thread, as handover_in.pion's), with no lock of the book held.
+fn OnceBook::store_kept(self : OnceBook, kept : Array[(String, KeptWrite)], now : Int64) -> Result[Unit, String] {
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db", wait_ms=5000) { Ok(d) => d; Err(e) => return Err("the kept sends are not kept: " + e.message) }
+  let r = match kept_sends_ensure(db) { Ok(_) => put_stale(db, kept, now); Err(e) => Err(e) }
+  db.close()
+  match r { Ok(first) => { self.due_by(first); Ok(()) }; Err(e) => Err("the kept sends are not kept: " + e) }
+}
+
+// The sends kept, none replacing one of the store's still in its time; the earliest one's time (-1: none kept).
+fn put_stale(db : sql_db::Db, kept : Array[(String, KeptWrite)], now : Int64) -> Result[Int64, String] {
+  let r = db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    let mut first = -1L
+    for x in kept {
+      let (slot, k) = x
+      if k.status < 200 || k.status >= 300 || now - k.at >= ONCE_KEEP_MS { continue }
+      match kept_send_params(slot, k) {
+        Some(params) => {
+          params.push(sql_db::int64_to_json(now - ONCE_KEEP_MS))
+          let _ = t.run(KEPT_SEND_PUT_STALE, params)?
+          if first < 0L || k.at < first { first = k.at }
+        }
+        None => ()
+      }
+    }
+    Ok(first)
+  })
+  match r { Ok(f) => Ok(f); Err(e) => Err(e.message) }
+}
+
+fn OnceBook::due_by(self : OnceBook, first : Int64) -> Unit {
+  if first < 0L { return }
+  let _ = self.slots.lock()
+  let a = self.ages.lock()
+  if a.due < 0L || first + ONCE_KEEP_MS < a.due { a.due = first + ONCE_KEEP_MS }
+  self.ages.unlock()
+  self.slots.unlock()
+}
+
+/// As the sessions actor starts, before any member is served: the table made, the process before's file (taken up
+/// once, `take_up`) put in the store in one transaction and only then removed (a crash before leaves it to be read
+/// again), and the store's kept sends within their time read into the book a page at a time, each over what the file
+/// said of its key (the store's is the one `put_stale` kept). Till it is done no message's key is taken (`ready`), and
+/// one that failed is tried again at the sweep's next step. A warning, if any.
+pub fn OnceBook::recover(self : OnceBook, db : sql_db::Db, now : Int64) -> Option[String] {
+  let said = self.take_up()
+  match self.recover_store(db, now) {
+    Ok(_) => {
+      self.sweep_due_from(db, now)
+      let _ = self.slots.lock()
+      let a = self.ages.lock()
+      a.ready = true
+      self.ages.unlock()
+      self.slots.unlock()
+      said
+    }
+    Err(e) => {
+      let _ = self.slots.lock()
+      let a = self.ages.lock()
+      a.due = now + KEPT_SENDS_SWEEP_BACKOFF_MS
+      self.ages.unlock()
+      self.slots.unlock()
+      Some(e)
+    }
+  }
+}
+
+fn OnceBook::recover_store(self : OnceBook, db : sql_db::Db, now : Int64) -> Result[Unit, String] {
+  kept_sends_ensure(db)?
+  let _ = self.slots.lock()
+  let a = self.ages.lock()
+  let sends = a.file_sends
+  let read = a.file_read
+  self.ages.unlock()
+  self.slots.unlock()
+  if read {
+    match put_stale(db, sends, now) { Ok(_) => (); Err(e) => return Err("the kept sends file is not in the store yet: " + e) }
+    let _ = station_sys::unlink(kept_sends_file(self.data))
+    let _ = self.slots.lock()
+    let a2 = self.ages.lock()
+    a2.file_sends = []
+    a2.file_read = false
+    self.ages.unlock()
+    self.slots.unlock()
+  }
+  let mut lo = now - ONCE_KEEP_MS + 1L
+  let mut after = -1L
+  while true {
+    let rows = match db.all(KEPT_SENDS_PAGE, [sql_db::int64_to_json(lo), sql_db::int64_to_json(after), base_codec::json_int(KEPT_SENDS_PAGE_MOST)]) {
+      Ok(r) => r
+      Err(e) => return Err("the kept sends do not read: " + e.message)
+    }
+    let m = self.slots.lock()
+    let a3 = self.ages.lock()
+    let u = self.under.lock()
+    for row in rows {
+      let num = fn(name : String) -> Int64 { match sql_db::row_val(row, name) { Num(n, _) => n.to_int64(); _ => -1L } }
+      let text = fn(name : String) -> String { match sql_db::row_val(row, name) { Str(v) => v; _ => "" } }
+      lo = num("at")
+      after = num("r")
+      let slot = text("viewer") + "\u{0}" + text("workspace") + "\u{0}POST\u{0}/threads/" + num("thread").to_string() + "/messages\u{0}" + text("key")
+      let headers = text("headers")
+      let kind = if headers == "" { "application/json" } else { headers }
+      if u.contains(slot) { continue }
+      m.set(slot, KeptWrite::{ at: lo, status: num("status").to_int(), kind: kind, body: text("body"), body_hash: "" })
+      a3.push(lo, slot)
+    }
+    self.under.unlock()
+    self.ages.unlock()
+    self.slots.unlock()
+    if rows.length() < KEPT_SENDS_PAGE_MOST { break }
+  }
+  Ok(())
+}
+
+// The store's sweep due by its earliest kept send's end (none: -1), as the store says it.
+fn OnceBook::sweep_due_from(self : OnceBook, db : sql_db::Db, now : Int64) -> Unit {
+  let due = match db.first(KEPT_SENDS_FIRST, []) {
+    Ok(Some(row)) => match sql_db::row_val(row, "m") { Num(n, _) => n.to_int64() + ONCE_KEEP_MS; _ => -1L }
+    Ok(None) => -1L
+    Err(_) => now + KEPT_SENDS_SWEEP_BACKOFF_MS
+  }
+  let _ = self.slots.lock()
+  let a = self.ages.lock()
+  a.due = due
+  self.ages.unlock()
+  self.slots.unlock()
+}
+
+/// On the sessions actor at each round: past the earliest kept send's end, those past their ten minutes go from the
+/// store (at most `KEPT_SENDS_SWEEP_MOST`, by the `at` index) and from the book's head (at most `ONCE_PRUNE_MOST`).
+/// How long until the next DB or in-memory expiry is due (-1: none kept), keeping DB's failure backoff independent so
+/// a quiet station drains every expired entry in bounded steps without busy-spinning.
+pub fn OnceBook::sweep(self : OnceBook, db : sql_db::Db, now : Int64) -> Int64 {
+  let m = self.slots.lock()
+  let a = self.ages.lock()
+  let db_due = a.due
+  let ready = a.ready
+  let mem_due = a.head_due()
+  if mem_due >= 0L && now >= mem_due { a.prune(m, now) }
+  self.ages.unlock()
+  self.slots.unlock()
+  if db_due >= 0L && now >= db_due {
+    if !ready {
+      // (the store's not read yet: try again; recover updates a.due on success or sets backoff on failure)
+      let _ = self.recover(db, now)
+    } else {
+      match db.run(KEPT_SENDS_SWEEP, [sql_db::int64_to_json(now - ONCE_KEEP_MS), base_codec::json_int(KEPT_SENDS_SWEEP_MOST)]) {
+        Ok(n) if n >= KEPT_SENDS_SWEEP_MOST => ()
+        Ok(_) => self.sweep_due_from(db, now)
+        Err(_) => {
+          let _ = self.slots.lock()
+          let a2 = self.ages.lock()
+          a2.due = now + KEPT_SENDS_SWEEP_BACKOFF_MS
+          self.ages.unlock()
+          self.slots.unlock()
+        }
+      }
+    }
+  }
+  let _ = self.slots.lock()
+  let a3 = self.ages.lock()
+  let next_db = a3.due
+  let next_mem = a3.head_due()
+  self.ages.unlock()
+  self.slots.unlock()
+  let db_wait = if next_db < 0L { -1L } else if next_db <= now { 0L } else { next_db - now }
+  let mem_wait = if next_mem < 0L { -1L } else if next_mem <= now { 0L } else { next_mem - now }
+  if db_wait < 0L { mem_wait } else if mem_wait < 0L { db_wait } else if db_wait < mem_wait { db_wait } else { mem_wait }
+}

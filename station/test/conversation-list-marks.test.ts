@@ -12,7 +12,7 @@ import { Hub } from "../src/sessions/hub.ts";
 import { InternalChat } from "../src/sessions/internal.ts";
 import { autoArchive, ensureConversationChat } from "../src/sessions/lifecycle.ts";
 import { MANUAL } from "../src/store/rows.ts";
-import { Store } from "../src/store/store.ts";
+import { Store, newMessage } from "../src/store/store.ts";
 import { FakeDriver } from "./hub-fakes.ts";
 import { openStore } from "./reference/store.ts";
 import { sharedChats } from "./reference/views.ts";
@@ -81,6 +81,10 @@ test("shared_rows merges unchatted Slack thread into one row, preserves id acros
     r.store.joinThread(slack.id, "other:C2:999.9", "other");
 
     const v = { email: "ada@example.com", workspace: null };
+    const empty = JSON.parse(await r.readers.read("chats", { viewer: v, archived: false }, "en"));
+    assert.equal(empty.find((row: any) => row.id === "bot1:C1:100.1").lastActiveAt, slack.createdAt);
+    r.store.insertMessage({ ...newMessage(slack.id, "100.2", "person", "U1", "hello"), at: 5000 });
+    r.store.touch("bot2:C1:100.1");
     const mbRows = JSON.parse(await r.readers.read("chats", { viewer: v, words: { untitled: "Untitled", directMessage: "DM" }, archived: false }, "en"));
     const refStore = openStore(r.data);
     const refRows = sharedChats(refStore, false);

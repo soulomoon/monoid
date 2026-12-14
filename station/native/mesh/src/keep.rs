@@ -5,16 +5,19 @@
 //! out of reach of a phone in mainland China, which seldom gets through to Cloudflare (2026-10-01, bft in Tokyo); the
 //! phone's packets on the other relays went nowhere. iroh 1.x takes one relay transport per endpoint, so a station
 //! cannot be at home on several: each relay gets a keeper instead, a small endpoint of its own on that relay alone (no
-//! IP), which the station stays connected to through that relay. The connection's keep-alives (iroh's, every 5 s)
-//! are the station sending on the relay, so its link there stays up, and a device dialing on any of the relays is heard
-//! (the station answers on the relay it heard it on).
+//! IP), which the station stays connected to through that relay. The connection's keep-alives (`KEEPER_KEEP_ALIVE`,
+//! every 15 s) are the station sending on the relay, so its link there stays up without inheriting the main
+//! endpoint's 1 s / 6 s failover probing, and a device dialing on any of the relays is heard (the station answers on
+//! the relay it heard it on).
 
 use std::{
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow};
-use iroh::{Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, endpoint::presets::Minimal};
+use iroh::{Endpoint, EndpointAddr, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey};
+#[cfg(test)]
+use iroh::endpoint::presets::Minimal;
 
 /// What the station and its keepers speak: nothing, only the connection is wanted.
 const ALPN: &[u8] = b"stillfail/keep/1";
@@ -27,6 +30,17 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a probe's endpoint may take to be on the relay, and the station to reach it there.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Slow keep-alive and idle timeout for keeper relay holds: keeps the station's backup relay link alive without
+/// inheriting the main endpoint's 1 s / 6 s failover probing.
+const KEEPER_KEEP_ALIVE: Duration = Duration::from_secs(15);
+const KEEPER_PATH_IDLE: Duration = Duration::from_secs(60);
+
+fn keeper_transport() -> iroh::endpoint::QuicTransportConfig {
+    iroh::endpoint::QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(KEEPER_KEEP_ALIVE)
+        .default_path_max_idle_timeout(KEEPER_PATH_IDLE)
+        .build()
+}
 
 /// The station endpoint's relay token as it is now (`relayToken` / `insertRelay`'s `token`), none where it has none.
 pub type Token = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -38,7 +52,7 @@ pub type Entries = std::sync::Arc<dyn Fn(&RelayUrl) -> Vec<RelayUrl> + Send + Sy
 /// as still.fail's relays admit only the endpoint a token names. The entrances are only a way around a relay that
 /// fails (each is still tried then), never compared for the faster one: every such round is more relay connections.
 fn alone_on(endpoint: &Endpoint, relay: &RelayUrl, entries: Vec<RelayUrl>, aux: &SecretKey, token: Option<String>) -> RelayMode {
-    let config = RelayConfig::from(relay.clone()).with_entries(entries).without_entry_probes();
+    let config = RelayConfig::new(relay.clone(), None).with_entries(entries).without_entry_probes();
     let config = match token {
         Some(token) => config.with_auth_token(iroh_relay::delegate::delegate(endpoint.secret_key(), &token, aux.public())),
         None => config,
@@ -78,11 +92,12 @@ async fn hold(endpoint: &Endpoint, relay: &RelayUrl, entries: Vec<RelayUrl>, tok
     let key = SecretKey::generate();
     let keeper = tokio::time::timeout(
         SETUP,
-        Endpoint::builder(Minimal)
+        mesh_transport::pq_endpoint_builder()
             .secret_key(key.clone())
             .clear_ip_transports()
             .relay_mode(alone_on(endpoint, relay, entries, &key, token))
             .net_report_config(iroh::NetReportConfig::minimal())
+            .transport_config(keeper_transport())
             .alpns(vec![ALPN.to_vec()])
             .bind(),
     )
@@ -92,7 +107,17 @@ async fn hold(endpoint: &Endpoint, relay: &RelayUrl, entries: Vec<RelayUrl>, tok
     let held = async {
         tokio::time::timeout(SETUP, keeper.online()).await.map_err(|_| anyhow!("keeper not on the relay after {SETUP:?}"))?;
         let addr = EndpointAddr::new(keeper.id()).with_relay_url(relay.clone());
-        let dialed = async { endpoint.connect(addr, ALPN).await.context("station to keeper") };
+        let dialed = async {
+            let connecting = endpoint
+                .connect_with_opts(
+                    addr,
+                    ALPN,
+                    iroh::endpoint::ConnectOptions::new().with_transport_config(keeper_transport()),
+                )
+                .await
+                .context("station to keeper")?;
+            connecting.await.context("station to keeper")
+        };
         let accepted = async {
             let incoming = keeper.accept().await.context("keeper closed")?;
             incoming.await.context("keeper accepting")
@@ -139,7 +164,7 @@ pub async fn probe(endpoint: &Endpoint, relay: &RelayUrl, entries: Vec<RelayUrl>
     let key = SecretKey::generate();
     let Ok(Ok(probe)) = tokio::time::timeout(
         PROBE_TIMEOUT,
-        Endpoint::builder(Minimal)
+        mesh_transport::pq_endpoint_builder()
             .secret_key(key.clone())
             .clear_ip_transports()
             .relay_mode(alone_on(endpoint, relay, entries, &key, token))
@@ -190,6 +215,7 @@ mod tests {
         let cfg = map.get(&relay).unwrap();
         assert_eq!(cfg.entries, vec![entry]);
         assert!(!cfg.entry_probes);
+        assert!(cfg.quic.is_none());
         let handed = cfg.auth_token.clone().unwrap();
         let (token, signature) = iroh_relay::delegate::split(&handed).unwrap();
         assert_eq!(token, "h.p.s");
@@ -198,7 +224,49 @@ mod tests {
         let RelayMode::Custom(bare) = alone_on(&station, &relay, Vec::new(), &aux, None) else { panic!("not on the relay alone") };
         assert_eq!(bare.get(&relay).unwrap().auth_token, None);
         assert!(bare.get(&relay).unwrap().entries.is_empty());
+        assert!(bare.get(&relay).unwrap().quic.is_none());
         station.close().await;
+    }
+
+    #[tokio::test]
+    async fn keeper_transport_connects_with_slow_keep_alive() {
+        assert_eq!(KEEPER_KEEP_ALIVE, Duration::from_secs(15));
+        assert_eq!(KEEPER_PATH_IDLE, Duration::from_secs(60));
+        let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let keeper = Endpoint::builder(Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .transport_config(keeper_transport())
+            .alpns(vec![ALPN.to_vec()])
+            .bind_addr(local)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let station = Endpoint::builder(Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr(local)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addr = keeper.addr();
+        let dialed = async {
+            let connecting = station
+                .connect_with_opts(
+                    addr,
+                    ALPN,
+                    iroh::endpoint::ConnectOptions::new().with_transport_config(keeper_transport()),
+                )
+                .await
+                .unwrap();
+            connecting.await.unwrap()
+        };
+        let accepted = async { keeper.accept().await.unwrap().await.unwrap() };
+        let (c1, c2) = tokio::join!(dialed, accepted);
+        c1.close(0u32.into(), b"done");
+        c2.close(0u32.into(), b"done");
+        station.close().await;
+        keeper.close().await;
     }
 
     /// What iroh hands on is byte for byte what the stations hand their rescue (Node `rescueRelayToken`, Pion

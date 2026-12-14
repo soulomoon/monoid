@@ -11,6 +11,7 @@ import type { Connection, Stream } from "./mesh/native.ts";
 import type { Reader } from "./mesh/serve.ts";
 import type { Lang } from "./ops/i18n.ts";
 import { log } from "./ops/log.ts";
+import type { CodedRefusal } from "./ops/notice-code.ts";
 import type { Viewer } from "./mesh/credential.ts";
 import type { Tool } from "./tools/mcp.ts";
 
@@ -32,7 +33,7 @@ export type MemberAsk = { conn: Connection; viewer: Viewer; head: any; stream: S
 /// another card says it is.
 export type CardAt = { thread: number; n: number; ts: string | null };
 export type CardChoice = {
-  may(viewer: Viewer, card: any, at: CardAt): string | null;
+  may(viewer: Viewer, card: any, at: CardAt): string | CodedRefusal | null;
   /// `option` is the card's own label of the chosen option, `optionId` its id when the card gives one.
   chosen(viewer: Viewer, card: any, option: string, at: CardAt, optionId?: string): void;
 };

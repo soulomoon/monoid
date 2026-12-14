@@ -323,3 +323,316 @@ test "usage-workload: pre-handover follow beat + post-attach flush, flush_buffer
   debug_assert(ad_num(last_b, "end") - ad_num(last_b, "at") == 3600000L, "last DST bucket is 1h")
   db.close()
 }
+
+test "perf(usage-workload): covering job_workload_ended avoids jobs lookups and matches fallback byte-for-byte" {
+  let db = wl_db()
+  let must = fn(sql : String) -> Unit {
+    match db.exec(sql) { Ok(_) => (); Err(e) => panic("sql failed: " + e.message + " :: " + sql) }
+  }
+  must("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s-home','chat','thread','T','u','claude','cc','/w','st-1',1,1,'ws-a'),('s-null','chat','thread','T','u','claude','cc','/w','st-2',1,1,NULL),('s-other','chat','thread','T','u','claude','cc','/w','st-3',1,1,'ws-b')")
+
+  // Populate ended compute jobs across every edge case (ran_at, legacy exited, legacy exit_code, restarted,
+  // remote ran_at, remote legacy remote_runs match & session mismatch, malformed remote keys, watch/port exclusions).
+  let ins = fn(id : String, sk : String, st : String, code : String, s_at : Int64, e_at : Int64, ran : String, rst : Int, w : Int, port : String) -> Unit {
+    must(
+      "INSERT INTO jobs (id, session_key, name, command, cwd, port, token, state, exit_code, started_at, ended_at, restarts, log, watch, ran_at) VALUES ('" +
+      id +
+      "', '" +
+      sk +
+      "', 'n', 'long cmd', '/tmp', " +
+      port +
+      ", 'tok-" +
+      id +
+      "', '" +
+      st +
+      "', " +
+      code +
+      ", " +
+      s_at.to_string() +
+      ", " +
+      e_at.to_string() +
+      ", " +
+      rst.to_string() +
+      ", '/tmp/l', " +
+      w.to_string() +
+      ", " +
+      ran +
+      ")",
+    )
+  }
+  ins("j-ran", "s-home", "stopped", "NULL", WL_Q0, WL_Q0 + 600000L, (WL_Q0 + 150000L).to_string(), 0, 0, "NULL")
+  ins("j-leg-exit", "s-null", "exited", "NULL", WL_Q0 + 60000L, WL_Q0 + 360000L, "NULL", 0, 0, "NULL")
+  ins("j-leg-code", "orphan:k", "stopped", "137", WL_Q0 + 120000L, WL_Q0 + 420000L, "NULL", 0, 0, "NULL")
+  ins("j-restarted", "s-home", "exited", "0", WL_Q0, WL_Q0 + 600000L, "NULL", 1, 0, "NULL")
+  ins("r-ran", "remote:ws-a:peer1:chat:1", "exited", "0", WL_Q0, WL_Q0 + 450000L, (WL_Q0 + 150000L).to_string(), 0, 0, "NULL")
+  ins("r-rr-ok", "remote:ws-a:peer1:chat:2", "stopped", "NULL", WL_Q0, WL_Q0 + 900000L, "NULL", 0, 0, "NULL")
+  must("INSERT INTO remote_runs (job, at, session) VALUES ('r-rr-ok', " + (WL_Q0 + 300000L).to_string() + ", 'remote:ws-a:peer1:chat:2')")
+  ins("r-rr-mis", "remote:ws-a:peer1:chat:3", "stopped", "NULL", WL_Q0, WL_Q0 + 900000L, "NULL", 0, 0, "NULL")
+  must("INSERT INTO remote_runs (job, at, session) VALUES ('r-rr-mis', " + (WL_Q0 + 300000L).to_string() + ", 'remote:ws-a:peer1:chat:OTHER')")
+  ins("r-other", "remote:ws-b:peer1:chat:4", "exited", "0", WL_Q0, WL_Q0 + 900000L, WL_Q0.to_string(), 0, 0, "NULL")
+  ins("r-bad", "remote:ws-a:peer/1:chat:5", "exited", "0", WL_Q0, WL_Q0 + 900000L, WL_Q0.to_string(), 0, 0, "NULL")
+  ins("j-watch", "s-home", "exited", "0", WL_Q0, WL_Q0 + 900000L, WL_Q0.to_string(), 0, 1, "NULL")
+  ins("j-port", "s-home", "exited", "0", WL_Q0, WL_Q0 + 900000L, WL_Q0.to_string(), 0, 0, "8080")
+
+  // 1. Query observer proof: when job_workload_meta.complete = 1, usage_workload reads ended jobs exclusively
+  //    from job_workload_ended and executes zero queries joining `job_ended_by_time` or scanning `jobs` for ended jobs.
+  let mut saw_covering = 0
+  let mut saw_ended_jobs_join = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM job_workload_ended") {
+      saw_covering = saw_covering + 1
+    }
+    if sql.contains("job_ended_by_time") || sql.contains("WHERE j.ended_at >") {
+      saw_ended_jobs_join = saw_ended_jobs_join + 1
+    }
+  }))
+  let home_args = base_codec::json_obj([
+    ("from", base_codec::json_str(WL_Q0.to_string())),
+    ("to", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+    ("stepMs", base_codec::json_str(WL_Q_MS.to_string())),
+    ("asOf", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+    ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(true))])),
+  ])
+  let fast_home = match readops_local::usage_workload(db, home_args) {
+    Ok(j) => j
+    Err(e) => {
+      db.set_query_observer(None)
+      panic(read_err(e))
+    }
+  }
+  db.set_query_observer(None)
+  debug_assert(saw_covering == 1, "expected 1 covering query on job_workload_ended, got " + saw_covering.to_string())
+  debug_assert(saw_ended_jobs_join == 0, "expected 0 ended-job joins against jobs table, got " + saw_ended_jobs_join.to_string())
+
+  // 2. Byte-for-byte parity between covering path (complete=1) and seamless fallback (complete=0, zero 503) across all viewer variants.
+  let viewers : Array[base_codec::Json] = [
+    base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(true))]),
+    base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(false))]),
+    base_codec::json_obj([("workspace", base_codec::json_str("ws-b")), ("home", base_codec::json_bool(false))]),
+    base_codec::json_obj([("workspace", base_codec::json_str("bad/ws")), ("home", base_codec::json_bool(true))]),
+    base_codec::json_obj([("workspace", base_codec::json_null()), ("home", base_codec::json_bool(false))]),
+    base_codec::json_null(),
+  ]
+  for i in 0..<viewers.length() {
+    let args = base_codec::json_obj([
+      ("from", base_codec::json_str(WL_Q0.to_string())),
+      ("to", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+      ("stepMs", base_codec::json_str(WL_Q_MS.to_string())),
+      ("asOf", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+      ("viewer", viewers[i]),
+    ])
+    let fast = match readops_local::usage_workload(db, args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+    must("UPDATE job_workload_meta SET complete = 0 WHERE id = 1")
+    let fallback = match readops_local::usage_workload(db, args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+    must("UPDATE job_workload_meta SET complete = 1 WHERE id = 1")
+    debug_assert(
+      base_codec::json_stringify(fast) == base_codec::json_stringify(fallback),
+      "covering vs fallback mismatch for viewer index " + i.to_string(),
+    )
+  }
+  let _ = fast_home
+  db.close()
+}
+
+test "parity(job-workload-ended): >64 bounded 64-row backfill and ReadIndexBuilder handover gating" {
+  let dir = scratch("job-workload-ended-handover")
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let must = fn(sql : String) -> Unit {
+    match db.exec(sql) { Ok(_) => (); Err(e) => panic("sql failed: " + e.message) }
+  }
+  for i in 0..<200 {
+    let ended = if i % 2 == 0 { (2000 + i).to_string() } else { "NULL" }
+    let watch = if i % 10 == 0 { "1" } else { "0" }
+    let sk = if i % 3 == 0 { "remote:ws1:peer1:s" + i.to_string() } else { "s" + i.to_string() }
+    must(
+      "INSERT INTO jobs (id, session_key, name, command, cwd, token, state, started_at, ended_at, log, watch) VALUES ('jw-" +
+      i.to_string() +
+      "', '" +
+      sk +
+      "', 'n', 'cmd', '/tmp', 'tw-" +
+      i.to_string() +
+      "', 'exited', 1000, " +
+      ended +
+      ", '/tmp/l', " +
+      watch +
+      ")",
+    )
+  }
+  // Reset job_workload_* to incomplete state (simulating upgraded DB with 200 > 64 pre-existing jobs)
+  must("DELETE FROM job_workload_by_id; DELETE FROM job_workload_ended; UPDATE job_workload_meta SET complete=0, cursor=NULL, end_id=(SELECT MAX(rowid) FROM jobs) WHERE id=1;")
+  let c0 = uc_i64(db, "SELECT complete AS n FROM job_workload_meta WHERE id=1")
+  debug_assert(c0 == 0L, "job_workload_ended starts incomplete")
+
+  // Handover closed -> ReadIndexBuilder must not advance job_workload_ended
+  let stop = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(db_path, stop, handover_open=false)
+  b.enqueue_keys([KEY_JOB_WORKLOAD_ENDED])
+  let _ = b.step_one(db)
+  let c1 = uc_i64(db, "SELECT complete AS n FROM job_workload_meta WHERE id=1")
+  debug_assert(c1 == 0L, "job_workload_ended remains incomplete before release_handover")
+
+  // Release handover -> bounded 64-row steps complete cleanly (200 jobs -> 4 steps, 80 eligible ended non-watch rows)
+  b.release_handover()
+  let mut steps = 0
+  while steps < 10 && uc_i64(db, "SELECT complete AS n FROM job_workload_meta WHERE id=1") == 0L {
+    let _ = b.step_one(db)
+    steps = steps + 1
+  }
+  let c2 = uc_i64(db, "SELECT complete AS n FROM job_workload_meta WHERE id=1")
+  let cnt_wl = uc_i64(db, "SELECT COUNT(*) AS n FROM job_workload_ended")
+  let cnt_exp = uc_i64(db, "SELECT COUNT(*) AS n FROM jobs WHERE id IS NOT NULL AND ended_at IS NOT NULL AND COALESCE(watch, 0) = 0 AND port IS NULL")
+  debug_assert(c2 == 1L && cnt_wl == cnt_exp && cnt_wl == 80L, "backfill completed cleanly with exact 80 eligible rows, got c=" + c2.to_string() + " wl=" + cnt_wl.to_string() + " exp=" + cnt_exp.to_string())
+  db.close()
+}
+
+test "perf(usage-workload): covering turn_workload_ended avoids turns lookups and matches fallback byte-for-byte" {
+  let db = wl_db()
+  let must = fn(sql : String) -> Unit {
+    match db.exec(sql) { Ok(_) => (); Err(e) => panic("sql failed: " + e.message + " :: " + sql) }
+  }
+  must("INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s-home','chat','thread','T','u','claude','cc','/w','st-1',1,1,'ws-a'),('s-null','chat','thread','T','u','claude','cc','/w','st-2',1,1,NULL),('s-other','chat','thread','T','u','claude','cc','/w','st-3',1,1,'ws-b')")
+
+  let ins_turn = fn(id : String, sk : String, kind : String, s_at : Int64, e_at : String) -> Unit {
+    must(
+      "INSERT INTO turns (id, session_key, kind, started_at, ended_at, detail) VALUES ('" +
+      id +
+      "', '" +
+      sk +
+      "', '" +
+      kind +
+      "', " +
+      s_at.to_string() +
+      ", " +
+      e_at +
+      ", 'wide detail')",
+    )
+  }
+  ins_turn("t-home-1", "s-home", "turn", WL_Q0, (WL_Q0 + 300000L).to_string())
+  ins_turn("t-home-2", "s-home", "turn", WL_Q0 + 150000L, (WL_Q0 + 600000L).to_string())
+  ins_turn("t-home-title", "s-home", "title", WL_Q0, (WL_Q0 + 900000L).to_string())
+  ins_turn("t-home-zero", "s-home", "turn", WL_Q0 + 100000L, (WL_Q0 + 100000L).to_string())
+  ins_turn("t-null-1", "s-null", "turn", WL_Q0 + 60000L, (WL_Q0 + 480000L).to_string())
+  ins_turn("t-other-1", "s-other", "turn", WL_Q0, (WL_Q0 + 900000L).to_string())
+  ins_turn("t-straddle", "s-home", "turn", WL_Q0 - 120000L, (WL_Q0 + 120000L).to_string())
+  // (a turn with no id, as `turns.id` allows: neither path counts it, as the covering table never holds one)
+  must(
+    "INSERT INTO turns (id, session_key, kind, started_at, ended_at, detail) VALUES (NULL, 's-home', 'turn', " +
+    (WL_Q0 + 30000L).to_string() +
+    ", " +
+    (WL_Q0 + 840000L).to_string() +
+    ", 'no id')",
+  )
+
+  // 1. Query observer proof: when turn_workload_meta.complete = 1, usage_workload reads ended turns exclusively
+  //    from turn_workload_ended and executes zero queries scanning `turns` for ended turns.
+  let mut saw_covering = 0
+  let mut saw_ended_turns_join = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _rows : Int, _st : Int) -> Unit {
+    if sql.contains("FROM turn_workload_ended") {
+      saw_covering = saw_covering + 1
+    }
+    if sql.contains("FROM turns t INDEXED BY turns_ended") {
+      saw_ended_turns_join = saw_ended_turns_join + 1
+    }
+  }))
+  let home_args = base_codec::json_obj([
+    ("from", base_codec::json_str(WL_Q0.to_string())),
+    ("to", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+    ("stepMs", base_codec::json_str(WL_Q_MS.to_string())),
+    ("asOf", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+    ("viewer", base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(true))])),
+  ])
+  let fast_home = match readops_local::usage_workload(db, home_args) {
+    Ok(j) => j
+    Err(e) => {
+      db.set_query_observer(None)
+      panic(read_err(e))
+    }
+  }
+  db.set_query_observer(None)
+  debug_assert(saw_covering == 1, "expected 1 covering query on turn_workload_ended, got " + saw_covering.to_string())
+  debug_assert(saw_ended_turns_join == 0, "expected 0 ended-turn joins against turns table, got " + saw_ended_turns_join.to_string())
+
+  // 2. Byte-for-byte parity between covering path (complete=1) and seamless fallback (complete=0) across all viewer variants.
+  let viewers : Array[base_codec::Json] = [
+    base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(true))]),
+    base_codec::json_obj([("workspace", base_codec::json_str("ws-a")), ("home", base_codec::json_bool(false))]),
+    base_codec::json_obj([("workspace", base_codec::json_str("ws-b")), ("home", base_codec::json_bool(false))]),
+    base_codec::json_obj([("workspace", base_codec::json_str("bad/ws")), ("home", base_codec::json_bool(true))]),
+    base_codec::json_obj([("workspace", base_codec::json_null()), ("home", base_codec::json_bool(false))]),
+    base_codec::json_null(),
+  ]
+  for i in 0..<viewers.length() {
+    let args = base_codec::json_obj([
+      ("from", base_codec::json_str(WL_Q0.to_string())),
+      ("to", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+      ("stepMs", base_codec::json_str(WL_Q_MS.to_string())),
+      ("asOf", base_codec::json_str((WL_Q0 + WL_Q_MS).to_string())),
+      ("viewer", viewers[i]),
+    ])
+    let fast = match readops_local::usage_workload(db, args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+    must("UPDATE turn_workload_meta SET complete = 0 WHERE id = 1")
+    let fallback = match readops_local::usage_workload(db, args) { Ok(j) => j; Err(e) => panic(read_err(e)) }
+    must("UPDATE turn_workload_meta SET complete = 1 WHERE id = 1")
+    debug_assert(
+      base_codec::json_stringify(fast) == base_codec::json_stringify(fallback),
+      "turn covering vs fallback mismatch for viewer index " + i.to_string(),
+    )
+  }
+  let _ = fast_home
+  db.close()
+}
+
+test "parity(turn-workload-ended): >64 bounded 64-row backfill and ReadIndexBuilder handover gating" {
+  let dir = scratch("turn-workload-ended-handover")
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  let must = fn(sql : String) -> Unit {
+    match db.exec(sql) { Ok(_) => (); Err(e) => panic("sql failed: " + e.message) }
+  }
+  for i in 0..<200 {
+    let started = 1000 + i * 10
+    let ended = if i % 2 == 0 { (started + 500).to_string() } else { "NULL" }
+    let kind = if i % 10 == 0 { "title" } else { "turn" }
+    must(
+      "INSERT INTO turns (id, session_key, kind, started_at, ended_at, detail) VALUES ('tw-" +
+      i.to_string() +
+      "', 's" +
+      (i % 5).to_string() +
+      "', '" +
+      kind +
+      "', " +
+      started.to_string() +
+      ", " +
+      ended +
+      ", 'detail')",
+    )
+  }
+  must("DELETE FROM turn_workload_by_id; DELETE FROM turn_workload_ended; UPDATE turn_workload_meta SET complete=0, cursor=NULL, end_id=(SELECT MAX(rowid) FROM turns) WHERE id=1;")
+  let c0 = uc_i64(db, "SELECT complete AS n FROM turn_workload_meta WHERE id=1")
+  debug_assert(c0 == 0L, "turn_workload_ended starts incomplete")
+
+  // Handover closed -> ReadIndexBuilder must not advance turn_workload_ended
+  let stop = host_runtime::CancelToken::new()
+  let b = ReadIndexBuilder::new(db_path, stop, handover_open=false)
+  b.enqueue_keys([KEY_TURN_WORKLOAD_ENDED])
+  let _ = b.step_one(db)
+  let c1 = uc_i64(db, "SELECT complete AS n FROM turn_workload_meta WHERE id=1")
+  debug_assert(c1 == 0L, "turn_workload_ended remains incomplete before release_handover")
+
+  // Release handover -> bounded 64-row steps complete cleanly (200 turns -> 4 steps, 80 eligible ended non-title rows)
+  b.release_handover()
+  let mut steps = 0
+  while steps < 10 && uc_i64(db, "SELECT complete AS n FROM turn_workload_meta WHERE id=1") == 0L {
+    let _ = b.step_one(db)
+    steps = steps + 1
+  }
+  let c2 = uc_i64(db, "SELECT complete AS n FROM turn_workload_meta WHERE id=1")
+  let cnt_wl = uc_i64(db, "SELECT COUNT(*) AS n FROM turn_workload_ended")
+  let cnt_exp = uc_i64(db, "SELECT COUNT(*) AS n FROM turns WHERE id IS NOT NULL AND ended_at IS NOT NULL AND started_at IS NOT NULL AND COALESCE(kind, '') != 'title' AND ended_at > started_at")
+  debug_assert(c2 == 1L && cnt_wl == cnt_exp && cnt_wl == 80L, "turn backfill completed cleanly with exact 80 eligible rows, got c=" + c2.to_string() + " wl=" + cnt_wl.to_string() + " exp=" + cnt_exp.to_string())
+  db.close()
+}

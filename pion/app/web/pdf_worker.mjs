@@ -1,4 +1,4 @@
-// Dedicated same-origin Web Worker for one PDF document backed by `pdf-worker.wasm` (Hayro).
+// Dedicated same-origin Web Worker for one PDF document backed by `pdf-worker.wasm` (Folio).
 // One worker owns one parsed PDF; closing the document terminates the worker so Wasm linear memory is reclaimed.
 const OPCODE_OPEN = 1;
 const OPCODE_RENDER = 2;

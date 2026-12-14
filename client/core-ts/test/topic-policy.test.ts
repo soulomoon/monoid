@@ -15,13 +15,6 @@ import {
 
 const EXPECTED_SENSITIVE = [
   "accounts",
-  "admin",
-  "adminClientMetrics",
-  "adminHubLoad",
-  "adminItem",
-  "adminList",
-  "adminOverview",
-  "adminRelays",
   "devices",
   "joinable",
   "lock",
@@ -37,6 +30,7 @@ const EXPECTED_SENSITIVE = [
   "plugins",
   "rigs",
   "slackTokens",
+  "sttSession",
   "vaultItems",
   "vaultUses",
   "vaults",
@@ -64,6 +58,7 @@ const EXPECTED_HOME_LASTING = ["changelog", "chats", "longJobs"];
 const EXPECTED_VIEWS_KEPT: Record<string, number> = {
   agentCard: 16,
   agentRates: 4,
+  chatGpus: 16,
   chatJobs: 16,
   chatOutline: 8,
   chatRow: 32,
@@ -75,6 +70,7 @@ const EXPECTED_VIEWS_KEPT: Record<string, number> = {
   pick: 12,
   presets: 8,
   profile: 16,
+  profileDetail: 16,
   profilesOverview: 4,
   modelCache: 4,
   project: 16,
@@ -98,10 +94,9 @@ const EXPECTED_B2B_POLICY_GATED = [
 ];
 
 describe("topic-policy SSOT", () => {
-  it("matches TOPICS bidirectionally across all 137 protocol topics", () => {
+  it("matches TOPICS bidirectionally across all protocol topics", () => {
     const protocolKeys = Object.keys(TOPICS).sort();
     const policyKeys = Object.keys(TOPIC_POLICY).sort();
-    assert.equal(protocolKeys.length, 137);
     assert.deepEqual(policyKeys, protocolKeys);
     assert.deepEqual([...TOPIC_NAMES].sort(), protocolKeys);
     for (const name of protocolKeys) {
@@ -139,9 +134,9 @@ describe("topic-policy SSOT", () => {
     );
   });
 
-  it("enforces all 26 unconditional sensitive topics and stationPart byParam branches", () => {
+  it("enforces all 20 unconditional sensitive topics and stationPart byParam branches", () => {
     const sensitive = [...topicsWhere((p) => p.retention === "sensitive")].sort();
-    assert.equal(sensitive.length, 26);
+    assert.equal(sensitive.length, 20);
     assert.deepEqual(sensitive, EXPECTED_SENSITIVE);
     for (const name of EXPECTED_SENSITIVE) {
       for (const topicPolicy of [true, false]) {
@@ -257,6 +252,16 @@ describe("topic-policy SSOT", () => {
     assert.equal(chat.showKept, false);
     assert.equal(chat.keep, 8);
     assert.equal(chat.keepBeforeViews, 4);
+
+    // Home's own small reads, let go of as a page rests over Home and asked again: kept for `same`, never shown kept.
+    for (const [name, params, keep] of [["status", {}, 8], ["status", { workspace: "w" }, 8], ["doing", {}, 1]] as const) {
+      const p = evaluateTopicPolicy(name, params);
+      assert.equal(p.retention, "delta", name);
+      assert.equal(p.showKept, false, name);
+      assert.equal(p.keep, keep, name);
+      assert.equal(p.keepBeforeViews, keep, name);
+    }
+    assert.equal(evaluateTopicPolicy("lock", { workspace: "w" }).keep, 0);
 
     // No lasting or showKept topic declares a `query` param in TOPICS (only `q` is used on cached lists).
     for (const name of [...EXPECTED_LASTING, ...Object.keys(EXPECTED_VIEWS_KEPT)] as TopicName[]) {

@@ -1,0 +1,216 @@
+// A keeper station holds the chats alone (station/test/replica-stations.test.ts, copies.ts `#level` with
+// `includeTranscripts: false`): the same source's S3 target with transcripts gets the chunks, a keeper only the chats'
+// files and whole heads; a keeper that held chunks from an older Pion sender lets them go at the next level, keeping the
+// chats' files and what another generation names. And what a backup sends is counted (`copies_sent.pion`).
+
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "host_runtime"
+import "station_replica"
+import "station_sys"
+
+let KT_OLD_GEN : String = "mx6n7ca0-00000001"
+
+struct KtFixture {
+  data : String
+  root : String
+  batch : String
+  att : String
+  c1 : String
+  c2 : String
+  paths : Map[String, String]
+}
+
+fn kt_fixture() -> KtFixture {
+  let data = "/tmp/host-upkeep-kt-" + station_sys::random_hex(8).unwrap_or(clock_monotonic_us().to_string())
+  let batch = S3_BATCH
+  let log_dir = data + "/replica/own/w1/" + GEN + "/log"
+  debug_assert(station_sys::mkdir_p(log_dir), "mkdir log")
+  debug_assert(station_sys::write_file_atomic(log_dir + "/" + batch, "a batch".to_bytes()), "write batch")
+  let paths : Map[String, String] = Map::new()
+  let hashes : Array[String] = []
+  let contents = ["a chat attachment", "first transcript chunk", "second transcript chunk"]
+  for i in 0..<contents.length() {
+    let bytes = contents[i].to_bytes()
+    let hash = crypto::sha256_hex(bytes)
+    let path = data + "/file-" + i.to_string()
+    debug_assert(station_sys::write_file_atomic(path, bytes), "write file")
+    paths.set(hash, path)
+    hashes.push(hash)
+  }
+  KtFixture::{ data: data, root: kept_root(data), batch: batch, att: hashes[0], c1: hashes[1], c2: hashes[2], paths: paths }
+}
+
+fn kt_head(f : KtFixture, to : Int64) -> station_replica::Head {
+  let files : Map[String, Int64] = Map::new()
+  files.set(f.att, 17L)
+  let tf : Map[String, Int64] = Map::new()
+  tf.set(f.c1, 22L)
+  tf.set(f.c2, 23L)
+  station_replica::Head::{ ..test_head(to, [f.batch], files), transcript_files: Some(tf) }
+}
+
+// What a keeper was asked (`kind name`, `drop allow`), and the keeper on disk behind it.
+fn kt_keeper(f : KtFixture, seen : Array[String]) -> (base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+  let roots : Map[String, String] = Map::new()
+  roots.set(OTHER, f.root)
+  let online : Map[String, Bool] = Map::new()
+  online.set(OTHER, true)
+  let inner = rsc_mesh_ask(roots, online, [0])
+  fn(r : base_codec::Json, b : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+    match jstr(r, "method") {
+      "replica.put" => {
+        let partial = jstr(r, "kind") == "head" && (match b { Some(x) => jtrue(json_of(x.to_string()), "partial"); None => false })
+        seen.push(jstr(r, "kind") + " " + jstr(r, "name") + (if partial { " partial" } else { "" }))
+      }
+      "replica.drop" => seen.push("drop " + (if jtrue(r, "allowCurrentGenTranscripts") { "allow" } else { "keep" }))
+      _ => ()
+    }
+    inner("w1", OTHER, r, b)
+  }
+}
+
+fn kt_level(f : KtFixture, head : station_replica::Head, ask : (base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed], include : Bool) -> Unit {
+  match level_place_with(
+    f.data, "w1", head, None,
+    fn(_ : Array[String]) -> Result[Map[String, String], String] { Ok(f.paths) },
+    fn(_ : Known, _ : Int) -> Unit { () },
+    ask,
+    fn(h : station_replica::Head) -> Result[Option[Map[String, Int64]], String] { Ok(h.transcript_files) },
+    include_transcripts=include,
+  ) {
+    Ok(Level(_, _, _)) => ()
+    Ok(Behind) => panic("behind")
+    Err(e) => panic(e.why)
+  }
+}
+
+fn kt_has(root : String, hash : String) -> Bool { is_file_under(root, "w1/" + ORIGIN + "/files/" + hash) }
+
+fn kt_clean(f : KtFixture) -> Unit { let _ = remove_tree_under_root(f.data, f.data) }
+
+test "a keeper gets the chats' files and whole heads; the same source's S3 target with transcripts gets the chunks" {
+  let f = kt_fixture()
+  let head = kt_head(f, 2L)
+  let seen : Array[String] = []
+  kt_level(f, head, kt_keeper(f, seen), false)
+  debug_assert(seen.length() == 3 && seen[0] == "batch " + f.batch && seen[1] == "file " + f.att && seen[2] == "head head.json", "keeper: batch, chat file, one whole head: " + seen.join(" | "))
+  debug_assert(kt_has(f.root, f.att) && !kt_has(f.root, f.c1) && !kt_has(f.root, f.c2), "no chunk kept")
+  let kept = match kept_held(f.root, "w1", ORIGIN).gens[0].head { Some(h) => h; None => panic("no head kept") }
+  debug_assert(!kept.partial && kept.transcript_files.unwrap_or(Map::new()).length() == 2, "the head still names the transcripts")
+
+  // (the S3 target of the same source, with transcripts)
+  let target = test_s3_target()
+  debug_assert(target.include_transcripts, "S3 target keeps transcripts")
+  let key = base_codec::hex_decode(target.encryption_key).unwrap_or(Bytes::new(0))
+  let base = station_replica::s3_known_base(target.prefix, key, "w1", ORIGIN)
+  let url_base = target.endpoint + "/" + target.bucket + "/"
+  let puts : Array[String] = []
+  let client = station_replica::S3Client::new(target, fn() -> Int64 { 1700000000000L },
+    fn(method : String, url : String, _h : Map[String, String], _b : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+      if method == "PUT" { puts.push(url.slice(url_base.length(), url.length())); return test_s3_reply(200, Bytes::new(0)) }
+      if url.contains("list-type=2") { return test_s3_reply(200, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_bytes()) }
+      test_s3_reply(404, Bytes::new(0))
+  })
+  let known = match list_s3(client, base) { Ok(k) => k; Err(e) => panic(e.why) }
+  let level = S3Level::{ client: client, key: key, base: base, stop: host_runtime::CancelToken::new() }
+  match level_s3(level, f.data, head, known, fn(_ : Array[String]) -> Result[Map[String, String], String] { Ok(f.paths) }, fn(_ : Int64) -> Unit { () }) {
+    Ok(_) => ()
+    Err(e) => panic(e.why)
+  }
+  for c in [f.c1, f.c2] {
+    let object = station_replica::cas_key(target.prefix,key,"w1",ORIGIN,c)
+    debug_assert(puts.contains(object), "S3 got chunk " + c)
+  }
+  kt_clean(f)
+}
+
+test "a keeper that held an older Pion sender's chunks lets them go, keeping the chats' files and other generations'" {
+  let f = kt_fixture()
+  // (an older generation there names c2)
+  let old_tf : Map[String, Int64] = Map::new()
+  old_tf.set(f.c2, 23L)
+  let old_head = station_replica::Head::{ ..test_head(1L, [f.batch], Map::new()), gen: KT_OLD_GEN, made: 1L, transcript_files: Some(old_tf) }
+  debug_assert(kept_put_file(f.root, "w1", ORIGIN, f.c2, "second transcript chunk".to_bytes()).is_ok(), "old chunk")
+  debug_assert(kept_put(f.root, "w1", ORIGIN, KT_OLD_GEN, "batch", f.batch, "a batch".to_bytes()).is_ok(), "old batch")
+  debug_assert(kept_put(f.root, "w1", ORIGIN, KT_OLD_GEN, "head", "head.json", station_replica::head_to_bytes(old_head)).is_ok(), "old head")
+  // (as an older Pion sender left it: every chunk sent)
+  let before : Array[String] = []
+  kt_level(f, kt_head(f, 2L), kt_keeper(f, before), true)
+  debug_assert(kt_has(f.root, f.att) && kt_has(f.root, f.c1) && kt_has(f.root, f.c2), "chunks held before")
+  // (upgraded: what it holds asked of it again, the chunks let go)
+  let after : Array[String] = []
+  kt_level(f, kt_head(f, 3L), kt_keeper(f, after), false)
+  debug_assert(after.contains("drop allow"), "the drop lets the current generation's transcripts go: " + after.join(" | "))
+  debug_assert(!after.contains("file " + f.c1) && !after.contains("file " + f.c2), "no chunk sent")
+  debug_assert(kt_has(f.root, f.att), "the chat's file stays")
+  debug_assert(!kt_has(f.root, f.c1), "the chunk only this generation named goes")
+  debug_assert(kt_has(f.root, f.c2), "the chunk another generation names stays")
+  kt_clean(f)
+}
+
+test "a backup's requests are counted by what the plane says each carried, by kind, purpose and path, said once their minute is over" {
+  let m = SentMinutes::new()
+  let said : Array[Array[(String, base_codec::Json)]] = []
+  let say = fn(l : Array[(String, base_codec::Json)]) -> Unit { said.push(l) }
+  let put = json_of("{\"method\":\"replica.put\",\"kind\":\"batch\",\"workspace\":\"w1\"}")
+  let patch = json_of("{\"method\":\"replica.put\",\"kind\":\"head-patch\",\"workspace\":\"w1\"}")
+  let held = json_of("{\"method\":\"replica.held\",\"workspace\":\"w1\"}")
+  let hello = json_of("{\"method\":\"replica.hello\",\"workspace\":\"w1\"}")
+  // (what the plane counted of each: taken, came back, the path its connection said)
+  let carried = fn(sent : Int, recv : Int, path : Int, ok : Bool) -> (Option[host_mesh::AskMeter]) -> Result[host_mesh::PeerAnswer, Failed] {
+    fn(meter : Option[host_mesh::AskMeter]) -> Result[host_mesh::PeerAnswer, Failed] {
+      match meter {
+        Some(x) => { let _ = x.sent.fetch_add(sent); let _ = x.recv.fetch_add(recv); x.path.store(path) }
+        None => debug_assert(sent == 0 && recv == 0, "an uncounted request has no meter")
+      }
+      if ok { Ok(host_mesh::PeerAnswer::of(base_codec::json_obj([]), None)) } else { Err(Failed::{ why: "cut", unreached: true }) }
+    }
+  }
+  let mut now = 1000L
+  let at = fn() -> Int64 { now }
+  let _ = sent_ask(m, "sync", OTHER, put, at, say, carried(140, 12, 2, true))
+  now = 2000L
+  // (failed after its head and one piece went)
+  let _ = sent_ask(m, "sync", OTHER, put, at, say, carried(70, 0, 2, false))
+  // (refused before a stream: nothing went)
+  let _ = sent_ask(m, "sync", OTHER, put, at, say, carried(0, 0, 0, false))
+  let _ = sent_ask(m, "handover", OTHER, held, at, say, carried(30, 120, 0, true))
+  let _ = sent_ask(m, "sync", OTHER, patch, at, say, carried(9, 3, 1, true))
+  let _ = sent_ask(m, "sync", OTHER, hello, at, say, carried(0, 0, 0, true))
+  debug_assert(said.length() == 0 && m.next_due() == 61000L, "a deadline only for the minute with something")
+  now = 61000L
+  for l in m.due(now) { said.push(l) }
+  debug_assert(said.length() == 1 && m.next_due() == -1L, "said at its deadline, none after it")
+  let line : Map[String, base_codec::Json] = Map::new()
+  for kv in said[0] { line.set(kv.0, kv.1) }
+  let num = fn(k : String) -> Int64 { match line.get(k) { Some(Num(n, _)) => n.to_int64(); _ => -1L } }
+  debug_assert((match line.get("place") { Some(Str(p)) => p == OTHER; _ => false }) && num("secs") == 60L, "place and secs")
+  debug_assert(num("put:batch.sync.relay.n") == 2L && num("put:batch.sync.relay.sent") == 210L && num("put:batch.sync.relay.recv") == 12L, "a failed put's bytes so far")
+  debug_assert(num("put:batch.sync.unknown.n") == 1L && num("put:batch.sync.unknown.sent") == 0L, "one refused before a stream: nothing")
+  debug_assert(num("held.handover.unknown.recv") == 120L && num("put:head-patch.sync.direct.n") == 1L, "an answer's bytes; a patch")
+  debug_assert(num("n") == 5L && num("sent") == 249L && num("recv") == 135L, "hello not counted")
+  // (what is left said as the station stops)
+  let _ = sent_ask(m, "sync", OTHER, put, at, say, carried(5, 1, 1, true))
+  debug_assert(m.due(now).length() == 0 && m.due(now, all=true).length() == 1, "all of it as it stops")
+}
+
+test "a keeper replaces the last batch with a later empty head but skips an unused generation" {
+  let f = kt_fixture()
+  let seen : Array[String] = []
+  let ask = kt_keeper(f, seen)
+  let unused = test_head(0L, [], Map::new())
+  debug_assert(!publishable_head(unused), "nothing exported yet")
+  let first = kt_head(f, 2L)
+  debug_assert(publishable_head(first), "first copy")
+  kt_level(f, first, ask, false)
+  let last = station_replica::Head::{ ..test_head(3L, [], Map::new()), chats:0, messages:0 }
+  debug_assert(publishable_head(last) && head_said(last) != head_said(first), "new head after a fold")
+  kt_level(f, last, ask, false)
+  let gen = kept_held(f.root, "w1", ORIGIN).gens[0]
+  let kept = match gen.head { Some(h) => h; None => panic("no head") }
+  debug_assert(kept.to == 3L && kept.batches.length() == 0 && gen.batches.length() == 0, "last batch gone")
+  debug_assert(!kt_has(f.root, f.att), "last file gone")
+  kt_clean(f)
+}

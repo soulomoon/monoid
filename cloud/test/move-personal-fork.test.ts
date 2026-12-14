@@ -19,7 +19,7 @@ test("an account export keeps personal-lock CAS state across cloud move import",
     const g2 = await c.entry(ws, null, "genesis", { sub: tokens.subject, device: { key: c.key, id: "cd".repeat(32), label: "c" } }) as unknown as PersonalEntry;
 
     const account = await h.object("ACCOUNTS", tokens.subject);
-    assert.ok("entries" in await account.appendPersonalLock(tokens.subject, [g1, e1], { cas: true }));
+    assert.ok("entries" in await account.appendPersonalLock(tokens.subject, [g1, e1]));
 
     const read = async (cloud: typeof h) => {
       const response = await cloud.fetch("/v1/admin/move/export", { method: "POST", headers: { authorization: `Bearer ${cloud.adminToken}` } });
@@ -30,7 +30,7 @@ test("an account export keeps personal-lock CAS state across cloud move import",
     const snapshot = await read(h);
     const exported = snapshot.accounts[tokens.subject]!;
     assert.deepEqual(exported["personal-lock"], [g1, e1], "active chain is exported");
-    assert.equal(exported["personal-lock-strict"], true, "strict CAS latch survives cloud move");
+    assert.ok(!("personal-lock-strict" in exported));
 
     const write = async (value: typeof snapshot) => {
       const response = await into.fetch("/v1/admin/move/import", {
@@ -48,14 +48,13 @@ test("an account export keeps personal-lock CAS state across cloud move import",
     assert.equal(conflict.status, 409);
     assert.equal(conflict.refused, "lock_exists");
     // Explicit replace matching current genesis still works after import.
-    const replaced = await accountInto.appendPersonalLock(tokens.subject, [g2], { cas: true, replace: ph(g1) }) as { head: { genesis: string } };
+    const replaced = await accountInto.appendPersonalLock(tokens.subject, [g2], { replace: ph(g1) }) as { head: { genesis: string } };
     assert.equal(replaced.head.genesis, ph(g2));
 
-    const older = { ...exported };
-    delete older["personal-lock-strict"];
+    const older = { ...exported, "personal-lock-strict": true, "personal-lock-aside": [g2] };
     const olderSnapshot = { ...snapshot, accounts: { ...snapshot.accounts, [tokens.subject]: older } };
     await write(olderSnapshot);
-    assert.deepEqual(await read(into), olderSnapshot, "importing an older snapshot clears destination's extra personal-lock keys");
+    assert.deepEqual(await read(into), snapshot, "importing an older snapshot clears destination's extra personal-lock keys");
   } finally {
     await h.close();
     await into.close();

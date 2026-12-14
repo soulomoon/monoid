@@ -17,7 +17,7 @@ import { handlers } from "./core/execute.ts";
 import { asCoreError, CoreError } from "./error.ts";
 import { t } from "./i18n.ts";
 import { Beside, type Topic } from "./protocol.ts";
-import { draftAt } from "./refs.ts";
+import { draftAt, expand as expandRefs } from "./refs.ts";
 import { StationAddr } from "./station/addr.ts";
 import { isObject } from "./util.ts";
 import { FileSource, isBlob } from "./file-source.ts";
@@ -102,6 +102,10 @@ type State = {
   text: string;
   /// How many times the core has set the words itself.
   rev: number;
+  /// Content revision: advances only on changes to sent content (text/quotes/files/take/restore/carry), never upload progress or focus/status.
+  contentRev: number;
+  /// Draft encoding version (`0` legacy / absent, `1` serialized Markdown links).
+  encoding: number;
   quotes: ComposerQuote[];
   /// The quote just added, whose comment takes the focus.
   focus: string | null;
@@ -113,7 +117,7 @@ type State = {
   /// What was taken to send, until it is sent or put back. `kept`: taken with words of their own (a message said
   /// before, sent again from the composer's history: `take`'s `text`), the draft's own words left where they were;
   /// put back, only its quotes and files come back.
-  taken: { text: string; quotes: ComposerQuote[]; files: ComposerFile[]; id: string; kept?: true } | null;
+  taken: { text: string; quotes: ComposerQuote[]; files: ComposerFile[]; id: string; encoding: number; kept?: true } | null;
   /// What was said before in the chat, changed in the composer's history (↑, the page's) and not sent yet, by the
   /// message it was changed from (the page's key for it: `s:<seq>`, or `o:<outbox id>`): kept with the draft on the
   /// device, never sent anywhere, so the change is there again after a restart.
@@ -153,7 +157,7 @@ function keepSent(inner: Inner, station: string, path: string, blob: Blob | File
 }
 
 const topicOf = (key: string): Topic => ({ topic: "composer", key });
-const empty = (db?: AccountDb): State => ({ db, edited: 0, joined: null, text: "", rev: 0, quotes: [], focus: null, files: [], starting: false, error: null, version: 0, taken: null, id: "", recall: {} });
+const empty = (db?: AccountDb): State => ({ db, edited: 0, joined: null, text: "", rev: 0, contentRev: 0, encoding: 0, quotes: [], focus: null, files: [], starting: false, error: null, version: 0, taken: null, id: "", recall: {} });
 
 /// The most messages of the history changed and kept with a draft (`recall`), and the longest key: more are not kept.
 const RECALL_MOST = 50;
@@ -200,17 +204,24 @@ export class Composers {
     this.#inner = inner;
   }
 
+  #shownText(key: string, s: State): string {
+    if (s.encoding >= 1 || !s.text.includes("@[")) return s.text;
+    const at = draftAt(key);
+    return at ? expandRefs(this.#inner.data, at[0], s.text) : s.text;
+  }
+
   /// The topic's value: what is written in `key`, read from the chat's draft the first time.
   value(key: string): unknown {
     const s = this.#state(key);
+    const shownText = this.#shownText(key, s);
     const uploading = s.files.some((f) => !f.done && !f.error && !f.waits && !named(f));
     // Not while a file of it failed: sent so, the message went without it and nothing said so. It is sent up again
     // (`retryable`) or taken out first.
-    const ready = (s.text.trim() !== "" || s.files.length > 0 || s.quotes.length > 0) && !s.starting && !s.files.some((f) => f.error);
+    const ready = (shownText.trim() !== "" || s.files.length > 0 || s.quotes.length > 0) && !s.starting && !s.files.some((f) => f.error);
     // Nothing said for what is not (yet): a file not up has no `done`, one not failed no `error`.
     const shown = ({ done, error, quote: _, ...f }: ComposerFile) => ({ ...f, ...(done !== null ? { done } : {}), ...(error !== null ? { error, ...(this.#retryable(f.id) ? { retryable: true } : {}) } : {}) });
     return {
-      text: s.text, rev: s.rev, ...(s.focus !== null ? { focus: s.focus } : {}),
+      text: shownText, rev: s.rev, ...(s.focus !== null ? { focus: s.focus } : {}),
       // A quote's picture in it, not among the files.
       quotes: s.quotes.map((q) => {
         const own = s.files.find((f) => f.quote === q.id);
@@ -218,6 +229,7 @@ export class Composers {
       }),
       files: s.files.filter((f) => f.quote === undefined).map(shown),
       uploading, ready, starting: s.starting, ...(s.error !== null ? { error: s.error } : {}), version: s.version,
+      draftId: this.#id(s), contentRev: s.contentRev, encoding: s.encoding,
     };
   }
 
@@ -336,6 +348,7 @@ export class Composers {
       return quote;
     });
     if (typeof kept.id === "string") s.id = kept.id;
+    s.encoding = typeof kept.encoding === "number" && kept.encoding >= 1 ? 1 : 0;
     s.recall = recallOf(kept.recallEdits);
     for (const l of Array.isArray(kept.links) ? kept.links : []) {
       if (isObject(l) && typeof l.url === "string") s.files.push(linkFile(localId("kept"), l as ComposerLink));
@@ -372,7 +385,7 @@ export class Composers {
       const drive = (held?.file ?? this.#sources.get(id) ?? upload?.file)?.drive;
       return { name, size, ref, station: upload?.station ?? held?.station ?? ref!.station, ...(done ? { done } : {}), ...(drive ? { drive } : {}) };
     });
-    return { text: s.text, quotes: s.quotes.map((q) => sentQuote(q, s.files)), files: upOnce(s.files.filter((f) => f.ref?.mode !== "path")), ...(waiting.length ? { waiting } : {}), ...(links.length ? { links } : {}), ...(paths.length ? { paths } : {}), ...(s.id ? { id: s.id } : {}), ...(Object.keys(s.recall).length ? { recallEdits: s.recall } : {}) };
+    return { text: s.text, quotes: s.quotes.map((q) => sentQuote(q, s.files)), files: upOnce(s.files.filter((f) => f.ref?.mode !== "path")), ...(waiting.length ? { waiting } : {}), ...(links.length ? { links } : {}), ...(paths.length ? { paths } : {}), ...(s.id ? { id: s.id } : {}), ...(s.encoding >= 1 ? { encoding: s.encoding } : {}), ...(Object.keys(s.recall).length ? { recallEdits: s.recall } : {}) };
   }
 
   /// The draft's name, given the first time it is asked for (`State.id`): the core's, as its other names are (random:
@@ -441,6 +454,7 @@ export class Composers {
     s.id = blank ? "" : this.#id(was);
     this.#id(s);
     s.rev = was.rev + 1;
+    s.contentRev = was.contentRev;
     s.version = was.version;
     s.joined = was.joined;
     // (what the history has changed is the page's, not the draft API's: kept as it was where it says none)
@@ -452,8 +466,11 @@ export class Composers {
   }
 
   /// A change made: the topic told, the chat's draft kept (written a moment after its last change).
-  #changed(key: string, s: State, count = true, edited = true): number {
-    if (edited) s.edited = ++this.#edits;
+  #changed(key: string, s: State, count = true, edited = true, content = true): number {
+    if (edited) {
+      s.edited = ++this.#edits;
+      if (content) s.contentRev++;
+    }
     if (count) s.version++;
     const keys = this.#keys(key);
     this.#tell(keys);
@@ -475,12 +492,44 @@ export class Composers {
     s.rev++;
   }
 
+  checkRevision(key: string, expectedDraftId: string | null = null, expectedContentRev: number | null = null): void {
+    const s = this.#state(key);
+    const idMismatch = expectedDraftId !== null && this.#id(s) !== expectedDraftId;
+    const revMismatch = expectedContentRev !== null && s.contentRev !== expectedContentRev;
+    if (idMismatch || revMismatch) {
+      this.#tell(this.#keys(key));
+      throw new CoreError("draft_changed", "draft changed");
+    }
+  }
+
   text(key: string, text: string): number {
     const s = this.#state(key);
     if (s.text === text) return s.version;
     s.text = text;
     // Not counted: the page has the words already (and waits for no answer to them).
     return this.#changed(key, s, false);
+  }
+
+  textChecked(
+    key: string,
+    text: string,
+    opts: { encoding?: number | null; ifDraftId?: string | null; ifContentRev?: number | null; ifLegacy?: boolean },
+  ): { version: number; draftId: string; contentRev: number; encoding: number } {
+    const s = this.#state(key);
+    const hasCond = opts.ifDraftId != null || opts.ifContentRev != null || opts.ifLegacy === true;
+    if (hasCond) {
+      if (opts.ifDraftId != null && this.#id(s) !== opts.ifDraftId) throw new CoreError("draft_changed", "draft changed");
+      if (opts.ifContentRev != null && s.contentRev !== opts.ifContentRev) throw new CoreError("draft_changed", "draft changed");
+      if (opts.ifLegacy === true && s.encoding >= 1) throw new CoreError("draft_changed", "draft changed");
+    }
+    const nextEnc = opts.encoding != null ? (opts.encoding >= 1 ? 1 : s.encoding) : (hasCond && opts.ifLegacy === true ? 1 : s.encoding);
+    if (s.text === text && s.encoding === nextEnc) {
+      return { version: s.version, draftId: this.#id(s), contentRev: s.contentRev, encoding: s.encoding };
+    }
+    s.text = text;
+    s.encoding = nextEnc;
+    const version = this.#changed(key, s, false);
+    return { version, draftId: this.#id(s), contentRev: s.contentRev, encoding: s.encoding };
   }
 
   /// What was said before and changed in the composer's history (`recall`), as the page has it now: kept with the
@@ -492,7 +541,7 @@ export class Composers {
       if (JSON.stringify(next) !== JSON.stringify(s.recall)) {
         s.recall = next;
         // Not counted: the page has it (and the topic says nothing of it).
-        this.#changed(key, s, false);
+        this.#changed(key, s, false, true, false);
       }
     }
     return { version: s.version, edits: s.recall };
@@ -1072,7 +1121,16 @@ export class Composers {
   /// file still going up.
   /// `text`: words of their own sent in place of the draft's (a message said before, sent again from the composer's
   /// history, as it shows): the draft's words stay as they are, and only its quotes and files are taken with them.
-  take(key: string, station: string | null = null, text: string | null = null): { text: string; attachments: J[]; quotes: J[]; uploads: { id: string; name: string; size: number; width?: number; height?: number }[]; version: number } {
+  take(
+    key: string,
+    station: string | null = null,
+    text: string | null = null,
+    expectedDraftId: string | null = null,
+    expectedContentRev: number | null = null,
+  ): { text: string; attachments: J[]; quotes: J[]; uploads: { id: string; name: string; size: number; width?: number; height?: number }[]; version: number } {
+    if (expectedDraftId !== null || expectedContentRev !== null) {
+      this.checkRevision(key, expectedDraftId, expectedContentRev);
+    }
     const s = this.#state(key);
     // A board draft's files this device has none of (written on another of the person's): sent as its station keeps
     // them, each still to go up.
@@ -1085,11 +1143,14 @@ export class Composers {
       }
     }
     if (station !== null) s.files = s.files.map((f) => this.#toward(f, station));
-    const taken = { text: text ?? s.text, quotes: s.quotes, files: s.files, id: this.#id(s), ...(text !== null ? { kept: true as const } : {}) };
+    const taken = { text: text ?? s.text, quotes: s.quotes, files: s.files, id: this.#id(s), encoding: s.encoding, ...(text !== null ? { kept: true as const } : {}) };
     s.taken = taken;
     // what is written next is another draft
     s.id = "";
-    if (text === null) this.#say(s, "");
+    if (text === null) {
+      this.#say(s, "");
+      s.encoding = 0;
+    }
     s.quotes = [];
     s.files = [];
     s.error = null;
@@ -1157,6 +1218,7 @@ export class Composers {
     }
     s.taken = null;
     this.#say(s, back.text);
+    s.encoding = back.encoding;
     s.quotes = back.quotes;
     s.files = back.files;
     s.id = back.id;
@@ -1175,9 +1237,9 @@ export class Composers {
     if (from === to) return s.version;
     // Counted on from where `to` was: what was shown of it before is older than this.
     const was = this.#state(to);
-    const next = { ...empty(was.db), joined: was.joined, text: s.text, rev: was.rev + 1, quotes: s.quotes, files: s.files, version: was.version, id: s.id, taken: s.taken ?? was.taken, recall: s.recall };
+    const next = { ...empty(was.db), joined: was.joined, text: s.text, rev: was.rev + 1, contentRev: was.contentRev, encoding: s.encoding, quotes: s.quotes, files: s.files, version: was.version, id: s.id, taken: s.taken ?? was.taken, recall: s.recall };
     this.#all.set(to, next);
-    this.#all.set(from, { ...empty(s.db), joined: s.joined, rev: s.rev + 1, version: s.version });
+    this.#all.set(from, { ...empty(s.db), joined: s.joined, rev: s.rev + 1, contentRev: s.contentRev, encoding: 0, version: s.version });
     this.#changed(from, this.#all.get(from)!);
     return this.#changed(to, next);
   }
@@ -1270,8 +1332,13 @@ export function parseComposer(name: string, params: unknown): Call | null {
   const p = isObject(params) ? (params as Record<string, unknown>) : {};
   const key = str(p, "key");
   switch (what) {
-    case "text":
-      return { kind: "composer", key, act: { text: strOr(p, "text") ?? "" } };
+    case "text": {
+      const encoding = typeof p.encoding === "number" && Number.isInteger(p.encoding) ? p.encoding : null;
+      const ifDraftId = strOr(p, "ifDraftId");
+      const ifContentRev = typeof p.ifContentRev === "number" && Number.isInteger(p.ifContentRev) ? p.ifContentRev : null;
+      const ifLegacy = p.ifLegacy === true;
+      return { kind: "composer", key, act: { text: strOr(p, "text") ?? "", ...(encoding !== null ? { encoding } : {}), ...(ifDraftId !== null ? { ifDraftId } : {}), ...(ifContentRev !== null ? { ifContentRev } : {}), ...(ifLegacy ? { ifLegacy: true } : {}) } };
+    }
     case "append":
       return { kind: "composer", key, act: { append: str(p, "words") } };
     case "quote": {
@@ -1325,8 +1392,11 @@ export function parseComposer(name: string, params: unknown): Call | null {
       return { kind: "composer", key, act: { retry: str(p, "id") } };
     case "mode":
       return { kind: "composer", key, act: { mode: str(p, "mode") === "file" ? "file" : "path", file: str(p, "id") } };
-    case "take":
-      return { kind: "composer", key, act: { take: true, station: strOr(p, "station") || null, words: strOr(p, "text") } };
+    case "take": {
+      const draftId = strOr(p, "draftId");
+      const contentRev = typeof p.contentRev === "number" && Number.isInteger(p.contentRev) ? p.contentRev : null;
+      return { kind: "composer", key, act: { take: true, station: strOr(p, "station") || null, words: strOr(p, "text"), ...(draftId !== null ? { draftId } : {}), ...(contentRev !== null ? { contentRev } : {}) } };
+    }
     case "recall":
       return { kind: "composer", key, act: { recall: isObject(p.edits) ? recallOf(p.edits) : null } };
     case "restore":
@@ -1341,9 +1411,9 @@ export function parseComposer(name: string, params: unknown): Call | null {
 
 /// What a `composer.*` call does.
 export type ComposerAct =
-  | { text: string } | { append: string } | { quote: ComposerQuote; focus: boolean; attachment?: J; fileId?: string } | { comment: string; words: string }
+  | { text: string; encoding?: number; ifDraftId?: string; ifContentRev?: number; ifLegacy?: boolean } | { append: string } | { quote: ComposerQuote; focus: boolean; attachment?: J; fileId?: string } | { comment: string; words: string }
   | { unquote: string } | { focused: true } | { error: string | null } | { starting: boolean } | { add: FileIn[]; station: string }
-  | { remove: string } | { retry: string } | { mode: "path" | "file"; file: string } | { take: true; station: string | null; words: string | null } | { recall: Record<string, string> | null } | { restore: true; error: string | null; unlessWritten: boolean } | { carry: string }
+  | { remove: string } | { retry: string } | { mode: "path" | "file"; file: string } | { take: true; station: string | null; words: string | null; draftId?: string; contentRev?: number } | { recall: Record<string, string> | null } | { restore: true; error: string | null; unlessWritten: boolean } | { carry: string }
   | { picture: string } | { attach: J[] };
 
 export function install(): void {
@@ -1354,7 +1424,12 @@ export function install(): void {
     // (its bytes beside the answer, read from what the device keeps)
     if ("picture" in a) return all.picture(c.key, a.picture);
     const runAct = () => {
-      if ("text" in a) return { version: all.text(c.key, a.text) };
+      if ("text" in a) {
+        if (a.encoding !== undefined || a.ifDraftId !== undefined || a.ifContentRev !== undefined || a.ifLegacy === true) {
+          return all.textChecked(c.key, a.text, { encoding: a.encoding ?? null, ifDraftId: a.ifDraftId ?? null, ifContentRev: a.ifContentRev ?? null, ifLegacy: a.ifLegacy === true });
+        }
+        return { version: all.text(c.key, a.text) };
+      }
       if ("append" in a) return { version: all.append(c.key, a.append) };
       if ("quote" in a) return { version: all.quote(c.key, a.quote, a.focus, a.attachment, a.fileId) };
       if ("comment" in a) return { version: all.comment(c.key, a.comment, a.words) };
@@ -1367,7 +1442,7 @@ export function install(): void {
       if ("remove" in a) return { version: all.remove(c.key, a.remove) };
       if ("retry" in a) return { version: all.retry(c.key, a.retry) };
       if ("mode" in a) return { version: all.mode(c.key, a.file, a.mode) };
-      if ("take" in a) return all.take(c.key, a.station, a.words);
+      if ("take" in a) return all.take(c.key, a.station, a.words, a.draftId ?? null, a.contentRev ?? null);
       if ("recall" in a) return all.recall(c.key, a.recall);
       if ("restore" in a) return all.restore(c.key, a.error, a.unlessWritten);
       if ("carry" in a) return { version: all.carry(c.key, a.carry) };

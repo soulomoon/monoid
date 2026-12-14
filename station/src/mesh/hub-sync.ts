@@ -538,7 +538,8 @@ export class HubSyncBridge {
         return;
       }
       case "person":
-        if (cloud.cloudLevel?.(w, false) === true) return;
+        // (the people's logs wherever the chain did not move, the bodies where it is pinned: the control plane's)
+        if (cloud.personCloudLevel?.(w) === true || cloud.cloudLevel?.(w, false) === true) return;
         await personSyncWith(chains, call, HUB_PEER, ws);
         return bodiesSyncWith(cloud, call, HUB_PEER, ws);
       case "ways":

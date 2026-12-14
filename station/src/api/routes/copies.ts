@@ -2,17 +2,33 @@
 // own, one of the lost stations' copies the overview's `copies.restorable` offers taken back (POST /copies/restore
 // `{station, gen, from: {station}}`), by the workspace's owners and admins. And one chat of a station that does not
 // answer gone on with here from its copy (POST /copies/handoff `{origin, thread}`, replica/handoff.ts), by any member.
-import { type Request, codedError, error, json, param } from "../request.ts";
+import { createHash } from "node:crypto";
+import { code } from "../../ops/notice-code.ts";
+import { type Request, codedError, error, json, param, refusalFields } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
 import type { Copies, RestoreFrom } from "../../replica/copies.ts";
 import type { Retire } from "../../replica/retire.ts";
 import { type HandedOff, type HandoffAsk, HandoffRefused } from "../../replica/handoff.ts";
-import { applyBackupUpdate, normalizeS3Target, readBackupConfig, targetsMoved } from "../../replica/backup-config.ts";
-import { S3Client } from "../../replica/s3.ts";
+import { applyBackupUpdate, normalizeS3Target, readBackupConfig, s3ConfigVersion, targetsMoved } from "../../replica/backup-config.ts";
+import { backupRefusalCode, restoreRefusalCode, retireRefusalCode } from "../../replica/refusal-codes.ts";
+import { deleteTargetScope } from "../../replica/catalog-access.ts";
+import { UNVERIFIED_BACKUP } from "../../store/cloud-archive.ts";
+import { compactStatus } from "../../replica/cloud-deletes.ts";
+import { WORKSPACE } from "../../replica/format.ts";
+import { S3Client, S3ConnectionError } from "../../replica/s3.ts";
 import { Refused } from "../../mesh/bus.ts";
 import { tr } from "../../ops/i18n.ts";
+
+type Binding = [string, string];
+
+export function removalToken(before: Binding[], removed: Binding[]) {
+  const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  const lines = (list: Binding[]) => [...list].sort(([a, x], [b, y]) => compare(a, b) || compare(x, y))
+    .map(([id, scope]) => `${id}\t${scope}\n`).join("");
+  return createHash("sha256").update("before\n" + lines(before) + "removed\n" + lines(removed)).digest("hex");
+}
 
 const body = (r: Request): any => {
   try {
@@ -33,6 +49,11 @@ export const routes = ({
   handoff,
   quiet,
   cloudStranded,
+  cloudDeletePending,
+  cloudDeleteUnverified,
+  pendingLegacy,
+  pendingCompaction,
+  compact,
 }: {
   copies: Copies;
   retire: Retire;
@@ -43,7 +64,13 @@ export const routes = ({
   /// Whether this station hands workspace `ws`'s chats to another now (replica/retire.ts): no chat is opened there then.
   quiet?: (ws: string) => boolean;
   /// How many conversations let go to the cloud the targets named would leave with no archive (store `cloudStranded`).
-  cloudStranded?: (gone: readonly string[]) => number;
+  cloudStranded?: (change: { before: [string, string][]; after: [string, string][] }) => number;
+  /// How many deleted conversations still have pending remote cloud-archive deletions on the targets named.
+  cloudDeletePending?: (gone: readonly string[]) => number;
+  pendingCompaction?: (scope: string) => boolean;
+  pendingLegacy?: (scope: string) => boolean;
+  cloudDeleteUnverified?: (gone: readonly string[]) => boolean;
+  compact?: (workspace: string) => boolean;
 }): Route[] => [
   // This station retired from the asker's workspace: its chats there go on on `to` (replica/retire.ts). The
   // workspace's owners and admins; GET /retire/preview says what it would move; DELETE calls it off (refused, in words, where it cannot be), POST /retire/again tries
@@ -54,7 +81,7 @@ export const routes = ({
     method: "POST",
     pattern: /^\/retire$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins retire a station");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins retire a station", "station.refused.retire.managersOnly");
       if (!starts) return error(409, tr(r.lang, "station.retire.off"));
       const b = body(r);
       if (typeof b?.to !== "string") return error(400, "to is needed: the station the chats go to");
@@ -71,7 +98,7 @@ export const routes = ({
     method: "GET",
     pattern: /^\/retire\/preview$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins retire a station");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins retire a station", "station.refused.retire.managersOnly");
       try {
         return json(200, JSON.stringify(await retire.preview(r.viewer.workspace)));
       } catch (e) {
@@ -83,7 +110,7 @@ export const routes = ({
     method: "DELETE",
     pattern: /^\/retire$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins retire a station");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins retire a station", "station.refused.retire.managersOnly");
       try {
         await retire.cancel(r.viewer.workspace);
       } catch (e) {
@@ -96,11 +123,12 @@ export const routes = ({
     method: "POST",
     pattern: /^\/retire\/again$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins retire a station");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins retire a station", "station.refused.retire.managersOnly");
       try {
         await retire.again(r.viewer.workspace);
       } catch (e) {
-        return error(e instanceof Refused ? 409 : 500, (e as Error).message);
+        if (e instanceof Refused) return error(409, (e as Error).message, retireRefusalCode((e as Error).message));
+        return error(500, (e as Error).message);
       }
       return json(202, JSON.stringify({ ok: true }));
     },
@@ -119,49 +147,106 @@ export const routes = ({
     method: "GET",
     pattern: /^\/copies\/settings$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins manage backup settings");
-      return json(200, JSON.stringify(copies.backupView(r.viewer.workspace)));
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins manage backup settings", "station.refused.copies.settingsManagersOnly");
+      return json(200, JSON.stringify(compactStatus(copies.backupView(r.viewer.workspace), !!compact)));
     },
   },
   {
     method: "PUT",
     pattern: /^\/copies\/settings$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins manage backup settings");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins manage backup settings", "station.refused.copies.settingsManagersOnly");
       if (config === undefined) return error(500, "config is not available");
       const b = body(r);
       if (b === null || typeof b !== "object" || Array.isArray(b)) return error(400, "invalid JSON");
-      let updated: ReturnType<typeof applyBackupUpdate>;
-      try {
-        updated = applyBackupUpdate(config.raw(), b);
-      } catch (e) {
-        return error(400, (e as Error).message);
-      }
+      const { forceRemovePending = false, forceRemoveToken, expectedS3Version, ...changes } = b;
+      if (expectedS3Version !== undefined && typeof expectedS3Version !== "string") return error(400, "Set expectedS3Version to a string.");
+      if (typeof forceRemovePending !== "boolean") return error(400, "Set forceRemovePending to true or false.");
+      if (forceRemoveToken !== undefined && typeof forceRemoveToken !== "string") return error(400, "Set forceRemoveToken to a string.");
+      let forceToken: string | undefined;
+      let generatedKeys: Record<string, string> = {};
       let stranded = 0;
+      let pendingDeletes = 0;
+      let pendingObjects = false;
+      let compaction = false;
       try {
         await config.updateSoon((raw) => {
           // (a target that holds conversations let go to it stays as it is while nothing else holds them: they are read
           // back from there alone; checked against the config as it is written)
-          stranded = cloudStranded?.(targetsMoved(readBackupConfig(raw), updated.backup)) ?? 0;
-          if (stranded > 0) throw new Error(`${stranded} archived conversation(s) are kept only in the cloud archive of a target this would remove or change: show them again first, or keep that target as it is`);
+          const before = readBackupConfig(raw);
+          if (expectedS3Version !== undefined && expectedS3Version !== s3ConfigVersion(before.s3)) {
+            throw new Refused("Backup settings changed. Reload and try again.");
+          }
+          const updated = applyBackupUpdate(raw, changes);
+          generatedKeys = updated.generatedKeys;
+          const gone = targetsMoved(before, updated.backup);
+          const after = readBackupConfig({ backup: updated.backup });
+          if (gone.length || forceRemovePending) {
+            const bindings = (config: typeof before) => config.s3.map((t): Binding => [t.id, deleteTargetScope(t)]);
+            const current = bindings(before);
+            const next = bindings(after);
+            const kept = new Set(next.map(([, scope]) => scope));
+            const removed = current.filter(([, scope]) => !kept.has(scope));
+            forceToken = removalToken(current, removed);
+            stranded = cloudStranded?.({ before: current, after: next }) ?? 0;
+            if (stranded > 0) throw new Error(`${stranded} archived conversation(s) are kept only in the cloud archive of a target this would remove or change: show them again first, or keep that target as it is`);
+            if (forceRemovePending && forceRemoveToken === forceToken) {
+              raw.backup = updated.backup;
+              return;
+            }
+            const ids = removed.map(([id]) => id);
+            pendingDeletes = ids.length ? cloudDeletePending?.(ids) ?? 0 : 0;
+            pendingObjects = removed.some(([, scope]) => pendingLegacy?.(scope));
+            compaction = removed.some(([, scope]) => pendingCompaction?.(scope));
+            const pending = pendingDeletes || pendingObjects || compaction;
+            if (forceRemovePending && (forceRemoveToken || !pending)) {
+              throw new Refused("Backup settings changed before confirmation. Reload and try again.");
+            }
+            if (pendingDeletes && cloudDeleteUnverified?.(ids)) throw new Error(UNVERIFIED_BACKUP);
+            if (pending) {
+              throw new Error("Run Clean up now and wait for remote cleanup. If the bucket is unreachable, force removal can leave old objects in it.");
+            }
+          }
           raw.backup = updated.backup;
         });
       } catch (e) {
         // (coded, so the person reads it in their language: the target left as it is, the chats to show again first)
         if (stranded > 0) return codedError(409, (e as Error).message, "station.refused.copies.archiveHeld", { n: stranded });
-        return error(400, (e as Error).message);
+        if (e instanceof Refused) return error(409, e.message);
+        if (pendingDeletes || pendingObjects || compaction) {
+          const errorArgs = { deletes: pendingDeletes, legacy: Number(pendingObjects), compaction: Number(compaction) };
+          return json(409, JSON.stringify(refusalFields((e as Error).message,
+            code("station.refused.copies.cleanupPending", errorArgs), { forceToken })));
+        }
+        return error(400, (e as Error).message, backupRefusalCode((e as Error).message));
       }
       copies.configChanged();
       changed?.();
-      const view = copies.backupView(r.viewer.workspace);
-      return json(200, JSON.stringify({ ...view, generatedKeys: updated.generatedKeys }));
+      const view = compactStatus(copies.backupView(r.viewer.workspace), !!compact);
+      return json(200, JSON.stringify({ ...view, generatedKeys }));
+    },
+  },
+  {
+    method: "POST",
+    pattern: /^\/copies\/compact$/,
+    handle: async (r: Request) => {
+      if (!managesStation(r.viewer)) return error(403, "Only a workspace owner or admin can request backup cleanup.");
+      if (!/^[ \t\r\n]*\{[ \t\r\n]*\}[ \t\r\n]*$/.test(r.body.toString("utf8"))) {
+        return error(400, "Send an empty JSON object.");
+      }
+      const ws = r.viewer.workspace;
+      if (typeof ws !== "string" || !WORKSPACE.test(ws)) return error(400, "Invalid workspace.");
+      if (!compact) return error(503, "The backup service is not ready. Try again.");
+      if (copies.backupView(ws).s3.length === 0) return error(409, "Configure an S3 target before cleanup.");
+      if (!compact(ws)) return error(503, "The backup service is not ready. Try again.");
+      return json(202, JSON.stringify({ accepted: true }));
     },
   },
   {
     method: "POST",
     pattern: /^\/copies\/s3\/test$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins test backup targets");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins test backup targets", "station.refused.copies.testManagersOnly");
       const b = body(r);
       if (b === null || typeof b !== "object" || Array.isArray(b)) return error(400, "invalid JSON");
       const saved = config === undefined ? [] : readBackupConfig(config.raw()).s3;
@@ -186,12 +271,13 @@ export const routes = ({
           0,
         );
       } catch (e) {
-        return error(400, (e as Error).message);
+        return error(400, (e as Error).message, backupRefusalCode((e as Error).message));
       }
       try {
         await new S3Client(target).testConnection();
         return json(200, JSON.stringify({ ok: true }));
       } catch (e) {
+        if (e instanceof S3ConnectionError) return json(200, JSON.stringify({ ok: false, error: e.message, reason: "conditional-write" }));
         return json(200, JSON.stringify({ ok: false, error: (e as Error).message }));
       }
     },
@@ -222,7 +308,7 @@ export const routes = ({
     method: "POST",
     pattern: /^\/copies\/restore$/,
     handle: async (r: Request) => {
-      if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins restore a lost station's chats");
+      if (!managesStation(r.viewer)) return codedError(403, "only the workspace's owners and admins restore a lost station's chats", "station.refused.copies.restoreManagersOnly");
       const b = body(r);
       const from = b?.from;
       let restoreFrom: RestoreFrom | null = null;
@@ -235,7 +321,7 @@ export const routes = ({
         // (it goes on as the copy is brought; how far it is, the station's settings show)
         copies.restore(r.viewer.workspace, b.station, b.gen, restoreFrom).catch(() => {});
       } catch (e) {
-        return error(409, (e as Error).message);
+        return error(409, (e as Error).message, restoreRefusalCode((e as Error).message));
       }
       return json(202, JSON.stringify({ restoring: true }));
     },

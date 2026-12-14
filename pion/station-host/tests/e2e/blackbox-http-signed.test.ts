@@ -13,7 +13,7 @@ import { gunzipSync } from "node:zlib";
 import { storedZip } from "../../../../scripts/delta.ts";
 import { keyId, sha256, verifyFeed, verifySigned } from "../../../../shared/release-signed.ts";
 import { platform } from "../../../../station/src/updates/versions.ts";
-import { KEY, OTHER, SHA_A, SHA_B, feedOf, nextRelease, programBytes, trusted, withDeltas } from "../../../../station/test/release-fakes.ts";
+import { KEY, OTHER, SHA_A, SHA_B, feedOf, nextRelease, programBytes, signed, trusted, withDeltas, words } from "../../../../station/test/release-fakes.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..");
 const bin = process.env.STILLFAIL_MB_STATION_BIN ?? "";
@@ -382,4 +382,173 @@ test("blackbox CLI: signed release-sign.ts interop, CI unsigned refusal, update 
       "STILLFAIL_RELEASE_SHA256=v2=x",
     ]);
   }
+});
+
+test("blackbox CLI: `update` takes only a feed signed by a key it takes, for the version it says, its builds well formed; an older one only back to the stable channel; hybrid Ed25519 + ML-DSA-87 keys", { skip, timeout: 60000 }, async (t) => {
+  const plat = platform() ?? "linux-x64";
+  // One feed server; each `update` below reads what `feed` is then, from the channel's own path.
+  let feed: object = feedOf(1310);
+  const asked: string[] = [];
+  const server = createServer((req, res) => {
+    asked.push(req.url ?? "");
+    if (req.url === "/releases/station.json" || req.url === "/releases/station-beta.json") return void res.end(JSON.stringify(feed));
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const dir = temp();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const data = join(dir, "data");
+  const app = join(dir, "app");
+  mkdirSync(join(app, "bin"), { recursive: true });
+  mkdirSync(join(data, "mesh"), { recursive: true });
+  writeFileSync(join(app, "BUILD"), "1300\n");
+  writeFileSync(join(app, "bin", `install.zh.${process.platform === "win32" ? "ps1" : "sh"}`), "");
+  writeFileSync(join(data, "mesh", "cloud.json"), JSON.stringify({ origin }));
+  const update = (served: object, keys: string = KEY.raw, ...more: string[]) => {
+    feed = served;
+    return runStation(["update", ...more, "--app", app, "--data", data], { STILLFAIL_RELEASE_KEYS: keys });
+  };
+  const refused = async (served: object, why: RegExp, keys?: string) => {
+    const r = await update(served, keys);
+    assert.equal(r.status, 1, `${JSON.stringify(served).slice(0, 200)}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, /此版本签名校验失败，不予更新/, r.stderr);
+    assert.match(r.stderr, why, r.stderr);
+    assert.equal(r.stdout, "", "nothing to run");
+  };
+  const plan = (stdout: string) => Object.fromEntries(stdout.trim().split("\n").map((l) => l.split(/=(.*)/s).slice(0, 2) as [string, string]));
+  const taken = async (served: object, keys?: string, ...more: string[]) => {
+    const r = await update(served, keys, ...more);
+    assert.equal(r.status, 0, r.stderr);
+    return plan(r.stdout);
+  };
+
+  // 1. A feed verifies only as signed, by a key the station takes, for the version it says (signed.test.ts:24).
+  assert.equal((await taken(feedOf(1310))).STILLFAIL_RELEASE_SHA256, SHA_A);
+  await refused({ version: "0.1.1310", build: 1310 }, /not signed/);
+  await refused(feedOf(1310, {}, OTHER), /does not take/);
+  await refused({ ...feedOf(1310, {}, OTHER), key: keyId(KEY.raw) }, /does not verify/);
+  {
+    const f = feedOf(1310);
+    const w = JSON.parse(Buffer.from(f.release, "base64").toString("utf8"));
+    w.build = 1311;
+    w.version = "0.1.1311";
+    await refused({ ...f, version: "0.1.1311", release: Buffer.from(JSON.stringify(w)).toString("base64") }, /does not verify/);
+  }
+  await refused({ ...feedOf(1310), version: "0.1.1320" }, /not the signed one/);
+  await refused({ version: "0.1.1310", ...signed({ ...words(1310), version: "0.1.1" }) }, /not the signed one/);
+  // 0.<m>.<n>: any m, n its build.
+  assert.equal((await taken({ version: "0.34.1310", ...signed({ ...words(1310), version: "0.34.1310" }) })).STILLFAIL_RELEASE_SHA256, SHA_A);
+  await refused({ version: "0.34.1311", ...signed({ ...words(1310), version: "0.34.1311" }) }, /not the signed one/);
+  await refused({ version: "1.34.1310", ...signed({ ...words(1310), version: "1.34.1310" }) }, /not the signed one/);
+  await refused({ version: "0.1.1310", ...signed({ kind: "stillfail-desktop-win", version: "0.1.1310", build: 1310 }) }, /not a station release/);
+  await refused(feedOf(1310, { sha256: "nope" }), /not well formed/);
+  {
+    // No build for this machine.
+    const r = await update({ version: "0.1.1310", ...signed({ ...words(1310), builds: { "plan9-mips": words(1310).builds[plat] } }) });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /0\.1\.1310 没有适用于本机的版本/, r.stderr);
+  }
+
+  // 2. A build may say its raw archive, both its words well formed or neither; the feed's deltas are not the signed
+  //    words (signed.test.ts:50).
+  const raw = { rawSha256: "c".repeat(64), rawSize: 4096 };
+  assert.equal((await taken(feedOf(1310, raw))).STILLFAIL_RELEASE_SHA256, SHA_A);
+  for (const bad of [{ rawSha256: "nope", rawSize: 1 }, { rawSha256: "c".repeat(64) }, { rawSize: 1 }, { rawSha256: "c".repeat(64), rawSize: -1 }, { rawSha256: "c".repeat(64), rawSize: "1" }, { rawSha256: "C".repeat(64), rawSize: 1 }]) {
+    await refused(feedOf(1310, bad as object), /not well formed/);
+  }
+  {
+    const p = await taken({ ...feedOf(1310, raw), deltas: { [plat]: [{ from: 1300, file: "x", sha256: "nope", size: -1 }] } });
+    assert.equal(p.STILLFAIL_RELEASE_SHA256, SHA_A, "verified as it is, the release downloaded whole");
+    assert.equal(p.STILLFAIL_ARCHIVE, undefined);
+  }
+
+  // 3. A build with no Node says 64 zeros; one saying none is taken as none; a malformed one is refused
+  //    (signed.test.ts:62).
+  assert.equal((await taken(feedOf(1310, { nodeSha256: "0".repeat(64) }))).STILLFAIL_NODE_SHA256, "0".repeat(64));
+  assert.equal((await taken(feedOf(1310, { nodeSha256: "" }))).STILLFAIL_NODE_SHA256, "");
+  {
+    const { nodeSha256: _, ...none } = words(1310).builds[plat]!;
+    assert.equal((await taken({ version: "0.1.1310", ...signed({ ...words(1310), builds: { [plat]: none } }) })).STILLFAIL_NODE_SHA256, "");
+  }
+  for (const bad of ["nope", "0".repeat(63), "A".repeat(64), 1]) await refused(feedOf(1310, { nodeSha256: bad as string }), /not well formed/);
+
+  // 4. Only the release keys and those the environment adds (spaces and an empty entry ignored); with none added the
+  //    tests' key is not taken (signed.test.ts:99).
+  assert.equal((await taken(feedOf(1310), ` ${KEY.raw} , `)).STILLFAIL_RELEASE_SHA256, SHA_A);
+  {
+    feed = feedOf(1310);
+    const r = await runStation(["update", "--app", app, "--data", data], { STILLFAIL_RELEASE_KEYS: "" });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /does not take/, r.stderr);
+  }
+
+  // 5. An older release only back from the beta to the stable channel (signed.test.ts:107): the installed release's
+  //    channel is its CHANNEL file's, the channel asked config.json's.
+  const setUp = (build: number | null, installed: "beta" | "stable", channel: "beta" | "stable") => {
+    if (build === null) rmSync(join(app, "BUILD"), { force: true });
+    else writeFileSync(join(app, "BUILD"), `${build}\n`);
+    writeFileSync(join(app, "CHANNEL"), `${installed}\n`);
+    writeFileSync(join(data, "config.json"), JSON.stringify({ updateChannel: channel }));
+  };
+  const older = async () => {
+    const r = await update(feedOf(1300));
+    assert.equal(r.status, 1, r.stdout);
+    assert.match(r.stderr, /0\.1\.1300 早于当前的 0\.1\.1310，不予更新/, r.stderr);
+  };
+  setUp(1290, "beta", "beta");
+  assert.equal((await taken(feedOf(1300))).STILLFAIL_CHANNEL, "beta");
+  setUp(1300, "stable", "stable");
+  assert.equal((await taken(feedOf(1300))).STILLFAIL_CHANNEL, "stable", "the same one again");
+  setUp(1310, "stable", "stable");
+  await older();
+  setUp(1310, "beta", "beta");
+  await older();
+  setUp(1310, "stable", "beta");
+  await older();
+  setUp(1310, "beta", "stable");
+  assert.equal((await taken(feedOf(1300))).STILLFAIL_CHANNEL, "stable", "back from the beta to the stable one");
+  setUp(null, "stable", "stable");
+  assert.equal((await taken(feedOf(1300))).STILLFAIL_RELEASE_SHA256, SHA_A, "a release that says no build");
+  setUp(1300, "stable", "stable");
+  rmSync(join(app, "CHANNEL"));
+  rmSync(join(data, "config.json"));
+
+  // 6. Hybrid Ed25519 + ML-DSA-87 signing by scripts/release-sign.ts, as the station takes it (signed.test.ts:344).
+  const pqKeyFile = join(dir, "pq.pem");
+  const gen = spawnSync(process.execPath, [join(root, "scripts", "release-sign.ts"), "keygen-pq", pqKeyFile], { env: { PATH: process.env.PATH }, encoding: "utf8" });
+  assert.equal(gen.status, 0, gen.stderr);
+  const pqEntry = gen.stdout.trim().split(/\s+/)[0]!;
+  assert.ok(pqEntry.startsWith("ml-dsa-87:"), pqEntry);
+  const pqPem = readFileSync(pqKeyFile, "utf8");
+  mkdirSync(join(dir, "r", "stillfail", "station"), { recursive: true });
+  writeFileSync(join(dir, "r", "stillfail", "station", "stillfail-reader"), "pq-release");
+  execFileSync("tar", ["-czf", join(dir, "rel.tar.gz"), "-C", join(dir, "r"), "stillfail"]);
+  const archive = readFileSync(join(dir, "rel.tar.gz"));
+  const signFeed = (out: string, build: number, env: Record<string, string>) => {
+    const r = spawnSync(process.execPath, [join(root, "scripts", "release-sign.ts"), "station", join(dir, out), "--build", String(build), "--commit", "d".repeat(40), `${plat}=${join(dir, "rel.tar.gz")}`], { env: { PATH: process.env.PATH, ...env }, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(readFileSync(join(dir, out), "utf8"));
+  };
+  const dualFeed = signFeed("dual.json", 1400, { RELEASE_SIGNING_KEY: KEY.pem, RELEASE_SIGNING_KEY_PQ: pqPem });
+  assert.deepEqual(dualFeed.signatures.map((s: { alg: string }) => s.alg), ["ed25519", "ml-dsa-87"]);
+  const hybrid = `${KEY.raw}, ${pqEntry}`;
+  // Taken under a hybrid trust set and under an Ed25519-only one.
+  assert.equal((await taken(dualFeed, hybrid)).STILLFAIL_RELEASE_SHA256, sha256(archive));
+  assert.equal((await taken(dualFeed, KEY.raw)).STILLFAIL_RELEASE_SHA256, sha256(archive));
+  // Its ML-DSA-87 signature stripped: refused where that key is taken.
+  const { signatures: _stripped, ...edOnly } = dualFeed;
+  await refused(edOnly, /missing a required ML-DSA-87 signature/, hybrid);
+  // Its ML-DSA-87 signature tampered with, the Ed25519 one still good: refused.
+  const tampered = Buffer.from(dualFeed.signatures[1].sig, "base64");
+  tampered[0] = (tampered[0]! ^ 0xff) & 0xff;
+  await refused({ ...dualFeed, signatures: [dualFeed.signatures[0], { ...dualFeed.signatures[1], sig: tampered.toString("base64") }] }, /does not verify/, hybrid);
+  // ML-DSA-87 alone: a station always takes its Ed25519 release keys besides what its environment adds, so it requires
+  // an Ed25519 signature too, the environment adding the ML-DSA-87 key alone or with the tests' Ed25519 one.
+  const pqOnly = signFeed("pq.json", 1401, { RELEASE_SIGNING_KEY_PQ: pqPem });
+  assert.equal(pqOnly.signature, undefined);
+  await refused(pqOnly, /missing a required Ed25519 signature/, pqEntry);
+  await refused(pqOnly, /missing a required Ed25519 signature/, hybrid);
+  assert.ok(asked.length > 0 && asked.every((a) => a === "/releases/station.json" || a === "/releases/station-beta.json"), asked.join());
 });

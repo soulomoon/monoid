@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readBackupConfig } from "../src/replica/backup-config.ts";
+import { deleteRoutes } from "../src/replica/catalog-access.ts";
 import { CloudArchive } from "../src/replica/cloud-archive.ts";
 import { Bucket, targetConfig } from "./cloud-archive-fakes.ts";
 import { WS, A, B, world, stillfailChat } from "./move-world.ts";
@@ -20,9 +21,11 @@ for (const reachable of [true, false]) {
     const b = w.get(B);
     const { key, thread } = await stillfailChat(a);
     const bucket = new Bucket();
+    const backup = () => readBackupConfig(targetConfig());
+    a.rig.store.cloudDeleteRoutes = () => deleteRoutes(backup(), A, [], WS);
     const cloud = new CloudArchive({
-      store: a.rig.store, config: () => a.rig.config, backup: () => readBackupConfig(targetConfig()), home: () => WS, origin: () => A,
-      now: () => 1, client: () => bucket.client(),
+      store: a.rig.store, config: () => a.rig.config, backup, home: () => WS, origin: () => A,
+      now: () => 1, client: (target) => bucket.client(target),
     });
     a.rig.hub.cloudArchive = cloud;
     a.rig.store.setArchived(key, true, "p@x");

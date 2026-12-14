@@ -85,7 +85,7 @@ test("F2a: opening a cached thread during catching prioritizes summary and bound
     let releaseThreads: (() => void) | undefined;
     const entryCalls: string[] = [];
     stationLater(s.host, (req) => {
-      if (req.url.endsWith("/threads")) {
+      if (req.url.endsWith("/threads?archived=0")) {
         return new Promise((resolve) => {
           releaseThreads = () => resolve(jsonResponse(200, answers["GET /threads"]));
         });

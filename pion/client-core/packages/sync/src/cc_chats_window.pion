@@ -5,11 +5,17 @@
 // `setCc`, `compute`'s `cc`). Both are held in memory alone, the account's, a workspace's let go of with it.
 
 import "base_codec"
+import "i18n"
 import "present"
 import "protocol"
+import "sql"
+import "views"
 
 /// How many of a chat list's rows go out while it has not been told its window (`WINDOW_UNTOLD`).
 pub let WINDOW_UNTOLD : Int = 50
+
+/// How long a project group's key may be (`core/calls.ts` `GROUP_KEY_MOST`): what `chats.window`'s `group` is held to.
+let GROUP_KEY_MOST : Int = 120
 
 /// How long a list's window is kept once nothing shows the list (`store.ts` `EVICT_AFTER_MS`: its view is stopped,
 /// and its window let go of, only once the topic is evicted).
@@ -20,23 +26,28 @@ pub let WINDOW_KEPT_MS : Int = 60000
 /// of only by its latest turn).
 struct ChatsWindows {
   rows : Map[String, Int]
+  /// How many rows each of its project groups shows, of a list grouped by project (`#groupRows`), by the list as `rows`:
+  /// told only of groups shown more of than `views::GROUP_PREVIEW_ROWS`, let go of with its window.
+  groups : Map[String, Map[String, Int]]
   scopes : Map[String, String]
   turns : Map[String, Int]
   mut turn : Int
 }
 
 fn ChatsWindows::new() -> ChatsWindows {
-  ChatsWindows::{ rows: Map::new(), scopes: Map::new(), turns: Map::new(), turn: 0 }
+  ChatsWindows::{ rows: Map::new(), groups: Map::new(), scopes: Map::new(), turns: Map::new(), turn: 0 }
 }
 
 fn ChatsWindows::clear(self : ChatsWindows) -> Unit {
   self.rows.clear()
+  self.groups.clear()
   self.scopes.clear()
   self.turns.clear()
 }
 
 fn ChatsWindows::forget(self : ChatsWindows, key : String) -> Unit {
   self.rows.remove(key)
+  self.groups.remove(key)
   self.scopes.remove(key)
   self.turns.remove(key)
 }
@@ -86,16 +97,46 @@ pub fn ClientCore::chats_window_for(self : ClientCore, list : protocol::Topic) -
   }
 }
 
+/// How many rows each project group of list `list` shows where it was told more than `views::GROUP_PREVIEW_ROWS`
+/// (`chatsGroupRows`): none told, none.
+pub fn ClientCore::chats_group_rows_for(self : ClientCore, list : protocol::Topic) -> Map[String, Int] {
+  match self.chats_windows.groups.get(chats_window_key(list)) {
+    Some(m) => m
+    None => Map::new()
+  }
+}
+
 /// Chat list `list` shows `rows` of its rows (`setChatsWindow`): told again while it is kept, it only grows. What shows
-/// the list is said again with them (its keyed value goes out as the rows added).
-pub fn ClientCore::set_chats_window(self : ClientCore, list : protocol::Topic, rows : Int) -> Unit {
+/// the list is said again with them (its keyed value goes out as the rows added). Grouped by project, it says too how
+/// many rows one of its groups shows (`group`: its key and rows), which only grows the same way, from
+/// `views::GROUP_PREVIEW_ROWS`.
+pub fn ClientCore::set_chats_window(self : ClientCore, list : protocol::Topic, rows : Int, group? : (String, Int)) -> Unit {
   let key = chats_window_key(list)
   let was = self.chats_windows.rows.get(key)
   let now = match was {
     Some(w) => if rows > w { rows } else { w }
     None => rows
   }
-  if was == Some(now) {
+  let mut grew = was != Some(now)
+  match group {
+    Some((g, n)) => {
+      let limits = match self.chats_windows.groups.get(key) {
+        Some(m) => m
+        None => Map::new()
+      }
+      let was_group = limits.get(g).unwrap_or(views::GROUP_PREVIEW_ROWS)
+      if n > was_group {
+        // (a map made anew: one a list's value was made with is never another's)
+        let next : Map[String, Int] = Map::new()
+        for k in limits.keys() { next.set(k, limits.get(k).unwrap_or(0)) }
+        next.set(g, n)
+        self.chats_windows.groups.set(key, next)
+        grew = true
+      }
+    }
+    None => ()
+  }
+  if !grew {
     return
   }
   self.chats_windows.rows.set(key, now)
@@ -106,18 +147,17 @@ pub fn ClientCore::set_chats_window(self : ClientCore, list : protocol::Topic, r
       _ => ""
     },
   )
+  // A first subscription reads the stored size. A queued refresh would read the same page again.
+  if !self.chats_window_held(key) {
+    return
+  }
   self.device_touch("chats")
   self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "chats" && chats_window_key(t) == key })
 }
 
 /// Whether a `chats` topic of window `key` is subscribed now, the core's own or a runtime's.
 fn ClientCore::chats_window_held(self : ClientCore, key : String) -> Bool {
-  for t in self.all_active_topics() {
-    if t.name == "chats" && chats_window_key(t) == key {
-      return true
-    }
-  }
-  false
+  self.holders.lists.contains(key) || self.extra_held(fn(t) { t.name == "chats" && chats_window_key(t) == key })
 }
 
 /// A `chats` topic let go of (`views.ts` `stop`): its window is let go of once nothing shows a list of it for
@@ -143,8 +183,77 @@ pub fn ClientCore::chats_window_let_go(self : ClientCore, topic : protocol::Topi
   }, true, "chats:window-kept")
 }
 
-/// `chats.window {scope, mine?, watching?, hidden?, unread?, project?, unclassified?, tag?, groupBy?, rows}`
-/// (`chatsWindow`): the list as its topic `chats` names it shows that many rows; answered null.
+/// How a list grouped by project across its projects is paged (`#chatsMade`'s `paging`): the workspace's collapsed
+/// groups as the prefs keep them (`groupCollapsed`), the chat open in it (`openChat`, read only while a group is
+/// collapsed) and each group's rows told (`chats.window`); none for any other list.
+fn ClientCore::chats_paging_of(self : ClientCore, ws : String, filter : views::ChatFilter, topic : protocol::Topic) -> Option[views::GroupPaging] {
+  if !filter.group_by_project || filter.project.is_some() || filter.unclassified {
+    return None
+  }
+  let prefs = match self.current_prefs_doc() {
+    sql::SqlResult::Ok(j) => j
+    sql::SqlResult::Err(_) => base_codec::Json::Null
+  }
+  let (collapsed, open) = chats_collapsed_of(prefs, ws)
+  Some(views::group_paging_of(collapsed, open, self.chats_group_rows_for(topic)))
+}
+
+/// A workspace's `groupCollapsed` as written ("" none) and the chat open in it (`openChat`'s station and key).
+fn chats_collapsed_of(prefs : base_codec::Json, ws : String) -> (String, Option[(String, String)]) {
+  let collapsed = match base_codec::json_get(prefs, "groupCollapsed") {
+    Some(m) => match base_codec::json_get(m, ws) {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    None => ""
+  }
+  let open = match base_codec::json_get(prefs, "openChat") {
+    Some(m) => match base_codec::json_get(m, ws) {
+      Some(o) => match (base_codec::json_get(o, "station"), base_codec::json_get(o, "key")) {
+        (Some(base_codec::Json::Str(st)), Some(base_codec::Json::Str(k))) => Some((st, k))
+        _ => None
+      }
+      None => None
+    }
+    None => None
+  }
+  (collapsed, open)
+}
+
+/// The lists of workspace `ws` grouped by project said again: its collapsed groups, or the chat open in a collapsed
+/// one, changed (`#chatsMade` reads them of the prefs; another pref written makes nothing again).
+fn ClientCore::chats_grouped_said_again(self : ClientCore, ws : String) -> Unit {
+  self.device_touch("chats")
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+    t.name == "chats" && (match t.param("scope") { Some(base_codec::Json::Str(s)) => s == ws; _ => false }) &&
+    (match t.param("groupBy") { Some(base_codec::Json::Str(g)) => g == "project"; _ => false })
+  })
+}
+
+/// The workspaces whose collapsed groups `after` says otherwise than `before` (`groupCollapsed` of two prefs).
+fn collapsed_moved(before : base_codec::Json, after : base_codec::Json) -> Array[String] {
+  let a = base_codec::json_get(before, "groupCollapsed").unwrap_or(base_codec::Json::Null)
+  let b = base_codec::json_get(after, "groupCollapsed").unwrap_or(base_codec::Json::Null)
+  let out : Array[String] = []
+  for m in [a, b] {
+    match m {
+      base_codec::Json::Obj(fs) => {
+        for f in fs {
+          let (ws, _) = f
+          if !out.contains(ws) && !base_codec::json_eq(base_codec::json_get(a, ws).unwrap_or(base_codec::Json::Null), base_codec::json_get(b, ws).unwrap_or(base_codec::Json::Null)) {
+            out.push(ws)
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+/// `chats.window {scope, mine?, watching?, hidden?, unread?, project?, unclassified?, tag?, groupBy?, rows, group?,
+/// groupRows?}` (`chatsWindow`): the list as its topic `chats` names it shows that many rows, and its group `group` (both
+/// or neither) that many of its own; answered null.
 fn ClientCore::call_chats_window_told(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
   let p = match read_params(self.lang, params, [
     param("scope", ParamKind::Str, ParamMode::Req),
@@ -157,6 +266,8 @@ fn ClientCore::call_chats_window_told(self : ClientCore, id : Int64, params : ba
     param("tag", ParamKind::Str, ParamMode::Opt),
     param("groupBy", ParamKind::Str, ParamMode::Opt),
     param("rows", ParamKind::U32, ParamMode::Req),
+    param("group", ParamKind::Str, ParamMode::Opt),
+    param("groupRows", ParamKind::U32, ParamMode::Opt),
   ]) {
     Ok(p) => p
     Err(e) => return Some(protocol::CoreEvent::Err(id, e))
@@ -196,7 +307,26 @@ fn ClientCore::call_chats_window_told(self : ClientCore, id : Int64, params : ba
     Some(base_codec::Json::Num(n, _)) => n.to_int()
     _ => 0
   }
-  self.set_chats_window(list, rows)
+  // (a group's rows go with the group they are of: one without the other, an empty group or one longer than a group
+  // key may be, `prefs.ts` `groupCollapsedOf`, is refused: `core/calls.ts` `chats.window`)
+  let given = fn(k : String) -> Option[base_codec::Json] {
+    match p.get(k) { Some(base_codec::Json::Null) | None => None; Some(v) => Some(v) }
+  }
+  let group = match (given("group"), given("groupRows")) {
+    (Some(base_codec::Json::Str(g)), Some(base_codec::Json::Num(n, _))) => {
+      if g.length() == 0 || g.length() > GROUP_KEY_MOST {
+        return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.invalid", [("error", "group")]))))
+      }
+      Some((g, n.to_int()))
+    }
+    (None, None) => None
+    (None, _) => return Some(protocol::CoreEvent::Err(id, pk_missing(self.lang, "group")))
+    _ => return Some(protocol::CoreEvent::Err(id, pk_missing(self.lang, "groupRows")))
+  }
+  match group {
+    Some(g) => self.set_chats_window(list, rows, group=g)
+    None => self.set_chats_window(list, rows)
+  }
   Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
 }
 

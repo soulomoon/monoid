@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import type { AddressInfo } from "node:net";
+import { connect as netConnect, createServer as netServer, type AddressInfo, type Server as NetServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { RUNTIME_KINDS } from "../../../../station/src/agents/runtime.ts";
@@ -47,6 +47,49 @@ async function readWsFrame(lr: LineReader, state: { buf: Buffer }): Promise<[num
 }
 
 setupRetireHarness();
+
+/// A service on `[::1]` alone, at a port whose `127.0.0.1` side refuses for as long as the test holds it: the preview
+/// dials `127.0.0.1` first and falls back to `::1` only when refused there. A port the kernel gave a `::1` listener is
+/// not reserved on `127.0.0.1`, where a concurrent suite's `bind(0)` may take it and accept (the dial then succeeds and
+/// is closed: `connection closed`, 502). A connected socket of ours bound to `127.0.0.1:<port>` holds it (no `bind(0)`
+/// is given a port in use at the same address) without listening, so a connection there is refused. Null without IPv6.
+async function v6OnlyService(handler: Parameters<typeof createServer>[1]): Promise<{ v6: ReturnType<typeof createServer>; port: number; close: () => void } | null> {
+  const sink: NetServer = netServer((sock) => sock.on("error", () => {}));
+  await new Promise<void>((r) => sink.listen(0, "127.0.0.1", () => r()));
+  const sinkPort = (sink.address() as AddressInfo).port;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const v6 = createServer(handler);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        v6.once("error", reject);
+        v6.listen(0, "::1", () => resolve());
+      });
+    } catch {
+      sink.close();
+      return null;
+    }
+    const port = (v6.address() as AddressInfo).port;
+    const held: Socket | null = await new Promise((resolve) => {
+      const sock = netConnect({ host: "127.0.0.1", port: sinkPort, localAddress: "127.0.0.1", localPort: port });
+      sock.once("connect", () => resolve(sock));
+      sock.once("error", () => resolve(null));
+    });
+    if (held !== null) {
+      held.on("error", () => {});
+      const close = () => {
+        held.destroy();
+        v6.closeAllConnections?.();
+        v6.close();
+        sink.close();
+      };
+      return { v6, port, close };
+    }
+    // `127.0.0.1:<port>` is someone else's already: take another port.
+    await new Promise<void>((r) => v6.close(() => r()));
+  }
+  sink.close();
+  throw new Error("no ::1 port whose 127.0.0.1 side could be held in 20 tries");
+}
 
 async function bootStation(opts: {
   extraConfig?: Record<string, unknown>;
@@ -311,21 +354,11 @@ test("blackbox HTTP: preview-route hardening (CR/LF smuggling rejected, IPv6 ::1
   await new Promise<void>((r) => service.once("listening", r));
   const svcPort = (service.address() as AddressInfo).port;
 
-  // Separate IPv6 ::1-only listener.
-  const v6 = createServer((_req, res) => {
+  // Separate IPv6 ::1-only listener, its port refused on 127.0.0.1.
+  const v6 = await v6OnlyService((_req, res) => {
     res.writeHead(200, { "content-type": "text/plain" }).end("v6-ok");
   });
-  let v6Port = 0;
-  try {
-    v6.listen(0, "::1");
-    await new Promise<void>((resolve, reject) => {
-      v6.once("listening", () => resolve());
-      v6.once("error", reject);
-    });
-    v6Port = (v6.address() as AddressInfo).port;
-  } catch {
-    v6Port = 0;
-  }
+  const v6Port = v6?.port ?? 0;
 
   try {
     // 1. CR/LF smuggling via path and via header value must be rejected before dialing upstream.
@@ -396,8 +429,7 @@ test("blackbox HTTP: preview-route hardening (CR/LF smuggling rejected, IPv6 ::1
   } finally {
     service.closeAllConnections?.();
     service.close();
-    v6.closeAllConnections?.();
-    v6.close();
+    v6?.close();
     await s.close();
   }
 });

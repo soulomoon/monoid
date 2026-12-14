@@ -1,0 +1,695 @@
+import "base_codec"
+import "host_sessions"
+import "prop"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+// The simulation `suite_dst_chain.pion` drives: its state, what each step does to the station, and what it holds to
+// as it goes.
+
+struct DChat {
+  key : String
+  tid : String
+  addr : String
+  mut turn : Option[FakeTurn]
+  // Markers given to the current turn and not yet acknowledged by a `Written`.
+  given : Array[Int]
+  mut held : String
+  mut held_post : Int
+  // When a `waiting` state set by the last turn is due (wall ms), -1 when none stands.
+  mut wait_due : Int64
+  // Archived by hand: refuses messages and starts no turn.
+  mut archived : Bool
+  // The current turn's prompt was written (a runner writes it before it can end well).
+  mut written_once : Bool
+  // The chat that leads it (opened it with chat_create `for: me`), -1 for a person's.
+  parent : Int
+  // Ending markers given to the current turn and not yet acknowledged.
+  given_d : Array[Int]
+  given_c : Array[Int]
+  given_l : Array[Int]
+  // Lines the runner wrote (its prompt, steers taken) not yet said `Written`.
+  mut writes : Int
+  mut last_turn : String
+  // The ending its last failed turn was to tell its leader, -1 for none.
+  mut failed_end : Int
+  // Launches of it the station refused as its wait was armed (one refused since is the wait waking).
+  mut wait_refused : Int
+}
+
+/// What its current turn was given and has not acknowledged, let go (the turn ended, was replaced or stopped).
+fn DChat::clear_given(self : DChat) -> Unit {
+  self.given.clear()
+  self.given_d.clear()
+  self.given_c.clear()
+  self.given_l.clear()
+}
+
+struct DPost {
+  chat : Int
+  // 0 held, 1 posted, 2 refused or dropped (no expectation).
+  mut state : Int
+}
+
+struct DSim {
+  w : World
+  s : Scope
+  mut rig : HubTestRig
+  chats : Array[DChat]
+  // Per message marker: its chat, how many times it was given, whether a runner acknowledged it.
+  msg_chat : Array[Int]
+  msg_acked : Array[Bool]
+  posts : Array[DPost]
+  // Per ending marker (a led chat's turn ended with a state its leader is told): its leader, acknowledged by it.
+  end_parent : Array[Int]
+  end_acked : Array[Bool]
+  // Whether its leader is owed it (its state was taken, its turn not run again, its leader not archived since).
+  end_owed : Array[Bool]
+  mut led : Int
+  // Per options card posted: its chat, its question's marker (`Q`), and per chosen option the choice's marker (`C`)
+  // its agent is to be told once.
+  card_chat : Array[Int]
+  card_closed : Array[Bool]
+  card_acked : Array[Bool]
+  // Per letter one agent sent another (session_send): its chat, acknowledged there.
+  letter_chat : Array[Int]
+  letter_acked : Array[Bool]
+  mut fail : Option[prop::PropFailure]
+  mut step : Int
+  trace : Bool
+}
+
+fn DSim::note(self : DSim, what : String) -> Unit {
+  if self.trace { io_println(self.w, "dst[" + self.step.to_string() + "] +" + (clock_monotonic_us() / 1000L % 100000L).to_string() + "ms " + what) }
+}
+
+fn DSim::broke(self : DSim, property : String, detail : String) -> Unit {
+  if self.fail.is_none() {
+    self.fail = Some(prop::failure(property, detail, step_index=self.step))
+  }
+}
+
+/// The numbers `<<` + tag + n + `>>` in `text`.
+fn dst_markers(text : String, tag : String) -> Array[Int] {
+  let out : Array[Int] = []
+  let parts = text.split("<<" + tag)
+  for i in 1..<parts.length() {
+    let p = parts[i]
+    let end = p.index_of(">>")
+    if end > 0 {
+      match parse_nonneg_int(p.slice(0, end)) {
+        Some(n) => out.push(n)
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+fn DSim::chat_of_key(self : DSim, key : String) -> Int {
+  for i in 0..<self.chats.length() {
+    if self.chats[i].key == key { return i }
+  }
+  -1
+}
+
+fn DSim::give(self : DSim, ci : Int, text : String, what : String, again~ : Bool = false) -> Unit {
+  let ch = self.chats[ci]
+  for m in dst_markers(text, "M") {
+    if !again && m < self.msg_acked.length() && self.msg_acked[m] {
+      self.broke("acked_given_again", "message M" + m.to_string() + " acknowledged before was given again in a " + what + " of chat " + ci.to_string())
+    }
+    ch.given.push(m)
+  }
+  let blocks = text.split("<card-choice")
+  for bi in 1..<blocks.length() {
+    let b = blocks[bi]
+    let end = b.index_of("</card-choice>")
+    for q in dst_markers(if end >= 0 { b.slice(0, end) } else { b }, "Q") {
+      if !again && q < self.card_acked.length() && self.card_acked[q] {
+        self.broke("choice_told_once", "the choice on card Q" + q.to_string() + " its agent acknowledged was told again in a " + what + " of chat " + ci.to_string())
+      }
+      ch.given_c.push(q)
+    }
+  }
+  for l in dst_markers(text, "L") {
+    if !again && l < self.letter_acked.length() && self.letter_acked[l] {
+      self.broke("letter_once", "letter L" + l.to_string() + " acknowledged before was given again in a " + what + " of chat " + ci.to_string())
+    }
+    ch.given_l.push(l)
+  }
+  for d in dst_markers(text, "D") {
+    if !again && d < self.end_acked.length() && self.end_acked[d] {
+      self.broke("lead_told_once", "ending D" + d.to_string() + " its leader acknowledged was told again in a " + what + " of chat " + ci.to_string())
+    }
+    ch.given_d.push(d)
+  }
+}
+
+/// Turns the actor started since the last look: each one taken by its chat (a second while one runs breaks
+/// `one_turn_at_a_time`); a turn of a chat this simulation did not open is ended at once.
+fn DSim::pump(self : DSim, first_wait_ms : Int64) -> Int {
+  // (what the actor was told before is taken in first: its mailbox is one queue)
+  let _ = self.rig.http(host_sessions::Command::ListChats)
+  let mut got = 0
+  let mut wait = first_wait_ms
+  while true {
+    match self.rig.try_wait_turn(timeout_ms=wait) {
+      None => break
+      Some(t) => {
+        got += 1
+        let ci = self.chat_of_key(t.key)
+        if ci < 0 {
+          t.complete()
+        } else {
+          let ch = self.chats[ci]
+          if ch.archived {
+            // One launched before the archive is stopped by it; any other is a turn of an archived chat.
+            if !t.is_stopped() {
+              self.broke("archived_no_turn", "chat " + ci.to_string() + " archived by hand was given turn " + t.turn)
+            }
+            t.complete()
+            continue
+          }
+          match ch.turn {
+            Some(old) =>
+            self.broke("one_turn_at_a_time", "chat " + ci.to_string() + " was given turn " + t.turn + " while " + old.turn + " runs")
+            None => ()
+          }
+          self.note("turn " + t.turn + " chat " + ci.to_string() + " prompt=" + t.prompt)
+          // (a runner says its session's id as its output starts)
+          t.set_runtime_id("dst-" + ch.key)
+          ch.turn = Some(t)
+          ch.written_once = false
+          ch.writes = 1
+          ch.clear_given()
+          ch.wait_due = -1L
+          // A turn failed over to another account runs again under its id, its input given anew; the failure it ended
+          // with was no ending its leader is told of.
+          let again = t.turn == ch.last_turn
+          if again && ch.failed_end >= 0 { self.ending_untold(ch.failed_end) }
+          ch.failed_end = -1
+          self.give(ci, t.prompt, "prompt", again~)
+          ch.last_turn = t.turn
+        }
+      }
+    }
+    wait = 10L
+  }
+  got
+}
+
+/// A turn may be on its way: a chat not archived and not running is owed input.
+fn DSim::expecting(self : DSim) -> Bool {
+  for ci in 0..<self.chats.length() {
+    let ch = self.chats[ci]
+    if !ch.archived && ch.turn.is_none() && self.owed(ci) { return true }
+  }
+  false
+}
+
+/// What the deliveries table holds, for a trace.
+fn DSim::deliveries_shown(self : DSim) -> String {
+  let db = self.rig.db()
+  let out : Array[String] = []
+  match db.all("SELECT d.thread, d.n, d.delivered_at, e.text FROM deliveries d LEFT JOIN entries e ON e.thread=d.thread AND e.n=d.n ORDER BY d.rowid", []) {
+    Ok(rows) => {
+      for r in rows {
+        let at = match sql_db::row_val(r, "delivered_at") { Num(v, _) => v.to_int64().to_string(); _ => "-" }
+        let txt = match sql_db::row_val(r, "text") { Str(v) => v; _ => "?" }
+        out.push(txt + "@" + at)
+      }
+    }
+    Err(_) => ()
+  }
+  match db.all("SELECT id, kind, outcome, declared, wait_seconds, ended_at FROM turns ORDER BY rowid", []) {
+    Ok(rows) => {
+      for r in rows {
+        let f = fn(c : String) -> String { match sql_db::row_val(r, c) { Str(v) => v; Num(v, _) => v.to_int64().to_string(); _ => "-" } }
+        out.push("turn " + f("id").slice(0, 8) + " " + f("kind") + " " + f("outcome") + " " + f("declared") + " " + f("wait_seconds") + " " + f("ended_at"))
+      }
+    }
+    Err(_) => ()
+  }
+  db.close()
+  out.join(", ")
+}
+
+/// The clock moved on once what the actor was told before was taken in at the time it was told (its mailbox is one
+/// queue: a round trip through it is a barrier).
+fn DSim::advance(self : DSim, ms : Int64) -> Unit {
+  let _ = self.rig.http(host_sessions::Command::ListChats)
+  self.rig.advance_ms(ms)
+}
+
+/// Input chat `ci` is owed and has not acknowledged, which starts its next turn: a message, a letter, a led chat's
+/// ending (a card's choice, which wakes nothing, is not).
+fn DSim::owed(self : DSim, ci : Int) -> Bool {
+  for m in 0..<self.msg_chat.length() {
+    if self.msg_chat[m] == ci && !self.msg_acked[m] { return true }
+  }
+  for l in 0..<self.letter_chat.length() {
+    if self.letter_chat[l] == ci && !self.letter_acked[l] { return true }
+  }
+  for d in 0..<self.end_parent.length() {
+    if self.end_parent[d] == ci && self.end_owed[d] && !self.end_acked[d] { return true }
+  }
+  false
+}
+
+fn DSim::drain_steers(self : DSim, ci : Int) -> Unit {
+  match self.chats[ci].turn {
+    Some(t) => {
+      while true {
+        match t.inbox.receive() {
+          Some(s) => {
+            self.note("steer chat " + ci.to_string() + ": " + s)
+            self.chats[ci].writes += 1
+            self.give(ci, s, "steer")
+          }
+          None => break
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+fn DSim::written(self : DSim, ci : Int) -> Unit {
+  let ch = self.chats[ci]
+  match ch.turn {
+    Some(t) => {
+      self.drain_steers(ci)
+      // A runner says `Written` once for each line it wrote (the prompt, each steer), never with nothing written.
+      if ch.writes == 0 { return }
+      for _ in 0..<ch.writes { t.mark_written() }
+      ch.writes = 0
+      ch.written_once = true
+      for m in ch.given {
+        if m < self.msg_acked.length() { self.msg_acked[m] = true }
+      }
+      ch.given.clear()
+      for d in ch.given_d {
+        if d < self.end_acked.length() && self.end_parent[d] == ci { self.end_acked[d] = true }
+      }
+      ch.given_d.clear()
+      for c in ch.given_c {
+        if c < self.card_acked.length() && self.card_chat[c] == ci { self.card_acked[c] = true }
+      }
+      ch.given_c.clear()
+      for l in ch.given_l {
+        if l < self.letter_acked.length() && self.letter_chat[l] == ci { self.letter_acked[l] = true }
+      }
+      ch.given_l.clear()
+    }
+    None => ()
+  }
+}
+
+/// A marker for an ending of chat `ci`: its leader is to be told it once `told` (its state was taken).
+fn DSim::ending(self : DSim, ci : Int) -> Int {
+  let d = self.end_parent.length()
+  self.end_parent.push(self.chats[ci].parent)
+  self.end_acked.push(false)
+  // (a leader archived by hand is told nothing while it is)
+  let p = self.chats[ci].parent
+  self.end_owed.push(p >= 0 && !self.chats[p].archived)
+  d
+}
+
+fn DSim::ending_untold(self : DSim, d : Int) -> Unit {
+  self.end_owed[d] = false
+}
+
+fn dst_mcp_ok(body : String) -> Bool {
+  !body.contains("\"isError\":true")
+}
+
+/// How many launches of chat `ci` the station said it could not make.
+fn DSim::refusals(self : DSim, ci : Int) -> Int {
+  let mut n = 0
+  for t in self.rig.entries_texts(self.chats[ci].tid) {
+    if t.contains("dst start refused") { n += 1 }
+  }
+  n
+}
+
+fn DSim::post_count(self : DSim, ci : Int, marker : String) -> Int {
+  let mut n = 0
+  for text in self.rig.entries_texts(self.chats[ci].tid) {
+    if text.contains(marker) { n += 1 }
+  }
+  n
+}
+
+fn DSim::check_post(self : DSim, pi : Int) -> Unit {
+  let p = self.posts[pi]
+  let marker = "<<P" + pi.to_string() + ">>"
+  let n = self.post_count(p.chat, marker)
+  if p.state == 0 && n != 0 {
+    self.broke("held_post_shown", "held post P" + pi.to_string() + " is in the chat " + n.to_string() + " times")
+  } else if p.state == 1 && n != 1 {
+    self.broke("post_once", "post P" + pi.to_string() + " is in the chat " + n.to_string() + " times")
+  }
+}
+
+fn DSim::end_turn(self : DSim, ci : Int, how : Int, secs : Int) -> Unit {
+  let ch = self.chats[ci]
+  let t = match ch.turn {
+    Some(t) => t
+    None => return
+  }
+  // (a turn that declares a state wrote its prompt first; one that ends bare or fails may end before it did)
+  if (how == 0 || how == 3 || how == 4) && !ch.written_once { self.written(ci) }
+  if how == 0 {
+    let d = self.ending(ci)
+    let rep = self.rig.mcp(t.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("all_done")),
+      ("done", base_codec::json_str("dst done <<D" + d.to_string() + ">>")),
+    ]))
+    if !(rep.status == 200 && dst_mcp_ok(rep.body)) { self.ending_untold(d) }
+    t.complete()
+  } else if how == 1 {
+    t.complete()
+  } else if how == 2 {
+    let d = self.ending(ci)
+    ch.failed_end = d
+    t.fail("dst boom <<D" + d.to_string() + ">>")
+    // (one the station runs again at once, on another account, has not ended: its leader is told nothing of it)
+    let _ = self.rig.http(host_sessions::Command::ListChats)
+    if self.rig.is_running(ch.key) { self.ending_untold(d) }
+  } else if how == 5 {
+    // An account's limit: the turn goes on another account, or waits for this one.
+    t.fail_typed(host_sessions::TurnFailKind::RateLimit, "usage limit reached")
+  } else if how == 6 {
+    t.fail_typed(host_sessions::TurnFailKind::Auth, "Failed to authenticate. API Error: 401")
+  } else if how == 3 {
+    let rep = self.rig.mcp(t.credential, "chat_state", base_codec::json_obj([
+      ("kind", base_codec::json_str("waiting")),
+      ("for", base_codec::json_str("dst job")),
+      ("seconds", base_codec::json_int(secs)),
+    ]))
+    self.note("waiting " + secs.to_string() + "s: " + rep.body)
+    t.complete()
+    // (a message still owed the chat starts its next turn at once, in place of the wait)
+    if rep.status == 200 && dst_mcp_ok(rep.body) && !self.owed(ci) {
+      ch.wait_refused = self.refusals(ci)
+      ch.wait_due = self.rig.clock.now_wall() + secs.to_int64() * 1000L
+    }
+  } else {
+    let d = self.ending(ci)
+    let rep = self.rig.mcp(t.credential, "chat_post", base_codec::json_obj([
+      ("to", base_codec::json_str(ch.addr)),
+      ("text", base_codec::json_str("dst question?")),
+      ("kind", base_codec::json_str("need_human")),
+      ("need", base_codec::json_str("dst answer <<D" + d.to_string() + ">>")),
+    ]))
+    if !(rep.status == 200 && dst_mcp_ok(rep.body) && rep.body.contains("Posted to")) { self.ending_untold(d) }
+    t.complete()
+  }
+  ch.turn = None
+  ch.clear_given()
+}
+
+fn DSim::restart(self : DSim) -> Unit {
+  let data = self.rig.data
+  // (the next station takes over at once, as a handover's does: a wait it is handed counts on from where it was left)
+  let wall = self.rig.clock.now_wall()
+  let mono = self.rig.clock.now_mono()
+  self.rig.stop_keep_dir()
+  if self.trace {
+    match station_sys::read_file_strict(data + "/run/handover.json") {
+      Ok(b) => self.note("handover.json " + b.to_string())
+      Err(_) => self.note("no handover.json")
+    }
+  }
+  for ch in self.chats {
+    ch.turn = None
+    ch.clear_given()
+  }
+  self.rig = HubTestRig::start_in_dir(self.w, self.s, data, initial_wall_ms=wall, initial_mono_ms=mono)
+}
+
+let DST_PROFILES : Array[String] = ["cc", "cc2"]
+
+fn DSim::quota(self : DSim, profile : String, used : Int) -> Unit {
+  self.rig.set_profile_status(profile, fo_check_json("ok"), fo_quota_json("ok", used))
+}
+
+/// The station's check of an account answered (the rig's pool runs none: `TokenQuotas.suppress_bg_io`): the check
+/// a turn's refused login asked of `profile` comes back `state`. Which ticket it went by is not known here, so each
+/// recent one is answered; one not the account's current check is older news the station drops.
+fn DSim::answer_checks(self : DSim, profile : String, state : String) -> Unit {
+  let now = self.rig.clock.now_wall()
+  for t in 1..<65 {
+    let done = host_sessions::ProfileDone::Checked(0L, profile, fo_check_json(state, checked_at=now), false, t.to_int64(), "gen:1", "")
+    if self.rig.box.send(host_sessions::Request::Profiled(done)) { host_sessions::wake() }
+  }
+  let _ = self.rig.http(host_sessions::Command::ListChats)
+}
+
+fn DSim::apply(self : DSim, c : Dc) -> Unit {
+  let n = self.chats.length()
+  match c {
+    Dc::Open => {
+      let mut people = 0
+      for ch in self.chats { if ch.parent < 0 { people += 1 } }
+      if people >= DST_MAX_CHATS { return }
+      let (key, tid) = self.rig.open_chat(runtime="claude", title="dst " + n.to_string())
+      let addr = self.rig.thread_addr(tid)
+      self.chats.push(DChat::{ key, tid, addr, turn: None, given: [], held: "", held_post: -1, wait_due: -1L, archived: false, written_once: false, parent: -1, given_d: [], given_c: [], given_l: [], writes: 0, last_turn: "", failed_end: -1, wait_refused: 0 })
+    }
+    Dc::Send(i) => {
+      if n == 0 { return }
+      let ci = i % n
+      let m = self.msg_chat.length()
+      let rep = self.rig.send_message(self.chats[ci].tid, "dst message <<M" + m.to_string() + ">>")
+      if self.chats[ci].archived {
+        if rep.status != 409 {
+          self.broke("archived_refuses", "chat " + ci.to_string() + " archived by hand took M" + m.to_string() + ": " + rep.status.to_string())
+        }
+        return
+      }
+      self.msg_chat.push(ci)
+      self.msg_acked.push(false)
+      if rep.status != 200 {
+        self.broke("message_taken", "message M" + m.to_string() + " refused: " + rep.status.to_string() + " " + rep.body)
+      }
+      self.chats[ci].wait_due = -1L
+    }
+    Dc::Pump => { let _ = self.pump(if self.expecting() { 150L } else { 20L }) }
+    Dc::Written(i) => if n > 0 { self.written(i % n) }
+    Dc::Read(i) =>
+    if n > 0 {
+      match self.chats[i % n].turn {
+        Some(t) => t.mark_read()
+        None => ()
+      }
+    }
+    Dc::Steer(i) => if n > 0 { self.drain_steers(i % n) }
+    Dc::End(i, how) => if n > 0 { self.end_turn(i % n, how, 30 + (self.step % 5) * 120) }
+    Dc::Post(i) => {
+      if n == 0 { return }
+      let ci = i % n
+      let ch = self.chats[ci]
+      let t = match ch.turn {
+        Some(t) => t
+        None => return
+      }
+      let pi = self.posts.length()
+      self.posts.push(DPost::{ chat: ci, state: 2 })
+      let rep = self.rig.mcp(t.credential, "chat_post", base_codec::json_obj([
+        ("to", base_codec::json_str(ch.addr)),
+        ("text", base_codec::json_str("dst post <<P" + pi.to_string() + ">>")),
+      ]))
+      let at = rep.body.index_of("Held as ")
+      if at >= 0 {
+        let rest = rep.body.slice(at + 8, rep.body.length())
+        let mut e = 0
+        while e < rest.length() {
+          let ch1 = rest.slice(e, e + 1)
+          if !(ch1 == "-" || (ch1 >= "a" && ch1 <= "z") || (ch1 >= "0" && ch1 <= "9")) { break }
+          e += 1
+        }
+        // An earlier held post replaced by this one is dropped, never posted.
+        if ch.held_post >= 0 { self.posts[ch.held_post].state = 2 }
+        ch.held = rest.slice(0, e)
+        ch.held_post = pi
+        self.posts[pi].state = 0
+      } else if rep.body.contains("Posted to") {
+        self.posts[pi].state = 1
+      }
+      self.check_post(pi)
+    }
+    Dc::SendHeld(i) => {
+      if n == 0 { return }
+      let ci = i % n
+      let ch = self.chats[ci]
+      if ch.held == "" || ch.held_post < 0 { return }
+      let t = match ch.turn {
+        Some(t) => t
+        None => return
+      }
+      let pi = ch.held_post
+      let rep = self.rig.mcp(t.credential, "chat_post", base_codec::json_obj([
+        ("to", base_codec::json_str(ch.addr)),
+        ("send", base_codec::json_str(ch.held)),
+      ]))
+      if rep.body.contains("Posted to") {
+        self.posts[pi].state = 1
+        ch.held = ""
+        ch.held_post = -1
+      } else if !rep.body.contains("Held as ") {
+        self.posts[pi].state = 2
+        ch.held = ""
+        ch.held_post = -1
+      }
+      self.check_post(pi)
+    }
+    Dc::Advance(secs) => self.advance(secs.to_int64() * 1000L)
+    Dc::Restart => self.restart()
+    Dc::FailStart => self.rig.fail_next_start("dst start refused")
+    Dc::Look => self.look()
+    Dc::Letter(i, j) => {
+      if n < 2 { return }
+      let fi = i % n
+      let ti = j % n
+      if fi == ti { return }
+      let t = match self.chats[fi].turn {
+        Some(t) => t
+        None => return
+      }
+      let l = self.letter_chat.length()
+      let rep = self.rig.mcp(t.credential, "session_send", base_codec::json_obj([
+        ("to", base_codec::json_str(self.chats[ti].key)),
+        ("text", base_codec::json_str("dst letter <<L" + l.to_string() + ">>")),
+      ]))
+      self.note("letter " + fi.to_string() + "->" + ti.to_string() + ": " + rep.body)
+      self.letter_chat.push(ti)
+      // (a letter refused, to an archived chat or for any reason, is owed to nobody)
+      self.letter_acked.push(!(rep.status == 200 && dst_mcp_ok(rep.body)))
+    }
+    Dc::Unarchive(i) => {
+      if n == 0 { return }
+      let ci = i % n
+      let ch = self.chats[ci]
+      if !ch.archived { return }
+      let (st, body) = self.rig.member_req("DELETE", "/sessions/" + ch.key.replace(":", "%3A") + "/archive", "")
+      self.note("unarchive " + ci.to_string() + ": " + st.to_string() + " " + body)
+      if st == 200 { ch.archived = false }
+    }
+    Dc::Quota(p, full) => self.quota(DST_PROFILES[p % 2], if full == 1 { 100 } else { 10 })
+    Dc::Check(p, ok) => self.answer_checks(DST_PROFILES[p % 2], if ok == 1 { "ok" } else { "login" })
+    Dc::Card(i) => {
+      if n == 0 { return }
+      let ci = i % n
+      let ch = self.chats[ci]
+      let t = match ch.turn {
+        Some(t) => t
+        None => return
+      }
+      let q = self.card_chat.length()
+      self.card_chat.push(ci)
+      self.card_closed.push(false)
+      self.card_acked.push(false)
+      let _ = self.rig.mcp(t.credential, "chat_post", base_codec::json_obj([
+        ("to", base_codec::json_str(ch.addr)),
+        ("text", base_codec::json_str("dst pick <<Q" + q.to_string() + ">>")),
+        ("card", base_codec::json_obj([
+          ("type", base_codec::json_str("options")),
+          ("options", base_codec::json_arr([
+            base_codec::json_obj([("label", base_codec::json_str("go " + q.to_string()))]),
+            base_codec::json_obj([("label", base_codec::json_str("stop " + q.to_string())), ("action", base_codec::json_str("close"))]),
+          ])),
+        ])),
+      ]))
+    }
+    Dc::Choose(i, o) => {
+      if n == 0 { return }
+      let ci = i % n
+      let ch = self.chats[ci]
+      // The newest card of the chat still in it.
+      let mut q = -1
+      for k in 0..<self.card_chat.length() {
+        if self.card_chat[k] == ci { q = k }
+      }
+      if q < 0 { return }
+      let db = self.rig.db()
+      let nrow = db.first("SELECT n FROM entries WHERE thread=?1 AND text LIKE ?2 LIMIT 1", [base_codec::json_str(ch.tid), base_codec::json_str("%<<Q" + q.to_string() + ">>%")])
+      db.close()
+      let at = match nrow {
+        Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(v, _) => v.to_int64(); _ => -1L }
+        _ => -1L
+      }
+      if at < 0L { return }
+      // (the reply option is answered by a person's message, never closed here)
+      let label = if o == 0 { "stop " + q.to_string() } else { "go " + q.to_string() }
+      let rep = self.rig.http(host_sessions::Command::CloseCard(ch.tid, "{\"n\":" + at.to_string() + ",\"option\":\"" + label + "\",\"viewer\":\"lin@example.com\"}"))
+      self.note("choose " + label + ": " + rep.status.to_string() + " " + rep.body)
+      if rep.status == 200 { self.card_closed[q] = true }
+    }
+    Dc::Lead(i) => {
+      if n == 0 || self.led >= DST_MAX_LED { return }
+      let pi = i % n
+      let parent = self.chats[pi]
+      let t = match parent.turn {
+        Some(t) => t
+        None => return
+      }
+      let k = self.led
+      let m = self.msg_chat.length()
+      let rep = self.rig.mcp(t.credential, "chat_create", base_codec::json_obj([
+        ("for", base_codec::json_str("me")),
+        ("key", base_codec::json_str("dst-led-" + k.to_string())),
+        ("runtime", base_codec::json_str("claude")),
+        ("title", base_codec::json_str("dst led " + k.to_string())),
+        ("text", base_codec::json_str("dst brief <<M" + m.to_string() + ">>")),
+      ]))
+      if !(rep.status == 200 && dst_mcp_ok(rep.body)) {
+        self.note("chat_create refused: " + rep.body)
+        return
+      }
+      self.led += 1
+      let db = self.rig.db()
+      let child = match db.first("SELECT child FROM opened_chats WHERE parent=?1 AND key=?2 LIMIT 1", [base_codec::json_str(parent.key), base_codec::json_str("dst-led-" + k.to_string())]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "child") { Str(v) => v; _ => "" }
+        _ => ""
+      }
+      let tid = match db.first("SELECT id FROM threads WHERE home=?1 ORDER BY id LIMIT 1", [base_codec::json_str(child)]) {
+        Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(v, _) => v.to_int64().to_string(); Str(v) => v; _ => "" }
+        _ => ""
+      }
+      db.close()
+      if child == "" || tid == "" {
+        self.broke("lead_opened", "chat_create answered " + rep.body + " with no chat kept (child " + child + ", thread " + tid + ")")
+        return
+      }
+      let ci = self.chats.length()
+      self.chats.push(DChat::{ key: child, tid, addr: self.rig.thread_addr(tid), turn: None, given: [], held: "", held_post: -1, wait_due: -1L, archived: false, written_once: false, parent: pi, given_d: [], given_c: [], given_l: [], writes: 0, last_turn: "", failed_end: -1, wait_refused: 0 })
+      self.msg_chat.push(ci)
+      self.msg_acked.push(false)
+    }
+    Dc::Archive(i) => {
+      if n == 0 { return }
+      let ci = i % n
+      let ch = self.chats[ci]
+      let rep = self.rig.http(host_sessions::Command::Archive(ch.key))
+      if rep.status == 200 {
+        // (what the station told its agent and it had not taken, a led chat's ending, goes with its session)
+        for d in 0..<self.end_parent.length() {
+          if self.end_parent[d] == ci { self.end_owed[d] = false }
+        }
+        ch.archived = true
+        ch.wait_due = -1L
+        // Its runner, stopped by the archive, exits.
+        match ch.turn {
+          Some(t) => t.complete()
+          None => ()
+        }
+        ch.turn = None
+        ch.clear_given()
+      }
+    }
+  }
+}

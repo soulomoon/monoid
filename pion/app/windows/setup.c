@@ -1187,25 +1187,28 @@ static int install(int silent, int run_after, const wchar_t *dir_given, DWORD wa
   wchar_t state_dir[MAX_PATH * 2], stage_cmd[MAX_PATH * 8];
   if (app_id[0] && local[0]) _snwprintf(state_dir, MAX_PATH * 2, L"%ls\\%ls\\updater", local, app_id);
   else _snwprintf(state_dir, MAX_PATH * 2, L"%ls\\state", install_dir);
+  // Interactive manual runs pass `--clear-quarantine` so a user explicitly running an installer is not
+  // blocked by a previous automated trial quarantine; silent (`/S`) auto-updates keep quarantine enforced.
+  const wchar_t *cq_flag = silent ? L"" : L" --clear-quarantine";
   if (slot_identical) {
     if (legacy_prev_build > 0) {
       _snwprintf(stage_cmd, MAX_PATH * 8,
-                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --prev-build %llu --exe \"%ls.exe\"",
-                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, exe_name);
+                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --prev-build %llu --exe \"%ls.exe\"%ls",
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, exe_name, cq_flag);
     } else {
       _snwprintf(stage_cmd, MAX_PATH * 8,
-                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --exe \"%ls.exe\"",
-                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, exe_name);
+                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --exe \"%ls.exe\"%ls",
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, exe_name, cq_flag);
     }
   } else {
     if (legacy_prev_build > 0) {
       _snwprintf(stage_cmd, MAX_PATH * 8,
-                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --prev-build %llu --promote-from \"%ls\" --exe \"%ls.exe\"",
-                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, slot_stage, exe_name);
+                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --prev-build %llu --promote-from \"%ls\" --exe \"%ls.exe\"%ls",
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, (unsigned long long)legacy_prev_build, slot_stage, exe_name, cq_flag);
     } else {
       _snwprintf(stage_cmd, MAX_PATH * 8,
-                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --promote-from \"%ls\" --exe \"%ls.exe\"",
-                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, slot_stage, exe_name);
+                 L"\"%ls\" stage-slot --root \"%ls\" --state-dir \"%ls\" --build %llu --promote-from \"%ls\" --exe \"%ls.exe\"%ls",
+                 stage_updater, install_dir, state_dir, (unsigned long long)build_num, slot_stage, exe_name, cq_flag);
     }
   }
   DWORD st_start_err = 0;

@@ -11,6 +11,9 @@ import type { ScreenBrowser, Screens } from "../screens/source.ts";
 import type { Cdp, CdpEvent } from "./cdp.ts";
 import { BrowserState, type ChromeHost, type Running } from "./chrome.ts";
 import { Owners } from "./owners.ts";
+import { PoolBrowser } from "./pool-browser.ts";
+import { poolCallbackPort } from "./pool-navigation.ts";
+import type { PoolBrowserEnd } from "./pool-browser-wire.ts";
 import { Authenticators } from "./passkeys.ts";
 import { BEHIND } from "./gate.ts";
 import { allCookies, keptOf, stateOf } from "./signins.ts";
@@ -71,13 +74,22 @@ export type OpenTabOptions = {
   stateFile?: () => string | null;
   /// Workspace that owns this isolated login tab (null = home workspace, the default when `stateFile` is set).
   workspace?: string | null;
+  pool?: true;
 };
+
+/// The pages on this machine's loopback: where a sign-in's page comes back to its command.
+const LOOPBACK_PAGES = ["localhost", "127.0.0.1", "[::1]"].map((host) => ({ urlPattern: `http://${host}:*`, resourceType: "Document" }));
 
 type LoginTab = {
   ctx: string;
   stateFile: () => string | null;
   ending: Promise<void> | null;
+  /// The DevTools session its requests to this machine are heard on (`#watchAsked`), and the last address asked there.
+  session?: string;
+  asked?: string;
+  navigated?: string;
   saving: Promise<void>;
+  pool?: PoolBrowser;
 };
 
 type Up = {
@@ -280,9 +292,10 @@ export class StationBrowser implements ScreenBrowser {
       return targetId;
     }
     const up = await this.#ensure();
-    const { browserContextId } = await up.cdp.send("Target.createBrowserContext", { disposeOnDetach: false });
+    const { browserContextId } = await up.cdp.send("Target.createBrowserContext", { disposeOnDetach: options.pool === true });
     if (typeof browserContextId !== "string" || browserContextId === "") throw new Error("Chrome made no browser context.");
     up.loginContexts.set(browserContextId, options.workspace ?? null);
+    if (options.pool) up.tabs.isolateContext(browserContextId);
     const initialPath = options.stateFile();
     if (initialPath !== null) {
       const kept = await readFile(initialPath, "utf8").catch(() => null);
@@ -300,24 +313,54 @@ export class StationBrowser implements ScreenBrowser {
       }
     }
     let targetId = "";
+    const tab: LoginTab = { ctx: browserContextId, stateFile: options.stateFile, ending: null, saving: Promise.resolve() };
     try {
-      const created = await up.cdp.send("Target.createTarget", { url, browserContextId, ...BEHIND });
-      targetId = typeof created?.targetId === "string" ? created.targetId : "";
+      if (options.pool) {
+        const connect = () => this.#o.chrome.connect(up.running.ws);
+        const cdp = await connect();
+        tab.pool = new PoolBrowser({
+          cdp, connect, context: browserContextId, callbackPort: poolCallbackPort(url),
+          noteRequest: (asked) => { tab.asked = asked; },
+          noteNavigation: (url) => { tab.navigated = url; this.#o.screens?.changed?.(); },
+          now: () => this.#fibers.now(), used: () => this.used(),
+          dispose: () => {
+            if (targetId !== "" && tab.ending === null) void this.#trackFlush(this.#endLoginTab(up, targetId, false));
+          },
+        });
+        targetId = await tab.pool.start(url);
+      } else {
+        const created = await up.cdp.send("Target.createTarget", { url, browserContextId, ...BEHIND });
+        targetId = typeof created?.targetId === "string" ? created.targetId : "";
+      }
       if (targetId === "") throw new Error("Chrome opened no tab.");
-      up.loginTabs.set(targetId, {
-        ctx: browserContextId,
-        stateFile: options.stateFile,
-        ending: null,
-        saving: Promise.resolve(),
-      });
+      up.loginTabs.set(targetId, tab);
       await up.tabs.arrived(targetId);
+      if (tab.pool === undefined) await this.#watchAsked(up, tab, targetId);
       return targetId;
     } catch (e) {
       if (targetId !== "") up.loginTabs.delete(targetId);
+      await up.cdp.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
+      tab.pool?.detach();
       up.loginContexts.delete(browserContextId);
       up.keys.forget(browserContextId);
-      await up.cdp.send("Target.disposeBrowserContext", { browserContextId }).catch(() => {});
       throw e;
+    }
+  }
+
+  poolBrowser(targetId: string): PoolBrowser | null {
+    const tab = this.#up?.loginTabs.get(targetId);
+    return tab?.pool?.open ? tab.pool : null;
+  }
+
+  /// Each page of this machine the tab asks for held until its address is noted: a sign-in's command may exit as soon
+  /// as it has answered, before the tab is heard to have moved there.
+  async #watchAsked(up: Up, tab: LoginTab, targetId: string) {
+    try {
+      const { sessionId } = await up.cdp.send("Target.attachToTarget", { targetId, flatten: true });
+      tab.session = sessionId;
+      await up.cdp.send("Fetch.enable", { patterns: LOOPBACK_PAGES }, sessionId);
+    } catch (e) {
+      log.warn("browser", "a sign-in tab's callback is not watched", { error: (e as Error).message });
     }
   }
 
@@ -358,7 +401,12 @@ export class StationBrowser implements ScreenBrowser {
 
   /// Where tab `targetId` is now, or null where it is not there.
   tabUrl(targetId: string): string | null {
-    return this.#up?.tabs.urlOf(targetId) ?? null;
+    return this.#up?.loginTabs.get(targetId)?.navigated ?? this.#up?.tabs.urlOf(targetId) ?? null;
+  }
+
+  /// The last page of this machine sign-in tab `targetId` asked for, answered or not.
+  askedUrl(targetId: string): string | null {
+    return this.#up?.loginTabs.get(targetId)?.asked ?? null;
   }
 
   /// Whether tab `targetId` is there.
@@ -367,11 +415,11 @@ export class StationBrowser implements ScreenBrowser {
   }
 
   /// Closes tab `targetId`, if it is there.
-  async closeTab(targetId: string): Promise<void> {
+  async closeTab(targetId: string, reason: PoolBrowserEnd = "cancelled"): Promise<void> {
     const up = this.#up;
     if (up === null) return;
     if (up.loginTabs.has(targetId)) {
-      await this.#trackFlush(this.#endLoginTab(up, targetId, true));
+      await this.#trackFlush(this.#endLoginTab(up, targetId, true, reason));
       return;
     }
     if (!up.tabs.has(targetId)) return;
@@ -430,7 +478,8 @@ export class StationBrowser implements ScreenBrowser {
     this.#activeLoginContexts = null;
     if (up) {
       for (const tab of up.loginTabs.values()) {
-        if (tab.ending === null) this.#trackFlush(this.#saveLoginTab(up, tab));
+        if (tab.pool) tab.pool.close("cancelled");
+        else if (tab.ending === null) this.#trackFlush(this.#saveLoginTab(up, tab));
       }
       await this.flushed();
       await this.#userTabs.close();
@@ -626,7 +675,15 @@ export class StationBrowser implements ScreenBrowser {
   }
 
   #heardLogin(up: Up | null, e: CdpEvent) {
-    if (up === null || e.sessionId !== undefined) return;
+    if (up === null) return;
+    if (e.sessionId !== undefined) {
+      if (e.method !== "Fetch.requestPaused") return;
+      const tab = [...up.loginTabs.values()].find((t) => t.session === e.sessionId);
+      if (tab === undefined) return;
+      tab.asked = e.params?.request?.url;
+      void up.cdp.send("Fetch.continueRequest", { requestId: e.params?.requestId }, e.sessionId).catch(() => {});
+      return;
+    }
     if (e.method === "Target.targetInfoChanged") {
       const targetId = e.params?.targetInfo?.targetId;
       const tab = typeof targetId === "string" ? up.loginTabs.get(targetId) : undefined;
@@ -635,7 +692,8 @@ export class StationBrowser implements ScreenBrowser {
       const targetId = e.params?.targetId;
       if (typeof targetId === "string") up.tabWorkspaces.delete(targetId);
       const tab = typeof targetId === "string" ? up.loginTabs.get(targetId) : undefined;
-      if (tab && tab.ending === null) void this.#trackFlush(this.#endLoginTab(up, targetId, false));
+      if (tab?.pool) tab.pool.close("tab_closed");
+      else if (tab && tab.ending === null) void this.#trackFlush(this.#endLoginTab(up, targetId, false));
     }
   }
 
@@ -667,22 +725,24 @@ export class StationBrowser implements ScreenBrowser {
     return next;
   }
 
-  #endLoginTab(up: Up, targetId: string, closeTarget: boolean): Promise<void> {
+  #endLoginTab(up: Up, targetId: string, closeTarget: boolean, reason: PoolBrowserEnd = "tab_closed"): Promise<void> {
     const tab = up.loginTabs.get(targetId);
     if (!tab) return Promise.resolve();
     if (tab.ending) return tab.ending;
-    const ending = (async () => {
+    const ending = Promise.resolve().then(async () => {
       await this.#saveLoginTab(up, tab);
-      if (closeTarget && up.tabs.has(targetId)) await up.tabs.closeTab(targetId).catch(() => {});
+      if (closeTarget && !tab.pool && up.tabs.has(targetId)) await up.tabs.closeTab(targetId).catch(() => {});
       try {
         await up.cdp.send("Target.disposeBrowserContext", { browserContextId: tab.ctx }).catch(() => {});
       } finally {
+        tab.pool?.detach();
         up.loginTabs.delete(targetId);
         up.loginContexts.delete(tab.ctx);
         up.keys.forget(tab.ctx);
       }
-    })();
+    });
     tab.ending = ending;
+    tab.pool?.close(reason);
     return ending;
   }
 

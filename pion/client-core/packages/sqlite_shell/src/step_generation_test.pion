@@ -1,0 +1,144 @@
+import "effect"
+import "sql"
+
+test "only committed writes in a budgeted step narrow invalidation to their target" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = kernel_db(s)
+  let before = db.write_generation()
+  let table = db.table_generation("t")
+  let other = db.table_generation("other")
+  let insert = "INSERT INTO t (k) VALUES ('ok')"
+  let saved = db.within_step(sql::budget(steps=Some(100000L)), fn(d : sql::Sql) -> sql::SqlResult[Int] {
+    must(d.write_generation() == before + 1L && d.table_generation("t") == table, "open step")
+    d.run(insert)
+  })
+  match saved {
+    sql::Within::Done(n) => must(n == 1 && count_t(db) == 1, "committed")
+    bad => panic(out_by(bad))
+  }
+  must(db.write_generation() == before + 2L && db.table_generation("t") == table + 1L, "target changed")
+  must(db.table_generation("other") == other, "unrelated table preserved")
+
+  for query in [ENDLESS_WRITE, insert] {
+    db.row_caches.set("k", (1L, Map::new()))
+    db.list_caches.set("l", (1L, []))
+    let start = db.table_generation("other")
+    let result = db.within_step(sql::budget(steps=Some(30000L)), fn(d : sql::Sql) -> sql::SqlResult[Int] {
+      d.run(query)
+    })
+    if query == ENDLESS_WRITE {
+      must(out_by(result) == "steps", "budget exhausted")
+    } else {
+      must(out_by(result).starts_with("failed:") && out_by(result).contains("UNIQUE"), "duplicate key")
+    }
+    must(count_t(db) == 1 && db.table_generation("other") > start, "rollback invalidates every table")
+    must(db.row_caches.length() == 0 && db.list_caches.length() == 0, "discard derived reads")
+  }
+  let start = db.table_generation("other")
+  match db.exec("BEGIN IMMEDIATE") { sql::SqlResult::Ok(_) => (); sql::SqlResult::Err(e) => panic(e.message) }
+  must(db.table_generation("other") == start, "begin")
+  match db.exec("ROLLBACK") { sql::SqlResult::Ok(_) => (); sql::SqlResult::Err(e) => panic(e.message) }
+  must(db.table_generation("other") > start, "even an empty rollback invalidates")
+  s.dispose()
+}
+
+test "a preempted step preserves only watches untouched throughout the step" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = kernel_db(s)
+  match db.exec("CREATE TABLE b (x INTEGER)") { sql::SqlResult::Ok(_) => (); sql::SqlResult::Err(e) => panic(e.message) }
+  let budget = sql::budget(steps=Some(30000L))
+  for action in ["unchanged", "register", "release", "finish", "edit", "gap"] {
+    let a = db.watch_table("a", "first", false)
+    let old = db.watch_table("b", "second", false)
+    let b = db.watch_table("b", "second", false)
+    let peer = db.watch_table("b", "peer", false)
+    let target = db.watch_table("t", "target", false)
+    let before = db.table_generation("a")
+    let start = db.table_generation("b")
+    if action == "gap" {
+      match db.run("INSERT INTO b (x) VALUES (1)") {
+        sql::SqlResult::Err(e) => panic(e.message)
+        sql::SqlResult::Ok(n) => must(n == 1, "unobserved insert")
+      }
+      must(db.table_generation("b") == start + 1L, "prior gap")
+    }
+    let result = db.within_step(budget, fn(d : sql::Sql) -> sql::SqlResult[Int] {
+      must(!old.finish(), "old callback cannot finish its replacement")
+      old.release()
+      match action {
+        "register" => { let _ = d.watch_table("b", "third", false) }
+        "release" => b.release()
+        "finish" => must(b.finish(), "finish live scope")
+        "edit" => must(d.edit_watch("b", "second").is_some(), "touch without DML")
+        _ => ()
+      }
+      d.run(ENDLESS_WRITE)
+    })
+    must(out_by(result) == "steps" && count_t(db) == 0, "rollback after target write")
+    must(!db.has_table_watch("t") && !target.finish(), "target table invalidated")
+    must(db.table_generation("a") == before + 1L && db.watched_since("a", "first", before).is_some(), "unrelated table survived")
+    let unchanged = action == "unchanged"
+    must(db.watched_since("b", "peer", start).is_some() == unchanged && db.has_table_watch("b") == unchanged, "scope change " + action)
+    if unchanged { must(b.finish(), "stale callback left replacement alone") }
+    a.release()
+    peer.release()
+    b.release()
+    must(!db.has_table_watch("a") && !db.has_table_watch("b"), "no scopes left")
+  }
+  s.dispose()
+}
+
+test "index definitions keep ordinary row watches on success and confirmed interruption" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = kernel_db(s)
+  match db.run("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<2048) INSERT INTO t(k,n) SELECT 'row' || x,x FROM seq") {
+    sql::SqlResult::Ok(n) => must(n == 2048, "seed rows")
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let create = "CREATE INDEX IF NOT EXISTS by_n ON t (n)"
+  for action in ["out", "create", "drop", "write", "error"] {
+    let before = db.table_generation("t")
+    let _ = db.watch_table("t", "rows", false)
+    let _ = db.watch_table("t", "once", true)
+    let schema_gen = db.table_generation("sqlite_master")
+    let _ = db.watch_table("sqlite_master", "schema", false)
+    db.row_caches.set("k", (before, Map::new()))
+    db.list_caches.set("l", (before, []))
+    let short = action == "out" || action == "write"
+    let b = sql::budget(steps=Some(if short { 5000L } else { 1000000L }))
+    s.ran.clear()
+    s.ran_steps.clear()
+    let result = db.within_step(b, fn(d : sql::Sql) -> sql::SqlResult[Unit] {
+      if action == "write" {
+        match d.run("DELETE FROM t WHERE k='row1'") {
+          sql::SqlResult::Ok(n) => must(n == 1, "write before index")
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        }
+      }
+      d.exec_index(match action {
+        "drop" => "DROP INDEX by_n"
+        "error" => "CREATE INDEX IF NOT EXISTS broken ON t (missing)"
+        _ => create
+      })
+    })
+    if short {
+      must(out_by(result) == "steps" && s.ran[s.ran.length() - 1] == create && s.ran_steps[s.ran_steps.length() - 1] >= 5000L, "index itself interrupted")
+    } else if action == "error" {
+      must(out_by(result).starts_with("failed:"), "missing column")
+    } else {
+      must(out_by(result) == "done", "committed definition")
+    }
+    must(db.confirmed_autocommit() && count_t(db) == 2048, "settled")
+    let exists = match db.all("SELECT 1 FROM sqlite_master WHERE name='by_n'") {
+      sql::SqlResult::Ok(rows) => rows.length() == 1
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
+    must(exists == (action == "create"), "schema " + action)
+    let ok = action != "write" && action != "error"
+    must(db.watched_since("t", "rows", before).is_some() == ok, "coverage " + action)
+    must(db.watched_since("t", "once", before).is_none() && db.watched_since("sqlite_master", "schema", schema_gen).is_none(), "one-shot and schema")
+    must(db.table_generation("t") == before + (if action == "write" { 3L } else if short || action == "error" { 2L } else { 1L }), "generations " + action)
+    if short || action == "error" { must(db.row_caches.length() == 0 && db.list_caches.length() == 0, "discard rolled back reads") }
+  }
+  s.dispose()
+}

@@ -20,7 +20,8 @@ import { type Entry, type Head, entryHash, signedBytes } from "../src/lock.ts";
 import { personOf } from "../src/personal-lock.ts";
 import { hex } from "../src/util.ts";
 import { CLOUD_WRITE_MS } from "../src/lock-pending.ts";
-import { ASKED_MS, bindPerson, fold, held, keepToPerson, onBoundPerson, pendingHeld, read, signerKnown, withBound } from "../src/views/lock.ts";
+import { vaultsView } from "../src/views/vault.ts";
+import { lockView, ASKED_MS, bindPerson, fold, held, keepToPerson, onBoundPerson, pendingHeld, read, signerKnown, withBound } from "../src/views/lock.ts";
 import { serveTrusted, tryOne } from "../src/views/pair.ts";
 import { call } from "./helpers.ts";
 import { ME, PHONE, genesis, grant, pipe, rig } from "./lock-rig.ts";
@@ -309,7 +310,7 @@ for (const cond of CONDITIONS) {
     const [trusted, phone] = await pipe();
     s.inner.runner.fork(serveTrusted(s.inner, NEW, ME, trusted));
     const hello = await s.run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [], kind: "app", label: "Pixel 9", sign_key: NEW_SIGNS, personal: { subs: ["s1"], key: NEW_KEY } }), phone.next()));
-    assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"] });
+    assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"], v: 2 });
     const code = (await prompts()).pairing.find((p: { device: string }) => p.device === NEW).code as string;
     cloudAs(s.r, cond.mode);
     s.st.say.silent = true;
@@ -408,7 +409,7 @@ test("a device approved face to face, stations and the cloud answering: one devi
   const [trusted, phone] = await pipe();
   s.inner.runner.fork(serveTrusted(s.inner, NEW, ME, trusted));
   const hello = await s.run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [], kind: "app", label: "Pixel 9", sign_key: NEW_SIGNS, personal: { subs: ["s1"], key: NEW_KEY } }), phone.next()));
-  assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"] });
+  assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"], v: 2 });
   const code = (await prompts()).pairing.find((p: { device: string }) => p.device === NEW).code as string;
   const posts = cloudCounting(s.r);
   const isIn = (e: Entry) => e.kind === "device" && (e.body as { id?: string }).id === NEW;
@@ -540,7 +541,7 @@ for (const how of ["down", "503"] as const) {
         const [trusted, phone] = await pipe();
         s.inner.runner.fork(serveTrusted(s.inner, NEW, ME, trusted));
         const hello = await s.run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [], kind: "app", label: "Pixel 9", sign_key: NEW_SIGNS, personal: { subs: ["s1"], key: NEW_KEY } }), phone.next()));
-        assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"] });
+        assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"], v: 2 });
         const code = (await prompts()).pairing.find((p: { device: string }) => p.device === NEW).code as string;
         approve = () => timedEffect(s, tryOne(s.inner, { id: ME, d: phone, workspaces: ["person:s1"] }, NEW, code));
       }
@@ -589,7 +590,7 @@ test("a person's lock: removal while station is silent commits via cloud CAS imm
   assert.deepEqual(s.personal.view("s1").pending, []);
 });
 
-test("legacy pre-CAS personal pending: head moved before drain -> marked failed and dismissed cleanly on both adbShare and lock topics", async () => {
+test("advancing a personal head never applies a stale offline removal", async () => {
   const s = await setUp();
   cloudAs(s.r, "all");
   // Seed a legacy pre-Wave-2 personal-lock pending entry on disk.
@@ -605,7 +606,6 @@ test("legacy pre-CAS personal pending: head moved before drain -> marked failed 
   const moved: Entry = { ...e, sig: { key, alg: "Ed25519", sig: hex(ed25519.sign(signedBytes(entryHash(e)), seed)) } };
   s.st.kept.person = [...pinned, moved];
   s.personCloud.entries = [...pinned, moved];
-  // Force reload from storage isn't needed if we test dismiss on failed rows via live state: verify legacy pending storage key is readable, and verify two sequential cloud-coordinated removals while station is silent succeed without pending!
   await s.run(s.personal.refresh("s1"));
   await s.r.host.time.pass(500);
   assert.equal(s.personal.entries("s1").length, pinned.length + 1);
@@ -637,7 +637,13 @@ test("a person's lock: two own devices taken off sequentially with station silen
   cloudAs(s.r, "all");
   s.st.say.silent = true;
   assert.equal((await timedCall(s.r, "adb.personalRemove", { sub: "s1", key: LAPTOP_KEY })).ok, true);
+  assert.equal(lockView(s.inner, "ws").own.devices.length, 2);
+  assert.equal(vaultsView(s.inner, "ws").ownDeviceCount, 2);
   assert.equal((await timedCall(s.r, "adb.personalRemove", { sub: "s1", key: TABLET_KEY })).ok, true);
+  const remaining = lockView(s.inner, "ws").own.devices;
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].mine, true);
+  assert.equal(vaultsView(s.inner, "ws").ownDeviceCount, 1);
   assert.deepEqual(s.personal.view("s1").pending, [], "zero pending");
   s.st.say.silent = false;
   await s.run(s.personal.refresh("s1"));
@@ -660,7 +666,7 @@ for (const said of ["with its key", "with no key"] as const) {
     const [trusted, phone] = await pipe();
     s.inner.runner.fork(serveTrusted(s.inner, NEW, ME, trusted));
     const hello = await s.run(Effect.andThen(phone.send({ t: "hello", v: 1, workspaces: [], kind: "app", label: "", sign_key: null, personal: { subs: ["s1"], later: true } }), phone.next()));
-    assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"] });
+    assert.deepEqual(hello, { t: "code", workspaces: ["person:s1"], v: 2 });
     const code = (await prompts()).pairing.find((p: { device: string }) => p.device === NEW).code as string;
     const later = said === "with its key" ? { label: "Pixel 9", sign_key: NEW_SIGNS, personal: { subs: ["s1"], key: NEW_KEY } } : { label: "Pixel 9" };
     const out = await s.run(Effect.result(tryOne(s.inner, { id: ME, d: phone, workspaces: ["person:s1"] }, NEW, code, Infinity, undefined, later)));

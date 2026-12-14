@@ -53,6 +53,11 @@ test("blackbox HTTP: mesh member-door hello admits valid JWT and refuses wrong w
     assert.ok(typeof badTok.helloReply.error === "string" && badTok.helloReply.error.length > 0);
 
     // 4. Untrusted signing key refusal: control stream gives error & closes, connection closes with credential_refused, logged once without client connected.
+    // (as the station's log says a line: `<time>  INFO mesh: <message>`, log.ts)
+    const ended = () => station.said().split("\n").filter((l) => / INFO mesh: connection ended error=/.test(l));
+    const endedLines = () => ended().length;
+    await given("the three refusals' connections ended", () => endedLines() === 3, station.err, 5000);
+    const endedBefore = endedLines();
     const untrusted = makeGrantKeysAndSigner();
     const epUntrusted = await bound();
     try {
@@ -65,7 +70,12 @@ test("blackbox HTTP: mesh member-door hello admits valid JWT and refuses wrong w
       assert.equal(await uReader.chunk(), null, "control stream must finish after refusal line");
       const closedReason = await uConn.closed();
       assert.match(String(closedReason), /credential_refused/, `expected credential_refused close reason, got ${closedReason}`);
-      await given("refusal connection ended logged", () => station.err().includes("connection ended error=credential_refused"), station.err, 5000);
+      // (counted in everything it said: the three refusals before already said `credential_refused` in its tail)
+      await given("refusal connection ended logged", () => endedLines() > endedBefore, station.err, 5000);
+      // Said once for this refusal (one line beside the three refusals' before it): never again as the station's stopping
+      // or as another close of the same connection.
+      assert.equal(endedLines(), endedBefore + 1, station.err());
+      assert.match(ended()[endedBefore]!, / INFO mesh: connection ended error=credential_refused(?:\s|$)/, station.err());
       assert.ok(!new RegExp(`client connected [^\\n]*device=${epUntrusted.id().slice(0, 12)}`).test(station.err()), "refused device must not log client connected");
     } finally {
       await epUntrusted.close();
@@ -96,7 +106,7 @@ test("blackbox HTTP: mesh member-door hello admits valid JWT and refuses wrong w
     okConn.close(0, "gone to the background");
     await given(
       "a device's connection ended line with device, trace, why, lasted",
-      () => new RegExp(`a device's connection ended device=${shortDev} trace=${TRACE} why=(?:gone to the background|closed) lasted=\\d+(?:\\s|$)`).test(station.err()),
+      () => new RegExp(`a device's connection ended device=${shortDev} trace=${TRACE} why=gone to the background lasted=\\d+(?:\\s|$)`).test(station.err()),
       station.err,
       5000,
     );

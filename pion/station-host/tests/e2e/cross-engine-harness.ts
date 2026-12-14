@@ -23,6 +23,7 @@ import { mbStationBinary } from "../../../../station/test/mb-harness.ts";
 import { loadMesh, type Connection, type Stream as MeshStream } from "../../../../station/src/mesh/native.ts";
 import { Reader } from "../../../../station/src/mesh/wire.ts";
 import { GrantKey } from "../../../../station/test/fake-control-plane.ts";
+import { psField } from "../../../../station/test/child-processes.ts";
 const { WebSocketServer } = createRequire(new URL("../../../../station/package.json", import.meta.url))("ws") as typeof import("ws");
 
 // (the reader Node runs, stillfail-pion; the Pion station itself, this host)
@@ -48,6 +49,7 @@ export const skip = binary === null ? "the station's reader (stillfail-pion) is 
   : false;
 
 export const mainTs = fileURLToPath(new URL("../../../../station/src/main.ts", import.meta.url));
+let nodeCache: string | undefined;
 
 // ── what a run leaves: its directories and processes, ended as the file ends ──
 export const dirs: string[] = [];
@@ -60,6 +62,7 @@ export const fresh = (what: string) => {
 export const children: ChildProcess[] = [];
 export const closers: (() => void)[] = [];
 export const alive = (pid: number) => {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -74,6 +77,7 @@ export function endAll(data: string) {
     try {
       const db = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 5000 });
       for (const { pgid } of db.prepare("SELECT pgid FROM jobs WHERE pgid IS NOT NULL").all() as { pgid: number }[]) {
+        if (!Number.isSafeInteger(pgid) || pgid <= 0) continue;
         try { process.kill(-pgid, "SIGKILL"); } catch {}
       }
       db.close();
@@ -91,8 +95,12 @@ export function endAll(data: string) {
     for (const f of readdirSync(runners).filter((n) => n.endsWith(".json"))) {
       try {
         const info = JSON.parse(readFileSync(join(runners, f), "utf8"));
-        try { process.kill(-info.pgid, "SIGKILL"); } catch {}
-        try { process.kill(info.runner, "SIGKILL"); } catch {}
+        if (Number.isSafeInteger(info.pgid) && info.pgid > 0) {
+          try { process.kill(-info.pgid, "SIGKILL"); } catch {}
+        }
+        if (Number.isSafeInteger(info.runner) && info.runner > 0) {
+          try { process.kill(info.runner, "SIGKILL"); } catch {}
+        }
       } catch {}
     }
   }
@@ -214,7 +222,9 @@ export async function controlPlane() {
 
 /// A fake Claude Code (stream-json in and out, /bin/sh and curl alone). Each prompt's text says what it does: a line
 /// `do: <name>` runs `$FAKE_SCRIPTS/<name>.sh` with the door's URL, its token, the thread it was asked in and its
-/// session's id (the script's calls written to `$FAKE_OUT`), and the turn ends with what it printed last.
+/// session's id (the script's calls written to `$FAKE_OUT`), and the turn ends with what it printed last. Each prompt is
+/// kept as `$FAKE_OUT/<session>-<k>-prompt.json`, `k` going on from the files a process before (the same `--resume`)
+/// left, made only where none is (`set -C`): what one process was given is never written over by the next.
 export function fakeClaude(dir: string) {
   const claude = `#!/bin/sh
 sid=""; cfg=""
@@ -225,9 +235,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
 say() { printf '%s\\n' "$1"; }
-n=0
+n=0; k=0
 while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
   n=$((n+1))
@@ -236,12 +246,13 @@ while IFS= read -r line; do
   if [ -n "$to" ]; then printf '%s' "$to" > "$FAKE_OUT/$sid-to"; else to=$(/bin/cat "$FAKE_OUT/$sid-to" 2>/dev/null); fi
   what=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*do: \\([a-z0-9_-]*\\).*/\\1/p')
   [ -n "$what" ] || what=nudge
-  printf '%s\n' "$line" > "$FAKE_OUT/$sid-$n-prompt.json"
+  k=$((k+1))
+  until ( set -C; printf '%s\n' "$line" > "$FAKE_OUT/$sid-$k-prompt.json" ) 2>/dev/null; do k=$((k+1)); done
   project=$(pwd -P | /usr/bin/sed 's/[^A-Za-z0-9]/-/g')
   /bin/mkdir -p "$CLAUDE_CONFIG_DIR/projects/$project"
   printf '{"type":"assistant","timestamp":"%s","isSidechain":false,"sessionId":"%s","message":{"id":"%s-%s-%s","model":"claude-sonnet-4-5","usage":{"input_tokens":100,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":1}}}\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$sid" "$FAKE_STATION" "$sid" "$n" >> "$CLAUDE_CONFIG_DIR/projects/$project/$sid.jsonl"
   if [ -f "$FAKE_SCRIPTS/$what.sh" ]; then
-    URL="$url" TO="$to" SID="$sid" N="$n" /bin/sh "$FAKE_SCRIPTS/$what.sh" > "$FAKE_OUT/$sid-$n-$what.out" 2>&1
+    URL="$url" TO="$to" SID="$sid" N="$k" /bin/sh "$FAKE_SCRIPTS/$what.sh" > "$FAKE_OUT/$sid-$k-$what.out" 2>&1
     printf '%s\\n' "$what" >> "$FAKE_OUT/$sid-done"
   else
     printf 'none\\n' >> "$FAKE_OUT/$sid-done"
@@ -396,8 +407,15 @@ export class Twins {
     writeFileSync(join(app, "BUILD"), "9700\n");
     // (Node's reader given to Node alone, as main.js runs: the launcher takes STILLFAIL_PION_READER for a mesh front's
     // program, and these stations bind their mesh each of their own)
-    if (kind === "node") writeFileSync(join(app, "station", "main.js"), `process.env.STILLFAIL_PION_READER = ${JSON.stringify(binary)};\nawait import(${JSON.stringify(pathToFileURL(mainTs).href)});\n`);
-    else rmSync(join(app, "station", "main.js"), { force: true });
+    if (kind === "node") {
+      // Each launch starts a fresh Node process. Only the compile cache is shared within this test file.
+      nodeCache ??= fresh("node-cache");
+      writeFileSync(join(app, "station", "main.js"), `import { enableCompileCache } from "node:module";
+process.env.STILLFAIL_PION_READER = ${JSON.stringify(binary)};
+enableCompileCache(${JSON.stringify(nodeCache)});
+await import(${JSON.stringify(pathToFileURL(mainTs).href)});
+`);
+    } else rmSync(join(app, "station", "main.js"), { force: true });
   }
 
   /// `o.peer`: a peer of the others' (a move's), its mesh bound on `127.0.0.1:0` and announced via `wirePeers()`, and
@@ -526,7 +544,8 @@ export type Made = { key: string; thread: number };
 
 /// A message to the session: its agent's turn runs `do` (a script of the fake's), and the answers of its
 /// MCP calls are read back once that turn has ended.
-export async function turn(twins: Twins, made: Made[], name: string, calls: [string, string][], ended: (s: Station, m: Made) => boolean | Promise<boolean> = () => true, idempotencyKey?: string) {
+export async function turn(twins: Twins, made: Made[], name: string, calls: [string, string][], ended: (s: Station, m: Made) => boolean | Promise<boolean> = () => true,
+  send?: string | ((s: Station, thread: number) => Promise<Answer>)) {
   writeFileSync(join(twins.scripts, `${name}.sh`), script(calls));
   const answers: Record<string, any>[] = [];
   for (const [i, s] of twins.stations.entries()) {
@@ -541,7 +560,8 @@ export async function turn(twins: Twins, made: Made[], name: string, calls: [str
     };
     const times = () => done().filter((x) => x === name).length;
     const before = times();
-    const sent = await s.ask("POST", `/threads/${m.thread}/messages`, { text: `do: ${name}` }, idempotencyKey ? { "idempotency-key": idempotencyKey } : {});
+    const sent = typeof send === "function" ? await send(s, m.thread)
+      : await s.ask("POST", `/threads/${m.thread}/messages`, { text: `do: ${name}` }, send ? { "idempotency-key": send } : {});
     assert.ok(sent.status >= 200 && sent.status < 300, `${s.kind}: ${sent.text}; ${s.tail()}`);
     await until(`${s.kind}: the turn of ${name} ran its script`, () => times() > before, s.tail);
     await until(`${s.kind}: the turn of ${name} ended with a state`, () => settled(s, m.key) && ended(s, m), s.tail);
@@ -605,7 +625,7 @@ export async function events(s: Station, since?: string) {
 }
 
 /// The process serving a station now, as `ps` names its command.
-export const commandOf = (pid: number) => spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim();
+export const commandOf = (pid: number) => psField(pid, "command");
 
 /// Simple HTTP GET helper for verifying admin/MCP loopback ports bound on inherited launcher fds 3 & 4.
 export function httpGet(port: number, path: string): Promise<{ status: number; body: string }> {

@@ -8,12 +8,11 @@
 import { Effect } from "effect";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { jsonResponse, type FakeHost } from "../src/testing.ts";
+import { type FakeHost } from "../src/testing.ts";
 import { PUSH_KEY } from "../src/attention.ts";
 import { Core } from "../src/core.ts";
-import { SqlError, type SqlValue } from "../src/host.ts";
-import { answers, call, subscribe } from "./helpers.ts";
-import { started, stationLater, stationReplies, status } from "./station-fixture.ts";
+import { answers, call } from "./helpers.ts";
+import { started, stationReplies } from "./station-fixture.ts";
 
 /// The requests to the cloud since `from`, as "METHOD /path" → how many.
 function asked(host: FakeHost, from: number): Record<string, number> {
@@ -70,8 +69,8 @@ test("what a device asks the cloud for: a change another device made, one it mad
   const counts = {
     // (i) Another device's: its lock alone moved on (an entry a station took, which a device brought the cloud).
     otherLock: await count(s, () => event({ type: "workspace", id: "ws", lock: { head: { seq: 1, hash: "ab".repeat(32), genesis: "cd".repeat(32) }, locked: true } })),
-    // (i) An app from before asked to be let in, or that ask was dropped (cloud directory.ts `requestLock`): nothing
-    // this device holds or shows of the workspace says those asks.
+    // (i) A newcomer asked to be let in, or that ask was dropped (cloud directory.ts `requestLock`): of this owner's
+    // device, in safe mode now, those asks alone read (views/lock-newcomers.ts), nothing else of the workspace.
     otherRequest: await count(s, () => event({ type: "workspace", id: "ws", requests: true })),
     // (i) A member taken out by another device: the account's list (how many are in it) and the workspace changed.
     otherRoster: await count(s, () => (event({ type: "workspaces" }), event({ type: "workspace", id: "ws" }))),
@@ -91,7 +90,7 @@ test("what a device asks the cloud for: a change another device made, one it mad
   console.log(`COUNTS ${JSON.stringify(counts)}`);
   // (the lock itself read of the cloud: this workspace's station keeps none, as one from before, views/lock.ts)
   assert.deepEqual(counts.otherLock, { "GET /v1/workspaces/ws/lock?after=-1": 1 }, "a lock moved on: the view in place, the lock read where it is kept");
-  assert.deepEqual(counts.otherRequest, {}, "an ask to be let in of an app from before: nothing read");
+  assert.deepEqual(counts.otherRequest, { "GET /v1/workspaces/ws/lock/requests": 1 }, "an ask to be let in: those asks alone, once");
   assert.deepEqual(counts.otherRoster, { "GET /v1/me": 1, "GET /v1/workspaces/ws": 1 }, "the list and the workspace, each once");
   assert.deepEqual(counts.ownRoster, { "PATCH /v1/workspaces/ws/members/s2": 1, "GET /v1/workspaces/ws": 1 }, "the write, and the workspace as its event says");
   assert.deepEqual(counts.ownAdded, { "POST /v1/workspaces/ws/members": 1, "GET /v1/workspaces/ws": 2 }, "the write, that workspace read before it answers, and again as its event says: never the account, the other workspace or the sign-ins");
@@ -197,33 +196,33 @@ test("a device's dials at once ask the cloud for its credential once", async () 
   s.core.close();
 });
 
-test("an account its `/v1/me` says is no operator reads no operator's lists as its socket opens; one a cloud from before says nothing of, as before", async () => {
+test("opening the events socket never probes /v1/admin/* regardless of /v1/me operator flags", async () => {
   const opened = async (me: Record<string, unknown> | undefined) => {
     const s = await started(undefined, 0, undefined, (x) => {
       x.cloud.me = me;
     });
     await s.host.time.pass(5_000, 100);
-    const asked = s.host.requests.filter((r) => r.url.startsWith("https://stillfail.test/v1/admin/")).length;
+    const reads = adminReads(asked(s.host, 0));
     s.core.close();
-    return asked;
+    return reads;
   };
   const none = await opened({ operator: false });
   const before = await opened(undefined);
-  console.log(`OPERATOR none ${none}, before ${before}`);
-  assert.equal(none, 0, "no operator: nothing of /v1/admin asked");
-  assert.ok(before >= 1, "a cloud from before: /v1/admin/me asked as before");
+  const flagged = await opened({ operator: true });
+  assert.deepEqual(none, {});
+  assert.deepEqual(before, {});
+  assert.deepEqual(flagged, {});
 });
 
 /// A device signed in on an operator's console (the cloud's own origin for it: sign-in, `/v1/me`, `/v1/events` and
-/// `/v1/admin/*` alone), or, `console` false, in the app as before, at rest; the operator's lists answered.
-async function operator(onConsole: boolean, adminMe: () => unknown = () => ({ operator: true })) {
+/// `/v1/admin/*` alone), or, `console` false, in the app as before, at rest.
+async function operator(onConsole: boolean) {
   const s = await started(undefined, 0, undefined, (x) => {
     x.cloud.me = { operator: true, ...(onConsole ? { console: true } : {}) };
     x.cloud.more = [{ id: "w1", name: "日常", role: "owner", members: [] }];
     x.host.store(PUSH_KEY, { registration: { kind: "fcm", token: "t" }, with: [], lang: null });
     stationReplies(x.host, (req) => {
       const path = req.url.replace("https://stillfail.test", "");
-      if (req.method === "GET" && path === "/v1/admin/me") return adminMe();
       if (req.method === "GET" && path.startsWith("/v1/admin/")) return { items: [] };
       if (req.method === "POST" && path.startsWith("/v1/admin/")) return { ok: true };
       return undefined;
@@ -238,11 +237,12 @@ async function operator(onConsole: boolean, adminMe: () => unknown = () => ({ op
 /// Whether `counts` has a request to a path that starts so.
 const any = (counts: Record<string, number>, prefix: string) => Object.keys(counts).some((k) => k.startsWith(prefix));
 
-test("an operator at startup and on reconnect reads only admin identity without an admin view", async () => {
+test("startup, reconnect, and admin events never request /v1/admin/* while console origin skips workspace reads", async () => {
   const app = await operator(false);
   app.s.core.close();
   const con = await operator(true);
   const reconnect = await count(con.s, () => con.s.host.socketClose("/v1/events"));
+  const events = await count(con.s, () => con.s.host.socketSend("/v1/events", JSON.stringify({ type: "admin", lists: ["users"] })));
   assert.ok(con.s.host.sockets.length > 1);
   con.s.core.close();
   console.log(`APP ${JSON.stringify(app.opened)}`);
@@ -252,276 +252,38 @@ test("an operator at startup and on reconnect reads only admin identity without 
   assert.ok(any(app.opened, "GET /v1/auth/sessions"), "the app reads its sign-ins");
   assert.ok(any(app.opened, "POST /v1/push"), "the app gives its push registration");
   for (const route of ["GET /v1/workspaces/", "POST /v1/workspaces/", "GET /v1/auth/sessions", "POST /v1/push"]) assert.ok(!any(con.opened, route), `the console asks no ${route}`);
-  assert.deepEqual(adminReads(app.opened), { "GET /v1/admin/me": 1 });
-  assert.deepEqual(adminReads(con.opened), { "GET /v1/admin/me": 1 });
-  assert.deepEqual(adminReads(reconnect), { "GET /v1/admin/me": 1 });
+  assert.deepEqual(adminReads(app.opened), {});
+  assert.deepEqual(adminReads(con.opened), {});
+  assert.deepEqual(adminReads(reconnect), {});
+  assert.deepEqual(adminReads(events), {});
 });
 
 function adminReads(counts: Record<string, number>): Record<string, number> {
-  return Object.fromEntries(Object.entries(counts).filter(([k]) => k.startsWith("GET /v1/admin/")));
+  return Object.fromEntries(Object.entries(counts).filter(([k]) => k.includes(" /v1/admin/")));
 }
 
-test("an operator restart with lists in SQLite reads only admin identity", async () => {
-  const { s } = await operator(true);
-  const ui = s.core.connect();
-  await count(s, () => subscribe(s.core, ui, 1, { topic: "adminOverview", account: "s1" }));
+// Older clients persisted these lists. Core now clears them without probing /v1/admin/me.
+const old = ["admin/users", "admin/workspaces", "admin/invite-codes", "admin/feedback"];
+
+test("restarting or adopting a DB clears legacy admin/* docs without probing /v1/admin/*", async () => {
+  const { s } = await operator(false);
+  const db = s.core.inner.data.db("s1")!;
+  for (const key of [...old, "kept"]) assert.ok(db.putAccountDoc(key, { items: [] }, 123, null));
   await s.core.close();
   const from = s.host.requests.length;
   const restarted = await Core.create(s.host, { clock: s.host.time.clock });
   try {
-    assert.notEqual(restarted.inner.data.shared({ topic: "admin", account: "s1", list: "users" }), undefined);
     await s.host.time.pass(5_000, 100);
-    assert.deepEqual(adminReads(asked(s.host, from)), { "GET /v1/admin/me": 1 });
+    const db2 = restarted.inner.data.db("s1")!;
+    for (const key of old) assert.equal(db2.accountDoc(key), undefined);
+    assert.deepEqual(db2.accountDoc("kept"), { items: [] });
+    assert.deepEqual(adminReads(asked(s.host, from)), {});
+    // A database published later gets the same cleanup in adoptDb.
+    assert.ok(db2.putAccountDoc("admin/users", { users: [] }, 123, null));
+    restarted.inner.cloudSync.adoptDb(db2);
+    assert.equal(db2.accountDoc("admin/users"), undefined);
+    assert.deepEqual(db2.accountDoc("kept"), { items: [] });
   } finally {
     await restarted.close();
   }
-});
-
-test("overlapping admin view subscriptions share only the lists they need", async () => {
-  const { s } = await operator(true);
-  try {
-    const ui = s.core.connect();
-    const users = Promise.withResolvers<ReturnType<typeof jsonResponse>>();
-    stationLater(s.host, (req) => req.url.endsWith("/v1/admin/users") ? users.promise : undefined);
-    const detail = await count(s, () => subscribe(s.core, ui, 1, { topic: "adminItem", account: "s1", list: "users", id: "u1" }));
-    assert.deepEqual(adminReads(detail), { "GET /v1/admin/users": 1, "GET /v1/admin/workspaces": 1, "GET /v1/admin/invite-codes": 1 });
-    const overlapping = await count(s, () => subscribe(s.core, ui, 2, { topic: "adminList", account: "s1", list: "users" }));
-    assert.deepEqual(adminReads(overlapping), {});
-    users.resolve(jsonResponse(200, { users: [] }));
-    await s.host.settle();
-    const overview = await count(s, () => subscribe(s.core, ui, 3, { topic: "adminOverview", account: "s1" }));
-    assert.deepEqual(adminReads(overview), { "GET /v1/admin/feedback": 1 });
-  } finally {
-    s.core.close();
-  }
-});
-
-test("changing an admin list query shares a download that is already in flight", async () => {
-  const { s } = await operator(true);
-  try {
-    const ui = s.core.connect();
-    const users = Promise.withResolvers<ReturnType<typeof jsonResponse>>();
-    stationLater(s.host, (req) => req.url.endsWith("/v1/admin/users") ? users.promise : undefined);
-    const list = { topic: "adminList", account: "s1", list: "users" };
-    const first = await count(s, () => subscribe(s.core, ui, 1, list));
-    assert.deepEqual(adminReads(first), { "GET /v1/admin/users": 1 });
-    const changed = await count(s, () => {
-      s.core.receive(ui, { kind: "unsubscribe", id: 1, unsubscribe: true });
-      subscribe(s.core, ui, 2, { ...list, query: "lin", sort: "new", limit: 100 });
-    });
-    assert.deepEqual(adminReads(changed), {});
-    users.resolve(jsonResponse(200, { users: [{ sub: "u1", email: "lin@example.com" }] }));
-    await s.host.settle();
-    assert.deepEqual(s.core.inner.data.shared({ topic: "admin", account: "s1", list: "users" }), {
-      users: [{ sub: "u1", email: "lin@example.com" }],
-    });
-    assert.equal(s.core.inner.cloudSync.needsAdminList("s1", "users"), false);
-  } finally {
-    await s.core.close();
-  }
-});
-
-for (const phase of ["statement", "commit"] as const) {
-  test(`an admin list stays dirty when SQLite fails the ${phase}`, async (t) => {
-    const { s } = await operator(true);
-    try {
-      const ui = s.core.connect();
-      const db = s.core.inner.data.db("s1")!;
-      const run = db.sql.run.bind(db.sql);
-      const exec = db.sql.exec.bind(db.sql);
-      let failCommit = false;
-      const diskFull = () => new SqlError("disk full", "full");
-      const write = t.mock.method(db.sql, "run", (sql: string, params?: readonly SqlValue[]) => {
-        if (sql.startsWith("INSERT INTO account_doc") && params?.[0] === "admin/users") {
-          if (phase === "statement") throw diskFull();
-          failCommit = true;
-        }
-        return run(sql, params);
-      });
-      const commit = t.mock.method(db.sql, "exec", (sql: string) => {
-        if (sql === "COMMIT" && failCommit) {
-          failCommit = false;
-          throw diskFull();
-        }
-        exec(sql);
-      });
-      const topic = { topic: "admin", account: "s1", list: "users" };
-      const view = { ...topic, topic: "adminList" };
-      const failed = await count(s, () => subscribe(s.core, ui, 1, view));
-      assert.deepEqual(adminReads(failed), { "GET /v1/admin/users": 1 });
-      assert.equal(s.core.inner.data.shared(topic), undefined);
-      write.mock.restore();
-      commit.mock.restore();
-      const reopened = await count(s, () => {
-        s.core.receive(ui, { kind: "unsubscribe", id: 1, unsubscribe: true });
-        subscribe(s.core, ui, 2, view);
-      });
-      assert.deepEqual(adminReads(reopened), { "GET /v1/admin/users": 1 });
-      assert.notEqual(s.core.inner.data.shared(topic), undefined);
-    } finally {
-      await s.core.close();
-    }
-  });
-}
-
-test("a download that fails after its admin view closes does not retry in the background", async () => {
-  const { s } = await operator(true);
-  try {
-    const ui = s.core.connect();
-    const users = Promise.withResolvers<ReturnType<typeof jsonResponse>>();
-    stationLater(s.host, (req) => req.url.endsWith("/v1/admin/users") ? users.promise : undefined);
-    const view = { topic: "adminList", account: "s1", list: "users" };
-    const first = await count(s, () => subscribe(s.core, ui, 1, view));
-    assert.deepEqual(adminReads(first), { "GET /v1/admin/users": 1 });
-    const closed = await count(s, () => {
-      s.core.receive(ui, { kind: "unsubscribe", id: 1, unsubscribe: true });
-      users.resolve(jsonResponse(503, { error: "unavailable" }));
-    });
-    assert.deepEqual(adminReads(closed), {});
-    stationLater(s.host, () => undefined);
-    const reopened = await count(s, () => subscribe(s.core, ui, 2, view));
-    assert.deepEqual(adminReads(reopened), { "GET /v1/admin/users": 1 });
-  } finally {
-    await s.core.close();
-  }
-});
-
-test("closed admin views defer event and write invalidations until they reopen", async () => {
-  const { s } = await operator(true);
-  try {
-    const ui = s.core.connect();
-    const feedback = { topic: "adminList", account: "s1", list: "feedback" };
-    const codes = { topic: "adminList", account: "s1", list: "invite-codes" };
-    await count(s, () => {
-      subscribe(s.core, ui, 1, feedback);
-      subscribe(s.core, ui, 2, codes);
-    });
-    const closed = await count(s, async () => {
-      s.core.receive(ui, { kind: "unsubscribe", id: 1, unsubscribe: true });
-      s.core.receive(ui, { kind: "unsubscribe", id: 2, unsubscribe: true });
-      s.host.socketSend("/v1/events", JSON.stringify({ type: "admin", lists: ["feedback"] }));
-      await answered(s, ui, 3, "admin.revokeCode", { account: "s1", code: "C1" });
-    });
-    assert.deepEqual(closed, { "POST /v1/admin/invite-codes/C1/revoke": 1 });
-    const reopened = await count(s, () => {
-      subscribe(s.core, ui, 4, feedback);
-      subscribe(s.core, ui, 5, codes);
-    });
-    assert.deepEqual(adminReads(reopened), { "GET /v1/admin/feedback": 1, "GET /v1/admin/invite-codes": 1 });
-    const clean = await count(s, () => {
-      s.core.receive(ui, { kind: "unsubscribe", id: 4, unsubscribe: true });
-      subscribe(s.core, ui, 6, feedback);
-    });
-    assert.deepEqual(adminReads(clean), {});
-  } finally {
-    s.core.close();
-  }
-});
-
-for (const [reason, denial] of [["403", status(403, { error: "forbidden" })], ["operator: false", { operator: false }]] as const) {
-  test(`loss of operator access on reconnect (${reason}) clears all four cached lists`, async () => {
-    let allowed = true;
-    const { s } = await operator(true, () => allowed ? { operator: true } : denial);
-    try {
-      const ui = s.core.connect();
-      await count(s, () => subscribe(s.core, ui, 1, { topic: "adminOverview", account: "s1" }));
-      const cached = ["users", "workspaces", "invite-codes", "feedback"].map((list) => ({ topic: "admin", account: "s1", list }));
-      for (const topic of cached) assert.notEqual(s.core.inner.data.shared(topic), undefined);
-      allowed = false;
-      const revoked = await count(s, () => s.host.socketClose("/v1/events"));
-      assert.deepEqual(adminReads(revoked), { "GET /v1/admin/me": 1 });
-      for (const topic of cached) assert.equal(s.core.inner.data.shared(topic), undefined);
-    } finally {
-      s.core.close();
-    }
-  });
-}
-
-test("the console can observe operator access and revocation without opening a list", async () => {
-  let allowed = true;
-  const { s } = await operator(true, () => allowed ? { operator: true } : status(403, { error: "forbidden" }));
-  try {
-    const ui = s.core.connect();
-    const from = s.host.requests.length;
-    s.core.receiveRaw(ui, { id: 1, subscribe: { topic: "admin", account: "s1", list: "me" } });
-    await s.host.settle();
-    assert.ok(s.host.takeEmitted().some(([, m]) => m.id === 1 && "value" in m && (m.value as { operator: boolean }).operator));
-    allowed = false;
-    await count(s, () => s.host.socketClose("/v1/events"));
-    assert.ok(s.host.takeEmitted().some(([, m]) => m.id === 1 && "error" in m && m.error.status === 403));
-    assert.deepEqual(adminReads(asked(s.host, from)), { "GET /v1/admin/me": 1 });
-  } finally {
-    await s.core.close();
-  }
-});
-
-test("an admin list response already in flight cannot restore revoked data", async () => {
-  let allowed = true;
-  const { s } = await operator(true, () => allowed ? { operator: true } : status(403, { error: "forbidden" }));
-  try {
-    const ui = s.core.connect();
-    const users = { topic: "admin", account: "s1", list: "users" };
-    await count(s, () => subscribe(s.core, ui, 1, { topic: "adminList", account: "s1", list: "users" }));
-    assert.notEqual(s.core.inner.data.shared(users), undefined);
-    const late = Promise.withResolvers<ReturnType<typeof jsonResponse>>();
-    stationLater(s.host, (req) => req.url.endsWith("/v1/admin/users") ? late.promise : undefined);
-    const inFlight = await count(s, () => s.host.socketSend("/v1/events", JSON.stringify({ type: "admin", lists: ["users"] })));
-    assert.deepEqual(adminReads(inFlight), { "GET /v1/admin/users": 1 });
-    allowed = false;
-    const revoked = await count(s, () => call(s.core, ui, 2, "admin.me", { account: "s1" }));
-    assert.deepEqual(adminReads(revoked), { "GET /v1/admin/me": 1 });
-    assert.equal(s.core.inner.data.shared(users), undefined);
-    late.resolve(jsonResponse(200, { users: [{ sub: "u1", email: "lin@example.com" }] }));
-    await s.host.settle();
-    assert.equal(s.core.inner.data.shared(users), undefined);
-  } finally {
-    s.core.close();
-  }
-});
-
-test("an `admin` event reads again the operator's lists it names, alone", async () => {
-  const { s } = await operator(true);
-  const ui = s.core.connect();
-  await count(s, () => subscribe(s.core, ui, 1, { topic: "adminOverview", account: "s1" }));
-  const event = (e: unknown) => s.host.socketSend("/v1/events", JSON.stringify(e));
-  const feedback = await count(s, () => event({ type: "admin", lists: ["feedback"] }));
-  const all = await count(s, () => event({ type: "admin" }));
-  // (a workspace's events are not read on the console: its origin serves none of them)
-  const told = await count(s, () => (event({ type: "workspace", id: "w1" }), event({ type: "workspaces" }), event({ type: "feedback", workspace: "w1" })));
-  console.log(`ADMIN EVENT ${JSON.stringify({ feedback, all, told })}`);
-  assert.deepEqual(feedback, { "GET /v1/admin/feedback": 1 });
-  assert.deepEqual(all, { "GET /v1/admin/users": 1, "GET /v1/admin/workspaces": 1, "GET /v1/admin/invite-codes": 1, "GET /v1/admin/feedback": 1 });
-  assert.deepEqual(told, {});
-  s.core.close();
-});
-
-test("an operator's write reads again the lists it changed, alone", async () => {
-  const { s } = await operator(true);
-  const ui = s.core.connect();
-  await count(s, () => subscribe(s.core, ui, 4, { topic: "adminOverview", account: "s1" }));
-  const status = await count(s, () => answered(s, ui, 1, "admin.feedbackStatus", { account: "s1", id: "F1", status: "done" }));
-  const mayCreate = await count(s, () => answered(s, ui, 2, "admin.setMayCreate", { account: "s1", user: "u1", on: true }));
-  const code = await count(s, () => answered(s, ui, 3, "admin.revokeCode", { account: "s1", code: "C1" }));
-  console.log(`ADMIN WRITE ${JSON.stringify({ status, mayCreate, code })}`);
-  assert.deepEqual(status, { "POST /v1/admin/feedback/F1/status": 1, "GET /v1/admin/feedback": 1 });
-  assert.deepEqual(mayCreate, { "POST /v1/admin/users/u1/may-create": 1, "GET /v1/admin/users": 1, "GET /v1/admin/workspaces": 1 });
-  assert.deepEqual(code, { "POST /v1/admin/invite-codes/C1/revoke": 1, "GET /v1/admin/invite-codes": 1 });
-  s.core.close();
-});
-
-test("which of an operator's lists a write changes", async () => {
-  // (imported here: the rest of the file runs on a core from before this, to see its tests fail there)
-  const { ADMIN_LISTS, adminListsForWrite } = await import("../src/sync/cloud.ts");
-  assert.deepEqual(adminListsForWrite("/v1/admin/me"), []);
-  assert.deepEqual(adminListsForWrite("/v1/admin/keys"), []);
-  assert.deepEqual(adminListsForWrite("/v1/admin/keys/ak_1/revoke"), []);
-  assert.deepEqual(adminListsForWrite("/v1/admin/hub"), []);
-  assert.deepEqual(adminListsForWrite("/v1/admin/hub/rotate-key"), []);
-  assert.deepEqual(adminListsForWrite("/v1/admin/feedback/F1/status"), ["feedback"]);
-  assert.deepEqual(adminListsForWrite("/v1/admin/invite-codes"), ["invite-codes"]);
-  assert.deepEqual(adminListsForWrite("/v1/admin/pending/remove"), ["users", "workspaces"]);
-  assert.deepEqual(adminListsForWrite("/v1/admin/users/u1/beta"), ["users"]);
-  assert.deepEqual(adminListsForWrite("/v1/admin/users/u1/may-create"), ["users", "workspaces"]);
-  assert.deepEqual(adminListsForWrite("/v1/admin/workspaces/w1/limits"), ["workspaces", "users"]);
-  assert.deepEqual(adminListsForWrite("/v1/admin/somewhere-new"), ADMIN_LISTS);
 });

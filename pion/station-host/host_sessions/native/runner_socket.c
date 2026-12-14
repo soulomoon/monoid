@@ -983,6 +983,7 @@ int host_agy_changed(int fd) {
 #include <spawn.h>
 extern char **environ;
 #else
+#include <pthread.h>
 static void close_inherited_fds_from_3(void) {
     DIR *d = opendir("/proc/self/fd");
     if (d != NULL) {
@@ -1006,6 +1007,38 @@ static void close_inherited_fds_from_3(void) {
 }
 #endif
 
+/* The machine held awake for as long as this process lives, never longer (platform/unix.ts `holdAwake`): on Linux
+ * systemd-inhibit around a `cat` of a pipe whose one writer is this process, so however it ends (stopped, a crash, a
+ * SIGKILL, the actor watch ending it) the pipe closes, `cat` ends and the inhibitor with it; on macOS caffeinate
+ * waiting on this process (-w). Before, a station that ended without its stop left a `sleep 86400` (Linux) or a
+ * caffeinate with no end (macOS) holding the machine, one more for each such end. */
+#ifndef __APPLE__
+#define AWAKE_PIPES_MOST 8
+static pthread_mutex_t awake_pipes_lock = PTHREAD_MUTEX_INITIALIZER;
+static int awake_pipe_pid[AWAKE_PIPES_MOST];
+static int awake_pipe_fd[AWAKE_PIPES_MOST];
+
+static int awake_pipe_keep(int pid, int fd) {
+    int kept = 0;
+    pthread_mutex_lock(&awake_pipes_lock);
+    for (int i = 0; i < AWAKE_PIPES_MOST; i++) {
+        if (awake_pipe_pid[i] <= 0) { awake_pipe_pid[i] = pid; awake_pipe_fd[i] = fd; kept = 1; break; }
+    }
+    pthread_mutex_unlock(&awake_pipes_lock);
+    return kept;
+}
+
+static void awake_pipe_close(int pid) {
+    int fd = -1;
+    pthread_mutex_lock(&awake_pipes_lock);
+    for (int i = 0; i < AWAKE_PIPES_MOST; i++) {
+        if (awake_pipe_pid[i] == pid) { fd = awake_pipe_fd[i]; awake_pipe_pid[i] = 0; awake_pipe_fd[i] = -1; break; }
+    }
+    pthread_mutex_unlock(&awake_pipes_lock);
+    if (fd >= 0) close(fd);
+}
+#endif
+
 int host_awake_spawn(int use_systemd) {
 #ifdef __APPLE__
     posix_spawn_file_actions_t fa;
@@ -1025,10 +1058,12 @@ int host_awake_spawn(int use_systemd) {
     pid_t pid = -1;
     if (rc == 0) {
         if (use_systemd) {
-            char *argv[] = { "systemd-inhibit", "--what=idle", "--who=still.fail", "--why=agents", "--mode=block", "sleep", "86400", NULL };
-            rc = posix_spawnp(&pid, "systemd-inhibit", &fa, &attr, argv, environ);
+            /* (no systemd on macOS: a pipe is Linux's way, kept to one place) */
+            rc = -1;
         } else {
-            char *argv[] = { "caffeinate", "-i", NULL };
+            char self[24];
+            snprintf(self, sizeof self, "%d", (int)getpid());
+            char *argv[] = { "caffeinate", "-i", "-w", self, NULL };
             rc = posix_spawnp(&pid, "caffeinate", &fa, &attr, argv, environ);
         }
     }
@@ -1036,29 +1071,37 @@ int host_awake_spawn(int use_systemd) {
     posix_spawn_file_actions_destroy(&fa);
     return rc == 0 ? (int)pid : -1;
 #else
+    if (!use_systemd) return -1;
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
     if (pid == 0) {
         setsid();
         sigset_t empty;
         sigemptyset(&empty);
         sigprocmask(SIG_SETMASK, &empty, NULL);
+        /* (the pipe's reader as stdin, kept over exec: dup2 onto itself would leave it close-on-exec) */
+        if (fds[0] == 0 ? fcntl(0, F_SETFD, 0) != 0 : dup2(fds[0], 0) != 0) _exit(127);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
-            dup2(devnull, 0);
             dup2(devnull, 1);
             dup2(devnull, 2);
             if (devnull > 2) close(devnull);
         }
         close_inherited_fds_from_3();
-        if (use_systemd) {
-            char *argv[] = { "systemd-inhibit", "--what=idle", "--who=still.fail", "--why=agents", "--mode=block", "sleep", "86400", NULL };
-            execvp("systemd-inhibit", argv);
-        } else {
-            char *argv[] = { "caffeinate", "-i", NULL };
-            execvp("caffeinate", argv);
-        }
+        char *argv[] = { "systemd-inhibit", "--what=idle:sleep", "--who=still.fail", "--why=still.fail agents are working", "--mode=block", "cat", NULL };
+        execvp("systemd-inhibit", argv);
         _exit(127);
+    }
+    close(fds[0]);
+    if (!awake_pipe_keep((int)pid, fds[1])) {
+        /* (more holders than kept: this one ends at once rather than outlive the process) */
+        close(fds[1]);
     }
     return (int)pid;
 #endif
@@ -1066,6 +1109,9 @@ int host_awake_spawn(int use_systemd) {
 
 void host_awake_release(int pid) {
     if (pid <= 0) return;
+#ifndef __APPLE__
+    awake_pipe_close(pid);
+#endif
     kill(-pid, SIGTERM);
     kill(pid, SIGTERM);
     for (int i = 0; i < 40; i++) {

@@ -45,6 +45,7 @@ import { get, hex, isObject, parseJson, sha256 } from "../util.ts";
 
 type AskCall = Extract<PluginCall, { kind: "inspectAsk" | "approveInstall" | "rejectInstall" }>;
 import { type ModuleKeep, modulesOf, pruneWorkspace, runModule } from "./plugin-module.ts";
+import { installStt, runSttOf } from "./plugin-stt.ts";
 import { askPerson, held, ownerKeysHere, ownerSignerHere, signsAs } from "./lock.ts";
 import { type PluginCall, missing } from "../plugin-parse.ts";
 import { type AskRow, MAX_CHUNK, MAX_MANIFEST_BYTES, MAX_MODULE_BYTES, approvedRegistry, askRowOf, entryPayload, manifestIsAsked, pieceOk, signedOk, withApproval } from "../plugin-asks.ts";
@@ -211,6 +212,8 @@ export type PluginsEnv = {
   hold(address: string, read: PluginsRead, gen: number): void;
   /// What this device keeps of plugins' modules (`plugin.module`).
   modules: ModuleKeep;
+  /// A speech-to-text session's call (views/plugin-stt.ts; tests of the rest give none).
+  stt?: (c: Extract<PluginCall, { kind: "sttStart" | "sttAudio" | "sttEnd" }>) => Effect.Effect<unknown, CoreError>;
 };
 
 const stale = () => new CoreError("plugin_stale", t("core-misc.plugin.stale"), 409);
@@ -221,7 +224,7 @@ const unreadable = () => new CoreError("plugins_unreadable", t("core-misc.plugin
 const refusedAs = (e: CoreError): CoreError => (e.status === 409 ? stale() : e);
 
 /// The change `c` makes of `reg`; why not where it makes none.
-function changed(c: Exclude<PluginCall, { kind: "clearQuarantine" | "module" } | AskCall>, reg: PluginRegistry): PluginRegistry | CoreError {
+function changed(c: Exclude<PluginCall, { kind: "clearQuarantine" | "module" | "sttStart" | "sttAudio" | "sttEnd" } | AskCall>, reg: PluginRegistry): PluginRegistry | CoreError {
   if (c.kind === "resignHead") return unsigned(reg);
   const out = c.kind === "setEnabled" ? withEnabled(reg, c.id, c.enabled) : without(reg, c.id);
   if (out !== null) return out;
@@ -231,13 +234,17 @@ function changed(c: Exclude<PluginCall, { kind: "clearQuarantine" | "module" } |
 /// A `plugin.*` call run: `{ epoch }` of the registry the station took, `{ id }` of a quarantine lifted; an ask's as
 /// `runAsk` says; a module's as `runModule` (plugin-module.ts) says.
 export function runPlugin(env: PluginsEnv, c: PluginCall): Effect.Effect<unknown, CoreError> {
+  // (a speech-to-text session's calls are plugin-stt.ts's)
+  if (c.kind === "sttStart" || c.kind === "sttAudio" || c.kind === "sttEnd") {
+    return env.stt === undefined ? Effect.fail(new CoreError("unknown_call", t("core-misc.params.missing", { field: "stt" }))) : env.stt(c);
+  }
   const address = `${c.workspace}/${c.station}`;
   const ran = c.kind === "module" ? runModule(env, c) : c.kind === "inspectAsk" || c.kind === "approveInstall" || c.kind === "rejectInstall" ? runAsk(env, c) : run(env, c);
   // (one refused as stale: what the station has now is read, so the page shows it)
   return Effect.tapError(ran, (e) => Effect.sync(() => e.code === "plugin_stale" && env.changed(address)));
 }
 
-function run(env: PluginsEnv, c: Exclude<PluginCall, AskCall | { kind: "module" }>): Effect.Effect<unknown, CoreError> {
+function run(env: PluginsEnv, c: Exclude<PluginCall, AskCall | { kind: "module" | "sttStart" | "sttAudio" | "sttEnd" }>): Effect.Effect<unknown, CoreError> {
   return Effect.gen(function* () {
     const ws = c.workspace;
     const address = `${ws}/${c.station}`;
@@ -487,12 +494,14 @@ function envOf(inner: Inner): PluginsEnv {
       if (authGen(inner, ws) === gen) heldNow(inner, address, ws, r, gen);
     },
     modules: modulesOf(inner),
+    stt: (c) => runSttOf(inner, c),
   };
 }
 
 export function install(inner: Inner): void {
   // (the core the call came to, never one closed over here: a process may run more than one)
   handlers.plugin = (core, call) => runPlugin(envOf(core), (call as { kind: "plugin"; call: PluginCall }).call);
+  installStt(inner);
   inner.stations.also.push({
     // (a stream opening, or coming back, while a page shows the station's plugins: what changed while it was away)
     read: (address) =>

@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { PARAMS, hubOperation, request } from "../src/ops.ts";
 import { current, setCurrent } from "../src/i18n.ts";
 
-const CLOUD = ["workspace", "invitation", "loginSession", "account", "admin"];
+const CLOUD = ["workspace", "invitation", "loginSession", "account"];
 const SAMPLE: Record<string, unknown> = { string: "x", number: 1, boolean: true, strings: ["x"], json: {} };
 
 function operation(name: string, params: Record<string, unknown>) {
@@ -141,16 +141,21 @@ test("connect.drain goes to the station going down for maintenance, naming where
   assert.deepEqual([op?.target, op?.method, op?.path, op?.body], [{ station: "w/c" }, "POST", "/connects/drain", { to: "a" }]);
 });
 
-test("workspace.enroll and admin.enroll pass the active UI language so cloud install commands match it", () => {
+test("workspace.enroll passes the active UI language so cloud install commands match it", () => {
   const prev = current();
   try {
     setCurrent("en");
     const ws = request("workspace.enroll", { account: "a", workspace: "w", name: "studio" });
     assert.deepEqual([ws?.target, ws?.method, ws?.path, ws?.body], [{ cloud: "a" }, "POST", "/v1/workspaces/w/enrollments", { name: "studio", lang: "en" }]);
-    setCurrent("ja");
-    const admin = request("admin.enroll", { account: "a", workspace: "w", name: "mini" });
-    assert.deepEqual([admin?.target, admin?.method, admin?.path, admin?.body], [{ cloud: "a" }, "POST", "/v1/admin/workspaces/w/enrollments", { name: "mini", lang: "ja" }]);
   } finally {
     setCurrent(prev);
   }
+});
+
+test("a_chat_deleted_with_cascade_is_asked_of_its_own_station_with_that_stations_sub_chats_alone", () => {
+  const targets = [{ station: "w/t", keys: ["x"] }, { station: "w/s", keys: ["a", "b"] }];
+  const op = request("session.delete", { station: "w/s", key: "k", cascade: true, targets });
+  assert.deepEqual([op?.target, op?.method, op?.path, op?.body], [{ station: "w/s" }, "POST", "/sessions/delete", { root: "k", subchats: ["a", "b"] }]);
+  const plain = request("session.delete", { station: "w/s", key: "k" });
+  assert.deepEqual([plain?.method, plain?.path, plain?.body], ["DELETE", "/sessions/k", null]);
 });

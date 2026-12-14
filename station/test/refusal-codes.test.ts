@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { Refused, error, genericRefusal, refusedAnswer, thrownAnswer, thrownRefusal } from "../src/api/request.ts";
 import { Said } from "../src/ops/i18n.ts";
 import { CodedRefusal, code, errorCodeOf, genericCode, validCode } from "../src/ops/notice-code.ts";
-import { INVALID_CODES } from "../../client/core-ts/test/refusal-fixtures.ts";
+import { INVALID_CODES } from "./refusal-fixtures.ts";
 
 const CATALOG = new URL("../../client/i18n/catalog/", import.meta.url);
 const LANGS = ["zh", "zh-TW", "en", "ja", "ko"];

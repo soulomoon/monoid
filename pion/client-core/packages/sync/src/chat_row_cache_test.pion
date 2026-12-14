@@ -1,0 +1,140 @@
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+test "chatRow empty changes follow the connection, writes, refused reads and rollback" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cf_core(rt, s, "row-empty")
+  let db = core.db
+  let read = fn() -> Int {
+    match store::changing_for_chat_row(db, "a") {
+      sql::SqlResult::Ok(rows) => rows.length()
+      sql::SqlResult::Err(_) => -1
+    }
+  }
+  s.refuse.set("sql.all", "refused")
+  ts_must(read() == -1, "propagate failed reads")
+  s.refuse.remove("sql.all")
+  let start = s.ran.length()
+  ts_must(read() == 0 && read() == 0 && s.ran.length() == start + 1, "cache only a successful miss")
+  mt_run(db, "INSERT OR REPLACE INTO changing (station,id,json) VALUES ('a',1,'{}')")
+  ts_must(read() == 1, "insertion")
+  s.fail_commits = 1
+  let failed = sql::Burst::new(db).in_tx(fn(tx : sql::Burst) -> sql::SqlResult[Int] {
+    match tx.run("DELETE FROM changing WHERE station = 'a'") {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(n) => {
+        let at = s.ran.length()
+        ts_must(read() == 0 && read() == 0 && s.ran.length() == at + 1, "uncommitted empty answer")
+        sql::SqlResult::Ok(n)
+      }
+    }
+  })
+  ts_must(failed is sql::SqlResult::Err(_) && read() == 1, "rollback invalidates the empty answer")
+  mt_run(db, "UPDATE changing SET station = 'b'")
+  ts_must(read() == 0, "moved away")
+  mt_run(db, "UPDATE changing SET station = 'a'")
+  ts_must(read() == 1, "moved here")
+  mt_run(db, "DELETE FROM changing")
+  ts_must(read() == 0, "deleted")
+  db.set_read_only(true)
+  let ro = s.ran.length()
+  ts_must(read() == 0 && read() == 0 && s.ran.length() == ro + 2, "read-only bypass")
+  db.set_read_only(false)
+  db.verified_tables.remove("station_fit")
+  let cold = s.ran.length()
+  ts_must(read() == 0 && read() == 0 && s.ran.length() == cold + 2, "unverified bypass")
+  db.verified_tables.set("station_fit", true)
+  ts_must(read() == 0 && db.row_caches.length() > 0, "verified again")
+  db.close()
+  ts_must(db.row_caches.length() == 0, "close drops every station")
+  s.dispose()
+}
+
+test "chatRow reuses list parts without evicting peers, retaining fallback or bypassing access" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cf_core(rt, s, "row-source")
+  let a = CF_WS + "/maple"
+  let b = CF_WS + "/willow"
+  let write = fn(st : String, n : Int) -> Unit {
+    let doc = "{\"counts\":{\"running\":" + n.to_string() + "}}"
+    ts_must(store::upsert_station_doc(core.db, st, "overview", doc, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "write overview")
+  }
+  let running = fn(st : String) -> Int {
+    j_int(core.chat_row_part(st).unwrap_or(base_codec::Json::Null), "running", fallback=-1)
+  }
+  write(a, 1)
+  write(b, 2)
+  let _ = core.chat_station_parts([cf_brief(a, "Maple"), cf_brief(b, "Willow")])
+  let warm = s.ran.length()
+  ts_must(running(a) == 1 && running(b) == 2 && s.ran.length() == warm, "both list entries reused")
+  core.membership.revoked.set(CF_WS, true)
+  ts_must(running(a) == -1, "revoked despite a warm source")
+  core.membership.revoked.remove(CF_WS)
+  write(a, 3)
+  ts_must(running(a) == 3 && running(b) == 2, "overview trigger")
+  mt_run(core.db, "UPDATE station_part SET part = '{\"running\":4}' WHERE address = ?", params=[base_codec::json_str(a)])
+  ts_must(running(a) == 4, "direct write")
+  mt_run(core.db, "DELETE FROM station_part WHERE address = ?", params=[base_codec::json_str(a)])
+  let fallback = s.ran.length()
+  ts_must(running(a) == 3 && running(a) == 3, "read the overview instead")
+  ts_must(co_ran(s, fallback, "SELECT part IS NOT NULL, part FROM station_part") == 2, "retry missing part")
+  write(a, 5)
+  s.refuse.set("sql.all", "refused")
+  ts_must(running(a) == -1, "no stale hit on error")
+  s.refuse.remove("sql.all")
+  ts_must(running(a) == 5, "error not retained")
+  core.db = cf_core(rt, s, "row-other").db
+  ts_must(running(a) == -1, "other database")
+  s.dispose()
+}
+
+test "chatRow keeps four single stations and reuses every station of a longer list" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cf_core(rt, s, "row-fifth")
+  let names = ["maple", "willow", "elm", "birch", "oak", "pine"]
+  let station = fn(i : Int) -> String { CF_WS + "/" + names[i] }
+  for i in 0..<names.length() {
+    let doc = "{\"counts\":{\"running\":" + (i + 1).to_string() + "}}"
+    ts_must(store::upsert_station_doc(core.db, station(i), "overview", doc, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "write distinct overviews")
+  }
+  let query = "SELECT part IS NOT NULL, part FROM station_part"
+  // (what `store::station_part_source` holds beneath is let go of before each read, so the reads counted are the
+  // ones this core's own rows and list miss)
+  let check_row = fn(i : Int, reads : Int) -> Unit {
+    core.db.row_caches.remove("station_part_hot_val")
+    let start = s.ran.length()
+    let part = core.chat_row_part(station(i)).unwrap_or(base_codec::Json::Null)
+    ts_must(j_int(part, "running", fallback=-1) == i + 1, "show the right station " + names[i])
+    ts_must(co_ran(s, start, query) == reads, "station reads for " + names[i])
+  }
+  for i in 0..<4 { check_row(i, 1) }
+  for _round in 0..<2 {
+    check_row(4, 1)
+    for i in 0..<4 { check_row(i, 0) }
+  }
+  let listed = [
+    cf_brief(station(0), names[0]), cf_brief(station(1), names[1]), cf_brief(station(2), names[2]),
+    cf_brief(station(3), names[3]), cf_brief(station(4), names[4]),
+  ]
+  for pass in 0..<2 {
+    core.db.row_caches.remove("station_part_hot_val")
+    let start = s.ran.length()
+    let shown = core.chat_station_parts(listed)
+    ts_must(shown.length() == 5, "keep the whole list")
+    ts_must(co_ran(s, start, query) == 1 - pass, "only the first listing reads the fifth station")
+    for i in 0..<5 {
+      let part = shown.get(station(i)).unwrap_or(base_codec::Json::Null)
+      ts_must(j_int(part, "running", fallback=-1) == i + 1, "listed station " + names[i])
+      check_row(i, 0)
+    }
+    check_row(5, 1)
+    for i in 0..<5 { check_row(i, 0) }
+  }
+  s.dispose()
+}

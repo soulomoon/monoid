@@ -386,7 +386,7 @@ test("newChat and pick views expose safeModeBlock for unprotected station, stop 
     loginCommand: "",
     share: { id: "sh-agy", role: "host", host: S_PROTECTED },
   }]));
-  r.set({ topic: "overview", station: addrUnprot }, makeOverview([{
+  const localOverview = makeOverview([{
     id: "codex-local",
     name: "Local Codex",
     enabled: true,
@@ -399,7 +399,8 @@ test("newChat and pick views expose safeModeBlock for unprotected station, stop 
     env: [],
     usedBy: [],
     loginCommand: "",
-  }]));
+  }]);
+  r.set({ topic: "overview", station: addrUnprot }, localOverview);
 
   // Pick the unprotected station on newChat
   choose.pickNew(WS, { station: S_UNPROTECTED });
@@ -418,6 +419,17 @@ test("newChat and pick views expose safeModeBlock for unprotected station, stop 
   assert.equal(pk.value.otherStations, undefined, "protected host's Gemini must not be offered as borrowable on unprotected station");
   assert.equal(pkProt.value.safeModeBlock, undefined, "protected station has no safeModeBlock");
   assert.equal(pkProt.value.otherStations, undefined, "unprotected station's Codex must not be offered as borrowable on protected station");
+
+  for (const overridden of [false, true]) {
+    r.set({ topic: "overview", station: addrUnprot }, {
+      ...localOverview, updates: [{ id: "station", updatable: true, newer: true, overridden }],
+    });
+    await r.readAll([[nc, 1], [pk, 2]]);
+    for (const view of [nc, pk]) {
+      assert.equal(view.value.safeModeBlock.reason, "tooOld");
+      assert.equal(view.value.safeModeBlock.canUpdate, overridden ? undefined : true);
+    }
+  }
 
   // Station updates (still unprotected) -> reason becomes "unprotected"
   isTooOld = false;
@@ -736,6 +748,14 @@ test("stations row reads canUpdate from overviewSoftware without subscribing to 
   assert.equal(r.data.overviewFit(addr), true);
   assert.equal(tooOldCalls, callsBefore, "stations row should not re-run on profiles churn in overview");
   assert.equal(list.messages, messagesBefore, "stations row should emit no update on profiles churn");
+
+  r.set({ topic: "overview", station: addr }, { ...baseOv, updates: [{ ...baseOv.updates[0], overridden: true }] });
+  await r.read(list, 1);
+  const heldRow = list.value.find((s: { id: string }) => s.id === S_UNPROTECTED);
+  assert.deepEqual(heldRow.safeModeBlock, { reason: "tooOld", canManage: true });
+  r.set({ topic: "overview", station: addr }, baseOv);
+  await r.read(list, 1);
+  assert.equal(list.value.find((s: { id: string }) => s.id === S_UNPROTECTED).safeModeBlock.canUpdate, true);
 
   // Changing software.updatable DOES update the row reactively
   r.set({ topic: "overview", station: addr }, {

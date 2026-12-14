@@ -1,7 +1,10 @@
 // Black-box HTTP member-door parity tests: vault uses with session title projection & workspace isolation
 // (corresponds to station/test/vault-uses-title-bounded.test.ts: GET /vault/uses?vault=plain
 // returns real decided usage rows with resolved chatTitle for the same owner email across w1
-// and w2 without cross-workspace leakage, and allows viewer read access) against `stillfail-station-pion`.
+// and w2 without cross-workspace leakage, and allows viewer read access) against `stillfail-station-pion`. The rest
+// keeps sessions, chats, deliveries and uses in the station's store as Slack chats leave them and reads the page a
+// member's device reads: the title each use shows (its latest chat's, its own chat's, its session's, none for a session
+// gone), however many old chats a session was in.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -123,6 +126,113 @@ test("blackbox HTTP: GET /vault/uses returns workspace-scoped usage list with ch
     }
   } finally {
     await Promise.all(eps.map((e) => e.close()));
+    await station.stop();
+  }
+});
+
+test("blackbox HTTP: GET /vault/uses names each use by its session's latest chat, however many old chats it was in; its own chat's name; its title where the latest-chat index is not this one's; none for a session gone", { skip, timeout: 90000 }, async () => {
+  const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
+  const a = stationDir({
+    language: "en",
+    profiles: [{ id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] }],
+  });
+  const peers = [{ id: a.id, name: "a", ips: [] as string[] }];
+  const membership = { workspace: "w1", workspace_name: "Home", name: "a", peers, grant_keys: grantKeys, joined: [] };
+  const p = await plane(() => ({ ...membership, workspaces: [] }));
+  mkdirSync(join(a.data, "mesh"), { recursive: true });
+  writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin: p.origin, revocations: [] }));
+  const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
+  const station = await launch(a.data, a.app, { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
+  const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
+  try {
+    const port = await given("mesh listening", () => station.meshPort(), station.err);
+    await given("online", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
+    const owner = await openAdminConn(ep, a.id, `127.0.0.1:${port}`, signMemberJwt("w1", ep.id(), "owner", { sub: "u-p", email: "p@example.test" }));
+    assert.ok(owner.helloReply.ok);
+    const uses = async () => {
+      const r = await adminRaw(owner.conn, "GET", "/vault/uses?vault=plain", { "stillfail-lang": "en" });
+      const text = r.body.toString("utf8");
+      assert.equal(r.status, 200, text);
+      return JSON.parse(text).uses as { id?: string; item: string; session: string; chatTitle: string | null }[];
+    };
+    // Its own chat: a chat made at the member door.
+    const own = await adminRaw(owner.conn, "POST", "/sessions", { "content-type": "application/json", "stillfail-lang": "en" }, Buffer.from(JSON.stringify({ runtime: "claude", profile: "cc", model: "claude-opus-5-5", title: "Own chat" })));
+    assert.equal(own.status, 200, own.body.toString());
+    const ownKey = JSON.parse(own.body.toString()).key as string;
+
+    const db = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+    const now = Date.now();
+    let req = 0;
+    const use = (session: string, item: string) => {
+      const id = `r-${++req}`;
+      db.prepare("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w1',?,?,'granted',?)").run(id, session,
+        JSON.stringify({ ws: "w1", id, vault: "plain", owner: "p@example.test", at: Math.floor(now / 1000) - 100 + req, item, session, mode: "env", status: "granted" }));
+    };
+    /// A Slack session (no chat of its own) in a first chat and `older` older ones, the first delivered to it, then the
+    /// first of the older ones after.
+    const slackSession = (key: string, older: number) => {
+      db.prepare("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,title) VALUES(?,'slack','thread','claude','cc',?,?,1,1,'w1',?)").run(key, `/w/${key}`, `tok-${key}`, `${key} title`);
+      const thread = (ts: string) => {
+        db.prepare("INSERT INTO threads(surface,channel,thread_ts,title,created_at) VALUES('slack','C',?,?,1)").run(`${key}-${ts}`, ts);
+        const id = Number((db.prepare("SELECT id FROM threads WHERE thread_ts = ?").get(`${key}-${ts}`) as { id: number }).id);
+        db.prepare("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?,?,'slack',1)").run(id, key);
+        return id;
+      };
+      const first = thread("first");
+      db.prepare("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?,1,?,1)").run(first, key);
+      db.exec("BEGIN");
+      let later = first;
+      for (let n = 0; n < older; n++) {
+        const id = thread(`old-${n}`);
+        if (n === 0) later = id;
+      }
+      db.exec("COMMIT");
+      db.prepare("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?,1,?,2)").run(later, key);
+    };
+    try {
+      slackSession("s40", 40);
+      slackSession("s400", 400);
+      use("s40", "item-40");
+      use("s400", "item-400");
+      use("s400", "item-400-again");
+      use("gone-session", "item-gone");
+      use(ownKey, "item-own-1");
+      use(ownKey, "item-own-2");
+    } finally {
+      db.close();
+    }
+
+    const t0 = Date.now();
+    const rows = await uses();
+    const took = Date.now() - t0;
+    const titleOf = (item: string) => rows.find((r) => r.item === item)?.chatTitle;
+    assert.equal(rows.length, 6, JSON.stringify(rows));
+    assert.equal(titleOf("item-40"), "old-0", "40 older chats: the latest delivered names it");
+    assert.equal(titleOf("item-400"), "old-0", "400 older chats: the latest delivered names it");
+    assert.equal(titleOf("item-400-again"), "old-0", "repeated uses of one chat read alike");
+    assert.equal(titleOf("item-gone"), null, "a session gone: no title, the page not held");
+    assert.equal(titleOf("item-own-1"), "Own chat");
+    assert.equal(titleOf("item-own-2"), "Own chat");
+    assert.ok(took < 10_000, `the page took ${took} ms`);
+
+    // A latest-chat index of another version: the session's own title, nothing prepared.
+    const s2 = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+    try {
+      s2.prepare("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,title) VALUES('sv','slack','thread','claude','cc','/w/sv','tok-sv',1,1,'w1','Session title')").run();
+      for (const ts of ["a", "b"]) {
+        s2.prepare("INSERT INTO threads(surface,channel,thread_ts,title,created_at) VALUES('slack','C',?,?,1)").run(`sv-${ts}`, `sv chat ${ts}`);
+        const id = Number((s2.prepare("SELECT id FROM threads WHERE thread_ts = ?").get(`sv-${ts}`) as { id: number }).id);
+        s2.prepare("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?,'sv','slack',1)").run(id);
+      }
+      s2.prepare("INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w1','r-sv','sv','granted',?)").run(JSON.stringify({ ws: "w1", id: "r-sv", vault: "plain", owner: "p@example.test", at: Math.floor(now / 1000), item: "item-sv", session: "sv", mode: "env", status: "granted" }));
+      s2.exec("UPDATE latest_thread_meta SET version = 2 WHERE id = 1");
+    } finally {
+      s2.close();
+    }
+    const after = await uses();
+    assert.equal(after.find((r) => r.item === "item-sv")?.chatTitle, "Session title");
+  } finally {
+    await ep.close();
     await station.stop();
   }
 });

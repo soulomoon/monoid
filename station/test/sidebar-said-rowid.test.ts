@@ -31,10 +31,12 @@ for (const mode of ["native", "legacy"]) for (const recursive of [false,true]) f
         db.prepare("INSERT INTO said_state_guard(thread,token,author,other_n,ready) VALUES(?,'scan','alice',2,1)").run(a);
       }
       assert.deepEqual(saidOf(makeStore(db,"/none"),a),{ n:4,authorKind:"person",author:"alice",other:2 });
+      db.prepare("INSERT INTO sidebar_said(thread,head_n,n,other_n,token) VALUES(?,4,4,2,?)").run(a,guarded ? "listed" : null);
       const id=db.prepare("SELECT rowid AS id FROM entries WHERE thread=? AND n=2").get(a)!.id;
       if (op === "insert") db.prepare(`INSERT OR REPLACE INTO entries(rowid,thread,n,kind,author_kind,author,at)
         VALUES(?,?,2,'message','person','other',2)`).run(id,b);
       else db.prepare("UPDATE OR REPLACE entries SET rowid=? WHERE thread=? AND n=1").run(id,b);
+      assert.equal(db.prepare("SELECT 1 FROM sidebar_said WHERE thread=?").get(a),undefined);
       if (guarded) assert.equal(db.prepare("SELECT token FROM said_state_guard WHERE thread=?").get(a),undefined);
       assert.deepEqual(saidOf(makeStore(db,"/none"),a),{ n:4,authorKind:"person",author:"alice",other:1 });
     } finally { store.close(); }

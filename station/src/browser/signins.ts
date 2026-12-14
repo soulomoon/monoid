@@ -17,6 +17,36 @@ export function ofSites(domain: string, sites: string[]): boolean {
   return sites.some((s) => sameSiteHost(d, s));
 }
 
+/// Whether two site scopes overlap (same registrable site or one is a subdomain of the other).
+export function sitesOverlap(a: string, b: string): boolean {
+  return ofSites(a, [b]) || ofSites(b, [a]);
+}
+
+export type CookieLiveness = { live: CookieParam[]; expiredCount: number; latestExpiredAt: number | null };
+
+/// Splits `cookies` into live (session or `expires > nowSec`) and expired (`expires > 0 && expires <= nowSec`).
+export function partitionLiveCookies(cookies: CookieParam[], nowSec: number): CookieLiveness {
+  const live: CookieParam[] = [];
+  let expiredCount = 0;
+  let latestExpiredAt: number | null = null;
+  for (const c of cookies) {
+    if (typeof c.expires === "number" && c.expires > 0 && c.expires <= nowSec) {
+      expiredCount++;
+      latestExpiredAt = latestExpiredAt === null ? c.expires : Math.max(latestExpiredAt, c.expires);
+    } else {
+      live.push(c);
+    }
+  }
+  return { live, expiredCount, latestExpiredAt };
+}
+
+export type SignInInstallReport = {
+  installedCookies: number;
+  skippedExpired: number;
+  latestExpiredAt: number | null;
+  replacedRequests: string[];
+};
+
 /// The cookies among those DevTools read, as they are set again: a session cookie without its expiry.
 function cookiesIn(read: unknown, keep?: (domain: string) => boolean): CookieParam[] {
   if (!Array.isArray(read)) return [];

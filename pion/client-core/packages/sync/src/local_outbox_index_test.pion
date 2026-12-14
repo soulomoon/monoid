@@ -1,0 +1,538 @@
+// Outbox and first sends in client/core-ts/src/views/local.ts, delivered by views/calls.ts.
+// Exercise the outbox through recovery, transport, SQLite and its commit boundary.
+// The station and message keys below intentionally repeat in different domains.
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+fn indexed_row(station : String, thread : Int, json : String) -> store::OutboxRow {
+  store::OutboxRow::{ station, thread, json }
+}
+
+fn indexed_keys(box : LocalOutbox, st : String, th : Int) -> String {
+  let keys : Array[String] = []
+  for m in box.thread_messages(st, th) { keys.push(m.client_key) }
+  keys.join(",")
+}
+
+test "outbox index: recovery keeps the first exact key and earliest display alias, across stations and threads" {
+  let rt = effect::Runtime::new()
+  let box = lor_outbox(rt, LorSent::{ asked: [] })
+  box.set_online(false)
+  let rows = [
+    indexed_row("st1", 7, "[{\"id\":\"b\",\"idem\":\"a\"},{\"id\":\"other\",\"idem\":\"a\"},{\"id\":\"b\"}]"),
+    indexed_row("st2", 7, "[{\"id\":\"a\"}]"),
+    indexed_row("st1", 8, "[{\"id\":\"a\"}]"),
+    indexed_row("st1", 9, "broken"),
+  ]
+  lor_must(box.load_outbox_rows(rows) == 4 && box.load_outbox_rows(rows) == 0, "reentrant load")
+  lor_must(indexed_keys(box, "st1", 7) == "a,b", "first exact occurrence")
+  lor_must(match box.outbox_entry("st1", 7, "b") { Some(m) => m.client_key == "a"; None => false }, "display id before client key")
+  let _ = box.remove_queued_message_in_thread("st1", 7, "a")
+  lor_must(match box.outbox_entry("st1", 7, "b") { Some(m) => m.client_key == "b"; None => false }, "next alias")
+  box.clear_station("st1")
+  lor_must(box.message_key_used("a") && !box.message_key_used("b") && box.total_outbox_count() == 1, "other station survives")
+  box.clear_station("st2")
+  lor_must(!box.message_key_used("a") && box.threads.links.length() == 0 && box.by_id.length() == 0, "last occurrence released")
+}
+
+test "outbox index: first pending key and reverse composer alias follow original order, not completion order" {
+  let rt = effect::Runtime::new()
+  let (core, _, _) = marks_flow(rt)
+  let box = core.local_outbox
+  box.set_online(false)
+  let st = ch_st("st1")
+  let raw = b6e1a_ct_parse("{\"queue\":[{\"id\":\"same\",\"idem\":\"same\"}]}")
+  let bare = pending_op_of_row("st1", "new:bare", raw)
+  let full = pending_op_of_row(st, "new:full", raw)
+  let other = pending_op_of_row("other", "new:bare", raw)
+  box.queue_pending(bare)
+  box.queue_pending(full)
+  box.queue_pending(other)
+  box.pending_made(full, "real", 42)
+  box.pending_made(bare, "real", 42)
+  lor_must(core.resolve_composer_alias(st, "real") == Some(("new:bare", "real")), "earlier bare alias")
+  box.pending_made(bare, "another", 7)
+  lor_must(core.resolve_composer_alias("st1", "real") == Some(("new:full", "real")), "changed binding")
+  lor_must(match box.pending_of("new:bare") { Some(p) => physical_equal(p, bare); None => false }, "first pending")
+  box.clear_station("st1")
+  lor_must(match box.pending_of("new:bare") { Some(p) => physical_equal(p, other); None => false }, "same key on other station")
+  box.clear_station(st)
+  lor_must(box.message_key_used("same") && box.made_sessions.length() == 0, "other queue still owns key")
+  box.clear_station("other")
+  lor_must(!box.message_key_used("same"), "last pending gone")
+  core.stop()
+}
+
+test "outbox index: an unanswered head blocks its lane, reconnect retries, a refusal advances, retry rewinds" {
+  let rt = effect::Runtime::new()
+  let sent = LorSent::{ asked: [] }
+  let box = lor_outbox(rt, sent)
+  box.set_online(false)
+  for key in ["a", "b", "c"] {
+    lor_must(box.send_message(rt, 7, key, "me", key, 1L) is sql::SqlResult::Ok(_), "offline enqueue")
+  }
+  box.flush_station_offline(rt, "st1")
+  let _ = rt.run_ready()
+  let lane = thread_flight_key("st1", 7)
+  lor_must(sent.asked.length() == 1 && box.in_flight_key(lane) == Some("a"), "first only")
+  let answer = match sent.asked.pop() { Some(k) => k; None => panic("no POST") }
+  answer(effect::Exit::Failed(effect::EffectError::Custom("lost")))
+  let _ = rt.run_ready()
+  box.pump_thread(rt, "st1", 7)
+  let _ = rt.run_ready()
+  lor_must(sent.asked.is_empty() && box.has_unreached_for_station("st1"), "lost answer holds its place")
+  box.flush_station_offline(rt, "st1")
+  let _ = rt.run_ready()
+  lor_must(box.in_flight_key(lane) == Some("a"), "rearmed")
+  lor_answer(rt, sent, 503, "{}")
+  lor_must(box.in_flight_key(lane) == Some("b"), "refusal skipped")
+  lor_must(box.retry_message(rt, "st1", 7, "a") is Ok(_), "retry while b is out")
+  lor_answer(rt, sent, 200, "{\"n\":2}")
+  lor_must(box.in_flight_key(lane) == Some("a"), "retry before c")
+  lor_answer(rt, sent, 200, "{\"n\":3}")
+  lor_must(box.in_flight_key(lane) == Some("c"), "sent prefix skipped")
+  lor_answer(rt, sent, 200, "{\"n\":4}")
+  lor_must(!box.has_unreached_for_station("st1") && box.total_outbox_count() == 3, "sent, awaiting transcript")
+}
+
+test "outbox index: SQLite rollback of a discard, promotion, move and staged duplicate acknowledgments" {
+  let rt = effect::Runtime::new()
+  let (core, _, meter) = marks_flow(rt)
+  let box = core.local_outbox
+  let st = ch_st("st1")
+  let to = ch_st("st2")
+  box.set_online(false)
+  let send = fn(s : String, th : Int, key : String) -> Unit {
+    lor_must(box.send_message(rt, th, key, "me", key, 1L, station=Some(s)) is sql::SqlResult::Ok(_), "queued")
+  }
+  send(st, 7, "a")
+  send(to, 42, "b")
+  send(st, 7, "c")
+  meter.fail_once = sql_outbox_put()
+  lor_must(box.discard_message(rt, st, 7, "a") is Err(_), "discard refused")
+  lor_must(indexed_keys(box, st, 7) == "a,c" && box.message_key_used("a"), "rollback in place")
+  let dest = store::ChatLocation::{ station: to, session: "there", thread: Some(42) }
+  meter.fail_once = sql_outbox_put()
+  lor_must(!box.move_chat_work(rt, st, "here", Some(7), dest), "destination write failed")
+  lor_must(indexed_keys(box, st, 7) == "a,c" && indexed_keys(box, to, 42) == "b", "both lanes restored")
+  lor_must(box.move_chat_work(rt, st, "here", Some(7), dest), "moved")
+  lor_must(indexed_keys(box, to, 42) == "a,b,c" && indexed_keys(box, st, 7) == "", "stable merge")
+  let item = b6e1a_ct_parse("{\"idem\":\"d\",\"text\":\"first\"}")
+  lor_must(box.queue_first_send(rt, to, "there", "d", item, fn() -> Unit {}) is sql::SqlResult::Ok(_), "first")
+  let first = match box.first_sends.get(first_sends_key(to, "there")) { Some(f) => f; None => panic("missing first") }
+  meter.fail_once = FIRST_DELETE
+  box.promote_first_sends(rt, first, 42)
+  lor_must(indexed_keys(box, to, 42) == "a,b,c" && box.message_keys.get("d") == Some(1), "rolled back first")
+  box.promote_first_sends(rt, first, 42)
+  lor_must(indexed_keys(box, to, 42) == "a,b,c,d" && box.message_keys.get("d") == Some(1), "transferred once")
+  let stage = fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    for key in ["b", "d", "b"] {
+      match box.reconcile_entry_in_burst(b, 42, 77, key, station=Some(to)) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        _ => ()
+      }
+    }
+    lor_must(box.staged.entries.length() == 2 && box.message_key_used("b"), "deduplicated before commit")
+    sql::SqlResult::Ok(())
+  }
+  meter.fail_once = "COMMIT"
+  lor_must(sql::Burst::new(box.db).in_tx(stage) is sql::SqlResult::Err(_), "commit failed")
+  box.rollback_staged_pending()
+  lor_must(indexed_keys(box, to, 42) == "a,b,c,d" && box.message_key_used("d"), "no live mutation")
+  lor_must(sql::Burst::new(box.db).in_tx(stage) is sql::SqlResult::Ok(_), "replayed")
+  box.commit_staged_pending()
+  lor_must(indexed_keys(box, to, 42) == "a,c" && !box.message_key_used("d") && !box.message_key_used("b"), "only acknowledged removed")
+  box.switch_db(box.db)
+  lor_must(indexed_keys(box, to, 42) == "a,c" && box.message_keys.get("a") == Some(1), "restart")
+  core.stop()
+}
+
+test "outbox index: repeated recovery, pending and first key counts, same overlay id on two stations" {
+  let rt = effect::Runtime::new()
+  let (core, _, meter) = marks_flow(rt)
+  let box = core.local_outbox
+  let st = ch_st("st1")
+  let other = ch_st("st2")
+  box.set_online(false)
+  let shared = "{\"id\":\"shared\",\"idem\":\"shared\"}"
+  let queue = "{\"queue\":[" + shared + "," + shared + "]}"
+  mt_run(core.db, sql_pending_put(), params=[base_codec::json_str("new:p"), base_codec::json_str(st), base_codec::json_str(queue)])
+  mt_run(core.db, FIRST_PUT, params=[base_codec::json_str(other), base_codec::json_str("f"), base_codec::json_str(queue)])
+  let change = "{\"kind\":\"chat.pin\",\"method\":\"PUT\",\"path\":\"/threads/7/pin\",\"thread\":7}"
+  for station in [st, other] {
+    mt_run(core.db, sql_changing_put(), params=[base_codec::json_str(station), base_codec::json_int(42), base_codec::json_str(change)])
+  }
+  for i in 0..<2 {
+    let _ = box.load_from_db()
+    box.load_first_station(other)
+  }
+  lor_must(box.pending_chat_count() == 1 && box.pending_overlay_count() == 2, "scoped recovery")
+  lor_must(box.send_message(rt, 7, "shared", "me", "hello", 1L, station=Some(st)) is sql::SqlResult::Ok(_), "ordinary message")
+  lor_must(box.message_keys.get("shared") == Some(5), "one ordinary, two pending, two first")
+  meter.fail_once = sql_pending_put()
+  lor_must(box.pending_discard("new:p", "shared") is Err(_), "refused pending edit")
+  lor_must(box.message_keys.get("shared") == Some(5), "rollback")
+  lor_must(box.pending_discard("new:p", "shared") is Ok(false), "drop both pending messages")
+  lor_must(box.message_keys.get("shared") == Some(3), "other owners remain")
+  box.clear_station(st)
+  lor_must(box.message_keys.get("shared") == Some(2) && box.pending_overlay_count() == 1, "other station still held")
+  let ov = match box.overlay_ids.first(thread_flight_key(other, 42)) { Some(slot) => slot.value; None => panic("overlay gone") }
+  lor_must(physical_equal(box.current_overlay(ov), ov), "station-local id")
+  box.clear_station(other)
+  lor_must(!box.message_key_used("shared") && box.overlay_lanes.length() == 0, "all released")
+  core.stop()
+}
+
+test "outbox index: shared upload, repeated file and same client key in different threads" {
+  let rt = effect::Runtime::new()
+  let box = lor_outbox(rt, LorSent::{ asked: [] })
+  box.set_online(false)
+  let raw = "[{\"id\":\"x\",\"uploads\":[{\"id\":\"pic\"},{\"id\":\"pic\"}]}]"
+  let _ = box.load_outbox_rows([indexed_row("st1", 7, raw), indexed_row("st1", 8, raw)])
+  box.upload_changed("pic", [("sent", base_codec::json_int(2))])
+  let get = fn(th : Int) -> OutboxMessage {
+    match box.outbox_entry("st1", th, "x") { Some(m) => m; None => panic("lost upload") }
+  }
+  for th in [7, 8] {
+    lor_must(base_codec::json_stringify(get(th).raw_json).contains("\"sent\":2"), "shared upload")
+  }
+  let next = match pending_entry_to_outbox_message("st1", 8, b6e1a_ct_parse("{\"id\":\"x\"}")) {
+    Some(m) => m
+    None => panic("missing replacement")
+  }
+  lor_must(box.replace_queued_message(next) && physical_equal(get(8), next) && get(7).thread == 7, "exact replacement")
+  box.adopt_kept("st1", 7, [b6e1a_ct_parse("{\"id\":\"x\",\"uploads\":[{\"id\":\"new\"}]}")])
+  lor_must(!box.upload_messages.contains("pic") && box.upload_messages.contains("new"), "new membership")
+  box.clear_station("st1")
+  lor_must(box.upload_messages.length() == 0 && box.awaiting.length() == 0, "references released")
+}
+
+test "outbox index: nested receipt inside a pending commit keeps its own rollback boundary" {
+  let rt = effect::Runtime::new()
+  let (core, _, meter) = marks_flow(rt)
+  let box = core.local_outbox
+  box.set_online(false)
+  let st = ch_st("st1")
+  lor_must(box.create_pending_chat(rt, "new:p", "", 1L, station=Some(st)) is sql::SqlResult::Ok(_), "pending")
+  for th in [7, 8] {
+    lor_must(box.send_message(rt, th, "x", "me", "x", 1L, station=Some(st)) is sql::SqlResult::Ok(_), "message")
+  }
+  let outer = sql::Burst::new(box.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    match box.reconcile_pending_chat_in_burst(b, "chat", "new:p", station=Some(st)) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    box.reconcile_entry_in_burst(b, 7, 1, "x", station=Some(st))
+  })
+  lor_must(outer is sql::SqlResult::Ok(_), "outer committed")
+  let previous = box.on_pending_made
+  box.on_pending_made = fn(_station : String, _key : String) -> Unit {
+    let nested = fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+      box.reconcile_entry_in_burst(b, 8, 2, "x", station=Some(st))
+    }
+    meter.fail_once = sql_outbox_delete()
+    lor_must(sql::Burst::new(box.db).in_tx(nested) is sql::SqlResult::Err(_), "nested write refused")
+    box.rollback_staged_pending()
+    lor_must(box.message_keys.get("x") == Some(2), "neither receipt published yet")
+    lor_must(sql::Burst::new(box.db).in_tx(nested) is sql::SqlResult::Ok(_), "nested replayed")
+    box.commit_staged_pending()
+    lor_must(box.message_keys.get("x") == Some(1) && box.outbox_entry(st, 7, "x").is_some(), "outer still isolated")
+  }
+  box.commit_staged_pending()
+  box.on_pending_made = previous
+  lor_must(!box.message_key_used("x") && !box.has_unreached_for_station(st), "both receipts published")
+  box.switch_db(box.db)
+  lor_must(box.total_outbox_count() == 0 && box.pending_chat_count() == 0, "durable")
+  core.stop()
+}
+
+test "outbox index: two moved POSTs with the same key answer in reverse order after source clear" {
+  let rt = effect::Runtime::new()
+  let (core, _, _) = marks_flow(rt)
+  let box = core.local_outbox
+  let a = LorSent::{ asked: [] }
+  let b = LorSent::{ asked: [] }
+  let st = ch_st("st1")
+  let other = ch_st("st2")
+  let dest = ch_st("st3")
+  box.register_station_transport(st, lor_transport(a))
+  box.register_station_transport(other, lor_transport(b))
+  box.station_down = fn(_s : String) -> Bool { false }
+  box.set_online(true)
+  for s in [st, other] {
+    lor_must(box.send_message(rt, 7, "same", "me", s, 1L, station=Some(s)) is sql::SqlResult::Ok(_), "send")
+  }
+  let _ = rt.run_ready()
+  lor_must(a.asked.length() == 1 && b.asked.length() == 1, "both out")
+  lor_must(box.move_chat_work(rt, st, "one", Some(7), store::ChatLocation::{ station: dest, session: "one", thread: Some(41) }), "first moved")
+  lor_must(box.move_chat_work(rt, other, "two", Some(7), store::ChatLocation::{ station: dest, session: "two", thread: Some(42) }), "second moved")
+  box.clear_station(st)
+  let seq = fn(th : Int) -> Option[Int] {
+    match box.outbox_entry(dest, th, "same") { Some(m) => m.seq; None => panic("missing copy") }
+  }
+  lor_answer(rt, b, 200, "{\"n\":20}")
+  lor_must(seq(41).is_none() && seq(42) == Some(20), "only second answered")
+  lor_answer(rt, a, 200, "{\"n\":10}")
+  lor_must(seq(41) == Some(10) && seq(42) == Some(20) && box.delivering_threads.length() == 0, "each answered once")
+  core.stop()
+}
+
+test "outbox index: an occupied destination or a cleared delivery cannot release another POST" {
+  for occupied in [true, false] {
+    let rt = effect::Runtime::new()
+    let (core, _, _) = marks_flow(rt)
+    let box = core.local_outbox
+    let from = ch_st("st1")
+    let to = ch_st("st2")
+    let a = LorSent::{ asked: [] }
+    let b = LorSent::{ asked: [] }
+    box.station_down = fn(_s : String) -> Bool { false }
+    box.register_station_transport(from, lor_transport(a))
+    let send_to = fn(key : String) -> Unit {
+      box.register_station_transport(to, lor_transport(b))
+      lor_must(box.send_message(rt, 42, key, "me", key, 1L, station=Some(to)) is sql::SqlResult::Ok(_), "target queued")
+      let _ = rt.run_ready()
+    }
+    if occupied { send_to("busy") }
+    lor_must(box.send_message(rt, 7, "same", "me", "original", 1L, station=Some(from)) is sql::SqlResult::Ok(_), "source queued")
+    let _ = rt.run_ready()
+    lor_must(a.asked.length() == 1, "out at source")
+    let dest = store::ChatLocation::{ station: to, session: "there", thread: Some(42) }
+    lor_must(box.move_chat_work(rt, from, "here", Some(7), dest), "moved")
+    if !occupied {
+      box.clear_station(to)
+      send_to("same")
+    }
+    let lane = thread_flight_key(to, 42)
+    let live = match box.delivering_threads.get(lane) { Some(d) => d; None => panic("destination not held") }
+    lor_must(live.key == (if occupied { "busy" } else { "same" }) && b.asked.length() == 1, "destination owns the lane")
+    lor_answer(rt, a, 200, "{\"n\":1}")
+    lor_must(match box.delivering_threads.get(lane) { Some(d) => physical_equal(live, d); None => false }, "late answer cannot release another POST")
+    lor_must(match box.outbox_entry(to, 42, "same") { Some(m) => m.seq.is_none(); None => false }, "not acknowledged by stale answer")
+    let stop = match b.asked.pop() { Some(k) => k; None => panic("missing POST") }
+    stop(effect::Exit::Interrupted)
+    let _ = rt.run_ready()
+    lor_must(box.in_flight_thread_count() == 0 && box.delivering_threads.length() == 0 && b.asked.is_empty(), "interruption releases without pumping")
+    core.stop()
+  }
+}
+
+test "outbox: an upload that moved away and back ignores both old answers" {
+  for failed in [false, true] {
+    let rt = effect::Runtime::new()
+    let (core, _, _) = marks_flow(rt)
+    let box = core.local_outbox
+    let a = ch_st("st1")
+    let b = ch_st("st2")
+    let sent = LorSent::{ asked: [] }
+    for station in [a, b] { box.register_station_transport(station, lor_transport(sent)) }
+    box.station_down = fn(_s : String) -> Bool { false }
+    box.set_online(true)
+    let answers : Array[(Result[Array[base_codec::Json], protocol::CoreError]) -> Unit] = []
+    let original = box.uploads_k
+    box.uploads_k = fn(_st : String, _due : Array[(String, String)], k : (Result[Array[base_codec::Json], protocol::CoreError]) -> Unit) -> Unit {
+      answers.push(k)
+    }
+    let uploads = b6e1a_ct_parse("[{\"id\":\"file\",\"name\":\"file.txt\"}]")
+    lor_must(box.send_message(rt, 7, "x", "me", "hello", 1L, station=Some(a), extra=[("uploads", uploads)]) is sql::SqlResult::Ok(_), "started")
+    lor_must(box.move_chat_work(rt, a, "chat", Some(7), store::ChatLocation::{ station: b, session: "chat", thread: Some(42) }), "away")
+    lor_must(box.move_chat_work(rt, b, "chat", Some(42), store::ChatLocation::{ station: a, session: "chat", thread: Some(7) }), "back")
+    box.uploads_k = original
+    lor_must(answers.length() == 3, "one upload per location")
+    let current = match box.outbox_entry(a, 7, "x") { Some(m) => m; None => panic("lost upload") }
+    let stale : Result[Array[base_codec::Json], protocol::CoreError] = Err(protocol::CoreError::{ code: "auth_stale", message: "old" })
+    let old : Result[Array[base_codec::Json], protocol::CoreError] = Ok([b6e1a_ct_parse("{\"path\":\"/old\"}")])
+    if failed {
+      (answers[1])(old)
+      (answers[0])(stale)
+    } else {
+      (answers[0])(old)
+      (answers[1])(stale)
+    }
+    let _ = rt.run_ready()
+    let live = match box.outbox_entry(a, 7, "x") { Some(m) => m; None => panic("stale deletion") }
+    lor_must(sent.asked.is_empty() && physical_equal(live, current) && upload_ids_of(live.raw_json).length() == 1, "old upload replaced the returned message")
+    (answers[2])(Ok([b6e1a_ct_parse("{\"path\":\"/current\"}")]))
+    let _ = rt.run_ready()
+    lor_must(sent.asked.length() == 1, "only the new attempt can send")
+    lor_answer(rt, sent, 200, "{\"n\":4}")
+    lor_must(match box.outbox_entry(a, 7, "x") { Some(m) => m.seq == Some(4) && base_codec::json_stringify(m.raw_json).contains("/current"); None => false }, "new file acknowledged")
+    core.stop()
+  }
+}
+
+test "outbox: uploading two messages with one key changes only the answering thread" {
+  let rt = effect::Runtime::new()
+  let sent = LorSent::{ asked: [] }
+  let box = lor_outbox(rt, sent)
+  let answers : Array[(Result[Array[base_codec::Json], protocol::CoreError]) -> Unit] = []
+  let original = box.uploads_k
+  box.uploads_k = fn(_st : String, _due : Array[(String, String)], k : (Result[Array[base_codec::Json], protocol::CoreError]) -> Unit) -> Unit {
+    answers.push(k)
+  }
+  for th in [7, 8] {
+    let uploads = b6e1a_ct_parse("[{\"id\":\"file" + th.to_string() + "\",\"name\":\"file.txt\"}]")
+    lor_must(box.send_message(rt, th, "x", "me", "hello", 1L, extra=[("uploads", uploads)]) is sql::SqlResult::Ok(_), "queued")
+  }
+  box.uploads_k = original
+  let read = fn(th : Int) -> OutboxMessage {
+    match box.outbox_entry("st1", th, "x") { Some(m) => m; None => panic("lost upload") }
+  }
+  let waiting = read(7)
+  lor_must(answers.length() == 2, "both uploading")
+  (answers[1])(Ok([b6e1a_ct_parse("{\"path\":\"/eight\"}")]))
+  let _ = rt.run_ready()
+  lor_must(physical_equal(waiting, read(7)) && upload_ids_of(read(7).raw_json).length() == 1 && sent.asked.length() == 1, "seven still waits")
+  lor_answer(rt, sent, 200, "{\"n\":8}")
+  (answers[0])(Ok([b6e1a_ct_parse("{\"path\":\"/seven\"}")]))
+  let _ = rt.run_ready()
+  lor_answer(rt, sent, 200, "{\"n\":7}")
+  lor_must(read(7).seq == Some(7) && base_codec::json_stringify(read(7).raw_json).contains("/seven"), "seven received its file")
+  lor_must(read(8).seq == Some(8) && base_codec::json_stringify(read(8).raw_json).contains("/eight"), "eight received its file")
+}
+
+test "outbox index: station flush walks live first queues after a peak, clear and switch drop only their owners" {
+  for n in [32, 64, 128] {
+    let rt = effect::Runtime::new()
+    let (core, _, _) = marks_flow(rt)
+    let box = core.local_outbox
+    box.set_online(false)
+    let a = ch_st("st1")
+    let b = ch_st("st2")
+    let saved = "{\"queue\":[{\"id\":\"display\",\"idem\":\"same\"}]}"
+    for st in [a, b] {
+      for i in 0..<n {
+        let id = i.to_string()
+        box.read_first_sends(st, id, saved)
+        box.read_first_sends(st, id, saved)
+        let key = station_item_key(st, id)
+        box.unlisted_made_pending.set(key, id)
+        box.in_flight_pending.set(key, i)
+        box.in_flight_overlays.set(key, (1L, i))
+        box.in_flight_threads.set(key, OutboxAttempt::{ key: id })
+        box.delivering_threads.set(key, OutboxDelivery::{ station: st, thread: i, key: id })
+      }
+    }
+    lor_must(box.message_keys.get("same") == Some(n * 2), "replacement counted once")
+    for i in 1..<n { box.set_first(first_sends_key(a, i.to_string()), None) }
+    let keys = box.first_sends.keys_at(a)
+    lor_must(keys.length() == 1 && keys[0] == first_sends_key(a, "0"), "one live link at the old peak")
+    box.flush_first_sends(rt, Some(a))
+    box.clear_station(a)
+    let first = box.first_sends
+    lor_must(first.at.spans.get(a).is_none() && first.at.length() == n && first.all.length() == n && box.message_keys.get("same") == Some(n), "only b remains")
+    let key = station_item_key(b, "0")
+    lor_must(box.unlisted_made_pending.length() == n && box.unlisted_made_pending.get(key) == Some("0"), "unlisted")
+    lor_must(box.in_flight_pending.length() == n && box.in_flight_pending.get(key) == Some(0), "pending")
+    lor_must(box.in_flight_overlays.length() == n && box.in_flight_overlays.get(key) == Some((1L, 0)), "overlay")
+    lor_must(box.in_flight_thread_count() == n && box.in_flight_key(key) == Some("0"), "thread")
+    lor_must(box.delivering_threads.length() == n && box.delivering_threads.get(key).is_some(), "post")
+    box.switch_db(box.db)
+    lor_must(box.unlisted_made_pending.buckets.length() == 0 && box.in_flight_pending.buckets.length() == 0 && box.in_flight_overlays.buckets.length() == 0, "pending cleared")
+    lor_must(box.in_flight_threads.buckets.length() == 0 && box.delivering_threads.buckets.length() == 0 && box.first_sends.at.length() == 0 && !box.message_key_used("same"), "new database")
+    core.stop()
+  }
+}
+
+test "outbox index: both first queues move before a callback appends, even after rollback" {
+  let rt = effect::Runtime::new()
+  let (core, _, meter) = marks_flow(rt)
+  let box = core.local_outbox
+  box.set_online(false)
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  let send = fn(st : String, id : String) -> Unit {
+    lor_must(box.queue_first_send(rt, st, "same", id, base_codec::json_obj([("idem", base_codec::json_str(id))]), fn() -> Unit {}) is sql::SqlResult::Ok(_), "queued")
+  }
+  send(b, "first")
+  send(a, "first")
+  send(a, "next")
+  let dest = store::ChatLocation::{ station: b, session: "same", thread: None }
+  meter.fail_once = FIRST_DELETE
+  lor_must(!box.move_chat_work(rt, a, "same", None, dest), "rollback")
+  lor_must(box.message_keys.get("first") == Some(2), "both copies still count")
+  let saved = box.on_overlay_changed
+  box.on_overlay_changed = fn(st : String) -> Unit {
+    if st == a { send(b, "last") }
+  }
+  let moved = box.move_chat_work(rt, a, "same", None, dest)
+  box.on_overlay_changed = saved
+  lor_must(moved && box.first_sends.keys_at(a).is_empty() && box.first_sends.keys_at(b).length() == 1, "only destination")
+  lor_must(box.message_keys.get("first") == Some(1) && box.message_keys.get("last") == Some(1), "merged keys")
+  box.forget_first_sends(b)
+  box.load_first_station(b)
+  let live = match box.first_sends.get(first_sends_key(b, "same")) { Some(f) => f; None => panic("first gone") }
+  let ids : Array[String] = []
+  for m in live.queue { ids.push(j_str(m, "id")) }
+  lor_must(ids.join(",") == "first,next,last", "durable FIFO")
+  core.stop()
+}
+
+test "outbox index: n threads restored twice, one candidate per head and one removal per thread" {
+  for n in [32, 64, 128] {
+    let rt = effect::Runtime::new()
+    let sent = LorSent::{ asked: [] }
+    let box = lor_outbox(rt, sent)
+    box.set_online(false)
+    let rows : Array[store::OutboxRow] = []
+    for i in 1..<(n + 1) {
+      rows.push(indexed_row("st1", i, "[{\"id\":\"shared\",\"queued\":false}]"))
+    }
+    let _ = box.load_outbox_rows(rows)
+    let _ = box.load_outbox_rows(rows)
+    lor_must(box.message_keys.get("shared") == Some(n) && box.threads.length() == n, "one slot per thread")
+    let visits = [0]
+    for i in 1..<(n + 1) {
+      let head = box.threads.ready(thread_flight_key("st1", i), fn(m : OutboxMessage) -> Bool {
+        visits[0] += 1
+        m.thread == i
+      })
+      lor_must(head.is_some(), "own head")
+    }
+    lor_must(visits[0] == n, "one visit per head")
+    box.flush_station_offline(rt, "st1")
+    let _ = rt.run_ready()
+    lor_must(sent.asked.length() == n, "one post per thread")
+    box.set_online(false)
+    for answer in sent.asked { answer(effect::Exit::Interrupted) }
+    let _ = rt.run_ready()
+    for i in 1..<(n + 1) {
+      lor_must(box.remove_queued_message_in_thread("st1", i, "shared").is_some(), "unlinked")
+      lor_must(box.message_key_used("shared") == (i < n), "global key lives to the last copy")
+    }
+    lor_must(box.threads.length() == 0 && box.threads.spans.length() == 0 && box.in_flight_threads.buckets.length() == 0, "no links or lanes left")
+  }
+}
+
+test "outbox: after a round trip only the current inline upload can resume, fail or send" {
+  for status in [200, 403, 404] {
+    let rt = effect::Runtime::new()
+    let (core, _, _) = marks_flow(rt)
+    let box = core.local_outbox
+    let a = ch_st("st1")
+    let b = ch_st("st2")
+    let sent = LorSent::{ asked: [] }
+    for st in [a, b] { box.register_station_transport(st, lor_transport(sent)) }
+    box.station_down = fn(_st : String) -> Bool { false }
+    let uploads = b6e1a_ct_parse("[{\"id\":\"file\",\"name\":\"file.txt\"}]")
+    lor_must(box.send_message(rt, 7, "x", "me", "hello", 1L, station=Some(a), extra=[("uploads", uploads), ("inlineUpload", base_codec::json_str("file"))]) is sql::SqlResult::Ok(_), "started")
+    let _ = rt.run_ready()
+    let old = match sent.asked.pop() { Some(k) => k; None => panic("missing first part") }
+    lor_must(box.move_chat_work(rt, a, "chat", Some(7), store::ChatLocation::{ station: b, session: "chat", thread: Some(42) }), "away")
+    lor_must(box.move_chat_work(rt, b, "chat", Some(42), store::ChatLocation::{ station: a, session: "chat", thread: Some(7) }), "back before b sent")
+    let _ = rt.run_ready()
+    let lane = thread_flight_key(a, 7)
+    let current = match box.in_flight_threads.get(lane) { Some(c) => c; None => panic("missing current attempt") }
+    old(effect::Exit::Succeeded(HttpReply::{ status, headers: [], body: "{\"file\":{\"path\":\"/old\"}}".to_bytes() }))
+    let _ = rt.run_ready()
+    lor_must(sent.asked.length() == 1 && box.delivering_threads.length() == 0 && box.owns_thread_slot(lane, box.station_epoch(a), a, current), "no stale fallback, refusal or send")
+    lor_answer(rt, sent, 200, "{\"file\":{\"path\":\"/current\"}}")
+    lor_must(box.delivering_threads.get(lane).is_some(), "new upload kept")
+    lor_answer(rt, sent, 200, "{\"n\":3}")
+    lor_must(match box.outbox_entry(a, 7, "x") { Some(m) => m.seq == Some(3) && base_codec::json_stringify(m.raw_json).contains("/current"); None => false }, "new upload answered")
+    core.stop()
+  }
+}

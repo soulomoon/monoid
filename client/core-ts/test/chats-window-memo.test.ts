@@ -109,8 +109,8 @@ test("below-cutoff cold updates, led=1, mine=false, and other-project ticks run 
   const bRows: J[] = [];
   for (let i = 0; i < 20; i++) {
     const proj = i % 3 === 0 ? "alpha" : i % 3 === 1 ? "beta" : null;
-    aRows.push(makeRow("ws/a", `a-${i}`, now - i * 2000, { mine: true, project: proj, thread: i + 1 }));
-    bRows.push(makeRow("ws/b", `b-${i}`, now - (i * 2000 + 1000), { mine: true, project: proj, thread: i + 1 }));
+    aRows.push(makeRow("ws/a", `a-${i}`, now - i * 2000, { mine: true, project: proj, thread: i + 1, running: true }));
+    bRows.push(makeRow("ws/b", `b-${i}`, now - (i * 2000 + 1000), { mine: true, project: proj, thread: i + 1, running: true }));
   }
   aRows.push(makeRow("ws/a", "a-led", now + 1000, { mine: true, led: true, project: "alpha", thread: 99 }));
   bRows.push(makeRow("ws/b", "b-other", now + 2000, { mine: false, project: "beta", thread: 98 }));
@@ -118,7 +118,7 @@ test("below-cutoff cold updates, led=1, mine=false, and other-project ticks run 
   t.set(rows("ws/b"), bRows);
 
   const LIST = { topic: "chats", scope: "ws", mine: true, groupBy: "project" };
-  t.window(LIST, 10);
+  t.window(LIST, 15);
   t.subscribe(1, LIST);
   await t.read(u, 1);
 
@@ -133,7 +133,7 @@ test("below-cutoff cold updates, led=1, mine=false, and other-project ticks run 
   // 2) Update mine=false chat
   t.data.putChat("ws/b", makeRow("ws/b", "b-other", now + 6000, { mine: false, project: "beta", thread: 98, title: "other tick" }));
   // 3) Update below-cutoff cold chat (a-19 at now-38000 -> now-35000, tail is around now-9000, alpha max is now)
-  t.data.putChat("ws/a", makeRow("ws/a", "a-19", now - 35000, { mine: true, project: "beta", thread: 20, title: "cold tick" }));
+  t.data.putChat("ws/a", makeRow("ws/a", "a-19", now - 35000, { mine: true, project: "beta", thread: 20, title: "cold tick", running: true }));
   await t.read(u, 1);
 
   assert.equal(work.listed - listedBefore, 0, "no row projection wakeup on ignored/cold ticks");
@@ -154,8 +154,8 @@ test("in-window monotonic lastActiveAt bump maintains window and groupLatest in 
   const bRows: J[] = [];
   for (let i = 0; i < 15; i++) {
     const proj = i % 2 === 0 ? "alpha" : "beta";
-    aRows.push(makeRow("ws/a", `a-${i}`, now - i * 2000, { mine: true, project: proj, thread: i + 1 }));
-    bRows.push(makeRow("ws/b", `b-${i}`, now - (i * 2000 + 1000), { mine: true, project: proj, thread: i + 1 }));
+    aRows.push(makeRow("ws/a", `a-${i}`, now - i * 2000, { mine: true, project: proj, thread: i + 1, running: true }));
+    bRows.push(makeRow("ws/b", `b-${i}`, now - (i * 2000 + 1000), { mine: true, project: proj, thread: i + 1, running: true }));
   }
   t.set(rows("ws/a"), aRows);
   t.set(rows("ws/b"), bRows);
@@ -168,7 +168,7 @@ test("in-window monotonic lastActiveAt bump maintains window and groupLatest in 
   const runs = countStatements(t, ["ws/a", "ws/b"]);
 
   // Bump in-window chat `b-2` (currently ranked #6) to `now + 5000` (becomes #1 and raises `alpha` max).
-  t.data.putChat("ws/b", makeRow("ws/b", "b-2", now + 5000, { mine: true, project: "alpha", thread: 3, title: "b-2 hot" }));
+  t.data.putChat("ws/b", makeRow("ws/b", "b-2", now + 5000, { mine: true, project: "alpha", thread: 3, title: "b-2 hot", running: true }));
   await t.read(u, 1);
 
   assert.equal(runs.get(CHAT_READS.window.name) ?? 0, 0, "0 window SQL on monotonic in-window bump");
@@ -189,6 +189,32 @@ test("in-window monotonic lastActiveAt bump maintains window and groupLatest in 
     { mine: false, hidden: 0, watching: false, unread: false, projectMode: 0, threads: [], sessions: [], limit: 10 },
   );
   assert.equal(uncachedWin[0]!.id, "b-2");
+});
+
+test("stopped-row tick inside an unexpanded project group runs 0 grouped window SQL and 0 row wakeups", async () => {
+  const t = setup();
+  const u = ui();
+  const now = t.host.nowMs();
+  t.set(workspace(), workspaceOf(["a"], t.nowS()));
+  t.store.watch(link("ws/a"), () => {});
+  t.set(link("ws/a"), { state: "online" });
+  t.set(rows("ws/a"), [
+    makeRow("ws/a", "a-run", now, { mine: true, project: "alpha", thread: 1, running: true }),
+    makeRow("ws/a", "a-stop", now - 5000, { mine: true, project: "alpha", thread: 2 }),
+  ]);
+  const LIST = { topic: "chats", scope: "ws", groupBy: "project" };
+  t.window(LIST, 20);
+  t.subscribe(1, LIST);
+  await t.read(u, 1);
+
+  const runs = countStatements(t, ["ws/a"]);
+  const listedBefore = work.listed;
+  t.data.putChat("ws/a", makeRow("ws/a", "a-stop", now - 4000, { mine: true, project: "alpha", thread: 2, title: "stopped title tick" }));
+  await t.read(u, 1);
+
+  assert.equal(runs.get(CHAT_READS.windowGroupsActive.name) ?? 0, 0, "0 windowGroupsActive SQL on stopped-row tick");
+  assert.equal(runs.get(CHAT_READS.windowGroups.name) ?? 0, 0, "0 windowGroups SQL on stopped-row tick");
+  assert.equal(work.listed - listedBefore, 0, "0 row wakeups on stopped-row tick in unexpanded group");
 });
 
 test("#chatAnswers uses LRU so 600 unrelated named reads do not evict active quiet stations", async () => {
@@ -472,4 +498,133 @@ test("SQLite commit rollback invalidates live chatWindow and chatGroupLatest cac
   const baseP = { stations: ["ws/a"], mine: true, hidden: 0 as const, watching: false, projectMode: 0 as const, threads: [], sessions: [], limit: 10 };
   const liveWin = t.data.chatWindow(CHAT_READS.windowMine, baseP, { mine: true, hidden: 0, watching: false, unread: false, projectMode: 0, threads: [], sessions: [], limit: 10 });
   assert.deepEqual(liveWin.map((r) => [r.id, r.cols[1]]), [["c-0", now - 1000], ["c-1", now - 2000]]);
+});
+
+test("visible windows merge tied station streams in caller order and bound the rows read", () => {
+  const t = setup();
+  const ids = ["a", "b", "c", "other"];
+  t.set(workspace(), workspaceOf(ids, t.nowS()));
+  for (const id of ids) t.set(rows("ws/" + id), []);
+  const db = t.data.of("ws/a")!;
+  db.sql.exec(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+    INSERT INTO chat(station,id,archived,ord,pinned_at,last_active,mine,json)
+    SELECT CASE i%4 WHEN 0 THEN 'ws/other' WHEN 1 THEN 'ws/c' WHEN 2 THEN 'ws/a' ELSE 'ws/b' END,
+      printf('%05d',i),0,(i*37%71)/3.0,CASE WHEN i%7<>0 THEN 100 END,42,i%3,
+      CASE i%11 WHEN 1 THEN '{"hidden":true}' WHEN 2 THEN '{"opener":{"led":true}}' ELSE '{}' END FROM seq`);
+  const all = db.sql.all.bind(db.sql);
+  const seen: string[] = [];
+  let fetched = 0;
+  db.sql.all = (stmt, params) => {
+    const got = all(stmt, params);
+    seen.push(stmt);
+    fetched += got.length;
+    return got;
+  };
+  for (const mine of [false, true]) for (const limit of [1, 30, 90, 512]) {
+    const p = { stations: ["ws/b", "ws/a", "ws/b"], mine, hidden: 0 as const, watching: false, projectMode: 0 as const, threads: [], sessions: [], limit };
+    const read = mine ? CHAT_READS.windowMine : CHAT_READS.window;
+    const expected = db.chatCounted(read, p);
+    seen.length = fetched = 0;
+    const actual = t.data.chatWindow(read, p, { ...p, unread: false });
+    assert.deepEqual(actual.map((x) => [x.station, Number(x.archived), x.id, ...x.cols]), expected);
+    assert.ok(seen.some((s) => s.includes("INDEXED BY chat_visible")), "a tie at the cutoff needs a station seek");
+    assert.ok(fetched <= 4 * limit + 3, String(fetched));
+  }
+});
+
+test("empty stations keep pending items and their first listed row wakes the live window", async () => {
+  const t = setup();
+  const list = ui();
+  const topic = { topic: "chats", scope: "ws", mine: true };
+  t.set(workspace(), workspaceOf(["a", "b"], t.nowS()));
+  for (const id of ["a", "b"]) {
+    t.store.watch(link("ws/" + id), () => {});
+    t.set(link("ws/" + id), { state: "online" });
+    t.set(rows("ws/" + id), []);
+  }
+  t.subscribe(1, topic);
+  await t.read(list, 1);
+  const ids = () => value(t, topic).days.flatMap((d: J) => d.items.map((x: J) => x.id));
+  assert.deepEqual(ids(), []);
+  const key = t.views.local.pendingNew("ws/b", { runtime: "claude" });
+  t.views.local.pendingQueue(key, { text: "hello", attachments: [], quotes: [] });
+  await t.read(list, 1);
+  assert.deepEqual(ids(), [key]);
+  t.data.putChat("ws/a", makeRow("ws/a", "first", t.host.nowMs() - 1000));
+  await t.read(list, 1);
+  assert.deepEqual(ids(), [key, "first"]);
+});
+
+test("visible windows match full SQL with ties, overlays, exact counts and sparse selections", () => {
+  const t = setup();
+  t.set(workspace(), workspaceOf(["a", "b", "c"], t.nowS()));
+  const db = t.data.of("ws/a")!;
+  let seed = 0x2aabbcc;
+  const random = (n: number) => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n;
+  const addresses = ["ws/b", "ws/a", "ws/c"];
+  for (let i = 0; i < 90; i++) {
+    db.sql.run("INSERT INTO chat(station,id,archived,ord,thread,session,last_active,pinned_at,mine,json) VALUES (?,?,0,?,?,?,?,?,?,?)",
+      [addresses[i % 3]!, String(i), random(10) / 3, i, String(i), 8, 20, 1, "{}"]);
+  }
+  const ask = (stations: string[], mine: boolean, limit: number, threads: string[], sessions: string[]) => {
+    const p = { stations, mine, hidden: 0 as const, watching: false, threads, sessions, projectMode: 0 as const, limit };
+    const read = mine ? CHAT_READS.windowMine : CHAT_READS.window;
+    const expected = db.chatCounted(read, p);
+    const counts = new Map(stations.map((station) => [station, { n: Number(db.chatCounted(CHAT_READS.counts, { ...p, station })[0]![0]) }]));
+    const actual = t.data.chatWindow(read, p, { ...p, unread: false }, counts);
+    assert.deepEqual(actual.map((x) => [x.station, Number(x.archived), x.id, ...x.cols]), expected);
+  };
+  for (const n of [89, 90, 91]) ask(addresses, true, n, [], []);
+  ask([...addresses, ...Array.from({ length: 197 }, (_, i) => "ws/empty" + i)], false, 30, [], []);
+  for (let i = 0; i < 80; i++) {
+    const row = random(90);
+    db.sql.run("UPDATE chat SET pinned_at=?, last_active=?, mine=?, json=? WHERE station=? AND id=?",
+      [random(2) ? null : random(4), random(8), random(3), ["{}", '{"opener":{"led":true}}', '{"hidden":true}'][random(3)]!, addresses[row % 3]!, String(row)]);
+    ask(i % 3 === 0 ? ["ws/c", "ws/a"] : addresses, i % 2 === 0, random(70) + 1,
+      i % 5 === 0 ? ["ws/b\u00010"] : [], i % 7 === 0 ? ["ws/a\u00011"] : []);
+  }
+});
+
+test("full mine windows admit a formerly cold row and break ties in a batch without a reread", async () => {
+  const t = setup();
+  const u = ui();
+  const now = t.host.nowMs();
+  const topic = { topic: "chats", scope: "ws", mine: true };
+  const p = { stations: ["ws/a", "ws/b"], mine: true, hidden: 0 as const, watching: false, projectMode: 0 as const, threads: [], sessions: [], limit: 10 };
+  t.set(workspace(), workspaceOf(["a", "b"], t.nowS()));
+  const row = (station: string, i: number, delta: number) => makeRow(station, station.slice(-1) + i, now + delta, { thread: i + 1 });
+  for (const st of p.stations) {
+    t.store.watch(link(st), () => {});
+    t.set(link(st), { state: "online" });
+    t.set(rows(st), Array.from({ length: 15 }, (_, i) => row(st, i, -i * 1000)));
+  }
+  t.window(topic, p.limit);
+  t.subscribe(1, topic);
+  const db = t.data.of("ws/a")!;
+  const original = db.chatCounted.bind(db);
+  const check = async () => {
+    await t.read(u, 1);
+    const ids = value(t, topic).days.flatMap((d: J) => d.items.map((x: J) => x.id));
+    assert.deepEqual(ids, original(CHAT_READS.windowMine, p).map((r) => r[2]));
+  };
+  await check();
+  const runs = countStatements(t, p.stations);
+  // a12 ties b4 on time but wins by station. At the same time b12 loses by ord.
+  t.data.putChat("ws/b", row("ws/b", 12, -4000));
+  await check();
+  t.data.putChat("ws/a", row("ws/a", 12, -4000));
+  await check();
+  db.batch(() => {
+    // The first change pushes a12 out. The second puts it back in ahead of a13.
+    t.data.putChat("ws/a", row("ws/a", 13, 1000));
+    t.data.putChat("ws/a", row("ws/a", 12, 2000));
+  });
+  await check();
+  assert.equal(runs.get(CHAT_READS.windowMine.name) ?? 0, 0);
+  db.batch(() => {
+    t.data.putChat("ws/a", row("ws/a", 14, 3000));
+    t.data.dropChat("ws/a", "a12");
+    t.data.putChat("ws/a", row("ws/a", 13, -8000));
+  });
+  await check();
 });

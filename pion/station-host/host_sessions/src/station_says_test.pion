@@ -1,0 +1,145 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "sql_db"
+import "station_ops"
+import "station_sys"
+import "station_store"
+
+// The station's own words reach a session's platform thread through `station_says_in_tx` alone (station_says.pion).
+
+fn ss_db() -> sql_db::Db {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "schema")
+  debug_assert(open_station_said(db).is_ok(), "the actor's connection notes what it says")
+  let _ = db.run(
+    "INSERT INTO sessions(key, connect, scope, runtime, profile, workspace, ws, token, created_at, last_active_at) VALUES ('s-slack', 'sl1', 'thread', 'claude', 'p1', '/data/sessions/s-slack/workspace', 'w1', 'tok-1', 1, 1), ('s-app', 'chat', 'thread', 'claude', 'p1', '/data/sessions/s-app/workspace', 'w1', 'tok-2', 1, 1)",
+    [],
+  )
+  let _ = db.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES (1, 'slack:T1', 'C1', '1700.1', 1), (2, 'chat', 'chat', 's-app', 1)", [])
+  let _ = db.run("INSERT INTO thread_sessions(thread, session, connect, joined_at) VALUES (1, 's-slack', 'sl1', 1), (2, 's-app', 'chat', 1)", [])
+  db
+}
+
+fn ss_poster() -> ConnectPoster {
+  let made : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(4)
+  let box = match made { Ok(b) => b; Err(e) => panic(e) }
+  ConnectPoster::{ data: "/nonexistent-data", box, comma_bridge: host_connects::CommaBridge::new(), group_bridge: host_connects::GroupBridge::new() }
+}
+
+fn ss_sayer() -> StationSayer {
+  StationSayer::{ stop: host_runtime::CancelToken::new(), pool: None, plane: None, stands: None }
+}
+
+test "station words written through station_says_in_tx are noted once and said in their Slack thread, marked" {
+  let db = ss_db()
+  let _ = take_station_said(db)
+  let wrote = db.tx(fn(t : sql_db::Db) -> Result[(Int64, String), sql_db::SqlError] {
+    station_says_in_tx(t, "s-slack", 1L, "⚠️ the turn failed", 1700000000123L, notice=Some(station_store::EntryNotice::coded(station_ops::notice_code("station.notice.failed", args=[("error", base_codec::json_str("x"))], failed=true))))
+  })
+  let (n, ts) = match wrote { Ok(v) => v; Err(e) => panic(e.message) }
+  debug_assert(ts == station_store::format_message_ts(1700000000123L, n), "its own ts, as the store keeps it")
+  let said = take_station_said(db)
+  debug_assert(said.length() == 1 && said[0].0 == 1L && said[0].1 == n && said[0].2 == "s-slack", "noted once with its session")
+  debug_assert(take_station_said(db).length() == 0, "taken: not said again")
+  match station_said_post(db, ss_poster(), ss_sayer(), "w-home", 1L, n, "s-slack") {
+    Some(job) => {
+      debug_assert(job.is_slack && !job.is_comma && !job.is_group && !job.is_weixin && !job.is_plugin, "a Slack thread")
+      debug_assert(job.connect_id == "sl1" && job.channel == "C1" && job.reply_ts_opt == Some("1700.1"), "its connect, channel and thread")
+      debug_assert(job.text == "⚠️ the turn failed\u{2063}", "marked as the station's (sessions/chat.ts markNotice)")
+      debug_assert(job.want_ws == "w1" && job.session == "s-slack", "the session's workspace (its id, not its directory)")
+      debug_assert(job.card_raw.is_none() && job.files.length() == 0, "words alone")
+    }
+    None => panic("a Slack thread's notice is said there")
+  }
+  // The entry in the store keeps its words unmarked.
+  match db.first("SELECT text FROM entries WHERE thread=1 AND n=?1", [sql_db::int64_to_json(n)]) {
+    Ok(Some(r)) => debug_assert(text_column(r, "text") == "⚠️ the turn failed", "kept unmarked")
+    _ => panic("kept")
+  }
+}
+
+test "a station write rolled back notes nothing; a still.fail chat's notice and a person's entry stay in the store" {
+  let db = ss_db()
+  let _ = take_station_said(db)
+  let rolled = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = station_says_in_tx(t, "s-slack", 1L, "never kept", 1L)?
+    let _ = t.run("SELECT * FROM no_such_table", [])?
+    Ok(())
+  })
+  debug_assert(rolled.is_err(), "rolled back")
+  debug_assert(take_station_said(db).length() == 0, "a write rolled back notes nothing")
+  let app = db.tx(fn(t : sql_db::Db) -> Result[(Int64, String), sql_db::SqlError] { station_says_in_tx(t, "s-app", 2L, "stopped", 2L) })
+  let app_n = match app { Ok(v) => v.0; Err(e) => panic(e.message) }
+  let said = take_station_said(db)
+  debug_assert(said.length() == 1, "noted")
+  debug_assert(station_said_post(db, ss_poster(), ss_sayer(), "w-home", 2L, app_n, "s-app").is_none(), "a still.fail chat is the store itself")
+  // A person's entry (or one gone) is never said for the station.
+  let person = db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+    let msg = station_store::NewMessage::{ thread: 1L, ts: Some("1700.2"), author_kind: "person", author: "U1", agent_identity: None, text: Some("hi"), attachments: None, quotes: None, declared: None, client: None, card: None, options: None, proposal: None, at: 3L }
+    let (n, _) = station_store::insert_message_in_tx(t, msg)?
+    Ok(n)
+  })
+  let person_n = match person { Ok(n) => n; Err(e) => panic(e.message) }
+  debug_assert(station_said_post(db, ss_poster(), ss_sayer(), "w-home", 1L, person_n, "s-slack").is_none(), "a person's entry")
+  debug_assert(station_said_post(db, ss_poster(), ss_sayer(), "w-home", 1L, 999L, "s-slack").is_none(), "an entry not there")
+}
+
+test "a connection that is not the actor's keeps the station's words and notes nothing" {
+  let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "schema")
+  let _ = db.run("INSERT INTO threads(id, surface, channel, thread_ts, created_at) VALUES (1, 'slack:T1', 'C1', '1700.1', 1)", [])
+  let wrote = db.tx(fn(t : sql_db::Db) -> Result[(Int64, String), sql_db::SqlError] { station_says_in_tx(t, "s-x", 1L, "kept", 9L) })
+  debug_assert(wrote.is_ok(), "kept all the same")
+  debug_assert(take_station_said(db).length() == 0, "nothing noted: its writer tells the actor (Request::StationSaid)")
+}
+
+test "a thread's notice with no session named goes out through the thread's first session's connect" {
+  let db = ss_db()
+  let wrote = db.tx(fn(t : sql_db::Db) -> Result[(Int64, String), sql_db::SqlError] { station_says_in_tx(t, "", 1L, "a copy failed", 5L) })
+  let n = match wrote { Ok(v) => v.0; Err(e) => panic(e.message) }
+  match station_said_post(db, ss_poster(), ss_sayer(), "w-home", 1L, n, "") {
+    Some(job) => debug_assert(job.session == "s-slack" && job.connect_id == "sl1", "the thread's session and connect")
+    None => panic("said")
+  }
+}
+
+// Every `NewMessage` of the station's own (`author_kind` "station") built in this package's sources (and
+// host_plugins'), by file: `station_says_in_tx` alone, and those listed with why they are not said there.
+fn ss_station_entries() -> Array[(String, Int)] {
+  let root = match txg_repo_root() { Some(r) => r; None => panic("the repository's root") }
+  let out : Array[(String, Int)] = []
+  for dir in ["/pion/station-host/host_sessions/src", "/pion/station-host/host_plugins/src"] {
+    let src = root + dir
+    let names = match station_sys::read_dir(src) { Some(ns) => ns; None => panic("read_dir " + src) }
+    for name in names {
+      if !name.ends_with(".pion") || name.ends_with("_test.pion") { continue }
+      let text = match station_sys::read_file_strict(src + "/" + name) { Ok(b) => b.to_string(); Err(_) => panic("read " + name) }
+      let flat = text.replace(" ", "")
+      let n = flat.split("author_kind:\"station\"").length() - 1
+      if n > 0 { out.push((name, n)) }
+    }
+  }
+  out
+}
+
+test "the station's own entries are written through station_says_in_tx, but for those listed" {
+  // Each listed with why it is not said through the entry point:
+  // - lead_notice.pion, machine_sessions.pion: in a still.fail chat alone (`lead_here`; a chat continued on the machine).
+  // - relay.pion: the opening and the word back are posted first and kept with their platform `ts` (relay.ts).
+  // - cc.pion: copies posted first and kept with their `ts`; a failed copy's note noted by `note_station_said_in_tx`.
+  // - asks_store.pion (host_plugins): a plugin ask's outcome for its asking session, whose card is in a still.fail chat.
+  let allowed : Map[String, Int] = Map::new()
+  allowed.set("station_says.pion", 1)
+  allowed.set("lead_notice.pion", 1)
+  allowed.set("machine_sessions.pion", 1)
+  allowed.set("relay.pion", 2)
+  allowed.set("cc.pion", 1)
+  allowed.set("asks_store.pion", 1)
+  for e in ss_station_entries() {
+    match allowed.get(e.0) {
+      Some(k) => debug_assert(e.1 == k, e.0 + " writes " + e.1.to_string() + " station entries, listed for " + k.to_string())
+      None => panic(e.0 + " writes a station entry outside station_says_in_tx: write it through it, or list it here with why")
+    }
+  }
+}

@@ -6,15 +6,19 @@
 // those rows, the bytes of text bound to those that write, by statement as well; and, printed only, the core's `work`
 // counters (work.ts).
 import { isMainThread, parentPort, workerData } from "node:worker_threads";
-import { holds } from "../src/data.ts";
+import type { SqlBudget } from "../src/host-of.ts";
 import { NodeSql } from "../src/hosts/node-sql.ts";
+import { countBuckets, type Buckets } from "./chat-counts-scale.ts";
+import { SqlMeter } from "../src/hosts/sql-meter.ts";
+import { WasmSql, wasmCapiOf, type WasmDb } from "../src/hosts/wasm-sql.ts";
+import { Effect } from "effect";
 import { holdLanguage } from "../src/i18n.ts";
-import { parseTopic, type Topic } from "../src/protocol.ts";
+import { parseTopic, topicKey, type Topic } from "../src/protocol.ts";
 import { EVICT_AFTER_MS } from "../src/store.ts";
 import { FakeHost } from "../src/testing.ts";
 import { work, workSince, type Work } from "../src/work.ts";
-import { CHAT, PLAIN_WORKSPACE, SIZE, fixture, more, type Size } from "./real-size.ts";
-import { AGAIN, ASKED, CAUSES, LONG, WINDOWS, held, topicOf, type Cause } from "./real-size-asked.ts";
+import { CHAT, PLAIN_WORKSPACE, SIZE, type Size } from "./real-size.ts";
+import { AGAIN, ASKED, CAUSES, LONG, WINDOWS, held, liveOf, topicOf, type Cause } from "./real-size-asked.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -24,17 +28,19 @@ type J = any;
 export type Statement = { sql: string; runs: number; rows: number; bytes: number; written: number };
 /// What answering or a change took: statements run, rows read, bytes of text read, bytes of text written; bytes sent (as
 /// topic-bytes weighs them); the statements that read most; each `work` counter that moved.
-export type Measured = { statements: number; rows: number; read: number; written: number; sent: number; top: Statement[]; work: Record<string, number>; error?: string };
+export type Measured = { statements: number; rows: number; read: number; written: number; sent: number; top: Statement[]; work: Record<string, number>; error?: string; buckets?: Buckets; kern?: Record<string, number[]> };
 export type Interaction = { name: string; waited: Measured; idle: Measured; unanswered: string[] };
 /// What a change cost (by its cause's name, `<cause> six pages` done with the chat's six pages loaded): `alone`, on a core
 /// started anew on the device, nothing of the app's asked (the write's own cost); `held`, on a rig holding every way the
 /// app asks, at rest (the write and every reader's reaction).
 export type Changed = { name: string; alone: Measured; held: Measured };
-export type Found = { size: Size; asked: { name: string; cold: Measured; warm: Measured }[]; interactions: Interaction[]; changes: Changed[] };
+export type Found = { size: Size; asked: { name: string; cold: Measured; warm: Measured }[]; interactions: Interaction[]; changes: Changed[]; kernText?: Record<string, string> };
 
 // ── the instrument ──
 
 const count = { statements: 0, rows: 0, read: 0, written: 0 };
+let measuring = false;
+let seeding = false;
 let by = new Map<string, Statement>();
 const utf8 = (s: string) => Buffer.byteLength(s, "utf8");
 const statementOf = (sql: string): Statement => {
@@ -59,6 +65,8 @@ const wrote = (s: Statement, sql: string, params: unknown[]) => {
   const all = proto.all, run = proto.run, exec = proto.exec;
   proto.all = function (sql: string, params: unknown[] = []) {
     const rows = all.call(this, sql, params) as unknown[][];
+    count.statements++;
+    if (!measuring) return rows;
     let bytes = 0;
     for (const row of rows) for (const v of row) bytes += textOf(v);
     const s = statementOf(sql);
@@ -66,30 +74,143 @@ const wrote = (s: Statement, sql: string, params: unknown[]) => {
     s.runs++;
     s.rows += rows.length;
     s.bytes += bytes;
-    count.statements++;
     count.rows += rows.length;
     count.read += bytes;
     return rows;
   };
   proto.run = function (sql: string, params: unknown[] = []) {
-    const s = statementOf(sql);
-    s.runs++;
-    wrote(s, sql, params);
     count.statements++;
+    if (measuring) {
+      const s = statementOf(sql);
+      s.runs++;
+      wrote(s, sql, params);
+    }
     return run.call(this, sql, params);
   };
   proto.exec = function (sql: string) {
-    statementOf(sql).runs++;
     count.statements++;
+    if (measuring) statementOf(sql).runs++;
     return exec.call(this, sql);
   };
 }
 
+// (each account's database in SQLite's WASM build (TOPIC_WORK_SQL=node: node:sqlite, as before, for a comparison), every statement measured by the kernel's meter
+// (`METER`), counted here as NodeSql's are above)
+const buckets: Buckets = {};
+export const METER = new SqlMeter();
+const WASM = process.env.TOPIC_WORK_SQL !== "node";
+if (WASM) {
+  const sqlite3 = await (await import("@sqlite.org/sqlite-wasm")).default();
+  const capi = wasmCapiOf(sqlite3);
+  const dbs = new WeakMap<FakeHost, Map<string, WasmSql>>();
+  const hp = FakeHost.prototype as J;
+  hp.openDb = function (this: FakeHost, name: string) {
+    return Effect.suspend(() => {
+      const hooked = (this as J).openDbHook?.(name) ?? null;
+      if (hooked instanceof Error) return Effect.fail(hooked);
+      if (hooked !== null) return Effect.succeed(hooked);
+      let m = dbs.get(this);
+      if (!m) dbs.set(this, (m = new Map()));
+      let sql = m.get(name);
+      if (!sql) {
+        const raw = new sqlite3.oo1.DB(":memory:");
+        sql = new WasmSql(raw as unknown as WasmDb, capi, METER);
+        const all = sql.all.bind(sql);
+        sql.all = (statement, params = []) => {
+          const rows = all(statement, params);
+          if (measuring) countBuckets(buckets, statement, params[0], (s, ids) => raw.selectValue(s, [ids]));
+          return rows;
+        };
+        // While building the fixture, use the VM step budget alone. A wall-clock interruption rolls back
+        // the index write and clears the Slack caches, so CPU load changes what the first update reads.
+        const step = sql.step.bind(sql);
+        sql.step = <T>(budget: SqlBudget, fn: () => T) =>
+          step(seeding && budget.steps !== undefined ? { steps: budget.steps } : budget, fn);
+        m.set(name, sql);
+      }
+      return Effect.succeed(sql);
+    });
+  };
+  hp.deleteDb = function (this: FakeHost, name: string) {
+    return Effect.sync(() => {
+      const m = dbs.get(this);
+      const sql = m?.get(name);
+      m?.delete(name);
+      (sql as J)?.close?.();
+    });
+  };
+  // (a database closed by the core is kept, as NodeSql's `keep` keeps it: a core started anew opens it again)
+  (WasmSql.prototype as J).close = function () {};
+  const proto = WasmSql.prototype as J;
+  const all = proto.all, run = proto.run, exec = proto.exec;
+  proto.all = function (sql: string, params: unknown[] = []) {
+    const rows = all.call(this, sql, params) as unknown[][];
+    count.statements++;
+    if (!measuring) return rows;
+    let bytes = 0;
+    for (const row of rows) for (const v of row) bytes += textOf(v);
+    const s = statementOf(sql);
+    wrote(s, sql, params);
+    s.runs++;
+    s.rows += rows.length;
+    s.bytes += bytes;
+    count.rows += rows.length;
+    count.read += bytes;
+    return rows;
+  };
+  proto.run = function (sql: string, params: unknown[] = []) {
+    count.statements++;
+    if (measuring) {
+      const s = statementOf(sql);
+      s.runs++;
+      wrote(s, sql, params);
+    }
+    return run.call(this, sql, params);
+  };
+  proto.exec = function (sql: string) {
+    count.statements++;
+    if (measuring) statementOf(sql).runs++;
+    return exec.call(this, sql);
+  };
+}
+/// What the kernel's meter counted, a take at each snapshot (`kern`): a measure between two snapshots is the takes between
+/// them merged, its sums and its most steps of one statement exact. Each fingerprint's text, as the meter said it.
+type Taken = Map<string, [number, number, number, number, number, number]>;
+const takes: Taken[] = [];
+export const KERN_TEXT = new Map<string, string>();
+/// The index of the take made now (what it counted since the one before).
+const kern = (): number => {
+  if (!WASM) return 0;
+  const t = METER.table(true);
+  if (t.other.calls > 0) throw new Error(`the meter spilled ${t.other.calls} statements into other`);
+  const m: Taken = new Map();
+  for (const e of t.entries) {
+    KERN_TEXT.set(e.fp, e.text);
+    m.set(e.fp, [e.calls, e.steps, e.fullscan, e.sorts, e.autoindex, e.stepsMax]);
+  }
+  takes.push(m);
+  return takes.length;
+};
+/// The takes after snapshot `a`'s up to `b`'s, merged: by fingerprint, calls, steps, full-scan steps, sorts, automatic
+/// indexes and the most steps of one statement.
+const kernBetween = (a: number, b: number): Record<string, number[]> => {
+  const out: Record<string, number[]> = {};
+  for (let i = a; i < b; i++) {
+    for (const [fp, v] of takes[i]!) {
+      const w = (out[fp] ??= [0, 0, 0, 0, 0, 0]);
+      for (let k = 0; k < 5; k++) w[k]! += v[k]!;
+      w[5] = Math.max(w[5]!, v[5]);
+    }
+  }
+  return out;
+};
+
 /// The counters as they stand: the totals, each statement's (since the last `mark`), the core's `work`.
-type Snap = { count: typeof count; by: Statement[]; work: Work };
-const snap = (): Snap => ({ count: { ...count }, by: [...by.values()].map((s) => ({ ...s })), work: { ...work } });
+type Snap = { count: typeof count; by: Statement[]; work: Work; kern: number; buckets: Buckets };
+const snap = (): Snap => ({ count: { ...count }, by: [...by.values()].map((s) => ({ ...s })), work: { ...work }, buckets: { ...buckets }, kern: kern() });
 /// Where measuring begins: each statement's counted afresh from here.
 const mark = (): Snap => {
+  measuring = true;
   by = new Map();
   return snap();
 };
@@ -101,7 +222,7 @@ const between = (from: Snap, to: Snap, sent: number, error?: string): Measured =
   const top = [...to.by].sort((a, b) => b.bytes - a.bytes || b.runs - a.runs).slice(0, TOP).map((s) => ({ ...s, sql: s.sql.replace(/\s+/g, " ").trim().slice(0, 120) }));
   return {
     statements: to.count.statements - from.count.statements, rows: to.count.rows - from.count.rows, read: to.count.read - from.count.read, written: to.count.written - from.count.written,
-    sent, top, work: moved, ...(error !== undefined ? { error } : {}),
+    sent, top, work: moved, ...(error !== undefined ? { error } : {}), ...(WASM ? { kern: kernBetween(from.kern, to.kern), buckets: to.buckets } : {}),
   };
 };
 
@@ -116,11 +237,21 @@ let sentOnce = 0;
   const proto = FakeHost.prototype as J;
   const emit = proto.emit;
   proto.emit = function (client: number, message: J) {
+    // Client 9 is this harness's synthetic live-topic keeper; its emissions are discarded by `rest()` without inspection,
+    // so skip FakeHost's deep JSON round-trip for client 9 while keeping `emitted.length` accurate for `rest()`.
+    if (client === 9) {
+      this.emitted.push([client, message]);
+      return;
+    }
     emit.call(this, client, message);
-    if (client === 1) sentAll += bytes(message);
-    if (client === 1 && !(typeof message?.id === "number" && message.id > AGAIN)) sentOnce += bytes(message);
-    const id = message?.id;
-    if (client === 1 && typeof id === "number" && !answered.has(id) && ("value" in message || "error" in message)) answered.set(id, { message, at: snap(), n: answered.size });
+    if (!measuring) return;
+    if (client === 1) {
+      const n = bytes(message);
+      sentAll += n;
+      if (!(typeof message?.id === "number" && message.id > AGAIN)) sentOnce += n;
+      const id = message?.id;
+      if (typeof id === "number" && !answered.has(id) && ("value" in message || "error" in message)) answered.set(id, { message, at: snap(), n: answered.size });
+    }
   };
 }
 const enc = new TextEncoder();
@@ -128,9 +259,23 @@ const bytes = (m: unknown) => enc.encode(JSON.stringify(m)).length;
 
 // ── a device with the workspace on it, and a core started anew on it ──
 
+/// Finish indexing the fixture before closing its database or measuring the first change. At ten times the
+/// usual size, the chat search index can still have rows to process after the last subscription gets its answer.
+async function ready(long: boolean) {
+  seeding = true;
+  try {
+    const h = await held(long);
+    await Effect.runPromise(h.t.data.maintained);
+    await rest(h);
+    return h;
+  } finally {
+    seeding = false;
+  }
+}
+
 /// The host whose database holds the workspace (real-size-asked.ts `held`: the chat with its last page, or its six).
 async function device(long: boolean): Promise<FakeHost> {
-  const h = await held(long);
+  const h = await ready(long);
   h.t.store.runner.shutdown();
   return h.t.host;
 }
@@ -149,14 +294,18 @@ async function rest(h: Started): Promise<void> {
 
 /// A core started anew on `host` (cold: nothing of it kept in memory), with what comes of the network as the sync keeps
 /// it while the app runs (the station topics no table holds, watched and set), at rest, nothing of the app's asked yet.
-async function started(host: FakeHost, long: boolean): Promise<Started> {
+/// Only topics in `preShape` need client 9's UI-shaped subscription cache; the rest stay watched internally so views
+/// read their exact values without shaping and emitting every unused live topic on every cold start.
+async function started(host: FakeHost, long: boolean, preShape: "all" | ReadonlySet<string>): Promise<Started> {
+  measuring = false;
   const h = await held(long, { host, cold: true });
-  const live = [...fixture(h.base, h.chat), ...more(h.base)].filter(([topic]) => !holds(topic));
-  live.forEach(([topic], i) => h.t.store.subscribe(9, i + 1, topic, false));
-  for (let round = 0; round < 2; round++) {
-    h.setLive();
-    await h.t.host.time.pass(100);
-  }
+  const live = liveOf(h.base, h.chat);
+  live.forEach(([topic], i) => {
+    if (preShape === "all" || preShape.has(topicKey(topic))) h.t.store.subscribe(9, i + 1, topic, false);
+    else h.t.store.watch(topic, () => {});
+  });
+  h.setLive();
+  await h.t.host.time.pass(200);
   await rest(h);
   return h;
 }
@@ -183,13 +332,14 @@ async function askedAll(skip: Set<string>): Promise<Found["asked"]> {
   for (const long of [false, true]) {
     const host = await device(long);
     for (const name of Object.keys(ASKED).filter((n) => LONG.has(n) === long && !skip.has(n))) {
-      const h = await started(host, long);
       const topic = topicOf(name);
+      const h = await started(host, long, new Set([topicKey(topic)]));
       answered.clear();
       let m = mark();
       h.t.store.subscribe(1, 1, topic, true);
       await answers(h, [1]);
       const c = toAnswer(m, 1);
+      measuring = false;
       h.t.store.unsubscribe(1, 1);
       await h.t.host.time.pass(EVICT_AFTER_MS + 2000, 1000);
       await rest(h);
@@ -199,6 +349,7 @@ async function askedAll(skip: Set<string>): Promise<Found["asked"]> {
       h.t.store.subscribe(1, 2, topic, true);
       await answers(h, [2]);
       const w = toAnswer(m, 2);
+      measuring = false;
       out.push({ name, cold: c, warm: w });
       h.t.store.runner.shutdown();
     }
@@ -273,7 +424,8 @@ async function interactionsAll(): Promise<Interaction[]> {
   const host = await device(false);
   const out: Interaction[] = [];
   for (const [name, x] of Object.entries(INTERACTIONS)) {
-    const h = await started(host, false);
+    const pre = new Set([...x.before, ...x.asks].map(([t]) => topicKey(parseTopic(t) as Topic)));
+    const h = await started(host, false, pre);
     const ask = (asks: Ask[], from: number) =>
       asks.map(([topic, waited, window], i) => {
         const t = parseTopic(topic) as Topic;
@@ -296,6 +448,7 @@ async function interactionsAll(): Promise<Interaction[]> {
     await answers(h, asked.map((a) => a.id));
     await rest(h);
     const idle = between(m, snap(), sentAll - sentFrom);
+    measuring = false;
     const unanswered = asked.filter((a) => !answered.has(a.id)).map((a) => a.name);
     out.push({ name, waited, idle, unanswered });
     h.t.store.runner.shutdown();
@@ -318,7 +471,9 @@ async function change(h: Started, cause: Cause): Promise<Measured> {
   } catch (e) {
     error = String((e as Error)?.stack ?? e);
   }
-  return between(m, snap(), sentOnce - sentFrom, error);
+  const out = between(m, snap(), sentOnce - sentFrom, error);
+  measuring = false;
+  return out;
 }
 
 /// Each cause of `CAUSES` (again with the chat's six pages loaded where it says `long`), one after another in its order:
@@ -330,10 +485,11 @@ async function changesAll(): Promise<Changed[]> {
     const causes = Object.entries(CAUSES).filter(([, c]) => (long ? c.long === true : true));
     const name = (cause: string) => (long ? `${cause} six pages` : cause);
     const alone = new Map<string, Measured>();
-    const a = await started(await device(long), long);
+    const a = await started(await device(long), long, "all");
     for (const [cause, c] of causes) alone.set(name(cause), await change(a, c));
     a.t.store.runner.shutdown();
-    const h = await held(long);
+    measuring = false;
+    const h = await ready(long);
     for (const [cause, c] of causes) out.push({ name: name(cause), alone: alone.get(name(cause))!, held: await change(h, c) });
     h.t.store.runner.shutdown();
   }
@@ -347,5 +503,5 @@ export async function measure(skip: string[]): Promise<Found> {
 }
 
 if (!isMainThread && (workerData as J)?.topicWork === true) {
-  measure((workerData as J).skip ?? []).then((f) => parentPort!.postMessage(f), (e) => parentPort!.postMessage({ error: String(e?.stack ?? e) }));
+  measure((workerData as J).skip ?? []).then((f) => parentPort!.postMessage(WASM ? { ...f, kernText: Object.fromEntries(KERN_TEXT) } : f), (e) => parentPort!.postMessage({ error: String(e?.stack ?? e) }));
 }

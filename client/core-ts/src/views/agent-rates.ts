@@ -21,21 +21,22 @@ export function agentRates(sources: Source[]) {
     const key = get(v, "key");
     const rate = get(v, "rate");
     return typeof key === "string" && typeof rate === "number" && Number.isFinite(rate) && rate > 0 ? [{ source: s, key, rate }] : [];
-  }));
-  const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
-  all.sort((a, b) => b.rate - a.rate || order(a.source.address, b.source.address) || order(a.key, b.key));
-  const total = all.reduce((n, r) => n + r.rate, 0);
-  const rows = all.slice(0, RATE_ROWS).map(({ source, key, rate }) => {
+  })).map(({ source, key, rate }) => {
     const named = source.named(key);
-    return {
-      key: `${source.address}\n${key}`,
-      title: named.title || t("core-views.rates.untitled"),
-      sub: [source.name, named.model].filter(Boolean).join(" · "),
-      rate: t("core-views.rates.value", { n: count(rate) }),
-      station: source.address,
-      chat: named.chat,
-    };
+    return { key: `${source.address}\n${key}`, title: named.title || t("core-views.rates.untitled"), named, source, rate };
   });
+  // By title, then by key: a row keeps its place as speeds change (by speed, rows swapped places on every update).
+  const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
+  all.sort((a, b) => order(a.title, b.title) || order(a.key, b.key));
+  const total = all.reduce((n, r) => n + r.rate, 0);
+  const rows = all.slice(0, RATE_ROWS).map(({ key, title, named, source, rate }) => ({
+    key,
+    title,
+    sub: [source.name, named.model].filter(Boolean).join(" · "),
+    rate: t("core-views.rates.value", { n: count(rate) }),
+    station: source.address,
+    chat: named.chat,
+  }));
   const unavailable = present.length === 0 && sources.length > 0;
   return {
     title: t("core-views.rates.title"),

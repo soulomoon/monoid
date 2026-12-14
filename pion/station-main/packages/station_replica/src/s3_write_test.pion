@@ -1,0 +1,190 @@
+import "crypto"
+import "station_common"
+
+fn upload_ok[T](result : Result[T, String]) -> T {
+  match result { Ok(v) => v; Err(msg) => panic(msg) }
+}
+
+test "S3 tracked writes hash the sealed stream and verify the completion document" {
+  let tag = "\"Case-2\""
+  let parts : Array[Bytes] = []
+  let aborted : Array[String] = []
+  let conflict = [false]
+  let start = "<CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
+  let end = "</CompleteMultipartUploadResult>"
+  let xml = [" \n<?xml version=\"1.0\"?>\n" + start + "<Key>a&amp;b</Key><ETag>&quot;Case-2&quot;</ETag>" + end]
+  let client = S3Client::new(
+    sk_target("bucket", ""),
+    fn() -> Int64 { 0L },
+    fn(method : String, url : String, _headers : Map[String, String], body : Bytes) -> Result[S3HttpResponse, String] {
+      let h : Map[String, String] = Map::new()
+      let text = if method == "PUT" {
+        parts.push(body)
+        h.set("ETag", if url.contains("partNumber=") { "\"part\"" } else { tag })
+        ""
+      } else if method == "DELETE" {
+        aborted.push(url)
+        ""
+      } else if url.contains("uploads=") {
+        "<InitiateMultipartUploadResult><UploadId>one</UploadId></InitiateMultipartUploadResult>"
+      } else {
+        if conflict[0] { h.set("etag", "\"different\"") }
+        xml[0]
+      }
+      Ok(S3HttpResponse::{ status: 200, headers: h, body: text.to_bytes() })
+    },
+    multipart_threshold=400000,
+    multipart_part_size=262144,
+  )
+  let key = sk_key()
+  let ctx = Sfb1Context::{ ws: "ws", origin: sk_origin, logical_path: "file" }
+  let salt = Bytes::new(16)
+  let single = "single".to_bytes()
+  let first = fence_ok(client.put_tracked("a&b", single))
+  assert(first.sha256 == crypto::sha256_hex(single) && first.size == 6L && first.etag == Some(tag))
+  let plain = Bytes::new(524301)
+  let wire = upload_ok(sfb1_seal(key, ctx, plain, salt, frame_max=262144))
+  let check = fn(w : S3Write) {
+    assert(w.sha256 == crypto::sha256_hex(wire) && w.size == wire.length().to_int64() && w.etag == Some(tag))
+  }
+  check(fence_ok(client.put_tracked("a&b", wire)))
+  let upload = fn() -> Result[S3Write, String] {
+    let stream = S3StreamUploader::new(client, "a&b", key, ctx, salt, part_bytes=262144, tracked=true)?
+    stream.push_plain(plain)?
+    stream.finish_tracked()
+  }
+  let before = parts.length()
+  check(upload_ok(upload()))
+  assert(parts.length() == before + 3)
+  assert(concat_bytes([parts[before], parts[before + 1], parts[before + 2]]) == wire)
+  conflict[0] = true
+  assert(upload().is_err())
+  conflict[0] = false
+  for success in ["<CompleteMultipartUploadResult/>", start + "<Key>a&amp;b</Key>" + end, start + "<ETag>W/\"weak\"</ETag>" + end] {
+    xml[0] = success
+    assert(fence_ok(client.put_tracked("a&b", wire)).etag.is_none())
+  }
+  let bad = ["", "<Error><Code>InternalError</Code></Error>", start + "<Error/>" + end,
+    start + "<Key>other</Key>" + end, start + "<ETag>broken" + end, start + "<ETag>one</ETag><ETag>two</ETag>" + end,
+    start + "</CompleteMultipartUploadResult", start + end + "<Error/>"]
+  for failure in bad {
+    xml[0] = failure
+    assert(client.put_tracked("a&b", wire).is_err())
+  }
+  assert(upload().is_err() && aborted.length() == bad.length() + 2)
+}
+
+test "S3 tracked reads distinguish missing tags from conflicts and invalid responses" {
+  let tag = "\"Case-2\""
+  let h : Map[String, String] = Map::new()
+  let status = [200]
+  let body = [""]
+  let c = S3Client::new(
+    sk_target("bucket", ""),
+    fn() -> Int64 { 0L },
+    fn(method : String, _url : String, headers : Map[String, String], _body : Bytes) -> Result[S3HttpResponse, String] {
+      if method != "PUT" { assert(headers["if-match"] == tag && headers["authorization"].contains("if-match")) }
+      Ok(S3HttpResponse::{ status: status[0], headers: h, body: body[0].to_bytes() })
+    },
+  )
+  let put = fn() -> Result[S3Write, S3ErrorKind] { c.put_tracked("k", "abc".to_bytes()) }
+  assert(fence_ok(put()).etag.is_none())
+  for name in ["ETag", "Content-Length", "Content-Range"] {
+    h.set(name, if name == "ETag" { tag + ", " + tag } else { "0, 0" })
+    assert(put().is_err())
+    let lower = station_common::ascii_lower(name)
+    h.set(name, tag)
+    h.set(lower, tag)
+    assert(put().is_err())
+    let _ = h.remove(name)
+    let _ = h.remove(lower)
+  }
+  h.set("ETag", "\"a,b\"")
+  assert(fence_ok(put()).etag == Some("\"a,b\""))
+  h.set("ETag", "W/\"weak\"")
+  assert(fence_ok(put()).etag.is_none())
+  h.set("ETag", tag)
+  body[0] = "<Error/>"
+  assert(put().is_err())
+  body[0] = ""
+  status[0] = 202
+  assert(put().is_err())
+  let _ = h.remove("ETag")
+  h.set("Content-Length", "3")
+  let read = fn() -> Result[Option[S3Version], S3ErrorKind] { c.head_version("k", tag) }
+  for n in [202, 206, 403, 412, 503] {
+    status[0] = n
+    assert(read().is_err())
+  }
+  status[0] = 404
+  assert(fence_ok(read()).is_none())
+  status[0] = 200
+  match fence_ok(read()) { Some(v) => assert(v.size == 3L && v.etag.is_none()); None => panic("missing HEAD") }
+  for n in ["", "-1", "3.0", "1e3", "9007199254740992"] {
+    h.set("Content-Length", n)
+    assert(read().is_err())
+  }
+  h.set("Content-Length", "3")
+  for wrong in ["\"case-2\"", "W/\"weak\"", ""] {
+    h.set("ETag", wrong)
+    assert(read().is_err())
+  }
+  h.set("ETag", tag)
+  match fence_ok(read()) { Some(v) => assert(v.etag == Some(tag)); None => panic("missing HEAD") }
+  status[0] = 206
+  body[0] = "abc"
+  h.set("Content-Range", "bytes 0-2/5")
+  let range = fn() -> Result[S3Range, S3ErrorKind] { c.get_range("k", Some(0L), 3, Some(tag)) }
+  assert(fence_ok(range()).body.to_string() == "abc")
+  let check = fn(missing : Bool) {
+    match range() { Err(e) => assert(is_s3_missing_etag(e) == missing); Ok(_) => panic("unexpected range") }
+  }
+  let _ = h.remove("ETag")
+  check(true)
+  h.set("ETag", tag + ", " + tag)
+  check(false)
+  h.set("ETag", tag)
+  h.set("etag", tag)
+  check(false)
+  let _ = h.remove("etag")
+  h.set("ETag", "\"case-2\"")
+  check(false)
+  let _ = h.remove("ETag")
+  body[0] = "ab"
+  check(false)
+}
+
+// R2 compresses its XML answers for a client that accepts gzip. Every upload request asks for identity and signs it.
+test "S3 upload requests ask for identity encoding and sign it" {
+  let seen : Array[String] = []
+  let client = S3Client::new(
+    sk_target("bucket", ""),
+    fn() -> Int64 { 0L },
+    fn(method : String, url : String, headers : Map[String, String], _body : Bytes) -> Result[S3HttpResponse, String] {
+      let accept = header_get_ci(headers, "accept-encoding").unwrap_or("")
+      let signed = header_get_ci(headers, "authorization").unwrap_or("").contains("accept-encoding")
+      let op = if method == "PUT" {
+        if url.contains("partNumber=") { "UploadPart" } else { "PutObject" }
+      } else if url.contains("uploads=") { "CreateMultipartUpload" } else { "CompleteMultipartUpload" }
+      seen.push(op + " " + accept + (if signed { " signed" } else { "" }))
+      let h : Map[String, String] = Map::new()
+      if accept != "identity" { h.set("content-encoding", "gzip") }
+      let text = if method == "PUT" {
+        h.set("ETag", "\"Case-2\"")
+        ""
+      } else if url.contains("uploads=") {
+        "<InitiateMultipartUploadResult><UploadId>one</UploadId></InitiateMultipartUploadResult>"
+      } else {
+        "<CompleteMultipartUploadResult><ETag>&quot;Case-2&quot;</ETag></CompleteMultipartUploadResult>"
+      }
+      Ok(S3HttpResponse::{ status: 200, headers: h, body: text.to_bytes() })
+    },
+    multipart_threshold=400000,
+    multipart_part_size=262144,
+  )
+  assert(fence_ok(client.put_tracked("one", "single".to_bytes())).etag == Some("\"Case-2\""))
+  assert(fence_ok(client.put_tracked("many", Bytes::new(524301))).etag == Some("\"Case-2\""))
+  let want = ["PutObject", "CreateMultipartUpload", "UploadPart", "UploadPart", "UploadPart", "CompleteMultipartUpload"]
+  assert(seen.length() == want.length())
+  for i in 0..<want.length() { assert(seen[i] == want[i] + " identity signed") }
+}

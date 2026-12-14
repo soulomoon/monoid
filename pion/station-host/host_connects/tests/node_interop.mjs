@@ -4,12 +4,18 @@
 //    `fs.read` (`content_base64`, `size`, `eof`, plus `length: 0`), and `fs.list` (`{name, type, size, mtime_ms}`)
 //    requests matching `station/src/device/tools.ts:283,286,298,303,320`.
 // 3. Verifies Pion rejects 1-byte tampered Ed25519 signature, missing `content_base64`, and wrong workspace.
+// 4. WeChat `<data>/weixin-state.json`: Node's `WeixinState` writes, Pion reads and takes a poll in, Node reads it back
+//    whole, other scopes and fields left as they came (`station/src/weixin/state.ts`, `weixin_state.pion`).
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { eventId, eventOf, signEvent, signingKey, deviceOfKey, verified } from "../../../../station/src/group/event.ts";
+import { WeixinState } from "../../../../station/src/weixin/state.ts";
+import { weixinConnects, weixinStateKey } from "../../../../station/src/weixin/index.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../../../..");
@@ -161,3 +167,59 @@ const badSigRes = spawnSync(pionc, ["run", "pion/station-host/host_connects/test
 assert.notEqual(badSigRes.status, 0, "Pion must reject 1-byte tampered Ed25519 signature");
 assert.match(badSigRes.stderr, /ed25519 signature/i, "Error must report ed25519 signature failure");
 console.log("PASS: pion_rejected_tampered_ed25519_sig");
+
+// 4. WeChat state both ways through one <data>/weixin-state.json.
+const wxData = mkdtempSync(join(tmpdir(), "weixin-state-interop-"));
+try {
+  const wxConnect = {
+    id: "wx-interop",
+    kind: "weixin",
+    workspace: "ws-interop",
+    weixin: { token: "tok", botId: "bot@im.bot", userId: "owner@im.wechat", registration: "reg-1" },
+  };
+  const [nodeConnect] = weixinConnects({ connects: [wxConnect] });
+  const wxScope = weixinStateKey(nodeConnect);
+  const nodeState = new WeixinState(join(wxData, "weixin-state.json"));
+  nodeState.setCursor("other|b|x", "other-cursor");
+  nodeState.markSeen("other|b|x", "other-1");
+  nodeState.setCursor(wxScope, "node-cursor");
+  nodeState.setContextToken(wxScope, "owner@im.wechat", "node-ctx");
+  nodeState.setThread(wxScope, "owner@im.wechat", "node-thread");
+  nodeState.markSeen(wxScope, "m1");
+  await nodeState.written();
+  const before = JSON.parse(readFileSync(join(wxData, "weixin-state.json"), "utf8"));
+
+  const body = JSON.stringify({
+    ret: 0,
+    get_updates_buf: "pion-cursor",
+    msgs: [
+      { message_id: "m1", from_user_id: "owner@im.wechat", message_type: 1, item_list: [{ type: 1, text_item: { text: "seen" } }] },
+      { message_id: "m2", from_user_id: "owner@im.wechat", message_type: 1, context_token: "pion-ctx", item_list: [{ type: 1, text_item: { text: "new" } }] },
+    ],
+  });
+  const wx = parseKv(runPion(["--weixin-state", wxData, JSON.stringify(wxConnect), body]));
+  assert.equal(wx.KEY, wxScope, "Pion weixin_state_key must equal Node weixinStateKey");
+  assert.equal(wx.CURSOR, "node-cursor", "Pion must read Node's cursor");
+  assert.equal(wx.CONTEXT, "node-ctx", "Pion must read Node's contextTokens");
+  assert.equal(wx.THREAD, "node-thread", "Pion must read Node's threads");
+  assert.equal(wx.SEEN, "m1", "Pion must read Node's seenIds");
+  assert.equal(wx.DELIVERED, "node-thread", "Pion must deliver once, Node's seen id skipped, into Node's thread");
+
+  const nodeAgain = new WeixinState(join(wxData, "weixin-state.json"));
+  assert.equal(nodeAgain.cursor(wxScope), "pion-cursor");
+  assert.equal(nodeAgain.contextToken(wxScope, "owner@im.wechat"), "pion-ctx");
+  assert.equal(nodeAgain.threadOf(wxScope, "owner@im.wechat"), "node-thread");
+  assert.equal(nodeAgain.hasSeen(wxScope, "m1"), true);
+  assert.equal(nodeAgain.hasSeen(wxScope, "m2"), true);
+  const after = JSON.parse(readFileSync(join(wxData, "weixin-state.json"), "utf8"));
+  assert.deepEqual(after["other|b|x"], before["other|b|x"], "Pion must keep other scopes as they came");
+  assert.deepEqual(Object.keys(after[wxScope]), ["cursor", "contextTokens", "threads", "seenIds"]);
+  nodeAgain.markSeen(wxScope, "m3");
+  await nodeAgain.written();
+  const wx2 = parseKv(runPion(["--weixin-state", wxData, JSON.stringify(wxConnect), JSON.stringify({ ret: 0, get_updates_buf: "", msgs: [] })]));
+  assert.equal(wx2.CURSOR, "pion-cursor");
+  assert.equal(wx2.SEEN, "m1,m2,m3", "Pion must read what Node wrote after it");
+  console.log("PASS: weixin_state_node_pion_both_ways");
+} finally {
+  rmSync(wxData, { recursive: true, force: true });
+}

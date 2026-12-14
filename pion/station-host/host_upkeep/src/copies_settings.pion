@@ -1,5 +1,8 @@
 import "base_codec"
+import "crypto"
 import "host_runtime"
+import "sql_db"
+import "station_store"
 import "station_replica"
 import "station_sys"
 
@@ -45,52 +48,178 @@ fn random_hex_of(n : Int) -> String {
   match station_sys::random_hex(n) { Ok(h) => h; Err(e) => panic("no randomness for a backup key: " + e) }
 }
 
-// PUT /copies/settings for workspace `ws` (copies.ts): `body` the request's JSON (Null where it is none). The view the
-// settings show, with the keys made for new S3 targets (`generatedKeys`, said this once), or the status, why not and
-// how many archived chats a target it would remove or change alone holds (0 where that is not why: copies.ts' `stranded`).
-pub fn CopiesHandle::put_settings(self : CopiesHandle, w : World, data : String, ws : String, body : base_codec::Json) -> Result[base_codec::Json,(Int,String,Int)] {
-  match body { Obj(_) => (); _ => return Err((400,"invalid JSON",0)) }
-  let generated : Array[(String,base_codec::Json)] = []
-  let stranded : Array[Int] = []
-  match update_config(w,data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
-    // Compute backup update under the config lock against the latest config.json to avoid concurrent overwrite.
-    let updated = match station_replica::apply_backup_update(base_codec::json_obj(fields),body,random_hex_of) { Ok(u) => u; Err(e) => return Err(e) }
-    // (a target that holds conversations let go to it stays as it is while nothing else holds them: they are read back
-    // from there alone, copies.ts `cloudStranded`)
-    let gone = station_replica::targets_moved(station_replica::read_backup_config(base_codec::json_obj(fields)),updated.backup)
-    if gone.length() > 0 {
-      let n = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) {
-        Ok(db) => {
-          let c = station_store::cloud_stranded(db,gone)
-          db.close()
-          match c { Ok(n) => n; Err(e) => return Err(e.message) }
-        }
-        Err(e) => return Err(e.message)
-      }
-      if n > 0 {
-        stranded.push(n)
-        return Err(n.to_string() + " archived conversation(s) are kept only in the cloud archive of a target this would remove or change: show them again first, or keep that target as it is")
-      }
-    }
-    base_codec::json_obj_set(fields,"backup",backup_raw(updated.backup))
-    for id in updated.generated_keys.keys() { generated.push((id,base_codec::json_str(updated.generated_keys[id]))) }
-    Ok(true)
-  }) {
-    Ok(_) => ()
-    Err(e) => return Err(if stranded.length() > 0 { (409,e,stranded[0]) } else { (400,e,0) })
+pub struct PendingCleanup {
+  pub deletes : Int
+  pub legacy : Int
+  pub compaction : Int
+}
+
+pub enum BackupRefusal {
+  Invalid(String)
+  Conflict(String)
+  ArchiveHeld(String,Int)
+  CleanupPending(String,PendingCleanup,String)
+}
+
+fn backup_bindings(cfg : station_replica::NormalizedBackupConfig) -> Array[(String,String)] {
+  let out : Array[(String,String)] = []
+  for t in cfg.s3 { out.push((t.id,delete_target_scope(t))) }
+  out
+}
+
+// IDs contain only [a-z0-9_-] and scopes are hex. A tab sorts before
+// either alphabet, so sorting rows orders pairs by ID and then scope.
+fn removal_token(before : Array[(String,String)],removed : Array[(String,String)]) -> String {
+  let lines = fn(bindings : Array[(String,String)]) -> String {
+    let rows : Array[String] = []
+    for pair in bindings { rows.push(pair.0+"\t"+pair.1+"\n") }
+    rows.sort()
+    rows.join("")
   }
+  crypto::sha256_hex(("before\n"+lines(before)+"removed\n"+lines(removed)).to_bytes())
+}
+
+// A remaining alias can still finish the work.
+fn removed_bindings(before : Array[(String,String)],after : Array[(String,String)]) -> Array[(String,String)] {
+  let kept : Map[String,Bool] = Map::new()
+  for pair in after { kept.set(pair.1,true) }
+  let removed : Array[(String,String)] = []
+  for pair in before { if !kept.contains(pair.1) { removed.push(pair) } }
+  removed
+}
+
+fn pending_cleanup(db : sql_db::Db,removed : Array[(String,String)]) -> Result[(PendingCleanup,Bool),String] {
+  let gone : Array[String] = []
+  let domains : Array[base_codec::Json] = []
+  for pair in removed {
+    gone.push(pair.0)
+    domains.push(base_codec::json_str(pair.1))
+  }
+  let deletes = catalog_sql(station_store::cloud_delete_pending(db,gone,domains=domains))?
+  let unknown = deletes>0 && catalog_sql(station_store::cloud_delete_unverified(db,gone))?
+  if gone.length()>0 && catalog_sql(db.has_schema("table","cloud_catalog_upkeep"))? {
+    let row = catalog_sql(db.first("SELECT max(pending_legacy) AS legacy,max(pending_compaction) AS compaction " +
+      "FROM cloud_catalog_upkeep WHERE target_scope IN (SELECT value FROM json_each(?1))",
+      [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(domains)))]))?
+    if let Some(r) = row {
+      return Ok((PendingCleanup::{deletes:deletes,legacy:row_i64_opt_j(r,"legacy").unwrap_or(0L).to_int(),
+        compaction:row_i64_opt_j(r,"compaction").unwrap_or(0L).to_int()},unknown))
+    }
+  }
+  Ok((PendingCleanup::{deletes:deletes,legacy:0,compaction:0},unknown))
+}
+
+fn check_removal(db : sql_db::Db,current : station_replica::NormalizedBackupConfig,
+  next : station_replica::NormalizedBackupConfig,force : Bool,token : String) -> Result[Unit,BackupRefusal] {
+  let before = backup_bindings(current)
+  let after = backup_bindings(next)
+  let removed = removed_bindings(before,after)
+  let expected = removal_token(before,removed)
+  let n = match station_store::cloud_stranded(db,before,after) {
+    Ok(v) => v
+    Err(e) => return Err(BackupRefusal::Invalid(e.message))
+  }
+  if n>0 {
+    return Err(BackupRefusal::ArchiveHeld(n.to_string()+" archived conversation(s) are kept only in the cloud archive of a target this would remove or change: show them again first, or keep that target as it is",n))
+  }
+  let conflict = BackupRefusal::Conflict("Backup settings changed before confirmation. Reload and try again.")
+  if force {
+    if token==expected { return Ok(()) }
+    if token!="" { return Err(conflict) }
+  }
+  let (pending,unknown) = match pending_cleanup(db,removed) { Ok(v) => v; Err(e) => return Err(BackupRefusal::Invalid(e)) }
+  if pending.deletes>0 || pending.legacy>0 || pending.compaction>0 {
+    let words = if unknown { station_store::UNVERIFIED_BACKUP } else {
+      "Run Clean up now and wait for remote cleanup. If the bucket is unreachable, force removal can leave old objects in it."
+    }
+    return Err(BackupRefusal::CleanupPending(words,pending,expected))
+  }
+  if force { return Err(conflict) }
+  Ok(())
+}
+
+// Hash the normalized targets in display order. The view never includes
+// the private fields that make a change of credentials invalidate an edit.
+pub fn s3_config_version(targets : Array[station_replica::NormalizedS3Target]) -> String {
+  let h = fn(s : String) -> String { crypto::sha256_hex(s.to_bytes()) }
+  let rows : Array[String] = []
+  for t in targets {
+    rows.push(h(t.id)+"\t"+h(t.name)+"\t"+delete_target_scope(t)+"\t"+h(t.region)+"\t"+
+      (if t.force_path_style { "1" } else { "0" })+"\t"+(if t.include_transcripts { "1" } else { "0" })+"\t"+
+      h(t.access_key_id)+"\t"+h(t.secret_access_key)+"\n")
+  }
+  h("s3-version:v1\n"+rows.join(""))
+}
+
+// The caller holds the config lock through the read, checks and write.
+fn change_backup(data : String,fields : Array[(String,base_codec::Json)],body : base_codec::Json) -> Result[base_codec::Json,BackupRefusal] {
+  match body { Obj(_) => (); _ => return Err(BackupRefusal::Invalid("invalid JSON")) }
+  let force = match base_codec::json_get(body,"forceRemovePending") {
+    None => false
+    Some(Bool(b)) => b
+    _ => return Err(BackupRefusal::Invalid("Set forceRemovePending to true or false."))
+  }
+  let token = match base_codec::json_get(body,"forceRemoveToken") {
+    None => ""
+    Some(Str(s)) => s
+    _ => return Err(BackupRefusal::Invalid("Set forceRemoveToken to a string."))
+  }
+  let expected = match base_codec::json_get(body,"expectedS3Version") {
+    None => None
+    Some(Str(s)) => Some(s)
+    _ => return Err(BackupRefusal::Invalid("Set expectedS3Version to a string."))
+  }
+  let config = base_codec::json_obj(fields)
+  let current = station_replica::read_backup_config(config)
+  if let Some(want) = expected {
+    if want!=s3_config_version(current.s3) { return Err(BackupRefusal::Conflict("Backup settings changed. Reload and try again.")) }
+  }
+  let updated = match station_replica::apply_backup_update(config,body,random_hex_of) {
+    Ok(u) => u
+    Err(e) => return Err(BackupRefusal::Invalid(e))
+  }
+  if force || station_replica::targets_moved(current,updated.backup).length()>0 {
+    let db = match sql_db::Db::attach(data+"/stillfail.db",wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => return Err(BackupRefusal::Invalid(e.message))
+    }
+    let result = check_removal(db,current,updated.backup,force,token)
+    db.close()
+    result?
+  }
+  base_codec::json_obj_set(fields,"backup",backup_raw(updated.backup))
+  let generated : Array[(String,base_codec::Json)] = []
+  for id in updated.generated_keys.keys() { generated.push((id,base_codec::json_str(updated.generated_keys[id]))) }
+  Ok(base_codec::json_obj(generated))
+}
+
+/// PUT /copies/settings returns new keys only once.
+pub fn CopiesHandle::put_settings(self : CopiesHandle, w : World, data : String, ws : String, body : base_codec::Json) -> Result[base_codec::Json,BackupRefusal] {
+  let mut generated = base_codec::json_obj([])
+  let mut refusal : Option[BackupRefusal] = None
+  let _ = DELETE_SETTINGS.fetch_add(1)
+  let result = update_config(w,data,fn(fields : Array[(String,base_codec::Json)]) -> Result[Bool,String] {
+    match change_backup(data,fields,body) {
+      Ok(v) => { generated=v; Ok(true) }
+      Err(e) => { refusal=Some(e); Err("Backup settings refused") }
+    }
+  })
+  refresh_delete_routes(w, data)
+  let _ = DELETE_SETTINGS.fetch_add(-1)
+  wake_manual_compaction()
+  if let Err(msg) = result { return Err(refusal.unwrap_or(BackupRefusal::Invalid(msg))) }
   self.config_changed()
-  let view = self.s3_settings(w,data,ws)
+  let view = compact_status(self.s3_settings(w,data,ws), true)
   let fields : Array[(String,base_codec::Json)] = match view { Obj(fs) => fs; _ => [] }
   let out : Array[(String,base_codec::Json)] = []
   for kv in fields { out.push(kv) }
-  out.push(("generatedKeys",base_codec::json_obj(generated)))
+  out.push(("generatedKeys",generated))
   Ok(base_codec::json_obj(out))
 }
 
 // POST /copies/s3/test (copies.ts): the target asked of, what the body leaves out taken from the saved one of its `id`,
 // its encryption key a stand-in where none (a connection needs none). `{ok}`, `{ok: false, error}` where S3 refused or
-// was not reached, or the status and why the target is not one.
+// was not reached. Failures after LIST also carry the reason "conditional-write".
 pub fn copies_s3_test(w : World, data : String, body : base_codec::Json, stop : host_runtime::CancelToken) -> Result[base_codec::Json,(Int,String)] {
   match body { Obj(_) => (); _ => return Err((400,"invalid JSON")) }
   let saved = station_replica::read_backup_config(read_json(w,data + "/config.json").unwrap_or(base_codec::json_null())).s3
@@ -126,9 +255,10 @@ pub fn copies_s3_test(w : World, data : String, body : base_codec::Json, stop : 
   let target = match station_replica::normalize_s3_target(base_codec::json_obj(fields),0) { Ok(t) => t; Err(e) => return Err((400,e)) }
   let client = station_replica::S3Client::new(target,fn() -> Int64 { clock_now_ms(w) },
     fn(method : String, url : String, headers : Map[String,String], b : Bytes) -> Result[station_replica::S3HttpResponse,String] { s3_send(w,stop,method,url,headers,b) })
-  Ok(match client.test_connection() {
+  Ok(match client.test_connection(ca_nonce) {
     Ok(_) => base_codec::json_obj([("ok",base_codec::json_bool(true))])
-    Err(e) => base_codec::json_obj([("ok",base_codec::json_bool(false)),("error",base_codec::json_str(e))])
+    Err(ListFailed(e)) => base_codec::json_obj([("ok",base_codec::json_bool(false)),("error",base_codec::json_str(e))])
+    Err(WriteFailed(e)) => base_codec::json_obj([("ok",base_codec::json_bool(false)),("error",base_codec::json_str(e)),("reason",base_codec::json_str("conditional-write"))])
   })
 }
 
@@ -149,4 +279,19 @@ pub fn s3_target_name(w : World, data : String, id : String) -> String {
     if t.id == id { return if t.name != "" { t.name } else { t.bucket } }
   }
   id
+}
+
+/// Only the workspace manager can ask the station to compact this workspace.
+pub fn compact_status(view : base_codec::Json, manage : Bool) -> base_codec::Json {
+  if manage {
+    if let Some(Arr(targets)) = base_codec::json_get(view, "s3") {
+      if targets.length() > 0 {
+        if let Obj(fields) = view {
+          base_codec::json_obj_set(fields, "canCompact", base_codec::json_bool(true))
+          return base_codec::json_obj(fields)
+        }
+      }
+    }
+  }
+  view
 }

@@ -1,0 +1,237 @@
+// A station can lose its disk after committing a deletion and before publishing a replacement Live head.
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "crypto"
+import "host_native"
+import "station_replica"
+import "station_sys"
+
+fn live_ok[T](r : Result[T,String]) -> T {
+  match r { Ok(v) => v; Err(e) => panic(e) }
+}
+
+fn live_test_client(objects : Map[String,Bytes], pages : Array[String] = [], before_get : (String) -> Unit = fn(_ : String) -> Unit { () }) -> station_replica::S3Client {
+  let target = test_s3_target()
+  let prefix = target.endpoint+"/"+target.bucket+"/"
+  let read_range = hr_range_send(objects,HrRanges::{asked:0,change_after:0})
+  station_replica::S3Client::new(target,fn() -> Int64 { 1700000000000L },
+    fn(method : String,url : String,headers : Map[String,String],body : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+      let tag = fn(b : Bytes) -> String { "\""+crypto::sha256_hex(b)+"\"" }
+      let reply = fn(status : Int, b : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+        let h : Map[String,String] = Map::new()
+        h.set("etag",tag(b))
+        h.set("content-length",b.length().to_string())
+        Ok(station_replica::S3HttpResponse::{status:status,headers:h,body:b})
+      }
+      let empty = Bytes::new(0)
+      if url.contains("list-type=2") {
+        return reply(200,"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>".to_bytes())
+      }
+      let path = url.slice(prefix.length(),url.length())
+      if method == "GET" {
+        before_get(path)
+        if path.ends_with("/tombstones.enc") { pages.push(path) }
+      }
+      let old = objects.get(path)
+      if headers.contains("range") { return read_range(method,path,headers,body) }
+      if method == "GET" || method == "HEAD" { return match old { Some(b) => reply(200,b); None => reply(404,empty) } }
+      if method != "PUT" { return reply(405,empty) }
+      if headers.contains("if-none-match") && old.is_some() { return reply(412,empty) }
+      if headers.contains("if-match") && (old.is_none() || headers["if-match"] != tag(old.unwrap_or(empty))) { return reply(412,empty) }
+      objects.set(path,body)
+      let written : Map[String,String] = Map::new()
+      written.set("etag",tag(body))
+      written.set("content-length","0")
+      Ok(station_replica::S3HttpResponse::{status:200,headers:written,body:empty})
+  })
+}
+
+test "Live restore filters deletions from an old head and keeps a neighbor and a new incarnation" {
+  let (_parent,root) = rw3_tmp("live-restore")
+  let src = root+"/src"
+  let dest = root+"/dest"
+  debug_assert(station_sys::mkdir_p(src) && station_sys::mkdir_p(dest),"make test stations")
+  debug_assert(host_native::acquire_shell(src),"acquire shell")
+  let shell = builders_core::ShellClient::new()
+  let db = rw3_open_db(src+"/stillfail.db")
+  let _ = rw3_insert_chat(db,src,"chat:deleted",Some(RW3_HOME),2)
+  let _ = rw3_insert_chat(db,src,"chat:neighbor",Some(RW3_HOME),1)
+  let _ = rw3_insert_chat(db,src,"chat:reborn",Some(RW3_HOME),1)
+  let rep = src+"/replica"
+  let exporter = live_ok(builders_replica::Exporter::new(shell,"/",src+"/stillfail.db",rep,src,RW3_ORIGIN,fn() -> Double { 1700000000000.0 }))
+  rw7_ask_places(exporter,rw3_places([(RW3_HOME,"Home")]))
+  let pass = rw7_drain_bounded(exporter,rw3_nothing_told())
+  let gen = rw3_jstr(rw7_head(pass,RW3_HOME),"gen")
+  exporter.close()
+  db.close()
+
+  let pages : Array[String] = []
+  let client = live_test_client(Map::new(),pages=pages)
+  let mut pin : Option[station_replica::FencePin] = None
+  let open = fn() -> Catalog {
+    let access = CatalogAccess::{
+      owner:RW3_ORIGIN,formerly:false,pin:pin,check:fn() { Ok(()) },
+      save:fn(p : station_replica::FencePin,_ : Bool) -> Result[Unit,String] { pin = Some(p); Ok(()) },
+      replay:empty_catalog_replay,
+    }
+    live_ok(Catalog::open(client,RW3_HOME,RW3_ORIGIN,Some(access)))
+  }
+  let writer = open()
+  let deletion = fn(name : String, created : Int64) -> station_replica::S3Tombstone {
+    let tag = live_ok(catalog_s3(writer.fence.session_tag(name,created)))
+    station_replica::S3Tombstone::{session_tag:tag,deleted_at:1700000001000L,archive_id:None}
+  }
+  live_ok(writer.commit([deletion("chat:reborn",0L)]))
+  let cat = open()
+  let view = live_ok(LiveView::new(client,RW3_HOME,RW3_ORIGIN,cat))
+  let dir = rep+"/own/"+RW3_HOME+"/"+gen
+  let json = json_of(rw3_read_bytes(dir+"/head.json").to_string())
+  let head = match station_replica::as_head(json) { Some(v) => v; None => panic("bad exported head") }
+  let logs : Map[String,String] = Map::new()
+  for batch in head.batches {
+    let k = cat.allocate("log")
+    let id = gen+"/"+batch
+    live_ok(view.put(k,"log/"+id,rw3_read_bytes(dir+"/log/"+batch)))
+    logs.set(batch,k)
+  }
+  live_ok(view.publish(Map::new(),head,Map::new(),false,logs=logs))
+  let old = live_ok(live_restore(client,RW3_HOME,RW3_ORIGIN,gen))
+  let compact = open()
+  live_ok(compact.compact_bundles(1700000001001L,true))
+  debug_assert(live_ledger(compact) != "" && live_ok(compact.get("g:"+gen)) == Some(live_ledger(compact)), "keep the publication ledger")
+  debug_assert(live_ok(compact.entries("d:")).length() == 0,"no dirty bundle")
+  let page = [deletion("chat:deleted",1L)]
+  for i in 1..<512 { page.push(deletion("chat:other-"+i.to_string(),1L)) }
+  live_ok(open().commit(page))
+  debug_assert(stage_live_filter(old.0.cat,src).is_err(),"a new ledger invalidates the selected head")
+  let config = base_codec::json_obj([("backup",base_codec::json_obj([("s3",base_codec::json_arr([test_target_json()]))]))])
+  debug_assert(station_sys::write_file_atomic(dest+"/config.json",base_codec::json_stringify(config).to_bytes()),"save config")
+  let dest_db = dest+"/stillfail.db"
+  let empty = rw3_open_db(dest_db)
+  // Replay and persist both pages on the empty station before selecting the old head.
+  let access = live_ok(catalog_access(empty,client.target,RW3_HOME,RW3_ORIGIN,RW3_ORIGIN,[],
+    fn() { station_replica::read_backup_config(config) }))
+  pages.clear()
+  let confirmed = live_ok(Catalog::open(client,RW3_HOME,RW3_ORIGIN,Some(access)))
+  debug_assert(pages.length() == 2,"both pages replayed")
+  let saved = live_ok(catalog_access(empty,client.target,RW3_HOME,RW3_ORIGIN,RW3_ORIGIN,[],
+    fn() { station_replica::read_backup_config(config) }))
+  debug_assert(match saved.pin { Some(pin) => pin.ledger == Some(live_ledger(confirmed)); None => false },"same saved ledger")
+  empty.close()
+  debug_assert(rw7_count_rows(dest_db,"SELECT COUNT(*) AS n FROM cloud_fence_pins WHERE ledger IS NOT NULL") == 1,"saved pin")
+  debug_assert(rw7_count_rows(dest_db,"SELECT COUNT(*) AS n FROM sessions") == 0,"no sessions before discovery")
+  pages.clear()
+  let (fresh,h) = live_ok(live_restore(client,RW3_HOME,RW3_ORIGIN,gen,data=dest))
+  debug_assert(pages.length() == 0 && live_revision(fresh.cat) == live_revision(confirmed),"select using the pin")
+  debug_assert(h.key == old.1.key && live_revision(fresh.cat) != live_revision(old.0.cat),"only the ledger changed")
+  let get = fn(g : String,name : String) -> Result[Option[Bytes],(String,String)] {
+    match fresh.read(h,g,name) { Ok(b) => Ok(b); Err(e) => Err(("error",e)) }
+  }
+  // Each failed import must leave a fresh station. Repeat the download before trying the next case.
+  for scenario in ["wrong target","damaged page","valid"] {
+    pages.clear()
+    match stage_restore_copy(dest,RW3_HOME,RW3_ORIGIN,gen,"s3:test",h.head,true,Map::new(),get,catalog=Some(fresh.cat)) {
+      Ok(_) => ()
+      Err((_,why)) => panic(why)
+    }
+    debug_assert(pages.length() == 2,"the old head needs both pages even with a pin")
+    let ready = json_of(rw3_read_text(ready_file(dest)))
+    debug_assert(match jget(jget(ready,"liveFilter"),"pages") { Num(n,_) => n == 2.0; _ => false },"both pages")
+    let settings = base_codec::json_stringify(config)
+    let local = if scenario == "wrong target" { settings.replace("test-bucket","other-bucket") } else { settings }
+    debug_assert(station_sys::write_file_atomic(dest+"/config.json",local.to_bytes()),"select target")
+    if scenario == "damaged page" {
+      debug_assert(station_sys::write_file_atomic(copy_dir(dest)+"/"+gen+"/live-1",RW3_ORIGIN.to_bytes()),"change staged page")
+    }
+    let _ = live_ok(builders_replica::take_back(shell,"/",dest,dest_db,1700000002000.0))
+    let result = json_of(rw3_read_text(dest+"/replica/restored.json"))
+    if scenario != "valid" {
+      let expected = if scenario == "wrong target" { "target changed" } else { "pages changed" }
+      debug_assert(jstr(result,"error").contains(expected), "refuse "+scenario+": "+jstr(result,"error"))
+      debug_assert(rw7_count_rows(dest_db,"SELECT COUNT(*) AS n FROM sessions") == 0,"no rows imported")
+    } else { debug_assert(jstr(result,"error") == "", "restore the verified pages") }
+  }
+  debug_assert(rw7_count_rows(dest_db,"SELECT COUNT(*) AS n FROM sessions WHERE key='chat:deleted'") == 0,"deleted session stays gone")
+  debug_assert(rw7_count_rows(dest_db,"SELECT COUNT(*) AS n FROM sessions WHERE key IN ('chat:neighbor','chat:reborn')") == 2,"neighbors survive")
+  debug_assert(rw7_count_rows(dest_db,"SELECT COUNT(*) AS n FROM entries") == 2,"only surviving threads restore")
+  host_native::release_shell()
+  brd_rm_rf(root)
+}
+
+test "Live deletion scans transcripts on the first export and retries after failure" {
+  let (_,root) = rw3_tmp("live-priority")
+  let c = rsc_make_copies(root,RW3_ORIGIN,RW3_HOME,[RW3_ORIGIN])
+  c.told("[{\"type\":\"sessionRemoved\",\"key\":\"chat:gone\"}]",1000L)
+  let now = fn() -> Int64 { 2000L }
+  let log = fn(_ : String) -> Unit { () }
+  let _ = c.pass_export_with(now,fn(ask) {
+    debug_assert(jtrue(jget(ask,"told"),"transcripts"),"scan on deletion")
+    Err("test export failure")
+  },log)
+  debug_assert(c.transcripts_at == -1L && c.retry_at > 0L,"only retry remains")
+  let done = c.pass_export_with(now,fn(ask) {
+    debug_assert(jtrue(jget(ask,"told"),"transcripts"),"retry includes the scan")
+    Ok(base_codec::json_obj([("heads",base_codec::json_obj([]))]))
+  },log)
+  debug_assert(done.is_some() && c.retry_at < 0L,"export recovered")
+  brd_rm_rf(root)
+}
+
+test "Live checks unresolved names after its listing budget runs out" {
+  let mut pages = 0
+  let mut heads = 0
+  let client = station_replica::S3Client::new(test_s3_target(),fn() -> Int64 { 1700000000000L },
+    fn(method : String,url : String,_headers : Map[String,String],_body : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+      let headers : Map[String,String] = Map::new()
+      if url.contains("list-type=2") {
+        let key = "cas/"+pages.to_string()
+        pages += 1
+        if pages > 2 { return Err("too many pages") }
+        let xml = "<ListBucketResult><IsTruncated>true</IsTruncated><Key>cas/unrelated</Key><Key>"+key+"</Key><NextContinuationToken>"+pages.to_string()+"</NextContinuationToken></ListBucketResult>"
+        return Ok(station_replica::S3HttpResponse::{status:200,headers:headers,body:xml.to_bytes()})
+      }
+      if method != "HEAD" { return Err("unexpected request") }
+      heads += 1
+      headers.set("content-length",if url.ends_with("/empty") { "0" } else { "123" })
+      let status = if url.ends_with("/31") { 404 } else if url.ends_with("/denied") { 403 } else { 200 }
+      Ok(station_replica::S3HttpResponse::{status:status,headers:headers,body:Bytes::new(0)})
+  })
+  let paths : Map[String,String] = Map::new()
+  debug_assert(live_ok(live_objects(client,"cas/",paths)).length() == 0 && pages == 0 && heads == 0,"no work for empty inventory")
+  for i in 0..<32 { paths.set(i.to_string(),"cas/"+i.to_string()) }
+  paths.set("alias","cas/3")
+  let held = live_ok(live_objects(client,"cas/",paths))
+  debug_assert(pages == 2 && heads == 30,"each unresolved physical name once")
+  debug_assert(held.length() == 31 && !held.contains("cas/31") && !held.contains("cas/unrelated"),"keep only verified names")
+  debug_assert(live_exists(client,"cas/denied") is Err(_),"do not treat denial as absence")
+  debug_assert(live_exists(client,"cas/empty") is Err(_),"reject empty objects")
+}
+
+test "Live checks a stored bundle directory and distinguishes damage from absence" {
+  let objects : Map[String,Bytes] = Map::new()
+  let client = live_test_client(objects)
+  let access = CatalogAccess::{
+    owner:RW3_ORIGIN, formerly:false, pin:None, check:fn(){ Ok(()) },
+    save:fn(_pin,_clear){ Ok(()) }, replay:empty_catalog_replay,
+  }
+  let open = fn() { live_ok(Catalog::open(client,RW3_HOME,RW3_ORIGIN,Some(access))) }
+  let cat = open()
+  let bytes = "picture".to_bytes()
+  let hash = crypto::sha256_hex(bytes)
+  live_ok(cat.stage_small(hash,bytes.length(),"",fn(){ Ok(bytes) }))
+  live_ok(cat.commit([]))
+  let wanted : Map[String,Bool] = Map::new()
+  wanted.set(hash,true)
+  let read = fn() {
+    let view = live_ok(LiveView::new(client,RW3_HOME,RW3_ORIGIN,open()))
+    view.inventory(wanted)
+  }
+  debug_assert(live_ok(read()).present.contains(hash),"verified bundle")
+  let locator = live_ok(open().get("b:s:"+hash)).unwrap_or("").split(" ")
+  let key = cat.base+"/objects/bundle/"+locator[0]+".enc"
+  objects.set(key,Bytes::new(objects[key].length()))
+  debug_assert(read() is Err(_),"reject a damaged directory")
+  let _ = objects.remove(key)
+  debug_assert(live_ok(read()).broken.contains(hash),"a missing pack can be rebuilt")
+}

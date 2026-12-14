@@ -3,12 +3,21 @@
 import "base_codec"
 import "protocol"
 import "views"
+import "words"
 
 /// Handle a `protocol::CoreRequest` across both Slice 1 read-only queries and Slice 2 sync/outbox commands.
 /// Enforces the single unified `MembershipAuthority` O(1) read gate on ALL direct-read and mutation RPCs.
 pub fn ClientCore::handle_request(self : ClientCore, req : protocol::CoreRequest) -> Option[protocol::CoreEvent] {
   match req {
-    protocol::CoreRequest::Call(id, call_name, params, bytes) => self.trace_call(req, id, call_name, params, bytes)
+    protocol::CoreRequest::Call(id, call_name, params, bytes) => {
+      // A synchronously dispatched call (e.g. find) can read another chat.
+      let deps = self.chat_page_reads.deps
+      let outer = deps.reading
+      deps.reading = None
+      let answer = self.trace_call(req, id, call_name, params, bytes)
+      deps.reading = outer
+      answer
+    }
     protocol::CoreRequest::Subscribe(id, topic, keyed, _from, _have, gen) => {
       // Rule 4: subscribing NEVER starts a network request; only reads local SQLite.
       // If subscribing to a specific chat thread, only raises priority without opening a new fetch.
@@ -29,6 +38,15 @@ pub fn ClientCore::handle_request(self : ClientCore, req : protocol::CoreRequest
       let previous = self.router.active_sub_topic(id)
       if topic.name == "archive" { self.archive_topics_moved(topic, opening=true) }
       let ev = self.router.handle(asked)
+      // (answered what was kept of the page let go of last: made again after, a background step of its own, never
+      // on this message: `router_retained.pion`)
+      match self.router.take_answered_retained() {
+        Some(_) => {
+          let key = protocol::topic_key(topic)
+          self.queue_view_refresh(fn(t : protocol::Topic) -> Bool { protocol::topic_key(t) == key }, topic_key=Some(key))
+        }
+        None => ()
+      }
       match previous {
         Some(was) if protocol::topic_key(was) != protocol::topic_key(topic) => self.topic_hidden(was)
         _ => ()
@@ -83,10 +101,16 @@ pub fn ClientCore::sub_gen_ok(self : ClientCore, topic : protocol::Topic, gen : 
 /// outbox), then the rest of the local calls, then the router. Each call has its own function, grouped by
 /// domain in the `cc_calls_*.pion` files.
 fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : Int64, call_name : String, params : base_codec::Json, bytes : Option[Bytes]) -> Option[protocol::CoreEvent] {
-  if !call_name.starts_with("client.") {
-    self.use_count_call(call_name)
+  let params = if call_name == "copies.handoff" { params } else { self.aim_moved_call(params) }
+  // (a write of a chat going to another station now: refused, saying where it goes; and a move of one chat asked,
+  // kept till it is answered: cc_moving_gate.pion)
+  match self.moving_gate(id, call_name, params) {
+    Some(ev) => return Some(ev)
+    None => ()
   }
-  let params = self.aim_moved_call(params)
+  self.move_start_noted(id, call_name, params)
+  // (under way on `doing` from here until it is answered, as its policy says: cc_call_doing.pion)
+  self.begin_call_doing(id, call_name, params)
   if call_name.starts_with("composer.") {
     match self.composer_call_gate(id, call_name, params) {
       Some(ev) => return Some(ev)
@@ -129,6 +153,7 @@ fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : 
     "rig.setMode" => return self.call_rig(id, call_name, params)
     "rig.vouch" => return self.call_rig(id, call_name, params)
     "plugin.setEnabled" | "plugin.uninstall" | "plugin.resignHead" | "plugin.clearQuarantine" | "plugin.inspectAsk" | "plugin.approveInstall" | "plugin.rejectInstall" | "plugin.module" => return self.call_plugin(id, call_name, params)
+    "plugin.stt.start" | "plugin.stt.audio" | "plugin.stt.end" => return self.call_plugin_stt(id, call_name, params)
     "password.state" => return self.call_passwords(id, call_name, params)
     "password.setEnabled" => return self.call_passwords(id, call_name, params)
     "password.connect" => return self.call_passwords(id, call_name, params)
@@ -142,6 +167,7 @@ fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : 
     "password.signinFill" => return self.call_passwords(id, call_name, params)
     "password.saveFromVault" => return self.call_passwords(id, call_name, params)
     "preset.setProject" => return self.call_preset_set_project(id, params)
+    "preset.add" | "preset.put" | "preset.delete" | "preset.copy" => return self.call_presets(id, call_name, params)
     "history.tool" => return self.call_steps(id, call_name, params)
     "chat.publishPreview" => return self.call_steps(id, call_name, params)
     "history.older" => return self.call_history_older(id, params)
@@ -208,14 +234,17 @@ fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : 
     "push.register" => return self.call_push_register(id, params)
     "drive.upload.part" => return self.call_drive_upload_part(id, params, bytes)
     "drive.upload.release" => return self.call_drive_upload_release(id, params)
-    "cache.usage" => return self.call_cache_usage(id)
+    "cache.usage" => return self.call_cache_usage(id, params)
     "usage.csv" => return self.call_usage_csv(id, params)
     "cache.clear" => return self.call_cache_clear(id, params)
+    "cache.clearAll" => return self.call_cache_clear_all(id)
     "cache.file.clear" => return self.call_cache_file_clear(id, params)
     "drive.kept.clear" => return self.call_drive_kept_clear(id)
     "drive.transfer.cancel" | "drive.transfer.retry" => return self.call_drive_transfer_act(id, call_name, params)
     "drive.transfer" => return self.call_drive_transfer_start(id, params)
     "progress.set" => return self.call_progress_set(id, params)
+    "inbox.dismiss" => return self.call_inbox_dismiss(id, params)
+    "inbox.snooze" => return self.call_inbox_snooze(id, params)
     "board.drafts" => return self.call_board_drafts(id, params)
     "gitIdentity.setMine" | "gitIdentity.clearMine" | "gitIdentity.retry" => return self.call_git_identity(id, call_name, params)
     "notice.claim" => return self.call_notice_claim(id, params)
@@ -227,14 +256,32 @@ fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : 
     "mermaid.load" => return self.call_mermaid_load(id, bytes)
     _ => ()
   }
+  match self.call_put(id, call_name, params) {
+    Some(answer) => return answer
+    None => ()
+  }
+  if call_name == "workspace.rename" {
+    match self.call_workspace_rename(id, params) {
+      Some(answer) => return answer
+      None => ()
+    }
+  }
+  if is_projects_call(call_name) {
+    return self.call_projects(id, call_name, params)
+  }
+  // (a write its engine did not show at once goes as any write: under way on `doing`)
+  self.doing_not_shown_at_once(id, call_name, params)
   if is_picker_call(call_name) {
     return self.call_picker(id, call_name, params, bytes)
   }
-  if views::is_words_call(call_name) {
+  if words::is_words_call(call_name) {
     return self.call_words(id, call_name, params)
   }
   if is_scheduling_call(call_name) {
     return self.call_scheduling(id, call_name, params)
+  }
+  if is_session_delete_call(call_name, params) {
+    return self.call_session_delete(id, call_name, params)
   }
   if is_choose_call(call_name) {
     return self.call_choose(id, call_name, params)
@@ -244,9 +291,6 @@ fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : 
   }
   if is_credential_changing_op(call_name) && call_name != "signin.fill" {
     return self.call_direct_profile_login_op(req, id, call_name, params)
-  }
-  if is_projects_call(call_name) {
-    return self.call_projects(id, call_name, params)
   }
   if is_adb_call(call_name) {
     return self.call_adb(id, call_name, params)
@@ -271,7 +315,6 @@ fn ClientCore::handle_call(self : ClientCore, req : protocol::CoreRequest, id : 
     "auth.begin" => self.call_auth_begin(req, id, params)
     "auth.complete" => self.call_auth_complete(req, id, params)
     "auth.cancel" => self.call_auth_cancel(req, id)
-    "preset.copy" => self.call_preset_copy(req, id, params)
     "prefs.get" => self.call_prefs_get(req, id)
     "prefs.set" => self.call_prefs_set(req, id, params)
     "keys.set" => self.call_keys_set(id, params)
@@ -377,7 +420,7 @@ fn ClientCore::call_station_op(self : ClientCore, id : Int64, call_name : String
     }
     OpResult::Ok(req) => {
       match req.target {
-        OpTarget::Cloud(acc) => return Some(self.call_cloud_op(id, call_name, req, acc, params))
+        OpTarget::Cloud(acc) => return Some(self.call_cloud_op(id, call_name, req, acc))
         OpTarget::Station(st_target) => {
           if st_target.length() == 0 {
             return Some(Some(protocol::CoreEvent::Err(id, chat_param_missing(self.lang, "station"))))
@@ -391,12 +434,7 @@ fn ClientCore::call_station_op(self : ClientCore, id : Int64, call_name : String
             return Some(Some(protocol::CoreEvent::Err(id, self.gate_err())))
           }
           if req.method != "GET" && (call_name == "copies.restore" || is_credential_changing_op(call_name) || is_credential_changing_path(req.path) || is_credential_changing_body(req.body)) {
-            self.choose_perform_k(call_name, with_lang, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
-              match r {
-                Ok(v) => self.reply_later(protocol::CoreEvent::Ok(id, v, None))
-                Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
-              }
-            })
+            self.perform_asked(id, call_name, with_lang)
             return Some(None)
           }
           if is_overlay_station_op(call_name) {
@@ -416,9 +454,9 @@ fn ClientCore::call_station_op(self : ClientCore, id : Int64, call_name : String
                 }
               }
             }
-            return Some(self.call_overlay_op(id, call_name, call_name, with_lang, req, st_target, chat_id))
+            return Some(self.call_overlay_op(id, call_name, req, st_target, chat_id))
           }
-          return Some(self.call_station_read(id, call_name, req, st_target, params=Some(with_lang)))
+          return Some(self.call_station_read(id, call_name, req, st_target))
         }
       }
     }

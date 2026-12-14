@@ -13,7 +13,7 @@
 #undef bsh_now
 #undef bsh_wait
 
-extern void pion_pkg_0L13_core_uruntime_init_consts(void);
+extern void budget_runtime_init(void);
 extern void pion_rt_test_accounts_set(const char *, int64_t);
 extern const char *pion_rt_test_emitted_data(void);
 extern void pion_rt_test_emitted_clear(void);
@@ -75,6 +75,7 @@ void *sf_shell_start(const char *dir, sf_complete cb, void *ctx) {
 void sf_shell_stop(void *shell) { (void)shell; }
 void sf_shell_set_say(const void *sh, sf_say say, void *ctx) { (void)sh; (void)say; (void)ctx; }
 void sf_shell_set_media(const void *sh, sf_media media, void *ctx) { (void)sh; (void)media; (void)ctx; }
+void sf_shell_set_waiting(const void *sh, const int64_t *word) { (void)sh; (void)word; }
 uint8_t sf_shell_screen_ack(const void *s, uint64_t c, double t) { (void)s; (void)c; (void)t; return 0; }
 uint8_t sf_shell_screen_ack_wait(const void *s, uint64_t c, double t, uint32_t w) { (void)w; return sf_shell_screen_ack(s,c,t); }
 uint8_t sf_shell_screen_input(const void *s, uint64_t c, const uint8_t *j, size_t n) { (void)s; (void)c; (void)j; (void)n; return 0; }
@@ -141,11 +142,18 @@ void sf_shell_call(const void *s, uint64_t id, const char *op, const uint8_t *j,
     free(payload);
 }
 
+/// A `--wake` as the host runs one (`core_pion.c`): again while it says work is left (`0`), as many times as it takes,
+/// so what was left before it is done within its own window, never in the next one's. A message and a station event
+/// are left alone: what they leave to the host's wake is what a `--wake` after them measures.
+static void wake_till_done(void) {
+    for (int i = 0; i < 100 && pion_core_runtime_on_wake() == 0; ++i) {}
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) return 2;
     storage_dir = argv[1];
     if (getenv("BUDGET_SLOW_DEVICE")) device_read_ms = 200;
-    pion_pkg_0L13_core_uruntime_init_consts();
+    budget_runtime_init();
     pion_rt_test_accounts_set(argv[2], (int64_t)strlen(argv[2]));
     if (!pion_core_runtime_start(argv[1], (int64_t)strlen(argv[1]), "", 0, 0)) return 3;
     printf("{\"started\":true,\"startupMs\":%lld}\n", (long long)virtual_ms);
@@ -153,7 +161,7 @@ int main(int argc, char **argv) {
     for (int i = 3; i < argc; ++i) {
         printf("{\"requestIndex\":%d}\n", i - 3);
         fflush(stdout);
-        if (strcmp(argv[i], "--wake") == 0) (void)pion_core_runtime_on_wake();
+        if (strcmp(argv[i], "--wake") == 0) wake_till_done();
         else if (strncmp(argv[i], "--station-event=", 16) == 0) {
             const char *data = argv[i] + 16;
             int made = budget_station_event(data, (int64_t)strlen(data));
@@ -164,7 +172,7 @@ int main(int argc, char **argv) {
         pion_rt_test_emitted_clear();
         printf("{\"requestDoneMs\":%lld}\n", (long long)virtual_ms);
     }
-    for (int i = 0; i < 100 && pion_core_runtime_on_wake() == 0; ++i) {}
+    wake_till_done();
     fputs(pion_rt_test_emitted_data(), stdout);
     return 0;
 }

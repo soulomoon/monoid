@@ -143,15 +143,19 @@ async function rpc(srv, auth, method, params) {
   const r = await fetch(srv.url, { method: "POST", headers: { "content-type": "application/json", authorization: auth }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
   return await r.json();
 }
-async function runTurn(srv, auth, prompt) {
+async function runTurn(srv, cftSrv, auth, prompt) {
   if (prompt.includes("Turn 1 gated")) {
     fs.writeFileSync(${JSON.stringify(started1File)}, String(process.pid));
     await waitFile(${JSON.stringify(release1File)});
   }
-  const listed = (await rpc(srv, auth, "tools/list", {})).result;
-  const names = (listed && listed.tools ? listed.tools : []).map((t) => t.name);
+  const coreListed = (await rpc(srv, auth, "tools/list", {})).result;
+  const cftListed = cftSrv ? (await rpc(cftSrv, auth, "tools/list", {})).result : { tools: [] };
+  const names = [
+    ...(coreListed && coreListed.tools ? coreListed.tools.map((t) => t.name) : []),
+    ...(cftListed && cftListed.tools ? cftListed.tools.map((t) => "cft__" + t.name) : []),
+  ];
   const replyCall = names.includes("cft__reply_to_user")
-    ? await rpc(srv, auth, "tools/call", { name: "cft__reply_to_user", arguments: { text: "ok" } })
+    ? await rpc(cftSrv || srv, auth, "tools/call", { name: cftSrv ? "reply_to_user" : "cft__reply_to_user", arguments: { text: "ok" } })
     : null;
   fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ pid: process.pid, prompt, sysPrompt, names, replyCall }) + "\\n");
   await rpc(srv, auth, "tools/call", { name: "chat_state", arguments: { kind: "all_done", done: "done" } });
@@ -161,9 +165,10 @@ async function runTurn(srv, auth, prompt) {
 async function main() {
   const c = cfg.trim().startsWith("{") ? JSON.parse(cfg) : JSON.parse(fs.readFileSync(cfg, "utf8"));
   const srv = c.mcpServers.stillfail;
+  const cftSrv = c.mcpServers["sf-cft"] || null;
   const auth = String(srv.headers.Authorization || srv.headers.authorization).replace(/\\$\\{([^}]+)\\}/g, (_, k) => process.env[k] || "");
   if (!process.argv.includes("--input-format")) {
-    await runTurn(srv, auth, process.argv.slice(2).join("\\n"));
+    await runTurn(srv, cftSrv, auth, process.argv.slice(2).join("\\n"));
     process.exit(0);
   }
   const rl = readline.createInterface({ input: process.stdin });
@@ -172,7 +177,7 @@ async function main() {
     let msg = null;
     try { msg = JSON.parse(line); } catch {}
     if (msg && msg.type === "control_request") continue;
-    await runTurn(srv, auth, line);
+    await runTurn(srv, cftSrv, auth, line);
   }
   process.exit(0);
 }

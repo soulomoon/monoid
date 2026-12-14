@@ -8,7 +8,7 @@
 // What the agents spent is added up by quarter hour apart (store/usage-15m.ts); the minute statistics this file kept
 // before (usage_compact*, usage_summary_changes) are dropped with the rest of the old statistics (usage-retire.ts).
 import type { DatabaseSync } from "node:sqlite";
-import { COMPACTED_FROM } from "./rows.ts";
+import { COMPACTED_FROM, COMPACTION_DEDUP_MS, COMPACTION_TIMES_MAX } from "./rows.ts";
 import type { ContextCall, UsageCall, UsageFor } from "./usage.ts";
 
 const invalidateContext = (session: string, when = "1") => `
@@ -203,6 +203,40 @@ export function savedCompactContext(db: DatabaseSync, session: string): SavedCon
   return row?.id === saved.runtimeSession ? saved : null;
 }
 
+/// Record one compaction event on `sessions` (`compactions`) + side table `session_compactions` (bounded `times` ring).
+/// When `dedupRange` is provided (`[lo, hi]`), skips if any existing timestamp falls inside `[min(lo, hi), max(lo, hi)]`.
+export function recordSessionCompaction(db: DatabaseSync, session: string, at: number, dedupRange?: readonly [number, number]): boolean {
+  const exists = db.prepare("SELECT 1 AS ok FROM sessions WHERE key = ?1").get(session);
+  if (exists === undefined) return false;
+  const row = db.prepare("SELECT times FROM session_compactions WHERE session = ?1").get(session) as { times: string } | undefined;
+  const times: number[] = [];
+  if (typeof row?.times === "string" && row.times.length > 0) {
+    try {
+      const parsed = JSON.parse(row.times);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === "number" && Number.isFinite(item) && Math.round(item) > 0) times.push(Math.round(item));
+        }
+      }
+    } catch {}
+  }
+  if (dedupRange !== undefined) {
+    const lo = Math.min(dedupRange[0], dedupRange[1]);
+    const hi = Math.max(dedupRange[0], dedupRange[1]);
+    if (times.some((t) => t >= lo && t <= hi)) return false;
+  }
+  const ts = Number.isFinite(at) ? Math.round(at) : 0;
+  if (ts > 0) times.push(ts);
+  times.sort((a, b) => a - b);
+  const bounded = times.length > COMPACTION_TIMES_MAX ? times.slice(-COMPACTION_TIMES_MAX) : times;
+  db.prepare("UPDATE sessions SET compactions = COALESCE(compactions, 0) + 1 WHERE key = ?1").run(session);
+  if (bounded.length > 0) {
+    db.prepare("INSERT INTO session_compactions (session, times) VALUES (?1, ?2) ON CONFLICT(session) DO UPDATE SET times = excluded.times")
+      .run(session, JSON.stringify(bounded));
+  }
+  return true;
+}
+
 /// The last five contexts and whether the last two turns compacted are bounded session statistics, not a copy of every call.
 /// `read`: the snapshot this transaction read of it already (`seedCompactContext`'s), the calls since inserted with
 /// compact_counted, which no trigger takes the context back for.
@@ -248,6 +282,9 @@ export function noteCompactContexts(db: DatabaseSync, session: string, runtime: 
         && previous.context >= COMPACTED_FROM && call.context * 2 < previous.context
         && previous.profile === of.profile && previous.model === call.model) {
         state.turns[state.turns.length - 1]!.compacted = true;
+        const lo = Math.min(previous.at, call.at) - COMPACTION_DEDUP_MS;
+        const hi = Math.max(previous.at, call.at) + COMPACTION_DEDUP_MS;
+        recordSessionCompaction(db, session, call.at, [lo, hi]);
       }
     }
     state.calls.push(next);

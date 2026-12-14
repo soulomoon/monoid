@@ -448,7 +448,7 @@ test("MeshLive + Served: serves with the station's reader, an explicit mbReader,
     };
     const inputs = Layer.mergeAll(
       Layer.succeed(MeshSide)({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null }),
-      Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve() }),
+      Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve(), mark: `{"pid":${process.pid}}\n` }),
       Layer.succeed(Own)({ paths: () => [] } as never),
       Layer.succeed(Peers)({ attach: () => {}, detach: () => {}, close: () => {} } as never),
       Layer.succeed(Parts)(new StationParts()),

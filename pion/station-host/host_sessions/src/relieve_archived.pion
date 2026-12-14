@@ -1,16 +1,15 @@
-// Low-disk archived workspace reclamation (`station/src/sessions/lifecycle.ts` `relieveArchived`):
-// Empties archived workspaces oldest-first in bounded 64-row pages up to the last archive present
-// when the sweep began, using the shared `station_ops::disk_low(total)` (`min(20 GiB, total / 10)`)
-// threshold and rechecking free space before reading pages, before inspecting each room, and again
-// after `holds_more` before emptying.
-
+// One ordered sweep for normal expiry and disk relief. One WaitPool turn inspects
+// at most one page and attempts at most one removal, including a failed removal.
 import "base_codec"
+import "host_native"
+import "host_runtime"
 import "host_upkeep"
 import "sql_db"
 import "station_jobs"
 import "station_ops"
+import "station_sys"
 
-let RELIEVE_ARCHIVED_PAGE_SIZE : Int = 64
+let ARCHIVE_RETRY_MS : Int64 = 5000L
 
 fn relieve_disk_is_low(probe : () -> Option[(Int64, Int64)]) -> Bool {
   match probe() {
@@ -19,140 +18,356 @@ fn relieve_disk_is_low(probe : () -> Option[(Int64, Int64)]) -> Bool {
   }
 }
 
-fn last_archived_session(db : sql_db::Db) -> Option[(Int64, String)] {
-  let idx_clause = if db.has_schema("index", "sessions_put_away").unwrap_or(false) {
+struct ArchiveSweep {
+  cutoff : Int64
+  age : Int64
+  mut through : Option[(Int64, String)]
+  mut after : Option[(Int64, String)]
+  seen : Map[String, Bool]
+  pending : Array[(String, Int64, String)]
+  mut exhausted : Bool
+}
+
+fn ArchiveSweep::new(now : Int64, age : Int64) -> ArchiveSweep {
+  ArchiveSweep::{ cutoff: now - age, age, through: None, after: None, seen: Map::new(), pending: [], exhausted: false }
+}
+
+enum ArchiveStep {
+  More
+  Retry
+  Done(Option[Int64])
+}
+
+// Both limits are fixed for the sweep. The seen keys also cover a rearchive
+// whose new timestamp is still inside that snapshot.
+fn ArchiveSweep::page(
+  self : ArchiveSweep,
+  db : sql_db::Db,
+  stop : host_runtime::CancelToken,
+  probe : () -> Option[(Int64, Int64)],
+  visit : (String, Int64, String, Bool) -> Bool,
+) -> ArchiveStep {
+  if self.age <= 0L || host_runtime::cancelled(stop) { return ArchiveStep::Done(None) }
+  let idx = if db.has_schema("index", "sessions_put_away").unwrap_or(false) {
     " INDEXED BY sessions_put_away"
-  } else {
-    ""
-  }
-  let sql = "SELECT key, archived_at FROM sessions" + idx_clause +
-  " WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, key DESC LIMIT 1"
-  match db.first(sql, []) {
-    Ok(Some(row)) => {
+  } else { "" }
+  let (last, name) = match self.through {
+    Some(pair) => pair
+    None => {
+      let sql = "SELECT key, archived_at FROM sessions" + idx +
+      " WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, key DESC LIMIT 1"
+      let row = match db.first(sql, []) {
+        Ok(Some(r)) => r
+        Ok(None) => return ArchiveStep::Done(None)
+        Err(_) => return ArchiveStep::Retry
+      }
+      let at = match sql_db::row_val(row, "archived_at") { Num(n, _) => n.to_int64(); _ => return ArchiveStep::Retry }
       let key = text_column(row, "key")
-      let at = match sql_db::row_val(row, "archived_at") { Num(v, _) => v.to_int64(); _ => -1L }
-      if key != "" && at >= 0L { Some((at, key)) } else { None }
+      self.through = Some((at, key))
+      (at, key)
     }
-    _ => None
+  }
+  if self.pending.length() == 0 && !self.exhausted {
+    let low = last > self.cutoff && relieve_disk_is_low(probe)
+    let args = [base_codec::json_int64(last), base_codec::json_str(name)]
+    let mut sql = "SELECT key, workspace, archived_at FROM sessions" + idx +
+    " WHERE archived_at IS NOT NULL AND (archived_at, key) <= (?1, ?2)"
+    if let Some((at, key)) = self.after {
+      sql += " AND (archived_at, key) > (?3, ?4)"
+      args.push(base_codec::json_int64(at))
+      args.push(base_codec::json_str(key))
+    }
+    if !low {
+      sql += " AND archived_at <= ?"
+      args.push(base_codec::json_int64(self.cutoff))
+    }
+    let rows = match db.all(sql + " ORDER BY archived_at, key LIMIT 64", args) {
+      Ok(rs) => rs
+      Err(_) => return ArchiveStep::Retry
+    }
+    let page : Array[(String, Int64, String)] = []
+    // Keep the unused part of this page across a removal. Its observations
+    // can only skip work. The lease checks the current row again.
+    for i in 0..<rows.length() {
+      let row = rows[rows.length() - 1 - i]
+      let at = match sql_db::row_val(row, "archived_at") { Num(n, _) => n.to_int64(); _ => return ArchiveStep::Retry }
+      page.push((text_column(row, "key"), at, text_column(row, "workspace")))
+    }
+    self.exhausted = rows.length() < EXPIRE_ARCHIVED_PAGE_SIZE
+    for item in page { self.pending.push(item) }
+  }
+  while self.pending.pop() is Some((key, at, ws)) {
+    if host_runtime::cancelled(stop) { return ArchiveStep::Done(None) }
+    let emergency = at > self.cutoff
+    if emergency && !relieve_disk_is_low(probe) { return self.next_due(db, idx) }
+    self.after = Some((at, key))
+    if key == "" || at < 0L || self.seen.contains(key) { continue }
+    self.seen.set(key, true)
+    if visit(key, at, ws, emergency) { return ArchiveStep::More }
+  }
+  if !self.exhausted {
+    if let Some((at, key)) = self.after {
+      if at != last || key != name { return ArchiveStep::More }
+    }
+  }
+  self.next_due(db, idx)
+}
+
+fn ArchiveSweep::next_due(self : ArchiveSweep, db : sql_db::Db, idx : String) -> ArchiveStep {
+  let sql = "SELECT archived_at FROM sessions" + idx +
+  " WHERE archived_at > ?1 ORDER BY archived_at, key LIMIT 1"
+  match db.first(sql, [base_codec::json_int64(self.cutoff)]) {
+    Ok(Some(row)) => match sql_db::row_val(row, "archived_at") {
+      Num(n, _) => ArchiveStep::Done(Some(n.to_int64() + self.age))
+      _ => ArchiveStep::Retry
+    }
+    Ok(None) => ArchiveStep::Done(None)
+    Err(_) => ArchiveStep::Retry
   }
 }
 
-fn relieve_archived_workspaces_with(
-  db : sql_db::Db,
-  jobs : station_jobs::JobManager,
-  owner : TurnOwner,
-  data : String,
-  days : Double,
-  disk_probe : () -> Option[(Int64, Int64)],
-  holds_more : (String, String) -> Bool,
-  empty_room : (String, String, String) -> Unit,
-  empty_room_async : Option[(String, String, String) -> Bool] = None,
-) -> Int {
-  if days <= 0.0 { return 0 }
-  if !relieve_disk_is_low(disk_probe) { return 0 }
-  let (through_at, through_key) = match last_archived_session(db) {
-    Some(pair) => pair
-    None => return 0
-  }
-  let idx_clause = if db.has_schema("index", "sessions_put_away").unwrap_or(false) {
-    " INDEXED BY sessions_put_away"
-  } else {
-    ""
-  }
-  let first_sql = "SELECT key, workspace, archived_at FROM sessions" + idx_clause +
-  " WHERE archived_at IS NOT NULL AND (archived_at, key) <= (?1, ?2) ORDER BY archived_at ASC, key ASC LIMIT 64"
-  let next_sql = "SELECT key, workspace, archived_at FROM sessions" + idx_clause +
-  " WHERE archived_at IS NOT NULL AND (archived_at, key) <= (?1, ?2) AND (archived_at, key) > (?3, ?4) ORDER BY archived_at ASC, key ASC LIMIT 64"
+// Keep the original path for filesystem operations. Only Windows treats
+// backslashes as separators. The archive owner also checks the room shape.
+fn archive_path_name(p : String) -> String {
+  if station_sys::os_name() == "win32" { norm_win(p) } else { p }
+}
 
-  let mut emptied = 0
-  let mut has_cursor = false
-  let mut cur_at = 0L
-  let mut cur_key = ""
-  while relieve_disk_is_low(disk_probe) {
-    let rows = if has_cursor {
-      match db.all(next_sql, [
-        base_codec::json_int64(through_at),
-        base_codec::json_str(through_key),
-        base_codec::json_int64(cur_at),
-        base_codec::json_str(cur_key),
-      ]) {
-        Ok(rs) => rs
-        Err(_) => break
-      }
-    } else {
-      match db.all(first_sql, [
-        base_codec::json_int64(through_at),
-        base_codec::json_str(through_key),
-      ]) {
-        Ok(rs) => rs
-        Err(_) => break
-      }
-    }
-    if rows.length() == 0 { break }
-    let mut advanced = false
-    for r in rows {
-      if !relieve_disk_is_low(disk_probe) { return emptied }
-      let key = text_column(r, "key")
-      let ws = text_column(r, "workspace")
-      let archived_at = match sql_db::row_val(r, "archived_at") { Num(v, _) => v.to_int64(); _ => -1L }
-      if !has_cursor || archived_at > cur_at || (archived_at == cur_at && key > cur_key) {
-        cur_at = archived_at
-        cur_key = key
-        has_cursor = true
-        advanced = true
-      }
-      if key == "" || archived_at < 0L { continue }
-      if !lease_room(db, jobs, owner, key, archived_at, true) { continue }
-      let mut handed_off = false
-      if exclusive_paths(db, key) {
-        match session_room_under_data(data, ws) {
-          Some(room) => {
-            if holds_more(key, room) && relieve_disk_is_low(disk_probe) {
-              match empty_room_async {
-                Some(dispatch) => {
-                  if dispatch(key, room, ws) {
-                    handed_off = true
-                    emptied += 1
-                  }
-                }
-                None => {
-                  empty_room(key, room, ws)
-                  emptied += 1
-                }
-              }
-            }
+fn archived_room(data : String, ws : String) -> Option[String] {
+  if ws == "" || ws_path_has_traversal(ws) { return None }
+  let raw = archive_path_name(ws)
+  let root = archive_path_name(station_sys::realpath(data)?)
+  let dir = archive_path_name(data)
+  // No deletion on an unverified UNC or device namespace.
+  if station_sys::os_name() == "win32" &&
+  (root.starts_with("/") || raw.starts_with("/") || !is_abs_path_for(root, true) || !is_abs_path_for(raw, true)) { return None }
+  let room = host_upkeep::session_room(data, ws)?
+  if !room.starts_with(root + "/sessions/") { return None }
+  let expected = room + "/workspace"
+  if raw != expected && (!raw.starts_with(dir + "/sessions/") ||
+    root + raw.slice(dir.length(), raw.length()) != expected) { return None }
+  if archive_path_name(station_sys::realpath(ws)?) != expected ||
+  archive_path_name(station_sys::realpath(del_dirname(raw))?) != room { return None }
+  Some(room)
+}
+
+// An unpacked directory may not exist for another archived session. Only
+// absence permits resolving its nearest existing ancestor. Jobs need a cwd.
+fn archive_conflict(path : String, root : String, missing_workspace~ : Bool = false) -> Bool {
+  if path == "" { return false }
+  let win = station_sys::os_name() == "win32"
+  let p = match station_sys::realpath_err(path) {
+    Ok(real) => real
+    Err(code) if code == -2 && missing_workspace && !win && path.starts_with("/") => {
+      // Do not mistake an unresolved link for an absent directory.
+      if ws_path_has_traversal(path) { return true }
+      let mut part = path
+      for _ in 0..<64 {
+        match station_sys::lstat_raw_err(part) {
+          Ok(_) => {
+            let real = match station_sys::realpath(part) { Some(s) => s; None => return true }
+            let tail = path.slice(part.length(), path.length())
+            if real == "/" || tail.contains("//") || tail.contains("/./") { return true }
+            return room_overlap(real + tail, root, false)
           }
-          None => ()
+          Err(n) if n == -2 => part = del_dirname(part)
+          _ => return true
         }
       }
-      if handed_off { return emptied }
-      owner.rooms.end(key)
+      return true
     }
-    if rows.length() < RELIEVE_ARCHIVED_PAGE_SIZE || !advanced { break }
+    _ => return true
   }
-  emptied
+  room_overlap(p, root, win)
 }
 
-fn relieve_archived_if_low(
-  w : World,
-  db : sql_db::Db,
-  jobs : station_jobs::JobManager,
-  owner : TurnOwner,
-  data : String,
-  days : Double,
-  empty_room : (String, String) -> Unit,
-  empty_room_async : Option[(String, String, String) -> Bool] = None,
-) -> Int {
-  let _ = w
-  relieve_archived_workspaces_with(
-    db,
-    jobs,
-    owner,
-    data,
-    days,
-    fn() -> Option[(Int64, Int64)] { host_upkeep::disk_space(data) },
-    fn(_key : String, room : String) -> Bool { host_upkeep::holds_more(room) },
-    fn(_key : String, room : String, ws : String) -> Unit { empty_room(room, ws) },
-    empty_room_async=empty_room_async,
-  )
+// A failed read is not the default policy. Only a valid object with no
+// explicit retention value gets the normal seven days.
+fn archive_policy_current(data : String, age : Int64) -> Bool {
+  let snap = match host_native::config_snapshot(data) { Ok(b) => b; Err(_) => return false }
+  let cfg = match base_codec::json_parse(snap.raw) { Ok(Obj(fields)) => base_codec::json_obj(fields); _ => return false }
+  match base_codec::json_get(cfg, "archivedWorkspaceDays") {
+    None => age == 7L * 86400000L
+    Some(Num(_, _)) => age > 0L && (archived_workspace_days_from_cfg(cfg) * 86400000.0).to_int64() == age
+    _ => false
+  }
+}
+
+// Just the live job identities cross the actor boundary. Resolving a cwd
+// can block, so the worker compares it under the room lease.
+fn lease_archive(
+  db : sql_db::Db, jobs : station_jobs::JobManager, owner : TurnOwner,
+  key : String, at : Int64, ws : String, room : String, pending : Array[PendingJobStart] = [],
+) -> Option[ImmArray[String]] {
+  if host_runtime::cancelled(owner.stop) || owner.active.contains(key) || owner.warm.contains(key) || has_suspended_turn(owner, key) ||
+  owner.waiting.contains(key) || owner.cmft.has_settling(key) || has_auth_recheck_waiter(owner, key) ||
+  owner.rooms.held(key) || owner.rooms.writing(key) || moving_here(owner, key) || !archive_matches(db, key, at, ws) { return None }
+  let paths : Map[String, Bool] = Map::new()
+  if jobs.any_room_job(fn(j : station_jobs::JobRecord) -> Bool {
+    if j.session == key { return true }
+    if j.cwd != "" { paths.set(j.cwd, true) }
+    false
+  }) { return None }
+  for start in pending {
+    let (session, cwd) = match start {
+      Mcp(id, _, _, path, _, _, _, _, _) => (id, path)
+      Admin(id, _, _, path, _, _, _) => (id, path)
+    }
+    if session == key { return None }
+    if cwd != "" { paths.set(cwd, true) }
+  }
+  // Job admission checks held_path even when the incoming session differs.
+  if !owner.rooms.start(room, true) { return None }
+  if !owner.rooms.start(key, true) {
+    owner.rooms.end(room)
+    return None
+  }
+  Some(paths.keys().to_imm())
+}
+
+fn archive_matches(db : sql_db::Db, key : String, at : Int64, ws : String) -> Bool {
+  match db.first(
+    "SELECT 1 FROM sessions WHERE key=?1 AND archived_at=?2 AND workspace=?3 AND COALESCE(running,0)=0",
+    [base_codec::json_str(key), base_codec::json_int64(at), base_codec::json_str(ws)],
+  ) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn visit_archive(
+  db : sql_db::Db, stop : host_runtime::CancelToken, data : String,
+  key : String, at : Int64, ws : String, emergency : Bool,
+  probe : () -> Option[(Int64, Int64)],
+  contents : (String, String) -> Bool,
+  lease : (String, Int64, String, String) -> Option[ImmArray[String]],
+  release : (String, String) -> Unit,
+  empty : (String, String, String) -> Unit,
+  age : Int64, policy_changed : () -> Unit = fn() -> Unit {},
+) -> Bool {
+  let room = match archived_room(data, ws) { Some(p) => p; None => return false }
+  if !contents(key, room) || host_runtime::cancelled(stop) { return false }
+  if emergency && !relieve_disk_is_low(probe) { return false }
+  let paths = match lease(key, at, ws, room) { Some(p) => p; None => return false }
+  // A transfer can use this room as its destination while closing a different key.
+  // Never wait for the other room or the actor while holding this lock.
+  let visit = fn() -> Bool {
+    if host_runtime::cancelled(stop) || !archive_matches(db, key, at, ws) ||
+    archived_room(data, ws) != Some(room) { return false }
+    for path in paths {
+      if archive_conflict(path, room) { return false }
+    }
+    if !exclusive_paths(db, key, stop=Some(stop), archive_room=Some(room)) { return false }
+    if host_runtime::cancelled(stop) { return false }
+    if !archive_policy_current(data, age) { policy_changed(); return false }
+    if host_runtime::cancelled(stop) { return false }
+    if archived_room(data, ws) != Some(room) || (emergency && !relieve_disk_is_low(probe)) ||
+    !archive_matches(db, key, at, ws) || host_runtime::cancelled(stop) { return false }
+    empty(key, room, ws)
+    true
+  }
+  let attempted = if host_runtime::cancelled(stop) || archived_room(data, ws) != Some(room) {
+    false
+  } else {
+    match station_sys::flock_try_nofollow(room + "/archive.lock", true) {
+      Acquired(lock) => {
+        let result = visit()
+        let _ = lock.unlock()
+        result
+      }
+      Busy | Missing | Error => false
+    }
+  }
+  release(key, room)
+  attempted
+}
+
+// Only the worker that owns the single slot ever touches the sweep. The
+// sessions actor takes only its next deadline, after the worker yields.
+struct ArchiveProgress {
+  mut scan : Option[ArchiveSweep]
+  mut step : Option[ArchiveStep]
+}
+
+struct EmptyWorkspaceJob {
+  stop : host_runtime::CancelToken
+  data : String
+  now : Int64
+  age : Int64
+  box : host_runtime::Mailbox[Request]
+  rooms : RoomUses
+  inflight : AtomicInt
+  finished : AtomicInt
+  progress : Mutex[ArchiveProgress]
+  on_done : Option[host_runtime::BoundedChan[String]]
+}
+
+fn EmptyWorkspaceJob::finish(self : EmptyWorkspaceJob, scan : Option[ArchiveSweep], step : ArchiveStep) -> Unit {
+  let p = self.progress.lock()
+  p.scan = scan
+  p.step = Some(step)
+  self.progress.unlock()
+  self.finished.store(1)
+  self.inflight.store(0)
+  wake()
+}
+
+fn EmptyWorkspaceJob::run(self : EmptyWorkspaceJob, w : World) -> Unit {
+  let p = self.progress.lock()
+  let scan = match p.scan {
+    Some(cur) if cur.age == self.age => cur
+    _ => ArchiveSweep::new(self.now, self.age)
+  }
+  p.scan = None
+  self.progress.unlock()
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db") {
+    Ok(d) => d
+    Err(_) => { self.finish(Some(scan), ArchiveStep::Retry); return }
+  }
+  let outcome = if db.exec("PRAGMA query_only = ON").is_ok() { self.inspect(w, db, scan) } else { ArchiveStep::Retry }
+  db.close()
+  self.finish(if outcome is Done(_) { None } else { Some(scan) }, outcome)
+}
+
+fn release_archive(box : host_runtime::Mailbox[Request], rooms : RoomUses, key : String, room : String) -> Unit {
+  // A path has no deferred turns. Only the key needs actor bookkeeping.
+  rooms.end(room)
+  release_room(box, rooms, key)
+}
+
+fn EmptyWorkspaceJob::inspect(self : EmptyWorkspaceJob, w : World, db : sql_db::Db, scan : ArchiveSweep) -> ArchiveStep {
+  let disk = fn() -> Option[(Int64, Int64)] { host_upkeep::disk_space(self.data) }
+  let holds = fn(_key : String, room : String) -> Bool { host_upkeep::holds_more(room) }
+  let mut retry = false
+  let lease = fn(key : String, at : Int64, ws : String, room : String) -> Option[ImmArray[String]] {
+    let reply : Channel[Option[ImmArray[String]]] = Channel::new(1)
+    if !self.box.try_send(Request::LeaseArchive(key, at, ws, room, reply)) {
+      retry = true
+      return None
+    }
+    wake()
+    // A posted request must settle, including during shutdown, so no granted
+    // lease can be abandoned between the actor's decision and the reply.
+    reply.recv().unwrap_or(None)
+  }
+  let release = fn(key : String, room : String) -> Unit {
+    release_archive(self.box, self.rooms, key, room)
+  }
+  let empty = fn(key : String, room : String, ws : String) -> Unit {
+    match host_upkeep::empty_workspace(w, self.stop, self.data, room, raw_room=del_dirname(archive_path_name(ws))) {
+      Ok(_) => ()
+      Err(e) => {
+        retry = true
+        io_eprintln(w, "expire_archived_workspaces: " + e)
+      }
+    }
+    if let Some(ch) = self.on_done { let _ = ch.try_send(key) }
+  }
+  let mut changed = false
+  let result = scan.page(db, self.stop, disk, fn(key : String, at : Int64, ws : String, low : Bool) -> Bool {
+    visit_archive(db, self.stop, self.data, key, at, ws, low, disk, holds, lease, release, empty,
+      self.age, fn() -> Unit { changed = true }) || changed || retry
+  })
+  // Discard this page and its cutoff before recomputing the policy.
+  if changed { return ArchiveStep::Done(Some(clock_now_ms(w) + ARCHIVE_RETRY_MS)) }
+  if retry { ArchiveStep::Retry } else { result }
 }

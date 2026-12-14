@@ -23,7 +23,7 @@ import { PREREG_RENEW_SECS } from "../src/views/vault.ts";
 import { held, offSettled, personToldRead } from "../src/views/lock.ts";
 import { hex } from "../src/util.ts";
 import { base, Raw, started, stationHost, stationReplies, status } from "./station-fixture.ts";
-import { subscribe } from "./helpers.ts";
+import { apply, subscribe, v } from "./helpers.ts";
 
 const SUB = "s1";
 
@@ -371,6 +371,64 @@ test("an app with no lock where the cloud says one is kept: nothing dialed, the 
     c.core.close();
   }
 });
+
+test("an open lock topic leaves checking when a background read finds no personal lock", async () => {
+  const station = lockStation();
+  const c = await hubCore(station, { configured: true, path: "hub" }, { app: true });
+  try {
+    const frames = new Map();
+    subscribe(c.core, c.core.connect(), 31, { topic: "lock", workspace: "ws" });
+    await c.host.time.pass(500);
+    apply(c.host, frames);
+    assert.equal(v(frames, 31).own.checking, true);
+    assert.equal(station.n.person, 0);
+    await c.core.inner.runner.run(c.core.inner.adb.personal().refresh(SUB));
+    await c.host.time.pass(500);
+    apply(c.host, frames);
+    assert.deepEqual(v(frames, 31).own, { standing: "none", devices: [] });
+  } finally {
+    c.core.close();
+  }
+});
+
+for (const outcome of ["outside", "none", "offline"] as const) {
+  test(`Security verifies one hint and pushes the result to the held lock topic: ${outcome}`, async () => {
+    const station = lockStation();
+    const { cloud } = await begun(station);
+    if (outcome === "none") station.person.clear();
+    const before = station.n.person;
+    const refused: string[] = [];
+    const c = await hubCore(station, { configured: true, path: "hub" },
+      { app: true, cloud, refused, ...(outcome === "offline" ? { notDialed: "all" as const } : {}) });
+    try {
+      const personal = c.core.inner.adb.personal();
+      const ui = c.core.connect();
+      const frames = new Map();
+      subscribe(c.core, ui, 31, { topic: "lock", workspace: "ws" });
+      await c.host.time.pass(500);
+      apply(c.host, frames);
+      assert.equal(personal.lockKnown(SUB), "unverified");
+      assert.equal(v(frames, 31).own.checking, true);
+      assert.equal(station.n.person, before);
+      subscribe(c.core, ui, 32, { topic: "lockLive", workspace: "ws" });
+      subscribe(c.core, ui, 33, { topic: "lockLive", workspace: "ws" });
+      await c.host.time.pass(30_000);
+      apply(c.host, frames);
+      const frame = v(frames, 31);
+      assert.equal(frame.own.checking, undefined);
+      assert.equal(frame.own.standing, outcome === "outside" ? "outside" : "none");
+      assert.equal(frame.me.ownStep, outcome === "outside" ? true : undefined);
+      assert.equal(personal.lockKnown(SUB), outcome === "outside" ? "known" : outcome === "none" ? "none" : "unverified");
+      assert.equal(station.n.person - before, outcome === "offline" ? 0 : 1);
+      if (outcome === "offline") {
+        assert.ok(refused.some((path) => path.includes("/lock/person")));
+        assert.equal(personal.heardNone(SUB, true), false);
+      }
+    } finally {
+      c.core.close();
+    }
+  });
+}
 
 // ── what every frame of the app holds, behind a Hub ──
 

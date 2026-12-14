@@ -1,0 +1,565 @@
+// The local half of archive deletion uses a real SQLite database and no network.
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_replica"
+import "station_store"
+
+fn empty_catalog_replay(_ : station_replica::NormalizedS3Target, _ : String, _ : String) -> CatalogReplay {
+  CatalogReplay::{sync:fn(_,_,_){ Ok(()) },stage:fn(_){ () }, observe:fn(_) { Ok(()) }, submit:fn() { Ok(()) } }
+}
+
+test "backup removal: a stale replay cannot advance a pin or remove a new session" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let cfg = ca_backup_cfg(true, false, 15, "kept")
+  let target = cfg.s3[0]
+  let owner = CB_KEY_HEX
+  let open_access = fn() -> CatalogAccess {
+    match catalog_access(db, target, "w", owner, owner, [], fn() -> station_replica::NormalizedBackupConfig { cfg }) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+  }
+  let stale = open_access()
+  let pin = station_replica::FencePin::{ owner: owner, hash: CB_KEY_HEX, epoch: 1L, revision: 1L, ledger: None }
+  let first = open_access()
+  debug_assert((first.save)(pin, true).is_ok(), "pin")
+  debug_assert((stale.save)(pin, false).is_err(), "stale")
+  debug_assert(export_watermark(db, "w").unwrap_or(0L) > 0L, "drop old exports")
+  debug_assert(station_store::retire_old_gens_needed(db, "w", target.id).unwrap_or(-1L) == 0L, "no retirement")
+  let scopes = cloud_catalog_scopes(db, target).unwrap_or([])
+  debug_assert(scopes.length() == 1 && scopes[0] == ("w", owner), "even when empty")
+  debug_assert(cloud_catalog_scopes(db, ca_backup_cfg(true, false, 15, "other").s3[0]).unwrap_or(scopes).length() == 0, "other target")
+  let fence = match local_fence(target, "w", owner) { Ok(f) => f; Err(e) => panic(e) }
+  let event = station_replica::S3Tombstone::{ session_tag: fence.session_tag("a", 1L).unwrap_or(""), deleted_at: 5L, archive_id: None }
+  let add = "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','claude','cc','/a','a',"
+  cb_run(db, add + "1,1,'w')")
+  let failed = open_access()
+  let batch = (failed.replay)(target,"w",owner)
+  debug_assert((batch.observe)([event]).is_ok() && (batch.submit)().is_err(), "no sessions actor")
+  debug_assert((failed.save)(pin, false).is_err(), "no pin advance")
+  debug_assert(station_store::retire_old_gens_needed(db, "w", target.id).unwrap_or(-1L) == 0L, "no direct store deletion")
+  cb_run(db, "DELETE FROM sessions WHERE key='a'")
+  let retry = open_access()
+  cb_run(db, add + "2,2,'w')")
+  let fresh = (retry.replay)(target,"w",owner)
+  debug_assert((fresh.observe)([event]).is_ok() && (fresh.submit)().is_ok(), "idempotent")
+  debug_assert(db.first("SELECT 1 FROM sessions WHERE key='a' AND created_at=2", []).unwrap_or(None).is_some(), "new instance")
+  debug_assert(station_store::cloud_delete_queue_list(db).unwrap_or([]).length() == 0, "no echo")
+  debug_assert(cloud_tier(db, "a").unwrap_or(("", "")) == ("T1", ""), "ordinary")
+  cb_run(db, "INSERT INTO pins(viewer,session,at) VALUES('v','a',1)")
+  debug_assert(cloud_tier(db, "a").unwrap_or(("", "")) == ("T2", ""), "pin")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: legacy station names allow only the original manifest read" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let t = ca_backup_cfg(true, true, 15, "kept").s3[0]
+  let id = "abcdef0123456789abcdef0123456789"
+  let base = station_replica::cloud_archive_base(crypto::hex_to_bytes(t.encryption_key).unwrap_or(Bytes::new(0)), t.prefix, "w", "station-a")
+  let path = station_replica::cloud_manifest_key(base, id)
+  cb_run(db, "INSERT INTO cloud_archives(conversation_key,target_id,ws,origin,archive_id,manifest_key,manifest_sha256,max_archived_at," +
+    "max_entry_n_json,has_chat,has_transcripts,uploaded_at) VALUES('a','r2','w','station-a','" + id + "','" + path + "','hash',1,'{}',1,1,2)")
+  let receipt = station_store::cloud_receipts(db, "a").unwrap_or([])[0]
+  debug_assert(assert_receipt_target(db, receipt, t).is_ok(), "read")
+  debug_assert(receipt_target_scope(db, receipt).unwrap_or("unknown") == "", "old receipt")
+  debug_assert(assert_receipt_target(db, receipt, renamed_target(t)).is_err(), "no alias for old receipt")
+  cb_run(db, "INSERT INTO cloud_delete_queue(target_id,ws,origin,conversation_key,archive_id,manifest_key,created_at) SELECT target_id,ws,origin,conversation_key,archive_id,manifest_key,1 FROM cloud_archives")
+  let item = station_store::cloud_delete_queue_list(db).unwrap_or([])[0]
+  debug_assert(assert_delete_target(item, t).is_err(), "no write")
+  cb_run(db, "UPDATE cloud_archives SET origin=''")
+  let local = station_store::cloud_receipts(db, "a").unwrap_or([])[0]
+  debug_assert(assert_receipt_target(db, local, t, caller_origin="station-a").is_ok(), "caller only")
+  debug_assert(assert_receipt_target(db, local, t, caller_origin="other").is_err(), "wrong caller")
+  debug_assert(assert_receipt_target(db, local, t).is_err(), "missing caller")
+  cb_run(db, "UPDATE cloud_delete_queue SET origin=''")
+  debug_assert(assert_delete_target(station_store::cloud_delete_queue_list(db).unwrap_or([])[0], t).is_err(), "no inferred delete")
+  cb_run(db, "UPDATE cloud_archives SET origin='station-a',manifest_key='other/' || manifest_key")
+  debug_assert(assert_receipt_target(db, station_store::cloud_receipts(db, "a").unwrap_or([])[0], t).is_err(), "wrong path")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: process more than one page even if the first batch fails" {
+  let rig = CaRig::new()
+  let db = rig.db
+  cb_run(db, "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<513) " +
+    "INSERT INTO cloud_delete_queue(target_id,ws,origin,conversation_key,archive_id,manifest_key,created_at) SELECT 'r2','w','" + CB_KEY_HEX + "',i,'','',1 FROM n")
+  cb_run(db, "INSERT INTO cloud_delete_queue(target_id,ws,conversation_key,archive_id,manifest_key,created_at) VALUES('old','w','blocked','','',1)")
+  debug_assert(station_store::cloud_delete_queue_fail(db, 514L, "offline").is_ok(), "invalid source")
+  let drain = fn(limit : Int) -> Result[Int, String] {
+    let rows = catalog_sql(station_store::cloud_delete_queue_list(db, limit=limit, ready_only=true))?
+    let mut done = 0
+    for row in rows {
+      if row.id <= 64L && row.attempts == 0 { catalog_sql(station_store::cloud_delete_queue_fail(db, row.id, "offline"))? }
+      else { catalog_sql(station_store::cloud_delete_queue_done(db, row.id))?; done += 1 }
+    }
+    Ok(done)
+  }
+  for _ in 0..<8 { debug_assert(delete_pass(db, 1000L, drain).unwrap_or(-2L) == 0L, "next batch") }
+  debug_assert(delete_pass(db, 1000L, drain).unwrap_or(-2L) == 1000L, "last retry")
+  debug_assert(delete_pass(db, 1000L, drain).unwrap_or(-2L) == -1L, "drained")
+  let held = station_store::cloud_delete_queue_list(db).unwrap_or([])
+  debug_assert(held.length() == 1 && held[0].last_error == station_store::UNVERIFIED_BACKUP, "still visible")
+  debug_assert(station_store::cloud_delete_unverified(db, ["old"]).unwrap_or(false), "settings explain the source")
+  debug_assert(!station_store::cloud_delete_unverified(db, ["r2"]).unwrap_or(true), "other target")
+  debug_assert(delete_pass(db, 1000L, drain).unwrap_or(-2L) == -1L, "no retry")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: drain 513 queued deletions in two bounded passes over live archives" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let send = rig.bucket.send("kept")
+  let mut reads = 0
+  let archive = CloudArchive::new(CloudArchiveConfig::{..rig.cloud().cfg,
+    send:fn(method,url,headers,body) {
+      if method=="GET" { reads += 1 }
+      send(method,url,headers,body)
+    },
+  })
+  for i in 1..<9 {
+    let id = i.to_string()
+    let _ = rig.add_archived("s"+id,i.to_int64(),1000L,"rt-"+id)
+  }
+  let now = 1000L+14L*CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  debug_assert(live_ok(archive.upkeep(db,now)).sealed==8,"eight live manifests")
+  let binding = delete_target_scope(archive.targets(true)[0])
+  cb_run(db,"WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<512) "+
+    "INSERT INTO cloud_delete_queue(target_id,ws,origin,conversation_key,archive_id,manifest_key,created_at,target_scope,session_key,session_created_at) "+
+    "SELECT 'before-rename','ws','"+CA_ORIGIN+"','gone'||i,'','','"+now.to_string()+"','"+binding+"','gone'||i,1 FROM n")
+  reads = 0
+  let puts = rig.bucket.puts
+  debug_assert(live_ok(archive.drain_delete_queue(db,limit=513))==512,"first pass stops at 512")
+  let held = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db)))
+  debug_assert(held.length()==1 && held[0].session_key=="gone512","only the last deletion remains")
+  debug_assert(live_ok(archive.drain_delete_queue(db,limit=513))==1 &&
+    live_ok(catalog_sql(station_store::cloud_delete_queue_list(db))).length()==0,"the next pass clears the queue")
+  debug_assert(reads>0 && reads<=16,"bounded reads across both passes: "+reads.to_string())
+  debug_assert(rig.bucket.puts-puts<=8,"bounded writes across both passes: "+(rig.bucket.puts-puts).to_string())
+  let (catalog, _) = ca_published(archive,ca_receipt(rig,"s1"))
+  debug_assert(live_ok(catalog.entries("a:")).length()==8,"unrelated manifests remain")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: manual cleanup checks the target again before it runs" {
+  let cfg = ca_backup_cfg(true, true, 15, "kept")
+  let rig = CaRig::new()
+  let db = rig.db
+  let prior = cloud_delete_routes()
+  let wake : Channel[Bool] = Channel::new(4)
+  let wakes = CLOUD_BACK_WAKE.lock()
+  wakes.push(wake)
+  CLOUD_BACK_WAKE.unlock()
+  let request = fn(ws : String) -> Result[Unit, (Int,String)] { request_compaction(rig.root,ws) }
+  publish_delete_routes(Some(delete_routes(CA_ORIGIN, "w", [], cfg)))
+  debug_assert(compact_request(true, "w", "{}", request).is_ok(), "request")
+  let count = fn() -> Int { db.all("SELECT * FROM cloud_compactions", []).unwrap_or([]).length() }
+  debug_assert(count() == 1, "saved")
+  live_ok(manual_compactions(db,rig.cloud(bucket_name="other")))
+  debug_assert(count() == 1, "the replacement bucket cannot take the request")
+  live_ok(manual_compactions(db,rig.cloud(is_stopping=fn() -> Bool { true })))
+  debug_assert(count() == 1, "a stopped worker cannot finish the request")
+  live_ok(manual_compactions(db,rig.cloud()))
+  debug_assert(count() == 0, "complete only on the original domain")
+  let done = CLOUD_BACK_WAKE.lock()
+  done.clear()
+  CLOUD_BACK_WAKE.unlock()
+  publish_delete_routes(prior)
+  db.close()
+  ca_cleanup(rig.root)
+  let view = base_codec::json_obj([("s3", base_codec::json_arr([base_codec::json_str("r2")]))])
+  debug_assert(base_codec::json_get(compact_status(view, false), "canCompact").is_none(), "member")
+  debug_assert(base_codec::json_get(compact_status(view, true), "canCompact") is Some(Bool(true)), "manager")
+}
+
+fn renamed_target(t : station_replica::NormalizedS3Target) -> station_replica::NormalizedS3Target {
+  station_replica::NormalizedS3Target::{
+    id: "alias", name: t.name, endpoint: t.endpoint, region: t.region, bucket: t.bucket, prefix: t.prefix,
+    encryption_key: t.encryption_key, force_path_style: t.force_path_style, include_transcripts: t.include_transcripts,
+    access_key_id: t.access_key_id, secret_access_key: t.secret_access_key,
+  }
+}
+
+test "backup removal: keep a removed Live destination and reject a new bucket with its name" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let cfg = ca_backup_cfg(true, false, 15, "original")
+  let target = cfg.s3[0]
+  let owner = CB_KEY_HEX
+  let access = match catalog_access(db, target, "w", owner, owner, [], fn() -> station_replica::NormalizedBackupConfig { cfg }) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  let pin = station_replica::FencePin::{ owner: owner, hash: CB_KEY_HEX, epoch: 1L, revision: 1L, ledger: None }
+  debug_assert((access.save)(pin, false).is_ok(), "save")
+  let store = station_store::Store::{ db: db, path: rig.root + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  cb_run(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','claude','cc','/a','a',11,1,'w')")
+  let no_targets = delete_routes(owner, "w", [], ca_backup_cfg(false, false, 15, "original"))
+  debug_assert(store.delete_session("a", routes=Some(no_targets), now=25L).unwrap_or(false), "delete")
+  let items = station_store::cloud_delete_queue_list(db).unwrap_or([])
+  debug_assert(items.length() == 1 && items[0].ws == "w" && items[0].origin == owner, "pending")
+  let replacement = ca_backup_cfg(true, false, 15, "replacement").s3[0]
+  debug_assert(assert_delete_target(items[0], replacement).is_err(), "replacement")
+  debug_assert(station_store::cloud_delete_pending(db, [target.id], domains=[base_codec::json_str(delete_target_scope(replacement))]).unwrap_or(-1) == 0, "allow restore")
+  debug_assert(assert_delete_target(items[0], target).is_ok(), "original restored")
+  let alias = renamed_target(target)
+  debug_assert(cloud_catalog_scopes(db, alias).unwrap_or([]).length() == 1, "alias pin")
+  let pass = delete_pass(db, 1000L, fn(limit : Int) -> Result[Int, String] {
+    let rows = catalog_sql(station_store::cloud_delete_queue_list(db, limit=limit))?
+    for row in rows {
+      assert_delete_target(row, alias)?
+      catalog_sql(station_store::cloud_delete_queue_done(db, row.id))?
+    }
+    Ok(rows.length())
+  })
+  debug_assert(pass.unwrap_or(-2L) == -1L, "alias drained")
+  cb_run(db, "INSERT INTO cloud_archives(conversation_key,target_id,ws,origin,archive_id,manifest_key,manifest_sha256,max_archived_at," +
+    "max_entry_n_json,has_chat,has_transcripts,uploaded_at,target_scope) VALUES('b','r2','w','" + owner + "','id','k','hash',1,'{}',1,1,2,'" + delete_target_scope(target) + "')")
+  let receipt = station_store::cloud_receipts(db, "b").unwrap_or([])[0]
+  debug_assert(assert_receipt_target(db, receipt, alias).is_ok(), "read via alias")
+  cb_run(db, "DELETE FROM cloud_archives")
+  debug_assert(receipt_target_scope(db, receipt).is_err(), "missing receipt")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: only an eligible short conversation gets an expiry bucket" {
+  let rig = CaRig::new()
+  let db = rig.db
+  debug_assert(db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,archived_at) VALUES('a','channel','a','claude','cc','/a','a',1,1,'w',1);" +
+    "CREATE TABLE cmft_short_lived(session TEXT PRIMARY KEY,first_id TEXT,version INTEGER,days INTEGER,explicit INTEGER,due INTEGER);" +
+    "CREATE TABLE cloud_channel_sessions(chat_key TEXT,transport TEXT,outbound_mode TEXT,meta_json TEXT);" +
+    "CREATE TABLE cloud_channel_inbound(id TEXT,chat_key TEXT);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at,home,default_hidden) VALUES(1,'ember','CHAT','own',1,'a',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','channel',1);" +
+    "INSERT INTO cloud_channel_sessions VALUES('a','connect','mcp_only','{}');" +
+    "INSERT INTO cloud_channel_inbound VALUES('first','a');" +
+    "INSERT INTO turns(id,session_key,kind,started_at,ended_at,outcome,declared) VALUES('turn','a','chat',1,2,'completed','final');" +
+    "INSERT INTO cmft_short_lived VALUES('a','first',1,2,0,172800001);",
+  ).is_ok(), "short conversation")
+  debug_assert(cloud_tier(db, "a").unwrap_or(("", "")) == ("T0", "2"), "expiry")
+  cb_run(db, "UPDATE sessions SET shown_at=1")
+  debug_assert(cloud_tier(db, "a").unwrap_or(("", "")) == ("T1", ""), "now visible")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: only an authenticated ledger page schedules session cleanup" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let objects : Map[String, Bytes] = Map::new()
+  let client = live_test_client(objects)
+  let cfg = station_replica::read_backup_config(base_codec::json_null())
+  cfg.s3.push(client.target)
+  let owner = CA_ORIGIN
+  let previous = cloud_delete_routes()
+  publish_delete_routes(Some(delete_routes(owner, "w", [], cfg)))
+  let access = fn() -> CatalogAccess {
+    live_ok(catalog_access(db, client.target, "w", owner, owner, [], fn() -> station_replica::NormalizedBackupConfig { cfg }))
+  }
+  let fence = live_ok(catalog_s3(station_replica::S3Fence::new(client, "w", owner, ca_nonce)))
+  let first = live_ok(catalog_s3(fence.claim(owner)))
+  let event = station_replica::S3Tombstone::{ session_tag: live_ok(catalog_s3(fence.session_tag("a", 1L))), deleted_at: 5L, archive_id: None }
+  let published = live_ok(catalog_s3(fence.commit(first, owner, None, [event])))
+  let page = fence.base + "/" + published.pin.ledger.unwrap_or("") + "/tombstones.enc"
+  let original = objects.get(page).unwrap_or(Bytes::new(0))
+  debug_assert(original.length() > 0, "published deletion")
+  cb_run(db, "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('a','ember','a','claude','cc','/a','a',1,1,'w')")
+  let tasks : Array[station_store::CloudReplay] = []
+  let unbind = live_ok(bind_cloud_replay(db, fn(item : station_store::CloudReplay) -> Bool { tasks.push(item); true }))
+  objects.set(page, "broken".to_bytes())
+  debug_assert(Catalog::open(client, "w", owner, Some(access())).is_err() && tasks.length() == 0, "no unverified cleanup")
+  objects.set(page, original)
+  debug_assert(Catalog::open(client, "w", owner, Some(access())).is_err() && tasks.length() == 1, "authenticated deletion")
+  debug_assert(tasks[0].key == "a" && tasks[0].created == 1L && access().pin.is_none(), "no pin advance")
+  unbind()
+  publish_delete_routes(previous)
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: read a cold upload from the same target during pending replay" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let cloud = rig.cloud()
+  let (_, upload, _) = rig.add_archived("s1", 1L, 1000L, "rt-1")
+  let now = 1000L + 20L * CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  debug_assert(live_ok(cloud.upkeep(db, now)).evicted == 1, "cold conversation")
+  let cfg = ca_backup_cfg(true, true, 15, "kept")
+  let t = cfg.s3[0]
+  let previous = cloud_delete_routes()
+  publish_delete_routes(Some(delete_routes(CA_ORIGIN, "ws", [], cfg)))
+  let receipt = ca_receipt(rig, "s1")
+  let catalog = ca_catalog(cloud, receipt)
+  let fence = catalog.fence
+  let prior = match catalog.state { Some(s) => s; None => panic("archive has no fence") }
+  let event = station_replica::S3Tombstone::{
+    session_tag: live_ok(catalog_s3(fence.session_tag("s1", 1L))), deleted_at: now, archive_id: Some(receipt.archive_id),
+  }
+  let _ = live_ok(catalog_s3(fence.commit(prior, CA_ORIGIN, prior.root, [event])))
+  let tasks : Array[station_store::CloudReplay] = []
+  let unbind = live_ok(bind_cloud_replay(db, fn(item : station_store::CloudReplay) -> Bool { tasks.push(item); true }))
+  debug_assert(cloud.catalog(db, t, "ws", CA_ORIGIN).is_err() && tasks.length() == 1, "session pending")
+  let binding = delete_target_scope(t)
+  debug_assert(pending_cloud_replay(db,"ws",binding,CA_ORIGIN,"s1").is_some(), "pending owner")
+  debug_assert(pending_cloud_replay(db,"ws","other",CA_ORIGIN,"s1").is_none(), "different target")
+  debug_assert(pending_cloud_replay(db,"ws",binding,CA_NEXT,"s1").is_none(), "different origin")
+  debug_assert(station_sys::lstat_raw(upload).is_none(), "cold upload")
+  debug_assert(cloud_bring_back(rig.root, CA_ORIGIN, db, cfg.s3, rig.bucket.send("kept"), now, "s1", true, true).is_err(),"ordinary restore cannot use pending deletion")
+  live_ok(cloud_bring_back(rig.root, CA_ORIGIN, db, cfg.s3, rig.bucket.send("kept"), now, "s1", true, true,replay_key="s1"))
+  debug_assert(station_sys::lstat_raw(upload).is_some(), "file available to the transfer")
+  debug_assert(cloud.catalog(db, t, "ws", CA_ORIGIN).is_err() && tasks.length() == 1, "no duplicate")
+  let a = live_ok(catalog_access(db, t, "ws", CA_ORIGIN, CA_ORIGIN, [], cloud.cfg.backup))
+  debug_assert(match a.pin { Some(p) => p.hash == prior.pin.hash; None => false }, "keep the old pin")
+  cb_run(db, "UPDATE sessions SET created_at=2 WHERE key='s1'")
+  debug_assert(pending_cloud_replay(db,"ws",binding,CA_ORIGIN,"s1").is_none(), "new instance")
+  unbind()
+  publish_delete_routes(previous)
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: offline upload transfers survive queue migration and reopening" {
+  let rig = CaRig::new()
+  let path = rig.root+"/stillfail.db"
+  let (_,old_file,_) = rig.add_archived("first",1L,1000L,"rt-first")
+  let (_,new_file,_) = rig.add_archived("next",2L,1000L,"rt-next")
+  cb_run(rig.db,"UPDATE sessions SET conv='first'")
+  cb_run(rig.db,"ALTER TABLE cloud_delete_queue DROP COLUMN upload_transfers")
+  cb_run(rig.db,"INSERT INTO cloud_delete_queue(target_id,ws,conversation_key,archive_id,manifest_key,created_at) "+
+    "VALUES('old','ws','legacy','','',1)")
+  rig.db.close()
+  let store = live_ok(catalog_sql(station_store::Store::open(path)))
+  let legacy = live_ok(catalog_sql(station_store::cloud_delete_queue_list(store.db)))
+  debug_assert(legacy.length()==1 && legacy[0].conversation_key=="legacy" && legacy[0].transfers.length()==0,
+    "the old queue item survives migration with no transfers")
+  let column = live_ok(catalog_sql(store.db.first("SELECT upload_transfers FROM cloud_delete_queue",[])))
+  debug_assert(column is Some(row) && text_of(row,"upload_transfers")=="[]","the new column has its default")
+  live_ok(catalog_sql(station_store::cloud_delete_queue_done(store.db,legacy[0].id)))
+
+  let archive = rig.cloud()
+  let routes = delete_routes(CA_ORIGIN,"ws",[],(archive.cfg.backup)())
+  let transfer = station_store::UploadTransfer::{thread:1L,from:old_file,to:new_file,owner:"next"}
+  debug_assert(live_ok(catalog_sql(store.delete_session("first",routes=Some(routes),transfers=[transfer],now=20L))),"delete the author")
+  rig.bucket.fail_gets = true
+  debug_assert(live_ok(archive.drain_delete_queue(store.db))==0,"an offline target leaves the item queued")
+  store.close()
+
+  let reopened = live_ok(catalog_sql(station_store::Store::open(path)))
+  let pending = live_ok(catalog_sql(station_store::cloud_delete_queue_list(reopened.db)))
+  debug_assert(pending.length()==1 && pending[0].attempts==1 && pending[0].last_error==s3_error_text(station_replica::S3ErrorKind::Offline),
+    "the failed attempt survives reopening")
+  let item = pending[0]
+  debug_assert(item.session_key=="first" && item.survivor=="next" && item.transfers.length()==1,"the handoff survived")
+  let saved = item.transfers[0]
+  debug_assert(saved.thread==1L && saved.from==old_file && saved.to==new_file && saved.owner=="next","the transfer paths survive")
+  rig.bucket.fail_gets = false
+  debug_assert(live_ok(rig.cloud().drain_delete_queue(reopened.db))==1 &&
+    live_ok(catalog_sql(station_store::cloud_delete_queue_list(reopened.db))).length()==0,"the restored target drains the recovered queue")
+  reopened.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: an admin request waits for deletion, retirement and receipt recovery" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let archive = rig.cloud()
+  let _ = rig.add_archived("a", 1L, 1000L, "rt-1")
+  let (_, upload, _) = rig.add_archived("b", 2L, 1000L, "rt-2")
+  let now = 1000L + 20L * CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  debug_assert(live_ok(archive.upkeep(db,now)).evicted == 2, "cold chats")
+  let packs : Array[String] = []
+  for key in rig.bucket.objects.keys() { if key.contains("/objects/bundle/") { packs.push(key) } }
+  debug_assert(packs.length() == 1, "shared bundle")
+  let previous = cloud_delete_routes()
+  let routes = delete_routes(CA_ORIGIN,"ws",[],(archive.cfg.backup)())
+  publish_delete_routes(Some(routes))
+  let wake : Channel[Bool] = Channel::new(4)
+  let wakes = CLOUD_BACK_WAKE.lock()
+  wakes.push(wake)
+  CLOUD_BACK_WAKE.unlock()
+  let st = station_store::Store::{ db: db, path: rig.root + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  debug_assert(st.delete_session("a", routes=Some(routes), now=now).unwrap_or(false), "deleted")
+  let _ = take_manual_wake()
+  let submit = fn(ws : String) -> Result[Unit, (Int,String)] { request_compaction(rig.root,ws) }
+  debug_assert(compact_request(true,"ws","{}",submit).is_ok(), "accepted immediately")
+  let count = fn(open_db : sql_db::Db) { live_ok(catalog_sql(open_db.all("SELECT 1 FROM cloud_compactions",[]))).length() }
+  let mut asked = false
+  let blocked = CloudArchive::new(CloudArchiveConfig::{ ..archive.cfg,
+    send: fn(_method : String, _url : String, _headers : Map[String,String], _body : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+      if !asked {
+        asked = true
+        debug_assert(compact_request(true,"ws","{}",submit).is_ok() && count(db) == 1, "one request")
+        debug_assert(take_manual_wake() && !take_manual_wake(), "one wake")
+        live_ok(manual_compactions(db,archive))
+        debug_assert(count(db) == 1 && rig.bucket.objects.contains(packs[0]), "pending")
+      }
+      Err("offline")
+    },
+  })
+  debug_assert(live_ok(blocked.drain_delete_queue(db)) == 0 && asked, "asked during remote deletion")
+  debug_assert(live_ok(archive.drain_delete_queue(db)) == 1, "removed")
+  debug_assert(take_manual_wake(), "deletion wakes cleanup")
+  live_ok(manual_compactions(db,archive))
+  debug_assert(count(db) == 1, "wait for the old live generation")
+  let mark = station_store::retire_old_gens_needed(db,"ws","r2").unwrap_or(0L)
+  debug_assert(station_store::mark_retire_old_gens_in_tx(db,"ws",now).is_ok(), "later request")
+  debug_assert(mark > 0L && station_store::clear_retire_old_gens(db,"ws","r2",mark).is_ok(), "retired")
+  debug_assert(station_store::retire_old_gens_needed(db,"ws","r2").unwrap_or(0L) > mark, "newer watermark")
+  let _ = rig.add_archived("later",4L,1000L,"rt-later")
+  debug_assert(live_ok(catalog_sql(st.delete_session("later",routes=Some(routes),now=now))), "queue a later deletion before cleanup")
+  cb_run(db, "INSERT INTO cloud_delete_queue(target_id,ws,conversation_key,archive_id,manifest_key,created_at) " +
+    "VALUES('other','ws','blocked','','',1)")
+  cb_run(db, "DELETE FROM cloud_archives WHERE conversation_key='b'")
+  let _ = rig.add_archived("new",3L,1000L,"rt-new")
+  st.close()
+  let reopened = live_ok(catalog_sql(station_store::Store::open(st.path)))
+  let resumed = reopened.db
+  debug_assert(count(resumed)==1,"the request survives closing SQLite")
+  let restarted = rig.cloud()
+  rig.bucket.fail_list_page = 0
+  live_ok(manual_compactions(resumed,restarted))
+  debug_assert(count(resumed) == 1 && rig.bucket.objects.contains(packs[0]), "incomplete recovery")
+  rig.bucket.fail_list_page = -1
+  let actor = live_ok(catalog_sql(station_store::Store::open(st.path)))
+  let send = rig.bucket.send("kept")
+  let mut queued = false
+  let racing = CloudArchive::new(CloudArchiveConfig::{..restarted.cfg,
+    send:fn(method,url,headers,body) {
+      let response = send(method,url,headers,body)?
+      if !queued && method=="PUT" && url.ends_with("/fence.enc") && response.status==200 {
+        queued = true
+        debug_assert(live_ok(catalog_sql(actor.delete_session("new",routes=Some(routes),now=now+1L))),"queue a new deletion while publishing")
+        debug_assert(compact_request(true,"ws","{}",submit).is_ok(),"queue new cleanup while the first is running")
+      }
+      Ok(response)
+    },
+  })
+  live_ok(manual_compactions(resumed,racing))
+  actor.close()
+  debug_assert(queued && !rig.bucket.objects.contains(packs[0]),"the first pass completed")
+  debug_assert(live_ok(catalog_sql(resumed.first(
+    "SELECT 1 FROM cloud_delete_queue WHERE target_id='r2' AND ws='ws' AND session_key='later'",[]))) is Some(_),
+  "the later deletion waits in the queue while the first pass completes")
+  debug_assert(resumed.first("SELECT 1 FROM cloud_compactions c JOIN cloud_delete_queue q ON c.through_id=q.id "+
+    "WHERE q.session_key='new' AND c.retire_at>?1",[sql_db::int64_to_json(mark)]) is Ok(Some(_)),
+  "the new request kept both limits")
+  live_ok(manual_compactions(resumed,racing))
+  debug_assert(count(resumed)==1,"the new deletion still holds its request")
+  debug_assert(live_ok(racing.drain_delete_queue(resumed))==2,"drain both later deletions")
+  live_ok(manual_compactions(resumed,racing))
+  debug_assert(count(resumed)==1,"the newer generation retirement still holds its request")
+  let newer_mark = live_ok(catalog_sql(station_store::retire_old_gens_needed(resumed,"ws","r2")))
+  live_ok(catalog_sql(station_store::clear_retire_old_gens(resumed,"ws","r2",newer_mark)))
+  live_ok(manual_compactions(resumed,racing))
+  debug_assert(count(resumed)==0,"only the next pass completes the newer request")
+  let remaining = live_ok(catalog_sql(station_store::cloud_delete_queue_list(resumed)))
+  debug_assert(remaining.length()==1 && remaining[0].target_id=="other" &&
+    remaining[0].ws=="ws" && remaining[0].conversation_key=="blocked","the unrelated target is still queued")
+  debug_assert(station_store::cloud_receipts(resumed,"b").unwrap_or([]).length() == 1, "survivor recovered")
+  live_ok(cloud_bring_back(rig.root, CA_ORIGIN, resumed, archive.targets(false), rig.bucket.send("kept"), now, "b", true, true))
+  debug_assert(station_sys::lstat_raw(upload).is_some(), "surviving attachment")
+  let _ = take_manual_wake()
+  let done = CLOUD_BACK_WAKE.lock()
+  done.clear()
+  CLOUD_BACK_WAKE.unlock()
+  publish_delete_routes(previous)
+  reopened.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: verify two pages before a bounded replay and retry after an interruption" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let store = station_store::Store::{db:db, path:rig.root + "/stillfail.db", schema_version:0, tracker:station_store::TimedTracker::new(), efforts_index:false}
+  let objects : Map[String,Bytes] = Map::new()
+  let mut change_pin = ""
+  let client = live_test_client(objects, before_get=fn(path : String) -> Unit {
+    if path == change_pin { cb_run(db, "UPDATE cloud_fence_pins SET revision=revision+1") }
+  })
+  let cfg = station_replica::read_backup_config(base_codec::json_null())
+  cfg.s3.push(client.target)
+  let previous = cloud_delete_routes()
+  let routes = Some(delete_routes(CA_ORIGIN,"w",[],cfg))
+  publish_delete_routes(routes)
+  let access = fn() -> CatalogAccess {
+    live_ok(catalog_access(db,client.target,"w",CA_ORIGIN,CA_ORIGIN,[],fn() -> station_replica::NormalizedBackupConfig { cfg }))
+  }
+  let read = fn() -> Result[Catalog,String] { Catalog::open(client,"w",CA_ORIGIN,Some(access())) }
+  let fence = live_ok(catalog_s3(station_replica::S3Fence::new(client,"w",CA_ORIGIN,ca_nonce)))
+  let event = fn(key : String) -> station_replica::S3Tombstone {
+    station_replica::S3Tombstone::{session_tag:live_ok(catalog_s3(fence.session_tag(key,1L))),deleted_at:5L,archive_id:None}
+  }
+  let first = live_ok(catalog_s3(fence.claim(CA_ORIGIN)))
+  let base = live_ok(catalog_s3(fence.commit(first,CA_ORIGIN,None,[event("past")])))
+  debug_assert(read().is_ok() && same_catalog_pin(access().pin,Some(base.pin)), "verify a nonempty pin")
+  let lower : Array[station_replica::S3Tombstone] = []
+  let upper : Array[station_replica::S3Tombstone] = []
+  for i in 0..<10 {
+    let key = "s" + i.to_string()
+    cb_run(db,"INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('" +
+      key + "','ember','" + key + "','claude','cc','/a','" + key + "',1,1,'w')")
+    if i >= 4 { lower.push(event(key)) }
+    if i < 6 { upper.push(event(key)) }
+  }
+  cb_run(db,"INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,conv) " +
+    "VALUES('sibling','ember','sibling','claude','cc','/a','sibling',1,1,'w','s0')")
+  lower.push(event("sibling"))
+  let old = live_ok(catalog_s3(fence.commit(base,CA_ORIGIN,None,lower)))
+  let head = live_ok(catalog_s3(fence.commit(old,CA_ORIGIN,None,upper)))
+  let page = fence.base + "/" + old.pin.ledger.unwrap_or("") + "/tombstones.enc"
+  let original = objects.get(page).unwrap_or(Bytes::new(0))
+  let tasks : Array[station_store::CloudReplay] = []
+  let bind = fn() -> () -> Unit {
+    live_ok(bind_cloud_replay(db,fn(item : station_store::CloudReplay) -> Bool { tasks.push(item); true }))
+  }
+  let stop = bind()
+  let observer = live_ok(catalog_read(Some(db),client.target,"w",CA_ORIGIN))
+  debug_assert(Catalog::open(client,"w",CA_ORIGIN,Some(access()),read=Some(observer)).is_err(), "reader and writer are exclusive")
+  debug_assert(Catalog::open(client,"w",CA_ORIGIN,None,read=Some(observer)).is_ok() && !observer.allowed(["s0"]), "read filters a match")
+  debug_assert(tasks.length() == 0 && same_catalog_pin(access().pin,Some(base.pin)), "read cannot submit or save")
+  let _ = objects.remove(page)
+  debug_assert(read().is_err() && tasks.length() == 0, "missing older page")
+  objects.set(page,"broken".to_bytes())
+  debug_assert(read().is_err() && tasks.length() == 0, "corrupt older page")
+  objects.set(page,original)
+  change_pin = page
+  debug_assert(read().is_err() && tasks.length() == 0, "pin changed during read")
+  change_pin = ""
+  cb_run(db,"UPDATE cloud_fence_pins SET revision=revision-1")
+  debug_assert(read().is_err() && tasks.length() == 8 && same_catalog_pin(access().pin,Some(base.pin)), "first eight")
+  // Eight failed groups must not block the next independent conversation.
+  for item in tasks { finish_cloud_replay(item) }
+  tasks.clear()
+  debug_assert(read().is_err() && tasks.length() == 8 && tasks[7].key == "s8", "rotate after failure")
+  stop()
+  tasks.clear()
+  let unbind = bind()
+  for count in [8,3] {
+    debug_assert(read().is_err() && tasks.length() == count && same_catalog_pin(access().pin,Some(base.pin)), "resume")
+    let groups : Map[String,Bool] = Map::new()
+    for item in tasks {
+      debug_assert(!groups.contains(item.group), "only one deletion can restore a conversation")
+      groups.set(item.group,true)
+      debug_assert(store.delete_session(item.key,routes=routes,replay=Some(item),now=10L).unwrap_or(false),"commit deletion once")
+      finish_cloud_replay(item)
+    }
+    tasks.clear()
+  }
+  debug_assert(read().is_ok() && tasks.length() == 0 && same_catalog_pin(access().pin,Some(head.pin)), "advance after cleanup")
+  debug_assert(db.first("SELECT 1 FROM sessions LIMIT 1",[]) is Ok(None), "all sessions removed")
+  unbind()
+  publish_delete_routes(previous)
+  db.close()
+  ca_cleanup(rig.root)
+}

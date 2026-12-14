@@ -183,17 +183,19 @@ test "acp_stall_on_frame gates backgrounded-call re-arming behind agy_fast_reset
   }
   let p_ho = AcpProcess::{
     io: empty_io,
-    parts: pieces::Pieces::new(),
+    scanner: BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES),
     kept: KeptTranscript::new("/tmp", "agy"),
     state: AgyState::unwatched(),
     session: "s1",
+    generic_id: "",
+    generic_caps: base_codec::json_null(),
     models: base_codec::json_null(),
     default_model: "",
     tools: "unix:///tmp/mcp.sock",
     owner: "prompt:1",
     opening: false,
     proxied: true,
-    runtime: "agy", profile_id: "", sign_in_until: None, sign_in_opened_at: None, last_said: "",
+    runtime: "agy", profile_id: "", sign_in_until: None, sign_in_opened_at: None, last_said: "", said_msg: "", said_in_msg: "",
     transport_unknown: false,
     fast_reset: Some(true),
     warm: AcpWarmMeta::empty(),
@@ -210,4 +212,140 @@ test "acp_stall_on_frame gates backgrounded-call re-arming behind agy_fast_reset
   let r_ho = AcpProcess::{ ..p_ho, proxied: true, fast_reset: None }
   r_ho.take(snap_f, "s1", "unix:///tmp/mcp.sock", true, runner_proxied=Some(true))
   debug_assert(r_ho.fast_reset == Some(false), "take restores snapshot fastReset: false even on proxied config")
+
+  // 7. Handover snapshot/take preserves silentSince, proxyRearms (clamped into state.proxy_rearms), and saidLast.
+  p_ho.kept.session.turn.busy = true
+  p_ho.warm.silent_since_wall_ms = Some(1_700_000_000_000L)
+  p_ho.state.proxy_rearms = 3
+  p_ho.kept.session.said_last = js_json::utf16_units("\n⚠ agent executor error: oauth2: token expired and refresh token is not set\n")
+  let snap_ho = acp_test_json(p_ho.snapshot("r1"))
+  debug_assert(match prop(snap_ho, "silentSince") { Num(v, _) => v.to_int64() == 1_700_000_000_000L; _ => false }, "snapshot persists silentSince")
+  debug_assert(match prop(snap_ho, "proxyRearms") { Num(v, _) => v.to_int() == 3; _ => false }, "snapshot persists proxyRearms")
+  let q_s = AcpProcess::{ ..p_ho, state: AgyState::unwatched(), last_said: "", warm: AcpWarmMeta::empty() }
+  q_s.take(snap_ho, "s1", "unix:///tmp/mcp.sock", true, runner_proxied=Some(true))
+  debug_assert(q_s.warm.silent_since_wall_ms == Some(1_700_000_000_000L), "take restores silent_since_wall_ms")
+  debug_assert(q_s.state.proxy_rearms == 3, "take restores state.proxy_rearms")
+  debug_assert(q_s.last_said.contains("oauth2: token expired"), "take restores last_said from saidLast")
+
+  // 8. acp_sync_terminal_notice and acp_agy_terminal_error classify fatal notices and expired borrowed leases.
+  let agy_spec = acp_live_spec(station_drivers::RuntimeKind::Agy, "/tmp", None)
+  let guard_tn = station_drivers::AcpTurnGuard::for_fast_reset(station_drivers::RuntimeKind::Agy, false)
+  acp_sync_terminal_notice(agy_spec, q_s, guard_tn)
+  debug_assert(guard_tn.terminal_notice_grace_ms == Some(station_drivers::AGY_TERMINAL_NOTICE_GRACE_MS), "fatal notice arms 15s grace")
+  let now_ms = host_shim::wall_ms()
+  q_s.sign_in_until = Some(now_ms - 60_000L)
+  q_s.sign_in_opened_at = Some(now_ms - 3_600_000L)
+  let fk1 : Array[TurnFailKind] = [TurnFailKind::Other]
+  match acp_agy_terminal_error(None, q_s, fk1, on_exit=true) {
+    Some(msg) => {
+      debug_assert(fk1[0] is TurnFailKind::Auth, "oauth2 notice sets Auth fail_kind")
+      debug_assert(msg.starts_with(ACP_LENT_REOPEN) && msg.contains("oauth2: token expired"), "expired borrowed lease prefixes ACP_LENT_REOPEN: " + msg)
+    }
+    None => panic("expected auth terminal error for oauth2 notice")
+  }
+  q_s.last_said = "\n⚠ Individual quota reached. Resets in 20m.\n"
+  let fk2 : Array[TurnFailKind] = [TurnFailKind::Other]
+  match acp_agy_terminal_error(None, q_s, fk2, on_exit=true) {
+    Some(msg) => {
+      debug_assert(fk2[0] is TurnFailKind::RateLimit, "quota notice sets RateLimit fail_kind")
+      debug_assert(msg.contains("Individual quota reached"), "quota message preserved")
+    }
+    None => panic("expected rate limit error for quota notice")
+  }
+  q_s.last_said = ""
+  acp_sync_terminal_notice(agy_spec, q_s, guard_tn)
+  debug_assert(guard_tn.terminal_notice_grace_ms is None, "clearing last_said clears terminal notice grace")
+  let fk3 : Array[TurnFailKind] = [TurnFailKind::Other]
+  match acp_agy_terminal_error(None, q_s, fk3, on_exit=true) {
+    Some(msg) => {
+      debug_assert(fk3[0] is TurnFailKind::Auth, "silent stall on expired borrowed lease sets Auth")
+      debug_assert(msg == ACP_LENT_REOPEN + "Antigravity CLI sign-in expired", "expired borrowed lease silent stall prefixes ACP_LENT_REOPEN: " + msg)
+    }
+    None => panic("expected expired borrowed lease auth error on silent exit")
+  }
+  q_s.sign_in_until = None
+  let fk4 : Array[TurnFailKind] = [TurnFailKind::Other]
+  debug_assert(acp_agy_terminal_error(None, q_s, fk4, on_exit=true) is None, "own lease silent stall returns None")
+
+  // 9. P1: acp_track_last_said isolates main-session text from sub-session session/update frames in both directions.
+  q_s.last_said = ""
+  let sub_quota = acp_test_json("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"sub-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\\n⚠ Individual quota reached. Resets in 10m.\\n\"}}}}")
+  acp_track_last_said(q_s, sub_quota, "s1", 4)
+  debug_assert(q_s.last_said == "", "sub-session quota banner must not pollute main last_said")
+  debug_assert(acp_agy_terminal_error(None, q_s, fk4, on_exit=false) is None, "main end_turn must not fail on sub-session quota banner")
+  let main_auth = acp_test_json("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"\\n⚠ UNAUTHENTICATED (code 401): invalid token\\n\"}}}}")
+  acp_track_last_said(q_s, main_auth, "s1", 4)
+  debug_assert(q_s.last_said.contains("UNAUTHENTICATED"), "main auth banner recorded")
+  let sub_tool = acp_test_json("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"sub-1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"status\":\"in_progress\"}}}")
+  let sub_thought = acp_test_json("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"sub-1\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"sub thinking\"}}}}")
+  acp_track_last_said(q_s, sub_tool, "s1", 4)
+  acp_track_last_said(q_s, sub_thought, "s1", 4)
+  debug_assert(q_s.last_said.contains("UNAUTHENTICATED"), "sub-session tool/thought must not wipe main auth banner")
+  let main_tool = acp_test_json("{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t2\",\"status\":\"in_progress\"}}}")
+  acp_track_last_said(q_s, main_tool, "s1", 4)
+  debug_assert(q_s.last_said == "", "main-session tool_call clears main last_said")
+
+  // 10. P1: acp_seed_and_arm_turn_guard seeds open foreground calls and passive bg wait on adopted turns before arming.
+  let fg_snap = acp_test_json("{\"id\":\"s1\",\"owner\":\"prompt:1\",\"turn\":{\"busy\":true,\"aborting\":false},\"live\":{\"open\":[\"call:fg1\"],\"background\":[],\"said\":null,\"n\":1,\"phase\":null},\"children\":[],\"fastReset\":true}")
+  let p_fg = AcpProcess::{ ..p_ho, state: AgyState::unwatched(), last_said: "", warm: AcpWarmMeta::empty(), fast_reset: None }
+  p_fg.take(fg_snap, "s1", "unix:///tmp/mcp.sock", true, runner_proxied=Some(true))
+  let g_fg = station_drivers::AcpTurnGuard::for_fast_reset(station_drivers::RuntimeKind::Agy, true)
+  g_fg.stop.busy = true
+  acp_seed_and_arm_turn_guard(agy_spec, p_fg, g_fg, true, 2_000_000_000L, 10_000L)
+  debug_assert(g_fg.open_calls.length() == 1 && g_fg.open_calls[0] == "call:fg1", "adopted foreground call seeded")
+  debug_assert(g_fg.stall_deadline_at is None, "adopted foreground call keeps stall watchdog disarmed")
+  debug_assert(p_fg.warm.silent_since_wall_ms is None, "adopted foreground call keeps silent_since_wall_ms None")
+
+  let pw_snap = acp_test_json("{\"id\":\"s1\",\"owner\":\"prompt:1\",\"turn\":{\"busy\":true,\"aborting\":false},\"live\":{\"open\":[\"call:bg1\"],\"background\":[\"call:bg1\"],\"said\":\"said:1/text\",\"n\":2,\"phase\":null},\"children\":[],\"fastReset\":true,\"silentSince\":1999400000}")
+  let p_pw = AcpProcess::{ ..p_ho, state: AgyState::unwatched(), last_said: "", warm: AcpWarmMeta::empty(), fast_reset: None }
+  p_pw.take(pw_snap, "s1", "unix:///tmp/mcp.sock", true, runner_proxied=Some(true))
+  let g_pw = station_drivers::AcpTurnGuard::for_fast_reset(station_drivers::RuntimeKind::Agy, false)
+  g_pw.stop.busy = true
+  acp_seed_and_arm_turn_guard(agy_spec, p_pw, g_pw, true, 2_000_000_000L, 10_000L)
+  debug_assert(g_pw.is_passive_bg_wait(), "adopted passive bg wait restored from snapshot")
+  debug_assert(g_pw.stall_deadline_at == Some(10_000L + (station_drivers::ACP_STALL_MS - 600_000L)), "adopted passive bg wait keeps 15m ceiling minus 10m elapsed")
+}
+
+test "trailing declared-turn silent stall preserves declared state and handle_turn_read clears stale declared state" {
+  let dir = station_sys::tmpdir() + "/sf-acp-trailing-" + station_sys::random_hex(6).unwrap_or("0")
+  let _ = station_sys::mkdir_p(dir)
+  let admin_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_res { Ok(m) => m; Err(e) => panic(e) }
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(fb66_cfg(["ag"], false)).to_bytes(), mode=384), "cfg")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let engine = r2_test_engine(dir, admin)
+  let owner = mbw_make_owner(dir)
+  fb66_seed_session(db, "s-decl", "t", "agy", "ag", false)
+
+  // 1. Declared all_done + trailing silent stall -> finishes completed (no disconnect error).
+  r2_seed_turn(db, "s-decl", "t1", "ag", "message", 1000L)
+  owner.active.set("s-decl", r2_make_run("ag", "t1", ["ag"]))
+  let _ = db.run("UPDATE turns SET declared='all_done' WHERE id='t1'", [])
+  let stall_msg = "Antigravity CLI heard nothing from its model for 15 minutes with no tool running: its process was ended"
+  let retried = actor_handle_ended_with(None, None, engine, db, owner, "s-decl", "t1", Some(stall_msg), dir, 2000L, 2000L, fail_kind=TurnFailKind::Other)
+  debug_assert(!retried, "trailing declared stall does not schedule failover retry")
+  let r1 = match db.first("SELECT outcome, declared FROM turns WHERE id='t1'", []) { Ok(Some(r)) => r; _ => panic("missing t1") }
+  debug_assert(text_column(r1, "outcome") == "completed" && text_column(r1, "declared") == "all_done", "t1 preserved completed/all_done")
+
+  // 2. Steered message read after need_human clears turns.declared so a subsequent stall/auth failure is NOT swallowed.
+  r2_seed_turn(db, "s-decl", "t2", "ag", "message", 3000L)
+  let steered = r2_make_run("ag", "t2", ["ag"])
+  debug_assert(db.exec("INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,101,'3.000001','message','person','lin@example.com','follow-up',3001); INSERT INTO deliveries(thread,n,session) VALUES(1,101,'s-decl')").is_ok())
+  let mark = InputMark::{ thread: base_codec::json_int(1), n: base_codec::json_int(101), letter: false }
+  steered.pending = Some(PendingInput::{ deliveries: [mark], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "t2" })
+  steered.mark_unread_deliveries([mark])
+  owner.active.set("s-decl", steered)
+  debug_assert(handle_turn_written(db, owner, "s-decl", "t2", 3100L) is Ok(false))
+  debug_assert(steered.pending.is_none() && steered.has_unread_in(1L))
+  let _ = db.run("UPDATE turns SET declared='need_human' WHERE id='t2'", [])
+  let _ = handle_turn_read(db, owner, "s-decl", "t2")
+  let r2_mid = match db.first("SELECT declared FROM turns WHERE id='t2'", []) { Ok(Some(r)) => r; _ => panic("missing t2") }
+  debug_assert(text_column(r2_mid, "declared") == "", "handle_turn_read cleared stale declared state")
+  let _ = actor_handle_ended_with(None, None, engine, db, owner, "s-decl", "t2", Some(stall_msg), dir, 4000L, 4000L, fail_kind=TurnFailKind::Other)
+  let r2_end = match db.first("SELECT outcome FROM turns WHERE id='t2'", []) { Ok(Some(r)) => r; _ => panic("missing t2 end") }
+  debug_assert(text_column(r2_end, "outcome") == "failed", "undeclared steered turn fails normally instead of being swallowed")
+
+  store.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
 }

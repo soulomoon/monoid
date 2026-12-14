@@ -1,0 +1,313 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_jobs"
+import "station_sys"
+
+fn move_ask(inbox : host_mesh::PlaneInbox, token : Int64, path : String, method : String = "POST", body : String = "{}", idem : String = "") -> host_mesh::MemberAsk {
+  let headers = if idem == "" { "{}" } else { "{\"idempotency-key\":\"" + idem + "\"}" }
+  host_mesh::MemberAsk::new(pft_viewer("owner","ws1"),method,path,headers,body,token,inbox)
+}
+
+fn move_answer(inbox : host_mesh::PlaneInbox, token : Int64, status : Int) -> String {
+  match inbox.input.try_recv() {
+    Ok(Some(host_mesh::PlaneMessage::Told(t, s, _, body))) => {
+      debug_assert(t == token && s == status, "answer for " + t.to_string() + " was " + s.to_string() + " " + body)
+      body
+    }
+    _ => panic("missing member answer " + token.to_string())
+  }
+}
+
+fn moving_answer(inbox : host_mesh::PlaneInbox, token : Int64) -> Unit {
+  let body = move_answer(inbox,token,409)
+  let j = match base_codec::json_parse(body) { Ok(v) => v; Err(_) => panic(body) }
+  debug_assert(field(prop(j,"errorCode"),"key") == "station.refused.chat.moving",body)
+  debug_assert(field(j,"error") == "This chat is moving to another station. Try again when the move is complete.",body)
+  debug_assert(base_codec::json_get(j,"moved").is_none(),"no redirect")
+}
+
+test "move-member: a member cannot rename a chat from acceptance, before hold" {
+  let (dir,db,key,tid) = tc_chat([])
+  let h = MoveHandle::new_inert(dir)
+  let owner = TurnOwner::{ ..wt_test_owner(dir), moves: Some(h) }
+  let inbox = host_mesh::PlaneInbox::new()
+  let ev = open_member_events(dir, db, None)
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('other','chat','c2','claude','cc','/w','t2',1,1,'ws1')").is_ok(), "seed")
+  let rename = fn(k : String, token : Int64) -> Unit {
+    let path = "/sessions/" + k + "/title"
+    let ask = move_ask(inbox,token,path,body="{\"title\":\"After\"}",idem="rename")
+    debug_assert(unseen_path(db, ask.viewer, "POST", path, fn() -> String { "moved" }).is_none(), "visible")
+    match admit_member_write(db,owner,ask) {
+      Some(a) => {
+        let r = member_session_title(db,ev,k,input_of(a.body).unwrap_or(base_codec::json_null()))
+        a.answer_projected(r.status,"application/json",r.body,once_compat_project)
+      }
+      None => ()
+    }
+  }
+  h.shown.asked("ws1","B","Office",[key])
+  rename(key,1L)
+  moving_answer(inbox,1L)
+  debug_assert(count_of(db,"SELECT COUNT(*) AS n FROM sessions WHERE title='After'",[]) == 0, "no rename")
+  rename("other",2L)
+  let _ = move_answer(inbox,2L,200)
+  debug_assert(!owner.rooms.held(key),"no early hold")
+  h.shown.forget_asked("ws1")
+  rename(key,3L)
+  let _ = move_answer(inbox,3L,200)
+  debug_assert(count_of(db,"SELECT COUNT(*) AS n FROM sessions WHERE title='After'",[]) == 2,"both named")
+  h.shown.begin("one","ws1","B","Office",[key])
+  rename(key,4L)
+  let _ = move_answer(inbox,4L,200)
+  debug_assert(!owner.rooms.writing(key),"projected answer settled")
+  db.close()
+}
+
+test "move-member: an admitted attachment write survives disconnect, settles once and wakes the mover after its receipt" {
+  let (dir,db,key,tid) = tc_chat([])
+  let h = MoveHandle::new_inert(dir)
+  let owner = TurnOwner::{ ..wt_test_owner(dir), moves: Some(h) }
+  let inbox = host_mesh::PlaneInbox::new()
+  let path = "/threads/" + tid.to_string() + "/messages"
+  let send = fn(t : Int64) -> Option[host_mesh::MemberAsk] {
+    admit_member_write(db,owner,move_ask(inbox,t,path,body="{\"text\":\"hello\",\"attachments\":[]}",idem="message"))
+  }
+  let a = match send(1L) { Some(a) => a; None => panic("first send") }
+  let b = match admit_member_write(db,owner,move_ask(inbox,2L,path)) { Some(b) => b; None => panic("keyless") }
+  h.shown.begin("one","ws1","B","Office",[key])
+  debug_assert(send(3L).is_none(),"joined in flight")
+  debug_assert(match inbox.input.try_recv() { Ok(Some(_)) => false; _ => true },"no premature reply")
+  host_runtime::cancel(a.cancel)
+  let jobs = station_jobs::JobManager::new(dir, station_jobs::sys_fs(), station_jobs::real_proc_backend(), "http://127.0.0.1:0/jobs/notify", fn(_ : String, _ : String) -> Unit {}, fn(_ : station_jobs::JobRecord) -> Unit {})
+  let ch : Channel[HoldOutcome] = Channel::new(1)
+  handle_hold_all_or_wait(db,jobs,owner,[key],ch)
+  let wait = match ch.recv() { Some(WaitWrite(_,_,c)) => c; _ => panic("must wait for writes") }
+  b.bare().answer(503,"application/json","{}")
+  let _ = move_answer(inbox,2L,503)
+  debug_assert(owner.rooms.writing(key) && !owner.rooms.held(key) && w18s_waiter_count(owner,key) == 1,"one left")
+  a.answer(200,"application/json","{\"n\":1}")
+  debug_assert(!owner.rooms.writing(key) && w18s_waiter_count(owner,key) == 0,"last write done")
+  debug_assert(wait.recv() == Some(true),"mover woken")
+  let _ = move_answer(inbox,1L,200)
+  debug_assert(move_answer(inbox,3L,200) == "{\"n\":1}","joined")
+  debug_assert(send(4L).is_none() && move_answer(inbox,4L,200) == "{\"n\":1}","replayed")
+  debug_assert(admit_member_write(db,owner,move_ask(inbox,5L,path,idem="new")).is_none(),"new send")
+  moving_answer(inbox,5L)
+  db.close()
+}
+
+test "move-member: only the actual batch chat, its agents and jobs are read-only; gone survives restart and shown redirects" {
+  let (dir,db,key,tid) = tc_chat([])
+  let h = MoveHandle::new_inert(dir)
+  let owner = TurnOwner::{ ..wt_test_owner(dir), moves: Some(h) }
+  let inbox = host_mesh::PlaneInbox::new()
+  let path = "/threads/+" + tid.to_string()
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws,conv) VALUES('agent','chat','c2','claude','cc','/w','t2',1,1,'ws1','chat:tc1'); INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log,watch) VALUES('j','agent','w','true','/w','jt','running',100,'log',1)").is_ok(),"second agent and job")
+  let keys = host_upkeep::handover_together(db,key)
+  debug_assert(keys.contains("agent"),"whole conversation")
+  h.shown.begin("one","ws1","B","Office",keys)
+  owner.interrupted.set("agent",true)
+  for route in [("POST","/sessions/agent/settings"),("POST","/jobs/j/stop"),("POST","/sessions/chat%3Atc1/archive"),("DELETE","/sessions/agent"),("POST","/sessions/resume-interrupted"),("POST","/sessions/dismiss-interrupted"),("PUT",path + "/closed-card"),("POST",path + "/proposals/1/resolve"),("PUT",path + "/title"),
+    ("PUT",path + "/hidden"),("PUT",path + "/muted"),("PUT",path + "/keep"),("DELETE",path + "/keep"),
+    ("PUT","/sessions/agent/pin"),("DELETE","/sessions/agent/pin"),("PUT",path + "/dismissed")] {
+    debug_assert(admit_member_write(db,owner,move_ask(inbox,1L,route.1,method=route.0)).is_none(),route.1)
+    moving_answer(inbox,1L)
+  }
+  debug_assert(owner.interrupted.contains("agent"),"batch untouched")
+  for route in [("GET",path),("PUT",path + "/read"),("POST","/move/stop"),("POST","/vault/grants"),("POST",path + "/selection-intent")] {
+    let a = match admit_member_write(db,owner,move_ask(inbox,2L,route.1,method=route.0)) { Some(a) => a; None => panic(route.1) }
+    a.answer(200,"application/json","{}")
+    let _ = move_answer(inbox,2L,200)
+  }
+  debug_assert(db.exec("INSERT INTO handed_over(session,station,ws,there,at) VALUES('chat:tc1','B','ws1',0,1)").is_ok(),"gone")
+  let restarted = wt_test_owner(dir)
+  let ask = move_ask(inbox,3L,"/sessions/chat%3Atc1/title")
+  debug_assert(admit_member_write(db,restarted,ask).is_none(),"gone before show")
+  moving_answer(inbox,3L)
+  debug_assert(db.exec("UPDATE sessions SET ws='handed:ws1' WHERE key='chat:tc1'").is_ok(),"shown")
+  for ws in ["ws1","ws2"] {
+    let r = match unseen_path(db,pft_viewer("owner",ws,home=ws == "ws1"),"POST",ask.path,fn() -> String { "moved" }) { Some(r) => r; None => panic("hidden") }
+    if ws == "ws1" { debug_assert(r.status == 409 && r.body.contains("\"moved\":{"),r.body) }
+    else { debug_assert(r.status == 404 && !r.body.contains("\"station\":"),r.body) }
+  }
+  db.close()
+}
+
+test "move-member: external deliveries wait for cancellation or failure without an early hold or ending a turn" {
+  for begun in [true,false] {
+    let (dir,db,key,tid) = tc_chat([])
+    let h = MoveHandle::new_inert(dir)
+    let owner = TurnOwner::{ ..wt_test_owner(dir), moves: Some(h) }
+    owner.active.set(key,ssl_mk_running("same",tid,"1"))
+    h.shown.asked("ws1","B","Office",[key])
+    if begun { h.shown.begin("one","ws1","B","Office",[key]) }
+    tc_say(db,key,tid,1,"external")
+    debug_assert(tc_ask(db,owner,key,2000L).0.length() == 0 && owner.active[key].turn == "same","turn retained")
+    let _ = owner.active.remove(key)
+    debug_assert(tc_ask(db,owner,key,2001L).0.length() == 0 && !tc_delivered(db,key,1),"kept for tail")
+    if begun { h.shown.end("one") } else { h.shown.forget_asked("ws1") }
+    debug_assert(h.shown.take_released() == [key] && h.shown.take_released().length() == 0,"one wake")
+    debug_assert(tc_ask(db,owner,key,2002L).0.length() == 1,"runs here again")
+    db.close()
+  }
+}
+
+test "move-member: waiting for a write keeps only this chat preparing, cancellation leaves the attachment callback live" {
+  let dir = real_dir(scratch("move-film"))
+  let db = letter_store()
+  let h = MoveHandle::new_inert(dir)
+  let owner = TurnOwner::{ ..wt_test_owner(dir), moves: Some(h) }
+  let inbox = host_mesh::PlaneInbox::new()
+  let room = dir + "/room"
+  debug_assert(station_sys::mkdir_p(room + "/uploads"),"uploads")
+  debug_assert(db.run("UPDATE sessions SET workspace=?1 WHERE key='a'",[base_codec::json_str(room)]).is_ok(),"room")
+  let (_,src) = match upload_place(dir,"clip.webm",123456789L) { Ok(pair) => pair; Err(e) => panic(e) }
+  debug_assert(station_sys::write_file_atomic(src,"movie".to_bytes()),"clip")
+  let files = base_codec::json_arr([base_codec::json_obj([("name",base_codec::json_str("clip.webm")),("path",base_codec::json_str(src))])])
+  let body = base_codec::json_stringify(base_codec::json_obj([("attachments",files)]))
+  let ask = match admit_member_write(db,owner,move_ask(inbox,1L,"/threads/1/messages",body=body)) { Some(a) => a; None => panic("send") }
+  let pool = WaitPool::new(1,4)
+  debug_assert(submit_message_prep(owner,pool,db,"1",body,ask.cancel,fn(res : Result[String,String]) -> Unit {
+    match res { Ok(_) => ask.answer(200,"application/json","{}"); Err(e) => panic(e) }
+  }),"callback registered")
+  let job = match pool.queue.try_recv() { Ok(Some(PrepareMessage(j))) => j; _ => panic("prep job") }
+  h.shown.begin("1","ws1","B","Office",["a"])
+  h.shown.begin("2","ws1","B","Office",["b"])
+  h.shown.stage("1","put",1L,9L)
+  h.shown.stage("2","put",2L,8L)
+  let jobs = station_jobs::JobManager::new(dir,station_jobs::sys_fs(),station_jobs::real_proc_backend(),"http://127.0.0.1:0/jobs/notify",fn(_ : String,_ : String) -> Unit {},fn(_ : station_jobs::JobRecord) -> Unit {})
+  let request = fn(keys : Array[String]) -> Option[HoldOutcome] {
+    let ch : Channel[HoldOutcome] = Channel::new(1)
+    handle_hold_all_or_wait(db,jobs,owner,keys,ch)
+    ch.recv()
+  }
+  let prune = fn(k : String,id : Int64) -> Unit { prune_turn_waiter(owner,k,id) }
+  let lang = w18s_en_words()
+  let expired = h.hold_all_for_move_with(lang,["a"],request,prune,fn() -> Int64 { 1L },0L)
+  debug_assert(match expired { Err(msg) => msg == move_words(lang,"station.move.why.failedHere",[]); _ => false },"no turnLate")
+  let st = h.state.lock()
+  st.set("busy","true")
+  st.set("turn_ws","ws1")
+  h.state.unlock()
+  let stopped = h.hold_all_for_move_with(lang,["a"],fn(keys : Array[String]) -> Option[HoldOutcome] {
+    let r = request(keys)
+    match r { Some(WaitWrite(k,_,_)) => h.shown.waiting_for(k,false); _ => panic("write wait") }
+    let chats = h.shown.chats_json("ws1",false)
+    debug_assert(chats.length() == 2 && field(chats[0],"stage") == "begin" && base_codec::json_get(chats[0],"progress").is_none(),"preparing")
+    debug_assert(field(chats[1],"stage") == "put" && base_codec::json_get(chats[1],"progress").is_some(),"other progress unchanged")
+    debug_assert(h.stop_turn("ws1","lin@example.com"),"cancel only the move")
+    r
+  },prune,fn() -> Int64 { 1L },TURN_WAIT_MS)
+  debug_assert(stopped.is_err() && w18s_waiter_count(owner,"a") == 0 && owner.rooms.writing("a") && !owner.rooms.held("a"),"cancel pruned just the waiter")
+  h.shown.end("1")
+  finish_message_prep(job.req_id,Ok(""))
+  finish_message_prep(job.req_id,Err("already settled"))
+  let _ = move_answer(inbox,1L,200)
+  debug_assert(!owner.rooms.writing("a"),"prepared write settled after cancellation")
+  db.close()
+}
+
+test "move-member: home and member targets share one scoped read and database errors are transient" {
+  let dir = scratch("move-scope")
+  let db = letter_store()
+  let h = MoveHandle::new_inert(dir)
+  let owner = TurnOwner::{ ..wt_test_owner(dir), moves: Some(h) }
+  let inbox = host_mesh::PlaneInbox::new()
+  debug_assert(db.exec("UPDATE threads SET home='b' WHERE id=1; INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'c','ember',1)").is_ok(),"other workspace")
+  let ask = move_ask(inbox,1L,"/threads/1/title",method="PUT",idem="scope")
+  h.shown.begin("one","ws2","B","Office",["c"])
+  let a = match admit_member_write(db,owner,ask) { Some(a) => a; _ => panic("other workspace") }
+  debug_assert(owner.rooms.writing("a") && owner.rooms.writing("b") && !owner.rooms.writing("c"),"only visible actual targets")
+  a.answer(503,"application/json","{}")
+  let _ = move_answer(inbox,1L,503)
+  h.shown.begin("two","ws1","B","Office",["b"])
+  debug_assert(admit_member_write(db,owner,ask).is_none(),"home")
+  moving_answer(inbox,1L)
+  debug_assert(db.exec("DROP TABLE handed_over").is_ok(),"simulate read failure")
+  debug_assert(admit_member_write(db,owner,ask).is_none(),"read failure")
+  let _ = move_answer(inbox,1L,503)
+  db.close()
+}
+
+test "move-member: a queued title cannot rename after timeout even if a refused later submission restores its id" {
+  let db = letter_store()
+  let done = TitleDone::{expired:AtomicInt::new(0),thread:1L,title:"late",revision:title_revision(1L),id:"late-id",lang:"en",viewer:pft_viewer("owner","ws1"),reply:Channel::new(1)}
+  let _ = register_title_ask(1L,done.id)
+  let was = register_title_ask(1L,"refused")
+  done.expire()
+  let _ = register_title_ask(1L,was.unwrap_or(""))
+  debug_assert(match done.apply_if_live(db) { Ok(false) => true; _ => false },"expired title dropped")
+  debug_assert(count_of(db,"SELECT COUNT(*) AS n FROM threads WHERE auto_title='late'",[]) == 0,"unchanged")
+  db.close()
+}
+
+test "move-member: the CC result outlives the receipt and settles after storing outcomes, including shutdown" {
+  let (dir,db,key,tid) = tc_chat([])
+  let owner = wt_test_owner(dir)
+  let inbox = host_mesh::PlaneInbox::new()
+  let path = "/threads/" + tid.to_string() + "/messages"
+  let ask = match admit_member_write(db,owner,move_ask(inbox,1L,path,body="{\"cc\":[42]}")) { Some(a) => a; None => panic("send") }
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(42,'feishu:app1','oc_remote','om_root',1000); INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(42,'chat:tc1','app1',1000)").is_ok(),"linked thread")
+  let completion = ask.follow_up()
+  let draining = ask.follow_up()
+  ask.answer(200,"application/json","{}")
+  let _ = move_answer(inbox,1L,200)
+  debug_assert(owner.rooms.writing(key),"cannot hold on receipt")
+  let done = CcDone::{completion:completion,origin_thread:tid,lang_code:"en",outcomes:[
+    CcTargetOutcome::Sent(42L,"om_remote","copied","{}",None),
+    CcTargetOutcome::Failed("Slack","connect pool busy"),
+  ].to_imm()}
+  store_cc_outcomes(db,None,done,w18s_en_words(),3000L,fn(e : String) -> Unit { panic(e) })
+  debug_assert(count_of(db,"SELECT COUNT(*) AS n FROM entries WHERE thread=42 AND text='copied'",[]) == 1,"copy stored")
+  debug_assert(count_of(db,"SELECT COUNT(*) AS n FROM entries WHERE thread=?1 AND notice LIKE '%station.cc.failed%'",[sql_db::int64_to_json(tid)]) == 1,"failure stored")
+  finish_cc(completion)
+  debug_assert(owner.rooms.writing(key),"each callback finishes once")
+  refuse_stopping(Request::CcDone(CcDone::{..done,completion:draining}))
+  debug_assert(!owner.rooms.writing(key),"actor drain settles")
+  db.close()
+}
+
+test "move-member: wait=false refuses a real turn but waits for admitted writes, including a wake before receiving" {
+  let (dir,db,key,tid) = tc_chat([])
+  let h = MoveHandle::new_inert(dir)
+  let owner = TurnOwner::{ ..wt_test_owner(dir), moves: Some(h) }
+  let inbox = host_mesh::PlaneInbox::new()
+  let jobs = station_jobs::JobManager::new(dir,station_jobs::sys_fs(),station_jobs::real_proc_backend(),"http://127.0.0.1:0/jobs/notify",fn(_ : String,_ : String) -> Unit {},fn(_ : station_jobs::JobRecord) -> Unit {})
+  let lang = w18s_en_words()
+  let prune = fn(k : String,id : Int64) -> Unit { prune_turn_waiter(owner,k,id) }
+  let request = fn(keys : Array[String]) -> Option[HoldOutcome] {
+    let ch : Channel[HoldOutcome] = Channel::new(1)
+    handle_hold_all_or_wait(db,jobs,owner,keys,ch)
+    ch.recv()
+  }
+  let ask = match admit_member_write(db,owner,move_ask(inbox,1L,"/threads/" + tid.to_string() + "/messages")) {
+    Some(a) => a
+    None => panic("admit before move")
+  }
+  h.shown.begin("one","ws1","B","Office",[key])
+  h.set("moving",base_codec::json_obj([("id",base_codec::json_str(key)),("waits",base_codec::json_str("turn"))]))
+  owner.active.set(key,ssl_mk_running("same",tid,"1"))
+  let busy = h.hold_all_for_move_with(lang,[key],request,prune,fn() -> Int64 { 1L },0L,wait_turn=false)
+  debug_assert(match busy { Err(msg) => msg == host_upkeep::why_in(lang,"inTurn",[("chat",key)]); _ => false },"refuse immediately before deadline")
+  debug_assert(owner.active[key].turn == "same" && !owner.rooms.held(key) && w18s_waiter_count(owner,key) == 0,"turn unchanged, waiter pruned")
+  debug_assert(base_codec::json_get(h.get("moving"),"waits").is_none(),"not waiting for a turn")
+  let _ = owner.active.remove(key)
+  let mut calls = 0
+  let ready = h.hold_all_for_move_with(lang,[key],fn(keys : Array[String]) -> Option[HoldOutcome] {
+    calls = calls + 1
+    if calls == 1 {
+      let reply = request(keys)
+      debug_assert(reply is Some(WaitWrite(_,_,_)) && !owner.rooms.held(key),"write still underway")
+      ask.answer(200,"application/json","{}")
+      return reply
+    }
+    debug_assert(!owner.rooms.writing(key) && field(shown_one(h.shown,"ws1"),"stage") == "begin","waited for write")
+    Some(HoldOutcome::Held)
+  },prune,fn() -> Int64 { 1L },TURN_WAIT_MS,wait_turn=false)
+  debug_assert(ready.is_ok() && calls == 2 && w18s_waiter_count(owner,key) == 0,"write finished")
+  let _ = move_answer(inbox,1L,200)
+  db.close()
+}

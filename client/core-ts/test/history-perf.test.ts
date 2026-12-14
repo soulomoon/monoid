@@ -152,6 +152,66 @@ const cx = (over: Partial<Context> = {}): Context => ({
 
 const steps = (k: number) => [{ id: `s${k}`, step: k % 2 === 0 ? "thinking" : "text" }, { id: `t${k}`, step: "tool", tool: "Bash" }];
 
+test("held posts and their echoes keep unchanged items as the history triples", () => {
+  const context = cx();
+  for (const n of [64, 192]) {
+    const timeline: J[] = [];
+    for (let i = 0; i < 2 * n; i++) {
+      timeline.push(
+        { kind: "assistant", text: " note " },
+        { kind: "tool_call", tool: "chat_post", callId: String(i), text: '{"text":"note"}' },
+        { kind: "tool_result", callId: String(i), text: i % 2 === 0 ? "Not posted: wait. Held as held-" + i : "ok" },
+      );
+    }
+    const check = (entries: J[], expected: number) => {
+      const live = freeze({ timeline: entries, loaded: true });
+      const was = historyMade.items;
+      const page = presentHistory(live, context);
+      assert.equal(historyMade.items - was, expected);
+      assert.deepEqual(page, presentHistoryUncached(live, context));
+      assert.equal(presentHistory(live, context).items, page.items);
+      assert.equal(historyMade.items - was, expected, "hot read rebuilt items");
+      return page;
+    };
+    const initial = check(timeline, 2 * n);
+    const snapshot = structuredClone(initial);
+    // Only the first post changes its unsent flag, and the resend adds one item.
+    const resend = { kind: "tool_call", tool: "chat_post", callId: "s", text: '{"send":"held-0","text":"sent"}' };
+    const next = check([...timeline, resend], 2);
+    assert.equal(initial.items.length, 2 * n);
+    assert.equal(next.items.length, 2 * n + 1);
+    for (let i = 0; i < initial.items.length; i++) {
+      const item = initial.items[i];
+      assert.deepEqual(item.entries, [3 * i, 3 * i + 2]);
+      assert.equal(item.body.content.unsent, i % 2 === 0);
+      assert.equal(next.items[i].body.content.unsent, i !== 0 && i % 2 === 0);
+      if (i === 0) assert.notEqual(next.items[i], item);
+      else assert.equal(next.items[i], item);
+    }
+    assert.deepEqual(initial, snapshot);
+  }
+});
+
+test("an early wrapped resend stays sent before a long tail of unrelated large calls", () => {
+  const context = cx();
+  const prefix = freeze([
+    { kind: "tool_call", tool: "chat_post", callId: "p", text: '{"text":"note"}' },
+    { kind: "tool_result", callId: "p", text: "Not posted: wait. Held as held-7" },
+    { kind: "tool_call", tool: "MCP Tool chat_post", callId: "s", text: '{"Arguments":{"send":"held-7","text":"sent"}}' },
+    { kind: "tool_result", callId: "s", text: "ok" },
+  ]);
+  const first = presentHistory({ timeline: prefix }, context);
+  const tail = Array.from({ length: 96 }, (_, i) => ({
+    kind: "tool_call", tool: "Read", callId: "r" + i, text: JSON.stringify({ file_path: "/file" + i, padding: "x".repeat(4096) }),
+  }));
+  const live = freeze({ timeline: [...prefix, ...tail] });
+  const next = presentHistory(live, context);
+  assert.deepEqual(next, presentHistoryUncached(live, context));
+  assert.equal(next.items[0].body.content.unsent, false);
+  assert.equal(next.items[0], first.items[0]);
+  assert.equal(next.items[1], first.items[1]);
+});
+
 test("a_kept_history_is_the_one_made_afresh_at_every_step_of_a_stream", () => {
   const all = transcript(30, 7, false);
   assert.ok(all.length >= 500, `${all.length} entries`);

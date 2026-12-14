@@ -7,7 +7,7 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { I18nRoot, t } from "@stillfail/ui/i18n.ts";
 import { core, useTopic } from "../core/react.ts";
 import type { Job } from "../core/shapes.ts";
-import { bridge, fromPreview, toPreview } from "../previewBridge.ts";
+import { attachPreviewFrame } from "../previewBridge.ts";
 import { accounts, signInHere, takeSignedIn } from "./core.ts";
 import * as css from "./service.css.ts";
 import { PREVIEW_ORIGIN } from "../previewOrigin.ts";
@@ -17,24 +17,11 @@ const ORIGIN = PREVIEW_ORIGIN;
 function Frame({ station, port, name }: { station: string; port: number; name: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [nonce] = useState(() => crypto.randomUUID());
-  // The frame's requests, handed here once it is ready: on to the station. A frame that takes answers as they come says
-  // so, and is told this page gives them.
-  useEffect(() => {
-    const bridges: (() => void)[] = [];
-    const onMessage = (event: MessageEvent) => {
-      if (event.origin !== ORIGIN || event.source !== frame.current?.contentWindow || event.data?.nonce !== nonce) return;
-      if (!fromPreview(event.data, "ready")) return;
-      const { port1, port2 } = new MessageChannel();
-      const streams = event.data.streams === true;
-      bridges.push(bridge(port1, { call: (n, p, b, on, signal) => core().callBytes(n, p, b, on, signal), station, service: port, streams }));
-      frame.current?.contentWindow?.postMessage({ type: toPreview("port"), streams }, ORIGIN, [port2]);
-    };
-    addEventListener("message", onMessage);
-    return () => {
-      removeEventListener("message", onMessage);
-      for (const stop of bridges) stop();
-    };
-  }, [nonce, station, port]);
+  useEffect(() => attachPreviewFrame(() => frame.current?.contentWindow, ORIGIN, nonce, {
+    call: (n, p, b, on, signal) => core().callBytes(n, p, b, on, signal),
+    station,
+    service: port,
+  }), [nonce, station, port]);
   return <iframe ref={frame} className={css.frame} title={name} src={`${ORIGIN}/_stillfail/frame?n=${nonce}&path=${encodeURIComponent("/")}`} />;
 }
 

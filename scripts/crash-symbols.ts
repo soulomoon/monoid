@@ -1,4 +1,4 @@
-// Names the frames of the Android app's native crashes (a tombstone as text: PostHog's `$exception`, logcat's DEBUG
+// Names the frames of the Android app's native crashes (a tombstone as text: logcat's DEBUG
 // lines): each `#NN pc <hex> … libmbui.so` frame (libinvar_android.so's: the pure-Pion UI's APK, STILLFAIL_UI=pion)
 // gets `<function>+0x<offset>` appended, from the release's symbols, what scripts/release.sh keeps for 30 days as
 // symbols/android/<the APK's name without .apk>.syms.xz (`<address> <name>` a line, sorted by address: llvm-nm of the

@@ -256,7 +256,7 @@ fn ClientCore::merge_search(
   let failing : Array[base_codec::Json] = []
   let lang = self.lang
   let clock = self.station_clock()
-  let hint = store::device_archive_hint(self.db)
+  let hint = self.current_archive_hint()
   for brief in briefs {
     if !views::station_on(brief) || !self.station_read_open(brief.address) || self.station_transport_of(brief.address).is_none() {
       continue
@@ -452,7 +452,9 @@ fn ClientCore::merge_search(
   for i in 0..<shown.length() {
     shown[i] = search_title_excerpt(shown[i], said.get(search_chat_key(shown[i])).unwrap_or(""), words)
   }
-  let reading = waiting.length() > 0
+  // (chats not ready to be found yet, or this device's messages still being looked through: never said empty meanwhile)
+  let reading = waiting.length() > 0 || (words.length() > 0 && search_wants(kind, "chat") && self.chat_find_reading()) ||
+  (words.length() > 0 && search_wants(kind, "message") && self.search_said_reading(topic))
   let text = if waiting.length() == 0 {
     base_codec::json_null()
   } else if waiting.length() == 1 {
@@ -492,20 +494,61 @@ fn search_latest(a : base_codec::Json, b : base_codec::Json, key : String) -> In
   if x > y { -1 } else if x < y { 1 } else { 0 }
 }
 
-/// Refresh each shown search once for the batch of station entries committed this frame.
-pub fn ClientCore::search_entries_changed(self : ClientCore, stations : Array[String]) -> Unit {
+/// Whether `topic` lists messages of the local index (`said`), which entries committed change: a `search` asking for
+/// messages and words, a `chatSearch` asking for `messages` and words. One that lists chats alone (the `@` menu's
+/// `chatSearch`) reads none of them, as the TypeScript core's reads none (`views.ts` `chatSearch`), and is said again
+/// only as a chat it finds changes.
+fn search_reads_said(topic : protocol::Topic) -> Bool {
+  let words = present::search_terms(topic_text(topic, "query"))
+  if words.length() == 0 {
+    return false
+  }
+  if topic.name == "chatSearch" {
+    match topic.param("messages") {
+      Some(base_codec::Json::Num(n, _)) => n > 0.0
+      _ => false
+    }
+  } else {
+    search_wants(search_kind(topic), "message")
+  }
+}
+
+let SEARCH_TOPICS : Array[String] = ["search", "chatSearch"]
+
+// Snapshot the router before calling the host. A legacy provider can
+// change subscriptions, so the push below takes a fresh snapshot.
+fn ClientCore::search_readers(self : ClientCore) -> Array[protocol::Topic] {
+  let topics : Array[protocol::Topic] = []
+  for id in self.router.ids_for_names(SEARCH_TOPICS) {
+    if self.router.active_sub_topic(id) is Some(t) { topics.push(t) }
+  }
+  if (!self.extra_indexed || self.holders.searches > topics.length()) && self.extra_subs_provider is Some(extra) {
+    for t in extra() { if SEARCH_TOPICS.contains(t.name) { topics.push(t) } }
+  }
+  topics
+}
+
+/// Each shown search listing messages, for the batch of station entries committed this frame: walked again, said again
+/// where what it shows moved.
+pub fn ClientCore::search_entries_changed(self : ClientCore, stations : Array[String], push : Bool = true) -> Unit {
   if stations.length() == 0 {
     return
   }
-  for topic in self.all_active_topics() {
-    if self.search_touches_stations(topic, stations) {
-      match self.station_searches.local.get(protocol::topic_key(topic)) {
-        Some(local) => local.hits = None
-        None => ()
-      }
+  let touched = fn(t : protocol::Topic) -> Bool { search_reads_said(t) && self.search_touches_stations(t, stations) }
+  // (each walked again, what it shows read again: said again now only where that moved, `cc_search_local.pion`)
+  let again : Map[String, Bool] = Map::new()
+  for topic in self.search_readers() {
+    if !touched(topic) { continue }
+    let key = protocol::topic_key(topic)
+    if again.get(key).is_none() {
+      again.set(key, self.search_said_changed(key))
     }
   }
-  self.push_subs_where(fn(t : protocol::Topic) -> Bool { self.search_touches_stations(t, stations) })
+  if push && again.length() > 0 {
+    self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+      again.get(protocol::topic_key(t)).unwrap_or(false)
+    }, names=Some(SEARCH_TOPICS))
+  }
 }
 
 /// The search topic combines local SQLite results and station replies as they arrive.
@@ -523,10 +566,26 @@ fn ClientCore::evaluate_search_topic(self : ClientCore, id : Int64, topic : prot
   let briefs = self.confirmed_station_briefs(ws, is_online=Some(fn(st : String) -> Bool { self.link_up(st) }))
   let local_limit = if words.length() == 0 { 30 } else if kind.is_none() && limit < 8 { 8 } else { limit }
   let cached_chats = if words.length() > 0 && search_wants(kind, "chat") {
-    let state = self.search_chat_state(topic, ws, briefs, search_wants(kind, "message"))
-    match self.search_chat_matches(state, briefs, words, local_limit + 1) {
-      sql::SqlResult::Ok(rows) => Some(rows)
+    let _ = self.search_chat_state(topic, ws)
+    match self.search_chat_matches(ws, briefs, words, local_limit + 1) {
+      sql::SqlResult::Ok(rows) => {
+        if self.station_searches.find_partial && self.station_searches.find_defer {
+          match self.router.active_sub_value(id) {
+            Some(prev) => return Some(protocol::CoreEvent::Value(id, prev, None))
+            None => ()
+          }
+        }
+        Some(rows)
+      }
       sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+    }
+  } else if words.length() == 0 && search_wants(kind, "chat") {
+    // (the latest, read of `chat_find` and kept: `views.ts` `search`'s `chatFindRecent`; none while rows are left to
+    // make, then `chat_recent`'s order)
+    match self.chat_find_recent(briefs, store::CHAT_FIND_PENDING, local_limit + 1, fallback_if_incomplete=true) {
+      Some(sql::SqlResult::Ok(rows)) => Some(rows)
+      Some(sql::SqlResult::Err(e)) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
+      None => None
     }
   } else {
     None

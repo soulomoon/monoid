@@ -208,7 +208,6 @@ test("harness-leaf: workspaceScope, JWT auth, GET/POST /admin/api/mesh/leaf, eve
       },
     },
   });
-  t.after(() => station.close());
 
   // 3. Invalid JWT is refused
   const badConn = new MemConn(nodes[2].id());

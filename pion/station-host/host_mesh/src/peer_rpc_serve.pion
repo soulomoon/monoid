@@ -91,10 +91,6 @@ fn hex_of(s : String) -> String {
   sb.to_string()
 }
 
-fn Plane::mesh_completed(self : Plane,w : World,d : host_shim::ShellDone,now : Int64,secs : Int64) -> Bool {
-  self.peer_completed(d,now,secs) || self.relay_sample_done(d,now,w_opt=Some(w)) || self.relay_completed(d,now) || self.peer_relays_completed(d,secs,now=now) || self.member_completed(Some(w),d,now,secs) || self.gate_completed(d,now,secs) || self.forward_completed(d,now,secs)
-}
-
 fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs : Int64) -> Bool {
   let n=self.net
   let value=decoded(d.json)
@@ -166,6 +162,14 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
   if is_duplex_read { q.read_call_id = 0L }
   else if is_duplex_write { q.write_call_id = 0L }
   else if q.call_id == d.id { q.call_id = 0L }
+  if q.close_stopped(now) {
+    // An Open that was already issued can return a stream even after the caller's deadline.
+    if q.stage is Open && handle >= 0L { q.stream = handle }
+    if is_duplex_write && d.error == "" { q.metered_write(q.w_writing) }
+    else if !is_duplex_read && d.error == "" { q.metered_write(q.c_writing) }
+    self.end_close_ask(q, now)
+    return true
+  }
   if is_duplex_write {
     if host_runtime::cancelled(q.cancel) {
       let why = if q.cancel_reason != "" { q.cancel_reason } else { "stream cancelled" }
@@ -186,6 +190,7 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
       }
       return true
     }
+    q.metered_write(q.w_writing)
     match q.stage {
       WriteBody => match q.source {
         Some(_) => self.send_piece(q, now)
@@ -218,13 +223,20 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
       }
       return true
     }
-    if q.pooled { self.pool_note_heard(q.connection, now) }
+    if q.pooled {
+      match d.bytes { Some(b) if b.length() > 0 => self.pool_note_heard(q.connection, now); _ => () }
+    }
     match q.came(d.bytes, now) { Err(e) => { self.remove_active(q); self.end_exchange(q, Err(e), now); return true }; Ok(_) => () }
     let complete = q.frame.head.is_some() && (q.frame.eof || !q.frame.wants_body())
     if !complete {
       if q.frame.eof {
         self.remove_active(q)
+        if !q.write_done {
+          match q.source { Some(f) => { let _ = f.close(); q.source = None }; None => () }
+          q.body = None
+        }
         if q.source_err != "" { self.end_exchange(q, Err(q.source_err), now) }
+        else if q.pooled { self.pool_handle_stream_error(q, "the other station answered nothing", now, false) }
         else { self.end_unreached(q, "the other station answered nothing", now, stopped=true) }
         return true
       }
@@ -259,8 +271,38 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
     self.end_unreached(q, "local stream handoff: " + d.error, now, stopped=false)
     return true
   }
+  // (the path of the connection of a request that goes only on the local network, said: on it, the head is written;
+  // else asked again till LAN_WAIT_MS on (a new connection's turns direct a moment after its handshake), then nothing
+  // goes and its connection stays as it is; with no path chosen by then (a connection gone or dead: the shell says a
+  // gone one has none), it failed as a connection does, never NotLan. Not said (an error, the connection gone, its
+  // deadline): as any other step.)
+  if q.stage is Path {
+    if q.connection >= 0L && d.error == "" && q.deadline > now {
+      let said = decoded(d.json)
+      if station_mesh::paths_on_lan(said) {
+        match q.meter { Some(m) => m.path.store(1); None => () }
+        self.write_head(q)
+      } else if !q.close_ask() && now < q.path_until {
+        // (held among the exchanges under an id of its own, never issued: a cancel, a deadline or a stop finds it)
+        q.path_again_at = now + LAN_ASK_MS
+        self.serial -= 1L
+        q.call_id = self.serial
+        self.net.active.set(q.call_id, q)
+      } else if q.close_ask() || station_mesh::paths_chosen(said) {
+        self.said.push("mesh: a copy not sent to " + q.peer + ": its connection goes by " + station_mesh::chosen_path_said(said) + ", not direct on the local network")
+        let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED))
+        self.end_unreached(q, NOT_LAN_WHY, now)
+      } else {
+        let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED))
+        let why = "the other station could not open stream before write: its connection has no path"
+        if q.pooled { self.pool_handle_stream_error(q, why, now, true) } else { self.end_unreached(q, why, now, stopped=false) }
+      }
+      return true
+    }
+    if q.stream >= 0L { let _ = self.issue(mesh_door::direct_istream_reset(q.stream, STREAM_STOPPED)) }
+  }
   if q.connection<0L || d.error!="" || q.deadline<=now {
-    let pre_write = q.stage is Connect || q.stage is Open
+    let pre_write = q.stage is Connect || q.stage is Open || q.stage is Path
     if q.pooled && d.error != "" && q.deadline > now && !(q.stage is Connect) {
       let why = if q.stage is Open { "the other station could not open stream before write: " + d.error } else { d.error }
       self.pool_handle_stream_error(q, why, now, pre_write)
@@ -274,11 +316,13 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
     let why = match q.stage {
       Connect => "the other station could not be reached: " + (if d.error!="" { d.error } else { "connect failed" })
       Open => "the other station could not open stream before write: " + (if d.error!="" { d.error } else { "open stream failed" })
+      Path => "the other station could not open stream before write: " + (if d.error!="" { d.error } else { "open stream failed" })
       _ => if q.deadline <= now && d.error == "" { peer_late_words(q.method) } else { "the other station's connection was gone: the request got no answer from it" }
     }
-    self.end_unreached(q, why, now, stopped=was_connected)
+    self.end_unreached(q, why, now, stopped=was_connected, dial_failed=(q.stage is Connect && d.error != ""))
     return true
   }
+  q.metered_write(q.c_writing)
   match q.stage {
     Connect => {
       self.probe_peer_rtt(q.connection, q.peer)
@@ -293,13 +337,16 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
     Open => {
       q.stream=handle
       if q.pooled { self.pool_note_heard(q.connection, now) }
-      let head_out = if is_v1_peer_alpn(self.conn_value(q.connection, "alpn")) && q.head.length() > 0 && q.head[q.head.length() - 1] == (10 as Byte) {
-        q.head.slice(0, q.head.length() - 1)
-      } else {
-        q.head
+      // (one that goes only on the local network: its connection's path asked before anything is written)
+      if q.lan_only() {
+        q.path_until = now + LAN_WAIT_MS
+        self.ask_path(q, now, secs)
+        return true
       }
-      self.exchange(q,Write,mesh_door::direct_istream_write(handle,head_out))
+      self.meter_path(q)
+      self.write_head(q)
     }
+    Path => ()
     Write => {
       q.sent_at = now
       match (q.source,q.body) {
@@ -316,7 +363,9 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
     AcceptStream => { q.stream=handle; q.deadline=now+ANSWER_MS; self.exchange(q,Read,mesh_door::direct_istream_read(handle)) }
     Read => {
       let inbound = q.answer.is_none() && q.listed.is_none()
-      if !inbound && q.pooled { self.pool_note_heard(q.connection, now) }
+      if !inbound && q.pooled {
+        match d.bytes { Some(b) if b.length() > 0 => self.pool_note_heard(q.connection, now); _ => () }
+      }
       if inbound && host_runtime::cancelled(q.cancel) {
         q.let_go()
         let why = if q.cancel_reason != "" { q.cancel_reason } else { "not taken here: not begun, or no longer coming" }
@@ -364,7 +413,11 @@ fn Plane::peer_completed(self : Plane,d : host_shim::ShellDone,now : Int64,secs 
       }
       let complete=q.frame.head.is_some() && (q.frame.eof || !q.frame.wants_body())
       if !complete {
-        if q.frame.eof { self.end_unreached(q, "the other station answered nothing", now, stopped=true); return true }
+        if q.frame.eof {
+          if !inbound && q.pooled { self.pool_handle_stream_error(q, "the other station answered nothing", now, false) }
+          else { self.end_unreached(q, "the other station answered nothing", now, stopped=true) }
+          return true
+        }
         self.exchange(q,Read,mesh_door::direct_istream_read(q.stream))
         return true
       }
@@ -454,6 +507,14 @@ fn Plane::answer_head(self : Plane, q : Exchange, head : base_codec::Json, secs 
   }
 }
 
+/// A rig asking what only a chat's parent station asks for its child (rigs/module.ts `verifyDelegateParent`) is refused
+/// at the door as every other method a rig may not ask, in Node's words for it: it reaches no handler.
+let RIG_CANNOT_DELEGATE : String = "tasks-only stations cannot delegate rig requests"
+
+fn rig_delegate_method(method : String) -> Bool {
+  method == "rig.child.info" || method == "rig.delegate.grant" || method == "rig.delegate.release"
+}
+
 fn Plane::request_head(self : Plane,q : Exchange,head : base_codec::Json,now : Int64,secs : Int64) -> Unit {
   let env=match station_mesh::decode_peer_request(head) { Ok(v) => v; Err(_) => { self.reply(q,station_mesh::encode_peer_answer_err("invalid request",true),None); return } }
   let method=station_common::json_str_field(env.request,"method").unwrap_or("")
@@ -463,14 +524,18 @@ fn Plane::request_head(self : Plane,q : Exchange,head : base_codec::Json,now : I
   let mut req_bootstrap = false
   if peer_exchange_eligible(self.client.store,self.client.key.id,env.workspace,q.peer,secs,allow_off).is_none() {
     if eligible_rig_peer(self.client.store,env.workspace,q.peer,secs).is_some() {
+      if rig_delegate_method(method) { self.reply(q,station_mesh::encode_peer_answer_err(RIG_CANNOT_DELEGATE,true),None); return }
       if !is_rig_allowed_rpc_method(method) { self.reply(q,station_mesh::encode_peer_answer_err("method not allowed on rig: "+method,true),None); return }
       q.allow_rig=true
       if method=="rig.added" || method=="rig.proof" { q.bootstrap_peer=true }
       req_is_rig=true
     } else if bootstrap_rig_peer(self.client.store,env.workspace,q.peer,secs) {
       // (and, told nothing, the persons' logs and the bodies its lock is made of: peer.ts `answerLockBootstrap`)
+      if rig_delegate_method(method) { self.reply(q,station_mesh::encode_peer_answer_err(RIG_CANNOT_DELEGATE,true),None); return }
       if method!="rig.added" && method!="rig.proof" && !bootstrap_person_method(method) { self.reply(q,station_mesh::encode_peer_answer_err("peer not admitted",true),None); return }
       q.allow_rig=true; q.bootstrap_peer=true; req_is_rig=true; req_bootstrap=true
+    } else if rig_delegate_method(method) && rig_peer(self.client.store,env.workspace,q.peer,secs).is_some() {
+      self.reply(q,station_mesh::encode_peer_answer_err(RIG_CANNOT_DELEGATE,true),None); return
     } else if is_rig_outbound_notify(method) && rig_peer(self.client.store,env.workspace,q.peer,secs).is_some() {
       q.allow_rig=true
     } else { self.outside_request(q,env,method,secs); return }
@@ -623,5 +688,42 @@ fn Plane::end_no_bytes(self : Plane, q : Exchange, why : String) -> Unit {
   if q.connection >= 0L {
     self.release_accepted_conn(q.connection)
     let _ = self.issue(mesh_door::direct_conn_close(q.connection, 0, "no bytes alpn"))
+  }
+}
+
+// A request's head written on the stream it opened (`Step::Write` next).
+fn Plane::write_head(self : Plane, q : Exchange) -> Unit {
+  let head_out = if is_v1_peer_alpn(self.conn_value(q.connection, "alpn")) && q.head.length() > 0 && q.head[q.head.length() - 1] == (10 as Byte) {
+    q.head.slice(0, q.head.length() - 1)
+  } else {
+    q.head
+  }
+  self.exchange(q,Write,mesh_door::direct_istream_write(q.stream,head_out))
+}
+
+// The path of `q`'s connection asked (`Step::Path`): of the front as any other call; the shell answers `conn.paths`
+// only as a call of its own (`conn_paths_now`), handed on as an answer to one issued.
+fn Plane::ask_path(self : Plane, q : Exchange, now : Int64, secs : Int64) -> Unit {
+  q.path_again_at = 0L
+  if self.front.is_some() {
+    self.exchange(q,Path,mesh_door::ShellEnvelope::{ op: "conn.paths", args: base_codec::json_obj([("id", base_codec::json_int64(q.connection))]), bytes: None })
+    return
+  }
+  let (json, error) = conn_paths_now(q.connection)
+  q.stage = Path
+  self.serial -= 1L
+  q.call_id = self.serial
+  self.net.active.set(q.call_id, q)
+  let checked_at = if q.close_ask() { clock_monotonic_us()/1000L } else { now }
+  let _ = self.peer_completed(host_shim::ShellDone::{ id: q.call_id, error: error, json: json, bytes: None }, checked_at, secs)
+}
+
+// A connection's paths as the shell says them now, or why not.
+fn conn_paths_now(conn : Int64) -> (String, String) {
+  // sync: reads the local transport's paths without waiting for network I/O.
+  let raw = host_shim::shell_sync("conn.paths", base_codec::json_stringify(base_codec::json_obj([("id", base_codec::json_int64(conn))])))
+  match base_codec::json_get(decoded(raw), "error") {
+    Some(Str(e)) if e != "" => ("", e)
+    _ => if raw == "" { ("", "no paths said") } else { (raw, "") }
   }
 }

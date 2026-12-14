@@ -1,0 +1,339 @@
+// A value put through its shape (shared/shapes/schema.ts): what the shape does not declare is dropped, an absent option
+// left out, a default filled in where the shape says so, and a value of the wrong type is an error naming the field
+// ("items[0].since: invalid type: …"), as serde_path_to_error says it. Pure: it reads only the shapes, so the station
+// and its tests take it as it is; the client core (client/core-ts/src/conform.ts) makes its own `conform` of it with
+// what it knows of the values it sent out (`conformerOf`'s hooks).
+import { SHAPES } from "./shapes/schema.ts";
+import type { Ty } from "./shapes/dsl.ts";
+
+export type { Field, Shape, Ty } from "./shapes/dsl.ts";
+export type ShapeDrop = (path: string, error: string) => void;
+
+class Wrong extends Error {
+  readonly path: string;
+  readonly inner: string;
+  constructor(path: string, inner: string) {
+    super(inner);
+    this.path = path;
+    this.inner = inner;
+  }
+}
+
+/// A word of an open set (dsl.ts `words` `open`) this core does not know: what holds it is left out, the nearest
+/// option (absent) or item of a list or map (dropped). Nothing holding it so: wrong, as any unknown word.
+class Unknown extends Wrong {}
+
+/// The words of open sets a station sent that this core does not know (`RuntimeKind`: a runtime added on a station
+/// newer than this app), by their set, in the order first met. Plain data: this file is the station's too
+/// (station/src/read/runtime-view.ts), which has no reactive layer; what reads them (views.ts: the chats' list says to
+/// update the app) is told by `onUnknownWords`, never while a value is being made (a topic's, read in a computed):
+/// after it, in a microtask.
+const unknown = new Map<string, string[]>();
+const unknownTold = new Set<(tys: string[]) => void>();
+
+export function unknownWords(ty: string): readonly string[] {
+  return unknown.get(ty) ?? [];
+}
+
+/// `f` told the sets that met a word they did not know, or forgot them; what it gives back stops it.
+export function onUnknownWords(f: (tys: string[]) => void): () => void {
+  unknownTold.add(f);
+  return () => void unknownTold.delete(f);
+}
+
+const tellUnknown = (tys: string[]) => {
+  for (const f of unknownTold) f(tys);
+};
+
+function unknownWord(ty: string, word: string): void {
+  const had = unknown.get(ty) ?? [];
+  if (had.includes(word)) return;
+  unknown.set(ty, [...had, word]);
+  queueMicrotask(() => tellUnknown([ty]));
+}
+
+/// Forgets the words met (tests).
+export function forgetUnknownWords(): void {
+  const tys = [...unknown.keys()];
+  unknown.clear();
+  if (tys.length > 0) tellUnknown(tys);
+}
+
+export const INTS: Record<string, [number, number]> = {
+  i64: [-(2 ** 63), 2 ** 63],
+  i32: [-(2 ** 31), 2 ** 31 - 1],
+  u64: [0, 2 ** 64],
+  u32: [0, 2 ** 32 - 1],
+  u16: [0, 65535],
+  u8: [0, 255],
+  usize: [0, 2 ** 64],
+};
+
+/// serde's words for what a value is ("invalid type: string \"a\", expected …").
+function unexpected(v: unknown): string {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "boolean") return `boolean \`${v}\``;
+  if (typeof v === "number") return Number.isInteger(v) ? `integer \`${v}\`` : `floating point \`${float(v)}\``;
+  if (typeof v === "string") return `string ${JSON.stringify(v)}`;
+  if (Array.isArray(v)) return "sequence";
+  return "map";
+}
+
+/// serde's `OneOf`: what an unknown variant was expected to be.
+function oneOf(names: string[]): string {
+  const q = names.map((x) => `\`${x}\``);
+  if (q.length === 0) return "there are no variants";
+  if (q.length === 1) return `expected ${q[0]}`;
+  if (q.length === 2) return `expected ${q[0]} or ${q[1]}`;
+  return `expected one of ${q.join(", ")}`;
+}
+
+function float(v: number): string {
+  return Number.isInteger(v) ? `${v}.0` : String(v);
+}
+
+function expecting(ty: Ty): string {
+  if (typeof ty === "string") {
+    if (ty === "String") return "a string";
+    if (ty === "bool") return "a boolean";
+    if (ty in INTS) return ty;
+    if (ty === "f64" || ty === "f32") return ty;
+    const shape = SHAPES[ty];
+    if (shape?.kind === "struct") return `struct ${ty}`;
+    if (shape?.kind === "enum") return `variant identifier`;
+    return ty;
+  }
+  if ("opt" in ty) return expecting(ty.opt);
+  if ("vec" in ty || "tuple" in ty) return "a sequence";
+  return "a map";
+}
+
+function at(path: string, key: string | number): string {
+  if (typeof key === "number") return `${path}[${key}]`;
+  return path === "" ? key : `${path}.${key}`;
+}
+
+export function defaultOf(ty: Ty): unknown {
+  if (typeof ty === "string") {
+    if (ty === "String") return "";
+    if (ty === "bool") return false;
+    if (ty in INTS || ty === "f64" || ty === "f32") return 0;
+    if (ty === "Value") return null;
+    const shape = SHAPES[ty];
+    if (shape?.kind === "struct") {
+      const out: Record<string, unknown> = {};
+      for (const f of shape.fields) {
+        const d = defaultOf(f.ty);
+        if (d === null && f.skipNone) continue;
+        out[f.name] = d;
+      }
+      return out;
+    }
+    if (shape?.kind === "enum") return shape.default ?? shape.values[0];
+    return null;
+  }
+  if ("opt" in ty) return null;
+  if ("vec" in ty) return [];
+  if ("tuple" in ty) return ty.tuple.map(defaultOf);
+  return {};
+}
+
+/// What a value is put through as shape `ty` is, as a key (its length and two FNV-1a hashes): of every shape it
+/// reaches, as declared (src/shapes/schema.ts) of what conform reads (not their words for people or the clients'
+/// types), so another whenever one of them is declared otherwise. What a verdict on whether a value fits is kept by
+/// (views.ts OVERVIEW_FIT).
+export function shapeKey(ty: Ty): string {
+  const reached = new Map<string, unknown>();
+  const reach = (t: Ty): void => {
+    if (typeof t !== "string") {
+      if ("opt" in t) reach(t.opt);
+      else if ("vec" in t) reach(t.vec);
+      else if ("map" in t) reach(t.map);
+      else for (const x of t.tuple) reach(x);
+      return;
+    }
+    const shape = SHAPES[t];
+    if (shape === undefined || reached.has(t)) return;
+    if (shape.kind === "struct") {
+      reached.set(t, [shape.default, shape.fields.map((f) => [f.name, f.ty, f.default, f.skipNone])]);
+      for (const f of shape.fields) reach(f.ty);
+    } else if (shape.kind === "enum") reached.set(t, shape.open === true ? [shape.values, shape.default, true] : [shape.values, shape.default]);
+    else {
+      reached.set(t, [shape.tag, shape.content, shape.variants]);
+      for (const v of Object.values(shape.variants)) reach(v);
+    }
+  };
+  reach(ty);
+  return textKey(JSON.stringify([ty, [...reached]]));
+}
+
+/// A text as a short key: its length and two FNV-1a hashes of it.
+export function textKey(text: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x01000193 ^ text.length;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    a = Math.imul(a ^ c, 0x01000193);
+    b = Math.imul(b ^ c, 0x0100019d);
+  }
+  return `${text.length}.${(a >>> 0).toString(36)}.${(b >>> 0).toString(36)}`;
+}
+
+/// What a value that does not fit a shape is, thrown by a `ConformHooks.fit`, for it to be walked to say where and why.
+export const MISFIT = Symbol("misfit");
+
+/// What a core knows of the values it put through before (none here).
+export interface ConformHooks {
+  /// Whether `v` already went out as `ty`, to go as it went: neither walked nor made again.
+  readonly wentOut?: (v: unknown, ty: Ty) => boolean;
+  /// What a value that fits makes, quicker than walking it, or `MISFIT` thrown for one that does not.
+  readonly fit?: (v: unknown, ty: Ty) => unknown;
+}
+
+export type Conformed = { ok: unknown } | { error: string };
+
+/// `conform` and `conformTy` over `hooks`.
+export function conformerOf(hooks: ConformHooks): {
+  conform: (ty: Ty, value: unknown) => Conformed;
+  conformTy: (ty: Ty, value: unknown, at?: string, onDrop?: ShapeDrop) => Conformed;
+} {
+  const wentOut = hooks.wentOut ?? (() => false);
+  const fit = hooks.fit;
+
+  /// `walk` of an item that an unknown word of an open set (or any shape mismatch when `onDrop` is given) leaves out:
+  /// `left` then.
+  function orLeft<T>(v: unknown, ty: Ty, path: string, left: T, onDrop?: ShapeDrop): unknown | T {
+    try {
+      return walk(v, ty, path, onDrop);
+    } catch (e) {
+      if (e instanceof Unknown) return left;
+      if (onDrop !== undefined && e instanceof Wrong) {
+        onDrop(e.path === "" ? "." : e.path, e.inner);
+        return left;
+      }
+      throw e;
+    }
+  }
+  const LEFT = Symbol("left out");
+
+  function walk(v: unknown, ty: Ty, path: string, onDrop?: ShapeDrop): unknown {
+    if (typeof ty === "object" && "opt" in ty) return v === null || v === undefined ? null : orLeft(v, ty.opt, path, null, onDrop);
+    // What already went out through its shape (output.ts) is as it went.
+    if (wentOut(v, ty)) return v;
+    if (typeof ty === "object") {
+      if ("vec" in ty) {
+        if (!Array.isArray(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a sequence`);
+        const out: unknown[] = [];
+        for (let i = 0; i < v.length; i++) {
+          const item = orLeft(v[i], ty.vec, at(path, i), LEFT, onDrop);
+          if (item !== LEFT) out.push(item);
+        }
+        return out;
+      }
+      if ("tuple" in ty) {
+        if (!Array.isArray(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a tuple of size ${ty.tuple.length}`);
+        if (v.length !== ty.tuple.length) throw new Wrong(path, `invalid length ${v.length}, expected a tuple of size ${ty.tuple.length}`);
+        return ty.tuple.map((t, i) => walk(v[i], t, at(path, i), onDrop));
+      }
+      if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a map`);
+      const out: Record<string, unknown> = {};
+      for (const [k, item] of Object.entries(v)) {
+        const one = orLeft(item, ty.map, at(path, k), LEFT, onDrop);
+        if (one !== LEFT) out[k] = one;
+      }
+      return out;
+    }
+    switch (ty) {
+      case "Value":
+        return v === undefined ? null : v;
+      case "String":
+        if (typeof v !== "string") throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a string`);
+        return v;
+      case "bool":
+        if (typeof v !== "boolean") throw new Wrong(path, `invalid type: ${unexpected(v)}, expected a boolean`);
+        return v;
+      case "f64":
+      case "f32":
+        if (typeof v !== "number") throw new Wrong(path, `invalid type: ${unexpected(v)}, expected ${ty}`);
+        return v;
+    }
+    if (ty in INTS) {
+      if (typeof v !== "number" || !Number.isInteger(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected ${ty}`);
+      const [lo, hi] = INTS[ty]!;
+      if (v < lo || v > hi) throw new Wrong(path, `invalid value: ${unexpected(v)}, expected ${ty}`);
+      return v;
+    }
+    const shape = SHAPES[ty];
+    if (!shape) throw new Error(`no shape ${ty}`);
+    if (shape.kind === "enum") {
+      if (typeof v !== "string") throw new Wrong(path, `invalid type: ${unexpected(v)}, expected variant identifier`);
+      if (!shape.values.includes(v)) {
+        const said = `unknown variant \`${v}\`, ${oneOf(shape.values)}`;
+        if (shape.open !== true) throw new Wrong(path, said);
+        unknownWord(ty, v);
+        throw new Unknown(path, said);
+      }
+      return v;
+    }
+    if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Wrong(path, `invalid type: ${unexpected(v)}, expected ${expecting(ty)}`);
+    const obj = v as Record<string, unknown>;
+    if (shape.kind === "tagged") {
+      const tag = obj[shape.tag];
+      if (tag === undefined) throw new Wrong(path, `missing field \`${shape.tag}\``);
+      if (typeof tag !== "string" || !(tag in shape.variants)) throw new Wrong(path, `unknown variant \`${String(tag)}\`, ${oneOf(Object.keys(shape.variants))}`);
+      if (!(shape.content in obj)) throw new Wrong(path, `missing field \`${shape.content}\``);
+      return { [shape.tag]: tag, [shape.content]: walk(obj[shape.content], shape.variants[tag]!, at(path, shape.content), onDrop) };
+    }
+    const out: Record<string, unknown> = {};
+    // serde reads the fields as the object has them (a wrong one is said before a missing one).
+    const fields = new Map(shape.fields.map((f) => [f.name, f]));
+    const read = new Map<string, unknown>();
+    for (const key of Object.keys(obj).sort()) {
+      const f = fields.get(key);
+      if (!f) continue;
+      read.set(key, walk(obj[key], f.ty, at(path, key), onDrop));
+    }
+    for (const f of shape.fields) {
+      let value: unknown;
+      if (read.has(f.name)) value = read.get(f.name);
+      else if (f.default || shape.default) value = defaultOf(f.ty);
+      else if (typeof f.ty === "object" && "opt" in f.ty) value = null;
+      else throw new Wrong(path, `missing field \`${f.name}\``);
+      if (value === null && f.skipNone) continue;
+      out[f.name] = value;
+    }
+    return out;
+  }
+
+  /// `conform` of a value found at `at` (its errors say where in the whole it is). Most values fit: with a `fit`,
+  /// they go through it, which keeps no path and sorts no keys; only one that does not is walked again to say where
+  /// and why.
+  function conformTy(ty: Ty, value: unknown, at = "", onDrop?: ShapeDrop): Conformed {
+    if (fit !== undefined) {
+      try {
+        return { ok: fit(value, ty) };
+      } catch (e) {
+        if (e !== MISFIT) throw e;
+      }
+    }
+    try {
+      return { ok: walk(value, ty, at, onDrop) };
+    } catch (e) {
+      if (e instanceof Wrong) return { error: `${e.path === "" ? "." : e.path}: ${e.inner}` };
+      throw e;
+    }
+  }
+
+  /// The value through the shape `ty`, or why not (`path: what`).
+  const conform = (ty: Ty, value: unknown): Conformed => conformTy(ty, value);
+
+  return { conform, conformTy };
+}
+
+const plain = conformerOf({});
+
+/// The value through the shape `ty`, or why not (`path: what`).
+export const conform = plain.conform;
+
+/// `conform` of a value found at `at` (its errors say where in the whole it is).
+export const conformTy = plain.conformTy;

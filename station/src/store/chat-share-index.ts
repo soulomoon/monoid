@@ -1,7 +1,7 @@
 // The share table keeps lapsed grants so another workspace can be told why access ended. Prepare their deadlines in
 // bounded batches; an older station's writes only journal keys and never parse a chat's shares in its transaction.
 import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { type Json, XSHARE_IDLE_MS, shareLive, toChatShare } from "./rows.ts";
+import { type Json, NO_EXPIRY_USED, XSHARE_IDLE_MS, shareLive, toChatShare } from "./rows.ts";
 
 export const VERSION = 1;
 const EXISTS = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_share_index_meta'";
@@ -64,17 +64,35 @@ export function chatShareIndexReady(db: DatabaseSync): boolean {
     AND NOT EXISTS (SELECT 1 FROM chat_share_dirty LIMIT 1)`).get(VERSION) !== undefined;
 }
 
+export function effectiveShareUsed(t: { used: number; idleMs: number }): number | null {
+  if (!Number.isSafeInteger(t.used) || !Number.isSafeInteger(t.idleMs) || t.idleMs < 0) return null;
+  if (t.idleMs === 0) return NO_EXPIRY_USED;
+  const end = t.used + t.idleMs;
+  const eff = end - XSHARE_IDLE_MS;
+  if (!Number.isSafeInteger(end) || !Number.isSafeInteger(eff) || eff >= NO_EXPIRY_USED) return null;
+  return eff;
+}
+
 export function shareValues(row: Json): ReturnType<typeof toChatShare>["to"] | null {
   try {
     if (typeof row.shared !== "string" || row.shared.length > SHARE_CHARS_LIMIT) return null;
+    let raw: unknown = [];
+    try { raw = JSON.parse(row.shared); } catch {}
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item?.workspace === "string" && item.idleMs !== undefined && item.idleMs !== null) {
+          if (typeof item.idleMs !== "number" || !Number.isSafeInteger(item.idleMs) || item.idleMs < 0) return null;
+        }
+      }
+    }
     const values = toChatShare(row).to;
-    return values.length <= SHARE_TARGET_LIMIT && values.every((t) => Number.isSafeInteger(t.used) && Number.isSafeInteger(t.used + XSHARE_IDLE_MS))
+    return values.length <= SHARE_TARGET_LIMIT && values.every((t) => effectiveShareUsed(t) !== null)
       ? values : null;
   } catch { return null; }
 }
 
 function snapshot<T>(db: DatabaseSync, now: number, read: () => T): T | null {
-  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(now - XSHARE_IDLE_MS) || !hasChatShareIndex(db)) return null;
+  if (!Number.isSafeInteger(now) || !Number.isSafeInteger(now - XSHARE_IDLE_MS) || now - XSHARE_IDLE_MS >= NO_EXPIRY_USED || !hasChatShareIndex(db)) return null;
   db.exec("BEGIN");
   try {
     const prepared = statement(db, "SELECT 1 FROM chat_share_index_meta WHERE id = 1 AND version = ? AND phase = 1").get(VERSION);
@@ -105,7 +123,7 @@ export function dueChatShareRows(db: DatabaseSync, since: number, now: number): 
   return snapshot(db, now, () => {
     const rows = statement(db, SHARE_DUE).all(since - XSHARE_IDLE_MS, now - XSHARE_IDLE_MS) as Json[];
     const earliest = statement(db, SHARE_NEXT_TIME).get(now - XSHARE_IDLE_MS) as { used: number } | undefined;
-    return { rows, next: earliest === undefined ? null : earliest.used + XSHARE_IDLE_MS };
+    return { rows, next: earliest === undefined || earliest.used >= NO_EXPIRY_USED ? null : earliest.used + XSHARE_IDLE_MS };
   });
 }
 

@@ -14,7 +14,7 @@ import { ofAddress } from "./workspace.ts";
 import { equal, isObject } from "./util.ts";
 import { isBuildStale, ownBuiltAt, setOwnBuild, setOwnBuiltAt, STALE_BUILD_MS } from "./station/oldest.ts";
 
-const FIELDS = ["onlyMine", "onlyWatching", "listFilter", "listGroups", "listScope", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "appearance", "accent", "groundTint", "profileProviderGroups", "windowZoom", "terminalZoom", "motion", "glass", "glassFrost", "haptics", "swipeArchive", "dht", "meshDscp", "otherWorkspaces", "appUpdate", "rowPicture", "absoluteTime", "language", "keys", "workspace", "lastChat", "chatTabs", "dropFiles", "dropAs", "openLinks", "archiveHint", "screenTouch", "screenQuality", "screenBitrate", "screenChroma444", "screenGamepadMouse", "screenHoldMenu", "screenAutoFit", "screenBrowserDesktop", "screenFps", "screenCodec", "screenMouse", "screenKeyMap", "screenKeepCtrl", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "workspaceOrder", "workspaceWindows", "resume", "invite", "badge", "badgeKinds", "reader", "lockNotice", "monoidHintDismissed", "rail", "rails", "bars", "barsBy", "fonts", "typography", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "fillOff", "fillMax", "shareLook", "cpuDial", "rateOverlay", "sendKey", "pokeModel", "moveTo", "saveTo", "webPartitions", "experimental", "reports"];
+const FIELDS = ["onlyMine", "onlyWatching", "listFilter", "listGroups", "listScope", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "appearance", "accent", "groundTint", "noticeWindow", "noticeWindowOnTop", "profileProviderGroups", "windowZoom", "terminalZoom", "motion", "glass", "glassFrost", "haptics", "swipeArchive", "dht", "meshDscp", "otherWorkspaces", "appUpdate", "rowPicture", "absoluteTime", "language", "keys", "workspace", "lastChat", "chatTabs", "dropFiles", "dropAs", "archiveHint", "screenTouch", "screenQuality", "screenBitrate", "screenChroma444", "screenGamepadMouse", "screenHoldMenu", "screenAutoFit", "screenBrowserDesktop", "screenFps", "screenCodec", "screenMouse", "screenKeyMap", "screenKeepCtrl", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "workspaceOrder", "workspacePinned", "workspaceWindows", "resume", "invite", "badge", "badgeKinds", "reader", "lockNotice", "monoidHintDismissed", "monoidMixedDismissed", "rail", "rails", "bars", "barsBy", "fonts", "typography", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "fillOff", "fillMax", "shareLook", "cpuDial", "sendKey", "moveTo", "saveTo", "webPartitions", "experimental", "reports"];
 const MAPS = ["listFilter", "listGroups", "listScope", "groupCollapsed", "boardViews", "boardGroups", "boardShowEmpty", "boardDrafts", "keys", "lastChat", "chatTabs", "dropFiles", "driveViews", "filesTabs", "remoteTabs", "driveFavorites", "driveFavoritesHidden", "hiddenWorkspaces", "resume", "lockNotice", "rails", "barsBy", "previewSizes", "sidebars", "trouble", "jobsSeen", "failsGone", "moveTo", "saveTo", "webPartitions", "experimental"];
 const TABS_KEPT = 200;
 /// At most this many jobs kept as looked at in one workspace's bell.
@@ -29,10 +29,6 @@ const UTF8 = new TextEncoder();
 const BOARD_DRAFTS_KEPT = 200;
 const BOARD_GROUPS = ["state", "station", "person", "project"];
 const LIST_GROUPS = ["project"];
-/// The model Poke asks (`pokeModel`): a runtime, one space, then a model id of 1 to 200 ASCII characters that begins with
-/// a letter or digit (no leading `-`, no shell metacharacter, as the stations take `--model <m>`).
-const POKE_MODEL = /^(claude|codex|agy|dsh) [A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,199}$/;
-
 /// Validated serialized `groupCollapsed` entry per workspace: JSON `{"d":bool,"x":string[]}`.
 /// Returns `""` when equivalent to default (all expanded, no exceptions), or `null` when malformed.
 function groupCollapsedOf(v: unknown): string | null {
@@ -274,7 +270,7 @@ export function archiveHintOf(prefs: unknown): ArchiveHint {
 }
 
 /// The places a phone's bottom bar can hold, in no order.
-export const BAR_PLACES = ["chats", "files", "remote", "stations", "profiles", "connects", "usage", "archive", "vault"];
+export const BAR_PLACES = ["chats", "attention", "files", "remote", "stations", "profiles", "connects", "usage", "archive", "vault"];
 /// At most this many places in one bar.
 export const BAR_SIZE = 4;
 const BARS_DEFAULT = { sets: [["chats", "profiles", "stations", "files"], ["remote", "archive", "usage", "connects"]], current: 0 };
@@ -300,15 +296,7 @@ function listFiltersOf(v: unknown): Map_ {
   return isObject(v) ? Object.fromEntries(Object.entries(v).filter(([, f]) => LIST_FILTERS.includes(f as string))) : {};
 }
 
-/// Whether this core sends what people use (use-counts.ts `sends`: a build given still.fail's project, on its own
-/// cloud), said with the prefs as `counted`: the app then tells it whether to (`client.reports`) and what it shows.
-let counted = false;
-export function setCounted(on: boolean): void {
-  counted = on;
-}
-
-/// Whether the prefs kept say this device sends no usage statistics, error reports or traces (`reports: off`: set where
-/// the host keeps no switch of its own; none says nothing, a host's switch may be off).
+/// A saved opt-out stops tracing before the host sends its own preference.
 export function reportsOff(data: Data): boolean {
   return kept(data).reports === "off";
 }
@@ -328,7 +316,7 @@ export function shown(v: unknown, c?: { now: number; reached?: (at: number, late
   const test = brand.isTestChannel();
   const built = ownBuiltAt();
   const staleBuild = built > 0 && (c?.reached ? c.reached(built + STALE_BUILD_MS, true) : isBuildStale(built, c?.now ?? 0));
-  return { ...v, productName: brand.name(), product: brand.current().name, testChannel: test, experimental: experimentalOf(v), features: featuresOf(v, test), experimentalItems: experimentalItemsOf(v, test), listFilter: listFiltersOf(v.listFilter), reader: readerOf(v.reader), typography: typographyOf(v.typography, v.fonts), bars: barsOf(v.bars), barsBy: by, fonts: fonts.chosen(v.fonts), faces: fonts.shown(v.fonts), keymap: keymap.view(v), railView: railView(v), ...(counted ? { counted: true } : {}), ...(traced ? { traced: true } : {}), ...(staleBuild ? { staleBuild: true } : {}) };
+  return { ...v, productName: brand.name(), product: brand.current().name, testChannel: test, experimental: experimentalOf(v), features: featuresOf(v, test), experimentalItems: experimentalItemsOf(v, test), listFilter: listFiltersOf(v.listFilter), reader: readerOf(v.reader), typography: typographyOf(v.typography, v.fonts), bars: barsOf(v.bars), barsBy: by, fonts: fonts.chosen(v.fonts), faces: fonts.shown(v.fonts), keymap: keymap.view(v), railView: railView(v), ...(traced ? { traced: true } : {}), ...(staleBuild ? { staleBuild: true } : {}) };
 }
 
 /// What is kept, as kept (no defaults filled in).
@@ -354,6 +342,9 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   delete prefs.onlyDecisions;
   delete prefs.decisionsDeferred;
   delete prefs.railUsage;
+  delete prefs.openLinks;
+  delete prefs.rateOverlay;
+  delete prefs.pokeModel;
   // serde_json's Map iterates in key order.
   for (const field of Object.keys(patch).sort()) {
     const value = patch[field];
@@ -483,12 +474,17 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   if ("accent" in prefs && !(ACCENTS.includes(prefs.accent as string) || customHue(prefs.accent) !== null)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "accent" }));
   if ("profileProviderGroups" in prefs && prefs.profileProviderGroups !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "profileProviderGroups" }));
   if ("groundTint" in prefs && prefs.groundTint !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "groundTint" }));
+  if ("noticeWindow" in prefs && prefs.noticeWindow !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "noticeWindow" }));
+  if ("noticeWindowOnTop" in prefs && prefs.noticeWindowOnTop !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "noticeWindowOnTop" }));
   if ("haptics" in prefs && prefs.haptics !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "haptics" }));
   if ("swipeArchive" in prefs && prefs.swipeArchive !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "swipeArchive" }));
   if ("dht" in prefs && prefs.dht !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "dht" }));
   if ("meshDscp" in prefs && !(typeof prefs.meshDscp === "string" && /^([1-9]|[1-5][0-9]|6[0-3])$/.test(prefs.meshDscp))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "meshDscp" }));
   if ("workspaceOrder" in prefs && (!Array.isArray(prefs.workspaceOrder) || prefs.workspaceOrder.some((id) => typeof id !== "string"))) {
     throw CoreError.invalid(t("core-misc.params.invalid", { error: "workspaceOrder" }));
+  }
+  if ("workspacePinned" in prefs && (!Array.isArray(prefs.workspacePinned) || prefs.workspacePinned.some((id) => typeof id !== "string"))) {
+    throw CoreError.invalid(t("core-misc.params.invalid", { error: "workspacePinned" }));
   }
   if ("workspaceWindows" in prefs && (!Array.isArray(prefs.workspaceWindows) || prefs.workspaceWindows.some((id) => typeof id !== "string"))) {
     throw CoreError.invalid(t("core-misc.params.invalid", { error: "workspaceWindows" }));
@@ -498,13 +494,10 @@ export function set(data: Data, patch: unknown, fill: boolean, now: number): voi
   if ("windowZoom" in prefs && !["50", "67", "75", "80", "90", "110", "125", "150", "175", "200"].includes(prefs.windowZoom as string)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "windowZoom" }));
   if ("terminalZoom" in prefs && !(typeof prefs.terminalZoom === "string" && /^(6[0-9]|[7-9][0-9]|1[0-9]{2}|200)$/.test(prefs.terminalZoom))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "terminalZoom" }));
   if (isObject(prefs.remoteTabs) && Object.values(prefs.remoteTabs).some((v) => typeof v !== "string" || v.length > 16384)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "remoteTabs" }));
-  if ("pokeModel" in prefs && !(typeof prefs.pokeModel === "string" && POKE_MODEL.test(prefs.pokeModel))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "pokeModel" }));
   if ("sendKey" in prefs && prefs.sendKey !== "mod") throw CoreError.invalid(t("core-misc.params.invalid", { error: "sendKey" }));
   if ("reports" in prefs && prefs.reports !== "off") throw CoreError.invalid(t("core-misc.params.invalid", { error: "reports" }));
   if ("dropAs" in prefs && prefs.dropAs !== "file" && prefs.dropAs !== "path") throw CoreError.invalid(t("core-misc.params.invalid", { error: "dropAs" }));
-  if ("openLinks" in prefs && prefs.openLinks !== "app" && prefs.openLinks !== "system") throw CoreError.invalid(t("core-misc.params.invalid", { error: "openLinks" }));
   if ("cpuDial" in prefs && prefs.cpuDial !== "busy") throw CoreError.invalid(t("core-misc.params.invalid", { error: "cpuDial" }));
-  if ("rateOverlay" in prefs && !(typeof prefs.rateOverlay === "string" && /^(mini|compact|expanded),(tl|tr|bl|br)$/.test(prefs.rateOverlay))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "rateOverlay" }));
   if ("shareLook" in prefs && !(typeof prefs.shareLook === "string" && SHARE_LOOK.test(prefs.shareLook))) throw CoreError.invalid(t("core-misc.params.invalid", { error: "shareLook" }));
   if ("archiveHint" in prefs && !["off", "done", "reviewed"].includes(prefs.archiveHint as string)) throw CoreError.invalid(t("core-misc.params.invalid", { error: "archiveHint" }));
   if ("screenTouch" in prefs && prefs.screenTouch !== "direct" && prefs.screenTouch !== "pad") throw CoreError.invalid(t("core-misc.params.invalid", { error: "screenTouch" }));

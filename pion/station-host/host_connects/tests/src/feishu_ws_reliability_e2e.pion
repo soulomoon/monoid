@@ -1,0 +1,291 @@
+// The real `run_feishu_worker` against a stand-in Feishu over loopback (`station/test/feishu.test.ts` "pings",
+// "parts", "reads again what was said while away"): its first connection hears Feishu's control ping (on the address's
+// `service_id`) and a WebSocket ping, then nothing back, and is taken for dead within `stale_ms`; the next is sent a
+// message in two parts, last first, handed on and answered once; the ones after read again what was said meanwhile
+// from the position kept (never what is before it), a message the sessions actor did not keep holding that position
+// until it was.
+
+import "base_codec"
+import "crypto"
+import "host_connects"
+import "host_runtime"
+import "host_upkeep"
+import "station_sys"
+
+let FWR_T0 : Int64 = 1700000000000L
+let FWR_PING_MS : Int64 = 200L
+let FWR_STALE_MS : Int64 = 700L
+
+// One frame from the worker (unmasked): its opcode and payload; None once the socket ended.
+fn fwr_ws_next(w : World, conn : E2eWsBuf) -> Option[(Int, Bytes)] {
+  let h2 = conn.read_exact(w, 2)?
+  let op = h2[0].to_int() & 0x0F
+  let masked = (h2[1].to_int() & 0x80) != 0
+  let len0 = h2[1].to_int() & 0x7F
+  let plen = if len0 < 126 {
+    len0
+  } else if len0 == 126 {
+    let b2 = conn.read_exact(w, 2)?
+    ((b2[0].to_int() & 0xFF) << 8) | (b2[1].to_int() & 0xFF)
+  } else {
+    let b8 = conn.read_exact(w, 8)?
+    ((b8[4].to_int() & 0xFF) << 24) | ((b8[5].to_int() & 0xFF) << 16) | ((b8[6].to_int() & 0xFF) << 8) | (b8[7].to_int() & 0xFF)
+  }
+  let mask = if masked { conn.read_exact(w, 4)? } else { Bytes::new(4) }
+  let body = if plen > 0 { conn.read_exact(w, plen)? } else { Bytes::new(0) }
+  if masked {
+    for i in 0..<plen { body[i] = ((body[i].to_int() & 0xFF) ^ (mask[i & 3].to_int() & 0xFF)).to_byte() }
+  }
+  Some((op, body))
+}
+
+fn fwr_pong(w : World, fd : Int) -> Unit {
+  let pong = Bytes::new(2)
+  pong[0] = 0x8A.to_byte()
+  pong[1] = 0.to_byte()
+  let _ = tcp_write(w, fd, pong.to_string())
+}
+
+fn fwr_part(seq : String, body : String) -> Bytes {
+  host_connects::feishu_frame_encode(host_connects::FeishuFrame::{
+    seq_id: 9L, log_id: 9L, service: 77, method: 1,
+    headers: [("type", "event"), ("message_id", "msg-parts"), ("sum", "2"), ("seq", seq), ("trace_id", "t")],
+    payload_encoding: None, payload_type: None, log_id_new: None,
+    payload: body.to_bytes(),
+  })
+}
+
+fn fwr_item(id : String, at : Int64, text : String) -> String {
+  "{\"message_id\":\"" + id + "\",\"chat_id\":\"oc_a\",\"msg_type\":\"text\",\"create_time\":\"" + at.to_string() +
+  "\",\"sender\":{\"id\":\"ou_ada\",\"id_type\":\"open_id\",\"sender_type\":\"user\"},\"body\":{\"content\":\"{\\\"text\\\":\\\"" + text + "\\\"}\"}}"
+}
+
+fn fwr_seen_now(data : String) -> Int64 {
+  match host_upkeep::feishu_threads_read(data) {
+    Ok(fs) => {
+      let at = base_codec::json_get(base_codec::json_obj(fs), "fs").unwrap_or(base_codec::json_null())
+      match base_codec::json_get(base_codec::json_get(at, "seen").unwrap_or(base_codec::json_null()), "oc_a") {
+        Some(Num(n, _)) => n.to_int64()
+        _ => -1L
+      }
+    }
+    Err(_) => -2L
+  }
+}
+
+fn fwr_snapshot(m : Mutex[Array[String]]) -> Array[String] {
+  let g = m.lock()
+  let out : Array[String] = []
+  for x in g { out.push(x) }
+  m.unlock()
+  out
+}
+
+fn fwr_until(w : World, max_ms : Int, pred : () -> Bool) -> Bool {
+  let mut waited = 0
+  while waited < max_ms {
+    if pred() { return true }
+    sleep_ms(w, 20)
+    waited = waited + 20
+  }
+  pred()
+}
+
+fn test_feishu_ws_reliability_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/feishu-wsr"
+  if !station_sys::mkdir_p(data + "/mesh") { return Err("mkdir feishu-wsr") }
+  let cfg_json = "{\"connects\":[{\"id\":\"fs\",\"kind\":\"feishu\",\"feishu\":{\"appId\":\"cli_me\",\"appSecret\":\"sec\",\"domain\":\"feishu\"},\"bind\":{\"runtime\":\"claude\"}}]}"
+  if !station_sys::write_file_atomic(data + "/config.json", cfg_json.to_bytes()) { return Err("write config") }
+  let cfgs = host_connects::read_connects_config_path(data)
+  if cfgs.length() != 1 { return Err("config not read") }
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  if lfd < 0 { return Err("tcp_listen") }
+  let port = tcp_local_port(w, lfd)
+  let _ = setenv("STILLFAIL_FEISHU_API".as_cstr(), ("http://127.0.0.1:" + port.to_string()).as_cstr(), 1)
+
+  let conns = AtomicInt::new(0)
+  let done = AtomicInt::new(0)
+  // first connection: what it heard, and how long until the worker let it go
+  let first_ping = AtomicInt::new(0)
+  let first_ws_ping = AtomicInt::new(0)
+  let first_ms = AtomicInt::new(-1)
+  let acks : Mutex[Array[String]] = Mutex::new([])
+  let starts : Mutex[Array[String]] = Mutex::new([])
+  let heard : Mutex[Array[String]] = Mutex::new([])
+  let refused = AtomicInt::new(0)
+  let seen_after_refusal = AtomicInt::new(0)
+  let part_body = "{\"header\":{\"event_id\":\"ev-p\",\"event_type\":\"im.message.receive_v1\",\"tenant_key\":\"t1\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_ada\"},\"sender_type\":\"user\"},\"message\":{\"message_id\":\"om_parts\",\"chat_id\":\"oc_a\",\"chat_type\":\"group\",\"message_type\":\"text\",\"create_time\":\"" + FWR_T0.to_string() + "\",\"content\":\"{\\\"text\\\":\\\"@_user_1 hi\\\"}\",\"mentions\":[{\"key\":\"@_user_1\",\"id\":{\"open_id\":\"ou_bot\"},\"name\":\"Bot\"}]}}}"
+  let cut = part_body.length() / 2
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while done.load() == 0 {
+        let cfd = tcp_accept(w, lfd)
+        if cfd < 0 { break }
+        if done.load() != 0 { tcp_close(w, cfd); break }
+        spawn(s, fn() -> Unit {
+          let (method, target, head, _) = w7b_http_read(w, cfd)
+          if method == "" { tcp_close(w, cfd); return }
+          if target.starts_with("/ws") {
+            let mut key = ""
+            for line in head.split("\r\n") {
+              let colon = line.index_of(":")
+              if colon > 0 && (line.slice(0, colon).trim() == "Sec-WebSocket-Key" || line.slice(0, colon).trim() == "sec-websocket-key") { key = line.slice(colon + 1, line.length()).trim() }
+            }
+            let sha = match base_codec::hex_decode(crypto::sha1_hex((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").to_bytes())) { Some(b) => b; None => { tcp_close(w, cfd); return } }
+            let _ = tcp_write(w, cfd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + base_codec::base64_encode(sha) + "\r\n\r\n")
+            let n = conns.fetch_add(1) + 1
+            let conn = E2eWsBuf::new(cfd)
+            let opened = clock_monotonic_us() / 1000L
+            if n == 1 {
+              // heard, never answered: the worker must let it go by itself
+              while true {
+                match fwr_ws_next(w, conn) {
+                  Some((2, b)) => match host_connects::feishu_frame_decode(b) {
+                    Ok(f) if f.method == 0 && host_connects::feishu_frame_header(f, "type") == Some("ping") && f.service == 77 => first_ping.store(1)
+                    _ => ()
+                  }
+                  Some((9, _)) => first_ws_ping.store(1)
+                  Some((8, _)) => break
+                  Some(_) => ()
+                  None => break
+                }
+              }
+              first_ms.store((clock_monotonic_us() / 1000L - opened).to_int())
+              tcp_close(w, cfd)
+              return
+            }
+            if n == 2 {
+              // the message's second part first, then its first
+              let _ = w7b_ws_send_bin(w, cfd, fwr_part("1", part_body.slice(cut, part_body.length())))
+              let _ = w7b_ws_send_bin(w, cfd, fwr_part("0", part_body.slice(0, cut)))
+            }
+            // answer pings; keep what the worker answers; the second connection ends once its answer is in and a few
+            // pings went by, the third once a message was refused, the fourth as the test ends
+            let mut got_ack_at = -1L
+            while done.load() == 0 {
+              match fwr_ws_next(w, conn) {
+                Some((9, _)) => fwr_pong(w, cfd)
+                Some((2, b)) => match host_connects::feishu_frame_decode(b) {
+                  Ok(f) if f.method == 1 => {
+                    let g = acks.lock()
+                    g.push(f.payload.to_string() + "|" + host_connects::feishu_frame_header(f, "message_id").unwrap_or(""))
+                    acks.unlock()
+                    got_ack_at = clock_monotonic_us() / 1000L
+                  }
+                  _ => ()
+                }
+                Some((8, _)) => break
+                Some(_) => ()
+                None => break
+              }
+              let now = clock_monotonic_us() / 1000L
+              if n == 2 && got_ack_at > 0L && now - got_ack_at > FWR_PING_MS * 3L { break }
+              if n == 3 && refused.load() > 0 && seen_after_refusal.load() > 0 { break }
+            }
+            tcp_close(w, cfd)
+            return
+          }
+          if target == "/open-apis/auth/v3/tenant_access_token/internal" {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"tenant_access_token\":\"t-1\",\"expire\":7200}")
+          } else if target == "/open-apis/bot/v3/info" {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"bot\":{\"open_id\":\"ou_bot\"}}")
+          } else if target == "/callback/ws/endpoint" {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"URL\":\"ws://127.0.0.1:" + port.to_string() + "/ws?device_id=1&service_id=77\"}}")
+          } else if target.starts_with("/open-apis/im/v1/messages?") {
+            let q = target.slice(target.index_of("?") + 1, target.length())
+            let mut start = ""
+            for kv in q.split("&") { if kv.starts_with("start_time=") { start = kv.slice(11, kv.length()) } }
+            let g = starts.lock()
+            g.push(start)
+            starts.unlock()
+            let items = [fwr_item("om_old", FWR_T0 - 10000L, "old"), fwr_item("om_parts", FWR_T0, "hi"), fwr_item("om_missed1", FWR_T0 + 1000L, "one"), fwr_item("om_missed2", FWR_T0 + 2000L, "two")]
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"has_more\":false,\"items\":[" + items.join(",") + "]}}")
+          } else if target.starts_with("/open-apis/contact/v3/users/") {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{\"user\":{\"name\":\"Ada\"}}}")
+          } else {
+            w7b_http_send(w, cfd, 200, "{\"code\":0,\"data\":{}}")
+          }
+          tcp_close(w, cfd)
+        })
+      }
+    })
+
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      let stop = host_runtime::CancelToken::new()
+      let inbound : Channel[host_connects::ConnectInboundEvent] = Channel::new(16)
+      let on_change : Channel[Bool] = Channel::new(64)
+      let mut out : Result[Unit, String] = Ok(())
+      let _ = host_connects::with_connects(w, data, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+        scope(w, fn(s2 : Scope) -> Unit {
+          // the sessions actor's word: om_missed2 is not kept the first time it comes
+          spawn(s2, fn() -> Unit {
+            while !host_runtime::cancelled(stop) {
+              match inbound.recv_timeout(50L) {
+                Ok(Some(ev)) => {
+                  let take = !(ev.message_ts == "om_missed2" && refused.fetch_add(1) == 0)
+                  if !take {
+                    // (what the file says once that refusal settled the run)
+                    spawn(s2, fn() -> Unit {
+                      // (held at or below T0 while the run reads; it settles below the refused one as the run ends)
+                      let _ = fwr_until(w, 5000, fn() -> Bool { fwr_seen_now(data) > FWR_T0 })
+                      seen_after_refusal.store((fwr_seen_now(data) - FWR_T0 + 1L).to_int())
+                    })
+                  }
+                  let g = heard.lock()
+                  g.push(ev.message_ts + (if take { "" } else { "!" }))
+                  heard.unlock()
+                  match ev.ack { Some(ch) => { let _ = ch.send(take) }; None => () }
+                }
+                Ok(None) => break
+                Err(_) => ()
+              }
+            }
+          })
+          let c = cfgs[0]
+          let hh = h.clone()
+          spawn(s2, fn() -> Unit {
+            host_connects::run_feishu_worker(w, data, move c, move hh, inbound, on_change, stop, ping_ms=FWR_PING_MS, stale_ms=FWR_STALE_MS)
+          })
+          spawn(s2, fn() -> Unit { while !host_runtime::cancelled(stop) { let _ = on_change.recv_timeout(50L) } })
+          let reached = fwr_until(w, 15000, fn() -> Bool { conns.load() >= 4 && fwr_seen_now(data) == FWR_T0 + 2000L })
+          out = (fn() -> Result[Unit, String] {
+            if first_ping.load() != 1 || first_ws_ping.load() != 1 { return Err("first connection: Feishu ping on service 77 and a WebSocket ping, got " + first_ping.load().to_string() + "/" + first_ws_ping.load().to_string()) }
+            let fm = first_ms.load().to_int64()
+            if fm < FWR_STALE_MS - 50L || fm > FWR_STALE_MS + 2000L { return Err("a quiet socket let go after stale_ms, got " + fm.to_string() + " ms") }
+            let a = fwr_snapshot(acks)
+            if a.length() != 1 || !a[0].starts_with("{\"code\":200}") || !a[0].ends_with("|msg-parts") { return Err("parts answered once, got " + a.length().to_string() + ": " + a.join(" ; ")) }
+            let hd = fwr_snapshot(heard)
+            let count = fn(id : String) -> Int { let mut k = 0; for x in hd { if x == id { k = k + 1 } }; k }
+            // (om_parts comes live once; a catch-up begun as it was being taken may read it again, which the store
+            // keeps once by its id, as Node's does: only what is before every position held is never read again)
+            if count("om_parts") < 1 || count("om_old") != 0 { return Err("om_parts heard, om_old (before every position) never, got: " + hd.join(",")) }
+            if count("om_missed2!") != 1 || count("om_missed2") < 1 || count("om_missed1") < 1 { return Err("missed ones read again, the refused one once more: " + hd.join(",")) }
+            let st = fwr_snapshot(starts)
+            // (read from the position kept: om_parts' own, or just before it for a run begun while it was held)
+            let ok_start = fn(x : String) -> Bool { x == (FWR_T0 / 1000L).to_string() || x == ((FWR_T0 - 1L) / 1000L).to_string() }
+            let mut starts_ok = st.length() >= 2
+            for x in st { if !ok_start(x) { starts_ok = false } }
+            if !starts_ok { return Err("read again from the position kept, got start_time " + st.join(",")) }
+            // after the refusal: below the refused message, never past it
+            let after = seen_after_refusal.load().to_int64() + FWR_T0 - 1L
+            if after >= FWR_T0 + 1999L || after < FWR_T0 { return Err("a message not kept holds the position, got " + after.to_string()) }
+            if !reached { return Err("kept at last: position " + fwr_seen_now(data).to_string() + ", connections " + conns.load().to_string()) }
+            Ok(())
+          })()
+          host_runtime::cancel(stop)
+        })
+      })
+      out
+    })()
+    let _ = outcome.send(res)
+    done.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    if wake >= 0 { tcp_close(w, wake) }
+    tcp_close(w, lfd)
+  })
+  let _ = unsetenv("STILLFAIL_FEISHU_API".as_cstr())
+  let _ = host_upkeep::remove_tree_under_root(base, data)
+  outcome.recv().unwrap_or(Err("no feishu ws reliability outcome"))
+}

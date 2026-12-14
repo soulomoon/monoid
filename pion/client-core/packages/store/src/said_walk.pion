@@ -1,0 +1,368 @@
+// Walk the same messages that search_listed_messages reads, but give the app a turn between batches. The unique
+// (station, thread, seq) index exists even while the optional indexes are still being built. Keep only the best
+// matches across batches. Read their text, chat and entry again before showing them.
+import "base_codec"
+import "shell"
+import "sql"
+
+/// Whether row `s` of `said` has the words and a listed chat (`?4` exact words, `?5` words of an `i`/`k`, `?6`
+/// character groups, `?7` the chat left out), as `search_listed_messages` finds it.
+fn said_match_sql(extra_where : String, exact_count : Int, needs_post : Bool, non_ascii_only : Bool, has_char_groups : Bool) -> String {
+  // With one exact word SQLite can extract it once, outside the loop over messages.
+  let exact = match exact_count {
+    0 => ""
+    1 => " AND instr(lower(s.text), json_extract(?4, '$[0]')) > 0"
+    _ => " AND NOT EXISTS (SELECT 1 FROM json_each(?4) WHERE instr(lower(s.text), value) = 0)"
+  }
+  "s.thread > 0" + exact +
+  (if needs_post {
+    " AND NOT EXISTS (SELECT 1 FROM json_each(?5) WHERE instr(lower(s.text), value) = 0" +
+    " AND (instr(value, 'k') = 0 OR instr(s.text, char(8490)) = 0)" +
+    " AND (instr(value, 'i') = 0 OR instr(s.text, char(304)) = 0))"
+  } else {
+    ""
+  }) +
+  (if has_char_groups {
+    " AND NOT EXISTS (SELECT 1 FROM json_each(?6) AS grp WHERE NOT EXISTS (SELECT 1 FROM json_each(grp.value) AS ch WHERE instr(s.text, ch.value) > 0))"
+  } else {
+    ""
+  }) +
+  (if non_ascii_only { " AND length(CAST(s.text AS BLOB)) > length(s.text)" } else { "" }) +
+  " AND EXISTS (SELECT 1 FROM chat AS c WHERE c.station = s.station AND c.archived = 0 AND c.thread = s.thread" +
+  " AND coalesce(json_extract(c.json, '$.pending'), 0) <> 1 AND " + search_chat_excluded("c", "?7") + extra_where + ")"
+}
+
+/// Read a station in index order. The inner LIMIT bounds the raw messages, before any matching. A full
+/// batch also returns its last key from the covering index, marked with a NULL id. With the time index a
+/// strict (at, seq) seek cannot continue a tie or read NULL times. Mark these cases for the unique index.
+fn sql_said_part_with(match_sql : String, with_text : Bool, recent : Bool, continued : Bool = false) -> String {
+  let seek = if recent {
+    " FROM said AS s INDEXED BY said_station_at WHERE s.station = ?1" +
+    (if continued { " AND (s.at, s.seq) < (?2, ?3)" } else { "" }) +
+    " ORDER BY s.at DESC, s.seq DESC, s.id ASC"
+  } else {
+    " FROM said AS s WHERE s.station = ?1 AND s.thread > 0 AND (s.thread, s.seq) < (?2, ?3) ORDER BY s.thread DESC, s.seq DESC"
+  }
+  let marker = if recent {
+    // A short continuation is complete only if this station has no rows without a time.
+    let missing = if continued {
+      " UNION ALL SELECT NULL, NULL, NULL WHERE EXISTS (SELECT 1 FROM said INDEXED BY said_station_at WHERE station = ?1 AND at IS NULL) LIMIT 1"
+    } else {
+      ""
+    }
+    "SELECT EXISTS (SELECT 1 FROM said AS t INDEXED BY said_station_at WHERE t.station = ?1 AND t.at = tail.at AND t.seq = tail.seq AND t.id > tail.id)," +
+    " tail.seq, tail.at, NULL, NULL FROM (SELECT * FROM (SELECT s.at, s.seq, s.id" + seek + " LIMIT 1 OFFSET (?8 - 1))" + missing + ") AS tail"
+  } else {
+    "SELECT tail.thread, tail.seq, NULL, NULL, NULL FROM (SELECT s.thread, s.seq" + seek + " LIMIT 1 OFFSET (?8 - 1)) AS tail" +
+    " WHERE EXISTS (SELECT 1 FROM said AS older WHERE older.station = ?1 AND older.thread > 0 AND (older.thread, older.seq) < (tail.thread, tail.seq))"
+  }
+  sql_said_part_head() + (if with_text { "s.text" } else { "NULL" }) + " FROM (SELECT s.station, s.thread, s.seq, s.at, s.id, s.text" +
+  seek + " LIMIT ?8) AS s WHERE (?9 IS NULL OR s.at >= ?9) AND " + match_sql +
+  (if with_text { "" } else { " ORDER BY s.at DESC, s.seq DESC, s.id ASC LIMIT ?10" }) + ") UNION ALL " + marker
+}
+
+/// What was found read again as it is now by its key (`?1`, `[[station, thread, seq], …]`): gone, or no longer
+/// matching (an edit since its part was read), it is left out; else its time and text as they are now.
+fn sql_said_again_with(match_sql : String) -> String {
+  sql_said_again_head() + match_sql + " THEN s.text END FROM json_each(?1) AS j CROSS JOIN said AS s ON" +
+  " s.station = json_extract(j.value, '$[0]') AND s.thread = json_extract(j.value, '$[1]') AND s.seq = json_extract(j.value, '$[2]')"
+}
+
+/// What the statement reading again what was found begins with.
+pub fn sql_said_again_head() -> String {
+  "SELECT CAST(j.key AS INTEGER), s.at, s.id, CASE WHEN "
+}
+
+/// What every part's statement begins with (a database's double knows them by it).
+pub fn sql_said_part_head() -> String {
+  "SELECT * FROM (SELECT s.thread, s.seq, s.at, s.id, "
+}
+
+/// One past the largest Int thread, so the first strict seek includes even the largest (thread, seq).
+let SAID_START : Int64 = 2147483648L
+
+/// A search of what was said walked in parts: where it is, and the best it found so far.
+pub struct SaidWalk {
+  stations : Array[String]
+  exact_j : base_codec::Json
+  ik_j : base_codec::Json
+  groups_j : base_codec::Json
+  exclude : String
+  exclude_led : Bool
+  post_filter : Option[(String) -> Bool]
+  limit : Int
+  part_sql : String
+  recent_sql : String
+  earlier_sql : String
+  again_sql : String
+  /// The station walked now (its index in `stations`), and the last `(thread, seq)` of it read.
+  mut station_at : Int
+  mut before_thread : Int64
+  mut before_seq : Int
+  mut time_index : Option[Bool]
+  mut fallback : Bool
+  mut before_at : Option[Int64]
+  /// Hold this station apart until its time walk is complete. A fallback starts the station over.
+  prefix : Array[(String, Int, Int, Option[Int64], String, Int64)]
+  /// The best `limit` found, best first.
+  top : Array[(String, Int, Int, Option[Int64], String, Int64)]
+  /// The rows handed back and the parts walked so far (what a test counts).
+  pub mut handed : Int
+  pub mut parts : Int
+}
+
+/// A walk of `stations` for `words` (as `search_listed_messages` takes them), finding the best `limit`. Reads nothing.
+pub fn said_walk(
+  stations : Array[String], words : Array[String], exclude : String, limit : Int,
+  exclude_led : Bool = false,
+  post_filter : Option[(String) -> Bool] = None,
+  char_groups : Array[Array[String]] = [],
+) -> SaidWalk {
+  let terms = said_terms(words, post_filter.is_some())
+  let unique : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  if words.length() > 0 && limit > 0 {
+    for st in stations {
+      if seen.get(st).is_none() {
+        seen.set(st, true)
+        unique.push(st)
+      }
+    }
+  }
+  let has_groups = terms.needs_post && terms.unicode_cased && char_groups.length() > 0
+  let extra_where = if exclude_led { " AND json_type(c.json, '$.opener.led') IS NOT 'true'" } else { "" }
+  let match_sql = said_match_sql(extra_where, terms.exact.length(), terms.needs_post, terms.needs_post && terms.unicode_cased, has_groups)
+  SaidWalk::{
+    stations: unique,
+    exact_j: search_words_json(terms.exact),
+    ik_j: search_words_json(terms.ik),
+    groups_j: if has_groups { search_char_groups_json(char_groups) } else { base_codec::json_str("[]") },
+    exclude, exclude_led,
+    post_filter: if terms.needs_post { post_filter } else { None },
+    limit,
+    part_sql: sql_said_part_with(match_sql, terms.needs_post, false),
+    recent_sql: sql_said_part_with(match_sql, terms.needs_post, true),
+    earlier_sql: sql_said_part_with(match_sql, terms.needs_post, true, continued=true),
+    again_sql: sql_said_again_with(match_sql),
+    station_at: 0, before_thread: SAID_START, before_seq: 0,
+    time_index: None, fallback: false, before_at: None, prefix: [],
+    top: [], handed: 0, parts: 0,
+  }
+}
+
+/// The same search begun again from its start: nothing found, nothing read.
+pub fn SaidWalk::fresh(self : SaidWalk) -> SaidWalk {
+  SaidWalk::{
+    stations: self.stations, exact_j: self.exact_j, ik_j: self.ik_j, groups_j: self.groups_j,
+    exclude: self.exclude, exclude_led: self.exclude_led, post_filter: self.post_filter,
+    limit: self.limit, part_sql: self.part_sql, recent_sql: self.recent_sql, earlier_sql: self.earlier_sql, again_sql: self.again_sql,
+    station_at: 0, before_thread: SAID_START, before_seq: 0,
+    time_index: None, fallback: false, before_at: None, prefix: [],
+    top: [], handed: 0, parts: 0,
+  }
+}
+
+/// Whether every station has supplied its best matches.
+pub fn SaidWalk::done(self : SaidWalk) -> Bool {
+  self.station_at >= self.stations.length()
+}
+
+/// Read one part: at most `rows` rows of the station walked now. Whether the walk is done.
+pub fn SaidWalk::step(self : SaidWalk, db : sql::Sql, rows : Int) -> sql::SqlResult[Bool] {
+  if rows <= 0 {
+    return sql::SqlResult::Err(shell::ShellError::{ message: "invalid search batch size" })
+  }
+  if self.done() {
+    return sql::SqlResult::Ok(true)
+  }
+  let station = self.stations[self.station_at]
+  // Check once per walk. Without the index the same ORDER BY could sort the entire station.
+  if self.time_index.is_none() {
+    self.time_index = Some(ss_has_index(db, "said_station_at"))
+  }
+  let recent = self.time_index.unwrap_or(false) && !self.fallback
+  let top = self.top
+  let floor = if !recent && top.length() >= self.limit {
+    match top[top.length() - 1].3 {
+      Some(at) => base_codec::json_int64(at)
+      None => base_codec::json_null()
+    }
+  } else {
+    base_codec::json_null()
+  }
+  let params = [
+    base_codec::json_str(station), base_codec::json_int64(self.before_at.unwrap_or(self.before_thread)), base_codec::json_int(self.before_seq),
+    self.exact_j, self.ik_j, self.groups_j, base_codec::json_str(self.exclude), base_codec::json_int(rows), floor,
+  ]
+  if self.post_filter.is_none() {
+    params.push(base_codec::json_int(self.limit))
+  }
+  let stmt = if !recent { self.part_sql } else if self.before_at.is_some() { self.earlier_sql } else { self.recent_sql }
+  let got = match db.all(stmt, params=params) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(r) => r
+  }
+  self.parts += 1
+  self.handed += got.length()
+  // (in no order said: the part's last row is the one with no id)
+  let mut next : Option[(Int64, Int)] = None
+  let prefix = self.prefix
+  for r in got {
+    match sql::col_opt_int64(r, 3) {
+      None => {
+        if recent {
+          match sql::col_opt_int64(r, 2) {
+            Some(at) if sql::col_int(r, 0) == 0 => next = Some((at, sql::col_int(r, 1)))
+            _ => self.fallback = true
+          }
+        } else {
+          next = Some((sql::col_int64(r, 0), sql::col_int(r, 1)))
+        }
+      }
+      Some(id) => {
+        // (its text only where it is looked at again: else read with those shown as the walk ends)
+        let ok = match self.post_filter {
+          Some(f) => f(sql::col_text(r, 4))
+          None => true
+        }
+        if ok {
+          let hit = (station, sql::col_int(r, 0), sql::col_int(r, 1), sql::col_opt_int64(r, 2), "", id)
+          if recent {
+            // An edit can move a message back across a page boundary.
+            let mut seen = false
+            for m in prefix {
+              if m.1 == hit.1 && m.2 == hit.2 { seen = true; break }
+            }
+            if !seen {
+              keep_said(prefix, self.limit, hit)
+            }
+          } else {
+            keep_said(top, self.limit, hit)
+          }
+        }
+      }
+    }
+  }
+  if recent {
+    if prefix.length() < self.limit {
+      if self.fallback {
+        prefix.clear()
+        self.before_at = None
+        self.before_seq = 0
+        return sql::SqlResult::Ok(false)
+      }
+      match next {
+        Some((at, seq)) => {
+          self.before_at = Some(at)
+          self.before_seq = seq
+          return sql::SqlResult::Ok(false)
+        }
+        None => ()
+      }
+    }
+    for hit in prefix {
+      keep_said(top, self.limit, hit)
+    }
+    prefix.clear()
+  } else {
+    match next {
+      Some((thread, seq)) => {
+        self.before_thread = thread
+        self.before_seq = seq
+        return sql::SqlResult::Ok(false)
+      }
+      None => ()
+    }
+  }
+  self.station_at += 1
+  self.before_thread = SAID_START
+  self.before_seq = 0
+  self.before_at = None
+  self.fallback = false
+  sql::SqlResult::Ok(self.done())
+}
+
+/// `hit` among the best `limit`, if it is one of them.
+fn keep_said(
+  top : Array[(String, Int, Int, Option[Int64], String, Int64)], limit : Int,
+  hit : (String, Int, Int, Option[Int64], String, Int64),
+) -> Unit {
+  if top.length() >= limit && !candidate_better(hit, top[top.length() - 1]) {
+    return
+  }
+  let mut i = top.length()
+  top.push(hit)
+  while i > 0 && candidate_better(hit, top[i - 1]) {
+    top[i] = top[i - 1]
+    i -= 1
+  }
+  top[i] = hit
+  if top.length() > limit {
+    let _ = top.pop()
+  }
+}
+
+/// The messages found, best first, each read again as it is now (its row and text: one edited or gone since its part
+/// was read is left out, its walk's page walked again as the entries' change says), with its listed chat and entry
+/// as they are now (read for these alone).
+pub fn SaidWalk::finish(self : SaidWalk, db : sql::Sql) -> sql::SqlResult[Array[ListedMessage]] {
+  self.again(db, self.top)
+}
+
+/// Messages shown before (`shown`, best first) read again as they are now, by their key alone: those gone, edited so
+/// as to no longer have the words, or whose chat is no longer listed left out, the rest as they are now. Never more
+/// than were shown are read.
+pub fn SaidWalk::recheck(self : SaidWalk, db : sql::Sql, shown : Array[ListedMessage]) -> sql::SqlResult[Array[ListedMessage]] {
+  let keys : Array[(String, Int, Int, Option[Int64], String, Int64)] = []
+  for m in shown {
+    keys.push((m.station, m.thread, m.seq, m.at, "", 0L))
+  }
+  self.again(db, keys)
+}
+
+fn SaidWalk::again(
+  self : SaidWalk, db : sql::Sql, found : Array[(String, Int, Int, Option[Int64], String, Int64)],
+) -> sql::SqlResult[Array[ListedMessage]] {
+  if found.length() == 0 {
+    return sql::SqlResult::Ok([])
+  }
+  let keys : Array[base_codec::Json] = []
+  for m in found {
+    keys.push(base_codec::json_arr([base_codec::json_str(m.0), base_codec::json_int(m.1), base_codec::json_int(m.2)]))
+  }
+  let rows = match db.all(self.again_sql, params=[
+    base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(keys))), base_codec::json_null(), base_codec::json_null(),
+    self.exact_j, self.ik_j, self.groups_j, base_codec::json_str(self.exclude),
+  ]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(r) => r
+  }
+  let now : Array[(String, Int, Int, Option[Int64], String, Int64)] = []
+  for r in rows {
+    let idx = sql::col_int(r, 0)
+    if idx < 0 || idx >= found.length() {
+      continue
+    }
+    let m = found[idx]
+    match sql::col_opt_text(r, 3) {
+      Some(text) => {
+        let ok = match self.post_filter {
+          Some(f) => f(text)
+          None => true
+        }
+        if ok {
+          let hit = (m.0, m.1, m.2, sql::col_opt_int64(r, 1), text, sql::col_int64(r, 2))
+          let mut i = now.length()
+          now.push(hit)
+          while i > 0 && candidate_better(hit, now[i - 1]) {
+            now[i] = now[i - 1]
+            i -= 1
+          }
+          now[i] = hit
+        }
+      }
+      None => ()
+    }
+  }
+  hydrate_listed_matched(db, now, self.exclude, self.exclude_led, self.limit)
+}

@@ -1,5 +1,6 @@
 // Reuse the TypeScript core's device/verified table. Disk reads happen before
-// the account is mounted. Checks consult memory and queue writes for a later turn.
+// the account is mounted. Checks consult memory and queue writes for a later turn. The table keeps at most
+// `vault_core::verified_kept_most` verdicts, the oldest written let go first (`verified.ts` `boundedKept`).
 import "base_codec"
 import "effect"
 import "shell"
@@ -9,6 +10,27 @@ import "vault_core"
 let vault_verified_storage_key : String = "device/verified"
 
 fn vault_host_verify(sh : shell::Shell, alg : String, key : Bytes, sig : Bytes, msg : Bytes) -> Option[Bool] {
+  if alg == "ML-DSA-87" {
+    return match sh.ask("crypto.mldsa87Verify", base_codec::json_obj([
+      ("publicKey", base_codec::json_str(base_codec::hex_encode(key))),
+      ("signature", base_codec::json_str(base_codec::hex_encode(sig))),
+      ("message", base_codec::json_str(base_codec::hex_encode(msg))),
+    ])) {
+      shell::AskResult::Ok(base_codec::Json::Obj(fields)) => {
+        let mut found : Option[Bool] = None
+        for f in fields {
+          if f.0 == "ok" {
+            match f.1 {
+              base_codec::Json::Bool(ok) => found = Some(ok)
+              _ => ()
+            }
+          }
+        }
+        found
+      }
+      _ => None
+    }
+  }
   match sh.ask("crypto.verify", base_codec::json_obj([
     ("alg", base_codec::json_str(alg)),
     ("key", base_codec::json_str(base_codec::hex_encode(key))),
@@ -22,16 +44,18 @@ fn vault_host_verify(sh : shell::Shell, alg : String, key : Bytes, sig : Bytes, 
 
 struct VaultVerifiedStorage {
   entries : Map[String, base_codec::Json]
+  order : vault_core::KeptOrder
   mut queued : Bool
 }
 
 fn vault_verified_store(sh : shell::Shell, tables : DeviceWrites, read : StorageRead) -> Option[vault_core::VerifiedKept] {
-  let store = VaultVerifiedStorage::{ entries: Map::new(), queued: false }
+  let store = VaultVerifiedStorage::{ entries: Map::new(), order: vault_core::KeptOrder::new(vault_core::verified_kept_most), queued: false }
   match read {
     StorageRead::Absent => ()
     StorageRead::Found(base_codec::Json::Obj(entries)) => {
       for entry in entries {
         store.entries.set(entry.0, entry.1)
+        store.order.read(entry.0)
       }
     }
     _ => return None
@@ -45,12 +69,15 @@ fn vault_verified_store(sh : shell::Shell, tables : DeviceWrites, read : Storage
     },
     put: fn(key : String, ok : Bool) -> Unit {
       store.entries.set(key, base_codec::json_bool(ok))
+      for gone in store.order.written(key) {
+        store.entries.remove(gone)
+      }
       if store.queued { return }
       store.queued = true
       let _ = sh.rt.fork_quiet_named("vault verification cache write", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
         store.queued = false
         let entries : Array[(String, base_codec::Json)] = []
-        for id in store.entries.keys() {
+        for id in store.order.kept() {
           match store.entries.get(id) {
             Some(value) => entries.push((id, value))
             None => ()
@@ -63,6 +90,58 @@ fn vault_verified_store(sh : shell::Shell, tables : DeviceWrites, read : Storage
   })
 }
 
+fn kem_json_hex_field(fields : Array[(String, base_codec::Json)], name : String) -> Option[Bytes] {
+  for f in fields {
+    if f.0 == name {
+      return match f.1 {
+        base_codec::Json::Str(h) => base_codec::hex_decode(h)
+        _ => None
+      }
+    }
+  }
+  None
+}
+
+fn vault_host_kem(sh : shell::Shell) -> vault_core::HostKem {
+  vault_core::HostKem::{
+    public_of: fn(seed : Bytes) -> Option[Bytes] {
+      match sh.ask("crypto.mlkem768Public", base_codec::json_obj([
+        ("seed", base_codec::json_str(base_codec::hex_encode(seed))),
+      ])) {
+        shell::AskResult::Ok(base_codec::Json::Obj(fields)) => kem_json_hex_field(fields, "publicKey")
+        _ => None
+      }
+    },
+    encapsulate: fn(ek : Bytes, coins : Option[Bytes]) -> Option[(Bytes, Bytes)] {
+      let args : Array[(String, base_codec::Json)] = [
+        ("publicKey", base_codec::json_str(base_codec::hex_encode(ek))),
+      ]
+      match coins {
+        Some(c) => args.push(("coins", base_codec::json_str(base_codec::hex_encode(c))))
+        None => ()
+      }
+      match sh.ask("crypto.mlkem768Encapsulate", base_codec::json_obj(args)) {
+        shell::AskResult::Ok(base_codec::Json::Obj(fields)) => {
+          match (kem_json_hex_field(fields, "ciphertext"), kem_json_hex_field(fields, "sharedSecret")) {
+            (Some(ct), Some(ss)) => Some((ct, ss))
+            _ => None
+          }
+        }
+        _ => None
+      }
+    },
+    decapsulate: fn(seed : Bytes, ct : Bytes) -> Option[Bytes] {
+      match sh.ask("crypto.mlkem768Decapsulate", base_codec::json_obj([
+        ("seed", base_codec::json_str(base_codec::hex_encode(seed))),
+        ("ciphertext", base_codec::json_str(base_codec::hex_encode(ct))),
+      ])) {
+        shell::AskResult::Ok(base_codec::Json::Obj(fields)) => kem_json_hex_field(fields, "sharedSecret")
+        _ => None
+      }
+    },
+  }
+}
+
 /// The one strict cache handed to `core`, and returned for every other account's core signed in here
 /// (`account_slots.pion`).
 fn wire_vault_verification(core : sync::ClientCore, sh : shell::Shell, tables : DeviceWrites, read : StorageRead) -> Option[vault_core::VerifiedKept] {
@@ -70,5 +149,6 @@ fn wire_vault_verification(core : sync::ClientCore, sh : shell::Shell, tables : 
   core.set_vault_verification(store, vault_core::HostCheck::{
     check: fn(alg : String, key : Bytes, sig : Bytes, msg : Bytes) -> Option[Bool] { vault_host_verify(sh, alg, key, sig, msg) },
   })
+  core.set_vault_kem(Some(vault_host_kem(sh)))
   store
 }

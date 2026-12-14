@@ -18,8 +18,8 @@ const server = net.createServer((c) => {
     for (let at; (at = pending.indexOf("\n")) >= 0; ) {
       const asked = JSON.parse(pending.slice(0, at));
       pending = pending.slice(at + 1);
-      fs.appendFileSync(path.join(data, "front-asks"), `${asked.op}\n`);
       c.write(JSON.stringify({ id: asked.id, error: `no operation ${asked.op}` }) + "\n");
+      fs.appendFileSync(path.join(data, "front-asks"), `${asked.op}\n`);
     }
   });
   c.on("error", () => {});

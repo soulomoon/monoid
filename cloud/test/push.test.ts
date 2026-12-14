@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { exportPKCS8, generateKeyPair, jwtVerify } from "jose";
 import { harness, type OutboundRequest } from "./harness.ts";
+import { signer } from "./lock-signer.ts";
 import { line, noticeBody, noticeBodyFor, shown, showsOf } from "../src/noticeText.ts";
 import { encrypt, fromB64url, senderKeys, toB64url, vapidAuthorization } from "../src/webpush.ts";
 
@@ -628,6 +629,78 @@ test("profile login failure notices reach only workspace managers and open profi
     assert.equal(payload.station, station.id);
     assert.equal(payload.at, "1790000000001");
     assert.equal("session" in payload, false, "profile push omits session so Android skips notice.bring");
+  } finally {
+    await h.close();
+  }
+});
+
+test("a safe-mode newcomer's request to be let in reaches the workspace's owners and admins at most every ten minutes a person, and an owner's word that they are there reaches the newcomer", async () => {
+  assert.equal(shown(showsOf({ kinds: { wait: false }, preview: true }), "approve"), false, "approvals go with what waits on the person");
+  assert.equal(noticeBodyFor(showsOf({ kinds: {}, preview: false }), "approve", "Bob", undefined, "en", "cloud.notice.approveAsk"), "Waiting for you", "with its preview off, the name not said");
+  const vapid = await vapidKeys();
+  const services = pushServices();
+  const h = await harness({ vapid, push: services.answer });
+  try {
+    const { id, aliceTokens, bobTokens } = await workspace(h);
+    const [aliceUa, bobUa] = [await browser(), await browser()];
+    const [aliceEp, bobEp] = ["https://push.example/alice-owner", "https://push.example/bob-newcomer"];
+    assert.equal((await register(h, aliceTokens, "POST", { kind: "web", endpoint: aliceEp, keys: { p256dh: aliceUa.p256dh, auth: aliceUa.auth }, preview: true, kinds: {}, lang: "zh" })).status, 204);
+    assert.equal((await register(h, bobTokens, "POST", { kind: "web", endpoint: bobEp, keys: { p256dh: bobUa.p256dh, auth: bobUa.auth }, preview: true, kinds: {}, lang: "en" })).status, 204);
+    const bob = h.as(bobTokens);
+    const alice = h.as(aliceTokens);
+    const base = "ab".repeat(32);
+    const ask = (b: string, label: string) => bob("POST", `/v1/workspaces/${id}/lock/requests`, { base: b, kind: "app", label });
+    // Not in safe mode: listed, nobody pushed to.
+    assert.equal(((await (await ask(base, "Bob's Mac")).json()) as any).notified, 0);
+    assert.equal(services.to(aliceEp).length, 0);
+    const owner = signer("alice");
+    const genesis = await owner.genesis(id);
+    assert.equal((await alice("POST", `/v1/workspaces/${id}/lock`, { entries: [genesis] })).status, 200);
+    const asked = (await (await ask(base, "Bob's Mac")).json()) as any;
+    // (what the answer says is what it said before, and how many were told: never anyone's push registration)
+    assert.deepEqual(Object.keys(asked).sort(), ["base", "code", "created_at", "email", "endpoints", "kind", "label", "notified", "sign_key", "sub"]);
+    assert.equal(asked.notified, 1);
+    assert.equal(services.to(bobEp).length, 0, "the asker is not pushed to");
+    const [push] = services.to(aliceEp);
+    assert.ok(push);
+    const payload = JSON.parse(await decrypt(push.body, aliceUa));
+    assert.equal(payload.kind, "approve");
+    assert.equal(payload.title, "Home");
+    assert.match(payload.body, /^Name of bob 正在等待批准新设备/);
+    assert.equal(payload.url, `/w/${id}/security`);
+    // Asked again soon, of this device or one made up: listed anew, nobody pushed to again (by person, never by device).
+    for (const again of [await (await ask(base, "Bob's Mac")).json(), await (await ask("ef".repeat(32), "Another")).json()] as any[]) {
+      assert.equal(again.notified, 0);
+      assert.equal(again.cooled, true, "told a moment ago, said so");
+      assert.deepEqual(Object.keys(again).sort(), ["base", "code", "cooled", "created_at", "email", "endpoints", "kind", "label", "notified", "sign_key", "sub"]);
+    }
+    assert.equal(services.to(aliceEp).length, 1);
+    // Bob, a member, cannot say he is there to let someone in; Alice can, and Bob hears it, and reads it of the list.
+    assert.equal((await bob("POST", `/v1/workspaces/${id}/lock/requests/${base}/ready`)).status, 403);
+    assert.equal((await alice("POST", `/v1/workspaces/${id}/lock/requests/${"cd".repeat(32)}/ready`)).status, 404);
+    assert.deepEqual(await (await alice("POST", `/v1/workspaces/${id}/lock/requests/${base}/ready`)).json(), { sent: 1, noted: true });
+    const ready = JSON.parse(await decrypt(services.to(bobEp)[0]!.body, bobUa));
+    assert.equal(ready.kind, "approve");
+    assert.match(ready.body, /is online now/);
+    assert.equal(ready.url, `/w/${id}/security`);
+    const own = ((await (await bob("GET", `/v1/workspaces/${id}/lock/requests`)).json()) as any).requests.find((r: any) => r.base === base);
+    assert.equal(own.ready_by, "Name of alice");
+    assert.equal(typeof own.ready_at, "number");
+    // Said again within the minute: noted and told its page again, pushed nobody.
+    assert.deepEqual(await (await alice("POST", `/v1/workspaces/${id}/lock/requests/${base}/ready`)).json(), { sent: 0, noted: true, cooled: true }, "pushed once a minute at most");
+    assert.equal(services.to(bobEp).length, 1);
+    // Bob's same device asks again: Alex's word kept for him; never for another person's device.
+    await ask(base, "Bob's Mac");
+    const kept = ((await (await bob("GET", `/v1/workspaces/${id}/lock/requests`)).json()) as any).requests.find((r: any) => r.base === base);
+    assert.equal(kept.ready_by, "Name of alice", "a person asking again keeps the word they were given");
+    // Taken out of the list as before.
+    assert.equal((await alice("DELETE", `/v1/workspaces/${id}/lock/requests/${base}`)).status, 200);
+    // Safe mode turned off: nothing told either way.
+    assert.equal((await alice("POST", `/v1/workspaces/${id}/lock`, { entries: [genesis, await owner.entry(id, genesis, "disable", {})] })).status, 200);
+    const late = (await (await ask("12".repeat(32), "Late")).json()) as any;
+    assert.equal(late.notified, 0);
+    assert.equal(late.cooled, undefined, "nothing told, not a wait");
+    assert.deepEqual(await (await alice("POST", `/v1/workspaces/${id}/lock/requests/${"12".repeat(32)}/ready`)).json(), { sent: 0, noted: false });
   } finally {
     await h.close();
   }

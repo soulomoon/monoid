@@ -1,0 +1,245 @@
+import "base_codec"
+import "station_common"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn archive_bundle_keys(objects : Map[String,Bytes]) -> Array[String] {
+  let keys : Array[String] = []
+  for key in objects.keys() { if key.contains("/objects/bundle/") { keys.push(key) } }
+  keys
+}
+
+// Read the old snapshot before a new seal can replace it.
+test "backup removal: a shared picture keeps its bytes after the author leaves" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let cloud = rig.cloud()
+  let (_, old_path, _) = rig.add_archived("s1",1L,1000L,"rt-1")
+  let (_, _, workspace) = rig.add_archived("s2",2L,1000L,"rt-2")
+  cb_run(db,"UPDATE sessions SET conv='s1'")
+  cb_run(db,"UPDATE threads SET home='s1' WHERE id=1")
+  cb_run(db,"INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s2','cl',2)")
+  cb_run(db,"UPDATE entries SET attachments='[{\"path\":\""+old_path+"\",\"name\":\"image.png\"}]' WHERE thread=1 AND n=2")
+  let now = 1000L+14L*CLOUD_DAY_MS
+  rig.now_ref[0]=now
+  debug_assert(live_ok(cloud.upkeep(db,now)).sealed==1,"sealed shared conversation")
+  debug_assert(live_ok(cloud.evict_now(db,"s1")),"move the conversation to the archive")
+  live_ok(cloud_bring_back(rig.root,CA_ORIGIN,db,cloud.targets(false),rig.bucket.send("kept"),now,"s1",true,true))
+  let receipt = ca_receipt(rig,"s1")
+  debug_assert(receipt.evicted_at.is_none() && receipt.touched_at==Some(now),"restore before the next live backup")
+  let next = workspace+"/uploads/next.png"
+  let transfer = station_store::UploadTransfer::{ thread:1L,from:old_path,to:next,owner:"s2" }
+  let store = station_store::Store::{ db:db,path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false }
+  let routes = delete_routes(CA_ORIGIN,"ws",[],ca_backup_cfg(true,true,15,"kept"))
+  debug_assert(store.delete_session("s1",routes=Some(routes),transfers=[transfer],now=now).unwrap_or(false),"delete author")
+  debug_assert(live_ok(cloud.drain_delete_queue(db))==1,"publish deletion")
+  live_ok(cloud.compact(db,now,true,receipt.ws))
+  let cat = ca_catalog(cloud,receipt)
+  let m = live_ok(cat.manifest(receipt.manifest_key,ca_catalog_value(cat,receipt.manifest_key)))
+  debug_assert(m.members==["s2"] && m.conversation_key=="s2","only survivor")
+  let src = CloudSource::{client:cat.client,key:cat.key,origin:cat.origin,manifest:m,catalog:Some(cat),reopened:false,replay_owners:[]}
+  let found : Array[String] = []
+  for a in m.attachments {
+    debug_assert(a.session=="s2","no attachment belongs to the deleted member")
+    if a.name=="next.png" {
+      live_ok(src.blob(a,CLOUD_RANGE_BYTES,false,fn(bytes) { found.push(bytes.to_string()); Ok(()) }))
+    }
+  }
+  debug_assert(found.join("")=="a picture","transferred bytes")
+  live_ok(cloud_chat_to(src,cat.ctx(station_replica::cloud_chat_logical(m.archive_id)),CLOUD_RANGE_BYTES,rig.root,"after.jsonl"))
+  let checked : Array[String] = []
+  live_ok(cloud_lines_of(rig.root+"/after.jsonl",fn(line) {
+    if line=="" { return Ok(()) }
+    let row = match base_codec::json_parse(line) { Ok(r) => r; Err(e) => return Err(e) }
+    let r = match base_codec::json_get(row,"r") { Some(v) => v; None => return Err(catalog_bad) }
+    let t = station_common::json_str_field(row,"t").unwrap_or("")
+    if t=="threads" && station_common::json_int64_field(r,"id")==Some(1L) {
+      debug_assert(station_common::json_str_field(r,"home")==Some("s2"),"home now belongs to the survivor")
+      checked.push(t)
+    }
+    if t=="entries" && station_common::json_str_field(r,"author")==Some("s1") {
+      debug_assert(station_common::json_str_field(r,"attachments").unwrap_or("").contains(next),"entry retains its author and the new path")
+      checked.push(t)
+    }
+    Ok(())
+  }))
+  debug_assert(checked==["threads","entries"],"both rows in rewritten chat")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: automatic upkeep compacts another bucket at twenty hours when the first is down" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let backup = ca_backup_cfg(true,true,15,"kept")
+  let other = station_replica::NormalizedS3Target::{..backup.s3[0],id:"other",bucket:"other"}
+  let primary_send = rig.bucket.send("kept")
+  let other_send = rig.bucket.send("other")
+  let mut offline = false
+  let mut refused = 0
+  let archive = CloudArchive::new(CloudArchiveConfig::{..rig.cloud().cfg,
+    backup:fn(){ station_replica::NormalizedBackupConfig::{..backup,s3:[backup.s3[0],other]} },
+    send:fn(method,url,headers,body) {
+      let path = url.split("?")[0]
+      let other_root = "http://127.0.0.1:9000/other"
+      if path==other_root || path.starts_with(other_root+"/") { return other_send(method,url,headers,body) }
+      if offline { refused += 1; return Err("first bucket is offline") }
+      primary_send(method,url,headers,body)
+    },
+  })
+  for i in 1..<7 {
+    let _ = rig.add_archived("s"+i.to_string(),i.to_int64(),1000L,"rt-"+i.to_string())
+  }
+  let now = 1000L+20L*CLOUD_DAY_MS
+  rig.now_ref[0]=now
+  debug_assert(live_ok(archive.upkeep(db,now)).sealed==6,"one wave")
+  let first = rig.bucket.objects
+  let second = rig.bucket.objects_in("other")
+  let primary_packs = archive_bundle_keys(first)
+  let other_packs = archive_bundle_keys(second)
+  debug_assert(primary_packs.length()==1 && other_packs.length()==1,"one mixed bundle per bucket")
+  let routes = delete_routes(CA_ORIGIN,"ws",[],(archive.cfg.backup)())
+  let store = station_store::Store::{db:db,path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false}
+  debug_assert(store.delete_session("s1",routes=Some(routes),now=now).unwrap_or(false),"delete one")
+  debug_assert(live_ok(archive.drain_delete_queue(db))==2,"deletion published in both buckets")
+  rig.now_ref[0]=now+72000000L-1L
+  let _ = live_ok(archive.upkeep(db,rig.now_ref[0]))
+  debug_assert(first.contains(primary_packs[0]) && second.contains(other_packs[0]),"both originals held before twenty hours")
+  offline = true
+  rig.now_ref[0]=now+72000000L
+  let _ = live_ok(archive.upkeep(db,rig.now_ref[0]))
+  debug_assert(refused>0,"the first bucket was tried while offline")
+  debug_assert(first.contains(primary_packs[0]) && !second.contains(other_packs[0]),"the second bucket compacts on time")
+  offline = false
+  let _ = live_ok(archive.upkeep(db,rig.now_ref[0]))
+  debug_assert(!first.contains(primary_packs[0]),"the first bucket compacts after it returns")
+  live_ok(cloud_bring_back(rig.root,CA_ORIGIN,db,[other],other_send,rig.now_ref[0],"s2",true,true))
+  debug_assert(station_sys::read_file_strict(rig.root+"/sessions/thread/s2/workspace/uploads/shot.png").unwrap_or(Bytes::new(0)).to_string()=="a picture","picture back")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: one upkeep publishes twelve chats and restores one from bounded ranges" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let send = rig.bucket.send("kept")
+  let mut catalog_reads = 0
+  let counted = fn(method : String,url : String,h : Map[String,String],body : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+    if method=="GET" && (url.ends_with("/fence.enc") || url.contains("/idx/")) { catalog_reads += 1 }
+    send(method,url,h,body)
+  }
+  let archive = CloudArchive::new(CloudArchiveConfig::{..rig.cloud().cfg,send:counted})
+  let (tr, upload, _) = rig.add_archived("s1",1L,1000L,"rt-1")
+  let history = station_sys::read_file_strict(tr).unwrap_or(Bytes::new(0))
+  debug_assert(history.length()>0,"transcript fixture")
+  for i in 2..<13 {
+    let id = i.to_string()
+    let _ = rig.add_archived("s"+id,i.to_int64(),1000L,"rt-"+id)
+  }
+  let now = 1000L+14L*CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  let result = live_ok(archive.upkeep(db,now))
+  debug_assert(result.sealed==12 && result.evicted==0,"twelve published in one upkeep")
+  let packs = archive_bundle_keys(rig.bucket.objects)
+  let mut index_count = 0
+  for key in rig.bucket.objects.keys() { if key.contains("/idx/") { index_count += 1 } }
+  debug_assert(packs.length()==1 && index_count==2,"one bundle, one root and one leaf")
+  debug_assert(rig.bucket.puts<12,"fewer writes than chats")
+  debug_assert(live_ok(archive.evict_now(db,"s1")),"eviction verifies the archive")
+  debug_assert(station_sys::lstat_raw(tr).is_none() && station_sys::lstat_raw(upload).is_none(),"both files are cold")
+  rig.bucket.require_range_key = packs[0]
+  rig.bucket.ranges = 0
+  catalog_reads = 0
+  live_ok(cloud_bring_back(rig.root,CA_ORIGIN,db,archive.targets(true),counted,now,"s1",true,true))
+  debug_assert(station_sys::read_file_strict(tr).unwrap_or(Bytes::new(0))==history &&
+    station_sys::read_file_strict(upload).unwrap_or(Bytes::new(0)).to_string()=="a picture","transcript and attachment restored")
+  debug_assert(cb_count(db,"SELECT COUNT(*) AS c FROM entries WHERE thread=1")==2,"chat restored")
+  debug_assert(catalog_reads==3,"fence, root and leaf read once: "+catalog_reads.to_string())
+  debug_assert(rig.bucket.ranges==3,"directory, solid frame and attachment: "+rig.bucket.ranges.to_string())
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: a reader verifies the new pin after compaction and rejects a deleted member" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let cloud = rig.cloud()
+  let _ = rig.add_archived("a",1L,1000L,"rt-a")
+  let _ = rig.add_archived("b",2L,1000L,"rt-b")
+  let now = 1000L+20L*CLOUD_DAY_MS
+  rig.now_ref[0]=now
+  debug_assert(live_ok(cloud.upkeep(db,now)).evicted==2,"both cold")
+  let t = cloud.targets(true)[0]
+  let old = live_ok(cloud.read_source(db,t,ca_receipt(rig,"a")))
+  let kept = live_ok(cloud.read_source(db,t,ca_receipt(rig,"b")))
+  let routes = delete_routes(CA_ORIGIN,"ws",[],(cloud.cfg.backup)())
+  let store = station_store::Store::{db:db,path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false}
+  debug_assert(store.delete_session("a",routes=Some(routes),now=now).unwrap_or(false),"delete a")
+  debug_assert(live_ok(cloud.drain_delete_queue(db))==1,"publish")
+  live_ok(cloud.compact(db,now,true,"ws"))
+  let found : Array[String] = []
+  live_ok(kept.blob(kept.manifest.attachments[0],CLOUD_RANGE_BYTES,false,fn(bytes) { found.push(bytes.to_string()); Ok(()) }))
+  debug_assert(kept.reopened && found.join("")=="a picture","one reopen reads the surviving file")
+  debug_assert(old.blob(old.manifest.attachments[0],CLOUD_RANGE_BYTES,false,fn(_) { panic("deleted file") }).is_err(),"deleted file is gone")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "backup removal: replace a root, a leaf, or a stream while reading a surviving upload" {
+  for phase in [1,2,3] {
+    let rig = CaRig::new()
+    let db = rig.db
+    let cloud = rig.cloud()
+    let _ = rig.add_archived("a",1L,1000L,"rt-a")
+    let (_,upload,workspace) = rig.add_archived("b",2L,1000L,"rt-b")
+    let bytes = if phase == 3 { Bytes::new(614400) } else { "a picture".to_bytes() }
+    debug_assert(station_sys::write_file_atomic(upload,bytes),"write picture")
+    let now = 1000L + 20L*CLOUD_DAY_MS
+    rig.now_ref[0] = now
+    debug_assert(live_ok(cloud.upkeep(db,now)).evicted==2,"both cold")
+    let receipt = ca_receipt(rig,"b")
+    let send = rig.bucket.send("kept")
+    let mut indexes = 0
+    let mut ranges = 0
+    let mut opens = 0
+    let mut changed = false
+    let t = cloud.targets(true)[0]
+    let client = station_replica::S3Client::new(t,fn(){ now },
+      fn(method : String,url : String,h : Map[String,String],body : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+        if method=="GET" && url.ends_with("/fence.enc") { opens+=1 }
+        let index = method=="GET" && url.contains("/idx/")
+        let direct = method=="GET" && url.contains("/objects/cas/") && h.contains("range")
+        if index { indexes+=1 }
+        if direct { ranges+=1 }
+        if !changed && ((index && phase<3 && indexes==phase) || (direct && phase==3 && ranges==2)) {
+          changed=true
+          let routes = delete_routes(CA_ORIGIN,"ws",[],(cloud.cfg.backup)())
+          let store = station_store::Store::{db:db,path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false}
+          debug_assert(store.delete_session("a",routes=Some(routes),now=now).unwrap_or(false),"delete a")
+          debug_assert(live_ok(cloud.drain_delete_queue(db))==1,"publish")
+          live_ok(cloud.compact(db,now,true,"ws"))
+          let response = send(method,url,h,body)?
+          if index { debug_assert(response.status==404,"old index gone") }
+          return Ok(response)
+        }
+        send(method,url,h,body)
+    })
+    let src = live_ok(archive_source(db,client,receipt,CA_ORIGIN))
+    let dir = workspace+"/uploads"
+    let result = cloud_blob_back(src,src.manifest.attachments[0],65536,dir)
+    debug_assert(changed,"replaced during read")
+    if phase==3 {
+      debug_assert(result.is_err() && opens==1,"do not restart a partial stream")
+      debug_assert(station_sys::read_dir(dir) is Some(names) && names.length()==0,"no part left")
+      let fresh = live_ok(cloud.read_source(db,t,receipt))
+      live_ok(cloud_blob_back(fresh,fresh.manifest.attachments[0],65536,dir))
+    } else {
+      debug_assert(opens==2,"reopen once")
+      live_ok(result)
+    }
+    debug_assert(station_sys::read_file_strict(upload).unwrap_or(Bytes::new(0))==bytes,"all bytes restored")
+    db.close()
+    ca_cleanup(rig.root)
+  }
+}

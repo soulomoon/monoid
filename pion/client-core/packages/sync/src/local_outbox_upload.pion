@@ -55,36 +55,37 @@ fn ol_with(raw : base_codec::Json, k : String, v : base_codec::Json) -> base_cod
 
 /// The entry `msg` of the outbox in place of the one held by its key (its words' file gone up: `outboxUploaded`).
 fn LocalOutbox::replace_queued_message(self : LocalOutbox, msg : OutboxMessage) -> Bool {
-  for i in 0..<self.queued_messages.length() {
-    let m = self.queued_messages[i]
-    if m.station == msg.station && m.client_key == msg.client_key {
-      self.queued_messages[i] = msg
-      return true
+  match self.message_slot(msg.station, msg.thread, msg.client_key) {
+    Some(slot) => {
+      self.detach_uploads(slot)
+      self.count_failed(slot.value, -1)
+      slot.value = msg
+      self.count_failed(msg, 1)
+      self.attach_uploads(slot)
+      true
     }
+    None => false
   }
-  false
 }
 
-fn LocalOutbox::owns_thread_slot(self : LocalOutbox, fk : String, epoch : Int64, st : String, client_key : String) -> Bool {
-  self.station_epoch(st) == epoch && self.in_flight_threads.get(fk) == Some(client_key)
+// Held for one step. Only the separately tracked POST can move to a different lane.
+struct OutboxAttempt {
+  key : String
 }
 
-fn LocalOutbox::release_thread_slot(self : LocalOutbox, fk : String, epoch : Int64, st : String, client_key : String) -> Bool {
-  // (an answer from before its station's epoch moved never frees the lane: the same message sent again since holds it)
-  if self.station_epoch(st) != epoch {
-    return false
-  }
-  if self.in_flight_threads.get(fk) == Some(client_key) {
-    self.in_flight_threads.remove(fk)
-    // (back where it was sent from before its answer came: the try it waited for is this one)
-    match self.moved_flights.get(client_key) {
-      Some(f) if f.source == st && f.epoch == epoch => self.moved_flights.remove(client_key)
-      _ => ()
-    }
-    true
-  } else {
-    false
-  }
+fn LocalOutbox::in_flight_key(self : LocalOutbox, lane : String) -> Option[String] {
+  match self.in_flight_threads.get(lane) { Some(a) => Some(a.key); None => None }
+}
+
+fn LocalOutbox::owns_thread_slot(self : LocalOutbox, fk : String, epoch : Int64, st : String, attempt : OutboxAttempt) -> Bool {
+  if self.station_epoch(st) != epoch { return false }
+  match self.in_flight_threads.get(fk) { Some(a) => physical_equal(a, attempt); None => false }
+}
+
+fn LocalOutbox::release_thread_slot(self : LocalOutbox, fk : String, epoch : Int64, st : String, attempt : OutboxAttempt) -> Bool {
+  if !self.owns_thread_slot(fk, epoch, st, attempt) { return false }
+  self.in_flight_threads.remove(fk)
+  true
 }
 
 fn build_send_http_body(msg : OutboxMessage) -> Bytes {
@@ -126,7 +127,7 @@ fn LocalOutbox::dispatch_inline_upload(
   transport : StationTransport,
   upload_id : String,
   name : String,
-  then : (OutboxMessage) -> Unit,
+  attempt : OutboxAttempt,
 ) -> Unit {
   let fk = thread_flight_key(msg.station, msg.thread)
   let epoch = self.station_epoch(msg.station)
@@ -134,21 +135,21 @@ fn LocalOutbox::dispatch_inline_upload(
   // (the same key each time it is tried: the station goes on from what it has of it)
   let key = crypto::sha256_hex(("inline-upload\n" + msg.station + "\n" + msg.client_key + "\n" + upload_id).to_bytes()).slice(0, 24)
   let failed = fn(code : String, hint : String, coded : Option[base_codec::Json]) -> Unit {
-    if !self.release_thread_slot(fk, epoch, msg.station, msg.client_key) {
+    if !self.release_thread_slot(fk, epoch, msg.station, attempt) {
       return
     }
-    self.mark_message_transient_failed(msg, code, hint, error_code=coded)
+    self.mark_message_transient_failed(msg, code, hint, SendFailure::UploadFailed, error_code=coded)
   }
   let refused = fn(status : Int, body : Bytes) -> Unit {
-    if !self.release_thread_slot(fk, epoch, msg.station, msg.client_key) {
+    if !self.release_thread_slot(fk, epoch, msg.station, attempt) {
       return
     }
-    self.send_failed(msg.station, msg.client_key)
+    self.send_failed(msg.station, Some(msg.thread), None, msg.client_key, SendFailure::UploadFailed)
     self.keep_refused_send(rt, msg, status, body)
   }
   // (up: the file among the entry's own, its uploads done, kept so; the words kept by the file's path; then sent)
   let uploaded = fn(file : base_codec::Json) -> Unit {
-    if !self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) {
+    if !self.owns_thread_slot(fk, epoch, msg.station, attempt) {
       return
     }
     let atts : Array[base_codec::Json] = match base_codec::json_get(msg.raw_json, "attachments") {
@@ -188,7 +189,7 @@ fn LocalOutbox::dispatch_inline_upload(
     }
     // (taken back meanwhile: nothing more of it)
     if !self.replace_queued_message(next) {
-      let _ = self.release_thread_slot(fk, epoch, msg.station, msg.client_key)
+      let _ = self.release_thread_slot(fk, epoch, msg.station, attempt)
       return
     }
     let burst = sql::Burst::new(self.db)
@@ -197,10 +198,10 @@ fn LocalOutbox::dispatch_inline_upload(
       Some(base_codec::Json::Str(p)) => (self.on_inline_uploaded)(msg.station, p, msg.text)
       _ => ()
     }
-    then(next)
+    if self.owns_thread_slot(fk, epoch, msg.station, attempt) { self.dispatch_message(rt, next) }
   }
   station_upload_k(rt, transport, "outbox-upload:" + msg.station + ":" + msg.client_key, key, name, upload_source_of(bytes), fn(_n : Int) -> Unit { () }, fn(out : UploadOut) -> Unit {
-    if !self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) {
+    if !self.owns_thread_slot(fk, epoch, msg.station, attempt) {
       return
     }
     match out {
@@ -215,7 +216,7 @@ fn LocalOutbox::dispatch_inline_upload(
       }
       UploadOut::Unreached => failed("network_error", network_error_hint(msg.station), None)
     }
-  }, stands=fn() -> Bool { self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) })
+  }, stands=fn() -> Bool { self.owns_thread_slot(fk, epoch, msg.station, attempt) })
 }
 
 /// How a file sent up to a station came out (`requests.ts` `uploadPart`): up, as the station keeps it; refused for what
@@ -539,7 +540,7 @@ fn uploads_due(msg : OutboxMessage) -> Array[(String, String)] {
 /// attachments (`outboxUploaded`), its files let go of then; whether it waits for them. Its station not reached as they
 /// went, it waits to be sent again as its station is (transient); a file that cannot go up takes it back as a refused
 /// send does, saying why.
-fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg : OutboxMessage) -> Bool {
+fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg : OutboxMessage, attempt : OutboxAttempt) -> Bool {
   let due = uploads_due(msg)
   if due.length() == 0 {
     return false
@@ -547,7 +548,7 @@ fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg :
   let fk = thread_flight_key(msg.station, msg.thread)
   let epoch = self.station_epoch(msg.station)
   (self.uploads_k)(msg.station, due, fn(r : Result[Array[base_codec::Json], protocol::CoreError]) -> Unit {
-    if !self.owns_thread_slot(fk, epoch, msg.station, msg.client_key) {
+    if !self.owns_thread_slot(fk, epoch, msg.station, attempt) {
       return
     }
     match r {
@@ -577,7 +578,7 @@ fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg :
         }
         // (taken back meanwhile: nothing more of it)
         if !self.replace_queued_message(next) {
-          let _ = self.release_thread_slot(fk, epoch, msg.station, msg.client_key)
+          let _ = self.release_thread_slot(fk, epoch, msg.station, attempt)
           return
         }
         let burst = sql::Burst::new(self.db)
@@ -587,10 +588,18 @@ fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg :
           ids.push(due[i].0)
         }
         (self.on_uploads_sent)(ids)
-        self.dispatch_message(rt, next)
+        // The last progress update may have been consumed before the
+        // upload placeholder gets a path and an owner on the chat page.
+        for file in files {
+          if views::is_image_name(j_str(file, "name")) {
+            (self.on_thread_outbox)(msg.station, msg.thread)
+            break
+          }
+        }
+        if self.owns_thread_slot(fk, epoch, msg.station, attempt) { self.dispatch_message(rt, next) }
       }
       Err(e) => {
-        if !self.release_thread_slot(fk, epoch, msg.station, msg.client_key) {
+        if !self.release_thread_slot(fk, epoch, msg.station, attempt) {
           return
         }
         if self.outbox_entry(msg.station, msg.thread, msg.client_key).is_none() {
@@ -600,25 +609,25 @@ fn LocalOutbox::dispatch_uploads(self : LocalOutbox, rt : effect::Runtime, msg :
           return
         }
         if views::upload_unreached(e.code, None) || (self.station_down)(msg.station) {
-          self.mark_message_transient_failed(msg, "network_error", network_error_hint(msg.station))
+          self.mark_message_transient_failed(msg, "network_error", network_error_hint(msg.station), SendFailure::UploadFailed)
         } else if e.code == "auth_stale" {
-          self.send_failed(msg.station, msg.client_key)
+          self.send_failed(msg.station, Some(msg.thread), None, msg.client_key, SendFailure::UploadFailed)
           let _ = self.remove_queued_message_in_thread(msg.station, msg.thread, msg.client_key)
           let burst = sql::Burst::new(self.db)
           let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
           (self.on_uploads_sent)(upload_ids_of(msg.raw_json))
-          self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", e.code, e.message))
+          self.tell_send_rollback(msg, e.code, e.message)
           self.pump_thread(rt, msg.station, msg.thread)
         } else {
           // Keep the failed message in the outbox with `state = "failed"` and its upload source intact so
           // `chat.retry` re-uploads before delivery (`views/calls.ts:343`, `composer.test.ts:862, 921`).
-          self.send_failed(msg.station, msg.client_key)
-          msg.state = "failed"
+          self.send_failed(msg.station, Some(msg.thread), None, msg.client_key, SendFailure::UploadFailed)
+          self.set_message_state(msg, "failed")
           msg.unreached = false
           msg.error = Some(e.message)
           let burst = sql::Burst::new(self.db)
           let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] { self.write_thread_outbox_in_burst(b, msg.station, msg.thread) })
-          self.outbox.tell(CoreEvent::OverlayRolledBack(msg.station, msg.client_key, "chat.send", e.code, e.message))
+          self.tell_send_rollback(msg, e.code, e.message)
           self.pump_thread(rt, msg.station, msg.thread)
         }
       }

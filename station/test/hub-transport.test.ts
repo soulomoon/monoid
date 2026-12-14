@@ -313,13 +313,15 @@ test("deleted hub-cursor.json recovers with unix-second epoch floor instead of g
   assert.equal(b2.client.connected(), true);
 });
 
-test("only explicitly listed requests can wake a peer", async () => {
+test("only explicitly listed requests, or work marked wake, can wake a peer", async () => {
   const hub = new MockHub();
   const a = station(hub, A);
   const b = station(hub, B);
   const said = new Map<string, boolean>();
+  const inner: unknown[] = [];
   hub.drop = (frame) => {
     if (frame.type === "ask") said.set(frame.request.method, frame.wake === true);
+    if (frame.type === "ask") inner.push(frame.request.wake);
     return false;
   };
   a.client.start();
@@ -335,6 +337,15 @@ test("only explicitly listed requests can wake a peer", async () => {
   ]);
   await a.bus.ask(B, { method: "peers", workspace: WS });
   assert.equal(said.has("peers"), false);
+  // (station_task's prepare with a dir asks `describe` first, marked as work asked of that station)
+  said.clear();
+  assert.equal(await a.bus.ask(B, { method: "describe", workspace: WS, wake: true }), true);
+  assert.deepEqual([...said], [["describe", true]]);
+  // (`wake` is the frame's own: the request the station asked gets carries none)
+  assert.deepEqual(inner.filter((w) => w !== undefined), []);
+  // (nor one reached directly: `peers` goes by iroh)
+  await a.call(B, WS, { method: "peers", workspace: WS, wake: true });
+  assert.deepEqual(a.byIroh.map(({ request }) => request), [{ method: "peers", workspace: WS }, { method: "peers", workspace: WS }]);
   a.client.stop();
   b.client.stop();
 });

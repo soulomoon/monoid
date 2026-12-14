@@ -1,6 +1,7 @@
 import "base_codec"
 import "crypto"
 import "host_connects"
+import "host_mesh"
 import "host_runtime"
 import "host_sessions"
 import "sql_db"
@@ -196,11 +197,128 @@ fn test_w6_comma_peer_parallel(w : World) -> Result[Unit, String] {
     }
     None => return Err("comma-peer-parallel part B missing output")
   }
-  Ok(())
+  test_comma_window(w)?
+  test_comma_keyed_workers(w)
+}
+
+// Keep the first request outstanding for the whole roster. Even when each
+// remaining peer replies immediately, no one should run twice or miss a slot.
+fn test_comma_window(w : World) -> Result[Unit, String] {
+  let requests : Channel[(String, Channel[Option[(Option[String], String)]])] = Channel::new(2)
+  let result : Channel[Bool] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let peers : Array[String] = []
+      for i in 0..<32 { peers.push(i.to_string()) }
+      let (rows, unread) = host_sessions::comma_fetch_peers_parallel(w, peers, host_sessions::CommaPeerFetcher::Chan(requests))
+      let mut ordered = rows.length() == 32 && unread.length() == 0
+      for i in 0..<rows.length() { if rows[i].station != Some(i.to_string()) { ordered = false } }
+      let _ = result.send(ordered)
+    })
+    let seen : Map[String, Bool] = Map::new()
+    let mut held : Option[Channel[Option[(Option[String], String)]]] = None
+    for _ in 0..<32 {
+      match requests.recv_timeout(2000L) {
+        Ok(Some((id, reply))) => {
+          debug_assert(!seen.contains(id), "one request per peer")
+          seen.set(id, true)
+          if id == "0" { held = Some(reply) } else { let _ = reply.send(Some((None, "[]"))) }
+        }
+        _ => { requests.close(); break }
+      }
+    }
+    if held is Some(r) { let _ = r.send(Some((None, "[]"))) }
+    requests.close()
+  })
+  match result.try_recv() {
+    Ok(Some(true)) => Ok(())
+    _ => Err("expected all 32 healthy peers in roster order")
+  }
+}
+
+// Drive the same Plane worker as comma_build_moved. Hold "slow" until the other worker has finished all
+// earlier requests and reached the usage-only station. Collect in request order, including the deletion scopes.
+fn test_comma_keyed_workers(w : World) -> Result[Unit, String] {
+  let plane = host_mesh::PlaneInbox::new()
+  let answer = fn(reply : host_mesh::Reply, body : String) -> Unit {
+    reply.tell(Ok(host_mesh::PeerAnswer::{ result: "null", raw: Some(body) }))
+  }
+  let mut problem = ""
+  let checked : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let moved : Map[String, base_codec::Json] = Map::new()
+      for id in ["slow", "old", "down"] {
+        moved.set(id, base_codec::json_obj([("threads", base_codec::json_arr([base_codec::json_int(7)])), ("sessions", base_codec::json_arr([]))]))
+      }
+      moved.set("whole", base_codec::json_obj([("whole", base_codec::json_bool(true))]))
+      let gone : Array[(String, Option[Array[base_codec::Json]])] = []
+      let (rows, unread) = host_sessions::comma_fetch_peers_parallel(
+        w, ["slow", "old", "down", "whole", "spent"],
+        host_sessions::CommaPeerFetcher::Plane(plane, "w", 0L, 1L, false, "[\"spent\"]"),
+        moved=Some(moved), gone=gone,
+      )
+      plane.input.close()
+      let ids : Array[String] = []
+      for r in rows { ids.push(r.station.unwrap_or("")) }
+      let removed : Array[String] = []
+      for g in gone { removed.push(g.0 + ":" + (match g.1 { Some(ts) => base_codec::json_stringify(base_codec::json_arr(ts)); None => "whole" })) }
+      let error = if w6_join(ids) != "slow,old,whole,spent" || w6_join(unread) != "down" { "keyed result order" } else if rows[1].chats.length() != 2 || rows[3].usage is None { "legacy pages and usage" } else if w6_join(removed) != "slow:[7],old:whole,whole:whole,spent:[]" { "unexpected gone: " + w6_join(removed) } else { "" }
+      let _ = checked.send(error)
+    })
+    let mut slow : Option[host_mesh::Reply] = None
+    let mut spent = false
+    let mut requests = 0
+    // Only the spent request releases slow. The deadline catches a worker waiting for its own reply.
+    while true {
+      match plane.input.recv_timeout(2000L) {
+        Ok(Some(host_mesh::PlaneMessage::Ask(ws, id, body, _, _, reply))) => {
+          requests = requests + 1
+          let page = body.contains("\"before\":\"next\"")
+          let keyed = id == "slow" || id == "down" || (id == "old" && !page)
+          if ws != Some("w") || body.contains("\"threads\":[7]") != keyed || body.contains("outflowUsage") != (id == "spent") || requests > 6 {
+            problem = "unexpected keyed request: " + body
+            reply.tell(Err(problem))
+            break
+          }
+          match id {
+            "slow" if slow is None => slow = Some(reply)
+            "old" if !page => answer(reply, "{\"chats\":[{\"thread\":2}],\"more\":true,\"next\":\"next\"}")
+            "down" => reply.tell(Err("offline"))
+            "spent" => { spent = true; answer(reply, "{\"rows\":[]}") }
+            "old" | "whole" => answer(reply, "{\"chats\":[{\"thread\":1}]}")
+            _ => { problem = "unexpected keyed peer: " + id; reply.tell(Err(problem)); break }
+          }
+          if spent { if slow is Some(r) { answer(r, "{\"chats\":[],\"gone\":[7]}"); slow = None } }
+        }
+        Ok(None) => break
+        Ok(Some(msg)) => {
+          problem = "unexpected keyed plane message"
+          // Return the message to the inbox so stop can refuse its reply along with the queued asks.
+          let _ = plane.input.try_send(move msg)
+          break
+        }
+        Err(_) => { problem = "keyed peer deadlock: no request while waiting for concurrent reads"; break }
+      }
+    }
+    if problem == "" && requests != 6 { problem = "expected six requests, got " + requests.to_string() }
+    if problem != "" {
+      // Stop refuses queued and future requests. Only the reply held outside the inbox needs a separate answer.
+      plane.stop(0L)
+      if slow is Some(r) { r.tell(Err(problem)) }
+    }
+  })
+  if problem != "" { return Err(problem) }
+  match checked.try_recv() {
+    Ok(Some("")) => Ok(())
+    Ok(Some(e)) => Err(e)
+    _ => Err("missing keyed worker result")
+  }
 }
 
 // 3. comma-stats-build-bounded.test.ts:157-188: live IndexKeeper build waits under BEGIN IMMEDIATE lock, stops on close, resumes to done=1.
 fn test_w6_comma_stats_keeper_lock(w : World, base : String) -> Result[Unit, String] {
+  test_comma_cancel_builds(w, base)?
   let dir = base + "/w6-keeper-lock"
   let _ = station_sys::mkdir_p(dir + "/mesh")
   let _ = station_sys::mkdir_p(dir + "/comma-indexes")
@@ -376,5 +494,56 @@ fn test_w6_comma_peer_outflow_handover_prepare(w : World, base : String) -> Resu
     Ok(Some(Ok(s))) => return Err("comma-task-page(ws-flip): expected Err(workspace changed), got Ok(" + s + ")")
     _ => return Err("comma-task-page(ws-flip): did not finish after workspace flip")
   }
+  Ok(())
+}
+
+// Hold both peer replies for each of two builders. Closing the Plane cannot
+// finish these asks: their replies have already left its inbox. The keeper
+// must cancel both private peer pools before the scope can join.
+fn test_comma_cancel_builds(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/comma-cancel"
+  e2e_write_cloud(data, "home")
+  let db = w6_init_store(data)?
+  db.close()
+  let plane = host_mesh::PlaneInbox::new()
+  let bridge = host_connects::CommaBridge::new()
+  let _ = bridge.index_kept.fetch_add(1)
+  let held : Array[host_mesh::Reply] = []
+  let mut started = 0L
+  scope(w, fn(s : Scope) -> Unit {
+    let keeper = bridge.clone()
+    spawn(s, fn() -> Unit { host_sessions::run_comma_indexes(w, s, data, keeper, Some(plane)) })
+    for ws in ["home", "other", "queued1", "queued2", "overflow"] {
+      let got : Channel[Int64] = Channel::new(1)
+      let _ = bridge.index_in.send(host_connects::CommaIndexAsk::Follow(ws, "stats.index", got, AtomicInt::new(0)))
+      debug_assert(got.recv_timeout(2000L) is Ok(Some(_)), "keeper stays responsive at capacity")
+      if ws != "home" && ws != "other" { continue }
+      match plane.input.recv_timeout(3000L) {
+        Ok(Some(host_mesh::PlaneMessage::Roster(Some(space), reply))) if space == ws => {
+          reply.tell(Ok(host_mesh::PeerAnswer::{ result: "{\"current\":true,\"stations\":[{\"id\":\"a\"},{\"id\":\"b\"}]}", raw: None }))
+        }
+        _ => panic("missing build roster")
+      }
+      let peers : Map[String, Bool] = Map::new()
+      for _ in 0..<2 {
+        match plane.input.recv_timeout(2000L) {
+          Ok(Some(host_mesh::PlaneMessage::Ask(Some(space), id, _, _, _, reply))) => {
+            debug_assert(space == ws && !peers.contains(id), "one outstanding read per station in each workspace")
+            peers.set(id, true)
+            held.push(reply)
+          }
+          _ => panic("missing concurrent peer read")
+        }
+      }
+    }
+    debug_assert(plane.input.try_recv() is Err(_), "only two builds started")
+    started = clock_monotonic_us()
+    plane.stop(0L)
+    bridge.index_in.close()
+  })
+  if held.length() != 4 || bridge.index_kept.load() != 0 || clock_monotonic_us() - started >= 2000000L {
+    return Err("keeper did not cancel and join both peer pools")
+  }
+  io_println(w, "Comma: five workspaces, four withheld replies, keeper and workers joined")
   Ok(())
 }

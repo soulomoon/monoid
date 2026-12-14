@@ -8,12 +8,12 @@ import { startEnv } from "../ops/agent-env.ts";
 import type { SessionGitIdentity } from "../ops/git-identity.ts";
 
 /// The runtimes a station runs, in the order they are offered.
-export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro" | "codebuddy";
-export const RUNTIME_KINDS: RuntimeKind[] = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"];
+export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro" | "fx" | "acp" | "mar" | "codebuddy";
+export const RUNTIME_KINDS: RuntimeKind[] = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "fx", "acp", "mar", "codebuddy"];
 /// A runtime as stored or sent (a name of one of them), none for anything else.
 export const runtimeKind = (v: unknown): RuntimeKind | undefined => (RUNTIME_KINDS as unknown[]).includes(v) ? (v as RuntimeKind) : undefined;
 /// How a runtime is named to people.
-export const runtimeLabel = (r: RuntimeKind) => (r === "claude" ? "Claude Code" : r === "codex" ? "Codex" : r === "dsh" ? "DeepSeek Harness" : r === "grok" ? "Grok Build" : r === "cursor" ? "Cursor" : r === "hermes" ? "Hermes Agent" : r === "agy" ? "Antigravity CLI" : r === "pi" ? "Pi" : r === "copilot" ? "GitHub Copilot" : r === "kiro" ? "Kiro" : r === "codebuddy" ? "CodeBuddy" : "Devin");
+export const runtimeLabel = (r: RuntimeKind) => (r === "claude" ? "Claude Code" : r === "codex" ? "Codex" : r === "dsh" ? "DeepSeek Harness" : r === "grok" ? "Grok Build" : r === "cursor" ? "Cursor" : r === "hermes" ? "Hermes Agent" : r === "agy" ? "Antigravity CLI" : r === "pi" ? "Pi" : r === "copilot" ? "GitHub Copilot" : r === "kiro" ? "Kiro" : r === "fx" ? "fx" : r === "acp" ? "ACP" : r === "mar" ? "Monoid Agent Runtime" : r === "codebuddy" ? "CodeBuddy" : "Devin");
 
 /// A runtime rejected the requested model during `open()` (for example `agy` offered a non-empty model catalog that omits
 /// the model, or `session/set_model` refused it with "Unknown model ID"). Carries `profileId` so `sessions_actors` can
@@ -32,7 +32,9 @@ export class ModelUnsupportedError extends Error {
 /// (`context`), else the model's own error; the process gone (`exited`), or the station's (`other`).
 export type FailureReason = "auth" | "refused" | "blocked" | "denied" | "rate_limit" | "overloaded" | "network" | "context" | "model" | "exited" | "other";
 
-export type TurnOutcome = { kind: "completed" } | { kind: "aborted" } | { kind: "failed"; reason: FailureReason; message: string; stalled?: boolean };
+/// `stalled`: ended for its silence, to be reopened at once (acp.ts `autoReopenOnStall`); `silent`: ended for its silence and
+/// left to a person, never tried again by itself (the station's own retries of a model not reached pass it over).
+export type TurnOutcome = { kind: "completed" } | { kind: "aborted" } | { kind: "failed"; reason: FailureReason; message: string; stalled?: boolean; silent?: boolean };
 
 /// A turn's steps as they happen (runtime/mod.rs `LiveEvent`, the same JSON).
 export type LiveEvent =
@@ -65,6 +67,7 @@ export type RuntimeEvent =
 export type Profile = {
   id: string;
   runtime?: RuntimeKind;
+  acp?: { command: string; args: string[] };
   /// The profile's home (CLAUDE_CONFIG_DIR / CODEX_HOME / DSH_HOME; Grok Build's GROK_HOME is its grok/, Cursor's keeps cursor/, Devin's devin/, Pi's PI_CODING_AGENT_DIR pi/).
   home: string;
   /// Whatever else the profile's config says (env, access kind, machine…): read by the drivers as runtime/*.rs do.
@@ -73,6 +76,9 @@ export type Profile = {
 
 export type OpenOptions = {
   router?: Router;
+  /// During adoption, use the runner handed over by Pion. Interrupt only the switching turn still waiting for its id.
+  codexRunner?: string;
+  codexInterruptPending?: boolean;
   /// The station's session key: the runner's id is made from it.
   key: string;
   profile: Profile;
@@ -101,10 +107,15 @@ export type OpenOptions = {
   /// Bearer token the session presents to the station's MCP endpoint.
   mcpToken: string;
   mcpUrl: string;
+  /// External/session MCP server mounts, each as a separate `sf-<display>` -> `/mcp/x/<mount>` entry (Claude Code), a
+  /// mount `[<display>=]<server>[@<station>]` (managed-mcp-config.ts `mountOf`): another station's is pinned to it.
+  mcpServers?: readonly string[];
   /// Stable per-session routing id for provider affinity headers.
   route: string;
   /// An isolated, temporary text-only request. Drivers must explicitly support this without exposing their tools.
   textOnly?: boolean;
+  noLocalTools?: boolean;
+  hostIsolated?: boolean;
   /// Aborted when the station gives up opening this session (timeout, stop, suspend, close: `node.cancelOpen`): a driver
   /// that opens again after a failure stops there, and starts no process after it.
   signal?: AbortSignal;
@@ -137,7 +148,7 @@ export interface AgentSession {
   compact?(): Promise<void>;
   /// Between turns, takes the model and effort of `options` (opened as they were otherwise) from its next turn on,
   /// without a new process. False when it cannot: it is then started again on them.
-  retune?(options: OpenOptions): boolean;
+  retune?(options: OpenOptions): boolean | Promise<boolean>;
   /// Between turns, its process can no longer take one as it is (an Antigravity CLI process whose borrowed sign-in
   /// runs out): ended and opened again before the next turn. Absent: never.
   outlived?(): boolean;
@@ -149,6 +160,9 @@ export interface AgentSession {
   credentialLease?(): CredentialLease | null;
   /// Releases the session; ends the runtime process when it is not shared.
   dispose(): Promise<void>;
+  /// Codex turn ownership during handover.
+  runningTurnId?(): string | null;
+  interruptPending?(): boolean;
   /// What a next station needs to take this session up (its turn's state): written by the session layer at handover.
   snapshot(): unknown;
   /// Lets go of the process without ending it (this station stops; a next one adopts it).
@@ -361,6 +375,9 @@ export const DRIVER_CAPABILITIES: Readonly<Record<RuntimeKind, DriverCapabilitie
   pi: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
   copilot: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
   kiro: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  fx: { outlived: false, signInExpired: false, setModel: true, openMeta: false, noticeFailure: false },
+  mar: { outlived: true, signInExpired: true, setModel: true, openMeta: false, noticeFailure: false },
+  acp: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
   codebuddy: { outlived: false, signInExpired: false, setModel: false, openMeta: false, noticeFailure: false },
 };
 
@@ -393,6 +410,10 @@ export interface AgentDriver {
   /// The machine short of memory: what it keeps running with no turn on it and no session opening on it (Codex's
   /// app-servers) ended now, its sessions closed to open again with their next turn; how many processes were.
   evictIdle?(): Promise<number>;
+  /// A profile is no longer available on this station (deleted, disabled, or withdrawn): retire any shared host
+  /// process holding its credentials (end immediately if idle, else drain so no new turn joins and it ends once
+  /// residual turns finish).
+  retireProfile?(profileId: string): Promise<void>;
 }
 
 /// A random UUID (v4), as runtimes take for session ids.

@@ -16,10 +16,7 @@ from pathlib import Path
 REPO = Path(os.environ.get('STILLFAIL_REPO_ROOT') or Path(__file__).resolve().parents[1])
 # Another cloud's (STILLFAIL_CLOUD, cloud/deploy.py CLOUDS) is a build of its own, its artifact named after it.
 CLOUD = os.environ.get('STILLFAIL_CLOUD', '')
-ARTIFACT = f'{CLOUD}-cloud-web' if CLOUD else 'cloud-web'
-# A pure-Pion web's (STILLFAIL_UI=pion: pipeline.yml's WEB_UI, stable.yml's plan's ui) is named apart, cloud-web-pion-<sha>.
-if os.environ.get('STILLFAIL_UI') == 'pion':
-    ARTIFACT += '-pion'
+ARTIFACT = f'{CLOUD}-cloud-web-pion' if CLOUD else 'cloud-web-pion'
 
 def gh(*args):
     return json.loads(subprocess.check_output(['gh', *args], text=True))

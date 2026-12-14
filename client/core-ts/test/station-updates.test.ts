@@ -153,10 +153,11 @@ test("auto-update can be turned on from the dialog only where the station is up,
   const canAuto = () => u.value.items.map((i: J) => [i.station, i.canAuto]);
   // (`auto: false`: it can)
   assert.deepEqual(canAuto(), [["ws/a", true]]);
-  // (overridden locally: the station refuses `/updates/auto`, so not offered)
+  // An older station may still say that a release is available during a local replacement.
   t.set(overview("ws/a"), overviewWith(own({ overridden: true })));
   await t.read(u, 1);
-  assert.deepEqual(canAuto(), [["ws/a", false]]);
+  assert.deepEqual(u.value.items, []);
+  assert.equal(u.value.labelText, "");
   // (a station from before 自动更新 says no `auto`: listed, but nothing to turn on)
   const { auto: _auto, ...older } = own();
   t.set(overview("ws/a"), overviewWith(older));
@@ -175,4 +176,50 @@ test("auto-update can be turned on from the dialog only where the station is up,
   t.set(overview("ws/a"), { ...overviewWith(own({ auto: true, newer: false })), builtAt: t.host.nowMs() - STALE_BUILD_MS - 1000 });
   await t.read(u, 1);
   assert.deepEqual(canAuto(), [["ws/a", false]]);
+});
+
+test("a local replacement never ages into an offer and its restore has no shortcuts", async () => {
+  const { t, u } = await rig();
+  const builtAt = t.host.nowMs() - STALE_BUILD_MS - 1000;
+  const set = async (patch: J) => {
+    t.set(overview("ws/a"), { ...overviewWith(own({ overridden: true, newer: false, ...patch })), builtAt });
+    await t.read(u, 1);
+  };
+  await set({});
+  assert.deepEqual(u.value.items, []);
+  assert.equal(u.value.labelText, "");
+  for (const auto of [false, true]) {
+    await set({ state: "updating", auto, newer: true, progress: "50%" });
+    assert.deepEqual(u.value.items.map((i: J) => [i.state, i.detail, i.canUpdate, i.canAuto, i.stale]),
+      [["updating", "50%", false, false, undefined]]);
+    assert.equal(u.value.offered, 0);
+    assert.ok(u.value.labelText);
+    await set({ state: "failed", auto, newer: true, message: "disk full" });
+    assert.deepEqual(u.value.items, []);
+    assert.equal(u.value.labelText, "");
+    assert.equal(u.value.offered, 0);
+  }
+  t.set(overview("ws/a"), overviewWith(own()));
+  await t.read(u, 1);
+  assert.equal(u.value.offered, 1);
+});
+
+test("one waiting on conditions of its own before it updates itself is not offered, nor its auto-update, but for its age", async () => {
+  const { t, u } = await rig();
+  const items = () => u.value.items.map((i: J) => [i.station, i.state, i.canAuto, i.stale]);
+  // (`software.update` with `wait`: `auto` off till its conditions hold, then put back by the station itself)
+  t.set(overview("ws/a"), overviewWith(own({ autoWhen: ["until 2026-12-14T08:20:00Z"] })));
+  await t.read(u, 1);
+  assert.deepEqual(u.value.items, []);
+  assert.equal(u.value.offered, 0);
+  assert.equal(u.value.labelText, "");
+  // (none it waits on: off as any other, offered and its auto-update with it)
+  t.set(overview("ws/a"), overviewWith(own({ autoWhen: [] })));
+  await t.read(u, 1);
+  assert.deepEqual(items(), [["ws/a", "offered", true, undefined]]);
+  // (stale while it waits: listed for its age, nothing turned on that would drop what it waits on)
+  t.set(overview("ws/a"), { ...overviewWith(own({ autoWhen: ["until 2026-12-14T08:20:00Z"] })), builtAt: t.host.nowMs() - STALE_BUILD_MS - 1000 });
+  await t.read(u, 1);
+  assert.deepEqual(items(), [["ws/a", "offered", false, true]]);
+  assert.equal(u.value.offered, 1);
 });

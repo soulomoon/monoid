@@ -39,6 +39,17 @@ case $url in
     cat > "$FAKE/created"
     [ -z "${CREATE_REFUSE:-}" ] || { echo '{"errors":[{"detail":"creation refused"}]}'; exit 22; }
     jq --argjson internal "${CREATE_INTERNAL:-false}" '.data.id = "ge-new" | .data.attributes.isInternalGroup = $internal' "$FAKE/created" ;;
+  */relationships/builds)
+    cat > /dev/null
+    if [ -e "$FAKE/not-ready" ]; then
+      left=$(cat "$FAKE/not-ready")
+      if [ "$left" = always ] || [ "$left" -gt 0 ]; then
+        [ "$left" = always ] || echo $((left - 1)) > "$FAKE/not-ready"
+        echo '{"errors":[{"status":"404","code":"NOT_FOUND","detail":"There is no resource of type '\''builds'\'' with id '\''b1'\''"}]}'
+        exit 22
+      fi
+    fi
+    [ ! -e "$FAKE/refuse" ] || { echo '{"errors":[{"detail":"refused"}]}'; exit 22; } ;;
   *) [ ! -e "$FAKE/refuse" ] || { echo '{"errors":[{"detail":"refused"}]}'; exit 22; }; cat > /dev/null ;;
 esac
 C
@@ -46,7 +57,11 @@ cat > "$W/bin/gh" <<'C'
 #!/bin/bash
 echo "gh $*" >> "$FAKE/dispatched"
 C
-chmod +x "$W/bin/curl" "$W/bin/gh"
+cat > "$W/bin/sleep" <<'C'
+#!/bin/bash
+echo "$*" >> "$FAKE/sleeps"
+C
+chmod +x "$W/bin/curl" "$W/bin/gh" "$W/bin/sleep"
 export PATH=$W/bin:$PATH RUNNER_TEMP=$W GITHUB_STEP_SUMMARY=$W/summary ASC_POLL_SECONDS=0 ASC_POLL_TRIES=6 GITHUB_REPOSITORY=AFK-surf/monoid
 export RELEASE_BUILD=5 RELEASE_VERSION=0.1.0 ASC_KEY_ID=ABCDE12345 ASC_ISSUER_ID=issuer
 export RELEASE_PRODUCT=stillfail
@@ -65,7 +80,8 @@ run() {
   echo "${CONTACT:-{\"data\":{\"id\":\"review\",\"attributes\":{\"contactFirstName\":\"Keep\"}}}}" > "$FAKE/contact"
   echo "${SOURCE_CONTACT:-{\"data\":{\"attributes\":{\"contactFirstName\":\"Source\",\"contactLastName\":\"Person\",\"contactPhone\":\"+15555550123\",\"contactEmail\":\"review@example.com\",\"demoAccountName\":\"never-copy\"}}}}" > "$FAKE/source-contact"
   [ -z "${REFUSE:-}" ] || touch "$FAKE/refuse"
-  touch "$FAKE/calls"
+  [ -z "${NOT_READY:-}" ] || echo "$NOT_READY" > "$FAKE/not-ready"
+  touch "$FAKE/calls" "$FAKE/sleeps"
   RELEASE_ROUND=${ROUND:-1} RELEASE_EXTERNAL=${2:-false} bash -c '. "$1/../pion/app/scripts/testflight-product.sh"; export IOS_ASC_APP_ID IOS_BUNDLE_ID; bash "$1/testflight-distribute.sh"' _ "$D" > "$W/out" 2>&1
 }
 posts() { grep '^POST' "$FAKE/calls" || true; }
@@ -95,9 +111,37 @@ INTERNAL_ANSWER=$good_external refuses VALID; expect_posts ''
 INTERNAL_ANSWER='{"data":[]}' refuses VALID; expect_posts ''
 EXTERNAL_ANSWER=$good_internal refuses VALID true; expect_posts 'POST betaGroups/gi/relationships/builds'
 EXTERNAL_ANSWER='{"data":[{"id":"a"},{"id":"b"}]}' refuses VALID true; expect_posts 'POST betaGroups/gi/relationships/builds'
-# Apple refusing the addition fails the job.
+# Apple refusing the addition fails the job immediately without retrying or sleeping.
 REFUSE=1 refuses VALID
 grep -q refused "$W/out"
+expect_posts 'POST betaGroups/gi/relationships/builds'
+[ "$(wc -l < "$FAKE/sleeps")" -eq 0 ]
+# A VALID build that returns 404 "no resource of type 'builds'" retries with sleep inside the round's budget.
+NOT_READY=2 ASC_POLL_SECONDS=30 run VALID true
+expect_posts 'POST betaGroups/gi/relationships/builds
+POST betaGroups/gi/relationships/builds
+POST betaGroups/gi/relationships/builds
+POST betaGroups/ge/relationships/builds
+POST betaAppReviewSubmissions'
+[ ! -e "$FAKE/dispatched" ]
+[ "$(cat "$FAKE/sleeps")" = $'30\n30' ]
+# Persistent 404 spends the whole round budget before dispatching the next round.
+NOT_READY=always ASC_POLL_SECONDS=30 run VALID true
+[ "$(posts | wc -l)" -eq 6 ]
+[ "$(wc -l < "$FAKE/sleeps")" -eq 5 ]
+grep -q 'external=true -f round=2' "$FAKE/dispatched"
+# Processing polls and add_to_group 404 retries share one round budget so a job never overruns its limit.
+NOT_READY=always ASC_POLL_SECONDS=30 run 'NONE PROCESSING PROCESSING VALID' true
+[ "$(cat "$FAKE/polls")" = 4 ]
+[ "$(posts | wc -l)" -eq 3 ]
+[ "$(wc -l < "$FAKE/sleeps")" -eq 5 ]
+grep -q 'external=true -f round=2' "$FAKE/dispatched"
+# On round 10, exhausting the round budget fails without dispatching round 11.
+ROUND=10 NOT_READY=always refuses VALID true
+[ "$(posts | wc -l)" -eq 6 ]
+[ "$(wc -l < "$FAKE/sleeps")" -eq 5 ]
+[ ! -e "$FAKE/dispatched" ]
+grep -q 'after ten rounds' "$W/out"
 # monoid's build lookup and subsequent wait rounds stay on monoid; another app's record refuses before any write.
 export RELEASE_PRODUCT=monoid
 # Explicit first-time setup fills missing contact fields and feedback email only; the existing name is preserved.

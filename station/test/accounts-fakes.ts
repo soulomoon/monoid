@@ -246,6 +246,7 @@ export const idToken = (claims: unknown) => `x.${Buffer.from(JSON.stringify(clai
 export function fakeBrowser(visit: (url: string) => void = () => {}, available = true) {
   const tabs = new Map<string, string>();
   const options = new Map<string, OpenTabOptions | undefined>();
+  const askedFor = new Map<string, string>();
   let next = 0;
   let changed = () => {};
   const browser: PagesBrowser = {
@@ -263,6 +264,7 @@ export function fakeBrowser(visit: (url: string) => void = () => {}, available =
       if (tabs.delete(id)) changed();
     },
     tabUrl: (id) => tabs.get(id) ?? null,
+    askedUrl: (id) => askedFor.get(id) ?? null,
   };
   const pages = new LoginPages(browser, (c) => {
     changed = c;
@@ -272,6 +274,8 @@ export function fakeBrowser(visit: (url: string) => void = () => {}, available =
     pages,
     tabs,
     options,
+    /// A tab asks for a page of this machine, not (yet) having moved there.
+    asks: (id: string, url: string) => askedFor.set(id, url),
     gone: (id: string) => {
       tabs.delete(id);
       changed();

@@ -152,10 +152,10 @@ export class MoveAsks {
         const told = this.#d.told;
         if (told !== undefined && (args.action === "move" || args.action === "back")) {
           const key = `tool:${args.action}:${randomBytes(6).toString("hex")}`;
-          return await this.#soon(session, `${args.action} on ${at.name}`, () => told.asked(at.id, key, () => ({ method: "move.tool", workspace: ws, args: rest, told: key })));
+          return await this.#soon(session, `${args.action} on ${at.name}`, () => told.asked(at.id, key, () => ({ method: "move.tool", workspace: ws, args: rest, told: key, wake: true })));
         }
         const ask = this.#d.ask;
-        return await this.#soon(session, `${String(args.action)} on ${at.name}`, () => ask(at.id, { method: "move.tool", workspace: ws, args: rest }));
+        return await this.#soon(session, `${String(args.action)} on ${at.name}`, () => ask(at.id, { method: "move.tool", workspace: ws, args: rest, wake: true }));
       }
     }
     return await this.toolIn(ws, session, args);

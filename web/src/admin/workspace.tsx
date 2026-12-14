@@ -5,9 +5,10 @@ import { useState } from "preact/hooks";
 import { Link, useLocation } from "wouter-preact";
 import { ChevronRight, Close, Plus, UserPlus } from "@stillfail/ui/icons.tsx";
 import { useToast } from "@stillfail/ui/toast.tsx";
-import { stamp } from "../api.ts";
-import type { Account } from "../cloud/accounts.ts";
-import { admin, useAction } from "../cloud/api.ts";
+import { stamp } from "./time.ts";
+import type { Account } from "./auth.ts";
+import { admin } from "./api.ts";
+import { useAction } from "./action.ts";
 import { Avatar } from "../cloud/gate.tsx";
 import { Button, Confirm, CopyCommand, Dialog, Field, ICON, IconButton, Segmented, StatusDot, SwitchRow, Time, ErrorLine, TextInput } from "../ui.tsx";
 import * as shellCss from "../styles/shell.css.ts";
@@ -46,7 +47,8 @@ function WorkspaceShown({ account, id, close, w, bones = false }: { account: Acc
   const [limiting, setLimiting] = useState(false);
   const [owning, setOwning] = useState(false);
   const [unadding, setUnadding] = useState<string | null>(null);
-  const remove = useAction(() => admin.deleteWorkspace(account.sub, id), () => toast(t("web-pages.settings.workspace.deleted")));
+  // (its page left as it is asked: said all the same, while this console is the one shown)
+  const remove = useAction(() => admin.deleteWorkspace(account.sub, id), () => toast(t("web-pages.settings.workspace.deleted")), { outlive: true });
   const unadd = useAction((email: string) => admin.removeAdded(account.sub, id, email), () => toast(t("web-pages.admin.ws.addedRemoved")));
   const setHub = useAction((enabled: boolean) => admin.workspaceSetHub(account.sub, id, enabled), (_r, enabled) => toast(t(enabled ? "web-pages.admin.ws.hubOn" : "web-pages.admin.ws.hubOff")));
   const rigs = w.rigs ?? [];
@@ -274,7 +276,7 @@ function EnrollDialog({ account, workspace, onClose }: { account: Account; works
       {made && shown ? (
         <>
           {offered.length > 1 && <Segmented<Platform> label={t("web-pages.admin.ws.platform")} value={shown.value} onChange={setPlatform} options={offered.map((c) => ({ value: c.value, label: c.label }))} />}
-          <Field label={t("web-pages.settings.enroll.run")}><div className={css.command}><CopyCommand text={shown.text} /></div></Field>
+          <Field label={t("web-pages.settings.enroll.run")} hint={shown.value === "windows" ? t("web-pages.settings.enroll.windowsNote") : undefined}><div className={css.command}><CopyCommand text={shown.text} /></div></Field>
         </>
       ) : (
         <Field label={t("web-pages.admin.ws.stationName")} htmlFor="station-name">

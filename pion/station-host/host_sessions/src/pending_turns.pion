@@ -5,6 +5,7 @@ import "host_runtime"
 import "readops_core"
 import "sql_db"
 import "station_drivers"
+import "station_sessions"
 import "station_store"
 import "station_sys"
 import "host_connects"
@@ -20,6 +21,8 @@ struct PendingInput {
   notices_upto : Int64
   choices : Array[Map[String,base_codec::Json]]
   widgets : Array[(String,String)]
+  // (a note of its chat having moved here was said in it: told once it is taken, store.ts `markMovedNoteTold`)
+  moved : Bool
   newest : String
 }
 
@@ -33,6 +36,13 @@ struct InputBatch {
   mut trigger_ts : String
   mut person : Option[String]
   mut notices_upto : Int64
+  // threads said to be new to it in this batch, and what people wrote in it (`formatSkillInvocations`)
+  hinted : Map[String,Bool]
+  human_texts : Array[String]
+  // The thread commands this batch begins with (`-stop`, `-compact`, `-clear`: thread_command.pion), done in their place
+  // and given to no agent; a batch holds either these or messages, never both, as each came (hub.ts `deliver`): what
+  // came after them waits until they are done.
+  commands : Array[(InputMark, ThreadCommand)]
 }
 
 fn is_pasted_text_name(name : String) -> Bool {
@@ -142,6 +152,12 @@ fn refresh_connect_bots_from(
 ) -> Unit {
   out.clear()
   for c in configs {
+    // (a Telegram bot is its display name, else its @username, and its id: `botName()`, `botUserId()`)
+    if c.kind == "telegram" && c.id != "" {
+      let name = if c.bot_name != "" { c.bot_name } else if c.telegram_username != "" { "@" + c.telegram_username } else { "" }
+      if name != "" { out.set(c.id, (name, c.telegram_bot_id)) }
+      continue
+    }
     if c.id == "" || c.bot_name == "" { continue }
     let uid = match live_ids.get(c.id) {
       Some(id) if id != "" => id
@@ -215,7 +231,80 @@ fn agent_prompt_name(
   }
 }
 
-fn InputBatch::add_delivery(self : InputBatch, db : sql_db::Db, row : Map[String,base_codec::Json], before_ts : Option[String] = None, bots : Map[String, (String, String)] = Map::new()) -> Unit {
+fn input_mark_of(row : Map[String,base_codec::Json]) -> InputMark {
+  InputMark::{ letter: sql_db::row_val(row,"letter") is Num(n,_) && n==1.0, thread: sql_db::row_val(row,"thread"), n: sql_db::row_val(row,"n") }
+}
+
+// What the agent is called where a connect's messages come from (`actor.ts` `formatDelivery`'s `selves`): the bot's name
+// and its mention there, by the platform of the thread (`surface`); "" where none is known.
+fn connect_self(bots : Map[String, (String, String)], connect : String, surface : String) -> String {
+  let (name, uid) = match bots.get(connect) { Some(b) => b; None => return "" }
+  if name == "" { return "" }
+  if uid == "" { return name }
+  let mention = match inbound_via(surface) {
+    "feishu" => "<at id=" + uid + "></at>"
+    "comma" | "group" => "@" + name
+    "weixin" => "@" + uid
+    "telegram" => host_connects::telegram_mention(uid, "")
+    _ => "<@" + uid + ">"
+  }
+  name + " (" + mention + ")"
+}
+
+// What a person is called where `connect` carries them (`ChatSurface.userName`), None where it is not known here: in
+// the station's own chats what the page calls them (their email; `local`, the station's admin: `InternalChat.names`),
+// elsewhere what the connect told this station of them.
+fn person_name_in(connect : String, author : String, data : String, people : Option[host_connects::PeopleNames], telegram~ : Bool = false) -> Option[String] {
+  // (hub.ts `chatOf`: the station's own chats, a CMFT chat's home thread among them)
+  if connect == "chat" || connect == "channel" {
+    if author == "" || author == "UEMBER" { None } else if author == "local" { Some(failover_words_for(None, data).tr("station.author.admin", [])) } else { Some(author) }
+  } else {
+    match people { Some(p) => match p.known(connect, author) { Some(n) => return Some(n); None => () }; None => () }
+    // (a Telegram person as the names book keeps them, `userName`'s other source: read for a Telegram connect alone)
+    if telegram && data != "" {
+      match host_connects::telegram_known_person(data, connect, author) { Some(n) if n != "" => return Some(n); _ => () }
+    }
+    match remote_meta_cache_get_user_name(connect, author) { Some(n) if n != "" => Some(n); _ => None }
+  }
+}
+
+// Whether the session was handed anything of `thread` before (store.ts `heardThreads`, `HEARD_IN`).
+fn heard_thread(db : sql_db::Db, key : String, thread : base_codec::Json) -> Bool {
+  match db.first("SELECT 1 AS x FROM deliveries WHERE session = ?1 AND thread = ?2 AND delivered_at IS NOT NULL LIMIT 1", [base_codec::json_str(key), thread]) {
+    Ok(None) => false
+    // (unread: as heard, so no hint is said that may be untrue)
+    _ => true
+  }
+}
+
+// A person's message as a CMFT chat's agent is given it (`hub.ts` `channelPromptText`), else its words.
+fn channel_prompt_text(db : sql_db::Db, key : String, ts : String, text : String) -> String {
+  if !key.starts_with("channel:") || ts == "" { return text }
+  match db.first("SELECT prompt_text FROM cloud_channel_inbound WHERE id = ?1 AND chat_key = ?2 LIMIT 1", [base_codec::json_str(ts), base_codec::json_str(key)]) {
+    Ok(Some(r)) if text_column(r, "prompt_text") != "" => text_column(r, "prompt_text")
+    _ => text
+  }
+}
+
+// The card a person's message ended, as `actor.ts` `formatDelivery` reads it (`deliveryCardState`); none when cards
+// cannot be read yet.
+fn delivery_card_change(db : sql_db::Db, key : String, address : String, thread : base_codec::Json, n : base_codec::Json) -> Option[InboundCardState] {
+  let state = match readops_core::delivery_card_state(db, base_codec::json_obj([("thread", thread), ("n", n)])) {
+    Ok(Obj(fs)) => base_codec::json_obj(fs)
+    _ => return None
+  }
+  let ended = prop(state, "ended")
+  let current = prop(state, "current")
+  Some(InboundCardState::{
+    address: address,
+    ended_ts: field(ended, "ts"),
+    mine: field(ended, "author") == key,
+    current_ts: if current is Obj(_) { field(current, "ts") } else { "" },
+    special: inbound_card_special(prop(state, "card")),
+  })
+}
+
+fn InputBatch::add_delivery(self : InputBatch, db : sql_db::Db, row : Map[String,base_codec::Json], before_ts : Option[String] = None, bots : Map[String, (String, String)] = Map::new(), data~ : String = "", people~ : Option[host_connects::PeopleNames] = None) -> Unit {
   let mark = InputMark::{
     letter:sql_db::row_val(row,"letter") is Num(n,_) && n==1.0,
     thread:sql_db::row_val(row,"thread"),n:sql_db::row_val(row,"n"),
@@ -236,28 +325,69 @@ fn InputBatch::add_delivery(self : InputBatch, db : sql_db::Db, row : Map[String
       self.trigger = mark.thread
     }
   }
-  let address = text_column(row,"channel")+"/"+text_column(row,"thread_ts")
-  let formatted = format_incoming_message(text_column(row,"incoming"), text_column(row,"incoming_attachments"), text_column(row,"incoming_quotes"))
-  let unfetched = if mark.letter { "" } else { format_unfetched_files_for_entry(db, mark.thread, mark.n, address) }
-  let body = if unfetched == "" { formatted } else if formatted == "" { unfetched } else { formatted + "\n\n" + unfetched }
-  let time_attr = message_time_attr(text_column(row, "incoming_surface"), seen, pending_row_at(row).to_int64())
-  let ts_attr = if seen != "" { " ts=\"" + seen + "\"" } else { "" }
-  let before_attr = match before_ts {
-    Some(b) if b != "" => " before=\"" + b + "\""
-    _ => ""
-  }
-  let author_kind = text_column(row,"incoming_kind")
-  let raw_author = text_column(row,"incoming_author")
-  let from_bot = int_column(row, "incoming_from_bot") > 0L
-  let from_attr = if author_kind == "person" && raw_author != "" {
-    " from=\"" + raw_author.replace("\"", "&quot;") + "\"" + (if from_bot { " bot" } else { "" })
-  } else if author_kind == "agent" {
-    let who = agent_prompt_name(db, mark.thread, raw_author, bots).replace("\"", "&quot;")
-    " from=\"" + who + "\" bot"
+  let key = text_column(row, "key")
+  let surface = text_column(row, "incoming_surface")
+  let connect = text_column(row, "incoming_connect")
+  let thread_ts = text_column(row, "thread_ts")
+  let address = text_column(row,"channel")+"/"+thread_ts
+  let (author_kind, author) = if mark.letter {
+    (text_column(row, "letter_kind"), text_column(row, "letter_author"))
   } else {
-    ""
+    (text_column(row, "incoming_kind"), text_column(row, "incoming_author"))
   }
-  self.messages.push("<message thread=\""+address+"\""+time_attr+from_attr+ts_attr+before_attr+">\n"+body+"\n</message>")
+  let person = author_kind == "person"
+  let raw_text = text_column(row, "incoming")
+  if person && !mark.letter { self.human_texts.push(raw_text) }
+  let text = if person && !mark.letter { channel_prompt_text(db, key, seen, raw_text) } else { raw_text }
+  let formatted = format_incoming_message(text, text_column(row,"incoming_attachments"), text_column(row,"incoming_quotes"))
+  let unfetched = if mark.letter || surface == "chat" { "" } else { format_unfetched_files_for_entry(db, mark.thread, mark.n, address) }
+  let body = if unfetched == "" { formatted } else if formatted == "" { unfetched } else { formatted + "\n\n" + unfetched }
+  // (a thread new to it, something said there before this: said once, before its first message)
+  let tkey = base_codec::json_stringify(mark.thread)
+  let n_now = match mark.n { Num(d, _) => d; _ => 0.0 }
+  let hint = if !self.hinted.contains(tkey) && (n_now > 1.0 || (surface != "chat" && seen != thread_ts)) && !heard_thread(db, key, mark.thread) {
+    self.hinted.set(tkey, true)
+    inbound_thread_hint(address) + "\n"
+  } else { "" }
+  let agent = author_kind == "agent"
+  let from = if agent {
+    let title = if mark.letter {
+      match base_codec::json_parse(text_column(row, "letter_json")) {
+        Ok(l) if field(l, "way") == "in" => field(l, "title")
+        _ => ""
+      }
+    } else { "" }
+    if title != "" { title } else { agent_prompt_name(db, mark.thread, author, bots) }
+  } else if person {
+    match person_name_in(connect, author, data, people, telegram=surface.starts_with("telegram:")) {
+      // (`formatInbound`: a Telegram person's `@username` where they have one, else their id)
+      Some(name) => {
+        let handle = if surface.starts_with("telegram:") { host_connects::telegram_handle_of(connect, author) } else { None }
+        name + " (" + handle.unwrap_or(author) + ")"
+      }
+      None => author
+    }
+  } else {
+    author
+  }
+  // (one entry a delivery: the hint before it and the card it ended after it, each on a line of its own)
+  let said = hint + inbound_message_xml(InboundMessage::{
+    surface: surface,
+    connect: connect,
+    you: connect_self(bots, connect, surface),
+    address: address,
+    time_attr: message_time_attr(surface, seen, pending_row_at(row).to_int64()),
+    from: from,
+    bot: agent || int_column(row, "incoming_from_bot") > 0L,
+    client: text_column(row, "incoming_client"),
+    ts: seen,
+    before: match before_ts { Some(b) => b; None => "" },
+    body: body,
+  })
+  let ended = if person && !mark.letter {
+    match delivery_card_change(db, key, address, mark.thread, mark.n) { Some(c) => "\n" + inbound_card_state_xml(c); None => "" }
+  } else { "" }
+  self.messages.push(said + ended)
 }
 
 fn InputBatch::add_notices(self : InputBatch, notes : Array[InboxNotice]) -> Unit {
@@ -291,7 +421,7 @@ fn acknowledge(db : sql_db::Db, owner : TurnOwner, key : String, run : Running, 
 // After `Written` clears `run.pending` or `Read` clears `run.unread`, re-trigger `deliver_pending` whenever the
 // running turn can be steered and `key` has queued input (a message, letter, or notice) that was skipped while busy.
 fn should_deliver_after_turn_ack(db : sql_db::Db, owner : TurnOwner, key : String, run : Running) -> Bool {
-  run.steerable && run.pending.is_none() && !run.unread && has_pending_delivery(db, key, notices=Some(owner.notices))
+  run.can_steer_now() && has_pending_delivery(db, key, notices=Some(owner.notices))
 }
 
 // Handles `Request::Written(key, turn)`: acknowledges pending input for the active turn, clears failure/long-chat
@@ -299,6 +429,10 @@ fn should_deliver_after_turn_ack(db : sql_db::Db, owner : TurnOwner, key : Strin
 fn handle_turn_written(db : sql_db::Db, owner : TurnOwner, key : String, turn : String, at_ms : Int64) -> Result[Bool, sql_db::SqlError] {
   match owner.active.get(key) {
     Some(r) if r.turn == turn => {
+      if r.direct_in_flight() {
+        r.clear_direct_written()
+        return Ok(should_deliver_after_turn_ack(db, owner, key, r))
+      }
       acknowledge(db, owner, key, r, at_ms)?
       let _ = owner.failed_input.remove(key)
       if owner.long_chat_pending.get(key) == Some(turn) { let _ = owner.long_chat_pending.remove(key) }
@@ -308,12 +442,25 @@ fn handle_turn_written(db : sql_db::Db, owner : TurnOwner, key : String, turn : 
   }
 }
 
-// Handles `Request::Read(key, turn)`: clears `unread` for the active turn and returns true when a queued message,
-// letter, or notice can now steer the active turn.
+// Handles `Request::Read(key, turn)`: clears `unread` for the active turn, clears any earlier declared
+// turn state (parity with `sessions_actors` `undeclare_k`: a steered message read after the turn said its
+// state invalidates that state), and returns true when queued input can now steer the active turn.
 fn handle_turn_read(db : sql_db::Db, owner : TurnOwner, key : String, turn : String) -> Bool {
   match owner.active.get(key) {
     Some(r) if r.turn == turn => {
-      r.clear_unread()
+      if r.direct_in_flight() {
+        r.clear_direct_read()
+        return should_deliver_after_turn_ack(db, owner, key, r)
+      }
+      // A runner can report Read before Written. Consume it once, but wait for both before steering again.
+      if r.unread {
+        r.clear_unread()
+        cancel_mid_turn_wait(owner, key)
+        let _ = db.run(
+          "UPDATE turns SET declared=NULL, wait_seconds=NULL WHERE id=?1 AND session_key=?2 AND ended_at IS NULL AND declared IS NOT NULL",
+          [base_codec::json_str(turn), base_codec::json_str(key)],
+        )
+      }
       should_deliver_after_turn_ack(db, owner, key, r)
     }
     _ => false
@@ -323,7 +470,7 @@ fn handle_turn_read(db : sql_db::Db, owner : TurnOwner, key : String, turn : Str
 fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, pending : PendingInput, at : Int64) -> Result[Unit,sql_db::SqlError] {
   let now = sql_db::int64_to_json(at)
   let k = base_codec::json_str(key)
-  if pending.deliveries.length()>0 || pending.choices.length()>0 || pending.widgets.length()>0 { db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+  if pending.deliveries.length()>0 || pending.choices.length()>0 || pending.widgets.length()>0 || pending.moved { db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
     for item in pending.deliveries {
       let table = if item.letter { "letter_deliveries" } else { "deliveries" }
       let _ = t.run("UPDATE "+table+" SET delivered_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND delivered_at IS NULL",[now,k,item.thread,item.n])?
@@ -332,6 +479,7 @@ fn commit_pending_input(db : sql_db::Db, notices : InboxNotices, key : String, p
       let _ = t.run("UPDATE card_choices SET told_at=?1 WHERE session=?2 AND thread=?3 AND n=?4 AND told_at IS NULL",[now,k,sql_db::row_val(choice,"thread"),sql_db::row_val(choice,"n")])?
     }
     station_store::mark_widget_models_told(t, key, pending.widgets, at)?
+    if pending.moved { station_store::mark_moved_note_told(t, key, at)? }
     Ok(())
   })? }
   notices.ack(key,pending.notices_upto)
@@ -345,13 +493,15 @@ fn pending_row_at(row : Map[String,base_codec::Json]) -> Double {
   }
 }
 
-let PENDING_SAID_SQL : String = "SELECT s.*,0 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,m.ts AS trigger_ts,m.author_kind AS incoming_kind,m.author AS incoming_author,COALESCE(m.from_bot,0) AS incoming_from_bot,m.text AS incoming,COALESCE(m.attachments,'') AS incoming_attachments,COALESCE(m.quotes,'') AS incoming_quotes,COALESCE(m.at,0) AS incoming_at FROM deliveries d JOIN sessions s ON s.key=d.session AND " + INBOX_SESSION_LIVE + " JOIN threads t ON t.id=d.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=d.thread AND ts.session=d.session AND ts.left_at IS NULL LEFT JOIN entries m ON m.thread=d.thread AND m.n=d.n WHERE d.delivered_at IS NULL ORDER BY d.rowid"
+let PENDING_SAID_SQL : String = "SELECT s.*,0 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,m.ts AS trigger_ts,m.author_kind AS incoming_kind,m.author AS incoming_author,COALESCE(m.from_bot,0) AS incoming_from_bot,COALESCE(m.client,'') AS incoming_client,m.text AS incoming,COALESCE(m.attachments,'') AS incoming_attachments,COALESCE(m.quotes,'') AS incoming_quotes,COALESCE(m.at,0) AS incoming_at FROM deliveries d JOIN sessions s ON s.key=d.session AND " + INBOX_SESSION_LIVE + " JOIN threads t ON t.id=d.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=d.thread AND ts.session=d.session AND ts.left_at IS NULL LEFT JOIN entries m ON m.thread=d.thread AND m.n=d.n WHERE d.delivered_at IS NULL ORDER BY +d.rowid"
 
 fn pending_batches_read(
   db : sql_db::Db,
   notices : InboxNotices,
   on_said : Option[() -> Unit] = None,
   bots : Map[String, (String, String)] = Map::new(),
+  data~ : String = "",
+  people~ : Option[host_connects::PeopleNames] = None,
 ) -> Result[(Array[InputBatch], Bool), sql_db::SqlError] {
   db.savepoint_swallow_err(
     "pending_batches_read",
@@ -361,7 +511,9 @@ fn pending_batches_read(
         Err(builders_core::StepError::Sql(e)) => return Err(e)
         Err(_) => false
       }
-      let said = if station_store::has_any_pending_db(sp_db)? { sp_db.all(PENDING_SAID_SQL, [])? } else { [] }
+      // One look at what waits, in this snapshot, guards both reads: nothing waiting reads neither table.
+      let has_pending = station_store::has_any_pending_db(sp_db)?
+      let said = if has_pending { sp_db.all(PENDING_SAID_SQL, [])? } else { [] }
       match on_said { Some(f) => f(); None => () }
       let unprepared_keys : Map[String, Bool] = Map::new()
       for row in said {
@@ -389,14 +541,14 @@ fn pending_batches_read(
           None => ()
         }
       }
-      let letters_head = "SELECT s.*,1 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,COALESCE(l.ts,'') AS trigger_ts,'' AS incoming_kind,'' AS incoming_author,l.text AS incoming,"
-      let letters_legacy_head = "SELECT s.*,1 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,'' AS trigger_ts,'' AS incoming_kind,'' AS incoming_author,l.text AS incoming,"
-      let letters_tail = ",'' AS incoming_quotes,COALESCE(l.at,0) AS incoming_at FROM letter_deliveries d JOIN sessions s ON s.key=d.session AND "+INBOX_SESSION_LIVE+" JOIN threads t ON t.id=d.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=d.thread AND ts.session=d.session AND ts.left_at IS NULL LEFT JOIN letters l ON l.thread=d.thread AND l.n=d.n WHERE d.delivered_at IS NULL ORDER BY d.rowid"
-      let letters = match sp_db.all(letters_head + "COALESCE(l.attachments,'') AS incoming_attachments" + letters_tail, []) {
+      let letters_head = "SELECT s.*,1 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,COALESCE(l.ts,'') AS trigger_ts,'' AS incoming_kind,'' AS incoming_author,l.text AS incoming,l.author_kind AS letter_kind,l.author AS letter_author,COALESCE(l.letter,'') AS letter_json,"
+      let letters_legacy_head = "SELECT s.*,1 AS letter,d.thread,d.n,t.surface AS incoming_surface,ts.connect AS incoming_connect,t.channel,t.thread_ts,'' AS trigger_ts,'' AS incoming_kind,'' AS incoming_author,l.text AS incoming,'' AS letter_kind,'' AS letter_author,'' AS letter_json,"
+      let letters_tail = ",'' AS incoming_quotes,COALESCE(l.at,0) AS incoming_at FROM letter_deliveries d JOIN sessions s ON s.key=d.session AND "+INBOX_SESSION_LIVE+" JOIN threads t ON t.id=d.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=d.thread AND ts.session=d.session AND ts.left_at IS NULL LEFT JOIN letters l ON l.thread=d.thread AND l.n=d.n WHERE d.delivered_at IS NULL ORDER BY +d.rowid"
+      let letters = if !has_pending { [] } else { match sp_db.all(letters_head + "COALESCE(l.attachments,'') AS incoming_attachments" + letters_tail, []) {
         Ok(rows) => rows
         Err(e) if e.message.contains("no such column: l.attachments") || e.message.contains("no such column: l.ts") => sp_db.all(letters_legacy_head + "'' AS incoming_attachments" + letters_tail, [])?
         Err(e) => return Err(e)
-      }
+      } }
       let keys : Array[String] = []
       let said_by_key : Map[String,Array[Map[String,base_codec::Json]]] = Map::new()
       let letters_by_key : Map[String,Array[Map[String,base_codec::Json]]] = Map::new()
@@ -442,7 +594,15 @@ fn pending_batches_read(
         }
         let mut i = 0
         let mut j = 0
+        // (a batch ends at a thread command after messages, and at a message after commands: what is left waits; but a
+        // `-stop`, which hub.ts `deliver` does as it comes: one held behind a turn that cannot take what came before it
+        // (a compaction's) would never be done, and any command held between those messages and the `-stop` must still
+        // run in order before `-stop` drops what preceded it)
+        let mut cut = false
+        let mut stopped = false
+        let held_commands : Array[(InputMark, ThreadCommand)] = []
         while i < s_rows.length() || j < l_rows.length() {
+          if stopped { break }
           let is_said = j >= l_rows.length() || (i < s_rows.length() && pending_row_at(s_rows[i]) <= pending_row_at(l_rows[j]))
           let (row, before_ts) = if is_said {
             let r = s_rows[i]
@@ -457,13 +617,41 @@ fn pending_batches_read(
           let batch = match by_key.get(key) {
             Some(b) => b
             None => {
-              let b = InputBatch::{session:row,deliveries:[],messages:[],trigger:sql_db::row_val(row,"thread"),live_thread:base_codec::json_null(),trigger_ts:"",person:None,notices_upto:0L}
+              let b = InputBatch::{session:row,deliveries:[],messages:[],trigger:sql_db::row_val(row,"thread"),live_thread:base_codec::json_null(),trigger_ts:"",person:None,notices_upto:0L,hinted:Map::new(),human_texts:[],commands:[]}
               by_key.set(key,b)
               ordered.push(b)
               b
             }
           }
-          batch.add_delivery(sp_db, row, before_ts=before_ts, bots=bots)
+          let command = if is_said { thread_command(text_column(row, "incoming")) } else { None }
+          match command {
+            // (a `-stop` after messages not given yet is not held behind them: they are what it lets go, as hub.ts
+            // `deliver` stops at once and takes all that waited; commands held before the `-stop` flush first in order)
+            Some(Stop) => {
+              batch.deliveries.clear()
+              batch.messages.clear()
+              for hc in held_commands { batch.commands.push(hc) }
+              held_commands.clear()
+              batch.commands.push((input_mark_of(row), Stop))
+              cut = true
+              stopped = true
+            }
+            Some(cmd) => {
+              if batch.deliveries.length() == 0 && !cut {
+                batch.commands.push((input_mark_of(row), cmd))
+              } else {
+                held_commands.push((input_mark_of(row), cmd))
+                cut = true
+              }
+            }
+            None => {
+              if batch.commands.length() > 0 || cut {
+                cut = true
+              } else {
+                batch.add_delivery(sp_db, row, before_ts=before_ts, bots=bots, data=data, people=people)
+              }
+            }
+          }
         }
       }
       for key in notices.pending.keys() {
@@ -474,7 +662,7 @@ fn pending_batches_read(
         }
         match row {
           Some(s) => {
-            let b = InputBatch::{session:s,deliveries:[],messages:[],trigger:base_codec::json_null(),live_thread:base_codec::json_null(),trigger_ts:"",person:None,notices_upto:0L}
+            let b = InputBatch::{session:s,deliveries:[],messages:[],trigger:base_codec::json_null(),live_thread:base_codec::json_null(),trigger_ts:"",person:None,notices_upto:0L,hinted:Map::new(),human_texts:[],commands:[]}
             b.add_notices(notices.pending[key])
             ordered.push(b)
           }
@@ -487,8 +675,8 @@ fn pending_batches_read(
   )
 }
 
-fn pending_batches(db : sql_db::Db, notices : InboxNotices, bots : Map[String, (String, String)] = Map::new()) -> Result[Array[InputBatch],sql_db::SqlError] {
-  let (batches, _) = pending_batches_read(db, notices, bots=bots)?
+fn pending_batches(db : sql_db::Db, notices : InboxNotices, bots : Map[String, (String, String)] = Map::new(), data~ : String = "", people~ : Option[host_connects::PeopleNames] = None) -> Result[Array[InputBatch],sql_db::SqlError] {
+  let (batches, _) = pending_batches_read(db, notices, bots=bots, data=data, people=people)?
   Ok(batches)
 }
 
@@ -613,7 +801,7 @@ fn deliver_pending_prepare(
   start_prep : (String, host_runtime::CancelToken, host_runtime::Mailbox[Request]) -> Unit,
 ) -> Result[Array[InputBatch], String] {
   owner.borrow.reconcile_slots(owner)
-  let (batches, has_unprepared) = match pending_batches_read(db, owner.notices, bots=owner.connect_bots) {
+  let (batches, has_unprepared) = match pending_batches_read(db, owner.notices, bots=owner.connect_bots, data=owner.data, people=owner.people) {
     Ok(v) => v
     Err(err) => return Err(err.message)
   }
@@ -633,6 +821,11 @@ fn deliver_pending_cmft_prepare(db : sql_db::Db, owner : TurnOwner, key : String
   }
 }
 
+fn slash_invoked(texts : Array[String]) -> Bool {
+  for t in texts { if station_sessions::extract_slash_invocations(t).length() > 0 { return true } }
+  false
+}
+
 fn deliver_pending_with(
   db : sql_db::Db,
   owner : TurnOwner,
@@ -645,23 +838,51 @@ fn deliver_pending_with(
   on_start_turn : (InputBatch, Map[String, base_codec::Json], String, base_codec::Json, Option[String], String, PendingInput, String) -> Result[Bool, String],
   now_ms : Int64,
   on_files_kick~ : Option[(Map[String, base_codec::Json]) -> Bool] = None,
+  on_login~ : Option[(Map[String, base_codec::Json]) -> Option[ClaudeLogin]] = None,
+  on_skills~ : Option[(Map[String, base_codec::Json]) -> Array[station_sessions::ResolvedSkill]] = None,
+  // (a command asked of the actor to be done; one its mailbox did not take is asked again the next round)
+  on_command~ : Option[(String, ThreadCommand, InputMark) -> Unit] = None,
 ) -> Result[Unit, String] {
   let batches = cap_order_batches(db, owner, deliver_pending_prepare(db, owner, on_legacy_prep)?)
   for batch in batches {
     let row = batch.session
     let key = text_column(row, "key")
     match only_keys { Some(ks) if !ks.contains(key) => continue; _ => () }
+    // Keep incoming deliveries for the last sync. Commands too must not stop
+    // a turn that is finishing here or start a compact turn on the source.
+    if moving_here(owner,key) { continue }
+    // A thread's commands, before whatever holds the session's turns back: a `-stop` is for a session at work or held
+    // (hub.ts `deliver`: done as it is delivered). Asked of the actor (`on_command`), which takes each as delivered as
+    // it does it (`take_thread_command`): until then it waits, asked again each round; nothing else of the session is
+    // given before they are.
+    if batch.commands.length() > 0 {
+      match on_command {
+        Some(f) => { for c in batch.commands { let (mark, cmd) = c; f(key, cmd, mark) } }
+        None => ()
+      }
+      continue
+    }
     let newest = batch.newest()
     if owner.failed_input.get(key) == Some(newest) { continue }
     match on_files_kick { Some(kick) if !owner.active.contains(key) && kick(row) => continue; _ => () }
-    if owner.rooms.held(key) || owner.tiers.holds(key) || has_auth_recheck_waiter(owner, key) || !on_cmft_ready(key) { continue }
+    if owner.rooms.held(key) || owner.tiers.holds(key) || has_suspended_turn(owner, key) || !on_cmft_ready(key) { continue }
     let running = owner.active.get(key)
-    match running { Some(r) if r.pending.is_some() || r.unread || !r.steerable => continue; _ => () }
+    // (a turn is steered only once its prompt was written: until then what it holds as given is its prompt's alone,
+    // which a relaunch of it carries: `Running::relaunch_pending`)
+    match running { Some(r) if !r.can_steer_now() => continue; _ => () }
+    // (a turn being stopped is given nothing more: what came after waits for the next one)
+    if running.is_some() && owner.stopping.contains(key) { continue }
     let rt = text_column(row, "runtime")
     if rt != "claude" && rt != "codex" && !is_acp_runtime(rt) && !is_bridge_wire_runtime(rt) { continue }
     let prof_id = text_column(row, "profile")
     let pinned = sql_db::row_val(row, "profile_pinned") is Num(n, _) && n != 0.0
     if running.is_none() && !on_idle_ready(row, key, rt, prof_id, pinned) { continue }
+    // (a turn to start on a local Claude login being read is not made: its messages wait for the login, given as it is
+    // read, actor.pion `ClaudeHanded`; the login looked at here is the one its start is made with, deliver_pending)
+    match (running, on_login) {
+      (None, Some(look)) => match look(row) { Some(LoginWaiting) => continue; _ => () }
+      _ => ()
+    }
     let keyarg = base_codec::json_str(key)
     let row_connect = text_column(row, "connect")
     let row_ws = text_column(row, "ws")
@@ -695,20 +916,32 @@ fn deliver_pending_with(
     } else {
       ("", [], [])
     }
-    let (notes_text, next_told) = match prepare_turn_notes_and_instructions(db, owner, row, isolated, home_ws_res) {
-      Ok(pair) => pair
-      Err(_) => continue
+    // (the station's notes are said as a turn begins, never into a turn under way: actor.ts `prepareTurn`)
+    let (notes_text, next_told) = if running.is_some() { ("", None) } else {
+      match prepare_turn_notes_and_instructions(db, owner, row, isolated, home_ws_res) {
+        Ok(pair) => pair
+        Err(_) => continue
+      }
     }
     let notes_prefix = if notes_text == "" { "" } else { notes_text + "\n\n" }
-    let body_text = batch.messages.join("\n")
+    let said_text = batch.messages.join("\n")
+    // (skills a person's message invoked by name, said after it: actor.ts `formatDelivery`, `formatSkillInvocations`)
+    let invoked = match on_skills {
+      Some(resolve) if slash_invoked(batch.human_texts) => station_sessions::format_skill_invocations(batch.human_texts, resolve(row))
+      _ => ""
+    }
+    let body_text = if invoked == "" { said_text } else if said_text == "" { invoked } else { said_text + "\n\n" + invoked }
     let choices_prefix = if prefix == "" { "" } else if body_text == "" { prefix } else { prefix + "\n\n" }
-    let prompt = user_line(notes_prefix + projects_prefix + choices_prefix + body_text + widget_suffix)
-    let pending = PendingInput::{ deliveries: batch.deliveries, notices_upto: batch.notices_upto, choices: told, widgets: widget_pairs, newest: newest }
+    // (its chat moved here: said once, after the projects and before the rest, actor.ts `handedWithChoices`)
+    let after_moved = choices_prefix + body_text + widget_suffix
+    let moved = match station_store::untold_moved_note(db, key) { Ok(Some(m)) => m; _ => "" }
+    let moved_prefix = if moved == "" { "" } else if after_moved == "" { moved } else { moved + "\n\n" }
+    let prompt = user_line(notes_prefix + projects_prefix + moved_prefix + after_moved)
+    let pending = PendingInput::{ deliveries: batch.deliveries, notices_upto: batch.notices_upto, choices: told, widgets: widget_pairs, moved: moved != "", newest: newest }
     match running {
       Some(r) => {
         cancel_waiting(owner, key)
-        if r.input.send(prompt) {
-          commit_turn_notes(db, key, next_told)
+        if r.steer(prompt, now_ms) {
           mark_workspace_projects_told(owner, key, proj_names, proj_tags)
           r.pending = Some(pending)
           r.mark_unread_deliveries(batch.deliveries)
@@ -718,6 +951,8 @@ fn deliver_pending_with(
         let thawing = on_files_wait(row)
         if thawing == Some("") { continue }
         if on_start_turn(batch, row, key, keyarg, thawing, prompt, pending, newest)? {
+          // (this turn holds its messages: a start held for a model not reached is not made again besides)
+          net_redeliver_drop(owner, key)
           commit_turn_notes(db, key, next_told)
           mark_workspace_projects_told(owner, key, proj_names, proj_tags)
         }
@@ -741,24 +976,12 @@ fn preturn_prepare_turn(
   let cfg = match failover_disk_json(w_opt, owner.data + "/config.json") { Ok(c) => c; Err(_) => base_codec::json_obj([]) }
   let home = failover_home_ws(w_opt, owner.data)
   let (rt, prof_next) = maybe_failover_before_turn_with_config(w_opt, db, owner, cfg, home, now_ms, row, key, rt_in, prof_in, pinned)
-  let mut prof_id = match cap_check_and_enqueue(w_opt, db, owner, cfg, home, row, key, rt, prof_next, pinned, now_ms) { Some(p) => p; None => return false }
+  let prof_id = match cap_check_and_enqueue(w_opt, db, owner, cfg, home, row, key, rt, prof_next, pinned, now_ms) { Some(p) => p; None => return false }
   match w_opt {
     Some(w) => {
-      // TOCTOU cap failover (`new-account-cap.test.ts:834`): if unpinned and capped, switch to another uncapped profile.
-      if !pinned && owner.borrow.is_slot_capped(w, key, prof_id) {
-        let listed = parse_session_profiles(row)
-        match select_profile(w, db, owner, rt, optional(text_column(row, "model")), optional(text_column(row, "ws")), listed, [prof_id], false) {
-          Ok(next_p) if next_p.id != prof_id => {
-            let _ = db.run("UPDATE sessions SET profile=?1,runtime_session_id=NULL WHERE key=?2 AND profile=?3 AND profile_pinned=0 AND archived_at IS NULL", [base_codec::json_str(next_p.id), base_codec::json_str(key), base_codec::json_str(prof_id)])
-            row.set("profile", base_codec::json_str(next_p.id))
-            row.set("runtime_session_id", base_codec::json_null())
-            owner.borrow.release_slot(key)
-            prof_id = next_p.id
-          }
-          _ => ()
-        }
-      }
-      if owner.borrow.waits_slot(w, owner, key, prof_id, pinned) { return false }
+      // (a chat its platform's user began waits a while for whose it is: starter_email.pion)
+      if starter_email_waits(owner, db, row, now_ms) { return false }
+      if owner.borrow.waits_slot(w, owner, key, prof_id, pinned || cap_admitted(db, key) == prof_id, ws=text_column(row, "ws")) { return false }
       if owner.borrow.waits(w, owner, prof_id, rt, text_column(row, "ws")) { return false }
       if model_server_waits_for_turn(w, db, owner, cfg, key, rt, prof_id, optional(text_column(row, "model"))) { return false }
     }
@@ -768,6 +991,8 @@ fn preturn_prepare_turn(
 }
 
 fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, only_keys~ : Option[Array[String]] = None) -> Result[Unit,String] {
+  // (each session's local Claude login as `on_login` looked at it, the one its start is then made with: never read twice)
+  let looked : Map[String, ClaudeLogin] = Map::new()
   deliver_pending_with(
     db,
     owner,
@@ -802,10 +1027,9 @@ fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
       let kind = if batch.deliveries.length() == 0 { "input" } else { "message" }
       let _ = owner.nudging.remove(key); owner.failover.tools.reset_restarts(key); let _ = owner.failover.tools.cancel_retry(key)
       cancel_waiting(owner, key)
-      e.app.gen().counters.now = now
-      e.store("startTurnFor", [base_codec::json_str(turn), keyarg, base_codec::json_str(kind), by])?
+      e.start_turn_for(now.to_int64(), turn, keyarg, kind, by)?
       if thawing.is_some() { consume_restore_error(key) }
-      match (match thawing { Some(why) => Err(why); None => start_runner(w, s, e, db, owner, row, key, turn, prompt, false, cmft_prepared=cmft_prep) }) {
+      match (match thawing { Some(why) => Err(why); None => start_runner(w, s, e, db, owner, row, key, turn, prompt, false, cmft_prepared=cmft_prep, login=looked.get(key)) }) {
         Err(err) => {
           let tid_live = match batch.live_thread { Num(d, _) if d > 0.0 => d.to_int64(); _ => 0L }
           if thawing.is_none() && handle_open_failure_failover(Some(w), Some(s), e, db, owner, row, key, turn, prompt, err, Some(pending), tid_live, batch.trigger_ts, owner.wall_ms(w)) { return Ok(true) }
@@ -828,5 +1052,16 @@ fn deliver_pending(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, own
     },
     owner.wall_ms(w),
     on_files_kick=Some(fn(row : Map[String, base_codec::Json]) -> Bool { files_kick(w, s, owner, row) }),
+    on_skills=Some(fn(row : Map[String, base_codec::Json]) -> Array[station_sessions::ResolvedSkill] { session_resolved_skills(w, owner.data, row, "").1 }),
+    on_login=Some(fn(row : Map[String, base_codec::Json]) -> Option[ClaudeLogin] {
+      let got = local_claude_login_now(w, owner, row)
+      match got { Some(l) => looked.set(text_column(row, "key"), l); None => { let _ = looked.remove(text_column(row, "key")) } }
+      got
+    }),
+    // (a thread's command done on the actor's next round, where the station's jobs are: thread_command.pion)
+    on_command=Some(fn(key : String, cmd : ThreadCommand, mark : InputMark) -> Unit {
+      let at = match (station_store::json_i64(mark.thread), station_store::json_i64(mark.n)) { (Some(t), Some(n)) => (t, n); _ => (0L, 0L) }
+      if owner.box.send(Request::ThreadCommandAsked(key, cmd, at.0, at.1)) { wake() }
+    }),
   )
 }

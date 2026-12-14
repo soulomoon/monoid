@@ -1,0 +1,232 @@
+import "host_upkeep"
+import "host_mesh"
+
+// Use the real serving queue. Keep the acknowledgements apart from the
+// background asks so a full Plane cannot hide a blocked request handler.
+fn refresh_send(q : host_mesh::PeerQueue, answers : host_mesh::PlaneInbox, ws : String, peer : String, servers : String) -> Unit {
+  let raw = "{\"method\":\"mcp.changed\",\"servers\":" + servers + "}"
+  let req = host_mesh::PeerRequest::local(ws, peer, raw, answers)
+  debug_assert(q.try_put(req) == Some(true), "accepted changed")
+  match answers.input.recv_timeout(2000L) {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(a), _))) => debug_assert(a.result.contains("\"ok\":true"), "changed acknowledged")
+    _ => panic("waiting for changed on the refresh pool")
+  }
+}
+
+fn refresh_take(p : host_mesh::PlaneInbox, workspace : String) -> (String, host_mesh::Reply) {
+  match p.input.recv_timeout(2000L) {
+    Ok(Some(host_mesh::PlaneMessage::AskBackground(Some(ws), id, raw, _, _, reply))) => {
+      debug_assert(ws == workspace && raw.contains("mcp.list"), "workspace and method")
+      (id, reply)
+    }
+    _ => panic("missing catalog read")
+  }
+}
+
+fn refresh_reply(r : host_mesh::Reply, hash : String) -> Unit {
+  let body = "{\"servers\":[{\"name\":\"toolbox\",\"hash\":\"" + hash + "\",\"tools\":[{\"name\":\"ping\"}]}]}"
+  r.tell(Ok(host_mesh::PeerAnswer::{ result: body, raw: None }))
+}
+
+fn refresh_queue(p : host_mesh::PlaneInbox) -> host_mesh::PeerQueue {
+  let queue = match p.input.recv_timeout(2000L) {
+    Ok(Some(host_mesh::PlaneMessage::Serve(_, _, q, _, _, _, _))) => q
+    _ => panic("missing MCP queue")
+  }
+  match p.input.recv_timeout(2000L) {
+    Ok(Some(host_mesh::PlaneMessage::WatchRostersLatch(_))) => ()
+    _ => panic("missing roster watch")
+  }
+  queue
+}
+
+fn refresh_contract(w : World) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let plane = host_mesh::PlaneInbox::new()
+    let answers = host_mesh::PlaneInbox::new()
+    let m = host_upkeep::ManagedMcp::start(w, s, "", Some(plane))
+    let q = refresh_queue(plane)
+    let held : Array[host_mesh::Reply] = []
+    for i in 0..<8 {
+      refresh_send(q, answers, "one", i.to_string(), "{\"toolbox\":\"old\"}")
+      let (_, r) = refresh_take(plane, "one")
+      held.push(r)
+    }
+    for j in 0..<4 {
+      for i in 0..<8 {
+        refresh_send(q, answers, "one", i.to_string(), "{\"toolbox\":\"h" + j.to_string() + "\"}")
+      }
+    }
+    refresh_send(q, answers, "one", "0", "{}")
+    debug_assert(plane.input.try_recv() is Err(_), "only eight active pulls")
+    for r in held { refresh_reply(r, "old") }
+    let seen : Map[String, Bool] = Map::new()
+    for _ in 0..<7 {
+      let (peer, r) = refresh_take(plane, "one")
+      debug_assert(peer != "0" && !seen.contains(peer), "one rerun per remaining key")
+      seen.set(peer, true)
+      refresh_reply(r, "h3")
+    }
+    // Every worker has left its previous handler when all eight are here.
+    for i in 0..<8 {
+      refresh_send(q, answers, "two", i.to_string(), "{\"toolbox\":\"other\"}")
+      let _ = refresh_take(plane, "two")
+    }
+    debug_assert(m.exposed_for(w, "one").length() == 7 && m.exposed_for(w, "two").length() == 0, "no resurrected or cross-workspace tools")
+    refresh_send(q, answers, "one", "1", "{}")
+    debug_assert(m.exposed_for(w, "one").length() == 6, "immediate revocation while saturated")
+    plane.stop(0L)
+    m.stop()
+  })
+  io_println(w, "MCP refresh: cancelled outstanding replies and joined")
+  scope(w, fn(s : Scope) -> Unit {
+    let plane = host_mesh::PlaneInbox::new()
+    let m = host_upkeep::ManagedMcp::start(w, s, "", Some(plane))
+    let q = refresh_queue(plane)
+    let answers = host_mesh::PlaneInbox::new()
+    let mut n = 0
+    while plane.input.try_send(host_mesh::PlaneMessage::Roster(None, host_mesh::Reply::{ queue: host_mesh::ReplyQueue::new(1), token: 0L, wake: 0L })) { n += 1 }
+    debug_assert(n > 0, "filled the plane inbox")
+    let limit = 2 * host_mesh::PEER_QUEUED_MOST
+    let attempts = m.peer_last_attempt.lock()
+    attempts.set("w\u{0}overflow", 1L)
+    m.peer_last_attempt.unlock()
+    for i in 0..<limit { refresh_send(q, answers, "w", i.to_string(), "{\"toolbox\":\"a\"}") }
+    refresh_send(q, answers, "w", "overflow", "{\"toolbox\":\"b\"}")
+    let after = m.peer_last_attempt.lock()
+    debug_assert(!after.contains("w\u{0}overflow"), "full admission released the attempt")
+    m.peer_last_attempt.unlock()
+    let synced = m.peer_synced.lock()
+    debug_assert(!synced.contains("w\u{0}overflow"), "not yet synchronized")
+    m.peer_synced.unlock()
+    for method in ["mcp.list", "mcp.digest"] {
+      let req = host_mesh::PeerRequest::local("w", "p", "{\"method\":\"" + method + "\"}", answers)
+      debug_assert(q.try_put(req) == Some(true), "accepted peer query")
+      match answers.input.recv_timeout(2000L) {
+        Ok(Some(host_mesh::PlaneMessage::Answered(_, Ok(a), _))) => debug_assert(a.result.contains("\"servers\""), "served from local state")
+        _ => panic("local response waited on the pool")
+      }
+    }
+    io_println(w, "MCP refresh: Plane full, attempts=" + (limit + 1).to_string() + ", overflow released, list and digest answered")
+    plane.stop(0L)
+    m.stop()
+  })
+  io_println(w, "MCP refresh: closed full Plane, stopped and joined")
+}
+
+// The second pull is a barrier: the first server has committed in memory,
+// even though a slow disk prevents any writer from saving the catalog.
+fn refresh_slow_disk(w : World, root : String) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let plane = host_mesh::PlaneInbox::new()
+    let answers = host_mesh::PlaneInbox::new()
+    let m = host_upkeep::ManagedMcp::start(w, s, root, Some(plane))
+    let q = refresh_queue(plane)
+    let _ = m.persist_lock.lock()
+    refresh_send(q, answers, "one", "p", "{\"toolbox\":\"a\",\"z\":\"old\"}")
+    let (_, first) = refresh_take(plane, "one")
+    refresh_reply(first, "a")
+    let (_, stale) = refresh_take(plane, "one")
+    refresh_send(q, answers, "one", "p", "{\"toolbox\":\"a\"}")
+    stale.tell(Ok(host_mesh::PeerAnswer::{ result: "{\"servers\":[{\"name\":\"z\",\"hash\":\"old\",\"tools\":[{\"name\":\"stale\"}]}]}", raw: None }))
+
+    refresh_send(q, answers, "two", "p", "{\"toolbox\":\"b\",\"z\":\"later\"}")
+    let (_, other) = refresh_take(plane, "two")
+    refresh_reply(other, "b")
+    let (_, last) = refresh_take(plane, "two")
+    debug_assert(m.exposed_for(w, "one").length() == 1 && m.exposed_for(w, "two").length() == 1, "read both commits while persistence waits")
+    last.tell(Ok(host_mesh::PeerAnswer::{ result: "{\"servers\":[]}", raw: None }))
+    m.persist_lock.unlock()
+    plane.stop(0L)
+    m.stop()
+  })
+  let saved = fs_read(w, root + "/mcp-catalog.json").unwrap_or("")
+  debug_assert(saved.contains("\"one\"") && saved.contains("\"two\"") && !saved.contains("stale"), "joined workers persisted the latest state")
+  io_println(w, "MCP refresh: two catalogs visible while disk blocked, stale reply rejected after join")
+}
+
+// Expire only the read cooldown, so each tools listing submits the same
+// recheck that a roster notification requests, without sleeps or polling.
+fn refresh_hints(w : World, m : host_upkeep::ManagedMcp, count : Int = 16) -> Unit {
+  for _ in 0..<count {
+    let attempts = m.peer_last_attempt.lock()
+    let _ = attempts.remove("home\u{0}p")
+    m.peer_last_attempt.unlock()
+    let _ = m.exposed_for(w, "home")
+  }
+}
+
+fn refresh_digest(plane : host_mesh::PlaneInbox) -> host_mesh::Reply {
+  match plane.input.recv_timeout(2000L) {
+    Ok(Some(host_mesh::PlaneMessage::AskBackground(Some("home"), "p", raw, _, _, r))) => {
+      debug_assert(raw.contains("mcp.digest"), "expected a recheck")
+      r
+    }
+    _ => panic("missing recheck")
+  }
+}
+
+fn refresh_recheck(w : World, root : String) -> Unit {
+  let data = root + "/recheck"
+  debug_assert(fs_mkdir_p(w, data + "/mesh"), "membership directory")
+  let roster = "{\"workspace\":\"home\",\"station\":\"self\",\"peers\":[{\"id\":\"p\"}]}"
+  debug_assert(fs_write(w, data + "/mesh/cloud.json", roster).is_ok(), "peer membership")
+  scope(w, fn(s : Scope) -> Unit {
+    let plane = host_mesh::PlaneInbox::new()
+    let answers = host_mesh::PlaneInbox::new()
+    let m = host_upkeep::ManagedMcp::start(w, s, data, Some(plane))
+    let q = refresh_queue(plane)
+    // Leave one worker. Two successive sentinels later fence its tail.
+    for i in 0..<7 {
+      refresh_send(q, answers, "busy", i.to_string(), "{\"toolbox\":\"held\"}")
+      let _ = refresh_take(plane, "busy")
+    }
+    refresh_send(q, answers, "home", "p", "{\"toolbox\":\"a\"}")
+    let (_, first) = refresh_take(plane, "home")
+    refresh_hints(w, m)
+    refresh_reply(first, "a")
+    let digest = refresh_digest(plane)
+    debug_assert(m.exposed_server_names_for(w, "home").length() == 1, "pull committed before recheck answered")
+    refresh_hints(w, m)
+    digest.tell(Ok(host_mesh::PeerAnswer::{ result: "{\"servers\":{}}", raw: None }))
+    let tail = refresh_digest(plane)
+    debug_assert(m.exposed_server_names_for(w, "home").length() == 0, "digest committed before tail answered")
+    // Catalog changes between digest and list, without a changed notification.
+    tail.tell(Ok(host_mesh::PeerAnswer::{ result: "{\"servers\":{\"toolbox\":\"digest-A\"}}", raw: None }))
+    let (_, fresh) = refresh_take(plane, "home")
+    refresh_reply(fresh, "listed-B")
+    refresh_send(q, answers, "fence", "0", "{\"toolbox\":\"a\"}")
+    let (_, fence) = refresh_take(plane, "fence")
+    debug_assert(m.exposed_for(w, "home").length() == 1, "newer list must be visible")
+    let saved = fs_read(w, data + "/mcp-catalog.json").unwrap_or("")
+    debug_assert(saved.contains("\"hash\":\"listed-B\""), "persist the hash of the returned tools")
+    refresh_hints(w, m, count=1)
+    refresh_reply(fence, "a")
+    let again = refresh_digest(plane)
+    again.tell(Ok(host_mesh::PeerAnswer::{ result: "{\"servers\":{\"toolbox\":\"listed-B\"}}", raw: None }))
+    // An unnecessary second list would arrive before this fence.
+    refresh_send(q, answers, "fence", "1", "{\"toolbox\":\"a\"}")
+    let (_, second) = refresh_take(plane, "fence")
+    refresh_reply(second, "a")
+    refresh_send(q, answers, "home", "p", "{}")
+    debug_assert(m.exposed_server_names_for(w, "home").length() == 0, "newer list still revocable")
+    io_println(w, "MCP refresh: digest A, list B persisted, digest B reused, removal visible")
+    // A newer authoritative pull queued behind a running A takes
+    // precedence over subsequent hints even when the hash returns to A.
+    refresh_send(q, answers, "home", "p", "{\"toolbox\":\"a\"}")
+    let (_, stale) = refresh_take(plane, "home")
+    refresh_send(q, answers, "home", "p", "{\"toolbox\":\"b\"}")
+    refresh_send(q, answers, "home", "p", "{\"toolbox\":\"a\"}")
+    refresh_hints(w, m)
+    refresh_reply(stale, "a")
+    let (_, current) = refresh_take(plane, "home")
+    debug_assert(m.exposed_server_names_for(w, "home").length() == 0, "same hash cannot revive a revoked generation")
+    refresh_reply(current, "a")
+    refresh_send(q, answers, "fence", "last", "{\"toolbox\":\"end\"}")
+    let _ = refresh_take(plane, "fence")
+    debug_assert(m.exposed_server_names_for(w, "home").length() == 1, "hints preserved the queued pull")
+    plane.stop(0L)
+    m.stop()
+  })
+  io_println(w, "MCP refresh: 16 hints per held pull and digest, both visible before one tail each")
+}

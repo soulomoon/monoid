@@ -11,7 +11,7 @@
 // recent files comes first, and which project a Claude session is found in first, stay the Rust's.
 import { type Dirent, closeSync, lstatSync, opendirSync, openSync, readSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { splitWhitespace, trim, trimStart } from "../../../client/core-ts/src/whitespace.ts";
+import { splitWhitespace, trim, trimStart } from "../../../shared/whitespace.ts";
 import { type Lang, tr } from "../../src/ops/i18n.ts";
 import { type Runtime, type Roots, roots, type MachineSession, extension, ROLLOUT_DEPTH, ROLLOUT_ENTRIES, rolloutOf } from "../../src/read/machine.ts";
 import { type Json, type Store, sessionOfRuntime } from "./store.ts";

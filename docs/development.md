@@ -128,7 +128,7 @@ node src\main.ts run --app $PWD --data $env:TEMP\stillfail-test
 
 ## Local desktop packages
 
-The desktop apps are mbui's (`apps/mbui/`): `apps/mbui/scripts/mac-app.sh` makes the macOS app (signed ad hoc without `MAC_SIGN_IDENTITY`), `apps/mbui/scripts/win.sh build` and `win.sh setup` the Windows app and its installer (Git Bash with MSVC's environment); `MBUI_VARIANT=stable` or `beta` builds them as still.fail's released apps rather than still.fail preview, a test app of its own. None of these publishes or installs the app. A redistributed fork also needs its own application identity, cloud origin and update feed; building alone does not configure those.
+The desktop apps are mbui's (`pion/app/`): `pion/app/scripts/mac-app.sh` makes the macOS app (signed ad hoc without `MAC_SIGN_IDENTITY`), `pion/app/scripts/win.sh build` and `win.sh setup` the Windows app and its installer (Git Bash with MSVC's environment); `MBUI_VARIANT=stable` or `beta` builds them as still.fail's released apps rather than still.fail preview, a test app of its own. An app signed ad hoc never reads a Keychain key another build kept (the Keychain refuses it and never asks), so run it with `MBUI_KEYS_IN_FILES=1` and its own `MBUI_CORE_DATA`. None of these publishes or installs the app. A redistributed fork also needs its own application identity, cloud origin and update feed; building alone does not configure those.
 
 ## Production self-hosting
 
@@ -136,4 +136,4 @@ Outside Cloudflare, the cloud runs on workerd: [cloud/selfhost/README.md](../clo
 
 The production path is Cloudflare-specific: Workers, Durable Objects, R2 and the relay Container, plus your own domains and Google OAuth client. Review `cloud/wrangler*.jsonc` and `cloud/deploy.py` before adapting it. The checked-in routes and release scripts target the maintainers' hosted service. Do not run them unchanged against a different account.
 
-Keep secrets in an external deployment directory selected by `STILLFAIL_DEPLOY_DIR`; see the inputs documented at the top of `cloud/deploy.py`. Firebase push, Google Cloud telemetry and PostHog are additional integrations, not prerequisites for the mocked local cloud. Existing operations notes include historical deployment details and are not a turnkey self-hosting guide.
+Keep secrets in an external deployment directory selected by `STILLFAIL_DEPLOY_DIR`; see the inputs documented at the top of `cloud/deploy.py`. Firebase push and Google Cloud telemetry are additional integrations, not prerequisites for the mocked local cloud. Existing operations notes include historical deployment details and are not a turnkey self-hosting guide.

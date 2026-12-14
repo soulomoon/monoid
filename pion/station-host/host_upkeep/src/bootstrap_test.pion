@@ -1,0 +1,370 @@
+import "base_codec"
+import "station_sys"
+
+fn bs_j(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) {
+    Ok(v) => v
+    Err(e) => panic("invalid json: " + e)
+  }
+}
+
+fn bs_line(id : String, installed : Bool, version : Option[String], state : String, msg : Option[String], checked_at : Option[Int64] = Some(1L), repairable : Bool = false, unusable : Bool = false) -> SoftwareLine {
+  SoftwareLine::{
+    id: id,
+    name: id,
+    installed: installed,
+    version: version,
+    latest: None,
+    newer: false,
+    downgrade: false,
+    earlier: [].to_imm(),
+    channel: None,
+    auto: None,
+    auto_after: None,
+    overridden: false,
+    override_base: None,
+    override_kind: None,
+    override_note: None,
+    auto_when: [].to_imm(),
+    auto_held: false,
+    updatable: true,
+    uninstallable: installed,
+    repairable: repairable,
+    unusable: unusable,
+    note: None,
+    state: state,
+    progress: None,
+    percent: None,
+    done: None,
+    message: match msg { Some(m) => Some(Said::Text(m)); None => None },
+    checked_at: checked_at,
+  }
+}
+
+test "bootstrap: parse_bootstrap_request enforces strict schema and runtime whitelist" {
+  match parse_bootstrap_request("{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\",\"codex\",\"claude\",\"agy\"]}") {
+    Ok(r) => {
+      debug_assert(r.revision == 1L, "rev 1")
+      debug_assert(r.accept_auto_chats == Some(true), "accept true")
+      let rts = r.runtimes.to_array()
+      debug_assert(rts.length() == 3 && rts[0] == "claude" && rts[1] == "codex" && rts[2] == "agy", "deduped order")
+    }
+    Err(e) => panic("expected ok, got: " + e)
+  }
+  match parse_bootstrap_request("{\"revision\":2}") {
+    Ok(r) => {
+      debug_assert(r.revision == 2L, "rev 2")
+      debug_assert(r.accept_auto_chats is None, "accept none")
+      debug_assert(r.runtimes.length() == 0, "empty runtimes")
+    }
+    Err(e) => panic("expected ok, got: " + e)
+  }
+  let bad = [
+    "",
+    "null",
+    "[]",
+    "{}",
+    "{\"revision\":0}",
+    "{\"revision\":-1}",
+    "{\"revision\":1.5}",
+    "{\"revision\":\"1\"}",
+    "{\"revision\":1,\"unknown\":true}",
+    "{\"revision\":1,\"accept_auto_chats\":\"true\"}",
+    "{\"revision\":1,\"runtimes\":\"claude\"}",
+    "{\"revision\":1,\"runtimes\":[\"station\"]}",
+    "{\"revision\":1,\"runtimes\":[\"acp\"]}",
+    "{\"revision\":1,\"runtimes\":[\"bogus\"]}",
+  ]
+  for s in bad {
+    debug_assert(parse_bootstrap_request(s) is Err(_), "must reject: " + s)
+  }
+}
+
+test "bootstrap: lifecycle, idempotent no-op after completion, restart recovery, and updates unavailable 503" {
+  let data = wqu_tmp_dir("bootstrap-life")
+  let state = BootstrapState::new()
+
+  // 1. Idle before any PUT
+  let r0 = bootstrap_get(state, data, None)
+  debug_assert(r0.status == 200, "idle 200")
+  let j0 = bs_j(r0.body)
+  debug_assert(jstr(j0, "state") == "idle", "state idle")
+  debug_assert(base_codec::json_get(j0, "accept_auto_chats") is Some(Bool(false)), "accept false")
+
+  // 2. Updates unavailable with non-empty runtimes -> 503, config untouched
+  let r503 = bootstrap_put(state, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, None, fn() -> Unit {})
+  debug_assert(r503.status == 503, "503 when updates unavailable")
+  debug_assert(!bootstrap_config_accept_auto(data), "config untouched on 503")
+
+  // 3. Updates unavailable with empty runtimes -> ready
+  let mut cfg_notified = 0
+  let r_empty = bootstrap_put(state, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[]}", None, None, fn() -> Unit { cfg_notified = cfg_notified + 1 })
+  debug_assert(r_empty.status == 200, "empty runtimes 200")
+  debug_assert(cfg_notified == 1, "config_changed notified")
+  let je = bs_j(r_empty.body)
+  debug_assert(jstr(je, "state") == "ready", "empty runtimes ready")
+  debug_assert(bootstrap_config_accept_auto(data), "acceptAutoChats persisted true")
+
+  // 4. Customer disables acceptAutoChats -> same revision PUT is pure no-op
+  let _ = update_config_with(data, bootstrap_read_disk_opt, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    base_codec::json_obj_set(fs, "acceptAutoChats", base_codec::json_bool(false))
+    Ok(true)
+  })
+  let r_noop = bootstrap_put(state, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[]}", None, None, fn() -> Unit { cfg_notified = cfg_notified + 1 })
+  debug_assert(r_noop.status == 200, "noop 200")
+  debug_assert(cfg_notified == 1, "must not re-notify config")
+  debug_assert(!bootstrap_config_accept_auto(data), "must not overwrite customer acceptAutoChats")
+
+  // 5. Revision 2 with UpdatesDoor: triggers only uninstalled runtime, advances to ready once installed
+  let door = UpdatesDoor::new()
+  door.show([
+    bs_line("claude", false, None, "idle", None),
+    bs_line("codex", true, Some("0.42.0"), "idle", None),
+  ])
+  let calls : Array[String] = []
+  let r2 = bootstrap_put_with(
+    state,
+    data,
+    "{\"revision\":2,\"accept_auto_chats\":true,\"runtimes\":[\"claude\",\"codex\"]}",
+    None,
+    Some(door),
+    fn() -> Unit { cfg_notified = cfg_notified + 1 },
+    fn(u : UpdatesDoor, id : String) -> Result[Unit, (Int, String, Option[String])] {
+      calls.push(id)
+      u.show([
+        bs_line("claude", false, None, "updating", None),
+        bs_line("codex", true, Some("0.42.0"), "idle", None),
+      ])
+      Ok(())
+    },
+  )
+  debug_assert(r2.status == 200, "rev 2 200")
+  let j2 = bs_j(r2.body)
+  debug_assert(jstr(j2, "state") == "applying", "rev 2 applying")
+  debug_assert(bootstrap_config_accept_auto(data), "rev 2 sets acceptAutoChats true")
+  debug_assert(calls.length() == 1 && calls[0] == "claude", "only uninstalled claude triggered")
+
+  // 6. Simulate restart recovery (fresh BootstrapState, same revision 2, customer toggled acceptAutoChats off, claude idle, codex failed)
+  let _ = update_config_with(data, bootstrap_read_disk_opt, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    base_codec::json_obj_set(fs, "acceptAutoChats", base_codec::json_bool(false))
+    Ok(true)
+  })
+  let state2 = BootstrapState::new()
+  door.show([
+    bs_line("claude", false, None, "idle", None),
+    bs_line("codex", false, None, "failed", Some("network error")),
+  ])
+  let retry_calls : Array[String] = []
+  let r2_retry = bootstrap_put_with(
+    state2,
+    data,
+    "{\"revision\":2,\"accept_auto_chats\":true,\"runtimes\":[\"claude\",\"codex\"]}",
+    None,
+    Some(door),
+    fn() -> Unit { cfg_notified = cfg_notified + 1 },
+    fn(u : UpdatesDoor, id : String) -> Result[Unit, (Int, String, Option[String])] {
+      retry_calls.push(id)
+      u.show([
+        bs_line("claude", false, None, "updating", None),
+        bs_line("codex", false, None, "failed", Some("network error")),
+      ])
+      Ok(())
+    },
+  )
+  debug_assert(r2_retry.status == 200, "retry 200")
+  debug_assert(!bootstrap_config_accept_auto(data), "retry must not overwrite customer acceptAutoChats")
+  debug_assert(retry_calls.length() == 1 && retry_calls[0] == "claude", "retry only idle runtime and skip failed")
+  debug_assert(jstr(bs_j(r2_retry.body), "state") == "failed" && jstr(bs_j(r2_retry.body), "error") == "install_failed", "failed runtime surfaces fixed install_failed code")
+
+  // 7. Mark both installed -> GET advances completed_revision to 2 and returns ready
+  door.show([
+    bs_line("claude", true, Some("2.1.346"), "idle", None),
+    bs_line("codex", true, Some("0.42.0"), "idle", None),
+  ])
+  let r2_done = bootstrap_get(state2, data, Some(door))
+  debug_assert(r2_done.status == 200, "rev 2 done 200")
+  let j2d = bs_j(r2_done.body)
+  debug_assert(jstr(j2d, "state") == "ready", "rev 2 ready")
+  match base_codec::json_get(j2d, "completed_revision") {
+    Some(Num(n, _)) => debug_assert(n.to_int64() == 2L, "completed_revision 2")
+    _ => panic("missing completed_revision")
+  }
+
+  door.stop()
+}
+
+test "bootstrap: returns 503 while updates initializing or station self-updating without poisoning state" {
+  let data = wqu_tmp_dir("bootstrap-init-race")
+  let state = BootstrapState::new()
+  let door = UpdatesDoor::new()
+  let calls : Array[String] = []
+  let trigger = fn(u : UpdatesDoor, id : String) -> Result[Unit, (Int, String, Option[String])] {
+    calls.push(id)
+    u.show([
+      bs_line("station", true, Some("0.1.100"), "idle", None),
+      bs_line("claude", false, None, "updating", None),
+    ])
+    Ok(())
+  }
+
+  // 1a. Empty lines -> 503 "updates initializing", config.json and bootstrap.json untouched
+  let r_empty = bootstrap_put_with(state, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door), fn() -> Unit {}, trigger)
+  debug_assert(r_empty.status == 503 && jstr(bs_j(r_empty.body), "error") == "updates initializing", "empty lines 503")
+  debug_assert(!bootstrap_config_accept_auto(data), "config untouched on empty lines")
+  debug_assert(station_sys::lstat_raw(data + "/bootstrap.json").is_none(), "bootstrap.json not written")
+
+  // 1b. Lines with checked_at == None -> 503 "updates initializing"
+  door.show([
+    bs_line("station", true, Some("0.1.100"), "idle", None, checked_at=None),
+    bs_line("claude", false, None, "idle", None, checked_at=None),
+  ])
+  let r_unchecked = bootstrap_put_with(state, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door), fn() -> Unit {}, trigger)
+  debug_assert(r_unchecked.status == 503 && jstr(bs_j(r_unchecked.body), "error") == "updates initializing", "unchecked lines 503")
+  debug_assert(!bootstrap_config_accept_auto(data), "config untouched on unchecked lines")
+  debug_assert(calls.length() == 0, "no trigger on unchecked")
+
+  // 2a. Station self-updating on new revision -> 503 "station update in progress", config/bootstrap untouched
+  door.show([
+    bs_line("station", true, Some("0.1.100"), "updating", None),
+    bs_line("claude", false, None, "idle", None),
+  ])
+  let r_self = bootstrap_put_with(state, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door), fn() -> Unit {}, trigger)
+  debug_assert(r_self.status == 503 && jstr(bs_j(r_self.body), "error") == "station update in progress", "station updating 503")
+  debug_assert(!bootstrap_config_accept_auto(data), "config untouched while station updating")
+  debug_assert(station_sys::lstat_raw(data + "/bootstrap.json").is_none(), "bootstrap.json not written while station updating")
+  debug_assert(calls.length() == 0, "no trigger while station updating")
+
+  // 2b. Once station is idle and checked_at is set, PUT rev 1 succeeds
+  door.show([
+    bs_line("station", true, Some("0.1.100"), "idle", None),
+    bs_line("claude", false, None, "idle", None),
+  ])
+  let r1 = bootstrap_put_with(state, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door), fn() -> Unit {}, trigger)
+  debug_assert(r1.status == 200 && jstr(bs_j(r1.body), "state") == "applying", "rev 1 applying once ready")
+  debug_assert(bootstrap_config_accept_auto(data), "config written once ready")
+  debug_assert(calls.length() == 1 && calls[0] == "claude", "claude triggered")
+
+  // 3. Same-revision retry while station is self-updating: GET still returns 200 snapshot, PUT returns 503 without poisoning trigger_errors
+  let state2 = BootstrapState::new()
+  door.show([
+    bs_line("station", true, Some("0.1.100"), "updating", None),
+    bs_line("claude", false, None, "idle", None),
+  ])
+  let g_self = bootstrap_get(state2, data, Some(door))
+  debug_assert(g_self.status == 200 && jstr(bs_j(g_self.body), "state") == "applying", "GET returns snapshot during station self-update")
+  let r_retry_self = bootstrap_put_with(state2, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door), fn() -> Unit {}, trigger)
+  debug_assert(r_retry_self.status == 503 && jstr(bs_j(r_retry_self.body), "error") == "station update in progress", "same-rev retry 503 during self-update")
+  debug_assert(calls.length() == 1, "no trigger during self-update retry")
+
+  // GET when lines are empty on an in-progress revision returns 503 "updates initializing"
+  door.show([])
+  let g_init = bootstrap_get(state2, data, Some(door))
+  debug_assert(g_init.status == 503 && jstr(bs_j(g_init.body), "error") == "updates initializing", "GET 503 when initializing")
+
+  // Station returns to idle -> same-revision retry triggers claude cleanly
+  door.show([
+    bs_line("station", true, Some("0.1.100"), "idle", None),
+    bs_line("claude", false, None, "idle", None),
+  ])
+  let r_retry_ok = bootstrap_put_with(state2, data, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door), fn() -> Unit {}, trigger)
+  debug_assert(r_retry_ok.status == 200 && jstr(bs_j(r_retry_ok.body), "state") == "applying", "retry succeeds after station idle")
+  debug_assert(calls.length() == 2 && calls[1] == "claude", "claude re-triggered cleanly")
+
+  door.stop()
+}
+
+test "bootstrap: guards config replay, mid-trigger self-update race, runtime health ordering, and corrupt bootstrap.json" {
+  // 1. Crash after config.json write (bootstrapAutoChatsRevision=1) + customer disabled acceptAutoChats
+  let data1 = wqu_tmp_dir("bootstrap-cfg-replay")
+  let _ = update_config_with(data1, bootstrap_read_disk_opt, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    base_codec::json_obj_set(fs, "acceptAutoChats", base_codec::json_bool(false))
+    base_codec::json_obj_set(fs, "bootstrapAutoChatsRevision", base_codec::json_int64(1L))
+    Ok(true)
+  })
+  let state1 = BootstrapState::new()
+  let mut notified1 = 0
+  let r_rep1 = bootstrap_put(state1, data1, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[]}", None, None, fn() -> Unit { notified1 = notified1 + 1 })
+  debug_assert(r_rep1.status == 200 && !bootstrap_config_accept_auto(data1) && notified1 == 0, "replay rev 1 must not re-enable acceptAutoChats")
+  let r_rep2 = bootstrap_put(state1, data1, "{\"revision\":2,\"accept_auto_chats\":true,\"runtimes\":[]}", None, None, fn() -> Unit { notified1 = notified1 + 1 })
+  debug_assert(r_rep2.status == 200 && bootstrap_config_accept_auto(data1) && notified1 == 1, "rev 2 enables acceptAutoChats")
+
+  // 2. Mid-trigger race: preflight sees station idle, then trigger sees station updating -> 503 without poisoning trigger_errors
+  let data2 = wqu_tmp_dir("bootstrap-mid-race")
+  let state2 = BootstrapState::new()
+  let door2 = UpdatesDoor::new()
+  door2.show([
+    bs_line("station", true, Some("0.1.100"), "idle", None),
+    bs_line("claude", false, None, "idle", None),
+  ])
+  let mut flip_busy = true
+  let race_trigger = fn(u : UpdatesDoor, _id : String) -> Result[Unit, (Int, String, Option[String])] {
+    if flip_busy {
+      flip_busy = false
+      u.show([
+        bs_line("station", true, Some("0.1.100"), "updating", None),
+        bs_line("claude", false, None, "idle", None),
+      ])
+      return Err((400, "station busy", None))
+    }
+    u.show([
+      bs_line("station", true, Some("0.1.100"), "idle", None),
+      bs_line("claude", false, None, "updating", None),
+    ])
+    Ok(())
+  }
+  let r_race = bootstrap_put_with(state2, data2, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door2), fn() -> Unit {}, race_trigger)
+  debug_assert(r_race.status == 503 && jstr(bs_j(r_race.body), "error") == "station update in progress", "mid-trigger race returns 503")
+  door2.show([
+    bs_line("station", true, Some("0.1.100"), "idle", None),
+    bs_line("claude", false, None, "idle", None),
+  ])
+  let r_after = bootstrap_put_with(state2, data2, "{\"revision\":1,\"accept_auto_chats\":true,\"runtimes\":[\"claude\"]}", None, Some(door2), fn() -> Unit {}, race_trigger)
+  debug_assert(r_after.status == 200 && jstr(bs_j(r_after.body), "state") == "applying", "retry succeeds cleanly after race")
+  door2.stop()
+
+  // 3. Runtime health ordering: installed=true never overrides updating, failed, missing version, repairable=true, or unusable=true
+  //    AND installed-but-unusable runtimes must never trigger update() across repeated same-revision PUTs.
+  let data3 = wqu_tmp_dir("bootstrap-health")
+  let state3 = BootstrapState::new()
+  let door3 = UpdatesDoor::new()
+  door3.show([
+    bs_line("claude", true, Some("2.1.346"), "updating", None),
+    bs_line("codex", true, Some("0.42.0"), "idle", None, repairable=false, unusable=true),
+    bs_line("agy", true, None, "idle", None),
+  ])
+  let mut h_calls = 0
+  let h_trigger = fn(_u : UpdatesDoor, _id : String) -> Result[Unit, (Int, String, Option[String])] {
+    h_calls = h_calls + 1
+    Err((400, "secret raw error", None))
+  }
+  let r_h = bootstrap_put_with(state3, data3, "{\"revision\":1,\"runtimes\":[\"claude\",\"codex\",\"agy\"]}", None, Some(door3), fn() -> Unit {}, h_trigger)
+  let j_h = bs_j(r_h.body)
+  debug_assert(r_h.status == 200 && jstr(j_h, "state") == "failed" && jstr(j_h, "error") == "runtime_unusable", "unusable/missing-version fails with runtime_unusable")
+  debug_assert(h_calls == 0, "installed-but-unusable runtimes must not trigger update()")
+  let r_h2 = bootstrap_put_with(state3, data3, "{\"revision\":1,\"runtimes\":[\"claude\",\"codex\",\"agy\"]}", None, Some(door3), fn() -> Unit {}, h_trigger)
+  debug_assert(r_h2.status == 200 && jstr(bs_j(r_h2.body), "state") == "failed" && h_calls == 0, "repeated same-rev PUT keeps trigger count at 0")
+  match base_codec::json_get(j_h, "runtimes") {
+    Some(rts) => {
+      let c = base_codec::json_get(rts, "claude").unwrap_or(base_codec::json_null())
+      let x = base_codec::json_get(rts, "codex").unwrap_or(base_codec::json_null())
+      let a = base_codec::json_get(rts, "agy").unwrap_or(base_codec::json_null())
+      debug_assert(jstr(c, "state") == "installing", "installed+updating -> installing")
+      debug_assert(jstr(x, "state") == "failed" && jstr(x, "error") == "runtime_unusable", "unusable -> runtime_unusable")
+      debug_assert(jstr(a, "state") == "failed" && jstr(a, "error") == "runtime_unusable", "missing version -> runtime_unusable")
+    }
+    None => panic("missing runtimes")
+  }
+  door3.stop()
+
+  // 4. Corrupt bootstrap.json returns 500 without clobbering file
+  let data4 = wqu_tmp_dir("bootstrap-corrupt")
+  let bad = "{\"revision\":1,\"completed_revision\":2,\"accept_auto_chats\":null,\"runtimes\":[]}\n"
+  let _ = write_private(data4 + "/bootstrap.json", bad)
+  let state4 = BootstrapState::new()
+  let r_bad = bootstrap_get(state4, data4, None)
+  debug_assert(r_bad.status == 500 && jstr(bs_j(r_bad.body), "error") == "invalid bootstrap state", "corrupt state 500")
+  match station_sys::read_file_strict(data4 + "/bootstrap.json") {
+    Ok(b) => debug_assert(b.to_string() == bad, "corrupt file untouched")
+    Err(_) => panic("corrupt file disappeared")
+  }
+}

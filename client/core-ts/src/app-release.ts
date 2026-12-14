@@ -1,17 +1,26 @@
 // A build of the Windows app that its updater takes only once its words verify (scripts/release-sign.ts), as the
 // Electron app it took the place of took its installer: the feed's release carries the installer's .sig (`signed`, scripts/release-sign.ts file --kind
 // stillfail-desktop-win), whose words say its version and build, its file, its SHA-256 and size; signed by one of the
-// release keys (station/src/updates/keys.ts; or one the app's environment adds, STILLFAIL_RELEASE_KEYS, as the station's
-// and the desktop app's do: a test's own releases, a dev cloud's), the same build the feed offers, the same file, hash
-// and size. The host checks the installer's bytes against that hash as they come (mbui's win_update.h): what the cloud
-// serves cannot put another program in the app's place.
+// release keys (shared/release-keys.ts; or one the app's environment adds, STILLFAIL_RELEASE_KEYS: bare base64 Ed25519,
+// `ed25519:<b64>`, or `ml-dsa-87:<b64>`), the same build the feed offers, the same file, hash and size. When the trusted
+// key set includes keys of multiple algorithms (e.g. Ed25519 + ML-DSA-87), EVERY algorithm present in the trusted set
+// MUST verify (fail-closed hybrid dual-signature enforcement). The host checks the installer's bytes against that hash
+// as they come (mbui's win_update.h): what the cloud serves cannot put another program in the app's place.
 //
 // A release may offer deltas (scripts/delta.ts): `deltas`, each from one build, making `raw` (the package with its
 // contents stored, which the platform's installer is then given as before) or, without it, the release's file itself
 // (Android's APK). A delta only spares bytes: one malformed, or not smaller than the package, is not offered, never an
 // update refused. On Windows what it makes is checked against the signed words' `raw`, never the feed's own.
 import { ed25519 } from "@noble/curves/ed25519.js";
-import { RELEASE_KEYS } from "../../../shared/release-keys.ts";
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+import {
+  MAX_RELEASE_SIGNATURES,
+  RELEASE_KEYS,
+  type ReleaseKeyAlg,
+  expectedReleaseKeyBytes,
+  expectedReleaseSigBytes,
+  parseReleaseKeySpec,
+} from "../../../shared/release-keys.ts";
 import { fromBase64, hex, sha256 } from "./util.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -24,7 +33,7 @@ export function keyIdOf(raw: Uint8Array): string {
 
 export type DesktopReleaseKind = "stillfail-desktop-win" | "stillfail-desktop-mac" | "stillfail-desktop-linux";
 
-/// First build from which macOS and Linux desktop feeds MUST carry a verified Ed25519 manifest
+/// First build from which macOS and Linux desktop feeds MUST carry a verified manifest
 /// (Windows feeds are always required to be signed regardless of build number). Prevents
 /// signature-stripping downgrade attacks on all builds published after unified signing landed,
 /// while preserving compatibility with historical pre-cutover builds.
@@ -35,6 +44,22 @@ const KIND_LABELS: Record<DesktopReleaseKind, string> = {
   "stillfail-desktop-mac": "macOS",
   "stillfail-desktop-linux": "Linux",
 };
+
+interface CandidateSig {
+  alg: string;
+  key: string;
+  sig: string;
+}
+
+function verifyAlg(alg: ReleaseKeyAlg, pk: Uint8Array, words: Uint8Array, sig: Uint8Array): boolean {
+  if (sig.length !== expectedReleaseSigBytes(alg)) return false;
+  try {
+    if (alg === "ml-dsa-87") return ml_dsa87.verify(sig, words, pk);
+    return ed25519.verify(sig, words, pk);
+  } catch {
+    return false;
+  }
+}
 
 /// Why a desktop feed release (`win`, `mac`, or `linux`) is not to be taken, "" when its signed words verify.
 export function desktopReleaseUnverified(
@@ -56,16 +81,70 @@ export function desktopReleaseWords(
 ): { words: J } | { why: string } {
   const why = (why: string) => ({ why });
   const signed = release?.signed;
-  if (typeof signed?.release !== "string" || typeof signed?.signature !== "string") return why("the release is not signed");
-  const raw = keys.map((k) => fromBase64(k)).find((k) => k !== null && keyIdOf(k) === signed.key);
-  if (!raw) return why(`the release is signed by a key this app does not take (${String(signed.key)})`);
-  const words = fromBase64(signed.release), signature = fromBase64(signed.signature);
-  if (!words || !signature) return why("the release's signature is not base64");
-  let good = false;
-  try {
-    good = ed25519.verify(signature, words, raw);
-  } catch {}
-  if (!good) return why("the release's signature does not verify");
+  if (typeof signed?.release !== "string") return why("the release is not signed");
+
+  const candidates: CandidateSig[] = [];
+  if (signed.signature !== undefined) {
+    if (typeof signed.signature !== "string") return why("the release is not signed");
+    candidates.push({ alg: "ed25519", key: typeof signed.key === "string" ? signed.key : "", sig: signed.signature });
+  }
+  if (signed.signatures !== undefined) {
+    if (!Array.isArray(signed.signatures) || signed.signatures.length === 0 || signed.signatures.length > MAX_RELEASE_SIGNATURES) {
+      return why("the release's signatures list is malformed");
+    }
+    for (const item of signed.signatures) {
+      if (!item || typeof item !== "object" || typeof item.alg !== "string" || typeof item.key !== "string" || typeof item.sig !== "string") {
+        return why("the release's signatures list is malformed");
+      }
+      candidates.push({ alg: item.alg, key: item.key, sig: item.sig });
+    }
+  }
+  if (candidates.length === 0) return why("the release is not signed");
+
+  const edKeys = new Map<string, Uint8Array>();
+  const pqKeys = new Map<string, Uint8Array>();
+  for (const entry of keys) {
+    const spec = parseReleaseKeySpec(entry);
+    if (!spec) continue;
+    const raw = fromBase64(spec.b64);
+    if (!raw || raw.length !== expectedReleaseKeyBytes(spec.alg)) continue;
+    const id = keyIdOf(raw);
+    if (spec.alg === "ml-dsa-87") {
+      if (!pqKeys.has(id)) pqKeys.set(id, raw);
+    } else {
+      if (!edKeys.has(id)) edKeys.set(id, raw);
+    }
+  }
+
+  let matchedAny = false;
+  for (const c of candidates) {
+    if (c.alg === "ed25519" && edKeys.has(c.key)) matchedAny = true;
+    else if (c.alg === "ml-dsa-87" && pqKeys.has(c.key)) matchedAny = true;
+  }
+  if (!matchedAny) {
+    const described = signed.signature !== undefined ? String(signed.key) : candidates.map((c) => `${c.alg}:${c.key}`).join(",");
+    return why(`the release is signed by a key this app does not take (${described})`);
+  }
+
+  const words = fromBase64(signed.release);
+  if (!words) return why("the release's signature is not base64");
+
+  let verifiedEd25519 = false;
+  let verifiedMldsa87 = false;
+  for (const c of candidates) {
+    if (c.alg !== "ed25519" && c.alg !== "ml-dsa-87") continue;
+    const sig = fromBase64(c.sig);
+    if (!sig) return why("the release's signature is not base64");
+    if (sig.length !== expectedReleaseSigBytes(c.alg)) return why("the release's signature does not verify");
+    const pk = c.alg === "ml-dsa-87" ? pqKeys.get(c.key) : edKeys.get(c.key);
+    if (!pk) continue;
+    if (!verifyAlg(c.alg, pk, words, sig)) return why("the release's signature does not verify");
+    if (c.alg === "ml-dsa-87") verifiedMldsa87 = true;
+    else verifiedEd25519 = true;
+  }
+  if (edKeys.size > 0 && !verifiedEd25519) return why("the release is missing a required Ed25519 signature");
+  if (pqKeys.size > 0 && !verifiedMldsa87) return why("the release is missing a required ML-DSA-87 signature");
+
   let r: J;
   try {
     r = JSON.parse(new TextDecoder().decode(words));

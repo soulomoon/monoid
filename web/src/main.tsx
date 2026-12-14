@@ -1,7 +1,7 @@
 // still.fail's web pages of their own, apart from the app (index.html, mbui's): each light, none loading the app.
 // Signing in (/login, /auth/callback: login/, no core) and, on the core but not the app, Slack sending back an app a
 // station made (/slack/installed), a service sending back a person who signed in to it for their vault (/vault/oauth)
-// a console asking for a machine's station to be added to a workspace (/connect/station) and a station's web service on
+// L4ES sending back a manager who connected a workspace's compute (/l4es/connected), a console asking for a machine's station to be added to a workspace (/connect/station) and a station's web service on
 // a page of its own (/w/…/s/…/services/…). Any other
 // page is the app's (cloud/src/web.ts WEB_PAGES).
 import "./styles/global.css.ts";
@@ -16,6 +16,7 @@ const service = /^\/w\/([^/]+)\/s\/([^/]+)\/services\/([^/]+)$/.exec(path);
 
 if (isSignIn(path)) show(root, path);
 else if (path === "/slack/installed") void import("./pages/slack.tsx").then((m) => m.show(root));
+else if (path === "/l4es/connected") void import("./pages/l4es.tsx").then((m) => m.show(root));
 else if (path === "/vault/oauth") void import("./pages/vault-oauth.tsx").then((m) => m.show(root));
 else if (path === "/connect/station") void import("./pages/connect.tsx").then((m) => m.show(root));
 else if (service) void import("./pages/service.tsx").then((m) => m.show(root, `${decodeURIComponent(service[1]!)}/${decodeURIComponent(service[2]!)}`, decodeURIComponent(service[3]!)));

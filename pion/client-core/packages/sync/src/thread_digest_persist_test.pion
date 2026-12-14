@@ -1,0 +1,305 @@
+// Wave #15 regression tests:
+// 1. Persisted `thread_digest` sidecar enables cold-start `POST /changed/threads` with 0 steady-state writes.
+// 2. SQLite triggers atomically invalidate `thread_digest` on raw SQL UPDATE/DELETE, unlist, set_read, and update_last_attachments.
+// 3. Cold-start `ThreadHeld` uses `partial: true` so listed threads without digests are still unlisted.
+// 4. `update_last_attachments` routes through `store::thread_run` so in-flight `/threads` watches survive.
+// 5. `parse_reply` short-circuits stale/broken-watch large replies before `bytes_to_str`/`json_parse`.
+// 6. `exec_drop_workspace_sql` clears only the dropped workspace's `thread_digest` rows.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn td_count(db : sql::Sql, st : String) -> Int {
+  let rows = pcb_ok(db.all("SELECT count(*) FROM thread_digest WHERE station = ?", params=[base_codec::json_str(st)]))
+  if rows.length() > 0 { sql::col_int(rows[0], 0) } else { 0 }
+}
+
+fn td_capture(core : ClientCore, fs : FileStation) -> Array[Bytes] {
+  let requests : Array[Bytes] = []
+  let tr = fs.transport()
+  core.attach_station_transport(DL_ST, StationTransport::{
+    request_k: fn(m : String, p : String, h : Array[(String, String)], b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      requests.push(b)
+      (tr.request_k)(m, p, h, b, k)
+    },
+    stream_k: tr.stream_k,
+  }, workspace=OPS_WS)
+  requests
+}
+
+fn td_has(db : sql::Sql, st : String, id : Int) -> Bool {
+  let rows = pcb_ok(db.all("SELECT 1 FROM thread_digest WHERE station = ? AND id = ?", params=[base_codec::json_str(st), base_codec::json_int(id)]))
+  rows.length() > 0
+}
+
+test "thread_digest persists across cold restart and runs zero writes in steady state" {
+  let rt1 = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt1)
+  let fs1 = FileStation::new()
+  let core1 = dk_open(rt1, sh, fs1)
+  let rows = tl_rows(20, false)
+  let whole = base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes()
+  let ans1 = tl_read_at(core1, DL_ST, fs1, "af.1", "GET /threads?archived=0")
+  fs1.reply(200, [], whole)
+  let _ = rt1.run_ready()
+  let _ = pcb_ok(core1.db.flush_soon())
+  hrb_must(ans1 == [true], "core1 initial GET /threads succeeded")
+  hrb_must(td_count(core1.db, DL_ST) == 20, "all 20 digests persisted to thread_digest")
+  core1.stop()
+  core1.db.close()
+
+  // Cold-start ClientCore #2 on the exact same SQLite database (fresh empty in-memory ThreadHeld).
+  let rt2 = effect::Runtime::new()
+  let fs2 = FileStation::new()
+  let core2 = dk_open(rt2, sh, fs2)
+  let reqs2 = td_capture(core2, fs2)
+  hrb_must(core2.history_link(DL_ST).thread_held.is_none(), "core2 starts with empty in-memory thread_held")
+  let ans2 = tl_read_at(core2, DL_ST, fs2, "af.2", "POST /changed/threads?archived=0")
+  hrb_must(reqs2.length() == 1, "core2 asks the changes alone")
+  let req_body = reqs2[0]
+  // (the digests kept are what it says it holds: every thread, so the station sends none of them again)
+  match base_codec::json_get(nr_json(bytes_to_str(req_body)), "held") {
+    Some(base_codec::Json::Obj(held)) => hrb_must(held.length() == 20, "core2 says it holds all 20 kept digests, got " + held.length().to_string())
+    _ => panic("core2's /changed/threads carries no held digests")
+  }
+  let reply2 = tl_response(req_body, rows, 0)
+  let gen_before = core2.db.table_generation("thread")
+  sh.ran.clear()
+  fs2.reply(200, [], reply2)
+  let _ = rt2.run_ready()
+  let _ = pcb_ok(core2.db.flush_soon())
+  hrb_must(ans2 == [true], "core2 cold-start POST /changed/threads succeeded")
+  hrb_must(core2.db.table_generation("thread") == gen_before, "steady state does not write thread")
+  for stmt in sh.ran {
+    hrb_must(!stmt.contains("INTO thread_digest"), "steady state writes 0 rows to thread_digest")
+  }
+  hrb_must(td_count(core2.db, DL_ST) == 20, "all 20 digests still present")
+  core2.stop()
+  core2.db.close()
+  sh.dispose()
+}
+
+test "thread_digest triggers atomically invalidate on raw SQL, unlist, set_read, delete, and update_last_attachments" {
+  let rt1 = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt1)
+  let fs1 = FileStation::new()
+  let core1 = dk_open(rt1, sh, fs1)
+  let rows = [
+    nr_json("{\"id\":1,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+    nr_json("{\"id\":2,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+    nr_json("{\"id\":3,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+    nr_json("{\"id\":4,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+    nr_json("{\"id\":5,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+    nr_json("{\"id\":6,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+  ]
+  let ans1 = tl_read_at(core1, DL_ST, fs1, "af.1", "GET /threads?archived=0")
+  fs1.reply(200, [], base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes())
+  let _ = rt1.run_ready()
+  let _ = pcb_ok(core1.db.flush_soon())
+  hrb_must(ans1 == [true] && td_count(core1.db, DL_ST) == 6, "seeded 6 digests")
+
+  // 1. Direct raw SQL UPDATE (simulating legacy/TS core) invalidates thread 1.
+  let _ = pcb_ok(core1.db.run("UPDATE thread SET json = '{\"id\":1,\"stale\":true}' WHERE station = ? AND id = 1", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(!td_has(core1.db, DL_ST, 1), "raw UPDATE invalidated thread 1 digest")
+
+  // 2. Direct DELETE FROM thread invalidates thread 2.
+  let _ = pcb_ok(core1.db.run("DELETE FROM thread WHERE station = ? AND id = 2", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(!td_has(core1.db, DL_ST, 2), "DELETE invalidated thread 2 digest")
+
+  // 3. UPDATE thread SET listed = 0 invalidates thread 3.
+  let _ = pcb_ok(core1.db.run("UPDATE thread SET listed = 0 WHERE station = ? AND id = 3", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(!td_has(core1.db, DL_ST, 3), "unlist invalidated thread 3 digest")
+
+  // 4. set_read_in_burst invalidates thread 4.
+  let burst_read = sql::Burst::new(core1.db)
+  let _ = pcb_ok(burst_read.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Option[(Int, Int)]] {
+    set_read_in_burst(b, DL_ST, 4, 4)
+  }))
+  hrb_must(!td_has(core1.db, DL_ST, 4), "set_read invalidated thread 4 digest")
+
+  // 5. update_last_attachments invalidates thread 5.
+  let burst = sql::Burst::new(core1.db)
+  let _ = pcb_ok(burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    let old_j = nr_json("{\"id\":5,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}")
+    let next_j = nr_json("{\"id\":5,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3,\"entryRevision\":2}")
+    update_last_attachments(b, DL_ST, 5, old_j, next_j)
+  }))
+  hrb_must(!td_has(core1.db, DL_ST, 5), "update_last_attachments invalidated thread 5 digest")
+
+  // 6. Untouched thread 6 still has its digest.
+  hrb_must(td_has(core1.db, DL_ST, 6), "untouched thread 6 kept its digest")
+  core1.stop()
+  core1.db.close()
+
+  // Cold-start ClientCore #2: must offer ONLY thread 6 and receive rows 1..5 from station.
+  let rt2 = effect::Runtime::new()
+  let fs2 = FileStation::new()
+  let core2 = dk_open(rt2, sh, fs2)
+  let reqs2 = td_capture(core2, fs2)
+  let ans2 = tl_read_at(core2, DL_ST, fs2, "af.2", "POST /changed/threads?archived=0")
+  let req = nr_json(bytes_to_str(reqs2[0]))
+  let held = match base_codec::json_get(req, "held") { Some(o) => o; None => panic("missing held") }
+  hrb_must(j_str(held, "6").length() > 0, "offered thread 6")
+  for id in ["1", "2", "3", "4", "5"] {
+    hrb_must(j_str(held, id).length() == 0, "omitted invalidated thread " + id)
+  }
+  let fresh_rows = [
+    rows[0], rows[1], rows[2], rows[3],
+    nr_json("{\"id\":5,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3,\"entryRevision\":2}"),
+    rows[5],
+  ]
+  let reply2 = tl_response(reqs2[0], fresh_rows, 5)
+  fs2.reply(200, [], reply2)
+  let _ = rt2.run_ready()
+  let _ = pcb_ok(core2.db.flush_soon())
+  hrb_must(ans2 == [true] && td_count(core2.db, DL_ST) == 6, "all 6 threads refreshed and re-persisted")
+  core2.stop()
+  core2.db.close()
+  sh.dispose()
+}
+
+test "cold-start partial thread_digest still unlists listed threads missing digests" {
+  let rt1 = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt1)
+  let fs1 = FileStation::new()
+  let core1 = dk_open(rt1, sh, fs1)
+  let rows = [
+    nr_json("{\"id\":1,\"surface\":\"chat\",\"last\":1,\"read\":1,\"unread\":0}"),
+    nr_json("{\"id\":2,\"surface\":\"chat\",\"last\":1,\"read\":1,\"unread\":0}"),
+    nr_json("{\"id\":3,\"surface\":\"chat\",\"last\":1,\"read\":1,\"unread\":0}"),
+  ]
+  let ans1 = tl_read_at(core1, DL_ST, fs1, "af.1", "GET /threads?archived=0")
+  fs1.reply(200, [], base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes())
+  let _ = rt1.run_ready()
+  let _ = pcb_ok(core1.db.flush_soon())
+  hrb_must(ans1 == [true] && td_count(core1.db, DL_ST) == 3, "seeded 3 threads")
+  // Delete only thread 3's digest so DB has 3 listed threads, but only 1 & 2 have digests.
+  let _ = pcb_ok(core1.db.run("DELETE FROM thread_digest WHERE station = ? AND id = 3", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(td_count(core1.db, DL_ST) == 2, "only 1 & 2 have digests")
+  core1.stop()
+  core1.db.close()
+
+  // Cold-start ClientCore #2: station reports order [1, 2] (thread 3 removed from list).
+  let rt2 = effect::Runtime::new()
+  let fs2 = FileStation::new()
+  let core2 = dk_open(rt2, sh, fs2)
+  let ans2 = tl_read_at(core2, DL_ST, fs2, "af.2", "POST /changed/threads?archived=0")
+  fs2.reply(200, [], "{\"order\":[1,2],\"rows\":[]}".to_bytes())
+  let _ = rt2.run_ready()
+  let _ = pcb_ok(core2.db.flush_soon())
+  hrb_must(ans2 == [true], "changed threads succeeded")
+  let listed3 = pcb_ok(core2.db.all("SELECT listed FROM thread WHERE station = ? AND id = 3", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(listed3.length() == 1 && sql::col_int(listed3[0], 0) == 0, "thread 3 without digest was unlisted")
+  core2.stop()
+  core2.db.close()
+  sh.dispose()
+}
+
+test "update_last_attachments tracks thread write so in-flight thread list watch survives" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let rows = [
+    nr_json("{\"id\":1,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+    nr_json("{\"id\":2,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}"),
+  ]
+  let ans1 = tl_read_at(core, DL_ST, fs, "af.1", "GET /threads?archived=0")
+  fs.reply(200, [], base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes())
+  let _ = rt.run_ready()
+  let _ = pcb_ok(core.db.flush_soon())
+  hrb_must(ans1 == [true], "initial sync ok")
+
+  // Start an in-flight POST /changed/threads.
+  let ans2 = tl_read_at(core, DL_ST, fs, "af.2", "POST /changed/threads?archived=0")
+  let gen = core.db.table_generation("thread")
+
+  // Trigger update_last_attachments while /changed/threads is in-flight.
+  let burst = sql::Burst::new(core.db)
+  let _ = pcb_ok(burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    let old_j = nr_json("{\"id\":1,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3}")
+    let next_j = nr_json("{\"id\":1,\"surface\":\"chat\",\"last\":5,\"read\":2,\"unread\":3,\"entryRevision\":9}")
+    update_last_attachments(b, DL_ST, 1, old_j, next_j)
+  }))
+
+  // Watch must NOT be broken, and thread_since must report thread 1 in writes.rows.
+  hrb_must(store::thread_covered(core.db, DL_ST, gen), "watch survived update_last_attachments")
+  let since = match store::thread_since(core.db, DL_ST, gen) {
+    Some(w) => w
+    None => panic("expected thread_since Some after update_last_attachments")
+  }
+  hrb_must(since.rows.contains(1), "thread 1 recorded in writes.rows")
+
+  // Complete in-flight reply: must commit cleanly without discarding or scheduling a retry.
+  fs.reply(200, [], "{\"order\":[1,2],\"rows\":[]}".to_bytes())
+  let _ = rt.run_ready()
+  hrb_must(ans2 == [true], "in-flight thread list succeeded instead of discarding")
+  rt.advance(5000)
+  let _ = rt.run_ready()
+  for i in 2..<fs.seen.length() {
+    hrb_must(fs.seen[i] != "GET /threads?archived=0" && fs.seen[i] != "POST /changed/threads?archived=0", "no thread list retry scheduled")
+  }
+  core.stop()
+  core.db.close()
+  sh.dispose()
+}
+
+test "parse_reply skips parsing large stale or broken-watch thread list replies and preserves retry semantics" {
+  // Build a ~2 MB intentionally invalid JSON payload so parsing would fail if executed.
+  let junk = ("{not-valid-json:" + b5a_repeat("0123456789abcdef", 131072)).to_bytes()
+  hrb_must(junk.length() > 2000000, "2 MB test payload")
+
+  // Case 1: valid() becomes false before 200 arrives -> skips parse, does NOT retry.
+  let rt1 = effect::Runtime::new()
+  let sh1 = sqlite_shell::SqliteShell::new(rt1)
+  let fs1 = FileStation::new()
+  let core1 = dk_open(rt1, sh1, fs1)
+  let ans1 = tl_read_at(core1, DL_ST, fs1, "af.1", "GET /threads?archived=0")
+  core1.history_link(DL_ST).lists_turn += 1
+  fs1.reply(200, [], junk)
+  let _ = rt1.run_ready()
+  hrb_must(ans1.length() == 0, "stale valid() dropped cleanly without calling finish")
+  rt1.advance(5000)
+  let _ = rt1.run_ready()
+  hrb_must(fs1.seen.length() == 1, "stale valid() must not retry")
+  core1.stop()
+  core1.db.close()
+  sh1.dispose()
+
+  // Case 2: watch broken by untracked write before 200 arrives -> skips parse, DOES retry.
+  let rt2 = effect::Runtime::new()
+  let sh2 = sqlite_shell::SqliteShell::new(rt2)
+  let fs2 = FileStation::new()
+  let core2 = dk_open(rt2, sh2, fs2)
+  let ans2 = tl_read_at(core2, DL_ST, fs2, "af.1", "GET /threads?archived=0")
+  let _ = pcb_ok(core2.db.run("INSERT OR REPLACE INTO thread(station,id,listed,json) VALUES(?,99,1,'{\"id\":99}')", params=[base_codec::json_str(DL_ST)]))
+  fs2.reply(200, [], junk)
+  let _ = rt2.run_ready()
+  hrb_must(ans2 == [false], "broken watch returned false")
+  rt2.advance(retry_after_ms(0))
+  let _ = rt2.run_ready()
+  hrb_must(fs2.seen.length() == 2 && fs2.seen[1] == "GET /threads?archived=0", "broken watch still triggers retry")
+  core2.stop()
+  core2.db.close()
+  sh2.dispose()
+}
+
+test "membership_drop clears thread_digest only for the dropped workspace" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let db = core.db
+  let _ = pcb_ok(db.run("INSERT OR REPLACE INTO thread_digest(station, id, digest) VALUES ('ws-drop/st1', 1, 'd1'), ('ws-drop/st1', 2, 'd2'), ('ws-keep/st1', 1, 'd3')"))
+  hrb_must(td_count(db, "ws-drop/st1") == 2 && td_count(db, "ws-keep/st1") == 1, "seeded both workspaces")
+  let _ = pcb_ok(exec_drop_workspace_sql(db, "ws-drop", ["ws-drop/st1"]))
+  hrb_must(td_count(db, "ws-drop/st1") == 0, "dropped workspace thread_digest cleared")
+  hrb_must(td_count(db, "ws-keep/st1") == 1, "other workspace thread_digest preserved")
+  core.stop()
+  core.db.close()
+  sh.dispose()
+}

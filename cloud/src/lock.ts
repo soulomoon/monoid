@@ -3,19 +3,8 @@
 // stations' own rules (station/src/cloud/lock.ts `genesis`/`apply`), as one it kept that they refuse leaves every
 // entry after it refused too. The stations trust nothing the cloud says of it all the same. The hashing is the
 // stations' own (their lock.ts).
-//
-// As a station keeps a lock (station/src/cloud/log-keep.ts, the same code and rules: 2026-11-12): what a device brings
-// itself goes on from the head or is refused (`extendLock`), and what another keeper took (a station of the lock over
-// its presence socket, a device saying `keep`) is kept by the rules' fork choice among all it keeps (`keepLockAt`),
-// the chain gone by being their active chain and the rest kept aside, at most ASIDE_MOST. So where two stations took
-// different entries at one place while the cloud took the one that lost, the cloud follows them once one of them gives
-// it theirs: its head is theirs again, and what comes after it is taken (before, it refused every entry after their
-// head for good, and the core, which reads a lock again as the cloud's view of it moves, never did).
-export { apply, canonical, fold, genesis, lockResetMessage, parseLockResetReceipt, shortCode, type Entry, type LockResetReceipt, type LockState } from "../../shared/lock.ts";
-import { apply, asEntry as stationAsEntry, entryHash as stationEntryHash, genesis, lockChain, signer, type Entry, type LockState } from "../../shared/lock.ts";
-import { type Kept, type LogRules, keep } from "../../shared/log-keep.ts";
-export { ASIDE_MOST } from "../../shared/log-keep.ts";
-
+export { apply, canonical, fold, genesis, LockRuleError, releaseLock, lockResetMessage, parseLockResetReceipt, shortCode, type Entry, type LockResetReceipt, type LockState } from "../../shared/lock.ts";
+import { apply, asEntry as stationAsEntry, entryHash as stationEntryHash, genesis, LockRuleError, releaseLock, signer, type Entry, type LockState } from "../../shared/lock.ts";
 export type LockEntry = { v: 1; ws: string; seq: number; prev: string | null; at: number; kind: string; body: unknown; sig: unknown };
 
 /** An entry's hash (hex): of everything but its signature, as the stations hash it. */
@@ -55,6 +44,8 @@ export function extendLock(kept: LockEntry[], incoming: LockEntry[], now: number
   let lastKind = last?.kind ?? null;
   let restart = false;
   const adding: { e: LockEntry; hash: string }[] = [];
+  // `adding`'s hashes by seq (each seq once, as `adding` only grows by the next): a replay is looked up, not walked.
+  const addingBySeq = new Map<number, string>();
   for (const e of incoming) {
     const hash = entryHash(e);
     if (e.kind === "genesis" && e.seq === 0 && e.prev === null) {
@@ -64,105 +55,47 @@ export function extendLock(kept: LockEntry[], incoming: LockEntry[], now: number
       if (head && (lastKind !== "disable" || adding.length > 0)) refuse(409, "lock_exists");
       restart = true;
       adding.length = 0;
+      addingBySeq.clear();
     } else if (head && e.seq <= head.seq) {
-      const had = adding.find((a) => a.e.seq === e.seq)?.hash ?? (restart ? undefined : kept[e.seq] && entryHash(kept[e.seq]!));
+      const had = addingBySeq.get(e.seq) ?? (restart ? undefined : kept[e.seq] && entryHash(kept[e.seq]!));
       if (had !== hash) refuse(409, "lock_fork");
       continue;
     } else if (!head || e.seq !== head.seq + 1 || e.prev !== head.hash) refuse(409, "lock_does_not_follow");
     adding.push({ e, hash });
+    addingBySeq.set(e.seq, hash);
     head = { seq: e.seq, hash, genesis: e.seq === 0 ? hash : head!.genesis };
     lastKind = e.kind;
   }
   let states: KeptStates | undefined;
   if (adding.length > 0) {
     let state: LockState | null = null;
-    if (!restart) for (const e of kept) state = state === null ? genesis(e as Entry) : apply(state, e as Entry, null);
-    const before = state;
-    for (const { e } of adding) {
-      // A new entry signed with a device or passkey someone else put in under the signer's name: a station would fold
-      // it and let it change nothing (one from before keeps a chain whole); none is kept from now on.
-      if (state !== null && signer(state, (e as Entry).sig, now)?.own === false) refuse(409, "lock_refused");
-      try {
-        state = state === null ? genesis(e as Entry) : apply(state, e as Entry, now);
-      } catch {
-        refuse(409, "lock_refused");
+    try {
+      if (!restart) for (const e of kept) state = advanceLock(state, e as Entry, null);
+      const before = state === null ? null : { stations: state.stations };
+      for (const { e } of adding) {
+        // A station may replay a historical entry signed by a key someone else put in. Never add a new one.
+        if (state !== null && signer(state, (e as Entry).sig, now)?.own === false) refuse(409, "lock_refused");
+        state = advanceLock(state, e as Entry, now);
       }
+      states = { before, after: { stations: state!.stations } };
+    } catch (error) {
+      if (error instanceof LockRuleError) refuse(409, "lock_refused");
+      throw error;
+    } finally {
+      if (state !== null) releaseLock(state);
     }
-    states = { before, after: state! };
   }
   return { restart, adding, states };
 }
 
-/** The rules' state of the chain kept before a write (null: none, or a restart) and after it, as they folded it. */
-export type KeptStates = { before: LockState | null; after: LockState };
-
-/** A lock as the cloud keeps it: its chain gone by from the genesis (what every reader of it reads), the entries off it. */
-export type KeptLock = { entries: LockEntry[]; aside: LockEntry[] };
-
-/**
- * `kept` with `incoming` taken: what it is now, whether it began anew (`restart`), whether anything kept changed, and
- * whether the chain's head is another. `fork`: brought as what another keeper took (a station of the lock, a device
- * saying `keep`), every entry the rules take after a parent kept, the chain the rules' fork choice among all of them
- * (station/src/cloud/log-keep.ts `keep`): one that loses is kept aside, one that wins moves the chain to its branch.
- * Else, and for a genesis, a lock turned off or none kept, as `extendLock`: only what goes on from the head, with the
- * rules' states before and after it (`states`, as `extendLock` folded them; none from a fork choice). `now`: the
- * cloud's time (unix seconds). Throws LockAppendRefused.
- */
-export function keepLockAt(kept: KeptLock, incoming: LockEntry[], now: number, fork: boolean): { kept: KeptLock; restart: boolean; changed: boolean; moved: boolean; states?: KeptStates } {
-  const first = kept.entries[0];
-  const last = kept.entries.at(-1);
-  if (!fork || first === undefined || last!.kind === "disable" || incoming.some((e) => e.seq === 0 && entryHash(e) !== entryHash(first))) {
-    const { restart, adding, states } = extendLock(kept.entries, incoming, now);
-    if (adding.length === 0) return { kept, restart: false, changed: false, moved: false };
-    const entries = [...(restart ? [] : kept.entries), ...adding.map((a) => a.e)];
-    return { kept: { entries, aside: restart ? [] : kept.aside }, restart, changed: true, moved: true, states };
-  }
-  const root = entryHash(first);
-  const states = new Map<string, LockState>();
-  const rules: LogRules = {
-    chain: (all) => lockChain(all, root),
-    pre: (e) => (e.ws !== first.ws ? "an entry of another workspace's lock" : null),
-    // (as extendLock checks one: after its parent, with the cloud's time; signed with a key put in under someone
-    // else's name, not kept)
-    now: (parent, e, find) => {
-      const at = stateAt(parent, find, states);
-      if (at === null) return null;
-      if (signer(at, e.sig, now)?.own === false) return "signed with a key put in under another's name";
-      try {
-        apply(at, e, now);
-        return null;
-      } catch (error) {
-        return (error as Error).message;
-      }
-    },
-  };
-  let t: ReturnType<typeof keep>;
-  try {
-    t = keep(kept as unknown as Kept, incoming as unknown as Entry[], rules);
-  } catch {
-    throw new LockAppendRefused(409, "lock_refused");
-  }
-  return { kept: t.kept as unknown as KeptLock, restart: false, changed: t.changed, moved: t.moved };
+/** The caller owns the returned state and releases the last one even if the next entry fails. */
+export function advanceLock(state: LockState | null, entry: Entry, now: number | null): LockState {
+  if (state === null) return genesis(entry);
+  const next = apply(state, entry, now);
+  releaseLock(state);
+  return next;
 }
 
-/** The lock's state after the entry of hash `h`, along its parents from the nearest state made (`states`); null where they do not go back to the genesis. */
-function stateAt(h: string, find: (hash: string) => Entry | undefined, states: Map<string, LockState>): LockState | null {
-  const path: Entry[] = [];
-  let at: string | null = h;
-  while (at !== null && !states.has(at)) {
-    const e = find(at);
-    if (e === undefined) return null;
-    path.push(e);
-    at = e.prev;
-  }
-  let s: LockState | null = at === null ? null : states.get(at)!;
-  for (const e of path.reverse()) {
-    try {
-      s = s === null ? genesis(e) : apply(s, e, null);
-    } catch {
-      return null;
-    }
-    states.set(stationEntryHash(e), s);
-  }
-  return s;
-}
+/** Only the station maps escape a cloud fold. Neither needs a Wasm handle. */
+export type LockStations = Pick<LockState, "stations">;
+export type KeptStates = { before: LockStations | null; after: LockStations };

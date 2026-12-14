@@ -1,7 +1,7 @@
 //! Workspace relay executable. Its private state directory holds the identity,
 //! registration and last complete directory; the invitation file is needed once.
 use mesh_transport::{announcement::{Descriptor, SignedAnnouncement, bounded_address}, directory_client::Subscription, enrollment::{self, Invitation}, relay::Forwarder, relay_store::{Saved, Store}};
-use iroh::{Endpoint, RelayMode, Watcher, endpoint::presets::Minimal};
+use iroh::{Endpoint, RelayMode, Watcher};
 use std::{io::Read, path::PathBuf, sync::Arc, time::Duration};
 
 struct Task<T>(tokio::task::JoinHandle<T>);
@@ -97,7 +97,7 @@ async fn run(store: Arc<Store>, mut saved: Saved) -> Result<(),String> {
     let mut scope = [0;32];
     for (i,byte) in scope.iter_mut().enumerate() { *byte = u8::from_str_radix(&scope_text[i*2..i*2+2],16).map_err(|e| e.to_string())?; }
     let urls: Vec<_> = saved.invitation.endpoint.relays.iter().filter(|r| !saved.invitation.endpoint.disabled_relays.contains(r)).cloned().collect();
-    let control = Endpoint::builder(Minimal).secret_key(store.key())
+    let control = mesh_transport::pq_endpoint_builder().secret_key(store.key())
         .relay_mode(if urls.is_empty() {RelayMode::Disabled} else {RelayMode::custom(urls)}).bind().await.map_err(|e| e.to_string())?;
     let mut generation = 0;
     let mut forwarder = None;

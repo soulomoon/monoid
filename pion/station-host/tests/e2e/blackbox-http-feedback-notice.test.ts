@@ -5,7 +5,7 @@
 // cloud 429 refusal as 502) against `stillfail-station-pion`.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -24,6 +24,8 @@ test("blackbox HTTP: POST /threads/:id/report sends failure report, allows viewe
   const a = stationDir({
     language: "en",
     profiles: [{ id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] }],
+    // The agents' variables: only their names go in a report.
+    agentEnv: { HTTP_PROXY: "http://proxy.example:3128", HTTPS_PROXY: "http://proxy.example:3128" },
   });
   // Stable channel so feedback_offered() enables POST /threads/:id/report.
   writeFileSync(join(a.app, "BUILD"), "1300");
@@ -69,7 +71,8 @@ test("blackbox HTTP: POST /threads/:id/report sends failure report, allows viewe
   mkdirSync(join(a.data, "mesh"), { recursive: true });
   writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin, revocations: [] }));
 
-  const env = { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" };
+  const home = fresh("home");
+  const env = { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0", HOME: home };
   const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
   const bound = () => addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
 
@@ -122,6 +125,18 @@ test("blackbox HTTP: POST /threads/:id/report sends failure report, allows viewe
       db.close();
     }
 
+    // The station's log: the session's lines of the turn's time go (not an hour before, not another session's, not the
+    // mesh's), the agent's runtime warnings and its profile's too, the home directory scrubbed.
+    const iso = (ms: number) => new Date(Date.now() + ms).toISOString();
+    appendFileSync(join(a.data, "stillfail.log"), [
+      `${iso(-3_600_000)}  WARN agents::claude: claude turn error session=${skey} error=old`,
+      `${iso(-1000)}  INFO session: turn started session=${skey}`,
+      `${iso(-900)}  WARN agents::claude: claude turn error error={"message":"workspace routing discovery timed out"} cwd=${home}/work`,
+      `${iso(-800)}  WARN agents::claude: a claude process not replaced profile=cc error=busy`,
+      `${iso(-700)}  INFO session: turn started session=other`,
+      `${iso(-600)}  INFO mesh: not held`,
+    ].join("\n") + "\n");
+
     // 1. Member reports failure notice -> 200 { number: 12 }, payload carries title/area/reporter/context.
     const r1 = await ask(member, "POST", `/threads/${tid}/report`, { n: failN });
     assert.equal(r1.status, 200, r1.text);
@@ -131,6 +146,37 @@ test("blackbox HTTP: POST /threads/:id/report sends failure report, allows viewe
     assert.equal(feedbackPosts[0].title, "other: workspace routing discovery timed out");
     assert.match(String(feedbackPosts[0].reporter ?? ""), /ada@example\.com/);
     assert.equal(feedbackPosts[0].context?.session, skey);
+    const report = feedbackPosts[0];
+    assert.equal(report.reporter, "Lin (ada@example.com), from the chat", "the name the credential carries");
+    assert.match(report.body, /> 本轮出错：workspace routing discovery timed out\n> more/, report.body);
+    // When and the turn's times as ISO instants, as Node's `new Date(ms).toISOString()`.
+    const isoRe = "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z";
+    assert.match(report.body, new RegExp(`\\*\\*When\\*\\*: ${isoRe}\\n`), report.body);
+    assert.match(report.body, new RegExp(`\\*\\*Turn\\*\\*: message, ${isoRe} to ${isoRe}\\n`), report.body);
+    assert.match(report.body, /\*\*Failure\*\*: other: workspace routing discovery timed out/, report.body);
+    assert.match(report.body, /\*\*Agent\*\*: claude, profile cc, model claude-opus-5-5/, report.body);
+    assert.match(report.body, /station 0\.1\.1300/, report.body);
+    assert.match(report.body, /names only\): HTTPS_PROXY, HTTP_PROXY/, report.body);
+    assert.deepEqual(report.context.agentEnv, ["HTTPS_PROXY", "HTTP_PROXY"]);
+    assert.equal(report.context.software?.station, "0.1.1300", JSON.stringify(report.context));
+    assert.equal(typeof report.context.os, "string");
+    assert.equal(typeof report.context.arch, "string");
+    const t = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+    let threadName = "", connect = "";
+    try {
+      const row = t.prepare("SELECT channel, thread_ts FROM threads WHERE id = ?").get(tid) as { channel: string; thread_ts: string };
+      threadName = `${row.channel}/${row.thread_ts}`;
+      connect = (t.prepare("SELECT connect FROM sessions WHERE key = ?").get(skey) as { connect: string }).connect;
+    } finally { t.close(); }
+    assert.deepEqual(
+      { ...report.context, os: undefined, arch: undefined, software: undefined, link: undefined },
+      { os: undefined, arch: undefined, software: undefined, link: undefined, notice: { thread: tid, n: failN }, agentEnv: ["HTTPS_PROXY", "HTTP_PROXY"], session: skey, connect, runtime: "claude", profile: "cc", model: "claude-opus-5-5", thread: threadName, version: "0.1.1300", workspace: "w1" },
+    );
+    const lines = String(report.logs ?? "").split("\n");
+    assert.equal(lines.length, 3, String(report.logs));
+    assert.match(lines[0]!, new RegExp(`turn started session=${skey}$`));
+    assert.match(lines[1]!, /discovery timed out.*cwd=~\/work$/);
+    assert.match(lines[2]!, /not replaced profile=cc/);
 
     // 2. Read-only viewer is allowed to report the same notice -> same dedup key, returns { number: 12, duplicate: true }.
     const r2 = await ask(viewer, "POST", `/threads/${tid}/report`, { n: failN });
@@ -143,12 +189,38 @@ test("blackbox HTTP: POST /threads/:id/report sends failure report, allows viewe
     assert.equal((await ask(member, "POST", `/threads/${tid}/report`, { n: calmN })).status, 404);
     assert.equal((await ask(member, "POST", `/threads/${tid}/report`, {})).status, 400);
     assert.equal((await ask(member, "POST", "/threads/999999/report", { n: failN })).status, 404);
+    assert.equal((await ask(member, "POST", `/threads/${tid}/report`, { n: calmN + 100 })).status, 404, "no such entry");
+    const badN = await ask(member, "POST", `/threads/${tid}/report`, { n: "x" });
+    assert.equal(badN.status, 400, badN.text);
+    assert.deepEqual(badN.json, { error: "n must be an integer", errorCode: { key: "station.admin.badN" } });
+    assert.equal(feedbackPosts.length, 2, "nothing sent for a refused report");
+
+    // Log lines: the newest kept, under the size the cloud takes (300 lines, 48 KiB).
+    const db2 = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 5000 });
+    let failN2 = 0;
+    try {
+      const now = Date.now();
+      db2.prepare("INSERT INTO turns (id, session_key, kind, started_at, ended_at, outcome, detail) VALUES (?, ?, 'message', ?, ?, 'failed', ?)")
+        .run("t-fail-2", skey, now - 20_000, now - 1000, "other: boom");
+      failN2 = Number((db2.prepare("SELECT COALESCE(MAX(n), 0) AS m FROM entries WHERE thread = ?").get(tid) as { m: number }).m) + 1;
+      db2.prepare("INSERT INTO entries (thread, n, kind, ts, author_kind, author, text, at) VALUES (?, ?, 'message', ?, 'station', 'station', ?, ?)")
+        .run(tid, failN2, "1.5", "⚠️ 本轮出错：boom", now - 900);
+    } finally { db2.close(); }
+    const t0 = Date.now() - 10_000;
+    appendFileSync(join(a.data, "stillfail.log"), Array.from({ length: 1000 }, (_, i) => `${new Date(t0 + i).toISOString()}  INFO session: step ${i} session=${skey} ${"x".repeat(200)}`).join("\n") + "\n");
+    const r3 = await ask(member, "POST", `/threads/${tid}/report`, { n: failN2 });
+    assert.equal(r3.status, 200, r3.text);
+    assert.equal(feedbackPosts.length, 3);
+    const kept = String(feedbackPosts[2].logs ?? "").split("\n");
+    assert.ok(kept.length <= 300, String(kept.length));
+    assert.ok(Buffer.byteLength(kept.join("\n")) <= 48 * 1024, String(Buffer.byteLength(kept.join("\n"))));
+    assert.match(kept.at(-1)!, /step 999 /);
 
     // 4. Cloud 429 refusal surfaces as 502 with error message.
     failCloud = true;
     const rFail = await ask(member, "POST", `/threads/${tid}/report`, { n: failN });
     assert.equal(rFail.status, 502, rFail.text);
-    assert.match(String(rFail.json?.error ?? ""), /429/);
+    assert.match(String(rFail.json?.error ?? ""), /Couldn't send it to still\.fail: still\.fail cloud answered 429/, rFail.text);
   } finally {
     await Promise.all(eps.map((e) => e.close()));
     await station.stop();

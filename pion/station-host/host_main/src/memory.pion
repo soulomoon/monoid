@@ -4,16 +4,31 @@ import "host_runtime"
 import "host_sessions"
 import "host_upkeep"
 import "json"
+import "os"
 import "station_sys"
 
 extern "C" fn host_pid_rss(pid : Int) -> Int64
 extern "C" fn sth_malloc_trim() -> Unit
 extern "C" fn pion_rt_trim() -> Unit
 
-fn trim_exporter_idle(exporter : ExporterHandle) -> (Int64, Array[json::JsonValue]) {
+fn trim_process_idle() -> Unit {
   // Pion's slab pages first: exiting threads hand theirs to a shared pool and only a trim gives them back.
   pion_rt_trim()
   sth_malloc_trim()
+}
+
+fn self_memory_cadence_step(
+  sample_once : () -> (Int64, Int64, String),
+  trim_process : () -> Unit,
+) -> (Int64, Int64, String) {
+  let res = sample_once()
+  // Reclaim freed Pion slab pool pages and glibc arena pages on every 30s cadence without touching exporter or warm runners.
+  trim_process()
+  res
+}
+
+fn trim_exporter_idle(exporter : ExporterHandle) -> (Int64, Array[json::JsonValue]) {
+  trim_process_idle()
   if exporter.enabled.load() == 0 {
     return (0L, [])
   }
@@ -65,6 +80,7 @@ fn sample_self_memory_once(
   sessions : host_runtime::Mailbox[host_sessions::Request],
   control_fd : Int,
   governor : host_upkeep::SelfMemoryGovernor,
+  updates : host_upkeep::UpdatesDoor,
 ) -> (Int64, Int64, String) {
   let host_rss = host_rss_bytes()
   let exp_pid = exporter.pid.load()
@@ -91,7 +107,7 @@ fn sample_self_memory_once(
   } else {
     None
   }
-  let _ = governor.sample(
+  let verdict = governor.sample(
     clock_now_ms(w),
     total,
     host_upkeep::SelfMemUsage::{ rss: host_rss, heap_used: 0L, external: 0L, array_buffers: 0L },
@@ -111,7 +127,23 @@ fn sample_self_memory_once(
       }
     },
   )
+  // An observation window is given up as soon as the build it watches is past what it may take.
+  if soak_breaker_tripped(verdict, host_rss, total) { unfreeze_soak_on_memory(w, data, updates) }
   (host_rss + children.bytes, children.bytes, level)
+}
+
+/// One trend line of what the station holds now (memory_trend.pion), after the cadence's trim.
+fn record_memory_trend(w : World, log : MemoryTrendLog, boot_ms : Int64, version : String, commit : String, pressure : String) -> Unit {
+  let status = if station_sys::os_name() == "linux" { fs_read(w, "/proc/self/status").unwrap_or("") } else { "" }
+  let (vm_data, rss_anon, threads) = parse_proc_status_memory(status)
+  let sample = TrendSample::{
+    ts_ms: clock_now_ms(w), pid: getpid(), boot_ms, version, commit, rss: host_rss_bytes(), vm_data, rss_anon, threads,
+    open_fds: host_open_fds(), alloc: os::allocator_stats(w), pressure,
+  }
+  match log.append(trend_line(sample), fn(path : String, text : String) -> Bool { fs_append(w, path, text).is_ok() }) {
+    Err(e) => io_eprintln(w, e)
+    Ok(_) => ()
+  }
 }
 
 fn run_self_memory_governor(
@@ -122,8 +154,16 @@ fn run_self_memory_governor(
   pressure : host_upkeep::MemoryWatch,
   sessions : host_runtime::Mailbox[host_sessions::Request],
   control_fd : Int,
+  app : String,
+  updates : host_upkeep::UpdatesDoor,
 ) -> Unit {
   let started = clock_now_ms(w)
+  // (read once: the release this process runs stays what it is)
+  let version = station_version_in(w, app).unwrap_or("")
+  let commit = match fs_read(w, app + "/VERSION") { Ok(t) => t.trim(); Err(_) => "" }
+  let boot = g_process_start_ms.lock()
+  g_process_start_ms.unlock()
+  let trend = MemoryTrendLog::new(data + "/run")
   let init_total = pressure.total_bytes()
   let gov_total = if init_total > 0L { init_total } else { 16L * host_upkeep::SELF_MEM_GIB }
   let governor = host_upkeep::SelfMemoryGovernor::new(host_upkeep::SelfMemoryConfig::defaults(started), gov_total)
@@ -139,7 +179,13 @@ fn run_self_memory_governor(
       Err(_) => break
     }
     if host_runtime::cancelled(token) { break }
-    let _ = sample_self_memory_once(w, data, token, exporter, pressure, sessions, control_fd, governor)
+    let (_, _, level) = self_memory_cadence_step(
+      fn() -> (Int64, Int64, String) {
+        sample_self_memory_once(w, data, token, exporter, pressure, sessions, control_fd, governor, updates)
+      },
+      trim_process_idle,
+    )
+    record_memory_trend(w, trend, boot, version, commit, level)
   }
   poll.close(w)
 }
@@ -149,6 +195,7 @@ fn register_memory(
   routes : host_http::Routes,
   exporter : ExporterHandle,
   pressure : host_upkeep::MemoryWatch,
+  run_dir : String,
 ) -> Unit {
   routes.add("POST","/parts/ask/memory.sample",host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
     host_http::Handler::Json(fn(_ : json::JsonValue) -> host_http::Reply {
@@ -165,6 +212,11 @@ fn register_memory(
     host_http::Handler::Json(fn(_ : json::JsonValue) -> host_http::Reply {
       let (released, programs) = trim_exporter_idle(exporter)
       host_http::Reply::{status:200,body:json::stringify(obj([json::field("readers",json::JsonValue::JInt(released)),json::field("programs",json::JsonValue::JArr(programs))]))}
+    })
+  }))
+  routes.add("POST","/parts/ask/memory.trend",host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    host_http::Handler::Json(fn(_ : json::JsonValue) -> host_http::Reply {
+      host_http::Reply::{status:200,body:memory_trend_summary_text(run_dir, getpid())}
     })
   }))
   routes.add("POST","/parts/ask/replica.export",host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {

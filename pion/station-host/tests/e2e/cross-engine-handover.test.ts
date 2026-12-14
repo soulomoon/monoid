@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { chromeHandoverBefore, chromeHandoverAfter, closeFixtureChrome } from "../chrome_handover_fixture.mjs";
-import { Station, Twins, addon, alive, binary, children, closers, commandOf, controlPlane, events, fakeClaude, fresh, httpGet, mcp, meshNative, readJson, script, settled, skip, stationBinary, turn, until, withTimeout, type Made } from "./cross-engine-harness.ts";
+import { Station, Twins, addon, alive, binary, children, closers, commandOf, controlPlane, events, fakeClaude, fresh, httpGet, line, mcp, meshNative, readJson, script, settled, skip, stationBinary, turn, until, withTimeout, type Made } from "./cross-engine-harness.ts";
 
 test("a mesh bind reported during a failed dial supplies the next dial's port", async () => {
   const s = new Station({ kind: "node", app: "", data: "", out: "", id: "station", bin: "" });
@@ -347,6 +347,8 @@ test("a turn under way when Node crashed, no handover left: this host takes it u
       w.close();
     }
     const before = s.takenOver().at(-1)!;
+    assert.ok(Number.isSafeInteger(before) && before > 0, `expected positive pid, got ${String(before)}`);
+    assert.ok(commandOf(before).includes("main.js"), commandOf(before));
     const seenMesh = s.meshPorts().length;
     Twins.layOut(s.app, "pion");
     at = "the crash";
@@ -373,6 +375,115 @@ test("a turn under way when Node crashed, no handover left: this host takes it u
       assert.deepEqual({ outcome: t.outcome, declared: t.declared }, { outcome: "completed", declared: "all_done" }, JSON.stringify(t));
     } finally {
       db.close();
+    }
+    at = "stop";
+    s.child.kill("SIGTERM");
+    assert.equal(await s.ended, 0, s.tail());
+  } catch (e) {
+    const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}`).join("");
+    throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
+  } finally {
+    await twins.stop();
+  }
+});
+
+// A keyed message's answer this host keeps in the store with it (host_mesh member_once_store.pion): this host killed
+// with nothing handed over, no kept-sends.json, Node taking over answers its retry from the store; handed back to this
+// host by the launcher (Node's kept-sends.json) and on to Node again, each answers it as it was, the message once.
+test("a keyed message when this host crashed, no handover left: Node answers its retry from the store, and on through the launcher's handovers both ways, written once", { skip, timeout: 240_000 }, async () => {
+  const twins = new Twins();
+  let at = "start";
+  try {
+    await twins.start(["pion"]);
+    const s = twins.stations[0]!;
+    const said = await s.ask("POST", "/sessions", { runtime: "claude", profile: "cc" });
+    assert.equal(said.status, 200, said.text);
+    const made: Made = { key: said.json.key, thread: said.json.thread?.id ?? said.json.thread?.thread?.id };
+    at = "the keyed message (unread by client before crash)";
+    const scriptName = "kept-crash";
+    writeFileSync(join(twins.scripts, `${scriptName}.sh`), script([["post", mcp(1, "chat_post", { to: "$TO", text: "kept", title: "Kept chat", kind: "all_done", done: "kept" })]]));
+    const doneCount = () => {
+      try {
+        return readdirSync(s.out).filter((n) => n.endsWith("-done")).sort().flatMap((f) => readFileSync(join(s.out, f), "utf8").split("\n").filter((x) => x === scriptName)).length;
+      } catch {
+        return 0;
+      }
+    };
+    // Write the keyed request on a raw bi-stream and finish the send side, keeping the stream open without ever reading
+    // the reply so the crash happens before the client has received any answer.
+    const unreadStream = await s.conn.openBi();
+    await line(unreadStream, {
+      method: "POST",
+      path: `/admin/api/threads/${made.thread}/messages`,
+      headers: { "content-type": "application/json", "idempotency-key": "pion-crash-send" },
+    });
+    await unreadStream.write(Buffer.from(JSON.stringify({ text: `do: ${scriptName}` })));
+    await unreadStream.finish();
+    const committed = await until("entry and kept_sends committed before crash", () => {
+      const db = s.db();
+      try {
+        const entry = db.prepare("SELECT n FROM entries WHERE thread = ? AND text = ?").get(made.thread, `do: ${scriptName}`) as { n: number } | undefined;
+        const kept = db.prepare("SELECT body FROM kept_sends WHERE key = 'pion-crash-send'").get() as { body: string } | undefined;
+        return entry && kept ? { n: entry.n, body: kept.body } : null;
+      } finally {
+        db.close();
+      }
+    }, s.tail, 30_000, s.exited);
+    assert.equal((JSON.parse(committed.body) as { n?: number }).n, committed.n, "kept_sends body matches committed entry n");
+    await until("turn script ran and settled", () => doneCount() > 0 && settled(s, made.key), s.tail, 30_000, s.exited);
+    const expectedBody = committed.body;
+    const once = (what: string) => {
+      const db = s.db();
+      try {
+        assert.equal((db.prepare("SELECT count(*) AS n FROM entries WHERE thread = ? AND text = ?").get(made.thread, `do: ${scriptName}`) as { n: number }).n, 1, `${what}: written once`);
+      } finally {
+        db.close();
+      }
+    };
+    once("this host");
+    assert.ok(!existsSync(join(s.data, "run", "kept-sends.json")), "no legacy receipt file before the crash");
+    const before = readJson(join(s.data, "run", "health.json"))?.pid as number;
+    assert.ok(Number.isSafeInteger(before) && before > 0, `expected positive pid, got ${String(before)}`);
+    assert.ok(commandOf(before).includes("stillfail-station-pion"), commandOf(before));
+    const seenMesh = s.meshPorts().length;
+    const seenTaken = s.takenOver().length;
+    Twins.layOut(s.app, "node");
+    at = "the crash";
+    process.kill(before, "SIGKILL");
+    // (the launcher says the Node it started again has taken over too: counted before the hops below count theirs, or
+    // a late line of it would be read as the first hop's)
+    const recovered = await until("Node took over after the crash", () => { const pid = s.takenOver()[seenTaken]; return pid && pid !== before ? pid : null; }, s.tail, 60_000, s.exited);
+    assert.ok(commandOf(recovered).includes("main.js"), commandOf(recovered));
+    await until("Node serving", () => readJson(join(s.data, "run", "health.json"))?.pid === recovered, () => JSON.stringify(readJson(join(s.data, "run", "health.json"))), 60_000, s.exited);
+    assert.ok(!existsSync(join(s.data, "run", "handover.json")) && !existsSync(join(s.data, "run", "kept-sends.json")), "nothing handed over");
+    await until("Node's mesh listening", () => s.meshPorts()[seenMesh], s.tail, 30_000, s.exited);
+    await twins.connect(s);
+    at = "Node's retry";
+    const again = await s.ask("POST", `/threads/${made.thread}/messages`, { text: `do: ${scriptName}` }, { "idempotency-key": "pion-crash-send" });
+    assert.equal(again.status, 200, again.text);
+    assert.equal(again.text, expectedBody, "Node: the first answer, from the store");
+    once("Node");
+    const hops: { to: "node" | "pion"; name: string }[] = [{ to: "pion", name: "Node → Pion" }, { to: "node", name: "Pion → Node" }];
+    let prev = recovered;
+    for (const hop of hops) {
+      const seen = s.takenOver().length;
+      const mesh = s.meshPorts().length;
+      const serving = s.memberDoorServing();
+      Twins.layOut(s.app, hop.to);
+      s.child.kill("SIGUSR2");
+      at = `${hop.name}: handover`;
+      const next = await until(`${hop.name}: the next process took over`, () => { const pid = s.takenOver()[seen]; return pid && pid !== prev ? pid : null; }, s.tail, 60_000, s.exited);
+      await until(`${hop.name}: the process before gone`, () => !alive(prev), s.tail, 30_000, s.exited);
+      assert.ok(hop.to === "node" ? commandOf(next).includes("main.js") : commandOf(next).includes("stillfail-station-pion"), `${hop.name}: ${commandOf(next)}`);
+      prev = next;
+      await until(`${hop.name}: mesh listening`, () => s.meshPorts()[mesh], s.tail, 30_000, s.exited);
+      if (hop.to === "pion") await until(`${hop.name}: member door serving`, () => s.memberDoorServing() > serving, s.tail, 30_000, s.exited);
+      await twins.connect(s);
+      at = `${hop.name}: retry`;
+      const r = await s.ask("POST", `/threads/${made.thread}/messages`, { text: `do: ${scriptName}` }, { "idempotency-key": "pion-crash-send" });
+      assert.equal(r.status, 200, r.text);
+      assert.equal(r.text, expectedBody, `${hop.name}: the first answer`);
+      once(hop.name);
     }
     at = "stop";
     s.child.kill("SIGTERM");

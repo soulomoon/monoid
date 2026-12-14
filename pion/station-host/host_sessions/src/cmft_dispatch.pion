@@ -88,13 +88,9 @@ fn cmft_set_runtime(db : sql_db::Db, key : String, row : Map[String, base_codec:
   let moved = p.runtime != text_column(row, "runtime")
   let rsid = text_column(row, "runtime_session_id")
   let res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
-    if moved && rsid != "" {
-      let _ = t.run("INSERT INTO runtime_sessions (session_key, id, profile, at, runtime) VALUES (?1, ?2, ?3, ?4, (SELECT runtime FROM sessions WHERE key = ?1)) ON CONFLICT (session_key, id) DO UPDATE SET profile = COALESCE(excluded.profile, profile)", [k, base_codec::json_str(rsid), sql_db::row_val(row, "profile"), sql_db::int64_to_json(now)])?
-    }
-    let _ = t.run("UPDATE sessions SET runtime=?1,profile=?2,profile_pinned=?3,profiles=?4,model=?5,effort=?6 WHERE key=?7", [
-      base_codec::json_str(p.runtime), base_codec::json_str(p.profile), base_codec::json_int(if p.pinned { 1 } else { 0 }), cmft_profiles_json(p.profiles),
-      opt_json(p.model), opt_json(effort), k,
-    ])?
+    if moved && rsid != "" { let _ = station_store::ran_in(t, key, rsid, optional(text_column(row, "profile")), now)? }
+    // (its Fast and context cap as they were, its speed and TUI let go of: cmft.ts `setSessionRuntime`)
+    let _ = station_store::set_session_runtime(t, key, p.runtime, p.profile, p.pinned, p.model, effort, row_flag(row, "fast"), row_whole(row, "context"), profiles=Some(p.profiles))?
     if moved { let _ = t.run("UPDATE sessions SET context_before=NULL WHERE key=?1", [k])? }
     Ok(())
   })
@@ -107,7 +103,7 @@ fn cmft_converge_with(db : sql_db::Db, data : String, cfg : base_codec::Json, ac
   let cur_effort = optional(text_column(row, "effort"))
   let cur_profile = text_column(row, "profile")
   if t.runtime != "" && station_drivers_known(t.runtime) && t.runtime != cur_rt {
-    match cmft_pick_with(cfg, data, accounts, t.runtime, t.model, t.profiles, choose) {
+    match cmft_pick_with(db, cfg, data, accounts, t.runtime, t.model, t.profiles, choose) {
       Ok(p) if p.runtime == t.runtime => {
         let effort = cmft_allowed_effort(db, p.runtime, p.model, t.effort, p.profile)
         match cmft_set_runtime(db, key, row, p, effort, now) { Ok(_) => return (true, true); Err(_) => return (false, false) }
@@ -119,7 +115,7 @@ fn cmft_converge_with(db : sql_db::Db, data : String, cfg : base_codec::Json, ac
   if !station_drivers_known(rt) { return (false, true) }
   let mut next_model = cur_model
   match t.model {
-    Some(m) => { for a in accounts { if cmft_serves(cfg, data, a, rt, Some(m)) { next_model = Some(m); break } } }
+    Some(m) => { for a in accounts { if cmft_serves(db, cfg, data, a, rt, Some(m)) { next_model = Some(m); break } } }
     None => if t.from_bind { next_model = None }
   }
   let mut next_effort = cur_effort
@@ -129,13 +125,13 @@ fn cmft_converge_with(db : sql_db::Db, data : String, cfg : base_codec::Json, ac
     next_effort = None
   }
   let mut fits = false
-  for a in accounts { if a.id == cur_profile && cmft_serves(cfg, data, a, rt, next_model) { fits = true } }
+  for a in accounts { if a.id == cur_profile && cmft_serves(db, cfg, data, a, rt, next_model) { fits = true } }
   let expected = match t.profiles { Some(ps) if ps.length() > 0 => Some(ps); _ => None }
   let current = match base_codec::json_parse(text_column(row, "profiles")) { Ok(Arr(xs)) if xs.length() > 0 => Some(string_items(base_codec::json_arr(xs))); _ => None }
   let profiles_changed = t.from_bind && (match (expected, current) { (None, None) => false; (Some(a), Some(b)) => a != b; _ => true })
   let bound_mismatch = match expected { Some(ps) => !ps.contains(cur_profile); None => false }
   if !fits || bound_mismatch || profiles_changed {
-    match cmft_pick_with(cfg, data, accounts, rt, next_model, t.profiles, choose) {
+    match cmft_pick_with(db, cfg, data, accounts, rt, next_model, t.profiles, choose) {
       Ok(p) => {
         let effort = if t.effort != "" { cmft_allowed_effort(db, p.runtime, p.model, t.effort, p.profile) } else if t.from_bind { None } else { cur_effort }
         match cmft_set_runtime(db, key, row, p, effort, now) { Ok(_) => (); Err(_) => return (false, true) }
@@ -172,21 +168,25 @@ fn cmft_home_thread_in(t : sql_db::Db, key : String, title : String, author : St
   let k = base_codec::json_str(key)
   let found = match t.first("SELECT id FROM threads WHERE home=?1 ORDER BY id ASC LIMIT 1", [k])? {
     Some(r) => row_id(r, "id")?
-    None => {
-      let _ = t.run("INSERT OR IGNORE INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES('chat','CHAT',?1,?2,?3,?4,?1)", [k, base_codec::json_str(title), base_codec::json_str(author), sql_db::int64_to_json(now)])?
-      match t.first("SELECT id FROM threads WHERE surface='chat' AND channel='CHAT' AND thread_ts=?1", [k])? { Some(r) => row_id(r, "id")?; None => return Err(reject("the session's chat was not made")) }
-    }
+    None => station_store::open_thread_of(t, "CHAT", key, Some(title), Some(author), now, key)?
   }
   let _ = station_store::join_thread(t, found, key, "channel", now)?
   Ok(found)
 }
 
-// A new session `key` (its row's values `values`, as `INSERT OR IGNORE INTO sessions` takes them) and its home thread,
-// made in one transaction: a failure makes neither, so a retry makes both and its `chat.created` is told then.
-fn cmft_session_made(db : sql_db::Db, key : String, values : Array[base_codec::Json], title : String, author : String, now : Int64) -> Result[Int64, String] {
+// A new session (`row`, made as store.ts `insertSession` makes one where none of its key is there yet: cmft.ts
+// `dispatch`) and its home thread, made in one transaction: a failure makes neither, so a retry makes both and its
+// `chat.created` is told then.
+fn cmft_session_made(db : sql_db::Db, row : station_store::NewSession, title : String, author : String, now : Int64, grant : Array[base_codec::Json] = []) -> Result[Int64, String] {
   let made = db.tx(fn(t : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
-    let _ = t.run("INSERT OR IGNORE INTO sessions(key,connect,scope,title,created_by,runtime,profile,profile_pinned,profiles,model,effort,workspace,token,created_at,last_active_at,ws) VALUES(?1,'channel','all',?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12,?13)", values)?
-    cmft_home_thread_in(t, key, title, author, now)
+    if t.first("SELECT 1 FROM sessions WHERE key=?1", [base_codec::json_str(row.key)])?.is_none() {
+      station_store::insert_session_in(t, row)?
+      if grant.length() > 0 {
+        t.exec(CMFT_RETENTION)?
+        let _ = t.run(CMFT_REGISTER,grant)?
+      }
+    }
+    cmft_home_thread_in(t, row.key, title, author, now)
   })
   match made { Ok(v) => Ok(v); Err(e) => Err(e.message) }
 }
@@ -227,7 +227,7 @@ fn cmft_dispatch(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db, 
   let ws_opt = optional(target_ws)
   let accounts = cmft_accounts(w, owner.data, cfg, ws_opt, optional(home))
   let worker = cmft_is_worker(msg.metadata, msg.thread_key)
-  let infer = fn(m : String, pref : String) -> String { cmft_infer_runtime(cfg, owner.data, accounts, m, pref) }
+  let infer = fn(m : String, pref : String) -> String { cmft_infer_runtime(db, cfg, owner.data, accounts, m, pref) }
   // A connect's automatic run, where Cue names no runtime or model (model_tiers.pion): a new session made on `medium`
   // and held for its tier, an existing one on the tier it started on.
   let auto = if msg.runtime.trim() == "" && msg.model.trim() == "" { connect_auto(cfg, cid, worker) } else { None }
@@ -273,11 +273,13 @@ fn cmft_dispatch(w : World, s : Scope, engine : SessionEngine, db : sql_db::Db, 
       let room = cmft_room(owner.data, key)
       if !station_sys::mkdir_p(room) || !station_sys::mkdir_p(owner.data + "/repos") { return Err("could not create the session's workspace") }
       let token = station_sys::random_hex(32)?
-      made_tid = Some(cmft_session_made(db, key, [
-        k, base_codec::json_str(title), base_codec::json_str(author), base_codec::json_str(p.runtime), base_codec::json_str(p.profile),
-        base_codec::json_int(if p.pinned { 1 } else { 0 }), cmft_profiles_json(p.profiles), opt_json(p.model), opt_json(effort),
-        base_codec::json_str(room), base_codec::json_str(token), sql_db::int64_to_json(now), opt_json(ws_opt),
-      ], title, author, now)?)
+      made_tid = Some(cmft_session_made(db, station_store::NewSession::{
+        ..station_store::new_session(key, "channel", "all", p.runtime, p.profile, room, token, now, told_now()),
+        title: Some(title), created_by: Some(author), model: p.model, effort: effort, ws: ws_opt,
+        profiles: Some(match p.profiles { Some(ps) => ps; None => [] }), profile_pinned: Some(p.pinned),
+      }, title, author, now, grant=if worker && msg.outbound_mode == "mcp_only" && msg.attachments.length() == 0 {
+        [k, base_codec::json_str(msg.id), base_codec::json_str(base_codec::json_stringify(msg.metadata)), base_codec::json_str(msg.thread_key)]
+      } else { [] })?)
     }
   }
   let tid = match made_tid {
@@ -344,7 +346,7 @@ fn row_int(r : Map[String, base_codec::Json], name : String) -> Int64 { match sq
 /// Whether an already-recorded `cloud_channel_inbound` message still has an undelivered pending delivery (cmft.ts:1562-1567).
 fn cmft_inbound_delivery_pending(db : sql_db::Db, key : String, msg_id : String) -> Bool {
   match db.first(
-    "SELECT 1 FROM deliveries d JOIN entries e ON e.thread=d.thread AND e.n=d.n JOIN threads t ON t.id=d.thread WHERE d.session=?1 AND d.delivered_at IS NULL AND (e.ts=?2 OR e.client=?2) AND (t.home=?1 OR (t.surface='chat' AND t.channel='CHAT' AND t.thread_ts=?1)) LIMIT 1",
+    "SELECT 1 FROM deliveries d INDEXED BY deliveries_pending JOIN entries e ON e.thread=d.thread AND e.n=d.n JOIN threads t ON t.id=d.thread WHERE d.session=?1 AND d.delivered_at IS NULL AND (e.ts=?2 OR e.client=?2) AND (t.home=?1 OR (t.surface='chat' AND t.channel='CHAT' AND t.thread_ts=?1)) LIMIT 1",
     [base_codec::json_str(key), base_codec::json_str(msg_id)],
   ) {
     Ok(Some(_)) => true

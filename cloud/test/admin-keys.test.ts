@@ -90,6 +90,7 @@ test("admin API key works on PUBLIC_ORIGIN across all admin endpoints, enforces 
     assert.equal(meRes.status, 200);
     assert.deepEqual(await meRes.json(), {
       email: "alice@example.test",
+      pages: true,
       key: { id: made.id, name: "Automation", prefix: made.prefix, scopes: ["*"] },
     });
 
@@ -124,8 +125,12 @@ test("admin API key works on PUBLIC_ORIGIN across all admin endpoints, enforces 
     // Invite codes
     const codeRes = await call("POST", "/v1/admin/invite-codes", { note: "cli test", days: 7 });
     assert.equal(codeRes.status, 200);
-    const code = (await codeRes.json()) as { code: string };
-    assert.equal((await call("GET", "/v1/admin/invite-codes")).status, 200);
+    const code = (await codeRes.json()) as { code: string; note: string; beta: boolean; used_by: unknown; workspace: unknown };
+    assert.deepEqual([code.note, code.beta, code.used_by, code.workspace], ["cli test", false, null, null]);
+    const listRes = await call("GET", "/v1/admin/invite-codes");
+    assert.equal(listRes.status, 200);
+    // createInviteCode reads back only its own code: the view it answers is the list's row of it.
+    assert.deepEqual(((await listRes.json()) as { codes: { code: string }[] }).codes.find((c) => c.code === code.code), code);
     assert.equal((await call("POST", `/v1/admin/invite-codes/${code.code}/revoke`)).status, 200);
 
     // Feedback (blocking bob signed out his prior session, so sign him in again)

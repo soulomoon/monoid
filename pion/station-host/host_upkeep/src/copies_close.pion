@@ -1,0 +1,256 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_replica"
+
+// Shutdown seals deletion admission before the actor exports any pending removals.
+let COPIES_DRAINING : Int = -1
+let COPIES_STOPPED : Int = 1
+
+pub fn CopiesHandle::deletions_open(self : CopiesHandle) -> Bool {
+  self.stop.load() == 0
+}
+
+pub fn CopiesHandle::begin_deletion(self : CopiesHandle) -> Bool {
+  let gate = self.deleting.lock()
+  let open = self.deletions_open()
+  if open { gate[0] += 1 }
+  self.deleting.unlock()
+  open
+}
+
+// Call after the transaction fails or after the removal notice enters said.
+pub fn CopiesHandle::end_deletion(self : CopiesHandle) -> Unit {
+  let gate = self.deleting.lock()
+  gate[0] -= 1
+  let ready = gate[0] == 0 && self.stop.load() == COPIES_DRAINING
+  self.deleting.unlock()
+  if ready { self.ring() }
+}
+
+pub fn CopiesHandle::begin_deletion_drain(self : CopiesHandle, until_us : Int64 = 0L) -> Option[Channel[Result[Unit, String]]] {
+  let _ = self.deleting.lock()
+  if !self.deletions_open() {
+    self.deleting.unlock()
+    return None
+  }
+  let _ = self.deletion_until_us.lock()
+  self.deletion_until_us.set(until_us)
+  self.deletion_until_us.unlock()
+  self.stop.store(COPIES_DRAINING)
+  self.deleting.unlock()
+  self.ring()
+  Some(self.deletion_drained)
+}
+
+fn CopiesHandle::deletion_drain_ready(self : CopiesHandle) -> Option[Channel[Result[Unit, String]]] {
+  let gate = self.deleting.lock()
+  let reply = if gate[0] == 0 && self.stop.load() == COPIES_DRAINING { Some(self.deletion_drained) } else { None }
+  self.deleting.unlock()
+  reply
+}
+
+fn CopiesHandle::take_said(self : CopiesHandle) -> Array[String] {
+  let said = self.said.lock()
+  let items = said.copy()
+  said.clear()
+  self.said.unlock()
+  items
+}
+
+fn Copies::removals_pending(self : Copies) -> Bool {
+  self.removal_more || self.removed_sessions.length() > 0 || self.removed_threads.length() > 0
+}
+
+fn Copies::drain_removals(self : Copies, w : World) -> Result[Unit, String] {
+  let traffic : Channel[ClosePeerTraffic] = Channel::new(0)
+  let mut result : Result[Unit,String] = Ok(())
+  scope(w,fn(peers : Scope) -> Unit {
+    result = self.drain_removals_with(
+      fn() -> Bool { self.pass_export(w, draining=true).is_some() },
+      fn(ask, until_us) { ask_export(self.exports, fn() -> Bool { self.stop.load() == COPIES_STOPPED }, ask, until_us=until_us) },
+      fn(msg) { io_eprintln(w, msg) },
+      fn() { self.read_backup(w) },
+      fn(wake, ms) { wake.recv_timeout(ms) },
+      fn() -> Int64 { clock_monotonic_us() },
+      fn(until_us, _) { self.start_close_peers(w,peers,until_us,traffic) },
+    )
+  })
+  traffic.close()
+  while let Some(sample) = traffic.recv() {
+    if let Some(line) = self.sent.add(sample.peer,sample.kind,1L,sample.sent,sample.recv,sample.at) {
+      station_log_info(w,"replica","replica sent minute",line)
+    }
+  }
+  result
+}
+
+fn Copies::drain_removals_with(
+  self : Copies, local_pass : () -> Bool,
+  export_pass : (base_codec::Json, Int64) -> Result[base_codec::Json, String],
+  log_err : (String) -> Unit, read_backup : () -> Unit,
+  wait : (host_runtime::BoundedChan[Bool], Int64) -> Result[Option[Bool], Unit], now_us : () -> Int64,
+  close_peers : (Int64, () -> Bool) -> Unit = fn(_,_) { () },
+) -> Result[Unit, String] {
+  while self.removals_pending() {
+    if self.placed == "" { return Err("replica exporter has no confirmed workspaces") }
+    if !local_pass() { return Err("replica export did not complete") }
+  }
+  let until_us = self.handle.deletion_until_us.lock()
+  self.handle.deletion_until_us.unlock()
+  let closing = fn() -> Bool { self.stop.load() == COPIES_DRAINING && now_us() < until_us }
+  if closing() && self.peer_deletions.length() > 0 { close_peers(until_us, closing) }
+  self.drain_s3_removals(export_pass, log_err, read_backup, wait, now_us, until_us, closing)
+  Ok(())
+}
+
+fn Copies::drain_s3_removals(
+  self : Copies, export_pass : (base_codec::Json, Int64) -> Result[base_codec::Json, String],
+  log_err : (String) -> Unit, read_backup : () -> Unit,
+  wait : (host_runtime::BoundedChan[Bool], Int64) -> Result[Option[Bool], Unit], now_us : () -> Int64,
+  until_us : Int64, closing : () -> Bool,
+) -> Unit {
+  let saved = self.handle.deletion_stamps.lock()
+  self.handle.deletion_stamps.unlock()
+  if !closing() || saved == "" { return }
+  let before = match base_codec::json_parse(saved) { Ok(v) => v; Err(_) => return }
+  read_backup()
+  if self.backup.s3.length() == 0 || !closing() { return }
+  // Subscribe to the original bindings before reading any queue state.
+  let groups = self.close_ledger_groups(before)
+  if groups.length() == 0 { return }
+  let wake = match watch_cloud_delete(self.data, groups) { Some(v) => v; None => return }
+  let rejected : Map[String,Bool] = Map::new()
+  let captured = self.await_close_ledger(before,until_us,wake,wait,now_us,read_backup,rejected,log_err)
+  unwatch_cloud_delete(self.data, wake)
+  let mut captured = match captured { Some(v) => v; None => return }
+
+  let gens : Map[String, String] = Map::new()
+  for ws in self.heads.keys() { gens.set(ws, self.heads[ws].gen) }
+  let attempted : Map[String,Bool] = Map::new()
+  let mut previous : Map[String,String] = Map::new()
+  while closing() && captured.newly_ready(attempted) {
+    for slot in captured.slots.keys() {
+      if captured.slots[slot].advanced { attempted.set(slot,true) }
+    }
+    let mut heads = base_codec::json_null()
+    while closing() {
+      let pass = match self.pass_export_step(fn() -> Int64 { now_us()/1000L },
+        fn(ask) { export_pass(ask, until_us) }, log_err) {
+        Some(v) => v
+        None => return
+      }
+      if pass.more { continue }
+      heads = pass.heads
+      break
+    }
+    if !(heads is Obj(_)) || !closing() { return }
+    read_backup()
+    let current = match self.probe_close_ledger(before,(until_us-now_us())/1000L,rejected,log_err) {
+      Some(v) => v
+      None => return
+    }
+    if let Some((verified_heads,stamps,slots)) = close_ledger_offer(captured,current,heads,gens,previous) {
+      self.handle.s3.heads(verified_heads,urgent=true,stamps=stamps,allow=closing)
+      previous = slots
+    }
+    // The next full export may use a ledger that advanced during this one.
+    // Each extra round requires a new slot in the original retirement set.
+    captured = current
+  }
+}
+
+fn close_ledger_offer(
+  captured : CloseLedger, current : CloseLedger, heads : base_codec::Json,
+  gens : Map[String,String], previous : Map[String,String],
+) -> Option[(base_codec::Json,base_codec::Json,Map[String,String])] {
+  let same_gen : Map[String,Bool] = Map::new()
+  let verified_heads : Array[(String,base_codec::Json)] = []
+  if let Obj(rows) = heads {
+    for row in rows {
+      let (ws,wire) = row
+      match station_replica::as_head(wire) {
+        Some(h) if h.workspace == ws && gens.get(ws) == Some(h.gen) => {
+          same_gen.set(ws,true)
+          verified_heads.push((ws,wire))
+        }
+        _ => ()
+      }
+    }
+  }
+  let rows : Array[(String,base_codec::Json)] = []
+  let slots : Map[String,String] = Map::new()
+  let mut advanced = false
+  for slot in current.slots.keys() {
+    let next = current.slots[slot]
+    let used = match captured.slots.get(slot) {
+      Some(old) => old.stamp == next.stamp && old.binding == next.binding
+      None => false
+    }
+    if !used || !same_gen.contains(next.ws) {
+      // The S3 mailbox replaces its pending offer as a whole.
+      if previous.get(slot) == Some(next.stamp) { return None }
+      continue
+    }
+    slots.set(slot,next.stamp)
+    rows.push((slot,base_codec::json_str(next.stamp)))
+    rows.push(("scope\n"+slot,base_codec::json_str(next.binding)))
+    if next.retiring { rows.push(("retire\n"+slot,base_codec::json_bool(true))) }
+    advanced = advanced || next.advanced
+  }
+  if advanced { Some((base_codec::json_obj(verified_heads),base_codec::json_obj(rows),slots)) } else { None }
+}
+
+fn Copies::close_ledger_groups(self : Copies, before : base_codec::Json) -> Map[String,Bool] {
+  let groups : Map[String,Bool] = Map::new()
+  for ws in self.workspaces {
+    if !self.heads.contains(ws) { continue }
+    for target in self.backup.s3 {
+      let slot = ws+"\n"+target.id
+      if jstr(before,"retireAt\n"+slot) == "" { continue }
+      let binding = delete_target_scope(target)
+      if jstr(before,"scope\n"+slot) == binding {
+        groups.set(cloud_delete_group(binding,ws,self.here),true)
+      }
+    }
+  }
+  groups
+}
+
+fn Copies::await_close_ledger(
+  self : Copies, before : base_codec::Json, until_us : Int64, wake : host_runtime::BoundedChan[Bool],
+  wait : (host_runtime::BoundedChan[Bool], Int64) -> Result[Option[Bool], Unit], now_us : () -> Int64,
+  read_backup : () -> Unit, rejected : Map[String,Bool], log_err : (String) -> Unit,
+) -> Option[CloseLedger] {
+  let attempted : Map[String,Bool] = Map::new()
+  while self.stop.load() == COPIES_DRAINING && now_us() < until_us {
+    let current = self.probe_close_ledger(before,(until_us-now_us())/1000L,rejected,log_err)?
+    // Give a verified target the export budget as soon as it is ready.
+    if current.newly_ready(attempted) { return Some(current) }
+    if !current.pending { return None }
+    let left = (until_us-now_us())/1000L
+    if left <= 0L || self.stop.load() != COPIES_DRAINING { break }
+    if !(wait(wake,left) is Ok(Some(_))) { break }
+    if self.stop.load() == COPIES_DRAINING && now_us() < until_us { read_backup() }
+  }
+  None
+}
+
+fn Copies::probe_close_ledger(
+  self : Copies, before : base_codec::Json, left : Int64, rejected : Map[String,Bool], log_err : (String) -> Unit,
+) -> Option[CloseLedger] {
+  if left <= 0L { return None }
+  let db = match sql_db::Db::attach(self.real+"/stillfail.db",wait_ms=0) { Ok(d) => d; Err(_) => return None }
+  // Read the fence and the queue in one snapshot. A concurrent dequeue can
+  // otherwise make the scope appear empty with a stale ledger stamp.
+  let snapshot = db.read_snapshot_within(sql_db::budget(ms=left),fn() -> Result[CloseLedger,String] {
+    let current = self.live_stamps_in(db,fn(slot,why) {
+      if rejected.contains(slot) { return }
+      rejected.set(slot,true)
+      log_err(backup_stamp_error(slot,why))
+    })?
+    self.close_ledger_progress(db,before,current,rejected)
+  })
+  db.close()
+  match snapshot { sql_db::Within::Done(Ok(v)) => Some(v); _ => None }
+}

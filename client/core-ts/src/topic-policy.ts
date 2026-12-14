@@ -9,6 +9,7 @@
 // Core Store and Client regardless of legacy tables, trace switches, or client hints.
 // `station` and `profiles` sanitize sensitive fields (`machineLogins`, `logins`, `manages`) when
 // stored in `#kept` / `Client::kept` / `last_said` so first-frame SWR holds zero sensitive fields.
+import { DEVICE_GLOBAL_TOPICS as RAW_DEVICE_GLOBAL_TOPICS, DEVICE_GLOBAL_TOPIC_SET } from "../../device-topics.ts";
 import { TOPICS, type TopicName } from "./protocol.ts";
 
 /// Retention tier for a topic:
@@ -93,6 +94,10 @@ const viewKeptPolicy = (keep: number): TopicPolicy => ({ retention: "swr", keep,
 /// re-opening or prefetching a recent chat receives a delta instead of a whole chat payload
 /// (~180 KB, 17–21 ms to decode on a phone), while still waiting for the core before drawing.
 const CHAT_DELTA: TopicPolicy = { retention: "delta", keep: 8, keepBeforeViews: 4 };
+/// Home's own small reads (`status`, a workspace's and the device's, and `doing`): let go of as a page comes to rest
+/// over Home (the app's covered park) and asked again as Home shows, answered `same` or a delta against what the app
+/// kept, never shown before the core answers. `lock` stays `sensitive`: never kept.
+const HOME_DELTA = (keep: number): TopicPolicy => ({ retention: "delta", keep });
 
 export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   accounts: SENSITIVE,
@@ -130,13 +135,6 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   machineLogin: SENSITIVE,
   machineLoginScreen: SENSITIVE,
   loginSessions: SENSITIVE,
-  admin: SENSITIVE,
-  adminList: SENSITIVE,
-  adminItem: SENSITIVE,
-  adminOverview: SENSITIVE,
-  adminRelays: SENSITIVE,
-  adminHubLoad: SENSITIVE,
-  adminClientMetrics: SENSITIVE,
   chats: HOME_LASTING,
   projects: viewKept(8),
   project: viewKept(16),
@@ -162,6 +160,9 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   },
   profiles: LASTING,
   profile: viewKept(16),
+  profileDetail: viewKept(16),
+  profileModels: LIVE,
+  profilePlaces: LIVE,
   profilesOverview: { retention: "swr", keep: 4, showKept: true, lazyWhenIdle: true, topicPolicy: true },
   modelCache: { retention: "swr", keep: 4, showKept: true, lazyWhenIdle: true, topicPolicy: true },
   connects: LASTING,
@@ -173,7 +174,7 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   stationNet: LASTING,
   hub: LASTING,
   stationDiag: LIVE,
-  status: LIVE,
+  status: HOME_DELTA(8),
   notices: LIVE,
   connection: LIVE,
   draft: LIVE,
@@ -195,6 +196,7 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   shareIn: LIVE,
   pick: { ...viewKept(12), lazyWhenIdle: true },
   chatJobs: viewKept(16),
+  chatGpus: viewKept(16),
   chatLetters: LIVE,
   chatFeedback: { retention: "delta", keep: 8, topicPolicy: true },
   chatThings: LIVE,
@@ -217,7 +219,7 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   drive: LIVE,
   drivePlace: viewKept(24),
   prefs: LIVE,
-  doing: LIVE,
+  doing: HOME_DELTA(1),
   adbShare: LIVE,
   adbCard: LIVE,
   rigs: SENSITIVE,
@@ -250,6 +252,7 @@ export const TOPIC_POLICY: Record<TopicName, TopicPolicy> = {
   passwords: SENSITIVE,
   plugins: SENSITIVE,
   plugin: SENSITIVE,
+  sttSession: SENSITIVE,
   vaultItems: SENSITIVE,
   driveTransfers: { retention: "live", unseen: true },
   driveBrowse: LIVE,
@@ -263,29 +266,12 @@ export const TOPIC_NAMES: readonly TopicName[] = Object.keys(TOPICS) as TopicNam
 /// Single source of truth for device-global and transport-only topics exempt from `(account, workspace)` `authGen`.
 /// Generated into MoonBit (`topic_policy_device_global`) by `apps/mbui/scripts/gen-topic-policy.mjs`.
 /// Note: `downloads` is NOT device-global (it carries station/path/filename user data).
-export const DEVICE_GLOBAL_TOPICS: readonly TopicName[] = [
-  "releases",
-  "fonts",
-  "changelog",
-  "prefs",
-  "doing",
-  "adbShare",
-  // Transport link/reachability state written directly by StationsSync (not user data):
-  "link",
-  "connection",
-  "way",
-  "net",
-];
+export const DEVICE_GLOBAL_TOPICS: readonly TopicName[] = RAW_DEVICE_GLOBAL_TOPICS;
 
-export const DEVICE_GLOBAL_TOPIC_SET: ReadonlySet<string> = new Set(DEVICE_GLOBAL_TOPICS);
+export { DEVICE_GLOBAL_TOPIC_SET };
 
 export function isKnownTopic(name: string): name is TopicName {
   return Object.hasOwn(TOPICS, name);
-}
-
-/** The web operator console's topics are released when their last view leaves. */
-export function isAdminTopic(name: string): boolean {
-  return name.startsWith("admin") && isKnownTopic(name);
 }
 
 export function topicsWhere(predicate: (policy: TopicPolicy, name: TopicName) => boolean): ReadonlySet<TopicName> {
@@ -448,6 +434,7 @@ export function sanitizeKeptValue(
     }
     return value;
   }
+  if (name === "profileDetail") return stripLoginField(value);
   if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
   const obj = value as Record<string, unknown>;
   if (name === "profiles") {

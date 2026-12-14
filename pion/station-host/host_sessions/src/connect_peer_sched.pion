@@ -77,7 +77,13 @@ fn take_settled_local_job(key : String) -> Option[PeerConnectRouteJob] {
 // stays held for. False where none placed it, it was run again already, or no pool takes it: its thread is then told.
 fn connect_placed_again(connect_pool : WaitPool, waits : WaitPool, placed : Option[PeerConnectRouteJob], why : String) -> Bool {
   let job = match placed { Some(j) if j.here_refused == "" => j; _ => return false }
-  !(submit_routed_forward(connect_pool, waits, Job::PeerConnectRoute(PeerConnectRouteJob::{ ..job, existing_target: "", here_refused: why })) is ForwardFailed)
+  !(submit_routed_forward(connect_pool, waits, Job::PeerConnectRoute(connect_placed_job(job, why))) is ForwardFailed)
+}
+
+// The job run again for `why`: a choosing run from the start, never the hand-off it may have been kept from (a station
+// that refused the chat before the policy placed it here), which would hand that station the message again unmarked.
+fn connect_placed_job(job : PeerConnectRouteJob, why : String) -> PeerConnectRouteJob {
+  PeerConnectRouteJob::{ ..route_fresh_fields(job), existing_target: "", here_refused: why }
 }
 
 // A station that said its accounts have no session free for the chat, as the policy's world takes it: what it said
@@ -178,12 +184,12 @@ fn PeerConnectRouteJob::place_by_policy(
   policy : base_codec::Json,
   raw_pool : Array[String],
   pool : Array[String],
-  drop_old : Option[(String, String, String)],
   cache : host_plugins::CompiledSchedCache,
 ) -> Unit {
-  // (the workspace's schedule plugins, loaded once on this thread for every ask of this placement, let go as it ends)
+  // (the workspace's schedule plugins, loaded once on this thread for every ask of this run's placement, let go as it
+  // ends; a run handing a station the chat that then says no loads them again as it asks again)
   let plugins = sched_plugins_live(w, self.plugins, self.ws, cache)
-  self.place_with(w, policy, raw_pool, pool, drop_old, plugins)
+  self.place_with(w, policy, raw_pool, pool, plugins)
   sched_plugins_done(w, plugins)
 }
 
@@ -193,14 +199,13 @@ fn PeerConnectRouteJob::place_with(
   policy : base_codec::Json,
   raw_pool : Array[String],
   pool : Array[String],
-  drop_old : Option[(String, String, String)],
   plugins : Option[host_plugins::SchedPlugins],
 ) -> Unit {
   // (a one-station list whose station left the workspace or only runs tasks is the connect's own station's, as it is
   // with no policy)
   let among = if !self.auto_mode && raw_pool.length() == 1 && pool.length() == 0 { [self.here] } else { pool }
   let described = describe_stations_concurrent(w, self.plane, self.stop, self.data, self.ws, self.here, among)
-  let mut left : Array[(String, base_codec::Json)] = []
+  let left : Array[(String, base_codec::Json)] = []
   for idx in 0..<among.length() {
     let station = among[idx]
     match described.get(idx) {
@@ -210,11 +215,26 @@ fn PeerConnectRouteJob::place_with(
       None => left.push((station, connect_offline(self.ws, station)))
     }
   }
+  self.place_among(w, policy, raw_pool, left, plugins)
+}
+
+// The policy asked among `left` till it picks a station: this one keeps the chat, another is chosen (pinned and marked
+// by the sessions actor, then handed it: connect_route_job.pion), and one that says no comes back here without it.
+fn PeerConnectRouteJob::place_among(
+  self : PeerConnectRouteJob,
+  w : World,
+  policy : base_codec::Json,
+  raw_pool : Array[String],
+  given : Array[(String, base_codec::Json)],
+  plugins : Option[host_plugins::SchedPlugins],
+) -> Unit {
+  let mut left = given
   let request = connect_placement_request(self.connect_id, self.connect_id + "/" + self.ev.channel + "/" + self.ev.thread_ts, self.ev.channel, self.runtime, self.model)
   let mut refused = ""
   while true {
     if host_runtime::cancelled(self.stop) {
-      self.settle(None, drop_old, None)
+      self.told(w, false, false)
+      self.settle(None, None, None)
       return
     }
     // (read anew each time: the chats this station is handing a station now count as its turns)
@@ -228,7 +248,7 @@ fn PeerConnectRouteJob::place_with(
       if self.here_refused == "" {
         // (kept until the sessions actor has begun the chat: it runs this job again where it finds no account for it)
         SETTLED_LOCAL_JOBS.with_lock(fn(m : Map[String, PeerConnectRouteJob]) -> Unit { m.set(self.route_key, self) })
-        self.settle(None, drop_old, Some(self.local_item))
+        self.settle(None, self.drop_of(), Some(self.local_item))
         return
       }
       // (picked again, though it found no account for the chat: asked again with it full or left out)
@@ -236,29 +256,8 @@ fn PeerConnectRouteJob::place_with(
       left = connect_left_without(left, self.ws, self.here, self.here_refused, true)
       continue
     }
-    inflight_add(self.connect_id, chosen, 1)
-    let asked = self.plane.ask_cancel_reply(self.stop, Some(self.ws), chosen, self.request, None)
-    inflight_add(self.connect_id, chosen, -1)
-    match asked.result {
-      Ok(_) => {
-        match self.on_done { Some(cb) => cb(w, true); None => () }
-        self.settle(Some((self.connect_id, self.ev.channel, self.ev.thread_ts, chosen)), None, None)
-        return
-      }
-      Err(e) => {
-        if may_have_taken_peer_reply(asked) {
-          io_eprintln(w, "connect.event hand-off by the scheduling policy ambiguous; pinning to " + chosen + ": " + e)
-          match self.on_done { Some(cb) => cb(w, false); None => () }
-          self.settle(Some((self.connect_id, self.ev.channel, self.ev.thread_ts, chosen)), None, None)
-          return
-        }
-        // (one that said it is full or its circuits open stays in so, one that could not be reached as offline, which
-        // the policy's spillover reads; one that said no for another reason is left out)
-        let said_no = connect_station_said_no(e)
-        io_eprintln(w, "connect.event: " + chosen + ", placed by the scheduling policy, did not take the fresh chat; asking the policy again " + (if e.contains(CONNECT_FULL) { "with it full: " } else if e.contains(CONNECT_CIRCUIT_OPEN) { "with its circuits open: " } else if said_no { "without it: " } else { "with it offline: " }) + e)
-        left = connect_left_without(left, self.ws, chosen, e, said_no)
-      }
-    }
+    self.choose(chosen, RouteNext::Policy(left, raw_pool))
+    return
   }
   // (none the policy admits took it: said as the connect's stations being away, never run where the policy refused)
   io_eprintln(w, "connect.event: the scheduling policy places connect " + self.connect_id + "'s fresh chat on none of its stations (" + refused + ")")
@@ -267,6 +266,6 @@ fn PeerConnectRouteJob::place_with(
   for s in raw_pool { names.push(station_display_name(self.plane, self.ws, s)) }
   let notice = "⚠️ " + words.tr("station.connect.stationAway", [("station", names.join(words.tr("station.list.separator", [])))])
   post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.ev.channel, self.ev.thread_ts, notice, self.groups)
-  match self.on_done { Some(cb) => cb(w, false); None => () }
-  self.settle(None, drop_old, None)
+  self.told(w, false, false)
+  self.settle(None, self.drop_of(), None)
 }

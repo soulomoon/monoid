@@ -234,6 +234,10 @@ test("cross-workspace browse -> list -> use -> grant -> crossUses full flow and 
     assert.match(f.secrets.grant(f.w.state, "alice", makeGrant(f.w.alice.signer, { sourceWs: WS_B }))!, /does not match/);
     // 7c. Scope exceeding vaultLasts ("hour" -> "chat" refused)
     assert.match(f.secrets.grant(f.w.state, "alice", makeGrant(f.w.alice.signer, { scope: "chat", timeout: { kind: "idle", seconds: 3600 }, exp: 4602 }))!, /granted for hour at most/);
+    // 7c'. Approved for all the owner's chats: never across workspaces, refused at once as the Pion station does
+    assert.match(f.secrets.grant(f.w.state, "alice", makeGrant(f.w.alice.signer, { mine: true } as Partial<Grant>))!, /not offered for all your chats/);
+    assert.match(f.secrets.grant(f.w.state, "alice", makeGrant(f.w.alice.signer, { mine: "yes" } as unknown as Partial<Grant>))!, /mine is true or absent/);
+    assert.equal(f.secrets.held("s1").length, 0, "nothing held of it");
     // 7d. Tampered signature refused
     const badSig = makeGrant(f.w.alice.signer);
     badSig.sig = { ...badSig.sig, sig: "00".repeat(64) };

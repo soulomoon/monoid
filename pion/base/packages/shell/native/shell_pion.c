@@ -55,6 +55,7 @@ extern void *sf_shell_start(const char *data_dir, sf_complete complete, void *ct
 extern void sf_shell_stop(void *shell);
 extern void sf_shell_set_say(const void *shell, sf_say say, void *ctx);
 extern void sf_shell_set_media(const void *shell, sf_media media, void *ctx);
+extern void sf_shell_set_waiting(const void *shell, const int64_t *word);
 extern void sf_shell_call(
     const void *shell,
     uint64_t id,
@@ -92,6 +93,7 @@ typedef struct bsh_answer {
 // Wake callbacks: each registration (`bsh_on_wake`, `bsh_attach`, `bsh_stop`) bumps `g_wake_reg`; calls of the
 // current one are `g_wake_current`, calls of replaced ones `g_wake_stale`. Replacing a callback waits until no
 // replaced one runs (unless the caller is itself inside one), so its `ctx` may be freed on return.
+static const int64_t *g_waiting_word = NULL; // `bsh_set_waiting`
 static pthread_mutex_t g_life = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_came; // `bsh_came()`: on a monotonic clock where the platform allows
@@ -537,6 +539,10 @@ int32_t bsh_start(const char *dir_cstr) {
         }
         sf_shell_set_say(started, bsh_say_trampoline, (void *)gen);
         sf_shell_set_media(started, bsh_media_trampoline, (void *)gen);
+        const int64_t *word = __atomic_load_n(&g_waiting_word, __ATOMIC_ACQUIRE);
+        if (word != NULL) {
+            sf_shell_set_waiting(started, word);
+        }
     }
     pthread_mutex_lock(&g_lock);
     g_shell = started;
@@ -547,6 +553,21 @@ int32_t bsh_start(const char *dir_cstr) {
     bsh_free_answers(stray);
     pthread_mutex_unlock(&g_life);
     return started != NULL ? 1 : 0;
+}
+
+// Where the host counts what waits for the thread that runs the shell's synchronous asks (`word`, read atomically from
+// any thread, alive while any shell is): a statement asked under a budget that gives way is interrupted while it is
+// above 0. Kept for every shell `bsh_start` starts after, and told to the one running now.
+void bsh_set_waiting(const int64_t *word) {
+    __atomic_store_n(&g_waiting_word, word, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_life);
+    pthread_mutex_lock(&g_lock);
+    void *sh = g_shell_owned ? g_shell : NULL;
+    pthread_mutex_unlock(&g_lock);
+    if (sh != NULL) {
+        sf_shell_set_waiting(sh, word);
+    }
+    pthread_mutex_unlock(&g_life);
 }
 
 // Share a shell handle already started by the host process (this side never stops it). A shell this side

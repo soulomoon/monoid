@@ -1,0 +1,287 @@
+// Persistent state of the WeChat (iLink) connects, <data>/weixin-state.json, the same file as the Node station's
+// (station/src/weixin/state.ts): one compact JSON object, no trailing newline, mode 0600, by binding scope
+// (`weixin_state_key`, Node's `weixinStateKey`):
+//   {"<workspace>|<botId>|<bindingId||registration||id>":{"cursor":…,"contextTokens":{…},"threads":{…},"seenIds":[…]}}
+// - `cursor`: the `get_updates_buf` sync cursor
+// - `contextTokens`: the latest `context_token` by `from_user_id` (required verbatim on outbound replies)
+// - `threads`: a conversation's threadTs by `from_user_id`, taken over the binding's default thread where set
+// - `seenIds`: the newest `WEIXIN_MAX_SEEN_IDS` durably taken inbound message ids, for replay deduplication
+// Every change reads the whole file afresh and writes it whole under `WX_STATE_LOCK` (the Node station may hand over
+// at any time): other scopes, and fields of a scope this host does not make, are kept as they were read; a file that
+// is there but cannot be read as an object is never written over.
+// Earlier builds of this host kept a binding in <data>/connects/weixin/<ws>__<bot>__<binding>.json: it is read where
+// weixin-state.json has no entry for the scope, and removed once the scope is written there.
+
+import "base_codec"
+import "station_sys"
+
+let WEIXIN_MAX_SEEN_IDS : Int = 1000
+let WEIXIN_MAX_CONTEXT_TOKENS : Int = 500
+let WX_STATE_LOCK : Mutex[Int] = Mutex::new(0)
+
+pub struct WeixinBindingState {
+  pub cursor : String
+  pub seen_ids : Array[String]
+  pub context_tokens : Array[(String, String)]
+  pub threads : Array[(String, String)]
+}
+
+pub fn empty_weixin_state() -> WeixinBindingState {
+  WeixinBindingState::{ cursor: "", seen_ids: [], context_tokens: [], threads: [] }
+}
+
+pub fn weixin_state_path(data : String) -> String {
+  data + "/weixin-state.json"
+}
+
+/// `<workspace>|<botId>|<binding>`, Node's `weixinStateKey`: a missing workspace or bot id is "", the binding its
+/// `bindingId`, else `registration` (both `weixin_binding_id`), else the connect's id.
+pub fn weixin_state_key(cfg : LiveConnectConfig) -> String {
+  let binding = if cfg.weixin_binding_id.trim() != "" { cfg.weixin_binding_id.trim() } else { cfg.id.trim() }
+  cfg.workspace.trim() + "|" + cfg.weixin_bot_id.trim() + "|" + binding
+}
+
+fn wx_legacy_segment(raw : String) -> String {
+  let bytes = raw.to_bytes()
+  let sb = StringBuilder()
+  let mut i = 0
+  while i < bytes.length() {
+    let ch = bytes[i].to_int() & 0xFF
+    if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 46 || ch == 95 || ch == 45 {
+      sb.write_byte(bytes[i])
+    } else {
+      sb.write_string("_")
+    }
+    i = i + 1
+  }
+  let s = sb.to_string()
+  if s == "" { "default" } else { s }
+}
+
+/// Where an earlier build of this host kept the binding.
+pub fn weixin_legacy_state_path(data : String, cfg : LiveConnectConfig) -> String {
+  let ws = if cfg.workspace.trim() != "" { cfg.workspace.trim() } else { "default" }
+  let bot = if cfg.weixin_bot_id.trim() != "" { cfg.weixin_bot_id.trim() } else { cfg.id.trim() }
+  let binding = if cfg.weixin_binding_id.trim() != "" { cfg.weixin_binding_id.trim() } else { cfg.id.trim() }
+  data + "/connects/weixin/" + wx_legacy_segment(ws) + "__" + wx_legacy_segment(bot) + "__" + wx_legacy_segment(binding) + ".json"
+}
+
+/// The file's scopes: empty where there is no file, none where one is there and cannot be read as an object.
+fn wx_kept_read(data : String) -> Option[Array[(String, base_codec::Json)]] {
+  let path = weixin_state_path(data)
+  let raw = match station_sys::read_file_strict(path) {
+    Ok(b) => b.to_string()
+    Err(_) => return if station_sys::lstat_raw(path).is_some() { None } else { Some([]) }
+  }
+  match base_codec::json_parse(raw) {
+    Ok(base_codec::Json::Obj(fs)) => Some(fs)
+    _ => None
+  }
+}
+
+fn wx_kept_write(data : String, kept : Array[(String, base_codec::Json)]) -> Bool {
+  if !station_sys::mkdir_p(data) { return false }
+  station_sys::write_file_atomic(weixin_state_path(data), base_codec::json_stringify(base_codec::json_obj(kept)).to_bytes(), mode=384)
+}
+
+fn wx_text_pairs(j : base_codec::Json, key : String) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Obj(fs)) => {
+      for f in fs {
+        match f.1 {
+          base_codec::Json::Str(v) if f.0 != "" && v != "" => out.push((f.0, v))
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn wx_state_of(j : base_codec::Json) -> WeixinBindingState {
+  let cursor = match base_codec::json_get(j, "cursor") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+  let all : Array[String] = []
+  match base_codec::json_get(j, "seenIds") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match x {
+          base_codec::Json::Str(s) if s != "" => all.push(s)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  let seen_ids : Array[String] = []
+  let mut i = if all.length() > WEIXIN_MAX_SEEN_IDS { all.length() - WEIXIN_MAX_SEEN_IDS } else { 0 }
+  while i < all.length() {
+    seen_ids.push(all[i])
+    i = i + 1
+  }
+  WeixinBindingState::{ cursor, seen_ids, context_tokens: wx_text_pairs(j, "contextTokens"), threads: wx_text_pairs(j, "threads") }
+}
+
+fn wx_text_obj(pairs : Array[(String, String)]) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = []
+  for p in pairs { fs.push((p.0, base_codec::json_str(p.1))) }
+  base_codec::json_obj(fs)
+}
+
+/// The scope's entry with `st` in it: the fields it had kept in their places (unknown ones as they came), the missing
+/// ones after them in Node's order.
+fn wx_scope_json(prev : Option[base_codec::Json], st : WeixinBindingState) -> base_codec::Json {
+  let seen : Array[base_codec::Json] = []
+  for id in st.seen_ids { seen.push(base_codec::json_str(id)) }
+  let known : Array[(String, base_codec::Json)] = [
+    ("cursor", base_codec::json_str(st.cursor)),
+    ("contextTokens", wx_text_obj(st.context_tokens)),
+    ("threads", wx_text_obj(st.threads)),
+    ("seenIds", base_codec::json_arr(seen)),
+  ]
+  let written : Array[String] = []
+  let out : Array[(String, base_codec::Json)] = []
+  match prev {
+    Some(base_codec::Json::Obj(fs)) => {
+      for f in fs {
+        if written.contains(f.0) { continue }
+        let mut taken = false
+        for k in known {
+          if k.0 == f.0 {
+            out.push(k)
+            taken = true
+          }
+        }
+        if taken { written.push(f.0) } else { out.push(f) }
+      }
+    }
+    _ => ()
+  }
+  for k in known {
+    if !written.contains(k.0) { out.push(k) }
+  }
+  base_codec::json_obj(out)
+}
+
+/// The binding's state; none where weixin-state.json is there but cannot be read (nothing may then be taken in, as
+/// nothing taken could be kept).
+pub fn read_weixin_state(data : String, cfg : LiveConnectConfig) -> Option[WeixinBindingState] {
+  let kept = match wx_kept_read(data) { Some(k) => k; None => return None }
+  let key = weixin_state_key(cfg)
+  for f in kept {
+    if f.0 == key { return Some(wx_state_of(f.1)) }
+  }
+  let legacy = match station_sys::read_file_strict(weixin_legacy_state_path(data, cfg)) {
+    Ok(b) => b.to_string()
+    Err(_) => return Some(empty_weixin_state())
+  }
+  match base_codec::json_parse(legacy) {
+    Ok(j) => Some(wx_state_of(j))
+    Err(_) => Some(empty_weixin_state())
+  }
+}
+
+/// The binding's state, empty where none can be read.
+pub fn load_weixin_state(data : String, cfg : LiveConnectConfig) -> WeixinBindingState {
+  read_weixin_state(data, cfg).unwrap_or(empty_weixin_state())
+}
+
+/// Keeps `st` as the binding's entry (false: it could not be written, or the file could not be read).
+pub fn save_weixin_state(data : String, cfg : LiveConnectConfig, st : WeixinBindingState) -> Bool {
+  let _ = WX_STATE_LOCK.lock()
+  let done = wx_save_locked(data, cfg, st)
+  WX_STATE_LOCK.unlock()
+  if done { let _ = station_sys::unlink(weixin_legacy_state_path(data, cfg)) }
+  done
+}
+
+fn wx_save_locked(data : String, cfg : LiveConnectConfig, st : WeixinBindingState) -> Bool {
+  let kept = match wx_kept_read(data) { Some(k) => k; None => return false }
+  let key = weixin_state_key(cfg)
+  let next : Array[(String, base_codec::Json)] = []
+  let mut found = false
+  for f in kept {
+    if f.0 != key {
+      next.push(f)
+    } else if !found {
+      found = true
+      next.push((key, wx_scope_json(Some(f.1), st)))
+    }
+  }
+  if !found { next.push((key, wx_scope_json(None, st))) }
+  wx_kept_write(data, next)
+}
+
+/// What a deleted, rebound or handed-on binding leaves behind: its entry (the others kept; a file that cannot be read
+/// is left as it is) and its legacy file.
+pub fn cleanup_weixin_state(data : String, cfg : LiveConnectConfig) -> Unit {
+  let _ = WX_STATE_LOCK.lock()
+  let _ = wx_cleanup_locked(data, cfg)
+  WX_STATE_LOCK.unlock()
+  let _ = station_sys::unlink(weixin_legacy_state_path(data, cfg))
+}
+
+fn wx_cleanup_locked(data : String, cfg : LiveConnectConfig) -> Bool {
+  let kept = match wx_kept_read(data) { Some(k) => k; None => return false }
+  let key = weixin_state_key(cfg)
+  let next : Array[(String, base_codec::Json)] = []
+  for f in kept {
+    if f.0 != key { next.push(f) }
+  }
+  if next.length() == kept.length() { return true }
+  wx_kept_write(data, next)
+}
+
+pub fn weixin_state_has_seen(st : WeixinBindingState, msg_id : String) -> Bool {
+  st.seen_ids.contains(msg_id)
+}
+
+/// The thread a message from `user_id` goes to: the one kept for it, else `fallback` (Node's `threadOf`).
+pub fn weixin_state_thread_of(st : WeixinBindingState, user_id : String, fallback : String) -> String {
+  for pair in st.threads {
+    if pair.0 == user_id { return pair.1 }
+  }
+  fallback
+}
+
+fn weixin_state_with_seen(st : WeixinBindingState, msg_id : String) -> WeixinBindingState {
+  if msg_id == "" || weixin_state_has_seen(st, msg_id) { return st }
+  let next_seen : Array[String] = []
+  let start = if st.seen_ids.length() >= WEIXIN_MAX_SEEN_IDS { st.seen_ids.length() - WEIXIN_MAX_SEEN_IDS + 1 } else { 0 }
+  let mut i = start
+  while i < st.seen_ids.length() {
+    next_seen.push(st.seen_ids[i])
+    i = i + 1
+  }
+  next_seen.push(msg_id)
+  WeixinBindingState::{ ..st, seen_ids: next_seen }
+}
+
+fn weixin_state_with_context(st : WeixinBindingState, user_id : String, token : String) -> WeixinBindingState {
+  if user_id == "" || token == "" { return st }
+  let next_ctx : Array[(String, String)] = []
+  for pair in st.context_tokens {
+    if pair.0 != user_id { next_ctx.push(pair) }
+  }
+  next_ctx.push((user_id, token))
+  let trimmed : Array[(String, String)] = []
+  let start = if next_ctx.length() > WEIXIN_MAX_CONTEXT_TOKENS { next_ctx.length() - WEIXIN_MAX_CONTEXT_TOKENS } else { 0 }
+  let mut i = start
+  while i < next_ctx.length() {
+    trimmed.push(next_ctx[i])
+    i = i + 1
+  }
+  WeixinBindingState::{ ..st, context_tokens: trimmed }
+}
+
+pub fn weixin_context_token_for(data : String, cfg : LiveConnectConfig, user_id : String) -> String {
+  let st = load_weixin_state(data, cfg)
+  for pair in st.context_tokens {
+    if pair.0 == user_id { return pair.1 }
+  }
+  ""
+}

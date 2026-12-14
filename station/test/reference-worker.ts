@@ -105,6 +105,6 @@ parentPort!.on("message", async (ask: Ask) => {
 serveReads(ops, {
   internalCardEditPage: (db, a) => cardEditPage(db, a.thread, a.target, a.before),
   internalCardMessagePage: (db, a) => cardMessagePage(db, a.thread, a.target, a.before),
-  internalJobsEnds: (db, a) => readJobsEnds(db, Array.isArray(a.ids) ? a.ids : []),
+  internalJobsEnds: (db, a) => readJobsEnds(db, Array.isArray(a.ids) ? a.ids : [], undefined, a.withNotices === true),
   internalProfileHours: (db, a) => readProfileHours(db, a ?? {}),
 });

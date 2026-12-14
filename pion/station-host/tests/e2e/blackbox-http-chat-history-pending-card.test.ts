@@ -147,3 +147,114 @@ test("blackbox HTTP: GET /threads/:id/entries projects pending options card & wo
     await station.stop();
   }
 });
+
+test("blackbox MCP: chat_history says which card is still pending (the latest unanswered), each older one no longer, a malformed one none, and a cardless page needs no status", { skip, timeout: 90000 }, async () => {
+  const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
+  const a = stationDir({ language: "en", profiles: [{ id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] }] });
+  const membership = { workspace: "w1", workspace_name: "Home", name: "a", peers: [{ id: a.id, name: "a", ips: [] as string[] }], grant_keys: grantKeys, joined: [] };
+  const p = await plane(() => ({ ...membership, workspaces: [] }));
+  mkdirSync(join(a.data, "mesh"), { recursive: true });
+  writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin: p.origin, revocations: [] }));
+  const station = await launch(a.data, a.app, { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
+  const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
+  const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
+  try {
+    const port = await given("mesh listening", () => station.meshPort(), station.err);
+    await given("online", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
+    const owner = await openAdminConn(ep, a.id, `127.0.0.1:${port}`, signMemberJwt("w1", ep.id(), "owner"));
+    assert.ok(owner.helloReply.ok);
+    const ask = async (method: string, path: string, body?: unknown) => {
+      const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+      const r = await adminRaw(owner.conn, method, path, { "content-type": "application/json", "stillfail-lang": "en", ...(bytes ? { "content-length": String(bytes.length) } : {}) }, bytes);
+      const text = r.body.toString("utf8");
+      let json: any = null;
+      try { json = JSON.parse(text); } catch {}
+      return { status: r.status, text, json };
+    };
+    const s = await ask("POST", "/sessions", { runtime: "claude", profile: "cc", model: "claude-opus-5-5", title: "cards" });
+    assert.equal(s.status, 200, s.text);
+    const thread = s.json.thread.id as number;
+    const t = await ask("GET", `/threads/${thread}`);
+    const to = `${t.json.channel}/${t.json.threadTs}`;
+    const dbRead = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+    let token = "";
+    try { token = (dbRead.prepare("SELECT token FROM sessions WHERE key = ?").get(s.json.key) as { token: string }).token; } finally { dbRead.close(); }
+    const tool = async (name: string, args: Record<string, unknown>) => {
+      const r = await fetch(`http://127.0.0.1:${station.door}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      const j: any = await r.json();
+      return { error: j.result?.isError === true, text: String(j.result?.content?.[0]?.text ?? JSON.stringify(j)) };
+    };
+    const card = { type: "options", options: [{ label: "Pick" }] };
+    assert.equal((await tool("chat_post", { to, text: "older", card })).error, false);
+    assert.equal((await tool("chat_post", { to, text: "current", card })).error, false);
+    assert.equal((await tool("chat_post", { to, text: "without card" })).error, false);
+    const history = async (limit: number) => {
+      const r = await tool("chat_history", { to, limit });
+      assert.equal(r.error, false, r.text);
+      return r.text;
+    };
+    const three = await history(3);
+    assert.match(three, /older[\s\S]*Answer card: no longer pending/);
+    assert.match(three, /current[\s\S]*Answer card: pending/);
+    assert.doesNotMatch(three.slice(three.indexOf("current")), /no longer pending/);
+    // A cardless page says no card's status.
+    const one = await history(1);
+    assert.match(one, /without card/);
+    assert.doesNotMatch(one, /Answer card/);
+    // A person's answer closes it: every card of the chat is no longer pending.
+    assert.ok((await ask("POST", `/threads/${thread}/messages`, { text: "yes" })).status < 300);
+    await given("the answer closes the pending card", async () => ((await history(5)).includes("Answer card: pending") ? null : true), station.err);
+    const after = await history(5);
+    assert.equal((after.match(/Answer card: no longer pending/g) ?? []).length, 2, after);
+    // (the agent's answer to that message in first, so the card below is the chat's latest)
+    await given("the agent answered", async () => ((await history(5)).includes("a-reply-1") ? true : null), station.err);
+    // One a person closed with its closing choice (PUT /threads/:id/closed-card) is no longer pending either.
+    assert.equal((await tool("chat_post", { to, text: "closable", card: { type: "options", options: [{ label: "Done", action: "close" }] } })).error, false);
+    await given("the new card pending", async () => ((await history(1)).includes("Answer card: pending") ? true : null), station.err);
+    const readN = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+    let closable = 0;
+    try { closable = (readN.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ? AND card IS NOT NULL").get(thread) as { n: number }).n; } finally { readN.close(); }
+    const closed = await ask("PUT", `/threads/${thread}/closed-card`, { n: closable, option: "Done" });
+    assert.ok(closed.status < 300, closed.text);
+    await given("the closed card no longer pending", async () => {
+      const h = await history(4);
+      return /closable[\s\S]*Answer card: no longer pending/.test(h) && !h.includes("Answer card: pending") ? true : null;
+    }, station.err);
+    // A malformed card (as an old station kept one) is no card pending.
+    const w = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
+    try {
+      const n = (w.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(thread) as { n: number }).n + 1;
+      w.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(?,?,'message',?,'agent','worker','invalid','{',?)").run(thread, n, `${Date.now()}.9`, Date.now());
+    } finally { w.close(); }
+    const bad = await history(2);
+    assert.match(bad, /invalid/);
+    assert.doesNotMatch(bad, /Answer card: pending/);
+    // One of an older station's, its choices in the options column beside a malformed card, is a card waiting.
+    const w2 = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
+    try {
+      const n = (w2.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ?").get(thread) as { n: number }).n + 1;
+      w2.prepare("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,options,at) VALUES(?,?,'message',?,'agent','worker','old options','{',?,?)").run(thread, n, `${Date.now()}.8`, JSON.stringify([{ label: "Old" }]), Date.now());
+    } finally { w2.close(); }
+    assert.match(await history(1), /old options[\s\S]*Answer card: pending/);
+    // An old message edited 150 times (edits kept as rows of their own, as an older station wrote them): the card the
+    // history says pending is still that message's, the edits read for none of it.
+    const w3 = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
+    try {
+      const target = (w3.prepare("SELECT MAX(n) AS n FROM entries WHERE thread = ? AND kind = 'message'").get(thread) as { n: number }).n;
+      const edit = w3.prepare("INSERT INTO entries(thread,n,kind,target,author_kind,author,text,at) VALUES(?,?,'edit',?,'agent','worker','old options',?)");
+      w3.exec("BEGIN IMMEDIATE");
+      for (let i = 1; i <= 150; i++) edit.run(thread, target + i, target, Date.now());
+      w3.exec("COMMIT");
+    } finally { w3.close(); }
+    const edited = await history(1);
+    assert.match(edited, /old options[\s\S]*Answer card: pending/, edited);
+    assert.doesNotMatch(edited, /no longer pending/, edited);
+  } finally {
+    await ep.close();
+    await station.stop();
+  }
+});

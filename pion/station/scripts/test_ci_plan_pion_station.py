@@ -5,11 +5,15 @@ from __future__ import annotations
 import os
 import pathlib
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[2]
+PLANNER_PATH = SCRIPT_DIR / "ci_plan_pion_station.py"
+DOC = "pion/station/AGENTS.md"
 WORKFLOW_PATH = REPO_ROOT / ".github/workflows/pion-station.yml"
 sys.path.insert(0, str(SCRIPT_DIR))
 
@@ -22,66 +26,48 @@ IMPORT_BARE_RE = re.compile(r"""(?m)^\s*import\s+['"](\.[^'"]+)['"]""")
 IMPORT_DYN_RE = re.compile(r"""\bimport\(\s*['"](\.[^'"]+)['"]\s*\)""")
 
 
-def _resolve_relative_import(from_file: pathlib.Path, spec: str) -> pathlib.Path | None:
-    base = (from_file.parent / spec).resolve()
+def _resolve_relative_import(from_file: str, spec: str) -> str | None:
+    base = os.path.normpath(os.path.join(os.path.dirname(from_file), spec))
     candidates = [base]
-    if not base.suffix:
-        candidates.extend(
-            [
-                base.with_suffix(".ts"),
-                base.with_suffix(".mts"),
-                base.with_suffix(".mjs"),
-                base.with_suffix(".js"),
-                base / "index.ts",
-            ]
-        )
-    for cand in candidates:
-        if cand.is_file():
-            try:
-                cand.relative_to(REPO_ROOT)
-                return cand
-            except ValueError:
-                return None
+    if not os.path.splitext(base)[1]:
+        candidates.extend([base + ".ts", base + ".mts", base + ".mjs", base + ".js", os.path.join(base, "index.ts")])
     if spec.endswith(".js"):
-        ts_cand = (from_file.parent / (spec[:-3] + ".ts")).resolve()
-        if ts_cand.is_file():
-            try:
-                ts_cand.relative_to(REPO_ROOT)
-                return ts_cand
-            except ValueError:
-                return None
+        candidates.append(base[:-3] + ".ts")
+    root = str(REPO_ROOT) + os.sep
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand if cand.startswith(root) else None
     return None
 
 
-def _direct_imports(path: pathlib.Path, cache: dict[pathlib.Path, list[pathlib.Path]]) -> list[pathlib.Path]:
+def _direct_imports(path: str, cache: dict[str, list[str]]) -> list[str]:
     cached = cache.get(path)
     if cached is not None:
         return cached
-    text = path.read_text(encoding="utf-8", errors="ignore")
-    targets: list[pathlib.Path] = []
-    seen: set[pathlib.Path] = set()
-    for regex in (IMPORT_FROM_RE, IMPORT_BARE_RE, IMPORT_DYN_RE):
-        for m in regex.finditer(text):
-            target = _resolve_relative_import(path, m.group(1))
-            if target is not None and target not in seen:
-                seen.add(target)
-                targets.append(target)
+    targets: list[str] = []
+    if path.endswith((".ts", ".mts", ".mjs", ".js")):
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            text = f.read()
+        for regex in (IMPORT_FROM_RE, IMPORT_BARE_RE, IMPORT_DYN_RE):
+            for m in regex.finditer(text):
+                target = _resolve_relative_import(path, m.group(1))
+                if target is not None and target not in targets:
+                    targets.append(target)
     cache[path] = targets
     return targets
 
 
-def _import_closure(entry: pathlib.Path, cache: dict[pathlib.Path, list[pathlib.Path]]) -> set[str]:
-    visited: set[pathlib.Path] = set()
-    stack = [entry.resolve()]
+def _import_closure(entry: pathlib.Path, cache: dict[str, list[str]]) -> set[str]:
+    visited: set[str] = set()
+    stack = [os.path.normpath(str(entry))]
     while stack:
         cur = stack.pop()
-        if cur in visited or not cur.is_file():
+        if cur in visited:
             continue
         visited.add(cur)
-        for target in _direct_imports(cur, cache):
-            if target not in visited:
-                stack.append(target)
-    return {p.relative_to(REPO_ROOT).as_posix() for p in visited}
+        stack.extend(t for t in _direct_imports(cur, cache) if t not in visited)
+    cut = len(str(REPO_ROOT)) + 1
+    return {p[cut:].replace(os.sep, "/") for p in visited}
 
 
 class TestCiPlanPionStation(unittest.TestCase):
@@ -89,6 +75,17 @@ class TestCiPlanPionStation(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
         cls.gate_tests = planner.parse_workflow_gate_tests(cls.workflow_text)
+        # Independent of the planner's own scan, so a pattern it misses cannot pass by itself.
+        cls.required_by_dep: dict[str, set[str]] = {}
+        cls.missing_tests: list[str] = []
+        import_cache: dict[str, list[str]] = {}
+        for test_path, gates in cls.gate_tests.items():
+            full = REPO_ROOT / test_path
+            if not full.is_file():
+                cls.missing_tests.append(test_path)
+                continue
+            for dep in _import_closure(full, import_cache):
+                cls.required_by_dep.setdefault(dep, set()).update(gates)
 
     def test_parses_all_five_gate_jobs(self) -> None:
         gates_seen = set().union(*self.gate_tests.values())
@@ -122,16 +119,9 @@ class TestCiPlanPionStation(unittest.TestCase):
 
     def test_import_closure_of_all_gate_tests_never_misses_a_gate(self) -> None:
         """Every file transitively imported by any gate test must enable at least every gate that imports it."""
-        required_by_dep: dict[str, set[str]] = {}
-        import_cache: dict[pathlib.Path, list[pathlib.Path]] = {}
-        for test_path, gates in self.gate_tests.items():
-            full = REPO_ROOT / test_path
-            self.assertTrue(full.is_file(), f"missing workflow test file: {test_path}")
-            for dep in _import_closure(full, import_cache):
-                required_by_dep.setdefault(dep, set()).update(gates)
-
-        self.assertGreaterEqual(len(required_by_dep), 200)
-        for dep, required_gates in sorted(required_by_dep.items()):
+        self.assertEqual(self.missing_tests, [], "missing workflow test files")
+        self.assertGreaterEqual(len(self.required_by_dep), 200)
+        for dep, required_gates in sorted(self.required_by_dep.items()):
             # Pair with a known no-op doc so unrecognized deps cannot pass via fail-open.
             res = planner.plan([dep, "pion/station/AGENTS.md"], self.gate_tests)
             for gate_key in required_gates:
@@ -257,6 +247,154 @@ class TestCiPlanPionStation(unittest.TestCase):
             for paths in ([p], [p, "station/test/read-tail.test.ts"]):
                 res = planner.plan(paths, self.gate_tests)
                 self.assertTrue(all(res.values()), paths)
+
+    def test_moved_shared_file_routes_by_imports_not_path_prefixes(self) -> None:
+        """#12171 moved client/core-ts/src/whitespace.ts to client/whitespace.ts and #12205 moved it to shared/whitespace.ts; the planner must follow."""
+        required = self.required_by_dep.get("shared/whitespace.ts", set())
+        self.assertIn("gate_workers_sqlite", required)
+        res = planner.plan(["shared/whitespace.ts", DOC], self.gate_tests)
+        for gate_key in required:
+            self.assertTrue(res[gate_key], gate_key)
+        self.assertFalse(res["run_pion_unit"])
+        self.assertFalse(res["run_build_linux"])
+        source = PLANNER_PATH.read_text(encoding="utf-8")
+        for prefix in ('"client/core-ts/', '"client/i18n/', '"shared/', "shared/whitespace.ts", "client/whitespace.ts"):
+            self.assertNotIn(prefix, source)
+
+
+def _write(root: pathlib.Path, rel: str, text: str = "") -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+SYNTHETIC_WORKFLOW = """name: pion-station
+jobs:
+  plan:
+    steps:
+      - run: python3 pion/station/scripts/ci_plan_pion_station.py
+  gate-data-2:
+    steps:
+      - run: node --test station/test/a.test.ts station/test/chain.test.ts
+  gate-w8-sessions-1:
+    steps:
+      - run: node --test station/test/b.test.ts station/test/barrel.test.ts
+  gate-workers-sqlite:
+    steps:
+      - run: node --test pion/station-host/tests/e2e/c.test.ts
+"""
+
+
+class TestImportClosureSynthetic(unittest.TestCase):
+    """The planner's import closure on a small repository built for each case."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self._tmp.name).resolve()
+        _write(self.root, ".github/workflows/pion-station.yml", SYNTHETIC_WORKFLOW)
+        _write(self.root, DOC, "# docs\n")
+        _write(self.root, "station/src/main.ts", "import { only } from '../../ext/only.ts';\nonly();\n")
+        _write(self.root, "ext/only.ts", "export const only = () => 1;\n")
+        _write(self.root, "station/test/a.test.ts", "import { util } from '../../moved_pkg/util.ts';\nutil();\n")
+        _write(self.root, "moved_pkg/util.ts", "export const util = () => 1;\n")
+        _write(self.root, "station/test/b.test.ts", "import { gone } from '../../lib/gone.js';\ngone();\n")
+        _write(
+            self.root,
+            "station/test/chain.test.ts",
+            "import {\n  first,\n  type Second,\n} from \"../../chain/one.ts\";\nfirst();\n",
+        )
+        _write(self.root, "chain/one.ts", "export * from './two.js';\nexport const first = () => 1;\n")
+        _write(self.root, "chain/two.ts", "export const load = () => import('./three');\n")
+        _write(self.root, "chain/three/index.ts", "const four = require('../four.cjs');\nexport default four;\n")
+        _write(
+            self.root,
+            "chain/four.cjs",
+            "const w = new URL('./worker.ts', import.meta.url);\nconst decoy = './decoy.ts';\nmodule.exports = w;\n",
+        )
+        _write(self.root, "chain/worker.ts", "import './side.mjs';\n")
+        _write(self.root, "chain/side.mjs", "export {};\n")
+        _write(self.root, "chain/decoy.ts", "export {};\n")
+        _write(self.root, "pion/station-host/tests/e2e/c.test.ts", "import '../../../../e2e_only/x.ts';\n")
+        _write(self.root, "e2e_only/x.ts", "export {};\n")
+        _write(self.root, "station/test/barrel.test.ts", "import { here } from '../../pkg/sub';\nimport '../../old_dir';\n")
+        _write(self.root, "pkg/sub/index.ts", "import { up } from '..';\nexport { near } from '.';\n")
+        _write(self.root, "pkg/index.ts", "export const up = 1;\n")
+        workflow = (self.root / ".github/workflows/pion-station.yml").read_text(encoding="utf-8")
+        self.gate_tests = planner.parse_workflow_gate_tests(workflow)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _gates(self, *paths: str) -> set[str]:
+        res = planner.plan([*paths, DOC], self.gate_tests, repo_root=self.root)
+        self.assertFalse(res["run_pion_unit"], paths)
+        self.assertFalse(res["run_build_linux"], paths)
+        return {k for k in planner.ALL_GATE_KEYS if res[k]}
+
+    def test_file_in_new_top_level_directory_routes_to_its_importing_gate_only(self) -> None:
+        self.assertEqual(self._gates("moved_pkg/util.ts"), {"gate_data_2"})
+        self.assertEqual(self._gates("e2e_only/x.ts"), {"gate_workers_sqlite"})
+
+    def test_multi_hop_imports_of_every_form_route_to_the_gate(self) -> None:
+        for path in (
+            "chain/one.ts",  # multi-line `import { ... } from`
+            "chain/two.ts",  # `export * from './two.js'` names two.ts
+            "chain/three/index.ts",  # dynamic import of a directory
+            "chain/four.cjs",  # require()
+            "chain/worker.ts",  # new URL(..., import.meta.url)
+            "chain/side.mjs",  # bare import
+        ):
+            self.assertEqual(self._gates(path), {"gate_data_2"}, path)
+
+    def test_directory_barrels_and_deleted_barrels_route(self) -> None:
+        # `from '..'` and `from '.'` name the directory's index.
+        self.assertEqual(self._gates("pkg/index.ts"), {"gate_w8_sessions_1"})
+        # `'.'` in pkg/sub names pkg/sub/index.ts itself; `'../../old_dir'` names a deleted directory barrel.
+        self.assertEqual(self._gates("pkg/sub/index.ts"), {"gate_w8_sessions_1"})
+        self.assertFalse((self.root / "old_dir").exists())
+        self.assertEqual(self._gates("old_dir/index.ts"), {"gate_w8_sessions_1"})
+
+    def test_string_that_is_not_an_import_does_not_route(self) -> None:
+        self.assertEqual(self._gates("chain/decoy.ts"), set())
+
+    def test_deleted_file_still_imported_routes_to_the_gate(self) -> None:
+        self.assertFalse((self.root / "lib/gone.ts").exists())
+        self.assertEqual(self._gates("lib/gone.ts"), {"gate_w8_sessions_1"})
+        self.assertEqual(self._gates("lib/gone.js"), {"gate_w8_sessions_1"})
+
+    def test_file_only_station_src_loads_runs_every_gate(self) -> None:
+        self.assertEqual(self._gates("ext/only.ts"), set(planner.ALL_GATE_KEYS))
+
+    def test_resolver_remaps_typescript_esm_suffixes(self) -> None:
+        one = self.root / "chain/one.ts"
+        self.assertEqual(planner.resolve_relative_import(one, "./two.js", self.root), self.root / "chain/two.ts")
+        self.assertEqual(planner.resolve_relative_import(one, "./three", self.root), self.root / "chain/three/index.ts")
+        self.assertEqual(planner.resolve_relative_import(one, "./two.js?raw#x", self.root), self.root / "chain/two.ts")
+        self.assertIsNone(planner.resolve_relative_import(one, "./missing.js", self.root))
+        self.assertIsNone(planner.resolve_relative_import(one, "../../../outside.ts", self.root))
+
+    def test_missing_repo_or_workflow_test_fails_open(self) -> None:
+        res = planner.plan(["moved_pkg/util.ts", DOC], self.gate_tests, repo_root=self.root / "nowhere")
+        self.assertTrue(all(res.values()))
+        (self.root / "station/test/a.test.ts").unlink()
+        res = planner.plan(["moved_pkg/util.ts", DOC], self.gate_tests, repo_root=self.root)
+        self.assertTrue(all(res.values()))
+
+    def test_cli_nul_end_to_end(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(PLANNER_PATH), "--nul", "--workflow", str(self.root / ".github/workflows/pion-station.yml")],
+            input=b"moved_pkg/util.ts\0pion/station/AGENTS.md\0",
+            capture_output=True,
+            check=True,
+            cwd=self.root,
+        )
+        out = dict(line.split("=", 1) for line in proc.stdout.decode().splitlines())
+        self.assertEqual(set(out), set(planner.ALL_OUTPUT_KEYS))
+        self.assertEqual(out["gate_data_2"], "true")
+        for k in ("gate_data_1_replica", "gate_workers_sqlite", "gate_w8_sessions_1", "gate_w7_w8_sessions"):
+            self.assertEqual(out[k], "false", k)
+        self.assertEqual(out["run_build_linux"], "false")
+        self.assertEqual(out["any_gate"], "true")
 
 
 if __name__ == "__main__":

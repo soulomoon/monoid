@@ -1,0 +1,198 @@
+// Unit tests for Wave 1 GET /profiles/pace batch SQL (O(1) queries), compact tuple format,
+// deterministic ETag/304, cryptographic prefixSha + tail slicing, and PACE_KEPT cache invalidation.
+import "base_codec"
+import "host_mesh"
+import "host_shim"
+import "readops_core"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn ppc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("profiles_pace_compact_test failed: " + msg)
+  }
+}
+
+fn ppc_viewer(ws : String, home : Bool) -> host_mesh::Viewer {
+  host_mesh::Viewer::{
+    sub: "u1",
+    email: "alice@example.com",
+    name: "Alice",
+    role: "owner",
+    workspace: ws,
+    home: home,
+    device: "d1",
+    lock_base: None,
+    lock_proof: None,
+  }
+}
+
+fn ppc_seed_profiles(dir : String, db : sql_db::Db, n : Int, now_hour : Int64) -> Unit {
+  let ps : Array[base_codec::Json] = []
+  for i in 0..<n {
+    let id = if i < 10 { "p0" + i.to_string() } else { "p" + i.to_string() }
+    let rt = if i % 2 == 0 { "claude" } else { "codex" }
+    ps.push(base_codec::json_obj([
+      ("id", base_codec::json_str(id)),
+      ("runtime", base_codec::json_str(rt)),
+      ("home", base_codec::json_str("homes/" + id)),
+    ]))
+    let hr = now_hour - 2L
+    let at = hr * PACE_HOUR_MS + 1000L
+    let wins = "[{\"label\":\"5 小时\",\"kind\":\"rolling\",\"scope\":null,\"usedPercent\":25,\"resetsAt\":null,\"minutes\":300},{\"label\":\"每周 · Opus\",\"kind\":\"weekly\",\"group\":\"Opus\",\"scope\":null,\"usedPercent\":40,\"resetsAt\":null,\"minutes\":10080}]"
+    let _ = db.run(
+      "INSERT OR REPLACE INTO profile_quota_hours (profile, hour, windows_json, at) VALUES (?1, ?2, ?3, ?4)",
+      [base_codec::json_str(id), sql_db::int64_to_json(hr), base_codec::json_str(wins), sql_db::int64_to_json(at)],
+    )
+    let _ = db.run(
+      "INSERT INTO usage (id, at, session, profile, runtime, model, input, cache_read, cache_write, cache_write_long, output, gen_ms, gen_output) VALUES (?1, ?2, 's1', ?3, ?4, ?5, 100000, 0, 0, 0, 50000, 1000, 500)",
+      [
+        base_codec::json_str("u-" + id),
+        sql_db::int64_to_json(at + 5000L),
+        base_codec::json_str(id),
+        base_codec::json_str(rt),
+        base_codec::json_str(if rt == "claude" { "claude-opus-5-5" } else { "gpt-6.1-terra" }),
+      ],
+    )
+  }
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr(ps)), ("connects", base_codec::json_arr([]))])
+  ppc_must(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes()), "write config.json")
+}
+
+test "GET /profiles/pace uses O(1) batch SQL independent of profile count (2 vs 20 profiles)" {
+  let base_dir = station_sys::tmpdir() + "/pace-batch-sql-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  let d2 = base_dir + "/n2"
+  let d20 = base_dir + "/n20"
+  ppc_must(station_sys::mkdir_p(d2), "mkdir d2")
+  ppc_must(station_sys::mkdir_p(d20), "mkdir d20")
+  let now_hour : Int64 = 500000L
+  let now_ms = now_hour * PACE_HOUR_MS + 30000L
+  let viewer = ppc_viewer("W1", true)
+
+  let run_count = fn(dir : String, n : Int) -> (Int, Int, Int) {
+    let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+    let db = store.db
+    ppc_seed_profiles(dir, db, n, now_hour)
+    // Warm schema cache once before counting queries.
+    let _ = build_profile_pace_v1_in(db, dir, viewer, now_ms)
+    let mut sql_calls = 0
+    let mut data_calls = 0
+    db.set_query_observer(Some(fn(sql : String, _params : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+      sql_calls = sql_calls + 1
+      if !sql.starts_with("PRAGMA ") {
+        data_calls = data_calls + 1
+      }
+    }))
+    let v1 = build_profile_pace_v1_in(db, dir, viewer, now_ms)
+    db.set_query_observer(None)
+    let compact = pace_compact_logical_of_v1(v1)
+    let count = match prop(compact, "profiles") { base_codec::Json::Obj(fs) => fs.length(); _ => 0 }
+    store.close()
+    (sql_calls, data_calls, count)
+  }
+
+  let (q2, d2, c2) = run_count(d2, 2)
+  let (q20, d20, c20) = run_count(d20, 20)
+  ppc_must(c2 == 2 && c20 == 20, "expected 2 and 20 non-empty profiles, got " + c2.to_string() + " and " + c20.to_string())
+  ppc_must(q2 == q20 && d2 == d20, "SQL count must be O(1) independent of profile count: 2 profiles ran " + q2.to_string() + "/" + d2.to_string() + ", 20 ran " + q20.to_string() + "/" + d20.to_string())
+  ppc_must(d20 <= 10, "batch pace read must run <= 10 non-PRAGMA SQL queries, got " + d20.to_string())
+}
+
+test "compact tuple encoding, ETag/304, prefixSha, tail increment & fail-open, and PACE_KEPT invalidation" {
+  pace_kept_clear()
+  let dir = station_sys::tmpdir() + "/pace-compact-unit-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  ppc_must(station_sys::mkdir_p(dir), "mkdir dir")
+  let store = match station_store::Store::open(":memory:") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now_hour : Int64 = 500000L
+  let now_ms = now_hour * PACE_HOUR_MS + 60000L
+  let from_hour = now_hour - PACE_HOURS_WINDOW
+  let viewer = ppc_viewer("W1", true)
+
+  // Seed 2 active profiles + 1 empty profile (empty must be excluded from compact=1).
+  ppc_seed_profiles(dir, db, 2, now_hour)
+  let cfg_with_empty = "{\"profiles\":[{\"id\":\"p01\",\"runtime\":\"codex\",\"home\":\"homes/p01\"},{\"id\":\"p00\",\"runtime\":\"claude\",\"home\":\"homes/p00\"},{\"id\":\"p-empty\",\"runtime\":\"claude\",\"home\":\"homes/p-empty\"}],\"connects\":[]}"
+  ppc_must(station_sys::write_file_atomic(dir + "/config.json", cfg_with_empty.to_bytes()), "write config with empty")
+
+  let v1a = build_profile_pace_v1_in(db, dir, viewer, now_ms)
+  let compact_a = pace_compact_logical_of_v1(v1a)
+  let logical_a = base_codec::json_stringify(compact_a)
+  let etag_a = pace_etag_of(viewer, logical_a)
+  ppc_must(etag_a.starts_with("\"") && etag_a.ends_with("\"") && etag_a.length() == 34, "quoted 32-hex etag")
+
+  // Profile keys sorted ("p00", "p01"), "p-empty" omitted.
+  match prop(compact_a, "profiles") {
+    base_codec::Json::Obj(fs) => {
+      ppc_must(fs.length() == 2 && fs[0].0 == "p00" && fs[1].0 == "p01", "compact profiles must be sorted and omit empty")
+    }
+    _ => panic("profiles must be object")
+  }
+
+  // Advancing nowAt within same hour keeps ETag identical.
+  let v1b = build_profile_pace_v1_in(db, dir, viewer, now_ms + 30000L)
+  let compact_b = pace_compact_logical_of_v1(v1b)
+  let etag_b = pace_etag_of(viewer, base_codec::json_stringify(compact_b))
+  ppc_must(etag_a == etag_b, "nowAt advance within same hour must not change ETag")
+  ppc_must(readops_core::if_none_match_hit(Some(etag_a), etag_b), "If-None-Match hits unchanged ETag")
+
+  // Prefix SHA & tail increment: mutate current hour (now_hour), ask tail since now_hour - 1.
+  let since_hour = now_hour - 1L
+  let since_quarter = (now_ms / PACE_QUARTER_MS) - 1L
+  let pfx = pace_prefix_sha(compact_a, from_hour, since_hour, since_quarter)
+  ppc_must(pace_is_hex16(pfx), "prefixSha must be 16 lowercase hex chars")
+
+  let _ = db.run(
+    "INSERT OR REPLACE INTO profile_quota_hours (profile, hour, windows_json, at) VALUES ('p00', ?1, '[{\"label\":\"5 小时\",\"scope\":null,\"usedPercent\":77,\"resetsAt\":null,\"minutes\":300}]', ?2)",
+    [sql_db::int64_to_json(now_hour), sql_db::int64_to_json(now_ms + 120000L)],
+  )
+  let v1c = build_profile_pace_v1_in(db, dir, viewer, now_ms + 120000L)
+  let compact_c = pace_compact_logical_of_v1(v1c)
+  let etag_c = pace_etag_of(viewer, base_codec::json_stringify(compact_c))
+  ppc_must(etag_c != etag_a, "mutated quota must change ETag")
+
+  match pace_slice_tail(compact_c, pace_etag_hex(etag_c), now_ms + 120000L, from_hour, since_hour, since_quarter, pfx) {
+    Some(tail) => {
+      ppc_must(prop(tail, "tail") is Bool(true), "tail=true")
+      match prop(tail, "profiles") {
+        base_codec::Json::Obj(fs) => ppc_must(fs.length() == 1 && fs[0].0 == "p00", "tail must contain only mutated p00")
+        _ => panic("tail profiles must be object")
+      }
+    }
+    None => panic("expected valid tail slice")
+  }
+
+  // Historical backfill (< since_hour) invalidates prefix -> slice returns None (fail-open to full).
+  let _ = db.run(
+    "INSERT OR REPLACE INTO profile_quota_hours (profile, hour, windows_json, at) VALUES ('p01', ?1, '[{\"label\":\"5 小时\",\"scope\":null,\"usedPercent\":99,\"resetsAt\":null,\"minutes\":300}]', ?2)",
+    [sql_db::int64_to_json(now_hour - 5L), sql_db::int64_to_json((now_hour - 5L) * PACE_HOUR_MS + 1000L)],
+  )
+  let v1d = build_profile_pace_v1_in(db, dir, viewer, now_ms + 120000L)
+  let compact_d = pace_compact_logical_of_v1(v1d)
+  ppc_must(
+    pace_slice_tail(compact_d, pace_etag_hex(etag_c), now_ms + 120000L, from_hour, since_hour, since_quarter, pfx).is_none(),
+    "historical backfill must invalidate prefixSha",
+  )
+
+  // PACE_KEPT cache hit & invalidation on db_sig / from_hour / config change.
+  let key = pace_kept_key(dir, viewer)
+  let sig1 = pace_kept_sig(dir, workload_db_sig(db).unwrap_or(""), from_hour)
+  pace_kept_put(key, sig1, from_hour, etag_a, logical_a)
+  ppc_must(pace_kept_get(key, sig1, from_hour) == Some((etag_a, logical_a)), "PACE_KEPT hit")
+  ppc_must(pace_kept_get(key, sig1, from_hour + 1L).is_none(), "from_hour change invalidates PACE_KEPT")
+  let wr = db.run(
+    "INSERT OR REPLACE INTO profile_quota_hours (profile, hour, windows_json, at) VALUES ('p01', ?1, '[]', ?2)",
+    [sql_db::int64_to_json(now_hour), sql_db::int64_to_json(now_ms + 180000L)],
+  )
+  ppc_must(wr.is_ok(), "DB write succeeded")
+  let sig2 = pace_kept_sig(dir, workload_db_sig(db).unwrap_or(""), from_hour)
+  ppc_must(sig2 != sig1 && pace_kept_get(key, sig2, from_hour).is_none(), "DB write invalidates PACE_KEPT")
+  store.close()
+}
+
+test "pace_spend_scopes normalizes bare model name 1:1 with Node pace.ts" {
+  ppc_must(pace_spend_scopes("agy", "google/gemini-4-argon[high]") == ["gemini", "Argon"], "agy argon")
+  ppc_must(pace_spend_scopes("agy", "us.google.gemma-3-27b") == ["gemini"], "agy gemma with vendor prefix")
+  ppc_must(pace_spend_scopes("agy", "anthropic/claude-fable-5-2") == ["3p"], "agy claude-fable is 3p")
+  ppc_must(pace_spend_scopes("claude", "anthropic/claude-fable-5-2@2026") == ["Fable", ""], "claude fable")
+}

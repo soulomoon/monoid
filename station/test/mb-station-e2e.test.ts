@@ -15,6 +15,7 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { deflateSync } from "node:zlib";
+import { type ChildProcessRow, childProcesses } from "./child-processes.ts";
 import { NO_STATION, mbStationBinary, readerEnv } from "./mb-harness.ts";
 import { Store } from "../src/store/store.ts";
 
@@ -360,14 +361,14 @@ test("run: a stop lets go of run/hub.json only once its sessions are let go, so 
   // its winding down held: its processes (the sessions' program, the readers) stopped, so letting go of them waits
   // (one that ended since `ps` looked, a short command of its own, is left out); `copies.start()` spawns
   // `--builder replica-export` only after `door_ready`, and it is the one `wait_live_p5_5_closed()` awaits on stop: wait for it
-  let rows: string[][] = [];
+  let rows: ChildProcessRow[] = [];
   for (let i = 0; i < 250; i++) {
-    rows = spawnSync("ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8" }).stdout.split("\n").map((l) => l.trim().split(/\s+/)).filter((r) => r[1] === String(a.child.pid));
-    if (rows.some((r) => r.includes("replica-export"))) break;
+    rows = childProcesses(a.child.pid!);
+    if (rows.some((r) => r.command.includes("--builder replica-export"))) break;
     await new Promise((r) => setTimeout(r, 20));
   }
-  assert.ok(rows.some((r) => r.includes("replica-export")), `its processes (waiting for replica-export): ${JSON.stringify(rows)}`);
-  const kids = rows.map((r) => Number(r[0])).filter((k) => {
+  assert.ok(rows.some((r) => r.command.includes("--builder replica-export")), `its processes (waiting for replica-export): ${JSON.stringify(rows)}`);
+  const kids = rows.map((r) => r.pid).filter((k) => {
     try {
       process.kill(k, "SIGSTOP");
       return true;

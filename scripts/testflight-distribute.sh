@@ -89,16 +89,22 @@ group_id() {
   jq -r '.data[0].id' "$T/group.json"
 }
 # (a build said VALID was, a moment after, no build to a group's relationships: Apple's 404 "There is no resource of type
-# 'builds' with id …", builds 59 and 61, 2026-11-11 and 12, the build never given to a group; so that is not yet, as
-# processing is: the next round finds it VALID again and adds it then)
+# 'builds' with id …", builds 59 and 61, 2026-11-11 and 12, and builds 165, 166, 170 and 171, 2026-12-09 and 11, where
+# dispatching at once spent the remaining rounds in under four minutes; retry across the rest of this round's wait budget
+# before dispatching the next round)
 add_to_group() {
   local said
-  if said=$(jq -cn --arg id "$build" '{data:[{type:"builds",id:$id}]}' | asc_post "betaGroups/$1/relationships/builds" 2>&1); then
-    return 0
-  fi
-  printf '%s\n' "$said" >&2
-  printf '%s' "$said" | grep -q "no resource of type 'builds'" || exit 1
-  next_round "VALID but not yet to be added to a group"
+  while :; do
+    asc_token
+    if said=$(jq -cn --arg id "$build" '{data:[{type:"builds",id:$id}]}' | asc_post "betaGroups/$1/relationships/builds" 2>&1); then
+      return 0
+    fi
+    printf '%s\n' "$said" >&2
+    printf '%s' "$said" | grep -q "no resource of type 'builds'" || exit 1
+    tries=$((tries - 1))
+    [ "$tries" != 0 ] || next_round "VALID but not yet to be added to a group"
+    sleep "${ASC_POLL_SECONDS:-30}"
+  done
 }
 
 # Apple requires a description for every beta localization before a build can join an external group. Fill only

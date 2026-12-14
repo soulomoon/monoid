@@ -84,6 +84,10 @@ const RE_WS_PROVISION_REVOKE = /^\/v1\/admin\/workspaces\/[A-Za-z0-9_-]{1,64}\/p
 const RE_WS_ADMIN = /^\/v1\/admin\/workspaces\/[A-Za-z0-9_-]{1,64}\/(owners|delete|hub)$/;
 const RE_KEYS_REVOKE = /^\/v1\/admin\/keys\/[A-Za-z0-9_-]{1,64}\/revoke$/;
 const RE_ACCOUNTS_SUB = /^\/v1\/admin\/accounts\/[^/]+$/;
+/** One user's page (its sub, or `email:<address>` URL-encoded: an email given rights, up to 64@190 characters each
+ * written as nine), one workspace's. */
+export const RE_USER_ITEM = /^\/v1\/admin\/users\/([^/]{1,2400})$/;
+export const RE_WS_ITEM = /^\/v1\/admin\/workspaces\/([A-Za-z0-9_-]{1,64})$/;
 const RELAY_ADMIN_CALLS = new Set(["list", "put", "remove", "mesh-remove", "mesh-token", "token", "token/revoke"]);
 
 /**
@@ -97,6 +101,9 @@ export function adminRouteScope(method: string, path: string): AdminRouteScope |
       path === "/v1/admin/users" ||
       path === "/v1/admin/audit" ||
       path === "/v1/admin/workspaces" ||
+      path === "/v1/admin/overview" ||
+      RE_USER_ITEM.test(path) ||
+      RE_WS_ITEM.test(path) ||
       path === "/v1/admin/hub/load" ||
       path === "/v1/admin/client-metrics"
     ) {
@@ -190,6 +197,7 @@ export function adminRouteTemplate(path: string): string {
     path === "/v1/admin/pending/remove" ||
     path === "/v1/admin/audit" ||
     path === "/v1/admin/workspaces" ||
+    path === "/v1/admin/overview" ||
     path === "/v1/admin/hub" ||
     path === "/v1/admin/hub/rotate-key" ||
     path === "/v1/admin/hub/load" ||
@@ -212,7 +220,7 @@ export function adminRouteTemplate(path: string): string {
   if (path.startsWith("/v1/admin/invite-codes/")) return "/v1/admin/invite-codes/:code";
   if (RE_USER_FLAG.test(path)) return path.endsWith("/beta") ? "/v1/admin/users/:sub/beta" : "/v1/admin/users/:sub/may-create";
   if (RE_USER_BLOCK.test(path)) return "/v1/admin/users/:sub/block";
-  if (path.startsWith("/v1/admin/users/")) return "/v1/admin/users/:sub";
+  if (RE_USER_ITEM.test(path) || path.startsWith("/v1/admin/users/")) return "/v1/admin/users/:sub";
   if (RE_WS_PROVISION_KEYS.test(path)) return "/v1/admin/workspaces/:id/provision-keys";
   if (RE_WS_PROVISION_REVOKE.test(path)) return "/v1/admin/workspaces/:id/provision-keys/:keyId/revoke";
   if (RE_WS_PROVISION.test(path)) {
@@ -225,7 +233,7 @@ export function adminRouteTemplate(path: string): string {
     if (path.endsWith("/delete")) return "/v1/admin/workspaces/:id/delete";
     return "/v1/admin/workspaces/:id/hub";
   }
-  if (path.startsWith("/v1/admin/workspaces/")) return "/v1/admin/workspaces/:id";
+  if (RE_WS_ITEM.test(path) || path.startsWith("/v1/admin/workspaces/")) return "/v1/admin/workspaces/:id";
   if (RE_FEEDBACK_MUTATE.test(path)) return path.endsWith("/status") ? "/v1/admin/feedback/:id/status" : "/v1/admin/feedback/:id/reply";
   if (RE_FEEDBACK_ITEM.test(path)) return "/v1/admin/feedback/:id";
   if (path.startsWith("/v1/admin/feedback/")) return "/v1/admin/feedback/:id";

@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Deferred, Effect, Queue } from "effect";
 import { apply as applyOps } from "../src/delta.ts";
-import { answers, apply, call, readsOf, subscribe, v } from "./helpers.ts";
+import { answers, apply, call, count, readsOf, subscribe, v } from "./helpers.ts";
 import { Core } from "../src/core.ts";
 import { base, overview, started, stationLater, stationReplies } from "./station-fixture.ts";
+import type { KeptRecord, PresetRecord } from "../src/preset-records.ts";
 import type { HttpRequest } from "../src/host.ts";
 import { CoreError } from "../src/error.ts";
 import type { StationAddr } from "../src/station/addr.ts";
@@ -19,6 +20,9 @@ import { work } from "../src/work.ts";
 const S = "ws/st";
 const preset = (id: string, name: string) => ({ id, name, dirs: [{ path: `/repos/${id}`, repo: `github.com/acme/${id}` }], instructions: "", createdBy: "a@x.com", createdAt: 1, updatedAt: 1 });
 const candidate = { path: "/repos/app", name: "app", repo: "github.com/acme/app", chats: 3, lastAt: 2 };
+const mine = { owner: "s1", home: "st", rev: 1 };
+const app = { ...preset("app", "App"), ...mine, dirs: [{ path: candidate.path, repo: candidate.repo, station: S }] };
+const lib = { ...candidate, path: "/repos/lib", name: "lib", repo: "github.com/acme/lib" };
 const profile = {
   id: "p1", name: "p1@x.com", runtime: "claude", runtimes: ["claude"], access: { kind: "subscription", key: "" }, home: "/h", homeExists: true, model: null, models: ["claude-opus-5-5"],
   env: [], usedBy: [], loginCommand: "", check: { state: "ok", detail: "", checkedAt: 1 }, quota: { state: "ok", windows: [], detail: null, checkedAt: 1 },
@@ -28,29 +32,33 @@ test("a_picker_subscribing_over_the_client_protocol_gets_the_repositories", asyn
   const said: Record<string, unknown> = {
     ...base(),
     "GET /overview": { ...overview, profiles: [profile] },
-    "GET /presets": { presets: [], candidates: [candidate] },
+    "GET /presets/kept": { records: [app] },
+    "GET /presets": { presets: [app], candidates: [candidate] },
   };
   const { host, core, push } = await started(said as never);
   const ui = core.connect();
   const values = new Map<number, unknown>();
-  // The app first opens a new chat, whose view reads each station's presets, then opens the folder picker.
+  // The new chat uses the records carried on connection. Only the folder picker needs the directory list.
+  const carried = count(host, "/admin/api/presets/kept");
+  assert.ok(carried > 0);
   core.receiveJson(ui, JSON.stringify({ id: 1, subscribe: { topic: "newChat", scope: "ws" }, keyed: true }));
   await host.settle();
   apply(host, values);
-  assert.ok(host.requests.flatMap(readsOf).some((u) => u.endsWith("/admin/api/presets")));
+  assert.deepEqual(v(values, 1).presets.map((p: { id: string }) => p.id), ["app"]);
+  assert.equal(count(host, "/admin/api/presets/kept"), carried);
+  assert.equal(count(host, "/admin/api/presets"), 0);
   core.receiveJson(ui, JSON.stringify({ id: 2, subscribe: { topic: "presets", station: S }, keyed: true }));
   await host.settle();
-  const emitted = host.takeEmitted().map(([, message]) => message as { id?: number; value?: { candidates: { name: string }[] }; error?: unknown });
-  const answer = emitted.find((message) => message.id === 2);
-  assert.ok(answer?.value, `the picker must receive the cached folders, got ${JSON.stringify(answer)}`);
-  assert.deepEqual(answer.value.candidates.map((c) => c.name), ["app"]);
-  values.set(2, answer.value);
+  apply(host, values);
+  assert.equal(count(host, "/admin/api/presets"), 1);
+  assert.deepEqual(v(values, 2).candidates, [candidate]);
   // A scan completed after the picker opened: the same subscription receives the new repository.
-  said["GET /presets"] = { presets: [], candidates: [candidate, { ...candidate, path: "/repos/lib", name: "lib", repo: "github.com/acme/lib" }] };
+  said["GET /presets"] = { presets: [app], candidates: [candidate, lib] };
   push("presets", {});
   await host.settle();
   apply(host, values);
-  assert.deepEqual(v(values, 2).candidates.map((c: { name: string }) => c.name), ["app", "lib"]);
+  assert.equal(count(host, "/admin/api/presets"), 2);
+  assert.deepEqual(v(values, 2).candidates, [candidate, lib]);
   core.close();
 });
 
@@ -58,11 +66,25 @@ test("presets_are_read_as_shown_again_once_one_is_made_and_the_one_picked_goes_w
   const said: Record<string, unknown> = {
     ...base(),
     "GET /overview": { ...overview, profiles: [profile] },
-    "GET /presets": { presets: [preset("app", "App")], candidates: [candidate] },
-    "POST /presets": preset("lib", "Lib"),
     "POST /sessions": { key: "chat:c-new", thread: { id: 9, threadTs: "9.0" } },
   };
-  const { host, core } = await started(said as never);
+  const kept = new Map<string, KeptRecord>([[app.id, app]]);
+  const puts: { records: KeptRecord[] }[] = [];
+  const { host, core, push } = await started(said as never, 0, undefined, (s) => {
+    stationReplies(s.host, (req) => {
+      if (req.method === "GET" && req.url.endsWith("/admin/api/presets")) {
+        return { presets: [...kept.values()].filter((r) => !("gone" in r)), candidates: [candidate, lib] };
+      }
+      if (!req.url.endsWith("/admin/api/presets/kept")) return undefined;
+      if (req.method === "GET") return { records: [...kept.values()] };
+      if (req.method === "PUT") {
+        const body = JSON.parse(new TextDecoder().decode(req.body!));
+        puts.push(body);
+        for (const r of body.records) kept.set(r.id, r);
+        return { records: body.records, refused: [] };
+      }
+    });
+  });
   const reads = () => host.requests.flatMap(readsOf).filter((u) => u.endsWith("/admin/api/presets")).length;
   assert.equal(reads(), 0, "not read until a page shows them");
   const ui = core.connect();
@@ -76,44 +98,79 @@ test("presets_are_read_as_shown_again_once_one_is_made_and_the_one_picked_goes_w
   assert.equal(v(values, 1).candidates[0].chats, 3);
   assert.equal(v(values, 2).preset, "", "none picked yet");
 
-  // One made: read again, the list as it is now.
-  said["GET /presets"] = { presets: [preset("app", "App"), preset("lib", "Lib")], candidates: [candidate] };
-  call(core, ui, 3, "preset.add", { station: S, name: "Lib", dirs: ["/repos/lib"] });
+  // Only the path is given. The record sent to the station must carry the repository the picker offered.
+  const createdAt = host.nowMs();
+  call(core, ui, 3, "preset.add", { station: S, name: "Lib", dirs: [lib.path] });
+  await host.settle();
+  const answer = answers(host.emitted, 3);
+  assert.ok(answer?.ok, JSON.stringify(answer));
+  const made = answer.ok as PresetRecord;
+  assert.match(made.id, /^p-[0-9a-f]{10}$/);
+  const dir = { path: lib.path, repo: lib.repo };
+  assert.deepEqual(made, {
+    id: made.id, name: "Lib", dirs: [{ ...dir, station: S }], instructions: "",
+    createdBy: "a@x.com", createdAt, updatedAt: createdAt, ...mine,
+  });
+  assert.deepEqual(puts, [{ records: [made] }]);
+  push("presets", {});
   await host.settle();
   apply(host, values);
-  const made = host.requests.find((r) => r.method === "POST" && r.url.endsWith("/admin/api/presets"));
-  assert.deepEqual(JSON.parse(new TextDecoder().decode(made!.body!)), { name: "Lib", dirs: ["/repos/lib"], instructions: "" });
   assert.equal(reads(), 2);
-  assert.deepEqual(v(values, 1).presets.map((p: { name: string }) => p.name), ["App", "Lib"]);
+  const shownApp = {
+    id: "app", name: "App", dirs: [{ path: candidate.path, repo: candidate.repo, station: S }], instructions: "",
+    createdBy: "a@x.com", createdAt: 1, updatedAt: 1,
+  };
+  const shownLib = {
+    id: made.id, name: "Lib", dirs: [{ ...dir, station: S }], instructions: "",
+    createdBy: "a@x.com", createdAt, updatedAt: createdAt,
+  };
+  assert.deepEqual(v(values, 1).presets, [shownApp, shownLib]);
+  assert.deepEqual(v(values, 2).presets.map((p: { id: string }) => p.id), ["app", made.id]);
 
   // Picked for the station's new chats: the page says so, and the chat made there is opened with it.
-  call(core, ui, 4, "newChat.pick", { scope: "ws", preset: "lib", presetStation: S });
+  call(core, ui, 4, "newChat.pick", { scope: "ws", preset: made.id, presetStation: S });
   await host.settle();
   apply(host, values);
-  assert.equal(v(values, 2).preset, "lib");
+  assert.equal(v(values, 2).preset, made.id);
   assert.equal(v(values, 2).presetName, "Lib", "named as the station says, the page asking nothing more");
   assert.equal(v(values, 2).presetStation, S);
   assert.deepEqual(v(values, 2).presets, [
+    { id: made.id, name: "Lib", station: S, stationName: "studio", summary: "lib", dirName: "lib", dirRepo: "github.com/acme/lib", used: true },
     { id: "app", name: "App", station: S, stationName: "studio", summary: "app", dirName: "app", dirRepo: "github.com/acme/app" },
-    { id: "lib", name: "Lib", station: S, stationName: "studio", summary: "lib", dirName: "lib", dirRepo: "github.com/acme/lib", used: true },
   ]);
   assert.deepEqual(v(values, 2).presetMarks, [{ name: "lib", repo: "github.com/acme/lib" }], "the one picked's marks, its control's look");
   call(core, ui, 5, "newChat.create", { station: S, key: v(values, 2).next });
   await host.settle();
   const asked = host.requests.find((r) => r.method === "POST" && r.url.endsWith("/admin/api/sessions"));
   const body = JSON.parse(new TextDecoder().decode(asked!.body!));
-  assert.equal(body.preset, "lib", "this station's: by its id");
-  assert.equal(body.presetCopy, undefined);
+  assert.equal(body.preset, undefined);
+  assert.deepEqual(body.presetCopy, { id: made.id, name: "Lib", dirs: [dir], instructions: "" });
 
-  // Gone from the station: no longer picked, nor sent with a chat.
-  said["GET /presets"] = { presets: [preset("app", "App")], candidates: [candidate] };
-  said["DELETE /presets/lib"] = { ok: true };
-  call(core, ui, 6, "preset.delete", { station: S, id: "lib" });
+  // The deletion wins even before the station tells the picker to refresh its cached list.
+  const updatedAt = host.nowMs();
+  call(core, ui, 6, "preset.delete", { station: S, id: made.id });
+  await host.settle();
+  assert.deepEqual(answers(host.emitted, 6)?.ok, { ok: true });
+  apply(host, values);
+  assert.equal(v(values, 2).preset, "");
+  assert.deepEqual(v(values, 2).presetMarks, []);
+  push("presets", {});
   await host.settle();
   call(core, ui, 7, "newChat.pick", { scope: "ws", station: "st" });
   await host.settle();
   apply(host, values);
+  assert.deepEqual(puts, [{ records: [made] }, { records: [{ id: made.id, owner: "s1", rev: 2, gone: true, updatedAt }] }]);
+  assert.deepEqual(v(values, 1).presets, [shownApp]);
   assert.equal(v(values, 2).preset, "");
+  assert.deepEqual(v(values, 2).presets.map((p: { id: string }) => p.id), ["app"]);
+  const next = core.inner.choose.create(S);
+  assert.equal(next.preset, undefined);
+  assert.equal(next.presetCopy, undefined);
+  const writes = host.requests.filter((r) => r.method !== "GET" && r.url.includes("/admin/api/presets"));
+  assert.deepEqual(writes.map((r) => [r.method, new URL(r.url).pathname]), [
+    ["PUT", "/admin/api/presets/kept"],
+    ["PUT", "/admin/api/presets/kept"],
+  ]);
   core.close();
 });
 
@@ -277,6 +334,7 @@ test("what_a_preset_binds_is_not_changed_on_the_page_nor_sent_otherwise", async 
   const said: Record<string, unknown> = {
     ...base(),
     "GET /overview": { ...overview, profiles: [p2] },
+    "GET /presets/kept": { records: [{ ...bound, ...mine }, { ...elsewhere, ...mine }] },
     "GET /presets": { presets: [bound, elsewhere], candidates: [candidate] },
     "POST /sessions": { key: "chat:c-new", thread: { id: 9, threadTs: "9.0" } },
   };
@@ -319,7 +377,8 @@ test("what_a_preset_binds_is_not_changed_on_the_page_nor_sent_otherwise", async 
   const body = JSON.parse(new TextDecoder().decode(made!.body!));
   assert.equal(body.model, "claude-sonnet-5-5");
   assert.equal(body.effort, "high");
-  assert.equal(body.preset, "review");
+  assert.equal(body.preset, undefined);
+  assert.deepEqual(body.presetCopy, { id: "review", name: "Code Review", dirs: [], instructions: "", model: bound.model });
 
   // None picked: the person's own choice again, never written over by the preset's.
   call(core, ui, 6, "newChat.pick", { scope: "ws", preset: "", presetStation: "" });
@@ -359,13 +418,19 @@ test("a_preset_that_binds_a_model_starts_only_on_stations_that_run_it_never_on_a
     createdBy: "a@x.com", createdAt: 1, updatedAt: 1,
   };
   const nowhere = { ...bound, id: "fable", name: "Fable", model: { model: "claude-fable-5-2", runtime: "claude" } };
+  const studioRecords = [{ ...bound, ...mine }, { ...nowhere, ...mine }];
+  let miniRecords: KeptRecord[] = [];
   const { host, core } = await started({ ...base(), "POST /sessions": { key: "chat:c-new", thread: { id: 9, threadTs: "9.0" } } } as never, 0, wire, (x) => {
     x.cloud.also = { stations: [{ id: "st", name: "studio", online: true, last_seen: null }, { id: "st2", name: "mini", online: true, last_seen: null }] };
     stationReplies(x.host, (req: HttpRequest) => {
       const asked = `${req.method} ${req.url.replace("https://stillfail.test/admin/api", "")}`;
       const mini = req.headers.some(([k, val]) => k === AT && val === "st2");
       if (asked === "GET /overview") return { ...overview, profiles: [mini ? profile : sonnet] };
-      if (asked === "GET /presets") return mini ? { presets: [], candidates: [] } : { presets: [bound, nowhere], candidates: [candidate] };
+      if (asked === "GET /presets/kept") return { records: mini ? miniRecords : studioRecords };
+      if (asked === "PUT /presets/kept" && mini) {
+        miniRecords = JSON.parse(new TextDecoder().decode(req.body!)).records;
+        return { records: miniRecords, refused: [] };
+      }
       return undefined;
     });
   });
@@ -376,6 +441,8 @@ test("a_preset_that_binds_a_model_starts_only_on_stations_that_run_it_never_on_a
   await host.time.pass(500);
   await host.settle();
   apply(host, values);
+  assert.equal(count(host, "/admin/api/presets"), 0);
+  assert.deepEqual(v(values, 1).presets.map((p: { id: string }) => p.id).sort(), ["fable", "review"]);
   // On mini before the preset is picked: picking it moves the page to a station that runs its model.
   call(core, ui, 2, "newChat.pick", { scope: "ws", station: "st2" });
   await host.settle();

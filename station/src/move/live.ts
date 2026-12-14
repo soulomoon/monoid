@@ -44,7 +44,9 @@ export const MovesLive = Layer.effectDiscard(
       telling = fibers.after(500, () => { // timer: a debounce of a burst (each file's progress)
         telling = null;
         events.tell("move", { changed: true }, "move", {});
-        events.overviewSoon("move");
+        // The same burst carries the chat's bytes or files. Keep those on this timer while it moves.
+        if (moves.handover.moving().length > 0) events.overviewChanged("move");
+        else events.overviewSoon("move");
       });
     };
     const moves = new Moves({
@@ -57,7 +59,7 @@ export const MovesLive = Layer.effectDiscard(
         releaseChat: (k) => hub.releaseChat(k),
         wakeChat: (k) => hub.wakeChat(k),
         busy: (k) => hub.busy(k),
-        turnEnded: (k) => hub.turnEnded(k),
+        turnEnded: (k, signal) => hub.turnEnded(k, signal),
         drained: (c, ch, ts) => hub.drained(c, ch, ts),
         wsOf: (k) => hub.wsOf(k),
         cloudHere: (k) => hub.cloudHere(k),
@@ -102,14 +104,17 @@ export const MovesLive = Layer.effectDiscard(
       git: gitRun,
       hasGit: gitHere,
       changed: () => changed(),
-      overviewChanged: () => events.overviewSoon("move"),
+      overviewChanged: () => events.overviewChanged("move"),
       config: agents.config,
-      keptSends: (threads) => admin.keptSends(threads),
+      keptSends: (threads) => {
+        if (!agents.taken() || !hub.keptSendsRead()) throw new Error("station starting: kept sends not read yet");
+        return admin.keptSends(threads);
+      },
       keepSends: (sends, ws) => admin.keepSends(sends, ws),
       vault: {
         owners: (ws) => [...new Set([
           ...(store.db.prepare("SELECT DISTINCT owner FROM vault_plain WHERE ws = ? LIMIT 500").all(ws) as { owner: string }[]).map((r) => r.owner),
-          ...vaultStore(store.db).vaults(ws).map((x) => x.owner),
+          ...vaultStore(store.db, previous.pid === null).vaults(ws).map((x) => x.owner),
         ])],
         // (each session's owners, of the grants it holds: one read for a page of chats)
         grantOwners: (keys) => {
@@ -127,7 +132,7 @@ export const MovesLive = Layer.effectDiscard(
           return out;
         },
         plain: plainStore(store.db),
-        vaults: vaultStore(store.db) as Json,
+        vaults: vaultStore(store.db, previous.pid === null) as Json,
       },
     });
     yield* Effect.addFinalizer(() => Effect.promise(() => moves.close()));
@@ -186,7 +191,7 @@ export const MovesLive = Layer.effectDiscard(
       "move",
       (viewer) => {
         const ws = viewer.workspace ?? cloud.home();
-        const chats = moves.handover.moving().filter((c) => c.ws === ws).map(({ ws: _, ...c }) => c);
+        const chats = ws === null ? [] : moves.movingChats(ws);
         const failed = ws !== null && managesStation(viewer) ? moves.failedChats(ws) : [];
         return { offered: moves.on(), chats, ...(failed.length > 0 ? { failed } : {}) };
       },

@@ -83,6 +83,9 @@ const links = [
   "https://github.com/a/b/actions/runs/123/attempts/2", "https://github.com/a/b/actions/runs/123/", "https://www.github.com/a/b/pull/1",
   "https://app.still.fail/w/ws/s/st/chats/7/screen/x", "https://x.com/w/ws/s/st/chats/7#frag", "https://example.com/a", "", "/chats/a b",
   "https://app.still.fail/o/w s/st/k", "https://app.still.fail/w/ws/s/st/screen/a%2Fb", "http://h/w/ws/s/st/terminal/t/",
+  "https://app.stillfail/o/ws/st/k1", "https://accounts.google.com/o/oauth2/auth?x=1",
+  "https://app.still.fail/O/ws/st/k1", "HTTPS://app.still.fail/o/ws/st/k1?service=preview",
+  "HTTPS://APP.YOUDID.WTF/o/ws/st/k1", "https://app.still.fail/o/a?next=evil.com/b/c",
 ];
 const lout = links.map((h) => [h, { to: linkTo(h), chat: isChatLink(h) }]);
 const lit = (s) => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + '"';

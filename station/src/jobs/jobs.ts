@@ -217,6 +217,8 @@ export class Jobs {
   private sandboxes: (name: string, workspace?: string) => Sandbox | null = () => null;
   /// Usable Google Colab accounts for a workspace (profiles with `colab-auth.json` on disk).
   private colabAccounts: (workspace?: string) => ColabAccount[] = () => [];
+  private onColabChange: (() => void) | null = null;
+  private colabJobIds = new Set<string>();
   private running = new Map<string, Running>();
   private closing = false;
   private scope: Scope.Closeable;
@@ -240,6 +242,11 @@ export class Jobs {
   /// Where this station's usable Google Colab accounts are found per workspace (sessions/agents.ts).
   setColabAccounts(list: (workspace?: string) => ColabAccount[]): void {
     this.colabAccounts = list;
+  }
+
+  /// Notifies accounts when a Colab sandbox job starts or ends so the pool watcher attaches and overview updates.
+  setOnColabChange(cb: () => void): void {
+    this.onColabChange = cb;
   }
 
   constructor(options: JobsOptions) {
@@ -544,6 +551,8 @@ export class Jobs {
       if (!this.closing && groupAlive(running.pgid)) await this.timed(endGroup(running.pgid, STOP_GRACE_MS));
       const job = this.store.getJob(id);
       if (job !== null) await this.capLog(job.log);
+      const sb = job?.sandbox !== undefined ? this.sandboxes(job.sandbox.sandbox, job.sandbox.workspace) : null;
+      if (this.colabJobIds.delete(id) || (sb !== null && isColab(sb))) this.onColabChange?.();
     });
   }
 
@@ -659,12 +668,14 @@ export class Jobs {
     const shell: [string, string[]] = [await platform.posixShellSoon(env), ["-c", `exec >>"$3" 2>&1; ${WRAPPER}`, JOB_COMMAND_NAME, job.command, exit, job.log]];
     // A sandbox's task (agents/sandbox.ts): its command runs there through the bridge, which the shell here runs
     // in its place: its output comes back to the log here, its exit code to the exit file here.
+    let colabJob = false;
     if (job.sandbox !== undefined) {
       const ws = job.sandbox.workspace;
       const sandbox = this.sandboxes(job.sandbox.sandbox, ws);
       if (sandbox === null) throw new Error(`no sandbox ${job.sandbox.sandbox} in this station's config.json any more`);
       const door = Number(new URL(this.notifyUrl || "http://127.0.0.1:0").port);
-      const accounts = isColab(sandbox) ? this.colabAccounts(ws) : [];
+      colabJob = isColab(sandbox);
+      const accounts = colabJob ? this.colabAccounts(ws) : [];
       shell[1][3] = sandboxCommand(this.data, sandbox, job.sandbox, job.command, job.cwd, door > 0 ? [door] : [], this.lostFile(job.id), process.execPath, accounts);
     }
     // Where `stillfail-job screen` asks for the screen: this machine's, which a sandbox's commands do not have (and
@@ -681,6 +692,10 @@ export class Jobs {
     if (pgid === undefined) throw new Error("the job ended before it started");
     this.store.recordProcess(pgid, this.store.now(), "job", `job: ${job.name}`);
     this.store.jobStarted(job.id, pgid, restarted);
+    if (colabJob) {
+      this.colabJobIds.add(job.id);
+      this.onColabChange?.();
+    }
     // another station's chat's task, begun: remembered past it and its session (the workspace's card counts them)
     if (!restarted && job.sessionKey.startsWith("remote:")) this.store.noteRemoteRun(job.id, job.sessionKey, this.store.now());
     const exited = new Promise<number | null>((resolve) => child.once("exit", (code) => resolve(code)));

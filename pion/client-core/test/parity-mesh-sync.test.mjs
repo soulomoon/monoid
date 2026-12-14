@@ -649,8 +649,8 @@ class DriverClient {
     this.proc.stderr.on("data", (d) => {
       this.stderr += d.toString("utf8");
     });
-    this.proc.stdout.on("data", (chunk) => {
-      this.buf += chunk.toString("utf8");
+    this.proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+      this.buf += chunk;
       let nl;
       while ((nl = this.buf.indexOf("\n")) >= 0) {
         const line = this.buf.slice(0, nl);
@@ -737,9 +737,9 @@ edition = "2026"
 
 [workspace.dependencies]
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "base64-v0.1.0", subdir = "packages/base64" }
-effect = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "effect-v0.1.0", subdir = "packages/effect" }
+effect = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "effect-v0.1.3", subdir = "packages/effect" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "crypto-v0.8.0", subdir = "packages/crypto" }
-flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.0", subdir = "packages/flate" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "flate-v0.1.4", subdir = "packages/flate" }
 url = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "url-v0.1.0", subdir = "packages/url" }
 time = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "time-v0.1.0", subdir = "packages/time" }
 http1 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "http1-v0.1.0", subdir = "packages/http1" }
@@ -816,6 +816,7 @@ const OP_VECTORS = [
   ["move.back", { station: "ws/st1", from: "st2", all: true }],
   ["move.stop", { station: "ws/st1" }],
   ["station.restart", { station: "ws/st1" }],
+  ["station.interrupted", { station: "ws/st1" }],
   ["station.resumeInterrupted", { station: "ws/st1", keys: ["s1", "s2"] }],
   ["station.dismissInterrupted", { station: "ws/st1" }],
   ["context.setAfresh", { station: "ws/st1", afreshWhenCold: true, afreshAbove: 2 }],

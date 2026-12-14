@@ -23,6 +23,7 @@ async function bootStation(profilesOverride?: unknown[]) {
       { id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"], withheld: ["w2"] },
       { id: "spare", name: "Spare", runtime: "claude", home: "homes/spare", enabled: false, access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] },
     ],
+    ...(profilesOverride === undefined ? { connects: [{ id: "sl-refusal", kind: "slack", enabled: false, bind: { runtime: "codex" } }] } : {}),
   });
   const peers = [{ id: a.id, name: "a", ips: [] as string[] }];
   const membership = {
@@ -178,7 +179,7 @@ test("blackbox HTTP: refusals carry their codes (B1 to B8)", { skip, timeout: 12
     await badJson(s.member, "POST", `/threads/${thread}/sessions`);
     await badJson(s.member, "POST", "/machine-sessions");
     await badJson(s.member, "PUT", "/preset-projects");
-    const bigProjects = await s.ask(s.member, "PUT", "/preset-projects", Buffer.alloc(262_145, 0x20));
+    const bigProjects = await s.ask(s.member, "PUT", "/preset-projects", Buffer.alloc(1_048_577, 0x20));
     seen.push(bigProjects.text);
     assert.deepEqual([bigProjects.status, bigProjects.json.errorCode], [413, { key: "station.refused.tooLarge" }]);
     const badN = await s.ask(s.member, "POST", `/threads/${thread}/report`, { n: "x" });
@@ -200,10 +201,11 @@ test("blackbox HTTP: refusals carry their codes (B1 to B8)", { skip, timeout: 12
     same(await s.ask(s.member, "PUT", "/git-identities", { gitEmail: "nope" }), row("git.badEmail"));
     same(await s.ask(s.member, "PUT", "/git-identities", { email: "ivy@example.com", gitName: "x" }), row("git.managersOnly"));
     same(await s.ask(s.member, "PUT", "/workspace-settings", {}), row("workspace.managersOnly"));
-    // P-9: a refusal of the profile routes (PR 3) still has no code.
+    // A config check no key names stays words alone.
     const profile = await s.ask(s.member, "PUT", "/profiles/nope", {});
     seen.push(profile.text);
-    assert.deepEqual([profile.status, profile.json], [404, { error: "unknown profile nope" }]);
+    // (accounts/index.ts `putProfile`: an id config.json lacks is made, and one with no runtime refused as config.json's check says)
+    assert.deepEqual([profile.status, profile.json], [400, { error: "profile nope: env needs a runtime (claude, codex or dsh)" }]);
 
     // B11: the member door's lock, ways and memory refusals (the Node answers are station/test/lock-forks.test.ts,
     // person-forks.test.ts, ways.test.ts and memory-edit.test.ts); a lock's own members keep their order after the code.
@@ -217,7 +219,7 @@ test("blackbox HTTP: refusals carry their codes (B1 to B8)", { skip, timeout: 12
     );
     coded(await s.ask(s.member, "PUT", "/memory", { path: "MEMORY.md", text: "x".repeat(524_289) }), 413, "a file of the memory is at most 524288 bytes", "station.refused.memory.tooLarge", { most: 524288 });
     coded(await s.ask(s.member, "PUT", "/memory", { path: "MEMORY.md", text: "x", baseHash: "a".repeat(64) }), 409, "the file changed since it was read", "station.refused.memory.changed");
-    // a profile's refusals stay words alone: PR 3's.
+    // a member's share of a profile is refused first as `station.share.managersOnly` words, which no key names.
     const noProfile = await s.ask(s.member, "POST", "/profiles/nope/share", {});
     seen.push(noProfile.text);
     assert.equal(noProfile.json?.errorCode, undefined, noProfile.text);
@@ -234,6 +236,7 @@ test("blackbox HTTP: refusals carry their codes (B1 to B8)", { skip, timeout: 12
     }
     const piEnabled = await s.ask(s.member, "POST", "/sessions", { runtime: "pi", profile: "cc" });
     assert.equal(piEnabled.status, 200, `enabled anthropic-api profile must serve pi: ${piEnabled.text}`);
+    const piKey = encodeURIComponent(piEnabled.json.key as string);
     const plainMissing = await s.ask(s.member, "POST", "/sessions", { runtime: "claude", profile: "missing-profile-id" });
     seen.push(plainMissing.text);
     assert.deepEqual([plainMissing.status, plainMissing.text], [400, '{"error":"no claude profile missing-profile-id"}']);
@@ -248,6 +251,96 @@ test("blackbox HTTP: refusals carry their codes (B1 to B8)", { skip, timeout: 12
     same(await s.ask(s.member, "POST", "/sessions", { runtime: "claude" }), row("saidPassthrough"));
     const turnOn = await s.ask(s.owner, "PUT", "/runtimes", { runtime: "claude", enabled: true });
     assert.equal(turnOn.status, 200, turnOn.text);
+
+    // B13: the device group's refusals (Refusals PR 3): copies, retire, devices, rigs, terminals and the drive's roots.
+    // (the Node answers are station/test/refusal-routes.test.ts for copies and drive, and the domain tests for the rest)
+    same(await s.ask(s.member, "PUT", "/copies/settings", {}), row("copies.settingsManagersOnly"));
+    same(await s.ask(s.owner, "PUT", "/copies/settings", { s3: [{ id: "a", name: "a", bucket: "bkt", accessKeyId: "k", secretAccessKey: "s", encryptionKey: "ab".repeat(32) }] }), row("copies.endpointRequired"));
+    same(await s.ask(s.member, "POST", "/copies/restore", {}), row("copies.restoreManagersOnly"));
+    const lostStation = "0123456789abcdef".repeat(4);
+    same(await s.ask(s.owner, "POST", "/copies/restore", { station: lostStation, gen: "g1-01234567", from: { station: lostStation } }), row("copies.notEmpty"));
+    same(await s.ask(s.member, "POST", "/retire/again", {}), row("retire.managersOnly"));
+    same(await s.ask(s.owner, "POST", "/retire/again", {}), row("retire.notUnderway"));
+    same(await s.ask(s.owner, "POST", "/devices", { kind: "tcp", name: "x", target: "nohost" }), row("device.tcpTarget"));
+    const firstDevice = await s.ask(s.owner, "POST", "/devices", { kind: "tcp", name: "x", target: "127.0.0.1:9" });
+    assert.equal(firstDevice.status, 200, firstDevice.text);
+    same(await s.ask(s.owner, "POST", "/devices", { kind: "tcp", name: "x", target: "127.0.0.1:9" }), row("device.nameTaken"));
+    same(await s.ask(s.owner, "POST", "/devices/pair/finish", { pairId: "nope" }), row("device.pairSessionLost"));
+    same(await s.ask(s.owner, "POST", "/rigs/requests/nope/decide", {}), row("request.gone"));
+    same(await s.ask(s.owner, "GET", `/rigs/${"0123456789abcdef".repeat(4)}/log`), row("rig.gone"));
+    same(await s.ask(s.member, "PUT", "/drive/roots", { roots: ["relative"] }), row("drive.rootNotAbsolute"));
+    same(await s.ask(s.member, "POST", "/terminals/nope/end", {}), row("terminal.gone"));
+
+    // B14: the project, environment, MCP, tool and profile refusals (Refusals PR 3): the fixture's S49 to S54.
+    same(await s.ask(s.member, "POST", "/projects/rename", { from: "a", to: "a" }), row("project.sameName"));
+    same(await s.ask(s.member, "PUT", `/threads/${thread}/classification`, { project: "x".repeat(81) }), row("project.nameTooLong"));
+    same(await s.ask(s.member, "PUT", `/threads/${thread}/classification`, { tags: ["a", "b", "c", "d"] }), row("project.tooManyTags"));
+    same(await s.ask(s.owner, "PUT", "/agent-env", { env: { "A-B": "x" } }), row("env.badName"));
+    same(await s.ask(s.member, "PUT", "/mcp-servers", { servers: {} }), row("mcp.managersOnly"));
+    same(await s.ask(s.member, "PUT", "/tools/access", { access: "off" }), row("tool.managersOnly"));
+    // (Pion's own words: the Node answer is `tr(station.context.managersOnly)`)
+    coded(await s.ask(s.member, "PUT", "/profiles/cc", { enabled: false }), 403, "only the workspace's owners and admins can enable or disable a profile", "station.refused.profile.managersOnly");
+    // Real PUT /connects/:id through connects_door.pion preserves profile.noModelEnabled errorCode.
+    const disableAll = await s.ask(s.owner, "PUT", "/profiles/cc", { modelPolicy: "allowlist", allowedModels: [] });
+    assert.equal(disableAll.status, 200, disableAll.text);
+    coded(await s.ask(s.owner, "PUT", "/connects/sl-refusal", { bind: { runtime: "claude" } }), 400, "no profile has any model enabled for Claude Code", "station.refused.profile.noModelEnabled", { runtime: "Claude Code" });
+
+    // B15 (Refusals PR 4): the chat routes' tier A refusals as JSON (S55 to S60, S3), the Git email line (S61), the
+    // diagnostics switch (S62), the pinned folders' limit (S47) and a settings change to a runtime with no model on.
+    // (`disableAll` above left no profile a model: the chats here are made before it, the archived one last)
+    same(await s.ask(s.member, "POST", `/threads/${thread}/messages`, { text: "" }), row("message.empty"));
+    same(await s.ask(s.member, "POST", `/threads/${thread}/messages`, { text: "x", attachments: [{ path: "/nowhere/ghost.txt" }] }), row("message.notUploaded"));
+    same(await s.ask(s.member, "PUT", `/threads/${thread}/read`, { n: "x" }), row("read.badN"));
+    same(await s.ask(s.member, "PUT", `/threads/${thread}/closed-card`, { n: 0, option: "x" }), row("card.badN"));
+    same(await s.ask(s.member, "PUT", `/threads/${thread}/closed-card`, { n: 1 }), row("card.badOption"));
+    const card409 = await s.ask(s.member, "PUT", `/threads/${thread}/closed-card`, { n: 1, option: "x" });
+    seen.push(card409.text);
+    assert.equal(card409.status, 409, card409.text);
+    assert.deepEqual(card409.json?.errorCode, { key: "station.admin.waitChanged" }, card409.text);
+    same(await s.ask(s.member, "PUT", "/git-identities", { gitEmail: `${"a".repeat(253)}@b.c` }), row("git.emailLine"));
+    // Non-ASCII gitEmail: 86 CJK chars = 258 UTF-8 bytes, 86 UTF-16 code units -> badEmail (not emailLine).
+    const cjkEmail = `${"测".repeat(86)}@x`;
+    coded(
+      await s.ask(s.member, "PUT", "/git-identities", { gitEmail: cjkEmail }),
+      400,
+      `invalid gitEmail: ${cjkEmail}`,
+      "station.refused.git.badEmail",
+      { email: cjkEmail },
+    );
+    same(await s.ask(s.member, "PUT", "/diagnostics/settings", { logs: false }), row("diagnostics.managersOnly"));
+    // S3: a part of a file gone before its open is 404 here, as a file is (S2).
+    same(await s.ask(s.member, "GET", `/sessions/${encKey}/parts?name=gone.txt`), row("parts.vanished"));
+    // S47: a 33rd pinned folder (the limit Node has; Pion's own words and member order).
+    same(await s.ask(s.owner, "PUT", "/drive/roots", { roots: Array.from({ length: 33 }, (_, i) => join(s.a.data, `root${i}`)) }), row("drive.tooManyRoots"));
+    // (a list of 32 is no refusal of the limit)
+    const most = await s.ask(s.owner, "PUT", "/drive/roots", { roots: Array.from({ length: 32 }, (_, i) => join(s.a.data, `root${i}`)) });
+    seen.push(most.text);
+    assert.notEqual(most.json, null, most.text);
+    assert.notEqual(most.json?.errorCode?.key, "station.refused.drive.tooManyRoots", most.text);
+    // B15: a session moved to a runtime whose only profile has every model off refuses with `profile.noModelEnabled`
+    // (both unpinned and with an explicit profile).
+    coded(
+      await s.ask(s.member, "POST", `/sessions/${piKey}/settings`, { runtime: "claude" }),
+      400,
+      "no profile has any model enabled; enable a model on a profile first",
+      "station.refused.profile.noModelEnabled",
+      { runtime: "Claude Code" },
+    );
+    coded(
+      await s.ask(s.member, "POST", `/sessions/${piKey}/settings`, { runtime: "claude", profile: "cc" }),
+      400,
+      "no profile has any model enabled; enable a model on a profile first",
+      "station.refused.profile.noModelEnabled",
+      { runtime: "Claude Code" },
+    );
+    // (any other words of a settings change stay without a code)
+    const unknownRuntime = await s.ask(s.member, "POST", `/sessions/${piKey}/settings`, { runtime: "nope" });
+    seen.push(unknownRuntime.text);
+    assert.equal(unknownRuntime.json?.errorCode, undefined, unknownRuntime.text);
+    // S57: a chat archived by hand is 409 here (Node 500) with the code of `station.chat.archived`.
+    const archived = await s.ask(s.member, "POST", `/sessions/${encKey}/archive`);
+    assert.equal(archived.status, 200, archived.text);
+    same(await s.ask(s.member, "POST", `/threads/${thread}/messages`, { text: "hello" }), row("message.archived"));
 
     // B8: no body of any answer says `"errorCode":null`.
     assert.ok(seen.length >= 30, `${seen.length} bodies seen`);

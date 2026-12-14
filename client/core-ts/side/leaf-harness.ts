@@ -174,8 +174,8 @@ export function startLeafHarness(): LeafHarness {
       const handle = ++next;
       const close = async () => {
         if (!closers.delete(close)) return;
-        sync.close();
-        cloud.close();
+        await sync.close();
+        await cloud.close();
         db.close();
       };
       closers.add(close);

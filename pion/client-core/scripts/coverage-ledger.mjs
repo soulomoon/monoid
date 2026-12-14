@@ -199,8 +199,9 @@ function scanPionRouting(repoRoot) {
   const syncFiles = listPackagePionSources(repoRoot, "sync");
   const protocolFiles = listPackagePionSources(repoRoot, "protocol");
   const viewFiles = listPackagePionSources(repoRoot, "views");
+  const wordsFiles = listPackagePionSources(repoRoot, "words");
   const runtimeFiles = listPackagePionSources(repoRoot, "core_runtime");
-  const scannedFiles = [...protocolFiles, ...syncFiles, ...viewFiles, ...runtimeFiles];
+  const scannedFiles = [...protocolFiles, ...syncFiles, ...viewFiles, ...wordsFiles, ...runtimeFiles];
 
   const coreRuntimePath = path.join(repoRoot, "pion/client-core/packages/core_runtime/src/core_runtime.pion");
   const coreRuntimeSrc = fs.existsSync(coreRuntimePath) ? fs.readFileSync(coreRuntimePath, "utf8") : "";
@@ -252,8 +253,8 @@ function scanPionRouting(repoRoot) {
     for (const c of extractCallDispatchNames(src)) clientCoreCalls.add(c);
     for (const c of extractPredicateCallNames(src)) clientCoreCalls.add(c);
   }
-  // (the calls `views` answers for `sync`, routed by a predicate of its own: `words_scan.pion` `is_words_call`)
-  for (const f of viewFiles) {
+  // (the calls `views` / `words` answer for `sync`, routed by a predicate of their own: `words_scan.pion` `is_words_call`)
+  for (const f of [...viewFiles, ...wordsFiles]) {
     const src = fs.readFileSync(f, "utf8");
     for (const c of extractPredicateCallNames(src)) clientCoreCalls.add(c);
   }
@@ -348,14 +349,10 @@ function scanUiSubscribedTopics(repoRoot, names) {
 }
 
 /**
- * What a protocol item missing here is to the native app (`pion/app`): `admin_web_only` (the operator's
- * console, `web/src/admin/`, alone asks `admin*` topics and `admin.*` operations), `core_ts_internal_source` (a topic
- * the TypeScript core's own views read, `protocol.ts` `STATION_TOPICS` / `VIEWS` among them, that the app never
- * subscribes to and no recording asks), else null: one the app asks and this core does not answer yet.
+ * A topic used only inside the TypeScript core, never by the app or a recording.
  */
-function exemptOf(kind, name, uiTopics, replayCount) {
-  if (kind === "topic" ? name.startsWith("admin") : name.startsWith("admin.")) return "admin_web_only";
-  if (kind === "topic" && !uiTopics.has(name) && replayCount === 0) return "core_ts_internal_source";
+function topicExemption(name, uiTopics, replayCount) {
+  if (!uiTopics.has(name) && replayCount === 0) return "core_ts_internal_source";
   return null;
 }
 
@@ -646,7 +643,7 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
     return {
       name,
       status,
-      exempt: status === "missing" ? exemptOf("topic", name, uiTopics, replayCount) : null,
+      exempt: status === "missing" ? topicExemption(name, uiTopics, replayCount) : null,
       shadowedByRuntimeIntercept: inImplemented && inRuntimeStub,
       replayCount,
       messageCount: replay.topicMsgCount.get(name) || 0,
@@ -680,7 +677,7 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
     return {
       name,
       status,
-      exempt: status === "missing" ? exemptOf("op", name, uiTopics, replayCount) : null,
+      exempt: null,
       shadowedByRuntimeIntercept: inImplemented && inRuntimeStub,
       replayCount,
       messageCount: replay.callMsgCount.get(name) || 0,
@@ -752,11 +749,9 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
   const topicsMissing = topics.filter((t) => t.status === "missing").length;
 
   const exemptCount = (items, why) => items.filter((x) => x.exempt === why).length;
-  const topicsAdminWebOnly = exemptCount(topics, "admin_web_only");
   const topicsCoreTsInternal = exemptCount(topics, "core_ts_internal_source");
-  const opsAdminWebOnly = exemptCount(ops, "admin_web_only");
-  const nativeTopicsTotal = topics.length - topicsAdminWebOnly - topicsCoreTsInternal;
-  const nativeOpsTotal = ops.length - opsAdminWebOnly;
+  const nativeTopicsTotal = topics.length - topicsCoreTsInternal;
+  const nativeOpsTotal = ops.length;
   const opsReal = ops.filter((o) => o.status === "real").length;
   const opsStub = ops.filter((o) => o.status === "stub").length;
   const opsMissing = ops.filter((o) => o.status === "missing").length;
@@ -814,14 +809,12 @@ export function buildCoverageLedger(repoRoot = defaultRepoRoot) {
     opsMissing,
     opsRealPct: Number(((opsReal / ops.length) * 100).toFixed(2)),
     uiSubscribedTopics: [...uiTopics].sort(),
-    topicsAdminWebOnly,
     topicsCoreTsInternal,
-    opsAdminWebOnly,
     nativeTopicsTotal,
-    nativeTopicsMissing: topicsMissing - topicsAdminWebOnly - topicsCoreTsInternal,
+    nativeTopicsMissing: topicsMissing - topicsCoreTsInternal,
     nativeTopicsRealPct: Number(((topicsReal / nativeTopicsTotal) * 100).toFixed(2)),
     nativeOpsTotal,
-    nativeOpsMissing: opsMissing - opsAdminWebOnly,
+    nativeOpsMissing: opsMissing,
     nativeOpsRealPct: Number(((opsReal / nativeOpsTotal) * 100).toFixed(2)),
     replaysTotal: replay.replaysTotal,
     replayTracesCount: replay.replayTracesCount,
@@ -870,7 +863,7 @@ function formatTextReport(ledger) {
   );
   const exemptNames = (items, why) => items.filter((x) => x.exempt === why).map((x) => x.name);
   lines.push(
-    `   missing by what they are to the native app: admin_web_only ${ledger.topicsAdminWebOnly} (${exemptNames(ledger.topics, "admin_web_only").join(", ")}) | core_ts_internal_source ${ledger.topicsCoreTsInternal} (${exemptNames(ledger.topics, "core_ts_internal_source").join(", ")}) | asked by the app ${ledger.nativeTopicsMissing} (${ledger.topics.filter((t) => t.status === "missing" && t.exempt === null).map((t) => t.name).join(", ")})`,
+    `   missing by what they are to the native app: core_ts_internal_source ${ledger.topicsCoreTsInternal} (${exemptNames(ledger.topics, "core_ts_internal_source").join(", ")}) | asked by the app ${ledger.nativeTopicsMissing} (${ledger.topics.filter((t) => t.status === "missing" && t.exempt === null).map((t) => t.name).join(", ")})`,
   );
   lines.push(`   native app: ${ledger.topicsReal}/${ledger.nativeTopicsTotal} real (${ledger.nativeTopicsRealPct}%)`);
   const realTopicNames = ledger.topics.filter((t) => t.status === "real").map((t) => t.name);
@@ -894,7 +887,7 @@ function formatTextReport(ledger) {
     `   Total: ${ledger.opsTotal} | real: ${ledger.opsReal} (${pct(ledger.opsReal, ledger.opsTotal)}) | stub: ${ledger.opsStub} (${pct(ledger.opsStub, ledger.opsTotal)}) | missing: ${ledger.opsMissing} (${pct(ledger.opsMissing, ledger.opsTotal)})`,
   );
   lines.push(
-    `   missing by what they are to the native app: admin_web_only ${ledger.opsAdminWebOnly} | asked by the app ${ledger.nativeOpsMissing} (${ledger.ops.filter((o) => o.status === "missing" && o.exempt === null).map((o) => o.name).join(", ") || "none"})`,
+    `   missing by what they are to the native app: asked by the app ${ledger.nativeOpsMissing} (${ledger.ops.filter((o) => o.status === "missing" && o.exempt === null).map((o) => o.name).join(", ") || "none"})`,
   );
   lines.push(`   native app: ${ledger.opsReal}/${ledger.nativeOpsTotal} real (${ledger.nativeOpsRealPct}%)`);
   const realOpNames = ledger.ops.filter((o) => o.status === "real").map((o) => o.name);

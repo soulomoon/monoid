@@ -1,6 +1,7 @@
 // The station's own words as codes (ops/notice-code.ts): a `Said` and every notice says the same text as before, in the
 // station's language, beside a code a client takes; notices keep it in `entries.notice` and readers give it as
 // `noticeCode`.
+import { withoutSidebarProjection } from "./legacy-message-fixture.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -57,8 +58,8 @@ const SAID: [string, Record<string, unknown>][] = [
   ["station.claudeAuth.refreshFailed", {}], ["station.claudeAuth.refreshUnavailable", { status: 503 }], ["station.claudeAuth.badResponse", {}],
   ["station.claudeAuth.noAccessToken", {}], ["station.claudeAuth.noExpiry", {}], ["station.claudeAuth.changedDuringRefresh", {}],
   ["station.claudeAuth.lockFailed", {}], ["station.claudeAuth.refreshLocked", {}], ["station.claudeAuth.expiredNoRefresh", {}],
-  ["station.claudeAuth.refreshRefused", { status: 401 }], ["station.quota.signInExpired", {}], ["station.quota.agyLocation", {}],
-  ["station.quota.codexLogin", {}], ["station.share.notLent", {}], ["station.claudeToken.notToken", {}], ["station.claudeToken.refused", { status: 401 }],
+  ["station.claudeAuth.refreshRefused", { status: 401 }], ["station.quota.signInExpired", {}], ["station.quota.agyLocationUnavailable", {}],
+  ["station.quota.codexLogin", {}], ["station.share.notLent", {}], ["station.share.notRenewed", {}], ["station.claudeToken.notToken", {}], ["station.claudeToken.refused", { status: 401 }],
   ["station.claudeToken.unchecked", { status: "-" }],
   ["station.notice.codexVersionUnknown", {}], ["station.notice.codexNoNewVersion", {}], ["station.notice.codexDifferentPath", {}],
   ["station.move.onItsWay", { station: "Cedar" }], ["station.move.noAnswer", { station: "Cedar" }], ["station.move.gone", { station: "Cedar" }],
@@ -239,6 +240,7 @@ test("a notice keeps its code in entries.notice, read back and told as noticeCod
   store.close();
   // (a station from before the column: brought up once, its rows with none; opened again, nothing more)
   const db = new DatabaseSync(path);
+  withoutSidebarProjection(db);
   db.exec("ALTER TABLE entries DROP COLUMN notice");
   db.close();
   store = Store.open(path);

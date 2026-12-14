@@ -7,6 +7,9 @@ import { tr, stationLang } from "../ops/i18n.ts";
 
 export type Json = any;
 
+/// A multi-session connect's session for one thread.
+export const sessionKey = (connect: string, channel: string, threadTs: string) => `${connect}:${channel}:${threadTs}`;
+
 /// `replyTo`: a message of the conversation the post answers under, in its thread (Feishu: the agent's `reply_to`);
 /// a surface that has no such threads posts where the conversation is.
 export type ThreadRef = { channel: string; threadTs: string; replyTo?: string };
@@ -137,6 +140,9 @@ export interface ChatSurface {
   /// carry files refuse them. `card`: the question it asks (an options or text card, chat_post's), where `cards` says
   /// the platform shows them.
   post(thread: ThreadRef, message: string, files: Attachment[], card?: Json | null): Promise<string>;
+  /// Whether a failed `post` is one the platform can never take (a chat that is gone, a bot kicked): the hub passes an
+  /// update whose notice fails so, where it keeps one that may go later. Absent: no post fails so.
+  undeliverable?(error: unknown): boolean;
   /// The answer cards it shows (options and text; Slack's and Feishu's buttons and fields): absent, none but the
   /// station's chats.
   cards?: boolean;
@@ -157,6 +163,8 @@ export interface ChatSurface {
   answerFiles?(answer: Json): InboundFile[];
   /// A person's display name, or null if unknown.
   userName?(user: string): Promise<string | null>;
+  /// How a person is told apart in their name's parentheses instead of their id (Telegram's `@username`), or null.
+  userHandle?(user: string): Promise<string | null>;
   /// Says in the thread what the agent working for it is doing ("" when it is done), best effort, never waited on.
   /// `messageTs`: the message that started the work; `page`: the session's page in still.fail, where there is one.
   working?(thread: ThreadRef, messageTs: string | null, status: string, page?: string | null): void;

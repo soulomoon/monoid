@@ -2,7 +2,6 @@ import "base_codec"
 import "host_connects"
 import "host_runtime"
 import "host_upkeep"
-import "pieces"
 import "proc"
 import "station_jobs"
 import "station_sys"
@@ -81,6 +80,56 @@ fn claude_models_with(
 
 fn claude_models(w : World, stop : host_runtime::CancelToken, data : String, token : String, claude_version : String = "") -> (Int, Array[String]) {
   claude_models_with(anthropic_origin(w), token, claude_version, fn(m, u, h, b, t) {
+    let (st, body, _) = profile_http_request(w, stop, data, m, u, h, b, t)?
+    Ok((st, body))
+  })
+}
+
+// Extracts `(subscription, rateLimitTier)` from Anthropic's `/api/oauth/profile` JSON response
+// (`profiles.ts` `claudeProfilePlan`), returning `("", "")` when absent or unreadable.
+pub fn claude_profile_plan_in(body : String) -> (String, String) {
+  match base_codec::json_parse(body) {
+    Ok(j) => {
+      let org = prop(j, "organization")
+      let account = prop(j, "account")
+      let display = station_common::ascii_lower(field(org, "plan_display_name").trim())
+      let tier = field(org, "rate_limit_tier").trim()
+      let raw_org = station_common::ascii_lower(field(org, "organization_type").trim())
+      let sub = if display == "ultra" {
+        "ultra"
+      } else if raw_org.starts_with("claude_") && raw_org != "claude_ai" && raw_org.length() > 7 {
+        raw_org.slice(7, raw_org.length())
+      } else if prop(account, "has_claude_max") is Bool(true) {
+        "max"
+      } else if prop(account, "has_claude_pro") is Bool(true) {
+        "pro"
+      } else {
+        ""
+      }
+      (sub, tier)
+    }
+    Err(_) => ("", "")
+  }
+}
+
+// Anthropic's OAuth profile asked with a login's own token (`profiles.ts` `claudeProfile`):
+// live `(subscription, rateLimitTier)` on 200, else `("", "")` (best-effort; never fails a check).
+fn claude_profile_plan_with(
+  origin : String,
+  token : String,
+  claude_version : String,
+  http_fn : (String, String, Array[(String, String)], String, Int) -> Result[(Int, String), String],
+) -> (String, String) {
+  let headers : Array[(String, String)] = [("authorization", "Bearer " + token), ("anthropic-beta", "oauth-2025-04-20")]
+  if claude_version != "" { headers.push(("user-agent", "claude-cli/" + claude_version + " (external, cli)")) }
+  match http_fn("GET", origin + "/api/oauth/profile", headers, "", 30000) {
+    Ok((status, body)) => if status == 200 { claude_profile_plan_in(body) } else { ("", "") }
+    Err(_) => ("", "")
+  }
+}
+
+fn claude_profile_plan(w : World, stop : host_runtime::CancelToken, data : String, token : String, claude_version : String = "") -> (String, String) {
+  claude_profile_plan_with(anthropic_origin(w), token, claude_version, fn(m, u, h, b, t) {
     let (st, body, _) = profile_http_request(w, stop, data, m, u, h, b, t)?
     Ok((st, body))
   })
@@ -199,15 +248,21 @@ fn claude_probe(w : World, stop : host_runtime::CancelToken, home : String, toke
 // and whether it ended in time.
 fn drain_child(w : World, stop : host_runtime::CancelToken, child : proc::Child, ms : Int64, take : (String) -> Option[base_codec::Json]) -> (Option[base_codec::Json],Bool) {
   let deadline = clock_monotonic_us() / 1000L + ms
-  let parts = pieces::Pieces::new()
+  let scanner = BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES)
   let mut found : Option[base_codec::Json] = None
   while clock_monotonic_us() / 1000L < deadline && !host_runtime::cancelled(stop) {
     let _ = proc::child_read_stderr_timeout(w,child,65536,0)
     match proc::child_read_stdout_timeout(w,child,65536,100) {
-      Ok(Data(bytes)) => if found.is_none() { for line in parts.lines(bytes) { if found.is_none() { found = take(line.to_string()) } } }
+      Ok(Data(bytes)) => if found.is_none() {
+        let (lines,_) = scanner.push(bytes)
+        for item in lines {
+          match item { Whole(line) => found = take(line.to_string()); Skipped(_,_,_) => () }
+          if found.is_some() { break }
+        }
+      }
       Ok(Timeout) => ()
       _ => {
-        match parts.rest() { Some(tail) if found.is_none() => found = take(tail.to_string()); _ => () }
+        match scanner.rest() { Some(tail) if found.is_none() => found = take(tail.to_string()); _ => () }
         return (found,true)
       }
     }
@@ -277,6 +332,7 @@ fn claude_subscription_check_core(
   stored_token : () -> String,
   list_models : (String) -> (Int, Array[String]),
   stored_plan_meta : () -> (String, String),
+  live_plan_meta : (String) -> (String, String) = fn(_) { ("", "") },
 ) -> base_codec::Json {
   let (signed, email, sub_type, rate_tier) = match auth_status() {
     Some(s) => s
@@ -288,19 +344,20 @@ fn claude_subscription_check_core(
   if machine {
     match oauth_token("") {
       Ok(t) => token = t
-      Err(RenewRefused(_, msg)) => return make_check_json(now, "login", msg, None, None)
-      Err(RenewFailed(msg)) => return make_check_json(now, "failed", words.tr("station.profile.checkError", [("error", msg)]), None, None)
+      Err(RenewRefused(_, msg)) => return make_check_json(now, "login", claude_renew_words(words, msg), None, None)
+      Err(RenewFailed(msg)) => return make_check_json(now, "failed", words.tr("station.profile.checkError", [("error", claude_renew_words(words, msg))]), None, None)
     }
   } else {
     match oauth_token("") {
       Ok(t) => token = t
-      Err(RenewRefused(_, msg)) => return make_check_json(now, "login", msg, None, None)
+      Err(RenewRefused(_, msg)) => return make_check_json(now, "login", claude_renew_words(words, msg), None, None)
       Err(RenewFailed(msg)) => {
         token = stored_token()
-        renew_err = Some(msg)
+        renew_err = Some(claude_renew_words(words, msg))
       }
     }
   }
+  let mut active_token = token
   let (models_status, listed_models) = if token == "" { (0, []) } else { list_models(token) }
   let mut models : Option[Array[String]] = if models_status == 200 { Some(listed_models) } else { None }
   let mut renewed_here = false
@@ -313,14 +370,15 @@ fn claude_subscription_check_core(
         match oauth_token(token) {
           Ok(renewed) => {
             renewed_here = true
+            active_token = renewed
             let (retry_status, retry_models) = list_models(renewed)
             if claude_auth_status_code(retry_status) {
               return make_check_json(now, "login", words.tr("station.quota.signInExpired", []), None, None)
             }
             models = if retry_status == 200 { Some(retry_models) } else { None }
           }
-          Err(RenewRefused(_, msg)) => return make_check_json(now, "login", msg, None, None)
-          Err(RenewFailed(msg)) => return make_check_json(now, "failed", msg, None, None)
+          Err(RenewRefused(_, msg)) => return make_check_json(now, "login", claude_renew_words(words, msg), None, None)
+          Err(RenewFailed(msg)) => return make_check_json(now, "failed", claude_renew_words(words, msg), None, None)
         }
       }
     }
@@ -331,6 +389,7 @@ fn claude_subscription_check_core(
   if recheck && !renewed_here && renew_err.is_none() && token != "" {
     match oauth_token(token) {
       Ok(renewed) => {
+        active_token = renewed
         if models.is_none() {
           let (retry_status, retry_models) = list_models(renewed)
           if claude_auth_status_code(retry_status) {
@@ -346,16 +405,29 @@ fn claude_subscription_check_core(
         }
       }
       Err(RenewFailed(msg)) => {
-        if models_status != 200 { return make_check_json(now, "failed", msg, None, None) }
+        if models_status != 200 { return make_check_json(now, "failed", claude_renew_words(words, msg), None, None) }
       }
     }
   }
+  // Prefer Anthropic's live `/api/oauth/profile` tier over local `.credentials.json` / `claude auth status`,
+  // which keep the sign-in tier across upgrades, downgrades, and OAuth token refreshes.
+  let (live_sub, live_tier) = if active_token != "" { live_plan_meta(active_token) } else { ("", "") }
   let (cred_sub, cred_tier) = if machine { ("", "") } else { stored_plan_meta() }
-  let plan = claude_plan_name(if sub_type != "" { sub_type } else { cred_sub }, if rate_tier != "" { rate_tier } else { cred_tier })
+  let eff_sub = if live_sub != "" { live_sub } else if sub_type != "" { sub_type } else { cred_sub }
+  let eff_tier = if live_tier != "" { live_tier } else if rate_tier != "" { rate_tier } else { cred_tier }
+  let plan = claude_plan_name(eff_sub, eff_tier)
   let parts : Array[String] = [words.tr("station.profile.signedIn", [])]
   if email != "" { parts.push(email) }
   match plan { Some(p) if p != "" => parts.push(p); _ => () }
   make_check_json(now, "ok", parts.join(words.tr("station.list.comma", [])), models, plan)
+}
+
+// The installed Claude Code's version (`claude --version`, run in `home`), "" where it says none.
+fn installed_claude_version(w : World, stop : host_runtime::CancelToken, home : String) -> String {
+  match run_status_cmd(w, stop, ["claude", "--version"], Map::new(), [], home) {
+    Some((0, out, _)) => parse_claude_version(out).unwrap_or("")
+    _ => ""
+  }
 }
 
 // A Claude subscription's check (profiles.ts `checkInner`, its Claude subscription's part): signed in as
@@ -364,14 +436,7 @@ fn claude_subscription_check_core(
 fn claude_subscription_check(w : World, stop : host_runtime::CancelToken, data : String, home : String, machine : Bool = false, recheck : Bool = false, claude_version : String = "") -> base_codec::Json {
   let words = host_upkeep::config_lang(w,data)
   let url = claude_token_url(w)
-  let ver = if claude_version != "" {
-    claude_version
-  } else {
-    match run_status_cmd(w, stop, ["claude", "--version"], Map::new(), [], home) {
-      Some((0, out, _)) => parse_claude_version(out).unwrap_or("")
-      _ => ""
-    }
-  }
+  let ver = if claude_version != "" { claude_version } else { installed_claude_version(w, stop, home) }
   claude_subscription_check_core(
     words,
     clock_now_ms(w),
@@ -390,5 +455,6 @@ fn claude_subscription_check(w : World, stop : host_runtime::CancelToken, data :
         Err(_) => ("", "")
       }
     },
+    live_plan_meta=fn(tok : String) -> (String, String) { claude_profile_plan(w, stop, data, tok, claude_version=ver) },
   )
 }

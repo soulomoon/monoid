@@ -64,6 +64,10 @@ struct HubStream {
   mut frame_err : Bool
   mut frames : Int
   mut out_bytes : Int
+  mut screens : Int
+  mut screen_max : Int
+  // why the last wait ended: "matched", "eof", "deadline", or the reactor's failure
+  mut last_end : String
 }
 
 fn HubStream::new(fd : Int) -> HubStream {
@@ -78,6 +82,9 @@ fn HubStream::new(fd : Int) -> HubStream {
     frame_err: false,
     frames: 0,
     out_bytes: 0,
+    screens: 0,
+    screen_max: 0,
+    last_end: "",
   }
 }
 
@@ -89,7 +96,7 @@ fn HubStream::pump_frames(self : HubStream, keep_out : Int) -> Unit {
     self.wire = self.wire.slice(nl + 1, self.wire.length())
   }
   while true {
-    match host_connects::decode_terminal_frame(self.wire, max_len=1048576) {
+    match host_connects::decode_terminal_frame(self.wire, max_len=16777216) {
       Ok(Some((kind, payload, rest))) => {
         self.wire = rest
         self.frames += 1
@@ -106,6 +113,8 @@ fn HubStream::pump_frames(self : HubStream, keep_out : Int) -> Unit {
             self.state_buf = self.state_buf.slice(self.state_buf.length() - 16384, self.state_buf.length())
           }
         } else if kind == host_connects::TERM_KIND_SCREEN {
+          self.screens += 1
+          if payload.length() > self.screen_max { self.screen_max = payload.length() }
           self.screen_buf = self.screen_buf + payload
           if self.screen_buf.length() > 131072 {
             self.screen_buf = self.screen_buf.slice(self.screen_buf.length() - 65536, self.screen_buf.length())
@@ -124,7 +133,7 @@ fn HubStream::pump_frames(self : HubStream, keep_out : Int) -> Unit {
 
 fn HubStream::pump_until(self : HubStream, w : World, timeout_ms : Int, keep_out : Int, check : () -> Bool) -> Bool {
   self.pump_frames(0)
-  if check() { return true }
+  if check() { self.last_end = "matched"; return true }
   if keep_out > 0 && self.out_buf.length() > keep_out * 4 {
     let cut = self.out_buf.length() - keep_out
     self.out_buf = self.out_buf.slice(cut, self.out_buf.length())
@@ -133,11 +142,12 @@ fn HubStream::pump_until(self : HubStream, w : World, timeout_ms : Int, keep_out
   let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, tok)
   let r = match opened {
     Ok(x) => x
-    Err(_) => return false
+    Err(e) => { self.last_end = "reactor open failed: " + e; return false }
   }
-  if !r.add(w, self.fd, 1, net::EV_READ) { r.close(w); return false }
+  if !r.add(w, self.fd, 1, net::EV_READ) { r.close(w); self.last_end = "reactor add failed"; return false }
   let deadline = clock_monotonic_us() + timeout_ms.to_int64() * 1000L
   let mut matched = false
+  let mut wait_failed = ""
   while !self.eof && !matched && clock_monotonic_us() < deadline {
     match r.wait(w, 100) {
       Ok(xs) => {
@@ -167,11 +177,47 @@ fn HubStream::pump_until(self : HubStream, w : World, timeout_ms : Int, keep_out
           }
         }
       }
-      Err(_) => break
+      Err(e) => { wait_failed = "reactor wait failed: " + e; break }
     }
   }
   r.close(w)
+  self.last_end = if matched { "matched" } else if wait_failed != "" { wait_failed } else if self.eof { "eof" } else { "deadline" }
   matched
+}
+
+// A view's stream ended as the hub ends one: its end read, every frame before it whole (none cut short or unreadable).
+fn hub_stream_ended_whole(st : HubStream) -> Bool {
+  st.eof && !st.frame_err && st.wire == ""
+}
+
+// What `hub_stream_ended_whole` takes for an end: a whole frame then the end, never a frame cut short by it.
+fn test_terminal_hub_stream_end_whole_or_cut(w : World) -> Result[Unit, String] {
+  let ends = fn(tail : String) -> Result[Bool, String] {
+    let (a, b) = match host_runtime::socketpair(true) {
+      Ok(p) => p
+      Err(e) => return Err("socketpair failed: " + e)
+    }
+    let whole = host_connects::encode_terminal_frame(host_connects::TERM_KIND_OUT, "0000:line\r\n")
+    let _ = tcp_write(w, a, "{\"opened\":true}\n" + whole + tail)
+    tcp_close(w, a)
+    let _ = tcp_set_nonblock(w, b, true)
+    let st = HubStream::new(b)
+    let _ = st.pump_until(w, 10000, 0, fn() -> Bool { false })
+    tcp_close(w, b)
+    if !st.eof || st.frames != 1 { return Err("stream not read to its end: " + st.diag()) }
+    Ok(hub_stream_ended_whole(st))
+  }
+  let second = host_connects::encode_terminal_frame(host_connects::TERM_KIND_OUT, "0001:line\r\n")
+  match ends("") {
+    Ok(true) => ()
+    Ok(false) => return Err("a whole frame then the end was not taken as an end")
+    Err(e) => return Err(e)
+  }
+  match ends(second.slice(0, 7)) {
+    Ok(false) => Ok(())
+    Ok(true) => Err("a frame cut short by the end (7 bytes of it) was taken as an end")
+    Err(e) => Err(e)
+  }
 }
 
 fn HubStream::wait_out(self : HubStream, w : World, needle : String, timeout_ms : Int) -> Bool {
@@ -216,6 +262,20 @@ fn HubStream::wait_state(self : HubStream, w : World, needle : String, timeout_m
   Some(hit)
 }
 
+// A new terminal's view answers once its runner said it is ready: the station gives the runner
+// `TERM_RUNNER_READY_MS`, then refuses (503) and ends the stream. A test waits for that answer (the first
+// state, or the stream's end) as long as the station may take, never a guess shorter than the station's own bound,
+// which a loaded machine starting a process outlasts.
+let HUB_OPEN_MS : Int = host_connects::TERM_RUNNER_READY_MS + 3000
+
+fn HubStream::wait_opened(self : HubStream, w : World, needle : String) -> Option[String] {
+  self.wait_state(w, needle, HUB_OPEN_MS)
+}
+
+fn hub_read_opened(w : World, fd : Int, needle : String) -> String {
+  hub_read_until(w, fd, needle, HUB_OPEN_MS / 100)
+}
+
 fn HubStream::diag(self : HubStream) -> String {
   let tail = if self.out_buf.length() > 120 {
     self.out_buf.slice(self.out_buf.length() - 120, self.out_buf.length())
@@ -227,13 +287,16 @@ fn HubStream::diag(self : HubStream) -> String {
   " frames=" + self.frames.to_string() +
   " out_bytes=" + self.out_bytes.to_string() +
   " wire_rem=" + self.wire.length().to_string() +
+  " screens=" + self.screens.to_string() +
+  " last_end=" + self.last_end +
+  " screen_max=" + self.screen_max.to_string() +
   " tail=" + tail
 }
 
 fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : String) -> Result[Unit, String] {
   let mut err_msg : Option[String] = None
   let offered_flag = AtomicInt::new(0) // starts stable (0)
-  let _ = host_connects::with_connects(w, base + "/hub_actor", "", fn(h : host_connects::ConnectsHandle) -> Unit {
+  let ran_connects_3 = host_connects::with_connects(w, base + "/hub_actor", "", fn(h : host_connects::ConnectsHandle) -> Unit {
     let listener = tcp_listen(w, "127.0.0.1", 0)
     if listener < 0 { err_msg = Some("tcp_listen failed"); return }
     let port = tcp_local_port(w, listener)
@@ -289,7 +352,7 @@ fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : Strin
       if fd1 < 0 { err_msg = Some("connect fd1 failed"); host_runtime::cancel(http_tok); return }
       let _ = tcp_write(w, fd1, stable_req)
       let _ = tcp_set_nonblock(w, fd1, true)
-      let rx1 = hub_read_until(w, fd1, "\"cols\":80", 30)
+      let rx1 = hub_read_opened(w, fd1, "\"cols\":80")
       let term_id = hub_extract_term_id(rx1)
       if term_id == "" || !rx1.contains("\"types\":true") {
         err_msg = Some("expected terminal id + types:true, got: " + rx1)
@@ -379,7 +442,7 @@ fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : Strin
             let _ = tcp_write(w, fd_other, stable_req)
             let _ = tcp_set_nonblock(w, fd_other, true)
             let s_other = HubStream::new(fd_other)
-            match s_other.wait_state(w, "\"types\":true", 2000) {
+            match s_other.wait_opened(w, "\"types\":true") {
               None => {
                 err_msg = Some("second terminal did not acquire typing control (" + s_other.diag() + ")")
               }
@@ -427,5 +490,9 @@ fn test_terminal_hub_channel_gate_spectate_and_reconnect(w : World, base : Strin
     h.end_all_terminals()
     tcp_close(w, listener)
   })
+  match ran_connects_3 {
+    Err(e) => return Err("with_connects failed: " + e)
+    Ok(_) => ()
+  }
   match err_msg { Some(m) => Err(m); None => Ok(()) }
 }

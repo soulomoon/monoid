@@ -12,6 +12,10 @@ type J = any;
 const get = (v: unknown, k: string): J => getU(v, k);
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
 
+import { hasAutoWhen } from "../looks.ts";
+
+export { canUpdateStation } from "../looks.ts";
+
 /// A station of the workspace as this view reads it: its address and name, whether it is up (and reached), and its own
 /// software as its overview lists it (db/schema.ts overviewSoftwareOf; undefined while none is read), and the version
 /// of it let be on a chat's notice of it (looks.ts stationUpdate's `version`, `<channel>:<latest>`; null none).
@@ -20,22 +24,27 @@ export type StationSoftware = { station: string; name: string; online: boolean; 
 /// Of each station `stations` (none where the viewer does not manage the workspace), the one waiting for a person to
 /// update it: a newer release out (`offered`), a build older than 7 days (`stale: true`, surfaced even when auto-update
 /// is on or a release was dismissed), its update under way (`updating`, how far where said) or one that failed
-/// (`failed`, what it said), shown till it is done. One that updates itself (自动更新 on) is omitted unless stale, as
-/// is one that cannot be updated from here (the desktop app's own station, a clone), or a non-stale version let be
-/// (不再提醒此版本); one away is none while nothing goes on (it cannot be updated till it is back), one away as it
-/// updates (its handover) kept. `canAuto`: its 自动更新 can be turned on from the dialog (`software.auto` {on: true}):
-/// up, saying it is off (a station that says nothing of it, or one stale with it on, not), and not overridden locally
-/// (the station refuses it then). `offered` counts what waits for a press (those offered or failed): the app's key shows
-/// while any is listed, its words say these.
+/// (`failed`, what it said), shown till it is done. One that updates itself (自动更新 on, or waiting on conditions of
+/// its own: looks.ts hasAutoWhen) is omitted unless stale, as is one that cannot be updated from here (the desktop
+/// app's own station, a clone), or a non-stale version let be (不再提醒此版本); one away is none while nothing goes on
+/// (it cannot be updated till it is back), one away as it updates (its handover) kept. `canAuto`: its 自动更新 can be
+/// turned on from the dialog (`software.auto` {on: true}): up, saying it is off (a station that says nothing of it, or
+/// one stale with it on, not), waiting on no conditions (turning it on would drop them) and not overridden locally (the
+/// station refuses it then). `offered` counts what waits for a press (those offered or failed): the app's key shows
+/// while any is listed. For a local build, show only restore progress here. Retry a failed restore in Settings.
 export function stationUpdates(stations: StationSoftware[], nowMs = 0): J {
   const items: J[] = [];
   for (const s of stations) {
     const u = s.software;
     if (!isObject(u) || get(u, "updatable") !== true) continue;
     const builtAt = get(u, "builtAt");
-    const stale = typeof builtAt === "number" && isBuildStale(builtAt, nowMs);
-    if (get(u, "auto") === true && !stale) continue;
-    const state = get(u, "state") === "updating" ? "updating" : get(u, "state") === "failed" ? "failed" : get(u, "newer") === true || stale ? "offered" : null;
+    const overridden = get(u, "overridden") === true;
+    const rawState = get(u, "state");
+    if (overridden && rawState !== "updating") continue;
+    const stale = !overridden && typeof builtAt === "number" && isBuildStale(builtAt, nowMs);
+    const waits = hasAutoWhen(u);
+    if (!overridden && (get(u, "auto") === true || waits) && !stale) continue;
+    const state = rawState === "updating" ? "updating" : rawState === "failed" ? "failed" : get(u, "newer") === true || stale ? "offered" : null;
     if (state === null || (!s.online && state !== "updating")) continue;
     if (state === "offered" && !stale && s.dismissed !== null && s.dismissed === `${str(get(u, "channel")) ?? ""}:${str(get(u, "latest")) ?? ""}`) continue;
     const from = str(get(u, "version"));
@@ -57,8 +66,8 @@ export function stationUpdates(stations: StationSoftware[], nowMs = 0): J {
       ...(detail !== null ? { detail } : {}),
       ...(stale ? { stale: true } : {}),
       ...(state === "updating" && typeof percent === "number" ? { percent: Math.max(0, Math.min(100, Math.round(percent))) } : {}),
-      canUpdate: s.online && state !== "updating",
-      canAuto: s.online && get(u, "auto") === false && get(u, "overridden") !== true,
+      canUpdate: s.online && !overridden && state !== "updating",
+      canAuto: s.online && !overridden && get(u, "auto") === false && !waits,
     });
   }
   const offered = items.filter((i) => i.state !== "updating").length;

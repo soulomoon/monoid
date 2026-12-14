@@ -1,0 +1,504 @@
+// The same subscriptions survive commits, misses and a change of address.
+import "base_codec"
+import "store"
+import "effect"
+import "protocol"
+import "sql"
+import "wire"
+
+fn page_test_sub(core : ClientCore, id : Int, name : String, station : String, thread : Int) -> Unit {
+  let _ = b6e1a_ct_wire(core, "{\"id\":" + id.to_string() + ",\"subscribe\":{\"topic\":\"" + name +
+    "\",\"station\":\"" + station + "\",\"thread\":" + thread.to_string() +
+    (if name == "imageNear" { ",\"path\":\"/w/k1/shot.png\"" } else { "" }) + "}}")
+}
+
+fn page_test_frame(core : ClientCore) -> Unit {
+  page_test_consume(core, core.drain_frame())
+}
+
+fn page_test_consume(core : ClientCore, batch : Array[CoreEvent]) -> Unit {
+  let t = ChatTally::new()
+  let s = StationTally::new()
+  for ev in batch {
+    if !core.tally_chat_event(t, ev) { let _ = core.tally_station_event(s, t, ev) }
+  }
+  let _ = core.station_tally_refresh(s, t, [])
+  let _ = core.touched_refresh()
+  for name in core.dirty_page_names() { let _ = core.refresh_dirty_pages(name) }
+}
+
+test "page dependencies: same station commits stay separate, plus a missed thread and a reused id" {
+  let rt = effect::Runtime::new()
+  let (core, _, _, station) = b6e1a_things_core(rt, [
+    (1, "{\"thread\":7,\"n\":1,\"kind\":\"message\",\"ts\":\"1.0\",\"authorKind\":\"person\",\"author\":\"me@example.com\",\"text\":\"hello\",\"at\":1000}"),
+  ], "page-deps")
+  let names = chat_page_topic_names()
+  for i in 0..<names.length() { page_test_sub(core, 10 + i, names[i], station, 7) }
+  page_test_sub(core, 14, "chatOutline", station, 8)
+  page_test_frame(core)
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  let row = fn(i : Int) -> Unit {
+    let data = "{\"id\":\"k2\",\"session\":\"k2\",\"thread\":8,\"title\":\"T" + i.to_string() + "\",\"lastActiveAt\":1000,\"said\":{}}"
+    tch_must(core.events.apply_sse_batch([wire::Event::{ id: None, name: "chat-shared", data }]) is sql::SqlResult::Ok(_), "row committed")
+  }
+  for i in 0..<70 { row(i) }
+  page_test_frame(core)
+  tch_must(work.get("sub/14") == Some(1), "missed thread read once at the end of the frame")
+  for i in 10..<14 { tch_must(!work.contains("sub/" + i.to_string()), "unrelated page " + i.to_string()) }
+  tch_must(!work.contains("history"), "no history for thread 7")
+  work.clear()
+  core.page_thread_changed(station, 7)
+  core.page_thread_changed(station, 7)
+  let _ = core.touched_refresh()
+  page_test_sub(core, 13, "imageNear", station, 9)
+  work.clear()
+  page_test_frame(core)
+  for i in 10..<13 { tch_must(work.get("sub/" + i.to_string()) == Some(1), "one read after coalescing") }
+  tch_must(!work.contains("sub/13"), "id reassigned before delivery")
+  work.clear()
+  core.refresh_subs_for_confirmed_key(OPS_WS, "chat:" + station + "/9")
+  tch_must(work.get("sub/13") == Some(1) && !work.contains("sub/10"), "confirmation targets the exact wait")
+  for i in 10..<15 { let _ = core.handle_request(protocol::CoreRequest::Unsubscribe(i.to_int64(), true, false)) }
+  let deps = core.chat_page_reads.deps
+  tch_must(deps.dirty.length() == 0 && deps.subscribers.length() == 0 && deps.by_source.length() == 0, "release all dependencies")
+  core.stop()
+}
+
+test "page dependencies: destination key follows a move and rebinds on return" {
+  let rt = effect::Runtime::new()
+  let (core, db) = th_core(rt, SimAccountDb::new(rt))
+  let origin = "ws-h/st1"
+  let dest = "ws-h/st2"
+  let work : Map[String, Int] = Map::new()
+  let record_move = fn(to : Option[store::MovedTo]) -> Unit {
+    tch_must(store::put_moved(db, origin, "sess-m", to) is sql::SqlResult::Ok(_), "move stored")
+    core.outbox.tell(CoreEvent::ChatsChanged(origin, ["thread:7"]))
+    page_test_frame(core)
+  }
+  page_test_sub(core, 60, "chatOutline", origin, 7)
+  core.chat_page_reads.work = Some(work)
+  record_move(Some(store::MovedTo::{ station: dest, thread: Some(7), there: Some(9), at: Some(1000L), came: false }))
+  tch_must(work.get("sub/60") == Some(1), "move read once")
+  let other = protocol::Topic::{ name: "chatOutline", params: [
+    ("station", base_codec::json_str(origin)), ("thread", base_codec::json_int(8)),
+  ] }
+  let _ = core.evaluate_view_topic(60L, other)
+  core.page_thread_changed(origin, 8)
+  core.page_thread_changed(dest, 7)
+  page_test_frame(core)
+  tch_must(work.get("sub/60") == Some(1), "a query with the same id is not a subscription")
+  core.page_thread_changed(dest, 9)
+  page_test_frame(core)
+  tch_must(work.get("sub/60") == Some(2), "destination heard")
+  record_move(None)
+  core.page_thread_changed(dest, 9)
+  page_test_frame(core)
+  tch_must(work.get("sub/60") == Some(3), "old destination released")
+  record_move(Some(store::MovedTo::{ station: "ws-x/st9", thread: Some(7), there: Some(9), at: Some(2000L), came: false }))
+  let _ = core.membership.latch_purge("ws-x", ["ws-x/st9"])
+  // A normal caller with two selectors must still see their disagreement,
+  // including when one of the destinations is currently unreadable.
+  match core.resolve_consistent_chat_target(origin, Some(7), Some("different-session")) {
+    Err(message) => tch_must(message.contains("chat_selector_mismatch"), "mismatching selectors")
+    Ok(_) => panic("revocation must not bypass selector consistency")
+  }
+  let _ = core.drain_pending_wire_events()
+  let _ = core.auth.bump_workspace("ws-x")
+  let said = b6e1a_ct_last_for(core, 60, "")
+  tch_must(said.contains("\"waiting\":true"), "revoked destination hidden immediately: " + said)
+  core.membership.clear_pending_purge("ws-x")
+  core.membership.clear_revoked("ws-x")
+  work.clear()
+  core.refresh_subs_for_confirmed_key("ws-x", "chat:ws-x/st9/9")
+  tch_must(work.get("sub/60") == Some(1), "destination restored by exact key")
+  let _ = core.membership.latch_purge("ws-h", [origin])
+  let _ = core.auth.bump_workspace("ws-h")
+  work.clear()
+  core.membership.clear_pending_purge("ws-h")
+  core.membership.clear_revoked("ws-h")
+  core.refresh_subs_for_confirmed_key("ws-h", "workspace:ws-h")
+  tch_must(work.get("sub/60") == Some(1), "origin restored by workspace")
+  core.stop()
+}
+
+test "page dependencies: a hidden page defers ordinary writes and re-anchors on confirmation" {
+  let rt = effect::Runtime::new()
+  let (core, _, _, st) = b6e1a_things_core(rt, [(1, "{\"n\":1,\"kind\":\"message\",\"thread\":7,\"ts\":\"1\",\"authorKind\":\"person\",\"author\":\"a@example.com\",\"text\":\"a\",\"at\":1000}")], "hidden-page")
+  page_test_sub(core, 19, "chatOutline", st, 7)
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  core.set_output_in_view(false)
+  core.page_thread_changed(st, 7)
+  page_test_frame(core)
+  tch_must(!work.contains("sub/19"), "normal refresh deferred")
+  let _ = core.drain_pending_wire_events()
+  core.refresh_subs_for_confirmed_key(OPS_WS, "chat:" + st + "/7")
+  let said = b6e1a_ct_last_for(core, 19, "")
+  tch_must(said.contains("\"value\":"), "confirmation returns a whole value: " + said)
+  core.set_output_in_view(true)
+  tch_must(work.get("sub/19") == Some(1), "no duplicate on showing")
+  core.stop()
+}
+
+test "page dependencies: a thread miss follows the first move, a changed middle hop and a broken cycle" {
+  let rt = effect::Runtime::new()
+  let (core, db) = th_core(rt, SimAccountDb::new(rt))
+  let a = "ws-h/st1"
+  let b = "ws-h/st2"
+  let c = "ws-h/st3"
+  let work : Map[String, Int] = Map::new()
+  let next = fn(st : String, source_th : Int, target_th : Int) -> store::MovedTo {
+    store::MovedTo::{ station: st, thread: Some(source_th), there: Some(target_th), at: Some(1000L), came: false }
+  }
+  let redirect = fn(at : String, to : Option[store::MovedTo]) -> Unit {
+    tch_must(core.keep_chat_move(at, "chain", to), "record hop")
+    core.refresh_chat_moves(at)
+    page_test_frame(core)
+  }
+  let _ = store::put_moved(db, b, "chain", Some(next(c, 9, 11)))
+  page_test_sub(core, 41, "chatOutline", a, 7)
+  core.chat_page_reads.work = Some(work)
+  let other = wire::Event::{ id: None, name: "chat-moved", data: "{\"session\":\"other\",\"station\":\"st2\",\"thread\":8,\"there\":10}" }
+  tch_must(core.events.apply_sse_batch([other]) is sql::SqlResult::Ok(_), "unrelated move committed")
+  page_test_frame(core)
+  tch_must(!work.contains("sub/41"), "other move leaves the missed thread alone")
+  let told = wire::Event::{ id: None, name: "chat-moved", data: "{\"session\":\"chain\",\"station\":\"st2\",\"thread\":7,\"there\":9}" }
+  tch_must(core.events.apply_sse_batch([told]) is sql::SqlResult::Ok(_), "real move committed")
+  page_test_frame(core)
+  let deps = core.chat_page_reads.deps
+  tch_must(work.get("sub/41") == Some(1) && deps.by_source.contains(chat_thread_key(c, 11)), "miss now resolves through B")
+  redirect(b, None)
+  tch_must(work.get("sub/41") == Some(2) && !deps.by_source.contains(chat_thread_key(c, 11)), "withdrawal at B drops C")
+  core.page_thread_changed(c, 11)
+  page_test_frame(core)
+  tch_must(work.get("sub/41") == Some(2), "C no longer wakes A")
+  redirect(b, Some(next(a, 9, 7)))
+  tch_must(work.get("sub/41") == Some(3) && deps.by_source.contains(page_session(b, "chain")), "cycle keeps the edge that can break it")
+  redirect(b, Some(next(c, 9, 11)))
+  tch_must(work.get("sub/41") == Some(4) && deps.by_source.contains(chat_thread_key(c, 11)), "broken cycle resolves")
+  core.stop()
+}
+
+fn page_test_full(core : ClientCore, id : Int64) -> base_codec::Json {
+  let topic = match core.router.active_sub_topic(id) { Some(t) => t; None => panic("missing subscription") }
+  let full = match core.evaluate_view_topic(999L, topic) {
+    Some(protocol::CoreEvent::Value(_, v, _)) => v
+    _ => panic("expected a full projection")
+  }
+  let sent = match core.router.active_sub_value(id) { Some(v) => v; None => panic("no current page value") }
+  tch_must(protocol::json_equal(sent, full), "subscription matches full projection: " + base_codec::json_stringify(sent))
+  full
+}
+
+fn page_test_seed(rt : effect::Runtime, name : String) -> (ClientCore, SimAccountDb, String) {
+  let (core, sim, _, st) = b6e1a_things_core(rt, [
+    (1, "{\"n\":1,\"kind\":\"message\",\"thread\":7,\"ts\":\"1\",\"authorKind\":\"person\",\"author\":\"a@example.com\",\"text\":\"a\",\"at\":1000}"),
+  ], name)
+  (core, sim, st)
+}
+
+test "page dependencies: progress and Slack apps do not invalidate chat pages" {
+  let (core, _, st) = page_test_seed(effect::Runtime::new(), "page-overlay")
+  let names = chat_page_topic_names()
+  for i in 0..<names.length() { page_test_sub(core, 10 + i, names[i], st, 7) }
+  page_test_frame(core)
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  for kind in ["history_catching", "slackApp", "overview", "draft", "chat.send", "chat.open"] {
+    for target in ["", "thread:7"] {
+      core.outbox.tell(CoreEvent::OverlayApplied(st, target, kind))
+      page_test_frame(core)
+      tch_must(work.length() == 0, "no page work for " + kind + "/" + target)
+    }
+  }
+  core.outbox.tell(CoreEvent::OverlayApplied(st, "", "history_threads"))
+  page_test_frame(core)
+  for i in 10..<14 { tch_must(work.get("sub/" + i.to_string()) == Some(1), "thread summaries can advance last") }
+  work.clear()
+  core.outbox.tell(CoreEvent::OverlayApplied(st, "thread:?", "chat_window"))
+  page_test_frame(core)
+  tch_must(work.get("fallback") == Some(1) && work.get("sub/10") == Some(1), "count unknown chat target")
+  core.stop()
+}
+
+test "page dependencies: F2a quiet continuation publishes its thread once" {
+  let rt = effect::Runtime::new()
+  let st = "ws/s1"
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      tch_must(path.starts_with("/threads/7/entries?after=1"), "expected the quiet continuation " + path)
+      k(effect::Exit::Succeeded(HttpReply::{
+        status: 200, headers: [("content-type", "application/json")],
+        body: base_codec::json_stringify(b6c2a_cor_entries_range_body(7, 2, 3, 3)).to_bytes(),
+      }))
+    },
+    stream_k: fn(_p, _h, _chunk, _k) -> Unit {},
+  }
+  let (core, db, _) = b6c2a_cor_setup_core(rt, "page-quiet", st, tr)
+  b6c2a_cor_seed_entries(db, st, 7, 1, 1)
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(7, 3, 1, 2)])
+  page_test_sub(core, 11, "chatOutline", st, 7)
+  page_test_sub(core, 12, "chatOutline", st, 8)
+  page_test_frame(core)
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  let slot = core.chat_open_slot_for(st, 7)
+  let done = [false]
+  core.run_f2a_continuation_k(st, 7, core.account_epoch, slot.slot_id, "ws", core.auth.workspace_auth_gen("ws"), 0, fn() -> Unit { done[0] = true })
+  let _ = rt.run_ready()
+  tch_must(done[0] && core.held_entry_max_n(st, 7) == 3, "quiet entries committed")
+  page_test_frame(core)
+  tch_must(work.get("sub/11") == Some(1) && !work.contains("sub/12"), "only the continued thread")
+  let _ = page_test_full(core, 11L)
+  core.stop()
+}
+
+fn page_test_message(st : String, th : Int) -> OutboxMessage {
+  let n = th.to_string()
+  OutboxMessage::{
+    station: st, thread: th, id: "local-" + n, client_key: "send-" + n, author: "a@example.com", text: "upload",
+    created_at: 1000L, state: "sending", seq: None, final_failed: false, unreached: false, error: None,
+    raw_json: b6e1a_ct_parse("{\"id\":\"local-" + n + "\",\"clientKey\":\"send-" + n +
+      "\",\"text\":\"upload\",\"createdAt\":1000,\"attachments\":[{\"name\":\"shot.png\",\"path\":\"/w/k1/shot.png\",\"size\":1024}],\"uploads\":[{\"id\":\"pic" + n + "\",\"name\":\"shot.png\",\"size\":1024}]}"),
+  }
+}
+
+test "page dependencies: upload and refused send use their outbox thread" {
+  let rt = effect::Runtime::new()
+  let (core, _, st) = page_test_seed(rt, "page-outbox")
+  let box = core.local_outbox
+  for th in [7, 8] {
+    let _ = box.queue_message(page_test_message(st, th))
+    box.upload_changed("pic" + th.to_string(), [("sent", base_codec::json_int(1))])
+  }
+  let _ = b6e1a_ct_wire(core, "{\"id\":51,\"subscribe\":{\"topic\":\"imageNear\",\"station\":\"" + st + "\",\"thread\":7,\"path\":\"/w/k1/shot.png\",\"at\":\"o:local-7/f\"}}")
+  page_test_sub(core, 52, "chatOutline", st, 7)
+  page_test_frame(core)
+  let initial = page_test_full(core, 51L)
+  tch_must(cj_num_opt(initial, "count") == Some(1) && cj_num_opt(initial, "index") == Some(0), "outbox attachment is under the displayed id: " + base_codec::json_stringify(initial))
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  for th in [8, 7] {
+    box.upload_changed("pic" + th.to_string(), [("width", base_codec::json_int(640)), ("height", base_codec::json_int(480))])
+    page_test_frame(core)
+    let expected = if th == 7 { Some(1) } else { None }
+    tch_must(work.get("sub/51") == expected && !work.contains("sub/52"), "upload targets only its image page " + th.to_string())
+    let _ = page_test_full(core, 51L)
+    work.clear()
+    let msg = box.queued_messages.values()[th - 7]
+    box.keep_refused_send(rt, msg, 400, "{}".to_bytes())
+    tch_must(core.refresh_dirty_pages("imageNear").length() == 0, "failure state alone leaves the image projection unchanged")
+    page_test_frame(core)
+    tch_must(msg.state == "failed" && msg.final_failed, "refusal kept")
+    tch_must(work.get("sub/51") == expected && !work.contains("sub/52"), "failure targets only its image page " + th.to_string())
+    let _ = page_test_full(core, 51L)
+    work.clear()
+    tch_must(box.discard_message(rt, st, th, msg.id) is Ok(_), "discard refused message by its displayed id")
+    page_test_frame(core)
+    tch_must(work.get("sub/51") == expected && !work.contains("sub/52"), "discard targets the same thread")
+    let count = if th == 7 { 0 } else { 1 }
+    tch_must(cj_num_opt(page_test_full(core, 51L), "count") == Some(count), "only the matching discard removes the image")
+    work.clear()
+  }
+  core.stop()
+}
+
+test "page dependencies: a revoked workspace and a pending purge wake only the blocked selectors" {
+  let rt = effect::Runtime::new()
+  let (core, _, st) = page_test_seed(rt, "page-restore")
+  core.local_outbox.set_online(false)
+  tch_must(core.local_outbox.create_pending_chat(rt, "new:pending", "T", 1000L, station=Some(st)) is sql::SqlResult::Ok(_), "pending chat created")
+  page_test_frame(core)
+  let _ = core.membership.latch_purge(CH_WS, [st])
+  core.membership.clear_revoked(CH_WS)
+  tch_must(!core.can_read_station(st), "purge alone blocks the station")
+  page_test_sub(core, 71, "chatOutline", st, 7)
+  page_test_sub(core, 72, "chatOutline", "other/st2", 7)
+  for key in ["k1", "new:pending"] {
+    let id = if key == "k1" { "73" } else { "74" }
+    let got = b6e1a_ct_wire(core, "{\"id\":" + id + ",\"subscribe\":{\"topic\":\"imageNear\",\"station\":\"" + st + "\",\"session\":\"" + key + "\",\"path\":\"a.png\"}}")
+    tch_must(got.contains("\"waiting\":true"), "unreadable " + key + ": " + got)
+  }
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  core.membership.clear_pending_purge(CH_WS)
+  core.refresh_subs_for_confirmed_key(CH_WS, "chat:" + st + "/7")
+  tch_must(work.get("sub/71") == Some(1) && !work.contains("sub/72") && !work.contains("sub/73"), "only exact blocked thread wakes")
+  let _ = page_test_full(core, 71L)
+  core.refresh_subs_for_confirmed_key(CH_WS, "workspace:" + CH_WS)
+  tch_must(work.get("sub/73") == Some(1) && work.get("sub/74") == Some(1) && !work.contains("sub/72"), "workspace restores pending and by-session")
+  tch_must(work.get("sub/71") == Some(1), "a readable outline does not depend on the workspace record")
+  let _ = page_test_full(core, 73L)
+  let _ = page_test_full(core, 74L)
+  let _ = core.membership.latch_purge(CH_WS, [st])
+  core.membership.clear_pending_purge(CH_WS)
+  let _ = core.auth.bump_workspace(CH_WS)
+  tch_must(!core.can_read_station(st) && core.router.active_sub_value(71L).is_none(), "revocation clears old projection")
+  core.membership.clear_revoked(CH_WS)
+  work.clear()
+  core.memberships_workspace_committed(CH_WS)
+  page_test_frame(core)
+  tch_must(work.get("sub/71") == Some(1) && !work.contains("sub/72"), "only the restored workspace wakes")
+  let _ = page_test_full(core, 71L)
+  core.stop()
+}
+
+test "page dependencies: a bare selector listens at its unique owner, never at an ambiguous fallback" {
+  let (core, _, st) = page_test_seed(effect::Runtime::new(), "page-canon")
+  let _ = core.membership.bind_station(CH_WS, "st1")
+  page_test_sub(core, 21, "chatOutline", "st1", 7)
+  page_test_sub(core, 22, "chatOutline", st, 7)
+  let bare = page_test_full(core, 21L)
+  tch_must(protocol::json_equal(bare, page_test_full(core, 22L)), "bare and qualified read the same station")
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  core.refresh_subs_for_confirmed_key(CH_WS, "chat:" + st + "/7")
+  core.refresh_subs_for_confirmed_key(CH_WS, "chat:st1/7")
+  tch_must(work.get("sub/21") == Some(2) && work.get("sub/22") == Some(2), "both confirmed spellings reach both readers")
+  let _ = core.membership.bind_station("other", "st1")
+  tch_must(!core.can_read_station("st1"), "ambiguous bare station")
+  page_test_sub(core, 23, "chatOutline", "st1", 7)
+  tch_must(core.router.active_sub_value(23L).is_none(), "no data at the default station")
+  work.clear()
+  core.page_thread_changed(st, 7)
+  page_test_frame(core)
+  tch_must(!work.contains("sub/23"), "ambiguous selector did not bind to default")
+  core.stop()
+}
+
+test "page dependencies: a hidden whole refresh waits and catches up with the full projection" {
+  let (core, sim, st) = page_test_seed(effect::Runtime::new(), "page-hidden")
+  page_test_sub(core, 31, "chatOutline", st, 7)
+  let first = page_test_full(core, 31L)
+  core.set_output_in_view(false)
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  sim.threads.set(st + ":7", "{\"id\":7,\"session\":\"k1\",\"first\":1,\"last\":2}")
+  sim.put_entry_row(st, 7, 2, "{\"n\":2,\"kind\":\"message\",\"thread\":7,\"ts\":\"2\",\"authorKind\":\"person\",\"author\":\"b@example.com\",\"text\":\"b\",\"at\":2000}")
+  core.refresh_removed_chat_pages(st, [7])
+  page_test_frame(core)
+  tch_must(!work.contains("sub/31"), "no projection while hidden")
+  core.set_output_in_view(true)
+  tch_must(work.get("sub/31") == Some(1), "one deferred projection")
+  tch_must(!protocol::json_equal(first, page_test_full(core, 31L)), "page caught up on showing")
+  core.stop()
+}
+
+test "page dependencies: only multiple matches are ordered, by router position" {
+  let (core, _, st) = page_test_seed(effect::Runtime::new(), "page-order")
+  for id in [82, 17, 3] { page_test_sub(core, id, "chatOutline", st, 7) }
+  page_test_sub(core, 29, "chatLetters", st, 7)
+  page_test_sub(core, 4, "chatOutline", st, 8)
+  page_test_frame(core)
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  let tick = [0L]
+  core.set_spent_clock_us(Some(fn() -> Int64 { tick[0] = tick[0] + 1L; tick[0] }))
+  let read = fn(name : String) -> Array[Int64] {
+    let ids : Array[Int64] = []
+    for pair in core.refresh_dirty_pages(name) {
+      match pair.1 {
+        protocol::CoreEvent::Value(id, _, _) => ids.push(id)
+        _ => panic("a forced page sends its value")
+      }
+    }
+    ids
+  }
+  core.page_thread_changed(st, 7, whole=true)
+  tch_must(read("imageNear").length() == 0 && read("chatLetters") == [29L], "zero or one match")
+  tch_must(!work.contains("ordered") && core.spent_part_us("page.order") == 0L, "no sort or timer for zero and one")
+  tch_must(read("chatOutline") == [82L, 17L, 3L], "original order")
+  tch_must(work.get("ordered") == Some(3) && core.spent_part_us("page.order") == 1L, "only the three hits were sorted")
+  page_test_sub(core, 17, "chatOutline", st, 7)
+  core.page_thread_changed(st, 7, whole=true)
+  tch_must(read("") == [82L, 17L, 3L, 29L], "direct replacement keeps position")
+  let _ = core.handle_request(protocol::CoreRequest::Unsubscribe(82L, true, false))
+  page_test_sub(core, 82, "chatOutline", st, 7)
+  core.page_thread_changed(st, 7, whole=true)
+  tch_must(read("") == [17L, 3L, 29L, 82L], "resubscribe appends, unrelated thread stays out")
+  core.stop()
+}
+
+test "page dependencies: a completed picture is visible before its message POST returns" {
+  page_uploaded("shot.png", false)
+}
+
+test "page dependencies: a text upload or a late upload after take-back leaves images alone" {
+  page_uploaded("notes.txt", false)
+  page_uploaded("shot.png", true)
+}
+
+fn page_uploaded(name : String, take_back : Bool) -> Unit {
+  let rt = effect::Runtime::new()
+  let (core, _, net, st) = b6e1a_things_core(rt, [
+    (1, "{\"n\":1,\"kind\":\"message\",\"thread\":7,\"ts\":\"1\",\"authorKind\":\"person\",\"author\":\"a@example.com\",\"text\":\"a\",\"at\":1000}"),
+  ], "page-upload")
+  let _ = core.handle_wire("{\"id\":80,\"call\":\"composer.add\",\"params\":{\"key\":\"" + st + ":k1\",\"station\":\"" + st + "\",\"files\":[{\"id\":\"photo\",\"name\":\"" + name + "\",\"size\":3,\"blob\":{\"hostBytes\":[0,3]}}]}}", bytes=Some("abc".to_bytes()))
+  let _ = rt.run_ready()
+  let _ = b6e1a_ct_wire(core, "{\"id\":81,\"call\":\"chat.send\",\"params\":{\"station\":\"" + st + "\",\"thread\":7,\"text\":\"with file\",\"uploads\":[{\"id\":\"photo\",\"name\":\"" + name + "\",\"size\":3}]}}")
+  let _ = rt.run_ready()
+  tch_must(core.local_outbox.queued_messages.length() == 1 && net.count("POST", "/threads/7/messages") == 0, "send waits for the upload")
+  // All bytes have gone. Consume the progress update before the station
+  // answers with the file, so that it cannot hide a missing notification.
+  core.composer_went("photo", 3L)
+  page_test_sub(core, 82, "imageNear", st, 7)
+  page_test_sub(core, 83, "imageNear", st, 8)
+  page_test_sub(core, 84, "chatOutline", st, 7)
+  page_test_frame(core)
+  if take_back {
+    let box = core.local_outbox
+    tch_must(box.discard_message(rt, st, 7, box.queued_messages.values()[0].id) is Ok(_), "take back before upload finishes")
+    let _ = rt.run_ready()
+    page_test_frame(core)
+  }
+  let before = page_test_full(core, 82L)
+  tch_must(cj_num_opt(before, "count") == Some(0), "no available image before upload")
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  fc_answer(net, "POST", "/uploads/parts?", 200, "{\"have\":3,\"file\":{\"name\":\"" + name + "\",\"path\":\"/w/k1/" + name + "\",\"size\":3}}")
+  let _ = rt.run_ready()
+  if take_back {
+    tch_must(net.count("POST", "/threads/7/messages") == 0, "no delivery after take-back")
+  } else {
+    tch_must(net.body_of("POST", "/threads/7/messages").contains("/w/k1/" + name), "message POST still pending with the new file")
+  }
+  page_test_frame(core)
+  let picture = name == "shot.png" && !take_back
+  tch_must(!work.contains("sub/83") && !work.contains("sub/84"), "no unrelated reader")
+  if picture {
+    let view = match core.page_chat_view(999L, st, 7) { Some(v) => v; None => panic("missing chat") }
+    let outbox = match base_codec::json_get(view, "outbox") { Some(v) => v; None => panic("missing outbox") }
+    tch_must(base_codec::json_stringify(outbox).contains("\"owner\":\"k1\""), "chat draws an owned picture")
+    tch_must(work.get("sub/82") == Some(1), "completed upload refreshes its image reader")
+  } else {
+    tch_must(!work.contains("sub/82"), "text or withdrawn file does not wake an image reader")
+  }
+  let after = page_test_full(core, 82L)
+  if picture {
+    tch_must(cj_num_opt(after, "count") == Some(1) && cj_num_opt(after, "index") == Some(0), "new attachment before POST response: " + base_codec::json_stringify(after))
+  } else {
+    tch_must(protocol::json_equal(before, after), "image projection unchanged")
+  }
+  core.stop()
+}
+
+test "page dependencies: a completed inline text upload leaves images alone" {
+  let rt = effect::Runtime::new()
+  let net = AgStation::new()
+  let core = ag_core(rt, SimAccountDb::new(rt), net, "agy", true)
+  ag_send(core, 1, "hello world")
+  let _ = rt.run_ready()
+  page_test_sub(core, 82, "imageNear", ch_st("st1"), 4)
+  page_test_sub(core, 83, "imageNear", ch_st("st1"), 5)
+  page_test_frame(core)
+  let work : Map[String, Int] = Map::new()
+  core.chat_page_reads.work = Some(work)
+  net.answer("POST", "/uploads/parts?id=", 200, "{\"have\":11,\"file\":" + AG_FILE + "}")
+  let _ = rt.run_ready()
+  let (_, body) = net.waiting("POST", "/threads/4/messages")
+  tch_must(body.contains(AG_PATH), "inline upload posted")
+  page_test_frame(core)
+  tch_must(!work.contains("sub/82") && !work.contains("sub/83"), "inline text is hidden from imageNear")
+  core.stop()
+}

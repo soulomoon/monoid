@@ -74,14 +74,15 @@ test("a chain that did not move: its two stations ask each other no lock.*, lock
   assert.equal(personChainsOf(b).every().length, 0);
 });
 
-test("a chain turned off that did not move: its `disable` is not offered between stations either, but its people's logs are kept level again as in any workspace without safe mode", async () => {
+test("a chain turned off that did not move: its `disable` is not offered between stations either, nor its people's logs, which the control plane keeps level as in any workspace without safe mode", async () => {
   const chain = twoStations(false);
   const a = stationOf(S0, [...chain, after("disable", {}, signers[0]!)(chain.at(-1)!)]);
   const b = stationOf(S1, chain);
   assert.equal(a.chain(), null, "off at a");
   assert.notEqual(a.lockOff(), null);
   assert.equal(a.cloudLevel(null), true, "the chain: the control plane's");
-  assert.equal(a.cloudLevel(null, false), false, "the persons' logs: the stations'");
+  assert.equal(a.cloudLevel(null, false), false, "the bodies: the stations'");
+  assert.equal(a.personCloudLevel(null), true, "the persons' logs: the control plane's");
   const ab = wire(b, S0);
   const stop = followLock(a, ab.call, noTimer);
   await turns();
@@ -92,7 +93,15 @@ test("a chain turned off that did not move: its `disable` is not offered between
   const stopPersons = followPersons(a, personChainsOf(a), async (_p, _ws, request: any) => (persons.push(request.method), request.method === "lock.person.kept" ? { logs: {} } : { hashes: [] }), noTimer);
   await turns();
   stopPersons();
-  assert.ok(persons.includes("lock.person.kept"), `asked of the persons' logs: ${persons.join(",")}`);
+  assert.deepEqual(persons, [], "nothing asked of the persons' logs");
+  // On another control plane the persons' logs are the stations' to keep level, as before.
+  const c = stationOf(S0, [...chain, after("disable", {}, signers[0]!)(chain.at(-1)!)], [], { provider: "comma" });
+  assert.equal(c.personCloudLevel(null), false);
+  const commaAsked: string[] = [];
+  const stopComma = followPersons(c, personChainsOf(c), async (_p, _ws, request: any) => (commaAsked.push(request.method), request.method === "lock.person.kept" ? { logs: {} } : { hashes: [] }), noTimer);
+  await turns();
+  stopComma();
+  assert.ok(commaAsked.includes("lock.person.kept"), `asked of the persons' logs: ${commaAsked.join(",")}`);
 });
 
 test("a station of a chain that did not move takes nothing of it from another: lock.put and lock.offer refused (a station past the cloud's cap, a fork), its chain, aside and file as they were; asked, it says nothing", async () => {
@@ -151,11 +160,50 @@ test("nor a person's log or a body: lock.person.put and lock.person.offer refuse
   const endpoint = key(901).hex;
   const laptop = { viewer: { sub: SUB.bob, email: "bob@x", name: "bob", role: "member", workspace: WS, device: endpoint, lockDevice: { base: bases[1]!.hex, proof: bases[1]!.sign(endpointBytes(WS, endpoint)) } }, exp: NOW + 86400, iat: NOW, sid: "s" };
   assert.doesNotThrow(() => inLock(target, laptop as never, "member", endpoint));
-  // A workspace with no lock at all: the persons' logs are the stations' to keep level, as before.
+  // A workspace with no lock at all on still.fail's plane: the persons' logs are the control plane's too, refused unread.
   const open = stationOf(S0, null);
   assert.equal(open.cloudLevel(null), false);
   assert.equal(open.cloudLevel(null, false), false);
-  assert.equal((answerLock(open, { method: "lock.person.offer", genesis: entryHash(longer[0]!), entries: longer }, WS, S1.hex) as { taken: number }).taken, longer.length);
+  assert.equal(open.personCloudLevel(null), true);
+  assert.throws(() => answerLock(open, { method: "lock.person.offer", genesis: entryHash(longer[0]!), entries: longer }, WS, S1.hex), (e: Error) => e.message === CLOUD_LEVEL);
+  assert.equal(personChainsOf(open).every().length, 0);
+  // On another control plane, the stations' to keep level, as before.
+  const comma = stationOf(S0, null, [], { provider: "comma" });
+  assert.equal(comma.personCloudLevel(null), false);
+  assert.equal((answerLock(comma, { method: "lock.person.offer", genesis: entryHash(longer[0]!), entries: longer }, WS, S1.hex) as { taken: number }).taken, longer.length);
+});
+
+test("a workspace that never turned safe mode on, on still.fail's plane: its stations pass each other no lock.person.* at all, and a fork offered by one is refused unread, the logs and their file as they were", async () => {
+  // Two stations without any workspace lock, each keeping bob's log, one of them a fork the other does not keep.
+  const mine = bobLog(["phone"]);
+  const fork = bobLog(["phone", "laptop.remove"]);
+  const a = stationOf(S0, null, [fork]);
+  const b = stationOf(S1, null, [mine]);
+  for (const c of [a, b]) {
+    assert.equal(c.chain(), null);
+    assert.equal(c.cloudLevel(null), false);
+    assert.equal(c.personCloudLevel(null), true);
+  }
+  const ab = wire(b, S0), ba = wire(a, S1);
+  const stops = [followPersons(a, personChainsOf(a), ab.call, noTimer), followPersons(b, personChainsOf(b), ba.call, noTimer)];
+  await turns();
+  personChainsOf(a).take(entryHash(fork[0]!), SUB.bob, bobLog(["phone", "laptop.remove", "web"]), WS, true);
+  await turns();
+  for (const stop of stops) stop();
+  assert.deepEqual([...ab.asked, ...ba.asked], [], "not one lock.person.* between them");
+  const chains = personChainsOf(b);
+  await chains.written();
+  const file = join(b.data, "mesh", "person-chains.json");
+  const before = { kept: JSON.stringify(chains.every()), disk: readFileSync(file, "utf8") };
+  const remote: any = { handle: async () => assert.fail("never handed on"), handleOutside: async () => assert.fail("not an outsider"), hearsOutside: () => false };
+  const ask = (request: unknown) => answerPeerRequest(b, remote, undefined, S0.hex, WS, request);
+  for (const request of [
+    { method: "lock.person.put", chain: fork },
+    { method: "lock.person.offer", genesis: entryHash(fork[0]!), entries: fork },
+  ]) await assert.rejects(ask(request), (e: Error) => e.message === CLOUD_LEVEL, request.method);
+  assert.deepEqual(await ask({ method: "lock.person.kept" }), { logs: {} }, "and says none of its own");
+  await chains.written();
+  assert.deepEqual({ kept: JSON.stringify(chains.every()), disk: readFileSync(file, "utf8") }, before, "kept and on disk as they were");
 });
 
 test("a chain that moved is kept level between its stations as before: the chain's entries, its people's logs and its bodies both ways", async () => {

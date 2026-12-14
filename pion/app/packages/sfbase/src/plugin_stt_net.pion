@@ -1,0 +1,200 @@
+import "effect"
+import "plugin_proto" as proto
+import "shell"
+
+// The network a speech-to-text provider on this device reaches (plugin_stt_host.pion's `SttNet`), over the shell's
+// own operations (`client/shell` net.rs): a name resolved once (`dns.resolve`), every request and socket connected to
+// the address the host checked (`entry`: TLS and `Host` the URL's own, nothing resolving the name again), redirects
+// never followed (`redirect: "manual"`: the plugin is handed the answer as it came), an answer's body read a piece
+// at a time and refused once past `MAX_HTTP_BODY` (its stream closed, nothing more read), a socket's messages read one at
+// a time and handed to the host as they come (a binary one's bytes as they are), its end told once.
+
+///|
+/// How long a request's head, and an opening socket, may take.
+pub let stt_net_within_ms : Int64 = 15000L
+
+///|
+fn sn_port(url : String) -> Result[Int, String] {
+  match proto::parse_url(url) {
+    Ok(u) => Ok(u.port)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+fn sn_failed(e : effect::EffectError) -> String {
+  match e {
+    effect::EffectError::Custom(why) => why
+    _ => "the network failed"
+  }
+}
+
+///|
+/// Runs `go` in a task of the shell's runtime (where its operations are asked), done as its answer is handed on.
+fn sn_task(sh : shell::Shell, go : (() -> Unit) -> Unit) -> Unit {
+  let _ = sh.rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit { go(fn() { fk(effect::Exit::Succeeded(())) }) })
+}
+
+///|
+fn sn_headers(hs : Array[proto::Header]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for h in hs {
+    out.push((h.name, h.value))
+  }
+  out
+}
+
+///|
+/// Reads socket `id` until it ends, each message handed to `frame` (`(id, text or bytes, binary)`), its end to
+/// `dropped` once.
+fn sn_read(sh : shell::Shell, id : Int64, frame : (Int64, String, Bool) -> Unit, dropped : (Int64) -> Unit) -> Unit {
+  sn_task(sh, fn(end) { sn_next(sh, id, frame, dropped, end) })
+}
+
+///|
+fn sn_next(sh : shell::Shell, id : Int64, frame : (Int64, String, Bool) -> Unit, dropped : (Int64) -> Unit, end : () -> Unit) -> Unit {
+  sh.ws_next_k(id, fn(ex : effect::Exit[shell::WsMessage]) -> Unit {
+    end()
+    match ex {
+      effect::Exit::Succeeded(shell::WsMessage::Text(t)) => {
+        frame(id, t, false)
+        sn_read(sh, id, frame, dropped)
+      }
+      effect::Exit::Succeeded(shell::WsMessage::Binary(b)) => {
+        frame(id, b.to_string(), true)
+        sn_read(sh, id, frame, dropped)
+      }
+      effect::Exit::Succeeded(shell::WsMessage::Ping) | effect::Exit::Succeeded(shell::WsMessage::Pong) => sn_read(sh, id, frame, dropped)
+      _ => dropped(id)
+    }
+  })
+}
+
+///|
+/// An answer's body as it is read, a piece at a time, held to what a plugin may be handed (`MAX_HTTP_BODY`).
+struct SnBody {
+  id : Int64
+  status : Int
+  headers : Array[proto::Header]
+  chunks : Array[Bytes]
+  mut size : Int
+  done : (Result[(Int, Array[proto::Header], String), String]) -> Unit
+}
+
+///|
+fn sn_body(sh : shell::Shell, b : SnBody) -> Unit {
+  sn_task(sh, fn(end) { sn_body_next(sh, b, end) })
+}
+
+///|
+/// The next piece of `b`'s body: past the bound the stream is closed and the answer refused (never cut), at its end
+/// closed and handed on whole, each piece within `stt_net_within_ms` of the last.
+fn sn_body_next(sh : shell::Shell, b : SnBody, end : () -> Unit) -> Unit {
+  sh.stream_read_k(b.id, fn(ex : effect::Exit[Option[Bytes]]) -> Unit {
+    end()
+    match ex {
+      effect::Exit::Succeeded(Some(chunk)) => {
+        if b.size + chunk.length() > proto::MAX_HTTP_BODY {
+          sh.stream_close(b.id)
+          (b.done)(Err("the answer is larger than " + proto::MAX_HTTP_BODY.to_string() + " bytes"))
+          return
+        }
+        b.chunks.push(chunk)
+        b.size = b.size + chunk.length()
+        sn_body(sh, b)
+      }
+      effect::Exit::Succeeded(None) => {
+        sh.stream_close(b.id)
+        let body = Bytes::new(b.size)
+        let mut at = 0
+        for c in b.chunks {
+          for i in 0..<c.length() {
+            body[at + i] = c[i]
+          }
+          at += c.length()
+        }
+        (b.done)(Ok((b.status, b.headers, body.to_string())))
+      }
+      effect::Exit::Failed(e) => {
+        sh.stream_close(b.id)
+        (b.done)(Err(sn_failed(e)))
+      }
+      effect::Exit::Interrupted => {
+        sh.stream_close(b.id)
+        (b.done)(Err("the request was stopped"))
+      }
+    }
+  }, stall_ms=Some(stt_net_within_ms))
+}
+
+///|
+/// The shell's network as a provider's host reaches it; what a socket reads goes to `frame` and its end to `dropped`
+/// (the host's `ws_frame` and `ws_dropped`).
+pub fn stt_net_of_shell(sh : shell::Shell, frame : (Int64, String, Bool) -> Unit, dropped : (Int64) -> Unit) -> SttNet {
+  SttNet::{
+    resolve: fn(host, done) {
+      sn_task(sh, fn(end) {
+        sh.dns_resolve_k(host, fn(ex : effect::Exit[Array[String]]) -> Unit {
+          end()
+          match ex {
+            effect::Exit::Succeeded(ips) => done(Ok(ips))
+            effect::Exit::Failed(e) => done(Err(sn_failed(e)))
+            effect::Exit::Interrupted => done(Err("the lookup was stopped"))
+          }
+        }, timeout_ms=Some(3000L))
+      })
+    },
+    http: fn(req, done) {
+      let port = match sn_port(req.url) {
+        Ok(p) => p
+        Err(e) => return done(Err(e))
+      }
+      sn_task(sh, fn(end) {
+        sh.stream_open_k(req.method, req.url, sn_headers(req.headers), if req.body.length() > 0 { Some(req.body.to_bytes()) } else { None }, fn(ex : effect::Exit[shell::StreamHead]) -> Unit {
+          end()
+          match ex {
+            effect::Exit::Succeeded(head) => {
+              let hs : Array[proto::Header] = []
+              for h in head.headers {
+                hs.push(proto::Header::{ name: h.0, value: h.1 })
+              }
+              sn_body(sh, SnBody::{ id: head.id, status: head.status, headers: hs, chunks: [], size: 0, done })
+            }
+            effect::Exit::Failed(e) => done(Err(sn_failed(e)))
+            effect::Exit::Interrupted => done(Err("the request was stopped"))
+          }
+        }, timeout_ms=Some(stt_net_within_ms), redirect=Some("manual"), entry=Some((req.pinned_ip, port)))
+      })
+    },
+    ws_open: fn(url, ip, hs, done) {
+      let port = match sn_port(url) {
+        Ok(p) => p
+        Err(e) => return done(Err(e))
+      }
+      sn_task(sh, fn(end) {
+        sh.ws_open_k(url, sn_headers(hs), [], fn(ex : effect::Exit[Int64]) -> Unit {
+          end()
+          match ex {
+            effect::Exit::Succeeded(id) => {
+              done(Ok(id))
+              sn_read(sh, id, frame, dropped)
+            }
+            effect::Exit::Failed(e) => done(Err(sn_failed(e)))
+            effect::Exit::Interrupted => done(Err("the socket was stopped"))
+          }
+        }, binary=true, timeout_ms=Some(stt_net_within_ms), entry=Some((ip, port)))
+      })
+    },
+    ws_send: fn(id, payload, binary) {
+      sn_task(sh, fn(end) {
+        if binary {
+          sh.ws_send_bytes_k(id, payload.to_bytes(), fn(_ex : effect::Exit[Unit]) -> Unit { end() })
+        } else {
+          sh.ws_send_text_k(id, payload, fn(_ex : effect::Exit[Unit]) -> Unit { end() })
+        }
+      })
+      Ok(())
+    },
+    ws_close: fn(id) { sn_task(sh, fn(end) { sh.ws_close(id); end() }) },
+  }
+}

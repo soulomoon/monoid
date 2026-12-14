@@ -1,0 +1,165 @@
+// Keep the wire sequence, including duplicate ids that a map of replies would discard.
+import "base_codec"
+import "effect"
+
+fn ca_replies(core : ClientCore) -> Array[String] {
+  let out : Array[String] = []
+  for pair in core.drain_pending_wire_events() {
+    let frame = ddt_obj(pair.0)
+    if base_codec::json_get(frame, "ok").is_some() || base_codec::json_get(frame, "error").is_some() {
+      let id = match proto_int(frame, "id") { Some(n) => n; None => panic("missing reply id") }
+      out.push(id.to_string() + " " + ddt_now(Some(frame)))
+    }
+  }
+  out
+}
+
+fn ca_answer(core : ClientCore, st : ChStation, pid : String) -> Unit {
+  st.answer("POST", "/profiles/" + pid + "/quota", 200, "{\"state\":\"ok\",\"windows\":[]}")
+  let _ = core.rt.run_ready()
+}
+
+test "coalesced calls: cancel at both ends and in the middle, reuse an empty ask and settle in join order" {
+  let st = ChStation::new()
+  let core = ch_core(effect::Runtime::new(), st)
+  for id in [4, 0, 2, 1, 3] {
+    ddt_quota(core, id, "profile.quota", "p1")
+  }
+  for id in [4, 2, 3, 2, 99] {
+    ddt_cancel(core, id)
+  }
+  ch_must(ca_replies(core) == ["4 cancelled", "2 cancelled", "3 cancelled"], "one reply per hit")
+  ch_must(core.has_coalesced_call(0L) && core.has_coalesced_call(1L) && !core.has_coalesced_call(2L), "only survivors indexed")
+  ddt_cancel(core, 1)
+  ddt_cancel(core, 0)
+  ch_must(ca_replies(core) == ["1 cancelled", "0 cancelled"], "last two")
+  ch_must(core.doing.count() == 0 && core.coalesced_calls.length() == 0 && core.coalesced_asks.length() == 1, "only the request remains")
+  for id in [3, 1, 3, 0] {
+    ddt_quota(core, id, "profile.quota", "p1")
+  }
+  ch_must(core.doing.count() == 1 && st.count("POST", "/profiles/p1/quota") == 1, "same request, new row")
+  ca_answer(core, st, "p1")
+  ch_must(ca_replies(core) == ["3 ok", "1 ok", "3 ok", "0 ok"], "every occurrence in order")
+  ch_must(core.doing.count() == 0 && core.coalesced_calls.length() == 0 && core.coalesced_asks.length() == 0, "fully retired")
+}
+
+test "coalesced calls: cancelling a shared id removes every occurrence only on the first matching ask" {
+  let st = ChStation::new()
+  let core = ch_core(effect::Runtime::new(), st)
+  ddt_quota(core, 1, "profile.quota", "p1")
+  ddt_quota(core, 2, "profile.quota", "p3")
+  let first = core.coalesced_asks.keys()[0]
+  let p1 = core.coalesce_key("profile.quota", ddt_obj("{\"station\":\"" + ch_st("st1") + "\",\"id\":\"p1\"}"))
+  // Add the shared id to the second key first, so arrival order would pick the wrong ask.
+  let (a, b) = if first == p1 { ("p1", "p3") } else { ("p3", "p1") }
+  for pid in [b, a, b, a] {
+    ddt_quota(core, 7, "profile.quota", pid)
+  }
+  ddt_cancel(core, 7)
+  ch_must(ca_replies(core) == ["7 cancelled"] && core.has_coalesced_call(7L), "one cancellation, other group intact")
+  ca_answer(core, st, "p3")
+  ca_answer(core, st, "p1")
+  let expected = if a == "p1" { ["2 ok", "7 ok", "7 ok", "1 ok"] } else { ["2 ok", "1 ok", "7 ok", "7 ok"] }
+  ch_must(ca_replies(core) == expected && core.coalesced_calls.length() == 0, "independent replies in reverse group order")
+}
+
+test "coalesced calls: a failed ask retires its ids before its row expires and leaves a retry alone" {
+  let rt = effect::Runtime::new()
+  let st = ChStation::new()
+  let core = ch_core(rt, st)
+  for id in [1, 2, 1, 3] {
+    ddt_quota(core, id, "profile.quota", "p1")
+  }
+  ddt_cancel(core, 1)
+  ch_must(ca_replies(core) == ["1 cancelled"] && !core.has_coalesced_call(1L), "same-group duplicates leave together")
+  st.answer("POST", "/profiles/p1/quota", 502, "{\"error\":\"failed\"}")
+  let _ = rt.run_ready()
+  let failed = ca_replies(core)
+  ch_must(failed.length() == 2 && failed[0].starts_with("2 ") && failed[1].starts_with("3 ") && failed[0] != "2 ok" && failed[1] != "3 ok", "remaining failures in order")
+  ch_must(core.coalesced_calls.length() == 0 && core.doing.count() == 1, "one failed row, no waiters")
+  ddt_quota(core, 2, "profile.quota", "p1")
+  rt.advance(doing_failed_shown_ms() - 1)
+  let _ = rt.run_ready()
+  let rows = core.current_doing_inputs()
+  ch_must(rows.length() == 2 && rows[0].stage == "failed" && rows[1].stage == "running", "failure stays until deadline")
+  rt.advance(1)
+  let _ = rt.run_ready()
+  ch_must(core.doing.count() == 1 && core.has_coalesced_call(2L), "timer ends only the failure")
+  ca_answer(core, st, "p1")
+  ch_must(ca_replies(core) == ["2 ok"] && core.doing.count() == 0, "retry answered")
+}
+
+test "coalesced calls: old replies survive account clear without ending a reused id or a new ordinary write" {
+  let st = ChStation::new()
+  let core = ch_core(effect::Runtime::new(), st)
+  ddt_quota(core, 1, "profile.quota", "p1")
+  ddt_quota(core, 2, "profile.quota", "p1")
+  core.clear_account_scoped_runtime_state()
+  ch_must(!core.has_coalesced_call(1L) && !core.has_coalesced_call(2L), "no old cancellation handles")
+  ddt_quota(core, 1, "profile.quota", "p1")
+  ddt_job_stop(core, 2, "j2")
+  ch_must(st.count("POST", "/profiles/p1/quota") == 2, "fresh request")
+  ca_answer(core, st, "p1")
+  ch_must(ca_replies(core) == ["1 access_revoked", "2 access_revoked"], "old callers still answered")
+  ch_must(core.has_coalesced_call(1L) && core.doing_calls.contains(2L) && core.doing.count() == 2, "new rows intact")
+  ddt_cancel(core, 1)
+  ca_answer(core, st, "p1")
+  st.answer("POST", "/jobs/j2/stop", 200, "{}")
+  let _ = core.rt.run_ready()
+  ch_must(ca_replies(core) == ["1 cancelled", "2 ok"] && core.doing.count() == 0, "only new owners settle")
+}
+
+test "coalesced calls: detach before replies, including repeated settlement and id reuse from a wire callback" {
+  let st = ChStation::new()
+  let core = ch_core(effect::Runtime::new(), st)
+  ddt_quota(core, 1, "profile.quota", "p1")
+  ddt_quota(core, 2, "profile.quota", "p1")
+  let key = core.coalesced_asks.keys()[0]
+  let run = match core.coalesced_asks.get(key) { Some(r) => r; None => panic("missing request") }
+  ch_must(ch_wire(core, "{\"id\":90,\"subscribe\":{\"topic\":\"doing\"}}").is_some(), "subscribed while pending")
+  let replies : Array[Int] = []
+  let mut updates = 0
+  core.set_wire_sink(fn(txt : String, _ : Option[Bytes]) -> Unit {
+    let frame = ddt_obj(txt)
+    if proto_int(frame, "id") == Some(90) {
+      updates += 1
+      if updates == 1 {
+        ch_must(!core.has_coalesced_call(1L) && !core.has_coalesced_call(2L), "detached before topic delivery")
+      }
+      return
+    }
+    if base_codec::json_get(frame, "ok").is_none() { return }
+    replies.push(proto_int(frame, "id").unwrap_or(-1))
+    if replies.length() == 1 {
+      ch_must(!core.has_coalesced_call(1L) && !core.has_coalesced_call(2L), "detached before first reply")
+      ch_must(ch_call(core, 2, "profile.quota", "{\"station\":\"" + ch_st("st1") + "\",\"id\":\"p1\"}").is_none(), "joined anew")
+      core.coalesce_settle(key, run, Ok(base_codec::Json::Null))
+    }
+  })
+  ca_answer(core, st, "p1")
+  core.wire_sink = None
+  ch_must(updates == 2, "one update for settlement and one for the new request")
+  ch_must(replies == [1, 2] && core.has_coalesced_call(2L) && core.doing.count() == 1, "old run answers once, new run stands")
+  ca_answer(core, st, "p1")
+  ch_must(ca_replies(core) == ["2 ok"] && !core.has_coalesced_call(2L), "new run answers separately")
+}
+
+test "coalesced calls: negative internal ids, replacement before clear and sparse churn" {
+  let core = ch_core(effect::Runtime::new(), ChStation::new())
+  let old = match core.coalesce_join("k", -2L) { Some(r) => r; None => panic("missing first run") }
+  let _ = core.coalesce_join("k", -3L)
+  core.account_epoch += 1L
+  let fresh = match core.coalesce_join("k", -2L) { Some(r) => r; None => panic("missing replacement") }
+  ch_must(!core.has_coalesced_call(-3L) && core.has_coalesced_call(-2L), "only replacement indexed")
+  core.coalesce_settle("k", old, Ok(base_codec::Json::Null))
+  ch_must(ca_replies(core) == ["-2 ok", "-3 ok"] && core.has_coalesced_call(-2L), "stale settlement preserved the replacement")
+  for i in 0..<5000 {
+    let _ = core.coalesce_join("k", i.to_int64())
+    ch_must(core.coalesce_cancel(i.to_int64()), "cancelled")
+    let _ = core.drain_pending_wire_events()
+  }
+  ch_must(fresh.order.length() == 1 && fresh.ids.length() == 1 && core.coalesced_calls.length() == 1, "only the anchor remains")
+  ch_must(core.coalesce_cancel(-2L) && !core.coalesce_cancel(-2L), "one negative cancellation")
+  core.coalesce_settle("k", fresh, Ok(base_codec::Json::Null))
+  ch_must(ca_replies(core) == ["-2 cancelled"] && core.coalesced_calls.length() == 0, "empty group has no replies")
+}

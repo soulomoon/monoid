@@ -21,11 +21,13 @@ esac
 cat > /tmp/relay.toml <<CONF
 enable_relay = true
 http_bind_addr = "0.0.0.0:8080"
+# Worker container only accepts internal HTTP from relay-worker.ts (no TLS or UDP 7842 ingress);
+# standalone relays with TLS + UDP 7842 should enable QAD (docs/operations.md).
 enable_quic_addr_discovery = false
 enable_metrics = true
 metrics_bind_addr = "0.0.0.0:9090"
 $access
-[limits.client_rx]
+[limits.client.rx]
 bytes_per_second = 4194304
 max_burst_bytes = 8388608
 CONF

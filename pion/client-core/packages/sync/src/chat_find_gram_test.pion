@@ -1,0 +1,311 @@
+// Unit tests for `chat_find_gram` (1-gram + 2-gram inverted index):
+// - Scalar extraction across ASCII, CJK, emoji (4-byte UTF-8), whitespace boundaries, and query grams
+// - O(1) 0-hit short-circuit with zero `chat_find` table reads
+// - Rename / archive / delete cleanup (zero ghost hits and zero orphan gram rows)
+// - Multi-word intersection, station-name fallback in Rest, dirty-row isolation, and EXPLAIN QUERY PLAN checks
+
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn cfg_grams(s : String) -> Array[String] {
+  let m : Map[String, Bool] = Map::new()
+  store::chat_find_grams_into(s, m)
+  let out = m.keys()
+  out.sort()
+  out
+}
+
+test "chat_find gram: Unicode scalar extraction for ASCII, CJK, emoji, and whitespace boundaries" {
+  // ASCII + whitespace boundary: no cross-space 2-gram
+  let g1 = cfg_grams("ab\tcd\nef\rgh")
+  cf_must(g1.contains("a") && g1.contains("b") && g1.contains("ab"), "ab grams")
+  cf_must(g1.contains("cd") && g1.contains("ef") && g1.contains("gh"), "run bigrams")
+  cf_must(!g1.contains("bc") && !g1.contains("de") && !g1.contains("fg"), "no cross-whitespace bigrams")
+  cf_must(!g1.contains(" ") && !g1.contains("\t") && !g1.contains("\n") && !g1.contains("\r"), "no whitespace grams")
+
+  // CJK
+  let g2 = cfg_grams("迁移任务")
+  cf_must(g2.contains("迁") && g2.contains("移") && g2.contains("迁移") && g2.contains("移任") && g2.contains("任务"), "cjk grams")
+
+  // Emoji (4-byte UTF-8 scalar values)
+  let g3 = cfg_grams("🚀🔥✨")
+  cf_must(g3.contains("🚀") && g3.contains("🔥") && g3.contains("✨") && g3.contains("🚀🔥") && g3.contains("🔥✨"), "emoji grams")
+  cf_must(g3.length() == 5, "exact emoji gram count: " + g3.length().to_string())
+
+  // Query grams: 1 scalar -> [c0]; >=2 scalars -> adjacent 2-grams only (no 1-grams)
+  let q1 = store::chat_find_query_grams("迁")
+  cf_must(q1.length() == 1 && q1[0] == "迁", "1-char CJK query gram")
+  let q2 = store::chat_find_query_grams("🚀")
+  cf_must(q2.length() == 1 && q2[0] == "🚀", "1-char emoji query gram")
+  let q3 = store::chat_find_query_grams("zzz")
+  cf_must(q3.length() == 1 && q3[0] == "zz", "deduped 2-grams for zzz: " + q3.join(","))
+  let q4 = store::chat_find_query_grams("🚀🔥✨")
+  cf_must(q4.length() == 2 && q4[0] == "🚀🔥" && q4[1] == "🔥✨", "emoji 2-grams: " + q4.join(","))
+}
+
+test "chat_find gram: 0-hit short-circuit performs zero chat_find row walks, and EXPLAIN QUERY PLAN uses PK" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cfp_core(rt, s, "acct-gram-zero", 200)
+  let briefs = [cf_brief(CF_WS + "/maple", "Maple"), cf_brief(CF_WS + "/cedar", "Cedar")]
+  for q in ["zzz", "龍", "🚀", "deploy zzz"] {
+    core.station_searches.find_kept.clear()
+    core.station_searches.find_kept_order.clear()
+    let walked_chat_find = [false]
+    let got = core.db.with_read_trace(fn(stmt : String) -> Unit {
+      if stmt.contains("chat_find AS f") {
+        walked_chat_find[0] = true
+      }
+    }, fn() { cf_found(core, briefs, present::search_terms(q), "", 8, true, []) })
+    cf_must(got == "", "0 hits for " + q + ": " + got)
+    cf_must(!walked_chat_find[0], "0-hit query never reads chat_find rows: " + q)
+  }
+
+  // Verify EXPLAIN QUERY PLAN uses chat_find_gram PK -> chat_find integer rowid PK
+  let key = core.chat_find_key()
+  let (walk_sql, walk_params) = store::sql_chat_find_walk(
+    store::ChatFindWhich::Titled, key, [CF_WS + "/maple", CF_WS + "/cedar"], ["deploy"], "",
+    store::CHAT_FIND_PENDING, 8, drive=store::ChatFindDrive::Gram(0, "de"),
+  )
+  let plan_rows = match core.db.all("EXPLAIN QUERY PLAN " + walk_sql, params=walk_params) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(e) => panic("explain failed: " + e.message)
+  }
+  let plan_parts : Array[String] = []
+  for r in plan_rows { plan_parts.push(sql::col_text(r, 3)) }
+  let plan = plan_parts.join(" | ")
+  cf_must(plan.contains("SEARCH g USING PRIMARY KEY"), "drives from chat_find_gram PK: " + plan)
+  cf_must(plan.contains("SEARCH f USING INTEGER PRIMARY KEY"), "joins chat_find integer rowid: " + plan)
+
+  let del_rows = match core.db.all(
+    "EXPLAIN QUERY PLAN DELETE FROM chat_find_gram WHERE kind = ?1 AND gram IN (SELECT value FROM json_each(?3)) AND cid = ?2",
+    params=[base_codec::json_int(0), base_codec::json_int(1), base_codec::json_str("[\"de\"]")],
+  ) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(e) => panic("explain del failed: " + e.message)
+  }
+  let del_parts : Array[String] = []
+  for r in del_rows { del_parts.push(sql::col_text(r, 3)) }
+  let del_plan = del_parts.join(" | ")
+  cf_must(del_plan.contains("SEARCH chat_find_gram USING PRIMARY KEY"), "point-delete uses PK: " + del_plan)
+  core.stop()
+}
+
+test "chat_find gram: emoji, rename, archive, delete, dirty-row isolation, and station-name fallback" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cfp_core(rt, s, "acct-gram-life", 30)
+  let st = CF_WS + "/maple"
+  let briefs = [cf_brief(st, "Maple 站"), cf_brief(CF_WS + "/cedar", "Cedar")]
+
+  // Emoji title + rest multi-word intersection
+  let _ = core.db.run(
+    "UPDATE chat SET json = json_set(json, '$.title', 'Rocket 🚀 Launch', '$.tags', json('[\"alpha-tag\",\"🔥fire\"]')) WHERE station = ? AND id = 'c-2'",
+    params=[base_codec::json_str(st)],
+  )
+  let _ = cf_made(core)
+  cf_must(cf_found(core, briefs, present::search_terms("🚀"), "", 8, true, []).contains("c-2"), "single emoji hit")
+  cf_must(cf_found(core, briefs, present::search_terms("🚀 🔥fire"), "", 8, true, []).contains("c-2"), "title + rest emoji intersection")
+  cf_must(cf_found(core, briefs, present::search_terms("rocket launch"), "", 8, true, []).contains("c-2"), "case-folded multi-word hit")
+
+  // Station name fallback in Rest (query matches station name alone)
+  let st_hits = cf_found(core, briefs, present::search_terms("maple 站"), "", 8, true, [])
+  cf_must(st_hits.length() > 0 && st_hits.contains(st + "/"), "station name fallback finds chats on Maple 站: " + st_hits)
+
+  // Dirty-row isolation: trigger marks chat_find.key = '' before chat_find_put runs; old gram rows must not return ghost hit
+  let _ = core.db.run("UPDATE chat SET json = json_set(json, '$.title', 'Renamed 🔥 New') WHERE station = ? AND id = 'c-2'", params=[base_codec::json_str(st)])
+  let raw_dirty = match store::chat_find_walk(core.db, store::ChatFindWhich::Titled, core.chat_find_key(), [st], ["🚀"], "", 0, 8) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(e) => panic("dirty walk: " + e.message)
+  }
+  cf_must(raw_dirty.length() == 0, "dirty row is filtered by f.key = ?key even before chat_find_put runs")
+
+  // After settle: old grams gone, new grams present
+  let _ = cf_made(core)
+  cf_must(cf_found(core, briefs, present::search_terms("🚀"), "", 8, true, []) == "", "old emoji gram gone after rename")
+  cf_must(cf_found(core, briefs, present::search_terms("renamed 🔥"), "", 8, true, []).contains("c-2"), "new title found after rename")
+  let c2_cid = match core.db.all("SELECT rowid FROM chat_find WHERE station = ? AND id = 'c-2'", params=[base_codec::json_str(st)]) {
+    sql::SqlResult::Ok(rs) => sql::col_int64(rs[0], 0)
+    _ => -1L
+  }
+  let old_gram_count = match core.db.all("SELECT count(*) FROM chat_find_gram WHERE cid = ? AND gram = '🚀'", params=[base_codec::json_int64(c2_cid)]) {
+    sql::SqlResult::Ok(rs) => sql::col_int(rs[0], 0)
+    _ => -1
+  }
+  cf_must(old_gram_count == 0, "old gram rows deleted on rename")
+
+  // Zero-change skip: updating only flags (e.g. hidden) OR only last_active without changing (title, rest) does 0 gram writes
+  let _ = core.db.run("UPDATE chat SET json = json_set(json, '$.hidden', json('true')) WHERE station = ? AND id = 'c-2'", params=[base_codec::json_str(st)])
+  let _ = cw_meter(s, "")
+  let _ = cf_made(core)
+  let (gram_steps, _, gram_calls, _) = cw_meter(s, "chat_find_gram")
+  cf_must(gram_steps == 0L && gram_calls == 0L, "zero-change skip performs 0 chat_find_gram writes: calls=" + gram_calls.to_string())
+
+  // Updating last_active alone (new message with unchanged title/rest) also performs 0 chat_find_gram writes
+  let _ = core.db.run(
+    "UPDATE chat SET last_active = last_active + 1000, json = json_set(json, '$.lastActiveAt', coalesce(last_active, 0) + 1000) WHERE station = ? AND id = 'c-2'",
+    params=[base_codec::json_str(st)],
+  )
+  let _ = cw_meter(s, "")
+  let _ = cf_made(core)
+  let (ts_gram_steps, _, ts_gram_calls, _) = cw_meter(s, "chat_find_gram")
+  cf_must(ts_gram_steps == 0L && ts_gram_calls == 0L, "last_active-only update performs 0 chat_find_gram writes: calls=" + ts_gram_calls.to_string())
+
+  // Archive removes chat_find_gram rows
+  let _ = core.db.run("UPDATE chat SET archived = 1 WHERE station = ? AND id = 'c-2'", params=[base_codec::json_str(st)])
+  let _ = cf_made(core)
+  cf_must(cf_found(core, briefs, present::search_terms("renamed 🔥"), "", 8, true, []) == "", "archived chat not found")
+  let arch_grams = match core.db.all("SELECT count(*) FROM chat_find_gram WHERE cid = ?", params=[base_codec::json_int64(c2_cid)]) {
+    sql::SqlResult::Ok(rs) => sql::col_int(rs[0], 0)
+    _ => -1
+  }
+  cf_must(arch_grams == 0, "archived chat has 0 gram rows")
+
+  // Delete removes chat_find_gram rows
+  let c4_cid = match core.db.all("SELECT rowid FROM chat_find WHERE station = ? AND id = 'c-4'", params=[base_codec::json_str(st)]) {
+    sql::SqlResult::Ok(rs) => sql::col_int64(rs[0], 0)
+    _ => -1L
+  }
+  let _ = core.db.run("DELETE FROM chat WHERE station = ? AND id = 'c-4'", params=[base_codec::json_str(st)])
+  let _ = cf_made(core)
+  let del_grams = match core.db.all("SELECT count(*) FROM chat_find_gram WHERE cid = ?", params=[base_codec::json_int64(c4_cid)]) {
+    sql::SqlResult::Ok(rs) => sql::col_int(rs[0], 0)
+    _ => -1
+  }
+  cf_must(del_grams == 0, "deleted chat has 0 gram rows")
+  core.stop()
+}
+
+test "chat_find gram: P1 #1 regression - 1,000 vs 3,000 tied last_active high-freq deploy routes to Recent with flat O(1) steps" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let briefs = [cf_brief(CF_WS + "/maple", "Maple")]
+  let run_tied = fn(n : Int) -> Int64 {
+    let core = cfp_core(rt, s, "acct-gram-p1-tie-" + n.to_string(), 0)
+    let st = CF_WS + "/maple"
+    let _ = core.db.exec("BEGIN")
+    // Insert in reverse ID order, all with identical last_active = 1000
+    let mut i = n - 1
+    while i >= 0 {
+      let id = "c-" + (10000 + i).to_string()
+      let doc = "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + i.to_string() + ",\"title\":\"Deploy tied " + id + "\",\"agents\":[{\"key\":\"" + id + "\",\"runtime\":\"claude\"}],\"lastActiveAt\":1000}"
+      let _ = core.db.run(sql_chat_upsert(), params=[
+        base_codec::json_str(st), base_codec::json_str(id), base_codec::json_int(0), base_codec::json_int(i),
+        base_codec::json_int(i), base_codec::json_str(id), base_codec::json_null(), base_codec::json_int(1000),
+        base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_null(),
+        base_codec::json_int(0), base_codec::json_int(0), base_codec::json_str(doc),
+        base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0),
+      ])
+      i -= 1
+    }
+    let _ = core.db.exec("COMMIT")
+    let _ = cf_made(core)
+    // High-freq (> `CHAT_FIND_GRAM_CAP` = 40) must route to Recent
+    let drv = match store::chat_find_drive(core.db, store::ChatFindWhich::Titled, core.chat_find_key(), ["deploy"]) {
+      sql::SqlResult::Ok(d) => d
+      sql::SqlResult::Err(e) => panic("drive failed: " + e.message)
+    }
+    cf_must(drv is store::ChatFindDrive::Recent, "high-freq deploy (> 40) routes to Recent")
+    let _ = cw_meter(s, "")
+    let got = cf_found(core, briefs, ["deploy"], "", 8, true, [])
+    let (steps, _, _, _) = cw_meter(s, "chat_find")
+    // Must return the lexicographically smallest 8 IDs (c-10000 .. c-10007)
+    let want = CF_WS + "/maple/c-10000," + CF_WS + "/maple/c-10001," + CF_WS + "/maple/c-10002," + CF_WS + "/maple/c-10003," +
+    CF_WS + "/maple/c-10004," + CF_WS + "/maple/c-10005," + CF_WS + "/maple/c-10006," + CF_WS + "/maple/c-10007"
+    cf_must(got == want, "exact (station, id) tie order at n=" + n.to_string() + ": " + got)
+    core.stop()
+    steps
+  }
+  let s1 = run_tied(1000)
+  let s3 = run_tied(3000)
+  cf_must(s1 > 0L && s3 <= s1 + s1 / 5L, "tied last_active deploy steps stay flat at 3x: " + s1.to_string() + " -> " + s3.to_string())
+}
+
+test "chat_find gram: P1 #2 regression - fizzbuzz/zzz, cross-workspace high-freq, and scarce <=40 tie order" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cfp_core(rt, s, "acct-gram-p1-cases", 0)
+  let st_cur = CF_WS + "/maple"
+  let st_other = CF_OTHER + "/birch"
+  let _ = core.db.exec("BEGIN")
+  // 1) 120 fizzbuzz chats on current station (`zz` > 40), 0 `zzz`
+  for i in 0..<120 {
+    let id = "fb-" + (1000 + i).to_string()
+    let doc = "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + i.to_string() + ",\"title\":\"fizzbuzz item " + i.to_string() + "\",\"agents\":[{\"key\":\"" + id + "\",\"runtime\":\"claude\"}],\"lastActiveAt\":" + (2000 + i).to_string() + "}"
+    let _ = core.db.run(sql_chat_upsert(), params=[
+      base_codec::json_str(st_cur), base_codec::json_str(id), base_codec::json_int(0), base_codec::json_int(i),
+      base_codec::json_int(i), base_codec::json_str(id), base_codec::json_null(), base_codec::json_int(2000 + i),
+      base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_null(),
+      base_codec::json_int(0), base_codec::json_int(0), base_codec::json_str(doc),
+      base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0),
+    ])
+  }
+  // 2) 120 `迁` chats on OTHER workspace (`迁` > 40), 0 `迁` on current station
+  for i in 0..<120 {
+    let id = "ot-" + (1000 + i).to_string()
+    let doc = "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + (400 + i).to_string() + ",\"title\":\"迁 任务 " + i.to_string() + "\",\"agents\":[{\"key\":\"" + id + "\",\"runtime\":\"claude\"}],\"lastActiveAt\":" + (3000 + i).to_string() + "}"
+    let _ = core.db.run(sql_chat_upsert(), params=[
+      base_codec::json_str(st_other), base_codec::json_str(id), base_codec::json_int(0), base_codec::json_int(400 + i),
+      base_codec::json_int(400 + i), base_codec::json_str(id), base_codec::json_null(), base_codec::json_int(3000 + i),
+      base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_null(),
+      base_codec::json_int(0), base_codec::json_int(0), base_codec::json_str(doc),
+      base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0),
+    ])
+  }
+  // 3) 12 scarce chats (<= 40) with identical last_active = 5000 written in reverse ID order
+  let mut k = 11
+  while k >= 0 {
+    let id = "sc-" + (100 + k).to_string()
+    let doc = "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + (900 + k).to_string() + ",\"title\":\"scarcehit " + id + "\",\"agents\":[{\"key\":\"" + id + "\",\"runtime\":\"claude\"}],\"lastActiveAt\":5000}"
+    let _ = core.db.run(sql_chat_upsert(), params=[
+      base_codec::json_str(st_cur), base_codec::json_str(id), base_codec::json_int(0), base_codec::json_int(900 + k),
+      base_codec::json_int(900 + k), base_codec::json_str(id), base_codec::json_null(), base_codec::json_int(5000),
+      base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_int(0), base_codec::json_null(),
+      base_codec::json_int(0), base_codec::json_int(0), base_codec::json_str(doc),
+      base_codec::json_null(), base_codec::json_int(0), base_codec::json_int(0),
+    ])
+    k -= 1
+  }
+  let _ = core.db.exec("COMMIT")
+  let _ = cf_made(core)
+  let key = core.chat_find_key()
+  let briefs = [cf_brief(st_cur, "Maple")]
+
+  // fizzbuzz searching `zzz`: `zz` > `CHAT_FIND_GRAM_CAP` (40) -> Recent, returns empty
+  let d_zzz = match store::chat_find_drive(core.db, store::ChatFindWhich::Titled, key, ["zzz"]) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("drive zzz: " + e.message)
+  }
+  cf_must(d_zzz is store::ChatFindDrive::Recent, "fizzbuzz/zzz routes to Recent")
+  cf_must(cf_found(core, briefs, ["zzz"], "", 8, true, []) == "", "fizzbuzz/zzz returns empty")
+
+  // Cross-workspace high-freq `迁`: > `CHAT_FIND_GRAM_CAP` (40) -> Recent, returns empty for current station
+  let d_qian = match store::chat_find_drive(core.db, store::ChatFindWhich::Titled, key, ["迁"]) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("drive qian: " + e.message)
+  }
+  cf_must(d_qian is store::ChatFindDrive::Recent, "cross-workspace high-freq 迁 routes to Recent")
+  cf_must(cf_found(core, briefs, ["迁"], "", 8, true, []) == "", "current station has 0 迁 hits")
+
+  // Globally absent `龍`: O(1) Empty short-circuit
+  let d_absent = match store::chat_find_drive(core.db, store::ChatFindWhich::Titled, key, ["龍"]) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("drive absent: " + e.message)
+  }
+  cf_must(d_absent is store::ChatFindDrive::Empty, "absent gram short-circuits Empty")
+
+  // Scarce hit (12 <= 40): routes to Gram and returns exact (station, id) tie order (sc-100 .. sc-104)
+  let d_scarce = match store::chat_find_drive(core.db, store::ChatFindWhich::Titled, key, ["scarcehit"]) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("drive scarce: " + e.message)
+  }
+  cf_must(d_scarce is store::ChatFindDrive::Gram(_, _), "scarce hit (<= 40) routes to Gram")
+  let got_sc = cf_found(core, briefs, ["scarcehit"], "", 5, true, [])
+  let want_sc = st_cur + "/sc-100," + st_cur + "/sc-101," + st_cur + "/sc-102," + st_cur + "/sc-103," + st_cur + "/sc-104"
+  cf_must(got_sc == want_sc, "scarce tied last_active exact order: " + got_sc)
+  core.stop()
+}

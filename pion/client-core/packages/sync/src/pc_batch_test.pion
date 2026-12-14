@@ -1,0 +1,227 @@
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+fn pcb_ok[T](r : sql::SqlResult[T]) -> T {
+  match r {
+    sql::SqlResult::Err(e) => panic(e.message)
+    sql::SqlResult::Ok(x) => x
+  }
+}
+
+fn pcb_same_member(a : store::PcMember, b : store::PcMember) -> Bool {
+  a.address == b.address && a.pid == b.pid && a.ord == b.ord && a.owns == b.owns && a.twin == b.twin
+}
+
+// Explain the statements the store actually issued, including the write from json_each.
+fn pcb_plan(db : sql::Sql, q : String, n : Int, want : String) -> Unit {
+  let args : Array[base_codec::Json] = []
+  for _ in 0..<n { args.push(base_codec::json_str("[]")) }
+  let lines : Array[String] = []
+  for row in pcb_ok(db.all("EXPLAIN QUERY PLAN " + q, params=args)) { lines.push(sql::col_text(row, 3)) }
+  let plan = lines.join(" | ")
+  cw_say("pc-plan " + q + " => " + plan)
+  pcs_must(plan.contains(want) && !plan.contains("TEMP B-TREE"), plan)
+  for line in lines {
+    if line.starts_with("SCAN ") { pcs_must(line.contains("VIRTUAL TABLE"), line) }
+  }
+}
+
+test "pc batch: slices, duplicate keys, ordered members and whole allow lists" {
+  let rt = effect::Runtime::new()
+  let (core, s) = pcs_open(rt, 3)
+  let db = core.db
+  let b = sql::Burst::new(db)
+  let keys : Array[String] = []
+  let pairs : Array[(String, String)] = []
+  let ws = "batch"
+  for i in 0..<257 {
+    let key = "k" + i.to_string()
+    let addr = "batch/s" + i.to_string()
+    keys.push(key)
+    pairs.push((addr, key))
+    let row = store::PcProfileRow::{ address: addr, pid: key, at: i, raw: None, sum: key, share_id: Some(key), share_host: Some(addr) }
+    let _ = pcb_ok(store::pc_put_profile(b, ws, row, "{}"))
+    let m = store::PcMember::{ address: addr, pid: key, ord: i, owns: i % 2 == 0, twin: 1 }
+    let _ = pcb_ok(store::pc_put_member(b, ws, key, m))
+    let a = store::PcAccount::{
+      key, members: 1, owners: 1, rep_address: addr, rep_pid: key, host: None,
+      order: store::PcOrder::{ rank: 1, mid: 1.25, title16: key, first: i, key }, look: false, seed: "{}",
+    }
+    let _ = pcb_ok(store::pc_put_account(b, ws, a))
+  }
+  // Many ties across a page boundary, including members without a profile sum.
+  for i in 0..<203 {
+    let m = store::PcMember::{ address: "batch/other" + (i % 2).to_string(), pid: i.to_string(), ord: i % 3, owns: false, twin: 2 }
+    let _ = pcb_ok(store::pc_put_member(b, ws, keys[0], m))
+  }
+  keys.push(keys[0])
+  let start = s.ran.length()
+  let profiles = pcb_ok(store::pc_profiles_of_shares(db, ws, keys))
+  let members = pcb_ok(store::pc_members_by_pairs(db, pairs))
+  let groups = pcb_ok(store::pc_members_sums_of_keys(db, ws, keys))
+  let accounts = pcb_ok(store::pc_accounts_of_keys(db, ws, keys))
+  pcb_ok(store::pc_put_allow(b, "batch/s0", "k0", keys))
+  let end = s.ran.length()
+  pcs_must(end - start == 2 + 2 + 5 + 2 + 3, "256 inputs per slice and 64 keys per member slice")
+  pcb_plan(db, s.ran[start], 2, "pc_profile_share (ws=? AND share_id=?)")
+  pcb_plan(db, s.ran[start + 2], 1, "SEARCH m USING PRIMARY KEY (address=? AND pid=?)")
+  pcb_plan(db, s.ran[start + 4], 2, "pc_account_member_key (ws=? AND key=?)")
+  pcb_plan(db, s.ran[start + 9], 2, "pc_account USING PRIMARY KEY (ws=? AND key=?)")
+  pcb_plan(db, s.ran[end - 1], 3, "json_each")
+  pcs_must(pcb_ok(store::pc_allowed_of(db, "batch/s0", "k0")).length() == 257, "duplicate station")
+  pcb_ok(store::pc_put_allow(b, "batch/s0", "k0", []))
+  pcs_must(pcb_ok(store::pc_allowed_of(db, "batch/s0", "k0")).length() == 0, "empty allow list")
+  pcs_must(members.length() == 257 && accounts.keys().length() == 257 && profiles.keys().length() == 257, "all slices")
+  for x in members {
+    let m = x.1
+    let old = b6b_required(pcb_ok(store::pc_member_with_key(db, m.address, m.pid)))
+    pcs_must(old.0 == x.0 && pcb_same_member(old.1, m), "member with key")
+    let a = b6b_required(pcb_ok(store::pc_account_of(db, ws, x.0)))
+    pcs_must(store::pc_account_matches_row(store::PcAccount::{ ..a, seed: "{}" }, b6b_required(accounts.get(x.0))), "account with seed")
+    let r = b6b_required(profiles.get(x.0))
+    let u = pcb_ok(store::pc_profiles_of_share(db, ws, x.0))[0]
+    pcs_must(r.length() == 1 && r[0].address == u.address && r[0].pid == u.pid && r[0].at == u.at && r[0].raw == u.raw &&
+      r[0].sum == u.sum && r[0].share_id == u.share_id && r[0].share_host == u.share_host, "profile of share")
+    let g = b6b_required(groups.get(x.0))
+    let mut after : Option[(Int, String, String)] = None
+    let mut at = 0
+    while true {
+      let page = pcb_ok(store::pc_members_sums_page(db, ws, x.0, after, store::PC_PAGE_MOST))
+      for entry in page {
+        let h = entry.0
+        pcs_must(pcb_same_member(h, g.members[at]) && g.sums[at] == entry.1, "member order and sum")
+        after = Some((h.ord, h.address, h.pid))
+        at += 1
+      }
+      if page.length() < store::PC_PAGE_MOST { break }
+    }
+    pcs_must(g.members.length() == at && g.sums.length() == at, "all pages exactly once")
+  }
+  b.rollback()
+  core.stop()
+}
+
+test "pc batch: remove before reading a returning member and repair each account column" {
+  let rt = effect::Runtime::new()
+  let (core, s) = pcs_open(rt, 3)
+  let db = core.db
+  let b = sql::Burst::new(db)
+  let roster = b6b_required(core.pc_roster(OPS_WS))
+  let address = pcs_address(1)
+  let key = b6b_required(pcb_ok(store::pc_key_of(db, address, "p-1")))
+  let kept = pcs_kept(core)
+  // Exercise the overlap directly. The station supplies the same profile again after it was removed.
+  let t = PcTouched::new(true)
+  pc_push_new(t.addresses, t.addresses_seen, address)
+  pc_push_new(t.shares, t.shares_seen, "absent")
+  t.gone.push((address, "p-1"))
+  pcb_ok(core.pc_regroup(b, OPS_WS, roster, t))
+  pcb_ok(b.commit())
+  pcs_must(pcs_kept(core) == kept, "membership restored after deletion")
+  let group = b6b_required(pcb_ok(store::pc_members_sums_of_keys(db, OPS_WS, [key])).get(key))
+  for change in [
+    "", "members=42", "owners=42", "rep_address='other'", "rep_pid='other'", "host_address='one'", "host_pid='one'",
+    "grp_rank=42", "mid=mid+0.25", "title16='other'", "first=first+1", "look=1-look", "seed='{}'",
+  ] {
+    if change != "" {
+      mt_run(db, "UPDATE pc_account SET " + change + " WHERE ws=? AND key=?", params=[base_codec::json_str(OPS_WS), base_codec::json_str(key)])
+    }
+    let previous = pcb_ok(store::pc_accounts_of_keys(db, OPS_WS, [key])).get(key)
+    let start = s.ran.length()
+    pcb_ok(core.pc_account_again(b, OPS_WS, roster, key, Map::new(), group, previous, Map::new()))
+    let writes = pcs_asked(s, start, s.ran.length(), "INSERT OR REPLACE INTO pc_account ")
+    pcs_must(writes == (if change == "" { 0 } else { 1 }), "writes for " + change)
+    pcb_ok(b.commit())
+    pcs_must(pcs_kept(core) == kept, "restored " + change)
+  }
+  core.stop()
+}
+
+test "profile foreground: a failure inside the second account insert rolls back every batch" {
+  let rt = effect::Runtime::new()
+  let (core, s) = pcs_open(rt, 1)
+  let kept = pcs_kept(core)
+  let gen = pcs_int(core, "SELECT gen FROM pc_view_gen")
+  let made = core.pc.made.get(OPS_WS)
+  let ps = pf_many(1, 128)
+  ps[128] = pcs_sub("p-1-128", "Last", "s1-128@example.com", true)
+  // Stop on the 96th new account, after the profiles, members and first 64 accounts were written.
+  pcb_ok(core.db.exec("CREATE TEMP TRIGGER stop_batch BEFORE INSERT ON pc_account WHEN (SELECT count(*) FROM pc_account WHERE rep_pid LIKE 'p-1-%') = 95 BEGIN SELECT RAISE(ABORT, 'stop batch'); END"))
+  pcs_write(core, 1, pcs_overview(ps, 1))
+  let start = s.ran.length()
+  pcs_turns(rt)
+  let end = s.ran.length()
+  let profiles = "INSERT OR REPLACE INTO pc_profile "
+  let members = "INSERT OR REPLACE INTO pc_account_member "
+  let accounts = "INSERT OR REPLACE INTO pc_account "
+  pcs_must(pcs_asked(s, start, end, profiles) == 3 && pcs_asked(s, start, end, members) == 3, "129 profiles and members")
+  let mut rollbacks = 0
+  for i in start..<end {
+    if s.ran[i].trim() == "ROLLBACK" { rollbacks += 1 }
+  }
+  pcs_must(pcs_asked(s, start, end, accounts) == 2 && rollbacks == 1, "second account insert failed")
+  pcs_must(pcs_kept(core) == kept && pcs_int(core, "SELECT gen FROM pc_view_gen") == gen, "all rows and generation rolled back")
+  pcs_must(core.pc.made.get(OPS_WS) == made && pcs_int(core, "SELECT count(*) FROM pc_dirty") == 1 && !core.pc.scheduled.contains(OPS_WS), "still marked, no automatic retry")
+  pcb_ok(core.db.exec("DROP TRIGGER stop_batch"))
+  let retry = s.ran.length()
+  core.pc_settle_soon(OPS_WS)
+  pcs_turns(rt)
+  pcs_must(pcs_asked(s, retry, s.ran.length(), accounts) == 3 && pcs_int(core, "SELECT count(*) FROM pc_account") == 129, "retry wrote the last partial batch")
+  pcs_same_as_whole(core, rt, "batch retry")
+
+  // The email still orders this account after a rename. Disabling it changes the seed's available stations.
+  for disable in [false, true] {
+    let change = if disable { "disable" } else { "rename" }
+    ps[95] = if disable {
+      j_set_field(ps[95], "enabled", base_codec::json_bool(false))
+    } else {
+      j_set_field(ps[95], "name", base_codec::json_str("Renamed"))
+    }
+    let hot = s.ran.length()
+    pf_station_profiles(core, rt, 1, ps)
+    let done = s.ran.length()
+    for head in [profiles, accounts, members] {
+      let want = if head == profiles || (head == accounts && disable) { 1 } else { 0 }
+      let n = pcs_asked(s, hot, done, head)
+      pcs_must(n == want, change + ": " + n.to_string() + " statements for " + head)
+      for i in hot..<done {
+        if s.ran[i].starts_with(head) { pcs_must(!s.ran[i].contains("), ("), change + ": one row for " + head) }
+      }
+    }
+    let avail = pcs_int(core, "SELECT json_array_length(seed, '$.avail') FROM pc_account WHERE rep_pid = 'p-1-95'")
+    pcs_must(avail == (if disable { 0 } else { 1 }), change + ": available stations")
+    pcs_same_as_whole(core, rt, change)
+  }
+  core.stop()
+}
+
+test "profile foreground: the first profile of an id owns its allow list until replaced, removed or migrated" {
+  let rt = effect::Runtime::new()
+  let (core, s) = pcs_open(rt, 1)
+  let host = pcs_lent("host")
+  let share = b6b_required(base_codec::json_get(host, "share"))
+  let offered = j_set_field(host, "share", j_set_field(share, "allow", base_codec::json_arr([base_codec::json_str("st2")])))
+  let empty = j_set_field(host, "share", j_set_field(share, "allow", base_codec::json_arr([])))
+  let allowed = "SELECT count(*) FROM pc_share_allow"
+  let profiles = "SELECT count(*) FROM pc_profile"
+  pf_station_profiles(core, rt, 1, [offered, empty])
+  pcs_must(pcs_int(core, profiles) == 1 && pcs_int(core, "SELECT count(*) FROM pc_share_allow WHERE pid='lend' AND station='st2'") == 1, "a duplicate cannot revoke")
+  pcs_same_as_whole(core, rt, "first grants")
+  pf_station_profiles(core, rt, 1, [empty, offered])
+  pcs_must(pcs_int(core, profiles) == 1 && pcs_int(core, allowed) == 0, "the next first revokes, a duplicate cannot grant")
+  pcs_same_as_whole(core, rt, "first revokes")
+  pf_station_profiles(core, rt, 1, [offered])
+  pcs_must(pcs_int(core, allowed) == 1, "granted again")
+  pf_station_profiles(core, rt, 1, [])
+  pcs_must(pcs_int(core, profiles) == 0 && pcs_int(core, allowed) == 0, "removing a profile removes its grants")
+  pf_station_profiles(core, rt, 1, [offered])
+  pcs_must(pcs_int(core, allowed) == 1, "grant before migration")
+  mt_run(core.db, "UPDATE meta SET value='old' WHERE key='kept pc_accounts'")
+  core.stop()
+  core.db.close()
+  let next = dk_open(rt, s, FileStation::new())
+  pcs_must(pcs_int(next, profiles) == 0 && pcs_int(next, allowed) == 0 && pcs_int(next, "SELECT count(*) FROM pc_dirty") == 1, "migration resets both tables and marks the station")
+  next.stop()
+}

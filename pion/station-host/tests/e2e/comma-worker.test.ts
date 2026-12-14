@@ -3,14 +3,13 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:http";
-import type { AddressInfo, Socket } from "node:net";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { arch, platform, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { zstdCompressSync } from "node:zlib";
+import { FakeCommaServer, threadTsOf, waitFor } from "./fake-comma.ts";
 
 function tarZstdSingle(name: string, body: Buffer): Buffer {
   const h = Buffer.alloc(512);
@@ -23,175 +22,6 @@ function tarZstdSingle(name: string, body: Buffer): Buffer {
 }
 
 type Json = any;
-
-function encodeWsText(text: string): Buffer {
-  const payload = Buffer.from(text, "utf8");
-  const len = payload.length;
-  if (len < 126) return Buffer.concat([Buffer.from([0x81, len]), payload]);
-  if (len < 65536) {
-    const hdr = Buffer.alloc(4); hdr[0] = 0x81; hdr[1] = 126; hdr.writeUInt16BE(len, 2);
-    return Buffer.concat([hdr, payload]);
-  }
-  const hdr = Buffer.alloc(10); hdr[0] = 0x81; hdr[1] = 127; hdr.writeBigUInt64BE(BigInt(len), 2);
-  return Buffer.concat([hdr, payload]);
-}
-
-function decodeWsFrames(buf: Buffer): { frames: { op: number; payload: Buffer }[]; rest: Buffer } {
-  const frames: { op: number; payload: Buffer }[] = [];
-  let off = 0;
-  while (off + 2 <= buf.length) {
-    const op = buf[off]! & 0x0f, masked = (buf[off + 1]! & 0x80) !== 0;
-    let len = buf[off + 1]! & 0x7f, hdrLen = 2;
-    if (len === 126) { if (off + 4 > buf.length) break; len = buf.readUInt16BE(off + 2); hdrLen = 4; }
-    else if (len === 127) { if (off + 10 > buf.length) break; len = Number(buf.readBigUInt64BE(off + 2)); hdrLen = 10; }
-    const maskLen = masked ? 4 : 0;
-    if (off + hdrLen + maskLen + len > buf.length) break;
-    const payload = Buffer.alloc(len);
-    if (masked) {
-      const mask = buf.subarray(off + hdrLen, off + hdrLen + 4);
-      for (let i = 0; i < len; i++) payload[i] = buf[off + hdrLen + 4 + i]! ^ mask[i % 4]!;
-    } else buf.copy(payload, 0, off + hdrLen, off + hdrLen + len);
-    frames.push({ op, payload });
-    off += hdrLen + maskLen + len;
-  }
-  return { frames, rest: buf.subarray(off) };
-}
-
-function threadTsOf(task: string): string {
-  const h = createHash("sha256").update(task).digest();
-  return `${h.readUInt32BE(0)}.${String(h.readUInt32BE(4) % 1_000_000).padStart(6, "0")}`;
-}
-
-async function waitFor<T>(label: string, fn: () => T | Promise<T>, timeoutMs = 15_000): Promise<T> {
-  const end = Date.now() + timeoutMs;
-  let lastErr: unknown = null;
-  while (Date.now() < end) {
-    try {
-      const v = await fn();
-      if (v) return v;
-    } catch (e) {
-      lastErr = e;
-    }
-    await new Promise((r) => setTimeout(r, 50));
-  }
-  throw new Error(`timed out waiting for ${label}${lastErr ? `: ${String(lastErr)}` : ""}`);
-}
-
-class FakeCommaServer {
-  readonly server: Server;
-  base = "";
-  socket: Socket | null = null;
-  private allSockets = new Set<Socket>();
-  connectCount = 0;
-  requiredToken = "";
-  rejected401Count = 0;
-  auth = "";
-  dialUrl = "";
-  userAgent = "";
-  frames: Json[] = [];
-  asked: Json[] = [];
-  connectedFrame: Json = {
-    type: "connected",
-    connector_run_id: "run_1",
-    device_id: "dev_1",
-    owner_user_id: null,
-    product: "cft",
-    tenant_name: "Acme Org",
-    group_name: "Core Swarm",
-  };
-  answer: (req: Json) => Json | Promise<Json> = () => ({});
-  private replies = new Map<string, Json>();
-  private reqSeq = 0;
-
-  constructor() {
-    this.server = createServer((_req, res) => res.writeHead(404).end());
-    this.server.on("upgrade", (req, socket, head) => {
-      this.auth = String(req.headers.authorization ?? "");
-      if (this.requiredToken && this.auth !== `Bearer ${this.requiredToken}`) {
-        this.rejected401Count++;
-        socket.write("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
-        socket.destroy();
-        return;
-      }
-      this.dialUrl = String(req.url ?? "");
-      this.userAgent = String(req.headers["user-agent"] ?? "");
-      const key = String(req.headers["sec-websocket-key"] ?? "");
-      const accept = createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-      socket.write(
-        "HTTP/1.1 101 Switching Protocols\r\n" +
-        "Upgrade: websocket\r\n" +
-        "Connection: Upgrade\r\n" +
-        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
-      );
-      this.connectCount++;
-      this.socket = socket;
-      this.allSockets.add(socket);
-      let buf = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
-      socket.on("end", () => {
-        socket.end();
-      });
-      // (the station closing a socket while an answer is on its way resets it: that answer is lost as Comma's would be)
-      socket.on("error", () => {});
-      socket.on("close", () => {
-        this.allSockets.delete(socket);
-        if (this.socket === socket) this.socket = null;
-      });
-      socket.on("data", (chunk) => {
-        buf = Buffer.concat([buf, chunk]);
-        const dec = decodeWsFrames(buf);
-        buf = dec.rest;
-        for (const fr of dec.frames) {
-          if (fr.op === 8) { socket.end(); return; }
-          if (fr.op !== 1) continue;
-          const f = JSON.parse(fr.payload.toString("utf8"));
-          this.frames.push(f);
-          if (f.type === "request") {
-            this.asked.push(f);
-            // (the indexes held as sent, as Comma holds them: stats.ts `heldFrom`)
-            const answered = f.method === "stats.index" || f.method === "task.index" ? { epoch: f.params?.epoch ?? null, through: f.params?.through ?? 0 } : this.answer(f);
-            void Promise.resolve(answered).then(
-              (result) => { if (!socket.destroyed) socket.write(encodeWsText(JSON.stringify({ id: f.id, type: "response", result }))); },
-              (err) => { if (!socket.destroyed) socket.write(encodeWsText(JSON.stringify({ id: f.id, type: "error", error: (err as Error).message }))); },
-            );
-          } else if (f.type === "response" || f.type === "error") {
-            this.replies.set(String(f.id), f);
-          }
-        }
-      });
-      socket.write(encodeWsText(JSON.stringify(this.connectedFrame)));
-    });
-  }
-
-  static async start(): Promise<FakeCommaServer> {
-    const fake = new FakeCommaServer();
-    await new Promise<void>((r) => fake.server.listen(0, "127.0.0.1", r));
-    fake.base = `http://127.0.0.1:${(fake.server.address() as AddressInfo).port}`;
-    return fake;
-  }
-
-  sendJson(obj: Json) {
-    assert.ok(this.socket, "expected open Comma socket");
-    this.socket.write(encodeWsText(JSON.stringify(obj)));
-  }
-
-  async request(method: string, params: Json): Promise<Json> {
-    const id = `req-${++this.reqSeq}`;
-    this.sendJson({ id, type: "request", method, params });
-    return await waitFor(`reply ${method}`, () => this.replies.get(id));
-  }
-
-  posts(): Json[] {
-    return this.asked.filter((f) => f.method === "task.post").map((f) => f.params);
-  }
-
-  async close() {
-    for (const s of this.allSockets) s.destroy();
-    this.allSockets.clear();
-    this.socket?.destroy();
-    this.server.closeAllConnections();
-    await new Promise<void>((r) => this.server.close(() => r()));
-  }
-}
 
 async function startHost(
   bin: string,
@@ -246,7 +76,8 @@ test("Comma WS Worker full Node parity on real Pion ELF (handshake, cursors, mem
   const fakeBin = join(dir, "fakebin");
   const claudeHome = join(dir, "claude-home");
   const codexHome = join(dir, "codex-home");
-  const capturedArgsFile = join(dir, "captured-claude-args.json");
+  const capturedArgsDir = join(dir, "captured-args");
+  mkdirSync(capturedArgsDir, { recursive: true });
   mkdirSync(join(data, "mesh"), { recursive: true });
   mkdirSync(join(data, "agent", "skills", "machines"), { recursive: true });
   mkdirSync(join(data, "agent", "skills", "people"), { recursive: true });
@@ -266,7 +97,20 @@ test("Comma WS Worker full Node parity on real Pion ELF (handshake, cursors, mem
     `#!/usr/bin/env node
 const fs = require("node:fs");
 // (a turn's argv alone: the station's own probes, \`claude auth status\`, run it too)
-if (process.argv.includes("-p")) fs.writeFileSync(${JSON.stringify(capturedArgsFile)}, JSON.stringify(process.argv.slice(2)));
+if (process.argv.includes("-p")) {
+  const wsHash = require("node:crypto").createHash("sha256").update(fs.realpathSync(process.cwd())).digest("hex");
+  const dest = require("node:path").join(${JSON.stringify(capturedArgsDir)}, wsHash + ".json");
+  // Only the first turn creates the directory. Later turns must not overwrite its prompt.
+  if (fs.mkdirSync(dest + ".claim", { recursive: true })) {
+    const tmp = dest + "." + process.pid + ".tmp";
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(process.argv.slice(2)));
+      fs.renameSync(tmp, dest);
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
+  }
+}
 // Read one line from stdin and emit a minimal Claude stream-json result after calling chat_state all_done if MCP config exists.
 let cfgPath = "";
 for (let i = 0; i < process.argv.length - 1; i++) {
@@ -501,6 +345,35 @@ setTimeout(main, 120);
       messages: [{ seq: 1, author: { kind: "person", id: "u_ada" }, text: "hi codex" }],
     });
 
+    // A Task whose first put brings its links and no Message: no session begun yet; the next put's Message begins it, by
+    // who said it, its thread carrying the links the first put brought (surface.ts `put`: a session of its first
+    // Message heard)
+    await fake.request("task.invite", { task: "cnv_late", start: { requester: "u_ada", title: "Late first message", runtime: "claude" } });
+    const tsLate = threadTsOf("cnv_late");
+    const keyLate = `cm:TASK:${tsLate}`;
+    await fake.request("task.put", { task: "cnv_late", through: 0, messages: [], links: { web: "https://app.comma.surf/#/t/late", app: "comma://task?t=late" } });
+    // (nor does a Message of no words whose files none can fetch, surface.ts `put` dropping them first)
+    await fake.request("task.put", { task: "cnv_late", through: 1, messages: [{ seq: 1, author: { kind: "person", id: "u_bob" }, text: "", files: [{}] }] });
+    {
+      const db0 = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+      try {
+        assert.equal(db0.prepare("SELECT count(*) AS n FROM sessions WHERE key = ?").get(keyLate)?.n, 0, "an empty first put, and one of no words and no file to fetch, begin no session");
+      } finally {
+        db0.close();
+      }
+    }
+    await fake.request("task.put", { task: "cnv_late", through: 2, messages: [{ seq: 2, author: { kind: "person", id: "u_ada" }, text: "now" }] });
+    {
+      const db1 = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+      try {
+        assert.equal(db1.prepare("SELECT created_by FROM sessions WHERE key = ?").get(keyLate)?.created_by, "slack:cm:u_ada", "begun by who said the first Message heard");
+        const th = db1.prepare("SELECT links FROM threads WHERE surface='comma:cm' AND channel='TASK' AND thread_ts=?").get(tsLate) as { links: string | null } | undefined;
+        assert.deepEqual(JSON.parse(th?.links ?? "null"), { web: "https://app.comma.surf/#/t/late", app: "comma://task?t=late" }, "the links of the empty put on the thread");
+      } finally {
+        db1.close();
+      }
+    }
+
     // 3. task.put cursor semantics (P1-2) + inbound message + real runner turn (P1-3 memory overlay + P2-3 declared)
     const put1 = await fake.request("task.put", {
       task: "cnv_1",
@@ -524,8 +397,12 @@ setTimeout(main, 120);
     assert.equal(tasksAfterPut.cm.cnv_1.fetched, 42);
 
     // Wait for fake claude runner to run, verify P1-3 read-only Comma memory overlay AND P2-3 real turn end `declared: "all_done"`!
-    await waitFor("fake claude captured args", () => existsSync(capturedArgsFile));
-    const claudeArgv = JSON.parse(readFileSync(capturedArgsFile, "utf8")) as string[];
+    const db = new DatabaseSync(join(data, "stillfail.db"), { timeout: 5000 });
+    const sessRow = db.prepare("SELECT token, workspace FROM sessions WHERE key=?").get(key1) as { token: string; workspace: string };
+    const wsHash = createHash("sha256").update(realpathSync(sessRow.workspace)).digest("hex");
+    const key1CapturedArgsFile = join(capturedArgsDir, wsHash + ".json");
+    await waitFor("fake claude captured args for cnv_1", () => existsSync(key1CapturedArgsFile));
+    const claudeArgv = JSON.parse(readFileSync(key1CapturedArgsFile, "utf8")) as string[];
     const promptFileIdx = claudeArgv.indexOf("--append-system-prompt-file");
     const promptInlineIdx = claudeArgv.indexOf("--append-system-prompt");
     assert.ok(promptFileIdx >= 0 || promptInlineIdx >= 0, `expected --append-system-prompt(-file) in ${JSON.stringify(claudeArgv)}`);
@@ -547,13 +424,11 @@ setTimeout(main, 120);
       throw new Error(`${e.message}\nposts=${JSON.stringify(fake.posts())}\nturns=${JSON.stringify(tsRows)}\nstderr=${host.stderr()}`);
     });
 
-    // Verify SQLite state: codex bind respected, links saved on threads, session token fetched
-    const db = new DatabaseSync(join(data, "stillfail.db"), { timeout: 5000 });
+    // Verify SQLite state: codex bind respected, links saved on threads
     const bindRow = db.prepare("SELECT runtime, profile FROM sessions WHERE key=?").get(keyBind) as any;
     assert.equal(bindRow.runtime, "codex");
     assert.equal(bindRow.profile, "cx");
 
-    const sessRow = db.prepare("SELECT token, workspace FROM sessions WHERE key=?").get(key1) as any;
     const thRow = db.prepare("SELECT id, links FROM threads WHERE surface='comma:cm' AND channel='TASK' AND thread_ts=?").get(ts1) as any;
     assert.deepEqual(JSON.parse(thRow.links), { web: "https://app.comma.surf/#/t/1", app: "comma://task?t=1" });
 
@@ -802,8 +677,9 @@ setTimeout(main, 120);
       for (const f of readdirSync(runners).filter((n) => n.endsWith(".json"))) {
         try {
           const info = JSON.parse(readFileSync(join(runners, f), "utf8"));
-          if (typeof info.pgid === "number") try { process.kill(-info.pgid, "SIGKILL"); } catch {}
-          if (typeof info.runner === "number") try { process.kill(info.runner, "SIGKILL"); } catch {}
+          for (const pid of [info.pid, info.runner]) {
+            if (Number.isInteger(pid) && pid > 1) try { process.kill(pid, "SIGKILL"); } catch {}
+          }
         } catch {}
       }
     }

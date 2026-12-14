@@ -121,7 +121,7 @@ export function setup(options: RigOptions = {}) {
     views,
     subscribe: (id: number, topic: Topic) => store.subscribe(1, id, topic),
     /// Chat list `list` (`chats`' params) told its window, as `chats.window` tells it (views/calls.ts).
-    window: (list: Topic, rows: number) => views.setChatsWindow(parseTopic(list)!, rows),
+    window: (list: Topic, rows: number, group?: { group: string; groupRows: number }) => views.setChatsWindow(parseTopic(list)!, rows, group?.group, group?.groupRows),
     async readAll(uis: [Ui, number][]) {
       await host.time.pass(100);
       for (const [, message] of host.takeEmitted()) {

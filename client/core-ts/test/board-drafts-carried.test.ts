@@ -21,6 +21,7 @@ import { run } from "./run.ts";
 import type { Inner } from "../src/core.ts";
 import { handlers } from "../src/core/execute.ts";
 import { CoreError } from "../src/error.ts";
+import { keep } from "../src/refs.ts";
 import { isGoneDraft } from "../src/board-drafts.ts";
 import { type BoardDraftViews, draftKey, heldOf, install } from "../src/views/board-drafts.ts";
 import { startHarness } from "./harness.ts";
@@ -160,6 +161,18 @@ function device(stations: Rig[]) {
 }
 
 const task = (id: string, title: string, more: Record<string, unknown> = {}) => ({ id, title, station: `${WS}/sa`, stationName: "SA", ...more });
+
+test("boardDrafts expands only known legacy marks and keeps the original records", async () => {
+  const a = device([]);
+  const url = "https://app.still.fail/w/wsB/s/stB/chats/old-b";
+  const drafts = [task("d1", "检查 @[Deploy]"), task("d2", "@[NoSuch]"), task("d3", "@[Deploy]", { encoding: 1 })];
+  assert.equal((await a.put(drafts))._tag, "Success");
+  const before = structuredClone(heldOf(a.inner.data, WS));
+  assert.deepEqual(a.shown(), drafts);
+  keep(a.inner.data, [["Deploy", url]], WS);
+  assert.deepEqual(a.shown(), [task("d1", `检查 [Deploy](${url})`, { encoding: 1 }), drafts[1], drafts[2]]);
+  assert.deepEqual(heldOf(a.inner.data, WS), before);
+});
 
 test("what one device writes in 待派发 shows on another, its picture put up to the station it runs on, shown and sent there", async () => {
   const sa = station("sa");

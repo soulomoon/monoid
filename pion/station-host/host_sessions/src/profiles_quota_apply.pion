@@ -1,0 +1,184 @@
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+
+// An account's allowance read or reset taken in (accounts/index.ts `refreshQuota`, `resetQuota`): kept, told and
+// acted on as the read says.
+
+fn ProfileDoor::apply_quota_reset_done(
+  self : ProfileDoor,
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  token : Int64,
+  id : String,
+  key : String,
+  status : Int,
+  body_text : String,
+  quota_text : String,
+  notify_share : Bool,
+) -> Bool {
+  let ask = self.asker(token)
+  // Only clear spent/credit strikes when the provider confirmed an actual reset or re-read open headroom (`notify_share == true`, accounts/index.ts:2870).
+  if status >= 200 && status < 300 && notify_share {
+    let acc_key = stored_account_key(db, id).unwrap_or("")
+    owner.failover.reset_allowance(db, id, account_key=acc_key)
+  }
+  if quota_text != "" {
+    match base_codec::json_parse(quota_text) {
+      Ok(q) => match w_opt {
+        Some(w) => keep_quota(w, db, id, q)
+        None => {
+          let _ = db.run(
+            "INSERT INTO profile_status(profile,quota_json,quota_at) VALUES(?1,?2,0) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json",
+            [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(q))],
+          )
+        }
+      }
+      Err(_) => ()
+    }
+  }
+  if notify_share {
+    match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::QuotaReset(id, key)) }; None => () }
+  }
+  match ask {
+    Some(a) => a.answer(status, "application/json", body_text)
+    None => ()
+  }
+  notify_share
+}
+
+fn same_profile_quota(before : Option[base_codec::Json], after : base_codec::Json, prev_check : Option[base_codec::Json], now : Int64) -> Bool {
+  match before {
+    None => false
+    Some(prev) => {
+      let prev_at = match prop(prev, "checkedAt") { Num(n, _) => n.to_int64(); _ => 0L }
+      if prev_at <= 0L { return false }
+      let after_at = match prop(after, "checkedAt") { Num(n, _) => n.to_int64(); _ => 0L }
+      if prev_at / 3600000L != after_at / 3600000L { return false }
+      match prev_check {
+        Some(chk) => match prop(chk, "checkedAt") {
+          Num(cn, _) => {
+            let check_at = cn.to_int64()
+            if (prev_at > check_at) != (after_at > check_at) { return false }
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      base_codec::json_stringify(without_key(normalize_quota_comparable_fields(prev, Some(now)), "checkedAt")) ==
+      base_codec::json_stringify(without_key(normalize_quota_comparable_fields(after, Some(now)), "checkedAt"))
+    }
+  }
+}
+
+// Whether an allowance's answer is still the one asked: its ticket the latest, its sign-in the same (accounts/index.ts
+// `readQuota`: a generation moved on returns what is kept, nothing done of the answer).
+fn ProfileDoor::quota_answer_current(self : ProfileDoor, id : String, ticket : Int64, login_gen : Int64) -> Bool {
+  self.tokens.quota_current(id, ticket) && login_gen == self.tokens.login_generation_of(id)
+}
+
+// A login its allowance's reading finds over is checked again, once (accounts/index.ts `readQuota` :3214-3237: the
+// answer applied first, then `signedOut && state !== "login"` checks again): only an answer `apply_quota_checked`
+// applied asks it (`applied`, its first answer: a signed-out one applied is always so). One it left as it was (a newer
+// reading or a sign-in passed it by, a restricted block standing) asks nothing, as it changed nothing. A Codex or Agy
+// subscription is never checked again: `apply_quota_checked` already said it signed out (Codex `codexRevoked`, as
+// `codexLogin` does, so no `codex app-server` is started for a revoked login; Agy as Node keeps it, since `agy acp`
+// cannot renew it and answers an empty catalog). `prev_check` is the check kept before the answer was applied. Whether
+// a check was asked.
+fn ProfileDoor::recheck_quota_over(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  text : String,
+  applied : Bool,
+  prev_check : Option[base_codec::Json],
+  profile : Option[base_codec::Json],
+) -> Bool {
+  if !applied { return false }
+  let over = match base_codec::json_parse(text) { Ok(q) => prop(q, "signedOut") is Bool(true); Err(_) => false }
+  let said_login = match prev_check { Some(c) => field(c, "state") == "login"; None => false }
+  match profile {
+    Some(p) if over && !said_login && !is_borrowed(p) => {
+      let rt = field(p, "runtime")
+      if field(prop(p, "access"), "kind") == "subscription" && (rt == "codex" || rt == "agy") { return false }
+      // (the one way a check is asked: profiles_member.pion `submit_check_any`)
+      self.submit_check_any(id, base_codec::json_stringify(p), true, "", prev_check_json_of(db, id), from="profiles_quota_apply:105")
+    }
+    _ => false
+  }
+}
+
+fn ProfileDoor::apply_quota_checked(
+  self : ProfileDoor,
+  db : sql_db::Db,
+  id : String,
+  text : String,
+  now : Int64,
+  ticket : Int64,
+  login_gen : Int64,
+  profile : Option[base_codec::Json],
+  cloud : Option[base_codec::Json],
+  words : host_upkeep::Words,
+  stands~ : Bool = true,
+) -> (Bool, base_codec::Json, Option[String]) {
+  let (prev_check, stored) = status_of(db, id)
+  if !self.quota_answer_current(id, ticket, login_gen) {
+    return (false, stored.unwrap_or(base_codec::json_null()), None)
+  }
+  if stands && stored_is_restricted_blocked(stored) {
+    return (false, stored.unwrap_or(base_codec::json_null()), None)
+  }
+  let quota = match base_codec::json_parse(text) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let unanswered = prop(quota, "unanswered") is Bool(true)
+  let signed_out = prop(quota, "signedOut") is Bool(true)
+  let clean_quota = strip_quota_internal(quota)
+  let keep_standing = quota_keep_standing(stored, signed_out, unanswered, now)
+  let quota_unchanged = stands && same_profile_quota(stored, clean_quota, prev_check, now)
+  let mut notify_err : Option[String] = None
+  if signed_out {
+    let prev_state = match prev_check { Some(c) => field(c, "state"); None => "" }
+    let detail = field(clean_quota, "detail")
+    // (accounts/index.ts `revoke`: the check before kept, its models too, said to sign in; a Codex subscription's
+    // marked `codexRevoked`, which outlives its CLI's status and a restart)
+    let rf : Array[(String, base_codec::Json)] = match prev_check { Some(Obj(f)) => f.copy(); _ => [("models", base_codec::json_null())] }
+    base_codec::json_obj_set(rf, "state", base_codec::json_str("login"))
+    base_codec::json_obj_set(rf, "detail", base_codec::json_str(detail))
+    base_codec::json_obj_set(rf, "checkedAt", sql_db::int64_to_json(now))
+    match profile { Some(p) if field(p, "runtime") == "codex" => base_codec::json_obj_set(rf, "codexRevoked", base_codec::json_bool(true)); _ => () }
+    let revoked = base_codec::json_obj(rf)
+    let _ = db.run(
+      "INSERT INTO profile_status(profile,check_json) VALUES(?1,?2) ON CONFLICT(profile) DO UPDATE SET check_json=excluded.check_json",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(revoked))],
+    )
+    match self.on_checked_transition(id, prev_state, stored.is_some(), "login", profile, cloud, words, now) {
+      Ok(_) => ()
+      Err(e) => notify_err = Some(e)
+    }
+  } else if !unanswered && field(clean_quota, "state") == "ok" {
+    // (accounts/index.ts `codexLogin`: the provider taking the login again clears what its refusal kept)
+    match prev_check {
+      Some(Obj(f)) if prop(base_codec::json_obj(f), "codexRevoked") is Bool(true) => {
+        let kept : Array[(String, base_codec::Json)] = []
+        for kv in f { if kv.0 != "codexRevoked" { kept.push(kv) } }
+        base_codec::json_obj_set(kept, "state", base_codec::json_str("ok"))
+        base_codec::json_obj_set(kept, "detail", base_codec::json_str(words.tr("station.profile.signedIn", [])))
+        let _ = db.run("UPDATE profile_status SET check_json=?2 WHERE profile=?1", [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(base_codec::json_obj(kept)))])
+      }
+      _ => ()
+    }
+  }
+  if !keep_standing {
+    let was_blocked = match stored { Some(q) => field(q, "state") == "blocked"; None => false }
+    let _ = db.run(
+      "INSERT INTO profile_status(profile,quota_json) VALUES(?1,?2) ON CONFLICT(profile) DO UPDATE SET quota_json=excluded.quota_json",
+      [base_codec::json_str(id), base_codec::json_str(base_codec::json_stringify(clean_quota))],
+    )
+    if was_blocked && field(clean_quota, "state") == "ok" { self.login_cooldown.clear(id) }
+    if quota_moved(stored, clean_quota) { self.status_moved(id) }
+  }
+  self.sync_auth_revoked_on_quota(id, clean_quota, unanswered, signed_out)
+  let _ = self.on_quota_checked_followups(id, profile, prev_check, clean_quota, prop(quota, "recheck") is Bool(true), signed_out)
+  let out = if keep_standing { stored.unwrap_or(clean_quota) } else { clean_quota }
+  ((!keep_standing && !quota_unchanged) || signed_out, out, notify_err)
+}

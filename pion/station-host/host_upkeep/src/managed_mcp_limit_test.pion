@@ -1,0 +1,109 @@
+// Unit tests for unified 512 managed MCP tool cap, pagination cap, and `toolsTruncated` propagation.
+
+fn make_n_tools(n : Int) -> Array[McpTool] {
+  let out : Array[McpTool] = []
+  let schema = mcp_json("{\"type\":\"object\",\"properties\":{}}")
+  for i in 0..<n {
+    out.push(McpTool::{ name: "tool_" + i.to_string(), description: "Tool " + i.to_string(), input_schema: schema })
+  }
+  out
+}
+
+test "managed MCP limits unified at 512 and 64 pages" {
+  debug_assert(station_tools::MOST_TOOLS_PER_SERVER == 512, "MOST_TOOLS_PER_SERVER == 512")
+  debug_assert(MAX_CATALOG_TOOLS_PER_SERVER == 512, "MAX_CATALOG_TOOLS_PER_SERVER == 512")
+  debug_assert(MCP_LIST_PAGES == 64, "MCP_LIST_PAGES == 64")
+}
+
+test "managed MCP view, catalog persistence, and peer sync preserve 512 cap and toolsTruncated" {
+  let tmp = station_sys::tmpdir() + "/stillfail-mcp-limit-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(tmp), "mkdir tmp")
+
+  let exact_512 = make_n_tools(512)
+  let over_513 = make_n_tools(513)
+
+  // Write a catalog with one exact-512 server (not truncated) and one 513-tool server (truncated on load).
+  let exact_arr : Array[base_codec::Json] = []
+  for t in exact_512 { exact_arr.push(t.to_json()) }
+  let over_arr : Array[base_codec::Json] = []
+  for t in over_513 { over_arr.push(t.to_json()) }
+  let cat = base_codec::json_obj([
+    ("v", base_codec::json_int(1)),
+    (
+      "local",
+      base_codec::json_obj([
+        ("exact", base_codec::json_obj([("tools", base_codec::json_arr(exact_arr))])),
+        ("over", base_codec::json_obj([("tools", base_codec::json_arr(over_arr))])),
+      ]),
+    ),
+    ("peers", base_codec::json_obj([])),
+  ])
+  let _ = station_sys::write_file_atomic(tmp + "/mcp-catalog.json", base_codec::json_stringify(cat).to_bytes())
+
+  let m = snap_manager(tmp)
+  m.load_catalog()
+
+  let snaps = m.local_snapshots.lock()
+  let (exact_raw, exact_trunc) = snaps.get("exact").unwrap_or(("[]", true))
+  let (over_raw, over_trunc) = snaps.get("over").unwrap_or(("[]", false))
+  m.local_snapshots.unlock()
+  debug_assert(tools_of_json(exact_raw).length() == 512 && !exact_trunc, "exact 512 tools not truncated")
+  debug_assert(tools_of_json(over_raw).length() == 512 && over_trunc, "513 tools capped to 512 and marked truncated")
+
+  // Persist and reload: `over` keeps toolsTruncated=true even though persisted array has 512 items.
+  m.persist_catalog()
+  let m2 = snap_manager(tmp)
+  m2.load_catalog()
+  let snaps2 = m2.local_snapshots.lock()
+  let (_, exact_trunc2) = snaps2.get("exact").unwrap_or(("[]", true))
+  let (over_raw2, over_trunc2) = snaps2.get("over").unwrap_or(("[]", false))
+  m2.local_snapshots.unlock()
+  debug_assert(!exact_trunc2, "exact 512 stays non-truncated after round-trip")
+  debug_assert(tools_of_json(over_raw2).length() == 512 && over_trunc2, "truncated flag survives round-trip")
+
+  // `view_of` and `shared_list` expose `toolsTruncated`.
+  let cfg_exact = station_tools::normalize_server_entry(mcp_json("{\"command\":\"fake\",\"shared\":true}"))
+  let cfg_over = station_tools::normalize_server_entry(mcp_json("{\"command\":\"fake\",\"shared\":true}"))
+  let held = m2.slots.lock()
+  held.set("exact", Slot::{ name: "exact", cfg_raw: "{\"command\":\"fake\",\"shared\":true}", workspace: None, enabled: true, shared: true, key: "k1", status: "ready", tools_raw: exact_raw, tools_truncated: false, error: None, failures: 0, connected_at: 0L, gen: 1, retry_at: 0L, stdio: None, http: None, sse: None })
+  held.set("over", Slot::{ name: "over", cfg_raw: "{\"command\":\"fake\",\"shared\":true}", workspace: None, enabled: true, shared: true, key: "k2", status: "ready", tools_raw: over_raw2, tools_truncated: true, error: None, failures: 0, connected_at: 0L, gen: 1, retry_at: 0L, stdio: None, http: None, sse: None })
+  m2.slots.unlock()
+
+  let views = m2.view_of([("exact", cfg_exact), ("over", cfg_over)])
+  debug_assert(views.length() == 2, "two views")
+  debug_assert(station_common::json_bool_field(views[0], "toolsTruncated") == Some(false), "exact view toolsTruncated=false")
+  debug_assert(station_common::json_bool_field(views[1], "toolsTruncated") == Some(true), "over view toolsTruncated=true")
+
+  let shared = m2.shared_list(ws=Some("ws-1"))
+  let shared_str = base_codec::json_stringify(shared)
+  debug_assert(shared_str.contains("\"toolsTruncated\":false") && shared_str.contains("\"toolsTruncated\":true"), "shared_list carries toolsTruncated")
+
+  // Peer pull caps > 512 tools to 512 and records toolsTruncated=true.
+  let pull_ans = base_codec::json_obj([
+    (
+      "servers",
+      base_codec::json_arr([
+        base_codec::json_obj([
+          ("name", base_codec::json_str("remote_over")),
+          ("tools", base_codec::json_arr(over_arr)),
+        ]),
+      ]),
+    ),
+  ])
+  let ok = m2.peer_server_pulled("ws-1", "aaaa1111", "Host-A", "remote_over", "h", (Ok(pull_ans), false), 1000L)
+  debug_assert(ok, "peer_server_pulled ok")
+  let pc = m2.peer_catalog.lock()
+  let ws_raw = pc.get("ws-1").unwrap_or("{}")
+  m2.peer_catalog.unlock()
+  let ws_map = parse_ws_peers_map(ws_raw)
+  match ws_map.get("aaaa1111") {
+    Some((_, _, srvs)) => match srvs.get("remote_over") {
+      Some((_, ts, tr)) => debug_assert(ts.length() == 512 && tr, "peer server capped at 512 with toolsTruncated=true")
+      None => panic("missing remote_over")
+    }
+    None => panic("missing peer aaaa1111")
+  }
+
+  let _ = station_sys::unlink(tmp + "/mcp-catalog.json")
+  let _ = station_sys::rmdir(tmp)
+}

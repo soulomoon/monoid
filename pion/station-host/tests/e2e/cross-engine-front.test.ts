@@ -62,9 +62,7 @@ test("a handover by the launcher with its mesh front: Node → Pion → Node, th
     twins.scripts = fresh("scripts-front");
     writeFileSync(join(twins.scripts, "nudge.sh"), script([["nudge", mcp(1, "chat_post", { to: "$TO", text: "named it", title: "Front chat", kind: "all_done", done: "named the chat" })]]));
     // Each station binds where the system puts it, as a station does (a port of its own each time it binds: one bound
-    // again is seen by its sockets), and the plane is told its address once it listens there. The plane tells a process
-    // its peers as it connects: the peer, started after, is told the station's; each process the station hands over to
-    // is told the peer's.
+    // again is seen by its sockets), and the plane is told its address once it listens there.
     const s = await twins.station("node", { later: true });
     twins.stations.push(s);
     await twins.launch(s);
@@ -76,7 +74,19 @@ test("a handover by the launcher with its mesh front: Node → Pion → Node, th
     twins.plane.names.set(peer.id, "peer");
     await twins.launch(peer);
     twins.plane.peers.push({ id: peer.id, name: "peer", ips: [`127.0.0.1:${peer.meshPorts()[0]!}`] });
-    for (const x of twins.stations) await until(`${x.id.slice(0, 8)}: online at the plane`, () => readJson(join(x.data, "run", "presence.json"))?.online === true, x.tail, 30_000);
+    for (const x of twins.stations) {
+      await until(`${x.id.slice(0, 8)}: online at the plane`, () =>
+        readJson(join(x.data, "run", "presence.json"))?.online === true && twins.plane.connected(x.id), x.tail, 30_000, x.exited);
+    }
+    // The first station can connect before the peer has an address. Save both peers before the first handover.
+    twins.plane.pushPeers();
+    const hasPeers = (x: Station, ...ids: string[]) => {
+      const peers = readJson(join(x.data, "mesh", "cloud.json"))?.peers;
+      return Array.isArray(peers) && ids.every((id) => peers.some((p) => p.id === id));
+    };
+    for (const x of twins.stations) {
+      await until(`${x.id.slice(0, 8)}: both peers saved`, () => hasPeers(x, s.id, peer.id), x.tail, 30_000, x.exited);
+    }
     const front = frontPid(s.data);
     assert.ok(front > 0 && alive(front), `the launcher runs a front: ${s.tail()}`);
     const first = await s.ask("GET", "/sessions");
@@ -121,6 +131,8 @@ test("a handover by the launcher with its mesh front: Node → Pion → Node, th
         await until("100 member streams leave no Unix descriptors behind", () => unixFdCount(next) <= before,
           () => `before: ${before}, after: ${unixFdCount(next)}\n${s.tail()}`, 3000, s.exited);
       }
+      await until(`${hop.name}: online at the plane with its peer`, () =>
+        twins.plane.connected(s.id) && hasPeers(s, peer.id), s.tail, 30_000, s.exited);
       // its peer asks it over the mesh, and it asks its peer
       at = `${hop.name}: peer`;
       const asked = await listed(twins, peer, s, `asked-${i}`);

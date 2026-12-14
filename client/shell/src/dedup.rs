@@ -16,7 +16,7 @@
 //!   16 MiB `FIDEDUPERANGE` deduplication so oversized candidate pairs (> `maxBytesHashed`)
 //!   complete cleanly across rounds without restarting or starving foreground work.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -233,8 +233,15 @@ impl DedupReport {
 /// Per-round lock-free cancel flags registered BEFORE worker spawn so `cancel` can never miss
 /// a freshly submitted async round or have its signal cleared when the worker thread begins.
 static NEXT_CANCEL_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_CANCELS: LazyLock<Mutex<HashMap<u64, (String, Arc<AtomicBool>)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static ACTIVE_CANCELS: LazyLock<Mutex<ActiveCancels>> = LazyLock::new(|| Mutex::new(ActiveCancels::default()));
+
+/// The registered rounds by id, and their ids by session so `cancel_session` touches only that session's rounds.
+/// A session's set leaves `by_session` with its last round.
+#[derive(Default)]
+struct ActiveCancels {
+    by_id: HashMap<u64, (String, Arc<AtomicBool>)>,
+    by_session: HashMap<String, HashSet<u64>>,
+}
 
 pub(crate) struct CancelRegistration {
     id: u64,
@@ -249,24 +256,32 @@ impl CancelRegistration {
 
 impl Drop for CancelRegistration {
     fn drop(&mut self) {
-        let mut flags = ACTIVE_CANCELS.lock().unwrap();
-        flags.remove(&self.id);
+        let mut active = ACTIVE_CANCELS.lock().unwrap();
+        let Some((session_key, _)) = active.by_id.remove(&self.id) else { return };
+        if let Some(ids) = active.by_session.get_mut(&session_key) {
+            ids.remove(&self.id);
+            if ids.is_empty() {
+                active.by_session.remove(&session_key);
+            }
+        }
     }
 }
 
 pub(crate) fn register_cancel(session_key: &str) -> CancelRegistration {
     let id = NEXT_CANCEL_ID.fetch_add(1, Ordering::Relaxed);
     let flag = Arc::new(AtomicBool::new(false));
-    let mut flags = ACTIVE_CANCELS.lock().unwrap();
-    flags.insert(id, (session_key.to_string(), flag.clone()));
+    let mut active = ACTIVE_CANCELS.lock().unwrap();
+    active.by_id.insert(id, (session_key.to_string(), flag.clone()));
+    active.by_session.entry(session_key.to_string()).or_default().insert(id);
     CancelRegistration { id, flag }
 }
 
 pub(crate) fn cancel_session(session_key: &str) -> bool {
-    let flags = ACTIVE_CANCELS.lock().unwrap();
+    let active = ACTIVE_CANCELS.lock().unwrap();
+    let Some(ids) = active.by_session.get(session_key) else { return false };
     let mut matched = false;
-    for (k, flag) in flags.values() {
-        if k == session_key {
+    for id in ids {
+        if let Some((_, flag)) = active.by_id.get(id) {
             flag.store(true, Ordering::Release);
             matched = true;
         }
@@ -275,9 +290,9 @@ pub(crate) fn cancel_session(session_key: &str) -> bool {
 }
 
 pub(crate) fn cancel_all() -> usize {
-    let flags = ACTIVE_CANCELS.lock().unwrap();
+    let active = ACTIVE_CANCELS.lock().unwrap();
     let mut n = 0;
-    for (_, flag) in flags.values() {
+    for (_, flag) in active.by_id.values() {
         flag.store(true, Ordering::Release);
         n += 1;
     }
@@ -2440,5 +2455,78 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn session_ids(key: &str) -> Option<usize> {
+        ACTIVE_CANCELS.lock().unwrap().by_session.get(key).map(HashSet::len)
+    }
+
+    #[test]
+    fn cancel_session_flags_every_round_of_its_session_only() {
+        let _guard = TEST_GLOBAL_LOCK.read().unwrap();
+        let a = "cancel-index:a";
+        let b = "cancel-index:b";
+        let a1 = register_cancel(a);
+        let a2 = register_cancel(a);
+        let a3 = register_cancel(a);
+        let b1 = register_cancel(b);
+        assert_eq!(session_ids(a), Some(3));
+        assert_eq!(session_ids(b), Some(1));
+
+        assert!(cancel_session(a));
+        for reg in [&a1, &a2, &a3] {
+            assert!(reg.flag().load(Ordering::Acquire));
+        }
+        assert!(!b1.flag().load(Ordering::Acquire));
+        assert!(!cancel_session("cancel-index:none"));
+
+        // (cancelling again changes nothing)
+        assert!(cancel_session(a));
+        assert_eq!(session_ids(a), Some(3));
+        assert!(!b1.flag().load(Ordering::Acquire));
+
+        drop(a2);
+        assert_eq!(session_ids(a), Some(2));
+        drop(a1);
+        drop(a3);
+        assert_eq!(session_ids(a), None);
+        assert!(!cancel_session(a));
+        assert_eq!(session_ids(b), Some(1));
+
+        // (a round registered after the session emptied starts uncancelled)
+        let a4 = register_cancel(a);
+        assert!(!a4.flag().load(Ordering::Acquire));
+        assert_eq!(session_ids(a), Some(1));
+        assert!(cancel_session(a));
+        assert!(a4.flag().load(Ordering::Acquire));
+        drop(a4);
+        drop(b1);
+        assert_eq!(session_ids(a), None);
+        assert_eq!(session_ids(b), None);
+        assert!(!cancel_session(b));
+        let active = ACTIVE_CANCELS.lock().unwrap();
+        assert!(active.by_id.values().all(|(k, _)| k != a && k != b));
+    }
+
+    #[test]
+    fn cancel_registrations_from_many_threads_leave_no_session_behind() {
+        let _guard = TEST_GLOBAL_LOCK.read().unwrap();
+        let key = "cancel-index:threads";
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        let reg = register_cancel(key);
+                        cancel_session(key);
+                        assert!(reg.flag().load(Ordering::Acquire));
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert_eq!(session_ids(key), None);
+        assert!(!cancel_session(key));
     }
 }

@@ -1,0 +1,203 @@
+// Before importing any rows, remove the exact session incarnations deleted since the copy was made.
+// Folded owns the temporary database. Keep both the ledger and the session scan off the heap.
+import "base_codec"
+import "crypto"
+import "js_json"
+import "sql_db"
+
+fn live_text(v : js_json::JValue, field : String) -> String {
+  text_or(jval_get(v, field), "")
+}
+
+fn live_target(files : Files, data : String, id : String) -> Result[js_json::JValue, String] {
+  let config = read_json(files, files.join([data, "config.json"]))?
+  let backup = match jval_get(config, "backup") { Some(v) => v; None => return Err("Missing backup configuration") }
+  let mut found : Option[js_json::JValue] = None
+  for t in list_of(jval_get(backup, "s3")) {
+    if live_text(t, "id") != id { continue }
+    if found.is_some() { return Err("Duplicate S3 target") }
+    found = Some(t)
+  }
+  match found { Some(t) => Ok(t); None => Err("Missing S3 restore target") }
+}
+
+fn live_prefix(raw : String) -> String {
+  let mut start = 0
+  let mut end = raw.length()
+  while start < end && raw.code_unit_at(start) <= 32 { start += 1 }
+  while end > start && raw.code_unit_at(end - 1) <= 32 { end -= 1 }
+  while start < end && raw.code_unit_at(start) == 47 { start += 1 }
+  while end > start && raw.code_unit_at(end - 1) == 47 { end -= 1 }
+  raw.slice(start, end)
+}
+
+fn live_db[T](r : Result[T, sql_db::SqlError]) -> Result[T, String] {
+  match r { Ok(x) => Ok(x); Err(e) => Err(e.message) }
+}
+
+fn filter_live_restore(folded : Folded, files : Files, data : String, dir : String, ready : js_json::JValue,
+  head : js_json::JValue) -> Result[Unit, String] {
+  let f = match jval_get(ready, "liveFilter") { None => return Ok(()); Some(v) => v }
+  let ws = live_text(head, "workspace")
+  let origin = live_text(head, "origin")
+  let id = live_text(f, "target")
+  if id == "" || live_text(ready, "from") != "s3:"+id || live_text(ready, "workspace") != ws ||
+  live_text(ready, "origin") != origin || live_text(ready, "gen") != live_text(head, "gen") {
+    return Err("The S3 restore scope changed")
+  }
+  let t = live_target(files, data, id)?
+  let key = match crypto::hex_to_bytes(live_text(t, "encryptionKey")) {
+    Some(k) if k.length() == 32 => k
+    _ => return Err("Invalid S3 restore key")
+  }
+  let prefix = live_prefix(text_or(jval_get(t, "prefix"), "stillfail-backup"))
+  let tag = fn(s : String) -> String { crypto::hmac_sha256_hex(key, s.to_bytes()).slice(0, 32) }
+  let base = (if prefix == "" { "" } else { prefix+"/" })+"archive/"+tag("ws:"+ws)+"/"+tag("origin:"+origin)
+  let binding = crypto::sha256_hex((live_text(t, "bucket")+"\n"+base).to_bytes())
+  if binding != live_text(f, "binding") { return Err("The S3 restore target changed") }
+  let pages = num_of(jval_get(f, "pages"))
+  let mut digest = live_text(f, "ledger")
+  if !hash_ok(digest) || !hash_ok(live_text(f, "revision")) || pages < 1.0 || pages != floor_double(pages) || pages > 2147483647.0 {
+    return Err("Invalid S3 deletion ledger")
+  }
+  folded.flush()?
+  let db = folded.db
+  live_db(db.exec("CREATE TEMP TABLE restore_deleted(tag TEXT PRIMARY KEY) WITHOUT ROWID"))?
+  live_db(db.exec("CREATE TEMP TABLE departed(thread INTEGER,session TEXT,workspace TEXT,PRIMARY KEY(thread,session)) WITHOUT ROWID"))?
+  for i in 0..<pages.to_int() {
+    let path = files.join([dir, "live-"+i.to_string()])
+    let page = match files.read(path)? { Some(s) => s; None => return Err("Missing S3 deletion page") }
+    digest = crypto::sha256_hex((digest+"\n"+page).to_bytes())
+    let tags = page.split("\n")
+    if tags.length() > 512 { return Err("Oversized S3 deletion page") }
+    for entry in tags {
+      if !hash_ok(entry) { return Err("Invalid S3 deletion tag") }
+      let _ = live_db(db.run("INSERT OR IGNORE INTO restore_deleted VALUES (?)", [base_codec::json_str(entry)]))?
+    }
+  }
+  if digest != live_text(f, "digest") { return Err("The staged S3 deletion pages changed") }
+  let mut cursor = ""
+  let sessions = base_codec::json_int(order_of("sessions"))
+  let links = base_codec::json_int(order_of("thread_sessions"))
+  while true {
+    let rows = live_db(db.all("SELECT k,line FROM rows WHERE tbl=? AND k>? ORDER BY k LIMIT 256", [sessions, base_codec::json_str(cursor)]))?
+    for row in rows {
+      cursor = field_text(row, "k")
+      let record = js_json::parse(field_text(row, "line"))?
+      let item = match jval_get(record, "row") { Some(v) => v; None => return Err("Invalid session record") }
+      let name = live_text(item, "key")
+      let created = match jval_get(item, "created_at") {
+        Some(js_json::JValue::Num(n)) if n >= 0.0 && n <= 9007199254740991.0 && n == floor_double(n) => n.to_int64()
+        _ => return Err("Invalid session creation time")
+      }
+      let token = crypto::hmac_sha256_hex(key, ("session\n"+binding+"\n"+created.to_string()+"\n"+name).to_bytes())
+      if live_db(db.first("SELECT 1 FROM restore_deleted WHERE tag=?", [base_codec::json_str(token)]))? is None { continue }
+      // A shared thread survives while this workspace still has a member.
+      let threads = live_db(db.all("SELECT thread FROM rows WHERE tbl=? AND session=? AND thread IS NOT NULL", [links, base_codec::json_str(name)]))?
+      let _ = live_db(db.run(
+        "INSERT INTO departed SELECT thread,session,?1 FROM rows WHERE tbl=?2 AND session=?3 AND thread IS NOT NULL AND COALESCE(?4,?5)=?5",
+        [base_codec::json_str(live_text(item,"workspace")),links,base_codec::json_str(name),jval_param(jval_get(item,"ws")),base_codec::json_str(ws)]))?
+      folded.apply(js_json::stringify(rec2("gone", jval_str("session"), "key", jval_str(name))))?
+      for link in threads {
+        let tid = field_num(link, "thread")
+        if live_db(db.first(
+          "SELECT 1 FROM rows m JOIN rows s ON s.tbl=?1 AND s.session=m.session WHERE m.tbl=?2 AND m.thread=?3 AND COALESCE(json_extract(s.line,'$.row.ws'),?4)=?4 LIMIT 1",
+          [sessions,links,base_codec::json_int64(tid.to_int64()),base_codec::json_str(ws)]))? is None {
+          folded.apply(js_json::stringify(rec2("gone", jval_str("thread"), "id", jval_num(tid))))?
+        }
+      }
+    }
+    if rows.length() < 256 { break }
+  }
+  live_shared_uploads(folded,files,live_text(head,"dataDir"),data,ws)
+}
+
+// A deleted member can own the only copy of an upload in a thread that survives.
+// Authorize the old path against that member and the new path against a remaining
+// member. The normal restore guard still checks the result before placing any bytes.
+fn live_upload_dir(files : Files, data : String, key : String, workspace : String) -> Option[String] {
+  if workspace == "" || has_nul(workspace) || has_nul(key) || key == "" { return None }
+  match external_session_upload_tag(files,data,key,workspace) {
+    Some(tag) => return Some(files.join([data,"session-uploads",tag]))
+    None => ()
+  }
+  let room = match files.session_room_of_path(data,workspace) { Some(r) => r; None => return None }
+  if files.base_of(room) != key && files.session_room_dir_of(data,key) != Some(room) { return None }
+  if files.join([room,"workspace"]) != workspace { return None }
+  Some(files.join([workspace,"uploads"]))
+}
+
+fn live_shared_uploads(folded : Folded, files : Files, from : String, data : String, ws : String) -> Result[Unit,String] {
+  folded.flush()?
+  let db = folded.db
+  let tbl = fn(name : String) -> base_codec::Json { base_codec::json_int(order_of(name)) }
+  // A NULL workspace belongs to the old head. An explicit empty workspace stays distinct.
+  // Choose only after all tombstones have been applied, including those on later pages.
+  live_db(db.exec("CREATE TEMP TABLE successors(thread INTEGER,session TEXT,survivor TEXT,workspace TEXT,PRIMARY KEY(thread,session)) WITHOUT ROWID"))?
+  let _ = live_db(db.run(
+    "INSERT INTO successors SELECT d.thread,d.session,s.session,json_extract(s.line,'$.row.workspace') FROM departed d JOIN rows s ON s.tbl=?1 AND s.session=("+
+    "SELECT m.session FROM rows m JOIN rows v ON v.session=m.session AND v.tbl=?1 WHERE m.thread=d.thread AND m.tbl=?2 AND COALESCE(json_extract(v.line,'$.row.ws'),?3)=?3 "+
+    "ORDER BY json_extract(m.line,'$.row.left_at') IS NOT NULL,json_extract(v.line,'$.row.created_at'),m.session LIMIT 1)",
+    [tbl("sessions"),tbl("thread_sessions"),base_codec::json_str(ws)]))?
+  let _ = live_db(db.run(
+    "UPDATE rows AS r SET line=json_set(r.line,'$.row.home',s.survivor) FROM successors s WHERE r.tbl=? AND r.thread=s.thread AND json_extract(r.line,'$.row.home')=s.session",
+    [tbl("threads")]))?
+  let _ = live_db(db.run(
+    "UPDATE rows AS r SET line=json_set(r.line,'$.row.conv',s.survivor) FROM (SELECT session,min(survivor) AS survivor FROM successors GROUP BY session) s WHERE r.tbl=?1 AND json_extract(r.line,'$.row.conv')=s.session AND COALESCE(json_extract(r.line,'$.row.ws'),?2)=?2",
+    [tbl("sessions"),base_codec::json_str(ws)]))?
+  if live_db(db.first("SELECT 1 FROM successors LIMIT 1",[]))? is None { return Ok(()) }
+  // New file records and replacement messages must not reenter the scan.
+  let end = base_codec::json_int64(folded.seq)
+  let mut cursor = 0L
+  while true {
+    // A page's replacement rows are written before the next page is read.
+    folded.flush()?
+    let rows = live_db(db.all(
+      "SELECT r.seq,r.line,r.thread FROM rows r WHERE r.seq>? AND r.seq<=? AND +r.tbl IN (?,?) AND r.thread IN (SELECT thread FROM successors) "+
+      "AND EXISTS (SELECT 1 FROM attached a WHERE a.tbl=r.tbl AND a.k=r.k) ORDER BY r.seq LIMIT 64",
+      [base_codec::json_int64(cursor),end,tbl("entries"),tbl("letters")]))?
+    for r in rows {
+      cursor = field_num(r,"seq").to_int64()
+      let tid = base_codec::json_int64(field_num(r,"thread").to_int64())
+      let owners = live_db(db.all(
+        "SELECT d.session,d.workspace AS old,s.survivor,s.workspace AS dest FROM departed d JOIN successors s USING(thread,session) WHERE d.thread=?",[tid]))?
+      let rec = js_json::parse(field_text(r,"line"))?
+      let row = match jval_get(rec,"row") { Some(x) => x; None => continue }
+      let items = match js_json::parse(live_text(row,"attachments")) { Ok(js_json::JValue::Arr(xs)) => xs; _ => continue }
+      let mut changed = false
+      for i in 0..<items.length() {
+        let path = live_text(items[i],"path")
+        let old = moved(files,path,from,data)
+        if old == "" || has_nul(path) { continue }
+        let shaped = match files.valid_restore_attachment_shape(data,old) { Ok(v) if v == old => v; _ => continue }
+        for owner in owners {
+          let a = live_upload_dir(files,data,field_text(owner,"session"),moved(files,field_text(owner,"old"),from,data))
+          if a != Some(files.dir_of(shaped)) { continue }
+          let dir = match live_upload_dir(files,data,field_text(owner,"survivor"),moved(files,field_text(owner,"dest"),from,data)) { Some(d) => d; None => continue }
+          let file = match live_db(db.first("SELECT hash,size FROM files WHERE path=?",[base_codec::json_str(path)]))? { Some(f) => f; None => continue }
+          let hash = field_text(file,"hash")
+          let size = field_num(file,"size")
+          let name = files.base_of(shaped)
+          let parts = name.split(".")
+          let ext = if parts.length() > 1 && parts[parts.length()-1].length() < 32 { "."+parts[parts.length()-1] } else { "" }
+          let next = files.join([dir,hash+"-upload"+ext])
+          if !hash_ok(hash) || files.valid_restore_attachment_shape(data,next) is Err(_) { return Err("Invalid shared upload") }
+          match live_db(db.first("SELECT hash FROM files WHERE path=?",[base_codec::json_str(next)]))? {
+            Some(other) if field_text(other,"hash") != hash => return Err("Conflicting shared upload")
+            _ => ()
+          }
+          folded.apply(file_line(next,hash,size))?
+          items[i] = jval_set(items[i],"path",jval_str(next))
+          changed = true
+          break
+        }
+      }
+      if changed {
+        let next = jval_set(row,"attachments",jval_str(js_json::stringify(jval_arr(items))))
+        folded.apply(js_json::stringify(jval_set(rec,"row",next)))?
+      }
+    }
+    if rows.length() < 64 { break }
+  }
+  Ok(())
+}

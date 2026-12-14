@@ -169,8 +169,8 @@ fn shaped(files : Files, table : String, row : js_json::JValue, from : String, t
               for i in 0..<list.length() {
                 let x = list[i]
                 match text_of(jval_get(x, "path")) {
-                  Some(p) => moved_list.push(jval_set(x, "path", jval_str(moved(files, p, from, to))))
-                  None => moved_list.push(x)
+                  Some(p) if p != "" => moved_list.push(jval_set(x, "path", jval_str(moved(files, p, from, to))))
+                  _ => moved_list.push(jval_without(x, "inlinePreview"))
                 }
               }
               out = jval_set(out, "attachments", jval_str(js_json::stringify(jval_arr(moved_list))))
@@ -214,6 +214,7 @@ fn restore_build(
   merge : Bool,
   connects : js_json::JValue,
   ws : Option[js_json::JValue],
+  ready : js_json::JValue,
 ) -> Result[(js_json::JValue, Int, Int), RestoreError] {
   let head_raw = match read_json(files, files.join([dir, "head.json"])) {
     Ok(v) => v
@@ -240,7 +241,7 @@ fn restore_build(
     Ok(db) => db
     Err(e) => return Err(RestoreError::Other(e.message))
   }
-  let res = restore_build_in_db(files, d, db_path, dir, from_files, data_dir, now, merge, connects, ws, head, origin, gen, head_dir, head_tr_files)
+  let res = restore_build_in_db(files, d, db_path, dir, from_files, data_dir, now, merge, connects, ws, head, origin, gen, head_dir, head_tr_files, ready)
   d.close()
   res
 }
@@ -261,6 +262,7 @@ fn restore_build_in_db(
   gen : String,
   head_dir : String,
   head_tr_files : Map[String, Bool],
+  ready : js_json::JValue,
 ) -> Result[(js_json::JValue, Int, Int), RestoreError] {
   let head_files = obj_key_set(head, "files")
   match d.exec("CREATE TABLE IF NOT EXISTS replica_restored (origin TEXT NOT NULL, gen TEXT NOT NULL, at INTEGER NOT NULL, rows TEXT NOT NULL, PRIMARY KEY (origin, gen))") {
@@ -281,8 +283,8 @@ fn restore_build_in_db(
     match d.tx_err(
       fn(tx_db : sql_db::Db) -> Result[js_json::JValue, RestoreError] {
         let has = fn(t : String) -> Result[Bool, RestoreError] {
-          match tx_db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", [base_codec::json_str(t)]) {
-            Ok(rs) => Ok(rs.length() > 0)
+          match tx_db.has_schema("table", t) {
+            Ok(b) => Ok(b)
             Err(e) => Err(RestoreError::Other(e.message))
           }
         }
@@ -339,7 +341,7 @@ fn restore_build_in_db(
           "CREATE TEMP TABLE imported_runtime_sessions (session_key TEXT NOT NULL, id TEXT NOT NULL, runtime TEXT NOT NULL, profile TEXT NOT NULL, PRIMARY KEY (session_key, id)) WITHOUT ROWID;" +
           "CREATE TEMP TABLE existing_sessions (key TEXT PRIMARY KEY) WITHOUT ROWID;" +
           "CREATE TEMP TABLE existing_runtime_ids (rt TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (rt, id)) WITHOUT ROWID;" +
-          "CREATE TEMP TABLE restore_transcripts (path TEXT PRIMARY KEY, room TEXT, mode INTEGER NOT NULL, chunks_json TEXT NOT NULL) WITHOUT ROWID;",
+          "CREATE TEMP TABLE restore_transcripts (path TEXT PRIMARY KEY, room TEXT, mode INTEGER NOT NULL, chunks_json TEXT NOT NULL, raw INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;",
         ) {
           Ok(()) => ()
           Err(e) => return Err(RestoreError::Other(e.message))
@@ -374,6 +376,8 @@ fn restore_build_in_db(
               Err(e) => return Err(e)
             }
           }
+          // The local restore request carries the authenticated deletion pages. Never take them from a remote head.
+          filter_live_restore(folded, files, data_dir, dir, ready, head)?
           folded.records(fn(line : String) -> Result[Unit, String] {
             if !merging {
               let has_s = fn(t : String) -> Result[Bool, String] { match has(t) { Ok(b) => Ok(b); Err(e) => Err(restore_error_msg(e)) } }
@@ -628,9 +632,13 @@ fn restore_build_in_db(
                   None => jval_arr([])
                 }
                 let chunks_json = js_json::stringify(chunks_val)
+                let is_raw = match jval_get(rec, "raw") {
+                  Some(js_json::JValue::Bool(true)) => 1
+                  _ => 0
+                }
                 match tx_db.run(
-                  "INSERT OR REPLACE INTO restore_transcripts (path, room, mode, chunks_json) VALUES (?, ?, ?, ?)",
-                  [base_codec::json_str(path), room, sql_db::double_to_json(mode), base_codec::json_str(chunks_json)],
+                  "INSERT OR REPLACE INTO restore_transcripts (path, room, mode, chunks_json, raw) VALUES (?, ?, ?, ?, ?)",
+                  [base_codec::json_str(path), room, sql_db::double_to_json(mode), base_codec::json_str(chunks_json), base_codec::json_int(is_raw)],
                 ) {
                   Ok(_) => return Ok(())
                   Err(e) => return Err(e.message)
@@ -716,7 +724,7 @@ fn restore_build_in_db(
   // Place files AFTER the DB transaction has committed.
   match d.exec(
     "CREATE TABLE IF NOT EXISTS replica_restore_files (path TEXT PRIMARY KEY, hash TEXT NOT NULL) WITHOUT ROWID;" +
-    "CREATE TABLE IF NOT EXISTS replica_restore_transcripts (path TEXT PRIMARY KEY, room TEXT, mode INTEGER NOT NULL, chunks_json TEXT NOT NULL) WITHOUT ROWID;" +
+    "CREATE TABLE IF NOT EXISTS replica_restore_transcripts (path TEXT PRIMARY KEY, room TEXT, mode INTEGER NOT NULL, chunks_json TEXT NOT NULL, raw INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;" +
     "CREATE TABLE IF NOT EXISTS replica_restore_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;",
   ) {
     Ok(()) => ()
@@ -729,7 +737,7 @@ fn restore_build_in_db(
     Err(e) => return Err(RestoreError::Other(e.message))
   }
   if !auth_v_ok {
-    match refilter_legacy_pending_restore(files, d, head_dir, data_dir) {
+    match refilter_legacy_pending_restore(files, d, head_dir, data_dir, merge) {
       Ok(dropped) => stripped_missing = stripped_missing + dropped
       Err(e) => return Err(RestoreError::Other(e))
     }
@@ -856,10 +864,17 @@ fn place_restored_files(
   }
 
   // Transcript files: remap path via carried_to, enforce whitelist + symlink-free boundary, verify chunk hashes.
+  let has_raw_col = match d.all("SELECT 1 FROM pragma_table_info('replica_restore_transcripts') WHERE name = 'raw' LIMIT 1", []) {
+    Ok(rs) => rs.length() > 0
+    Err(_) => false
+  }
+  if !has_raw_col {
+    let _ = d.exec("ALTER TABLE replica_restore_transcripts ADD COLUMN raw INTEGER NOT NULL DEFAULT 0")
+  }
   let mut after_path = ""
   while true {
     let tr_rows = match d.all(
-      "SELECT path, room, mode, chunks_json FROM replica_restore_transcripts WHERE path > ? ORDER BY path LIMIT 500",
+      "SELECT path, room, mode, chunks_json, raw FROM replica_restore_transcripts WHERE path > ? ORDER BY path LIMIT 500",
       [base_codec::json_str(after_path)],
     ) {
       Ok(rs) => rs
@@ -917,7 +932,8 @@ fn place_restored_files(
             Ok(r) => r
             Err(e) => return Err(e)
           }
-          if verify_existing_transcript(files, from_files, chunks, safe_dest, rand_chk) {
+          let is_raw = field_num(row, "raw").to_int() != 0
+          if verify_existing_transcript(files, from_files, chunks, safe_dest, rand_chk, raw=is_raw) {
             inc_placed()
           } else {
             inc_missing()
@@ -939,7 +955,8 @@ fn place_restored_files(
         Ok(r) => r
         Err(e) => return Err(e)
       }
-      match place_one_transcript(files, from_files, chunks, safe_dest, rand, field_num(row, "mode").to_int()) {
+      let is_raw = field_num(row, "raw").to_int() != 0
+      match place_one_transcript(files, from_files, chunks, safe_dest, rand, field_num(row, "mode").to_int(), raw=is_raw) {
         Ok(true) => inc_placed()
         Ok(false) => inc_missing()
         Err(e) => return Err(e)
@@ -1022,13 +1039,19 @@ pub fn take_back(
     Some(v) => v
     None => jval_obj([])
   }
-  match restore_build(files, db, files.join([dir, gen]), files.join([dir, "files"]), data, now, merge, connects, jval_get(ready, "ws")) {
+  match restore_build(files, db, files.join([dir, gen]), files.join([dir, "files"]), data, now, merge, connects, jval_get(ready, "ws"), ready) {
     Ok((rows, placed, missing)) => {
       match add_formerly(files, data, origin) {
         Ok(()) => {
           outcome = jval_set(outcome, "rows", rows)
           outcome = jval_set(outcome, "files", jval_num(placed.to_double()))
           outcome = jval_set(outcome, "missing", jval_num(missing.to_double()))
+          if missing == 0 && !merge {
+            match jval_get(ready, "liveSource") {
+              Some(value) => outcome = jval_set(outcome, "liveSource", value)
+              None => ()
+            }
+          }
         }
         Err(msg) => {
           outcome = jval_set(outcome, "error", jval_str(msg))

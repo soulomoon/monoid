@@ -1,11 +1,12 @@
 // How loaded still.fail's relays are, for the admin's console (its 中继 page, GET /v1/admin/relays): each relay's
 // counters (relay-metrics.ts Load) about a minute apart, kept a week. The relays on machines of their own send theirs
 // (POST /v1/relays/load, relay-load.sh run by a timer there: receiveLoad says which each is); Cloudflare's is read by this Worker's cron from the
-// relay process (index.ts). What is shown is worked out from the counters when asked (relay-load-view.ts). What each did
+// relay process (index.ts). What is shown is worked out from the counters (relay-load-view.ts), kept as they come
+// (relay-load-rollup.ts). What each did
 // in the minute between two samples goes to Cloud Logging as well (a `relay minute` log line), beside the
 // devices' and stations' records of the same minutes.
 import { DurableObject } from "cloudflare:workers";
-import { bearerToken, digest, nowSeconds, reply } from "./auth";
+import { bearerToken, digest, nowSeconds, readText, reply } from "./auth";
 import type { ClientMetricsDelta } from "./client-metrics";
 import { initClientMetrics, nextClientMetricsRefresh, pruneClientMetrics, putClientMetrics, readClientMetrics } from "./client-metrics-store";
 import { slotOf, type ClientMetricsView } from "./client-metrics-view";
@@ -17,8 +18,9 @@ import { initHubLoad, nextHubRefresh, pruneHubLoad, putHubLoad, readHubLoad } fr
 import { HUB_SLOT, hubSlot, type HubLoadView } from "./hub-load-view";
 import { LIMITS } from "./limits";
 import type { BudgetStanding, RelayBudget } from "./relay";
-import { relayConns, relayLoad, type Load } from "./relay-metrics";
-import { GAP, relayLoadView, relayMinute, type RelayLoadView, type RelayMinute } from "./relay-load-view";
+import { hasMetricSample, hasRelayCounterSample, relayConns, relayLoad, type Load } from "./relay-metrics";
+import { relayMinute, type RelayLoadView, type RelayMinute } from "./relay-load-view";
+import { dirtyRelays, LOAD_SQL, pruneRollup, rolledToday, rolledView, rollUp, ROLLUP_TABLES, samplesGone } from "./relay-load-rollup";
 import { relayToTelemetry } from "./tracing";
 import { allRelayUrls, ownRelay, relayName } from "./relays";
 import type { ProbeLine } from "./probes";
@@ -31,11 +33,18 @@ const CLIENT_REFRESH = 60;
 /** Every relay's samples, in one object ("primary"). */
 export class RelayLoad extends DurableObject<Env> {
   #officialRelays: Set<string> | null = null;
+  /** The hour the rollups were last pruned in (record): at most once an hour. */
+  #prunedHour: number | null = null;
+  /** The hour Hub load was last pruned in by a report (recordHubLoad): at most once an hour, the alarm's besides. */
+  #hubPrunedHour: number | null = null;
   #hasObservedRelays = false;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS samples (relay TEXT NOT NULL, at INTEGER NOT NULL, load TEXT NOT NULL, PRIMARY KEY (relay, at))");
+    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS samples_at ON samples(at)");
+    // What a view shows of each relay, kept as its samples come (relay-load-rollup.ts).
+    ctx.storage.sql.exec(ROLLUP_TABLES);
     initHubLoad(ctx.storage.sql);
     initClientMetrics(ctx.storage.sql);
     const { sql } = ctx.storage;
@@ -58,7 +67,12 @@ export class RelayLoad extends DurableObject<Env> {
     const now = nowSeconds();
     const { sql } = this.ctx.storage;
     const accepted = this.ctx.storage.transactionSync(() => {
-      pruneHubLoad(sql, now);
+      // (what is older than KEEP is read by nothing: putHubLoad refuses it, readHubLoad reads from after it)
+      const hour = Math.floor(now / 3600);
+      if (this.#hubPrunedHour !== hour) {
+        this.#hubPrunedHour = hour;
+        pruneHubLoad(sql, now);
+      }
       if (!putHubLoad(sql, load, now)) return false;
       // Reports arriving in the same minute share a refresh.
       this.#keepDue("hub/load", hubSlot(now) + HUB_SLOT);
@@ -100,7 +114,7 @@ export class RelayLoad extends DurableObject<Env> {
         try { const h = new URL(url).hostname.toLowerCase(); if (h) hosts.add(h); } catch { /* ignore */ }
       };
       add(ownRelay(this.env));
-      const rows = sql.exec<{ relay: string }>("SELECT DISTINCT relay FROM samples UNION SELECT relay FROM probes").toArray();
+      const rows = sql.exec<{ relay: string }>(LOAD_SQL.known).toArray();
       for (const { relay } of rows) add(relay);
       this.#officialRelays = hosts;
       this.#hasObservedRelays = rows.length > 0;
@@ -160,38 +174,49 @@ export class RelayLoad extends DurableObject<Env> {
     this.ctx.storage.sql.exec("DELETE FROM probes WHERE at < ?", now - KEEP);
   }
 
-  /** A relay's counters now; what it did since its sample before (relay-load-view.ts `relayMinute`). */
+  /**
+   * A relay's counters now; what it did since its sample before (relay-load-view.ts `relayMinute`).
+   * Samples and probes are keyed purely by URL and stay fail-open (never rejected or wiped on move).
+   */
   record(relay: string, load: Load): RelayMinute | null {
     const now = nowSeconds();
     this.#noteOfficialRelay(relay);
-    const before = this.ctx.storage.sql.exec<{ at: number; load: string }>("SELECT at, load FROM samples WHERE relay = ? ORDER BY at DESC LIMIT 1", relay).toArray()[0];
-    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO samples (relay, at, load) VALUES (?, ?, ?)", relay, now, JSON.stringify(load));
-    this.ctx.storage.sql.exec("DELETE FROM samples WHERE relay = ? AND at < ?", relay, now - KEEP);
-    return relayMinute(before ? { at: before.at, load: JSON.parse(before.load) as Load } : null, { at: now, load });
+    const { sql } = this.ctx.storage;
+    return this.ctx.storage.transactionSync(() => {
+      const before = sql.exec<{ at: number; load: string }>("SELECT at, load FROM samples WHERE relay = ? ORDER BY at DESC LIMIT 1", relay).toArray()[0];
+      const dirty = dirtyRelays(sql);
+      sql.exec("INSERT OR REPLACE INTO samples (relay, at, load) VALUES (?, ?, ?)", relay, now, JSON.stringify(load));
+      const gone = new Map<string, number>();
+      for (const { relay: r } of sql.exec<{ relay: string }>("DELETE FROM samples WHERE at < ? RETURNING relay", now - KEEP)) gone.set(r, (gone.get(r) ?? 0) + 1);
+      samplesGone(sql, gone, relay, dirty);
+      rollUp(sql, relay, now, load, before?.at ?? null, gone.get(relay) ?? 0, dirty.has(relay));
+      const hour = Math.floor(now / 3600);
+      if (this.#prunedHour !== hour) {
+        this.#prunedHour = hour;
+        pruneRollup(sql, now - KEEP);
+      }
+      return relayMinute(before ? { at: before.at, load: JSON.parse(before.load) as Load } : null, { at: now, load });
+    });
   }
 
   /** What a relay has carried since midnight UTC, as its budget counts (relay.ts): from its samples since then. */
   today(relay: string): { bytes: number; frames: number } {
-    const now = nowSeconds();
-    const midnight = Math.floor(now / 86_400) * 86_400;
-    const rows = this.ctx.storage.sql.exec<{ at: number; load: string }>("SELECT at, load FROM samples WHERE relay = ? AND at >= ? ORDER BY at", relay, midnight - GAP).toArray();
-    return relayLoadView(relay, rows.map((r) => ({ at: r.at, load: JSON.parse(r.load) as Load })), now).today;
+    return this.ctx.storage.transactionSync(() => rolledToday(this.ctx.storage.sql, relay, nowSeconds()));
   }
 
   /** When a relay's counters last came (status.ts); null: never, or none kept. */
   lastSampled(relay: string): number | null {
-    return this.ctx.storage.sql.exec<{ at: number }>("SELECT at FROM samples WHERE relay = ? ORDER BY at DESC LIMIT 1", relay).toArray()[0]?.at ?? null;
+    return this.ctx.storage.sql.exec<{ at: number }>(LOAD_SQL.latest, relay).toArray()[0]?.at ?? null;
   }
 
   /** Latest sample timestamp and latest probe lines for each requested relay (for auto-quarantine reconciliation). */
   healthSnapshot(relays: string[]): RelayHealthSnapshot {
     const now = nowSeconds();
-    const sampled = new Map(this.ctx.storage.sql.exec<{ relay: string; at: number }>("SELECT relay, MAX(at) AS at FROM samples GROUP BY relay").toArray().map((r) => [r.relay, r.at] as const));
     const probed = new Map(this.ctx.storage.sql.exec<{ relay: string; at: number; lines: string }>("SELECT relay, at, lines FROM probes WHERE at >= ?", now - KEEP).toArray().map((r) => [r.relay, r] as const));
     const lastSampled: Record<string, number | null> = {};
     const probes: Record<string, { at: number; lines: ProbeLine[] }> = {};
     for (const url of relays) {
-      lastSampled[url] = sampled.get(url) ?? null;
+      lastSampled[url] = this.lastSampled(url);
       const p = probed.get(url);
       if (p) probes[url] = { at: p.at, lines: JSON.parse(p.lines) as ProbeLine[] };
     }
@@ -203,8 +228,8 @@ export class RelayLoad extends DurableObject<Env> {
     const now = nowSeconds();
     const probed = new Map(this.ctx.storage.sql.exec<{ relay: string; at: number; lines: string }>("SELECT relay, at, lines FROM probes WHERE at >= ?", now - KEEP).toArray().map((r) => [r.relay, r] as const));
     return relays.map((url) => {
-      const rows = this.ctx.storage.sql.exec<{ at: number; load: string }>("SELECT at, load FROM samples WHERE relay = ? AND at >= ? ORDER BY at", url, now - 7 * 86_400 - GAP).toArray();
-      const view = relayLoadView(url, rows.map((r) => ({ at: r.at, load: JSON.parse(r.load) as Load })), now);
+      // (of its rollup, made again where its samples are not what it last saw: relay-load-rollup.ts)
+      const view = this.ctx.storage.transactionSync(() => rolledView(this.ctx.storage.sql, url, now));
       const p = probed.get(url);
       return p ? { ...view, probes: { at: p.at, lines: JSON.parse(p.lines) as ProbeLine[] } } : view;
     });
@@ -222,22 +247,48 @@ const MAX_METRICS = 256 * 1024;
  * config listed, named by their IP, which is where they send from).
  */
 export async function receiveLoad(request: Request, env: Env): Promise<Response> {
-  const supplied = bearerToken(request);
-  let url: string;
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_METRICS) return reply({ error: "too_large" }, 413);
+  let text: string;
   try {
-    url = await env.DIRECTORY.getByName("primary").relayHeard(supplied ? await digest(supplied) : null, request.headers.get("x-stillfail-relay") ?? "", request.headers.get("cf-connecting-ip"));
+    text = await readText(request, MAX_METRICS);
   } catch (error) {
     const code = error instanceof Error ? error.message : "";
-    if (code === "unknown_relay") return reply({ error: code }, 400);
-    if (code === "invalid_secret" || code === "not_from_relay") return reply({ error: code }, 403);
+    if (code === "body_too_large") return reply({ error: "too_large" }, 413);
+    if (code === "body_required") return reply({ error: "invalid_metrics" }, 400);
     throw error;
   }
-  if (Number(request.headers.get("content-length") ?? 0) > MAX_METRICS) return reply({ error: "too_large" }, 413);
-  const text = await request.text();
-  if (text.length > MAX_METRICS) return reply({ error: "too_large" }, 413);
-  const minute = await env.RELAY_LOAD.getByName("primary").record(url, relayLoad(text));
+  if (!hasMetricSample(text)) return reply({ error: "invalid_metrics" }, 400);
+  const supplied = bearerToken(request);
+  const secretHash = supplied ? await digest(supplied) : null;
+  const named = request.headers.get("x-stillfail-relay") ?? "";
+  const from = request.headers.get("cf-connecting-ip");
+  const nowUrl = request.headers.get("x-stillfail-relay-now");
+  const dir = env.DIRECTORY.getByName("primary");
+  const loads = env.RELAY_LOAD.getByName("primary");
+  let url: string;
+  try {
+    const heard = await dir.relayHeard(secretHash, named, from, nowUrl);
+    if (heard.kind === "move") {
+      if (!hasRelayCounterSample(text)) return reply({ error: "invalid_metrics" }, 400);
+      const lastSampled = await loads.lastSampled(heard.fromUrl);
+      const committed = await dir.relayCommitMove(secretHash!, heard.fromUrl, heard.toUrl, from, lastSampled, heard.checkedSeq);
+      url = committed.url;
+      if (committed.moved) {
+        await relayToTelemetry(env, url, null, [{ what: "relay moved", fields: { from: heard.fromUrl, to: url } }]).catch(() => undefined);
+      }
+    } else {
+      url = heard.url;
+    }
+  } catch (error) {
+    const code = error instanceof Error ? error.message : "";
+    if (code === "unknown_relay" || code === "invalid_relay") return reply({ error: code }, 400);
+    if (code === "invalid_secret" || code === "not_from_relay" || code === "relay_move_forbidden") return reply({ error: code }, 403);
+    if (code === "relay_not_movable" || code === "relay_now_required" || code === "relay_taken" || code === "relay_elsewhere" || code === "relay_move_conflict") return reply({ error: code }, 409);
+    throw error;
+  }
+  const minute = await loads.record(url, relayLoad(text));
   await relayToTelemetry(env, url, minute, relayConns(text).map((fields) => ({ what: "relay conn", fields })));
-  return reply({ ok: true });
+  return reply({ ok: true, url });
 }
 
 /**

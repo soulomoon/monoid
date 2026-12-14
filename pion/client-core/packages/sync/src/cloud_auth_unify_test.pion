@@ -1,0 +1,345 @@
+// Regression tests for unified CloudSync auth (`CloudOpAuth`), non-destructive `fresh=true`,
+// WebSocket reconnect/wake preflight token refresh, Hub credential error propagation,
+// and `client_mesh_trace` bounded `error.type` allowlist.
+
+import "base_codec"
+import "effect"
+import "mesh"
+import "protocol"
+import "shell"
+import "sql"
+
+fn cau_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("cloud_auth_unify_test failed: " + msg)
+  }
+}
+
+fn cau_auth_header(params : base_codec::Json) -> String {
+  match base_codec::json_get(params, "headers") {
+    Some(base_codec::Json::Arr(hs)) => {
+      for h in hs {
+        match h {
+          base_codec::Json::Arr(pair) if pair.length() >= 2 => {
+            match (pair[0], pair[1]) {
+              (base_codec::Json::Str(k), base_codec::Json::Str(v)) if ascii_lower(k) == "authorization" => return v
+              _ => ()
+            }
+          }
+          _ => ()
+        }
+      }
+      ""
+    }
+    _ => ""
+  }
+}
+
+test "cloud auth unify: 10 concurrent credential fetches hit 401 -> single refresh, single retry, all 10 succeed; second 401 fails cleanly" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "cred-401") { sql::SqlResult::Ok(d) => d; _ => panic("db") }
+  let requests : Array[(Int64, String, base_codec::Json)] = []
+  let sh = ops_shell(rt, requests)
+  let cloud = CloudSync::new(sh, db, "https://cloud.example", token="tok-old", bound_sub="u1", bound_session="s1")
+  let refresh_calls = [0]
+  let refresh_reply : Array[(Result[String, protocol::CoreError]) -> Unit] = []
+  cloud.set_auth(Some(CloudOpAuth::{
+    token_k: fn(tk : (Result[String, protocol::CoreError]) -> Unit) -> Unit { tk(Ok(cloud.token())) },
+    refresh_k: fn(rk : (Result[String, protocol::CoreError]) -> Unit) -> Unit {
+      refresh_calls[0] = refresh_calls[0] + 1
+      refresh_reply.push(rk)
+    },
+    still_current: fn() -> Bool { true },
+  }))
+
+  let out : Array[String] = []
+  for _ in 0..<10 {
+    credential_ask(rt, cloud, "dev-1", 1000L, out)
+  }
+  let _ = rt.run_ready()
+  cau_must(requests.length() == 1, "10 concurrent callers coalesce into 1 initial HTTP request")
+  cau_must(cau_auth_header(requests[0].2) == "Bearer tok-old", "initial request uses tok-old")
+
+  // First attempt fails with HTTP 401 -> triggers exactly 1 refresh
+  http_answer(sh, requests[0].0, 401, "{\"error\":\"unauthorized\"}")
+  let _ = rt.run_ready()
+  cau_must(refresh_calls[0] == 1 && refresh_reply.length() == 1, "401 triggers exactly 1 refresh_k")
+  cau_must(out.length() == 0, "callers wait for refresh and retry")
+
+  // Complete refresh with new token -> triggers 1 retry
+  cloud.set_origin_and_token("", "tok-new")
+  (refresh_reply[0])(Ok("tok-new"))
+  let _ = rt.run_ready()
+  cau_must(requests.length() == 2, "refresh triggers 1 retry request")
+  cau_must(cau_auth_header(requests[1].2) == "Bearer tok-new", "retry uses refreshed tok-new")
+
+  credential_reply(sh, requests[1], 200, "cred-after-401")
+  let _ = rt.run_ready()
+  cau_must(out.length() == 10, "all 10 callers settled")
+  for v in out {
+    cau_must(v == "cred-after-401", "every caller received refreshed credential, got " + v)
+  }
+
+  // Second scenario: retry also returns 401 -> fails cleanly without infinite loop or permit leak
+  refresh_calls[0] = 0
+  refresh_reply.clear()
+  let out2 : Array[String] = []
+  credential_ask(rt, cloud, "dev-2", 1000L, out2)
+  let _ = rt.run_ready()
+  cau_must(requests.length() == 3, "dev-2 first request sent")
+  http_answer(sh, requests[2].0, 401, "{\"error\":\"unauthorized\"}")
+  let _ = rt.run_ready()
+  cau_must(refresh_calls[0] == 1, "dev-2 triggers 1 refresh")
+  cloud.set_origin_and_token("", "tok-still-bad")
+  (refresh_reply[0])(Ok("tok-still-bad"))
+  let _ = rt.run_ready()
+  cau_must(requests.length() == 4, "dev-2 retry sent")
+  http_answer(sh, requests[3].0, 401, "{\"error\":\"unauthorized\"}")
+  let _ = rt.run_ready()
+  cau_must(refresh_calls[0] == 1 && requests.length() == 4, "second 401 must not loop")
+  cau_must(out2.length() == 1 && out2[0].contains("401"), "second 401 returns clean error: " + out2.join(","))
+
+  // Verify semaphore permit was not leaked by running 4 more concurrent endpoints
+  let out3 : Array[String] = []
+  for i in 0..<4 {
+    credential_ask(rt, cloud, "dev-p" + i.to_string(), 1000L, out3)
+  }
+  let _ = rt.run_ready()
+  cau_must(requests.length() == 8, "all 4 credential semaphore permits remain available")
+  cloud.stop()
+}
+
+test "cloud auth unify: /v1/events WS reconnect and suspect wake preflight expired token before ws_open" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "ws-preflight") { sql::SqlResult::Ok(d) => d; _ => panic("db") }
+  let open_protocols : Array[String] = []
+  let open_ids : Array[Int64] = []
+  let next_ids : Array[Int64] = []
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(id : Int64, op : String, params : base_codec::Json, _b : Option[Bytes]) -> Unit {
+      if op == "ws.open" {
+        open_ids.push(id)
+        let proto_s = base_codec::json_stringify(match base_codec::json_get(params, "protocols") { Some(p) => p; None => base_codec::json_arr([]) })
+        open_protocols.push(proto_s)
+      } else if op == "ws.next" {
+        next_ids.push(id)
+      } else if op == "fetch" {
+        // Ignore /v1/me reconcile fetches triggered on open
+        ()
+      }
+    },
+    fn(_op : String, _p : base_codec::Json) -> shell::AskResult { shell::AskResult::Ok(base_codec::json_obj([])) },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let cloud = CloudSync::new(sh, db, "https://cloud.example", token="tok-v1", bound_sub="u1", bound_session="s1")
+  let expired = [false]
+  let refresh_seq = [1]
+  cloud.set_auth(Some(CloudOpAuth::{
+    token_k: fn(tk : (Result[String, protocol::CoreError]) -> Unit) -> Unit {
+      if expired[0] {
+        expired[0] = false
+        refresh_seq[0] = refresh_seq[0] + 1
+        let fresh_tok = "tok-v" + refresh_seq[0].to_string()
+        cloud.set_origin_and_token("", fresh_tok)
+        let _ = rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          tk(Ok(fresh_tok))
+          fk(effect::Exit::Succeeded(()))
+        })
+      } else {
+        tk(Ok(cloud.token()))
+      }
+    },
+    refresh_k: fn(rk : (Result[String, protocol::CoreError]) -> Unit) -> Unit { rk(Ok(cloud.token())) },
+    still_current: fn() -> Bool { true },
+  }))
+
+  cloud.start_events_ws(fn(_ : CloudEvent) -> Unit {})
+  let _ = rt.run_ready()
+  cau_must(open_ids.length() == 1 && open_protocols[0].contains("stillfail-token.tok-v1"), "initial open uses tok-v1")
+  sh.answer(open_ids[0], base_codec::json_obj([("id", base_codec::json_int(1))]))
+  let _ = rt.run_ready()
+  cau_must(next_ids.length() == 1, "ws_next armed on ws 1")
+
+  // 1) Token expires, then socket drops -> reconnect must refresh before ws.open
+  expired[0] = true
+  sh.refuse(next_ids[0], "connection dropped")
+  let _ = rt.run_ready()
+  let _ = rt.advance(1000)
+  let _ = rt.run_ready()
+  cau_must(open_ids.length() == 2, "reconnect opened after backoff")
+  cau_must(open_protocols[1].contains("stillfail-token.tok-v2"), "reconnect preflighted tok-v2, got " + open_protocols[1])
+  sh.answer(open_ids[1], base_codec::json_obj([("id", base_codec::json_int(2))]))
+  let _ = rt.run_ready()
+
+  // 2) Token expires again, then suspect wake triggers replacement socket -> must preflight tok-v3
+  expired[0] = true
+  cloud.note_wake(true)
+  let _ = rt.run_ready()
+  cau_must(open_ids.length() == 3, "suspect wake opened replacement socket")
+  cau_must(open_protocols[2].contains("stillfail-token.tok-v3"), "suspect wake preflighted tok-v3, got " + open_protocols[2])
+  cloud.stop()
+}
+
+test "cloud auth unify: fresh=true transient failures do not poison disk cache; explicit invalidation stays fail-closed" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim.sh, "fresh-non-destructive") { sql::SqlResult::Ok(d) => d; _ => panic("db") }
+  let requests : Array[(Int64, String, base_codec::Json)] = []
+  let sh = ops_shell(rt, requests)
+  let cloud = CloudSync::new(sh, db, "https://cloud.example", token="tok", bound_sub="u", bound_session="s")
+  let raw = "{\"device\":\"dev-a\",\"credential\":\"disk-valid\",\"session\":\"s\",\"issued_at\":1000,\"expires_at\":300000,\"relay_url\":\"https://relay.example\",\"relay_token\":\"rt\",\"relay_token_expires_at\":300000}"
+  sim.account_docs.set("cred:" + OPS_WS, raw)
+
+  // Case 1: fresh=true fails with transient HTTP 500 -> subsequent fresh=false still recovers disk-valid
+  let fresh_out : Array[String] = []
+  let _ = rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cloud.fetch_member_credential_k(OPS_WS, "dev-a", 1001L, fn(res) {
+      fresh_out.push(match res { effect::Exit::Failed(e) => effect_error_text(e); _ => "ok" })
+      k(effect::Exit::Succeeded(()))
+    }, fresh=true)
+  })
+  let _ = rt.run_ready()
+  cau_must(requests.length() == 1, "fresh=true sends cloud request")
+  http_answer(sh, requests[0].0, 500, "{\"error\":\"internal\"}")
+  let _ = rt.run_ready()
+  cau_must(fresh_out.length() == 1 && fresh_out[0].contains("500"), "fresh=true saw 500")
+
+  let recovered : Array[String] = []
+  credential_ask(rt, cloud, "dev-a", 1002L, recovered)
+  let _ = rt.run_ready()
+  cau_must(recovered == ["disk-valid"] && requests.length() == 1, "fresh=false recovers valid disk cred after transient 500")
+
+  // Case 2: fresh=true fails with transient 401 (no auth refresh) -> disk cred still recoverable
+  let _ = rt.fork_quiet(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cloud.fetch_member_credential_k(OPS_WS, "dev-a", 1003L, fn(_) { k(effect::Exit::Succeeded(())) }, fresh=true)
+  })
+  let _ = rt.run_ready()
+  cau_must(requests.length() == 2, "second fresh=true sent")
+  http_answer(sh, requests[1].0, 401, "{\"error\":\"unauthorized\"}")
+  let _ = rt.run_ready()
+
+  let recovered2 : Array[String] = []
+  credential_ask(rt, cloud, "dev-a", 1004L, recovered2)
+  let _ = rt.run_ready()
+  cau_must(recovered2 == ["disk-valid"] && requests.length() == 2, "fresh=false recovers disk cred after transient 401")
+
+  // Case 3: explicit invalidate_workspace_credential stays strictly fail-closed
+  cloud.invalidate_workspace_credential(OPS_WS)
+  // Even if disk still somehow had a row, cred_disk_invalidated blocks it
+  sim.account_docs.set("cred:" + OPS_WS, raw)
+  let after_inv : Array[String] = []
+  credential_ask(rt, cloud, "dev-a", 1005L, after_inv)
+  let _ = rt.run_ready()
+  cau_must(after_inv.length() == 0 && requests.length() == 3, "explicit invalidate_workspace_credential refuses disk cache and hits cloud")
+  credential_reply(sh, requests[2], 200, "fresh-after-inv")
+  let _ = rt.run_ready()
+  cau_must(after_inv == ["fresh-after-inv"], "fresh cloud cred returned after invalidation")
+  cloud.stop()
+}
+
+test "cloud auth unify: Hub credential auth failure does not report hub_down or fallback to P2P; HUB_TIMEOUT still falls back" {
+  let h = FakeHub::new()
+  let fallback_headers : Array[Array[(String, String)]] = []
+  let p2p_tr = StationTransport::{
+    request_k: fn(_m : String, _p : String, hdrs : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      fallback_headers.push(hdrs)
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "p2p".to_bytes() }))
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  let cred_err : Array[effect::EffectError] = [mesh::MeshError::new("unauthorized", "unauthorized").to_effect_error()]
+  let wrap = HubWrappedStation::new(
+    h.pool, "a", "station", fn() -> Bool { true },
+    fn(_fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit { k(effect::Exit::Failed(cred_err[0])) },
+    p2p_tr, h.station.mesh_streams, h.station.mesh_events,
+  )
+  // Bring Hub socket up with roster naming station online
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+
+  // 1) Credential returns unauthorized -> must fail directly with unauthorized, NO P2P fallback, NO hub_down
+  let out_auth : Array[effect::Exit[HttpReply]] = []
+  let _ = h.rt.fork_quiet_named("hub-cred-unauth", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (wrap.transport().request_k)("GET", "/overview", [], Bytes::new(0), fn(ex) {
+      out_auth.push(ex)
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  h.drain()
+  cau_must(fallback_headers.length() == 0, "auth error must NOT fallback to P2P")
+  cau_must(out_auth.length() == 1, "request settled")
+  match out_auth[0] {
+    effect::Exit::Failed(e) => cau_must(mesh::code_of(e) == "unauthorized", "expected unauthorized code, got " + effect::effect_error_to_string(e))
+    _ => panic("expected Failed(unauthorized)")
+  }
+
+  // 2) Credential returns HUB_TIMEOUT -> still falls back to P2P with hub_timeout
+  cred_err[0] = effect::EffectError::Custom(HUB_TIMEOUT)
+  let out_to : Array[effect::Exit[HttpReply]] = []
+  let _ = h.rt.fork_quiet_named("hub-cred-timeout", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (wrap.transport().request_k)("GET", "/overview", [], Bytes::new(0), fn(ex) {
+      out_to.push(ex)
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  h.drain()
+  cau_must(fallback_headers.length() == 1 && hub_test_status(out_to, 0) == 200, "HUB_TIMEOUT falls back to P2P")
+  let mut saw_timeout_hdr = false
+  for pair in fallback_headers[0] {
+    if pair.0 == HUB_FALLBACK_HEADER && pair.1 == "hub_timeout" {
+      saw_timeout_hdr = true
+    }
+  }
+  cau_must(saw_timeout_hdr, "fallback carries hub_timeout code, not hub_down")
+  h.stop()
+}
+
+test "cloud auth unify: client_mesh_trace preserves bounded allowlist error.type and rejects free-form PII" {
+  let core = dp_core(effect::Runtime::new(), HeldStation::new())
+  core.init_client_reporting(base_codec::json_obj([]))
+  let _ = dl_call(core, 1, "client.reports", "{\"on\":true}")
+  let tracer = core.client_mesh_trace()
+
+  for code in ["unauthorized", "rate_limited", "signed_out", "forbidden", "cred_epoch_changed", "credential_failed", "hub_timeout", "mesh"] {
+    let sp = (tracer.start_fn)("mesh.connect", None)
+    (sp.set_fn)("error.type", mesh::SpanValue::Str(code))
+    (sp.fail_fn)()
+    (sp.end_fn)()
+    let spans = core.take_client_spans()
+    cau_must(spans.length() == 1, "span emitted for " + code)
+    let raw = base_codec::json_stringify(spans[0])
+    cau_must(raw.contains("\"error.type\"") && raw.contains("\"" + code + "\""), "allowlisted error.type preserved: " + code + " in " + raw)
+  }
+
+  // A dial put out before it came through (mesh's `cancel_opening`): said cancelled and failed as a `mesh` error, all
+  // of it kept, never sent as a dial that came through
+  let sp_cancel = (tracer.start_fn)("mesh.connect", None)
+  (sp_cancel.own_fn)("cancelled", mesh::SpanValue::Flag(true))
+  (sp_cancel.fail_fn)()
+  (sp_cancel.set_fn)("error.type", mesh::SpanValue::Str("mesh"))
+  (sp_cancel.end_fn)()
+  let cancel_spans = core.take_client_spans()
+  cau_must(cancel_spans.length() == 1, "cancelled span emitted")
+  let cancel_raw = base_codec::json_stringify(cancel_spans[0])
+  cau_must(cancel_raw.contains("\"stillfail.cancelled\":true"), "cancelled kept: " + cancel_raw)
+  cau_must(cancel_raw.contains("\"error.type\"") && cancel_raw.contains("\"mesh\""), "mesh error kept: " + cancel_raw)
+  cau_must(cancel_raw.contains("\"status_code\":2"), "said failed: " + cancel_raw)
+
+  // Free-form / PII string must be rejected
+  let sp_bad = (tracer.start_fn)("mesh.connect", None)
+  (sp_bad.set_fn)("error.type", mesh::SpanValue::Str("Bearer secret for alice@example.com failed"))
+  (sp_bad.fail_fn)()
+  (sp_bad.end_fn)()
+  let bad_spans = core.take_client_spans()
+  cau_must(bad_spans.length() == 1, "span emitted")
+  let bad_raw = base_codec::json_stringify(bad_spans[0])
+  cau_must(!bad_raw.contains("alice@example.com") && !bad_raw.contains("error.type"), "free-form error.type must be dropped: " + bad_raw)
+  core.stop()
+}

@@ -1,0 +1,251 @@
+// Wave 3 Client Core (Pion) 1:1 tests:
+// 1. Cross-station Archive pagination concurrency cap (`MAX_CONCURRENT_ARCHIVE = 3`), multi-page fairness,
+//    5xx retry releases slot before backoff sleep, hide/cancel/detach zero slot leak.
+// 2. End-to-end ETag/304 reuse for `chat.skills` (`GET /skills?...`, `GET /sessions/:key/skills`) and `GET /memory`
+//    (`memory.get` call & `memory` topic): first 200+ETag, second If-None-Match -> 304 returning full JSON,
+//    update -> new 200+ETag, fourth -> 304 with new ETag.
+
+import "base_codec"
+import "effect"
+
+fn w3_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("w3_archive_skills_test failed: " + msg)
+  }
+}
+
+fn w3_pending_archive_count(mocks : Array[(String, ChStation)]) -> Int {
+  let mut n = 0
+  for pair in mocks {
+    let m = pair.1
+    for i in 0..<m.asked.length() {
+      let (meth, p, _, _) = m.asked[i]
+      if !m.answered[i] && meth == "GET" && p.starts_with("/chats?archived=1&page=") {
+        n += 1
+      }
+    }
+  }
+  n
+}
+
+fn w3_total_archive_count(mocks : Array[(String, ChStation)]) -> Int {
+  let mut n = 0
+  for pair in mocks {
+    let m = pair.1
+    for i in 0..<m.asked.length() {
+      let (meth, p, _, _) = m.asked[i]
+      if meth == "GET" && p.starts_with("/chats?archived=1&page=") {
+        n += 1
+      }
+    }
+  }
+  n
+}
+
+test "W3 12-station concurrent archive caps archive_slots at 3, retry releases before sleep, hide/detach zero leak" {
+  w3_must(MAX_CONCURRENT_ARCHIVE == 3, "MAX_CONCURRENT_ARCHIVE == 3")
+  let rt = effect::Runtime::new()
+  let st0 = ChStation::new()
+  let core = ch_core(rt, st0)
+
+  let mocks : Array[(String, ChStation)] = []
+  for i in 1..<13 {
+    let sid = "w3a" + i.to_string()
+    let addr = ch_st(sid)
+    let m = ChStation::new()
+    let _ = core.membership.bind_station(CH_WS, addr)
+    core.attach_station_transport(addr, m.transport())
+    mocks.push((addr, m))
+  }
+
+  // (each station's pages last weighed a third of the budget: three go at once, the rest wait their turn; small pages
+  // never weighed go twelve at once, `read_slots_bytes_test.pion`)
+  for pair in mocks {
+    core.archive_slots.heard(pair.0, ARCHIVE_BUDGET / 3)
+  }
+  // Subscribe to workspace archive -> all 12 stations attempt archive_tune concurrently.
+  let _ = ch_topic(core, 1, "{\"topic\":\"archive\",\"scope\":\"" + CH_WS + "\"}")
+  let _ = rt.run_ready()
+
+  let mut peak_http = w3_pending_archive_count(mocks)
+  w3_must(core.archive_slots.peak == 3, "archive_slots.peak == 3: " + core.archive_slots.peak.to_string())
+  w3_must(core.archive_slots.out_count() == 3, "out_count == 3: " + core.archive_slots.out_count().to_string())
+  w3_must(peak_http == 3, "in-flight archive HTTP == 3: " + peak_http.to_string())
+  w3_must(core.archive_slots.waiting.length() >= 9, "remaining stations queued: " + core.archive_slots.waiting.length().to_string())
+
+  // Return 500 on one active station -> slot must be released immediately before retry sleep_k!
+  let mut failed_one = false
+  for pair in mocks {
+    let m = pair.1
+    for i in 0..<m.asked.length() {
+      let (meth, p, _, k) = m.asked[i]
+      if !m.answered[i] && meth == "GET" && p.starts_with("/chats?archived=1&page=") {
+        m.answered[i] = true
+        k(effect::Exit::Succeeded(HttpReply::{ status: 500, headers: [], body: "{\"error\":\"transient\"}".to_bytes() }))
+        failed_one = true
+        break
+      }
+    }
+    if failed_one { break }
+  }
+  w3_must(failed_one, "injected 500 on one active archive request")
+  let _ = rt.run_ready()
+
+  let after_fail_inflight = w3_pending_archive_count(mocks)
+  if after_fail_inflight > peak_http { peak_http = after_fail_inflight }
+  w3_must(after_fail_inflight == 3, "slot immediately handed to waiting station while failed station sleeps: " + after_fail_inflight.to_string())
+  w3_must(core.archive_slots.out_count() == 3, "out_count stays 3 after 500 retry sleep")
+
+  // Drain all 12 stations across 2 pages each (page 1 -> next cursor -> page 2 -> null), advancing clock for retry.
+  for _wave in 0..<40 {
+    let mut answered_any = false
+    for pair in mocks {
+      let m = pair.1
+      for i in 0..<m.asked.length() {
+        let (meth, p, _, k) = m.asked[i]
+        if !m.answered[i] && meth == "GET" && p.starts_with("/chats?archived=1&page=") {
+          m.answered[i] = true
+          let is_p2 = p.contains("1000")
+          let body = if !is_p2 {
+            "{\"rows\":[{\"id\":\"r1-" + pair.0 + "\",\"title\":\"p1\",\"updatedAt\":2000,\"archived\":true}],\"next\":\"1000:c1\"}"
+          } else {
+            "{\"rows\":[{\"id\":\"r2-" + pair.0 + "\",\"title\":\"p2\",\"updatedAt\":900,\"archived\":true}],\"next\":null}"
+          }
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: body.to_bytes() }))
+          answered_any = true
+        }
+      }
+    }
+    let _ = rt.run_ready()
+    let cur = w3_pending_archive_count(mocks)
+    if cur > peak_http { peak_http = cur }
+    if !answered_any {
+      let _ = rt.advance(2500)
+      let _ = rt.run_ready()
+      if w3_pending_archive_count(mocks) == 0 && core.archive_slots.out_count() == 0 && core.archive_slots.waiting.length() == 0 {
+        break
+      }
+    }
+  }
+
+  // (the first pages answered small: the next weigh READ_MIN_WEIGHT, more of them go, never past the budget)
+  w3_must(peak_http <= ARCHIVE_MOST && core.archive_slots.peak <= ARCHIVE_MOST, "never more than ARCHIVE_MOST out: http=" + peak_http.to_string() + " slots=" + core.archive_slots.peak.to_string())
+  w3_must(core.archive_slots.peak_bytes <= ARCHIVE_BUDGET, "never more than the budget out: " + core.archive_slots.peak_bytes.to_string())
+  w3_must(core.archive_slots.out_count() == 0, "0 slots out after drain: " + core.archive_slots.out_count().to_string())
+  w3_must(core.archive_slots.waiting.length() == 0, "0 waiters after drain: " + core.archive_slots.waiting.length().to_string())
+
+  // Test hide + detach mid-flight: trigger archive_changed on all 12 stations while subscribed.
+  for pair in mocks {
+    core.archive_slots.heard(pair.0, ARCHIVE_BUDGET / 3)
+  }
+  for pair in mocks {
+    core.archive_changed(pair.0)
+  }
+  let _ = rt.run_ready()
+  w3_must(core.archive_slots.out_count() == 3, "3 slots active after archive_changed: out=" + core.archive_slots.out_count().to_string() + " waiting=" + core.archive_slots.waiting.length().to_string() + " bytes=" + core.archive_slots.out_bytes().to_string() + " http=" + w3_pending_archive_count(mocks).to_string())
+  w3_must(core.archive_slots.waiting.length() >= 9, "9+ waiting after archive_changed")
+
+  // Detach one active station -> slot freed and handed on.
+  core.detach_station_transport(mocks[0].0)
+  let _ = rt.run_ready()
+  w3_must(!core.archive_slots.holds(mocks[0].0), "detached station holds no slot")
+
+  // Unsubscribe archive -> archive_tune(Hidden) must cancel all in-flight & queued reads with 0 leak and 0 new requests.
+  let before_hide = w3_total_archive_count(mocks)
+  let _ = ch_wire(core, "{\"id\":1,\"unsubscribe\":true}")
+  let _ = rt.run_ready()
+
+  w3_must(core.archive_slots.out_count() == 0, "0 slots out after hide: " + core.archive_slots.out_count().to_string())
+  w3_must(core.archive_slots.waiting.length() == 0, "0 waiters after hide: " + core.archive_slots.waiting.length().to_string())
+  w3_must(w3_total_archive_count(mocks) == before_hide, "queued stations issued 0 new HTTP requests after hide")
+}
+
+test "W3 chat.skills and GET /memory ETag 304 reuse and 200 update" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1)
+  let st = ch_st("st1")
+
+  // 1. chat.skills (runtime=agy): 200 + ETag -> 304 returns full JSON -> 200 update -> 304 with new ETag
+  ch_start(core, 10, "chat.skills", "{\"station\":\"" + st + "\",\"runtime\":\"agy\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/skills?runtime=agy").is_none(), "first chat.skills has no If-None-Match")
+  w2_answer_headers(st1, "GET", "/skills?runtime=agy", 200, [("etag", "\"sk-v1\"")], "{\"skills\":[{\"name\":\"skill-1\",\"description\":\"d1\"}]}")
+  let _ = rt.run_ready()
+  let r1 = ch_later(core, 10)
+  w3_must(base_codec::json_stringify(r1).contains("\"skill-1\""), "first chat.skills returns skill-1")
+
+  ch_start(core, 11, "chat.skills", "{\"station\":\"" + st + "\",\"runtime\":\"agy\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/skills?runtime=agy") == Some("\"sk-v1\""), "second chat.skills sends If-None-Match")
+  w2_answer_headers(st1, "GET", "/skills?runtime=agy", 304, [("etag", "\"sk-v1\"")], "")
+  let _ = rt.run_ready()
+  let r2 = ch_later(core, 11)
+  w3_must(base_codec::json_stringify(r2).contains("\"skill-1\""), "304 chat.skills returns full cached JSON")
+
+  ch_start(core, 12, "chat.skills", "{\"station\":\"" + st + "\",\"runtime\":\"agy\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/skills?runtime=agy") == Some("\"sk-v1\""), "third chat.skills sends old ETag")
+  w2_answer_headers(st1, "GET", "/skills?runtime=agy", 200, [("etag", "\"sk-v2\"")], "{\"skills\":[{\"name\":\"skill-2\",\"description\":\"d2\"}]}")
+  let _ = rt.run_ready()
+  let r3 = ch_later(core, 12)
+  w3_must(base_codec::json_stringify(r3).contains("\"skill-2\""), "200 update returns skill-2")
+
+  ch_start(core, 13, "chat.skills", "{\"station\":\"" + st + "\",\"runtime\":\"agy\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/skills?runtime=agy") == Some("\"sk-v2\""), "fourth chat.skills sends new ETag")
+  w2_answer_headers(st1, "GET", "/skills?runtime=agy", 304, [("etag", "\"sk-v2\"")], "")
+  let _ = rt.run_ready()
+  let r4 = ch_later(core, 13)
+  w3_must(base_codec::json_stringify(r4).contains("\"skill-2\""), "fourth 304 returns skill-2")
+
+  // 2. chat.skills (session=sess1): 200 -> 304 -> 200 update
+  ch_start(core, 20, "chat.skills", "{\"station\":\"" + st + "\",\"session\":\"sess1\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/sessions/sess1/skills").is_none(), "first session skills has no If-None-Match")
+  w2_answer_headers(st1, "GET", "/sessions/sess1/skills", 200, [("etag", "\"ssk-v1\"")], "{\"skills\":[{\"name\":\"sess-skill-1\",\"description\":\"s\"}]}")
+  let _ = rt.run_ready()
+  let sr1 = ch_later(core, 20)
+  w3_must(base_codec::json_stringify(sr1).contains("\"sess-skill-1\""), "first session skills ok")
+
+  ch_start(core, 21, "chat.skills", "{\"station\":\"" + st + "\",\"session\":\"sess1\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/sessions/sess1/skills") == Some("\"ssk-v1\""), "second session skills sends ETag")
+  w2_answer_headers(st1, "GET", "/sessions/sess1/skills", 304, [("etag", "\"ssk-v1\"")], "")
+  let _ = rt.run_ready()
+  let sr2 = ch_later(core, 21)
+  w3_must(base_codec::json_stringify(sr2).contains("\"sess-skill-1\""), "304 session skills returns full cached JSON")
+
+  // 3. GET /memory (`memory.get` op): 200 -> 304 -> 200 update -> 304
+  ch_start(core, 30, "memory.get", "{\"station\":\"" + st + "\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/memory").is_none(), "first memory.get has no If-None-Match")
+  w2_answer_headers(st1, "GET", "/memory", 200, [("etag", "\"mem-v1\"")], "{\"global\":{\"text\":\"# Mem v1\\n\",\"hash\":\"h1\"},\"skills\":[]}")
+  let _ = rt.run_ready()
+  let mr1 = ch_later(core, 30)
+  w3_must(base_codec::json_stringify(mr1).contains("# Mem v1"), "first memory.get returns v1")
+
+  ch_start(core, 31, "memory.get", "{\"station\":\"" + st + "\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/memory") == Some("\"mem-v1\""), "second memory.get sends If-None-Match")
+  w2_answer_headers(st1, "GET", "/memory", 304, [("etag", "\"mem-v1\"")], "")
+  let _ = rt.run_ready()
+  let mr2 = ch_later(core, 31)
+  w3_must(base_codec::json_stringify(mr2).contains("# Mem v1"), "304 memory.get returns full cached JSON")
+
+  ch_start(core, 32, "memory.get", "{\"station\":\"" + st + "\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/memory") == Some("\"mem-v1\""), "third memory.get sends old ETag")
+  w2_answer_headers(st1, "GET", "/memory", 200, [("etag", "\"mem-v2\"")], "{\"global\":{\"text\":\"# Mem v2\\n\",\"hash\":\"h2\"},\"skills\":[]}")
+  let _ = rt.run_ready()
+  let mr3 = ch_later(core, 32)
+  w3_must(base_codec::json_stringify(mr3).contains("# Mem v2"), "200 memory.get update returns v2")
+
+  ch_start(core, 33, "memory.get", "{\"station\":\"" + st + "\"}")
+  let _ = rt.run_ready()
+  w3_must(w2_last_inm(st1, "GET", "/memory") == Some("\"mem-v2\""), "fourth memory.get sends new ETag")
+  w2_answer_headers(st1, "GET", "/memory", 304, [("etag", "\"mem-v2\"")], "")
+  let _ = rt.run_ready()
+  let mr4 = ch_later(core, 33)
+  w3_must(base_codec::json_stringify(mr4).contains("# Mem v2"), "fourth 304 memory.get returns v2")
+}

@@ -2,7 +2,6 @@ import "base_codec"
 import "host_runtime"
 import "js_json"
 import "parse_cursor"
-import "pieces"
 import "proc"
 import "station_drivers"
 import "station_ops"
@@ -75,7 +74,7 @@ fn run_cursor_bridge_turn(
 ) -> Result[Unit, String] {
   let initial_text = bridge_prompt_text(prompt)?
   bridge_spawn_and_run(w, spec, stop, fn(child : proc::Child) -> Result[Unit, String] {
-    cursor_bridge_exchange_text(child_io(w, child, 50, stop), spec, initial_text, stop, input, label, fail_kind=fail_kind)
+    cursor_exchange_on(BridgeProcess::new(child_io(w, child, 50, stop), false), spec, initial_text, false, stop, input, label, fail_kind=fail_kind)
   })
 }
 
@@ -89,46 +88,67 @@ fn cursor_bridge_exchange(
   fail_kind : Array[TurnFailKind] = [],
 ) -> Result[Unit, String] {
   let initial_text = bridge_prompt_text(prompt)?
-  cursor_bridge_exchange_text(io, spec, initial_text, stop, input, label, fail_kind=fail_kind)
+  cursor_exchange_on(BridgeProcess::new(io, false), spec, initial_text, false, stop, input, label, fail_kind=fail_kind)
 }
 
-fn cursor_bridge_exchange_text(
-  io : AgentIo,
+// Its prompt (or Copilot's compaction) given to the session open on `p`, told as written.
+fn cursor_prompt_on(p : BridgeProcess, session : parse_cursor::Session, spec : station_drivers::DriverLaunchSpec, text : String, input : RunnerInput, redact : Array[String]) -> Result[Unit, String] {
+  p.seq = p.seq + 1
+  let _ = bridge_emit_events(input, session.prompted(), redact)?
+  let frame = if spec.runtime is station_drivers::RuntimeKind::Copilot && input.compact {
+    station_drivers::encode_copilot_compact("compact:" + p.seq.to_string())
+  } else {
+    station_drivers::encode_cursor_prompt(p.seq, text, optional(input.model))
+  }
+  (p.io.write)(frame)?
+  p.opening = false
+  p.busy = true
+  if !input.report(Request::Written(input.key, input.turn)) {
+    return Err("station stopped")
+  }
+  Ok(())
+}
+
+// A turn on `p`: its session opened first where none is open on it, then the prompt given; `followed`: one under way on a
+// process taken up, nothing written, its end read on.
+fn cursor_exchange_on(
+  p : BridgeProcess,
   spec : station_drivers::DriverLaunchSpec,
   initial_text : String,
+  followed : Bool,
   stop : host_runtime::CancelToken,
   input : RunnerInput,
   label : String,
-  fail_kind : Array[TurnFailKind] = [],
+  fail_kind~ : Array[TurnFailKind] = [],
 ) -> Result[Unit, String] {
-  let setup_json = spec.setup_json.unwrap_or("{}")
   let redact = bridge_redact_tokens(spec)
   let is_copilot = spec.runtime is station_drivers::RuntimeKind::Copilot
   let kind = spec.runtime
-  let model_opt = optional(input.model)
-  (io.write)(station_drivers::encode_cursor_open(setup_json))?
-  let parts = pieces::Pieces::new()
   let stderr_tail = StderrTail::new()
   let session = parse_cursor::Session::new(
-    parse_cursor::Turn::{ busy: false, aborting: false },
+    parse_cursor::Turn::{ busy: followed, aborting: false },
     parse_cursor::Live::new(),
   )
+  if !followed { p.opening = true } else { p.busy = true }
+  if !p.opened {
+    (p.io.write)(station_drivers::encode_cursor_open(spec.setup_json.unwrap_or("{}")))?
+  } else if !followed {
+    cursor_prompt_on(p, session, spec, initial_text, input, redact)?
+  }
   let deadline = clock_monotonic_us() + BRIDGE_HANDSHAKE_TIMEOUT_US
-  let mut opened = false
-  let mut seq = 0
   while !host_runtime::cancelled(stop) {
-    if !opened && clock_monotonic_us() >= deadline {
+    if !p.opened && clock_monotonic_us() >= deadline {
       return Err(label + " did not open the session in time")
     }
-    if opened {
+    if p.opened {
       match input.inbox.receive() {
         Some(raw_steer) => {
           let steer_text = match bridge_prompt_text(raw_steer) {
             Ok(t) => t
             Err(_) => raw_steer
           }
-          seq = seq + 1
-          (io.write)(station_drivers::encode_cursor_steer(seq, steer_text))?
+          p.seq = p.seq + 1
+          (p.io.write)(station_drivers::encode_cursor_steer(p.seq, steer_text))?
           if !input.report(Request::Written(input.key, input.turn)) {
             return Err("station stopped")
           }
@@ -137,34 +157,36 @@ fn cursor_bridge_exchange_text(
         None => ()
       }
     }
-    match (io.read)()? {
-      ErrorStream(eb) => stderr_tail.push(eb)
-      Out(bytes) => {
-        let (lines, taken) = whole_lines(parts, bytes)
-        for raw in lines {
-          if raw.length() > BRIDGE_MAX_FRAME_BYTES {
-            return Err("oversized " + label + " frame")
+    match p.next()? {
+      BridgeRead::BridgeStderr(eb) => stderr_tail.push(eb)
+      BridgeRead::BridgeLines(lines, taken) => {
+        for i in 0..<lines.length() {
+          let raw = match lines[i] {
+            Whole(b) => b
+            Skipped(_,head,_) => {
+              let h = rpc_head(head)
+              let id = field(h,"id")
+              if !p.opened && id == "open" { return Err("other: oversized " + label + " reply") }
+              let ended = field(h,"ev") == "end"
+              let rejected = id.starts_with("prompt:") && !matches_null(prop(h,"error"))
+              if p.opened && (ended || rejected) {
+                p.ended_at(lines,i,taken)
+                return Err("other: oversized " + label + " reply")
+              }
+              continue
+            }
           }
           let line = raw.to_string()
-          if !opened {
+          if !p.opened {
             match parse_direct_open_reply(kind, line) {
               Some(Ok(sid)) => {
-                opened = true
+                p.session = sid
                 if !input.report(Request::RuntimeId(input.key, input.turn, sid)) {
                   return Err("station stopped")
                 }
-                seq = seq + 1
-                let prompted_evs = session.prompted()
-                let _ = bridge_emit_events(input, prompted_evs, redact)?
-                let frame = if is_copilot && input.compact {
-                  station_drivers::encode_copilot_compact("compact:" + seq.to_string())
-                } else {
-                  station_drivers::encode_cursor_prompt(seq, initial_text, model_opt)
-                }
-                (io.write)(frame)?
-                if !input.report(Request::Written(input.key, input.turn)) {
-                  return Err("station stopped")
-                }
+                cursor_prompt_on(p, session, spec, initial_text, input, redact)?
+                // (open once its first prompt is written: a next process takes it up open only then)
+                p.opened = true
                 continue
               }
               Some(Err(emsg)) => return Err(bridge_redact_str(emsg, redact))
@@ -185,27 +207,24 @@ fn cursor_bridge_exchange_text(
               let said = session.line(parsed)
               match bridge_emit_events(input, said.events, redact)? {
                 // (one that ends without a state is nudged by the sessions actor, in a turn of its own: nudge.pion)
-                Some(BridgeTurnOutcome::Completed) => { (io.consumed)(taken); return Ok(()) }
-                Some(other) => { (io.consumed)(taken); return bridge_finish_outcome(other, label, redact, fail_kind=fail_kind) }
+                Some(BridgeTurnOutcome::Completed) => { p.ended_at(lines, i, taken); return Ok(()) }
+                Some(other) => { p.ended_at(lines, i, taken); return bridge_finish_outcome(other, label, redact, fail_kind=fail_kind) }
                 None => ()
               }
             }
             Err(_) => ()
           }
         }
-        (io.consumed)(taken)
-        if parts.size > BRIDGE_MAX_FRAME_BYTES {
-          return Err("oversized " + label + " frame")
-        }
+        (p.io.consumed)(taken)
       }
-      Closed => {
+      BridgeRead::BridgeGone => {
         let _ = bridge_emit_events(input, session.cut_short(), redact)
-        if !opened {
+        if !p.opened {
           return Err(stderr_tail.format(label + " disconnected before opening session", redact))
         }
         return Err(stderr_tail.format(label + " disconnected before the turn ended", redact))
       }
-      Idle => ()
+      BridgeRead::BridgeNothing => ()
     }
   }
   Err("agent stopped")

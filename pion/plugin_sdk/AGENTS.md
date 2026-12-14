@@ -63,8 +63,14 @@ policy core, the guest SDK, the deterministic test host, the `monoid-plugin` CLI
   SDK, `plugin_proto`'s guest code (`json.pion` included), an example or the toolchain pin, run
   `scripts/examples.sh --stamp <out>`, commit the manifests and copy `<out>/sched_vn_affinity.wasm` over
   `pion/sched/packages/sched_plugin/testdata/sched_vn_affinity.wasm` and `<out>/tool_linear_demo.wasm` and
-  `<out>/kv_counter.wasm`, `<out>/hook_audit.wasm`, `<out>/connect_echo_demo.wasm` and `<out>/provider_cred_demo.wasm` into `pion/station-host/host_plugins/testdata/` (the hosts' fixtures, held to the manifests'
+  `<out>/kv_counter.wasm`, `<out>/hook_audit.wasm`, `<out>/connect_echo_demo.wasm`, `<out>/provider_cred_demo.wasm`, `<out>/provider_stt_stream_demo.wasm` and `<out>/provider_stt_batch_demo.wasm` into `pion/station-host/host_plugins/testdata/` (the hosts' fixtures, held to the manifests'
   hashes), and write the app's copy of `view_counter_demo` again (`scripts/check-app-fixture.py <out> --write`; `ci.sh` checks it). Each example's test keeps a copy of its manifest; change both together (the copy keeps a zero hash).
+- Bytes on the wire (a `base64` HTTP body, a `binary` WebSocket message, a speech-to-text session's audio) are
+  `wire_b64.pion`'s one strict spelling; a host checks them with `check_effect` before it decodes anything, and holds
+  the decoded bytes, never their spelling, to `MAX_HTTP_BODY` / `MAX_WS_PAYLOAD`.
+- The loopback is out of every plugin's reach on a station (`NetOpts::station()`, whatever a manifest says); only an
+  app running a speech-to-text provider for its own person passes `NetOpts::local` with the ports that person named,
+  and a name resolving to the loopback stays refused there too (`check_resolved_for`).
 - A view's tree (`UiSetTree`) is an `.mbui` widget's `root` (the app draws it with the mini-programs' renderer), and a
   view keeps nothing of its own between calls: the host hands its whole state with `OP_UI_INIT` and every `OP_UI_EVENT`
   (`event.state`), and may begin its instance again between them.

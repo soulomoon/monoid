@@ -1,0 +1,739 @@
+// An account's page read of what is kept of it alone (`cc_pc_accounts.pion`), never of every station: `profileDetail`
+// (one profile of a station's, by its station and id, or the account it is of, by its key: the station's head, the
+// profile as its station's page shows it, the connects that use it, and its account counted with a page of its
+// members) and `profilePlaces` (a page of the workspace's stations, each with whether the account may be used there).
+// Each is bounded: `profileDetail` at most `PD_BYTES_MOST` bytes (its lists cut, and said cut, where it would be more),
+// each page at most `store::PC_PAGE_MOST` rows, a page's place said by the whole of the last one's (`cursor`). Its
+// `state` says how what is kept stands (`cc_pc_accounts.pion` `pc_standing`): `fresh`, `stale` (what was kept before the
+// latest writes, made whole in the turns after), `notReady` (never made whole yet: nothing said of it) or `absent`
+// (made whole, and there is no such profile or account). The old `profile` topic stays as it was for those who read it.
+
+import "base_codec"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+/// Most bytes `profileDetail` says.
+let PD_BYTES_MOST : Int = 8192
+
+/// Members `profileDetail` says of its account at most.
+let PD_MEMBERS : Int = 8
+
+/// Connects using the profile `profileDetail` says at most.
+let PD_CONNECTS : Int = 8
+
+/// Stations a page of `profilePlaces` has where none is asked.
+let PD_PLACES : Int = 50
+
+/// A profile's lists `profileDetail` cuts where it would say more than `PD_BYTES_MOST`, and to how many.
+let PD_CUT_LISTS : Array[String] = ["usedBy", "workspaces", "withheld"]
+let PD_CUT_TO : Int = 24
+
+/// The longest text (in bytes) `profileDetail` says where it is still more than `PD_BYTES_MOST` once its lists are cut,
+/// and the shortest it cuts to where it is more even so (the remaining fields then fit).
+let PD_TEXT_MOST : Int = 256
+let PD_TEXT_LEAST : Int = 32
+
+fn pd_value(state : String, fs : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = [("v", base_codec::json_int(1)), ("state", base_codec::json_str(state))]
+  for f in fs {
+    out.push(f)
+  }
+  base_codec::json_obj(out)
+}
+
+fn pd_refused(id : Int64, why : String) -> Option[protocol::CoreEvent] {
+  Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: why }))
+}
+
+/// The rows a page asks (`rows`): `PD_PLACES` where none is asked, within 1 and `store::PC_PAGE_MOST`; refused where
+/// it is no whole number.
+fn pd_rows(topic : protocol::Topic, none : Int) -> Result[Int, String] {
+  match topic.param("rows") {
+    None | Some(base_codec::Json::Null) => Ok(none)
+    Some(base_codec::Json::Num(n, _)) =>
+    if n != n.floor() {
+      Err("rows")
+    } else if n < 1.0 {
+      Ok(1)
+    } else if n > store::PC_PAGE_MOST.to_double() {
+      Ok(store::PC_PAGE_MOST)
+    } else {
+      Ok(n.to_int())
+    }
+    _ => Err("rows")
+  }
+}
+
+/// The gate an account's pages share (`#stationsOr`): an error where the workspace may not be read; `Waiting` while
+/// its stations are confirmed again or its view is not here; else its roster.
+fn ClientCore::pd_gate(self : ClientCore, id : Int64, ws : String) -> Result[PcRoster, protocol::CoreEvent] {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() || ws.length() == 0 || !self.can_read_workspace(ws) {
+    return Err(protocol::CoreEvent::Err(id, self.gate_err()))
+  }
+  if !self.can_read_confirmed_key(ws, "stations:" + ws) {
+    return Err(protocol::CoreEvent::Waiting(id))
+  }
+  match self.pc_roster(ws) {
+    Some(r) => Ok(r)
+    None => Err(protocol::CoreEvent::Waiting(id))
+  }
+}
+
+/// The account a page asks of: by its key, else of profile `id` of station `station`; and that profile where it was
+/// asked so.
+fn ClientCore::pd_locate(self : ClientCore, topic : protocol::Topic) -> Result[(Option[String], Option[(String, String)]), String] {
+  match topic.param("key") {
+    Some(base_codec::Json::Str(k)) => return Ok((Some(k), None))
+    Some(base_codec::Json::Null) | None => ()
+    _ => return Err("key")
+  }
+  let st = topic_text(topic, "station")
+  let pid = topic_text(topic, "id")
+  if st == "" || pid == "" {
+    return Err("station")
+  }
+  match store::pc_key_of(self.db, st, pid) {
+    sql::SqlResult::Ok(k) => Ok((k, Some((st, pid))))
+    sql::SqlResult::Err(e) => Err(e.to_string())
+  }
+}
+
+/// A kept profile as its station's page shows it: its models being saved and what is being put of it shown over it,
+/// decorated (`present.ts` `profile`).
+fn ClientCore::pd_profile(self : ClientCore, address : String, pid : String, live_models : Bool = false) -> Option[base_codec::Json] {
+  let mut profile = match store::pc_profile_raw(self.db, address, pid) {
+    sql::SqlResult::Ok(Some(raw)) => pc_parse(raw)
+    _ => return None
+  }
+  // The overview transaction can commit a model edit a turn before the account index catches up.
+  if live_models && self.can_read_station_key(address, "chats:" + address) {
+    match store::station_profile_models_part(self.db, address, pid) {
+      Some(raw) => if pc_parse(raw) is base_codec::Json::Obj(fields) {
+        for field in fields { profile = present::cj_with(profile, field.0, field.1) }
+      }
+      None => ()
+    }
+  }
+  Some(present::present_profile(self.profile_shown(address, profile), self.lang))
+}
+
+/// `views.ts` `#machinesChats`: a profile as an account's page shows it: each Colab machine a chat's task holds names that
+/// chat (`chat`: its station's address, its key and its title), as its station told it, which it tells a viewer of that
+/// chat's workspace alone (`pool.chat`, the chat's station by its id where it is not `address`, its own), and only where
+/// this device's lists have it: of this workspace's stations alone, as the address is made of the page's own. The profile
+/// as it was where none does.
+fn ClientCore::pd_machines_chats(self : ClientCore, profile : base_codec::Json, address : String) -> base_codec::Json {
+  let quota = present::cj_at(profile, "quota")
+  let machines = present::cj_arr(quota, "machines")
+  let ws = present::choose_scope_of(address)
+  let mut told = false
+  let next : Array[base_codec::Json] = []
+  for m in machines {
+    let c = present::cj_at(present::cj_at(m, "pool"), "chat")
+    let session = match present::cj_at(c, "session") {
+      base_codec::Json::Str(s) if s.length() > 0 => s
+      _ => { next.push(m); continue }
+    }
+    let at = match present::cj_get(c, "station") {
+      None => address
+      Some(base_codec::Json::Str(id)) if id.length() > 0 && !id.contains("/") && ws.length() > 0 => ws + "/" + id
+      _ => { next.push(m); continue }
+    }
+    let station = views::resolve_station_now(self.db, at)
+    match (m, self.chat_title_at(station, session)) {
+      (base_codec::Json::Obj(fs), Some(title)) => {
+        let out : Array[(String, base_codec::Json)] = []
+        for f in fs {
+          if f.0 != "chat" {
+            out.push(f)
+          }
+        }
+        out.push(("chat", base_codec::json_obj([("station", base_codec::json_str(station)), ("session", base_codec::json_str(session)), ("title", base_codec::json_str(title))])))
+        next.push(base_codec::json_obj(out))
+        told = true
+      }
+      _ => next.push(m)
+    }
+  }
+  if !told {
+    return profile
+  }
+  let quota_next : Array[(String, base_codec::Json)] = []
+  match quota {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        quota_next.push(if f.0 == "machines" { ("machines", base_codec::json_arr(next)) } else { f })
+      }
+    }
+    _ => ()
+  }
+  let out : Array[(String, base_codec::Json)] = []
+  match profile {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        out.push(if f.0 == "quota" { ("quota", base_codec::json_obj(quota_next)) } else { f })
+      }
+    }
+    _ => return profile
+  }
+  base_codec::json_obj(out)
+}
+
+/// A roster's station with its head as kept, as `present`'s accounts read it (where safe mode is on and it is not
+/// protected, whether it is too old to be and whether this device protects it).
+fn ClientCore::pd_station(self : ClientCore, ws : String, rs : PcRosterStation, safe : Option[(Array[String], Array[String], Bool)]) -> present::ProfilesStation {
+  let head = match store::pc_head_of(self.db, rs.address) {
+    sql::SqlResult::Ok(Some(h)) => pc_parse(h)
+    _ => base_codec::Json::Null
+  }
+  let s = self.pc_profiles_station(rs, head)
+  let unprotected = match safe {
+    Some((named, _, _)) => !present::ch_has(named, rs.id)
+    None => false
+  }
+  let _ = ws
+  if !unprotected {
+    return s
+  }
+  let block = self.choose_safe_mode_block(rs.address, Some(rs.row))
+  present::ProfilesStation::{
+    ..s,
+    unprotected: true,
+    too_old: present::cj_string(block, "reason") == Some("tooOld"),
+    can_protect: present::cj_true(block, "canProtect"),
+  }
+}
+
+fn pd_roster_at(roster : PcRoster, address : String) -> Option[PcRosterStation] {
+  match roster.by_address.get(address) {
+    Some(i) => Some(roster.list[i])
+    None => None
+  }
+}
+
+fn pd_roster_id(roster : PcRoster, id : String) -> Option[PcRosterStation] {
+  match roster.by_id.get(id) {
+    Some(i) => Some(roster.list[i])
+    None => None
+  }
+}
+
+/// Station `address`'s head as an account's page reads it (`StationView`'s fields it reads), its overview its flags,
+/// the connects of `used` (at most `PD_CONNECTS`) as its page shows them, and its profile's quick ways to Google AI Ultra
+/// (`ultra`, `ultraEntries`) where it has any.
+fn ClientCore::pd_station_head(self : ClientCore, ws : String, rs : PcRosterStation, used : Array[base_codec::Json], ultra : Array[base_codec::Json]) -> base_codec::Json {
+  let head = match store::pc_head_of(self.db, rs.address) {
+    sql::SqlResult::Ok(Some(h)) => pc_parse(h)
+    _ => base_codec::Json::Null
+  }
+  let ov : Array[(String, base_codec::Json)] = []
+  match head {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        if f.0 != "online" {
+          ov.push(f)
+        }
+      }
+    }
+    _ => ()
+  }
+  let connects : Array[base_codec::Json] = []
+  for u in used {
+    if connects.length() >= PD_CONNECTS {
+      break
+    }
+    match u {
+      base_codec::Json::Str(cid) =>
+      match store::pc_connect_of(self.db, rs.address, cid) {
+        sql::SqlResult::Ok(Some(row)) => connects.push(present::present_connect(pc_parse(row), self.lang))
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  ov.push(("connects", base_codec::json_arr(connects)))
+  if ultra.length() > 0 {
+    ov.push(("ultra", base_codec::json_arr(ultra)))
+  }
+  let fs : Array[(String, base_codec::Json)] = [
+    ("station", base_codec::json_str(rs.address)),
+    ("id", base_codec::json_str(rs.id)),
+    ("name", base_codec::json_str(rs.name)),
+    ("online", base_codec::json_bool(self.pc_online(rs.address))),
+  ]
+  let safe = self.choose_guard(ws)
+  match safe {
+    Some((named, _, _)) => if !present::ch_has(named, rs.id) {
+      fs.push(("unprotected", base_codec::json_bool(true)))
+      let block = self.choose_safe_mode_block(rs.address, Some(rs.row))
+      if present::cj_is_obj(block) {
+        fs.push(("safeModeBlock", block))
+      }
+    }
+    None => ()
+  }
+  fs.push(("overview", base_codec::json_obj(ov)))
+  base_codec::json_obj(fs)
+}
+
+/// The stations member `m`'s row names, as `present`'s accounts read them: its own, its share's host, and those it lends
+/// to (the first `PD_MEMBERS` of them).
+fn ClientCore::pd_member_stations(self : ClientCore, roster : PcRoster, rs : PcRosterStation, p : base_codec::Json) -> Array[present::ProfilesStation] {
+  let out = [self.pc_profiles_station(rs, base_codec::Json::Null)]
+  let share = present::cj_at(p, "share")
+  let ids : Array[String] = []
+  match present::cj_text(share, "host") {
+    Some(h) => ids.push(h)
+    None => ()
+  }
+  let users = present::cj_arr(share, "users")
+  for i in 0..<users.length() {
+    if i >= PD_MEMBERS {
+      break
+    }
+    match users[i] {
+      base_codec::Json::Str(u) => ids.push(u)
+      _ => ()
+    }
+  }
+  for id in ids {
+    if id == rs.id {
+      continue
+    }
+    match pd_roster_id(roster, id) {
+      Some(x) => out.push(self.pc_profiles_station(x, base_codec::Json::Null))
+      None => ()
+    }
+  }
+  out
+}
+
+/// Member `m`'s row as its account lists it; none where its profile is not kept.
+fn ClientCore::pd_member_row(self : ClientCore, roster : PcRoster, m : store::PcMember) -> Option[base_codec::Json] {
+  let rs = match pd_roster_at(roster, m.address) {
+    Some(x) => x
+    None => return None
+  }
+  match self.pd_profile(m.address, m.pid) {
+    Some(p) => {
+      let stations = self.pd_member_stations(roster, rs, p)
+      Some(present::account_member_row(stations, stations[0], p, m.twin > 1, self.lang, self.cloud_origin))
+    }
+    None => None
+  }
+}
+
+/// A whole number not below zero written out in digits alone (a cursor's), none where it is not one.
+fn pd_int(s : String) -> Option[Int] {
+  if s.length() == 0 || s.length() > 9 {
+    return None
+  }
+  let mut n = 0
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    n = n * 10 + (c - 48)
+  }
+  Some(n)
+}
+
+fn pd_member_cursor(m : store::PcMember) -> String {
+  m.ord.to_string() + "\n" + m.address + "\n" + m.pid
+}
+
+/// A member's place said by a cursor (`pd_member_cursor`).
+fn pd_member_after(cursor : String) -> Option[(Int, String, String)] {
+  let parts = cursor.split("\n")
+  if parts.length() != 3 {
+    return None
+  }
+  match pd_int(parts[0]) {
+    Some(o) => Some((o, parts[1], parts[2]))
+    None => None
+  }
+}
+
+/// A page of an account's members: `most` of them after `after`, each's own place (what a page cut after it goes on
+/// from), and where the page after begins (none where none is).
+fn ClientCore::pd_members(self : ClientCore, ws : String, roster : PcRoster, key : String, after : Option[(Int, String, String)], most : Int) -> (Array[base_codec::Json], Array[String], base_codec::Json) {
+  let page = match store::pc_members_page(self.db, ws, key, after, most + 1) {
+    sql::SqlResult::Ok(p) => p
+    sql::SqlResult::Err(_) => []
+  }
+  let items : Array[base_codec::Json] = []
+  let places : Array[String] = []
+  for i in 0..<page.length() {
+    if i >= most {
+      break
+    }
+    match self.pd_member_row(roster, page[i]) {
+      Some(r) => {
+        items.push(r)
+        places.push(pd_member_cursor(page[i]))
+      }
+      None => ()
+    }
+  }
+  let cursor = if page.length() > most { base_codec::json_str(pd_member_cursor(page[most - 1])) } else { base_codec::Json::Null }
+  (items, places, cursor)
+}
+
+/// How many bytes `s` is in UTF-8: a Pion string's own length (its bytes).
+fn pd_utf8_len(s : String) -> Int {
+  s.length()
+}
+
+/// How many bytes `v` is said in (its JSON, UTF-8).
+fn pd_bytes(v : base_codec::Json) -> Int {
+  pd_utf8_len(base_codec::json_stringify(v))
+}
+
+/// What `profileDetail` names things by and pages on (its state, a key, a cursor, a station's address or id, a
+/// profile's id, a kind, a role, what it says it cut, a page it opens, the session key of a chat a machine opens): never
+/// cut, whatever its length.
+let PD_TEXT_KEPT : Array[String] = [
+  "v", "state", "key", "cursor", "station", "stationId", "id", "profileId", "group", "role", "cut", "host", "users", "allow",
+  "usedBy", "workspaces", "withheld", "runtime", "kind", "url", "session",
+]
+
+/// Text of `v` longer than `most` bytes cut to at most that, at a character's start (never inside one), everywhere in
+/// it but what it names things by and pages on (`PD_TEXT_KEPT`: a text or a list of them kept whole, what is in an
+/// object of that name still cut as anywhere).
+fn pd_texts_cut(v : base_codec::Json, most : Int) -> base_codec::Json {
+  match v {
+    base_codec::Json::Str(x) =>
+    if x.length() > most {
+      // (a byte 10xxxxxx goes on a character begun before it: cut before its start)
+      let mut end = most
+      while end > 0 && (x.code_unit_at(end) & 0xC0) == 0x80 {
+        end -= 1
+      }
+      base_codec::json_str(x.slice(0, end))
+    } else {
+      v
+    }
+    base_codec::Json::Arr(xs) => {
+      let out : Array[base_codec::Json] = []
+      for x in xs {
+        out.push(pd_texts_cut(x, most))
+      }
+      base_codec::json_arr(out)
+    }
+    base_codec::Json::Obj(kvs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for kv in kvs {
+        let kept = PD_TEXT_KEPT.contains(kv.0) && !(kv.1 is base_codec::Json::Obj(_))
+        out.push((kv.0, if kept { kv.1 } else { pd_texts_cut(kv.1, most) }))
+      }
+      base_codec::json_obj(out)
+    }
+    _ => v
+  }
+}
+
+fn pd_with_cut(v : base_codec::Json, what : String) -> base_codec::Json {
+  let all = present::cj_arr(v, "cut").copy()
+  all.push(base_codec::json_str(what))
+  present::cj_with(v, "cut", base_codec::json_arr(all))
+}
+
+/// `profileDetail` cut to `PD_BYTES_MOST` bytes of UTF-8 where it is more: its account's members' page shortened (its
+/// cursor then the place of the last it keeps, so the page after goes on from there: `places`, each item's), then the
+/// profile's lists, then any text longer than `PD_TEXT_MOST`, then optional detail fields, each said in `cut`. The profile identity always stays.
+fn pd_bounded(v : base_codec::Json, places : Array[String]) -> base_codec::Json {
+  if pd_bytes(v) <= PD_BYTES_MOST {
+    return v
+  }
+  let mut out = v
+  let account = present::cj_at(out, "account")
+  if present::cj_is_obj(account) {
+    let items = present::cj_arr(account, "items")
+    let mut n = items.length()
+    while n > 1 && pd_bytes(out) > PD_BYTES_MOST {
+      n = n / 2
+      let kept : Array[base_codec::Json] = []
+      for i in 0..<n {
+        kept.push(items[i])
+      }
+      let cursor = if n < places.length() { base_codec::json_str(places[n - 1]) } else { present::cj_at(account, "cursor") }
+      out = present::cj_with(out, "account", present::cj_with(present::cj_with(present::cj_with(account, "items", base_codec::json_arr(kept)), "cursor", cursor), "cut", base_codec::json_bool(true)))
+    }
+  }
+  if pd_bytes(out) <= PD_BYTES_MOST {
+    return out
+  }
+  let p = present::cj_at(out, "profile")
+  let mut q = p
+  let cut : Array[base_codec::Json] = []
+  for k in PD_CUT_LISTS {
+    let xs = present::cj_arr(q, k)
+    if xs.length() > PD_CUT_TO {
+      let kept : Array[base_codec::Json] = []
+      for i in 0..<PD_CUT_TO {
+        kept.push(xs[i])
+      }
+      q = present::cj_with(q, k, base_codec::json_arr(kept))
+      cut.push(base_codec::json_str(k))
+    }
+  }
+  out = present::cj_with(out, "profile", q)
+  if cut.length() > 0 {
+    let all = present::cj_arr(out, "cut").copy()
+    for c in cut {
+      all.push(c)
+    }
+    out = present::cj_with(out, "cut", base_codec::json_arr(all))
+  }
+  if pd_bytes(out) <= PD_BYTES_MOST {
+    return out
+  }
+  if !(present::cj_at(out, "acp") is base_codec::Json::Null) {
+    out = pd_with_cut(present::cj_without(out, "acp"), "acp")
+    if pd_bytes(out) <= PD_BYTES_MOST {
+      return out
+    }
+  }
+  // Shorten long text before dropping optional detail. The profile must still be present.
+  out = pd_with_cut(pd_texts_cut(out, PD_TEXT_MOST), "text")
+  if pd_bytes(out) <= PD_BYTES_MOST {
+    return out
+  }
+  out = pd_texts_cut(out, PD_TEXT_LEAST)
+  for field_name in ["quota", "env", "usedBy", "decisionModels", "workspaces", "withheld", "login"] {
+    if pd_bytes(out) <= PD_BYTES_MOST { return out }
+    let profile = present::cj_at(out, "profile")
+    match present::cj_get(profile, field_name) {
+      None => ()
+      Some(v) => {
+        let next = if v is base_codec::Json::Arr(_) {
+          present::cj_with(profile, field_name, base_codec::json_arr([]))
+        } else {
+          present::cj_without(profile, field_name)
+        }
+        out = pd_with_cut(present::cj_with(out, "profile", next), field_name)
+      }
+    }
+  }
+  if pd_bytes(out) > PD_BYTES_MOST {
+    let station = present::cj_at(out, "station")
+    let overview = present::cj_with(present::cj_at(station, "overview"), "connects", base_codec::json_arr([]))
+    out = pd_with_cut(present::cj_with(out, "station", present::cj_with(station, "overview", overview)), "connects")
+  }
+  out
+}
+
+/// The `profileDetail` topic.
+fn ClientCore::evaluate_profile_detail_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws = topic_scope(self, topic)
+  let roster = match self.pd_gate(id, ws) {
+    Ok(r) => r
+    Err(ev) => return Some(ev)
+  }
+  let state = self.pc_standing(ws, roster)
+  if state == "notReady" {
+    return Some(protocol::CoreEvent::Value(id, pd_value(state, []), None))
+  }
+  let (key, asked) = match self.pd_locate(topic) {
+    Ok(x) => x
+    Err(why) => return pd_refused(id, why)
+  }
+  let account = match key {
+    Some(k) =>
+    match store::pc_account_of(self.db, ws, k) {
+      sql::SqlResult::Ok(a) => a
+      sql::SqlResult::Err(_) => None
+    }
+    None => None
+  }
+  // (the profile the page is of: as asked, else the one standing for its account)
+  let at = match asked {
+    Some(x) => Some(x)
+    None =>
+    match account {
+      Some(a) => Some((a.rep_address, a.rep_pid))
+      None => None
+    }
+  }
+  let (address, pid) = match at {
+    Some(x) => x
+    None => return Some(protocol::CoreEvent::Value(id, pd_value(if state == "fresh" { "absent" } else { state }, []), None))
+  }
+  let rs = match pd_roster_at(roster, address) {
+    Some(x) => x
+    None => return Some(protocol::CoreEvent::Value(id, pd_value(if state == "fresh" { "absent" } else { state }, []), None))
+  }
+  let p = match self.pd_profile(address, pid, live_models=(state == "stale")) {
+    Some(x) => x
+    None => return Some(protocol::CoreEvent::Value(id, pd_value(if state == "fresh" { "absent" } else { state }, []), None))
+  }
+  // (the quick way to the Google AI Ultra plan: only of an account that could have it, and then of its station's
+  // runtimes alone, never its whole overview, which grows with the workspace)
+  let ultra = if present::fm_ultra_could(p, self.lang) && self.can_read_station_key(address, "chats:" + address) {
+    present::fm_ultra_entries(p, store::station_ultra_overview(self.db, address), self.lang)
+  } else {
+    []
+  }
+  let fs : Array[(String, base_codec::Json)] = [
+    ("key", match key { Some(k) => base_codec::json_str(k); None => base_codec::Json::Null }),
+    ("station", self.pd_station_head(ws, rs, present::cj_arr(p, "usedBy"), ultra)),
+    ("profile", {
+      let profile = self.pd_machines_chats(p, address)
+      let count = base_codec::json_int(present::cj_arr(profile, "available").length())
+      let saving = base_codec::json_bool(present::cj_at(profile, "modelsSaving") is base_codec::Json::Arr(_))
+      let named = match present::cj_text(profile, "model") {
+        Some(m) => present::cj_with(profile, "modelName", present::cj_at(present::cj_at(profile, "names"), m))
+        None => profile
+      }
+      present::cj_with(present::cj_with(named, "availableCount", count), "modelsSavingNow", saving)
+    }),
+  ]
+  match present::cj_get(p, "acp") {
+    Some(a) if present::cj_is_obj(a) => fs.push(("acp", a))
+    _ => ()
+  }
+  // (a subscription whose plan includes API credits: what its page offers to claim, and where)
+  match present::api_credits(p, self.lang) {
+    Some(c) => fs.push(("apiCredits", c))
+    None => ()
+  }
+  let mut member_places : Array[String] = []
+  match account {
+    Some(a) => {
+      let rep = if a.rep_address == address && a.rep_pid == pid { Some(p) } else { self.pd_profile(a.rep_address, a.rep_pid) }
+      let rp = rep.unwrap_or(p)
+      let after = match topic.param("membersAfter") {
+        Some(base_codec::Json::Str(c)) =>
+        match pd_member_after(c) {
+          Some(x) => Some(x)
+          None => return pd_refused(id, "membersAfter")
+        }
+        _ => None
+      }
+      let (items, places, cursor) = self.pd_members(ws, roster, a.key, after, PD_MEMBERS)
+      member_places = places
+      let afs : Array[(String, base_codec::Json)] = [
+        ("key", base_codec::json_str(a.key)),
+        ("group", base_codec::json_str(present::profile_group(rp))),
+        ("title", base_codec::json_str(present::account_title(rp))),
+        ("members", base_codec::json_int(a.members)),
+        ("owners", base_codec::json_int(a.owners)),
+        ("several", base_codec::json_bool(a.owners > 1)),
+        ("items", base_codec::json_arr(items)),
+        ("cursor", cursor),
+      ]
+      match a.host {
+        Some((ha, hp)) =>
+        match store::pc_member_of(self.db, ha, hp) {
+          sql::SqlResult::Ok(Some(m)) =>
+          match self.pd_member_row(roster, m) {
+            Some(r) => afs.push(("lender", r))
+            None => ()
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      fs.push(("account", base_codec::json_obj(afs)))
+    }
+    None => fs.push(("account", base_codec::Json::Null))
+  }
+  // (its share's lists cut to a page where they were longer: said so; whom it allows is `profilePlaces`' to say)
+  let cut_share : Array[base_codec::Json] = []
+  for k in ["users", "allow"] {
+    if present::cj_get(present::cj_at(p, "share"), k + "More").is_some() {
+      cut_share.push(base_codec::json_str("share." + k))
+    }
+  }
+  if cut_share.length() > 0 {
+    fs.push(("cut", base_codec::json_arr(cut_share)))
+  }
+  let made = pd_value(state, fs)
+  let c = self.made_clock_json("profileDetail", protocol::topic_key(topic), made)
+  Some(protocol::CoreEvent::Value(id, pd_bounded(present::as_shaped("ProfileDetail", present::present_times(made, c)), member_places), None))
+}
+
+/// The `profilePlaces` topic: a page of the workspace's stations, each with whether the account (by its key, or of
+/// profile `id` of `station`) may be used there by its share (`stations`' rows of the account's page), in the
+/// workspace's order, `rows` of them (`PD_PLACES` where none is asked) after `cursor` (the place of the last of the page
+/// before), and how many there are.
+fn ClientCore::evaluate_profile_places_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let ws = topic_scope(self, topic)
+  let roster = match self.pd_gate(id, ws) {
+    Ok(r) => r
+    Err(ev) => return Some(ev)
+  }
+  let rows = match pd_rows(topic, PD_PLACES) {
+    Ok(n) => n
+    Err(why) => return pd_refused(id, why)
+  }
+  let from = match topic.param("cursor") {
+    None | Some(base_codec::Json::Null) => 0
+    Some(base_codec::Json::Str(s)) =>
+    match pd_int(s) {
+      Some(n) => if n >= 0 { n } else { return pd_refused(id, "cursor") }
+      None => return pd_refused(id, "cursor")
+    }
+    _ => return pd_refused(id, "cursor")
+  }
+  let state = self.pc_standing(ws, roster)
+  if state == "notReady" {
+    return Some(protocol::CoreEvent::Value(id, pd_value(state, []), None))
+  }
+  let (key, asked) = match self.pd_locate(topic) {
+    Ok(x) => x
+    Err(why) => return pd_refused(id, why)
+  }
+  // (its share: that of the profile standing for its account, else of the one asked)
+  let at = match key {
+    Some(k) =>
+    match store::pc_account_of(self.db, ws, k) {
+      sql::SqlResult::Ok(Some(a)) => Some((a.rep_address, a.rep_pid))
+      _ => asked
+    }
+    None => asked
+  }
+  let (share_at, share) = match at {
+    Some((a, p)) =>
+    match self.pd_profile(a, p) {
+      Some(x) => ((a, p), present::cj_at(x, "share"))
+      None => ((a, p), base_codec::Json::Null)
+    }
+    None => return Some(protocol::CoreEvent::Value(id, pd_value(if state == "fresh" { "absent" } else { state }, []), None))
+  }
+  let listed = present::cj_get(share, "allow") is Some(base_codec::Json::Arr(_))
+  // (a list chosen by hand being written: whom it allows is that list as asked, not what is kept of the station's)
+  let asked_allow = match self.put_field_shown(share_at.0, PutAt::Item("profiles", share_at.1), "share.allow") {
+    Some(base_codec::Json::Arr(xs)) => Some(xs)
+    _ => None
+  }
+  let safe = self.choose_guard(ws)
+  let items : Array[base_codec::Json] = []
+  let mut i = from
+  while i < roster.list.length() && items.length() < rows {
+    let rs = roster.list[i]
+    // (whom it allows by name, of the list kept whole: the one asked of it alone)
+    let named = if listed {
+      match asked_allow {
+        Some(xs) => if put_names(xs, rs.id) { [base_codec::json_str(rs.id)] } else { [] }
+        None =>
+        match store::pc_allows(self.db, share_at.0, share_at.1, rs.id) {
+          sql::SqlResult::Ok(true) => [base_codec::json_str(rs.id)]
+          _ => []
+        }
+      }
+    } else {
+      []
+    }
+    let asked = if listed { present::cj_with(share, "allow", base_codec::json_arr(named)) } else { share }
+    items.push(present::account_place_row(asked, self.pd_station(ws, rs, safe)))
+    i += 1
+  }
+  let cursor = if i < roster.list.length() { base_codec::json_str(i.to_string()) } else { base_codec::Json::Null }
+  let v = pd_value(state, [("items", base_codec::json_arr(items)), ("total", base_codec::json_int(roster.list.length())), ("cursor", cursor)])
+  Some(protocol::CoreEvent::Value(id, present::as_shaped("ProfilePlacesView", v), None))
+}

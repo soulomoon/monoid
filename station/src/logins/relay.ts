@@ -6,7 +6,7 @@
 import { request as httpRequest } from "node:http";
 import { platform } from "../platform/index.ts";
 import type { LoginRun } from "./run.ts";
-import { Refused } from "../api/request.ts";
+import { Refused, codedRefusal } from "../api/request.ts";
 
 export type Callback = { method: string; path: string; headers: Record<string, string>; body?: string };
 export type Answered = { status: number; headers: Record<string, string>; body: string };
@@ -34,8 +34,8 @@ export function stateOf(callback: Callback): string | null {
 export function check(run: LoginRun, callback: Callback): void {
   const back = run.loopback;
   if (!run.active) throw new Refused(409, "this login has ended");
-  if (back === null || run.step !== "loopback") throw new Refused(409, "this login does not wait for a browser to come back");
-  if (run.relayed) throw new Refused(409, "this login's callback was relayed already");
+  if (back === null || run.step !== "loopback") throw codedRefusal(409, "this login does not wait for a browser to come back", "station.refused.login.noCallback");
+  if (run.relayed) throw codedRefusal(409, "this login's callback was relayed already", "station.refused.login.callbackDone");
   if (back.state === null) throw new Refused(409, "this login's page names no state: its callback is not relayed");
   const method = callback.method.toUpperCase();
   if (method !== (back.post ? "POST" : "GET")) throw new Refused(400, `this login's callback is a ${back.post ? "POST" : "GET"}`);
@@ -53,7 +53,7 @@ export async function relay(run: LoginRun, callback: Callback): Promise<Answered
   const pids = await run.pids();
   const addresses = await platform.listening(pids, back.port);
   if (addresses === null) throw new Refused(409, "this machine cannot tell which program listens on the port: the callback is not relayed");
-  if (addresses.length === 0) throw new Refused(409, `the login command does not listen on port ${back.port}${pids.length === 0 ? " (it has ended)" : ""}`);
+  if (addresses.length === 0) throw codedRefusal(409, `the login command does not listen on port ${back.port}${pids.length === 0 ? " (it has ended)" : ""}`, "station.refused.login.notListening", { port: back.port });
   // Once only, from here: a second callback is refused even while this one is under way.
   check(run, callback);
   run.relayedNow();

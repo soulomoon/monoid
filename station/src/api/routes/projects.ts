@@ -3,7 +3,8 @@
 // None of these write routes are in `OWN_MARKS`, so `admin.ts` automatically rejects read-only members (403).
 import { join } from "node:path";
 import type { Route, Tools } from "../admin.ts";
-import { type Answer, type Request, Refused, error, json } from "../request.ts";
+import { type Answer, type Request, Refused, codedError, error, json, refusedAnswer } from "../request.ts";
+import { errorCodeOf } from "../../ops/notice-code.ts";
 import {
   applyProposalInfoSync,
   checkProposalInfoApplied,
@@ -122,7 +123,7 @@ export function routes(tools: Tools, cloud?: Cloud, syncProposalInfo = applyProp
             }
           }
         } catch (e) {
-          return error(400, (e as Error).message);
+          return error(400, (e as Error).message, errorCodeOf(e));
         }
         const markCross = body.markCross === true;
         const resolvedBy = r.viewer.email || r.viewer.sub || "member";
@@ -193,7 +194,7 @@ export function routes(tools: Tools, cloud?: Cloud, syncProposalInfo = applyProp
           } catch (e) {
             const msg = (e as Error).message;
             const status = /^unknown (thread|entry)|has no project proposal/.test(msg) ? 404 : 400;
-            return error(status, msg);
+            return error(status, msg, errorCodeOf(e));
           }
 
           // Persist project registration/metadata into shared PROJECTS.jsonl atomically inside file lock
@@ -276,7 +277,7 @@ export function routes(tools: Tools, cloud?: Cloud, syncProposalInfo = applyProp
             change.tags = body.tags === null ? null : normalizeTags(body.tags, true);
           }
         } catch (e) {
-          return error(400, (e as Error).message);
+          return error(400, (e as Error).message, errorCodeOf(e));
         }
 
         let res;
@@ -284,7 +285,7 @@ export function routes(tools: Tools, cloud?: Cloud, syncProposalInfo = applyProp
           res = tools.store.setThreadClassification(Number(rawThread), change);
         } catch (e) {
           const msg = (e as Error).message;
-          return error(msg.startsWith("unknown thread") ? 404 : 400, msg);
+          return error(msg.startsWith("unknown thread") ? 404 : 400, msg, errorCodeOf(e));
         }
 
         let infoError: string | undefined;
@@ -354,7 +355,7 @@ export function routes(tools: Tools, cloud?: Cloud, syncProposalInfo = applyProp
         } catch (e) {
           const msg = (e as Error).message;
           const status = /corrupt|invalid PROJECTS\.jsonl|exceeds/i.test(msg) ? 500 : 400;
-          return error(status, msg);
+          return error(status, msg, errorCodeOf(e));
         }
       },
     },
@@ -366,7 +367,7 @@ export function routes(tools: Tools, cloud?: Cloud, syncProposalInfo = applyProp
         if (!hub) return error(503, "station hub is not ready");
         const ws = viewerWs(r);
         if (ws === null || ws === "") return error(400, "workspace is required");
-        if (hub.isRigIn(ws)) return error(403, "a rig does not manage workspace projects");
+        if (hub.isRigIn(ws)) return codedError(403, "a rig does not manage workspace projects", "station.refused.rig.tasksOnly");
         if (hub.quietIn(ws)) return error(409, "this station is retiring from this workspace");
         const body = parseBody(r);
         if (body === null) return error(r.body.length > BODY_MOST ? 413 : 400, r.body.length > BODY_MOST ? "request too large" : "invalid JSON body");
@@ -388,10 +389,53 @@ export function routes(tools: Tools, cloud?: Cloud, syncProposalInfo = applyProp
           return answer;
         } catch (e) {
           if (e instanceof Refused) {
-            const ans = error(e.status, e.message);
-            if (e.noCache === true) ans.noCache = true;
-            return ans;
+            return refusedAnswer(e);
           }
+          return error(500, (e as Error).message);
+        }
+      },
+    },
+    {
+      method: "POST",
+      pattern: /^\/tags\/(rename|delete)$/,
+      handle: async (r: Request, [action]: string[]): Promise<Answer> => {
+        if (!tools.store) return error(503, "station store is not ready");
+        const body = parseBody(r);
+        if (body === null) return error(r.body.length > BODY_MOST ? 413 : 400, r.body.length > BODY_MOST ? "request too large" : "invalid JSON body");
+        if (body.workspace !== undefined && body.workspace !== null && typeof body.workspace !== "string") {
+          return error(400, "workspace must be a string");
+        }
+        const bodyWs = typeof body.workspace === "string" ? body.workspace.trim() : "";
+        if (bodyWs !== "" && r.viewer.workspace && bodyWs !== r.viewer.workspace) {
+          return error(403, "workspace mismatch");
+        }
+        const ws = r.viewer.workspace || (bodyWs !== "" ? bodyWs : null) || homeWs();
+        const hub = tools.agents?.hub;
+        if (hub && ws !== null && ws !== "") {
+          if (hub.isRigIn(ws)) return codedError(403, "a rig does not manage workspace tags", "station.refused.rig.tasksOnly");
+          if (hub.quietIn(ws)) return error(409, "this station is retiring from this workspace");
+        }
+        if (typeof body.from !== "string") return error(400, "from must be a string");
+        let from: string;
+        let to: string | null = null;
+        try {
+          const normFrom = normalizeTags([body.from], true);
+          if (normFrom.length === 0) return error(400, "from tag is required");
+          from = normFrom[0]!;
+          if (action === "rename") {
+            if (typeof body.to !== "string") return error(400, "to must be a string");
+            const normTo = normalizeTags([body.to], true);
+            if (normTo.length === 0) return error(400, "to tag is required");
+            to = normTo[0]!;
+            if (to === from) return error(400, "from and to tags must differ");
+          }
+        } catch (e) {
+          return error(400, (e as Error).message, errorCodeOf(e));
+        }
+        try {
+          const res = tools.store.renameOrDeleteTagInWorkspace(ws, homeWs(), from, to, { viewerHome: r.viewer.home !== false });
+          return json(200, JSON.stringify(res));
+        } catch (e) {
           return error(500, (e as Error).message);
         }
       },

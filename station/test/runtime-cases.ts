@@ -83,6 +83,18 @@ export const DSH: Json[] = [
   chunk("a2", { type: "text-delta", index: 0, text: "retried" }),
   chunk("a2", { type: "tool-call-delta", index: 1, id: "c6", name: "read", argumentsDelta: "{" }),
   { ev: "stream", frame: { attemptId: "a2", type: "end", outcome: { kind: "failed" } } },
+  { ev: "stream", frame: { attemptId: "a2b", type: "start" } },
+  chunk("a2b", { type: "block-start", index: 0, blockType: "reasoning" }),
+  chunk("a2b", { type: "reasoning-delta", index: 0, text: "try" }),
+  chunk("a2b", { type: "tool-call-delta", index: 1, id: "c6b", name: "bash", argumentsDelta: '{"command":"ls"}' }),
+  chunk("a2b", { type: "block-end", index: 1 }),
+  chunk("a2b", { type: "tool-call-delta", index: 2, id: "c6c", name: "mcp__stillfail__chat_post", argumentsDelta: '{"text":"cut' }),
+  { ev: "stream", frame: { attemptId: "a2b", type: "end", outcome: { kind: "committed", eventType: "assistant/attempt" } } },
+  { ev: "stream", frame: { attemptId: "a2c", type: "start" } },
+  chunk("a2c", { type: "block-start", index: 0, blockType: "text" }),
+  chunk("a2c", { type: "text-delta", index: 0, text: "ok" }),
+  chunk("a2c", { type: "block-end", index: 0 }),
+  { ev: "stream", frame: { attemptId: "a2c", type: "end", outcome: { kind: "committed", eventType: "assistant/message" } } },
   { ev: "stream", frame: { attemptId: "a3", type: "chunk", chunk: 0 } },
   { ev: "stream", frame: { attemptId: "a3", type: "chunk", chunk: "" } },
   { ev: "stream", frame: { attemptId: "a3", type: "chunk", chunk: { type: "block-start", index: "x", blockType: "text" } } },
@@ -329,6 +341,28 @@ ACP.push(
   update("s-agy-resumed", text("agent_message_chunk", "fresh real answer")),
   answer("prompt:r2", { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20 } }),
 );
+// fx 0.0.20: a turn that failed is answered `refusal`, why said in a message of its own after the model's text (only
+// that message's last paragraph classified); one the failure words do not know (the content filter's) fails it as the model's.
+const fxSaid = (messageId: string, t: string) => ({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text: t } });
+ACP.push(
+  { $new: { flavor: "fx", kept: true } },
+  { $session: "s-fx" },
+  { $opened: { resumed: false } },
+  { $prompt: { owner: "prompt:f1", text: "fix the 401 in auth.ts" } },
+  update("s-fx", fxSaid("m-model", "The 401 comes from a rate limit check; ")),
+  update("s-fx", fxSaid("m-model", "looking at it.")),
+  update("s-fx", fxSaid("m-fx", "Monthly Google AI Ultra plan allowance used up; resets in 1 d. All Gemini models share it. Use a Gemini API key: fx login google --api-key.")),
+  answer("prompt:f1", { stopReason: "refusal", usage: {} }),
+  { $prompt: { owner: "prompt:f2", text: "and the 429 too" } },
+  update("s-fx", fxSaid("m-model2", "Handling 429 too.")),
+  update("s-fx", fxSaid("m-fx2", "Blocked by the content filter. Change your request and send it again.")),
+  answer("prompt:f2", { stopReason: "refusal", usage: {} }),
+  { $prompt: { owner: "prompt:f3", text: "again" } },
+  update("s-fx", fxSaid("m-model3", "Your key got HTTP 401 earlier.")),
+  update("s-fx", fxSaid("m-fx3", "[context] 4 always-loaded MCP tools exceeded the mcp_selected_schema_bytes budget and stay available through toolbox")),
+  update("s-fx", fxSaid("m-fx3", "\n\nAI_GATEWAY_API_KEY authentication failed · HTTP 401")),
+  answer("prompt:f3", { stopReason: "refusal", usage: {} }),
+);
 // agy backgrounded tool call stays in_progress while model keeps thinking, steering, and finishing later tool calls:
 // later tool completions must still emit phase: "requesting" so steered unread messages clear.
 ACP.push(
@@ -347,6 +381,22 @@ ACP.push(
   update("s-agy-bg", { sessionUpdate: "tool_call_update", toolCallId: "fg2", status: "completed", content: [] }),
   update("s-agy-bg", { sessionUpdate: "tool_call_update", toolCallId: "bg1", status: "completed", content: [{ type: "content", content: { type: "text", text: "finished" } }] }),
   answer("steer:b2", { stopReason: "end_turn", usage: { inputTokens: 80, outputTokens: 20 } }),
+);
+
+// A tool finishing in the background and a prompt taking over both split consecutive text chunks.
+ACP.push(
+  { $new: { flavor: "agy", kept: true } },
+  { $session: "s-text" },
+  { $opened: { resumed: false } },
+  { $prompt: { owner: "prompt:t1", text: "run" } },
+  update("s-text", text("agent_message_chunk", "starting")),
+  update("s-text", { sessionUpdate: "tool_call", toolCallId: "bg", title: "read", status: "in_progress", rawInput: {} }),
+  update("s-text", text("agent_message_chunk", "running")),
+  update("s-text", { sessionUpdate: "tool_call_update", toolCallId: "bg", status: "completed" }),
+  update("s-text", text("agent_message_chunk", "finished")),
+  { $inject: { id: "steer:t2", takeOver: true, text: "continue" } },
+  update("s-text", text("agent_message_chunk", "continuing")),
+  answer("steer:t2", { stopReason: "end_turn" }),
 );
 
 /// What a crash reads again of an output: the lines, and what the session it read is new with.
@@ -474,3 +524,69 @@ export const said_file = (kind: "dsh" | "cursor" | "acp") =>
 if (import.meta.main) {
   for (const kind of ["dsh", "cursor", "acp"] as const) writeFileSync(said_file(kind), written(kind));
 }
+
+// MAR is parsed by the same reader on both hosts. Drive it through its
+// public wire format so the two engines also exercise the request side.
+export const MAR_WIRE = String.raw`
+if (process.argv.includes("--version")) {
+  console.log("agent-runtime 0.1.0 (protocol=monoid-rpc/1)");
+  process.exit(0);
+}
+const say = m => console.log(JSON.stringify(m));
+let session_id = "01M9MM82A0MM7RNDKB8F4FM54C", seq = 0, revision = 1, host = "", binding, last, done, server;
+const history = method => { if (process.env.MAR_TRACE) require("node:fs").appendFileSync(process.env.MAR_TRACE, method + "\n"); };
+const event = (event, rest) => say({ event, seq: ++seq, session_id, host_turn_id: host, ...rest });
+function end(outcome) {
+  done = { host_turn_id: host, outcome };
+  event("turn_ended", done);
+  host = "";
+}
+require("node:readline").createInterface({input:process.stdin}).on("line", async line => {
+  const {id, method, params:p} = JSON.parse(line);
+  history(method);
+  const answer = result => say({id,result});
+  if (method === "open" || method === "retune") {
+    if (p.system_prompt === "refuse") return say({id,error:{ code:-1 }});
+    const file = require("node:path").join(process.cwd(), ".fake-mar-binding");
+    const disk = require("node:fs");
+    if (p.execution) {
+      const {model,protocol,profile_id} = p.execution;
+      binding = { model, protocol, profile_id, workspace:p.workspace || binding.workspace };
+      server = p.mcp_servers[0];
+      disk.writeFileSync(file, JSON.stringify(binding));
+    }
+    if (method === "retune") return answer({config_revision:++revision});
+    if (p.session_id && !p.recover_only) throw new Error("unsafe reopen");
+    binding ||= JSON.parse(disk.readFileSync(file, "utf8"));
+  }
+  if (method === "open" || method === "status") return answer({
+    protocol_version:1, session_id, config_revision:revision, binding, last_event_seq:seq,
+    last_consumed_input_id:last, last_input_receipt:last && {input_id:last},
+    active_turn:host ? {host_turn_id:host} : undefined, last_turn_outcome:done
+  });
+  if (method === "shutdown") { answer({}); return process.exit(0); }
+  if (method === "prompt" || method === "compact") {
+    if (host || !p.host_turn_id) throw new Error("duplicate turn");
+    host=p.host_turn_id;
+    if (p.input_id) last=p.input_id;
+    answer({accepted:true});
+    event("turn_started");
+    event("fault",{fatal:false});
+    if (method === "compact") { event("compacted"); return end("completed"); }
+    if (typeof act === "function") {
+      await act("mar",server.url || server,server.token,p.text);
+      end("completed");
+    }
+    return;
+  }
+  if (!host || host !== p.host_turn_id) throw new Error("wrong target");
+  if (method === "steer") {
+    if (p.text === "too late") return answer({accepted:false,code:"not_running"});
+    last=p.input_id;
+    return answer({accepted:true});
+  }
+  if (method === "background_tools") return answer({});
+  if (method === "cancel") { answer({}); return end("aborted"); }
+  throw new Error("unexpected method");
+});
+`;

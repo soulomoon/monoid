@@ -458,7 +458,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1}}\\n' "$id"
       ;;
     *'"method":"session/new"'*)
-      u=$(printf '%s' "$line" | sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+      u=$(printf '%s' "$line" | sed -n 's/.*"name":"stillfail","url":"\\([^"]*\\)".*/\\1/p')
       a=$(printf '%s' "$line" | sed -n 's/.*"value":"\\(Bearer [^"]*\\)".*/\\1/p')
       if [ -n "$u" ]; then mcp_url="$u"; fi
       if [ -n "$a" ]; then mcp_auth="$a"; fi

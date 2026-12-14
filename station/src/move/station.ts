@@ -7,7 +7,7 @@ import { Refused, bytesOf } from "../mesh/bus.ts";
 import { PeerGone, PeerStopped } from "../mesh/peer.ts";
 import type { Fibers } from "../ops/fibers.ts";
 import { type CarriedJob, SIZED_TRANSCRIPTS, type Sized, type SizedPlaces, type Sizing, sizesSoon } from "../replica/carry.ts";
-import { type AccountOf, Handover, type HandoverDeps, floorOf, roomHere } from "../replica/handover.ts";
+import { type AccountOf, Handover, type HandoverDeps, type MovingChat, floorOf, roomHere } from "../replica/handover.ts";
 import { HEADROOM } from "../replica/retire.ts";
 import { carriedTo, moved } from "../replica/restore.ts";
 import { SIZE_MOST, SIZES_BATCH, Sizes } from "./sizes.ts";
@@ -263,6 +263,12 @@ export class Moves {
     });
     this.handover = new Handover({
       data: d.data, here: d.here, home: d.home, roster: d.roster, ask: this.#ask, fibers: d.fibers, store: d.store, hub: d.hub, connects: d.connects,
+      overviewChanged: () => d.overviewChanged?.(),
+      // (the one chat a turn was asked to move is its hand-over now: said by it alone, never back at `begin` after it)
+      begun: (ws, to, keys) => {
+        const of = new Set(keys);
+        for (const a of this.#preparing) if (a.ws === ws && a.to === to && a.sessions.some((k) => of.has(k))) this.#preparing.delete(a);
+      },
       jobs: {
         of: (keys) => d.jobs.up(keys).map(({ id: _, ...j }) => j),
         stop: async (keys, why) => void (await this.jobs.keep(keys, why)),
@@ -374,6 +380,7 @@ export class Moves {
       this.settings,
     ];
     this.scheduler = new Scheduler({
+      preparing: (ws, to, id) => this.#prepareChat(ws, to, id),
       data: d.data, modules: this.modules, changed: () => d.changed?.(), overviewChanged: () => d.overviewChanged?.(), progress: () => d.changed?.(),
       tellArrived: async (to, item) => void (await this.#ask(to, { method: "move.arrived", item })),
       now: () => d.fibers.now(),
@@ -627,16 +634,49 @@ export class Moves {
     return this.#d.moveOn?.() ?? true;
   }
 
+  readonly #preparing = new Set<MovingChat>();
+
+  /// A single chat is moving as soon as its turn is accepted, including the time to move its dependencies.
+  #prepareChat(ws: string, to: string, id: string): () => void {
+    if (this.#d.hub.wsOf(id) !== ws) return () => {};
+    const sessions = this.handover.together(id);
+    const toName = this.#d.roster(ws)?.find((r) => r.id === to)?.name || to.slice(0, 12);
+    const chat: MovingChat = { ws, sessions, to, toName, held: false, stage: "begin" };
+    const release = this.#d.store.chatWrites.movingOut(sessions, (k) => {
+      if (!this.#d.store.handedTo(k) && !this.#d.hub.busy(k)) this.#d.hub.wakeChat(k);
+    });
+    this.#preparing.add(chat);
+    this.#d.overviewChanged?.();
+    return () => {
+      this.#preparing.delete(chat);
+      release();
+      // A refusal or failure may have been recorded since the hand-over ended.
+      this.#d.overviewChanged?.();
+    };
+  }
+
+  movingChats(ws: string): Omit<MovingChat, "ws">[] {
+    const stopping = this.scheduler.stopping();
+    const out: Omit<MovingChat, "ws">[] = [];
+    const seen = new Set<string>();
+    for (const { ws: of, ...c } of [...this.handover.moving(), ...this.#preparing]) {
+      if (of !== ws || c.sessions.some((k) => seen.has(k))) continue;
+      for (const k of c.sessions) seen.add(k);
+      out.push(stopping && c.stage !== "show" ? { ...c, stopping: true } : c);
+    }
+    return out;
+  }
+
   /// Recent single-chat migration failures/refusals in `ws` (excluding any currently moving or already handed over),
   /// capped at 20 entries, for `overview.move.failed`.
   failedChats(ws: string): { sessions: string[]; to: string; toName: string; error: string; at: number }[] {
     const failures = this.scheduler.chatFailures(ws);
     if (failures.length === 0) return [];
-    const moving = new Set(this.handover.moving().filter((c) => c.ws === ws).flatMap((c) => c.sessions));
+    const moving = new Set(this.movingChats(ws).flatMap((c) => c.sessions));
     const roster = this.#d.roster(ws);
     const out: { sessions: string[]; to: string; toName: string; error: string; at: number }[] = [];
     for (const f of failures) {
-      if (this.#d.store.handedTo(f.id) !== null) continue;
+      if (this.#d.hub.wsOf(f.id) !== ws || this.#d.store.handedTo(f.id) !== null) continue;
       const sessions = this.handover.together(f.id);
       if (sessions.some((s) => moving.has(s) || this.#d.store.handedTo(s) !== null)) continue;
       const toName = roster?.find((r) => r.id === f.to)?.name || f.to.slice(0, 12);
@@ -908,11 +948,16 @@ export class Moves {
               // (asked again after this station's process was replaced as it went: one that went already went)
               const o = this.handover.outOf(id);
               if (o !== null && o.to === peer && o.ended !== true && (o.step === "gone" || o.step === "done")) return { ok: true };
-              const history = request.history === "with" || request.history === "without" ? request.history : undefined;
-              const asked = await historyAsked(this.sizes, this.handover.together(id), this.#d.store.getSession(id)?.title ?? id.replace(/^chat:/, ""), this.historyAskBytes, { history, askHistory: request.askHistory === true }, true);
-              if (asked !== null) throw new Refused(render(asked));
-              await this.handover.handOver(id, peer, { wait: true, stoppedFor, ...(history === "without" ? { noHistory: true } : {}) });
-              return { ok: true };
+              const prepared = this.#prepareChat(workspace ?? this.#d.home() ?? "", peer, id);
+              try {
+                const history = request.history === "with" || request.history === "without" ? request.history : undefined;
+                const asked = await historyAsked(this.sizes, this.handover.together(id), this.#d.store.getSession(id)?.title ?? id.replace(/^chat:/, ""), this.historyAskBytes, { history, askHistory: request.askHistory === true }, true);
+                if (asked !== null) throw new Refused(render(asked));
+                await this.handover.handOver(id, peer, { wait: true, stoppedFor, ...(history === "without" ? { noHistory: true } : {}) });
+                return { ok: true };
+              } finally {
+                prepared();
+              }
             };
             // (a told step: the hand-over back is the whole chat's, told back as it goes and as it ends; an asker from
             // before told steps is answered by its end, as before)

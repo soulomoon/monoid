@@ -55,7 +55,7 @@ test("a_reached_station_is_linked_read_as_its_stream_opens_and_its_topics_read_o
   const read = host.requests.find(r => r.url.endsWith("/admin/api/overview"));
   assert.equal(read?.headers.find(([key]) => key === "stillfail-runtimes")?.[1], RUNTIMES.join(","));
   assert.equal(streams[0].path, "/events?running=1&views=1&rows=1&shared=1&overviewPatch=1&profilePatch=1&spare=1");
-  for (const path of ["/admin/api/overview", "/admin/api/sessions", "/admin/api/threads", "/admin/api/chats?marks=1&own=1"]) assert.equal(gets(host, path), 1, path);
+  for (const path of ["/admin/api/overview", "/admin/api/sessions", "/admin/api/threads?archived=0", "/admin/api/chats?marks=1&own=1"]) assert.equal(gets(host, path), 1, path);
   // Its chats' entries are brought onto the device, nobody looking.
   assert.equal(gets(host, "/admin/api/threads/7/entries?limit=50"), 1);
   const before = host.requests.length;
@@ -595,8 +595,8 @@ test("a_quoted_message_is_found_by_its_time_and_its_chat_s_window_goes_about_it_
   call(core, ui, 2, "chat.around", { station: "ws/st", thread: 7, ts: "280.0" });
   await host.settle();
   assert.deepEqual(answered(host.emitted.slice(), 2)?.ok, { seq: 280 });
-  // One not on the device: the rest read onto it, then the window about it.
-  for (let from = 201; from >= 1; from -= 50) answers[`GET /threads/7/entries?from=${from}&to=${from + 49}`] = { last: 300, entries: entries(from, from + 49) };
+  // A station before aroundTs gives the page asked for. The remaining pages follow as before.
+  for (let from = 201; from >= 1; from -= 50) answers[`GET /threads/7/entries?from=${from}&to=${from + 49}${from === 201 ? "&aroundTs=27.0" : ""}`] = { last: 300, entries: entries(from, from + 49) };
   call(core, ui, 3, "chat.around", { station: "ws/st", thread: 7, ts: "27.0" });
   await host.time.pass(500);
   assert.deepEqual(answered(host.emitted.slice(), 3)?.ok, { seq: 27 });

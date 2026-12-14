@@ -1,0 +1,152 @@
+// TypeScript sources in client/core-ts/src: station/topics.ts and views/views.ts.
+// Compare indexed deliveries with the original predicate over a real move graph.
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+import "sqlite_shell"
+
+fn lifetime_db(rt : effect::Runtime, name : String) -> sql::Sql {
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  match store::open_account_db(shell.sh, name) {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+}
+
+fn peek_oracle(c : ClientCore, st : String, keys : Option[Array[String]]) -> Array[Int64] {
+  let out : Array[Int64] = []
+  for pair in c.router.active_subs_snapshot() {
+    let (id, t) = pair
+    if t.name != "chatPeek" { continue }
+    let raw = topic_text(t, "station")
+    let orig = if raw == "" { c.station } else { raw }
+    let key = topic_text(t, "session")
+    if keys is Some(ks) && !ks.contains(key) { continue }
+    if orig == st || c.resolve_chat_peek_target(orig, key).0 == st { out.push(id) }
+  }
+  out
+}
+
+test "subscription lifetime: peek routes, duplicate selectors, rollback, database identity and default station" {
+  let rt = effect::Runtime::new()
+  let db = lifetime_db(rt, "peek-routes")
+  let c = ch_core_db(rt, ChStation::new(), db)
+  let a = ch_st("st1")
+  let b = ch_st("st2")
+  let d = ch_st("st3")
+  let check = fn() {
+    for st in [a, b, d] {
+      let keys = Some(["k", "k", "missing"])
+      ch_must(c.peek_for_station(st, keys) == peek_oracle(c, st, keys), "key order and membership")
+      ch_must(c.peek_for_station(st, None) == peek_oracle(c, st, None), "station membership")
+      ch_must(c.peek_for_station(st, Some([])).length() == 0, "empty subset")
+    }
+  }
+  let record_move = fn(src : String, dest : String) {
+    let to = store::MovedTo::{ station: dest, thread: Some(7), there: Some(9), at: Some(1000L), came: false }
+    ch_must(store::put_moved(db, src, "k", Some(to)) is sql::SqlResult::Ok(true), "moved")
+    check()
+  }
+  let _ = c.router.handle(lifetime_sub(9L, lifetime_topic("chatPeek", b, 7)))
+  let _ = c.router.handle(lifetime_sub(0L, lifetime_topic("chatPeek", "", 7)))
+  let _ = c.router.handle(lifetime_sub(4L, lifetime_topic("chatPeek", a, 7)))
+  let _ = c.router.handle(lifetime_sub(5L, protocol::Topic::{ name: "chatPeek", params: [("session", base_codec::json_str("other"))] }))
+  check()
+  record_move(a, b)
+  record_move(b, d)
+  ch_must(c.peek_matching(a, "k", d, "k") == [9L, 0L, 4L], "union in original order")
+  ch_must(db.exec("BEGIN") is sql::SqlResult::Ok(_), "begin")
+  let _ = db.run(store::sql_moved_delete(), params=[base_codec::json_str(b), base_codec::json_str("k")])
+  ch_must(!c.peek_destination_held(d, "k", None), "transaction")
+  ch_must(db.exec("ROLLBACK") is sql::SqlResult::Ok(_), "rollback")
+  ch_must(c.peek_destination_held(d, "k", None), "rolled back move")
+  record_move(d, a)
+  ch_must(c.peek_matching(a, "k", a, "k") == [0L, 4L], "cycle returns to origin")
+  c.station = d
+  check()
+  let _ = c.router.handle(lifetime_sub(9L, lifetime_topic("chatPeek", a, 7)))
+  check()
+  c.drop_router_sub(4L)
+  ch_must(!c.peek_destination_held(a, "k", Some(9L)), "ignore only remaining reader")
+  let (ver, _, _) = c.chat_peeks.begin_load(a, "k")
+  let _ = c.chat_peeks.finish_fail(a, "k", ver, "offline", 0L, true)
+  c.close_chat_sub_snapshot(4L)
+  ch_must(c.chat_peeks.get(a, "k").is_some(), "other reader holds failed slot")
+  c.close_chat_sub_snapshot(9L)
+  ch_must(c.chat_peeks.get(a, "k").is_none(), "ignored id cannot retain a failed slot")
+  record_move(d, d)
+  c.db = lifetime_db(rt, "peek-other")
+  check()
+  c.db = db
+  check()
+  c.note_chat_sub_target(3L, b, None)
+  let _ = c.chat_sub_window(3L, b, Some(8), Some("z"))
+  c.clear_account_scoped_runtime_state()
+  ch_must(!c.has_open_chat_sub_for_thread(b, 8) && !c.snapshot_counts.has_session(b, "z"), "account-scoped pages released")
+  check()
+  for id in [0L, 9L, 5L] { c.drop_router_sub(id) }
+  let p = c.peek_readers
+  ch_must(p.readers.length() == 0 && p.original.length() == 0 && p.pending.all.length() == 0 && p.resolved.length() == 0, "no dead readers")
+}
+
+test "subscription lifetime: peek delivery skips an id replaced during the batch" {
+  let c = nr_core(effect::Runtime::new())
+  let a = ch_st("st1")
+  let t = lifetime_topic("chatPeek", a, 7)
+  for id in [7L, 8L, 9L] { let _ = c.router.handle(lifetime_sub(id, t)) }
+  let seen : Array[Int64] = []
+  let router = c.router
+  router.set_topic_evaluator(fn(id, _topic) {
+    seen.push(id)
+    if id == 7L { let _ = router.handle(lifetime_sub(8L, t)) }
+    Some(protocol::CoreEvent::Value(id, base_codec::json_str("ok"), None))
+  })
+  c.refresh_chat_peek_subs_for_station(a, only_keys=Some(["k", "k"]))
+  router.set_topic_evaluator(fn(_, _) { None })
+  ch_must(seen == [7L, 8L, 9L], "replacement evaluated once, later reader still delivered")
+}
+
+test "subscription lifetime: a failed peek route read retries within the same generation" {
+  let rt = effect::Runtime::new()
+  let sim = SimAccountDb::new(rt)
+  let (c, db) = th_core(rt, sim)
+  let a = "ws-h/st1"
+  let b = "ws-h/st2"
+  let to = store::MovedTo::{ station: b, thread: Some(7), there: Some(9), at: Some(1000L), came: false }
+  ch_must(store::put_moved(db, a, "k", Some(to)) is sql::SqlResult::Ok(true), "move recorded")
+  let _ = c.router.handle(lifetime_sub(1L, lifetime_topic("chatPeek", a, 7)))
+  let gen = db.table_generation("moved")
+  sim.fail_sql_contains = "FROM moved"
+  ch_must(c.peek_destination_held(a, "k", None) && c.peek_readers.pending.all.contains(1L), "failed read falls back without caching")
+  sim.fail_sql_contains = ""
+  ch_must(c.peek_destination_held(b, "k", None) && db.table_generation("moved") == gen, "same generation retried")
+  ch_must(!c.peek_destination_held(a, "k", None), "successful retry replaces fallback")
+  c.drop_router_sub(1L)
+  sim.dispose()
+}
+
+test "subscription lifetime: loading slots may exceed capacity but never retain failures above it" {
+  let c = nr_core(effect::Runtime::new())
+  let st = ch_st("st1")
+  let p = c.chat_peeks
+  let (first, _, _) = p.begin_load(st, "early")
+  let _ = p.finish_fail(st, "early", first, "offline", 0L, true)
+  let versions : Array[Int64] = []
+  for i in 0..<128 {
+    let (v, _, _) = p.begin_load(st, i.to_string())
+    versions.push(v)
+  }
+  ch_must(p.slots.length() == 128 && p.get(st, "early").is_none(), "only loading slots survive overflow")
+  c.close_chat_sub_snapshot(10L)
+  ch_must(p.slots.length() == 128, "loading previews untouched")
+  let _ = p.finish_fail(st, "0", versions[0], "offline", 0L, true)
+  ch_must(p.get(st, "0").is_none(), "overflow drops a newly failed preview too")
+  p.invalidate_station(st)
+  let (last, _, _) = p.begin_load(st, "late")
+  let _ = p.finish_fail(st, "late", last, "offline", 0L, true)
+  ch_must(p.get(st, "late").is_some(), "failed preview held below capacity")
+  c.close_chat_sub_snapshot(10L)
+  ch_must(p.slots.length() == 0, "no readers left")
+}

@@ -1,0 +1,174 @@
+import "base_codec"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+// Both messages fall outside the local tail. Only the archive can restore them.
+fn queue_trio(rig : CaRig,current : Bool) -> String {
+  let db = rig.db
+  let (_,src,_) = rig.add_archived("a",1L,1000L,"rt-a")
+  let (_,other,wb) = rig.add_archived("b",2L,1000L,"rt-b")
+  let (_,last,wc) = rig.add_archived("c",3L,1000L,"rt-c")
+  for path in [other,last] { debug_assert(station_sys::unlink(path),"one upload") }
+  debug_assert(station_sys::write_file_atomic(src,"image-a".to_bytes()),"A's picture")
+  cb_run(db,"UPDATE sessions SET conv='a',runtime_session_id=NULL; UPDATE threads SET home='a' WHERE id=1;" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'b','cl',1),(1,'c','cl',1)")
+  let refs = "json_array(json_object('path','"+src+"'))"
+  cb_run(db,"UPDATE entries SET attachments="+refs+" WHERE thread=1 AND n=1")
+  cb_run(db,"INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) VALUES"+
+    "(1,1,'letter-one','agent','a','pic',1,'{}',"+refs+"),(1,2,'letter-two','agent','a','tail',2,'{}','[]')")
+  let cloud = rig.cloud()
+  let now = 1000L+20L*CLOUD_DAY_MS
+  rig.now_ref[0]=now
+  if current {
+    debug_assert(live_ok(cloud.upkeep(db,now)).evicted==1,"evict v2")
+  } else {
+    seq_v1(rig,["a","b","c"],false,false,shared=true)
+    debug_assert(live_ok(cloud.evict_now(db,"a")),"evict v1")
+  }
+  let mid = wb+"/uploads/via-b.png"
+  let dest = wc+"/uploads/at-c.png"
+  let st = station_store::Store::{db:db,path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false}
+  let routes = Some(delete_routes(CA_ORIGIN,"ws",[],(cloud.cfg.backup)()))
+  for step in [("a",src,mid,"b"),("b",mid,dest,"c")] {
+    let transfer = station_store::UploadTransfer::{thread:1L,from:step.1,to:step.2,owner:step.3}
+    debug_assert(live_ok(catalog_sql(st.delete_session(step.0,routes=routes,now=now,transfers=[transfer]))),"remove "+step.0)
+  }
+  for path in [src,mid,dest] { debug_assert(station_sys::lstat_raw(path).is_none(),"no local copy") }
+  for table in ["entries","letters"] {
+    debug_assert(cb_count(db,"SELECT count(*) AS c FROM "+table+" WHERE thread=1 AND n=1")==0,"cold "+table)
+  }
+  dest
+}
+
+fn queue_restart(rig : CaRig) -> CaRig {
+  rig.db.close()
+  let db = live_ok(catalog_sql(sql_db::Db::attach(rig.root+"/stillfail.db")))
+  CaRig::{..rig,db:db}
+}
+
+fn queue_picture(current : Bool) -> Unit {
+  let rig = CaRig::new()
+  let dest = queue_trio(rig,current)
+  let db = rig.db
+  let cloud = rig.cloud()
+  let initial = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db)))
+  debug_assert(initial.length()==2 && initial[0].chain==initial[1].chain && initial[0].archive_id!="","one chain")
+  let entered = [false]
+  let offline = CloudArchive::new(CloudArchiveConfig::{..cloud.cfg,
+    send:fn(_ : String,_ : String,_ : Map[String,String],_ : Bytes) -> Result[station_replica::S3HttpResponse,String] {
+      if !entered[0] {
+        entered[0]=true
+        debug_assert(live_ok(cloud.drain_delete_queue(db,limit=1))==0,"second slot cannot claim B")
+      }
+      Err("offline")
+    },
+  })
+  debug_assert(live_ok(offline.drain_delete_queue(db,limit=1))==0 && entered[0],"A fails in flight")
+  let cat = old_catalog(rig)
+  for i in 0..<63 { old_enqueue(rig,old_fixture(rig,cat,"fresh-"+i.to_string(),[])) }
+  let next = queue_restart(rig)
+  let page = live_ok(catalog_sql(station_store::cloud_delete_queue_list(next.db,ready_only=true)))
+  debug_assert(page.length()==64 && page[63].id==initial[0].id && page[63].attempts==1,"63 fresh items and A")
+  for i in 0..<63 { debug_assert(page[i].archive_id!=initial[0].archive_id,"unrelated archive first") }
+  debug_assert(live_ok(next.cloud().drain_delete_queue(next.db))==64,"publish A and the fresh items")
+  let left = live_ok(catalog_sql(station_store::cloud_delete_queue_list(next.db)))
+  debug_assert(left.length()==1 && left[0].id==initial[1].id && left[0].attempts==0,"only B remains")
+  let last = queue_restart(next)
+  let final_cloud = last.cloud()
+  debug_assert(live_ok(final_cloud.drain_delete_queue(last.db))==1,"publish B after restart")
+  debug_assert(cb_count(last.db,"SELECT count(*) AS c FROM cloud_delete_queue")==0,"empty queue")
+  live_ok(cloud_bring_back(last.root,CA_ORIGIN,last.db,final_cloud.targets(false),last.bucket.send("kept"),last.now_ref[0],"c",true,true))
+  for table in ["entries","letters"] {
+    let query = "SELECT 1 FROM "+table+" WHERE thread=1 AND n=1 AND json_extract(attachments,'$[0].path')=?"
+    debug_assert(last.db.first(query,[base_codec::json_str(dest)]) is Ok(Some(_)),"C's path in "+table)
+  }
+  debug_assert(station_sys::read_file_strict(dest).unwrap_or(Bytes::new(0)).to_string()=="image-a","C reads the original bytes")
+  last.db.close()
+  ca_cleanup(last.root)
+}
+
+test "archive queue keeps v1 transfers in order across a failed page and restart" { queue_picture(false) }
+test "archive queue keeps v2 transfers in order across a failed page and restart" { queue_picture(true) }
+
+test "archive queue excludes unready and busy chains before the page limit" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let add = fn(id : String,binding : String,ws : String,origin : String) {
+    live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(db,id,ws,origin,"gone","shared","","","","",1L,target_scope=binding)))
+  }
+  add("a","same","ws","")
+  add("alias","same","ws","")
+  add("a","","ws","")
+  add("a","","ws","")
+  add("b","","ws","")
+  add("a","","other","")
+  add("a","","ws",CA_ORIGIN)
+  let all = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db)))
+  debug_assert(all.length()==7 && all[0].chain==all[1].chain && all[2].chain==all[3].chain,"scope aliases and ID fallback")
+  live_ok(catalog_sql(station_store::cloud_delete_queue_fail(db,all[0].id,"unknown origin")))
+  let page = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db,limit=3,ready_only=true,busy=[all[2].chain])))
+  debug_assert(page.length()==3 && page[0].id==all[4].id && page[1].id==all[5].id && page[2].id==all[6].id,"independent targets, workspaces and origins")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive queue retains successors if the first acknowledgement fails" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let _ = queue_trio(rig,true)
+  cb_run(db,"CREATE TRIGGER queue_failure BEFORE DELETE ON cloud_delete_queue WHEN OLD.session_key='a' " +
+    "BEGIN SELECT RAISE(ABORT,'cannot acknowledge A'); END")
+  debug_assert(live_ok(rig.cloud().drain_delete_queue(db))==0,"no successor acknowledged")
+  let left = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db)))
+  debug_assert(left.length()==2 && left[1].session_key=="b" && left[1].attempts==1 && left[1].last_error.contains("acknowledge A"),"B retains the error")
+  cb_run(db,"DROP TRIGGER queue_failure")
+  debug_assert(live_ok(rig.cloud().drain_delete_queue(db))==2,"retry both after a lost acknowledgement")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive queue blocks tag-only transfers but not ordinary deletions" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let dest = delete_target_scope(rig.cloud().targets(false)[0])
+  for name in ["a","b","plain","empty"] {
+    live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(db,"r2","ws",CA_ORIGIN,name,"","","","","",1L,target_scope=dest)))
+  }
+  cb_run(db,"UPDATE cloud_delete_queue SET upload_transfers=json_array(json_array(1,conversation_key," +
+    "CASE conversation_key WHEN 'a' THEN 'b' ELSE 'c' END,'owner')) WHERE conversation_key IN ('a','b')")
+  cb_run(db,"UPDATE cloud_delete_queue SET upload_transfers='' WHERE conversation_key='empty'")
+  let all = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db)))
+  debug_assert(all[0].chain==all[1].chain && all[2].chain!=all[3].chain && all[0].transfers.length()==1,"only transfers share a slot")
+  let free = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db,ready_only=true,busy=[all[0].chain])))
+  debug_assert(free.length()==2 && free[0].id==all[2].id && free[1].id==all[3].id,"independent rows while A is busy")
+  live_ok(catalog_sql(station_store::cloud_delete_queue_fail(db,all[0].id,"offline")))
+  let retry = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db,ready_only=true)))
+  debug_assert(retry[2].id==all[0].id && retry[3].id==all[1].id,"B cannot overtake A on retry")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive queue blocks a transfer before publishing marks if its predecessor fails preflight" {
+  let rig = CaRig::new()
+  let cat = old_catalog(rig)
+  let lost = old_fixture(rig,cat,"a",[])
+  let _ = rig.bucket.objects.remove(lost.manifest_key)
+  old_enqueue(rig,lost)
+  // The missing manifest links to A only. B shares the transfer slot but no names.
+  for name in ["a","b"] {
+    old_enqueue(rig,station_store::CloudReceipt::{..lost,conversation_key:name,archive_id:"",manifest_key:"",manifest_sha256:""})
+  }
+  cb_run(rig.db,"UPDATE cloud_delete_queue SET upload_transfers=json_array(json_array(1,conversation_key,"+
+    "'next',conversation_key||'-owner')) WHERE archive_id=''")
+  old_enqueue(rig,old_fixture(rig,cat,"good",[]))
+  debug_assert(live_ok(rig.cloud().drain_delete_queue(rig.db))==1,"independent deletion succeeds")
+  let events : Array[String] = []
+  let _ = live_ok(catalog_s3(cat.fence.read(None,fn(rows){ for row in rows { events.push(row.session_tag) }; Ok(()) })))
+  debug_assert(events==[live_ok(catalog_s3(cat.fence.session_tag("good",7L)))],"no remote mark for B")
+  let left = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))
+  debug_assert(left.length()==3 && left[2].session_key=="b" && left[2].attempts==1 && left[2].last_error==left[1].last_error,"B retries with A")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}

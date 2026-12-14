@@ -401,7 +401,7 @@ function names(v: unknown): string[] {
 
 /// The prefix an agent's view has among a screen's people (station/src/tools/computer.ts: `agent: <chat title>`).
 const AGENT = "agent: ";
-const RAW_AGENT_ID = /^(?:(?:chat|ember|slack|feishu|weixin|group|comma):)?c-[0-9a-f]{8,}$/i;
+const RAW_AGENT_ID = /^(?:(?:chat|ember|slack|feishu|weixin|telegram|group|comma):)?c-[0-9a-f]{8,}$/i;
 const AGENT_TITLE_MOST = 18;
 
 /// The station machine's own display among its screens (station/src/screens/desktop.ts, win-desktop.ts).

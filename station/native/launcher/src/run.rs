@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 use crate::data::{self, Config};
 use crate::lifecycle::{Lifecycle, Os, Process, Times, detect_system_wake};
 pub use crate::lifecycle::Options;
+use crate::line_buffer::LineBuffer;
 use crate::log;
 
 /// One Node process and its end of the control socket.
@@ -45,7 +46,7 @@ struct Node {
     pid: i32,
     control: OwnedFd,
     /// What came in on the control socket after the last whole line; `open` until it closes.
-    pending: Vec<u8>,
+    pending: LineBuffer,
     /// What it was told and has not read yet, written on as its socket takes more (`flush`, serve()'s poll).
     outgoing: RefCell<Vec<u8>>,
     open: bool,
@@ -105,7 +106,7 @@ impl Node {
                     self.open = false;
                     break;
                 }
-                n if n > 0 => self.pending.extend_from_slice(&buf[..n as usize]),
+                n if n > 0 => self.pending.push(&buf[..n as usize]),
                 _ => {
                     let error = Error::last_os_error();
                     match error.kind() {
@@ -120,13 +121,11 @@ impl Node {
             }
         }
         let mut said = vec![];
-        while let Some(at) = self.pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.pending.drain(..=at).collect();
-            match serde_json::from_slice::<Value>(&line) {
-                Ok(value) => said.push(value),
-                Err(error) => log::warn(&format!("Node {} said a line that does not read ({error}): {}", self.pid, String::from_utf8_lossy(&line).trim_end())),
-            }
-        }
+        let pid = self.pid;
+        self.pending.drain_lines(|line| match serde_json::from_slice::<Value>(line) {
+            Ok(value) => said.push(value),
+            Err(error) => log::warn(&format!("Node {pid} said a line that does not read ({error}): {}", String::from_utf8_lossy(line).trim_end())),
+        });
         said
     }
 }
@@ -287,7 +286,7 @@ impl Os for System {
         let pid = child.id() as i32;
         // Reaped by waitpid in serve(), not by std.
         drop(child);
-        Ok(Node { pid, control: ours, pending: vec![], outgoing: RefCell::new(vec![]), open: true })
+        Ok(Node { pid, control: ours, pending: LineBuffer::new(), outgoing: RefCell::new(vec![]), open: true })
     }
 
     fn kill(&mut self, node: &mut Node) {
@@ -413,7 +412,7 @@ impl Os for System {
             "parent": self.parent,
             "front": self.front.as_ref().map(|f| f.state()),
             "linkedFront": linked_front,
-            "node": {"pid": serving.pid, "control": serving.control.as_raw_fd(), "pending": serving.pending, "outgoing": *serving.outgoing.borrow(), "version": version, "served": served, "heartbeats": heartbeats, "engine": self.last_engine.get()},
+            "node": {"pid": serving.pid, "control": serving.control.as_raw_fd(), "pending": serving.pending.pending(), "outgoing": *serving.outgoing.borrow(), "version": version, "served": served, "heartbeats": heartbeats, "engine": self.last_engine.get()},
         });
         let mut args = vec![release.as_os_str().to_owned()];
         args.extend(resumed_args(std::env::args_os().skip(1)));
@@ -496,7 +495,7 @@ impl Resumed {
         inheritable(&[lock, mcp, admin, control], false);
         // SAFETY: the descriptors the launcher before handed on, owned by this one from here.
         let (lock, mcp, admin, control) = unsafe { (File::from_raw_fd(lock), OwnedFd::from_raw_fd(mcp), OwnedFd::from_raw_fd(admin), OwnedFd::from_raw_fd(control)) };
-        Some(Resumed { lock, mcp, admin, parent, front, linked_front, node: Node { pid, control, pending, outgoing: RefCell::new(outgoing), open: true }, version, served, heartbeats, engine })
+        Some(Resumed { lock, mcp, admin, parent, front, linked_front, node: Node { pid, control, pending: LineBuffer::from_pending(pending), outgoing: RefCell::new(outgoing), open: true }, version, served, heartbeats, engine })
     }
 }
 
@@ -1019,7 +1018,7 @@ mod tests {
                 std::mem::size_of_val(&sndbuf) as libc::socklen_t,
             );
         }
-        let node = Node { pid: 0, control: ours, pending: vec![], outgoing: RefCell::new(vec![]), open: true };
+        let node = Node { pid: 0, control: ours, pending: LineBuffer::new(), outgoing: RefCell::new(vec![]), open: true };
         let carried = json!({ "op": "carried", "carried": { "grants": "g".repeat(200_000) } });
         node.send(&carried);
         assert!(node.telling(), "more than the socket takes at once");

@@ -102,11 +102,16 @@ function cardInfoAt(s: Store, thread: unknown, n: unknown): { assignee: string |
   return { assignee, card };
 }
 
+const UNREAD_SAID_COVERING_SQL = `SELECT e.n, e.author_kind, e.author FROM thread_state t
+  JOIN entries e INDEXED BY entries_said ON e.thread = t.thread AND e.n = t.said_n AND e.kind = 'message' AND e.letter IS NULL
+  WHERE t.thread = ?`;
+const UNREAD_SAID_LEGACY_SQL = `SELECT e.n, e.author_kind, e.author FROM thread_state t JOIN entries e ON e.thread = t.thread AND e.n = t.said_n
+  WHERE t.thread = ?`;
+
 /// Whether a chat's latest message (that is not a letter) is one its creator has not read: past where they read it
-/// to in the app, and not theirs. Each by its key (thread_state, the message, their read mark).
-function unreadBy(s: Store, thread: number, ref: string, email: string): boolean {
-  const said = s.db.prepare(`SELECT e.n, e.author_kind, e.author FROM thread_state t JOIN entries e ON e.thread = t.thread AND e.n = t.said_n
-    WHERE t.thread = ?`).get(thread) as { n: number; author_kind: string; author: string } | undefined;
+/// to in the app, and not theirs. Each by its key (thread_state, the covering entries_said index when present, their read mark).
+function unreadBy(s: Store, thread: number, ref: string, email: string, hasEntriesSaid: boolean): boolean {
+  const said = s.db.prepare(hasEntriesSaid ? UNREAD_SAID_COVERING_SQL : UNREAD_SAID_LEGACY_SQL).get(thread) as { n: number; author_kind: string; author: string } | undefined;
   if (said === undefined) return false;
   if (said.author_kind === "person" && (said.author === ref || said.author.toLowerCase() === email)) return false;
   const read = s.db.prepare("SELECT MAX(n) AS n FROM reads WHERE viewer IN (?1, lower(?1)) AND thread = ?2").get(email, thread) as { n: number | null };
@@ -166,6 +171,7 @@ function attentionOf(
   needInfo: { assignee: string | null; card: string | null } | null,
   creator: string | null,
   email: string | null,
+  hasEntriesSaid: boolean,
 ): Json | null {
   if (latest === null || thread.hiddenAt !== null) return null;
   const mine = email === null ? [] : [email.toLowerCase()];
@@ -181,7 +187,7 @@ function attentionOf(
   }
   if (said === "all_done") {
     if (email === null || creator === null || thread.surface !== store.STILLFAIL_SURFACE) return null;
-    return unreadBy(s, thread.id, creator, email.toLowerCase()) ? { kind: "done", waitsFor: mine, note: words(latest.need) } : null;
+    return unreadBy(s, thread.id, creator, email.toLowerCase(), hasEntriesSaid) ? { kind: "done", waitsFor: mine, note: words(latest.need) } : null;
   }
   if (latest.outcome === "failed" && latest.declared === null) {
     const detail = words(latest.detail);
@@ -289,6 +295,31 @@ function participantsOf(s: Store, thread: store.ThreadRow, connect: string | nul
 /// A page of chats: at most `limit`, those after `before` (the `next` of the page before).
 export type ChatsPage = { limit: number; before: string | null };
 
+/// The chats a read asks by key: these chats (`threads`) and those of these sessions (`sessions`), as a Task index's
+/// chats-only build asks after they moved (comma/stats.ts): each as a whole read gives it, and `gone` the asked ones a
+/// whole read would not give now (none such, out of the scope or the window, no session the asker sees).
+export type ChatKeys = { threads: number[]; sessions: string[] };
+
+/// A keyed read asks at most this many of each.
+export const OUTFLOW_KEYS_MOST = 1000;
+// The chats of the sessions asked that are of the scopes read (`?3`): a session of another workspace names no chat.
+const OUTFLOW_SESSION_CHATS = `SELECT m.thread FROM thread_sessions m JOIN sessions s ON s.key = m.session WHERE m.session IN (SELECT value FROM json_each(?2)) AND (CASE WHEN s.ws IS NULL THEN 'H' ELSE 'W' || s.ws END) IN (SELECT value FROM json_each(?3))`;
+const OUTFLOW_ASKED = `SELECT CAST(value AS INTEGER) AS thread FROM json_each(?1) UNION ${OUTFLOW_SESSION_CHATS} ORDER BY 1`;
+const OUTFLOW_CHAT_KEYED = `SELECT thread, at FROM outflow_chat_order WHERE scope = ?4 AND dirty = 0 AND at >= ?5 AND thread IN (SELECT CAST(value AS INTEGER) FROM json_each(?1) UNION ${OUTFLOW_SESSION_CHATS})`;
+
+/// The keys a read's args ask by; null when they name neither (a whole read). Throws as the reader refuses keys it
+/// cannot take.
+export function chatKeysOf(a: { threads?: unknown; sessions?: unknown }): ChatKeys | null {
+  if (a.threads === undefined && a.sessions === undefined) return null;
+  const bad = () => new Error("invalid outflow chat keys");
+  const threads = a.threads === undefined ? [] : a.threads;
+  const sessions = a.sessions === undefined ? [] : a.sessions;
+  if (!Array.isArray(threads) || !Array.isArray(sessions) || threads.length > OUTFLOW_KEYS_MOST || sessions.length > OUTFLOW_KEYS_MOST) throw bad();
+  if (threads.some((t) => typeof t !== "number" || !Number.isInteger(t) || t < 1)) throw bad();
+  if (sessions.some((k) => typeof k !== "string")) throw bad();
+  return { threads: threads as number[], sessions: sessions as string[] };
+}
+
 /// A scope's next chats: the compound seek starts at the cursor, including when many chats share a timestamp.
 export const OUTFLOW_CHAT_PAGE = `SELECT thread, at FROM outflow_chat_order INDEXED BY outflow_chat_scope_order
   WHERE scope = ?1 AND dirty = 0 AND at >= ?2 AND (at, thread) < (?3, ?4) ORDER BY at DESC, thread DESC LIMIT ?5`;
@@ -302,17 +333,22 @@ const OUTFLOW_CHAT_FIRST = `SELECT thread, at FROM outflow_chat_order INDEXED BY
 /// app (`url`, the page of its latest turn's session); `router: true` when a Comma Router ever wrote in it (routerWrote:
 /// absent when not). With `page`, at most its `limit`, `more` when there are more and `next` to ask for them with;
 /// without, all of them.
-export function outflowChats(s: Store, since: number, of: Of = HOME, page: ChatsPage | null = null, pages: PageBase | null = null): Json {
+export function outflowChats(s: Store, since: number, of: Of = HOME, page: ChatsPage | null = null, pages: PageBase | null = null, keys: ChatKeys | null = null): Json {
   // The read and this coverage check share the reader's snapshot. A concurrent write is settled before a retry.
   if (!outflowChatIndexReady(s.db, of)) throw new Error(OUTFLOW_CHATS_PENDING);
+  if (keys !== null) page = null;
   const [at, beforeThread] = (page?.before ?? "").split(".").map(Number);
   const cursor = page?.before != null && Number.isFinite(at) && Number.isFinite(beforeThread);
   const limit = page === null ? -1 : page.limit + 1;
   const candidates = new Map<number, { thread: number; at: number }>();
+  const scopes = JSON.stringify(outflowChatScopes(of));
+  const asked = keys === null ? [] : (s.db.prepare(OUTFLOW_ASKED).all(JSON.stringify(keys.threads.map(String)), JSON.stringify(keys.sessions), scopes) as { thread: number }[]).map((r) => r.thread);
   for (const scope of outflowChatScopes(of)) {
-    const rows = (cursor
-      ? s.db.prepare(OUTFLOW_CHAT_PAGE).all(scope, since, at!, beforeThread!, limit)
-      : s.db.prepare(OUTFLOW_CHAT_FIRST).all(scope, since, limit)) as { thread: number; at: number }[];
+    const rows = (keys !== null
+      ? s.db.prepare(OUTFLOW_CHAT_KEYED).all(JSON.stringify(keys.threads.map(String)), JSON.stringify(keys.sessions), scopes, scope, since)
+      : cursor
+        ? s.db.prepare(OUTFLOW_CHAT_PAGE).all(scope, since, at!, beforeThread!, limit)
+        : s.db.prepare(OUTFLOW_CHAT_FIRST).all(scope, since, limit)) as { thread: number; at: number }[];
     for (const row of rows) candidates.set(row.thread, row);
   }
   const ordered = [...candidates.values()].sort((a, b) => b.at - a.at || b.thread - a.thread);
@@ -343,6 +379,7 @@ export function outflowChats(s: Store, since: number, of: Of = HOME, page: Chats
   const resolvePerson = (ref: string) => (peopleCache.has(ref) ? peopleCache.get(ref) : peopleCache.set(ref, person(s, ref)).get(ref));
   const hasRouterConnects = s.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'comma_router_connects'").get() !== undefined;
   const hasTaskParticipants = s.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'comma_task_participants'").get() !== undefined;
+  const hasEntriesSaid = s.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'entries_said'").get() !== undefined;
   const chats: Json[] = [];
   for (const { thread, members, lastActiveAt, connect } of listed) {
     const turns = members.map((m) => turnsBySession.get(m.session) ?? null).filter((x): x is NonNullable<typeof x> => x !== null);
@@ -351,7 +388,7 @@ export function outflowChats(s: Store, since: number, of: Of = HOME, page: Chats
     const who = creator === null ? null : { ref: creator, ...resolvePerson(creator) };
     const creatorEmail = typeof who?.email === "string" && who.email !== "" ? who.email : null;
     const { state: resolvedState, needInfo } = resolveOutflowNeed(s, thread.id, latest);
-    const attention = attentionOf(s, thread, latest, resolvedState, needInfo, creator, creatorEmail);
+    const attention = attentionOf(s, thread, latest, resolvedState, needInfo, creator, creatorEmail, hasEntriesSaid);
     const participants = participantsOf(s, thread, connect, creatorEmail, resolvePerson);
     const isChat = thread.surface === store.STILLFAIL_SURFACE;
     const routerInfo = isChat ? routerConnectsOf(s, thread.id, hasRouterConnects) : { router: false, routerConnects: [] };
@@ -375,6 +412,10 @@ export function outflowChats(s: Store, since: number, of: Of = HOME, page: Chats
       ...(connectParticipants !== null ? { connectParticipants } : {}),
       ...(participants.length > 0 ? { participants } : {}),
     });
+  }
+  if (keys !== null) {
+    const shown = new Set(chats.map((c) => c.thread as number));
+    return { since, chats, gone: asked.filter((t) => !shown.has(t)) };
   }
   if (page === null) return { since, chats };
   const last = chats.at(-1);

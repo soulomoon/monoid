@@ -1,0 +1,261 @@
+import "base_codec"
+import "crypto"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn seq_v1(rig : CaRig, names : Array[String], bound : Bool, adopted : Bool, shared : Bool = false) -> Unit {
+  let cat = old_catalog(rig)
+  let conv = live_ok(catalog_sql(station_store::cloud_conversation(rig.db,"a")))
+  let id = crypto::sha256_hex(names.join("").to_bytes()).slice(0,32)
+  let put = fn(path : String,logical : String,data : Bytes) {
+    rig.bucket.objects.set(path,live_ok(station_replica::sfb1_seal(cat.key,cat.ctx(logical),data,"0123456789abcdef".to_bytes())))
+  }
+  let files : Array[station_replica::CloudAttachment] = []
+  for member in names {
+    if shared && member!="a" { continue }
+    let data = ("image-"+member).to_bytes()
+    let sha = crypto::sha256_hex(data)
+    let path = old_blob(cat,"image-"+member)
+    put(path,station_replica::cloud_blob_logical(sha),data)
+    files.push(station_replica::CloudAttachment::{session:member,name:"shot.png",key:path,sha256:sha,size:data.length().to_int64(),meta:None})
+  }
+  let rows : Array[String] = []
+  live_ok(station_store::cloud_rows(rig.db,conv,fn(page) {
+    for row in page {
+      rows.push(base_codec::json_stringify(base_codec::json_obj([("t",base_codec::json_str(row.table)),("r",row.row)])))
+    }
+    Ok(())
+  }))
+  let data = (rows.join("\n")+"\n").to_bytes()
+  let packed = live_ok(ca_zstd_all(data))
+  let chat = station_replica::cloud_chat_key(cat.base,id)
+  put(chat,station_replica::cloud_chat_logical(id),packed)
+  let m = station_replica::CloudManifest::{ws:"ws",origin:CA_ORIGIN,archive_id:id,conversation_key:"a",members:names,
+    threads:conv.threads,sealed_at:rig.now_ref[0],max_archived_at:conv.max_archived_at,max_entry_n_json:station_store::max_n_to_json(conv.max_n),
+    attachments:files,transcripts:[],chat_key:chat,chat_sha256:crypto::sha256_hex(data),chat_raw_size:data.length().to_int64(),
+    chat_comp_size:packed.length().to_int64(),chat_rows:rows.length().to_int64()}
+  let text = station_replica::cloud_manifest_to_json(m).to_bytes()
+  let path = station_replica::cloud_manifest_key(cat.base,id)
+  put(path,station_replica::cloud_manifest_logical(id),text)
+  let r = station_store::CloudReceipt::{target_id:"r2",ws:"ws",origin:CA_ORIGIN,conversation_key:"a",archive_id:id,manifest_key:path,
+    manifest_sha256:crypto::sha256_hex(text),max_archived_at:conv.max_archived_at,max_n:conv.max_n,has_chat:true,has_transcripts:shared,
+    uploaded_at:rig.now_ref[0],evicted_at:None,touched_at:None,bytes_chat:m.chat_raw_size,bytes_transcripts:0L,bytes_uploads:7L*files.length().to_int64()}
+  let binding = if bound { delete_target_scope(cat.client.target) } else { "" }
+  debug_assert(live_ok(catalog_sql(station_store::put_cloud_receipt_if(rig.db,r,fn(_){true},target_scope=binding))),"put hot receipt")
+  if adopted {
+    let receipts : Map[String,station_store::CloudReceipt] = Map::new()
+    receipts.set(id,r)
+    debug_assert(live_ok(rig.cloud().prove_legacy(rig.db,cat,Map::new(),receipts,true)),"adopt v1")
+    live_ok(cat.commit([],rig.now_ref[0]))
+  }
+}
+
+fn sequence_archive(rig : CaRig,names : Array[String],current : Bool = false,adopted : Bool = false,bound : Bool = true) -> station_store::CloudReceipt {
+  rig.now_ref[0]=1000L+14L*CLOUD_DAY_MS
+  for i in 0..<names.length() {
+    let key = names[i]
+    let (_,file,_) = rig.add_archived(key,(i+1).to_int64(),1000L,"rt-"+key)
+    debug_assert(station_sys::write_file_atomic(file,("image-"+key).to_bytes()),"unique file")
+    cb_run(rig.db,"UPDATE sessions SET conv='a',created_at="+(i+1).to_string()+" WHERE key='"+key+"'")
+  }
+  if current {
+    debug_assert(live_ok(rig.cloud().upkeep(rig.db,rig.now_ref[0])).sealed==1,"seal")
+  } else { seq_v1(rig,names,bound,adopted) }
+  ca_receipt(rig,"a")
+}
+
+fn sequence_delete(rig : CaRig,key : String) -> station_store::CloudDeleteItem {
+  let store = station_store::Store::{db:rig.db,path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false}
+  let routes = delete_routes(CA_ORIGIN,"ws",[],(rig.cloud().cfg.backup)())
+  debug_assert(live_ok(catalog_sql(store.delete_session(key,routes=Some(routes),now=rig.now_ref[0]))),"delete "+key)
+  let rows = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))
+  for row in rows { if row.session_key==key { return row } }
+  panic("missing deletion")
+}
+
+fn sequence_hot(names : Array[String],adopted : Bool,bound : Bool = true) -> Unit {
+  let rig = CaRig::new()
+  let r = sequence_archive(rig,names,adopted=adopted,bound=bound)
+  let start = old_catalog(rig)
+  let id = r.archive_id
+  debug_assert(live_ok(start.get("a:"+id)).is_some()==adopted && live_ok(start.get("m:"+id)).is_none(),"initial state")
+  let a = sequence_delete(rig,"a")
+  debug_assert(a.session_created_at==1L && a.survivor=="" && a.archive_id==id && a.manifest_sha256==r.manifest_sha256,"withdraw only this archive")
+  debug_assert(cb_count(rig.db,"SELECT COUNT(*) AS c FROM cloud_archives")==0,"no hot receipt")
+  let b = sequence_delete(rig,"b")
+  debug_assert(b.session_created_at==2L && b.archive_id=="","tag only")
+  let (cloud,count) = old_meter(rig)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==2 && count.commits==1 && count.chats==0,"one batch without a chat read")
+  let cat = old_catalog(rig)
+  debug_assert(live_ok(cat.get("a:"+id)).is_none() && live_ok(cat.get("m:"+id)).is_none() && ca_catalog_value(cat,"x:"+id)==r.manifest_sha256,"withdrawn")
+  debug_assert(!rig.bucket.objects.contains(r.manifest_key) && !rig.bucket.objects.contains(station_replica::cloud_chat_key(cat.base,id)),"private keys")
+  debug_assert(!rig.bucket.objects.contains(old_blob(cat,"image-b")),"remove B's upload")
+  let events : Array[String] = []
+  let _ = live_ok(catalog_s3(cat.fence.read(None,fn(rows) { for row in rows { events.push(row.session_tag) }; Ok(()) })))
+  debug_assert(events.length()==2 && events.contains(live_ok(catalog_s3(cat.fence.session_tag("a",1L)))) &&
+    events.contains(live_ok(catalog_s3(cat.fence.session_tag("b",2L)))),"both events")
+  if names.contains("c") {
+    debug_assert(cb_count(rig.db,"SELECT COUNT(*) AS c FROM entries WHERE thread=3")==2,"local messages")
+    debug_assert(station_sys::read_file_strict(rig.root+"/sessions/thread/c/workspace/uploads/shot.png").unwrap_or(Bytes::new(0)).to_string()=="image-c","local upload")
+  }
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive members withdraw the original hot archive on consecutive deletions" {
+  sequence_hot(["a","b"],false)
+  sequence_hot(["a","b","c"],false)
+  sequence_hot(["a","b","c"],false,bound=false)
+}
+
+test "archive members withdraw the adopted hot archive on consecutive deletions" {
+  sequence_hot(["a","b"],true)
+  sequence_hot(["a","b","c"],true)
+  sequence_hot(["a","b","c"],true,bound=false)
+}
+
+test "archive members retire a missing private chat without reading it" {
+  for adopted in [false,true] {
+    let rig = CaRig::new()
+    let r = sequence_archive(rig,["a"],adopted=adopted,bound=false)
+    let cat = old_catalog(rig)
+    let _ = rig.bucket.objects.remove(station_replica::cloud_chat_key(cat.base,r.archive_id))
+    let _ = sequence_delete(rig,"a")
+    let (cloud,count) = old_meter(rig)
+    debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==1 && count.chats==0 && count.gets==(if adopted { 0 } else { 1 }),"direct withdrawal")
+    debug_assert(!rig.bucket.objects.contains(r.manifest_key) && !rig.bucket.objects.contains(old_blob(cat,"image-a")),"retire")
+    rig.db.close()
+    ca_cleanup(rig.root)
+  }
+}
+
+test "archive members match both deletions in an adopted chat without a local receipt" {
+  let rig = CaRig::new()
+  let r = sequence_archive(rig,["a","b","c"],adopted=true)
+  cb_run(rig.db,"DELETE FROM cloud_archives")
+  let a = sequence_delete(rig,"a")
+  let b = sequence_delete(rig,"b")
+  debug_assert(a.archive_id=="" && b.archive_id=="","tags only")
+  let (cloud,count) = old_meter(rig)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==2 && count.chats==1,"read once")
+  let cat = old_catalog(rig)
+  let k = "a:"+r.archive_id
+  let m = live_ok(cat.manifest(k,ca_catalog_value(cat,k)))
+  debug_assert(m.members==["c"] && m.conversation_key=="c" && m.threads==[3L],"survivor")
+  debug_assert(ca_catalog_value(cat,"m:"+r.archive_id)==live_ok(catalog_s3(cat.fence.session_tag("c",3L))),"only C's tag")
+  debug_assert(!rig.bucket.objects.contains(old_blob(cat,"image-b")) && rig.bucket.objects.contains(old_blob(cat,"image-c")),"exclusive uploads")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive members index the old instance without deleting it or reading unrelated chats" {
+  let rig = CaRig::new()
+  let r = sequence_archive(rig,["a","b"],adopted=true)
+  cb_run(rig.db,"DELETE FROM cloud_archives")
+  let (_,_,_) = rig.add_archived("other",3L,1000L,"rt-other")
+  let (cloud,count) = old_meter(rig)
+  let _ = sequence_delete(rig,"other")
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==1 && count.chats==0,"unrelated")
+  cb_run(rig.db,"UPDATE sessions SET created_at=22 WHERE key='b'")
+  let _ = sequence_delete(rig,"b")
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==1 && count.chats==1,"verify the old instance")
+  let cat = old_catalog(rig)
+  let original = ca_catalog_value(cat,"a:"+r.archive_id)
+  debug_assert(crypto::sha256_hex(original.to_bytes())==r.manifest_sha256 && rig.bucket.objects.contains(r.manifest_key),"unchanged")
+  let tags = ca_catalog_value(cat,"m:"+r.archive_id).split(" ")
+  debug_assert(tags.length()==2 && tags[1]==live_ok(catalog_s3(cat.fence.session_tag("b",2L))),"old creation time")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive members keep the restored receipt when the first deletion retries" {
+  for current in [false,true] {
+    let rig = CaRig::new()
+    let db = rig.db
+    let r = sequence_archive(rig,["a","b","c"],current=current)
+    live_ok(catalog_sql(station_store::cloud_touched(db,"a",rig.now_ref[0],true)))
+    let a = sequence_delete(rig,"a")
+    let first = ca_receipt(rig,"b")
+    debug_assert(a.survivor=="b" && first.evicted_at.is_none() && first.touched_at.is_some(),"keep the restored receipt")
+    live_ok(catalog_sql(station_store::cloud_delete_queue_fail(db,a.id,"offline")))
+    let b = sequence_delete(rig,"b")
+    debug_assert(b.survivor=="c" && b.archive_id==r.archive_id && b.manifest_sha256==r.manifest_sha256,"both have the original receipt")
+    let (cloud,count) = old_meter(rig)
+    debug_assert(live_ok(cloud.drain_delete_queue(db,limit=1))==1,"A first")
+    let pending = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db)))
+    debug_assert(pending.length()==1 && pending[0].id==b.id,"B still queued")
+    let mid = ca_receipt(rig,"c")
+    debug_assert(mid.manifest_sha256!=r.manifest_sha256 && mid.manifest_key=="a:"+r.archive_id,"first update")
+    debug_assert(live_ok(cloud.drain_delete_queue(db))==1,"stale survivor")
+    let last = ca_receipt(rig,"c")
+    let cat = old_catalog(rig)
+    let text = ca_catalog_value(cat,last.manifest_key)
+    debug_assert(last.manifest_sha256==crypto::sha256_hex(text.to_bytes()) && last.manifest_sha256!=mid.manifest_sha256 && last.touched_at==first.touched_at,"current digest and touch time")
+    let src = live_ok(cloud.read_source(db,cat.client.target,last))
+    debug_assert(src.manifest.members==["c"] && src.manifest.conversation_key=="c" && src.manifest.threads==[3L],"only C")
+    live_ok(cloud_chat_to(src,cat.ctx(station_replica::cloud_chat_logical(r.archive_id)),CLOUD_RANGE_BYTES,rig.root,"kept.jsonl"))
+    let body = station_sys::read_file_strict(rig.root+"/kept.jsonl").unwrap_or(Bytes::new(0)).to_string()
+    debug_assert(body.contains("turn1-c") && !body.contains("turn1-b") && !body.contains("turn1-a"),"body")
+    let files : Array[String] = []
+    for file in src.manifest.attachments {
+      live_ok(src.blob(file,CLOUD_RANGE_BYTES,false,fn(data) { files.push(data.to_string()); Ok(()) }))
+    }
+    debug_assert(files==["image-c"],"only C's upload")
+    if !current { debug_assert(count.chats==1,"only one original chat read") }
+    db.close()
+    ca_cleanup(rig.root)
+  }
+}
+
+test "archive members keep other sessions when a tag has no survivor" {
+  let rig = CaRig::new()
+  let r = sequence_archive(rig,["a","b"],adopted=true)
+  cb_run(rig.db,"DELETE FROM cloud_archives; UPDATE sessions SET conv='b' WHERE key='b'")
+  let a = sequence_delete(rig,"a")
+  debug_assert(a.archive_id=="" && a.survivor=="","no receipt or local successor")
+  let (cloud,count) = old_meter(rig)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==1 && count.chats==1,"read once")
+  let cat = old_catalog(rig)
+  let k = "a:"+r.archive_id
+  let m = live_ok(cat.manifest(k,ca_catalog_value(cat,k)))
+  debug_assert(m.members==["b"] && m.conversation_key=="b","select a surviving member")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive members keep a cold receipt and update it after two deletions" {
+  let rig = CaRig::new()
+  let r = sequence_archive(rig,["a","b","c"],adopted=true,bound=false)
+  cb_run(rig.db,"UPDATE cloud_archives SET evicted_at=1001")
+  let a = sequence_delete(rig,"a")
+  let b = sequence_delete(rig,"b")
+  debug_assert(a.survivor=="b" && b.survivor=="c" && b.archive_id==r.archive_id,"keep the cold receipt")
+  let (cloud,count) = old_meter(rig)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==2 && count.chats==1,"match both jobs in the same chat")
+  let last = ca_receipt(rig,"c")
+  debug_assert(last.evicted_at==Some(1001L) && last.manifest_key=="a:"+r.archive_id && last.manifest_sha256!=r.manifest_sha256,"update the existing receipt")
+  let src = live_ok(cloud.read_source(rig.db,cloud.targets(false)[0],last))
+  debug_assert(src.manifest.members==["c"] && src.manifest.conversation_key=="c","keep C")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "archive members check each old target ID before grouping aliases" {
+  let rig = CaRig::new()
+  let cat = old_catalog(rig)
+  let (cloud,count) = old_meter(rig)
+  let cfg = (cloud.cfg.backup)()
+  let alias = station_replica::NormalizedS3Target::{..cfg.s3[0],id:"alias"}
+  let two = CloudArchive::new(CloudArchiveConfig::{..cloud.cfg,backup:fn(){ station_replica::NormalizedBackupConfig::{..cfg,s3:[cfg.s3[0],alias]} }})
+  for id in ["r2","alias","missing"] {
+    let r = old_fixture(rig,cat,id,[])
+    live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(rig.db,id,r.ws,r.origin,r.conversation_key,
+      r.archive_id,r.manifest_key,r.manifest_sha256,"","",11L)))
+  }
+  debug_assert(live_ok(two.drain_delete_queue(rig.db))==2 && count.commits==1 && count.gets==2,"one domain")
+  let left = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))
+  debug_assert(left.length()==1 && left[0].target_id=="missing" && rig.bucket.objects.contains(left[0].manifest_key),"unknown target stays queued")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}

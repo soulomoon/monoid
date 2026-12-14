@@ -1,6 +1,7 @@
 // Chat rows, declared indexed reads, head/count queries, and moved-chat tracking (account.ts).
 import type { SqlRow, SqlValue } from "../host.ts";
 import { glanced, work } from "../work.ts";
+import { countRows } from "./chat-counts.ts";
 import { CHAT_READS, rowColumns, type ChatRead } from "./chat-reads.ts";
 import {
   type ChatCols,
@@ -24,7 +25,7 @@ import {
 } from "./collection.ts";
 import type { SharedSidecar } from "../chat-row.ts";
 import { KEPT } from "./kept.ts";
-import { type SchemaSnapshot, ensureMoved, ensureSharedSidecar, ensureSyncTag } from "./schema.ts";
+import { type SchemaSnapshot, asBuilt, ensureMoved, ensureSharedSidecar, ensureSyncTag } from "./schema.ts";
 import type { SyncTagRecord } from "./docs.ts";
 
 export type SharedSyncTags = { shared?: SyncTagRecord | null; marks?: SyncTagRecord | null };
@@ -47,6 +48,7 @@ export type SharedMarkKind = "read" | "pin" | "kept" | "hidden" | "muted" | "dis
 const CHATS_COMPARED_BY_KEY = 8;
 
 export class ChatsStore {
+  chatCountsReady = false;
   readonly #env: DbEnv;
   readonly #summaryOf: (station: string, key: string) => J;
   /// Each station's chat list (`chats`, `archived`) as it was last written, by K(list, station), each row by its id
@@ -150,6 +152,7 @@ export class ChatsStore {
       asks: this.#env.derive.asks(row) ? 1 : 0,
       state: this.#env.derive.state(row),
       watched: this.#env.derive.watched(row) ? 1 : 0,
+      waiting: this.#env.derive.waiting?.(row) ? 1 : 0,
     };
   }
 
@@ -157,7 +160,7 @@ export class ChatsStore {
   #putChatRow(station: string, archived: number, id: string, row: J, ord: number, before: J | undefined, ordBefore: number | undefined, c: ChatCols = this.#chatCols(row)): void {
     // (asked before the record is put: its triggers take the row kept beside it)
     const beside = this.#env.kept.writing("chat", [station, id]);
-    this.#env.run(PUT_CHAT, [station, id, archived, ord, c.thread, c.session, c.clientKey, c.lastActive, c.pinnedAt, c.unread, c.mine, c.running, c.tone, c.asks, c.state, c.watched, c.json]);
+    this.#env.run(PUT_CHAT, [station, id, archived, ord, c.thread, c.session, c.clientKey, c.lastActive, c.pinnedAt, c.unread, c.mine, c.running, c.tone, c.asks, c.state, c.watched, c.waiting, c.json]);
     this.#chatsHeld.get(K(archived ? "archived" : "chats", station))?.set(id, { row, ord });
     const kept = frozen(JSON.parse(JSON.stringify(row)));
     this.#env.cache.set(K("chat", station, archived, id), kept);
@@ -677,9 +680,28 @@ export class ChatsStore {
     }
   }
 
+  /// Only the stations with an invalid answer come here. Each answer keeps its own revision.
+  countStations<P>(read: ChatRead<P>, p: P, stations: string[]): Map<string, SqlRow[]> {
+    const out = new Map<string, SqlRow[]>();
+    if (!read.counted) return out;
+    const [statement, args] = read.counted(p, stations);
+    for (const row of countRows((q, params) => this.#env.sql.all(asBuilt(q, this.#env.unbuilt), params), statement, args)) {
+      const station = String(row[0]);
+      let rows = out.get(station);
+      if (!rows) out.set(station, (rows = []));
+      rows.push(row.slice(1));
+    }
+    for (const station of stations) if (!out.has(station)) out.set(station, read.emptyCount ? [[0, null, null]] : []);
+    return out;
+  }
+
   /// What a declared read of counts or columns answers (chat-reads.ts), as SQLite gives it.
   chatCounted<P>(read: ChatRead<P>, p: P, params?: readonly SqlValue[]): SqlRow[] {
-    return this.#env.sql.all(read.sql, params ?? read.params(p));
+    if (this.chatCountsReady && read.counted) {
+      const station = String((params ?? read.params(p))[0]);
+      return this.countStations(read, p, [station]).get(station)!;
+    }
+    return this.#env.sql.all(asBuilt(read.sql, this.#env.unbuilt), params ?? read.params(p));
   }
 
   /// Chat records by their keys (station, id), `archived` or not, in that order (undefined: none): each kept by its key
@@ -704,6 +726,17 @@ export class ChatsStore {
   heldChat(station: string, id: string): J {
     const kept = this.#env.cache.get(K("chat", station, 0, id));
     return kept === null ? undefined : kept;
+  }
+
+  /// A sidebar row by its id, from the in-memory cache alone (0 SQL reads).
+  chatCached(station: string, id: string): J {
+    const kept = this.#env.cache.get(K("chat", station, 0, id));
+    return kept !== undefined && kept !== null ? kept : undefined;
+  }
+
+  /// Parse and cache a sidebar row from its SQLite `json` + `unread` columns (0 extra SQL reads, stable object identity).
+  chatFromJson(station: string, id: string, json: string, unread: boolean): J {
+    return this.#chatRow(station, 0, id, json, unread ? 1 : 0);
   }
 
   /// A sidebar row by its id.
@@ -1247,7 +1280,7 @@ export class ChatsStore {
           if (diff.threads.size > 0) {
             const threadList = JSON.stringify([...diff.threads]);
             for (const r of this.#env.sql.all(
-              "SELECT c.id FROM json_each(?) AS k CROSS JOIN chat AS c WHERE c.station = ? AND c.archived = 0 AND c.thread = k.value UNION SELECT c.id FROM json_each(?) AS k CROSS JOIN chat AS c INDEXED BY chat_origin_thread WHERE c.station = ? AND c.archived = 0 AND c.thread IS NULL AND c.origin_thread = k.value",
+              asBuilt("SELECT c.id FROM json_each(?) AS k CROSS JOIN chat AS c WHERE c.station = ? AND c.archived = 0 AND c.thread = k.value UNION SELECT c.id FROM json_each(?) AS k CROSS JOIN chat AS c INDEXED BY chat_origin_thread WHERE c.station = ? AND c.archived = 0 AND c.thread IS NULL AND c.origin_thread = k.value", this.#env.unbuilt),
               [threadList, station, threadList, station],
             )) {
               const id = String(r[0]);

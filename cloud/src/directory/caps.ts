@@ -23,9 +23,11 @@ export function freeCaps(steps: number): AccountCaps {
   };
 }
 
-/** What an account may create, and each workspace it created may hold. */
-export function capsOf(admin: boolean, standard: boolean, steps: number): AccountCaps {
+/** What an account may create, and each workspace it created may hold: the admin's, the test channel's (`beta`, its
+ * account let in: above the standard plan, whatever its own), the standard plan's, or the free one's raised by referrals. */
+export function capsOf(admin: boolean, beta: boolean, standard: boolean, steps: number): AccountCaps {
   if (admin) return { plan: "admin", ...PLANS.admin };
+  if (beta) return { plan: "beta", ...PLANS.beta };
   if (standard) return { plan: "standard", ...PLANS.standard };
   return freeCaps(steps);
 }

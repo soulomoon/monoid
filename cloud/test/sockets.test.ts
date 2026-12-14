@@ -623,13 +623,13 @@ test("a frame-only delivery while a station socket opens sends the frame without
     await object.letOpen();
     const presence = await connecting;
     const frames = await presence.take();
-    assert.deepEqual(frames.map((f) => f.type), ["state", "relay_token", "models"]);
-    assert.equal(frames[2].etag, "etag-meanwhile");
+    assert.deepEqual(frames.map((f) => f.type), ["state", "relay_token", "membership", "models"]);
+    assert.equal(frames[3].etag, "etag-meanwhile");
 
     // A follow-up reconnect must not replay the drained frame.
     const next = await connect(h, station, "0.2.0", h.now() + 1);
     assert.equal(await presence.closed, 4000);
-    assert.deepEqual((await next.take()).map((f) => f.type), ["state", "relay_token"]);
+    assert.deepEqual((await next.take()).map((f) => f.type), ["state", "relay_token", "membership"]);
   } finally {
     await h.close();
   }

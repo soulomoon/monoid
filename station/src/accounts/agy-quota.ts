@@ -2,12 +2,12 @@
 // Claude and GPT models, 5-hour and weekly windows), asked of `agy` in the profile's own files
 // (ANTIGRAVITY_GEMINI_DIR=<home>/agy/.gemini; HOME=<home>/agy with AGY_FILE_TOKENS so `agy` keeps its sign-in in the
 // profile's file rather than an OS keyring) without reading or embedding OAuth client credentials in the station.
-import { spawn } from "node:child_process";
 import { mkdir, readFile } from "node:fs/promises";
 import { devNull } from "node:os";
-import { AGY_FILE_TOKENS, agyCompany, agyHome, agyPlan, agyTakeBack, agyToken, geminiDir } from "../agents/agy.ts";
-import { type Env, platform } from "../platform/index.ts";
+import { AGY_FILE_TOKENS, AGY_NO_UPDATES, agyCompany, agyHome, agyPlan, agyTakeBack, agyToken, geminiDir } from "../agents/agy.ts";
+import type { Env } from "../platform/index.ts";
 import { profileFetch } from "../ops/agent-env.ts";
+import { endCommand, startCommand } from "../ops/processes.ts";
 import { type Lang, Said, stationLang, tr } from "../ops/i18n.ts";
 import { code as noticeCode } from "../ops/notice-code.ts";
 import { withShellCommand } from "../ops/shell-path.ts";
@@ -320,14 +320,13 @@ async function agyDirectQuota(home: string, urls: Urls, lang: Lang, location: bo
 }
 
 async function runAgyUsage(command: string, env: Env, cwd: string): Promise<{ code: number | null; stdout: string; stderr: string; authPrompted: boolean }> {
-  const r = await platform.runnableSoon(command, ["--log-file", devNull, "-p", "/usage", "--output-format", "json"], env as NodeJS.ProcessEnv);
   return new Promise((resolve, reject) => {
-    const child = spawn(r.file, r.args, {
+    // A group of its own (on Windows under `stillfail-runner --job`, which finds a .cmd and runs it through cmd itself),
+    // ended whole: what `agy` starts (its updater) never outlives it nor shows a window.
+    const child = startCommand(command, ["--log-file", devNull, "-p", "/usage", "--output-format", "json"], {
       cwd,
       env: env as NodeJS.ProcessEnv,
       stdio: ["ignore", "pipe", "pipe"],
-      windowsVerbatimArguments: r.windowsVerbatimArguments,
-      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";
@@ -336,9 +335,7 @@ async function runAgyUsage(command: string, env: Env, cwd: string): Promise<{ co
     const done = (err: Error | null, code: number | null = null) => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {}
+      endCommand(child, "SIGKILL");
       if (err) reject(err);
       else resolve({ code, stdout, stderr, authPrompted });
     };
@@ -413,10 +410,11 @@ export async function agyQuota(home: string, sourceEnv: Env, urls: Urls, lang: L
   }
   // HOME isolated to `<home>/agy` and the sign-in kept in the file alone (`AGY_FILE_TOKENS`), so `agy` reads only the
   // profile's token file, never the OS keyring item, which is the machine's last account.
+  // (Windows: `agy -p /usage` takes no `--gemini-dir` and Go's `os.UserHomeDir()` reads `USERPROFILE`, ignoring `HOME`.)
   baseEnv.HOME = agyHome(home);
-  Object.assign(baseEnv, AGY_FILE_TOKENS);
+  baseEnv.USERPROFILE = agyHome(home);
+  Object.assign(baseEnv, AGY_FILE_TOKENS, AGY_NO_UPDATES);
   baseEnv.ANTIGRAVITY_GEMINI_DIR = geminiDir(home);
-  baseEnv.AGY_CLI_DISABLE_AUTO_UPDATE = "1";
   if (urls.agyQuota) baseEnv.CLOUD_CODE_URL = urls.agyQuota;
   const runEnv = await withShellCommand(command, baseEnv, sourceEnv);
   await mkdir(home, { recursive: true });
@@ -463,9 +461,7 @@ export async function agyQuota(home: string, sourceEnv: Env, urls: Urls, lang: L
     const read = await agyDirectQuota(home, urls, lang, location);
     if (read !== null) return read;
   }
-  // Google's words are of the account's free tier alone and come for paid accounts too, so they would send people
-  // to the wrong cause: said as what they mean and where to look.
-  if (location) throw new Said(noticeCode("station.quota.agyLocation"), lang);
+  if (location) throw new Said(noticeCode("station.quota.agyLocationUnavailable"), lang);
   const detail = clipKeepingLinks(said, 300);
   if (authFailure(detail)) {
     throw new RenewRefused(401, noticeCode("station.quota.signInExpired"), lang);

@@ -12,44 +12,33 @@
 // same input first (`complete`), and the values sent are asked again after it: a topic is held to what the core makes
 // of what its stations said, never to what the rig set. No value is masked or left out.
 //
-//   cd client/core-ts && node --import ./test/setup-env.mjs ../../pion/client-core/scripts/real-size-corpus.mjs [--write | --check]
+//   cd client/core-ts && node --import ./test/setup-env.mjs ../../pion/client-core/scripts/real-size-corpus.mjs [--write | --check | --to <dir>]
 //
 // Without either it replays the corpus it made on the Pion core (`PION_PARITY_BIN`, else built) and says each value
 // that differs (`REAL_SIZE_OUT=<dir>`: both sides of each written there). `--write` writes the corpus; `--check` fails
-// if what it makes differs from what is checked in. Runs where `client/core-ts` has its packages installed.
+// if what it makes differs from what is checked in; `--to <dir>` writes it there, at the size of the worker thread it
+// runs in (the scale gate's). Runs where `client/core-ts` has its packages installed.
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { brotliCompressSync, constants } from "node:zlib";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
-import { current as currentLang, holdLanguage } from "../../../client/core-ts/src/i18n.ts";
-import { applyKeyed } from "../../../client/core-ts/src/collections.ts";
-import { MOVE_PAGE, MOVE_SHOWN_MOST, moveLimit } from "../../../client/core-ts/src/move.ts";
-import { Attend } from "../../../client/core-ts/src/attend.ts";
-import { askAnswers } from "../../../client/core-ts/src/views/vault.ts";
-import { keepOs } from "../../../client/core-ts/src/station-os.ts";
-import { fetchProjectsInfo } from "../../../client/core-ts/src/views/projects.ts";
-import { NET_EVERY_MS, StationTopics } from "../../../client/core-ts/src/station/topics.ts";
-import { Runner } from "../../../client/core-ts/src/runtime.ts";
-import { FakeHost, TestTime } from "../../../client/core-ts/src/testing.ts";
-import { OwnHeld, marksOf, mineFor, rowShared, rowWords, rowsMemo, rowsShared, sharedPlace } from "../../../client/core-ts/src/station/rows-made.ts";
-import { sidecarOf } from "../../../client/core-ts/src/chat-row.ts";
-import { digest } from "../../../client/core-ts/src/digest.ts";
-import { threadAfter } from "../../../client/core-ts/src/station/thread-after.ts";
-import { LAST_SEEN, chatPeekKey } from "../../../client/core-ts/src/station/link.ts";
-import { topicKey } from "../../../client/core-ts/src/protocol.ts";
-import { ASKED, CAUSES, LONG, WINDOWS, WINDOW_STEP, held, topicOf } from "../../../client/core-ts/test/real-size-asked.ts";
+// (every name of the TypeScript core and its rig, through one file its typecheck reads: real-size-corpus-names.ts)
 import {
+  currentLang, holdLanguage, applyKeyed, MOVE_PAGE, MOVE_SHOWN_MOST, moveLimit, Attend, askAnswers, keepOs, fetchProjectsInfo,
+  NET_EVERY_MS, StationTopics, Runner, FakeHost, TestTime, OwnHeld, marksOf, mineFor, rowShared, rowWords, rowsMemo, rowsShared,
+  sharedPlace, sidecarOf, digest, threadAfter, LAST_SEEN, chatPeekKey, topicKey, workloadWindow,
+  ASKED, CAUSES, LONG, WINDOWS, WINDOW_GROUPS, WINDOW_STEP, held, topicOf,
   CHANGELOG_DEVICE, CHANGELOG_SEEN, CHAT, CHAT_MESSAGES, JOB, JOB_LOG_LINES, LETTERS_COUNT, MOVES_ASKED, OUTLINED, PEOPLE, STATIONS, UP,
-  changelogFeed, chatPage, devicesSaid, fixture, jobLogOf, jobsMoved, lettersHeld, liveStepped, messageAdded, more, othersPresetsOf,
-  outlinedEdit, outlinedSaid, outlinedWorking, records, screensMoved, screensOf, sessionMade, thingSaid, usageRead, workloadOf, cardCame,
+  changelogFeed, chatPage, devicesSaid, fixture, jobLogOf, jobsMoved, lettersHeld, thingsHeld, liveStepped, messageAdded, more, othersPresetsOf,
+  outlinedEdit, outlinedRevision, outlinedSaid, outlinedWorking, records, screensMoved, screensOf, sessionMade, thingSaid, usageRead, workloadOf, cardCame,
   chatArchived, chatRenamed, DRIVE, driveAdded, SEARCH, subchatSearchOf,
-  devicesAdded, hostReading, memberJoined, overviewMoved, quotaChanged, netOf, resourcesOf,
+  devicesAdded, hostReading, memberJoined, overviewMoved, quotaChanged, telegramMoved, netOf, resourcesOf,
   boardDraftsChanged, changelogReleased, othersPresetsChanged, presetRecordsChanged, presetsChanged,
-} from "../../../client/core-ts/test/real-size.ts";
-import { workloadWindow } from "../../../client/core-ts/src/views/usage-workload.ts";
+} from "../../../client/core-ts/test/real-size-corpus-names.ts";
 import { buildPion } from "../test/parity-b6d2-budgets-support.mjs";
-import { CORPUS_VERSION, REAL_SIZE_DIR, SECURE_FIELDS_OF, SECURE_NAMES, differences, replayed, packed, steady, unpacked } from "../test/real-size-replay.mjs";
+import { CORPUS_VERSION, REAL_SIZE_DIR, SECURE_FIELDS_OF, SECURE_NAMES, attachmentChange, differences, replayed, packed, steady, unpacked } from "../test/real-size-replay.mjs";
 
 // (the client core's own `effect`, the one its sources run on: `Attend.load`)
 const { Effect } = await import(new URL("../../../client/core-ts/node_modules/effect/dist/index.js", import.meta.url).href);
@@ -59,18 +48,14 @@ const RUNS = { "first-page": false, "six-pages": true };
 const KEPT = new Set(["workspace", "stations", "stationNet", "profiles", "connects", "usage", "archive", "chat"]);
 const KEPT_CAUSES = new Set(["host", "quota", "message", "minute"]);
 /// Fields of a value the Pion core says that the TypeScript rig's value has not, each with why: held apart, asserted by
-/// the replay on its own, every other field equal.
-const APART = {
-  // (the rig gives the views `ways` but not the device's git identity, `gitIdentityOf`: the core says it as
-  // views/git-identity.ts `shown` says it of what the workspace's stations answered GET /git-identities (`steps`,
-  // `GIT_IDENTITY`): nothing pending nor kept here, the first station's identity adopted as confirmed (`carry`, the
-  // station not held and its value not empty: `#seq` one more, views/git-identity.ts:548), the others the same; no
-  // station outdated nor in error)
-  workspaceWays: { gitIdentity: { gitName: "Example Person", gitEmail: "dev@example.com", outdated: [], error: "", seq: 2 } },
-};
+/// the replay on its own, every other field equal. None now: the rig gives the views the person's Git commit identity
+/// (`gitIdentityOf`, of what `real-size.ts` `records` keeps), and the stations answer what it keeps (`GIT_IDENTITY`).
+const APART = {};
 /// What a station answers GET /git-identities of the person (`me`) and the workspace's members.
+/// (the identity `real-size.ts` `records` keeps as confirmed, `gitIdentityPrefs`: taken by the stations up, so each says
+/// the same of it)
 const GIT_IDENTITY = (base, email) => {
-  const me = { email, gitName: "Example Person", gitEmail: "dev@example.com", updatedAt: base - 86_400_000 };
+  const me = { email, gitName: PEOPLE[0].name, gitEmail: PEOPLE[0].email, updatedAt: base - 86_400_000 };
   return { workspace: "ws", members: [me], me };
 };
 // (the chat's station's stream resumed from where the device heard it last, `steps`; and how long its connection's card
@@ -90,7 +75,7 @@ const chatThread = (h) => chatPage(h.base, CHAT_MESSAGES);
 /// page is. (Its chat row says `unread` as its station says it, `real-size.ts:644` `i % 6 === 0`: a row's unread is the
 /// viewer's mark, kept apart from the thread's read, and the two may disagree, as here.)
 function chatSummary(h) {
-  const listed = fixture(h.base, h.chat).find(([topic]) => topic.topic === "threads" && topic.station === CHAT.station)[1];
+  const listed = fixtureOf(h).find(([topic]) => topic.topic === "threads" && topic.station === CHAT.station)[1];
   const was = listed.find((t) => t.id === CHAT.thread);
   const last = chatThread(h).last;
   return { ...was, last, read: last, unread: 0 };
@@ -125,7 +110,7 @@ async function chatPageShown(h, back = 0) {
 
 /// The chat's own row as its station answers the card that peeks at it (`sync.ts` `chatPeekShown`: `GET /chats?archived=1&
 /// session=<key>`, its rows those of that chat: the one the station lists of it, `real-size.ts` `rowOf`).
-const peekRow = (h) => fixture(h.base, h.chat).find(([topic]) => topic.topic === "chatRows" && topic.station === CHAT.station)[1].find((r) => r.session === CHAT.keys[0]);
+const peekRow = (h) => fixtureOf(h).find(([topic]) => topic.topic === "chatRows" && topic.station === CHAT.station)[1].find((r) => r.session === CHAT.keys[0]);
 
 /// The chat peeked at as `station/topics.ts` `StationTopics` makes it (`chatPeek`: what its station answered as the card
 /// showed, `sync.ts` `chatPeekShown`'s `{ row, archived }` in its link's memory), in the rig's `chatPeek` topic's place
@@ -148,10 +133,16 @@ const DOWN_SAID = "unreachable";
 /// taken up, the same for both cores: a station's `thread` event asks the searches of it shown again
 /// `SEARCH_STALE_MS` (2000) after (`station/sync.ts:261`, `#searchStale` `:1687`), each once its words settled,
 /// `SEARCH_SETTLE_MS` (150) more (`:258`, `searchShown` `:1641`).
-const MS = { subchat: 2200 };
+// Drain the in-place correction at the same instant, before the next minute refreshes unrelated pages.
+const MS = { subchat: 2200, attachmentRevision: 0 };
 
 /// Causes the rig runs otherwise than a core would, each with why, run so instead.
 const RUN = {
+  // Replay both edits in the same station overview so the later clock samples keep their original times.
+  off: (h) => {
+    CAUSES.off.run(h);
+    CAUSES.modelToggle.run(h);
+  },
   // (the rig sets each `stationMove` topic to `moveOf`'s value, already shaped, real-size-asked.ts:622; as the sync takes
   // its `move` event, the pages read again where shown, `movesShown` makes what each then says)
   moving: (h) => movesShown(h, 1),
@@ -204,7 +195,7 @@ const RUN = {
   // already shaped that drops what came into the chat's log since (`thing`'s message); the TS sync takes the `letters`
   // event into their own log alone (`station/sync.ts:2911-2923`): the letter more, all else held as it was)
   letter: (h) => {
-    const topic = { topic: "letters", station: CHAT.station, thread: CHAT.thread };
+    const topic = { topic: "letters", station: CHAT.station, thread: CHAT.thread, legacy: true };
     const now = lettersHeld(h.base, LETTERS_COUNT + 1);
     const was = h.t.store.get(topic);
     h.t.set(topic, was === undefined ? now : { ...was, letters: now.letters, thread: { ...was.thread, lettersLast: now.thread.lettersLast } });
@@ -212,7 +203,8 @@ const RUN = {
   thing: async (h) => {
     const said = messageAdded(h.base, h.t.host.nowMs(), h.chat, thingSaid(h.t.host.nowMs()));
     await agentSaid(h, said);
-    h.t.set({ topic: "letters", station: CHAT.station, thread: CHAT.thread }, lettersHeld(h.base, undefined, [said[0][1].entries.at(-1)]));
+    h.t.set({ topic: "letters", station: CHAT.station, thread: CHAT.thread, legacy: true }, lettersHeld(h.base, undefined, [said[0][1].entries.at(-1)]));
+    h.t.set({ topic: "letters", station: CHAT.station, thread: CHAT.thread, things: true }, thingsHeld(h.base, [said[0][1].entries.at(-1)]));
   },
 };
 
@@ -251,6 +243,15 @@ function sharedOf(row, me) {
   return shared;
 }
 
+/// The fixture's rows of a rig, made once (real-size.ts `fixture` makes every station's afresh each call: asked once a
+/// row of each station's list, it was most of the corpus's time at three times the stations).
+const FIXTURES = new WeakMap();
+function fixtureOf(h) {
+  let rows = FIXTURES.get(h);
+  if (rows === undefined) FIXTURES.set(h, (rows = fixture(h.base, h.chat)));
+  return rows;
+}
+
 /// The viewer as the fixture's rows name them (a person of theirs whose email is the account's).
 function viewerOf(h) {
   const email = h.t.views.me("ws").email;
@@ -260,7 +261,7 @@ function viewerOf(h) {
 }
 
 /// The rows a station lists in the fixture (`chatRows`).
-const listedOf = (h, station) => fixture(h.base, h.chat).find(([topic]) => topic.topic === "chatRows" && topic.station === station)[1];
+const listedOf = (h, station) => fixtureOf(h).find(([topic]) => topic.topic === "chatRows" && topic.station === station)[1];
 
 /// The viewer's marks as the station keeps them (`GET /chats?marks=1&own=1`, `rows-made.ts` `Marks`): where they read
 /// each chat to as its threads list says it (`/threads`' `read`; the chat's thread's `chatSummary`), else as the listed
@@ -271,7 +272,7 @@ function marksSaid(h, station) {
   for (const row of listedOf(h, station)) {
     if (typeof row.thread === "number" && row.last) reads[row.thread] = row.unread ? row.last.seq - 1 : row.last.seq;
   }
-  const threads = fixture(h.base, h.chat).find(([topic]) => topic.topic === "threads" && topic.station === station)?.[1] ?? [];
+  const threads = fixtureOf(h).find(([topic]) => topic.topic === "threads" && topic.station === station)?.[1] ?? [];
   for (const t of threads) if (typeof t.read === "number") reads[t.id] = t.read;
   if (station === CHAT.station) reads[CHAT.thread] = chatSummary(h).read;
   const pins = {};
@@ -388,7 +389,7 @@ async function complete(h) {
   h.t.data.putItems("entry", CHAT.station, String(CHAT.thread), page.entries.map((e) => [e.n, e]));
   await chatPageShown(h, h.chat === CHAT_MESSAGES ? 5 : 0);
   chatPeekShown(h);
-  for (const [topic, body] of [...fixture(h.base, h.chat), ...more(h.base)]) {
+  for (const [topic, body] of [...fixtureOf(h), ...more(h.base)]) {
     // (a station's host reading as `station/sync.ts` takes its `host` event: the system it runs on kept, station-os.ts)
     if (topic.topic === "host") {
       const at = topic.station.lastIndexOf("/");
@@ -439,7 +440,7 @@ async function projectsResumed(h) {
 /// is told, a cause's own added at their time.
 async function netSampled(h) {
   const station = CHAT.station;
-  const sampled = [...fixture(h.base, h.chat), ...more(h.base)].find(([topic]) => topic.topic === "net" && topic.station === station)[1];
+  const sampled = [...fixtureOf(h), ...more(h.base)].find(([topic]) => topic.topic === "net" && topic.station === station)[1];
   const from = h.base + 1 - NET_MS;
   const readings = timedReadings(sampled, meshNet(sampled), from);
   const host = new FakeHost(new TestTime(from));
@@ -447,7 +448,7 @@ async function netSampled(h) {
   const link = { addr: station, memory: new Map(), errors: new Map() };
   const wire = { net: () => readings.findLast((r) => r.at <= host.nowMs())?.reading ?? null };
   const sync = { link: (address) => (address === station ? link : undefined), wire, seen: { read: () => {} }, openEvents: () => {} };
-  const core = { host, runner, data: h.t.data, store: { invalidate: () => {} }, scheduler: { prioritize: () => {} }, meshNow: () => null };
+  const core = { host, runner, data: h.t.data, store: { authGen: h.t.store.authGen, invalidate: () => {} }, scheduler: { prioritize: () => {} }, meshNow: () => null };
   const topics = new StationTopics(core, sync);
   const topic = { topic: "net", station };
   topics.start(topic);
@@ -527,7 +528,7 @@ function movesShown(h, step) {
     // no error, online; and a sync that hands it over, `StationTopics`' `sync.link`)
     const link = { memory: new Map([[topicKey(topic), held]]), errors: new Map(), state: { state: "online" } };
     const sync = { link: () => link, seen: { read: () => {} } };
-    const value = new StationTopics({ views: h.t.views, data: h.t.data }, sync).compute(topic);
+    const value = new StationTopics({ views: h.t.views, data: h.t.data, store: h.t.store }, sync).compute(topic);
     if (!value || !("ok" in value)) throw new Error(`stationMove ${JSON.stringify(a)}: ${JSON.stringify(value)}`);
     h.t.set(topic, value.ok);
   }
@@ -714,7 +715,7 @@ function steps(h, long) {
   const out = [];
   const call = (op, args) => out.push({ op, args });
   const wire = (msg) => call("core.wire", { msg });
-  const rows = [...fixture(h.base, h.chat), ...more(h.base)];
+  const rows = [...fixtureOf(h), ...more(h.base)].filter(([topic]) => !(topic.topic === "letters" && topic.things === true));
   const accountRecords = records(h.base);
   const me = accountRecords.find(([table, key]) => table === "me" && key === "s1")[2];
   call("sql.run", { sql: "INSERT OR REPLACE INTO workspace_pref (workspace, key, json) VALUES (?, ?, ?)", params: ["ws", "heard:" + CHAT.station, JSON.stringify(HEARD)] });
@@ -768,7 +769,8 @@ function steps(h, long) {
     if (station === CHAT.station) replies.push(["/chats?archived=1&session=" + q(CHAT.keys[0]), { rows: [peekRow(h)] }]);
     // (its chat list as it makes it for everyone and the viewer's marks, as the sync reads them as its link opens:
     // `sharedRead`)
-    replies.push(["/chats?shared=1", listedOf(h, station).map((row) => sharedOf(row, viewerOf(h)))], ["/chats?marks=1&own=1", marksSaid(h, station)]);
+    const viewer = viewerOf(h);
+    replies.push(["/chats?shared=1", listedOf(h, station).map((row) => sharedOf(row, viewer))], ["/chats?marks=1&own=1", marksSaid(h, station)]);
     replies.push(["/devices", devicesSaid(h.base, index)]);
     // (the person's Git identity in the workspace as each station keeps it, station/src/git-identity/module.ts GET
     // /git-identities: set once a day before, the same on every station)
@@ -898,6 +900,12 @@ const reply = (path, body, station = CHAT.station) => ({ op: "budget.stationRepl
 const TOLD = {
   // (the chat of four weeks: what is said in it as its station tells a thread's entries, `thread` `{ id, entries }`)
   agent: ({ base }) => [1, 2].map((more) => event(OUTLINED.station, "thread", { id: OUTLINED.thread, entries: [outlinedWorking(base, more)[1]] })),
+  attachmentRevision: (h) => {
+    const { station, thread } = OUTLINED;
+    const threads = fixtureOf(h).find(([topic]) => topic.topic === "threads" && topic.station === station)[1];
+    const summary = threads.find((row) => row.id === thread);
+    return attachmentChange(station, summary, outlinedRevision(h.base), reply, event);
+  },
   edit: ({ base }, _long, at) => [event(OUTLINED.station, "thread", { id: OUTLINED.thread, entries: [outlinedEdit(base, at)[1]] })],
   said: ({ base }, _long, at) => [event(OUTLINED.station, "thread", { id: OUTLINED.thread, entries: [outlinedSaid(base, at)[1]] })],
   // (the dev server's log a line longer, as its `job-log` event says it for each way it is asked: station/sync.ts)
@@ -964,7 +972,7 @@ const TOLD = {
   // (the chats' lists scrolled near their foot: each told a window a step more, as the app calls `chats.window`)
   grown: () => Object.entries(WINDOWS).map(([name, rows], i) => {
     const { topic, ...params } = ASKED[name];
-    return { op: "core.wire", args: { msg: { id: 9100 + i, call: "chats.window", params: { ...params, rows: rows + WINDOW_STEP } } } };
+    return { op: "core.wire", args: { msg: { id: 9100 + i, call: "chats.window", params: { ...params, rows: rows + WINDOW_STEP, ...(WINDOW_GROUPS[name] ?? {}) } } } };
   }),
   // (a cold start's `POST /changed/shared` answered with nothing changed: no rows, none gone)
   sharedDelta: () => [{ op: "budget.sharedDelta", args: { station: CHAT.station, rows: [], gone: [] } }],
@@ -1001,7 +1009,9 @@ const TOLD = {
   machine: (h, long, at) => [event(CHAT.station, "overview", overviewMoved(h.base, at, "machine"))],
   login: (h, long, at) => [event(CHAT.station, "overview", overviewMoved(h.base, at, "login"))],
   archiving: (h, long, at) => [event(CHAT.station, "overview", overviewMoved(h.base, at, "archiving"))],
-  off: (h, long, at) => [event(CHAT.station, "overview", overviewMoved(h.base, at, "off"))],
+  off: ({ t }) => [event(CHAT.station, "overview", t.data.get({ topic: "overview", station: CHAT.station }))],
+  // (Willow's overview told again whole: the Telegram code used by a second person)
+  telegramPaired: (h) => [event("ws/willow", "overview", telegramMoved(h.base))],
   // (the workspace as the cloud lists it again: its `workspace` event read, GET /v1/workspaces/:id)
   member: (h) => [{ op: "budget.cloudWorkspace", args: { value: memberJoined(h.base), shortFixtureIds: true } }],
   // (its `devices` event: station/src/api/devices.ts)
@@ -1026,8 +1036,11 @@ const TOLD = {
     event(CHAT.station, "projects", { workspace: "ws" }),
   ],
   // (still.fail cloud says a release is out: the changelog's feed read again, answered with an entry more)
-  // (Maple's machine as its `/resources` stream tells it, and one more reading of the connection to it: `RUN.sample`)
+  // (Maple's machine as its `/resources` stream tells it, and one more reading of the connection to it: `RUN.sample`;
+  // GET /resources answering that reading from then on, as the station's `followed` answers its latest: the stream,
+  // silent `RESOURCES_SILENT_MS`, is opened again and told what it answers first, never the rig's first reading)
   sample: (h) => [
+    reply("/resources", resourcesOf(h.base, 0, 1)),
     { op: "budget.streamEvent", args: { station: CHAT.station, path: "/resources", event: "resources", body: resourcesOf(h.base, 0, 1) } },
     { op: "budget.netReading", args: { station: CHAT.station, ...h.net.readings.at(-1) } },
   ],
@@ -1036,26 +1049,38 @@ const TOLD = {
 
 // ── the corpus ──
 
-async function corpusOf() {
+/// `causes`: false for the scale gate's (`--to`), which replays each run to its pages' first values alone: no cause, no
+/// second rig a run. `profile`: what each part took, said on stderr (`CORPUS_PROFILE=1`).
+async function corpusOf({ causes = true, seeded = true } = {}) {
+  const profile = process.env.CORPUS_PROFILE === "1";
+  let t = performance.now();
+  const took = (what) => {
+    const now = performance.now();
+    if (profile) process.stderr.write(`corpus: ${what} ${Math.round(now - t)} ms\n`);
+    t = now;
+  };
   // (`secure`: the pages held to the secure corpus, `real-size-secure.mjs`, with the causes that change them)
   // (`secureFields`: the fields of pages held to it, by page)
   const corpus = { version: CORPUS_VERSION, apart: APART, secure: SECURE_NAMES, secureFields: SECURE_FIELDS_OF, chained: true, runs: {}, causes: [] };
   const seeds = {};
   for (const [run, long] of Object.entries(RUNS)) {
     const { h, first, at } = await rig(long);
+    took(`${run} rig`);
     try {
-      seeds[run] = await seed(h);
+      if (seeded) seeds[run] = await seed(h);
+      took(`${run} seed`);
       const { steps: s, asked } = steps(h, long);
       corpus.runs[run] = { steps: s, asked, at, first: Object.fromEntries(asked.map(({ name }) => [name, first.get(name)])) };
+      took(`${run} steps`);
     } finally {
       h.t.store.runner.shutdown();
     }
   }
-  // The causes one after another on each run's rig, as the app goes on showing its pages while each happens (`down`
-  // last: a station gone stays gone): what each sends each page it reaches, and what the pages then hold. One rig a run,
+  // Willow stays down once lost. Only Maple's attachment correction follows, keeping every earlier sample at its
+  // original time. Each cause records what it sends each page it reaches and what the pages then hold. One rig a run,
   // not one a cause (real-size-asked.ts `causesOfAll`), so the replay opens each run once.
-  const order = [...Object.keys(CAUSES).filter((cause) => cause !== "down"), "down"];
-  for (const [run, long] of Object.entries(RUNS)) {
+  const order = [...Object.keys(CAUSES).filter((cause) => cause !== "down" && cause !== "modelToggle" && cause !== "attachmentRevision"), "down", "attachmentRevision"];
+  for (const [run, long] of causes ? Object.entries(RUNS) : []) {
     const { h, first } = await rig(long);
     try {
       // (what each page holds as its subscription was told: its first value, each message applied)
@@ -1077,7 +1102,10 @@ async function corpusOf() {
         told(new Map(h.t.host.takeEmitted().filter(([, m]) => m.id <= h.names.length).map(([, m]) => [m.id, [m]])));
         h.t.host.takeEmitted();
         await f();
-        await h.t.host.time.pass(ms, 100);
+        // (in 10 ms steps: what a timer wakes runs at its step's end, and the Pion replay runs it at the timer's own
+        // time. A page made again as the minute moves on says its times in words of then; 100 ms steps put that up to
+        // 100 ms later than the Pion core's, past a half second's rounding: `31 秒前` here, `30 秒前` there)
+        await h.t.host.time.pass(ms, 10);
         const out = new Map();
         for (const [, m] of h.t.host.takeEmitted()) out.set(m.id, [...(out.get(m.id) ?? []), m]);
         return out;
@@ -1127,6 +1155,7 @@ async function corpusOf() {
       h.t.store.runner.shutdown();
     }
   }
+  took("causes");
   // (a step said alike in more than one run kept once: `{op, ref}`, its args in `said` by their digest)
   const said = new Map();
   for (const run of Object.values(corpus.runs)) {
@@ -1145,17 +1174,57 @@ async function corpusOf() {
   return { corpus, seeds };
 }
 
+/// `made` with the random ids the core made (src/ids.ts `localId`) said as `had` says them, the n-th of a kind met as
+/// the n-th `had` met (`steady`'s order), and the steps' references to what is said twice made again of what they
+/// refer to: so the same rig writes the same corpus.
+function idsKept(had, made) {
+  const before = new Map();
+  steady(had, before);
+  const now = new Map();
+  steady(made, now);
+  const named = new Map([...before].map(([id, name]) => [name, id]));
+  const to = new Map([...now].filter(([, name]) => named.has(name)).map(([id, name]) => [id, named.get(name)]));
+  const kept = JSON.parse(JSON.stringify(made).replace(/\b[a-z]+-[0-9a-f]{18}\b/g, (id) => to.get(id) ?? id));
+  const refs = new Map();
+  const said = {};
+  for (const [ref, args] of Object.entries(kept.said ?? {})) {
+    const again = createHash("sha256").update(JSON.stringify(args)).digest("hex").slice(0, 16);
+    refs.set(ref, again);
+    said[again] = args;
+  }
+  kept.said = said;
+  for (const run of Object.values(kept.runs)) run.steps = run.steps.map((step) => ("ref" in step ? { op: step.op, ref: refs.get(step.ref) } : step));
+  return kept;
+}
+
 holdLanguage();
 const mode = process.argv[2] ?? "";
-const { corpus, seeds } = await corpusOf();
-const zipped = packed(Buffer.from(JSON.stringify(corpus)));
-const zippedSeeds = Object.fromEntries(Object.entries(seeds).map(([run, bytes]) => [run, packed(bytes)]));
-if (mode === "--write") {
+// (`--check` compares the corpus alone: the account databases it starts from are neither made nor packed there)
+const { corpus, seeds } = await corpusOf({ causes: mode !== "--to", seeded: mode !== "--check" });
+// (the scale gate's, read once on this machine: packed at the fastest brotli, not the checked-in corpus's smallest)
+const pack = mode === "--to" ? (bytes) => brotliCompressSync(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 1 } }) : packed;
+const t0 = performance.now();
+// (nor is anything packed for `--check`: Brotli at its most was two thirds of its time)
+const zipped = mode === "--check" ? null : pack(Buffer.from(JSON.stringify(corpus)));
+const zippedSeeds = mode === "--check" ? {} : Object.fromEntries(Object.entries(seeds).map(([run, bytes]) => [run, pack(bytes)]));
+if (process.env.CORPUS_PROFILE === "1") process.stderr.write(`corpus: packed ${Math.round(performance.now() - t0)} ms\n`);
+if (mode === "--to") {
+  // (the corpus of the workspace at the size this thread was given (real-size.ts `Size`, its `workerData.realSize`), written
+  // where the scale gate asks: test/pion-scale-gate.test.mjs, never checked in)
+  const to = process.argv[3];
+  mkdirSync(to, { recursive: true });
+  writeFileSync(path.join(to, "corpus.json.br"), zipped);
+  for (const [run, bytes] of Object.entries(zippedSeeds)) writeFileSync(path.join(to, `${run}.sqlite.br`), bytes);
+} else if (mode === "--write") {
   mkdirSync(REAL_SIZE_DIR, { recursive: true });
-  writeFileSync(new URL("corpus.json.br", REAL_SIZE_DIR), zipped);
+  // (the ids the core makes at random kept as the corpus checked in says them, where they stand in the same places:
+  // what is written differs from it only where the rig makes something else)
+  const at = new URL("corpus.json.br", REAL_SIZE_DIR);
+  const kept = existsSync(at) ? idsKept(JSON.parse(unpacked(readFileSync(at))), corpus) : corpus;
+  writeFileSync(at, packed(Buffer.from(JSON.stringify(kept))));
   for (const [run, bytes] of Object.entries(zippedSeeds)) writeFileSync(new URL(`${run}.sqlite.br`, REAL_SIZE_DIR), bytes);
-  const total = zipped.length + Object.values(zippedSeeds).reduce((n, b) => n + b.length, 0);
-  console.log(`wrote the real-size corpus: ${(total / 1024).toFixed(1)} KB (corpus ${(zipped.length / 1024).toFixed(1)} KB)`);
+  const total = readFileSync(at).length + Object.values(zippedSeeds).reduce((n, b) => n + b.length, 0);
+  console.log(`wrote the real-size corpus: ${(total / 1024).toFixed(1)} KB (corpus ${(readFileSync(at).length / 1024).toFixed(1)} KB)`);
 } else if (mode === "--check") {
   const had = JSON.parse(unpacked(readFileSync(new URL("corpus.json.br", REAL_SIZE_DIR))));
   // (the ids the core makes at random, `src/ids.ts` `localId`, named as the replay names them: `steady`)

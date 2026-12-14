@@ -269,6 +269,13 @@ export class Marks {
       }
     });
   }
+
+  /// Every key read marked changed (what each reads let go of at once): the keys read now, never all there could be.
+  touchAll(): void {
+    batch(() => {
+      for (const mark of this.#nodes.values()) mark.node.set(++mark.n);
+    });
+  }
 }
 const ALL = "\u0000all";
 

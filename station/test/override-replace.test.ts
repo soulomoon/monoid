@@ -92,7 +92,7 @@ test("override.ts: parseWaitSpec, formatWaitCondition, needsIncluded, and multi-
   };
 
   // Empty wait never matches.
-  assert.equal(conditionsMet([], rel, inc), false);
+  assert.equal(conditionsMet([], rel, inc, 0), false);
   // Multi-condition AND: all present -> true.
   assert.equal(
     conditionsMet(
@@ -105,16 +105,17 @@ test("override.ts: parseWaitSpec, formatWaitCondition, needsIncluded, and multi-
       ],
       rel,
       inc,
+      0,
     ),
     true,
   );
   // One condition missing -> false.
-  assert.equal(conditionsMet([parseWaitSpec("pr:8270"), parseWaitSpec("pr:9999")], rel, inc), false);
+  assert.equal(conditionsMet([parseWaitSpec("pr:8270"), parseWaitSpec("pr:9999")], rel, inc, 0), false);
   // Commit matched directly on release.commit even without included manifest.
-  assert.equal(conditionsMet([parseWaitSpec("commit:deadbeef12")], rel, null), true);
+  assert.equal(conditionsMet([parseWaitSpec("commit:deadbeef12")], rel, null, 0), true);
   // Version/after boundaries.
-  assert.equal(conditionsMet([parseWaitSpec("version:0.1.11131")], rel, null), false);
-  assert.equal(conditionsMet([parseWaitSpec("after:0.1.11130")], rel, null), false);
+  assert.equal(conditionsMet([parseWaitSpec("version:0.1.11131")], rel, null, 0), false);
+  assert.equal(conditionsMet([parseWaitSpec("after:0.1.11130")], rel, null, 0), false);
 });
 
 test("allowed: enforces overrideBaseBuild floor against cloud downgrade", () => {
@@ -216,6 +217,9 @@ test("Updates: override holds auto-update, triggers on PR+fix match, skips delta
     assert.equal(startedEnvs.length, 0);
     const line1 = updates.get("en")[0]!;
     assert.equal(line1.overridden, true);
+    assert.equal(line1.latest, "0.1.11125");
+    assert.equal(line1.newer, false);
+    assert.equal(line1.downgrade, false);
     assert.equal(line1.overrideBase, "0.1.11120");
     assert.equal(line1.overrideKind, "overlay");
     assert.equal(line1.overrideNote, "testing fix");
@@ -227,6 +231,8 @@ test("Updates: override holds auto-update, triggers on PR+fix match, skips delta
     const listed = JSON.parse(await tool!.run({} as any, { action: "list" }));
     assert.deepEqual(Object.keys(listed).slice(0, 8), ["version", "latest", "newer", "channel", "auto", "autoAfter", "earlier", "state"]);
     assert.equal(listed.overridden, true);
+    assert.equal(listed.latest, "0.1.11125");
+    assert.equal(listed.newer, false);
     assert.equal(listed.autoHeld, true);
 
     // 3. POST /updates/wait with unmet condition (#9999): fetches included once (cached), does NOT update.
@@ -495,6 +501,34 @@ test("Updates.setAuto while overridden refuses enabling and clears restoreAuto o
     assert.equal(aw?.restoreAuto, false, "setAuto(false) clears restoreAuto on autoUpdateWhen");
   } finally {
     await updates.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("prepareReplace takes a package with a station runtime and refuses one with only stillfail-reader", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "replace-runtime-test-"));
+  try {
+    const app = join(dir, "app");
+    mkdirSync(join(app, "bin"), { recursive: true });
+    mkdirSync(join(app, "station"), { recursive: true });
+    writeFileSync(join(app, "bin", "stillfail"), "#!/bin/sh\n");
+    writeFileSync(join(app, "station", "main.js"), "// old\n");
+    const pkg = (name: string) => {
+      const src = join(dir, `pkg-${name}`);
+      mkdirSync(join(src, "bin"), { recursive: true });
+      mkdirSync(join(src, "station"), { recursive: true });
+      writeFileSync(join(src, "bin", "stillfail"), "#!/bin/sh\n");
+      writeFileSync(join(src, "station", name), "runtime");
+      return src;
+    };
+    for (const name of ["main.js", "stillfail-pion", "stillfail-pion.exe", "stillfail-station-pion", "stillfail-station-pion.exe"]) {
+      const meta = await prepareReplace({ app, data: dir, stage: join(dir, `stage-${name}`), source: pkg(name) });
+      assert.equal(meta.kind, "bundle", name);
+    }
+    for (const name of ["stillfail-reader", "stillfail-reader.exe"]) {
+      await assert.rejects(prepareReplace({ app, data: dir, stage: join(dir, `stage-${name}`), source: pkg(name) }), /invalid station bundle/, name);
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

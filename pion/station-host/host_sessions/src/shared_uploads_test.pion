@@ -1,0 +1,372 @@
+import "base_codec"
+import "crypto"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "nodepath"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "shared upload revisions follow the transfer transaction at the original message numbers" {
+  let dir = lw_temp_dir("revisions")
+  let db = cold_ok(sql_db::Db::create(dir+"/stillfail.db"),"open")
+  let _ = cold_ok(station_store::init_schema(db),"schema")
+  cold_ok(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','shared',1)"),"thread")
+  let source = lw_mk_room(dir,"a")
+  for pair in [("a",source),("b",lw_mk_room(dir,"b"))] {
+    let (key,room) = pair
+    lw_insert_session(db,key,"claude",room,room,"id-"+key)
+    let _ = cold_ok(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'ember',1)",[base_codec::json_str(key)]),"join")
+  }
+  cold_ok(db.exec("UPDATE sessions SET ws='home'"),"workspace")
+  let from = session_uploads_dir(dir,"a",source)+"/pic.png"
+  let _ = cold_ok(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,attachments) VALUES(1,1,'message','agent','a','pic',1,json_array(json_object('path',?1)))",[base_codec::json_str(from)]),"entry")
+  cold_ok(db.exec("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) SELECT thread,7,'1',author_kind,author,text,at,'{}',attachments FROM entries"),"letter")
+  let plan = cold_ok(visit_shared(db,dir,"a","home",None),"plan")
+  debug_assert(plan.transfers.length()==1 && plan.transfers[0].to!=from,"one new path")
+  let check = fn(path : String, changed : Bool) -> Unit {
+    for pair in [("entries",1L),("letters",7L)] {
+      let (table,n) = pair
+      let row = match db.first("SELECT json_extract(attachments,'$[0].path') AS path FROM "+table+" WHERE thread=1 AND n=?",[sql_db::int64_to_json(n)]) {
+        Ok(Some(r)) => r
+        _ => panic("missing message")
+      }
+      debug_assert(text_column(row,"path")==path,"path at original n")
+    }
+    let rows = cold_ok(db.all("SELECT letter,n,rev FROM attachment_changes WHERE thread=1 ORDER BY rev",[]),"attachment revisions")
+    debug_assert(rows.length()==(if changed { 2 } else { 0 }),"both revisions")
+    if changed {
+      for pair in [(0,1L),(1,7L)] {
+        let (i,n) = pair
+        let row = rows[i]
+        debug_assert(station_store::json_i64(sql_db::row_val(row,"letter"))==Some(i.to_int64()) &&
+          station_store::json_i64(sql_db::row_val(row,"n"))==Some(n) &&
+          station_store::json_i64(sql_db::row_val(row,"rev"))==Some(i.to_int64()+1L),"original number and new revision")
+      }
+    }
+  }
+  for rollback in [true,false] {
+    let result = db.tx(fn(t : sql_db::Db) -> Result[Unit,sql_db::SqlError] {
+      let _ = visit_shared(t,dir,"a","home",Some(plan))?
+      check(plan.transfers[0].to,true)
+      if rollback { Err(sql_db::sql_error(1,"undo")) } else { Ok(()) }
+    })
+    debug_assert(result.is_err()==rollback,"transaction")
+    check(if rollback { from } else { plan.transfers[0].to },!rollback)
+  }
+  db.close()
+  lw_rm(dir)
+}
+
+test "shared uploads follow surviving members without changing the writer" {
+  for external in [false,true] {
+    let dir = lw_temp_dir("shared")
+    let repo = lw_temp_dir("external")
+    let db = match sql_db::Db::create(dir+"/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+    debug_assert(station_store::init_schema(db).is_ok(),"schema")
+    let a = if external { repo } else { lw_mk_room(dir,"a") }
+    let b = lw_mk_room(dir,"b")
+    let c = lw_mk_room(dir,"c")
+    let owner = wt_test_owner(dir)
+    let jobs = abp_jobs(dir)
+    let previous = host_upkeep::cloud_delete_routes()
+    host_upkeep::publish_delete_routes(Some(station_store::DeleteRoutes::{home:"home",owner:"fixture",destinations:"[]"}))
+    let source = session_uploads_dir(dir,"a",a)
+    let path = source+"/original.png"
+    let collision = b+"/uploads/original.png"
+    debug_assert(station_sys::mkdir_p(source) && station_sys::mkdir_p(b+"/uploads"),"roots")
+    debug_assert(station_sys::write_file_atomic(path,"image".to_bytes()),"source")
+    debug_assert(station_sys::write_file_atomic(collision,"another".to_bytes()),"existing file")
+    debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1)").is_ok(),"thread")
+    for pair in [("a",a),("b",b),("c",c)] {
+      let (key,ws) = pair
+      lw_insert_session(db,key,"claude",ws,ws,"id-"+key)
+      debug_assert(db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,?1,'ember',1)",[base_codec::json_str(key)]).is_ok(),"join")
+    }
+    let explicit = if external { "a" } else { "b" }
+    cold_ok(db.exec("UPDATE sessions SET ws='home' WHERE key='"+explicit+"'; UPDATE sessions SET ws='other',created_at=0 WHERE key='c'"),"workspace IDs")
+    debug_assert(cold_ok(shared_state(db,dir,"a","home",false),"same home"),"the home member may keep the upload")
+    let no_home = cold_ok(db.first(SHARED_OWNERS,[base_codec::json_str("a"),sql_db::int64_to_json(0L),base_codec::json_str("")]),"no home")
+    debug_assert(!(no_home is Some(row) && station_store::json_i64(sql_db::row_val(row,"same_ws"))==Some(1L)),"without a home, NULL and an explicit workspace differ")
+    let raw = base_codec::json_str(path)
+    debug_assert(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,attachments) VALUES(1,1,'message','agent','a','pic',1,json_array(json_object('path',?1,'inlinePreview','keep')))",[raw]).is_ok(),"entry")
+    debug_assert(db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) VALUES(1,1,'1','agent','a','pic',1,'{}',json_array(json_object('path',?1,'inlinePreview','keep')))",[raw]).is_ok(),"letter")
+    let remove = fn(key : String) -> Result[DeleteSessionCleanup,String] { delete_session_db_and_plan_at(10L,db,jobs,owner,key) }
+    let source_room = del_dirname(a)
+    let dest_room = del_dirname(b)
+    let lock = match station_sys::flock_try_nofollow(dest_room+"/archive.lock",true) { Acquired(h) => h; _ => panic("hold the destination lock") }
+    debug_assert(remove("a").is_err() && lw_read(path) == "image","keep the session and the upload while a room is locked")
+    if !external { debug_assert(lock_free(source_room),"release the earlier source lock") }
+    let _ = lock.unlock()
+    debug_assert(db.exec("CREATE TRIGGER refuse BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'revoked'); END").is_ok(),"refuse")
+    debug_assert(remove("a").is_err() && lw_read(path) == "image","rollback")
+    debug_assert(lock_free(dest_room) && station_sys::read_dir(b+"/uploads").unwrap_or([]).length()==1,"rollback releases the lock and removes the new copy")
+    if external { debug_assert(station_sys::lstat_raw(repo+"/archive.lock").is_none(),"the external workspace has no archive lock") }
+    debug_assert(db.exec("DROP TRIGGER refuse").is_ok(),"allow")
+    if !external {
+      let identity = cold_ok(shared_identity(db,"a","home"),"source identity")
+      let (plan,locks) = cold_ok(prepare_shared(db,dir,"a","home",identity,None,host_runtime::CancelToken::new()),"stage attachment")
+      debug_assert(locks.length()==2 && !lock_free(source_room) && !lock_free(dest_room),"both rooms stay locked while the actor can commit")
+      host_upkeep::publish_delete_routes(Some(station_store::DeleteRoutes::{home:"changed",owner:"fixture",destinations:"[]"}))
+      debug_assert(delete_session_db_and_plan_at(10L,db,jobs,owner,"a",prepared=Some(plan)).is_err(),"a changed home refuses the staged move")
+      rollback_shared(dir,plan.transfers)
+      unlock_shared(locks)
+      host_upkeep::publish_delete_routes(Some(station_store::DeleteRoutes::{home:"home",owner:"fixture",destinations:"[]"}))
+      let made : Result[host_runtime::Mailbox[Request],String] = host_runtime::Mailbox::new(1)
+      let box = cold_ok(made,"mailbox")
+      box.stop()
+      SharedUploadJob::{data:dir,key:"a",home:"home",identity:identity,op:1L,replay:None,retention:false,box:box}.run(host_runtime::CancelToken::new())
+      debug_assert(lock_free(source_room) && lock_free(dest_room) && station_sys::read_dir(b+"/uploads").unwrap_or([]).length()==1,"a refused mailbox rolls back the copy and releases both locks")
+    }
+    if !external {
+      let shell = dir+"/shell"
+      debug_assert(station_sys::mkdir_p(shell) && host_native::acquire_shell(shell),"shell")
+      for ws in [a,b] {
+        let args = base_codec::json_stringify(base_codec::json_obj([("dir",base_codec::json_str(ws)),("out",base_codec::json_str(del_dirname(ws)+"/workspace.tar.zst"))]))
+        debug_assert(host_native::shell_run("tar.pack",args,None,-1,0).is_ok(),"pack workspace")
+      }
+      let _ = station_sys::unlink(path)
+    }
+    let mut prev = path
+    for pair in [("a",b),("b",c)] {
+      let (key,ws) = pair
+      let cleanup = match remove(key) { Ok(p) => p; Err(e) => panic(e) }
+      debug_assert(cleanup.run_fs().is_ok(),"remove old room")
+      debug_assert(station_sys::lstat_raw(prev).is_none(),"old file gone")
+      let mut next = ""
+      for table in ["entries","letters"] {
+        let row = match db.first("SELECT author,json_extract(attachments,'$[0].path') AS path,json_extract(attachments,'$[0].inlinePreview') AS preview FROM "+table+" WHERE thread=1",[]) { Ok(Some(r)) => r; _ => panic("missing message") }
+        let p = text_column(row,"path")
+        debug_assert(text_column(row,"author") == "a" && p.starts_with(ws+"/uploads/") && lw_read(p) == "image","read original")
+        debug_assert(text_column(row,"preview")=="keep","same-workspace transfer keeps inlinePreview")
+        debug_assert(next == "" || next == p,"one copy")
+        next = p
+      }
+      if key == "a" {
+        debug_assert(lw_read(collision) == "another","no overwrite")
+        cold_ok(db.exec("UPDATE sessions SET ws=NULL WHERE key='c'"),"restore the home member")
+      }
+      prev = next
+    }
+    let tails : Array[base_codec::Json] = []
+    let final_cleanup = match delete_session_db_and_plan_at(10L,db,jobs,owner,"c",tails=Some(tails)) { Ok(p) => p; Err(e) => panic(e) }
+    debug_assert(tails.length() == 1 && base_codec::json_stringify(tails[0]) == "{\"entries\":0,\"letters\":0}","both log tails after deletion")
+    debug_assert(final_cleanup.run_fs().is_ok() && station_sys::lstat_raw(prev).is_none(),"last deletion")
+    if !external { host_native::release_shell() }
+    host_upkeep::publish_delete_routes(previous)
+    db.close()
+    lw_rm(dir)
+    lw_rm(repo)
+  }
+}
+
+test "shared upload paths are cleared for a surviving Slack member in another workspace" {
+  for pooled in [false,true] {
+    let dir = lw_temp_dir("shared-slack")
+    let repo = lw_temp_dir("shared-slack-repo")
+    let db = cold_ok(sql_db::Db::create(dir+"/stillfail.db"),"database")
+    cold_ok(station_store::init_schema(db),"schema")
+    let a = if pooled { repo } else { lw_mk_room(dir,"a") }
+    let b = lw_mk_room(dir,"b")
+    let source = session_uploads_dir(dir,"a",a)
+    let path = source+"/original.png"
+    let other = b+"/uploads/other.png"
+    let nested = source+"/sub/untouched.png"
+    let legacy = repo+"/uploads/2026-12-10T10-00-00-abcdef-old.png"
+    for file in [path,other,legacy] {
+      debug_assert(station_sys::mkdir_p(del_dirname(file)) && station_sys::write_file_atomic(file,"picture".to_bytes()),"write attachment")
+    }
+    let previous = host_upkeep::cloud_delete_routes()
+    host_upkeep::publish_delete_routes(Some(station_store::DeleteRoutes::{home:"home",owner:"here",destinations:"[[\"r\",\"physical\",\"here\"]]"}))
+    let owner = wt_test_owner(dir)
+    let jobs = abp_jobs(dir)
+    lw_insert_session(db,"a","codex",a,a,"sid-a")
+    lw_insert_session(db,"b","codex",b,b,"sid-b")
+    cold_ok(db.exec(
+      "UPDATE sessions SET connect='slack-home' WHERE key='a';" +
+      "UPDATE sessions SET connect='slack-other',ws='other' WHERE key='b';" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack','T1/C1','1700000000.000001',1);",
+    ),"Slack thread")
+    if pooled { cold_ok(db.exec("UPDATE sessions SET ws='home' WHERE key='a'"),"explicit home") }
+    let _ = cold_ok(station_store::join_thread(db,1L,"a","slack-home",1L),"home Slack member")
+    let _ = cold_ok(station_store::join_thread(db,1L,"b","slack-other",1L),"other Slack member")
+    cold_ok(db.exec("UPDATE thread_sessions SET left_at=2 WHERE session='b'; UPDATE sessions SET archived_at=2 WHERE key='b'"),"archive the other member")
+    debug_assert(cold_ok(shared_state(db,dir,"a","home",false),"surviving archived member"),"a member who left the thread still keeps it")
+    if pooled { cold_ok(db.exec("UPDATE sessions SET ws=NULL WHERE key='b'"),"unset workspace without a home") }
+    let without_home = cold_ok(db.first(SHARED_OWNERS,[base_codec::json_str("a"),sql_db::int64_to_json(0L),base_codec::json_str("")]),"no configured home")
+    debug_assert(without_home is Some(row) && station_store::json_i64(sql_db::row_val(row,"same_ws"))==Some(0L),"without a home, NULL and a named workspace stay distinct")
+    cold_ok(db.exec("UPDATE sessions SET ws='' WHERE key='b'"),"empty workspace ID")
+    let empty = cold_ok(db.first(SHARED_OWNERS,[base_codec::json_str("a"),sql_db::int64_to_json(0L),base_codec::json_str("home")]),"empty workspace ID")
+    debug_assert(empty is Some(row) && station_store::json_i64(sql_db::row_val(row,"same_ws"))==Some(0L),"an empty workspace ID keeps the local member outside home")
+    for state in ["handed:other","coming:other","retired:other"] {
+      let _ = cold_ok(db.run("UPDATE sessions SET ws=? WHERE key='b'",[base_codec::json_str(state)]),"a session in transfer")
+      debug_assert(!cold_ok(shared_state(db,dir,"a","home",false),"no local member"),"a session in transfer cannot trigger a clear")
+    }
+    let other_ws = if pooled { "other" } else { "" }
+    let _ = cold_ok(db.run("UPDATE sessions SET ws=? WHERE key='b'",[base_codec::json_str(other_ws)]),"restore the local member in another workspace")
+    cold_ok(db.exec("INSERT INTO handed_over(session,station,at) VALUES('b','next',3)"),"record the handover")
+    debug_assert(!cold_ok(shared_state(db,dir,"a","home",false),"handed over"),"a handover record excludes a session with a local workspace ID")
+    cold_ok(db.exec("DELETE FROM handed_over WHERE session='b'; UPDATE sessions SET cloud_evicted_at=3 WHERE key='b'"),"leave only the other workspace cold")
+    debug_assert(!cold_ok(shared_state(db,dir,"a","home",true),"cold other member"),"the other workspace alone does not require restore")
+    cold_ok(db.exec("UPDATE sessions SET cloud_evicted_at=NULL WHERE key='b'"),"restore other member")
+    for pair in [("threads","id=1"),("sessions","key='a'")] {
+      let (table,selector) = pair
+      cold_ok(db.exec("UPDATE "+table+" SET cloud_evicted_at=3 WHERE "+selector),"evict the source or shared thread")
+      debug_assert(cold_ok(shared_state(db,dir,"a","home",true),"needs recovery") && visit_shared(db,dir,"a","home",None).is_err(),"a cold source or thread must recover before clearing paths")
+      cold_ok(db.exec("UPDATE "+table+" SET cloud_evicted_at=NULL WHERE "+selector),"restore cold flags")
+    }
+    let attachments = fn(first : String) -> String {
+      let owned = [("path",base_codec::json_str(first)),("name",base_codec::json_str("original.png")),("size",base_codec::json_int(7)),("kind",base_codec::json_str("image"))]
+      if first != "" { owned.push(("inlinePreview",base_codec::json_str("drop"))) }
+      base_codec::json_stringify(base_codec::json_arr([
+        base_codec::json_obj(owned),
+        base_codec::json_obj([("path",base_codec::json_str(other)),("name",base_codec::json_str("other.png")),("inlinePreview",base_codec::json_str("keep"))]),
+        base_codec::json_obj([("path",base_codec::json_str(nested))]),
+        base_codec::json_obj([("path",base_codec::json_str(legacy))]),
+      ]))
+    }
+    let raw = base_codec::json_str(attachments(path))
+    let _ = cold_ok(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,attachments) VALUES(1,1,'message','agent','a','entry text',1,?)",[raw]),"Slack message")
+    let _ = cold_ok(db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) VALUES(1,1,'1','agent','a','letter text',1,'{}',?)",[raw]),"Slack letter")
+    let invalid = "broken["
+    let object = base_codec::json_stringify(base_codec::json_obj([("path",base_codec::json_str(path))]))
+    let _ = cold_ok(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,attachments) VALUES(1,2,'message','agent','a','old message',2,?)",
+      [base_codec::json_str(invalid)]),"message with damaged attachments")
+    let _ = cold_ok(db.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) VALUES(1,2,'2','agent','a','old letter',2,'{}',?)",
+      [base_codec::json_str(object)]),"letter with a non-array attachment value")
+    let check_rows = fn(expected : String) -> Unit {
+      for table in ["entries","letters"] {
+        match cold_ok(db.first("SELECT author,text,attachments FROM "+table+" WHERE thread=1 AND n=1",[]),"keep row") {
+          Some(r) => {
+            let body = if table=="entries" { "entry text" } else { "letter text" }
+            debug_assert(text_column(r,"author")=="a" && text_column(r,"text")==body && text_column(r,"attachments")==attachments(expected),"drop inlinePreview only when clearing its path and keep all other fields")
+          }
+          None => panic("Slack row disappeared")
+        }
+      }
+    }
+    let prepared = if pooled {
+      let pool = WaitPool::new(1,8)
+      owner.failover.waits = Some(pool)
+      debug_assert(schedule_shared(pool,db,owner,"a",[],false,None),"queue the shared upload job")
+      let job = match pool.queue.try_recv() { Ok(Some(Job::ShareUploads(j))) => j; _ => panic("shared upload job missing") }
+      let (plan,locks) = cold_ok(prepare_shared(db,dir,job.key,job.home,job.identity,job.replay,host_runtime::CancelToken::new()),"worker plan")
+      debug_assert(plan.transfers.length()==0 && locks.length()==0,"a path clear creates no copy and locks no room")
+      cold_ok(db.exec("UPDATE sessions SET ws='home' WHERE key='b'"),"change member workspace while staged")
+      debug_assert(delete_session_db_and_plan_at(10L,db,jobs,owner,"a",prepared=Some(plan)).is_err(),"refuse a changed workspace at commit")
+      check_rows(path)
+      cold_ok(db.exec("UPDATE sessions SET ws='other' WHERE key='b'"),"restore original workspace")
+      Some(plan)
+    } else { None }
+    let remove = fn() -> Result[DeleteSessionCleanup,String] { delete_session_db_and_plan_at(10L,db,jobs,owner,"a",prepared=prepared) }
+    cold_ok(db.exec("CREATE TRIGGER skip_attachment BEFORE UPDATE OF attachments ON letters WHEN OLD.n=1 BEGIN SELECT RAISE(IGNORE); END"),"ignore one attachment update")
+    debug_assert(remove().is_err(),"an attachment update must change one row")
+    check_rows(path)
+    cold_ok(db.exec("DROP TRIGGER skip_attachment"),"allow attachment updates")
+    cold_ok(db.exec("CREATE TRIGGER refuse BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT,'rollback'); END"),"refuse the delete")
+    debug_assert(remove().is_err(),"roll back the delete")
+    check_rows(path)
+    debug_assert(dm_count(db,"SELECT count(*) AS n FROM cloud_delete_queue",[])==0L && lw_read(path)=="picture","rollback also keeps the file and queue")
+    cold_ok(db.exec("DROP TRIGGER refuse"),"allow the delete")
+    let cleanup = cold_ok(remove(),"commit cross-workspace deletion")
+    check_rows("")
+    for item in [("entries",invalid),("letters",object)] {
+      match cold_ok(db.first("SELECT attachments FROM "+item.0+" WHERE thread=1 AND n=2",[]),"keep damaged row") {
+        Some(r) => debug_assert(text_column(r,"attachments")==item.1,"preserve the original attachment value")
+        None => panic("Slack row with damaged attachments disappeared")
+      }
+    }
+    debug_assert(dm_count(db,"SELECT count(*) AS n FROM cloud_delete_queue WHERE upload_transfers='[]'",[])==1L &&
+      dm_count(db,"SELECT count(*) AS n FROM cloud_delete_queue",[])==1L,"the real queue has no attachment transfer")
+    debug_assert(decode_string_list(cleanup.removed_attachments_json)==[path],"only the original managed path is removed")
+    let thumb = dir+"/thumbs/"+crypto::sha256_hex(path.to_bytes()).slice(0,32)+".p.jpg"
+    let served = dir+"/remote/served/"+crypto::sha256_hex(base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(path)])).to_bytes())
+    for cache in [thumb,served] {
+      debug_assert(station_sys::mkdir_p(del_dirname(cache)) && station_sys::write_file_atomic(cache,"cache".to_bytes()),"write derivative")
+    }
+    let _ = cold_ok(cleanup.run_fs(),"remove local file and caches")
+    for gone in [path,thumb,served] { debug_assert(station_sys::lstat_raw(gone).is_none(),"owned file or cache is removed") }
+    debug_assert(lw_read(other)=="picture" && lw_read(legacy)=="picture","other upload and legacy external upload remain")
+    host_upkeep::publish_delete_routes(previous)
+    db.close()
+    lw_rm(dir)
+    lw_rm(repo)
+  }
+}
+
+test "stale shared upload plans leave the new reference and the winning copy intact" {
+  let dir = lw_temp_dir("shared-race")
+  let db = cold_ok(sql_db::Db::create(dir + "/stillfail.db"), "database")
+  cold_ok(station_store::init_schema(db), "schema")
+  // External workspaces use separate station upload directories and can stage
+  // two competing copies without contending for a room lock.
+  let a = lw_temp_dir("shared-external-a")
+  let b = lw_temp_dir("shared-external-b")
+  let owner = wt_test_owner(dir)
+  let jobs = abp_jobs(dir)
+  lw_insert_session(db, "a", "codex", a, a, "sid-a")
+  lw_insert_session(db, "b", "codex", b, b, "sid-b")
+  cold_ok(db.exec(
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','shared',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1),(1,'b','ember',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','a','picture',1);",
+  ), "shared thread")
+  let source = session_uploads_dir(dir,"a",a)
+  let dest = session_uploads_dir(dir,"b",b)
+  let original = source + "/pic.png"
+  let replacement = source + "/new.png"
+  let neighbour = dest + "/new.png"
+  debug_assert(station_sys::mkdir_p(source) && station_sys::mkdir_p(dest), "upload directories")
+  for file in [(original, "original"), (replacement, "replacement"), (neighbour, "unrelated")] {
+    debug_assert(station_sys::write_file_atomic(file.0, file.1.to_bytes()), "write upload")
+  }
+  let point_at = fn(path : String) -> Unit {
+    let _ = cold_ok(db.run("UPDATE entries SET attachments=json_array(json_object('path',?)) WHERE thread=1", [base_codec::json_str(path)]), "change attachment")
+  }
+  let points_at = fn(path : String) -> Bool {
+    db.first("SELECT 1 FROM entries WHERE thread=1 AND author='a' AND json_extract(attachments,'$[0].path')=?", [base_codec::json_str(path)]) is Ok(Some(_))
+  }
+  let prepare = fn() -> SharedUploads {
+    let identity = cold_ok(shared_identity(db, "a", ""), "session identity")
+    let (plan,locks) = cold_ok(prepare_shared(db, dir, "a", "", identity, None, host_runtime::CancelToken::new()), "stage shared upload")
+    debug_assert(locks.length()==0,"external workspaces need no room locks")
+    debug_assert(plan.transfers.length() == 1, "stage exactly one upload")
+    plan
+  }
+  point_at(original)
+  let stale = prepare()
+  debug_assert(lw_read(stale.transfers[0].to) == "original", "the copy exists before the edit")
+  point_at(replacement)
+  // Stage the same delete independently before either caller reaches the writer.
+  let winner = prepare()
+  let loser = prepare()
+  let winning_path = winner.transfers[0].to
+  let losing_path = loser.transfers[0].to
+  debug_assert(winning_path != losing_path && lw_read(winning_path) == "replacement" && lw_read(losing_path) == "replacement", "distinct staged copies")
+  let reject_and_clean = fn(plan : SharedUploads, status : Int) -> Unit {
+    match start_delete_local_session_at(None, 10L, db, jobs, owner, "a", None, None, None, prepared=Some(plan)) {
+      Err(reply) => debug_assert(reply.status == status, reply.body)
+      Ok(_) => panic("a stale plan committed")
+    }
+    // The waiting worker owns the files it staged.
+    rollback_shared(dir, plan.transfers)
+    debug_assert(station_sys::lstat_raw(plan.transfers[0].to).is_none(), "discard the rejected copy")
+  }
+  reject_and_clean(stale, 409)
+  debug_assert(points_at(replacement) && lw_read(original) == "original" && lw_read(replacement) == "replacement", "keep the edited reference and source")
+
+  let cleanup = cold_ok(start_delete_local_session_at(None, 10L, db, jobs, owner, "a", None, None, None, prepared=Some(winner)), "commit the winner")
+  let _ = cold_ok(cleanup.run_fs(), "clean A's room")
+  reject_and_clean(loser, 404)
+  let name = nodepath::basename("/", winning_path)
+  let (status, _, bytes) = read_session_upload_disk(dest, name, name, SessionFileKind::Whole)
+  debug_assert(points_at(winning_path) && status == 200 && bytes == "replacement", "the reader serves the winner's bytes")
+  debug_assert(lw_read(neighbour) == "unrelated", "the unrelated upload survived")
+  let copies = station_sys::read_dir(dest).unwrap_or([])
+  debug_assert(copies.length() == 2 && copies.contains(name) && copies.contains("new.png"), "only the winner and the existing upload remain")
+  db.close()
+  lw_rm(dir)
+  lw_rm(a)
+  lw_rm(b)
+}

@@ -11,7 +11,7 @@ import { Cloud } from "../src/cloud/state.ts";
 import { PEER_ALPN, PEER_BYTES_ALPN, PeerGone, PeerStopped, STOPPING, mayHaveRun, peerCall, servePeer } from "../src/mesh/peer.ts";
 import { mayHaveTaken } from "../src/connects/workspace.ts";
 import type { Connection, Endpoint } from "../src/mesh/native.ts";
-import { type Bytes, Refused, withBytes } from "../src/mesh/bus.ts";
+import { type Bytes, NoLink, Refused, withBytes } from "../src/mesh/bus.ts";
 import { given, settle } from "./hub-fakes.ts";
 import { memoryMesh, vanish } from "./memory-mesh.ts";
 
@@ -290,4 +290,49 @@ test("mayHaveRun is false for pre-write openBi timeouts/failures and explicit Re
     hang.resolve();
     await Promise.all([source.close(), target.close()]);
   }
+});
+
+test("a request whose connection does not come within its answer time fails as NoLink, nothing sent and nothing said to have run; its dial is given up and the next request dials anew (Pion host_mesh: a Connect timeout is unreached)", async () => {
+  const { source, target } = await pair();
+  const asked: string[] = [];
+  serving(target, [source.id()], async (r) => {
+    asked.push(r.method);
+    return { ok: r.method };
+  });
+  // (its dials hang until given up, as iroh's to a station that is not there; `hang` off, they go)
+  let hang = true;
+  let dials = 0;
+  let givenUp = 0;
+  const hanging = new Proxy(source, {
+    get(e, prop) {
+      if (prop === "connect") return (addr: unknown, offered: unknown, more: unknown, gaveUp?: Promise<void>) => {
+        dials++;
+        if (!hang) return (e.connect as (...a: unknown[]) => Promise<Connection>)(addr, offered, more);
+        return new Promise<Connection>((_, reject) => void gaveUp?.then(() => { givenUp++; reject(new Error("dial given up")); }));
+      };
+      const v = (e as any)[prop];
+      return typeof v === "function" ? v.bind(e) : v;
+    },
+  });
+  const call = peerCall(hanging, cloudOf(source.id(), [target.id()]), (id) => ({ id }), undefined, 40, { checkMs: 60_000 });
+  try {
+    for (const [i, request] of [{ method: "plain" }, withBytes({ method: "file.put" }, (async function* () { yield Buffer.from("bytes"); })())].entries()) {
+      // (failed by its answer time, a wall timer: waited for, as the timeouts above are)
+      const failed = await settled(call(target.id(), "ws", request));
+      assert.ok("e" in failed, "the request failed");
+      assert.ok(failed.e instanceof NoLink, `failed as no link: ${failed.e.constructor.name}: ${failed.e.message}`);
+      assert.equal(failed.e.message, "the other station did not answer: its connection timed out");
+      assert.doesNotMatch(failed.e.message, /execution may have happened/);
+      assert.equal(mayHaveRun(failed.e), false, "nothing was written: not marked mayHaveRun");
+      assert.equal(mayHaveTaken(failed.e), false, "a request that went nowhere may fail over");
+      await settle();
+      assert.equal(givenUp, i + 1, "its dial given up, no request waiting on it");
+      assert.equal(dials, i + 1, "one dial a request");
+    }
+    // (the station there now: the next request dials anew rather than wait on a dial given up)
+    hang = false;
+    assert.deepEqual(await given(call(target.id(), "ws", { method: "again" }), "answered on a new dial"), { ok: "again" });
+    assert.equal(dials, 3);
+    assert.deepEqual(asked, ["again"], "nothing of the requests given up reached the station");
+  } finally { await Promise.all([source.close(), target.close()]); }
 });

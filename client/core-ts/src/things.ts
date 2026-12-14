@@ -102,38 +102,58 @@ export function wordsOf(message: J): string {
 /// often said, at the latest time (`count`: how many times), with the words it was last linked by (`title`, none where
 /// they are its address).
 export function thingsOf(messages: readonly J[]): Record<Kind, Thing[]> {
-  const media: Thing[] = [];
-  const files: Thing[] = [];
-  const links = new Map<string, Thing>();
-  const pulls = new Map<string, Thing>();
-  for (const m of messages) {
-    const seq = typeof m?.seq === "number" ? m.seq : null;
-    if (seq === null) continue;
-    const said: Said = { seq, createdAt: typeof m.createdAt === "number" ? m.createdAt : null, by: typeof m.by?.name === "string" ? m.by.name : typeof m.authorName === "string" ? m.authorName : "" };
-    const words = Array.isArray(m.attachments) && m.attachments.length > 0 ? wordsOf(m) : "";
-    for (const f of Array.isArray(m.attachments) ? m.attachments : []) {
-      if (f === null || typeof f !== "object" || typeof f.name !== "string") continue;
-      const thing = { ...said, key: `${seq}/${typeof f.path === "string" ? f.path : f.name}`, file: f, ...(words !== "" ? { words } : {}) };
-      (isMedia(f.name) ? media : files).push(thing);
-    }
-    for (const { url, words } of linksOf(m)) {
-      const pr = pullOf(url);
-      if (pr !== null) {
-        const key = `${pr.repository.toLowerCase()}#${pr.number}`;
-        const was = pulls.get(key);
-        pulls.delete(key);
-        pulls.set(key, { ...said, key, url: `https://github.com/${pr.repository}/pull/${pr.number}`, ...pr, peek: "pull", count: (was?.count ?? 0) + 1 });
-        continue;
+  const things = new Things();
+  things.append(messages);
+  return things.values();
+}
+
+/// A private accumulator per chat. Earlier pages keep their own order and
+/// link objects, even when the same link is mentioned again.
+export class Things {
+  readonly #media: Thing[] = [];
+  readonly #files: Thing[] = [];
+  readonly #links = new Map<string, Thing>();
+  readonly #pulls = new Map<string, Thing>();
+
+  append(messages: readonly J[]): void {
+    const media = this.#media, files = this.#files, links = this.#links, pulls = this.#pulls;
+    for (const m of messages) {
+      const seq = typeof m?.seq === "number" ? m.seq : null;
+      if (seq === null) continue;
+      const said: Said = { seq, createdAt: typeof m.createdAt === "number" ? m.createdAt : null, by: typeof m.by?.name === "string" ? m.by.name : typeof m.authorName === "string" ? m.authorName : "" };
+      const words = Array.isArray(m.attachments) && m.attachments.length > 0 ? wordsOf(m) : "";
+      for (const f of Array.isArray(m.attachments) ? m.attachments : []) {
+        if (f === null || typeof f !== "object" || typeof f.name !== "string") continue;
+        const thing = { ...said, key: `${seq}/${typeof f.path === "string" ? f.path : f.name}`, file: f, ...(words !== "" ? { words } : {}) };
+        (isMedia(f.name) ? media : files).push(thing);
       }
-      const key = linkKey(url);
-      const was = links.get(key);
-      const title = words !== "" && linkKey(words) !== key && words !== url ? words : (was?.title ?? "");
-      links.delete(key);
-      const peek = linkTo(url)?.peek;
-      links.set(key, { ...said, key, url, site: siteOf(url), ...(title !== "" ? { title } : {}), ...(peek ? { peek } : {}), count: (was?.count ?? 0) + 1 });
+      for (const { url, words } of linksOf(m)) {
+        const pr = pullOf(url);
+        if (pr !== null) {
+          const key = `${pr.repository.toLowerCase()}#${pr.number}`;
+          const was = pulls.get(key);
+          pulls.delete(key);
+          pulls.set(key, { ...said, key, url: `https://github.com/${pr.repository}/pull/${pr.number}`, ...pr, peek: "pull", count: (was?.count ?? 0) + 1 });
+          continue;
+        }
+        const key = linkKey(url);
+        const was = links.get(key);
+        const title = words !== "" && linkKey(words) !== key && words !== url ? words : (was?.title ?? "");
+        links.delete(key);
+        const peek = linkTo(url)?.peek;
+        links.set(key, { ...said, key, url, site: siteOf(url), ...(title !== "" ? { title } : {}), ...(peek ? { peek } : {}), count: (was?.count ?? 0) + 1 });
+      }
     }
   }
-  return { media: media.reverse(), files: files.reverse(), links: [...links.values()].reverse(), pulls: [...pulls.values()].reverse() };
+
+  values(): Record<Kind, Thing[]> {
+    return {
+      media: this.#media.slice().reverse(),
+      files: this.#files.slice().reverse(),
+      links: [...this.#links.values()].reverse(),
+      pulls: [...this.#pulls.values()].reverse(),
+    };
+  }
 }
 
 /// Those of `things` that have every one of `words` (lower case) in what the page says of them: a file's name and what

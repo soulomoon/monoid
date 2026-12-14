@@ -14,6 +14,7 @@ import { apply as applyOps } from "../src/delta.ts";
 import { CoreError, HostError } from "../src/error.ts";
 import { jsonResponse } from "../src/testing.ts";
 import { t } from "../src/i18n.ts";
+import { codeWords } from "../src/notice-code.ts";
 import type { HttpRequest, HttpResponse } from "../src/host.ts";
 import type { StationAddr } from "../src/station/addr.ts";
 import { HostWire, type RequestHead, type StationWire } from "../src/station/wire.ts";
@@ -40,7 +41,7 @@ import { subscribe, call } from "./helpers.ts";
 import { withoutMesh } from "./lock-rig.ts";
 import { type Answers, Status, base, entry, started, stationLater, stationReplies, status } from "./station-fixture.ts";
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../rules/js/rules.js";
+import * as rules from "../src/rules-frozen.js";
 
 const V = JSON.parse(readFileSync(new URL("../../../station/test/fixtures/vault-vectors.json", import.meta.url), "utf8"));
 const unhex = (h: string) => Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16));
@@ -305,6 +306,8 @@ function fakeStation() {
       case "GET /vault/requests":
         return { requests };
       case "POST /vault/grants": {
+        // (one for all its owner's chats only once its item says so, as the keeper checks: keeper.ts `prepareAccept`)
+        if (body.mine === true && items.get(body.item)?.listing?.mine !== true) return status(409, { error: "the item is not shared with its owner's chats", code: "vault_refused" });
         const box = keepers.get(body.request);
         if (box) {
           try {
@@ -1337,7 +1340,7 @@ test("one vault of one's own: a device set up later makes none, and is given its
   const { made: id } = await r.ask("vault.setup", {});
   const vaults = await r.watch(1, { topic: "vaults", workspace: "ws" });
   const prompts = await r.watch(2, { topic: "lockPrompts" });
-  assert.deepEqual(prompts(), { pairing: [], asks: [] });
+  assert.deepEqual(prompts(), { pairing: [], asks: [], pendingApprovals: [] });
   // The phone sets itself up: its certificate comes as the station tells it, and the key, unsealed here since the
   // vault was made, is given to it at once (2026-11-03: it waited for the person to unseal the key for something
   // else), the person asked nothing.
@@ -1914,10 +1917,10 @@ test("a device this one took out of the lock at the person's asking, two vaults 
 /// The rig's own vault, one item in it, the phone given its key and then taken out of the lock: keyed anew by this
 /// device, the station refusing the item's write under the new key once (`also`: what else is put in the vault
 /// first). The item left under the earlier key, as the station and this device hold it.
-async function keyedAnewHalfWay(r: Awaited<ReturnType<typeof rig>>, also?: (id: string) => Promise<void>) {
+async function keyedAnewHalfWay(r: Awaited<ReturnType<typeof rig>>, also?: (id: string) => Promise<void>, more: Record<string, unknown> = {}) {
   r.putLock();
   const { made: id, words } = await r.ask("vault.setup", {});
-  const put = await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_x" } }, listing: { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] } });
+  const put = await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_x" } }, listing: { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"], ...more } });
   await also?.(id);
   const phoneCert = sign({ v: 1 as const, ws: "ws", device: r.phone.hex, box: boxPublic(fill(7)), at: 2000 }, TAG.box, r.phone);
   r.st.boxes.set(r.phone.hex, phoneCert);
@@ -3036,6 +3039,44 @@ test("no safe mode: one whose own lock is begun signs and reads the vault by it 
   n.core.close();
 });
 
+/// FB-147: no safe mode, s1's own lock pinned here (`ownRig` begun), every station answering this device's box
+/// certificate as `PUT /vault/boxes` gives `answer` (a refusal by its rules or lock, or none reached); what this
+/// device holds of the vault here.
+async function boxesAnswered(answer: () => unknown) {
+  const r = await ownRig({ begun: true });
+  const put = { n: 0 };
+  stationReplies(r.host, (req) => {
+    if (new URL(req.url).pathname.endsWith("/vault/boxes") && req.method === "PUT") {
+      put.n++;
+      return answer();
+    }
+    return r.st.reply(req);
+  });
+  const heldOf = () => (r.core.inner.data.record("vault", "ws") ?? {}) as { boxes?: Record<string, unknown> };
+  return Object.assign(r, { put, heldOf });
+}
+
+test("FB-147 no safe mode, the stations refusing this device's certificate by their rules or lock: 开启 says that refusal, nothing kept here to show this device set up, and 保存 not offered", async () => {
+  const r = await boxesAnswered(() => status(400, { error: "the box certificate's device is not an app device in the lock", code: "vault_invalid" }));
+  const vaults = await r.watch(1, { topic: "vaults", workspace: "ws" });
+  await fails(r.ask("vault.setup", {}), "vault_invalid");
+  await r.host.time.pass(300);
+  assert.ok(r.put.n > 0, "the station asked");
+  assert.deepEqual(Object.keys(r.heldOf().boxes ?? {}), [], "nothing kept to show this device set up");
+  assert.equal(vaults().setUp, false);
+  assert.equal(askAnswers(r.core.inner, "ws", [{ request: "", save: true }])[0]!.answer, "setUp", "保存 not offered");
+  r.core.close();
+});
+
+test("FB-147 no safe mode, no station reached as this device's certificate is published: kept here to bring each as it is next read", async () => {
+  const r = await boxesAnswered(() => status(503, { error: "busy" }));
+  await r.ask("vault.setup", {});
+  await r.host.time.pass(300);
+  assert.ok(r.put.n > 0, "the station asked");
+  assert.notEqual(Object.keys(r.heldOf().boxes ?? {}).length, 0, "kept here, to bring later");
+  r.core.close();
+});
+
 test("a file kept: its bytes in base64 under its name; opened, shown as its text, or as binary and its size; too big, refused; one an agent asks for, picked on its card", async () => {
   const r = await rig();
   r.putLock();
@@ -3853,6 +3894,114 @@ test("personal pairing hands over personal vault master key in one biometric pro
     await d2.host.time.pass(300);
     const opened = await d2.ask("vault.open", { item: itemId });
     assert.equal(opened.plain.fields.value, "sk_handover_secret");
+  } finally {
+    dialer.open = origOpen;
+    d1.core.close();
+    d2.core.close();
+  }
+});
+
+// The production case of 2026-12-08: the trusted device's person got through its prompt 216 s after the code checked,
+// the new device's try long over (PAIR_ASK_MS + PAIR_SIGNED_MS), so no answer carried the vault's key. The new device
+// kept the root said (personal-lock.ts `noteJoinRoot`), joins as the cloud tells the lock moved, and the vault's key the
+// trusted device sealed to it (`Vaults.handover`, `spreadAll`) comes from the station: keyed, with no click.
+test("signed on 216 s after the code checked, the try over: the new device joins as told and its vault comes keyed from the station", async () => {
+  const st = fakeStation();
+  const personalCloud: { entries: Entry[] } = { entries: [] };
+  const D1 = "55".repeat(32);
+  const D2 = "66".repeat(32);
+  const makeDevice = async (devId: string) => {
+    const s = await started(undefined, 0, undefined, (x) => {
+      x.host.appKeys = true;
+      stationReplies(x.host, (req) => {
+        if (req.url.includes("/v1/me/personal-lock")) {
+          if (req.method === "GET") return { entries: personalCloud.entries };
+          const body = req.body ? JSON.parse(new TextDecoder().decode(req.body)) : {};
+          const incoming = Array.isArray(body.entries) ? (body.entries as Entry[]) : [];
+          for (const e of incoming) if (e.seq === personalCloud.entries.length) personalCloud.entries = [...personalCloud.entries, e];
+          return { entries: personalCloud.entries };
+        }
+        return st.reply(req);
+      });
+    });
+    s.core.inner.mesh = () => withoutMesh(devId);
+    const ui = s.core.connect();
+    let reqId = 100;
+    const ask = async (callName: string, params: Record<string, unknown> = {}) => {
+      const id = ++reqId;
+      s.host.takeEmitted();
+      call(s.core, ui, id, callName, { workspace: "ws", ...params });
+      let found: any = undefined;
+      for (let i = 0; i < 60 && found === undefined; i++) {
+        await s.host.time.pass(50);
+        for (const [, m] of s.host.takeEmitted()) {
+          const rec = m as any;
+          if (rec.id === id && ("ok" in rec || "error" in rec)) found = rec;
+        }
+      }
+      assert.ok(found !== undefined, `${callName}: no answer`);
+      assert.equal(found.error, undefined, `${callName}: ${JSON.stringify(found.error)}`);
+      return found.ok as any;
+    };
+    return { ...s, ask };
+  };
+  const d1 = await makeDevice(D1);
+  const { made } = await d1.ask("vault.setup", {});
+  const { id: itemId } = await d1.ask("vault.putItem", {
+    vault: made,
+    plain: { kind: "token", name: "LateSecret", fields: { value: "sk_late_secret" } },
+    listing: { name: "LateSecret", kind: "token", modes: ["env"], hosts: [] },
+  });
+  await d1.ask("vault.lock", {});
+  const d2 = await makeDevice(D2);
+  await runOn(d2.host, d2.core.inner, d2.core.inner.adb.personal().refresh("s1"));
+  assert.equal(d2.core.inner.adb.personal().standing("s1"), "outside");
+  // (d1's person takes 216.5 s to get through the prompt the approval asks)
+  const getMany = d1.host.secureGetMany!;
+  d1.host.secureGetMany = (keys, opts) => Effect.andThen(Effect.sleep(216_500), getMany(keys, opts));
+  const origOpen = dialer.open;
+  dialer.open = (_inner, id) => Effect.suspend(() => {
+    if (id !== D1) return Effect.fail(new CoreError("pair", "wrong peer"));
+    const [trusted, phone] = duplexPipe();
+    d1.core.inner.runner.fork(serveTrusted(d1.core.inner, D2, D1, trusted));
+    return Effect.succeed(phone);
+  });
+  try {
+    await runOn(d2.host, d2.core.inner, personalBegin(d2.core.inner, ["s1"]));
+    await d2.host.time.pass(200);
+    await d1.host.time.pass(200);
+    const code = pairs.shown(d1.core.inner)[0]!.code as string;
+    let done: any = null;
+    d2.core.inner.runner.fork(Effect.match(personalProve(d2.core.inner, code), {
+      onSuccess: (ok) => void (done = { ok }),
+      onFailure: (error) => void (done = { error }),
+    }));
+    for (let i = 0; i < 400 && done === null; i++) {
+      await d1.host.time.pass(500);
+      await d2.host.time.pass(500);
+    }
+    assert.equal(done?.error?.code, "pair_ended", "the try ends before the approval comes");
+    assert.equal(done.error.message, t("core-misc.lock.pairSignLater"), "said to wait, not to ask again");
+    assert.equal(d2.core.inner.adb.personal().standing("s1"), "outside");
+    // (d1's person gets through: the device is put on the lock and the vault sealed to it, the line long gone)
+    const before = personalCloud.entries.length;
+    for (let i = 0; i < 300 && personalCloud.entries.length === before; i++) {
+      await d1.host.time.pass(1000);
+      await d2.host.time.pass(1000);
+    }
+    assert.equal(personalCloud.entries.length, before + 1, "the approval signed one entry");
+    await d1.host.time.pass(500);
+    // (the cloud tells d2 the lock moved, as `/v1/events` does)
+    const last = personalCloud.entries[personalCloud.entries.length - 1]!;
+    d2.core.inner.adb.personal().cloudNotified("s1", { seq: last.seq, hash: entryHash(last), genesis: entryHash(personalCloud.entries[0]!) });
+    await d2.host.time.pass(500);
+    assert.equal(d2.core.inner.adb.personal().standing("s1"), "member", "joined as told");
+    await d2.host.time.pass(1000);
+    const view2 = vaultsView(d2.core.inner, "ws") as any;
+    assert.equal(view2.vaults.length, 1, "d2 sees the vault");
+    assert.equal(view2.vaults[0].keyed, true, "keyed from the station, no click");
+    const opened = await d2.ask("vault.open", { item: itemId });
+    assert.equal(opened.plain.fields.value, "sk_late_secret");
   } finally {
     dialer.open = origOpen;
     d1.core.close();
@@ -6390,4 +6539,373 @@ test("FB-106: web host (!appKeys) does not falsely report signerUnsaid when sign
   assert.equal(v.available, false);
   assert.equal(v.confirmText, undefined);
   s.core.close();
+});
+
+test("an item its owner shares across their own chats (mine): listed so and signed, cleared by its key going; a request the station offers it for approved so for the chat with a timeout, refused otherwise", async () => {
+  const r = await rig();
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] };
+  const plain = { kind: "token", name: "GitHub", fields: { value: "ghp_x" } };
+  const put = await r.ask("vault.putItem", { vault: id, plain, listing: { ...listing, mine: true } });
+  const marked = r.st.items.get(put.id)!;
+  assert.ok(signedOk(marked, TAG.item));
+  assert.equal(marked.listing?.mine, true);
+  const shown = await r.watch(1, { topic: "vaultItems", workspace: "ws", vault: id });
+  assert.equal(shown().items[0].mine, true, "the item says it");
+  assert.equal("mineEditable" in shown(), false, "who may change it is read of the vault's row (vaults: mine, scope), not said here");
+  const own = await r.watch(9, { topic: "vaults", workspace: "ws" });
+  const ownRow = own().vaults.find((v: any) => v.id === id);
+  assert.deepEqual([ownRow.mine, ownRow.scope], [true, "personal"], "its owner may change it: their own personal vault");
+  // Cleared: the listing's key goes, signed as any version.
+  await r.ask("vault.putItem", { vault: id, id: put.id, plain, listing: { ...listing, mine: false } });
+  const cleared = r.st.items.get(put.id)!;
+  assert.ok(signedOk(cleared, TAG.item));
+  assert.deepEqual([cleared.version, "mine" in cleared.listing!], [1, false]);
+  await r.host.time.pass(500);
+  assert.equal(shown().items[0].mine, undefined);
+  await fails(r.ask("vault.putItem", { vault: id, id: put.id, plain, listing: { ...listing, mine: "yes" } }), "invalid_params");
+  await r.ask("vault.putItem", { vault: id, id: put.id, plain, listing: { ...listing, mine: true } });
+
+  // The request row says what the station offered, only where it did.
+  const keeper = fill(5);
+  const timeout = { kind: "idle" as const, seconds: 3600 };
+  const request = (rid: string, more: Partial<Request> = {}): Request => ({ id: rid, ws: "ws", vault: id, item: put.id, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(keeper), at: 1, status: "pending", timeout, ...more });
+  for (const q of [request("r_m", { mine: true }), request("r_n"), request("r_o", { mine: true })]) {
+    r.st.requests.push(q);
+    r.push("vault-request", q);
+  }
+  const vaults = await r.watch(2, { topic: "vaults", workspace: "ws" });
+  await r.host.time.pass(500);
+  const rows = Object.fromEntries(vaults().requests.map((q: any) => [q.id, q.mine ?? null]));
+  assert.deepEqual(rows, { r_m: true, r_n: null, r_o: true });
+
+  // Refused, never dropped: a request not offering it, another scope, no timeout, not a boolean.
+  await fails(r.ask("vault.approve", { request: "r_n", scope: "chat", timeout, mine: true }), "invalid_params");
+  await fails(r.ask("vault.approve", { request: "r_m", scope: "hour", timeout, mine: true }), "invalid_params");
+  await fails(r.ask("vault.approve", { request: "r_m", scope: "chat", mine: true }), "invalid_params");
+  await fails(r.ask("vault.approve", { request: "r_m", scope: "chat", timeout, mine: "yes" }), "invalid_params");
+  assert.equal(r.st.grants.length, 0, "nothing granted");
+  // The station's word alone never shares it: an item whose own signed listing does not say `mine` is granted so only
+  // once this device has written it shared (its next version), as the person chose on the card.
+  const unmarked = await r.ask("vault.putItem", { vault: id, plain, listing });
+  const offeredOnly = request("r_u", { item: unmarked.id, mine: true });
+  r.st.requests.push(offeredOnly);
+  r.push("vault-request", offeredOnly);
+  await r.host.time.pass(500);
+  await r.ask("vault.approve", { request: "r_u", scope: "chat", timeout, mine: true });
+  const sharedNow = r.st.items.get(unmarked.id)!;
+  assert.ok(signedOk(sharedNow, TAG.item));
+  assert.deepEqual([sharedNow.version, sharedNow.listing?.mine], [1, true], "written shared, its next version");
+  assert.equal((r.st.grants.pop() as any).mine, true);
+  assert.equal(r.st.grants.length, 0);
+
+  await r.ask("vault.approve", { request: "r_m", scope: "chat", timeout, mine: true });
+  const grant = r.st.grants[0] as any;
+  assert.ok(signedOk(grant, TAG.grant), "mine is inside what is signed");
+  assert.deepEqual([grant.request, grant.scope, grant.timeout, grant.mine, grant.exp - grant.at], ["r_m", "chat", timeout, true, 3600]);
+  assert.equal(signedOk({ ...grant, mine: undefined }, TAG.grant), false, "taken out, the signature no longer holds");
+  assert.equal(JSON.parse(new TextDecoder().decode(openSeal(keeper, grant.secret, grantContext("ws", "r_m")))).fields.value, "ghp_x");
+
+  // Offered but not chosen: approved as before, with no `mine`.
+  await r.ask("vault.approve", { request: "r_o", scope: "chat", timeout });
+  const plainGrant = r.st.grants[1] as any;
+  assert.ok(signedOk(plainGrant, TAG.grant));
+  assert.deepEqual([plainGrant.request, "mine" in plainGrant], ["r_o", false]);
+
+  // Shared with a timeout other than the request's (an hour idle asked): seven days fixed, signed as chosen.
+  const sevenDays = { kind: "fixed" as const, seconds: 604800 };
+  const r_w = request("r_w", { mine: true });
+  r.st.requests.push(r_w);
+  r.push("vault-request", r_w);
+  await r.host.time.pass(500);
+  await r.ask("vault.approve", { request: "r_w", scope: "chat", timeout: sevenDays, mine: true });
+  const weekGrant = r.st.grants[2] as any;
+  assert.ok(signedOk(weekGrant, TAG.grant));
+  assert.deepEqual([weekGrant.request, weekGrant.scope, weekGrant.timeout, weekGrant.mine, weekGrant.exp - weekGrant.at], ["r_w", "chat", sevenDays, true, 604800]);
+  r.core.close();
+});
+
+test("a shared workspace vault's item is never shared across a person's chats (mine): refused in their words, not offered as changeable", async () => {
+  const r = await rig();
+  r.putLock();
+  await r.ask("vault.setup", {});
+  const team = (await r.ask("vault.create", { name: "Team", scope: "workspace" })) as { id: string };
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] };
+  const plain = { kind: "token", name: "GitHub", fields: { value: "ghp_x" } };
+  const before = r.st.items.size;
+  await fails(r.ask("vault.putItem", { vault: team.id, plain, listing: { ...listing, mine: true } }), "vault_mine_shared");
+  assert.equal(r.st.items.size, before, "nothing written");
+  await r.ask("vault.putItem", { vault: team.id, plain, listing });
+  const shown = await r.watch(1, { topic: "vaultItems", workspace: "ws", vault: team.id });
+  assert.equal(shown().items[0].mine, undefined);
+  const rows = await r.watch(9, { topic: "vaults", workspace: "ws" });
+  assert.equal(rows().vaults.find((v: any) => v.id === team.id).scope, "workspace", "not offered as changeable: a shared vault");
+  r.core.close();
+});
+
+test("an approval shared by its owner's chats (mine) is checked again on the item as it is signed: one carried on from an earlier key whose newer version no longer shares it is shared again first (its next version, under the new key), never granted as the version that does not", async () => {
+  const r = await rig();
+  const { id, item, fresh } = await keyedAnewHalfWay(r, undefined, { mine: true });
+  assert.equal(r.st.items.get(item)!.listing?.mine, true, "shared as first read, under the earlier key");
+  // Another of the person's devices carried it on meanwhile and stopped sharing it: its next version, under the new key.
+  const plain = { kind: "token", name: "GitHub", fields: { value: "ghp_x" }, domains: [], notes: "" };
+  const newer = sign({ v: 1 as const, ws: "ws", vault: id, id: item, version: 1, epoch: 1, ct: encryptWith(fresh, utf8(JSON.stringify(plain)), itemContext("ws", id, item, 1, 1), fill(3, 12)), listing: { name: "gh", kind: "token" as const, modes: ["proxy" as const], hosts: ["api.github.com"] }, at: 3000 }, TAG.item, r.me.signer!);
+  r.st.items.set(item, newer);
+  const timeout = { kind: "idle" as const, seconds: 3600 };
+  const q: Request = { id: "r_c", ws: "ws", vault: id, item, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(fill(5)), at: 1, status: "pending", timeout, mine: true };
+  r.st.requests.push(q);
+  r.push("vault-request", q);
+  await r.host.time.pass(500);
+  await r.ask("vault.approve", { request: "r_c", scope: "chat", timeout, mine: true });
+  const again = r.st.items.get(item)!;
+  assert.ok(signedOk(again, TAG.item));
+  assert.deepEqual([again.version, again.epoch, again.listing?.mine], [2, 1, true], "the newer version's next, under the new key, shared");
+  assert.deepEqual([r.st.grants.length, (r.st.grants[0] as any).mine], [1, true]);
+  r.core.close();
+});
+
+test("the notice of a grant reused for the person's own chats is said in each language", () => {
+  const code = { key: "station.notice.vaultReused", args: { name: "gh" } };
+  assert.equal(codeWords(code, "zh"), "已按你对自己对话的授权使用「gh」");
+  assert.equal(codeWords(code, "en"), "Used \"gh\" with your approval for your own chats");
+  for (const lang of ["ja", "ko", "zh-TW"] as const) {
+    const words = codeWords(code, lang);
+    assert.ok(words !== null && words.includes("gh") && !words.includes("{name}"), `${lang}: ${words}`);
+  }
+  assert.equal(codeWords({ key: "station.notice.vaultReused", args: {} }, "en"), null, "its name is needed");
+});
+
+test("an item not shared yet (the station's `mineAsk`): offered on the card; approved for all the person's chats, the item is written shared first (its next version, the same secret) and then the grant; approved for the chat alone, nothing written", async () => {
+  const r = await rig();
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"], about: "the CI token" };
+  const plain = { kind: "token", name: "GitHub", fields: { value: "ghp_mineask" } };
+  const put = await r.ask("vault.putItem", { vault: id, plain, listing });
+  const before = r.st.items.get(put.id)!;
+  assert.equal(before.listing?.mine, undefined);
+  const keeper = fill(6);
+  const timeout = { kind: "fixed" as const, seconds: 1800 };
+  const request = (rid: string, more: Partial<Request> = {}): Request => ({ id: rid, ws: "ws", vault: id, item: put.id, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(keeper), at: 1, status: "pending", timeout, mineAsk: true, ...more });
+  for (const q of [request("r_a"), request("r_b"), request("r_c", { mineAsk: undefined })]) {
+    r.st.requests.push(q);
+    r.push("vault-request", q);
+  }
+  const vaults = await r.watch(2, { topic: "vaults", workspace: "ws" });
+  await r.host.time.pass(500);
+  const rows = Object.fromEntries(vaults().requests.map((q: any) => [q.id, [q.mine ?? null, q.mineAsk ?? null]]));
+  assert.deepEqual(rows, { r_a: [true, true], r_b: [true, true], r_c: [null, null] }, "offered as `mine` is, said not shared yet: the card starts unticked");
+
+  // As a core from before approves it (no `mine`): granted for the chat, the item left as it was.
+  await r.ask("vault.approve", { request: "r_b", scope: "chat", timeout });
+  assert.deepEqual([r.st.items.get(put.id)!.version, "mine" in (r.st.grants[0] as any)], [0, false]);
+  // Still refused where it is not offered, or not for the chat with a timeout; nothing written.
+  await fails(r.ask("vault.approve", { request: "r_c", scope: "chat", timeout, mine: true }), "invalid_params");
+  await fails(r.ask("vault.approve", { request: "r_a", scope: "hour", timeout: { kind: "idle", seconds: 600 }, mine: true }), "invalid_params");
+  assert.equal(r.st.items.get(put.id)!.version, 0, "nothing written by a refused approval");
+
+  // How long is the person's own choice, not the request's: a week idle for the chat, any idle or fixed timeout up to 30 days.
+  const week = { kind: "idle" as const, seconds: 604800 };
+  await fails(r.ask("vault.approve", { request: "r_a", scope: "chat", timeout: { kind: "fixed", seconds: 2592001 }, mine: true }), "invalid_params");
+  await r.ask("vault.approve", { request: "r_a", scope: "chat", timeout: week, mine: true });
+  const shared = r.st.items.get(put.id)!;
+  assert.ok(signedOk(shared, TAG.item));
+  assert.deepEqual([shared.version, shared.epoch, shared.listing], [1, before.epoch, { ...before.listing, mine: true }], "its next version, listed as before and shared");
+  const opened = await r.ask("vault.open", { item: put.id });
+  assert.equal(JSON.stringify(opened).includes("ghp_mineask"), true, "the same secret");
+  const grant = r.st.grants[1] as any;
+  assert.ok(signedOk(grant, TAG.grant));
+  assert.deepEqual([grant.request, grant.scope, grant.timeout, grant.mine, grant.exp - grant.at], ["r_a", "chat", week, true, 604800]);
+  assert.equal(JSON.parse(new TextDecoder().decode(openSeal(keeper, grant.secret, grantContext("ws", "r_a")))).fields.value, "ghp_mineask");
+  const shown = await r.watch(3, { topic: "vaultItems", workspace: "ws", vault: id });
+  assert.equal(shown().items[0].mine, true, "the editor's switch shows it on");
+  r.core.close();
+});
+
+test("an item shared from the card (`mineAsk`) is written on the request's own station before the grant: another station taking it first is not enough; that station not taking it, nothing is signed or sent and the approval says to try again once it is connected", async () => {
+  const r = await rig(false, true);
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] };
+  const put = await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_there" } }, listing });
+  await r.host.time.pass(1000);
+  assert.deepEqual([r.st.items.get(put.id)?.version, r.st2.items.get(put.id)?.version], [0, 0], "held on both");
+  const keeper = fill(6);
+  const timeout = { kind: "fixed" as const, seconds: 1800 };
+  // An agent on the second station asks (the first by id is where writes go first).
+  const q: Request = { id: "r_2", ws: "ws", vault: id, item: put.id, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(keeper), at: 1, status: "pending", timeout, mineAsk: true };
+  r.st2.requests.push(q);
+  await r.watch(2, { topic: "vaults", workspace: "ws" });
+  await r.host.time.pass(1000);
+  // The second station takes no item write now (its link to it failing as it is asked); the first would.
+  const AT = "x-test-station";
+  const toSt2 = (req: HttpRequest) => req.headers.some(([k, v]) => k === AT && v === "st2");
+  const grantsSent: string[] = [];
+  const off = { on: true };
+  stationLater(r.host, (req) => {
+    if (toSt2(req) && req.method === "POST" && req.url.includes("/vault/grants")) grantsSent.push(req.url);
+    if (off.on && toSt2(req) && req.method === "PUT" && req.url.includes("/vault/items")) return Promise.resolve(jsonResponse(503, { error: "away", code: "unavailable" }));
+    return undefined;
+  });
+  await fails(r.ask("vault.approve", { request: "r_2", scope: "chat", timeout, mine: true }), "vault_mine_untaken");
+  assert.deepEqual(grantsSent, [], "no grant sent to the station that has not taken the shared item");
+  assert.equal(r.st2.grants.length, 0);
+  assert.equal(r.st2.items.get(put.id)?.listing?.mine, undefined);
+  assert.equal(r.st.items.get(put.id)?.listing?.mine, undefined, "nor written on another station first, nor held here alone");
+  await r.host.time.pass(1000);
+  assert.equal(r.st.items.get(put.id)?.listing?.mine, undefined, "nothing brought on afterwards either");
+
+  // Connected again: approved again, written there first, then granted there; the other station brought it after.
+  off.on = false;
+  await r.ask("vault.approve", { request: "r_2", scope: "chat", timeout, mine: true });
+  const shared = r.st2.items.get(put.id)!;
+  assert.deepEqual([shared.version, shared.listing?.mine], [1, true]);
+  assert.equal(grantsSent.length, 1);
+  assert.deepEqual([r.st2.grants.length, (r.st2.grants[0] as any).mine], [1, true]);
+  await r.host.time.pass(1000);
+  assert.equal(r.st.items.get(put.id)?.listing?.mine, true, "brought to the other station as it spreads");
+  r.core.close();
+});
+
+test("an approval sharing an item from the card refuses with `vault_conflict` when a newer shared version supersedes the write, never sealing the earlier plaintext", async () => {
+  const r = await rig();
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] };
+  const put = await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_old" } }, listing });
+  const keeper = fill(6);
+  const timeout = { kind: "fixed" as const, seconds: 1800 };
+  const q: Request = { id: "r_rot", ws: "ws", vault: id, item: put.id, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(keeper), at: 1, status: "pending", timeout, mineAsk: true };
+  r.st.requests.push(q);
+  r.push("vault-request", q);
+  await r.watch(2, { topic: "vaults", workspace: "ws" });
+  await r.host.time.pass(500);
+  // While the approval's strict PUT is in flight, another device's newer shared version (version 2, mine: true) supersedes it.
+  stationLater(r.host, (req) => {
+    if (req.method === "PUT" && req.url.includes("/vault/items") && req.body) {
+      const sent = JSON.parse(new TextDecoder().decode(req.body)) as Item;
+      const { sig: _, ...rest } = sent;
+      const rotated = sign({ ...rest, version: sent.version + 1, listing: { ...sent.listing!, mine: true as const } }, TAG.item, r.phone);
+      r.st.items.set(put.id, rotated);
+      return Promise.resolve(jsonResponse(200, { item: rotated }));
+    }
+    return undefined;
+  });
+  await fails(r.ask("vault.approve", { request: "r_rot", scope: "chat", timeout, mine: true }), "vault_conflict");
+  assert.equal(r.st.grants.length, 0, "no grant sealed with stale plaintext");
+  assert.equal(r.st.items.get(put.id)?.version, 2);
+  r.core.close();
+});
+
+test("when `mineAsk` was pending and local state already flipped to `mine: true` elsewhere, approval pushes the existing signed item to the requesting station without bumping version before signing the grant", async () => {
+  const r = await rig(false, true);
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] };
+  const put = await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_flipped" } }, listing });
+  await r.host.time.pass(1000);
+  assert.deepEqual([r.st.items.get(put.id)?.version, r.st2.items.get(put.id)?.version], [0, 0], "v0 on both");
+  const keeper = fill(6);
+  const timeout = { kind: "fixed" as const, seconds: 1800 };
+  const q: Request = { id: "r_flip", ws: "ws", vault: id, item: put.id, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(keeper), at: 1, status: "pending", timeout, mineAsk: true };
+  r.st2.requests.push(q);
+  await r.watch(2, { topic: "vaults", workspace: "ws" });
+  await r.host.time.pass(1000);
+  // Cut off st2 while st receives the shared v1 (so local core & st have v1 mine: true, but st2 still has v0 unshared).
+  const AT = "x-test-station";
+  const toSt2 = (req: HttpRequest) => req.headers.some(([k, v]) => k === AT && v === "st2");
+  const st2Log: string[] = [];
+  const off = { on: true };
+  stationLater(r.host, (req) => {
+    if (toSt2(req)) {
+      if (off.on && req.method === "PUT" && req.url.includes("/vault/items")) return Promise.resolve(jsonResponse(503, { error: "away", code: "unavailable" }));
+      if (req.method === "PUT" && req.url.includes("/vault/items")) st2Log.push(`PUT ${req.url.replace("https://stillfail.test/admin/api", "")}`);
+      if (req.method === "POST" && req.url.includes("/vault/grants")) st2Log.push("POST /vault/grants");
+    }
+    return undefined;
+  });
+  await r.ask("vault.putItem", { vault: id, id: put.id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_flipped" } }, listing: { ...listing, mine: true } });
+  await r.host.time.pass(500);
+  assert.deepEqual([r.st.items.get(put.id)?.version, r.st.items.get(put.id)?.listing?.mine], [1, true], "st has shared v1");
+  assert.deepEqual([r.st2.items.get(put.id)?.version, r.st2.items.get(put.id)?.listing?.mine], [0, undefined], "st2 still has unshared v0");
+
+  // While st2 is still away, approving r_flip refuses with vault_mine_untaken and signs nothing.
+  await fails(r.ask("vault.approve", { request: "r_flip", scope: "chat", timeout, mine: true }), "vault_mine_untaken");
+  assert.equal(r.st2.grants.length, 0);
+
+  // When st2 is reachable again, approving pushes existing v1 as a copy (no version bump) before posting the grant.
+  off.on = false;
+  await r.ask("vault.approve", { request: "r_flip", scope: "chat", timeout, mine: true });
+  assert.deepEqual([r.st2.items.get(put.id)?.version, r.st2.items.get(put.id)?.listing?.mine], [1, true], "st2 received v1 without bumping version");
+  assert.equal(r.st.items.get(put.id)?.version, 1, "no extra version written");
+  const putIdx = st2Log.findIndex((x) => x.startsWith("PUT /vault/items?copy=1"));
+  const grantIdx = st2Log.indexOf("POST /vault/grants");
+  assert.ok(putIdx >= 0 && putIdx < grantIdx, `copy PUT precedes grant: ${JSON.stringify(st2Log)}`);
+  assert.equal(r.st2.grants.length, 1);
+  assert.equal((r.st2.grants[0] as any).mine, true);
+  assert.equal(JSON.parse(new TextDecoder().decode(openSeal(keeper, (r.st2.grants[0] as any).secret, grantContext("ws", "r_flip")))).fields.value, "ghp_flipped");
+  r.core.close();
+});
+
+test("deterministic `vault_invalid` refusal during `mineAsk` item write passes through while transient transport errors map to `vault_mine_untaken`", async () => {
+  const r = await rig();
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] };
+  const put = await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_inv" } }, listing });
+  const keeper = fill(6);
+  const timeout = { kind: "fixed" as const, seconds: 1800 };
+  const q: Request = { id: "r_inv", ws: "ws", vault: id, item: put.id, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(keeper), at: 1, status: "pending", timeout, mineAsk: true };
+  r.st.requests.push(q);
+  r.push("vault-request", q);
+  await r.watch(2, { topic: "vaults", workspace: "ws" });
+  await r.host.time.pass(500);
+  const reply = { status: 400, body: { error: "bad item", code: "vault_invalid" } };
+  stationLater(r.host, (req) => {
+    if (req.method === "PUT" && req.url.includes("/vault/items")) return Promise.resolve(jsonResponse(reply.status, reply.body));
+    return undefined;
+  });
+  await fails(r.ask("vault.approve", { request: "r_inv", scope: "chat", timeout, mine: true }), "vault_invalid");
+  assert.equal(r.st.grants.length, 0);
+  // Transient hub/mesh/sleep transport codes map to vault_mine_untaken.
+  reply.status = 503;
+  reply.body = { error: "hub down", code: "hub_down" };
+  await fails(r.ask("vault.approve", { request: "r_inv", scope: "chat", timeout, mine: true }), "vault_mine_untaken");
+  assert.equal(r.st.grants.length, 0);
+  r.core.close();
+});
+
+test("a second grant after the request's box changes refuses with `vault_conflict` when the forced station read brings a newer item version", async () => {
+  const r = await rig();
+  r.putLock();
+  const { made: id } = await r.ask("vault.setup", {});
+  const listing = { name: "gh", kind: "token", modes: ["proxy"], hosts: ["api.github.com"] };
+  const put = await r.ask("vault.putItem", { vault: id, plain: { kind: "token", name: "GitHub", fields: { value: "ghp_old" } }, listing });
+  const keeper1 = fill(6);
+  const keeper2 = fill(8);
+  const q: Request = { id: "r_box", ws: "ws", vault: id, item: put.id, session: "k1", chat: "7", mode: "proxy", reason: "list PRs", hosts: ["api.github.com"], box: boxPublic(keeper1), at: 1, status: "pending" };
+  r.st.requests.push(q);
+  r.push("vault-request", q);
+  await r.watch(2, { topic: "vaults", workspace: "ws" });
+  await r.host.time.pass(500);
+  let grantPosts = 0;
+  stationLater(r.host, (req) => {
+    if (req.method === "POST" && req.url.includes("/vault/grants")) {
+      grantPosts++;
+      if (grantPosts === 1) {
+        // Simulate keeper restart (new box) AND concurrent item rotation on the station before the forced read.
+        r.st.requests[0] = { ...q, box: boxPublic(keeper2) };
+        const prev = r.st.items.get(put.id)!;
+        const { sig: _, ...rest } = prev;
+        r.st.items.set(put.id, sign({ ...rest, version: prev.version + 1 }, TAG.item, r.phone));
+        return Promise.resolve(jsonResponse(409, { error: "keeper restarted", code: "vault_refused" }));
+      }
+    }
+    return undefined;
+  });
+  await fails(r.ask("vault.approve", { request: "r_box", scope: "once" }), "vault_conflict");
+  assert.equal(grantPosts, 1, "no second grant sent with stale plaintext after box change");
+  assert.equal(r.st.grants.length, 0);
+  r.core.close();
 });

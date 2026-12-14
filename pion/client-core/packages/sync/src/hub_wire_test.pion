@@ -3,6 +3,7 @@ import "crypto"
 import "effect"
 import "mesh"
 import "shell"
+import "store"
 
 fn hub_must(ok : Bool, message : String) -> Unit {
   if !ok { panic("Hub streams-v1: " + message) }
@@ -280,6 +281,29 @@ fn FakeHub::stop(self : FakeHub) -> Unit {
   hub_must(self.closed == self.opened, "every opened handle closed")
 }
 
+/// The link's writer held as by a frame the shell has not said it wrote (false where it already is).
+fn hub_hold_writer(link : SharedHubLink) -> Bool {
+  if link.out_busy {
+    return false
+  }
+  link.out_busy = true
+  link.out_seq += 1L
+  true
+}
+
+/// The held writer let go of as the shell's word for its frame would (`out_turn_k`), on a fiber of its own.
+fn hub_release_writer(link : SharedHubLink) -> Unit {
+  let seq = link.out_seq
+  let _ = link.sh.rt.fork_quiet_named("hub-out-ack", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    link.out_turn_k(seq, done)
+  })
+}
+
+/// Whether the writer holds no frame and none waits for it.
+fn hub_writer_free(link : SharedHubLink) -> Bool {
+  !link.out_busy && link.out_head == link.out_q.length() && link.out_cur.is_none()
+}
+
 test "hub wire signed handshake and streamed batch response with WIN" {
   let h = FakeHub::new()
   let streams = h.station.streams()
@@ -461,12 +485,12 @@ test "hub wire downgrades a queued OPEN and its retry after report opt-out" {
   h.request("GET", "/overview", out, headers=[("traceparent", parent)])
   h.handshake()
   let link = match h.pool.link("a") { Some(link) => link; None => panic("missing Hub link") }
-  hub_must(link.outgoing.try_acquire(), "hold the Hub writer")
+  hub_must(hub_hold_writer(link), "hold the Hub writer")
   h.control("{\"type\":\"client.stations.ok\",\"id\":\"s:a\",\"workspace\":\"a\",\"stations\":[{\"station\":\"station\",\"status\":\"online\"}]}")
   hub_must(h.credentials == [false] && h.sent.length() == 0, "the credentialed OPEN is waiting for the writer")
   let _ = dl_call(core, 2, "client.reports", "{\"on\":false}")
   let _ = dl_call(core, 3, "client.reports", "{\"on\":true}")
-  link.outgoing.release()
+  hub_release_writer(link)
   h.drain()
   let check = fn(i : Int) -> Unit {
     hub_must(h.sent[i].kind == HUB_OPEN && base_codec::json_stringify(h.meta(i)).contains(parent.slice(0, 53) + "00"),
@@ -723,13 +747,14 @@ test "hub wire refuses DATA over the receive window before any WIN" {
   h.stop()
 }
 
-test "hub wire whole response stops at 16 MiB including the final chunk" {
+test "hub wire whole response stops at STATION_DECODE_MOST including the final chunk" {
   let h = FakeHub::new()
   let out : Array[effect::Exit[HttpReply]] = []
   h.get("/overview", out)
   h.welcome()
   let piece = Bytes::new(HUB_CHUNK)
-  let chunks = mesh::max_body / piece.length()
+  let chunks = STATION_DECODE_MOST / piece.length()
+  hub_must(chunks * piece.length() == STATION_DECODE_MOST && STATION_DECODE_MOST == 33554432, "32 MiB in whole chunks")
   for last in [true, false] {
     let sid = h.sent[h.sent.length() - 1].sid
     h.frame(hub_test_res(sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
@@ -738,7 +763,7 @@ test "hub wire whole response stops at 16 MiB including the final chunk" {
     }
     if last {
       match out[0] {
-        effect::Exit::Succeeded(reply) => hub_must(reply.body.length() == mesh::max_body, "16 MiB is accepted")
+        effect::Exit::Succeeded(reply) => hub_must(reply.body.length() == STATION_DECODE_MOST, "32 MiB is accepted")
         _ => panic("limit rejected")
       }
       h.get("/overview", out)
@@ -750,6 +775,30 @@ test "hub wire whole response stops at 16 MiB including the final chunk" {
         "one byte over the limit sends OVERFLOW even on FIN")
       hub_must(out.length() == 2 && hub_test_status(out, 1) == -1, "one byte over limit fails")
     }
+  }
+  h.stop()
+}
+
+test "hub wire answer of 18 MiB, past the mesh's 16 MiB, comes whole" {
+  let h = FakeHub::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/threads?archived=0", out)
+  h.welcome()
+  let piece = Bytes::new(HUB_CHUNK)
+  let want = 18 * 1024 * 1024
+  hub_must(want > mesh::max_body && want < STATION_DECODE_MOST, "18 MiB lies between the two bounds")
+  let chunks = want / piece.length()
+  let sid = h.sent[h.sent.length() - 1].sid
+  h.frame(hub_test_res(sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  for i in 0..<chunks {
+    h.frame(hub_test_frame(HUB_DATA, sid, if i == chunks - 1 { HUB_FIN } else { 0 }, piece))
+  }
+  match out[0] {
+    effect::Exit::Succeeded(reply) => hub_must(reply.status == 200 && reply.body.length() == want, "18 MiB is accepted whole")
+    _ => panic("18 MiB rejected")
+  }
+  for i in 0..<h.sent.length() {
+    hub_must(h.sent[i].kind != HUB_RST, "no reset for 18 MiB")
   }
   h.stop()
 }
@@ -2081,27 +2130,37 @@ test "hub wire 30s timeout after slow OPEN releases outgoing write permit for ne
   h.welcome()
   h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
   let link0 = match h.pool.link("a") { Some(l) => l; None => panic("link missing") }
-  hub_must(link0.outgoing.try_acquire(), "reserve outgoing for earlier traffic")
+  hub_must(hub_hold_writer(link0), "reserve outgoing for earlier traffic")
   h.hold_sends = true
   let out : Array[effect::Exit[HttpReply]] = []
   h.get("/slow", out)
   h.rt.advance(24000)
-  link0.outgoing.release()
+  hub_release_writer(link0)
   h.drain()
   hub_must(h.last_open_sid == 2L && h.held_sends.length() == 1, "second OPEN is the unacknowledged write")
   h.rt.advance(6000)
   h.drain()
   hub_must(out.length() == 1 && h.fallback.contains("/slow"), "slow request handed to mesh")
   let old = h.held_sends[0]
+  // (the missed head's probe answered: a healthy socket whose one write was acknowledged late, not let go of)
+  hub_must(j_str(h.text[h.text.length() - 1], "type") == "ping", "the missed head sends a probe at once")
+  for id in h.held_sends.copy() {
+    if id != old { h.sh.answer(id, base_codec::json_obj([])) }
+  }
+  h.held_sends.clear()
+  h.held_sends.push(old)
+  h.drain()
+  h.control("{\"type\":\"pong\",\"id\":\"" + j_str(h.text[h.text.length() - 1], "id") + "\"}")
   h.rt.advance(6000)
   h.hold_sends = false
   h.sh.answer(old, base_codec::json_obj([]))
   h.drain()
+  hub_must(h.closed == 0, "the socket that answered its probe is kept")
   let after : Array[effect::Exit[HttpReply]] = []
   h.get("/after", after)
   let link = match h.pool.link("a") { Some(l) => l; None => panic("link missing") }
-  hub_must(h.last_open_sid == 3L && link.outgoing.available() == 1,
-    "next Hub GET must proceed after delayed write ack: last OPEN=" + h.last_open_sid.to_string() + ", permits=" + link.outgoing.available().to_string())
+  hub_must(h.last_open_sid == 3L && hub_writer_free(link),
+    "next Hub GET must proceed after delayed write ack: last OPEN=" + h.last_open_sid.to_string() + ", permits=" + hub_writer_free(link).to_string())
   h.stop()
 }
 
@@ -2112,12 +2171,12 @@ test "hub wire head received before delayed write ack preserves station 201 resu
   h.welcome()
   h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
   let link0 = match h.pool.link("a") { Some(l) => l; None => panic("link missing") }
-  hub_must(link0.outgoing.try_acquire(), "reserve outgoing for earlier traffic")
+  hub_must(hub_hold_writer(link0), "reserve outgoing for earlier traffic")
   h.hold_sends = true
   let out : Array[effect::Exit[HttpReply]] = []
   h.request("POST", "/jobs", out)
   h.rt.advance(24000)
-  link0.outgoing.release()
+  hub_release_writer(link0)
   h.drain()
   hub_must(h.last_open_sid == 2L && h.held_sends.length() == 1, "second OPEN is the unacknowledged write")
   h.frame(hub_test_res(h.last_open_sid, HUB_FIN, "{\"status\":201,\"headers\":[]}", "ok".to_bytes()))
@@ -2146,7 +2205,7 @@ test "hub wire 30s timeout runs async P2P fallback on caller fiber and delivers 
   let wrap = HubWrappedStation::new(h.pool, "a", "station", fn() { true },
     fn(_f, k) { k(effect::Exit::Succeeded("cred")) }, tr, h.station.mesh_streams, h.station.mesh_events)
   let link0 = match h.pool.link("a") { Some(l) => l; None => panic("link missing") }
-  hub_must(link0.outgoing.try_acquire(), "reserve outgoing for earlier traffic")
+  hub_must(hub_hold_writer(link0), "reserve outgoing for earlier traffic")
   h.hold_sends = true
   let out : Array[effect::Exit[HttpReply]] = []
   let _ = h.rt.fork_quiet_named("caller", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -2154,7 +2213,7 @@ test "hub wire 30s timeout runs async P2P fallback on caller fiber and delivers 
   })
   h.drain()
   h.rt.advance(24000)
-  link0.outgoing.release()
+  hub_release_writer(link0)
   h.drain()
   hub_must(h.last_open_sid == 2L && h.held_sends.length() == 1, "second OPEN is the unacknowledged write")
   h.rt.advance(6000)
@@ -2224,7 +2283,7 @@ test "hub wire cancelled queued POST never emits OPEN when writer and caller wak
   h.welcome()
   h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
   let link = match h.pool.link("a") { Some(l) => l; None => panic("missing link") }
-  hub_must(link.outgoing.try_acquire(), "hold the previous frame's write permit")
+  hub_must(hub_hold_writer(link), "hold the previous frame's write permit")
   let out : Array[effect::Exit[HttpReply]] = []
   let caller = h.rt.fork_quiet_named("pending station POST", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
     (h.station.transport().request_k)("POST", "/drive/mkdir", [], "{\"root\":\"/data\",\"path\":\"demo\"}".to_bytes(), fn(ex) { out.push(ex); done(effect::Exit::Succeeded(())) })
@@ -2232,14 +2291,14 @@ test "hub wire cancelled queued POST never emits OPEN when writer and caller wak
   h.drain()
   hub_must(h.last_open_sid == 1L && out.length() == 0, "POST is parked before the OPEN")
   let _ = h.rt.fork_quiet_named("write ack and caller cancellation", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
-    link.outgoing.release()
+    hub_release_writer(link)
     caller.interrupt()
     done(effect::Exit::Succeeded(()))
   })
   h.drain()
   hub_must(out.length() == 1 && out[0] is effect::Exit::Interrupted, "caller observed cancellation")
-  hub_must(h.last_open_sid == 1L && link.outgoing.available() == 1,
-    "cancelled queued POST must never emit OPEN and must release permit: last_open_sid=" + h.last_open_sid.to_string() + ", permits=" + link.outgoing.available().to_string())
+  hub_must(h.last_open_sid == 1L && hub_writer_free(link),
+    "cancelled queued POST must never emit OPEN and must release permit: last_open_sid=" + h.last_open_sid.to_string() + ", permits=" + hub_writer_free(link).to_string())
   h.stop()
 }
 
@@ -2250,12 +2309,12 @@ test "hub wire network wake before OPEN reaches shell never writes to handle 0 a
   h.welcome()
   h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
   let link = match h.pool.link("a") { Some(l) => l; None => panic("missing link") }
-  hub_must(link.outgoing.try_acquire(), "reserve the preceding write turn")
+  hub_must(hub_hold_writer(link), "reserve the preceding write turn")
   let out : Array[effect::Exit[HttpReply]] = []
   h.get("/drive/list", out)
   let begin = h.calls.length()
   let _ = h.rt.fork_quiet_named("prior write ends", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
-    link.outgoing.release()
+    hub_release_writer(link)
     let _ = h.rt.fork_quiet_named("network event arrives", fn(queue : (effect::Exit[Unit]) -> Unit) -> Unit {
       let _ = h.rt.fork_quiet_named("network changed", fn(wake : (effect::Exit[Unit]) -> Unit) -> Unit {
         h.pool.note_wake(true, true)
@@ -2291,7 +2350,7 @@ test "hub wire cancelled Drive POST before shell handoff never reaches wire" {
   h.welcome()
   h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
   let link = match h.pool.link("a") { Some(l) => l; None => panic("missing link") }
-  hub_must(link.outgoing.try_acquire(), "reserve the preceding write turn")
+  hub_must(hub_hold_writer(link), "reserve the preceding write turn")
   let out : Array[effect::Exit[HttpReply]] = []
   let caller = h.rt.fork_quiet_named("Drive POST", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
     (h.station.transport().request_k)("POST", "/drive/mkdir", [], "{\"root\":\"/data\",\"path\":\"demo\"}".to_bytes(), fn(ex) { out.push(ex); done(effect::Exit::Succeeded(())) })
@@ -2300,7 +2359,7 @@ test "hub wire cancelled Drive POST before shell handoff never reaches wire" {
   let begin = h.calls.length()
   let before : Array[Int] = []
   let _ = h.rt.fork_quiet_named("preceding write ended", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
-    link.outgoing.release()
+    hub_release_writer(link)
     let _ = h.rt.fork_quiet_named("cancel event arrives", fn(queue : (effect::Exit[Unit]) -> Unit) -> Unit {
       let _ = h.rt.fork_quiet_named("cancel the request", fn(stop : (effect::Exit[Unit]) -> Unit) -> Unit {
         let mut submitted = 0
@@ -2603,6 +2662,8 @@ test "review R18 a completed fragmented job reaches the caller without a local c
   review_r18_fragmented_job(true)
 }
 
+/// A WIN the shell acknowledges `ack_second` seconds late. Within `HUB_OUT_STALL_MS` the response completes; past it
+/// the writer's stall lets the socket go (fail-open, `heartbeat_k`), and the request ends once, never left hanging.
 fn review_r19_windowed_response(ack_second : Int) -> Unit {
   let h = FakeHub::new()
   let replies : Array[effect::Exit[HttpReply]] = []
@@ -2651,20 +2712,25 @@ fn review_r19_windowed_response(ack_second : Int) -> Unit {
       }
     }
   }
-  hub_must(hub_test_status(replies, 0) == 200 && sent == 12,
-    "DATA frames=" + sent.to_string() + " granted=" + grants.to_string() + " status=" + hub_test_status(replies, 0).to_string() + " pongs=" + pongs.to_string())
-  match replies[0] {
-    effect::Exit::Succeeded(reply) => hub_must(reply.body.length() == 12 * HUB_CHUNK, "complete response")
-    _ => panic("batch was not delivered")
+  if ack_second * 1000 < HUB_OUT_STALL_MS {
+    hub_must(hub_test_status(replies, 0) == 200 && sent == 12,
+      "DATA frames=" + sent.to_string() + " granted=" + grants.to_string() + " status=" + hub_test_status(replies, 0).to_string() + " pongs=" + pongs.to_string())
+    match replies[0] {
+      effect::Exit::Succeeded(reply) => hub_must(reply.body.length() == 12 * HUB_CHUNK, "complete response")
+      _ => panic("batch was not delivered")
+    }
+  } else {
+    hub_must(h.closed >= 1 && replies.length() == 1 && hub_test_status(replies, 0) == -1,
+      "the stalled write let the socket go and the request ended once: closed=" + h.closed.to_string() + " replies=" + replies.length().to_string())
   }
   h.stop()
 }
 
-test "review R19 response beyond the initial window with the first WIN acknowledged after 59s" {
-  review_r19_windowed_response(59)
+test "review R19 response beyond the initial window with the first WIN acknowledged after 29s" {
+  review_r19_windowed_response(29)
 }
 
-test "review R19 response beyond the initial window with the first WIN acknowledged after 61s" {
+test "review R19 a first WIN never acknowledged within the writer's stall lets the socket go and ends the request once" {
   review_r19_windowed_response(61)
 }
 
@@ -2797,4 +2863,503 @@ test "hub wire: HUB_TOKEN_REFUSED halts infinite keygen/retry loop until auth_ge
   hub_must(grants[0] == 2 && keygens[0] == 2, "auth_gen bump clears refusal and resumes connecting")
   pool.close()
   let _ = rt.run_ready()
+}
+
+// ---- the link's one writer: a FIFO queue of frames made as they leave (`SharedHubLink::enqueue`), W1–W7 ----
+
+fn hub_out_warm() -> (FakeHub, SharedHubLink) {
+  let h = FakeHub::new()
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let link = match h.pool.link("a") { Some(l) => l; None => panic("missing Hub link") }
+  (h, link)
+}
+
+/// The oldest write the mock shell holds answered (false: none held).
+fn hub_out_ack_one(h : FakeHub) -> Bool {
+  if h.held_sends.length() == 0 {
+    return false
+  }
+  let id = h.held_sends[0]
+  let rest : Array[Int64] = []
+  for i in 1..<h.held_sends.length() {
+    rest.push(h.held_sends[i])
+  }
+  h.held_sends.clear()
+  for x in rest {
+    h.held_sends.push(x)
+  }
+  h.sh.answer(id, base_codec::json_obj([]))
+  h.drain()
+  true
+}
+
+fn hub_out_ack_all(h : FakeHub) -> Unit {
+  while hub_out_ack_one(h) {
+    ()
+  }
+}
+
+/// Every probe `ping` sent and not yet answered answered with its `pong`.
+fn hub_out_pong(h : FakeHub, answered : Array[String]) -> Unit {
+  for i in 0..<h.text.length() {
+    let t = h.text[i]
+    if j_str(t, "type") == "ping" && !answered.contains(j_str(t, "id")) {
+      answered.push(j_str(t, "id"))
+      h.control("{\"type\":\"pong\",\"id\":\"" + j_str(t, "id") + "\"}")
+    }
+  }
+}
+
+/// A frame of no stream queued for the writer, counting each time it is told how it ended.
+fn hub_out_counted(link : SharedHubLink, counts : Array[Int]) -> Unit {
+  let i = counts.length()
+  counts.push(0)
+  link.enqueue(HubOut::{
+    make: fn() -> Option[HubFrame] {
+      Some(HubFrame::{ kind: HUB_RST, flags: 0, sid: 900000L + i.to_int64(), payload: hub_number(8L, 2) })
+    },
+    sent: fn(_ : effect::Exit[Unit]) -> Unit { counts[i] += 1 },
+  })
+}
+
+/// Stream IDs on the wire from `from`: every OPEN one more than the one before (none skipped), and no DATA, WIN or RST
+/// of a stream ahead of its OPEN.
+fn hub_out_order(h : FakeHub, from : Int, first : Int64) -> Option[String] {
+  let mut next = first
+  let opened : Array[Int64] = []
+  for i in from..<h.sent.length() {
+    let f = h.sent[i]
+    if f.kind == HUB_OPEN {
+      if f.sid != next {
+        return Some("OPEN " + f.sid.to_string() + " where " + next.to_string() + " was next")
+      }
+      opened.push(f.sid)
+      next += 1L
+    } else if f.sid < 900000L && !opened.contains(f.sid) {
+      return Some("frame kind " + f.kind.to_string() + " of stream " + f.sid.to_string() + " before its OPEN")
+    }
+  }
+  None
+}
+
+fn hub_out_w1(seed : Int) -> Unit {
+  let (h, link) = hub_out_warm()
+  let from = h.sent.length()
+  let first = link.next_sid + 1L
+  let answered : Array[String] = []
+  let rng : Array[Int] = [seed * 7919 + 17]
+  let roll = fn(n : Int) -> Int {
+    rng[0] = (rng[0] * 1103515245 + 12345) % 2147483647
+    if rng[0] < 0 { rng[0] = -rng[0] }
+    rng[0] % n
+  }
+  let tr = h.station.transport()
+  let callers : Array[effect::Fiber[Unit]] = []
+  let outs : Array[Array[effect::Exit[HttpReply]]] = []
+  h.hold_sends = true
+  let log : Array[String] = []
+  for _ in 0..<48 {
+    if link.closed {
+      let texts : Array[String] = []
+      for t in h.text { texts.push(j_str(t, "type") + ":" + j_str(t, "id")) }
+      panic("seed " + seed.to_string() + ": link closed after " + log.join(" ") + " texts " + texts.join(" "))
+    }
+    let r = roll(7)
+    log.push(r.to_string() + "@" + h.rt.now().to_string() + (if link.out_busy { "b" + link.out_since.to_string() } else { "" }) + (if link.suspect { "s" } else { "" }))
+    if r <= 1 && callers.length() < 14 {
+      let out : Array[effect::Exit[HttpReply]] = []
+      outs.push(out)
+      let post = roll(3) == 0
+      let path = (if post { "/jobs?n=" } else { "/chats?n=" }) + callers.length().to_string()
+      let body = if post { Bytes::new(40000 + roll(3) * 30000) } else { Bytes::new(0) }
+      callers.push(h.rt.fork_quiet_named("w1-caller", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        (tr.request_k)(if post { "POST" } else { "GET" }, path, [], body, fn(ex : effect::Exit[HttpReply]) -> Unit {
+          out.push(ex)
+          k(effect::Exit::Succeeded(()))
+        })
+      }))
+    } else if r == 2 && callers.length() > 0 {
+      callers[roll(callers.length())].interrupt()
+    } else if r == 3 {
+      let _ = hub_out_ack_one(h)
+    } else if r == 4 {
+      let sids : Array[Int64] = []
+      for i in from..<h.sent.length() {
+        if h.sent[i].kind == HUB_OPEN { sids.push(h.sent[i].sid) }
+      }
+      if sids.length() > 0 {
+        h.frame(hub_test_res(sids[roll(sids.length())], HUB_FIN, "{\"status\":200,\"headers\":[]}", "ok".to_bytes()))
+      }
+    } else {
+      // (the clock moves a second at a time with nothing held and every probe answered: the socket is healthy)
+      for _ in 0..<(1 + roll(12)) {
+        hub_out_ack_all(h)
+        h.rt.advance(1000)
+        h.drain()
+        hub_out_pong(h, answered)
+      }
+    }
+    h.drain()
+    hub_out_pong(h, answered)
+  }
+  h.hold_sends = false
+  hub_out_ack_all(h)
+  for _ in 0..<40 {
+    h.rt.advance(1000)
+    h.drain()
+    hub_out_pong(h, answered)
+  }
+  match hub_out_order(h, from, first) {
+    Some(why) => panic("seed " + seed.to_string() + ": " + why)
+    None => ()
+  }
+  for i in 0..<outs.length() {
+    hub_must(outs[i].length() == 1, "seed " + seed.to_string() + ": caller " + i.to_string() + " told " + outs[i].length().to_string() + " times")
+  }
+  hub_must(h.closed == 0 && !link.closed && hub_writer_free(link) && link.streams.keys().length() == 0,
+    "seed " + seed.to_string() + ": link kept, writer free, no stream left")
+  h.stop()
+}
+
+test "hub writer W1: OPEN stream IDs leave in order with none skipped, each before its stream's DATA and RST, under random cancels and timeouts" {
+  for seed in 0..<16 {
+    hub_out_w1(seed)
+  }
+}
+
+test "hub writer W2: an OPEN timed out while waiting for the writer never reaches the wire nor takes a stream ID" {
+  let (h, link) = hub_out_warm()
+  let from = h.sent.length()
+  hub_must(hub_hold_writer(link), "hold the writer")
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/w2", out)
+  hub_must(h.sent.length() == from, "the OPEN waits for the writer")
+  h.rt.advance(30000)
+  h.drain()
+  hub_must(out.length() == 1 && h.fallback.contains("/w2") && h.fallback_codes.contains(HUB_TIMEOUT),
+    "the request went on the P2P link as hub_timeout: " + h.fallback_codes.join(","))
+  hub_release_writer(link)
+  h.drain()
+  hub_must(h.sent.length() == from && link.next_sid == 1L, "nothing of it ever reached the wire, no stream ID taken")
+  hub_out_pong(h, [])
+  let after : Array[effect::Exit[HttpReply]] = []
+  h.get("/w2-after", after)
+  hub_must(h.sent.length() == from + 1 && h.sent[from].kind == HUB_OPEN && h.sent[from].sid == 2L,
+    "the next OPEN takes the next stream ID")
+  h.stop()
+}
+
+test "hub writer W3: a frame the shell never acknowledges lets the link go within the stall and one keepalive wake, each queued frame told once" {
+  let (h, link) = hub_out_warm()
+  let streams = h.station.streams()
+  let done : Array[effect::Exit[Unit]] = []
+  let _ = h.rt.fork_quiet_named("w3-read", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (streams.read_k)("GET", "/w3-read", [], Bytes::new(0), fn(_, _) { () }, fn(_) { () }, fn(ex) { done.push(ex); k(ex) })
+  })
+  h.drain()
+  h.frame(hub_test_res(h.last_open_sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  h.hold_sends = true
+  let held_at = h.rt.now()
+  let counts : Array[Int] = []
+  for _ in 0..<3 {
+    hub_out_counted(link, counts)
+  }
+  h.drain()
+  hub_must(h.held_sends.length() == 1 && link.out_busy, "the first frame is held by the shell")
+  let answered : Array[String] = []
+  let out : Array[effect::Exit[HttpReply]] = []
+  let mut closed_at = -1L
+  for second in 1..<60 {
+    h.rt.advance(1000)
+    h.drain()
+    hub_out_pong(h, answered)
+    if second == 26 {
+      h.get("/w3-get", out)
+    }
+    if link.closed && closed_at < 0L {
+      closed_at = h.rt.now()
+    }
+  }
+  hub_must(closed_at >= 0L && closed_at - held_at >= HUB_OUT_STALL_MS.to_int64()
+    && closed_at - held_at <= (HUB_OUT_STALL_MS + HUB_PING_MS).to_int64(),
+    "the link let go within the stall and one keepalive wake: " + (closed_at - held_at).to_string() + " ms")
+  hub_must(counts == [1, 1, 1], "each queued frame told once: " + counts[0].to_string() + "," + counts[1].to_string() + "," + counts[2].to_string())
+  hub_must(done.length() == 1 && done[0] is effect::Exit::Failed(_), "the stream it carried ended")
+  hub_must(out.length() == 1 && h.fallback.contains("/w3-get") && h.fallback_codes.contains("hub_down"),
+    "the idempotent request went on the P2P link as hub_down (hub_unavailable): " + h.fallback_codes.join(","))
+  h.hold_sends = false
+  hub_out_ack_all(h)
+  hub_must(counts == [1, 1, 1] && hub_writer_free(link), "a word after the close told nothing again")
+  h.stop()
+}
+
+test "hub writer W4: a stream uploading with unbounded credit never holds another stream's OPEN or WIN back past one frame a stream" {
+  let (h, link) = hub_out_warm()
+  let streams = h.station.streams()
+  let up_done : Array[effect::Exit[Unit]] = []
+  let _ = h.rt.fork_quiet_named("w4-upload", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (streams.read_k)("POST", "/w4-up", [], Bytes::new(64 * HUB_CHUNK), fn(_, _) { () }, fn(_) { () }, fn(ex) { up_done.push(ex); k(ex) })
+  })
+  h.hold_sends = true
+  h.drain()
+  let up = h.last_open_sid
+  let mut granted = 0
+  // (every DATA the peer saw given back at once: the uploader is never short of credit)
+  let refill = fn() -> Unit {
+    let mut seen = 0
+    for f in h.sent {
+      if f.kind == HUB_DATA && f.sid == up { seen += f.payload.length() }
+    }
+    while granted < seen {
+      let n = if seen - granted > HUB_CHUNK { HUB_CHUNK } else { seen - granted }
+      granted += n
+      h.frame(hub_test_frame(HUB_WIN, up, 0, hub_number(n.to_int64(), 4)))
+    }
+  }
+  for _ in 0..<6 {
+    let _ = hub_out_ack_one(h)
+    refill()
+  }
+  // a GET while the upload streams: its OPEN goes within one frame of each active stream
+  let mark = h.sent.length()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/w4-get", out)
+  let mut open_at = -1
+  for _ in 0..<4 {
+    let _ = hub_out_ack_one(h)
+    refill()
+    for i in mark..<h.sent.length() {
+      if open_at < 0 && h.sent[i].kind == HUB_OPEN { open_at = i - mark }
+    }
+  }
+  hub_must(open_at >= 0 && open_at <= 1, "the OPEN went within the active streams' frames: after " + open_at.to_string())
+  let get = h.last_open_sid
+  // its answer consumed: its WIN goes as soon too
+  h.frame(hub_test_res(get, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(HUB_CHUNK)))
+  let mark2 = h.sent.length()
+  let mut win_at = -1
+  for _ in 0..<4 {
+    let _ = hub_out_ack_one(h)
+    refill()
+    for i in mark2..<h.sent.length() {
+      if win_at < 0 && h.sent[i].kind == HUB_WIN && h.sent[i].sid == get { win_at = i - mark2 }
+    }
+  }
+  hub_must(win_at >= 0 && win_at <= 2, "the WIN went within the active streams' frames: after " + win_at.to_string())
+  h.frame(hub_test_frame(HUB_DATA, get, HUB_FIN, Bytes::new(0)))
+  h.hold_sends = false
+  for _ in 0..<80 {
+    hub_out_ack_all(h)
+    refill()
+  }
+  h.frame(hub_test_res(up, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  hub_must(hub_test_status(out, 0) == 200 && up_done.length() == 1 && up_done[0] is effect::Exit::Succeeded(_), "both streams completed")
+  hub_must(hub_out_order(h, 0, 1L).is_none() && hub_writer_free(link), "order kept, writer free")
+  h.stop()
+}
+
+test "hub writer W5: a stream read as it comes keeps at most one WIN queued and is granted exactly what its WINs said" {
+  let (h, link) = hub_out_warm()
+  let streams = h.station.streams()
+  let done : Array[effect::Exit[Unit]] = []
+  let got : Array[Int] = [0]
+  let _ = h.rt.fork_quiet_named("w5-read", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (streams.read_k)("GET", "/w5", [], Bytes::new(0), fn(_, _) { () }, fn(p) { got[0] += p.length() }, fn(ex) { done.push(ex); k(ex) })
+  })
+  h.drain()
+  let sid = h.last_open_sid
+  h.frame(hub_test_res(sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let st = match link.streams.get(sid) { Some(s) => s; None => panic("stream missing") }
+  let from = h.sent.length()
+  hub_must(hub_hold_writer(link), "hold the writer")
+  for _ in 0..<5 {
+    h.frame(hub_test_frame(HUB_DATA, sid, 0, Bytes::new(1000)))
+    hub_must(link.out_q.length() - link.out_head <= 1, "at most one WIN queued")
+  }
+  hub_must(h.sent.length() == from && link.out_q.length() - link.out_head == 1, "one WIN waits for the writer")
+  hub_release_writer(link)
+  h.drain()
+  hub_must(h.sent.length() == from + 1 && h.sent[from].kind == HUB_WIN && hub_be(h.sent[from].payload, 0, 4) == 5000L,
+    "one WIN gives back all five pieces")
+  for _ in 0..<3 {
+    h.frame(hub_test_frame(HUB_DATA, sid, 0, Bytes::new(700)))
+  }
+  let mut wins = 0L
+  for f in h.sent {
+    if f.kind == HUB_WIN && f.sid == sid { wins += hub_be(f.payload, 0, 4) }
+  }
+  hub_must(wins == 7100L && st.read_granted_total == HUB_WINDOW.to_int64() + wins && got[0] == 7100,
+    "granted " + st.read_granted_total.to_string() + " = window + WINs " + wins.to_string())
+  h.frame(hub_test_frame(HUB_DATA, sid, HUB_FIN, Bytes::new(0)))
+  hub_must(done.length() == 1 && done[0] is effect::Exit::Succeeded(_) && hub_writer_free(link), "stream done, writer free")
+  h.stop()
+}
+
+test "hub writer W6: a link closed with an OPEN, DATA, WIN and RST queued and one frame held tells each once, nothing left running" {
+  let h = FakeHub::new()
+  let (tasks0, _, _, _, _, _) = h.rt.holding()
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let link = match h.pool.link("a") { Some(l) => l; None => panic("missing Hub link") }
+  let streams = h.station.streams()
+  let ends : Array[String] = []
+  let read = fn(method : String, path : String, body : Bytes) -> effect::Fiber[Unit] {
+    let f = h.rt.fork_quiet_named("w6-" + path, fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      (streams.read_k)(method, path, [], body, fn(_, _) { () }, fn(_) { () }, fn(ex) { ends.push(path); k(ex) })
+    })
+    h.drain()
+    f
+  }
+  let _ = read("GET", "/w6-down", Bytes::new(0))
+  let down = h.last_open_sid
+  h.frame(hub_test_res(down, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let reset = read("GET", "/w6-reset", Bytes::new(0))
+  let r_sid = h.last_open_sid
+  h.frame(hub_test_res(r_sid, 0, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let _ = read("POST", "/w6-up", Bytes::new(16 * HUB_CHUNK))
+  let up = h.last_open_sid
+  h.hold_sends = true
+  // a DATA held by the shell, then a WIN, a RST, an OPEN and two frames of no stream queued behind it
+  h.frame(hub_test_frame(HUB_WIN, up, 0, hub_number(HUB_CHUNK.to_int64(), 4)))
+  hub_must(h.held_sends.length() == 1 && h.sent[h.sent.length() - 1].kind == HUB_DATA, "a DATA is held")
+  h.frame(hub_test_frame(HUB_DATA, down, 0, Bytes::new(500)))
+  reset.interrupt()
+  h.drain()
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/w6-open", out)
+  let counts : Array[Int] = []
+  hub_out_counted(link, counts)
+  hub_out_counted(link, counts)
+  hub_must(link.out_q.length() - link.out_head == 5, "WIN, RST, OPEN and two more queued: " + (link.out_q.length() - link.out_head).to_string())
+  link.close(HUB_UNAVAILABLE)
+  h.drain()
+  hub_must(counts == [1, 1], "each frame of no stream told once")
+  hub_must(ends.length() == 3 && out.length() == 1 && h.fallback.contains("/w6-open"), "every stream and the queued request ended once: " + ends.join(","))
+  hub_must(hub_writer_free(link) && link.streams.keys().length() == 0, "writer free, no stream kept")
+  h.hold_sends = false
+  hub_out_ack_all(h)
+  hub_must(counts == [1, 1], "the held write's late word told nothing again")
+  h.stop()
+  h.rt.advance(400000)
+  h.drain()
+  let (tasks1, _, _, _, _, _) = h.rt.holding()
+  hub_must(tasks1 == tasks0, "no fiber left running: " + tasks0.to_string() + " -> " + tasks1.to_string())
+}
+
+test "hub writer W7: a response to an OPEN the shell has not acknowledged lets the writer go on and keeps the link" {
+  let (h, link) = hub_out_warm()
+  h.hold_sends = true
+  let out : Array[effect::Exit[HttpReply]] = []
+  h.get("/w7", out)
+  let sid = h.last_open_sid
+  hub_must(h.held_sends.length() == 1 && link.out_busy, "the OPEN is held by the shell")
+  let stale = h.held_sends[0]
+  h.held_sends.clear()
+  h.hold_sends = false
+  h.frame(hub_test_res(sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", "ok".to_bytes()))
+  hub_must(hub_test_status(out, 0) == 200 && !link.out_busy, "answered, the writer free")
+  let after : Array[effect::Exit[HttpReply]] = []
+  h.get("/w7-after", after)
+  hub_must(h.last_open_sid == sid + 1L, "the next OPEN went at once")
+  h.frame(hub_test_res(sid + 1L, HUB_FIN, "{\"status\":200,\"headers\":[]}", "ok".to_bytes()))
+  let answered : Array[String] = []
+  for _ in 0..<70 {
+    h.rt.advance(1000)
+    h.drain()
+    hub_out_pong(h, answered)
+  }
+  hub_must(hub_test_status(after, 0) == 200 && h.closed == 0 && !link.closed, "the link is kept")
+  h.sh.answer(stale, base_codec::json_obj([]))
+  h.drain()
+  hub_must(hub_writer_free(link) && !link.closed, "the stale word changes nothing")
+  h.stop()
+}
+
+test "hub writer: a frame acknowledged as the stall comes due is not taken as stalled before the writer's next turn" {
+  let (h, link) = hub_out_warm()
+  h.hold_sends = true
+  let counts : Array[Int] = []
+  hub_out_counted(link, counts)
+  h.drain()
+  let due = link.out_since + HUB_OUT_STALL_MS.to_int64()
+  hub_must(link.out_busy && link.out_stalled(due), "a frame held the whole stall is stalled")
+  // (what the shell's word does before the writer yields its turn: the keepalive may wake in that same instant)
+  link.out_written()
+  hub_must(link.out_busy && !link.out_stalled(due) && counts == [1], "the written frame is no longer held while its turn waits")
+  let _ = h.rt.fork_quiet_named("hub-out-ack", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    link.out_turn_k(link.out_seq, done)
+  })
+  h.hold_sends = false
+  hub_out_ack_all(h)
+  hub_must(hub_writer_free(link) && !link.closed && counts == [1], "the writer goes on, the link kept")
+  h.stop()
+}
+
+test "hub model options read only routed profiles, then upsert refreshes the binding at the expected revision" {
+  let h = FakeHub::new(workspace=CH_WS)
+  let core = ch_core(h.rt, ChStation::new())
+  let ov = mm_overview(",\"autoChats\":{\"enabled\":true,\"canEdit\":true}").replace("claude-opus-5-5", "gpt-6.2-astra\",\"gpt-6.3-astra").replace("claude", "codex")
+  ce_send(core, ch_st("st1"), "overview", ov)
+  core.set_hub_connector_pool(Some(h.pool), fn() {})
+  core.hub_connector_changed(CH_WS, true)
+  h.drain()
+  h.control("{\"type\":\"challenge\",\"nonce\":\"nonce\"}")
+  h.control("{\"type\":\"welcome\",\"caps\":[\"streams-v1\",\"connectors\"]}")
+  h.control("{\"type\":\"client.stations.ok\",\"id\":\"s:b\",\"workspace\":\"b\",\"stations\":[]}")
+  h.control("{\"type\":\"client.stations.ok\",\"id\":\"s:" + CH_WS + "\",\"workspace\":\"" + CH_WS + "\",\"stations\":[]}")
+  let target = "\"workspace\":\"" + CH_WS + "\",\"id\":\"bot\""
+  let topic = fn(name : String) { "{\"topic\":\"" + name + "\",\"scope\":\"" + CH_WS + "\",\"station\":\"hub\",\"id\":\"bot\"}" }
+  let reply = fn(rev : String, model : String, route : String, profiles : String) {
+    let request = h.text[h.text.length() - 1]
+    hub_must(j_str(request, "type") == "connect.list", "expected Hub list refresh")
+    let row = "{\"connectId\":\"bot\",\"kind\":\"slack\",\"revision\":" + rev + "," + route +
+    ",\"bind\":{\"runtime\":\"codex\",\"model\":\"" + model + "\",\"effort\":\"medium\",\"profiles\":" + profiles + "}}"
+    h.control("{\"type\":\"connect.list.ok\",\"id\":\"" + j_str(request, "id") + "\",\"connects\":[" + row + "]}")
+  }
+  reply("3", "gpt-6.2-astra", "\"allowlist\":[\"st1\"]", "[]")
+  let page = ch_topic(core, 1, topic("connect"))
+  hub_must(!base_codec::json_stringify(page).contains("hubModels") && j_int64(page, "revision") == 3L, "no model list on open")
+  let choices = ch_topic(core, 2, topic("connectCandidates"))
+  let shown = base_codec::json_stringify(choices)
+  hub_must(shown.contains("gpt-6.2-astra") && shown.contains("gpt-6.3-astra") && !shown.contains("zed"), "model candidates: " + shown)
+  let config = "{\"bind\":{\"runtime\":\"codex\",\"model\":\"gpt-6.3-astra\",\"effort\":\"medium\"}}"
+  let _ = ch_call(core, 3, "connect.hubUpsert", "{" + target + ",\"revision\":3,\"config\":" + config + "}")
+  h.drain()
+  let write = h.text[h.text.length() - 1]
+  hub_must(j_str(write, "type") == "connect.upsert" && j_int64(write, "expectedRev") == 3L &&
+    j_str(write, "connectId") == "bot" && base_codec::json_eq(hub_field(write, "config"), store::station_part_parsed(config)), "binding only")
+  h.control("{\"type\":\"connect.upsert.ok\",\"id\":\"" + j_str(write, "id") + "\",\"revision\":4}")
+  h.drain()
+  reply("4", "gpt-6.3-astra", "\"allowlist\":[\"st1\"]", "[]")
+  let after = ch_topic(core, 4, topic("connect"))
+  let bound = hub_field(hub_field(after, "connect"), "bind")
+  hub_must(j_str(bound, "model") == "gpt-6.3-astra" && j_str(bound, "effort") == "medium" && j_int64(after, "revision") == 4L, "refresh reads the new binding")
+  core.hub_connector_changed(CH_WS, true)
+  h.drain()
+  reply("5", "gpt-6.3-astra", "\"autoStation\":true", "[\"zed\"]")
+  hub_must(base_codec::json_stringify(ch_topic(core, 5, topic("connectCandidates"))).contains("gpt-6.3-astra"), "auto assignment")
+  core.hub_connector_changed(CH_WS, true)
+  h.drain()
+  reply("6", "gpt-6.3-astra", "\"allowlist\":[\"st1\"]", "[\"missing\"]")
+  hub_must(base_codec::json_stringify(ch_topic(core, 6, topic("connectCandidates"))).contains("\"hubModels\":[]"), "account may not be widened")
+  // A second station offers only 6.2 under a different spelling. Keep the connection's own spelling.
+  ch_overview(core, "st2", ov.replace("gpt-6.2-astra\",\"gpt-6.3-astra", "openai/gpt-6.2-astra"))
+  core.hub_connector_changed(CH_WS, true)
+  h.drain()
+  reply("7", "gateway/gpt-6.2-astra", "\"allowlist\":[\"st1\",\"st2\"]", "[]")
+  let offered = present::cj_arr(ch_topic(core, 7, topic("connectCandidates")), "hubModels")
+  hub_must(offered.length() == 2, "aliases must be grouped")
+  for choice in offered {
+    match j_str(choice, "id") {
+      "gateway/gpt-6.2-astra" => hub_must(!j_bool(choice, "partial"), "both stations support the bound model")
+      "gpt-6.3-astra" => hub_must(j_bool(choice, "partial"), "only one station supports the new model")
+      other => panic("unexpected spelling " + other)
+    }
+  }
+  h.stop()
 }

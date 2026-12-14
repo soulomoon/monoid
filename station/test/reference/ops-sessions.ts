@@ -93,7 +93,7 @@ export const sessionOps: Record<string, ReadOp> = {
   transcriptFile: (s, a) => transcriptFile(s, a.key, a.lang),
   widgetState: (s, a) => widgetState(s, a.key, a.path, a.lang),
   sessionPlace: (s, a) => sessionPlace(s, a.key, a.path ?? "", a.lang),
-  threads: (s, a) => threads(s, a.viewer, a.session ?? null, a.lang),
+  threads: (s, a) => threads(s, a.viewer, a.session ?? null, a.lang, a.archived !== false),
   thread: (s, a) => thread(s, a.viewer, a.id, a.lang),
   openJobs: (s, a) => openJobs(s, a.viewer, a.lang, a.chats !== false),
   job: (s, a) => job(s, a.id),

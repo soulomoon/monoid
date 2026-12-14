@@ -24,6 +24,62 @@ pub let DEFERRED_FILES_BY_NS_META_SQL : String = "SELECT CAST(n AS TEXT) AS n, f
 
 pub let DEFERRED_FILES_BY_NS_BASIC_SQL : String = "SELECT CAST(n AS TEXT) AS n, file_id, name, size FROM deferred_files WHERE thread = ? AND n IN (SELECT value FROM json_each(?)) AND resolved_at IS NULL ORDER BY n, ord LIMIT 500"
 
+/// `DEFERRED_FILES_BY_NS_META_SQL` over the numbers of a page lying close together (`tight_range`): one range of the
+/// index (`?3`..`?4`) for every number instead of a probe each, the numbers named (`+n`: no index of its own) kept out
+/// of what the range holds besides them before the limit, so it answers the same rows.
+pub let DEFERRED_FILES_IN_RANGE_META_SQL : String = "SELECT CAST(n AS TEXT) AS n, file_id, name, size, upload_name, width, height FROM deferred_files WHERE thread = ?1 AND n BETWEEN ?3 AND ?4 AND +n IN (SELECT value FROM json_each(?2)) AND resolved_at IS NULL ORDER BY n, ord LIMIT 500"
+
+pub let DEFERRED_FILES_IN_RANGE_BASIC_SQL : String = "SELECT CAST(n AS TEXT) AS n, file_id, name, size FROM deferred_files WHERE thread = ?1 AND n BETWEEN ?3 AND ?4 AND +n IN (SELECT value FROM json_each(?2)) AND resolved_at IS NULL ORDER BY n, ord LIMIT 500"
+
+/// The sidecar proposals of the entries a JSON array names, a probe each.
+pub let ENTRY_PROPOSALS_BY_NS_SQL : String = "SELECT CAST(n AS TEXT) AS n, proposal FROM entry_proposals WHERE thread = ? AND n IN (SELECT value FROM json_each(?))"
+
+/// `ENTRY_PROPOSALS_BY_NS_SQL` over numbers lying close together: one range (`?3`..`?4`), as
+/// `DEFERRED_FILES_IN_RANGE_META_SQL`.
+pub let ENTRY_PROPOSALS_IN_RANGE_SQL : String = "SELECT CAST(n AS TEXT) AS n, proposal FROM entry_proposals WHERE thread = ?1 AND n BETWEEN ?3 AND ?4 AND +n IN (SELECT value FROM json_each(?2))"
+
+/// The least and most of entry numbers `ns`, where they lie close enough together (at most 4 apart for each, as a page's
+/// own entries do, one after another) that one range of an index reads less than a probe for each: both tables read so
+/// are sparse. None where they do not (an edit's target far back), or one is not a number: each is probed then.
+pub fn tight_range(ns : Array[base_codec::Json]) -> Option[(Int64, Int64)] {
+  if ns.length() < 2 {
+    return None
+  }
+  let mut lo = I64_MAX
+  let mut hi = I64_MIN
+  for i in 0..<ns.length() {
+    match ns[i] {
+      base_codec::Json::Num(d, _) => {
+        if !sql_db::double_is_i64_integer(d) {
+          return None
+        }
+        let v = d.to_int64()
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+      }
+      _ => return None
+    }
+  }
+  if hi - lo >= 4L * ns.length().to_int64() {
+    return None
+  }
+  Some((lo, hi))
+}
+
+/// `ids_json(ns)` with the range `tight_range` gives of them (one range then: `in_range`), else alone (`by_ns`).
+fn by_ns_or_range(
+  thread : base_codec::Json,
+  ns : Array[base_codec::Json],
+  by_ns : String,
+  in_range : String,
+) -> (String, Array[base_codec::Json]) {
+  let named = readops_core::ids_json(ns)
+  match tight_range(ns) {
+    Some((lo, hi)) => (in_range, [thread, named, sql_db::int64_to_json(lo), sql_db::int64_to_json(hi)])
+    None => (by_ns, [thread, named])
+  }
+}
+
 pub fn parse_f64(text : String) -> Option[Double] {
   let bs = text.to_bytes()
   let n = bs.length()
@@ -143,6 +199,7 @@ fn int_text(n : Int64) -> base_codec::Json {
 }
 
 struct Paging {
+  revised_after : Option[Int64]
   after : Option[Int64]
   before : Option[Int64]
   from : Option[Int64]
@@ -221,7 +278,8 @@ fn paging(args : base_codec::Json) -> Result[Paging, readops_core::ReadError] {
     Some(_) => true
     None => false
   }
-  Ok(Paging::{ after: after, before: before, from: from, to: to, limit_given: limit_given, limit: limit })
+  let revised_after = read_number("revisedAfter")?
+  Ok(Paging::{ revised_after: revised_after, after: after, before: before, from: from, to: to, limit_given: limit_given, limit: limit })
 }
 
 /// rows.ts `withChange`'s reading of a notice's change: an object whose `was` and `now` are objects.
@@ -335,7 +393,10 @@ fn entry_json(r : Map[String, base_codec::Json], letter_log : Bool) -> Array[(St
   v.push(("authorKind", readops_core::author_kind(readops_core::field(r, "author_kind"))))
   v.push(("author", readops_core::field(r, "author")))
   v.push(("text", readops_core::field(r, "text")))
-  v.push(("attachments", readops_core::json_list(readops_core::field(r, "attachments"), readops_core::parse_attachment)))
+  let attachments = readops_core::field(r, "attachments")
+  let post = !letter_log && !is_edit && (readops_core::field(r, "author_kind") is base_codec::Json::Str("agent")) &&
+  (readops_core::field(r, "letter") is base_codec::Json::Null)
+  v.push(("attachments", if post { readops_core::entry_attachments(attachments) } else { readops_core::json_list(attachments, readops_core::parse_attachment) }))
   v.push(
     (
       "quotes",
@@ -477,21 +538,17 @@ fn entry_views(
         Err(e) => return Err(e)
       }
       if has_df {
-        let has_meta = match readops_core::one(
-          db,
-          "SELECT 1 AS x FROM pragma_table_info('deferred_files') WHERE name = 'upload_name' LIMIT 1",
-          [],
-        ) {
-          Ok(Some(_)) => true
-          Ok(None) => false
-          Err(e) => return Err(e)
+        // (kept by the connection while the schema stays: asked of SQLite once, not at every page)
+        let has_meta = match db.has_column("deferred_files", "upload_name") {
+          Ok(b) => b
+          Err(e) => return Err(readops_core::ReadError::Sql(e))
         }
-        let df_sql = if has_meta {
-          DEFERRED_FILES_BY_NS_META_SQL
+        let (df_sql, df_params) = if has_meta {
+          by_ns_or_range(thread, deferred_ns, DEFERRED_FILES_BY_NS_META_SQL, DEFERRED_FILES_IN_RANGE_META_SQL)
         } else {
-          DEFERRED_FILES_BY_NS_BASIC_SQL
+          by_ns_or_range(thread, deferred_ns, DEFERRED_FILES_BY_NS_BASIC_SQL, DEFERRED_FILES_IN_RANGE_BASIC_SQL)
         }
-        let df_rows = match db.all(df_sql, [thread, readops_core::ids_json(deferred_ns)]) {
+        let df_rows = match db.all(df_sql, df_params) {
           Ok(rs) => rs
           Err(e) => return Err(readops_core::ReadError::Sql(e))
         }
@@ -531,10 +588,8 @@ fn entry_views(
         Err(e) => return Err(e)
       }
       if has_ep {
-        let ep_rows = match db.all(
-          "SELECT CAST(n AS TEXT) AS n, proposal FROM entry_proposals WHERE thread = ? AND n IN (SELECT value FROM json_each(?))",
-          [thread, readops_core::ids_json(missing_ns)],
-        ) {
+        let (ep_sql, ep_params) = by_ns_or_range(thread, missing_ns, ENTRY_PROPOSALS_BY_NS_SQL, ENTRY_PROPOSALS_IN_RANGE_SQL)
+        let ep_rows = match db.all(ep_sql, ep_params) {
           Ok(rs) => rs
           Err(e) => return Err(readops_core::ReadError::Sql(e))
         }
@@ -557,14 +612,9 @@ fn entry_views(
         Err(e) => return Err(e)
       }
       if has_po {
-        let has_info_synced = match readops_core::one(
-          db,
-          "SELECT 1 AS x FROM pragma_table_info('proposal_outcomes') WHERE name = 'info_synced' LIMIT 1",
-          [],
-        ) {
-          Ok(Some(_)) => true
-          Ok(None) => false
-          Err(e) => return Err(e)
+        let has_info_synced = match db.has_column("proposal_outcomes", "info_synced") {
+          Ok(b) => b
+          Err(e) => return Err(readops_core::ReadError::Sql(e))
         }
         let po_sql = if has_info_synced {
           "SELECT CAST(n AS TEXT) AS n, status, project, resolved_by, resolved_at FROM proposal_outcomes WHERE thread = ? AND n IN (SELECT value FROM json_each(?)) AND NOT (status = 'accepted' AND COALESCE(info_synced, 1) = 0)"
@@ -682,7 +732,8 @@ fn entry_views(
       let session = match sessions.get(author) {
         Some(s) => s
         None => {
-          let s = match readops_core::one(db, "SELECT * FROM sessions WHERE key = ?", [base_codec::json_str(author)]) {
+          // (what an agent's entry reads of its session: its runtime and model)
+          let s = match readops_core::one(db, "SELECT runtime, model FROM sessions WHERE key = ?", [base_codec::json_str(author)]) {
             Ok(row) => row
             Err(e) => return Err(e)
           }
@@ -791,7 +842,7 @@ fn entry_views(
 }
 
 fn known_thread(db : sql_db::Db, thread : base_codec::Json) -> Result[Unit, readops_core::ReadError] {
-  match readops_core::one(db, "SELECT * FROM threads WHERE id = ?", [thread]) {
+  match readops_core::one(db, "SELECT 1 AS x FROM threads WHERE id = ?", [thread]) {
     Ok(Some(_)) => Ok(())
     Ok(None) => Err(readops_core::refused_coded(404, "unknown thread " + readops_core::js_text(thread), "station.refused.chat.gone"))
     Err(e) => Err(e)
@@ -819,6 +870,44 @@ fn wrap_add_one(a : Int64) -> Int64 {
   }
 }
 
+// A revision orders corrections independently of n. Drive the join from that range so
+// neither the age of the message nor the length of the log affects a page.
+fn revised_page(
+  db : sql_db::Db,
+  known : readops_core::Known,
+  thread : base_codec::Json,
+  last : base_codec::Json,
+  after : Int64,
+  limit : Int,
+  letters : Bool,
+) -> Result[base_codec::Json, readops_core::ReadError] {
+  let log = if letters { "letters" } else { "entries" }
+  let rows = if readops_core::exists_in(db, "table", "attachment_changes")? {
+    match db.all(
+      "SELECT c.rev, e.* FROM attachment_changes c LEFT JOIN " + log +
+      " e ON e.thread = c.thread AND e.n = c.n WHERE c.thread = ? AND c.letter = ? AND c.rev > CAST(? AS INTEGER) ORDER BY c.rev LIMIT ?",
+      [thread, base_codec::json_int(if letters { 1 } else { 0 }), int_text(after), base_codec::json_int(if limit > 0 && limit < 8 { limit } else { 8 })],
+    ) {
+      Ok(rs) => rs
+      Err(e) => return Err(readops_core::map_sql_err(e))
+    }
+  } else {
+    []
+  }
+  let through = if rows.length() == 0 { base_codec::json_int64(after) } else { readops_core::field(rows[rows.length() - 1], "rev") }
+  // Handover rollback can remove imported rows from a surviving thread. Their
+  // revisions still count against the page limit and advance the cursor.
+  let live : Array[Map[String, base_codec::Json]] = []
+  for row in rows {
+    if !(readops_core::field(row, "n") is base_codec::Json::Null) { live.push(row) }
+  }
+  let views = entry_views(db, known, thread, live, letters)?
+  let page = [("last", last), (log, base_codec::json_arr(views)), ("revisedThrough", through)]
+  let missing = rows.length() - live.length()
+  if missing > 0 { page.push(("revisedMissing", base_codec::json_int(missing))) }
+  Ok(base_codec::json_obj(page))
+}
+
 /// views.ts `entries`.
 pub fn thread_entries(
   db : sql_db::Db,
@@ -843,7 +932,34 @@ pub fn thread_entries(
     Ok(v) => v
     Err(e) => return Err(e)
   }
+  match p.revised_after {
+    Some(after) => return revised_page(db, known, thread, last, after, p.limit, false)
+    None => ()
+  }
   let between = "SELECT * FROM entries WHERE thread = ? AND n >= CAST(? AS INTEGER) AND n <= CAST(? AS INTEGER) ORDER BY n"
+  // Older stations serve the accompanying page. A seq (even null) acknowledges the lookup.
+  let ts = param_of(readops_core::json_val_or_null(args, "params"), "aroundTs").unwrap_or("")
+  if ts != "" {
+    let lookup = "SELECT n FROM entries WHERE thread = ? AND ts = ? AND kind <> 'edit' LIMIT 1"
+    let seq = match readops_core::one(db, lookup, [thread, base_codec::json_str(ts)])? {
+      Some(row) => readops_core::field(row, "n")
+      None => base_codec::json_null()
+    }
+    // Use the exact SQLite integers, including above 2^53. Bound the addition before doing it.
+    let n = sql_db::parse_int64_strict(readops_core::id_key(seq)).unwrap_or(0L)
+    let end_n = sql_db::parse_int64_strict(readops_core::id_key(last)).unwrap_or(0L)
+    if n < 1L || n > end_n {
+      return Ok(base_codec::json_obj([("last", last), ("entries", base_codec::json_arr([])), ("seq", base_codec::json_null())]))
+    }
+    let lo = if n > 50L { n - 50L } else { 1L }
+    let hi = if end_n - n > 49L { n + 49L } else { end_n }
+    let window = match db.all(between, [thread, int_text(lo), int_text(hi)]) {
+      Ok(rs) => rs
+      Err(e) => return Err(readops_core::ReadError::Sql(e))
+    }
+    let views = entry_views(db, known, thread, window, false)?
+    return Ok(base_codec::json_obj([("last", last), ("entries", base_codec::json_arr(views)), ("seq", seq)]))
+  }
   let rows = match (p.after, p.from, p.to) {
     // (`n + 1` wraps at i64::MAX, as a release build's does)
     (Some(a), _, _) => {
@@ -911,6 +1027,10 @@ pub fn thread_letters(
   let last = match max_n(db, "SELECT MAX(n) AS n FROM letters WHERE thread = ?", thread) {
     Ok(v) => v
     Err(e) => return Err(e)
+  }
+  match p.revised_after {
+    Some(after) => return revised_page(db, known, thread, last, after, p.limit, true)
+    None => ()
   }
   let between = "SELECT * FROM letters WHERE thread = ? AND n >= CAST(? AS INTEGER) AND n <= CAST(? AS INTEGER) ORDER BY n"
   let rows = match (p.after, p.from, p.to) {

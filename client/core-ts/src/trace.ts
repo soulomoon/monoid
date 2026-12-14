@@ -67,7 +67,7 @@ export const service = { name: "", os: "", version: "" };
 /// what its host is called where no entry said (a core made with no host's entry before it: a bench, a test). The
 /// still.fail core's are route.ts `TRACES`. A program that names none is `unknown_service`, as OpenTelemetry calls
 /// one, with no `os.type`: never an empty name.
-export type TraceNames = { scope: string; own: string; service?: { name: string; os: string } };
+export type TraceNames = { scope: string; own: string; service?: { name: string; os: string }; resource?: Record<string, string | number | boolean> };
 
 export class Tracer {
   readonly names: TraceNames;
@@ -218,10 +218,18 @@ export class Tracer {
     const name = service.name || this.names.service?.name || "unknown_service";
     const os = service.os || this.names.service?.os || "";
     const version = this.#version || service.version;
+    const extra = this.names.resource ? Object.entries(this.names.resource).map(([k, v]) => attribute(k, v)) : [];
     const body = {
       resourceSpans: [
         {
-          resource: { attributes: [attribute("service.name", name), ...(os !== "" ? [attribute("os.type", os)] : []), ...(version !== "" ? [attribute("service.version", version)] : [])] },
+          resource: {
+            attributes: [
+              attribute("service.name", name),
+              ...(os !== "" ? [attribute("os.type", os)] : []),
+              ...(version !== "" ? [attribute("service.version", version)] : []),
+              ...extra,
+            ],
+          },
           scopeSpans: [{ scope: { name: this.names.scope }, spans }],
         },
       ],

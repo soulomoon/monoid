@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import { handoverFile, keptSendsFile, sessionKey } from "../src/sessions/hub.ts";
+import { CUT_OFF_AT, CUT_OFF_KEPT, CUT_OFF_LAST, CUT_OFF_LED, CUT_OFF_LET_BE } from "../src/store/store.ts";
 import { FakeDriver, Rig, message, settle, testClock } from "./hub-fakes.ts";
 
 test("handOver aborts an in-flight user-message open, drains before beforeFreeze, and the next station delivers it", async () => {
@@ -267,8 +268,76 @@ test("missing handover.json during launcher handover resumes cut-off turns inste
 
     assert.equal(claude.count(), 0, "unexpected crash restart does not auto-spawn agent");
     assert.equal(next.interruptedIn({ workspace: "", home: true }).count, 1, "crash restart records interrupted session");
-
+    const item = next.interruptedIn({ workspace: "", home: true }).items[0]!;
+    assert.equal(typeof item.at, "number", "says when it was cut off");
     await next.shutdown();
+
+    // A second restart before anyone took it up still offers it (kept in the store, not in memory alone).
+    const again = first.newHub({
+      chats: (id) => (id === "cl" ? first.chat : undefined),
+      drivers: [claude, new FakeDriver("codex")],
+      internal: false,
+      handedOver: () => false,
+    });
+    await again.takeUp();
+    again.recover();
+    await settle();
+    assert.equal(claude.count(), 0, "a second restart does not auto-spawn it either");
+    assert.deepEqual(again.interruptedIn({ workspace: "", home: true }).items.map((i) => i.key), [item.key], "still offered after a second restart");
+    assert.equal(again.dismissInterrupted({ workspace: "", home: true }, [item.key]), 1);
+    await again.shutdown();
+
+    // Let be: a restart after does not offer it again.
+    const third = first.newHub({
+      chats: (id) => (id === "cl" ? first.chat : undefined),
+      drivers: [claude, new FakeDriver("codex")],
+      internal: false,
+      handedOver: () => false,
+    });
+    await third.takeUp();
+    third.recover();
+    await settle();
+    assert.equal(third.interruptedIn({ workspace: "", home: true }).count, 0, "let be stays let be");
+    await third.shutdown();
     await first.close();
   }
+});
+
+test("the store's cut-off statements are one text with the Pion station's", () => {
+  const pion = readFileSync(new URL("../../pion/station-host/host_sessions/src/cut_off_kept.pion", import.meta.url), "utf8");
+  for (const sql of [CUT_OFF_KEPT, CUT_OFF_AT, CUT_OFF_LAST, CUT_OFF_LED, CUT_OFF_LET_BE]) assert.ok(pion.includes(JSON.stringify(sql)), sql);
+});
+
+test("fifty chats a restart cut off: the overview says the first 20, GET /interrupted all 50 in the same order, each taken up or let be alone", async () => {
+  const first = new Rig();
+  for (let i = 0; i < 50; i++) await first.accept(message({ text: `<@UBOT> chat ${i}` }));
+  await settle();
+  await first.hub.shutdown();
+  const claude = new FakeDriver("claude");
+  const next = first.newHub({ chats: (id) => (id === "cl" ? first.chat : undefined), drivers: [claude, new FakeDriver("codex")], internal: false, handedOver: () => false });
+  await next.takeUp();
+  next.recover();
+  await settle();
+  const viewer = { workspace: "", home: true };
+  assert.equal(claude.count(), 0, "none started again by itself");
+  const shown = next.interruptedIn(viewer);
+  assert.equal(shown.count, 50);
+  assert.equal(shown.items.length, 20, "the overview says the first 20");
+  const all = next.interruptedIn(viewer, Infinity);
+  assert.equal(all.count, 50);
+  const keys = all.items.map((i) => i.key);
+  assert.equal(new Set(keys).size, 50, "each once");
+  assert.deepEqual(keys.slice(0, 20), shown.items.map((i) => i.key), "in the overview's order");
+  assert.deepEqual(next.interruptedIn(viewer, Infinity).items.map((i) => i.key), keys, "the same order read again");
+  // (the station's own chats: none of another workspace's viewer, as the overview's)
+  assert.deepEqual(next.interruptedIn({ workspace: "w2", home: false }, Infinity), { count: 0, items: [] });
+  // (the 50th let be alone: the other 49 still offered, in their order)
+  assert.equal(next.dismissInterrupted(viewer, [keys[49]!]), 1);
+  assert.deepEqual(next.interruptedIn(viewer, Infinity).items.map((i) => i.key), keys.slice(0, 49));
+  // (the 25th taken up alone: the 48 others still offered)
+  assert.equal(next.resumeInterrupted(viewer, [keys[24]!]), 1);
+  await settle();
+  assert.deepEqual(next.interruptedIn(viewer, Infinity).items.map((i) => i.key), [...keys.slice(0, 24), ...keys.slice(25, 49)]);
+  await next.shutdown();
+  await first.close();
 });

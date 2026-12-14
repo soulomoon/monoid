@@ -3,6 +3,7 @@ import "host_runtime"
 import "net"
 import "pieces"
 import "proc"
+import "station_common"
 
 extern "C" fn host_runner_connect(path : Ptr, pid : Int) -> Int
 extern "C" fn host_runner_write(fd : Int, line : Ptr, length : Int64) -> Int
@@ -16,26 +17,37 @@ struct RunnerSocket {
   fd : Int
   reactor : host_runtime::Reactor[Int]
   parts : pieces::Pieces
-  queue : Array[AgentOutput]
+  queue : station_common::FifoQueue[AgentOutput]
   // Where its stdout stood as it was first handed on (-1: none yet), and how much of it was taken in since, whole lines
   // alone: what is acknowledged, so a process taking the runner up after this one reads on from a line's start and
   // nothing handed on and not taken in yet is lost (runner.ts `data`, which acknowledges a line once it is done).
   mut out_from : Int64
   mut taken : Int64
   mut err : Int64
+  // Where of stdout what a crash reads again begins, told with each ack (-1: not told, all acknowledged may go): a
+  // Codex app-server's, the earliest turn running on it (codex.ts `keepFrom`). `kept`: what the runner said it kept as
+  // this process attached (-1: nothing).
+  mut keep : Int64
+  mut kept : Int64
+}
+
+// Where its stdout's next line to take in begins (-1: none handed on yet).
+fn RunnerSocket::at(self : RunnerSocket) -> Int64 {
+  if self.out_from < 0L { -1L } else { self.out_from + self.taken }
 }
 
 // `n` more bytes of its stdout, whole lines, taken in: acknowledged (with what of stderr came).
 fn RunnerSocket::consumed(self : RunnerSocket, n : Int64) -> Unit {
   if n <= 0L || self.out_from < 0L { return }
   self.taken = self.taken + n
-  let _ = self.send(runner_ack(self.out_from, self.taken, self.err))
+  let _ = self.send(runner_ack(self.out_from, self.taken, self.err, keep=self.keep))
 }
 
 // The acknowledgement of what came: stdout where its whole lines taken in stand (none handed on yet: 0, which the runner
-// keeps the greater of, native/runner `ack`), stderr all that came.
-fn runner_ack(out_from : Int64, taken : Int64, err : Int64) -> String {
-  RunnerAck::{op:"ack",out:if out_from < 0L { 0L } else { out_from+taken },err:err}.to_json()+"\n"
+// keeps the greater of, native/runner `ack`), stderr all that came, and where what a crash reads again begins (`keep`).
+fn runner_ack(out_from : Int64, taken : Int64, err : Int64, keep~ : Int64 = -1L) -> String {
+  let ack = RunnerAck::{op:"ack",out:if out_from < 0L { 0L } else { out_from+taken },err:err}.to_json_value()
+  match ack { Obj(fields) if keep >= 0L => { base_codec::json_obj_set(fields,"keep",base_codec::json_int64(keep)); base_codec::json_stringify(base_codec::json_obj(fields))+"\n" }; _ => base_codec::json_stringify(ack)+"\n" }
 }
 
 fn RunnerSocket::send(self : RunnerSocket, line : String) -> Result[Unit,String] {
@@ -91,7 +103,7 @@ fn runner_link(w : World, socket : String, pid : Int, stop : host_runtime::Cance
   if fd < 0 { return Err("cannot connect to agent runner") }
   let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,stop)
   let reactor = match opened { Ok(r) => r; Err(e) => { tcp_close(w,fd); return Err(e) } }
-  let link = RunnerSocket::{pid:pid,exit_handle:host_runner_exit_handle(fd),fd:fd,reactor:reactor,parts:pieces::Pieces::new(),queue:[],out_from:-1L,taken:0L,err:0L}
+  let link = RunnerSocket::{pid:pid,exit_handle:host_runner_exit_handle(fd),fd:fd,reactor:reactor,parts:pieces::Pieces::new(),queue:station_common::FifoQueue::new(),out_from:-1L,taken:0L,err:0L,keep:-1L,kept:-1L}
   if !reactor.add(w,fd,1,net::EV_READ) || link.send(RunnerCommand::{op:"attach",signal:None,group:None}.to_json()+"\n").is_err() { let _ = link.close(w); return Err("cannot attach to agent runner") }
   Ok(link)
 }
@@ -99,6 +111,17 @@ fn runner_link(w : World, socket : String, pid : Int, stop : host_runtime::Cance
 fn RunnerSocket::frame(self : RunnerSocket, raw : Bytes) -> Result[Unit,String] {
   let frame = RunnerFrame::from_json(raw.to_string())?
   if frame.op == "exit" { self.queue.push(Closed); return Ok(()) }
+  // (where it hands stdout on from, and what the station before said it keeps: native/runner `push`)
+  if frame.op == "attached" {
+    match base_codec::json_parse(raw.to_string()) {
+      Ok(j) => {
+        match prop(j,"out") { Num(n,_) if n >= 0.0 && self.out_from < 0L => self.out_from = n.to_int64(); _ => () }
+        match prop(j,"keep") { Num(n,_) if n >= 0.0 => self.kept = n.to_int64(); _ => () }
+      }
+      Err(_) => ()
+    }
+    return Ok(())
+  }
   if frame.op != "out" { return Ok(()) }
   let bytes = match base_codec::base64_decode_strict(frame.data.unwrap_or("")) { Some(b) => b; None => return Err("invalid runner output") }
   let at = frame.at.unwrap_or(-1L)
@@ -109,7 +132,7 @@ fn RunnerSocket::frame(self : RunnerSocket, raw : Bytes) -> Result[Unit,String] 
       self.err = at+bytes.length().to_int64()
       self.queue.push(ErrorStream(bytes))
       // (stderr acknowledged as it comes, so a process taking the runner up after this one is not given it again)
-      return self.send(runner_ack(self.out_from, self.taken, self.err))
+      return self.send(runner_ack(self.out_from, self.taken, self.err, keep=self.keep))
     }
     _ => return Err("unknown runner stream")
   }
@@ -117,7 +140,7 @@ fn RunnerSocket::frame(self : RunnerSocket, raw : Bytes) -> Result[Unit,String] 
 }
 
 fn RunnerSocket::read(self : RunnerSocket, w : World) -> Result[AgentOutput,String] {
-  while self.queue.length() == 0 {
+  while self.queue.is_empty() {
     for ev in self.reactor.wait(w,50)? {
       match ev {
         Cancelled => return Err("agent stopped")
@@ -133,10 +156,7 @@ fn RunnerSocket::read(self : RunnerSocket, w : World) -> Result[AgentOutput,Stri
       }
     }
   }
-  let first=self.queue[0]
-  for i in 1..<self.queue.length() { self.queue[i-1]=self.queue[i] }
-  let _=self.queue.pop()
-  Ok(first)
+  match self.queue.pop() { Some(first) => Ok(first); None => Ok(Idle) }
 }
 
 // Let go of the runner, its agent left running (the station stops: the next process takes it up).

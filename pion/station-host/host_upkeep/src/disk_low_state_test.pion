@@ -1,0 +1,159 @@
+import "base_codec"
+import "station_ops"
+import "station_sys"
+
+fn dls_tmp_dir(tag : String) -> (String, String) {
+  let parent = station_sys::tmpdir()
+  let dir = parent + "/sf-disk-low-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir tmp data dir")
+  (parent, dir)
+}
+
+test "disk_low_state persists across restart/crash with 0600 mode and clears on Ok" {
+  let (parent, data) = dls_tmp_dir("restart")
+  let marker = data + "/run/" + DISK_LOW_STATE_FILE
+
+  // Clean start: not paused, clearing absent marker returns Ok(false).
+  let s1 = DiskLowPersist::load(data)
+  debug_assert(!s1.is_paused(), "clean start is not paused")
+  debug_assert(write_disk_low_paused(data, false) == Ok(false), "clearing absent marker returns Ok(false)")
+
+  // Low transitions to paused and writes 0600 run/disk-low.json.
+  debug_assert(s1.step(Some(station_ops::DiskTier::Low)), "Low enters paused")
+  debug_assert(s1.persisted, "Low persists marker")
+  debug_assert(read_disk_low_paused(data), "marker readable as paused=true")
+  debug_assert(write_disk_low_paused(data, true) == Ok(false), "repeat pause write returns Ok(false)")
+  if station_sys::os_name() != "win32" {
+    match station_sys::lstat_raw(marker) {
+      Some(st_raw) => {
+        let parts = st_raw.split("|")
+        debug_assert(parts.length() >= 7 && parts[6] == "384", "disk-low.json mode must be 0600 (384), got " + st_raw)
+      }
+      None => debug_assert(false, "disk-low.json must exist")
+    }
+  }
+
+  // Fresh instance after restart/crash starts paused and holds across Soft.
+  let s2 = DiskLowPersist::load(data)
+  debug_assert(s2.is_paused(), "new instance starts paused from disk")
+  debug_assert(s2.step(Some(station_ops::DiskTier::Soft)), "Soft holds pause after restart")
+  debug_assert(read_disk_low_paused(data), "marker still present in Soft band")
+
+  // Ok clears pause and unlinks marker; subsequent reload starts unpaused.
+  debug_assert(!s2.step(Some(station_ops::DiskTier::Ok)), "Ok clears pause")
+  debug_assert(!s2.persisted, "persisted cleared on Ok")
+  debug_assert(!read_disk_low_paused(data), "marker removed on Ok")
+  debug_assert(station_sys::lstat_raw(marker).is_none(), "disk-low.json unlinked")
+  let s3 = DiskLowPersist::load(data)
+  debug_assert(!s3.is_paused(), "reload after Ok starts unpaused")
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "disk_low_state synchronizes pause and recovery across subsystems in same process" {
+  let (parent, data) = dls_tmp_dir("sync")
+  let a = DiskLowPersist::load(data)
+  let b = DiskLowPersist::load(data)
+  debug_assert(!a.is_paused() && !b.is_paused(), "both start unpaused")
+
+  // Subsystem A hits Low and persists marker.
+  debug_assert(a.step(Some(station_ops::DiskTier::Low)), "A enters Low")
+  // Subsystem B was unpaused; stepping in Soft picks up persisted pause from disk.
+  debug_assert(b.step(Some(station_ops::DiskTier::Soft)), "B picks up pause in Soft band")
+  debug_assert(b.is_paused() && b.persisted, "B tracks persisted pause")
+
+  // Either subsystem seeing Ok clears marker and recovers.
+  debug_assert(!b.step(Some(station_ops::DiskTier::Ok)), "B clears pause on Ok")
+  debug_assert(station_sys::lstat_raw(data + "/run/" + DISK_LOW_STATE_FILE).is_none(), "marker removed on Ok")
+  debug_assert(!a.step(Some(station_ops::DiskTier::Ok)), "A also clears on Ok")
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "disk_low_state rejects symlink and corrupt JSON safely" {
+  let (parent, data) = dls_tmp_dir("sec")
+  let run = data + "/run"
+  debug_assert(station_sys::mkdir_p(run), "mkdir run")
+  let marker = run + "/" + DISK_LOW_STATE_FILE
+
+  // Corrupt JSON -> read returns false; writing paused repairs atomically.
+  debug_assert(station_sys::write_file_atomic(marker, "{corrupt".to_bytes(), mode=384), "seed corrupt json")
+  debug_assert(!read_disk_low_paused(data), "corrupt JSON reads false")
+  debug_assert(write_disk_low_paused(data, true) == Ok(true), "valid write replaces corrupt file")
+  debug_assert(read_disk_low_paused(data), "repaired marker reads true")
+  debug_assert(write_disk_low_paused(data, false) == Ok(true), "clear removes marker")
+
+  // Symlink run/disk-low.json -> read returns false AND write refuses to overwrite target.
+  if station_sys::os_name() != "win32" {
+    let victim = data + "/victim.json"
+    debug_assert(station_sys::write_file_atomic(victim, "{\"paused\":true}\n".to_bytes(), mode=384), "seed victim")
+    debug_assert(station_sys::symlink(victim, marker), "symlink marker -> victim")
+    debug_assert(!read_disk_low_paused(data), "symlink marker must read false")
+    debug_assert(write_disk_low_paused(data, true).is_err(), "write must refuse symlink marker")
+    let victim_after = match station_sys::read_file_strict(victim) {
+      Ok(b) => b.to_string()
+      Err(_) => panic("victim missing")
+    }
+    debug_assert(victim_after == "{\"paused\":true}\n", "victim target untouched")
+    let _ = station_sys::unlink(marker)
+  }
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "disk_low_state distinguishes write failure from no-op and self-heals on next Soft tick" {
+  let (parent, data) = dls_tmp_dir("heal")
+  let run = data + "/run"
+
+  // Platform-universal write failure: blocking file at <data>/run.
+  debug_assert(station_sys::write_file_atomic(run, "blocker".to_bytes(), mode=384), "seed run blocker")
+  debug_assert(write_disk_low_paused(data, true).is_err(), "write returns Err when run is blocked")
+  let st = DiskLowPersist::load(data)
+  debug_assert(st.step(Some(station_ops::DiskTier::Low)), "Low pauses in memory even when write fails")
+  debug_assert(!st.persisted, "persisted stays false after write Err")
+  debug_assert(station_sys::unlink(run), "remove run blocker")
+  debug_assert(st.step(Some(station_ops::DiskTier::Soft)), "Soft keeps pause and retries write")
+  debug_assert(st.persisted && read_disk_low_paused(data), "marker self-healed on Soft tick")
+  debug_assert(!st.step(Some(station_ops::DiskTier::Ok)), "Ok clears after heal")
+
+  // Non-root POSIX read-only run/ directory (chmod 0555) write failure & self-heal.
+  if station_sys::os_name() != "win32" && station_sys::geteuid() != 0 {
+    debug_assert(station_sys::mkdir_p(run), "ensure run dir")
+    debug_assert(station_sys::chmod(run, 365), "chmod 0555 run")
+    debug_assert(write_disk_low_paused(data, true).is_err(), "read-only run returns Err")
+    let ro = DiskLowPersist::load(data)
+    debug_assert(ro.step(Some(station_ops::DiskTier::Low)), "Low pauses in memory under read-only run")
+    debug_assert(!ro.persisted, "persisted remains false under read-only run")
+    debug_assert(station_sys::chmod(run, 448), "restore 0700 run")
+    debug_assert(ro.step(Some(station_ops::DiskTier::Soft)), "Soft retries persist once writable")
+    debug_assert(ro.persisted && read_disk_low_paused(data), "marker persisted on Soft after chmod restore")
+  }
+
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "CopiesHandle startup and disk_low_now honor persisted run/disk-low.json" {
+  let (parent, data) = dls_tmp_dir("copies")
+  debug_assert(write_disk_low_paused(data, true) == Ok(true), "pre-seed disk-low.json")
+  debug_assert(copies_initial_disk_low(data) == 1, "CopiesHandle::start initializes disk_low=1 from marker")
+
+  let h = rmp3_handle(data)
+  h.disk_low.store(copies_initial_disk_low(data))
+  debug_assert(h.disk_low.load() == 1, "handle starts paused")
+  debug_assert(disk_low_now_with(data, h, Some(station_ops::DiskTier::Soft)), "Soft keeps CopiesHandle paused")
+  debug_assert(h.woken.load() == 0, "no spurious peer hello when staying paused")
+  debug_assert(read_disk_low_paused(data), "marker kept during Soft")
+
+  // Ok clears CopiesHandle pause, removes marker, and wakes peers.
+  debug_assert(!disk_low_now_with(data, h, Some(station_ops::DiskTier::Ok)), "Ok clears CopiesHandle pause")
+  debug_assert(h.disk_low.load() == 0, "disk_low cleared to 0")
+  debug_assert(h.woken.load() == 1, "recovery wakes copies loop")
+  debug_assert(!read_disk_low_paused(data), "marker removed on Ok")
+
+  // Cross-subsystem pickup: another subsystem writes marker; unpaused CopiesHandle picks it up on Soft.
+  debug_assert(write_disk_low_paused(data, true) == Ok(true), "other subsystem writes marker")
+  debug_assert(disk_low_now_with(data, h, Some(station_ops::DiskTier::Soft)), "CopiesHandle picks up persisted pause on Soft")
+  debug_assert(h.disk_low.load() == 1, "disk_low updated to 1")
+
+  let _ = remove_tree_under_root(parent, data)
+}

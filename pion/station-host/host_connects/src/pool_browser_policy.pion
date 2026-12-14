@@ -1,0 +1,160 @@
+// Chromium's Fetch interception for pool sign-in pages and workers.
+import "base_codec"
+import "station_common"
+
+let POOL_POLICY_PARALLEL : Int = 48
+let POOL_POLICY_BODY_MOST : Int = 8 * 1024 * 1024
+let POOL_POLICY_BASE64_MOST : Int = ((POOL_POLICY_BODY_MOST + 2) / 3) * 4
+
+struct PoolPolicyRequest {
+  session : String
+  request : String
+  body : Option[Array[(String,base_codec::Json)]]
+}
+
+struct PoolPolicies {
+  active : Map[Int,PoolPolicyRequest]
+  waiting : Map[Int,PoolPolicyRequest]
+  mut head : Int
+  mut tail : Int
+}
+
+fn PoolPolicies::new() -> PoolPolicies {
+  PoolPolicies::{active:Map::new(),waiting:Map::new(),head:0,tail:0}
+}
+
+fn pool_fetch_patterns() -> base_codec::Json {
+  let patterns = [base_codec::json_obj([input_word("urlPattern","*")])]
+  // Chromium reports dedicated and shared workers as Other on the parent session.
+  for kind in ["Document","Other"] {
+    patterns.push(base_codec::json_obj([input_word("urlPattern","*"),input_word("requestStage","Response"),input_word("resourceType",kind)]))
+  }
+  base_codec::json_arr(patterns)
+}
+
+fn pool_fetch_destination(args : base_codec::Json) -> Option[String] {
+  let request = base_codec::json_get(args,"request").unwrap_or(base_codec::json_null())
+  if let Some(Obj(fields)) = base_codec::json_get(request,"headers") {
+    for pair in fields {
+      if station_common::ascii_lower(pair.0) == "sec-fetch-dest" {
+        if let Str(raw) = pair.1 { return Some(station_common::ascii_lower(raw)) }
+      }
+    }
+  }
+  None
+}
+
+fn pool_policy_destination(destination : Option[String]) -> Bool {
+  ["document","iframe","worker","sharedworker","serviceworker"].contains(destination.unwrap_or(""))
+}
+
+fn pool_response_policy(args : base_codec::Json, params : Array[(String,base_codec::Json)]) -> Unit {
+  if base_codec::json_get(args,"responseErrorReason").is_some() { return }
+  let status = match station_common::json_int_field(args,"responseStatusCode") { Some(code) => code; None => return }
+  let headers = match base_codec::json_get(args,"responseHeaders") { Some(Arr(rows)) => rows; _ => return }
+  let destination = pool_fetch_destination(args)
+  let kind = tab_string(args,"resourceType")
+  let mut protect = kind == "Document" || pool_policy_destination(destination)
+  let amended : Array[base_codec::Json] = []
+  for header in headers {
+    let name = station_common::ascii_lower(tab_string(header,"name"))
+    if status >= 300 && status < 400 && name == "location" { return }
+    if destination.is_none() && kind == "Other" && name == "content-type" && station_common::ascii_lower(tab_string(header,"value")).contains("javascript") {
+      protect = true
+    }
+    if !["content-length","content-encoding","transfer-encoding"].contains(name) { amended.push(header) }
+  }
+  if !protect { return }
+  // WebSocket handshakes bypass Fetch. Blink applies the additional policy in pages and workers.
+  // Secure WebSockets remain enabled. Destination IP checks and DNS pinning need egress enforcement.
+  amended.push(base_codec::json_obj([input_word("name","Content-Security-Policy"),input_word("value","connect-src https: wss: data: blob:")]))
+  params.push(("responseCode",base_codec::json_int(status)))
+  // HTTP/2 has no reason phrase. Chromium rejects an explicit empty phrase.
+  let phrase = tab_string(args,"responseStatusText")
+  if phrase != "" { params.push(input_word("responsePhrase",phrase)) }
+  params.push(("responseHeaders",base_codec::json_arr(amended)))
+}
+
+fn PoolChrome::policy_send(self : PoolChrome, session : String, method : String, fields : Array[(String,base_codec::Json)]) -> Bool {
+  self.next += 1
+  chrome_cdp_write(self.socket,method,base_codec::json_obj(fields),self.next,session)
+}
+
+fn PoolChrome::policy_fail(self : PoolChrome, pending : PoolPolicyRequest) -> Unit {
+  let _ = self.policy_send(pending.session,"Fetch.failRequest",[input_word("requestId",pending.request),input_word("errorReason","BlockedByClient")])
+}
+
+fn PoolChrome::policy_drain(self : PoolChrome) -> Unit {
+  let state = self.policies
+  while state.active.length() < POOL_POLICY_PARALLEL && state.head < state.tail {
+    let queued = state.waiting.get(state.head)
+    state.waiting.remove(state.head)
+    state.head += 1
+    if let Some(pending) = queued {
+      if self.sessions.contains(pending.session) {
+        if self.policy_send(pending.session,"Fetch.getResponseBody",[input_word("requestId",pending.request)]) {
+          state.active.set(self.next,pending)
+        } else { self.policy_fail(pending) }
+      }
+    }
+  }
+}
+
+fn PoolChrome::policy_body(self : PoolChrome, pending : PoolPolicyRequest, fields : Array[(String,base_codec::Json)], result : base_codec::Json) -> Unit {
+  let body = match station_common::json_str_field(result,"body") { Some(value) => value; None => { self.policy_fail(pending); return } }
+  let bytes = if station_common::json_bool_field(result,"base64Encoded").unwrap_or(false) {
+    if body.length() > POOL_POLICY_BASE64_MOST { None } else { base_codec::base64_decode(body) }
+  } else { Some(body.to_bytes()) }
+  if let Some(decoded) = bytes {
+    if decoded.length() <= POOL_POLICY_BODY_MOST {
+      // Fulfill with the decoded original body so Chromium reparses the amended CSP.
+      fields.push(input_word("body",base_codec::base64_encode(decoded)))
+      if self.policy_send(pending.session,"Fetch.fulfillRequest",fields) {
+        self.policies.active.set(self.next,PoolPolicyRequest::{session:pending.session,request:pending.request,body:None})
+        return
+      }
+    }
+  }
+  self.policy_fail(pending)
+}
+
+fn PoolChrome::paused(self : PoolChrome, doc : base_codec::Json) -> Bool {
+  if let Some(id) = station_common::json_int_field(doc,"id") {
+    if let Some(pending) = self.policies.active.get(id) {
+      self.policies.active.remove(id)
+      if self.sessions.contains(pending.session) {
+        if base_codec::json_get(doc,"error").is_some() { self.policy_fail(pending) }
+        else if let Some(fields) = pending.body {
+          self.policy_body(pending,fields,base_codec::json_get(doc,"result").unwrap_or(base_codec::json_null()))
+        }
+      }
+      self.policy_drain()
+      return true
+    }
+  }
+  if tab_string(doc,"method") != "Fetch.requestPaused" { return false }
+  let sid = tab_string(doc,"sessionId")
+  if !self.sessions.contains(sid) { return true }
+  let args = base_codec::json_get(doc,"params").unwrap_or(base_codec::json_null())
+  let request = tab_string(args,"requestId")
+  let params = [input_word("requestId",request)]
+  if base_codec::json_get(args,"responseStatusCode").is_some() || base_codec::json_get(args,"responseErrorReason").is_some() {
+    pool_response_policy(args,params)
+    if params.length() == 1 { let _ = self.policy_send(sid,"Fetch.continueResponse",params) }
+    else {
+      let state = self.policies
+      state.waiting.set(state.tail,PoolPolicyRequest::{session:sid,request,body:Some(params)})
+      state.tail += 1
+      self.policy_drain()
+    }
+    return true
+  }
+  let raw = tab_string(base_codec::json_get(args,"request").unwrap_or(base_codec::json_null()),"url")
+  let allowed = pool_request_allowed(raw,self.port) && (!raw.starts_with("http:") || tab_string(args,"resourceType") == "Document")
+  if allowed {
+    if raw.starts_with("http:") { self.life.note_asked(raw) }
+    if pool_policy_destination(pool_fetch_destination(args)) { params.push(("interceptResponse",base_codec::json_bool(true))) }
+  } else { params.push(input_word("errorReason","BlockedByClient")) }
+  let _ = self.policy_send(sid,if allowed { "Fetch.continueRequest" } else { "Fetch.failRequest" },params)
+  true
+}

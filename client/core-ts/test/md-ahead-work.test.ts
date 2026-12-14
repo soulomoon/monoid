@@ -4,7 +4,8 @@ import { test } from "node:test";
 import type { Data } from "../src/data.ts";
 import { MdAhead } from "../src/md-ahead.ts";
 import { Effect } from "effect";
-import { MD_READING, mdKey, parse } from "../src/markdown.ts";
+import { MD_READING, mdKey, olderMdKeys, parse } from "../src/markdown.ts";
+import type { StepCtx, Task } from "../src/db/maintenance.ts";
 import { Runner } from "../src/runtime.ts";
 
 test("a_message_change_keeps_unchanged_readings_ready_without_hashing_their_words_again", () => {
@@ -18,7 +19,7 @@ test("a_message_change_keeps_unchanged_readings_ready_without_hashing_their_word
   ]);
   const checks: string[] = [];
   const data = {
-    logSpan: () => ({ min: 1, max: Math.max(...entries.keys()), count: entries.size }),
+    logEnds: () => ({ min: 1, max: Math.max(...entries.keys()), count: entries.size }),
     logRange: () => entries,
     // (where a chat opens when not at its end, and what a step read written: none here)
     thread: () => undefined,
@@ -74,7 +75,7 @@ test("a_reply_is_prepared_again_when_its_cached_reading_has_been_evicted", async
     put: (k: string, value: string) => { cached.set(k, value); ready(); },
   };
   const data = {
-    logSpan: () => ({ min: 1, max: 1, count: 1 }),
+    logEnds: () => ({ min: 1, max: 1, count: 1 }),
     logRange: () => entries,
     // (where a chat opens when not at its end, and what a step read written: none here)
     thread: () => undefined,
@@ -103,7 +104,7 @@ test("the_chats_read_ahead_as_the_core_starts_are_looked_up_a_chat_a_turn", asyn
   const data = {
     dbs: () => [db],
     recentThreads: (station: string) => (station === "w/a" ? [1, 2] : [3]),
-    logSpan: (_t: string, station: string, id: string) => { said.push(`read ${station} ${id}`); return { min: 1, max: 1, count: 1 }; },
+    logEnds: (_t: string, station: string, id: string) => { said.push(`read ${station} ${id}`); return { min: 1, max: 1, count: 1 }; },
     logRange: () => entries,
     // (where a chat opens when not at its end, and what a step read written: none here)
     thread: () => undefined,
@@ -140,7 +141,7 @@ test("refresh_notifies_each_waiting_owner_once_only_after_its_final_queued_block
   };
   const data = {
     dbs: () => [],
-    logSpan: () => null,
+    logEnds: () => null,
     logRange: () => new Map(),
     thread: () => undefined,
     record: () => undefined,
@@ -210,7 +211,7 @@ test("thread_checks_cached_readings_in_one_batched_hasMany_call", () => {
   let hasManyCalls = 0;
   const enqueued: string[] = [];
   const data = {
-    logSpan: () => ({ min: 1, max: 50, count: 50 }),
+    logEnds: () => ({ min: 1, max: 50, count: 50 }),
     logRange: () => entries,
     thread: () => undefined,
     record: () => undefined,
@@ -234,4 +235,62 @@ test("thread_checks_cached_readings_in_one_batched_hasMany_call", () => {
   } finally {
     runner.shutdown();
   }
+});
+
+test("an_older_reading_is_upgraded_by_one_read_of_its_owners_old_keys_and_leaves_once_they_are_all_met", async () => {
+  // Three old trees of one owner, met on its sources' first and third pages: their keys are read once, and the
+  // pages after the last is met are never read (a `SELECT 1` a page asked again whether any was left).
+  const texts = ["**first**", "**second**", "**third**"];
+  const oldOf = (text: string) => olderMdKeys(mdKey(text), 1)[0]!;
+  const page = (from: number, said: (string | null)[]) =>
+    said.map((text, i) => ({ n: from - i, json: { n: from - i, kind: "message", text: text ?? `plain ${from - i}` } }));
+  const pages = [page(200, ["plain a", texts[0]!]), page(150, [null, null]), page(100, [texts[1]!, texts[2]!]), page(50, [null])];
+  const run = async (old: string[], expectPages: number) => {
+    const kept = new Map<string, string>(old.map((k) => [k, "old tree"]));
+    const said: string[] = [];
+    let task: Task | undefined;
+    const db = {
+      readOnly: false,
+      meta: () => null,
+      setMeta: (key: string, value: string) => said.push(`meta ${key}=${value}`),
+      stations: () => [],
+      oldMdOwners: (_reading: number, after: { station: string; of: string }) => (after.of === "" ? [{ station: "w/s", of: "t:7" }] : []),
+      oldMdKeys: () => { said.push("old keys"); return new Set([...kept.keys()].filter((k) => k.startsWith(`${MD_READING - 1}.`))); },
+      mdSourcePage: (_s: string, _of: string, before: number) => { said.push(`page ${before}`); return pages.find((p) => p[0]!.n < before) ?? []; },
+    };
+    const store = {
+      has: (k: string) => kept.has(k),
+      hasMany: (keys: string[]) => new Set(keys.filter((k) => kept.has(k))),
+      get: (k: string) => kept.get(k) ?? null,
+      put: (k: string, value: string, oldKey?: string) => { if (oldKey !== undefined) kept.delete(oldKey); kept.set(k, value); },
+    };
+    const data = {
+      dbs: () => [db],
+      recentThreads: () => [],
+      maintain: (_db: unknown, t: Task) => { task = t; },
+      mdStore: () => store,
+      flushMd: () => {},
+    } as unknown as Data;
+    const runner = new Runner();
+    try {
+      new MdAhead(data, runner, () => 0).seed();
+      assert.ok(task !== undefined);
+      const ctx = { n: 8 } as StepCtx;
+      for (let i = 0; i < 100; i++) if (!(task.step(ctx) as { more: boolean }).more) break;
+    } finally {
+      runner.shutdown();
+    }
+    assert.equal(said.filter((s) => s === "old keys").length, 1, "the owner's old keys read once");
+    assert.equal(said.filter((s) => s.startsWith("page")).length, expectPages, said.join(" | "));
+    assert.equal(said.at(-1), `meta md_reading_ahead=${MD_READING}`);
+    return kept;
+  };
+  const kept = await run(texts.map(oldOf), 3);
+  for (const text of texts) {
+    assert.ok(kept.has(mdKey(text)) && !kept.has(oldOf(text)), "each old tree read again in this reading");
+  }
+  // One old tree whose text no page holds: every page is read, to the end of the owner's sources.
+  await run([...texts.map(oldOf), oldOf("**never said**")], 5);
+  // No old tree at all: no page is read.
+  await run([], 0);
 });

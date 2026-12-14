@@ -106,7 +106,7 @@ test("v1 reads: the home workspace's usage and chats, field by field, no message
   const theirs = usageOps.outflowChats!(r, { since: 0, ws: { workspace: "other-ws", home: false } }) as any;
   assert.deepEqual(theirs.chats.map((c: any) => c.title), ["Theirs"]);
   const spent = usageOps.outflowUsage!(r, { lang: "en", from: 0, to: 365 * 86_400_000, tz: 0, ws: { workspace: "other-ws", home: false } }) as any;
-  assert.deepEqual([spent.rows.map((x: any) => x.person), spent.to], [["bob@x"], 31 * 86_400_000], "a span of 31 days at most, whoever asks");
+  assert.deepEqual([spent.rows.map((x: any) => x.person), spent.to], [["bob@x"], 32 * 86_400_000], "a span of 32 days at most (a build's, from the start of the day 31 days ago), whoever asks");
   // Read here with the home workspace's id: its chats made in the app too, those that say no workspace as well.
   readyChats(store, { workspace: "ws-home", home: true });
   const own = usageOps.outflowChats!(read.openStore(dir), { since: 0, ws: { workspace: "ws-home", home: true } }) as any;

@@ -1,0 +1,236 @@
+// Real SQLite tests for N22: covering `entry_edit` index + `said_drop` covering subquery,
+// legacy 3-column upgrade path, zero-write steady-state reopen, and O(log N) VM step bound.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+fn sdr_ok[T](res : sql::SqlResult[T]) -> T {
+  match res {
+    sql::SqlResult::Ok(v) => v
+    sql::SqlResult::Err(e) => panic("sql error: " + e.message)
+  }
+}
+
+fn sdr_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("said_drop_test failed: " + msg)
+  }
+}
+
+fn sdr_put(db : sql::Sql, thread : Int, n : Int, json : String) -> Unit {
+  let _ = sdr_ok(db.run(
+    "INSERT INTO entry (station, thread, n, json) VALUES ('ws/a', ?, ?, ?)",
+    params=[base_codec::json_int(thread), base_codec::json_int(n), base_codec::json_str(json)],
+  ))
+}
+
+fn sdr_del(db : sql::Sql, thread : Int, n : Int) -> Unit {
+  let _ = sdr_ok(db.run(
+    "DELETE FROM entry WHERE station = 'ws/a' AND thread = ? AND n = ?",
+    params=[base_codec::json_int(thread), base_codec::json_int(n)],
+  ))
+}
+
+fn sdr_said(db : sql::Sql, thread : Int) -> String {
+  let rows = sdr_ok(db.all(
+    "SELECT seq, n, coalesce(at, -1), text FROM said WHERE station = 'ws/a' AND thread = ? ORDER BY seq",
+    params=[base_codec::json_int(thread)],
+  ))
+  let parts : Array[String] = []
+  for r in rows {
+    parts.push(
+      sql::col_int(r, 0).to_string() + ":" +
+      sql::col_int(r, 1).to_string() + ":" +
+      sql::col_int(r, 2).to_string() + ":" +
+      sql::col_text(r, 3)
+    )
+  }
+  parts.join("|")
+}
+
+fn sdr_legacy_drop_ddl() -> String {
+  "CREATE TRIGGER said_drop AFTER DELETE ON entry WHEN (json_extract(old.json, '$.kind') = 'message' OR (json_extract(old.json, '$.kind') = 'edit' AND json_type(old.json, '$.target') = 'integer'))\n" +
+  "BEGIN\n" +
+  "  DELETE FROM said WHERE station = old.station AND thread = old.thread AND seq = (CASE json_extract(old.json, '$.kind') WHEN 'message' THEN old.n ELSE json_extract(old.json, '$.target') END) AND n = old.n;\n" +
+  "  INSERT INTO said (station, thread, seq, n, at, text)\n" +
+  "  SELECT * FROM (\n" +
+  "    SELECT e.station, e.thread, e.n AS seq, e.n, (CASE json_extract(e.json, '$.kind') WHEN 'message' THEN json_extract(e.json, '$.at') END), coalesce(CASE json_type(e.json, '$.text') WHEN 'text' THEN json_extract(e.json, '$.text') END, '') FROM entry e\n" +
+  "    WHERE e.station = old.station AND e.thread = old.thread AND e.n = (CASE json_extract(old.json, '$.kind') WHEN 'message' THEN old.n ELSE json_extract(old.json, '$.target') END) AND json_extract(e.json, '$.kind') = 'message'\n" +
+  "    UNION ALL\n" +
+  "    SELECT e.station, e.thread, json_extract(e.json, '$.target'), e.n, NULL, coalesce(CASE json_type(e.json, '$.text') WHEN 'text' THEN json_extract(e.json, '$.text') END, '') FROM entry e\n" +
+  "    WHERE e.station = old.station AND e.thread = old.thread AND json_extract(e.json, '$.target') = (CASE json_extract(old.json, '$.kind') WHEN 'message' THEN old.n ELSE json_extract(old.json, '$.target') END) AND json_extract(e.json, '$.kind') = 'edit'\n" +
+  "  )\n" +
+  "  WHERE NOT EXISTS (SELECT 1 FROM said WHERE station = old.station AND thread = old.thread AND seq = (CASE json_extract(old.json, '$.kind') WHEN 'message' THEN old.n ELSE json_extract(old.json, '$.target') END))\n" +
+  "  ORDER BY 4\n" +
+  "  ON CONFLICT (station, thread, seq) DO UPDATE SET text = CASE WHEN excluded.n >= said.n THEN excluded.text ELSE said.text END, n = max(said.n, excluded.n), at = coalesce(excluded.at, said.at);\n" +
+  "END;"
+}
+
+test "said_drop covering subquery preserves exact said semantics across message and edit deletions" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = sdr_ok(store::open_account_db(s.sh, "sd-semantics")).db
+  sdr_put(db, 7, 1, "{\"kind\":\"message\",\"at\":100,\"text\":\"v0\"}")
+  sdr_put(db, 7, 2, "{\"kind\":\"message\",\"at\":200,\"text\":\"plain\"}")
+  sdr_put(db, 7, 3, "{\"kind\":\"edit\",\"target\":1,\"text\":\"v1\"}")
+  sdr_put(db, 7, 5, "{\"kind\":\"edit\",\"target\":1,\"text\":\"v2\"}")
+  sdr_must(sdr_said(db, 7) == "1:5:100:v2|2:2:200:plain", "initial said")
+
+  // Delete older edit (n=3): latest edit (n=5) still wins.
+  sdr_del(db, 7, 3)
+  sdr_must(sdr_said(db, 7) == "1:5:100:v2|2:2:200:plain", "after deleting older edit")
+
+  // Re-add n=3 and delete latest edit (n=5): reverts to n=3 with original at.
+  sdr_put(db, 7, 3, "{\"kind\":\"edit\",\"target\":1,\"text\":\"v1\"}")
+  sdr_del(db, 7, 5)
+  sdr_must(sdr_said(db, 7) == "1:3:100:v1|2:2:200:plain", "after deleting latest edit")
+
+  // Delete remaining edit (n=3): reverts to original message.
+  sdr_del(db, 7, 3)
+  sdr_must(sdr_said(db, 7) == "1:1:100:v0|2:2:200:plain", "after deleting all edits")
+
+  // Delete original message while edit exists: edit remains; then delete edit -> gone.
+  sdr_put(db, 7, 6, "{\"kind\":\"edit\",\"target\":1,\"text\":\"v3\"}")
+  sdr_del(db, 7, 1)
+  sdr_must(sdr_said(db, 7) == "1:6:100:v3|2:2:200:plain", "after deleting original with edit")
+  sdr_del(db, 7, 6)
+  sdr_must(sdr_said(db, 7) == "2:2:200:plain", "after deleting last edit")
+
+  // Delete original message with no edits.
+  sdr_del(db, 7, 2)
+  sdr_must(sdr_said(db, 7) == "", "after deleting plain message")
+
+  db.close()
+  s.dispose()
+}
+
+test "legacy 3-col entry_edit and legacy said_drop upgrade smoothly with zero-write steady-state reopen" {
+  let s = SqliteShell::new(effect::Runtime::new())
+
+  // A) Empty entry table: cold open upgrades both said_drop and entry_edit immediately.
+  let db_empty = sdr_ok(store::open_account_db(s.sh, "sd-upgrade-empty")).db
+  sdr_ok(db_empty.exec(
+    "DROP INDEX entry_edit;\n" +
+    "CREATE INDEX entry_edit ON entry (station, thread, json_extract(json, '$.target')) WHERE json_extract(json, '$.kind') = 'edit';\n" +
+    "DROP TRIGGER said_drop;\n" +
+    sdr_legacy_drop_ddl()
+  ))
+  db_empty.close()
+  let db_empty2 = sdr_ok(store::open_account_db(s.sh, "sd-upgrade-empty")).db
+  let edit_empty = sql::col_text(sdr_ok(db_empty2.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'entry_edit'"))[0], 0)
+  let drop_empty = sql::col_text(sdr_ok(db_empty2.all("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'said_drop'"))[0], 0)
+  sdr_must(store::sql_entry_edit_current(edit_empty), "empty DB upgraded entry_edit immediately")
+  sdr_must(store::sql_said_drop_current(drop_empty), "empty DB upgraded said_drop immediately")
+  sdr_must(!db_empty2.indexes_later.contains("entry_edit"), "empty DB did not defer entry_edit")
+  db_empty2.close()
+
+  // B) Non-empty entry table: cold open upgrades said_drop without clearing said, defers entry_edit,
+  //    background maint upgrades entry_edit, and subsequent reopen performs zero writes.
+  let db = sdr_ok(store::open_account_db(s.sh, "sd-upgrade-nonempty")).db
+  sdr_put(db, 9, 1, "{\"kind\":\"message\",\"at\":10,\"text\":\"keep-me\"}")
+  sdr_put(db, 9, 2, "{\"kind\":\"edit\",\"target\":1,\"text\":\"keep-edited\"}")
+  sdr_put(db, 9, 3, "{\"kind\":\"message\",\"at\":20,\"text\":\"other\"}")
+  sdr_ok(db.exec(
+    "DROP INDEX entry_edit;\n" +
+    "CREATE INDEX entry_edit ON entry (station, thread, json_extract(json, '$.target')) WHERE json_extract(json, '$.kind') = 'edit';\n" +
+    "DROP TRIGGER said_drop;\n" +
+    sdr_legacy_drop_ddl()
+  ))
+  db.close()
+
+  let db2 = sdr_ok(store::open_account_db(s.sh, "sd-upgrade-nonempty")).db
+  sdr_must(sdr_said(db2, 9) == "1:2:10:keep-edited|3:3:20:other", "said data preserved on upgrade")
+  let drop2 = sql::col_text(sdr_ok(db2.all("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'said_drop'"))[0], 0)
+  let edit2 = sql::col_text(sdr_ok(db2.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'entry_edit'"))[0], 0)
+  sdr_must(store::sql_said_drop_current(drop2), "said_drop upgraded on open")
+  sdr_must(!store::sql_entry_edit_current(edit2), "entry_edit deferred on non-empty open")
+  sdr_must(db2.indexes_later.contains("entry_edit"), "entry_edit marked in indexes_later")
+  sdr_must(store::maint_log_indexes_left(db2).contains("entry_edit"), "maint_log_indexes_left includes stale entry_edit")
+
+  // Deleting an entry during deferred window still works cleanly (no INDEXED BY error).
+  sdr_del(db2, 9, 3)
+  sdr_must(sdr_said(db2, 9) == "1:2:10:keep-edited", "delete works during deferred window")
+
+  // Background maint step upgrades entry_edit in place.
+  match store::maint_log_index(db2, None, "entry_edit") {
+    store::MaintStepped::More(false) => ()
+    _ => panic("maint_log_index entry_edit should finish")
+  }
+  let edit3 = sql::col_text(sdr_ok(db2.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'entry_edit'"))[0], 0)
+  sdr_must(store::sql_entry_edit_current(edit3), "entry_edit upgraded by maint_log_index")
+  sdr_must(!db2.indexes_later.contains("entry_edit"), "entry_edit cleared from indexes_later")
+  sdr_must(!store::maint_log_indexes_left(db2).contains("entry_edit"), "entry_edit cleared from maint_log_indexes_left")
+  db2.close()
+
+  // Steady-state reopen must perform 0 writes (no DDL, no BEGIN/COMMIT).
+  s.ran.clear()
+  let db3 = sdr_ok(store::open_account_db(s.sh, "sd-upgrade-nonempty")).db
+  for stmt in s.ran {
+    let up = stmt.trim()
+    sdr_must(
+      !up.starts_with("CREATE ") && !up.starts_with("DROP ") && !up.starts_with("INSERT ") && !up.starts_with("DELETE ") && !up.starts_with("UPDATE ") && !up.starts_with("BEGIN"),
+      "unexpected write on steady-state reopen: " + up
+    )
+  }
+  db3.close()
+  s.dispose()
+}
+
+fn sdr_measure_delete_steps(total : Int) -> Int64 {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = sdr_ok(store::open_account_db(s.sh, "sd-scale-" + total.to_string())).db
+  sdr_ok(db.exec(
+    "WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM seq WHERE x < " + total.to_string() + ") " +
+    "INSERT INTO entry (station, thread, n, json) SELECT 'ws/a', 1, x, json_object('kind', 'message', 'at', x, 'text', 'msg-' || x) FROM seq"
+  ))
+  s.ran.clear()
+  s.ran_steps.clear()
+  let mut sum = 0L
+  let mut n = total
+  while n > total - 20 {
+    sdr_del(db, 1, n)
+    sum += s.ran_steps[s.ran_steps.length() - 1]
+    n -= 1
+  }
+  db.close()
+  s.dispose()
+  sum
+}
+
+test "said_drop edit subquery hits COVERING INDEX entry_edit and delete VM steps do not grow linearly" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = sdr_ok(store::open_account_db(s.sh, "sd-plan")).db
+  let plan_rows = sdr_ok(db.all(
+    "EXPLAIN QUERY PLAN " +
+    "SELECT e.station, e.thread, json_extract(e.json, '$.target'), e.n, NULL, " +
+    "coalesce(CASE json_type(e.json, '$.text') WHEN 'text' THEN json_extract(e.json, '$.text') END, '') " +
+    "FROM entry e " +
+    "WHERE e.station = ?1 AND e.thread = ?2 AND e.n IN (" +
+    "  SELECT e2.n FROM entry e2 " +
+    "  WHERE e2.station = ?1 AND e2.thread = ?2 " +
+    "    AND json_extract(e2.json, '$.target') = ?3 " +
+    "    AND json_extract(e2.json, '$.kind') = 'edit'" +
+    ")",
+    params=[base_codec::json_str("ws/a"), base_codec::json_int(1), base_codec::json_int(10)],
+  ))
+  let mut uses_entry_edit = false
+  for r in plan_rows {
+    let detail = sql::col_text(r, 3)
+    sdr_must(!detail.contains("USING PRIMARY KEY (station=? AND thread=?)"), "must not scan whole thread PK: " + detail)
+    if detail.contains("USING COVERING INDEX entry_edit") || detail.contains("USING INDEX entry_edit") {
+      uses_entry_edit = true
+    }
+  }
+  sdr_must(uses_entry_edit, "edit subquery must use entry_edit index")
+  db.close()
+  s.dispose()
+
+  // Compare total SQLite VM steps for deleting 20 tail rows in a 50-row vs 2000-row thread (40x larger).
+  let steps_50 = sdr_measure_delete_steps(50)
+  let steps_2000 = sdr_measure_delete_steps(2000)
+  sdr_must(
+    steps_50 > 0L && steps_2000 < steps_50 * 2L,
+    "delete VM steps grew too fast: 50-row=" + steps_50.to_string() + " 2000-row=" + steps_2000.to_string()
+  )
+}

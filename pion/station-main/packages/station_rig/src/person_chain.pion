@@ -1,0 +1,213 @@
+///| Shared personal-lock active-key extraction, revocation preservation, and fork-reconciliation helpers
+///| used by both `station_rig` (`RigGrants`, `RigAdds`) and `host_devices` (`rig_auth.pion`).
+
+import "form"
+import "lock"
+
+/// Current active device log keys authorized by a personal lock chain: empty when retired.
+pub fn active_person_keys(chain : Array[form::Json], owner : String, lc : lock::Crypto) -> Result[Array[String], lock::LockError] {
+  match lock::fold_person(chain, owner, lc) {
+    Ok(p) => Ok(if p.retired { [] } else { p.devices.keys() })
+    Err(e) => Err(e)
+  }
+}
+
+/// Shared authoritative personal-lock merge and fork-reconciliation entry point for both `station_rig` and
+/// `host_devices`: checks genesis, accepts monotonic prefix extensions, reconciles forks via `lock::person_chain` +
+/// `rig_preserves_revocations` (allowing shorter recovery-signed `chain.retire` forks), and returns
+/// `(chosen_chain, changed, active_keys)` where `active_keys` is empty on retired chains.
+pub fn reconcile_person_chain(
+  kept : Array[form::Json],
+  brought : Array[form::Json],
+  expected_genesis : String,
+  owner : String,
+  lc : lock::Crypto,
+) -> Result[(Array[form::Json], Bool, Array[String]), Refusal] {
+  if brought.length() == 0 {
+    return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought is empty"))
+  }
+  let genesis = match lock::entry_hash(brought[0], lc) {
+    Ok(h) => h
+    Err(_) => return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought is malformed"))
+  }
+  if genesis != expected_genesis {
+    return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought is not the one this rig's person pinned on it"))
+  }
+  let common = if brought.length() < kept.length() { brought.length() } else { kept.length() }
+  let mut diverges = false
+  for i in 0..<common {
+    if !same_entry(brought[i], kept[i], lc) {
+      diverges = true
+      break
+    }
+  }
+  if !diverges {
+    if brought.length() <= kept.length() {
+      let keys = match active_person_keys(kept, owner, lc) {
+        Ok(ks) => ks
+        Err(err) => return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock kept does not hold: " + lock::error_msg(err)))
+      }
+      return Ok((kept, false, keys))
+    }
+    let keys = match active_person_keys(brought, owner, lc) {
+      Ok(ks) => ks
+      Err(err) => return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought does not hold: " + lock::error_msg(err)))
+    }
+    let copy : Array[form::Json] = []
+    for bi in 0..<brought.length() { copy.push(brought[bi]) }
+    return Ok((copy, true, keys))
+  }
+  match lock::fold_person(brought, owner, lc) {
+    Ok(_) => ()
+    Err(err) => return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought does not hold: " + lock::error_msg(err)))
+  }
+  let combined : Array[form::Json] = []
+  for ki in 0..<kept.length() { combined.push(kept[ki]) }
+  for bi in 0..<brought.length() { combined.push(brought[bi]) }
+  let chosen = match lock::person_chain(combined, expected_genesis, lc) {
+    Ok(ch) => ch.entries
+    Err(err) => return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought does not hold: " + lock::error_msg(err)))
+  }
+  let keys = match active_person_keys(chosen, owner, lc) {
+    Ok(ks) => ks
+    Err(err) => return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought does not hold: " + lock::error_msg(err)))
+  }
+  let mut same_as_kept = chosen.length() == kept.length()
+  if same_as_kept {
+    for ci in 0..<chosen.length() {
+      if !same_entry(chosen[ci], kept[ci], lc) {
+        same_as_kept = false
+        break
+      }
+    }
+  }
+  if same_as_kept || !rig_preserves_revocations(kept, chosen, lc) {
+    return Err(refusal_err(RefusalCode::LockChainInvalid, "the lock brought is at odds with the one this rig has of its person"))
+  }
+  Ok((chosen, true, keys))
+}
+
+struct RigPersonStanding {
+  devices : Map[String, (String, Map[String, Bool])]
+  removed_keys : Map[String, Bool]
+  removed_sign_keys : Map[String, Bool]
+  removed_webs : Map[String, Bool]
+  mut retired_recovery : Bool
+}
+
+fn rig_person_standing(chain : Array[form::Json]) -> RigPersonStanding {
+  let st = RigPersonStanding::{
+    devices: Map::new(),
+    removed_keys: Map::new(),
+    removed_sign_keys: Map::new(),
+    removed_webs: Map::new(),
+    retired_recovery: false,
+  }
+  for e in chain {
+    let kind = match form::json_field(Some(e), "kind") {
+      Some(form::Json::Str(k)) => k
+      _ => ""
+    }
+    let body = form::json_field(Some(e), "body")
+    if kind == "genesis" || kind == "device" {
+      let d = if kind == "genesis" { form::json_field(body, "device") } else { body }
+      match form::json_field(d, "key") {
+        Some(form::Json::Str(key)) => {
+          let id = match form::json_field(d, "id") { Some(form::Json::Str(x)) => x; _ => "" }
+          let sks : Map[String, Bool] = Map::new()
+          match st.devices.get(key) {
+            Some((was, had)) if was == id => { for k in had.keys() { sks.set(k, true) } }
+            _ => ()
+          }
+          match form::json_field(d, "sign_key") {
+            Some(form::Json::Str(sk)) => sks.set(sk, true)
+            _ => ()
+          }
+          st.devices.set(key, (id, sks))
+        }
+        _ => ()
+      }
+    } else if kind == "device.remove" {
+      match form::json_field(body, "key") {
+        Some(form::Json::Str(key)) => {
+          st.removed_keys.set(key, true)
+          match st.devices.get(key) {
+            Some((_, sks)) => { for sk in sks.keys() { st.removed_sign_keys.set(sk, true) } }
+            None => ()
+          }
+          let _ = st.devices.remove(key)
+        }
+        _ => ()
+      }
+    } else if kind == "web" {
+      match form::json_field(body, "id") {
+        Some(form::Json::Str(id)) => { let _ = st.removed_webs.remove(id) }
+        _ => ()
+      }
+    } else if kind == "web.remove" {
+      match form::json_field(body, "id") {
+        Some(form::Json::Str(id)) => st.removed_webs.set(id, true)
+        _ => ()
+      }
+    } else if kind == "chain.retire" {
+      match form::json_field(body, "by") {
+        Some(form::Json::Str("recovery")) => st.retired_recovery = true
+        _ => ()
+      }
+    }
+  }
+  st
+}
+
+pub fn rig_preserves_revocations(kept : Array[form::Json], next : Array[form::Json], lc : lock::Crypto) -> Bool {
+  let mut fork = 0
+  while fork < kept.length() && fork < next.length() && same_entry(kept[fork], next[fork], lc) {
+    fork = fork + 1
+  }
+  if fork >= kept.length() {
+    return true
+  }
+  let was = rig_person_standing(kept)
+  let now = rig_person_standing(next)
+  if was.retired_recovery && !now.retired_recovery {
+    return false
+  }
+  if now.retired_recovery {
+    return true
+  }
+  let revoked = fn(key : String) -> Bool { was.removed_keys.contains(key) && !was.devices.contains(key) }
+  let live_sign : Map[String, Bool] = Map::new()
+  for key in was.devices.keys() {
+    match was.devices.get(key) {
+      Some((_, sks)) => { for sk in sks.keys() { live_sign.set(sk, true) } }
+      None => ()
+    }
+  }
+  for key in now.devices.keys() {
+    if revoked(key) {
+      return false
+    }
+    match now.devices.get(key) {
+      Some((_, sks)) => {
+        for sk in sks.keys() {
+          if was.removed_sign_keys.contains(sk) && !live_sign.contains(sk) {
+            return false
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  for id in was.removed_webs.keys() {
+    if !now.removed_webs.contains(id) {
+      return false
+    }
+  }
+  for i in fork..<next.length() {
+    match form::json_field(form::json_field(Some(next[i]), "sig"), "key") {
+      Some(form::Json::Str(by)) if revoked(by) => return false
+      _ => ()
+    }
+  }
+  true
+}

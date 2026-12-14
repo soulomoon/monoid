@@ -1,9 +1,10 @@
-// Writes the preview host's files (src/preview.ts) to dist/cloud-preview, for the static Worker stillfail-preview, with
-// the page marking (web/src/annotate/frame.ts) bundled into one script.
+// Finish the static sites after Vite releases the web and admin builds. Write the preview host's files and
+// compress the web app's boot files for the static Worker.
 //   node cloud/build-static.ts
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { build } from "vite";
+import { packWeb } from "./pack-web.ts";
 import { previewFiles } from "./src/preview.ts";
 
 const root = join(import.meta.dirname, "..");
@@ -25,3 +26,4 @@ const files = previewFiles(annotate);
 write(preview, files);
 console.log(`preview host: ${Object.keys(files).length} files in ${preview}`);
 
+await packWeb(join(root, "dist", "cloud-web"));

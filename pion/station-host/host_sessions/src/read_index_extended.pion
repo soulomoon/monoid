@@ -92,7 +92,9 @@ fn is_rr_prefix_key(key : String) -> Bool {
   key.starts_with(KEY_PEOPLE_SINCE_PREFIX) ||
   key.starts_with(KEY_RECENT_CHAT_PREFIX) ||
   key.starts_with(KEY_TURN_COUNTS_PREFIX) ||
-  key.starts_with(KEY_OUTFLOW_CHATS_PREFIX)
+  key.starts_with(KEY_OUTFLOW_CHATS_PREFIX) ||
+  key.starts_with(KEY_CC_SESSION_PREFIX) ||
+  key.starts_with(KEY_JOB_NAME_FIRST_PREFIX)
 }
 
 fn parse_pending_int64_list(refused : String, prefix : String) -> Option[Array[Int64]] {
@@ -250,6 +252,16 @@ fn ReadIndexBuilder::prepare_outflow_chats(self : ReadIndexBuilder, scopes : Arr
   self.prepare_keys(keys, cancel)
 }
 
+fn ReadIndexBuilder::prepare_cc_sessions(self : ReadIndexBuilder, sessions : Array[String], cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  let keys : Array[String] = []
+  for s in sessions { keys.push(KEY_CC_SESSION_PREFIX + s) }
+  self.prepare_keys(keys, cancel)
+}
+
+fn ReadIndexBuilder::prepare_job_name_first(self : ReadIndexBuilder, origin : String, thread : Int64, cancel : host_runtime::CancelToken) -> Result[Unit, String] {
+  self.wait_key(job_name_first_key(origin, thread), cancel)
+}
+
 fn step_recent_chat_key(db : sql_db::Db, raw : String) -> Result[Bool, builders_core::StepError] {
   let (ws, home) = parse_recent_chat_scope_key(raw)
   let prep = builders_recent::Preparation::new(db, limit=64)?
@@ -294,6 +306,8 @@ fn work_key(work : ReadIndexWork) -> String {
     ProcessJobs => KEY_PROCESS_JOBS
     JobEnds => KEY_JOB_ENDS
     JobEndedTime => KEY_JOB_ENDED_TIME
+    JobWorkloadEnded => KEY_JOB_WORKLOAD_ENDED
+    TurnWorkloadEnded => KEY_TURN_WORKLOAD_ENDED
     WorkspaceActivity => KEY_WORKSPACE_ACTIVITY
     AwakeWaits => KEY_AWAKE_WAITS
     ArchivePolicy => KEY_ARCHIVE_POLICY
@@ -312,6 +326,9 @@ fn work_key(work : ReadIndexWork) -> String {
     DecisionTime => KEY_DECISION_TIME
     DecisionSession => KEY_DECISION_SESSION
     ChatShare => KEY_CHAT_SHARE
+    ReadIndexes => KEY_READ_INDEXES
+    CcSession(k) => KEY_CC_SESSION_PREFIX + k
+    JobNameFirst(o, t) => job_name_first_key(o, t)
     NoneWork => ""
   }
 }
@@ -334,15 +351,13 @@ fn prepare_chat_share_index(data : String) -> Unit {
 }
 
 fn chat_share_needs_work_ro(db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
-  let has_meta = match db.first("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_share_index_meta'", []) {
-    Ok(Some(_)) => true
-    Ok(None) => false
+  let has_meta = match db.has_schema("table", "chat_share_index_meta") {
+    Ok(b) => b
     Err(e) => return Err(builders_core::StepError::Sql(e))
   }
   if !has_meta {
-    let has_table = match db.first("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'chat_shares'", []) {
-      Ok(Some(_)) => true
-      Ok(None) => false
+    let has_table = match db.has_schema("table", "chat_shares") {
+      Ok(b) => b
       Err(e) => return Err(builders_core::StepError::Sql(e))
     }
     if !has_table { return Ok(false) }
@@ -544,10 +559,18 @@ fn ReadIndexBuilder::run_worker_loop(
   let cc = builders_requested::Cc::new()
   let said_scans : Map[Int64, builders_requested::SaidScan] = Map::new()
   let turn_scans : Map[String, builders_requested::TurnScan] = Map::new()
+  // (no step since this thread last handed its allocator caches back: an idle wait then blocks with no deadline)
+  let mut trimmed_idle = true
   while !host_runtime::cancelled(self.stop) && !host_runtime::cancelled(self.parent_stop) {
     match self.step_worker_session(w_opt, db_opt, cc, said_scans, turn_scans, stats) {
-      WorkerStepOutcome::Progressed => continue
+      WorkerStepOutcome::Progressed => {
+        trimmed_idle = false
+        host_runtime::trim_thread_if_due()
+        continue
+      }
       WorkerStepOutcome::RecoverableDrop => {
+        trimmed_idle = false
+        host_runtime::trim_thread_if_due()
         match on_busy_retry {
           Some(f) => f()
           None => ()
@@ -570,7 +593,14 @@ fn ReadIndexBuilder::run_worker_loop(
       }
       continue
     }
-    match self.wake.recv() {
+    let (got, next_idle) = host_runtime::recv_trim_idle(
+      trimmed_idle,
+      fn() -> Option[Bool] { self.wake.recv() },
+      fn(ms : Int64) -> Result[Option[Bool], Unit] { self.wake.recv_timeout(ms) },
+    )
+    // (a wake before the hand-back was due may have come before the trim: wait once more with the deadline)
+    trimmed_idle = next_idle
+    match got {
       Some(_) => {
         self.woken.store(0)
         continue
@@ -583,4 +613,40 @@ fn ReadIndexBuilder::run_worker_loop(
     None => ()
   }
   self.clear_active_if_self()
+}
+
+pub fn ReadIndexBuilder::stop(self : ReadIndexBuilder) -> Unit {
+  self.clear_active_if_self()
+  unregister_search_index_enqueuer_for(self.db_path)
+  host_runtime::cancel(self.stop)
+  let p = self.pending.lock()
+  let bg = self.bg_keys.lock()
+  let ws_map = self.waiters.lock()
+  let q = self.session_up_queue.lock()
+  let sq = self.said_queue.lock()
+  let sc = self.said_cancelled.lock()
+  p.clear()
+  bg.clear()
+  q.clear()
+  sq.clear()
+  sc.clear()
+  for k in ws_map.keys() {
+    match ws_map.get(k) {
+      Some(ws) => {
+        for waiter in ws {
+          let _ = waiter.done.send(Err("station stopping"))
+        }
+      }
+      None => ()
+    }
+  }
+  ws_map.clear()
+  self.said_cancelled.unlock()
+  self.said_queue.unlock()
+  self.session_up_queue.unlock()
+  self.waiters.unlock()
+  self.bg_keys.unlock()
+  self.pending.unlock()
+  self.wake.close()
+  flush_archived_job_stops_on_stop(self.db_path)
 }

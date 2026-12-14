@@ -2,6 +2,7 @@
 // that reaches it, its stations (station.ts), what is waited on for them (status.ts), what its person hears of it
 // (notices.ts) and what the core keeps in sync of it (sync.ts). What is the device's stays shared; what is an account's
 // is kept by account.
+import { arr, get } from "./util.ts";
 import type { Host } from "./host.ts";
 import { batch, signal, tracking, untracked, type Source } from "./reactive.ts";
 import type { Runner } from "./runtime.ts";
@@ -11,6 +12,23 @@ import { Status, type NameOf, type Waited } from "./status.ts";
 export function ofAddress(address: string): string {
   const at = address.indexOf("/");
   return at >= 0 ? address.slice(0, at) : address;
+}
+
+/// Only for workspace values published by the store. Their rows are immutable even when the shared-value
+/// freeze check is off. Keep the first row for each id, as the model picker does for duplicate stations.
+const rosters = new WeakMap<unknown[], ReadonlyMap<string, boolean>>();
+export function stationRoster(workspace: unknown): ReadonlyMap<string, boolean> {
+  const rows = arr(get(workspace, "stations"));
+  if (!rows) return new Map();
+  const kept = rosters.get(rows);
+  if (kept) return kept;
+  const ids = new Map<string, boolean>();
+  for (const row of rows) {
+    const id = get(row, "id");
+    if (typeof id === "string" && !ids.has(id)) ids.set(id, get(row, "joined") === true);
+  }
+  rosters.set(rows, ids);
+  return ids;
 }
 
 export class Workspace {

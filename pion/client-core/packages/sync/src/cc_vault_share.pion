@@ -17,6 +17,200 @@ fn ClientCore::vault_giving_k(self : ClientCore, ws : String, id : String, run :
   self.vault_turn_k("give\n" + ws + "/" + id, run, stale)
 }
 
+/// Astra #2: returns true when `member_sub` on a shared workspace vault has an existing key in `v.keys` that no longer
+/// validates under `member_sub`'s current root in `lock` and no verified `recovery_succeeds` / `chain.retire { successor }`
+/// path links that prior root to the current root. Automatic `giveKept -> #give` (`device is None`) refuses to auto-seal
+/// across an unverified root change; explicit admin `vault.addDevice` confirmation is required.
+fn ClientCore::vault_is_unverified_cross_root_member(
+  self : ClientCore,
+  h : VaultHeldEdit,
+  lock : vault::LockView,
+  v : base_codec::Json,
+  member_sub : String,
+) -> Bool {
+  if self.vault_safe(lock.ws) { return false }
+  if vj_text(v, "scope") != "workspace" { return false }
+  if member_sub == self.membership.effective_sub() { return false }
+  // 1. If `member_sub` already has at least one active or same-root-revoked key on `cur_root` in `v.keys`,
+  // `cur_root` is already authorized on this vault — never block them (prevents cross-member DoS and allows
+  // same-root device revocation + adding a new device).
+  let stale : Array[base_codec::Json] = []
+  for k in vault_keys(v) {
+    match base_codec::json_get(k, "cert") {
+      Some(c) => {
+        let fc = Some(codec_to_form(c))
+        if vault::cert_ok(lock, fc, false, self.vault_verify_crypto()).is_none() {
+          if self.vault_cert_owners(lock, c, false).contains(member_sub) { return false }
+          continue
+        }
+        if vault::cert_ok(lock, fc, true, self.vault_verify_crypto()).is_none() {
+          if self.vault_cert_owners(lock, c, true).contains(member_sub) { return false }
+          continue
+        }
+        stale.push(c)
+      }
+      None => ()
+    }
+  }
+  if stale.length() == 0 { return false }
+  let cur_chain_raw = match h.get_in("memberChains", member_sub) {
+    Some(base_codec::Json::Arr(xs)) if xs.length() > 0 => xs
+    _ => return true
+  }
+  let cur_chain : Array[form::Json] = []
+  for e in cur_chain_raw { cur_chain.push(codec_to_form(e)) }
+  let cur_root = personal_root_of(cur_chain)
+  let pc = self.verified_person_crypto()
+  let cur_folded = match lock::fold_person(cur_chain, member_sub, pc) {
+    Ok(p) => p
+    Err(_) => return true
+  }
+  // Also recognize same-root revoked devices on `cur_chain` (since `personal_lock_of` only places active devices
+  // into `lock.devices`): if `member_sub` already had a device on `cur_chain` in `v.keys`, `cur_root` is already
+  // authorized on this vault (allows same-root device revoke + add with zero cross-member DoS).
+  let chain_ever_had_signer = fn(entries : Array[form::Json], sk : String) -> Bool {
+    for e in entries {
+      let kind = form_str(e, "kind").unwrap_or("")
+      let dev = if kind == "genesis" {
+        form::json_field(form::json_field(Some(e), "body"), "device")
+      } else if kind == "device" {
+        form::json_field(Some(e), "body")
+      } else {
+        None
+      }
+      match dev {
+        Some(d) => if form_str(d, "sign_key") == Some(sk) || form_str(d, "key") == Some(sk) { return true }
+        None => ()
+      }
+    }
+    false
+  }
+  for c in stale {
+    let sk = match base_codec::json_get(c, "sig") {
+      Some(s) => vj_text(s, "key")
+      None => ""
+    }
+    if sk.length() > 0 && chain_ever_had_signer(cur_chain, sk) {
+      return false
+    }
+  }
+  let ws_tag = vault_core::recovery_ws_tag(member_sub, lock.ws)
+  let cur_pub = cur_folded.recovery_pubs.get(ws_tag)
+  let cur_gen_pub = cur_folded.genesis_recovery_pub
+  let cur_sucs = cur_folded.recovery_succeeds.get(ws_tag).unwrap_or([])
+  let all_paths = h.map("memberChainPaths")
+  let my_paths = match h.get_in("memberChainPaths", member_sub) {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  let chain_has_signer = fn(pf : lock::Person, sk : String) -> Bool {
+    for pair in pf.devices.entries() {
+      let (_, d) = pair
+      if d.sign_key == Some(sk) || d.sign_keys.contains(sk) { return true }
+    }
+    false
+  }
+  for c in stale {
+    let signer_key = match base_codec::json_get(c, "sig") {
+      Some(s) => vj_text(s, "key")
+      None => ""
+    }
+    if signer_key.length() == 0 { return true }
+    let mut attributed_to_me = false
+    let mut verified = false
+    for p_raw in my_paths {
+      match p_raw {
+        base_codec::Json::Arr(p_chain_raw) if p_chain_raw.length() > 0 => {
+          let p_chain : Array[form::Json] = []
+          for e in p_chain_raw { p_chain.push(codec_to_form(e)) }
+          let p_root = personal_root_of(p_chain)
+          match lock::fold_person(p_chain, member_sub, pc) {
+            Ok(pf) => {
+              if !chain_has_signer(pf, signer_key) { continue }
+              attributed_to_me = true
+              if p_root == cur_root {
+                verified = true
+                break
+              }
+              if pf.retired && pf.retired_by == Some("recovery") && pf.successor == Some(cur_root) {
+                verified = true
+                break
+              }
+              let mut in_sucs = false
+              for s in cur_sucs {
+                if s.root == p_root { in_sucs = true; break }
+              }
+              if in_sucs {
+                let ws_match = match cur_pub { Some(cp) => pf.recovery_pubs.get(ws_tag) == Some(cp); None => false }
+                let gen_match = match cur_gen_pub { Some(cg) => pf.genesis_recovery_pub == Some(cg); None => false }
+                if ws_match || gen_match {
+                  verified = true
+                  break
+                }
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        _ => ()
+      }
+    }
+    if attributed_to_me {
+      if !verified { return true }
+      continue
+    }
+    // Not matched in `memberChainPaths[member_sub]`: only exempt if positively attributed to ANOTHER member's
+    // `memberChains[other_sub]` (e.g. same-root revoked device) or `memberChainPaths[other_sub]`; otherwise fail closed
+    // (even on a fresh admin device with empty `memberChainPaths`).
+    let mut attributed_to_other = false
+    for entry in h.map("memberChains") {
+      let other_sub = entry.0
+      if other_sub == member_sub { continue }
+      match entry.1 {
+        base_codec::Json::Arr(o_chain_raw) if o_chain_raw.length() > 0 => {
+          let o_chain : Array[form::Json] = []
+          for e in o_chain_raw { o_chain.push(codec_to_form(e)) }
+          if lock::fold_person(o_chain, other_sub, pc) is Ok(_) && chain_ever_had_signer(o_chain, signer_key) {
+            attributed_to_other = true
+            break
+          }
+        }
+        _ => ()
+      }
+    }
+    if !attributed_to_other {
+      for entry in all_paths {
+        let other_sub = entry.0
+        if other_sub == member_sub { continue }
+        match entry.1 {
+          base_codec::Json::Arr(o_paths) => {
+            for op_raw in o_paths {
+              match op_raw {
+                base_codec::Json::Arr(o_chain_raw) if o_chain_raw.length() > 0 => {
+                  let o_chain : Array[form::Json] = []
+                  for e in o_chain_raw { o_chain.push(codec_to_form(e)) }
+                  match lock::fold_person(o_chain, other_sub, pc) {
+                    Ok(of) if chain_has_signer(of, signer_key) => {
+                      attributed_to_other = true
+                      break
+                    }
+                    _ => ()
+                  }
+                }
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+        if attributed_to_other { break }
+      }
+    }
+    if !attributed_to_other { return true }
+  }
+  false
+}
+
 /// The members' set-up devices `v` has no key for (`#missing`), or `device` alone, narrowed to `sub` / `box_key`: a
 /// device keyed to a box a member's certificate still names is left as it is; one whose box rotated only for a
 /// certificate of a member the key already was of.
@@ -49,6 +243,7 @@ fn ClientCore::vault_missing(
     match device { Some(x) => if x != d { continue }; None => () }
     match sub { Some(x) => if x != c.1 { continue }; None => () }
     match box_key { Some(x) => if vj_field(c.0, "box") != Some(x) { continue }; None => () }
+    if device is None && self.vault_is_unverified_cross_root_member(h, lock, v, c.1) { continue }
     match base_codec::json_obj_get(existing, d) {
       None => out.push(c)
       Some(had) => {
@@ -133,7 +328,7 @@ fn ClientCore::vault_seal_to(self : ClientCore, certs : Array[(base_codec::Json,
       continue
     }
     let eph = self.vault_random(32)
-    let w = vault_core::try_seal_with(vj_text(c.0, "box"), key, context, eph)
+    let w = vault_core::try_seal_with(vj_text(c.0, "box"), key, context, eph, kem=self.vault_kem())
     vault_core::zero_bytes(eph)
     match w {
       Some(wrapped) => {
@@ -1205,7 +1400,7 @@ fn ClientCore::vault_carry_on_k(self : ClientCore, ws : String, vid : String, de
         return
       }
     }
-    let pub_key = match vault_core::box_public(priv_key) { Ok(p) => p; Err(_) => "" }
+    let pub_key = match vault_core::box_public(priv_key, kem=self.vault_kem()) { Ok(p) => p; Err(_) => "" }
     for x in needs {
       if self.vault_kept_key(ws, x).is_some() {
         continue
@@ -1213,7 +1408,7 @@ fn ClientCore::vault_carry_on_k(self : ClientCore, ws : String, vid : String, de
       match vault_key_of_device(x, device) {
         Some(mine) =>
         if match base_codec::json_get(mine, "cert") { Some(c) => vj_text(c, "box") == pub_key; None => false } {
-          match vault_core::open_seal(priv_key, vj_text(mine, "wrapped"), vault_core::key_context(ws, vid, vj_num(x, "epoch"))) {
+          match vault_core::open_seal(priv_key, vj_text(mine, "wrapped"), vault_core::key_context(ws, vid, vj_num(x, "epoch")), kem=self.vault_kem()) {
             Ok(key) =>
             if self.vault_keep_key(ws, x, key, cap) {
               known.push((vj_num(x, "epoch"), key))

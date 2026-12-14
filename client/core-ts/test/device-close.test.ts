@@ -8,6 +8,8 @@ import { DEVICE_TABLES } from "../src/data.ts";
 import { HostError } from "../src/host.ts";
 import { HostWire } from "../src/station/wire.ts";
 import type { FakeHost } from "../src/testing.ts";
+import { parseJson, toJsonBytes } from "../src/util.ts";
+import { VERIFIED_KEPT_MOST } from "../src/vault/verified.ts";
 import { answers, apply, call, subscribe, v } from "./helpers.ts";
 import { started } from "./station-fixture.ts";
 
@@ -78,4 +80,31 @@ test("a device table that cannot be written as the core closes is said, not drop
   await assert.rejects(core.close(), (e: unknown) => e instanceof HostError && /device\/choice: disk full/.test(e.message));
   // What could be written was.
   assert.ok(host.storage.get("device/prefs"));
+});
+
+test("device/verified startup read failure merges and trims to VERIFIED_KEPT_MOST on recovery and close", async () => {
+  const { host, core: first } = await started();
+  await first.close();
+  const initial: Record<string, boolean> = {};
+  for (let i = 0; i < VERIFIED_KEPT_MOST; i++) initial[`d${String(i).padStart(4, "0")}`] = i % 2 === 0;
+  host.storage.set("device/verified", toJsonBytes(initial));
+
+  const get = host.storageGet.bind(host);
+  let failVerified = true;
+  host.storageGet = (key) => (key === "device/verified" && failVerified ? Effect.fail(new HostError("transient read error")) : get(key));
+
+  const core = await again(host);
+  assert.equal(core.inner.data.device.isUnloaded("verified"), true, "verified starts unloaded after transient read error");
+  for (let i = 0; i < 5; i++) core.inner.data.device.put("verified", `m${i}`, true);
+  failVerified = false;
+  await core.close();
+
+  const raw = host.storage.get("device/verified");
+  assert.ok(raw, "device/verified persisted on close");
+  const persisted = parseJson(raw) as Record<string, unknown>;
+  const keys = Object.keys(persisted);
+  assert.equal(keys.length, VERIFIED_KEPT_MOST, "merged verified table is trimmed to VERIFIED_KEPT_MOST");
+  assert.equal(keys[0], "d0005", "oldest 5 disk entries evicted");
+  assert.equal(persisted.d0000, undefined);
+  assert.equal(persisted.m4, true, "new in-memory entries retained");
 });

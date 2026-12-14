@@ -3,7 +3,7 @@
 // name kept beside one there, as the station names it.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { arrive as arriveWith, besides, closed, frontOf, fronted, keptName, MOST_TABS, opened as openedWith, readTabs, resolveTyped, shown, split, type FilesTabs, type Pane } from "../client/core-ts/src/drive-browse.ts";
+import { arrive as arriveWith, besides, closed, frontOf, fronted, keptName, MOST_TABS, opened as openedWith, readTabs, resolveTyped, shown, split, type FilesTabs, type Pane } from "../shared/drive-browse.ts";
 
 let ids = 0;
 const newId = () => `t${++ids}`;

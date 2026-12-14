@@ -60,7 +60,7 @@ export async function regenerateTitle(hub: Hub, thread: number, members: Session
         .map((m) => ({ role: m.authorKind, text: [...m.text].slice(0, 800).join("") }));
       if (conversation.length === 0) throw new TitleError("empty");
       if (closed) throw new TitleError("timeout");
-      const hasDisabled = (profile.disabledModels?.length ?? 0) > 0;
+      const hasDisabled = profile.modelPolicy === "allowlist" || (profile.disabledModels?.length ?? 0) > 0;
       const sameRuntime = runtime === row.runtime;
       const model = runtime === "agy" && !sameRuntime
         ? (pickAgySmallModel(profile, hub.accounts.healthOf(profile.id).check?.models)

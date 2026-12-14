@@ -3,7 +3,7 @@
 // (`features`), which is all a device goes by, whatever the device's own channel. What a feature's code runs on the
 // station decides by `stationFeature`, so a stable station runs none of it, however it is asked (a device, an agent).
 import { Effect, Layer } from "effect";
-import { FEATURES, type FeatureId, type FeatureSpec, stationFeatureIds } from "../../client/core-ts/src/features.ts";
+import { FEATURES, type FeatureId, type FeatureSpec, stationFeatureIds } from "../../shared/features.ts";
 import { Parts, Paths, StationConfig } from "./services.ts";
 import { channelOf } from "./updates/versions.ts";
 

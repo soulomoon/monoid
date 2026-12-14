@@ -1,0 +1,242 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_mesh"
+import "host_upkeep"
+import "station_replica"
+import "station_store"
+import "station_sys"
+import "host_runtime"
+
+let CL_OTHER : String = "ws-live-other"
+
+fn close_rosters(here : String, peer : String) -> base_codec::Json {
+  let rooms : Array[base_codec::Json] = []
+  for ws in [CL_HOME, CL_OTHER] {
+    rooms.push(base_codec::json_obj([
+      ("workspace", base_codec::json_str(ws)),
+      ("stations", base_codec::json_arr([base_codec::json_str(here), base_codec::json_str(peer)])),
+    ]))
+  }
+  base_codec::json_obj([
+    ("current", base_codec::json_bool(true)), ("station", base_codec::json_str(here)),
+    ("home", base_codec::json_str(CL_HOME)), ("workspaces", base_codec::json_arr(rooms)),
+  ])
+}
+
+// The live contract's original keeper only handles batches and heads.
+fn close_serve(root : String, ws : String, line : String, body : Option[Bytes]) -> Result[host_mesh::PeerAnswer, String] {
+  let req = copies_close_json(line)
+  let method = jstr(req, "method")
+  let origin = jstr(req, "origin")
+  if method == "replica.put" && jstr(req, "kind") == "file" {
+    host_upkeep::kept_put_file(root, ws, origin, jstr(req, "name"), body.unwrap_or(Bytes::new(0)))?
+  } else if method == "replica.drop" {
+    let names = fn(key : String) -> Array[String] {
+      let out : Array[String] = []
+      if let base_codec::Json::Arr(xs) = jget(req, key) {
+        for x in xs { if let base_codec::Json::Str(name) = x { out.push(name) } }
+      }
+      out
+    }
+    host_upkeep::kept_drop(root, ws, origin, jstr(req, "gen"), names("batches"), names("files"),
+      allow_current_gen_transcripts=(jget(req, "allowCurrentGenTranscripts") is base_codec::Json::Bool(true)))?
+  } else { return cl_serve_kept(root, ws, line, body, false) }
+  Ok(host_mesh::PeerAnswer::of(copies_close_json("{\"ok\":true}"), None))
+}
+
+fn close_held(root : String, ws : String) -> station_replica::Head {
+  let held = host_upkeep::kept_held(root, ws, CL_ORIGIN)
+  debug_assert(held.gens.length() == 1, "one generation in " + ws)
+  match held.gens[0].head { Some(h) => h; None => panic("missing head in " + ws) }
+}
+
+fn close_restore(root : String, dest : String, ws : String, gen : String, reuse : Bool, hash : String, initial : Bool = false) -> Unit {
+  let head = close_held(root, ws)
+  let dir = root + "/" + ws + "/" + CL_ORIGIN
+  debug_assert(head.gen == gen, "keep the original generation")
+  if !initial {
+    debug_assert(head.files.length() == 0, "no attachment references")
+    debug_assert(host_upkeep::kept_held(root, ws, CL_ORIGIN).files.length() == 0 &&
+      station_sys::lstat_raw(dir + "/files/" + hash).is_none(), "no exclusive bytes at the keeper")
+  }
+  debug_assert(station_sys::mkdir_p(dest), "create restore directory")
+  cl_init_db(dest + "/stillfail.db").close()
+  cl_stage_restore(dir + "/" + gen, dest, ws, CL_ORIGIN, gen, head)
+  if initial {
+    let bytes = match host_upkeep::kept_read(root, ws, CL_ORIGIN, "", hash) {
+      Ok(Some(b)) => b
+      _ => panic("missing exclusive file")
+    }
+    debug_assert(station_sys::write_file_atomic(dest + "/restore/copy/files/" + hash, bytes), "stage the old upload")
+  }
+  match builders_replica::take_back(builders_core::ShellClient::new(), "/", dest, dest + "/stillfail.db", 1700500000000.0) {
+    Ok(Some(_)) => ()
+    Ok(None) => panic("no restore")
+    Err(e) => panic(e)
+  }
+  let count = fn(sql : String) -> Int { mi_count(dest, "SELECT COUNT(*) AS n FROM " + sql) }
+  if initial {
+    debug_assert(count("entries WHERE text='gone' AND json_extract(attachments,'$[0].name')='only.txt'") == 1, "old message names the upload")
+    debug_assert(station_sys::read_file_strict(dest + "/sessions/chat/chat:gone/workspace/uploads/only.txt").unwrap_or(Bytes::new(0)) == "exclusive".to_bytes(), "restore the original bytes")
+    return
+  }
+  let survivor = if ws == CL_HOME { "chat:stay" } else { "chat:other" }
+  let fresh = reuse && ws == CL_HOME
+  let expected = if fresh { 2 } else { 1 }
+  debug_assert(count("sessions") == expected && count("entries") == expected, "only the expected chats and rows")
+  debug_assert(count("sessions WHERE key='" + survivor + "'") == 1 &&
+    count("entries WHERE text='msg " + survivor + " #1'") == 1, "keep the workspace's own chat")
+  debug_assert(count("entries WHERE COALESCE(attachments,'[]') NOT IN ('[]','')") == 0, "no old attachment")
+  if fresh {
+    debug_assert(count("sessions WHERE key='chat:gone' AND created_at=2") == 1 &&
+      count("entries WHERE text='new instance'") == 1, "keep the new instance")
+  }
+}
+
+// The origin runs twice. Only the keeper runs in the third scope, with no route to the origin.
+fn close_station(
+  w : World, data : String, target : String, handover : Bool,
+  ready : (host_upkeep::CopiesHandle) -> Unit,
+) -> Unit {
+  let here = if handover { CL_P1 } else { CL_ORIGIN }
+  let peer = if handover { CL_P2 } else { CL_P1 }
+  let plane = host_mesh::PlaneInbox::new()
+  let exports : host_runtime::BoundedChan[host_upkeep::ExportAsk] = host_runtime::BoundedChan::new(16)
+  let started : Channel[Bool] = Channel::new(1)
+  let interrupted : Channel[Bool] = Channel::new(1)
+  let delivered : Channel[Bool] = Channel::new(1)
+  let offline = AtomicInt::new(0)
+  let asks = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let mut hellos = 0
+      let mut failed = false
+      let verified : Map[String,Bool] = Map::new()
+      while let Some(m) = cl_asked(plane.input.recv()) {
+        match m {
+          host_mesh::PlaneMessage::Rosters(reply) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(close_rosters(here, peer), None)))
+          }
+          host_mesh::PlaneMessage::Ask(room, to, line, raw, _, reply) => {
+            let ws = room.unwrap_or(CL_HOME)
+            let req = copies_close_json(line)
+            let method = jstr(req, "method")
+            debug_assert(to == peer, "only the current peer is reachable")
+            let _ = asks.fetch_add(1)
+            if offline.load() != 0 { reply.tell_unreached("offline"); continue }
+            // Copies sends hello after the initial synchronous levels. Leave the replies pending
+            // so they cannot trigger another level while the origin closes.
+            if method == "replica.hello" {
+              hellos += 1
+              if hellos == 2 { let _ = started.send(true) }
+              continue
+            }
+            if handover && ws == CL_HOME && !failed && method == "replica.put" && jstr(req,"kind") == "head" {
+              failed = true
+              reply.tell(Err("interrupted"))
+              let _ = interrupted.send(true)
+              continue
+            }
+            let body = match raw { Some(b) => Some(b.to_bytes()); None => None }
+            let result = close_serve(target, ws, line, body)
+            reply.tell(result)
+            if handover && method == "replica.held" && !verified.contains(ws) {
+              let held = host_upkeep::kept_held(target, ws, CL_ORIGIN)
+              if held.gens.length() == 1 && held.gens[0].head.is_some() {
+                verified.set(ws,true)
+                if verified.length() == 2 { let _ = delivered.send(true) }
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let exp = match builders_replica::Exporter::new(
+        builders_core::ShellClient::new(), "/", data + "/stillfail.db", data + "/replica", data, here,
+        fn() -> Double { 1700000000000.0 },
+      ) { Ok(e) => e; Err(e) => panic(e) }
+      while let Some(ask) = exports.recv() { cl_run_exporter(exp, ask) }
+      exp.close()
+    })
+    let h = host_upkeep::CopiesHandle::start(w, s, data, plane, exports, clock_ms=Some(AtomicInt::new(100000)))
+    debug_assert(started.recv_timeout(6000L) is Ok(Some(true)), "initial levels finished")
+    if handover {
+      debug_assert(interrupted.recv_timeout(6000L) is Ok(Some(true)), "interrupt the first head")
+      let partial = host_upkeep::kept_held(target, CL_HOME, CL_ORIGIN)
+      debug_assert(partial.gens.length() == 1 && partial.gens[0].head.is_none() &&
+        partial.gens[0].batches.length() > 0, "only batches arrived")
+      let _ = close_held(host_upkeep::kept_root(data), CL_HOME)
+      h.advance_clock_ms(5000L)
+      debug_assert(delivered.recv_timeout(6000L) is Ok(Some(true)), "resume both workspaces without the origin")
+    }
+    offline.store(1)
+    let before = asks.load()
+    ready(h)
+    let drained = match h.begin_deletion_drain() { Some(r) => r; None => panic("start drain") }
+    debug_assert(drained.recv_timeout(2000L) is Ok(Some(Ok(()))), "close before the gather timer")
+    h.stop()
+    exports.close()
+    plane.input.close()
+    debug_assert(asks.load() == before, "no peer asks while closing")
+  })
+}
+
+fn close_handover(w : World, root : String, reuse : Bool) -> Unit {
+  let dir = root + (if reuse { "/close-reuse" } else { "/close-delete" })
+  let data = dir + "/origin"
+  let keeper = dir + "/keeper"
+  let kept = host_upkeep::kept_root(keeper)
+  let dest = dir + "/next"
+  debug_assert(station_sys::mkdir_p(data) && station_sys::mkdir_p(kept) && station_sys::mkdir_p(dest), "create stations")
+  let file = data + "/stillfail.db"
+  let store = match station_store::Store::open(file) { Ok(st) => st; Err(e) => panic(e.message) }
+  let _ = cl_insert_chat(store.db, data, "chat:other", 1)
+  debug_assert(store.db.run("UPDATE sessions SET ws=? WHERE key='chat:other'", [base_codec::json_str(CL_OTHER)]).is_ok(), "other workspace")
+  let _ = cl_insert_chat(store.db, data, "chat:stay", 1)
+  let key = "chat:gone"
+  let tid = cl_insert_chat(store.db, data, key, 2)
+  let room = data + "/sessions/chat/" + key + "/workspace"
+  debug_assert(store.db.run("UPDATE sessions SET workspace=? WHERE key='chat:gone'", [base_codec::json_str(room)]).is_ok(), "managed workspace")
+  let uploads = room + "/uploads"
+  let path = uploads + "/only.txt"
+  let bytes = "exclusive".to_bytes()
+  debug_assert(station_sys::mkdir_p(uploads) && station_sys::write_file_atomic(path, bytes), "exclusive attachment")
+  debug_assert(store.db.run("UPDATE entries SET text='gone',attachments=json_array(json_object('name','only.txt','path',?,'size',9)) WHERE thread=? AND n=2",
+    [base_codec::json_str(path),base_codec::json_int64(tid)]).is_ok(), "attach exclusive bytes")
+  let mut gen = ""
+  let mut other = ""
+  let mut hash = ""
+  close_station(w, data, kept, false, fn(h) {
+    let head = close_held(kept, CL_HOME)
+    gen = head.gen
+    other = close_held(kept, CL_OTHER).gen
+    debug_assert(head.messages == 3 && head.files.length() == 1, "the peer received the old chat")
+    hash = head.files.keys()[0]
+    close_restore(kept, dir+"/before", CL_HOME, gen, false, hash, initial=true)
+    debug_assert(h.begin_deletion(), "admit deletion")
+    let tails : Array[base_codec::Json] = []
+    debug_assert(store.delete_session(key, tails=Some(tails), now=1001L) is Ok(true) && tails.length() == 1, "delete and capture tails")
+    h.removed(key, "", [tid], tails[0])
+    if reuse {
+      let fresh = cl_insert_chat(store.db, data, key, 1)
+      debug_assert(store.db.run("UPDATE sessions SET created_at=2 WHERE key='chat:gone'", []).is_ok() &&
+        store.db.run("UPDATE entries SET text='new instance' WHERE thread=?", [base_codec::json_int64(fresh)]).is_ok(), "reuse the key")
+      h.told("[{\"type\":\"session\",\"key\":\"chat:gone\"},{\"type\":\"thread\",\"id\":" + fresh.to_string() + "}]")
+    }
+    h.end_deletion()
+  })
+  store.close()
+  let reopened = match station_store::Store::open(file) { Ok(st) => st; Err(e) => panic(e.message) }
+  close_station(w, data, kept, false, fn(_) { () })
+  reopened.close()
+  close_restore(kept, dir+"/peer-home", CL_HOME, gen, reuse, hash)
+  close_restore(kept, dir+"/peer-other", CL_OTHER, other, false, hash)
+  cl_init_db(keeper+"/stillfail.db").close()
+  debug_assert(station_sys::write_file_atomic(keeper+"/config.json", "{\"backup\":{\"mode\":\"manual\",\"stations\":[],\"acceptOthers\":false}}".to_bytes()), "retire the keeper")
+  close_station(w, keeper, dest, true, fn(_) { () })
+  close_restore(dest, dir+"/next-home", CL_HOME, gen, reuse, hash)
+  close_restore(dest, dir+"/next-other", CL_OTHER, other, false, hash)
+}

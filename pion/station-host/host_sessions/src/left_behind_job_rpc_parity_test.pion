@@ -5,6 +5,7 @@
 import "base_codec"
 import "host_http"
 import "host_runtime"
+import "sessions_core"
 import "sql_db"
 import "station_jobs"
 import "station_sessions_host"
@@ -114,8 +115,8 @@ test "parity(remote-jobs-ends): remote_store_jobs_ends returns {id:{state,endedA
     stop_deadline_at: None,
     notices: [],
   }
-  jobs.jobs.set("j-override", j_ov)
-  jobs.jobs.set("j-mem-only", j_mem)
+  let _ = jobs.load_from_store(j_ov)
+  let _ = jobs.load_from_store(j_mem)
 
   // Empty ids -> empty JSON object.
   let empty = match remote_store_jobs_ends(sdb, jobs, base_codec::json_arr([])) {
@@ -241,7 +242,7 @@ test "parity(remote-jobs-ends): Remoting start_jobs_ends offloads SQLite read to
     stop_deadline_at: None,
     notices: [],
   }
-  jobs.jobs.set("j-live", j_live)
+  let _ = jobs.load_from_store(j_live)
 
   // 4. Execute the queued WaitPool job against the real read-only SQLite connection -> posts RemoteJobsEndsDone.
   let queued_job = match waits.queue.try_recv() {
@@ -282,6 +283,245 @@ test "parity(remote-jobs-ends): Remoting start_jobs_ends offloads SQLite read to
     }
   })
   debug_assert(busy_err.is_some(), "expected busy refusal when WaitPool is full")
+
+  desk.close()
+  let _ = db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "parity(remote-jobs-ends): withNotices=true runs zero actor-thread SQL on finish even with relaunched exited jobs and matches said_k hash preimage byte-for-byte" {
+  let dir = "/tmp/sf-rje-notices-" + station_sys::random_hex(6).unwrap_or("test")
+  let _ = station_sys::mkdir_p(dir)
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  let _ = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec(station_store::core_schema_ddl())?
+    let _ = t.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,ended_at,log) VALUES('j-hist','t1','s1','exited','h','','',100,500,'')", [])?
+    let _ = t.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,ended_at,log) VALUES('j-tie','t2','s1','failed','t','','',100,600,'')", [])?
+    let _ = t.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,ended_at,log) VALUES('j-empty','t3','s1','exited','e','','',100,NULL,'')", [])?
+    let _ = t.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,ended_at,log) VALUES('j-live','t4','s1','running','l','','',100,NULL,'')", [])?
+    for i in 0..<50 {
+      let id = "j-old-" + i.to_string()
+      let tok = "tok-old-" + i.to_string()
+      let _ = t.run("INSERT INTO jobs(id,token,session_key,state,name,command,cwd,started_at,ended_at,log) VALUES(?1,?2,'s1','exited','old','','',100,700,'')", [base_codec::json_str(id), base_codec::json_str(tok)])?
+    }
+    Ok(())
+  })
+  for i in 0..<25 {
+    debug_assert(station_store::add_job_notice(db, "j-hist", 1000L + i.to_int64(), "h-" + i.to_string()).is_ok(), "hist notice")
+  }
+  debug_assert(station_store::add_job_notice(db, "j-tie", 2000L, "tie-first").is_ok(), "tie notice 1")
+  debug_assert(station_store::add_job_notice(db, "j-tie", 2000L, "tie-second").is_ok(), "tie notice 2")
+  debug_assert(station_store::add_job_notice(db, "j-tie", 3000L, "tie-latest").is_ok(), "tie notice 3")
+  debug_assert(station_store::add_job_notice(db, "j-live", 1000L, "started").is_ok(), "live notice 1")
+
+  let jobs = abp_jobs(dir)
+  // Simulate JobManager::relaunch loading 50 exited jobs from the last 14 days into memory.
+  for i in 0..<50 {
+    let id = "j-old-" + i.to_string()
+    let _ = jobs.load_from_store(
+      station_jobs::JobRecord::{
+        id,
+        session: "s1",
+        name: "old",
+        command: "",
+        cwd: "",
+        port: None,
+        token: "tok-old-" + i.to_string(),
+        state: station_jobs::JobState::Exited,
+        pgid: None,
+        start_time_ms: None,
+        exit_code: Some(0),
+        started_at: 100L,
+        ended_at: Some(700L),
+        restarts: 0,
+        log_path: "",
+        watch: false,
+        queued: false,
+        screen: false,
+        small: false,
+        ran_at: None,
+        next_restart_at: None,
+        stop_deadline_at: None,
+        notices: [],
+      },
+    )
+  }
+  // Also include a live memory-only job not yet written to SQLite (must default notices to []).
+  let _ = jobs.load_from_store(
+    station_jobs::JobRecord::{
+      id: "j-mem-only",
+      session: "s1",
+      name: "m",
+      command: "",
+      cwd: "",
+      port: None,
+      token: "t-mem",
+      state: station_jobs::JobState::Running,
+      pgid: None,
+      start_time_ms: None,
+      exit_code: None,
+      started_at: 100L,
+      ended_at: None,
+      restarts: 0,
+      log_path: "",
+      watch: false,
+      queued: false,
+      screen: false,
+      small: false,
+      ran_at: None,
+      next_restart_at: None,
+      stop_deadline_at: None,
+      notices: [],
+    },
+  )
+
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(b) => b; Err(e) => panic("mailbox: " + e) }
+  let waits = WaitPool::new(1, 4)
+  let desk = RemoteJobsEndsDesk::new()
+  desk.waits = Some(waits)
+
+  let ids_list : Array[base_codec::Json] = [
+    base_codec::json_str("j-hist"),
+    base_codec::json_str("j-tie"),
+    base_codec::json_str("j-empty"),
+    base_codec::json_str("j-live"),
+    base_codec::json_str("j-mem-only"),
+  ]
+  for i in 0..<50 {
+    ids_list.push(base_codec::json_str("j-old-" + i.to_string()))
+  }
+  let ids_arg = base_codec::json_arr(ids_list)
+  let mut replied : Option[Result[base_codec::Json, station_sessions_host::RpcError]] = None
+  desk.start(dir, db, jobs, box, [ids_arg, base_codec::json_bool(false), base_codec::json_bool(true)], fn(res) { replied = Some(res) })
+  debug_assert(replied.is_none(), "queued off-actor")
+
+  // Run the off-actor WaitPool read, then mutate live in-memory state while proving finish executes 0 actor-thread SQL.
+  let queued_job = match waits.queue.try_recv() {
+    Ok(Some(Job::RemoteJobsEnds(j))) => j
+    _ => panic("expected RemoteJobsEnds job queued")
+  }
+  queued_job.run()
+  let _ = jobs.load_from_store(
+    station_jobs::JobRecord::{
+      id: "j-live",
+      session: "s1",
+      name: "l",
+      command: "",
+      cwd: "",
+      port: None,
+      token: "t4",
+      state: station_jobs::JobState::Exited,
+      pgid: None,
+      start_time_ms: None,
+      exit_code: Some(0),
+      started_at: 100L,
+      ended_at: Some(999L),
+      restarts: 0,
+      log_path: "",
+      watch: false,
+      queued: false,
+      screen: false,
+      small: false,
+      ran_at: None,
+      next_restart_at: None,
+      stop_deadline_at: None,
+      notices: [],
+    },
+  )
+  let mut actor_sql_on_finish = 0
+  db.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _vm : Int, _scan : Int) -> Unit {
+    actor_sql_on_finish += 1
+  }))
+  match box.receive() {
+    Some(Request::RemoteJobsEndsDone(req_id, res)) => desk.finish(jobs, req_id, res)
+    _ => panic("expected RemoteJobsEndsDone")
+  }
+  db.set_query_observer(None)
+  debug_assert(actor_sql_on_finish == 0, "desk.finish must execute 0 actor-thread SQL queries even with 50+ jobs in JobManager, got " + actor_sql_on_finish.to_string())
+
+  let batch_val = match replied {
+    Some(Ok(v)) => v
+    Some(Err(e)) => panic("unexpected error: " + e.message)
+    None => panic("expected reply")
+  }
+  let eh = base_codec::json_get(batch_val, "j-hist").unwrap_or(base_codec::json_null())
+  match base_codec::json_get(eh, "notices") {
+    Some(base_codec::Json::Arr(ns)) => {
+      debug_assert(ns.length() == 20, "j-hist capped at 20 notices, got " + ns.length().to_string())
+      debug_assert(field(ns[0], "text") == "h-24" && field(ns[19], "text") == "h-5", "j-hist newest 20 in order")
+    }
+    _ => panic("expected j-hist notices")
+  }
+  let ee = base_codec::json_get(batch_val, "j-empty").unwrap_or(base_codec::json_null())
+  match base_codec::json_get(ee, "notices") {
+    Some(base_codec::Json::Arr(ns)) => debug_assert(ns.length() == 0, "j-empty has [] notices")
+    _ => panic("expected j-empty notices")
+  }
+  let el = base_codec::json_get(batch_val, "j-live").unwrap_or(base_codec::json_null())
+  debug_assert(field(el, "state") == "exited", "j-live overlaid state")
+  match base_codec::json_get(el, "notices") {
+    Some(base_codec::Json::Arr(ns)) => {
+      debug_assert(ns.length() == 1 && field(ns[0], "text") == "started", "j-live preserves off-actor DB notices")
+    }
+    _ => panic("expected j-live notices")
+  }
+  let em = base_codec::json_get(batch_val, "j-mem-only").unwrap_or(base_codec::json_null())
+  debug_assert(field(em, "state") == "running", "j-mem-only overlaid state")
+  match base_codec::json_get(em, "notices") {
+    Some(base_codec::Json::Arr(ns)) => debug_assert(ns.length() == 0, "j-mem-only defaults notices to []")
+    _ => panic("expected j-mem-only notices")
+  }
+
+  // Real-DB end-to-end `said_k` vs `jobsEnds(withNotices=true)` hash preimage parity across all shapes.
+  for check_id in ["j-hist", "j-tie", "j-empty", "j-live", "j-old-0"] {
+    let legacy_job = match jobs.get(check_id) {
+      Some(j) => job_row(j)
+      None => match station_store::get_job(db, check_id) {
+        Ok(Some(sr)) => job_row(stored_job(sr))
+        _ => panic("missing legacy job " + check_id)
+      }
+    }
+    let legacy_ns_rows = match station_store::list_job_notices(db, check_id, newest=Some(20)) {
+      Ok(r) => r
+      Err(e) => panic("list_job_notices: " + e.message)
+    }
+    let legacy_ns : Array[base_codec::Json] = []
+    for n in legacy_ns_rows {
+      legacy_ns.push(base_codec::json_obj([("at", base_codec::json_int64(n.at)), ("text", base_codec::json_str(n.text))]))
+    }
+    let legacy_preimage = sessions_core::js_text(base_codec::json_arr([
+      sessions_core::field_of(legacy_job, "state"),
+      sessions_core::field_of(legacy_job, "endedAt"),
+      base_codec::json_arr(legacy_ns),
+    ]))
+    let batch_entry = base_codec::json_get(batch_val, check_id).unwrap_or(base_codec::json_null())
+    let batch_preimage = sessions_core::js_text(base_codec::json_arr([
+      sessions_core::field_of(batch_entry, "state"),
+      sessions_core::field_of(batch_entry, "endedAt"),
+      sessions_core::field_of(batch_entry, "notices"),
+    ]))
+    debug_assert(legacy_preimage == batch_preimage, "said_k vs jobsEnds hash preimage mismatch for " + check_id + ": legacy=" + legacy_preimage + " batch=" + batch_preimage)
+  }
+
+  // Synchronous fallback (waits = None) must return the exact same shape when args[2] == true.
+  desk.waits = None
+  let mut sync_replied : Option[Result[base_codec::Json, station_sessions_host::RpcError]] = None
+  desk.start(dir, db, jobs, box, [ids_arg, base_codec::json_bool(false), base_codec::json_bool(true)], fn(res) { sync_replied = Some(res) })
+  match sync_replied {
+    Some(Ok(v)) => {
+      let el = base_codec::json_get(v, "j-live").unwrap_or(base_codec::json_null())
+      match base_codec::json_get(el, "notices") {
+        Some(base_codec::Json::Arr(ns)) => debug_assert(ns.length() == 1 && field(ns[0], "text") == "started", "sync fallback preserves notices")
+        _ => panic("expected sync fallback notices")
+      }
+    }
+    _ => panic("expected sync fallback ok")
+  }
 
   desk.close()
   let _ = db.close()

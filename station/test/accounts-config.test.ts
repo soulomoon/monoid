@@ -8,7 +8,7 @@ import { accessEnv, billedPerUse, codexOverrides, dshRoute, OPENCODE, piRoute, p
 import { groupOf } from "../src/agents/providers.ts";
 import type { Profile } from "../src/agents/runtime.ts";
 import { agyCatalog } from "../src/agents/agy.ts";
-import { hubConfig, refusesModel, runs, spelling } from "../src/sessions/config.ts";
+import { allModelsDisabled, hubConfig, refusesModel, runs, spelling } from "../src/sessions/config.ts";
 import { fingerprint, resolvedModel } from "../src/sessions/decision.ts";
 import { fitsModel, pickProfile, serves } from "../src/sessions/pool.ts";
 import { pickHaikuModel } from "../src/sessions/selection-intent.ts";
@@ -42,7 +42,7 @@ test("a config is filled in from what it says", () => {
   assert.deepEqual(config.profiles[0]!.runtimes, ["claude"]);
   const og = config.profiles[1]!;
   assert.deepEqual([og.home, og.models], ["/abs/og", ["a", "b"]]);
-  assert.deepEqual(og.runtimes, ["claude", "codex", "dsh", "pi"]);
+  assert.deepEqual(og.runtimes, ["claude", "codex", "dsh", "pi", "mar"]);
   assert.equal(profileEnv(og, "codex").X, "1");
   assert.equal(profileEnv(og, "codex").OPENCODE_GO_KEY, "k");
   assert.equal(config.warmMs, 300_000);
@@ -89,16 +89,16 @@ test("a config from before providers loads as it was", () => {
     ],
   };
   checkConfig(raw, "/x");
-  // DeepSeek Harness and Pi run every key: DeepSeek's (chat completions only) runs nothing else.
-  assert.deepEqual(hubConfig(raw, "/x").profiles.map((p) => p.runtimes), [["claude", "codex", "dsh", "pi"], ["claude", "dsh", "pi"], ["codex"], ["dsh", "pi"]]);
+  // MAR follows the existing targets for each compatible key.
+  assert.deepEqual(hubConfig(raw, "/x").profiles.map((p) => p.runtimes), [["claude", "codex", "dsh", "pi", "mar"], ["claude", "dsh", "pi", "mar"], ["codex"], ["dsh", "pi", "mar"]]);
 });
 
 test("a key runs every runtime it can and a subscription its own", () => {
-  assert.deepEqual(runtimesOf("opencode-go", undefined), ["claude", "codex", "dsh", "pi"]);
-  assert.deepEqual(runtimesOf("anthropic-api", "codex"), ["claude", "dsh", "pi"]);
-  assert.deepEqual(runtimesOf("subscription", "codex"), ["codex"]);
+  assert.deepEqual(runtimesOf("opencode-go", undefined), ["claude", "codex", "dsh", "pi", "mar"]);
+  assert.deepEqual(runtimesOf("anthropic-api", "codex"), ["claude", "dsh", "pi", "mar"]);
+  assert.deepEqual(runtimesOf("subscription", "codex"), ["codex", "mar"]);
   assert.deepEqual(runtimesOf("subscription", "dsh"), [], "DeepSeek Harness has no subscription here");
-  assert.deepEqual(runtimesOf("subscription", "pi"), [], "nor Pi");
+  assert.deepEqual(runtimesOf("subscription", "pi"), ["pi"], "Pi's: the Google AI Ultra plan");
   assert.deepEqual(runtimesOf("env", "dsh"), ["dsh"]);
   assert.deepEqual(runtimesOf("env", undefined), []);
 });
@@ -143,7 +143,7 @@ test("Command Code and Open Design are gateways reached with a bearer key on all
     const profile: Profile = { id, runtime: "claude", home: `homes/${id}`, access: { kind: "api-provider", provider: id, key: "k" } };
     assert.deepEqual(dshRoute(profile), { kind: "pi", name, api: "openai-completions", baseURL: `${root}/v1` });
     assert.deepEqual(piRoute(profile), { name, api: "openai-completions", baseURL: `${root}/v1` });
-    assert.deepEqual(profileRuntimes(profile), ["claude", "codex", "dsh", "pi"]);
+    assert.deepEqual(profileRuntimes(profile), ["claude", "codex", "dsh", "pi", "mar"]);
   }
 });
 
@@ -301,6 +301,40 @@ test("a subscription runs only what its tier's check lists of the models it name
   assert.equal(vertexTiered.profiles[0]!.model, "gemini-4-neon-high");
   assert.equal(vertexTiered.profiles[0]!.models.includes("claude-opus-5-5"), false);
   assert.equal(vertexTiered.profiles[0]!.models.includes("gemini-4-neon-high"), true);
+});
+
+test("allowlist policy separates providers, dates and explicit runtime variants", () => {
+  const own = "openai/gpt-oss-120b";
+  const other = "groq/gpt-oss-120b";
+  const dated = "openai/gpt-oss-120b-20261210";
+  const profile = { id: "router", runtime: "claude", models: [own, other, dated], modelPolicy: "allowlist", allowedModels: [own] };
+  const found = () => [own, other, dated, "openai/new-model"];
+  const p = hubConfig({ profiles: [profile] }, "/data", found).profiles[0]!;
+  assert.deepEqual(p.models, [own]);
+  assert.deepEqual(p.excludedModels, [other, dated, "openai/new-model"]);
+  assert.equal(p.model, own);
+  assert.equal(spelling(p, "gpt-oss-120b"), own);
+  assert.equal(refusesModel(p, "gpt-oss-120b"), true);
+  assert.equal(refusesModel(p, " OPENAI/GPT-OSS-120B[1M] "), false);
+  assert.equal(spelling(p, other), null);
+  assert.equal(spelling(p, dated), null);
+  assert.equal(spelling(p, "gpt-oss-120b-20261210"), null);
+  const empty = hubConfig({ profiles: [{ ...profile, allowedModels: [] }] }, "/data", found).profiles[0]!;
+  assert.equal(allModelsDisabled(empty), true);
+  assert.equal(refusesModel(empty, null), true);
+  assert.equal(empty.model, undefined);
+});
+
+test("allowlist failover accepts only a unique approved Claude version alias", () => {
+  const own = "anthropic/claude-opus-5.5";
+  const other = "other/claude-opus-5-5";
+  const base = { id: "router", runtime: "claude", models: [own, other], modelPolicy: "allowlist" };
+  const one = hubConfig({ profiles: [{ ...base, allowedModels: [own] }] }, "/data").profiles[0]!;
+  assert.equal(spelling(one, "claude-opus-5-5"), own);
+  assert.equal(spelling(one, other), null);
+  assert.equal(spelling(one, "claude-opus-5-5-20261210"), null);
+  const two = hubConfig({ profiles: [{ ...base, allowedModels: [own, other] }] }, "/data").profiles[0]!;
+  assert.equal(spelling(two, "claude-opus-5-5"), null);
 });
 
 test("disabledModels filters enabled models per profile without affecting sibling profiles", () => {

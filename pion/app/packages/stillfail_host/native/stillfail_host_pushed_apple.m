@@ -1,4 +1,4 @@
-// iOS's silent push for the Pion core (`STILLFAIL_CORE=pion`), 1:1 with client/hermes-host/apple_core.mm
+// iOS's silent push for the Pion core (`STILLFAIL_CORE=pion`), 1:1 with the Hermes core's apple_core.mm
 // (`mb_core_start` taking a push's core, `mb_core_start_alone`, `mb_core_stop_alone`, `mb_core_ask`, `push_from_core`,
 // `asks_failed`, `mb_core_pushed`): what a push is about brought onto the device while the app is behind (invar's
 // ios_app.m `didReceiveRemoteNotification` calls `mb_core_pushed`, whose weak no-op this replaces), over the one
@@ -28,8 +28,9 @@
 #include <string.h>
 #include <unistd.h>
 
+
 typedef void (*stillfail_core_message_fn)(const char *json, size_t len, const uint8_t *bytes, size_t blen, void *ctx);
-/* `client/hermes-host/core_api.h`, as `core_pion.c` answers it. */
+/* `pion/client-core/packages/core_abi/native/core_api.h`, as `core_pion.c` answers it. */
 extern void mb_core_start(const char *data_dir, const char *cloud_origin, int beta, stillfail_core_message_fn on_message,
                           void *ctx);
 extern void mb_core_send(const char *json, size_t len, const uint8_t *bytes, size_t blen);
@@ -109,8 +110,12 @@ static void pushed_asks_failed(void) {
 // nobody (a core started alone says nothing until the app takes it, which asks for its sign-in again).
 static void pushed_core_said(const char *json, size_t len, const uint8_t *bytes, size_t blen, void *ctx) {
   (void)ctx;
-  if (json && len >= 8 && memcmp(json, "{\"fatal\"", 8) == 0) atomic_store_explicit(&g_dead, 1, memory_order_release);
-  if (json && pushed_from_core(json, len)) return;
+  if (json && len >= 8 && memcmp(json, "{\"fatal\"", 8) == 0) {
+    atomic_store_explicit(&g_dead, 1, memory_order_release);
+  }
+  if (json && pushed_from_core(json, len)) {
+    return;
+  }
   stillfail_core_message_fn app = atomic_load_explicit(&g_app, memory_order_acquire);
   if (app) app(json, len, bytes, blen, atomic_load_explicit(&g_app_ctx, memory_order_acquire));
 }

@@ -28,6 +28,14 @@ let ROUTER_CONNECTS_SQL : String = "SELECT connect FROM comma_router_connects WH
 
 let TASK_PARTICIPANTS_SQL : String = "SELECT connect, email FROM comma_task_participants WHERE thread = ? ORDER BY connect, email LIMIT 128"
 
+let UNREAD_SAID_COVERING_SQL : String = "SELECT e.n, e.author_kind, e.author FROM thread_state t JOIN entries e INDEXED BY entries_said ON e.thread = t.thread AND e.n = t.said_n AND e.kind = 'message' AND e.letter IS NULL WHERE t.thread = ?"
+
+let UNREAD_SAID_LEGACY_SQL : String = "SELECT e.n, e.author_kind, e.author FROM thread_state t JOIN entries e ON e.thread = t.thread AND e.n = t.said_n WHERE t.thread = ?"
+
+let UNREAD_SAID_BATCH_COVERING_SQL : String = "SELECT t.thread, e.n, e.author_kind, e.author FROM json_each(?1) j CROSS JOIN thread_state t ON t.thread = CAST(j.value AS INTEGER) CROSS JOIN entries e INDEXED BY entries_said ON e.thread = t.thread AND e.n = t.said_n AND e.kind = 'message' AND e.letter IS NULL"
+
+let UNREAD_SAID_BATCH_LEGACY_SQL : String = "SELECT t.thread, e.n, e.author_kind, e.author FROM thread_state t JOIN entries e ON e.thread = t.thread AND e.n = t.said_n WHERE t.thread IN (SELECT CAST(value AS INTEGER) FROM json_each(?))"
+
 /// /^[^\s@]+@[^\s@]+$/
 pub fn participant_email_like(s : String) -> Bool {
   let units = js_json::utf16_units(s)
@@ -483,16 +491,17 @@ fn card_info_at(
 }
 
 /// outflow.ts `unreadBy`: whether a chat's latest message is one its creator has not read,
-/// past where they read it to.
+/// past where they read it to. Uses covering index `entries_said` when present to avoid table lookups into `entries`.
 fn unread_by(
   db : sql_db::Db,
   thread : base_codec::Json,
   ref_str : String,
   email : String,
+  has_entries_said : Bool,
 ) -> Result[Bool, readops_core::ReadError] {
   let said = match readops_core::one(
     db,
-    "SELECT e.n, e.author_kind, e.author FROM thread_state t JOIN entries e ON e.thread = t.thread AND e.n = t.said_n\n    WHERE t.thread = ?",
+    if has_entries_said { UNREAD_SAID_COVERING_SQL } else { UNREAD_SAID_LEGACY_SQL },
     [thread],
   ) {
     Ok(Some(r)) => r
@@ -645,6 +654,7 @@ fn attention_of(
   need_info : Option[(Option[String], Option[String])],
   creator : Option[String],
   email : Option[String],
+  has_entries_said : Bool,
 ) -> Result[Option[base_codec::Json], readops_core::ReadError] {
   match latest {
     base_codec::Json::Null => return Ok(None)
@@ -689,7 +699,7 @@ fn attention_of(
       }
       _ => return Ok(None)
     }
-    let unread = match unread_by(db, readops_core::field(thread, "id"), c, jscase::lower(e)) {
+    let unread = match unread_by(db, readops_core::field(thread, "id"), c, jscase::lower(e), has_entries_said) {
       Ok(b) => b
       Err(err) => return Err(err)
     }
@@ -1118,6 +1128,10 @@ pub fn outflow_chats(
     Ok(b) => b
     Err(e) => return Err(e)
   }
+  let has_entries_said = match readops_core::exists_in(db, "index", "entries_said") {
+    Ok(b) => b
+    Err(e) => return Err(e)
+  }
   let chats : Array[base_codec::Json] = []
   for i in 0..<listed.length() {
     let (thread, members, last_active_at, connect) = listed[i]
@@ -1186,7 +1200,7 @@ pub fn outflow_chats(
       Ok(pair) => pair
       Err(e) => return Err(e)
     }
-    let attention = match attention_of(db, thread, latest, resolved_state, need_info, creator, email) {
+    let attention = match attention_of(db, thread, latest, resolved_state, need_info, creator, email, has_entries_said) {
       Ok(a) => a
       Err(e) => return Err(e)
     }
@@ -1816,6 +1830,14 @@ pub fn outflow_chats_json(
   if !ready {
     return Err(readops_core::ReadError::App(OUTFLOW_CHATS_PENDING))
   }
+  // Asked by key (`threads`, `sessions`: a Task index's chats-only build after those chats moved, stats.ts): only those
+  // chats, each as a whole read gives it, with `gone` the asked ones a whole read would not give now.
+  let keyed = match outflow_keys_of(args) {
+    Ok(k) => k
+    Err(e) => return Err(e)
+  }
+  let page : Option[(Int, Option[String])] = if keyed is Some(_) { None } else { page }
+  let requested : Array[base_codec::Json] = []
   let cursor : Option[(Double, Double)] = match page {
     Some((_, Some(before))) => {
       let parts = readops_core::str_split_byte(before, 46)
@@ -1835,7 +1857,34 @@ pub fn outflow_chats_json(
   }
   let cand_keys : Array[String] = []
   let candidates : Map[String, (base_codec::Json, Double)] = Map::new()
-  for i in 0..<scopes.length() {
+  match keyed {
+    Some((tkeys, skeys)) => {
+      let scopes_json = base_codec::json_str(sql_db::stringify_json(base_codec::json_arr(scopes)))
+      match db.each_row(OUTFLOW_ASKED_SQL, [tkeys, skeys, scopes_json], fn(cur : sql_db::RowCursor) -> Unit { requested.push(cur.json(0)) }) {
+        Ok(_) => ()
+        Err(e) => return Err(readops_core::map_sql_err(e))
+      }
+      for i in 0..<scopes.length() {
+        match db.each_row(
+          OUTFLOW_CHAT_KEYED_SQL,
+          [tkeys, skeys, scopes_json, scopes[i], since],
+          fn(cur : sql_db::RowCursor) -> Unit {
+            let tv = cur.json(0)
+            let k = readops_core::id_key(tv)
+            if !candidates.contains(k) {
+              cand_keys.push(k)
+            }
+            candidates.set(k, (tv, cur.double(1)))
+          },
+        ) {
+          Ok(_) => ()
+          Err(e) => return Err(readops_core::map_sql_err(e))
+        }
+      }
+    }
+    None => ()
+  }
+  for i in 0..<(if keyed is Some(_) { 0 } else { scopes.length() }) {
     let sc = scopes[i]
     let order_res = match cursor {
       Some((at, t)) => {
@@ -1913,6 +1962,10 @@ pub fn outflow_chats_json(
     sb.write_string("{\"since\":")
     sql_db::write_json_num(sb, since_num)
     sb.write_string(",\"chats\":[]")
+    if keyed is Some(_) {
+      outflow_write_gone(sb, requested, Map::new())
+      return Ok(sb.to_string())
+    }
     match page {
       Some(_) => sb.write_string(if more { ",\"more\":true,\"next\":null}" } else { ",\"more\":false,\"next\":null}" })
       None => sb.write_byte(125 as Byte)
@@ -2055,6 +2108,10 @@ pub fn outflow_chats_json(
     sb.write_string("{\"since\":")
     sql_db::write_json_num(sb, since_num)
     sb.write_string(",\"chats\":[]")
+    if keyed is Some(_) {
+      outflow_write_gone(sb, requested, Map::new())
+      return Ok(sb.to_string())
+    }
     match page {
       Some(_) => sb.write_string(if more { ",\"more\":true,\"next\":null}" } else { ",\"more\":false,\"next\":null}" })
       None => sb.write_byte(125 as Byte)
@@ -2205,15 +2262,11 @@ pub fn outflow_chats_json(
       Err(e) => return Err(readops_core::map_sql_err(e))
     }
   }
-  // Batch `comma_router_connects` and `comma_task_participants` for `"chat"` threads with keyset early stop.
-  let has_router_connects = match readops_core::exists_in(db, "table", "comma_router_connects") {
-    Ok(b) => b
-    Err(e) => return Err(e)
-  }
-  let has_task_participants = match readops_core::exists_in(db, "table", "comma_task_participants") {
-    Ok(b) => b
-    Err(e) => return Err(e)
-  }
+  // Optional tables (`comma_router_connects`, `comma_task_participants`) and the covering index `entries_said`, as the
+  // connection's kept schema says (sql_db schema.pion).
+  let has_router_connects = match db.has_schema("table", "comma_router_connects") { Ok(b) => b; Err(e) => return Err(readops_core::map_sql_err(e)) }
+  let has_task_participants = match db.has_schema("table", "comma_task_participants") { Ok(b) => b; Err(e) => return Err(readops_core::map_sql_err(e)) }
+  let has_entries_said = match db.has_schema("index", "entries_said") { Ok(b) => b; Err(e) => return Err(readops_core::map_sql_err(e)) }
   let router_by_thread : Map[String, Array[String]] = Map::new()
   if has_router_connects && chat_tid_arr.length() > 0 {
     match db.each_row(
@@ -2515,10 +2568,11 @@ pub fn outflow_chats_json(
     }
   }
   // Batch `unread_by` (2 SQL queries total for all unarchived `all_done` chat threads).
+  // Uses covering index `entries_said` when present so SQLite never touches `entries` table pages.
   let said_by_thread : Map[String, (Double, String, String)] = Map::new()
   if unread_tids.length() > 0 {
     match db.each_row(
-      "SELECT t.thread, e.n, e.author_kind, e.author FROM thread_state t JOIN entries e ON e.thread = t.thread AND e.n = t.said_n WHERE t.thread IN (SELECT CAST(value AS INTEGER) FROM json_each(?))",
+      if has_entries_said { UNREAD_SAID_BATCH_COVERING_SQL } else { UNREAD_SAID_BATCH_LEGACY_SQL },
       [readops_core::ids_json(unread_tids)],
       fn(cur : sql_db::RowCursor) -> Unit {
         let tk = readops_core::id_key(cur.json(0))
@@ -2812,6 +2866,15 @@ pub fn outflow_chats_json(
     sb.write_byte(125 as Byte)
   }
   sb.write_byte(93 as Byte)
+  if keyed is Some(_) {
+    let shown : Map[String, Bool] = Map::new()
+    for i in 0..<listed.length() {
+      let (thread, _, _, _) = listed[i]
+      shown.set(thread.id_k, true)
+    }
+    outflow_write_gone(sb, requested, shown)
+    return Ok(sb.to_string())
+  }
   match page {
     None => {
       sb.write_byte(125 as Byte)
@@ -2831,4 +2894,78 @@ pub fn outflow_chats_json(
   }
   sb.write_byte(125 as Byte)
   Ok(sb.to_string())
+}
+
+// A keyed `outflowChats` (`threads`, `sessions`) asks at most this many of each.
+let OUTFLOW_KEYS_MOST : Int = 1000
+
+// The chats of the sessions named that are of the scopes read (`?3`, as builders_index `outflow_scope_expr` scopes a
+// session): a session of another workspace names no chat, so `gone` says nothing of it.
+let OUTFLOW_SESSION_CHATS_SQL : String = "SELECT m.thread FROM thread_sessions m JOIN sessions s ON s.key = m.session WHERE m.session IN (SELECT value FROM json_each(?2)) AND (CASE WHEN s.ws IS NULL THEN 'H' ELSE 'W' || s.ws END) IN (SELECT value FROM json_each(?3))"
+
+// The chats asked by key: those named, and those of the sessions named of the scopes read, the lowest first.
+let OUTFLOW_ASKED_SQL : String = "SELECT CAST(value AS INTEGER) AS thread FROM json_each(?1) UNION " + OUTFLOW_SESSION_CHATS_SQL + " ORDER BY 1"
+
+// Of a scope's order (`?4`), the chats asked by key that a whole read from `since` (`?5`) would take.
+let OUTFLOW_CHAT_KEYED_SQL : String = "SELECT thread, at FROM outflow_chat_order WHERE scope = ?4 AND dirty = 0 AND at >= ?5 AND thread IN (SELECT CAST(value AS INTEGER) FROM json_each(?1) UNION " + OUTFLOW_SESSION_CHATS_SQL + ")"
+
+/// The keys an `outflowChats` asks by (`threads`: chat ids, `sessions`: session keys), as two JSON array parameters;
+/// None when it names neither (a whole read).
+fn outflow_keys_of(args : base_codec::Json) -> Result[Option[(base_codec::Json, base_codec::Json)], readops_core::ReadError] {
+  let t = readops_core::json_val(args, "threads")
+  let s = readops_core::json_val(args, "sessions")
+  if t is None && s is None {
+    return Ok(None)
+  }
+  let bad = readops_core::ReadError::App("invalid outflow chat keys")
+  let tids : Array[base_codec::Json] = []
+  match t {
+    Some(base_codec::Json::Arr(items)) => {
+      if items.length() > OUTFLOW_KEYS_MOST { return Err(bad) }
+      for v in items {
+        match v {
+          base_codec::Json::Num(n, _) => {
+            if !js_json::is_integer(n) || n < 1.0 { return Err(bad) }
+            tids.push(base_codec::json_str(readops_core::id_key(v)))
+          }
+          _ => return Err(bad)
+        }
+      }
+    }
+    None => ()
+    _ => return Err(bad)
+  }
+  let skeys : Array[base_codec::Json] = []
+  match s {
+    Some(base_codec::Json::Arr(items)) => {
+      if items.length() > OUTFLOW_KEYS_MOST { return Err(bad) }
+      for v in items {
+        match v {
+          base_codec::Json::Str(_) => skeys.push(v)
+          _ => return Err(bad)
+        }
+      }
+    }
+    None => ()
+    _ => return Err(bad)
+  }
+  Ok(Some((readops_core::ids_json(tids), readops_core::ids_json(skeys))))
+}
+
+/// A keyed read's end: `gone`, the asked chats not among those given (none such, out of the asked scope or of the
+/// window, or with no session the asker sees), the lowest first.
+fn outflow_write_gone(sb : StringBuilder, requested : Array[base_codec::Json], shown : Map[String, Bool]) -> Unit {
+  sb.write_string(",\"gone\":[")
+  let mut first = true
+  for i in 0..<requested.length() {
+    if shown.contains(readops_core::id_key(requested[i])) {
+      continue
+    }
+    if !first {
+      sb.write_byte(44 as Byte)
+    }
+    first = false
+    sql_db::write_json_val(sb, requested[i])
+  }
+  sb.write_string("]}")
 }

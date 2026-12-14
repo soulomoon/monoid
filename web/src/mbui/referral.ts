@@ -10,7 +10,7 @@
 // 4xx), it goes, never asked again; a failure on the way (no network, a 5xx, `rate_limited`) keeps it with the
 // account it was for, claimed again as the next page of the app loads; a code kept past `KEPT_MS` goes unclaimed.
 
-import { ClientAuthTracker } from "../../../client/core-ts/src/client-auth.ts";
+import { ClientAuthTracker } from "../../../client/client-auth.ts";
 
 /** Where this browser keeps the code it arrived with until it is claimed. */
 export const PENDING = "stillfail.pendingRef";

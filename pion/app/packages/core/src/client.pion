@@ -39,6 +39,7 @@ pub struct Sub {
   priv lists : collections::OrderedMap[String, KeyedField]
   priv mut told : Option[Array[codec::Json]]
   priv mut later : Option[Later]
+  priv mut drag_later : Option[Later]
   priv mut sub_conn : Int64
   priv mut sub_auth_gen : Int
   priv mut sub_vault_gen : Int
@@ -46,6 +47,7 @@ pub struct Sub {
   priv mut masked : Bool
   priv mut masked_auth_gen : Int
   priv mut masked_vault_gen : Int
+  priv mut after_keep : Option[Int]
 }
 
 ///|
@@ -231,7 +233,7 @@ struct Later {
 /// What it holds as the core has it: its messages read and applied, as Client::take applies them to one let go of.
 /// Read once: what it read is its base after. If any queued frame fails to parse or is malformed (e.g. a lone UTF-16
 /// surrogate or truncated frame), fail closed (`None`) so a stale `base` is never kept under a newer keep token `v`.
-fn Later::now(self : Later) -> Option[codec::Json] {
+fn Later::now(self : Later, chat : Bool = false) -> Option[codec::Json] {
   let mut v = self.base
   for i, text in self.raw {
     let msg = match parse_wire_json(text) { Some(x) => x, Option::None => {
@@ -246,6 +248,7 @@ fn Later::now(self : Later) -> Option[codec::Json] {
       self.whole = false
       return Option::None
     }
+    let m = if chat { preview_frame(m, None) } else { m }
     match (collections::ordered_map_get_mapkey(m, "value"), collections::ordered_map_get_mapkey(m, "delta"), v) {
       (Some(whole), _, _) if i == 0 && self.whole => v = Some(whole)
       (_, Some(Array(ops)), Some(had)) => v = Some(apply_delta(had, ops))
@@ -278,7 +281,7 @@ fn Sub::catch_up(self : Sub) -> Unit {
   match self.later {
     Some(l) => {
       self.later = Option::None
-      self.value = l.now()
+      self.value = l.now(chat=topic_name(self.topic) == "chat")
     }
     Option::None => ()
   }
@@ -348,6 +351,9 @@ pub struct Client {
   priv send_bytes : (String, Bytes) -> Unit
   priv subs : collections::OrderedMap[Int, Sub]
   priv by_key : collections::OrderedMap[String, Sub]
+  priv echo_subs : collections::OrderedMap[String, Array[Sub]]
+  priv keeping_by_look : collections::OrderedMap[String, Array[Sub]]
+  priv limit_by_base : collections::OrderedMap[String, Array[Sub]]
   priv calls : collections::OrderedMap[Int, (Result[codec::Json, codec::Json]) -> Unit]
   priv progress : collections::OrderedMap[Int, (codec::Json, Option[Bytes]) -> Unit]
   priv quiet_names : collections::OrderedMap[String, (codec::Json) -> Bool]
@@ -358,6 +364,7 @@ pub struct Client {
   priv said_calls : collections::OrderedMap[Int, Bool]
   priv mut next_id : Int
   priv mut epoch : Int
+  priv retire_due : Array[(Int, Int)]
   priv mut generation : Int
   priv mut beside : Option[Bytes]
   mut version : Int
@@ -376,8 +383,6 @@ pub struct Client {
   priv focus_chat_by_window : collections::OrderedMap[String, codec::Json]
   priv mut reports : Option[codec::Json]
   priv perf_calls : collections::OrderedMap[Int, String]
-  priv let_go_of : collections::OrderedMap[Int, String]
-  priv unheld_counts : collections::OrderedMap[String, (Int, Int)]
   priv mut keeps : (String, codec::Json) -> Int
   priv kept : collections::OrderedMap[String, (Later, String, String, codec::Json)]
   priv mut tells : (String, codec::Json) -> Array[(String, codec::Json)]
@@ -408,6 +413,8 @@ pub struct Client {
   priv call_auth_ctx : collections::OrderedMap[Int, (Int64, String, String, String, Int, Int, Bool)]
   priv auth_listeners : Array[(Int, (AuthScope) -> Unit)]
   priv mut next_auth_listener : Int
+  // (the subscriptions whose messages wait while a finger drags (drag_defer.pion), in the order each first waited)
+  priv drag_deferred_ids : Array[Int]
 }
 
 ///|
@@ -421,6 +428,9 @@ pub fn Client::new(send : (String) -> Unit, send_bytes? : (String, Bytes) -> Uni
     send_bytes: send_bytes,
     subs: collections::ordered_map_new(),
     by_key: collections::ordered_map_new(),
+    echo_subs: collections::ordered_map_new(),
+    keeping_by_look: collections::ordered_map_new(),
+    limit_by_base: collections::ordered_map_new(),
     calls: collections::ordered_map_new(),
     progress: collections::ordered_map_new(),
     quiet_names: collections::ordered_map_new(),
@@ -431,6 +441,7 @@ pub fn Client::new(send : (String) -> Unit, send_bytes? : (String, Bytes) -> Uni
     said_calls: collections::ordered_map_new(),
     next_id: 1,
     epoch: 0,
+    retire_due: [],
     generation: 0,
     beside: Option::None,
     version: 0,
@@ -446,8 +457,6 @@ pub fn Client::new(send : (String) -> Unit, send_bytes? : (String, Bytes) -> Uni
     echo_waits: collections::ordered_map_new(),
     timing: Option::None,
     perf_calls: collections::ordered_map_new(),
-    let_go_of: collections::ordered_map_new(),
-    unheld_counts: collections::ordered_map_new(),
     keeps: fn(_, _) { 0 },
     kept: collections::ordered_map_new(),
     tells: fn(_, _) { [] },
@@ -478,6 +487,7 @@ pub fn Client::new(send : (String) -> Unit, send_bytes? : (String, Bytes) -> Uni
     call_auth_ctx: collections::ordered_map_new(),
     auth_listeners: [],
     next_auth_listener: 1,
+    drag_deferred_ids: [],
   }
 }
 
@@ -652,6 +662,39 @@ pub fn Client::vault_gen_of(self : Client, workspace : String, vault? : String) 
   let wa = if workspace == "" { 0 } else { collections::ordered_map_get_mapkey(self.vaults_all_gen, workspace).unwrap_or(0) }
   let m1 = if g > wa { g } else { wa }
   if m1 > self.vault_global_gen { m1 } else { self.vault_global_gen }
+}
+
+///|
+/// `workspace`'s effective `authGen` before an `{auth}` boundary takes its entry (`auth_gen_of`'s): a scope's
+/// own entry first seen at or below the global one (a workspace registered after the first snapshot) is no boundary.
+fn Client::workspace_auth_eff(self : Client, ws : String) -> Int {
+  let w = collections::ordered_map_get_mapkey(self.workspace_auth_gen, ws).unwrap_or(0)
+  if w > self.global_auth_gen { w } else { self.global_auth_gen }
+}
+
+///|
+/// The effective `vaultGen` of a `vaults` key (`ws` or `ws/vault`) before a boundary takes it (`vault_gen_of`'s).
+/// `all_before` holds the `vaultsAll` entries as they were before the snapshot being taken stepped them: a
+/// `VaultWorkspace` boundary drops only the workspace's `vaults`, so a vault (`ws/vault`) stepped with it is still its own.
+fn Client::vault_key_eff(self : Client, key : String, all_before? : collections::OrderedMap[String, Int]) -> Int {
+  let ws = match utf16::find(key, "/") {
+    Some(i) => utf16::slice(key, 0, i)
+    None => key
+  }
+  let g = collections::ordered_map_get_mapkey(self.vault_gen, key).unwrap_or(0)
+  let wa = match collections::opt_bind(all_before, fn(b) { collections::ordered_map_get_mapkey(b, ws) }) {
+    Some(w) => w
+    None => collections::ordered_map_get_mapkey(self.vaults_all_gen, ws).unwrap_or(0)
+  }
+  let m1 = if g > wa { g } else { wa }
+  if m1 > self.vault_global_gen { m1 } else { self.vault_global_gen }
+}
+
+///|
+/// The effective `vaultGen` of `ws`'s `vaultsAll` entry before a boundary takes it.
+fn Client::vaults_all_eff(self : Client, ws : String) -> Int {
+  let wa = collections::ordered_map_get_mapkey(self.vaults_all_gen, ws).unwrap_or(0)
+  if wa > self.vault_global_gen { wa } else { self.vault_global_gen }
 }
 
 ///|
@@ -938,13 +981,14 @@ fn Client::invalidate_scope_inner(self : Client, scope_ : AuthScope, mask : Bool
     }
     if s.ending {
       // Seal in-flight `o.keeping` / `ending` subscriptions so late messages can never write back.
-      s.keeping = false
+      self.set_keeping(s, false)
       s.gen_expired = true
       s.value = Option::None
       s.held = Option::None
       s.later = Option::None
-      self.subs.remove(s.id)
-      self.let_go(s.id, "topic " + topic_name(s.topic))
+      s.drag_later = Option::None
+      self.drop_sub(s.id)
+      self.keep_settled(s.id)
     } else {
       let preserved = match scope_ {
         .Workspace(ws) if !mask && topic_name(s.topic) == "workspaces" =>
@@ -955,6 +999,7 @@ fn Client::invalidate_scope_inner(self : Client, scope_ : AuthScope, mask : Bool
       s.held = Option::None
       s.error = Option::None
       s.later = Option::None
+      s.drag_later = Option::None
       s.told = Option::None
       s.from = Option::None
       s.waiting = false
@@ -1084,18 +1129,226 @@ fn echo_topic(name : String) -> Option[String] {
 }
 
 ///|
+/// Canonical length-prefixed encoding of a JSON value (object keys sorted), so equal JSON values produce the same
+/// lookup key regardless of parameter insertion order.
+fn canonical_json_into(b : StringBuilder, v : codec::Json) -> Unit {
+  match v {
+    codec::Json::Null => b.write_char('n')
+    codec::Json::True => b.write_char('T')
+    codec::Json::False => b.write_char('F')
+    codec::Json::Number(d, _) => {
+      let s = d.to_string()
+      b.write_char('d')
+      b.write_string(utf16::len(s).to_string())
+      b.write_char(':')
+      b.write_string(s)
+    }
+    codec::Json::String(x) => {
+      b.write_char('s')
+      b.write_string(utf16::len(x).to_string())
+      b.write_char(':')
+      b.write_string(x)
+    }
+    codec::Json::Array(xs) => {
+      b.write_char('a')
+      b.write_string(xs.length().to_string())
+      b.write_char(':')
+      for x in xs {
+        canonical_json_into(b, x)
+      }
+    }
+    codec::Json::Object(m) => {
+      let ks : Array[String] = []
+      { let it = collections::ordered_map_keys_iter(m); while true { match (it.next)() { Some(k) => ks.push(k), None => break } } }
+      collections::arr_sort_string(ks)
+      b.write_char('o')
+      b.write_string(ks.length().to_string())
+      b.write_char(':')
+      for k in ks {
+        b.write_string(utf16::len(k).to_string())
+        b.write_char(':')
+        b.write_string(k)
+        match collections::ordered_map_get_mapkey(m, k) {
+          Some(mv) => canonical_json_into(b, mv)
+          Option::None => b.write_char('_')
+        }
+      }
+    }
+  }
+}
+
+///|
+fn echo_sub_key_parts(topic : String, station : Option[codec::Json], form : Option[codec::Json]) -> String {
+  let b = StringBuilder()
+  b.write_string(utf16::len(topic).to_string())
+  b.write_char(':')
+  b.write_string(topic)
+  match station {
+    Option::None => b.write_char('?')
+    Some(v) => {
+      b.write_char('!')
+      canonical_json_into(b, v)
+    }
+  }
+  match form {
+    Option::None => b.write_char('?')
+    Some(v) => {
+      b.write_char('!')
+      canonical_json_into(b, v)
+    }
+  }
+  b.to_string()
+}
+
+///|
+fn echo_sub_key(topic_val : codec::Json) -> Option[String] {
+  guard topic_val is codec::Json::Object(m) else { return Option::None }
+  let name = topic_name(topic_val)
+  if name != "agentEnvForm" && name != "profileFlow" {
+    return Option::None
+  }
+  Some(echo_sub_key_parts(name, collections::ordered_map_get_mapkey(m, "station"), collections::ordered_map_get_mapkey(m, "form")))
+}
+
+///|
+fn limit_base_key(topic_val : codec::Json) -> Option[String] {
+  guard topic_val is codec::Json::Object(m) && collections::ordered_map_get_mapkey(m, "limit") is Some(_) else { return Option::None }
+  let ks : Array[String] = []
+  { let it = collections::ordered_map_keys_iter(m); while true { match (it.next)() { Some(k) => {
+    if k != "limit" {
+      ks.push(k)
+    }
+  }, None => break } } }
+  collections::arr_sort_string(ks)
+  let b = StringBuilder()
+  b.write_string(ks.length().to_string())
+  b.write_char(':')
+  for k in ks {
+    b.write_string(utf16::len(k).to_string())
+    b.write_char(':')
+    b.write_string(k)
+    match collections::ordered_map_get_mapkey(m, k) {
+      Some(v) => canonical_json_into(b, v)
+      Option::None => b.write_char('_')
+    }
+  }
+  Some(b.to_string())
+}
+
+///|
+fn bucket_add_sub(buckets : collections::OrderedMap[String, Array[Sub]], key : String, s : Sub) -> Unit {
+  match collections::ordered_map_get_mapkey(buckets, key) {
+    Some(arr) => {
+      for x in arr {
+        if physical_equal(x, s) {
+          return
+        }
+      }
+      arr.push(s)
+    }
+    Option::None => buckets.set(key, [s])
+  }
+}
+
+///|
+fn bucket_remove_sub(buckets : collections::OrderedMap[String, Array[Sub]], key : String, s : Sub) -> Unit {
+  match collections::ordered_map_get_mapkey(buckets, key) {
+    Some(arr) => {
+      for let mut i = 0; i < arr.length(); i = i + 1 {
+        if physical_equal(arr[i], s) {
+          collections::arr_remove(arr, i) |> ignore
+          if arr.is_empty() {
+            buckets.remove(key)
+          }
+          return
+        }
+      }
+    }
+    Option::None => ()
+  }
+}
+
+///|
+/// Register `s` into `self.subs` and all secondary subscription indices.
+fn Client::add_sub(self : Client, s : Sub) -> Unit {
+  self.subs.set(s.id, s)
+  match echo_sub_key(s.topic) {
+    Some(k) => bucket_add_sub(self.echo_subs, k, s)
+    Option::None => ()
+  }
+  if s.keeping {
+    bucket_add_sub(self.keeping_by_look, s.look, s)
+  }
+  match limit_base_key(s.topic) {
+    Some(k) => bucket_add_sub(self.limit_by_base, k, s)
+    Option::None => ()
+  }
+}
+
+///|
+/// Remove subscription `id` from `self.subs` and all secondary subscription indices.
+fn Client::drop_sub(self : Client, id : Int) -> Unit {
+  match collections::ordered_map_get_mapkey(self.subs, id) {
+    Some(s) => {
+      self.subs.remove(id)
+      match echo_sub_key(s.topic) {
+        Some(k) => bucket_remove_sub(self.echo_subs, k, s)
+        Option::None => ()
+      }
+      bucket_remove_sub(self.keeping_by_look, s.look, s)
+      match limit_base_key(s.topic) {
+        Some(k) => bucket_remove_sub(self.limit_by_base, k, s)
+        Option::None => ()
+      }
+    }
+    Option::None => ()
+  }
+}
+
+///|
+/// Clear `self.subs` and all secondary subscription indices.
+fn Client::clear_subs(self : Client) -> Unit {
+  self.subs.clear()
+  self.echo_subs.clear()
+  self.keeping_by_look.clear()
+  self.limit_by_base.clear()
+}
+
+///|
+/// Toggle `s.keeping` while keeping `keeping_by_look` in sync.
+fn Client::set_keeping(self : Client, s : Sub, on : Bool) -> Unit {
+  if s.keeping == on {
+    return
+  }
+  s.keeping = on
+  if on {
+    bucket_add_sub(self.keeping_by_look, s.look, s)
+  } else {
+    bucket_remove_sub(self.keeping_by_look, s.look, s)
+  }
+}
+
+///|
 /// The subscription to the draft an edit `name` with `params` changes (`echo_topic`: its topic, the same station and
 /// form), if the client has one.
 fn Client::echo_of(self : Client, name : String, params : codec::Json) -> Option[Sub] {
   guard echo_topic(name) is Some(topic) else { return Option::None }
   guard params is codec::Json::Object(p) else { return Option::None }
-  { let it = collections::ordered_map_iter_lazy(self.subs); while true { match (it.next)() { Some((_, s)) => {
-    guard s.topic is codec::Json::Object(t) else { continue }
-    if topic_name(s.topic) == topic && collections::ordered_map_get_mapkey(t, "station") == collections::ordered_map_get_mapkey(p, "station") && collections::ordered_map_get_mapkey(t, "form") == collections::ordered_map_get_mapkey(p, "form") {
-      return Some(s)
+  let want_station = collections::ordered_map_get_mapkey(p, "station")
+  let want_form = collections::ordered_map_get_mapkey(p, "form")
+  let key = echo_sub_key_parts(topic, want_station, want_form)
+  match collections::ordered_map_get_mapkey(self.echo_subs, key) {
+    Some(bucket) => {
+      for s in bucket {
+        guard s.topic is codec::Json::Object(t) else { continue }
+        if collections::ordered_map_get_mapkey(t, "station") == want_station && collections::ordered_map_get_mapkey(t, "form") == want_form {
+          return Some(s)
+        }
+      }
+      Option::None
     }
-  }, None => break } } }
-  Option::None
+    Option::None => Option::None
+  }
 }
 
 ///|
@@ -1154,6 +1407,7 @@ fn Client::subscribe_as(self : Client, topic : String, params : collections::Ord
         lists: collections::ordered_map_new(),
         told: Option::None,
         later: Option::None,
+        drag_later: Option::None,
         sub_conn: self.conn_id,
         sub_auth_gen: cur_a,
         sub_vault_gen: cur_v,
@@ -1161,11 +1415,22 @@ fn Client::subscribe_as(self : Client, topic : String, params : collections::Ord
         masked: is_masked,
         masked_auth_gen: if is_masked { cur_a } else { 0 },
         masked_vault_gen: if is_masked { cur_v } else { 0 },
+        after_keep: Option::None,
       }
-      self.subs.set(id, s)
+      self.add_sub(s)
       self.by_key.set(look, s)
       self.show_kept_of(s)
-      self.ask(s)
+      // (one of it let go of keeping its value, whose version the core has not said yet: asked once it has, with that
+      // version (`have`), not whole now. A topic let go of as a page leaves and read by the next one a moment later
+      // (the settings list's `workspace`, `stations`, `profiles` as Home's go) is answered `same`, not sent again)
+      match self.keeping_of(s) {
+        Some(o) => {
+          s.after_keep = Some(o.id)
+          self.end_sub_wait(s.id)
+          self.sub_waits.set(s.id, (self.start_wait)("core: \{s.key}"))
+        }
+        Option::None => self.ask(s)
+      }
       match self.timing {
         Some(f) => f(id, topic, Option::None, false)
         Option::None => ()
@@ -1191,13 +1456,18 @@ fn Client::show_kept_of(self : Client, s : Sub) -> Unit {
     }
     Option::None => {
       let mut last : Option[Sub] = Option::None
-      { let it = collections::ordered_map_iter_lazy(self.subs); while true { match (it.next)() { Some((_, o)) => {
-        if o.keeping && !o.gen_expired && o.look == s.look && o.holds() &&
-        o.sub_conn == self.conn_id && o.sub_auth_gen == cur_auth && o.sub_vault_gen == cur_vault &&
-        collections::opt_map_or(last, true, fn(l) { l.id < o.id }) {
-          last = Some(o)
+      match collections::ordered_map_get_mapkey(self.keeping_by_look, s.look) {
+        Some(bucket) => {
+          for o in bucket {
+            if o.keeping && !o.gen_expired && o.look == s.look && o.holds() &&
+            o.sub_conn == self.conn_id && o.sub_auth_gen == cur_auth && o.sub_vault_gen == cur_vault &&
+            collections::opt_map_or(last, true, fn(l) { l.id < o.id }) {
+              last = Some(o)
+            }
+          }
         }
-      }, None => break } } }
+        Option::None => ()
+      }
       collections::opt_bind(last, fn(o) {
         o.catch_up()
         collections::opt_map(o.value, fn(v) { (self.kept_sanitizer)(name, v) })
@@ -1214,21 +1484,79 @@ fn Client::show_kept_of(self : Client, s : Sub) -> Unit {
 }
 
 ///|
+/// The subscription of `s`'s topic let go of keeping its value whose version the core has not said yet (Client::take
+/// settles it), of this connection and generations (no connection said yet, as before a core's handshake or in a
+/// replay: the core's own word decides, Client::take, its `v` stale or not): the last one. Only one holding a
+/// value of the core's (`version` above 0), the one the core's word keeps (Client::take): one let go of before its
+/// first answer keeps nothing, and `s` is asked whole at once, never after a wait that brings no `have`.
+fn Client::keeping_of(self : Client, s : Sub) -> Option[Sub] {
+  let cur_auth = self.current_auth_gen(s.topic)
+  let cur_vault = self.current_vault_gen(s.topic)
+  let mut last : Option[Sub] = Option::None
+  match collections::ordered_map_get_mapkey(self.keeping_by_look, s.look) {
+    Some(bucket) => {
+      for o in bucket {
+        if o.keeping && !o.gen_expired && o.look == s.look && o.id != s.id && o.version > 0 && o.holds() &&
+        (self.conn_id == 0L || o.sub_conn == self.conn_id && o.sub_auth_gen == cur_auth && o.sub_vault_gen == cur_vault) &&
+        collections::opt_map_or(last, true, fn(l) { l.id < o.id }) {
+          last = Some(o)
+        }
+      }
+    }
+    Option::None => ()
+  }
+  last
+}
+
+///|
+/// Those waiting for one let go of keeping its value (Client::keeping_of) that `gone` says will not say its version
+/// here, or that is no longer held at all: asked now (Client::ask), with nothing kept of it, so whole.
+fn Client::keep_settled_by(self : Client, gone : (Sub) -> Bool) -> Unit {
+  let due = collections::ordered_map_values_iter(self.subs).filter(fn(o) {
+    match o.after_keep {
+      Some(k) => match collections::ordered_map_get_mapkey(self.subs, k) { Some(w) => gone(w), Option::None => true }
+      Option::None => false
+    }
+  }).to_array()
+  collections::arr_sort_by_key(due, fn(o) { o.id })
+  for o in due {
+    self.ask(o)
+  }
+}
+
+///|
+/// The one let go of with `id` keeping its value is gone (its version said and kept, or it was sealed): those asked
+/// of it meanwhile are asked now, with what is kept of it if anything is (Client::ask). No watchdog timer is needed:
+/// both cores answer `unsubscribe(keep: true)` unconditionally (`client/core-ts/src/store.ts` `unsubscribe` and
+/// `pion/client-core/packages/protocol/src/router.pion` `CoreRequest::Unsubscribe`), and any path that drops that
+/// reply (core restart, connection switch, error, auth/vault invalidation, or `forget_kept`) releases waiters via
+/// `keep_settled` or `keep_settled_by`.
+fn Client::keep_settled(self : Client, id : Int) -> Unit {
+  let due = collections::ordered_map_values_iter(self.subs).filter(fn(o) { o.after_keep == Some(id) }).to_array()
+  collections::arr_sort_by_key(due, fn(o) { o.id })
+  for o in due {
+    self.ask(o)
+  }
+}
+
+///|
 /// Of topic `t` with a `limit` (the first rows of a list, more of them asked now), a subscription to it that has a
 /// value with other params alike but its limit: what its first value comes as what changed from.
 fn Client::from_of(self : Client, t : codec::Json) -> Option[Int] {
   guard !(self.sensitive_policy)(topic_name(t), t) else { return Option::None }
   guard t is codec::Json::Object(want) && collections::ordered_map_get_mapkey(want, "limit") is Some(_) else { return Option::None }
+  guard limit_base_key(t) is Some(base) else { return Option::None }
+  guard collections::ordered_map_get_mapkey(self.limit_by_base, base) is Some(bucket) else { return Option::None }
   let cur_auth = self.current_auth_gen(t)
   let cur_vault = self.current_vault_gen(t)
   let mut best : Option[Sub] = Option::None
-  { let it = collections::ordered_map_iter_lazy(self.subs); while true { match (it.next)() { Some((_, s)) => {
+  for s in bucket {
     guard !s.ending && !s.gen_expired && s.sub_conn == self.conn_id && s.sub_auth_gen == cur_auth && s.sub_vault_gen == cur_vault && s.value is Some(_) && s.topic is codec::Json::Object(has) && has.length() == want.length() else { continue }
     let alike = collections::ordered_map_iter_lazy(want).all(fn(kv) { kv.0 == "limit" || collections::ordered_map_get_mapkey(has, kv.0) == Some(kv.1) })
     if alike && collections::ordered_map_get_mapkey(has, "limit") is Some(_) && (best is Option::None || collections::opt_map_or(best, 0, fn(b) { b.id }) < s.id) {
       best = Some(s)
     }
-  }, None => break } } }
+  }
   collections::opt_map(best, fn(s) { s.id })
 }
 
@@ -1237,17 +1565,33 @@ fn Client::watch_retirement(self : Client, s : Sub) -> Unit {
   let epoch = self.epoch
   let id = s.id
   s.changes.on_unwatched(fn() {
-    signals::after_flush(fn() {
-      if self.epoch == epoch {
-        match collections::ordered_map_get_mapkey(self.subs, id) {
-          Some(current) => {
-            current.clear_retirement_watch()
-            self.retire_if_unused(current)
+    // (those let go of in one flush retired after it together, by the order they were asked in: which of them lost its
+    // last reader first is the readers' graph's as its last rebuild left it, a frame's slicing's, never the app's)
+    // (each with the client's epoch it was watched in: one from before a reset is no subscription of this one, whose
+    // ids begin at 1 again; Client::reset lets go of those still due)
+    let first = self.retire_due.is_empty()
+    if !self.retire_due.contains((id, epoch)) {
+      self.retire_due.push((id, epoch))
+    }
+    // (after_flush runs at once outside a flush: the id is in before it is asked)
+    if first {
+      signals::after_flush(fn() {
+        let due = self.retire_due.copy()
+        self.retire_due.clear()
+        collections::arr_sort_by_key(due, fn(d) { d.0 })
+        for d in due {
+          if d.1 == self.epoch {
+            match collections::ordered_map_get_mapkey(self.subs, d.0) {
+              Some(current) => {
+                current.clear_retirement_watch()
+                self.retire_if_unused(current)
+              }
+              Option::None => ()
+            }
           }
-          Option::None => ()
         }
-      }
-    })
+      })
+    }
   })
 }
 
@@ -1257,6 +1601,16 @@ pub fn Client::peek_topic(self : Client, topic : String, params? : collections::
   let params = match params { Some(v) => v, None => collections::ordered_map_new() }
 
   collections::ordered_map_get_mapkey(self.by_key, subscribe_key(topic, params))
+}
+
+///|
+/// Read-only lookup of an existing subscription's integer id (0 when absent). Acquires no subscription and adds no signal dependency.
+pub fn Client::sub_id(self : Client, topic : String, params? : collections::OrderedMap[String, codec::Json]) -> Int {
+  let params = match params { Some(v) => v, None => collections::ordered_map_new() }
+  match collections::ordered_map_get_mapkey(self.by_key, subscribe_key(topic, params)) {
+    Some(s) => s.id
+    Option::None => 0
+  }
 }
 
 ///|
@@ -1273,6 +1627,7 @@ pub fn Client::topic_generation(self : Client, topic : String, params? : collect
 
 ///|
 fn Client::ask(self : Client, s : Sub) -> Unit {
+  s.after_keep = Option::None
   for told in (self.tells)(topic_name(s.topic), s.topic) {
     self.call(told.0, params=told.1) |> ignore
   }
@@ -1311,20 +1666,24 @@ pub fn Client::refresh_topic(self : Client, topic : String, params? : collection
   match collections::ordered_map_get_mapkey(self.by_key, subscribe_key(topic, params)) {
     Some(s) => {
       let old_id = s.id
+      // (what waited for it while a finger dragged is the old ask's: the fresh value comes in its place)
+      s.drag_later = Option::None
       self.end_sub_wait(old_id)
       s.clear_retirement_watch()
-      self.subs.remove(old_id)
-      self.let_go(old_id, "topic " + topic_name(s.topic))
+      self.drop_sub(old_id)
       let id = self.next_id
       self.next_id += 1
       s.id = id
-      self.subs.set(id, s)
+      self.add_sub(s)
       let pending = self.echo_waits.to_array()
       for p in pending {
         let (call, a) = p; let (sub, answered, seen) = a
         if sub == old_id { self.echo_waits.set(call, (id, answered, seen)) }
       }
-      (self.send)(({ let v : codec::Json = codec::Json::Object(collections::ordered_map_from_array([("id", codec::Json::Number(old_id.to_double(), Option::None)), ("unsubscribe", codec::Json::True)])); v }).stringify())
+      // (one never asked yet, waiting for the one let go of before it, is asked now: nothing of it to let go of)
+      if s.after_keep is Option::None {
+        (self.send)(({ let v : codec::Json = codec::Json::Object(collections::ordered_map_from_array([("id", codec::Json::Number(old_id.to_double(), Option::None)), ("unsubscribe", codec::Json::True)])); v }).stringify())
+      }
       if s.error is Some(_) {
         s.error = Option::None
         s.changes.set(s.changes.untracked() + 1)
@@ -1353,8 +1712,7 @@ fn Client::came_from(self : Client, s : Sub) -> Unit {
   s.from = Option::None
   match collections::ordered_map_get_mapkey(self.subs, f) {
     Some(o) if o.ending && !collections::ordered_map_values_iter(self.subs).any(fn(x) { x.from == Some(f) }) => {
-      self.subs.remove(f)
-      self.let_go(f, "topic " + topic_name(o.topic))
+      self.drop_sub(f)
       (self.send)(({ let v : codec::Json = codec::Json::Object(collections::ordered_map_from_array([("id", codec::Json::Number(f.to_double(), Option::None)), ("unsubscribe", codec::Json::True)])); v }).stringify())
     }
     _ => ()
@@ -1369,10 +1727,20 @@ fn Client::end_subscription(self : Client, s : Sub) -> Unit {
     s.clear_retirement_watch()
     self.by_key.remove(s.look)
     s.changed(ended=true)
+    // (never asked of the core, waiting for the one let go of before it: nothing to tell the core, but release any
+    // older paged subscription held alive only by this one's `from`)
+    if s.after_keep is Some(_) {
+      s.after_keep = Option::None
+      s.drag_later = Option::None
+      self.drop_sub(s.id)
+      self.came_from(s)
+      return
+    }
     // (one asked from it still waiting for its first value, which comes as what changed from this one's: kept till
     // then, Client::came_from)
     if collections::ordered_map_values_iter(self.subs).any(fn(o) { o.from == Some(s.id) }) {
       s.ending = true
+      self.drag_later_ended(s)
       return
     }
     let m : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([("id", codec::Json::Number(s.id.to_double(), Option::None)), ("unsubscribe", codec::Json::True)])
@@ -1383,13 +1751,14 @@ fn Client::end_subscription(self : Client, s : Sub) -> Unit {
     let name = topic_name(s.topic)
     if s.error is Option::None && !s.gen_expired && !(self.sensitive_policy)(name, s.topic) && (self.keeps)(name, s.topic) > 0 {
       s.ending = true
-      s.keeping = true
+      self.set_keeping(s, true)
+      self.drag_later_ended(s)
       m.set("keep", codec::Json::True)
       (self.send)(codec::Json::Object(m).stringify())
       return
     }
-    self.subs.remove(s.id)
-    self.let_go(s.id, "topic " + topic_name(s.topic))
+    s.drag_later = Option::None
+    self.drop_sub(s.id)
     (self.send)(codec::Json::Object(m).stringify())
   }
 }
@@ -1529,12 +1898,7 @@ fn Client::build_call_auth(self : Client, name : String, params : codec::Json) -
     return (Option::None, "", "", 0, 0)
   }
   let (raw_ws, vault, account) = call_params_target(params)
-  // An operator's `admin.*` call names the workspace it changes, which is no workspace of theirs: the cloud checks the
-  // operator, and a workspace scope here would fail `verifyCallAuth`'s owner check (`client-auth.ts`, #10241).
-  let admin = name.starts_with("admin.")
-  let ws = if admin {
-    ""
-  } else if raw_ws != "" {
+  let ws = if raw_ws != "" {
     raw_ws
   } else {
     match params {
@@ -1658,10 +2022,7 @@ pub fn Client::call(self : Client, name : String, params? : codec::Json, bytes? 
   let m : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([("id", codec::Json::Number(id.to_double(), Option::None)), ("call", codec::Json::String(name)), ("params", params)])
   let (call_auth, call_ws, call_vault, call_auth_gen, call_vault_gen) = self.build_call_auth(name, params)
   let (raw_ws, eff_vault, _) = call_params_target(params)
-  // (an operator's `admin.*` call of no workspace's scope, as `build_call_auth` says it)
-  let eff_ws = if name.starts_with("admin.") {
-    ""
-  } else if raw_ws != "" {
+  let eff_ws = if raw_ws != "" {
     raw_ws
   } else {
     match params {
@@ -1784,7 +2145,6 @@ pub fn Client::cancel(self : Client, id : Int) -> Unit {
       }
       Option::None => ()
     }
-    self.let_go(id, "call " + collections::ordered_map_get_mapkey(self.perf_calls, id).unwrap_or("?"))
     self.perf_calls.remove(id)
     self.end_call_wait(id)
     let m : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([("id", codec::Json::Number(id.to_double(), Option::None)), ("cancel", codec::Json::True)])
@@ -1887,23 +2247,6 @@ pub fn Client::call_said(self : Client, m : collections::OrderedMap[String, code
 }
 
 ///|
-/// How many of the ids let go of last are kept by what they were (Client::let_go).
-// moved to 00_init_order.pion: gone_kept
-
-///|
-/// Id `id` let go of (its subscription ended, its stream cancelled), `what` it was: kept among the last `gone_kept`,
-/// for what the core still says to it to be counted by (Client::unheld).
-fn Client::let_go(self : Client, id : Int, what : String) -> Unit {
-  self.let_go_of.set(id, what)
-  if self.let_go_of.length() > gone_kept {
-    match collections::ordered_map_keys_iter(self.let_go_of).head() {
-      Some(first) => self.let_go_of.remove(first)
-      None => ()
-    }
-  }
-}
-
-///|
 /// The id of a message that begins `{"id":<digits>,"value":` or `{"id":<digits>,"delta":`, read from its head alone:
 /// as the core writes a topic's value, what changed of it, and a call's value before its answer (client/core-ts
 /// store.ts `to`, JSON.stringify's order). None: not written so (read whole, as any message).
@@ -1942,7 +2285,7 @@ fn head_of(text : String) -> Option[(Int, Bool)] {
 
 ///|
 /// Whether a topic's value, or what changed of it, for subscription `id` may be let be unread as it comes where a
-/// whole value of its topic comes after it in the same take (core.mbt's receive_ahead): one held now and not let go
+/// whole value of its topic comes after it in the same take (core.pion's `receive_supersede`): one held now and not let go
 /// of, past its first answer (a first reads what is kept, ends its wait and is told as an answer, @signals.first_told),
 /// holding a value and no error, no edit's draft waiting on it (topic_said's). All it would do the whole value does
 /// again, all of it in one change: its value, and its keyed lists taken whole (Sub::changed), what read it told once;
@@ -1970,15 +2313,6 @@ fn Client::reads_no_other(self : Client, id : Int) -> Bool {
 /// Whether an edit's draft waits on subscription `id`'s next message (Client::draft_came).
 fn Client::drafts_wait(self : Client, id : Int) -> Bool {
   collections::ordered_map_values_iter(self.echo_waits).any(fn(w) { w.0 == id })
-}
-
-///|
-/// The record's name of a message for subscription `id` let be unread (Client::voidable): `topic <name> voided`.
-fn Client::voided_name(self : Client, id : Int) -> String {
-  match collections::ordered_map_get_mapkey(self.subs, id) {
-    Some(s) => "topic " + topic_name(s.topic) + " voided"
-    Option::None => "voided"
-  }
 }
 
 ///|
@@ -2210,7 +2544,7 @@ fn Client::later_at(self : Client, id : Int, whole : Bool, text : String) -> Boo
 /// kept read as nothing (forgotten then).
 fn Client::kept_of(self : Client, look : String) -> Option[(codec::Json, String, String)] {
   guard collections::ordered_map_get_mapkey(self.kept, look) is Some((l, v, name, _)) else { return Option::None }
-  match l.now() {
+  match l.now(chat=name == "chat") {
     Some(value) => Some((value, v, name))
     None => {
       self.kept.remove(look)
@@ -2224,11 +2558,10 @@ fn Client::kept_of(self : Client, look : String) -> Option[(codec::Json, String,
 /// let go of and kept for another's first value neither, no call awaiting its answer, no stream): the core said it
 /// before it was told the id was let go of (a topic left as its value was on its way, a stream cancelled), and taking
 /// it changes nothing. Told from its head alone, the message not read: one such was read whole twice and the frame
-/// built again for it, 13 to 23 ms each reading on a phone (2026-11-10). Counted by what its id was
-/// (Client::unheld_said).
+/// built again for it, 13 to 23 ms each reading on a phone (2026-11-10).
 pub fn Client::unheld(self : Client, text : String) -> Bool {
   guard head_id(text) is Some(id) else { return false }
-  self.unheld_at(id, text)
+  self.unheld_at(id)
 }
 
 ///|
@@ -2236,12 +2569,12 @@ pub fn Client::unheld(self : Client, text : String) -> Bool {
 /// for a subscription let go of (`later` said: not while a conversation is recorded).
 pub fn Client::taken_unread(self : Client, text : String, later~ : Bool) -> Bool {
   guard head_of(text) is Some((id, whole)) else { return false }
-  self.unheld_at(id, text) || (later && self.later_at(id, whole, text))
+  self.unheld_at(id) || (later && self.later_at(id, whole, text))
 }
 
 ///|
 /// Client::unheld's, of a message whose head said its id.
-fn Client::unheld_at(self : Client, id : Int, text : String) -> Bool {
+fn Client::unheld_at(self : Client, id : Int) -> Bool {
   if collections::ordered_map_contains_mapkey(self.subs, id) ||
   collections::ordered_map_contains_mapkey(self.calls, id) ||
   collections::ordered_map_contains_mapkey(self.progress, id) ||
@@ -2250,27 +2583,7 @@ fn Client::unheld_at(self : Client, id : Int, text : String) -> Bool {
   collections::ordered_map_contains_mapkey(self.sub_waits, id) {
     return false
   }
-  let what = collections::ordered_map_get_mapkey(self.let_go_of, id).unwrap_or("?")
-  let (k, b) = collections::ordered_map_get_mapkey(self.unheld_counts, what).unwrap_or((0, 0))
-  self.unheld_counts.set(what, (k + 1, b + wire_byte_len(text)))
   true
-}
-
-///|
-/// The messages let be unread since this was last asked (Client::unheld), by what their ids were, the most first (of as
-/// many, by name): how many and their length in all. Begun again.
-pub fn Client::unheld_said(self : Client) -> Array[(String, Int, Int)] {
-  let out = collections::arr_map(self.unheld_counts.to_array(), fn(e) { (e.0, e.1 .0, e.1 .1) })
-  collections::arr_sort_by(out, fn(a, b) {
-    let by = collections::int_compare(b.1, a.1)
-    if by != 0 {
-      by
-    } else {
-      utf16::compare_utf16(a.0, b.0)
-    }
-  })
-  self.unheld_counts.clear()
-  out
 }
 
 ///|
@@ -2371,6 +2684,11 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
   let first_handshake = self.conn_id == 0L
   if conn > self.conn_id {
     self.conn_id = conn
+    // (a connection of the core's after another: those let go of on the one before say their version on it or never,
+    // so one asked again waiting for theirs is asked now, whole, never left waiting on a word that may not come)
+    if !first_handshake {
+      self.keep_settled_by(fn(o) { o.sub_conn != conn })
+    }
   }
   match collections::ordered_map_get_mapkey(auth, "aggregate") {
     Some(codec::Json::Number(d, _)) => {
@@ -2396,11 +2714,13 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
       self.invalidate_scope(.Global)
     }
   }
+  let mut vault_global_bumped = false
   match collections::ordered_map_get_mapkey(auth, "vaultGlobal") {
     Some(codec::Json::Number(d, _)) => {
       let vg = d.to_int()
       if vg > self.vault_global_gen {
         self.vault_global_gen = vg
+        vault_global_bumped = true
         if vg > self.masked_vault_global_gen {
           self.masked_vault_global_gen = 0
         }
@@ -2439,6 +2759,8 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
       let vg = d.to_int()
       let key = ws + "/" + v
       let prev = collections::ordered_map_get_mapkey(self.vault_gen, key).unwrap_or(0)
+      // (a boundary only where it moves what the vault's readers are held to, never a table entry first seen)
+      let advanced = vg > self.vault_key_eff(key) && !vault_global_bumped
       if vg > prev {
         self.vault_gen.set(key, vg)
         if vg > collections::ordered_map_get_mapkey(self.masked_vault_gen, key).unwrap_or(0) {
@@ -2451,7 +2773,7 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
             self.masked_vault_gen.remove(ws)
           }
         }
-        if !first_handshake {
+        if !first_handshake && advanced {
           self.invalidate_scope(.Vault(ws, v))
         }
         match collections::ordered_map_get_mapkey(auth, "dependentWorkspaces") {
@@ -2460,13 +2782,14 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
             match dep {
               codec::Json::String(dep_ws) => {
                 let prev_dep = collections::ordered_map_get_mapkey(self.vault_gen, dep_ws).unwrap_or(0)
+                let dep_advanced = vg > self.vault_key_eff(dep_ws) && !vault_global_bumped
                 if vg > prev_dep {
                   self.vault_gen.set(dep_ws, vg)
                   if vg > collections::ordered_map_get_mapkey(self.masked_vault_gen, dep_ws).unwrap_or(0) {
                     self.masked_vault_gen.remove(dep_ws)
                   }
                 }
-                if !first_handshake {
+                if !first_handshake && dep_advanced {
                   self.invalidate_scope(AuthScope::VaultWorkspace(dep_ws))
                 }
               }
@@ -2487,15 +2810,16 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
     (Some(String(ws)), Some(.Number(d, _))) => {
       let ag = d.to_int()
       let prev = collections::ordered_map_get_mapkey(self.workspace_auth_gen, ws).unwrap_or(0)
-      let ws_advanced = ag > prev
-      if ws_advanced {
+      // (an entry first seen at or below the global `authGen` moves nothing its readers are held to: no boundary)
+      let ws_advanced = ag > self.workspace_auth_eff(ws) && !global_bumped
+      if ag > prev {
         self.workspace_auth_gen.set(ws, ag)
         if ag > collections::ordered_map_get_mapkey(self.masked_ws_gen, ws).unwrap_or(0) {
           self.masked_ws_gen.remove(ws)
         }
-        if !first_handshake {
-          self.invalidate_scope(.Workspace(ws))
-        }
+      }
+      if ws_advanced && !first_handshake {
+        self.invalidate_scope(.Workspace(ws))
       }
       // Merge cross-workspace `dependentVaultGens` independently of `ag > prev` so out-of-order
       // updates still advance each dependent workspace's own vault watermark.
@@ -2506,9 +2830,10 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
             codec::Json::Number(dvg, _) => {
               let vg = dvg.to_int()
               let prev_dep = collections::ordered_map_get_mapkey(self.vault_gen, dep_ws).unwrap_or(0)
+              let dep_advanced = vg > self.vault_key_eff(dep_ws) && !vault_global_bumped
               if vg > prev_dep {
                 self.vault_gen.set(dep_ws, vg)
-                if !first_handshake {
+                if !first_handshake && dep_advanced {
                   self.invalidate_scope(AuthScope::VaultWorkspace(dep_ws))
                 }
               }
@@ -2548,12 +2873,15 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
         codec::Json::Number(d, _) => {
           let ag = d.to_int()
           let prev = collections::ordered_map_get_mapkey(self.workspace_auth_gen, ws).unwrap_or(0)
+          // (each snapshot says every workspace the core knows: one registered since, at the global `authGen`, is no
+          // boundary of its own, so its readers keep what they hold)
+          let advanced = ag > self.workspace_auth_eff(ws)
           if ag > prev {
             self.workspace_auth_gen.set(ws, ag)
             if ag > collections::ordered_map_get_mapkey(self.masked_ws_gen, ws).unwrap_or(0) {
               self.masked_ws_gen.remove(ws)
             }
-            if !first_handshake && !global_bumped && !(first_full && prev == 0) {
+            if advanced && !first_handshake && !global_bumped && !(first_full && prev == 0) {
               self.invalidate_scope(AuthScope::Workspace(ws))
             }
           }
@@ -2563,6 +2891,7 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
     }, None => break } } } }
     _ => ()
   }
+  let all_before : collections::OrderedMap[String, Int] = collections::ordered_map_new()
   match collections::ordered_map_get_mapkey(auth, "vaultsAll") {
     Some(codec::Json::Object(vaults_all)) =>
     { { let it = collections::ordered_map_iter_lazy(vaults_all); while true { match (it.next)() { Some((ws, val_)) => {
@@ -2570,12 +2899,14 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
         codec::Json::Number(d, _) => {
           let vg = d.to_int()
           let prev = collections::ordered_map_get_mapkey(self.vaults_all_gen, ws).unwrap_or(0)
+          let advanced = vg > self.vaults_all_eff(ws)
           if vg > prev {
+            all_before.set(ws, prev)
             self.vaults_all_gen.set(ws, vg)
             if vg > collections::ordered_map_get_mapkey(self.masked_vault_gen, ws).unwrap_or(0) {
               self.masked_vault_gen.remove(ws)
             }
-            if !first_handshake && !(first_full && prev == 0) {
+            if advanced && !first_handshake && !vault_global_bumped && !(first_full && prev == 0) {
               self.invalidate_scope(AuthScope::VaultWorkspace(ws))
             }
           }
@@ -2592,12 +2923,15 @@ fn Client::take_auth(self : Client, auth : collections::OrderedMap[String, codec
         codec::Json::Number(d, _) => {
           let vg = d.to_int()
           let prev = collections::ordered_map_get_mapkey(self.vault_gen, k).unwrap_or(0)
+          // (a vault's own key against `vaultsAll` as it was: what that boundary drops is the workspace's `vaults` alone;
+          // the workspace's key against it as taken, its `vaults` dropped once)
+          let advanced = if utf16::find(k, "/") is Some(_) { vg > self.vault_key_eff(k, all_before=all_before) } else { vg > self.vault_key_eff(k) }
           if vg > prev {
             self.vault_gen.set(k, vg)
             if vg > collections::ordered_map_get_mapkey(self.masked_vault_gen, k).unwrap_or(0) {
               self.masked_vault_gen.remove(k)
             }
-            if !first_handshake && !(first_full && prev == 0) {
+            if advanced && !first_handshake && !vault_global_bumped && !(first_full && prev == 0) {
               match utf16::find(k, "/") {
                 Some(i) => self.invalidate_scope(AuthScope::Vault(utf16::slice(k, 0, i), ({ let xs = k; utf16::slice(xs, i + 1, utf16::len(xs)) })))
                 None => self.invalidate_scope(AuthScope::VaultWorkspace(k))
@@ -2631,6 +2965,7 @@ fn Client::finish_first_handshake(self : Client) -> Unit {
         s.held = Option::None
         s.told = Option::None
         s.later = Option::None
+        s.drag_later = Option::None
         s.version = 0
         s.changed()
         self.ask(s)
@@ -2771,6 +3106,8 @@ fn Client::take(self : Client, msg : codec::Json) -> Unit {
         r => r.stringify()
       },)
       self.fatal_said.set(self.fatal_said.untracked() + 1)
+      // (what waited while a finger dragged is the failed core's: none of it is taken)
+      self.clear_drag_deferred()
       // What was asked of this core is not answered by the next one.
       let calls = self.calls.to_array()
       self.calls.clear()
@@ -2804,29 +3141,35 @@ fn Client::take(self : Client, msg : codec::Json) -> Unit {
       // Drop any late/reordered message belonging to an expired or superseded generation.
       if self.msg_stale_for(m, s) {
         if collections::ordered_map_contains_mapkey(m, "v") {
-          self.subs.remove(id)
-          self.let_go(id, "topic " + topic_name(s.topic))
+          self.drop_sub(id)
+          self.keep_settled(id)
         }
         return
       }
       // (let go of keeping its value: the core's last word of it, the version of what it holds now, kept unread)
       if s.keeping && collections::ordered_map_get_mapkey(m, "v") is Some(said) {
-        self.subs.remove(id)
-        self.let_go(id, "topic " + topic_name(s.topic))
+        self.drop_sub(id)
         // (one shown as kept and let go of before the core's first answer holds no value of the core's: none kept)
         match said {
           codec::Json::String(v) if s.version > 0 && s.holds() =>
           self.keep_value(s, s.later.unwrap_or(Later::{ base: s.value, raw: [], whole: false }), v)
           _ => ()
         }
+        self.keep_settled(id)
         return
       }
       // (what came for it unread before this, read first: what this does, it does to what those did)
       s.catch_up()
+      let m = if topic_name(s.topic) == "chat" { preview_frame(m, self.beside) } else { m }
       // (let go of, kept as what one asked from it reads, or as what is kept: its value as the core has it)
       // (one shown as kept: the core's `same` says what it holds is the core's, what changed applies to it)
       match (collections::ordered_map_get_mapkey(m, "value"), collections::ordered_map_get_mapkey(m, "delta"), collections::ordered_map_get_mapkey(m, "error"), s.value) {
-        (_, _, Some(_), _) => s.value = Option::None
+        // (an error for one let go of keeping its value: nothing of it will be kept, so those asked of it meanwhile are
+        // asked now, whole, not after its version)
+        (_, _, Some(_), _) => {
+          s.value = Option::None
+          self.keep_settled(id)
+        }
         (Some(v), _, _, _) => s.value = Some(v)
         (_, Some(Array(ops)), _, Some(v)) => s.value = Some(apply_delta(v, ops))
         _ => if !(collections::ordered_map_get_mapkey(m, "same") is Some(codec::Json::True)) { return }
@@ -2838,6 +3181,7 @@ fn Client::take(self : Client, msg : codec::Json) -> Unit {
       if self.msg_stale_for(m, s) {
         return
       }
+      let m = if topic_name(s.topic) == "chat" { preview_frame(m, self.beside) } else { m }
       s.masked = false
       match collections::ordered_map_get_mapkey(m, "conn") {
         Some(codec::Json::Number(d, _)) => s.sub_conn = d.to_int64()
@@ -2876,7 +3220,7 @@ fn Client::take(self : Client, msg : codec::Json) -> Unit {
       let kept = fn() -> Option[codec::Json] {
         match held {
           Some(h) => Some(h)
-          Option::None => collections::opt_bind(entry, fn(e) { e.0.now() })
+          Option::None => collections::opt_bind(entry, fn(e) { e.0.now(chat=e.2 == "chat") })
         }
       }
       s.held = Option::None
@@ -2887,7 +3231,10 @@ fn Client::take(self : Client, msg : codec::Json) -> Unit {
             s.error = Option::None
           }
           Option::None => {
-            // (none kept by now, forgotten for more of its name let go of since: asked again, whole)
+            // (none kept by now, forgotten for more of its name let go of since: asked again, whole, with no version
+            // nor another's to start from, or the core says `same` again and again)
+            self.kept.remove(s.look)
+            s.from = Option::None
             self.ask(s)
             return
           }
@@ -2946,7 +3293,18 @@ fn Client::take(self : Client, msg : codec::Json) -> Unit {
                 return
               }
             }
-            (None, _) => return
+            // (a change to a value it does not hold, none kept nor another's to start from: the core goes on saying
+            // only what changes, so dropping it would leave it empty for good. Asked again, whole, once: one still
+            // waiting on its whole value has it coming)
+            (None, _) => {
+              if !collections::ordered_map_contains_mapkey(self.sub_waits, s.id) {
+                // (whole: no version kept since to be answered `same` to, nor another's to start from)
+                self.kept.remove(s.look)
+                s.from = Option::None
+                self.ask(s)
+              }
+              return
+            }
           }
           _ => return
         }
@@ -3107,8 +3465,9 @@ fn Client::take(self : Client, msg : codec::Json) -> Unit {
 
 ///|
 /// What a message of the core's is, for the performance record: `topic <name> value|delta|error|waiting` (a subscription's),
-/// `answer <call>` (a call's answer), `progress <call>` (a value before it), `?` else.
-pub fn Client::perf_name(self : Client, msg : codec::Json) -> String {
+/// `answer <call>` (a call's answer, its name let go of unless `forget` is false), `progress <call>` (a value before it),
+/// `?` else.
+pub fn Client::perf_name(self : Client, msg : codec::Json, forget~ : Bool = true) -> String {
   guard msg is codec::Json::Object(m) else { return "?" }
   let id = match collections::ordered_map_get_mapkey(m, "id") {
     Some(codec::Json::Number(d, _)) => d.to_int()
@@ -3134,13 +3493,21 @@ pub fn Client::perf_name(self : Client, msg : codec::Json) -> String {
     Option::None => {
       let name = collections::ordered_map_get_mapkey(self.perf_calls, id).unwrap_or("?")
       if collections::ordered_map_contains_mapkey(m, "ok") || collections::ordered_map_contains_mapkey(m, "error") {
-        self.perf_calls.remove(id)
+        if forget {
+          self.perf_calls.remove(id)
+        }
         "answer " + name
       } else {
         "progress " + name
       }
     }
   }
+}
+
+///|
+/// What a message of the core's is (perf_name), the name of the call it answers kept: for a message taken after.
+pub fn Client::perf_name_seen(self : Client, msg : codec::Json) -> String {
+  self.perf_name(msg, forget=false)
 }
 
 ///|
@@ -3205,6 +3572,8 @@ pub fn Client::restarted(self : Client) -> Unit {
   self.unread_calls.clear()
   self.said_calls.clear()
   self.echo_waits.clear()
+  // (what waited while a finger dragged is the core's before: none of it is taken)
+  self.clear_drag_deferred()
   signals::start_batch()
   self.generation += 1
   self.fatal = Option::None
@@ -3216,12 +3585,12 @@ pub fn Client::restarted(self : Client) -> Unit {
   }
   // (a new core has none of them: those let go of are sealed and gone, each asked whole)
   for s in collections::ordered_map_values_iter(self.subs).filter(fn(s) { s.ending }).to_array() {
-    s.keeping = false
+    self.set_keeping(s, false)
     s.gen_expired = true
     s.value = Option::None
     s.held = Option::None
     s.later = Option::None
-    self.subs.remove(s.id)
+    self.drop_sub(s.id)
   }
   if self.conn_id > 0L {
     self.min_restart_conn = self.conn_id
@@ -3280,16 +3649,22 @@ pub fn Client::restarted(self : Client) -> Unit {
 /// answers. As the one signed in changes (sfcore's accounts_told): what one person was shown is never shown to another.
 pub fn Client::forget_kept(self : Client) -> Unit {
   self.kept.clear()
-  // (those let go of whose version the core has not said yet keep nothing either; seal o.keeping)
+  // (those let go of whose version the core has not said yet keep nothing either; seal o.keeping, and those asked of
+  // them meanwhile asked now, whole: their version, come late, is stale and wakes none again)
+  let sealed : Array[Int] = []
   { let it = collections::ordered_map_iter_lazy(self.subs); while true { match (it.next)() { Some((_, s)) => {
     if s.keeping {
-      s.keeping = false
+      self.set_keeping(s, false)
       s.gen_expired = true
       s.value = Option::None
       s.held = Option::None
       s.later = Option::None
+      sealed.push(s.id)
     }
   }, None => break } } }
+  for id in sealed {
+    self.keep_settled(id)
+  }
 }
 
 ///|
@@ -3306,7 +3681,10 @@ pub fn Client::reset(self : Client) -> Unit {
   signals::start_batch()
   self.epoch += 1
   self.generation += 1
-  self.subs.clear()
+  // (what was due to be let go of is the old client's: its subscriptions go with it, unsent)
+  self.retire_due.clear()
+  self.clear_drag_deferred()
+  self.clear_subs()
   self.by_key.clear()
   self.calls.clear()
   self.call_auth_ctx.clear()

@@ -17,7 +17,7 @@ type Row = Record<string, unknown>;
 /// The tables a chat's rows are in, in the order they are put in (what a row names before it).
 /// What its agents spent (`usage`, `usage_files`, `session_usage`) last, sent only to a station that says it takes them
 /// (`handover.begin`'s `usage`).
-export const CHAT_TABLES = ["threads", "sessions", "thread_sessions", "entries", "letters", "turns", "runtime_sessions", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files", "reads", "hidden_chats", "shown_chats", "muted_chats", "kept_chats", "dismissed", "pins", "opened_chats", "deliveries", "usage", "usage_files", "session_usage"] as const;
+export const CHAT_TABLES = ["threads", "sessions", "thread_sessions", "entries", "letters", "turns", "cut_off_let_be", "runtime_sessions", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files", "reads", "hidden_chats", "shown_chats", "muted_chats", "kept_chats", "dismissed", "pins", "opened_chats", "deliveries", "usage", "usage_files", "session_usage"] as const;
 export type ChatTable = (typeof CHAT_TABLES)[number];
 /// Of each thread: its own rows (by its log's number), and each viewer's marks of it.
 export const BY_N: readonly ChatTable[] = ["entries", "letters", "closed_cards", "entry_proposals", "proposal_outcomes", "deferred_files"];
@@ -25,6 +25,10 @@ export const MARKS: readonly ChatTable[] = ["reads", "hidden_chats", "muted_chat
 /// A viewer's showing of a chat its connect hid (`shown_chats`): a mark sent only to a station that says it keeps them
 /// (`handover.begin`'s `shownChats`).
 export const SHOWN_MARKS: readonly ChatTable[] = ["shown_chats"];
+/// A person's letting be of a chat a restart cut off (`cut_off_let_be`, by session and the turn let be): sent after its
+/// turns, only to a station that says it keeps them (`handover.begin`'s `cutOffLetBe`). Without it, a chat let be here
+/// was offered again there after that station's next restart.
+export const LET_BE: readonly ChatTable[] = ["cut_off_let_be"];
 /// What a session's calls are, sent after its other rows: their threads there are known by then.
 export const USAGE_TABLES: readonly ChatTable[] = ["usage", "usage_files", "session_usage"];
 /// The columns of a call (`usage`) a station sends and puts in: what was spent, never a station's own marks of how it
@@ -82,6 +86,8 @@ export function chatPage(db: DatabaseSync, table: ChatTable, of: number | string
       const [at, id] = (after as [number, string] | null) ?? [-1, ""];
       return all("SELECT * FROM turns WHERE session_key = ? AND (started_at > ? OR (started_at = ? AND id > ?)) ORDER BY started_at, id LIMIT ?", of as string, at, at, id, limit);
     }
+    case "cut_off_let_be":
+      return all("SELECT * FROM cut_off_let_be WHERE session = ?", of as string);
     case "runtime_sessions":
       return all("SELECT * FROM runtime_sessions WHERE session_key = ? AND id > ? ORDER BY id LIMIT ?", of as string, (after as string | null) ?? "", limit);
     case "pins":
@@ -414,6 +420,8 @@ export function importRows(db: DatabaseSync, ctx: ImportCtx, table: ChatTable, r
           const cols = Object.keys(r).filter((c) => have.has(c) && c !== "key");
           db.prepare(`UPDATE sessions SET ${cols.map((c) => `${c} = ?`).join(", ")} WHERE key = ?`).run(...cols.map((c) => r[c] as SQLInputValue), r.key as string);
         }
+        // (marked put in here, whatever the packet said of where it began: schema.ts moved_in_sessions)
+        db.prepare("INSERT OR IGNORE INTO moved_in_sessions (session) VALUES (?)").run(String(r.key));
         if (!ctx.made.sessions.some((s) => s.key === r.key)) ctx.made.sessions.push({ key: String(r.key), before: before ?? null });
         ctx.counts.sessions++;
         touched.sessions.add(String(r.key));
@@ -504,6 +512,19 @@ export function importRows(db: DatabaseSync, ctx: ImportCtx, table: ChatTable, r
         if (insert(db, "turns", r, " OR IGNORE").changes > 0) keep({ id: r.id, session_key: r.session_key });
         else ctx.counts.rows.turns = (ctx.counts.rows.turns ?? 0) + 1;
         touched.sessions.add(String(r.session_key));
+        break;
+      }
+      case "cut_off_let_be": {
+        // (the one of its session, as it was let be there: what was here of it before put back if this fails)
+        if (typeof r.session !== "string" || typeof r.turn !== "string" || typeof r.at !== "number") break;
+        const was = db.prepare("SELECT * FROM cut_off_let_be WHERE session = ?").get(r.session) as Row | undefined;
+        if (was?.turn !== r.turn || was?.at !== r.at) {
+          db.prepare("INSERT OR REPLACE INTO cut_off_let_be (session, turn, at) VALUES (?1, ?2, ?3)").run(r.session, r.turn, r.at);
+          if (was === undefined) (ctx.made.rows.cut_off_let_be ??= []).push({ session: r.session });
+          else madeBefore(ctx, "cut_off_let_be", "session", was);
+        }
+        ctx.counts.rows.cut_off_let_be = (ctx.counts.rows.cut_off_let_be ?? 0) + 1;
+        touched.sessions.add(r.session);
         break;
       }
       case "runtime_sessions": {

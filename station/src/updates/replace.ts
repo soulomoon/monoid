@@ -190,10 +190,7 @@ async function validateBundle(dir: string): Promise<void> {
     (await exists(join(dir, "station", "stillfail-station-pion"))) ||
     (await exists(join(dir, "station", "stillfail-station-pion.exe"))) ||
     (await exists(join(dir, "station", "stillfail-pion"))) ||
-    (await exists(join(dir, "station", "stillfail-pion.exe"))) ||
-    // (an older package's reader)
-    (await exists(join(dir, "station", "stillfail-reader"))) ||
-    (await exists(join(dir, "station", "stillfail-reader.exe")));
+    (await exists(join(dir, "station", "stillfail-pion.exe")));
   if (!hasBin || !hasStation) {
     throw new Error(`invalid station bundle in ${dir} (missing bin/stillfail or station runtime)`);
   }

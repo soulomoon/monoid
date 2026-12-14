@@ -19,7 +19,8 @@ import { type Entry, type Head, Signer, entryHash, next } from "../src/lock.ts";
 import { AGAIN_MOST, keep } from "../src/lock-keep.ts";
 import { hex, utf8 } from "../src/util.ts";
 import { lockChain } from "../src/vault/lock-check.ts";
-import { ASKED_MS, Lock, TAKEN_MS, asked, fold, held, lockView, pendingHeld, pendingRowOf, read } from "../src/views/lock.ts";
+import { pendingRow } from "../src/lock-pending.ts";
+import { ASKED_MS, Lock, TAKEN_MS, asked, fold, held, lockView, pendingHeld, read } from "../src/views/lock.ts";
 import { HostWire } from "../src/station/wire.ts";
 import { subscribe } from "./helpers.ts";
 import { ME, genesis, grant, rig, unhex, withoutMesh } from "./lock-rig.ts";
@@ -347,6 +348,11 @@ async function lostTogether(acts: [string, unknown][], shared: [string, unknown]
   const h = held(w.inner, "ws")!;
   for (const e of mine) assert.ok(!h.entries.some((x) => entryHash(x) === entryHash(e)), "each act lost its place");
   assert.deepEqual(w.st(S).chain().map(entryHash), h.entries.map(entryHash), "S has what is held");
+  // A cannot take a competing branch from this device. Its presence socket gets Cloud's full
+  // chain, including any re-signatures, and its own keeper chooses between the branches.
+  assert.ok(w.st(A).posts.every((p) => !p.keep));
+  assert.deepEqual(w.st(A).chain().map(entryHash), [...base, ...mine].map(entryHash));
+  w.st(A).keeps(w.r.cloud.chains.get("ws")!);
   assert.deepEqual(w.st(A).chain().map(entryHash), h.entries.map(entryHash), "A has what is held");
   // (what this device signed again, in the order it signed it)
   const again = h.entries.filter((e) => e.sig?.key === w.signer.id && e.seq > base.length && ![...mine, ...won].some((m) => entryHash(m) === entryHash(e)));
@@ -403,7 +409,7 @@ test("lost together, another device decided about the same member since: let be,
   assert.equal(after.members.get("s3")?.role, "admin", "as the other device left it");
   // The removal, taken and answered done, undone: told as a pending one that failed is (the role is in effect, done).
   assert.deepEqual(pending.map((x) => [x.id, x.state, x.act]), [[entryHash(mine[1]!), "failed", "removeMember"]], "one failed row, the removal");
-  const row = pendingRowOf(w.inner, "ws", pending[0]!);
+  const row = pendingRow(pending[0]!);
   assert.equal(row.state, "failed");
   assert.ok(row.text.length > 0 && row.dismissText !== undefined, JSON.stringify(row));
   const topic = lockView(w.inner, "ws") as { pending: { id: string }[] };
@@ -571,7 +577,7 @@ test("a station on another branch of the lock is not another lock; one of anothe
   assert.equal(rows.find((x) => x.id === T)?.protected, false, "T keeps another lock");
 });
 
-test("carrying: a station that lacks what another showed is brought it with keep, once; one that does not say forks is not, nor one keeping no lock or another (it would pin it there again)", async () => {
+test("unmoved carry sends just a linear tail once, even with forks, and never pins another root", async () => {
   const w = await setUp([S, T, U, V, N], [V]);
   const Y = signedBy(oldKey, [w.g0], 1004, "member", s3);
   w.st(S).set([w.g0, Y]);
@@ -581,21 +587,19 @@ test("carrying: a station that lacks what another showed is brought it with keep
   await w.run(read(w.inner, "ws"));
   assert.deepEqual(held(w.inner, "ws")!.entries.map(entryHash), [w.g0, Y].map(entryHash), "the lock held as S keeps it");
   await w.settle(500);
-  const keeps = (id: string) => w.st(id).posts.filter((p) => p.keep);
-  assert.equal(keeps(T).length, 1, "T brought it");
-  assert.deepEqual(keeps(T)[0]!.entries.map(entryHash), [w.g0, Y].map(entryHash));
-  assert.equal(keeps(U).length, 0, "U says no forks");
-  assert.equal(keeps(S).length, 0, "S lacks nothing");
-  assert.equal(keeps(V).length, 0, "V keeps another lock");
-  assert.equal(keeps(N).length, 0, "N keeps no lock");
+  for (const id of [T, U]) {
+    assert.deepEqual(w.st(id).posts.map((p) => [p.keep, p.entries.map(entryHash)]), [[false, [entryHash(Y)]]]);
+  }
+  for (const id of [S, V, N]) assert.deepEqual(w.st(id).posts, []);
   await w.run(read(w.inner, "ws"));
   await w.settle(500);
-  assert.equal(keeps(T).length, 1, "once for what is kept");
+  for (const id of [T, U]) assert.equal(w.st(id).posts.length, 1);
 });
 
 test("carrying a person's own lock: a station of theirs that lacks what another showed is brought the chain with keep, once; one that does not say forks is not", async () => {
-  const w = await setUp([S, T, U]);
+  const w = await setUp([S, T, U, N]);
   w.st(U).say.forks = false;
+  w.st(N).say.forks = false;
   w.st(S).say.takesPerson = true;
   await w.run(read(w.inner, "ws"));
   const personal = w.inner.adb.personal();
@@ -612,10 +616,16 @@ test("carrying a person's own lock: a station of theirs that lacks what another 
   await w.run(personal.refresh("s1"));
   await w.settle(500);
   assert.deepEqual(personal.entries("s1").map(entryHash), [pg, pY].map(entryHash), "pinned");
-  const keeps = (id: string) => w.st(id).personPosts.filter((p) => p.keep);
+  // (the genesis was brought to every station with keep, committed to the cloud first: views/lock.ts `bringPerson`)
+  for (const id of [T, U, N]) assert.ok(w.st(id).personPosts.some((p) => p.keep && p.chain.length === 1), `${id} brought the genesis with keep`);
+  const carried = (id: string) => w.st(id).personPosts.filter((p) => p.chain.length === 2);
+  const keeps = (id: string) => carried(id).filter((p) => p.keep);
   assert.equal(keeps(T).length, 1, "T brought it");
   assert.deepEqual(keeps(T)[0]!.chain.map(entryHash), [pg, pY].map(entryHash));
   assert.equal(keeps(U).length, 0, "U says no forks");
+  // N keeps none of it and says no forks: carried it whole from its genesis all the same, a linear first upload
+  assert.equal(carried(N).length, 1, "N carried it");
+  assert.equal(keeps(N).length, 0, "without keep");
   await w.run(personal.refresh("s1"));
   await w.settle(500);
   assert.equal(keeps(T).length, 1, "once");

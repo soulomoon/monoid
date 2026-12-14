@@ -6,8 +6,8 @@
 // before rigs reads the lock as it did. The rig keeps what was signed and shows it to a station that asks
 // (`rig.proof`); each station checks it against the lock it pinned.
 import type { DatabaseSync } from "node:sqlite";
-import { type AddBody, type Signed, wellFormed } from "../../../client/core-ts/src/rig-form.ts";
-import { type Entry, type LockState, allDeviceEntries, entryHash, personFold, rank, signer, stateWord } from "../../../shared/lock.ts";
+import { type AddBody, type Signed, wellFormed } from "../../../shared/rig-form.ts";
+import { type Entry, type LockState, activePersonKeys, allDeviceEntries, entryHash, rank, signer, stateWord } from "../../../shared/lock.ts";
 import type { Cloud, Rig } from "../cloud/state.ts";
 import { signatureHolds } from "../rig/grants.ts";
 
@@ -62,13 +62,7 @@ export class RigAdds {
   }
 
   #keys(genesis: string, sub: string): Set<string> {
-    const chain = this.#chain(genesis);
-    if (chain === null) return new Set();
-    try {
-      return new Set(personFold(chain, sub).devices.map((d) => d.key));
-    } catch {
-      return new Set();
-    }
+    return activePersonKeys(this.#chain(genesis), sub);
   }
 
   get(ws: string, rig: string): Signed<AddBody> | null {

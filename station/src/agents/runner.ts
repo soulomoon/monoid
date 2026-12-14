@@ -7,8 +7,8 @@
 // to see it is there, is a connection, and the runner keeps one at a time. So it is never looked at but to attach.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, lstat, readFile, readdir, realpath, rm } from "node:fs/promises";
-import { createConnection, type Socket } from "node:net";
+import { access, lstat, mkdir, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { Socket } from "node:net";
 import { join } from "node:path";
 import { niced } from "../ops/nice.ts";
 import { withShellCommand } from "../ops/shell-path.ts";
@@ -16,6 +16,7 @@ import { platform } from "../platform/index.ts";
 import { runnerBinary, runnerBinarySoon } from "../platform/processes.ts";
 import { log } from "../ops/log.ts";
 import { wall } from "../ops/fibers.ts";
+import { agentScopes, dropMarker, markerMissing } from "../jobs/agent-scope.ts";
 
 export type RunnerInfo = {
   id: string;
@@ -65,15 +66,41 @@ const RUNNER_READY_MS = 30_000;
 /// Starts `program` under a runner, its environment `env` (the agent's whole environment), in `cwd`.
 /// `pty`: the program on a pseudo-terminal of that size (a person's terminal, terminals/), not on pipes.
 /// `dir`: where its files are kept, for a runner that is not the hub's to take up (a model server's, model-servers.ts);
-/// default: the agents' runners (`runnersDir`).
-export async function startRunner(data: string, id: string, program: string, args: string[], env: NodeJS.ProcessEnv, cwd: string, pty?: { cols: number; rows: number }, dir: string = runnersDir(data)): Promise<RunnerInfo> {
+/// default: the agents' runners (`runnersDir`). `wanted`: whether it is still wanted (its caller not let go, its
+/// caller's deadline not passed), checked immediately before each spawn, including the cgroup fallback.
+export async function startRunner(data: string, id: string, program: string, args: string[], env: NodeJS.ProcessEnv, cwd: string, pty?: { cols: number; rows: number }, dir: string = runnersDir(data), wanted: () => boolean = () => true): Promise<RunnerInfo> {
   // Looked for as the runner would (its PATH is `env`'s): one not there is told apart from a runner that failed.
   env = await withShellCommand(program, env);
   if (!/[\\/]/.test(program) && (await platform.findCommandSoon(program, env)) === null) return Promise.reject(new CommandMissing(program));
   const binary = await runnerBinarySoon();
+  // Lower than the station (ops/nice.ts), the runtime it starts and what that starts too.
+  const [command, given] = niced(binary, ["--dir", dir, "--id", id, "--cwd", cwd, ...(pty ? ["--pty", `${pty.cols}x${pty.rows}`] : []), "--", program, ...args]);
+  const scoped = agentScopes.start(dir, id, command, given, env);
+  // (its marker beside the runner's files, whose directory the runner would make itself: as it would, 0700)
+  if (scoped.marker !== null) await mkdir(dir, { recursive: true, mode: 0o700 }).catch(() => undefined);
+  try {
+    if (!wanted()) throw new Error(`runner ${id} not started: the station's agents were let go`);
+    return await runnerStarted(scoped.command, scoped.args, scoped.env, scoped.marker !== null);
+  } catch (error) {
+    // (one that ended without a ready line, or never started, whose scope's shell never ran: started again as before)
+    if (!endedUnready.has(error as Error) || scoped.marker === null || !(await markerMissing(scoped.marker))) throw error;
+    // (asked last, with nothing awaited between it and the spawn: one let go while its marker was looked at is not)
+    if (!wanted()) throw error;
+    agentScopes.fellBack(`runner ${id}`, (error as Error).message);
+    return await runnerStarted(command, given, env, false);
+  } finally {
+    await dropMarker(scoped.marker);
+  }
+}
+
+/// What a runner that ended before it said it was ready (or never started) was refused with: its process gone, its stdout
+/// read to its end.
+const endedUnready = new WeakSet<Error>();
+
+/// Spawns a runner and waits for its ready line. `exits`: a runner that fails is told only once it has exited too
+/// (a scope's start, which may be started again: jobs/agent-scope.ts).
+function runnerStarted(command: string, given: string[], env: NodeJS.ProcessEnv, exits: boolean): Promise<RunnerInfo> {
   return new Promise((resolve, reject) => {
-    // Lower than the station (ops/nice.ts), the runtime it starts and what that starts too.
-    const [command, given] = niced(binary, ["--dir", dir, "--id", id, "--cwd", cwd, ...(pty ? ["--pty", `${pty.cols}x${pty.rows}`] : []), "--", program, ...args]);
     const child = spawn(command, given, {
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -82,6 +109,8 @@ export async function startRunner(data: string, id: string, program: string, arg
     let out = "";
     let err = "";
     let settled = false;
+    let exited = false;
+    let ended = false;
     const settle = (then: () => void) => {
       if (settled) return;
       settled = true;
@@ -98,18 +127,35 @@ export async function startRunner(data: string, id: string, program: string, arg
       reject(new Error(`the runner did not start within ${RUNNER_READY_MS / 1000}s`));
     }));
     // (heard first: one not started (ENFILE, EMFILE) has no streams, and its error told to none ends the station)
-    child.on("error", (error) => settle(() => reject(error)));
+    child.on("error", (error) => settle(() => {
+      endedUnready.add(error);
+      reject(error);
+    }));
     child.stdout?.on("data", (b) => (out += b));
     child.stderr?.on("data", (b) => (err += b));
     // The ready line comes before the runner lets go of its stdout; a runner that fails says why and exits non-zero.
-    child.stdout?.on("end", () => settle(() => {
+    // A ready line read wins over an exit heard first.
+    const failed = () => {
+      if (!ended) return;
       const line = out.split("\n").find((l) => l.startsWith("{"));
       if (line) {
         const ready = JSON.parse(line);
-        if (ready.ready) return resolve(ready as RunnerInfo);
+        if (ready.ready) return settle(() => resolve(ready as RunnerInfo));
       }
-      reject(new Error(`the runner did not start: ${err.trim() || out.trim()}`));
-    }));
+      if (exited || !exits) settle(() => {
+        const error = new Error(`the runner did not start: ${err.trim() || out.trim()}`);
+        if (exited) endedUnready.add(error);
+        reject(error);
+      });
+    };
+    child.stdout?.on("end", () => {
+      ended = true;
+      failed();
+    });
+    child.once("exit", () => {
+      exited = true;
+      failed();
+    });
     child.unref();
   });
 }
@@ -155,6 +201,7 @@ const STARTED_SLACK_MS = 60_000;
 /// Whether the runner an info file names is alive and is that runner (native/runner `live_runner`): its pid there, and
 /// not started after the runner said it had (a pid gone long ago reused by another process).
 export async function liveRunner(info: RunnerInfo): Promise<boolean> {
+  if (!Number.isSafeInteger(info.runner) || info.runner <= 0) return false;
   try {
     process.kill(info.runner, 0);
   } catch {
@@ -165,8 +212,8 @@ export async function liveRunner(info: RunnerInfo): Promise<boolean> {
   return started === null || typeof info.startedAt !== "number" || started <= info.startedAt + STARTED_SLACK_MS;
 }
 
-/// The files a runner keeps beside its info file (native/runner `Paths`).
-const RUNNER_FILES = [".json", ".out", ".err", ".sock"];
+/// The files kept for a runner, including the station's recorded launch identity and agent scope marker.
+const RUNNER_FILES = [".json", ".out", ".err", ".sock", ".who", ".scope"];
 /// A runner's files with no info file beside them this long are left over (one starting writes its info file last).
 export const RUNNER_LEFT_MS = 5 * 60_000;
 
@@ -209,7 +256,7 @@ export async function sweepRunners(data: string, now: number, orphan?: (info: Ru
   const gone = new Set<string>();
   const remove = async (id: string) => {
     await unlinkDerivedShortSocket(dir, id);
-    for (const ext of [".out", ".err", ".sock", ".json"]) await rm(join(dir, `${id}${ext}`), { force: true }).catch(() => undefined);
+    for (const ext of RUNNER_FILES) await rm(join(dir, `${id}${ext}`), { force: true }).catch(() => undefined);
     gone.add(id);
   };
   for (const id of infos) {
@@ -312,22 +359,32 @@ export class RunnerConnection {
   /// Once its socket closed (the runner gone, or another station attached to it); its errors are heard, so one never
   /// goes unhandled.
   readonly closed: Promise<void>;
-  /// Whether it reached its runner: true once connected, false where its socket closed first.
+  /// True once the station sent the attach request. False if it closed the socket first.
   readonly opened: Promise<boolean>;
 
   /// `line` is called for each whole line in order, one at a time (a promise is waited for); once it is done, the line
   /// is acknowledged.
-  constructor(info: RunnerInfo, line: (stream: "out" | "err", text: string, from: number, to: number) => void | Promise<void>) {
+  constructor(info: RunnerInfo, line: (stream: "out" | "err", text: string, from: number, to: number) => void | Promise<void>, wanted: () => boolean = () => true) {
     this.info = info;
     this.exited = new Promise((resolve) => (this.exit = resolve));
-    this.socket = createConnection(info.socket);
+    this.socket = new Socket();
     this.closed = new Promise((resolve) => this.socket.once("close", () => resolve()));
     this.opened = new Promise((resolve) => {
-      this.socket.once("connect", () => resolve(true));
+      this.socket.once("connect", () => {
+        if (!wanted()) {
+          this.socket.destroy();
+          resolve(false);
+          return;
+        }
+        this.send({ op: "attach" });
+        resolve(true);
+      });
       this.socket.once("close", () => resolve(false));
     });
     this.socket.on("error", () => {});
-    this.socket.on("connect", () => this.send({ op: "attach" }));
+    // The runner drops its previous connection as soon as it accepts a new one.
+    if (wanted()) this.socket.connect(info.socket);
+    else this.socket.destroy();
     this.socket.on("data", (chunk) => {
       if (this.left) return;
       this.carry += chunk.toString("utf8");

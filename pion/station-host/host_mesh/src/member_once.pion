@@ -10,8 +10,9 @@ import "station_sys"
 // retry while it is under way waits for it, however late it comes. A 5xx is not kept (the write may not have happened).
 // It is kept where the write is checked, after the asker may make it (`readOnly`, `elsewhere`): the member door's own
 // routes by the door (`Plane::member_once`); a part's by the part (`OnceBook`, settled by the answer, whichever thread
-// gives it). The messages so written go to the next process in Node's `run/kept-sends.json` (sessions/hub.ts
-// `keptSendsFile`) both ways, so a retry after a cut-over is not posted twice.
+// gives it). A message's answer is kept in the store with the message, in its transaction (`kept_sends`,
+// member_once_store.pion), so a retry after a crash is not posted twice; the next process is handed them in Node's
+// `run/kept-sends.json` (sessions/hub.ts `keptSendsFile`) once, as this one hands over, both ways.
 
 let ONCE_KEEP_MS : Int64 = 600000L
 let ONCE_KEY_MOST : Int = 200
@@ -25,8 +26,74 @@ pub struct KeptWrite {
   body_hash : String
 }
 
+// The order answers were kept in, by when (a ring), so those past their ten minutes go a few at a time as others are
+// kept or the store's are swept, never a walk of them all: a lookup checks its own key's time. `work` counts the work
+// done on kept answers (each kept, gone, walked or written one). The store's own: its earliest kept message's end or
+// when to read it again (`due`, -1 none), whether it was read (`ready`: a message's key is not taken before), and what
+// the process before's file held until it is in the store (`file_sends`, `file_read`).
+pub struct OnceAges {
+  mut ats : Array[Int64]
+  mut slots : Array[String]
+  mut head : Int
+  mut len : Int
+  mut work : Int64
+  mut due : Int64
+  mut ready : Bool
+  mut file_sends : Array[(String, KeptWrite)]
+  mut file_read : Bool
+}
+
+// The most kept answers one step looks at to let go of.
+let ONCE_PRUNE_MOST : Int = 32
+
+fn OnceAges::new(ready : Bool = true) -> OnceAges {
+  OnceAges::{ ats: [], slots: [], head: 0, len: 0, work: 0L, due: -1L, ready: ready, file_sends: [], file_read: false }
+}
+
+fn OnceAges::push(self : OnceAges, at : Int64, slot : String) -> Unit {
+  let cap = self.ats.length()
+  if self.len == cap {
+    // (grown twice as large, in order: as an array grows, once for as many kept)
+    let ats : Array[Int64] = []
+    let names : Array[String] = []
+    let mut i = 0
+    while i < self.len { let j = (self.head + i) % cap; ats.push(self.ats[j]); names.push(self.slots[j]); i += 1 }
+    let more = if cap < 16 { 16 } else { cap * 2 }
+    while ats.length() < more { ats.push(0L); names.push("") }
+    self.ats = ats
+    self.slots = names
+    self.head = 0
+  }
+  let at_end = (self.head + self.len) % self.ats.length()
+  self.ats[at_end] = at
+  self.slots[at_end] = slot
+  self.len += 1
+  self.work += 1L
+}
+
+// The earliest kept send's expiry timestamp in memory (-1 when empty).
+fn OnceAges::head_due(self : OnceAges) -> Int64 {
+  if self.len == 0 { -1L } else { self.ats[self.head] + ONCE_KEEP_MS }
+}
+
+// Those kept past their ten minutes at the head of the order gone, at most ONCE_PRUNE_MOST a step (one kept again
+// since stays).
+fn OnceAges::prune(self : OnceAges, slots : Map[String, KeptWrite], now : Int64) -> Unit {
+  let mut n = 0
+  while n < ONCE_PRUNE_MOST && self.len > 0 && now - self.ats[self.head] >= ONCE_KEEP_MS {
+    self.work += 1L
+    let slot = self.slots[self.head]
+    match slots.get(slot) { Some(k) if now - k.at >= ONCE_KEEP_MS => { let _ = slots.remove(slot) }; _ => () }
+    self.slots[self.head] = ""
+    self.head = (self.head + 1) % self.ats.length()
+    self.len -= 1
+    n += 1
+  }
+}
+
 struct MemberOnce {
   slots : Map[String, KeptWrite]
+  ages : OnceAges
   // Keyed writes under way, each until its own answer comes however late, with the door's requests waiting for it (by
   // their token's `asked`, which times each out alone; admin.ts `once` awaits the first).
   under : Map[String, Array[Int64]]
@@ -36,34 +103,43 @@ struct MemberOnce {
   data : String
 }
 
-fn MemberOnce::new(data : String = "") -> MemberOnce { MemberOnce::{ slots: Map::new(), under: Map::new(), by_stream: Map::new(), data: data } }
+fn MemberOnce::new(data : String = "") -> MemberOnce { MemberOnce::{ slots: Map::new(), ages: OnceAges::new(), under: Map::new(), by_stream: Map::new(), data: data } }
+
+// The answer kept under `slot` while within its ten minutes; one past them goes as it is looked for.
+fn MemberOnce::live(self : MemberOnce, slot : String, now : Int64) -> Option[KeptWrite] {
+  match self.slots.get(slot) {
+    Some(k) if now - k.at >= ONCE_KEEP_MS => { let _ = self.slots.remove(slot); None }
+    other => other
+  }
+}
 
 // The key a write is kept under, or "" for one that is not (a read, a read-only member's, no key, or one too long).
-fn MemberOnce::slot(self : MemberOnce, v : Viewer, method : String, headers : String, path : String) -> String {
+fn MemberOnce::slot(self : MemberOnce, v : Viewer, method : String, headers : String, path : String, now : Int64 = -1L) -> String {
   if v.read_only() { return "" }
   // The mesh credential names the workspace even for a home viewer (credential.ts verifyMember).
-  self.slot_of(v.email, v.workspace, method, headers, path)
+  self.slot_of(v.email, v.workspace, method, headers, path, now=now)
 }
 
 // A message's key handed over with no workspace (a kept-sends file from before workspaces were kept) is the viewer's,
-// whichever workspace now asks (its thread checked theirs before): looked for first, as admin.ts `legacySendKey` is.
-fn MemberOnce::slot_of(self : MemberOnce, email : String, ws : String, method : String, headers : String, path : String) -> String {
+// whichever workspace now asks (its thread checked theirs before): looked for first, as admin.ts `legacySendKey` is,
+// while within its ten minutes (at `now`; -1: as kept).
+fn MemberOnce::slot_of(self : MemberOnce, email : String, ws : String, method : String, headers : String, path : String, now : Int64 = -1L) -> String {
   let slot = once_slot_of(email, ws, method, headers, path)
   if slot == "" || method != "POST" || !is_send_path(path) { return slot }
   let legacy = once_slot_of(email, "", method, headers, path)
-  if self.slots.contains(legacy) { legacy } else { slot }
+  let had = if now < 0L { self.slots.contains(legacy) } else { self.live(legacy, now).is_some() }
+  if had { legacy } else { slot }
 }
 
 // The answer of the write under way `slot`, as it was given: given to the requests that waited for it (`waiting`), and
 // kept unless a 5xx (a retry that waited for a 5xx is given it, and its client asks again).
 // A request's key, in one step (the book's lock held): its slot ("" for none), its kept answer if any, and whether it
 // waits for the write under way under it (`token` then among its waiters); else that write is now under way. An answer
-// kept past its ten minutes goes first, so an old message's key with no workspace is never taken for a new write.
+// kept past its ten minutes is none, so an old message's key with no workspace is never taken for a new write.
 fn MemberOnce::take_slot(self : MemberOnce, v : Viewer, method : String, headers : String, path : String, token : Int64, now : Int64) -> (String, Option[KeptWrite], Bool) {
-  self.drop_old(now)
-  let slot = self.slot(v, method, headers, path)
+  let slot = self.slot(v, method, headers, path, now=now)
   if slot == "" { return ("", None, false) }
-  match self.slots.get(slot) { Some(k) => return (slot, Some(k), false); None => () }
+  match self.live(slot, now) { Some(k) => return (slot, Some(k), false); None => () }
   match self.under.get(slot) { Some(w) => { w.push(token); return (slot, None, true) }; None => () }
   self.under.set(slot, [])
   (slot, None, false)
@@ -76,6 +152,13 @@ fn MemberOnce::settle(self : MemberOnce, slot : String, status : Int, kind : Str
   waiting
 }
 
+// A message's path with its thread as Node's file and the store say it (`/threads/012/messages`: `/threads/12/messages`),
+// so its key is one however the thread was written, kept and handed over alike; any other path as it is.
+fn canonical_send_path(method : String, path : String) -> String {
+  if method != "POST" || !is_send_path(path) { return path }
+  match sql_db::parse_int64_strict(path.split("/")[2]) { Some(n) if n > 0L => "/threads/" + n.to_string() + "/messages"; _ => path }
+}
+
 fn is_send_path(path : String) -> Bool {
   let p = path.split("/")
   p.length() == 4 && p[0] == "" && p[1] == "threads" && p[3] == "messages"
@@ -86,7 +169,7 @@ fn once_slot_of(email : String, ws : String, method : String, headers : String, 
   if method == "GET" || method == "HEAD" || path == "/batch" || path.starts_with("/changed/") { return "" }
   let key = match base_codec::json_parse(headers) { Ok(h) => header_of(h, "idempotency-key"); Err(_) => "" }
   if key == "" || key.length() > ONCE_KEY_MOST { return "" }
-  email + "\u{0}" + ws + "\u{0}" + method + "\u{0}" + path + "\u{0}" + key
+  email + "\u{0}" + ws + "\u{0}" + method + "\u{0}" + canonical_send_path(method, path) + "\u{0}" + key
 }
 
 fn header_of(h : base_codec::Json, name : String) -> String {
@@ -97,12 +180,6 @@ fn header_of(h : base_codec::Json, name : String) -> String {
   ""
 }
 
-fn MemberOnce::drop_old(self : MemberOnce, now : Int64) -> Unit {
-  let old : Array[String] = []
-  for k in self.slots.keys() { if now - self.slots[k].at >= ONCE_KEEP_MS { old.push(k) } }
-  for k in old { let _ = self.slots.remove(k) }
-}
-
 // The answer the first write under `slot` had, while it is kept.
 fn MemberOnce::kept(self : MemberOnce, slot : String, now : Int64) -> Option[host_http::Reply] {
   match self.kept_write(slot, now) { Some(k) => Some(host_http::Reply::{ status: k.status, body: k.body }); None => None }
@@ -110,18 +187,18 @@ fn MemberOnce::kept(self : MemberOnce, slot : String, now : Int64) -> Option[hos
 
 fn MemberOnce::kept_write(self : MemberOnce, slot : String, now : Int64) -> Option[KeptWrite] {
   if slot == "" { return None }
-  self.drop_old(now)
-  self.slots.get(slot)
+  self.live(slot, now)
 }
 
-// A message's answer is written for the next process at once, not only as this one stops: the process after a hand-over
-// takes the file up as soon as it holds the store, which may be before this one has ended.
+// An answer kept, in memory alone: a message's is in the store already, kept with it (`OnceReceipt`, the same answer
+// at the same time, left as it is here), and goes to the next process's file only as this one hands over.
 fn MemberOnce::keep(self : MemberOnce, slot : String, r : host_http::Reply, now : Int64, kind : String = "application/json", body_hash : String = "", no_cache : Bool = false) -> Unit {
   let partial_peers = r.body.contains("\"peers\":[") && (r.body.contains("\"status\":\"offline\"") || r.body.contains("\"status\":\"error\"") || r.body.contains("\"status\":\"unsupported\""))
   if slot == "" || no_cache || r.status >= 500 || (r.status == 200 && (r.body.contains("\"infoError\":") || r.body.contains("\"rosterError\":") || partial_peers)) { return }
+  match self.slots.get(slot) { Some(k) if k.status == r.status && k.body == r.body && k.kind == kind && now - k.at < ONCE_KEEP_MS => return; _ => () }
   self.slots.set(slot, KeptWrite::{ at: now, status: r.status, kind: kind, body: r.body, body_hash: body_hash })
-  let parts = slot.split("\u{0}")
-  if self.data != "" && r.status >= 200 && r.status < 300 && parts.length() == 5 && parts[2] == "POST" && is_send_path(parts[3]) { self.hand_over(self.data, now) }
+  self.ages.push(now, slot)
+  self.ages.prune(self.slots, now)
 }
 
 fn kept_sends_file(data : String) -> String { data + "/run/kept-sends.json" }
@@ -129,27 +206,47 @@ fn kept_sends_file(data : String) -> String { data + "/run/kept-sends.json" }
 // What the process before kept of its messages (hub.ts `takeUpKeptSends`, admin.ts `keepSends`): kept here for the
 // rest of their time, the file then removed (one that does not read is told and removed).
 fn MemberOnce::take_up(self : MemberOnce, data : String) -> Option[String] {
-  let file = kept_sends_file(data)
-  let text = match station_sys::read_file_strict(file) { Ok(b) => b.to_string(); Err(_) => return None }
-  let mut said : Option[String] = None
-  match base_codec::json_parse(text) {
-    Ok(j) => match base_codec::json_get(j, "keptSends") {
-      Some(Arr(sends)) => { for s in sends {
-        let thread = match base_codec::json_get(s, "thread") { Some(Num(n, _)) => n.to_int64(); _ => continue }
-        let at = match base_codec::json_get(s, "at") { Some(Num(n, _)) => n.to_int64(); _ => continue }
-        let status = match base_codec::json_get(s, "status") { Some(Num(n, _)) => n.to_int(); _ => continue }
-        let body = match base_codec::base64_decode(once_field(s, "body")) { Some(b) => b.to_string(); None => continue }
-        let slot = once_field(s, "viewer") + "\u{0}" + once_field(s, "workspace") + "\u{0}POST\u{0}/threads/" + thread.to_string() + "/messages\u{0}" + once_field(s, "key")
-        // (its headers as Node kept them: `told_headers` gives them again)
-        let kind = match base_codec::json_get(s, "headers") { Some(Obj(h)) => base_codec::json_stringify(base_codec::json_obj(h)); _ => "application/json" }
-        if !self.slots.contains(slot) { self.slots.set(slot, KeptWrite::{ at: at, status: status, kind: kind, body: body, body_hash: "" }) }
-      } }
-      _ => ()
-    }
-    Err(_) => said = Some("the kept sends file does not read")
-  }
-  let _ = station_sys::unlink(file)
+  let (there, sends, said) = read_kept_sends(data)
+  if !there { return None }
+  self.merge_sends(sends)
+  let _ = station_sys::unlink(kept_sends_file(data))
   said
+}
+
+// What `data`'s kept sends file holds: whether there is one, its sends as written, and a warning when it does not read.
+fn read_kept_sends(data : String) -> (Bool, Array[base_codec::Json], Option[String]) {
+  let text = match station_sys::read_file_strict(kept_sends_file(data)) { Ok(b) => b.to_string(); Err(_) => return (false, [], None) }
+  match base_codec::json_parse(text) {
+    Ok(j) => match base_codec::json_get(j, "keptSends") { Some(Arr(sends)) => (true, sends, None); _ => (true, [], None) }
+    Err(_) => (true, [], Some("the kept sends file does not read"))
+  }
+}
+
+// A send as Node's file or a hand-over carries it, as kept here: its slot (under `ws` when given, else its own
+// workspace) and its answer, or None when it does not read.
+fn kept_send_of(s : base_codec::Json, ws : String = "") -> Option[(String, KeptWrite)] {
+  let viewer = match base_codec::json_get(s, "viewer") { Some(Str(v)) => if v != "" { v } else { return None }; _ => return None }
+  let key = match base_codec::json_get(s, "key") { Some(Str(v)) => if v != "" { v } else { return None }; _ => return None }
+  let thread = match base_codec::json_get(s, "thread") { Some(Num(n, _)) => n.to_int64(); _ => return None }
+  let at = match base_codec::json_get(s, "at") { Some(Num(n, _)) => n.to_int64(); _ => return None }
+  let status = match base_codec::json_get(s, "status") { Some(Num(n, _)) => n.to_int(); _ => return None }
+  let body_b64 = match base_codec::json_get(s, "body") { Some(Str(v)) => v; _ => return None }
+  let body = match base_codec::base64_decode(body_b64) { Some(b) => b.to_string(); None => return None }
+  let bound_ws = if ws != "" { ws } else { once_field(s, "workspace") }
+  let slot = viewer + "\u{0}" + bound_ws + "\u{0}POST\u{0}/threads/" + thread.to_string() + "/messages\u{0}" + key
+  // (its headers as Node kept them: `told_headers` gives them again)
+  let kind = match base_codec::json_get(s, "headers") { Some(Obj(h)) => base_codec::json_stringify(base_codec::json_obj(h)); _ => "application/json" }
+  Some((slot, KeptWrite::{ at: at, status: status, kind: kind, body: body, body_hash: "" }))
+}
+
+// Sends the process before kept, each kept here unless this one keeps its key already.
+fn MemberOnce::merge_sends(self : MemberOnce, sends : Array[base_codec::Json]) -> Unit {
+  for s in sends {
+    match kept_send_of(s) {
+      Some((slot, k)) => if !self.slots.contains(slot) { self.slots.set(slot, k); self.ages.push(k.at, slot) }
+      None => ()
+    }
+  }
 }
 
 // This process's kept messages (2xx, within their time) for the next one (hub.ts `handOver`, admin.ts
@@ -158,6 +255,7 @@ fn MemberOnce::hand_over(self : MemberOnce, data : String, now : Int64) -> Unit 
   let sends : Array[base_codec::Json] = []
   for slot in self.slots.keys() {
     let k = self.slots[slot]
+    self.ages.work += 1L
     if now - k.at >= ONCE_KEEP_MS || k.status < 200 || k.status >= 300 { continue }
     let parts = slot.split("\u{0}")
     if parts.length() != 5 || parts[2] != "POST" { continue }
@@ -251,6 +349,8 @@ pub struct OnceBook {
   // The data directory its kept messages go to the next process in.
   data : String
   slots : Mutex[Map[String, KeptWrite]]
+  // Taken only while `slots` is held (its order, the store's due, the file taken up).
+  ages : Mutex[OnceAges]
   under : Mutex[Map[String, String]]
   // The requests waiting for a write under way: by their token, its slot and request headers (answered through the
   // inbox of the request that settles it, their door's).
@@ -260,7 +360,7 @@ pub struct OnceBook {
 }
 
 pub fn OnceBook::new(data : String = "") -> OnceBook {
-  OnceBook::{ data: data, slots: Mutex::new(Map::new()), under: Mutex::new(Map::new()), waiting: Mutex::new(Map::new()), taken_up: AtomicInt::new(0) }
+  OnceBook::{ data: data, slots: Mutex::new(Map::new()), ages: Mutex::new(OnceAges::new(ready=data == "")), under: Mutex::new(Map::new()), waiting: Mutex::new(Map::new()), taken_up: AtomicInt::new(0) }
 }
 
 fn project_once_reply(
@@ -279,47 +379,67 @@ fn project_once_reply(
   }
 }
 
-// The book's kept answers as a `MemberOnce` (the same map: what it changes is the book's), while `slots` is held.
-fn OnceBook::held(self : OnceBook, slots : Map[String, KeptWrite]) -> MemberOnce {
-  MemberOnce::{ slots: slots, under: Map::new(), by_stream: Map::new(), data: self.data }
+// The book's kept answers as a `MemberOnce` (the same map and order: what it changes is the book's), while `slots` and
+// `ages` are held.
+fn OnceBook::held(self : OnceBook, slots : Map[String, KeptWrite], ages : OnceAges) -> MemberOnce {
+  MemberOnce::{ slots: slots, ages: ages, under: Map::new(), by_stream: Map::new(), data: self.data }
 }
 
-// What the process before kept of its messages, taken up once (a warning when its file did not read).
+// What the process before kept of its messages, taken up once (a warning when its file did not read): read with no
+// lock held, kept here at once, and left on disk until it is in the store (`recover`).
 pub fn OnceBook::take_up(self : OnceBook) -> Option[String] {
-  if self.data == "" { return None }
+  if self.data == "" || self.taken_up.load() != 0 { return None }
+  let (there, sends, said) = read_kept_sends(self.data)
   let m = self.slots.lock()
-  let said = if self.taken_up.load() != 0 {
-    None
-  } else {
+  let a = self.ages.lock()
+  let first = self.taken_up.load() == 0
+  if first {
     self.taken_up.store(1)
-    self.held(m).take_up(self.data)
+    if there {
+      self.held(m, a).merge_sends(sends)
+      let parsed : Array[(String, KeptWrite)] = []
+      for x in sends { match kept_send_of(x) { Some(k) => parsed.push(k); None => () } }
+      a.file_sends = parsed
+      a.file_read = true
+    }
   }
+  self.ages.unlock()
   self.slots.unlock()
-  said
+  if first { said } else { None }
 }
 
-// The station stopping: its kept messages written for the next process, those taken up from the one before too.
+// The station handing over, the sessions actor taking no more: its kept messages written for the next process once,
+// those taken up from the one before too (the file the next one reads, a Node station's as it is, before handover.json).
 pub fn OnceBook::stopping(self : OnceBook) -> Unit {
   let m = self.slots.lock()
-  self.held(m).stopping(clock_now_ms_host())
+  let a = self.ages.lock()
+  self.held(m, a).stopping(clock_now_ms_host())
+  self.ages.unlock()
   self.slots.unlock()
 }
 
 // Messages written under an idempotency key to local threads in `threads` (mapped local -> remote thread id),
 // carried in `handover.show` so a retry reaching the destination station is answered as here and not posted twice
 // (station/src/api/admin.ts `keptSends`). Only settled 2xx writes within ONCE_KEEP_MS are exported.
-pub fn OnceBook::kept_sends(self : OnceBook, threads : Map[Int64, Int64]) -> Array[base_codec::Json] {
+// Returns Err while the store's kept_sends table has not been recovered yet so a move never sends an empty show.
+pub fn OnceBook::kept_sends(self : OnceBook, threads : Map[Int64, Int64]) -> Result[Array[base_codec::Json], String] {
   let out : Array[base_codec::Json] = []
-  if threads.length() == 0 { return out }
   let now = clock_now_ms_host()
   let m = self.slots.lock()
-  if self.data != "" && self.taken_up.load() == 0 {
-    self.taken_up.store(1)
-    let _ = self.held(m).take_up(self.data)
+  let a = self.ages.lock()
+  if !a.ready {
+    self.ages.unlock()
+    self.slots.unlock()
+    return Err("kept sends not recovered from store yet")
   }
-  self.held(m).drop_old(now)
+  if threads.length() == 0 {
+    self.ages.unlock()
+    self.slots.unlock()
+    return Ok(out)
+  }
   for slot in m.keys() {
     let k = m[slot]
+    a.work += 1L
     if now - k.at >= ONCE_KEEP_MS || k.status < 200 || k.status >= 300 { continue }
     let parts = slot.split("\u{0}")
     if parts.length() != 5 || parts[2] != "POST" { continue }
@@ -339,23 +459,20 @@ pub fn OnceBook::kept_sends(self : OnceBook, threads : Map[Int64, Int64]) -> Arr
     if parts[1] != "" { fields.push(("workspace", base_codec::json_str(parts[1]))) }
     out.push(base_codec::json_obj(fields))
   }
+  self.ages.unlock()
   self.slots.unlock()
-  out
+  Ok(out)
 }
 
 // Imports another station's kept message sends from `handover.show` (station/src/api/admin.ts `keepSends`):
 // overwrites any prior non-2xx refusal kept before the chat arrived, but never overwrites an in-flight write
-// or an existing settled 2xx write on this station.
-pub fn OnceBook::keep_sends(self : OnceBook, sends : Array[base_codec::Json], ws : String = "") -> Unit {
-  if sends.length() == 0 { return }
+// or an existing settled 2xx write on this station. Kept in the store first, with no lock held, and only then here: one
+// the store refused is an error, the hand-over's step asked again, nothing taken for kept.
+pub fn OnceBook::keep_sends(self : OnceBook, sends : Array[base_codec::Json], ws : String = "") -> Result[Unit, String] {
+  if sends.length() == 0 { return Ok(()) }
+  let _ = self.take_up()
   let now = clock_now_ms_host()
-  let m = self.slots.lock()
-  if self.data != "" && self.taken_up.load() == 0 {
-    self.taken_up.store(1)
-    let _ = self.held(m).take_up(self.data)
-  }
-  let u = self.under.lock()
-  let mut changed = false
+  let picked : Array[(String, KeptWrite)] = []
   for s in sends {
     let thread = match base_codec::json_get(s, "thread") { Some(Num(n, _)) => n.to_int64(); _ => continue }
     let at = match base_codec::json_get(s, "at") { Some(Num(n, _)) => n.to_int64(); _ => continue }
@@ -364,21 +481,43 @@ pub fn OnceBook::keep_sends(self : OnceBook, sends : Array[base_codec::Json], ws
     let viewer = once_field(s, "viewer")
     let key = once_field(s, "key")
     if viewer == "" || key == "" || key.length() > ONCE_KEY_MOST { continue }
-    let body = match base_codec::base64_decode(once_field(s, "body")) { Some(b) => b.to_string(); None => continue }
-    let bound_ws = if ws != "" { ws } else { once_field(s, "workspace") }
-    let slot = viewer + "\u{0}" + bound_ws + "\u{0}POST\u{0}/threads/" + thread.to_string() + "/messages\u{0}" + key
+    match kept_send_of(s, ws=ws) { Some(x) => picked.push(x); None => () }
+  }
+  let fresh = self.not_kept(picked, now)
+  if fresh.length() == 0 { return Ok(()) }
+  if self.data != "" { self.store_kept(fresh, now)? }
+  let m = self.slots.lock()
+  let a = self.ages.lock()
+  let o = self.held(m, a)
+  let u = self.under.lock()
+  for x in fresh {
+    let (slot, k) = x
     if u.contains(slot) { continue }
-    match m.get(slot) {
-      Some(had) if had.status >= 200 && had.status < 300 => continue
-      _ => ()
-    }
-    let kind = match base_codec::json_get(s, "headers") { Some(Obj(h)) => base_codec::json_stringify(base_codec::json_obj(h)); _ => "application/json" }
-    m.set(slot, KeptWrite::{ at: at, status: status, kind: kind, body: body, body_hash: "" })
-    changed = true
+    match o.live(slot, now) { Some(had) if had.status >= 200 && had.status < 300 => continue; _ => () }
+    m.set(slot, k)
+    a.push(k.at, slot)
   }
   self.under.unlock()
-  if changed && self.data != "" { self.held(m).hand_over(self.data, now) }
+  a.prune(m, now)
+  self.ages.unlock()
   self.slots.unlock()
+  Ok(())
+}
+
+// Of `picked`, those neither under way here nor kept here as written (a 2xx in its time).
+fn OnceBook::not_kept(self : OnceBook, picked : Array[(String, KeptWrite)], now : Int64) -> Array[(String, KeptWrite)] {
+  let out : Array[(String, KeptWrite)] = []
+  let m = self.slots.lock()
+  let u = self.under.lock()
+  for x in picked {
+    let (slot, _) = x
+    if u.contains(slot) { continue }
+    match m.get(slot) { Some(had) if had.status >= 200 && had.status < 300 && now - had.at < ONCE_KEEP_MS => continue; _ => () }
+    out.push(x)
+  }
+  self.under.unlock()
+  self.slots.unlock()
+  out
 }
 
 // A member's request the part may serve (asked by whom may, of what is theirs): None when it is answered here (its
@@ -398,18 +537,22 @@ pub fn OnceBook::take(
   } else {
     ""
   }
+  let now = clock_now_ms_host()
   let m = self.slots.lock()
-  let o = self.held(m)
-  o.drop_old(clock_now_ms_host())
-  let slot = o.slot(ask.viewer, ask.method, ask.headers, path)
-  let kept = if slot == "" { None } else { o.slots.get(slot) }
+  let a = self.ages.lock()
+  let o = self.held(m, a)
+  // (by its own key and time alone: one past its ten minutes is none, and goes)
+  let slot = o.slot(ask.viewer, ask.method, ask.headers, path, now=now)
+  // (a message's key before the store's were read: none taken, so none is written twice)
+  let unread = slot != "" && !a.ready && send_slot_parts(slot).is_some()
+  let kept = if slot == "" || unread { None } else { o.live(slot, now) }
   let mut waits = false
   let mut body_mismatch = false
   match kept {
     Some(k) if req_hash != "" && k.body_hash != "" && k.body_hash != req_hash => body_mismatch = true
     _ => ()
   }
-  if slot != "" && kept.is_none() {
+  if slot != "" && kept.is_none() && !unread {
     let u = self.under.lock()
     match u.get(slot) {
       Some(in_hash) => {
@@ -426,8 +569,13 @@ pub fn OnceBook::take(
     }
     self.under.unlock()
   }
+  self.ages.unlock()
   self.slots.unlock()
   if slot == "" { return Some(ask) }
+  if unread {
+    ask.answer(503, "application/json", "{\"error\":\"the station is starting; try again shortly\",\"errorCode\":{\"key\":\"station.refused.station.starting\"}}", no_cache=true)
+    return None
+  }
   if body_mismatch {
     ask.answer(409, "application/json", "{\"error\":\"idempotency key already used with different request body\"}")
     return None
@@ -441,7 +589,7 @@ pub fn OnceBook::take(
     None => ()
   }
   if waits { return None }
-  Some(MemberAsk::{ viewer: ask.viewer, method: ask.method, path: ask.path, headers: ask.headers, body: ask.body, token: ask.token, inbox: ask.inbox, once: Some((slot, self)), cancel: ask.cancel, gone: ask.gone })
+  Some(MemberAsk::{ viewer: ask.viewer, method: ask.method, path: ask.path, headers: ask.headers, body: ask.body, token: ask.token, inbox: ask.inbox, completion: ask.completion, once: Some((slot, self)), cancel: ask.cancel, gone: ask.gone })
 }
 
 /// Whether `OnceBook::take` registered an idempotency slot on this ask.
@@ -452,7 +600,7 @@ pub fn MemberAsk::has_once(self : MemberAsk) -> Bool {
 /// Minimal handle for settling an idempotent write after its original connection closed (drops request path, headers and body).
 pub fn MemberAsk::detached_once(self : MemberAsk) -> Option[MemberAsk] {
   match self.once {
-    Some(_) => Some(MemberAsk::{ viewer: self.viewer, method: self.method, path: "", headers: "", body: "", token: self.token, inbox: self.inbox, once: self.once, cancel: self.cancel, gone: self.gone })
+    Some(_) => Some(MemberAsk::{ viewer: self.viewer, method: self.method, path: "", headers: "", body: "", token: self.token, inbox: self.inbox, completion: self.completion, once: self.once, cancel: self.cancel, gone: self.gone })
     None => None
   }
 }
@@ -469,8 +617,10 @@ fn OnceBook::answered(
   no_cache : Bool = false,
 ) -> Unit {
   let m = self.slots.lock()
+  let a = self.ages.lock()
   let (in_hash, waiting) = self.waiters_of_with_hash(slot)
-  self.held(m).keep(slot, host_http::Reply::{ status: status, body: body }, clock_now_ms_host(), kind=kind, body_hash=in_hash, no_cache=no_cache)
+  self.held(m, a).keep(slot, host_http::Reply::{ status: status, body: body }, clock_now_ms_host(), kind=kind, body_hash=in_hash, no_cache=no_cache)
+  self.ages.unlock()
   self.slots.unlock()
   for waiter in waiting {
     let (ps, pk, pb) = project_once_reply(project, waiter.path, waiter.headers, waiter.body, status, kind, body)

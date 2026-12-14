@@ -1,24 +1,75 @@
-import { ultrafastModel, type ModelSpeed } from "../../../client/core-ts/src/model-speed.ts";
+import { ultrafastModel, type ModelSpeed } from "../../../shared/model-speed.ts";
 // Which account a session runs on (spend, pick, health_of, model_efforts, configure): the
 // pool's choice among the station's profiles, kept while usable, moved off one whose allowance ran out, and changed by
 // hand (profile, model, effort, fast). How profiles are doing comes from outside (the accounts module's checks and
 // allowances: `setHealth`); which ran into their allowance lately is kept here.
 import type { Clock } from "effect";
 import { log } from "../ops/log.ts";
-import { tr, type Lang, stationLang } from "../ops/i18n.ts";
-import { code, type NoticeCode, render } from "../ops/notice-code.ts";
+import { Said, tr, type Lang, stationLang } from "../ops/i18n.ts";
+import { CodedRefusal, code, type NoticeCode, render } from "../ops/notice-code.ts";
 import { CONTEXT_RUNTIMES, checkContext } from "./context-cap.ts";
 import type { Store } from "../store/store.ts";
 import type { SessionRow } from "../store/rows.ts";
-import { type HubConfig, noProfileHere, type Profile, refusesModel, runs, runtimeNamed, runtimeTitle, sameModel, spelling } from "./config.ts";
+import { type HubConfig, noProfileHere, noProfileHereCode, type Profile, refusesModel, runs, runtimeNamed, runtimeTitle, sameModel, spelling } from "./config.ts";
 import { modelKey } from "../read/usage.ts";
-import { apiKeyPriority, availableEfforts, canReturnToPaid, cheapToLeave, commonEfforts, fitsModel, hasHeadroom, isSessionCapped, overageCredits, type ProfileHealth, pickProfile, quotaUnavailable, reportedEfforts, serves, signsIn, urgency, usable, windowsOf, withinWindows } from "./pool.ts";
+import { apiKeyPriority, availableEfforts, canReturnToPaid, cheapToLeave, commonEfforts, fitsModel, hasHeadroom, isSessionCapped, lastSeat, overageCredits, type ProfileHealth, pickProfile, quotaUnavailable, reportedEfforts, roomToMove, serves, signsIn, urgency, usable, windowsOf, withinWindows } from "./pool.ts";
 import { agyScopeForModel } from "../accounts/agy-quota.ts";
 import { accountRestricted, isCreditFailure, type RuntimeKind } from "../agents/runtime.ts";
 import { accessKind, billedPerUse, FAST_RUNTIMES } from "../agents/profiles.ts";
 
 /// How long a profile a turn ran into the allowance of is passed over when its allowance is not read again.
-const SPENT_FOR_MS = 60 * 60 * 1000;
+export const SPENT_FOR_MS = 60 * 60 * 1000;
+/// Initial cooldown when a subscription without a quota API reports a monthly allowance/limit exhaustion.
+export const MONTHLY_LIMIT_SPENT_BASE_MS = 6 * 60 * 60 * 1000;
+/// Maximum cooldown for repeated rate limits on an account without a quota API.
+export const SPENT_BACKOFF_MAX_MS = 24 * 60 * 60 * 1000;
+/// How long past cooldown expiry consecutive rate-limit strikes stay remembered for backoff if the next probe fails.
+export const SPENT_STRIKE_DECAY_MS = 24 * 60 * 60 * 1000;
+
+export type SpentEntry = { at: number; untilAt: number; strikes: number };
+
+const MONTHLY_NOUNS = new Set(["allowance", "limit", "quota", "cap", "budget"]);
+const MONTHLY_EXHAUSTED = new Set(["reached", "exceeded", "exhausted", "depleted", "hit"]);
+const MONTHLY_LEFT = new Set(["remaining", "left", "available"]);
+
+/// Whether a provider's rate-limit error text says a monthly allowance or limit is used up: an exhaustion word
+/// (`reached`, `exceeded`, `exhausted`, `depleted`, `used up`, `out of`, `hit`) up to six words before `monthly`, or up
+/// to four after its noun (`allowance`, `limit`, `quota`, `cap`, `budget`, at most four words after `monthly`); a
+/// phrase saying what is left (`monthly quota remaining`) is not (station_drivers `is_monthly_limit_message` 1:1).
+export function isMonthlyLimitMessage(message: string): boolean {
+  const t = message.toLowerCase().split(/[^0-9a-z_]+/).filter((w) => w !== "");
+  const exhausted = (k: number) => MONTHLY_EXHAUSTED.has(t[k]!) || (t[k] === "used" && t[k + 1] === "up") || (t[k] === "out" && t[k + 1] === "of");
+  for (let i = 0; i < t.length; i++) {
+    if (t[i] !== "monthly") continue;
+    let j = -1;
+    for (let k = i + 1; k <= i + 4 && k < t.length; k++) if (MONTHLY_NOUNS.has(t[k]!)) { j = k; break; }
+    if (j < 0) continue;
+    let left = false;
+    for (let k = i + 1; k <= j + 2 && k < t.length; k++) if (MONTHLY_LEFT.has(t[k]!)) left = true;
+    if (left) continue;
+    for (let k = Math.max(0, i - 6); k < i; k++) if (exhausted(k)) return true;
+    for (let k = j + 1; k <= j + 4 && k < t.length; k++) if (exhausted(k)) return true;
+  }
+  return false;
+}
+
+/// Cooldown duration after a subscription rate limit: accounts with a working quota API keep `SPENT_FOR_MS` (cleared
+/// early by quota polls); accounts without a quota API back off exponentially on repeated hits, starting higher for
+/// explicit monthly limits.
+export function spentCooldownMs(hasOkQuota: boolean, message: string, strikes: number): number {
+  if (hasOkQuota) return SPENT_FOR_MS;
+  const base = isMonthlyLimitMessage(message) ? MONTHLY_LIMIT_SPENT_BASE_MS : SPENT_FOR_MS;
+  const shift = Math.min(Math.max(0, Math.trunc(strikes) - 1), 5);
+  return Math.min(base * 2 ** shift, SPENT_BACKOFF_MAX_MS);
+}
+
+/// Canonical `profile_spent.account` key shared with the Pion station (`resolve_account_key`).
+function spentDbAccount(accountKey: string): string {
+  if (accountKey.startsWith("profile:")) return accountKey.slice("profile:".length);
+  if (accountKey.startsWith("account:codex:")) return accountKey.slice("account:codex:".length);
+  if (accountKey.startsWith("account:")) return accountKey.slice("account:".length);
+  return accountKey;
+}
 /// How long a `(profile, model)` pair that reported `model_unsupported` is passed over while background model-list
 /// refresh converges (cleared immediately once a newer check completes or a turn on it succeeds).
 export const MODEL_UNSUPPORTED_FOR_MS = 10 * 60 * 1000;
@@ -54,7 +105,18 @@ export type SessionChange = { runtime?: string; profile?: string | null; profile
 /// A profile as a session's runtime starts on it, with its spelling of the session's model.
 export type RunOn = Profile & { spelling(model: string): string | null };
 
-/// Thrown when every available subscription account is at its configured active-session concurrency cap.
+/// Choosing a profile without an explicit model must keep the same default. ACP ids are literal.
+function keepsDefaultModel(runtime: RuntimeKind, a: Profile, b: Profile): boolean {
+  const left = a.model ?? null;
+  const right = b.model ?? null;
+  return left === right || (runtime !== "acp" && left !== null && right !== null && sameModel(left, right));
+}
+
+/// A conversation waits for the account that owns its context. A new chat waits only when no account can take it.
+export const capChoiceNotice = (key: string | undefined) =>
+  key === "station.notice.accountCapChoice" || key === "station.notice.accountCapProtectionChoice";
+
+type CapWait = { account: string; choice: boolean; notified: boolean };
 export class AccountCapError extends Error {
   readonly sessionCap = true;
   readonly profile: string;
@@ -62,8 +124,9 @@ export class AccountCapError extends Error {
   readonly active: number;
   readonly cap: number;
   readonly protection: boolean;
+  readonly wait?: CapWait;
 
-  constructor(profile: string, profileId: string, active: number, cap: number, protection = false) {
+  constructor(profile: string, profileId: string, active: number, cap: number, protection = false, wait?: CapWait) {
     super(`account ${profile} reached concurrency cap (${active}/${cap})`);
     this.name = "AccountCapError";
     this.profile = profile;
@@ -71,6 +134,7 @@ export class AccountCapError extends Error {
     this.active = active;
     this.cap = cap;
     this.protection = protection;
+    this.wait = wait;
   }
 }
 
@@ -142,17 +206,18 @@ export class Accounts {
   private deps: AccountsDeps;
   private health: (id: string) => ProfileHealth = () => ({});
   private checkAgain: (id: string, force?: boolean, reason?: string) => Promise<unknown> = async () => {};
+  private keyReadyFn: ((profile: Profile) => Promise<NoticeCode | null>) | null = null;
   private refreshModelsFn: (id: string) => unknown = () => {};
   private quotaAgain: (id: string) => Promise<unknown> = async () => {};
   private rechecking = new Map<string, Promise<void>>();
   private picked = new Map<string, number>();
-  /// Accounts a turn ran into the allowance of, and when: passed over until their allowance is read again, or for
-  /// SPENT_FOR_MS when it is not.
-  private spent = new Map<string, number>();
+  /// Accounts a turn ran into the allowance of, keyed by canonical `spentDbAccount`: passed over until their allowance
+  /// is read again with headroom, or until `untilAt`. Persisted in `profile_spent` across restarts and handovers.
+  private spent = new Map<string, SpentEntry>();
   /// Consecutive 402 / insufficient-credit strikes on a billed-per-use API key before confirming failover.
   private creditStrikes = new Map<string, { count: number; lastAt: number }>();
   /// Billed-per-use API keys confirmed out of credits, cooled down for CREDIT_COOLDOWN_MS (or until refreshed/succeeded).
-  private creditSpent = new Map<string, number>();
+  private creditSpent = new Map<string, SpentEntry>();
   /// Models that ran into their own limit on an account (Claude Code's "You've reached your Fable limit."), by account:
   /// the model as the runtime named it, as the session ran it (null: its profile's default) and when. That model alone
   /// is passed over there, for SPENT_FOR_MS (the runtime says no refill time); the account's others run on (#4643).
@@ -162,11 +227,12 @@ export class Accounts {
   /// over), a turn on it succeeds, or MODEL_UNSUPPORTED_FOR_MS passes (fail-open).
   private unsupportedModels = new Map<string, { model: string | null; at: number }[]>();
   /// Model groups of an account whose windows are split by them (Antigravity's Gemini vs Claude / GPT) that a turn ran
-  /// into the allowance of, by `${account}\0${group}`, and when: its runtime's words name no model ("Individual quota
+  /// into the allowance of, by `${dbAccount}\0${group}`: its runtime's words name no model ("Individual quota
   /// reached"), so the group the turn's model is of is passed over, as `spent` the whole account would be; the other
   /// group runs on there (2026-11-16: a Claude limit marked the account spent, and its Gemini sessions, its Gemini week
   /// at 16%, moved off it again and again).
-  private scopeSpent = new Map<string, number>();
+  private scopeSpent = new Map<string, SpentEntry>();
+  private spentLoaded = false;
   /// Profiles whose processes of a runtime kept missing the station's tools, by `${profile}\0${runtime}`, and when
   /// (`toolsUnreachable`, FB-66: an Antigravity CLI that could not connect to the station's MCP server was given every
   /// session the pool sent it, 16 hours, each turn given up on).
@@ -186,6 +252,17 @@ export class Accounts {
   /// Lets the pool have a profile checked again after a runtime on it was refused (accounts/index.ts `recheckProfile`).
   setRecheck(recheck: (id: string, force?: boolean, reason?: string) => Promise<unknown>) {
     this.checkAgain = recheck;
+  }
+
+  /// Lets the pool make a profile's key current before its process is given it (accounts/index.ts `keyReady`).
+  setKeyReady(keyReady: (profile: Profile) => Promise<NoticeCode | null>) {
+    this.keyReadyFn = keyReady;
+  }
+
+  /// A profile's key made current before its process is given it, or what to tell the person when it cannot be
+  /// (accounts/index.ts `keyReady`): null where the module is not here to say.
+  keyReady(profile: Profile): Promise<NoticeCode | null> {
+    return this.keyReadyFn === null ? Promise.resolve(null) : this.keyReadyFn(profile);
   }
 
   /// Lets the pool trigger a non-revoking background model-list refresh after `model_unsupported` (accounts/index.ts `refreshModels`).
@@ -271,31 +348,142 @@ export class Accounts {
     return this.accountKey(a) === this.accountKey(b);
   }
 
+  private ensureSpentLoaded(): void {
+    if (this.spentLoaded) return;
+    this.spentLoaded = true;
+    const rows = this.deps.store.listProfileSpent?.(this.deps.clock.currentTimeMillisUnsafe() - SPENT_STRIKE_DECAY_MS);
+    if (!rows) return;
+    for (const row of rows) {
+      const entry: SpentEntry = { at: row.spentAt, untilAt: row.untilAt, strikes: row.strikes };
+      if (row.isApi) {
+        this.creditSpent.set(row.account, entry);
+      } else if (row.scope !== "") {
+        this.scopeSpent.set(`${row.account}\0${row.scope}`, entry);
+      } else {
+        this.spent.set(row.account, entry);
+      }
+    }
+  }
+
+  private persistSpent(account: string, scope: string, entry: SpentEntry, isApi: boolean): void {
+    this.deps.store.setProfileSpent?.({
+      account,
+      scope,
+      spentAt: entry.at,
+      untilAt: entry.untilAt,
+      strikes: entry.strikes,
+      isApi,
+    });
+  }
+
+  private recordSpentEntry(map: Map<string, SpentEntry>, account: string, scope: string, now: number, hasOkQuota: boolean, message: string): void {
+    this.ensureSpentLoaded();
+    const mapKey = scope === "" ? account : `${account}\0${scope}`;
+    const prev = map.get(mapKey);
+    let strikes = 1;
+    if (!hasOkQuota && prev !== undefined) {
+      if (now <= prev.untilAt) strikes = prev.strikes;
+      else if (now - prev.untilAt <= SPENT_STRIKE_DECAY_MS) strikes = prev.strikes + 1;
+    }
+    const duration = spentCooldownMs(hasOkQuota, message, strikes);
+    const untilAt = prev !== undefined && now <= prev.untilAt ? Math.max(prev.untilAt, now + duration) : now + duration;
+    const entry: SpentEntry = { at: now, untilAt, strikes };
+    map.set(mapKey, entry);
+    this.persistSpent(account, scope, entry, false);
+  }
+
   /// An explicit reset supersedes the failure which made this account unavailable to the pool.
   resetAllowance(id: string): void {
+    this.ensureSpentLoaded();
     const key = this.accountKey(id);
-    this.spent.delete(key);
+    const dbKey = spentDbAccount(key);
+    this.spent.delete(dbKey);
     this.creditStrikes.delete(key);
-    this.creditSpent.delete(key);
+    this.creditSpent.delete(dbKey);
     this.modelSpent.delete(key);
     this.unsupportedModels.delete(key);
-    for (const scope of ["gemini", "3p"]) this.scopeSpent.delete(`${key}\0${scope}`);
+    for (const scope of ["gemini", "3p"]) this.scopeSpent.delete(`${dbKey}\0${scope}`);
+    this.deps.store.deleteProfileSpent?.(dbKey);
+    if (dbKey !== id) {
+      this.spent.delete(id);
+      this.creditSpent.delete(id);
+      for (const scope of ["gemini", "3p"]) this.scopeSpent.delete(`${id}\0${scope}`);
+      this.deps.store.deleteProfileSpent?.(id);
+    }
+  }
+
+  /// Clears persisted and in-memory spent marks of profile `id`, deleted, and of `accountKey`, the account it was of as
+  /// it was deleted (`accountKeyOf`), where no profile left is of that account.
+  forgetProfileSpent(id: string, accountKey?: string): void {
+    this.ensureSpentLoaded();
+    if (accountKey !== undefined && spentDbAccount(accountKey) !== id && !this.deps.config().profiles.some((p) => p.id !== id && this.accountKey(p.id) === accountKey)) {
+      const dbKey = spentDbAccount(accountKey);
+      this.spent.delete(dbKey);
+      this.creditStrikes.delete(accountKey);
+      this.creditSpent.delete(dbKey);
+      this.modelSpent.delete(accountKey);
+      this.unsupportedModels.delete(accountKey);
+      for (const scope of ["gemini", "3p"]) this.scopeSpent.delete(`${dbKey}\0${scope}`);
+      this.deps.store.deleteProfileSpent?.(dbKey);
+    }
+    this.spent.delete(id);
+    this.creditStrikes.delete(`profile:${id}`);
+    this.creditSpent.delete(id);
+    this.modelSpent.delete(`profile:${id}`);
+    this.unsupportedModels.delete(`profile:${id}`);
+    for (const scope of ["gemini", "3p"]) this.scopeSpent.delete(`${id}\0${scope}`);
+    this.deps.store.deleteProfileSpent?.(id);
   }
 
   /// Clears credit-exhaustion strikes and cooldown for `id` (on successful turn, key update, or positive balance refresh).
   clearCreditCooldown(id: string): void {
+    this.ensureSpentLoaded();
     const key = this.accountKey(id);
+    const dbKey = spentDbAccount(key);
     this.creditStrikes.delete(key);
-    this.creditSpent.delete(key);
+    this.creditSpent.delete(dbKey);
+    this.deps.store.deleteProfileApiSpent?.(dbKey);
   }
 
-  /// A turn completed on session `sessionKey`: clear any transient credit-failure strikes and model-unsupported marks on its profile.
-  noteTurnSucceeded(sessionKey: string): void {
-    if (this.creditStrikes.size === 0 && this.creditSpent.size === 0 && this.unsupportedModels.size === 0) return;
-    const row = this.deps.store.getSession(sessionKey);
-    if (!row || !row.profile) return;
-    this.clearCreditCooldown(row.profile);
-    this.clearUnsupportedModel(row.profile, row.model);
+  /// A turn completed on session `sessionKey`, run by `ran` (the profile, model, and start time of the turn its process
+  /// ran, not the session's row, which a switch may have moved on; absent: the row's): clear its account's transient
+  /// credit-failure strikes and model-unsupported marks, and the credit and spent cooldowns that are over or that began
+  /// before the turn did. A turn begun before a limit says nothing of it.
+  noteTurnSucceeded(sessionKey: string, ran?: { profile: string; model?: string | null; startedAt?: number }): void {
+    this.ensureSpentLoaded();
+    if (this.creditStrikes.size === 0 && this.creditSpent.size === 0 && this.unsupportedModels.size === 0 && this.spent.size === 0 && this.scopeSpent.size === 0) return;
+    const row = ran === undefined ? this.deps.store.getSession(sessionKey) : null;
+    const profile = ran?.profile ?? row?.profile;
+    if (!profile) return;
+    const model = ran !== undefined ? ran.model ?? null : row?.model ?? null;
+    this.clearUnsupportedModel(profile, model);
+    const key = this.accountKey(profile);
+    const dbKey = spentDbAccount(key);
+    const now = this.deps.clock.currentTimeMillisUnsafe();
+    const startedAt = ran?.startedAt ?? this.deps.store.lastTurn?.(sessionKey)?.startedAt;
+    const canClear = (entry: SpentEntry) => now > entry.untilAt || (typeof startedAt === "number" && startedAt > entry.at);
+    const strikes = this.creditStrikes.get(key);
+    if (strikes !== undefined && (typeof ran?.startedAt !== "number" || ran.startedAt > strikes.lastAt || now - strikes.lastAt > CREDIT_STRIKE_WINDOW_MS)) {
+      this.creditStrikes.delete(key);
+    }
+    const credit = this.creditSpent.get(dbKey);
+    if (credit !== undefined && canClear(credit)) {
+      this.creditSpent.delete(dbKey);
+      this.deps.store.deleteProfileApiSpent?.(dbKey);
+    }
+    const whole = this.spent.get(dbKey);
+    if (whole !== undefined && canClear(whole)) {
+      this.spent.delete(dbKey);
+      this.deps.store.deleteProfileSpent?.(dbKey, "");
+    }
+    const chosen = model ?? this.deps.config().profiles.find((p) => p.id === profile)?.model ?? null;
+    const scope = agyScopeForModel(chosen);
+    const scopedKey = `${dbKey}\0${scope}`;
+    const scoped = this.scopeSpent.get(scopedKey);
+    if (scoped !== undefined && canClear(scoped)) {
+      this.scopeSpent.delete(scopedKey);
+      this.deps.store.deleteProfileSpent?.(dbKey, scope);
+    }
   }
 
   private clearUnsupportedModel(id: string, model: string | null | undefined): void {
@@ -338,6 +526,46 @@ export class Accounts {
     return this.deps.config().profiles.find((p) => p.id === id)?.runtimes.includes("agy") === true || windowsOf(quota).some((w) => w?.scope === "gemini" || w?.scope === "3p");
   }
 
+  /// For one synchronous decision enumeration only. Keep raw reads local to it: the login may change
+  /// asynchronously, and even a second request for the same profile advances the cooldown clock.
+  healthReader(): (id: string) => ProfileHealth {
+    const raw = new Map<string, ProfileHealth>();
+    const read = (id: string) => {
+      let h = raw.get(id);
+      if (!h) {
+        h = this.health(id);
+        raw.set(id, h);
+      }
+      return h;
+    };
+    // A non-numeric checkedAt never wins a comparison, but stays put if it was the starting
+    // success (the profile's own, otherwise the first in config order).
+    const first = new Map<string, ProfileHealth["quota"]>();
+    const latest = new Map<string, ProfileHealth["quota"]>();
+    let indexed = false;
+    return (id) => {
+      const health = { ...read(id) };
+      const key = this.accountKey(id, health);
+      if (key.startsWith("account:") && health.quota?.state !== "blocked") {
+        if (!indexed) {
+          for (const p of this.deps.config().profiles) {
+            const h = read(p.id);
+            if (h.quota?.state !== "ok") continue;
+            const account = this.accountKey(p.id, h);
+            if (!first.has(account)) first.set(account, h.quota);
+            const at = Number(h.quota.checkedAt ?? 0);
+            if (!Number.isNaN(at) && (!latest.has(account) || at > Number(latest.get(account)!.checkedAt ?? 0))) latest.set(account, h.quota);
+          }
+          indexed = true;
+        }
+        if (health.quota?.state !== "ok" && first.has(key)) health.quota = first.get(key);
+        const best = latest.get(key);
+        if (best && Number(best.checkedAt ?? 0) > Number(health.quota?.checkedAt ?? 0)) health.quota = best;
+      }
+      return this.applyCooldowns(health, key);
+    };
+  }
+
   healthOf(id: string): ProfileHealth {
     const health: ProfileHealth = { ...this.health(id) };
     const key = this.accountKey(id, health);
@@ -351,20 +579,37 @@ export class Accounts {
         if (health.quota?.state !== "ok" || Number(candidate.quota.checkedAt ?? 0) > Number(health.quota.checkedAt ?? 0)) health.quota = candidate.quota;
       }
     }
+    return this.applyCooldowns(health, key);
+  }
+
+  private applyCooldowns(health: ProfileHealth, key: string): ProfileHealth {
+    this.ensureSpentLoaded();
+    const dbKey = spentDbAccount(key);
     const now = this.deps.clock.currentTimeMillisUnsafe();
-    const at = this.spent.get(key);
-    if (at !== undefined) {
+    const entry = this.spent.get(dbKey);
+    if (entry !== undefined) {
       // Read again since: clear early only when a newer ok reading shows real headroom (not a 96–99% near-full window
       // that still hits provider rate limits, or an overage-credit account whose base windows remain full); otherwise
-      // stay spent until an explicit reset or SPENT_FOR_MS.
+      // stay spent until an explicit reset or `untilAt`. Expired entries keep their strike count until decay.
       const checked = health.quota?.state === "ok" ? health.quota.checkedAt : undefined;
-      if ((typeof checked === "number" && checked > at && hasHeadroom(health.quota, now)) || now - at > SPENT_FOR_MS) this.spent.delete(key);
-      else health.spent = true;
+      if (typeof checked === "number" && checked > entry.at && hasHeadroom(health.quota, now)) {
+        this.spent.delete(dbKey);
+        this.deps.store.deleteProfileSpent?.(dbKey, "");
+      } else if (now <= entry.untilAt) {
+        health.spent = true;
+      } else if (now - entry.untilAt > SPENT_STRIKE_DECAY_MS) {
+        this.spent.delete(dbKey);
+        this.deps.store.deleteProfileSpent?.(dbKey, "");
+      }
     }
-    const creditAt = this.creditSpent.get(key);
-    if (creditAt !== undefined) {
-      if (now - creditAt > CREDIT_COOLDOWN_MS) this.creditSpent.delete(key);
-      else health.spent = true;
+    const credit = this.creditSpent.get(dbKey);
+    if (credit !== undefined) {
+      if (now > credit.untilAt) {
+        this.creditSpent.delete(dbKey);
+        this.deps.store.deleteProfileApiSpent?.(dbKey);
+      } else {
+        health.spent = true;
+      }
     }
     return health;
   }
@@ -416,6 +661,7 @@ export class Accounts {
   /// Which of `candidates` session `row` may use: its chosen subset while at least one of them is still configured and
   /// allowed here, else all of `candidates`.
   private poolFor(row: SessionRow, candidates: Profile[]): [Profile[], string[] | null] {
+    if (row.runtime === "acp") return [candidates.filter((p) => p.id === row.profile), [row.profile]];
     const kept = new Set(row.profiles ?? []);
     const subset = candidates.filter((p) => kept.has(p.id));
     // Its set, where one of it can take its model as `runOn` judges it (`fitsModel`: none here running it, any not
@@ -455,22 +701,37 @@ export class Accounts {
   }
 
   /// When the model group of `model` (null: profile `id`'s default) ran into its allowance on `id`'s account, while it
-  /// is passed over (as `spent`: until its allowance is read again, or for SPENT_FOR_MS); undefined on an account whose
+  /// is passed over (as `spent`: until its allowance is read again, or until `untilAt`); undefined on an account whose
   /// windows are not split by group.
-  private scopeSpentAt(id: string, model: string | null | undefined, health = this.healthOf(id)): number | undefined {
+  private scopeSpentEntry(id: string, model: string | null | undefined, health = this.healthOf(id)): SpentEntry | undefined {
+    this.ensureSpentLoaded();
     if (!this.hasAgyScopes(id, health.quota)) return undefined;
     const chosen = model ?? this.deps.config().profiles.find((p) => p.id === id)?.model ?? null;
-    const k = `${this.accountKey(id, health)}\0${agyScopeForModel(chosen)}`;
-    const at = this.scopeSpent.get(k);
-    if (at === undefined) return undefined;
+    const dbKey = spentDbAccount(this.accountKey(id, health));
+    const scope = agyScopeForModel(chosen);
+    const k = `${dbKey}\0${scope}`;
+    const entry = this.scopeSpent.get(k);
+    if (entry === undefined) return undefined;
     const now = this.deps.clock.currentTimeMillisUnsafe();
     const checked = health.quota?.state === "ok" ? health.quota.checkedAt : undefined;
     const scopedQuota = this.quotaForModel(id, health.quota, chosen);
-    if ((typeof checked === "number" && checked > at && hasHeadroom(scopedQuota, now)) || now - at > SPENT_FOR_MS) {
+    if (typeof checked === "number" && checked > entry.at && hasHeadroom(scopedQuota, now)) {
       this.scopeSpent.delete(k);
+      this.deps.store.deleteProfileSpent?.(dbKey, scope);
       return undefined;
     }
-    return at;
+    if (now > entry.untilAt) {
+      if (now - entry.untilAt > SPENT_STRIKE_DECAY_MS) {
+        this.scopeSpent.delete(k);
+        this.deps.store.deleteProfileSpent?.(dbKey, scope);
+      }
+      return undefined;
+    }
+    return entry;
+  }
+
+  private scopeSpentAt(id: string, model: string | null | undefined, health = this.healthOf(id)): number | undefined {
+    return this.scopeSpentEntry(id, model, health)?.at;
   }
 
   /// When `model` (null: profile `id`'s default) ran into its own limit on `id`'s account, while it is passed over: for
@@ -561,9 +822,23 @@ export class Accounts {
     return this.addRemoteActive(this.countByAccount(list));
   }
 
-  /// Chooses the profile a session runs on (pool.ts); `except`: the session it is chosen for, whose own process is not
-  /// counted.
-  pick(candidates: Profile[], model: string | null | undefined, strict: boolean, except?: string, excludeCapped?: ReadonlySet<string>): Profile {
+  /// Count aliases, peers and earlier waiters for the same account, excluding our own reservation.
+  underCap(profile: Profile, key: string, ahead = 0): boolean {
+    const active = this.activeMap(key).get(this.accountKey(profile.id)) ?? 0;
+    return !isSessionCapped(profile, this.accountMaxSessions(profile.id), active + ahead);
+  }
+
+  /// Whether session `key`, moved off its account, has room on profile `p` for `model` (pool.ts `roomToMove`), the
+  /// sessions with a process there counted (`load`: `loadMap(key)`). One billed per use always has.
+  private roomOn(p: Profile, model: string | null | undefined, load: Map<string, number>): boolean {
+    if (billedPerUse(p)) return true;
+    return roomToMove(this.healthFor(p.id, model).quota, load.get(this.accountKey(p.id)) ?? 0, this.deps.clock.currentTimeMillisUnsafe());
+  }
+
+  /// An existing session excludes its own process from the count. Only a new chat leaves the last seat free.
+  pick(candidates: Profile[], model: string | null | undefined, strict: boolean, forSession?: string | { newChat: RuntimeKind }, excludeCapped?: ReadonlySet<string>): Profile {
+    const except = typeof forSession === "string" ? forSession : undefined;
+    const runtime = typeof forSession === "object" ? forSession.newChat : undefined;
     const load = this.loadMap(except);
     const active = this.activeMap(except);
     const profile = pickProfile(
@@ -571,6 +846,9 @@ export class Accounts {
       model,
       {
         health: (id) => this.healthFor(id, model),
+        preferSpare: runtime ? (p, first) => p.runtimes.includes(runtime) && !this.sameAccount(p.id, first.id) &&
+          (!!model || keepsDefaultModel(runtime, first, p)) && !this.toolsOutOf(p.id, runtime) &&
+          !this.liveCheckOmitsModel(p, runtime, model ?? first.model) : undefined,
         load: (id) => load.get(this.accountKey(id)) ?? 0,
         active: (id) => {
           const base = active.get(this.accountKey(id)) ?? 0;
@@ -590,6 +868,40 @@ export class Accounts {
     return profile;
   }
 
+  /// The same model on a different subscription of this runtime, within the chat's allowed set. Check this again
+  /// at the press, and after waiting for a remote grant. Never use the legacy unlisted-model fallback for a move.
+  capAlternatives(row: SessionRow): Profile[] {
+    const runtime = runtimeNamed(row.runtime);
+    if (!runtime || row.profilePinned || this.deps.config().disabledRuntimes.includes(runtime)) return [];
+    const current = this.profile(row.profile);
+    if (!current || !this.allows(row.key, current) || !this.can(row.profile, row.model) || billedPerUse(current)) return [];
+    const model = row.model ?? current.model;
+    const now = this.deps.clock.currentTimeMillisUnsafe();
+    const active = this.activeMap(row.key);
+    const load = this.loadMap(row.key);
+    return this.others(row).filter((p) => {
+      if (billedPerUse(p) || this.sameAccount(row.profile, p.id) || this.toolsOutOf(p.id, runtime) ||
+          (row.profiles?.length && !row.profiles.includes(p.id)) || !serves(p, model) || this.liveCheckOmitsModel(p, runtime, model) ||
+          (row.model === null && !keepsDefaultModel(runtime, current, p))) return false;
+      const health = this.healthFor(p.id, model);
+      return !health.hostUnreachable && !quotaUnavailable(health) && usable(health, now) &&
+        !urgency(health.quota, now).crowded && hasHeadroom(health.quota, now) && this.roomOn(p, model, load) &&
+        !isSessionCapped(p, this.accountMaxSessions(p.id), active.get(this.accountKey(p.id)) ?? 0);
+    });
+  }
+
+  waitingOn(row: SessionRow, active: number, cap: number, protection: boolean): AccountCapError {
+    const store = this.deps.store;
+    const last = store.latestTurnWithProfile(row.key);
+    const notified = last?.profile === row.profile && last.summary.detail === "other: session_cap" &&
+      last.summary.outcome === "failed" && last.summary.about != null;
+    const about = notified ? last.summary.about : null;
+    const choice = about ? capChoiceNotice(store.getEntry(about.thread, about.seq)?.noticeCode?.key) : this.capAlternatives(row).length > 0;
+    return new AccountCapError(this.profile(row.profile)?.name ?? row.profile, row.profile, active, cap, protection, {
+      account: this.accountKey(row.profile), choice, notified,
+    });
+  }
+
   /// Whether session `key` may run on `profile` (its workspace's).
   allows(key: string, profile: Profile): boolean {
     return profile.enabled !== false && (this.deps.allows?.(key, profile) ?? true);
@@ -602,12 +914,13 @@ export class Accounts {
   /// loses little (pool.ts `cheapToLeave`: its context was just compacted, or is about to be). Neither moves while its
   /// process has work going in the background (`holding`: commands and subagents, which end with it). Its own unable to
   /// run it and no other able either (every allowance used up), it stays where it is and waits there (`refillsAt`); its
-  /// own unable even to sign in, it moves once to one that signs in. A move is told (`moved`, said in its chat) unless
+  /// own unable even to sign in, it moves once to one that signs in, unless its own is a borrowed copy whose host does
+  /// not answer now (`hostUnreachable`), which it waits for there. A move is told (`moved`, said in its chat) unless
   /// `quiet`: a change by hand says its own. `across` (before a turn): none of its runtime's able to run it now, it
   /// goes on on another runtime's that runs its model and can, as `spend` moves it when a turn ran into the allowance
-  /// (`takeAcross`), rather than first running a turn into a limit it knows of. `forceCap`: bypasses account
-  /// concurrency caps after the user explicitly starts a queued chat.
-  runOn(key: string, holding = false, quiet = false, across = false, forceCap = false, excludeCapped?: ReadonlySet<string>): RunOn {
+  /// (`takeAcross`), rather than first running a turn into a limit it knows of. A retry on a choice authorizes
+  /// only its named profile. A legacy retry may be for a different account (e.g. failover after a rate limit).
+  runOn(key: string, holding = false, quiet = false, across = false, admission: boolean | string = false, excludeCapped?: ReadonlySet<string>): RunOn {
     const { store } = this.deps;
     const row = store.getSession(key);
     if (!row) throw new Error(`unknown session ${key}`);
@@ -617,18 +930,19 @@ export class Accounts {
     if (config.disabledRuntimes.includes(runtime)) throw new Error(tr(stationLang(), "station.runtime.disabled", { runtime: runtimeTitle(runtime) }));
     const all = config.profiles.filter((p) => p.runtimes.includes(runtime));
     const workspaceCandidates = all.filter((p) => this.allows(key, p));
+    const forceCap = admission === true || admission === row.profile;
     // Left to the station, none of its runtime's able to run its model now: one of another runtime's that can.
     const elsewhere = (kept: string[] | null, onlyPaid = false, avoidCrowdedCapped = false, maxApiPriority?: number): RunOn | null => {
       if (!across || row.profilePinned || kept !== null || row.model === null) return null;
-      const next = this.takeAcross(key, row, null, "session taken on by another runtime's profile", quiet, onlyPaid, forceCap, avoidCrowdedCapped, excludeCapped, undefined, maxApiPriority);
+      const next = this.takeAcross(key, row, null, "session taken on by another runtime's profile", quiet, onlyPaid, admission === true, avoidCrowdedCapped, excludeCapped, undefined, maxApiPriority);
       return next ? withSpelling(next) : null;
     };
     if (workspaceCandidates.length === 0) {
       const moved = elsewhere(null);
       if (moved) return moved;
+      if (all.length === 0) throw new Said(code("station.refused.profile.noneForRuntime", { runtime: runtimeTitle(runtime) }));
+      throw new Said(noProfileHereCode(runtime, all));
     }
-    // Profiles there are, none of them for its workspace: said so, for people to allow one.
-    if (workspaceCandidates.length === 0 && all.length > 0) throw new Error(noProfileHere(stationLang(), runtime, all));
     const [pooled, keptProfiles] = this.poolFor(row, workspaceCandidates);
     if (row.speed === "ultrafast" && (pooled.length === 0 || (row.profilePinned && !pooled.some((p) => p.id === row.profile)))) {
       throw new Error(tr(stationLang(), "station.speed.ultrafast_unavailable"));
@@ -651,7 +965,10 @@ export class Accounts {
     const active = this.activeMap(key);
     const activeOf = (p: Profile) => active.get(this.accountKey(p.id)) ?? 0;
     const capOf = (p: Profile) => (billedPerUse(p) ? undefined : this.accountMaxSessions(p.id));
-    const capped = (p: Profile) => !billedPerUse(p) && (excludeCapped?.has(p.id) === true || isSessionCapped(p, capOf(p), activeOf(p)));
+    // The profile a person started it on past the cap (a retry or a reply to it queued, hub.ts `acquireRunOn`): on it the
+    // cap never queues it again, nor does a turn's move off it count it there.
+    const admitted = store.capAdmitted(key);
+    const capped = (p: Profile) => !billedPerUse(p) && p.id !== admitted && (excludeCapped?.has(p.id) === true || isSessionCapped(p, capOf(p), activeOf(p)));
     // Of the windows that weigh on its model alone (an Antigravity account's Claude / GPT ones do not on Gemini).
     const crowded = (p: Profile) => urgency(this.healthFor(p.id, row.model).quota, now).crowded;
     const overage = (p: Profile) => !withinWindows(this.healthFor(p.id, row.model).quota, now);
@@ -659,7 +976,7 @@ export class Accounts {
     // to the least loaded, its own process counted where it is, back and forth. A profile that explicitly disabled
     // `row.model` — or disabled all models when `row.model` is unset — never fits, even when pinned or unstrict.)
     if (current && row.profilePinned) {
-      if (refusesModel(current, row.model)) {
+      if (current.modelPolicy === "allowlist" ? !runs(current, row.model ?? current.model ?? "") : refusesModel(current, row.model)) {
         throw new Error(
           row.model !== null
             ? tr(stationLang(), "station.session.modelOff", { profile: current.name, model: row.model })
@@ -672,11 +989,10 @@ export class Accounts {
     if (!candidates.some(fits)) {
       const moved = elsewhere(keptProfiles);
       if (moved) return moved;
-      throw new Error(
-        row.model !== null
-          ? tr(stationLang(), "station.session.noProfileForModel", { model: row.model, runtime: runtimeTitle(runtime) })
-          : `no profile has any model enabled for ${runtimeTitle(runtime)}; enable a model on a profile first`,
-      );
+      if (row.model === null) {
+        throw new CodedRefusal(`no profile has any model enabled for ${runtimeTitle(runtime)}; enable a model on a profile first`, { errorCode: code("station.refused.profile.noModelEnabled", { runtime: runtimeTitle(runtime) }) });
+      }
+      throw new Error(tr(stationLang(), "station.session.noProfileForModel", { model: row.model, runtime: runtimeTitle(runtime) }));
     }
     const keeps = current && this.can(current.id, row.model) && fits(current);
     let among = candidates;
@@ -684,7 +1000,18 @@ export class Accounts {
     let why = current ? "its own cannot run it" : "its own is not one it may run on";
     if (current && keeps) {
       const paid = (p: Profile) => !billedPerUse(p);
-      if (!forceCap && !holding && capped(current)) {
+      // A retry or reply to a queued chat authorizes its own account alone. Keep a previously warmed first
+      // input eligible for the same soft preference as a chat just made.
+      if (forceCap && paid(current)) return withSpelling(current);
+      // A terminal conversation can have no station turns. Only reconsider an existing id we opened here.
+      const spare = !forceCap && !holding && !admitted && !row.cwd && lastSeat(capOf(current), activeOf(current)) && !store.hasTurns(key) &&
+          (!row.runtimeSessionId || store.ranOn(key, row.runtimeSessionId) === current.id)
+        ? this.capAlternatives(row).filter((p) => !capped(p) && !lastSeat(capOf(p), activeOf(p))) : [];
+      if (spare.length > 0) {
+        among = spare;
+        why = "leaving the last slot for a returning chat";
+      } else if (!forceCap && !holding && capped(current)) {
+        if (store.hasRunInContext(row)) throw this.waitingOn(row, activeOf(current), capOf(current) ?? 1, this.accountInProtection(current.id));
         const uncappedPaid = candidates.filter((p) => p.id !== current.id && fits(p) && this.can(p.id, row.model) && paid(p) && !capped(p));
         if (uncappedPaid.length > 0) {
           among = uncappedPaid;
@@ -706,10 +1033,12 @@ export class Accounts {
         const unavailable = (p: Profile) => quotaUnavailable(this.healthOf(p.id));
         const higherApiPriority = (p: Profile) => !paid(current) && !paid(p) && apiKeyPriority(p) < apiKeyPriority(current);
         const returnable = (p: Profile) => canReturnToPaid(this.healthFor(p.id, row.model).quota, now);
+        const load = this.loadMap(key);
         const better = (p: Profile) =>
           p.id !== current.id &&
           fits(p) &&
           this.can(p.id, row.model) &&
+          this.roomOn(p, row.model, load) &&
           (paid(p) === paid(current)
             ? ((!unavailable(p) && overage(current) && !overage(p) && !crowded(p)) || higherApiPriority(p)) && (forceCap || !capped(p))
             : paid(p) && returnable(p) && (capOf(p) === undefined || (!capped(p) && !crowded(p))));
@@ -731,7 +1060,7 @@ export class Accounts {
                 billedPerUse(p) &&
                 apiKeyPriority(p) < curPrio &&
                 runs(p, model) &&
-                p.runtimes.some((r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.liveCheckOmitsModel(p, r, model)) &&
+                p.runtimes.some((r) => r !== runtime && r !== "acp" && !config.disabledRuntimes.includes(r) && !this.liveCheckOmitsModel(p, r, model)) &&
                 this.allows(key, p) &&
                 this.can(p.id, model),
             );
@@ -757,8 +1086,26 @@ export class Accounts {
         if (moved) return moved;
       }
       if (current && fits(current) && standing(current) >= best) return withSpelling(current);
+      // Its own a borrowed copy whose host does not answer now (`hostUnreachable`): what it was lent ran out meanwhile,
+      // or the host could not lend again (`markBorrowUnavailable`), so it reads as not signing in, though the login on
+      // the host is as good as ever. With none able to run it, it waits for its host there, never moved to one that
+      // only signs in, its allowance spent (2026-12-11: a host away for 17 minutes left 21 sessions on an account
+      // whose week was used up, for the two days until its refill, while their own had half its five hours left).
+      if (current && fits(current) && best < 2 && this.healthOf(current.id).hostUnreachable === true) return withSpelling(current);
       if (fit.length > 0) among = fit.filter((p) => standing(p) === best);
-      if (best === 2 && !row.profilePinned && !forceCap) {
+      // Of those that can run it, only one with room for it (`roomOn`); none has: another runtime's that has, else its
+      // own, when it signs in, waits for its refill there.
+      if (best === 2) {
+        const load = this.loadMap(key);
+        const roomy = among.filter((p) => this.roomOn(p, row.model, load));
+        if (roomy.length > 0) among = roomy;
+        else {
+          const moved = elsewhere(keptProfiles);
+          if (moved) return moved;
+          if (current && fits(current) && signsIn(this.healthOf(current.id))) return withSpelling(current);
+        }
+      }
+      if (best === 2 && !row.profilePinned && admission !== true) {
         const usablePaid = among.filter((p) => !billedPerUse(p));
         if (usablePaid.length > 0 && usablePaid.every(capped)) {
           const moved = elsewhere(keptProfiles, true);
@@ -768,7 +1115,6 @@ export class Accounts {
         }
       }
     }
-    if (candidates.length === 0) throw new Error(`session ${key}: no profile runs ${row.runtime}`);
     const next = this.pick(among, row.model, false, key, excludeCapped);
     const keptNow = this.keptPool(row, keptProfiles);
     if (next.id !== row.profile || keptNow !== (row.profiles ?? null)) {
@@ -856,11 +1202,13 @@ export class Accounts {
     const config = this.deps.config();
     const now = this.deps.clock.currentTimeMillisUnsafe();
     const leftProfile = config.profiles.find((p) => p.id === left);
+    this.ensureSpentLoaded();
     const creditErr = model === null && leftProfile !== undefined && billedPerUse(leftProfile) && message !== "" && isCreditFailure(message);
     if (creditErr) {
       const acctKey = this.accountKey(left);
-      const alreadySpentAt = this.creditSpent.get(acctKey);
-      const alreadyDepleted = alreadySpentAt !== undefined && now - alreadySpentAt <= CREDIT_COOLDOWN_MS;
+      const dbKey = spentDbAccount(acctKey);
+      const alreadySpent = this.creditSpent.get(dbKey);
+      const alreadyDepleted = alreadySpent !== undefined && now <= alreadySpent.untilAt;
       if (!alreadyDepleted) {
         const prev = this.creditStrikes.get(acctKey);
         if (!prev || now - prev.lastAt > CREDIT_STRIKE_WINDOW_MS) {
@@ -877,11 +1225,15 @@ export class Accounts {
           return { retry: CREDIT_RETRY_DELAYS_S[count - 1]!, credit: true };
         }
         this.creditStrikes.delete(acctKey);
-        this.creditSpent.set(acctKey, now);
+        const entry: SpentEntry = { at: now, untilAt: now + CREDIT_COOLDOWN_MS, strikes: 1 };
+        this.creditSpent.set(dbKey, entry);
+        this.persistSpent(dbKey, "", entry, true);
       }
     } else {
       const ran = row.model ?? leftProfile?.model ?? null;
-      const spendModel = (named: string) => this.modelSpent.set(this.accountKey(left), [...(this.modelSpent.get(this.accountKey(left)) ?? []), { named, ran, at: now }]);
+      const acctKey = this.accountKey(left);
+      const dbKey = spentDbAccount(acctKey);
+      const spendModel = (named: string) => this.modelSpent.set(acctKey, [...(this.modelSpent.get(acctKey) ?? []), { named, ran, at: now }]);
       if (model !== null) spendModel(model);
       else {
         // Its words name no model (Antigravity's "Individual quota reached"): the model's own week (`scoped`, a Pro
@@ -891,9 +1243,10 @@ export class Accounts {
         const fresh = (w: any) => (typeof w?.resetsAt === "number" && w.resetsAt <= now ? 0 : Number(w?.usedPercent) || 0);
         const own = ran !== null && q?.state === "ok" && Array.isArray(q.scoped) ? q.scoped.find((w: any) => ownedBy(w, ran)) : undefined;
         const baseUsed = Math.max(0, ...windowsOf(this.quotaForModel(left, q, ran)).map(fresh));
+        const hasOkQuota = q?.state === "ok";
         if (own && (fresh(own) >= 100 || (fresh(own) > baseUsed && baseUsed < 90))) spendModel(own.scope as string);
-        else if (this.hasAgyScopes(left, q)) this.scopeSpent.set(`${this.accountKey(left)}\0${agyScopeForModel(ran)}`, now);
-        else this.spent.set(this.accountKey(left), now);
+        else if (this.hasAgyScopes(left, q)) this.recordSpentEntry(this.scopeSpent, dbKey, agyScopeForModel(ran), now, hasOkQuota, message);
+        else this.recordSpentEntry(this.spent, dbKey, "", now, hasOkQuota, message);
       }
     }
     const name = (id: string) => config.profiles.find((p) => p.id === id)?.name ?? id;
@@ -905,7 +1258,8 @@ export class Accounts {
     // enabled), all of its runtime's.
     const workspaceAll = config.profiles.filter((p) => p.runtimes.includes(runtime) && this.allows(key, p));
     const [all, keptProfiles] = this.poolFor(row, workspaceAll);
-    const candidates = all.filter((p) => p.id !== left && fitsModel(all, p, row.model) && !this.liveCheckOmitsModel(p, runtime, row.model) && this.can(p.id, row.model) && !this.toolsOutOf(p.id, runtime));
+    const load = this.loadMap(key);
+    const candidates = all.filter((p) => p.id !== left && fitsModel(all, p, row.model) && !this.liveCheckOmitsModel(p, runtime, row.model) && this.can(p.id, row.model) && !this.toolsOutOf(p.id, runtime) && this.roomOn(p, row.model, load));
     const active = this.activeMap(key);
     const activeOf = (p: Profile) => active.get(this.accountKey(p.id)) ?? 0;
     const capOf = (p: Profile) => (billedPerUse(p) ? undefined : this.accountMaxSessions(p.id));
@@ -1032,7 +1386,7 @@ export class Accounts {
       ofRuntime++;
       if (profile === id) own = true;
     }
-    return own || ofRuntime >= TOOLS_OUT_RUNTIME;
+    return own || (runtime !== "acp" && ofRuntime >= TOOLS_OUT_RUNTIME);
   }
 
   /// Session `key`'s processes of `runtime` on `ranOn` (null: the session's own profile) kept missing the station's tools:
@@ -1104,7 +1458,7 @@ export class Accounts {
   private takeAcross(key: string, row: SessionRow, left: string | null, said: string, quiet: boolean, onlyPaid = false, forceCap = false, returningFromBilled = false, excludeCapped?: ReadonlySet<string>, excludeProfiles?: ReadonlySet<string>, maxApiPriority?: number): Profile | null {
     const runtime = runtimeNamed(row.runtime);
     const model = row.model;
-    if (!runtime || model === null || row.speed === "ultrafast") return null;
+    if (!runtime || runtime === "acp" || model === null || row.speed === "ultrafast") return null;
     const config = this.deps.config();
     // (what the config says first, the workspace's allowance and the sessions' counts, which read the store, after: asked
     // before each turn, this reads nothing where no profile of another runtime runs the model)
@@ -1112,7 +1466,7 @@ export class Accounts {
     // missing the station's tools passed over, FB-66)
     const targetOf = (p: Profile) =>
       p.runtimes.find(
-        (r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.toolsOutOf(p.id, r) && !this.liveCheckOmitsModel(p, r, model),
+        (r) => r !== runtime && r !== "acp" && !config.disabledRuntimes.includes(r) && !this.toolsOutOf(p.id, r) && !this.liveCheckOmitsModel(p, r, model),
       );
     const tierOk = (p: Profile) => !onlyPaid || !billedPerUse(p) || (maxApiPriority !== undefined && apiKeyPriority(p) < maxApiPriority);
     const matching = config.profiles.filter(
@@ -1124,7 +1478,8 @@ export class Accounts {
     const now = this.deps.clock.currentTimeMillisUnsafe();
     const crowdedCapped = (p: Profile) => returningFromBilled && this.accountMaxSessions(p.id) !== undefined && urgency(this.healthFor(p.id, model).quota, now).crowded;
     const unreturnablePaid = (p: Profile) => returningFromBilled && !billedPerUse(p) && !canReturnToPaid(this.healthFor(p.id, model).quota, now);
-    const candidates = matching.filter((p) => !capped(p) && !crowdedCapped(p) && !unreturnablePaid(p));
+    const load = this.loadMap(key);
+    const candidates = matching.filter((p) => !capped(p) && !crowdedCapped(p) && !unreturnablePaid(p) && this.roomOn(p, model, load));
     if (candidates.length === 0) return null;
     const next = this.pick(candidates, model, true, key, excludeCapped);
     const target = targetOf(next);
@@ -1151,14 +1506,14 @@ export class Accounts {
   /// own: those allowed in its workspace that run its model (`takeAcross`).
   private acrossOthers(row: SessionRow): Profile[] {
     const runtime = runtimeNamed(row.runtime);
-    if (!runtime || row.profilePinned || row.model === null || row.speed === "ultrafast") return [];
+    if (!runtime || runtime === "acp" || row.profilePinned || row.model === null || row.speed === "ultrafast") return [];
     const config = this.deps.config();
     const workspaceAll = config.profiles.filter((p) => p.runtimes.includes(runtime) && this.allows(row.key, p));
     if (this.poolFor(row, workspaceAll)[1] !== null) return [];
     return config.profiles.filter(
       (p) =>
         !p.runtimes.includes(runtime) &&
-        p.runtimes.some((r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.liveCheckOmitsModel(p, r, row.model)) &&
+        p.runtimes.some((r) => r !== runtime && r !== "acp" && !config.disabledRuntimes.includes(r) && !this.liveCheckOmitsModel(p, r, row.model)) &&
         this.allows(row.key, p) &&
         runs(p, row.model!),
     );
@@ -1178,15 +1533,18 @@ export class Accounts {
     const same = this.others(row).filter((p) => signsIn(this.healthOf(p.id)));
     const across = this.acrossOthers(row).filter((p) => signsIn(this.healthOf(p.id)));
     const active = same.length > 0 || across.length > 0 ? this.activeMap(key) : null;
+    const load = same.length > 0 || across.length > 0 ? this.loadMap(key) : new Map<string, number>();
+    const roomy = (p: Profile) => this.roomOn(p, row.model, load);
     const capped = (p: Profile) =>
       active !== null && !billedPerUse(p) && isSessionCapped(p, this.accountMaxSessions(p.id), active.get(this.accountKey(p.id)) ?? 0);
     const sameCanNow = (p: Profile) =>
-      runtime !== null && !config.disabledRuntimes.includes(runtime) && this.can(p.id, row.model) && !this.toolsOutOf(p.id, runtime) && !capped(p);
+      runtime !== null && !config.disabledRuntimes.includes(runtime) && this.can(p.id, row.model) && !this.toolsOutOf(p.id, runtime) && !capped(p) && roomy(p);
     const acrossCanNow = (p: Profile) =>
       runtime !== null &&
       this.can(p.id, row.model) &&
-      p.runtimes.some((r) => r !== runtime && !config.disabledRuntimes.includes(r) && !this.toolsOutOf(p.id, r) && !this.liveCheckOmitsModel(p, r, row.model)) &&
-      !capped(p);
+      p.runtimes.some((r) => r !== runtime && r !== "acp" && !config.disabledRuntimes.includes(r) && !this.toolsOutOf(p.id, r) && !this.liveCheckOmitsModel(p, r, row.model)) &&
+      !capped(p) &&
+      roomy(p);
     return Math.min(
       own,
       ...same.map((p) => (sameCanNow(p) ? now : this.refillOf(p.id, row.model, now))),
@@ -1197,14 +1555,20 @@ export class Accounts {
   /// When profile `id`, unable to run `model` now, is expected to: the last refill of its used-up windows, or, none
   /// known, when it stops being passed over (`since`: when it ran into its allowance, where that is not kept).
   private refillOf(id: string, model: string | null, since: number): number {
+    this.ensureSpentLoaded();
     const now = this.deps.clock.currentTimeMillisUnsafe();
     const quota = this.modelQuota(id, this.healthOf(id).quota, model);
     const full = overageCredits(quota) ? [] : windowsOf(quota).filter((w) => Number(w.usedPercent) >= 100 && typeof w.resetsAt === "number" && w.resetsAt > now);
     if (full.length > 0) return Math.max(...full.map((w) => w.resetsAt as number));
-    const creditAt = this.creditSpent.get(this.accountKey(id));
-    if (creditAt !== undefined && creditAt + CREDIT_COOLDOWN_MS > now) return creditAt + CREDIT_COOLDOWN_MS;
-    const spentAt = this.spent.get(this.accountKey(id)) ?? this.scopeSpentAt(id, model) ?? this.modelSpentAt(id, model);
-    if (spentAt !== undefined && spentAt + SPENT_FOR_MS > now) return spentAt + SPENT_FOR_MS;
+    const dbKey = spentDbAccount(this.accountKey(id));
+    const credit = this.creditSpent.get(dbKey);
+    if (credit !== undefined && credit.untilAt > now) return credit.untilAt;
+    const whole = this.spent.get(dbKey);
+    if (whole !== undefined && whole.untilAt > now) return whole.untilAt;
+    const scoped = this.scopeSpentEntry(id, model);
+    if (scoped !== undefined && scoped.untilAt > now) return scoped.untilAt;
+    const modelAt = this.modelSpentAt(id, model);
+    if (modelAt !== undefined && modelAt + SPENT_FOR_MS > now) return modelAt + SPENT_FOR_MS;
     return since + SPENT_FOR_MS;
   }
 
@@ -1300,11 +1664,23 @@ export class Accounts {
     const wantedSingle = change.repick === true && (change.profile === undefined || change.profile === null) && normList === undefined
       ? (row.profilePinned || change.profile === null ? null : undefined)
       : nonEmpty(change.profile);
-    const wantedProfiles: string[] | null | undefined =
+    let wantedProfiles: string[] | null | undefined =
       normList !== undefined ? normList : wantedSingle !== undefined ? (wantedSingle === null ? null : [wantedSingle]) : undefined;
     const newModel = nonEmpty(change.model);
     const newEffort = nonEmpty(change.effort);
     const allowed = (p: Profile) => this.allows(key, p);
+    if ((change.runtime ?? runtime) === "acp") {
+      const model = newModel !== undefined ? newModel : runtime === "acp" ? row.model : null;
+      const options = config.profiles.filter((p) => p.runtimes.includes("acp") && p.enabled !== false && allowed(p) && serves(p, model));
+      if (wantedProfiles === undefined && runtime === "acp") wantedProfiles = [row.profile];
+      if (wantedProfiles == null && runtime !== "acp" && options.length === 1) wantedProfiles = [options[0]!.id];
+      if (change.repick || wantedProfiles?.length !== 1 || (Array.isArray(change.profiles) && change.profiles.length !== 1) ||
+          (change.profile && change.profile !== wantedProfiles[0])) {
+        throw new Error(t("station.profile.acpProfileRequired", { profiles: options.map((p) => `${p.name} (${p.id})`).join(", ") }));
+      }
+    } else if (runtime === "acp" && change.repick) {
+      throw new Error(t("station.profile.acpProfileRequired", { profiles: row.profile }));
+    }
     if (change.runtime !== undefined && change.runtime !== row.runtime) {
       const target = runtimeNamed(change.runtime);
       if (!target) throw new Error(`unknown runtime ${change.runtime}`);
@@ -1314,7 +1690,8 @@ export class Accounts {
       const candidates = all.filter((p) => this.allows(key, p));
       if (candidates.length === 0) throw new Error(noProfileHere(lang, target, all));
       if (!candidates.some((p) => serves(p, model))) {
-        throw new Error(model !== null ? t("station.session.noProfileForModel", { model, runtime: runtimeTitle(target) }) : `no profile has any model enabled for ${runtimeTitle(target)}`);
+        if (model === null) throw new CodedRefusal(`no profile has any model enabled for ${runtimeTitle(target)}`, { errorCode: code("station.refused.profile.noModelEnabled", { runtime: runtimeTitle(target) }) });
+        throw new Error(t("station.session.noProfileForModel", { model, runtime: runtimeTitle(target) }));
       }
       const pick = (pool: Profile[]) => {
         if (target !== "codex" || change.speed !== "ultrafast") return this.pick(pool, model, true, key);
@@ -1350,8 +1727,10 @@ export class Accounts {
     }
     if (change.fast !== undefined && change.fast !== null && !FAST_RUNTIMES.includes(runtime)) throw new Error(t("station.session.fastOpenAiOnly"));
     checkContext(runtime, change.context, lang);
+    const switchedAcp = runtime === "acp" && wantedProfiles?.length === 1 && wantedProfiles[0] !== row.profile;
+    const defaultModel = switchedAcp ? null : row.model;
     if (Array.isArray(wantedProfiles)) {
-      const model = newModel !== undefined ? newModel : row.model;
+      const model = newModel !== undefined ? newModel : defaultModel;
       for (const id of wantedProfiles) {
         const next = config.profiles.find((p) => p.id === id);
         if (!next) throw new Error(`unknown profile ${id}`);
@@ -1363,11 +1742,11 @@ export class Accounts {
         }
       }
     }
-    let model = newModel !== undefined ? newModel : row.model;
+    let model = newModel !== undefined ? newModel : defaultModel;
     // Another spelling of its model is its model.
-    const remodel = model !== null && row.model !== null ? !sameModel(model, row.model) : model !== row.model;
+    const remodel = runtime !== "acp" && model !== null && row.model !== null ? !sameModel(model, row.model) : model !== row.model;
     if (!remodel) model = row.model;
-    const effort = newEffort !== undefined ? newEffort : remodel ? null : row.effort;
+    const effort = newEffort !== undefined ? newEffort : remodel || switchedAcp ? null : row.effort;
     // What changes is checked; what stays is as it was.
     if (typeof newModel === "string" && model !== null && !config.profiles.some((p) => p.runtimes.includes(runtime) && allowed(p) && runs(p, model!))) {
       throw new Error(t("station.session.noProfileForModel", { model, runtime: name }));
@@ -1388,7 +1767,7 @@ export class Accounts {
     }
     const profile = nextProfiles === undefined ? undefined : nextProfiles !== null && nextProfiles.length === 1 ? nextProfiles[0]! : null;
     const canRepick = change.repick === true && (nextProfiles === undefined ? !row.profilePinned : nextProfiles === null || nextProfiles.length > 1);
-    return { row, runtime, model, effort, profile, profiles: nextProfiles, pinned: undefined, repick: canRepick };
+    return { row, runtime, model, effort, profile, profiles: nextProfiles, pinned: runtime === "acp" ? true : undefined, repick: canRepick };
   }
 }
 

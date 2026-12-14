@@ -11,6 +11,17 @@ deploy = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(deploy)
 
 
+class RelayContainer(unittest.TestCase):
+    def test_monoid_keeps_the_container_bound_to_its_relay_namespace(self):
+        template = deploy.read_template(deploy.PARTS['relay'])
+        stillfail = deploy.for_cloud(template, '')
+        monoid = deploy.for_cloud(template, 'monoid')
+        self.assertEqual(stillfail['containers'][0]['name'], 'stillfail-relay-relay')
+        self.assertEqual(monoid['containers'], [{**stillfail['containers'][0], 'name': 'ember-relay-relay'}])
+        self.assertEqual(monoid['name'], stillfail['name'])
+        self.assertEqual(monoid['durable_objects'], stillfail['durable_objects'])
+
+
 def build_dir(root: Path) -> Path:
     build = root / 'cloud-web'
     build.mkdir()

@@ -1,28 +1,27 @@
 #!/bin/bash
-# pion/app's packages (the pure-Pion UI on still.fail's core in Hermes): still.fail preview's (fail.still.mbui: the Windows and Linux apps, the build of every push to
+# pion/app's packages (the pure-Pion UI on the pure-Pion core, nothing of Hermes): still.fail preview's (fail.still.mbui: the Windows and Linux apps, the build of every push to
 # main), built, signed and put in the releases bucket as .github/workflows/preview.yml does; and the released and beta
 # Android and Mac apps' builds for scripts/release.sh (MBUI_VARIANT=stable or beta):
-#   pion/app/scripts/beta.sh tools      MoonBit, its latest release (installed again only when cli.moonbitlang.com
-#                                        has a newer one: its ETag), for the APK's packer; the core's packages
-#   pion/app/scripts/beta.sh tools mac  the core's packages alone: the Mac app builds with no MoonBit
+#   pion/app/scripts/beta.sh tools      the APK's packer (platform/apk, built where none is from its sources)
+#   pion/app/scripts/beta.sh tools mac  nothing (the Mac app needs no tools of its own)
 #   pion/app/scripts/beta.sh build      the APK (scripts/android.sh, VARIANT=$MBUI_VARIANT: stable or beta, still.fail's
 #                                        Android app's own): versionCode the build (git rev-list --count HEAD), signed
-#                                        with ANDROID_DEBUG_KEYSTORE_B64 (every still.fail Android release's key;
-#                                        POSTHOG_JSON: the key its crash reports go with), into $RELEASE_DIR as
+#                                        with ANDROID_DEBUG_KEYSTORE_B64 (the release key),
+#                                        into $RELEASE_DIR as
 #                                        android/app-<variant>.apk (scripts/android-pion.sh); stable's and beta's with
 #                                        their libinvar_android.so's function symbols beside it,
 #                                        android/app-<variant>.syms.xz
 #   pion/app/scripts/beta.sh mac        the macOS app (scripts/mac-app.sh, MBUI_VARIANT stable or beta: still.fail's
 #                                        Mac app itself, in the Electron app's place), signed with still.fail's identity
 #                                        (.github/mac_signing.py), zipped, into $RELEASE_DIR as mac/app-<variant>.zip
-#   pion/app/scripts/beta.sh win        the Windows app's installer (scripts/win.sh setup: the build, its engine, shell
-#                                        and core.hbc packed in it), signed, into $RELEASE_DIR as
+#   pion/app/scripts/beta.sh win        the Windows app's installer (scripts/win.sh setup: the build, its shell and
+#                                        ghostty-vt.dll packed in it), signed, into $RELEASE_DIR as
 #                                        win/stillfail-mbui-<n>-x64-win.exe and win/mbui/latest.json (carrying its .sig),
 #                                        its raw form beside it (.raw.zst: what its deltas make, scripts/release.sh's);
 #                                        MBUI_WIN_ARCH=arm64: Windows on ARM64's (win.sh's out/setup-arm64), as
 #                                        win/stillfail-mbui-<n>-arm64-win.exe on its own feed, win-arm64/mbui/latest.json
 #                                        (its part, win-arm64: changed and publish below)
-#   pion/app/scripts/beta.sh linux      the Linux app (scripts/linux.sh's build, its engine, shell and core.hbc beside it),
+#   pion/app/scripts/beta.sh linux      the Linux app (scripts/linux.sh's build, its shell beside it),
 #                                        with its icon and linux/install.sh, in still.fail-mbui/, into $RELEASE_DIR as
 #                                        linux/stillfail-mbui-<n>-<x64|arm64>-linux.tar.gz and its machine's feed: x64's
 #                                        linux/mbui/latest.json, arm64's linux-arm64/mbui/latest.json (its part, below)
@@ -41,8 +40,8 @@
 #   pion/app/scripts/beta.sh deltas-deadline [NOW]
 #                                        the seconds publish gives the deltas at NOW (epoch seconds; now when none),
 #                                        0 or less: none (scripts/beta-deadline-test.sh)
-# Built in this checkout (WORK: pion/app): what stays between runs is the Actions cache's or the machine's (HBC_CACHE:
-# core.hbc kept by its inputs; APK_CACHE: the APK's dependencies' dex, platform/apk's; pionc's CAS), the release in
+# Built in this checkout (WORK: pion/app): what stays between runs is the Actions cache's or the machine's (APK_CACHE:
+# the APK's dependencies' dex, platform/apk's; pionc's CAS), the release in
 # MBUI_CACHE.
 set -eo pipefail
 A=$(cd "$(dirname "$0")/.." && pwd)
@@ -50,18 +49,12 @@ REPO=$(cd "$A/../.." && pwd)
 C=${MBUI_CACHE:-$HOME/stillfail-ci/mbui}
 WORK=$A
 RELEASE_DIR=${RELEASE_DIR:-$C/release}
-# Which core the apps run (STILLFAIL_CORE): ts, the Hermes core's, what every feed has; pion, the Pion core's, made apart
-# (RELEASE_DIR's -pion beside it, each platform script's own out/*-pion) and put on no feed: publish refuses it, and
-# refuses an archive or installer of the other core than the one asked. Android's feeds carry both cores in one APK
-# (ANDROID_CORE: dual, android-pion.sh's STILLFAIL_CORE=dual, under ts; each process runs one, a beta's the Pion core
-# with Hermes to fall back to: pion/app/native/core_mode_switch.h); STILLFAIL_CORE=dual names that APK alone (build).
-CORE=${STILLFAIL_CORE:-ts}
-case $CORE in ts | pion | dual) ;; *) echo "beta: STILLFAIL_CORE is ts, pion or dual, not $CORE" >&2; exit 1 ;; esac
-# (and what the APK is packed with: tools)
-case "$CORE:${1:-}" in dual:build | dual:tools | ts:* | pion:*) ;; *) echo "beta: STILLFAIL_CORE=dual is Android's alone (build, tools), not ${1:-nothing}" >&2; exit 1 ;; esac
-ANDROID_CORE=dual
-[ "$CORE" != pion ] || ANDROID_CORE=pion
-[ "$CORE" != pion ] || RELEASE_DIR=${RELEASE_DIR%/}-pion
+# Which core the apps run (STILLFAIL_CORE): pion alone, the Pion core's, nothing of Hermes in any app it makes or puts
+# (check-zero-hermes.sh; iOS is not made here).
+CORE=${STILLFAIL_CORE:-pion}
+[ "$CORE" = pion ] || { echo "beta: STILLFAIL_CORE is pion alone, not $CORE" >&2; exit 1; }
+# (the platform scripts this runs build the core asked)
+export STILLFAIL_CORE=$CORE
 ORIGIN=${STILLFAIL_ORIGIN:-https://app.still.fail}
 mkdir -p "$C"
 now() { python3 -c 'import time;print(time.time())'; }
@@ -82,17 +75,18 @@ build_number() {
 }
 # What the app is made of: its code, what it is built with (the pure-Pion UI, pion/app and pion/ui, their invar pin and
 # the pionc they are built with; the Wasm VM its mini-programs run on, pion/wasm_vm's package; its platforms' files, the Android host's Java and resources among them:
-# pion/app/android/apk.json; the core and its Hermes host, client/, and what else of the checkout its bundle takes,
-# scripts/core.sh HBC_TREES; media's, vendor's crates), not their tests, docs, the scripts or CI (a push of those alone
-# is no new package: 2026-10-21). Not the four config files HBC_TREES ends with, on purpose (it says why): a change to one
-# alone is no new package, and goes out with the next, its core made anew.
+# pion/app/android/apk.json; the core, pion/client-core, its shell and what else of client/ and the checkout it takes;
+# media's, vendor's crates), not their tests, docs, the scripts or CI (a push of those alone is no new package:
+# 2026-10-21).
 APP_SRC=(pion/app/packages pion/app/native pion/app/android pion/app/ios pion/app/windows pion/app/linux pion/app/macos
   pion/app/mbui.json pion/app/pion.toml pion/app/pion.lock pion/app/TOOLCHAIN pion/app/TOOLCHAIN_SEED
   pion/client-core pion/base pion/rules pion/sched
   pion/ui/packages pion/ui/pion.toml pion/ui/pion.lock
-  pion/plugin_registry/packages/plugin_registry pion/plugin_sdk/packages/plugin_proto client libs/mesh-transport media vendor
+  pion/plugin_registry/packages/plugin_registry pion/plugin_sdk/packages/plugin_proto
+  client/shell client/i18n client/Cargo.toml client/Cargo.lock
+  libs/mesh-transport media vendor
   pion/updater/packages pion/updater/scripts/build.sh pion/updater/pion.toml pion/updater/pion.lock pion/base/packages/base_codec pion/station/TOOLCHAIN
-  rules/js shared/release-keys.ts shared/moved-from.ts shared/station-busy.ts shared/tofu-form.ts shared/bitwarden-match.ts
+  shared/release-keys.ts shared/revocations.ts shared/moved-from.ts shared/station-busy.ts shared/tofu-form.ts shared/box-keys.ts shared/pq-sig.ts shared/bitwarden-match.ts
   shared/hub-stream-frame.ts shared/hub-stream-routes.ts shared/hub-stream-zstd.ts web/public/avatars/index.json
   ':(exclude,glob)**/test/**' ':(exclude,glob)**/tests/**' ':(exclude,glob)**/*_test.mbt' ':(exclude,glob)**/*_wbtest.mbt' ':(exclude,glob)**/*_test.pion' ':(exclude,glob)**/*_test.c' ':(exclude,glob)**/*.test.*'
   ':(exclude,glob)**/*.md')
@@ -108,67 +102,15 @@ changed() {
   if [ -n "$prev" ] && git -C "$REPO" diff --quiet --no-renames "$prev" HEAD -- "${src[@]}"; then echo no; else echo yes; fi
 }
 
-# The latest MoonBit, in $C/moon/<its ETag's hash>, MBUI_TOOLS=$C/tools (tools/moon: that one) for the APK's packer (platform/apk, pion/app/tools/apk in MoonBit): the
-# ETags of the release's two downloads (the binaries and the core) asked each run (a HEAD each), the install only when
-# they changed; the one before is kept.
-moon_tools() {
-  local base=https://cli.moonbitlang.com tag dir
-  mkdir -p "$C/moon" "$C/tools"
-  # (a curl that fails is an answer missing: the MoonBit already present is kept below)
-  tag=$( { curl -sfI --max-time 5 $base/binaries/latest/moonbit-darwin-aarch64.tar.gz || true; curl -sfI --max-time 5 $base/cores/core-latest.tar.gz || true; } \
-    | tr -d '\r' | awk -F': ' 'tolower($1) == "etag" { print $2 }' | tr -d '\n')
-  if [ "$(printf '%s' "$tag" | tr -cd '"' | wc -c | tr -d ' ')" != 4 ]; then
-    dir=$(readlink "$C/tools/moon" 2>/dev/null || true)
-    [ -n "$dir" ] || { echo "beta: no MoonBit, and cli.moonbitlang.com does not answer" >&2; exit 1; }
-    echo "beta: cli.moonbitlang.com did not answer; MoonBit as it is ($(basename "$dir"))"
-  else
-    dir=$C/moon/$(printf '%s' "$tag" | shasum -a 256 | cut -c1-16)
-    if [ ! -x "$dir/bin/moon" ]; then
-      local t0=$(now) tmp=$C/moon/new.$$ ok=0 attempt=1 prev
-      echo "beta: MoonBit has a new release ($tag): installing it"
-      # install/unix.sh runs curl without --retry, so a transient TLS reset (curl 35) aborts the download mid-install;
-      # retry cleanly and fall back to the existing MoonBit if cli.moonbitlang.com stays unreachable.
-      while [ "$attempt" -le 3 ]; do
-        rm -rf "$tmp" && mkdir -p "$tmp"
-        if curl -fsSL --max-time 60 --retry 2 https://cli.moonbitlang.com/install/unix.sh -o "$tmp/install.sh" \
-          && HOME=$tmp MOON_HOME=$tmp PATH="$tmp/bin:$PATH" bash "$tmp/install.sh" > "$C/moon/install.log" 2>&1; then
-          ok=1
-          break
-        fi
-        tail -20 "$C/moon/install.log" 2>/dev/null || true
-        attempt=$((attempt + 1))
-        [ "$attempt" -le 3 ] && echo "beta: MoonBit install attempt $((attempt - 1)) failed; retrying"
-      done
-      if [ "$ok" != 1 ]; then
-        rm -rf "$tmp"
-        prev=$(readlink "$C/tools/moon" 2>/dev/null || true)
-        if [ -n "$prev" ] && [ -x "$prev/bin/moon" ]; then
-          echo "beta: MoonBit install failed; keeping MoonBit as it is ($(basename "$prev"))"
-          return 0
-        fi
-        exit 1
-      fi
-      rm -f "$tmp/install.sh"
-      mv "$tmp" "$dir" 2>/dev/null || rm -rf "$tmp"
-      [ -x "$dir/bin/moon" ] || { echo "beta: MoonBit install did not produce $dir/bin/moon" >&2; exit 1; }
-      echo "beta: MoonBit installed in $(secs $t0) s"
-    fi
-    ln -sfn "$dir" "$C/tools/moon.new" && mv -fh "$C/tools/moon.new" "$C/tools/moon"
-    ls -dt "$C"/moon/*/ | tail -n +3 | xargs rm -rf
-  fi
-}
-
 tools() {
   local t0=$(now)
   if [ "${1:-}" = mac ]; then
-    (cd "$REPO/client/core-ts" && pnpm install --frozen-lockfile --prefer-offline 2>&1 | tail -1)
-    summary "- the core's packages (no MoonBit: the Mac app's); in $(secs $t0) s"
+    summary "- nothing for the Mac app (the Pion core needs no packages); in $(secs $t0) s"
     return
   fi
-  moon_tools
-  setenv MBUI_TOOLS "$C/tools"
-  (cd "$REPO/client/core-ts" && pnpm install --frozen-lockfile --prefer-offline 2>&1 | tail -1)
-  summary "- MoonBit $("$C/tools/moon/bin/moon" version | head -1) (the APK's packer); the core's packages; in $(secs $t0) s"
+  # (the APK's packer, pion/tools/apptools' apk, built now by pionc at pion/app/TOOLCHAIN, kept by its sources)
+  sh "$A/scripts/platform/apk" path > /dev/null
+  summary "- the APK's packer (Pion); in $(secs $t0) s"
 }
 
 # feed PART N NAME FILE [SIGNED]: $RELEASE_DIR/PART/PART/mbui/latest.json (still.fail's AppRelease) for FILE, put as
@@ -207,31 +149,18 @@ build() {
     export ANDROID_USER_HOME=$(mktemp -d "${RUNNER_TEMP:-/tmp}/mbui-key.XXXXXX")
     printf '%s' "$ANDROID_DEBUG_KEYSTORE_B64" | base64 -d > "$ANDROID_USER_HOME/debug.keystore"
   fi
-  # PostHog's key the app reports its crashes with (android/apk.json's strings, Crashes.java), as still.fail's Android release
-  # has it (.github/release.sh): the file STILLFAIL_POSTHOG names, written from POSTHOG_JSON, removed after
-  local posthog=
-  if [ -n "${POSTHOG_JSON:-}" ]; then
-    posthog=$(mktemp -d "${RUNNER_TEMP:-/tmp}/mbui-posthog.XXXXXX")
-    (umask 077 && printf '%s' "$POSTHOG_JSON" > "$posthog/posthog.json")
-    export STILLFAIL_POSTHOG="$posthog/posthog.json"
-  fi
   # still.fail's own app's libinvar_android.so function symbols beside its APK, android/app-<variant>.syms.xz
   # (android-pion.sh's MBUI_SYMBOLS: none when they could not be made), for scripts/release.sh to keep (monoid's: none)
   local syms=
   case $variant in stable|beta) syms=$RELEASE_DIR/android/app-$variant.syms.xz ;; esac
   local r=0
-  env APP=stillfail VARIANT=$variant HBC_CACHE="${HBC_CACHE:-$C/hbc}" SF_SRC="$REPO" MBUI_BUILD=$n \
-    STILLFAIL_CORE=$ANDROID_CORE MBUI_SYMBOLS="$syms" bash "$WORK/scripts/android.sh" build 2>&1 | tee "$C/build.log" || r=$?
+  env APP=stillfail VARIANT=$variant SF_SRC="$REPO" MBUI_BUILD=$n \
+    STILLFAIL_CORE=pion MBUI_SYMBOLS="$syms" bash "$WORK/scripts/android.sh" build 2>&1 | tee "$C/build.log" || r=$?
   [ -z "${ANDROID_DEBUG_KEYSTORE_B64:-}" ] || rm -rf "$ANDROID_USER_HOME"
-  [ -z "$posthog" ] || rm -rf "$posthog"
   [ $r = 0 ] || exit $r
   apk=$WORK/out/pion-ui/android/app-$variant.apk
-  # (the core asked: the Hermes core's APK, and the one carrying both, carries its core.hbc, the Pion core's none)
-  if [ "$ANDROID_CORE" != pion ]; then
-    unzip -Z1 "$apk" | grep -qx 'assets/core.hbc' || { echo "beta: $apk carries no core.hbc: no APK of the Hermes core's" >&2; exit 1; }
-  else
-    ! unzip -Z1 "$apk" | grep -qx 'assets/core.hbc' || { echo "beta: $apk carries core.hbc: no APK of the Pion core's" >&2; exit 1; }
-  fi
+  # (the Pion core's APK carries no core.hbc: android-pion.sh holds its whole to check-zero-hermes.sh)
+  ! unzip -Z1 "$apk" | grep -qx 'assets/core.hbc' || { echo "beta: $apk carries core.hbc: no APK of the Pion core's" >&2; exit 1; }
   badging=$("$BT/aapt2" dump badging "$apk" | sed -n '1p')
   echo "$badging" | grep -q "name='$id' versionCode='$n' " || { echo "beta: not this build's APK: $badging" >&2; exit 1; }
   cert=$("$BT/apksigner" verify --print-certs "$apk" | sed -n '/certificate SHA-256 digest/{s/.*: //;p;}' | sed -n '1p')
@@ -239,7 +168,7 @@ build() {
   summary "- $id 0.1.$n: $(wc -c < "$apk" | tr -d ' ') bytes, signed by $cert; built in $(secs $t0) s"
 }
 
-# The macOS app, built in WORK (the core's shell is still.fail's natives, scripts/core.sh apple), signed under .github/mac_signing.py (still.fail's identity, its signing
+# The macOS app, built in WORK (the core's shell is still.fail's natives, scripts/core.sh shell-apple), signed under .github/mac_signing.py (still.fail's identity, its signing
 # lock held for the signing only; a caller holding it already, .github/release-desktop.sh, signs in its keychain:
 # MAC_SIGN_IDENTITY set). MBUI_VARIANT=stable or beta: still.fail's Mac app itself, in the Electron app's place
 # (mac-app.sh's variants: fail.still.desktop(.beta)), for scripts/release.sh, which puts it on that app's feeds: the
@@ -255,9 +184,9 @@ mac() {
   sign=(python3 "$REPO/.github/mac_signing.py" run --)
   [ -z "${MAC_SIGN_IDENTITY:-}" ] || sign=()
   MBUI_BUILD=$n SF_SRC="$REPO" "${sign[@]}" bash "$WORK/scripts/mac-app.sh" sign 2>&1 | tee "$C/mac-sign.log"
-  # (mac-app.sh's for the core asked: out/mac, or the Pion core's out/mac-pion, never the other's)
-  local macout=$WORK/out/mac
-  [ "$CORE" = ts ] || macout=$WORK/out/mac-pion
+  # (mac-app.sh's: out/mac, or MBUI_MAC_OUT)
+  local macout=${MBUI_MAC_OUT:-$WORK/out/mac}
+  macout=${macout%/}
   case $variant in
     stable) zip=$macout/stillfail-$n-arm64-mac.zip ;;
     beta) zip=$macout/stillfail-beta-$n-arm64-mac.zip ;;
@@ -277,24 +206,18 @@ mac() {
   summary "- macOS app ($variant) 0.1.$n: $(wc -c < "$zip" | tr -d ' ') bytes${dmg_note}, $(grep '^codesign: Authority=' "$C/mac-sign.log" | head -1 | sed 's/^codesign: //'); built in $tb s, signed and packaged in $(secs $t0) s"
 }
 
-# The Windows app's installer as win.sh setup made it (windows/setup.c: the program, the engine's and the shell's DLLs
-# and core.hbc packed after it, put into %LOCALAPPDATA%\Programs\stillfail-mbui), signed (RELEASE_SIGNING_KEY: its
+# The Windows app's installer as win.sh setup made it (windows/setup.c: the program, the shell's DLL and
+# ghostty-vt.dll packed after it, put into %LOCALAPPDATA%\Programs\stillfail-mbui), signed (RELEASE_SIGNING_KEY: its
 # .sig, which the feed carries; the app updates itself to it as still.fail's desktop app did)
 win() {
   local t0=$(now) n setup exe name arch=${MBUI_WIN_ARCH:-x64} part=win out=$A/out/setup
   case $arch in x64) ;; arm64) part=win-arm64 out=$A/out/setup-arm64 ;; *) echo "beta: win: MBUI_WIN_ARCH is x64 or arm64, not $arch" >&2; exit 1 ;; esac
-  # (win.sh setup's for the core asked: out/setup[-arm64], or the Pion core's out/setup-pion[-arm64])
-  [ "$CORE" = ts ] || out=${out/out\/setup/out\/setup-pion}
   n=$(build_number)
   setup=$out/stillfail-setup-0.1.$n.exe
   [ -f "$setup" ] || { echo "beta: no $setup (win.sh setup)" >&2; exit 1; }
-  # (what it packed, beside it: the Hermes core's core.hbc, or none and nothing of Hermes for the Pion core's)
-  if [ "$CORE" = ts ]; then
-    [ -f "$out/files/core.hbc" ] || { echo "beta: $setup packs no core.hbc: no installer of the Hermes core's" >&2; exit 1; }
-  else
-    sh "$WORK/scripts/check-zero-hermes.sh" windows "$out/files" "$out/files/"*.exe "$out/files/"*.dll || exit 1
-  fi
-  # (signed in a directory of this run's own: two runs on one MBUI_CACHE, of either core, never write over each other)
+  # (what it packed, beside it: nothing of Hermes)
+  sh "$WORK/scripts/check-zero-hermes.sh" windows "$out/files" "$out/files/"*.exe "$out/files/"*.dll || exit 1
+  # (signed in a directory of this run's own: two runs on one MBUI_CACHE never write over each other)
   local sig
   sig=$(mktemp -d "$C/$part-sig.XXXXXX")
   local cleanup
@@ -319,16 +242,15 @@ win() {
   summary "- Windows app ($arch) 0.1.$n: its installer $(wc -c < "$exe" | tr -d ' ') bytes, signed in $(secs $t0) s"
 }
 
-# The Linux app as linux.sh built and put it (the program, the engine's and the shell's libraries, core.hbc), with its
+# The Linux app as linux.sh built and put it (the program and the shell's library), with its
 # icon (linux/AppIcon-<mac-icon.swift's hash>.png: drawn on a Mac) and the script that installs it for the person who
 # unpacks it (linux/install.sh), in one folder, still.fail-mbui/, tarred
 linux() {
   local t0=$(now) n dir arch name tgz stage icon
   n=$(build_number)
-  # (linux.sh's program, out/pion-ui/linux/stillfail, with what is beside it; STILLFAIL_CORE=pion's in linux-pion, with
-  # no core.hbc, held by check-zero-hermes.sh, its CORE saying so to install.sh)
+  # (linux.sh's program, out/pion-ui/linux/stillfail, with what is beside it: no core.hbc, held by check-zero-hermes.sh,
+  # its CORE saying so to install.sh)
   local exe core=$CORE dir=$A/out/pion-ui/linux
-  [ "$core" = ts ] || dir=$A/out/pion-ui/linux-pion
   exe=$dir/stillfail
   [ -f "$exe" ] || { echo "beta: no $exe (linux.sh build, put)" >&2; exit 1; }
   icon=$A/linux/AppIcon-$(sha256sum "$A/scripts/mac-icon.swift" | cut -c1-12).png
@@ -337,7 +259,7 @@ linux() {
   # (each machine's its own feed, so an app is offered only its own machine's builds: x64's the part linux, as it was)
   local part=linux
   [ "$arch" = x64 ] || part=linux-$arch
-  # (staged in a directory of this run's own: two runs on one MBUI_CACHE, of either core, never write over each other)
+  # (staged in a directory of this run's own: two runs on one MBUI_CACHE never write over each other)
   local stage_root
   stage_root=$(mktemp -d "$C/linux-stage.XXXXXX")
   local cleanup
@@ -346,11 +268,7 @@ linux() {
   stage=$stage_root/still.fail-mbui
   mkdir -p "$stage"
   cp "$exe" "$stage/stillfail"
-  if [ "$core" = pion ]; then
-    cp "$dir"/lib*.so* "$A/linux/install.sh" "$stage/"
-  else
-    cp "$dir"/lib*.so* "$dir/core.hbc" "$A/linux/install.sh" "$stage/"
-  fi
+  cp "$dir"/lib*.so* "$A/linux/install.sh" "$stage/"
   echo "$core" > "$stage/CORE"
   # Bundle `stillfail-updater` (linux-x64 / linux-arm64): prefer CI-prebuilt `MBUI_UPDATER_BIN`, else build via Pion.
   local updater_bin="${MBUI_UPDATER_BIN:-}"
@@ -364,7 +282,7 @@ linux() {
   chmod +x "$stage/stillfail-updater"
   cp "$icon" "$stage/icon.png"
   echo "0.1.$n" > "$stage/VERSION"
-  [ "$core" = ts ] || sh "$A/scripts/check-zero-hermes.sh" linux "$stage" "$stage/stillfail" "$stage/stillfail-updater" "$stage"/lib*.so* || exit 1
+  sh "$A/scripts/check-zero-hermes.sh" linux "$stage" "$stage/stillfail" "$stage/stillfail-updater" "$stage"/lib*.so* || exit 1
   rm -rf "$RELEASE_DIR/$part" && mkdir -p "$RELEASE_DIR/$part/linux"
   name=linux/stillfail-mbui-$n-$arch-linux.tar.gz
   tgz=$RELEASE_DIR/$part/$name
@@ -434,18 +352,16 @@ deltas_deadline() {
 
 publish() {
   local part=${1:-} t0=$(now) name n dir dl
-  # (the Pion core's apps go on no feed yet: an installed app updates to what its feed says)
-  [ "$CORE" = ts ] || { echo "beta: publish: STILLFAIL_CORE=pion has no feed: nothing of it is put" >&2; exit 1; }
   dir=$RELEASE_DIR/$part
   n=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["versionCode"])' "$dir/$part/mbui/latest.json")
   name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["file"])' "$dir/$part/mbui/latest.json")
   cp "$dir/$name" "$C/last-$part"
-  # (a Linux archive says its core: the Hermes core's alone goes on, CORE ts or, from before, none)
+  # (a Linux archive says its core: the Pion core's alone goes on, never one from before that says none)
   case $name in
     *.tar.gz)
       local core
-      core=$(tar -xzOf "$dir/$name" still.fail-mbui/CORE 2>/dev/null || echo ts)
-      [ "$core" = ts ] || { echo "beta: publish: $name runs the $core core, not ts" >&2; exit 1; } ;;
+      core=$(tar -xzOf "$dir/$name" still.fail-mbui/CORE 2>/dev/null || echo none)
+      [ "$core" = pion ] || { echo "beta: publish: $name runs the $core core, not pion" >&2; exit 1; } ;;
   esac
   # (wrangler's, when Cloudflare's API cannot be used: without the token)
   [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || (cd "$REPO/cloud" && pnpm install --frozen-lockfile --prefer-offline > /dev/null)

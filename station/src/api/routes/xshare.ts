@@ -1,15 +1,17 @@
 // Chats shared with other workspaces, from the pages: sharing a chat of this station (its starter
 // or a workspace manager), and saying this workspace takes chats from a station of another (any member).
+import { admit } from "../seen.ts";
 import { type Request, type Answer, error, json, segment, Refused, codedRefusal, refusedAnswer, input } from "../request.ts";
 import type { Route } from "../admin.ts";
 import type { Store } from "../../store/store.ts";
 import type { ChatShares, Target } from "../../xshare/index.ts";
+import { parseXshareIdleMs } from "../../store/rows.ts";
 
 
 
 
 // The codes this route's own refusals carry; a `Refused` from `input` or a part below says text alone.
-const OWN_KEYS = new Set(["xshare.noChat", "xshare.stopManagersOnly", "xshare.notItself", "xshare.updateApp", "xshare.otherShared", "share.starterOnly"].map((k) => `station.refused.${k}`));
+const OWN_KEYS = new Set(["chat.moving", "xshare.noChat", "xshare.stopManagersOnly", "xshare.notItself", "xshare.updateApp", "xshare.otherShared", "share.starterOnly"].map((k) => `station.refused.${k}`));
 
 const str = (v: unknown) => (typeof v === "string" ? v : "");
 
@@ -31,6 +33,10 @@ export const routes = ({ xshare, store }: { xshare?: ChatShares; store?: Store }
       handle: (r, [k]) =>
         answer(async (x, s) => {
           const key = segment(k!);
+          const writing = async (f: () => Promise<unknown>) => {
+            const release = admit(s, [key]);
+            try { return await f(); } finally { release(); }
+          };
           // The chat shared: the one the page names (a core from before names none: the one chat that goes by the
           // key, where only one does). A share keeps it; one kept for another chat of the key must be stopped first,
           // so a page never carries another chat's workspaces into a share of its own.
@@ -44,7 +50,7 @@ export const routes = ({ xshare, store }: { xshare?: ChatShares; store?: Store }
           const home = stopping ? (kept ?? named ?? chats[0] ?? null) : named;
           if (home === null && stopping) {
             if (r.viewer.role !== "owner" && r.viewer.role !== "admin") throw codedRefusal(403, "only a workspace owner or admin may stop this share", "station.refused.xshare.stopManagersOnly");
-            return { xshare: await x.share(key, [], false, r.viewer.email) };
+            return { xshare: await writing(() => x.share(key, [], false, r.viewer.email)) };
           }
           if (home === null) {
             throw typeof i.thread === "number"
@@ -63,11 +69,12 @@ export const routes = ({ xshare, store }: { xshare?: ChatShares; store?: Store }
           // whether to write as the station keeps this chat's share, never as the page saw it.
           if (i.add !== null && typeof i.add === "object" && !Array.isArray(i.add)) {
             const t = i.add as any;
-            return { xshare: await x.add(key, { workspace: str(t.workspace), name: str(t.name), stations: t.stations }, viewer.email, home.id) };
+            return { xshare: await writing(() => x.add(key, { workspace: str(t.workspace), name: str(t.name), stations: t.stations }, viewer.email, home.id)) };
           }
           if (!Array.isArray(i.to)) throw new Refused(400, "to: [{workspace, name, stations: [{id, name}]}]");
+          const idleMs = parseXshareIdleMs(i.idleMs);
           const to: Target[] = i.to.map((t: any) => ({ workspace: str(t?.workspace), name: str(t?.name), stations: t?.stations }));
-          return { xshare: await x.share(key, to, i.write === true, viewer.email, home.id) };
+          return { xshare: await writing(() => x.share(key, to, i.write === true, viewer.email, home.id, idleMs)) };
         }),
     },
     {

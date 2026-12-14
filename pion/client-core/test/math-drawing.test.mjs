@@ -40,6 +40,7 @@ const FORMULAS = [
   ["\\prod_{p} \\frac{1}{1-p^{-s}}", true],
   ["E = mc^2", false],
   ["a \\neq b \\notin C \\not\\subset D, f'' = g'''", false],
+  ["\\boldsymbol{y} = \\boldsymbol{X}\\boldsymbol{\\beta} + \\boldsymbol{\\gamma}", false],
 ];
 
 // The UIs' outline table: a u32 count, the ids sorted, then their offsets (`sf`'s `assets.pion` `math_outline`).

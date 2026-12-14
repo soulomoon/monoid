@@ -222,6 +222,21 @@ describe("Colab sandboxes' pool", () => {
     assert.equal(calls.filter((c) => c.args[0] === "new").length, 2);
   });
 
+  test("the chat's workspace is written with it each time a task takes a VM, new or warm (none: \"\")", () => {
+    const accts = makeAccounts("a");
+    const { io } = fakeColab();
+    const first = acquire(pool, "G4", "s1", accts, io, undefined, "ws-a");
+    assert.equal(state().vms[first.vm].ws, "ws-a");
+    release(pool, first.vm, io);
+    const other = acquire(pool, "G4", "st:s2", accts, io, undefined, "ws-b");
+    assert.equal(other.vm, first.vm);
+    assert.equal(state().vms[first.vm].chat, "st:s2");
+    assert.equal(state().vms[first.vm].ws, "ws-b");
+    release(pool, other.vm, io);
+    acquire(pool, "G4", "s3", accts, io);
+    assert.equal(state().vms[first.vm].ws, "");
+  });
+
   test("a new VM goes to the account holding fewest; one at its limit (412) is passed over for REFUSED_MS", () => {
     const accts = makeAccounts("b", "a"); // unsorted input is sorted by id
     const { io, held } = fakeColab({ limits: { a: 1 } });

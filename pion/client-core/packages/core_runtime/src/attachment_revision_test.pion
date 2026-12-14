@@ -1,0 +1,125 @@
+// Exercise a revision through the app's own subscriber table, frame drain and SQLite.
+import "base_codec"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "sync"
+import "wire"
+
+fn revision_frame(id : Int64, name : String, hex : String, previous : base_codec::Json = base_codec::Json::Null) -> base_codec::Json {
+  let prefix = "{\"id\":" + id.to_string() + ","
+  for line in emitted_text().split("\n") {
+    if !line.starts_with(prefix) { continue }
+    let parts = line.split("\tb=")
+    ct_must(parts.length() == 2 && parts[1] == hex, "preview bytes: " + line)
+    let frame = rh_json(parts[0])
+    let value = match base_codec::json_get(frame, "delta") {
+      Some(base_codec::Json::Arr(ops)) => protocol::apply(previous, ops)
+      _ => base_codec::json_get(frame, "value").unwrap_or(base_codec::Json::Null)
+    }
+    let spans = base_codec::json_get(value, "inlinePreviews").unwrap_or(base_codec::Json::Null)
+    ct_must(base_codec::json_stringify(spans) == "{\"" + name + "\":[0,3]}", "preview span: " + line)
+    return value
+  }
+  panic("missing subscription " + id.to_string())
+}
+
+test "attachment revision: one committed correction wakes held pages in core_runtime" {
+  let base = Harness::new()
+  let sqlite = sqlite_shell::SqliteShell::new(base.rt,
+    asks=Some(fn(op, args) { base.sh.ask(op, args) }),
+    calls=Some(fn(id, op, args, b) { base.held.push(HeldCall::{ id, op, args, bytes: b, taken: false }) }))
+  let h = Harness::{ ..base, sh: sqlite.sh }
+  let db = match store::open_account_db(h.sh, "account-u-a") {
+    sql::SqlResult::Ok(opened) => opened.db
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let sess = signed_in_db(h, db, false)
+  queue_fill(sess, 9)
+  let st = IT_WS1 + "/" + IT_ST1
+  let remote = rh_station()
+  let core = sess.core
+  core.attach_station_transport(st, remote.transport(), workspace=IT_WS1)
+  // A directly attached test transport bypasses station_autodial, which enables
+  // drain_slot_frame for live station events in the app.
+  sess.live_sync_enabled = true
+  core.note_station_link(st, sync::ConnectionState::Connected)
+  rgn_settle(h, sess)
+  let ev = match core.station_events(st) { Some(e) => e; None => panic("missing station") }
+  let message = fn(path : String, source : String) {
+    "{\"n\":1,\"thread\":7,\"kind\":\"message\",\"text\":\"[a](a.html)\",\"authorKind\":\"agent\",\"author\":\"fixture\",\"at\":100,\"attachments\":[{\"name\":\"a.html\",\"size\":3,\"path\":\"" + path + "\",\"inlinePreview\":\"" + source + "\"}]}"
+  }
+  for th in [7, 8] {
+    mg_exec(db, "INSERT INTO thread(station,id,listed,last,read,unread,surface,json) VALUES ('" + st + "'," + th.to_string() + ",1,1,1,0,'chat','{\"id\":" + th.to_string() + ",\"title\":\"Fixture\",\"surface\":\"chat\"}')")
+  }
+  let _ = ev.apply_thread_entries(7, rh_json("{\"last\":1,\"entries\":[" + message("before.html", "abc") + "]}"), quiet=true)
+  mg_exec(db, "INSERT INTO entry(station,thread,n,json) VALUES ('" + st + "',8,1,'{\"n\":1,\"thread\":8,\"kind\":\"message\",\"text\":\"another\"}')")
+  let settle = fn() {
+    rgn_settle(h, sess)
+    let mut turns = 0
+    while frame_refreshes_left([sess]) {
+      ct_must(turns < 32, "frame did not settle")
+      turns += 1
+      rgn_settle(h, sess)
+    }
+  }
+  let sub = fn(id : Int, selector : String) {
+    send(h, sess, "{\"id\":" + id.to_string() + ",\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + st + "\"," + selector + "}}")
+    settle()
+  }
+  pion_rt_test_emitted_clear()
+  sub(711, "\"thread\":7")
+  sub(712, "\"thread\":7,\"compact\":true")
+  sub(713, "\"session\":\"c-7\"")
+  sub(714, "\"thread\":8")
+  ct_must(emitted("before.html") >= 3 && emitted("inlinePreviews") >= 3, "held subscriptions: " + emitted_text())
+  let previous : Array[base_codec::Json] = []
+  for id in [711L, 712L, 713L] {
+    previous.push(revision_frame(id, "before.html", "616263"))
+  }
+  let _ = ev.put_threads_listed([rh_json("{\"id\":7,\"surface\":\"chat\",\"last\":1,\"read\":1,\"unread\":0,\"entryRevision\":1}")])
+  settle()
+  let path = "/threads/7/entries?revisedAfter=0&limit=8"
+  ct_must(remote.count("GET", path) == 1, "same last must still read the correction")
+  pion_rt_test_emitted_clear()
+  ct_must(mg_count(db, "SELECT COUNT(*) FROM entry_preview WHERE thread=7 AND n=1 AND json LIKE '%abc%'") == 1, "original before answer")
+  ct_must(mg_count(db, "SELECT COUNT(*) FROM station WHERE kind='memory' || char(10) || 'attachmentPending/7' AND json='[1,0]'") == 1, "pending before answer")
+  ct_must(mg_count(db, "SELECT COUNT(*) FROM station WHERE kind='memory' || char(10) || 'attachmentRevision/7'") == 0, "no advance before commit")
+  remote.answer("GET", path, 200, "{\"last\":1,\"revisedThrough\":1,\"entries\":[" + message("after.html", "xyz") + "]}")
+  settle()
+  ct_must(mg_count(db, "SELECT COUNT(*) FROM station WHERE kind='memory' || char(10) || 'attachmentRevision/7' AND json='[1,0]'") == 1, "answer admitted and committed")
+  ct_must(mg_count(db, "SELECT COUNT(*) FROM entry_preview WHERE thread=7 AND n=1 AND json LIKE '%xyz%'") == 1, "source replaced")
+  ct_must(mg_count(db, "SELECT COUNT(*) FROM entry WHERE thread=7 AND n=1 AND json LIKE '%after.html%'") == 1, "path replaced")
+  ct_must(mg_count(db, "SELECT COUNT(*) FROM station WHERE kind='memory' || char(10) || 'attachmentPending/7'") == 0, "pending cleared")
+  for id in [711, 712, 713] {
+    ct_must(emitted("\"id\":" + id.to_string() + ",") == 1, "thread, compact and session each updated once: " + emitted_text())
+    previous[id - 711] = revision_frame(id.to_int64(), "after.html", "78797a", previous=previous[id - 711])
+  }
+  ct_must(emitted("after.html") >= 3 && emitted("inlinePreviews") >= 3 && emitted("\"id\":714,") == 0 && emitted("\"waiting\":true") == 0, "targeted refresh: " + emitted_text())
+  let _ = ev.apply_sse_batch([wire::Event::{ id: Some("abc.1"), name: "chat-changed", data: "{\"thread\":7}" }])
+  settle()
+  ct_must(remote.count("GET", "/threads/7") == 1, "keyed summary on invalidation")
+  remote.answer("GET", "/threads/7", 200, "{\"id\":7,\"surface\":\"chat\",\"last\":1,\"read\":1,\"unread\":0,\"entryRevision\":2}")
+  settle()
+  pion_rt_test_emitted_clear()
+  remote.answer("GET", "/threads/7/entries?revisedAfter=1&limit=8", 200, "{\"last\":1,\"revisedThrough\":2,\"entries\":[" + message("after.html", "def") + "]}")
+  settle()
+  for id in [711, 712, 713] {
+    ct_must(emitted("\"id\":" + id.to_string() + ",") == 1, "same path replacement: " + emitted_text())
+    previous[id - 711] = revision_frame(id.to_int64(), "after.html", "646566", previous=previous[id - 711])
+  }
+  ct_must(emitted("\"id\":714,") == 0 && !remote.any_path("/files/"), "no unrelated subscription or file read")
+  pion_rt_test_emitted_clear()
+  let pushed = "{\"id\":7,\"entries\":[" + message("after.html", "ghi") + "]}"
+  let _ = ev.apply_sse_batch([wire::Event::{ id: Some("abc.2"), name: "thread", data: pushed }])
+  settle()
+  for id in [711, 712, 713] {
+    ct_must(emitted("\"id\":" + id.to_string() + ",") == 1, "direct replacement: " + emitted_text())
+    let _ = revision_frame(id.to_int64(), "after.html", "676869", previous=previous[id - 711])
+  }
+  ct_must(emitted("\"id\":714,") == 0 && !remote.any_path("/files/"), "quiet direct replacement")
+  stop_runtime_session(sess)
+  set_current_session(None)
+  sqlite.dispose()
+}

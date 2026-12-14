@@ -1,10 +1,30 @@
+import "base_codec"
 import "host_runtime"
 import "json"
 import "net"
+import "station_ops"
 import "terminals_proto"
 
+// What the hub says of a terminal that is not there, and of the station's terminals all in use (the member door's
+// answers, `station.refused.terminal.*`).
+let TERM_GONE_TEXT : String = "no such terminal: it ended, or the station was set up anew"
+
+fn term_limit_text() -> String { "a station keeps " + TERM_MOST.to_string() + " terminals at most: end one first" }
+
+/// The station's code for a refusal of the terminal stream, by its status and exact words: a terminal gone (404) and
+/// the most terminals open (429). Any other (a 503 start failure, a bad head) has none.
+fn term_refusal_code(status : Int, error : String) -> Option[base_codec::Json] {
+  if status == 404 && error == TERM_GONE_TEXT {
+    Some(station_ops::notice_code("station.refused.terminal.gone"))
+  } else if status == 429 && error == term_limit_text() {
+    Some(station_ops::notice_code("station.refused.terminal.limit", args=[("limit", base_codec::json_int(TERM_MOST))]))
+  } else {
+    None
+  }
+}
+
 fn send_term_json_reply(w : World, client : host_runtime::Stream, status : Int, error : String) -> Unit {
-  let body = "{\"error\":\"" + error + "\"}"
+  let body = station_ops::refusal_body(error, term_refusal_code(status, error))
   let line = "{\"status\":" + status.to_string() + ",\"headers\":{\"content-type\":\"application/json\"}}\n" + body
   let _ = client.enqueue(line)
   let _ = client.drain(w)
@@ -161,6 +181,7 @@ pub fn ConnectsHandle::serve_terminal_view(
     Err(e) => { reactor.close(w); return Err(e) }
   }
   let queued_bytes = AtomicInt::new(0)
+  let lag = AtomicInt::new(0)
   let evict_tok = host_runtime::CancelToken::new()
   let evict_fd = host_runtime::subscribe(evict_tok)
   if evict_fd < 0 {
@@ -190,7 +211,7 @@ pub fn ConnectsHandle::serve_terminal_view(
         Some(Ok(new_id)) => {
           // Spawn runner and perform its ready-handshake OUTSIDE the Hub actor thread
           // so other terminals are never stalled while a shell starts up.
-          match spawn_term_runner(w, self.data_dir, new_id, cwd, cols, rows, pty_cmd) {
+          match spawn_term_runner(w, self.data_dir, new_id, cwd, cols, rows, pty_cmd, fn() -> Bool { !host_runtime::cancelled(token) }) {
             Err(e) => {
               let _ = self.hub_cmds.send(HubCmd::CancelReserve(own_str(new_id)))
               open_err = Some((503, e))
@@ -213,6 +234,7 @@ pub fn ConnectsHandle::serve_terminal_view(
                 pty_pgid,
                 out_box,
                 queued_bytes,
+                lag,
                 evict_tok,
                 commit_ch,
               ))
@@ -249,7 +271,7 @@ pub fn ConnectsHandle::serve_terminal_view(
     }
   } else {
     let ch : Channel[Result[(Int, String, Mutex[TermInCredit]), (Int, String)]] = Channel::new(1)
-    if !self.hub_cmds.send(HubCmd::Attach(own_str(active_id), ws_owned, own_str(viewer.name), cols, rows, ask_control, ask_taken, viewer.read_only, out_box, queued_bytes, evict_tok, ch)) {
+    if !self.hub_cmds.send(HubCmd::Attach(own_str(active_id), ws_owned, own_str(viewer.name), cols, rows, ask_control, ask_taken, viewer.read_only, out_box, queued_bytes, lag, evict_tok, ch)) {
       open_err = Some((503, "terminals hub stopped"))
     } else {
       match ch.recv() {
@@ -388,35 +410,22 @@ pub fn ConnectsHandle::serve_terminal_view(
     let want_read = !pty_ended && !in_paused && in_buf.length() < TERM_MAX_FRAME_WIRE
     let _ = reactor.interest(w, client.fd, want_read, want_write)
     let _ = reactor.interest(w, out_box.fd, client_overflow.length() < TERM_MAX_PTY_TX && !pty_ended, false)
-    let wait_ms = if in_paused { 3 } else { 200 }
+    // (one the hub stopped giving to looks at its mailbox again at once while it has room: its wake may have been
+    // taken already)
+    let wait_ms = if in_paused { 3 } else if lag.load() == 1 && client_overflow.length() < TERM_MAX_PTY_TX && !pty_ended { 0 } else { 200 }
     let batch = match reactor.wait(w, wait_ms) {
       Ok(xs) => xs
       Err(_) => break
     }
+    // (a view the hub stopped giving to looks at its mailbox each round, its wake perhaps taken in a round
+    // that stopped at the overflow's bound)
+    let mut mail_ready = lag.load() == 1
     for ev in batch {
       match ev {
         host_runtime::Ready::Cancelled => { running = false }
         host_runtime::Ready::Timeout => ()
         host_runtime::Ready::Source(HubViewSide::Evict, _) => { running = false }
-        host_runtime::Ready::Source(HubViewSide::OutMail, _) => {
-          while client_overflow.length() < TERM_MAX_PTY_TX {
-            match out_box.try_recv() {
-              Ok(Some(frame)) => {
-                if frame == "" {
-                  pty_ended = true
-                  break
-                }
-                let _ = queued_bytes.fetch_add(0 - frame.length())
-                client_overflow = client_overflow + frame
-              }
-              Ok(None) => {
-                running = false
-                break
-              }
-              Err(_) => break
-            }
-          }
-        }
+        host_runtime::Ready::Source(HubViewSide::OutMail, _) => { mail_ready = true }
         host_runtime::Ready::Source(HubViewSide::Client, mask) => {
           if (mask & (net::EV_READ | net::EV_ERR)) != 0 {
             let sb = StringBuilder()
@@ -426,6 +435,39 @@ pub fn ConnectsHandle::serve_terminal_view(
             } else if n > 0 {
               in_buf = in_buf + sb.to_string()
             }
+          }
+        }
+      }
+    }
+    if mail_ready && running && !pty_ended {
+      while client_overflow.length() < TERM_MAX_PTY_TX {
+        match out_box.try_recv() {
+          Ok(Some(frame)) => {
+            if frame == "" {
+              pty_ended = true
+              break
+            }
+            if frame != TERM_VIEW_LAG_WAKE {
+              let _ = queued_bytes.fetch_add(0 - frame.length())
+              client_overflow = client_overflow + frame
+            }
+          }
+          Ok(None) => {
+            // (the hub let it go: what it was given is written out whole before its stream ends, never cut mid-frame)
+            pty_ended = true
+            break
+          }
+          Err(_) => {
+            // All the hub gave it is taken: one it stopped giving to for falling behind is given the screen anew.
+            if lag.load() == 1 {
+              lag.store(2)
+              let kept : Channel[Bool] = Channel::new(1)
+              if !self.hub_cmds.send(HubCmd::ViewCaughtUp(own_str(active_id), view_id, kept)) || kept.recv() != Some(true) {
+                // (the terminal gone meanwhile: its stream ends once what it holds is written, at a frame's end)
+                pty_ended = true
+              }
+            }
+            break
           }
         }
       }

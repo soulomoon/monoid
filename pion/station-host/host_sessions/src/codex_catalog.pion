@@ -1,0 +1,366 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+import "station_drivers"
+import "station_sys"
+
+// Codex account model and capability discovery (`station/src/agents/codex.ts` `ModelCatalog`,
+// `modelsOf`, and `station/src/accounts/index.ts` `Accounts.#check` lines 2615-2641).
+// Runs `codex app-server --listen stdio://`, sends `initialize` -> `initialized` -> paginated
+// `model/list`, and attaches `models` (for Codex subscriptions), `modelEfforts.codex`,
+// `modelEffortDefaults.codex`, and `codexUltrafastModels` to the profile check result.
+
+/// Parsed model catalog from Codex `app-server` `model/list` (`station/src/agents/codex.ts` `ModelCatalog`).
+struct CodexCatalog {
+  mut models : Array[String]
+  efforts : Map[String, Array[String]]
+  effort_order : Array[String]
+  defaults : Map[String, String]
+  default_order : Array[String]
+  mut has_ultrafast_field : Bool
+  ultrafast_models : Array[String]
+}
+
+fn CodexCatalog::new() -> CodexCatalog {
+  CodexCatalog::{
+    models: [],
+    efforts: Map::new(),
+    effort_order: [],
+    defaults: Map::new(),
+    default_order: [],
+    has_ultrafast_field: false,
+    ultrafast_models: [],
+  }
+}
+
+/// Extends the catalog with one `model/list` page (`station/src/agents/codex.ts` `ModelCatalog.extend`).
+fn CodexCatalog::extend(self : CodexCatalog, answer : base_codec::Json) -> Result[Unit, String] {
+  let rows = match prop(answer, "data") {
+    Arr(a) => a
+    _ => return Err("model/list omitted data")
+  }
+  for m in rows {
+    if prop(m, "hidden") is Bool(true) { continue }
+    let fs = match m { Obj(xs) => xs; _ => continue }
+    let id = match base_codec::json_obj_get(fs, "id") {
+      Some(Str(s)) => s
+      None => match base_codec::json_obj_get(fs, "model") {
+        Some(Str(s)) => s
+        _ => ""
+      }
+      Some(_) => ""
+    }
+    if id == "" { continue }
+    self.models.push(id)
+    match base_codec::json_obj_get(fs, "serviceTiers") {
+      Some(Arr(st)) => {
+        self.has_ultrafast_field = true
+        for tier in st {
+          if field(tier, "id") == "ultrafast" {
+            if !self.ultrafast_models.contains(id) { self.ultrafast_models.push(id) }
+            break
+          }
+        }
+      }
+      _ => match base_codec::json_obj_get(fs, "additionalSpeedTiers") {
+        Some(Arr(ast)) => {
+          self.has_ultrafast_field = true
+          for tier in ast {
+            if tier is Str("ultrafast") {
+              if !self.ultrafast_models.contains(id) { self.ultrafast_models.push(id) }
+              break
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    match base_codec::json_obj_get(fs, "supportedReasoningEfforts") {
+      Some(Arr(levels)) => {
+        let efforts : Array[String] = []
+        for level in levels {
+          let effort = field(level, "reasoningEffort")
+          if effort != "" && !efforts.contains(effort) { efforts.push(effort) }
+        }
+        if !self.efforts.contains(id) { self.effort_order.push(id) }
+        self.efforts.set(id, efforts)
+      }
+      _ => ()
+    }
+    match base_codec::json_obj_get(fs, "defaultReasoningEffort") {
+      Some(Str(d)) if d != "" => {
+        if !self.defaults.contains(id) { self.default_order.push(id) }
+        self.defaults.set(id, d)
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+/// Sorts and deduplicates `models` (`[...new Set(catalog.models.sort())]`).
+fn CodexCatalog::finalize(self : CodexCatalog) -> Unit {
+  self.models.sort()
+  let uniq : Array[String] = []
+  for m in self.models {
+    if uniq.length() == 0 || uniq[uniq.length() - 1] != m { uniq.push(m) }
+  }
+  self.models = uniq
+}
+
+fn CodexCatalog::models_json(self : CodexCatalog) -> base_codec::Json {
+  let arr : Array[base_codec::Json] = []
+  for m in self.models { arr.push(base_codec::json_str(m)) }
+  base_codec::json_arr(arr)
+}
+
+fn CodexCatalog::efforts_json(self : CodexCatalog) -> base_codec::Json {
+  let per : Array[(String, base_codec::Json)] = []
+  for id in self.effort_order {
+    match self.efforts.get(id) {
+      Some(es) => {
+        let levels : Array[base_codec::Json] = []
+        for e in es { levels.push(base_codec::json_str(e)) }
+        per.push((id, base_codec::json_arr(levels)))
+      }
+      None => ()
+    }
+  }
+  base_codec::json_obj([("codex", base_codec::json_obj(per))])
+}
+
+fn CodexCatalog::defaults_json(self : CodexCatalog) -> base_codec::Json {
+  let per : Array[(String, base_codec::Json)] = []
+  for id in self.default_order {
+    match self.defaults.get(id) {
+      Some(d) => per.push((id, base_codec::json_str(d)))
+      None => ()
+    }
+  }
+  base_codec::json_obj([("codex", base_codec::json_obj(per))])
+}
+
+fn CodexCatalog::ultrafast_json(self : CodexCatalog) -> Option[base_codec::Json] {
+  if !self.has_ultrafast_field { return None }
+  let arr : Array[base_codec::Json] = []
+  for id in self.ultrafast_models { arr.push(base_codec::json_str(id)) }
+  Some(base_codec::json_arr(arr))
+}
+
+// Defensive upper bound on paginated `model/list` responses from a single probe.
+let CODEX_MODEL_LIST_MAX_PAGES : Int = 100
+
+/// Paginates `model/list` over one `codex app-server` child process (`station/src/agents/codex.ts` `modelsOf`).
+fn codex_app_server_model_list(
+  w : World,
+  stop : host_runtime::CancelToken,
+  argv : Array[String],
+  env_set : Map[String, String],
+  cwd : String,
+) -> Result[CodexCatalog, CodexCallErr] {
+  let init_req = CodexRequest::{
+    id: Some(1),
+    method: "initialize",
+    params: base_codec::json_obj([
+      ("clientInfo", base_codec::json_obj([
+        ("name", base_codec::json_str("stillfail")),
+        ("version", base_codec::json_str("1")),
+      ])),
+    ]),
+  }.to_json() + "\n"
+  let initialized_note = CodexRequest::{
+    id: None,
+    method: "initialized",
+    params: base_codec::json_obj([]),
+  }.to_json() + "\n"
+  let list_req = fn(id : Int, cursor : Option[String]) -> String {
+    let cur_val = match cursor { Some(c) => base_codec::json_str(c); None => base_codec::json_null() }
+    CodexRequest::{
+      id: Some(id),
+      method: "model/list",
+      params: base_codec::json_obj([("cursor", cur_val)]),
+    }.to_json() + "\n"
+  }
+  let catalog = CodexCatalog::new()
+  let seen_cursors : Map[String, Bool] = Map::new()
+  let mut answer : Result[CodexCatalog, CodexCallErr] = Err(CodexCallErr::TimedOut)
+  let run : Result[Unit, String] = host_runtime::with_child(
+    w,
+    argv,
+    proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd, env_set: env_set, clear_env: true },
+    fn(child : proc::Child) -> Result[Unit, String] {
+      write_line(w, child, init_req)?
+      let scanner = BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES, drop_prefixes=CODEX_DROP_PREFIXES)
+      let deadline = clock_monotonic_us() + 25000000L
+      let mut waiting_id = 1
+      let mut next_id = 2
+      let mut pages = 0
+      while !host_runtime::cancelled(stop) && clock_monotonic_us() < deadline {
+        let _ = proc::child_read_stderr_timeout(w, child, 65536, 0)
+        match proc::child_read_stdout_timeout(w, child, 16384, 50)? {
+          Data(bytes) => {
+            let (lines, _) = scanner.push(bytes)
+            for item in lines {
+              let (frame, oversized) = match item.rpc_frame() { Some(pair) => pair; None => continue }
+              let fid = rpc_int_id(frame).unwrap_or(-1)
+              if field(frame, "method") != "" && !matches_null(prop(frame, "id")) {
+                write_line(w, child, unsupported_rpc(prop(frame, "id")))?
+              } else if fid == waiting_id {
+                if oversized {
+                  answer = Err(CodexCallErr::Gone("oversized Codex reply"))
+                  return Ok(())
+                }
+                if !matches_null(prop(frame, "error")) {
+                  answer = Err(CodexCallErr::Refused(field(prop(frame, "error"), "message")))
+                  return Ok(())
+                }
+                if waiting_id == 1 {
+                  write_line(w, child, initialized_note)?
+                  let req_id = next_id
+                  next_id = next_id + 1
+                  waiting_id = req_id
+                  write_line(w, child, list_req(req_id, None))?
+                } else {
+                  pages = pages + 1
+                  let result = prop(frame, "result")
+                  match catalog.extend(result) {
+                    Err(e) => {
+                      answer = Err(CodexCallErr::Gone(e))
+                      return Ok(())
+                    }
+                    Ok(_) => ()
+                  }
+                  let next_cursor = match prop(result, "nextCursor") {
+                    Str(s) if s != "" => Some(s)
+                    _ => None
+                  }
+                  match next_cursor {
+                    None => {
+                      catalog.finalize()
+                      answer = Ok(catalog)
+                      return Ok(())
+                    }
+                    Some(cur) => {
+                      if pages >= CODEX_MODEL_LIST_MAX_PAGES {
+                        answer = Err(CodexCallErr::Gone("model/list exceeded page limit"))
+                        return Ok(())
+                      }
+                      if seen_cursors.contains(cur) {
+                        answer = Err(CodexCallErr::Gone("model/list repeated its cursor"))
+                        return Ok(())
+                      }
+                      seen_cursors.set(cur, true)
+                      let req_id = next_id
+                      next_id = next_id + 1
+                      waiting_id = req_id
+                      write_line(w, child, list_req(req_id, Some(cur)))?
+                    }
+                  }
+                }
+              }
+            }
+          }
+          Eof => {
+            answer = Err(CodexCallErr::Gone("codex app-server disconnected"))
+            return Ok(())
+          }
+          Timeout => ()
+        }
+      }
+      Ok(())
+    },
+  )
+  match run {
+    Err(e) if e.contains("No such file") || e.contains("not found") || e.contains("spawn") => Err(CodexCallErr::NotStarted(e))
+    Err(e) => Err(CodexCallErr::Gone(e))
+    Ok(_) => answer
+  }
+}
+
+fn codex_call_err_text(err : CodexCallErr) -> String {
+  match err {
+    NotStarted(e) => e
+    Gone(e) => e
+    TimedOut => "codex app-server timed out"
+    Refused(e) => if e != "" { e } else { "codex app-server refused model/list" }
+  }
+}
+
+/// Runs `model/list` against the profile's Codex app-server.
+fn codex_catalog(w : World, stop : host_runtime::CancelToken, data : String, profile : base_codec::Json) -> Result[CodexCatalog, String] {
+  let (argv, env_set, codex_home) = codex_reset_launch(w, data, profile, station_environment(), allow_raw=true, allow_disabled=true)?
+  let res = codex_app_server_model_list(w, stop, argv, env_set, codex_home)
+  if prop(profile, "machine") is Bool(true) { let _ = codex_machine_login_kept(w, codex_home) }
+  match res {
+    Ok(cat) => Ok(cat)
+    Err(e) => Err(codex_call_err_text(e))
+  }
+}
+
+/// Applies a freshly read `CodexCatalog` to `check` (`station/src/accounts/index.ts:2622-2625`).
+fn apply_codex_catalog(check : base_codec::Json, catalog : CodexCatalog, codex_subscription : Bool) -> base_codec::Json {
+  let fs = match check { Obj(xs) => xs.copy(); _ => return check }
+  if codex_subscription && prop(check, "models") is Null {
+    base_codec::json_obj_set(fs, "models", catalog.models_json())
+  }
+  base_codec::json_obj_set(fs, "modelEfforts", catalog.efforts_json())
+  base_codec::json_obj_set(fs, "modelEffortDefaults", catalog.defaults_json())
+  match catalog.ultrafast_json() {
+    Some(uf) => base_codec::json_obj_set(fs, "codexUltrafastModels", uf)
+    None => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+/// Preserves prior Codex capabilities (`modelEfforts`, `modelEffortDefaults`, `codexUltrafastModels`,
+/// and for subscriptions `models` when `keep_models` is true) from `prev_check` without changing `detail`.
+fn preserve_codex_capabilities(
+  check : base_codec::Json,
+  prev_check : Option[base_codec::Json],
+  codex_subscription : Bool,
+  keep_models~ : Bool = true,
+) -> base_codec::Json {
+  let fs = match check { Obj(xs) => xs.copy(); _ => return check }
+  match prev_check {
+    Some(Obj(prev_fs)) => {
+      match base_codec::json_obj_get(prev_fs, "modelEfforts") {
+        Some(v) if !(v is Null) => base_codec::json_obj_set(fs, "modelEfforts", v)
+        _ => ()
+      }
+      match base_codec::json_obj_get(prev_fs, "modelEffortDefaults") {
+        Some(v) if !(v is Null) => base_codec::json_obj_set(fs, "modelEffortDefaults", v)
+        _ => ()
+      }
+      match base_codec::json_obj_get(prev_fs, "codexUltrafastModels") {
+        Some(v) if !(v is Null) => base_codec::json_obj_set(fs, "codexUltrafastModels", v)
+        _ => ()
+      }
+      if keep_models && codex_subscription && prop(check, "models") is Null {
+        match base_codec::json_obj_get(prev_fs, "models") {
+          Some(v) => base_codec::json_obj_set(fs, "models", v)
+          None => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+/// Preserves prior Codex capabilities on transient `model/list` failure and marks `detail` stale
+/// (`station/src/accounts/index.ts:2627-2639`). When `keep_models` is false (actor `Checked` path),
+/// `models` stays `null` so `profiles_member.pion` sees `fresh_models = false` (preserving `modelsPlan`)
+/// and restores `prev_check.models` via `preserve_prior_models`.
+fn apply_codex_catalog_error(
+  check : base_codec::Json,
+  prev_check : Option[base_codec::Json],
+  codex_subscription : Bool,
+  words : host_upkeep::Words,
+  keep_models~ : Bool = true,
+) -> base_codec::Json {
+  let kept = preserve_codex_capabilities(check, prev_check, codex_subscription, keep_models=keep_models)
+  let fs = match kept { Obj(xs) => xs.copy(); _ => return kept }
+  base_codec::json_obj_set(fs, "detail", base_codec::json_str(words.tr("station.profile.modelsStale", [("detail", field(kept, "detail"))])))
+  base_codec::json_obj(fs)
+}

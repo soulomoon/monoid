@@ -1,10 +1,10 @@
 #!/bin/bash
 # still.fail preview on macOS as an app: out/mac/still.fail preview.app (fail.still.mbui; arm64, as still.fail's desktop app
-# ships), its zip beside it. The app is the pure-Pion UI (pion/app/packages/stillfail_host_ts) on still.fail's core,
-# linked by link-stillfail-ts.sh into out/pion-ui/macos/stillfail, with what it carries: the core's bytecode
-# (Resources/core.hbc, which the core host finds in the app: client/hermes-host/apple_core.mm) and Hermes
-# (Frameworks/hermes.framework, React Native 0.81.4's, as Android's; scripts/core.sh hermes-apple), its icon
-# (scripts/mac-icon.swift, its variant's), an Info.plist of its own. Signed with MAC_SIGN_IDENTITY (CI: still.fail's,
+# ships), its zip beside it. The app is the pure-Pion UI on the pure-Pion core (pion/app/packages/stillfail_host,
+# STILLFAIL_CORE=pion), linked by link-stillfail.sh macos with the shell's .a (core.sh shell-apple) into
+# out/pion-ui/macos/stillfail, carrying nothing of Hermes (no framework, no core.hbc: every program of it held to that
+# by check-zero-hermes.sh, at its build, `sign` and MBUI_MAC_FROM), with its icon (scripts/mac-icon.swift, its
+# variant's) and an Info.plist of its own. Signed with MAC_SIGN_IDENTITY (CI: still.fail's,
 # imported by .github/mac_signing.py), else ad hoc; checked with codesign's strict verify. Signed with a Developer ID,
 # it is notarized together with its DMG in a single pass (mac-dmg.sh -> mac_signing.py notarize --best-effort-staple,
 # or mac_signing.py notarize --no-staple on the app when MBUI_SKIP_DMG=1): Apple notarizes both the DMG and inner .app
@@ -17,9 +17,8 @@
 #                                           which holds the signing lock only for this)
 # The oldest macOS it runs on: still.fail's desktop app's (Electron's: 12.0), MACOSX_DEPLOYMENT_TARGET for clang and
 # cargo alike, and its Info.plist's LSMinimumSystemVersion; an object built for a newer one fails the build.
-# MBUI_BUILD: the build's number (default git rev-list --count HEAD of still.fail). The core's parts are scripts/core.sh
-# apple's: the shell as still.fail's natives have it for its sources (shell-apple), the engine and core.hbc made when
-# stale.
+# MBUI_BUILD: the build's number (default git rev-list --count HEAD of still.fail). The core's one part is
+# scripts/core.sh's shell-apple: the shell as still.fail's natives have it for its sources.
 set -eo pipefail
 # (a command that fails with nothing said, said by where it was: main 199e1d03's desktop stopped between the build and
 # the signing with no word, 41399442984, 2026-11-02)
@@ -34,25 +33,24 @@ N=${MBUI_BUILD:-$(git -C "$SF_SRC" rev-list --count HEAD 2>/dev/null || echo 1)}
 # beside still.fail's desktop app (fail.still.mbui, its feed mac/mbui); stable and beta still.fail's desktop app itself,
 # to take its place: Electron's ids, names and links (apps/desktop/package.json, build.sh), so that app's updater takes
 # it and it keeps that app's data, sign-in and sealed keys where they were (pion/app/packages/stillfail_host
-# stillfail_host_glue.c, client/hermes-host/apple_core.mm, pion/app/native/electron_sealed.h); their feed mac (the beta's core asks mac/beta, as still.fail's beta builds do). The
+# stillfail_host_apple.m, core_secure_apple.m, pion/app/native/electron_sealed.h); their feed mac (the beta's core asks mac/beta, as still.fail's beta builds do). The
 # beta's core and still.fail preview's are a beta's (MBUI_BETA): builds of every commit, the test channel's.
 VARIANT=${MBUI_VARIANT:-preview}
 case ${STILLFAIL_UI:-pion} in pion) ;; *) echo "mac-app.sh: the UI is pion's alone, not $STILLFAIL_UI" >&2; exit 1 ;; esac
-# STILLFAIL_CORE=pion (opt-in; ts, the Hermes core above, is what ships): the app on pion/client-core's core instead
-# (packages/stillfail_host's library, link-stillfail.sh macos, with the shell's .a alone: core.sh shell-apple), into
-# out/pion-ui/macos-pion/stillfail, its bundle (out/mac-pion, apart from the Hermes core's) carrying no Hermes framework
-# and no core.hbc, every program of it held to that by check-zero-hermes.sh, at its build, `sign` and MBUI_MAC_FROM. Its files where stillfail_host_apple.m says: the app's id's own (Application Support/<id>/core),
-# still.fail's desktop app's ids too, kept apart from that app's (still.fail, youdid.wtf) until the Pion core's taking
-# of its data and sealed keys is checked whole.
-STILLFAIL_CORE=${STILLFAIL_CORE:-ts}
-case $STILLFAIL_CORE in ts | pion) ;; *) echo "mac-app.sh: STILLFAIL_CORE is ts or pion, not $STILLFAIL_CORE" >&2; exit 1 ;; esac
+# STILLFAIL_CORE: pion alone. Its files where stillfail_host_apple.m says: the app's id's own (Application
+# Support/<id>/core), still.fail's desktop app's ids at that app's (still.fail, youdid.wtf), so an installed app's data,
+# sign-in and sealed keys stay where they were.
+STILLFAIL_CORE=${STILLFAIL_CORE:-pion}
+[ "$STILLFAIL_CORE" = pion ] || { echo "mac-app.sh: STILLFAIL_CORE is pion alone, not $STILLFAIL_CORE" >&2; exit 1; }
 load_variant() {
-  local meta MBUI_APP_ID MBUI_APP_NAME MBUI_EXECUTABLE MBUI_VERSION MBUI_BUILD MBUI_VARIANT \
+  local meta meta_py MBUI_APP_ID MBUI_APP_NAME MBUI_EXECUTABLE MBUI_VERSION MBUI_BUILD MBUI_VARIANT \
     MBUI_RUNTIME MBUI_MODULE_DIR MBUI_ENTRY MBUI_SCHEMES MBUI_UPDATE_FEED MBUI_UPDATE_CHANNEL \
     MBUI_ENV_KV MBUI_MAC_MIN_VERSION MBUI_WIN_INSTALL_DIR MBUI_WIN_COMPANY
   # (mbui.json read as its packager read it: the variant deep-merged over the top level, the same defaults, env sorted
-  # into k=v;k=v, schemes joined by commas, for the fields read below)
-  meta=$(python3 - "$A/mbui.json" "$VARIANT" <<'PY'
+  # into k=v;k=v, schemes joined by commas, for the fields read below; the program in a file of its own, as macOS's bash
+  # 3.2 cannot parse a heredoc inside $( ): check-shell-syntax.py)
+  meta_py=$(mktemp "${TMPDIR:-/tmp}/mac-app-variant.XXXXXX")
+  cat > "$meta_py" <<'PY'
 import json, shlex, sys
 root = json.load(open(sys.argv[1]))
 v = root.get("variants", {}).get(sys.argv[2])
@@ -81,10 +79,12 @@ for k, x in [
 ]:
     print(f"{k}={shlex.quote(x)}")
 PY
-) || {
+  meta=$(python3 "$meta_py" "$A/mbui.json" "$VARIANT") || {
+    rm -f "$meta_py"
     echo "mac-app.sh: MBUI_VARIANT is preview, stable, beta, monoid or monoid-beta, not $VARIANT" >&2
     exit 1
   }
+  rm -f "$meta_py"
   eval "$meta"
   ID=$MBUI_APP_ID
   NAME=$MBUI_APP_NAME
@@ -105,51 +105,51 @@ PY
 # (sourced with MBUI_IN_MAC_APP_SH=1, test/app-nomoon-fallbacks.test.ts: load_variant alone, nothing built)
 if [ "${MBUI_IN_MAC_APP_SH:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 load_variant
-# (the Pion core's app beside it, never in its place: `sign` and MBUI_MAC_FROM take one core's app alone)
-OUT=$A/out/mac
-[ "$STILLFAIL_CORE" = ts ] || OUT=$A/out/mac-pion
+# MBUI_MAC_OUT: another directory in out/mac's place, for a second variant signed beside the first
+# on one machine at once (pipeline.yml's desktop: monoid's beside still.fail's), sharing none of their files.
+OUT=${MBUI_MAC_OUT:-$A/out/mac}
+OUT=${OUT%/}
 APPDIR="$OUT/$NAME.app"
 ZIP=$OUT/$ZIP_NAME-$N-arm64-mac.zip
 DMG=$OUT/$ZIP_NAME-$N-arm64-mac.dmg
 mkdir -p "$OUT"
 t0=$(now)
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-$MAC_MIN_VERSION}
+# newer_macos: what the link said was built for a newer macOS than the app's (the build's log), but libghostty-vt's
+# objects (link-stillfail.sh: the app's terminals), which zig builds for macOS 13.0 whatever older target it is given
+# (its floor; native.ts asks 11.0) and which call only what macOS 12's libSystem has (getenv, mmap, sysctlbyname, ...)
+newer_macos() {
+  grep -E "built for newer '?macOS'? version" "$OUT/build.log" | grep -v '/libghostty-vt\.a\[' | head -5
+}
 # what was built for another one goes (the core's objects, the shell's .a: their keys do not hold it), and the Rust
-# shell builds in a target of its own for it
-if [ "$(cat out/.macos-min 2>/dev/null)" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
-  rm -rf out/core/aarch64-apple-darwin out/pion-ui/macos out/pion-ui/macos-pion
+# shell builds in a target of its own for it; only by a build of its own (not `sign`, nor MBUI_MAC_FROM's renaming, which
+# read none of it: two of those at once write nothing they share)
+if [ "${1:-build}" != sign ] && [ -z "${MBUI_MAC_FROM:-}" ] && [ "$(cat out/.macos-min 2>/dev/null)" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+  rm -rf out/core/aarch64-apple-darwin out/pion-ui/macos
   mkdir -p out && echo "$MACOSX_DEPLOYMENT_TARGET" > out/.macos-min
 fi
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$A/out/core-target}-macos$MACOSX_DEPLOYMENT_TARGET
 
-# the app's core, as its bundle has it: the Hermes core's carries Hermes's framework (a ts app without it, or a
-# Pion core's app with it, is not the app asked for), the Pion core's nothing of Hermes in any of its programs
+# the app's core, as its bundle has it: the Pion core's, nothing of Hermes in any of its programs
 core_of_bundle() {
   local app=$1 f progs=()
-  if [ "$STILLFAIL_CORE" = ts ]; then
-    [ -d "$app/Contents/Frameworks/hermes.framework" ] ||
-      { echo "mac-app.sh: $app has no Frameworks/hermes.framework: no app on the Hermes core (STILLFAIL_CORE=ts)" >&2; return 1; }
-  else
-    # (every program it carries, its name whole: the bundle's own has a space in it)
-    while IFS= read -r f; do progs+=("$f"); done < <(find "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Frameworks" -type f -perm -u+x 2>/dev/null)
-    [ "${#progs[@]}" -gt 0 ] || { echo "mac-app.sh: $app carries no program" >&2; return 1; }
-    sh "$D/check-zero-hermes.sh" macos "$app" "${progs[@]}" || return 1
-  fi
+  # (every program it carries, its name whole: the bundle's own has a space in it)
+  while IFS= read -r f; do progs+=("$f"); done < <(find "$app/Contents/MacOS" "$app/Contents/Helpers" "$app/Contents/Frameworks" -type f -perm -u+x 2>/dev/null)
+  [ "${#progs[@]}" -gt 0 ] || { echo "mac-app.sh: $app carries no program" >&2; return 1; }
+  sh "$D/check-zero-hermes.sh" macos "$app" "${progs[@]}" || return 1
 }
 sign() {
   local t=$(now)
   core_of_bundle "$APPDIR" || exit 1
-  # signed: still.fail's identity, else ad hoc; what it carries (Hermes's framework) first. A Developer ID's signature
+  # signed: still.fail's identity, else ad hoc; what it carries first. A Developer ID's signature
   # is what notarization takes: the hardened runtime and Apple's timestamp.
   local how=(--timestamp=none)
   case "${MAC_SIGN_IDENTITY:-}" in "Developer ID Application:"*) how=(--options runtime --timestamp) ;; esac
-  [ "$STILLFAIL_CORE" = pion ] ||
-    codesign --force --sign "${MAC_SIGN_IDENTITY:--}" "${how[@]}" "$APPDIR/Contents/Frameworks/hermes.framework"
   [ ! -d "$APPDIR/Contents/Frameworks/Squirrel.framework" ] ||
     codesign --force --sign "${MAC_SIGN_IDENTITY:--}" "${how[@]}" "$APPDIR/Contents/Frameworks/Squirrel.framework"
   [ ! -x "$APPDIR/Contents/Helpers/stillfail-updater" ] ||
     codesign --force --sign "${MAC_SIGN_IDENTITY:--}" "${how[@]}" "$APPDIR/Contents/Helpers/stillfail-updater"
-  # (the hardened runtime keeps the microphone from the app unless it says it takes it: a screen's 麦克风, apple_core.mm)
+  # (the hardened runtime keeps the microphone from the app unless it says it takes it: a screen's 麦克风)
   local app=("${how[@]}")
   case "${MAC_SIGN_IDENTITY:-}" in "Developer ID Application:"*)
     # (plistlib writes the dotted entitlement key literally; plutil -insert splits dots into a nested key path)
@@ -182,8 +182,8 @@ fi
 
 case $VARIANT in beta | monoid-beta) FACE=beta ;; *) FACE=stable ;; esac
 if [ -n "${MBUI_MAC_FROM:-}" ]; then
-  # Another variant's app of this build, signed or not (its .app, or its zip), made this one: the program, Hermes, the
-  # core's bytecode and the icon are the same bytes whichever app they are in (what a variant is, is its Info.plist,
+  # Another variant's app of this build, signed or not (its .app, or its zip), made this one: the program, its helpers
+  # and the icon are the same bytes whichever app they are in (what a variant is, is its Info.plist,
   # its program's name and its updater's id, below), so monoid's apps are still.fail's, renamed, not built again. Its
   # face (stable or beta) has to be this one's: the icon is not made again.
   t2=$(now)
@@ -193,7 +193,7 @@ if [ -n "${MBUI_MAC_FROM:-}" ]; then
     from=$(find "$OUT/from" -maxdepth 1 -name '*.app' | head -1)
   fi
   [ -d "$from/Contents" ] || { echo "mac-app.sh: no app in $MBUI_MAC_FROM" >&2; exit 1; }
-  core_of_bundle "$from" || { echo "mac-app.sh: $MBUI_MAC_FROM is not an app on STILLFAIL_CORE=$STILLFAIL_CORE's core" >&2; exit 1; }
+  core_of_bundle "$from" || { echo "mac-app.sh: $MBUI_MAC_FROM is not an app on the Pion core" >&2; exit 1; }
   their_id=$(plutil -extract CFBundleIdentifier raw "$from/Contents/Info.plist")
   their_build=$(plutil -extract CFBundleVersion raw "$from/Contents/Info.plist")
   [ "$their_build" = "$N" ] || { echo "mac-app.sh: $MBUI_MAC_FROM is build $their_build, not $N" >&2; exit 1; }
@@ -215,39 +215,25 @@ if [ -n "${MBUI_MAC_FROM:-}" ]; then
   [ -x "$APPDIR/Contents/Helpers/stillfail-updater" ] || { echo "mac-app.sh: $MBUI_MAC_FROM has no Contents/Helpers/stillfail-updater" >&2; exit 1; }
   echo "mac-app.sh: $NAME.app from $their_id's ($(basename "$MBUI_MAC_FROM"))"
 else
-  # the app with the core's parts: its Rust shell and its engine (linked in), Hermes and its bytecode (carried).
+  # the app with the core's one part: its Rust shell (linked in).
   # (Not `core.sh shell` first when the .a was missing: that built the shell with cargo, past its prebuilt part, on
   # every CI run whose Actions cache of out/core missed: 253 s of 427, 2026-10-24, 40069429045.)
   BIN=$A/out/pion-ui/macos/stillfail
-  [ "$STILLFAIL_CORE" = ts ] || BIN=$A/out/pion-ui/macos-pion/stillfail
-  # (MBUI_BUILT: the app and core.hbc this job's build made just before, taken as they are)
-  if [ "${MBUI_BUILT:-}" = 1 ] && [ -f "$BIN" ] && { [ "$STILLFAIL_CORE" = pion ] || [ -f "$A/out/core/core.hbc" ]; }; then
-    echo "mac-app.sh: the app and core.hbc as this job's build made them (MBUI_BUILT), not built again"
-  elif [ "$STILLFAIL_CORE" = pion ]; then
-    # the app on the Pion core: the shell's .a and what it links of the system, nothing of Hermes
+  # (MBUI_BUILT: the app this job's build made just before, taken as it is)
+  if [ "${MBUI_BUILT:-}" = 1 ] && [ -f "$BIN" ]; then
+    echo "mac-app.sh: the app as this job's build made it (MBUI_BUILT), not built again"
+  else
+    # the shell's .a and what it links of the system, nothing of Hermes
     { bash "$D/core.sh" shell-apple aarch64-apple-darwin &&
       shell_libs=$(bash "$D/core.sh" shell-libs aarch64-apple-darwin) &&
       # shellcheck disable=SC2086 # the shell's link line, a word each
       STILLFAIL_CORE=pion sh "$A/scripts/link-stillfail.sh" macos "$BIN" out/core/aarch64-apple-darwin/libstillfail_shell.a $shell_libs
     } > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log"; exit 1; }
-    if grep -Eq "built for newer '?macOS'? version" "$OUT/build.log"; then
-      grep -E "built for newer '?macOS'? version" "$OUT/build.log" | head -5 >&2
+    if [ -n "$(newer_macos)" ]; then
+      newer_macos >&2
       echo "mac-app.sh: something was built for a newer macOS than $MACOSX_DEPLOYMENT_TARGET" >&2; exit 1
     fi
     grep -E '^(shell|OK|Built|Linked)' "$OUT/build.log" | cut -c1-220 | head -20 || true
-  else
-    # the pure-Pion UI on this app's core: the core's parts (the engine, the shell, Hermes) and its bytecode, linked
-    # with the core's archives and Hermes from the app's Frameworks, for this macOS
-    { bash "$D/core.sh" apple-native aarch64-apple-darwin && bash "$D/core.sh" hermes apple &&
-      sh "$A/scripts/link-stillfail-ts.sh" macos "$BIN" \
-        out/core/aarch64-apple-darwin/libmbui_core.a out/core/aarch64-apple-darwin/libstillfail_shell.a \
-        -Fout/core/hermes/Library/Frameworks/macosx -framework hermes -lc++ -Wl,-rpath,@executable_path/../Frameworks
-    } > "$OUT/build.log" 2>&1 || { tail -40 "$OUT/build.log"; exit 1; }
-    if grep -Eq "built for newer '?macOS'? version" "$OUT/build.log"; then
-      grep -E "built for newer '?macOS'? version" "$OUT/build.log" | head -5 >&2
-      echo "mac-app.sh: something was built for a newer macOS than $MACOSX_DEPLOYMENT_TARGET" >&2; exit 1
-    fi
-    grep -E '^(engine|shell|hermes|OK|Built|Linked)' "$OUT/build.log" | cut -c1-220 | head -20 || true
   fi
   t2=$(now)
 
@@ -317,18 +303,6 @@ else
   }
   cp "$UPDATER_BIN" "$APPDIR/Contents/Helpers/stillfail-updater"
   chmod 0755 "$APPDIR/Contents/Helpers/stillfail-updater"
-  if [ "$STILLFAIL_CORE" = ts ]; then
-    # Hermes from the app's Frameworks (@executable_path/../Frameworks), not from the build's tree (the other rpath, gone)
-    # (the pure-Pion UI's link names only the app's own)
-    ditto out/core/hermes/Library/Frameworks/macosx/hermes.framework "$APPDIR/Contents/Frameworks/hermes.framework"
-    # The app is arm64 only; the upstream framework also carries x86_64. Keep its versioned layout and exported symbols.
-    HERMES=$APPDIR/Contents/Frameworks/hermes.framework/Versions/Current/hermes
-    if [ "$(lipo -archs "$HERMES")" != arm64 ]; then
-      lipo "$HERMES" -thin arm64 -output "$HERMES.arm64"
-      mv "$HERMES.arm64" "$HERMES"
-    fi
-    strip -S -x "$HERMES"
-  fi
   # Built in the Electron app's place: what that app's updater runs out of the app it has put in place to open it
   # (pion/app/macos/shipit.c), where it runs it: Frameworks/Squirrel.framework/Resources/ShipIt, here the framework's program
   SQUIRREL=$APPDIR/Contents/Frameworks/Squirrel.framework
@@ -345,7 +319,6 @@ plistlib.dump({"CFBundleIdentifier": id + ".shipit", "CFBundleExecutable": "Squi
     ln -s Versions/Current/Squirrel "$SQUIRREL/Squirrel"
     ln -s Versions/Current/Resources "$SQUIRREL/Resources"
   fi
-  [ "$STILLFAIL_CORE" = pion ] || cp out/core/core.hbc "$APPDIR/Contents/Resources/core.hbc"
   cp "$ICON.icns" "$APPDIR/Contents/Resources/AppIcon.icns"
   cp "$ICON.assets/Assets.car" "$APPDIR/Contents/Resources/Assets.car"
 fi
@@ -368,19 +341,11 @@ if [ "$VARIANT" = mbui ]; then
 else
   DISPLAY=$NAME
 fi
-# PostHog's project its window thread's hangs and the errors it got past go to (pion/app/packages/stillfail_host/native/stillfail_reports_apple.m), as iOS's
-# (ios-core.sh) and Android's: the file STILLFAIL_POSTHOG names ({host, key}: .github/release-desktop.sh writes it from
-# POSTHOG_JSON); still.fail's own app alone. Without it the app sends nothing and shows no switch for it.
-ph_host= ph_key=
-if [ -n "${STILLFAIL_POSTHOG:-}" ] && [ -n "$OWN" ]; then
-  ph_host=$(plutil -extract host raw -o - "$STILLFAIL_POSTHOG") && ph_key=$(plutil -extract key raw -o - "$STILLFAIL_POSTHOG") \
-    && [ -n "$ph_key" ] || { echo "mac-app.sh: no PostHog key in $STILLFAIL_POSTHOG" >&2; exit 1; }
-fi
 # The Info.plist written in one go: plutil's 30-odd inserts, each its own process reading and writing the file, were
 # 2-3 s of the Mac app's job.
 rm -f "$PLIST"
 ID=$ID NAME=$NAME DISPLAY=$DISPLAY EXE=$EXE N=$N MINOS=$MINOS FEED=$FEED ENV_KV=$ENV_KV \
-  PH_HOST=$ph_host PH_KEY=$ph_key python3 - "$PLIST" "${SCHEMES[@]}" <<'PY'
+  python3 - "$PLIST" "${SCHEMES[@]}" <<'PY'
 import os, plistlib, sys
 e = os.environ
 p = {
@@ -404,7 +369,7 @@ p = {
     # the core reaches stations on the local network directly when it can (as still.fail's desktop app says it)
     "NSLocalNetworkUsageDescription": e["NAME"] + " connects straight to your stations on the local network when it can.",
     # a remote screen's 麦克风: this Mac's microphone shared into the screen's virtual one while an app there records it
-    # (client/hermes-host/apple_core.mm; without it the system ends an app that opens the microphone)
+    # (without it the system ends an app that opens the microphone)
     "NSMicrophoneUsageDescription": e["NAME"] + " shares your microphone with a remote screen you control, only while an app there is recording and you turned it on.",
 }
 # where its newer builds come from (MBUI_UPDATE_FEED; the host installs them: invar host's mac_app.m Updates),
@@ -418,9 +383,6 @@ for item in e.get("ENV_KV", "").split(";"):
         k, v = item.split("=", 1)
         if k != "MBUI_STATION_NAME":
             env[k] = v
-if e["PH_KEY"]:
-    p["StillfailPosthogHost"] = e["PH_HOST"]
-    p["StillfailPosthogKey"] = e["PH_KEY"]
 # the links that open it (stillfail://o/…, as still.fail's desktop app takes them: mac_app.m, then sfapp's links)
 if sys.argv[2:]:
     p["CFBundleURLTypes"] = [{"CFBundleURLName": e["NAME"], "CFBundleURLSchemes": sys.argv[2:]}]
@@ -434,8 +396,6 @@ core_of_bundle "$APPDIR" || exit 1
 # A standalone build can be opened ad hoc. beta.sh immediately runs `sign` on its release bundle: do not first
 # sign the same frameworks and app ad hoc only to replace those signatures there.
 if [ "${MBUI_SIGN_AFTER_BUILD:-}" != 1 ]; then
-  [ "$STILLFAIL_CORE" = pion ] ||
-    codesign --force --sign - --timestamp=none "$APPDIR/Contents/Frameworks/hermes.framework"
   [ -z "$OWN" ] || codesign --force --sign - --timestamp=none "$SQUIRREL"
   [ ! -x "$APPDIR/Contents/Helpers/stillfail-updater" ] ||
     codesign --force --sign - --timestamp=none "$APPDIR/Contents/Helpers/stillfail-updater"

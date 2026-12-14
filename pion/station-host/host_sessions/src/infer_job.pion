@@ -17,18 +17,31 @@ let TITLE_INSTRUCTIONS : String = "Write a short, specific title for the convers
 fn InferJob::run(self : InferJob, w : World) -> Unit {
   let db = match sql_db::Db::attach(self.data + "/stillfail.db",wait_ms=5000) {
     Ok(d) => d
-    Err(e) => { self.ask.answer(500,"application/json",said_body(e.message)); return }
+    Err(e) => {
+      match self.kind { Title(_,id) => release_title_ask(self.thread,id); _ => () }
+      self.ask.answer(500,"application/json",said_body(e.message))
+      return
+    }
   }
   match self.kind {
     Title(revision,id) => {
       match self.title(w,db) {
         Ok(title) => {
           let reply : Channel[host_http::Reply] = Channel::new(1)
-          let done = TitleDone::{thread:self.thread,title:title,revision:revision,id:id,lang:self.lang,viewer:self.ask.viewer,reply:reply}
-          if !self.box.send(Request::Titled(done)) { self.ask.answer(503,"application/json",said_body("station is stopping")); db.close(); return }
+          let expired = AtomicInt::new(0)
+          let done = TitleDone::{expired:expired,thread:self.thread,title:title,revision:revision,id:id,lang:self.lang,viewer:self.ask.viewer,reply:reply}
+          if !self.box.send(Request::Titled(done)) { release_title_ask(self.thread, id); self.ask.answer(503,"application/json",said_body("station is stopping")); db.close(); return }
           wake()
           // (the actor answers at once; a station stopping meanwhile drops what it was told)
-          match reply.recv_timeout(60000L) { Ok(Some(r)) => self.ask.answer(r.status,"application/json",r.body); _ => self.ask.answer(503,"application/json",said_body("station is stopping")) }
+          match reply.recv_timeout(60000L) {
+            Ok(Some(r)) => self.ask.answer(r.status,"application/json",r.body)
+            _ => {
+              // Invalidate a queued title before releasing the write. An actor
+              // already applying it finishes before it can grant a hold.
+              done.expire()
+              self.ask.answer(503,"application/json",said_body("station is stopping"))
+            }
+          }
         }
         Err(problem) => {
           release_title_ask(self.thread, id)
@@ -56,7 +69,7 @@ fn InferJob::rows(self : InferJob, db : sql_db::Db) -> Array[Map[String,base_cod
 
 // The chat's latest messages as the reader gives them (`latestMessages`), people's and agents' with words alone.
 fn InferJob::said(self : InferJob, w : World, db : sql_db::Db, limit : Int) -> Array[base_codec::Json] {
-  let r = answer_read(w,db,self.data,Map::new(),"en","latestMessages",[("thread",sql_db::int64_to_json(self.thread)),("limit",base_codec::json_int(limit))])
+  let r = answer_read(w,pool_read_conn(db),self.data,Map::new(),"en","latestMessages",[("thread",sql_db::int64_to_json(self.thread)),("limit",base_codec::json_int(limit))])
   let out : Array[base_codec::Json] = []
   if r.status != 200 { return out }
   match base_codec::json_parse(r.body) {
@@ -191,7 +204,7 @@ fn InferJob::intent(self : InferJob, w : World, db : sql_db::Db, raw : String, t
 fn helper_answer(w : World, job : InferJob, c : Candidate, what : String, instructions : String, input : String, effort : String, max_tokens : Int, heard : Heard, deadline : Int64) -> Result[String,Attempt] {
   let data = job.data
   let assets = job.assets
-  match c.completion { Some(comp) => return complete_text(w,comp,instructions,input,max_tokens,deadline,job.stop); None => () }
+  match c.completion { Some(comp) => return complete_text(w,data,comp,instructions,input,max_tokens,deadline,job.stop); None => () }
   let kind = match station_drivers::runtime_kind_from_str(c.runtime) { Some(k) => k; None => return Err(attempt_elsewhere("unsupported","driver " + c.runtime + " missing")) }
   let row_key = text_column(c.row,"key")
   let key = row_key + "-" + what + "-" + fresh_id()
@@ -199,11 +212,21 @@ fn helper_answer(w : World, job : InferJob, c : Candidate, what : String, instru
   let cwd = match optional(text_column(c.row,"cwd")) { Some(d) => d; None => text_column(c.row,"workspace") }
   // (a borrowed login's lent for this process by its host first, as a turn's is: borrow.pion, launch.pion `plan`)
   let lent = lent_login(job,c,deadline)?
-  let external = if lent.is_some() { lent } else if c.runtime == "claude" { match claude_token(w,profile) { Ok(t) => t; Err(e) => return Err(attempt_elsewhere("open",e)) } } else { None }
+  let (external, renews) = if lent.is_some() { (lent, true) } else if c.runtime == "claude" {
+    // (its login renewed first where it lasts less than the hour, as a turn's is: claude_handed.pion)
+    let got = match local_claude_login(w,data,profile.id) { Some((dir,machine)) => match claude_handed_token(w,job.stop,data,dir,machine) { Ok(h) => Ok((h.token, h.renews)); Err(e) => Err(e) }; None => match claude_token(w,profile) { Ok(t) => Ok((t, true)); Err(e) => Err(e) } }
+    match got { Ok(t) => t; Err(e) => return Err(attempt_elsewhere("open",e)) }
+  } else { (None, true) }
   let base = station_drivers::OpenOptions::new(key,profile,cwd,"","",env_get(w,"HOME").unwrap_or(""),fn(p : String) -> Bool { fs_exists(w,p) },fn() -> String { new_id(w) })
   let node_exec = match env_get(w,"STILLFAIL_NODE") { Some(p) if p.trim() != "" => p.trim(); _ => "node" }
-  let opts = station_drivers::OpenOptions::{..base,instructions:instructions,text_only:true,route:row_key,os_name:station_sys::os_name(),assets_dir:assets,data_dir:data,station_env:station_environment(),node_exec:node_exec,model:c.model,effort:optional(effort),external_token:external}
-  let spec = match station_drivers::build_driver_launch(kind,opts) { Ok(s) => s; Err(e) => return Err(attempt_elsewhere("open",e)) }
+  // (runtime.ts `cleanEnv`: the variables the station's owners set for what it starts, a helper's as a turn's)
+  let agent_env = agent_env_of(disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null()))
+  // (no-keychain.ts `fileCredentialsSoon`: a helper's Claude Code too)
+  let keychain = keychain_fields(station_sys::os_name(), fn() -> Option[String] { no_keychain_dir(data) })
+  // (a Codex helper's requests kept together by its profile, as its chat's app-server's: codex.ts `Host.start` `expandRoute(…,
+  // profile.id)`, the helper sharing that host in Node, regenerate-title.ts)
+  let opts = station_drivers::OpenOptions::{..base,instructions:instructions,text_only:true,route:if c.runtime == "codex" { profile.id } else { row_key },os_name:station_sys::os_name(),assets_dir:assets,data_dir:data,station_env:station_environment(),agent_env:agent_env,has_keychain:keychain.0,stub_dir:keychain.1.unwrap_or(""),sep:path_sep(station_sys::os_name()),node_exec:node_exec,model:c.model,effort:optional(effort),external_token:external}
+  let spec = match station_drivers::build_driver_launch(kind,opts) { Ok(s) => if renews { s } else { without_renewal_env(s) }; Err(e) => return Err(attempt_elsewhere("open",e)) }
   match apply_own_node_path_to_launch(spec, c.runtime, env_get(w, "PATH").unwrap_or(""), data, station_sys::os_name(), station_sys::arch_name()) {
     Ok(_) => ()
     Err(e) => return Err(attempt_elsewhere("open", e))
@@ -213,8 +236,11 @@ fn helper_answer(w : World, job : InferJob, c : Candidate, what : String, instru
     let _ = station_sys::mkdir_p(profile.home + "/stillfail")
     if !station_sys::write_file_atomic(inst,instructions.to_bytes()) { return Err(attempt_elsewhere("open","cannot write the helper's instructions")) }
   }
+  // (Codex's app-server runs in the profile's home, made first as codex.ts `Host.start` makes it: an account that never
+  // ran a chat here has none yet, and a child cannot start in a directory that is not there)
+  if c.runtime == "codex" && !codex_home_ready(w, profile) { return Err(attempt_elsewhere("open","cannot make the profile's home")) }
   let answer = if c.runtime == "codex" { exchange_codex(w,spec,input,heard,deadline,job.stop) } else {
-    exchange_child(w,spec,profile.home,data,key,c.model.unwrap_or(""),effort,instructions,input,heard,deadline,job.stop)
+    exchange_child(w,spec,profile.home,data,key,c.model.unwrap_or(""),effort,instructions,input,heard,deadline,job.stop,agy=c.runtime == "agy")
   }
   if c.runtime == "claude" { let _ = station_sys::unlink(inst) }
   answer

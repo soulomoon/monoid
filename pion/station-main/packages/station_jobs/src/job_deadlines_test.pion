@@ -1,0 +1,155 @@
+import "station_sys"
+
+fn check_deadlines(heap : JobHeap, records : Array[JobRecord], restart : Bool) -> Unit {
+  let mut count = 0
+  for j in records {
+    let due = if restart { j.next_restart_at } else { j.stop_deadline_at }
+    match due {
+      None => expect(!heap.slots.contains(j.id), "cancelled")
+      Some(t) => {
+        let i = heap.slots[j.id]
+        let item = heap.items[i]
+        expect(physical_equal(j, item.job) && item.key == t, "slot")
+        if i > 0 { expect(heap.items[(i - 1) / 2].key <= t, "heap order") }
+        count += 1
+      }
+    }
+  }
+  expect(count == heap.items.length() && count == heap.slots.length(), "one slot per deadline")
+}
+
+test "job clock keeps one slot through updates, cancellation, batch forget and id reuse" {
+  let (backend, signals, spawns, _) = make_test_backend()
+  let jm = activity_manager(MemFs::new(0L), backend)
+  let records : Array[JobRecord] = []
+  let ids : Array[String] = []
+  for i in 0..<47 {
+    let j = JobRecord::{ ..g5_job(i.to_string(), JobState::Exited, None), port: Some(77), stop_deadline_at: Some(500L) }
+    expect(jm.load_from_store(j), "register")
+    records.push(j)
+    ids.push(j.id)
+  }
+  for i in 0..<470 {
+    let j = records[(i * 13) % 47]
+    let t = ((i * 73) % 101).to_int64() + 10L
+    jm.set_restart(j, if i % 4 == 0 { None } else { Some(t) })
+    jm.set_stop_deadline(j, if i % 3 == 0 { None } else { Some(150L - t) })
+    jm.set_restart(j, j.next_restart_at)
+    check_deadlines(jm.activity.restarts.queue, records, true)
+    check_deadlines(jm.activity.stops.queue, records, false)
+  }
+  expect(jm.tick_restarts(9L).length() == 0 && jm.tick_stops(9L).length() == 0, "not due")
+  let _ = jm.tick_stops(90L)
+  for j in records { expect(j.stop_deadline_at.unwrap_or(91L) > 90L, "drain only due stops") }
+  check_deadlines(jm.activity.stops.queue, records, false)
+  let remove : Array[String] = []
+  for i in 0..<45 { remove.push(ids[46 - i]) }
+  jm.forget(remove)
+  expect(jm.job_at_port(77) is Some(w) && w.id == "1", "survivor after removing successive winners")
+  jm.forget(ids)
+  let replacement = g5_job("0", JobState::Running, None)
+  expect(jm.load_from_store(replacement), "reuse")
+  jm.set_stop_deadline(records[0], Some(1L))
+  jm.set_restart(records[0], Some(1L))
+  expect(records[0].next_restart_at == Some(1L) && replacement.next_restart_at is None, "old object")
+  check_deadlines(jm.activity.restarts.queue, [replacement], true)
+  check_deadlines(jm.activity.stops.queue, [replacement], false)
+  expect(signals.length() == 0 && spawns.length() == 0, "no process actions")
+}
+
+test "job clock restarts due services in registration order with reentrant changes and fence deferral" {
+  let (backend, _, spawns, _) = make_test_backend()
+  let jm = activity_manager(MemFs::new(0L), backend)
+  let add = fn(id : String, at : Int64) -> JobRecord {
+    let j = JobRecord::{ ..g5_job(id, JobState::Queued, None), port: Some(80), next_restart_at: Some(at) }
+    expect(jm.load_from_store(j), "queued")
+    j
+  }
+  let first = add("a", 100L)
+  let b = add("b", 20L)
+  let c = add("c", 200L)
+  let d = add("d", 50L)
+  let e = add("e", 100L)
+  let f = add("f", 100L)
+  jm.followed_jobs.set("f", 721)
+  jm.fence_pending = true
+  expect(jm.tick_restarts(100L).length() == 0 && spawns.length() == 0, "fence")
+  jm.fence_pending = false
+  let order : Array[String] = []
+  jm.on_job_changed = fn(j : JobRecord) -> Unit {
+    order.push(j.id)
+    if j.id == "a" {
+      jm.set_restart(b, Some(201L))
+      jm.set_restart(c, Some(99L))
+      jm.set_restart(d, None)
+      jm.set_restart(first, Some(1L))
+    }
+  }
+  expect(jm.tick_restarts(100L) == ["a","c","e"] && order == ["a","c","e"], "moved, cancelled, tied")
+  expect(jm.tick_restarts(200L).length() == 0 && f.next_restart_at == Some(100L), "blocked jobs remain due")
+  expect(jm.unfollow("f"), "release followed")
+  expect(jm.tick_restarts(201L) == ["b","f"], "retry in order")
+  expect(jm.activity.restarts.queue.items.length() == 1 && first.next_restart_at == Some(1L), "active still blocked")
+  jm.set_restart(first, None)
+  expect(e.next_restart_at is None && jm.activity.restarts.scans.length() == 0, "finished")
+  jm.on_job_changed = fn(_ : JobRecord) -> Unit {}
+}
+
+test "job clock follows only current registrations and keeps checking lingering groups before grace" {
+  let (backend, signals, _, alive) = make_test_backend()
+  let seen : Array[Int] = []
+  let jm = activity_manager(MemFs::new(0L), ProcBackend::{
+    ..backend,
+    kill_pid: fn(pid : Int, sig : Int, group : Bool) -> Int {
+      if sig == station_sys::SIG_PROBE { seen.push(pid) }
+      (backend.kill_pid)(pid, sig, group)
+    },
+  })
+  jm.followed_jobs.set("late", 12)
+  expect(jm.poll_followed(0L).length() == 0 && seen.length() == 0, "wait for registration")
+  for id in ["early","late","gone"] { expect(jm.load_from_store(g5_job(id, JobState::Running, None)), "register") }
+  jm.followed_jobs.set("gone", 13)
+  jm.followed_jobs.set("early", 11)
+  jm.followed_jobs.set("early", 11)
+  jm.forget(["gone"])
+  alive.set(11, true)
+  alive.set(12, true)
+  expect(jm.poll_followed(1L).length() == 0 && seen == [11,12], "registration order once")
+  expect(jm.unfollow("late") && !jm.unfollow("late"), "unfollow once")
+  alive.remove(11)
+  expect(jm.poll_followed(2L) == ["early"] && jm.followed_jobs.ids.links.length() == 0, "dead leader")
+  seen.clear()
+  alive.set(14, true)
+  jm.ending_groups.set(14, 5000L)
+  jm.ending_group_pgids.push(14)
+  expect(jm.tick_stops(100L).length() == 0 && seen == [14], "probe even with empty stop heap")
+  alive.remove(14)
+  expect(jm.tick_stops(101L).length() == 0 && seen == [14,14] && jm.ending_group_pgids.length() == 0, "gone before grace")
+  expect(signals.length() == 0, "only fake probes")
+}
+
+test "job clock room candidates are disjoint and stop on first match" {
+  let (backend, _, _, _) = make_test_backend()
+  let jm = activity_manager(MemFs::new(0L), backend)
+  for j in [
+    g5_job("gone", JobState::Exited, None),
+    JobRecord::{ ..g5_job("port", JobState::Exited, None), port: Some(80) },
+    g5_job("live", JobState::Running, None),
+    g5_job("stop", JobState::Stopping, None),
+    g5_job("queued", JobState::Queued, None),
+    g5_job("timer", JobState::Failed, None),
+    g5_job("grace", JobState::Stopped, None),
+  ] {
+    expect(jm.load_from_store(j), "register")
+    if j.id != "gone" { jm.set_stop_deadline(j, Some(1L)) }
+    if j.id != "gone" && j.id != "grace" { jm.set_restart(j, Some(2L)) }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  expect(!jm.any_room_job(fn(j : JobRecord) -> Bool {
+    expect(!seen.contains(j.id) && j.id != "gone", "unique candidate")
+    seen.set(j.id, true)
+    false
+  }) && seen.length() == 6, "union")
+  let mut calls = 0
+  expect(jm.any_room_job(fn(_ : JobRecord) -> Bool { calls += 1; true }) && calls == 1, "early return")
+}

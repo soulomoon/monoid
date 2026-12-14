@@ -180,7 +180,7 @@ for (const cond of CONDITIONS) {
     let first: unknown;
     inner.runner.fork(Effect.map(Effect.andThen(phone.send(hello), phone.next()), (m) => { first = m; }));
     await until(r, () => first !== undefined);
-    assert.deepEqual(first, { t: "code", workspaces: ["ws"] });
+    assert.deepEqual(first, { t: "code", workspaces: ["ws"], v: 2 });
     const shown = (await prompts()).pairing;
     assert.equal(shown.length, 1);
     cloudAs(r, cond.mode);
@@ -284,11 +284,11 @@ test("lock.disable does not race DELETE /lock against POST /lock, and retries wi
         const seqs = parsed.entries.map((e) => e.seq);
         const firstNew = parsed.entries.find((e) => e.seq >= kept.length);
         if (firstNew && firstNew.seq !== kept.length) {
-          posts.push({ seqs, cas: parsed.cas === true, status: 409 });
+          posts.push({ seqs, cas: Object.hasOwn(parsed, "cas"), status: 409 });
           return Effect.succeed({ status: 409, headers: [["content-type", "application/json"]], body: new TextEncoder().encode(JSON.stringify({ error: "lock_does_not_follow", entries: kept })) });
         }
         for (const e of parsed.entries) if (e.seq === (r.cloud.chains.get("ws") ?? []).length) r.cloud.chains.set("ws", [...(r.cloud.chains.get("ws") ?? []), e]);
-        posts.push({ seqs, cas: parsed.cas === true, status: 200 });
+        posts.push({ seqs, cas: Object.hasOwn(parsed, "cas"), status: 200 });
         return Effect.succeed({ status: 200, headers: [["content-type", "application/json"]], body: new TextEncoder().encode(JSON.stringify({ ok: true })) });
       }
     }
@@ -307,7 +307,7 @@ test("lock.disable does not race DELETE /lock against POST /lock, and retries wi
   await r.host.time.pass(500);
   assert.equal(deletes, 0, "disabling the lock must not fire DELETE /lock when the station clears its active lock");
   assert.equal(posts.length, 2, `expected 409 then rolling-upgrade CAS catch-up retry, got ${JSON.stringify(posts)}`);
-  assert.deepEqual(posts[0], { seqs: [2], cas: true, status: 409 });
-  assert.deepEqual(posts[1], { seqs: [1, 2], cas: true, status: 200 });
+  assert.deepEqual(posts[0], { seqs: [2], cas: false, status: 409 });
+  assert.deepEqual(posts[1], { seqs: [1, 2], cas: false, status: 200 });
   assert.equal(r.cloud.chains.get("ws")!.at(-1)?.kind, "disable", "cloud received the disable entry");
 });

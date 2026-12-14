@@ -44,7 +44,7 @@ import { CARRY_BYTES, Signer, WEB_DEVICE_SECS, claimBy } from "../lock.ts";
 import { Lines } from "../mesh.ts";
 import { type Entry, entryHash } from "../lock.ts";
 import { type Device, checkChain, isPerson, personOf } from "../personal-lock.ts";
-import { PAIR_ALPN, PAIR_TRIES, pairCode, pairSession, pakeKeys, pakeStart, sameMac, typedCode } from "../pair.ts";
+import { PAIR_ALPN, PAIR_TRIES, PAIR_WIRE_V2, isPairNonce, joinCanon, joinFieldsOf, macNewV2, macTrustedV2, pairCode, pairNonce, pairSession, pakeKeyV2, pakeKeys, pakeStart, rootsCanon, sameMac, typedCode } from "../pair.ts";
 import * as format from "../format.ts";
 import * as prefs from "../prefs.ts";
 import { get, hex, isObject, parseJson, utf8 } from "../util.ts";
@@ -52,10 +52,12 @@ import { type BoxCert, fromB64url } from "../vault/crypto.ts";
 import { type Checked, checkLock } from "../vault/lock-check.ts";
 import { Priority } from "../sync/scheduler.ts";
 import { ownBuild } from "../station/oldest.ts";
-import { type AdoptTargetHead, Lock, approvedHere, askPerson, asked, baseOf, beginsFor, beginsHere, bindsHere, boundHere, commitAdoptedRoot, leftAppsIn, leftIn, leftFirstIn, needsAppIn, deviceText, deviceVerifyCode, fold, held, inForceOf, live, lockSeen, movedHere, movedRootHeads, movedWorks, nameOf, offOwnLock, onBoundPerson, reboundIn, pairs, putOnBound, read, refusedAgain, safeMode, sayAdmit, signerKnown, signerLoading, signerOf, stateOf, stateWithOwn, unnote, view, withBound, notedRole, roleText } from "./lock.ts";
-import type { Folded } from "../lock-moved.ts";
+import { PAIR_PENDING_TABLE } from "../data.ts";
+import { type AdoptTargetHead, Lock, approvedHere, newcomerUnanswered, askPerson, asked, baseOf, beginsFor, beginsHere, bindsHere, boundHere, commitAdoptedRoot, leftAppsIn, leftIn, leftFirstIn, needsAppIn, deviceText, deviceVerifyCode, fold, held, inForceOf, live, lockSeen, movedHere, movedRootHeads, movedWorks, nameOf, offOwnLock, onBoundPerson, reboundIn, pairs, putOnBound, read, refusedAgain, safeMode, sayAdmit, signerKnown, signerLoading, signerOf, stateOf, stateWithOwn, unnote, view, withBound, notedRole, roleText } from "./lock.ts";
+import { allFoldedDevices, type Folded } from "../lock-moved.ts";
 import { BOX_KEY, type HandedVault, handoverForApproved, needsBoxForHandover, pairBoxCerts, previewHandoverVaults, takeHanded } from "./vault.ts";
 import type { Said } from "../lock-statements.ts";
+import { askedDone, letIn, requestedHere } from "./lock-newcomers.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -159,7 +161,7 @@ export function credentialOf(token: string, keys: unknown, ws: string, device: s
 /// A place's `joins`: the lock there has not heard of this person (made a member since it was turned on); `moved`: its
 /// chain moved to its people's own logs, where a web page is let in by an entry of its person's own log (`movedPlace`);
 /// `admit`, there, someone's first device: who is said a member, with the log of their own its hello brought.
-type Asking = { personal?: { subs: string[]; key: string; later?: true }; adoptRoot?: { ws: string; genesis: string; reqSub?: string; later?: true }; boxCerts?: Record<string, BoxCert>; device: string; name: string; email: string; kind: "app" | "web"; label: string; build: string; signKey: string | null; code: string; at: number; until: number; places: { ws: string; sub: string; account: string; joins?: boolean; moved?: true; admit?: Admit }[]; hidden: boolean; away: Deferred.Deferred<void> };
+type Asking = { personal?: { subs: string[]; key: string; later?: true }; adoptRoot?: { ws: string; genesis: string; reqSub?: string; later?: true }; boxCerts?: Record<string, BoxCert>; device: string; name: string; email: string; kind: "app" | "web"; label: string; build: string; signKey: string | null; code: string; at: number; until: number; places: { ws: string; sub: string; account: string; joins?: boolean; moved?: true; admit?: Admit }[]; hidden: boolean; proved?: boolean; away: Deferred.Deferred<void>; settled?: Deferred.Deferred<J>; kept?: { account: string; id: string } };
 
 const askings = new WeakMap<Inner, Map<string, Asking>>();
 const askingsOf = (inner: Inner) => {
@@ -367,7 +369,7 @@ export type Admit = { lock: string; role: string; email: string; again: boolean;
 const LATER_LOCK_PLACEHOLDER = "0".repeat(64);
 function admitOf(inner: Inner, ws: string, account: string, c: { sub: string; email: string }, hello: J, peer: string, later = false): Admit | null {
   if (c.sub === account || (!later && c.email === "")) return null;
-  const f = stateWithOwn(inner, ws, account, inner.adb.personal().entriesWithPending(account));
+  const f = stateWithOwn(inner, ws, account, inner.adb.personal().entries(account));
   const role = f.members.get(account)?.role;
   if (role !== "owner" && role !== "admin") return null;
   // Never silently replace a member already bound to a personal lock or already holding an app device on the roster.
@@ -716,9 +718,18 @@ export function serveTrusted(inner: Inner, peer: string, me: string, d: Duplex):
     all.set(peer, asking);
     told(inner);
     const session = pairSession(peer, me, where);
+    // (a v2 try under way: its key, the nonces and what the trusted MAC bound, till its confirmation comes)
+    let expectV2: { key: Uint8Array; nonce: string; tNonce: string; expiresAt: number; roots: string } | null = null;
+    // (the new device's nonces this connection: one said again is a replay, ended)
+    const nonces = new Set<string>();
+    const forgetV2 = () => {
+      expectV2?.key.fill(0);
+      expectV2 = null;
+    };
     yield* Effect.ensuring(
       Effect.gen(function* () {
-        yield* d.send({ t: "code", workspaces: where, ...(hasFallback ? { admitCheck: true } : {}), ...(adoptReq !== null ? { adoptRoot: true } : {}) });
+        // (`v: 2`: this device binds its MACs to the transcript, `src/pair.ts` wire v2, where the new device says so too)
+        yield* d.send({ t: "code", workspaces: where, v: PAIR_WIRE_V2, ...(hasFallback ? { admitCheck: true } : {}), ...(adoptReq !== null ? { adoptRoot: true } : {}) });
         let tries = 0;
         let expect: Uint8Array | null = null;
         const wrong = Effect.suspend(() => (tries >= PAIR_TRIES ? d.send({ t: "no", error: "tries" }) : d.send({ t: "wrong", left: PAIR_TRIES - tries })));
@@ -726,24 +737,57 @@ export function serveTrusted(inner: Inner, peer: string, me: string, d: Duplex):
           const next = yield* Effect.raceAllFirst([
             Effect.map(receive(), (m) => ({ m }) as const),
             Effect.as(Deferred.await(asking.away), { away: true } as const),
+            Effect.map(Deferred.await(settledOf(asking)), (settled) => ({ settled }) as const),
             Effect.as(Effect.sleep(Math.max(0, asking.until - inner.host.nowMs())), { late: true } as const),
           ]);
           if ("away" in next) return yield* d.send({ t: "no", error: "denied" });
+          // (its code proved here before, approved since from what was kept of it, `approvePending`: that approval said on
+          // this line as its own would be, never a refusal, so the new device still waiting on it is let in at once)
+          if ("settled" in next) return yield* d.send(next.settled);
           if ("late" in next) return yield* d.send({ t: "no", error: "late" });
           if (next.m === null || !isObject(next.m)) return;
           const m = next.m;
           if (m.t === "pake") {
             if (tries >= PAIR_TRIES) return yield* d.send({ t: "no", error: "tries" });
             tries++;
+            forgetV2();
+            expect = null;
             const p = pakeStart(asking.code, session, (b) => inner.host.randomBytes(b));
-            const keys = pakeKeys(p, unhex(str(m.y) ?? ""), "trusted");
-            if (keys === null) return yield* d.send({ t: "no", error: "bad_share" });
-            expect = keys.theirs;
             // (asked into the person's own locks: the root each is, which the new device takes a lock read elsewhere
             // by once its answer is lost, `recoverJoined`; it trusts it only once this MAC checks)
             const roots = asking.personal ? rootsOf(inner, asking.personal.subs) : null;
+            if (m.v === PAIR_WIRE_V2) {
+              if (!isPairNonce(m.nonce) || nonces.has(m.nonce)) return yield* d.send({ t: "no", error: "bad_share" });
+              nonces.add(m.nonce);
+              const key = pakeKeyV2(p, unhex(str(m.y) ?? ""), "trusted");
+              if (key === null) return yield* d.send({ t: "no", error: "bad_share" });
+              const tNonce = pairNonce((b) => inner.host.randomBytes(b));
+              const expiresAt = Math.floor(asking.until);
+              const rc = rootsCanon(roots);
+              expectV2 = { key, nonce: m.nonce, tNonce, expiresAt, roots: rc };
+              const mac = macTrustedV2(key, m.nonce, tNonce, expiresAt, rc);
+              yield* d.send({ t: "pake", y: hex(p.share), mac: hex(mac), v: PAIR_WIRE_V2, tNonce, expiresAt, ...(roots !== null ? { roots } : {}) });
+              continue;
+            }
+            const keys = pakeKeys(p, unhex(str(m.y) ?? ""), "trusted");
+            if (keys === null) return yield* d.send({ t: "no", error: "bad_share" });
+            expect = keys.theirs;
             yield* d.send({ t: "pake", y: hex(p.share), mac: hex(keys.mine), ...(roots !== null ? { roots } : {}) });
-          } else if (m.t === "confirm" && expect !== null && sameMac(expect, unhex(str(m.mac) ?? ""))) {
+          } else if (m.t === "confirm" && (expectV2 !== null || (expect !== null && sameMac(expect, unhex(str(m.mac) ?? ""))))) {
+            // Under v2 the new device's MAC is checked over all it said of itself (`joinCanon` of its hello and the
+            // `later` its confirmation carries) before any of it is taken here. A MAC that does not check is a wrong code.
+            if (expectV2 !== null) {
+              const e: { key: Uint8Array; nonce: string; tNonce: string; expiresAt: number; roots: string } = expectV2;
+              const join = joinCanon(joinFieldsOf(peer, hello.value, m.later));
+              const ok = m.v === PAIR_WIRE_V2 && sameMac(macNewV2(e.key, e.nonce, e.tNonce, e.expiresAt, e.roots, join), unhex(str(m.mac) ?? ""));
+              forgetV2();
+              if (!ok) {
+                yield* wrong;
+                if (tries >= PAIR_TRIES) return;
+                continue;
+              }
+            }
+            const laterOk = laterChecks(inner, asking, m.later, me);
             // A new device that waits for it (`waitAsk`) is told its person is asked here now: what follows may take
             // them a while (their phone found, unlocked), and it waits PAIR_ASK_MS for it rather than PAIR_PROVE_MS.
             const waitAsk = m.waitAsk === true;
@@ -752,20 +796,36 @@ export function serveTrusted(inner: Inner, peer: string, me: string, d: Duplex):
             const beat = waitAsk ? yield* Effect.forkChild(Effect.forever(Effect.andThen(Effect.sleep(PAIR_ASK_BEAT_MS), Effect.ignore(d.send({ t: "asking" }))))) : null; // timer: a heartbeat
             // (what it said of itself only now, the code proved: its key, name and box certificates, `personalAsked`;
             // or for a minimal fallback first-device hello, its personal log and device metadata, `admitLaterOf`)
-            if (asking.personal?.later === true && !laterOf(asking, m.later)) {
+            if (!laterOk) {
               if (beat !== null) yield* Fiber.interrupt(beat);
               return yield* d.send({ t: "no", error: "denied" });
             }
-            if (asking.places.some((p) => p.admit?.later === true) && !admitLaterOf(inner, asking, m.later)) {
+            // (kept before the person is asked, written down first: an approval their prompt or this app's end cuts off
+            // is offered again on this device's prompts, `pendingApprovals`, with no code typed again; offered only once
+            // this approval is over with something left (`proved`), never beside it: one asked for it meanwhile waits
+            // for this approval's answer, `approvingPending`)
+            asking.proved = false;
+            const keptRes = yield* Effect.result(keepPending(inner, asking));
+            const kept = keptRes._tag === "Success" ? keptRes.success : null;
+            if (keptRes._tag === "Failure") {
               if (beat !== null) yield* Fiber.interrupt(beat);
-              return yield* d.send({ t: "no", error: "denied" });
+              return yield* d.send({ t: "approved", workspaces: [], failed: [{ ws: asking.places[0]?.ws ?? (asking.personal ? personOf(asking.personal.subs[0]!) : ""), error: keptRes.failure.message }] });
             }
-            if (asking.adoptRoot?.later === true && !adoptRootLaterOf(inner, asking, m.later, me)) {
-              if (beat !== null) yield* Fiber.interrupt(beat);
-              return yield* d.send({ t: "no", error: "denied" });
-            }
-            const raw = yield* Effect.ensuring(approve(inner, asking, me), beat === null ? Effect.void : Fiber.interrupt(beat));
+            const going = kept === null ? null : goingOf(inner, kept.id);
+            const online = Effect.gen(function* () {
+              const raw = yield* Effect.ensuring(approve(inner, asking, me), beat === null ? Effect.void : Fiber.interrupt(beat));
+              const settled = yield* Effect.result(settlePending(inner, kept, raw));
+              return { raw, settled };
+            });
+            // An interrupted run must also release callers waiting on this id.
+            const { raw } = yield* Effect.onExit(online, (exit) => Effect.sync(() => {
+              if (going === null) return;
+              approvingPending.get(inner)?.delete(going.id);
+              Deferred.doneUnsafe(going.done, exit._tag === "Failure" ? exit : pendingAnswer(exit.value.raw, exit.value.settled));
+            }));
             const rawFailed = arr(raw.failed);
+            asking.proved = kept !== null && rawFailed.length > 0 && pendingOf(inner, kept.account).some((x) => x.id === kept.id && pendingRemaining(inner, x) !== null);
+            if (asking.proved) told(inner);
             // Nothing signed only because the person here did not get through the system's prompt (turned it down, or
             // the app not in front as it came up: a phone gone dark while the code was read off it): the code stays
             // good and that try is not counted, so the same code typed again once they are back signs it in.
@@ -775,24 +835,38 @@ export function serveTrusted(inner: Inner, peer: string, me: string, d: Duplex):
               expect = null;
               // (said in this device's words, as its other answers are: what to do on it, then to type the code again)
               const away = rawFailed.some((f) => f.code === "not_in_front");
-              yield* d.send({ t: "retry", left: PAIR_TRIES - tries, error: t(away ? "core-misc.lock.pairRetryAway" : "core-misc.lock.pairRetryCancelled") });
+              // (kept: to approve it on that device too, where; nothing kept (a root's confirmation): the code alone)
+              const said = asking.proved ? (away ? "core-misc.lock.pairRetryAwayKept" : "core-misc.lock.pairRetryCancelledKept") : (away ? "core-misc.lock.pairRetryAway" : "core-misc.lock.pairRetryCancelled");
+              yield* d.send({ t: "retry", left: PAIR_TRIES - tries, error: t(said) });
               continue;
             }
             return yield* d.send({ ...raw, failed: rawFailed.map((f) => ({ ws: f.ws, error: f.error })) });
           } else {
             expect = null;
+            forgetV2();
             yield* wrong;
             if (tries >= PAIR_TRIES) return;
           }
         }
       }),
       Effect.sync(() => {
+        forgetV2();
         if (all.get(peer) === asking) all.delete(peer);
         told(inner);
       }),
     );
   }));
 }
+
+/// What the new device said of itself only with its confirmation (`later`), taken into `a` as each part of what it asks
+/// needs (`laterOf`, `admitLaterOf`, `adoptRootLaterOf`): false where any refuses it.
+function laterChecks(inner: Inner, a: Asking, later: unknown, me: string): boolean {
+  if (a.personal?.later === true && !laterOf(a, later)) return false;
+  if (a.places.some((p) => p.admit?.later === true) && !admitLaterOf(inner, a, later)) return false;
+  if (a.adoptRoot?.later === true && !adoptRootLaterOf(inner, a, later, me)) return false;
+  return true;
+}
+
 
 /// What a new device that asked with its personal part to come later said of itself with its confirmation (`later`):
 /// taken into `a` (its key, name, signer and box certificates), as a hello says them. False where it said no key.
@@ -1039,8 +1113,6 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
     }
     const done: string[] = [];
     const failed: { ws: string; error: string; code: string }[] = [];
-    // (its entry pending in a lock, no station of it up: the first such row, which the answer carries)
-    let pending: unknown = null;
     const chains: Record<string, Entry[]> = {};
     let boxPriv: Uint8Array | null = null;
     const handed: HandedVault[] = [];
@@ -1076,7 +1148,6 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
         const added = yield* Effect.result(withBound(inner, sub, Effect.tap(add, () => putOnBound(inner, sub, { id: a.device, label: a.label, signKey: a.signKey }))));
         if (added._tag === "Success") chains[sub] = added.success;
         else failed.push({ ws: personOf(sub), error: added.failure.message, code: added.failure.code });
-        pending ??= inner.adb.personal().pendingShown(sub).find(({ item }) => item.state === "waiting" && item.entry.kind === "device" && get(item.entry.body, "key") === key)?.row ?? null;
       }
       const joinedSubs = Object.keys(chains);
       done.push(...joinedSubs.map(personOf));
@@ -1091,14 +1162,22 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
     // names it, its hello bringing its log.
     for (const p of a.places.filter((x) => x.admit !== undefined)) {
       const admit = p.admit!;
-      const guard = (f: Folded) => firstAdmitRefusal(inner, p.ws, f, p.sub, admit.email, admit.again);
+      // The role accepted at the code may be a day old. A newer view may veto it, never raise it.
+      const guard = (f: Folded) => {
+        const viewed = str(arr(get(view(inner, p.ws), "members")).find((m) => m?.sub === p.sub)?.role);
+        if (viewed === null || lower(admit.role, viewed) !== admit.role) {
+          return new CoreError("lock_changed", t("core-misc.lock.changedMeanwhile", { what: admit.email || nameOf(inner, p.ws) }));
+        }
+        return firstAdmitRefusal(inner, p.ws, f, p.sub, admit.email, admit.again);
+      };
       const said = yield* Effect.result(sayAdmit(inner, p.account, p.ws, admitSaid(p.sub, admit), admit.again ? admit.email : (a.email || a.name), guard));
       // (what this person noted as they added them here is used: it goes, `unnote`)
       if (said._tag === "Success") {
         done.push(p.ws);
         unnote(inner, p.ws, p.sub, admit.email);
+        // (a newcomer let in where the chain moved: their ask off the list, as below)
+        if (requestedHere(inner, p.ws, a.device)) letIn(inner, p.ws, p.account, a.device);
       } else failed.push({ ws: p.ws, error: said.failure.message, code: said.failure.code });
-      if (pending === null && said._tag === "Success" && isObject(said.success) && isObject(said.success.pending)) pending = said.success.pending;
     }
     // (and, moved nowhere, a web page of this person's own where the chain binds them to the lock of theirs pinned here:
     // that lock's `web` too, which lets it into every workspace that binds them at once, views/lock.ts `boundHere`)
@@ -1112,9 +1191,10 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
         if (put._tag === "Success") done.push(p.ws);
         else failed.push({ ws: p.ws, error: put.failure.message, code: put.failure.code });
       }
-      if (put._tag === "Success" && put.success !== null) pending ??= put.success.pending;
       const within = asked(inner);
       for (const p of moved) yield* within.wait(Effect.ignore(read(inner, p.ws), { log: "Unhandled", message: "pairing workspace read" }));
+    // (a newcomer let in by their people's logs: their ask off the list too, as below)
+    if (put._tag === "Success") for (const p of moved) if (requestedHere(inner, p.ws, a.device)) letIn(inner, p.ws, p.account, a.device);
     }
     const signedWs: string[] = [];
     for (const p of a.places) {
@@ -1130,8 +1210,9 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
       if (signed._tag === "Success") {
         done.push(p.ws);
         signedWs.push(p.ws);
+        // (a newcomer let in: their ask to be let in off the list its owners and admins see, views/lock-newcomers.ts)
+        if (requestedHere(inner, p.ws, a.device)) letIn(inner, p.ws, p.account, a.device);
       } else failed.push({ ws: p.ws, error: signed.failure.message, code: signed.failure.code });
-      if (pending === null && signed._tag === "Success" && isObject(signed.success) && isObject(signed.success.pending)) pending = signed.success.pending;
       yield* within.wait(Effect.ignore(read(inner, p.ws), { log: "Unhandled", message: "pairing workspace read" }));
     }
     if (signedWs.length > 0 && a.kind === "app" && a.signKey !== null && a.boxCerts) {
@@ -1145,7 +1226,7 @@ function approve(inner: Inner, a: Asking, me?: string): Effect.Effect<J> {
       }
     }
     boxPriv?.fill(0);
-    return { t: "approved", workspaces: done, failed, ...(a.personal ? { chains } : {}), ...(handed.length > 0 ? { vaults: handed } : {}), ...(pending !== null ? { pending } : {}) };
+    return { t: "approved", workspaces: done, failed, ...(a.personal ? { chains } : {}), ...(handed.length > 0 ? { vaults: handed } : {}) };
   });
 }
 
@@ -1206,12 +1287,332 @@ function boundTo(inner: Inner, subs: string[]): string[] {
   });
 }
 
-/// 14:05 前有效: when a code is too old, as the clock says it here.
+/// 14:05 前有效 (live 5m code) / 12月12日 14:05 前有效 (24h pending approval).
 const untilText = (inner: Inner, until: number) => t("core-misc.lock.pairUntil", { time: format.clock(until, inner.host.utcOffsetMin(until)) });
+const pendingUntilText = (inner: Inner, until: number) => t("core-misc.lock.pairUntil", { time: format.dateClock(until, inner.host.utcOffsetMin(until)) });
 
-function deny(inner: Inner, device: string): void {
-  const a = askingsOf(inner).get(device);
-  if (a) Deferred.doneUnsafe(a.away, Effect.void);
+function deny(inner: Inner, device: string): Effect.Effect<null, CoreError> {
+  return Effect.gen(function* () {
+    const a = askingsOf(inner).get(device);
+    if (!a) return null;
+    // The refusal is final only once the exact request on this connection is gone from disk.
+    if (a.kept !== undefined) yield* dismissPending(inner, a.kept.id, a.kept.account);
+    Deferred.doneUnsafe(a.away, Effect.void);
+    return null;
+  });
+}
+
+// ── approvals that did not finish (`pendingApprovals`) ──
+//
+// A new device whose code was proved here is kept, before the person is asked (`approve`), in the approving account's
+// own database (data.ts PAIR_PENDING_TABLE, `pair-pending-joins`): what it asked and what it said of itself, never the
+// code or the exchange's key. Approved whole, it goes at once. Its approval cut off (the person turned the system's
+// prompt down, the app not in front, a part refused, the app ended as it asked), it stays: this device's prompts offer it
+// (`lockPrompts` `pendingApprovals`), and only the person's press asks them again (`lockPrompt.approvePending`): nothing
+// asks them as the app starts or in the background. At most PENDING_MOST, each PENDING_MS; one approved meanwhile
+// elsewhere (on the person's own lock, its places let in) is no longer offered.
+
+/// How long an approval that did not finish is offered, and how many at most.
+export const PENDING_MS = 24 * 60 * 60_000;
+export const PENDING_MOST = 16;
+
+type Pending = {
+  id: string; account: string; device: string; name: string; email: string; kind: "app" | "web"; label: string; build: string; signKey: string | null;
+  personal?: { subs: string[]; key: string }; places: Asking["places"]; boxCerts?: Record<string, BoxCert>; created_at: number; expiresAt: number;
+};
+
+/// What is kept of one account; null when the stored document is malformed (never overwrite corrupt records).
+function readPending(inner: Inner, account: string): Pending[] | null {
+  const doc = inner.data.record(PAIR_PENDING_TABLE, account);
+  if (doc === undefined) return [];
+  if (!isObject(doc) || doc.v !== 1 || !Array.isArray(doc.items)) return null;
+  const items: unknown[] = doc.items;
+  return items.every((p): p is Pending => validPending(p, account)) ? items : null;
+}
+
+function validPending(p: unknown, account: string): p is Pending {
+  if (!isObject(p) || p.account !== account || (p.kind !== "app" && p.kind !== "web")) return false;
+  if (![p.id, p.device, p.name, p.email, p.label, p.build].every((v) => typeof v === "string")) return false;
+  if (p.signKey !== null && typeof p.signKey !== "string") return false;
+  if (!Number.isSafeInteger(p.created_at) || !Number.isSafeInteger(p.expiresAt)) return false;
+  if (p.boxCerts !== undefined && !isObject(p.boxCerts)) return false;
+  const own = p.personal;
+  if (own !== undefined && (!isObject(own) || typeof own.key !== "string" || !Array.isArray(own.subs) || !own.subs.every((s) => typeof s === "string"))) return false;
+  return Array.isArray(p.places) && p.places.every((x: unknown) => {
+    if (!isObject(x) || typeof x.ws !== "string" || typeof x.sub !== "string" || typeof x.account !== "string") return false;
+    if ((x.moved !== undefined && x.moved !== true) || (x.joins !== undefined && typeof x.joins !== "boolean")) return false;
+    const ad = x.admit;
+    return ad === undefined || (x.moved === true && isObject(ad) && typeof ad.lock === "string" && typeof ad.email === "string"
+      && typeof ad.again === "boolean" && typeof ad.role === "string" && RANKS.includes(ad.role));
+  });
+}
+
+/// What is kept of one account (none where it cannot be read as written).
+function pendingOf(inner: Inner, account: string): Pending[] {
+  return readPending(inner, account) ?? [];
+}
+
+/// Whether what is kept of `account` outlives the app: its database on disk and writable, never one kept in memory alone
+/// (its file not opened) nor read-only. Nothing is written where it would not: the write fails `storage` first.
+function pendingOnDisk(inner: Inner, account: string): Effect.Effect<void, CoreError> {
+  return inner.data.isPersistentDb(inner.data.db(account)) ? Effect.void : Effect.fail(new CoreError("storage", "account database is not on disk"));
+}
+
+function putPending(inner: Inner, account: string, items: Pending[]): Effect.Effect<void, CoreError> {
+  if (items.length === 0) inner.data.forgetRecord(PAIR_PENDING_TABLE, account);
+  else inner.data.put(PAIR_PENDING_TABLE, account, { v: 1, items });
+  // The cache has either committed or been restored when the writer answers.
+  return Effect.uninterruptible(Effect.ensuring(
+    Effect.mapError(inner.data.writtenDurableForAccount(account), (e) => new CoreError("storage", e.message)),
+    Effect.sync(() => told(inner)),
+  ));
+}
+
+/// Event-driven pruning of expired or already-admitted pending approvals across all accounts.
+/// Whether anything kept is to go (`prunePending`), read of what is kept alone.
+function pendingStaleAny(inner: Inner): boolean {
+  return inner.accounts.list().some((acc) => (readPending(inner, acc.sub) ?? []).some((p) => pendingRemaining(inner, p) !== p));
+}
+
+const pruneAsked = new WeakSet<Inner>();
+
+/// A write notifies the prompts after the transaction ends. Return whether one started.
+function prunePending(inner: Inner): boolean {
+  let writing = false;
+  for (const acc of inner.accounts.list()) {
+    const items = readPending(inner, acc.sub);
+    if (items === null || items.length === 0) continue;
+    // (each kept as what is left of it: a part let in since goes, the whole once nothing is left)
+    const left = items.map((p) => approvingPending.get(inner)?.has(p.id) ? p : pendingRemaining(inner, p));
+    if (left.some((x, i) => x !== items[i]) && inner.data.isPersistentDb(inner.data.db(acc.sub))) {
+      writing = true;
+      inner.runner.fork(Effect.ignore(putPending(inner, acc.sub, left.filter((x): x is Pending => x !== null))));
+    }
+  }
+  return writing;
+}
+
+export function personalChanged(inner: Inner): void {
+  if (!prunePending(inner)) told(inner);
+}
+
+/// What of `p` is still to be approved, as the locks held here say (`pendingRemaining`): the person's own locks it asked
+/// into that do not name it yet, and the places that do not let it in yet; null where nothing is (all let in) or it is
+/// too old. A part approved is never offered again, whatever was written of it (a write of its settling that failed).
+function pendingRemaining(inner: Inner, p: Pending): Pending | null {
+  const now = inner.host.nowMs();
+  if (now > p.expiresAt) return null;
+  if (p.personal === undefined && p.places.length === 0) return p;
+  const secs = Math.floor(now / 1000);
+  const personal = inner.adb.personal();
+  const subs = p.personal?.subs.filter((sub) => {
+    const chain = personal.chain(sub);
+    return !chain || chain.retired === true || chain.devices.get(p.personal!.key)?.id !== p.device;
+  }) ?? [];
+  const places = p.places.filter((place) => {
+    const h = held(inner, place.ws);
+    if (!h?.head) return true;
+    const f = stateOf(inner, place.ws, h.entries);
+    if (place.admit !== undefined && f.persons.get(place.sub) !== place.admit.lock) return true;
+    return !allFoldedDevices(f).some((d) => d.id === p.device && d.sub === place.sub && d.kind === p.kind
+      && (p.kind !== "app" || p.signKey === null || d.sign_key === p.signKey) && live(d, secs) !== undefined);
+  });
+  if (subs.length === 0 && places.length === 0) return null;
+  if (places.length === p.places.length && subs.length === (p.personal?.subs.length ?? 0)) return p;
+  const rest: Pending = { ...p, places };
+  if (p.personal !== undefined && subs.length > 0) rest.personal = { subs, key: p.personal.key };
+  else delete rest.personal;
+  return rest;
+}
+
+/// The oldest requests first. A live code offers a retry only once its approval has finished.
+function pendingShownOf(inner: Inner): Pending[] {
+  const live = askingsOf(inner);
+  return inner.accounts.list()
+    .flatMap((acc) => pendingOf(inner, acc.sub))
+    .map((p) => pendingRemaining(inner, p))
+    .filter((p): p is Pending => {
+      if (p === null) return false;
+      const la = live.get(p.device);
+      return la === undefined || la.proved === true;
+    })
+    .sort((a, b) => a.created_at - b.created_at);
+}
+
+/// The account whose database keeps what `a` asked: its first place's, else its first person's.
+const pendingAccount = (a: Asking): string | null => a.places[0]?.account ?? a.personal?.subs[0] ?? null;
+
+/// `a` kept, before its person is asked, durably committed to SQLite (a root's confirmation is not: it lets nobody in).
+/// The one kept before for the same device goes. Fails with `storage` if the existing document is corrupt or commit fails.
+function keepPending(inner: Inner, a: Asking): Effect.Effect<{ account: string; id: string } | null, CoreError> {
+  return Effect.gen(function* () {
+    const account = pendingAccount(a);
+    if (a.adoptRoot !== undefined || account === null || (a.personal === undefined && a.places.length === 0)) return null;
+    const existing = readPending(inner, account);
+    if (existing === null) return yield* Effect.fail(new CoreError("storage", "pending approvals record is unreadable"));
+    yield* pendingOnDisk(inner, account);
+    const b = new Uint8Array(8);
+    inner.host.randomBytes(b);
+    const now = inner.host.nowMs();
+    const p: Pending = {
+      id: hex(b), account, device: a.device, name: a.name, email: a.email, kind: a.kind, label: a.label, build: a.build, signKey: a.signKey,
+      ...(a.personal !== undefined ? { personal: { subs: [...a.personal.subs], key: a.personal.key } } : {}),
+      places: a.places.map((x) => ({ ...x })),
+      ...(a.boxCerts !== undefined ? { boxCerts: a.boxCerts } : {}),
+      created_at: Math.floor(now / 1000), expiresAt: Math.floor(now + PENDING_MS),
+    };
+    const kept = existing.filter((x) => x.device !== a.device).map((x) => pendingRemaining(inner, x)).filter((x): x is Pending => x !== null);
+    a.kept = { account, id: p.id };
+    yield* putPending(inner, account, [...kept, p].slice(-PENDING_MOST));
+    return { account, id: p.id };
+  });
+}
+
+/// What came of approving the one kept as `kept`: approved whole, it goes; else what was let in comes off it (where only
+/// the person's prompt stood in the way, nothing was).
+function settlePending(inner: Inner, kept: { account: string; id: string } | null, raw: J): Effect.Effect<void, CoreError> {
+  return Effect.gen(function* () {
+    if (kept === null) return;
+    const items = readPending(inner, kept.account);
+    if (items === null) return yield* Effect.fail(new CoreError("storage", "pending approvals record is unreadable"));
+    const p = items.find((x) => x.id === kept.id);
+    if (p === undefined) return;
+    yield* pendingOnDisk(inner, kept.account);
+    const failed = new Set(arr(raw.failed).map((f) => str(get(f, "ws")) ?? ""));
+    if (failed.size === 0) {
+      yield* putPending(inner, kept.account, items.filter((x) => x.id !== kept.id));
+    } else {
+      const subs = p.personal?.subs.filter((s) => failed.has(personOf(s))) ?? [];
+      const places = p.places.filter((x) => failed.has(x.ws));
+      const rest: Pending = { ...p, places, ...(p.personal !== undefined ? { personal: { subs, key: p.personal.key } } : {}) };
+      if (subs.length === 0) delete rest.personal;
+      yield* putPending(inner, kept.account, rest.places.length === 0 && rest.personal === undefined ? items.filter((x) => x.id !== kept.id) : items.map((x) => (x.id === kept.id ? rest : x)));
+    }
+  });
+}
+
+/// The same RPC answer whether the press started the approval or joined one already in progress.
+function pendingAnswer(raw: J, settled: Result.Result<void, CoreError>): Effect.Effect<unknown, CoreError> {
+  const workspaces = arr(raw.workspaces);
+  const failed = arr(raw.failed);
+  if (workspaces.length === 0 && failed.length > 0) return Effect.fail(new CoreError(str(failed[0].code) ?? "lock_refused", str(failed[0].error) ?? ""));
+  return Effect.succeed({
+    workspaces, failed: failed.map((f) => ({ ws: f.ws, error: f.error })),
+    ...(settled._tag === "Failure" ? { notKept: settled.failure.message } : {}),
+  });
+}
+
+/// The live line a kept approval's device still waits on, its approval to say there once it is approved here.
+function settledOf(a: Asking): Deferred.Deferred<J> {
+  if (a.settled === undefined) a.settled = Deferred.makeUnsafe<J>();
+  return a.settled;
+}
+
+/// `approvePending` calls under way, by id: one asked again meanwhile waits for the same answer, so the
+/// person's prompt and the signing run once whatever presses or pages ask it.
+const approvingPending = new WeakMap<Inner, Map<string, Deferred.Deferred<unknown, CoreError>>>();
+
+/// The approval of kept `id` begun now (`approvingPending`): its answer to settle, as one asked meanwhile waits for it.
+function goingOf(inner: Inner, id: string): { id: string; done: Deferred.Deferred<unknown, CoreError> } {
+  let going = approvingPending.get(inner);
+  if (going === undefined) approvingPending.set(inner, (going = new Map()));
+  const done = Deferred.makeUnsafe<unknown, CoreError>();
+  going.set(id, done);
+  return { id, done };
+}
+
+/// The `lockPrompts` topic's `pendingApprovals`.
+function pendingShown(inner: Inner): J[] {
+  return pendingShownOf(inner).map((p) => {
+    const joins = p.places.filter((x) => x.joins === true && x.admit === undefined).map((x) => nameOf(inner, x.ws));
+    const admits = p.places.flatMap((x) => (x.admit !== undefined ? [{ ws: x.ws, text: t("core-misc.lock.pairRole", { role: roleText(x.admit.role) }) }] : []));
+    const role = admits.length === 0 ? null : admits.length === 1 && p.places.length === 1 ? admits[0]!.text : admits.map((x) => t("core-misc.lock.inWorkspace", { name: nameOf(inner, x.ws), error: x.text })).join(t("core-misc.lock.listSep"));
+    const code = deviceVerifyCode(p.device);
+    const willSign = p.kind === "app" && p.signKey !== null;
+    const handoverVaults = willSign && p.boxCerts
+      ? previewHandoverVaults(inner, {
+          device: p.device,
+          subs: p.personal ? p.personal.subs : [],
+          workspaces: p.places.filter((x) => x.moved !== true && x.sub === x.account).map((x) => x.ws),
+          boxCerts: p.boxCerts,
+        })
+      : [];
+    return {
+      id: p.id, device: p.device, name: p.name, email: p.email, kind: p.kind, label: p.label,
+      deviceText: deviceText(p) + (joins.length > 0 ? t("core-misc.lock.pairJoins", { names: joins.join(t("core-misc.lock.listSep")) }) : ""),
+      ...(code ? { deviceCode: code } : {}),
+      ownRequest: (p.personal !== undefined || p.places.length > 0) && p.places.every((x) => x.sub === x.account),
+      willSign,
+      ...(handoverVaults.length > 0 ? { handoverVaults } : {}),
+      ...(role !== null ? { roleText: role } : {}),
+      workspaces: [...new Set([...(p.personal ? boundTo(inner, p.personal.subs) : []), ...p.places.map((x) => x.ws)])].map((ws) => {
+        const v = view(inner, ws);
+        return { id: ws, name: nameOf(inner, ws), emoji: str(get(v, "emoji")), icon: str(get(v, "icon")) };
+      }),
+      created_at: p.created_at, expiresAt: p.expiresAt, untilText: pendingUntilText(inner, p.expiresAt),
+    };
+  });
+}
+
+/// `lockPrompt.approvePending {id}`: the one kept approved as it was asked (the person asked now, on their press), then
+/// settled as an approval with its code is. Nothing let in: why, as the first refusal says.
+function approvePending(inner: Inner, id: string): Effect.Effect<unknown, CoreError> {
+  return Effect.suspend(() => {
+    // (one under way, here or as its code was typed, `serveTrusted`: its answer)
+    const already = approvingPending.get(inner)?.get(id);
+    if (already !== undefined) return Deferred.await(already);
+    prunePending(inner);
+    const p = pendingShownOf(inner).find((x) => x.id === id);
+    if (p === undefined) return Effect.fail(new CoreError("not_found", t("core-misc.lock.pendingGone")));
+    const { done } = goingOf(inner, id);
+    const run = Effect.gen(function* () {
+      const a: Asking = {
+        device: p.device, name: p.name, email: p.email, kind: p.kind, label: p.label, build: p.build, signKey: p.signKey, code: "",
+        at: p.created_at, until: p.expiresAt, places: p.places.map((x) => ({ ...x })), hidden: true, away: Deferred.makeUnsafe<void>(),
+        ...(p.personal !== undefined ? { personal: { subs: [...p.personal.subs], key: p.personal.key } } : {}),
+        ...(p.boxCerts !== undefined ? { boxCerts: p.boxCerts } : {}),
+      };
+      const raw = yield* approve(inner, a);
+      if (!inner.accounts.list().some((acc) => acc.sub === p.account)) return yield* Effect.fail(CoreError.signedOut(t("core-logic.accounts.signed_out")));
+      const failed = arr(raw.failed);
+      const workspaces = arr(raw.workspaces);
+      // (its device still on a line here, its code proved on it: told there as an approval with its code is)
+      if (workspaces.length > 0) {
+        const la = askingsOf(inner).get(p.device);
+        if (la?.proved === true && la.kept?.id === id) Deferred.doneUnsafe(settledOf(la), Effect.succeed({ ...raw, failed: failed.map((f) => ({ ws: f.ws, error: f.error })) }));
+      }
+      // (what is kept of it settled; one not written says so beside what was let in, never taken for nothing done:
+      // what it still names is dropped once the locks read name the device, `pendingRemaining`)
+      const settled = yield* Effect.result(settlePending(inner, { account: p.account, id: p.id }, raw));
+      return yield* pendingAnswer(raw, settled);
+    });
+    return Effect.onExit(run, (exit) => Effect.sync(() => {
+      approvingPending.get(inner)?.delete(id);
+      Deferred.doneUnsafe(done, exit);
+    }));
+  });
+}
+
+/// `lockPrompt.dismissPending {id}`: the one kept no longer offered; fails with `storage` if persistence fails.
+function dismissPending(inner: Inner, id: string, account?: string): Effect.Effect<null, CoreError> {
+  return Effect.gen(function* () {
+    // (each account's apart: another's record that cannot be read neither hides this one nor fails its dismissal)
+    let unreadable = false;
+    for (const acc of inner.accounts.list()) {
+      if (account !== undefined && acc.sub !== account) continue;
+      const items = readPending(inner, acc.sub);
+      if (items === null) {
+        unreadable = true;
+        continue;
+      }
+      if (!items.some((x) => x.id === id)) continue;
+      yield* pendingOnDisk(inner, acc.sub);
+      yield* putPending(inner, acc.sub, items.filter((x) => x.id !== id));
+      return null;
+    }
+    if (unreadable) return yield* Effect.fail(new CoreError("storage", "pending approvals record is unreadable"));
+    return null;
+  });
 }
 
 /// Its prompt closed: no longer shown, the code good until it is typed, turned away, or too old. Asked again (a new
@@ -1230,7 +1631,9 @@ function hide(inner: Inner, device: string): void {
 /// device in); `roots`: asked into its person's own locks, the root of each as it said it once it proved the code
 /// (`rootsOf`), by which a lock read elsewhere is taken where its answer is lost (`recoverJoined`).
 /// The first field names the workspace of a checked first admission, through its final reply.
-export type Met = { id: string; d: Duplex; workspaces: string[]; first?: string; until?: number; confirmed?: boolean; roots?: Record<string, string> };
+/// `retried`: the code proved on this line, the person there not through their prompt (`retry`): an approval it says
+/// later, from what it kept of that proof (`approvePending`), is taken as this try's (`keep`, `approvedOf`).
+export type Met = { id: string; d: Duplex; workspaces: string[]; requested?: readonly string[]; first?: string; until?: number; confirmed?: boolean; roots?: Record<string, string>; rootsKept?: boolean; hello?: J; v2?: boolean; retried?: boolean };
 /// This device's try: how far it got, the trusted devices showing a code.
 /// `lost`: a trusted device that showed a code ended since, others still showing theirs (the code typed may be its).
 /// `approvedIn`, once `done`: the workspaces it was signed in to (of those it waited in, the others still wait).
@@ -1351,7 +1754,11 @@ function finishLooking(inner: Inner, y: Trying): void {
   else if (y.lastEnds) {
     y.state = "failed";
     y.error = endedText(y.lastEnds);
-  } else y.state = "none";
+  } else {
+    y.state = "none";
+    // (none open: a newcomer's owners and admins told they wait, views/lock.ts `newcomerUnanswered`)
+    for (const ws of y.workspaces) if (!isPerson(ws)) newcomerUnanswered(inner, ws);
+  }
   changed(inner, y);
 }
 
@@ -1965,7 +2372,10 @@ function dial(inner: Inner, y: Trying, id: string, relays: string[], hello: J): 
           d.close();
           return true;
         }
-        keep(inner, y, id, d, wsList, first ?? undefined);
+        const met = keep(inner, y, id, d, wsList, first ?? undefined);
+        // (what it said of itself, which a v2 confirmation binds, and whether that device takes v2: `tryOne`)
+        met.hello = hello;
+        if (answer.value.v === PAIR_WIRE_V2) met.v2 = true;
         return true;
       }),
       Effect.sync(() => {
@@ -2004,7 +2414,7 @@ export function keep(inner: Inner, y: Trying, id: string, raw: Duplex, workspace
       raw.close();
     },
   };
-  const m: Met = { id, d, workspaces, first, until: inner.host.nowMs() + PAIR_WAIT_MS };
+  const m: Met = { id, d, workspaces, requested: y.workspaces, first, until: inner.host.nowMs() + PAIR_WAIT_MS };
   // Whether it is still one of this try's, nothing being checked with it now: what it says then is said to nobody.
   const idle = () => tryings.get(inner) === y && y.met.get(id) === m && y.state !== "checking";
   const end = (why: CoreError) => {
@@ -2037,6 +2447,12 @@ export function keep(inner: Inner, y: Trying, id: string, raw: Duplex, workspace
         if ("closed" in next) return;
         const msg = next.msg;
         if ((msg === null || (isObject(msg) && msg.t === "no")) && idle()) return end(ended(msg));
+        // (the code proved on this line before, approved there since from what it kept, no code being checked now:
+        // taken as this try's approval, `approvedLate`)
+        if (isObject(msg) && msg.t === "approved" && m.retried === true && idle()) {
+          if (yield* approvedLate(inner, y, m, msg)) return;
+          continue;
+        }
         Queue.offerUnsafe(heard, msg);
         if (msg === null) return;
       }
@@ -2050,6 +2466,33 @@ export function keep(inner: Inner, y: Trying, id: string, raw: Duplex, workspace
     ),
   );
   return m;
+}
+
+/// An approval a trusted device said with no code being checked (`keep`): one whose code was proved on that line before,
+/// approved there since from what it kept (`approvePending`), taken as `prove` takes one, the try done.
+function approvedLate(inner: Inner, y: Trying, m: Met, a: Record<string, unknown>): Effect.Effect<boolean> {
+  return Effect.gen(function* () {
+    // (of nowhere it asked in, or of nothing: no approval, ignored, the line still heard)
+    const took = yield* Effect.result(approvedOf(m, a, y.adoptRoot?.ws, y.later));
+    if (took._tag === "Failure" || tryings.get(inner) !== y) return false;
+    const approved = took.success.approved;
+    const approvedWs = arr(get(approved, "workspaces")).filter((w): w is string => typeof w === "string");
+    y.state = "checking";
+    changed(inner, y);
+    const applied = yield* Effect.result(approvedNow(inner, y, m.id, approvedWs, get(approved, "chains"), get(approved, "vaults"), get(approved, "wsRoots")));
+    if (tryings.get(inner) !== y) return true;
+    drop(y);
+    if (applied._tag === "Failure") {
+      y.state = "failed";
+      y.error = applied.failure.message;
+    } else {
+      y.state = "done";
+      y.approvedIn = approvedWs;
+      for (const w of approvedWs) askedDone(inner, w, inner.workspaces.owner(w));
+    }
+    changed(inner, y);
+    return true;
+  });
 }
 
 /// `lock.pairCode`: the code typed proved to each trusted device showing one; the one it was signs this device in.
@@ -2080,7 +2523,7 @@ function prove(inner: Inner, typed: string): Effect.Effect<unknown, CoreError> {
         changed(inner, y);
       }
     };
-    const attempt = (m: Met) => Effect.result(tryOne(inner, m, base, code, proveUntil, onAsking, y.later, y.adoptRoot?.ws));
+    const attempt = (m: Met) => Effect.result(tryOne(inner, m, base, code, proveUntil, onAsking, y.later, y.adoptRoot?.ws, y.elsewhere));
     const tryAll = (ms: Met[]) =>
       Effect.gen(function* () {
         const tried: (readonly [Met, Effect.Success<ReturnType<typeof attempt>>])[] = [];
@@ -2133,6 +2576,10 @@ function prove(inner: Inner, typed: string): Effect.Effect<unknown, CoreError> {
     // signed it in all the same, its answer lost on the way back (its line gone, its app put away as it answered;
     // 2026-11-04 a phone signed a web page in and the page said the code was wrong). The locks as they are kept say.
     if (approved === null && ends.length > 0 && y.adoptRoot === undefined) approved = yield* signedAnyway(inner, y, base, results);
+    // (not found yet, a device that took the code having said the root of the person's own lock it is asked into and
+    // gone after the confirmation: that device may sign this one on still, its person not through their prompt there,
+    // and this device takes it as it comes, personal-lock.ts `noteJoinRoot`; said so, not to ask again)
+    const signLater = approved === null && results.some(([m, r]) => m.confirmed === true && m.rootsKept === true && r._tag === "Failure" && r.failure.code === "pair_gone");
     if (approved !== null) {
       const approvedWs = arr(get(approved, "workspaces")).filter((w): w is string => typeof w === "string");
       const applied = yield* Effect.result(approvedNow(inner, y, approvedBy, approvedWs, get(approved, "chains"), get(approved, "vaults"), get(approved, "wsRoots")));
@@ -2149,6 +2596,8 @@ function prove(inner: Inner, typed: string): Effect.Effect<unknown, CoreError> {
       } else if (applied._tag === "Failure") {
         return yield* Effect.fail(applied.failure);
       }
+      // (taken in here: its ask to be let in, said to the cloud as a newcomer's, taken off; views/lock-newcomers.ts)
+      for (const w of approvedWs) askedDone(inner, w, inner.workspaces.owner(w));
     } else if (checked.some((m) => y.met.get(m.id) === m)) {
       y.state = "wrong";
       y.left = left;
@@ -2171,10 +2620,10 @@ function prove(inner: Inner, typed: string): Effect.Effect<unknown, CoreError> {
       delete y.error;
     } else {
       y.state = "failed";
-      y.error = endedText(ends);
+      y.error = signLater ? t("core-misc.lock.pairSignLater") : endedText(ends);
     }
     changed(inner, y);
-    if (approved === null) return yield* Effect.fail(y.state === "wrong" ? new CoreError("pair_wrong", y.error ?? "") : new CoreError("pair_ended", endedText(ends)));
+    if (approved === null) return yield* Effect.fail(y.state === "wrong" ? new CoreError("pair_wrong", y.error ?? "") : new CoreError("pair_ended", signLater ? t("core-misc.lock.pairSignLater") : endedText(ends)));
     return approved;
   });
 }
@@ -2350,22 +2799,50 @@ function ended(answer: unknown): CoreError {
 /// person did not get through its prompt, the code still good there (`retry`): why, to say.
 /// `later`: what this device says of itself only to one that proved it knows the code, with the confirmation
 /// (`personalBegin`'s `elsewhere`).
-export function tryOne(inner: Inner, m: Met, base: string, code: string, proveUntil = Infinity, onAsking?: () => void, later?: J, adoptWs?: string): Effect.Effect<{ approved: J } | { left: number; retryError?: string }, CoreError> {
+export function tryOne(inner: Inner, m: Met, base: string, code: string, proveUntil = Infinity, onAsking?: () => void, later?: J, adoptWs?: string, elsewhereSub?: string): Effect.Effect<{ approved: J } | { left: number; retryError?: string }, CoreError> {
   return Effect.gen(function* () {
     const p = pakeStart(code, pairSession(base, m.id, m.workspaces), (b) => inner.host.randomBytes(b));
+    // (a fresh nonce each try: a confirmation of an earlier one never checks)
+    const nonce = pairNonce((b) => inner.host.randomBytes(b));
     // (no answer in time is taken as its end: `ended(null)`)
     const until = Math.min(inner.host.nowMs() + PAIR_PROVE_MS, proveUntil);
     const next = (most: number) =>
       Effect.suspend(() => Effect.map(Effect.timeoutOption(m.d.next(), Math.max(0, Math.min(most, until - inner.host.nowMs()))), (o) => (o._tag === "Some" ? o.value : null))); // timer: a deadline
-    yield* m.d.send({ t: "pake", y: hex(p.share) });
+    yield* m.d.send(m.v2 === true ? { t: "pake", y: hex(p.share), nonce, v: PAIR_WIRE_V2 } : { t: "pake", y: hex(p.share) });
     const r = yield* next(PAIR_REPLY_MS);
+    // (approved meanwhile from what that device kept of the code proved on this line before: taken, `retried`)
+    if (isObject(r) && r.t === "approved" && m.retried === true) return yield* approvedOf(m, r, adoptWs, later);
     if (!isObject(r) || r.t !== "pake") return yield* Effect.fail(ended(r));
-    const keys = pakeKeys(p, unhex(str(r.y) ?? ""), "new");
-    if (keys !== null && sameMac(keys.theirs, unhex(str(r.mac) ?? ""))) {
-      yield* m.d.send({ t: "confirm", mac: hex(keys.mine), waitAsk: true, ...(later !== undefined ? { later } : {}) });
+    // Under v2 (that device said so on its code, this one on its try) its MAC binds the nonces, when its code is too old
+    // and the roots it says; this one's binds those and what it says of itself (`joinCanon`). A v2 try answered as v1
+    // is taken as a wrong code (`src/pair.ts` wire v2).
+    let mine: Uint8Array | null = null;
+    if (m.v2 === true) {
+      const key = pakeKeyV2(p, unhex(str(r.y) ?? ""), "new");
+      const tNonce = r.tNonce;
+      const expiresAt = r.expiresAt;
+      const said = r.roots === undefined ? null : isObject(r.roots) ? (r.roots as Record<string, string>) : undefined;
+      if (key !== null && r.v === PAIR_WIRE_V2 && isPairNonce(tNonce) && typeof expiresAt === "number" && Number.isSafeInteger(expiresAt) && said !== undefined && Object.values(said ?? {}).every((x) => typeof x === "string")) {
+        const rc = rootsCanon(said);
+        if (sameMac(macTrustedV2(key, nonce, tNonce, expiresAt, rc), unhex(str(r.mac) ?? ""))) {
+          mine = macNewV2(key, nonce, tNonce, expiresAt, rc, joinCanon(joinFieldsOf(base, m.hello, later)));
+        }
+      }
+      key?.fill(0);
+    } else {
+      const keys = pakeKeys(p, unhex(str(r.y) ?? ""), "new");
+      if (keys !== null && sameMac(keys.theirs, unhex(str(r.mac) ?? ""))) mine = keys.mine;
+    }
+    if (mine !== null) {
       // (the roots of the person's own locks it said: taken only now, from a device that proved it knows the code, on
-      // the connection to the device the lock names by that id)
+      // the connection to the device the lock names by that id; kept before the confirmation goes, as that device may
+      // sign this one on after this try ends, personal-lock.ts `noteJoinRoot`: one not kept, no confirmation sent)
       const roots = m.first === undefined ? rootsSaid(r.roots) : null;
+      if (roots !== null) {
+        const personal = inner.adb.personal();
+        for (const [sub, root] of Object.entries(roots)) if (m.workspaces.includes(personOf(sub)) && (yield* personal.noteJoinRoot(sub, root, m.id, elsewhereSub === sub))) m.rootsKept = true;
+      }
+      yield* m.d.send({ t: "confirm", mac: hex(mine), waitAsk: true, ...(m.v2 === true ? { v: PAIR_WIRE_V2 } : {}), ...(later !== undefined ? { later } : {}) });
       if (roots !== null) m.roots = roots;
       m.confirmed = true;
       let a = yield* next(PAIR_PROVE_MS);
@@ -2376,24 +2853,13 @@ export function tryOne(inner: Inner, m: Met, base: string, code: string, proveUn
         onAsking?.();
         a = yield* Effect.map(Effect.timeoutOption(m.d.next(), Math.max(0, Math.min(PAIR_ASK_QUIET_MS, askedUntil - inner.host.nowMs()))), (o) => (o._tag === "Some" ? o.value : null)); // timer: a deadline
       }
-      if (isObject(a) && a.t === "approved") {
-        if (adoptWs !== undefined) {
-          const workspaces = arr(a.workspaces);
-          if (!workspaces.includes(adoptWs)) return yield* Effect.fail(unsigned(a));
-          return { approved: a };
-        }
-        if (m.first === undefined) return arr(a.workspaces).length > 0 ? { approved: a } : yield* Effect.fail(unsigned(a));
-        const workspaces = arr(a.workspaces);
-        if (!workspaces.includes(m.first)) return yield* Effect.fail(unsigned(a));
-        // The pending row has no workspace field. Keep it when the reply names only the requested workspace.
-        const pending = workspaces.length === 1 && get(a.pending, "state") === "waiting" ? a.pending : undefined;
-        return { approved: { t: "approved", workspaces: [m.first], vaults: arr(a.vaults).filter((v) => get(v, "ws") === m.first), ...(pending === undefined ? {} : { pending }) } };
-      }
+      if (isObject(a) && a.t === "approved") return yield* approvedOf(m, a, adoptWs, later);
       if (isObject(a) && a.t === "retry" && typeof a.left === "number" && a.left > 0) {
         // (nothing signed there: what was noted of this try's confirmation goes, so a code typed wrong next is not taken
-        // for one it may have signed, `signedAnyway`)
+        // for one it may have signed, `signedAnyway`; an approval it says later from what it kept is taken, `retried`)
         delete m.confirmed;
         delete m.roots;
+        m.retried = true;
         return { left: a.left, ...(typeof a.error === "string" && a.error !== "" ? { retryError: a.error } : {}) };
       }
       return yield* Effect.fail(ended(a));
@@ -2402,6 +2868,41 @@ export function tryOne(inner: Inner, m: Met, base: string, code: string, proveUn
     const w = yield* next(PAIR_PROVE_MS);
     if (isObject(w) && w.t === "wrong" && typeof w.left === "number" && w.left > 0) return { left: w.left };
     return yield* Effect.fail(ended(w));
+  });
+}
+
+/// A trusted device's approval as this try takes it (`tryOne`): of the workspace whose root it confirms, or of the one a
+/// first device asked into alone; else whatever it let this device into, none being no approval.
+function approvedOf(m: Met, a: Record<string, unknown>, adoptWs?: string, later?: J): Effect.Effect<{ approved: J }, CoreError> {
+  return Effect.suspend(() => {
+    const workspaces = arr(a.workspaces);
+    if (adoptWs !== undefined) {
+      if (!workspaces.includes(adoptWs)) return Effect.fail(unsigned(a));
+      return Effect.succeed({ approved: { t: "approved", workspaces: [adoptWs], wsRoots: a.wsRoots, failed: arr(a.failed) } });
+    }
+    if (m.first === undefined) {
+      // A carried member can ask for their own lock in the hello or confirmation while requesting only a workspace.
+      // As in pair_sanitize_approved, the trusted device must also have named it with the code.
+      const askedSubs = [m.hello, later].flatMap((h) => arr(get(get(h, "personal"), "subs")).filter((s): s is string => typeof s === "string"));
+      const inn = [...new Set(workspaces.filter((w): w is string =>
+        typeof w === "string"
+        && m.workspaces.includes(w)
+        && (m.requested === undefined || m.requested.includes(w) || (isPerson(w) && askedSubs.includes(w.slice("person:".length))))
+      ))];
+      if (inn.length === 0) return Effect.fail(unsigned(a));
+      const personal = inn.some((w) => w.startsWith("person:"));
+      const vaults = arr(a.vaults).filter((v) => {
+        const ws = str(get(v, "ws"));
+        return ws !== null && (inn.includes(ws) || (personal && [m.hello, later].some((h) => isObject(get(get(h, "boxCerts"), ws)))));
+      });
+      const approved = { ...a, workspaces: inn, ...(a.vaults !== undefined ? { vaults } : {}) } as J;
+      if (!personal) delete approved.chains;
+      return Effect.succeed({ approved });
+    }
+    if (!workspaces.includes(m.first)) return Effect.fail(unsigned(a));
+    // The pending row has no workspace field. Keep it when the reply names only the requested workspace.
+    const pending = workspaces.length === 1 && get(a.pending, "state") === "waiting" ? a.pending : undefined;
+    return Effect.succeed({ approved: { t: "approved", workspaces: [m.first], vaults: arr(a.vaults).filter((v) => get(v, "ws") === m.first), ...(pending === undefined ? {} : { pending }) } });
   });
 }
 
@@ -2565,10 +3066,25 @@ function cancel(inner: Inner): void {
 export function install(_inner: Inner): void {
   hooks.lockPair = served;
   pairs.shown = shown;
+  pairs.pending = (inner) => {
+    // (what is kept past its time, or let in since, goes from the database as the prompts are read (the app opened,
+    // brought back, a lock moved), in a turn of its own after this read: never written while a view is made)
+    if (!pruneAsked.has(inner) && pendingStaleAny(inner)) {
+      pruneAsked.add(inner);
+      inner.runner.fork(Effect.sync(() => {
+        pruneAsked.delete(inner);
+        prunePending(inner);
+      }));
+    }
+    return pendingShown(inner);
+  };
+  pairs.approvePending = approvePending;
+  pairs.dismissPending = dismissPending;
   pairs.mine = mine;
   pairs.deny = deny;
   pairs.hide = hide;
   pairs.moved = (inner, ws) => {
+    prunePending(inner);
     const y = tryings.get(inner);
     y?.lockMoved?.(ws);
     y?.lockSigned?.(ws);

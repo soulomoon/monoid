@@ -165,6 +165,14 @@ export function pickProbeTargets(
 
 export const healthPath = (data: string) => join(data, "run", "health.json");
 
+/// As this process takes the station over: health.json said again once the process before is gone (`gone`,
+/// Previous's). In a handover the file may for a while be missing or still the process before's last word; once that
+/// one has ended, this process's next write that succeeds puts its own in place whole. (`gone` that ends at
+/// PREVIOUS_LIMIT_MS with the one before still there is put right by the next write after it ends.)
+export function takingOver(gone: Promise<void>, say: () => void): void {
+  void gone.then(say);
+}
+
 /// Written whole: to a file of this process's own beside it, then renamed into place (a reader never sees half of it),
 /// waiting out a Windows lock on it (`stillfail status` reading it, a scanner); its own file gone when that fails.
 export async function writeHealth(data: string, health: Health, opts?: RenameRetry): Promise<void> {

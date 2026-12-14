@@ -23,6 +23,7 @@ import { wall } from "../ops/fibers.ts";
 import { unreadableDirAsync } from "../ops/files.ts";
 import { TooBig, zipFolder } from "./zip.ts";
 import { type Lang, tr } from "../ops/i18n.ts";
+import { type NoticeCode, code as noticeCode, quote } from "../ops/notice-code.ts";
 import { type Fs, type Grant, type Protected, direct, protectedTopSoon, realOf } from "./fs.ts";
 import type { ConfigFile } from "../ops/config.ts";
 
@@ -53,10 +54,13 @@ export class DriveError extends Error {
   /// For `permission`: still.fail Helper may not open that protected folder yet (its grant, the folder), and what became
   /// of its window asking for it on that Mac (Protected.ask).
   need?: { grant: Grant; top: string; window: "up" | "closed" | "none" };
-  constructor(code: Code, message: string, have?: number) {
+  /// The code of the words, for a refusal a client says in its own language (none: its words alone).
+  readonly errorCode?: NoticeCode;
+  constructor(code: Code, message: string, have?: number, errorCode?: NoticeCode) {
     super(message);
     this.code = code;
     this.have = have;
+    if (errorCode !== undefined) this.errorCode = errorCode;
   }
 }
 
@@ -570,7 +574,7 @@ export class Drive {
       const a = await this.place(root, from, anywhere);
       const b = await this.place(root, to, anywhere);
       if (a.parts.length === 0 || b.parts.length === 0) throw new DriveError("invalid_request", "the root itself is not renamed");
-      if (within(b.entry, a.entry) && key(b.entry) !== key(a.entry)) throw new DriveError("invalid_request", "a folder cannot go into itself");
+      if (within(b.entry, a.entry) && key(b.entry) !== key(a.entry)) throw new DriveError("invalid_request", "a folder cannot go into itself", undefined, noticeCode("station.refused.drive.intoItself"));
       // Both ends one way: through still.fail Helper, told both roots, when either is in a folder only it may open.
       const fs = a.fs.helper || b.fs.helper ? this.deps.files!.fs({ roots: [...new Set([a.scope, b.scope])], protect: await this.protectedNow() }) : direct;
       try {
@@ -758,7 +762,7 @@ export class Drive {
   /// Whether `path` may be a root: there, a folder, none of the station's own data.
   async checkRoot(path: string): Promise<string> {
     const about = (e: DriveError) => ((e.about = path), e);
-    if (!platform.paths.rooted(path)) throw about(new DriveError("invalid_request", "not an absolute path"));
+    if (!platform.paths.rooted(path)) throw about(new DriveError("invalid_request", "not an absolute path", undefined, noticeCode("station.refused.drive.rootNotAbsolute", { path: quote(path) })));
     const clean = platform.paths.clean(path);
     const { fs } = await this.#fs([{ path: clean, top: clean }]);
     const s = await this.#run(() => fs.stat(clean)).catch((e) => {

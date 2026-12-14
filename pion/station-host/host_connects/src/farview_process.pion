@@ -2,6 +2,7 @@ import "browser_proto"
 import "host_runtime"
 import "proc"
 import "station_sys"
+import "host_upkeep"
 
 extern "C" fn hc_sleep_ms(ms : Int) -> Unit
 extern "C" fn hc_farview_child_exited(pid : Int, block : Int) -> Int
@@ -57,6 +58,7 @@ fn spawn_farview_worker(
   new_tabs : Bool = true,
   window : Option[FarviewWindow] = None,
   retain : Option[AtomicInt] = None,
+  data : String = "",
 ) -> Result[browser_proto::FarviewHostFile, String] {
   let profile_dir = chat_dir + "/profile"
   if !fs_mkdir_p(w, profile_dir) || !fs_mkdir_p(w, tab_dir) {
@@ -65,6 +67,11 @@ fn spawn_farview_worker(
   let host_json_path = tab_dir + "/host.json"
   let _ = fs_remove(w, host_json_path)
   let actual_pid = AtomicInt::new(0)
+  // (its start's marker where it went in the agents' cgroup scope, and whether it was published: farview_scoped)
+  let marker_box : Mutex[Array[String]] = Mutex::new([""])
+  let published = AtomicInt::new(0)
+  // (its start's deadline, set before the thread that spawns it: no host is spawned past it, again as before neither)
+  let stop_at = clock_monotonic_us() + startup_timeout_ms.to_int64()*1000L
   spawn(s, fn() -> Unit {
     let env : Map[String, String] = Map::new()
     env.set("FV_STATE_DIR", tab_dir)
@@ -91,26 +98,28 @@ fn spawn_farview_worker(
         }
         Ok(())
       })
-    } else if let Ok(child) = station_sys::proc_spawn(0L,station_sys::SpawnOptions::{
-      program:bin,args:["--tab","0",url],env:Some(farview_child_env(env)),cwd:tab_dir,
-      new_pgid:true,strip_malloc_space_efficient:false,pipe_stdin:false,pipe_stdout:false,pipe_stderr:false,
-    }) {
-      actual_pid.store(child.pid)
-      wait_farview_child(w,child,tok,retain)
+    } else {
+      let plain = station_sys::SpawnOptions::{
+        program:bin,args:["--tab","0",url],env:Some(farview_child_env(env)),cwd:tab_dir,
+        new_pgid:true,strip_malloc_space_efficient:false,pipe_stdin:false,pipe_stdout:false,pipe_stderr:false,
+      }
+      farview_scoped(w,data,tab_dir,plain,tok,stopping,stop_at,retain,actual_pid,marker_box,published)
     }
     exited.store(1)
     let _ = done.send(true)
   })
   // Wait for child to publish host.json with its real listening agent port.
-  let start = clock_monotonic_us()
-  let stop_at = start + startup_timeout_ms.to_int64()*1000L
   while clock_monotonic_us() < stop_at && !host_runtime::cancelled(tok) && !host_runtime::cancelled(stopping) {
     if exited.load() != 0 {
       return Err("farview child exited before publishing host.json")
     }
     match station_sys::read_file_under_nofollow_capped(tab_dir,"host.json",16384L) {
       Ok(raw) => match browser_proto::FarviewHostFile::from_json(raw.to_string().trim()) {
-        Ok(hf) if valid_host_file(hf) && hf.pid == actual_pid.load() => return Ok(hf)
+        Ok(hf) if valid_host_file(hf) && hf.pid == actual_pid.load() => {
+          published.store(1)
+          marker_box.with_lock(fn(m : Array[String]) -> Unit { if m[0] != "" { host_upkeep::agent_scope_marker_drop(m[0]) } })
+          return Ok(hf)
+        }
         _ => ()
       }
       Err(_) => ()
@@ -134,4 +143,44 @@ fn FarviewTabProc::wait_ended(self : FarviewTabProc) -> Result[Unit,String] {
     Ok(Some(true)) => Ok(())
     _ => Err("Farview's host did not stop in time")
   }
+}
+
+// Farview's host spawned (in the agents' cgroup scope where there is one, its marker in the tab's directory: host_upkeep
+// agent_scope.pion) and waited for; one in a scope that ended before it published host.json, its scope's shell never
+// having run, spawned again as before, once, unless cancelled or past its start's deadline `stop_at` (monotonic us).
+fn farview_scoped(w : World, data : String, tab_dir : String, plain : station_sys::SpawnOptions, tok : host_runtime::CancelToken, stopping : host_runtime::CancelToken, stop_at : Int64, retain : Option[AtomicInt], actual_pid : AtomicInt, marker_box : Mutex[Array[String]], published : AtomicInt) -> Unit {
+  let scoped = if data == "" { None } else { host_upkeep::agent_scoped_sys(w,data,tab_dir,"farview",plain) }
+  let (first,marker) = match scoped { Some(sc) => sc; None => (plain,"") }
+  marker_box.with_lock(fn(m : Array[String]) -> Unit { m[0] = marker })
+  let spawned = station_sys::proc_spawn(0L,first)
+  match spawned {
+    Ok(child) => { actual_pid.store(child.pid); wait_farview_child(w,child,tok,retain) }
+    Err(_) => ()
+  }
+  if marker == "" { return }
+  let child_box : Array[station_sys::ChildProcess] = []
+  farview_again(marker,published.load() != 0,stop_at,stopping,tok,
+    fn() -> Bool {
+      match station_sys::proc_spawn(0L,plain) {
+        Ok(child) => { actual_pid.store(child.pid); child_box.push(child); true }
+        Err(_) => false
+      }
+    },
+    fn() -> Unit { host_upkeep::agent_scope_fell_back(w,"farview",match spawned { Err(e) => e; Ok(_) => "ended before it ran" }) },
+    fn() -> Unit { for child in child_box { wait_farview_child(w,child,tok,retain) } })
+}
+
+// After a start in a scope (its marker `marker`) ended: the marker dropped, and only where it was not published, its
+// scope's shell never ran, and its start was neither given up nor past `stop_at` (asked last, right before the spawn), it
+// is spawned again as before (`spawn_plain`, false where it could not be) at once, then the station's scope is let go
+// (`fell_back`, which logs) and the one spawned waited for (`wait_plain`). One given up or run out is none of these: its
+// marker missing says nothing of the scope.
+fn farview_again(marker : String, published : Bool, stop_at : Int64, stopping : host_runtime::CancelToken, tok : host_runtime::CancelToken, spawn_plain : () -> Bool, fell_back : () -> Unit, wait_plain : () -> Unit) -> Unit {
+  let missing = !published && host_upkeep::agent_scope_marker_missing(marker)
+  host_upkeep::agent_scope_marker_drop(marker)
+  if !missing { return }
+  if clock_monotonic_us() >= stop_at || host_runtime::cancelled(stopping) || host_runtime::cancelled(tok) { return }
+  let spawned = spawn_plain()
+  fell_back()
+  if spawned { wait_plain() }
 }

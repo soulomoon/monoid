@@ -5,9 +5,11 @@ import "host_mesh"
 import "station_cli"
 import "upkeep_routes_wire"
 import "station_common"
+import "station_ops"
 
 extern "C" fn upkeep_private_dir(parent : Ptr, size : Ptr) -> Ptr
 extern "C" fn upkeep_download(url : Ptr, dest : Ptr, limit : Int64, sha : Ptr, connect_to : Ptr, wake : Int, timeout_ms : Int) -> Int
+extern "C" fn upkeep_download_status(url : Ptr, dest : Ptr, limit : Int64, sha : Ptr, connect_to : Ptr, wake : Int, timeout_ms : Int, status_out : Ptr) -> Int
 extern "C" fn rmdir(path : Ptr) -> Int
 
 fn staging_dir(w : World) -> Result[String,String] {
@@ -50,24 +52,58 @@ pub struct ReleaseSource {
 }
 
 pub fn ReleaseSource::feed(self : ReleaseSource, w : World, token : host_runtime::CancelToken) -> Result[base_codec::Json,String] {
-  let name = match self.channel { "stable" => "station"; "beta" => "station-beta"; _ => return Err("unknown station channel") }
-  let dir = staging_dir(w)?
+  match self.feed_coded(w,token) {
+    Ok(j) => Ok(j)
+    Err((e,_)) => Err(e)
+  }
+}
+
+// The feed, with its refusal code (`update.feedStatus`, `update.feedUnreachable`, `update.feedInvalid`) while keeping
+// the legacy error text unchanged; local/cancel/IO failures stay uncoded.
+fn ReleaseSource::feed_coded(self : ReleaseSource, w : World, token : host_runtime::CancelToken) -> Result[base_codec::Json,(String,Option[base_codec::Json])] {
+  let name = match self.channel { "stable" => "station"; "beta" => "station-beta"; _ => return Err(("unknown station channel",None)) }
+  let dir = match staging_dir(w) { Ok(d) => d; Err(e) => return Err((e,None)) }
   let path = dir + "/feed.json"
   let url = self.origin + "/releases/" + name + ".json"
-  let text = match download(w,token,self.entry,url,path,16777216L,"",15000) {
-    Ok(_) => fs_read(w,path)
-    Err(e) => Err(e)
+  let connect_to = match host_mesh::connect_to_for(self.entry,url) {
+    Ok(c) => c
+    Err(e) => {
+      let _ = rmdir(dir.as_cstr())
+      return Err((e,None))
+    }
+  }
+  let wake = host_runtime::subscribe(token)
+  if wake < 0 {
+    let _ = rmdir(dir.as_cstr())
+    return Err(("cannot subscribe to release cancellation",None))
+  }
+  let status_ptr = ptr_alloc(4L)
+  ptr_write_i32(status_ptr,0L,0)
+  let rc = if host_runtime::cancelled(token) { 0 } else { upkeep_download_status(url.as_cstr(),path.as_cstr(),16777216L,"".as_cstr(),connect_to.as_cstr(),wake,15000,status_ptr) }
+  let http_status = ptr_read_i32(status_ptr,0L)
+  ptr_free(status_ptr)
+  host_runtime::unsubscribe(w,token,wake)
+  let text : Result[String,(String,Option[base_codec::Json])] = if host_runtime::cancelled(token) {
+    Err(("release request cancelled",None))
+  } else if rc == 1 {
+    match fs_read(w,path) { Ok(t) => Ok(t); Err(e) => Err((e,None)) }
+  } else if http_status > 0 {
+    Err(("release download failed or did not match its signed size and SHA-256",Some(station_ops::notice_code("station.refused.update.feedStatus",args=[("status",base_codec::json_int(http_status))]))))
+  } else if rc == -1 {
+    Err(("release download failed or did not match its signed size and SHA-256",Some(station_ops::notice_code("station.refused.update.feedUnreachable"))))
+  } else {
+    Err(("release download failed or did not match its signed size and SHA-256",None))
   }
   let _ = fs_remove(w,path)
   let _ = rmdir(dir.as_cstr())
-  match base_codec::json_parse(text?) {
+  match base_codec::json_parse(match text { Ok(t) => t; Err(e) => return Err(e) }) {
     Ok(j) => Ok(j)
-    Err(_) => Err("invalid station release feed")
+    Err(_) => Err(("invalid station release feed",Some(station_ops::notice_code("station.refused.update.feedInvalid"))))
   }
 }
 
 pub fn check_release(w : World, source : ReleaseSource, token : host_runtime::CancelToken) -> Result[station_cli::SignedRelease,String] {
-  station_cli::verify_feed(source.feed(w,token)?,source.trusted)
+  station_cli::verify_feed(source.feed(w,token)?,source.trusted,verify_fn=Some(host_mesh::verify_release_signature))
 }
 
 // A plan can only be built from an older, signed entry for this exact machine.
@@ -84,25 +120,34 @@ pub struct BackPlan {
 }
 
 pub fn plan_back(w : World, source : ReleaseSource, token : host_runtime::CancelToken, app : String, version : String, lang : String) -> Result[BackPlan,String] {
-  if fs_exists(w,app + "/OVERRIDE") { return Err("remove the local OVERRIDE before rolling back") }
-  if lang != "en" && lang != "zh" { return Err("unknown installer language") }
-  let current = match station_cli::version_build(Some("0.1." + fs_read(w,app + "/BUILD")?.trim())) {
-    Some(b) => b
-    None => return Err("cannot determine the running station build")
+  match plan_back_coded(w,source,token,app,version,lang) {
+    Ok(p) => Ok(p)
+    Err((e,_)) => Err(e)
   }
-  let feed = source.feed(w,token)?
-  let (releases,_) = station_cli::earlier_in(feed,source.trusted)
+}
+
+// `plan_back`, a refusal with its code where it has one: a local OVERRIDE (`update.localOverride`, which Node does not
+// refuse: it goes back as it is) and a feed that is no JSON (`update.feedInvalid`).
+pub fn plan_back_coded(w : World, source : ReleaseSource, token : host_runtime::CancelToken, app : String, version : String, lang : String) -> Result[BackPlan,(String,Option[base_codec::Json])] {
+  if fs_exists(w,app + "/OVERRIDE") { return Err(("remove the local OVERRIDE before rolling back",Some(station_ops::notice_code("station.refused.update.localOverride")))) }
+  if lang != "en" && lang != "zh" { return Err(("unknown installer language",None)) }
+  let current = match station_cli::version_build(Some("0.1." + (match fs_read(w,app + "/BUILD") { Ok(t) => t; Err(e) => return Err((e,None)) }).trim())) {
+    Some(b) => b
+    None => return Err(("cannot determine the running station build",None))
+  }
+  let feed = source.feed_coded(w,token)?
+  let (releases,_) = station_cli::earlier_in(feed,source.trusted,verify_fn=Some(host_mesh::verify_release_signature))
   for release in releases {
     if release.version != version { continue }
-    if release.build >= current { return Err("target must be older than the running station") }
-    let build = station_cli::expected_build(release,Some(source.platform))?
+    if release.build >= current { return Err(("target must be older than the running station",None)) }
+    let build = match station_cli::expected_build(release,Some(source.platform)) { Ok(b) => b; Err(e) => return Err((e,None)) }
     let script = app + "/bin/install." + lang + ".sh"
-    if !fs_exists(w,script) { return Err("this release lacks the bundled installer") }
+    if !fs_exists(w,script) { return Err(("this release lacks the bundled installer",None)) }
     let url = source.origin + "/releases/station/archive/" + source.channel + "/" +
     release.build.to_string() + "-" + build.sha256 + "-" + source.platform + ".tar.gz"
     return Ok(BackPlan::{ app:app,current:current,feed:feed,source:source, build:build, url:url, script:script, lang:lang, version:version })
   }
-  Err("no signed earlier release matches the requested version")
+  Err(("no signed earlier release matches the requested version",None))
 }
 
 pub fn take_archive(w : World, plan : BackPlan, token : host_runtime::CancelToken) -> Result[String,String] {

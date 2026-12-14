@@ -1,9 +1,26 @@
 import "base_codec"
 import "crypto"
+import "host_native"
 import "station_common"
 import "station_rules_bridge"
 import "station_vault"
 import "vault"
+
+fn wipe_bytes(b : Bytes) -> Unit {
+  for i in 0..<b.length() {
+    b[i] = 0 as Byte
+  }
+}
+
+fn non_zero_bytes(b : Bytes) -> Bool {
+  let mut nz = false
+  for i in 0..<b.length() {
+    if (b[i].to_int() & 0xFF) != 0 {
+      nz = true
+    }
+  }
+  nz
+}
 
 fn open_sealed_bytes(private_key : Bytes, aad : String, encoded : String) -> Result[Bytes, GrantError] {
   let bad = GrantError::Refused(409, "the sealed payload does not open")
@@ -11,47 +28,190 @@ fn open_sealed_bytes(private_key : Bytes, aad : String, encoded : String) -> Res
     Some(b) => b
     None => return Err(bad)
   }
-  if raw.length() < 48 { return Err(bad) }
-  let ephemeral = raw.slice(0, 32)
-  let public_key = match crypto::x25519_public_key(private_key) {
-    Ok(b) => b
-    _ => return Err(bad)
+  if private_key.length() == 32 {
+    if raw.length() < 48 { return Err(bad) }
+    let ephemeral = raw.slice(0, 32)
+    let public_key = match crypto::x25519_public_key(private_key) {
+      Ok(b) => b
+      _ => return Err(bad)
+    }
+    let shared = match crypto::x25519(private_key, ephemeral) {
+      Ok(b) => b
+      _ => return Err(bad)
+    }
+    if !non_zero_bytes(shared) {
+      wipe_bytes(shared)
+      return Err(bad)
+    }
+    let salt = station_common::bytes_concat_all([ephemeral, public_key])
+    let key = match crypto::hkdf_sha256(salt, shared, "stillfail-vault-seal/1".to_bytes(), 32) {
+      Ok(b) => b
+      _ => {
+        wipe_bytes(shared)
+        return Err(bad)
+      }
+    }
+    wipe_bytes(shared)
+    let out = match crypto::chacha20_poly1305_open(key, Bytes::new(12), aad.to_bytes(), raw.slice(32, raw.length())) {
+      Ok(b) => Ok(b)
+      _ => Err(bad)
+    }
+    wipe_bytes(key)
+    return out
   }
-  let shared = match crypto::x25519(private_key, ephemeral) {
-    Ok(b) => b
-    _ => return Err(bad)
+  if private_key.length() == 96 {
+    if raw.length() < 1136 { return Err(bad) }
+    let ephemeral = raw.slice(0, 32)
+    let kem_ct = raw.slice(32, 1120)
+    let ct_tag = raw.slice(1120, raw.length())
+    let x_priv = private_key.slice(0, 32)
+    let kem_seed = private_key.slice(32, 96)
+    let my_x_pub = match crypto::x25519_public_key(x_priv) {
+      Ok(b) => b
+      _ => {
+        wipe_bytes(x_priv)
+        wipe_bytes(kem_seed)
+        return Err(bad)
+      }
+    }
+    let my_kem_ek = match host_native::mlkem768_public(kem_seed) {
+      Ok(b) => b
+      _ => {
+        wipe_bytes(x_priv)
+        wipe_bytes(kem_seed)
+        return Err(bad)
+      }
+    }
+    let x_shared = match crypto::x25519(x_priv, ephemeral) {
+      Ok(b) => b
+      _ => {
+        wipe_bytes(x_priv)
+        wipe_bytes(kem_seed)
+        return Err(bad)
+      }
+    }
+    wipe_bytes(x_priv)
+    if !non_zero_bytes(x_shared) {
+      wipe_bytes(x_shared)
+      wipe_bytes(kem_seed)
+      return Err(bad)
+    }
+    let kem_ss = match host_native::mlkem768_decapsulate(kem_seed, kem_ct) {
+      Ok(b) => {
+        wipe_bytes(kem_seed)
+        b
+      }
+      _ => {
+        wipe_bytes(kem_seed)
+        wipe_bytes(x_shared)
+        return Err(bad)
+      }
+    }
+    let ikm = station_common::bytes_concat_all([kem_ss, x_shared])
+    wipe_bytes(kem_ss)
+    wipe_bytes(x_shared)
+    let salt = station_common::bytes_concat_all([ephemeral, my_x_pub, kem_ct, my_kem_ek])
+    let key = match crypto::hkdf_sha256(salt, ikm, "stillfail-vault-seal/1/x25519-mlkem768".to_bytes(), 32) {
+      Ok(b) => b
+      _ => {
+        wipe_bytes(ikm)
+        return Err(bad)
+      }
+    }
+    wipe_bytes(ikm)
+    let out = match crypto::chacha20_poly1305_open(key, Bytes::new(12), aad.to_bytes(), ct_tag) {
+      Ok(b) => Ok(b)
+      _ => Err(bad)
+    }
+    wipe_bytes(key)
+    return out
   }
-  let salt = station_common::bytes_concat_all([ephemeral, public_key])
-  let key = match crypto::hkdf_sha256(salt, shared, "stillfail-vault-seal/1".to_bytes(), 32) {
-    Ok(b) => b
-    _ => return Err(bad)
-  }
-  match crypto::chacha20_poly1305_open(key, Bytes::new(12), aad.to_bytes(), raw.slice(32, raw.length())) {
-    Ok(b) => Ok(b)
-    _ => Err(bad)
-  }
+  Err(bad)
 }
 
 fn seal_to_box(box_str : String, aad : String, plain : Bytes) -> Result[String, GrantError] {
   let bad = GrantError::Refused(400, "invalid recipient device box key")
-  if !box_str.starts_with("x25519:") { return Err(bad) }
-  let rec_pub = match crypto::hex_to_bytes(box_str.slice(7, box_str.length())) {
-    Some(b) if b.length() == 32 => b
-    _ => return Err(bad)
+  let (rec_pub, kem_ek_opt) = match station_vault::parse_box_key(box_str) {
+    Some(pair) => pair
+    None => return Err(bad)
   }
+  if !station_vault::is_canonical_x25519(rec_pub) { return Err(bad) }
   let eph_priv = match entropy(32) { Ok(b) => b; Err(_) => return Err(Storage) }
-  let eph_pub = match crypto::x25519_public_key(eph_priv) { Ok(b) => b; Err(_) => return Err(Storage) }
-  let shared = match crypto::x25519(eph_priv, rec_pub) { Ok(b) => b; Err(_) => return Err(bad) }
-  let salt = station_common::bytes_concat_all([eph_pub, rec_pub])
-  let key = match crypto::hkdf_sha256(salt, shared, "stillfail-vault-seal/1".to_bytes(), 32) {
+  let eph_pub = match crypto::x25519_public_key(eph_priv) {
     Ok(b) => b
-    Err(_) => return Err(Storage)
+    Err(_) => {
+      wipe_bytes(eph_priv)
+      return Err(Storage)
+    }
   }
-  let ct = match crypto::chacha20_poly1305_seal(key, Bytes::new(12), aad.to_bytes(), plain) {
+  let shared = match crypto::x25519(eph_priv, rec_pub) {
     Ok(b) => b
-    Err(_) => return Err(Storage)
+    Err(_) => {
+      wipe_bytes(eph_priv)
+      return Err(bad)
+    }
   }
-  Ok(base_codec::base64url_encode(station_common::bytes_concat_all([eph_pub, ct])))
+  wipe_bytes(eph_priv)
+  if !non_zero_bytes(shared) {
+    wipe_bytes(shared)
+    return Err(bad)
+  }
+  match kem_ek_opt {
+    None => {
+      let salt = station_common::bytes_concat_all([eph_pub, rec_pub])
+      let key = match crypto::hkdf_sha256(salt, shared, "stillfail-vault-seal/1".to_bytes(), 32) {
+        Ok(b) => b
+        Err(_) => {
+          wipe_bytes(shared)
+          return Err(Storage)
+        }
+      }
+      wipe_bytes(shared)
+      let ct = match crypto::chacha20_poly1305_seal(key, Bytes::new(12), aad.to_bytes(), plain) {
+        Ok(b) => b
+        Err(_) => {
+          wipe_bytes(key)
+          return Err(Storage)
+        }
+      }
+      wipe_bytes(key)
+      Ok(base_codec::base64url_encode(station_common::bytes_concat_all([eph_pub, ct])))
+    }
+    Some(rec_ek) => {
+      if !station_vault::is_valid_mlkem768_ek_encoding(rec_ek) {
+        wipe_bytes(shared)
+        return Err(bad)
+      }
+      let (kem_ct, kem_ss) = match host_native::mlkem768_encapsulate(rec_ek) {
+        Ok(pair) => pair
+        Err(_) => {
+          wipe_bytes(shared)
+          return Err(bad)
+        }
+      }
+      let ikm = station_common::bytes_concat_all([kem_ss, shared])
+      wipe_bytes(kem_ss)
+      wipe_bytes(shared)
+      let salt = station_common::bytes_concat_all([eph_pub, rec_pub, kem_ct, rec_ek])
+      let key = match crypto::hkdf_sha256(salt, ikm, "stillfail-vault-seal/1/x25519-mlkem768".to_bytes(), 32) {
+        Ok(b) => b
+        Err(_) => {
+          wipe_bytes(ikm)
+          return Err(Storage)
+        }
+      }
+      wipe_bytes(ikm)
+      let ct = match crypto::chacha20_poly1305_seal(key, Bytes::new(12), aad.to_bytes(), plain) {
+        Ok(b) => b
+        Err(_) => {
+          wipe_bytes(key)
+          return Err(Storage)
+        }
+      }
+      wipe_bytes(key)
+      Ok(base_codec::base64url_encode(station_common::bytes_concat_all([eph_pub, kem_ct, ct])))
+    }
+  }
 }
 
 fn open_secret(private_key : Bytes, g : base_codec::Json) -> Result[station_vault::VaultSecret, GrantError] {

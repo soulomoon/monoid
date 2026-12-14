@@ -48,15 +48,11 @@ fn ClientCore::call_chat_said_mine(self : ClientCore, id : Int64, params : base_
     Err(e) => return Some(e)
   }
   let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
-  self.said_mine_step(id, st, th, before, ceiling, self.account_epoch, ws, self.auth.workspace_auth_gen(ws))
+  self.said_mine_step(id, st, th, before, ceiling, self.account_epoch, ws, self.auth.workspace_auth_gen(ws), self.entry_walk(st))
 }
 
 /// What is held answered (`views.ts` `saidMine`) and its ceiling.
-fn ClientCore::said_mine_held(self : ClientCore, st : String, th : Int, before : Option[Int], ceiling : Option[Int]) -> base_codec::Json {
-  let (_, of, whole) = self.chat_held(st, th)
-  let top = match ceiling { Some(c) => c; None => of }
-  let numbers = self.entry_numbers(st, th)
-  let low = present::said_low(numbers, top, whole)
+fn ClientCore::said_mine_held(self : ClientCore, st : String, th : Int, before : Option[Int], of : Int, top : Int, start : Option[Int]) -> base_codec::Json {
   let outbox = match store::get_outbox(self.db, st, th) {
     sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
       base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => xs
@@ -65,8 +61,9 @@ fn ClientCore::said_mine_held(self : ClientCore, st : String, th : Int, before :
     _ => []
   }
   let (viewer, slack_users) = self.page_viewer(st)
+  let low = start.unwrap_or(1)
   let up_to = if of > top { of } else { top }
-  let metas = if top > 0 { self.outline_people_cached(st, th, up_to) } else { [] }
+  let metas = if start.is_some() && top > 0 { self.outline_people_cached(st, th, up_to) } else { [] }
   let candidates : Array[Int] = []
   for m in metas {
     let beyond = match before { Some(b) => m.seq >= b; None => false }
@@ -160,17 +157,39 @@ fn ClientCore::said_mine_held(self : ClientCore, st : String, th : Int, before :
 }
 
 /// One step of `chatSaidMine`'s loop: answered now (`Some`), or after one more page is brought (`None`).
-fn ClientCore::said_mine_step(self : ClientCore, id : Int64, st : String, th : Int, before : Option[Int], ceiling : Option[Int], epoch : Int64, ws : String, gen : Int) -> Option[protocol::CoreEvent] {
-  if self.account_epoch != epoch || !self.can_read_station(st) || self.auth.workspace_auth_gen(ws) != gen {
+fn ClientCore::said_mine_step(self : ClientCore, id : Int64, st : String, th : Int, before : Option[Int], ceiling : Option[Int], epoch : Int64, ws : String, gen : Int, walk : EntryWalk) -> Option[protocol::CoreEvent] {
+  if !self.entry_current(st, walk) || self.account_epoch != epoch || !self.can_read_station(st) || self.auth.workspace_auth_gen(ws) != gen {
     return Some(protocol::CoreEvent::Err(id, self.gate_err()))
   }
   if ws.length() > 0 && self.membership.has_pending_auth_confirm(ws) {
     return Some(protocol::CoreEvent::Err(id, ClientCore::pending_confirm_err()))
   }
-  let got = self.said_mine_held(st, th, before, ceiling)
-  let top = match present::cj_num(got, "ceiling") { Some(c) => c.to_int(); None => 0 }
+  let last = self.entry_last(st, th, walk)
+  let held = self.entry_top(st, th, walk)
+  let high = held.unwrap_or(-1)
+  let of = if high > last.unwrap_or(0) { high } else { last.unwrap_or(0) }
+  let top = ceiling.unwrap_or(of)
+  let stamp = self.db.table_generation("entry")
+  let mut page : Option[EntryGap] = None
+  let mut failed = held.is_none() || last.is_none()
+  let low : Option[Int] = if failed {
+    None
+  } else {
+    match self.said_suffix(st, th, top, high, of, walk) {
+      GapSuffix::Found(n, below) => {
+        if top == high && of == high { page = Some(entry_missing(n, below, SAID_PAGE, false)) }
+        Some(n)
+      }
+      GapSuffix::Missing => None
+      GapSuffix::More => return self.entry_resume(fn() -> Option[protocol::CoreEvent] {
+        self.said_mine_step(id, st, th, before, ceiling, epoch, ws, gen, walk)
+      })
+      GapSuffix::Failed => { failed = true; None }
+    }
+  }
+  let got = self.said_mine_held(st, th, before, of, top, low)
   let items = present::cj_arr(got, "items")
-  let first = present::cj_true(got, "first")
+  let first = low.is_some() && present::cj_true(got, "first")
   let answer = fn(waiting : Bool) -> protocol::CoreEvent {
     let fs : Array[(String, base_codec::Json)] = [
       ("items", base_codec::json_arr(items)),
@@ -185,34 +204,67 @@ fn ClientCore::said_mine_step(self : ClientCore, id : Int64, st : String, th : I
   if items.length() > 0 || first {
     return Some(answer(false))
   }
-  // (what is older than the log holds whole read onto the device, a page at a time, while its station answers)
-  let numbers = self.entry_numbers(st, th)
-  let page = match present::said_next_page(numbers, store::history_thread_last(self.db, st, th), SAID_PAGE) {
-    Some(q) => q
-    None => return Some(answer(true))
+  if failed || self.station_down(st) { return Some(answer(true)) }
+  let waiting = answer(true)
+  // Reuse a gap only at the current maximum, in this turn. Latest and After
+  // need no descent. A different ceiling leaves the highest gap to another turn.
+  if stamp == self.db.table_generation("entry") && (page.is_some() || high < of || high < 0) {
+    return self.said_bring_page(id, st, th, before, top, epoch, ws, gen, walk, waiting, planned=page)
   }
-  if self.station_down(st) {
-    return Some(answer(true))
-  }
-  let had = numbers.length()
-  self.read_entries_page_k(st, th, "/threads/" + th.to_string() + "/entries" + page, fn(r : Result[Unit, protocol::CoreError]) -> Unit {
-    let came = match r {
-      Ok(_) => self.entry_numbers(st, th).length() > had
-      Err(_) => false
+  self.entry_resume(fn() -> Option[protocol::CoreEvent] {
+    self.said_bring_page(id, st, th, before, top, epoch, ws, gen, walk, waiting)
+  })
+}
+
+/// Only consecutive positive keys protect a message from an unseen edit.
+/// A ceiling above the log is complete only when the whole log is held.
+fn ClientCore::said_suffix(self : ClientCore, st : String, th : Int, top : Int, high : Int, of : Int, walk : EntryWalk) -> GapSuffix {
+  if !self.entry_current(st, walk) { return GapSuffix::Failed }
+  if top <= 0 { return GapSuffix::Found(1, None) }
+  if high < 0 || (top > high && of > high) { return GapSuffix::Missing }
+  match self.entry_span_cached(st, th) {
+    Some(Some((lo, hi, count))) if count > 0 && hi == high && lo >= 0 && hi - lo == count - 1 => {
+      let low = if lo == 0 { 1 } else { lo }
+      if top < low || (top > high && low > 1) { return GapSuffix::Missing }
+      return GapSuffix::Found(low, None)
     }
-    let ev = if came {
-      self.said_mine_step(id, st, th, before, Some(top), epoch, ws, gen)
-    } else if self.account_epoch != epoch || !self.can_read_station(st) || self.auth.workspace_auth_gen(ws) != gen {
+    _ => ()
+  }
+  if top <= high { return self.entry_suffix(st, th, top, walk) }
+  match self.entry_suffix(st, th, high, walk) {
+    GapSuffix::Found(low, _) => if low == 1 { GapSuffix::Found(1, None) } else { GapSuffix::Missing }
+    other => other
+  }
+}
+
+/// The page still comes from the highest gap of the log, even while reading a lower ceiling.
+fn ClientCore::said_bring_page(self : ClientCore, id : Int64, st : String, th : Int, before : Option[Int], top : Int, epoch : Int64, ws : String, gen : Int, walk : EntryWalk, waiting : protocol::CoreEvent, planned : Option[EntryGap] = None) -> Option[protocol::CoreEvent] {
+  let refused = fn() -> Option[protocol::CoreEvent] {
+    if !self.entry_current(st, walk) || self.account_epoch != epoch || !self.can_read_station(st) || self.auth.workspace_auth_gen(ws) != gen {
       Some(protocol::CoreEvent::Err(id, self.gate_err()))
     } else if ws.length() > 0 && self.membership.has_pending_auth_confirm(ws) {
       Some(protocol::CoreEvent::Err(id, ClientCore::pending_confirm_err()))
-    } else {
-      Some(answer(true))
+    } else { None }
+  }
+  match refused() { Some(e) => return Some(e); None => () }
+  if self.station_down(st) { return Some(waiting) }
+  let last = match self.entry_last(st, th, walk) { Some(n) => n; None => return Some(waiting) }
+  let next = match planned { Some(p) => p; None => self.entry_next(st, th, last, SAID_PAGE, walk) }
+  let read = match next {
+    EntryGap::Page(r) => r
+    EntryGap::More => return self.entry_resume(fn() -> Option[protocol::CoreEvent] {
+      self.said_bring_page(id, st, th, before, top, epoch, ws, gen, walk, waiting)
+    })
+    _ => return Some(waiting)
+  }
+  let _ = self.read_entries_page_k(st, th, entries_path(th, read), fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+    let ev = match refused() {
+      Some(e) => Some(e)
+      None => if r is Ok(_) && self.entry_progress(st, th, read) {
+        self.said_mine_step(id, st, th, before, Some(top), epoch, ws, gen, walk)
+      } else { Some(waiting) }
     }
-    match ev {
-      Some(e) => self.reply_later(e)
-      None => ()
-    }
+    match ev { Some(e) => self.reply_later(e); None => () }
   })
   None
 }

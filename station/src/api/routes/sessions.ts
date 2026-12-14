@@ -15,6 +15,7 @@ import { poster, wanted as wantedPoster } from "../../drive/posters.ts";
 import { withLock, workspaceFile } from "../../sessions/archive.ts";
 import { roomOfSoon } from "../../sessions/footprint.ts";
 import { clean, samePath, within } from "../../ops/paths.ts";
+import { sessionUploadSearchDirs } from "../../sessions/uploads-dir.ts";
 import { readAt } from "../../drive/fs.ts";
 import { runtimeKind } from "../../agents/runtime.ts";
 import { skillsForRuntime, skillsForSession } from "../../sessions/skills.ts";
@@ -46,11 +47,17 @@ async function uploaded(tools: Tools, r: Request, key: string, name: string): Pr
   const row = tools.store?.getSession(key) ?? null;
   if (row === null) return unknownSession(key);
   const notFound = () => fileNotFound();
-  const uploads = clean(join(row.workspace, "uploads"));
   const base = name.split(/[/\\]/).at(-1) ?? "";
+  if (base === "") return notFound();
+  const searchDirs = tools.data !== undefined ? sessionUploadSearchDirs(tools.data, key, row.workspace) : [clean(join(row.workspace, "uploads"))];
+  for (const uploads of searchDirs) {
+    const path = clean(`${uploads}/${base}`);
+    if (!within(path, uploads) || samePath(path, uploads)) continue;
+    if ((await stat(path).catch(() => null))?.isFile()) return { contentType: mime(path), file: path };
+  }
+  const uploads = clean(join(row.workspace, "uploads"));
   const path = clean(`${uploads}/${base}`);
-  if (base === "" || !within(path, uploads) || samePath(path, uploads)) return notFound();
-  if ((await stat(path).catch(() => null))?.isFile()) return { contentType: mime(path), file: path };
+  if (!within(path, uploads) || samePath(path, uploads)) return notFound();
   // Packed with its archived workspace: the route reads it out of the archive (sessions/archive.ts), under its lock.
   const room = tools.data === undefined ? null : await roomOfSoon(tools.data, row.workspace);
   if (room === null || !(await stat(join(room, "workspace.tar.zst")).then(() => true, () => false))) return notFound();
@@ -96,7 +103,7 @@ async function file(tools: Tools, r: Request, key: string, name: string, thumb: 
   if ("status" in found) {
     if (found.status !== 404) return found;
     const deferred = deferredOf(tools, key, name);
-    if (deferred === null) return (await fromCloud(tools, key, name)) ?? found;
+    if (deferred === null) return (await fromCloud(tools, key, name, thumb !== null)) ?? found;
     const hub = tools.agents!.hub;
     if (thumb === "1" && deferred.file.thumbUrl) {
       try {
@@ -132,7 +139,7 @@ async function file(tools: Tools, r: Request, key: string, name: string, thumb: 
 /// in its upload directory first (as sending it again does), so its parts are read from there. Its path and type, or the
 /// answer to give instead. When `allowDeferred` is true (explicit file/part reads), an unfetched deferred platform file
 /// is downloaded on demand; video posters pass `false` so viewing a chat never downloads an unplayed video.
-async function onDisk(tools: Tools, r: Request, key: string, name: string, allowDeferred = true): Promise<{ path: string; type: string } | Answer> {
+async function onDisk(tools: Tools, r: Request, key: string, name: string, allowDeferred = true, part?: { offset: number; length: number }): Promise<{ path: string; type: string } | Answer> {
   let found = await uploaded(tools, r, key, name);
   if ("status" in found) {
     if (!allowDeferred || found.status !== 404) return found;
@@ -140,6 +147,15 @@ async function onDisk(tools: Tools, r: Request, key: string, name: string, allow
     if (deferred === null) {
       // In its conversation's cloud archive: back in its upload directory first (with the rest of its session's).
       try {
+        if (part) {
+          const base = name.split(/[/\\]/).at(-1) ?? "";
+          const got = base && await tools.agents?.hub.cloudArchive?.attachment(key, base, true);
+          if (got && got.display) {
+            return answered(got.kind || mime(base), got.display.subarray(part.offset, part.offset + part.length), {
+              "stillfail-preview": String(got.version ?? 0), "stillfail-total": String(got.size),
+            });
+          }
+        }
         if (!(await broughtBack(tools, key))) return found;
       } catch (e) {
         return thrownAnswer(e, 502);
@@ -168,17 +184,17 @@ async function onDisk(tools: Tools, r: Request, key: string, name: string, allow
 }
 
 /// A file sent in session `key`'s chat that its conversation's cloud archive holds (replica/cloud-archive.ts): its bytes
-/// as they are read and decrypted, nothing put on the disk (a thumbnail asked gets the file itself); null when the
+/// as they are read and decrypted, nothing put on the disk; null when the
 /// archive holds none of that name; an archive not reached is said as such.
-async function fromCloud(tools: Tools, key: string, name: string): Promise<Answer | null> {
+async function fromCloud(tools: Tools, key: string, name: string, preview: boolean): Promise<Answer | null> {
   const cloud = tools.agents?.hub.cloudArchive ?? null;
   if (cloud === null) return null;
   const base = name.split(/[/\\]/).at(-1) ?? "";
   if (base === "") return null;
   try {
-    const got = await cloud.attachment(key, base);
+    const got = await cloud.attachment(key, base, preview);
     if (got === null) return null;
-    return answered(mime(base), got.body);
+    return answered(got.kind || mime(base), got.body);
   } catch (e) {
     return thrownAnswer(e, 502);
   }
@@ -231,7 +247,7 @@ async function rangeAnswer(path: string, type: string, offset: number, length: n
 async function part(tools: Tools, r: Request, key: string): Promise<Answer> {
   const range = rangeOf(r);
   if (range === null) return genericError(400, "invalid offset or length");
-  const found = await onDisk(tools, r, key, param(r, "name") ?? "");
+  const found = await onDisk(tools, r, key, param(r, "name") ?? "", true, param(r, "thumb") === "2" ? range : undefined);
   if ("status" in found) return found;
   if (param(r, "thumb") !== "2") return rangeAnswer(found.path, found.type, range.offset, range.length);
   const made = tools.data === undefined ? null : await preview(found.path, thumbsDir(tools.data));
@@ -470,7 +486,13 @@ async function openFile(read: Tools["read"], r: Request, key: string): Promise<A
 }
 
 const sessionsOf = (r: Request) => ({ connect: param(r, "connect") ?? null, archived: param(r, "archived") === "1", lang: r.lang, viewer: r.viewer });
-const threadsOf = (r: Request) => ({ viewer: r.viewer, session: param(r, "session") ?? null, lang: r.lang });
+// `archived=0`: only the threads a live chat is in (what a device lists first; it reads an archived one by its session).
+const threadsOf = (r: Request) => ({
+  viewer: r.viewer,
+  session: param(r, "session") ?? null,
+  lang: r.lang,
+  ...(param(r, "archived") === "0" ? { archived: false } : {}),
+});
 
 /// GET /sessions/:key/skills: slash-invocable skills available for session `key`'s attached runtime and workspace.
 async function sessionSkillsRoute(tools: Tools, _r: Request, key: string): Promise<Answer> {

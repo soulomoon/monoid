@@ -36,6 +36,28 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Every job that saves a `pion-ui-toolchain-*` cache builds it here, and one key must always hold the same bytes: the
+# pionc a run restores is what every one of its CAS keys is made from (2026-12-10: a gold-linked and a bfd-linked pionc
+# under one key left every package of the next run cold). So the compiler and linker are chosen here alone, whatever
+# `CC` the job set for its own builds: on Linux x64 the fast linker most of pion-ui.yml's jobs built it with (lld, else
+# gold, else cc's own), elsewhere the platform's compiler as its builders always used.
+unset CC
+# (this script's own directory for the linker's wrapper, never one a caller's environment named: only what it made is
+# removed)
+_pion_tc_cc_dir=""
+linux_cc() {
+  for ld_name in lld gold; do
+    if printf 'int main(void){return 0;}\n' | cc -x c - -fuse-ld="$ld_name" -o "$_pion_tc_cc_dir/ld_probe" 2>/dev/null; then
+      rm -f "$_pion_tc_cc_dir/ld_probe"
+      printf '#!/bin/sh\nexec cc -fuse-ld=%s "$@"\n' "$ld_name" > "$_pion_tc_cc_dir/cc"
+      chmod +x "$_pion_tc_cc_dir/cc"
+      echo "$_pion_tc_cc_dir/cc"
+      return 0
+    fi
+  done
+  echo cc
+}
+
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
 LINK_LIBS="-lm -lpthread"
@@ -49,7 +71,7 @@ SEED_RELEASE=0
 RT_PROBE_FLAGS=""
 case "$UNAME_S:$UNAME_M" in
   Darwin:arm64)
-    CC="${CC:-clang}"
+    CC=clang
     RT_FLAGS="-O2 -fno-asynchronous-unwind-tables"
     RT_PROBE_FLAGS="-mno-outline -fno-jump-tables"
     STRIP_CMD="strip -x"
@@ -57,14 +79,15 @@ case "$UNAME_S:$UNAME_M" in
     QBE_TARGET="arm64_apple"
     ;;
   Linux:x86_64)
-    CC="${CC:-cc}"
+    _pion_tc_cc_dir="$(mktemp -d)"
+    CC="$(linux_cc)"
     RT_FLAGS="-O2 -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables -falign-functions=1 -falign-jumps=1 -falign-loops=1"
     QBE_TARGET="amd64_sysv"
     SEED_OBJ=1
     ;;
   Linux:aarch64|Linux:arm64)
-    CC="${CC:-cc}"
+    CC=cc
     RT_FLAGS="-Os -mbranch-protection=none -fno-stack-protector -fPIC -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-ident"
     RT_PROBE_FLAGS="-fno-semantic-interposition -fno-jump-tables"
     QBE_TARGET="arm64"
@@ -72,7 +95,7 @@ case "$UNAME_S:$UNAME_M" in
     ;;
   MINGW*:x86_64|MSYS*:x86_64)
     # MinGW-w64 gcc (Git Bash / MSYS2 on Windows), as AFK-surf/pion's scripts/test-windows.sh bootstraps.
-    CC="${CC:-gcc}"
+    CC=gcc
     RT_FLAGS="-O2 -fno-asynchronous-unwind-tables"
     QBE_TARGET="amd64_win"
     LINK_LIBS="-lm -lws2_32 -Wl,--stack,16777216"
@@ -90,6 +113,11 @@ case "$UNAME_S:$UNAME_M" in
     ;;
 esac
 
+# (the stages below link through pionc, which reads `CC` from the environment)
+export CC
+echo "toolchain compiler: $CC $(cat "${_pion_tc_cc_dir:-/nonexistent}/cc" 2>/dev/null | tail -n 1)"
+trap 'rm -rf ${_pion_tc_cc_dir:+"$_pion_tc_cc_dir"}' EXIT
+
 for _rt_flag in $RT_PROBE_FLAGS; do
   if printf 'int x;\n' | "$CC" -Werror "$_rt_flag" -x c -c - -o /dev/null 2>/dev/null; then
     RT_FLAGS="$RT_FLAGS $_rt_flag"
@@ -101,7 +129,7 @@ if [ ! -x "$PREFIX/bin/pionc$EXE" ]; then
   RT_DIR="$PION_SRC/runtime"
   mkdir -p "$OUT_DIR"
   TMP_DIR="$(mktemp -d)"
-  trap 'rm -rf "$TMP_DIR"' EXIT
+  trap 'rm -rf "$TMP_DIR" ${_pion_tc_cc_dir:+"$_pion_tc_cc_dir"}' EXIT
 
   QBE="$OUT_DIR/qbe$EXE"
   RT_LIB="$OUT_DIR/libpionrt.a"
@@ -214,5 +242,7 @@ if [ ! -x "$PREFIX/bin/pionc$EXE" ]; then
   cp "$RT_DIR/pion_rt.h" "$PREFIX/share/pion/runtime/pion_rt.h"
   cp "$RT_DIR/pion_prof.c" "$PREFIX/share/pion/runtime/pion_prof.c"
   cp "$RT_DIR/pion_prof.h" "$PREFIX/share/pion/runtime/pion_prof.h"
+  # (what this build keys its CAS on, `cache_fp`, said in the log of the run that built it; never fatal)
+  "$PREFIX/bin/pionc$EXE" doctor --json || true
 fi
 

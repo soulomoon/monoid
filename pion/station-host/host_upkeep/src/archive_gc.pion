@@ -1,0 +1,360 @@
+// One authenticated mark pass per physical target, workspace and origin.
+// The fence makes removals durable before deleting any physical key.
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_common"
+import "station_replica"
+import "station_store"
+
+let archive_busy : Mutex[Map[String,Map[String,Bool]]] = Mutex::new(Map::new())
+
+fn archive_matches(t : station_replica::NormalizedS3Target,id : String,binding : String) -> Bool {
+  if binding == "" { id == t.id } else { binding == delete_target_scope(t) }
+}
+
+fn CloudArchive::drain_delete_queue(self : CloudArchive, db : sql_db::Db,limit : Int = 64,recovered : Bool = false) -> Result[Int,String] {
+  let most = if limit>512 { 512 } else { limit }
+  if most<=0 { return Ok(0) }
+  // A migrated receipt has only a target ID. Group it with later deletions
+  // from the same destination, but still check its original path and ID.
+  let targets = self.targets(false)
+  let all = archive_busy.lock()
+  let busy = all.get(self.cfg.data).unwrap_or(Map::new())
+  let items = station_store::cloud_delete_queue_list(db,limit=most,ready_only=true,busy=busy.keys())
+  let groups : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
+  match items {
+    Err(e) => { archive_busy.unlock(); return Err(e.message) }
+    Ok(rows) => {
+      let mut group = ""
+      for item in rows {
+        // A chain is contiguous. Validate each receipt again in delete_batch.
+        if busy.contains(item.chain) { groups[group].push(item); continue }
+        busy.set(item.chain,true)
+        let mut domain = item.target_scope
+        if domain=="" {
+          domain="id:"+item.target_id
+          for t in targets {
+            if t.id==item.target_id && assert_delete_target(item,t).is_ok() { domain=delete_target_scope(t); break }
+          }
+        }
+        group=cloud_delete_group(domain,item.ws,item.origin)
+        if !groups.contains(group) { groups.set(group,[]) }
+        groups[group].push(item)
+      }
+      if rows.length()>0 { all.set(self.cfg.data,busy) }
+    }
+  }
+  archive_busy.unlock()
+  let mut searched = recovered
+  let mut done = 0
+  for group in groups.keys() {
+    let jobs = groups[group]
+    let failed : Map[Int64,String] = Map::new()
+    if !searched {
+      let first = jobs[0]
+      for t in targets {
+        if archive_matches(t,first.target_id,first.target_scope) && self.has_unverified_recovery(db,t).unwrap_or(true) {
+          searched=true
+          if let Err(e) = self.recover_receipts(db) { (self.cfg.log_warn)(e) }
+          break
+        }
+      }
+    }
+    let result = self.delete_batch(db,jobs,failed)
+    // A failed local acknowledgement must keep the rest of its chain too.
+    let blocked : Map[String,String] = Map::new()
+    for job in jobs {
+      if let Some(e) = blocked.get(job.chain) { failed.set(job.id,e) }
+      let status = match failed.get(job.id) { Some(e) => Err(e); None => result }
+      match status {
+        Ok(_) => match station_store::cloud_delete_queue_done(db,job.id) {
+          Ok(_) => done+=1
+          Err(e) => { blocked.set(job.chain,e.message); (self.cfg.log_warn)(e.message) }
+        }
+        Err(e) => { blocked.set(job.chain,e); let _ = station_store::cloud_delete_queue_fail(db,job.id,e) }
+      }
+    }
+    let held = archive_busy.lock()
+    let active = held[self.cfg.data]
+    for job in jobs { let _ = active.remove(job.chain) }
+    if active.length()==0 { let _ = held.remove(self.cfg.data) }
+    archive_busy.unlock()
+    cloud_delete_group_settled(self.cfg.data,group)
+    match result { Err(e) => (self.cfg.log_warn)("Archive deletion deferred: "+e); Ok(_) => wake_manual_compaction() }
+  }
+  Ok(done)
+}
+
+fn CloudArchive::delete_batch(self : CloudArchive,db : sql_db::Db,jobs : Array[station_store::CloudDeleteItem],failed : Map[Int64,String]) -> Result[Unit,String] {
+  let first = jobs[0]
+  if self.is_stopping() { return Err("Archive cancelled") }
+  let targets = self.targets(false)
+  for t in targets {
+    if !archive_matches(t,first.target_id,first.target_scope) { continue }
+    for job in jobs {
+      let mut target = t
+      if job.target_scope=="" && job.target_id!=t.id {
+        for other in targets {
+          if other.id==job.target_id && delete_target_scope(other)==delete_target_scope(t) { target=other; break }
+        }
+      }
+      assert_delete_target(job,target)?
+    }
+    let defer_shared = self.has_unverified_recovery(db,t)?
+    if defer_shared && self.has_unverified_recovery(db,t,allow_partial=true)? { return Err("Archive recovery is incomplete") }
+    let origin = if first.origin=="" { self.cfg.origin } else { first.origin }
+    let cat = self.catalog(db,t,first.ws,origin)?
+    self.display=None
+    let texts : Map[String,String] = Map::new()
+    let mut ready = cat.ready_deletes(jobs,failed,texts)?
+    if failed.length()>0 {
+      // A transfer can depend on a failed predecessor even without a shared name.
+      let deferred : Map[String,String] = Map::new()
+      ready=[]
+      for job in jobs {
+        if let Some(e) = deferred.get(job.chain) { failed.set(job.id,e) }
+        match failed.get(job.id) { Some(e) => deferred.set(job.chain,e); None => ready.push(job) }
+      }
+    }
+    if ready.length()==0 { return Err(failed.get(first.id).unwrap_or(catalog_bad)) }
+    self.mark_archives(db,cat,ready,texts=texts,defer_shared=defer_shared)?
+    let now = (self.cfg.now)()
+    if !cat.compaction_due(now,false)? { return Ok(()) }
+    let next = self.catalog(db,t,first.ws,origin)?
+    next.compact_bundles(now,false)?
+    if next.changed() { next.commit([],now)? }
+    return Ok(())
+  }
+  Err("Archive target unavailable")
+}
+
+fn CloudArchive::compact(self : CloudArchive,db : sql_db::Db,now : Int64,force : Bool,workspace : String = "",only_domain : String = "") -> Result[Unit,String] {
+  if force && workspace=="" { return Err("Select a workspace to compact") }
+  let mut failure : Option[String] = None
+  let mut matched = false
+  let attempted : Map[String,Bool] = Map::new()
+  for t in self.targets(false) {
+    if only_domain != "" && delete_target_scope(t) != only_domain { continue }
+    matched = true
+    if self.has_unverified_recovery(db,t)? {
+      if !force { continue }
+      let _ = self.recover_receipts(db,only_domain=delete_target_scope(t))?
+      if self.has_unverified_recovery(db,t)? { return Err("Archive recovery is incomplete") }
+    }
+    for pair in cloud_catalog_scopes(db,t)? {
+      if workspace!="" && workspace!=pair.0 { continue }
+      if force && self.is_stopping() { return Err("Backup cleanup stopped") }
+      let result = fn() -> Result[Unit,String] {
+        let cat = self.catalog(db,t,pair.0,pair.1)?
+        if cat.root_rows.contains("v:pending") {
+          let domain = delete_target_scope(t)+"\n"+cat.base
+          if attempted.contains(domain) { return Ok(()) }
+          attempted.set(domain,true)
+        }
+        let sweep = !force && sweep_due(db,cat,now)?
+        if !sweep && !cat.root_rows.contains("v:pending") && !cat.compaction_due(now,force)? { return Ok(()) }
+        self.mark_archives(db,cat,[],sweep_at=if sweep { Some(now) } else { None })?
+        if force && self.is_stopping() { return Err("Backup cleanup stopped") }
+        cat.compact_bundles(now,force)?
+        if cat.changed() { cat.commit([],now)? }
+        if sweep { record_sweep(db,cat,now)? }
+        Ok(())
+      }()
+      match result { Err(e) => failure=Some(e); Ok(_) => () }
+    }
+  }
+  if let Some(e) = failure { return Err(e) }
+  if only_domain != "" && !matched { return Err("The backup target changed") }
+  Ok(())
+}
+
+fn Catalog::compaction_due(self : Catalog,now : Int64,force : Bool) -> Result[Bool,String] {
+  for row in self.entries("d:")? {
+    let parts = row.1.split(" ")
+    if parts.length()!=6 { return Err(catalog_bad) }
+    if force || parts[1]=="1" || now-base_codec::parse_int64_str(parts[0]).unwrap_or(-1L)>=72000000L { return Ok(true) }
+  }
+  Ok(false)
+}
+
+fn CloudArchive::mark_archives(self : CloudArchive, db : sql_db::Db,cat : Catalog,items : Array[station_store::CloudDeleteItem],
+  sweep_at : Option[Int64] = None,texts : Map[String,String] = Map::new(),defer_shared : Bool = false) -> Result[Unit,String] {
+  let t = cat.client.target
+  let roots = match sweep_at { Some(at) => cat.sweep(at)?; None => live_roots(cat.client,cat.ws,cat.origin,cat)? }
+  let receipts : Map[String,station_store::CloudReceipt] = Map::new()
+  let binding = delete_target_scope(t)
+  let ids = catalog_sql(db.all("SELECT DISTINCT target_id FROM cloud_archives WHERE target_scope=?1 OR (target_scope='' AND target_id=?2)",
+    [base_codec::json_str(binding),base_codec::json_str(t.id)]))?
+  for row in ids {
+    let target_id = match row.get("target_id") { Some(base_codec::Json::Str(id)) => id; _ => return Err(catalog_bad) }
+    let mut cursor = 0L
+    while true {
+      let (rs,last) = catalog_sql(station_store::cloud_archives_for_target(db,target_id,cursor,500))?
+      for r in rs {
+        if r.ws!=cat.ws || (r.origin!="" && r.origin!=cat.origin) { continue }
+        if !archive_matches(t,r.target_id,receipt_target_scope(db,r)?) { continue }
+        assert_receipt_target(db,r,t)?
+        if let Some(prior) = receipts.get(r.archive_id) {
+          if prior.conversation_key!=r.conversation_key || prior.manifest_sha256!=r.manifest_sha256 { return Err(catalog_bad) }
+        }
+        receipts.set(r.archive_id,r)
+      }
+      if rs.length()<500 { break }
+      if last<=cursor { return Err(catalog_bad) }
+      cursor=last
+    }
+  }
+  let events : Array[station_replica::S3Tombstone] = []
+  let by_tag : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
+  let by_name : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
+  let by_id : Map[String,Array[station_store::CloudDeleteItem]] = Map::new()
+  let legacy : Map[String,Bool] = Map::new()
+  let changed : Array[(station_replica::CloudManifest,String,station_store::CloudReceipt)] = []
+  let mut at = (self.cfg.now)()
+  for job in items {
+    if job.created_at<at { at=job.created_at }
+    if job.session_key!="" {
+      let tag = catalog_s3(cat.fence.session_tag(job.session_key,job.session_created_at))?
+      let aid = if job.archive_id=="" { None } else { Some(job.archive_id) }
+      events.push(station_replica::S3Tombstone::{session_tag:tag,deleted_at:job.created_at,archive_id:aid})
+      if !by_tag.contains(tag) { by_tag.set(tag,[]) }
+      if !by_name.contains(job.session_key) { by_name.set(job.session_key,[]) }
+      by_tag[tag].push(job)
+      by_name[job.session_key].push(job)
+    }
+    if job.archive_id!="" {
+      if !by_id.contains(job.archive_id) { by_id.set(job.archive_id,[]) }
+      by_id[job.archive_id].push(job)
+    }
+  }
+  let visit = fn(m : station_replica::CloudManifest,text : String,old : Bool) -> Result[Unit,String] {
+    let id = m.archive_id
+    let sha = crypto::sha256_hex(text.to_bytes())
+    let receipt = receipts.get(id)
+    match receipt {
+      Some(r) => {
+        if !m.members.contains(r.conversation_key) { return Err(catalog_bad) }
+        if r.manifest_sha256!=sha && cat.get("u:"+id+":"+r.manifest_sha256)? is None { return Err(catalog_bad) }
+        let _ = receipts.remove(id)
+      }
+      None => ()
+    }
+    if items.length()==0 {
+      if !cat.root_rows.contains("v:pending") { return Ok(()) }
+      for ref in catalog_refs(m) { if archive_legacy_path(cat.base,ref) { roots.set(ref,true) } }
+      return Ok(())
+    }
+    let tags = match cat.get("m:"+id)? { Some(v) => v.split(" "); None => [] }
+    if tags.length()!=0 && tags.length()!=m.members.length() { return Err(catalog_bad) }
+    let original = m.chat_key==station_replica::cloud_chat_key(cat.base,id)
+    let jobs : Array[station_store::CloudDeleteItem] = []
+    let mut withdraw = false
+    for job in by_id.get(id).unwrap_or([]) {
+      if job.session_key!="" && !m.members.contains(job.session_key) {
+        if original { return Err(catalog_bad) }
+        continue
+      }
+      if job.manifest_sha256!="" && job.manifest_sha256!=sha && cat.get("u:"+id+":"+job.manifest_sha256)? is None { return Err(catalog_bad) }
+      if original && (job.manifest_sha256!=sha || !m.members.contains(job.conversation_key)) { return Err(catalog_bad) }
+      // An empty survivor in a tag match does not authorize removal of a different archive.
+      if job.session_key=="" || (job.survivor=="" && job.manifest_sha256==sha && receipt.is_none()) { withdraw=true }
+      jobs.push(job)
+    }
+    let keep = fn() -> Result[Unit,String] {
+      for ref in catalog_refs(m) { if archive_legacy_path(cat.base,ref) { roots.set(ref,true) } }
+      Ok(())
+    }
+    if jobs.length()==0 {
+      let mut hit = false
+      for name in m.members { if by_name.contains(name) { hit=true; break } }
+      if !hit { return keep() }
+    }
+    if original {
+      if !old && cat.get("x:"+id)?!=Some(sha) { return Err(catalog_bad) }
+      check_legacy_paths(m,cat.key,cat.base,None)?
+    }
+    let apply = fn(resolved : Array[String],path : String) -> Result[Unit,String] {
+      if resolved.length()>0 {
+        for job in jobs {
+          if job.session_key=="" { continue }
+          let tag = catalog_s3(cat.fence.session_tag(job.session_key,job.session_created_at))?
+          for i in 0..<m.members.length() { if m.members[i]==job.session_key && resolved[i]!=tag { return Err(catalog_bad) } }
+        }
+        for i in 0..<resolved.length() {
+          for job in by_tag.get(resolved[i]).unwrap_or([]) {
+            if job.archive_id!=id && job.session_key==m.members[i] { jobs.push(job) }
+          }
+        }
+      }
+      if jobs.length()==0 {
+        if path!="" { cat.set("m:"+id,Some(resolved.join(" ")))? }
+        return keep()
+      }
+      let local_anchor = match receipt { Some(r) => r.conversation_key; None => "" }
+      let next = if withdraw { None } else { self.rewrite(db,cat,m,jobs,resolved,path,local_anchor)? }
+      if receipt.is_some() && next.is_none() { return Err(catalog_bad) }
+      if original {
+        legacy.set(station_replica::cloud_manifest_key(cat.base,id),true)
+        cat.set("x:"+id,Some(sha))?
+      }
+      for ref in catalog_refs(m) {
+        if archive_legacy_path(cat.base,ref) { legacy.set(ref,true) } else { cat.released.set(ref,true) }
+      }
+      match next {
+        Some(kept) => {
+          for ref in catalog_refs(kept) { if archive_legacy_path(cat.base,ref) { roots.set(ref,true) } }
+          cat.set("u:"+id+":"+sha,Some("1"))?
+          let body = station_replica::cloud_manifest_to_json(kept)
+          cat.set("a:"+id,Some(body))?
+          if let Some(r) = receipt { changed.push((kept,crypto::sha256_hex(body.to_bytes()),r)) }
+        }
+        None => { cat.set("a:"+id,None)?; cat.set("m:"+id,None)? }
+      }
+      Ok(())
+    }
+    if tags.length()>0 || withdraw { return apply(tags,"") }
+    self.with_archive_chat(cat,m,fn(path) { apply(cat.archive_tags(m,path)?,path) })
+  }
+  cat.scan("a:",fn(k,v) { visit(cat.manifest(k,v)?,v,false) })?
+  for id in by_id.keys() {
+    if let Some(cached) = texts.get(id) {
+      let text = if cached!="" { cached } else { cat.legacy_text(id,LegacyBudget::{tries:1,bytes:CLOUD_MANIFEST_MOST})? }
+      visit(cat.legacy_manifest(id,text)?,text,true)?
+    }
+  }
+  // Native receipts must still resolve. An unrelated v1 receipt can only
+  // delay the proof for shared v1 objects.
+  for id in receipts.keys() {
+    if !station_common::is_lower_hex_len(id,32) || receipts[id].manifest_key!=station_replica::cloud_manifest_key(cat.base,id) {
+      return Err(catalog_bad)
+    }
+  }
+  if items.length()==0 { return self.finish_legacy(db,cat,roots,receipts,legacy,true) }
+  for job in items {
+    if job.manifest_key!="" && job.manifest_key!="a:"+job.archive_id && cat.get("x:"+job.archive_id)? is None { return Err(catalog_bad) }
+    for k in job.candidates.unwrap_or([]) {
+      if job.target_scope=="" || !archive_legacy_path(cat.base,k) { return Err(catalog_bad) }
+      legacy.set(k,true)
+    }
+  }
+  self.finish_legacy(db,cat,roots,receipts,legacy,false,defer_shared=defer_shared)?
+  cat.commit(events,at)?
+  for pair in changed {
+    let m = pair.0
+    let prior = pair.2
+    for r in catalog_sql(station_store::cloud_receipts(db,prior.conversation_key))? {
+      if r.archive_id!=m.archive_id || r.ws!=m.ws || r.origin!=m.origin || r.manifest_sha256!=prior.manifest_sha256 { continue }
+      if !archive_matches(t,r.target_id,receipt_target_scope(db,r)?) { continue }
+      // Only update the receipt that still names this archive. Never recreate
+      // a receipt that another deletion removed during publication.
+      let _ = catalog_sql(db.run("UPDATE cloud_archives SET manifest_key=?1,manifest_sha256=?2,max_entry_n_json=?3,target_scope=?4 " +
+        "WHERE conversation_key=?5 AND target_id=?6 AND archive_id=?7 AND manifest_sha256=?8 AND ws=?9 AND origin=?10 " +
+        "AND (target_scope=?4 OR target_scope='') AND (evicted_at IS NOT NULL OR touched_at IS NOT NULL)",
+        [base_codec::json_str("a:"+m.archive_id),base_codec::json_str(pair.1),base_codec::json_str(base_codec::json_stringify(m.max_entry_n_json)),
+          base_codec::json_str(binding),base_codec::json_str(r.conversation_key),base_codec::json_str(r.target_id),
+          base_codec::json_str(m.archive_id),base_codec::json_str(r.manifest_sha256),base_codec::json_str(m.ws),base_codec::json_str(m.origin)]))?
+    }
+  }
+  Ok(())
+}

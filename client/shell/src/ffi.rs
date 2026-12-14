@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::path::PathBuf;
 
-use crate::{Handle, Shell, stats_json, tally};
+use crate::{Shell, stats_json, tally};
 
 /// `complete(ctx, id, json, json_len, error, error_len, bytes, bytes_len, has_bytes)`: an operation's answer, its JSON
 /// (when it succeeded) or its error, and its bytes if it has any. Called on any thread.
@@ -133,6 +133,20 @@ pub unsafe extern "C" fn sf_shell_set_say(shell: *const Shell, say: Say, ctx: *m
     *shell.inner.say.lock().unwrap() = Some((say, Ctx(ctx)));
 }
 
+/// Where the core's host counts the app's messages waiting for the core (`word`, counted up as one comes and down as
+/// it is taken; the Pion core's `mb_core_queued`, Hermes's engine's own): a statement under a budget that gives way
+/// (`yield`) is interrupted while it is above 0. NULL: none (such a budget then never gives way).
+///
+/// # Safety
+/// `shell` from `sf_shell_start`; `word`, when not NULL, an aligned 64-bit integer read atomically from any thread,
+/// alive until `sf_shell_stop`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_shell_set_waiting(shell: *const Shell, word: *const i64) {
+    // SAFETY: made by `sf_shell_start`.
+    let shell = unsafe { &*shell };
+    shell.inner.waiting.set(word.cast::<std::sync::atomic::AtomicI64>());
+}
+
 /// Where a tapped remote screen's records are offered before they are said to the app (`Media`): `media` with `ctx`,
 /// from any of the shell's threads, until `sf_shell_stop`.
 ///
@@ -174,10 +188,7 @@ pub unsafe extern "C" fn sf_shell_screen_ack_wait(shell: *const Shell, call: u64
 }
 
 pub(crate) fn screen_ack(shell: &Shell, call: u64, ts: f64, wait_us: u32) -> u8 {
-    let halves = shell.inner.handles.lock().unwrap().values().find_map(|h| match h {
-        Handle::IStream(halves) if halves.tap.lock().unwrap().as_ref().is_some_and(|t| t.call == call) => Some(halves.clone()),
-        _ => None,
-    });
+    let halves = shell.inner.handles.lock().unwrap().tapped(call);
     let Some(halves) = halves else { return 0 };
     let ts_u64 = ts.max(0.0).floor() as u64;
     if let Some(target) = halves.ack_dgram.lock().unwrap().as_ref() {
@@ -227,26 +238,10 @@ pub unsafe extern "C" fn sf_shell_screen_input(shell: *const Shell, call: u64, j
 
 pub(crate) fn screen_input(shell: &Shell, call: u64, json: &[u8]) -> u8 {
     let Some(input) = serde_json::from_slice(json).ok().as_ref().and_then(crate::istream::checked_input) else { return 0 };
-    let halves = shell.inner.handles.lock().unwrap().values().find_map(|h| match h {
-        Handle::IStream(halves) if halves.tap.lock().unwrap().as_ref().is_some_and(|t| t.call == call) => Some(halves.clone()),
-        _ => None,
-    });
-    let Some(halves) = halves else { return 0 };
-    let line = {
-        let mut lines = shell.inner.inputs.lock().unwrap();
-        // (those of views gone let go)
-        lines.retain(|_, l| l.halves_alive());
-        match lines.get(&call).filter(|l| l.is_of(&halves)) {
-            Some(l) => l.clone(),
-            None => {
-                let l = std::sync::Arc::new(crate::istream::InputLine::new(&halves));
-                lines.insert(call, l.clone());
-                l
-            }
-        }
-    };
+    let line = shell.inner.handles.lock().unwrap().input(call);
+    let Some(line) = line else { return 0 };
     tally("tap.inputs");
-    line.send(input, shell.runtime.handle());
+    line.send(call, input, shell.runtime.handle());
     1
 }
 

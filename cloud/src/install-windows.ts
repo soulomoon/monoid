@@ -80,6 +80,18 @@ __PRODUCTS__
 if (-not $Token -and $env:STILLFAIL_TOKEN) { $Token = $env:STILLFAIL_TOKEN }
 function Say([string]$text) { Write-Host $text }
 function Fail([string]$text) { [Console]::Error.WriteLine($text); exit 1 }
+function Test-GitBash {
+  if ($env:CLAUDE_CODE_GIT_BASH_PATH -and (Test-Path -LiteralPath $env:CLAUDE_CODE_GIT_BASH_PATH -PathType Leaf)) { return $true }
+  $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
+  if ($gitCmd) {
+    $gitSh = Join-Path (Split-Path (Split-Path $gitCmd.Source -Parent) -Parent) 'bin\\sh.exe'
+    if (Test-Path -LiteralPath $gitSh -PathType Leaf) { return $true }
+  }
+  foreach ($root in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs' }))) {
+    if ($root -and (Test-Path -LiteralPath (Join-Path $root 'Git\\bin\\sh.exe') -PathType Leaf)) { return $true }
+  }
+  return $false
+}
 # Downloads $url to $file (none: its answer returned). For files on servers supporting HTTP byte ranges with a strong
 # ETag (app.still.fail's /releases/), files >= STILLFAIL_DOWNLOAD_MIN_PARALLEL (default 4 MiB) are fetched across
 # STILLFAIL_DOWNLOAD_JOBS (default 4) parallel range streams, each resuming with If-Range on disconnect without
@@ -462,6 +474,12 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ('stillfail-' + [guid]::NewGuid().To
 New-Item -ItemType Directory -Force $tmp | Out-Null
 try {
 $channel = if ($env:STILLFAIL_CHANNEL) { $env:STILLFAIL_CHANNEL } else { '__CHANNEL__' }
+# Remind before downloading when run by a person (not a silent self-update or handoff) so they can install Git in parallel.
+if (-not $env:STILLFAIL_INSTALLER_HANDED -and -not $env:STILLFAIL_RELEASE_SHA256 -and -not (Test-GitBash)) {
+  Say (__SAY(cloud.install.win.noGit))
+  if (Get-Command winget -ErrorAction SilentlyContinue) { Say ('  ' + __SAY(cloud.install.win.noGitWinget)) }
+  Say ''
+}
 # (Said once: not again by the release's own installer, handed the download below.)
 if ($channel -eq 'beta') { $release = "beta/stillfail-station-$platform.zip"; if (-not $env:STILLFAIL_INSTALLER_HANDED) { Say (__SAY(cloud.install.downloadBeta)) } }
 else { $channel = 'stable'; $release = "stillfail-station-$platform.zip"; if (-not $env:STILLFAIL_INSTALLER_HANDED) { Say (__SAY(cloud.install.download)) } }
@@ -1055,20 +1073,12 @@ Say ('  ' + __SAY(cloud.install.win.where.app, app=$app))
 Say ('  ' + __SAY(cloud.install.where.data, data=$data))
 Say ('  ' + __SAY(cloud.install.where.status))
 if ($taskSaid) { Say ('  ' + $taskSaid) }
-$hasGitBash = ($env:CLAUDE_CODE_GIT_BASH_PATH -and (Test-Path -LiteralPath $env:CLAUDE_CODE_GIT_BASH_PATH -PathType Leaf))
-if (-not $hasGitBash) {
-  $gitCmd = Get-Command git.exe -ErrorAction SilentlyContinue
-  if ($gitCmd) {
-    $gitSh = Join-Path (Split-Path (Split-Path $gitCmd.Source -Parent) -Parent) 'bin\\sh.exe'
-    if (Test-Path -LiteralPath $gitSh -PathType Leaf) { $hasGitBash = $true }
-  }
+if (-not (Test-GitBash)) {
+  Say ''
+  Say (__SAY(cloud.install.win.noGit))
+  # (winget there: the one line that installs it, said, never run unasked)
+  if (Get-Command winget -ErrorAction SilentlyContinue) { Say ('  ' + __SAY(cloud.install.win.noGitWinget)) }
 }
-if (-not $hasGitBash) {
-  foreach ($root in @($env:ProgramFiles, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'), $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs' }))) {
-    if ($root -and (Test-Path -LiteralPath (Join-Path $root 'Git\\bin\\sh.exe') -PathType Leaf)) { $hasGitBash = $true; break }
-  }
-}
-if (-not $hasGitBash) { Say ''; Say (__SAY(cloud.install.win.noGit)) }
 $missing = @()
 if (-not (Get-Command claude -ErrorAction SilentlyContinue)) { $missing += 'Claude Code' }
 if (-not (Get-Command codex -ErrorAction SilentlyContinue)) { $missing += 'Codex' }

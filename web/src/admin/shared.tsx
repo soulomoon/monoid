@@ -3,8 +3,8 @@
 import { useRef } from "preact/hooks";
 import type { ReactNode } from "preact/compat";
 import { Link } from "wouter-preact";
-import { useTopic } from "../core/react.ts";
-import type { CoreError, Topic } from "../core/client.ts";
+import { useView, type Topic } from "./store.ts";
+import type { ApiError } from "./api.ts";
 import { Close } from "@stillfail/ui/icons.tsx";
 import { ICON, MobileBack, Pill, Waiting, ErrorLine } from "../ui.tsx";
 import { sampleStamp, sampleWords } from "../samples.ts";
@@ -12,9 +12,9 @@ import * as css from "./console.css.ts";
 import { t } from "../i18n.ts";
 import type { FeedbackPage, List, Mark, Overview, Relay, Row, UserPage, WorkspacePage } from "./types.ts";
 
-/** A topic of the core; while the next one (other words, say) is read, the last one's value stays in view. */
-export function useKept<T>(topic: Topic): { value: T | undefined; error: CoreError | null } {
-  const state = useTopic<T>(topic);
+/** A view of the console (store.ts); while the next one (other words, say) is read, the last one's value stays in view. */
+export function useKept<T>(topic: Topic): { value: T | undefined; error: ApiError | null } {
+  const state = useView<T>(topic);
   const last = useRef<T | undefined>(undefined);
   if (state.error) last.current = undefined;
   else if (state.value) last.current = state.value;

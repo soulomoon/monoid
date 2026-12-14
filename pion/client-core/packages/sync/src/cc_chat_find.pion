@@ -1,0 +1,1303 @@
+// Finding chats by what they say (`store::chat_find`): the rows beside each chat made of its record in bounded steps,
+// and the searches that read them in the order of last activity, stopping at what they show. 1:1 in what it answers
+// with `views::listed_search_ranked_hits` (and `listed_search_outside_bounded`), which a database without the rows
+// (one only read, one with no room to make them) still answers by.
+//
+// Every change of what is found goes through one step (`chat_find_step`): the triggers on `chat` mark a row whatever
+// writes its record, and the step makes it of the record (or drops it, the record gone), noting each row it made or
+// dropped (`find_log`). A search keeps what it found (`ChatFindKept`) and walks again only where a row noted since was
+// among its hits or is now one it would take; else what it found stands, nothing read.
+//
+// A search makes at most `CHAT_FIND_INLINE` rows first (those a station's last writes marked); the rest are a task of
+// the database's register (`chat.find`, cc_maint.pion: registered as the database is mounted and as a search finds rows
+// left), a step of at most its size a turn under its budget, the records already there marked first
+// (`store::chat_find_fill_part`). This index finds only completed rows. Global search can also check the titles
+// shown in the chat list. A search answered while rows were left is said again once all are made.
+//
+// A walk passes every row under the key where few or none take its words (`zzz`): a page's search walks in parts of
+// `CHAT_FIND_PART_ROWS` rows (`chat_find_parts`), at most `CHAT_FIND_WALK_PARTS` asked and each turn after, its page
+// answered with what it took so far as `reading` and said again once walked. A search asked of the same place with
+// other words (the next letter typed) drops the walk before it, and one whose page is gone is dropped at its next turn.
+import "base_codec"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+/// At most this many rows a search makes before it reads them: those a burst of a station's writes marked.
+let CHAT_FIND_INLINE : Int = 64
+
+/// At most this many rows made or dropped are noted: a search kept from before more is walked again.
+let CHAT_FIND_LOG : Int = 512
+
+/// At most this many rows a part of a walk passes (`store::chat_find_part_end`), and at most this many parts a search
+/// walks when asked or a turn walks on (about a millisecond a part on a desktop).
+let CHAT_FIND_PART_ROWS : Int = 512
+
+let CHAT_FIND_WALK_PARTS : Int = 2
+
+/// At most this many searches are kept at once (one a question asked: a few a menu or ⌘K shown).
+let CHAT_FIND_KEPT_MOST : Int = 32
+
+/// A row made (`made`) or dropped (None) by the step, the `gen`th.
+struct ChatFindChange {
+  gen : Int64
+  station : String
+  id : String
+  made : Option[store::ChatFindMade]
+}
+
+/// What a search found (`chat_find_ranked`'s best `limit`, or `chat_find_outside`'s shared and not), as of `gen`.
+struct ChatFindKept {
+  mut gen : Int64
+  rows : Array[store::ChatFound]
+  hits : Array[store::SearchChatHit]
+  split : Int
+  // Exactly a full, strictly ordered Rest prefix at gen, before merging or truncation.
+  mut rest_full : Bool
+}
+
+/// Who asked a search that may be walked in parts: the page (`protocol::topic_key`) whose answer it is, whether that
+/// page is still shown, and saying it again.
+struct ChatFindAsker {
+  topic : String
+  held : () -> Bool
+  again : () -> Unit
+}
+
+/// A search walked in parts: what it walks (each of `parts` in turn, taking at most `most` of each), where it stands
+/// (`part`, from `from`) and what it took so far, as of `gen`.
+struct ChatFindWalk {
+  asked : String
+  askers : Array[ChatFindAsker]
+  gen : Int64
+  key : String
+  stations : Array[String]
+  words : Array[String]
+  exclude : String
+  leave_out : Int
+  names : Array[(String, String)]
+  shared_with : String
+  parts : Array[store::ChatFindWhich]
+  drives : Array[Option[store::ChatFindDrive]]
+  most : Array[Int]
+  found : Array[Array[store::ChatFound]]
+  hits_by : Map[String, store::SearchChatHit]
+  mut part : Int
+  mut from : ChatFindFrom
+}
+
+/// Where a walk's part goes on from: the first row; past `(station, id)` among the rows of one last activity; or below a
+/// last activity (each a range `chat_find_recent` is sought to: `store::ChatFindSpan`).
+enum ChatFindFrom {
+  Top
+  Tie(Int64, String, String)
+  Below(Int64)
+}
+
+/// The key rows are made under: this core's and its language's (a row made otherwise is made again).
+fn ClientCore::chat_find_key(self : ClientCore) -> String {
+  "pion/1/" + self.lang + "/"
+}
+
+/// Whether the searches read `chat_find` (its table made here or found as this core makes it).
+fn ClientCore::chat_find_kept(self : ClientCore) -> Bool {
+  self.db.verified_tables.contains("chat_find")
+}
+
+/// Whether records already there are left to mark (asked of `meta` until none are).
+fn ClientCore::chat_find_filling(self : ClientCore) -> Bool {
+  let s = self.station_searches
+  if s.find_filled {
+    return false
+  }
+  let filling = store::chat_find_fill_at(self.db).is_some()
+  if !filling {
+    s.find_filled = true
+  }
+  filling
+}
+
+/// Whether rows are left to make (or mark), asked of the database only where `chat` was written or the key changed
+/// since it was last asked.
+fn ClientCore::chat_find_left(self : ClientCore) -> Bool {
+  self.ensure_search_chat_observer()
+  let s = self.station_searches
+  let gen = s.chat_table_gen.gen
+  let key = self.chat_find_key()
+  if s.find_checked == gen && s.find_key == key {
+    return s.find_left
+  }
+  let left = self.chat_find_filling() || !store::chat_find_all_made(self.db, key)
+  s.find_checked = gen
+  if s.find_key != key { s.find_one = -1L }
+  s.find_key = key
+  s.find_left = left
+  left
+}
+
+/// A row made or dropped, noted (the oldest let go of past `CHAT_FIND_LOG`).
+fn ClientCore::chat_find_noted(self : ClientCore, station : String, id : String, made : Option[store::ChatFindMade]) -> Unit {
+  let s = self.station_searches
+  s.find_gen += 1L
+  if s.find_log.length() >= CHAT_FIND_LOG {
+    let kept : Array[ChatFindChange] = []
+    for i in (CHAT_FIND_LOG / 2)..<s.find_log.length() {
+      kept.push(s.find_log[i])
+    }
+    s.find_log.clear()
+    for c in kept { s.find_log.push(c) }
+  }
+  s.find_log.push(ChatFindChange::{ gen: s.find_gen, station, id, made })
+}
+
+/// At most `most` rows made of their records (or dropped, the record gone) by `put`, noted once `put` holds; whether
+/// more are left. A step of the register's puts them in its own transaction (`chat_find_maint_step`), a search's in one
+/// of their own (`chat_find_step`).
+fn ClientCore::chat_find_make(
+  self : ClientCore,
+  most : Int,
+  put : (String, Array[store::ChatFindMade], Array[(String, String)], Map[String, store::ChatFindPrev]) -> sql::SqlResult[Unit],
+) -> sql::SqlResult[Bool] {
+  let key = self.chat_find_key()
+  let records = match store::chat_find_unmade(self.db, key, most) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+  }
+  let made : Array[store::ChatFindMade] = []
+  let gone : Array[(String, String)] = []
+  let prev : Map[String, store::ChatFindPrev] = Map::new()
+  for r in records {
+    prev.set(r.station + "\u{1}" + r.id, r.prev)
+    match r.json {
+      Some(json) => {
+        let doc = match base_codec::json_parse(json) {
+          base_codec::JsonParseResult::Ok(d) => d
+          base_codec::JsonParseResult::Err(_) => base_codec::json_null()
+        }
+        made.push(views::listed_search_find(r.station, r.id, r.thread, r.last_active, doc, self.lang))
+      }
+      None => gone.push((r.station, r.id))
+    }
+  }
+  if records.length() > 0 {
+    match put(key, made, gone, prev) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+  }
+  sql::SqlResult::Ok(records.length() >= most)
+}
+
+/// What a make of `made` and `gone` changed, noted (after its transaction committed); `more` false: none left.
+fn ClientCore::chat_find_made(self : ClientCore, made : Array[store::ChatFindMade], gone : Array[(String, String)], more : Bool) -> Unit {
+  self.station_searches.find_one = -1L
+  for m in made { self.chat_find_noted(m.station, m.id, Some(m)) }
+  for g in gone { self.chat_find_noted(g.0, g.1, None) }
+  if !more {
+    let s = self.station_searches
+    s.find_checked = s.chat_table_gen.gen
+    s.find_key = self.chat_find_key()
+    s.find_left = false
+  }
+}
+
+/// Make at most `most` rows in a transaction of their own (a search's, the records already there all marked); whether
+/// any are left.
+fn ClientCore::chat_find_step(self : ClientCore, most : Int) -> Bool {
+  if !self.chat_find_kept() || self.db.is_read_only() || self.chat_find_filling() {
+    return false
+  }
+  let db = self.db
+  let made_all : Array[store::ChatFindMade] = []
+  let gone_all : Array[(String, String)] = []
+  let res = self.chat_find_make(most, fn(key : String, made : Array[store::ChatFindMade], gone : Array[(String, String)], prev : Map[String, store::ChatFindPrev]) -> sql::SqlResult[Unit] {
+    match store::chat_find_put(db, key, made, gone, prev=prev) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => {
+        for m in made { made_all.push(m) }
+        for g in gone { gone_all.push(g) }
+        sql::SqlResult::Ok(())
+      }
+    }
+  })
+  match res {
+    sql::SqlResult::Err(_) => false
+    sql::SqlResult::Ok(more) => {
+      self.chat_find_made(made_all, gone_all, more)
+      // One inline transaction can serve two different subscriptions in the same generation.
+      // A maintenance step may itself clear find_owed and never grants this permission.
+      let s = self.station_searches
+      if !more && made_all.length() == 1 && gone_all.length() == 0 && !s.find_owed && s.find_walks.length() == 0 && !s.find_partial {
+        s.find_one = s.chat_table_gen.gen
+      }
+      more
+    }
+  }
+}
+
+/// The rows left registered to be made a step at a time (`chat.find`), where any are.
+pub fn ClientCore::maint_chat_find(self : ClientCore) -> Unit {
+  if !self.chat_find_kept() || self.db.is_read_only() || !self.chat_find_left() {
+    return
+  }
+  self.maint_add(maint_task("chat.find", MaintJob::ChatFind))
+}
+
+/// One step of `chat.find` under `b`: `n` records already there marked while any are left, else `n` rows made, in a
+/// step of its own (one out of its budget rolled back, nothing noted). Once none are left, the searches answered
+/// meanwhile are said again.
+fn ClientCore::chat_find_maint_step(self : ClientCore, b : Option[sql::Budget], n : Int) -> store::MaintStepped {
+  if !self.chat_find_kept() || self.db.is_read_only() {
+    return store::MaintStepped::More(false)
+  }
+  if self.chat_find_filling() {
+    match store::chat_find_fill_at(self.db) {
+      Some(at) =>
+      return match store::maint_within(self.db, b, fn(d : sql::Sql) -> sql::SqlResult[Bool] { store::chat_find_fill_part(d, at, n) }) {
+        // (made after: the task goes on while rows are left)
+        sql::Within::Done(_) => store::MaintStepped::More(true)
+        sql::Within::Out(_) => store::MaintStepped::Out
+        sql::Within::Refused(why) => store::MaintStepped::Refused(why)
+        sql::Within::Failed(e) => store::maint_failed(e)
+      }
+      None => ()
+    }
+  }
+  let made_all : Array[store::ChatFindMade] = []
+  let gone_all : Array[(String, String)] = []
+  let w = store::maint_within(self.db, b, fn(d : sql::Sql) -> sql::SqlResult[Bool] {
+    made_all.clear()
+    gone_all.clear()
+    self.chat_find_make(n, fn(key : String, made : Array[store::ChatFindMade], gone : Array[(String, String)], prev : Map[String, store::ChatFindPrev]) -> sql::SqlResult[Unit] {
+      for m in made { made_all.push(m) }
+      for g in gone { gone_all.push(g) }
+      store::chat_find_put_part(d, key, made, gone, prev=prev)
+    })
+  })
+  match w {
+    sql::Within::Done(more) => {
+      self.chat_find_made(made_all, gone_all, more)
+      if !more && self.station_searches.find_owed {
+        self.station_searches.find_owed = false
+        self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "search" || t.name == "chatSearch" || t.name == "shareIn" })
+      }
+      store::MaintStepped::More(more)
+    }
+    sql::Within::Out(_) => store::MaintStepped::Out
+    sql::Within::Refused(why) => store::MaintStepped::Refused(why)
+    sql::Within::Failed(e) => store::maint_failed(e)
+  }
+}
+
+/// Whether a search by words now could miss chats: rows are left to make (after an update, or as the app first
+/// opens a database from before), its answer saying so (`ChatSearchView.reading`, `search`'s `wait.reading`) till
+/// they are made and it is said again.
+pub fn ClientCore::chat_find_reading(self : ClientCore) -> Bool {
+  self.station_searches.find_partial || (self.chat_find_kept() && !self.db.is_read_only() && self.chat_find_left())
+}
+
+/// `answer` of page `topic` (`search`, `chatSearch`), its searches walked in parts where they are long
+/// (`chat_find_parts`): each turn walks on while the page is shown, and says it again once walked.
+fn ClientCore::chat_find_answering(self : ClientCore, id : Int64, topic : protocol::Topic, answer : () -> Option[protocol::CoreEvent]) -> Option[protocol::CoreEvent] {
+  let s = self.station_searches
+  let key = protocol::topic_key(topic)
+  let before = s.find_asker
+  let partial = s.find_partial
+  let defer = s.find_defer
+  s.find_asker = Some(ChatFindAsker::{
+    topic: key,
+    held: fn() -> Bool { self.topic_held_now(key) },
+    again: fn() -> Unit {
+      self.push_subs_where(fn(t : protocol::Topic) -> Bool { protocol::topic_key(t) == key })
+      match s.local.get(key) {
+        Some(held) if held.walk.is_some() && held.hits.is_some() => held.told = true
+        _ => ()
+      }
+    },
+  })
+  s.find_partial = false
+  s.find_defer = self.router.active_sub_value(id).is_some()
+  let out = answer()
+  s.find_asker = before
+  s.find_partial = partial
+  s.find_defer = defer
+  out
+}
+
+/// `answer` of core `c` (another account's, or this one: its workspaces' chats) asked as this core's page is: its walks
+/// said again with this page, and an answer it took in part said so here.
+fn ClientCore::chat_find_asked_of(self : ClientCore, c : ClientCore, answer : () -> Array[base_codec::Json]) -> Array[base_codec::Json] {
+  let cs = c.station_searches
+  let before = cs.find_asker
+  let partial = cs.find_partial
+  cs.find_asker = self.station_searches.find_asker
+  cs.find_partial = false
+  let out = answer()
+  let took_part = cs.find_partial
+  cs.find_asker = before
+  cs.find_partial = partial
+  if took_part {
+    self.station_searches.find_partial = true
+  }
+  out
+}
+
+/// A previously full answer to this same question may fill above the first boundary again.
+/// This hint chooses the boundary columns only. Reusing a range needs the separate proof below.
+fn ClientCore::chat_find_was_full(self : ClientCore, w : ChatFindWalk) -> Bool {
+  match self.station_searches.find_kept.get(w.asked) {
+    None => false
+    Some(k) => {
+      let count = match w.parts[w.part] {
+        store::ChatFindWhich::TitledShared(true) => k.split
+        store::ChatFindWhich::TitledShared(false) => k.hits.length() - k.split
+        _ => k.hits.length()
+      }
+      count >= w.most[w.part]
+    }
+  }
+}
+
+/// The table generation guards writes, the log generation guards the walk. Neither implies the other.
+fn chat_rest_ready(s : StationSearches, key : String) -> Bool {
+  s.find_key == key && s.find_checked >= 0L && s.find_checked == s.chat_table_gen.gen &&
+  s.find_filled && !s.find_owed && !s.find_left && !s.find_partial && s.find_walks.length() == 0
+}
+
+/// Only an unambiguous ranked search without opened chats can supply or reuse a Rest prefix.
+fn chat_rest_query(parts : Array[String], names : Map[String, String], stations : Array[String], words : Array[String], opened : Int) -> Bool {
+  if opened != 0 || names.length() != stations.length() { return false }
+  for part in parts {
+    if part.contains("\u{2}") || part.contains("\u{1}") || part.contains("\u{0}") { return false }
+  }
+  for station in stations { if station.length() == 0 { return false } }
+  for word in words { if word.length() == 0 { return false } }
+  true
+}
+
+/// Establish that ranking kept exactly the full SQL prefix, with no ties or discarded titles.
+fn chat_rest_full(s : StationSearches, w : ChatFindWalk, rows : Array[store::ChatFound], hits : Array[store::SearchChatHit]) -> Bool {
+  let n = w.most[1]
+  if s.find_gen != w.gen || !chat_rest_ready(s, w.key) || w.found[0].length() != 0 || w.found[1].length() != n ||
+  rows.length() != n || hits.length() != n || !(w.drives[1] is Some(store::ChatFindDrive::Recent)) {
+    return false
+  }
+  for i in 0..<n {
+    let r = rows[i]
+    if r.id.contains("\u{1}") || r.id.contains("\u{2}") || r.station != w.found[1][i].station || r.id != w.found[1][i].id ||
+    r.station != hits[i].station || r.id != hits[i].id || (i > 0 && rows[i - 1].last_active <= r.last_active) { return false }
+  }
+  true
+}
+
+/// At the first take only, recover the same rows the current open-ended top range would have read.
+fn ClientCore::chat_rest_take(self : ClientCore, w : ChatFindWalk, span : store::ChatFindSpan, n : Int) -> Bool {
+  let s = self.station_searches
+  if span.same.is_some() || span.after.is_some() || span.upto.is_some() || span.below.is_some() ||
+  s.find_gen != w.gen || !chat_rest_ready(s, w.key) || s.find_one != s.find_checked || s.find_log.length() == 0 || self.db.is_read_only() {
+    return false
+  }
+  let k = match s.find_kept.get(w.asked) { Some(k) => k; None => return false }
+  if !k.rest_full || k.gen + 1L != w.gen || k.rows.length() != n || k.hits.length() != n || k.split != n { return false }
+  let c = s.find_log[s.find_log.length() - 1]
+  let m = match c.made { Some(m) => m; None => return false }
+  if c.gen != w.gen || c.station != m.station || c.id != m.id || m.id.contains("\u{1}") || m.id.contains("\u{2}") ||
+  m.station.contains("\u{1}") || m.station.contains("\u{2}") { return false }
+  // Standing failed on this one log entry. Excluding membership in the old prefix proves takes(m).
+  // Also leave an id shared by two stations, or a repeated station name, to SQL.
+  for r in k.rows { if r.id == m.id { return false } }
+  let mut name = ""
+  for pair in w.names { if pair.0 == m.station { name = pair.1; break } }
+  for pair in w.names { if pair.0 != m.station && pair.1 == name { return false } }
+  // A title must be the single row the Titled SQL just returned in this walk. It leaves the
+  // entire Rest range intact, including the row hidden by the final limit.
+  // A new body ahead of every kept row displaces exactly the last row.
+  let insert = w.found[0].length() == 0
+  if insert {
+    if m.last_active <= k.rows[0].last_active || m.last_active > 9007199254740991L { return false }
+    let mut titled = true
+    for word in w.words { if !m.title.contains(word) { titled = false; break } }
+    if titled { return false }
+  } else if w.found[0].length() != 1 || w.found[0][0].station != m.station || w.found[0][0].id != m.id {
+    return false
+  }
+  let keep = if insert { n - 1 } else { n }
+  let last = if keep == 0 { m.last_active } else { k.rows[keep - 1].last_active }
+  match span.above { Some(la) if last <= la => return false; _ => () }
+  if insert {
+    w.found[1].push(store::ChatFound::{
+      station: m.station, id: m.id, thread: m.thread, last_active: m.last_active, flags: m.flags, session: m.session,
+      agents: m.agents, shared: m.shared, title: m.title, rest: m.rest,
+    })
+  }
+  for i in 0..<keep { w.found[1].push(k.rows[i]) }
+  true
+}
+
+/// Walk `w` on, by at most `CHAT_FIND_WALK_PARTS` parts (`whole`: to its end, each part in one walk); whether it is
+/// walked.
+fn ClientCore::chat_find_walk_on(self : ClientCore, w : ChatFindWalk, whole : Bool, first_rest : Bool = false) -> sql::SqlResult[Bool] {
+  let mut n = 0
+  while w.part < w.parts.length() && (whole || n < CHAT_FIND_WALK_PARTS) {
+    let most = w.most[w.part]
+    if w.found[w.part].length() >= most {
+      w.part += 1
+      w.from = ChatFindFrom::Top
+      continue
+    }
+    let drive = match w.drives[w.part] {
+      Some(d) => d
+      None => match store::chat_find_drive(self.db, w.parts[w.part], w.key, w.words, names=w.names) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(d) => {
+          w.drives[w.part] = Some(d)
+          d
+        }
+      }
+    }
+    match drive {
+      store::ChatFindDrive::Empty => {
+        w.part += 1
+        w.from = ChatFindFrom::Top
+        continue
+      }
+      _ => ()
+    }
+    let take = fn(span : store::ChatFindSpan) -> sql::SqlResult[Unit] {
+      let need = most - w.found[w.part].length()
+      if need <= 0 {
+        return sql::SqlResult::Ok(())
+      }
+      if first_rest && !whole && w.part == 1 && w.parts[1] is store::ChatFindWhich::Rest && w.from is ChatFindFrom::Top && drive is store::ChatFindDrive::Recent &&
+      w.found[1].length() == 0 && self.chat_rest_take(w, span, need) {
+        return sql::SqlResult::Ok(())
+      }
+      match store::chat_find_walk(
+        self.db, w.parts[w.part], w.key, w.stations, w.words, w.exclude, w.leave_out, need, names=w.names,
+        shared_with=w.shared_with, span=span, drive=Some(drive),
+      ) {
+        sql::SqlResult::Ok(rows) => {
+          for r in rows { w.found[w.part].push(r) }
+          sql::SqlResult::Ok(())
+        }
+        sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      }
+    }
+    let all = store::CHAT_FIND_ALL
+    let mut ended = false
+    if whole || drive is store::ChatFindDrive::Gram(_, _) {
+      // (`Gram` is bounded to <= `CHAT_FIND_GRAM_CAP` (40) rows globally by `chat_find_drive`: one O(1) query finishes the part)
+      match take(all) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+      ended = true
+    } else {
+      match w.from {
+        ChatFindFrom::Tie(la, st, id) => {
+          let span = store::ChatFindSpan::{ ..all, same: Some(la), after: Some((st, id)) }
+          match store::chat_find_part_end(self.db, w.key, span, CHAT_FIND_PART_ROWS) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(None) => {
+              match take(span) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+              w.from = ChatFindFrom::Below(la)
+            }
+            sql::SqlResult::Ok(Some(e)) => {
+              match take(store::ChatFindSpan::{ ..span, upto: Some((e.station, e.id)) }) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+              w.from = ChatFindFrom::Tie(la, e.station, e.id)
+            }
+          }
+        }
+        ChatFindFrom::Top if self.chat_find_was_full(w) => {
+          match store::chat_find_top_time(self.db, w.key, CHAT_FIND_PART_ROWS) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(None) => {
+              match take(all) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+              ended = true
+            }
+            sql::SqlResult::Ok(Some((la, row))) => {
+              match take(store::ChatFindSpan::{ ..all, above: Some(la) }) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+              if w.found[w.part].length() < most {
+                let (st, id) = match store::chat_find_tie_key(self.db, w.key, la, row) {
+                  sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+                  sql::SqlResult::Ok(pair) => pair
+                }
+                match take(store::ChatFindSpan::{ ..all, same: Some(la), upto: Some((st, id)) }) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+                w.from = ChatFindFrom::Tie(la, st, id)
+              }
+            }
+          }
+        }
+        _ => {
+          let below = match w.from { ChatFindFrom::Below(la) => Some(la); _ => None }
+          let span = store::ChatFindSpan::{ ..all, below }
+          match store::chat_find_part_end(self.db, w.key, span, CHAT_FIND_PART_ROWS) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(None) => {
+              match take(span) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+              ended = true
+            }
+            sql::SqlResult::Ok(Some(e)) => {
+              // (the last activities above the part's last row whole, then those of its own up to it)
+              match take(store::ChatFindSpan::{ ..span, above: Some(e.last_active) }) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+              match take(store::ChatFindSpan::{ ..all, same: Some(e.last_active), upto: Some((e.station, e.id)) }) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+              w.from = ChatFindFrom::Tie(e.last_active, e.station, e.id)
+            }
+          }
+        }
+      }
+    }
+    n += 1
+    self.station_searches.find_parts_walked += 1
+    if ended || w.found[w.part].length() >= most {
+      if w.part == 0 && w.parts.length() == 2 && w.parts[0] is store::ChatFindWhich::Titled && w.parts[1] is store::ChatFindWhich::Rest && w.found[0].length() >= most {
+        // (enough titled hits to fill `limit` past every opened chat: no `Rest` hit can rank above them)
+        w.part = w.parts.length()
+      } else {
+        w.part += 1
+      }
+      w.from = ChatFindFrom::Top
+    }
+  }
+  sql::SqlResult::Ok(w.part >= w.parts.length())
+}
+
+/// The rows search `w.asked` takes of each of `w`'s parts, and whether walked whole, as of when the walk began. A
+/// page's search walks at most `CHAT_FIND_WALK_PARTS` parts now, the rest in the turns after (`chat_find_walk_turn`),
+/// keyed by the full query identity `w.asked` so concurrent active queries in different windows never cancel each other
+/// while unsubscribed walks are pruned at once. A walk walked since whose rows moved as `takes` reads them
+/// (`chat_find_moved`) is walked again. One asked by no page (a call's) is walked whole now.
+fn ClientCore::chat_find_parts(self : ClientCore, w : ChatFindWalk, takes : (store::ChatFindMade) -> Bool, first_rest : Bool = false) -> sql::SqlResult[(Bool, ChatFindWalk)] {
+  let s = self.station_searches
+  let key = w.asked
+  match s.find_walks.get(key) {
+    Some(was) => {
+      if was.part < was.parts.length() {
+        match s.find_asker {
+          Some(asker) => {
+            let mut has = false
+            for a in was.askers { if a.topic == asker.topic { has = true } }
+            if !has { was.askers.push(asker) }
+          }
+          None => ()
+        }
+        s.find_partial = true
+        return sql::SqlResult::Ok((false, was))
+      }
+      s.find_walks.remove(key)
+      let rows : Array[store::ChatFound] = []
+      for f in was.found {
+        for r in f { rows.push(r) }
+      }
+      if !self.chat_find_moved(was.gen, rows, takes) {
+        return sql::SqlResult::Ok((true, was))
+      }
+    }
+    None => ()
+  }
+  match s.find_asker {
+    None => {
+      match self.chat_find_walk_on(w, true) {
+        sql::SqlResult::Ok(_) => sql::SqlResult::Ok((true, w))
+        sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      }
+    }
+    Some(asker) => {
+      for k in s.find_walks.keys() {
+        match s.find_walks.get(k) {
+          Some(old) => {
+            let mut alive = false
+            for a in old.askers { if (a.held)() { alive = true } }
+            if !alive { s.find_walks.remove(k) }
+          }
+          None => ()
+        }
+      }
+      let walk = w
+      walk.askers.push(asker)
+      match self.chat_find_walk_on(walk, false, first_rest=first_rest) {
+        sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(true) => sql::SqlResult::Ok((true, walk))
+        sql::SqlResult::Ok(false) => {
+          s.find_walks.set(key, walk)
+          s.find_partial = true
+          sql::SqlResult::Ok((false, walk))
+        }
+      }
+    }
+  }
+}
+
+/// Live walks and cumulative parts, for measuring the work done before an app request.
+pub fn ClientCore::chat_find_progress(self : ClientCore) -> (Int, Int) {
+  (self.station_searches.find_walks.length(), self.station_searches.find_parts_walked)
+}
+
+/// One turn's part of the walks left (`chat_find_parts`): those whose page is gone dropped, one walked on, its page
+/// said again once walked. Whether one was walked on.
+pub fn ClientCore::chat_find_walk_turn(self : ClientCore) -> Bool {
+  let s = self.station_searches
+  for slot in s.find_walks.keys() {
+    let w = match s.find_walks.get(slot) {
+      Some(w) => w
+      None => continue
+    }
+    let mut shown = false
+    for a in w.askers { if (a.held)() { shown = true } }
+    if !shown || w.part >= w.parts.length() {
+      // (gone, or walked and not asked again as its page was said again: nothing waits on it)
+      s.find_walks.remove(slot)
+      continue
+    }
+    let notify = fn() -> Unit {
+      for a in w.askers { if (a.held)() { (a.again)() } }
+    }
+    match self.chat_find_walk_on(w, false) {
+      sql::SqlResult::Err(_) => {
+        s.find_walks.remove(slot)
+        notify()
+      }
+      sql::SqlResult::Ok(false) => ()
+      sql::SqlResult::Ok(true) => notify()
+    }
+    return true
+  }
+  false
+}
+
+/// Every row left made, unbudgeted, after a turn of the walks (a driver's or test's: what the register's steps and the
+/// core's turns would do one at a time); whether anything was done.
+pub fn ClientCore::chat_find_turn(self : ClientCore) -> Bool {
+  if self.chat_find_walk_turn() {
+    return true
+  }
+  if !self.chat_find_kept() || self.db.is_read_only() || !self.chat_find_left() {
+    return false
+  }
+  // (the burst settled first, as the register settles it before a step)
+  match self.db.flush_soon() {
+    sql::SqlResult::Err(_) => return false
+    sql::SqlResult::Ok(_) => ()
+  }
+  match self.chat_find_maint_step(None, CHAT_FIND_INLINE) {
+    store::MaintStepped::More(more) => more || self.chat_find_left()
+    _ => false
+  }
+}
+
+/// The rows a search reads made first where few are left (those a station's last writes marked); the search
+/// answered with rows left is said again once they are made (`find_owed`).
+fn ClientCore::chat_find_settle(self : ClientCore) -> Unit {
+  // (asked of the database each search, one probe of the index: a write this core's statements did not say, as
+  // another core's or a test's at the database, marks rows all the same)
+  self.station_searches.find_checked = -1L
+  if !self.chat_find_left() {
+    return
+  }
+  if !self.db.is_read_only() && !self.chat_find_filling() {
+    let _ = self.chat_find_step(CHAT_FIND_INLINE)
+  }
+  if self.chat_find_left() {
+    self.station_searches.find_owed = true
+    self.maint_chat_find()
+  }
+}
+
+/// A hit found: its rank, its place among the chats opened, its row.
+fn chat_found_ranked(f : store::ChatFound, rank : Int, places : Map[String, Int], max_open : Int) -> (Int, Int, store::ChatFound) {
+  (rank, views::listed_found_opened(places, max_open, f.station, f.id, f.session, f.agents), f)
+}
+
+fn chat_found_cmp(a : (Int, Int, store::ChatFound), b : (Int, Int, store::ChatFound)) -> Int {
+  if a.0 != b.0 { b.0 - a.0 }
+  else if a.1 != b.1 { a.1 - b.1 }
+  else if a.2.last_active > b.2.last_active { -1 }
+  else if a.2.last_active < b.2.last_active { 1 }
+  else {
+    let by_station = views::listed_cmp_text(a.2.station, b.2.station)
+    if by_station != 0 { by_station } else { views::listed_cmp_text(a.2.id, b.2.id) }
+  }
+}
+
+/// What a search asked, as it keeps what it found by it.
+fn chat_find_asked(parts : Array[String]) -> String {
+  parts.join("\u{2}")
+}
+
+/// What search `asked` found as of now, where it stands: kept from before and no row noted since was among its hits
+/// (`rows`) or is one `takes` would take now. A kept search none of whose changes were noted (more than `CHAT_FIND_LOG`
+/// since) is walked again.
+fn ClientCore::chat_find_standing(self : ClientCore, asked : String, takes : (store::ChatFindMade) -> Bool, keep_rest : Bool = false) -> Option[ChatFindKept] {
+  let s = self.station_searches
+  let kept = match s.find_kept.get(asked) {
+    Some(k) => k
+    None => return None
+  }
+  if self.chat_find_moved(kept.gen, kept.rows, takes) {
+    return None
+  }
+  // Passing moved proves that no changed row left or entered the prefix. Do not carry the proof
+  // across a pending walk, an ambiguous query or a generation that has yet to settle.
+  if kept.rest_full && !keep_rest { kept.rest_full = false }
+  kept.gen = s.find_gen
+  Some(kept)
+}
+
+/// Whether what a search found as of `gen` (`rows`) may not stand now: a row noted since was among them or is one
+/// `takes` would take, or more were noted than the log holds.
+fn ClientCore::chat_find_moved(self : ClientCore, gen : Int64, rows : Array[store::ChatFound], takes : (store::ChatFindMade) -> Bool) -> Bool {
+  let s = self.station_searches
+  if gen == s.find_gen {
+    return false
+  }
+  if s.find_log.length() == 0 || s.find_log[0].gen > gen + 1L {
+    return true
+  }
+  let held : Map[String, Bool] = Map::new()
+  for f in rows { held.set(f.station + "\u{1}" + f.id, true) }
+  for c in s.find_log {
+    if c.gen <= gen {
+      continue
+    }
+    if held.get(c.station + "\u{1}" + c.id).is_some() {
+      return true
+    }
+    match c.made {
+      Some(m) => if takes(m) { return true }
+      None => ()
+    }
+  }
+  false
+}
+
+/// What search `asked` found, kept (at most `CHAT_FIND_KEPT_MOST` searches: the one kept longest let go of past it).
+fn ClientCore::chat_find_keep(self : ClientCore, asked : String, gen : Int64, rows : Array[store::ChatFound], hits : Array[store::SearchChatHit], split : Int, rest_full : Bool = false) -> Unit {
+  let s = self.station_searches
+  if s.find_kept.get(asked).is_none() {
+    if s.find_kept_order.length() >= CHAT_FIND_KEPT_MOST {
+      let drop = s.find_kept_order.length() - CHAT_FIND_KEPT_MOST + 1
+      let next_order : Array[String] = []
+      for i in 0..<s.find_kept_order.length() {
+        if i < drop {
+          s.find_kept.remove(s.find_kept_order[i])
+        } else {
+          next_order.push(s.find_kept_order[i])
+        }
+      }
+      s.find_kept_order = next_order
+    }
+    s.find_kept_order.push(asked)
+  }
+  s.find_kept.set(asked, ChatFindKept::{ gen, rows, hits, split, rest_full })
+}
+
+/// A walk of `parts` not begun.
+fn chat_find_walk_of(
+  asked : String, gen : Int64, key : String, stations : Array[String], words : Array[String], exclude : String,
+  leave_out : Int, names : Array[(String, String)], shared_with : String, parts : Array[store::ChatFindWhich],
+  most : Array[Int],
+) -> ChatFindWalk {
+  let found : Array[Array[store::ChatFound]] = []
+  let drives : Array[Option[store::ChatFindDrive]] = []
+  for _ in parts {
+    found.push([])
+    drives.push(None)
+  }
+  ChatFindWalk::{
+    asked, askers: [], gen, key, stations, words, exclude, leave_out, names, shared_with, parts, drives, most, found,
+    hits_by: Map::new(), part: 0, from: ChatFindFrom::Top,
+  }
+}
+
+/// The records of `rows`, in their order, as a search shows them (`kept` reuses records already read in an earlier
+/// part of the same walk so a multi-part walk reads each chat's record at most once).
+fn ClientCore::chat_find_hits(
+  self : ClientCore, rows : Array[store::ChatFound], kept : Map[String, store::SearchChatHit],
+) -> sql::SqlResult[Array[store::SearchChatHit]] {
+  let missing : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  for f in rows {
+    let k = f.station + "\u{1}" + f.id
+    if kept.get(k).is_none() && seen.get(k).is_none() {
+      seen.set(k, true)
+      missing.push((f.station, f.id))
+    }
+  }
+  if missing.length() > 0 {
+    match store::chat_find_records(self.db, missing) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(records) => {
+        for r in records { kept.set(r.station + "\u{1}" + r.id, r) }
+      }
+    }
+  }
+  let out : Array[store::SearchChatHit] = []
+  for f in rows {
+    match kept.get(f.station + "\u{1}" + f.id) {
+      Some(r) => out.push(r)
+      None => ()
+    }
+  }
+  sql::SqlResult::Ok(out)
+}
+
+/// `listed_search_ranked_hits` of `words` (at least one) read of `chat_find`: the best `limit` of the chats of
+/// `briefs`' stations, as it orders them, each walk stopping at what it takes; None where the rows are not kept here
+/// (then it is asked).
+fn ClientCore::chat_find_ranked(
+  self : ClientCore,
+  briefs : Array[views::StationBrief],
+  words : Array[String],
+  exclude : String,
+  limit : Int,
+  picker : Bool,
+  opened : Array[(String, String)],
+  extra_leave_out : Int = 0,
+) -> Option[sql::SqlResult[Array[store::SearchChatHit]]] {
+  if words.length() == 0 || !self.chat_find_kept() {
+    return None
+  }
+  self.chat_find_settle()
+  if limit <= 0 || briefs.length() == 0 {
+    return Some(sql::SqlResult::Ok([]))
+  }
+  let key = self.chat_find_key()
+  let stations : Array[String] = []
+  let names : Array[(String, String)] = []
+  let name_of : Map[String, String] = Map::new()
+  let parts = ["ranked", key, exclude, limit.to_string(), if picker { "1" } else { "0" }, extra_leave_out.to_string()]
+  let place = parts.copy()
+  for w in words { parts.push(w) }
+  parts.push("")
+  place.push("")
+  for b in briefs {
+    stations.push(b.address)
+    let folded = views::search_fold(b.name)
+    names.push((b.address, folded))
+    name_of.set(b.address, folded)
+    parts.push(b.address)
+    parts.push(folded)
+    place.push(b.address)
+    place.push(folded)
+  }
+  parts.push("")
+  place.push("")
+  for o in opened {
+    parts.push(o.0)
+    parts.push(o.1)
+    place.push(o.0)
+    place.push(o.1)
+  }
+  let asked = chat_find_asked(parts)
+  let leave_out = store::CHAT_FIND_PENDING + (if picker { store::CHAT_FIND_LED } else { 0 }) + extra_leave_out
+  let takes = fn(m : store::ChatFindMade) -> Bool {
+    name_of.get(m.station).is_some() && (m.flags & leave_out) == 0 &&
+    !views::listed_found_excluded(m.id, m.session, m.agents, exclude) &&
+    views::listed_found_rank(m.title, m.rest, name_of.get(m.station).unwrap_or(""), words) > 0
+  }
+  let s = self.station_searches
+  // The common unchanged answer needs no query validation or text scan.
+  match s.find_kept.get(asked) {
+    Some(k) if k.gen == s.find_gen => return Some(sql::SqlResult::Ok(k.hits))
+    _ => ()
+  }
+  let first_rest = s.find_walks.length() == 0 && chat_rest_query(parts, name_of, stations, words, opened.length())
+  match self.chat_find_standing(asked, takes, keep_rest=first_rest && chat_rest_ready(s, key)) {
+    Some(k) => return Some(sql::SqlResult::Ok(k.hits))
+    None => ()
+  }
+  match store::chat_find_has_any(self.db, stations) {
+    sql::SqlResult::Ok(false) => return Some(sql::SqlResult::Ok([]))
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+    sql::SqlResult::Ok(true) => ()
+  }
+  let places = views::listed_search_opened_places(opened)
+  let max_open = opened.length()
+  let pool : Array[(Int, Int, store::ChatFound)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(f : store::ChatFound) -> Unit {
+    let k = f.station + "\u{1}" + f.id
+    if seen.get(k).is_some() || name_of.get(f.station).is_none() || (f.flags & leave_out) != 0 || views::listed_found_excluded(f.id, f.session, f.agents, exclude) {
+      return
+    }
+    let rank = views::listed_found_rank(f.title, f.rest, name_of.get(f.station).unwrap_or(""), words)
+    if rank > 0 {
+      seen.set(k, true)
+      pool.push(chat_found_ranked(f, rank, places, max_open))
+    }
+  }
+  // (those opened here first among their rank: by their keys; the rest walked, as many as could be shown past them)
+  match store::chat_find_opened(self.db, key, opened) {
+    sql::SqlResult::Ok(rows) => { for f in rows { add(f) } }
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+  }
+  let most = limit + pool.length()
+  let walk = chat_find_walk_of(
+    asked, self.station_searches.find_gen, key, stations, words, exclude, leave_out, names, "",
+    [store::ChatFindWhich::Titled, store::ChatFindWhich::Rest], [most, most],
+  )
+  let (walked, w) = match self.chat_find_parts(walk, takes, first_rest=first_rest) {
+    sql::SqlResult::Ok(x) => x
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+  }
+  if !walked && self.station_searches.find_defer {
+    return Some(sql::SqlResult::Ok([]))
+  }
+  for f in w.found {
+    for r in f { add(r) }
+  }
+  let sorted = views::js_sort(pool, chat_found_cmp)
+  let rows : Array[store::ChatFound] = []
+  for i in 0..<sorted.length() {
+    if i >= limit { break }
+    rows.push(sorted[i].2)
+  }
+  match self.chat_find_hits(rows, w.hits_by) {
+    sql::SqlResult::Err(e) => Some(sql::SqlResult::Err(e))
+    sql::SqlResult::Ok(hits) => {
+      if walked {
+        let full = first_rest && chat_rest_full(self.station_searches, w, rows, hits)
+        self.chat_find_keep(asked, w.gen, rows, hits, rows.length(), rest_full=full)
+      }
+      Some(sql::SqlResult::Ok(hits))
+    }
+  }
+}
+
+/// `listed_search_outside_bounded` of `words` read of `chat_find`: of another workspace's stations `briefs`, the best
+/// `limit` titled chats shared with `ws_scope` and the best `limit` not, none led; None where the rows are not kept
+/// here.
+fn ClientCore::chat_find_outside(
+  self : ClientCore,
+  briefs : Array[views::StationBrief],
+  words : Array[String],
+  limit : Int,
+  ws_scope : String,
+  opened : Array[(String, String)],
+) -> Option[sql::SqlResult[(Array[store::SearchChatHit], Array[store::SearchChatHit])]] {
+  if words.length() == 0 || !self.chat_find_kept() {
+    return None
+  }
+  self.chat_find_settle()
+  if limit <= 0 || briefs.length() == 0 {
+    return Some(sql::SqlResult::Ok(([], [])))
+  }
+  let key = self.chat_find_key()
+  let stations : Array[String] = []
+  let parts = ["outside", key, ws_scope, limit.to_string()]
+  let place = parts.copy()
+  for w in words { parts.push(w) }
+  parts.push("")
+  place.push("")
+  for b in briefs {
+    stations.push(b.address)
+    parts.push(b.address)
+    place.push(b.address)
+  }
+  parts.push("")
+  place.push("")
+  for o in opened {
+    parts.push(o.0)
+    parts.push(o.1)
+    place.push(o.0)
+    place.push(o.1)
+  }
+  let asked = chat_find_asked(parts)
+  let leave_out = store::CHAT_FIND_PENDING + store::CHAT_FIND_LED + store::CHAT_FIND_UNTITLED
+  let takes = fn(m : store::ChatFindMade) -> Bool {
+    stations.contains(m.station) && (m.flags & leave_out) == 0 && views::listed_found_rank(m.title, m.rest, "", words) == 2
+  }
+  let split_kept = fn(hits : Array[store::SearchChatHit], split : Int) -> (Array[store::SearchChatHit], Array[store::SearchChatHit]) {
+    let shared : Array[store::SearchChatHit] = []
+    let rest : Array[store::SearchChatHit] = []
+    for i in 0..<hits.length() {
+      if i < split { shared.push(hits[i]) } else { rest.push(hits[i]) }
+    }
+    (shared, rest)
+  }
+  match self.chat_find_standing(asked, takes) {
+    Some(k) => return Some(sql::SqlResult::Ok(split_kept(k.hits, k.split)))
+    None => ()
+  }
+  match store::chat_find_has_any(self.db, stations) {
+    sql::SqlResult::Ok(false) => return Some(sql::SqlResult::Ok(([], [])))
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+    sql::SqlResult::Ok(true) => ()
+  }
+  let places = views::listed_search_opened_places(opened)
+  let max_open = opened.length()
+  let opened_rows = match store::chat_find_opened(self.db, key, opened) {
+    sql::SqlResult::Ok(rows) => rows
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+  }
+  let pool_of = fn(shared : Bool, walked : Array[store::ChatFound]) -> Array[(Int, Int, store::ChatFound)] {
+    let pool : Array[(Int, Int, store::ChatFound)] = []
+    let seen : Map[String, Bool] = Map::new()
+    let add = fn(f : store::ChatFound) -> Unit {
+      let k = f.station + "\u{1}" + f.id
+      if seen.get(k).is_some() || !stations.contains(f.station) || (f.flags & leave_out) != 0 || f.shared.contains("\n" + ws_scope + "\n") != shared {
+        return
+      }
+      if views::listed_found_rank(f.title, f.rest, "", words) == 2 {
+        seen.set(k, true)
+        pool.push(chat_found_ranked(f, 2, places, max_open))
+      }
+    }
+    for f in opened_rows { add(f) }
+    for f in walked { add(f) }
+    pool
+  }
+  let best = fn(pool : Array[(Int, Int, store::ChatFound)]) -> Array[store::ChatFound] {
+    let sorted = views::js_sort(pool, chat_found_cmp)
+    let out : Array[store::ChatFound] = []
+    for i in 0..<sorted.length() {
+      if i >= limit { break }
+      out.push(sorted[i].2)
+    }
+    out
+  }
+  let walk = chat_find_walk_of(
+    asked, self.station_searches.find_gen, key, stations, words, "", leave_out, [], ws_scope,
+    [store::ChatFindWhich::TitledShared(true), store::ChatFindWhich::TitledShared(false)],
+    [limit + pool_of(true, []).length(), limit + pool_of(false, []).length()],
+  )
+  let (walked, w) = match self.chat_find_parts(walk, takes) {
+    sql::SqlResult::Ok(x) => x
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+  }
+  if !walked && self.station_searches.find_defer {
+    return Some(sql::SqlResult::Ok(([], [])))
+  }
+  let shared = best(pool_of(true, w.found[0]))
+  let rest = best(pool_of(false, w.found[1]))
+  let rows : Array[store::ChatFound] = []
+  for f in shared { rows.push(f) }
+  for f in rest { rows.push(f) }
+  match self.chat_find_hits(rows, w.hits_by) {
+    sql::SqlResult::Err(e) => Some(sql::SqlResult::Err(e))
+    sql::SqlResult::Ok(hits) => {
+      // (a record gone between the walk and its read: kept as read, its split where it falls)
+      let mut split = 0
+      for h in hits {
+        for f in shared {
+          if f.station == h.station && f.id == h.id { split += 1 }
+        }
+      }
+      if walked {
+        self.chat_find_keep(asked, w.gen, rows, hits, split)
+      }
+      Some(sql::SqlResult::Ok(split_kept(hits, split)))
+    }
+  }
+}
+
+/// The most recent `limit` chats of `briefs`' stations leaving out `leave_out` flags and those `exclude` excludes,
+/// those `opened` names first (`views::listed_search_opened_places`), read of `chat_find` in `last_active DESC` order:
+/// `ChatFind.recent` (`client/core-ts/src/db/chat-find.ts`), for empty-query `search`, `chatSearch` and `shareIn`. What
+/// it found is kept as `chat_find_ranked`'s is (`find_kept`), only while no row is left to make. None where `chat_find`
+/// is not kept here, or, with `fallback_if_incomplete`, while rows are left to make (the caller then reads `chat`'s
+/// `chat_recent` order, never half a list).
+fn ClientCore::chat_find_recent(
+  self : ClientCore,
+  briefs : Array[views::StationBrief],
+  leave_out : Int,
+  limit : Int,
+  exclude : String = "",
+  opened : Array[(String, String)] = [],
+  fallback_if_incomplete : Bool = false,
+) -> Option[sql::SqlResult[Array[store::SearchChatHit]]] {
+  if !self.chat_find_kept() {
+    return None
+  }
+  self.chat_find_settle()
+  let left = self.chat_find_left()
+  if fallback_if_incomplete && left {
+    return None
+  }
+  if limit <= 0 || briefs.length() == 0 {
+    return Some(sql::SqlResult::Ok([]))
+  }
+  let key = self.chat_find_key()
+  let stations : Array[String] = []
+  let st_set : Map[String, Bool] = Map::new()
+  let parts = ["recent", key, exclude, leave_out.to_string(), limit.to_string()]
+  for b in briefs {
+    stations.push(b.address)
+    st_set.set(b.address, true)
+    parts.push(b.address)
+  }
+  parts.push("")
+  for o in opened {
+    parts.push(o.0)
+    parts.push(o.1)
+  }
+  let asked = chat_find_asked(parts)
+  let takes = fn(m : store::ChatFindMade) -> Bool {
+    st_set.get(m.station).is_some() && (m.flags & leave_out) == 0 && !views::listed_found_excluded(m.id, m.session, m.agents, exclude)
+  }
+  let s = self.station_searches
+  if !left {
+    match s.find_kept.get(asked) {
+      Some(k) if k.gen == s.find_gen => return Some(sql::SqlResult::Ok(k.hits))
+      _ => ()
+    }
+    match self.chat_find_standing(asked, takes) {
+      Some(k) => return Some(sql::SqlResult::Ok(k.hits))
+      None => ()
+    }
+  }
+  let gen = s.find_gen
+  match store::chat_find_has_any(self.db, stations) {
+    sql::SqlResult::Ok(false) => return Some(sql::SqlResult::Ok([]))
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+    sql::SqlResult::Ok(true) => ()
+  }
+  let places = views::listed_search_opened_places(opened)
+  let max_open = opened.length()
+  let pool : Array[(Int, Int, store::ChatFound)] = []
+  let seen : Map[String, Bool] = Map::new()
+  let add = fn(f : store::ChatFound) -> Unit {
+    let k = f.station + "\u{1}" + f.id
+    if seen.get(k).is_some() || st_set.get(f.station).is_none() || (f.flags & leave_out) != 0 || views::listed_found_excluded(f.id, f.session, f.agents, exclude) {
+      return
+    }
+    seen.set(k, true)
+    pool.push(chat_found_ranked(f, 1, places, max_open))
+  }
+  // (those opened here first: by their keys; then the latest, as many as could be shown past them)
+  if opened.length() > 0 {
+    match store::chat_find_opened(self.db, key, opened) {
+      sql::SqlResult::Ok(rows) => { for f in rows { add(f) } }
+      sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+    }
+  }
+  match store::chat_find_walk(self.db, store::ChatFindWhich::Titled, key, stations, [], exclude, leave_out, limit + pool.length()) {
+    sql::SqlResult::Ok(rows) => { for f in rows { add(f) } }
+    sql::SqlResult::Err(e) => return Some(sql::SqlResult::Err(e))
+  }
+  let sorted = views::js_sort(pool, chat_found_cmp)
+  let rows : Array[store::ChatFound] = []
+  for i in 0..<sorted.length() {
+    if i >= limit { break }
+    rows.push(sorted[i].2)
+  }
+  match self.chat_find_hits(rows, Map::new()) {
+    sql::SqlResult::Err(e) => Some(sql::SqlResult::Err(e))
+    sql::SqlResult::Ok(hits) => {
+      // (half a list, read while rows are left to make, is never kept)
+      if !left && !self.chat_find_left() {
+        self.chat_find_keep(asked, gen, rows, hits, hits.length())
+      }
+      Some(sql::SqlResult::Ok(hits))
+    }
+  }
+}
+
+/// Batch lookup of chats by `(station, key)` (matching `chat.id`, `chat.session`, and when `include_agent` is true
+/// also `chat_agent.session` for any target not matched by id/session): one batched statement via `store::chat_named_many`,
+/// filtered by this account's read permission on each target station. Keyed by `station + "\u{1}" + key`.
+pub fn ClientCore::chat_find_by_ids(
+  self : ClientCore,
+  targets : Array[(String, String)],
+  archived_records : Bool = false,
+  columns_only : Bool = false,
+  include_agent : Bool = false,
+  check_chats_key : Bool = false,
+) -> Map[String, store::ChatNamed] {
+  let out : Map[String, store::ChatNamed] = Map::new()
+  let allowed : Array[(String, String)] = []
+  let seen : Map[String, Bool] = Map::new()
+  for t in targets {
+    let st = t.0
+    let id = t.1
+    if st.length() == 0 || id.length() == 0 {
+      continue
+    }
+    let k = st + "\u{1}" + id
+    if seen.contains(k) {
+      continue
+    }
+    seen.set(k, true)
+    let ok = if check_chats_key {
+      self.can_read_workspace(present::choose_scope_of(st)) && self.can_read_station(st) && self.can_read_station_key(st, "chats:" + st)
+    } else {
+      self.can_read_station(st)
+    }
+    if ok {
+      allowed.push((st, id))
+    }
+  }
+  if allowed.length() == 0 {
+    return out
+  }
+  match store::chat_named_many(self.db, allowed, archived_records, columns_only=columns_only) {
+    sql::SqlResult::Ok(rows) => {
+      for k in rows.keys() {
+        match rows.get(k) {
+          Some(v) => out.set(k, v)
+          None => ()
+        }
+      }
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+  if include_agent {
+    for t in allowed {
+      let k = t.0 + "\u{1}" + t.1
+      if out.contains(k) {
+        continue
+      }
+      match store::get_chat_by_session_any(self.db, t.0, t.1) {
+        sql::SqlResult::Ok(Some(rec)) => {
+          let archived = rec.archived != 0
+          let json = if columns_only || (archived && !archived_records) { None } else { Some(rec.json) }
+          out.set(k, store::ChatNamed::{ id: rec.id, marked: false, json, title: None, thread: None, archived, mine: false })
+        }
+        _ => ()
+      }
+    }
+  }
+  out
+}
+
+/// Batch lookup of chats by their links (`chat_link_target` + `views::resolve_station_now`), delegating to
+/// `chat_find_by_ids` in one batch. Returns hits keyed by each original link string.
+pub fn ClientCore::chat_find_by_links(
+  self : ClientCore,
+  links : Array[String],
+  here : String = "",
+  archived_records : Bool = false,
+  columns_only : Bool = false,
+  include_agent : Bool = false,
+  check_chats_key : Bool = false,
+) -> Map[String, store::ChatNamed] {
+  let out : Map[String, store::ChatNamed] = Map::new()
+  let parsed : Array[(String, String, String)] = []
+  let targets : Array[(String, String)] = []
+  for link in links {
+    match chat_link_target(link, here, cloud_origin=self.cloud_origin) {
+      Some((st0, id)) => {
+        let st = views::resolve_station_now(self.db, st0)
+        parsed.push((link, st, id))
+        targets.push((st, id))
+      }
+      None => ()
+    }
+  }
+  if targets.length() == 0 {
+    return out
+  }
+  let found = self.chat_find_by_ids(
+    targets,
+    archived_records=archived_records,
+    columns_only=columns_only,
+    include_agent=include_agent,
+    check_chats_key=check_chats_key,
+  )
+  for p in parsed {
+    match found.get(p.1 + "\u{1}" + p.2) {
+      Some(v) => out.set(p.0, v)
+      None => ()
+    }
+  }
+  out
+}

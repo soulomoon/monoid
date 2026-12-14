@@ -1,0 +1,220 @@
+// Regression tests for Pion station usage route ETag / remoteRuns=0 parsing,
+// bounded `thread_sessions_thread_joined` covering index, and `first_text_batch`.
+
+import "base_codec"
+import "readops_core"
+import "readops_usage"
+import "sql_db"
+import "station_store"
+
+fn uve_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("usage_version_etag_test failed: " + msg)
+  }
+}
+
+test "GET /usage parses remoteRuns=0, differentiates usage_etag_extra, and computes exact s1a_etag for 304 without sync file I/O" {
+  let viewer_owner = base_codec::json_obj([("role", base_codec::json_str("owner")), ("email", base_codec::json_str("alice@example.com"))])
+  let viewer_member = base_codec::json_obj([("role", base_codec::json_str("member")), ("email", base_codec::json_str("alice@example.com"))])
+  let fs_off = match parse_usage_query_fields([("from", "1000"), ("to", "2000"), ("tz", "0"), ("remoteRuns", "0"), ("remoteFrom", "500")], "en", viewer_owner) {
+    Ok(fs) => fs
+    Err(e) => panic("parse_usage_query_fields off failed: " + e)
+  }
+  let obj_off = base_codec::json_obj(fs_off)
+  uve_must(match base_codec::json_get(obj_off, "remoteRuns") { Some(Bool(false)) => true; _ => false }, "remoteRuns=0 parses as false")
+  let fs_on = match parse_usage_query_fields([("from", "1000"), ("to", "2000"), ("tz", "0")], "en", viewer_owner) {
+    Ok(fs) => fs
+    Err(e) => panic("parse_usage_query_fields default failed: " + e)
+  }
+  let obj_on = base_codec::json_obj(fs_on)
+  uve_must(match base_codec::json_get(obj_on, "remoteRuns") { Some(Bool(true)) => true; _ => false }, "omitted remoteRuns defaults to true")
+
+  let body_a = "{\"from\":1000,\"to\":2000,\"rows\":[{\"day\":\"2026-12-11\",\"calls\":1}]}"
+  let body_b = "{\"from\":1000,\"to\":2000,\"rows\":[{\"day\":\"2026-12-11\",\"calls\":2}]}"
+  let extra_off = usage_etag_extra("en", fs_off)
+  let extra_on = usage_etag_extra("en", fs_on)
+  uve_must(extra_off != extra_on, "remoteRuns=0 vs true yields distinct etag extra")
+
+  let etag1 = readops_core::s1a_etag("usage", viewer_owner, extra_off, body_a)
+  let etag2 = readops_core::s1a_etag("usage", viewer_owner, extra_off, body_a)
+  let etag_on = readops_core::s1a_etag("usage", viewer_owner, extra_on, body_a)
+  let etag_member = readops_core::s1a_etag("usage", viewer_member, extra_off, body_a)
+  let etag_b = readops_core::s1a_etag("usage", viewer_owner, extra_off, body_b)
+  uve_must(etag1 == etag2, "s1a_etag is deterministic for identical body & extra")
+  uve_must(readops_core::if_none_match_hit(Some(etag1), etag2), "if_none_match_hit matches identical etag")
+  uve_must(etag1 != etag_on, "s1a_etag differs when remoteRuns flag differs")
+  uve_must(etag1 != etag_member, "s1a_etag differs when viewer role differs")
+  uve_must(etag1 != etag_b, "s1a_etag differs when response body changes")
+}
+
+test "GET /usage/workload's ETag is of its window and asker and what it says but asOf (api/routes/usage.ts workloadTag)" {
+  let owner = base_codec::json_obj([("role", base_codec::json_str("owner")), ("email", base_codec::json_str("lin@example.com"))])
+  let member = base_codec::json_obj([("role", base_codec::json_str("member")), ("email", base_codec::json_str("lin@example.com"))])
+  let extra = "1000\u{0}9000\u{0}900000"
+  let at = fn(as_of : String, agent : String) -> String {
+    "{\"from\":1000,\"to\":9000,\"stepMs\":900000,\"asOf\":" + as_of + ",\"buckets\":[{\"at\":1000,\"agent\":" + agent + "}]}"
+  }
+  let t1 = workload_tag(owner, extra, at("5000", "1000"))
+  uve_must(t1 == workload_tag(owner, extra, at("8000", "1000")), "a later asOf of the same buckets keeps its tag")
+  uve_must(t1 != workload_tag(owner, extra, at("5000", "2000")), "other buckets, another tag")
+  uve_must(t1 != workload_tag(member, extra, at("5000", "1000")), "another asker, another tag")
+  uve_must(t1 != workload_tag(owner, "1000\u{0}9000\u{0}1800000", at("5000", "1000")), "another window, another tag")
+  uve_must(t1.starts_with("\"") && t1.length() == 34, "a quoted 32-hex tag")
+  uve_must(workload_tag(owner, extra, "not json") == readops_core::s1a_etag("workload", owner, extra, "not json"), "what is not an object is tagged as it is")
+}
+
+test "thread_sessions_thread_joined covering index avoids TEMP B-TREE, skips large legacy stores, and first_text_batch batches untitled threads" {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("open :memory: failed: " + e.message)
+  }
+  match station_store::init_schema(db, now_ms=1000L) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema failed: " + e.message)
+  }
+  let _ = db.exec("INSERT INTO threads (id, surface, channel, thread_ts, title, created_at) VALUES (1, 'slack', 'C1', 't1', 'Slack Thread', 1000), (2, 'chat', 'chat', 't2', 'Chat Thread', 1000), (3, 'feishu', 'oc_1', 't3', 'Feishu Thread', 1000)")
+  for i in 0..<60 {
+    let ts_ms = 1000 + i
+    let conn = if i == 0 { "chat" } else if i == 1 { "conn-earliest" } else { "conn-" + i.to_string() }
+    let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, ?, ?, ?)", [base_codec::json_str("s1-" + i.to_string()), base_codec::json_str(conn), base_codec::json_int(ts_ms)])
+    let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (2, ?, ?, ?)", [base_codec::json_str("s2-" + i.to_string()), base_codec::json_str("conn-ignored"), base_codec::json_int(ts_ms)])
+    let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (3, ?, ?, ?)", [base_codec::json_str("s3-" + i.to_string()), base_codec::json_str("fs-" + i.to_string()), base_codec::json_int(2000 - i)])
+  }
+  // Verify EXPLAIN QUERY PLAN uses thread_sessions_thread_joined without TEMP B-TREE.
+  let plan_rows = match db.all(
+    "EXPLAIN QUERY PLAN SELECT ts.connect FROM thread_sessions ts WHERE ts.thread = 1 AND ts.connect != 'chat' ORDER BY ts.joined_at, ts.rowid LIMIT 1",
+    [],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("EXPLAIN failed: " + e.message)
+  }
+  let sb = StringBuilder::new()
+  for i in 0..<plan_rows.length() {
+    sb.write_string(readops_core::js_text(readops_core::field(plan_rows[i], "detail")))
+    sb.write_string(" | ")
+  }
+  let plan_str = sb.to_string()
+  uve_must(plan_str.contains("thread_sessions_thread_joined"), "expected covering index in plan: " + plan_str)
+  uve_must(!plan_str.contains("TEMP B-TREE"), "expected no TEMP B-TREE in plan: " + plan_str)
+
+  let rows = match readops_usage::load_usage_threads_chunk(db, [base_codec::json_int(1), base_codec::json_int(2), base_codec::json_int(3)]) {
+    Ok(rs) => rs
+    Err(_) => panic("load_usage_threads_chunk failed")
+  }
+  uve_must(rows.length() == 3, "bounded to 3 thread rows, got " + rows.length().to_string())
+  for i in 0..<rows.length() {
+    let r = rows[i]
+    let id_s = readops_core::js_text(readops_core::field(r, "id"))
+    let fc_s = base_codec::json_stringify(readops_core::field(r, "first_connect"))
+    if id_s == "1" {
+      uve_must(fc_s == "\"conn-earliest\"", "slack thread picks earliest non-chat connect, got " + fc_s)
+    } else if id_s == "2" {
+      uve_must(fc_s == "null", "chat thread has NULL first_connect, got " + fc_s)
+    } else if id_s == "3" {
+      uve_must(fc_s == "\"fs-59\"", "feishu thread picks earliest joined_at connect, got " + fc_s)
+    }
+  }
+
+  // first_text_batch resolves 50 external untitled threads in a single batched query when merged is ready.
+  let ids5 : Array[base_codec::Json] = []
+  let ids50 : Array[base_codec::Json] = []
+  for i in 100..<150 {
+    let _ = db.run("INSERT INTO threads (id, surface, channel, thread_ts, title, auto_title, created_at) VALUES (?, 'slack', 'C1', ?, NULL, NULL, 1000)", [base_codec::json_int(i), base_codec::json_str("ts-" + i.to_string())])
+    let _ = db.run("INSERT INTO entries (thread, n, kind, author_kind, author, text, at) VALUES (?, 1, 'message', 'person', 'alice@example.com', ?, 1000)", [base_codec::json_int(i), base_codec::json_str("first message " + i.to_string())])
+    if i < 105 { ids5.push(base_codec::json_int(i)) }
+    ids50.push(base_codec::json_int(i))
+  }
+  match readops_core::first_text_batch(db, ids5) {
+    Ok(Some(m5)) => uve_must(m5.length() == 5, "first_text_batch(5) returned 5 rows, got " + m5.length().to_string())
+    Ok(None) => panic("expected merged_read_ready to be true")
+    Err(_) => panic("first_text_batch(5) errored")
+  }
+  match readops_core::first_text_batch(db, ids50) {
+    Ok(Some(m50)) => uve_must(m50.length() == 50, "first_text_batch(50) returned 50 rows, got " + m50.length().to_string())
+    Ok(None) => panic("expected merged_read_ready to be true")
+    Err(_) => panic("first_text_batch(50) errored")
+  }
+
+  // Large legacy store (> 64 thread_sessions rows) with index dropped skips synchronous index creation on reopen.
+  let _ = db.exec("DROP INDEX IF EXISTS thread_sessions_thread_joined")
+  for i in 1..<201 {
+    let _ = db.run("INSERT INTO thread_sessions (thread, session, connect, joined_at) VALUES (1, ?, 'slack', ?)", [base_codec::json_str("leg-" + i.to_string()), base_codec::json_int64(2000L + i.to_int64())])
+  }
+  let _ = station_store::add_thread_sessions_joined_index(db)
+  let has_idx = match db.has_schema("index", "thread_sessions_thread_joined") {
+    Ok(found) => found
+    Err(_) => true
+  }
+  uve_must(!has_idx, "large legacy store (>64 thread_sessions) must skip synchronous index creation")
+  db.close()
+}
+
+test "Round 5 P2-4: batched unresolved_homes lookup stays bounded (1 row/home, O(1) VM steps) when threads per home scale 100 -> 300" {
+  let run_scale = fn(per_home : Int) -> (Int, Int) {
+    let db = match sql_db::Db::create(":memory:") {
+      Ok(d) => d
+      Err(e) => panic("open :memory: failed: " + e.message)
+    }
+    match station_store::init_schema(db, now_ms=1000L) {
+      Ok(_) => ()
+      Err(e) => panic("init_schema failed: " + e.message)
+    }
+    let mut tid = 1
+    for h_idx in 0..<2 {
+      let h = "home-auto-" + h_idx.to_string()
+      for k in 0..<per_home {
+        let cb = if k == 0 { "owner" + h_idx.to_string() + "@example.com" } else { "later@example.com" }
+        let _ = db.run(
+          "INSERT INTO threads (id, surface, channel, thread_ts, title, created_by, created_at, home) VALUES (?, 'chat', 'CHAT', ?, 'T', ?, 1000, ?)",
+          [base_codec::json_int(tid), base_codec::json_str("ts-" + tid.to_string()), base_codec::json_str(cb), base_codec::json_str(h)],
+        )
+        tid += 1
+      }
+    }
+    let q = "WITH keys(home) AS (VALUES (?), (?)) SELECT k.home, t.id, t.surface, t.created_by FROM keys k JOIN threads t ON t.id = (SELECT t2.id FROM threads t2 WHERE t2.home = k.home ORDER BY t2.id ASC LIMIT 1)"
+    let mut vm_steps = 0
+    db.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit { vm_steps += vm }))
+    let rows = match db.all(q, [base_codec::json_str("home-auto-0"), base_codec::json_str("home-auto-1")]) {
+      Ok(rs) => rs
+      Err(e) => panic("batched home query failed: " + e.message)
+    }
+    db.set_query_observer(None)
+    uve_must(rows.length() == 2, "P2-4 returns strictly <= 2 rows, got " + rows.length().to_string())
+    for r in rows {
+      let h = readops_core::js_text(readops_core::field(r, "home"))
+      let cb = readops_core::js_text(readops_core::field(r, "created_by"))
+      if h == "home-auto-0" {
+        uve_must(cb == "owner0@example.com", "home-auto-0 earliest owner preserved, got " + cb)
+      } else if h == "home-auto-1" {
+        uve_must(cb == "owner1@example.com", "home-auto-1 earliest owner preserved, got " + cb)
+      }
+    }
+    db.close()
+    (rows.length(), vm_steps)
+  }
+  let (n100, vm100) = run_scale(100)
+  let (n300, vm300) = run_scale(300)
+  uve_must(n100 == 2 && n300 == 2, "both scales return exact 2 rows")
+  uve_must(vm300 <= vm100 + 20, "P2-4 VM steps must stay O(1) bounded across 3x threads/home: vm100=" + vm100.to_string() + " vm300=" + vm300.to_string())
+}
+
+test "GET /usage/workload's answers kept: a hit by the same asOf and store counter, none once written, the oldest let go past 32" {
+  let db = match sql_db::Db::create(":memory:") {
+    Ok(d) => d
+    Err(e) => panic("open :memory: failed: " + e.message)
+  }
+  let sig = match workload_db_sig(db) { Some(s) => s; None => panic("the store's counter read") }
+  workload_kept_put("u\u{0}w1", sig, 5000L, "\"t1\"", "{\"buckets\":[]}")
+  uve_must(workload_kept_get("u\u{0}w1", sig, 5000L) == Some(("\"t1\"", "{\"buckets\":[]}")), "asked again as of the same moment, nothing written: kept")
+  uve_must(workload_kept_get("u\u{0}w1", sig, 6000L).is_none(), "as of later: read again")
+  let _ = db.exec("CREATE TABLE poke (x INTEGER)")
+  let _ = db.exec("INSERT INTO poke VALUES (1)")
+  let sig2 = match workload_db_sig(db) { Some(s) => s; None => panic("the store's counter read") }
+  uve_must(sig2 != sig, "a write moves the counter")
+  uve_must(workload_kept_get("u\u{0}w1", sig2, 5000L).is_none(), "written since: read again")
+  for i in 0..<33 {
+    workload_kept_put("u\u{0}x" + i.to_string(), sig2, 1L, "\"x\"", "{}")
+  }
+  uve_must(workload_kept_get("u\u{0}w1", sig, 5000L).is_none(), "the one kept longest ago let go of past 32")
+  uve_must(workload_kept_get("u\u{0}x32", sig2, 1L).is_some(), "the latest kept")
+}

@@ -28,6 +28,7 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_sessions/src/accounts_interactive_login.pion",
             "pion/station-host/host_sessions/src/accounts_kimi.pion",
             "pion/station-host/host_sessions/src/colab_service.pion",
+            "pion/station-host/host_sessions/src/colab_machines.pion",
             "pion/station-host/host_upkeep/src/accounts_of.pion",
             "pion/station-host/host_upkeep/src/machine_logins.pion",
         ],
@@ -51,11 +52,16 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     },
     "agents": {
         "counterparts": [
+            "pion/station-main/packages/station_drivers/src/agy_kept.pion",
+            "pion/station-host/host_upkeep/src/agy_kept_fs.pion",
             "pion/station/packages/sessions_agents/src/",
             "pion/station/packages/parse_claude/src/",
             "pion/station/packages/parse_codex/src/",
             "pion/station/packages/parse_cursor/src/",
             "pion/station/packages/parse_pi/src/",
+            "pion/station/packages/parse_mar/src/",
+            "pion/station-host/host_sessions/src/mar.pion",
+            "pion/station-host/host_sessions/src/mar_setup.pion",
             "pion/station/packages/parse_acp/src/",
             "pion/station/packages/parse_dsh/src/",
             "pion/station-main/packages/station_drivers/src/",
@@ -78,7 +84,7 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_sessions/src/sandbox_bridge.pion",
             "pion/station-host/host_upkeep/src/machine_logins.pion",
         ],
-        "reason": "All 11 runtime drivers, 6 parsers, warm handover, instructions/migrations/repo-rules/rules-folder, AGY PostToolUse/PostInvocation/Stop hooks, no-keychain, model servers, and sandboxes ported in pion/station, station_drivers, host_sessions, and host_upkeep.",
+        "reason": "All 14 runtime drivers, 7 parsers, warm handover, instructions/migrations/repo-rules/rules-folder, AGY PostToolUse/PostInvocation/Stop hooks, no-keychain, model servers, and sandboxes ported in pion/station, station_drivers, host_sessions, and host_upkeep.",
     },
     "api": {
         "counterparts": [
@@ -130,11 +136,16 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_connects/src/live_connects.pion",
             "pion/station-host/host_connects/src/connect_config.pion",
             "pion/station-host/host_sessions/src/connects_door.pion",
+            "pion/station-host/host_sessions/src/connects_awaiting_live.pion",
+            "pion/station-host/host_sessions/src/connect_chat_event.pion",
             "pion/station-host/host_sessions/src/connect_peer_forward.pion",
             "pion/station-host/host_sessions/src/connect_peer_routing.pion",
             "pion/station-host/host_sessions/src/connect_put.pion",
+            "pion/station-host/host_sessions/src/connect_route_intents.pion",
+            "pion/station-host/host_sessions/src/connect_route_job.pion",
             "pion/station-host/host_sessions/src/remote_connects.pion",
             "pion/station-host/host_upkeep/src/connect_directory.pion",
+            "pion/station-host/host_upkeep/src/connects_awaiting.pion",
             "pion/station-host/host_upkeep/src/connects_move.pion",
         ],
         "reason": "Connects actor, directory, move/takeover/drain, Hub transfer, inbound/outbound peer connect forwarding, modelEfforts validation, and Slack 429 Retry-After handling implemented in host_connects, host_sessions, and host_upkeep.",
@@ -186,7 +197,8 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
     "feishu": {
         "counterparts": [
             "pion/station-host/host_connects/src/feishu_frame.pion",
-            "pion/station-host/host_connects/src/live_connects.pion",
+            "pion/station-host/host_connects/src/feishu_seen.pion",
+            "pion/station-host/host_connects/src/feishu_worker.pion",
             "pion/station-host/host_connects/src/net_api.pion",
             "pion/station-host/host_sessions/src/mcp_devices_connects.pion",
         ],
@@ -419,9 +431,10 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_upkeep/src/share_lend.pion",
             "pion/station-host/host_upkeep/src/share_move.pion",
             "pion/station-host/host_upkeep/src/share_take.pion",
+            "pion/station-host/host_upkeep/src/share_pool.pion",
             "pion/station-host/host_main/src/memory.pion",
         ],
-        "reason": "Profile sharing, lending, taking, and memory/skill sync implemented in host_upkeep & host_main.",
+        "reason": "Profile sharing, lending, taking, an account pool's leases across workspaces (its pool side; a consumer's said unsupported), and memory/skill sync implemented in host_upkeep & host_main.",
     },
     "slack": {
         "counterparts": [
@@ -501,6 +514,20 @@ SUBDIR_PION_MAP: dict[str, dict[str, Any]] = {
             "pion/station-host/host_sessions/src/weixin_apps.pion",
         ],
         "reason": "Personal Weixin iLink protocol, AES-128-ECB media crypto, QR registration, and live connector implemented in station_connects, host_connects, and host_sessions.",
+    },
+    "telegram": {
+        "counterparts": [
+            "pion/station-main/packages/station_connects/src/telegram.pion",
+            "pion/station-host/host_connects/src/telegram_api.pion",
+            "pion/station-host/host_connects/src/telegram_live.pion",
+            "pion/station-host/host_connects/src/telegram_send.pion",
+            "pion/station-host/host_connects/src/telegram_state.pion",
+            "pion/station-host/host_connects/src/telegram_names.pion",
+            "pion/station-host/host_sessions/src/connects_telegram.pion",
+            "pion/station-host/host_sessions/src/connects_telegram_out.pion",
+            "pion/station-host/host_sessions/src/telegram_pairing.pion",
+        ],
+        "reason": "Telegram bot connects: Bot API long poll and send, offset and pairing state, names book, pairing codes and routes implemented in station_connects, host_connects, and host_sessions.",
     },
     "xshare": {
         "counterparts": [

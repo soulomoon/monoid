@@ -8,6 +8,7 @@ import { DurableObject } from "cloudflare:workers";
 import { AwsClient } from "aws4fetch";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import { bearerToken, clock, denied, nowSeconds, readJson, reply } from "./auth";
+import { forgetChangelogFixes } from "./admin-isolate";
 import { changelogCacheSeconds, changelogFixesOf, etagOf, parseChangelog, parseReleased, readReleaseFile, responseEntries, type ChangelogEntry, type ChangelogFix, type Channel, type PlatformReleases } from "./changelog";
 import type { Env } from "./env";
 import { relayName, relayUrls, type Relays } from "./relays";
@@ -511,6 +512,7 @@ async function repositoryClaims(request: Request, env: Env): Promise<({ reposito
 
 const NATIVE_CHUNK_MAX = 32 * 1024 * 1024;
 const NATIVE_UPLOAD_TTL_SECONDS = 120;
+const STAGE_WORKFLOWS = ["pipeline.yml", "ci.yml"];
 const MBUI_CHECK_REUSABLE_CALLERS = ["pipeline.yml", "mbui-testflight.yml"];
 const MBUI_CHECK_EVENTS = new Set(["push", "workflow_dispatch", "schedule"]);
 
@@ -526,11 +528,14 @@ export async function stageNative(request: Request, env: Env): Promise<Response>
   if (claims === "unavailable") return reply({ error: "jwks_unavailable" }, 503);
   const isBranchRef = typeof claims?.ref === "string" && claims.ref.startsWith("refs/heads/");
   const isValidSha = typeof claims?.sha === "string" && /^[0-9a-f]{40}$/.test(claims.sha);
-  const pipelineBranchOk =
-    isBranchRef &&
-    claims.ref !== "refs/heads/main" &&
-    (claims.event_name === "push" || claims.event_name === "workflow_dispatch") &&
-    claims.workflow_ref === `${claims.repository}/.github/workflows/pipeline.yml@${claims.ref}`;
+  const isPullRef = typeof claims?.ref === "string" && /^refs\/pull\/\d+\/merge$/.test(claims.ref);
+  const isMergeQueueRef = typeof claims?.ref === "string" && /^refs\/heads\/gh-readonly-queue\/[^/]+\/.+/.test(claims.ref);
+  const stageEventOk =
+    (isBranchRef && claims.ref !== "refs/heads/main" && (claims.event_name === "push" || claims.event_name === "workflow_dispatch")) ||
+    (isPullRef && claims.event_name === "pull_request") ||
+    (isMergeQueueRef && claims.event_name === "merge_group");
+  const stageWorkflowOk = stageEventOk &&
+    STAGE_WORKFLOWS.some((file) => claims.workflow_ref === `${claims.repository}/.github/workflows/${file}@${claims.ref}`);
   const mbuiWorkflowRef = claims ? `${claims.repository}/.github/workflows/mbui-check.yml@${claims.ref}` : "";
   const mbuiEventOk =
     isBranchRef &&
@@ -546,7 +551,7 @@ export async function stageNative(request: Request, env: Env): Promise<Response>
     mbuiEventOk &&
     claims.job_workflow_ref === mbuiWorkflowRef &&
     MBUI_CHECK_REUSABLE_CALLERS.some((file) => claims.workflow_ref === `${claims.repository}/.github/workflows/${file}@${claims.ref}`);
-  if (!claims || !isValidSha || (!pipelineBranchOk && !mbuiCheckDirectOk && !mbuiCheckCallerOk)) return denied();
+  if (!claims || !isValidSha || (!stageWorkflowOk && !mbuiCheckDirectOk && !mbuiCheckCallerOk)) return denied();
   const length = direct
     ? (await readJson(request, 256).catch(() => null))?.length
     : Number(request.headers.get("content-length"));
@@ -614,6 +619,8 @@ export async function receiveReleased(request: Request, env: Env): Promise<Respo
   if (claims === "unavailable") return reply({ error: "jwks_unavailable" }, 503);
   if (!claims || !RELEASING.some((file) => claims.workflow_ref === `${claims.repository}/.github/workflows/${file}@refs/heads/main`)) return denied();
   const status = env.SERVICE_STATUS.getByName("primary");
+  // (what this isolate held of the fixes for the console's reports: api.ts feedbackList)
+  forgetChangelogFixes();
   await status.invalidateChangelog().catch((error) => console.error("changelog cache invalidate failed:", error));
   // Every device told reads its channel's changelog at once: built here first, they all find it kept.
   const ttl = changelogCacheSeconds(env);

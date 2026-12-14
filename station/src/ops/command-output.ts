@@ -174,6 +174,13 @@ export function loopbackOf(url: string, depth = 0): Loopback | null {
   return null;
 }
 
+/// The only local port accepted comes from the login command's own URL, before a remote browser opens.
+export function poolCallbackPort(raw: string): number | null {
+  const url = parsed(raw);
+  if (url?.protocol === "http:" && url.username === "" && url.password === "" && LOOPBACK.has(url.hostname) && url.port) return Number(url.port);
+  return loopbackOf(raw)?.port ?? null;
+}
+
 /// Whether a page is on this machine's own loopback (localhost, 127.0.0.1 or [::1], on a port of 1 to 65535): a login
 /// command's own page (rclone's start page, sending the browser on to its provider's), never one for a person's device
 /// to open. One with no port named (80, 443) is no command's own: they listen on ports of their own, as `loopbackOf`
@@ -182,6 +189,19 @@ export function loopbackPage(url: string): boolean {
   const page = parsed(url);
   const port = Number(page?.port);
   return page !== null && (page.protocol === "http:" || page.protocol === "https:") && LOOPBACK.has(page.hostname) && Number.isInteger(port) && port > 0 && port <= 65535;
+}
+
+/// Why a sign-in's page came back to its command refused: the `error` and `error_description` of an address on this
+/// machine's loopback, on one line of at most 300 characters; null where it says neither. Nothing else of the address is
+/// read: its `code` and `state` are secrets.
+export function callbackError(url: string | null): string | null {
+  if (url === null || !loopbackPage(url)) return null;
+  const query = new URL(url).searchParams;
+  const said = ["error", "error_description"]
+    .map((name) => (query.get(name) ?? "").replace(/[\s\p{Cc}]+/gu, " ").trim())
+    .filter((part) => part !== "")
+    .join(": ");
+  return said === "" ? null : [...said].slice(0, 300).join("");
 }
 
 /// Where a provider's page `url` comes back to, when that is the command's own start page `start` (`loopbackPage`):

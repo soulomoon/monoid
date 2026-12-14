@@ -1,0 +1,506 @@
+import "codec"
+import "collections"
+import "settings"
+import "sf"
+import "signals"
+import "ui"
+import "utf16"
+import "view"
+
+// A row key can outlive a move. Never apply the old selection to its new host.
+fn pb_id(r : codec::Json) -> String {
+  settings::text(settings::field(Some(r), "profile"), "id")
+}
+
+fn pb_station(r : codec::Json) -> String {
+  settings::text(Some(r), "station")
+}
+
+fn pb_key(r : codec::Json) -> String {
+  settings::text(Some(r), "key")
+}
+
+fn pb_same(a : codec::Json, b : codec::Json) -> Bool {
+  pb_key(a) == pb_key(b) && pb_station(a) == pb_station(b) && pb_id(a) == pb_id(b)
+}
+
+struct ProfileEdit {
+  core : settings::Core
+  here : settings::Here
+  rows : Array[codec::Json]
+  current : (String) -> Option[codec::Json]
+  stations : () -> Array[codec::Json]
+  valid : () -> Bool
+  batch : ProfilesBatch
+  done : (Array[String]) -> Unit
+}
+
+#derive(Eq)
+enum ProfileChange {
+  Put(codec::Json)
+  Same
+  Protected
+  Unsupported
+  Unconfirmed
+}
+
+fn pb_detail(edit : ProfileEdit, row : codec::Json) -> Option[codec::Json] {
+  let read = settings::profile_detail_read(edit.core, edit.here, pb_station(row), pb_id(row))
+  let d = read.value
+  let st = settings::field(d, "station")
+  let p = settings::field(d, "profile")
+  if read.version < 0 || read.error is Some(_) || settings::text(d, "state") != "fresh" ||
+  !settings::flag(st, "online") || settings::text(st, "station") != pb_station(row) ||
+  pb_id(row) == "" || settings::text(p, "id") != pb_id(row) || profile_copy(p) {
+    return None
+  }
+  d
+}
+
+fn pb_cap(p : Option[codec::Json], target : codec::Json, include_new : Bool) -> ProfileChange {
+  if !profile_max_sessions(p) { return .Unsupported }
+  // An explicit edit, even one sending the current value, ends new-account protection.
+  let current = settings::field(p, "maxConcurrentSessions").unwrap_or(codec::Json::Null)
+  if current == target { return .Same }
+  if profile_in_protection(p) && !include_new { return .Protected }
+  .Put(settings::obj([("maxConcurrentSessions", target)]))
+}
+
+fn pb_workspace(edit : ProfileEdit, r : codec::Json, d : Option[codec::Json], on : Bool) -> ProfileChange {
+  let p = settings::field(d, "profile")
+  let o = settings::field(settings::field(d, "station"), "overview")
+  if !settings::flag(o, "profileWithheld") { return .Unsupported }
+  let ws = edit.here.workspace
+  let memberships = (edit.core.topic)("memberships", collections::ordered_map_from_array([("station", settings::str(pb_station(r)))])).get()
+  if memberships.version < 0 || memberships.error is Some(_) || settings::flag(memberships.value, "loading") { return .Unconfirmed }
+  let ids = collections::arr_map(profile_full_workspaces(edit.core, pb_station(r), o, p), fn(w) { settings::text(Some(w), "workspace") })
+  if !settings::flag(memberships.value, "manages") { return .Unsupported }
+  if !ids.contains(ws) {
+    if settings::field(memberships.value, "stationWorkspaces") is Some(codec::Json::Array(_)) { return .Unsupported }
+    return .Unconfirmed
+  }
+  if settings::strings(d, "cut").contains("withheld") { return .Unconfirmed }
+  let machine = settings::flag(p, "machine") || settings::flag(Some(r), "machine")
+  let prev = ws_state_from_profile(p)
+  if (prev.enabled && !prev.withheld.contains(ws)) == on { return .Same }
+  let next = profile_ws_next_state(prev, machine, ids, ws, on)
+  .Put(profile_ws_put_input(prev.enabled, next, machine))
+}
+
+fn pb_preference(p : Option[codec::Json], key : String, value : codec::Json) -> ProfileChange {
+  let supported = match key {
+    "fast" => profile_fast(p)
+    "backgroundOnMessage" => profile_background(p)
+    "claudeArtifacts" => profile_claude_artifacts(p)
+    "contextDefault" => profile_context_default_shown(p)
+    "agyFastReset" | "directQuota" => settings::has(p, key)
+    _ => false
+  }
+  if !supported || profile_copy(p) { return .Unsupported }
+  if settings::field(p, key) == Some(value) || (key == "contextDefault" && value == codec::Json::Null && profile_context_default(p) == "") { return .Same }
+  .Put(settings::obj([(key, value)]))
+}
+
+// Only offer the controls that the profile's own settings page offers.
+fn pb_models_available(d : Option[codec::Json]) -> Bool {
+  let p = settings::field(d, "profile")
+  let o = settings::field(settings::field(d, "station"), "overview")
+  !settings::flag(p, "decisionOnly") && (!settings::items(p, "runtimes").is_empty() || settings::flag(p, "canAddModel")) &&
+  (settings::flag(o, "profileModelDelta") || settings::flag(o, "profileModelPolicy"))
+}
+
+fn pb_model_change(pages : ProfileModelPages, op : String, model : String) -> ProfileChange {
+  let h = pages.head
+  if !pages.complete || settings::flag(h, "modelsSaving") || settings::flag(h, "modelsReading") { return .Unconfirmed }
+  let policy = settings::flag(h, "profileModelPolicy")
+  let expected = if settings::text(h, "modelPolicy") == "allowlist" { "allowlist" } else { "blocklist" }
+  if op == "blocklist" || op == "allowlist" {
+    if !policy { return .Unsupported }
+    if expected == op { return .Same }
+    return .Put(settings::obj([("modelPolicy", settings::str(op)), ("expectedPolicy", settings::str(expected))]))
+  }
+  if !settings::flag(h, "profileModelDelta") || pages.series.is_empty() { return .Unsupported }
+  if model != "" && !settings::has(Some(pages.rows), model) { return .Unsupported }
+  let latest = if op == "latest" { newest_models(pages.series) } else { [] }
+  if op == "latest" && latest.is_empty() { return .Unsupported }
+  let enable : Array[codec::Json] = []
+  let disable : Array[codec::Json] = []
+  for group in pages.series {
+    for id in group.1 {
+      if model != "" && id != model { continue }
+      let want = if op == "latest" { latest.contains(id) } else { op == "on" }
+      if settings::flag(settings::field(Some(pages.rows), id), "disabled") == want {
+        if want { enable.push(settings::str(id)) } else { disable.push(settings::str(id)) }
+      }
+    }
+  }
+  if enable.is_empty() && disable.is_empty() { return .Same }
+  let args : Array[(String, codec::Json)] = []
+  if !enable.is_empty() { args.push(("enableModels", codec::Json::Array(enable))) }
+  if !disable.is_empty() { args.push(("disableModels", codec::Json::Array(disable))) }
+  if policy { args.push(("expectedPolicy", settings::str(expected))) }
+  .Put(settings::obj(args))
+}
+
+fn pb_count(n : Int) -> String {
+  sf::t("web-pages.profiles.bulk.count", args=[("n", n.to_string())])
+}
+
+fn pb_people(title : String, rows : Array[codec::Json], stations : Array[codec::Json]) -> Unit {
+  sf::panel_go_nodes(title, fn(v, _) {
+    for r in rows {
+      sf::panel_row_node(v, fn() { profiles_batch_name(Some(r)) }, fn() {}, plain=true, note=fn() { pm_station_name(stations, pb_station(r)) })
+    }
+  })
+}
+
+fn pb_section(v : view::View, rows : (view::View) -> Unit) -> Unit {
+  v.box(fn(block) {
+    sf::style_node(block, fn() { sf::panel_card_last_node(block) })
+    sf::group_node(block, rows)
+  }) |> ignore
+}
+
+fn pb_label(change : ProfileChange) -> String {
+  match change {
+    .Put(_) => sf::t("web-pages.profiles.bulk.modify")
+    .Same => sf::t("web-pages.profiles.bulk.same")
+    .Unsupported => sf::t("web-pages.profiles.bulk.unsupported")
+    .Unconfirmed => sf::t("web-pages.profiles.bulk.pending")
+    .Protected => sf::t("web-pages.profiles.bulk.protected")
+  }
+}
+
+fn pb_summary(edit : ProfileEdit, v : view::View, plans : () -> Array[(codec::Json, ProfileChange)]) -> Unit {
+  sf::group_node(v, fn(g) {
+    for reason in [ProfileChange::Put(codec::Json::Null), .Same, .Protected, .Unsupported, .Unconfirmed] {
+      let rows = signals::computed(fn(_) {
+        collections::arr_filter_map(plans(), fn(x) {
+          let matches = match (reason, x.1) { (.Put(_), .Put(_)) => true; _ => reason == x.1 }
+          if matches { Some(x.0) } else { None }
+        })
+      })
+      g.show(at_once=true, fn() { !rows.get().is_empty() }, fn(line) {
+        sf::link_row_node(line, fn() { pb_label(reason) }, fn() {
+          pb_people(pb_label(reason), signals::untracked(fn() { rows.get() }), signals::untracked(edit.stations))
+        }, value=fn() { pb_count(rows.get().length()) }, value_lit=reason is ProfileChange::Put(_))
+      })
+    }
+  })
+}
+
+// Hand the preview's reads to the batch before dismissing the panel. Keep each
+// queued change live until its turn, including model pages and workspace membership.
+fn pb_edit(edit : ProfileEdit, title : String, body : (view::View) -> Unit, ready : () -> Bool, decide : (codec::Json, Option[codec::Json]) -> ProfileChange, sharing~ : Bool = false) -> Unit {
+  let classify = fn(row : codec::Json) -> ProfileChange {
+    let d = pb_detail(edit, row)
+    if d is None { return .Unconfirmed }
+    decide(row, d)
+  }
+  // A synchronous reply can clear the selection while the sheet is still closing.
+  let submitted : signals::Ref[Option[Array[(codec::Json, ProfileChange)]]] = signals::ref_new(None)
+  let plans = signals::computed(fn(_) {
+    if submitted.v is Some(snapshot) { return snapshot }
+    if !ready() { return [] }
+    collections::arr_map(edit.rows, fn(r) {
+      let change = match (edit.current)(pb_key(r)) {
+        Some(now) if pb_same(now, r) => classify(r)
+        _ => ProfileChange::Unconfirmed
+      }
+      (r, change)
+    })
+  })
+  let changed = fn() { collections::arr_filter(plans.get(), fn(x) { x.1 is ProfileChange::Put(_) }) }
+  sf::panel_go_nodes(title, fn(v, _) {
+    if !sf::in_small_panel_node(v) { v.gap(.Is(12.0)) |> ignore }
+    body(v)
+    v.show(at_once=true, ready, fn(box) { pb_summary(edit, box, fn() { plans.get() }) })
+  }, foot=fn(v, shut) {
+    sf::button_node(v, fn() { sf::t("web-pages.profiles.bulk.apply", args=[("n", changed().length().to_string())]) }, fn() {
+      if !signals::untracked(edit.valid) || edit.batch.busy.get() || edit.batch.sharing.get() { return }
+      let frozen = signals::untracked(changed)
+      if frozen.is_empty() { return }
+      let calls : Array[(String, String, codec::Json)] = []
+      for pair in frozen {
+        let r = pair.0
+        match pair.1 {
+          .Put(input) => {
+            if signals::untracked(fn() { classify(r) }) != pair.1 {
+              (edit.core.say)(sf::t("web-pages.profiles.bulk.recheck"))
+              return
+            }
+            if sharing {
+              calls.push((pb_key(r), "profile.share", input))
+              continue
+            }
+            calls.push((pb_key(r), "profile.put", settings::obj([("station", settings::str(pb_station(r))), ("id", settings::str(pb_id(r))), ("input", input)])))
+          }
+          _ => ()
+        }
+      }
+      let verify = pb_follow(frozen, classify)
+      let skipped : collections::OrderedMap[String, String] = collections::ordered_map_new()
+      let snapshot = signals::untracked(fn() { plans.get() })
+      submitted.v = Some(snapshot)
+      for pair in snapshot {
+        if !(pair.1 is ProfileChange::Put(_)) { skipped.set(pb_key(pair.0), pb_label(pair.1)) }
+      }
+      let watch = ProfileWatch::{ edit, skipped, verify: verify.0, release: verify.1 }
+      if sharing {
+        shut()
+        share_batch_go(edit.core, calls, edit.batch.sharing, edit.batch.share_waiting, edit.done, edit.valid, watch=watch)
+        return
+      }
+      edit.batch.busy.set(true)
+      shut()
+      batch_each(edit.core, calls, watch=watch, fn(failed) {
+        edit.batch.busy.set(false)
+        if !signals::untracked(edit.valid) { return }
+        let skipped = edit.rows.length() - calls.length()
+        batch_said(edit.core, calls.length(), failed, sf::t("web-pages.profiles.bulk.saved", args=[("n", calls.length().to_string()), ("skip", skipped.to_string())]))
+        (edit.done)(collections::arr_map(failed, fn(f) { f.0 }))
+      })
+    }, tone=.Primary, disabled=fn() { edit.batch.busy.get() || edit.batch.sharing.get() || changed().is_empty() }) |> ignore
+  })
+}
+
+fn pb_segments(v : view::View, labels : () -> Array[String], choice : () -> Int, select : (Int) -> Unit, title : String) -> Unit {
+  v.box(fn(line) {
+    sf::style_node(line, fn() { sf::panel_field_in_node(line) })
+    sf::seg_node(line, labels, choice, select, each_own=true, said=title) |> ignore
+  }) |> ignore
+}
+
+fn pb_limit(edit : ProfileEdit) -> Unit {
+  let mode = signals::signal(1)
+  let allow = signals::signal(false)
+  let field = ui::Field::new()
+  let target = fn() -> Option[codec::Json] {
+    if mode.get() == 2 { return Some(codec::Json::Null) }
+    if mode.get() == 1 {
+      match parse_max_sessions(field.text()) {
+        Some(codec::Json::Number(n, _)) => return Some(codec::Json::Number(n, None))
+        _ => ()
+      }
+    }
+    None
+  }
+  let affected = signals::computed(fn(_) {
+    collections::arr_filter(edit.rows, fn(r) {
+      let p = settings::field(pb_detail(edit, r), "profile")
+      profile_in_protection(p) && profile_max_sessions(p) && settings::field(p, "maxConcurrentSessions") != target()
+    }).length()
+  })
+  let title = sf::t("web-pages.profiles.maxConcurrentSessions")
+  pb_edit(edit, title, fn(v) {
+    pb_segments(v, fn() { [sf::t("web-pages.profiles.bulk.keep"), sf::t("web-pages.profiles.bulk.limit"), sf::t("web-pages.profiles.maxConcurrentSessionsUnlimited")] }, fn() { mode.get() }, fn(i) { mode.set(i); allow.set(false) }, title)
+    v.show(at_once=true, fn() { mode.get() == 1 }, fn(line) {
+      sf::style_node(line, fn() { sf::panel_field_in_node(line) })
+      let label = sf::t("web-pages.profiles.bulk.sessions")
+      line.row(.Is(true)).lines_up(.Is(Some(.Middle))).gap(.Is(12.0)) |> ignore
+      sf::words_node(line, fn() { label }, fn() { pf_words }).grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0))) |> ignore
+      line.box(fn(slot) {
+        slot.width(.Is(Some(124.0))).shrink(.Is(0.0)) |> ignore
+        sf::input_bar_node(slot, field, label=label, placeholder=sf::t("web-pages.profiles.bulk.integer"), invalid=fn() { field.text() != "" && target() is None }) |> ignore
+      }) |> ignore
+    })
+    v.show(at_once=true, fn() { mode.get() != 0 && affected.get() > 0 }, fn(row) {
+      sf::panel_switch_row_node(row, fn() { sf::t("web-pages.profiles.bulk.include", args=[("n", affected.get().to_string())]) }, fn() { allow.get() }, fn(on) { allow.set(on) }, note=fn() { sf::t("web-pages.profiles.bulk.protectNote") })
+    })
+  }, fn() { target() is Some(_) }, fn(_, d) {
+    pb_cap(settings::field(d, "profile"), target().unwrap_or(codec::Json::Null), allow.get())
+  })
+}
+
+fn pb_toggle(edit : ProfileEdit, title : String, key : String, note : String) -> Unit {
+  let choice = signals::signal(0)
+  pb_edit(edit, title, fn(v) {
+    pb_segments(v, fn() { [sf::t("web-pages.profiles.bulk.keep"), sf::t("web-pages.profiles.bulk.on"), sf::t("web-pages.profiles.disable")] }, fn() { choice.get() }, fn(i) { choice.set(i) }, title)
+    sf::panel_note_node(v, fn() { note })
+    if key == "" {
+      v.show(at_once=true, fn() { choice.get() == 2 }, fn(b) {
+        sf::panel_note_node(b, fn() { sf::t("web-pages.profiles.bulk.disableNote") })
+      })
+    }
+  }, fn() { choice.get() != 0 }, fn(r, d) {
+    if key == "" { pb_workspace(edit, r, d, choice.get() == 1) }
+    else { pb_preference(settings::field(d, "profile"), key, if choice.get() == 1 { codec::Json::True } else { codec::Json::False }) }
+  })
+}
+
+fn pb_has_prefs(p : Option[codec::Json]) -> Bool {
+  profile_fast(p) || profile_context_default_shown(p) || profile_background(p) || profile_claude_artifacts(p) || settings::has(p, "directQuota") || settings::has(p, "agyFastReset")
+}
+
+fn pb_preferences(edit : ProfileEdit) -> Unit {
+  sf::panel_go_nodes(sf::t("web-pages.profiles.bulk.preferences"), fn(v, _) {
+    let details = signals::computed(fn(_) { collections::arr_map(edit.rows, fn(r) { pb_detail(edit, r) }) })
+    let available = fn() { collections::arr_iter(details.get()).any(fn(d) { pb_has_prefs(settings::field(d, "profile")) }) }
+    v.show(at_once=true, fn() { !available() }, fn(b) {
+      sf::panel_note_node(b, fn() { if details.get().contains(None) { sf::t("web-pages.profiles.bulk.pending") } else { sf::t("web-pages.profiles.bulk.unavailable") } })
+    })
+    v.show(at_once=true, available, fn(box) {
+      pb_section(box, fn(g) {
+        let item = fn(key : String, label : String, note : String) {
+          g.show(at_once=true, fn() {
+            collections::arr_iter(edit.rows).any(fn(r) { pb_preference(settings::field(pb_detail(edit, r), "profile"), key, codec::Json::True) != ProfileChange::Unsupported })
+          }, fn(line) {
+            sf::link_row_node(line, fn() { label }, fn() {
+              if key != "contextDefault" { pb_toggle(edit, label, key, note); return }
+              let step = signals::signal(-1)
+              pb_edit(edit, label, fn(b) {
+                sf::link_row_node(b, fn() { label }, fn() {
+                  let opts = collections::arr_map(["", "500000", "400000", "300000", "200000"], fn(k) { sf::choice(k, profile_context_words(k)) })
+                  sf::pick(label, opts, if step.get() == 0 { "" } else { step.get().to_string() }, fn(k) {
+                    match utf16::parse_int(k) { Ok(n) => step.set(n); _ => step.set(0) }
+                  }, from=.Node(b), search=false)
+                }, value=fn() { if step.get() < 0 { sf::t("web-pages.profiles.bulk.keep") } else { profile_context_words(if step.get() == 0 { "" } else { step.get().to_string() }) } }, note=fn() { note })
+              }, fn() { step.get() >= 0 }, fn(_, d) { pb_preference(settings::field(d, "profile"), key, if step.get() == 0 { codec::Json::Null } else { codec::Json::Number(step.get().to_double(), None) }) })
+            })
+          })
+        }
+        item("fast", sf::t("web-pages.profiles.fast"), sf::t("web-pages.profiles.fastLead"))
+        item("contextDefault", sf::t("web-pages.profiles.contextDefault"), sf::t("web-pages.profiles.contextDefaultNote"))
+        item("backgroundOnMessage", sf::t("web-pages.profiles.background"), sf::t("android-settings.profile.backgroundOn"))
+        item("claudeArtifacts", sf::t("web-pages.profiles.claudeArtifacts"), sf::t("web-pages.profiles.claudeArtifactsNote"))
+        item("directQuota", sf::t("web-pages.profiles.directQuota"), sf::t("web-pages.profiles.directQuotaOn"))
+        item("agyFastReset", sf::t("web-pages.profiles.agyFastReset"), sf::t("web-pages.profiles.agyFastResetOn"))
+      })
+    })
+  }, description=sf::t("web-pages.profiles.bulk.sharedScope"))
+}
+
+fn pb_models(edit : ProfileEdit) -> Unit {
+  let pages = fn(r : codec::Json) { profile_model_pages(edit.core, edit.here, pb_station(r), pb_id(r)) }
+  let choose = fn(title : String, op : String, model : String, note : String) {
+    let choice = signals::signal(0)
+    pb_edit(edit, title, fn(b) {
+      if model != "" {
+        pb_segments(b, fn() { [sf::t("web-pages.profiles.bulk.keep"), sf::t("web-pages.profiles.bulk.on"), sf::t("web-pages.profiles.disable")] }, fn() { choice.get() }, fn(i) { choice.set(i) }, title)
+      }
+      sf::panel_note_node(b, fn() { note })
+      if model != "" {
+        b.show(at_once=true, fn() {
+          choice.get() == 2 && collections::arr_iter(edit.rows).any(fn(r) {
+            if !pb_models_available(pb_detail(edit, r)) { return false }
+            let page = pages(r)
+            if !(pb_model_change(page, "off", model) is ProfileChange::Put(_)) { return false }
+            collections::arr_iter(page.series).all(fn(group) {
+              collections::arr_iter(group.1).all(fn(id) { id == model || settings::flag(settings::field(Some(page.rows), id), "disabled") })
+            })
+          })
+        }, fn(warning) { sf::page_note_node(warning, fn() { sf::t("web-pages.profiles.bulk.noModels") }, bad=fn() { true }) })
+      }
+    }, fn() { model == "" || choice.get() != 0 }, fn(r, d) {
+      if !pb_models_available(d) { return .Unsupported }
+      let action = if model == "" { op } else if choice.get() == 1 { "on" } else { "off" }
+      pb_model_change(pages(r), action, model)
+    })
+  }
+  sf::panel_go_nodes(sf::t("web-pages.profiles.bulk.models"), fn(v, _) {
+    let actions = fn(label : String, op : String, note : String) {
+      sf::panel_row_node(v, fn() { label }, fn() { choose(label, op, "", note) })
+    }
+    actions(sf::t("web-pages.profiles.enableAllModels"), "on", sf::t("web-pages.profiles.bulk.sharedScope"))
+    actions(sf::t("web-pages.profiles.selectNewestModels"), "latest", sf::t("web-pages.profiles.bulk.latest"))
+    actions(sf::t("web-pages.profiles.disableAllModels"), "off", sf::t("web-pages.profiles.bulk.noModels"))
+    sf::panel_heading_node(v, fn() { sf::t("web-pages.profiles.modelPolicy") })
+    actions(sf::t("web-pages.profiles.modelPolicyNewOn"), "blocklist", sf::t("web-pages.profiles.modelPolicyNewOnHint"))
+    actions(sf::t("web-pages.profiles.modelPolicySelected"), "allowlist", sf::t("web-pages.profiles.modelPolicySelectedHint"))
+    let catalog = signals::computed(fn(_) {
+      let ids : collections::OrderedMap[String, (String, Int, Int)] = collections::ordered_map_new()
+      for r in edit.rows {
+        if !pb_models_available(pb_detail(edit, r)) { continue }
+        let page = pages(r)
+        if !page.complete || settings::flag(page.head, "modelsReading") || !settings::flag(page.head, "profileModelDelta") { continue }
+        for group in page.series {
+          for id in group.1 {
+            let item = settings::field(Some(page.rows), id)
+            let (name, count, on) = ids.get(id).unwrap_or((settings::text(item, "name"), 0, 0))
+            ids.set(id, (name, count + 1, on + (if settings::flag(item, "disabled") { 0 } else { 1 })))
+          }
+        }
+      }
+      ids
+    })
+    v.show(at_once=true, fn() { !catalog.get().keys().is_empty() }, fn(heading) {
+      sf::panel_heading_node(heading, fn() { sf::t("web-pages.profiles.availableModels") })
+    })
+    v.each(fn() { catalog.get().keys() }, fn(id) { id }, fn(line, key) {
+      let label = fn() {
+        let name = catalog.get().get(key.get()).unwrap_or(("", 0, 0)).0
+        if name == "" { key.get() } else { name }
+      }
+      sf::panel_row_node(line, label, fn() { choose(label(), "", key.get(), key.get()) }, note=fn() {
+        let (_, total, on) = catalog.get().get(key.get()).unwrap_or(("", 0, 0))
+        sf::t("web-pages.profiles.bulk.support", args=[("n", total.to_string()), ("on", on.to_string())])
+      })
+    })
+  })
+}
+
+fn pb_open(edit : ProfileEdit, wide : Bool) -> Unit {
+  let hosts : collections::OrderedMap[String, Bool] = collections::ordered_map_new()
+  for r in edit.rows { hosts.set(pb_station(r), true) }
+  let desc = sf::t("web-pages.profiles.bulk.selection", args=[("n", edit.rows.length().to_string()), ("hosts", hosts.length().to_string())])
+  sf::panel_nodes(sf::t("web-pages.profiles.bulk.settings"), from=.Unanchored, tall=if wide { 0.0 } else { 0.68 }, steps=true, description=desc, fn(v, _) {
+    let info = signals::computed(fn(_) { collections::arr_map(edit.rows, fn(r) { pb_detail(edit, r) }) })
+    pb_section(v, fn(g) {
+      let item = fn(icon : String, label : String, note : String, supports : (Option[codec::Json]) -> Bool, open : () -> Unit) {
+        sf::link_row_node(g, fn() { label }, open, note=fn() { note }, value=fn() {
+          if info.get().contains(None) { return sf::t("web-pages.profiles.bulk.pending") }
+          let n = collections::arr_filter(info.get(), fn(d) { supports(d) }).length()
+          pb_count(n)
+        }, lead=.LeadLine(fn(l) { sf::icon_node(l, icon, 20.0, .By(fn() { sf::theme().p.text })) |> ignore }))
+      }
+      let ws = sf::t("web-pages.profiles.bulk.workspace")
+      item("power", ws, edit.here.name, fn(d) { settings::flag(settings::field(settings::field(d, "station"), "overview"), "profileWithheld") }, fn() { pb_toggle(edit, ws, "", edit.here.name) })
+      item("cpu", sf::t("web-pages.profiles.bulk.models"), sf::t("web-pages.profiles.modelPolicy"), pb_models_available, fn() { pb_models(edit) })
+      item("chats", sf::t("web-pages.profiles.maxConcurrentSessions"), sf::t("web-pages.profiles.bulk.sessions"), fn(d) { profile_max_sessions(settings::field(d, "profile")) }, fn() { pb_limit(edit) })
+      item("sliders", sf::t("web-pages.profiles.bulk.preferences"), sf::t("web-pages.profiles.bulk.prefsNote"), fn(d) { pb_has_prefs(settings::field(d, "profile")) }, fn() { pb_preferences(edit) })
+    })
+  })
+}
+
+// A partial allow list changes only the ids in "among". In particular a removal
+// must not copy the host's whole (possibly paginated) list into the request.
+fn pb_share_delta(r : codec::Json, d : Option[codec::Json], ids : Array[String], add : Bool) -> ProfileChange {
+  let share = settings::field(settings::field(d, "profile"), "share")
+  if !can_share_row(r) || !settings::has(Some(r), "shareStationCount") ||
+  settings::flag(share, "allowAuto") || settings::text(share, "role") == "user" ||
+  !(settings::field(share, "allow") is Some(codec::Json::Array(_))) { return .Unsupported }
+  if settings::strings(d, "cut").contains("share.allow") { return .Unconfirmed }
+  let host = share_station_id(pb_station(r))
+  let before = settings::strings(share, "allow")
+  let among : Array[codec::Json] = []
+  let allow = [settings::str(host)]
+  for id in ids {
+    if id == "" || id == host || before.contains(id) == add { continue }
+    among.push(settings::str(id))
+    if add { allow.push(settings::str(id)) }
+  }
+  if among.is_empty() { return .Same }
+  .Put(settings::obj([("station", settings::str(pb_station(r))), ("id", settings::str(pb_id(r))), ("on", codec::Json::True), ("among", codec::Json::Array(among)), ("allow", codec::Json::Array(allow))]))
+}
+
+fn pb_adjust(edit : ProfileEdit) -> Unit {
+  let mode = signals::signal(0)
+  let ids : sf::LiveMap[String, Bool] = sf::LiveMap::new()
+  let title = sf::t("web-pages.profiles.bulk.adjust")
+  pb_edit(edit, title, fn(v) {
+    pb_segments(v, fn() { [sf::t("web-pages.profiles.bulk.add"), sf::t("web-pages.profiles.bulk.remove")] }, fn() { mode.get() }, fn(i) { mode.set(i); ids.clear() }, title)
+    sf::panel_note_node(v, fn() { sf::t("web-pages.profiles.bulk.adjustNote") })
+    for station in signals::untracked(edit.stations) {
+      let id = settings::text(Some(station), "id")
+      if id == "" || !collections::arr_iter(edit.rows).any(fn(r) { share_station_id(pb_station(r)) != id }) { continue }
+      sf::panel_switch_row_node(v, fn() { settings::text(Some(station), "name") }, fn() { ids.contains(id) }, fn(on) {
+        if on { ids.set(id, true) } else { ids.remove(id) }
+      })
+    }
+  }, fn() { !ids.is_empty() }, fn(r, d) {
+    let list = ids.copy().keys()
+    let current = collections::arr_map((edit.stations)(), fn(s) { settings::text(Some(s), "id") })
+    if !collections::arr_iter(list).all(fn(id) { current.contains(id) }) { return ProfileChange::Unconfirmed }
+    pb_share_delta(r, d, list, mode.get() == 0)
+  }, sharing=true)
+}

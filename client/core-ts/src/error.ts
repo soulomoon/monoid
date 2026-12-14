@@ -20,13 +20,20 @@ export class CoreError extends Error {
   status?: number;
   /// When it failed (`stamped`), ms.
   at?: number;
+  /// How long still.fail cloud said to wait before asking again (a 429's `Retry-After`, in whole seconds), ms; in memory
+  /// only, never in `toJSON()` (sync/limited.ts).
+  retryAfterMs?: number;
   /// Optional in-memory structured payload (e.g. 409 lock conflict `{ head, entries }`), never serialized in `toJSON()`.
   data?: unknown;
   /// The station's refusal as a code (`errorCode`: station/requests.ts `httpError`), which `message` is said from in this
-  /// device's language; in memory only, never in `toJSON()`. What a store keeps of the failure (the outbox) keeps it, to
+  /// device's language. What a store keeps of the failure (the outbox) keeps it, to
   /// say it again in the language then.
   /// (a notice code of client/i18n/notice-code.ts, said structurally: the base imports nothing of the catalog's.)
   coded?: { readonly key: string; readonly args?: object };
+  /// The client can act on this validated station refusal.
+  sendCode?: true;
+  /// The station's proof for a new confirmation of a refused write.
+  forceToken?: string;
   /// What kind of error it was said from (`TypeError`, `HostError`), where it was no CoreError (`asCoreError`): for this
   /// device's log (`hostFailedLine`), never in `toJSON()`.
   fault?: string;
@@ -91,9 +98,13 @@ export class CoreError extends Error {
     return new CoreError(said, words[said] ?? said);
   }
 
-  /// As it goes on the wire: `{ code, message, status? }`.
-  toJSON(): { code: string; message: string; status?: number } {
-    return this.status === undefined ? { code: this.code, message: this.message } : { code: this.code, message: this.message, status: this.status };
+  /// As it goes on the wire: `{ code, message, status?, errorCode?, forceToken? }`.
+  toJSON(): { code: string; message: string; status?: number; errorCode?: CoreError["coded"]; forceToken?: string } {
+    const error = this.status === undefined ? { code: this.code, message: this.message } : { code: this.code, message: this.message, status: this.status };
+    if (!this.sendCode || !this.coded) return error;
+    return this.forceToken
+      ? { ...error, errorCode: this.coded, forceToken: this.forceToken }
+      : { ...error, errorCode: this.coded };
   }
 
   /// Gone wrong past what people did or can mend (the network, a host, a station's own fault, anything said `plainly`):
@@ -127,7 +138,7 @@ export class HostError extends Error {
 }
 
 /// What a network failure says, in any host's words (Rust's reqwest and quinn, undici, a browser's fetch, the OS).
-const NETWORKISH = /network|connect|connection|dns|resolve|timed? ?out|timeout|socket|reset|refused|unreachable|tls|certificate|fetch failed|load failed|offline|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH/i;
+const NETWORKISH = /network|connect|connection|dns|resolve|timed? ?out|timeout|socket|reset|refused|unreachable|tls|certificate|fetch failed|load failed|offline|ECONN|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|EHOSTUNREACH|ENETUNREACH|iroh operation failed|no answer within |nothing more came within /i;
 
 /// Any failure as the core's error: a CoreError as it is, a host's as `host`.
 export function asCoreError(error: unknown): CoreError {

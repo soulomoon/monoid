@@ -6,7 +6,7 @@ import * as brand from "../brand.ts";
 import type { Inner, Progress } from "../core.ts";
 import { CoreError, asCoreError } from "../error.ts";
 import { inkKept } from "../highlight.ts";
-import { markdown } from "../markdown.ts";
+import { markdown, mdForOrigin } from "../markdown.ts";
 import { bookAnswer, keepBook, keptBook, searchBook } from "../reader.ts";
 import { Beside } from "../protocol.ts";
 import * as keymap from "../keymap.ts";
@@ -34,14 +34,17 @@ export const hooks: {
   enrolled?: (inner: Inner, sub: string, workspace: string, made: unknown) => Effect.Effect<unknown, CoreError>;
   /// A station refused this device for the workspace lock (what to say of it); why a station is not asked now
   /// (views/lock.ts).
-  lockRefused?: (inner: Inner, workspace: string, station: string, theirs: unknown, told?: { person?: unknown; entries?: unknown; out?: unknown; left?: unknown; why?: unknown }) => CoreError | null;
+  lockRefused?: (inner: Inner, workspace: string, station: string, theirs: unknown, told?: { person?: unknown; entries?: unknown; out?: unknown; left?: unknown; why?: unknown; coded?: CoreError["coded"]; cause?: string }) => CoreError | null;
   lockWaiting?: (inner: Inner, workspace: string, station: string) => CoreError | null;
+  /// The cloud said the asks to be let into a workspace's lock changed (its `requests` event): an owner's or admin's
+  /// device reads them (views/lock.ts `newcomersRead`).
+  lockRequests?: (inner: Inner, workspace: string) => void;
   /// A member about to be taken out of a workspace or given another role, or a station taken out: so in its lock
   /// first, by this device's signature where it signs there (views/lock.ts).
   roster?: (inner: Inner, sub: string, workspace: string, what: Roster) => Effect.Effect<unknown, CoreError>;
-  /// A change of the roster's pending in the lock (`roster`'s `{pending: {id}}`) whose write to the cloud then failed:
-  /// dropped, so that the change is not made at all, as the call's failure says (views/lock.ts).
-  pendingDrop?: (inner: Inner, workspace: string, id: string) => void;
+  /// Before people are added to a workspace or a station enrolled there: refused where its lock is on and this device
+  /// may not sign what follows (views/lock.ts `rosterGate`), nothing sent then.
+  rosterGate?: (inner: Inner, sub: string, workspace: string) => Effect.Effect<void, CoreError>;
   /// People added to a workspace (the cloud's answer): so in its lock too, with the role given (views/lock.ts).
   added?: (inner: Inner, sub: string, workspace: string, role: string, answer: unknown) => Effect.Effect<unknown, CoreError>;
   /// A new device's connection, met face to face (views/pair.ts).
@@ -163,6 +166,15 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
           span.end();
           return Effect.succeed(null);
         }
+        // (an interaction that waited for the core, from its press or push till every wait it began was over, each one:
+        // only those that waited are told, so its spread is the whole of theirs)
+        if (call.metricKind === "interaction") {
+          const span = inner.tracer.always("ui.interaction", Kind.Internal);
+          span.set("stillfail.duration_ms", Math.round(call.durationMs));
+          for (const [k, v] of Object.entries(call.attrs)) span.set(`stillfail.${k}`, v);
+          span.end();
+          return Effect.succeed(null);
+        }
         // (the app's first page shown, how long from its splash: app.first_page, beside core.start; where it was let in
         // before what it shows was there, `expired`, that came later: app.first_page_ready; a chat opened, from its
         // page entered till its words show or it is left: ui.chat_open)
@@ -179,11 +191,24 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
           span.end();
           return Effect.succeed(null);
         }
-        const stalls = typeof call.attrs.stalls === "number" ? call.attrs.stalls : 0;
-        const hangs = typeof call.attrs.hangs === "number" ? call.attrs.hangs : 0;
-        const gpuDropped = typeof call.attrs.gpu_dropped === "number" ? call.attrs.gpu_dropped : 0;
-        const gpuOver8 = typeof call.attrs.gpu_over_8 === "number" ? call.attrs.gpu_over_8 : 0;
-        if (stalls > 0 || hangs >= 3 || gpuDropped >= 3 || gpuOver8 >= 5) {
+        // (pion/client-core's `cc_calls_client.pion` gate, 1:1; the app sends only past `hang_summary_should_send`, or a
+        // window a finger moved in it sampled, `hang_drag_window_sampled`)
+        const num = (k: string): number => {
+          const v = call.attrs[k];
+          return typeof v === "number" ? v : 0;
+        };
+        if (
+          num("stalls") > 0 ||
+          num("hangs") >= 3 ||
+          num("gpu_dropped") >= 3 ||
+          num("gpu_over_8") >= 5 ||
+          num("present_jank") >= 3 ||
+          num("true_gpu_over_8") >= 5 ||
+          num("late_vsync") >= 3 ||
+          num("moved_over_8") + num("moved_laid_over_8") >= 5 ||
+          // (`sampled`: one of the windows a finger moved in that the app sends whatever it holds, an even fifth of them)
+          (call.attrs.sampled === true && num("moved_frames") + num("moved_laid_frames") > 0)
+        ) {
           const span = inner.tracer.always("ui.hang_summary", Kind.Internal);
           span.set("stillfail.duration_ms", Math.round(call.durationMs));
           for (const [k, v] of Object.entries(call.attrs)) span.set(`stillfail.${k}`, v);
@@ -193,11 +218,11 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
       }
       case "clientReports":
         inner.reporting = call.on;
-        inner.useCounts.setOn(call.on);
         inner.tracer.setOn(call.on);
+        // (turned off: the sends out are dropped, never said)
+        if (!call.on) inner.sendTrace.close();
         return Effect.succeed({});
       case "clientShown":
-        inner.useCounts.shown(call.page);
         return Effect.succeed({});
       // (on a cellular network as on any: no transcript is read but those shown, sync.ts `#transcriptSpared`)
       case "clientNetwork":
@@ -245,32 +270,24 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
             // word alone (it could hold back a credential's end, let one back in, and the lock would still take them as
             // it says, an admin made a member signing as an admin there still).
             const roster = rosterOf(op.method, op.path, op.body);
-            const signed = roster && hooks.roster ? yield* hooks.roster(inner, sub, roster.ws, roster.what) : null;
+            if (roster && hooks.roster) yield* hooks.roster(inner, sub, roster.ws, roster.what);
             const adding = op.method === "POST" ? /^\/v1\/workspaces\/([^/]+)\/members$/.exec(op.path) : null;
             const enrolling = op.method === "POST" ? /^\/v1\/workspaces\/([^/]+)\/(?:enrollments|provision-keys)$/.exec(op.path) : null;
-            // The roster's writes end by CLOUD_WRITE_MS. One whose lock's entry is pending (no station took it) and that
-            // fails here leaves nothing changed: that entry is dropped too, as the failure says (nothing saved).
+            const gated = adding ?? enrolling;
+            if (gated && hooks.rosterGate) yield* hooks.rosterGate(inner, sub, decodeURIComponent(gated[1]!));
             const wsMatch = /^\/v1\/workspaces\/([^/]+)/.exec(op.path.split("?")[0]!);
             const wsId = wsMatch ? decodeURIComponent(wsMatch[1]!) : null;
             const preReadGen = wsId !== null ? inner.store.authGen.workspaceAuthGen(wsId) : undefined;
-            const asked = op.path === "/v1/admin/me" && op.method === "GET"
-              ? inner.cloudSync.adminMe(sub, ctx)
-              : inner.provider.request(sub, op.method, op.path, op.body, ctx);
+            const asked = inner.provider.request(sub, op.method, op.path, op.body, ctx);
             const bounded = roster || adding || enrolling
               ? Effect.flatMap(Effect.timeoutOption(asked, CLOUD_WRITE_MS), (o) => (o._tag === "Some" ? Effect.succeed(o.value) : Effect.fail(cloudSilent()))) // timer: a deadline on what a call waits for
               : asked;
-            const pendingId = isObject(signed) && isObject(signed.pending) && typeof signed.pending.id === "string" ? signed.pending.id : null;
-            let result = yield* (pendingId !== null && roster ? Effect.tapError(bounded, () => Effect.sync(() => hooks.pendingDrop?.(inner, roster.ws, pendingId))) : bounded);
+            let result = yield* bounded;
             const written = result;
-            // The lock's entry pending (no station took it): the answer says so, the cloud's with its row as `pending`
-            // (`LockPending`), which the app says in place of its done words.
-            const pendingRow = (said: unknown) => (isObject(said) && isObject(said.pending) ? said.pending : null);
-            const withPending = (row: unknown) => (row === null ? result : { ...(isObject(result) ? result : {}), pending: row });
-            if (roster) result = withPending(pendingRow(signed));
             // People added: so in a locked workspace's lock too, with the role given (views/lock.ts `added`).
             if (adding && hooks.added) {
               const role = isObject(op.body) && typeof op.body.role === "string" ? op.body.role : "member";
-              result = withPending(pendingRow(yield* hooks.added(inner, sub, decodeURIComponent(adding[1]!), role, result)));
+              yield* hooks.added(inner, sub, decodeURIComponent(adding[1]!), role, result);
             }
             // A locked workspace's station joins with the lock's hash, to pin it (views/lock.ts): one a console enrolls by a
             // provisioning key too, the key's answer carrying the hash for the console to give each station (`lock`).
@@ -317,8 +334,6 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
         return Effect.try({
           try: () => {
             prefs.device(inner.data, call.facts);
-            const app = isObject(call.facts) ? call.facts.app : undefined;
-            if (typeof app === "string") inner.deviceApp = app;
             inner.adb.deviceTold();
             hooks.device?.(inner, call.facts);
             const build = isObject(call.facts) ? call.facts.build : undefined;
@@ -336,7 +351,7 @@ export function execute(inner: Inner, call: Call, progress: Progress, at: [Clien
       case "codeInk":
         return Effect.succeed({ ink: inkKept(call.code, call.lang) });
       case "markdown":
-        return Effect.succeed({ md: markdown(call.text) });
+        return Effect.succeed({ md: mdForOrigin(markdown(call.text), inner.host.cloudOrigin()) });
       case "readerBook": {
         const { id, book } = keepBook(call.text, call.markdown);
         return Effect.succeed(bookAnswer(id, book, call.text, call));

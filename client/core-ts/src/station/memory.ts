@@ -24,12 +24,17 @@ export interface Keeper {
   now(): number;
   /// Runs `run` in `ms`, unless the link is let go first.
   later(ms: number, run: () => void): void;
+  /// Whether a page shows `key` now: never let go of from memory for room.
+  shown?(key: string): boolean;
 }
 
 export class Memory {
   readonly #keeper: Keeper | null;
-  /// Kinds of keys that grow without end (a log a job), each kept to its most: `[prefix, most]`.
-  readonly #bounded: readonly [string, number][];
+  /// Kinds of keys that grow without end (a log a job), each kept to its most: `[prefix, most]`, or `[prefix, most,
+  /// held]` to hold `held` in memory (and every key shown) while `most` are kept.
+  readonly #bounded: readonly (readonly [string, number] | readonly [string, number, number])[];
+  /// Prefixes written as they change, with no wait: what a page shows from where it was kept after a restart.
+  readonly #immediate: readonly string[];
   /// Prefixes held in memory alone: never read from or written to `#keeper` (so pre-boundary persisted rows can never resurrect).
   readonly #ephemeral: readonly string[];
   /// Keys whose periodic writes wait longer than `KEEP_MS` and use delayed commits (`soon`): `[key, ms]`.
@@ -48,14 +53,16 @@ export class Memory {
 
   constructor(
     keeper: Keeper | null = null,
-    bounded: readonly [string, number][] = [],
+    bounded: readonly (readonly [string, number] | readonly [string, number, number])[] = [],
     ephemeral: readonly string[] = [],
     cadence: readonly [string, number][] = [],
+    immediate: readonly string[] = [],
   ) {
     this.#keeper = keeper;
     this.#bounded = bounded;
     this.#ephemeral = ephemeral;
     this.#cadence = cadence;
+    this.#immediate = immediate;
   }
 
   #isEphemeral(key: string): boolean {
@@ -89,6 +96,11 @@ export class Memory {
   /// Pure in-memory presence check without reading `#keeper` or growing `#looked`.
   hasLoaded(key: string): boolean {
     return this.#values.has(key);
+  }
+
+  /// Held this run, or already read from `#keeper` (found or not): asking for it again reads nothing.
+  looked(key: string): boolean {
+    return this.#values.has(key) || this.#looked.has(key);
   }
 
   /// Said by the station since this core started.
@@ -198,30 +210,38 @@ export class Memory {
     this.#keeper?.bound(prefix, 0);
   }
 
-  #boundedRule(key: string): readonly [string, number] | undefined {
+  #boundedRule(key: string): readonly [string, number] | readonly [string, number, number] | undefined {
     for (const rule of this.#bounded) if (key.startsWith(rule[0])) return rule;
     return undefined;
   }
 
-  /// Evicts the oldest in-memory entries of `key`'s bounded prefix past its limit (preserving entries still queued to write).
+  /// Evicts the oldest in-memory entries of `key`'s bounded prefix past its limit (those with a write pending last).
   #boundMemory(key: string): void {
     const rule = this.#boundedRule(key);
     if (rule === undefined) return;
-    const [prefix, most] = rule;
+    const prefix = rule[0];
+    const most = rule[2] ?? rule[1];
+    const shown = (k: string) => this.#keeper?.shown?.(k) === true;
     let count = 0;
     for (const k of this.#values.keys()) if (k.startsWith(prefix)) count++;
     if (count <= most) return;
-    for (const k of this.#values.keys()) {
-      if (count <= most) break;
-      if (k === key || !k.startsWith(prefix) || this.#due.has(k)) continue;
-      this.#values.delete(k);
-      this.#looked.delete(k);
-      this.#fresh.delete(k);
-      this.#held.delete(k);
-      this.#confirmedGen.delete(k);
-      this.#soon.delete(k);
-      this.#written.delete(k);
-      count--;
+    // The oldest go, those still waiting to be written last (so a newer value's write is not lost for an older key's
+    // room); one that must go anyway has its pending write cancelled with it, so a write once its wait is over never
+    // brings back a row the keeper's bound took away.
+    for (const spareDue of [true, false]) {
+      for (const k of [...this.#values.keys()]) {
+        if (count <= most) return;
+        if (k === key || !k.startsWith(prefix) || (spareDue && this.#due.has(k)) || shown(k)) continue;
+        this.#values.delete(k);
+        this.#looked.delete(k);
+        this.#fresh.delete(k);
+        this.#held.delete(k);
+        this.#confirmedGen.delete(k);
+        this.#due.delete(k);
+        this.#soon.delete(k);
+        this.#written.delete(k);
+        count--;
+      }
     }
   }
 
@@ -231,6 +251,7 @@ export class Memory {
   }
 
   #keepMs(key: string): number {
+    for (const prefix of this.#immediate) if (key.startsWith(prefix)) return 0;
     return this.#cadenceRule(key) ?? KEEP_MS;
   }
 
@@ -262,7 +283,6 @@ export class Memory {
   #write(key: string, deferred = false): void {
     const keeper = this.#keeper!;
     if (!this.#values.has(key) || this.#held.has(key)) return;
-    const first = !this.#written.has(key);
     this.#written.set(key, keeper.now());
     if (deferred && this.#cadenceRule(key) !== undefined) {
       this.#soon.add(key);
@@ -271,9 +291,9 @@ export class Memory {
       this.#soon.delete(key);
       keeper.write(key, this.#values.get(key));
     }
-    if (first) {
-      for (const [prefix, most] of this.#bounded) if (key.startsWith(prefix)) keeper.bound(prefix, most);
-    }
+    // Every write, not only a key's first: a later write of an older key makes it the latest again, and the bound then
+    // takes the oldest of the others, so the keeper never holds more than `most`.
+    for (const rule of this.#bounded) if (key.startsWith(rule[0])) keeper.bound(rule[0], rule[1]);
     this.#boundMemory(key);
   }
 }

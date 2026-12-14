@@ -5,6 +5,7 @@ import "js_json"
 import "sql_db"
 import "station_drivers"
 import "station_jobs"
+import "station_store"
 
 // A connect's automatic run (station/src/sessions/model-tiers.ts): a new conversation's first message asked of a
 // decision model as untrusted evidence, which of three tiers of work it is, and its session put on that tier's run.
@@ -226,6 +227,7 @@ fn local_bind_pick(
   } else {
     "claude"
   }
+  if runtime == "acp" { return acp_connect_run(db,cfg,owner.data,ws,home,bind) }
   let model = optional(field(bind, "model"))
   let fits : Array[CmftAccount] = []
   for raw in values(prop(cfg, "profiles")) {
@@ -239,7 +241,7 @@ fn local_bind_pick(
   if fits.length() == 0 { return None }
   let bound_fits : Array[String] = []
   for a in fits {
-    if bound_ids.contains(a.id) && cmft_serves(cfg, owner.data, a, runtime, model) {
+    if bound_ids.contains(a.id) && cmft_serves(db, cfg, owner.data, a, runtime, model) {
       bound_fits.push(a.id)
     }
   }
@@ -254,7 +256,7 @@ fn local_bind_pick(
     bound_fits[0]
   } else {
     match w {
-      Some(world) => match select_profile(world, db, owner, runtime, model, ws, pool, [], false) { Ok(p) => p.id; Err(_) => pool[0] }
+      Some(world) => match select_profile(world, db, owner, runtime, model, ws, pool, [], false, new_chat=true) { Ok(p) => p.id; Err(_) => pool[0] }
       None => pool[0]
     }
   }
@@ -279,6 +281,34 @@ fn tier_run(data : String, bind : base_codec::Json) -> InboundRun {
   InboundRun::{ runtime: rt, profile: prof, profiles: cmft_profiles_json(if listed.length() > 0 { Some(listed) } else { None }), pinned: listed.length() == 1, model, effort: prop(bind, "effort") }
 }
 
+fn acp_connect_run(db : sql_db::Db, cfg : base_codec::Json, data : String, ws : Option[String], home : Option[String], bind : base_codec::Json) -> Option[InboundRun] {
+  if string_items(prop(cfg,"disabledRuntimes")).contains("acp") { return None }
+  let id = match acp_connect_profile(bind) { Some(id) => id; None => return None }
+  let model = optional(field(bind,"model"))
+  for entry in values(prop(cfg,"profiles")) {
+    if field(entry,"id") != id { continue }
+    if !profile_serves_ws(entry,ws,home) { return None }
+    match live_profile_for_acp(db,cfg,data,id) {
+      Ok(p) if station_drivers::profile_serves_model(p,model) =>
+      return Some(InboundRun::{runtime:"acp",profile:id,profiles:cmft_profiles_json(Some([id])),pinned:true,model:model,effort:prop(bind,"effort")})
+      _ => return None
+    }
+  }
+  None
+}
+
+fn acp_connect_profile(bind : base_codec::Json) -> Option[String] {
+  let single = optional(field(bind,"profile"))
+  match base_codec::json_get(bind,"profiles") {
+    None => single
+    Some(Arr(xs)) if xs.length() == 1 => match xs[0] {
+      Str(id) if id != "" && (single.is_none() || single == Some(id)) => Some(id)
+      _ => None
+    }
+    _ => None
+  }
+}
+
 /// The accounts a bind keeps to (`profiles`, else its one `profile`), each once.
 fn bound_of(bind : base_codec::Json) -> Array[String] {
   let out : Array[String] = []
@@ -290,11 +320,12 @@ fn bound_of(bind : base_codec::Json) -> Array[String] {
 /// A tier's run as the actor picks it (hub.ts `createSession`: the accounts it keeps to that run its model in the
 /// connect's workspace, one of them by load, `cmft_pick` as a dispatch's non-automatic target is picked; pinned
 /// where it keeps to one), its accounts kept whole; none of them usable here: the account a turn finds.
-fn tier_pick(w : World, db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, ws : Option[String], bind : base_codec::Json) -> Option[InboundRun] {
+fn tier_pick(w : World, db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, ws : Option[String], bind : base_codec::Json, new_chat~ : Bool = false) -> Option[InboundRun] {
+  if field(bind,"runtime") == "acp" { return local_bind_pick(Some(w),db,owner,cfg,ws,home_workspace(w,owner.data),bind,"acp") }
   let listed = bound_of(bind)
   let accounts = cmft_accounts(w, owner.data, cfg, ws, home_workspace(w, owner.data))
   let model = optional(field(bind, "model"))
-  let p = match cmft_pick(w, db, owner, cfg, ws, accounts, field(bind, "runtime"), model, if listed.length() > 0 { Some(listed) } else { None }) { Ok(p) => p; Err(_) => return None }
+  let p = match cmft_pick(w, db, owner, cfg, ws, accounts, field(bind, "runtime"), model, if listed.length() > 0 { Some(listed) } else { None }, new_chat~) { Ok(p) => p; Err(_) => return None }
   Some(InboundRun::{ runtime: p.runtime, profile: p.profile, profiles: cmft_profiles_json(p.profiles), pinned: p.pinned, model: p.model, effort: prop(bind, "effort") })
 }
 
@@ -485,12 +516,44 @@ fn tier_decided(w : World, db : sql_db::Db, owner : TurnOwner, d : TierDecided) 
     let _ = db.run("UPDATE cloud_channel_sessions SET meta_json=json_set(CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END,'$._auto_tier',?1) WHERE chat_key=?2", [base_codec::json_str(d.tier), k])
     return
   }
+  tier_decided_connect(Some(w), db, owner, cfg, row, ws, home_workspace(w, owner.data), d, owner.wall_ms(w))
+}
+
+fn delete_unstarted_acp_tier_session(db : sql_db::Db, owner : TurnOwner, key : String) -> Unit {
+  let st = station_store::Store::{ db: db, path: owner.data + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: db.has_schema("index", "sessions_efforts").unwrap_or(false) }
+  let _ = st.delete_session(key, rollback=true)
+}
+
+fn tier_decided_connect(w : Option[World], db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, row : Map[String, base_codec::Json], ws : Option[String], home : Option[String], d : TierDecided, now_ms : Int64) -> Unit {
   let auto = match connect_auto(cfg, text_column(row, "connect"), false) { Some(a) => a; None => return }
   let bind = match auto.tiers.get(d.tier) { Some(b) => b; None => return }
-  let tiered = match tier_pick(w, db, owner, cfg, ws, bind) { Some(r) => r; None => tier_run(owner.data, bind) }
+  let is_acp_tier = field(bind, "runtime") == "acp"
+  let picked = if is_acp_tier {
+    local_bind_pick(w, db, owner, cfg, ws, home, bind, "acp")
+  } else {
+    match w { Some(world) => tier_pick(world, db, owner, cfg, ws, bind); None => None }
+  }
+  let tiered = match picked {
+    Some(r) => r
+    None if is_acp_tier => {
+      delete_unstarted_acp_tier_session(db, owner, d.key)
+      match w { Some(world) => io_eprintln(world, "hub: automatic run's ACP tier has no available bound profile, deleting unstarted session=" + d.key + " tier=" + d.tier); None => () }
+      return
+    }
+    None => tier_run(owner.data, bind)
+  }
   // (a tier whose run the workspace's scheduling policy lets no account take leaves the session on the run it was
-  // made with, which the policy picked: connect_account_sched.pion)
-  let run = match connect_account(Some(w), db, owner, ws, tiered, owner.wall_ms(w), new_chat=false) { Ok(r) => r; Err(e) => { io_eprintln(w, "hub: automatic run's tier not taken session=" + d.key + " tier=" + d.tier + ": " + e); return } }
+  // made with, which the policy picked: connect_account_sched.pion; for an ACP tier, delete unstarted session instead of falling back)
+  let run = match connect_account(w, db, owner, ws, tiered, now_ms, new_chat=false) {
+    Ok(r) => r
+    Err(e) => {
+      if is_acp_tier {
+        delete_unstarted_acp_tier_session(db, owner, d.key)
+      }
+      match w { Some(world) => io_eprintln(world, "hub: automatic run's tier not taken session=" + d.key + " tier=" + d.tier + ": " + e); None => () }
+      return
+    }
+  }
   let _ = tier_apply_connect(db, row, run)
 }
 
@@ -505,8 +568,9 @@ fn cmft_tier_landed(db : sql_db::Db, key : String, target : CmftTarget) -> Bool 
 /// A platform thread's session put on its tier's run: its runtime, account and the accounts it keeps to (pinned where
 /// one), model and effort, as it was made with them (hub.ts `createSession`).
 fn tier_apply_connect(db : sql_db::Db, row : Map[String, base_codec::Json], run : InboundRun) -> Bool {
-  let mval = match run.model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
-  db.run("UPDATE sessions SET runtime=?1,profile=?2,profiles=?3,profile_pinned=?4,model=?5,effort=?6 WHERE key=?7", [base_codec::json_str(run.runtime), base_codec::json_str(run.profile), run.profiles, base_codec::json_int(if run.pinned { 1 } else { 0 }), mval, run.effort, base_codec::json_str(text_column(row, "key"))]).is_ok()
+  // (its Fast and context cap as made, its speed and TUI let go of: store.ts `setSessionRuntime`, as cmft.ts puts a
+  // dispatched chat on its tier's run)
+  station_store::set_session_runtime(db, text_column(row, "key"), run.runtime, run.profile, run.pinned, run.model, json_opt_text(run.effort), row_flag(row, "fast"), row_whole(row, "context"), profiles=Some(json_profiles(run.profiles))).is_ok()
 }
 
 /// A connect's bind as a CMFT dispatch reads it (`cmftBindOf`): its accounts sorted, each once.

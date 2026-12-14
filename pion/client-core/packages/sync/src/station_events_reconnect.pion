@@ -131,6 +131,13 @@ pub fn StationEvents::note_cloud_reconnected(self : StationEvents) -> Unit {
   self.wake_back_wait()
 }
 
+/// The Hub serves this station again (its life back online, or its socket back with it on the roster:
+/// `HubWrappedStation::sync_on_demand`'s edge, `hub-wire.ts` `onServesAgain` to `link.ts` `cameOnline`): a stream
+/// waiting to be tried again tries now, unless `costly > 1`.
+pub fn StationEvents::note_hub_serves_again(self : StationEvents) -> Unit {
+  self.wake_back_wait()
+}
+
 /// Register a connection performance recorder (`record.ts` `Recorder`: `on` + `line`).
 pub fn StationEvents::set_recorder(self : StationEvents, on : () -> Bool, line : (String) -> Unit) -> Unit {
   self.woke.recorder_on = Some(on)
@@ -306,7 +313,7 @@ fn StationEvents::schedule_sql_replay_k(
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
   if self.stopped || effect::is_interrupted() {
-    self.set_state(ConnectionState::Disconnected("stopped"))
+    self.mark_stopped_if_not_paused()
     k(effect::Exit::Interrupted)
     return
   }
@@ -317,13 +324,13 @@ fn StationEvents::schedule_sql_replay_k(
   // timer: back off retrying a lost SQLite write, including a replay that fills the disk again (`account.ts:326`).
   effect::sleep_k(wait, fn(sex : effect::Exit[Unit]) -> Unit {
     if self.stopped || effect::is_interrupted() {
-      self.set_state(ConnectionState::Disconnected("stopped"))
+      self.mark_stopped_if_not_paused()
       k(effect::Exit::Interrupted)
       return
     }
     match sex {
       effect::Exit::Interrupted => {
-        self.set_state(ConnectionState::Disconnected("stopped"))
+        self.mark_stopped_if_not_paused()
         k(effect::Exit::Interrupted)
       }
       _ => if self.can_commit_sql() {
@@ -424,6 +431,7 @@ pub let STREAM_QUIET_MS : Int64 = 30000L
 fn StationEvents::clear_handover(self : StationEvents) -> Unit {
   self.handing_over = false
   self.reopening = false
+  self.handoff_drop()
 }
 
 /// Whether the stream asks for its station's machine's readings (`host=1`).
@@ -441,28 +449,25 @@ pub fn StationEvents::set_wants_host(self : StationEvents, rt : effect::Runtime,
   self.wants_moved(rt)
 }
 
-/// The sessions whose live events the stream asks for alone changed (`#wanted`'s `open`), taken over as
-/// `set_wants_host` takes a change over.
+/// The sessions whose live events the stream asks for alone changed (`#wanted`'s `open`): a stream that carries those
+/// shown goes on as it is, one let go of left on it; one that is to carry more is taken over as `set_wants_host` takes
+/// a change over, asking again the latest few asked before (`open_with_kept`), so going back to them opens nothing.
 pub fn StationEvents::set_wants_open(self : StationEvents, rt : effect::Runtime, open : Option[Array[String]]) -> Unit {
-  let same = match (self.wants_open, open) {
-    (None, None) => true
-    (Some(a), Some(b)) => {
-      let mut eq = a.length() == b.length()
-      if eq {
-        for i in 0..<a.length() {
-          if a[i] != b[i] {
-            eq = false
-          }
-        }
+  match open {
+    Some(shown) => {
+      self.handoff.note_shown(shown)
+      if open_covers(self.wants_open, open) {
+        return
       }
-      eq
+      self.wants_open = Some(open_with_kept(shown, self.handoff.recent))
     }
-    _ => false
+    None => {
+      if self.wants_open.is_none() {
+        return
+      }
+      self.wants_open = None
+    }
   }
-  if same {
-    return
-  }
-  self.wants_open = open
   self.wants_moved(rt)
 }
 
@@ -511,11 +516,47 @@ pub fn StationEvents::wants_open(self : StationEvents) -> Option[Array[String]] 
   self.wants_open
 }
 
-/// What the stream is opened for changed: one running is taken over by a new one (quietly where it is alive: heard
-/// within `STREAM_QUIET_MS`, or by the Hub the Hub's socket heard), one not running asks so as it opens.
+/// What the stream is opened for changed: looked at at once, or at the end of the turn where a turn looks at them
+/// (`StreamHandoff.wants_queue`), every change of a turn as one.
 fn StationEvents::wants_moved(self : StationEvents, rt : effect::Runtime) -> Unit {
+  match self.handoff.wants_queue {
+    Some(q) => {
+      if !self.handoff.wants_queued {
+        self.handoff.wants_queued = true
+        q.push(self.station)
+      }
+    }
+    None => self.reconcile_wants(rt)
+  }
+}
+
+/// What the stream asks for and what it is wanted for now, made one where nothing is on its way that will look again:
+/// a try that has not done its first round (opening, or opened again at once after one ended) is left to it, looking
+/// again as it does (never begun again for a change); so is one with a new one opening in its place; one that asks for
+/// it already is left as it is (a retry of a new one for something else let go of); one open and alive is taken over
+/// by a new one asking for it (quietly: heard within `STREAM_QUIET_MS`, or by the Hub the Hub's socket heard); one
+/// open but not alive is opened again; one not open (waiting to dial, or its link in doubt) asks as it is now as it
+/// dials or comes back. Looked at as a turn ends, as a try does its first round, and as its link comes back; each look
+/// a comparison of two strings where nothing is to be done.
+pub fn StationEvents::reconcile_wants(self : StationEvents, rt : effect::Runtime) -> Unit {
+  self.handoff.wants_queued = false
   if self.stopped || self.paused_for_admission || self.stream_fiber.is_none() {
     return
+  }
+  if !self.handoff.first_done || self.handoff.probe.is_some() {
+    return
+  }
+  if self.wants_now() == self.handoff.wants_said {
+    self.stop_probe_retry()
+    return
+  }
+  if self.handoff.retry.is_some() {
+    return
+  }
+  match self.state {
+    ConnectionState::Connected => ()
+    // (waiting to open again, or its link in doubt: its next try, or its coming back, asks as it is now)
+    _ => return
   }
   // (taken over quietly only from a stream alive: one quiet longer than `STREAM_QUIET_MS` may have died unnoticed, and
   // what it missed is read as a stream opened anew reads it; one the Hub carries asks no pings of the station
@@ -530,13 +571,13 @@ fn StationEvents::wants_moved(self : StationEvents, rt : effect::Runtime) -> Uni
   } else {
     rt.now() - self.heard_at < STREAM_QUIET_MS
   })
-  let handover = match self.state {
-    ConnectionState::Connected => heard
-    ConnectionState::Connecting => false
-    // (waiting to open again: its next try asks as it is now)
-    _ => return
+  // (one open and heard goes on till a new one opens in its place: `station_events_handoff.pion`)
+  if heard {
+    self.probe_open(rt)
+    return
   }
-  if !handover { self.cancel_marks_retry() }
+  self.cancel_marks_retry()
+  self.handoff_drop()
   self.stream_epoch += 1L
   self.cancel_active_stream()
   match self.stream_fiber {
@@ -547,8 +588,9 @@ fn StationEvents::wants_moved(self : StationEvents, rt : effect::Runtime) -> Uni
     None => ()
   }
   self.attempts = 0
-  self.handing_over = handover
-  self.reopening = !handover
+  self.handing_over = false
+  self.reopening = true
+  self.handoff.first = true
   self.start(rt)
 }
 
@@ -574,12 +616,18 @@ fn StationEvents::write_thread_one(
   view : base_codec::Json,
   listed : Option[Int],
   confirmed : Bool,
+  requested : Bool = false,
 ) -> Option[(Option[Int], Array[String])] {
+  let due : Array[Int] = []
   let affected : Array[String] = []
   if confirmed { self.rows_told_clear() }
-  let burst = sql::Burst::new(self.db)
-  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Option[Int]] {
+  let res = self.mirror_in_tx(fn(b : sql::Burst) -> sql::SqlResult[Option[Int]] {
     let (id, n) = (j_opt_u64(view, "id"), j_opt_u64(view, "read"))
+    if id is Some(v) {
+      if note_revisions(b, self.station, v.to_int(), view, due, requested=requested) is sql::SqlResult::Err(e) {
+        return sql::SqlResult::Err(e)
+      }
+    }
     if confirmed && id.is_some() && n.is_some() {
       let thread = id.unwrap_or(0L).to_int()
       let reported = n.unwrap_or(0L).to_int()
@@ -626,7 +674,10 @@ fn StationEvents::write_thread_one(
     }
   })
   match res {
-    sql::SqlResult::Ok(read) => Some((read, affected))
+    sql::SqlResult::Ok(read) => {
+      for th in due { (self.on_revision_due)(th) }
+      Some((read, affected))
+    }
     sql::SqlResult::Err(_) => {
       if confirmed { self.rows_told_clear() }
       None
@@ -682,4 +733,86 @@ pub fn StationEvents::set_transport(
       None => ()
     }
   }
+}
+
+/// Double-checks `self.stopped || effect::is_interrupted()` before and after backoff sleep.
+fn StationEvents::schedule_reconnect_k(
+  self : StationEvents,
+  rt : effect::Runtime,
+  tried_at : Int64,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if self.stopped || effect::is_interrupted() {
+    self.mark_stopped_if_not_paused()
+    k(effect::Exit::Interrupted)
+    return
+  }
+  // (a stream that took over and did not open is opened as any other: what it may have missed is read)
+  self.clear_handover()
+  let wait_from = rt.now()
+  // The SSE open watchdog may end the stream while a bounded lock retry is still due.
+  let retry_at = match self.woke.mesh_lock_retry_at {
+    Some(at) => at()
+    None => None
+  }
+  let delay = match retry_at {
+    Some(at) => if at > wait_from { (at - wait_from).to_int() } else { 0 }
+    None => self.compute_reconnect_delay_ms(tried_at)
+  }
+  if self.is_recording() {
+    let reason = self.reconnect_wait_reason(tried_at)
+    let misses = self.attempts
+    let why = match self.link.message(self.shared_lang, origin=self.shared_origin) { Some(m) => m; None => "" }
+    self.record_line("link wait", fn() -> String {
+      record_station_tag(self.heard_address()) + " " + ((delay + 500) / 1000).to_string() + "s (" + reason + ") misses=" + misses.to_string() + " why=" + record_said(why)
+    })
+  }
+  // (a lock refusal parked or a catch-up retry not yet due: waited out as the stream opens again, a wake ending none)
+  if self.waits_for_mesh_lock(rt, k) {
+    self.set_state(ConnectionState::Reconnecting(delay))
+    return
+  }
+  self.set_state(ConnectionState::Reconnecting(delay))
+  self.wait_or_wake_k(rt, delay, fn(sex : effect::Exit[(Bool, Bool)]) -> Unit {
+    if self.stopped || effect::is_interrupted() {
+      self.mark_stopped_if_not_paused()
+      k(effect::Exit::Interrupted)
+      return
+    }
+    match sex {
+      effect::Exit::Interrupted => {
+        self.mark_stopped_if_not_paused()
+        k(effect::Exit::Interrupted)
+      }
+      effect::Exit::Succeeded((ui_woken, back_woken)) => {
+        if self.is_recording() {
+          let elapsed_s = (rt.now() - wait_from + 500L) / 1000L
+          let by_what = if ui_woken {
+            "a wake (UI back, network, retry)"
+          } else if back_woken {
+            "the cloud or its pings (back)"
+          } else {
+            "its time"
+          }
+          self.record_line("link woke", fn() -> String {
+            record_station_tag(self.heard_address()) + " by " + by_what + " after " + elapsed_s.to_string() + "s"
+          })
+        }
+        // (taken out of its wait by a UI wake or back signal: `#retrying`; UI wake also clears streaks and waits `#behindInView`)
+        if ui_woken || back_woken {
+          self.link.woken()
+        }
+        if ui_woken {
+          self.woke.brief_streak = 0
+          self.woke.costly_streak = 0
+          self.woke.auth_rotate_streak = 0
+          // (woken with the others: of a workspace not in view, behind those of the one in view, `link.ts`)
+          self.behind_in_view_k(rt, k)
+          return
+        }
+        self.stream_loop_k(rt, k)
+      }
+      _ => self.stream_loop_k(rt, k)
+    }
+  })
 }

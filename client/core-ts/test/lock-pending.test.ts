@@ -1,17 +1,12 @@
-// An entry of a workspace's lock that no station took and none refused by the call's wait is pending: the call
-// answers at once saying so, the chain held is without it, the cloud's taking it counts for nothing, and it is brought
-// to the stations as one is next read (views/lock.ts `deliver`): taken; signed again after the head where that moved
-// and still says what was meant; failed, said so, where it does not. 2026-11-12: with the workspace's one station
-// asleep and the cloud up, 移除设备 answered as done though no station would act on it; with both silent, never.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
 import { CLOUD_WRITE_MS } from "../src/core/execute.ts";
 import { CoreError } from "../src/error.ts";
 import { type Entry, type Head, Signer, entryHash, next } from "../src/lock.ts";
-import { PENDING_MOST } from "../src/lock-pending.ts";
+import { FAILED_MOST } from "../src/lock-pending.ts";
 import { jsonResponse } from "../src/testing.ts";
-import { ASKED_MS, fold, held, pendingHeld, pendingRowOf, read } from "../src/views/lock.ts";
+import { ASKED_MS, fold, held, pendingHeld, read } from "../src/views/lock.ts";
 import { call } from "./helpers.ts";
 import { ME, PHONE, genesis, grant, rig } from "./lock-rig.ts";
 import { stationLater } from "./station-fixture.ts";
@@ -21,7 +16,7 @@ const A = "aa".repeat(32);
 /// Its second, where `setUp` is asked for two.
 const B = "bb".repeat(32);
 /// Web pages of the owner's, on the lock.
-const WEBS = Array.from({ length: PENDING_MOST + 1 }, (_, i) => (0xe0 + i).toString(16).repeat(32));
+const WEBS = Array.from({ length: FAILED_MOST + 1 }, (_, i) => (0xe0 + i).toString(16).repeat(32));
 const SLACK_MS = 200;
 
 /// A station of the lock as station/src/mesh/serve.ts answers it: `silent`, asked, it never answers; `lateUntil`, till
@@ -145,7 +140,7 @@ async function theirs(s: Awaited<ReturnType<typeof setUp>>, kind: string, body: 
   return e;
 }
 
-/// Seeds a legacy pre-Wave-2 waiting `lockPending` row on disk so `deliver()` drain behavior is verified.
+/// Seeds a legacy pre-Wave-2 waiting `lockPending` row on disk to verify it cannot be replayed.
 async function seedLegacyPending(s: Setup, kind: string, body: unknown, act: string | null = "removeDevice", name = "Pixel 8") {
   const signer = (await Effect.runPromise(Signer.load(s.r.host)))!;
   const cur = held(s.inner, "ws")!;
@@ -197,90 +192,50 @@ test("the cloud down and the station up: lock mutations fail closed at CLOUD_WRI
   assert.ok(!s.removed(PHONE));
 });
 
-test("legacy pre-CAS pending drain: head moved with unrelated entry -> re-signed and committed via cloud CAS", async () => {
+test("legacy waiting actions become dismissible failures on reconnect and do not suppress a new CAS", async () => {
   const s = await setUp();
-  await seedLegacyPending(s, "device.remove", { id: PHONE });
+  const row = await seedLegacyPending(s, "device.remove", { id: PHONE });
   await theirs(s, "member", { sub: "s2", email: "b@x.com", role: "admin" });
   await s.told();
   await s.r.host.time.pass(500);
-  assert.equal(pendingHeld(s.inner, "ws").length, 0);
-  assert.equal(s.st.chain.length, 3);
-  assert.equal(s.st.chain[2]!.kind, "device.remove");
-  assert.equal(s.st.chain[2]!.prev, entryHash(s.st.chain[1]!));
-  assert.ok(s.removed(PHONE));
-});
-
-test("legacy pre-CAS pending drain: head moved with the same said -> done, dropped, nothing signed again", async () => {
-  const s = await setUp();
-  await seedLegacyPending(s, "device.remove", { id: PHONE });
-  await theirs(s, "device.remove", { id: PHONE });
-  await s.told();
-  await s.r.host.time.pass(500);
-  assert.equal(pendingHeld(s.inner, "ws").length, 0);
+  const expected = [{ ...row, state: "failed", what: row.name }];
+  assert.deepEqual(pendingHeld(s.inner, "ws"), expected);
+  assert.deepEqual(s.inner.data.record("lockPending", "ws"), { items: expected });
   assert.equal(s.st.chain.length, 2);
+  assert.equal(s.removed(PHONE), false);
+  assert.equal(s.r.cloud.posted.filter((p) => p.kind === "device.remove").length, 0);
+  const out = await s.timed("lock.removeDevice", { device: PHONE });
+  assert.equal(out.error, undefined);
+  assert.equal(out.ok.pending, undefined);
+  assert.equal(s.r.cloud.posted.filter((p) => p.kind === "device.remove").length, 1);
 });
 
-test("legacy pre-CAS pending drain: head moved about the same device otherwise -> failed, said so, nothing signed again", async () => {
+test("only the latest eight failures survive a mixed record and can be dismissed", async () => {
   const s = await setUp();
-  await seedLegacyPending(s, "device.remove", { id: PHONE });
-  await theirs(s, "device", { id: PHONE, sub: "s2", kind: "app", label: "Pixel 8 Pro" });
-  await s.told();
-  await s.r.host.time.pass(500);
-  assert.deepEqual(pendingHeld(s.inner, "ws").map((x) => x.state), ["failed"]);
-  assert.match(pendingRowOf(s.inner, "ws", pendingHeld(s.inner, "ws")[0]!).text, /^移除设备 .+：没有生效。「.+」在这之后又被改过，请查看现在的状态，仍然需要的话再操作一次$/);
-  assert.equal(s.st.chain.length, 2);
-  assert.ok(!s.removed(PHONE));
-});
-
-test("legacy pre-CAS pending drain: refused by cloud rules -> failed, said so, refusal words kept apart", async () => {
-  const s = await setUp();
-  await seedLegacyPending(s, "device.remove", { id: PHONE });
-  stationLater(s.r.host, (req) =>
-    req.method === "POST" && new URL(req.url).pathname === "/v1/workspaces/ws/lock"
-      ? Promise.resolve(jsonResponse(409, { error: "lock_refused", message: "this device may not take that one out" }))
-      : undefined,
-  );
-  await s.told();
-  await s.r.host.time.pass(500);
-  const row = pendingRowOf(s.inner, "ws", pendingHeld(s.inner, "ws")[0]!);
-  assert.deepEqual([row.state, row.why], ["failed", "lock_refused"]);
-  assert.match(row.text, /^移除设备 .+：没有生效。请查看现在的状态，仍然需要的话再操作一次$/);
-});
-
-test("legacy pre-CAS pending drain: lock turned off meanwhile -> failed, said no longer needed", async () => {
-  const s = await setUp();
-  await seedLegacyPending(s, "device.remove", { id: PHONE });
-  await theirs(s, "disable", {});
-  await s.told();
-  await s.r.host.time.pass(500);
-  const row = pendingRowOf(s.inner, "ws", pendingHeld(s.inner, "ws")[0]!);
-  assert.equal(row.state, "failed");
-  assert.match(row.text, /^移除设备 .+：没有生效。安全模式已经关闭，这项改动不再需要$/);
-});
-
-test("legacy pre-CAS pending dedup: repeating an existing legacy waiting row returns that row without signing twice", async () => {
-  const s = await setUp();
-  s.st.say.silent = true;
   const row = await seedLegacyPending(s, "device.remove", { id: PHONE });
-  const b = await s.timed("lock.removeDevice", { device: PHONE });
-  assert.equal(b.ok.pending.id, row.id);
-  assert.equal(pendingHeld(s.inner, "ws").length, 1);
+  const failed = Array.from({ length: FAILED_MOST + 1 }, (_, i) => ({ ...row, id: String(i), state: "failed" }));
+  s.inner.data.put("lockPending", "ws", { items: [...failed, row, { ...row, id: "internal", act: null }], took: [{ hash: row.id, at: 1 }] });
+  assert.deepEqual(pendingHeld(s.inner, "ws"), [...failed.slice(2), { ...row, state: "failed", what: row.name }]);
+  await s.timed("lock.pendingDismiss", { id: row.id });
+  assert.deepEqual(pendingHeld(s.inner, "ws"), failed.slice(2));
+  await s.timed("lock.pendingDismiss", { id: "2" });
+  assert.deepEqual(s.inner.data.record("lockPending", "ws"), { items: failed.slice(3) });
 });
 
 test("multiple removals while station is silent commit linearly via cloud CAS without hitting any pending cap, and station converges on reconnect", async () => {
   const s = await setUp();
   s.st.say.silent = true;
-  for (let i = 0; i < PENDING_MOST + 1; i++) {
+  for (let i = 0; i < FAILED_MOST + 1; i++) {
     const res = await s.timed("lock.removeDevice", { device: WEBS[i] });
     assert.equal(res.error, undefined, JSON.stringify(res.error));
     assert.equal(res.ok?.pending, undefined);
   }
   assert.equal(pendingHeld(s.inner, "ws").length, 0);
-  assert.equal(held(s.inner, "ws")!.entries.length, PENDING_MOST + 2);
+  assert.equal(held(s.inner, "ws")!.entries.length, FAILED_MOST + 2);
   s.st.say.silent = false;
   await s.told();
   await s.r.host.time.pass(2_000);
-  assert.equal(s.st.chain.length, PENDING_MOST + 2);
+  assert.equal(s.st.chain.length, FAILED_MOST + 2);
 });
 
 test("the roster's writes with the cloud never answering: each ends at CLOUD_WRITE_MS saying nothing was saved, zero pending", async () => {
@@ -419,34 +374,4 @@ test("no station up, a member given a role and then taken out: both commit linea
   assert.deepEqual(kinds(s), ["member", "member.remove"]);
   assert.deepEqual(pendingHeld(s.inner, "ws"), []);
   assert.equal(isMember(s), false);
-});
-
-test("legacy pre-CAS pending drain: two queued entries where another device changes the member after the first -> second fails with changed-meanwhile", async () => {
-  const s = await setUp();
-  const signer = (await Effect.runPromise(Signer.load(s.r.host)))!;
-  await seedLegacyPending(s, "member", { sub: "s2", email: "b@x.com", role: "admin" }, "setRole", "b@x.com");
-  await seedLegacyPending(s, "member.remove", { sub: "s2" }, "removeMember", "b@x.com");
-  let injected = false;
-  const origPost = s.r.cloud.reply.bind(s.r.cloud);
-  stationLater(s.r.host, (req) => {
-    if (req.method === "POST" && new URL(req.url).pathname === "/v1/workspaces/ws/lock" && !injected) {
-      const parsed = JSON.parse(new TextDecoder().decode(req.body!)) as { entries?: Entry[] };
-      if (parsed.entries?.[0]?.kind === "member") {
-        injected = true;
-        const res = origPost(req);
-        const cur = s.r.cloud.chains.get("ws")!;
-        const h = cur.at(-1)!;
-        const other = signer.sign(next("ws", { seq: h.seq, hash: entryHash(h), genesis: entryHash(cur[0]!) }, 2000, "member", { sub: "s2", email: "b@x.com", role: "member" }));
-        s.r.cloud.chains.set("ws", [...cur, other]);
-        s.st.chain.push(cur.at(-1)!, other);
-        return Promise.resolve(jsonResponse(200, res));
-      }
-    }
-    return undefined;
-  });
-  await s.told();
-  await s.r.host.time.pass(1_000);
-  const items = pendingHeld(s.inner, "ws");
-  assert.deepEqual(items.map((x) => [x.entry.kind, x.state]), [["member.remove", "failed"]]);
-  assert.match(pendingRowOf(s.inner, "ws", items[0]!).text, /^移除成员 .+：没有生效。「.+」在这之后又被改过，请查看现在的状态，仍然需要的话再操作一次$/);
 });

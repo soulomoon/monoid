@@ -366,9 +366,12 @@ setTimeout(main, 120);
     // Verify P1-1 (`surface = 'group:grp'`) and P1-4 (`deferred_files` populated with distinct upload_name).
     const dbCheck1 = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 5000 });
     const threadRow = dbCheck1
-      .prepare("SELECT id, surface FROM threads WHERE channel=? AND thread_ts=? LIMIT 1")
-      .get(spaceId, spaceId) as { id: number; surface: string } | undefined;
+      .prepare("SELECT id, surface, home, title FROM threads WHERE channel=? AND thread_ts=? LIMIT 1")
+      .get(spaceId, spaceId) as { id: number; surface: string; home: string | null; title: string | null } | undefined;
     assert.equal(threadRow?.surface, "group:grp", "thread surface must be group:<connectId>");
+    // A group's thread is no session's own chat and has no title (hub.ts `openSlackThread`, store.ts `openThread`).
+    assert.equal(threadRow?.home, null, "a group thread has no home");
+    assert.equal(threadRow?.title, null, "a group thread has no title");
     const defRows = dbCheck1
       .prepare("SELECT file_id, name, upload_name, resolved_at FROM deferred_files WHERE thread=? ORDER BY ord ASC")
       .all(threadRow!.id) as { file_id: string; name: string; upload_name: string; resolved_at: number | null }[];

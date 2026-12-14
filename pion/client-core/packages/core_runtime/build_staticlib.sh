@@ -48,13 +48,13 @@ CFLAGS_COMMON="-O2"
   -o "$WORK_DIR/shell_pion.o"
 
 "$CC_BIN" $CFLAGS_COMMON -Wall -Wextra -Werror \
-  -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
+  -I"$ROOT/pion/client-core/packages/core_abi/native" -I"$ROOT/pion/app/native" \
   -I"$PION_RT_DIR" \
   -c "$ROOT/pion/client-core/packages/core_abi/native/core_pion.c" \
   -o "$WORK_DIR/core_pion.o"
 
 "$CC_BIN" $CFLAGS_COMMON -Wall -Wextra -Werror \
-  -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
+  -I"$ROOT/pion/client-core/packages/core_abi/native" -I"$ROOT/pion/app/native" \
   -c "$ROOT/pion/client-core/packages/core_runtime/native/core_runtime_bridge.c" \
   -o "$WORK_DIR/core_runtime_bridge.o"
 
@@ -62,7 +62,7 @@ CFLAGS_COMMON="-O2"
 OS_NAME="$(uname -s)"
 if [ "$OS_NAME" = "Darwin" ]; then
   "$CC_BIN" $CFLAGS_COMMON -Wall -Wextra -Werror -fobjc-arc \
-    -I"$ROOT/client/hermes-host" -I"$ROOT/pion/app/native" \
+    -I"$ROOT/pion/client-core/packages/core_abi/native" -I"$ROOT/pion/app/native" \
     -c "$ROOT/pion/client-core/packages/core_runtime/native/core_secure_apple.m" \
     -o "$WORK_DIR/core_secure.o"
 else

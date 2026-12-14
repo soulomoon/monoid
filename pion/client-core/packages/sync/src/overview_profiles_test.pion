@@ -1,0 +1,134 @@
+// TS counterparts: client/core-ts/src/station/burst.ts coalesced and
+// client/core-ts/src/station/sync.ts #held replay through client/core-ts/src/data.ts patchOverview.
+// Move confirmation follows sync.ts #read and views/local.ts confirmAsked.
+// The same profile edits reach an in-flight read and a burst of already parsed events.
+import "base_codec"
+import "effect"
+import "wire"
+
+fn profile_frame(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) {
+    Ok(value) => value
+    Err(_) => panic("invalid profile fixture")
+  }
+}
+
+fn profile_event(value : base_codec::Json) -> ParsedSseEvent {
+  ParsedSseEvent::{
+    ev: wire::Event::{ name: "overview-patch", data: "", id: None },
+    payload: Some(value),
+  }
+}
+
+test "overview profiles replace the first row, leave parsed events intact and reject a bad frame atomically" {
+  let full = profile_frame("{\"set\":{\"profiles\":[null,{\"id\":\"a\"},{\"id\":\"a\",\"v\":2}]}}")
+  let original = base_codec::json_stringify(full)
+  let first = profile_frame("{\"profilesPatch\":{\"set\":[{\"id\":\"a\",\"v\":3},{\"id\":\"a\",\"v\":4}]}}")
+  let bad = profile_frame("{\"profilesPatch\":{\"set\":[{\"id\":\"a\",\"v\":5},{\"id\":\"missing\"}]}}")
+  let last = profile_frame("{\"profilesPatch\":{\"set\":[{\"id\":\"a\",\"v\":6}]}}")
+  let drop = profile_frame("{\"del\":[\"profiles\"]}")
+  let read = OverviewRead::{
+    epoch: 1L,
+    auth: 0,
+    account: 0L,
+    whole: None,
+    edits: Map::new(),
+    profile_edits: ProfileEdits::new(),
+    profile_patch_failed: false,
+    seq: 0,
+  }
+  read.heard("overview-patch", full)
+  read.heard("overview-patch", first)
+  read.heard("overview-patch", bad)
+  let fallback = base_codec::json_obj(overview_with_edits([], read.edits))
+  if !read.profile_patch_failed || base_codec::json_stringify(fallback) != "{\"profiles\":[null,{\"id\":\"a\",\"v\":4},{\"id\":\"a\",\"v\":2}]}" {
+    panic("failed frame changed the previous result")
+  }
+  read.heard("overview-patch", drop)
+  read.heard("overview-patch", last)
+  if !read.profile_patch_failed { panic("edit after deletion needs a base") }
+  read.heard("overview-patch", full)
+  read.heard("overview-patch", last)
+  if read.profile_patch_failed { panic("new list did not reset failure") }
+  let frames = [profile_event(full), profile_event(first), profile_event(last)]
+  let merged = coalesce_sse_burst_parsed(frames)
+  let text = match merged[0] {
+    Some(pe) => parsed_sse_event_to_wire(pe).data
+    None => panic("missing merged patch")
+  }
+  if text != "{\"set\":{\"profiles\":[null,{\"id\":\"a\",\"v\":6},{\"id\":\"a\",\"v\":2}]},\"del\":[]}" {
+    panic(text)
+  }
+  frames.push(profile_event(bad))
+  frames.push(profile_event(full))
+  for frame in coalesce_sse_burst_parsed(frames) {
+    if frame.is_none() { panic("unknown id must leave the original frames in place") }
+  }
+  if original != base_codec::json_stringify(full) { panic("input frame mutated") }
+}
+
+test "overview profile edits retain first-seen order across overwrites and reset on a new base" {
+  let first = profile_frame("{\"profilesPatch\":{\"set\":[{\"id\":\"b\"},{\"id\":\"a\"}]}}")
+  let next = profile_frame("{\"profilesPatch\":{\"set\":[{\"id\":\"b\",\"v\":1}]}}")
+  let frames = [profile_event(first), profile_event(next)]
+  let result = coalesce_sse_burst_parsed(frames)
+  let before = match result[0] {
+    Some(pe) => parsed_sse_event_to_wire(pe).data
+    None => panic("missing deferred edits")
+  }
+  if before != "{\"set\":{},\"del\":[],\"profilesPatch\":{\"set\":[{\"id\":\"b\",\"v\":1},{\"id\":\"a\"}]}}" { panic(before) }
+  frames.push(profile_event(profile_frame("{\"set\":{\"profiles\":[{\"id\":\"a\"},{\"id\":\"b\"}]}}")))
+  frames.push(profile_event(next))
+  let after = match coalesce_sse_burst_parsed(frames)[0] {
+    Some(pe) => parsed_sse_event_to_wire(pe).data
+    None => panic("missing replacement list")
+  }
+  if after != "{\"set\":{\"profiles\":[{\"id\":\"a\"},{\"id\":\"b\",\"v\":1}]},\"del\":[]}" { panic(after) }
+}
+
+test "chat move: a conditional overview retry replays only the new profile edits under the same read number" {
+  // Exercise both pending edits and rows already indexed by a set.profiles patch.
+  for indexed in [false, true] {
+    let rt = effect::Runtime::new()
+    let st = ChStation::new()
+    let h = S1aDbHarness::new(rt, "move-profile-retry")
+    let core = ch_core_db(rt, st, h.db)
+    let addr = ch_st("st1")
+    let ev = core.events
+    let before = ev.overview_read_answered()
+    let confirmed : Array[Int] = []
+    let answered = ev.on_overview_read
+    ev.set_on_overview_read(fn(station : String, seq : Int) -> Unit {
+      confirmed.push(seq)
+      answered(station, seq)
+    })
+    h.sync_tags.set(addr + "\u{0}overview", ("held", ev.overview_sync_scope()))
+    accept_chat_move(core, st)
+    let read = b6b_required(ev.overview_fetch)
+    let seq = read.seq
+    ch_must(st.count("GET", "/overview") == 1 && s1a_header(st.heads[st.heads.length() - 1], "if-none-match") == Some("held"), "conditional read")
+    let old = "[{\"id\":\"old\"},{\"id\":\"same\"}]"
+    b6b_event(core, "overview", "{\"move\":{\"offered\":true},\"profiles\":" + old + "}")
+    if indexed {
+      b6b_event(core, "overview-patch", "{\"set\":{\"profiles\":" + old + "}}")
+    }
+    b6b_event(core, "overview-patch", "{\"profilesPatch\":{\"set\":[{\"id\":\"old\",\"v\":1},{\"id\":\"same\",\"v\":2}]}}")
+    ch_must(read.profile_edits.positions.get("same") == Some(1) && read.profile_edits.rows.is_some() == indexed, "old position recorded")
+    st.answer("GET", "/overview", 304, "")
+    let _ = rt.run_ready()
+    let retry = b6b_required(ev.overview_fetch)
+    ch_must(retry.seq == seq && core.any_move_asked(addr) && confirmed.length() == 0, "304 must not confirm or renumber")
+    ch_must(st.count("GET", "/overview") == 2 && s1a_header(st.heads[st.heads.length() - 1], "if-none-match").is_none(), "one unconditional retry")
+    let edits = retry.profile_edits
+    ch_must(edits.items.length() == 0 && edits.positions.length() == 0 && edits.rows.is_none(), "no profiles from the conditional read")
+    b6b_event(core, "overview-patch", "{\"profilesPatch\":{\"set\":[{\"id\":\"same\",\"v\":3}]}}")
+    st.answer("GET", "/overview", 200, "{\"profiles\":[{\"id\":\"same\"},{\"id\":\"new\"}]}")
+    let _ = rt.run_ready()
+    let doc = ov_doc(h.sim, addr)
+    ch_must(doc == "{\"profiles\":[{\"id\":\"same\",\"v\":3},{\"id\":\"new\"}]}", "only the new patch on the new list: " + doc)
+    ev.set_on_overview_read(answered)
+    ch_must(ev.overview_read_answered() == before, "a merged answer is not a clean read")
+    ch_must(!core.any_move_asked(addr) && confirmed == [seq], "confirmed exactly once")
+    ch_must(ev.overview_fetch.is_none() && ev.overview_reads_begun == seq && st.count("GET", "/overview") == 2, "no further read")
+  }
+}

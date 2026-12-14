@@ -382,7 +382,8 @@ export const supportsDecision = (profile: Profile): boolean => connection(profil
 /// the capability stale. Stays station-side; never holds a credential in the clear.
 export function fingerprint(profile: Profile): string {
   const c = connection(profile);
-  const value = [profile.id, accessKind(profile), profile.home, profile.named, profile.disabledModels ?? [], profile.model ?? null, c ? [c.base, c.key, c.provider] : null];
+  const value = [profile.id, accessKind(profile), profile.home, profile.named, profile.modelPolicy === "allowlist" ? ["allowlist", profile.allowedModels ?? []] : (profile.disabledModels ?? []), profile.model ?? null, c ? [c.base, c.key, c.provider] : null];
+  if (profile.runtime === "acp") value.push(JSON.stringify([profile.acp, profile.env]));
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 

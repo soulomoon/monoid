@@ -1,0 +1,258 @@
+// A fresh store's schema as the steps of `init_schema` make it, built once per key in a private `:memory:` database
+// and given to fresh test stores via SQLite page backup: a test process opens a fresh store for most of its tests, and
+// running every `ALTER TABLE ... ADD COLUMN` and trigger installation again was most of the CPU station-host's tests
+// spent. Because each template is built inside a private `:memory:` database that no other connection can reach, no
+// concurrent writer on the caller's file can pollute a cached template.
+//
+// On file-backed databases, the empty-database checks run inside a write transaction (`BEGIN IMMEDIATE`) under
+// `PRAGMA locking_mode = EXCLUSIVE`, so SQLite holds the exclusive file lock across the check, the transaction commit,
+// and `backup_from`, preventing any second connection from inserting rows or tables in between. Before returning,
+// `locking_mode = NORMAL` is restored (for WAL databases, `DELETE` -> `NORMAL` -> `WAL` directly with no intervening
+// read, so the exclusive lock stays held until WAL is atomically restored and released). Production code never calls
+// `keep_fresh_schemas_in_tests()`.
+
+import "base_codec"
+import "sql_db"
+
+/// Maximum number of `:memory:` template handles kept in the process so multi-timestamp tests never exhaust the
+/// 256-slot SQLite handle table (`STQ_MAX_DBS`).
+let FRESH_SCHEMA_MAX : Int = 16
+
+struct FreshSchemaPool {
+  by_key : Map[String, sql_db::Db]
+  order : station_common::FifoQueue[String]
+}
+
+/// By `now_ms` (the steps seed rows with it) and the file's own settings a copy carries (page size, auto-vacuum,
+/// encoding, default cache size): private `:memory:` stores holding what the steps made of a fresh one. Used under the
+/// lock alone.
+let FRESH_SCHEMAS : Mutex[FreshSchemaPool] = Mutex::new(FreshSchemaPool::{
+  by_key: Map::new(),
+  order: station_common::FifoQueue::new(),
+})
+
+/// Set once by `keep_fresh_schemas_in_tests` (a test package's initializer); read by `init_schema` alone.
+let FRESH_SCHEMAS_ON : AtomicInt = AtomicInt::new(0)
+
+/// For a test package alone, from a top-level `let` in one of its `*_test.pion` files (run once as its test binary
+/// starts): from then on this process keeps private `:memory:` templates of what the steps make of a fresh store and
+/// copies them into fresh test stores. Nothing a station runs calls it. Gives `true`, for the `let`.
+pub fn keep_fresh_schemas_in_tests() -> Bool {
+  FRESH_SCHEMAS_ON.store(1)
+  true
+}
+
+fn fresh_schemas_kept_here() -> Bool {
+  FRESH_SCHEMAS_ON.load() == 1
+}
+
+/// Number of `:memory:` templates currently kept in this process (bounded by `FRESH_SCHEMA_MAX`).
+pub fn fresh_schema_kept_count() -> Int {
+  FRESH_SCHEMAS.with_lock(fn(pool : FreshSchemaPool) -> Int { pool.order.length() })
+}
+
+fn fresh_pragma_i64(db : sql_db::Db, sql : String) -> Result[Int64, sql_db::SqlError] {
+  let rows = db.all_rows(sql, [])?
+  if rows.length() == 0 || rows[0].length() == 0 {
+    return Ok(-1L)
+  }
+  match rows[0][0] {
+    base_codec::Json::Num(d, repr) => Ok(sql_db::parse_int64_strict(repr).unwrap_or(d.to_int64()))
+    _ => Ok(-1L)
+  }
+}
+
+fn fresh_pragma_str(db : sql_db::Db, sql : String) -> Result[String, sql_db::SqlError] {
+  let rows = db.all_rows(sql, [])?
+  if rows.length() == 0 || rows[0].length() == 0 {
+    return Ok("")
+  }
+  match rows[0][0] {
+    base_codec::Json::Str(s) => Ok(s)
+    _ => Ok("")
+  }
+}
+
+/// Whether the `main` database is backed by a named file path (non-empty `file` column in `PRAGMA database_list`).
+/// Both `:memory:` and anonymous temp databases (`Db::create("")`) report `""` and cannot be opened by another
+/// connection, so they do not need `PRAGMA locking_mode = EXCLUSIVE` (and SQLite ignores `NORMAL` after `EXCLUSIVE`
+/// on anonymous temp databases).
+fn fresh_is_named_file_db(db : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
+  let rows = db.all_rows("PRAGMA database_list", [])?
+  for i in 0..<rows.length() {
+    if rows[i].length() >= 3 {
+      match (rows[i][1], rows[i][2]) {
+        (base_codec::Json::Str(name), base_codec::Json::Str(file)) => {
+          if name == "main" {
+            return Ok(file.length() > 0)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  Ok(false)
+}
+
+/// What a copy of a store carries besides its rows and schema, as a key beside `now_ms`.
+fn fresh_schema_key(db : sql_db::Db, now_ms : Int64) -> Result[String, sql_db::SqlError] {
+  let parts = [now_ms.to_string()]
+  for pragma in ["page_size", "auto_vacuum", "encoding", "default_cache_size"] {
+    let rows = db.all_rows("PRAGMA " + pragma, [])?
+    parts.push(if rows.length() > 0 && rows[0].length() > 0 { sql_db::stringify_json(rows[0][0]) } else { "" })
+  }
+  Ok(parts.join("/"))
+}
+
+/// Release `PRAGMA locking_mode = EXCLUSIVE` on `db`. In WAL exclusive mode, SQLite ignores `PRAGMA locking_mode = NORMAL`
+/// until the connection leaves WAL (`journal_mode = DELETE`) and switches to `NORMAL`. For WAL databases, we then run
+/// `PRAGMA journal_mode = WAL` directly (without an intervening read) so the exclusive lock stays held until WAL is
+/// atomically restored and released. Returns an error if locking_mode or journal_mode fails to restore.
+fn fresh_release_exclusive(db : sql_db::Db, orig_jm : String) -> Result[Unit, sql_db::SqlError] {
+  let want_wal = orig_jm == "wal" || orig_jm == "WAL"
+  let mode = fresh_pragma_str(db, "PRAGMA locking_mode = NORMAL")?
+  if mode == "exclusive" || mode == "EXCLUSIVE" {
+    let _ = fresh_pragma_str(db, "PRAGMA journal_mode = DELETE")?
+    let norm = fresh_pragma_str(db, "PRAGMA locking_mode = NORMAL")?
+    if norm != "normal" && norm != "NORMAL" {
+      return Err(sql_db::sql_error(1, "fresh_schema: failed to restore locking_mode = NORMAL (got " + norm + ")"))
+    }
+    if want_wal {
+      let wal = fresh_pragma_str(db, "PRAGMA journal_mode = WAL")?
+      if wal != "wal" && wal != "WAL" {
+        return Err(sql_db::sql_error(1, "fresh_schema: failed to restore journal_mode = WAL (got " + wal + ")"))
+      }
+    } else {
+      let _ = fresh_pragma_i64(db, "PRAGMA user_version")?
+    }
+  } else {
+    if mode != "normal" && mode != "NORMAL" {
+      return Err(sql_db::sql_error(1, "fresh_schema: failed to restore locking_mode = NORMAL (got " + mode + ")"))
+    }
+    let _ = fresh_pragma_i64(db, "PRAGMA user_version")?
+    if want_wal {
+      let cur_jm = fresh_pragma_str(db, "PRAGMA journal_mode")?
+      if cur_jm != "wal" && cur_jm != "WAL" {
+        return Err(sql_db::sql_error(1, "fresh_schema: journal_mode not restored to WAL (got " + cur_jm + ")"))
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Evict the oldest templates while the pool is at capacity, closing each evicted `:memory:` handle under the lock.
+fn fresh_pool_evict_if_full(pool : FreshSchemaPool) -> Unit {
+  while pool.order.length() >= FRESH_SCHEMA_MAX {
+    let old_key = match pool.order.pop() {
+      Some(k) => k
+      None => return
+    }
+    match pool.by_key.get(old_key) {
+      Some(old_db) => old_db.close()
+      None => ()
+    }
+    let _ = pool.by_key.remove(old_key)
+  }
+}
+
+/// Copy a cached or freshly built private `:memory:` template matching `key` into `db` (already verified empty and
+/// exclusively locked for file-backed DBs).
+fn fresh_schema_copy_locked(db : sql_db::Db, now_ms : Int64, key : String) -> Result[Bool, sql_db::SqlError] {
+  let hit = FRESH_SCHEMAS.with_lock(fn(pool : FreshSchemaPool) -> Option[Bool] {
+    match pool.by_key.get(key) {
+      Some(kept) => Some(db.backup_from(kept).is_ok())
+      None => None
+    }
+  })
+  match hit {
+    Some(ok) => return Ok(ok)
+    None => ()
+  }
+  // Cache miss: build the template inside a private `:memory:` database that no other connection can touch.
+  let tpl = match sql_db::Db::create(":memory:") {
+    Ok(k) => k
+    Err(_) => return Ok(false)
+  }
+  let tpl_key = match fresh_schema_key(tpl, now_ms) {
+    Ok(k) => k
+    Err(_) => {
+      tpl.close()
+      return Ok(false)
+    }
+  }
+  if tpl_key != key {
+    tpl.close()
+    return Ok(false)
+  }
+  match run_fresh_v13_init(tpl, now_ms) {
+    Ok(_) => ()
+    Err(_) => {
+      tpl.close()
+      return Ok(false)
+    }
+  }
+  let copied = FRESH_SCHEMAS.with_lock(fn(pool2 : FreshSchemaPool) -> Bool {
+    match pool2.by_key.get(key) {
+      Some(existing) => {
+        tpl.close()
+        db.backup_from(existing).is_ok()
+      }
+      None => {
+        fresh_pool_evict_if_full(pool2)
+        pool2.by_key.set(key, tpl)
+        pool2.order.push(key)
+        db.backup_from(tpl).is_ok()
+      }
+    }
+  })
+  Ok(copied)
+}
+
+/// A fresh empty store made, in one step, a copy of what the steps made in a private `:memory:` template with the same
+/// key. Returns `Ok(None)` whenever `db` is not a clean writable empty store, another connection holds a lock, or its
+/// file settings differ from a fresh `:memory:` template, so the caller runs the migration steps directly.
+fn fresh_schema_given(db : sql_db::Db, now_ms : Int64, cur_ver : Int) -> Result[Option[Int], sql_db::SqlError] {
+  if cur_ver != 0 {
+    return Ok(None)
+  }
+  if fresh_pragma_i64(db, "PRAGMA query_only")? != 0L {
+    return Ok(None)
+  }
+  let orig_lm = fresh_pragma_str(db, "PRAGMA locking_mode")?
+  let orig_jm = fresh_pragma_str(db, "PRAGMA journal_mode")?
+  let took_exclusive = (orig_lm == "normal" || orig_lm == "NORMAL") && fresh_is_named_file_db(db)?
+  if took_exclusive {
+    match db.all_rows("PRAGMA locking_mode = EXCLUSIVE", []) {
+      Ok(_) => ()
+      Err(_) => return Ok(None)
+    }
+  }
+  // Acquire the exclusive write lock (held past COMMIT while locking_mode = EXCLUSIVE) and run all empty-store guards
+  // atomically inside the transaction.
+  let checked = db.tx(fn(t : sql_db::Db) -> Result[Option[String], sql_db::SqlError] {
+    if user_version(t)? != 0 {
+      return Ok(None)
+    }
+    if !t.schema_is_empty()? {
+      return Ok(None)
+    }
+    if fresh_pragma_i64(t, "PRAGMA application_id")? != 0L {
+      return Ok(None)
+    }
+    if fresh_pragma_i64(t, "PRAGMA query_only")? != 0L {
+      return Ok(None)
+    }
+    Ok(Some(fresh_schema_key(t, now_ms)?))
+  })
+  let copied = match checked {
+    Ok(Some(key)) => fresh_schema_copy_locked(db, now_ms, key)
+    _ => Ok(false)
+  }
+  if took_exclusive {
+    fresh_release_exclusive(db, orig_jm)?
+  }
+  match copied {
+    Ok(true) => Ok(Some(user_version(db)?))
+    _ => Ok(None)
+  }
+}

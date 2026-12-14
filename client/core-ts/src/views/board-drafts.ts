@@ -18,10 +18,11 @@ import { handlers } from "../core/execute.ts";
 import type { Owner } from "../core/routing.ts";
 import { CoreError } from "../error.ts";
 import { t } from "../i18n.ts";
-import { type DraftFile, type DraftRecord, type KeptDraft, draftOf, draftsLacking, draftsOf, isGoneDraft, liveDrafts, mergeDrafts } from "../board-drafts.ts";
+import { type DraftFile, type DraftRecord, type KeptDraft, DRAFTS_MOST, DraftRefusal, draftOf, draftTurns, draftsLacking, draftsOf, isGoneDraft, liveDrafts, mergeDrafts } from "../board-drafts.ts";
 import { canonical } from "../preset-records.ts";
 import type { Topic } from "../protocol.ts";
 import { Marks } from "../reactive.ts";
+import { expand as expandRefs } from "../refs.ts";
 import { StationAddr } from "../station/addr.ts";
 import type { Value } from "../store.ts";
 import { Priority } from "../sync/scheduler.ts";
@@ -99,7 +100,10 @@ export class BoardDraftViews implements Owner {
     if (who === null) return { ok: { drafts: [] } };
     const drafts = liveDrafts(heldOf(this.#inner.data, ws).drafts)
       .filter((d) => d.owner === who.sub)
-      .map((d) => ({ id: d.id, title: d.title, station: d.station, stationName: d.stationName, ...(d.files.length > 0 ? { files: d.files.map((f) => ({ id: f.id, name: f.name })) } : {}) }));
+      .map((d) => {
+        const title = d.encoding !== 1 && d.title.includes("@[") ? expandRefs(this.#inner.data, d.station, d.title) : d.title;
+        return { id: d.id, title, station: d.station, stationName: d.stationName, ...(d.encoding === 1 || title !== d.title ? { encoding: 1 as const } : {}), ...(d.files.length > 0 ? { files: d.files.map((f) => ({ id: f.id, name: f.name })) } : {}) };
+      });
     return { ok: { drafts } };
   }
 
@@ -139,18 +143,42 @@ export class BoardDraftViews implements Owner {
         return [];
       }
     });
-    this.#write(ws, { ...held, drafts: mergeDrafts(held.drafts, given), took: true });
-    if (before.length > 0 && isObject(prefs) && isObject(prefs.boardDrafts)) {
-      const { [ws]: _, ...rest } = prefs.boardDrafts as Record<string, unknown>;
-      inner.data.set({ topic: "prefs" }, { ...prefs, boardDrafts: rest }, false);
+    const liveCount = Object.values(held.drafts).filter((d) => !isGoneDraft(d)).length;
+    const room = Math.max(0, DRAFTS_MOST - liveCount);
+    const fit = given.slice(0, room);
+    const allFit = fit.length === given.length;
+    let merged = held.drafts;
+    if (fit.length > 0) {
+      try {
+        merged = mergeDrafts(held.drafts, fit);
+      } catch (e) {
+        if (!(e instanceof DraftRefusal)) throw e;
+      }
     }
-    if (given.length > 0) this.carryAll(ws);
+    this.#write(ws, { ...held, drafts: merged, took: allFit });
+    if (before.length > 0 && isObject(prefs) && isObject(prefs.boardDrafts)) {
+      if (allFit) {
+        const { [ws]: _, ...rest } = prefs.boardDrafts as Record<string, unknown>;
+        inner.data.set({ topic: "prefs" }, { ...prefs, boardDrafts: rest }, false);
+      } else if (fit.length > 0) {
+        const takenIds = new Set(fit.map((d) => d.id));
+        const left = before.filter((d: J) => !takenIds.has(String(get(d, "id") ?? "")));
+        inner.data.set({ topic: "prefs" }, { ...prefs, boardDrafts: { ...(prefs.boardDrafts as Record<string, unknown>), [ws]: left } }, false);
+      }
+    }
+    if (fit.length > 0) this.carryAll(ws);
   }
 
   /// `given` (a station's, each checked) taken where newer: kept, and what it made gone here let go of.
   #take(ws: string, given: readonly KeptDraft[], sub: string): boolean {
     const held = heldOf(this.#inner.data, ws);
-    const drafts = mergeDrafts(held.drafts, given.filter((r) => r.owner === sub));
+    let drafts: Record<string, KeptDraft>;
+    try {
+      drafts = mergeDrafts(held.drafts, given.filter((r) => r.owner === sub));
+    } catch (e) {
+      if (e instanceof DraftRefusal) return false;
+      throw e;
+    }
     if (drafts === held.drafts) return false;
     this.#write(ws, { ...held, drafts });
     // (started or deleted on another device: what this one held of it let go of)
@@ -188,8 +216,8 @@ export class BoardDraftViews implements Owner {
       const byId: Record<string, KeptDraft> = {};
       for (const r of there) byId[r.id] = r;
       const bring = draftsLacking(heldOf(inner.data, ws).drafts, byId).filter((r) => r.owner === who.sub);
-      if (bring.length > 0) {
-        const put = yield* Effect.result(ask(inner, address, "PUT", "/board/drafts", { drafts: bring }));
+      for (const part of draftTurns(bring)) {
+        const put = yield* Effect.result(ask(inner, address, "PUT", "/board/drafts", { drafts: part }));
         if (put._tag === "Failure") return self.#mark(ws, "owed", id, true);
         self.#take(ws, draftsOf(get(put.success, "drafts")), who.sub);
         self.#files(ws, id, get(put.success, "files"));
@@ -283,7 +311,8 @@ export class BoardDraftViews implements Owner {
       let r: DraftRecord;
       try {
         // (a change more than what is kept of it: its first where none is)
-        r = draftOf({ id, owner: who.sub, rev: (was?.rev ?? 0) + 1, at: live?.at ?? now - i, updatedAt: now, title: get(g, "title"), station: get(g, "station"), stationName: get(g, "stationName") ?? "", files }) as DraftRecord;
+        const enc = get(g, "encoding");
+        r = draftOf({ id, owner: who.sub, rev: (was?.rev ?? 0) + 1, at: live?.at ?? now - i, updatedAt: now, title: get(g, "title"), station: get(g, "station"), stationName: get(g, "stationName") ?? "", files, ...(enc !== undefined && enc !== null ? { encoding: enc } : {}) }) as DraftRecord;
       } catch (e) {
         throw CoreError.invalid(t("core-misc.params.invalid", { error: `drafts: ${(e as Error).message}` }));
       }
@@ -297,7 +326,14 @@ export class BoardDraftViews implements Owner {
       made.push({ id, owner: who.sub, rev: was.rev + 1, gone: true, updatedAt: now });
     }
     if (made.length === 0) return;
-    this.#write(ws, { ...held, drafts: mergeDrafts(held.drafts, made) });
+    let drafts: Record<string, KeptDraft>;
+    try {
+      drafts = mergeDrafts(held.drafts, made);
+    } catch (e) {
+      if (e instanceof DraftRefusal) throw CoreError.invalid(e.message);
+      throw e;
+    }
+    this.#write(ws, { ...held, drafts });
     this.carryAll(ws);
   }
 

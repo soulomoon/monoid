@@ -1,0 +1,307 @@
+// Regression and scale tests for PR #16 (F114 handover, F113 workspace drop,
+// F112 membership dedup, N02+N04 pc_accounts rebuild dedup & per-workspace cache eviction).
+
+import "base_codec"
+import "effect"
+import "form"
+import "lock"
+import "sql"
+
+fn mda_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("membership_drop_accounts_perf_test: " + msg)
+  }
+}
+
+fn mda_lock_state(
+  members : form::OrderedMap[lock::Member],
+  persons : form::OrderedMap[String],
+  stations : form::OrderedMap[lock::Station],
+) -> lock::LockState {
+  lock::LockState::{
+    ws: "ws1",
+    seq: 1.0,
+    head: "h1",
+    genesis: "g1",
+    origins: ["https://app.monoid.build"],
+    rp_id: "app.monoid.build",
+    cloud_keys: form::Json::Arr([]),
+    members,
+    devices: form::OrderedMap::new(),
+    sign_keys: form::OrderedMap::new(),
+    extra_devices: [],
+    passkeys: form::OrderedMap::new(),
+    signed: form::OrderedMap::new(),
+    stations,
+    gateways: form::OrderedMap::new(),
+    persons,
+    disabled: false,
+    moved: None,
+  }
+}
+
+fn mda_state4(st : lock::LockState) -> lock::State4 {
+  lock::State4::{ on: "on", lock: st, root_in: true, off_statement: None }
+}
+
+// ── F114: hand_over_differs ──
+
+test "F114 hand_over_differs: 1000 members identical, disjoint, role/email/log diff, and station mismatches" {
+  let tm : form::OrderedMap[lock::Member] = form::OrderedMap::new()
+  let sm : form::OrderedMap[lock::Member] = form::OrderedMap::new()
+  let tp : form::OrderedMap[String] = form::OrderedMap::new()
+  let sp : form::OrderedMap[String] = form::OrderedMap::new()
+  let ts : form::OrderedMap[lock::Station] = form::OrderedMap::new()
+  let ss : form::OrderedMap[lock::Station] = form::OrderedMap::new()
+
+  let owner = lock::Member::{ sub: "u-owner", email: "owner@example.com", role: "owner" }
+  tm.set("u-owner", owner)
+  sm.set("u-owner", owner)
+  for i in 0..<1000 {
+    let sub = "u-" + i.to_string()
+    let m = lock::Member::{ sub, email: sub + "@example.com", role: "member" }
+    tm.set(sub, m)
+    sm.set(sub, m)
+    tp.set(sub, "log-" + i.to_string())
+    sp.set(sub, "log-" + i.to_string())
+  }
+  for i in 0..<50 {
+    let key = "st-" + i.to_string()
+    let st = lock::Station::{ key, name: key }
+    ts.set(key, st)
+    ss.set(key, st)
+  }
+
+  let t_lock = mda_lock_state(tm, tp, ts)
+  let s_lock = mda_lock_state(sm, sp, ss)
+  mda_must(hand_over_differs(t_lock, mda_state4(s_lock), "u-owner", 100.0) == None, "1000 identical members & 50 stations")
+
+  // Extra member only in s
+  let sm_extra = form::OrderedMap::new()
+  for k in sm.keys() {
+    match sm.get(k) { Some(v) => sm_extra.set(k, v); None => () }
+  }
+  sm_extra.set("u-extra", lock::Member::{ sub: "u-extra", email: "extra@example.com", role: "member" })
+  mda_must(
+    hand_over_differs(t_lock, mda_state4(mda_lock_state(sm_extra, sp, ss)), "u-owner", 100.0) == Some("member u-extra"),
+    "extra member in s reported",
+  )
+
+  // Missing member in s (disjoint from t)
+  let sm_miss = form::OrderedMap::new()
+  sm_miss.set("u-owner", owner)
+  mda_must(
+    hand_over_differs(t_lock, mda_state4(mda_lock_state(sm_miss, sp, ss)), "u-owner", 100.0) == Some("member u-0"),
+    "first missing member in t order reported",
+  )
+
+  // Role diff on member u-999
+  sm.set("u-999", lock::Member::{ sub: "u-999", email: "u-999@example.com", role: "admin" })
+  mda_must(
+    hand_over_differs(t_lock, mda_state4(mda_lock_state(sm, sp, ss)), "u-owner", 100.0) == Some("role u-999"),
+    "role diff reported",
+  )
+  sm.set("u-999", lock::Member::{ sub: "u-999", email: "u-999@example.com", role: "member" })
+
+  // Station count mismatch
+  let ss_more = form::OrderedMap::new()
+  for k in ss.keys() {
+    match ss.get(k) { Some(v) => ss_more.set(k, v); None => () }
+  }
+  ss_more.set("st-extra", lock::Station::{ key: "st-extra", name: "st-extra" })
+  mda_must(
+    hand_over_differs(t_lock, mda_state4(mda_lock_state(sm, sp, ss_more)), "u-owner", 100.0) == Some("stations"),
+    "station count mismatch reported",
+  )
+
+  // Same station count, different key
+  let ss_diff = form::OrderedMap::new()
+  for i in 0..<49 {
+    let key = "st-" + i.to_string()
+    ss_diff.set(key, lock::Station::{ key, name: key })
+  }
+  ss_diff.set("st-other", lock::Station::{ key: "st-other", name: "st-other" })
+  mda_must(
+    hand_over_differs(t_lock, mda_state4(mda_lock_state(sm, sp, ss_diff)), "u-owner", 100.0) == Some("stations"),
+    "same-count different station key reported",
+  )
+}
+
+// ── F113: purge_workspace_memory single-pass cleanup ──
+
+test "F113 purge_workspace_memory: 200 stations clear all 9 tables + chat_pages without touching other or prefix-adjacent stations" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "acct-f113") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let core = ClientCore::new("ws1", "ws1/st0", rt, db, core_offline_transport(), fn() -> Unit {})
+  let ws1_stations : Array[String] = []
+  for i in 0..<200 {
+    ws1_stations.push("ws1/st" + i.to_string())
+  }
+  // Include a station containing ':' to exercise colon fallback
+  ws1_stations.push("ws1/st:colon")
+
+  // Populate all 7 viewer_marks maps + chat_windows + chat_places + chat_pages for ws1 stations
+  for i in 0..<ws1_stations.length() {
+    let st = ws1_stations[i]
+    core.viewer_marks.reads.set(st + ":1", i)
+    core.viewer_marks.pins.set(st + ":c1", 100L)
+    core.viewer_marks.kept.set(st + ":1", true)
+    core.viewer_marks.hidden.set(st + ":1", true)
+    core.viewer_marks.muted.set(st + ":1", true)
+    core.viewer_marks.dismissed.set(st + ":1:2", true)
+    core.viewer_marks.quoted_threads.set(st + ":1", true)
+    core.chat_windows.set(st + ":t:1", 50)
+    core.chat_windows.set(st + ":s:k1", 60)
+    core.chat_places.set(st + "\u{01}1", Some((10, None)))
+    core.chat_pages.set(st + "\u{01}1", ChatPage::new(false))
+  }
+
+  // Populate other workspace (ws2/st1), prefix-adjacent workspace (ws10/st1),
+  // and prefix-adjacent station not in ws1_stations (ws1/st1000)
+  let survivors_marks : Array[String] = ["ws2/st1", "ws10/st1", "ws1/st1000"]
+  for i in 0..<survivors_marks.length() {
+    let st = survivors_marks[i]
+    core.viewer_marks.reads.set(st + ":9", 99)
+    core.viewer_marks.pins.set(st + ":c9", 999L)
+    core.viewer_marks.kept.set(st + ":9", true)
+    core.viewer_marks.hidden.set(st + ":9", true)
+    core.viewer_marks.muted.set(st + ":9", true)
+    core.viewer_marks.dismissed.set(st + ":9:3", true)
+    core.viewer_marks.quoted_threads.set(st + ":9", true)
+    core.chat_windows.set(st + ":t:9", 70)
+    core.chat_windows.set(st + ":s:k9", 80)
+    core.chat_places.set(st + "\u{01}9", Some((20, None)))
+  }
+  core.chat_pages.set("ws2/st1\u{01}9", ChatPage::new(false))
+  core.chat_pages.set("ws10/st1\u{01}9", ChatPage::new(false))
+
+  core.purge_workspace_memory("ws1", ws1_stations)
+
+  // Every ws1 station entry must be gone
+  mda_must(core.viewer_marks.reads.length() == 3, "reads survivors == 3, got " + core.viewer_marks.reads.length().to_string())
+  mda_must(core.viewer_marks.pins.length() == 3, "pins survivors == 3")
+  mda_must(core.viewer_marks.kept.length() == 3, "kept survivors == 3")
+  mda_must(core.viewer_marks.hidden.length() == 3, "hidden survivors == 3")
+  mda_must(core.viewer_marks.muted.length() == 3, "muted survivors == 3")
+  mda_must(core.viewer_marks.dismissed.length() == 3, "dismissed survivors == 3")
+  mda_must(core.viewer_marks.quoted_threads.length() == 3, "quoted_threads survivors == 3")
+  mda_must(core.chat_windows.length() == 6, "chat_windows survivors == 6, got " + core.chat_windows.length().to_string())
+  mda_must(core.chat_places.length() == 3, "chat_places survivors == 3, got " + core.chat_places.length().to_string())
+  mda_must(core.chat_pages.length() == 2, "chat_pages survivors == 2, got " + core.chat_pages.length().to_string())
+  mda_must(core.viewer_marks.reads.get("ws1/st1000:9") == Some(99), "prefix-adjacent ws1/st1000 preserved")
+  mda_must(core.viewer_marks.reads.get("ws10/st1:9") == Some(99), "prefix-adjacent ws10/st1 preserved")
+  mda_must(core.chat_pages.contains("ws10/st1\u{01}9"), "ws10/st1 chat_page preserved")
+  mda_must(core.chat_pages.contains("ws2/st1\u{01}9"), "ws2/st1 chat_page preserved")
+}
+
+// ── F112: MembershipAuthority dedup & quarantine ──
+
+test "F112 MembershipAuthority: 500 station bindings, duplicates, bare quarantine, unbind/rebind, snapshot restore, known_workspaces order" {
+  let ma = MembershipAuthority::new(account_sub="u-1")
+  for i in 0..<500 {
+    let st = "st" + i.to_string()
+    match ma.bind_station_checked("ws1", st) {
+      Ok(c) => mda_must(c == "ws1/" + st, "canonical bind")
+      Err(e) => panic("bind failed: " + e)
+    }
+  }
+  // Duplicate bindings must not create duplicates
+  for i in 0..<500 {
+    let _ = ma.bind_station_checked("ws1", "st" + i.to_string())
+  }
+  let canon = ma.canonical_stations_for("ws1")
+  mda_must(canon.length() == 500, "500 unique canonical stations, got " + canon.length().to_string())
+  mda_must(canon[0] == "ws1/st0" && canon[499] == "ws1/st499", "order preserved")
+
+  // Cross-workspace prefix rejected with zero mutation
+  match ma.bind_station_checked("ws1", "ws2/st0") {
+    Err(_) => ()
+    Ok(_) => panic("cross-workspace bind should fail")
+  }
+  mda_must(ma.canonical_stations_for("ws1").length() == 500, "no mutation on rejected bind")
+
+  // Multi-workspace bare alias quarantine
+  let _ = ma.bind_station_checked("ws2", "st0")
+  mda_must(ma.is_ambiguous_bare_station("st0"), "st0 quarantined across ws1 & ws2")
+  mda_must(ma.station_workspace("st0") == "", "quarantined bare station fails closed")
+
+  // Snapshot before unbind, unbind, rebind, and restore
+  let snap = ma.snapshot_for_tx()
+  ma.unbind_workspace_stations("ws1")
+  mda_must(ma.canonical_stations_for("ws1").length() == 0, "ws1 unbound")
+  mda_must(ma.is_ambiguous_bare_station("st0"), "st0 stays permanently quarantined after ws1 unbind")
+  let _ = ma.bind_station_checked("ws1", "st1")
+  let _ = ma.bind_station_checked("ws1", "st1")
+  mda_must(ma.canonical_stations_for("ws1") == ["ws1/st1"], "rebind after unbind dedups cleanly")
+
+  ma.restore_from_snapshot(snap)
+  let _ = ma.bind_station_checked("ws1", "st10")
+  mda_must(ma.canonical_stations_for("ws1").length() == 500, "restored snapshot keeps companion sets in sync")
+
+  // known_workspaces order: ws_stations -> ws_roles -> pending_purges -> ws_bare_stations
+  ma.set_role("ws-role-only", "member")
+  let _ = ma.latch_purge("ws-pending-only", [])
+  let kw = ma.known_workspaces()
+  mda_must(kw.contains("ws1") && kw.contains("ws2") && kw.contains("ws-role-only") && kw.contains("ws-pending-only"), "known_workspaces complete")
+  mda_must(kw.length() == 4, "known_workspaces deduplicated")
+}
+
+// ── N02 + N04: PcState per-workspace cache eviction & PcTouched dedup ──
+
+test "N02+N04 PcState: forget_parsed evicts only target workspace caches and PcTouched dedups preserving order" {
+  let pc = PcState::new()
+  for i in 0..<200 {
+    let a1 = "ws1/st" + i.to_string()
+    let a2 = "ws2/st" + i.to_string()
+    pc.station_slices.set(a1, (1, "sha1-" + i.to_string(), true))
+    pc.station_gens.set(a1, (1, i.to_int64(), true))
+    let m1 : Map[String, (base_codec::Json, String)] = Map::new()
+    m1.set("p1", (base_codec::Json::Null, "s1"))
+    pc.profile_sums.set(a1, m1)
+    pc.note_cached_station("ws1", a1)
+
+    pc.station_slices.set(a2, (1, "sha2-" + i.to_string(), true))
+    pc.station_gens.set(a2, (1, i.to_int64(), true))
+    let m2 : Map[String, (base_codec::Json, String)] = Map::new()
+    m2.set("p2", (base_codec::Json::Null, "s2"))
+    pc.profile_sums.set(a2, m2)
+    pc.note_cached_station("ws2", a2)
+  }
+  let pmap1 : Map[String, PcParsed] = Map::new()
+  pmap1.set("ws1/st0\np1", PcParsed::{ sum: "s1", p: base_codec::Json::Null, lang: "", row: None })
+  pc.parsed.set("ws1", pmap1)
+  let pmap2 : Map[String, PcParsed] = Map::new()
+  pmap2.set("ws2/st0\np2", PcParsed::{ sum: "s2", p: base_codec::Json::Null, lang: "", row: None })
+  pc.parsed.set("ws2", pmap2)
+
+  pc.forget_parsed("ws1")
+  mda_must(pc.parsed.get("ws1").is_none(), "ws1 parsed cleared")
+  mda_must(pc.parsed.get("ws2").is_some(), "ws2 parsed preserved")
+  mda_must(pc.station_slices.length() == 200, "only ws2 station_slices remain")
+  mda_must(pc.station_gens.length() == 200, "only ws2 station_gens remain")
+  mda_must(pc.profile_sums.length() == 200, "only ws2 profile_sums remain")
+  mda_must(!pc.station_slices.contains("ws1/st0") && pc.station_slices.contains("ws2/st0"), "ws1 evicted, ws2 intact")
+
+  pc.forget_parsed_all()
+  mda_must(pc.station_slices.length() == 0 && pc.station_gens.length() == 0 && pc.profile_sums.length() == 0 && pc.ws_cached_stations.length() == 0, "forget_parsed_all clears all")
+
+  // PcTouched O(N) dedup preserving order
+  let t = PcTouched::new(false)
+  for i in 0..<500 {
+    let k = "sh-" + i.to_string()
+    pc_push_new(t.shares, t.shares_seen, k)
+    pc_push_new(t.addresses, t.addresses_seen, "ws1/st" + i.to_string())
+    pc_push_new(t.hosts, t.hosts_seen, "st" + i.to_string())
+    pc_push_new(t.keys, t.keys_seen, "acct-" + i.to_string())
+  }
+  for i in 0..<500 {
+    pc_push_new(t.shares, t.shares_seen, "sh-" + i.to_string())
+    pc_push_new(t.keys, t.keys_seen, "acct-" + i.to_string())
+  }
+  mda_must(t.shares.length() == 500 && t.shares[0] == "sh-0" && t.shares[499] == "sh-499", "shares dedup order")
+  mda_must(t.keys.length() == 500 && t.keys[0] == "acct-0" && t.keys[499] == "acct-499", "keys dedup order")
+}

@@ -1,0 +1,268 @@
+// Project moves have three independent inputs: a receipt, chat rows and an info snapshot.
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+// Follow the runtime's frame dispatch with just the project topics subscribed.
+fn pj_move_frame(core : ClientCore) -> Int {
+  let events = core.drain_frame()
+  let chats = ChatTally::new()
+  let stations = StationTally::new()
+  for ev in events {
+    let (ws, addr) = core_event_scope(ev)
+    ch_must((ws == "" || core.can_read_workspace(ws)) && (addr == "" || core.can_read_station(addr)), "event outside the workspace")
+    if core.tally_chat_event(chats, ev) { continue }
+    ch_must(core.tally_station_event(stations, chats, ev), "unexpected event during project move")
+  }
+  let subs : Array[(Int64, protocol::Topic)] = []
+  for sub in core.router.active_subs_snapshot() {
+    ch_must(sub.1.name == "project" || sub.1.name == "projects", "unexpected subscription")
+  }
+  for told in core.station_tally_refresh(stations, chats, subs) {
+    match told {
+      ChatRefresh::Topic(name, only) => core.refresh_topic_out(name, include=only)
+      ChatRefresh::Made(sent) => {
+        for pair in sent {
+          let (json, bytes) = core.encode_sub_event(pair.0, pair.1)
+          core.emit_wire_out(json, bytes=bytes)
+        }
+      }
+      ChatRefresh::Chat(_, _) | ChatRefresh::Chats(_) | ChatRefresh::ChatsHead => ()
+    }
+  }
+  for pair in core.touched_refresh() { core.refresh_topic_out(pair.0, include=pair.1) }
+  events.length()
+}
+
+fn pj_move_row(id : Int, project : String) -> String {
+  let s = id.to_string()
+  "{\"id\":\"m" + s + "\",\"session\":\"m" + s + "\",\"thread\":" + s + ",\"lastActive\":" + s + "000,\"mine\":true,\"unread\":false,\"project\":\"" + project + "\",\"agents\":[]}"
+}
+
+fn pj_only_target(id : Int, row : base_codec::Json, merge : Bool, read : Bool, revised : Bool) -> Bool {
+  let count = if merge { "3" } else { "2" }
+  if id == 11 && read && pj_no_info(row) { return ch_s(row, "chatCount") == "0" }
+  let item = if id == 12 {
+    match base_codec::json_get(row, "items") {
+      Some(base_codec::Json::Arr(items)) => {
+        if items.length() != 1 || ch_s(row, "total") != "1" || ch_s(row, "unclassifiedCount") != "0" { return false }
+        items[0]
+      }
+      _ => return false
+    }
+  } else { row }
+  if ch_s(item, "name") != "Q" || ch_s(item, "chatCount") != count || ch_s(item, "latestActiveAt") != count + "000" || ch_s(item, "hasInfo") != "true" { return false }
+  id == 12 || (ch_s(item, "note") == (if revised { "Revised" } else if merge { "Bloom" } else { "Book" }) &&
+    ch_s(item, "refs") == (if revised { "[\"https://example.org/revised\"]" } else if merge { "[\"https://example.org/bloom\"]" } else { "[\"https://example.org/book\"]" }))
+}
+
+fn pj_move_order(mode : String, read_after : Int) -> Unit {
+  let rt = effect::Runtime::new()
+  let shell = sqlite_shell::SqliteShell::new(rt)
+  let h = match store::open_account_db(shell.sh, DK_ACCT) {
+    sql::SqlResult::Ok(h) => h
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let st = ChStation::new()
+  let core = ch_core_db(rt, st, h.db)
+  let live = PjWire::new()
+  let merge = mode == "merge"
+  let revised = mode == "revised"
+  let lost = mode == "lost"
+  let boundary = mode == "edit" || mode == "revoke" || mode == "replace"
+  let conflict = mode == "conflict"
+  let locked = mode == "locked"
+  let partial = mode == "partial" || locked
+  let op = if merge { "merge" } else { "rename" }
+  let path = "/projects/" + op
+  let source = "{\"note\":\"Book\",\"refs\":[\"https://example.org/book\"]}"
+  let target = "{\"note\":\"Bloom\",\"refs\":[\"https://example.org/bloom\"]}"
+  let old = "{\"P\":" + source + (if merge || conflict { ",\"Q\":" + target } else { "" }) + "}"
+  let revision = "{\"note\":\"Revised\",\"refs\":[\"https://example.org/revised\"]}"
+  let next = if partial || conflict { old } else { "{\"Q\":" + (if revised { revision } else if merge { target } else { source }) + "}" }
+  let errors : Array[String] = []
+  let trace : Array[String] = []
+  let initial : Map[Int, base_codec::Json] = Map::new()
+  let settle = fn(step : String, read : Bool) -> Unit {
+    let check = fn(id : Int, row : base_codec::Json, raw : String) -> Unit {
+      let label = step + " " + id.to_string()
+      trace.push(label + " " + raw + " => " + base_codec::json_stringify(row))
+      if step == "init" || step == "start" { return }
+      if step == "new P" || step == "released" || (read && lost) {
+        let fresh = step == "new P"
+        if id == 11 {
+          pj_stats(row, "P", if fresh { 1 } else { 2 }, 0, if fresh { 4000 } else { 2000 })
+          if step == "released" && mode == "edit" {
+            if ch_s(row, "note") != "Separate" { errors.push(label) }
+          } else if !pj_no_info(row) { errors.push(label) }
+        }
+        if id == 12 && ch_s(row, "total") != "2" { errors.push(label) }
+        if id == 13 {
+          pj_stats(row, "Q", if fresh { 2 } else { 0 }, 0, if fresh { 2000 } else { 0 })
+          if ch_s(row, "note") != "Book" { errors.push(label) }
+        }
+      } else if conflict {
+        if !protocol::json_equal(row, initial.get(id).unwrap_or(base_codec::json_null())) { errors.push(label) }
+      } else if partial && step != "pending" {
+        if id == 11 && (ch_s(row, "name") != "P" || ch_s(row, "note") != "Book" || ch_s(row, "refs") != "[\"https://example.org/book\"]") { errors.push(label) }
+        if id == 13 && ch_s(row, "hasInfo") != "false" { errors.push(label) }
+        if id == 12 {
+          let mut found = false
+          match base_codec::json_get(row, "items") {
+            Some(base_codec::Json::Arr(items)) => {
+              for item in items {
+                if ch_s(item, "name") == "P" && ch_s(item, "hasInfo") == "true" { found = true }
+              }
+            }
+            _ => ()
+          }
+          if !found { errors.push(label) }
+        }
+      } else if !pj_only_target(id, row, merge, read, revised && read) { errors.push(label) }
+    }
+    let mut done = false
+    for _ in 0..<16 {
+      let n = pj_move_frame(core)
+      live.replay(core, check)
+      let work = rt.run_ready()
+      if n == 0 && live.batch == 0 && work == 0 { done = true; break }
+    }
+    ch_must(done, "still busy " + step)
+    for id in [11, 12, 13] {
+      if live.values.contains(id) { check(id, live.current(id), "live") }
+    }
+    let kept = pj_pref(core, "choice:projectsInfo")
+    let by_station = pj_pref(core, "choice:projectsInfoByStation")
+    trace.push(step + " prefs " + kept + " " + by_station)
+    let expected = if read { next } else { old }
+    ch_must(kept == expected && by_station == "{\"" + ch_st("st1") + "\":" + expected + "}", "confirmed snapshots " + step + " " + kept + " " + by_station)
+  }
+  ch_overview(core, "st1", pj_ov())
+  pj_chats_snapshot(core, "[" + pj_move_row(1, "P") + "," + pj_move_row(2, "P") + (if merge || conflict { "," + pj_move_row(3, "Q") } else { "" }) + "]")
+  core.station_stream_opened(ch_st("st1"))
+  let _ = rt.run_ready()
+  st.answer("GET", "/projects/info", 200, "{\"projects\":" + old + "}")
+  let _ = rt.run_ready()
+  settle("init", false)
+  let list = "{\"topic\":\"projects\",\"scope\":\"" + CH_WS + "\"}"
+  initial.set(11, live.detail(core, 11, "P"))
+  initial.set(12, live.start(12, ch_topic(core, 12, list)))
+  if conflict { initial.set(13, live.detail(core, 13, "Q")) }
+  pj_stats(live.current(11), "P", 2, 0, 2000)
+  if conflict { pj_stats(live.current(13), "Q", 1, 0, 3000) }
+  settle("start", false)
+  pj_move(core, 1, "project." + op, "P", "Q")
+  settle("pending", false)
+  ch_must(live.replies.length() == 0 && st.body_of("POST", path) == "{\"from\":\"P\",\"to\":\"Q\"}", "pending move")
+  let share = fn(id : Int, project : String) -> Unit {
+    let data = pj_move_row(id, project)
+    match core.events.apply_sse_batch([wire::Event::{ id: None, name: "chat-shared", data }]) {
+      sql::SqlResult::Err(e) => panic(e.message)
+      sql::SqlResult::Ok(_) => ()
+    }
+    let _ = rt.run_ready()
+  }
+  let early = mode == "early"
+  if early {
+    share(1, "Q")
+    settle("before ack", false)
+    ch_must(live.replies.length() == 0 && st.count("GET", "/projects/info") == 1, "first row before receipt")
+  }
+  let counts = if locked { "\"updated\":1,\"skippedLocked\":1" } else { "\"updated\":2,\"skippedLocked\":0" }
+  let warning = if mode == "partial" { ",\"infoError\":\"not saved\"" } else { "" }
+  let receipt = "{\"action\":\"" + op + "\",\"from\":\"P\",\"to\":\"Q\",\"local\":{" + counts + "},\"peers\":[]" + warning + "}"
+  if lost {
+    for i in 0..<st.asked.length() {
+      let (method, asked, _, answer) = st.asked[i]
+      if !st.answered[i] && method == "POST" && asked == path {
+        st.answered[i] = true
+        answer(effect::Exit::Interrupted)
+        break
+      }
+    }
+  } else if conflict { st.answer("POST", path, 409, "{\"error\":\"already exists\"}") } else { st.answer("POST", path, 200, receipt) }
+  let _ = rt.run_ready()
+  settle("ack", false)
+  trace.push("reply " + base_codec::json_stringify(live.reply(1)))
+  if conflict {
+    ch_must(err_code(Some(live.reply(1))) == "http_409", "return the conflict")
+  } else {
+    if lost {
+      ch_must(err_code(Some(live.reply(1))) == "host", "no receipt")
+    } else {
+      ch_must(protocol::json_equal(ch_at(live.reply(1), ["ok"]), ca_json(receipt)), "unchanged receipt")
+    }
+    let _ = live.detail(core, 13, "Q")
+  }
+  settle("open", false)
+  let rows = if conflict || boundary || lost { 0 } else if locked { 1 } else { 2 }
+  let already = if early { 1 } else { 0 }
+  for i in already..<(rows + 1) {
+    if !conflict && i == read_after {
+      st.answer("GET", "/projects/info", 200, "{\"projects\":" + next + "}")
+      let _ = rt.run_ready()
+      settle("get", true)
+      let lane = core.project_lane(CH_WS)
+      ch_must(lane.writes.is_empty() && lane.reading.length() == 0, "the info read settled the operation")
+      if read_after == 0 && !lost {
+        ch_must(lane.following.length() == 1, "follow only counts")
+        core.project_refresh(CH_WS)
+        core.project_refresh(CH_WS)
+        live.drain(core)
+        ch_must(live.batch == 0, "idempotent reads")
+      }
+    }
+    if i == rows { break }
+    share(i + 1, "Q")
+    settle("chat" + (i + 1).to_string(), i >= read_after)
+  }
+  let gets = if conflict { 1 } else { 2 }
+  ch_must(live.replies.length() == 1 && st.count("POST", path) == 1 && st.count("GET", "/projects/info") == gets, "read back only a successful move")
+  if boundary {
+    if mode == "edit" {
+      pj_save(core, 2, "\"note\":\"Separate\"")
+    } else if mode == "revoke" {
+      let _ = core.auth.bump_workspace(CH_WS)
+      core.project_refresh(CH_WS)
+    } else {
+      let other = ChStation::new()
+      core.attach_station_transport(ch_st("st1"), other.transport(), workspace=CH_WS)
+    }
+    settle("released", true)
+  }
+  if mode == "reuse" {
+    ch_must(core.project_lane(CH_WS).following.is_empty(), "all chats have moved")
+    share(4, "P")
+    settle("new P", true)
+  }
+  ch_must(core.project_lane(CH_WS).following.is_empty(), "no remaining move")
+  let reopen = [pj_detail(core, 21, "P"), ch_topic(core, 22, list), pj_detail(core, 23, "Q")]
+  for i in 0..<3 {
+    trace.push("reopen " + base_codec::json_stringify(reopen[i]))
+    if !protocol::json_equal(live.current(11 + i), reopen[i]) { errors.push("reopen " + i.to_string()) }
+  }
+  h.db.close()
+  ch_must(errors.is_empty(), "project move " + mode + " " + errors.join(", ") + "\n" + trace.join("\n"))
+}
+
+test "projects info: rename then both chats before readback" { pj_move_order("rename", 2) }
+test "projects info: rename then both chats after readback" { pj_move_order("rename", 0) }
+test "projects info: rename with readback between chats" { pj_move_order("rename", 1) }
+test "projects info: first chat while rename is sending" { pj_move_order("early", 1) }
+test "projects info: merge retains target throughout migration" { pj_move_order("merge", 2) }
+test "projects info: existing target while rename awaits conflict" { pj_move_order("conflict", 0) }
+test "projects info: partial rename leaves the source info" { pj_move_order("partial", 2) }
+// Compatibility with a station reporting one skipped chat.
+test "projects info: locked chat leaves the source info" { pj_move_order("locked", 1) }
+
+test "projects info: an early read can revise the note and refs" { pj_move_order("revised", 0) }
+test "projects info: merge read before either chat" { pj_move_order("merge", 0) }
+test "projects info: a newly created project can reuse the name" { pj_move_order("reuse", 0) }
+test "projects info: a conflicting edit ends the summary move" { pj_move_order("edit", 0) }
+test "projects info: a new authorization ends the summary move" { pj_move_order("revoke", 0) }
+test "projects info: a replacement link ends the summary move" { pj_move_order("replace", 0) }
+test "projects info: a lost receipt cannot extend a move beyond the read" { pj_move_order("lost", 0) }

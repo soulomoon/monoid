@@ -1,0 +1,330 @@
+// Cached `(min, max, count)` span of each session's transcript, 1:1 with `client/core-ts/src/db/logs.ts` `#logSpans`:
+// read once from SQLite per `(station, session)` and maintained incrementally on `transcript_put_db`, guarded by
+// `db.id` and `transcript_table_gen` so external/maintenance SQL writes invalidate automatically.
+
+import "sql"
+import "store"
+
+let SPAN_CACHE_LIMIT : Int = 256
+
+/// Bounded descending window size for `transcript_unbroken_low_step` (at most 1 window per turn).
+pub let TRANSCRIPT_PROBE_WINDOW : Int = 512
+
+/// Cached `(min, max, count)` span of one `(station, session)` transcript.
+pub struct TranscriptSpanCache {
+  db_id : Int
+  mut tr_gen : Int64
+  mut used : Int64
+  mut span : Option[(Int, Int, Int)]
+}
+
+/// Cached `unbroken_low` state for one `(station, session)` transcript:
+/// - `Empty`: no rows held
+/// - `Resolved(lo, hi, low)`: `[low ..= hi]` is unbroken, `lo = min(i)`, `hi = max(i)`, and if `low > lo` then `low - 1` is missing
+/// - `Probing(lo, hi, cursor)`: `[cursor + 1 ..= hi]` is verified unbroken, `cursor >= lo`, next 512-row window ends at `cursor`.
+pub enum TranscriptUnbrokenState {
+  Empty
+  Resolved(Int, Int, Int)
+  Probing(Int, Int, Int)
+}
+
+/// Cached `unbroken_low` and resumable probe cursor for one `(station, session)` transcript.
+pub struct TranscriptUnbrokenCache {
+  db_id : Int
+  mut tr_gen : Int64
+  mut used : Int64
+  mut state : TranscriptUnbrokenState
+}
+
+/// Outcome of one bounded step of `transcript_unbroken_low_step`.
+pub enum TranscriptUnbrokenStep {
+  Error
+  Done(Int)
+  Yield
+}
+
+/// Cached `store::transcript_span`, bounded to `SPAN_CACHE_LIMIT` entries (LRU).
+fn ClientCore::transcript_span_cached(self : ClientCore, st : String, key : String) -> Option[(Int, Int, Int)] {
+  self.ensure_search_chat_observer()
+  let k = tk(st, key)
+  let tr_gen = self.station_searches.transcript_table_gen.gen
+  match self.transcripts.spans.get(k) {
+    Some(c) if c.db_id == self.db.id && c.tr_gen == tr_gen => {
+      self.transcripts.span_clock += 1L
+      c.used = self.transcripts.span_clock
+      return c.span
+    }
+    _ => ()
+  }
+  self.transcripts.span_reads += 1
+  let span = match store::transcript_span_try(self.db, st, key) {
+    sql::SqlResult::Ok(s) => s
+    sql::SqlResult::Err(_) => return None
+  }
+  let kept = self.transcripts.spans
+  self.transcripts.span_clock += 1L
+  let now_tick = self.transcripts.span_clock
+  if kept.get(k).is_none() && kept.length() >= SPAN_CACHE_LIMIT {
+    let mut oldest = now_tick + 1L
+    let mut evict = ""
+    for ek in kept.keys() {
+      match kept.get(ek) {
+        Some(v) if v.used < oldest => {
+          oldest = v.used
+          evict = ek
+        }
+        _ => ()
+      }
+    }
+    if evict.length() > 0 {
+      kept.remove(evict)
+    }
+  }
+  kept.set(k, TranscriptSpanCache::{ db_id: self.db.id, tr_gen, used: now_tick, span })
+  span
+}
+
+/// Maintain cached transcript spans incrementally when `transcript_put_db` commits.
+fn ClientCore::transcript_span_committed(
+  self : ClientCore,
+  st : String,
+  key : String,
+  before_tr : Int64,
+  after_tr : Int64,
+  fresh : Array[Int],
+  cut_after : Option[Int],
+) -> Unit {
+  let k = tk(st, key)
+  // Other sessions' transcripts in this DB were untouched by writing `(st, key)`.
+  if before_tr != after_tr {
+    for other_k in self.transcripts.spans.keys() {
+      if other_k == k {
+        continue
+      }
+      match self.transcripts.spans.get(other_k) {
+        Some(other) if other.db_id == self.db.id && other.tr_gen == before_tr => other.tr_gen = after_tr
+        _ => ()
+      }
+    }
+  }
+  let cached = match self.transcripts.spans.get(k) {
+    Some(c) => c
+    None => return
+  }
+  if cached.db_id != self.db.id || cached.tr_gen != before_tr || cut_after.is_some() {
+    self.transcripts.spans.remove(k)
+    return
+  }
+  let mut next = cached.span
+  for n in fresh {
+    next = match next {
+      None => Some((n, n, 1))
+      Some((lo, hi, count)) => {
+        let next_lo = if n < lo { n } else { lo }
+        let next_hi = if n > hi { n } else { hi }
+        Some((next_lo, next_hi, count + 1))
+      }
+    }
+  }
+  cached.span = next
+  cached.tr_gen = after_tr
+}
+
+fn ClientCore::transcript_unbroken_put_cache(
+  self : ClientCore,
+  k : String,
+  tr_gen : Int64,
+  state : TranscriptUnbrokenState,
+) -> Unit {
+  let kept = self.transcripts.unbroken
+  if state is TranscriptUnbrokenState::Probing(_, _, _) {
+    kept.remove(k)
+    self.transcripts.probing.set(k, TranscriptUnbrokenCache::{ db_id: self.db.id, tr_gen, used: 0L, state })
+    return
+  }
+  self.transcripts.probing.remove(k)
+  self.transcripts.unbroken_clock += 1L
+  let now_tick = self.transcripts.unbroken_clock
+  if kept.get(k).is_none() && kept.length() >= SPAN_CACHE_LIMIT {
+    let mut oldest = now_tick + 1L
+    let mut evict = ""
+    for ek in kept.keys() {
+      match kept.get(ek) {
+        Some(v) if v.used < oldest => {
+          oldest = v.used
+          evict = ek
+        }
+        _ => ()
+      }
+    }
+    if evict.length() > 0 {
+      kept.remove(evict)
+    }
+  }
+  kept.set(k, TranscriptUnbrokenCache::{ db_id: self.db.id, tr_gen, used: now_tick, state })
+}
+
+fn ClientCore::transcript_progress(self : ClientCore, k : String) -> Option[TranscriptUnbrokenCache] {
+  match self.transcripts.probing.get(k) {
+    Some(c) => Some(c)
+    None => self.transcripts.unbroken.get(k)
+  }
+}
+
+/// One bounded O(1) step toward the lowest index of the unbroken stretch ending at the transcript's highest held item.
+/// Never calls `SELECT min(i), max(i), count(*) FROM transcript`: on cold miss it reads `(lo, hi)` via O(log N)
+/// `store::transcript_ends_try` and probes at most 1 descending `TRANSCRIPT_PROBE_WINDOW` (512-row) window per call,
+/// returning `Yield` with a saved cursor when contiguous rows continue past `from > lo`.
+fn ClientCore::transcript_unbroken_low_step(self : ClientCore, st : String, key : String) -> TranscriptUnbrokenStep {
+  self.ensure_search_chat_observer()
+  let k = tk(st, key)
+  let tr_gen = self.station_searches.transcript_table_gen.gen
+  let mut probe_state : Option[(Int, Int, Int)] = None
+  match self.transcript_progress(k) {
+    Some(c) if c.db_id == self.db.id && c.tr_gen == tr_gen => {
+      self.transcripts.unbroken_clock += 1L
+      c.used = self.transcripts.unbroken_clock
+      match c.state {
+        TranscriptUnbrokenState::Empty => return TranscriptUnbrokenStep::Done(0)
+        TranscriptUnbrokenState::Resolved(_, _, low) => return TranscriptUnbrokenStep::Done(low)
+        TranscriptUnbrokenState::Probing(lo, hi, cursor) => probe_state = Some((lo, hi, cursor))
+      }
+    }
+    _ => ()
+  }
+  let (lo, hi, top) = match probe_state {
+    Some(p) => p
+    None => match store::transcript_ends_try(self.db, st, key) {
+      sql::SqlResult::Err(_) => return TranscriptUnbrokenStep::Error
+      sql::SqlResult::Ok(None) => {
+        self.transcript_unbroken_put_cache(k, tr_gen, TranscriptUnbrokenState::Empty)
+        return TranscriptUnbrokenStep::Done(0)
+      }
+      sql::SqlResult::Ok(Some((e_lo, e_hi))) => (e_lo, e_hi, e_hi)
+    }
+  }
+  let f = top - TRANSCRIPT_PROBE_WINDOW + 1
+  let from = if f > lo { f } else { lo }
+  self.transcripts.unbroken_probe_reads += 1
+  let nums = match store::transcript_numbers_between_desc(self.db, st, key, from, top) {
+    sql::SqlResult::Ok(ns) => ns
+    sql::SqlResult::Err(_) => return TranscriptUnbrokenStep::Error
+  }
+  if nums.length() == 0 || nums[0] != top {
+    if top < hi {
+      let low = top + 1
+      self.transcript_unbroken_put_cache(k, tr_gen, TranscriptUnbrokenState::Resolved(lo, hi, low))
+      return TranscriptUnbrokenStep::Done(low)
+    }
+    return TranscriptUnbrokenStep::Done(0)
+  }
+  let mut expected = top
+  for n in nums {
+    if n == expected {
+      expected -= 1
+    } else if n < expected {
+      let low = expected + 1
+      self.transcript_unbroken_put_cache(k, tr_gen, TranscriptUnbrokenState::Resolved(lo, hi, low))
+      return TranscriptUnbrokenStep::Done(low)
+    }
+  }
+  if expected >= from {
+    let low = expected + 1
+    self.transcript_unbroken_put_cache(k, tr_gen, TranscriptUnbrokenState::Resolved(lo, hi, low))
+    return TranscriptUnbrokenStep::Done(low)
+  }
+  if from <= lo {
+    self.transcript_unbroken_put_cache(k, tr_gen, TranscriptUnbrokenState::Resolved(lo, hi, lo))
+    return TranscriptUnbrokenStep::Done(lo)
+  }
+  self.transcript_unbroken_put_cache(k, tr_gen, TranscriptUnbrokenState::Probing(lo, hi, from - 1))
+  TranscriptUnbrokenStep::Yield
+}
+
+/// Maintain cached `unbroken_low` incrementally in O(1) when `transcript_put_db` commits (guarded by `is_read_only`).
+fn ClientCore::transcript_unbroken_committed(
+  self : ClientCore,
+  st : String,
+  key : String,
+  before_tr : Int64,
+  after_tr : Int64,
+  fresh : Array[Int],
+  cut_after : Option[Int],
+) -> Unit {
+  if self.db.is_read_only() {
+    return
+  }
+  let k = tk(st, key)
+  if before_tr != after_tr {
+    for cache in [self.transcripts.unbroken, self.transcripts.probing] {
+      for other_k in cache.keys() {
+        if other_k == k {
+          continue
+        }
+        match cache.get(other_k) {
+          Some(other) if other.db_id == self.db.id && other.tr_gen == before_tr => other.tr_gen = after_tr
+          _ => ()
+        }
+      }
+    }
+  }
+  let cached = match self.transcript_progress(k) {
+    Some(c) => c
+    None => return
+  }
+  if cached.db_id != self.db.id || cached.tr_gen != before_tr || cut_after.is_some() {
+    self.transcripts.probing.remove(k)
+    self.transcripts.unbroken.remove(k)
+    return
+  }
+  if fresh.length() == 0 {
+    cached.tr_gen = after_tr
+    return
+  }
+  let mut f_min = fresh[0]
+  let mut f_max = fresh[0]
+  for i in 1..<fresh.length() {
+    let n = fresh[i]
+    if n < f_min { f_min = n }
+    if n > f_max { f_max = n }
+  }
+  let f_contig = f_max - f_min + 1 == fresh.length()
+  match cached.state {
+    TranscriptUnbrokenState::Empty =>
+    if f_contig {
+      cached.state = TranscriptUnbrokenState::Resolved(f_min, f_max, f_min)
+      cached.tr_gen = after_tr
+    } else {
+      self.transcripts.probing.remove(k)
+      self.transcripts.unbroken.remove(k)
+    }
+    TranscriptUnbrokenState::Resolved(lo, hi, low) =>
+    if f_contig && f_min == hi + 1 {
+      cached.state = TranscriptUnbrokenState::Resolved(lo, f_max, low)
+      cached.tr_gen = after_tr
+    } else if f_contig && f_max == low - 1 {
+      if f_min <= lo {
+        cached.state = TranscriptUnbrokenState::Resolved(f_min, hi, f_min)
+      } else {
+        // Older rows exist below `low`; probe down from `f_min - 1` on next step to see if this bridged an older stretch.
+        self.transcript_unbroken_put_cache(k, after_tr, TranscriptUnbrokenState::Probing(lo, hi, f_min - 1))
+      }
+      cached.tr_gen = after_tr
+    } else if f_max < low - 1 {
+      let next_lo = if f_min < lo { f_min } else { lo }
+      cached.state = TranscriptUnbrokenState::Resolved(next_lo, hi, low)
+      cached.tr_gen = after_tr
+    } else {
+      self.transcripts.probing.remove(k)
+      self.transcripts.unbroken.remove(k)
+    }
+    TranscriptUnbrokenState::Probing(lo, hi, cursor) =>
+    if f_contig && f_min == hi + 1 {
+      cached.state = TranscriptUnbrokenState::Probing(lo, f_max, cursor)
+      cached.tr_gen = after_tr
+    } else {
+      self.transcripts.probing.remove(k)
+      self.transcripts.unbroken.remove(k)
+    }
+  }
+}

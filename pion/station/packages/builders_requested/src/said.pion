@@ -159,6 +159,31 @@ fn said_known(
   by_state || by_guard
 }
 
+/// A known raw boundary can still point at a routine station message. Do not
+/// replace a ready guard for a deleted thread_state row while resolving it.
+fn sidebar_pending(
+  db : sql_db::Db,
+  t : base_codec::Json,
+  head : Map[String, base_codec::Json],
+  state : Option[Map[String, base_codec::Json]],
+) -> Result[Bool, builders_core::StepError] {
+  let other = match state {
+    Some(s) => {
+      if base_codec::json_eq(sql_db::row_val(s, "said_n"), sql_db::row_val(head, "n")) &&
+      is_json_num_eq(sql_db::row_val(s, "said_other_known"), 1.0) {
+        sql_db::row_val(s, "said_other_n")
+      } else {
+        sql_db::row_val(s, "guard_other_n")
+      }
+    }
+    None => base_codec::json_null()
+  }
+  match sidebar_needed(db, t, head, other) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(builders_core::StepError::Sql(e))
+  }
+}
+
 fn said_latest(
   db : sql_db::Db,
   legacy : Bool,
@@ -213,6 +238,7 @@ pub struct SaidScan {
   token : String
   mut before : base_codec::Json
   mut found : Option[base_codec::Json]
+  sidebar : Option[SidebarScan]
 }
 
 pub fn SaidScan::token(self : SaidScan) -> String {
@@ -226,7 +252,7 @@ enum SaidScanRead {
 }
 
 enum SaidPublishOutcome {
-  LostGuard
+  Restart
   RetrySameScan
   Done
 }
@@ -262,6 +288,14 @@ pub fn said_step(
     return Ok((false, scan_opt))
   }
 
+  match scan_opt {
+    Some(s) if s.thread != thread => return Err(builders_core::StepError::App("said scan belongs to another chat"))
+    Some(s) => match s.sidebar {
+      Some(page) => return sidebar_step(db, t, s, page, legacy, limit, may_write)
+      None => ()
+    }
+    None => ()
+  }
   let scan = match scan_opt {
     Some(sc) => sc
     None => {
@@ -279,7 +313,8 @@ pub fn said_step(
                 Ok(s) => s
                 Err(e) => return Err(e)
               }
-              Ok((k, true, said_known(st, row)))
+              let ready = said_known(st, row) && !sidebar_pending(sp, t, row, st)?
+              Ok((k, true, ready))
             }
           }
         },
@@ -324,15 +359,25 @@ pub fn said_step(
             Ok(s) => s
             Err(e) => return Err(e)
           }
-          if said_known(st2, current) {
+          let listed = said_known(st2, current)
+          if listed && !sidebar_pending(tx, t, current, st2)? {
             return Ok((true, None))
           }
           let tok = make_token()
           let author = sql_db::row_val(current, "author")
-          match tx.run(
-            "INSERT INTO said_state_guard(thread,token,author,other_n,ready) VALUES (?,?,?,NULL,0) ON CONFLICT(thread) DO UPDATE SET token=excluded.token,author=excluded.author,other_n=NULL,ready=0",
-            [t, base_codec::json_str(tok), author],
-          ) {
+          let head = sql_db::row_val(current, "n")
+          let write = if listed {
+            tx.run(
+              "INSERT INTO sidebar_said(thread,head_n,token) VALUES(?,?,?) ON CONFLICT(thread) DO UPDATE SET head_n=excluded.head_n,token=excluded.token,n=NULL,other_n=NULL",
+              [t, head, base_codec::json_str(tok)],
+            )
+          } else {
+            tx.run(
+              "INSERT INTO said_state_guard(thread,token,author,other_n,ready) VALUES (?,?,?,NULL,0) ON CONFLICT(thread) DO UPDATE SET token=excluded.token,author=excluded.author,other_n=NULL,ready=0",
+              [t, base_codec::json_str(tok), author],
+            )
+          }
+          match write {
             Ok(_) => ()
             Err(e) => return Err(builders_core::StepError::Sql(e))
           }
@@ -344,7 +389,8 @@ pub fn said_step(
                   thread: thread,
                   author: author,
                   token: tok,
-                  before: sql_db::row_val(current, "n"),
+                  before: head,
+                  sidebar: if listed { Some(sidebar_scan(head)) } else { None },
                   found: None,
                 },
               ),
@@ -354,10 +400,6 @@ pub fn said_step(
         fn(e : sql_db::SqlError) -> builders_core::StepError { builders_core::StepError::Sql(e) },
       )
     }
-  }
-
-  if scan.thread != thread {
-    return Err(builders_core::StepError::App("said scan belongs to another chat"))
   }
 
   let scan_token = scan.token
@@ -452,7 +494,7 @@ pub fn said_step(
         Err(e) => return Err(e)
       }
       if !g2 {
-        return Ok(SaidPublishOutcome::LostGuard)
+        return Ok(SaidPublishOutcome::Restart)
       }
       let (cur_known, current) = match said_latest(tx, legacy, t) {
         Ok(v) => v
@@ -477,7 +519,7 @@ pub fn said_step(
           let is_person = is_json_str_eq(sql_db::row_val(c, "author_kind"), "person")
           let same_auth = base_codec::json_eq(sql_db::row_val(c, "author"), scan_author)
           if !is_person || !same_auth {
-            return Ok(SaidPublishOutcome::LostGuard)
+            return Ok(SaidPublishOutcome::Restart)
           }
           let wrote = match tx.run(
             "UPDATE thread_state SET said_other_n=?, said_other_known=1 WHERE thread=? AND said_n=?",
@@ -488,17 +530,22 @@ pub fn said_step(
           }
           if wrote > 0 {
             match tx.run("DELETE FROM said_state_guard WHERE thread=? AND token=?", [t, tok]) {
-              Ok(_) => Ok(SaidPublishOutcome::Done)
-              Err(e) => Err(builders_core::StepError::Sql(e))
+              Ok(_) => ()
+              Err(e) => return Err(builders_core::StepError::Sql(e))
             }
           } else {
             match tx.run(
               "UPDATE said_state_guard SET author=?, other_n=?, ready=1 WHERE thread=? AND token=?",
               [scan_author, found, t, tok],
             ) {
-              Ok(_) => Ok(SaidPublishOutcome::Done)
-              Err(e) => Err(builders_core::StepError::Sql(e))
+              Ok(_) => ()
+              Err(e) => return Err(builders_core::StepError::Sql(e))
             }
+          }
+          match sidebar_needed(tx, t, c, found) {
+            Ok(true) => Ok(SaidPublishOutcome::Restart)
+            Ok(false) => Ok(SaidPublishOutcome::Done)
+            Err(e) => return Err(builders_core::StepError::Sql(e))
           }
         }
       }
@@ -510,7 +557,7 @@ pub fn said_step(
   }
 
   match outcome {
-    SaidPublishOutcome::LostGuard => Ok((false, None))
+    SaidPublishOutcome::Restart => Ok((false, None))
     SaidPublishOutcome::RetrySameScan => Ok((false, Some(scan)))
     SaidPublishOutcome::Done => Ok((true, None))
   }
@@ -520,11 +567,15 @@ pub fn said_is_mode_request(ask : base_codec::Json) -> Bool {
   builders_core::json_has_key(ask, "thread") || builders_core::json_has_key(ask, "cancel")
 }
 
-pub fn said_cancel_guard(db : sql_db::Db, thread : Int64, token : String) -> Unit {
-  let _ = db.run(
-    "DELETE FROM said_state_guard WHERE thread=? AND token=? AND ready=0",
-    [base_codec::json_num(thread.to_double()), base_codec::json_str(token)],
-  )
+pub fn said_cancel_guard(db : sql_db::Db, thread : Int64, token : String) -> Result[Unit, sql_db::SqlError] {
+  let args = [base_codec::json_num(thread.to_double()), base_codec::json_str(token)]
+  db.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = tx.run("DELETE FROM said_state_guard WHERE thread=? AND token=? AND ready=0", args)?
+    if tx.has_schema("table", "sidebar_said")? {
+      let _ = tx.run("DELETE FROM sidebar_said WHERE thread=? AND token=?", args)?
+    }
+    Ok(())
+  })
 }
 
 pub fn run_said(db_path : String) -> Int {
@@ -543,10 +594,15 @@ pub fn run_said(db_path : String) -> Int {
       if builders_core::is_cancel_ask(ask) {
         match scans.get(thread) {
           Some(scan) => {
+            // A later request replaces an abandoned token even when cancellation cannot write.
             let _ = scans.remove(thread)
             if permit.take() {
-              said_cancel_guard(db, thread, scan.token())
+              let result = said_cancel_guard(db, thread, scan.token())
               permit.give()
+              match result {
+                Ok(_) => ()
+                Err(e) => { let _ = host_shim::write_stderr_line("cancel said scan: " + e.message) }
+              }
             }
           }
           None => ()

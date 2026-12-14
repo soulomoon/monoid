@@ -1,0 +1,217 @@
+import "base_codec"
+import "host_connects"
+import "host_runtime"
+import "sql_db"
+import "station_common"
+import "station_store"
+
+// Who started a chat from a platform (`created_by` `slack:<connect>:<user>`: Slack's, Feishu's or a group's), by the
+// email the platform says of them (sessions/hub.ts `#askStarterEmail`, `memberEmailOf`): asked off the actor of the
+// connect's own platform where the connect runs here (Slack `users.info`, Feishu's contacts, as connects/surface.ts
+// `userEmail`), of the station that runs it otherwise (remote_meta.pion), kept in the one cache remote_meta.pion keeps,
+// a miss not asked again for `STARTER_EMAIL_MISS_TTL_MS`, one ask at a time. A group's or WeChat's says no email: not
+// asked. Comma is never asked either: each Task message says its author, a person with their email, and that is kept as
+// it comes (`comma_learn_author`, comma/surface.ts `learn` and `lookUp`); an agent has none. The email is compared as
+// the platform says it, lower-cased, as Node's `starterOf` takes it: nothing more than Node grants is granted by it.
+//
+// A chat's first turn waits for the answer at most `STARTER_EMAIL_MS` (actor.ts `personOf`, bounded by the hub) the way
+// a turn waits for anything it needs before its process starts (pending_turns.pion `preturn_prepare_turn`): its messages
+// stay undelivered, and the answer coming back, or the wait running out, delivers them again. What its process is told
+// once (the person's memory and skills, their Git identity) is then theirs; one the platform did not answer in time
+// starts with no person, as Node's does.
+
+// hub.ts `STARTER_EMAIL_MS`.
+let STARTER_EMAIL_MS : Int64 = 3000L
+
+// A session's turn held for its starter's email: until when (monotonic ms). Kept once run out, so it is waited for once.
+let STARTER_EMAIL_WAITS : Mutex[Map[String, Int64]] = Mutex::new(Map::new())
+
+// `slack:<connect>:<user>`'s connect and user.
+fn platform_starter(created_by : String) -> Option[(String, String)] {
+  if !created_by.starts_with("slack:") { return None }
+  let rest = created_by.slice(6, created_by.length())
+  let sep = rest.index_of(":")
+  if sep <= 0 || sep + 1 >= rest.length() { return None }
+  Some((rest.slice(0, sep), rest.slice(sep + 1, rest.length())))
+}
+
+// The email the platform said of session `created_by`'s starter, as kept here (never asked from here).
+fn known_starter_email(created_by : String) -> Option[String] {
+  match platform_starter(created_by) {
+    Some((connect, user)) => match remote_meta_cache_get(connect, "userEmail", user) {
+      Some(e) if e.trim() != "" => Some(station_common::ascii_lower(e.trim()))
+      _ => None
+    }
+    None => None
+  }
+}
+
+struct StarterEmailJob {
+  data : String
+  ws : String
+  connect : String
+  kind : String
+  user : String
+  gen : Int64
+  box : host_runtime::Mailbox[Request]
+}
+
+// Asks for user `user`'s email of connect `connect` (`kind`: its platform) off the actor, unless it is known, was
+// missed lately or is being asked: whether an answer is coming.
+fn ask_starter_email(stop : host_runtime::CancelToken, data : String, ws : String, connect : String, kind : String, user : String, box : host_runtime::Mailbox[Request], now_ms : Int64) -> Bool {
+  if data == "" || connect == "" || user == "" || user.contains("@") { return false }
+  if remote_meta_cache_get(connect, "userEmail", user).is_some() || remote_email_miss_active(connect, user, now_ms) { return false }
+  let fk = remote_meta_flight_key(connect, "userEmail", user)
+  let im = REMOTE_META_INFLIGHT.lock()
+  let asking = im.contains(fk)
+  REMOTE_META_INFLIGHT.unlock()
+  if asking { return true }
+  if remote_meta_is_known_route(data, connect) {
+    return ws != "" && remote_meta_enqueue_lookup(stop, data, ws, connect, "userEmail", user, box)
+  }
+  if kind != "slack" && kind != "feishu" { return false }
+  let rt = match remote_meta_runtime_of(data) { Some(r) => r; None => return false }
+  let im2 = REMOTE_META_INFLIGHT.lock()
+  let already = im2.contains(fk)
+  if !already { im2.set(fk, true) }
+  REMOTE_META_INFLIGHT.unlock()
+  if already { return true }
+  let gen = remote_meta_generation_of(connect)
+  let job = StarterEmailJob::{ data, ws, connect, kind, user, gen, box }
+  if rt.pool.submit(Job::StarterEmail(job)) { return true }
+  remote_meta_finish_inflight(data, connect, "userEmail", user, gen, false, None)
+  false
+}
+
+// On the pool: the connect's platform asked, the answer kept (a miss for a while), the actor told to deliver again.
+fn run_starter_email_job(w : World, job : StarterEmailJob) -> Unit {
+  let home = home_workspace(w, job.data).unwrap_or("")
+  let want = if job.ws != "" { job.ws } else { home }
+  let got : Option[String] = if job.kind == "slack" {
+    match host_connects::slack_user_info(w, job.data, job.connect, want, home, job.user) {
+      Ok(u) => optional(station_common::ascii_lower(field(prop(u, "profile"), "email").trim()))
+      Err(_) => None
+    }
+  } else {
+    match host_connects::feishu_user_info(w, job.data, job.connect, want, home, job.user) {
+      // (feishu/surface.ts `lookUp`: the enterprise email first)
+      Ok(u) => optional(station_common::ascii_lower({ let e = field(u, "enterprise_email").trim(); if e != "" { e } else { field(u, "email").trim() } }))
+      Err(_) => None
+    }
+  }
+  starter_email_settle(job, got, host_shim::wall_ms())
+}
+
+fn starter_email_settle(job : StarterEmailJob, got : Option[String], now_ms : Int64) -> Unit {
+  match got {
+    Some(email) => { let _ = remote_meta_cache_put_checked(job.connect, job.gen, "userEmail", job.user, email) }
+    // (hub.ts: none, an error or no answer is a miss, not asked again for a while)
+    None => remote_email_note_miss(job.connect, job.user, job.gen, now_ms)
+  }
+  remote_meta_finish_inflight(job.data, job.connect, "userEmail", job.user, job.gen, false, Some(job.box))
+}
+
+// What a Comma Task's message says of its author (comma/surface.ts `learn`), kept where whose a session is is read: a
+// person (`user` their Comma id) by the email it gives, or none when it gives none; an agent (`agent:<id>`) is no one.
+fn comma_learn_author(connect : String, user : String, author : base_codec::Json) -> Unit {
+  if connect == "" || user == "" || user.starts_with("agent:") || field(author, "kind").trim() != "person" { return }
+  let email = field(author, "email").trim()
+  if email != "" { station_store::platform_email_put(connect, user, email) } else { station_store::platform_email_forget(connect, user) }
+}
+
+// The platform a session's chat is on (`slack`, `feishu`, …: its thread's surface), "" for none.
+fn session_platform_kind(db : sql_db::Db, key : String) -> String {
+  match db.first("SELECT t.surface FROM thread_sessions m JOIN threads t ON t.id = m.thread WHERE m.session = ?1 AND t.surface LIKE '%:%' ORDER BY m.rowid LIMIT 1", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => {
+      let s = text_column(r, "surface")
+      let at = s.index_of(":")
+      if at > 0 { s.slice(0, at) } else { "" }
+    }
+    _ => ""
+  }
+}
+
+// Whether session `row`'s turn holds back for its platform starter's email (asked now if it is not known): while the
+// answer is coming and `STARTER_EMAIL_MS` has not run out since it was first waited for.
+fn starter_email_waits(owner : TurnOwner, db : sql_db::Db, row : Map[String, base_codec::Json], now_wall : Int64) -> Bool {
+  let key = text_column(row, "key")
+  let (connect, user) = match platform_starter(text_column(row, "created_by").trim()) { Some(p) => p; None => return false }
+  if remote_meta_cache_get(connect, "userEmail", user).is_some() { starter_email_wait_done(key); return false }
+  let now = owner.mono_ms()
+  let w = STARTER_EMAIL_WAITS.lock()
+  let until = w.get(key)
+  STARTER_EMAIL_WAITS.unlock()
+  match until {
+    Some(u) if now >= u => return false
+    // (held only while the ask is under way: a miss answered ends the wait at once, as hub.ts's settles its promise;
+    // the wait is then run out, so it is neither waited for again nor woken for later)
+    Some(_) => {
+      if starter_email_asking(connect, user) { return true }
+      starter_email_run_out(key, now)
+      return false
+    }
+    None => ()
+  }
+  if !ask_starter_email(owner.stop, owner.data, text_column(row, "ws"), connect, session_platform_kind(db, key), user, owner.box, now_wall) { return false }
+  let w2 = STARTER_EMAIL_WAITS.lock()
+  w2.set(key, now + STARTER_EMAIL_MS)
+  STARTER_EMAIL_WAITS.unlock()
+  true
+}
+
+// Whether user `user`'s email of connect `connect` is being asked now.
+fn starter_email_asking(connect : String, user : String) -> Bool {
+  let fk = remote_meta_flight_key(connect, "userEmail", user)
+  let im = REMOTE_META_INFLIGHT.lock()
+  let asking = im.contains(fk)
+  REMOTE_META_INFLIGHT.unlock()
+  asking
+}
+
+// Session `key`'s wait run out at `now`, as if its time had come and been told.
+fn starter_email_run_out(key : String, now : Int64) -> Unit {
+  let w = STARTER_EMAIL_WAITS.lock()
+  w.set(key, now)
+  STARTER_EMAIL_WAITS.unlock()
+  let f = STARTER_EMAIL_FIRED.lock()
+  f.set(key, true)
+  STARTER_EMAIL_FIRED.unlock()
+}
+
+fn starter_email_wait_done(key : String) -> Unit {
+  let w = STARTER_EMAIL_WAITS.lock()
+  let _ = w.remove(key)
+  STARTER_EMAIL_WAITS.unlock()
+}
+
+// How long until the earliest held turn's wait runs out (-1: none), for the actor's wait.
+fn starter_email_waits_delay_ms(now_mono : Int64) -> Int64 {
+  let w = STARTER_EMAIL_WAITS.lock()
+  let mut least = -1L
+  for k in w.keys() {
+    match w.get(k) {
+      Some(u) if u > now_mono => { let d = u - now_mono; if least < 0L || d < least { least = d } }
+      _ => ()
+    }
+  }
+  STARTER_EMAIL_WAITS.unlock()
+  least
+}
+
+// Whether a held turn's wait ran out since the last look (each told once): the actor delivers again.
+let STARTER_EMAIL_FIRED : Mutex[Map[String, Bool]] = Mutex::new(Map::new())
+
+fn starter_email_waits_due(now_mono : Int64) -> Bool {
+  let w = STARTER_EMAIL_WAITS.lock()
+  let f = STARTER_EMAIL_FIRED.lock()
+  let mut due = false
+  for k in w.keys() {
+    match w.get(k) {
+      Some(u) if u <= now_mono && !f.contains(k) => { f.set(k, true); due = true }
+      _ => ()
+    }
+  }
+  STARTER_EMAIL_FIRED.unlock()
+  STARTER_EMAIL_WAITS.unlock()
+  due
+}

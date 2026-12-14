@@ -13,7 +13,7 @@ import { key, signed } from "../../../station/test/lock-world-sim.ts";
 import { CoreError } from "../src/error.ts";
 import { type Entry, type Head, Signer, entryHash, next } from "../src/lock.ts";
 import { bodyHash, made, wsTag } from "../src/lock-moved.ts";
-import { Lock, bindPerson, deliver, held, inForceOf, keepToPerson, lockSeen, ownLockFor, pendingHeld, read } from "../src/views/lock.ts";
+import { Lock, bindPerson, held, inForceOf, keepToPerson, lockSeen, movedHere, ownLockFor, pendingHeld, read } from "../src/views/lock.ts";
 import { jsonResponse } from "../src/testing.ts";
 import { ME, elsewhere, genesis, givesTo, grant, rig, unhex } from "./lock-rig.ts";
 import { utf8 } from "../src/util.ts";
@@ -418,7 +418,7 @@ test("the background writers on a moved chain, their causes present: a read sign
   const h = held(w.inner, "ws")!;
   assert.equal(h.head?.hash, entryHash(w.moved), "moved");
   assert.ok((h.aside ?? []).some((e) => entryHash(e) === entryHash(x!)), "this device's own entry off the chain");
-  for (const e of [bindPerson(w.inner, "ws"), keepToPerson(w.inner, "ws"), ownLockFor(w.inner, "ws"), Effect.sync(() => deliver(w.inner, "ws"))]) await w.run(e);
+  for (const e of [bindPerson(w.inner, "ws"), keepToPerson(w.inner, "ws"), ownLockFor(w.inner, "ws")]) await w.run(e);
   for (let t = 0; t < 3000; t += 10) await w.r.host.time.pass(10);
   // (what a station showed and lacks now is carried to it, `carry`: the chain read for itself, nothing signed)
   const known = new Set([w.g0, x, w.moved].map((e) => entryHash(e)));
@@ -430,7 +430,7 @@ test("the background writers on a moved chain, their causes present: a read sign
   assert.ok(pendingHeld(w.inner, "ws").length <= before.pending, "nothing pending more");
 });
 
-test("a legacy change pending on a chain that then moves: failed, told as one that did not take effect, never waiting for ever", async () => {
+test("a moved chain shows a legacy action as failed without replaying it", async () => {
   const w = await setUp((st) => void (st.chain = [st.chain[0]!]));
   await w.run(read(w.inner, "ws"));
   // Seed a legacy pre-CAS pending entry persisted before upgrade, then advance the chain to `moved`.
@@ -439,8 +439,39 @@ test("a legacy change pending on a chain that then moves: failed, told as one th
   w.st.chain = [w.g0, w.moved];
   await w.told();
   assert.equal(held(w.inner, "ws")!.head?.hash, entryHash(w.moved), "moved");
-  assert.deepEqual(pendingHeld(w.inner, "ws").map((x) => x.state), ["failed"], "not waiting");
-  const rows = (await w.who()).v.pending as any[];
-  assert.deepEqual(rows.map((x) => x.state), ["failed"]);
-  assert.match(rows[0].text, /没有生效|didn't take effect/);
+  assert.equal(pendingHeld(w.inner, "ws")[0]?.what, "b@x.com");
+  assert.equal((await w.who()).v.pending[0]?.state, "failed");
+});
+
+test("a roster change with the moved chain not read here yet goes the moved way, never refused as a linear lock's; turned off, to the cloud alone", async () => {
+  // (the chain as this device holds it from its start is the genesis alone: `managed` reads it moved, and the change is
+  // said as a moved one's, `rosterMoved`: this device on no log of its person's, lock_moved, never lock_not_signer)
+  const w = await setUp();
+  const codeOf = async (name: string, params: Record<string, unknown>) => {
+    try {
+      await w.r.ask(name, params);
+      return "answered";
+    } catch (e) {
+      return (e as { code?: string }).code ?? "no code";
+    }
+  };
+  assert.equal(await codeOf("workspace.setRole", { account: "s1", workspace: "ws", member: "s2", role: "admin" }), "lock_moved");
+  assert.ok(movedHere(w.inner, "ws"), "read moved as it was asked");
+  // Turned off, then the lock held here let go (a cold start): read again moved and off, the cloud's alone.
+  const off = say(w.alice, "off", {});
+  w.st.bodies = [...w.st.bodies, off];
+  await w.told();
+  assert.equal(inForceOf(w.inner, "ws").said, "off");
+  w.inner.data.put("lock", "ws", null);
+  const cloudHits: string[] = [];
+  stationLater(w.r.host, (req) => {
+    const path = new URL(req.url).pathname;
+    if (req.method === "PATCH" && path === "/v1/workspaces/ws/members/s2") {
+      cloudHits.push(`${req.method} ${path}`);
+      return Promise.resolve(jsonResponse(200, { ok: true }));
+    }
+    return undefined;
+  });
+  assert.equal(await codeOf("workspace.setRole", { account: "s1", workspace: "ws", member: "s2", role: "admin" }), "answered");
+  assert.deepEqual(cloudHits, ["PATCH /v1/workspaces/ws/members/s2"]);
 });

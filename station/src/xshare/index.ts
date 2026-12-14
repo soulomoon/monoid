@@ -34,7 +34,7 @@ import { Refused } from "../jobs/remote.ts";
 import { Fibers } from "../ops/fibers.ts";
 import { PrivateFile } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
-import { LAPSED, XSHARE_IDLE_MS } from "../store/rows.ts";
+import { lapsedMessage, parseXshareIdleMs, XSHARE_IDLE_MS } from "../store/rows.ts";
 import { callerWorkspace, chatMovedError, MISSING_TARGET_WORKSPACE, type OutsideRequest, type PeerDeliveryRequest, type PeerRequest, validateWirePeerRequest } from "../sessions/others.ts";
 import type { HandedChat } from "../store/store.ts";
 import type { ChatShare, Store } from "../store/store.ts";
@@ -59,7 +59,7 @@ export type Target = { workspace: string; name: string; stations: Station[] };
 /// `as`: the workspace of this station's it is shared with (absent: the home one, as kept before).
 export type Borrowed = { workspace: string; workspaceName: string; station: string; chat: string; title: string; link: string; write: boolean; version: number; as?: string };
 /// A chat's share as the pages are told it.
-type Shown = Omit<ChatShare, "to" | "thread"> & { to: { workspace: string; name: string }[] };
+type Shown = Omit<ChatShare, "to" | "thread"> & { to: { workspace: string; name: string }[]; idleMs?: number };
 type Guest = { name: string; stations: Record<string, string> };
 type Hosted = { version: number; hash: string; told: Record<string, number>; from?: string; staleFrom?: Record<string, string[]>; guests?: Record<string, Guest> };
 /// `as`: the workspace of this station's whose member said so (absent: the home one, as kept before).
@@ -1015,10 +1015,12 @@ export class ChatShares {
       return s !== null && s.to.some((t) => workspaces.includes(t.workspace) && this.chatGuestHas(state, c, t.workspace, peer)) ? [{ chat: c, share: s }] : [];
     });
     if (shared.length === 0) {
-      if (scoped.some((c) => {
+      for (const c of scoped) {
         const allowedWs = workspaces.filter((ws) => this.chatGuestHas(state, c, ws, peer));
-        return allowedWs.length > 0 && store.chatShareLapsed(c, allowedWs);
-      })) throw new Error(LAPSED);
+        if (allowedWs.length === 0) continue;
+        const lapsedIdle = store.chatShareLapsedIdleMs(c, allowedWs);
+        if (lapsedIdle !== null) throw new Error(lapsedMessage(lapsedIdle));
+      }
       throw new Error("that chat is not shared with your workspace");
     }
     if (write && !shared.some((s) => s.share.write)) throw new Error("that chat is shared with your workspace to read only: nothing can be sent to it");
@@ -1202,11 +1204,12 @@ export class ChatShares {
 
   /// Shares chat `chat` (by the session key its link names) with workspaces `to` (none: no longer), as `by`.
   /// `thread`: the one chat it gives (Store.shareThread); none named, the one chat that goes by `chat`, else refused.
-  share(chat: string, to: Target[], write: boolean, by: string, thread: number | null = null): Promise<Shown | null> {
-    return this.serializeChat(chat, () => this.shareNow(chat, to, write, by, thread));
+  share(chat: string, to: Target[], write: boolean, by: string, thread: number | null = null, idleMs?: number | null): Promise<Shown | null> {
+    const resolvedIdleMs = parseXshareIdleMs(idleMs);
+    return this.serializeChat(chat, () => this.shareNow(chat, to, write, by, thread, resolvedIdleMs));
   }
 
-  private async shareNow(chat: string, to: Target[], write: boolean, by: string, thread: number | null = null): Promise<Shown | null> {
+  private async shareNow(chat: string, to: Target[], write: boolean, by: string, thread: number | null = null, idleMs: number = XSHARE_IDLE_MS): Promise<Shown | null> {
     const chats = to.length === 0 || thread !== null ? [] : this.deps.store.shareCandidates(chat);
     if (to.length > 0 && thread === null && chats.length !== 1) throw new Error("say which chat is shared: more than one, or none, goes by its key");
     if (thread === null && chats.length === 1) thread = chats[0]!.id;
@@ -1259,7 +1262,7 @@ export class ChatShares {
         const tighteningWrite = prevShare !== null && prevShare.write && !write;
         if (tighteningWrite) {
           // Tighten write permission in SQLite first so a crash can never pair a new roster with an old writable share.
-          this.deps.store.setChatShare(chat, namedTo, write, by, thread);
+          this.deps.store.setChatShare(chat, namedTo, write, by, thread, idleMs);
           applyGuests();
           try {
             await this.writeState();
@@ -1277,7 +1280,7 @@ export class ChatShares {
             throw err;
           }
           try {
-            this.deps.store.setChatShare(chat, namedTo, write, by, thread);
+            this.deps.store.setChatShare(chat, namedTo, write, by, thread, idleMs);
           } catch (err) {
             restore();
             void this.writeState();
@@ -1293,7 +1296,7 @@ export class ChatShares {
     }
     void this.reconcile();
     const now = this.deps.store.chatShare(chat);
-    return now === null ? null : { to: now.to.map(({ workspace, name }) => ({ workspace, name })), write: now.write, by: now.by, at: now.at };
+    return now === null ? null : { to: now.to.map(({ workspace, name }) => ({ workspace, name })), write: now.write, by: now.by, at: now.at, idleMs: now.to[0]?.idleMs ?? XSHARE_IDLE_MS };
   }
 
   /// Shares chat `chat` (its chat `thread`) with workspace `target` too, as it is shared otherwise: with whom and whether
@@ -1308,7 +1311,8 @@ export class ChatShares {
         ? now.to.map((t) => ({ workspace: t.workspace, name: t.name, stations: Object.entries(this.chatGuestStations(state, chat, t.workspace)?.stations ?? {}).map(([id, name]) => ({ id, name })) }))
         : [];
       if (!to.some((t) => t.workspace === target.workspace)) to.push(target);
-      return this.shareNow(chat, to, same ? now.write : false, by, thread);
+      const idleMs = same ? (now.to[0]?.idleMs ?? XSHARE_IDLE_MS) : XSHARE_IDLE_MS;
+      return this.shareNow(chat, to, same ? now.write : false, by, thread, idleMs);
     });
   }
 

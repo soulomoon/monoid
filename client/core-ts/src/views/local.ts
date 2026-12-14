@@ -7,12 +7,14 @@
 // At most 32 confirmed restores also stay as quiet guards against older removal events arriving late; they have no
 // overlay, are reconciled by their own chat on a tell or reconnect, and are discarded as newer guards take their place.
 import { AgyFileTexts } from "../agy-file-input.ts";
+import { undecided } from "../decisions.ts";
 import type { Data } from "../data.ts";
 import { join, SEP } from "../data.ts";
 import type { AccountDb } from "../db/account.ts";
 import { CoreError } from "../error.ts";
 import { t } from "../i18n.ts";
 import { localId } from "../ids.ts";
+import { ofAddress } from "../workspace.ts";
 import { Marks } from "../reactive.ts";
 import { arr as arrU, equal, get as getU, isObject } from "../util.ts";
 
@@ -76,6 +78,8 @@ export type Change = {
   /// An archive its station was not reached for: kept as it is (a restart keeps it too, forgetUnanswered) and asked of
   /// the station as it is reached again (calls.ts `stationBack`), until it answers.
   held?: true;
+  /// A card closed from here (`decision.close`): its post, kept while its chat's row still asks it.
+  seq?: number;
 };
 
 /// A `changing` record as it was kept, by either core: pion/client-core's (`local_outbox_changing.pion`) names its id
@@ -107,7 +111,8 @@ type LocalChange =
   /// A vault request decided here (`request`): update its card in the chat and the pending list.
   | { kind: "vault"; request: string }
   /// A chat's migration failure dismissed locally on `station`.
-  | { kind: "moveFailed"; station: string };
+  | { kind: "moveFailed"; station: string }
+  | { kind: "moveAsked"; station: string };
 
 /// How a vault request decided here went, as its station restates its card (station/src/vault/secrets.ts #settle).
 export type VaultOutcome = { status: "granted" | "denied"; scope?: "once" | "hour" | "chat"; timeout?: { kind: "idle" | "fixed"; seconds: number }; browse?: { workspaces: number; items: number } };
@@ -120,7 +125,6 @@ const FIRST = "first";
 const CHANGING = "changing";
 const MOVE_FAILED_DISMISSED_META = "moveFailedDismissed";
 const MOVE_FAILED_DISMISSED_LIMIT = 200;
-
 export class Local {
   readonly #data: Data;
   readonly #now: () => number;
@@ -128,6 +132,8 @@ export class Local {
   readonly #outbox = new Map<string, J[]>();
   readonly #pending = new Map<string, Pending>();
   readonly #pendingDb = new Map<string, AccountDb>();
+  readonly #pendingByStation = new Map<string, Set<string>>();
+  readonly #pendingByMade = new Map<string, Set<string>>();
   /// The station's session back to the key this device created it with, kept across restarts.
   readonly #made = new Map<string, string>();
   readonly #firsts = new Map<string, First>();
@@ -149,12 +155,15 @@ export class Local {
   readonly #vaultDecided: { request: string; outcome: VaultOutcome }[] = [];
   /// Dismissed chat migration failures by `station` -> (`session` -> dismissed `at`).
   readonly #moveFailedDismissed = new Map<string, Map<string, number>>();
+  /// The chats whose move this device asked for and their station took (`move.start` of one chat), by station and the
+  /// session named: where to, when, and the latest failure of it said before (`askMove`); in memory alone.
+  readonly #movesAsked = new Map<string, { sub: string; sessions: Map<string, { to: string; at: number; failedBefore: number }> }>();
   /// Stations whose dismissed chat migration failures belong to each opened `AccountDb`.
   readonly #moveFailedDbStations = new WeakMap<AccountDb, Set<string>>();
   /// What reads each kind of it, by what it is of (reactive.ts Marks): made again as that changes. A chat's outbox and
   /// what is let go of in it by `station thread`; a chat asked for by its key; an agent's first messages by `station key`;
   /// a vault request by its id; the changes of a station by the station.
-  readonly #seen = { outbox: new Marks(), pending: new Marks(), first: new Marks(), letGo: new Marks(), vault: new Marks(), changing: new Marks(), moveFailed: new Marks() };
+  readonly #seen = { outbox: new Marks(), pending: new Marks(), first: new Marks(), letGo: new Marks(), vault: new Marks(), changing: new Marks(), moveFailed: new Marks(), moveAsked: new Marks() };
   /// Single-pass per-DB snapshot captured during `opened(db)` so `resumeFor(db)` avoids re-reading and re-parsing
   /// `outbox`/`first`/`changing` tables a second time on startup and never collides across DBs.
   readonly #openedRows = new WeakMap<AccountDb, { changing: [string, number][]; firsts: [string, string][]; outboxes: [string, number, J[]][] }>();
@@ -184,7 +193,7 @@ export class Local {
     }
     for (const [, key, chat] of db.locals(PENDING)) if (isObject(chat)) {
       const pending = chat as unknown as Pending;
-      this.#pending.set(key, pending);
+      this.#setPending(key, pending);
       this.#pendingDb.set(key, db);
       if (pending.made) this.#made.set(join([pending.station, pending.made[0]]), key);
     }
@@ -249,6 +258,7 @@ export class Local {
       case "vault": return seen.vault.touch(change.request);
       case "changing": return seen.changing.touch(change.station);
       case "moveFailed": return seen.moveFailed.touch(change.station);
+      case "moveAsked": return seen.moveAsked.touch(change.station);
     }
   }
 
@@ -257,6 +267,64 @@ export class Local {
   }
 
   // ── chats asked for here ──
+
+  #indexPending(key: string, chat: Pending): void {
+    let byStation = this.#pendingByStation.get(chat.station);
+    if (byStation === undefined) this.#pendingByStation.set(chat.station, (byStation = new Set()));
+    byStation.add(key);
+    if (chat.made !== null) {
+      const madeKey = join([chat.station, chat.made[1]]);
+      let byMade = this.#pendingByMade.get(madeKey);
+      if (byMade === undefined) this.#pendingByMade.set(madeKey, (byMade = new Set()));
+      byMade.add(key);
+    }
+  }
+
+  #unindexPending(key: string, chat: Pending): void {
+    const byStation = this.#pendingByStation.get(chat.station);
+    if (byStation !== undefined) {
+      byStation.delete(key);
+      if (byStation.size === 0) this.#pendingByStation.delete(chat.station);
+    }
+    if (chat.made !== null) {
+      const madeKey = join([chat.station, chat.made[1]]);
+      const byMade = this.#pendingByMade.get(madeKey);
+      if (byMade !== undefined) {
+        byMade.delete(key);
+        if (byMade.size === 0) this.#pendingByMade.delete(madeKey);
+      }
+    }
+  }
+
+  #setPending(key: string, chat: Pending): void {
+    const prev = this.#pending.get(key);
+    if (prev !== undefined) this.#unindexPending(key, prev);
+    this.#pending.set(key, chat);
+    this.#indexPending(key, chat);
+  }
+
+  #deletePending(key: string): void {
+    const prev = this.#pending.get(key);
+    if (prev === undefined) return;
+    this.#unindexPending(key, prev);
+    this.#pending.delete(key);
+  }
+
+  #setPendingMade(key: string, chat: Pending, made: [string, number]): void {
+    if (chat.made !== null) {
+      const oldKey = join([chat.station, chat.made[1]]);
+      const oldSet = this.#pendingByMade.get(oldKey);
+      if (oldSet !== undefined) {
+        oldSet.delete(key);
+        if (oldSet.size === 0) this.#pendingByMade.delete(oldKey);
+      }
+    }
+    chat.made = made;
+    const madeKey = join([chat.station, made[1]]);
+    let byMade = this.#pendingByMade.get(madeKey);
+    if (byMade === undefined) this.#pendingByMade.set(madeKey, (byMade = new Set()));
+    byMade.add(key);
+  }
 
   #savePending(key: string): void {
     const chat = this.#pending.get(key);
@@ -276,7 +344,7 @@ export class Local {
     if (!key.startsWith(PENDING_PREFIX) || this.#pending.has(key)) throw CoreError.invalid("newChat.create: a key already used");
     this.#requireDurable(station);
     const now = this.#now();
-    this.#pending.set(key, { station, ask, createdAt: now, queue: [], failed: null, made: null, listed: false, making: false });
+    this.#setPending(key, { station, ask, createdAt: now, queue: [], failed: null, made: null, listed: false, making: false });
     const db = this.#data.of(station);
     if (db) this.#pendingDb.set(key, db);
     this.#savePending(key);
@@ -360,7 +428,7 @@ export class Local {
     chat.queue = chat.queue.filter((m) => m.id !== id);
     const gone = chat.queue.length === 0 && chat.failed !== null;
     if (gone) {
-      this.#pending.delete(key);
+      this.#deletePending(key);
       this.#pendingDb.delete(key);
       this.#data.putLocal(PENDING, chat.station, key, undefined);
     } else this.#savePending(key);
@@ -375,7 +443,7 @@ export class Local {
     const chat = this.#pending.get(key);
     if (!chat || chat.made || chat.making) return undefined;
     const uploads = chat.queue.flatMap((m) => arr(get(m, "uploads")) as { id: string }[]);
-    this.#pending.delete(key);
+    this.#deletePending(key);
     this.#pendingDb.delete(key);
     this.#data.putLocal(PENDING, chat.station, key, undefined);
     this.#changed({ kind: "pending", key });
@@ -413,7 +481,7 @@ export class Local {
   pendingMade(key: string, session: string, thread: number): [string, J][] {
     const chat = this.#pending.get(key);
     if (!chat || chat.made) return [];
-    chat.made = [session, thread];
+    this.#setPendingMade(key, chat, [session, thread]);
     this.#made.set(join([chat.station, session]), key);
     chat.making = false;
     const queue = chat.queue;
@@ -431,8 +499,11 @@ export class Local {
   pendingRows(station: string): J[] {
     this.#seen.pending.read();
     const out: J[] = [];
-    for (const [key, chat] of this.#pending) {
-      if (chat.station !== station) continue;
+    const keys = this.#pendingByStation.get(station);
+    if (keys === undefined) return out;
+    for (const key of keys) {
+      const chat = this.#pending.get(key);
+      if (chat === undefined) continue;
       const theirs: J = chat.made ? this.#data.chat(station, chat.made[0]) : this.#data.chatOfClientKey(station, key);
       if (theirs !== undefined) {
         if (chat.made && !chat.listed) {
@@ -622,7 +693,11 @@ export class Local {
       if (s !== station) continue;
       for (const m of list) if (m.state === "failed" && m.unreached === true && m.final !== true) messages.push([thread, String(m.id)]);
     }
-    const chats = [...this.#pending].filter(([, c]) => c.station === station && c.made === null && !c.making && c.unsent === true).map(([k]) => k);
+    const chats: string[] = [];
+    for (const key of this.#pendingByStation.get(station) ?? []) {
+      const c = this.#pending.get(key);
+      if (c !== undefined && c.made === null && !c.making && c.unsent === true) chats.push(key);
+    }
     return { messages, chats };
   }
 
@@ -666,8 +741,9 @@ export class Local {
     this.#seen.pending.read();
     this.#seen.outbox.read();
     const out = new Set<number>();
-    for (const chat of this.#pending.values()) {
-      if (chat.station !== station || chat.made === null) continue;
+    for (const key of this.#pendingByStation.get(station) ?? []) {
+      const chat = this.#pending.get(key);
+      if (chat === undefined || chat.made === null) continue;
       const thread = chat.made[1];
       if ((this.#outbox.get(join([station, thread])) ?? []).some((m) => m.state !== "failed")) out.add(thread);
     }
@@ -764,7 +840,7 @@ export class Local {
   outboxSent(station: string, thread: number, id: string, seq: number, shown: boolean): void {
     this.#sentIn.push([station, thread, seq]);
     if (this.#sentIn.length > 256) this.#sentIn.shift();
-    const madeHere = [...this.#pending.values()].some((c) => c.station === station && c.made?.[1] === thread);
+    const madeHere = (this.#pendingByMade.get(join([station, thread]))?.size ?? 0) > 0;
     if (!madeHere && !shown) return this.outboxRemove(station, thread, id);
     this.#outboxPut(station, thread, this.outbox(station, thread).map((m) => (m.id === id ? { ...m, seq, state: "sent" } : m)));
     this.#changed({ kind: "outbox", station, thread });
@@ -828,11 +904,19 @@ export class Local {
   letGoEnded(station: string, thread: number, seq: number, ok: boolean, rev: number): void {
     const i = this.#lettingGo.findIndex((l) => l.station === station && l.thread === thread && l.seq === seq && l.done === undefined);
     if (i < 0) return;
-    if (ok) this.#lettingGo[i] = { ...this.#lettingGo[i], done: rev };
+    if (ok && this.#stillAsks(station, thread, null, seq)) this.#lettingGo[i] = { ...this.#lettingGo[i], done: rev };
     else {
       this.#lettingGo.splice(i, 1);
       this.#changed({ kind: "letGo", station, thread });
     }
+  }
+
+  /// Whether the card at `seq` in a chat is let go (`decision.dismiss`) or closed (`decision.close`) from here, until its
+  /// own row catches up (pion/client-core `MarksChanging::card_settled`).
+  cardSettled(station: string, thread: number, seq: number): boolean {
+    if (this.lettingGo(station, thread, seq)) return true;
+    this.#seen.changing.read(station);
+    return this.#changing.some((c) => c.station === station && c.thread === thread && c.seq === seq);
   }
 
   /// Whether the card at `seq` in a chat is let go from here.
@@ -846,7 +930,10 @@ export class Local {
   vaultDecided(request: string, outcome: VaultOutcome): void {
     if (this.decidedVault(request)) return;
     this.#vaultDecided.push({ request, outcome });
-    if (this.#vaultDecided.length > 64) this.#vaultDecided.shift();
+    if (this.#vaultDecided.length > 64) {
+      const evicted = this.#vaultDecided.shift();
+      if (evicted !== undefined) this.#changed({ kind: "vault", request: evicted.request });
+    }
     this.#changed({ kind: "vault", request });
   }
 
@@ -878,7 +965,7 @@ export class Local {
     return false;
   }
 
-  changing(station: string, thread: number | null, session: string, row: Record<string, unknown>, archived: boolean | null): number {
+  changing(station: string, thread: number | null, session: string, row: Record<string, unknown>, archived: boolean | null, seq?: number): number {
     const id = ++this.#changes;
     const listed = thread === null && session !== "" ? this.#data.chatForSession(station, session) : thread !== null ? this.#data.chatOfThread(station, thread) : undefined;
     const resolvedThread = thread ?? (typeof get(listed, "thread") === "number" ? (get(listed, "thread") as number) : null);
@@ -895,7 +982,7 @@ export class Local {
       if (this.#archiveRows.size > 32) this.#archiveRows.delete(this.#archiveRows.keys().next().value!);
     }
     const restore = archived === false ? this.#archiveRows.get(key) : undefined;
-    const change: Change = { id, station, thread: resolvedThread, session: resolvedSession, row, archived, ...(restore === undefined ? {} : { restore }) };
+    const change: Change = { id, station, thread: resolvedThread, session: resolvedSession, row, archived, ...(restore === undefined ? {} : { restore }), ...(seq === undefined ? {} : { seq }) };
     this.#changing.push(change);
     this.#data.putLocal(CHANGING, station, String(id), change);
     this.#changed({ kind: "changing", station });
@@ -908,7 +995,7 @@ export class Local {
     const i = this.#changing.findIndex((c) => c.id === id);
     if (i < 0) return;
     const change = this.#changing[i];
-    if (ok) {
+    if (ok && (change.seq === undefined || this.#stillAsks(change.station, change.thread, change.session, change.seq))) {
       delete change.held;
       change.done = { rev };
       this.#data.putLocal(CHANGING, change.station, String(id), change);
@@ -938,7 +1025,7 @@ export class Local {
   settle(station: string, rev: number): void {
     for (let i = this.#lettingGo.length - 1; i >= 0; i--) {
       const l = this.#lettingGo[i];
-      if (l.station === station && l.done !== undefined && l.done !== rev) this.#lettingGo.splice(i, 1);
+      if (l.station === station && l.done !== undefined && l.done !== rev && !this.#stillAsks(station, l.thread, null, l.seq)) this.#lettingGo.splice(i, 1);
     }
     for (let i = this.#changing.length - 1; i >= 0; i--) {
       const c = this.#changing[i];
@@ -946,11 +1033,19 @@ export class Local {
       const listed = c.archived === null ? undefined : c.thread === null
         ? this.#data.chatForSession(station, c.session)
         : this.#data.chatOfThread(station, c.thread);
-      if (c.done.rev !== rev && (c.archived !== false || (c.restore === undefined && listed !== undefined))) {
+      if (c.done.rev !== rev && (c.archived !== false || (c.restore === undefined && listed !== undefined)) && (c.seq === undefined || !this.#stillAsks(station, c.thread, c.session, c.seq))) {
         this.#changing.splice(i, 1);
         this.#data.putLocal(CHANGING, c.station, String(c.id), undefined);
       }
     }
+  }
+
+  /// Whether a chat's row still asks the card at `seq` undecided: another chat's row may move its station's rows first,
+  /// and what was let go or closed of it stays so until its own row catches up.
+  #stillAsks(station: string, thread: number | null, session: string | null, seq: number): boolean {
+    const row = thread !== null ? this.#data.chatOfThread(station, thread) : session ? this.#data.chatForSession(station, session) : undefined;
+    if (row === undefined || row === null) return false;
+    return undecided(row as Record<string, unknown>).some((d) => d.seq === seq);
   }
 
   /// Completed restores still waiting for the station's list, reconciled by their own keys on a tell or reconnect.
@@ -1103,8 +1198,9 @@ export class Local {
       else if (session !== null) sessions.push(session);
     };
     for (const c of this.#changing) if (c.station === station && !c.restoreGuard) add(c.thread, c.session);
-    for (const [key, chat] of this.#pending) {
-      if (chat.station !== station || !chat.made) continue;
+    for (const key of this.#pendingByStation.get(station) ?? []) {
+      const chat = this.#pending.get(key);
+      if (chat === undefined || !chat.made) continue;
       sessions.push(chat.made[0], key);
     }
     return { threads, sessions };
@@ -1148,6 +1244,8 @@ export class Local {
   /// A station no longer of its workspace (data.ts `retain`, which drops its rows of every table): what was done here
   /// to its chats goes, held archives too.
   forgetStation(station: string): void {
+    this.movesCurrent(station);
+    if (this.#movesAsked.delete(station)) this.#changed({ kind: "moveAsked", station });
     const before = this.#changing.length;
     for (let i = this.#changing.length - 1; i >= 0; i--) if (this.#changing[i].station === station) this.#changing.splice(i, 1);
     if (this.#changing.length !== before) this.#changed({ kind: "changing", station });
@@ -1212,9 +1310,10 @@ export class Local {
       this.#changed({ kind: "first", station: from, key: session });
       this.#changed({ kind: "first", station: to, key: session });
     }
-    for (const [key, chat] of this.#pending) {
-      if (chat.station !== from || chat.made?.[0] !== session) continue;
-      this.#pending.set(key, { ...chat, station: to, made: there === null ? chat.made : [session, there] });
+    for (const key of [...(this.#pendingByStation.get(from) ?? [])]) {
+      const chat = this.#pending.get(key);
+      if (chat === undefined || chat.made?.[0] !== session) continue;
+      this.#setPending(key, { ...chat, station: to, made: there === null ? chat.made : [session, there] });
       this.#pendingDb.set(key, this.#data.of(to) ?? this.#pendingDb.get(key)!);
       this.#made.delete(join([from, session]));
       this.#made.set(join([to, session]), key);
@@ -1294,6 +1393,140 @@ export class Local {
       }
     }
     this.#changed({ kind: "moveFailed", station });
+  }
+
+  // The station can already own the move while its last progress still belongs to the previous connection.
+  readonly #moveChecks = new Map<string, { sub: string; after: number }>();
+
+  checkMoves(station: string): number {
+    const sub = this.#data.of(station)?.sub;
+    const after = ++this.#moveSeq;
+    if (sub !== undefined) {
+      this.#moveChecks.set(station, { sub, after });
+      this.#changed({ kind: "moveAsked", station });
+    }
+    return after;
+  }
+
+  checkingMoves(station: string): boolean {
+    this.#seen.moveAsked.read(station);
+    return this.#moveChecks.has(station);
+  }
+
+  movesCurrent(station: string, began = this.#moveSeq): void {
+    const check = this.#moveChecks.get(station);
+    if (check === undefined || check.after > began) return;
+    this.#moveChecks.delete(station);
+    this.#changed({ kind: "moveAsked", station });
+  }
+
+  /// Sequence of the last acceptance or connection. A read can only confirm what preceded it.
+  #moveSeq = 0;
+
+  moveSequence(): number {
+    return this.#moveSeq;
+  }
+
+  /// Discard only local acceptances belonging to the departing account. The new owner's overview stands on its own.
+  forgetMoves(sub: string, workspace?: string): void {
+    for (const [station, check] of this.#moveChecks) {
+      if (check.sub === sub && (workspace === undefined || ofAddress(station) === workspace)) this.movesCurrent(station);
+    }
+    for (const [station, asked] of this.#movesAsked) {
+      if (asked.sub !== sub || (workspace !== undefined && ofAddress(station) !== workspace)) continue;
+      this.#movesAsked.delete(station);
+      this.#changed({ kind: "moveAsked", station });
+    }
+  }
+
+  askMove(station: string, sessions: string[], to: string, failedBefore: number): void {
+    const sub = this.#data.of(station)?.sub;
+    if (sub === undefined) return;
+    const prior = this.#movesAsked.get(station);
+    const bySession = prior?.sub === sub ? prior.sessions : new Map();
+    this.#movesAsked.set(station, { sub, sessions: bySession });
+    const accepted = { to, at: ++this.#moveSeq, failedBefore };
+    for (const session of sessions) bySession.set(session, accepted);
+    this.#changed({ kind: "moveAsked", station });
+  }
+
+  /// The move of `station`'s chat of `session` asked here (`askMove`), let go of: on handover.
+  letGoMoveAsked(station: string, session: string): void {
+    const bySession = this.#movesAsked.get(station)?.sessions;
+    const asked = bySession?.get(session);
+    if (bySession === undefined || asked === undefined) return;
+    for (const [key, move] of bySession) if (move === asked) bySession.delete(key);
+    if (bySession.size === 0) this.#movesAsked.delete(station);
+    this.#changed({ kind: "moveAsked", station });
+  }
+
+  /// `station`'s overview read whole in a read begun at move sequence `began`: the moves asked here of its chats
+  /// before it are let go of. A station lists each chat it took in its overview's `move.chats` from then on till it
+  /// went or stayed, so that overview says them now: listed, its own word from now on; not listed, over. (A station from
+  /// before lists none before its hand-over begins: none is held for it past this read.)
+  confirmAsked(station: string, began: number): void {
+    this.movesCurrent(station, began);
+    const bySession = this.#movesAsked.get(station)?.sessions;
+    if (bySession === undefined) return;
+    let changed = false;
+    for (const [session, asked] of [...bySession]) {
+      if (asked.at > began) continue;
+      bySession.delete(session);
+      changed = true;
+    }
+    if (bySession.size === 0) this.#movesAsked.delete(station);
+    if (changed) this.#changed({ kind: "moveAsked", station });
+  }
+
+  /// What `station`'s overview's move part `move` says of the moves asked here of its chats: one it lists moving is its
+  /// word from now on, one failed past the failure said before it was asked is over; both let go of.
+  overviewHeard(station: string, move: unknown): void {
+    const bySession = this.#movesAsked.get(station)?.sessions;
+    if (bySession === undefined) return;
+    const listed = new Set<string>();
+    for (const c of arr(get(move, "chats"))) for (const k of arr(get(c, "sessions"))) if (typeof k === "string") listed.add(k);
+    const failedAt = new Map<string, number>();
+    for (const f of arr(get(move, "failed"))) {
+      const at = get(f, "at");
+      if (typeof at !== "number") continue;
+      for (const k of arr(get(f, "sessions"))) if (typeof k === "string" && at > (failedAt.get(k) ?? 0)) failedAt.set(k, at);
+    }
+    const settled = new Set<number>();
+    for (const [session, asked] of bySession) {
+      if (listed.has(session) || (failedAt.get(session) ?? 0) > asked.failedBefore) settled.add(asked.at);
+    }
+    if (settled.size === 0) return;
+    for (const [session, asked] of bySession) if (settled.has(asked.at)) bySession.delete(session);
+    if (bySession.size === 0) this.#movesAsked.delete(station);
+    this.#changed({ kind: "moveAsked", station });
+  }
+
+  /// The move asked here (`askMove`) of the chat of any session in `keys` of `station`: the latest; null where none is.
+  moveAsked(station: string, keys: readonly string[]): { to: string; at: number; failedBefore: number } | null {
+    this.#seen.moveAsked.read(station);
+    const bySession = this.#movesAsked.get(station)?.sessions;
+    if (bySession === undefined) return null;
+    let best: { to: string; at: number; failedBefore: number } | null = null;
+    for (const k of keys) {
+      const asked = k === "" ? undefined : bySession.get(k);
+      if (asked !== undefined && (best === null || asked.at > best.at)) best = asked;
+    }
+    return best;
+  }
+
+  /// Whether any move of `station`'s chats is asked here (what a call's gate looks at before it reads which chat a call
+  /// names).
+  anyMoveAsked(station: string): boolean {
+    this.#seen.moveAsked.read(station);
+    return this.#movesAsked.has(station);
+  }
+
+  /// The moves asked here of `station`'s chats in words that change as they do (what a list's kept rows are made again
+  /// by).
+  movesAskedKey(station: string): string {
+    this.#seen.moveAsked.read(station);
+    const bySession = this.#movesAsked.get(station)?.sessions;
+    return bySession === undefined ? "" : JSON.stringify([...bySession].map(([k, a]) => [k, a.to, a.at]));
   }
 
   /// Locally dismissed migration failure timestamps for `station`, keyed by session.

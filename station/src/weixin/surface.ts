@@ -6,6 +6,7 @@ import { Clock, Effect, Exit, FiberSet, Result, Scope } from "effect";
 import type { BotIdentity, Connection, SocketStatus } from "../connects/connections.ts";
 import { personKey } from "../connects/keys.ts";
 import type { NameBook } from "../connects/names.ts";
+import { type Lang, stationLang, tr } from "../ops/i18n.ts";
 import { liveClock } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import type { Attachment } from "../store/store.ts";
@@ -74,18 +75,19 @@ export function splitWeixinText(text: string, limit = MAX_TEXT_CHUNK): string[] 
 }
 
 /// Render an options/text/login card as plain text for WeChat (which has no interactive bot cards).
-export function formatWeixinCard(message: string, card: Json | null | undefined): string {
+export function formatWeixinCard(message: string, card: Json | null | undefined, lang: Lang = stationLang()): string {
   if (!card || typeof card !== "object") return message;
   const parts: string[] = [];
   if (message.trim() !== "") parts.push(message.trim());
   if (card.type === "options" && Array.isArray(card.options) && card.options.length > 0) {
     const lines = card.options.map((opt: Json, i: number) => {
       const label = typeof opt?.label === "string" ? opt.label : String(opt ?? "");
-      const rec = opt?.recommended === true ? " (recommended)" : "";
+      const rec = opt?.recommended === true ? ` (${tr(lang, "station.card.recommended")})` : "";
       const detail = typeof opt?.detail === "string" && opt.detail.trim() !== "" ? ` — ${opt.detail.trim()}` : "";
       return `${i + 1}. ${label}${rec}${detail}`;
     });
     parts.push(lines.join("\n"));
+    if (card.multiple === true) parts.push(tr(lang, "station.feishu.replyMultiHint"));
   } else if (card.type === "text") {
     const placeholder = typeof card.placeholder === "string" ? card.placeholder.trim() : "";
     parts.push(placeholder !== "" ? `Reply directly (e.g. ${placeholder})` : "Reply directly with your answer.");

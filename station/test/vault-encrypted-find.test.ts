@@ -50,7 +50,7 @@ function fixture(path = ":memory:") {
   const prior = Promise.withResolvers<void>();
   const secrets = new Secrets({ db: observed, plain: new PlainStore(db), vaults, data: ".", proxy: {} as never, now: () => 1_000_000,
     home: () => "w", lock: () => lock,
-    hub: { store: { getSession: () => ({ ws: "w", archivedAt: null }), starter: () => "p@example.test", latestThread: () => null, subscribe: () => {} } } as never,
+    hub: { store: { getSession: () => ({ ws: "w", archivedAt: null }), starter: () => "p@example.test", latestThread: () => null, subscribe: () => {}, movedHere: () => false, agentAuthors: () => [], participants: () => new Map(), openerOf: () => null, ledChildren: () => [] } } as never,
     backfill: { previousGone: prior.promise } });
   const requested: Request[] = [];
   secrets.listen((request) => requested.push(request));
@@ -58,16 +58,22 @@ function fixture(path = ":memory:") {
     onItemRead: (callback: () => void) => { onItemRead = callback; }, prior };
 }
 
-test("asking for an early encrypted listing need not read later vaults or items", async () => {
+test("asking for an early encrypted listing by exact id need not read later vaults or items, and ambiguous names refuse", async () => {
   const f = fixture();
   try {
     f.reset();
-    await f.secrets.ask("s", { item: "  tärget  ", reason: "test" });
+    await f.secrets.ask("s", { item: "  i001  ", reason: "test" });
     assert.equal(f.requested.at(-1)?.vault, "v000");
     assert.equal(f.requested.at(-1)?.item, "i001");
     const count = f.counts();
     assert.ok(count.vaultRows <= 32, `read ${count.vaultRows} vaults`);
     assert.ok(count.itemRows <= 32, `read ${count.itemRows} items`);
+
+    // Duplicate local names (`i001` and `i003` both named "TÄRGET") are refused with both item ids.
+    await assert.rejects(
+      f.secrets.ask("s", { item: "  tärget  ", reason: "test" }),
+      (err: any) => /Multiple secrets named "TÄRGET"/.test(err.message) && err.message.includes("i001") && err.message.includes("i003"),
+    );
   } finally { f.prior.resolve(); await f.secrets.close(); f.db.close(); }
 });
 
@@ -122,10 +128,12 @@ test("encrypted listing reads release their snapshot within an enclosing transac
   const f = fixture();
   try {
     f.db.exec("BEGIN");
-    await f.secrets.ask("s", { item: "tärget", reason: "test" });
+    await f.secrets.ask("s", { item: "i001", reason: "test" });
+    assert.equal(f.db.isTransaction, true);
+    await assert.rejects(f.secrets.ask("s", { item: "tärget", reason: "test" }), /Multiple secrets named/);
     assert.equal(f.db.isTransaction, true);
     f.db.prepare("UPDATE vault_items SET body=? WHERE ws='w' AND vault='v000' AND id='i000'").run("{broken");
-    await assert.rejects(f.secrets.ask("s", { item: "tärget", reason: "test" }), SyntaxError);
+    await assert.rejects(f.secrets.ask("s", { item: "i001", reason: "test" }), SyntaxError);
     assert.equal(f.db.isTransaction, true);
     f.db.exec("ROLLBACK");
     assert.equal(f.db.prepare("SELECT count(*) AS n FROM vault_requests").get()?.n, 0);
@@ -144,26 +152,28 @@ test("encrypted prefix and fallback share a snapshot with another connection", a
     f.onItemRead(() => { update.run(JSON.stringify(earlier), "w", "v000", "i004"); });
     await f.secrets.ask("s", { item: "fresh", reason: "test" });
     assert.equal(f.requested.at(-1)?.item, "i050");
-    await f.secrets.ask("s", { item: "fresh", reason: "test" });
-    assert.equal(f.requested.at(-1)?.item, "i004");
+    await assert.rejects(
+      f.secrets.ask("s", { item: "fresh", reason: "test" }),
+      (err: any) => /Multiple secrets named "fresh"/.test(err.message) && err.message.includes("i004") && err.message.includes("i050"),
+    );
   } finally { f.prior.resolve(); await f.secrets.close(); other.close(); f.db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("an unreadable later encrypted vault does not block an earlier match", async () => {
+test("an unreadable later encrypted vault does not block an earlier exact-id match", async () => {
   const f = fixture();
   try {
     f.db.prepare("UPDATE vaults SET body=? WHERE ws=? AND id=?").run("{broken", "w", "v119");
-    await f.secrets.ask("s", { item: "tärget", reason: "test" });
+    await f.secrets.ask("s", { item: "i001", reason: "test" });
     assert.equal(f.requested.at(-1)?.item, "i001");
     assert.throws(() => f.secrets.listings("s"), SyntaxError);
   } finally { f.prior.resolve(); await f.secrets.close(); f.db.close(); }
 });
 
-test("encrypted listing lookup retains the first name-or-id match and full fallback", async () => {
+test("encrypted listing lookup prefers exact id over colliding name and retains full fallback", async () => {
   const f = fixture();
   try {
     await f.secrets.ask("s", { item: "i100", reason: "test" });
-    assert.equal(f.requested.at(-1)?.item, "i002");
+    assert.equal(f.requested.at(-1)?.item, "i100");
     await f.secrets.ask("s", { item: "key-119", reason: "test" });
     assert.equal(f.requested.at(-1)?.item, "i119");
     await assert.rejects(f.secrets.ask("s", { item: "absent", reason: "test" }), /No secret named/);

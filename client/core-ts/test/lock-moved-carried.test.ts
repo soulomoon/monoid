@@ -9,7 +9,7 @@ import { bring as _bring, dev, handover, world } from "../../../station/test/loc
 import type { Entry } from "../src/lock.ts";
 import { inForce } from "../src/lock-moved.ts";
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../rules/js/rules.js";
+import * as rules from "../src/rules-frozen.js";
 
 void _bring;
 const stepping = (f: () => void): number => {

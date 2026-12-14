@@ -6,7 +6,7 @@
 //   enroll <cloud> <token> [--provider stillfail|comma] [--lock HASH] [--rig HASH] [--join | --stay] [--data DIR]   status [--data DIR]   id [--data DIR]
 //   channel [stable|beta] [--app DIR] [--data DIR]   update [--beta|--stable] --app DIR [--data DIR]
 //   lock status|reset [--workspace ID] [--data DIR]
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { type AddressInfo, setDefaultAutoSelectFamilyAttemptTimeout } from "node:net";
 import { PerformanceObserver, monitorEventLoopDelay } from "node:perf_hooks";
@@ -20,18 +20,17 @@ import { MeshLive } from "./mesh/mesh.ts";
 import { AwakeLive } from "./ops/awake.ts";
 import { AgentsLive } from "./sessions/agents.ts";
 import { Browser } from "./browser/service.ts";
-import { dataDir, flag, ownData, positionals } from "./ops/files.ts";
+import { dataDir, flag, ownData, positionals, tellInRun } from "./ops/files.ts";
 import { setStationLang, stationLang, tr } from "./ops/i18n.ts";
 import { SLEEP_EXIT, type Control, launcher, sleepAction } from "./ops/launcher.ts";
 import { HELD, heldBy } from "./ops/held.ts";
-import { hearErrors, hearLines, log } from "./ops/log.ts";
-import { recordNodeCrash, reportLauncherEvents, reportNodeCrash } from "./ops/launcher-events.ts";
+import { hearLines, log } from "./ops/log.ts";
+import { exitWords, recordNodeCrash, reportLauncherEvents, reportNodeCrash } from "./ops/launcher-events.ts";
 import { stationLog } from "./ops/log-export.ts";
 import { Forewarn, lookAt } from "./ops/forewarn.ts";
 import { pressureNow, pressureSince } from "./ops/pressure.ts";
 import { ConfigFile } from "./ops/config.ts";
 import { InvalidJsonFile } from "./ops/json-file.ts";
-import { ErrorReports, builtKey } from "./ops/telemetry.ts";
 import { answer, langOfBrowser } from "./ops/loopback.ts";
 import { ownPorts } from "./ops/own.ts";
 import { version } from "./ops/version.ts";
@@ -58,6 +57,7 @@ import { FeishuLive } from "./feishu/module.ts";
 import { CommaLive } from "./comma/module.ts";
 import { GroupLive } from "./group/module.ts";
 import { WeixinLive } from "./weixin/module.ts";
+import { TelegramLive } from "./telegram/module.ts";
 import { WorkspaceConnectsLive } from "./connects/workspace.ts";
 import { ModelsLive } from "./models/module.ts";
 import { CopiesLive } from "./replica/module.ts";
@@ -66,6 +66,7 @@ import { takeBackSoon } from "./replica/restore.ts";
 import { PROVIDERS, type Provider } from "./cloud/provider.ts";
 import { wall } from "./ops/fibers.ts";
 import { protectSelfOomScore } from "./jobs/linux-cgroup.ts";
+import { agentScopes } from "./jobs/agent-scope.ts";
 import {
   LOOP_LAG_RESOLUTION_MS,
   PEER_PROBE_HEARTBEAT_MS,
@@ -74,6 +75,7 @@ import {
   computeMeshReachable,
   loopLagFromHistogram,
   pickProbeTargets,
+  takingOver,
   writeHealth,
   type LoopLag,
   type PeerProbe,
@@ -154,8 +156,8 @@ const Loopback = (control: Control) =>
             // Behind the launcher's entrance, the launcher's port is the one there is (the launcher wrote it too).
             const shown = control.ports?.admin ?? port;
             ownPorts.add(port).add(shown);
-            mkdirSync(join(data, "run"), { recursive: true });
-            writeFileSync(join(data, "run", "ports.json"), `{"admin":${shown}}\n`);
+            const unsaid = tellInRun(join(data, "run", "ports.json"), `{"admin":${shown}}\n`);
+            if (unsaid !== null) log.warn("station", "the loopback port was not written to run/ports.json", { error: unsaid.message });
             control.serving("admin", port);
             log.info("station", "loopback port listening (old /admin links go to still.fail cloud)", { port: shown });
           });
@@ -235,7 +237,10 @@ function run() {
   keepRunnerIn(join(data, "run", "bin"));
   // Linux: the station less likely taken by the OOM killer than what its agents run (jobs/linux-cgroup.ts).
   void protectSelfOomScore();
-  // Error lines to still.fail's error tracking, while config.json says so (telemetry.errors) and the build has a key.
+  // Linux: what it starts for its agents in cgroup scopes of their own where config.json says so (jobs/agent-scope.ts),
+  // read at each start; probed now, off the way.
+  agentScopes.configure({ enabled: () => settings.raw()?.agentCgroup === true });
+  void agentScopes.probe();
   // The station's id as cloud.json says it, held here: read once before the station serves, then as the control plane's
   // state says it changed (`main`). Read from the disk at each of the log's batches (every 5 s), a file of 3 KB held the
   // main thread a second at a time on a station whose disk was kept busy (2026-11-02).
@@ -244,12 +249,6 @@ function run() {
     stationKey = JSON.parse(readFileSync(join(data, "mesh", "cloud.json"), "utf8")).station ?? null; // sync: before it serves
   } catch {}
   const stationId = () => stationKey;
-  const reports = new ErrorReports({
-    key: builtKey(join(app, "dist", "admin")),
-    enabled: () => settings.raw()?.telemetry?.errors === true,
-    station: stationId,
-  });
-  hearErrors((line, error) => reports.report(line, error));
   // Every line to still.fail, scrubbed, unless config.json turns it off (telemetry.logs: false); sent once the mesh is up.
   stationLog.configure({
     enabled: () => settings.raw()?.telemetry?.logs !== false, station: stationId, version,
@@ -281,7 +280,7 @@ function run() {
   );
   const station = Layer.mergeAll(MeshLive, Loopback(control), StatusLive, AwakeLive, CheckpointsLive, BecameRig).pipe(
     // The station's parts in its own process (parts.ts), made before the mesh answers anyone: each says what it adds.
-    Layer.provideMerge(Layer.mergeAll(VaultLive, PasswordsLive, AdbLive, BrowserLive, LinksLive, FeedbackLive, AgentHomeLive, LoginsLive, GitIdentityLive, DriveTransfersLive, UsageLive, ElevationLive, ScreenServiceLive, ResourcesLive, SearchLive, SlackLive, FeishuLive, CommaLive, GroupLive, WeixinLive, WorkspaceConnectsLive, ModelsLive, RigsLive, MixedRigLive, DevicesLive, CopiesLive, MovesLive, TerminalsLive, FeaturesLive)),
+    Layer.provideMerge(Layer.mergeAll(VaultLive, PasswordsLive, AdbLive, BrowserLive, LinksLive, FeedbackLive, AgentHomeLive, LoginsLive, GitIdentityLive, DriveTransfersLive, UsageLive, ElevationLive, ScreenServiceLive, ResourcesLive, SearchLive, SlackLive, FeishuLive, CommaLive, GroupLive, WeixinLive, TelegramLive, WorkspaceConnectsLive, ModelsLive, RigsLive, MixedRigLive, DevicesLive, CopiesLive, MovesLive, TerminalsLive, FeaturesLive)),
     Layer.provideMerge(AdminApi.layer),
     Layer.provideMerge(AgentsLive(control)),
     Layer.provideMerge(RigSide.layer),
@@ -307,15 +306,27 @@ function run() {
   );
   // What the parts hold only in memory (the vault's grants), carried over to the next process at a handover.
   let carry = async () => {};
+  // Presence retires first as the station stops or hands over: its presence socket ends at once (presence.ts), while
+  // the carry and the parts' drains take seconds and the next process connects with the same key; a socket of this
+  // one's then replaced the next one's at the cloud, three in a row read as another station on the key. `Up` stays
+  // true so mesh and hub requests keep being answered until the fiber stops. Handing over, presence.json is the next
+  // process's from then on.
+  let retire = (_handover: boolean) => {};
+  // Said to the parts as the station hands over (services.ts MeshSide `handingOver`), before its fiber is interrupted.
+  let markHandover = () => {};
   // Said of this process in <data>/run/health.json (ops/health.ts) until it stops or hands over: what the next one says
   // from then on.
   let healthSaid = true;
   // The samples' timers (one says the heartbeat), stopped as the process stops.
   const timers: (() => void)[] = [];
   const running = Effect.gen(function* () {
-    yield* SubscriptionRef.set(yield* Up, true);
+    const up = yield* Up;
+    yield* SubscriptionRef.set(up, true);
     const stationParts = yield* Parts;
     const plane = yield* ControlPlane;
+    retire = (handover) => plane.retirePresence(handover);
+    const meshSide = yield* MeshSide;
+    markHandover = () => { meshSide.handingOver = true; };
     stationKey = plane.state.state?.station ?? null;
     plane.state.listen((s) => void (stationKey = s?.station ?? null));
     control.carried((what) => stationParts.takeUp(what));
@@ -445,7 +456,10 @@ function run() {
         void runPeerProbe("online");
       }
     });
+    const readers = yield* Readers;
+    yield* Effect.promise(() => readers.waitWarm(2000));
     control.ready(version());
+    takingOver((yield* Previous).gone, sayHealth);
     log.info("station", asRig ? "rig up" : "station up", { version: version(), data });
     // What the launcher did to recover while none was up (lifecycle.rs `record`): said in this log, once.
     void reportLauncherEvents(data).catch(() => {});
@@ -453,7 +467,6 @@ function run() {
     void reportNodeCrash(data).catch(() => {});
     // Where the memory goes, in MB: the main thread's (and resident), and each reader's heap. Every ten minutes, or
     // every ten seconds with STILLFAIL_MEMLOG (for measuring).
-    const readers = yield* Readers;
     // `stillfail heap`: a snapshot of this thread's heap, asked for from the command line.
     answerHeapRequests(data);
     // `stillfail cpu-profile [seconds]`: a V8 CPU profile of this thread, asked for from the command line.
@@ -597,16 +610,20 @@ function run() {
     timers.splice(0).forEach((stopTimer) => stopTimer());
     log.info("station", "stopping", { why });
     process.exitCode = exitCode;
-    Effect.runFork(Fiber.interrupt(fiber)).addObserver(() => void Promise.all([reports.shutdown(), stationLog.shutdown()]).finally(() => process.exit()));
+    retire(false);
+    Effect.runFork(Fiber.interrupt(fiber)).addObserver(() => void stationLog.shutdown().finally(() => process.exit()));
   }
   control.on("stop", () => stop("asked to stop"));
   control.on("handover", () => {
+    retire(true);
+    markHandover();
     // (what the parts carry is given first: some is asked of the sessions' program, which answers at once)
     void (stopping ? Promise.resolve() : carry().catch((error) => log.warn("station", "nothing carried over", { error: (error as Error).message }))).then(() => stop("handed over to the next station process"));
   });
   fiber.addObserver((exit) => {
     if (!stopping) {
-      const message = String(exit);
+      // (with the defect's stack: which fiber it was)
+      const message = exitWords(exit);
       log.error("station", "the station stopped by itself", { exit: message });
       recordCrash("fiberExit", message);
       process.exit(1);

@@ -5,6 +5,7 @@ import "station_store"
 fn silent_db() -> sql_db::Db {
   let db = match sql_db::Db::create("") { Ok(d) => d; Err(e) => panic(e.message) }
   debug_assert(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { t.exec(station_store::core_schema_ddl()) }).is_ok(), "install station_store schema")
+  debug_assert(install_progress_last_post(db).is_ok(), "record progress posts")
   debug_assert(db.run("INSERT INTO sessions(key,connect,scope,created_by,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','ember','chat:s1','Lin@Example.com','claude','p','/w','t',0,0,'w1')", []).is_ok(), "session")
   debug_assert(db.run("INSERT INTO turns(id,session_key,kind,started_at,ended_at,declared) VALUES('t0','s1','message',1000,2000,'waiting'),('t1','s1','nudge',100000,200000,'waiting')", []).is_ok(), "turns")
   db
@@ -59,6 +60,7 @@ test "active_progress_live stays off by default and steers between tool calls wh
     turn: "t_live",
     thread_id: 0L,
     trigger_ts: "", opening: false,
+    direct_ack: 0,
   })
   let start_ev = fn(id : String) { "{\"type\":\"step\",\"event\":{\"kind\":\"start\",\"step\":\"tool\",\"id\":\"" + id + "\"}}" }
   let end_ev = fn(id : String) { "{\"type\":\"step\",\"event\":{\"kind\":\"end\",\"id\":\"" + id + "\"}}" }
@@ -79,6 +81,8 @@ test "active_progress_live stays off by default and steers between tool calls wh
     _ => panic("expected active progress steer")
   }
   debug_assert(owner.progress_reminded.get("s1") == Some(1000000L + 11L * min), "reminded timestamp recorded")
+  debug_assert(handle_turn_written(db, owner, "s1", "t1", 1000000L + 11L * min + 1L).is_ok(), "ack active progress direct written")
+  let _ = handle_turn_read(db, owner, "s1", "t1")
 
   // Tool end 5 minutes later does not repeat within the 10-minute interval.
   active_progress_live(db, owner, "s1", fn() -> String { "w1" }, start_ev("c3"), 1000000L + 15L * min)
@@ -136,6 +140,7 @@ test "active_progress_live reads nothing for streamed text, idle sessions or arc
     turn: "t_live",
     thread_id: 0L,
     trigger_ts: "", opening: false,
+    direct_ack: 0,
   })
   // Streamed text during an active turn is dropped before it is parsed (no tracking state is made for it).
   for i = 0; i < 50; i = i + 1 { active_progress_live(db, owner, "s1", home, delta, 1000000L + 12L * min) }
@@ -165,4 +170,92 @@ test "active_progress_live reads nothing for streamed text, idle sessions or arc
   }
   debug_assert(homes[0] == 1, "home read exactly once, right before the reminder")
   db.close()
+}
+
+test "progress posts: a disabled or early reminder never reads message history" {
+  let db = silent_db()
+  let mut history = 0
+  let mut prefs = 0
+  db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    if sql.contains("entries") || sql.contains("progress_last_post") { history += 1 }
+    if sql.contains("progress_prefs") { prefs += 1 }
+  }))
+  debug_assert(silent_progress(db, "s1", "w1", 300999L, 0L).is_none(), "one ms below floor")
+  debug_assert(silent_progress(db, "s1", "w1", 901000L, 601001L).is_none(), "recent reminder")
+  debug_assert(prefs == 0 && history == 0, "floor before preferences")
+  debug_assert(active_progress(db, "s1", "w1", 901000L, 0L).is_none(), "off by default")
+  debug_assert(silent_progress(db, "s1", "w1", 600999L, 0L).is_none(), "one ms below default")
+  debug_assert(silent_progress(db, "s1", "w1", 901000L, 301001L).is_none(), "spacing one ms short")
+  debug_assert(prefs == 3 && history == 0, "preferences before history")
+  db.set_query_observer(None)
+  debug_assert(silent_progress(db, "s1", "w1", 901000L, 301000L) == Some(silent_progress_words(15L, "require")), "spacing equal, words count from turn")
+  ap_exec(db, "INSERT INTO progress_prefs(ws,sub,email,json) VALUES('w1','lin','lin@example.com','{\"minutes\":5,\"strength\":\"remind\",\"rev\":1,\"at\":0,\"duringTurn\":true}')")
+  debug_assert(active_progress(db, "s1", "w1", 301000L, 301001L) == Some(silent_progress_words(5L, "remind", active=true)), "floor equal and future reminder")
+  debug_assert(silent_progress(db, "s1", "w1", 301000L, -1L) == Some(silent_progress_words(5L, "remind")), "negative reminder")
+  ap_exec(db, "UPDATE turns SET started_at=901001 WHERE id='t0'")
+  debug_assert(active_progress(db, "s1", "w1", 901000L, 0L).is_none(), "future turn")
+  db.close()
+}
+
+test "progress posts: one key lookup for a present or missing author" {
+  let db = silent_db()
+  ap_exec(db, "CREATE INDEX entries_agent_at ON entries(thread,at) WHERE kind='message' AND author_kind='agent'")
+  ap_exec(db, "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES(1,1,'message','agent','s1',1000)")
+  let args = [base_codec::json_str("s1")]
+  let plan = uc_plan(db, PROGRESS_POSTED_SQL, args)
+  debug_assert(plan.contains("SEARCH progress_last_post USING PRIMARY KEY (author=?)"), plan)
+  debug_assert(!plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"), plan)
+  let baseline = "SELECT MAX(at) AS at FROM entries WHERE author_kind='agent' AND author=?1 AND kind='message'"
+  let measure = fn(sql : String, key : String) -> Int {
+    let mut cost = 0
+    db.set_query_observer(Some(fn(q : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+      if q == sql { cost += vm }
+    }))
+    let at = match db.first(sql, [base_codec::json_str(key)]) {
+      Ok(Some(r)) => sql_db::row_val(r, "at")
+      Ok(None) => base_codec::Json::Null
+      Err(e) => panic(e.message)
+    }
+    db.set_query_observer(None)
+    debug_assert(match at { Num(n, _) => key == "s1" && n == 1000.0; Null => key == "missing"; _ => false }, "same answer")
+    debug_assert(cost > 0, "metered lookup")
+    cost
+  }
+  let before : Array[Int] = []
+  let after : Array[Int] = []
+  for count in [512, 3584] {
+    ap_exec(db, "WITH RECURSIVE i(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM i WHERE x<" + count.to_string() + ") " +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,at) SELECT " + count.to_string() + ",x,'message','agent','other',x FROM i")
+    for key in ["s1", "missing"] {
+      before.push(measure(baseline, key))
+      after.push(measure(PROGRESS_POSTED_SQL, key))
+    }
+  }
+  for i in 0..<2 {
+    debug_assert(before[i+2] > before[i] * 4, "old query walks unrelated messages")
+    debug_assert(after[i+2] == after[i] && after[i] < before[i], "unrelated messages add no steps")
+  }
+  db.close()
+}
+
+test "progress posts: remember one committed post time across threads and restarts without copying history" {
+  let dir = uc_tmp_dir("progress")
+  let path = dir + "/stillfail.db"
+  let db = uc_open(path)
+  let insert = "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES"
+  ap_exec(db, insert + "(1,1,'message','agent','s1',900000)")
+  debug_assert(read_indexes(db).is_ok(), "install on an existing store")
+  debug_assert(uc_i64(db, "SELECT COUNT(*) AS n FROM progress_last_post") == 0L, "no backfill")
+  ap_exec(db, insert + "(1,2,'message','agent','s1',200000),(2,1,'message','agent','s1',400000),(1,3,'message','agent','s1',300000)," +
+    "(2,2,'message','person','s1',800000),(2,3,'notice','agent','s1',800000)")
+  ap_exec(db, "BEGIN; " + insert + "(3,1,'message','agent','s1',700000); ROLLBACK")
+  ap_exec(db, "DELETE FROM entries WHERE thread=2 AND n=1")
+  db.close()
+  let reopened = uc_open(path)
+  debug_assert(uc_i64(reopened, "SELECT COUNT(*) AS n FROM progress_last_post") == 1L, "one row per author")
+  debug_assert(uc_i64(reopened, "SELECT at AS n FROM progress_last_post WHERE author='s1'") == 400000L, "latest committed post")
+  debug_assert(silent_progress(reopened, "s1", "w1", 999999L, 0L).is_none(), "post alone resets silence")
+  debug_assert(silent_progress(reopened, "s1", "w1", 1000000L, 0L) == Some(silent_progress_words(10L, "require")), "due without a turn")
+  reopened.close()
+  uc_rm_rf(dir)
 }

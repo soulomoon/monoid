@@ -43,8 +43,10 @@ export interface StationMembershipItem {
 export interface StationMembershipsEntry { id: string; workspaces: StationMembershipItem[] }
 /** rev: the version of what the view says alike to every member (directory.ts `#told`), once a change was told so. */
 export interface WorkspaceL4es { url: string; org_id: number; org_name: string; token_prefix: string; updated_at: number }
+/** A station still.fail runs for the workspace at its connected provider (directory/l4es.ts): `station` once it enrolled. */
+export interface ManagedStationView { id: string; provider: "l4es"; name: string; size: "standard" | "large"; station?: string; /** A create went wrong and what it may have made at L4ES is not deleted yet: delete it again. */ failed?: true; created_at: number }
 
-export interface WorkspaceView { l4es?: WorkspaceL4es; rev?: number; id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; members: MemberView[]; stations: StationView[]; /** Absent with none (and from a cloud before them). */ rigs?: RigView[]; /** Manager-only, computed live on GET alone (never in mutation responses or pushed events): workspaces each shared station/rig in this workspace belongs to, with each workspace's owners. */ station_memberships?: StationMembershipsEntry[]; invitations: InvitationView[]; added: AddedView[]; relays?: string[]; ways_off?: string[]; /** Every way, on or off (setWay). */ ways?: WayView[]; lock?: LockHead | null; /** In security mode now: a lock not turned off. */ locked?: true; lock_requests?: number }
+export interface WorkspaceView { l4es?: WorkspaceL4es; /** Absent with none. */ managed?: ManagedStationView[]; rev?: number; id: string; name: string; emoji?: string; icon?: string; role: Role; created_at: number; members: MemberView[]; stations: StationView[]; /** Absent with none (and from a cloud before them). */ rigs?: RigView[]; /** Manager-only, computed live on GET alone (never in mutation responses or pushed events): workspaces each shared station/rig in this workspace belongs to, with each workspace's owners. */ station_memberships?: StationMembershipsEntry[]; invitations: InvitationView[]; added: AddedView[]; relays?: string[]; ways_off?: string[]; /** Every way, on or off (setWay). */ ways?: WayView[]; lock?: LockHead | null; /** In security mode now: a lock not turned off. */ locked?: true; lock_requests?: number }
 
 /** How far the workspace's lock goes as the cloud keeps it: null, none. */
 export interface LockHead { seq: number; hash: string; genesis: string }
@@ -178,7 +180,7 @@ export type StationEvent =
  */
 export type Admission = "admin" | "code" | "granted" | "invitation" | "early" | "free" | "referral";
 /** Which plan an account, or a workspace (its creator's), is on (directory.ts PLANS). */
-export type PlanName = "free" | "standard" | "admin";
+export type PlanName = "free" | "standard" | "beta" | "admin";
 export interface AdminUser extends UserView {
   created_at: number;
   /** When they last signed in or opened still.fail (its events socket); null before this was recorded. */
@@ -190,7 +192,8 @@ export interface AdminUser extends UserView {
   beta?: boolean;
   /** Whether they are on the standard plan (create up to 5 workspaces of 5 people); `creator`: kept it by having made one (before the free plan). Missing from a cloud from before. */
   may_create?: boolean;
-  /** may_create as a plan. Missing from a cloud from before; creator is false from the free plan on. */
+  /** Its plan, as what it makes is capped by (accountCaps): `beta` while let into the test channel, else may_create as
+   * a plan. Missing from a cloud from before; creator is false from the free plan on. */
   plan?: PlanName;
   creator?: boolean;
   /** Blocked by the admin from the console. Missing from a cloud from before. */

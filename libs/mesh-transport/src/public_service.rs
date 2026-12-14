@@ -2,7 +2,7 @@
 //! one opaque scope with the caller's own descriptor, never its member roster.
 //! The resulting neighbor endpoint carries packets independently of cloud APIs.
 use crate::{announcement::{Descriptor, bounded_address}, identity::{Binding,neighbor_secret}, routing::{Node,Scope}, runtime::{Runtime,Peer,ALPN}, policy::TransitPolicy};
-use iroh::{Endpoint,EndpointId,RelayMode,RelayUrl,SecretKey,Watcher,endpoint::{Connection,presets::Minimal}};
+use iroh::{Endpoint,EndpointId,RelayMode,RelayUrl,SecretKey,Watcher,endpoint::Connection};
 use std::{collections::BTreeMap,sync::Arc,time::Duration};
 use tokio::{sync::Mutex,time::timeout};
 mod backbone;
@@ -98,7 +98,7 @@ impl Scopes {
         if !state.scopes.contains_key(&lane) {
             if state.scopes.len()>=32 { return Err("public scope capacity".into()); }
             let allowed=policy.underlay(&self.relays);
-            let endpoint=Endpoint::builder(Minimal).secret_key(neighbor_secret(&self.key,scope,lane.1)).alpns(vec![ALPN.to_vec()])
+            let endpoint=crate::pq_endpoint_builder().secret_key(neighbor_secret(&self.key,scope,lane.1)).alpns(vec![ALPN.to_vec()])
                 .relay_allowlist(allowed.clone()).relay_mode(if allowed.is_empty(){RelayMode::Disabled}else{RelayMode::custom(allowed.clone())})
                 .bind().await.map_err(|e|e.to_string())?;
             let own=Binding::sign(&self.key,scope,lane.1,self.generation,true);

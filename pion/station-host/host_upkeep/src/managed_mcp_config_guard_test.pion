@@ -1,0 +1,407 @@
+// Deterministic tests guarding ManagedMcp against unreadable, malformed, or non-object config.json
+// across reconcile, view, reload, cold-start catalog preservation, normal removal, and recovery.
+
+import "base_codec"
+import "station_sys"
+import "station_tools"
+
+fn mcpg_tmp(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/stillfail-mcp-cfg-guard-" + tag + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir " + dir)
+  dir
+}
+
+fn mcpg_cleanup(dir : String) -> Unit {
+  let _ = station_sys::unlink(dir + "/config.json")
+  let _ = station_sys::rmdir(dir + "/config.json")
+  let _ = station_sys::unlink(dir + "/mcp-catalog.json")
+  let _ = station_sys::rmdir(dir)
+}
+
+// Mirrors `config_of(w, data)` (`read_json` + `parse_config_object`) on a real temp directory.
+fn mcpg_read_config(data : String) -> Result[base_codec::Json, String] {
+  let path = data + "/config.json"
+  let raw_res = if station_sys::lstat_raw(path).is_none() {
+    Ok(base_codec::json_obj([]))
+  } else {
+    match station_sys::read_file_strict(path) {
+      Ok(b) => match base_codec::json_parse(b.to_string()) { Ok(j) => Ok(j); Err(_) => Err("invalid " + path) }
+      Err(_) => Err("cannot read " + path)
+    }
+  }
+  parse_config_object(path, raw_res)
+}
+
+fn mcpg_reconcile(m : ManagedMcp) -> Int {
+  let mut connects = 0
+  m.reconcile_with(
+    mcpg_read_config(m.data),
+    fn(slot : Slot) -> Slot {
+      connects += 1
+      Slot::{ ..slot, gen: slot.gen + 1, status: "connecting" }
+    },
+    fn(_closing : Array[HttpMcp]) -> Unit { () },
+  )
+  connects
+}
+
+fn mcpg_make_slot(
+  name : String,
+  cfg : station_tools::ManagedServerConfig,
+  status : String,
+  tools_raw : String,
+  gen : Int,
+  stdio : Option[Channel[StdioAsk]],
+) -> Slot {
+  Slot::{
+    name: name,
+    cfg_raw: base_codec::json_stringify(station_tools::server_config_to_json(cfg)),
+    workspace: None,
+    enabled: cfg.enabled,
+    shared: cfg.shared,
+    key: config_key(cfg),
+    status: status,
+    tools_raw: tools_raw,
+    tools_truncated: false,
+    error: None,
+    failures: 0,
+    connected_at: 1000L,
+    gen: gen,
+    retry_at: 0L,
+    stdio: stdio,
+    http: None,
+    sse: None,
+  }
+}
+
+fn mcpg_catalog_text(dir : String) -> String {
+  match station_sys::read_file_strict(dir + "/mcp-catalog.json") {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+}
+
+test "managed-mcp(config-guard): unreadable, broken, or non-object config.json preserves static slots, tools, snapshots, and blocks dynamic hijack while allowing non-colliding dynamics" {
+  let tmp = mcpg_tmp("preserve")
+  let m = snap_manager(tmp)
+
+  let alpha_cfg = station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Stdio,
+    command: "/usr/bin/env",
+    args: ["node", "alpha.js"],
+    env: [("API_KEY", "supersecret-alpha-key")],
+    url: "",
+    headers: [],
+    enabled: true,
+    shared: true,
+    managed: false,
+    auth: "",
+    auth_scope: "",
+  }
+  let beta_cfg = station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Http,
+    command: "",
+    args: [],
+    env: [],
+    url: "https://mcp.example.com/beta",
+    headers: [("Authorization", "Bearer secret-beta-token")],
+    enabled: false,
+    shared: false,
+    managed: true,
+    auth: "bearer",
+    auth_scope: "read",
+  }
+  let alpha_tools = "[{\"name\":\"search\",\"description\":\"Search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]"
+  let probe : Channel[StdioAsk] = Channel::new(4)
+
+  let held = m.slots.lock()
+  held.set("alpha", mcpg_make_slot("alpha", alpha_cfg, "ready", alpha_tools, 7, Some(probe)))
+  held.set("beta", mcpg_make_slot("beta", beta_cfg, "disabled", "[]", 2, None))
+  m.slots.unlock()
+  m.save_local_snapshot("alpha", alpha_tools, false)
+  debug_assert(mcpg_catalog_text(tmp).contains("\"alpha\"") && mcpg_catalog_text(tmp).contains("\"search\""), "catalog persisted before fault")
+
+  // Register a same-name dynamic server ("alpha") and a non-colliding dynamic server ("dyn-ok").
+  m.set_dynamic("comma:c1", "alpha", Some("ws-1"), mcpd_cfg(true))
+  m.set_dynamic("comma:c2", "dyn-ok", Some("ws-1"), mcpd_cfg(true))
+
+  // Trigger reconcile against broken JSON, non-object JSON ("null"), and unreadable directory-at-path.
+  let bad_payloads = ["{broken", "null", "[]", "\"str\""]
+  for i in 0..<bad_payloads.length() {
+    debug_assert(station_sys::write_file_atomic(tmp + "/config.json", bad_payloads[i].to_bytes()), "write bad config " + bad_payloads[i])
+    let connects = mcpg_reconcile(m)
+    if i == 0 {
+      debug_assert(connects == 1, "only non-colliding dyn-ok connects on first reconcile, got " + connects.to_string())
+    } else {
+      debug_assert(connects == 0, "no reconnects on repeated bad config, got " + connects.to_string())
+    }
+
+    // Zero Close on alpha's stdio channel; alpha and beta untouched; same-name dynamic blocked; dyn-ok active.
+    debug_assert(probe.try_recv().is_err(), "no StdioAsk::Close on bad config " + bad_payloads[i])
+    let h = m.slots.lock()
+    let a = match h.get("alpha") { Some(s) => s; None => panic("alpha dropped on " + bad_payloads[i]) }
+    let b = match h.get("beta") { Some(s) => s; None => panic("beta dropped on " + bad_payloads[i]) }
+    let d = match h.get("dyn-ok") { Some(s) => s; None => panic("dyn-ok missing on " + bad_payloads[i]) }
+    let slot_count = h.length()
+    m.slots.unlock()
+    debug_assert(slot_count == 3, "exactly alpha, beta, dyn-ok")
+    debug_assert(a.workspace is None && a.gen == 7 && a.status == "ready" && a.tools_raw == alpha_tools && a.stdio.is_some(), "alpha intact (not hijacked by dynamic)")
+    debug_assert(b.workspace is None && b.gen == 2 && b.status == "disabled" && !b.enabled, "beta disabled intact")
+    debug_assert(d.workspace == Some("ws-1"), "dyn-ok workspace-scoped")
+
+    let sn = m.local_snapshots.lock()
+    let kept_snap = sn.get("alpha").unwrap_or(("", false)).0
+    m.local_snapshots.unlock()
+    debug_assert(kept_snap == alpha_tools, "local_snapshots preserved on " + bad_payloads[i])
+    debug_assert(mcpg_catalog_text(tmp).contains("\"alpha\"") && mcpg_catalog_text(tmp).contains("\"search\""), "mcp-catalog.json preserved on " + bad_payloads[i])
+  }
+
+  // Also test unreadable path (directory in place of config.json, works even under root).
+  let _ = station_sys::unlink(tmp + "/config.json")
+  debug_assert(station_sys::mkdir_p(tmp + "/config.json"), "mkdir config.json unreadable")
+  // Clearing non-colliding dynamic server while config.json is unreadable still removes dyn-ok cleanly.
+  m.clear_dynamic("comma:c2")
+  debug_assert(mcpg_reconcile(m) == 0, "no reconnects when clearing dyn-ok under unreadable config")
+  debug_assert(probe.try_recv().is_err(), "alpha still never receives Close")
+  let h2 = m.slots.lock()
+  debug_assert(h2.length() == 2 && h2.contains("alpha") && h2.contains("beta") && !h2.contains("dyn-ok"), "dyn-ok removed while static alpha+beta preserved")
+  m.slots.unlock()
+  debug_assert(mcpg_catalog_text(tmp).contains("\"alpha\""), "catalog still intact after unreadable dir")
+  mcpg_cleanup(tmp)
+}
+
+test "managed-mcp(config-guard): cold start with empty slots and loaded catalog preserves local_snapshots on unreadable config.json" {
+  let tmp = mcpg_tmp("cold")
+  let tools = "[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]"
+  let m1 = snap_manager(tmp)
+  m1.save_local_snapshot("persisted-srv", tools, false)
+  debug_assert(mcpg_catalog_text(tmp).contains("\"persisted-srv\""), "disk catalog seeded")
+
+  // Cold-start manager: slots empty, load_catalog() loads local_snapshots from disk.
+  let m2 = snap_manager(tmp)
+  m2.load_catalog()
+  debug_assert(station_sys::write_file_atomic(tmp + "/config.json", "{broken".to_bytes()), "write broken config")
+  debug_assert(mcpg_reconcile(m2) == 0, "no connects on broken cold config")
+  let sn1 = m2.local_snapshots.lock()
+  let got1 = sn1.get("persisted-srv").unwrap_or(("", false)).0
+  m2.local_snapshots.unlock()
+  debug_assert(got1 == tools, "cold-start local_snapshots preserved on broken JSON")
+  debug_assert(mcpg_catalog_text(tmp).contains("\"persisted-srv\""), "cold-start disk catalog preserved on broken JSON")
+
+  // Non-object JSON ("null") also preserves cold-start snapshots.
+  debug_assert(station_sys::write_file_atomic(tmp + "/config.json", "null".to_bytes()), "write null config")
+  debug_assert(mcpg_reconcile(m2) == 0, "no connects on null cold config")
+  let sn2 = m2.local_snapshots.lock()
+  let got2 = sn2.get("persisted-srv").unwrap_or(("", false)).0
+  m2.local_snapshots.unlock()
+  debug_assert(got2 == tools, "cold-start local_snapshots preserved on null JSON")
+  debug_assert(mcpg_catalog_text(tmp).contains("\"persisted-srv\""), "cold-start disk catalog preserved on null JSON")
+  mcpg_cleanup(tmp)
+}
+
+test "managed-mcp(config-guard): view and reload preserve held static servers when config.json is unreadable" {
+  let tmp = mcpg_tmp("view-reload")
+  let m = snap_manager(tmp)
+  let alpha_cfg = station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Stdio,
+    command: "/usr/bin/env",
+    args: ["node", "alpha.js"],
+    env: [("TOKEN", "supersecret-value-12345")],
+    url: "",
+    headers: [],
+    enabled: true,
+    shared: false,
+    managed: false,
+    auth: "",
+    auth_scope: "",
+  }
+  let beta_cfg = station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Http,
+    command: "",
+    args: [],
+    env: [],
+    url: "https://u:p@mcp.example.com/beta",
+    headers: [("Authorization", "Bearer supersecret-header-67890")],
+    enabled: false,
+    shared: false,
+    managed: false,
+    auth: "",
+    auth_scope: "",
+  }
+  let held = m.slots.lock()
+  held.set("alpha", mcpg_make_slot("alpha", alpha_cfg, "ready", "[]", 4, None))
+  held.set("beta", mcpg_make_slot("beta", beta_cfg, "disabled", "[]", 1, None))
+  m.slots.unlock()
+
+  debug_assert(station_sys::write_file_atomic(tmp + "/config.json", "{broken".to_bytes()), "write broken config")
+  let bad_res = mcpg_read_config(tmp)
+  debug_assert(bad_res is Err(_), "broken config yields Err")
+
+  // view shows both held static servers masked (no raw secret leaked).
+  let (view_cfg, config_ok) = m.static_config_from(bad_res)
+  debug_assert(!config_ok && view_cfg.length() == 2, "fallback to 2 held static configs")
+  let view = m.view_of(view_cfg)
+  debug_assert(view.length() == 2, "view returns both static servers")
+  let v0 = base_codec::json_stringify(view[0])
+  let v1 = base_codec::json_stringify(view[1])
+  debug_assert(v0.contains("\"name\":\"alpha\"") && v0.contains("\"status\":\"ready\"") && !v0.contains("supersecret-value-12345"), "alpha masked view: " + v0)
+  debug_assert(v1.contains("\"name\":\"beta\"") && v1.contains("\"status\":\"disabled\"") && !v1.contains("supersecret-header-67890") && !v1.contains("u:p@"), "beta masked view: " + v1)
+
+  // reload marks enabled held static slot "connecting" without tearing down or touching disabled slot.
+  m.reload_with(bad_res, "alpha")
+  let h = m.slots.lock()
+  let a_status = match h.get("alpha") { Some(s) => s.status; None => "" }
+  let b_status = match h.get("beta") { Some(s) => s.status; None => "" }
+  m.slots.unlock()
+  debug_assert(a_status == "connecting", "alpha marked connecting on reload: " + a_status)
+  debug_assert(b_status == "disabled", "beta remains disabled on reload: " + b_status)
+  match m.input.try_recv() {
+    Ok(Some(McpTold::Reload(n))) => debug_assert(n == "alpha", "Reload(\"alpha\") queued")
+    _ => panic("expected McpTold::Reload(\"alpha\")")
+  }
+  mcpg_cleanup(tmp)
+}
+
+test "managed-mcp(config-guard): missing config.json or valid empty {} tears down removed static slots and clears snapshots" {
+  let tmp = mcpg_tmp("remove")
+  let m = snap_manager(tmp)
+  let tools = "[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]"
+  let alpha_cfg = station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Stdio,
+    command: "/usr/bin/env",
+    args: ["node", "alpha.js"],
+    env: [],
+    url: "",
+    headers: [],
+    enabled: true,
+    shared: false,
+    managed: false,
+    auth: "",
+    auth_scope: "",
+  }
+
+  // Case A: config.json absent (!fs_exists) -> normal teardown + snapshot clear.
+  let probe1 : Channel[StdioAsk] = Channel::new(4)
+  let h1 = m.slots.lock()
+  h1.set("alpha", mcpg_make_slot("alpha", alpha_cfg, "ready", tools, 3, Some(probe1)))
+  m.slots.unlock()
+  m.save_local_snapshot("alpha", tools, false)
+  let _ = station_sys::unlink(tmp + "/config.json")
+  debug_assert(mcpg_reconcile(m) == 0, "no connects when config.json missing")
+  match probe1.try_recv() {
+    Ok(Some(StdioAsk::Close)) => ()
+    _ => panic("expected StdioAsk::Close when config.json deleted")
+  }
+  let h1_after = m.slots.lock()
+  debug_assert(h1_after.length() == 0, "slots cleared when config.json missing")
+  m.slots.unlock()
+  let sn1 = m.local_snapshots.lock()
+  debug_assert(sn1.length() == 0, "local_snapshots cleared when config.json missing")
+  m.local_snapshots.unlock()
+  debug_assert(!mcpg_catalog_text(tmp).contains("\"alpha\""), "disk catalog cleared when config.json missing")
+
+  // Case B: valid empty {} and {"mcpServers":{}} -> normal teardown + snapshot clear.
+  for empty_cfg in ["{}", "{\"mcpServers\":{}}"] {
+    let probe2 : Channel[StdioAsk] = Channel::new(4)
+    let h2 = m.slots.lock()
+    h2.set("alpha", mcpg_make_slot("alpha", alpha_cfg, "ready", tools, 4, Some(probe2)))
+    m.slots.unlock()
+    m.save_local_snapshot("alpha", tools, false)
+    debug_assert(station_sys::write_file_atomic(tmp + "/config.json", empty_cfg.to_bytes()), "write " + empty_cfg)
+    debug_assert(mcpg_reconcile(m) == 0, "no connects on " + empty_cfg)
+    match probe2.try_recv() {
+      Ok(Some(StdioAsk::Close)) => ()
+      _ => panic("expected StdioAsk::Close on " + empty_cfg)
+    }
+    let h2_after = m.slots.lock()
+    debug_assert(h2_after.length() == 0, "slots cleared on " + empty_cfg)
+    m.slots.unlock()
+    let sn2 = m.local_snapshots.lock()
+    debug_assert(sn2.length() == 0, "local_snapshots cleared on " + empty_cfg)
+    m.local_snapshots.unlock()
+    debug_assert(!mcpg_catalog_text(tmp).contains("\"alpha\""), "disk catalog cleared on " + empty_cfg)
+  }
+  mcpg_cleanup(tmp)
+}
+
+test "managed-mcp(config-guard): recovery applies updated config.json and Slot::cfg round-trips config_key identically across Stdio, Http, and Sse" {
+  let tmp = mcpg_tmp("recover")
+  let m = snap_manager(tmp)
+  let tools = "[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]"
+
+  // Verify Slot::cfg() -> config_key round-trip across Stdio, Http, and Sse with full option coverage.
+  let roundtrip_raw = mcp_json(
+    "{\"mcpServers\":{\"rt-stdio\":{\"command\":\"/usr/bin/env\",\"args\":[\"node\",\"srv.js\",\"--port\",\"9\"],\"env\":{\"B\":\"2\",\"A\":\"1\"},\"enabled\":false,\"shared\":true},\"rt-http\":{\"type\":\"http\",\"url\":\"https://mcp.example.com/http\",\"headers\":{\"X-B\":\"2\",\"X-A\":\"1\"},\"auth\":\"station_ed25519\",\"authScope\":\"repo:read\",\"managed\":true,\"shared\":true},\"rt-sse\":{\"type\":\"sse\",\"url\":\"https://mcp.example.com/sse\",\"headers\":{\"X-Token\":\"tok\"},\"auth\":\"bearer\",\"authScope\":\"ops\",\"managed\":true,\"enabled\":false}}}",
+  )
+  let rt_entries = managed_mcp_config(roundtrip_raw)
+  debug_assert(rt_entries.length() == 3, "3 round-trip configs parsed")
+  for kv in rt_entries {
+    let (name, cfg) = kv
+    let slot = mcpg_make_slot(name, cfg, "ready", "[]", 1, None)
+    let k_orig = config_key(cfg)
+    let k_rt = config_key(slot.cfg())
+    debug_assert(k_rt == k_orig, name + " config_key mismatch: " + k_rt + " vs " + k_orig)
+  }
+
+  // Seed existing slots "old-srv" (to be removed) and "keep-srv" (to stay unchanged) + snapshots.
+  let old_cfg = station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Stdio,
+    command: "/usr/bin/env",
+    args: ["node", "old.js"],
+    env: [],
+    url: "",
+    headers: [],
+    enabled: true,
+    shared: false,
+    managed: false,
+    auth: "",
+    auth_scope: "",
+  }
+  let keep_cfg = station_tools::ManagedServerConfig::{
+    transport: station_tools::ManagedTransport::Http,
+    command: "",
+    args: [],
+    env: [],
+    url: "https://mcp.example.com/keep",
+    headers: [("X-Key", "val")],
+    enabled: true,
+    shared: true,
+    managed: true,
+    auth: "bearer",
+    auth_scope: "read",
+  }
+  let old_probe : Channel[StdioAsk] = Channel::new(4)
+  let h0 = m.slots.lock()
+  h0.set("old-srv", mcpg_make_slot("old-srv", old_cfg, "ready", tools, 5, Some(old_probe)))
+  h0.set("keep-srv", mcpg_make_slot("keep-srv", keep_cfg, "ready", tools, 3, None))
+  m.slots.unlock()
+  m.save_local_snapshot("old-srv", tools, false)
+  m.save_local_snapshot("keep-srv", tools, false)
+
+  // First unreadable -> both stay.
+  debug_assert(station_sys::write_file_atomic(tmp + "/config.json", "{broken".to_bytes()), "write broken config")
+  debug_assert(mcpg_reconcile(m) == 0, "no connects while broken")
+  debug_assert(old_probe.try_recv().is_err(), "old-srv kept while broken")
+
+  // Recover with valid config.json: keeps keep-srv, drops old-srv, adds new-srv.
+  let recovered = "{\"mcpServers\":{\"keep-srv\":{\"type\":\"http\",\"url\":\"https://mcp.example.com/keep\",\"headers\":{\"X-Key\":\"val\"},\"auth\":\"bearer\",\"authScope\":\"read\",\"managed\":true,\"shared\":true},\"new-srv\":{\"type\":\"sse\",\"url\":\"https://mcp.example.com/new\"}}}"
+  debug_assert(station_sys::write_file_atomic(tmp + "/config.json", recovered.to_bytes()), "write recovered config")
+  debug_assert(mcpg_reconcile(m) == 1, "only new-srv connects on recovery")
+  match old_probe.try_recv() {
+    Ok(Some(StdioAsk::Close)) => ()
+    _ => panic("old-srv must receive StdioAsk::Close on recovery")
+  }
+  let h1 = m.slots.lock()
+  let keep_after = match h1.get("keep-srv") { Some(s) => s; None => panic("keep-srv missing") }
+  let new_after = match h1.get("new-srv") { Some(s) => s; None => panic("new-srv missing") }
+  debug_assert(h1.length() == 2 && !h1.contains("old-srv"), "old-srv removed, keep-srv + new-srv present")
+  debug_assert(keep_after.gen == 3 && keep_after.status == "ready" && keep_after.tools_raw == tools, "keep-srv never reconnected")
+  debug_assert(new_after.gen == 1 && new_after.status == "connecting", "new-srv connected")
+  m.slots.unlock()
+  let sn = m.local_snapshots.lock()
+  debug_assert(!sn.contains("old-srv") && sn.contains("keep-srv"), "stale snapshot pruned, kept snapshot preserved")
+  m.local_snapshots.unlock()
+  let cat = mcpg_catalog_text(tmp)
+  debug_assert(!cat.contains("\"old-srv\"") && cat.contains("\"keep-srv\""), "disk catalog updated on recovery: " + cat)
+  mcpg_cleanup(tmp)
+}

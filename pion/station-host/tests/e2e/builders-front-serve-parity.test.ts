@@ -273,7 +273,7 @@ test("subprocess(reader-serve): full --serve golden matrix matches station/test/
     for (let i = 0; i < 12; i++) {
       db.prepare("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at) VALUES (?,?,'message',?,'person','Alice@Example.com',?,?)").run(thread, i + 1, `${10 + i}.000001`, `msg ${i} ${"payload ".repeat(20)}`, (i + 1) * 10);
     }
-    db.prepare("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at, agent_identity) VALUES (?,?,'message','99.000001','agent','s0','agent asks',999,?)").run(thread, agentN, JSON.stringify({ runtime: "claude", model: null, effort: null }));
+    db.prepare("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at, agent_identity) VALUES (?,?,'message','99.000001','agent','s0','agent asks',999,?)").run(thread, agentN, JSON.stringify({ model: null, effort: null, runtime: "claude" }));
     db.prepare("INSERT INTO entries(thread, n, kind, ts, author_kind, author, text, at, card, options) VALUES (?,?,'message','100.000001','person','Alice@Example.com','legacy opt',1000,NULL,?)").run(thread, loneOptN, '{"items":["bad\\ud800opt"]}');
 
     slackThread = Number(db.prepare("INSERT INTO threads(surface, channel, thread_ts, title, created_by, created_at) VALUES ('slack','C1','1.0','Slack',NULL,?)").run(now).lastInsertRowid);

@@ -14,7 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { loadAddon, type Connection } from "../../../../station/src/mesh/endpoint.ts";
 import { adminCall, LineReader, makeGrantKeysAndSigner, openAdminConn, writeLine } from "./member-door.ts";
-import { binOf, fresh, given, launch, plane, readJson, setupRetireHarness, skip, stationDir } from "./fault-replica-retire-harness.ts";
+import { binOf, fresh, given, launch, plane, readJson, setupRetireHarness, skip, stationDir, toldAgent } from "./fault-replica-retire-harness.ts";
 
 setupRetireHarness();
 
@@ -41,7 +41,8 @@ test("the plain library: cards for an agent's asks, decided by their owner, the 
   const p = await plane(() => ({ workspace: "w1", workspace_name: "Team", name: "a", peers, grant_keys: grantKeys }));
   mkdirSync(join(a.data, "mesh"), { recursive: true });
   writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ origin: p.origin, station: a.id, relay_url: "", relay_urls: [], revocations: [], workspace: "w1", workspace_name: "Team", name: "a", peers, grant_keys: grantKeys }));
-  const sa = await launch(a.data, a.app, { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
+  const out = fresh("out");
+  const sa = await launch(a.data, a.app, { PATH: binOf("a-reply"), FAKE_OUT: out, FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
   const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
   const device = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
   const other = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
@@ -68,7 +69,9 @@ test("the plain library: cards for an agent's asks, decided by their owner, the 
       return row;
     };
     const closed = (thread: number, n: number) => { const d = db(); const r = d.prepare("SELECT 1 AS x FROM closed_cards WHERE thread = ? AND n = ?").get(thread, n); d.close(); return r !== undefined; };
-    const told = (like: string) => { const d = db(); const r = d.prepare("SELECT text FROM entries WHERE author_kind = 'station' AND text LIKE ? ORDER BY n DESC LIMIT 1").get(like) as { text: string } | undefined; d.close(); return r?.text; };
+    // (the agent told as a station notice, secrets.ts `#settle`: hub.notify; never an entry of its chat)
+    const told = (starts: string) => toldAgent(out, new RegExp(`^${starts}`));
+    const inChat = (starts: string) => { const d = db(); const r = d.prepare("SELECT COUNT(*) AS n FROM entries WHERE author_kind = 'station' AND text LIKE ?").get(`${starts}%`) as { n: number }; d.close(); return r.n; };
     const requestOf = (text: string) => /request (r_[0-9A-Z]+)/.exec(text)![1]!;
 
     // (the owner's device follows the station: each card shown as it is posted and as it stops waiting)
@@ -92,7 +95,8 @@ test("the plain library: cards for an agent's asks, decided by their owner, the 
     assert.ok(closed(saveCard.thread, saveCard.n), "its card no longer waits");
     await given("its card told to the device as it was posted", () => threadEvents().some((e) => e.id === saveCard.thread && e.entries.some((x: any) => x.n === saveCard.n && x.card?.vault !== undefined)), () => events.text.slice(-800));
     await given("and as it stopped waiting", () => threadEvents().some((e) => e.id === saveCard.thread && e.entries.length === 0), () => events.text.slice(-800));
-    assert.match(await given("the agent told it is kept", () => told("Kept: %"), detail), /Kept: 「GitHub」 is in lin@example\.com's vault now/);
+    assert.match(await given("the agent told it is kept", () => told("Kept: "), detail), /Kept: 「GitHub」 is in lin@example\.com's vault now/);
+    assert.equal(inChat("Kept: "), 0, "nothing in its chat");
 
     // 2. The owner's items: shown without their fields, one read whole; another's none.
     const items = await call(lin, "GET", "/vault/plain");
@@ -123,7 +127,7 @@ test("the plain library: cards for an agent's asks, decided by their owner, the 
     const grant = await call(lin, "POST", "/vault/plain/grants", { request: useId, scope: "hour" });
     assert.equal(grant.status, 200, grant.body);
     assert.ok(closed(useCard.thread, useCard.n), "the use's card no longer waits");
-    assert.match(await given("the agent told it is granted", () => told("Granted: %"), detail), new RegExp(`Granted: 「GitHub」, grant ${useId}, until \\S+\\. Run with secret_run \\{grant: "${useId}"`));
+    assert.match(await given("the agent told it is granted", () => told("Granted: "), detail), new RegExp(`Granted: 「GitHub」, grant ${useId}, until \\S+\\. Run with secret_run \\{grant: "${useId}"`));
     const reaskAfter = await mcpCall(port, token, 4, "secret_reask", { request: useId });
     assert.equal(reaskAfter.isError, true);
     assert.match(reaskAfter.content[0].text, /no longer pending \(granted\)/);

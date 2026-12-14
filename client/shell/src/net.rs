@@ -105,6 +105,29 @@ const DUPLEX_WS_INCOMING: WsBounds = WsBounds {
     ..DEFAULT_WS_BOUNDS
 };
 const WS_INCOMING_OVERFLOW: &str = "websocket incoming queue overflow";
+/// `ws.open`'s `maxFrames` range: at least one frame, at most what a Hub's outbox may hold twice over.
+const WS_MAX_FRAMES_RANGE: std::ops::RangeInclusive<u64> = 1..=4096;
+/// `ws.open`'s `maxBytes` range: one 64 KiB message at least, 64 MiB at most.
+const WS_MAX_BYTES_RANGE: std::ops::RangeInclusive<u64> = 65536..=64 * 1024 * 1024;
+
+/// A WebSocket's bounds from `ws.open`'s `maxFrames` and `maxBytes` (absent or `null`: `DEFAULT_WS_BOUNDS`), each a whole
+/// number within its range; a socket whose other side sends in bursts (a Hub's single multiplexed socket) asks for the
+/// bound its sender keeps, so a burst the sender allowed does not overflow here and close the socket.
+pub(crate) fn ws_bounds_of(a: &Value) -> Result<WsBounds, String> {
+    fn bound(a: &Value, key: &str, range: std::ops::RangeInclusive<u64>, default: usize) -> Result<usize, String> {
+        match a.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => match v.as_u64() {
+                Some(n) if range.contains(&n) => Ok(n as usize),
+                _ => Err(format!("websocket: {key} must be a whole number from {} to {}, not {v}", range.start(), range.end())),
+            },
+        }
+    }
+    Ok(WsBounds {
+        max_frames: bound(a, "maxFrames", WS_MAX_FRAMES_RANGE, DEFAULT_WS_BOUNDS.max_frames)?,
+        max_bytes: bound(a, "maxBytes", WS_MAX_BYTES_RANGE, DEFAULT_WS_BOUNDS.max_bytes)?,
+    })
+}
 
 /// Signals `SocketClose` when the last `Handle::Ws` reference is dropped (e.g. on `Shell` teardown)
 /// so the WebSocket background task always exits promptly without leaking.
@@ -322,6 +345,37 @@ impl reqwest::dns::Resolve for EntryResolver {
             Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
         })
     }
+}
+
+/// Most addresses `dns.resolve` answers, and how long it waits by default.
+const RESOLVE_ADDRS_MOST: usize = 32;
+const RESOLVE_WITHIN_MS: u64 = 5000;
+
+/// `dns.resolve`: the addresses `host` resolves to (an IP literal, bracketed or not, to itself without asking), each
+/// once, `RESOLVE_ADDRS_MOST` at most.
+async fn resolve_addrs(a: &Value) -> Result<Vec<String>, String> {
+    let host = a.get("host").and_then(Value::as_str).filter(|h| !h.is_empty() && h.len() <= 253).ok_or("dns.resolve needs a host")?;
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return Ok(vec![ip.to_string()]);
+    }
+    let within = ms_of(a, "timeoutMs").unwrap_or(std::time::Duration::from_millis(RESOLVE_WITHIN_MS));
+    // timer: a deadline on the system resolver, which may never answer
+    let found = tokio::time::timeout(within, tokio::net::lookup_host((bare, 0)))
+        .await
+        .map_err(|_| format!("{bare} did not resolve within {} ms", within.as_millis()))?
+        .map_err(err)?;
+    let mut out: Vec<String> = Vec::new();
+    for addr in found {
+        let ip = addr.ip().to_string();
+        if !out.contains(&ip) && out.len() < RESOLVE_ADDRS_MOST {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("no address for {bare}"));
+    }
+    Ok(out)
 }
 
 /// A request's cloud entry (`{"entry": {"host", "port"}}`), where it says one.
@@ -991,6 +1045,44 @@ pub(crate) async fn open_unix_routed(path: &str, head: &[u8]) -> Result<(SocketR
     }
 }
 
+/// Like `open_unix_routed`, but also requires the worker to reply with a 4-byte big-endian `expected_ack`
+/// (`PIPE_ACK`) within `ack_timeout` before the connection is considered taken. Proves the worker actually
+/// `accept()`ed and processed the header in user space rather than merely queueing in the kernel listen backlog.
+pub(crate) async fn open_unix_routed_ack(
+    path: &str,
+    head: &[u8],
+    expected_ack: u32,
+    ack_timeout: std::time::Duration,
+) -> Result<(SocketRead, SocketWrite), String> {
+    #[cfg(unix)]
+    {
+        let (read, write) = open_unix_with_backoff(path, head, UNIX_ROUTED_CONNECT_BACKOFF_MS).await?;
+        let mut ack_buf = [0u8; 4];
+        let got = {
+            let mut r = read.lock().await;
+            // timer: bounded deadline waiting for worker accept-ack so a wedged listen queue fails open
+            tokio::time::timeout(ack_timeout, r.read_exact(&mut ack_buf)).await
+        };
+        match got {
+            Ok(Ok(_)) => {
+                let magic = u32::from_be_bytes(ack_buf);
+                if magic == expected_ack {
+                    Ok((read, write))
+                } else {
+                    Err(format!("unexpected accept ack 0x{magic:08x}"))
+                }
+            }
+            Ok(Err(e)) => Err(format!("closed before accept ack: {}", err(e))),
+            Err(_) => Err(format!("accept ack timed out after {} ms", ack_timeout.as_millis())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, head, expected_ack, ack_timeout);
+        Err("Unix sockets are Unix's".into())
+    }
+}
+
 #[cfg(unix)]
 pub(crate) async fn open_unix_with_backoff(path: &str, head: &[u8], backoff_ms: &[u64]) -> Result<(SocketRead, SocketWrite), String> {
     let socket = connect_unix_with_backoff(path, backoff_ms).await?;
@@ -1190,9 +1282,10 @@ impl Inner {
     }
 
     async fn ws_open(self: &Arc<Self>, a: &Value) -> Done {
+        let bounds = ws_bounds_of(a)?;
         self.ws_open_with_bounds(
             a,
-            DEFAULT_WS_BOUNDS,
+            bounds,
             #[cfg(test)]
             None,
         )
@@ -1301,7 +1394,15 @@ impl Inner {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let incoming_bounds = if duplex { DUPLEX_WS_INCOMING } else { bounds };
+        // A duplex socket's receive side holds at least `DUPLEX_WS_INCOMING`, more where its caller asked for more.
+        let incoming_bounds = if duplex {
+            WsBounds {
+                max_frames: bounds.max_frames.max(DUPLEX_WS_INCOMING.max_frames),
+                max_bytes: bounds.max_bytes.max(DUPLEX_WS_INCOMING.max_bytes),
+            }
+        } else {
+            bounds
+        };
         let (incoming_tx, incoming) = tokio::sync::mpsc::channel::<Result<WsFrame, String>>(incoming_bounds.max_frames.max(1));
         let (outgoing, mut outgoing_rx) = tokio::sync::mpsc::channel::<WsWrite>(bounds.max_frames.max(1));
         let incoming_bytes = Arc::new(AtomicUsize::new(0));
@@ -1605,6 +1706,10 @@ impl Inner {
                 })
             }
             "ws.open" => self.ws_open(a).await,
+            // A name's addresses (`{host, timeoutMs?}` → `{addrs}`), each once, in the system resolver's order: a
+            // caller that must judge where it connects checks them and then connects to one (`fetch`'s and `ws.open`'s
+            // `entry`), so nothing resolves the name again in between.
+            "dns.resolve" => Ok(Answer::json(json!({ "addrs": resolve_addrs(a).await? }))),
             "ws.next" => {
                 let Handle::Ws { incoming, incoming_bytes, incoming_space, close, .. } = self.handle(id_of(a)?)? else { return Err("not a socket".into()) };
                 if close.is_closed() {
@@ -1961,6 +2066,20 @@ impl Inner {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn dns_resolve_answers_literals_as_they_are_and_names_once_each() {
+        assert_eq!(super::resolve_addrs(&serde_json::json!({ "host": "127.0.0.1" })).await.unwrap(), vec!["127.0.0.1"]);
+        assert_eq!(super::resolve_addrs(&serde_json::json!({ "host": "[::1]" })).await.unwrap(), vec!["::1"]);
+        assert_eq!(super::resolve_addrs(&serde_json::json!({ "host": "2001:db8::5" })).await.unwrap(), vec!["2001:db8::5"]);
+        let local = super::resolve_addrs(&serde_json::json!({ "host": "localhost" })).await.unwrap();
+        assert!(!local.is_empty() && local.iter().all(|ip| ip.parse::<std::net::IpAddr>().unwrap().is_loopback()), "{local:?}");
+        let mut seen = local.clone();
+        seen.dedup();
+        assert_eq!(seen.len(), local.len(), "each address once");
+        assert!(super::resolve_addrs(&serde_json::json!({ "host": "" })).await.is_err());
+        assert!(super::resolve_addrs(&serde_json::json!({})).await.is_err());
+    }
     use super::*;
 
     /// A told connection whose other side is gone before its shutdown (ENOTCONN on macOS) told it; any other failure

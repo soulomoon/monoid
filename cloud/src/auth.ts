@@ -144,6 +144,9 @@ export function reply(body: unknown, status = 200, headers: HeadersInit = {}): R
 }
 export const denied = () => reply({ error: "invalid_session" }, 401);
 export const limited = (seconds = 60) => reply({ error: "rate_limited" }, 429, { "retry-after": String(seconds) });
+/** The seconds left of this minute (1..60): how long an account over its requests a minute waits, its minutes being
+ * whole ones (account.ts `charge`), so its devices ask again as the next begins, not a minute after the refusal. */
+export const minuteLeft = () => 60 - (nowSeconds() % 60);
 
 export async function readText(request: Request | Response, maximum = 8192): Promise<string> {
   const reader = request.body?.getReader();

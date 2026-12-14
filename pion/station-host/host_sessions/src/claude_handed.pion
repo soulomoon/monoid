@@ -1,0 +1,606 @@
+// The token a Claude subscription's process is handed as it starts (accounts/index.ts `claudeToken` and
+// `machineToken`, `HANDED_MARGIN_MS`; agents/claude.ts `open`): its login renewed first where it lasts less than the
+// hour, under Claude Code's locks (claude_oauth.pion), the token it has given where that fails and it still lasts the
+// usual margin. A profile's own login refused renewal hands the access token kept in its file all the same, so Claude
+// Code never touches or deletes it; the machine's, refused, is not started. A turn's start waits for it as for a lent
+// login (borrow.pion `waits`/`take`): the renewal runs on the wait pool, never on the sessions actor, and comes back
+// as `Request::ClaudeHanded`; an infer job, on a pool already, asks it at once.
+//
+// Whatever is decided to start and waits for that login holds its session's place in `active` all the while, as an
+// opening run no input is steered into (counted against its account's cap, a stop ending it each round): a turn's
+// start (`wait_login_start`, its turn made) and a retry, compaction or resume kept to be asked again
+// (`park_for_login`, no turn made yet). No way of waiting for it holds no place: one whose place cannot be held is
+// not kept, but goes on as its entry does for a login not at hand.
+
+let HANDED_MARGIN_MS : Int64 = 3600000L
+
+// How long before its end a login is still handed as usable (oauth.ts `MARGIN_MS`).
+let CLAUDE_USABLE_MARGIN_MS : Int64 = 300000L
+
+// Why a start of a local Claude login waits: its login is being read on the wait pool (`claude_login`).
+// (said only here, by `take_login`, and by what parks on it: never a failure anyone reads, `claude_handed_test`)
+// What a read the wait pool did not make says (`ClaudeHandedJob::refuse`): nothing kept of it.
+let CLAUDE_LOGIN_UNREAD : String = "the Claude login was not read"
+
+let CLAUDE_LOGIN_WAITING : String = "the Claude login is being read; the chat starts once it is"
+
+// The login a local Claude subscription `profile` runs on: its credentials' directory and whether it is the machine's
+// (None: another runtime, another kind, or one lent here).
+fn local_claude_login(w : World, data : String, profile : String) -> Option[(String, Bool)] {
+  let cfg = match disk_json(w, data + "/config.json") { Ok(c) => c; Err(_) => return None }
+  let entries = match prop(cfg, "profiles") { Arr(e) => e; _ => return None }
+  for p in entries {
+    if field(p, "id") != profile { continue }
+    if field(p, "runtime") != "claude" || is_borrowed(p) || field(prop(p, "access"), "kind") != "subscription" { return None }
+    let machine = prop(p, "machine") is Bool(true)
+    return Some((if machine { claude_machine_dir(w) } else { home_of_profile(data, p) }, machine))
+  }
+  None
+}
+
+// Whether a profile's own login (its file) is due a renewal before it is handed: one that renews (a refresh token)
+// lasting less than the hour. The machine's (perhaps the Keychain's) is read on the pool, so always looked at there.
+fn claude_handed_due(dir : String, machine : Bool, now : Int64) -> Bool {
+  if machine { return true }
+  let raw = match station_sys::read_file_strict(dir + "/.credentials.json") { Ok(b) => b.to_string(); Err(_) => return false }
+  let oauth = match base_codec::json_parse(raw) { Ok(j) => prop(j, "claudeAiOauth"); Err(_) => return false }
+  if field(oauth, "refreshToken") == "" || field(oauth, "accessToken") == "" { return false }
+  match prop(oauth, "expiresAt") {
+    Num(n, _) if n == n.floor() => n.to_int64() - now <= HANDED_MARGIN_MS
+    _ => false
+  }
+}
+
+// What a process of a local Claude login is started with: its token (None: none to give) and whether it is renewed as
+// the process runs, ready; being read or renewed on the wait pool; or not to be started, in the station's words.
+pub enum ClaudeLogin {
+  LoginReady(Option[String], Bool)
+  LoginWaiting
+  LoginRefused(String)
+}
+
+// A local login as the wait pool last read it: what it gave, until when it stands (`HANDED_MARGIN_MS` before its
+// token runs out; a minute for one handed as kept or refused), under which logical login generation.
+struct HandedLogin {
+  expires : Int64
+  token : Option[String]
+  renews : Bool
+  refused : String
+  until : Int64
+  generation : Int64
+}
+
+let HANDED_FALLBACK_MS : Int64 = 60000L
+
+// The pool can read a token before renewal is due and deliver it after. Only a call to
+// claude_oauth_token_detailed counts as an attempt, even if it returns the old token.
+pub struct HandedToken {
+  token : Option[String]
+  renews : Bool
+  expires_at : Int64
+  attempted : Bool
+}
+
+// The token to hand a process of the login in `dir` (None: none to give, the process signs in by itself), whether it
+// is renewed as the process runs and when it runs out (0: not said), or why it cannot start, in the station's words.
+// One kept after its renewal was refused is handed as it is and not renewed (agents/claude.ts `open`, `renews =
+// false`): Claude Code is not told the station renews it.
+fn claude_handed_token(w : World, stop : host_runtime::CancelToken, data : String, dir : String, machine : Bool) -> Result[HandedToken, String] {
+  let expiry = fn() -> Int64 {
+    match claude_creds_read(w, stop, dir, machine) { Ok(c) => match claude_access(c) { Some((_, at)) => at; None => 0L }; Err(_) => 0L }
+  }
+  match claude_creds_read(w, stop, dir, machine) {
+    Ok(c) => match claude_access(c) {
+      Some((t, at)) if at == 0L || at - clock_now_ms(w) > HANDED_MARGIN_MS => return Ok(HandedToken::{ token: Some(t), renews: true, expires_at: at, attempted: false })
+      _ => ()
+    }
+    Err(_) => ()
+  }
+  let version = installed_claude_version(w, stop, if machine { env_get(w, "HOME").unwrap_or(dir) } else { dir })
+  match claude_oauth_token_detailed(w, stop, claude_token_url(w), dir, machine, "", version, data=data, margin=HANDED_MARGIN_MS) {
+    Ok(t) => Ok(HandedToken::{ token: Some(t), renews: true, expires_at: expiry(), attempted: true })
+    Err(e) => {
+      // (a profile's own: the access token kept handed whatever came of its renewal, agents/claude.ts `open`)
+      if !machine {
+        let renews = !(e is RenewRefused(_, _))
+        match claude_creds_read(w, stop, dir, false) {
+          Ok(c) => match claude_access(c) {
+            Some((t, at)) => return Ok(HandedToken::{ token: Some(t), renews, expires_at: at, attempted: true })
+            None => return Ok(HandedToken::{ token: None, renews: false, expires_at: 0L, attempted: true })
+          }
+          Err(_) => ()
+        }
+      }
+      Err(claude_renew_words(host_upkeep::config_lang(w, data), claude_renew_err_message(e)))
+    }
+  }
+}
+
+// The read of a local login on the wait pool, for the starts waiting on it.
+struct ClaudeHandedJob {
+  profile : String
+  generation : Int64
+  data : String
+  dir : String
+  machine : Bool
+  box : host_runtime::Mailbox[Request]
+  stop : host_runtime::CancelToken
+}
+
+fn ClaudeHandedJob::run(self : ClaudeHandedJob, w : World) -> Unit {
+  let got = claude_handed_token(w, self.stop, self.data, self.dir, self.machine)
+  if self.box.send(Request::ClaudeHanded(self.profile, self.generation, got)) { wake() }
+}
+
+// The pool refusing it: nothing read, under the generation it was asked for (`claude_read` lets go of its asking and
+// the actor's round asks it again).
+fn ClaudeHandedJob::refuse(self : ClaudeHandedJob) -> Unit {
+  if self.box.send(Request::ClaudeHanded(self.profile, self.generation, Err(CLAUDE_LOGIN_UNREAD))) { wake() }
+}
+
+// The token in a profile's own login file and when it runs out, and whether it renews (a refresh token); None for
+// none there.
+fn claude_file_login(dir : String) -> Option[(String, Int64, Bool)] {
+  let raw = match station_sys::read_file_strict(dir + "/.credentials.json") { Ok(b) => b.to_string(); Err(_) => return None }
+  let oauth = match base_codec::json_parse(raw) { Ok(j) => prop(j, "claudeAiOauth"); Err(_) => return None }
+  let token = field(oauth, "accessToken")
+  if token == "" { return None }
+  let at = match prop(oauth, "expiresAt") { Num(n, _) if n == n.floor() => n.to_int64(); _ => 0L }
+  Some((token, at, field(oauth, "refreshToken") != ""))
+}
+
+// What a process of local Claude subscription `profile` starts with (the one way every start of one asks it): what
+// the wait pool last read while it stands and the login generation is the same, else (a profile's own) its file's
+// token while it lasts the hour or renews nothing; else read (renewed where due) on the wait pool, waited for. A
+// profile's own login started while the pool is full: its file's token, its process renewing it as it runs, unless
+// that runs out under a TUI (which renews nothing itself). The machine's login is never started unread: a process
+// with none would run signed out.
+fn Borrowing::claude_login(self : Borrowing, w : World, owner : TurnOwner, profile : String, dir : String, machine : Bool, tui~ : Bool = false) -> ClaudeLogin {
+  self.claude_login_at(clock_now_ms(w), owner.failover.waits, owner.data, owner.box, owner.stop, profile, dir, machine, tui=tui)
+}
+
+// As `claude_login`, at `now`, its reads asked on `pool` (None: none to ask on, as a full one).
+fn Borrowing::claude_login_at(self : Borrowing, now : Int64, pool : Option[WaitPool], data : String, box : host_runtime::Mailbox[Request], stop : host_runtime::CancelToken, profile : String, dir : String, machine : Bool, tui~ : Bool = false) -> ClaudeLogin {
+  let generation = self.login_gens.get(profile).unwrap_or(1L)
+  let file = if machine { None } else { claude_file_login(dir) }
+  // (a profile's own file says its login: what was read stands only while the file still has that token)
+  let same_file = fn(t : Option[String]) -> Bool {
+    match (file, t) { (Some((f, _, _)), Some(x)) => f == x; (None, None) => true; _ => false }
+  }
+  match self.logins.get(profile) {
+    Some(l) if l.generation == generation && now < l.until && (machine || same_file(l.token)) => {
+      return if l.refused != "" { LoginRefused(l.refused) } else { LoginReady(l.token, l.renews) }
+    }
+    Some(_) => { let _ = self.logins.remove(profile) }
+    None => ()
+  }
+  match file {
+    // (one with no refresh token, as `claude setup-token` makes: handed as it is, never read on the pool, which could
+    // renew nothing; said renewed as it runs only while it is usable, so a token pasted anew meanwhile reaches its
+    // process (runner.pion `setup_token`), else with no such word: agents/claude.ts `open`, oauth.ts `renew` `usable`)
+    Some((t, at, false)) => return LoginReady(Some(t), at == 0L || at - now > CLAUDE_USABLE_MARGIN_MS)
+    Some((t, at, true)) if at == 0L || at - now > HANDED_MARGIN_MS => return LoginReady(Some(t), true)
+    None if !machine => return LoginReady(None, false)
+    _ => ()
+  }
+  if self.handing.get(profile) == Some(generation) { return LoginWaiting }
+  let submitted = match pool {
+    Some(p) => p.submit(Job::ClaudeHanded(ClaudeHandedJob::{ profile, generation, data, dir, machine, box, stop }))
+    None => false
+  }
+  if submitted {
+    self.handing.set(profile, generation)
+    let _ = self.unread.remove(profile)
+    return LoginWaiting
+  }
+  match file {
+    Some((t, at, _)) if !(tui && at != 0L && at <= now) => LoginReady(Some(t), true)
+    _ => {
+      self.unread.set(profile, (dir, machine))
+      LoginWaiting
+    }
+  }
+}
+
+// What the wait pool read of `profile`'s login under `generation`, kept for the starts after (none: the station
+// stopping, or a sign-in meanwhile: read again by the next start).
+// Whether it was read (false: not, the pool refusing it, or under a generation gone: what waits on it waits on).
+fn Borrowing::claude_read(self : Borrowing, profile : String, generation : Int64, got : Result[HandedToken, String], now : Int64) -> Bool {
+  if self.handing.get(profile) == Some(generation) { let _ = self.handing.remove(profile) }
+  if generation != self.login_gens.get(profile).unwrap_or(1L) { return false }
+  match got { Err(e) if e == CLAUDE_LOGIN_UNREAD => return false; _ => () }
+  let l = match got {
+    Ok(h) => {
+      let until = if h.renews && h.expires_at != 0L {
+        let due = h.expires_at - HANDED_MARGIN_MS
+        // A start that resumes at or after due must ask the pool to renew once before it backs off.
+        if due > now || !h.attempted { due } else { now + HANDED_FALLBACK_MS }
+      } else if h.renews && h.expires_at == 0L {
+        now + HANDED_MARGIN_MS
+      } else {
+        now + HANDED_FALLBACK_MS
+      }
+      HandedLogin::{ expires: h.expires_at, token: h.token, renews: h.renews, refused: "", until, generation }
+    }
+    Err(e) => HandedLogin::{ expires: 0L, token: None, renews: false, refused: e, until: now + HANDED_FALLBACK_MS, generation }
+  }
+  self.logins.set(profile, l)
+  true
+}
+
+// A Claude process's launch with no word that its token is renewed as it runs (drivers.pion's RENEWED variables).
+fn without_renewal_env(spec : station_drivers::DriverLaunchSpec) -> station_drivers::DriverLaunchSpec {
+  let env : Array[(String, String)] = []
+  for e in spec.env { if e.0 != "CLAUDE_CODE_SDK_HAS_OAUTH_REFRESH" && e.0 != "CLAUDE_CODE_ENTRYPOINT" { env.push(e) } }
+  station_drivers::DriverLaunchSpec::{ ..spec, env: env }
+}
+
+// A local Claude login read on the wait pool, told the actor (`Request::ClaudeHanded`): kept while still its login's
+// generation, and what waits on it gone on with (`read`: the starts held, what was kept), else asked again by the round
+// (`unread`, what waits on it kept); the messages held for it given either way (`deliver`). What was stopped meanwhile
+// is let go of first (`drain`: the round's own `drain_waiting_login_starts`), never gone on with.
+fn claude_handed_arrived(owner : TurnOwner, profile : String, generation : Int64, got : Result[HandedToken, String], now : Int64, drain : () -> Unit, read : () -> Unit, unread : () -> Unit, deliver : () -> Unit) -> Unit {
+  drain()
+  if owner.borrow.claude_read(profile, generation, got, now) { read() } else { unread() }
+  deliver()
+}
+
+// The local Claude login session row `row`'s process would start on now (`claude_login`, its TUI's if it is one), None
+// where its runtime or account has none of the kind (another runtime, a lent login, no local login): looked at once by
+// a delivery and handed to its start (pending_turns.pion `deliver_pending`).
+fn local_claude_login_now(w : World, owner : TurnOwner, row : Map[String,base_codec::Json]) -> Option[ClaudeLogin] {
+  let profile = text_column(row, "profile")
+  if text_column(row, "runtime") != "claude" || borrowed_profile(w, owner.data, profile) { return None }
+  match local_claude_login(w, owner.data, profile) {
+    Some((dir, machine)) => Some(owner.borrow.claude_login(w, owner, profile, dir, machine, tui=int_column(row, "tui") == 1L))
+    None => None
+  }
+}
+
+// Whether a start on `profile` waits for its local Claude login being read (not a lent one's): what asks for a
+// process meanwhile is then kept (`park`) and done as the login is read, never failed for it.
+fn local_claude_reading(w : World, owner : TurnOwner, profile : String, runtime : String) -> Bool {
+  if runtime != "claude" || borrowed_profile(w, owner.data, profile) { return false }
+  match local_claude_login(w, owner.data, profile) {
+    Some((dir, machine)) => owner.borrow.claude_login(w, owner, profile, dir, machine) is LoginWaiting
+    None => false
+  }
+}
+
+// A start on `row` whose Kimi sign-in's token is due: its renewal asked on the wait pool, off this actor, and true (the
+// start held meanwhile, `kimi_handed_arrived` going on with it). False where its key is good to give as it is, where
+// none can be made current (plan refuses it with the words to sign in again), and where no pool can take the ask (a
+// token still good is used as it is). Never a network call here: the sessions actor asks no model.
+fn kimi_waiting(w : World, owner : TurnOwner, row : Map[String,base_codec::Json]) -> Bool {
+  let profile = text_column(row, "profile")
+  let entry = profile_entry_json(w, owner.data, profile)
+  if !kimi_signed_in_profile(entry) || is_borrowed(entry) { return false }
+  let home = home_of_profile(owner.data, entry)
+  // (a sign-in renews where it signed in: the file says the origin, else its provider's, never always the domestic one)
+  let saved = match read_kimi(home) { Some(l) => l.auth_base; None => None }
+  kimi_waiting_core(owner, profile, home, kimi_auth_origin_for(w, field(prop(entry, "access"), "provider"), saved), clock_now_ms(w))
+}
+
+// `kimi_waiting`, its sign-in's home and origin given: the ask itself, what a test holds to the pool and the clock.
+fn kimi_waiting_core(owner : TurnOwner, profile : String, home : String, base : String, now : Int64) -> Bool {
+  if owner.failover.kimi_renewing.contains(profile) { return true }
+  match kimi_key_state(home, now) {
+    KimiKey::KeyDue => ()
+    _ => return false
+  }
+  // (one asked for and not made current - the network down - is not asked again at once: its start fails on the token
+  // as it is, or uses one not yet run out)
+  match owner.failover.kimi_asked.get(profile) { Some(at) if now - at < KIMI_ASK_AGAIN_MS => return false; _ => () }
+  match owner.failover.waits {
+    Some(pool) => {
+      let job = KimiHandedJob::{ profile: profile, home: home, base: base, box: owner.box, stop: owner.stop }
+      if !pool.submit(Job::KimiHanded(job)) { return false }
+      owner.failover.kimi_asked.set(profile, now)
+      owner.failover.kimi_renewing.set(profile, true)
+      true
+    }
+    None => false
+  }
+}
+
+// A start's Kimi sign-in made current on the wait pool (`kimi_waiting`): every start held for it goes on - a turn's
+// start (`resume_login_starts`), a retry, compaction or resume kept (`replay_parked`) - and reads the file as it is now.
+// One that could not be made current goes on too, failing in `plan` with the words to sign in again.
+fn kimi_handed_arrived(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : String, settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+  // Stamp the arrival time too so a slow/timed-out renewal (>KIMI_ASK_AGAIN_MS) never re-queues held starts immediately.
+  owner.failover.kimi_asked.set(profile, clock_now_ms(w))
+  kimi_handed_arrived_with(owner, profile, fn() { resume_login_starts(w, s, e, db, owner, Some(profile), settle) }, fn() { replay_parked(w, s, e, db, owner, profile) })
+}
+
+// `kimi_handed_arrived`, what goes on with a held start and what was kept given: the one arrived at, never by another.
+fn kimi_handed_arrived_with(owner : TurnOwner, profile : String, resume : () -> Unit, replay : () -> Unit) -> Unit {
+  let _ = owner.failover.kimi_renewing.remove(profile)
+  resume()
+  replay()
+}
+
+// What asked for a process while its login was being read, done as it is (`replay_parked`) by the entry that asked
+// it, anew: a retry (its session, its body), a compaction (its session, whether the context cap asked it) or a resume
+// (`ResumeFrom`). None of it is kept on disk: a station stopping drops it. A turn's start is no such thing: its turn
+// is held as an opening run meanwhile (`wait_login_start`).
+enum Parked {
+  ParkedRetry(String, String)
+  ParkedCompact(String, Bool)
+  ParkedResume(String, ResumeFrom)
+}
+
+// What `start_runner` worked out before its login (`start_runner_from_login` goes on from it).
+struct LoginStart {
+  row : Map[String,base_codec::Json]
+  key : String
+  turn : String
+  given : String
+  compact : Bool
+  prior : Array[String]
+  cmft_prepared : Option[CmftPrepared]
+  afresh_note : Option[String]
+  resume_id : String
+  plan_row : Map[String,base_codec::Json]
+  prompt : String
+  pending_long : Bool
+}
+
+// A turn's start whose local Claude login is being read: its turn held as an opening run in `active` (what its caller
+// sets on it after it is kept; the account's sessions counted with it; no input steered into it; a stop ends it as
+// stopped, `drain_waiting_login_starts`; a handover settles it as any open not yet written to), and gone on with as
+// the login is read (`resume_login_starts`). Never a turn started outside `active`.
+fn wait_login_start(e : SessionEngine, owner : TurnOwner, st : LoginStart) -> Result[Unit,String] {
+  wait_login_start_with(owner, st, fn() -> Result[Unit,String] { let _ = e.store("setRunning",[base_codec::json_str(st.key),base_codec::json_bool(true)])?; Ok(()) })
+}
+
+// `wait_login_start`, its session marked running by `set_running`.
+fn wait_login_start_with(owner : TurnOwner, st : LoginStart, set_running : () -> Result[Unit,String]) -> Result[Unit,String] {
+  match owner.active.get(st.key) {
+    Some(cur) if cur.turn == st.turn && cur.opening => ()
+    _ => {
+      let run = held_run(text_column(st.row, "profile"), st.turn, st.prior, st.given)?
+      set_running()?
+      owner.active.set(st.key, run)
+      owner.borrow.sync_local_active(owner)
+    }
+  }
+  owner.failover.login_starts.set(st.key, st)
+  Ok(())
+}
+
+// The opening run a session waiting for its login holds its place with.
+fn held_run(profile : String, turn : String, tried : Array[String], prompt : String) -> Result[Running,String] {
+  let held : host_runtime::Mailbox[String] = host_runtime::Mailbox::new(4)?
+  Ok(Running::{progress_post:false,progress_seq:0L,pending:None,tried:tried,profile:profile,prompt:prompt,steerable:false,stop:host_runtime::CancelToken::new(),turn:turn,input:held,unread:false,unread_threads:Map::new(),held:Map::new(),next_held:0,thread_id:0L,trigger_ts:"",opening:true, direct_ack: 0})
+}
+
+// What asked for a process on `profile` kept (`p`, of session `key`) while its login is read, its session's place held
+// first (`turn`: the turn a restart cut off that an auto-resume goes on with, else ""); let go of as it is asked again
+// (`replay_parked`), stopped, or handed over. Whether it was kept: a place that cannot be held keeps nothing.
+fn park_for_login(owner : TurnOwner, profile : String, key : String, turn : String, p : Parked) -> Bool {
+  park_for_login_with(owner, profile, key, turn, p, fn() -> Result[Running,String] { held_run(profile, turn, [], "") })
+}
+
+// `park_for_login`, its place made by `hold`.
+fn park_for_login_with(owner : TurnOwner, profile : String, key : String, turn : String, p : Parked, hold : () -> Result[Running,String], wait_key~ : Option[String] = None) -> Bool {
+  if !owner.active.contains(key) {
+    match hold() {
+      Ok(run) => {
+        owner.active.set(key, run)
+        owner.failover.login_holds.set(key, turn)
+        owner.borrow.sync_local_active(owner)
+      }
+      Err(_) => return false
+    }
+  }
+  owner.borrow.park(wait_key.unwrap_or(profile), p)
+  true
+}
+
+// The place session `key` held while what it kept waited for its login, let go of (its run's input by `release`).
+fn let_go_login_hold(owner : TurnOwner, key : String, release : (host_runtime::Mailbox[String]) -> Unit) -> Unit {
+  let turn = match owner.failover.login_holds.get(key) { Some(t) => t; None => return }
+  let _ = owner.failover.login_holds.remove(key)
+  match owner.active.get(key) {
+    Some(r) if r.turn == turn && r.opening && !r.steerable => {
+      let _ = owner.active.remove(key)
+      release(r.input)
+      owner.borrow.sync_local_active(owner)
+    }
+    _ => ()
+  }
+}
+
+fn parked_key(p : Parked) -> String {
+  match p {
+    ParkedRetry(key, _) => key
+    ParkedCompact(key, _) => key
+    ParkedResume(key, _) => key
+  }
+}
+
+// What session `key` kept while its login was read, let go of (a stop).
+fn Borrowing::drop_parked_of(self : Borrowing, key : String) -> Unit {
+  let kept : Array[(String,Parked)] = []
+  for p in self.parked { if parked_key(p.1) != key { kept.push(p) } }
+  self.parked.clear()
+  for p in kept { self.parked.push(p) }
+}
+
+// At a handover, each place held for what waited on a login let go of, what waited not done here: an auto-resume's turn
+// cut off is left to be resumed by hand, as its entry leaves one it cannot take up (adopt_turn.pion: its retry notice
+// bound to it); a retry, compaction or resume asked is let go of, as all that is kept for a login is (none of it is
+// kept on disk).
+fn settle_login_holds_for_handover(db : sql_db::Db, owner : TurnOwner, at : Int64, release : (host_runtime::Mailbox[String]) -> Unit) -> Unit {
+  let keys : Array[String] = []
+  for k in owner.failover.login_holds.keys() { keys.push(k) }
+  for key in keys {
+    let turn = owner.failover.login_holds.get(key).unwrap_or("")
+    owner.borrow.drop_parked_of(key)
+    let_go_login_hold(owner, key, release)
+    if turn != "" {
+      let (said, code) = cut_off_notice(failover_words_for(None, owner.data))
+      let _ = turn_notice_at(db, key, turn, said, at, bind_retry=true, notice=Some(code), owner=Some(owner))
+    }
+  }
+}
+
+// A local read wakes one profile. A loan wakes only starts whose workspace has a reply.
+// Each start checks again when it runs, as another start may just have taken the reply.
+fn ready_login_starts(owner : TurnOwner, local : Option[String]) -> Array[String] {
+  let keys : Array[String] = []
+  for k in owner.failover.login_starts.keys() {
+    let row = owner.failover.login_starts[k].row
+    let profile = text_column(row, "profile")
+    match local {
+      Some(id) => if profile == id { keys.push(k) }
+      None => if owner.borrow.lent.contains(lend_key(profile, text_column(row, "ws"))) { keys.push(k) }
+    }
+  }
+  keys
+}
+
+// The starts held for `profile`'s login, gone on with now it was read: each whose opening run is still its own and not
+// stopped, from its login on; one failing (its login refused, its launch not made) ends as a launch failing ends
+// (`settle`, as runner_copies.pion `handle_runner_ready`'s).
+fn resume_login_starts(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : Option[String], settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+  for key in ready_login_starts(owner, profile) {
+    let st = match owner.failover.login_starts.get(key) { Some(start) => start; None => continue }
+    let _ = owner.failover.login_starts.remove(key)
+    let cur = match owner.active.get(key) { Some(r) if r.turn == st.turn && r.opening => r; _ => continue }
+    if host_runtime::cancelled(cur.stop) { cur.input.release(w); settle(key, st.turn, None, TurnFailKind::Other); continue }
+    match start_runner_from_login(w, s, e, db, owner, st, None, Some(cur)) {
+      Ok(_) => ()
+      // (a sign-in that cannot be made current is a login over here: rechecked and gone on from, as on another runtime)
+      Err(err) => settle(key, st.turn, Some(err), if is_open_auth_error(err) { TurnFailKind::Auth } else { TurnFailKind::Other })
+    }
+  }
+}
+
+// The held starts stopped meanwhile, ended as stopped (`settle`), each round as the Windows launches waiting for their
+// runner are (runner_copies.pion `drain_cancelled_deferred_launches`).
+fn drain_waiting_login_starts(w : World, owner : TurnOwner, settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+  drain_waiting_login_starts_with(owner, fn(m : host_runtime::Mailbox[String]) -> Unit { m.release(w) }, settle)
+}
+
+fn drain_waiting_login_starts_with(owner : TurnOwner, release : (host_runtime::Mailbox[String]) -> Unit, settle : (String, String, Option[String], TurnFailKind) -> Unit) -> Unit {
+  let keys : Array[String] = []
+  for k in owner.failover.login_starts.keys() { keys.push(k) }
+  for key in keys {
+    let st = owner.failover.login_starts[key]
+    match owner.active.get(key) {
+      Some(cur) if cur.turn == st.turn && cur.opening => if host_runtime::cancelled(cur.stop) {
+        let _ = owner.failover.login_starts.remove(key)
+        release(cur.input)
+        settle(key, st.turn, None, TurnFailKind::Other)
+      }
+      _ => { let _ = owner.failover.login_starts.remove(key) }
+    }
+  }
+  // (a place held for what was kept, stopped: let go of with what was kept, nothing started; a resume after a restart
+  // stopped so is a turn stopped before it was taken up again, its turn ended already)
+  let held : Array[String] = []
+  for k in owner.failover.login_holds.keys() { held.push(k) }
+  for key in held {
+    let turn = owner.failover.login_holds.get(key).unwrap_or("")
+    match owner.active.get(key) {
+      Some(cur) if cur.turn == turn && cur.opening && !cur.steerable => if host_runtime::cancelled(cur.stop) {
+        owner.borrow.drop_parked_of(key)
+        let_go_login_hold(owner, key, release)
+        if owner.stopping.get(key) == Some(turn) { let _ = owner.stopping.remove(key) }
+        wake_turn_waiters(owner, key)
+      }
+      _ => { let _ = owner.failover.login_holds.remove(key) }
+    }
+  }
+}
+
+// Where a kept resume came from: a turn the station's start cut off (adopt_turn.pion `launch_auto_resume_turn`: that
+// turn and its thread), or a resume in a thread told what to go on with (`resume_turn`'s other callers: a retry, a
+// session put on another account, those cut off resumed by hand or as their workspace came back).
+enum ResumeFrom {
+  ResumeAfterRestart(String, Int64)
+  ResumeInThread(Int64, String)
+}
+
+fn Borrowing::park(self : Borrowing, profile : String, p : Parked) -> Unit {
+  self.parked.push((profile, p))
+}
+
+// What was kept for `profile`'s login, taken to be done now it was read.
+fn Borrowing::parked_for(self : Borrowing, profile : String) -> Array[Parked] {
+  let out : Array[Parked] = []
+  let kept : Array[(String,Parked)] = []
+  for p in self.parked { if p.0 == profile { out.push(p.1) } else { kept.push(p) } }
+  self.parked.clear()
+  for p in kept { self.parked.push(p) }
+  out
+}
+
+// The reads the wait pool, full, did not take, asked again (the actor's round): each taken let go of.
+fn Borrowing::read_unread(self : Borrowing, pool : Option[WaitPool], data : String, box : host_runtime::Mailbox[Request], stop : host_runtime::CancelToken) -> Unit {
+  if self.unread.length() == 0 { return }
+  let p = match pool { Some(p) => p; None => return }
+  let ids : Array[String] = []
+  for id in self.unread.keys() { ids.push(id) }
+  for id in ids {
+    let (dir, machine) = self.unread[id]
+    let generation = self.login_gens.get(id).unwrap_or(1L)
+    if self.handing.get(id) == Some(generation) { let _ = self.unread.remove(id); continue }
+    if !p.submit(Job::ClaudeHanded(ClaudeHandedJob::{ profile: id, generation, data, dir, machine, box, stop })) { return }
+    self.handing.set(id, generation)
+    let _ = self.unread.remove(id)
+  }
+}
+
+// What was asked of `profile`'s processes while its login was read, done now (the actor, `Request::ClaudeHanded`):
+// each as it would have been, its failure told as its own would be (a turn's start ends the turn with why).
+fn replay_parked(w : World, s : Scope, e : SessionEngine, db : sql_db::Db, owner : TurnOwner, profile : String) -> Unit {
+  replay_parked_with(owner, profile, fn(m : host_runtime::Mailbox[String]) -> Unit { m.release(w) }, fn(p : Parked) -> Unit {
+    match p {
+      ParkedRetry(key, body) => match retry_failed(w, s, e, db, owner, key, body) { Err((_, why)) => io_eprintln(w, "retry " + key + ": " + why); _ => () }
+      ParkedCompact(key, true) => { let _ = try_compact_to_cap(w, s, e, db, owner, key) }
+      ParkedCompact(key, false) => match compact_chat(w, s, e, db, owner, key) { Err(why) => io_eprintln(w, "compact " + key + ": " + why.text()); _ => () }
+      // (the auto-resume's own entry, as at the start: its checks, what waits for the session now, its failure left
+      // to be resumed by hand)
+      ParkedResume(key, ResumeAfterRestart(turn, tid)) => launch_auto_resume_turn(w, s, e, db, owner, key, turn, tid)
+      // (as those callers ask it, on the session as it is now: one archived, handed or moved away, running, held or
+      // awaiting its account's recheck here meanwhile is not resumed; one put on another account resumes on that
+      // account's login; a failure told in its thread as a retry's is)
+      ParkedResume(key, ResumeInThread(thread, words)) => match parked_session_row(db, owner, key, Map::new()) {
+        Some(now_row) if !has_suspended_turn(owner, key) => match resume_turn(w, s, e, db, owner, now_row, key, thread, words) { Err((_, why)) => io_eprintln(w, "resume " + key + ": " + why); _ => () }
+        _ => ()
+      }
+    }
+  })
+}
+
+// `replay_parked`'s order: each kept for `profile` asked again by `ask` (its entry), the place its session held let go
+// of just before (nothing between: the run that entry starts takes the place, one that starts none leaves it free).
+fn replay_parked_with(owner : TurnOwner, profile : String, release : (host_runtime::Mailbox[String]) -> Unit, ask : (Parked) -> Unit) -> Unit {
+  for p in owner.borrow.parked_for(profile) {
+    let key = parked_key(p)
+    let_go_login_hold(owner, key, release)
+    ask(p)
+    // (one that started nothing leaves its session free: those waiting for it told, as a stop's drain tells them)
+    if !owner.active.contains(key) { wake_turn_waiters(owner, key) }
+  }
+}
+
+// A kept resume's session as it is now over the row kept (the account it is on now among it), while it is still here as
+// the auto-resume's entry asks (adopt_turn.pion `launch_auto_resume_turn`: not archived, handed, coming, retired or
+// handed over) and runs nothing and is held by nothing here; None when it is not.
+fn parked_session_row(db : sql_db::Db, owner : TurnOwner, key : String, kept : Map[String,base_codec::Json]) -> Option[Map[String,base_codec::Json]] {
+  if owner.active.contains(key) || owner.rooms.held(key) { return None }
+  let fresh = match db.first(
+    "SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%' AND ws NOT LIKE 'retired:%')) AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=sessions.key)",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return None
+  }
+  let row : Map[String,base_codec::Json] = Map::new()
+  for c in kept.keys() { row.set(c, kept[c]) }
+  for c in fresh.keys() { row.set(c, fresh[c]) }
+  Some(row)
+}

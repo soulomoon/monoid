@@ -222,7 +222,7 @@ export function parseLook(payload: Buffer, own: { maxWidth: number; maxHeight: n
 
 /// Frames from a stream, after what came with its head line.
 export class FrameIn {
-  readonly #stream: Stream;
+  readonly #stream: Pick<Stream, "read">;
   readonly #limit: (kind: number) => number;
   readonly #header = Buffer.alloc(5);
   #headerBytes = 0;
@@ -233,7 +233,7 @@ export class FrameIn {
   #tailAt = 0;
   /// `limit`: the largest frame taken, or by its kind (the station takes a client's input frames and its clipboard;
   /// a client reads video frames).
-  constructor(stream: Stream, carry: Buffer = Buffer.alloc(0), limit: number | ((kind: number) => number) = limitIn) {
+  constructor(stream: Pick<Stream, "read">, carry: Buffer = Buffer.alloc(0), limit: number | ((kind: number) => number) = limitIn) {
     this.#stream = stream;
     this.#tail = carry;
     this.#limit = typeof limit === "number" ? () => limit : limit;

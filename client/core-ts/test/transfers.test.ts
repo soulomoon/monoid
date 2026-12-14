@@ -92,6 +92,21 @@ test("the person's transfers on every station, in words; told as they change", a
   r.core.close();
 });
 
+test("a failed transfer says its errorCode in the person's words, else the station's text", async () => {
+  const r = await rig((station, key) => (key === "GET /drive/transfers" && station === "st2" ? { transfers: [] } : undefined));
+  const code = { key: "station.refused.workspace.managersOnly" };
+  r.push("drive-transfers", { transfer: transfer({ id: "c1", state: "failed", error: "only owners and admins can do this", errorCode: code, createdAt: 20 }) });
+  r.push("drive-transfers", { transfer: transfer({ id: "c2", state: "failed", error: "disk full", createdAt: 19 }) });
+  r.push("drive-transfers", { transfer: transfer({ id: "c3", state: "failed", error: "plain words", errorCode: { key: "" }, createdAt: 18 }) });
+  await r.host.time.pass(100);
+  const rows = new Map(r.view().transfers.map((x: any) => [x.id, x]));
+  assert.equal((rows.get("c1") as any).statusText, "失败：只有 workspace 的所有者和管理员可以这样做，请联系他们");
+  assert.equal((rows.get("c2") as any).statusText, "失败：disk full", "from before codes: the station's text");
+  assert.equal((rows.get("c3") as any).statusText, "失败：plain words", "an invalid code: the station's text");
+  assert.equal("errorCode" in (rows.get("c1") as any), false, "the code is not part of what is shown");
+  r.core.close();
+});
+
 test("a transfer list read keeps changes told while its answer was on the way", async () => {
   const answers = { ...base(), "GET /drive/transfers": { transfers: [transfer(), transfer({ id: "old", createdAt: 1 })] } };
   const held: (() => void)[] = [];

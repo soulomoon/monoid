@@ -1,0 +1,119 @@
+// Count the two point reads for each lender on real SQLite, outside the write itself.
+import "base_codec"
+import "effect"
+import "present"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn lender_overview(name : String) -> base_codec::Json {
+  let ov = store::station_part_parsed(mm_overview(""))
+  let p = j_set_field(present::cj_arr(ov, "profiles")[0], "name", base_codec::json_str(name))
+  j_set_field(ov, "profiles", base_codec::json_arr([p]))
+}
+
+fn lenders_open() -> (ClientCore, sqlite_shell::SqliteShell) {
+  let (core, s) = pcs_open(effect::Runtime::new(), 15)
+  for i in 1..<16 {
+    ce_send(core, pcs_address(i), "overview", mm_overview(""))
+  }
+  ch_must(pcs_int(core, "SELECT count(*) FROM station_fit WHERE readable = 1") == 15, "all fits readable")
+  ch_must(pcs_int(core, "SELECT count(*) FROM station_part_profiles WHERE profiled IS NOT NULL") == 15, "all profiles stored")
+  core.invalidate_overview_cache("")
+  (core, s)
+}
+
+fn lender_name(value : base_codec::Json) -> String {
+  let ps = present::cj_arr(value, "profiles")
+  if !present::cj_true(value, "sharing") || ps.length() != 1 { return "" }
+  ch_s(ps[0], "name")
+}
+
+fn lenders_read(core : ClientCore, s : sqlite_shell::SqliteShell, step : String, name : String, expected : Int) -> Unit {
+  // (what `store::station_part_source` holds beneath is let go of, so the lenders' own point reads are counted)
+  core.db.row_caches.remove("station_part_cold_val")
+  let start = s.ran.length()
+  let mut misses = 0
+  for i in 1..<16 {
+    let before = s.ran.length()
+    let ov = core.choose_borrow_overview(pcs_address(i))
+    ch_must(lender_name(ov) == (if i == 1 { name } else { "Zed" }), step + " station " + i.to_string() + " " + base_codec::json_stringify(ov))
+    if s.ran.length() > before {
+      misses += 1
+      ch_must(i <= expected, step + " read unrelated station " + i.to_string())
+    }
+  }
+  let end = s.ran.length()
+  let fits = pcs_asked(s, start, end, "SELECT readable FROM station_fit ")
+  let parts = pcs_asked(s, start, end, "SELECT profiled IS NOT NULL, profiled FROM station_part_profiles ")
+  cw_say("lenders " + step + " stations=" + misses.to_string() + " fit=" + fits.to_string() + " profiled=" + parts.to_string() + " total=" + (end - start).to_string())
+  ch_must(misses == expected && fits == expected && parts == expected && end - start == 2 * expected, step + " point reads only")
+}
+
+test "lenders: one write in a workspace of fifteen stations" {
+  let (core, s) = lenders_open()
+  lenders_read(core, s, "cold", "Zed", 15)
+  lenders_read(core, s, "warm", "Zed", 0)
+  for kind in ["usage", "memory\nlastSeen"] {
+    ch_must(store::upsert_station_doc(core.db, DL_ST, kind, "123") is sql::SqlResult::Ok(_), kind)
+    lenders_read(core, s, if kind == "usage" { "usage" } else { "lastSeen" }, "Zed", 0)
+  }
+  or_patch(core, [("profiles", present::cj_at(lender_overview("Patch"), "profiles"))])
+  lenders_read(core, s, "profiles", "Patch", 1)
+  or_patch(core, [("sharing", base_codec::json_bool(false))])
+  lenders_read(core, s, "sharing", "", 1)
+  ch_must(present::cj_false(core.choose_borrow_overview(DL_ST), "sharing"), "sharing off")
+  core.keep_inline_overview(DL_ST, lender_overview("Inline"))
+  lenders_read(core, s, "inline", "Inline", 1)
+  let update = base_codec::json_obj([
+    ("id", base_codec::json_str("station")), ("name", base_codec::json_str("Station")),
+    ("installed", base_codec::json_bool(true)), ("updatable", base_codec::json_bool(true)),
+    ("newer", base_codec::json_bool(true)), ("state", base_codec::json_str("idle")),
+  ])
+  core.keep_software_updates(DL_ST, base_codec::json_arr([update]))
+  lenders_read(core, s, "software", "Inline", 1)
+  ch_must(pcs_int(core, "SELECT count(*) FROM station WHERE kind='overview' AND json_extract(json, '$.updates[0].updatable') = 1") == 1, "software update committed")
+  s.dispose()
+}
+
+test "lenders: untracked writes, rollback and read-only handles" {
+  let (core, s) = lenders_open()
+  let db = core.db
+  let target = [base_codec::json_str(DL_ST)]
+  let read = fn() -> base_codec::Json { core.choose_borrow_overview(DL_ST) }
+  lenders_read(core, s, "initial", "Zed", 15)
+  mt_run(db, "UPDATE station SET json = ? WHERE kind = 'overview' AND address = ?", params=[base_codec::json_str(base_codec::json_stringify(lender_overview("Raw"))), base_codec::json_str(DL_ST)])
+  ch_must(lender_name(read()) == "Raw", "raw overview write")
+  ch_must(core.keep_missing_overview_fits(OPS_WS), "replace missing fits")
+  lenders_read(core, s, "backfill", "Raw", 15)
+
+  // A later known write on another station must not cover the gap.
+  mt_run(db, "UPDATE station_part_profiles SET profiled = json_set(profiled, '$.profiles[0].name', 'Direct') WHERE address = ?", params=target)
+  core.keep_inline_overview(pcs_address(2), lender_overview("Zed"))
+  lenders_read(core, s, "gap", "Direct", 15)
+  mt_run(db, "DELETE FROM station_part WHERE address = ?", params=target)
+  lenders_read(core, s, "part", "Direct", 15)
+
+  ch_must(db.exec("BEGIN IMMEDIATE") is sql::SqlResult::Ok(_), "begin")
+  mt_run(db, "UPDATE station_fit SET readable = 0 WHERE address = ?", params=target)
+  ch_must(core.overview_readable_cached(DL_ST) == Some(false) && present::cj_none(read()), "uncommitted fit")
+  ch_must(db.exec("ROLLBACK") is sql::SqlResult::Ok(_), "rollback")
+  lenders_read(core, s, "rollback", "Direct", 15)
+  ch_must(core.overview_readable_cached(DL_ST) == Some(true), "fit restored")
+
+  db.set_read_only(true)
+  lenders_read(core, s, "read-only", "Direct", 15)
+  lenders_read(core, s, "read-only-again", "Direct", 15)
+  // Simulate an external write without changing the reader's table generations.
+  let external = fn(q : String) -> Unit {
+    let args = base_codec::json_obj([("id", base_codec::json_int(db.id)), ("sql", base_codec::json_str(q))])
+    ch_must(s.sh.ask("sql.exec", args) is shell::AskResult::Ok(_), "external write")
+  }
+  external("UPDATE station_part_profiles SET profiled = json_set(profiled, '$.profiles[0].name', 'External')")
+  ch_must(lender_name(read()) == "External", "external profile")
+  external("UPDATE station_fit SET readable = 0")
+  ch_must(present::cj_none(read()) && core.overview_readable_cached(DL_ST) == Some(false), "external fit")
+  ch_must(core.overview_cache.borrow_overviews.length() == 0 && core.overview_cache.fit_readable.length() == 0, "no read-only entries")
+  s.dispose()
+}

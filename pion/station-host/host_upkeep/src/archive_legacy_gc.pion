@@ -1,0 +1,235 @@
+// A v1 manifest and chat belong to one archive. Its blobs and chunks can
+// belong to any archive in this domain, including ones without a local receipt.
+import "base_codec"
+import "crypto"
+import "sql_db"
+import "station_common"
+import "station_replica"
+import "station_store"
+
+fn legacy_shared(base : String,key : String) -> Bool {
+  archive_legacy_path(base,key) && !key.starts_with(base+"/conv/")
+}
+
+fn Catalog::check_legacy_row(self : Catalog,k : String,v : Option[String]) -> Result[Unit,String] {
+  if k.starts_with("v:") { return Err(catalog_bad) }
+  if k.starts_with("w:") && (!legacy_shared(self.base,k.slice(2,k.length())) || (v.is_some() && v!=Some("1"))) { return Err(catalog_bad) }
+  if k.starts_with("x:") && (!station_common::is_lower_hex_len(k.slice(2,k.length()),32) || (v.is_some() && !station_replica::is_hash(v.unwrap_or("")))) {
+    return Err(catalog_bad)
+  }
+  Ok(())
+}
+
+// Group the lookups for one LIST page before opening any catalog leaves.
+fn Catalog::visible_legacy(self : Catalog,keys : Array[String]) -> Result[Array[String],String] {
+  let prefix = self.base+"/conv/"
+  let suffix = "/manifest.json.enc"
+  let batches : Map[String,Array[String]] = Map::new()
+  let ids : Array[String] = []
+  for key in keys {
+    if !key.ends_with(suffix) { continue }
+    if !key.starts_with(prefix) || key.length()!=prefix.length()+32+suffix.length() { return Err(catalog_bad) }
+    let id = key.slice(prefix.length(),prefix.length()+32)
+    if !station_common::is_lower_hex_len(id,32) { return Err(catalog_bad) }
+    let bucket = self.bucket("x:"+id)
+    if !batches.contains(bucket) { batches.set(bucket,[]) }
+    batches[bucket].push(id)
+    ids.push(id)
+  }
+  let hidden : Map[String,Bool] = Map::new()
+  for bucket in batches.keys() {
+    let rows = self.page(bucket)?
+    for id in batches[bucket] { if rows.contains("x:"+id) { hidden.set(id,true) } }
+  }
+  let out : Array[String] = []
+  for id in ids { if !hidden.contains(id) { out.push(id) } }
+  Ok(out)
+}
+
+struct LegacyBudget {
+  mut tries : Int
+  mut bytes : Int
+}
+
+fn Catalog::legacy_text(self : Catalog,id : String,budget : LegacyBudget) -> Result[String,String] {
+  if budget.tries<=0 || budget.bytes<=0 { return Err(catalog_bad) }
+  budget.tries -= 1
+  let path = station_replica::cloud_manifest_key(self.base,id)
+  // Even a full frame has a header and authentication tag. Enforce the
+  // remaining plaintext allowance before decrypting the next object.
+  let frame = station_replica::frame_plain_max
+  let overhead = station_replica::sfb1_frame_header_len+station_replica::sfb1_tag_len
+  let limit = station_replica::sfb1_header_len+budget.bytes+((budget.bytes+frame-1)/frame)*overhead
+  let enc = s3_get_capped(self.client,path,limit)?
+  let plain = station_replica::sfb1_open(self.key,self.ctx(station_replica::cloud_manifest_logical(id)),enc)?
+  budget.bytes -= plain.length()
+  if budget.bytes<0 { return Err(catalog_bad) }
+  let text = plain.to_string()
+  if crypto::sha256_hex(text.to_bytes())!=crypto::sha256_hex(plain) { return Err(catalog_bad) }
+  Ok(text)
+}
+
+fn Catalog::legacy_manifest(self : Catalog,id : String,text : String) -> Result[station_replica::CloudManifest,String] {
+  let m = self.manifest("a:"+id,text)?
+  check_legacy_paths(m,self.key,self.base,None)?
+  Ok(m)
+}
+
+// A local session with the same name can have a different creation time.
+fn Catalog::archive_tags(self : Catalog,m : station_replica::CloudManifest,path : String) -> Result[Array[String],String] {
+  let index : Map[String,String] = Map::new()
+  cloud_lines_of(path,fn(line) {
+    if line=="" { return Ok(()) }
+    let row = match base_codec::json_parse(line) { Ok(v) => v; Err(e) => return Err(e) }
+    if station_common::json_str_field(row,"t")!=Some("sessions") { return Ok(()) }
+    let r = match base_codec::json_get(row,"r") { Some(v) => v; None => return Err(catalog_bad) }
+    let key = station_common::json_str_field(r,"key").unwrap_or("")
+    let at = station_common::json_int64_field(r,"created_at").unwrap_or(-1L)
+    if key=="" || at<0L || index.contains(key) || index.length()>=m.members.length() { return Err(catalog_bad) }
+    index.set(key,catalog_s3(self.fence.session_tag(key,at))?)
+    Ok(())
+  })?
+  let tags : Array[String] = []
+  for key in m.members {
+    match index.get(key) { Some(tag) => tags.push(tag); None => return Err(catalog_bad) }
+    let _ = index.remove(key)
+  }
+  Ok(tags)
+}
+
+// The queue can hold the last copy of a receipt. Include retries outside
+// the current batch, even if both private objects have disappeared from LIST.
+fn Catalog::queued_legacy(self : Catalog,db : sql_db::Db) -> Result[Map[String,String],String] {
+  let target = self.client.target
+  let out : Map[String,String] = Map::new()
+  let mut after = 0L
+  while true {
+    let rows = catalog_sql(db.all("SELECT id,archive_id,manifest_key,manifest_sha256 FROM cloud_delete_queue " +
+      "WHERE id>?1 AND ws=?2 AND origin=?3 AND (target_scope=?4 OR (target_scope='' AND target_id=?5)) " +
+      "AND manifest_key<>'' AND manifest_key<>'a:'||archive_id ORDER BY id LIMIT 256",
+      [sql_db::int64_to_json(after),base_codec::json_str(self.ws),base_codec::json_str(self.origin),
+        base_codec::json_str(delete_target_scope(target)),base_codec::json_str(target.id)]))?
+    let paths : Array[String] = []
+    let hashes : Map[String,String] = Map::new()
+    for row in rows {
+      let n = row_i64_opt_j(row,"id").unwrap_or(0L)
+      if n<=after { return Err(catalog_bad) }
+      after=n
+      let id = text_of(row,"archive_id")
+      let path = text_of(row,"manifest_key")
+      if !station_common::is_lower_hex_len(id,32) || path!=station_replica::cloud_manifest_key(self.base,id) { continue }
+      let sha = text_of(row,"manifest_sha256")
+      let previous = hashes.get(id).unwrap_or(out.get(id).unwrap_or(sha))
+      hashes.set(id,if previous==sha { sha } else { "" })
+      paths.push(path)
+    }
+    for id in self.visible_legacy(paths)? { out.set(id,hashes[id]) }
+    if rows.length()<256 { break }
+  }
+  Ok(out)
+}
+
+// The cursor only rotates attempts past bad objects. A skipped prefix can
+// never prove that a key is free. The durable progress is in a: and x:.
+fn CloudArchive::prove_legacy(self : CloudArchive,db : sql_db::Db,cat : Catalog,roots : Map[String,Bool],
+  receipts : Map[String,station_store::CloudReceipt],adopt : Bool) -> Result[Bool,String] {
+  let queued = cat.queued_legacy(db)?
+  let name = delete_target_scope(cat.client.target)+"\n"+cat.base
+  let mut skip = if adopt { self.legacy_cursor.get(name).unwrap_or("") } else { "" }
+  if adopt { let _ = self.legacy_cursor.remove(name) }
+  let mut complete = skip==""
+  let mut fatal = ""
+  let mut last = ""
+  let budget = LegacyBudget::{tries:if adopt { 128 } else { 16 },bytes:CLOUD_MANIFEST_MOST}
+  let result = station_replica::s3_list_prefix_pages(cat.client,cat.base+"/conv/",fn(page) {
+    let paths : Array[String] = []
+    for path in page {
+      if !path.ends_with("/manifest.json.enc") { continue }
+      if !archive_legacy_path(cat.base,path) { complete=false; continue }
+      paths.push(path)
+    }
+    let ids = match cat.visible_legacy(paths) { Ok(v) => v; Err(e) => { fatal=e; return false } }
+    for id in ids {
+      if skip!="" { if id==skip { skip="" }; continue }
+      if self.is_stopping() { fatal="Backup cleanup stopped"; return false }
+      if budget.tries<=0 || budget.bytes<=0 {
+        if adopt && last!="" { self.legacy_cursor.set(name,last) }
+        complete=false
+        return false
+      }
+      (self.cfg.yield_asks)()
+      let text = match cat.legacy_text(id,budget) {
+        Ok(v) => v
+        Err(_) => { complete=false; last=id; continue }
+      }
+      let m = match cat.legacy_manifest(id,text) { Ok(v) => v; Err(_) => { complete=false; last=id; continue } }
+      let sha = crypto::sha256_hex(text.to_bytes())
+      if let Some(expected) = queued.get(id) {
+        if expected!=sha { complete=false; last=id; continue }
+        let _ = queued.remove(id)
+      }
+      if let Some(r) = receipts.get(id) {
+        if r.manifest_sha256!=sha || !m.members.contains(r.conversation_key) { complete=false; last=id; continue }
+        let _ = receipts.remove(id)
+      }
+      for ref in catalog_refs(m) { roots.set(ref,true) }
+      if adopt {
+        let save = fn() -> Result[Unit,String] {
+          if cat.get("a:"+id)?.is_some() { return Err(catalog_bad) }
+          cat.set("a:"+id,Some(text))?
+          cat.set("x:"+id,Some(sha))
+        }()
+        if let Err(e) = save { fatal=e; return false }
+      }
+    }
+    true
+  })
+  if fatal!="" { return Err(fatal) }
+  Ok(result.unwrap_or(false) && complete && receipts.length()==0 && queued.length()==0)
+}
+
+fn CloudArchive::finish_legacy(self : CloudArchive,db : sql_db::Db,cat : Catalog,roots : Map[String,Bool],
+  receipts : Map[String,station_store::CloudReceipt],released : Map[String,Bool],adopt : Bool,defer_shared : Bool = false) -> Result[Unit,String] {
+  let pending = cat.root_rows.contains("v:pending")
+  if adopt && !pending { return Ok(()) }
+  let shared : Array[String] = []
+  if adopt {
+    cat.scan("w:",fn(k,_) { shared.push(k.slice(2,k.length())); Ok(()) })?
+    if shared.length()==0 { return Err(catalog_bad) }
+  } else {
+    for k in released.keys() {
+      if roots.contains(k) { continue }
+      if legacy_shared(cat.base,k) { shared.push(k) } else { cat.retire_legacy(k)? }
+    }
+    if shared.length()==0 { return Ok(()) }
+  }
+  let proven = !defer_shared && (adopt || !pending) && self.prove_legacy(db,cat,roots,receipts,adopt)?
+  if proven {
+    for key in shared {
+      if !roots.contains(key) { cat.retire_legacy(key)? }
+      if adopt { cat.set("w:"+key,None)? }
+    }
+    if adopt { cat.set("v:pending",None)? }
+  } else if !adopt {
+    for key in shared { cat.set("w:"+key,Some("1"))? }
+    cat.set("v:pending",Some("1"))?
+  }
+  Ok(())
+}
+
+fn sweep_due(db : sql_db::Db,cat : Catalog,now : Int64) -> Result[Bool,String] {
+  let row = catalog_sql(db.first("SELECT swept_at FROM cloud_catalog_upkeep WHERE target_scope=?1 AND ws=?2 AND origin=?3",
+    [base_codec::json_str(delete_target_scope(cat.client.target)),base_codec::json_str(cat.ws),base_codec::json_str(cat.origin)]))?
+  let last = match row { Some(r) => row_i64_opt_j(r,"swept_at"); None => None }
+  match last { None => Ok(true); Some(at) => Ok(now<at || now-at>=86400000L) }
+}
+
+fn record_sweep(db : sql_db::Db,cat : Catalog,now : Int64) -> Result[Unit,String] {
+  let t = cat.client.target
+  let hash = if cat.committed_hash!="" { cat.committed_hash } else { match cat.state { Some(s) => s.pin.hash; None => return Err(catalog_bad) } }
+  let _ = catalog_sql(db.run("INSERT INTO cloud_catalog_upkeep(target_scope,ws,origin,target_id,swept_at) " +
+    "SELECT target_scope,ws,origin,target_id,?1 FROM cloud_fence_pins WHERE target_scope=?2 AND ws=?3 AND origin=?4 AND hash=?5 " +
+    "ON CONFLICT(target_scope,ws,origin) DO UPDATE SET swept_at=excluded.swept_at",
+    [sql_db::int64_to_json(now),base_codec::json_str(delete_target_scope(t)),base_codec::json_str(cat.ws),base_codec::json_str(cat.origin),base_codec::json_str(hash)]))?
+  Ok(())
+}

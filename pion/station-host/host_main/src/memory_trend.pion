@@ -1,0 +1,337 @@
+import "base_codec"
+import "os"
+import "station_sys"
+
+// The station's own memory over time, across its hand-overs and updates: one line a self-memory sample (30 s,
+// memory.pion `run_self_memory_governor`, no thread or timer of its own) appended to `<data>/run/memory-trend.jsonl`,
+// cut to its newest half past its bound, and summed up (`summarize_memory_trend`) for `stillfail heap` and
+// `memory.trend`: per process a least-squares slope after its warm-up, per release what each stage of uptime holds.
+
+let TREND_FILE : String = "memory-trend.jsonl"
+// 24 h at 30 s, or 768 KiB: past either, the newest 12 h are kept (at most 640 KiB of them, so a cut always leaves
+// room before the next).
+let TREND_MOST_LINES : Int = 2880
+let TREND_MOST_BYTES : Int64 = 786432L
+let TREND_KEEP_LINES : Int = 1440
+let TREND_KEEP_BYTES : Int64 = 655360L
+let TREND_WARMUP_MS : Int64 = 900000L
+let TREND_MIB : Double = 1048576.0
+let TREND_HOUR_MS : Double = 3600000.0
+
+// One writer and its readers at a time (a cut renames the file over).
+let g_trend_lock : Mutex[Int] = Mutex::new(0)
+
+/// `VmData`, `RssAnon` (bytes) and `Threads` of a Linux `/proc/<pid>/status`; zeros for what it does not say (another
+/// system, a read that failed).
+fn parse_proc_status_memory(text : String) -> (Int64, Int64, Int) {
+  let mut vm_data = 0L
+  let mut rss_anon = 0L
+  let mut threads = 0
+  for line in text.split("\n") {
+    let kb = fn(prefix : String) -> Int64 {
+      let rest = line.slice(prefix.length(), line.length()).trim()
+      let num = if rest.ends_with(" kB") { rest.slice(0, rest.length() - 3).trim() } else { rest }
+      match base_codec::parse_int64_str(num) { Some(n) if n >= 0L => n * 1024L; _ => 0L }
+    }
+    if line.starts_with("VmData:") {
+      vm_data = kb("VmData:")
+    } else if line.starts_with("RssAnon:") {
+      rss_anon = kb("RssAnon:")
+    } else if line.starts_with("Threads:") {
+      threads = match base_codec::parse_int64_str(line.slice(8, line.length()).trim()) { Some(n) if n >= 0L => n.to_int(); _ => 0 }
+    }
+  }
+  (vm_data, rss_anon, threads)
+}
+
+/// One sample as its line holds it.
+struct TrendSample {
+  ts_ms : Int64
+  pid : Int
+  boot_ms : Int64
+  version : String
+  commit : String
+  rss : Int64
+  vm_data : Int64
+  rss_anon : Int64
+  threads : Int
+  open_fds : Int
+  alloc : os::AllocatorStats
+  pressure : String
+}
+
+fn trend_line(s : TrendSample) -> String {
+  let i = fn(n : Int64) -> base_codec::Json { base_codec::json_int64(n) }
+  let up = s.ts_ms - s.boot_ms
+  base_codec::json_stringify(base_codec::json_obj([
+    ("tsMs", i(s.ts_ms)), ("pid", i(s.pid.to_int64())), ("bootMs", i(s.boot_ms)), ("uptimeMs", i(if up < 0L { 0L } else { up })),
+    ("version", base_codec::json_str(s.version)), ("commit", base_codec::json_str(s.commit)),
+    ("rssBytes", i(s.rss)), ("vmDataBytes", i(s.vm_data)), ("rssAnonBytes", i(s.rss_anon)),
+    ("threads", i(s.threads.to_int64())), ("openFds", i(s.open_fds.to_int64())),
+    ("slabMappedPages", i(s.alloc.slab_mapped_pages)), ("slabChunkBytes", i(s.alloc.slab_chunk_bytes)),
+    ("slabSharedPartialPages", i(s.alloc.slab_shared_partial_pages)), ("slabSharedRemoteLists", i(s.alloc.slab_shared_remote_lists)),
+    ("medCachedBytes", i(s.alloc.med_cached_bytes)), ("tlsThreadCount", i(s.alloc.tls_thread_count)),
+    ("trimEpoch", i(s.alloc.trim_epoch)), ("pressure", base_codec::json_str(s.pressure)),
+  ]))
+}
+
+/// The newest whole lines of `text`, at most `keep` of them and `keep_bytes` with their newlines.
+fn trend_keep_latest(text : String, keep : Int, keep_bytes : Int64) -> String {
+  let lines : Array[String] = []
+  for l in text.split("\n") { if l != "" { lines.push(l) } }
+  let mut from = lines.length()
+  let mut bytes = 0L
+  while from > 0 && lines.length() - from < keep && bytes + lines[from - 1].length().to_int64() + 1L <= keep_bytes {
+    bytes += lines[from - 1].length().to_int64() + 1L
+    from -= 1
+  }
+  let sb = StringBuilder()
+  for k in from..<lines.length() { sb.write_string(lines[k]); sb.write_string("\n") }
+  sb.to_string()
+}
+
+fn trend_count(text : String) -> Int {
+  let mut n = 0
+  for l in text.split("\n") { if l != "" { n += 1 } }
+  n
+}
+
+/// The trend file of one process: its lines and bytes counted once, then as it appends.
+struct MemoryTrendLog {
+  file : String
+  mut lines : Int
+  mut bytes : Int64
+  mut counted : Bool
+}
+
+fn MemoryTrendLog::new(run_dir : String) -> MemoryTrendLog {
+  MemoryTrendLog::{ file: run_dir + "/" + TREND_FILE, lines: 0, bytes: 0L, counted: false }
+}
+
+/// Appends `line` (`append`: O_APPEND, so another process handing over appends beside it); past its bound the file is
+/// cut to its newest lines, written whole over it. A failure is said and gone without (Err), never thrown.
+fn MemoryTrendLog::append(self : MemoryTrendLog, line : String, append : (String, String) -> Bool) -> Result[Unit, String] {
+  let _ = g_trend_lock.lock()
+  let res = self.append_locked(line, append)
+  g_trend_lock.unlock()
+  res
+}
+
+fn MemoryTrendLog::append_locked(self : MemoryTrendLog, line : String, append : (String, String) -> Bool) -> Result[Unit, String] {
+  if !self.counted {
+    let text = match station_sys::read_file_strict(self.file) {
+      Ok(b) => b.to_string()
+      // (made owner-only before the first append, as heap snapshots are)
+      Err(_) => { let _ = station_sys::write_file_atomic(self.file, "".to_bytes(), mode=384); "" }
+    }
+    self.lines = trend_count(text)
+    self.bytes = text.length().to_int64()
+    self.counted = true
+  }
+  if !append(self.file, line + "\n") { return Err("memory trend not appended: " + self.file) }
+  self.lines += 1
+  self.bytes += line.length().to_int64() + 1L
+  if self.lines <= TREND_MOST_LINES && self.bytes <= TREND_MOST_BYTES { return Ok(()) }
+  let text = match station_sys::read_file_strict(self.file) { Ok(b) => b.to_string(); Err(_) => return Err("memory trend not read to cut: " + self.file) }
+  let kept = trend_keep_latest(text, TREND_KEEP_LINES, TREND_KEEP_BYTES)
+  if !station_sys::write_file_atomic(self.file, kept.to_bytes(), mode=384) { return Err("memory trend not cut: " + self.file) }
+  self.lines = trend_count(kept)
+  self.bytes = kept.length().to_int64()
+  Ok(())
+}
+
+/// The lines kept now (none where there is no file).
+fn read_memory_trend(run_dir : String) -> Array[String] {
+  let _ = g_trend_lock.lock()
+  let text = match station_sys::read_file_strict(run_dir + "/" + TREND_FILE) { Ok(b) => b.to_string(); Err(_) => "" }
+  g_trend_lock.unlock()
+  let out : Array[String] = []
+  for l in text.split("\n") { if l != "" { out.push(l) } }
+  out
+}
+
+// ── The summary ──
+
+struct TrendPoint {
+  ts : Int64
+  pid : Int64
+  up : Int64
+  version : String
+  commit : String
+  rss : Int64
+  vm_data : Int64
+  rss_anon : Int64
+  slab_pages : Int64
+  // The runtime's slab chunk (`slabChunkBytes`: 64 KiB on most targets, 256 KiB on some): one mapped page is one chunk.
+  slab_chunk : Int64
+}
+
+fn trend_num(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    Some(Num(n, _)) if n == n.floor() && n >= 0.0 && n <= 9007199254740991.0 => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn trend_point(line : String) -> Option[TrendPoint] {
+  let j = match base_codec::json_parse(line) { Ok(j) => j; Err(_) => return None }
+  let str = fn(key : String) -> String { match base_codec::json_get(j, key) { Some(Str(s)) => s; _ => "" } }
+  Some(TrendPoint::{
+    ts: trend_num(j, "tsMs")?, pid: trend_num(j, "pid")?, up: trend_num(j, "uptimeMs").unwrap_or(0L),
+    version: str("version"), commit: str("commit"), rss: trend_num(j, "rssBytes").unwrap_or(0L),
+    vm_data: trend_num(j, "vmDataBytes").unwrap_or(0L), rss_anon: trend_num(j, "rssAnonBytes").unwrap_or(0L),
+    slab_pages: trend_num(j, "slabMappedPages").unwrap_or(0L),
+    slab_chunk: match trend_num(j, "slabChunkBytes") { Some(n) if n > 0L => n; _ => 65536L },
+  })
+}
+
+fn trend_round3(x : Double) -> Double {
+  (x * 1000.0 + (if x >= 0.0 { 0.5 } else { -0.5 })).to_int64().to_double() / 1000.0
+}
+
+/// The least-squares slope of `y` (bytes) over `ts`, in MiB an hour; null under two points or
+/// with no time between them.
+fn trend_slope(pts : Array[TrendPoint], y : (TrendPoint) -> Int64) -> base_codec::Json {
+  let n = pts.length()
+  if n < 2 { return base_codec::json_null() }
+  let t0 = pts[0].ts
+  let mut sx = 0.0
+  let mut sy = 0.0
+  for p in pts { sx += (p.ts - t0).to_double() / TREND_HOUR_MS; sy += y(p).to_double() / TREND_MIB }
+  let mx = sx / n.to_double()
+  let my = sy / n.to_double()
+  let mut sxy = 0.0
+  let mut sxx = 0.0
+  for p in pts {
+    let dx = (p.ts - t0).to_double() / TREND_HOUR_MS - mx
+    sxy += dx * (y(p).to_double() / TREND_MIB - my)
+    sxx += dx * dx
+  }
+  if sxx <= 0.0 { base_codec::json_null() } else { base_codec::json_num(trend_round3(sxy / sxx)) }
+}
+
+fn trend_median(xs : Array[Int64]) -> base_codec::Json {
+  if xs.length() == 0 { return base_codec::json_null() }
+  xs.sort()
+  base_codec::json_int64(xs[(xs.length() - 1) / 2])
+}
+
+fn trend_mean(xs : Array[Int64]) -> base_codec::Json {
+  if xs.length() == 0 { return base_codec::json_null() }
+  let mut sum = 0.0
+  for x in xs { sum += x.to_double() }
+  base_codec::json_int64((sum / xs.length().to_double() + 0.5).to_int64())
+}
+
+fn trend_hours(first : Int64, last : Int64) -> base_codec::Json {
+  base_codec::json_num(trend_round3((last - first).to_double() / TREND_HOUR_MS))
+}
+
+fn trend_same_pid(all : Array[TrendPoint], pid : Int64, warmup_ms : Int64) -> base_codec::Json {
+  let mine : Array[TrendPoint] = []
+  for p in all { if p.pid == pid { mine.push(p) } }
+  let warm : Array[TrendPoint] = []
+  for p in mine { if p.up >= warmup_ms { warm.push(p) } }
+  let fields : Array[(String, base_codec::Json)] = [
+    ("pid", base_codec::json_int64(pid)),
+    ("sampleCount", base_codec::json_int(mine.length())),
+    ("postWarmupCount", base_codec::json_int(warm.length())),
+    ("spanHours", if mine.length() > 0 { trend_hours(mine[0].ts, mine[mine.length() - 1].ts) } else { base_codec::json_null() }),
+    ("vmDataMiBPerHour", trend_slope(warm, fn(p : TrendPoint) -> Int64 { p.vm_data })),
+    ("rssAnonMiBPerHour", trend_slope(warm, fn(p : TrendPoint) -> Int64 { p.rss_anon })),
+    ("rssMiBPerHour", trend_slope(warm, fn(p : TrendPoint) -> Int64 { p.rss })),
+    ("slabMappedMiBPerHour", trend_slope(warm, fn(p : TrendPoint) -> Int64 { p.slab_pages * p.slab_chunk })),
+  ]
+  if mine.length() > 0 {
+    let last = mine[mine.length() - 1]
+    fields.push(("firstTsMs", base_codec::json_int64(mine[0].ts)))
+    fields.push(("lastTsMs", base_codec::json_int64(last.ts)))
+    fields.push(("latestVmDataBytes", base_codec::json_int64(last.vm_data)))
+    fields.push(("latestRssAnonBytes", base_codec::json_int64(last.rss_anon)))
+    fields.push(("latestSlabMappedPages", base_codec::json_int64(last.slab_pages)))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn trend_stages() -> Array[(String, Int64, Int64)] {
+  [("0-15m", 0L, 900000L), ("15-60m", 900000L, 3600000L), ("1-6h", 3600000L, 21600000L), ("6h+", 21600000L, 9223372036854775807L)]
+}
+
+fn trend_release(pts : Array[TrendPoint]) -> base_codec::Json {
+  let pids : Array[Int64] = []
+  let mut most_up = 0L
+  let anon : Array[Int64] = []
+  let vm : Array[Int64] = []
+  let slab : Array[Int64] = []
+  for p in pts {
+    if !pids.contains(p.pid) { pids.push(p.pid) }
+    if p.up > most_up { most_up = p.up }
+    anon.push(p.rss_anon)
+    vm.push(p.vm_data)
+    slab.push(p.slab_pages)
+  }
+  let pid_list : Array[base_codec::Json] = []
+  for x in pids { pid_list.push(base_codec::json_int64(x)) }
+  let stages : Array[(String, base_codec::Json)] = []
+  for st in trend_stages() {
+    let (name, from, to) = st
+    let a : Array[Int64] = []
+    let v : Array[Int64] = []
+    let s : Array[Int64] = []
+    for p in pts { if p.up >= from && p.up < to { a.push(p.rss_anon); v.push(p.vm_data); s.push(p.slab_pages) } }
+    stages.push((name, base_codec::json_obj([
+      ("samples", base_codec::json_int(a.length())),
+      ("meanRssAnonBytes", trend_mean(a)),
+      ("meanVmDataBytes", trend_mean(v)),
+      ("meanSlabMappedPages", trend_mean(s)),
+    ])))
+  }
+  base_codec::json_obj([
+    ("version", base_codec::json_str(pts[0].version)),
+    ("commit", base_codec::json_str(pts[0].commit)),
+    ("pids", base_codec::json_arr(pid_list)),
+    ("samples", base_codec::json_int(pts.length())),
+    ("maxUptimeMs", base_codec::json_int64(most_up)),
+    ("medianRssAnonBytes", trend_median(anon)),
+    ("medianVmDataBytes", trend_median(vm)),
+    ("medianSlabMappedPages", trend_median(slab)),
+    ("byUptime", base_codec::json_obj(stages)),
+  ])
+}
+
+/// The kept lines summed up: `samePid` (this process: its samples and, after `warmup_ms` of its uptime, the
+/// least-squares slope of each measure in MiB an hour) and `crossPid` (every process and release kept, each release's
+/// processes and what its stages of uptime hold, so a leak across hand-overs shows as each stage rising release on
+/// release). Lines that do not read are left out.
+fn summarize_memory_trend(lines : Array[String], current_pid : Int, warmup_ms : Int64 = TREND_WARMUP_MS) -> base_codec::Json {
+  let all : Array[TrendPoint] = []
+  for l in lines { match trend_point(l) { Some(p) => all.push(p); None => () } }
+  let keys : Array[String] = []
+  let groups : Map[String, Array[TrendPoint]] = Map::new()
+  let pids : Array[Int64] = []
+  for p in all {
+    if !pids.contains(p.pid) { pids.push(p.pid) }
+    let key = p.version + "\u{0}" + p.commit
+    match groups.get(key) {
+      Some(g) => g.push(p)
+      None => { keys.push(key); groups.set(key, [p]) }
+    }
+  }
+  let releases : Array[base_codec::Json] = []
+  for k in keys { match groups.get(k) { Some(g) => releases.push(trend_release(g)); None => () } }
+  let span = if all.length() > 0 { trend_hours(all[0].ts, all[all.length() - 1].ts) } else { base_codec::json_null() }
+  base_codec::json_obj([
+    ("samePid", trend_same_pid(all, current_pid.to_int64(), warmup_ms)),
+    ("crossPid", base_codec::json_obj([
+      ("distinctPids", base_codec::json_int(pids.length())),
+      ("totalSamples", base_codec::json_int(all.length())),
+      ("spanHours", span),
+      ("releases", base_codec::json_arr(releases)),
+    ])),
+  ])
+}
+
+/// What `stillfail heap` and `memory.trend` say of the trend in `run_dir`, as JSON text.
+fn memory_trend_summary_text(run_dir : String, pid : Int) -> String {
+  base_codec::json_stringify(summarize_memory_trend(read_memory_trend(run_dir), pid))
+}

@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import type { Env } from "../agents/machine-logins.ts";
 import { linkCodexAuthSoon, parseClaudeCredentials } from "../agents/machine-logins.ts";
 import { fileCredentialsSoon, takeBack } from "../agents/no-keychain.ts";
-import { type AccessKind, OPENCODE, profileRuntimes, type Runtime, vertexAccount, type Via } from "../agents/profiles.ts";
+import { type AccessKind, isKimiCode, OPENCODE, profileRuntimes, type Runtime, vertexAccount, type Via } from "../agents/profiles.ts";
 import { type Endpoints, endpoints, find, type Source } from "../agents/providers.ts";
 import type { Capability } from "../sessions/decision.ts";
 import { claudeUserAgent, type QuotaReset } from "./claude-reset.ts";
@@ -18,7 +18,10 @@ import { CONSOLE, RenewRefused } from "./console.ts";
 import { CURSOR, type CursorUrls, cursorMe, cursorModels, readCursor } from "./cursor.ts";
 import { type DevinFusion, devinCatalog, devinData } from "../agents/devin.ts";
 import { isLegacyMacKiro, kiroData, kiroHome, kiroListedModels, kiroMacAuthHome, type KiroMethod, kiroWhoami, noteKiroAccount, prepareKiroMacAuthHome } from "../agents/kiro.ts";
-import { AGY_FILE_TOKENS, agyHome, agyPlanIn, agyTakeBack, agyToken, agyTokenReady, noteAgyEmail } from "../agents/agy.ts";
+import { AGY_LOGIN_ENV, agyHome, agyPlanIn, agyTakeBack, agyToken, agyTokenReady, noteAgyEmail } from "../agents/agy.ts";
+import { resolveUltraAccount, ultraCommand, ultraEnv, ultraHarness, ultraOf } from "./ultra.ts";
+import { runtimeLabel } from "../agents/runtime.ts";
+import { fxEnv, fxProvider } from "../agents/fx.ts";
 import { platform } from "../platform/index.ts";
 import { profileFetch } from "../ops/agent-env.ts";
 import { withShellCommand } from "../ops/shell-path.ts";
@@ -51,6 +54,8 @@ export type ProfileCheck = {
   models: string[] | null;
   /// Opt-in Devin Fusion pairings (`fusion-*-sidekick-*`), factored by lead and sidekick.
   fusion?: DevinFusion;
+  /// When a time-limited subscription grant (such as Google AI Ultra's 7-day third-party OAuth) must be signed in again.
+  reauthAt?: number;
   checkedAt: number;
 };
 
@@ -75,6 +80,12 @@ export type QuotaWindow = {
 /// `overage`: past its included allowance the provider bills further use to a budget the account turned on (Copilot's
 /// additional budget), so a used-up window does not stop it; the provider's own refusal does, as for credits.
 export type QuotaCredits = { hasCredits: boolean; unlimited: boolean; balance: string | null; overage?: boolean };
+/// One machine an account runs (a Google Colab VM, accounts/colab.ts): `id` the provider's name for it, `gpu` its
+/// accelerator as the provider names it (null: none), `rateHourly` what it uses an hour where that can be told,
+/// `pool` where this station's own pool started it: when (epoch ms).
+/// `pool.chat`: the chat whose task holds it now, told only to a viewer of that chat's workspace (colab.ts
+/// `colabQuotaSeen`), never kept with the quota.
+export type QuotaMachine = { id: string; gpu: string | null; highRam: boolean; rateHourly?: number; pool?: { startedAt: number; chat?: { station?: string; session: string } } };
 
 /// How much of a profile's allowance is used, where the provider says.
 export type ProfileQuota = {
@@ -86,6 +97,8 @@ export type ProfileQuota = {
   /// stops that model alone, so nothing that weighs the account (sessions/pool.ts, a core from before it) counts it.
   scoped?: QuotaWindow[];
   credits?: QuotaCredits;
+  /// The machines the account runs now, where the provider lists them (only as read: none when it could not be).
+  machines?: QuotaMachine[];
   resetCount?: number;
   /// Expiries of available reset credits for which the provider returned details, in epoch milliseconds.
   resetExpiries?: number[];
@@ -143,6 +156,8 @@ export type Urls = {
   commandCode?: string;
   /// Kiro / CodeWhisperer quota endpoint override for tests (`https://q.<region>.amazonaws.com` when not given).
   kiroApi?: string;
+  /// Google OIDC UserInfo endpoint override for tests (`https://www.googleapis.com/oauth2/v2/userinfo` when not given).
+  googleUserinfo?: string;
 };
 
 export const URLS: Urls = {
@@ -154,14 +169,24 @@ export const URLS: Urls = {
   console: CONSOLE,
 };
 
-/// The access kinds each runtime can use.
+/// The access kinds each runtime can use: a subscription too where it can sign in to the Google AI Ultra plan
+/// (ultra.ts), first as the others list it.
 export function accessKinds(runtime: Runtime): AccessKind[] {
-  if (runtime === "hermes" || runtime === "codebuddy") return ["env"];
+  const own = ownAccessKinds(runtime);
+  return ultraHarness(runtime) !== undefined && !own.includes("subscription") ? ["subscription", ...own] : own;
+}
+
+function ownAccessKinds(runtime: Runtime): AccessKind[] {
+  if (runtime === "mar") return ["subscription", "opencode-go", "anthropic-api", "api-provider"];
+  if (runtime === "hermes" || runtime === "acp" || runtime === "codebuddy") return ["env"];
+  // fx: a Gateway or Gemini key, or its own variables (its Google AI Ultra plan sign-in aside, ultra.ts).
+  if (runtime === "fx") return ["env"];
   // Antigravity CLI: a Google account signed in to (its plan: Google AI Pro / Ultra), a Gemini key, or its own variables.
   if (runtime === "agy") return ["subscription", "api-provider", "env"];
   if (runtime === "claude") return ["subscription", "opencode-go", "anthropic-api", "api-provider", "env"];
   // DeepSeek Harness has no subscription to sign in to here: an account of its own is set up by variables. Neither has
-  // Pi here (its own sign-ins are not offered yet): it runs on the same keys, on pi-ai as DeepSeek Harness's routes do.
+  // Pi of its own (its Google AI Ultra plan sign-in aside, ultra.ts): it runs on the same keys, on pi-ai as DeepSeek
+  // Harness's routes do.
   if (runtime === "dsh" || runtime === "pi") return ["opencode-go", "anthropic-api", "api-provider", "env"];
   // Grok Build: SuperGrok signed in to, an xAI key, or its own variables.
   if (runtime === "grok") return ["subscription", "api-provider", "env"];
@@ -184,31 +209,37 @@ export const needsKey = (kind: AccessKind, provider: string | undefined): boolea
 /// The runtimes an access kind runs without its provider: a provider's follow from where it
 /// speaks (`runtimesFor`).
 export function runtimesOf(kind: AccessKind, runtime: Runtime | undefined): Runtime[] {
-  if (kind === "opencode-go") return ["claude", "codex", "dsh", "pi"];
-  if (kind === "anthropic-api") return ["claude", "dsh", "pi"];
+  if (kind === "opencode-go") return ["claude", "codex", "dsh", "pi", "mar"];
+  if (kind === "anthropic-api") return ["claude", "dsh", "pi", "mar"];
   if (kind === "api-provider") return [];
-  if (kind === "subscription" && (runtime === "dsh" || runtime === "pi")) return [];
+  if (kind === "subscription" && runtime === "dsh") return [];
+  if (runtime === "mar") return [];
+  if (kind === "subscription" && runtime === "codex") return [runtime, "mar"];
   return runtime ? [runtime] : [];
 }
 
 /// The runtimes of an access as config.json has it (with its provider and address).
-export const runtimesFor = (access: Json, runtime: unknown): Runtime[] => profileRuntimes({ id: "", home: "", runtime: runtime as Runtime, access });
+export const runtimesFor = (access: Json, runtime: unknown): Runtime[] =>
+  runtime === "acp" && access?.kind === "env" ? ["acp"] : profileRuntimes({ id: "", home: "", runtime: runtime as Runtime, access });
 
 /// The command to sign a subscription profile in, run on the station's machine.
-/// None for DeepSeek Harness, which has no subscription here. One on the machine's own login (`machine`) is signed in
+/// None for DeepSeek Harness, which has no subscription here. One on the Google AI Ultra plan (`plan`, ultra.ts) is
+/// its harness's sign-in to the plan. One on the machine's own login (`machine`) is signed in
 /// where the machine's is, its usual home (machine-logins.ts): its own home holds no login, so signing that in changes
 /// nothing it uses.
-export const loginCommand = (runtime: Runtime | undefined, home: string, machine = false, os: string = platform.os) =>
-  runtime === undefined ? ""
+export const loginCommand = (runtime: Runtime | undefined, home: string, machine = false, os: string = platform.os, plan?: unknown): string => {
+  const ultra = machine ? undefined : ultraOf(runtime, { kind: "subscription", plan });
+  return ultra !== undefined ? ultraCommand(ultra, home) : runtime === undefined ? ""
   : machine ? (runtime === "claude" ? "claude auth login" : runtime === "codex" ? "codex login" : "")
   : runtime === "claude" ? `CLAUDE_CONFIG_DIR=${home} claude auth login`
   : runtime === "codex" ? `CODEX_HOME=${home} codex login`
   : runtime === "grok" ? `GROK_HOME=${join(home, "grok")} grok login --device-auth`
   : runtime === "devin" ? `XDG_DATA_HOME=${devinData(home)} devin auth login --force-manual-token-flow`
-  : runtime === "agy" ? `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=${AGY_FILE_TOKENS.AGY_CLI_FORCE_FILE_TOKEN_STORAGE} SSH_CLIENT='${AGY_FILE_TOKENS.SSH_CLIENT}' HOME=${agyHome(home)} agy`
+  : runtime === "agy" ? `AGY_UNIFIED_LOGIN=${AGY_LOGIN_ENV.AGY_UNIFIED_LOGIN} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=${AGY_LOGIN_ENV.AGY_CLI_FORCE_FILE_TOKEN_STORAGE} SSH_CLIENT='${AGY_LOGIN_ENV.SSH_CLIENT}' HOME=${agyHome(home)} agy`
   : runtime === "kiro" ? (os === "macos" ? `HOME=${kiroMacAuthHome(home)} KIRO_HOME=${kiroHome(home)} kiro-cli login --use-device-flow` : `XDG_DATA_HOME=${kiroData(home)} KIRO_HOME=${kiroHome(home)} kiro-cli login --use-device-flow`)
   : runtime === "copilot" ? ""
   : "";
+};
 
 /// What a check is given: the account and where it lives.
 export type CheckOptions = {
@@ -342,6 +373,29 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     const done = await checkApi(source, at, o.key, lang, urls);
     return o.login === true && done.state === "failed" ? check("login", t("station.profile.kimiSignedOut"), null) : done;
   }
+  // Signed in to the Google AI Ultra plan: its harness's own check says (ultra.ts); the plan lists no models, the
+  // harness's catalog's are its.
+  const ultra = ultraOf(o.runtime, { kind: o.kind, plan: (o.profile?.access as Json)?.plan });
+  if (ultra !== undefined) {
+    const output = await statusOf(ultra.command, [...ultra.check.args], ultraEnv(ultra, o.home, o.env));
+    const said = ultra.check.read(output);
+    const text = `${output.stdout}${output.stderr}`.trim();
+    // Not renewed, why not untold: what to do either way (check again later, else sign in again), then what it said.
+    if (said === "renew_failed") {
+      const head = t("station.profile.ultraRefreshFailed", { runtime: runtimeLabel(o.runtime!) });
+      return check("failed", text === "" ? head : `${head}\n${text}`, null);
+    }
+    if (said === "too_old") return check("failed", t("station.login.ultraTooOld", { runtime: runtimeLabel(o.runtime!), version: ultra.minVersion }), null);
+    if (said === "ok") {
+      const acct = await resolveUltraAccount(ultra, o.home, { userinfoUrl: urls.googleUserinfo });
+      const detail = [t("station.profile.signedIn"), acct.email ?? ""].filter((s) => s !== "").join(t("station.list.comma"));
+      const result = check("ok", detail, [...ultra.models]);
+      if (acct.reauthAt !== null) result.reauthAt = acct.reauthAt;
+      return result;
+    }
+    if (said === "login") return check("login", t("station.profile.signedOut"), null);
+    throw new Error(`Command failed: ${[ultra.command, ...ultra.check.args].join(" ")}\n${text}`);
+  }
   if (o.kind === "subscription" && o.runtime === "claude") {
     const env: Env = { ...o.env, CLAUDE_CONFIG_DIR: o.home };
     let machineToken: string | undefined;
@@ -361,6 +415,7 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     // What the subscription runs, as Anthropic lists it for the account's own token.
     const claudeVersion = o.claudeVersion ?? null;
     const { token, renewError } = machineToken !== undefined ? { token: machineToken, renewError: null } : await profileToken(o, urls, lang);
+    let activeToken = token;
     let { models, status: modelsStatus } = token === undefined ? { models: null, status: null } : await claudeModels(urls, token, claudeVersion);
     // Its login renewed against the token just refused (`rejected`): a refresh token refused too is a login over.
     const renew = (rejected: string) =>
@@ -377,6 +432,7 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
         return check("failed", e instanceof Error ? e.message : String(e), null);
       }
       renewedHere = true;
+      activeToken = renewed;
       const retry = await claudeModels(urls, renewed, claudeVersion);
       if (claudeAuthStatus(retry.status)) return check("login", t("station.quota.signInExpired"), null);
       models = retry.models;
@@ -393,19 +449,26 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
         if (e instanceof RenewRefused && !(e.status === null && modelsStatus === 200)) return check("login", t("station.quota.signInExpired"), null);
         if (modelsStatus !== 200) return check("failed", e instanceof Error ? e.message : String(e), null);
       }
+      if (renewed !== null) activeToken = renewed;
       if (renewed !== null && models === null) {
         const retry = await claudeModels(urls, renewed, claudeVersion);
         if (claudeAuthStatus(retry.status)) return check("login", t("station.quota.signInExpired"), null);
         models = retry.models;
       }
     }
+    // Prefer Anthropic's live `/api/oauth/profile` tier over local `.credentials.json` / `claude auth status`,
+    // which keep the sign-in tier across upgrades, downgrades, and OAuth token refreshes.
+    const liveProfile = activeToken !== undefined ? await claudeProfile(urls, activeToken, claudeVersion) : null;
     // For a profile in its own home Claude keeps the more specific tier beside its token. Read only that metadata
     // into the check; the token itself stays in the home. A machine login's keychain is handled by MachineLogins.
     let credentials: ReturnType<typeof parseClaudeCredentials> = undefined;
     if (!o.machine) {
       try { credentials = parseClaudeCredentials(await readFile(join(o.home, ".credentials.json"), "utf8")); } catch {}
     }
-    const plan = claudePlan(status.subscriptionType ?? credentials?.subscriptionType, status.rateLimitTier ?? credentials?.rateLimitTier);
+    const plan = claudePlan(
+      liveProfile?.subscription ?? status.subscriptionType ?? credentials?.subscriptionType,
+      liveProfile?.tier ?? status.rateLimitTier ?? credentials?.rateLimitTier,
+    );
     const detail = [t("station.profile.signedIn"), typeof status.email === "string" ? status.email : "", plan ?? ""].filter((s) => s !== "");
     const result = check("ok", detail.join(t("station.list.comma")), models);
     if (plan !== null) result.plan = plan;
@@ -506,7 +569,32 @@ async function checkInner(o: CheckOptions, lang: Lang): Promise<ProfileCheck> {
     } catch {}
     return check("ok", [t("station.profile.signedIn"), parsed.email ?? ""].filter((s) => s !== "").join(t("station.list.comma")), models.length > 0 ? models : null);
   }
+  if (o.kind === "env" && o.runtime === "fx") {
+    // `fx doctor auth` asks the provider whether the profile's credential works, and says which model it runs.
+    const env = fxEnv({ profile: o.profile ?? { id: "", home: o.home, runtime: "fx" }, route: "check", mcpUrl: "" });
+    const provider = fxProvider(o.profile ?? { id: "", home: o.home, runtime: "fx" }, env);
+    const output = await statusOf("fx", ["doctor", "auth", "--json"], provider !== null ? { ...env, FX_PROVIDER: provider } : env, o.env);
+    const said = fxDoctor(output.stdout);
+    if (said === null) throw new Error(`Command failed: fx doctor auth --json\n${`${output.stdout}${output.stderr}`.trim()}`);
+    if (said.auth === "missing") return check("failed", t("station.profile.fxNoKey", { detail: said.detail }), null);
+    if (!said.ok) return check("failed", t("station.profile.fxKeyRefused", { detail: said.detail }), null);
+    return check("ok", t("station.profile.signedIn"), null);
+  }
   return check("unknown", t("station.profile.envUnchecked"), null);
+}
+
+/// What `fx doctor auth --json` says of a credential: which (`auth`, "missing" for none), whether it works, and why not.
+/// Null: not fx's answer (another `fx` on the PATH, or none).
+export function fxDoctor(stdout: string): { auth: string; ok: boolean; detail: string } | null {
+  let said: Json = null;
+  try {
+    said = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (said?.kind !== "doctor" || !Array.isArray(said.checks)) return null;
+  const auth = said.checks.find((c: Json) => c?.name === "auth");
+  return { auth: typeof said.auth === "string" ? said.auth : "", ok: auth?.status === "ok", detail: typeof auth?.detail === "string" ? auth.detail : "" };
 }
 
 /// Environment for running `kiro-cli` account/probe commands against `home`.
@@ -625,6 +713,42 @@ export async function claudeModels(urls: Urls, token: string, version: string | 
   }
 }
 
+/// Subscription family and rate-limit tier from Anthropic's `/api/oauth/profile` response.
+export function claudeProfilePlan(body: Json): { subscription?: string; tier?: string } | null {
+  const org = body?.organization;
+  const account = body?.account;
+  const display = typeof org?.plan_display_name === "string" ? org.plan_display_name.trim() : "";
+  const tier = typeof org?.rate_limit_tier === "string" && org.rate_limit_tier.trim() !== "" ? org.rate_limit_tier.trim() : undefined;
+  const rawOrg = typeof org?.organization_type === "string" ? org.organization_type.trim().toLowerCase() : "";
+  let subscription: string | undefined;
+  if (display.toLowerCase() === "ultra") {
+    subscription = "ultra";
+  } else if (rawOrg.startsWith("claude_") && rawOrg !== "claude_ai" && rawOrg.length > "claude_".length) {
+    subscription = rawOrg.slice("claude_".length);
+  } else if (account?.has_claude_max === true) {
+    subscription = "max";
+  } else if (account?.has_claude_pro === true) {
+    subscription = "pro";
+  }
+  if (subscription === undefined && tier === undefined) return null;
+  return { subscription, tier };
+}
+
+/// Live plan metadata from Anthropic's `/api/oauth/profile` (best-effort; returns null on 401/403 e.g. setup-token or error).
+export async function claudeProfile(urls: Urls, token: string, version: string | null = null): Promise<{ subscription?: string; tier?: string } | null> {
+  try {
+    const response = await get(`${urls.anthropic}/api/oauth/profile`, {
+      authorization: `Bearer ${token}`,
+      "anthropic-beta": "oauth-2025-04-20",
+      ...claudeUserAgent(version),
+    });
+    if (!response.ok) return null;
+    return claudeProfilePlan(await response.json());
+  } catch {
+    return null;
+  }
+}
+
 /// The header OpenCode's gateways ask of every request: any id will do.
 export const opencodeSession = (): [string, string] => ["x-opencode-session", randomUUID()];
 
@@ -648,7 +772,12 @@ async function checkApi(source: Source, at: Endpoints, key: string, lang: Lang, 
   }
   // Command Code lists its models to anyone, a key wrong or none: its chat completions refuse a key first (401) and an
   // empty body after (400, nothing billed), so a key is tried there before the list is read (checked 2026-11-24).
-  const listAt = source.id === "command-code" ? (urls.commandCode ?? base) : base;
+  const listAt =
+    source.id === "command-code"
+      ? (urls.commandCode ?? base)
+      : isKimiCode(source.id) && urls.kimiApi
+        ? urls.kimiApi.replace(/\/+$/, "")
+        : base;
   if (source.id === "command-code") {
     const probe = await profileFetch(`${listAt}/chat/completions`, {
       method: "POST",

@@ -1,3 +1,4 @@
+import "host_native"
 import "base_codec"
 import "host_connects"
 import "host_upkeep"
@@ -137,7 +138,6 @@ fn comma_task_models_from_cfg(
 }
 
 struct CommaModelsCacheEntry {
-  config_stamp : String
   config_raw : String
   status_sig : String
   map : Map[String, Array[String]]
@@ -177,25 +177,12 @@ fn comma_task_models_compute(
   home_ws : String,
   statuses : Map[String, (base_codec::Json, base_codec::Json)],
   status_sig : String,
-  read_full : Bool,
 ) -> (Map[String, Array[String]], base_codec::Json) {
   let ck = comma_models_cache_key(data, eff_ws)
-  let cfg_path = data + "/config.json"
-  let stamp = station_sys::stat_raw(cfg_path).unwrap_or("")
-  if !read_full {
-    let mc = COMMA_MODELS_CACHE.lock()
-    match mc.get(ck) {
-      Some(e) if e.config_stamp == stamp && e.status_sig == status_sig => {
-        let res = (e.map, e.built)
-        COMMA_MODELS_CACHE.unlock()
-        return res
-      }
-      _ => ()
-    }
-    COMMA_MODELS_CACHE.unlock()
-  }
-  let config_raw = match station_sys::read_file_strict(cfg_path) {
-    Ok(b) => b.to_string()
+  // Compare the shared snapshot, even on the actor. A second stat cache
+  // cannot distinguish a policy edit from the old document in the same tick.
+  let config_raw = match host_native::config_snapshot(data) {
+    Ok(b) => b.raw
     Err(_) => ""
   }
   let mc = COMMA_MODELS_CACHE.lock()
@@ -213,20 +200,20 @@ fn comma_task_models_compute(
   let m = comma_task_models_from_cfg(cfg, statuses, eff_ws, home_ws)
   let out = comma_models_to_json(m)
   let mc2 = COMMA_MODELS_CACHE.lock()
-  mc2.set(ck, CommaModelsCacheEntry::{ config_stamp: stamp, config_raw: config_raw, status_sig: status_sig, map: m, built: out, builds: prev_builds + 1 })
+  mc2.set(ck, CommaModelsCacheEntry::{ config_raw: config_raw, status_sig: status_sig, map: m, built: out, builds: prev_builds + 1 })
   COMMA_MODELS_CACHE.unlock()
   (m, out)
 }
 
 fn comma_task_models_for_actor(data : String, eff_ws : String, home_ws : String, db : sql_db::Db) -> Map[String, Array[String]] {
   let (statuses, sig) = comma_read_profile_statuses_db(db)
-  let (m, _) = comma_task_models_compute(data, eff_ws, home_ws, statuses, sig, false)
+  let (m, _) = comma_task_models_compute(data, eff_ws, home_ws, statuses, sig)
   m
 }
 
 fn comma_task_models_json(data : String, eff_ws : String = "", home_ws : String = "") -> base_codec::Json {
   let (statuses, sig) = comma_read_profile_statuses_disk(data)
-  let (_, out) = comma_task_models_compute(data, eff_ws, home_ws, statuses, sig, true)
+  let (_, out) = comma_task_models_compute(data, eff_ws, home_ws, statuses, sig)
   out
 }
 
@@ -265,9 +252,11 @@ pub fn comma_capabilities_reply(
   base_codec::json_stringify(base_codec::json_obj(fields))
 }
 
+// A Task's count (a Message's seq, a file's index or size) as Comma gives it: surface.ts `count`, a non-negative safe
+// integer, else `def` (a fraction or a number past 2^53 - 1 is none, never rounded into one).
 fn json_i64_or(obj : base_codec::Json, key : String, def : Int64) -> Int64 {
   match base_codec::json_get(obj, key) {
-    Some(Num(d, _)) => d.to_int64()
+    Some(Num(d, _)) if d >= 0.0 && d <= 9007199254740991.0 && d.to_int64().to_double() == d => d.to_int64()
     _ => def
   }
 }
@@ -325,14 +314,44 @@ fn handle_comma_invite(
     }
     _ => ()
   }
-  if links_json != "" {
-    let surface = "comma:" + connect_id
-    let _ = db.run(
-      "UPDATE threads SET links=?1 WHERE surface=?2 AND channel='TASK' AND thread_ts=?3 AND EXISTS (SELECT 1 FROM sessions s WHERE s.key=threads.home AND COALESCE(s.ws,?4)=?5)",
-      [base_codec::json_str(links_json), base_codec::json_str(surface), base_codec::json_str(thread_ts), base_codec::json_str(home_ws), base_codec::json_str(eff_ws)],
-    )
-  }
+  if links_json != "" { comma_links_in_db(db, connect_id, thread_ts, links_json, home_ws, eff_ws) }
   Ok(skey)
+}
+
+// Task `thread_ts`'s links kept on its thread, found by its session in it (a Task's thread has no home), of `eff_ws`.
+fn comma_links_in_db(db : sql_db::Db, connect_id : String, thread_ts : String, links_json : String, home_ws : String, eff_ws : String) -> Unit {
+  let _ = db.run(
+    "UPDATE threads SET links=?1 WHERE surface=?2 AND channel='TASK' AND thread_ts=?3 AND EXISTS (SELECT 1 FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=threads.id AND m.session=?6 AND COALESCE(s.ws,?4)=?5)",
+    [base_codec::json_str(links_json), base_codec::json_str("comma:" + connect_id), base_codec::json_str(thread_ts), base_codec::json_str(home_ws), base_codec::json_str(eff_ws), base_codec::json_str(connect_id + ":TASK:" + thread_ts)],
+  )
+}
+
+/// A Message's files that can be fetched (surface.ts `put`: an index, a name and a size each), the rest dropped before
+/// anything asks whether the Message says anything: one of empty words and such files alone is no Message heard.
+fn comma_heard_files(m : base_codec::Json) -> Array[base_codec::Json] {
+  let files = match base_codec::json_get(m, "files") { Some(Arr(xs)) => xs; _ => [] }
+  let heard : Array[base_codec::Json] = []
+  for f in files {
+    if json_i64_or(f, "index", -1L) >= 0L && field(f, "name") != "" && json_i64_or(f, "size", -1L) >= 0L { heard.push(f) }
+  }
+  heard
+}
+
+/// Who began a Task's session (hub.ts:1836 `createdBy`, `slack:<connect>:<user>`): `user` who said its first Message to
+/// be heard (surface.ts `put`: past `answered`, not a session's own, with words or files), by `learn`: a person's Comma
+/// id, an agent's `agent:<id>`, `comma` where it says none. None where no Message is heard yet.
+fn comma_session_creator(connect_id : String, msgs : Array[base_codec::Json], answered : Int64) -> Option[String] {
+  for m in msgs {
+    let seq = json_i64_or(m, "seq", -1L)
+    if seq < 0L || seq <= answered { continue }
+    let author = match base_codec::json_get(m, "author") { Some(v) => v; None => base_codec::json_null() }
+    if base_codec::json_get(author, "session") is Some(Str(_)) { continue }
+    if field(m, "text") == "" && comma_heard_files(m).length() == 0 { continue }
+    let id = match base_codec::json_get(author, "id") { Some(Str(v)) if v != "" => v; _ => "comma" }
+    let user = if field(author, "kind") == "person" { id } else { "agent:" + id }
+    return Some("slack:" + connect_id + ":" + user)
+  }
+  None
 }
 
 fn handle_comma_put(
@@ -377,6 +396,7 @@ fn handle_comma_put(
   let models_map = comma_task_models_for_actor(data, eff_ws, home_ws, db)
   let mut delivered_any = false
   let mut began = false
+  let creator = comma_session_creator(connect_id, msgs, answered)
   let tx_res = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
     // Ensure session row exists and belongs to the connect's current workspace (P0-1)
     let sess_exists = t.first("SELECT key, COALESCE(ws, ?2) AS ws FROM sessions WHERE key=?1 LIMIT 1", [base_codec::json_str(key), base_codec::json_str(home_ws)])?
@@ -384,8 +404,31 @@ fn handle_comma_put(
       Some(sr) if text_column(sr, "ws") != eff_ws => return Err(reject("session belongs to a different workspace"))
       _ => ()
     }
+    // (no session yet and no Message to be heard: none is begun, as Node begins a Task's session of its first Message
+    // heard alone, surface.ts `put`; the Task's links stay in its record, comma-tasks.json, put on its thread as the
+    // thread is made by a later put)
+    if sess_exists.is_none() && creator.is_none() { return Ok(()) }
     if sess_exists.is_none() {
       began = true
+      let acp_run = if req_rt == "acp" || (req_rt == "" && bind_runtime == "acp") {
+        let cfg = base_codec::json_obj(read_config_obj(w,data))
+        let bind = local_connect_bind(cfg,connect_id).unwrap_or(base_codec::json_null())
+        if field(bind,"runtime") != "acp" { return Err(reject("The ACP connect must bind one enabled profile")) }
+        let chosen_bind = if req_rt != "" && req_model != "" {
+          match bind {
+            Obj(fields) => {
+              let updated = fields.copy()
+              base_codec::json_obj_set(updated,"model",base_codec::json_str(req_model))
+              base_codec::json_obj(updated)
+            }
+            _ => bind
+          }
+        } else { bind }
+        match acp_connect_run(t,cfg,data,target_ws,optional(home_ws),chosen_bind) {
+          Some(r) => Some(r)
+          None => return Err(reject("The bound ACP profile is not available"))
+        }
+      } else { None }
       let (rt, prof, prof_model) = if req_rt != "" {
         resolve_connect_profile(data, req_rt, "")
       } else {
@@ -405,27 +448,19 @@ fn handle_comma_put(
       let token = match station_sys::random_hex(32) { Ok(v) => v; Err(e) => return Err(reject(e)) }
       let wd = data + "/sessions/" + sanitize_path_segment(connect_id) + "/" + sanitize_path_segment(key) + "/workspace"
       if !station_sys::mkdir_p(wd) { return Err(reject("could not create comma workspace")) }
-      let mval = match chosen_model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }
-      let at = sql_db::int64_to_json(now)
-      let _ = t.run(
-        "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,effort,workspace,token,created_at,last_active_at,ws) VALUES(?1,?2,?1,?3,?4,?5,?6,?7,NULL,?8,?9,?10,?10,?11)",
-        [
-          base_codec::json_str(key),
-          base_codec::json_str(connect_id),
-          base_codec::json_str(if title != "" { title } else { task }),
-          base_codec::json_str(if requester != "" { requester } else { "comma" }),
-          base_codec::json_str(rt),
-          base_codec::json_str(prof),
-          mval,
-          base_codec::json_str(wd),
-          base_codec::json_str(token),
-          at,
-          ws_json,
-        ],
-      )?
+      // (a Task's session as Node makes it of its first Message heard, surface.ts `put`, hub.ts:1841 `createSession`: of
+      // its thread, no title of its own, begun by who said that Message)
+      match acp_run {
+        Some(run) => inbound_session_made(t,key,connect_id,"thread",creator.unwrap_or(""),run,wd,token,now,ws_json)?
+        None => {
+          station_store::insert_session_in(t, station_store::NewSession::{
+            ..station_store::new_session(key, connect_id, "thread", rt, prof, wd, token, now, told_now()),
+            created_by: creator, model: chosen_model, ws: row_text(ws_json),
+          })?
+        }
+      }
     }
     // Ensure thread row exists and session is actively joined (clearing `left_at` on re-invite!).
-    let at = sql_db::int64_to_json(now)
     let tid = match t.first(
       "SELECT id FROM threads WHERE surface=?1 AND channel='TASK' AND thread_ts=?2 LIMIT 1",
       [base_codec::json_str(surface), base_codec::json_str(thread_ts)],
@@ -436,21 +471,8 @@ fn handle_comma_put(
         id_val
       }
       None => {
-        let ins = match t.first(
-          "INSERT INTO threads(surface,channel,thread_ts,title,created_by,created_at,home) VALUES(?1,'TASK',?2,?3,?4,?5,?6) RETURNING id",
-          [
-            base_codec::json_str(surface),
-            base_codec::json_str(thread_ts),
-            base_codec::json_str(if title != "" { title } else { task }),
-            base_codec::json_str(if requester != "" { requester } else { "comma" }),
-            at,
-            base_codec::json_str(key),
-          ],
-        )? {
-          Some(r) => r
-          None => return Err(reject("could not open comma thread"))
-        }
-        let id_val = row_id(ins, "id")?
+        // (hub.ts `openSlackThread`: a platform's thread, no session's own chat and no title)
+        let id_val = station_store::open_thread(t, surface, "TASK", thread_ts, Some(if requester != "" { requester } else { "comma" }), now)?
         let _ = station_store::join_thread(t, id_val, key, connect_id, now)?
         id_val
       }
@@ -466,14 +488,8 @@ fn handle_comma_put(
       if comma_handle_self_session_msg(t, tid, connect_id, key, seq, author_obj, m, now)? { continue }
       if seq <= answered { continue }
       let text = field(m, "text")
-      let files_arr = match base_codec::json_get(m, "files") { Some(Arr(xs)) => xs; _ => [] }
+      let files_arr = comma_heard_files(m)
       if text == "" && files_arr.length() == 0 { continue }
-      let mts = host_connects::comma_seq_ts(seq)
-      let dup = t.first(
-        "SELECT 1 FROM entries WHERE thread=?1 AND ts=?2 LIMIT 1",
-        [sql_db::int64_to_json(tid), base_codec::json_str(mts)],
-      )?
-      if dup.is_some() { continue }
       let raw_kind = field(author_obj, "kind").trim()
       let raw_id = field(author_obj, "id").trim()
       let (akind, aid) = if raw_kind == "person" {
@@ -481,6 +497,14 @@ fn handle_comma_put(
       } else {
         ("agent", "agent:" + (if raw_id != "" { raw_id } else { "comma" }))
       }
+      // (comma/surface.ts `learn`: who said each message heard, a person by their email)
+      comma_learn_author(connect_id, aid, author_obj)
+      let mts = host_connects::comma_seq_ts(seq)
+      let dup = t.first(
+        "SELECT 1 FROM entries WHERE thread=?1 AND ts=?2 LIMIT 1",
+        [sql_db::int64_to_json(tid), base_codec::json_str(mts)],
+      )?
+      if dup.is_some() { continue }
       let msg_id_str = field(m, "id").trim()
       let att_opt : Option[String] = if files_arr.length() > 0 {
         let aout : Array[base_codec::Json] = []
@@ -488,7 +512,6 @@ fn handle_comma_put(
           let findex = json_i64_or(f, "index", -1L)
           let fname = field(f, "name")
           let fsize = json_i64_or(f, "size", -1L)
-          if findex < 0L || fname == "" || fsize < 0L { continue }
           let fid = task + ":" + seq.to_string() + "-" + findex.to_string()
           let lfields : Array[(String, base_codec::Json)] = [
             ("task", base_codec::json_str(task)),
@@ -634,11 +657,16 @@ fn handle_comma_leave(
   let target_ws = comma_scope_of(w, data, connect_id, connect_ws, scoped)?
   let home_ws = home_workspace(w, data).unwrap_or("")
   let eff_ws = target_ws.unwrap_or(home_ws)
-  let key = connect_id + ":TASK:" + thread_ts
-  let surface = "comma:" + connect_id
+  comma_leave_in_db(db, connect_id, thread_ts, home_ws, eff_ws, clock_now_ms(w))
+}
+
+// Task `thread_ts`'s session leaves its thread, found by the session in it (a Task's thread has no home: store.ts
+// `openThread`), of workspace `eff_ws`.
+fn comma_leave_in_db(db : sql_db::Db, connect_id : String, thread_ts : String, home_ws : String, eff_ws : String, now : Int64) -> Result[String, String] {
+  let key = base_codec::json_str(connect_id + ":TASK:" + thread_ts)
   let th = match db.first(
-    "SELECT t.id FROM threads t JOIN sessions s ON s.key=t.home WHERE t.surface=?1 AND t.channel='TASK' AND t.thread_ts=?2 AND COALESCE(s.ws,?3)=?4 LIMIT 1",
-    [base_codec::json_str(surface), base_codec::json_str(thread_ts), base_codec::json_str(home_ws), base_codec::json_str(eff_ws)],
+    "SELECT t.id FROM threads t JOIN thread_sessions m ON m.thread=t.id AND m.session=?5 JOIN sessions s ON s.key=m.session WHERE t.surface=?1 AND t.channel='TASK' AND t.thread_ts=?2 AND COALESCE(s.ws,?3)=?4 LIMIT 1",
+    [base_codec::json_str("comma:" + connect_id), base_codec::json_str(thread_ts), base_codec::json_str(home_ws), base_codec::json_str(eff_ws), key],
   ) {
     Ok(r) => r
     Err(e) => return Err(e.message)
@@ -647,10 +675,9 @@ fn handle_comma_leave(
     None => Ok("{}")
     Some(r) => {
       let tid = match sql_db::row_val(r, "id") { Num(d, _) => d.to_int64(); _ => return Err("invalid thread id") }
-      let now = clock_now_ms(w)
       match db.run(
         "UPDATE thread_sessions SET left_at=?1 WHERE thread=?2 AND session=?3 AND left_at IS NULL",
-        [sql_db::int64_to_json(now), sql_db::int64_to_json(tid), base_codec::json_str(key)],
+        [sql_db::int64_to_json(now), sql_db::int64_to_json(tid), key],
       ) {
         Ok(_) => Ok("{}")
         Err(e) => Err(e.message)

@@ -6,7 +6,7 @@
 // test channel's host (BETA_ORIGIN, stillfail-web-beta) is the web app's files through the same code. The share host
 // (SHARE_ORIGIN, stillfail-share) answers with the headers its _headers says (src/share.ts), read as Cloudflare reads
 // it: a path (or one ending in *), then its headers, indented.
-import { serveWeb } from "../src/web.ts";
+import { serveAdmin, serveWeb } from "../src/web.ts";
 type StaticEnv = { ASSETS: Fetcher; PUBLIC_ORIGIN: string; ADMIN_ORIGIN: string; PREVIEW_ORIGIN: string; PUBLIC_ORIGIN_ALIASES: string; ADMIN_ORIGIN_ALIASES: string; PREVIEW_ORIGIN_ALIASES: string; BETA_ORIGIN: string };
 type Site = "web" | "admin" | "preview";
 
@@ -18,6 +18,7 @@ export default {
     const on = (origin: string, alias: string) => url.origin === origin || url.origin === alias;
     const site: Site | null = on(env.PUBLIC_ORIGIN, env.PUBLIC_ORIGIN_ALIASES) || url.origin === env.BETA_ORIGIN ? "web" : on(env.ADMIN_ORIGIN, env.ADMIN_ORIGIN_ALIASES) ? "admin" : on(env.PREVIEW_ORIGIN, env.PREVIEW_ORIGIN_ALIASES) ? "preview" : null;
     if (!site) return new Response("no such host", { status: 404 });
+    if (site === "admin") return serveAdmin(request, (r) => files(r, env, site));
     return site === "web" ? serveWeb(request, env, (r) => files(r, env, site)) : files(request, env, site);
   },
 };

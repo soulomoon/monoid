@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import { deflateSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
@@ -246,7 +246,7 @@ test("final 13 member door routes + R2 regressions: SSE, 9 MiB Git blob, preset 
     assert.equal(putConn.status, 200, putConn.text);
     const delConn = await ask(owner, "DELETE", "/connects/c-home");
     assert.equal(delConn.status, 200, delConn.text);
-    assert.equal((await ask(owner, "DELETE", "/connects/c-home")).status, 404, "second DELETE 404");
+    assert.equal((await ask(owner, "DELETE", "/connects/c-home")).status, 400, "second DELETE refused 400 as Node's config edit (connects.ts save)");
 
     // Seed a bound single-session row for c-single and verify:
     // (a) DB write failure surfaces 500 (never silent 200) and rolls back config.json;
@@ -361,12 +361,12 @@ test("final 13 member door routes + R2 regressions: SSE, 9 MiB Git blob, preset 
     execFileSync("git", ["commit", "-q", "-m", "add 9MiB blob"], { cwd: seedRepo, env: gitEnv });
     execFileSync("git", ["clone", "--bare", "-q", seedRepo, bareRepo], { env: gitEnv });
 
-    const videoPath = join(wd, "uploads", "clip.mp4");
+    const videoPath = join(realpathSync(join(wd, "uploads")), "clip.mp4");
     writeFileSync(videoPath, Buffer.from("fake-mp4"));
     const posterId = createHash("sha256").update(videoPath).digest("hex").slice(0, 16);
     mkdirSync(join(a.data, "thumbs"), { recursive: true });
-    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
-    writeFileSync(join(a.data, "thumbs", `${posterId}.poster.jpg`), fakeJpeg);
+    const jpeg = readFileSync(new URL("../../../../station/test/fixtures/thumbs/photo-small.jpg", import.meta.url));
+    writeFileSync(join(a.data, "thumbs", `${posterId}.poster.jpg`), jpeg);
     db.prepare("INSERT INTO entries(thread,n,at,kind,author_kind,author,text) VALUES(?,1,1000,'message','person','alice@example.com','not a failure')").run(tid);
     db.prepare("INSERT INTO entries(thread,n,at,kind,author_kind,author,text) VALUES(?,2,?,'message','station','station','⚠️ synthetic station failure\ndetails here')").run(tid, failureAt);
     db.close();
@@ -440,7 +440,7 @@ test("final 13 member door routes + R2 regressions: SSE, 9 MiB Git blob, preset 
     const posterOk = await ask(owner, "GET", `/sessions/${ek}/poster?name=clip.mp4`);
     assert.equal(posterOk.status, 200, posterOk.text);
     assert.equal(posterOk.headers["content-type"], "image/jpeg");
-    assert.deepEqual(posterOk.raw, fakeJpeg);
+    assert.deepEqual(posterOk.raw, jpeg);
 
     // 12. POST /threads/:p/report (stable channel -> signed /v1/feedback with agentEnv & scrubbed logs; beta channel -> gated 404/403)
     assert.equal((await ask(viewer, "POST", `/threads/${tid}/report`, { n: 0 })).status, 400, "read-only viewer reaches validation on stable");

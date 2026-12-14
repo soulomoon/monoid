@@ -8,7 +8,7 @@ import { geminiDir } from "../src/agents/agy.ts";
 import { copilotHome } from "../src/agents/copilot.ts";
 import { cursorHome } from "../src/agents/cursor.ts";
 import type { Profile } from "../src/agents/runtime.ts";
-import { collectSkills, extractSlashInvocations, formatSkillInvocations, parseSkillFrontmatter, toListed } from "../src/sessions/skills.ts";
+import { collectSkills, extractSlashInvocations, formatSkillInvocations, parseSkillFrontmatter, resetSkillHeadCacheForTest, skillHeadCacheStatsForTest, toListed } from "../src/sessions/skills.ts";
 
 async function writeSkill(root: string, dirName: string, content: string): Promise<string> {
   const dir = join(root, dirName);
@@ -291,5 +291,33 @@ test("every built-in station skill has valid YAML frontmatter (no unquoted ': ' 
     const { frontmatter } = parseSkillFrontmatter(text);
     assert.equal(frontmatter.name, file.slice(0, -3), `${file} name must match filename`);
     assert.ok(frontmatter.description && frontmatter.description.length > 10, `${file} must have a non-empty description`);
+  }
+});
+
+test("collectSkills caches parsed skill heads by stat and invalidates immediately on edit", async () => {
+  const root = await mkdtemp(join(tmpdir(), "sf-skills-cache-"));
+  try {
+    const wsSkills = join(root, "skills");
+    for (let i = 0; i < 5; i++) {
+      await writeSkill(wsSkills, `sk-${i}`, `---\nname: sk-${i}\ndescription: Original desc ${i}\n---\n# Skill ${i}\n`);
+    }
+    resetSkillHeadCacheForTest();
+    const opts = { runtime: "agy" as const, workspaceSkillsDir: wsSkills, siteSkillsDir: null, homeDir: root };
+
+    const r1 = await collectSkills(opts);
+    assert.equal(r1.length, 5);
+    assert.deepEqual(skillHeadCacheStatsForTest(), { reads: 5, hits: 0, size: 5 });
+
+    const r2 = await collectSkills(opts);
+    assert.deepEqual(r2, r1);
+    assert.deepEqual(skillHeadCacheStatsForTest(), { reads: 5, hits: 5, size: 5 });
+
+    await writeSkill(wsSkills, "sk-0", "---\nname: sk-0\ndescription: Updated description for sk-0 immediately\n---\n# Skill Updated\n");
+    const r3 = await collectSkills(opts);
+    assert.deepEqual(skillHeadCacheStatsForTest(), { reads: 6, hits: 9, size: 5 });
+    const sk0 = r3.find((s) => s.name === "sk-0");
+    assert.equal(sk0?.description, "Updated description for sk-0 immediately");
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });

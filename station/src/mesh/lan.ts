@@ -106,3 +106,46 @@ export async function lanReach(neighbours = lanNeighbours(), send: (ip: string) 
 /// System Settings' Local Network list, where an app is let reach the LAN (macOS asks once, as the app first reaches it;
 /// refused then, it is switched on there).
 export const LOCAL_NETWORK_SETTINGS = "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork";
+
+/// The host of a path's address as iroh says it (`1.2.3.4:5`, `[fe80::1]:5`, or a bare address).
+function hostOf(addr: string): string {
+  const s = addr.trim();
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    return end < 0 ? "" : s.slice(1, end);
+  }
+  return s.split(":").length === 2 ? s.slice(0, s.indexOf(":")) : s;
+}
+
+/// A private, link-local or loopback IPv4 address (`hostOf`'s, dotted).
+function localV4(ip: string): boolean {
+  if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(ip)) return false;
+  const o = ip.split(".").map(Number);
+  return privateV4(ip) || o[0] === 127 || (o[0] === 169 && o[1] === 254);
+}
+
+/// Whether `addr` (a path's `ip`) is an address only a local network routes: RFC 1918, link-local, loopback, IPv6
+/// unique-local. Shared address space (100.64.0.0/10: carrier NAT, Tailscale) is not. Pion host_mesh `lan.pion`
+/// answers the same.
+export function isLanAddress(addr: string): boolean {
+  const host = (hostOf(addr).toLowerCase().split("%")[0] ?? "");
+  if (!host.includes(":")) return localV4(host);
+  if (host === "::1") return true;
+  const mapped = /^::ffff:([0-9.]+)$/.exec(host);
+  if (mapped !== null) return localV4(mapped[1]!);
+  if (!/^[0-9a-f]{1,4}:/.test(host)) return false;
+  const first = parseInt(host.slice(0, host.indexOf(":")), 16);
+  return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+}
+
+/// Whether the chosen one of a connection's `paths` goes direct (no relay) to an address of the local network: where a
+/// backup may go (replica/copies.ts, mesh/bus.ts `LAN_ONLY`). One naming neither relay nor address is a way of a mesh
+/// scope's own transport (client/shell mesh.rs `TransportAddr::Custom`), whose underlay may go through our relays: it
+/// counts only where the same connection has a way direct to an address of the local network (the peer is on it, so
+/// the scope reaches it there too; iroh may choose the scope's way between stations of one machine).
+export function onLan(paths: readonly { selected: boolean; relay?: string | null; ip?: string | null }[]): boolean {
+  const p = paths.find((x) => x.selected);
+  if (p === undefined || p.relay) return false;
+  if (typeof p.ip === "string" && p.ip !== "") return isLanAddress(p.ip);
+  return paths.some((x) => !x.relay && typeof x.ip === "string" && x.ip !== "" && isLanAddress(x.ip));
+}

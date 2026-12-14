@@ -1,0 +1,188 @@
+import "base_codec"
+import "crypto"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "evicted attachments survive until the last member deletes the thread or the chat returns" {
+  for restore in [false, true] {
+    let st = dm_open_store()
+    let db = st.db
+    dm_insert_session(db, "a")
+    dm_insert_session(db, "b")
+    match db.exec(
+      "UPDATE sessions SET archived_at = 2;" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1);" +
+      "WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n < 503) " +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at,attachments) " +
+      "SELECT 1,n,'message','person','p','private',1,json_array(json_object('path','/p'||n)) FROM nums;" +
+      "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter,attachments) VALUES " +
+      "(1,1,'1','agent','a','private',1,'{}',json_array(json_object('path','/letter'),json_object('path','/p1')))," +
+      "(1,2,'2','agent','a','tail',2,'{}',NULL);",
+    ) {
+      Ok(_) => ()
+      Err(e) => panic(e.message)
+    }
+    let max_n : Map[String, (Int64, Int64)] = Map::new()
+    max_n.set("1", (503L, 2L))
+    let plan = station_store::CloudEvictPlan::{
+      anchor: "a", members: ["a"], threads: [1L], max_archived_at: 2L, max_n: max_n, targets: [],
+      evicted_threads: [], evicted_sessions: [], max_touched_at: -1L,
+    }
+    match station_store::cloud_evict(db, plan, 3L) {
+      Ok(true) => ()
+      Ok(false) => panic("eviction refused")
+      Err(e) => panic(e.message)
+    }
+    let count = fn() -> Int64 { dm_count(db, "SELECT COUNT(*) AS n FROM evicted_attachments", []) }
+    debug_assert(count() == 503L, "only distinct paths of removed rows")
+    if restore {
+      debug_assert(station_store::cloud_chat_back(db, [1L]).is_ok() && count() == 0L, "chat back")
+    } else {
+      debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'b','ember',1)").is_ok(), "new member")
+      let paths : Map[String, Bool] = Map::new()
+      let data = scratch("evicted-attachment")
+      let thumb = data + "/thumbs/" + crypto::sha256_hex("/p502".to_bytes()).slice(0, 32) + ".p.jpg"
+      let served = data + "/remote/served/" + crypto::sha256_hex("[\"/letter\"]".to_bytes())
+      debug_assert(station_sys::mkdir_p(data + "/thumbs") && station_sys::mkdir_p(data + "/remote/served"), "cache roots")
+      for p in [thumb, served] { debug_assert(station_sys::write_file_atomic(p, "cache".to_bytes()), "cache") }
+      debug_assert(st.delete_session("a", attachments=Some(paths)).is_ok(), "first deletion")
+      debug_assert(paths.keys().length() == 0 && count() == 503L, "shared thread")
+      debug_assert(st.delete_session("b", attachments=Some(paths)).is_ok(), "last deletion")
+      debug_assert(paths.keys().length() == 504 && paths.contains("/p503") && paths.contains("/letter") && count() == 0L, "all paths")
+      clean_attachment_derivative_caches(station_sys::realpath(data).unwrap_or(data), paths.keys(), [])
+      for p in [thumb, served] { debug_assert(station_sys::lstat_raw(p).is_none(), "removed cache") }
+    }
+    db.close()
+  }
+}
+
+test "evicted external uploads need a recorded path and readable sibling references" {
+  let repo = lw_temp_dir("evicted-repo")
+  let env = ["PATH=" + station_sys::env_get("PATH").unwrap_or("/usr/bin:/bin"), "HOME=" + repo, "GIT_CONFIG_NOSYSTEM=1"]
+  let (status, out) = gi_run_git(91030L, ["init", "-q"], repo, env)
+  debug_assert(status == 0, out)
+  let uploads = repo + "/uploads"
+  debug_assert(station_sys::mkdir_p(uploads), "repo uploads")
+  let file = uploads + "/2026-12-10T10-00-00-abcdef-old.png"
+  for scenario in ["legacy", "partial", "unreadable", "recorded", "empty", "nul"] {
+    let dir = lw_temp_dir("evicted-external")
+    let db = cold_ok(sql_db::Db::create(dir + "/stillfail.db"), "database")
+    let jobs = abp_jobs(dir)
+    let owner = wt_test_owner(dir)
+    cold_ok(station_store::init_schema(db), "schema")
+    debug_assert(station_sys::write_file_atomic(file, "picture".to_bytes()), "repo attachment")
+    lw_insert_session(db, "a", "codex", repo, repo, "sid-a")
+    cold_ok(db.exec(
+      "UPDATE sessions SET archived_at=2 WHERE key='a';" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1);" +
+      "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES" +
+      "(1,1,'message','agent','a','picture',1),(1,2,'message','agent','a','tail',2);",
+    ), "thread")
+    let args = [base_codec::json_str(file)]
+    let _ = cold_ok(db.run("UPDATE entries SET attachments=json_array(json_object('path',?)) WHERE thread=1 AND n=1", args), "attachment")
+    let max_n : Map[String, (Int64, Int64)] = Map::new()
+    max_n.set("1", (2L, 0L))
+    let plan = station_store::CloudEvictPlan::{
+      anchor: "a", members: ["a"], threads: [1L], max_archived_at: 2L, max_n: max_n, targets: [],
+      evicted_threads: [], evicted_sessions: [], max_touched_at: -1L,
+    }
+    debug_assert(cold_ok(station_store::cloud_evict(db, plan, 3L), "evict"), "evict picture")
+    let recorded = fn() -> Int64 { dm_count(db, "SELECT count(*) AS n FROM evicted_attachments WHERE thread=1 AND path=?", args) }
+    debug_assert(recorded() == 1L, "the pruned entry leaves a path")
+    let remove = fn() -> Result[DeleteSessionCleanup, String] { delete_session_db_and_plan_at(10L, db, jobs, owner, "a") }
+    if scenario == "legacy" {
+      cold_ok(db.exec("CREATE TRIGGER abort_delete AFTER DELETE ON threads BEGIN SELECT RAISE(ABORT,'rollback'); END"), "reject delete")
+      match remove() {
+        Err(e) => debug_assert(e.contains("rollback"), e)
+        Ok(_) => panic("the delete should roll back")
+      }
+      debug_assert(recorded() == 1L && dm_count(db, "SELECT count(*) AS n FROM sessions WHERE key='a'", []) == 1L, "path and owner survived rollback")
+      debug_assert(lw_read(file) == "picture", "attachment survived rollback")
+      cold_ok(db.exec("DROP TRIGGER abort_delete; DELETE FROM evicted_attachments"), "legacy record")
+    }
+    if scenario != "legacy" && scenario != "recorded" {
+      lw_insert_session(db, "b", "codex", repo, repo, "sid-b")
+      cold_ok(db.exec(
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'ember','CHAT','sibling',1);" +
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'b','ember',1);",
+      ), "sibling")
+      if scenario == "partial" {
+        cold_ok(db.exec("UPDATE threads SET cloud_evicted_at=3 WHERE id=2; UPDATE sessions SET cloud_evicted_at=3 WHERE key='b'"), "cold sibling")
+        cold_ok(station_store::cloud_transcripts_back(db, ["b"]), "only sibling transcripts return")
+      } else {
+        let value = match scenario {
+          "empty" => "[{\"path\":\"\"}]"
+          "nul" => base_codec::json_stringify(base_codec::json_arr([base_codec::json_obj([("path",base_codec::json_str("/elsewhere\x00"))])]))
+          _ => "broken"
+        }
+        let _ = cold_ok(db.run("INSERT INTO entries(thread,n,kind,author_kind,author,text,at,attachments) VALUES(2,1,'message','agent','b','picture',1,?)",
+          [base_codec::json_str(value)]), "sibling with an empty or unreadable path")
+      }
+    }
+    let cleanup = cold_ok(remove(), "delete session")
+    debug_assert(recorded() == 0L, "delete the recorded path")
+    let paths = decode_string_list(cleanup.removed_attachments_json)
+    if scenario == "legacy" {
+      debug_assert(paths.length() == 0, "the old eviction supplies no paths to clean")
+    } else {
+      debug_assert(paths == [file], "clean only the path from the record")
+      let real_repo = station_sys::realpath(repo).unwrap_or(repo)
+      let real_file = station_sys::realpath(file).unwrap_or(file)
+      debug_assert(workspace_attachment_referenced(db, dir, real_repo, real_file, "a") == (scenario != "recorded" && scenario != "empty"), "sibling references for " + scenario)
+    }
+    let _ = cold_ok(cleanup.run_fs(), "remove files")
+    if scenario == "recorded" || scenario == "empty" {
+      debug_assert(station_sys::lstat_raw(file).is_none(), "delete the unreferenced upload")
+    } else {
+      debug_assert(lw_read(file) == "picture", "keep the upload for " + scenario)
+    }
+    db.close()
+    lw_rm(dir)
+  }
+  lw_rm(repo)
+}
+
+test "evicted external uploads respect enclosing and nested Git indexes" {
+  let root = lw_temp_dir("evicted-git-ancestry")
+  let parent = root + "/parent"
+  let workspace = parent + "/workspace"
+  let uploads = workspace + "/uploads"
+  let nested = uploads + "/nested"
+  let plain = root + "/plain"
+  let broken = root + "/broken"
+  let env = ["PATH=" + station_sys::env_get("PATH").unwrap_or("/usr/bin:/bin"), "HOME=" + root, "GIT_CONFIG_NOSYSTEM=1"]
+  for dir in [nested, plain, broken] { debug_assert(station_sys::mkdir_p(dir), dir) }
+  let git = fn(dir : String, args : Array[String]) -> Unit {
+    let (status, out) = gi_run_git(91031L, args, dir, env)
+    debug_assert(status == 0, out)
+  }
+  let parent_tracked = "workspace/uploads/nested/2026-12-10T10-00-00-abcdef-parent[1].png"
+  let nested_tracked = "2026-12-10T10-00-00-abcdef-nested.png"
+  let untracked = workspace + "/uploads/2026-12-10T10-00-00-abcdef-untracked.png"
+  let plain_file = plain + "/upload"
+  let broken_file = broken + "/upload"
+  for file in [parent + "/" + parent_tracked, nested + "/" + nested_tracked, untracked, plain_file, broken_file] {
+    debug_assert(station_sys::write_file_atomic(file, "upload".to_bytes()), file)
+  }
+  git(parent, ["init", "-q"])
+  git(parent, ["--literal-pathspecs", "add", "--", parent_tracked])
+  git(nested, ["init", "-q"])
+  git(nested, ["add", "--", nested_tracked])
+  git(broken, ["init", "-q"])
+  debug_assert(station_sys::write_file_atomic(broken + "/.git/index", "corrupt index".to_bytes()), "broken index")
+  let protect = fn(ws : String, file : String) -> Bool {
+    host_upkeep::is_git_tracked_or_unsafe(station_sys::realpath(ws).unwrap_or(ws), station_sys::realpath(file).unwrap_or(file))
+  }
+  debug_assert(protect(workspace, parent + "/" + parent_tracked), "protect a literal filename tracked only by the outer repository")
+  debug_assert(protect(workspace, nested + "/" + nested_tracked), "protect a nested repository's index")
+  debug_assert(!protect(workspace, untracked), "allow an untracked file in the outer repository")
+  debug_assert(!protect(plain, plain_file), "allow a confirmed non-repository")
+  debug_assert(protect(broken, broken_file), "keep the upload when Git cannot read its index")
+  debug_assert(station_sys::mkdir_p(plain + "/.git"), "broken Git metadata marker")
+  debug_assert(protect(plain, plain_file), "a broken .git directory is uncertain")
+  lw_rm(root)
+}

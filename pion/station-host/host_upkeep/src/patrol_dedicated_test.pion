@@ -1,0 +1,481 @@
+// Focused unit tests for host_upkeep dedicated-host external cache eviction wiring
+// and upkeep-state.json read/write failure in-memory timestamp fallback.
+
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "station_common"
+import "station_jobs"
+import "station_ops"
+import "station_sys"
+
+let PD_HOUR : Int64 = station_jobs::HOUR_MS
+let PD_MIN : Int64 = 60000L
+let PD_GIB : Int64 = 1073741824L
+
+fn pd_mktemp(name : String) -> String {
+  let dir = "/tmp/sf-pd-" + name + "-" + host_shim::pid().to_string() + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(dir + "/run"), "mkdir " + dir)
+  dir
+}
+
+fn pd_cleanup(dir : String) -> Unit {
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+fn pd_write_config(data : String, json_text : String) -> Unit {
+  debug_assert(station_sys::write_file_atomic(data + "/config.json", json_text.to_bytes(), 384), "write config.json")
+}
+
+fn pd_state_field(data : String, key : String) -> Option[Int64] {
+  match station_sys::read_file_strict(data + "/upkeep-state.json") {
+    Ok(b) => match base_codec::json_parse(b.to_string()) {
+      Ok(doc) => station_common::json_int64_field(doc, key)
+      Err(_) => None
+    }
+    Err(_) => None
+  }
+}
+
+fn pd_save_fn(data : String) -> (String, base_codec::Json) -> Result[Unit, String] {
+  fn(k : String, v : base_codec::Json) -> Result[Unit, String] {
+    save_field_with_wait(data, k, v, fn(_ms : Int) -> Unit { () })
+  }
+}
+
+fn pd_is_dedicated(data : String) -> () -> Bool {
+  fn() -> Bool {
+    resolve_machine_role_sys(data).role is station_ops::MachineRole::Dedicated
+  }
+}
+
+fn pd_seed_mbc_unit(home : String, bucket : String, unit : String, payload : String = "obj-bytes") -> String {
+  let upath = home + "/stillfail-ci/mbui/mbc/" + bucket + "/" + unit
+  debug_assert(station_sys::mkdir_p(upath), "mkdir " + upath)
+  debug_assert(station_sys::write_file_atomic(upath + "/obj", payload.to_bytes(), 384), "write obj")
+  upath
+}
+
+test "patrol-dedicated: personal role (default and explicit) makes 0 $HOME syscalls and never writes lastExternalCachesAt" {
+  let now = 1800000000000L
+  let data = pd_mktemp("personal")
+  let home = data + "/fake-home"
+  let u1 = "aa11111111111111111111111111111111111111"
+  let _ = pd_seed_mbc_unit(home, "aa", u1)
+  let t = host_runtime::CancelToken::new()
+  let lock = Mutex::new(0)
+  let errors : Array[String] = []
+  let on_err = fn(e : String) -> Unit { errors.push(e) }
+  let ded = DedicatedCacheState::new()
+
+  let sys = station_jobs::sys_fs()
+  let sys_ports = station_jobs::sys_dedicated_cache_ports()
+  let home_calls = [0]
+  let fs_touches = [0]
+  let spy_fs = station_jobs::FsPort::{
+    ..sys,
+    lstat: fn(path : String) -> Option[station_jobs::FsStat] {
+      if path.starts_with(home) { fs_touches[0] = fs_touches[0] + 1 }
+      (sys.lstat)(path)
+    },
+    read_dir: fn(path : String) -> Option[Array[String]] {
+      if path.starts_with(home) { fs_touches[0] = fs_touches[0] + 1 }
+      (sys.read_dir)(path)
+    },
+  }
+  let hooks = DedicatedCacheHooks::{
+    fs: Some(spy_fs),
+    ports: Some(station_jobs::DedicatedCachePorts::{
+      ..sys_ports,
+      homedir: fn() -> Option[String] {
+        home_calls[0] = home_calls[0] + 1
+        Some(home)
+      },
+    }),
+    role: None,
+    max_buckets: 4,
+    max_units: 64,
+  }
+
+  // 1) Default (unset config.json) resolves to Personal on non-VM data path and performs 0 $HOME syscalls.
+  let role_default = resolve_machine_role_sys(data, os_override=Some("darwin"))
+  debug_assert(role_default.role is station_ops::MachineRole::Personal && role_default.source == "default", "unset machine defaults to personal")
+  let r1 = run_dedicated_caches_core(t, data, on_err, lock, ded, "ok", now, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(r1 is Ok(_), "default personal returns Ok")
+  debug_assert(home_calls[0] == 0 && fs_touches[0] == 0, "default personal makes 0 $HOME calls")
+  debug_assert(pd_state_field(data, "lastExternalCachesAt").is_none(), "default personal does not persist lastExternalCachesAt")
+
+  // 2) Explicit "machine":"personal" wins even under Low pressure & even if Linux VM markers exist.
+  pd_write_config(data, "{\"machine\":\"personal\"}")
+  let marker = data + "/fake-system"
+  let cmdline = data + "/fake-cmdline"
+  debug_assert(station_sys::write_file_atomic(marker, "vm".to_bytes(), 384), "write marker")
+  debug_assert(station_sys::write_file_atomic(cmdline, "quiet monoid.vm=1".to_bytes(), 384), "write cmdline")
+  let role_explicit = resolve_machine_role_sys(data, os_override=Some("linux"), proc_cmdline_path=cmdline, monoid_system_path=marker)
+  debug_assert(role_explicit.role is station_ops::MachineRole::Personal && role_explicit.source == "config", "explicit personal wins")
+  let r2 = run_dedicated_caches_core(t, data, on_err, lock, ded, "low", now, station_jobs::EXTERNAL_CACHES_PRESSURE_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(r2 is Ok(_), "explicit personal returns Ok")
+  debug_assert(home_calls[0] == 0 && fs_touches[0] == 0, "explicit personal makes 0 $HOME calls under low pressure")
+  debug_assert(pd_state_field(data, "lastExternalCachesAt").is_none(), "explicit personal never writes lastExternalCachesAt")
+  debug_assert(errors.length() == 0, "no errors on personal role")
+
+  // 3) Linux monoid-vm marker probe rejects symlinked marker and accepts regular file when data is under /data.
+  let sym_marker = data + "/sym-system"
+  let _ = station_sys::symlink(marker, sym_marker)
+  let r_sym = resolve_machine_role_with(
+    base_codec::json_obj([]),
+    "/data/station-probe",
+    fn(_p : String) -> Option[String] { Some("monoid.vm=prod") },
+    os_override=Some("linux"),
+    proc_cmdline_path=cmdline,
+    monoid_system_path=sym_marker,
+  )
+  debug_assert(r_sym.role is station_ops::MachineRole::Personal, "symlinked monoid system marker must resolve personal")
+  pd_cleanup(data)
+}
+
+test "patrol-dedicated: dedicated upkeep_round evicts idle mbc unit, preserves fresh/flock-busy units and .lock inode, persists and throttles" {
+  let now = 1800000000000L
+  let data = pd_mktemp("ded-round")
+  pd_write_config(data, "{\"machine\":\"dedicated\"}")
+  let home = data + "/fake-home"
+  let bucket = home + "/stillfail-ci/mbui/mbc/aa"
+  let u_idle = "aa11111111111111111111111111111111111111"
+  let u_fresh = "aa22222222222222222222222222222222222222"
+  let u_locked = "aa33333333333333333333333333333333333333"
+  let _ = pd_seed_mbc_unit(home, "aa", u_idle, payload="old-obj")
+  let _ = pd_seed_mbc_unit(home, "aa", u_fresh, payload="new-obj")
+  let _ = pd_seed_mbc_unit(home, "aa", u_locked, payload="busy-obj")
+  debug_assert(station_sys::write_file_atomic(bucket + "/" + u_idle + ".lock", "".to_bytes(), 384), "write idle lock")
+  debug_assert(station_sys::write_file_atomic(bucket + "/" + u_locked + ".lock", "".to_bytes(), 384), "write locked lock")
+
+  let sys = station_jobs::sys_fs()
+  let lock_ino_before = match (sys.lstat)(bucket + "/" + u_idle + ".lock") {
+    Some(st) => st.ino
+    None => panic("missing idle .lock")
+  }
+  let held_unlock : Array[() -> Unit] = []
+  let sys_ports = station_jobs::sys_dedicated_cache_ports()
+  let try_flock_fn = if station_sys::os_name() != "win32" {
+    match station_sys::flock_try_nofollow(bucket + "/" + u_locked + ".lock", true) {
+      station_sys::FlockTryResult::Acquired(lh) => {
+        held_unlock.push(fn() -> Unit { let _ = lh.unlock() })
+      }
+      _ => panic("failed to acquire test flock on u_locked.lock")
+    }
+    sys_ports.try_flock
+  } else {
+    fn(path : String, create : Bool) -> station_jobs::FlockProbeOutcome {
+      if path.ends_with(u_locked + ".lock") {
+        station_jobs::FlockProbeOutcome::Busy
+      } else {
+        (sys_ports.try_flock)(path, create)
+      }
+    }
+  }
+
+  let aged_fs = station_jobs::FsPort::{
+    ..sys,
+    lstat: fn(path : String) -> Option[station_jobs::FsStat] {
+      match (sys.lstat)(path) {
+        Some(st) => {
+          if path.ends_with("/" + u_idle) || path.ends_with("/" + u_locked) {
+            Some(station_jobs::FsStat::{ ..st, mtime_ms: now - 13L * PD_HOUR })
+          } else if path.ends_with("/" + u_fresh) {
+            Some(station_jobs::FsStat::{ ..st, mtime_ms: now - 1L * PD_HOUR })
+          } else {
+            Some(st)
+          }
+        }
+        None => None
+      }
+    },
+  }
+  let home_calls = [0]
+  let hooks = DedicatedCacheHooks::{
+    fs: Some(aged_fs),
+    ports: Some(station_jobs::DedicatedCachePorts::{
+      ..sys_ports,
+      homedir: fn() -> Option[String] {
+        home_calls[0] = home_calls[0] + 1
+        Some(home)
+      },
+      try_flock: try_flock_fn,
+    }),
+    role: None,
+    max_buckets: 4,
+    max_units: 64,
+  }
+
+  let t = host_runtime::CancelToken::new()
+  let lock = Mutex::new(0)
+  let errors : Array[String] = []
+  let on_err = fn(e : String) -> Unit { errors.push(e) }
+  let ded = DedicatedCacheState::new()
+
+  let r1 = run_dedicated_caches_core(t, data, on_err, lock, ded, "ok", now, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(r1 is Ok(_), "first dedicated round Ok")
+  debug_assert(home_calls[0] == 1, "dedicated upkeep_round scanned once")
+  debug_assert(!(sys.exists)(bucket + "/" + u_idle), "13h idle unit evicted")
+  debug_assert((sys.exists)(bucket + "/" + u_fresh), "1h fresh unit preserved")
+  debug_assert((sys.exists)(bucket + "/" + u_locked), "flock-held unit preserved")
+  let lock_ino_after = match (sys.lstat)(bucket + "/" + u_idle + ".lock") {
+    Some(s) => s.ino
+    None => panic("idle .lock must be preserved")
+  }
+  debug_assert(lock_ino_after == lock_ino_before, ".lock inode preserved after unit eviction")
+  debug_assert(pd_state_field(data, "lastExternalCachesAt") == Some(now), "lastExternalCachesAt persisted")
+
+  // Repeat call within EXTERNAL_CACHES_EVERY_MS (1h) skips scan and keeps timestamp unchanged.
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, ded, "ok", now + 20L * PD_MIN, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(home_calls[0] == 1, "within EXTERNAL_CACHES_EVERY_MS skips repeat scan")
+  debug_assert(pd_state_field(data, "lastExternalCachesAt") == Some(now), "timestamp unchanged while throttled")
+
+  // Fresh DedicatedCacheState (simulating restart) honors persisted lastExternalCachesAt on disk.
+  let ded_restarted = DedicatedCacheState::new()
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, ded_restarted, "ok", now + 30L * PD_MIN, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(home_calls[0] == 1, "restarted state honors persisted lastExternalCachesAt")
+
+  // After EXTERNAL_CACHES_EVERY_MS (1h), scan runs again and persists new timestamp.
+  let t2 = now + station_jobs::EXTERNAL_CACHES_EVERY_MS + PD_MIN
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, ded, "ok", t2, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(home_calls[0] == 2, "after EXTERNAL_CACHES_EVERY_MS scans again")
+  debug_assert(pd_state_field(data, "lastExternalCachesAt") == Some(t2), "timestamp updated after next due scan")
+  debug_assert(errors.length() == 0, "no errors")
+
+  for u in held_unlock { u() }
+  pd_cleanup(data)
+}
+
+test "patrol-dedicated: relieve_if_low triggers at EXTERNAL_CACHES_PRESSURE_MS and shares no-gain backoff with upkeep_round" {
+  let now = 1800000000000L
+  let data = pd_mktemp("pressure-nogain")
+  pd_write_config(data, "{\"machine\":\"dedicated\"}")
+  let home = data + "/fake-home"
+  let u_soft = "aa11111111111111111111111111111111111111"
+  let u_big = "bb22222222222222222222222222222222222222"
+  let u_2h = "bb33333333333333333333333333333333333333"
+  let p_soft = pd_seed_mbc_unit(home, "aa", u_soft)
+  let p_big = pd_seed_mbc_unit(home, "bb", u_big)
+
+  let sys = station_jobs::sys_fs()
+  let sys_ports = station_jobs::sys_dedicated_cache_ports()
+  let now_cell = [now]
+  let big_fs = station_jobs::FsPort::{
+    ..sys,
+    lstat: fn(path : String) -> Option[station_jobs::FsStat] {
+      match (sys.lstat)(path) {
+        Some(st) => {
+          if path.ends_with("/" + u_soft) {
+            Some(station_jobs::FsStat::{ ..st, mtime_ms: now_cell[0] - 4L * PD_HOUR })
+          } else if path.ends_with("/" + u_big) {
+            Some(station_jobs::FsStat::{ ..st, mtime_ms: now_cell[0] - 2L * PD_HOUR })
+          } else if path.ends_with("/" + u_2h) {
+            Some(station_jobs::FsStat::{ ..st, mtime_ms: now_cell[0] - 2L * PD_HOUR })
+          } else if path.ends_with("/" + u_big + "/obj") {
+            Some(station_jobs::FsStat::{ ..st, size: 70L * 1048576L })
+          } else {
+            Some(st)
+          }
+        }
+        None => None
+      }
+    },
+  }
+  let home_calls = [0]
+  let free_cell = [10L * PD_GIB]
+  let hooks = DedicatedCacheHooks::{
+    fs: Some(big_fs),
+    ports: Some(station_jobs::DedicatedCachePorts::{
+      ..sys_ports,
+      homedir: fn() -> Option[String] {
+        home_calls[0] = home_calls[0] + 1
+        Some(home)
+      },
+      disk_free: fn(_p : String) -> Option[Int64] { Some(free_cell[0]) },
+    }),
+    role: None,
+    max_buckets: 4,
+    max_units: 64,
+  }
+
+  let t = host_runtime::CancelToken::new()
+  let lock = Mutex::new(0)
+  let errors : Array[String] = []
+  let on_err = fn(e : String) -> Unit { errors.push(e) }
+  let shared = DedicatedCacheState::new()
+
+  // 1) Soft relief triggers and evicts 4h u_soft (>3h) while preserving 2h u_big (<3h).
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, shared, "soft", now, station_jobs::EXTERNAL_CACHES_PRESSURE_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(home_calls[0] == 1, "soft relief ran scan")
+  debug_assert(!(sys.exists)(p_soft), "4h unit evicted on soft tier")
+  debug_assert((sys.exists)(p_big), "2h unit preserved on soft tier")
+  debug_assert(pd_state_field(data, "lastExternalCachesAt") == Some(now), "soft relief persisted lastExternalCachesAt")
+
+  // 2) At +15m (<30m pressure, <1h ok): both relieve_if_low and upkeep_round skip via shared state.
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, shared, "low", now + 15L * PD_MIN, station_jobs::EXTERNAL_CACHES_PRESSURE_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, shared, "ok", now + 15L * PD_MIN, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(home_calls[0] == 1, "shared state throttles both relief and upkeep_round")
+
+  // 3) At +30m (EXTERNAL_CACHES_PRESSURE_MS) on Low tier: 70 MiB removed with 0 disk_free gain arms 6h backoff.
+  let t2 = now + station_jobs::EXTERNAL_CACHES_PRESSURE_MS
+  now_cell[0] = t2
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, shared, "low", t2, station_jobs::EXTERNAL_CACHES_PRESSURE_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(home_calls[0] == 2, "low relief ran at +30m")
+  debug_assert(!(sys.exists)(p_big), "2h unit evicted on low tier")
+  debug_assert(shared.no_gain_until() == t2 + station_jobs::EXTERNAL_NO_GAIN_BACKOFF_MS, "6h no-gain backoff armed in shared state")
+
+  // 4) At t2 + 30m on Low tier (inside 6h backoff): clamped to ok (12h), so new 2h unit is preserved.
+  let t3 = t2 + station_jobs::EXTERNAL_CACHES_PRESSURE_MS
+  now_cell[0] = t3
+  let p_2h = pd_seed_mbc_unit(home, "bb", u_2h)
+  let _ = run_dedicated_caches_core(t, data, on_err, lock, shared, "low", t3, station_jobs::EXTERNAL_CACHES_PRESSURE_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(home_calls[0] == 3, "clamped scan ran at t2+30m")
+  debug_assert((sys.exists)(p_2h), "2h unit preserved while shared no-gain backoff is active")
+  debug_assert(errors.length() == 0, "no errors")
+  pd_cleanup(data)
+}
+
+test "patrol-dedicated: mid-scan config flip from dedicated to personal aborts immediately" {
+  let now = 1800000000000L
+  let data = pd_mktemp("flip-personal")
+  pd_write_config(data, "{\"machine\":\"dedicated\"}")
+  let home = data + "/fake-home"
+  let u1 = "aa11111111111111111111111111111111111111"
+  let u2 = "bb22222222222222222222222222222222222222"
+  let p1 = pd_seed_mbc_unit(home, "aa", u1)
+  let p2 = pd_seed_mbc_unit(home, "bb", u2)
+
+  let sys = station_jobs::sys_fs()
+  let sys_ports = station_jobs::sys_dedicated_cache_ports()
+  let flipped = [false]
+  let flip_fs = station_jobs::FsPort::{
+    ..sys,
+    lstat: fn(path : String) -> Option[station_jobs::FsStat] {
+      match (sys.lstat)(path) {
+        Some(st) => {
+          if path.ends_with("/" + u1) || path.ends_with("/" + u2) {
+            Some(station_jobs::FsStat::{ ..st, mtime_ms: now - 20L * PD_HOUR })
+          } else {
+            Some(st)
+          }
+        }
+        None => None
+      }
+    },
+    rmdir: fn(path : String) -> Bool {
+      let ok = (sys.rmdir)(path)
+      if ok && path.ends_with("/" + u1) && !flipped[0] {
+        flipped[0] = true
+        pd_write_config(data, "{\"machine\":\"personal\"}")
+      }
+      ok
+    },
+  }
+  let hooks = DedicatedCacheHooks::{
+    fs: Some(flip_fs),
+    ports: Some(station_jobs::DedicatedCachePorts::{
+      ..sys_ports,
+      homedir: fn() -> Option[String] { Some(home) },
+    }),
+    role: None,
+    max_buckets: 1,
+    max_units: 1,
+  }
+
+  let t = host_runtime::CancelToken::new()
+  let lock = Mutex::new(0)
+  let ded = DedicatedCacheState::new()
+  let _ = run_dedicated_caches_core(t, data, fn(_e : String) -> Unit { () }, lock, ded, "ok", now, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), pd_save_fn(data), hooks=hooks)
+  debug_assert(flipped[0], "first batch completed and flipped config.json to personal")
+  debug_assert(!(sys.exists)(p1), "first unit evicted before flip")
+  debug_assert((sys.exists)(p2), "second bucket unit untouched after flip to personal")
+  pd_cleanup(data)
+}
+
+test "patrol-dedicated: upkeep-state.json read/parse/write failures fall back to in-memory timestamps without re-run loops" {
+  let now = 1800000000000L
+  let data = pd_mktemp("state-fallback")
+  pd_write_config(data, "{\"machine\":\"dedicated\"}")
+  let home = data + "/fake-home"
+  debug_assert(station_sys::mkdir_p(home + "/stillfail-ci/mbui/mbc"), "mkdir mbc")
+
+  let t = host_runtime::CancelToken::new()
+  let lock = Mutex::new(0)
+  let errors : Array[String] = []
+  let on_err = fn(e : String) -> Unit { errors.push(e) }
+  let st = PatrolState::new(now)
+  let save = pd_save_fn(data)
+
+  let sys_ports = station_jobs::sys_dedicated_cache_ports()
+  let home_calls = [0]
+  let hooks = DedicatedCacheHooks::{
+    fs: None,
+    ports: Some(station_jobs::DedicatedCachePorts::{
+      ..sys_ports,
+      homedir: fn() -> Option[String] {
+        home_calls[0] = home_calls[0] + 1
+        Some(home)
+      },
+    }),
+    role: None,
+    max_buckets: 4,
+    max_units: 64,
+  }
+
+  let orphan_runs = [0]
+  let branch_runs = [0]
+  let run_round = fn(ts_now : Int64) -> Unit {
+    let (last_branches, last_orphans) = load_patrol_timestamps(data, lock, st, on_err)
+    let _ = last_branches
+    match repo_branches_due(data, ts_now, lock, timestamps=Some(st.timestamps), on_error=Some(on_err)) {
+      Ok(true) => {
+        branch_runs[0] = branch_runs[0] + 1
+        let _ = record_repo_branches_done(data, ts_now, lock, save, timestamps=Some(st.timestamps), on_error=Some(on_err))
+      }
+      _ => ()
+    }
+    let _ = run_orphan_rooms_step(last_orphans, ts_now, lock, st.timestamps, save, on_err, fn() -> Result[Unit, String] {
+      orphan_runs[0] = orphan_runs[0] + 1
+      Ok(())
+    })
+    let _ = run_dedicated_caches_core(t, data, on_err, lock, st.dedicated, "ok", ts_now, station_jobs::EXTERNAL_CACHES_EVERY_MS, pd_is_dedicated(data), save, hooks=hooks)
+  }
+
+  // Round 1 at `now`: runs all three and writes upkeep-state.json + updates in-memory caches.
+  run_round(now)
+  debug_assert(branch_runs[0] == 1 && orphan_runs[0] == 1 && home_calls[0] == 1, "round 1 ran all three once")
+  debug_assert(pd_state_field(data, "lastRepoBranchesAt") == Some(now), "round 1 persisted lastRepoBranchesAt")
+  debug_assert(pd_state_field(data, "lastOrphanRoomsAt") == Some(now), "round 1 persisted lastOrphanRoomsAt")
+  debug_assert(pd_state_field(data, "lastExternalCachesAt") == Some(now), "round 1 persisted lastExternalCachesAt")
+
+  // Corrupt upkeep-state.json with malformed JSON -> state_fields_at returns Err and Round 2 falls back to memory.
+  debug_assert(station_sys::write_file_atomic(data + "/upkeep-state.json", "{corrupt-json".to_bytes(), 384), "corrupt upkeep-state.json")
+  debug_assert(state_fields_at(data).is_err(), "state_fields_at must return Err on malformed JSON")
+  run_round(now + 15L * PD_MIN)
+  debug_assert(errors.length() > 0, "corrupt upkeep-state.json reported via error callback")
+  debug_assert(branch_runs[0] == 1, "corrupt state fell back to memory for lastRepoBranchesAt")
+  debug_assert(orphan_runs[0] == 1, "corrupt state fell back to memory for lastOrphanRoomsAt")
+  debug_assert(home_calls[0] == 1, "corrupt state fell back to memory for lastExternalCachesAt")
+
+  // Non-root POSIX 0200 unreadable upkeep-state.json: read error falls back to memory AND write failure updates memory first.
+  if station_sys::os_name() != "win32" && station_sys::geteuid() != 0 {
+    let state_path = data + "/upkeep-state.json"
+    debug_assert(station_sys::write_file_atomic(state_path, "{\"preserve\":1}".to_bytes(), 384), "seed valid json")
+    debug_assert(station_sys::chmod(state_path, 128), "chmod 0200")
+    debug_assert(state_fields_at(data).is_err(), "state_fields_at must return Err on 0200 EACCES")
+    let errs_before = errors.length()
+    run_round(now + 30L * PD_MIN)
+    debug_assert(errors.length() > errs_before, "0200 read error reported")
+    debug_assert(branch_runs[0] == 1 && orphan_runs[0] == 1 && home_calls[0] == 1, "0200 read error skipped all three via memory fallback")
+
+    // Advance past EXTERNAL_CACHES_EVERY_MS while 0200 makes save_field fail:
+    // memory updates BEFORE write so +15m does NOT re-run in a loop.
+    run_round(now + station_jobs::EXTERNAL_CACHES_EVERY_MS + 35L * PD_MIN)
+    debug_assert(home_calls[0] == 2, "due dedicated cache scan ran despite unreadable/unwritable state file")
+    run_round(now + station_jobs::EXTERNAL_CACHES_EVERY_MS + 50L * PD_MIN)
+    debug_assert(home_calls[0] == 2, "failed save_field did not cause 15m re-run loop")
+    debug_assert(station_sys::chmod(state_path, 384), "restore 0600")
+  }
+  pd_cleanup(data)
+}

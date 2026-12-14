@@ -1,5 +1,6 @@
 import "base_codec"
 import "host_runtime"
+import "pieces"
 import "proc"
 import "station_common"
 import "station_tools"
@@ -17,11 +18,12 @@ let MCP_HTTP_CLOSE_MS : Int = 2000
 let MCP_MAX_FRAME : Int = 12582912
 let MCP_MAX_STDERR : Int = 4096
 let MCP_PROTOCOL_VERSION : String = "2025-06-18"
-let MCP_LIST_PAGES : Int = 16
+let MCP_LIST_PAGES : Int = 64
 // How long the stdio thread waits on the child's output before it looks at what it is asked.
 let STDIO_TURN_MS : Int = 25
 
 extern "C" fn hn_http_full(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, status : Ptr, head_len : Ptr, body_out_len : Ptr) -> Ptr
+extern "C" fn hn_http_full_via(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, proxy_mode : Int, proxy : Ptr, status : Ptr, head_len : Ptr, body_out_len : Ptr) -> Ptr
 extern "C" fn upkeep_child_exited_nowait(pid : Int) -> Int
 
 // A tool an upstream server lists (`UpstreamTool`).
@@ -37,21 +39,8 @@ pub fn McpTool::to_json(self : McpTool) -> base_codec::Json {
 
 pub fn mcp_tool_of(j : base_codec::Json) -> Option[McpTool] {
   match base_codec::json_get(j, "name") {
-    Some(Str(n)) if n.trim() != "" => Some(McpTool::{ name: n, description: match base_codec::json_get(j, "description") { Some(Str(d)) => d; _ => "" }, input_schema: normalize_schema(base_codec::json_get(j, "inputSchema")) })
+    Some(Str(n)) if n.trim() != "" => Some(McpTool::{ name: n, description: match base_codec::json_get(j, "description") { Some(Str(d)) => d; _ => "" }, input_schema: station_tools::normalize_tool_schema(base_codec::json_get(j, "inputSchema")) })
     _ => None
-  }
-}
-
-// `normalizeSchema`: an object schema, `type: object` added where it says no type.
-fn normalize_schema(schema : Option[base_codec::Json]) -> base_codec::Json {
-  match schema {
-    Some(Obj(fs)) => {
-      if base_codec::json_obj_get(fs, "type").is_some() { return base_codec::json_obj(fs) }
-      let out : Array[(String, base_codec::Json)] = [("type", base_codec::json_str("object"))]
-      for kv in fs { out.push(kv) }
-      base_codec::json_obj(out)
-    }
-    _ => base_codec::json_obj([("type", base_codec::json_str("object")), ("properties", base_codec::json_obj([]))])
   }
 }
 
@@ -122,12 +111,13 @@ pub enum StdioAsk {
 // What a server's own thread tells its manager (its tools as a JSON array of `UpstreamTool`s), and what the station
 // asks of the manager: config.json read again, a server (or "": every one) connected anew, the manager stopped.
 pub enum McpTold {
-  Ready(String, Int, String)
-  Tools(String, Int, String)
+  Ready(String, Int, String, Bool)
+  Tools(String, Int, String, Bool)
   Exited(String, Int, String)
   // A server's tools changed (`notifications/tools/list_changed` of an HTTP server's): listed again.
   Changed(String, Int)
   Sync
+  PeersSync
   Reload(String)
   Halt
 }
@@ -157,7 +147,8 @@ struct Stdio {
   pid : Int
   mut next : Int
   pending : Map[Int, Waiting]
-  mut out : Bytes
+  // What came of the line under way (managed-mcp-client.ts `stdoutBuf`).
+  out : pieces::Pieces
   mut err : Bytes
   // Tools pages read so far, while a list is under way (`listTools`).
   listing : Array[McpTool]
@@ -219,17 +210,32 @@ fn Stdio::heard(self : Stdio, w : World, line : String, told : Channel[McpTold],
       // (a page of tools/list: the next asked, or all of them told)
       self.listing_id = 0
       let (page, cursor) = parse_tools_result(result.unwrap_or(base_codec::json_obj([])))
-      let mut full = false
-      for t in page { if self.listing.length() >= station_tools::MOST_TOOLS_PER_SERVER { full = true; break }; self.listing.push(t) }
-      match cursor {
-        Some(c) if !full && self.pages < MCP_LIST_PAGES => { if !self.list_page(w, Some(c), now) { return Some(self.write_failed(w, stop)) }; return None }
-        _ => ()
+      let mut truncated = false
+      for t in page {
+        if self.listing.length() >= station_tools::MOST_TOOLS_PER_SERVER {
+          truncated = true
+          break
+        }
+        self.listing.push(t)
+      }
+      if !truncated {
+        match cursor {
+          Some(c) => {
+            if self.listing.length() >= station_tools::MOST_TOOLS_PER_SERVER || self.pages >= MCP_LIST_PAGES {
+              truncated = true
+            } else {
+              if !self.list_page(w, Some(c), now) { return Some(self.write_failed(w, stop)) }
+              return None
+            }
+          }
+          None => ()
+        }
       }
       let tools : Array[McpTool] = []
       for t in self.listing { tools.push(t) }
       self.listing.clear()
       self.deadline = 0L
-      let _ = if self.ready { told.send(McpTold::Tools(self.name, self.gen, tools_json(tools))) } else { told.send(McpTold::Ready(self.name, self.gen, tools_json(tools))) }
+      let _ = if self.ready { told.send(McpTold::Tools(self.name, self.gen, tools_json(tools), truncated)) } else { told.send(McpTold::Ready(self.name, self.gen, tools_json(tools), truncated)) }
       self.ready = true
       None
     }
@@ -417,10 +423,6 @@ pub fn utf8_bytes_tail(b : Bytes, max_bytes : Int) -> String {
   out.to_string()
 }
 
-pub fn utf8_tail_bytes(s : String, max_bytes : Int) -> String {
-  utf8_bytes_tail(s.to_bytes(), max_bytes)
-}
-
 fn stderr_tail_bytes(raw : Bytes) -> String {
   let decoded = utf8_bytes_tail(raw, MCP_MAX_STDERR).trim()
   utf8_bytes_tail(decoded.to_bytes(), 300)
@@ -554,7 +556,7 @@ pub fn run_stdio_server(
     Err(e) => { let _ = told.send(McpTold::Exited(name, gen, "failed to start " + cfg.command + ": " + e)); return }
   }
   let pid = proc::child_pid(child)
-  let s = Stdio::{ name: name, gen: gen, child: child, pid: pid, next: 1, pending: Map::new(), out: Bytes::new(0), err: Bytes::new(0), listing: [], listing_id: 0, pages: 0, ready: false, reaped: false, deadline: clock_now_ms(w) + MCP_HANDSHAKE_MS }
+  let s = Stdio::{ name: name, gen: gen, child: child, pid: pid, next: 1, pending: Map::new(), out: pieces::Pieces::new(), err: Bytes::new(0), listing: [], listing_id: 0, pages: 0, ready: false, reaped: false, deadline: clock_now_ms(w) + MCP_HANDSHAKE_MS }
   let why = if !s.request(w, "initialize", initialize_params(), Waiting::Inner("initialize")) { Some(s.write_failed(w, stop)) } else { s.serve(w, asks, told, stop) }
   let end_stdio = fn() -> Bool {
     match reap_on_end {
@@ -574,6 +576,13 @@ pub fn run_stdio_server(
       if !reaped { let _ = reap_until_stopped(w, s.child, stop) }
     }
   }
+}
+
+// The lines a stdout chunk ends, each chunk looked through once and each line put together once; None once what is held
+// with the chunk is past the frame limit, as Node fails the server when its buffer with the chunk is.
+fn stdout_lines(out : pieces::Pieces, chunk : Bytes) -> Option[Array[Bytes]] {
+  if out.size + chunk.length() > MCP_MAX_FRAME { return None }
+  Some(out.lines(chunk))
 }
 
 // None: closed as asked; else why the server ended.
@@ -603,19 +612,11 @@ fn Stdio::serve(self : Stdio, w : World, asks : Channel[StdioAsk], told : Channe
     }
     match proc::child_read_stdout_timeout(w, self.child, 65536, STDIO_TURN_MS) {
       Ok(Data(b)) => {
-        let joined = Bytes::new(self.out.length() + b.length())
-        for i in 0..<self.out.length() { joined[i] = self.out[i] }
-        for i in 0..<b.length() { joined[self.out.length() + i] = b[i] }
-        let mut start = 0
-        for i in 0..<joined.length() {
-          if joined[i].to_int() == 10 {
-            let line = joined.slice(start, i).to_string().trim()
-            start = i + 1
-            if line != "" { match self.heard(w, line, told, now, stop) { Some(e) => return Some(e); None => () } }
-          }
+        let lines = match stdout_lines(self.out, b) { Some(xs) => xs; None => return Some("stdio server " + self.name + ": stdout line exceeded 12 MiB limit") }
+        for raw in lines {
+          let line = raw.to_string().trim()
+          if line != "" { match self.heard(w, line, told, now, stop) { Some(e) => return Some(e); None => () } }
         }
-        self.out = joined.slice(start, joined.length())
-        if self.out.length() > MCP_MAX_FRAME { return Some("stdio server " + self.name + ": stdout line exceeded 12 MiB limit") }
       }
       Ok(Timeout) => ()
       Ok(Eof) | Err(_) => return Some(self.await_exit(w, stop, false, "exited"))
@@ -638,10 +639,12 @@ pub struct HttpMcp {
   // Its `Mcp-Session-Id`, once the server gave one (key "id").
   session : Mutex[Map[String, String]]
   next : AtomicInt
+  // The proxy agentEnv names, as the station holds it now (read at each request, as `profileFetch` reads it).
+  egress : Mutex[EgressProxy]
 }
 
-pub fn HttpMcp::new(name : String, cfg_raw : String) -> HttpMcp {
-  HttpMcp::{ name: name, url: server_config_of(cfg_raw).url, cfg_raw: cfg_raw, session: Mutex::new(Map::new()), next: AtomicInt::new(1) }
+pub fn HttpMcp::new(name : String, cfg_raw : String, egress : Mutex[EgressProxy] = Mutex::new(EgressProxy::none())) -> HttpMcp {
+  HttpMcp::{ name: name, url: server_config_of(cfg_raw).url, cfg_raw: cfg_raw, session: Mutex::new(Map::new()), next: AtomicInt::new(1), egress: egress }
 }
 
 struct HttpAnswer {
@@ -675,7 +678,8 @@ fn HttpMcp::send(self : HttpMcp, w : World, method : String, body : String, time
   if wake < 0 { return Err("cannot watch MCP request cancellation") }
   let out = ptr_alloc(12L)
   let payload = body.to_bytes()
-  let raw = hn_http_full(method.as_cstr(), self.url.as_cstr(), lines.to_string().as_cstr(), bytes_data_ptr(payload), payload.length(), wake, timeout_ms.to_int(), MCP_MAX_FRAME, out, ptr_offset(out, 4L), ptr_offset(out, 8L))
+  let (mode, proxy) = egress_now(self.egress, self.url)
+  let raw = hn_http_full_via(method.as_cstr(), self.url.as_cstr(), lines.to_string().as_cstr(), bytes_data_ptr(payload), payload.length(), wake, timeout_ms.to_int(), MCP_MAX_FRAME, mode, proxy.as_cstr(), out, ptr_offset(out, 4L), ptr_offset(out, 8L))
   let _ = payload.length()
   host_runtime::unsubscribe(w, stop, wake)
   if ptr_is_null(raw) { ptr_free(out); return Err("request to " + self.name + " failed or timed out") }
@@ -744,24 +748,33 @@ pub fn HttpMcp::notify(self : HttpMcp, w : World, method : String, stop : host_r
   let _ = self.send(w, "POST", notify_line(method, base_codec::json_obj([])), MCP_HANDSHAKE_MS, stop)
 }
 
-// `connect`: initialize, initialized, and its tools (`listTools`, 16 pages and MOST_TOOLS_PER_SERVER at most).
-pub fn HttpMcp::connect(self : HttpMcp, w : World, stop : host_runtime::CancelToken, changed : () -> Unit) -> Result[Array[McpTool], String] {
+// `connect`: initialize, initialized, and its tools (`listTools`, 64 pages and MOST_TOOLS_PER_SERVER at most).
+pub fn HttpMcp::connect(self : HttpMcp, w : World, stop : host_runtime::CancelToken, changed : () -> Unit) -> Result[(Array[McpTool], Bool), String] {
   let _ = self.request(w, "initialize", initialize_params(), MCP_HANDSHAKE_MS, stop, changed)?
   self.notify(w, "notifications/initialized", stop)
   self.list_tools(w, stop, changed)
 }
 
-pub fn HttpMcp::list_tools(self : HttpMcp, w : World, stop : host_runtime::CancelToken, changed : () -> Unit) -> Result[Array[McpTool], String] {
+pub fn HttpMcp::list_tools(self : HttpMcp, w : World, stop : host_runtime::CancelToken, changed : () -> Unit) -> Result[(Array[McpTool], Bool), String] {
   let all : Array[McpTool] = []
   let mut cursor : Option[String] = None
   for _ in 0..<MCP_LIST_PAGES {
     let params = match cursor { Some(c) => base_codec::json_obj([("cursor", base_codec::json_str(c))]); None => base_codec::json_obj([]) }
     let result = self.request(w, "tools/list", params, MCP_HANDSHAKE_MS, stop, changed)?
     let (page, next) = parse_tools_result(result.unwrap_or(base_codec::json_obj([])))
-    for t in page { if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok(all) }; all.push(t) }
-    match next { Some(c) => cursor = Some(c); None => break }
+    for t in page {
+      if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok((all, true)) }
+      all.push(t)
+    }
+    match next {
+      Some(c) => {
+        if all.length() >= station_tools::MOST_TOOLS_PER_SERVER { return Ok((all, true)) }
+        cursor = Some(c)
+      }
+      None => return Ok((all, false))
+    }
   }
-  Ok(all)
+  Ok((all, true))
 }
 
 pub fn HttpMcp::call(self : HttpMcp, w : World, tool : String, args : base_codec::Json, stop : host_runtime::CancelToken, changed : () -> Unit) -> Result[base_codec::Json, String] {

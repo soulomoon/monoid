@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import * as format from "../src/format.ts";
 import { args, doing } from "../src/activity.ts";
-import { activity, hint, parsePrompt, parseTasks, presentHistory, type Context } from "../src/history.ts";
+import { activity, hint, parsePrompt, parseTasks, presentHistory, presentHistoryUncached, type Context } from "../src/history.ts";
 import { holdLanguage } from "../src/i18n.ts";
 import { markdown } from "../src/markdown.ts";
 import { heardFiles, readItem, sending } from "../src/elsewhere.ts";
@@ -31,6 +31,14 @@ const cx = (threads: J[], members: J[], slack: string[]): Context => ({
   started: true,
   offsetMin: 480,
   workspaces: new Map([["T1", { name: "Acme", url: "https://acme.slack.com/" }]]),
+});
+
+test("history and activity use the last unfinished thinking step in an old station snapshot", () => {
+  const steps = Array.from({ length: 8 }, (_, i) => ({ id: "rs_" + i, step: "thinking", startedAt: i + 10 }));
+  const live = { timeline: [], steps: [...steps, { id: "child", step: "text", subagent: true }, { id: "cmd", step: "tool" }], phase: { phase: "requesting", since: 1 } };
+  assert.deepEqual(presentHistory(live, cx([], [], [])).live, [{ id: "rs_7", text: "正在思考…" }]);
+  assert.equal(activity(live).now.key, "think");
+  assert.equal(activity(live).now.since, 17);
 });
 
 test("a_web_call_in_history_says_how_many_pages_it_opens", () => {
@@ -241,6 +249,38 @@ test("another_chats_letter_given_from_a_slack_thread_is_not_kept_as_said_in_slac
   assert.deepEqual(bot.said.map((s: J) => [s.user, s.who, s.text]), [["<@U0CHCD9FPKQ>", null, "收到，我先跟 <@U0CHCD9FPKQ> 确认一下复现用例。"]]);
   const person = readItem(0, { kind: "user", at, text: given("Mia (U9)", false, `来自 <${link}|x>：\n\n转一下`) }) as J;
   assert.equal(person.said.length, 1, "a person's words are theirs whatever they begin with");
+});
+
+test("a_telegram_persons_message_is_said_with_their_name_when_given_and_the_agents_post_to_its_chat_is_said_out", () => {
+  // station telegram/surface.ts `userName`: the person named as Telegram calls them; their ts is the message's id in its
+  // chat, no time (station instructions.ts `timeAttr`).
+  const at = "2026-12-08T08:39:41.306Z";
+  const heard = readItem(0, { kind: "user", at, text: '<message via="telegram" connect="mybot" thread="tg_987654321/tg_987654321" from="Alice（猫）｜🕊️ (987654321)" ts="3">\nhello\n</message>' }) as J;
+  assert.deepEqual(heard.said.map((s: J) => [s.out, s.user, s.who, s.to, s.text, s.at]), [[false, "987654321", "Alice（猫）｜🕊️", "tg_987654321/tg_987654321", "hello", Date.parse(at)]]);
+  const post = readItem(1, { kind: "tool_call", at, tool: "mcp__stillfail__chat_post", callId: "c1", text: JSON.stringify({ to: "tg_987654321/tg_987654321", text: "hi", kind: "all_done" }) }) as J;
+  assert.deepEqual(post.said.map((s: J) => [s.out, s.to, s.text]), [[true, "tg_987654321/tg_987654321", "hi"]]);
+});
+
+test("a_weixin_messages_numeric_id_is_never_scaled_as_epoch_seconds", () => {
+  // WeChat iLink message_id is an opaque 64-bit integer (up to 19 digits; fallback create_time_ms is 13 digits).
+  // Multiplying it by 1000 overflowed i64 / MAX_SAFE_INTEGER and caused sqlite-wasm to return BigInt, crashing sort.
+  const at = "2026-12-13T05:01:37.520Z";
+  const thread = "o9cq80_user@im.wechat/o9cq80_user@im.wechat.wxreg-abcdef1234";
+  for (const ts of ["7210348901234567890", "1797142897520", "1797142897"]) {
+    const heard = readItem(0, {
+      kind: "user",
+      at,
+      text: `<message via="weixin" connect="721034890123456-im-bot" thread="${thread}" from="o9cq80_user@im.wechat" ts="${ts}">\nhello\n</message>`,
+    }) as J;
+    assert.deepEqual(heard.said.map((s: J) => [s.out, s.user, s.to, s.text, s.at]), [[false, "o9cq80_user@im.wechat", thread, "hello", Date.parse(at)]]);
+  }
+  // Even on an unrecognized surface, an 11+ digit numeric ts is never Unix epoch seconds.
+  const huge = readItem(0, {
+    kind: "user",
+    at,
+    text: '<message via="slack" connect="c" thread="C0OPS/1797142897.000100" from="U1" ts="7210348901234567890">\nhi\n</message>',
+  }) as J;
+  assert.equal(huge.said[0].at, Date.parse(at));
 });
 
 test("an_agents_letter_reads_as_markdown_a_persons_words_as_they_wrote_them", () => {
@@ -563,6 +603,142 @@ test("a_post_held_back_by_a_new_message_is_marked_unsent_until_sent_by_its_id", 
   const sent = [...timeline, { kind: "tool_call", tool: "mcp__stillfail__chat_post", text: '{"to":"CHAT/1.0","send":"held-3","kind":"all_done"}', callId: "s" }, { kind: "tool_result", callId: "s", ok: true, text: "Posted to CHAT/1.0." }];
   const [went] = posts(sent);
   assert.equal(went.unsent, false);
+});
+
+test("history checks later sends for each held result across appends and reordering", () => {
+  const context = cx([], [], []);
+  const post = (callId: string) => ({ kind: "tool_call", tool: "chat_post", callId, text: '{"text":"note","kind":"all_done"}' });
+  const held = "Not posted: read first.\nHeld as held-7.";
+  const answer = (callId: string, text = held) => ({ kind: "tool_result", callId, text });
+  const send = (callId: string) => ({ ...post(callId), tool: "MCP Tool chat_post", text: '{"ServerName":"stillfail","ToolName":"chat_post","Arguments":{"send":"held-7"}}' });
+  const entries: J[] = [
+    answer("late"), send("early"), post("a"), answer("a"), post("late"),
+    { ...send("child"), subagent: true }, send("fail"), answer("fail", "Failed to call chat_post: no"),
+    send("again"), answer("again", "Not posted: still busy"), send("bad"), { ...answer("bad", "ok"), ok: false },
+  ];
+  const check = (unsent: boolean[]) => {
+    const live = { timeline: entries.slice() };
+    const page = presentHistory(live, context);
+    assert.deepEqual(page, presentHistoryUncached(live, context));
+    assert.equal(page.items, presentHistory(live, context).items);
+    const posts = page.items.filter((i: J) => i.body.kind === "post");
+    assert.deepEqual(posts.map((i: J) => i.body.content.unsent), unsent);
+    return posts;
+  };
+  const old = check([true, false]);
+  const snapshot = structuredClone(old);
+  entries.push(send("pending"));
+  const pending = check([false, false]);
+  assert.equal(pending[1], old[1]);
+  entries.push(send("later"), answer("later", "posted"));
+  assert.equal(check([false, false])[0], pending[0], "another successful send leaves the post unchanged");
+  entries.push(answer("pending", "posted"));
+  const delivered = check([false, false]);
+  assert.equal(delivered[0], pending[0], "delivery keeps the same unsent flag");
+  entries.push(answer("pending"), answer("later"));
+  check([true, false]);
+  [entries[0], entries[3]] = [entries[3], entries[0]];
+  check([false, true]);
+  assert.deepEqual(old, snapshot);
+  // The script's answer replaces its only post's inner result when the two fold.
+  const folded = [{ kind: "tool_call", tool: "exec", callId: "s", text: "await tools.post()" },
+    post("s#0"), answer("s#0", "ok"), answer("s")];
+  const before = presentHistory({ timeline: folded }, context);
+  assert.deepEqual(before.items.map((i: J) => [i.body.kind, i.body.content.unsent]), [["post", true]]);
+  assert.equal(presentHistory({ timeline: [...folded, send("sent")] }, context).items[0].body.content.unsent, false);
+});
+
+test("a held post is reused until its resend changes the unsent flag", () => {
+  const context = cx([], [], []);
+  const entries: J[] = [
+    { kind: "tool_call", tool: "chat_post", callId: "p", text: '{"text":"note","kind":"all_done"}' },
+    { kind: "tool_result", callId: "p", text: "Not posted: wait. Held as held-7." },
+  ];
+  const pages: [J, J][] = [];
+  const check = (unsent: boolean) => {
+    const live = { timeline: entries.slice() };
+    const page = presentHistory(live, context);
+    assert.deepEqual(page, presentHistoryUncached(live, context));
+    assert.equal(presentHistory(live, context).items, page.items);
+    const post = page.items[0];
+    assert.equal(post.body.content.unsent, unsent);
+    assert.equal(post.body.content.ends, unsent ? undefined : "done");
+    pages.push([page, structuredClone(page)]);
+    return post;
+  };
+  const held = check(true);
+  entries.push({ kind: "tool_call", tool: "chat_post", callId: "s", text: '{"send":"held-7"}' });
+  const pending = check(false);
+  assert.notEqual(pending, held);
+  const receipt = { kind: "tool_result", callId: "s", text: "posted", ok: true };
+  entries.push(receipt);
+  assert.equal(check(false), pending);
+  // Correct the same receipt in place in the timeline, keeping the page length fixed.
+  entries[3] = { ...receipt, ok: false };
+  const failed = check(true);
+  assert.notEqual(failed, pending);
+  entries[3] = { ...receipt, text: "Not posted: try again" };
+  assert.equal(check(true), failed);
+  entries[3] = { ...receipt };
+  const sent = check(false);
+  assert.notEqual(sent, failed);
+  entries.push({ kind: "tool_call", tool: "chat_post", callId: "retry", text: '{"send":"held-7"}' });
+  assert.equal(check(false), sent);
+  entries.push({ ...receipt, callId: "retry", ok: false });
+  assert.equal(check(false), sent);
+  // The post's own call and result are still dependencies even when its flag stays the same.
+  entries[1] = { ...entries[1] };
+  const replaced = check(false);
+  assert.notEqual(replaced, sent);
+  entries[0] = { ...entries[0], text: '{"text":"revised","kind":"all_done"}' };
+  assert.equal(check(false).body.content.text, "revised");
+  for (const [page, snapshot] of pages) assert.deepEqual(page, snapshot);
+});
+
+test("history absorbs repeated text into the right post first and leaves failed and child echoes alone", () => {
+  const text = { kind: "assistant", text: " note " };
+  const post = (callId: string) => ({ kind: "tool_call", tool: "chat_post", callId, text: '{"text":"note"}' });
+  const timeline = [post("a"), text, text, post("b"), text, { ...text, subagent: true }, post("c"), { kind: "tool_result", callId: "c", ok: false }, text];
+  const page = presentHistory({ timeline }, cx([], [], []));
+  assert.deepEqual(page.items.map((i: J) => [i.key, i.entries, i.body.kind]), [
+    ["e0", [0, 0], "post"], ["e1", [1, 4], "post"], ["e5", [5, 5], "text"], ["e6", [6, 7], "post"], ["e8", [8, 8], "text"],
+  ]);
+});
+
+test("history folds a trailing echo into its left post and agrees with the uncached page", () => {
+  const text = { kind: "assistant", text: " note " };
+  const other = { kind: "assistant", text: "other" };
+  const post = (callId: string) => ({ kind: "tool_call", tool: "chat_post", callId, text: '{"text":"note"}' });
+  const cases: [J[], [string, number[], string][]][] = [
+    [[other, post("a"), text], [["e0", [0, 0], "text"], ["e1", [1, 2], "post"]]],
+    [[text, post("a"), text], [["e0", [0, 2], "post"]]],
+    [[post("a"), text, text], [["e0", [0, 1], "post"], ["e2", [2, 2], "text"]]],
+    [[post("a"), text, post("b"), text], [["e0", [0, 0], "post"], ["e1", [1, 3], "post"]]],
+    [[other, post("a"), text, other, post("b"), text], [["e0", [0, 0], "text"], ["e1", [1, 2], "post"], ["e3", [3, 3], "text"], ["e4", [4, 5], "post"]]],
+  ];
+  for (const [timeline, expected] of cases) {
+    const page = presentHistory({ timeline }, cx([], [], []));
+    assert.deepEqual(page, presentHistoryUncached({ timeline }, cx([], [], [])));
+    assert.deepEqual(page.items.map((i: J) => [i.key, i.entries, i.body.kind]), expected);
+  }
+});
+
+test("history counts full paths, carries all trailing thoughts and keeps script names in first-use order", () => {
+  const timeline: J[] = [];
+  const paths = ["/a/x", "/b/x", "/c/y", "/d/z", "/e/k", "/f/l", "/g/m", "/h/n", "/i/o", "/a/x"];
+  for (const [i, file_path] of paths.entries()) {
+    timeline.push({ kind: "tool_call", callId: String(i), tool: "Read", text: JSON.stringify({ file_path }) }, { kind: "tool_result", callId: String(i), text: "ok" });
+  }
+  const thoughts = Array.from({ length: 64 }, (_, i) => ({ kind: "thinking", text: "reason " + i }));
+  timeline.push(...thoughts, { kind: "tool_call", tool: "Edit", text: "{}" });
+  const page = presentHistory({ timeline }, cx([], [], []));
+  assert.deepEqual(page.items.map((i: J) => i.entries), [[0, 19], [20, 84]]);
+  assert.equal(page.items[0].body.content.summary, "读取 9 个文件（x、y 等） · 共 10 项");
+  assert.deepEqual(page.items[1].body.content.rows.slice(0, -1).map((r: J) => [r.content.text, r.content.entries]), thoughts.map((t, i) => [t.text, [20 + i]]));
+  const tools = ["read_file", "", "Read", "a", "b", "c", "d", "e", "f", "g", "read", ""];
+  const script = [{ kind: "tool_call", tool: "exec", callId: "s", text: "await tools.run()" },
+    ...tools.map((tool, i) => ({ kind: "tool_call", tool, callId: "s#" + i, text: "{}" }))];
+  assert.equal(presentHistory({ timeline: script }, cx([], [], [])).items[0].body.content.rows[0].content.hint, "Read、、a、b、c、d、e、f、g");
 });
 
 test("each_prompt_that_woke_the_agent_begins_a_turn_and_merges_times_within_five_minutes", () => {
@@ -1238,4 +1414,60 @@ test("agy 1.5.26+ MCP Tool calls unwrap in elsewhere, history, and activity", ()
     }).now.key,
     "reply",
   );
+});
+
+test("activity_says_when_its_step_began_and_when_the_turn_last_moved_on", () => {
+  const call = { kind: "tool_call", tool: "Bash", callId: "c1", text: JSON.stringify({ command: "pnpm test" }), at: "2026-10-18T00:00:00Z" };
+  const before = { kind: "tool_result", callId: "c0", ok: true, text: "{}", at: "2026-10-17T23:59:30Z" };
+  const timeline = [{ kind: "user", text: "test it" }, before, call];
+  const t0 = Date.parse("2026-10-18T00:00:00Z");
+  // (a call running: since it was called; moved on last as it was called)
+  const running = activity({ timeline }).now;
+  assert.equal(running.since, t0);
+  assert.equal(running.lastProgressAt, t0);
+  // (where the turn stands: since it stood there; a step's start later than the transcript moves it on, to the minute)
+  const asking = activity({ timeline: [{ kind: "user", text: "hi" }], phase: { phase: "requesting", since: t0 + 90_000 } }).now;
+  assert.equal(asking.key, "requesting");
+  assert.equal(asking.since, t0 + 90_000);
+  assert.equal(asking.lastProgressAt, t0 + 60_000);
+  const thinking = activity({ timeline: [], steps: [{ id: "s", step: "thinking", startedAt: t0 + 5_000 }], phase: { phase: "requesting", since: t0 } }).now;
+  assert.equal(thinking.key, "think");
+  assert.equal(thinking.since, t0 + 5_000);
+  assert.equal(asking.lastProgressClock, "00:01");
+  // (a step writing as it is told moves on all the while: no since, never taken as stuck)
+  const streaming = activity({ timeline: [], rate: 45, steps: [{ id: "s", step: "text", startedAt: t0 }], phase: { phase: "responding", since: t0 } }).now;
+  assert.equal(streaming.key, "write");
+  assert.equal(streaming.since, undefined);
+  assert.equal(streaming.lastProgressAt, undefined);
+  // (nothing known: neither said)
+  const none = activity({ timeline: [] }).now;
+  assert.equal(none.since, undefined);
+  assert.equal(none.lastProgressAt, undefined);
+});
+
+test("one history page keeps the first thread, its session and each message's own link", () => {
+  const threads = [
+    { channel: "C1", threadTs: "1.0", surface: "slack:T1", channelName: "one", sessions: [{ session: "a" }, { session: "b" }] },
+    { channel: "C1", threadTs: "1.0", surface: "group:g", channelName: "duplicate" },
+    { channel: "C1", threadTs: "2.0", surface: "group:g", channelName: "two" },
+    { channel: "oc_room", threadTs: "om_a", surface: "feishu:f", channelName: "room" },
+    { channel: "wxid_a", threadTs: "wxid_a", surface: "weixin:w", channelName: "friend" },
+    { channel: "CHAT", threadTs: "3.0", title: "own" },
+    { channel: "TASK", threadTs: "4.0", surface: "comma:t", links: { web: "https://example.com/task" } },
+    { channel: "D1", threadTs: "5.0", surface: "slack:T1" },
+  ];
+  const addresses = ["C1/1.0", "D1/5.0", "C1/2.0", "C1/1.0", "oc_room/om_a", "wxid_a/wxid_a", "CHAT/3.0", "TASK/4.0", "C1/bad", "C2/9.0"];
+  const text = addresses.map((to, i) => `<message via="slack" thread="${to}" from="Lin (U3)" ts="7.${i}">note</message>`).join("\n");
+  const live = { timeline: [{ kind: "user", text }] };
+  const context = cx(threads, [], []);
+  const first = presentHistory(live, context);
+  const original = JSON.stringify(first);
+  const messages = first.items[0].body.content.messages;
+  assert.deepEqual(messages.map((m: J) => m.place), addresses.map((to, i) => format.place(threads, to, 480, context.workspaces, `7.${i}`)));
+  assert.deepEqual([messages[0].place.name, messages[0].place.session, messages[2].place.name, messages[2].place.session], ["Acme#one", "a", "two", null]);
+  assert.equal(messages[3].place.app, "slack://channel?team=T1&id=C1&message=7.3&thread_ts=1.0");
+  assert.equal(presentHistory(live, context).items[0], first.items[0]);
+  const changed = cx([{ ...threads[0], channelName: "new" }, ...threads.slice(1)], [], []);
+  assert.equal(presentHistory(live, changed).items[0].body.content.messages[0].place.name, "Acme#new");
+  assert.equal(JSON.stringify(first), original);
 });

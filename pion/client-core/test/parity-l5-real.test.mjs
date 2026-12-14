@@ -87,8 +87,8 @@ class RealSqliteParityClient {
     this.proc.stderr.on("data", (d) => {
       this.stderr += d.toString("utf8");
     });
-    this.proc.stdout.on("data", (chunk) => {
-      this.buf += chunk.toString("utf8");
+    this.proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+      this.buf += chunk;
       let nl;
       while ((nl = this.buf.indexOf("\n")) >= 0) {
         const line = this.buf.slice(0, nl);
@@ -276,11 +276,6 @@ test("Gate #3: ops.ts request(name, params) 1:1 parity (target, method, path, bo
     ["copies.handoff", { station: "ws-1/st-1", origin: "o", thread: -1 }],
     ["station.switchToMonoid", { station: "ws-1/st-1" }],
     ["station.switchToMonoid", {}],
-    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc", messageTs: "1.2", author: "lin" }],
-    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc" }],
-    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc", messageTs: "1.2", model: "claude-haiku-4-5", runtime: "claude" }],
-    ["chat.selectionIntent", { station: "ws-1/st-1", thread: 3, selection: "abc", model: "gpt-5", runtime: null }],
-    ["chat.selectionIntent", { station: "ws-1/st-1", selection: "abc" }],
     ["chat.skills", { station: "ws-1/st-1", session: "s/1 x" }],
     ["chat.skills", { station: "ws-1/st-1", runtime: "claude", preset: "p 1" }],
     ["chat.skills", { station: "ws-1/st-1", preset: "p1" }],

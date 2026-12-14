@@ -1,6 +1,6 @@
 // Black-box HTTP member-door parity tests (Batch 7D): drive-watch.test.ts
 // (GET /drive/watch unpinned root refusal, SSE live folder change delivery with burst coalescing,
-// and legacy ?id= poll mode keeping changes between asks) against `stillfail-station-pion`.
+// and rejection without SSE before allocating a watch) against `stillfail-station-pion`.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readlinkSync, writeFileSync } from "node:fs";
@@ -8,13 +8,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { loadAddon } from "../../../../station/src/mesh/endpoint.ts";
 import { adminRaw, LineReader, makeGrantKeysAndSigner, openAdminConn, writeLine } from "./member-door.ts";
-import { stationDir, fresh, plane, launch, given, readJson, binOf, setupRetireHarness, skip } from "./fault-replica-retire-harness.ts";
+import { stationDir, fresh, plane, launch, given, http, readJson, binOf, setupRetireHarness, skip } from "./fault-replica-retire-harness.ts";
 
 setupRetireHarness();
 
 const q = (o: Record<string, string>) => "?" + new URLSearchParams(o).toString();
 
-test("blackbox HTTP: GET /drive/watch refuses unpinned roots, streams live SSE bursts, and answers legacy ?id= polls", { skip, timeout: 60000 }, async () => {
+test("blackbox HTTP: GET /drive/watch refuses unpinned roots, streams live SSE bursts, and rejects non-SSE requests without a watch", { skip, timeout: 60000 }, async () => {
   const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
   const homeRoot = fresh("drive-watch-root");
   const unpinnedRoot = fresh("drive-watch-unpinned");
@@ -53,8 +53,10 @@ test("blackbox HTTP: GET /drive/watch refuses unpinned roots, streams live SSE b
     assert.equal(refused.status, 404, refused.body.toString("utf8"));
     assert.equal(JSON.parse(refused.body.toString("utf8")).code, "not_a_root", refused.body.toString("utf8"));
 
-    // 2. Live SSE stream on pinned root: record inotify fd baseline BEFORE opening the SSE watch so
-    //    we can deterministically observe both its teardown and the later ?id= poll watch registration.
+    // 2. A missing Accept header cannot mask a folder error or allocate a watch.
+    const unpinned = await adminRaw(viewer.conn, "GET", "/drive/watch" + q({ root: unpinnedRoot, path: "" }));
+    assert.equal(unpinned.status, 404, unpinned.body.toString());
+    assert.equal(JSON.parse(unpinned.body.toString()).code, "not_a_root");
     const fdDir = `/proc/${station.child.pid}/fd`;
     const watching = () => readdirSync(fdDir).filter((fd) => {
       try { return readlinkSync(join(fdDir, fd)).includes("inotify"); } catch { return false; }
@@ -62,6 +64,18 @@ test("blackbox HTTP: GET /drive/watch refuses unpinned roots, streams live SSE b
     const counted = existsSync(fdDir);
     const base = counted ? watching() : 0;
 
+    const legacy = await adminRaw(viewer.conn, "GET", "/drive/watch" + q({ root: homeRoot, path: "", id: "dev-watch-1" }));
+    assert.equal(legacy.status, 400, legacy.body.toString());
+    assert.equal(JSON.parse(legacy.body.toString()).code, "invalid_request");
+    if (counted) assert.equal(watching(), base);
+
+    // The local admin door accepts a socket directly, bypassing the member watch table.
+    const local = await http(station.door, "/admin-api/drive/watch" + q({ root: homeRoot, path: "" }));
+    assert.equal(local.status, 400, local.text);
+    assert.equal(local.json.code, "invalid_request");
+    if (counted) assert.equal(watching(), base);
+
+    // 3. Only the event stream holds a descriptor.
     const sse = await follower.conn.openBi();
     await writeLine(sse, {
       method: "GET",
@@ -75,6 +89,7 @@ test("blackbox HTTP: GET /drive/watch refuses unpinned roots, streams live SSE b
     assert.equal(head.headers["content-type"], "text/event-stream");
     assert.equal(head.headers["cache-control"], "no-store");
 
+    if (counted) assert.equal(watching(), base + 1);
     let told = "";
     const nextEvent = async (): Promise<string> => {
       while (!told.includes("\n\n")) {
@@ -96,40 +111,6 @@ test("blackbox HTTP: GET /drive/watch refuses unpinned roots, streams live SSE b
     assert.equal(await nextEvent(), "event: changed\ndata: {}\n\n");
     follower.conn.close(0, "gone");
     if (counted) await given("sse watch let go", () => (watching() === base ? true : null), station.err);
-
-    // 3. Legacy ?id= poll mode: wait until the poll's inotify watch fd is active (no fixed sleep),
-    //    then modify a file while polling and verify changed: true. On non-Linux (!counted), touch
-    //    the trigger file on each given() tick until the pending poll settles.
-    const poll = () => adminRaw(viewer.conn, "GET", "/drive/watch" + q({ root: homeRoot, path: "", id: "dev-watch-1" }), { "stillfail-lang": "en" });
-    const pending = poll();
-    let first: Awaited<ReturnType<typeof poll>>;
-    if (counted) {
-      await given("poll inotify watch registered", () => (watching() > base ? true : null), station.err);
-      writeFileSync(join(homeRoot, "poll-change.txt"), "three\n");
-      first = await pending;
-    } else {
-      let settled: Awaited<ReturnType<typeof poll>> | null = null;
-      let err: unknown = null;
-      pending.then((r) => { settled = r; }, (e) => { err = e; });
-      let tick = 0;
-      first = await given("poll answered on file change", () => {
-        if (err !== null) throw err;
-        if (settled !== null) return settled;
-        writeFileSync(join(homeRoot, "poll-change.txt"), `three-${tick++}\n`);
-        return null;
-      }, station.err);
-    }
-    assert.equal(first.status, 200, first.body.toString("utf8"));
-    assert.equal(JSON.parse(first.body.toString("utf8")).changed, true, first.body.toString("utf8"));
-
-    // A change made after the first poll returns is kept on the active watch and delivered on the next poll
-    // (either immediately if already settled, or once SETTLE_MS fires, well under HELD_MS).
-    writeFileSync(join(homeRoot, "between-polls.txt"), "four\n");
-    const t0 = Date.now();
-    const kept = await poll();
-    assert.equal(kept.status, 200, kept.body.toString("utf8"));
-    assert.equal(JSON.parse(kept.body.toString("utf8")).changed, true, kept.body.toString("utf8"));
-    assert.ok(Date.now() - t0 < 5000, "kept change must return promptly without waiting out HELD_MS");
   } finally {
     await Promise.all([epFollow.close(), ep.close()]);
     await station.stop();

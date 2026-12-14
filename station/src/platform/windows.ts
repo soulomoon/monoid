@@ -12,6 +12,7 @@ import { promisify } from "node:util";
 import { holder, installJobCli, jobCliFound, osCpuTicks, pidAlive, runnerBinary, runnerBinarySoon } from "./processes.ts";
 import { loadMesh } from "../mesh/native.ts";
 import type { Env, Found, Host, Platform, ProcessInfo } from "./index.ts";
+import { windowsPaths } from "./paths.ts";
 import { cmdlineUsesProfile, pressureOfAvailable, trim } from "./text.ts";
 import { PRODUCTS, STILLFAIL } from "../../../client/i18n/brand.ts";
 
@@ -451,8 +452,6 @@ async function groupMemory(pgids: number[]): Promise<Map<number, number>> {
   return rss;
 }
 
-const key = (path: string) => path.toLowerCase();
-
 const sameFile = async (a: string, b: string) => {
   try {
     const [x, y] = await Promise.all([stat(a, { bigint: true }), stat(b, { bigint: true })]);
@@ -714,6 +713,9 @@ export const windows: Platform = {
   },
   groupAlive: (pgid) => pidAlive(pgid),
   startTimeOf,
+  // No clock-free identity of a process here: its start (startTimeOf) says it.
+  processIdentity: () => null,
+  processIdentitySoon: async () => null,
   // A leader gone leaves nothing to know its tree by.
   groupOutlivesLeader: false,
   groupMemory,
@@ -733,26 +735,7 @@ export const windows: Platform = {
     }
   },
 
-  paths: {
-    separator: /[\\/]/,
-    sep: "\\",
-    // One with no drive is on the current one, and nothing given is the drive's root.
-    clean: (path) => win32.resolve(path === "" ? "\\" : path),
-    key,
-    within(path, dir) {
-      const [p, d] = [key(path), key(dir)];
-      return p === d || p.startsWith(/[\\/]$/.test(d) ? d : `${d}\\`);
-    },
-    isRootName: (part) => /^[A-Za-z]:$/.test(part),
-    rooted: (path) => path.startsWith("/") || win32.isAbsolute(path) || path.includes(":"),
-    join: (base, given) => (win32.isAbsolute(given) || base === "" ? given : /[\\/]$/.test(base) ? base + given : `${base}\\${given}`),
-    relativeIn(root, path) {
-      // Whole components, as Windows compares them (case aside, either separator).
-      const within = win32.relative(root, path);
-      return within.startsWith("..") || win32.isAbsolute(within) ? null : within;
-    },
-    isDrivePath: (text) => /^[A-Za-z]:[\\/]/.test(text),
-  },
+  paths: windowsPaths,
 
   disks: () => drives((path) => stat(path).then((s) => s.isDirectory(), () => false)),
   mounts: () => [],
@@ -825,8 +808,12 @@ export const windows: Platform = {
   },
   /// Kiro CLI does not provide a native Windows installer.
   kiroInstall: null,
+  /// fx has no Windows build.
+  fxInstall: null,
   agyBuild: async () => (process.arch === "arm64" ? "windows_arm64" : process.arch === "x64" ? "windows_amd64" : null),
   agyStaging: (env, _url) => (env.LOCALAPPDATA ? join(env.LOCALAPPDATA, "antigravity", "staging", "agy.exe") : null),
+  muslSoon: async () => false,
+  claudeDownload: (env, version, build) => (env.USERPROFILE ? join(env.USERPROFILE, ".claude", "downloads", `claude-${version}-${build}.exe`) : null),
   installerExt: "ps1",
   startInstaller,
   /// Vite+'s command is a shim of its own (codex.cmd, codex.exe) beside vp.exe; npm's a .cmd in its global prefix,
@@ -964,4 +951,5 @@ export const windows: Platform = {
   },
   echoes: async () => null,
   commands: async () => [],
+  readFileCommand: (path) => ({ command: "cmd", args: ["/c", "type", path] }),
 };

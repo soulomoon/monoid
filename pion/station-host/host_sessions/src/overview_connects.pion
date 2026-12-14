@@ -1,0 +1,196 @@
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+
+// The local admin door's connect writes, and what the overview shows of a connect beyond its config
+// (api/routes/connects.ts `shown`).
+
+fn admin_put_connect(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  body : String,
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  admin : host_runtime::Mailbox[host_http::Publication],
+  events : host_runtime::Mailbox[host_http::Publication],
+  member_events : Option[MemberEvents] = None,
+  profile_logins : Option[ProfileLogins] = None,
+  machine_logins : Option[host_upkeep::MachineLogins] = None,
+  pending : Option[PendingOverviews] = None,
+) -> host_http::Reply {
+  let patch = match base_codec::json_parse(body) {
+    Ok(Obj(fs)) => base_codec::json_obj(fs)
+    _ => return reply(400, "{\"error\":\"invalid JSON\"}")
+  }
+  // (moving to another station: edited once it is there, never a snapshot the move sends written over)
+  if host_upkeep::connect_busy(w, data, connect_id) { return reply(409, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("connect " + connect_id + " is moving to another station: edit it once it is there"))]))) }
+  match pending { Some(p) => match p.admit_write(db, false) { Some(r) => return r; None => () }; None => () }
+  let (prev_is_group, prev_group_enabled, prev_group_sig) = {
+    let mut is_g = false
+    let mut en = false
+    let mut s = ""
+    for c in host_connects::read_connects_config_path(data) {
+      if c.id == connect_id && c.kind == "group" {
+        is_g = true
+        en = c.enabled
+        s = host_connects::group_scope_signature(data, c)
+        break
+      }
+    }
+    (is_g, en, s)
+  }
+  match host_upkeep::update_config(w, data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    match telegram_edit_refused(fields, connect_id, patch) { Some(why) => return Err(why); None => () }
+    host_connects::apply_connect_config_patch(fields, connect_id, patch)
+  }) {
+    Err(e) => return reply(if e.starts_with("unknown") { 404 } else { 400 }, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))])))
+    Ok(_) => ()
+  }
+  // P2-1: synchronously clear 401/403 latch on disable or credential/workspace change (no 100 ms supervisor race).
+  let clear_auth = match base_codec::json_get(patch, "enabled") { Some(Bool(false)) => true; _ => false }
+  || match base_codec::json_get(patch, "comma") {
+    Some(Obj(cfs)) => {
+      let co = base_codec::json_obj(cfs)
+      let has_s = match base_codec::json_get(co, "server") { Some(Str(s)) if s.trim() != "" => true; _ => false }
+      let has_t = match base_codec::json_get(co, "token") { Some(Str(s)) if s.trim() != "" => true; _ => false }
+      has_s || has_t
+    }
+    _ => false
+  }
+  || base_codec::json_get(patch, "workspace").is_some()
+  if clear_auth { owner.comma_bridge.clear_auth_failed(connect_id) }
+  let next_group_opt : Option[host_connects::LiveConnectConfig] = {
+    let mut found : Option[host_connects::LiveConnectConfig] = None
+    for c in host_connects::read_connects_config_path(data) {
+      if c.id == connect_id && c.kind == "group" { found = Some(c); break }
+    }
+    found
+  }
+  match next_group_opt {
+    Some(ng) => {
+      let next_group_sig = host_connects::group_scope_signature(data, ng)
+      let disabled_now = prev_is_group && prev_group_enabled && !ng.enabled
+      let enabled_now = prev_is_group && !prev_group_enabled && ng.enabled
+      let sig_changed = next_group_sig != prev_group_sig
+      if disabled_now || sig_changed {
+        owner.group_bridge.clear_auth_failed(connect_id)
+        let _ = owner.group_bridge.begin_disconnect(connect_id)
+      }
+      if disabled_now || enabled_now || sig_changed {
+        match connects { Some(h) => h.register_group_status(ng); None => () }
+      }
+    }
+    None => ()
+  }
+  publish_overview(w, db, data, connects, owner, admin, events, member_events=member_events, profile_logins=profile_logins, machine_logins=machine_logins)
+  admin_get_overview_full(w, db, data, None, connects, owner, profile_logins=profile_logins, machine_logins=machine_logins)
+}
+
+fn admin_delete_connect_begin(
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  connect_id : String,
+  connects : Option[host_connects::ConnectsHandle],
+  owner : TurnOwner,
+  pending : PendingOverviews,
+) -> Result[Option[Channel[Bool]], host_http::Reply] {
+  if host_upkeep::connect_busy(w, data, connect_id) { return Err(reply(409, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str("connect " + connect_id + " is moving to another station: delete it once it is there"))])))) }
+  match pending.admit_write(db, false) { Some(r) => return Err(r); None => () }
+  let prev_weixin : Array[host_connects::LiveConnectConfig] = []
+  let prev_telegram : Array[host_connects::LiveConnectConfig] = []
+  for c in host_connects::read_connects_config_path(data) {
+    if c.id == connect_id && c.kind == "weixin" {
+      prev_weixin.push(c)
+    }
+    if c.id == connect_id && c.kind == "telegram" {
+      prev_telegram.push(c)
+    }
+  }
+  match host_upkeep::update_config(w, data, fn(fields : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
+    host_connects::delete_connect_config_fields(fields, connect_id)
+  }) {
+    Err(e) => return Err(reply(if e.starts_with("unknown") { 404 } else { 400 }, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(e))]))))
+    Ok(_) => ()
+  }
+  for wc in prev_weixin {
+    host_connects::cleanup_weixin_state(data, wc)
+  }
+  for tc in prev_telegram {
+    host_connects::cleanup_telegram_state(data, tc)
+  }
+  owner.comma_bridge.clear_auth_failed(connect_id)
+  owner.group_bridge.clear_auth_failed(connect_id)
+  owner.group_bridge.mark_pending_delete(connect_id)
+  let grp_ended = owner.group_bridge.begin_disconnect(connect_id)
+  match connects { Some(h) => h.unregister_channel(connect_id); None => () }
+  Ok(grp_ended)
+}
+
+// ── Presets on the station's own door (api/routes/presets.ts for the home workspace) ──
+
+fn find_preset_by_name_or_id(w : World, data : String, wanted : String, ws : Option[String] = None) -> Option[base_codec::Json] {
+  match presets_at(w,data,ws) { Ok(at) => preset_named(at,wanted); Err(_) => None }
+}
+
+fn admin_presets(w : World, data : String, events : MemberEvents, method : String, path : String, body : String) -> host_http::Reply {
+  let at = match presets_at(w,data,None) { Ok(a) => a; Err(e) => return presets_error(503,e) }
+  let home_dir = env_get(w,"HOME").unwrap_or("")
+  match presets_route(at,data,method,path,body,"","",false,clock_now_ms(w),home_dir) {
+    Some((r,changed)) => { if changed { tell_presets(events) }; r }
+    None => presets_error(404,"no route " + method + " " + path)
+  }
+}
+
+// The presets changed: every device reads them again (events.ts `presetsChanged`).
+fn tell_presets(events : MemberEvents) -> Unit { events.tell("presets",base_codec::json_obj([]),base_codec::json_obj([]),Some("presets")) }
+
+// ── Usage & Session Detail ──
+
+// What api/overview.ts says of every connect beside its kind's part (`createdBy`, a single-session connect's `session`)
+// and Slack's part says of a Slack one (slack/index.ts `slackShown`: its workspace's name, its bot's picture), where
+// the connect's own part said none.
+fn connect_shown_more(db : sql_db::Db, fs : Array[(String, base_codec::Json)], entry : base_codec::Json) -> Unit {
+  let has = fn(k : String) -> Bool { base_codec::json_get(base_codec::json_obj(fs), k).is_some() }
+  let kind = if field(entry, "kind") == "" { "slack" } else { field(entry, "kind") }
+  let slack = prop(entry, "slack")
+  if kind == "slack" {
+    let team = prop(slack, "team")
+    base_codec::json_obj_set(fs, "team", if field(team, "id") != "" { base_codec::json_str(field(team, "name")) } else { base_codec::json_null() })
+    base_codec::json_obj_set(fs, "botImage", if field(slack, "botImage") != "" { base_codec::json_str(field(slack, "botImage")) } else { base_codec::json_null() })
+    // (connected: its workspace as Slack said it, slack/index.ts `state`)
+    match (prop(base_codec::json_obj(fs), "connection"), host_connects::slack_seen_of(field(entry, "id"))) {
+      (Obj(cfs), Some((url, bot_user))) if field(base_codec::json_obj(cfs), "state") == "connected" && field(team, "id") != "" => {
+        let workspace = base_codec::json_obj([
+          ("team", base_codec::json_str(field(team, "name"))),
+          ("teamId", base_codec::json_str(field(team, "id"))),
+          ("url", base_codec::json_str(url)),
+          ("botUserId", base_codec::json_str(bot_user)),
+          ("botName", base_codec::json_str(if field(slack, "botName") != "" { field(slack, "botName") } else { field(entry, "id") })),
+          ("botImage", if field(slack, "botImage") != "" { base_codec::json_str(field(slack, "botImage")) } else { base_codec::json_null() }),
+        ])
+        base_codec::json_obj_set(cfs, "workspace", workspace)
+        base_codec::json_obj_set(fs, "connection", base_codec::json_obj(cfs))
+      }
+      _ => ()
+    }
+  } else {
+    if !has("team") { base_codec::json_obj_set(fs, "team", base_codec::json_null()) }
+    if !has("botImage") { base_codec::json_obj_set(fs, "botImage", base_codec::json_null()) }
+  }
+  let by = prop(entry, "createdBy")
+  base_codec::json_obj_set(fs, "createdBy", if field(by, "id") != "" { by } else { base_codec::json_null() })
+  let single = field(entry, "mode") == "single-session"
+  let bound = if !single { base_codec::json_null() } else {
+    match db.first("SELECT session_key FROM bindings WHERE connect = ?1", [base_codec::json_str(field(entry, "id"))]) {
+      Ok(Some(r)) => base_codec::json_str(text_column(r, "session_key"))
+      _ => base_codec::json_null()
+    }
+  }
+  base_codec::json_obj_set(fs, "session", bound)
+}

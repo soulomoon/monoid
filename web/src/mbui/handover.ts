@@ -18,7 +18,7 @@ export class Handover {
   start(post: (message: unknown) => void): Promise<void> {
     this.#end();
     const list = handedOn();
-    if (list.length === 0) return Promise.resolve();
+    if (!list?.length) return Promise.resolve();
     this.#handing = list;
     return new Promise<void>((done) => {
       this.#waiting = done;

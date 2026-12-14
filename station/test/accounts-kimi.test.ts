@@ -2,15 +2,17 @@
 // in its home (never config.json) and refused, and what Claude Code is given, against a stand-in Kimi at a local address.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Accounts, type CheckRequest } from "../src/accounts/index.ts";
 import { checkConfig } from "../src/accounts/check.ts";
-import { KIMI_TOKEN_FILE, readKimi, writeKimi } from "../src/accounts/kimi.ts";
+import { KIMI_AUTH, KIMI_AUTH_GLOBAL, KIMI_FILE, KIMI_TOKEN_FILE, kimiApiBase, kimiAuthBase, kimiLoginAuthBase, readKimi, writeKimi } from "../src/accounts/kimi.ts";
+import { unix } from "../src/platform/unix.ts";
+import { windows } from "../src/platform/windows.ts";
 import { LoginManager, type LoginState } from "../src/accounts/login.ts";
 import { URLS } from "../src/accounts/profiles.ts";
 import { checkQuota, kimiWindows } from "../src/accounts/quota.ts";
-import { keyFile, profileEnv, profileRuntimes } from "../src/agents/profiles.ts";
+import { accessKind, codexOverrides, keyFile, profileEnv, profileRuntimes, profileVia } from "../src/agents/profiles.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import { fingerprint } from "../src/sessions/decision.ts";
 import { Store } from "../src/store/store.ts";
@@ -117,7 +119,7 @@ test("a profile signed in to Kimi runs Claude Code on a token renewed in its hom
     // No token in config.json: it is in the profile's home.
     assert.deepEqual(raw(made), { id: made, name: "Kimi Code", access: { kind: "api-provider", provider: "kimi-code", login: true }, home: "homes/kimi-code", env: {}, maxConcurrentSessions: 8, newAccountProtection: true });
     const profile = accounts.profiles().find((p) => p.id === made)!;
-    assert.deepEqual(profileRuntimes(profile), ["claude"]);
+    assert.deepEqual(profileRuntimes(profile), ["claude", "codex", "mar"]);
     assert.deepEqual([view(made)!.access.login, view(made)!.loginCommand], [true, ""]);
     const home = join(data, "homes", made);
     assert.equal((await accounts.check(made, "zh")).state, "ok");
@@ -128,6 +130,19 @@ test("a profile signed in to Kimi runs Claude Code on a token renewed in its hom
     assert.equal(env.ANTHROPIC_BASE_URL, "https://api.kimi.com/coding");
     assert.deepEqual([env.ANTHROPIC_AUTH_TOKEN, env.ANTHROPIC_API_KEY], [undefined, undefined]);
     assert.equal(keyFile(profile), join(home, KIMI_TOKEN_FILE));
+    // Codex: uses command-backed bearer auth reading kimi-code.token, with no static STILLFAIL_API_KEY.
+    const codexEnv = profileEnv(profile, "codex");
+    assert.equal(codexEnv.STILLFAIL_API_KEY, undefined);
+    const posixOv = Object.fromEntries(codexOverrides(accessKind(profile), undefined, profileVia(profile), keyFile(profile), (p) => unix.readFileCommand(p)));
+    assert.equal(posixOv["model_providers.api.base_url"], '"https://api.kimi.com/coding/v1"');
+    assert.equal(posixOv["model_providers.api.wire_api"], '"responses"');
+    assert.equal(posixOv["model_providers.api.env_key"], undefined);
+    assert.equal(posixOv["model_providers.api.auth.command"], '"cat"');
+    assert.equal(posixOv["model_providers.api.auth.args"], JSON.stringify([join(home, KIMI_TOKEN_FILE)]));
+    assert.equal(posixOv["model_providers.api.auth.refresh_interval_ms"], "60000");
+    const winOv = Object.fromEntries(codexOverrides(accessKind(profile), undefined, profileVia(profile), keyFile(profile), (p) => windows.readFileCommand(p)));
+    assert.equal(winOv["model_providers.api.auth.command"], '"cmd"');
+    assert.equal(winOv["model_providers.api.auth.args"], JSON.stringify(["/c", "type", join(home, KIMI_TOKEN_FILE)]));
 
     // Not due yet: left as it is.
     await accounts.renewKimi(made);
@@ -163,6 +178,54 @@ test("a profile signed in to Kimi runs Claude Code on a token renewed in its hom
   }
 });
 
+test("a Kimi sign-in's token is made current before a session is opened on it, and one it cannot be says to sign in again", async () => {
+  const k = await kimi();
+  const data = temp("kimi-key-ready");
+  writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [] }));
+  const config = new ConfigFile(data);
+  config.check = checkConfig;
+  const accounts = new Accounts({
+    data,
+    store: Store.open(":memory:", null),
+    config,
+    urls: k.urls,
+    machine: null,
+    checkOnStart: false,
+    quota: null,
+    resetQuota: null,
+    check: async (request) => ({ state: request.key === "" ? "login" : "ok", detail: "", models: request.key === "" ? null : ["kimi-for-coding"], checkedAt: 0 }),
+    discover: async (profile) => ({ state: "unsupported", detail: "", model: null, provider: null, models: [], fingerprint: fingerprint(profile) }),
+  });
+  accounts.start();
+  try {
+    const { id: login } = await accounts.newLogin({ access: "kimi-code" }, owner, "zh");
+    await upon((wake) => accounts.onChange(wake), () => accounts.loginsView().find((l) => l.id === login)?.job?.state === "needs_approval", "code");
+    k.s.approved = true;
+    const made = (await upon((wake) => accounts.onChange(wake), () => accounts.loginsView().find((l) => l.id === login)?.created, "profile"))!;
+    const profile = accounts.profiles().find((p) => p.id === made)!;
+    const home = join(data, "homes", made);
+    // The station's timer may not have looked since it came up: a token due is renewed here, before a runtime reads it.
+    assert.equal(await accounts.keyReady(profile), null);
+    assert.equal(readFileSync(join(home, KIMI_TOKEN_FILE), "utf8"), "kt_1");
+    await writeKimi(home, { ...(await readKimi(home))!, expiresAt: Date.now() + 60_000 });
+    assert.equal(await accounts.keyReady(profile), null);
+    assert.deepEqual([(await readKimi(home))!.access, readFileSync(join(home, KIMI_TOKEN_FILE), "utf8")], ["kt_2", "kt_2"]);
+
+    // Signed out on Kimi: its refresh token refused and dropped, so nothing is handed over and the person is told.
+    k.s.signedOut = true;
+    await writeKimi(home, { ...(await readKimi(home))!, expiresAt: Date.now() + 60_000 });
+    assert.deepEqual(await accounts.keyReady(profile), { key: "station.profile.kimiSignInAgain" });
+    assert.equal((await readKimi(home))!.refresh, "");
+    // A home it cannot read says the same.
+    k.s.signedOut = false;
+    unlinkSync(join(home, KIMI_FILE));
+    assert.deepEqual(await accounts.keyReady(profile), { key: "station.profile.kimiSignInAgain" });
+  } finally {
+    await accounts.close();
+    await k.close();
+  }
+});
+
 test("Kimi Code's usage answer is its windows: the shorter ones, then the week", () => {
   const body = {
     usage: { limit: "100", remaining: "80", resetTime: "2026-10-28T00:00:00Z" },
@@ -192,5 +255,72 @@ test("Kimi Code saying no allowance at all has none to show; one it says and can
     assert.deepEqual(await ask(), ["ok", null]);
   } finally {
     await p.close();
+  }
+});
+
+test("Kimi Code global region routes OAuth/API/renewal to kimi.ai, and legacy kimi-code.json without authBase defaults to kimi.com", async () => {
+  assert.equal(kimiAuthBase("kimi-code"), KIMI_AUTH);
+  assert.equal(kimiAuthBase("kimi-code-global"), KIMI_AUTH_GLOBAL);
+  assert.equal(kimiAuthBase("kimi-code", "https://auth.kimi.ai/"), KIMI_AUTH_GLOBAL);
+  assert.equal(kimiApiBase("kimi-code"), "https://api.kimi.com/coding/v1");
+  assert.equal(kimiApiBase("kimi-code-global"), "https://api.kimi.ai/coding/v1");
+
+  // Legacy kimi-code.json without authBase reads cleanly with authBase omitted.
+  const legacyHome = temp("kimi-legacy");
+  writeFileSync(join(legacyHome, KIMI_FILE), JSON.stringify({ access: "a1", refresh: "r1", expiresAt: 1000, lifeMs: 900_000, deviceId: "dev1" }));
+  const legacy = await readKimi(legacyHome);
+  assert.deepEqual(legacy, { access: "a1", refresh: "r1", expiresAt: 1000, lifeMs: 900_000, deviceId: "dev1" });
+  assert.equal(kimiAuthBase("kimi-code", legacy?.authBase), KIMI_AUTH);
+
+  // Static API key for both China and Global runs all 5 runtimes (Claude Code, Codex, DSH, Pi, MAR).
+  const staticGlobal = { id: "kg", home: legacyHome, access: { kind: "api-provider", provider: "kimi-code-global", key: "sk-kimi" } } as any;
+  assert.deepEqual(profileRuntimes(staticGlobal), ["claude", "codex", "dsh", "pi", "mar"]);
+  assert.equal(profileEnv(staticGlobal, "claude").ANTHROPIC_BASE_URL, "https://api.kimi.ai/coding");
+  const staticOv = Object.fromEntries(codexOverrides(accessKind(staticGlobal), undefined, profileVia(staticGlobal)));
+  assert.equal(staticOv["model_providers.api.base_url"], '"https://api.kimi.ai/coding/v1"');
+  assert.equal(staticOv["model_providers.api.env_key"], '"STILLFAIL_API_KEY"');
+
+  // Global OAuth sign-in persists authBase and creates a kimi-code-global profile.
+  const k = await kimi();
+  const data = temp("kimi-global-accounts");
+  writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [] }));
+  const config = new ConfigFile(data);
+  config.check = checkConfig;
+  const accounts = new Accounts({
+    data,
+    store: Store.open(":memory:", null),
+    config,
+    urls: k.urls,
+    machine: null,
+    checkOnStart: false,
+    quota: null,
+    resetQuota: null,
+    check: async () => ({ state: "ok", detail: "", models: ["kimi-for-coding"], checkedAt: 0 }),
+    discover: async (profile) => ({ state: "unsupported", detail: "", model: null, provider: null, models: [], fingerprint: fingerprint(profile) }),
+  });
+  accounts.start();
+  try {
+    const { id: login } = await accounts.newLogin({ access: "kimi-code-global" }, owner, "zh");
+    await upon((wake) => accounts.onChange(wake), () => accounts.loginsView().find((l) => l.id === login)?.job?.state === "needs_approval", "code");
+    k.s.approved = true;
+    const made = await upon((wake) => accounts.onChange(wake), () => accounts.loginsView().find((l) => l.id === login)?.created, "profile");
+    assert.equal(made, "kimi-code-global");
+    const profile = accounts.profiles().find((p) => p.id === made)!;
+    assert.deepEqual(profileRuntimes(profile), ["claude", "codex", "mar"]);
+    assert.equal(profileEnv(profile, "claude").ANTHROPIC_BASE_URL, "https://api.kimi.ai/coding");
+    const stored = await readKimi(join(data, "homes", made));
+    assert.equal(stored?.authBase, k.urls.kimi);
+    // Editing a kimi-code-global OAuth profile must preserve access.login = true and pass checkConfig (P0-2).
+    await accounts.putProfile(made, { name: "Kimi Global Renamed" }, owner, "zh");
+    const rawAfter = JSON.parse(readFileSync(join(data, "config.json"), "utf8")).profiles.find((p: any) => p.id === made);
+    assert.deepEqual(rawAfter.access, { kind: "api-provider", provider: "kimi-code-global", login: true });
+    // Explicit re-login after switching region uses the current provider's official origin rather than stale other-region authBase (P1-2).
+    assert.equal(kimiLoginAuthBase("kimi-code-global", KIMI_AUTH), KIMI_AUTH_GLOBAL);
+    assert.equal(kimiLoginAuthBase("kimi-code", KIMI_AUTH_GLOBAL), KIMI_AUTH);
+    assert.equal(kimiLoginAuthBase("kimi-code-global", "https://custom.kimi.internal///"), "https://custom.kimi.internal");
+    assert.equal(kimiLoginAuthBase("kimi-code-global", KIMI_AUTH, "https://override.test///"), "https://override.test");
+  } finally {
+    await accounts.close();
+    await k.close();
   }
 });

@@ -1,0 +1,406 @@
+import "base_codec"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn scl_open(path : String, wait_ms~ : Int = 5000) -> sql_db::Db {
+  let res = if path == ":memory:" {
+    sql_db::Db::attach(path, wait_ms=wait_ms)
+  } else {
+    sql_db::Db::create(path, wait_ms=wait_ms)
+  }
+  let db = match res {
+    Ok(d) => d
+    Err(e) => panic("open: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  db
+}
+
+fn scl_seed_base(db : sql_db::Db) -> Unit {
+  debug_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s1','conn1','s','claude','p','/tmp','t1',1,1,'ws1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'slack:T1','C1','1.0',1);" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(2,'chat','CHAT','2.0',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s1','conn1',1);" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'s1','conn1',1);",
+    ).is_ok(),
+    "seed base threads/sessions",
+  )
+}
+
+fn scl_max_rowid(db : sql_db::Db) -> Int64 {
+  match db.first("SELECT COALESCE(MAX(rowid), 0) AS m FROM entries", []) {
+    Ok(Some(r)) => slack_int(r, "m")
+    _ => panic("max rowid query failed")
+  }
+}
+
+fn scl_tmp_db(tag : String) -> String {
+  station_sys::tmpdir() + "/scl_" + tag + "_" + host_shim::pid().to_string() + "_" + host_shim::now_ms().to_string() + ".db"
+}
+
+fn scl_unlink_db(path : String) -> Unit {
+  let _ = station_sys::unlink(path)
+  let _ = station_sys::unlink(path + "-wal")
+  let _ = station_sys::unlink(path + "-shm")
+  let _ = station_sys::unlink(path + "-journal")
+}
+
+test "slack-cards-look: zero-SQL idle fast path executes 0 statements and 0 VM steps across 100 calls" {
+  let db = scl_open(":memory:")
+  scl_seed_base(db)
+  let shown = SlackCardsShown::new()
+  let pool = WaitPool::new(1, 16)
+  let answered = SlackAnswered::new()
+
+  // Initial look hydrates `after`, `seen_data_version`, and initial `pending_cards`.
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=1000L)
+  debug_assert(shown.looked, "initial look succeeded")
+  debug_assert(shown.delay(1000L) == -1L, "idle delay is -1L right after initial look")
+
+  let mut sql_calls = 0
+  let mut vm_steps = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+    sql_calls += 1
+    vm_steps += vm
+  }))
+  for i in 0..<100 {
+    shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=1000L + i.to_int64())
+  }
+  db.set_query_observer(None)
+
+  debug_assert(sql_calls == 0, "expected 0 SQL statements on 100 idle looks within 200ms window, got " + sql_calls.to_string())
+  debug_assert(vm_steps == 0, "expected 0 VM steps on 100 idle looks within 200ms window, got " + vm_steps.to_string())
+  debug_assert(shown.dv_deferred, "coalesced wakeups set one-shot dv_deferred")
+  debug_assert(shown.delay(1099L) == 101L, "remaining trailing debounce delay is 101ms, got " + shown.delay(1099L).to_string())
+
+  // Once 200ms elapses with no external writes, one O(1) PRAGMA main.data_version clears dv_deferred back to -1L.
+  let mut dv_calls = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    dv_calls += 1
+  }))
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=1200L)
+  db.set_query_observer(None)
+  debug_assert(dv_calls == 1, "trailing debounce runs exactly 1 O(1) PRAGMA data_version, got " + dv_calls.to_string())
+  debug_assert(!shown.dv_deferred, "dv_deferred cleared after trailing check")
+  debug_assert(shown.delay(1200L) == -1L, "no idle timer once trailing check settles")
+  db.close()
+}
+
+test "slack-cards-look: non-Slack tail advances after to MAX(rowid) so next single insert scans O(1) rows" {
+  let db = scl_open(":memory:")
+  scl_seed_base(db)
+  let shown = SlackCardsShown::new()
+  let pool = WaitPool::new(1, 16)
+  let answered = SlackAnswered::new()
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=0L)
+
+  // Write 1,000 non-Slack messages on thread 2.
+  let ins_ok = db.tx(fn(d : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 1..=1000 {
+      let _ = d.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,?1,?2,'message','person','alice','msg',?1)",
+        [base_codec::json_int(i), base_codec::json_str("m" + i.to_string())],
+      )?
+    }
+    Ok(())
+  })
+  debug_assert(ins_ok.is_ok(), "insert 1000 non-Slack rows")
+  let tip1000 = scl_max_rowid(db)
+  debug_assert(tip1000 >= 1000L, "max rowid >= 1000")
+
+  let mut tail_vm = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+    tail_vm += vm
+  }))
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=10L)
+  db.set_query_observer(None)
+
+  debug_assert(shown.after == tip1000, "after must advance past 1000 non-Slack rows: after=" + shown.after.to_string() + " tip=" + tip1000.to_string())
+  debug_assert(!shown.has_more, "has_more cleared after scanning non-Slack tail")
+  debug_assert(shown.open.length() == 0, "no Slack cards opened")
+
+  // Insert 1 more non-Slack message and measure VM steps of next look: must only scan the single new row.
+  debug_assert(
+    db.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(2,1001,'m1001','message','person','alice','one more',1001)",
+      [],
+    ).is_ok(),
+    "insert 1001st non-Slack row",
+  )
+  let tip1001 = scl_max_rowid(db)
+  let mut one_calls = 0
+  let mut one_vm = 0
+  db.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+    one_calls += 1
+    one_vm += vm
+  }))
+  shown.look_with_limit(None, db, "/tmp", pool, answered, transport_seq=0L, now_ms=20L)
+  db.set_query_observer(None)
+
+  debug_assert(shown.after == tip1001, "after advanced to 1001st row")
+  debug_assert(one_calls == 3, "expected 3 SQL statements (data_version + MAX + bounded range), got " + one_calls.to_string())
+  debug_assert(tail_vm > one_vm * 10, "1-row scan must use far fewer VM steps than 1000-row scan: one=" + one_vm.to_string() + " tail=" + tail_vm.to_string())
+  db.close()
+}
+
+test "slack-cards-look: dual write sources (local total_changes & cross-connection transport_seq) and batched has_more" {
+  let path = scl_tmp_db("dual_batch")
+  scl_unlink_db(path)
+  let db1 = scl_open(path)
+  scl_seed_base(db1)
+  let db2 = match sql_db::Db::attach(path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("attach db2: " + e.message)
+  }
+
+  let shown = SlackCardsShown::new()
+  let pool = WaitPool::new(1, 32)
+  let answered = SlackAnswered::new()
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"ok\"}]}"
+
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=1L, now_ms=0L, limit=2)
+
+  // 1) Local write on db1 bumps total_changes -> detected immediately even when transport_seq stays 1.
+  debug_assert(
+    db1.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,1,'c1','message','agent','s1','q1',?1,1)",
+      [base_codec::json_str(card)],
+    ).is_ok(),
+    "insert local card 1",
+  )
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=1L, now_ms=10L, limit=2)
+  debug_assert(shown.open.length() == 1, "local write detected: open=" + shown.open.length().to_string())
+  debug_assert(!shown.has_more, "1 < limit=2 clears has_more")
+
+  // 2) Cross-connection writes of 5 Slack cards across 5 distinct Slack threads on db2 (so none replace each other in pending_cards).
+  let tc_before = db1.total_changes()
+  for i in 2..=6 {
+    let tid = 10 + i
+    debug_assert(
+      db2.run(
+        "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'slack:T1','C1',?2,1)",
+        [base_codec::json_int(tid), base_codec::json_str(tid.to_string() + ".0")],
+      ).is_ok(),
+      "insert slack thread " + tid.to_string(),
+    )
+    debug_assert(
+      db2.run(
+        "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','conn1',1)",
+        [base_codec::json_int(tid)],
+      ).is_ok(),
+      "link slack thread " + tid.to_string(),
+    )
+    debug_assert(
+      db2.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(?1,1,?2,'message','agent','s1','q',?3,?4)",
+        [base_codec::json_int(tid), base_codec::json_str("c" + i.to_string()), base_codec::json_str(card), base_codec::json_int(i)],
+      ).is_ok(),
+      "insert cross-conn card " + i.to_string(),
+    )
+  }
+  debug_assert(db1.total_changes() == tc_before, "cross-connection insert does not bump db1.total_changes()")
+
+  // Within the 200ms window and without transport_seq bump, fast path skips with 0 SQL; once transport_seq bumps to 2, batch 1 pulls immediately.
+  let mut skipped_calls = 0
+  db1.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    skipped_calls += 1
+  }))
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=1L, now_ms=50L, limit=2)
+  db1.set_query_observer(None)
+  debug_assert(skipped_calls == 0, "unchanged transport_seq within 200ms keeps 0 SQL")
+
+  // Batch 1 (transport_seq=2): reads cards 2, 3 (open=3 total), sets has_more=true, delay=0L.
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=60L, limit=2)
+  debug_assert(shown.open.length() == 3, "batch 1 pulls 2 cards -> open=3, got " + shown.open.length().to_string())
+  debug_assert(shown.has_more, "batch 1 sets has_more=true")
+  debug_assert(shown.delay(60L) == 0L, "has_more requests immediate next tick")
+
+  // Batch 2 (SAME total_changes & SAME transport_seq=2): has_more forces next batch -> reads cards 4, 5 (open=5).
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=65L, limit=2)
+  debug_assert(shown.open.length() == 5, "batch 2 pulls 2 cards -> open=5, got " + shown.open.length().to_string())
+  debug_assert(shown.has_more, "batch 2 keeps has_more=true")
+
+  // Batch 3 (SAME total_changes & SAME transport_seq=2): reads card 6 (open=6), clears has_more.
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=70L, limit=2)
+  debug_assert(shown.open.length() == 6, "batch 3 pulls final card -> open=6, got " + shown.open.length().to_string())
+  debug_assert(!shown.has_more, "batch 3 clears has_more")
+  debug_assert(shown.after == scl_max_rowid(db1), "after reached tip after all 3 batches")
+  debug_assert(shown.delay(70L) == -1L, "settled batch clears delay back to -1L")
+
+  // Tick 4 (within 200ms, unchanged): back to 0-SQL fast path!
+  let mut idle_after_batch = 0
+  db1.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    idle_after_batch += 1
+  }))
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=80L, limit=2)
+  db1.set_query_observer(None)
+  debug_assert(idle_after_batch == 0, "0 SQL once has_more cleared")
+
+  db2.close()
+  db1.close()
+  scl_unlink_db(path)
+}
+
+test "slack-cards-look: external connection write without transport_seq is detected via PRAGMA data_version after 200ms trailing debounce" {
+  let path = scl_tmp_db("ext_dv")
+  scl_unlink_db(path)
+  let db1 = scl_open(path)
+  scl_seed_base(db1)
+  let db2 = match sql_db::Db::attach(path, wait_ms=5000) {
+    Ok(d) => d
+    Err(e) => panic("attach db2: " + e.message)
+  }
+
+  let shown = SlackCardsShown::new()
+  let pool = WaitPool::new(1, 16)
+  let answered = SlackAnswered::new()
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}"
+
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=0L, now_ms=0L)
+  debug_assert(shown.delay(0L) == -1L, "no timer before any deferred wakeup")
+
+  // Second connection (e.g. connect_pool / vault / external writer) inserts two cards on thread 1 (card 2 replaces card 1)
+  // WITHOUT bumping transport_seq or db1.total_changes().
+  debug_assert(
+    db2.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,1,'200.000002','message','agent','s1','Card B?',?1,1)",
+      [base_codec::json_str(card)],
+    ).is_ok(),
+    "db2 insert card B",
+  )
+  debug_assert(
+    db2.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,2,'200.000003','message','agent','s1','Card C?',?1,2)",
+      [base_codec::json_str(card)],
+    ).is_ok(),
+    "db2 insert card C replacing B",
+  )
+
+  // At now_ms=50L (< 200ms): 0 SQL, dv_deferred becomes true, delay(50L) == 150L.
+  let mut calls_50 = 0
+  db1.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    calls_50 += 1
+  }))
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=0L, now_ms=50L)
+  db1.set_query_observer(None)
+  debug_assert(calls_50 == 0, "within 200ms window keeps 0 SQL, got " + calls_50.to_string())
+  debug_assert(shown.dv_deferred, "dv_deferred set at 50ms")
+  debug_assert(shown.delay(50L) == 150L, "delay(50L) must be 150L, got " + shown.delay(50L).to_string())
+
+  // Advance to now_ms=200L (still transport_seq=0L!): PRAGMA main.data_version triggers scan, detects B replaced by C, fires slack_card_ended for B, tracks C, and clears dv_deferred.
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=0L, now_ms=200L)
+  debug_assert(answered.has("200.000002"), "replaced card B must be closed via data_version")
+  debug_assert(!answered.has("200.000003"), "replacement card C stays open")
+  debug_assert(shown.open.length() == 1, "card C tracked in open, got " + shown.open.length().to_string())
+  debug_assert(!shown.dv_deferred, "dv_deferred cleared after scan")
+  debug_assert(shown.delay(200L) == -1L, "idle delay back to -1L after settling")
+
+  // Second connection closes card C without bumping transport_seq; detected at now_ms=400L.
+  debug_assert(
+    db2.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,2,'s1',3)", []).is_ok(),
+    "db2 withdraw card C",
+  )
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=0L, now_ms=250L)
+  debug_assert(shown.open.length() == 1 && shown.delay(250L) == 150L, "250ms deferred -> 150ms left")
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=0L, now_ms=400L)
+  debug_assert(shown.open.length() == 0, "card C closed at 400ms via data_version")
+  debug_assert(answered.has("200.000003"), "card C marked answered")
+  debug_assert(pool.held.load() == 2, "both card B and card C submitted SlackPressJob")
+  debug_assert(shown.delay(400L) == -1L, "idle delay back to -1L after card C closed")
+
+  db2.close()
+  db1.close()
+  scl_unlink_db(path)
+}
+
+test "slack-cards-look: card closure fires slack_card_ended and SQLITE_BUSY retries without swallowing" {
+  let path = scl_tmp_db("close_busy")
+  scl_unlink_db(path)
+  let db1 = scl_open(path, wait_ms=1)
+  // Rollback journal mode lets BEGIN EXCLUSIVE on db2 trigger genuine SQLITE_BUSY on db1 SELECTs.
+  debug_assert(db1.exec("PRAGMA journal_mode=DELETE").is_ok(), "journal_mode=DELETE")
+  scl_seed_base(db1)
+  let card = "{\"type\":\"options\",\"options\":[{\"label\":\"yes\"}]}"
+  debug_assert(
+    db1.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,1,'10.1','message','agent','s1','pick',?1,1)",
+      [base_codec::json_str(card)],
+    ).is_ok(),
+    "insert open card 10.1",
+  )
+
+  let shown = SlackCardsShown::new()
+  let pool = WaitPool::new(1, 16)
+  let answered = SlackAnswered::new()
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=1L, now_ms=0L)
+  debug_assert(shown.open.length() == 1, "initial look tracks pending card 10.1")
+
+  // Close card 10.1 from second connection and hold EXCLUSIVE lock to trigger genuine SQLITE_BUSY on db1.
+  let db2 = match sql_db::Db::attach(path, wait_ms=1000) {
+    Ok(d) => d
+    Err(e) => panic("attach db2: " + e.message)
+  }
+  debug_assert(
+    db2.exec("BEGIN EXCLUSIVE; INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,1,'alice',2);").is_ok(),
+    "db2 holds exclusive lock with card closure",
+  )
+
+  // transport_seq bumped to 2, but db1 hits SQLITE_BUSY -> must keep card in `open` and NOT advance seen_transport_seq.
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=10L)
+  debug_assert(shown.open.length() == 1, "SQLITE_BUSY must keep card in open")
+  debug_assert(!answered.has("10.1"), "SQLITE_BUSY must not fire slack_card_ended prematurely")
+  debug_assert(shown.seen_transport_seq == 1L, "SQLITE_BUSY must not advance seen_transport_seq")
+
+  // Commit db2 lock; next call with SAME transport_seq=2 must retry, detect closure, submit SlackPressJob, and remove from open.
+  debug_assert(db2.exec("COMMIT").is_ok(), "db2 commit")
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=20L)
+  debug_assert(shown.open.length() == 0, "retry removes closed card from open")
+  debug_assert(answered.has("10.1"), "retry marks 10.1 answered via slack_card_ended")
+  debug_assert(pool.held.load() == 1, "retry submitted 1 SlackPressJob to pool, got " + pool.held.load().to_string())
+
+  // Next idle call within 200ms returns to 0-SQL fast path.
+  let mut post_close_sql = 0
+  db1.set_query_observer(Some(fn(_sql : String, _p : Array[base_codec::Json], _rows : Int, _vm : Int) -> Unit {
+    post_close_sql += 1
+  }))
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=30L)
+  db1.set_query_observer(None)
+  debug_assert(post_close_sql == 0, "0 SQL after retry settled")
+
+  // Targeted Err(_) in step 6 (`pending_cards` check) even after `has_more` clears:
+  debug_assert(
+    db1.run(
+      "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,card,at) VALUES(1,2,'20.1','message','agent','s1','pick2',?1,3)",
+      [base_codec::json_str(card)],
+    ).is_ok(),
+    "insert card 20.1",
+  )
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=40L)
+  debug_assert(shown.open.length() == 1, "tracking card 20.1")
+  debug_assert(
+    db1.run("INSERT INTO closed_cards(thread,n,viewer,at) VALUES(1,2,'alice',4)", []).is_ok(),
+    "close card 20.1",
+  )
+  debug_assert(db1.exec("ALTER TABLE pending_cards RENAME TO pending_cards_hidden").is_ok(), "hide pending_cards")
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=50L)
+  debug_assert(shown.open.length() == 1, "step-6 error keeps card 20.1 in open")
+  debug_assert(!answered.has("20.1"), "step-6 error does not fire slack_card_ended")
+  debug_assert(shown.seen_transport_seq == -1L, "step-6 error invalidates seen_transport_seq for guaranteed retry")
+
+  debug_assert(db1.exec("ALTER TABLE pending_cards_hidden RENAME TO pending_cards").is_ok(), "restore pending_cards")
+  // Call again with UNCHANGED total_changes and UNCHANGED transport_seq=2 -> must retry and close card 20.1!
+  shown.look_with_limit(None, db1, "/tmp", pool, answered, transport_seq=2L, now_ms=60L)
+  debug_assert(shown.open.length() == 0, "step-6 retry removes closed card 20.1")
+  debug_assert(answered.has("20.1"), "step-6 retry fires slack_card_ended for 20.1")
+  debug_assert(pool.held.load() == 2, "step-6 retry submitted 2nd SlackPressJob")
+
+  db2.close()
+  db1.close()
+  scl_unlink_db(path)
+}

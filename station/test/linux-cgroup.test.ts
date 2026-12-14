@@ -9,6 +9,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
+import { PROBE_WORD } from "../src/jobs/agent-scope.ts";
 import { Jobs, WRAPPER } from "../src/jobs/jobs.ts";
 import {
   FENCE, type Fence, JOB_OOM_SCORE, JOBS_SLICE, LIMIT_ALIGN, jobsLimit, killedNote, PROBE_SCRIPT, SLICE_PROBE_SCRIPT, fencedShell, lowerOomScore, memoryLimits,
@@ -106,6 +107,10 @@ describe("the memory ceiling", () => {
     assert.deepEqual(scopeArgv("/sr", { max: 100, high: null }, true), [
       "/sr", "--user", "--scope", "--quiet", "--collect", "--slice=stillfail-jobs.slice", "-p", "MemoryMax=100", "-p", "OOMPolicy=kill", "--",
     ]);
+    assert.deepEqual(scopeArgv("/sr", { max: 100, high: null }, true, true), [
+      "/sr", "--user", "--scope", "--quiet", "--collect", "--slice=stillfail-jobs.slice", "-p", "MemoryMax=100", "-p", "OOMPolicy=kill",
+      "--expand-environment=no", "--",
+    ]);
   });
 
   test("all the jobs' together: what the machine leaves, never under one job's own; its override as it is, 0 none", () => {
@@ -144,8 +149,10 @@ describe("the memory ceiling", () => {
 
 describe("the probe", () => {
   /// A machine of 16 GiB whose user manager does all it is asked; `slice`: what the slice's memory.max reads back
-  /// (default: as set), `own`: the probe scope's.
-  const io = (over: Partial<ProbeIo> & { slice?: string; own?: string } = {}): ProbeIo & { asked: string[][] } => {
+  /// (default: as set), `own`: the probe scope's. `systemd`: its systemd-run, "258" (the default: takes
+  /// --expand-environment=no, expands the scope's words without it), "old" (before 254: refuses it, expands nothing) or
+  /// "odd" (refuses it and expands).
+  const io = (over: Partial<ProbeIo> & { slice?: string; own?: string; systemd?: "258" | "old" | "odd" } = {}): ProbeIo & { asked: string[][] } => {
     const asked: string[][] = [];
     let set = "max";
     return {
@@ -158,8 +165,12 @@ describe("the probe", () => {
           set = args.at(-1)!.replace("MemoryMax=", "");
           return "";
         }
+        const systemd = over.systemd ?? "258";
+        const keep = args.includes("--expand-environment=no");
+        if (keep && systemd !== "258") throw new Error("systemd-run: unrecognized option '--expand-environment=no'");
+        const word = !keep && systemd !== "old" ? "/home/u" : args.at(-1)!;
         const own = over.own ?? /MemoryMax=(\d+)/.exec(args.join(" "))![1]!;
-        return args.at(-1) === SLICE_PROBE_SCRIPT ? `${own}\n${over.slice ?? set}\n` : `${own}\n`;
+        return args.at(-3) === SLICE_PROBE_SCRIPT ? `${word}\n${own}\n${over.slice ?? set}\n` : `${word}\n${own}\n`;
       },
       ...over,
     };
@@ -169,10 +180,10 @@ describe("the probe", () => {
   test("fences in the slice where a probe scope reads back its memory.max and the slice's", async () => {
     const i = io();
     const { fence, alone } = await probeFence(i);
-    assert.deepEqual(fence, { argv: scopeArgv("/usr/bin/systemd-run", limits, true), limits, total: 12 * GiB });
+    assert.deepEqual(fence, { argv: scopeArgv("/usr/bin/systemd-run", limits, true, true), limits, total: 12 * GiB });
     assert.equal(alone, "");
     assert.ok(fence!.argv.includes("--slice=stillfail-jobs.slice"));
-    assert.deepEqual(i.asked, [["/usr/bin/systemctl", ...sliceArgs(12 * GiB)], [...fence!.argv, "/bin/sh", "-c", SLICE_PROBE_SCRIPT]]);
+    assert.deepEqual(i.asked, [["/usr/bin/systemctl", ...sliceArgs(12 * GiB)], [...fence!.argv, "/bin/sh", "-c", SLICE_PROBE_SCRIPT, "_", PROBE_WORD]]);
   });
 
   test("the slice's ceiling is its own override, a job's its own", async () => {
@@ -186,7 +197,7 @@ describe("the probe", () => {
   test("falls back to each job's own scope, outside the slice, where the slice cannot hold them; said why", async () => {
     const failing = (what: string): ProbeIo["run"] => async (program, args) => {
       if (program.endsWith(what) && (what === "systemctl" || args.includes(`--slice=${JOBS_SLICE}`))) throw new Error(`Failed: ${what}\nmore`);
-      return `${12 * GiB}\n`;
+      return `${PROBE_WORD}\n${12 * GiB}\n`;
     };
     const cases: [Parameters<typeof io>[0], RegExp][] = [
       [{ env: { STILLFAIL_JOBS_MEMORY_LIMIT_BYTES: "0" } }, /^STILLFAIL_JOBS_MEMORY_LIMIT_BYTES=0$/],
@@ -203,7 +214,7 @@ describe("the probe", () => {
     for (const [over, why] of cases) {
       const i = io(over);
       const said = await probeFence(i);
-      assert.deepEqual(said.fence, { argv: scopeArgv("/usr/bin/systemd-run", limits), limits, total: null }, String(why));
+      assert.deepEqual(said.fence, { argv: scopeArgv("/usr/bin/systemd-run", limits, false, true), limits, total: null }, String(why));
       assert.ok(!said.fence!.argv.some((a) => a.startsWith("--slice")), "no slice in a job's arguments");
       assert.match(said.alone, why);
       assert.equal(said.why, "");
@@ -211,7 +222,7 @@ describe("the probe", () => {
     // (the slice never asked for where it is turned off)
     const off = io({ env: { STILLFAIL_JOBS_MEMORY_LIMIT_BYTES: "0" } });
     await probeFence(off);
-    assert.deepEqual(off.asked, [[...scopeArgv("/usr/bin/systemd-run", limits), "/bin/sh", "-c", PROBE_SCRIPT]]);
+    assert.deepEqual(off.asked, [[...scopeArgv("/usr/bin/systemd-run", limits, false, true), "/bin/sh", "-c", PROBE_SCRIPT, "_", PROBE_WORD]]);
   });
 
   test("takes memory.max as the kernel keeps it, rounded down to its page", async () => {
@@ -228,6 +239,25 @@ describe("the probe", () => {
       assert.equal(fence, null, kept);
       assert.match(why, /not delegated/);
     }
+  });
+
+  test("keeps the scope's words as given: with --expand-environment=no, else by a systemd-run that expands nothing, never expanded", async () => {
+    // (systemd 258 on: the probe and every job with --expand-environment=no, in the slice and alone)
+    for (const env of [{}, { STILLFAIL_JOBS_MEMORY_LIMIT_BYTES: "0" }]) {
+      const { fence, why } = await probeFence(io({ env }));
+      assert.ok(fence?.argv.includes("--expand-environment=no"), why);
+      assert.equal(fence!.argv.at(-1), "--");
+    }
+    // (before 254: refused, and asked again without it)
+    const old = io({ systemd: "old" });
+    const { fence, why } = await probeFence(old);
+    assert.deepEqual(fence, { argv: scopeArgv("/usr/bin/systemd-run", limits, true, false), limits, total: 12 * GiB }, why);
+    assert.deepEqual(old.asked.slice(1).map((a) => a.includes("--expand-environment=no")), [true, false]);
+    // (refused and still expanding: no fence, said why)
+    const odd = await probeFence(io({ systemd: "odd" }));
+    assert.equal(odd.fence, null);
+    assert.equal(odd.why, `systemd-run changed the scope's words: ${PROBE_WORD} came as "/home/u"`);
+    assert.equal(odd.alone, "");
   });
 
   test("sets no MemoryHigh on a machine without swap, and none on the slice ever", async () => {
@@ -247,8 +277,8 @@ describe("the probe", () => {
       [{ find: async () => null }, /no systemd-run/],
       [{ run: async () => { throw new Error("Failed to connect to user scope bus via local transport"); } }, /no user scope: Failed to connect/],
       // (no memory controller delegated: the scope's memory.max is not there, or not what was asked)
-      [{ run: async () => "" }, /not delegated/],
-      [{ run: async () => "max\n" }, /not delegated \(memory.max max\)/],
+      [{ run: async (_program, args) => `${args.at(-1)}\n` }, /not delegated/],
+      [{ run: async (_program, args) => `${args.at(-1)}\nmax\n` }, /not delegated \(memory.max max\)/],
     ];
     for (const [over, why] of cases) {
       const said = await probeFence(io(over));

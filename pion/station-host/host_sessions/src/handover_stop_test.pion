@@ -1,0 +1,802 @@
+import "base_codec"
+import "host_http"
+import "host_runtime"
+import "host_shim"
+import "sql_db"
+import "station_drivers"
+import "station_sys"
+
+test "handover stop: settle_for_handover_at finishes stopping warm runner aborted and preserves switching turn for successor auto-resume" {
+  let dir = scratch("handover-stop-settle")
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = wt_test_owner(dir)
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1',1000),(2,'chat','CHAT','2',1000)").is_ok(), "threads")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-stop','chat','CHAT/1','claude','cc','m','/tmp','t1',1,1000,1000),('s-switch','chat','CHAT/2','claude','cc','m2','/tmp','t2',1,1000,1000)").is_ok(),
+    "sessions",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-stop','chat',1000),(2,'s-switch','chat',1000)").is_ok(), "thread_sessions")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-stop','s-stop',1,'message',1000),('t-switch','s-switch',2,'message',1000)").is_ok(), "turns")
+
+  let stop_slot_box_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(1)
+  let stop_slot_box = match stop_slot_box_r { Ok(m) => m; Err(e) => panic(e) }
+  let stop_slot = WarmRunner::{
+    id: "claude-stop",
+    stamp: "t-stop",
+    signature: "",
+    box: stop_slot_box,
+    stop: host_runtime::CancelToken::new(),
+    leave: host_runtime::CancelToken::new(),
+    joined: Channel::new(1),
+    told: Channel::new(1),
+    idle_at: -1L,
+    no_local_tools: false,
+    lease: None,
+  }
+  owner.warm.set("s-stop", stop_slot)
+  owner.active.set("s-stop", hr_mk_running("t-stop", 1L, None, opening=false))
+  owner.stopping.set("s-stop", "t-stop")
+
+  let sw_slot_box_r : Result[host_runtime::Mailbox[WarmTurn], String] = host_runtime::Mailbox::new(1)
+  let sw_slot_box = match sw_slot_box_r { Ok(m) => m; Err(e) => panic(e) }
+  let sw_slot = WarmRunner::{
+    id: "claude-switch",
+    stamp: "t-switch",
+    signature: "",
+    box: sw_slot_box,
+    stop: host_runtime::CancelToken::new(),
+    leave: host_runtime::CancelToken::new(),
+    joined: Channel::new(1),
+    told: Channel::new(1),
+    idle_at: -1L,
+    no_local_tools: false,
+    lease: None,
+  }
+  owner.warm.set("s-switch", sw_slot)
+  owner.active.set("s-switch", hr_mk_running("t-switch", 2L, None, opening=false))
+  owner.stopping.set("s-switch", "t-switch")
+  owner.switching.set("s-switch", "t-switch")
+
+  let (handed, _told) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 { 2000L }, wait_ms=20L)
+
+  // Stopping warm runners are cancelled via stop (not leave), never handed over even on joined timeout, and removed from warm.
+  debug_assert(host_runtime::cancelled(stop_slot.stop), "stop_slot.stop cancelled")
+  debug_assert(!host_runtime::cancelled(stop_slot.leave), "stop_slot.leave NOT cancelled")
+  debug_assert(!handed.contains("s-stop"), "s-stop not handed over")
+  debug_assert(!owner.warm.contains("s-stop"), "s-stop removed from warm")
+  debug_assert(!owner.stopping.contains("s-stop"), "s-stop removed from stopping")
+  debug_assert(hr_running_flag(db, "s-stop") == 0, "s-stop running=0")
+
+  let r_stop = match db.first("SELECT outcome, detail FROM turns WHERE id='t-stop'", []) { Ok(Some(r)) => r; _ => panic("t-stop row") }
+  debug_assert(text_column(r_stop, "outcome") == "aborted", "t-stop outcome aborted")
+  debug_assert(text_column(r_stop, "detail") == "other: stopped", "t-stop detail other: stopped")
+
+  let n_stop = match db.first("SELECT notice FROM entries WHERE thread=1 AND notice IS NOT NULL", []) { Ok(Some(r)) => text_column(r, "notice"); _ => "" }
+  debug_assert(n_stop.contains("station.notice.stopped"), "s-stop posted station.notice.stopped")
+
+  // Switching turn stays open with running=1 and no station.notice.stopped so successor auto-resumes on the new config.
+  debug_assert(host_runtime::cancelled(sw_slot.stop), "sw_slot.stop cancelled")
+  debug_assert(!host_runtime::cancelled(sw_slot.leave), "sw_slot.leave NOT cancelled")
+  debug_assert(!handed.contains("s-switch"), "s-switch not handed over")
+  debug_assert(!owner.switching.contains("s-switch"), "s-switch removed from switching")
+  debug_assert(hr_running_flag(db, "s-switch") == 1, "s-switch running=1 for successor auto-resume")
+  let r_sw = match db.first("SELECT ended_at FROM turns WHERE id='t-switch'", []) { Ok(Some(r)) => r; _ => panic("t-switch row") }
+  debug_assert(sql_db::row_val(r_sw, "ended_at") is Null, "t-switch stays open until successor adopts")
+  let n_sw = match db.first("SELECT notice FROM entries WHERE thread=2 AND notice IS NOT NULL", []) { Ok(Some(r)) => text_column(r, "notice"); _ => "" }
+  debug_assert(n_sw == "", "s-switch must not post station.notice.stopped")
+
+  // Successor adoption auto-resumes s-switch exactly once and never auto-resumes s-stop.
+  let successor_owner = wt_test_owner(dir)
+  let resumed : Array[String] = []
+  adopt_cut_off_turns_with(
+    engine,
+    db,
+    successor_owner,
+    handed,
+    true,
+    3000L,
+    fn(key : String, _turn : String, _tid : Int64) -> Unit { resumed.push(key) },
+    fn(_key : String, _turn : String) -> Unit { panic("unexpected end_cut_off") },
+    fn(msg : String) -> Unit { panic(msg) },
+  )
+  debug_assert(resumed.length() == 1 && resumed[0] == "s-switch", "on_auto_resume called once for s-switch and 0 times for s-stop")
+
+  engine.close()
+  db.close()
+}
+
+test "handover stop: settle_for_handover_at and finish_remaining_active_stopping execute clear_after_stopped" {
+  let dir = scratch("handover-stop-clear")
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = wt_test_owner(dir)
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1',1000),(2,'chat','CHAT','2',1000)").is_ok(), "threads")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,runtime_session_id,running,created_at,last_active_at) VALUES('s-clr1','chat','CHAT/1','claude','cc','m','/tmp','t1','old-rsid-1',1,1000,1000),('s-clr2','chat','CHAT/2','claude','cc','m','/tmp','t2','old-rsid-2',1,1000,1000)").is_ok(),
+    "sessions",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-clr1','chat',1000),(2,'s-clr2','chat',1000)").is_ok(), "thread_sessions")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-clr1','s-clr1',1,'message',1000),('t-clr2','s-clr2',2,'message',1000)").is_ok(), "turns")
+
+  // 1) settle_for_handover_at path
+  owner.active.set("s-clr1", hr_mk_running("t-clr1", 1L, None, opening=false))
+  owner.stopping.set("s-clr1", "t-clr1")
+  owner.clearing.set("s-clr1", ("t-clr1", true))
+
+  let (_handed, _told) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 { 2000L }, wait_ms=20L)
+
+  let r1 = match db.first("SELECT outcome, detail FROM turns WHERE id='t-clr1'", []) { Ok(Some(r)) => r; _ => panic("t-clr1 row") }
+  debug_assert(text_column(r1, "outcome") == "aborted" && text_column(r1, "detail") == "other: stopped", "t-clr1 aborted stopped")
+  let rsid1 = match db.first("SELECT runtime_session_id FROM sessions WHERE key='s-clr1'", []) { Ok(Some(r)) => text_column(r, "runtime_session_id"); _ => "missing" }
+  debug_assert(rsid1 == "", "s-clr1 runtime_session_id cleared")
+  debug_assert(!owner.clearing.contains("s-clr1"), "s-clr1 clearing removed")
+  let n1 = match db.all("SELECT notice FROM entries WHERE thread=1 AND notice IS NOT NULL", []) { Ok(rows) => rows; _ => [] }
+  let mut has_afresh1 = false
+  for row in n1 { if text_column(row, "notice").contains("station.notice.afresh") { has_afresh1 = true } }
+  debug_assert(has_afresh1, "s-clr1 posted station.notice.afresh")
+
+  // 2) finish_remaining_active_stopping_at path
+  owner.active.set("s-clr2", hr_mk_running("t-clr2", 2L, None, opening=false))
+  owner.stopping.set("s-clr2", "t-clr2")
+  owner.clearing.set("s-clr2", ("t-clr2", true))
+
+  finish_remaining_active_stopping_at(None, engine, db, owner, Map::new(), 2500L)
+
+  let r2 = match db.first("SELECT outcome, detail FROM turns WHERE id='t-clr2'", []) { Ok(Some(r)) => r; _ => panic("t-clr2 row") }
+  debug_assert(text_column(r2, "outcome") == "aborted" && text_column(r2, "detail") == "other: stopped", "t-clr2 aborted stopped")
+  let rsid2 = match db.first("SELECT runtime_session_id FROM sessions WHERE key='s-clr2'", []) { Ok(Some(r)) => text_column(r, "runtime_session_id"); _ => "missing" }
+  debug_assert(rsid2 == "", "s-clr2 runtime_session_id cleared")
+  debug_assert(!owner.clearing.contains("s-clr2"), "s-clr2 clearing removed")
+  let n2 = match db.all("SELECT notice FROM entries WHERE thread=2 AND notice IS NOT NULL", []) { Ok(rows) => rows; _ => [] }
+  let mut has_afresh2 = false
+  for row in n2 { if text_column(row, "notice").contains("station.notice.afresh") { has_afresh2 = true } }
+  debug_assert(has_afresh2, "s-clr2 posted station.notice.afresh")
+
+  engine.close()
+  db.close()
+}
+
+test "handover stop: stop-requested shared Codex runner that exits before enumeration still preserves stopRequested and avoids auto-resume" {
+  let dir = scratch("handover-stop-dead-codex")
+  let run = dir + "/run"
+  debug_assert(station_sys::mkdir_p(run), "mkdir run")
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1',1000)").is_ok(), "thread")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-codex','chat','CHAT/1','codex','cx','m','/tmp','t1',1,1000,1000)").is_ok(),
+    "session",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-codex','chat',1000)").is_ok(), "thread_sessions")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-codex','s-codex',1,'message',1000)").is_ok(), "turn")
+
+  let handed : Map[String, String] = Map::new()
+  handed.set("s-codex", "t-codex")
+  let stop_req : Map[String, Bool] = Map::new()
+  stop_req.set("s-codex", true)
+
+  // `codex-dead` does not exist in `<dir>/runners`, simulating exit between reporting handed and enumeration.
+  let snaps = left_running(db, dir, 2000L, [("s-codex", "codex-dead", "")], handed, stop_requested=stop_req)
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+  debug_assert(claimed.turns.get("s-codex") == Some("t-codex"), "claimed turn preserved")
+  debug_assert(claimed.stop_requested.get("s-codex") == Some("t-codex"), "claimed stopRequested=true preserved with exact turn id")
+
+  let owner = wt_test_owner(dir)
+  finish_unadopted_stop_requested_with(None, engine, db, owner, claimed.stop_requested, 3000L, fn(msg : String) -> Unit { panic(msg) })
+  let mut auto_resumes = 0
+  adopt_cut_off_turns_with(
+    engine,
+    db,
+    owner,
+    claimed.turns,
+    true,
+    3000L,
+    fn(_key : String, _turn : String, _tid : Int64) -> Unit { auto_resumes += 1 },
+    fn(_key : String, _turn : String) -> Unit { panic("unexpected end_cut_off") },
+    fn(msg : String) -> Unit { panic(msg) },
+  )
+  debug_assert(auto_resumes == 0, "0 auto-resumes for stop-requested dead codex runner")
+
+  let r = match db.first("SELECT outcome, detail FROM turns WHERE id='t-codex'", []) { Ok(Some(r)) => r; _ => panic("t-codex row") }
+  debug_assert(text_column(r, "outcome") == "aborted" && text_column(r, "detail") == "other: stopped", "t-codex aborted other: stopped")
+  let n = match db.first("SELECT notice FROM entries WHERE thread=1 AND notice IS NOT NULL", []) { Ok(Some(r)) => text_column(r, "notice"); _ => "" }
+  debug_assert(n.contains("station.notice.stopped"), "s-codex posted station.notice.stopped")
+
+  claimed.settle()
+  engine.close()
+  db.close()
+}
+
+test "handover stop: shared Codex host follows switching A and running B across updates, only a lost A resumes cold" {
+  let dir = scratch("handover-codex-shared-switch")
+  let run = dir + "/run"
+  let runners_dir = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(run) && station_sys::mkdir_p(runners_dir), "mkdir run and runners")
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = wt_test_owner(dir)
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','a',1000),(2,'chat','CHAT','b',1000)").is_ok(), "threads")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-codex-a','chat','CHAT/a','codex','cx','gpt-new','/tmp','ta',1,1000,1000),('s-codex-b','chat','CHAT/b','codex','cx','gpt-old','/tmp','tb',1,1000,1000)").is_ok(),
+    "sessions",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-codex-a','chat',1000),(2,'s-codex-b','chat',1000)").is_ok(), "thread_sessions")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-codex-a','s-codex-a',1,'message',1000),('t-codex-b','s-codex-b',2,'message',1000)").is_ok(), "turns")
+
+  // The next run is already configured, but the current turn still runs on the old account.
+  debug_assert(db.exec("INSERT INTO runtime_sessions(session_key,id,profile,at,runtime) VALUES('s-codex-a','thread-a','cx',1000,'codex')").is_ok(), "old profile")
+  debug_assert(db.exec("UPDATE sessions SET runtime_session_id='thread-a',runtime='claude',profile='cc-new',model='claude-new',effort='high',speed='fast',fast=1 WHERE key='s-codex-a'").is_ok(), "A switched to Claude")
+
+  // Shared live Codex app-server runner on disk (current PID so `left_runners_sys` treats it as alive).
+  let codex_id = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "cx")
+  let runner_meta = base_codec::json_obj([
+    ("pid", base_codec::json_int(host_shim::pid())),
+    ("socket", base_codec::json_str(runners_dir + "/" + codex_id + ".sock")),
+  ])
+  debug_assert(station_sys::write_file_atomic(runners_dir + "/" + codex_id + ".json", base_codec::json_stringify(runner_meta).to_bytes()), "write live codex runner meta")
+
+  let acct_box_r : Result[host_runtime::Mailbox[CodexTurn], String] = host_runtime::Mailbox::new(4)
+  let acct_box = match acct_box_r { Ok(m) => m; Err(e) => panic(e) }
+  let acct = AccountRunner::new(acct_box, host_runtime::CancelToken::new(), Channel::new(4), id=codex_id)
+  debug_assert(acct.handed.send("s-codex-a\tt-codex-a\tpending\ns-codex-b\tt-codex-b\t\"tu-b\""), "send codex handed for both A and B")
+  owner.accounts.set("cx", acct)
+
+  // Session A is mid-switch (`owner.switching` + `owner.stopping`), while B continues normally on the shared host.
+  owner.active.set("s-codex-a", hr_mk_running("t-codex-a", 1L, None, opening=false))
+  owner.stopping.set("s-codex-a", "t-codex-a")
+  owner.switching.set("s-codex-a", "t-codex-a")
+  owner.active.set("s-codex-b", hr_mk_running("t-codex-b", 2L, None, opening=false))
+
+  let (handed, told) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 { 2000L }, wait_ms=50L)
+  debug_assert(handed.get("s-codex-a") == Some("t-codex-a") && told.contains("s-codex-a"), "switched A stays handed and told")
+  debug_assert(handed.get("s-codex-b") == Some("t-codex-b"), "B stays in handed")
+  debug_assert(hr_running_flag(db, "s-codex-a") == 1, "A stays running")
+  finish_remaining_active_stopping_at(None, engine, db, owner, handed, 2000L)
+  let snaps = handover_sessions(db, dir, owner, handed, told, 2000L)
+  debug_assert(snaps.length() == 2, "both turns handed over")
+  for snap in snaps {
+    debug_assert(prop(snap, "agent") is Null && field(snap, "codexRunner") == codex_id, "Pion identifies the runner without an agent")
+    debug_assert(prop(snap, "stopRequested") is Bool(false), "neither turn was stopped by a person")
+    if field(snap, "key") == "s-codex-a" {
+      debug_assert(field(snap, "switchAfter") == "t-codex-a" && prop(snap, "codexInterruptPending") is Bool(true), "A's exact switch and pending interrupt")
+    } else {
+      debug_assert(prop(snap, "switchAfter") is Null && prop(snap, "codexInterruptPending") is Null, "B unchanged")
+    }
+  }
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+  debug_assert(db.exec("UPDATE sessions SET profile='next' WHERE key='s-codex-b'").is_ok(), "new profile for the next turn")
+
+  // Real successor startup sequence: claim_handover_file -> take_up_left_from(handed_turns=Some(claimed.turns)) -> adopt_cut_off_turns_with.
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+  reconcile_claimed_handover(db, claimed)
+  debug_assert(claimed.turns.get("s-codex-a") == Some("t-codex-a") && claimed.turns.get("s-codex-b") == Some("t-codex-b"), "handover.json carries both turns")
+
+  let owner2 = wt_test_owner(dir)
+  debug_assert(take_up_left_from(db, owner2, 30000L, 3000L, agents=claimed.agents, handed_turns=Some(claimed.turns), runtimes=claimed.runtimes).is_ok(), "take_up_left_from ok")
+  debug_assert(owner2.left.contains(codex_id), "shared codex runner kept in owner2.left")
+  let left_meta = match base_codec::json_parse(owner2.left[codex_id].agent) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  debug_assert(field(prop(left_meta, "turnIds"), "s-codex-b") == "tu-b", "successor can steer the shared turn")
+  let left_sessions = string_items(prop(left_meta, "sessions"))
+  debug_assert(field(left_meta, "profile") == "cx", "shared runner on the original Codex profile")
+  let row = match db.first("SELECT * FROM sessions WHERE key='s-codex-a'", []) { Ok(Some(r)) => r; _ => panic("A") }
+  let on = row_on(row, ran_on(db, "s-codex-a", "thread-a", "cc-new"), runtime="codex")
+  debug_assert(text_column(on, "runtime") == "codex" && text_column(on, "profile") == "cx", "A can be first when planning the shared host")
+  for name in ["model", "effort", "speed", "fast"] { debug_assert(on[name] is Null && !(row[name] is Null), "new setting belongs only to the next run: " + name) }
+  debug_assert(left_sessions.length() == 2 && left_sessions.contains("s-codex-a") && left_sessions.contains("s-codex-b"), "shared runner follows A and B")
+  owner2.active.set("s-codex-a", hr_mk_running("t-codex-a", 1L, None, opening=false))
+  owner2.active.set("s-codex-b", hr_mk_running("t-codex-b", 2L, None, opening=false))
+  resume_handed_switching(owner2, claimed.switching)
+  debug_assert(owner2.switching.get("s-codex-a") == Some("t-codex-a") && owner2.stopping.length() == 1, "only A is switching")
+  debug_assert(!host_runtime::cancelled(owner2.active["s-codex-a"].stop), "no premature cancellation")
+  adopt_cut_off_turns_with(engine, db, owner2, claimed.turns, true, 3000L,
+    fn(_ : String, _ : String, _ : Int64) -> Unit { panic("a live turn restarted") },
+    fn(_ : String, _ : String) -> Unit { panic("a live turn cut off") },
+    fn(msg : String) -> Unit { panic(msg) })
+  claimed.settle()
+
+  // Another update before A hears turn/started. A real stop can supersede its switch without losing that interrupt.
+  let second = AccountRunner::new(arh_account().box, host_runtime::CancelToken::new(), Channel::new(4), id=codex_id)
+  debug_assert(second.handed.send("s-codex-a\tt-codex-a\tpending\ns-codex-b\tt-codex-b"), "second live handover")
+  owner2.accounts.set("cx", second)
+  let (again, said) = settle_for_handover_at(None, engine, db, owner2, box, fn() -> Int64 { 3100L })
+  let next = handover_sessions(db, dir, owner2, again, said, 3100L)
+  debug_assert(write_handover_file(run, next).is_ok(), "second file")
+  let (repeated, _) = claim_handover_file(run)
+  debug_assert(repeated.switching.get("s-codex-a") == Some("t-codex-a") && repeated.interrupt_pending.get("s-codex-a") == Some("t-codex-a"), "A's pending switch survives another update")
+  debug_assert(repeated.stop_requested.length() == 0 && repeated.interrupt_pending.length() == 1, "B untouched")
+  repeated.settle()
+  debug_assert(stop_session_at(db, owner2, "s-codex-a", parity_jobs(dir), 3200L, fn() -> Result[Unit, (Int, String)] { Ok(()) }).is_ok(), "person stops A")
+  debug_assert(host_runtime::cancelled(owner2.active["s-codex-a"].stop) && !host_runtime::cancelled(owner2.active["s-codex-b"].stop), "only A cancelled")
+  let stopped = handover_sessions(db, dir, owner2, again, said, 3200L)
+  debug_assert(write_handover_file(run, stopped).is_ok(), "stop file")
+  let (requested, _) = claim_handover_file(run)
+  debug_assert(requested.switching.length() == 0 && requested.stop_requested.get("s-codex-a") == Some("t-codex-a") && requested.interrupt_pending.get("s-codex-a") == Some("t-codex-a"), "stop wins and inherits the interrupt")
+  requested.settle()
+
+  // A stale acknowledgement or an Ended drained during shutdown must not bind a switch to a live host.
+  for ended in [false, true] {
+    let old = wt_test_owner(dir)
+    old.active.set("s-codex-a", hr_mk_running("t-codex-a", 1L, None, opening=false))
+    old.stopping.set("s-codex-a", "t-codex-a")
+    old.switching.set("s-codex-a", "t-codex-a")
+    let report = arh_account()
+    old.accounts.set("cx", report)
+    if ended {
+      debug_assert(box.send(Request::Ended("s-codex-a", "t-codex-a", Some("agent stopped"), TurnFailKind::Other)), "queued terminal")
+    }
+    debug_assert(report.handed.send(if ended { "s-codex-a\tt-codex-a" } else { "s-codex-a\told" }), "stale or ended")
+    let (live, hosts) = settle_for_handover_at(None, engine, db, old, box, fn() -> Int64 { 3300L })
+    debug_assert(!live.contains("s-codex-a") && !hosts.contains("s-codex-a") && hr_running_flag(db, "s-codex-a") == 1, "A remains for cold recovery")
+  }
+
+  // Failed adoption of A in the original switch. B is still followed. The new run takes A up once.
+  let cold = wt_test_owner(dir)
+  cold.active.set("s-codex-b", hr_mk_running("t-codex-b", 2L, None, opening=false))
+  resume_handed_switching(cold, claimed.switching)
+  debug_assert(cold.stopping.length() == 0, "no stop on a cold resume")
+  let resumed : Array[(String, String)] = []
+  adopt_cut_off_turns_with(
+    engine,
+    db,
+    cold,
+    claimed.turns,
+    true,
+    3000L,
+    fn(key : String, _turn : String, _tid : Int64) -> Unit {
+      let model = match db.first("SELECT model FROM sessions WHERE key=?1", [base_codec::json_str(key)]) { Ok(Some(r)) => text_column(r, "model"); _ => "" }
+      resumed.push((key, model))
+    },
+    fn(_key : String, _turn : String) -> Unit { panic("unexpected end_cut_off") },
+    fn(msg : String) -> Unit { panic(msg) },
+  )
+  debug_assert(resumed.length() == 1 && resumed[0].0 == "s-codex-a" && resumed[0].1 == "claude-new", "A auto-resumes once on Claude, B 0 times")
+
+  engine.close()
+  db.close()
+}
+
+test "handover stop: claim_handover_file parses stopRequested flag" {
+  let dir = scratch("handover-stop-claim")
+  let run = dir + "/run"
+  debug_assert(station_sys::mkdir_p(run), "mkdir run")
+  let turn_json = base_codec::json_obj([("id", base_codec::json_str("t-1"))])
+  let snaps = [
+    left_snapshot("s-stopping", "claude", 10L, turn_json, None, stop_requested=true),
+    left_snapshot("s-normal", "claude", 10L, turn_json, None, stop_requested=false),
+  ]
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+  debug_assert(claimed.stop_requested.get("s-stopping") == Some("t-1"), "s-stopping stopRequested carries exact turn id")
+  debug_assert(claimed.stop_requested.get("s-normal").is_none(), "s-normal stopRequested absent")
+  claimed.settle()
+}
+
+test "handover stop: a Codex turn Node hands over as the one a switch is stopping is taken up stopping for the switch, that turn alone" {
+  let dir = scratch("handover-stop-switch-after")
+  let run = dir + "/run"
+  debug_assert(station_sys::mkdir_p(run), "mkdir run")
+  let snap = fn(key : String, runtime : String, agent : Bool, turn : String, stop : Bool, after : String) -> base_codec::Json {
+    base_codec::json_obj([
+      ("key", base_codec::json_str(key)),
+      ("runtime", base_codec::json_str(runtime)),
+      ("agent", if agent { base_codec::json_obj([("threadId", base_codec::json_str("th-" + key))]) } else { base_codec::json_null() }),
+      ("turn", base_codec::json_obj([("id", base_codec::json_str(turn))])),
+      ("stopRequested", base_codec::json_bool(stop)),
+      ("switchAfter", base_codec::json_str(after)),
+      ("codexInterruptPending", base_codec::json_bool(true)),
+    ])
+  }
+  let snaps = [
+    snap("s-switch", "codex", true, "t-1", false, "t-1"),
+    snap("s-stop", "codex", true, "t-2", true, "t-2"),
+    snap("s-claude", "claude", true, "t-3", false, "t-3"),
+    snap("s-none", "codex", false, "t-4", false, "t-4"),
+    snap("s-before", "codex", true, "t-5", false, "t-0"),
+  ]
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+  debug_assert(claimed.switching.get("s-switch") == Some("t-1"), "the switch of a Codex turn handed with its thread")
+  debug_assert(claimed.switching.length() == 2 && claimed.switching.get("s-claude") == Some("t-3"), "a warm switch too, never a stop, a missing process or another turn")
+  debug_assert(claimed.stop_requested.get("s-stop") == Some("t-2"), "a person's stop stays one")
+  debug_assert(claimed.interrupt_pending.length() == 2 && claimed.interrupt_pending.get("s-stop") == Some("t-2") && claimed.interrupt_pending.get("s-switch") == Some("t-1"), "only an exact switched or stopped Codex turn may inherit the interrupt")
+  let owner = wt_test_owner(dir)
+  owner.active.set("s-switch", hr_mk_running("t-1", 1L, None, opening=false))
+  resume_handed_switching(owner, claimed.switching)
+  debug_assert(owner.switching.get("s-switch") == Some("t-1") && owner.stopping.get("s-switch") == Some("t-1"), "taken up stopping for the switch")
+  // (another turn under way by the time it is taken up: nothing of the switch is its)
+  let other = wt_test_owner(dir)
+  other.active.set("s-switch", hr_mk_running("t-9", 1L, None, opening=false))
+  resume_handed_switching(other, claimed.switching)
+  debug_assert(other.switching.get("s-switch").is_none() && other.stopping.get("s-switch").is_none(), "none for another turn")
+  claimed.settle()
+}
+
+test "handover stop: replaying stale stopRequested snapshot for ended T1 does not stop newer open T2" {
+  let dir = scratch("handover-stop-stale-t1")
+  let run = dir + "/run"
+  debug_assert(station_sys::mkdir_p(run), "mkdir run")
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','stale',1000)").is_ok(), "thread")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,running,created_at,last_active_at) VALUES('s-stale','chat','CHAT/stale','codex','cx','gpt-5','/tmp','t1',1,1000,2000)").is_ok(),
+    "session",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-stale','chat',1000)").is_ok(), "thread_sessions")
+  // T1 already ended stopped; T2 is a newer open turn on the same session.
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome,detail) VALUES('t-1','s-stale',1,'message',1000,1500,'aborted','other: stopped')").is_ok(),
+    "t-1 ended",
+  )
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-2','s-stale',1,'message',2000)").is_ok(),
+    "t-2 open",
+  )
+
+  let stale_turn = base_codec::json_obj([("id", base_codec::json_str("t-1"))])
+  let snaps = [left_snapshot("s-stale", "codex", 10L, stale_turn, None, stop_requested=true)]
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+  debug_assert(claimed.stop_requested.get("s-stale") == Some("t-1"), "claimed stale stopRequested bound to t-1")
+
+  let owner = wt_test_owner(dir)
+  finish_unadopted_stop_requested_with(None, engine, db, owner, claimed.stop_requested, 3000L, fn(msg : String) -> Unit { panic(msg) })
+
+  // T2 must still be open and running, with zero new station.notice.stopped entries.
+  let t2_before = match db.first("SELECT ended_at, outcome, detail FROM turns WHERE id='t-2'", []) { Ok(Some(r)) => r; _ => panic("t-2 row") }
+  debug_assert(sql_db::row_val(t2_before, "ended_at") is Null, "t-2 still open after stale stopRequested replay")
+  let notices_before = match db.all("SELECT notice FROM entries WHERE thread=1 AND notice IS NOT NULL", []) { Ok(rows) => rows; Err(e) => panic(e) }
+  debug_assert(notices_before.length() == 0, "0 new station.notice.stopped posted for stale T1")
+
+  let resumed : Array[(String, String)] = []
+  adopt_cut_off_turns_with(
+    engine,
+    db,
+    owner,
+    claimed.turns,
+    true,
+    3000L,
+    fn(key : String, turn : String, _tid : Int64) -> Unit { resumed.push((key, turn)) },
+    fn(_key : String, _turn : String) -> Unit { panic("unexpected end_cut_off") },
+    fn(msg : String) -> Unit { panic(msg) },
+  )
+  debug_assert(resumed.length() == 1 && resumed[0].0 == "s-stale" && resumed[0].1 == "t-2", "T2 auto-resumes exactly once")
+  let t2_after = match db.first("SELECT outcome, detail FROM turns WHERE id='t-2'", []) { Ok(Some(r)) => r; _ => panic("t-2 row after") }
+  debug_assert(text_column(t2_after, "detail") != "other: stopped", "T2 not marked other: stopped")
+
+  claimed.settle()
+  engine.close()
+  db.close()
+}
+
+test "handover stop: replaying stale T1 snapshot with live ACP runner on T2 drops untrusted snapshot so AcpProcess::take matches T2 prompt id cleanly" {
+  let dir = scratch("handover-stop-stale-live-acp")
+  let run = dir + "/run"
+  let runners_dir = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(run) && station_sys::mkdir_p(runners_dir), "mkdir run and runners")
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','acp-stale',1000)").is_ok(), "thread")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,runtime_session_id,running,created_at,last_active_at) VALUES('s-acp-stale','chat','CHAT/acp-stale','agy','p1','m1','/tmp','t1','sess-t2',1,1000,2000)").is_ok(),
+    "session",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-acp-stale','chat',1000)").is_ok(), "thread_sessions")
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome,detail) VALUES('t-1','s-acp-stale',1,'message',1000,1500,'aborted','other: stopped')").is_ok(),
+    "t-1 ended",
+  )
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-2','s-acp-stale',1,'message',2000)").is_ok(),
+    "t-2 open",
+  )
+
+  let rid = station_drivers::runner_id(station_drivers::RuntimeKind::Agy, "s-acp-stale")
+  let runner_meta = base_codec::json_obj([
+    ("pid", base_codec::json_int(host_shim::pid())),
+    ("socket", base_codec::json_str(runners_dir + "/" + rid + ".sock")),
+  ])
+  debug_assert(station_sys::write_file_atomic(runners_dir + "/" + rid + ".json", base_codec::json_stringify(runner_meta).to_bytes()), "write live acp runner meta")
+
+  // Stale T1 handover file carries old T1 owner request id (`prompt:t1-old`), aborting=true, stopRequested=true, and a session notice.
+  let stale_agent = "{\"id\":\"sess-t1\",\"owner\":\"prompt:t1-old\",\"model\":\"m1\",\"turn\":{\"busy\":true,\"aborting\":true},\"abortingSince\":12345,\"silentSince\":12000,\"proxyRearms\":2}"
+  let stale_turn = base_codec::json_obj([("id", base_codec::json_str("t-1"))])
+  let snaps = [left_snapshot("s-acp-stale", "agy", 10L, stale_turn, Some((5000L, 5L)), agent=stale_agent, notices=["keep-acp-notice"], stop_requested=true)]
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+
+  // Production reconciliation runs before take_up_left: drops stale T1 agent/stop/timer, keeps notice, rebinds turn to DB T2.
+  reconcile_claimed_handover(db, claimed)
+  debug_assert(!claimed.agents.contains("s-acp-stale"), "stale T1 driver snapshot dropped from claimed.agents")
+  debug_assert(!claimed.stop_requested.contains("s-acp-stale"), "stale T1 stop_requested dropped")
+  debug_assert(!claimed.waiting.contains("s-acp-stale"), "stale T1 waiting timer dropped")
+  debug_assert(claimed.turns.get("s-acp-stale") == Some("t-2"), "claimed.turns rebound to open T2")
+  debug_assert(match claimed.notices.get("s-acp-stale") { Some(ns) => ns.length() == 1 && ns[0] == "keep-acp-notice"; None => false }, "session notice preserved")
+
+  debug_assert(take_up_left_from(db, owner, 30000L, 3000L, agents=claimed.agents, handed_turns=Some(claimed.turns), runtimes=claimed.runtimes).is_ok(), "take_up_left_from ok")
+  debug_assert(owner.left.contains(rid) && owner.left[rid].agent == "", "live ACP runner kept in owner.left with empty agent for snapshotless adoption")
+
+  let live_turn = match turn_left_under_way(db, "s-acp-stale", claimed.turns.get("s-acp-stale")) { Some(t) => t; None => panic("expected open T2") }
+  debug_assert(live_turn == "t-2", "turn_left_under_way resolves to open T2")
+  debug_assert(!owner.stopping.contains("s-acp-stale"), "owner.stopping not set for T2")
+
+  // Feed empty snapshot into real AcpProcess::take + acp_exchange where the live runner replies with T2's DIFFERENT request id `prompt:t2-new`.
+  let direct_spec = warm_spec(station_drivers::RuntimeKind::Agy)
+  let script = ScriptedIo::new(["{\"jsonrpc\":\"2.0\",\"id\":\"prompt:t2-new\",\"result\":{\"stopReason\":\"end_turn\"}}"], fn(_ : String) -> Option[String] { None })
+  let inp = RunnerInput::{ ..warm_input("sess-t2"), key: "s-acp-stale", turn: "t-2" }
+  let proc = AcpProcess::new(script.io(), direct_spec, inp, AgyState::unwatched())
+  let empty_snap = match base_codec::json_parse(owner.left[rid].agent) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  proc.take(empty_snap, "sess-t2", "http://127.0.0.1:1/mcp", true, runner_proxied=Some(false))
+  debug_assert(proc.owner == "", "AcpProcess::take cleared stale T1 owner")
+  debug_assert(proc.session == "sess-t2", "AcpProcess::take fell back to DB resume sess-t2")
+  debug_assert(!proc.warm.aborting, "AcpProcess::take restored aborting=false")
+  debug_assert(proc.warm.asked_stop_wall_ms == 0L, "AcpProcess::take restored asked_stop_wall_ms=0")
+
+  let run_stop = host_runtime::CancelToken::new()
+  let res = acp_exchange(None, proc, direct_spec, "", inp, run_stop)
+  debug_assert(res.is_ok(), "T2 completes naturally via prompt:t2-new on live ACP runner")
+  debug_assert(!host_runtime::cancelled(run_stop), "run_stop never cancelled")
+  debug_assert(!proc.warm.aborting && proc.owner == "", "ACP process finished T2 cleanly")
+  let notices = match db.all("SELECT notice FROM entries WHERE thread=1 AND notice IS NOT NULL", []) { Ok(rows) => rows; Err(e) => panic(e) }
+  debug_assert(notices.length() == 0, "0 station.notice.stopped posted for T2")
+
+  claimed.settle()
+  db.close()
+}
+
+test "handover stop: reconcile_claimed_handover rebinds stale Codex T1 profile-old snapshot to DB profile-new T2 so take_up_left_from keeps codex-new alive" {
+  let dir = scratch("handover-stop-stale-codex-profile")
+  let run = dir + "/run"
+  let runners_dir = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(run) && station_sys::mkdir_p(runners_dir), "mkdir run and runners")
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','cx-prof',1000)").is_ok(), "thread")
+  // Session switched from profile-old to profile-new and is now running T2.
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,runtime_session_id,running,created_at,last_active_at) VALUES('s-cx-prof','chat','CHAT/cx-prof','codex','profile-new','gpt-5','/tmp','t1','thread-t2',1,1000,2000)").is_ok(),
+    "session",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-cx-prof','chat',1000)").is_ok(), "thread_sessions")
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,outcome,detail) VALUES('t-1','s-cx-prof',1,'message',1000,1500,'aborted','other: stopped')").is_ok(),
+    "t-1 ended",
+  )
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-2','s-cx-prof',1,'message',2000)").is_ok(),
+    "t-2 open",
+  )
+
+  let codex_old = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "profile-old")
+  let codex_new = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "profile-new")
+  // Only codex-new is alive on disk.
+  let runner_meta = base_codec::json_obj([
+    ("pid", base_codec::json_int(host_shim::pid())),
+    ("socket", base_codec::json_str(runners_dir + "/" + codex_new + ".sock")),
+  ])
+  debug_assert(station_sys::write_file_atomic(runners_dir + "/" + codex_new + ".json", base_codec::json_stringify(runner_meta).to_bytes()), "write live codex-new runner meta")
+
+  // Replayed stale T1 snapshot points at codex-old with stopRequested=true and a pending notice.
+  let stale_agent = "{\"host\":{\"runner\":\"" + codex_old + "\"},\"threadId\":\"thread-t1\",\"turnId\":\"rt-t1\",\"busy\":true}"
+  let stale_turn = base_codec::json_obj([("id", base_codec::json_str("t-1"))])
+  let snaps = [left_snapshot("s-cx-prof", "codex", 10L, stale_turn, None, agent=stale_agent, notices=["keep-cx-notice"], stop_requested=true)]
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+
+  reconcile_claimed_handover(db, claimed)
+  debug_assert(!claimed.runtimes.contains("s-cx-prof"), "stale runtime dropped before rebinding to T2")
+  debug_assert(!claimed.agents.contains("s-cx-prof"), "stale codex-old agent snapshot removed")
+  debug_assert(claimed.turns.get("s-cx-prof") == Some("t-2"), "claimed.turns rebound to open T2")
+  debug_assert(!claimed.stop_requested.contains("s-cx-prof"), "stale stop_requested removed")
+  debug_assert(match claimed.notices.get("s-cx-prof") { Some(ns) => ns.length() == 1 && ns[0] == "keep-cx-notice"; None => false }, "session notice preserved")
+
+  let wanted = match codex_left_wanted(db, claimed.agents, live=[codex_new], handed_turns=Some(claimed.turns)) {
+    Some(m) => m
+    None => panic("expected codex_left_wanted Some")
+  }
+  debug_assert(wanted.contains(codex_new) && !wanted.contains(codex_old), "codex_left_wanted selects codex-new, never codex-old")
+
+  debug_assert(take_up_left_from(db, owner, 30000L, 3000L, agents=claimed.agents, handed_turns=Some(claimed.turns), runtimes=claimed.runtimes).is_ok(), "take_up_left_from ok")
+  debug_assert(owner.left.contains(codex_new), "codex-new preserved in owner.left (not killed as orphan)")
+  let left_meta = match base_codec::json_parse(owner.left[codex_new].agent) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let left_sessions = string_items(prop(left_meta, "sessions"))
+  debug_assert(left_sessions.length() == 1 && left_sessions[0] == "s-cx-prof", "codex-new carries s-cx-prof for T2")
+
+  claimed.settle()
+  db.close()
+}
+
+test "handover stop: reconcile_claimed_handover rebinds stale idle warm snapshot (agent != null, turn == null) to DB open T2 while keeping model-switch (agent == null, turn == null) excluded" {
+  let dir = scratch("handover-stop-stale-idle-warm")
+  let run = dir + "/run"
+  let runners_dir = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(run) && station_sys::mkdir_p(runners_dir), "mkdir run and runners")
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','idle-warm',1000),(2,'chat','CHAT','sw-null',1000)").is_ok(), "threads")
+  debug_assert(
+    db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,model,workspace,token,runtime_session_id,running,created_at,last_active_at) VALUES('s-idle-warm','chat','CHAT/idle-warm','codex','profile-new','gpt-5','/tmp','t1','thread-t2',1,1000,2000),('s-sw-null','chat','CHAT/sw-null','codex','profile-new','gpt-new','/tmp','t2','thread-sw',1,1000,2000)").is_ok(),
+    "sessions",
+  )
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s-idle-warm','chat',1000),(2,'s-sw-null','chat',1000)").is_ok(), "thread_sessions")
+  debug_assert(
+    db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('t-2','s-idle-warm',1,'message',2000),('t-sw','s-sw-null',2,'message',2000)").is_ok(),
+    "open turns",
+  )
+
+  let codex_old = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "profile-old")
+  let codex_new = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "profile-new")
+  let runner_meta = base_codec::json_obj([
+    ("pid", base_codec::json_int(host_shim::pid())),
+    ("socket", base_codec::json_str(runners_dir + "/" + codex_new + ".sock")),
+  ])
+  debug_assert(station_sys::write_file_atomic(runners_dir + "/" + codex_new + ".json", base_codec::json_stringify(runner_meta).to_bytes()), "write live codex-new runner meta")
+
+  // s-idle-warm has a stale idle warm snapshot (agent != null, turn == null); s-sw-null is a model-switch snapshot (agent == null, turn == null).
+  let stale_idle_agent = "{\"host\":{\"runner\":\"" + codex_old + "\"},\"threadId\":\"thread-old\",\"busy\":false}"
+  let snaps = [
+    left_snapshot("s-idle-warm", "codex", 10L, base_codec::json_null(), Some((4000L, 4L)), agent=stale_idle_agent, notices=["n-idle-warm"]),
+    left_snapshot("s-sw-null", "codex", 10L, base_codec::json_null(), None, agent="", notices=["n-sw"]),
+  ]
+  debug_assert(write_handover_file(run, snaps).is_ok(), "write_handover_file")
+
+  let (claimed, err) = claim_handover_file(run)
+  debug_assert(err.is_none() && claimed.has_snapshot, "claim clean")
+
+  reconcile_claimed_handover(db, claimed)
+  debug_assert(!claimed.agents.contains("s-idle-warm"), "stale idle warm agent snapshot removed")
+  debug_assert(!claimed.waiting.contains("s-idle-warm"), "stale idle waiting timer removed")
+  debug_assert(claimed.turns.get("s-idle-warm") == Some("t-2"), "stale idle warm rebound to open T2")
+  debug_assert(match claimed.notices.get("s-idle-warm") { Some(ns) => ns.length() == 1 && ns[0] == "n-idle-warm"; None => false }, "notice preserved")
+  debug_assert(!claimed.turns.contains("s-sw-null"), "model-switch snapshot (agent == null, turn == null) stays excluded from handed.turns")
+
+  let wanted = match codex_left_wanted(db, claimed.agents, live=[codex_new], handed_turns=Some(claimed.turns)) {
+    Some(m) => m
+    None => panic("expected codex_left_wanted Some")
+  }
+  debug_assert(wanted.contains(codex_new) && !wanted.contains(codex_old), "codex_left_wanted selects codex-new")
+
+  debug_assert(take_up_left_from(db, owner, 30000L, 3000L, agents=claimed.agents, handed_turns=Some(claimed.turns), runtimes=claimed.runtimes).is_ok(), "take_up_left_from ok")
+  debug_assert(owner.left.contains(codex_new), "codex-new kept alive in owner.left")
+  let left_meta = match base_codec::json_parse(owner.left[codex_new].agent) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  let left_sessions = string_items(prop(left_meta, "sessions"))
+  debug_assert(left_sessions.length() == 1 && left_sessions[0] == "s-idle-warm", "codex-new adopts s-idle-warm only, leaving s-sw-null for auto-resume")
+
+  claimed.settle()
+  db.close()
+}
+
+fn handover_codex_request(input : RunnerInput) -> CodexTurn {
+  CodexTurn::{ input: input, options: "", prompt: "", stop: input.stop, service_tier: "" }
+}
+
+test "handover stop: a cancelled prompted turn is interrupted before detach, or handed on waiting for its id" {
+  for mode in ["ready", "sent", "pending", "failed"] {
+    let account = arh_account()
+    let a = warm_input("thread-a")
+    let b = RunnerInput::{ ..warm_input("thread-b"), key: "chat:b", turn: "t-2" }
+    let state = arh_codex_state(a)
+    let run = CodexRun::none()
+    let turn = ThreadTurn::{ request: handover_codex_request(a), turn_id: if mode == "pending" { "" } else { "rt-a" }, cancel_at: -1L, interrupt_sent: mode == "sent", thread_id: a.resume, restarting: false, fresh: false }
+    state.turns.set(a.key, turn)
+    state.pending.set(3, Answer::Started(turn))
+    codex_follow(state, run, handover_codex_request(b), "")
+    host_runtime::cancel(a.stop)
+    host_runtime::cancel(account.leave)
+    host_runtime::cancel(account.stop)
+    let writes : Array[String] = []
+    let handed = codex_hand_over(account, state, run, fn(line : String) -> Result[Unit,String] {
+      writes.push(line)
+      if mode == "failed" { Err("closed") } else { Ok(()) }
+    })
+    debug_assert(handed.length() == 2 && state.turns.length() == 0, "both turns handed on even on write failure")
+    if mode == "ready" || mode == "failed" {
+      debug_assert(writes.length() == 1 && writes[0].contains("turn/interrupt") && writes[0].contains("thread-a") && writes[0].contains("rt-a"), "A only")
+    } else {
+      debug_assert(writes.length() == 0, "no duplicate or id-less interrupt")
+    }
+    codex_actor_cleanup(account, state, handed=handed)
+    let said = match account.handed.recv_timeout(10L) { Ok(Some(s)) => s; _ => panic("handover not reported") }
+    let back = codex_handed_of(said)
+    debug_assert(back.length() == 2, "both turns reported")
+    for item in back {
+      let (key, id, remote, pending) = item
+      debug_assert(remote == (if key == a.key && mode != "pending" { "rt-a" } else { "" }), "only A may have a remote turn id")
+      debug_assert(pending == (key == a.key && id == a.turn && mode == "pending"), "only A awaiting its id needs an interrupt")
+    }
+  }
+}
+
+test "handover stop: inherited Codex interrupt targets the first started id on the old thread only and never the next turn" {
+  let started = "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-a\",\"turn\":{\"id\":\"rt-a\"}}}"
+  let other = "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-b\",\"turn\":{\"id\":\"rt-b\"}}}"
+  let empty = "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-a\",\"turn\":{\"id\":\"\"}}}"
+  let completed = "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-a\",\"turn\":{\"id\":\"rt-a\",\"status\":\"completed\"}}}"
+  for mode in ["switch", "stop", "sent", "terminal", "relay", "legacy-stop", "legacy-relay", "sent-relay", "fresh-relay", "stop-relay", "override-relay"] {
+    let account = arh_account()
+    let a = warm_input("thread-a")
+    let b = RunnerInput::{ ..warm_input("thread-b"), key: "chat:b", turn: "t-2" }
+    let state = arh_codex_state(a)
+    let run = CodexRun::{ ..CodexRun::none(), taken: true, followed: [(handover_codex_request(a), ""), (handover_codex_request(b), "")] }
+    let stopping = mode == "stop" || mode == "stop-relay" || mode.starts_with("legacy-")
+    let pending = !mode.starts_with("legacy-") && !mode.starts_with("sent")
+    codex_restore_interrupt(run.interrupts, a.turn, a.stop, stopping, !stopping && mode != "fresh-relay", pending)
+    debug_assert(host_runtime::cancelled(a.stop) == stopping, "only a real stop starts the deadline on adoption")
+    // A user may stop an inherited switch, or switch a turn that the previous host never cancelled.
+    if mode == "override-relay" || mode == "fresh-relay" { host_runtime::cancel(a.stop) }
+    let lines = [other, empty]
+    if mode == "terminal" { lines.push(completed) }
+    if !mode.ends_with("relay") {
+      let later = "{\"method\":\"turn/started\",\"params\":{\"threadId\":\"thread-a\",\"turn\":{\"id\":\"later\"}}}"
+      lines.push(started + "\n" + later)
+      lines.push(started)
+    }
+    let script = ScriptedIo::new(lines, fn(_ : String) -> Option[String] { None })
+    let _ = codex_actor_loop_on(script.io(), account, state, None, run)
+    debug_assert(!host_runtime::cancelled(b.stop), "B remains running")
+    if mode.ends_with("relay") {
+      debug_assert((state.turns[a.key].cancel_at >= 0L) == host_runtime::cancelled(a.stop), "only cancelled turns run the original deadline")
+      if mode == "relay" { debug_assert(!host_runtime::cancelled(a.stop), "switch waits after empty and other starts") }
+    }
+    if mode == "terminal" { debug_assert(!state.turns.contains(a.key), "ended before started") }
+    host_runtime::cancel(account.leave)
+    let handed = codex_hand_over(account, state, run, script.io().write)
+    debug_assert(handed.length() == (if mode == "terminal" { 1 } else { 2 }), "only live turns handed on")
+    for t in handed { debug_assert(t.3 == (t.0 == a.key && mode.ends_with("relay") && pending), "pending survives only until sent or ended") }
+    if mode == "switch" || mode == "stop" || mode == "legacy-stop" {
+      debug_assert(script.given.length() == 1 && script.given[0].contains("turn/interrupt") && script.given[0].contains("thread-a") && script.given[0].contains("rt-a"), "interrupt A exactly once")
+    } else {
+      debug_assert(script.given.length() == 0, "no spurious interrupt: " + mode)
+    }
+  }
+}
+
+test "Codex reports distinguish a pending interrupt from a remote turn id named pending" {
+  let reports = codex_handed_of("a\tta\nb\ttb\tpending\nc\ttc\t\"pending\"\nd\ttd\t\"\"\tpending")
+  debug_assert(reports.length() == 4, "read old and new reports together")
+  debug_assert(reports[0].2 == "" && !reports[0].3, "old report")
+  debug_assert(reports[1].2 == "" && reports[1].3, "old pending interrupt")
+  debug_assert(reports[2].2 == "pending" && !reports[2].3, "quoted turn id")
+  debug_assert(reports[3].2 == "" && reports[3].3, "pending interrupt with no turn id yet")
+  for prefix in [CODEX_LEFT_ON, CODEX_LEFT_PENDING] {
+    let said = prefix + "codex-cc\tremote"
+    debug_assert(codex_left_runner(said) == "codex-cc" && codex_left_parts(said).1 == "remote", "separate runner and remote turn")
+  }
+}

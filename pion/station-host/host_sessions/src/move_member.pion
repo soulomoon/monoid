@@ -1,0 +1,109 @@
+// Member writes at the source of a move (api/admin.ts). OnceBook is consulted
+// after visibility and before movement. A retry joins its original writer, even
+// if the mover has begun waiting for that writer's attachment preparation.
+import "base_codec"
+import "host_mesh"
+import "http"
+import "sql_db"
+import "station_common"
+
+fn MovingOut::includes_session(self : MovingOut, key : String) -> Bool {
+  let m = self.chats.lock()
+  let mut found = false
+  for id in m.keys() {
+    match m.get(id) {
+      Some(c) if c.sessions.contains(key) => { found = true; break }
+      _ => ()
+    }
+  }
+  self.chats.unlock()
+  found
+}
+
+fn moving_here(owner : TurnOwner, key : String) -> Bool {
+  match owner.moves { Some(h) => h.shown.includes_session(key); None => false }
+}
+
+fn session_action(method : String, action : String) -> Bool {
+  match method {
+    "POST" => ["archive","stop","cancel-retry","reassign","warm","clear","evict","compact","retry","settings","title"].contains(action)
+    "DELETE" => ["archive","jobs","pin"].contains(action)
+    "PUT" => ["pin","widget-state","xshare"].contains(action)
+    _ => false
+  }
+}
+
+fn thread_action(method : String, action : String) -> Bool {
+  match method {
+    "POST" => ["messages","archive","regenerate-title","sessions","relay"].contains(action)
+    "DELETE" => ["archive","keep"].contains(action)
+    "PUT" => ["title","closed-card","classification","keep","dismissed","hidden","muted"].contains(action)
+    _ => false
+  }
+}
+
+// The actor has already checked the path. Resolve the actual targets, including
+// body keys, in the caller's workspace in one indexed read. A failed lookup
+// cannot be treated as a chat with no members.
+fn write_targets(db : sql_db::Db, owner : TurnOwner, ask : host_mesh::MemberAsk, path : String) -> Result[Array[(String,Bool)],sql_db::SqlError] {
+  let method = ask.method
+  let v = ask.viewer
+  let p = path.split("/")
+  let n = p.length()
+  if n < 2 { return Ok([]) }
+  let mut source = ""
+  let args : Array[base_codec::Json] = [base_codec::json_str(v.workspace),base_codec::json_int(if v.home { 1 } else { 0 })]
+  if method == "POST" && (path == "/sessions/resume-interrupted" || path == "/sessions/dismiss-interrupted") {
+    let keys = interrupted_candidates(owner,ask.body)
+    if keys.length() == 0 { return Ok([]) }
+    source = "SELECT value FROM json_each(?3)"
+    args.push(base_codec::json_str(base_codec::json_stringify(station_common::json_str_arr(keys))))
+  } else if p[1] == "sessions" && ((n == 3 && method == "DELETE") || (n == 4 && session_action(method,p[3]))) {
+    source = "SELECT ?3"
+    args.push(base_codec::json_str(http::url_decode(p[2].replace("+","%2B"))))
+  } else if n == 4 && p[1] == "jobs" && method == "POST" && p[3] == "stop" {
+    source = "SELECT session_key FROM jobs WHERE id=?3"
+    args.push(base_codec::json_str(http::url_decode(p[2].replace("+","%2B"))))
+  } else if p[1] == "threads" {
+    if (n == 4 && thread_action(method,p[3])) || (n == 6 && method == "POST" && p[3] == "proposals" && p[5] == "resolve") {
+      let id = match thread_number(p[2]) { Some(id) => id; None => return Ok([]) }
+      source = "SELECT session FROM thread_sessions WHERE thread=?3 UNION ALL SELECT home FROM threads WHERE id=?3"
+      args.push(sql_db::int64_to_json(id))
+    }
+    if method == "POST" && (n == 2 || (n == 4 && p[3] == "sessions")) {
+      let key = field(ask.json(),"session")
+      if key == "" { return Ok([]) }
+      source = if n == 2 { "SELECT ?3" } else { source + " UNION ALL SELECT ?4" }
+      args.push(base_codec::json_str(key))
+    }
+  }
+  if source == "" { return Ok([]) }
+  let sql = "SELECT s.key AS session,h.session AS gone FROM sessions s LEFT JOIN handed_over h ON h.session=s.key WHERE (s.ws=?1 OR (s.ws IS NULL AND ?2)) AND s.key IN (" + source + ")"
+  let targets : Array[(String,Bool)] = []
+  for row in db.all(sql,args)? { targets.push((text_column(row,"session"),text_column(row,"gone") != "")) }
+  Ok(targets)
+}
+
+fn admit_member_write(db : sql_db::Db, owner : TurnOwner, raw : host_mesh::MemberAsk) -> Option[host_mesh::MemberAsk] {
+  let path = path_of(raw)
+  let ask = match owner.once.take(raw, path, project=Some(once_compat_project)) { Some(a) => a; None => return None }
+  if ask.method == "GET" || ask.method == "HEAD" { return Some(ask) }
+  let targets = match write_targets(db,owner,ask,path) {
+    Ok(ks) => ks
+    Err(e) => { ask.answer(503,"application/json",said_body(e.message),no_cache=true); return None }
+  }
+  if targets.length() == 0 { return Some(ask) }
+  let keys : Array[String] = []
+  for target in targets {
+    let (key,gone) = target
+    keys.push(key)
+    // After gone, before show, the source can still see the session. This
+    // record survives a restart. After show, unseen supplies the real moved.
+    if gone || moving_here(owner,key) {
+      let r = coded(409,"This chat is moving to another station. Try again when the move is complete.","station.refused.chat.moving")
+      ask.answer(r.status,"application/json",r.body,no_cache=true)
+      return None
+    }
+  }
+  Some(ask.tracked(keys,owner.rooms.writes,owner.rooms.turn_waiters))
+}

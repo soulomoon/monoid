@@ -36,6 +36,13 @@ const CHANGE: Record<string, (o: J, n: number) => J> = {
   connects: (o, n) => ({ ...o, slackApps: [...o.slackApps, { appId: `A-TOLD-${n}` }] }),
   settings: (o, n) => ({ ...o, archiving: { ...o.archiving, days: 100 + n } }),
   origin: (o, n) => ({ ...o, mesh: { ...o.mesh, origin: `https://app-${n}.monoid.build` } }),
+  alerts: (o, n) => ({
+    ...o,
+    connects: [
+      ...(o.connects ?? []),
+      { id: `c-alert-${n}`, name: `Alert-${n}`, kind: "slack", enabled: true, connection: { state: "error", error: `err-${n}` } },
+    ],
+  }),
 };
 
 const station = UP[0]!;

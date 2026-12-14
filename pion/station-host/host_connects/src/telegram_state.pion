@@ -1,0 +1,355 @@
+// Persistent state of the Telegram connects, <data>/telegram-state.json, the same file and bytes as the Node station's
+// (station/src/telegram/state.ts):
+//   {"v":1,"bots":{"<workspace>|<botId>|<connectId>":{"offset":731000042}},"pairings":[{"connect":…,"workspace":…,"code":…,"by":…,"byName":…,"expiresAt":…}]}
+// compact JSON, no trailing newline, the keys in this order, mode 0600.
+// - `offset`: the next update to ask for; Telegram drops what is before it once it is asked for
+// - `pairings`: pairing codes handed out and not used yet (ten minutes each), by the member who asked for them
+// - `tails` (after `pairings`, left out when none): how a card's message was sent where that was not as usual (`plain`,
+//   `fallback`, `fallback-plain`), by connect and `<chat>:<message>`, so a card that ends later (after a restart too) is
+//   changed as it was sent; at most `TG_TAILS_MOST`, the oldest go
+// Every change reads the whole file afresh and writes it whole (the Node station may hand over at any time, and what
+// this host does not make is handed on as it came): other bots' entries and pairings are kept as they were read.
+// The poll worker, the sessions actor and the member pool all write it, so each change holds `TG_STATE_LOCK` from its
+// read to its write; a file that is there but cannot be read is never written over.
+
+import "base_codec"
+import "station_sys"
+
+let TG_STATE_LOCK : Mutex[Int] = Mutex::new(0)
+
+pub struct TgPairing {
+  pub connect : String
+  pub workspace : Option[String]
+  pub code : String
+  pub by : String
+  pub by_name : String
+  pub expires_at : Int64
+}
+
+pub fn telegram_state_path(data : String) -> String {
+  data + "/telegram-state.json"
+}
+
+/// `<workspace>|<botId>|<connectId>`: a missing workspace is "".
+pub fn telegram_state_key(workspace : String, bot_id : String, connect_id : String) -> String {
+  workspace + "|" + bot_id + "|" + connect_id
+}
+
+let TG_TAILS_MOST : Int = 200
+
+struct TgKept {
+  bots : Array[(String, base_codec::Json)]
+  pairings : Array[base_codec::Json]
+  tails : Array[base_codec::Json]
+}
+
+/// What the file keeps: empty where there is no file, none where one is there and cannot be read (a writer then
+/// writes nothing, and a reader sees no data).
+fn tg_kept_read(data : String) -> Option[TgKept] {
+  let empty = TgKept::{ bots: [], pairings: [], tails: [] }
+  let raw = match station_sys::read_file_strict(telegram_state_path(data)) {
+    Ok(b) => b.to_string()
+    Err(_) => return if station_sys::lstat_raw(telegram_state_path(data)).is_some() { None } else { Some(empty) }
+  }
+  let j = match base_codec::json_parse(raw) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  match base_codec::json_get(j, "v") {
+    Some(base_codec::Json::Num(n, _)) if n == 1.0 => ()
+    _ => return None
+  }
+  let bots : Array[(String, base_codec::Json)] = []
+  match base_codec::json_get(j, "bots") {
+    Some(base_codec::Json::Obj(fs)) => { for f in fs { bots.push(f) } }
+    _ => ()
+  }
+  let pairings : Array[base_codec::Json] = []
+  match base_codec::json_get(j, "pairings") {
+    Some(base_codec::Json::Arr(xs)) => { for x in xs { pairings.push(x) } }
+    _ => ()
+  }
+  let tails : Array[base_codec::Json] = []
+  match base_codec::json_get(j, "tails") {
+    Some(base_codec::Json::Arr(xs)) => { for x in xs { if tg_tail_shaped(x) { tails.push(x) } } }
+    _ => ()
+  }
+  Some(TgKept::{ bots: bots, pairings: pairings, tails: tails })
+}
+
+fn tg_tail_shaped(j : base_codec::Json) -> Bool {
+  let how = tg_text(j, "how")
+  tg_text(j, "connect") != "" && tg_text(j, "message") != "" && (how == "plain" || how == "fallback" || how == "fallback-plain")
+}
+
+fn tg_kept_json(k : TgKept) -> String {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("v", base_codec::json_int(1)),
+    ("bots", base_codec::json_obj(k.bots)),
+    ("pairings", base_codec::json_arr(k.pairings)),
+  ]
+  if k.tails.length() > 0 { fields.push(("tails", base_codec::json_arr(k.tails))) }
+  base_codec::json_stringify(base_codec::json_obj(fields))
+}
+
+/// Writes `k` whole; a code past its time (`now`) is not kept: no write leaves one in the file (Node's `TelegramState.save`).
+fn tg_kept_write(data : String, k : TgKept, now : Int64) -> Bool {
+  if !station_sys::mkdir_p(data) { return false }
+  let live : Array[base_codec::Json] = []
+  for j in k.pairings {
+    if tg_expires_after(j, now) { live.push(j) }
+  }
+  station_sys::write_file_atomic(telegram_state_path(data), tg_kept_json(TgKept::{ bots: k.bots, pairings: live, tails: k.tails }).to_bytes(), mode=384)
+}
+
+fn tg_num(j : base_codec::Json, key : String) -> Option[Int64] {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(n, repr)) => {
+      if repr != "" && !repr.contains(".") {
+        match base_codec::parse_int64_str(repr) {
+          Some(v) => return Some(v)
+          None => ()
+        }
+      }
+      Some(n.to_int64())
+    }
+    _ => None
+  }
+}
+
+fn tg_text(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+/// The next update to ask for (none kept: Telegram gives what it has not dropped).
+pub fn telegram_state_offset(data : String, bot_key : String) -> Option[Int64] {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return None }
+  for b in k.bots {
+    if b.0 == bot_key { return tg_num(b.1, "offset") }
+  }
+  None
+}
+
+/// Keeps `offset` for `bot_key` (false: it could not be written).
+pub fn telegram_state_set_offset(data : String, bot_key : String, offset : Int64) -> Bool {
+  let _ = TG_STATE_LOCK.lock()
+  let done = telegram_state_set_offset_locked(data, bot_key, offset)
+  TG_STATE_LOCK.unlock()
+  done
+}
+
+fn telegram_state_set_offset_locked(data : String, bot_key : String, offset : Int64) -> Bool {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return false }
+  let entry = base_codec::json_obj([("offset", base_codec::json_int64(offset))])
+  let bots : Array[(String, base_codec::Json)] = []
+  let mut found = false
+  for b in k.bots {
+    if b.0 == bot_key {
+      if found { continue }
+      found = true
+      match tg_num(b.1, "offset") {
+        Some(o) if o == offset => return true
+        _ => ()
+      }
+      bots.push((bot_key, entry))
+    } else {
+      bots.push(b)
+    }
+  }
+  if !found { bots.push((bot_key, entry)) }
+  tg_kept_write(data, TgKept::{ bots: bots, pairings: k.pairings, tails: k.tails }, hc_wall_ms())
+}
+
+fn tg_pairing_of(j : base_codec::Json) -> Option[TgPairing] {
+  let connect = tg_text(j, "connect")
+  let code = tg_text(j, "code")
+  if connect == "" || code == "" { return None }
+  let workspace = match base_codec::json_get(j, "workspace") {
+    Some(base_codec::Json::Str(s)) => Some(s)
+    _ => None
+  }
+  let expires = match tg_num(j, "expiresAt") {
+    Some(e) => e
+    None => return None
+  }
+  Some(TgPairing::{ connect: connect, workspace: workspace, code: code, by: tg_text(j, "by"), by_name: tg_text(j, "byName"), expires_at: expires })
+}
+
+pub fn tg_pairing_json(p : TgPairing) -> base_codec::Json {
+  base_codec::json_obj([
+    ("connect", base_codec::json_str(p.connect)),
+    ("workspace", match p.workspace {
+      Some(w) => base_codec::json_str(w)
+      None => base_codec::json_null()
+    }),
+    ("code", base_codec::json_str(p.code)),
+    ("by", base_codec::json_str(p.by)),
+    ("byName", base_codec::json_str(p.by_name)),
+    ("expiresAt", base_codec::json_int64(p.expires_at)),
+  ])
+}
+
+fn tg_expires_after(j : base_codec::Json, now : Int64) -> Bool {
+  match tg_num(j, "expiresAt") {
+    Some(e) => e > now
+    None => false
+  }
+}
+
+/// The pairing codes not expired at `now`.
+pub fn telegram_pairings(data : String, now : Int64) -> Array[TgPairing] {
+  let out : Array[TgPairing] = []
+  let k = match tg_kept_read(data) { Some(k) => k; None => return out }
+  for j in k.pairings {
+    if !tg_expires_after(j, now) { continue }
+    match tg_pairing_of(j) {
+      Some(p) => out.push(p)
+      None => ()
+    }
+  }
+  out
+}
+
+/// Keeps `p` as the only code its member has for its connect; the expired ones go.
+pub fn telegram_add_pairing(data : String, p : TgPairing, now : Int64) -> Bool {
+  let _ = TG_STATE_LOCK.lock()
+  let done = telegram_add_pairing_locked(data, p, now)
+  TG_STATE_LOCK.unlock()
+  done
+}
+
+fn telegram_add_pairing_locked(data : String, p : TgPairing, now : Int64) -> Bool {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return false }
+  let next : Array[base_codec::Json] = []
+  for j in k.pairings {
+    if !tg_expires_after(j, now) { continue }
+    if tg_text(j, "connect") == p.connect && tg_text(j, "by") == p.by { continue }
+    next.push(j)
+  }
+  next.push(tg_pairing_json(p))
+  tg_kept_write(data, TgKept::{ bots: k.bots, pairings: next, tails: k.tails }, now)
+}
+
+/// Takes `connect`'s codes away (those of `by` alone when given, the one `code` names when that is): whether any went
+/// (a failed write is none).
+pub fn telegram_remove_pairings(data : String, connect : String, by : Option[String], code : Option[String]) -> Bool {
+  let _ = TG_STATE_LOCK.lock()
+  let done = telegram_remove_pairings_locked(data, connect, by, code)
+  TG_STATE_LOCK.unlock()
+  done
+}
+
+fn telegram_remove_pairings_locked(data : String, connect : String, by : Option[String], code : Option[String]) -> Bool {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return false }
+  let next : Array[base_codec::Json] = []
+  for j in k.pairings {
+    let by_ok = match by {
+      Some(b) => tg_text(j, "by") == b
+      None => true
+    }
+    let code_ok = match code {
+      Some(c) => tg_text(j, "code") == c
+      None => true
+    }
+    if tg_text(j, "connect") == connect && by_ok && code_ok { continue }
+    next.push(j)
+  }
+  if next.length() == k.pairings.length() { return false }
+  tg_kept_write(data, TgKept::{ bots: k.bots, pairings: next, tails: k.tails }, hc_wall_ms())
+}
+
+/// Drops what no longer belongs to an active connect (`bot_keys`: its bot's key; `connects`: its id), and the codes past their time.
+pub fn telegram_prune(data : String, bot_keys : Array[String], connects : Array[String]) -> Bool {
+  let _ = TG_STATE_LOCK.lock()
+  let done = telegram_prune_locked(data, bot_keys, connects)
+  TG_STATE_LOCK.unlock()
+  done
+}
+
+fn telegram_prune_locked(data : String, bot_keys : Array[String], connects : Array[String]) -> Bool {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return false }
+  let bots : Array[(String, base_codec::Json)] = []
+  for b in k.bots {
+    if bot_keys.contains(b.0) { bots.push(b) }
+  }
+  let pairings : Array[base_codec::Json] = []
+  let now = hc_wall_ms()
+  for j in k.pairings {
+    if connects.contains(tg_text(j, "connect")) && tg_expires_after(j, now) { pairings.push(j) }
+  }
+  let tails : Array[base_codec::Json] = []
+  for t in k.tails {
+    if connects.contains(tg_text(t, "connect")) { tails.push(t) }
+  }
+  if bots.length() == k.bots.length() && pairings.length() == k.pairings.length() && tails.length() == k.tails.length() { return true }
+  tg_kept_write(data, TgKept::{ bots: bots, pairings: pairings, tails: tails }, hc_wall_ms())
+}
+
+/// Drops a connect that is gone: its bot's offset and its pairing codes.
+pub fn telegram_forget(data : String, bot_key : String, connect : String) -> Bool {
+  let _ = TG_STATE_LOCK.lock()
+  let done = telegram_forget_locked(data, bot_key, connect)
+  TG_STATE_LOCK.unlock()
+  done
+}
+
+fn telegram_forget_locked(data : String, bot_key : String, connect : String) -> Bool {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return false }
+  let bots : Array[(String, base_codec::Json)] = []
+  for b in k.bots {
+    if b.0 != bot_key { bots.push(b) }
+  }
+  let pairings : Array[base_codec::Json] = []
+  for j in k.pairings {
+    if tg_text(j, "connect") != connect { pairings.push(j) }
+  }
+  let tails : Array[base_codec::Json] = []
+  for t in k.tails {
+    if tg_text(t, "connect") != connect { tails.push(t) }
+  }
+  if bots.length() == k.bots.length() && pairings.length() == k.pairings.length() && tails.length() == k.tails.length() { return true }
+  tg_kept_write(data, TgKept::{ bots: bots, pairings: pairings, tails: tails }, hc_wall_ms())
+}
+
+/// How the card's message (`<chat>:<message>`) of `connect` was sent: "plain", "fallback", "fallback-plain", or "" where
+/// as usual or not known.
+pub fn telegram_tail_how(data : String, connect : String, message : String) -> String {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return "" }
+  for t in k.tails {
+    if tg_text(t, "connect") == connect && tg_text(t, "message") == message { return tg_text(t, "how") }
+  }
+  ""
+}
+
+/// Keeps how a card's message was sent (the oldest of many let go; false: it could not be written).
+pub fn telegram_tail_keep(data : String, connect : String, message : String, how : String) -> Bool {
+  let _ = TG_STATE_LOCK.lock()
+  let done = telegram_tail_keep_locked(data, connect, message, how)
+  TG_STATE_LOCK.unlock()
+  done
+}
+
+fn telegram_tail_keep_locked(data : String, connect : String, message : String, how : String) -> Bool {
+  let k = match tg_kept_read(data) { Some(k) => k; None => return false }
+  let all : Array[base_codec::Json] = []
+  for t in k.tails {
+    if !(tg_text(t, "connect") == connect && tg_text(t, "message") == message) { all.push(t) }
+  }
+  all.push(base_codec::json_obj([("connect", base_codec::json_str(connect)), ("message", base_codec::json_str(message)), ("how", base_codec::json_str(how))]))
+  let start = if all.length() > TG_TAILS_MOST { all.length() - TG_TAILS_MOST } else { 0 }
+  let tails : Array[base_codec::Json] = []
+  let mut i = start
+  while i < all.length() {
+    tails.push(all[i])
+    i = i + 1
+  }
+  tg_kept_write(data, TgKept::{ bots: k.bots, pairings: k.pairings, tails: tails }, hc_wall_ms())
+}
+
+/// What a deleted, yielded or handed-on connect leaves behind in telegram-state.json.
+pub fn cleanup_telegram_state(data : String, cfg : LiveConnectConfig) -> Unit {
+  let _ = telegram_forget(data, telegram_state_key(cfg.workspace, cfg.telegram_bot_id, cfg.id), cfg.id)
+}

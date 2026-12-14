@@ -120,8 +120,8 @@ test("GET and PUT /preset-projects validate, merge, persist, and notify only on 
     assert.deepEqual(JSON.parse(p3.body.toString("utf8")).presetProjects["p-1"], { project: null, rev: 2, at: 200 });
     assert.equal(told.length, 2);
 
-    // Oversized body (> 256 KiB) -> 413
-    const huge = await dispatch(routes, makeReq("PUT", "/preset-projects", " ".repeat(256 * 1024 + 10)));
+    // Oversized body (> 1 MiB) -> 413
+    const huge = await dispatch(routes, makeReq("PUT", "/preset-projects", " ".repeat(1024 * 1024 + 10)));
     assert.equal(huge.status, 413);
 
     store.close();

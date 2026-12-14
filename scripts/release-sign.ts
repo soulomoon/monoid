@@ -18,20 +18,25 @@
 //   release-sign.ts tui OUT --build N --commit SHA PLATFORM=FILE… [--meta PLATFORM=BUCKET_PATH,SHA256,SIZE]…
 //       the signed Monoid TUI feed. Each platform is named once, by its local content-addressed archive or its metadata.
 //   release-sign.ts keygen PRIVATE_FILE
-//       a new key: the private one written to PRIVATE_FILE (PEM), the public one (for RELEASE_KEYS) said
+//       a new Ed25519 key: the private one written to PRIVATE_FILE (PEM), the public one (for RELEASE_KEYS) said
+//   release-sign.ts keygen-pq PRIVATE_FILE
+//       a new FIPS 204 ML-DSA-87 key: the private one written to PRIVATE_FILE (PEM), the public one (`ml-dsa-87:<b64>`) said
+// Set $RELEASE_SIGNING_KEY_PQ (ML-DSA-87 PKCS#8 PEM) beside $RELEASE_SIGNING_KEY to emit hybrid dual signatures
+// (`signatures: [{ alg: "ed25519", ... }, { alg: "ml-dsa-87", ... }]` alongside legacy `key`/`signature`).
 // Without a key: in CI (CI set) an error; elsewhere, with --unsigned-ok, a warning and the feed unsigned (a release for
 // a dev cloud: RELEASE_DIR), no .sig. A key the station does not take (not in RELEASE_KEYS) is refused in CI.
 // The key is in GitHub's `production` environment and backed up offline; its public half is in signed.ts's
 // RELEASE_KEYS beside a recovery key kept offline, which signs a release replacing a lost or leaked key. To change keys,
 // release one with both (signed by the old), then swap the secret. Without a key a local RELEASE_DIR release is unsigned
-// and stations will not take it; `keygen` makes a test key, which STILLFAIL_RELEASE_KEYS makes a station trust.
+// and stations will not take it; `keygen` / `keygen-pq` make test keys, which STILLFAIL_RELEASE_KEYS makes a station trust.
 import { spawn } from "node:child_process";
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
 import { createReadStream, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createGunzip } from "node:zlib";
-import { type Build, type ReleaseIncludedRef, type RescueBuild, type TuiBuild, RELEASE_KEYS, TUI_PLATFORMS, keyId, tuiReleaseWords, verifyRescueFeed, verifySigned, verifyTuiFeed } from "../shared/release-signed.ts";
+import { MLDSA87_PUBLIC_KEY_BYTES, MLDSA87_SPKI_PREFIX_HEX } from "../shared/release-keys.ts";
+import { type Build, type ReleaseIncludedRef, type ReleaseSignatureEntry, type RescueBuild, type TuiBuild, RELEASE_KEYS, TUI_PLATFORMS, keyId, trustedKeys, tuiReleaseWords, verifyRescueFeed, verifySigned, verifyTuiFeed } from "../shared/release-signed.ts";
 import { storedZip } from "./delta.ts";
 import { writeReleaseIncluded } from "./release-included.ts";
 
@@ -47,7 +52,7 @@ const fail = (why: string): never => {
   process.exit(1);
 };
 const usage = (): never => {
-  console.error("usage: release-sign.ts station OUT --build N --commit SHA [--node VERSION] PLATFORM=ARCHIVE[,NODE_DIST]… | rescue OUT --build N --commit SHA PLATFORM=FILE[,BUCKET_PATH]… | tui OUT --build N --commit SHA [PLATFORM=FILE | --meta PLATFORM=BUCKET_PATH,SHA256,SIZE]… | file FILE --kind KIND --build N [--name NAME] [--min-os VER] [--expires UNIX] [--raw RAW | --raw-archive] | keygen PRIVATE_FILE");
+  console.error("usage: release-sign.ts station OUT --build N --commit SHA [--node VERSION] PLATFORM=ARCHIVE[,NODE_DIST]… | rescue OUT --build N --commit SHA PLATFORM=FILE[,BUCKET_PATH]… | tui OUT --build N --commit SHA [PLATFORM=FILE | --meta PLATFORM=BUCKET_PATH,SHA256,SIZE]… | file FILE --kind KIND --build N [--name NAME] [--min-os VER] [--expires UNIX] [--raw RAW | --raw-archive] | keygen PRIVATE_FILE | keygen-pq PRIVATE_FILE");
   process.exit(2);
 };
 
@@ -95,31 +100,103 @@ const nodeBinarySha = (dist: string, version: string) =>
 /// What a build with no Node says of its Node binary: 64 hex digits, as stations from before require of every build.
 const NO_NODE = "0".repeat(64);
 
-/// The key to sign with, and its public half (raw, base64); none when $RELEASE_SIGNING_KEY is not set.
-function signingKey(): { key: ReturnType<typeof createPrivateKey>; raw: string } | null {
-  const pem = process.env.RELEASE_SIGNING_KEY?.trim();
-  if (!pem) return null;
-  const key = createPrivateKey(pem);
-  if (key.asymmetricKeyType !== "ed25519") fail(`RELEASE_SIGNING_KEY is ${key.asymmetricKeyType}, not Ed25519`);
-  const raw = Buffer.from(createPublicKey(key).export({ format: "jwk" }).x as string, "base64url").toString("base64");
-  const taken = RELEASE_KEYS.includes(raw);
-  if (!taken && process.env.CI) fail(`RELEASE_SIGNING_KEY's public key (${raw}) is not one of the keys stations take (shared/release-keys.ts RELEASE_KEYS)`);
-  if (!taken) console.error(`release-sign: warning: the key ${raw} is not one of RELEASE_KEYS; only a station given it (STILLFAIL_RELEASE_KEYS) takes these releases`);
-  return { key, raw };
+const MLDSA87_SPKI_PREFIX = Buffer.from(MLDSA87_SPKI_PREFIX_HEX, "hex");
+
+function exportMldsa87RawBase64(pub: ReturnType<typeof createPublicKey>): string {
+  const spki = pub.export({ format: "der", type: "spki" });
+  if (
+    spki.length !== MLDSA87_SPKI_PREFIX.length + MLDSA87_PUBLIC_KEY_BYTES ||
+    !spki.subarray(0, MLDSA87_SPKI_PREFIX.length).equals(MLDSA87_SPKI_PREFIX)
+  ) {
+    fail("unexpected ML-DSA-87 SPKI DER encoding");
+  }
+  return spki.subarray(MLDSA87_SPKI_PREFIX.length).toString("base64");
+}
+
+type LoadedKey = { key: ReturnType<typeof createPrivateKey>; entry: string; id: string };
+type SigningKeys = { ed25519: LoadedKey | null; mldsa87: LoadedKey | null };
+
+/// The keys to sign with (`$RELEASE_SIGNING_KEY` Ed25519 and optional `$RELEASE_SIGNING_KEY_PQ` ML-DSA-87);
+/// null when neither is set.
+function signingKeys(): SigningKeys | null {
+  const edPem = process.env.RELEASE_SIGNING_KEY?.trim();
+  const pqPem = process.env.RELEASE_SIGNING_KEY_PQ?.trim();
+  if (!edPem && !pqPem) return null;
+
+  let ed25519: LoadedKey | null = null;
+  if (edPem) {
+    const key = createPrivateKey(edPem);
+    if (key.asymmetricKeyType !== "ed25519") fail(`RELEASE_SIGNING_KEY is ${key.asymmetricKeyType}, not Ed25519`);
+    const raw = Buffer.from(createPublicKey(key).export({ format: "jwk" }).x as string, "base64url").toString("base64");
+    const taken = RELEASE_KEYS.includes(raw) || RELEASE_KEYS.includes(`ed25519:${raw}`);
+    if (!taken && process.env.CI) fail(`RELEASE_SIGNING_KEY's public key (${raw}) is not one of the keys stations take (shared/release-keys.ts RELEASE_KEYS)`);
+    if (!taken) console.error(`release-sign: warning: the key ${raw} is not one of RELEASE_KEYS; only a station given it (STILLFAIL_RELEASE_KEYS) takes these releases`);
+    ed25519 = { key, entry: raw, id: keyId(raw) };
+  }
+
+  let mldsa87: LoadedKey | null = null;
+  if (pqPem) {
+    const key = createPrivateKey(pqPem);
+    if (key.asymmetricKeyType !== "ml-dsa-87") fail(`RELEASE_SIGNING_KEY_PQ is ${key.asymmetricKeyType}, not ml-dsa-87`);
+    const raw = exportMldsa87RawBase64(createPublicKey(key));
+    const entry = `ml-dsa-87:${raw}`;
+    const taken = RELEASE_KEYS.includes(entry);
+    if (!taken && process.env.CI) fail(`RELEASE_SIGNING_KEY_PQ's public key (${entry}) is not one of the keys stations take (shared/release-keys.ts RELEASE_KEYS)`);
+    if (!taken) console.error(`release-sign: warning: the key ${entry} is not one of RELEASE_KEYS; only a station given it (STILLFAIL_RELEASE_KEYS) takes these releases`);
+    mldsa87 = { key, entry, id: keyId(entry) };
+  }
+
+  return { ed25519, mldsa87 };
+}
+
+function trustedMapFor(k: SigningKeys): Map<string, string> {
+  const map = new Map<string, string>();
+  if (k.ed25519) map.set(k.ed25519.id, k.ed25519.entry);
+  if (k.mldsa87) map.set(k.mldsa87.id, k.mldsa87.entry);
+  return map;
+}
+
+function describeSignedBy(k: SigningKeys): string {
+  const parts: string[] = [];
+  if (k.ed25519) parts.push(k.ed25519.id);
+  if (k.mldsa87) parts.push(`ml-dsa-87:${k.mldsa87.id}`);
+  return parts.join(" + ");
 }
 
 /// `words` signed: what verifySigned reads.
-function signed(words: object, k: { key: ReturnType<typeof createPrivateKey>; raw: string }) {
+function signed(words: object, k: SigningKeys) {
   const bytes = Buffer.from(JSON.stringify(words));
-  const out = { release: bytes.toString("base64"), signature: sign(null, bytes, k.key).toString("base64"), key: keyId(k.raw) };
+  const release = bytes.toString("base64");
+  const signatures: ReleaseSignatureEntry[] = [];
+  let legacy: { signature: string; key: string } | undefined;
+  if (k.ed25519) {
+    const sig = sign(null, bytes, k.ed25519.key).toString("base64");
+    legacy = { signature: sig, key: k.ed25519.id };
+    signatures.push({ alg: "ed25519", key: k.ed25519.id, sig });
+  }
+  if (k.mldsa87) {
+    const sig = sign(null, bytes, k.mldsa87.key).toString("base64");
+    signatures.push({ alg: "ml-dsa-87", key: k.mldsa87.id, sig });
+  }
+  const out = k.mldsa87
+    ? { release, ...(legacy ?? {}), signatures }
+    : { release, ...legacy! };
   // Checked as a station checks it, before anyone is given it.
-  verifySigned(out, new Map([[keyId(k.raw), k.raw]]));
+  verifySigned(out, trustedMapFor(k));
+  // When signing with a production key from RELEASE_KEYS, also verify against the compiled-in
+  // production trust set so CI fails immediately if RELEASE_KEYS requires ML-DSA-87 and
+  // RELEASE_SIGNING_KEY_PQ was omitted.
+  const prodTrusted = trustedKeys({});
+  const signsWithProdKey =
+    (k.ed25519 != null && prodTrusted.has(k.ed25519.id)) ||
+    (k.mldsa87 != null && prodTrusted.has(k.mldsa87.id));
+  if (signsWithProdKey) verifySigned(out, prodTrusted);
   return out;
 }
 
 /// The key, or none (and the warning) when that is allowed here.
 function keyOrNone() {
-  const k = signingKey();
+  const k = signingKeys();
   if (k) return k;
   if (process.env.CI) fail("RELEASE_SIGNING_KEY is not set: CI does not publish unsigned releases (scripts/release-sign.ts)");
   if (!args.includes("--unsigned-ok")) fail("RELEASE_SIGNING_KEY is not set (--unsigned-ok: an unsigned release for a dev cloud)");
@@ -163,7 +240,7 @@ switch (positional[0]) {
     const words = { kind: "stillfail-station-release", version, build: n, commit, node, builds, ...(included ? { included } : {}) };
     const feed = { version, build: n, commit, ...(k ? signed(words, k) : {}) };
     writeFileSync(out, `${JSON.stringify(feed)}\n`);
-    console.error(`release-sign: ${out}: ${version}${k ? `, signed by ${keyId(k.raw)}` : ", NOT signed"} (${Object.keys(builds).join(", ")})${included ? ` + ${included.file}` : ""}`);
+    console.error(`release-sign: ${out}: ${version}${k ? `, signed by ${describeSignedBy(k)}` : ", NOT signed"} (${Object.keys(builds).join(", ")})${included ? ` + ${included.file}` : ""}`);
     break;
   }
   case "rescue": {
@@ -185,9 +262,9 @@ switch (positional[0]) {
     const k = keyOrNone();
     const words = { kind: "stillfail-rescue-release" as const, version, build: n, commit, builds };
     const feed = { version, build: n, commit, ...(k ? signed(words, k) : {}) };
-    if (k) verifyRescueFeed(feed, new Map([[keyId(k.raw), k.raw]]));
+    if (k) verifyRescueFeed(feed, trustedMapFor(k));
     writeFileSync(out, `${JSON.stringify(feed)}\n`);
-    console.error(`release-sign: ${out}: rescue ${version}${k ? `, signed by ${keyId(k.raw)}` : ", NOT signed"} (${Object.keys(builds).join(", ")})`);
+    console.error(`release-sign: ${out}: rescue ${version}${k ? `, signed by ${describeSignedBy(k)}` : ", NOT signed"} (${Object.keys(builds).join(", ")})`);
     break;
   }
   case "tui": {
@@ -220,11 +297,11 @@ switch (positional[0]) {
     } catch (error) {
       fail(String(error));
     }
-    const k = signingKey() ?? fail("RELEASE_SIGNING_KEY is required for Monoid TUI releases");
+    const k = signingKeys() ?? fail("RELEASE_SIGNING_KEY is required for Monoid TUI releases");
     const feed = { version, build: n, commit, ...signed(words!, k) };
-    verifyTuiFeed(feed, new Map([[keyId(k.raw), k.raw]]));
+    verifyTuiFeed(feed, trustedMapFor(k));
     writeFileSync(out, `${JSON.stringify(feed)}\n`);
-    console.error(`release-sign: ${out}: Monoid TUI ${version}, signed by ${keyId(k.raw)}`);
+    console.error(`release-sign: ${out}: Monoid TUI ${version}, signed by ${describeSignedBy(k)}`);
     break;
   }
   case "file": {
@@ -263,7 +340,7 @@ switch (positional[0]) {
       ...(raw ? { raw } : {}),
     };
     writeFileSync(`${file}.sig`, `${JSON.stringify(signed(words, k))}\n`);
-    console.error(`release-sign: ${file}.sig: signed by ${keyId(k.raw)}`);
+    console.error(`release-sign: ${file}.sig: signed by ${describeSignedBy(k)}`);
     break;
   }
   case "keygen": {
@@ -272,6 +349,15 @@ switch (positional[0]) {
     writeFileSync(out, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600, flag: "wx" });
     const raw = Buffer.from(publicKey.export({ format: "jwk" }).x as string, "base64url").toString("base64");
     console.log(`${raw}  (id ${keyId(raw)})`);
+    break;
+  }
+  case "keygen-pq": {
+    const out = positional[1] ?? usage();
+    const { privateKey, publicKey } = generateKeyPairSync("ml-dsa-87");
+    writeFileSync(out, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600, flag: "wx" });
+    const raw = exportMldsa87RawBase64(publicKey);
+    const entry = `ml-dsa-87:${raw}`;
+    console.log(`${entry}  (id ${keyId(entry)})`);
     break;
   }
   default:

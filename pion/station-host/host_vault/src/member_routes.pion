@@ -26,29 +26,37 @@ pub struct Member {
   pub lock_proof : Option[String]
 }
 
-fn said(status : Int, code : String, error : String) -> (Int, String) {
-  (status, vault_refusal_body(code, error))
+/// `personal`: the workspace in no security mode, its members' own locks gone by (`vaultRefusalCode` `personal`).
+fn said(status : Int, code : String, error : String, personal : Bool = false) -> (Int, String) {
+  (status, vault_refusal_body(code, error, personal=personal))
 }
 
-/// A decision refused: its words with their code, a request gone's where no row had the request.
-fn said_grant(e : GrantError) -> (Int, String) {
+/// A decision refused: its words with their code, a request gone's where no row had the request. `personal` as `said`'s.
+fn said_grant(e : GrantError, personal : Bool = false) -> (Int, String) {
   match e {
     Gone(_, why) => (409, vault_gone_body("vault_refused", why))
-    _ => said(409, "vault_refused", grant_error(e))
+    _ => said(409, "vault_refused", grant_error(e), personal=personal)
   }
 }
 
-fn routed(r : station_vault::VaultRouteResponse) -> (Int, String) {
+/// `personal`: the workspace in no security mode, its members' own locks gone by (`vaultRefusalCode` `personal`).
+fn routed(r : station_vault::VaultRouteResponse, personal : Bool) -> (Int, String) {
   let body = station_rules_bridge::form_to_base(r.body)
-  (r.status, coded_route_body(body, base_codec::json_stringify(body)))
+  (r.status, coded_route_body(body, base_codec::json_stringify(body), personal=personal))
 }
 
+// The query's pairs as Node's request gives them (`URLSearchParams`): each name and value decoded.
 fn query_pairs(query : String) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   if query == "" { return out }
   for part in query.split("&") {
+    if part == "" { continue }
     let at = part.index_of("=")
-    if at < 0 { out.push((part, "")) } else { out.push((part.slice(0, at), part.slice(at + 1, part.length()))) }
+    if at < 0 {
+      out.push((http_param(part), ""))
+    } else {
+      out.push((http_param(part.slice(0, at)), http_param(part.slice(at + 1, part.length()))))
+    }
   }
   out
 }
@@ -126,6 +134,13 @@ fn VaultDoor::route_with(
   prepare_pending_fn : Option[(String, Bool, host_runtime::CancelToken) -> Result[Unit, String]] = None,
   now_ms_fn : Option[() -> Int64] = None,
 ) -> (Int, String) {
+  let handover = self.actor.handover
+  if handover.legacy_copied.load() == 0 {
+    match handover.try_legacy_copy(db, false) {
+      Err(e) => if !sql_db::is_busy(e) { return said(500, "vault_error", e.message) }
+      Ok(_) => ()
+    }
+  }
   let body = match base_codec::json_parse(raw) { Ok(v) => v; Err(_) => base_codec::json_null() }
   if rest == "/plain" || rest == "/plain/item" || rest == "/plain/lasts" {
     let security_locked = match lock_fn(m.workspace) { Some(l) => l.genesis != ""; None => false }
@@ -140,7 +155,7 @@ fn VaultDoor::route_with(
     ("GET", "/uses") => {
       // (a vault's uses its members alone read while its lock is pinned; the plain library's, its owner's own)
       let mut vault = ""
-      for kv in query { if kv.0 == "vault" { vault = http_param(kv.1); break } }
+      for kv in query { if kv.0 == "vault" { vault = kv.1; break } }
       let member_allowed = fn() -> Bool {
         if vault == "plain" { return true }
         if lock_fn(m.workspace).is_none() { return false }
@@ -160,7 +175,7 @@ fn VaultDoor::route_with(
       match body { Obj(_) => (); _ => return said(400, "vault_invalid", "a decision, as JSON") }
       return match browse_answer(db, l, m.sub, body, now_ms / 1000L) {
         None => (200, "{\"ok\":true}")
-        Some(why) => said(409, "vault_refused", why)
+        Some(why) => said(409, "vault_refused", why, personal=l.genesis == "")
       }
     }
     ("POST", "/plain/saves") => {
@@ -225,7 +240,7 @@ fn VaultDoor::route_with(
       }
       return match done {
         Ok(_) => (200, "{\"ok\":true}")
-        Err(e) => said_grant(e)
+        Err(e) => said_grant(e, personal=rest == "/grants" && lock_state.genesis == "")
       }
     }
     ("POST", "/saves") | ("POST", "/described") | ("POST", "/removed") => {
@@ -247,7 +262,9 @@ fn VaultDoor::route_with(
     }
     _ => ()
   }
-  let store = match station_vault::VaultStore::new(db) { Ok(s) => s; Err(e) => return said(500, "vault_error", e) }
+  let handing_over = handover.previous_gone.load() == 0
+  let opened = station_vault::VaultStore::new_with_port(station_vault::sql_db_vault_port(db))
+  let store = match opened { Ok(s) => s; Err(e) => return said(500, "vault_error", e) }
   let ctx = station_vault::VaultRouteCtx::{
     store: store,
     lock_of: lock_fn,
@@ -261,7 +278,12 @@ fn VaultDoor::route_with(
       })
       None => None
     },
-    before_write: None,
+    before_write: if handing_over || handover.legacy_retired.load() == 0 {
+      Some(fn() -> Bool {
+        if handing_over && !self.actor.wait_previous_gone(cancel.unwrap_or(self.actor.stop)) { return false }
+        handover.try_legacy_copy(db, true).is_ok()
+      })
+    } else { None },
     boxed: Some(fn(l : lock::LockState, cert : form::Json) -> Bool { self.actor.boxed_in_db(db, l, cert) }),
     verify_fn: None,
   }
@@ -283,7 +305,11 @@ fn VaultDoor::route_with(
     ("PUT", "/joins/dismiss") => station_vault::handle_put_join_dismiss(ctx, viewer, next, now_ms=now_ms)
     _ => return said(404, "vault_unknown", "this station does not serve " + method + " /vault" + rest + " yet")
   }
-  routed(r)
+  // A vault or item written: the grants held of it are checked again at once (secrets.ts, on the vault store's change).
+  if method == "PUT" && (rest == "/vaults" || rest == "/items") && r.status < 300 {
+    let _ = self.actor.recheck_locked(Some(m.workspace), lock_fn, now_ms / 1000L)
+  }
+  routed(r, match lock_fn(m.workspace) { Some(l) => l.genesis == ""; None => false })
 }
 
 fn station_cloud_home(w : World, data : String) -> Option[String] {

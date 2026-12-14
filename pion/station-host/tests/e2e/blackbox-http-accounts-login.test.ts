@@ -5,7 +5,7 @@
 // against `stillfail-station-pion`.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -212,5 +212,153 @@ test("blackbox HTTP: /profiles/:id/login-token & /profiles/claude-token enforce 
       oauthServer.closeAllConnections();
       await new Promise<void>((r) => oauthServer.close(() => r()));
     }
+  }
+});
+
+// The stand-in sign-in commands (accounts-fakes.ts `fakeLogin`): `claude auth login` says its link and reads codes as
+// Claude Code does (one without `#…`, or `refused#y`, is said to be incomplete and another read; `silent#y` is never
+// answered; `good-code#y` signs in; anything else fails saying why); `codex login --device-auth` says its link and code
+// and signs in once `approval` is there. `auth status` says signed out.
+const LONG_URL = `https://claude.com/cai/oauth/authorize?code=true&client_id=test&scope=${"x".repeat(520)}&state=st99`;
+const fakeSignIn = (approval: string) => `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then echo '{"loggedIn":false}'; exit 1; fi
+if [ "$1" = "auth" ] && [ -f "$CLAUDE_CONFIG_DIR/long-url" ]; then
+  echo "Opening browser to sign in..."
+  printf "If the browser didn't open, visit: ${LONG_URL}\\nPaste code here if prompted > "
+  if [ -f "$CLAUDE_CONFIG_DIR/fail-early" ]; then echo "OAuth handshake failed: network unreachable" >&2; exit 1; fi
+  IFS= read -r line
+  echo "Couldn't log in: That code wasn't accepted. Sign in again to get a new code." >&2
+  exit 1
+fi
+if [ "$1" = "auth" ]; then
+  echo "Opening browser to sign in…"
+  echo "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y"
+  printf "Paste code here if prompted > "
+  while read code; do
+    left="\${code%%#*}"; right="\${code#*#}"
+    if [ "$left" = "$code" ] || [ -z "$left" ] || [ -z "$right" ] || [ "$code" = "refused#y" ]; then
+      echo "Invalid code. Please make sure the full code was copied"; continue
+    fi
+    [ "$code" = "silent#y" ] && continue
+    [ "$code" = "good-code#y" ] && { echo "Login successful"; exit 0; }
+    echo "OAuth error: invalid code"; exit 1
+  done
+  exit 1
+fi
+printf "1. Open this link\\n   \\033[94mhttps://auth.openai.com/codex/device\\033[0m\\n2. Enter this one-time code\\n   \\033[94mABCD-12345\\033[0m\\n"
+while [ ! -e '${approval}' ]; do sleep 0.05; done
+echo "Successfully logged in"
+`;
+
+test("blackbox HTTP: a subscription sign-in relays its link, code and result; Claude's code checked before it goes in (in the asker's words), one its command refuses or fails ending the sign-in saying why; a cancelled one stops; one whose command cannot run fails saying so", { skip, timeout: 90000 }, async () => {
+  const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
+  const a = stationDir({ language: "zh", profiles: [
+    { id: "sub", runtime: "claude", home: "homes/sub", access: { kind: "subscription" } },
+    { id: "cxs", runtime: "codex", home: "homes/cxs", access: { kind: "subscription" } },
+    { id: "grk", runtime: "grok", home: "homes/grk", access: { kind: "subscription" } },
+    { id: "post", runtime: "claude", home: "homes/post", access: { kind: "subscription" } },
+    { id: "early", runtime: "claude", home: "homes/early", access: { kind: "subscription" } },
+  ] });
+  for (const [home, marks] of [["post", ["long-url"]], ["early", ["long-url", "fail-early"]]] as const) {
+    mkdirSync(join(a.data, "homes", home), { recursive: true });
+    for (const m of marks) writeFileSync(join(a.data, "homes", home, m), "1");
+  }
+  const membership = { workspace: "w1", workspace_name: "Home", name: "a", peers: [{ id: a.id, name: "a", ips: [] as string[] }], grant_keys: grantKeys, joined: [] };
+  const p = await plane(() => ({ ...membership, workspaces: [] }));
+  mkdirSync(join(a.data, "mesh"), { recursive: true });
+  writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin: p.origin, revocations: [] }));
+  const path = binOf("a-reply");
+  const approval = join(fresh("approval"), "approved");
+  for (const cmd of ["claude", "codex"]) {
+    writeFileSync(join(path, cmd), fakeSignIn(approval));
+    chmodSync(join(path, cmd), 0o755);
+  }
+  const station = await launch(a.data, a.app, { PATH: path, FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0", HOME: fresh("home") });
+  const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
+  const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
+  try {
+    const port = await given("mesh listening", () => station.meshPort(), station.err);
+    await given("online", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
+    const owner = await openAdminConn(ep, a.id, `127.0.0.1:${port}`, signMemberJwt("w1", ep.id(), "owner"));
+    assert.ok(owner.helloReply.ok);
+    const ask = async (method: string, path: string, body?: unknown, lang = "zh") => {
+      const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+      const r = await adminRaw(owner.conn, method, path, { "content-type": "application/json", "stillfail-lang": lang, ...(bytes ? { "content-length": String(bytes.length) } : {}) }, bytes);
+      const text = r.body.toString("utf8");
+      let json: any = null;
+      try { json = JSON.parse(text); } catch {}
+      return { status: r.status, text, json };
+    };
+    const job = async (profile: string) => (await ask("GET", `/profiles/${profile}/login`)).json?.job;
+    const wait = (profile: string, state: string) => given(`${profile} ${state}`, async () => { const j = await job(profile); return j?.state === state ? j : null; }, station.err);
+    const code = (profile: string, c: string, lang = "zh") => ask("POST", `/profiles/${profile}/login-code`, { code: c }, lang);
+    const words = { zh: JSON.parse(readFileSync("client/i18n/catalog/zh/station.json", "utf8")), en: JSON.parse(readFileSync("client/i18n/catalog/en/station.json", "utf8")) };
+
+    // 1. Claude: its link relayed; a code checked before it goes in, in the asker's words, the sign-in still waiting.
+    assert.equal((await ask("POST", "/profiles/sub/login", {})).status, 200);
+    const needs = await wait("sub", "needs_code");
+    assert.ok(needs.url.startsWith("https://claude.com/cai/oauth/authorize?"), JSON.stringify(needs));
+    for (const c of ["good-code", "good-code#", "#y", "a#b#y", "https://platform.claude.com/oauth/code/callback?code=good-code", "https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y"]) {
+      const r = await code("sub", c);
+      assert.deepEqual([r.status, r.json?.error], [400, words.zh["station.login.claudeIncompleteCode"]], c);
+    }
+    for (const c of ["good-code#other", "https://platform.claude.com/oauth/code/callback?code=good-code&state=other"]) {
+      const r = await code("sub", c, "en");
+      assert.deepEqual([r.status, r.json?.error], [400, words.en["station.login.claudeWrongState"]], c);
+    }
+    assert.deepEqual([(await code("sub", "  ")).status, (await code("sub", "  ")).json?.error], [400, words.zh["station.login.emptyCode"]]);
+    assert.equal((await job("sub")).state, "needs_code", "still waiting for a code");
+    // The whole code, its page's address pasted back: signs in on the same sign-in.
+    assert.equal((await code("sub", " https://platform.claude.com/oauth/code/callback?code=good-code&state=y ")).status, 200);
+    await wait("sub", "done");
+
+    // 2. A code its command refuses outright ends the sign-in saying what it said; then none is waited for.
+    assert.equal((await ask("POST", "/profiles/sub/login", {})).status, 200);
+    await wait("sub", "needs_code");
+    assert.equal((await code("sub", "wrong#y")).status, 200);
+    const failed = await wait("sub", "failed");
+    assert.match(failed.error, /invalid code/);
+    assert.deepEqual([(await code("sub", "x")).status, (await code("sub", "x")).json?.error], [400, words.zh["station.login.notWaitingForCode"]]);
+    // One Claude Code says it would not take (and waits on for another) ends it saying what to paste.
+    assert.equal((await ask("POST", "/profiles/sub/login", {})).status, 200);
+    await wait("sub", "needs_code");
+    assert.equal((await code("sub", "refused#y")).status, 200);
+    assert.equal((await wait("sub", "failed")).error, words.zh["station.login.claudeIncompleteCode"]);
+    // One it says nothing of is being verified (its wait is the station's clock's: node_internal).
+    assert.equal((await ask("POST", "/profiles/sub/login", {})).status, 200);
+    await wait("sub", "needs_code");
+    assert.equal((await code("sub", "silent#y")).status, 200);
+    assert.equal((await job("sub")).state, "verifying");
+    // A cancelled sign-in stops its command and says so.
+    assert.equal((await ask("DELETE", "/profiles/sub/login")).status, 200);
+    assert.notEqual((await job("sub"))?.state, "verifying");
+
+    // 3. Codex: a device code's link and code relayed, signed in once approved.
+    assert.equal((await ask("POST", "/profiles/cxs/login", {})).status, 200);
+    const device = await wait("cxs", "needs_approval");
+    assert.deepEqual([device.url, device.userCode], ["https://auth.openai.com/codex/device", "ABCD-12345"]);
+    writeFileSync(approval, "yes");
+    await wait("cxs", "done");
+    // A finished sign-in let go of: none is there.
+    assert.equal((await ask("DELETE", "/profiles/cxs/login")).status, 200);
+    assert.equal(await job("cxs"), null);
+
+    // 4. A failure after a long link keeps its trailing error, not the banner or the link: after the code, only what
+    //    came after it; before any code, the end of what it said.
+    assert.equal((await ask("POST", "/profiles/post/login", {}, "en")).status, 200);
+    await wait("post", "needs_code");
+    assert.equal((await code("post", "bad#st99", "en")).status, 200);
+    assert.equal((await wait("post", "failed")).error, "Couldn't log in: That code wasn't accepted. Sign in again to get a new code.");
+    assert.equal((await ask("POST", "/profiles/early/login", {}, "en")).status, 200);
+    const early = await wait("early", "failed");
+    assert.ok(early.error.includes("OAuth handshake failed: network unreachable") && !early.error.includes("/oauth/authorize?"), early.error);
+
+    // 5. A command that cannot run (no grok on this PATH) is a failed sign-in that says why.
+    const none = await ask("POST", "/profiles/grk/login", {});
+    const noneJob = none.json?.job?.state === "failed" ? none.json.job : await wait("grk", "failed");
+    assert.ok(noneJob.error.startsWith(words.zh["station.login.cannotRun"].split("{error}")[0]), noneJob.error);
+  } finally {
+    await ep.close();
+    await station.stop();
   }
 });

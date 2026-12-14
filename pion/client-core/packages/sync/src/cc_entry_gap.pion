@@ -1,0 +1,287 @@
+// The next page of a thread's entries (fill.ts), and the suffix held up to a composer's ceiling.
+// One descent returns at most one history window of keys. No key array crosses a turn or a GET.
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+/// `channel-kinds.ts` `ENTRIES.path`.
+pub fn entries_path(id : Int, read : TRead) -> String {
+  let entries = "/threads/" + id.to_string() + "/entries"
+  match read {
+    TRead::Latest => entries + "?limit=" + ENTRIES_PAGE.to_string()
+    TRead::After(a) => entries + "?after=" + a.to_string() + "&limit=" + ENTRIES_PAGE.to_string()
+    TRead::Before(b) => entries + "?before=" + b.to_string() + "&limit=" + ENTRIES_PAGE.to_string()
+    TRead::Range(f, t, _) => entries + "?from=" + f.to_string() + "&to=" + t.to_string()
+  }
+}
+
+enum EntryGap {
+  Page(TRead)
+  Done
+  More
+  Failed
+}
+
+enum GapSuffix {
+  Missing
+  Found(Int, Option[Int])
+  More
+  Failed
+}
+
+// The generation proof advances only on known upserts. The interval is private to
+// this walk: a competing read at a different ceiling must never reset its progress.
+struct EntryWalk {
+  db_id : Int
+  run_epoch : Int64
+  station_epoch : Int64
+  mut last : Option[(Int64, Int)]
+  mut maximum : Option[(Int64, Int)]
+  mut proof : Option[EntrySuffix]
+  mut cursor : Option[EntrySuffix]
+}
+
+fn ClientCore::entry_walk(self : ClientCore, st : String) -> EntryWalk {
+  EntryWalk::{ db_id: self.db.id, run_epoch: self.run_epoch, station_epoch: self.local_outbox.station_epoch(st), last: None, maximum: None, proof: None, cursor: None }
+}
+
+fn ClientCore::entry_current(self : ClientCore, st : String, walk : EntryWalk) -> Bool {
+  self.run_epoch == walk.run_epoch && self.db.id == walk.db_id && self.local_outbox.station_epoch(st) == walk.station_epoch
+}
+
+fn ClientCore::entry_present(self : ClientCore, st : String, th : Int, lo : Int, hi : Int) -> Option[Bool] {
+  let args = [base_codec::json_str(st), base_codec::json_int(th), base_codec::json_int(lo)]
+  let query = if lo == hi {
+    "SELECT 1 FROM entry WHERE station = ? AND thread = ? AND n = ?"
+  } else {
+    args.push(base_codec::json_int(hi))
+    "SELECT 1 FROM entry WHERE station = ? AND thread = ? AND n BETWEEN ? AND ? LIMIT 1"
+  }
+  match self.db.all(query, params=args) {
+    sql::SqlResult::Ok(rows) => Some(rows.length() > 0)
+    sql::SqlResult::Err(_) => None
+  }
+}
+
+/// All three requests name keys missing at planning time. Only a committed key in that
+/// part of this thread can justify another read. A rewritten row elsewhere is still applied.
+fn ClientCore::entry_progress(self : ClientCore, st : String, th : Int, read : TRead) -> Bool {
+  match read {
+    TRead::Range(lo, hi, _) => self.entry_present(st, th, lo, hi) == Some(true)
+    // `entry_max` reads the held span first, so a page just committed costs no `log_max_n`.
+    TRead::Latest | TRead::After(_) => match self.entry_max(st, th) {
+      Some(n) => match read {
+        TRead::After(old) => n > old
+        _ => n >= 0
+      }
+      None => false
+    }
+    TRead::Before(_) => false
+  }
+}
+
+fn ClientCore::entry_last(self : ClientCore, st : String, th : Int, walk : EntryWalk) -> Option[Int] {
+  let gen = self.db.table_generation("thread")
+  match walk.last {
+    Some((stamp, n)) if stamp == gen => return Some(n)
+    _ => ()
+  }
+  let last = store::history_thread_last_read(self.db, st, th)
+  match last { Some(n) => walk.last = Some((gen, n)); None => () }
+  last
+}
+
+fn ClientCore::entry_top(self : ClientCore, st : String, th : Int, walk : EntryWalk) -> Option[Int] {
+  let gen = self.db.table_generation("entry")
+  match walk.maximum {
+    Some((stamp, n)) if stamp == gen => return Some(n)
+    _ => ()
+  }
+  let top = self.entry_max(st, th)
+  match top {
+    Some(n) => walk.maximum = Some((gen, n))
+    None => ()
+  }
+  top
+}
+
+fn ClientCore::entry_max(self : ClientCore, st : String, th : Int) -> Option[Int] {
+  match self.entry_span_cached(st, th) {
+    Some(Some((_, hi, _))) => return Some(hi)
+    Some(None) => return Some(-1)
+    None => ()
+  }
+  match store::log_max_n(self.db, "entry", st, th) {
+    sql::SqlResult::Err(_) => None
+    sql::SqlResult::Ok(0) => match self.entry_present(st, th, 0, 0) {
+      Some(true) => Some(0)
+      Some(false) => {
+        self.entry_span_put(st, th, self.db.table_generation("entry"), None)
+        Some(-1)
+      }
+      None => None
+    }
+    sql::SqlResult::Ok(n) => Some(n)
+  }
+}
+
+/// Reunite a walk's verified run with the current tail. An evicted
+/// run can miss a whole burst. The primary key makes a count exact
+/// between the two runs, and we never count more than one window.
+fn ClientCore::entry_tail(self : ClientCore, st : String, th : Int, high : Int, walk : EntryWalk) -> Option[EntrySuffix] {
+  let key = entry_span_key(st, th)
+  let active = self.history.active_suffixes.contains(key)
+  let shared = self.history_suffix(st, th, high)
+  self.history_keep_suffix(key, shared, active)
+  match walk.proof {
+    Some(p) if p.db_id == shared.db_id && self.history.suffix_valid(shared.db_id, p.gen, shared.gen) => {
+      if p.high <= high && p.low < shared.low {
+        let gap = shared.low - p.high - 1
+        if gap <= 0 {
+          shared.low = p.low
+        } else if gap <= HISTORY_HOLE_WINDOW {
+          let args = [base_codec::json_str(st), base_codec::json_int(th), base_codec::json_int(p.high), base_codec::json_int(shared.low)]
+          match self.db.all("SELECT COUNT(n) FROM entry WHERE station = ? AND thread = ? AND n > ? AND n < ?", params=args) {
+            sql::SqlResult::Ok(rows) if rows.length() == 1 => {
+              if sql::col_int(rows[0], 0) == gap { shared.low = p.low }
+            }
+            _ => return None
+          }
+        }
+      }
+    }
+    _ => walk.cursor = None
+  }
+  walk.proof = Some(shared)
+  Some(shared)
+}
+
+/// The lowest consecutive key held up to and including top, plus the predecessor
+/// below the hole, if any. Keyset pagination stops at the first discontinuity.
+fn ClientCore::entry_suffix(self : ClientCore, st : String, th : Int, top : Int, walk : EntryWalk) -> GapSuffix {
+  if top <= 0 { return GapSuffix::Found(1, None) }
+  let high = match self.entry_top(st, th, walk) { Some(n) => n; None => return GapSuffix::Failed }
+  if top > high { return GapSuffix::Missing }
+  let shared = match self.entry_tail(st, th, high, walk) { Some(s) => s; None => return GapSuffix::Failed }
+  if top == high { return self.entry_window(st, th, shared) }
+  // A lower ceiling must never replace the highest suffix.
+  let cursor = match walk.cursor {
+    Some(c) if c.high == top => c
+    _ => {
+      if top < shared.low {
+        match self.entry_present(st, th, top, top) {
+          Some(true) => ()
+          Some(false) => return GapSuffix::Missing
+          None => return GapSuffix::Failed
+        }
+      }
+      EntrySuffix::{ db_id: self.db.id, gen: shared.gen, low: top, high: top, used: shared.used }
+    }
+  }
+  if shared.low < cursor.low { cursor.low = shared.low }
+  walk.cursor = Some(cursor)
+  self.entry_window(st, th, cursor)
+}
+
+fn entry_missing(low : Int, below : Option[Int], page : Int, behind : Bool) -> EntryGap {
+  if low <= 1 || (behind && below.is_none()) { return EntryGap::Done }
+  let a = below.unwrap_or(0) + 1
+  let b = low - page
+  EntryGap::Page(TRead::Range(if a > b { a } else { b }, low - 1, false))
+}
+
+fn ClientCore::entry_next(self : ClientCore, st : String, th : Int, last : Int, page : Int, walk : EntryWalk, behind : Bool = false, known_top : Option[Int] = None) -> EntryGap {
+  let top = match known_top {
+    Some(n) => n
+    None => match self.entry_top(st, th, walk) { Some(n) => n; None => return EntryGap::Failed }
+  }
+  if top < 0 { return if behind { EntryGap::Done } else { EntryGap::Page(TRead::Latest) } }
+  if last > top { return EntryGap::Page(TRead::After(top)) }
+  match self.entry_span_cached(st, th) {
+    Some(Some((lo, hi, count))) if count > 0 && lo >= 1 && hi == top && hi - lo + 1 == count => return entry_missing(lo, None, page, behind)
+    _ => ()
+  }
+  match self.entry_suffix(st, th, top, walk) {
+    GapSuffix::Found(low, below) => entry_missing(low, below, page, behind)
+    GapSuffix::More => EntryGap::More
+    GapSuffix::Failed | GapSuffix::Missing => EntryGap::Failed
+  }
+}
+
+/// A station callback need not be running in a fiber. Continue on a fresh turn,
+/// releasing the previous callback and any page it used.
+fn ClientCore::entry_later(self : ClientCore, step : () -> Unit) -> Unit {
+  self.fork_after_message("entry-gap", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    step()
+    done(effect::Exit::Succeeded(()))
+  })
+}
+
+fn ClientCore::entry_resume(self : ClientCore, step : () -> Option[protocol::CoreEvent]) -> Option[protocol::CoreEvent] {
+  self.entry_later(fn() -> Unit {
+    match step() { Some(e) => self.reply_later(e); None => () }
+  })
+  None
+}
+
+/// Keep the slot reserved while finding the hole. A duplicate can change the page,
+/// but it cannot cause another GET for the same range.
+fn ClientCore::silent_older_step(self : ClientCore, st : String, th : Int, slot : ChatOpenSlot, req : Int64, fence : (Int64, String, Int), walk : EntryWalk) -> Unit {
+  let current = fn() -> Bool {
+    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+      Some(cur) => cur.slot_id == slot.slot_id && cur.backfill_req == req && self.entry_current(st, walk) && self.notice_stands(st, fence)
+      None => false
+    }
+  }
+  let release = fn() -> Unit {
+    if slot.backfill_req == req {
+      slot.backfill_req = 0L
+      slot.backfill_cancel = None
+    }
+  }
+  if !current() || self.station_down(st) { release(); return }
+  let last = match self.entry_last(st, th, walk) {
+    Some(n) => n
+    None => { release(); return }
+  }
+  let read = match self.entry_next(st, th, last, CHAT_PAGE, walk) {
+    EntryGap::Page(r) => r
+    EntryGap::More => {
+      self.entry_later(fn() -> Unit { self.silent_older_step(st, th, slot, req, fence, walk) })
+      return
+    }
+    _ => { release(); return }
+  }
+  let cut = self.revision_cut(st)
+  let sent = self.station_get_k(st, entries_path(th, read), "chat-open-backfill", fn(got : StationGot) -> Unit {
+    if !current() { release(); return }
+    let mut more = false
+    match got {
+      StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => match self.station_events(st) {
+        Some(ev) if ev.revisions.stale(th, cut) => more = true
+        Some(ev) => match ev.apply_thread_entries(th, body, quiet=true, cut=cut) {
+          sql::SqlResult::Ok(n) if current() => {
+            if n > 0 {
+              self.page_thread_changed(st, th)
+              // (what it wrote at or past the window's first: read on from what it shows, `cc_chat_gap.pion`)
+              self.backfill_reached_window(st, th, body)
+            }
+            more = self.entry_progress(st, th, read)
+          }
+          _ => ()
+        }
+        None => ()
+      }
+      _ => ()
+    }
+    let again = more && current()
+    release()
+    if again { self.start_silent_older_backfill(st, th) }
+  }, on_drop=release, may=current, bounded=true, on_request=Some(fn(h : RequestHandle) -> Unit {
+    // (held by its slot: let go of with its chat's last subscription, `backfill_cancel`)
+    if current() && !h.is_over() { slot.backfill_cancel = Some(fn() -> Unit { h.cancel() }) } else { h.cancel() }
+  }))
+  if !sent { release() }
+}

@@ -69,6 +69,26 @@ test("with otherWorkspaces off, a workspace's stations are linked only while it 
   }
 });
 
+test("with otherWorkspaces off, a chat of another workspace opened links its station while shown", async () => {
+  const s = await started(base());
+  const ui = s.core.connect();
+  try {
+    call(s.core, ui, 1, "prefs.set", { otherWorkspaces: "off" });
+    call(s.core, ui, 2, "client.focus", { visible: true, focused: true, workspace: "other-ws" });
+    await s.host.time.pass(500, 10);
+    assert.equal(s.core.inner.stations.link(S), undefined);
+    // (opened from a link or a search of every workspace: the window still says the workspace it is on)
+    call(s.core, ui, 3, "client.focus", { chat: { station: S, session: "k1" } });
+    await s.host.time.pass(500, 10);
+    assert.ok(s.core.inner.stations.link(S), "its station linked, or its execution history is never read");
+    call(s.core, ui, 4, "client.focus", { chat: null });
+    await s.host.time.pass(500, 10);
+    assert.equal(s.core.inner.stations.link(S), undefined, "let go as the chat is");
+  } finally {
+    s.core.close();
+  }
+});
+
 test("following every workspace, those not in view are dialed a moment after the one in view; one switched to, at once", async () => {
   const s = await started(base());
   const ui = s.core.connect();

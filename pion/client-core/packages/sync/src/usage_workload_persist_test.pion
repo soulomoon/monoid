@@ -1,0 +1,1366 @@
+// Deterministic tests for `usageWorkload` snapshot persistence in Pion ClientCore:
+// - O(1) batch SQL preload (`sql_station_doc_by_ws_kind`) across N stations, 0 SQL on subsequent re-renders
+// - Cold open renders persisted snapshot on frame 1 for both online and offline stations
+// - Online station still triggers exactly 1 background live refresh (not stuck on disk snapshot)
+// - 404 `{ unsupported: true }` stays in RAM only and never overwrites persisted SQLite snapshot
+// - Per-station persisted workload rows are pruned to at most 4 windows without disturbing `overview` or `usage`
+
+import "base_codec"
+import "effect"
+import "store"
+import "views"
+import "wire"
+
+fn uwp_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("usage_workload_persist_test failed: " + msg)
+  }
+}
+
+fn uwp_workload_json(from_ms : Int64, to_ms : Int64, step_ms : Int, agent_milli : Int) -> String {
+  let b1 = "{\"at\":" +
+  from_ms.to_string() +
+  ",\"end\":" +
+  (from_ms + step_ms.to_int64()).to_string() +
+  ",\"agentAvgMilli\":" +
+  agent_milli.to_string() +
+  ",\"jobAvgMilli\":0,\"taskAvgMilli\":0,\"agentPeak\":1,\"jobPeak\":0,\"taskPeak\":0,\"totalPeak\":1,\"cpuAvgMilli\":1000,\"cpuPeakMilli\":1500,\"cpuComplete\":true,\"memAvgKib\":1048576,\"memPeakKib\":2097152,\"memComplete\":true}"
+  "{\"from\":" +
+  from_ms.to_string() +
+  ",\"to\":" +
+  to_ms.to_string() +
+  ",\"stepMs\":" +
+  step_ms.to_string() +
+  ",\"asOf\":" +
+  to_ms.to_string() +
+  ",\"standingCount\":0,\"hostSince\":" +
+  (from_ms - 86400000L).to_string() +
+  ",\"cpus\":8,\"memTotalKib\":33554432,\"buckets\":[" +
+  b1 +
+  "]}"
+}
+
+test "usageWorkload persistence: O(1) batch SQL across 10 stations, cold-open offline/online curve, 1 live refresh, 404 no-overwrite, 4-window prune" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+
+  // Seed 10 stations (st1 online, st2..st10 offline) with overviews, usage doc on st1, and persisted 7d workload snapshots.
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "usage", "{\"from\":0,\"totals\":{}}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  for i in 2..<11 {
+    let sid = "st" + i.to_string()
+    let a = ch_st(sid)
+    let _ = store::upsert_station_doc(core.db, a, "overview", "{\"id\":\"" + sid + "\",\"name\":\"Studio-" + i.to_string() + "\",\"online\":false}", confirmed=Some(now_ms))
+    let _ = store::upsert_station_doc(core.db, a, kind7, uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 500), confirmed=Some(now_ms - 60000L))
+  }
+  core.live = true
+
+  // 1. Cold open: measure exact SQL statements executed by subscribing to `usageWorkload`.
+  let before_all = sim.ran.length()
+  let first_reply = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let mut batch_sql = 0
+  let mut point_sql = 0
+  for i in before_all..<sim.ran.length() {
+    let q = sim.ran[i]
+    if q == store::sql_station_doc_by_ws_kind() {
+      batch_sql += 1
+    }
+    if q == store::sql_station_doc_one() {
+      point_sql += 1
+    }
+  }
+  uwp_must(batch_sql == 1, "expected exactly 1 batch SQL for 10 stations, got " + batch_sql.to_string())
+  uwp_must(point_sql == 0, "expected 0 per-station point SQL queries, got " + point_sql.to_string())
+
+  // Frame 1 immediately renders the persisted curve (empty == false) BEFORE any live HTTP reply!
+  let first_str = match first_reply {
+    Some((s, _)) => s
+    None => ""
+  }
+  uwp_must(first_str.contains("\"empty\":false"), "cold open must render persisted snapshot immediately: " + first_str)
+
+  // Online station st1 still triggered exactly 1 background GET /usage/workload.
+  let count_gets = fn() -> Int {
+    let mut n = 0
+    for i in 0..<st1.asked.length() {
+      if st1.asked[i].0 == "GET" && st1.asked[i].1.starts_with("/usage/workload?") {
+        n += 1
+      }
+    }
+    n
+  }
+  uwp_must(count_gets() == 1, "online station must still trigger 1 live refresh even with disk snapshot, got " + count_gets().to_string())
+
+  // 2. Subsequent re-render runs 0 batch SQL and triggers 0 extra fetches.
+  let before_second = sim.ran.length()
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let mut batch_sql_2 = 0
+  for i in before_second..<sim.ran.length() {
+    if sim.ran[i] == store::sql_station_doc_by_ws_kind() {
+      batch_sql_2 += 1
+    }
+  }
+  uwp_must(batch_sql_2 == 0, "re-render must execute 0 batch SQL queries, got " + batch_sql_2.to_string())
+  uwp_must(count_gets() == 1, "re-render must not trigger a second fetch, got " + count_gets().to_string())
+
+  // 3. Live 200 reply updates RAM & SQLite snapshot.
+  let live_snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 2000)
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].0 == "GET" && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, live_snap1)
+    }
+  }
+  let _ = rt.run_ready()
+  let kept_after_live = match store::get_station_doc(core.db, addr1, kind=kind7) {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => ""
+  }
+  uwp_must(kept_after_live.contains("\"agentAvgMilli\":2000"), "live 200 must persist updated snapshot")
+
+  // 4. 404 `{ unsupported: true }` stays in RAM alone and never overwrites persisted SQLite snapshot.
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-404"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  uwp_must(count_gets() == 2, "workload SSE triggers refresh")
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].0 == "GET" && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 404, "{\"error\":\"not found\"}")
+    }
+  }
+  let _ = rt.run_ready()
+  let kept_after_404 = match store::get_station_doc(core.db, addr1, kind=kind7) {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => ""
+  }
+  uwp_must(kept_after_404 == kept_after_live, "404 must not overwrite persisted snapshot in SQLite")
+
+  // 5. Writing 5 additional windows prunes persisted workload rows for st1 to at most 4, preserving overview & usage.
+  let day_strs = ["2026-01-01", "2026-01-02", "2026-01-03", "2026-01-04", "2026-01-05"]
+  for d in 0..<day_strs.length() {
+    rt.advance(1000)
+    let sub_id = 10 + d
+    let _ = core.handle_wire("{\"id\":" + sub_id.to_string() + ",\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7,\"day\":\"" + day_strs[d] + "\"}}")
+    let _ = rt.run_ready()
+    let wd = views::workload_window(7, Some(day_strs[d]), rt.now(), core.utc_offset_min, offset_at=core.utc_offset_at)
+    let body_d = uwp_workload_json(wd.from_ms, wd.to_ms, wd.step_ms, 1000 + d)
+    for i in 0..<st1.asked.length() {
+      if !st1.answered[i] && st1.asked[i].0 == "GET" && st1.asked[i].1.starts_with("/usage/workload?") {
+        st1.answer("GET", st1.asked[i].1, 200, body_d)
+      }
+    }
+    let _ = rt.run_ready()
+  }
+  let mut known_kept = 0
+  match store::get_station_doc(core.db, addr1, kind=kind7) {
+    sql::SqlResult::Ok(Some(_)) => known_kept += 1
+    _ => ()
+  }
+  for d in 0..<day_strs.length() {
+    let wd = views::workload_window(7, Some(day_strs[d]), rt.now(), core.utc_offset_min, offset_at=core.utc_offset_at)
+    let kd = memory_doc_kind(workload_mem_key_cc(wd.from_ms, wd.to_ms, wd.step_ms))
+    match store::get_station_doc(core.db, addr1, kind=kd) {
+      sql::SqlResult::Ok(Some(_)) => known_kept += 1
+      _ => ()
+    }
+  }
+  uwp_must(known_kept <= 4 && known_kept >= 1, "expected <= 4 persisted workload windows after prune, got " + known_kept.to_string())
+  let ov_ok = match store::get_station_doc(core.db, addr1, kind="overview") {
+    sql::SqlResult::Ok(Some(_)) => true
+    _ => false
+  }
+  let us_ok = match store::get_station_doc(core.db, addr1, kind="usage") {
+    sql::SqlResult::Ok(Some(_)) => true
+    _ => false
+  }
+  uwp_must(ov_ok && us_ok, "overview and usage docs must remain intact after workload persistence & pruning")
+  sim.dispose()
+}
+
+test "usageWorkload: five windows shown at once on one station, each answered 404, are read once each and never again" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(rt.now()))
+  core.live = true
+  for d in 1..<6 {
+    let _ = core.handle_wire("{\"id\":" + d.to_string() + ",\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7,\"day\":\"2026-01-0" + d.to_string() + "\"}}")
+  }
+  let _ = rt.run_ready()
+  let mut total = 0
+  let mut counts = ""
+  for r in 0..<10 {
+    let mut got = 0
+    for i in 0..<st1.asked.length() {
+      if !st1.answered[i] && st1.asked[i].0 == "GET" && st1.asked[i].1.starts_with("/usage/workload?") {
+        st1.answer("GET", st1.asked[i].1, 404, "{}")
+        got += 1
+      }
+    }
+    total += got
+    counts = counts + " " + got.to_string()
+    let _ = rt.run_ready()
+    rt.advance(100)
+    let _ = rt.run_ready()
+  }
+  sim.dispose()
+  uwp_must(total == 5, "over 10 rounds GETs:" + counts)
+}
+
+test "usageWorkload: a kept curve is read again only after the station's cold /usage answer, never beside it" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let mut got = ""
+  let mut usage_path = ""
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage") {
+      got = got + " " + st1.asked[i].1
+      if st1.asked[i].1.starts_with("/usage?") { usage_path = st1.asked[i].1 }
+    }
+  }
+  uwp_must(got.contains("/usage?") && !got.contains("/usage/workload?"), "a kept curve waits for the cold /usage read:" + got)
+  // (the /usage answer comes: the held window goes at once, once)
+  st1.answer("GET", usage_path, 200, "{\"rows\":[]}")
+  let _ = rt.run_ready()
+  // (its windows go in the turn after the answer's: a follow-up it asks keeps them waiting)
+  rt.advance(1)
+  let _ = rt.run_ready()
+  let mut after = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { after += 1 }
+  }
+  sim.dispose()
+  uwp_must(after == 1, "held window read once as /usage answered: " + after.to_string())
+}
+
+test "usageWorkload: a stream opened afresh reads the window shown again; the workspace dropped lets go of every window held" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") { st1.answer("GET", st1.asked[i].1, 200, snap1) }
+  }
+  let _ = rt.run_ready()
+  core.sync.bump_epoch()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":3,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  core.purge_workspace_memory(ws, [addr1])
+  let a = core.station_workloads.length()
+  let b = core.station_workloads_live.length()
+  let c = core.station_workloads_disk_loaded.length()
+  sim.dispose()
+  uwp_must(n == 2 && a == 0 && b == 0 && c == 0, "GETs " + n.to_string() + " purge kept workload/live/disk: " + a.to_string() + "/" + b.to_string() + "/" + c.to_string())
+}
+test "usageWorkload: a window let go of from memory past its bound is read back from disk" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  core.live = false
+  core.preload_station_workloads_from_db(ws, win7.from_ms, win7.to_ms, win7.step_ms)
+  uwp_must(core.get_station_workload(addr1, win7.from_ms, win7.to_ms, win7.step_ms).is_some(), "initial")
+  for d in 1..<9 {
+    let wd = views::workload_window(7, Some("2026-01-0" + d.to_string()), rt.now(), core.utc_offset_min, offset_at=core.utc_offset_at)
+    core.put_station_workload(addr1, wd.from_ms, wd.to_ms, wd.step_ms, base_codec::json_obj([("unsupported", base_codec::json_bool(true))]))
+  }
+  core.preload_station_workloads_from_db(ws, win7.from_ms, win7.to_ms, win7.step_ms)
+  let got = core.get_station_workload(addr1, win7.from_ms, win7.to_ms, win7.step_ms)
+  sim.dispose()
+  uwp_must(got.is_some(), "offline reread after 8 RAM-only 404s lost 7d")
+}
+test "usageWorkload: five windows shown at once on one station, each answered 200, are read once each and never again" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(rt.now()))
+  core.live = true
+  for d in 1..<6 {
+    let _ = core.handle_wire("{\"id\":" + d.to_string() + ",\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7,\"day\":\"2026-01-0" + d.to_string() + "\"}}")
+  }
+  let _ = rt.run_ready()
+  let mut total = 0
+  let mut counts = ""
+  for r in 0..<10 {
+    let mut got = 0
+    for i in 0..<st1.asked.length() {
+      if !st1.answered[i] && st1.asked[i].0 == "GET" && st1.asked[i].1.starts_with("/usage/workload?") {
+        st1.answer("GET", st1.asked[i].1, 200, "{\"buckets\":[]}" )
+        got += 1
+      }
+    }
+    total += got
+    counts = counts + " " + got.to_string()
+    let _ = rt.run_ready()
+    rt.advance(100)
+    let _ = rt.run_ready()
+  }
+  sim.dispose()
+  uwp_must(total == 5, "over 10 rounds GETs:" + counts)
+}
+
+test "usageWorkload: a link opened afresh reads a window shown again though a read of the link before is still out" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.sync.bump_epoch()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") { st1.answer("GET", st1.asked[i].1, 200, snap1) }
+  }
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  core.purge_workspace_memory(ws, [addr1])
+  let a = core.station_workloads.length()
+  let b = core.station_workloads_live.length()
+  let c = core.station_workloads_disk_loaded.length()
+  sim.dispose()
+  uwp_must(n == 2 && a == 0 && b == 0 && c == 0, "GETs " + n.to_string() + " purge kept workload/live/disk: " + a.to_string() + "/" + b.to_string() + "/" + c.to_string())
+}
+test "usageWorkload: a stream first opened while a read of this link is out reads nothing more" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") { st1.answer("GET", st1.asked[i].1, 200, snap1) }
+  }
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  core.purge_workspace_memory(ws, [addr1])
+  let a = core.station_workloads.length()
+  let b = core.station_workloads_live.length()
+  let c = core.station_workloads_disk_loaded.length()
+  sim.dispose()
+  uwp_must(n == 1 && a == 0 && b == 0 && c == 0, "GETs " + n.to_string() + " purge kept workload/live/disk: " + a.to_string() + "/" + b.to_string() + "/" + c.to_string())
+}
+test "usageWorkload: a stream opened reads nothing for a page of another workspace" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + "01ARZ3NDEKTSV4RRFFQ69G5FAX" + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.sync.bump_epoch()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  core.purge_workspace_memory(ws, [addr1])
+  let a = core.station_workloads.length()
+  let b = core.station_workloads_live.length()
+  let c = core.station_workloads_disk_loaded.length()
+  sim.dispose()
+  uwp_must(n == 0, "GETs " + n.to_string() + " purge kept workload/live/disk: " + a.to_string() + "/" + b.to_string() + "/" + c.to_string())
+}
+test "usageWorkload: an answer of the link before never takes what the new link holds or waits for" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.sync.bump_epoch()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") { st1.answer("GET", st1.asked[i].1, 200, snap1); break }
+  }
+  let _ = rt.run_ready()
+  rt.advance(100)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  core.purge_workspace_memory(ws, [addr1])
+  let a = core.station_workloads.length()
+  let b = core.station_workloads_live.length()
+  let c = core.station_workloads_disk_loaded.length()
+  sim.dispose()
+  uwp_must(n == 2 && a == 0 && b == 0 && c == 0, "GETs " + n.to_string() + " purge kept workload/live/disk: " + a.to_string() + "/" + b.to_string() + "/" + c.to_string())
+}
+
+test "usageWorkload: a window asked again while read waits behind the station's cold /usage" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") { st1.answer("GET", st1.asked[i].1, 200, snap1) }
+  }
+  let _ = rt.run_ready()
+  let mut got = ""
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage") { got = got + " " + st1.asked[i].1 }
+  }
+  sim.dispose()
+  uwp_must(got.contains("/usage?") && !got.contains("/usage/workload?"), "pending:" + got)
+}
+test "usageWorkload: one workload event reads a window two pages show once" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") { st1.answer("GET", st1.asked[i].1, 200, snap1) }
+  }
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":3,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7,\"station\":\"st1\"}}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") { st1.answer("GET", st1.asked[i].1, 200, snap1) }
+  }
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "GET count after one SSE: " + n.to_string())
+}
+
+test "usageWorkload: a window shown again after the link opened afresh is read at once, its read of the link before still out" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  // (7d's read out on the first link; the page goes to 30d, the link opens afresh, then 7d is shown again)
+  let _ = core.handle_wire("{\"id\":2,\"unsubscribe\":true}")
+  let _ = core.handle_wire("{\"id\":3,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":30}}")
+  let _ = rt.run_ready()
+  core.sync.bump_epoch()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":3,\"unsubscribe\":true}")
+  let _ = core.handle_wire("{\"id\":4,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let from7 = "/usage/workload?from=" + win7.from_ms.to_string() + "&"
+  let mut n7 = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with(from7) { n7 += 1 }
+  }
+  uwp_must(n7 == 2, "7d read again on the new link: " + n7.to_string())
+  // (the new link's answer is taken; the first link's, coming late, is not)
+  let mut last = -1
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with(from7) { last = i }
+  }
+  let snap_old = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  st1.answer("GET", st1.asked[last].1, 200, snap_old)
+  let _ = rt.run_ready()
+  uwp_must(core.get_station_workload(addr1, win7.from_ms, win7.to_ms, win7.step_ms).is_none(), "stale link answer must be dropped")
+  let snap = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 2000)
+  st1.answer("GET", st1.asked[last].1, 200, snap)
+  let _ = rt.run_ready()
+  let got = core.get_station_workload(addr1, win7.from_ms, win7.to_ms, win7.step_ms)
+  sim.dispose()
+  let ok = match got {
+    Some(doc) => base_codec::json_stringify(doc).contains("2000")
+    None => false
+  }
+  uwp_must(ok, "the new link's answer is held")
+}
+
+test "usageWorkload: replaced secondary station drops obsolete 200 and fetches fresh" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr2 = ch_st("st2")
+  let old = ChStation::new()
+  let fresh = ChStation::new()
+  let now_ms = rt.now()
+  let win = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win.from_ms, win.to_ms, win.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr2, "overview", "{\"id\":\"st2\",\"name\":\"Studio-2\",\"online\":true}", confirmed=Some(now_ms))
+  core.register_station_transport(addr2, old.transport(), workspace=ws)
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let mut n1 = 0
+  for i in 0..<old.asked.length() {
+    if old.asked[i].1.starts_with("/usage/workload?") { n1 += 1 }
+  }
+  uwp_must(n1 == 1, "old GET count " + n1.to_string())
+  core.unregister_station_transport(addr2)
+  core.register_station_transport(addr2, fresh.transport(), workspace=ws)
+  core.station_stream_opened(addr2, resumed=false)
+  let _ = rt.run_ready()
+  let mut n2 = 0
+  for i in 0..<fresh.asked.length() {
+    if fresh.asked[i].1.starts_with("/usage/workload?") { n2 += 1 }
+  }
+  let snap = uwp_workload_json(win.from_ms, win.to_ms, win.step_ms, 1234)
+  for i in 0..<old.asked.length() {
+    if !old.answered[i] && old.asked[i].1.starts_with("/usage/workload?") {
+      old.answer("GET", old.asked[i].1, 200, snap)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  let ram = core.get_station_workload(addr2, win.from_ms, win.to_ms, win.step_ms).is_some()
+  let disk = match store::get_station_doc(core.db, addr2, kind=kind7) {
+    sql::SqlResult::Ok(Some(row)) => row.json.contains("1234")
+    _ => false
+  }
+  sim.dispose()
+  uwp_must(
+    n2 == 1 && !ram && !disk,
+    "new GETs=" + n2.to_string() + " old in memory=" + (if ram { "yes" } else { "no" }) + " old on disk=" + (if disk { "yes" } else { "no" }),
+  )
+}
+
+test "usageWorkload: purge then restore keeps new inflight when obsolete 200 arrives" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.purge_workspace_memory(ws, [addr1])
+  core.sync.set_transport(st1.transport())
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  uwp_must(core.station_workloads_inflight.length() == 1, "setup after purge")
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  let left = core.station_workloads_inflight.length()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-late"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2 && left == 1, "purge left=" + left.to_string() + " got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: obsolete usage inflight on prior link never blocks new link workload" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":1,\"unsubscribe\":true}")
+  core.sync.set_transport(st1.transport())
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 1, "old usage got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: resumed stream after transport replacement refetches unlive window" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.sync.set_transport(st1.transport())
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "resumed got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: resumed stream after admitted cred epoch refetches unlive window" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.on_station_admitted_cred_epoch(addr1, 17L)
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "admission got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: healthy resumed stream on already-live window sends no extra GET" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 1, "healthy resumed expected 1 GET, got: " + n.to_string())
+}
+
+test "usageWorkload: SSE invalidates live so transport replacement resumed refetches" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  uwp_must(core.station_workloads_live.length() == 1, "live setup")
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  core.sync.set_transport(st1.transport())
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 3, "SSE then resumed got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE then transport replacement with old reply before resumed open still refetches" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  uwp_must(core.station_workloads_live.length() == 1, "live setup")
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  core.sync.set_transport(st1.transport())
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 3, "SSE then resumed old returns before open got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE then admitted cred epoch resumed refetches" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  uwp_must(core.station_workloads_live.length() == 1, "live setup")
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  core.on_station_admitted_cred_epoch(addr1, 17L)
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 3, "SSE then admission got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE deferred behind cold usage then link replaced resumed refetches" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  uwp_must(core.station_workloads_live.length() == 1, "live setup")
+  let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":1,\"unsubscribe\":true}")
+  let _ = rt.run_ready()
+  core.sync.set_transport(st1.transport())
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "SSE deferred then resumed got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE mid-flight keeps window unlive until followup finishes across resumed" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  core.sync.set_transport(st1.transport())
+  core.station_stream_opened(addr1, resumed=true)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 3, "SSE mid-flight got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE while hidden invalidates live so reopening 7d refetches without background fetch" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  uwp_must(core.station_workloads_live.length() == 1, "live setup")
+  let _ = core.handle_wire("{\"id\":2,\"unsubscribe\":true}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  let mut before_reopen = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { before_reopen += 1 }
+  }
+  uwp_must(before_reopen == 1, "no background GET while hidden: " + before_reopen.to_string())
+  let _ = core.handle_wire("{\"id\":4,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "hidden invalidation got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE while switched to 30d invalidates hidden 7d so switching back refetches" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  uwp_must(core.station_workloads_live.length() == 1, "live setup")
+  let _ = core.handle_wire("{\"id\":2,\"unsubscribe\":true}")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":3,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":30}}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":4,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 3, "hidden invalidation while other window shown got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE while hidden with inflight GET marks pending so reopen before identical 200 refetches" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":2,\"unsubscribe\":true}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":4,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "hidden event then reopen before identical reply got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: SSE while hidden with inflight GET marks pending so reopen before 503 refetches" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":2,\"unsubscribe\":true}")
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":4,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 503, "{}")
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "hidden event then reopen before failed reply got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: fresh open on same link without SSE lets inflight changed reply settle live in 1 GET" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 2000))
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 1, "fresh open same link changed response got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: fresh open on same link without SSE lets inflight identical reply settle live across resubscribe" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":2,\"unsubscribe\":true}")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":4,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 1, "fresh open same link identical response resubscribe got workload GETs: " + n.to_string())
+}
+
+test "usageWorkload: fresh open on same link followed by SSE refetches in 2 GETs" {
+  let rt = effect::Runtime::new()
+  rt.advance(1800000000)
+  let sim = SimAccountDb::new(rt)
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1, backing=Some(sim))
+  let ws = CH_WS
+  let addr1 = ch_st("st1")
+  let now_ms = rt.now()
+  let win7 = views::workload_window(7, None, now_ms, core.utc_offset_min, offset_at=core.utc_offset_at)
+  let kind7 = memory_doc_kind(workload_mem_key_cc(win7.from_ms, win7.to_ms, win7.step_ms))
+  let _ = store::upsert_station_doc(core.db, addr1, "overview", "{\"id\":\"st1\",\"name\":\"Studio-1\",\"online\":true}", confirmed=Some(now_ms))
+  let snap1 = uwp_workload_json(win7.from_ms, win7.to_ms, win7.step_ms, 1000)
+  let _ = store::upsert_station_doc(core.db, addr1, kind7, snap1, confirmed=Some(now_ms - 60000L))
+  core.live = true
+  let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + ws + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  core.station_stream_opened(addr1, resumed=false)
+  let _ = rt.run_ready()
+  let _ = core.events.apply_sse_batch([wire::Event::{ id: Some("wl-again"), name: "workload", data: "{}" }])
+  let _ = rt.run_ready()
+  for i in 0..<st1.asked.length() {
+    if !st1.answered[i] && st1.asked[i].1.starts_with("/usage/workload?") {
+      st1.answer("GET", st1.asked[i].1, 200, snap1)
+      break
+    }
+  }
+  let _ = rt.run_ready()
+  rt.advance(1000)
+  let _ = rt.run_ready()
+  let mut n = 0
+  for i in 0..<st1.asked.length() {
+    if st1.asked[i].1.starts_with("/usage/workload?") { n += 1 }
+  }
+  sim.dispose()
+  uwp_must(n == 2, "fresh open same link then SSE got workload GETs: " + n.to_string())
+}

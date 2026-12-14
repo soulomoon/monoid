@@ -29,8 +29,8 @@ function fixture() {
     get(target, prop) {
       if (prop === "prepare") {
         return (sql: string) => target.prepare(sql.replace(
-          "SELECT at, device, body FROM vault_asks WHERE ws = ?",
-          "SELECT at, device, body, ask_seen(device) AS seen FROM vault_asks WHERE ws = ?",
+          "SELECT at, device, signer, body FROM vault_ask_signers",
+          "SELECT at, device, signer, body, ask_seen(device) AS seen FROM vault_ask_signers",
         ));
       }
       const value = Reflect.get(target, prop, target);
@@ -70,19 +70,19 @@ function fixture() {
     const answer = await route.handle(request, []);
     return { status: answer.status, body: JSON.parse((answer.body as Buffer).toString()), inspected };
   };
-  return { db, vaults, state, myVaultId, myAsk, signAsk, read };
+  return { db, vaults, state, myVaultId, myAsk, signAsk, read, inspected: () => inspected };
 }
 
-test("GET /vault/asks scans only the viewer's vaults via vault_asks_vault_at index (at DESC, no temp sort) and ignores revoked devices", async () => {
+test("GET /vault/asks scans only the viewer's vaults via vault_ask_signers_vault_at index (at DESC, no temp sort) and ignores revoked devices", async () => {
   const f = fixture();
   try {
     assert.equal(askOk(f.state, f.myAsk), null);
     const plan = f.db.prepare(
-      "EXPLAIN QUERY PLAN SELECT body FROM vault_asks WHERE ws = ? AND vault = ? AND device IN (SELECT value FROM json_each(?)) ORDER BY at DESC, device ASC LIMIT ?",
+      "EXPLAIN QUERY PLAN SELECT body FROM vault_ask_signers WHERE ws = ? AND vault = ? AND device IN (SELECT value FROM json_each(?)) ORDER BY at DESC, device ASC, signer ASC LIMIT ?",
     ).all("ws", f.myVaultId, JSON.stringify([f.myAsk.device]), 64) as { detail: string }[];
     assert.ok(
-      plan.some((p) => p.detail.includes("USING INDEX vault_asks_vault_at")),
-      `expected vault_asks_vault_at index lookup: ${JSON.stringify(plan)}`,
+      plan.some((p) => p.detail.includes("USING INDEX vault_ask_signers_vault_at")),
+      `expected vault_ask_signers_vault_at index lookup: ${JSON.stringify(plan)}`,
     );
     assert.ok(!plan.some((p) => p.detail.includes("TEMP B-TREE")), `unexpected temp sort: ${JSON.stringify(plan)}`);
 
@@ -142,20 +142,35 @@ test("GET /vault/asks scans only the viewer's vaults via vault_asks_vault_at ind
       "bounded keyset cursor must advance past 68 stale rotated-key rows to find valid ask",
     );
 
-    // Split cursor queries must both seek on vault_asks_vault_at with 0 TEMP B-TREE (no rescan of earlier pages).
+    // A rejected row can be followed by another signer of the same device at the same time.
+    const tied = f.signAsk("tied", f.myAsk.device, 1000);
+    for (const key of ["a", "b", "c"]) f.vaults.putAsk({ ...tied, sig: { ...tied.sig, key } });
+    const before = f.inspected();
+    const page = f.vaults.asksForVaults(tied.ws, ["tied"], 1, { perVaultScan: 2, accept: (ask) => ask.sig.key === "b" });
+    assert.equal(page[0]?.sig.key, "b");
+    assert.equal(f.inspected() - before, 2);
+    assert.deepEqual(f.vaults.asksForVaults(tied.ws, ["tied"], 1, { perVaultScan: 2, accept: (ask) => ask.sig.key === "c" }), []);
+    assert.equal(f.inspected() - before, 4);
+
+    // All three cursor queries must seek on vault_ask_signers_vault_at with 0 TEMP B-TREE (no rescan of earlier pages).
+    const planSigner = f.db.prepare(
+      "EXPLAIN QUERY PLAN SELECT at, device, signer, body FROM vault_ask_signers INDEXED BY vault_ask_signers_vault_at WHERE ws = ? AND vault = ? AND at = ? AND device = ? AND signer > ? ORDER BY at DESC, device ASC, signer ASC LIMIT 64",
+    ).all(f.myAsk.ws, thirdVaultId, 9000, "e0", "k") as { detail: string }[];
+    assert.ok(planSigner.some((p) => p.detail.includes("USING INDEX vault_ask_signers_vault_at") && p.detail.includes("signer>?")), JSON.stringify(planSigner));
+    assert.ok(!planSigner.some((p) => p.detail.includes("TEMP B-TREE")));
     const planSame = f.db.prepare(
-      "EXPLAIN QUERY PLAN SELECT at, device, body FROM vault_asks INDEXED BY vault_asks_vault_at WHERE ws = ? AND vault = ? AND at = ? AND device > ? ORDER BY at DESC, device ASC LIMIT 64",
+      "EXPLAIN QUERY PLAN SELECT at, device, signer, body FROM vault_ask_signers INDEXED BY vault_ask_signers_vault_at WHERE ws = ? AND vault = ? AND at = ? AND device > ? ORDER BY at DESC, device ASC, signer ASC LIMIT 64",
     ).all(f.myAsk.ws, thirdVaultId, 9000, "e0") as { detail: string }[];
-    assert.ok(planSame.some((p) => p.detail.includes("USING INDEX vault_asks_vault_at") && p.detail.includes("at=?") && p.detail.includes("device>?")), `expected same-at index seek: ${JSON.stringify(planSame)}`);
+    assert.ok(planSame.some((p) => p.detail.includes("USING INDEX vault_ask_signers_vault_at") && p.detail.includes("at=?") && p.detail.includes("device>?")), `expected same-at index seek: ${JSON.stringify(planSame)}`);
     assert.ok(!planSame.some((p) => p.detail.includes("TEMP B-TREE")), `unexpected temp sort: ${JSON.stringify(planSame)}`);
     const planOlder = f.db.prepare(
-      "EXPLAIN QUERY PLAN SELECT at, device, body FROM vault_asks WHERE ws = ? AND vault = ? AND at < ? ORDER BY at DESC, device ASC LIMIT 64",
+      "EXPLAIN QUERY PLAN SELECT at, device, signer, body FROM vault_ask_signers WHERE ws = ? AND vault = ? AND at < ? ORDER BY at DESC, device ASC, signer ASC LIMIT 64",
     ).all(f.myAsk.ws, thirdVaultId, 9000) as { detail: string }[];
-    assert.ok(planOlder.some((p) => p.detail.includes("USING INDEX vault_asks_vault_at") && p.detail.includes("at<?")), `expected older-at index seek: ${JSON.stringify(planOlder)}`);
+    assert.ok(planOlder.some((p) => p.detail.includes("USING INDEX vault_ask_signers_vault_at") && p.detail.includes("at<?")), `expected older-at index seek: ${JSON.stringify(planOlder)}`);
     assert.ok(!planOlder.some((p) => p.detail.includes("TEMP B-TREE")), `unexpected temp sort: ${JSON.stringify(planOlder)}`);
 
     // Above 256 active devices (e.g. 300 active devices), batched PK probes must STILL ignore thousands of revoked
-    // historical asks (no cliff back to scanning revoked rows on vault_asks_vault_at).
+    // historical asks (no cliff back to scanning revoked rows on vault_ask_signers_vault_at).
     const bigVaultId = "v_01HZZZZZZZZZZZZZZZZZZZZZZ4";
     f.vaults.putVault({
       v: 1, ws: f.myAsk.ws, id: bigVaultId, seq: 0, owner: "alice", name: "Big", members: ["alice"], epoch: 0,
@@ -209,10 +224,10 @@ test("GET /vault/asks scans only the viewer's vaults via vault_asks_vault_at ind
   }
 });
 
-test("R6 P2-2 & P2-3: legacy vault_asks rotated signers do not consume scan budget, and retired signer updates legacy compat rows", async () => {
+test("Rotated signers do not consume the scan budget and colliding signers retain separate certificates and asks", async () => {
   const f = fixture();
   try {
-    // R6 P2-2: 257 active devices where the first 128 have legacy `vault_asks` rows from rotated-out signers MUST NOT
+    // 257 active devices where the first 128 have rows from rotated-out signers MUST NOT
     // consume the 128-row per-vault scan budget and hide device #257's active ask!
     const legVaultId = "v_01HZZZZZZZZZZZZZZZZZZZZZZ6";
     const legVault: Vault = {
@@ -233,9 +248,7 @@ test("R6 P2-2 & P2-3: legacy vault_asks rotated signers do not consume scan budg
           v: 1, ws: f.state.ws, vault: legVaultId, device: devId, box: f.myAsk.box, at: 9500 + i,
           sig: { key: oldSigner, alg: "Ed25519", sig: "00".repeat(64) },
         };
-        f.db.prepare(
-          "INSERT INTO vault_asks (ws, vault, device, box, at, body) VALUES (?, ?, ?, ?, ?, ?)",
-        ).run(f.state.ws, legVaultId, devId, staleAsk.box, staleAsk.at, JSON.stringify(staleAsk));
+        f.vaults.putAsk(staleAsk);
       }
     }
     const validDev257Ask = f.signAsk(legVaultId, activeDev257, 2500);
@@ -245,11 +258,9 @@ test("R6 P2-2 & P2-3: legacy vault_asks rotated signers do not consume scan budg
     assert.deepEqual(
       answerLeg.body.asks.filter((a: KeyAsk) => a.vault === legVaultId),
       [validDev257Ask],
-      "legacy vault_asks rows from rotated signers must be filtered before scan budget so device #257 is returned",
+      "rows from rotated signers must be filtered before scan budget so device #257 is returned",
     );
 
-    // R6 P2-3: Same-member key rotation (old signer K0 retired, new signer K1 active) updates legacy compat rows
-    // (`vault_boxes` & `vault_asks`), whereas an active two-member collision preserves the other active member's legacy row.
     const rotDev = `e${"1".repeat(63)}`;
     const k0 = `ed25519:${"a".repeat(64)}`;
     const k1 = `ed25519:${"b".repeat(64)}`;
@@ -257,28 +268,21 @@ test("R6 P2-2 & P2-3: legacy vault_asks rotated signers do not consume scan budg
     const certK0: BoxCert = { v: 1, ws: f.state.ws, device: rotDev, box: f.myAsk.box, at: 100, sig: { key: k0, alg: "Ed25519", sig: "00".repeat(64) } };
     const certK1: BoxCert = { v: 1, ws: f.state.ws, device: rotDev, box: f.myAsk.box, at: 200, sig: { key: k1, alg: "Ed25519", sig: "00".repeat(64) } };
     const certBob: BoxCert = { v: 1, ws: f.state.ws, device: rotDev, box: f.myAsk.box, at: 300, sig: { key: kBob, alg: "Ed25519", sig: "00".repeat(64) } };
-    assert.equal(f.vaults.putBoxIf(certK0, null, [k0]), true);
-    // K0 retired -> activeSigners = [k1]: legacy vault_boxes MUST advance to K1!
-    assert.equal(f.vaults.putBoxIf(certK1, null, [k1]), true);
-    const legacyBoxAfterRot = JSON.parse((f.db.prepare("SELECT body FROM vault_boxes WHERE ws = ? AND device = ?").get(f.state.ws, rotDev) as { body: string }).body) as BoxCert;
-    assert.equal(legacyBoxAfterRot.sig.key, k1, "retiring K0 must update legacy vault_boxes row to K1 for older station downgrade/handover");
-    // Now K1 AND K_bob are BOTH active -> Bob's write MUST keep K1 in legacy vault_boxes while isolating Bob in vault_box_signers!
-    assert.equal(f.vaults.putBoxIf(certBob, null, [k1, kBob]), true);
-    const legacyBoxAfterCollide = JSON.parse((f.db.prepare("SELECT body FROM vault_boxes WHERE ws = ? AND device = ?").get(f.state.ws, rotDev) as { body: string }).body) as BoxCert;
-    assert.equal(legacyBoxAfterCollide.sig.key, k1, "active cross-member collision must preserve existing active signer in legacy vault_boxes");
+    assert.equal(f.vaults.putBoxIf(certK0, null), true);
+    assert.equal(f.vaults.putBoxIf(certK1, null), true);
+    assert.equal(f.vaults.putBoxIf(certBob, null), true);
     assert.equal(f.vaults.boxSnapshot(f.state.ws, rotDev, kBob)?.value.sig.key, kBob, "Bob's cert stored in vault_box_signers");
 
+    assert.deepEqual(f.vaults.box(f.state.ws, rotDev, k1), certK1);
     const legVaultBody = f.vaults.vaultSnapshot(f.state.ws, legVaultId)!.body;
     const askK0: KeyAsk = { v: 1, ws: f.state.ws, vault: legVaultId, device: rotDev, box: f.myAsk.box, at: 100, sig: { key: k0, alg: "Ed25519", sig: "00".repeat(64) } };
     const askK1: KeyAsk = { v: 1, ws: f.state.ws, vault: legVaultId, device: rotDev, box: f.myAsk.box, at: 200, sig: { key: k1, alg: "Ed25519", sig: "00".repeat(64) } };
     const askBob: KeyAsk = { v: 1, ws: f.state.ws, vault: legVaultId, device: rotDev, box: f.myAsk.box, at: 300, sig: { key: kBob, alg: "Ed25519", sig: "00".repeat(64) } };
-    assert.equal(f.vaults.putAskIf(askK0, legVaultBody, null, [k0]), true);
-    assert.equal(f.vaults.putAskIf(askK1, legVaultBody, null, [k1]), true);
-    const legacyAskAfterRot = JSON.parse((f.db.prepare("SELECT body FROM vault_asks WHERE ws = ? AND vault = ? AND device = ?").get(f.state.ws, legVaultId, rotDev) as { body: string }).body) as KeyAsk;
-    assert.equal(legacyAskAfterRot.sig.key, k1, "retiring K0 must update legacy vault_asks row to K1");
-    assert.equal(f.vaults.putAskIf(askBob, legVaultBody, null, [k1, kBob]), true);
-    const legacyAskAfterCollide = JSON.parse((f.db.prepare("SELECT body FROM vault_asks WHERE ws = ? AND vault = ? AND device = ?").get(f.state.ws, legVaultId, rotDev) as { body: string }).body) as KeyAsk;
-    assert.equal(legacyAskAfterCollide.sig.key, k1, "active cross-member collision must preserve existing active signer in legacy vault_asks");
+    assert.equal(f.vaults.putAskIf(askK0, legVaultBody, null), true);
+    assert.equal(f.vaults.putAskIf(askK1, legVaultBody, null), true);
+    assert.equal(f.vaults.putAskIf(askBob, legVaultBody, null), true);
+    assert.deepEqual(f.vaults.askSnapshot(f.state.ws, legVaultId, rotDev, k1)?.value, askK1);
+    assert.deepEqual(f.vaults.askSnapshot(f.state.ws, legVaultId, rotDev, kBob)?.value, askBob);
   } finally {
     f.db.close();
   }

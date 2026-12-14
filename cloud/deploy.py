@@ -5,7 +5,7 @@ rename to still.fail, as do their Durable Objects, bucket and secrets: renaming 
   relay     stillfail-relay     the relay and its container (wrangler.relay.jsonc)
   web       stillfail-web       the web app, static (wrangler.web.jsonc): app.still.fail, the stable one
   web-beta  stillfail-web-beta  the same build on app.youdid.wtf, the test channel (wrangler.web-beta.jsonc)
-  admin     stillfail-admin     the admin's console, static (wrangler.admin.jsonc)
+  admin     stillfail-admin     the admin's console: its files and src/admin-web.ts (wrangler.admin.jsonc)
   preview   stillfail-preview   the preview host, static (wrangler.preview.jsonc)
   status    still-fail-status   still.fail/status, static (wrangler.status.jsonc)
 Each is deployed on its own: deploying the API drops no relay connection and serves no page. (And the official
@@ -33,8 +33,6 @@ else ~/stillfail-deploy:
   keys      <deploy>/keys.json, created on first run: session signing key, admin token and
             the Ed25519 key that signs station grants. Keep it; losing it logs everyone out and makes
             stations distrust new grants until they re-enroll.
-  posthog   <deploy>/posthog.json, {host, key}: PostHog's project key, built into the web app
-. Without it the web app is built without analytics.
   telemetry <deploy>/gcp-telemetry.json: the Google Cloud service account (its JSON key, with
             roles/telemetry.writer) that writes traces to Cloud Trace and logs to Cloud Logging in its project.
             Without it the cloud takes no traces.
@@ -43,6 +41,8 @@ else ~/stillfail-deploy:
   apple     <deploy>/apple.json, {"services_id", "team_id", "key_id", "private_key"}: Sign in with Apple
             (cloud/src/apple.ts). The Services ID's return URL is <origin>/v1/auth/apple/callback; private_key
             is the PEM of the team's Sign in with Apple key (.p8). Without it, no Apple sign-in.
+  l4es      <deploy>/l4es-oauth.json, {"client_id", "client_secret"}: the cloud's confidential OAuth client at L4ES
+            (workspaces connecting their compute, src/l4es.ts); without it, connecting L4ES says it is not set up.
   feedback  <deploy>/feedback-token: the token that reads the console's bug reports and marks their status, and
             nothing else (POST /v1/admin/feedback/list and /v1/admin/feedback/<id>/status, the team's feedback
             monitor's). Without it nobody reads or marks them so.
@@ -88,7 +88,6 @@ def deploy_dir() -> Path:
 
 DEPLOY = deploy_dir()
 KEYS = DEPLOY / "keys.json"
-POSTHOG = DEPLOY / "posthog.json"
 TELEMETRY = DEPLOY / "gcp-telemetry.json"
 # Push notifications: the VAPID key ({public, private, subject}), Firebase's service account
 # and the APNs key ({keyId, teamId, key, topic?}).
@@ -100,6 +99,7 @@ FCM_MORE = DEPLOY / "fcm-service-account-more.json"
 APNS_MORE = DEPLOY / "apns-more.json"
 REVIEW = DEPLOY / "review-accounts.json"
 APPLE = DEPLOY / "apple.json"
+L4ES_OAUTH = DEPLOY / "l4es-oauth.json"
 FEEDBACK = DEPLOY / "feedback-token"
 # One cloud answering as the other product too (src/guests.ts), once the secret both know is there (forward-secret):
 # the guests its CLOUDS entry lists, with their Google client (guest-google-oauth.json, as google-oauth.json is); for a
@@ -164,6 +164,8 @@ KEEP_BUILDS = 10
 CLOUDS = {
     "monoid": {
         "zones": {"still.fail": "monoid.build", "youdid.wtf": "monoid.zone"},
+        # Wrangler updates this application by name. The Relay namespace still belongs to its original application.
+        "container_names": {"stillfail-relay-relay": "ember-relay-relay"},
         # its name where still.fail's stands alone in the static sites' pages (client/i18n/brand.ts says it for the rest)
         "name": "monoid",
         # who runs it, where still.fail's legal pages say their operator (web/public's data-operator; website/build.mjs
@@ -251,6 +253,10 @@ def for_cloud(config: dict, cloud: str = CLOUD) -> dict:
     config = json.loads(rehost(json.dumps(config), cloud))
     if "routes" in config:
         config["routes"] = [r for r in config["routes"] if not dropped(json.dumps(r), cloud)]
+    container_names = CLOUDS[cloud].get("container_names", {})
+    for container in config.get("containers", []):
+        if container["name"] in container_names:
+            container["name"] = container_names[container["name"]]
     # (the vars that list hosts, comma-separated: PUBLIC_ORIGIN_ALIASES, ADMIN_ORIGIN_ALIASES, of the old ones alone)
     kept = {}
     for key, value in config.get("vars", {}).items():
@@ -298,7 +304,7 @@ def wrangler(*args, env=None, capture=False, input=None):
 
 # The API's secrets that are there only while something is (src/move.ts MOVING, src/guests.ts the rest): `secret bulk`
 # only adds and changes, so one this deploy does not give is taken away, else a cloud once MOVING stays so.
-SWITCHED = ("MOVING", "FORWARD_TO", "FORWARD_SECRET", "GUESTS", "CI_NATIVE_R2_SIGNER")
+SWITCHED = ("MOVING", "FORWARD_TO", "FORWARD_SECRET", "GUESTS", "CI_NATIVE_R2_SIGNER", "L4ES_CLIENT_ID", "L4ES_CLIENT_SECRET")
 
 
 def drop_unset(given: dict, local: Path, env) -> None:
@@ -457,6 +463,16 @@ def apple() -> dict:
         "APPLE_KEY_ID": data["key_id"].strip(),
         "APPLE_PRIVATE_KEY": data["private_key"],
     }
+
+
+def l4es() -> dict:
+    if not L4ES_OAUTH.exists():
+        print(f"note: {L4ES_OAUTH} is missing; workspaces cannot connect L4ES")
+        return {}
+    data = json.loads(L4ES_OAUTH.read_text())
+    if not isinstance(data, dict) or not all(isinstance(data.get(k), str) and data[k].strip() for k in ("client_id", "client_secret")):
+        sys.exit(f"{L4ES_OAUTH}: expected {{client_id, client_secret}}")
+    return {"L4ES_CLIENT_ID": data["client_id"].strip(), "L4ES_CLIENT_SECRET": data["client_secret"].strip()}
 
 
 def feedback() -> dict:
@@ -648,12 +664,12 @@ def main() -> None:
     if args.check:
         print("account", account_id())
         print("keys", "present" if KEYS.exists() else "will be created")
-        print("posthog", "present" if POSTHOG.exists() else "missing: the web app will have no analytics")
         print("telemetry", "present" if TELEMETRY.exists() else f"missing: no traces without {TELEMETRY}")
         print("vapid", "present" if VAPID.exists() else f"missing: no Web Push without {VAPID}")
         print("fcm", "present" if FCM.exists() else f"missing: no pushes to Android without {FCM}")
         print("apns", "present" if APNS.exists() else f"missing: no pushes to iOS without {APNS}")
         print("apple", "present" if APPLE.exists() else f"missing: no Sign in with Apple without {APPLE}")
+        print("l4es", "present" if L4ES_OAUTH.exists() else f"missing: no L4ES connections without {L4ES_OAUTH}")
         print("beta zone", beta_zone(), "active" if beta_ready(account_id()) else "not active: web-beta and site-beta will be skipped")
         return
 
@@ -671,10 +687,7 @@ def main() -> None:
             parts.insert(parts.index("admin"), "web")
             print("note: deploying web (app.still.fail) instead of web-beta", flush=True)
     if not args.skip_build and {"web", "web-beta", "admin", "preview"} & set(parts):
-        # web/vite.config.ts reads the key from the file STILLFAIL_POSTHOG names.
-        if not POSTHOG.exists():
-            print(f"note: no {POSTHOG}; building the web app without analytics")
-        env = {**os.environ, "STILLFAIL_POSTHOG": str(POSTHOG)} if POSTHOG.exists() else dict(os.environ)
+        env = dict(os.environ)
         if CLOUD:
             # What the builds read of still.fail's hosts themselves: the preview host the web app opens services on
             # (web/vite.config.ts).
@@ -706,7 +719,7 @@ def main() -> None:
     if ci_native_r2 and "api" in parts and not args.dry_run:
         ci_native_signer = ci_r2_signer(account, os.getenv("CLOUDFLARE_API_TOKEN", ""))
     secrets_of = {
-        "api": lambda: {**keys(), "GOOGLE_CLIENT_SECRET": web["client_secret"], **apple(), **telemetry(), **push(), **review(), **feedback(), **guests(),
+        "api": lambda: {**keys(), "GOOGLE_CLIENT_SECRET": web["client_secret"], **apple(), **l4es(), **telemetry(), **push(), **review(), **feedback(), **guests(),
                         **({CI_NATIVE_SECRET: ci_native_signer} if ci_native_signer else {})},
         # RELAY_TOKEN_KEYS: the grant key's public half, which relay tokens are signed with (grants.ts signRelayToken).
         "relay": lambda: {"ADMIN_TOKEN": keys()["ADMIN_TOKEN"], "RELAY_TOKEN_KEYS": json.loads(keys()["GRANT_SIGNING_JWK"])["x"]},

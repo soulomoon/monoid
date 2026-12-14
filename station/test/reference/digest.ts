@@ -3,7 +3,7 @@
 // made by the core's own function (client/core-ts/src/digest.ts): a row's JSON with its keys
 // sorted (a client may hold a row's fields in another order), hashed (cyrb53, 53 bits), in base 36.
 
-import { digest } from "../../../client/core-ts/src/digest.ts";
+import { digest } from "../../../shared/digest.ts";
 
 type Json = any;
 

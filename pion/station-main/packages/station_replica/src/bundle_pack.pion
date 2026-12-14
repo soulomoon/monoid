@@ -1,0 +1,151 @@
+// Supply a fresh salt from the host for each bundle. Wait for emit before the next load.
+import "crypto"
+
+pub struct BundleItem {
+  pub tier : String
+  pub expiry : String
+  pub session : String
+  pub hash : String
+  pub stored : Bool
+  pub raw_size : Int
+  pub load : () -> Result[Bytes, String]
+}
+
+pub struct PackedBundle {
+  pub bytes : Bytes
+  pub directory : BundleDirectory
+}
+
+struct BundleWriter {
+  key : Bytes
+  ctx : Sfb1Context
+  labels : Bytes
+  emit : (PackedBundle) -> Result[Unit, String]
+  new_salt : () -> Result[Bytes, String]
+  zstd_pack : (Bytes) -> Result[Bytes, String]
+  mut salt : Bytes
+  mut frames : Array[Bytes]
+  mut records : Array[Bytes]
+  mut size : Int
+  mut total : Int
+  mut count : Int
+}
+
+fn BundleWriter::flush(self : BundleWriter) -> Result[Unit, String] {
+  let n = self.frames.length()
+  if n == 0 { return Ok(()) }
+  let plain = concat_bytes([self.labels, concat_bytes(self.records)])
+  let toc = seal_frame(self.key, self.salt, self.ctx, n, plain, true)?
+  let tail = toc.length() + bundle_pointer
+  if self.size + tail >= bundle_limit || tail > bundle_toc_max { return Err(bad_bundle) }
+  let descriptor = BundleRef::{ id: crypto::sha256_hex(toc), size: self.size + tail, toc_bytes: Some(tail) }
+  let dir = bundle_directory(descriptor, self.salt, n, plain)?
+  let parts : Array[Bytes] = ["SFB1".to_bytes(), self.salt]
+  for sealed in self.frames { parts.push(sealed) }
+  parts.push(toc)
+  parts.push("SBT1".to_bytes())
+  parts.push(u32_be_bytes(toc.length()))
+  parts.push(u32_be_bytes(n))
+  parts.push(self.salt)
+  self.frames = []
+  self.records = []
+  self.size = sfb1_header_len
+  self.total = 0
+  self.count = 0
+  (self.emit)(PackedBundle::{ bytes: concat_bytes(parts), directory: dir })
+}
+
+fn BundleWriter::append(self : BundleWriter, batch : Array[BundleItem]) -> Result[Unit, String] {
+  if batch.length() == 0 { return Ok(()) }
+  if self.size >= bundle_target || self.count + batch.length() > bundle_count_max ||
+  self.total + bundle_frame_max > bundle_plain_max {
+    self.flush()?
+  }
+  if self.frames.length() == 0 {
+    self.salt = (self.new_salt)()?
+    if self.salt.length() != sfb1_salt_len { return Err(bad_bundle) }
+  }
+  let stored = batch[0].stored
+  let parts : Array[Bytes] = []
+  let rows : Array[Bytes] = []
+  for item in batch {
+    let data = (item.load)()?
+    if data.length() > bundle_frame_max || (!stored && data.length() != item.raw_size) ||
+    crypto::sha256_hex(data) != item.hash { return Err(bad_bundle) }
+    parts.push(data)
+    rows.push(match crypto::hex_to_bytes(item.hash) { Some(b) => b; None => return Err(bad_bundle) })
+    rows.push(u32_be_bytes(data.length()))
+    self.total += data.length()
+  }
+  let body = if stored { parts[0] } else { (self.zstd_pack)(concat_bytes(parts))? }
+  if body.length() > bundle_frame_max { return Err(bad_bundle) }
+  let sealed = seal_frame(self.key, self.salt, self.ctx, self.frames.length(), body, false)?
+  let flag = Bytes::new(1)
+  flag[0] = (if stored { 1 } else { 0 }).to_byte()
+  self.records.push(concat_bytes([flag, u32_be_bytes(sealed.length()), u32_be_bytes(batch.length()), concat_bytes(rows)]))
+  self.frames.push(sealed)
+  self.size += sealed.length()
+  self.count += batch.length()
+  Ok(())
+}
+
+pub fn pack_bundles(
+  key : Bytes, ctx : Sfb1Context, items : Array[BundleItem],
+  emit : (PackedBundle) -> Result[Unit, String], new_salt : () -> Result[Bytes, String],
+  zstd_pack : (Bytes) -> Result[Bytes, String],
+) -> Result[Unit, String] {
+  if key.length() != 32 { return Err(bad_bundle) }
+  let groups : Map[String, Map[String, Array[BundleItem]]] = Map::new()
+  for item in items {
+    let _ = bundle_labels(item.tier, item.expiry)?
+    if !bundle_eligible(item.raw_size) || !is_hex64(item.hash) { return Err(bad_bundle) }
+    let name = item.tier + "\n" + item.expiry
+    let group = match groups.get(name) {
+      Some(g) => g
+      None => {
+        let g : Map[String, Array[BundleItem]] = Map::new()
+        groups.set(name, g)
+        g
+      }
+    }
+    match group.get(item.session) {
+      None => group.set(item.session, [item])
+      Some(xs) => xs.push(item)
+    }
+  }
+  for name in sort_strings(groups.keys()) {
+    let group = match groups.get(name) { Some(g) => g; None => return Err(bad_bundle) }
+    let sessions = sort_strings(group.keys())
+    let first = match group.get(sessions[0]) { Some(xs) => xs[0]; None => return Err(bad_bundle) }
+    let writer = BundleWriter::{
+      key: key, ctx: ctx, labels: bundle_labels(first.tier, first.expiry)?,
+      emit: emit, new_salt: new_salt, zstd_pack: zstd_pack, salt: Bytes::new(0),
+      frames: [], records: [], size: sfb1_header_len, total: 0, count: 0,
+    }
+    let seen : Map[String, Bool] = Map::new()
+    let mut batch : Array[BundleItem] = []
+    let mut pending = 0
+    for session in sessions {
+      let xs = match group.get(session) { Some(xs) => xs; None => return Err(bad_bundle) }
+      for item in xs {
+        let logical = bundle_logical(item.hash, item.stored)
+        if seen.get(logical) is Some(true) { continue }
+        seen.set(logical, true)
+        if item.stored {
+          writer.append([item])?
+          continue
+        }
+        if pending + item.raw_size > bundle_item_max || pending >= bundle_item_max / 2 || batch.length() == bundle_count_max {
+          writer.append(batch)?
+          batch = []
+          pending = 0
+        }
+        batch.push(item)
+        pending += item.raw_size
+      }
+    }
+    writer.append(batch)?
+    writer.flush()?
+  }
+  Ok(())
+}

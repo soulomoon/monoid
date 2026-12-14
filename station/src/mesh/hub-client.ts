@@ -396,6 +396,9 @@ export class HubClient {
   };
   /// The workspaces said in the last hello (the hub fans out to this station each of them alone).
   #said = "";
+  /// The workspaces the current socket was dialed to say, compared until its hello is sent (`#said` is still the last
+  /// socket's then); null once sent, from when what the hello really said (`#said`) decides.
+  #dialed: string | null = null;
   #inbox: InboxHandler | null = null;
   #ask: AskHandler | null = null;
   #streams = false;
@@ -538,7 +541,7 @@ export class HubClient {
   /// said, the hub is told by connecting again as a later epoch (a hello is the only frame that says them).
   /// Returns true when the carried workspace set actually changed.
   workspacesChanged(): boolean {
-    if (this.#stopped || this.#socket === null || wordOf(this.#opts.workspaces()) === this.#said) return false;
+    if (this.#stopped || this.#socket === null || wordOf(this.#opts.workspaces()) === (this.#dialed ?? this.#said)) return false;
     log.info("hub", "this station's workspaces changed; connecting again to say them", {});
     this.#cachedToken = null;
     this.nextEpoch();
@@ -556,6 +559,7 @@ export class HubClient {
   #open(): void {
     if (this.#stopped || this.#socket !== null) return;
     this.counts.dials++;
+    this.#dialed = wordOf(this.#opts.workspaces());
     let me: HubSocket | null = null;
     const ws = this.#dial(this.url, {
       open: () => {
@@ -585,6 +589,7 @@ export class HubClient {
       const latest = this.#opts.workspaces();
       const sendWs = tokenWorkspaces ? latest.filter((w) => tokenWorkspaces.has(w)) : latest;
       this.#said = wordOf(sendWs);
+      this.#dialed = null;
       const msg = hubHelloSignMessage(nonce, this.station, this.#cursor.epoch, sendWs);
       this.#write({
         type: "hello", protocol: HUB_PROTOCOL, role: "station", station: this.station, workspaces: sendWs, mode: this.mode,

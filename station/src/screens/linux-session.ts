@@ -24,6 +24,9 @@ export function graphicalSession(id: string, uid: number, text: string): Session
   return { id, uid, type: properties.Type, active: properties.Active === "yes", remote: properties.Remote === "yes", display: properties.Display || undefined };
 }
 
+/// One `--property=` per name: loginctl prints nothing for the comma-separated form (seen on systemd 257).
+const LOGIN_PROPERTIES = ["User", "Type", "Class", "Active", "Remote", "Display"];
+
 /// The program environment selected by logind. The caller can still use an explicitly started Xvfb or a host without
 /// logind: in either case a lack of an active graphical session leaves its inherited environment intact.
 export async function desktopEnvironment(base: NodeJS.ProcessEnv = process.env): Promise<NodeJS.ProcessEnv> {
@@ -37,7 +40,7 @@ export async function desktopEnvironment(base: NodeJS.ProcessEnv = process.env):
     }).slice(0, 20);
     const sessions = (await Promise.all(ids.map(async (id) => {
       try {
-        const result = await run("loginctl", ["show-session", id, "--no-pager", "--property=User,Type,Class,Active,Remote,Display"], { env: base, timeout: 2_000 });
+        const result = await run("loginctl", ["show-session", id, "--no-pager", ...LOGIN_PROPERTIES.map((name) => `--property=${name}`)], { env: base, timeout: 2_000 });
         return graphicalSession(id, uid, result.stdout);
       } catch { return null; }
     }))).filter((session): session is Session => session !== null && session.active);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CoreClient, CoreError, WAKE_ANSWER_MS, type Channel, type Opener } from "../web/src/core/client.ts";
+import { connectCore, CoreClient, CoreError, WAKE_ANSWER_MS, type Channel, type Opener } from "../web/src/core/client.ts";
 
 /** A worker stand-in: records what the client posts and answers on demand. */
 class FakeWorkers {
@@ -267,6 +267,31 @@ test("pre-handshake protected calls queue and get signed on handshake snapshot; 
   assert.deepEqual(await keptCall, { done: true });
 });
 
+test("queued protected calls: a cancel drops only its own, the rest go in the order asked, once", async () => {
+  const workers = new FakeWorkers({ autoHandshake: false });
+  const client = workers.client();
+  const acs = Array.from({ length: 5 }, () => new AbortController());
+  const calls = acs.map((ac, i) => client.call("station.request", { station: "ws1/s1", method: "POST", path: `/p${i}` }, undefined, ac.signal));
+  acs[1]!.abort();
+  acs[3]!.abort();
+  acs[3]!.abort();
+  for (const i of [1, 3]) await assert.rejects(calls[i]!, (e: unknown) => e instanceof CoreError && e.code === "cancelled");
+  assert.deepEqual(workers.last.sent, []);
+  workers.last.handshake({ conn: 3, global: 1, scopes: { ws1: 2 } });
+  const sentPaths = () => workers.last.sent.map((m) => ((m as { params: { path: string } }).params).path);
+  assert.deepEqual(sentPaths(), ["/p0", "/p2", "/p4"]);
+  // Another snapshot on the same connection sends nothing queued again.
+  workers.last.handshake({ conn: 3, global: 1, scopes: { ws1: 2 } });
+  assert.deepEqual(sentPaths(), ["/p0", "/p2", "/p4"]);
+  // Cancelling one already sent tells the core instead.
+  acs[2]!.abort();
+  assert.deepEqual(workers.last.sent.at(-1), { id: 3, cancel: true });
+  for (const [i, id] of [[0, 1], [4, 5]] as const) {
+    workers.last.replyRaw({ id, conn: 3, authGen: 2, ok: { i } });
+    assert.deepEqual(await calls[i]!, { i });
+  }
+});
+
 test("reconnect / bfcache recovery rejects old-page protected writes as auth_stale while allowing auth.complete", async () => {
   const workers = new FakeWorkers({ autoHandshake: false });
   const client = new CoreClient(workers.opener, { schedule: (_ms, run) => run(), endWithPage: true });
@@ -472,4 +497,89 @@ test("suspended endWithPage client ignores pending retry timers and detaches Abo
 
   assert.equal(added, 2);
   assert.equal(removed, 2, "settled calls must remove their abort listeners");
+});
+
+test("connectCore cannot wake or retry a dedicated worker before the page is back", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = new EventTarget();
+  const doc = Object.assign(new EventTarget(), { visibilityState: "visible", hasFocus: () => true });
+  const workers: TabWorker[] = [];
+  class TabWorker {
+    sent: { call?: string; subscribe?: unknown; bye?: boolean }[] = [];
+    closed = false;
+    onmessage: ((e: { data: unknown }) => void) | null = null;
+    onerror: ((e: { message: string }) => void) | null = null;
+    constructor() { workers.push(this); }
+    terminate() { this.closed = true; }
+    postMessage(message: TabWorker["sent"][number]) { this.sent.push(message); }
+  }
+  for (const [name, value] of Object.entries({ Worker: TabWorker, document: doc, addEventListener: page.addEventListener.bind(page) })) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (old) Object.defineProperty(globalThis, name, old);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  }
+  const client = connectCore();
+  t.after(() => client.close());
+  const visibility = (state: string) => {
+    doc.visibilityState = state;
+    doc.dispatchEvent(new Event("visibilitychange"));
+  };
+  client.subscribe({ topic: "accounts" }, () => {}, () => {});
+  const pending = client.call("auth.complete", { query: "?code=x" });
+  void pending.catch(() => {});
+  const first = workers[0]!;
+  const lateError = first.onerror!;
+  const lateMessage = first.onmessage!;
+  first.onmessage!({ data: { id: 0, auth: { conn: 1, global: 1, aggregate: 1, vaultGlobal: 1, scopes: {}, vaults: {} } } });
+  visibility("hidden");
+  page.dispatchEvent(new Event("blur"));
+  visibility("visible");
+  assert.equal(first.closed, false);
+  assert.ok(first.sent.some((m) => m.call === "client.wake"));
+  visibility("hidden");
+  doc.dispatchEvent(new Event("freeze"));
+  assert.equal(first.closed, true);
+  assert.equal(first.onmessage, null);
+  assert.ok(!first.sent.some((m) => m.bye));
+  client.wake(100);
+  t.mock.timers.tick(WAKE_ANSWER_MS);
+  assert.equal(workers.length, 1);
+  page.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+  visibility("visible");
+  doc.dispatchEvent(new Event("resume"));
+  assert.equal(workers.length, 1);
+  page.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  await assert.rejects(pending, { code: "core_restarted" });
+  lateError({ message: "late" });
+  lateMessage({ data: { rejoin: true } });
+  page.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  assert.equal(workers.length, 2);
+  const second = workers[1]!;
+  assert.equal(second.closed, false);
+  assert.equal(second.sent.filter((m) => m.subscribe).length, 1);
+  assert.equal(second.sent.filter((m) => m.call === "client.focus").length, 1);
+  assert.equal(second.sent.filter((m) => m.call === "client.wake").length, 1);
+  assert.ok(!second.sent.some((m) => m.call === "auth.complete"));
+  second.onerror!({ message: "failed" });
+  doc.dispatchEvent(new Event("freeze"));
+  t.mock.timers.tick(1000);
+  assert.equal(workers.length, 2);
+  doc.dispatchEvent(new Event("resume"));
+  assert.equal(workers.length, 3);
+  visibility("hidden");
+  page.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+  doc.dispatchEvent(new Event("freeze"));
+  page.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  visibility("visible");
+  assert.equal(workers.length, 3);
+  doc.dispatchEvent(new Event("resume"));
+  assert.equal(workers.length, 4);
+  assert.equal(workers[3]!.sent.filter((m) => m.call === "client.wake").length, 1);
+  doc.dispatchEvent(new Event("freeze"));
+  client.close();
+  doc.dispatchEvent(new Event("resume"));
+  assert.equal(workers.length, 4);
 });

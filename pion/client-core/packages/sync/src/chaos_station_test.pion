@@ -1,0 +1,426 @@
+// The station the chaos tests of this package run the real ClientCore against: it persists messages by idempotency key,
+// answers a message's POSTs as its script says (written, its connection gone first, refused with 5xx, written with its
+// answer lost), answers everything else and tells every event `lag` ms late, drops its `/events` stream when told and
+// replays from `since=` on reconnect (or not, `resumes`). Every choice it makes is its script's, set by the test's
+// steps: nothing is drawn as it answers, so a run of steps cut short still means what it said
+// (`prop::check_commands`).
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+
+fn chaos_find(s : String, sub : String) -> Option[Int] {
+  let n = s.length()
+  let m = sub.length()
+  let mut i = 0
+  while i + m <= n {
+    if s.slice(i, i + m) == sub {
+      return Some(i)
+    }
+    i += 1
+  }
+  None
+}
+
+let CHAOS_STATS : Array[Int] = [0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The fate of write `key`'s next try, counted: its script's, else the station's default.
+fn ChaosStation::fate(self : ChaosStation, key : String) -> ChaosFate {
+  let i = self.tries.get(key).unwrap_or(0)
+  self.tries.set(key, i + 1)
+  match self.fates.get(key) {
+    Some(fs) if i < fs.length() => fs[i]
+    _ => self.default_fate
+  }
+}
+
+struct ChaosEvent {
+  eid : Int
+  raw : String
+}
+
+/// What the station does with one try of a write (a message's POST, a file part, a chat made): written and answered,
+/// its connection gone before it was read, refused (5xx, where nothing was written yet), or written with its answer lost.
+enum ChaosFate {
+  Ok
+  Drop
+  Refuse
+  Lost
+}
+
+fn chaos_fate_show(f : ChaosFate) -> String {
+  match f {
+    ChaosFate::Ok => "ChaosFate::Ok"
+    ChaosFate::Drop => "ChaosFate::Drop"
+    ChaosFate::Refuse => "ChaosFate::Refuse"
+    ChaosFate::Lost => "ChaosFate::Lost"
+  }
+}
+
+fn chaos_fates_show(fs : Array[ChaosFate]) -> String {
+  let out : Array[String] = []
+  for f in fs { out.push(chaos_fate_show(f)) }
+  "[" + out.join(", ") + "]"
+}
+
+/// `n` tries' fates drawn as the station once drew them for each try (`drop`, `refuse`, `lost` in percent), for a
+/// generator: a step carries them.
+fn chaos_fates_drawn(rng : prop::Rng, n : Int, drop : Int, refuse : Int, lost : Int) -> Array[ChaosFate] {
+  let out : Array[ChaosFate] = []
+  for _ in 0..<n {
+    let roll = rng.below(100)
+    out.push(if roll < drop { ChaosFate::Drop } else if roll < drop + refuse { ChaosFate::Refuse } else if roll < drop + refuse + lost { ChaosFate::Lost } else { ChaosFate::Ok })
+  }
+  out
+}
+
+/// Simpler fates: the last try gone, each try written.
+fn chaos_fates_simpler(fs : Array[ChaosFate]) -> Array[Array[ChaosFate]] {
+  if fs.length() == 0 { return [] }
+  let fewer : Array[ChaosFate] = []
+  for i in 0..<(fs.length() - 1) { fewer.push(fs[i]) }
+  let out = [fewer]
+  for i in 0..<fs.length() {
+    if fs[i] != ChaosFate::Ok {
+      let ok = fs.copy()
+      ok[i] = ChaosFate::Ok
+      out.push(ok)
+    }
+  }
+  out
+}
+
+impl Eq for ChaosFate {
+  fn equal(a : ChaosFate, b : ChaosFate) -> Bool {
+    chaos_fate_show(a) == chaos_fate_show(b)
+  }
+}
+
+struct ChaosStation {
+  mut rt : effect::Runtime
+  mut ws : String
+  mut offline : Bool
+  // what each write (by its key: a message's client key, a file's name) meets at each try, and its tries so far:
+  // a try past its fates is written
+  fates : Map[String, Array[ChaosFate]]
+  tries : Map[String, Int]
+  // what a try meets past its script (a fixed case's station that refuses everything)
+  mut default_fate : ChaosFate
+  // how long each answer and each event takes now, and whether a stream opened from `since=` resumes there
+  mut lag : Int
+  mut resumes : Bool
+  // the server's transcript: per thread, (n, clientKey)
+  entries : Map[Int, Array[(Int, String)]]
+  keys : Map[String, Int]
+  answered_500 : Map[String, Bool]
+  log : Array[ChaosEvent]
+  mut next_eid : Int
+  mut conn : Int
+  mut chunk : Option[(Bytes) -> Unit]
+  mut done : Option[effect::Deferred[Unit]]
+  mut deliver_at : Int64
+  posts : Array[String]
+  reqs : Array[String]
+}
+
+fn chaos_new(rt : effect::Runtime) -> ChaosStation {
+  ChaosStation::{
+    rt: rt,
+    ws: "ws-1",
+    offline: false,
+    fates: Map::new(),
+    tries: Map::new(),
+    default_fate: ChaosFate::Ok,
+    lag: 1,
+    resumes: true,
+    entries: Map::new(),
+    keys: Map::new(),
+    answered_500: Map::new(),
+    log: [],
+    next_eid: 1,
+    conn: 0,
+    chunk: None,
+    done: None,
+    deliver_at: 0L,
+    posts: [],
+    reqs: [],
+  }
+}
+
+fn chaos_reply(_st : ChaosStation, delay : Int, ex : effect::Exit[HttpReply], k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+  effect::sleep_k(delay, fn(sex : effect::Exit[Unit]) -> Unit {
+    match sex {
+      effect::Exit::Succeeded(_) => k(ex)
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+    }
+  })
+}
+
+/// Written at `delay / 2`, answered (`ex` of its n) at `delay`.
+fn chaos_persist_then(st : ChaosStation, delay : Int, th : Int, ck : String, ex : (Int) -> effect::Exit[HttpReply], k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+  effect::sleep_k(delay / 2, fn(sex : effect::Exit[Unit]) -> Unit {
+    match sex {
+      effect::Exit::Succeeded(_) => {
+        let n = chaos_persist(st, th, ck)
+        chaos_reply(st, delay - delay / 2, ex(n), k)
+      }
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+    }
+  })
+}
+
+fn chaos_ok(body : String) -> effect::Exit[HttpReply] {
+  effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: body.to_bytes() })
+}
+
+fn chaos_entry_json(th : Int, n : Int, ck : String) -> String {
+  if ck.length() == 0 {
+    return "{\"thread\":" + th.to_string() + ",\"n\":" + n.to_string() + ",\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"agent-1\",\"text\":\"e" + n.to_string() + "\",\"at\":" + (1700000000000L + n.to_int64() * 1000L).to_string() + "}"
+  }
+  "{\"thread\":" + th.to_string() + ",\"n\":" + n.to_string() + ",\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"alice@example.com\",\"text\":\"m " + ck + "\",\"clientKey\":\"" + ck + "\",\"at\":1000}"
+}
+
+/// Deliver one logged event on the current connection, in order after those before it.
+fn chaos_emit(st : ChaosStation, ev : ChaosEvent, delay : Int) -> Unit {
+  let conn = st.conn
+  let want = st.rt.now() + delay.to_int64()
+  st.deliver_at = if st.deliver_at > want { st.deliver_at } else { want }
+  let wait = (st.deliver_at - st.rt.now()).to_int()
+  st.rt.after(wait, fn() -> Unit {
+    if st.conn != conn {
+      return
+    }
+    match st.chunk {
+      Some(cb) => cb(("id: ev-" + ev.eid.to_string() + "\nevent: thread\ndata: " + ev.raw + "\n\n").to_bytes())
+      None => ()
+    }
+  })
+}
+
+fn chaos_persist(st : ChaosStation, th : Int, ck : String) -> Int {
+  if ck.length() > 0 {
+    match st.keys.get(ck) {
+      Some(n) => return n
+      None => ()
+    }
+  }
+  let arr = match st.entries.get(th) {
+    Some(a) => a
+    None => {
+      let a : Array[(Int, String)] = []
+      st.entries.set(th, a)
+      a
+    }
+  }
+  let n = arr.length() + 1
+  arr.push((n, ck))
+  if ck.length() > 0 {
+    st.keys.set(ck, n)
+  }
+  let ev = ChaosEvent::{
+    eid: st.next_eid,
+    raw: "{\"workspace\":\"" + st.ws + "\",\"id\":" + th.to_string() + ",\"entries\":[" + chaos_entry_json(th, n, ck) + "]}",
+  }
+  st.next_eid += 1
+  st.log.push(ev)
+  if st.chunk.is_some() {
+    chaos_emit(st, ev, st.lag)
+  }
+  n
+}
+
+fn chaos_drop_stream(st : ChaosStation) -> Unit {
+  let d = st.done
+  st.conn += 1
+  st.chunk = None
+  st.done = None
+  match d {
+    Some(dd) => {
+      let _ = dd.fail(effect::EffectError::Custom("network cut"))
+    }
+    None => ()
+  }
+}
+
+fn chaos_query_int(path : String, name : String) -> Option[Int] {
+  let key = name + "="
+  match chaos_find(path, key) {
+    Some(i) => {
+      let rest = path.slice(i + key.length(), path.length())
+      let end = match chaos_find(rest, "&") { Some(j) => j; None => rest.length() }
+      match base_codec::parse_int64_str(rest.slice(0, end)) {
+        Some(v) => Some(v.to_int())
+        None => None
+      }
+    }
+    None => None
+  }
+}
+
+fn chaos_thread_page(st : ChaosStation, path : String) -> String {
+  let mid = path.slice(9, path.length())
+  let end = match chaos_find(mid, "/") { Some(j) => j; None => mid.length() }
+  let th = match base_codec::parse_int64_str(mid.slice(0, end)) { Some(v) => v.to_int(); None => 0 }
+  let all = match st.entries.get(th) { Some(a) => a; None => [] }
+  let limit = chaos_query_int(path, "limit").unwrap_or(1000000)
+  let after = chaos_query_int(path, "after")
+  let has_from = chaos_query_int(path, "from").is_some()
+  let before = match chaos_query_int(path, "before") {
+    Some(b) => Some(b)
+    // (`?limit=` alone: the latest page)
+    None => if !has_from && after.is_none() && chaos_query_int(path, "limit").is_some() { Some(all.length() + 1) } else { None }
+  }
+  let from = match after { Some(a) => a + 1; None => chaos_query_int(path, "from").unwrap_or(1) }
+  let to = chaos_query_int(path, "to").unwrap_or(1000000)
+  let picked : Array[String] = []
+  match before {
+    Some(b) => {
+      let mut i = all.length() - 1
+      let rev : Array[String] = []
+      while i >= 0 && rev.length() < limit {
+        if all[i].0 < b {
+          rev.push(chaos_entry_json(th, all[i].0, all[i].1))
+        }
+        i -= 1
+      }
+      let mut j = rev.length() - 1
+      while j >= 0 {
+        picked.push(rev[j])
+        j -= 1
+      }
+    }
+    None => {
+      for e in all {
+        if e.0 >= from && e.0 <= to && picked.length() < limit {
+          picked.push(chaos_entry_json(th, e.0, e.1))
+        }
+      }
+    }
+  }
+  let sb = StringBuilder::new()
+  sb.write_string("{\"last\":" + all.length().to_string() + ",\"entries\":[")
+  for i in 0..<picked.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(picked[i])
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+fn chaos_transport(st : ChaosStation) -> StationTransport {
+  StationTransport::{
+    request_k: fn(m : String, path : String, _h : Array[(String, String)], body : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      st.reqs.push(m + " " + path)
+      let delay = st.lag
+      if st.offline {
+        chaos_reply(st, delay, effect::Exit::Failed(effect::EffectError::Custom("offline")), k)
+        return
+      }
+      if m == "POST" && path.starts_with("/threads/") && path.ends_with("/messages") {
+        let th = match base_codec::parse_int64_str(path.slice(9, path.length() - 9)) { Some(v) => v.to_int(); None => 0 }
+        let ck = match base_codec::json_parse(bytes_to_str(body)) {
+          base_codec::JsonParseResult::Ok(j) => match base_codec::json_get(j, "clientKey") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+          _ => ""
+        }
+        st.posts.push(ck)
+        CHAOS_STATS[0] += 1
+        let fate = st.fate(ck)
+        if fate == ChaosFate::Drop {
+          // the connection goes before the station read it
+          CHAOS_STATS[1] += 1
+          chaos_reply(st, delay, effect::Exit::Failed(effect::EffectError::Custom("reset")), k)
+        } else if fate == ChaosFate::Refuse && st.keys.get(ck).is_none() {
+          st.answered_500.set(ck, true)
+          CHAOS_STATS[2] += 1
+          chaos_reply(st, delay, effect::Exit::Succeeded(HttpReply::{ status: 500, headers: [], body: "{\"error\":\"boom\"}".to_bytes() }), k)
+        } else if fate == ChaosFate::Lost {
+          // written, its answer lost on the way back
+          CHAOS_STATS[3] += 1
+          chaos_persist_then(st, delay, th, ck, fn(_n : Int) -> effect::Exit[HttpReply] { effect::Exit::Failed(effect::EffectError::Custom("timeout")) }, k)
+        } else {
+          chaos_persist_then(st, delay, th, ck, fn(n : Int) -> effect::Exit[HttpReply] { chaos_ok("{\"n\":" + n.to_string() + "}") }, k)
+        }
+        return
+      }
+      if m == "GET" && path.starts_with("/threads/") && path.contains("/entries") {
+        chaos_reply(st, delay, chaos_ok(chaos_thread_page(st, path)), k)
+        return
+      }
+      if m == "GET" && path == "/chats?shared=1" {
+        chaos_reply(st, delay, chaos_ok("{\"chats\":[],\"entries\":[]}"), k)
+        return
+      }
+      if m == "GET" && path.starts_with("/chats?marks=1") {
+        chaos_reply(st, delay, chaos_ok("{\"reads\":{},\"pins\":{},\"kept\":[],\"hidden\":[],\"muted\":[],\"dismissed\":[],\"selves\":[]}"), k)
+        return
+      }
+      if m == "GET" && (path == "/lock" || path.starts_with("/lock?")) {
+        chaos_reply(st, delay, effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{}".to_bytes() }), k)
+        return
+      }
+      chaos_reply(st, delay, chaos_ok("{}"), k)
+    },
+    stream_k: fn(path : String, _h : Array[(String, String)], on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      st.reqs.push("SSE " + path)
+      if st.offline {
+        effect::sleep_k(10, fn(_s : effect::Exit[Unit]) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("offline"))) })
+        return
+      }
+      st.conn += 1
+      CHAOS_STATS[5] += 1
+      let conn = st.conn
+      let done : effect::Deferred[Unit] = effect::Deferred::new()
+      st.chunk = Some(on_chunk)
+      st.done = Some(done)
+      st.deliver_at = st.rt.now()
+      let since = match chaos_find(path, "since=ev-") {
+        Some(i) => {
+          let rest = path.slice(i + 9, path.length())
+          let end = match chaos_find(rest, "&") { Some(j) => j; None => rest.length() }
+          match base_codec::parse_int64_str(rest.slice(0, end)) { Some(v) => v.to_int(); None => 0 }
+        }
+        None => 0
+      }
+      st.rt.after(5, fn() -> Unit {
+        if st.conn != conn {
+          return
+        }
+        on_chunk(": connected\n\n".to_bytes())
+        for ev in st.log {
+          if ev.eid > since {
+            chaos_emit(st, ev, 0)
+          }
+        }
+      })
+      done.wait_k(fn(dex : effect::Exit[Unit]) -> Unit { k(dex) })
+    },
+  }
+}
+
+fn chaos_kept_entries(sim : SimAccountDb, th : Int) -> Array[(Int, String)] {
+  match sim.entries.get("st1 " + th.to_string()) {
+    Some(a) => a
+    None => []
+  }
+}
+
+fn chaos_outbox_items(db : sql::Sql, th : Int) -> Array[base_codec::Json] {
+  match store::get_outbox(db, "st1", th) {
+    sql::SqlResult::Ok(Some(row)) =>
+    match base_codec::json_parse(row.json) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => xs
+      _ => []
+    }
+    _ => []
+  }
+}
+
+fn ChaosStation::transport_of(self : ChaosStation) -> StationTransport {
+  chaos_transport(self)
+}

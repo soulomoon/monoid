@@ -22,11 +22,12 @@ import { PEER_ALPN, PEER_BYTES_ALPN, STOPPING, peerCall, servePeer } from "../me
 import { DeviceRefused, PEER_HTTP_ALPN, rigAllowed, serveHttp } from "../mesh/peer-http.ts";
 import { fileRecoverStore, keepRelays, wantedRelays } from "../mesh/relays.ts";
 import { backupTimingOf, congestionOf } from "../mesh/settings.ts";
-import { Fibers } from "../ops/fibers.ts";
+import { Fibers, eachHeard } from "../ops/fibers.ts";
 import { DISK_EVERY_MS, diskEvery, diskLow, diskSoft, diskTier } from "../ops/disk.ts";
 import { Upkeep, diskOf } from "../ops/storage.ts";
+import { resolveJobsTtlMs } from "../store/job-ttl-prune.ts";
 import { sweepRunners } from "../agents/runner.ts";
-import { mcpPortFile, ownData, portsToTry, rememberedMcpPort } from "../ops/files.ts";
+import { mcpPortFile, ownData, portsToTry, rememberedMcpPort, tellInRun } from "../ops/files.ts";
 import type { Control } from "../ops/launcher.ts";
 import { log } from "../ops/log.ts";
 import { becomeOther } from "../ops/restart.ts";
@@ -160,7 +161,7 @@ export const RigLive = (control: Control) =>
 
       // Its own files held to their bounds, and room made as its disk fills (ops/storage.ts, ops/disk.ts): a machine
       // that only runs tasks keeps the mirrors and rooms of every chat that sends it one.
-      const upkeep = new Upkeep({ data, clock: time.clock, runners: (now) => sweepRunners(data, now), jobs: (now) => jobs.upkeep(now), remote: (now, disk) => remote.upkeep(now, disk), rawConfig: () => config.raw() });
+      const upkeep = new Upkeep({ data, clock: time.clock, runners: (now) => sweepRunners(data, now), jobs: (now) => jobs.upkeep(now), pruneJobs: (now) => store.pruneExpiredJobs(now, { ttlMs: resolveJobsTtlMs() }), remote: (now, disk) => remote.upkeep(now, disk), rawConfig: () => config.raw() });
       upkeep.start();
       // Room made as its disk fills: what is made again when asked for, then other stations' mirrors unused the longest
       // (jobs/remote.ts).
@@ -189,7 +190,7 @@ export const RigLive = (control: Control) =>
         ...(control.runInstaller ? { launcherInstaller: control.runInstaller } : {}),
       });
       updates.start();
-      plane.told("release", () => void updates.check().catch((error) => log.warn("updates", "the release not read", { error: String(error) })));
+      plane.told("release", () => void updates.check(true, false).catch((error) => log.warn("updates", "the release not read", { error: String(error) })));
       control.on("hup", () => void updates.answerChannelAsk());
 
       // In its workspace or out of it, as cloud.json says: out of it, what it runs for the stations stops.
@@ -210,7 +211,7 @@ export const RigLive = (control: Control) =>
         if (now) jobs.relaunch();
         else await jobs.stopAll(cloud.removed() ? "the rig was removed from its workspace" : "the rig is in no workspace");
       };
-      yield* plane.changes.pipe(Stream.runForEach(() => Effect.promise(follow)), Effect.forkScoped);
+      yield* eachHeard(plane.changes, "rig", "what cloud.json said was not all done; the next change of it is followed as ever", follow).pipe(Effect.forkScoped);
 
       // The door its jobs reach it by (`stillfail-job notify`, `screen`): this machine's own, with no tool behind it.
       let door: AgentsDoor | null = null;
@@ -222,7 +223,7 @@ export const RigLive = (control: Control) =>
         mkdirSync(run, { recursive: true });
         // This process holds the rig now (ops/previous.ts): the one after it, a rig's or a station's, waits for it to be
         // gone before it reads the grants again.
-        writeFileSync(join(run, "hub.json"), JSON.stringify({ pid: process.pid }) + "\n"); // sync: once, as the rig takes over (as agents.ts does)
+        writeFileSync(join(run, "hub.json"), prior.mark); // sync: once, as the rig takes over (as agents.ts does)
         const mcp = new McpEndpoint(() => undefined, []);
         const notified = (authorization: string | undefined, body: Buffer) => notifyEndpoint(jobs, authorization, body);
         const screened = (authorization: string | undefined, body: Buffer) => screenEndpoint(jobs, authorization, body);
@@ -238,7 +239,9 @@ export const RigLive = (control: Control) =>
               if ((error as NodeJS.ErrnoException).code !== "EADDRINUSE" || i === tries.length - 1) throw error;
             }
           }
-          writeFileSync(mcpPortFile(data), `{"port":${door!.port}}\n`);
+          // (not written, on a full disk: said, and the door serves all the same; the next start may take another port)
+          const unsaid = tellInRun(mcpPortFile(data), `{"port":${door!.port}}\n`);
+          if (unsaid !== null) log.warn("rig", "the agents' door's port was not written to run/mcp.json", { error: unsaid.message });
         }
         jobs.setNotifyUrl(door!.url.replace(/\/mcp$/, "/jobs/notify"));
         control.serving("mcp", door!.port);
@@ -253,7 +256,8 @@ export const RigLive = (control: Control) =>
 
       // Nothing here to hand over turn by turn: drained at once.
       control.on("drain", () => {
-        writeFileSync(join(run, "drained"), "idle\n");
+        const unsaid = tellInRun(join(run, "drained"), "idle\n");
+        if (unsaid !== null) log.warn("station", "the drain was not written to run/drained", { error: unsaid.message });
         control.drained("idle");
       });
 
@@ -337,7 +341,7 @@ export const RigMeshLive = Layer.effectDiscard(
       );
       // (its watch of the ways, which lets go of connections through a relay turned off, ends with the mesh)
       yield* Effect.addFinalizer(() => Effect.sync(() => { call.close?.(); closePeerRelays(endpoint); }));
-      stationLog.sendWith((body) => Effect.runPromise(plane.logs(body)));
+      stationLog.sendWith((body) => Effect.runPromise(plane.logs(body)), plane);
       yield* accept(endpoint, {
         // (a station: what this one keeps to it, from before it started again, asked whether it is still there)
         arrived: (conn) => {

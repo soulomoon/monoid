@@ -1,3 +1,4 @@
+import "host_native"
 import "base_codec"
 import "host_http"
 import "host_mesh"
@@ -94,12 +95,16 @@ struct MemberEvents {
   samples : EventSamples
   // What each device's streams were told last of their overview, by device and language (events.ts `overviewKey`).
   told_overviews : Map[String,String]
+  // The number each device's overview was last told with, and when the next background change may tell one.
+  overviews : OverviewsTold
   // LocalStatus door inbox woken on session/turn/overview changes so `/v1/status?watch=1` pushes debounced updates.
   mut status_sink : Option[host_runtime::Mailbox[host_http::Publication]]
   // Shared process & waiting-tracker change bridge for the LocalStatus door.
   mut status_procs : Option[StatusProcesses]
   // Last `rows_made_with(config)` fingerprint: only changes to connects or review settings invalidate shared chat rows.
   mut last_rows_made_with : Option[String]
+  // Who else hears what the store says changed, as it is told (the Comma index keeper's `nudge_rows`).
+  mut on_rows : Option[(Array[base_codec::Json]) -> Unit]
   // Shared chat list baseline, race buffering, and handover display names (`member_events_shared.pion`).
   shared : SharedEventsState
 }
@@ -121,7 +126,7 @@ fn previous_pid(data : String) -> Option[Int64] {
 // before (`from`) and it is recent; else a run of its own.
 fn open_member_events(data : String, db : sql_db::Db, from : Option[Int64]) -> MemberEvents {
   let run = match station_sys::random_hex(4) { Ok(h) => h; Err(_) => "0" + host_shim::pid().to_string() }
-  let ev = MemberEvents::{data:data,db:db,log:host_http::EventLog::new(run),clients:Map::new(),local_clients:Map::new(),next_local:1L,last_overview:None,overview_seq:0L,live_now:Map::new(),handed:Map::new(),listened:0L,local_listened:false,next_ping:0L,samples:EventSamples::new(),told_overviews:Map::new(),status_sink:None,status_procs:None,last_rows_made_with:None,shared:SharedEventsState::new()}
+  let ev = MemberEvents::{data:data,db:db,log:host_http::EventLog::new(run),clients:Map::new(),local_clients:Map::new(),next_local:1L,last_overview:None,overview_seq:0L,live_now:Map::new(),handed:Map::new(),listened:0L,local_listened:false,next_ping:0L,samples:EventSamples::new(),told_overviews:Map::new(),overviews:OverviewsTold::new(),status_sink:None,status_procs:None,last_rows_made_with:None,on_rows:None,shared:SharedEventsState::new()}
   let file = data + "/run/events.json"
   let text = match station_sys::read_file_strict(file) { Ok(raw) => raw.to_string(); Err(_) => return ev }
   let _ = station_sys::unlink(file)
@@ -135,8 +140,14 @@ fn open_member_events(data : String, db : sql_db::Db, from : Option[Int64]) -> M
     Ok(log) => {
       ev.log = log
       match handed { Obj(fields) => { for kv in fields { let (k,v) = kv; if k != "pid" && k != "at" && k != "log" && k != "local_listened" && k != "shared" && k != "names" { ev.handed.set(k,v) } } }; _ => () }
-      ev.shared.told = load_handed_shared(handed, now)
       load_handed_names(handed, ev.shared.names)
+      match load_handed_shared(handed, now) {
+        Some((rows, current)) => {
+          ev.shared.told = Some(rows)
+          if !current { ev.queue_shared_dirty([], [], true) }
+        }
+        None => ()
+      }
       ev.listened = at
       ev.local_listened = match base_codec::json_get(handed,"local_listened") { Some(Bool(b)) => b; _ => true }
     }
@@ -173,6 +184,7 @@ fn http_decode(s : String) -> String { http::url_decode(s.replace("+"," ")) }
 // A member's stream opened (events.ts `open`): when the shared baseline is not yet ready, defers the open until
 // the off-actor `SharedOfJob` completes on `WaitPool` (failing closed with 503 when the pool is unavailable/full or read fails).
 fn MemberEvents::open(self : MemberEvents, ask : host_mesh::MemberAsk, overview_of : (host_mesh::Viewer) -> Option[String], on_opened : (Int64) -> Unit = fn(_) { () }, live_host : Option[station_sessions_host::LiveHost] = None) -> Unit {
+  if host_runtime::cancelled(ask.cancel) { return }
   if self.shared.told.is_some() {
     if self.open_ready(ask, true, overview_of, live_host=live_host) { on_opened(ask.token()) }
     return
@@ -187,17 +199,20 @@ fn MemberEvents::open(self : MemberEvents, ask : host_mesh::MemberAsk, overview_
 }
 
 fn MemberEvents::open_ready(self : MemberEvents, ask : host_mesh::MemberAsk, had_shared : Bool, overview_of : (host_mesh::Viewer) -> Option[String], live_host : Option[station_sessions_host::LiveHost] = None) -> Bool {
+  if host_runtime::cancelled(ask.cancel) { return false }
   let headers_in = match base_codec::json_parse(ask.headers) { Ok(h) => h; Err(_) => base_codec::json_null() }
-  let lang = query_param(ask.path,"lang").unwrap_or(station_common::json_str_field(headers_in,"stillfail-lang").unwrap_or("zh"))
+  let lang = query_param(ask.path,"lang").unwrap_or(station_ops::core_lang(headers_in))
   let since = query_param(ask.path,"since")
   let (first,resumes) = self.first_told_ready(ask.viewer,lang,since,had_shared,overview_of)
-  let headers = [("content-type","text/event-stream"),("cache-control","no-store")]
+  let headers = [("content-type","text/event-stream"),("cache-control","no-store"),("stillfail-usage-days","1")]
   if resumes { headers.push(("stillfail-resumed","1")); headers.push(("stillfail-head",self.log.at())); headers.push(("stillfail-replay-end","1")) }
   let running = query_param(ask.path,"running") == Some("1")
   let spare = running && query_param(ask.path,"spare") == Some("1")
   let live = if spare { spare_open_keys(self, ask.viewer, ask.path) } else { query_params(ask.path,"live") }
   if running {
     headers.push(("stillfail-follows","running"))
+    // (its opening says what each one followed writes now, and a quiet one is told 0: events.ts `LIVE_RATES`)
+    headers.push(("stillfail-live-rates","1"))
     if spare { headers.push(("stillfail-spared","1")) }
   }
   let compat = runtime_compat_from_headers(ask.headers)
@@ -210,23 +225,18 @@ fn MemberEvents::open_ready(self : MemberEvents, ask : host_mesh::MemberAsk, had
   }
   let opening = StringBuilder::new()
   opening.write_string(first)
-  for key in self.live_now.keys() {
-    if self.follows_live(client,key) {
-      opening.write_string("event: live\ndata: " + self.live_now[key].message(key,events_now()) + "\n\n")
-    }
-  }
+  self.opening_live(client, opening)
   if !ask.stream(200,headers,project_sse_piece(compat, opening.to_string())) { return false }
-  if !client.noping && !self.wants_ping() { self.next_ping = events_now() + PING_MS }
   let tok = ask.token()
-  self.clients.set(tok,client)
+  self.register_member(tok, client)
   self.listened = events_now()
   if let Some(lh) = live_host { attach_member_live_subs(self, tok, client, ask, lh) }
   true
 }
 
 fn MemberEvents::local_viewer(self : MemberEvents) -> host_mesh::Viewer {
-  let ws = match station_sys::read_file_strict(self.data + "/mesh/cloud.json") {
-    Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(c) => field(c,"workspace"); Err(_) => "" }
+  let ws = match host_native::cloud_snapshot(self.data) {
+    Ok(raw) => match base_codec::json_parse(raw.raw) { Ok(c) => field(c,"workspace"); Err(_) => "" }
     Err(_) => ""
   }
   host_mesh::Viewer::{sub:"local",email:"local",name:"local",role:"owner",workspace:ws,device:"local",home:true,lock_base:None,lock_proof:None}
@@ -238,8 +248,11 @@ fn MemberEvents::open_local(self : MemberEvents, query : String, last_id : Optio
   let viewer = self.local_viewer()
   // (only sessions there are that the viewer sees: routes/events.ts `sessionExists` and `sessionSeen`)
   let live : Array[String] = []
+  let requested : Map[String, Bool] = Map::new()
   for key in query_params(path,"live") {
-    if key != "" && !live.contains(key) && self.sees(viewer,base_codec::json_obj([("session",base_codec::json_str(key))])) { live.push(key) }
+    if key == "" || requested.contains(key) { continue }
+    requested.set(key, true)
+    if self.sees(viewer,base_codec::json_obj([("session",base_codec::json_str(key))])) { live.push(key) }
   }
   let since = match query_param(path,"since") { Some(s) if s != "" => Some(s); _ => last_id }
   let first = StringBuilder::new()
@@ -277,7 +290,7 @@ fn MemberEvents::open_local(self : MemberEvents, query : String, last_id : Optio
   // of it would stand.
   for key in live {
     match self.live_now.get(key) {
-      Some(now) => first.write_string("event: live\ndata: " + now.message(key,events_now()) + "\n\n")
+      Some(now) => first.write_string(live_now_told(key,now,events_now()))
       None => if resumes { first.write_string("event: live\ndata: " + live_clear(key) + "\n\n") }
     }
   }
@@ -287,6 +300,8 @@ fn MemberEvents::open_local(self : MemberEvents, query : String, last_id : Optio
   let noping = query_param(path,"noping") == Some("1")
   if !noping && !self.wants_ping() { self.next_ping = events_now() + PING_MS }
   self.local_clients.set(token,LocalEventClient::{out:out,lang:lang,noping:noping,live:live})
+  if !noping { self.samples.followers.local_ping.add(token) }
+  follow_keys(self.samples.followers.local_live, token, live)
   self.listened = events_now()
   self.local_listened = true
   token
@@ -296,19 +311,21 @@ fn MemberEvents::open_local(self : MemberEvents, query : String, last_id : Optio
 // ended, and comes back from the last id it read, told again what it missed (P2: a slow reader never holds up the
 // sessions actor).
 fn MemberEvents::to_local(self : MemberEvents, tokens : Array[Int64], text : String) -> Unit {
-  let behind : Array[Int64] = []
   for token in tokens {
     match self.local_clients.get(token) {
-      Some(c) => if !c.out.try_send(text) { c.out.stop(); behind.push(token) }
+      Some(c) => if !c.out.try_send(text) { c.out.stop(); self.gone_local(token) }
       None => ()
     }
   }
-  for token in behind { let _ = self.local_clients.remove(token) }
-  if behind.length() > 0 { self.listened = events_now() }
 }
 
 fn MemberEvents::gone_local(self : MemberEvents, token : Int64) -> Unit {
-  if self.local_clients.contains(token) { let _ = self.local_clients.remove(token); self.listened = events_now() }
+  if let Some(c) = self.local_clients.get(token) {
+    let _ = self.local_clients.remove(token)
+    if !c.noping { self.samples.followers.local_ping.drop_token(token) }
+    unfollow_keys(self.samples.followers.local_live, token, c.live)
+    self.listened = events_now()
+  }
 }
 
 fn MemberEvents::notify_status(self : MemberEvents) -> Unit {
@@ -334,33 +351,72 @@ fn MemberEvents::tell_overview(self : MemberEvents, payload : String) -> Unit {
 // A session's live step (`{type:"step",event}`), told to the local streams that follow it as events.ts `live` tells
 // it: with its `key` beside what it says, no id (not of the log).
 fn MemberEvents::tell_live(self : MemberEvents, session : String, message : String) -> Unit {
+  self.tell_live_at(session, message, events_now())
+}
+
+fn MemberEvents::tell_live_at(self : MemberEvents, session : String, message : String, at : Int64) -> Unit {
   // (kept whether or not a stream follows it now: one that comes to is told it first)
+  let mut rate : Option[Int] = None
   match base_codec::json_parse(message) {
     Ok(m) => match base_codec::json_get(m,"event") {
       Some(event) => {
         let now = match self.live_now.get(session) { Some(n) => n; None => { let n = live_now_new(); self.live_now.set(session,n); n } }
-        if !now.take(event,events_now()) { let _ = self.live_now.remove(session) }
+        let (going, told) = now.take(event,at)
+        if !going {
+          let _ = self.live_now.remove(session)
+        } else {
+          let due = now.rate_due()
+          if due >= 0L { self.push_rate_due(session, due) }
+        }
+        rate = told
       }
       None => ()
     }
     Err(_) => ()
   }
-  let chunk = "event: live\ndata: " + message + "\n\n"
+  self.to_followers(session, "event: live\ndata: " + message + "\n\n")
+  match rate { Some(r) => self.to_followers(session, "event: live\ndata: " + live_rate_message(session, r) + "\n\n"); None => () }
+}
+
+// What a session's followers are told of it: the member streams that follow it and the local ones it still is seen by.
+fn MemberEvents::to_followers(self : MemberEvents, session : String, chunk : String) -> Unit {
   let members : Array[Int64] = []
-  for token in self.clients.keys() { if self.follows_live(self.clients[token], session) { members.push(token) } }
+  let target = base_codec::json_obj([("session",base_codec::json_str(session))])
+  let f = self.samples.followers
+  // The two sets are disjoint. Only subscriptions are indexed: visibility can change between steps.
+  for token in f.running.tokens {
+    if self.sees(self.clients[token].ask.viewer, target) { members.push(token) }
+  }
+  if let Some(explicit) = f.live.get(session) {
+    for token in explicit.tokens {
+      if self.sees(self.clients[token].ask.viewer, target) { members.push(token) }
+    }
+  }
   self.to_members(members, chunk)
-  if self.local_clients.length() == 0 { return }
-  let follows : Array[Int64] = []
-  for token in self.local_clients.keys() { match self.local_clients.get(token) { Some(c) if c.live.contains(session) => follows.push(token); _ => () } }
-  if follows.length() == 0 { return }
+  let follows = match f.local_live.get(session) { Some(b) => b.tokens.copy(); None => return }
   // (seen by the viewer as it is now, a session moved to another workspace meanwhile no longer: seen.ts)
-  if !self.sees(self.local_viewer(),base_codec::json_obj([("session",base_codec::json_str(session))])) { return }
+  if !self.sees(self.local_viewer(), target) { return }
   self.to_local(follows, chunk)
 }
 
-fn MemberEvents::follows_live(self : MemberEvents, client : EventClient, key : String) -> Bool {
-  if !(if client.running && !client.spare { true } else { client.live.contains(key) }) { return false }
-  self.sees(client.ask.viewer,base_codec::json_obj([("session",base_codec::json_str(key))]))
+// Multiple sessions must arrive in live_now order as before. With at most one distinct key
+// there is no ordering to preserve and no reason to enumerate other sessions (even for spare).
+fn MemberEvents::opening_live(self : MemberEvents, client : EventClient, opening : StringBuilder) -> Unit {
+  let all = client.running && !client.spare
+  let wanted : Map[String, Bool] = Map::new()
+  if !all {
+    if client.live.is_empty() { return }
+    for key in client.live { wanted.set(key, true) }
+  }
+  let keys = if all || wanted.length() > 1 { self.live_now.keys() } else { [client.live[0]] }
+  for key in keys {
+    if !all && !wanted.contains(key) { continue }
+    if let Some(now) = self.live_now.get(key) {
+      if self.sees(client.ask.viewer,base_codec::json_obj([("session",base_codec::json_str(key))])) {
+        opening.write_string(live_now_told(key,now,events_now()))
+      }
+    }
+  }
 }
 
 fn MemberEvents::to_members(self : MemberEvents, tokens : Array[Int64], text : String) -> Unit {
@@ -389,16 +445,15 @@ fn MemberEvents::first_told_ready(self : MemberEvents, viewer : host_mesh::Viewe
   let resumes = had_shared && match since { Some(s) => self.log.seq_of(s).is_some(); None => false }
   match since { Some(_) if !resumes => first.write_string("event: missed\ndata: {}\n\n"); _ => () }
   if resumes { for e in self.log.after(since.unwrap_or("")) { if self.replays(viewer,lang,e) { first.write_string(e.text) } }; first.write_string("event: replay-end\ndata: {}\n\n") }
-  first.write_string("id: " + self.log.at() + "\n\n")
-  if resumes {
-    match overview_of(viewer) {
-      Some(payload) => {
-        first.write_string("event: overview\ndata: " + payload + "\n\n")
-        self.told_overviews.set(overview_key(viewer,lang),payload)
-      }
-      None => ()
-    }
+  // Read afresh: where the log is, an id alone. Coming back, none: what comes on it says where it is, and
+  // `stillfail-head` with `replay-end` where the replay ended (events.ts `open`).
+  if !resumes {
+    first.write_string("id: " + self.log.at() + "\n\n")
+    // Afresh: its device's overview is told whole to all its streams as it next is (events.ts `open`: `overviewMemo`
+    // dropped), never a patch against what this one was never told.
+    let _ = self.told_overviews.remove(overview_key(viewer,lang))
   }
+  if resumes { match self.overview_on_resume(viewer,lang,since.unwrap_or(""),overview_of) { Some(frame) => first.write_string(frame); None => () } }
   (first.to_string(),resumes)
 }
 
@@ -410,17 +465,31 @@ fn overview_key(viewer : host_mesh::Viewer, lang : String) -> String {
 // Whether any stream follows what the station tells (accounts/index.ts `following`).
 fn MemberEvents::followed(self : MemberEvents) -> Bool { self.clients.length() > 0 || self.local_clients.length() > 0 }
 
-// Each member stream told its viewer's overview where it changed for them (events.ts `overviewTold`, full overviews:
-// what a stream that asks `overviewPatch` would be told as a patch it is told whole): `of` makes a viewer's, once a
-// device, language and role however many streams it has.
+// The contents depend on the viewer, not on their device. Keep each device's
+// baseline, event number, wire compatibility and patch capabilities separate.
 fn MemberEvents::tell_member_overviews(self : MemberEvents, of : (host_mesh::Viewer) -> Option[String], now~ : Option[Int64] = None) -> Unit {
+  self.overviews.told_at = events_now()
+  self.overviews.due = -1L
+  // (one number for each thing told, however many devices are told the same: events.ts `emitOverviewBatch`)
+  let numbered : Map[String,Int64] = Map::new()
+  let with_id = fn(key : String, body : String) -> String {
+    let n = match numbered.get(body) { Some(n) => n; None => { let n = self.log.next_seq(); numbered.set(body,n); n } }
+    self.overviews.seqs.set(key,n)
+    "id: " + self.log.run + "." + n.to_string() + "\n" + body
+  }
   let made : Map[String,Option[String]] = Map::new()
+  let views : Map[String, Option[String]] = Map::new()
+  let changes : Map[String, Map[String, OverviewChange]] = Map::new()
   let key_needs_full : Map[String, Bool] = Map::new()
   let key_has_non_profile_patch : Map[String, Bool] = Map::new()
   for token in self.clients.keys() {
     let c = self.clients[token]
     let key = overview_key(c.ask.viewer,c.lang)
-    if !made.contains(key) { made.set(key,of(c.ask.viewer)) }
+    if !made.contains(key) {
+      let view = member_overview_projection(c.ask.viewer, c.lang)
+      if !views.contains(view) { views.set(view, of(c.ask.viewer)) }
+      made.set(key, views[view])
+    }
     if !c.overview_patch { key_needs_full.set(key, true) }
     if !c.overview_patch || !c.profile_patch { key_has_non_profile_patch.set(key, true) }
   }
@@ -430,21 +499,22 @@ fn MemberEvents::tell_member_overviews(self : MemberEvents, of : (host_mesh::Vie
     let key = overview_key(c.ask.viewer,c.lang)
     match made[key] {
       Some(payload) => match self.told_overviews.get(key) {
-        Some(before) if overviews_comparable_equal(before, payload, now=now) => ()
+        Some(before) if before == payload || overview_change(changes, before, payload, now).equal => ()
         Some(before) if c.overview_patch => {
           let has_full = key_needs_full.get(key).unwrap_or(false)
           let allow_profile_patch = c.profile_patch && !key_has_non_profile_patch.get(key).unwrap_or(false)
-          match compute_overview_patch(before, payload, profile_patch=allow_profile_patch, now=now, sync_raw_profiles=has_full) {
-            Some(patch_json) => {
-              let frame = project_sse_piece(c.compat, "event: overview-patch\ndata: " + patch_json + "\n\n")
+          let change = overview_change(changes, before, payload, now)
+          match change.patch(allow_profile_patch, has_full) {
+            Some((patch_json, applied)) => {
+              let frame = project_sse_piece(c.compat, with_id(key, "event: overview-patch\ndata: " + patch_json + "\n\n"))
               let _ = c.ask.more(frame, false)
-              next_baseline.set(key, apply_overview_patch_json(before, patch_json).unwrap_or(payload))
+              next_baseline.set(key, applied)
             }
             None => ()
           }
         }
         _ => {
-          let frame = project_sse_piece(c.compat, "event: overview\ndata: " + payload + "\n\n")
+          let frame = project_sse_piece(c.compat, with_id(key, "event: overview\ndata: " + payload + "\n\n"))
           let _ = c.ask.more(frame, false)
           next_baseline.set(key, payload)
         }
@@ -496,8 +566,9 @@ fn MemberEvents::config_changed(self : MemberEvents, raw : base_codec::Json) -> 
 fn MemberEvents::gone(self : MemberEvents, token : Int64) -> Unit {
   match self.clients.get(token) {
     Some(c) => {
-      for unsub in c.live_subs { unsub() }
       let _ = self.clients.remove(token)
+      self.samples.followers.remove_member(token, c)
+      for unsub in c.live_subs { unsub() }
       self.listened = events_now()
     }
     None => ()
@@ -532,14 +603,40 @@ fn MemberEvents::tell(self : MemberEvents, name : String, data : base_codec::Jso
   }
 }
 
-fn MemberEvents::wants_ping(self : MemberEvents) -> Bool {
-  for token in self.clients.keys() { if !self.clients[token].noping { return true } }
-  for token in self.local_clients.keys() { if !self.local_clients[token].noping { return true } }
-  false
+/// An event told as it happens to the members' streams `to` reaches, and kept nowhere: no id, never in the log a
+/// stream resumes from, never handed over (a speech-to-text session's words: plugin_stt_door.pion).
+fn MemberEvents::tell_now(self : MemberEvents, name : String, data : base_codec::Json, to : base_codec::Json) -> Unit {
+  let text = "event: " + name + "\ndata: " + base_codec::json_stringify(data) + "\n\n"
+  let same_members : Array[Int64] = []
+  for token in self.clients.keys() {
+    let c = self.clients[token]
+    if !self.reaches(c.ask.viewer,c.lang,to) { continue }
+    if c.compat.full {
+      same_members.push(token)
+    } else {
+      let piece = project_sse_piece(c.compat, text)
+      if piece == text { same_members.push(token) } else if piece != "" { let _ = c.ask.more(piece, false) }
+    }
+  }
+  self.to_members(same_members, text)
 }
 
-// How long until the streams are due a ping or idle log linger expires (-1: idle and nothing kept).
+fn MemberEvents::wants_ping(self : MemberEvents) -> Bool {
+  !self.samples.followers.ping.tokens.is_empty() || !self.samples.followers.local_ping.tokens.is_empty()
+}
+
+// How long until the streams are due a ping, a rate to be told quiet or idle log linger expires (-1: idle and nothing
+// kept).
 fn MemberEvents::delay(self : MemberEvents, now : Int64) -> Int64 {
+  let streams = self.streams_delay(now)
+  let rates = self.rates_delay(now)
+  let both = if streams < 0L { rates } else if rates < 0L || streams < rates { streams } else { rates }
+  if self.overviews.due < 0L { return both }
+  let overview = if self.overviews.due <= now { 0L } else { self.overviews.due - now }
+  if both < 0L || overview < both { overview } else { both }
+}
+
+fn MemberEvents::streams_delay(self : MemberEvents, now : Int64) -> Int64 {
   if self.shared_has_work() { return 0L }
   if self.wants_ping() {
     return if self.next_ping <= now { 0L } else { self.next_ping - now }
@@ -552,9 +649,12 @@ fn MemberEvents::delay(self : MemberEvents, now : Int64) -> Int64 {
 }
 
 fn MemberEvents::tick(self : MemberEvents, now : Int64) -> Unit {
+  // timer: a deadline (a session's output quiet for `RATE_WINDOW_MS`, live_now.pion)
+  self.rates_quiet(now)
   if self.clients.length() == 0 && self.local_clients.length() == 0 && self.shared.pending_opens.is_empty() && self.shared.pending_local_opens.is_empty() && self.listened > 0L && now - self.listened >= host_http::EVENTS_KEPT_MS {
     self.log.clear()
     self.told_overviews.clear()
+    self.overviews.seqs.clear()
     self.reset_shared()
     self.listened = 0L
     return
@@ -562,10 +662,8 @@ fn MemberEvents::tick(self : MemberEvents, now : Int64) -> Unit {
   self.flush_shared()
   if !self.wants_ping() || now < self.next_ping { return }
   self.next_ping = now + PING_MS
-  let members : Array[Int64] = []
-  let local : Array[Int64] = []
-  for token in self.clients.keys() { if !self.clients[token].noping { members.push(token) } }
-  for token in self.local_clients.keys() { if !self.local_clients[token].noping { local.push(token) } }
+  let members = self.samples.followers.ping.tokens.copy()
+  let local = self.samples.followers.local_ping.tokens.copy()
   self.to_members(members, ": keepalive\n\n")
   self.to_local(local, ": keepalive\n\n")
 }
@@ -663,21 +761,49 @@ fn MemberEvents::hand_over(self : MemberEvents) -> Unit {
   self.drain_pending_opens_503()
   let now = events_now()
   let file = self.data + "/run/events.json"
-  let dirty_shared = self.shared.reading || self.shared_has_work()
-  if dirty_shared || (self.clients.length() == 0 && self.local_clients.length() == 0 && (self.listened == 0L || now - self.listened > host_http::EVENTS_KEPT_MS)) {
+  // (a session's summary being read or waiting to be: its `session` not in the log yet, so none is written)
+  let shared_reading = self.shared.reading
+  // A second handover may precede the reader pool. Never stamp unchecked rows with the current version.
+  let shared_pending = self.shared.told.is_some() && self.shared_has_pending()
+  let sessions_reading = self.shared.sessions.reading
+  let sessions_pending = self.shared.sessions.pending.length()
+  let dirty_shared = shared_reading || shared_pending || sessions_reading || sessions_pending > 0
+  let no_listeners = self.clients.length() == 0 && self.local_clients.length() == 0 && (self.listened == 0L || now - self.listened > host_http::EVENTS_KEPT_MS)
+  if dirty_shared || no_listeners {
+    if dirty_shared {
+      let _ = host_shim::write_stderr_line(
+        "events: hand_over discarding run/events.json dirty_shared=true shared_reading=" + shared_reading.to_string() +
+        " shared_pending=" + shared_pending.to_string() +
+        " sessions_reading=" + sessions_reading.to_string() +
+        " sessions_pending=" + sessions_pending.to_string() +
+        " clients=" + self.clients.length().to_string() +
+        " local_clients=" + self.local_clients.length().to_string() +
+        " listened=" + self.listened.to_string(),
+      )
+    } else if self.listened > 0L {
+      let _ = host_shim::write_stderr_line(
+        "events: hand_over discarding run/events.json dirty_shared=false no_listeners=true clients=" + self.clients.length().to_string() +
+        " local_clients=" + self.local_clients.length().to_string() +
+        " listened=" + self.listened.to_string() +
+        " age_ms=" + (now - self.listened).to_string(),
+      )
+    }
     self.log.clear()
     self.reset_shared()
+    self.clear_streams()
     let _ = station_sys::unlink(file)
     return
   }
-  self.clients.clear()
-  self.local_clients.clear()
+  self.clear_streams()
   let fields : Array[(String,base_codec::Json)] = [("pid",base_codec::json_int(host_shim::pid())),("at",base_codec::json_int64(now)),("log",self.log.kept_json()),("local_listened",base_codec::json_bool(self.local_listened))]
+  // (but what overviews the process before had told, the next takes as told as of now: none, so it tells every
+  // device its overview whole, never holding one back as the same as before the overviews this host told since)
   for k in self.handed.keys() {
+    if k == "overviews" || k == "overviewSeqs" { continue }
     let v = self.handed[k]
     fields.push((k,v))
   }
-  if !self.handed.contains("overviews") { fields.push(("overviews",base_codec::json_arr([]))) }
+  fields.push(("overviews",base_codec::json_arr([])))
   if !self.handed.contains("last") { fields.push(("last",base_codec::json_null())) }
   match self.shared.told {
     Some(told) => fields.push(("shared", encode_handed_shared(told, now + host_http::EVENTS_KEPT_MS)))

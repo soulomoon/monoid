@@ -90,18 +90,22 @@ const stats = {
 };
 
 before(() => {
-  builtBin = path.join(os.tmpdir(), `pion-client-core-sfreplay-parity-${process.pid}`);
-  execFileSync(pioncBin, ["build", "-o", builtBin, "pion/client-core/packages/parity_cli"], {
-    cwd: repoRoot,
-    stdio: "pipe",
-  });
+  // (one build shared by the suites a run takes together, `PION_PARITY_BIN`, else its own)
+  if (process.env.PION_PARITY_BIN) builtBin = process.env.PION_PARITY_BIN;
+  else {
+    builtBin = path.join(os.tmpdir(), `pion-client-core-sfreplay-parity-${process.pid}`);
+    execFileSync(pioncBin, ["build", "-o", builtBin, "pion/client-core/packages/parity_cli"], {
+      cwd: repoRoot,
+      stdio: "pipe",
+    });
+  }
   assert.ok(fs.existsSync(builtBin), "parity_cli binary not found after pionc build");
   rpc = new ParityClient(builtBin);
 });
 
 after(() => {
   if (rpc) rpc.close();
-  if (builtBin && fs.existsSync(builtBin)) {
+  if (builtBin && builtBin !== process.env.PION_PARITY_BIN && fs.existsSync(builtBin)) {
     try {
       fs.unlinkSync(builtBin);
     } catch {}
@@ -333,7 +337,7 @@ test("3. coverage-ledger.mjs --json produces complete real denominator statistic
 
   assert.equal(ledger.opsTotal, Object.keys(opsTs.PARAMS).length);
   assert.equal(ledger.opsReal + ledger.opsStub + ledger.opsMissing, ledger.opsTotal);
-  assert.ok(ledger.opsMissing > 0, "opsMissing should be > 0");
+  assert.equal(ledger.opsMissing, 0, "every operation is answered");
 
   assert.equal(ledger.replaysTotal, corpus.traceFiles.length + corpus.tapeFiles.length);
   assert.ok(ledger.replaysTotal >= 80, `replaysTotal should be >= 80, got ${ledger.replaysTotal}`);
@@ -343,14 +347,16 @@ test("3. coverage-ledger.mjs --json produces complete real denominator statistic
   assert.deepEqual(ledger.missingTopicsTop30.map((t) => t.name), [], "no topic a recording asks is missing");
   assert.equal(ledger.nativeTopicsMissing, 0, "every topic the native app asks is answered");
   assert.ok(Array.isArray(ledger.missingCallsTop30));
-  // what is missing is said by what it is to the native app: the operator's console's alone, the TypeScript core's own
-  // sources no page subscribes to, or one the app asks
+  // The sole exemption is a source internal to the TypeScript core.
   for (const t of ledger.topics) {
     if (t.status !== "missing") assert.equal(t.exempt, null, `${t.name} answered: exempt from nothing`);
-    if (t.exempt === "admin_web_only") assert.ok(t.name.startsWith("admin"), `${t.name} is no admin topic`);
-    if (t.exempt === "core_ts_internal_source") assert.equal(t.replayCount, 0, `${t.name} is asked by a recording`);
+    else {
+      assert.equal(t.exempt, "core_ts_internal_source", t.name);
+      assert.equal(t.replayCount, 0, `${t.name} is asked by a recording`);
+      assert.ok(!ledger.uiSubscribedTopics.includes(t.name), t.name);
+    }
   }
-  for (const o of ledger.ops) if (o.exempt !== null) assert.ok(o.exempt === "admin_web_only" && o.name.startsWith("admin."), `${o.name} exempt as ${o.exempt}`);
+  for (const o of ledger.ops) assert.equal(o.exempt, null, o.name);
   // calls routed by a predicate (`name ==`, a `match` arm's alternatives, a prefix with its handler's actions) count
   const real = new Set(ledger.replayCalls.filter((c) => c.status === "real").map((c) => c.name));
   for (const c of ["paste.info", "ref.at", "ref.pasted", "reader.book", "chat.tabs.clear", "commands.find", "drive.check", "lock.pair", "lock.pairCode", "pick.save"]) {
@@ -359,8 +365,9 @@ test("3. coverage-ledger.mjs --json produces complete real denominator statistic
   // the app's own subscriptions were read: never a tree moved away read as an app that subscribes to nothing
   assert.ok(Array.isArray(ledger.uiSubscribedTopics) && ledger.uiSubscribedTopics.length > 50, `the app's subscriptions read: ${ledger.uiSubscribedTopics?.length}`);
   for (const t of ["chats", "chat", "stationMove", "chatPeek"]) assert.ok(ledger.uiSubscribedTopics.includes(t), `${t} is subscribed to by the app`);
-  assert.equal(ledger.nativeTopicsTotal, ledger.topicsTotal - ledger.topicsAdminWebOnly - ledger.topicsCoreTsInternal);
-  assert.equal(ledger.nativeOpsTotal, ledger.opsTotal - ledger.opsAdminWebOnly);
+  assert.equal(ledger.nativeTopicsTotal, ledger.topicsTotal - ledger.topicsCoreTsInternal);
+  assert.equal(ledger.nativeOpsTotal, ledger.opsTotal);
+  assert.equal(ledger.nativeOpsMissing, 0, "every native operation is answered");
   assert.ok(ledger.milestones?.targets?.p80 && ledger.milestones?.targets?.p95 && ledger.milestones?.targets?.p100);
 
   console.log(

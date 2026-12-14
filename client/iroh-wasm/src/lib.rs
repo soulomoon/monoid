@@ -122,6 +122,7 @@ pub fn bind(options: JsValue) -> Promise {
         mesh.set_relay_token(&SecretKey::from_bytes(&bytes), relay_token.clone()).await;
         let transport_config = transport(options.congestion.as_deref().unwrap_or("bbr"))?;
         let backup_timing = mesh_transport::backup_timing::backup_timing(options.backup_keep_alive_ms, options.backup_idle_ms).map_err(failed)?;
+        // pq-exempt: wasm32-unknown-unknown cannot build aws-lc-rs; Web end-to-end iroh QUIC remains classical X25519 until an audited WASM PQ rustls provider exists
         let mut builder = IrohEndpoint::builder(Minimal)
             .add_custom_transport(mesh.hub.clone())
             .path_selector(Arc::new(mesh_transport::selection::Selector::new(mesh.hub.clone())))

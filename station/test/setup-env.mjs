@@ -2,7 +2,7 @@ import { afterEach, beforeEach } from "node:test";
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { leftRunning } from "./left-running.ts";
+import { finishLeft, leftRunning, markTestFile, unix } from "./left-running.ts";
 import { UNPINNED_PION } from "./pion-pinned.ts";
 
 // A test that needs a custom CA sets it itself. Host trust overrides must not leak into the fake agents' environments.
@@ -51,22 +51,17 @@ if (!process.env.STILLFAIL_TEST_TMP) {
 // What a test file started is gone when it ends. The runner waits for the end of each file's output, and a process
 // that file started with its output (a far side in a sandbox, a fake's helper, a `tail -f`) holds it while it lives:
 // the whole run waits on it, past CI's time, every test passed. Each such process carries the file's mark in its
-// environment; one still running as the file's process ends is ended, and named, and the file fails: what leaves it
-// running is to be fixed (esbuild's service, say).
-if (process.env.NODE_TEST_CONTEXT === "child-v8" && process.platform !== "win32") {
-  const mark = `${process.pid}-${Date.now()}`;
-  process.env.STILLFAIL_TEST_FILE = mark;
+// environment. Any leak fails the file. Only signal processes we can still verify.
+const mark = process.env.NODE_TEST_CONTEXT === "child-v8" && process.platform !== "win32" ? markTestFile() : undefined;
+if (mark) {
   process.on("exit", () => {
     const left = leftRunning(mark);
     if (left.length === 0) return;
-    for (const l of left) {
-      try {
-        process.kill(Number(l.split(" ")[0]), "SIGKILL");
-      } catch {}
-    }
-    const file = process.argv.find((a) => /\.test\.(ts|mjs)$/.test(a)) ?? "?";
-    process.stderr.write(`${file}: left running after its tests (ended now):\n${left.map((l) => `  ${l.slice(0, 200)}`).join("\n")}\n`);
     process.exitCode = 1;
+    // Each line gives the PID, the process name when available and the cleanup outcome.
+    const report = finishLeft(left, unix(mark));
+    const file = process.argv.find((a) => /\.test\.(ts|mjs)$/.test(a)) ?? "?";
+    process.stderr.write(`${file}: left running after its tests:\n${report.map((l) => `  ${l}`).join("\n")}\n`);
   });
 }
 
@@ -85,7 +80,7 @@ process.on("SIGUSR2", () => {
   const lines = [...running].map(([t, at]) => `test "${t.fullName}" running ${Math.round((now - at) / 1000)} s`);
   if (lines.length === 0) lines.push("no test running: a hook, or what its tests left open");
   for (const h of process._getActiveHandles()) {
-    if (h?.constructor?.name === "ChildProcess") lines.push(`  child process ${h.pid}: ${h.spawnargs.join(" ").slice(0, 160)}`);
+    if (h?.constructor?.name === "ChildProcess") lines.push(`  child process ${h.pid}`);
     else if (h?.constructor?.name === "Server" && h.address?.()) lines.push(`  server listening at ${JSON.stringify(h.address())}`);
   }
   lines.push(`  resources: ${process.getActiveResourcesInfo().join(", ")}`);

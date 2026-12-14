@@ -11,8 +11,10 @@
 // Both cover the last BUILD_DAYS, are kept per workspace under <data>/comma-indexes, numbered as their rows change, and each
 // connection sends Comma what it does not hold yet, a page at a time.
 //
-// Built as Comma first connects, a minute after the agents' spending was recorded, as a chat moves or someone reads
-// one (a minute after too), and every hour (another station's changes reach it so); one build at a time.
+// Built whole as Comma first connects and every hour (another station's changes reach it so, a station from before
+// that says nothing of its spending among them); a second after a chat moves or someone reads one, those chats; a
+// minute after the agents' spending was recorded here, or a second after another station says its own was, the
+// spending of that station alone. One build at a time.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -26,7 +28,8 @@ type Json = any;
 /// The days a build takes again: what can still change (a call recorded late, a chat going on).
 export const BUILD_DAYS = 31;
 const DAY_MS = 24 * 60 * 60_000;
-const SETTLE_MS = 60_000;
+/// How long spending settles before it is read (here) or told (to the workspace's other stations, peer.ts).
+export const SETTLE_MS = 60_000;
 export const FAST_SETTLE_MS = 1_000;
 /// How long a statement on the statistics' database waits for another process's write (a handover's) before SQLite
 /// refuses it.
@@ -45,13 +48,50 @@ const SEP = "\u0000";
 const MAX_TITLE = 120;
 const MAX_TEXT = 200;
 
-/// What one station of the workspace gave: its usage rows (`outflowUsage`'s, omitted on a fast chats-only build) and
-/// chats (`outflowChats`'), and the people its rows name. `station`: another station's id; none for this one.
-export type StationRows = { station?: string; usage?: Json; chats: Json[] };
+/// What one station of the workspace gave: its usage rows (`outflowUsage`'s, omitted when its spending was not read)
+/// and chats (`outflowChats`'), and the people its rows name. `station`: another station's id; none for this one.
+/// `gone`: given when it was read by key (`moved`), the chats asked that it no longer gives (outflow.ts `ChatKeys`;
+/// none when only its spending was read); absent, its chats are all of the window's, and a chat of it not among them
+/// is gone.
+export type StationRows = { station?: string; usage?: Json; chats: Json[]; gone?: number[] };
 
-/// Whether a build reads 31-day usage (`outflowUsage`) in addition to chats (`outflowChats`). Fast chat/read nudges
-/// only refresh chats so active workspaces do not trigger full 31-day usage scans every second across all peers.
-export type ReadOptions = { usage?: boolean };
+/// What moved of one station's chats, as its store or its `comma.changed` said: those chats (`threads`) and the chats of
+/// those sessions (`sessions`), or any of them (`whole`).
+export type Moved = { threads: Set<number>; sessions: Set<string>; whole: boolean };
+
+/// What moved, by station (`""`: this one): as the store or another station tells it (`station` the other's id).
+/// `usage`: that station's spending changed too (its `comma.changed` said so), read of it alone.
+export type MovedSaid = { station?: string; threads?: readonly number[]; sessions?: readonly string[]; usage?: boolean };
+
+/// The most keys asked of one station. Past that, only this station is read whole.
+export const MOVED_MOST = 64;
+
+function readWhole(m: Moved): void {
+  m.whole = true;
+  m.threads.clear();
+  m.sessions.clear();
+}
+
+/// Keep a station's distinct keys until its next read or notification must cover every chat.
+export function noteMoved(m: Moved, keys?: MovedSaid): void {
+  if (m.whole) return;
+  if (keys?.threads === undefined && keys?.sessions === undefined) return readWhole(m);
+  for (const t of keys.threads ?? []) {
+    if (Number.isSafeInteger(t) && t > 0) m.threads.add(t);
+    if (m.threads.size + m.sessions.size > MOVED_MOST) return readWhole(m);
+  }
+  for (const k of keys.sessions ?? []) {
+    if (typeof k === "string") m.sessions.add(k);
+    if (m.threads.size + m.sessions.size > MOVED_MOST) return readWhole(m);
+  }
+}
+
+/// Whether a build reads 31-day usage (`outflowUsage`) of every station in addition to chats (`outflowChats`). Fast
+/// chat/read nudges only refresh chats so active workspaces do not trigger full 31-day usage scans every second across
+/// all peers. `moved`: only these stations (`""`: this one), each only the chats that moved unless `whole`.
+/// `usageOf`: the usage of these stations too (read with no chats of them unless `moved` names them, or is none),
+/// from `usageFrom` (default `from`) while chats keep `from`.
+export type ReadOptions = { usage?: boolean; moved?: ReadonlyMap<string, Moved>; usageOf?: ReadonlySet<string>; usageFrom?: number };
 
 /// What a build reads: this station's rows, and those of each other station of the workspace that answered
 /// (`unread`, the ids of those that did not: their rows stay as they were).
@@ -97,6 +137,10 @@ function statusOf(chat: Json): string {
 /// noon gave that day's afternoon alone and wrote it over the whole day's rows.
 export const buildFrom = (now: number): number => Math.floor((now - BUILD_DAYS * DAY_MS) / DAY_MS) * DAY_MS;
 
+/// Where a spending-only refresh reads usage from: yesterday's UTC midnight (two UTC days), keeping older days for the
+/// hourly whole build (`buildFrom`) while avoiding 31-day scans on every minute's spend.
+export const recentUsageFrom = (now: number): number => Math.floor(now / DAY_MS) * DAY_MS - DAY_MS;
+
 const BUILD_ROW_YIELD = 2_000;
 const LOOKUP_BATCH = 500;
 const KNOWN_CACHE_FLOOR = 100_000;
@@ -136,7 +180,7 @@ function addStatsUsageRow(
 ): void {
   if (typeof r?.day !== "string" || typeof r?.session !== "string" || r.day < fromDay) return;
   const row = {
-    day: r.day, session: r.session, thread: r.thread ?? null, person: who(people[r.person], r.person ?? null), personRef: r.person ?? null,
+    day: r.day, session: r.session, thread: r.thread ?? null, person: who(typeof r.person === "string" && Object.hasOwn(people, r.person) ? people[r.person] : null, r.person ?? null), personRef: r.person ?? null,
     account: r.account ?? null, runtime: r.runtime, model: r.model ?? null, calls: r.calls, input: r.input, cacheRead: r.cacheRead,
     cacheWrite: r.cacheWrite, output: r.output, cost: r.cost ?? null, fast: r.fast === true, ...station,
   };
@@ -380,6 +424,17 @@ export class RevIndex {
 
   rev(): number {
     return Number(this.#meta("rev") ?? 0);
+  }
+
+  /// The rows of these keys that are not removed (a build's candidates to remove).
+  activeRows(keys: readonly string[]): { key: Uint8Array; json: string }[] {
+    const out: { key: Uint8Array; json: string }[] = [];
+    for (let off = 0; off < keys.length; off += LOOKUP_BATCH) {
+      const slice = keys.slice(off, off + LOOKUP_BATCH);
+      const stmt = this.#db.prepare(`SELECT CAST(key AS BLOB) AS key, json FROM ${this.#name} WHERE removed = 0 AND key IN (${slice.map(() => "?").join(",")})`);
+      out.push(...(stmt.all(...slice) as { key: Uint8Array; json: string }[]));
+    }
+    return out;
   }
 
   since(since: number, limit: number, omitRemovedBodies = false): IndexRow[] {
@@ -663,6 +718,10 @@ export class RevIndex {
   }
 }
 
+/// Tells when the agents spent here (`fast` false) or chats moved (`fast`, with what moved when it is known: none, every
+/// chat of every station), until the function it answers is called.
+export type Changes = (changed: (fast?: boolean, moved?: MovedSaid) => void) => () => void;
+
 export type UnreadRetryOptions = {
   baseMs?: number;
   maxMs?: number;
@@ -679,7 +738,7 @@ export class CommaStats {
   #again = false;
   #againUsage = false;
   #stops: (() => void)[] | null = null;
-  #nudge: (() => void) | null = null;
+  #nudge: ((moved?: MovedSaid) => void) | null = null;
   #closed = false;
   #stopRetry: (() => void) | null = null;
   #stopUnreadRetry: (() => void) | null = null;
@@ -691,12 +750,17 @@ export class CommaStats {
   readonly #retryMaxAttempts: number;
   readonly #after: (ms: number, f: () => void) => () => void;
   readonly #read: Read;
-  readonly #changes: (changed: (fast?: boolean) => void) => () => void;
+  readonly #changes: Changes;
+  /// What moved since the build under way began, by station (`""`: this one); `#movedAll`: of every station;
+  /// `#spent`: the stations whose spending changed.
+  #moved = new Map<string, Moved>();
+  #movedAll = false;
+  #spent = new Set<string>();
 
   /// `changes`: tells when the agents spent or a chat moved, until the function it answers is called. `busyMs`: how long
   /// a statement waits for another's write before it is refused (`BUSY_MS`; a test holding the database's lock to see
   /// what is tried again gives less, each try else 5 s of its time).
-  constructor(path: string, read: Read, changes: (changed: (fast?: boolean) => void) => () => void, ready: Promise<void> = Promise.resolve(), busyMs = BUSY_MS, retry: UnreadRetryOptions = {}) {
+  constructor(path: string, read: Read, changes: Changes, ready: Promise<void> = Promise.resolve(), busyMs = BUSY_MS, retry: UnreadRetryOptions = {}) {
     this.#read = read;
     this.#changes = changes;
     this.#retryMs = retry.baseMs ?? UNREAD_RETRY_MS;
@@ -739,12 +803,12 @@ export class CommaStats {
     await mkdir(join(data, "comma-indexes"), { recursive: true, mode: 0o700 });
   }
 
-  static at(data: string, read: Read, changes: (changed: (fast?: boolean) => void) => () => void, ready?: Promise<void>, busyMs?: number, retry?: UnreadRetryOptions): CommaStats {
+  static at(data: string, read: Read, changes: Changes, ready?: Promise<void>, busyMs?: number, retry?: UnreadRetryOptions): CommaStats {
     return new CommaStats(join(data, "comma-stats.db"), read, changes, ready, busyMs, retry);
   }
 
   /// A workspace's index is never taken from the old, unscoped index: its owner is not known after a home change.
-  static inWorkspace(data: string, workspace: string, read: Read, changes: (changed: (fast?: boolean) => void) => () => void, retry?: UnreadRetryOptions): CommaStats {
+  static inWorkspace(data: string, workspace: string, read: Read, changes: Changes, retry?: UnreadRetryOptions): CommaStats {
     const dir = join(data, "comma-indexes");
     // Preserve JavaScript's whole string, including lone surrogates, rather than folding them to U+FFFD in UTF-8.
     const name = createHash("sha256").update(workspace, "utf16le").digest("hex");
@@ -752,13 +816,14 @@ export class CommaStats {
   }
 
   /// Once Comma is connected first: builds now, a second after a chat moves (chats only, skipping 31-day usage),
-  /// a minute after spending changes (with usage), and every hour (with usage), until close.
+  /// a minute after spending changes here (this station's usage alone), and every hour (with usage), until close.
   start(): void {
     if (this.#closed || this.#stops !== null) return;
     let chatsSettle: (() => void) | null = null;
     let usageSettle: (() => void) | null = null;
-    const schedule = (fast = false) => {
+    const schedule = (fast = false, moved?: MovedSaid) => {
       if (fast === true) {
+        this.#note(moved);
         if (chatsSettle !== null) return;
         chatsSettle = this.#after(FAST_SETTLE_MS, () => { // timer: burst debouncing
           chatsSettle = null;
@@ -772,12 +837,14 @@ export class CommaStats {
         usageSettle = null;
         chatsSettle?.();
         chatsSettle = null;
-        this.#unreadRetryAttempts = 0;
-        this.build(true);
+        // (a whole build's retries, spent on a station not answering, are not begun again by this one's spending)
+        if (!this.#unreadNeedsUsage) this.#unreadRetryAttempts = 0;
+        this.#spent.add("");
+        this.build(false);
       });
     };
     const stopChanges = this.#changes(schedule);
-    this.#nudge = () => schedule(true);
+    this.#nudge = (moved) => schedule(true, moved);
     const tick = () => {
       chatsSettle?.();
       chatsSettle = null;
@@ -792,9 +859,39 @@ export class CommaStats {
     this.build(true);
   }
 
-  /// Schedules a fast chats-only build once started (for peer chat-change pushes).
-  nudge(): void {
-    this.#nudge?.();
+  /// Schedules a fast chats-only build once started (for peer chat-change pushes): of what moved, when it is said.
+  nudge(moved?: MovedSaid): void {
+    this.#nudge?.(moved);
+  }
+
+  /// Keeps what moved for the next chats-only build: none said, every chat of every station; a station's with neither
+  /// chats nor sessions, every chat of it; and the station whose spending it says changed.
+  #note(moved?: MovedSaid): void {
+    if (moved === undefined) { this.#movedAll = true; return; }
+    const at = moved.station ?? "";
+    if (moved.usage === true) this.#spent.add(at);
+    let m = this.#moved.get(at);
+    if (m === undefined) { m = { threads: new Set(), sessions: new Set(), whole: false }; this.#moved.set(at, m); }
+    noteMoved(m, moved);
+  }
+
+  /// What moved since it was last taken, now taken.
+  #takeMoved(): { all: boolean; by: Map<string, Moved>; spent: Set<string> } {
+    const taken = { all: this.#movedAll, by: this.#moved, spent: this.#spent };
+    this.#movedAll = false;
+    this.#moved = new Map();
+    this.#spent = new Set();
+    return taken;
+  }
+
+  /// What a build took and did not read, kept again for the next one.
+  #keepMoved(all: boolean, by: ReadonlyMap<string, Moved>, spent: Iterable<string> = []): void {
+    if (all) this.#movedAll = true;
+    for (const at of spent) this.#spent.add(at);
+    for (const [at, m] of by) {
+      if (m.whole) { this.#note({ station: at === "" ? undefined : at }); continue; }
+      this.#note({ ...(at === "" ? {} : { station: at }), threads: [...m.threads], sessions: [...m.sessions] });
+    }
   }
 
   /// Rebuilds immediately when the previous build left peers unread or failed (for example on Comma reconnect).
@@ -818,8 +915,9 @@ export class CommaStats {
     this.#db.close();
   }
 
-  /// A build, after the one under way when there is one. `includeUsage`: false for 1-second chat/read refreshes so
-  /// they skip 31-day `outflowUsage` scans while keeping existing usage rows untouched.
+  /// A build, after the one under way when there is one. `includeUsage`: false for 1-second chat/read refreshes and
+  /// a station's spending, which read only the chats that moved and the usage of the stations whose spending changed,
+  /// keeping every other usage row untouched.
   build(includeUsage = true): void {
     if (this.#closed) return;
     if (this.#building !== null) {
@@ -833,10 +931,32 @@ export class CommaStats {
     }
     const now = wall.now();
     const from = buildFrom(now);
-    this.#building = this.#read(from, now, { usage: includeUsage })
+    // Unknown changes and full usage builds cover all stations. Otherwise each station has its own key limit.
+    const taken = this.#takeMoved();
+    let moved: Map<string, Moved> | undefined;
+    const usageOf = includeUsage || taken.spent.size === 0 ? undefined : taken.spent;
+    if (!includeUsage && !taken.all && (taken.by.size > 0 || usageOf !== undefined)) {
+      // A station said to have moved nothing (keys, none of them) is not read for its chats; nothing left to read,
+      // nothing is built. One never noted (a retry, `rebuildIfUnread`) is read whole.
+      const by = new Map([...taken.by].filter(([, m]) => m.whole || m.threads.size + m.sessions.size > 0));
+      if (by.size === 0 && usageOf === undefined) return;
+      moved = by;
+    }
+    const usageFrom = !includeUsage && usageOf !== undefined ? recentUsageFrom(now) : from;
+    this.#building = this.#read(from, now, {
+      usage: includeUsage,
+      ...(moved === undefined ? {} : { moved }),
+      ...(usageOf === undefined ? {} : { usageOf, usageFrom }),
+    })
       .then(async ({ stations, unread, valid }) => {
-        await this.#applyBuild(stations, unread, from, valid, includeUsage);
+        await this.#applyBuild(stations, unread, usageFrom, valid, includeUsage, moved);
         if (this.#closed || (valid !== undefined && !valid())) return;
+        // A station not read this time is read again: what moved of it, or all of it after a build of every station's
+        // chats; its spending, when that was what was read of it.
+        for (const at of unread) {
+          const m = moved === undefined ? { threads: new Set<number>(), sessions: new Set<string>(), whole: true } : moved.get(at);
+          this.#keepMoved(false, m === undefined ? new Map() : new Map([[at, m]]), usageOf?.has(at) === true ? [at] : []);
+        }
         if (unread.length > 0) {
           this.#hasUnread = true;
           if (includeUsage) this.#unreadNeedsUsage = true;
@@ -855,6 +975,7 @@ export class CommaStats {
       .catch((e) => {
         log.info("comma", "the statistics were not read this time", { error: (e as Error).message });
         if (!this.#closed) {
+          this.#keepMoved(taken.all, taken.by, usageOf ?? []);
           this.#hasUnread = true;
           if (includeUsage) this.#unreadNeedsUsage = true;
           this.#scheduleUnreadRetry();
@@ -921,8 +1042,12 @@ export class CommaStats {
 
   // Prepare only as a build needs it. Each batch commits and yields so a first build on an old database does not
   // parse its whole history in one turn; another station's older writer is followed by the index's triggers.
-  async #applyBuild(stations: StationRows[], unread: string[], from: number, valid: () => boolean = () => true, includeUsage = true): Promise<void> {
+  // A build of some stations' spending (not `includeUsage`) writes usage rows of those alone (`spentBy`).
+  async #applyBuild(stations: StationRows[], unread: string[], from: number, valid: () => boolean = () => true, includeUsage = true, moved?: ReadonlyMap<string, Moved>): Promise<void> {
     const built = await this.#buildRows(stations, from, valid);
+    const gone = moved === undefined ? undefined : this.#goneOf(stations, unread);
+    const spentBy = includeUsage ? undefined : new Set(stations.filter((s) => s.usage !== undefined).map((s) => s.station ?? ""));
+    const withUsage = spentBy === undefined || spentBy.size > 0;
     if (built === null || this.#closed || !valid()) return;
     let installed = false;
     let retryMs = 25;
@@ -930,9 +1055,9 @@ export class CommaStats {
     let activeTurns = 0;
     while (!this.#closed && valid()) {
       try {
-        if (!includeUsage) {
+        if (!withUsage) {
           if (!valid()) return;
-          if (this.#apply(built, unread, false, 0, false) !== null) return;
+          if (this.#apply(built, unread, false, 0, false, gone) !== null) return;
         } else {
           if (!installed) { noteOwnWrite(this.#db, () => installStatsAge(this.#db)); installed = true; }
           const ready = statsAgeReady(this.#db, 0) || noteOwnWrite(this.#db, () => statsAgeStep(this.#db)).done;
@@ -948,7 +1073,7 @@ export class CommaStats {
           } else if (!ready) { version = null; activeTurns = 0; }
           // A read can become obsolete while the age index is prepared over several turns.
           if (!valid()) return;
-          if ((ready || dirtyLimit === null) && this.#apply(built, unread, true, dirtyLimit, true) !== null) return;
+          if ((ready || dirtyLimit === null) && this.#apply(built, unread, true, dirtyLimit, true, gone, spentBy) !== null) return;
         }
         retryMs = 25;
         await new Promise<void>((resolve) => setImmediate(resolve));
@@ -981,10 +1106,36 @@ export class CommaStats {
     return this.#apply({ fromDay, stats, tasks }, unread, false, 0, includeUsage)!;
   }
 
-  #apply(built: { fromDay: string; stats: Map<string, { kind: string; json: string }>; tasks: Map<string, { kind: string; json: string }> }, unread: string[], indexed: boolean, dirtyLimit: number | null = 0, includeUsage = true): { stats: number; tasks: number } | null {
+  /// What a build of some stations (`moved`) takes away of the Task index: each station read whole, every chat of it not
+  /// given; each read by key, the chats it says are gone. `candidates`: the Task rows that could go, when none was read
+  /// whole (else every row is looked at).
+  #goneOf(stations: StationRows[], unread: string[]): { drop: (row: Json) => boolean; candidates?: () => { key: Uint8Array; json: string }[] } {
+    const skipped = new Set(unread);
+    const byStation = new Map<string, StationRows>();
+    for (const s of stations) byStation.set(s.station ?? "", s);
+    const refs = new Set<string>();
+    let whole = false;
+    for (const s of stations) {
+      if (s.gone === undefined) { whole = true; continue; }
+      for (const t of s.gone) refs.add(chatRef(t, s.station));
+    }
+    const drop = (row: Json) => {
+      const at = typeof row?.station === "string" ? row.station : "";
+      if (skipped.has(at)) return false;
+      const s = byStation.get(at);
+      if (s === undefined) return false;
+      return s.gone === undefined || refs.has(row.task);
+    };
+    return whole ? { drop } : { drop, candidates: () => this.tasks.activeRows([...refs]) };
+  }
+
+  /// `spentBy`: the stations whose usage was read, when not every station's was: a usage row of another is kept.
+  #apply(built: { fromDay: string; stats: Map<string, { kind: string; json: string }>; tasks: Map<string, { kind: string; json: string }> }, unread: string[], indexed: boolean, dirtyLimit: number | null = 0, includeUsage = true,
+    gone?: { drop: (row: Json) => boolean; candidates?: () => { key: Uint8Array; json: string }[] }, spentBy?: ReadonlySet<string>): { stats: number; tasks: number } | null {
     const { fromDay, stats, tasks } = built;
     const skipped = new Set(unread);
     const read = (row: Json) => !skipped.has(row.station ?? "");
+    const usageRead = spentBy === undefined ? read : (row: Json) => spentBy.has(row.station ?? "");
     let changed = { stats: 0, tasks: 0 };
     // (the write taken first: begun deferred, its read then write was refused at once while the process beside it wrote)
     this.#db.exec("BEGIN IMMEDIATE");
@@ -997,10 +1148,10 @@ export class CommaStats {
       }
       changed = {
         stats: includeUsage
-          ? this.stats.write(stats, (row) => row.day !== undefined && row.day >= fromDay && read(row),
+          ? this.stats.write(stats, (row) => row.day !== undefined && row.day >= fromDay && usageRead(row),
               indexed ? () => statsAgeCandidates(this.#db, fromDay) : undefined)
           : this.stats.write(stats, () => false, () => []),
-        tasks: this.tasks.write(tasks, read),
+        tasks: gone === undefined ? this.tasks.write(tasks, read) : this.tasks.write(tasks, gone.drop, gone.candidates),
       };
       this.#db.exec("COMMIT");
       this.stats.commitCache();

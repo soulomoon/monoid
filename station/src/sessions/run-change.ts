@@ -1,4 +1,4 @@
-import { chosenSpeed } from "../../../client/core-ts/src/model-speed.ts";
+import { chosenSpeed } from "../../../shared/model-speed.ts";
 // A session's run changed (lifecycle.ts `configure`): how it ran and how it runs now, as its chat's notice keeps them
 // (rows.ts RunChange), and the notice's words where a chat shows no more than them (Slack, Feishu, an app from before).
 import { runtimeKind, runtimeLabel } from "../agents/runtime.ts";

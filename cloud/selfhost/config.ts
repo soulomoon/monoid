@@ -42,7 +42,7 @@ export type Route = { role: Role; path: string; to: "api" | Site };
  * What deploy.py puts as the API's secrets, and what a self-hosted cloud sets besides the vars: each read from the
  * environment as well (env.ts says what each is).
  */
-const SECRETS = ["GOOGLE_CLIENT_SECRET", "AUTH_SIGNING_KEY", "ADMIN_TOKEN", "GRANT_SIGNING_JWK", "FEEDBACK_TOKEN", "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "FCM_SERVICE_ACCOUNT", "FCM_SERVICE_ACCOUNT_MORE", "APNS_KEY", "APNS_KEY_MORE", "GCP_TELEMETRY", "REVIEW_ACCOUNTS", "ADMIN_EMAIL", "RELAY_URL", "L4ES_DEFAULT_URL", "L4ES_ALLOWED_ORIGINS", "OAUTH_EXTRA_ORIGINS", "OIDC_ISSUER", "OIDC_NAME", "OIDC_ROLE_CLAIM", "MOVING"];
+const SECRETS = ["GOOGLE_CLIENT_SECRET", "AUTH_SIGNING_KEY", "ADMIN_TOKEN", "GRANT_SIGNING_JWK", "FEEDBACK_TOKEN", "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT", "FCM_SERVICE_ACCOUNT", "FCM_SERVICE_ACCOUNT_MORE", "APNS_KEY", "APNS_KEY_MORE", "GCP_TELEMETRY", "REVIEW_ACCOUNTS", "ADMIN_EMAIL", "RELAY_URL", "L4ES_ORIGIN", "L4ES_CLIENT_ID", "L4ES_CLIENT_SECRET", "OAUTH_EXTRA_ORIGINS", "OIDC_ISSUER", "OIDC_NAME", "OIDC_ROLE_CLAIM", "MOVING"];
 
 /**
  * The cloud's routes from the wrangler files. Each static site's first custom domain is its host (app.still.fail the
@@ -77,7 +77,11 @@ const text = (value: string) => JSON.stringify(value);
 const fromEnv = (names: string[]) => names.map((name) => `(name = ${text(name)}, fromEnvironment = ${text(name)})`);
 const json = (name: string, value: unknown) => `(name = ${text(name)}, json = ${text(JSON.stringify(value))})`;
 const flags = (config: Wrangler) => `compatibilityDate = ${text(config.compatibility_date)}, compatibilityFlags = [${(config.compatibility_flags ?? []).map(text).join(", ")}]`;
-const module = (file: string) => `modules = [(name = ${text(file)}, esModule = embed ${text(`workers/${file}`)})]`;
+const module = (file: string) => {
+  const modules = [`(name = ${text(file)}, esModule = embed ${text(`workers/${file}`)})`];
+  if (file === "api.js") modules.push('(name = "rules.wasm", wasm = embed "workers/rules.wasm")');
+  return `modules = [${modules.join(", ")}]`;
+};
 
 /** The workerd config: the router on the `http` socket, setup.ts on `setup`; directories (`objects`, `releases`, the
  * sites') and both sockets' addresses are the defaults the run script overrides (--directory-path, --socket-addr), and

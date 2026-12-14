@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS vault_plain (
   body TEXT NOT NULL,
   PRIMARY KEY (ws, id)
 );
+CREATE INDEX IF NOT EXISTS vault_plain_by_ws_owner_lc ON vault_plain (ws, lower(owner), id);
 CREATE TABLE IF NOT EXISTS vault_plain_lasts (
   ws TEXT NOT NULL,
   owner TEXT NOT NULL,
@@ -93,6 +94,7 @@ export function plainOk(prev: PlainItem | null, next: PlainItem, owner: string):
     if (sign !== null) return sign;
     if (l.env !== undefined && !(isStr(l.env, 100) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(l.env))) return "env is a variable's name";
     if (l.lasts !== undefined && !SCOPES.includes(l.lasts)) return "lasts is once, hour or chat";
+    if ((l as { mine?: unknown }).mine !== undefined && (l as { mine?: unknown }).mine !== true) return "mine is true or absent";
     if (l.about !== undefined && !isStr(l.about, ABOUT_MOST)) return `about is at most ${ABOUT_MOST} characters of text`;
   }
   return null;

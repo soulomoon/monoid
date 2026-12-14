@@ -60,7 +60,8 @@ export const SOURCES: Source[] = [
   source("qwen", "Qwen", { chat: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1" }),
   source("moonshotai", "Kimi", { chat: "https://api.moonshot.ai/v1" }),
   // Kimi Code's membership: its key, or the person's Kimi account signed in to (accounts/kimi.ts).
-  source("kimi-code", "Kimi Code", { anthropic: "https://api.kimi.com/coding", chat: "https://api.kimi.com/coding/v1" }),
+  source("kimi-code", "Kimi Code", { anthropic: "https://api.kimi.com/coding", chat: "https://api.kimi.com/coding/v1", responses: "https://api.kimi.com/coding/v1" }),
+  source("kimi-code-global", "Kimi Code (Global)", { anthropic: "https://api.kimi.ai/coding", chat: "https://api.kimi.ai/coding/v1", responses: "https://api.kimi.ai/coding/v1" }),
   source("zai", "Z.ai", { chat: "https://api.z.ai/api/coding/paas/v4" }),
   source("minimax", "MiniMax", { anthropic: "https://api.minimax.io/anthropic" }),
   source("xiaomi", "Xiaomi MiMo", { chat: "https://api.xiaomimimo.com/v1" }),
@@ -206,8 +207,10 @@ export function endpoints(source: Source, endpoint: string | undefined, protocol
 
 /// The runtimes a provider's profile can run, from where it speaks: Anthropic's protocol is Claude Code's, Responses
 /// Codex's; DeepSeek Harness and Pi speak all three (chat completions too: both on pi-ai).
-export const runtimesOf = (at: Endpoints): RuntimeKind[] => [
+export const runtimesOf = (at: Endpoints, extra: RuntimeKind[] = []): RuntimeKind[] => [
   ...(at.anthropic !== undefined ? (["claude"] as const) : []),
   ...(at.responses !== undefined ? (["codex"] as const) : []),
   ...(at.chat !== undefined || at.anthropic !== undefined || at.responses !== undefined ? (["dsh", "pi"] as const) : []),
+  ...extra,
+  ...(at.chat !== undefined || at.anthropic !== undefined || at.responses !== undefined ? (["mar"] as const) : []),
 ];

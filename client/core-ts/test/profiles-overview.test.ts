@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { FUTURE_HOURS, PAST_HOURS, _profilesOverviewExactRef, _simulateTotalUnmetForTest, normScope, profilesOverview, speedPool } from "../src/views/profiles-overview.ts";
+import { group, groupTitle, isUltra } from "../src/views/profiles.ts";
 import { apply, subscribe, v } from "./helpers.ts";
 import { base, overview, started, stationReplies, status } from "./station-fixture.ts";
 
@@ -221,6 +222,26 @@ test("the pools of a workspace's accounts: each model's, its accounts ready of a
   // a (20 of 25 shares, 80% of its week left) usable now, b (5, 70%) not till its five hours come back: what their weeks
   // hold, 64 + 14.
   assert.equal(claudePool.nowPct, 78);
+});
+
+test("a Pi profile signed in to Google AI Ultra is a Google account, but none of the Gemini pool: it has no allowance read", () => {
+  const pi = { id: "p", runtime: "pi", access: { kind: "subscription" } };
+  assert.equal(group(pi), "agy");
+  assert.equal(groupTitle(group(pi)), "Google");
+  assert.equal(group({ ...pi, access: { kind: "api-provider", provider: "deepseek" } }), "key", "a key of Pi's stays a key");
+  // (its plan says it, whichever runtime; one that says none, of a runtime of `ULTRA_RUNTIMES`, is read as it)
+  assert.equal(group({ ...pi, access: { kind: "subscription", plan: "google-ai-ultra" } }), "agy");
+  assert.equal(isUltra(pi) && isUltra({ ...pi, access: { kind: "subscription", plan: "google-ai-ultra" } }), true);
+  assert.equal(isUltra({ ...pi, access: { kind: "subscription", plan: "chatgpt" } }), false, "another plan of Pi's is not Ultra");
+  assert.equal(isUltra({ id: "c", runtime: "claude", access: { kind: "subscription" } }), false);
+  const items = [
+    { ...account("g", [{ label: "每周 · Gemini", usedPercent: 40, resetsAt: NOW + 50 * H, minutes: WEEK, scope: "gemini" }]), group: "agy" },
+    { ...account("p", []), group: "agy", profile: { ...pi, planText: "", checkTone: "green", quota: { state: "unsupported", windows: [] } } },
+    // (one whose plan says it, whatever runtime it names)
+    { ...account("q", []), group: "agy", profile: { id: "q", runtime: "agy", access: { kind: "subscription", plan: "google-ai-ultra" }, planText: "", checkTone: "green", quota: { state: "unsupported", windows: [] } } },
+  ];
+  const { pools } = profilesOverview(items, () => undefined, NOW, 480);
+  assert.deepEqual(pools.map((p) => [p.title, p.ready, p.total]), [["Gemini", 1, 1]]);
 });
 
 test("Gemini: the allowance's own scope and a station's spending by it, of this release or before, draw what was spent and its refills", () => {

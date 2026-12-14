@@ -249,13 +249,22 @@ export class DriveKept {
     return { kind: r[0] === "played" || r[0] === "chat" || r[0] === "sent" || r[0] === "outbox" || r[0] === "plugin" ? r[0] : "file", mtime: Number(r[1]), size: Number(r[2]), type: String(r[3] ?? ""), used: Number(r[4]) };
   }
 
-  /// A file and its parts let go: their rows at once, their bytes after.
+  /// A file and its parts let go: their rows at once, in one transaction (one commit, not one for each table), their
+  /// bytes after (store's drive_kept.pion `drop_k`).
   #drop(sql: Sql, id: string): Effect.Effect<void> {
-    const keys = sql.all("SELECT key FROM part WHERE id = ?", [id]).map((r) => String(r[0]));
-    sql.run("DELETE FROM part WHERE id = ?", [id]);
-    sql.run("DELETE FROM kept WHERE id = ?", [id]);
-    sql.run("DELETE FROM origin WHERE id = ?", [id]);
-    sql.run("DELETE FROM wanted WHERE id = ?", [id]);
+    let keys: string[] = [];
+    sql.exec("BEGIN IMMEDIATE");
+    try {
+      keys = sql.all("SELECT key FROM part WHERE id = ?", [id]).map((r) => String(r[0]));
+      sql.run("DELETE FROM part WHERE id = ?", [id]);
+      sql.run("DELETE FROM kept WHERE id = ?", [id]);
+      sql.run("DELETE FROM origin WHERE id = ?", [id]);
+      sql.run("DELETE FROM wanted WHERE id = ?", [id]);
+      sql.exec("COMMIT");
+    } catch (e) {
+      sql.exec("ROLLBACK");
+      throw e;
+    }
     return this.#forget(keys);
   }
 
@@ -396,7 +405,8 @@ export class DriveKept {
         const left = (this.#writing.get(id) ?? 1) - 1;
         if (left > 0) this.#writing.set(id, left);
         else this.#writing.delete(id);
-        if (exit._tag === "Failure") sql.run("DELETE FROM part WHERE key = ?", [key]);
+        // (by its primary key, and its storage key so a part put again since stays: never the table walked for `key`)
+        if (exit._tag === "Failure") sql.run("DELETE FROM part WHERE id = ? AND at = ? AND length = ? AND key = ?", [id, offset, bytes.length, key]);
       }))));
       if (wrote._tag === "Failure") {
         yield* this.#forget([key]);
@@ -698,6 +708,20 @@ export class DriveKept {
         const id = String(r[0]);
         if (!this.#writing.has(id)) yield* this.#drop(sql, id);
       }
+    });
+  }
+
+  /// Every chat's files kept let go of (`cache.clearAll`), and those asked to load (`wanted`) no longer: what is being
+  /// written stays (`forgetChat`'s), and the drives' with `clear`.
+  clearChats(): Effect.Effect<void> {
+    return Effect.gen({ self: this }, function* () {
+      const sql = yield* this.#db();
+      if (sql === null) return;
+      for (const r of sql.all("SELECT id FROM kept WHERE kind = 'chat'")) {
+        const id = String(r[0]);
+        if (!this.#writing.has(id)) yield* this.#drop(sql, id);
+      }
+      sql.run("DELETE FROM wanted WHERE kind = 'chat'");
     });
   }
 

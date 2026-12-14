@@ -17,7 +17,7 @@ export { CoreError };
 
 // ── what is sent to a station (its admin API's inputs) ──
 
-export type ConnectKind = "slack" | "feishu" | "weixin";
+export type ConnectKind = "slack" | "feishu" | "weixin" | "telegram";
 
 /** POST /connects, PUT /connects/:id. Blank or missing tokens keep the stored ones. */
 interface ConnectInput {
@@ -135,7 +135,7 @@ interface MachineSaid { person: boolean; text: string; at: number | null }
 export interface RelayPlace { id: string; name: string; kind: "channel" | "topics" | "group"; private?: boolean; used?: number }
 
 /** A connect a chat can be relayed through, with its places (none, and why, when they could not be read). */
-export interface RelayConnect { id: string; kind: "slack" | "feishu" | "lark" | "weixin"; name: string; team: string | null; botImage?: string | null; preferred?: boolean; places: RelayPlace[]; error?: string }
+export interface RelayConnect { id: string; kind: "slack" | "feishu" | "lark" | "weixin" | "telegram"; name: string; team: string | null; botImage?: string | null; preferred?: boolean; places: RelayPlace[]; error?: string }
 
 /** A person in a place, as a relayed chat's note can mention them (「附言里 @ 人」). */
 export interface RelayPerson { id: string; name: string; aka?: string; picture?: string }

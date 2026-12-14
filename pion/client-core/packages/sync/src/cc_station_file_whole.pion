@@ -45,9 +45,20 @@ let FILE_KEPT_GET : String = "SELECT type, used, bytes FROM file_kept WHERE stat
 let FILE_KEPT_USED : String = "UPDATE file_kept SET used = ? WHERE station = ? AND session = ? AND name = ? AND kind = ?"
 let FILE_KEPT_PUT : String = "INSERT OR REPLACE INTO file_kept (station, session, name, kind, type, size, used, bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
 let FILE_KEPT_TOTAL : String = "SELECT coalesce(sum(size), 0) FROM file_kept"
-let FILE_KEPT_OLDEST : String = "SELECT station, session, name, kind, size FROM file_kept ORDER BY used"
+let FILE_KEPT_SIZE : String = "SELECT size FROM file_kept WHERE station = ? AND session = ? AND name = ? AND kind = ?"
+/// The least lately shown first (`file_kept_used`, ties as that index holds them), a page at a time after the last read.
+let FILE_KEPT_OLDEST : String = "SELECT rowid, used, station, session, name, size FROM file_kept ORDER BY used, rowid LIMIT ?"
+let FILE_KEPT_OLDEST_AFTER : String = "SELECT rowid, used, station, session, name, size FROM file_kept WHERE (used, rowid) > (?, ?) ORDER BY used, rowid LIMIT ?"
 let FILE_KEPT_DROP : String = "DELETE FROM file_kept WHERE station = ? AND session = ? AND name = ? AND kind = ?"
-let FILE_KEPT_HAS : String = "SELECT 1 FROM file_kept WHERE station = ? AND session = ? AND name = ? AND kind IN ('thumb', 'poster') LIMIT 1"
+/// The most kept files let go of by one statement, and read of the least lately shown a page.
+pub let FILE_KEPT_DROP_BATCH : Int = 64
+pub let FILE_KEPT_OLDEST_PAGE : Int = 128
+/// What all that is kept weighs (`sum(size)`), held in memory by the table's generation on a trusted handle: the
+/// `db.row_caches` key, its one entry `v`.
+let FILE_KEPT_TOTAL_CACHE : String = "file_kept_total"
+/// Which of a page's files (`?1` `[[session, name], …]` as JSON, of station `?2`) have a picture kept, each by the
+/// primary key's first three columns.
+let FILE_KEPT_HAS_MANY : String = "SELECT k.value ->> 0, k.value ->> 1 FROM json_each(?1) AS k WHERE EXISTS (SELECT 1 FROM file_kept AS f WHERE f.station = ?2 AND f.session = k.value ->> 0 AND f.name = k.value ->> 1 AND f.kind IN ('thumb', 'poster'))"
 
 /// What a chat shows small, as kept here (`kind`: `thumb`, `poster`): its type and bytes (base64), noted as shown now;
 /// None where it is not kept (or the table was never made).
@@ -62,51 +73,157 @@ fn ClientCore::kept_file(self : ClientCore, st : String, session : String, name 
   }
   let r = rows[0]
   if at - sql::col_int64(r, 1) >= FILE_SHOWN_EVERY {
-    let _ = self.db.run(FILE_KEPT_USED, [kj_int(at), kj_str(st), kj_str(session), kj_str(name), kj_str(kind)])
+    let _ = self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Int] {
+      self.db.run(FILE_KEPT_USED, [kj_int(at), kj_str(st), kj_str(session), kj_str(name), kj_str(kind)])
+    })
   }
   Some((sql::col_text(r, 0), sql::col_text(r, 2)))
 }
 
-/// Keeps what a chat shows small as its station sent it (`bytes`: base64); past `FILES_KEPT`, the least lately shown go.
+fn ClientCore::drop_kept_file(self : ClientCore, st : String, session : String, name : String, kind : String) -> Unit {
+  match self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Int] {
+    self.db.run(FILE_KEPT_DROP, [kj_str(st), kj_str(session), kj_str(name), kj_str(kind)])
+  }) {
+    sql::SqlResult::Ok(changed) => if changed > 0 {
+      self.forget_drawn_file(st, session, Some(name))
+      self.chat_told_again()
+    }
+    sql::SqlResult::Err(_) => ()
+  }
+}
+
+/// What all that is kept weighs as held in memory, where nothing wrote the table since (`FILE_KEPT_TOTAL_CACHE`).
+fn file_kept_total_held(db : sql::Sql) -> Option[Int64] {
+  if db.is_read_only() || !store::row_cache_trusted(db) { return None }
+  match db.row_caches.get(FILE_KEPT_TOTAL_CACHE) {
+    Some((gen, map)) if gen == db.table_generation("file_kept") =>
+    match map.get("v") {
+      Some((Some(total), _)) => Some(total)
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn file_kept_total_hold(db : sql::Sql, gen : Int64, total : Int64) -> Unit {
+  if db.is_read_only() || !store::row_cache_trusted(db) || db.table_generation("file_kept") != gen { return }
+  let map : Map[String, (Option[Int64], String)] = Map::new()
+  map.set("v", (Some(total), ""))
+  db.row_caches.set(FILE_KEPT_TOTAL_CACHE, (gen, map))
+}
+
+/// Keeps what a chat shows small as its station sent it (`bytes`: base64); past `FILES_KEPT`, the least lately shown go:
+/// what all that is kept weighs read whole once and then held in memory (the row replaced read by its key alone), the
+/// least lately shown read a page at a time and let go of `FILE_KEPT_DROP_BATCH` a statement, in the order and to the
+/// weight one at a time would.
 pub fn ClientCore::keep_file(self : ClientCore, st : String, session : String, name : String, kind : String, type_ : String, bytes : String) -> Unit {
+  let limit = FILES_KEPT
   if bytes.length() > FILE_KEPT_MOST {
     return
   }
   let at = (self.drive_kept.now)()
-  match self.db.exec(FILE_KEPT_DDL) {
-    sql::SqlResult::Ok(_) => ()
-    sql::SqlResult::Err(_) => return
+  let size = bytes.length().to_int64()
+  let key_params = [kj_str(st), kj_str(session), kj_str(name), kj_str(kind)]
+  let put_params = [kj_str(st), kj_str(session), kj_str(name), kj_str(kind), kj_str(type_), kj_int(size), kj_int(at), kj_str(bytes)]
+  let evicted : Array[(String, String, String)] = []
+  let mut kept_ok = false
+  let mut held_at : Option[(Int64, Int64)] = None
+  let saved = self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Unit] {
+    if !self.db.verified_tables.contains("file_kept") {
+      match self.db.exec(FILE_KEPT_DDL) {
+        sql::SqlResult::Ok(_) => if !self.db.is_read_only() { self.db.verified_tables.set("file_kept", true) }
+        sql::SqlResult::Err(_) => return sql::SqlResult::Ok(())
+      }
+    }
+    // (held: what the row this replaces weighed, read by its key, takes the place of reading the whole table again)
+    let held = match file_kept_total_held(self.db) {
+      Some(total) => match self.db.all(FILE_KEPT_SIZE, key_params) {
+        sql::SqlResult::Ok(r) => Some(total - (if r.length() > 0 { sql::col_int64(r[0], 0) } else { 0L }))
+        sql::SqlResult::Err(_) => None
+      }
+      None => None
+    }
+    let put_res = match self.db.run(FILE_KEPT_PUT, put_params) {
+      sql::SqlResult::Ok(n) => sql::SqlResult::Ok(n)
+      sql::SqlResult::Err(e) if e.message.contains("no such table") => {
+        self.db.verified_tables.remove("file_kept")
+        match self.db.exec(FILE_KEPT_DDL) {
+          sql::SqlResult::Ok(_) => {
+            if !self.db.is_read_only() { self.db.verified_tables.set("file_kept", true) }
+            self.db.run(FILE_KEPT_PUT, put_params)
+          }
+          sql::SqlResult::Err(de) => sql::SqlResult::Err(de)
+        }
+      }
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    }
+    match put_res {
+      sql::SqlResult::Ok(_) => ()
+      sql::SqlResult::Err(_) => return sql::SqlResult::Ok(())
+    }
+    kept_ok = true
+    let mut total = match held {
+      Some(rest) => rest + size
+      None => match self.db.all(FILE_KEPT_TOTAL, []) {
+        sql::SqlResult::Ok(r) => if r.length() > 0 { sql::col_int64(r[0], 0) } else { 0L }
+        sql::SqlResult::Err(_) => return sql::SqlResult::Ok(())
+      }
+    }
+    if total > limit {
+      let drops : Array[base_codec::Json] = []
+      let mut after : Option[(base_codec::Json, base_codec::Json)] = None
+      let mut more = true
+      while more && total * FILES_KEPT_TO_DEN > limit * FILES_KEPT_TO_NUM {
+        let page = match after {
+          None => self.db.all(FILE_KEPT_OLDEST, [kj_int(FILE_KEPT_OLDEST_PAGE.to_int64())])
+          Some((used, rowid)) => self.db.all(FILE_KEPT_OLDEST_AFTER, [used, rowid, kj_int(FILE_KEPT_OLDEST_PAGE.to_int64())])
+        }
+        let rows = match page {
+          sql::SqlResult::Ok(r) => r
+          sql::SqlResult::Err(_) => break
+        }
+        more = rows.length() == FILE_KEPT_OLDEST_PAGE
+        for r in rows {
+          if total * FILES_KEPT_TO_DEN <= limit * FILES_KEPT_TO_NUM {
+            break
+          }
+          drops.push(r[0])
+          evicted.push((sql::col_text(r, 2), sql::col_text(r, 3), sql::col_text(r, 4)))
+          total = total - sql::col_int64(r, 5)
+          after = Some((r[1], r[0]))
+        }
+      }
+      let mut from = 0
+      while from < drops.length() {
+        let n = if drops.length() - from < FILE_KEPT_DROP_BATCH { drops.length() - from } else { FILE_KEPT_DROP_BATCH }
+        let marks : Array[String] = []
+        let params : Array[base_codec::Json] = []
+        for j in from..<(from + n) {
+          marks.push("?")
+          params.push(drops[j])
+        }
+        match self.db.run("DELETE FROM file_kept WHERE rowid IN (" + marks.join(", ") + ")", params) {
+          sql::SqlResult::Ok(_) => ()
+          // (what is held of the total no longer says what is kept: read whole again next time)
+          sql::SqlResult::Err(_) => return sql::SqlResult::Ok(())
+        }
+        from = from + n
+      }
+    }
+    held_at = Some((self.db.table_generation("file_kept"), total))
+    sql::SqlResult::Ok(())
+  })
+  match (saved, held_at) {
+    (sql::SqlResult::Ok(_), Some((gen, total))) => file_kept_total_hold(self.db, gen, total)
+    _ => ()
   }
-  match self.db.run(FILE_KEPT_PUT, [kj_str(st), kj_str(session), kj_str(name), kj_str(kind), kj_str(type_), kj_int(bytes.length().to_int64()), kj_int(at), kj_str(bytes)]) {
-    sql::SqlResult::Ok(_) => ()
-    sql::SqlResult::Err(_) => return
-  }
-  self.forget_drawn_file(st, session, Some(name))
-  let mut total = match self.db.all(FILE_KEPT_TOTAL, []) {
-    sql::SqlResult::Ok(r) => if r.length() > 0 { sql::col_int64(r[0], 0) } else { 0L }
-    sql::SqlResult::Err(_) => 0L
-  }
-  if total <= FILES_KEPT {
+  if kept_ok {
+    self.forget_drawn_file(st, session, Some(name))
+    for ev in evicted {
+      self.forget_drawn_file(ev.0, ev.1, Some(ev.2))
+    }
     self.chat_told_again()
-    return
   }
-  let rows = match self.db.all(FILE_KEPT_OLDEST, []) {
-    sql::SqlResult::Ok(r) => r
-    sql::SqlResult::Err(_) => {
-      self.chat_told_again()
-      return
-    }
-  }
-  for i in 0..<rows.length() {
-    if total * FILES_KEPT_TO_DEN <= FILES_KEPT * FILES_KEPT_TO_NUM {
-      break
-    }
-    let r = rows[i]
-    let _ = self.db.run(FILE_KEPT_DROP, [r[0], r[1], r[2], r[3]])
-    self.forget_drawn_file(sql::col_text(r, 0), sql::col_text(r, 1), Some(sql::col_text(r, 2)))
-    total = total - sql::col_int64(r, 4)
-  }
-  self.chat_told_again()
 }
 
 /// A chat's file whole (`requests.ts` `file` through `whole-file.ts` `wholeFile`/`once`): one read for every asker of

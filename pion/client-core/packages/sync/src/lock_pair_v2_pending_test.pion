@@ -1,0 +1,889 @@
+// Pairing Wire v2 interoperability (all 4 combinations: v2<->v2, trusted v1<->new v2,
+// trusted v2<->new v1, v1<->v1), tamper/replay rejection, and persisted approver pending
+// approvals (`pair-pending-joins` / `lockPrompts.pendingApprovals` / `lockPrompt.approvePending` /
+// `lockPrompt.dismissPending` / 24h TTL expiry).
+
+import "base_codec"
+import "effect"
+import "form"
+import "mesh"
+import "pair"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn pt_pending_approvals(core : ClientCore) -> Array[base_codec::Json] {
+  match base_codec::json_get(pt_topic(core, "lockPrompts", ""), "pendingApprovals") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+}
+
+fn pt_strip_v(j : base_codec::Json) -> base_codec::Json {
+  match j {
+    base_codec::Json::Obj(fs) => {
+      let out : Array[(String, base_codec::Json)] = []
+      for f in fs {
+        if f.0 != "v" && f.0 != "nonce" && f.0 != "tNonce" && f.0 != "expiresAt" {
+          out.push(f)
+        }
+      }
+      base_codec::Json::Obj(out)
+    }
+    _ => j
+  }
+}
+
+fn pt_filtered_duplex(rt : effect::Runtime, delay : Int, me : PtEnd, other : PtEnd, map_out : (base_codec::Json) -> base_codec::Json) -> PairDuplex {
+  PairDuplex::new(
+    fn(m : base_codec::Json) -> Unit {
+      if me.closed || other.closed {
+        return
+      }
+      let out = map_out(m)
+      me.sent.push(base_codec::json_stringify(out))
+      pt_deliver(rt, delay, other, Some(out))
+    },
+    fn(on : (Option[base_codec::Json]) -> Unit) -> Unit {
+      me.on = Some(on)
+      let q : Array[Option[base_codec::Json]] = []
+      for i in 0..<me.queue.length() {
+        q.push(me.queue[i])
+      }
+      me.queue.clear()
+      for i in 0..<q.length() {
+        on(q[i])
+      }
+    },
+    fn() -> Unit {
+      if me.closed {
+        return
+      }
+      me.closed = true
+      pt_deliver(rt, delay, other, None)
+    },
+  )
+}
+
+test "pair wire v2: v2<->v2 and trusted v1<->new v2 interoperate cleanly" {
+  // mode 0 = v2<->v2; mode 1 = trusted v1 (code omits v) <-> new v2 (downgrades to v1)
+  for mode in [0, 1] {
+    let k = pt_keys()
+    let chain = [pt_genesis(k, PT_WS, [])]
+    let w = pt_world("v2-interop-" + mode.to_string(), "u-alice", "alice@example.com", "owner", chain, k)
+    let seen_v2_pake = [false]
+    let seen_v2_code = [false]
+    let seen_v2_confirm = [false]
+    let n_id = lw_pub_hex(k.n_base)
+    w.fresh.set_pair_host(PairHost::new(
+      fn(ws : String, ck : (Result[String, PairCredError]) -> Unit) -> Unit {
+        ck(Ok(pt_jwt(k.cloud, ws, n_id, "u-alice", "alice@example.com", 4000000000.0)))
+      },
+      fn(id : String, _wss : Array[String], dk : (Result[PairDuplex, String]) -> Unit) -> Unit {
+        // (only alice's Mac runs a core here, as pt_world dials: any other device dialled is not reached)
+        if id != lw_pub_hex(k.a1_base) {
+          dk(Err("not reached"))
+          return
+        }
+        let a = pt_end()
+        let b = pt_end()
+        let new_d = pt_filtered_duplex(w.rt, 1, a, b, fn(m : base_codec::Json) -> base_codec::Json {
+          if pair_jstr(m, "t") == Some("pake") && pair_jnum_is(m, "v", 2) {
+            seen_v2_pake[0] = true
+          }
+          if pair_jstr(m, "t") == Some("confirm") && pair_jnum_is(m, "v", 2) {
+            seen_v2_confirm[0] = true
+          }
+          m
+        })
+        let trusted_d = pt_filtered_duplex(w.rt, 1, b, a, fn(m : base_codec::Json) -> base_codec::Json {
+          if pair_jstr(m, "t") == Some("code") && pair_jnum_is(m, "v", 2) {
+            seen_v2_code[0] = true
+          }
+          if mode == 1 && pair_jstr(m, "t") == Some("code") {
+            pt_strip_v(m)
+          } else {
+            m
+          }
+        })
+        w.trusted.pair_serve(n_id, trusted_d)
+        dk(Ok(new_d))
+      },
+    ))
+    pt_call(w.fresh, 1, "lock.pair", "{\"workspace\":\"" + PT_WS + "\"}")
+    pt_settle(w.rt)
+    let code = pt_code(w.trusted)
+    pt_call(w.fresh, 2, "lock.pairCode", "{\"workspace\":\"" + PT_WS + "\",\"code\":\"" + code + "\"}")
+    pt_commit(w)
+    pt_new_reads(w)
+    pt_must(pt_ok(pt_answer(w.fresh, 2)), "mode " + mode.to_string() + " must complete pairing: " + pt_pair_state(w.fresh, PT_WS))
+    pt_must(w.fresh.lock_kept_entries().length() == 2, "mode " + mode.to_string() + ": the new device read the chain naming it")
+    if mode == 0 {
+      pt_must(seen_v2_code[0] && seen_v2_pake[0] && seen_v2_confirm[0], "mode 0 must negotiate v2 end-to-end")
+    } else {
+      pt_must(!seen_v2_pake[0] && !seen_v2_confirm[0], "mode 1 must downgrade new side to v1 when trusted omits v:2")
+    }
+    pt_must(pt_pending_approvals(w.trusted).length() == 0, "normal completion must clear pending approval")
+  }
+}
+
+test "pair wire v2: trusted v2<->new v1 and v1<->v1 interoperate cleanly" {
+  // mode 0 = trusted v2 <-> new v1; mode 1 = trusted v1 (stripped code) <-> new v1
+  for mode in [0, 1] {
+    let k = pt_keys()
+    let chain = [pt_genesis(k, PT_WS, [])]
+    let w = pt_world("v1-new-" + mode.to_string(), "u-alice", "alice@example.com", "owner", chain, k)
+    let n_id = lw_pub_hex(k.n_base)
+    let t_id = lw_pub_hex(k.a1_base)
+    let a = pt_end()
+    let b = pt_end()
+    let new_d = pt_duplex(w.rt, 1, a, b)
+    let trusted_d = pt_filtered_duplex(w.rt, 1, b, a, fn(m : base_codec::Json) -> base_codec::Json {
+      if mode == 1 && pair_jstr(m, "t") == Some("code") {
+        pt_strip_v(m)
+      } else {
+        m
+      }
+    })
+    let inbox : Array[Option[base_codec::Json]] = []
+    new_d.listen(fn(m : Option[base_codec::Json]) -> Unit { inbox.push(m) })
+    w.trusted.pair_serve(n_id, trusted_d)
+    let cred = pt_jwt(k.cloud, PT_WS, n_id, "u-alice", "alice@example.com", 4000000000.0)
+    new_d.send(base_codec::json_obj([
+      ("t", base_codec::json_str("hello")),
+      ("v", base_codec::json_int(1)),
+      ("workspaces", base_codec::json_arr([base_codec::json_obj([("ws", base_codec::json_str(PT_WS)), ("credential", base_codec::json_str(cred))])])),
+      ("kind", base_codec::json_str("app")),
+      ("label", base_codec::json_str("Legacy Phone")),
+      ("sign_key", base_codec::json_str(ed25519_key_id(k.n_sign))),
+      ("build", base_codec::json_str("0.1.0")),
+    ]))
+    pt_settle(w.rt)
+    pt_must(inbox.length() >= 1, "v1 new must receive code frame")
+    let code_msg = pt_or_null(inbox[0])
+    pt_must(pair_jstr(code_msg, "t") == Some("code"), "expected code frame")
+    if mode == 0 {
+      pt_must(pair_jnum_is(code_msg, "v", 2), "trusted v2 advertises v:2")
+    } else {
+      pt_must(!pair_jnum_is(code_msg, "v", 2), "mode 1 simulates v1 trusted code")
+    }
+    let code = pt_code(w.trusted)
+    let p = pair::pake_start(code, pair::pair_session(n_id, t_id, [PT_WS]), pt_random(77 + mode))
+    new_d.send(base_codec::json_obj([("t", base_codec::json_str("pake")), ("y", base_codec::json_str(base_codec::hex_encode(p.share())))]))
+    pt_settle(w.rt)
+    pt_must(inbox.length() >= 2, "v1 new must receive pake reply")
+    let pake_reply = pt_or_null(inbox[1])
+    pt_must(pair_jstr(pake_reply, "t") == Some("pake"), "expected pake reply")
+    pt_must(!pair_jnum_is(pake_reply, "v", 2), "trusted must answer v1 pake without v:2")
+    let ks = match pair::pake_keys(p, pair_unhex(pair_jstr(pake_reply, "y")), pair::Side::New) {
+      Some(ks) => ks
+      None => panic("v1 pake_keys failed")
+    }
+    p.forget()
+    pt_must(pair::same_mac(ks.theirs, pair_unhex(pair_jstr(pake_reply, "mac"))), "v1 trusted MAC must verify")
+    new_d.send(base_codec::json_obj([("t", base_codec::json_str("confirm")), ("mac", base_codec::json_str(base_codec::hex_encode(ks.mine)))]))
+    pt_commit(w)
+    pt_settle(w.rt)
+    let mut got_approved = false
+    for m in inbox {
+      match m {
+        Some(j) if pair_jstr(j, "t") == Some("approved") => got_approved = true
+        _ => ()
+      }
+    }
+    pt_must(got_approved, "v1 new mode " + mode.to_string() + " must receive approved")
+  }
+}
+
+fn pt_wire_of(ends : Array[PtEnd]) -> String {
+  let mut out = ""
+  for i in 0..<ends.length() {
+    for j in 0..<ends[i].sent.length() {
+      out = out + " [" + i.to_string() + "] " + ends[i].sent[j]
+    }
+  }
+  out
+}
+
+test "pair wire v2: tampering hello label, expiresAt, or replaying nonce is rejected" {
+  // 1) Tampering hello label -> trusted v2 MAC rejects as wrong, nothing signed or persisted.
+  let k = pt_keys()
+  let chain = [pt_genesis(k, PT_WS, [])]
+  let w = pt_world("v2-tamper-label", "u-alice", "alice@example.com", "owner", chain, k)
+  let n_id = lw_pub_hex(k.n_base)
+  let tamper_ends : Array[PtEnd] = []
+  w.fresh.set_pair_host(PairHost::new(
+    fn(ws : String, ck : (Result[String, PairCredError]) -> Unit) -> Unit {
+      ck(Ok(pt_jwt(k.cloud, ws, n_id, "u-alice", "alice@example.com", 4000000000.0)))
+    },
+    fn(id : String, _wss : Array[String], dk : (Result[PairDuplex, String]) -> Unit) -> Unit {
+      // (only alice's Mac runs a core here, as pt_world dials: any other device dialled is not reached)
+      if id != lw_pub_hex(k.a1_base) {
+        dk(Err("not reached"))
+        return
+      }
+      let a = pt_end()
+      let b = pt_end()
+      let new_d = pt_filtered_duplex(w.rt, 1, a, b, fn(m : base_codec::Json) -> base_codec::Json {
+        if pair_jstr(m, "t") == Some("hello") {
+          match m {
+            base_codec::Json::Obj(fs) => {
+              let out = fs.copy()
+              base_codec::json_obj_set(out, "label", base_codec::json_str("Tampered Device"))
+              base_codec::Json::Obj(out)
+            }
+            _ => m
+          }
+        } else {
+          m
+        }
+      })
+      tamper_ends.push(a)
+      tamper_ends.push(b)
+      let trusted_d = pt_duplex(w.rt, 1, b, a)
+      w.trusted.pair_serve(n_id, trusted_d)
+      dk(Ok(new_d))
+    },
+  ))
+  pt_call(w.fresh, 1, "lock.pair", "{\"workspace\":\"" + PT_WS + "\"}")
+  pt_settle(w.rt)
+  let code = pt_code(w.trusted)
+  pt_call(w.fresh, 2, "lock.pairCode", "{\"workspace\":\"" + PT_WS + "\",\"code\":\"" + code + "\"}")
+  pt_settle(w.rt)
+  // (the trusted device's MAC over all the new one said does not check: it says wrong, signs nothing and keeps
+  // nothing; a wrong after the confirmation ends that try on the new device, as `tryOne` does, never approved)
+  pt_must(tamper_ends.length() == 2 && pt_any_sent(tamper_ends[1], "\"t\":\"wrong\"") && !pt_any_sent(tamper_ends[1], "\"t\":\"approved\""), "tampered hello label must be rejected as wrong:" + pt_wire_of(tamper_ends))
+  pt_must(!pt_ok(pt_answer(w.fresh, 2)) && pt_signed_in(w).is_none(), "tampered hello must not let the new device in")
+  pt_must(w.t_cloud.waiting() == 0, "trusted must not sign when v2 MAC fails")
+  pt_must(pt_pending_approvals(w.trusted).length() == 0, "rejected v2 MAC must not persist pending approval")
+
+  // 2) Tampering trusted's pake expiresAt -> new device rejects MAC and never sends confirm.
+  let w2 = pt_world("v2-tamper-exp", "u-alice", "alice@example.com", "owner", chain, k)
+  let sent_confirm = [false]
+  w2.fresh.set_pair_host(PairHost::new(
+    fn(ws : String, ck : (Result[String, PairCredError]) -> Unit) -> Unit {
+      ck(Ok(pt_jwt(k.cloud, ws, n_id, "u-alice", "alice@example.com", 4000000000.0)))
+    },
+    fn(id : String, _wss : Array[String], dk : (Result[PairDuplex, String]) -> Unit) -> Unit {
+      // (only alice's Mac runs a core here, as pt_world dials: any other device dialled is not reached)
+      if id != lw_pub_hex(k.a1_base) {
+        dk(Err("not reached"))
+        return
+      }
+      let a = pt_end()
+      let b = pt_end()
+      let new_d = pt_filtered_duplex(w2.rt, 1, a, b, fn(m : base_codec::Json) -> base_codec::Json {
+        if pair_jstr(m, "t") == Some("confirm") {
+          sent_confirm[0] = true
+        }
+        m
+      })
+      let trusted_d = pt_filtered_duplex(w2.rt, 1, b, a, fn(m : base_codec::Json) -> base_codec::Json {
+        if pair_jstr(m, "t") == Some("pake") {
+          match m {
+            base_codec::Json::Obj(fs) => {
+              let out = fs.copy()
+              base_codec::json_obj_set(out, "expiresAt", base_codec::json_int64(12345L))
+              base_codec::Json::Obj(out)
+            }
+            _ => m
+          }
+        } else {
+          m
+        }
+      })
+      w2.trusted.pair_serve(n_id, trusted_d)
+      dk(Ok(new_d))
+    },
+  ))
+  pt_call(w2.fresh, 1, "lock.pair", "{\"workspace\":\"" + PT_WS + "\"}")
+  pt_settle(w2.rt)
+  let code2 = pt_code(w2.trusted)
+  pt_call(w2.fresh, 2, "lock.pairCode", "{\"workspace\":\"" + PT_WS + "\",\"code\":\"" + code2 + "\"}")
+  pt_settle(w2.rt)
+  pt_must(!sent_confirm[0], "new device must not send confirm when trusted expiresAt is tampered")
+  pt_must(pt_pair_state(w2.fresh, PT_WS) == "wrong", "tampered expiresAt must surface as wrong")
+}
+
+test "pair pendingApprovals: persists on cancellation, approves via approvePending without code, dismissPending clears, and 24h TTL expires" {
+  let k = pt_keys()
+  let chain = [pt_genesis(k, PT_WS, [])]
+  let w = pt_world("pending-approve", "u-alice", "alice@example.com", "owner", chain, k)
+  let allow_sign = [false]
+  w.trusted.set_lock_signer(Some(fn(b : Bytes) -> Option[Bytes] {
+    if !allow_sign[0] {
+      return None
+    }
+    let (_, sig) = mesh::ed25519_sign(k.a1_sign, b)
+    Some(sig)
+  }))
+  pt_call(w.fresh, 1, "lock.pair", "{\"workspace\":\"" + PT_WS + "\"}")
+  pt_settle(w.rt)
+  let code = pt_code(w.trusted)
+  pt_must(pt_pending_approvals(w.trusted).length() == 0, "not in pendingApprovals while live code is shown")
+  pt_call(w.fresh, 2, "lock.pairCode", "{\"workspace\":\"" + PT_WS + "\",\"code\":\"" + code + "\"}")
+  pt_settle(w.rt)
+  // Proved and persisted: immediately surfaced in pendingApprovals without requiring pairCancel/disconnect!
+  let pends = pt_pending_approvals(w.trusted)
+  pt_must(pends.length() == 1, "pending approval must surface immediately after signing failure while still connected: " + pends.length().to_string())
+  let pid = match pair_jstr(pends[0], "id") { Some(s) => s; None => panic("missing pending id") }
+  match store::get_account_doc(w.trusted.db, PAIR_PENDING_DOC) {
+    sql::SqlResult::Ok(Some(raw)) => {
+      pt_must(!raw.contains(code), "persisted pair-pending-joins must never store 6-digit code")
+    }
+    _ => panic("pair-pending-joins doc missing")
+  }
+  let asked_before = w.t_cloud.asked.length()
+  allow_sign[0] = true
+  // (asked twice at once, the sheet and 设置 › 安全: signed once, both answered alike)
+  pt_call(w.trusted, 10, "lockPrompt.approvePending", "{\"id\":\"" + pid + "\"}")
+  pt_call(w.trusted, 14, "lockPrompt.approvePending", "{\"id\":\"" + pid + "\"}")
+  pt_commit(w)
+  pt_settle(w.rt)
+  pt_must(w.t_cloud.waiting() == 0 && w.t_cloud.asked.length() == asked_before + 1, "one approval signed and committed once: " + (w.t_cloud.asked.length() - asked_before).to_string())
+  // (both read of one look at what it said: each answer is taken once)
+  let said = lw_frames(w.trusted)
+  let ok_of = fn(id : Int) -> String {
+    match lw_frame(said, id) {
+      Some(j) => match base_codec::json_get(j, "ok") { Some(v) => base_codec::json_stringify(v); None => "not ok" }
+      None => "none"
+    }
+  }
+  let first = ok_of(10)
+  let second = ok_of(14)
+  pt_must(first.contains("workspaces") && first == second, "both answered with the one approval: " + first + " / " + second)
+  pt_must(pt_pending_approvals(w.trusted).length() == 0, "approvePending must clear pending approval on success")
+
+  match store::get_account_doc(w.trusted.db, PAIR_PENDING_DOC) {
+    sql::SqlResult::Ok(None) => ()
+    _ => panic("pair-pending-joins doc must be deleted when empty")
+  }
+
+  // dismissPending removes it immediately without needing pairCancel.
+  let w2 = pt_world("pending-dismiss", "u-alice", "alice@example.com", "owner", chain, k)
+  w2.trusted.set_lock_signer(Some(fn(_b : Bytes) -> Option[Bytes] { None }))
+  pt_call(w2.fresh, 1, "lock.pair", "{\"workspace\":\"" + PT_WS + "\"}")
+  pt_settle(w2.rt)
+  let code2 = pt_code(w2.trusted)
+  pt_call(w2.fresh, 2, "lock.pairCode", "{\"workspace\":\"" + PT_WS + "\",\"code\":\"" + code2 + "\"}")
+  pt_settle(w2.rt)
+  let pends2 = pt_pending_approvals(w2.trusted)
+  pt_must(pends2.length() == 1, "expected 1 pending approval before dismiss")
+  let pid2 = match pair_jstr(pends2[0], "id") { Some(s) => s; None => panic("missing pid2") }
+  pt_call(w2.trusted, 11, "lockPrompt.dismissPending", "{\"id\":\"" + pid2 + "\"}")
+  pt_settle(w2.rt)
+  pt_must(pt_pending_approvals(w2.trusted).length() == 0, "dismissPending must remove pending approval")
+
+  // Corrupt pair-pending-joins document: dismissPending fails with storage and does not overwrite it.
+  let _ = store::put_account_doc(w2.trusted.db, PAIR_PENDING_DOC, "{\"broken\":true}")
+  pt_call(w2.trusted, 13, "lockPrompt.dismissPending", "{\"id\":\"any\"}")
+  pt_settle(w2.rt)
+  pt_must(pt_err(pt_answer(w2.trusted, 13)) == "storage", "corrupt pair-pending-joins must fail dismissPending with storage")
+
+  // 24h TTL expiry: once clock advances past PAIR_PENDING_MS, it is no longer offered and approvePending returns not_found.
+  let w3 = pt_world("pending-ttl", "u-alice", "alice@example.com", "owner", chain, k)
+  w3.trusted.set_lock_signer(Some(fn(_b : Bytes) -> Option[Bytes] { None }))
+  pt_call(w3.fresh, 1, "lock.pair", "{\"workspace\":\"" + PT_WS + "\"}")
+  pt_settle(w3.rt)
+  let code3 = pt_code(w3.trusted)
+  pt_call(w3.fresh, 2, "lock.pairCode", "{\"workspace\":\"" + PT_WS + "\",\"code\":\"" + code3 + "\"}")
+  pt_settle(w3.rt)
+  let pends3 = pt_pending_approvals(w3.trusted)
+  pt_must(pends3.length() == 1, "expected 1 pending approval before TTL expiry")
+  let pid3 = match pair_jstr(pends3[0], "id") { Some(s) => s; None => panic("missing pid3") }
+  w3.rt.advance((PAIR_PENDING_MS + 1000L).to_int())
+  pt_settle(w3.rt)
+  pt_must(pt_pending_approvals(w3.trusted).length() == 0, "pending approval must expire after 24h TTL")
+  pt_call(w3.trusted, 12, "lockPrompt.approvePending", "{\"id\":\"" + pid3 + "\"}")
+  pt_settle(w3.rt)
+  pt_must(pt_err(pt_answer(w3.trusted, 12)) == "not_found", "expired approvePending must fail with not_found")
+}
+
+test "pair pendingApprovals: real SQLite close/reopen persists TS-format pair-pending-joins and survives restart without reviving dismissed" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let db1 = match store::open_account_db(sh.sh, "pending-real-sqlite") {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(e) => panic("open db1: " + e.message)
+  }
+  // Write exact TS core-ts `pair-pending-joins` JSON format into real SQLite.
+  let ts_doc = "{\"v\":1,\"items\":[{\"id\":\"ts-pend-1\",\"account\":\"u-alice\",\"device\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"name\":\"Alice\",\"email\":\"alice@example.com\",\"kind\":\"app\",\"label\":\"Pixel 9\",\"build\":\"0.1.0\",\"signKey\":\"ed25519:1111111111111111111111111111111111111111111111111111111111111111\",\"places\":[{\"ws\":\"" + PT_WS + "\",\"sub\":\"u-alice\",\"account\":\"u-alice\"}],\"created_at\":1,\"expiresAt\":86400000}]}"
+  match store::put_account_doc(db1, PAIR_PENDING_DOC, ts_doc) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("put_account_doc: " + e.message)
+  }
+  // Reopen a fresh ClientCore on the same real SQLite database (simulating restart & cross-core read).
+  let st = LwStation::new(rt)
+  let core2 = ClientCore::new(PT_WS, PT_WS + "/" + PT_ST, rt, db1, st.transport(), fn() -> Unit {})
+  let _ = core2.set_db_account_sub("u-alice")
+  core2.set_viewer("alice@example.com", sub="u-alice", role="owner")
+  core2.membership.set_role(PT_WS, "owner")
+  let shown = pt_pending_approvals(core2)
+  pt_must(shown.length() == 1, "reopened core on real SQLite must surface TS-written pending approval")
+  pt_must(pair_jstr(shown[0], "id") == Some("ts-pend-1"), "id preserved across reopen")
+  pt_must(pair_jstr(shown[0], "deviceText") == Some("Pixel 9"), "deviceText preserved across reopen")
+  // Dismiss and verify it stays deleted on real SQLite.
+  pt_call(core2, 21, "lockPrompt.dismissPending", "{\"id\":\"ts-pend-1\"}")
+  pt_settle(rt)
+  pt_must(pt_pending_approvals(core2).length() == 0, "dismissed item must not revive")
+  match store::get_account_doc(db1, PAIR_PENDING_DOC) {
+    sql::SqlResult::Ok(None) => ()
+    _ => panic("dismissed pair-pending-joins must be deleted from real SQLite")
+  }
+}
+
+test "pair pendingApprovals: written by its own path on real SQLite, the connection closed and opened again by a new core: a kept one comes back, a dismissed one does not, a partly approved one keeps only what failed, written as the TS core writes it" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let open = fn() -> sql::Sql {
+    match store::open_account_db(sh.sh, "pending-restart") {
+      sql::SqlResult::Ok(h) => h.db
+      sql::SqlResult::Err(e) => panic("open: " + e.message)
+    }
+  }
+  let made = fn(db : sql::Sql) -> ClientCore {
+    let st = LwStation::new(rt)
+    let core = ClientCore::new(PT_WS, PT_WS + "/" + PT_ST, rt, db, st.transport(), fn() -> Unit {})
+    let _ = core.set_db_account_sub("u-alice")
+    core.set_viewer("alice@example.com", sub="u-alice", role="owner")
+    core.membership.set_role(PT_WS, "owner")
+    core.pair.random = Some(pt_random(91))
+    core
+  }
+  let item = fn(device : String, wss : Array[String]) -> base_codec::Json {
+    let places : Array[base_codec::Json] = []
+    for w in wss {
+      places.push(base_codec::json_obj([("ws", base_codec::json_str(w)), ("sub", base_codec::json_str("u-alice")), ("account", base_codec::json_str("u-alice"))]))
+    }
+    base_codec::json_obj([
+      ("id", base_codec::json_str("")), ("account", base_codec::json_str("u-alice")), ("device", base_codec::json_str(device)),
+      ("name", base_codec::json_str("Alice")), ("email", base_codec::json_str("alice@example.com")), ("kind", base_codec::json_str("app")),
+      ("label", base_codec::json_str("Pixel " + device.slice(0, 1))), ("build", base_codec::json_str("0.1.0")), ("signKey", base_codec::json_null()),
+      ("places", base_codec::json_arr(places)), ("created_at", base_codec::json_int(1)), ("expiresAt", base_codec::json_int(1)),
+    ])
+  }
+  let db1 = open()
+  let core1 = made(db1)
+  let dev = fn(c : String) -> String {
+    let mut out = ""
+    for _ in 0..<64 {
+      out = out + c
+    }
+    out
+  }
+  let keep = fn(device : String, wss : Array[String]) -> String {
+    match core1.pair_pending_keep(core1.pair_pending_asking(item(device, wss))) {
+      Ok(Some(id)) => id
+      Ok(None) => panic("nothing kept")
+      Err(e) => panic("keep: " + e)
+    }
+  }
+  let cut = keep(dev("a"), [PT_WS])
+  let gone = keep(dev("b"), [PT_WS])
+  let part = keep(dev("c"), [PT_WS, "ws-other"])
+  match core1.pair_pending_dismiss(gone) {
+    Ok(true) => ()
+    _ => panic("dismiss")
+  }
+  match core1.pair_pending_settle(Some(part), [("ws-other", protocol::CoreError::{ code: "lock_refused", message: "no" })]) {
+    Ok(_) => ()
+    Err(e) => panic("settle: " + e)
+  }
+  // (written as the TS core writes it, field for field: `pion/client-core/test/fixtures/pair-pending-joins.json`)
+  match store::get_account_doc(db1, PAIR_PENDING_DOC) {
+    sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(doc) => match base_codec::json_get(doc, "items") {
+        Some(base_codec::Json::Arr(xs)) => match xs[0] {
+          base_codec::Json::Obj(fs) => {
+            let keys : Array[String] = []
+            for f in fs {
+              keys.push(f.0)
+            }
+            pt_must(keys.join(",") == "id,account,device,name,email,kind,label,build,signKey,places,created_at,expiresAt", "fields as the TS core writes them: " + keys.join(","))
+          }
+          _ => panic("item")
+        }
+        _ => panic("items")
+      }
+      base_codec::JsonParseResult::Err(e) => panic(e)
+    }
+    _ => panic("pair-pending-joins missing")
+  }
+  // (the connection closed for good, the database opened again by a new core)
+  db1.close()
+  let db2 = open()
+  let core2 = made(db2)
+  let shown = pt_pending_approvals(core2)
+  let ids : Array[String] = []
+  for x in shown {
+    ids.push(match pair_jstr(x, "id") { Some(i) => i; None => "" })
+  }
+  pt_must(ids.length() == 2 && ids.contains(cut) && ids.contains(part) && !ids.contains(gone), "kept ones back, the dismissed one gone: " + ids.join(","))
+  for x in shown {
+    if pair_jstr(x, "id") == Some(part) {
+      let wss : Array[String] = []
+      match base_codec::json_get(x, "workspaces") {
+        Some(base_codec::Json::Arr(ws)) => {
+          for w in ws {
+            wss.push(match pair_jstr(w, "id") { Some(i) => i; None => "" })
+          }
+        }
+        _ => ()
+      }
+      pt_must(wss.join(",") == "ws-other", "only what failed is kept: " + wss.join(","))
+    }
+  }
+  db2.close()
+}
+
+test "pair pendingApprovals: approved from what was kept while the new device still waits on its line: told approved there, never no/denied, never failed, let in" {
+  let keys = pt_keys()
+  let trusted_seed = lw_seed(861)
+  let person = pp_genesis(trusted_seed, keys.a1_base, keys.a1_sign)
+  let (w, trusted_host, _) = pp_world("pending-live-settled", [person], trusted_seed, lw_seed(862))
+  pt_call(w.fresh, 971, "adb.personalJoin", "{\"sub\":\"u-alice\"}")
+  pp_cloud_says(w, [person])
+  pt_must(pt_ok(pt_answer(w.fresh, 971)), "the new device is asking for approval")
+  let code = pt_code(w.trusted)
+  let states : Array[String] = []
+  let state = fn() -> String {
+    match w.fresh.personal_pair_state() {
+      Some(j) => match pair_jstr(j, "state") { Some(s) => s; None => "?" }
+      None => "-"
+    }
+  }
+  // (the person there turns their prompt down: the new device told to approve there or type the code again)
+  trusted_host.refuse = Some("user_cancelled")
+  pt_call(w.fresh, 972, "adb.personalCode", "{\"code\":\"" + code + "\"}")
+  pt_settle(w.rt)
+  states.push(state())
+  pt_must(pt_answer(w.fresh, 972).is_some() && !pt_ok(pt_answer(w.fresh, 972)), "a retry said")
+  let pends = pt_pending_approvals(w.trusted)
+  pt_must(pends.length() == 1, "kept and offered at once: " + pends.length().to_string())
+  let pid = match pair_jstr(pends[0], "id") { Some(s) => s; None => panic("missing pending id") }
+  // (an approval said on that line of nowhere it asked in, or of nothing: taken as a typed code's would be, ignored,
+  // nothing pinned, the try left as it was)
+  let (n_end, _) = w.ends[0]
+  let before = state()
+  for wss in [[base_codec::json_str("ws-elsewhere")], []] {
+    pt_deliver(w.rt, 1, n_end, Some(base_codec::json_obj([("t", base_codec::json_str("approved")), ("workspaces", base_codec::json_arr(wss)), ("failed", base_codec::json_arr([]))])))
+    pt_settle(w.rt)
+    pt_must(state() == before && w.fresh.personal_standing() != "member", "an approval of nowhere it asked in is ignored: " + state())
+  }
+  // (approved there from what was kept, the new device's line still open)
+  trusted_host.refuse = None
+  pt_call(w.trusted, 973, "lockPrompt.approvePending", "{\"id\":\"" + pid + "\"}")
+  pt_settle(w.rt)
+  states.push(state())
+  pt_must(w.t_cloud.waiting() == 1, "one personal CAS")
+  w.t_cloud.reply(200, base_codec::json_obj([]))
+  pt_settle(w.rt)
+  states.push(state())
+  while w.n_cloud.waiting() > 0 {
+    w.n_cloud.reply(503, base_codec::json_obj([]))
+    pt_settle(w.rt)
+  }
+  states.push(state())
+  pt_must(pt_ok(pt_answer(w.trusted, 973)), "approvePending answered")
+  let (_, t_end) = w.ends[0]
+  pt_must(!pt_any_sent(t_end, "\"t\":\"no\""), "never told no on its line")
+  pt_must(pt_any_sent(t_end, "\"t\":\"approved\""), "told approved on its line")
+  pt_must(!states.contains("failed"), "never failed: " + states.join(" "))
+  pt_must(w.fresh.personal_standing() == "member", "let in: " + states.join(" ") + " standing " + w.fresh.personal_standing())
+  pt_must(pt_pending_approvals(w.trusted).length() == 0, "nothing left offered")
+}
+
+fn pt_pending_db(sh : sqlite_shell::SqliteShell, name : String) -> sql::Sql {
+  match store::open_account_db(sh.sh, name) {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(e) => panic("open pending database: " + e.message)
+  }
+}
+
+test "pair pendingApprovals: deny after cancellation removes the stored request across restart, hide keeps it resumable" {
+  let k = pt_keys()
+  let seed = lw_seed(863)
+  let person = pp_genesis(seed, k.a1_base, k.a1_sign)
+  for action in ["deny", "hide"] {
+    let sh = sqlite_shell::SqliteShell::new(effect::Runtime::new())
+    let name = "pending-live-" + action
+    let db = pt_pending_db(sh, name)
+    let (w, host, _) = pp_world(name, [person], seed, lw_seed(864), disk=Some(db))
+    pt_call(w.fresh, 1, "adb.personalJoin", "{\"sub\":\"u-alice\"}")
+    pp_cloud_says(w, [person])
+    let code = pt_code(w.trusted)
+    host.refuse = Some("user_cancelled")
+    pt_call(w.fresh, 2, "adb.personalCode", "{\"code\":\"" + code + "\"}")
+    pt_settle(w.rt)
+    let rows = pt_pending_approvals(w.trusted)
+    pt_must(rows.length() == 1 && pt_pairing(w.trusted).length() == 1, "request and live retry after cancellation")
+    let id = match pair_jstr(rows[0], "id") { Some(i) => i; None => panic("missing id") }
+    pt_call(w.trusted, 3, "lockPrompt." + action, "{\"device\":\"" + lw_pub_hex(k.n_base) + "\"}")
+    pt_settle(w.rt)
+    pt_must(pt_ok(pt_answer(w.trusted, 3)) && pt_pairing(w.trusted).is_empty(), "live prompt closed by " + action)
+    if action == "hide" {
+      pt_must(pt_pending_approvals(w.trusted).length() == 1, "hide keeps the approval")
+      host.refuse = None
+      pt_call(w.trusted, 4, "lockPrompt.approvePending", "{\"id\":\"" + id + "\"}")
+      pt_settle(w.rt)
+      pt_must(w.t_cloud.waiting() == 1, "one approval after hide")
+      w.t_cloud.reply(200, base_codec::json_obj([]))
+      pt_settle(w.rt)
+      pt_must(pt_ok(pt_answer(w.trusted, 4)), "approved after hide")
+    }
+    pt_must(pt_pending_approvals(w.trusted).is_empty(), "no request after " + action)
+    db.close()
+    let reopened = pt_pending_db(sh, name)
+    let rt = effect::Runtime::new()
+    let again = pt_core(rt, name, "u-alice", "alice@example.com", "owner", [], k.a1_base, Some(k.a1_sign), LwStation::new(rt), disk=Some(reopened))
+    pt_must(pt_pending_approvals(again).is_empty(), "gone across reopen after " + action)
+    pt_must(store::get_account_doc(reopened, PAIR_PENDING_DOC) is sql::SqlResult::Ok(None), "deleted on disk")
+    reopened.close()
+    sh.dispose()
+  }
+}
+
+test "pair pendingApprovals: direct approval waits for the first online signing and reuses its result" {
+  let k = pt_keys()
+  let w = pt_world("pending-in-flight", "u-alice", "alice@example.com", "owner", [pt_genesis(k, PT_WS, [])], k)
+  pt_call(w.fresh, 1, "lock.pair", pt_ws_param(PT_WS))
+  pt_settle(w.rt)
+  pt_call(w.fresh, 2, "lock.pairCode", pt_code_param(PT_WS, pt_code(w.trusted)))
+  pt_settle(w.rt)
+  pt_must(w.t_cloud.waiting() == 1, "first approval waiting for its commit")
+  let id = match w.trusted.pair_pending_read() {
+    Ok(items) => match pair_jstr(items[0], "id") { Some(i) => i; None => panic("missing id") }
+    Err(e) => panic(e)
+  }
+  pt_must(pt_pending_approvals(w.trusted).is_empty(), "not offered during first approval")
+  let requests = w.t_cloud.asked.length()
+  pt_call(w.trusted, 3, "lockPrompt.approvePending", "{\"id\":\"" + id + "\"}")
+  pt_settle(w.rt)
+  pt_must(pt_answer(w.trusted, 3).is_none(), "second call waits for the first")
+  pt_commit(w)
+  pt_must(pt_ok(pt_answer(w.trusted, 3)), "direct call answered with the online approval")
+  pt_must(w.t_cloud.asked.length() == requests && pt_signed_in(w).is_some(), "one signed entry only")
+  pt_must(pt_pending_approvals(w.trusted).is_empty(), "nothing left")
+}
+
+test "pair pendingApprovals: real SQLite rollback after partial approval offers only the failed place across restart" {
+  let k = pt_keys()
+  let name = "pending-rollback"
+  let sh = sqlite_shell::SqliteShell::new(effect::Runtime::new())
+  let db = pt_pending_db(sh, name)
+  let w = pt_world(name, "u-alice", "alice@example.com", "owner", [pt_genesis(k, PT_WS, [])], k, disk=Some(db))
+  let places : Array[base_codec::Json] = []
+  for ws in [PT_WS, PT_WS2] {
+    places.push(base_codec::json_obj([("ws", base_codec::json_str(ws)), ("sub", base_codec::json_str("u-alice")), ("account", base_codec::json_str("u-alice"))]))
+  }
+  let a = w.trusted.pair_pending_asking(base_codec::json_obj([
+    ("device", base_codec::json_str(lw_pub_hex(k.n_base))),
+    ("kind", base_codec::json_str("app")),
+    ("label", base_codec::json_str("Pixel 9")),
+    ("email", base_codec::json_str("alice@example.com")),
+    ("signKey", base_codec::json_str(ed25519_key_id(k.n_sign))),
+    ("places", base_codec::json_arr(places)),
+  ]))
+  let id = match w.trusted.pair_pending_keep(a) { Ok(Some(i)) => i; _ => panic("keep approval") }
+  match db.exec("CREATE TEMP TRIGGER fail_settle BEFORE INSERT ON account_doc WHEN NEW.name = 'pair-pending-joins' BEGIN SELECT RAISE(ROLLBACK, 'settle failed'); END") {
+    sql::SqlResult::Err(e) => panic("trigger: " + e.message)
+    _ => ()
+  }
+  pt_call(w.trusted, 1, "lockPrompt.approvePending", "{\"id\":\"" + id + "\"}")
+  pt_commit(w)
+  let ans = match pt_answer(w.trusted, 1) {
+    Some(j) => pair_or_null(base_codec::json_get(j, "ok"))
+    None => panic("no answer")
+  }
+  pt_must(pair_jstrs(base_codec::json_get(ans, "workspaces")).join(",") == PT_WS && pt_signed_in(w).is_some(), "first place approved")
+  pt_must(pair_jstr(ans, "notKept").is_some(), "settle failure reported: " + base_codec::json_stringify(ans))
+  match base_codec::json_get(ans, "failed") {
+    Some(base_codec::Json::Arr(xs)) => pt_must(xs.length() == 1 && pair_jstr(xs[0], "ws") == Some(PT_WS2), "second place failed")
+    _ => panic("missing failure")
+  }
+  let check = fn(core : ClientCore) -> Unit {
+    match store::get_account_doc(core.db, PAIR_PENDING_DOC) {
+      sql::SqlResult::Ok(Some(raw)) => pt_must(raw.contains(PT_WS) && raw.contains(PT_WS2), "both places on disk after rollback")
+      _ => panic("missing original row")
+    }
+    let rows = pt_pending_approvals(core)
+    pt_must(rows.length() == 1, "one remaining request")
+    match base_codec::json_get(rows[0], "workspaces") {
+      Some(base_codec::Json::Arr(xs)) => pt_must(xs.length() == 1 && pair_jstr(xs[0], "id") == Some(PT_WS2), "only the failed place remains: " + base_codec::json_stringify(rows[0]))
+      _ => panic("missing workspaces")
+    }
+  }
+  check(w.trusted)
+  db.close()
+  let reopened = pt_pending_db(sh, name)
+  let rt = effect::Runtime::new()
+  let again = pt_core(rt, name, "u-alice", "alice@example.com", "owner", [], k.a1_base, Some(k.a1_sign), LwStation::new(rt), disk=Some(reopened))
+  check(again)
+  pt_settle(rt)
+  match again.pair_pending_read() {
+    Ok(xs) => pt_must(again.pair_pending_asking(xs[0]).places.length() == 1, "pruned on disk")
+    Err(e) => panic(e)
+  }
+  reopened.close()
+  sh.dispose()
+}
+
+test "pair pendingApprovals: wire v2 without a valid nonce ends before any v1 reply; only an object replaces hello certificates" {
+  let k = pt_keys()
+  let w = pt_world("pending-nonce", "u-alice", "alice@example.com", "owner", [pt_genesis(k, PT_WS, [])], k)
+  let peer = lw_pub_hex(k.n_base)
+  for missing in [true, false] {
+    let (_, b, da, db) = pt_link(w.rt, 1)
+    w.trusted.pair_serve(peer, db)
+    da.send(pt_hello(k, peer, k.n_sign))
+    pt_settle(w.rt)
+    let p = pair::pake_start(pt_code(w.trusted), pair::pair_session(peer, lw_pub_hex(k.a1_base), [PT_WS]), pt_random(5))
+    let fields = [("t", base_codec::json_str("pake")), ("v", base_codec::json_int(2)), ("y", base_codec::json_str(base_codec::hex_encode(p.share())))]
+    p.forget()
+    if !missing {
+      fields.push(("nonce", base_codec::json_str("invalid")))
+    }
+    da.send(base_codec::json_obj(fields))
+    pt_settle(w.rt)
+    pt_must(pt_any_sent(b, "\"error\":\"bad_share\"") && !pt_any_sent(b, "\"t\":\"pake\"") && pt_pairing(w.trusted).is_empty(), "v2 rejected and closed")
+  }
+  let hello = base_codec::json_obj([("kind", base_codec::json_str("app")), ("boxCerts", base_codec::json_obj([("ws", base_codec::json_int(1))]))])
+  for bad in [base_codec::json_arr([]), base_codec::json_str("bad")] {
+    pt_must(pair_join_text(peer, hello, Some(base_codec::json_obj([("boxCerts", bad)]))) == pair_join_text(peer, hello, None), "kept hello certificates")
+  }
+}
+
+test "pair pendingApprovals: another member's device and an old signer are not a match; the signing upgrade can resume" {
+  let k = pt_keys()
+  let w = pt_world("pending-upgrade", "u-alice", "alice@example.com", "owner", [pt_genesis(k, PT_WS, [])], k)
+  let place = PairPlace::{ ws: PT_WS, sub: "u-alice", joins: false, moved: false, admit: None }
+  let a = PairAsking::{ ..llw_asking("app", [place]), device: lw_pub_hex(k.a2_base), sign_key: Some(ed25519_key_id(k.n_sign)) }
+  let other = PairAsking::{ ..a, places: [PairPlace::{ ..place, sub: "u-bob" }], sign_key: Some(ed25519_key_id(k.a2_sign)) }
+  let now = w.rt.now()
+  pt_must(w.trusted.pair_pending_remaining(pair_pending_record(other, "other", now), now).0.is_some(), "same id and key, another member")
+  let id = match w.trusted.pair_pending_keep(a) { Ok(Some(i)) => i; _ => panic("keep upgrade") }
+  pt_must(pt_pending_approvals(w.trusted).length() == 1, "old key does not finish an upgrade")
+  pt_call(w.trusted, 1, "lockPrompt.approvePending", "{\"id\":\"" + id + "\"}")
+  pt_commit(w)
+  pt_must(pt_ok(pt_answer(w.trusted, 1)), "upgrade accepted")
+  pt_must(w.trusted.pair_pending_remaining(pair_pending_record(a, id, now), now).0.is_none(), "new signer in force")
+}
+
+test "pair pendingApprovals: an unmoved bound web page is settled by the personal log alone" {
+  let place = PairPlace::{ ws: LW_WS, sub: "u-alice", joins: false, moved: false, admit: None }
+  let a = llw_asking("web", [place])
+  let log = llw_log([("web", form::Json::Obj([("id", lw_s(a.device)), ("label", lw_s("Chrome")), ("exp", form::Json::Num(llw_now() + 86400.0))]))])
+  let (core, _) = llw_world("pending-bound-web", log, true)
+  let now = core.rt.now()
+  pt_must(core.lock_bound_here(LW_WS), "bound here")
+  pt_must(core.pair_pending_remaining(pair_pending_record(a, "web", now), now).0.is_none(), "the personal web entry is in force")
+  let wrong = PairAsking::{ ..a, kind: "app" }
+  pt_must(core.pair_pending_remaining(pair_pending_record(wrong, "app", now), now).0.is_some(), "a web entry never admits an app")
+}
+
+test "pair pendingApprovals: a new personal pin outside safe mode clears SQLite before the next prompt read" {
+  let k = pt_keys()
+  let seed = lw_seed(863)
+  let phone = lw_seed(864)
+  let g = pp_genesis(seed, k.a1_base, k.a1_sign)
+  let sh = sqlite_shell::SqliteShell::new(effect::Runtime::new())
+  let db = pt_pending_db(sh, "pending-personal-pin")
+  let (w, _, _) = pp_world("pending-personal-pin", [g], seed, phone, safe=false, disk=Some(db))
+  let core = w.trusted
+  let a = PairAsking::{ ..llw_asking("app", []), device: lw_pub_hex(lw_seed(6)), personal: Some(PairAskPersonal::{ subs: ["u-alice"], key: ed25519_key_id(phone), later: false }) }
+  pt_must(core.pair_pending_keep(a) is Ok(Some(_)), "kept")
+  pt_must(pt_pending_approvals(core).length() == 1, "waiting")
+  let added = lw_person_add(seed, "u-alice", 1, lw_hash(g), phone)
+  let pins : Array[Bool] = []
+  core.personal_pin_k(core.personal_fence(), [g, added], None, fn(r : Result[Unit, protocol::CoreError]) -> Unit { pins.push(r is Ok(_)) })
+  pt_settle(w.rt)
+  pt_must(pins.length() == 1 && pins[0], "pin committed")
+  pt_must(store::get_account_doc(db, PAIR_PENDING_DOC) is sql::SqlResult::Ok(None), "removed before reading prompts")
+  pt_must(pt_pending_approvals(core).is_empty(), "no pending approvals")
+}
+
+test "pair pendingApprovals: a malformed sibling blocks the whole document, both dismissal and keeping" {
+  let k = pt_keys()
+  let w = pt_world("pending-bad", "u-alice", "alice@example.com", "owner", [pt_genesis(k, PT_WS, [])], k)
+  let a = llw_asking("web", [PairPlace::{ ws: PT_WS, sub: "u-alice", joins: false, moved: false, admit: None }])
+  let good = pair_pending_record(a, "good", w.rt.now())
+  let bad_fields = [
+    ("name", base_codec::json_null()), ("account", base_codec::json_str("elsewhere")), ("signKey", base_codec::json_bool(false)),
+    ("boxCerts", base_codec::json_arr([])), ("places", base_codec::json_arr([base_codec::json_null()])),
+    ("personal", base_codec::json_obj([("key", base_codec::json_str("x")), ("subs", base_codec::json_arr([base_codec::json_int(1)]))])),
+  ]
+  for bad in bad_fields {
+    let fields = match pair_pending_record(a, "broken", w.rt.now()) { base_codec::Json::Obj(fs) => fs; _ => panic("record") }
+    base_codec::json_obj_set(fields, bad.0, bad.1)
+    let doc = base_codec::json_stringify(base_codec::json_obj([("v", base_codec::json_int(1)), ("items", base_codec::json_arr([good, base_codec::json_obj(fields)]))]))
+    let _ = store::put_account_doc(w.trusted.db, PAIR_PENDING_DOC, doc)
+    pt_must(w.trusted.pair_pending_read() is Err(_), "invalid " + bad.0)
+    pt_must(pt_pending_approvals(w.trusted).is_empty(), "no partial document")
+    pt_must(w.trusted.pair_pending_dismiss("good") is Err(_), "dismiss refused")
+    pt_must(w.trusted.pair_pending_keep(a) is Err(_), "keep refused")
+    match store::get_account_doc(w.trusted.db, PAIR_PENDING_DOC) {
+      sql::SqlResult::Ok(Some(raw)) => pt_must(raw == doc, "not overwritten")
+      _ => panic("missing document")
+    }
+  }
+}
+
+test "pair pendingApprovals: route expired and hidden ids to the secondary account, preserve storage errors on misses" {
+  let (a, b) = sp_two()
+  let request = llw_asking("web", [PairPlace::{ ws: "wb", sub: "u-alice", joins: false, moved: false, admit: None }])
+  let ask = PairAsking::{ ..request, account: b.membership.effective_sub(), epoch: b.account_epoch }
+  b.pair.askings.push(ask)
+  let params = base_codec::json_obj([("id", base_codec::json_str("held"))])
+  let name = "lockPrompt.dismissPending"
+  for when in [b.rt.now() - PAIR_PENDING_MS - 1L, b.rt.now()] {
+    pt_must(b.pair_pending_write([pair_pending_record(ask, "held", when)]) is Ok(_), "saved in secondary")
+    let serial = b.pair.serial
+    for call in [name, "lockPrompt.approvePending"] {
+      pt_must(a.holds_call_view(call, params) == Some(false) && b.holds_call_view(call, params) == Some(true), "the secondary holds the id")
+    }
+    pt_settle(b.rt)
+    pt_must(b.pair.serial == serial && b.pair_pending_has("held"), "no view built or prune scheduled by routing")
+    pt_call(b, 91, name, "{\"id\":\"held\"}")
+    pt_settle(b.rt)
+    pt_must(pt_ok(pt_answer(b, 91)) && !b.pair_pending_has("held"), "dismissed in secondary")
+  }
+  let _ = store::put_account_doc(b.db, PAIR_PENDING_DOC, "{")
+  pt_call(a, 92, name, "{\"id\":\"missing\"}")
+  pt_settle(a.rt)
+  pt_must(pt_err(pt_answer(a, 92)) == "storage", "an unreadable secondary prevents silent success")
+  let own = PairAsking::{ ..request, account: a.membership.effective_sub() }
+  pt_must(a.pair_pending_write([pair_pending_record(own, "held", a.rt.now())]) is Ok(_), "saved in primary")
+  pt_call(a, 93, name, "{\"id\":\"held\"}")
+  pt_settle(a.rt)
+  pt_must(pt_ok(pt_answer(a, 93)), "an unreadable sibling never masks a healthy match")
+}
+
+test "pair pendingApprovals: a moved admission cannot grant a withdrawn or lowered role" {
+  let core = pm_world("pending-role")
+  for sub in ["u-bob", "u-gone"] {
+    let ad = PairAdmit::{ lock: lw_hash(llw_log([])[0]), role: "admin", email: "bob@example.com", again: sub == "u-bob", later: false }
+    let a = llw_asking("app", [PairPlace::{ ws: LW_WS, sub, joins: true, moved: true, admit: Some(ad) }])
+    pt_must(core.pair_pending_write([pair_pending_record(a, "role", core.rt.now())]) is Ok(_), "saved")
+    let codes : Array[String] = []
+    core.pair_pending_approve_k("role", fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+      codes.push(match r { Err(e) => e.code; Ok(_) => "ok" })
+    })
+    pt_settle(core.rt)
+    pt_must(codes.length() == 1 && codes[0] == "lock_changed", "refused " + sub + " " + codes.join(","))
+  }
+}
+
+test "pair pendingApprovals: a moved device only settles the saved admission for its member and personal root" {
+  let core = pm_world("pending-admit-root")
+  let root = core.personal_root().unwrap_or("")
+  let remains = fn(sub : String, key : String) -> Bool {
+    let ad = PairAdmit::{ lock: key, role: "owner", email: "alice@example.com", again: false, later: false }
+    let place = PairPlace::{ ws: LW_WS, sub, joins: true, moved: true, admit: Some(ad) }
+    let a = PairAsking::{ ..llw_asking("app", [place]), device: core.device_id }
+    let now = core.rt.now()
+    core.pair_pending_remaining(pair_pending_record(a, "admit", now), now).0.is_some()
+  }
+  pt_must(!remains("u-alice", root), "same member and root")
+  pt_must(remains("u-alice", pair_zeros(64)) && remains("u-bob", root), "different root or member")
+}

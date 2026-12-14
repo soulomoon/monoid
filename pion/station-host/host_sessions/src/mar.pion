@@ -1,0 +1,225 @@
+// monoid-rpc/1 over the session runner. Every attachment starts with
+// status. The runner's stdout offset alone says nothing about admission.
+import "base_codec" as b
+import "crypto"
+import "host_runtime"
+import "js_json" as j
+import "parse_mar"
+import "station_drivers" as d
+
+fn mar_json(raw : String) -> b::Json {
+  match b::json_parse(raw) { Ok(v) => v; Err(_) => b::json_null() }
+}
+
+struct MarLink {
+  p : BridgeProcess
+  parser : parse_mar::Session
+  profile : String
+  cwd : String
+  mut revision : Int64
+  mut last : Int64
+  mut read : Int64
+  mut lease : d::CredentialLease
+  mut settings : String
+  background : () -> Bool
+}
+
+fn MarLink::rpc(self : MarLink, method : String, params : b::Json) -> Result[String,String] {
+  let id = fresh_id()
+  let req = b::json_obj([("id",b::json_str(id)),("method",b::json_str(method)),("params",params)])
+  (self.p.io.write)(b::json_stringify(req) + "\n")?
+  Ok(id)
+}
+
+fn MarLink::send_input(self : MarLink, method : String, text : String) -> Result[String,String] {
+  let args = [("host_turn_id",b::json_str(self.parser.host))]
+  if method != "compact" {
+    self.last += 1L
+    let id = self.last.to_string()
+    args.push(("input_id",b::json_str(id)))
+    args.push(("request_id",b::json_str(self.p.session + "/" + id)))
+    args.push(("content_hash",b::json_str(crypto::sha256_hex(text.to_bytes()))))
+    args.push(("text",b::json_str(text)))
+  }
+  self.rpc(method,b::json_obj(args))
+}
+
+fn MarLink::status(self : MarLink, input : RunnerInput, result : b::Json) -> Result[Unit,String] {
+  let binding = prop(result,"binding")
+  let revision = json_int64_field(result,"config_revision")
+  let sid = field(result,"session_id")
+  if json_int64_field(result,"protocol_version") != 1L || !is_valid_bridge_session_id(sid) ||
+  (self.p.session != "" && self.p.session != sid) || field(binding,"profile_id") != self.profile ||
+  field(binding,"workspace") != self.cwd || revision < 1L || revision < self.revision {
+    return Err("MAR session binding mismatch")
+  }
+  if self.p.session == "" && !input.report(Request::RuntimeId(input.key,input.turn,sid)) { return Err("station stopped") }
+  self.p.session = sid
+  self.p.opened = true
+  self.revision = revision
+  let last = parse_strict_nonneg_i64(field(prop(result,"last_input_receipt"),"input_id")).unwrap_or(0L)
+  let read = parse_strict_nonneg_i64(field(result,"last_consumed_input_id")).unwrap_or(0L)
+  if last > self.last { self.last = last }
+  if read > self.read && read >= self.last {
+    self.read = read
+    if prop(result,"active_turn") is Obj(_) && !input.report(Request::Read(input.key,input.turn)) { return Err("station stopped") }
+  }
+  Ok(())
+}
+
+fn MarLink::exchange(self : MarLink, t : WarmTurn, stop : host_runtime::CancelToken, fk : Array[TurnFailKind]) -> Result[Unit,String] {
+  let p = self.p
+  let input = t.input
+  let follow = t.prompt == "" && !input.compact
+  let setup = mar_json(t.mar.unwrap_or(""))
+  let exec = prop(setup,"execution")
+  let settings = crypto::sha256_hex(b::json_stringify(b::json_arr([
+    prop(exec,"model"),prop(exec,"protocol"),prop(exec,"thinking"),prop(setup,"context_cap"),prop(setup,"mcp_servers"),
+    prop(setup,"system_prompt"),prop(setup,"text_only"),prop(setup,"no_local_tools"),prop(setup,"host_isolated"),
+    prop(exec,"base_url"),prop(exec,"auth"),prop(exec,"headers"),
+  ])).to_bytes())
+  let cold = !p.opened && input.resume != ""
+  let refresh = cold || (p.opened && settings != self.settings)
+  if !follow && field(exec,"profile_id") != self.profile { return Err("MAR requires an admitted profile") }
+  p.opening = !follow
+  let mut initial = if p.opened { self.rpc("status",b::json_obj([]))? } else {
+    let args = if cold {
+      [("session_id",b::json_str(input.resume)),("recover_only",b::json_bool(true)),("end_confirmation",b::json_bool(false))]
+    } else { json_fields(setup) }
+    args.push(("workspace",b::json_str(self.cwd)))
+    args.push(("data_dir",b::json_str(input.data + "/transcripts/mar")))
+    self.rpc("open",b::json_obj(args))?
+  }
+  let mut tuned = ""
+  let mut pending = ""
+  let mut check = ""
+  let mut cancelled = false
+  let mut ready = false
+  let deadline = clock_monotonic_us() + BRIDGE_HANDSHAKE_TIMEOUT_US
+  while !host_runtime::cancelled(stop) {
+    if !ready && clock_monotonic_us() >= deadline { return Err("MAR did not acknowledge the turn in time") }
+    if ready && self.parser.busy {
+      if !cancelled && host_runtime::cancelled(input.stop) {
+        let _ = self.rpc("cancel",b::json_obj([("host_turn_id",b::json_str(self.parser.host))]))?
+        self.parser.aborting = true
+        cancelled = true
+      }
+      if !cancelled && pending == "" {
+        if input.inbox.receive() is Some(raw) {
+          if (self.background)() {
+            let _ = self.rpc("background_tools",b::json_obj([("host_turn_id",b::json_str(self.parser.host))]))?
+          }
+          pending = self.send_input("steer",bridge_prompt_text(raw)?)?
+        }
+      }
+    }
+    match p.next()? {
+      BridgeStderr(_) | BridgeNothing => ()
+      BridgeGone => return Err("MAR disconnected before the turn ended")
+      BridgeLines(lines,taken) => {
+        for i in 0..<lines.length() {
+          let line = match lines[i] {
+            Whole(bytes) => bytes.to_string()
+            Skipped(_,_,_) => {
+              if check == "" { check = self.rpc("status",b::json_obj([]))? }
+              continue
+            }
+          }
+          let frame = match j::parse(line) { Ok(v) => v; Err(_) => return Err("Invalid MAR frame") }
+          let id = jval_str_field(frame,"id")
+          let mut send = false
+          if id != "" {
+            if id != initial && id != tuned && id != check && id != pending { continue }
+            let reply = mar_json(line)
+            if !matches_null(prop(reply,"error")) { return Err("MAR refused the session request") }
+            let result = prop(reply,"result")
+            if id == initial || id == check {
+              self.status(input,result)?
+              if id == check { check = "" } else {
+                initial = ""
+                let active = field(prop(result,"active_turn"),"host_turn_id")
+                if follow {
+                  let host = if active != "" { active } else { field(prop(result,"last_turn_outcome"),"host_turn_id") }
+                  if host == "" || (self.parser.host != "" && self.parser.host != host) { return Err("MAR turn identity mismatch") }
+                  self.parser.host = host
+                  self.parser.busy = true
+                  ready = true
+                } else if active != "" { return Err("MAR already has a running turn") }
+                else if refresh {
+                  let binding = prop(result,"binding")
+                  let changed = field(exec,"model") != field(binding,"model") || field(exec,"protocol") != field(binding,"protocol")
+                  tuned = self.rpc("retune",with_key(setup,"reason",b::json_str(if changed { "model_change" } else { "credential_refresh" })))?
+                } else { send = true }
+              }
+            } else if id == tuned {
+              let revision = json_int64_field(result,"config_revision")
+              if revision <= self.revision { return Err("MAR retune was not committed") }
+              self.revision = revision
+              tuned = ""
+              send = true
+            } else if id == pending {
+              pending = ""
+              if prop(result,"accepted") is Bool(true) {
+                if !input.report(Request::Written(input.key,input.turn)) { return Err("station stopped") }
+                p.opening = false
+                ready = true
+              } else if ready && field(result,"code") == "not_running" {
+                // Leave the station input pending for the next turn.
+                if check == "" { check = self.rpc("status",b::json_obj([]))? }
+              } else { return Err("MAR did not accept the input") }
+            }
+          } else if initial != "" {
+            // Replay up to the attachment barrier. The status response
+            // includes a terminal event even if the runner dropped it.
+            continue
+          }
+          let (events,wake) = self.parser.line(frame)
+          if self.parser.closed { return Err("MAR protocol error") }
+          if wake && id == "" && check == "" { check = self.rpc("status",b::json_obj([]))? }
+          if bridge_emit_events(input,events,[])? is Some(outcome) {
+            p.ended_at(lines,i,taken)
+            return bridge_finish_outcome(outcome,"MAR",[],fail_kind=fk)
+          }
+          if send {
+            self.settings = settings
+            self.lease = mar_lease(self.profile,t.mar)
+            self.parser.host = input.turn
+            let _ = self.parser.prompted()
+            pending = if input.compact { self.send_input("compact","")? } else { self.send_input("prompt",bridge_prompt_text(t.prompt)?)? }
+          }
+        }
+        (p.io.consumed)(taken)
+      }
+    }
+  }
+  Err("station stopped")
+}
+
+fn mar_agent(w : World, io : AgentIo, taken : Bool, runner : String, snap : String, first : RunnerInput, profile : String, cwd : String, stop : host_runtime::CancelToken) -> Result[WarmAgent,String] {
+  let p = BridgeProcess::new(io,taken)
+  let saved = mar_json(snap)
+  let named = field(saved,"id")
+  if snap != "" && (field(saved,"runtime") != "mar" || field(saved,"runner") != runner ||
+    (first.resume != "" && named != first.resume)) { return Err("MAR handover identity mismatch") }
+  p.session = if named != "" { named } else { first.resume }
+  let state = match j::parse(snap) { Ok(v) => v; Err(_) => j::JValue::Null }
+  let parser = parse_mar::Session::new(state.get("turn"),state.get("live"))
+  parser.id = p.session
+  let link = MarLink::{p,parser,profile,cwd,revision:json_int64_field(saved,"config_revision"),last:0L,read:0L,
+    lease:d::external_credential_lease(profile),settings:field(saved,"settings"),
+    background: fn() -> Bool { !(prop(profile_entry_json(w,first.data,profile),"backgroundOnMessage") is Bool(false)) }}
+  let expired = fn() -> Bool { d::credential_lease_expired(link.lease,clock_now_ms(w),0L) }
+  Ok(WarmAgent::{
+    turn: fn(t : WarmTurn, fk : Array[TurnFailKind]) -> Result[Unit,String] { link.exchange(t,stop,fk) },
+    leavable: fn() -> Bool { p.opened && !p.opening && !parser.closed },
+    close: fn(left : Bool) -> String {
+      if !left { let _ = link.rpc("shutdown",b::json_obj([])); return "" }
+      b::json_stringify(b::json_obj([
+        ("runtime",b::json_str("mar")),("runner",b::json_str(runner)),("id",b::json_str(p.session)),
+        ("settings",b::json_str(link.settings)),("config_revision",b::json_int64(link.revision)),("tools",b::json_str(first.mcp_url)),
+        ("turn",mar_json(j::stringify(parser.turn()))),("live",mar_json(j::stringify(parser.state()))),
+      ]))
+    },
+    outlived: Some(expired),sign_in_expired: Some(expired),credential_lease: Some(fn() -> d::CredentialLease { link.lease }),
+  })
+}

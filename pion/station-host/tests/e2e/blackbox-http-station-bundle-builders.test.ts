@@ -1,7 +1,7 @@
 // Black-box parity tests for `station/test/station-bundle-builders.test.ts` against the real
 // multi-call `stillfail-station-pion` binary (`STILLFAIL_MB_STATION_BIN`):
 // 1. `status --data <dir>` starts cleanly and exits 0.
-// 2. `--pion-reader --version` reports `modes:` and `target=<platform>-<arch>`.
+// 2. `--pion-reader --version` reports `modes:` and, on a release build, `target=<platform>-<arch>`.
 // 3. `--pion-reader --builder live-locator` finds a Claude transcript.
 // 4. All 26 `--pion-reader --builder <name>` modes process a batch to `done: true` and populate SQLite.
 import assert from "node:assert/strict";
@@ -33,13 +33,29 @@ test("blackbox HTTP: station-bundle-builders status command starts cleanly", { s
   }
 });
 
-test("blackbox HTTP: station-bundle-builders --pion-reader --version reports modes and target", { skip, timeout: 30000 }, () => {
+test("blackbox HTTP: station-bundle-builders --pion-reader --version reports modes", { skip, timeout: 30000 }, () => {
   const run = spawnSync(bin!, ["--pion-reader", "--version"], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /modes:/);
-  assert.match(run.stdout, new RegExp(`target=(?:${process.platform}-${process.arch}|unknown)\\b`));
+  const modes = /modes:(\S+)/.exec(run.stdout)![1]!.split(",");
   for (const mode of ["live-locator", "session-backfill", "session-counts", "post-blocks", "said", "turn-counts", "recent-chat", "search-scope", "session-list", "session-bindings", "session-up-jobs", "workspace-up-jobs", "widget-sources", "cc-index", "card-posts", "people-since", "archive-marks", "outflow-chats", "signin-save"]) {
-    assert.ok(run.stdout.includes(mode), `missing builder mode ${mode} in ${run.stdout}`);
+    assert.ok(modes.includes(mode), `missing builder mode ${mode} in ${run.stdout}`);
+  }
+});
+
+// The program says the target it was built for as pion/station-host/scripts/build.sh stamps it (STH_TARGET_NAME and
+// STH_PION_SHA, always both): a release build names this platform and its Pion; a binary pionc built outside build.sh
+// is stamped with neither, `unknown` for both, never a wrong target nor half a stamp.
+test("blackbox HTTP: station-bundle-builders --pion-reader --version reports its target as built", { skip, timeout: 30000 }, () => {
+  const run = spawnSync(bin!, ["--pion-reader", "--version"], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const m = /^stillfail-pion \S+ \(target=([^,\s]+), pion=([^)\s]+)\) modes:\S+$/m.exec(run.stdout);
+  assert.ok(m, run.stdout);
+  const [, target, pion] = m!;
+  if (pion === "unknown") assert.equal(target, "unknown", "an unstamped build names no target");
+  else {
+    assert.equal(target, `${process.platform}-${process.arch}`);
+    assert.match(pion!, /^[0-9a-f]{7,40}$/);
   }
 });
 

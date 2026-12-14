@@ -23,6 +23,8 @@ export const ACTIONS: Record<string, Spec> = {
   "chat.new": { group: "global", keys: ["Mod+Alt+N"], desktop: ["Mod+N"], typing: "yes" },
   "chat.prev": { group: "global", keys: ["Alt+Up"], typing: "yes" },
   "chat.next": { group: "global", keys: ["Alt+Down"], typing: "yes" },
+  // 待处理 (the bell's): opened, or left for the chat before it where it is open
+  "attention.open": { group: "global", keys: ["Mod+Shift+A"], typing: "yes" },
   "sidebar.toggle": { group: "global", keys: ["Mod+\\"], typing: "yes" },
   // back and forward along the app's history, in a browser's tab too (its own history goes with the app's, so the
   // browser's back does the same where it takes the key first), and with a keyboard on a tablet or a phone
@@ -52,6 +54,8 @@ export const ACTIONS: Record<string, Spec> = {
   "composer.recall.older": { group: "chat", keys: ["Up"], typing: "yes" },
   "composer.recall.newer": { group: "chat", keys: ["Down"], typing: "yes" },
   "chat.archive": { group: "chat", keys: ["Mod+Shift+E"], typing: "yes" },
+  // the chat open from 待处理 read (its failure let go), and on to the next there
+  "attention.read": { group: "chat", keys: ["Mod+Shift+M"], typing: "yes" },
   "panel.close": { group: "chat", keys: ["Escape"], typing: "yes" },
   "panel.tab.close": { group: "chat", keys: [], desktop: ["Mod+Shift+W"], typing: "yes" },
   "panel.tab.reopen": { group: "chat", keys: [], desktop: ["Mod+Shift+T"], typing: "yes" },

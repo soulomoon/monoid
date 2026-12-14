@@ -3,9 +3,11 @@
 // the turn is over saying how long it took and where its steps can be read. The card is a CardKit entity, changed by
 // its id as often as needed (a message's own edits run out after a few dozen); where the app may not make those (no
 // cardkit:card:write), a card message changed in place instead. A turn for a message that did not call the bot shows
-// no card until it does more than think and read the chat; a turn that said nothing takes its card back. A turn for
-// nothing a person said here (a letter, a station notice) shows none at all: Feishu leaves 「消息已撤回」 for each
-// card taken back, and a chat leading others is woken that way again and again (FB-61).
+// no card until it does more than think and read the chat. A card is never taken back, a turn that said nothing too: it
+// says the turn is over as any other (Feishu leaves 「消息已撤回」 for each card taken back: FB-145), and a session
+// says nothing of working until it has its process, so a start its account's cap queued opens none (FB-149). A turn for
+// nothing a person said here (a letter, a station notice) shows none at all: a chat leading others is woken that way
+// again and again (FB-61).
 import { type Run, StatusLine } from "../connects/status.ts";
 import { type Lang, stationLang, tr } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
@@ -33,8 +35,6 @@ export class FeishuStatus extends StatusLine {
   /// The card of the turn now (its entity, or its message where there is none), and how many times it changed.
   private card: { id: string | null; message: string | null; sequence: number } | null = null;
   private startedAt: number | null = null;
-  /// The agent posted in the thread during this turn.
-  private said = false;
   /// The app may not make CardKit cards: messages stand in.
   private noEntities = false;
 
@@ -42,11 +42,6 @@ export class FeishuStatus extends StatusLine {
     super(run, MIN_INTERVAL_MS);
     this.calls = calls;
     this.lang = lang;
-  }
-
-  /// The agent posts in the thread.
-  spoke() {
-    this.said = true;
   }
 
   /// Whether a turn doing this may still be one that lets a message by: what the agent does before it says nothing.
@@ -57,11 +52,10 @@ export class FeishuStatus extends StatusLine {
   protected async show(status: string, now: number): Promise<boolean> {
     try {
       if (status === "") {
-        const [card, said, startedAt] = [this.card, this.said, this.startedAt ?? now];
+        const [card, startedAt] = [this.card, this.startedAt ?? now];
         this.card = null;
-        this.said = false;
         this.startedAt = null;
-        if (card !== null && (said || !(await this.takeBack(card)))) await this.change(card, doneCard(now - startedAt, this.page, this.lang));
+        if (card !== null) await this.change(card, doneCard(now - startedAt, this.page, this.lang));
         return true;
       }
       this.startedAt ??= now;
@@ -92,18 +86,6 @@ export class FeishuStatus extends StatusLine {
       }
     }
     return { id: null, message: await this.calls.send("interactive", inline(card)), sequence: 0 };
-  }
-
-  /// The card's message recalled: whether it went (Feishu may refuse one too old: it stays, saying the turn is over).
-  private async takeBack(card: { message: string | null }): Promise<boolean> {
-    if (card.message === null) return false;
-    try {
-      await this.calls.api("DELETE", `/open-apis/im/v1/messages/${encodeURIComponent(card.message)}`, null);
-      return true;
-    } catch (error) {
-      log.info("feishu", "status card not recalled", { error: (error as Error).message });
-      return false;
-    }
   }
 
   private async change(at: { id: string | null; message: string | null; sequence: number }, card: Json) {

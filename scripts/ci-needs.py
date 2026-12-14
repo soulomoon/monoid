@@ -8,7 +8,7 @@ import glob, os, re, sys
 
 JOB = re.compile(r"^  ([A-Za-z0-9_-]+):\s*(#.*)?$")
 NEEDS = re.compile(r"^    needs:\s*(.*?)\s*$")
-REF = re.compile(r"\bneeds\.([A-Za-z0-9_-]+)\b")
+REF = re.compile(r"(?<![A-Za-z0-9_./-])needs\.([A-Za-z0-9_-]+)\b")
 
 
 def check(name, text):
@@ -55,6 +55,8 @@ def check(name, text):
 if "--self-test" in sys.argv:
     good = "jobs:\n  a:\n    runs-on: x\n  b:\n    needs: [a]\n    if: needs.a.result == 'success'\n  c:\n    needs:\n      - a\n      - b\n    if: needs.b.outputs.x\n"
     gone = "jobs:\n  a:\n    runs-on: x\n  done:\n    needs: [a]\n    if: contains(fromJSON('[]'), needs.kit.result) && needs.a.result\n"
+    script = "jobs:\n  check-base:\n    steps:\n      - run: python3 scripts/ci-needs.py\n"
+    assert check("script", script) == [], check("script", script)
     assert check("good", good) == [], check("good", good)
     assert check("gone", gone) == ["gone:6: job done reads needs.kit, which its needs: does not name"], check("gone", gone)
     print("ci-needs: self-test passed")

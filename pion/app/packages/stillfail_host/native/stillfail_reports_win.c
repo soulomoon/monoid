@@ -1,18 +1,10 @@
-// Windows crash, hang and handled-error reporting for pure-Pion `stillfail_host` (`packages/stillfail`'s `host_tell`,
-// set by `pion_stillfail_set_tell_fn`). A 1:1 port of `apps/mbui/src/host/win_reports.c` (same reports, `reports.json`,
-// crash files, watchdog and PostHog batches) whose entry, `pion_sf_win_tell`, takes the Pion strings as borrowed UTF-8
-// `(ptr, len)` (not NUL-terminated) instead of round-tripping them through UTF-16. Change both together until
-// `apps/mbui` is deleted.
-//
-// A build without PostHog's key (RCDATA "MBUI_ENV" `STILLFAIL_POSTHOG_KEY`, read through `invar/packages/host`'s
-// `mb_win_env`) sends nothing to PostHog and answers `hello` 0 and `reporting` -1; it still writes crash and hang
-// records (unless `reports.json` says reports are off), which the next launch's `crash_pending` and `host_detail`
-// (`pion_sf_win_detail`) tell Cloud Trace and then deletes, as PostHog's flush deletes those it sent. When the person
-// turns 「发送使用统计和错误报告」 off (persisted in `<app_data_dir>/reports.json` beside `core/`), events are dropped.
+// The Windows host keeps crashes and watchdog hangs locally while reporting is on.
+// At the next launch the app reads their mask and latest details for Cloud Trace.
+// reports.json stores the device's reporting preference beside the core data.
 // Past structured exceptions, abort() (std::terminate's end), a pure virtual call, a C runtime's invalid parameter and
 // a stack overflow are recorded too (`sf_win_install_monitoring`), with no heap allocated as the process ends.
 //
-// Pure C (-Wall -Wextra -Werror) with Windows system libraries only (winhttp, advapi32, bcrypt, shell32, ole32, user32).
+// Pure C with Windows system libraries only.
 // Define SF_REPORTS_PURE to compile only the pure JSON/UUID/timestamp/UTF-8 logic for unit tests
 // (`stillfail_reports_win_test.c`, on any OS).
 
@@ -27,117 +19,6 @@
 extern void mb_host_update_mark_ready(void);
 #define MB_SF_ON_BOOT_READY() mb_host_update_mark_ready()
 #endif
-
-// ── compact dynamic string buffer & RFC 8259 JSON encoding (pure C) ──
-
-typedef struct {
-  char *data;
-  size_t len;
-  size_t cap;
-  int oom;
-} sf_buf;
-
-static void sf_buf_init(sf_buf *b, size_t initial_cap) {
-  b->len = 0;
-  b->cap = initial_cap > 0 ? initial_cap : 64;
-  b->oom = 0;
-  b->data = (char *)malloc(b->cap);
-  if (!b->data) {
-    b->cap = 0;
-    b->oom = 1;
-  } else {
-    b->data[0] = '\0';
-  }
-}
-
-static int sf_buf_reserve(sf_buf *b, size_t extra) {
-  if (b->oom) return 0;
-  if (extra > SIZE_MAX - b->len - 1) {
-    b->oom = 1;
-    return 0;
-  }
-  size_t need = b->len + extra + 1;
-  if (need <= b->cap) return 1;
-  size_t ncap = b->cap ? b->cap : 64;
-  while (ncap < need) {
-    if (ncap > SIZE_MAX / 2) {
-      ncap = need;
-      break;
-    }
-    ncap *= 2;
-  }
-  char *p = (char *)realloc(b->data, ncap);
-  if (!p) {
-    b->oom = 1;
-    return 0;
-  }
-  b->data = p;
-  b->cap = ncap;
-  return 1;
-}
-
-static void sf_buf_put_bytes(sf_buf *b, const char *s, size_t n) {
-  if (n == 0 || !sf_buf_reserve(b, n)) return;
-  memcpy(b->data + b->len, s, n);
-  b->len += n;
-  b->data[b->len] = '\0';
-}
-
-static void sf_buf_put_str(sf_buf *b, const char *s) {
-  if (s) sf_buf_put_bytes(b, s, strlen(s));
-}
-
-static void sf_buf_put_char(sf_buf *b, char c) {
-  if (!sf_buf_reserve(b, 1)) return;
-  b->data[b->len++] = c;
-  b->data[b->len] = '\0';
-}
-
-static void sf_buf_put_json_str_n(sf_buf *b, const char *s, size_t n) {
-  sf_buf_put_char(b, '"');
-  for (size_t i = 0; i < n; i++) {
-    unsigned char c = (unsigned char)s[i];
-    switch (c) {
-      case '"': sf_buf_put_bytes(b, "\\\"", 2); break;
-      case '\\': sf_buf_put_bytes(b, "\\\\", 2); break;
-      case '\b': sf_buf_put_bytes(b, "\\b", 2); break;
-      case '\f': sf_buf_put_bytes(b, "\\f", 2); break;
-      case '\n': sf_buf_put_bytes(b, "\\n", 2); break;
-      case '\r': sf_buf_put_bytes(b, "\\r", 2); break;
-      case '\t': sf_buf_put_bytes(b, "\\t", 2); break;
-      default:
-        if (c < 0x20u) {
-          char esc[7];
-          snprintf(esc, sizeof esc, "\\u00%02x", (unsigned)c);
-          sf_buf_put_bytes(b, esc, 6);
-        } else {
-          sf_buf_put_char(b, (char)c);
-        }
-        break;
-    }
-  }
-  sf_buf_put_char(b, '"');
-}
-
-static void sf_buf_put_json_str(sf_buf *b, const char *s) {
-  if (!s) s = "";
-  sf_buf_put_json_str_n(b, s, strlen(s));
-}
-
-static char *sf_buf_take(sf_buf *b) {
-  if (b->oom) {
-    free(b->data);
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
-    return NULL;
-  }
-  char *out = b->data;
-  b->data = NULL;
-  b->len = 0;
-  b->cap = 0;
-  return out;
-}
 
 // ── borrowed UTF-8 `(ptr, len)` from Pion (not NUL-terminated) ──
 
@@ -161,38 +42,8 @@ static int sf_utf8_is(const void *p, int64_t len, const char *w) {
   return p && len >= 0 && (uint64_t)len == (uint64_t)n && memcmp(p, w, n) == 0;
 }
 
-// ── pure helpers: UTF-8 truncation, UUID v4, ISO-8601 UTC, JSON object slicing ──
-
-static size_t sf_utf8_trunc_len(const char *s, size_t max_bytes) {
-  if (!s) return 0;
-  size_t n = strlen(s);
-  if (n <= max_bytes) return n;
-  size_t end = max_bytes;
-  // Back up over UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte sequence.
-  while (end > 0 && (((unsigned char)s[end] & 0xC0u) == 0x80u)) end--;
-  return end;
-}
-
 static int sf_is_ws(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
-
-// Extracts the trimmed inner content of a JSON object `{ ... }`. Returns 1 if `json` is `{...}`, else 0.
-static int sf_json_object_inner(const char *json, const char **inner_start, size_t *inner_len) {
-  if (!json) return 0;
-  const char *p = json;
-  while (*p && sf_is_ws(*p)) p++;
-  if (*p != '{') return 0;
-  const char *end = p + strlen(p);
-  while (end > p && sf_is_ws(end[-1])) end--;
-  if (end - p < 2 || end[-1] != '}') return 0;
-  const char *s = p + 1;
-  const char *e = end - 1;
-  while (s < e && sf_is_ws(*s)) s++;
-  while (e > s && sf_is_ws(e[-1])) e--;
-  *inner_start = s;
-  *inner_len = (size_t)(e - s);
-  return 1;
 }
 
 static void sf_win_format_uuid(const uint8_t bytes16[16], char out37[37]) {
@@ -210,84 +61,6 @@ static void sf_win_format_uuid(const uint8_t bytes16[16], char out37[37]) {
 
 static void sf_win_format_iso_utc(int year, int month, int day, int hour, int min, int sec, int ms, char out25[25]) {
   snprintf(out25, 25, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", year, month, day, hour, min, sec, ms);
-}
-
-// ── PostHog /batch/ payload builders (pure C) ──
-
-static char *sf_win_build_batch_exception(
-    const char *api_key,
-    const char *distinct_id,
-    const char *uuid,
-    const char *timestamp_iso,
-    const char *type,
-    const char *value,
-    const char *reason,
-    const char *here_json) {
-  if (!api_key || !*api_key || !distinct_id || !uuid || !timestamp_iso || !type || !reason) return NULL;
-  const char *h_inner = NULL;
-  size_t h_len = 0;
-  if (here_json && !sf_json_object_inner(here_json, &h_inner, &h_len)) return NULL;
-
-  sf_buf b;
-  sf_buf_init(&b, 512);
-  sf_buf_put_str(&b, "{\"api_key\":");
-  sf_buf_put_json_str(&b, api_key);
-  sf_buf_put_str(&b, ",\"batch\":[{\"event\":\"$exception\",\"distinct_id\":");
-  sf_buf_put_json_str(&b, distinct_id);
-  sf_buf_put_str(&b, ",\"uuid\":");
-  sf_buf_put_json_str(&b, uuid);
-  sf_buf_put_str(&b, ",\"timestamp\":");
-  sf_buf_put_json_str(&b, timestamp_iso);
-  sf_buf_put_str(&b, ",\"properties\":{");
-  if (h_len > 0) {
-    sf_buf_put_bytes(&b, h_inner, h_len);
-    sf_buf_put_char(&b, ',');
-  }
-  sf_buf_put_str(&b, "\"reason\":");
-  sf_buf_put_json_str(&b, reason);
-  sf_buf_put_str(&b, ",\"$exception_level\":\"error\",\"$exception_list\":[{\"type\":");
-  sf_buf_put_json_str(&b, type);
-  sf_buf_put_str(&b, ",\"value\":");
-  const char *v = value ? value : "";
-  sf_buf_put_json_str_n(&b, v, sf_utf8_trunc_len(v, 1000));
-  sf_buf_put_str(&b, ",\"mechanism\":{\"handled\":true,\"synthetic\":true,\"type\":\"stillfail\"}}]}}]}");
-  return sf_buf_take(&b);
-}
-
-static char *sf_win_build_batch_hang(
-    const char *api_key,
-    const char *distinct_id,
-    const char *uuid,
-    const char *timestamp_iso,
-    const char *event_name,
-    const char *payload_json,
-    const char *here_json) {
-  if (!api_key || !*api_key || !distinct_id || !uuid || !timestamp_iso || !event_name || !payload_json) return NULL;
-  const char *p_inner = NULL;
-  size_t p_len = 0;
-  if (!sf_json_object_inner(payload_json, &p_inner, &p_len)) return NULL;
-  const char *h_inner = NULL;
-  size_t h_len = 0;
-  if (here_json && !sf_json_object_inner(here_json, &h_inner, &h_len)) return NULL;
-
-  sf_buf b;
-  sf_buf_init(&b, 512 + p_len);
-  sf_buf_put_str(&b, "{\"api_key\":");
-  sf_buf_put_json_str(&b, api_key);
-  sf_buf_put_str(&b, ",\"batch\":[{\"event\":");
-  sf_buf_put_json_str(&b, event_name);
-  sf_buf_put_str(&b, ",\"distinct_id\":");
-  sf_buf_put_json_str(&b, distinct_id);
-  sf_buf_put_str(&b, ",\"uuid\":");
-  sf_buf_put_json_str(&b, uuid);
-  sf_buf_put_str(&b, ",\"timestamp\":");
-  sf_buf_put_json_str(&b, timestamp_iso);
-  sf_buf_put_str(&b, ",\"properties\":{");
-  if (h_len > 0) sf_buf_put_bytes(&b, h_inner, h_len);
-  if (h_len > 0 && p_len > 0) sf_buf_put_char(&b, ',');
-  if (p_len > 0) sf_buf_put_bytes(&b, p_inner, p_len);
-  sf_buf_put_str(&b, "}}]}");
-  return sf_buf_take(&b);
 }
 
 // ── reports.json parsing and formatting (pure C) ──
@@ -424,9 +197,9 @@ static const char *sf_rjson_read_str(const char *p, char *out, size_t cap) {
   return end;
 }
 
-static void sf_win_parse_reports_json(const char *text, int *reporting, char *account_buf, size_t account_cap) {
+static void sf_win_parse_reports_json(const char *text, int *reporting, int *comma_look) {
   if (reporting) *reporting = 1;
-  if (account_buf && account_cap > 0) account_buf[0] = '\0';
+  if (comma_look) *comma_look = 0;
   if (!text) return;
   const char *p = sf_rjson_ws(text);
   if (*p != '{') return;
@@ -445,12 +218,13 @@ static void sf_win_parse_reports_json(const char *text, int *reporting, char *ac
       } else if (strncmp(p, "false", 5) == 0 && (p[5] == '\0' || p[5] == ',' || p[5] == '}' || sf_is_ws(p[5]))) {
         if (reporting) *reporting = 0;
       }
-      p = sf_rjson_skip_val(p);
-    } else if (strcmp(key, "account") == 0 && *p == '"') {
-      p = sf_rjson_read_str(p, account_buf, account_cap);
-    } else {
-      p = sf_rjson_skip_val(p);
+    } else if (strcmp(key, "commaLook") == 0) {
+      // (Comma's look as the prefs last said it, kept so the next run's first frame is made in it)
+      if (strncmp(p, "true", 4) == 0 && (p[4] == '\0' || p[4] == ',' || p[4] == '}' || sf_is_ws(p[4]))) {
+        if (comma_look) *comma_look = 1;
+      }
     }
+    p = sf_rjson_skip_val(p);
     if (!p) return;
     p = sf_rjson_ws(p);
     if (*p == ',') p = sf_rjson_ws(p + 1);
@@ -458,20 +232,12 @@ static void sf_win_parse_reports_json(const char *text, int *reporting, char *ac
   }
 }
 
-static char *sf_win_format_reports_json(int reporting, const char *account) {
-  sf_buf b;
-  sf_buf_init(&b, 128);
-  sf_buf_put_str(&b, "{\"reporting\":");
-  sf_buf_put_str(&b, reporting ? "true" : "false");
-  if (account && *account) {
-    sf_buf_put_str(&b, ",\"account\":");
-    sf_buf_put_json_str(&b, account);
-  }
-  sf_buf_put_char(&b, '}');
-  return sf_buf_take(&b);
+static const char *sf_win_format_reports_json(int reporting, int comma_look) {
+  if (comma_look) return reporting ? "{\"reporting\":true,\"commaLook\":true}" : "{\"reporting\":false,\"commaLook\":true}";
+  return reporting ? "{\"reporting\":true}" : "{\"reporting\":false}";
 }
 
-// ── crash & watchdog records: pure C serialization, parsing, fingerprinting & rate-limit ──
+// Crash and watchdog records, serialization and rate limit.
 
 #define SF_WIN_MAX_FRAMES 32
 #define SF_WIN_MAX_KEPT 20
@@ -759,181 +525,6 @@ static int sf_win_parse_crash_json(const char *text, sf_win_crash_rec *out) {
   if (strcmp(out->kind, "crash") != 0 && strcmp(out->kind, "watchdog_hang") != 0) return 0;
   if (strcmp(out->kind, "watchdog_hang") == 0 && out->hang_ms == 0) return 0;
   return 1;
-}
-
-static void sf_win_build_crash_fingerprint(const sf_win_crash_rec *rec, char *out, size_t cap) {
-  if (!out || cap == 0) return;
-  out[0] = '\0';
-  if (!rec) return;
-  if (strcmp(rec->kind, "watchdog_hang") == 0) {
-    if (rec->frame_count > 0) {
-      sf_fbuf b;
-      b.buf = out;
-      b.cap = cap;
-      b.len = 0;
-      b.overflow = 0;
-      sf_fbuf_put_str(&b, "windows:MainThreadHang:");
-      // Use function-entry RVAs (from .pdata RUNTIME_FUNCTION::BeginAddress) over top 4 frames so CPU-bound
-      // hangs inside a loop group into one issue instead of fragmenting by instruction offset.
-      size_t lim = rec->frame_count < 4 ? rec->frame_count : 4;
-      for (size_t i = 0; i < lim; i++) {
-        if (i > 0) sf_fbuf_put_char(&b, '|');
-        uint64_t fo = rec->frames[i].func_offset ? rec->frames[i].func_offset : rec->frames[i].offset;
-        char seg[96];
-        snprintf(seg, sizeof seg, "%s + 0x%llx", rec->frames[i].module, (unsigned long long)fo);
-        sf_fbuf_put_str(&b, seg);
-      }
-      return;
-    }
-    snprintf(out, cap, "windows:MainThreadHang:watchdog");
-    return;
-  }
-  const char *type = rec->exception_name[0] ? rec->exception_name : "Crash";
-  sf_fbuf b;
-  b.buf = out;
-  b.cap = cap;
-  b.len = 0;
-  b.overflow = 0;
-  if (rec->frame_count > 0) {
-    sf_fbuf_put_str(&b, "windows:");
-    sf_fbuf_put_str(&b, type);
-    sf_fbuf_put_char(&b, ':');
-    size_t lim = rec->frame_count < 6 ? rec->frame_count : 6;
-    for (size_t i = 0; i < lim; i++) {
-      if (i > 0) sf_fbuf_put_char(&b, '|');
-      char seg[96];
-      snprintf(seg, sizeof seg, "%s + 0x%llx", rec->frames[i].module, (unsigned long long)rec->frames[i].offset);
-      sf_fbuf_put_str(&b, seg);
-    }
-  } else if (rec->fault_module[0]) {
-    snprintf(out, cap, "windows:%s:%s + 0x%llx", type, rec->fault_module, (unsigned long long)rec->fault_offset);
-  }
-}
-
-static char *sf_win_build_batch_crash(const char *api_key, const char *distinct_id, const sf_win_crash_rec *rec,
-                                      const char *here_json) {
-  if (!api_key || !*api_key || !distinct_id || !*distinct_id || !rec || !rec->uuid[0] || !rec->at[0]) return NULL;
-  int is_wd = strcmp(rec->kind, "watchdog_hang") == 0;
-  int is_crash = strcmp(rec->kind, "crash") == 0;
-  if (!is_wd && !is_crash) return NULL;
-  const char *h_inner = NULL;
-  size_t h_len = 0;
-  if (here_json && !sf_json_object_inner(here_json, &h_inner, &h_len)) return NULL;
-
-  char fp[512];
-  sf_win_build_crash_fingerprint(rec, fp, sizeof fp);
-
-  sf_buf b;
-  sf_buf_init(&b, 1024);
-  sf_buf_put_str(&b, "{\"api_key\":");
-  sf_buf_put_json_str(&b, api_key);
-  sf_buf_put_str(&b, ",\"batch\":[{\"event\":\"$exception\",\"distinct_id\":");
-  sf_buf_put_json_str(&b, distinct_id);
-  sf_buf_put_str(&b, ",\"uuid\":");
-  sf_buf_put_json_str(&b, rec->uuid);
-  sf_buf_put_str(&b, ",\"timestamp\":");
-  sf_buf_put_json_str(&b, rec->at);
-  sf_buf_put_str(&b, ",\"properties\":{");
-  if (h_len > 0) {
-    sf_buf_put_bytes(&b, h_inner, h_len);
-    sf_buf_put_char(&b, ',');
-  }
-  if (is_wd) {
-    char num[32], val[96];
-    snprintf(num, sizeof num, "%llu", (unsigned long long)rec->hang_ms);
-    snprintf(val, sizeof val, "the main thread did not respond for %.1f s", (double)rec->hang_ms / 1000.0);
-    sf_buf_put_str(&b, "\"reason\":\"watchdog_hang\",\"hang_ms\":");
-    sf_buf_put_str(&b, num);
-    if (rec->frame_count > 0) {
-      sf_buf_put_str(&b, ",\"frames\":[");
-      size_t n = rec->frame_count > SF_WIN_MAX_FRAMES ? SF_WIN_MAX_FRAMES : rec->frame_count;
-      for (size_t i = 0; i < n; i++) {
-        if (i > 0) sf_buf_put_char(&b, ',');
-        char off_num[32];
-        snprintf(off_num, sizeof off_num, "%llu", (unsigned long long)rec->frames[i].offset);
-        sf_buf_put_str(&b, "{\"binary\":");
-        sf_buf_put_json_str(&b, rec->frames[i].module);
-        sf_buf_put_str(&b, ",\"offset\":");
-        sf_buf_put_str(&b, off_num);
-        sf_buf_put_char(&b, '}');
-      }
-      sf_buf_put_str(&b, "],\"trace\":");
-      sf_buf trace;
-      sf_buf_init(&trace, 256);
-      sf_buf_put_str(&trace, val);
-      sf_buf_put_str(&trace, "\nMain thread:\n");
-      for (size_t i = 0; i < n; i++) {
-        char line[128];
-        snprintf(line, sizeof line, "%-3u %s + 0x%llx\n", (unsigned)i, rec->frames[i].module,
-                 (unsigned long long)rec->frames[i].offset);
-        sf_buf_put_str(&trace, line);
-      }
-      char *trace_str = sf_buf_take(&trace);
-      sf_buf_put_json_str(&b, trace_str ? trace_str : "");
-      free(trace_str);
-    }
-    sf_buf_put_str(&b, ",\"$exception_level\":\"error\",\"$exception_fingerprint\":");
-    sf_buf_put_json_str(&b, fp);
-    sf_buf_put_str(&b, ",\"$exception_list\":[{\"type\":\"MainThreadHang\",\"value\":");
-    sf_buf_put_json_str(&b, val);
-    sf_buf_put_str(&b, ",\"mechanism\":{\"handled\":false,\"synthetic\":false,\"type\":\"watchdog\"}}]}}]}");
-  } else {
-    const char *type = rec->exception_name[0] ? rec->exception_name : "Crash";
-    char num[32], val[192];
-    snprintf(num, sizeof num, "%u", (unsigned)rec->exc_code);
-    if (rec->fault_module[0]) {
-      snprintf(val, sizeof val, "%s (0x%08X) at %s + 0x%llx", type, (unsigned)rec->exc_code, rec->fault_module,
-               (unsigned long long)rec->fault_offset);
-    } else {
-      snprintf(val, sizeof val, "%s (0x%08X)", type, (unsigned)rec->exc_code);
-    }
-    sf_buf_put_str(&b, "\"reason\":\"crash\",\"exception_code\":");
-    sf_buf_put_str(&b, num);
-    if (rec->fault_module[0]) {
-      char off_num[32];
-      snprintf(off_num, sizeof off_num, "%llu", (unsigned long long)rec->fault_offset);
-      sf_buf_put_str(&b, ",\"fault_module\":");
-      sf_buf_put_json_str(&b, rec->fault_module);
-      sf_buf_put_str(&b, ",\"fault_offset\":");
-      sf_buf_put_str(&b, off_num);
-    }
-    sf_buf_put_str(&b, ",\"frames\":[");
-    size_t n = rec->frame_count > SF_WIN_MAX_FRAMES ? SF_WIN_MAX_FRAMES : rec->frame_count;
-    for (size_t i = 0; i < n; i++) {
-      if (i > 0) sf_buf_put_char(&b, ',');
-      char off_num[32];
-      snprintf(off_num, sizeof off_num, "%llu", (unsigned long long)rec->frames[i].offset);
-      sf_buf_put_str(&b, "{\"binary\":");
-      sf_buf_put_json_str(&b, rec->frames[i].module);
-      sf_buf_put_str(&b, ",\"offset\":");
-      sf_buf_put_str(&b, off_num);
-      sf_buf_put_char(&b, '}');
-    }
-    sf_buf_put_str(&b, "],\"trace\":");
-    sf_buf trace;
-    sf_buf_init(&trace, 256);
-    sf_buf_put_str(&trace, val);
-    sf_buf_put_str(&trace, "\nCrashed thread:\n");
-    for (size_t i = 0; i < n; i++) {
-      char line[128];
-      snprintf(line, sizeof line, "%-3u %s + 0x%llx\n", (unsigned)i, rec->frames[i].module,
-               (unsigned long long)rec->frames[i].offset);
-      sf_buf_put_str(&trace, line);
-    }
-    char *trace_str = sf_buf_take(&trace);
-    sf_buf_put_json_str(&b, trace_str ? trace_str : "");
-    free(trace_str);
-    if (fp[0]) {
-      sf_buf_put_str(&b, ",\"$exception_fingerprint\":");
-      sf_buf_put_json_str(&b, fp);
-    }
-    sf_buf_put_str(&b, ",\"$exception_level\":\"fatal\",\"$exception_list\":[{\"type\":");
-    sf_buf_put_json_str(&b, type);
-    sf_buf_put_str(&b, ",\"value\":");
-    sf_buf_put_json_str(&b, val);
-    sf_buf_put_str(&b, ",\"mechanism\":{\"handled\":false,\"synthetic\":false,\"type\":\"seh\"}}]}}]}");
-  }
-  return sf_buf_take(&b);
 }
 
 static int sf_win_wd_on_probe(sf_win_wd_state *st, int active, int timed_out, uint64_t elapsed_ms,
@@ -1745,7 +1336,6 @@ static size_t sf_win_capture_thread_frames(DWORD tid, sf_win_frame *out, size_t 
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <winhttp.h>
 #include <bcrypt.h>
 #include <shlobj.h>
 #include <signal.h>
@@ -1758,34 +1348,13 @@ const wchar_t *mb_win_env(const wchar_t *name);
 const wchar_t *mb_win_app_id(void);
 const wchar_t *mb_win_app_name(void);
 
-#pragma comment(lib, "winhttp.lib")
-#pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "user32.lib")
-
-#define SF_WIN_QUEUE_CAP 64
-
-static INIT_ONCE sf_cfg_once = INIT_ONCE_STATIC_INIT;
-static char sf_posthog_host[512];
-static char sf_posthog_key[256];
-
-static INIT_ONCE sf_here_once = INIT_ONCE_STATIC_INIT;
-static char *sf_here_cached = NULL;
 
 static SRWLOCK sf_state_lock = SRWLOCK_INIT;
 static int sf_state_loaded = 0;
 static volatile LONG sf_reporting_on = 1;
-static char sf_persisted_account[256];
-static char sf_signed_in[256];
-
-static SRWLOCK sf_queue_lock = SRWLOCK_INIT;
-static CONDITION_VARIABLE sf_queue_cv = CONDITION_VARIABLE_INIT;
-static char *sf_queue[SF_WIN_QUEUE_CAP];
-static size_t sf_queue_head = 0;
-static size_t sf_queue_count = 0;
-static int sf_sender_started = 0;
-static volatile LONG sf_sender_stop = 0;
-static volatile LONG sf_flush_crashes = 0;
+static volatile LONG sf_comma_look_on = 0;
 
 static volatile LONG sf_monitor_installed = 0;
 static volatile LONG sf_in_crash = 0;
@@ -1805,7 +1374,7 @@ static char sf_crash_json_static[8192];
 static char sf_wd_json_static[8192];
 
 // still.fail's desktop app's own data (its userData, %APPDATA%\<the app's name>) when built as that app (MBUI_OWN=1),
-// else NULL: `apps/mbui/src/host/win_core.c`'s `desktop_app_data`, where its core keeps `core/`.
+// else NULL.
 static WCHAR *sf_win_desktop_app_data(void) {
   const wchar_t *own = mb_win_env(L"MBUI_OWN"), *name = mb_win_app_name();
   if (!own || wcscmp(own, L"1") != 0 || !name || !*name) return NULL;
@@ -1816,41 +1385,6 @@ static WCHAR *sf_win_desktop_app_data(void) {
   if (dir) swprintf(dir, n, L"%ls\\%ls", roaming, name);
   CoTaskMemFree(roaming);
   return dir;
-}
-
-static void sf_win_env_copy_utf8(const wchar_t *name, char *dst, size_t cap) {
-  if (cap == 0) return;
-  dst[0] = '\0';
-  const wchar_t *v = mb_win_env(name);
-  if (!v || !*v) return;
-  int n = WideCharToMultiByte(CP_UTF8, 0, v, -1, dst, (int)cap, NULL, NULL);
-  if (n <= 0) dst[0] = '\0';
-  else dst[cap - 1] = '\0';
-}
-
-static BOOL CALLBACK sf_win_cfg_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-  (void)once;
-  (void)param;
-  (void)ctx;
-  sf_win_env_copy_utf8(L"STILLFAIL_POSTHOG_HOST", sf_posthog_host, sizeof sf_posthog_host);
-  if (!sf_posthog_host[0]) {
-    snprintf(sf_posthog_host, sizeof sf_posthog_host, "%s", "https://us.i.posthog.com");
-  }
-  size_t hlen = strlen(sf_posthog_host);
-  while (hlen > 0 && sf_posthog_host[hlen - 1] == '/') {
-    sf_posthog_host[--hlen] = '\0';
-  }
-  sf_win_env_copy_utf8(L"STILLFAIL_POSTHOG_KEY", sf_posthog_key, sizeof sf_posthog_key);
-  return TRUE;
-}
-
-static void sf_win_cfg_ensure(void) {
-  InitOnceExecuteOnce(&sf_cfg_once, sf_win_cfg_init_cb, NULL, NULL);
-}
-
-static int sf_win_has_key(void) {
-  sf_win_cfg_ensure();
-  return sf_posthog_key[0] != '\0';
 }
 
 // App data directory beside `core/`: `sf_win_desktop_app_data()` when MBUI_OWN=1, else `%LOCALAPPDATA%\<app_id>`.
@@ -1872,7 +1406,7 @@ static void sf_win_state_load_locked(void) {
   if (sf_state_loaded) return;
   sf_state_loaded = 1;
   sf_reporting_on = 1;
-  sf_persisted_account[0] = '\0';
+  sf_comma_look_on = 0;
   WCHAR *dir = sf_win_reports_dir();
   if (!dir) return;
   size_t pn = wcslen(dir) + 16;
@@ -1893,9 +1427,10 @@ static void sf_win_state_load_locked(void) {
       DWORD got = 0;
       if (ReadFile(f, buf, (DWORD)sz.QuadPart, &got, NULL)) {
         buf[got] = '\0';
-        int rep = 1;
-        sf_win_parse_reports_json(buf, &rep, sf_persisted_account, sizeof sf_persisted_account);
+        int rep = 1, comma = 0;
+        sf_win_parse_reports_json(buf, &rep, &comma);
         sf_reporting_on = rep ? 1 : 0;
+        sf_comma_look_on = comma ? 1 : 0;
       }
       free(buf);
     }
@@ -1907,11 +1442,7 @@ static void sf_win_state_save_locked(void) {
   WCHAR *dir = sf_win_reports_dir();
   if (!dir) return;
   SHCreateDirectoryExW(NULL, dir, NULL);
-  char *json = sf_win_format_reports_json((int)sf_reporting_on, sf_persisted_account);
-  if (!json) {
-    free(dir);
-    return;
-  }
+  const char *json = sf_win_format_reports_json((int)sf_reporting_on, (int)sf_comma_look_on);
   size_t pn = wcslen(dir) + 24;
   WCHAR *dst = (WCHAR *)malloc(pn * sizeof(WCHAR));
   WCHAR *tmp = (WCHAR *)malloc(pn * sizeof(WCHAR));
@@ -1929,7 +1460,6 @@ static void sf_win_state_save_locked(void) {
   }
   free(dst);
   free(tmp);
-  free(json);
   free(dir);
 }
 
@@ -1939,106 +1469,6 @@ static int sf_win_reporting(void) {
   int on = sf_reporting_on;
   ReleaseSRWLockExclusive(&sf_state_lock);
   return on;
-}
-
-static void sf_win_distinct_id(char *out, size_t cap) {
-  AcquireSRWLockExclusive(&sf_state_lock);
-  sf_win_state_load_locked();
-  const char *src = sf_signed_in[0] ? sf_signed_in : sf_persisted_account[0] ? sf_persisted_account : "windows-anonymous";
-  snprintf(out, cap, "%s", src);
-  ReleaseSRWLockExclusive(&sf_state_lock);
-}
-
-static void sf_win_reg_bios_utf8(const wchar_t *value_name, char *out, size_t cap) {
-  out[0] = '\0';
-  WCHAR wbuf[256];
-  DWORD bytes = (DWORD)sizeof wbuf;
-  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\BIOS", value_name, RRF_RT_REG_SZ, NULL, wbuf, &bytes) != ERROR_SUCCESS) {
-    return;
-  }
-  wbuf[(sizeof wbuf / sizeof wbuf[0]) - 1] = L'\0';
-  int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, out, (int)cap, NULL, NULL);
-  if (n <= 0) out[0] = '\0';
-  else out[cap - 1] = '\0';
-}
-
-static BOOL CALLBACK sf_win_here_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
-  (void)once;
-  (void)param;
-  (void)ctx;
-  const wchar_t *id = mb_win_app_id();
-  int own = id && (wcscmp(id, L"fail.still.desktop") == 0 || wcscmp(id, L"fail.still.desktop.beta") == 0 ||
-                   wcscmp(id, L"build.monoid.desktop") == 0 || wcscmp(id, L"build.monoid.desktop.beta") == 0);
-  const char *app = own ? "windows" : "windows-mbui";
-  const char *lib = own ? "stillfail-windows" : "stillfail-mbui-windows";
-
-  char os_ver[64];
-  os_ver[0] = '\0';
-  typedef LONG(WINAPI * sf_rtl_get_version_fn)(OSVERSIONINFOW *);
-  HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-  sf_rtl_get_version_fn rtl_get_ver = ntdll ? (sf_rtl_get_version_fn)GetProcAddress(ntdll, "RtlGetVersion") : NULL;
-  if (rtl_get_ver) {
-    OSVERSIONINFOW vi;
-    memset(&vi, 0, sizeof vi);
-    vi.dwOSVersionInfoSize = sizeof vi;
-    if (rtl_get_ver(&vi) == 0) {
-      snprintf(os_ver, sizeof os_ver, "%lu.%lu.%lu", (unsigned long)vi.dwMajorVersion, (unsigned long)vi.dwMinorVersion,
-               (unsigned long)vi.dwBuildNumber);
-    }
-  }
-
-  char mfr[256], model[256];
-  sf_win_reg_bios_utf8(L"SystemManufacturer", mfr, sizeof mfr);
-  sf_win_reg_bios_utf8(L"SystemProductName", model, sizeof model);
-
-  char version[128], build[64], release[220];
-  sf_win_env_copy_utf8(L"MBUI_VERSION", version, sizeof version);
-  sf_win_env_copy_utf8(L"MBUI_BUILD", build, sizeof build);
-  snprintf(release, sizeof release, "%s (%s)", version, build);
-
-  sf_buf b;
-  sf_buf_init(&b, 384);
-  sf_buf_put_str(&b, "{\"release\":");
-  sf_buf_put_json_str(&b, release);
-  sf_buf_put_str(&b, ",\"app\":");
-  sf_buf_put_json_str(&b, app);
-  sf_buf_put_str(&b, ",\"$app_version\":");
-  sf_buf_put_json_str(&b, version);
-  sf_buf_put_str(&b, ",\"$app_build\":");
-  sf_buf_put_json_str(&b, build);
-  sf_buf_put_str(&b, ",\"$os\":\"Windows\",\"$os_version\":");
-  sf_buf_put_json_str(&b, os_ver);
-#if defined(_M_ARM64) || defined(__aarch64__)
-  sf_buf_put_str(&b, ",\"arch\":\"arm64\"");
-#elif defined(_M_X64) || defined(__x86_64__)
-  sf_buf_put_str(&b, ",\"arch\":\"x64\"");
-#endif
-  {
-    USHORT native_m = sf_win_query_native_machine();
-    const char *host_arch = (native_m == SF_WIN_MACHINE_ARM64) ? "arm64" : (native_m == SF_WIN_MACHINE_AMD64) ? "x64" : NULL;
-    if (host_arch) {
-      sf_buf_put_str(&b, ",\"host_arch\":");
-      sf_buf_put_json_str(&b, host_arch);
-    }
-  }
-  if (mfr[0]) {
-    sf_buf_put_str(&b, ",\"$device_manufacturer\":");
-    sf_buf_put_json_str(&b, mfr);
-  }
-  if (model[0]) {
-    sf_buf_put_str(&b, ",\"$device_model\":");
-    sf_buf_put_json_str(&b, model);
-  }
-  sf_buf_put_str(&b, ",\"$lib\":");
-  sf_buf_put_json_str(&b, lib);
-  sf_buf_put_char(&b, '}');
-  sf_here_cached = sf_buf_take(&b);
-  return TRUE;
-}
-
-static const char *sf_win_here(void) {
-  InitOnceExecuteOnce(&sf_here_once, sf_win_here_init_cb, NULL, NULL);
-  return sf_here_cached ? sf_here_cached : "{}";
 }
 
 static void sf_win_make_uuid(char out37[37]) {
@@ -2055,57 +1485,10 @@ static void sf_win_now_iso(char out25[25]) {
                         (int)st.wMilliseconds, out25);
 }
 
-static int sf_win_post_batch(const char *body) {
-  sf_win_cfg_ensure();
-  if (!sf_posthog_host[0] || !body) return 0;
-  char url_utf8[600];
-  snprintf(url_utf8, sizeof url_utf8, "%s/batch/", sf_posthog_host);
-  WCHAR wurl[600];
-  if (MultiByteToWideChar(CP_UTF8, 0, url_utf8, -1, wurl, (int)(sizeof wurl / sizeof wurl[0])) <= 0) return 0;
-
-  URL_COMPONENTS uc;
-  memset(&uc, 0, sizeof uc);
-  uc.dwStructSize = sizeof uc;
-  WCHAR whost[256], wpath[512];
-  uc.lpszHostName = whost;
-  uc.dwHostNameLength = (DWORD)(sizeof whost / sizeof whost[0]);
-  uc.lpszUrlPath = wpath;
-  uc.dwUrlPathLength = (DWORD)(sizeof wpath / sizeof wpath[0]);
-  if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) return 0;
-
-  HINTERNET s = WinHttpOpen(L"stillfail-reports/1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
-                            WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!s) return 0;
-  WinHttpSetTimeouts(s, 15000, 15000, 15000, 15000);
-  HINTERNET c = WinHttpConnect(s, whost, uc.nPort, 0);
-  HINTERNET r = c ? WinHttpOpenRequest(c, L"POST", wpath, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                       uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0)
-                  : NULL;
-  int ok = 0;
-  if (r) {
-    DWORD blen = (DWORD)strlen(body);
-    if (WinHttpSendRequest(r, L"Content-Type: application/json\r\n", (DWORD)-1, (LPVOID)body, blen, blen, 0) &&
-        WinHttpReceiveResponse(r, NULL)) {
-      DWORD status = 0;
-      DWORD status_sz = sizeof status;
-      if (WinHttpQueryHeaders(r, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                              &status, &status_sz, WINHTTP_NO_HEADER_INDEX)) {
-        ok = (status >= 200 && status <= 299) ? 1 : 0;
-      }
-    }
-    WinHttpCloseHandle(r);
-  }
-  if (c) WinHttpCloseHandle(c);
-  WinHttpCloseHandle(s);
-  return ok;
-}
-
 // The pending crash/watchdog files' crash_pending bitmask (returned at most once per process), each kind's latest
-// detail kept for `pion_sf_win_detail`. With PostHog's key the files stay for its flush; without, they were told
-// (Cloud Trace alone) and are deleted.
+// detail kept for pion_sf_win_detail. Delete each file after reading it.
 static int32_t sf_win_pending_crash_mask(void) {
   if (!sf_win_reporting() || !sf_crashes_dir[0]) return 0;
-  int keep = sf_win_has_key();
   if (InterlockedExchange(&sf_crash_pending_read, 1) != 0) return 0;
   WCHAR pattern[MAX_PATH];
   if (swprintf(pattern, MAX_PATH, L"%ls\\*.json", sf_crashes_dir) < 0) return 0;
@@ -2116,10 +1499,9 @@ static int32_t sf_win_pending_crash_mask(void) {
   int scanned = 0;
   do {
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-    if (scanned >= SF_WIN_MAX_KEPT && keep) break;
     WCHAR fpath[MAX_PATH];
     if (swprintf(fpath, MAX_PATH, L"%ls\\%ls", sf_crashes_dir, fd.cFileName) < 0) continue;
-    // (past those kept, as the flush has it: let go of unread)
+    // Bound the work at startup and discard records over the limit.
     if (scanned >= SF_WIN_MAX_KEPT) {
       DeleteFileW(fpath);
       continue;
@@ -2142,7 +1524,7 @@ static int32_t sf_win_pending_crash_mask(void) {
     }
     CloseHandle(f);
     if (!raw) {
-      if (!keep) DeleteFileW(fpath);
+      DeleteFileW(fpath);
       continue;
     }
     sf_win_crash_rec rec;
@@ -2163,7 +1545,7 @@ static int32_t sf_win_pending_crash_mask(void) {
       ReleaseSRWLockExclusive(&sf_detail_lock);
     }
     free(raw);
-    if (!keep) DeleteFileW(fpath);
+    DeleteFileW(fpath);
   } while (FindNextFileW(h, &fd));
   FindClose(h);
   return mask;
@@ -2189,129 +1571,6 @@ char *pion_sf_win_detail(const void *what_ptr, int64_t what_len) {
   }
   ReleaseSRWLockExclusive(&sf_detail_lock);
   return out;
-}
-
-static void sf_win_flush_crashes(void) {
-  if (!sf_win_has_key() || !sf_win_reporting() || !sf_crashes_dir[0]) return;
-  WCHAR pattern[MAX_PATH];
-  if (swprintf(pattern, MAX_PATH, L"%ls\\*.json", sf_crashes_dir) < 0) return;
-  WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW(pattern, &fd);
-  if (h == INVALID_HANDLE_VALUE) return;
-
-  char distinct_id[256];
-  sf_win_distinct_id(distinct_id, sizeof distinct_id);
-  const char *here = sf_win_here();
-  int handled = 0;
-  do {
-    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-    WCHAR fpath[MAX_PATH];
-    if (swprintf(fpath, MAX_PATH, L"%ls\\%ls", sf_crashes_dir, fd.cFileName) < 0) continue;
-    if (handled >= SF_WIN_MAX_KEPT) {
-      DeleteFileW(fpath);
-      continue;
-    }
-    HANDLE f = CreateFileW(fpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (f == INVALID_HANDLE_VALUE) continue;
-    LARGE_INTEGER sz;
-    char *raw = NULL;
-    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart < 64 * 1024) {
-      raw = (char *)malloc((size_t)sz.QuadPart + 1);
-      if (raw) {
-        DWORD got = 0;
-        if (ReadFile(f, raw, (DWORD)sz.QuadPart, &got, NULL)) raw[got] = '\0';
-        else {
-          free(raw);
-          raw = NULL;
-        }
-      }
-    }
-    CloseHandle(f);
-    if (!raw) {
-      DeleteFileW(fpath);
-      continue;
-    }
-    sf_win_crash_rec rec;
-    if (!sf_win_parse_crash_json(raw, &rec)) {
-      free(raw);
-      DeleteFileW(fpath);
-      continue;
-    }
-    free(raw);
-    char *body = sf_win_build_batch_crash(sf_posthog_key, distinct_id, &rec, here);
-    if (!body) continue;
-    if (sf_win_post_batch(body)) {
-      DeleteFileW(fpath);
-      handled++;
-    }
-    free(body);
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-}
-
-static DWORD WINAPI sf_win_sender_thread(LPVOID param) {
-  (void)param;
-  while (!InterlockedCompareExchange(&sf_sender_stop, 0, 0)) {
-    char *body = NULL;
-    int do_flush = 0;
-    AcquireSRWLockExclusive(&sf_queue_lock);
-    while (sf_queue_count == 0 && !InterlockedCompareExchange(&sf_flush_crashes, 0, 0) &&
-           !InterlockedCompareExchange(&sf_sender_stop, 0, 0)) {
-      SleepConditionVariableSRW(&sf_queue_cv, &sf_queue_lock, INFINITE, 0);
-    }
-    if (InterlockedExchange(&sf_flush_crashes, 0)) do_flush = 1;
-    if (sf_queue_count > 0) {
-      body = sf_queue[sf_queue_head];
-      sf_queue[sf_queue_head] = NULL;
-      sf_queue_head = (sf_queue_head + 1) % SF_WIN_QUEUE_CAP;
-      sf_queue_count--;
-    }
-    ReleaseSRWLockExclusive(&sf_queue_lock);
-    if (do_flush) sf_win_flush_crashes();
-    if (body) {
-      if (sf_win_reporting()) (void)sf_win_post_batch(body);
-      free(body);
-    }
-  }
-  return 0;
-}
-
-static int sf_win_ensure_sender_locked(void) {
-  if (sf_sender_started) return 1;
-  HANDLE th = CreateThread(NULL, 0, sf_win_sender_thread, NULL, 0, NULL);
-  if (!th) return 0;
-  CloseHandle(th);
-  sf_sender_started = 1;
-  return 1;
-}
-
-static void sf_win_trigger_flush_crashes(void) {
-  InterlockedExchange(&sf_flush_crashes, 1);
-  AcquireSRWLockExclusive(&sf_queue_lock);
-  (void)sf_win_ensure_sender_locked();
-  ReleaseSRWLockExclusive(&sf_queue_lock);
-  WakeConditionVariable(&sf_queue_cv);
-}
-
-static void sf_win_enqueue(char *body) {
-  if (!body) return;
-  AcquireSRWLockExclusive(&sf_queue_lock);
-  if (!sf_win_ensure_sender_locked()) {
-    ReleaseSRWLockExclusive(&sf_queue_lock);
-    free(body);
-    return;
-  }
-  if (sf_queue_count == SF_WIN_QUEUE_CAP) {
-    free(sf_queue[sf_queue_head]);
-    sf_queue[sf_queue_head] = NULL;
-    sf_queue_head = (sf_queue_head + 1) % SF_WIN_QUEUE_CAP;
-    sf_queue_count--;
-  }
-  size_t tail = (sf_queue_head + sf_queue_count) % SF_WIN_QUEUE_CAP;
-  sf_queue[tail] = body;
-  sf_queue_count++;
-  ReleaseSRWLockExclusive(&sf_queue_lock);
-  WakeConditionVariable(&sf_queue_cv);
 }
 
 // Writes a crash/watchdog record atomically into `<sf_crashes_dir>\<uuid>.json` without heap allocations.
@@ -2421,9 +1680,8 @@ static DWORD WINAPI sf_win_watchdog_thread(LPVOID param) {
   (void)param;
   sf_win_wd_state wd;
   memset(&wd, 0, sizeof wd);
-  while (!InterlockedCompareExchange(&sf_sender_stop, 0, 0)) {
+  for (;;) {
     Sleep(1000);
-    if (InterlockedCompareExchange(&sf_sender_stop, 0, 0)) break;
     DWORD tid = sf_main_tid;
     if (tid == 0) continue;
     HWND hwnd = NULL;
@@ -2454,24 +1712,18 @@ static DWORD WINAPI sf_win_watchdog_thread(LPVOID param) {
       sf_win_now_iso(rec.at);
       rec.hang_ms = hang_ms;
       // Fail-open: persist the frameless record first so even if stack capture later blocks on a loader lock or fails,
-      // the hang event is already safely on disk under the same deterministic UUID. A concurrent flush between the two
-      // writes is benign (PostHog deduplicates by UUID; at worst the frameless copy is delivered).
-      int saved = sf_win_persist_crash_buf(&rec, sf_wd_json_static, sizeof sf_wd_json_static);
+      // the next launch can still report the hang.
+      sf_win_persist_crash_buf(&rec, sf_wd_json_static, sizeof sf_wd_json_static);
       rec.frame_count = sf_win_capture_thread_frames(tid, rec.frames, SF_WIN_MAX_FRAMES);
       if (rec.frame_count > 0) {
-        if (sf_win_persist_crash_buf(&rec, sf_wd_json_static, sizeof sf_wd_json_static)) saved = 1;
-      }
-      // (without PostHog's key it waits for the next launch's crash_pending)
-      if (saved && sf_win_has_key()) {
-        sf_win_trigger_flush_crashes();
+        sf_win_persist_crash_buf(&rec, sf_wd_json_static, sizeof sf_wd_json_static);
       }
     }
   }
   return 0;
 }
 
-// Crashes and the main thread's hangs recorded from now on (`hello`, `signed_in`; without PostHog's key only while
-// reports are on). On the app's main thread.
+// Install on the main thread when reporting is on.
 static void sf_win_install_monitoring(void) {
   if (InterlockedCompareExchange(&sf_monitor_installed, 1, 0) != 0) return;
   sf_main_tid = GetCurrentThreadId();
@@ -2505,28 +1757,6 @@ static void sf_win_install_monitoring(void) {
   if (wd) CloseHandle(wd);
 }
 
-static void sf_win_handled(const char *type, const char *value, const char *reason) {
-  if (!sf_win_has_key() || !sf_win_reporting()) return;
-  char distinct_id[256], uuid[37], ts[25];
-  sf_win_distinct_id(distinct_id, sizeof distinct_id);
-  sf_win_make_uuid(uuid);
-  sf_win_now_iso(ts);
-  char *body = sf_win_build_batch_exception(sf_posthog_key, distinct_id, uuid, ts, type, value, reason, sf_win_here());
-  sf_win_enqueue(body);
-}
-
-static void sf_win_hang(const char *payload_json, const char *event_name) {
-  if (!sf_win_has_key() || !sf_win_reporting()) return;
-  char distinct_id[256], uuid[37], ts[25];
-  sf_win_distinct_id(distinct_id, sizeof distinct_id);
-  sf_win_make_uuid(uuid);
-  sf_win_now_iso(ts);
-  char *body = sf_win_build_batch_hang(sf_posthog_key, distinct_id, uuid, ts, event_name, payload_json, sf_win_here());
-  sf_win_enqueue(body);
-}
-
-/// What the app tells (`packages/stillfail`'s `host_tell`, as `stillfail_reports_apple.m`): what it answers. `what` and
-/// `a` are borrowed UTF-8 slices read by their lengths; no call reads `b` or `m`, as upstream's.
 int64_t pion_sf_win_tell(
     const void *what_ptr,
     int64_t what_len,
@@ -2536,6 +1766,8 @@ int64_t pion_sf_win_tell(
     int64_t b_len,
     int64_t n,
     int64_t m) {
+  (void)a_ptr;
+  (void)a_len;
   (void)b_ptr;
   (void)b_len;
   (void)m;
@@ -2549,96 +1781,47 @@ int64_t pion_sf_win_tell(
 
   if (strcmp(what, "hello") == 0) {
     free(what);
-    if (sf_win_has_key()) {
-      sf_win_install_monitoring();
-      return 1;
-    }
-    // (no PostHog: crashes still recorded for Cloud Trace, unless reports are off; the app is told there is no host)
     if (sf_win_reporting()) sf_win_install_monitoring();
-    return 0;
+    return 1;
   }
   if (strcmp(what, "reporting") == 0) {
     free(what);
-    if (!sf_win_has_key()) return -1;
     return sf_win_reporting() ? 1 : 0;
   }
   if (strcmp(what, "set_reporting") == 0) {
     free(what);
-    if (!sf_win_has_key()) return 0;
     AcquireSRWLockExclusive(&sf_state_lock);
     sf_win_state_load_locked();
     sf_reporting_on = n != 0 ? 1 : 0;
     sf_win_state_save_locked();
     ReleaseSRWLockExclusive(&sf_state_lock);
+    if (n) sf_win_install_monitoring();
     return 0;
   }
-  if (strcmp(what, "signed_in") == 0) {
+  // Comma's look as the prefs last said it (n 1 on, 0 off), kept beside the reports' preference for the next run
+  if (strcmp(what, "set_comma_look") == 0) {
     free(what);
-    if (!sf_win_has_key()) return 0;
-    sf_win_install_monitoring();
-    char *account = sf_utf8_dup(a_ptr, a_len);
-    if (account && account[0]) {
-      AcquireSRWLockExclusive(&sf_state_lock);
-      sf_win_state_load_locked();
-      snprintf(sf_signed_in, sizeof sf_signed_in, "%s", account);
-      if (strcmp(sf_persisted_account, account) != 0) {
-        snprintf(sf_persisted_account, sizeof sf_persisted_account, "%s", account);
-        sf_win_state_save_locked();
-      }
-      ReleaseSRWLockExclusive(&sf_state_lock);
+    AcquireSRWLockExclusive(&sf_state_lock);
+    sf_win_state_load_locked();
+    if (sf_comma_look_on != (n != 0 ? 1 : 0)) {
+      sf_comma_look_on = n != 0 ? 1 : 0;
+      sf_win_state_save_locked();
     }
-    free(account);
-    sf_win_trigger_flush_crashes();
-    return 0;
+    ReleaseSRWLockExclusive(&sf_state_lock);
+    return 1;
   }
-  if (strcmp(what, "core_failed") == 0) {
+  // Comma's look kept: 1 on, 0 off or none kept
+  if (strcmp(what, "comma_look") == 0) {
     free(what);
-    char *reason = sf_utf8_dup(a_ptr, a_len);
-    if (reason) {
-      sf_win_handled("CoreFailed", reason, "core_failed");
-      free(reason);
-    }
-    return 0;
-  }
-  if (strcmp(what, "ui_fault") == 0) {
-    free(what);
-    char *cat = sf_utf8_dup(a_ptr, a_len);
-    if (cat) {
-      sf_win_handled("UiFault", cat, "ui_fault");
-      free(cat);
-    }
-    return 0;
-  }
-  if (strcmp(what, "hang") == 0) {
-    free(what);
-    char *json = sf_utf8_dup(a_ptr, a_len);
-    if (json) {
-      sf_win_hang(json, "ui_hang");
-      free(json);
-    }
-    return 0;
-  }
-  if (strcmp(what, "hang_summary") == 0) {
-    free(what);
-    char *json = sf_utf8_dup(a_ptr, a_len);
-    if (json) {
-      sf_win_hang(json, "ui_hang_summary");
-      free(json);
-    }
-    return 0;
+    AcquireSRWLockExclusive(&sf_state_lock);
+    sf_win_state_load_locked();
+    int on = sf_comma_look_on ? 1 : 0;
+    ReleaseSRWLockExclusive(&sf_state_lock);
+    return on;
   }
   if (strcmp(what, "bar_switch_ready") == 0) {
     free(what);
-    return sf_win_has_key() ? 1 : 0;
-  }
-  if (strcmp(what, "bar_switch") == 0) {
-    free(what);
-    char *json = sf_utf8_dup(a_ptr, a_len);
-    if (json) {
-      sf_win_hang(json, "bar_switch");
-      free(json);
-    }
-    return 0;
+    return 1;
   }
   if (strcmp(what, "crash_pending") == 0) {
     free(what);

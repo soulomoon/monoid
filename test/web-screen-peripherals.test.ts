@@ -101,6 +101,125 @@ test("the microphone's samples go as 20 ms packets of 48 kHz mono s16le, clipped
   assert.equal(resample(new Float32Array(441), 44_100).length, 480);
 });
 
+test("an active microphone epoch change drops the partial packet and sends new samples without waiting", async (t) => {
+  type Processor = { connect(): void; onaudioprocess?: (e: { inputBuffer: { getChannelData(): Float32Array } }) => void };
+  let processor: Processor | undefined;
+  const globals = {
+    navigator: {
+      mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) },
+    },
+    AudioContext: class {
+      sampleRate = 48_000;
+      destination = {};
+      createMediaStreamSource() {
+        return { connect: (node: { connect(): void }) => node };
+      }
+      createScriptProcessor() {
+        processor = { connect: () => undefined };
+        return processor;
+      }
+      async close() {}
+    },
+  };
+  for (const [name, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  }
+  const packets: { withBytes: { params: { epoch: number } }; bytes: Uint8Array }[] = [];
+  const page = new ScreenPeripherals({ post: (m) => packets.push(m as typeof packets[number]), canvas: () => null });
+  const say = (epoch: number) => page.fromCore({ id: 7, value: { state: { phase: "live", control: true, mic: mic(true, epoch) } } });
+  const audio = (length: number, sample: number) => {
+    const samples = new Float32Array(length).fill(sample);
+    processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => samples } });
+  };
+  opened(page.views);
+  page.fromApp({ id: 8, call: "screen.micOn", params: { view: "mbui-1", on: true } });
+  say(3);
+  await Promise.resolve();
+  audio(MIC_SAMPLES - 1, 0.5);
+  assert.equal(packets.length, 0);
+  say(4);
+  audio(1, -0.5);
+  assert.equal(packets.length, 0, "samples from the previous epoch must not complete this packet");
+  audio(MIC_SAMPLES - 1, -0.25);
+  assert.deepEqual(packets.map((p) => p.withBytes.params.epoch), [4]);
+  const pcm = new DataView(packets[0]!.bytes.buffer);
+  assert.equal(pcm.getInt16(0, true), -0x4000, "the first sample after the change is kept");
+  for (let at = 2; at < pcm.byteLength; at += 2) assert.equal(pcm.getInt16(at, true), -0x2000);
+  page.stop();
+});
+
+for (const failure of ["context", "fallback", null] as const) {
+  const title = failure === null
+    ? "a rejected microphone worklet releases its URL and uses the fallback"
+    : `the page releases the microphone when its ${failure} setup fails`;
+  test(title, async (t) => {
+    const stream = Promise.withResolvers<{ getTracks(): { stop(): void }[] }>();
+    let stopped = 0;
+    let closed = 0;
+    let connected = false;
+    let moduleUrl: string | undefined;
+    const revoked = t.mock.method(URL, "revokeObjectURL");
+    const globals = {
+      navigator: { mediaDevices: { getUserMedia: () => stream.promise } },
+      AudioContext: class {
+        constructor() {
+          if (failure === "context") throw new Error("AudioContext unavailable");
+        }
+        destination = {};
+        audioWorklet = {
+          async addModule(url: string) {
+            moduleUrl = url;
+            throw new Error("AudioWorklet module unavailable");
+          },
+        };
+        createMediaStreamSource() {
+          return { connect: (node: { connect(): void }) => node };
+        }
+        createScriptProcessor() {
+          if (failure === "fallback") throw new Error("ScriptProcessor unavailable");
+          return { connect: () => { connected = true; } };
+        }
+        async close() { closed++; }
+      },
+    };
+    for (const [name, value] of Object.entries(globals)) {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+      Object.defineProperty(globalThis, name, { configurable: true, value });
+      t.after(() => {
+        if (previous) Object.defineProperty(globalThis, name, previous);
+        else Reflect.deleteProperty(globalThis, name);
+      });
+    }
+    const page = new ScreenPeripherals({ post: () => undefined, canvas: () => null });
+    opened(page.views);
+    page.fromApp({ id: 8, call: "screen.micOn", params: { view: "mbui-1", on: true } });
+    page.fromCore({ id: 7, value: { state: { phase: "live", control: true, mic: mic(true) } } });
+    assert.equal(page.micView, "mbui-1");
+    stream.resolve({ getTracks: () => [{ stop: () => { stopped++; } }] });
+    await new Promise<void>((done) => setImmediate(done));
+
+    if (failure !== "context") {
+      assert.ok(moduleUrl);
+      assert.deepEqual(revoked.mock.calls.map((call) => call.arguments), [[moduleUrl]]);
+    }
+    if (failure === null) {
+      assert.equal(connected, true);
+      assert.equal(page.micView, "mbui-1");
+      assert.equal(stopped, 0);
+      assert.equal(closed, 0);
+      page.stop();
+    }
+    assert.equal(page.micView, null);
+    assert.equal(stopped, 1);
+    assert.equal(closed, failure === "context" ? 0 : 1);
+  });
+}
+
 test("a controller's state: its buttons' bits, its sticks past the dead zone, its triggers; sent as it changes, or held off rest", () => {
   const buttons = Array.from({ length: 17 }, (_, i) => ({ pressed: i === 0 || i === 16, value: i === 7 ? 0.75 : i === 0 ? 1 : 0 }));
   const input = padInput({ index: 1, connected: true, mapping: "standard", buttons, axes: [DEAD_ZONE / 2, -0.5, 1.5, 0] });
@@ -123,13 +242,14 @@ test("the pointer is held for the view whose app holds it, its controllers go to
   opened(v, 2, "b");
   state(v, {}, 1);
   state(v, { pointerLock: true }, 2);
-  assert.equal(v.lockView()?.view, "b");
+  assert.equal(v.wantsPointerLock("a"), false);
+  assert.equal(v.wantsPointerLock("b"), true);
   assert.equal(v.padView(), "b");
   v.fromApp({ id: 3, call: "screen.input", params: { view: "a", input: { t: "pointer", kind: "move", x: 0.25, y: 0.75, buttons: 0 } } });
   assert.equal(v.padView(), "a");
   assert.deepEqual(v.of("a")?.at, { x: 0.25, y: 0.75 });
   state(v, { pointerLock: false }, 2);
-  assert.equal(v.lockView(), null);
+  assert.equal(v.wantsPointerLock("b"), false);
   state(v, { control: false }, 1);
   state(v, { control: false }, 2);
   assert.equal(v.padView(), null);
@@ -137,11 +257,160 @@ test("the pointer is held for the view whose app holds it, its controllers go to
 
 const heldPad: PadRead = { index: 0, connected: true, mapping: "standard", buttons: [{ pressed: true, value: 1 }], axes: [] };
 
+for (const lostControl of [true, false]) {
+  test(lostControl ? "a pointer lock granted after control ends is released" : "a pointer lock granted to a live view stays held", (t) => {
+    let requested = 0;
+    let exits = 0;
+    const canvas = { requestPointerLock: () => { requested++; } };
+    const doc = new class extends EventTarget {
+      pointerLockElement: typeof canvas | null = null;
+      exitPointerLock(): void {
+        exits++;
+        this.pointerLockElement = null;
+        this.dispatchEvent(new Event("pointerlockchange"));
+      }
+    }();
+    const target = new EventTarget();
+    const globals = { document: doc, addEventListener: target.addEventListener.bind(target) };
+    for (const [name, value] of Object.entries(globals)) {
+      const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+      Object.defineProperty(globalThis, name, { configurable: true, value });
+      t.after(() => {
+        if (previous) Object.defineProperty(globalThis, name, previous);
+        else Reflect.deleteProperty(globalThis, name);
+      });
+    }
+    const page = new ScreenPeripherals({ post: () => undefined, canvas: () => canvas as unknown as HTMLCanvasElement });
+    page.fromApp({ id: 7, call: "screen.view", params: { view: "mbui-1" } });
+    page.fromCore({ id: 7, value: { state: { phase: "live", control: true, pointerLock: true } } });
+    page.fromApp({ id: 8, call: "screen.input", params: { view: "mbui-1", input: { t: "pointer", kind: "down" } } });
+    assert.equal(requested, 1);
+    if (lostControl) {
+      page.fromApp({ id: 7, cancel: true });
+      assert.equal(exits, 0, "the browser has not granted the lock yet");
+    }
+    doc.pointerLockElement = canvas;
+    doc.dispatchEvent(new Event("pointerlockchange"));
+    assert.equal(doc.pointerLockElement, lostControl ? null : canvas);
+    assert.equal(exits, lostControl ? 1 : 0);
+  });
+}
+
+/// A page whose canvas holds the pointer for view "mbui-1" (the browser granted it), the pointer's events dispatched as
+/// the window gets them and the inputs sent kept.
+function lockedPage(t: TestContext, twoViews = false) {
+  const canvas = { requestPointerLock: () => undefined };
+  const doc = new class extends EventTarget {
+    pointerLockElement: typeof canvas | null = null;
+    exitPointerLock(): void {
+      this.pointerLockElement = null;
+      this.dispatchEvent(new Event("pointerlockchange"));
+    }
+  }();
+  const target = new EventTarget();
+  const globals = { document: doc, addEventListener: target.addEventListener.bind(target) };
+  for (const [name, value] of Object.entries(globals)) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, { configurable: true, value });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, name, previous);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  }
+  const inputs: Array<{ view: string; input: Record<string, unknown> }> = [];
+  const page = new ScreenPeripherals({
+    post: (message) => {
+      const m = message as { call: string; params: { view: string; input: Record<string, unknown> } };
+      if (m.call === "screen.input") inputs.push(m.params);
+    },
+    canvas: () => canvas as unknown as HTMLCanvasElement,
+  });
+  if (twoViews) {
+    page.fromApp({ id: 6, call: "screen.view", params: { view: "mbui-other" } });
+    page.fromCore({ id: 6, value: { state: { phase: "live", control: true, pointerLock: true } } });
+  }
+  page.fromApp({ id: 7, call: "screen.view", params: { view: "mbui-1" } });
+  page.fromCore({ id: 7, value: { state: { phase: "live", control: true, pointerLock: true } } });
+  page.fromApp({ id: 8, call: "screen.input", params: { view: "mbui-1", input: { t: "pointer", kind: "down", x: 0.5, y: 0.5, buttons: 1 } } });
+  page.fromApp({ id: 9, call: "screen.input", params: { view: "mbui-1", input: { t: "pointer", kind: "up", x: 0.5, y: 0.5, buttons: 0 } } });
+  doc.pointerLockElement = canvas;
+  doc.dispatchEvent(new Event("pointerlockchange"));
+  return {
+    inputs, page,
+    held: () => doc.pointerLockElement === canvas,
+    pointer: (type: string, buttons: number, button = -1, movementX = 0) =>
+      target.dispatchEvent(Object.assign(new Event(type), { button, buttons, movementX, movementY: 0 })),
+    /// the browser lets the lock go by itself (Esc, the window out of focus)
+    lost: () => {
+      doc.pointerLockElement = null;
+      doc.dispatchEvent(new Event("pointerlockchange"));
+    },
+  };
+}
+
+test("the pointer stays with the screen that acquired it while another screen also requests a lock", (t) => {
+  const p = lockedPage(t, true);
+  assert.equal(p.held(), true);
+  p.page.fromCore({ id: 6, value: { state: { phase: "live", control: true, pointerLock: true } } });
+  assert.equal(p.held(), true);
+  p.pointer("pointerdown", 1);
+  assert.equal(p.inputs.at(-1)?.view, "mbui-1");
+  assert.equal(p.inputs.at(-1)?.input.relative, true);
+
+  p.page.fromCore({ id: 7, value: { state: { phase: "live", control: true, pointerLock: false } } });
+  assert.equal(p.held(), false);
+  assert.equal(p.inputs.at(-1)?.view, "mbui-1");
+  assert.equal(p.inputs.at(-1)?.input.kind, "up");
+});
+
+test("buttons pressed while the pointer is held are sent up as the browser lets the lock go before their up", (t) => {
+  const p = lockedPage(t);
+  p.pointer("pointerdown", 2);
+  p.pointer("pointermove", 6, 1);
+  assert.deepEqual(p.inputs.map((i) => [i.input.kind, i.input.buttons]), [["down", 2], ["down", 6]]);
+  p.lost();
+  assert.deepEqual(p.inputs.slice(2), [4, 0].map((buttons) => ({
+    view: "mbui-1", input: { t: "pointer", kind: "up", x: 0.5, y: 0.5, buttons, relative: true },
+  })));
+  // (their own up come after, the lock gone: the app's, nothing of #held's sent; lost again, nothing)
+  p.pointer("pointerup", 0);
+  p.lost();
+  assert.equal(p.inputs.length, 4);
+});
+
+test("the locked pointer sends chorded button changes and relative movement", (t) => {
+  const p = lockedPage(t);
+  p.pointer("pointerdown", 1);
+  p.pointer("pointermove", 3, 2);
+  p.pointer("pointermove", 1, 2, 5);
+  p.pointer("pointermove", 1);
+  p.pointer("pointerup", 0);
+  assert.deepEqual(p.inputs.map(({ input }) => [input.kind, input.buttons, input.dx]), [
+    ["down", 1, undefined],
+    ["down", 3, undefined],
+    ["up", 1, undefined],
+    ["move", 1, 5],
+    ["up", 0, undefined],
+  ]);
+});
+
+test("buttons pressed and let go while the pointer is held: nothing more sent as the lock goes", (t) => {
+  const p = lockedPage(t);
+  p.pointer("pointerdown", 2);
+  p.pointer("pointerup", 0);
+  p.lost();
+  assert.deepEqual(p.inputs.map((i) => [i.input.kind, i.input.buttons]), [["down", 2], ["up", 0]]);
+});
+
 function gamepadPage(t: TestContext) {
   const frames = new Map<number, FrameRequestCallback>();
   let nextFrame = 0;
   let pads = [heldPad];
+  const document = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const window = new EventTarget();
   const globals = {
+    document,
+    addEventListener: window.addEventListener.bind(window),
     navigator: { getGamepads: () => pads },
     requestAnimationFrame: (callback: FrameRequestCallback) => {
       frames.set(++nextFrame, callback);
@@ -173,6 +442,10 @@ function gamepadPage(t: TestContext) {
     },
     pointAt: (view: string) => {
       page.fromApp({ id: 3, call: "screen.input", params: { view, input: { t: "pointer", kind: "move", x: 0.5, y: 0.5, buttons: 0 } } });
+    },
+    visibility: (state: "visible" | "hidden") => {
+      document.visibilityState = state;
+      document.dispatchEvent(new Event("visibilitychange"));
     },
     unplug: () => { pads = []; },
     frame: (at: number) => {
@@ -216,6 +489,23 @@ test("stopping releases the controller's screen before any pointer input", (t) =
   g.page.stop();
   assert.deepEqual(g.inputs.at(-1), { view: "a", input: padGone(0) });
   assert.equal(g.frames.size, 0);
+});
+
+test("hiding the tab releases its gamepad and showing it reads the current state", (t) => {
+  const g = gamepadPage(t);
+  g.open(1, "a");
+  g.frame(0);
+  g.visibility("hidden");
+  assert.deepEqual(g.inputs, [
+    { view: "a", input: padInput(heldPad) },
+    { view: "a", input: padGone(0) },
+  ]);
+  assert.equal(g.frames.size, 0);
+  g.open(2, "b");
+  assert.equal(g.frames.size, 0, "view updates do not restart controller reads while hidden");
+  g.visibility("visible");
+  g.frame(1);
+  assert.deepEqual(g.inputs.slice(2), [{ view: "b", input: padInput(heldPad) }]);
 });
 
 test("the core stopped or the page hidden: the views gone, the microphone let go of", () => {

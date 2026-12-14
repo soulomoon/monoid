@@ -37,6 +37,24 @@ def format_summary(report: dict[str, Any]) -> str:
     out.append(f"- Test coverage ledgers: **{len(led.get('files', []))}** files, **{led.get('total_entries', 0)}** mapped entries, validation errors: **{len(led.get('errors', []))}** (static check: file existence, runnable declarations, explicit literal skip/todo; dynamic runtime conditions verified by CI runner)")
     for err in led.get("errors", []):
         out.append(f"  - ERROR: `{err}`")
+    ev = b.get("evidence")
+    if ev:
+        conf = ev["manifest_partial_vs_ledger_ported_new"]
+        rb = ev["real_binary_verified"]
+        out += ["", "Evidence, layer by layer (never folded):",
+                f"- `unit_ported` (a ledger cites Pion tests; no real binary): **{ev['unit_ported']}** ({ev['unit_ported_without_blackbox']} with no black-box suite)",
+                f"- Black-box manifest: `{_j(ev['blackbox_manifest'])}`; missing assertions named: **{ev['missing_assertions']}**",
+                f"- Black-box `ported_new`: pure_blackbox **{ev['ported_new_split']['pure_blackbox']}**, blackbox_plus_node_internal **{ev['ported_new_split']['blackbox_plus_node_internal']}** "
+                f"(Node in-process assertions no binary can observe, each with its Pion tests: **{ev['node_internal_assertions']}**)",
+                f"- Ledger `ported_new` the manifest calls `partial` (counted `partial` below): **{conf['count']}** of {conf['of_partial']} partial",
+                f"- `real_binary_verified` (a --blackbox-results run of this tree, manifest and binary, cases passed unskipped): **{rb['count']}**"
+                + ("" if rb.get("accepted", True) else f" (run refused: {'; '.join(rb.get('refused', []))})")
+                + (f" ({rb['cases_verified']} cases, {rb['node_cases_verified']} Node cases mapped)" if rb.get("accepted") else ""),
+                f"- Static source mentions of a Pion binary or restored suite (not evidence of a run): `{_j(ev['static_binary_mentions'])}`"]
+        for err in ev.get("node_cases_errors", []):
+            out.append(f"  - ERROR: `node_cases {err}`")
+        for err in ev.get("node_internal_errors", []):
+            out.append(f"  - ERROR: `node_internal {err}`")
     bd = b.get("burndown", {})
     if bd:
         out += ["", "| bucket | count | pct |", "|---|---:|---:|"]

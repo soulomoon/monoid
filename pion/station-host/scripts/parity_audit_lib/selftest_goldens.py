@@ -18,6 +18,52 @@ def _check(cond: bool, what: str, failures: list[str]) -> None:
         failures.append(what)
 
 
+def _verified_tap_suites(workflow: str, names: set[str]) -> set[str]:
+    """Follow the workflow's load, test and verify commands within one run step and on the same log."""
+    verified = set()
+    for job in re.split(r"^  [\w-]+:$", workflow.partition("\njobs:\n")[2], flags=re.M):
+        for block in re.findall(r"^        run: \|\n((?:          .*\n|\n)+)", job, re.M):
+            code = "\n".join(line.strip() for line in block.splitlines() if not line.lstrip().startswith("#"))
+            if 'source /dev/stdin <<< "$TAP_SUITES"' not in code:
+                continue
+            loaded = None
+            runs = {}
+            for line in code.replace("\\\n", " ").splitlines():
+                if load := re.fullmatch(r"load_suite (\S+)", line):
+                    loaded = load[1]
+                    continue
+                # A file loop or an echo of the arguments does not run the suite.
+                run = re.search(r'"\$\{suite_args\[@\]\}" > "([^"]+)"', line)
+                if loaded and run:
+                    command = line[:run.start()].strip()
+                    node = re.search(r'(?:^| )node(?: --import \S+)? --test --test-reporter=tap(?: --test-concurrency=\d+)?$', command)
+                    parity = command == "parity" and 'parity() { node --import ./station/test/setup-env.mjs --test --test-reporter=tap "$@"; }' in code
+                    token = loaded == "token:claude-token" and command.endswith(" node")
+                    if (node or parity or token) and not command.startswith(("echo ", "printf ")):
+                        runs[loaded] = run[1]
+                    loaded = None
+                check = re.match(r'verify_suite (\S+) "([^"]+)"', line)
+                if not check:
+                    continue
+                name, log = check.groups()
+                if log == "$log" and name == '"$suite"':
+                    if (name not in runs or 'for i in "${!engines[@]}"; do' not in code
+                            or 'suite=${engines[i]}' not in code or f'log="{runs[name]}"' not in code):
+                        continue
+                elif runs.get(name) != log:
+                    continue
+                if name == '"e2e:$SHARD"' and 'SHARD: ${{ matrix.shard }}' in job:
+                    verified.update("e2e:" + s for s in re.findall(r"^          - shard: (\S+)$", job, re.M)
+                                    if not s.startswith("blackbox-"))
+                elif name == '"$suite"' and 'for suite in "${engines[@]}"; do' in code:
+                    if ('node "$helper" list engines: > "$RUNNER_TEMP/engines"' in code
+                            and 'while IFS= read -r suite; do engines+=("$suite"); done < "$RUNNER_TEMP/engines"' in code):
+                        verified.update(s for s in names if s.startswith("engines:"))
+                else:
+                    verified.add(name)
+    return verified & names
+
+
 def goldens(repo: Path, report: dict[str, Any], failures: list[str]) -> int:
     a, b, c, d, e, f = (report[k] for k in ("part_a_station_src", "part_b_station_tests", "part_c_http_routes", "part_d_peer_and_hub_rpcs", "part_e_mcp_tools", "part_f_stubs_and_501"))
     n = 0
@@ -285,6 +331,29 @@ def goldens(repo: Path, report: dict[str, Any], failures: list[str]) -> int:
                 elif rhs:
                     wf_run_lines.append(rhs)
     wf_exec_text = "\n".join(wf_run_lines)
+    workflow = read_text(wf_dir / "pion-station-main.yml")
+    suites = json.loads(read_text(repo / "pion/station-host/tests/ci-tap-suites.json"))
+    verified = _verified_tap_suites(workflow, set(suites))
+    tap_files = {path for name in verified for path in suites[name]["files"]}
+    _check(verified == set(suites), f"station suites without a verified run: {sorted(set(suites) - verified)}", failures)
+    n += 1
+
+    # A manifest entry alone, a load alone, and a command without its matching check prove nothing.
+    sample = """
+jobs:
+  example:
+        run: |
+          source /dev/stdin <<< "$TAP_SUITES"
+          load_suite token:sample
+          node --test --test-reporter=tap "${suite_args[@]}" > "sample.tap"
+          verify_suite token:sample "sample.tap"
+"""
+    for mutation in (sample, sample.split("node --test")[0], sample.replace("node --test", "# node --test"),
+                     sample.replace("verify_suite", "# verify_suite"), sample.replace('sample.tap"', 'other.tap"', 1)):
+        expected = {"token:sample"} if mutation == sample else set()
+        actual = _verified_tap_suites(mutation, {"token:sample", "token:unused"})
+        _check(actual == expected, f"expected only executed and verified suites {expected}, got {actual}: {mutation}", failures)
+        n += 1
     cited_e2e: set[str] = set()
     for led in part_b.discover_ledger_files(repo):
         data = json.loads(read_text(led))
@@ -298,6 +367,7 @@ def goldens(repo: Path, report: dict[str, Any], failures: list[str]) -> int:
         f_ref
         for f_ref in cited_e2e
         if f_ref not in wf_exec_text
+        and f_ref not in tap_files
         and not f_ref.startswith("pion/station-host/tests/e2e/blackbox-http-")
         and f_ref not in legacy_unwired_e2e
     )

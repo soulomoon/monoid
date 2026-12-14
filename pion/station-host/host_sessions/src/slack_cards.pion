@@ -93,9 +93,14 @@ fn slack_question_blocks(text : String, card : base_codec::Json, words : host_up
   let ctype = sfield(card, "type")
   if ctype == "options" {
     let given : Array[base_codec::Json] = match base_codec::json_get(card, "options") { Some(Arr(xs)) => xs; _ => [] }
+    let multiple = strue(card, "multiple")
     let ordered : Array[base_codec::Json] = []
-    for o in given { if !strue(o, "recommended") { ordered.push(o) } }
-    for o in given { if strue(o, "recommended") { ordered.push(o) } }
+    if multiple {
+      for o in given { ordered.push(o) }
+    } else {
+      for o in given { if !strue(o, "recommended") { ordered.push(o) } }
+      for o in given { if strue(o, "recommended") { ordered.push(o) } }
+    }
     let labels : Array[String] = []
     let details : Array[String] = []
     let mut long = false
@@ -117,11 +122,15 @@ fn slack_question_blocks(text : String, card : base_codec::Json, words : host_up
       let fields : Array[(String, base_codec::Json)] = [("text", slack_plain(slack_cut(labels[i], SLACK_OPTION_CHARS))), ("value", sj(i.to_string()))]
       if !long && details[i] != "" { fields.push(("description", slack_plain(details[i]))) }
       options.push(base_codec::json_obj(fields))
-      if strue(ordered[i], "recommended") { chosen = i }
+      if !multiple && strue(ordered[i], "recommended") { chosen = i }
     }
-    // (radio buttons take 10 options; a card has 6 at most)
-    let pick : Array[(String, base_codec::Json)] = [("type", sj("radio_buttons")), ("action_id", sj(SLACK_PICK)), ("options", base_codec::json_arr(options))]
-    if chosen >= 0 { pick.push(("initial_option", options[chosen])) }
+    // (radio buttons and checkboxes both take 10 options; a card has 6 at most; checkboxes omit initial_options)
+    let pick : Array[(String, base_codec::Json)] = [
+      ("type", sj(if multiple { "checkboxes" } else { "radio_buttons" })),
+      ("action_id", sj(SLACK_PICK)),
+      ("options", base_codec::json_arr(options)),
+    ]
+    if !multiple && chosen >= 0 { pick.push(("initial_option", options[chosen])) }
     let ls : Array[base_codec::Json] = []
     for l in labels { ls.push(sj(l)) }
     let mut sent = base_codec::json_stringify(base_codec::json_obj([("l", base_codec::json_arr(ls))]))
@@ -258,7 +267,32 @@ fn slack_answer_of(payload : base_codec::Json) -> Option[(String, Bool)] {
     match base_codec::json_get(v, SLACK_FIELD) { Some(f) => return Some((sfield(f, "value").trim(), true)); None => () }
   }
   for v in values {
-    match base_codec::json_get(base_codec::json_get(v, SLACK_PICK).unwrap_or(base_codec::json_null()), "selected_option") {
+    let pick = match base_codec::json_get(v, SLACK_PICK) { Some(p) => p; None => continue }
+    match base_codec::json_get(pick, "selected_options") {
+      Some(Arr(opts)) => {
+        let picked : Array[(Int, String)] = []
+        for opt in opts {
+          let at = match base_codec::parse_int64_str(sfield(opt, "value")) { Some(n) => n.to_int(); None => 2147483647 }
+          let mut label = ""
+          match base_codec::json_get(sent, "l") {
+            Some(Arr(ls)) if at >= 0 && at < ls.length() => match ls[at] { Str(l) => label = l; _ => () }
+            _ => ()
+          }
+          if label == "" {
+            label = sfield(base_codec::json_get(opt, "text").unwrap_or(base_codec::json_null()), "text")
+          }
+          if label != "" { picked.push((at, label)) }
+        }
+        sort_picked_by_index(picked)
+        if picked.length() == 0 { return Some(("", false)) }
+        if picked.length() == 1 { return Some((picked[0].1, false)) }
+        let lines : Array[String] = []
+        for p in picked { lines.push("- " + p.1) }
+        return Some((lines.join("\n"), false))
+      }
+      _ => ()
+    }
+    match base_codec::json_get(pick, "selected_option") {
       Some(Obj(o)) => {
         let option = base_codec::json_obj(o)
         let at = match base_codec::parse_int64_str(sfield(option, "value")) { Some(n) => n.to_int(); None => -1 }
@@ -686,44 +720,204 @@ fn slack_card_open(db : sql_db::Db, channel : String, thread : String, asked : S
 // its buttons gone, and taken as answered so a later press of them is refused. Each card posted in a Slack thread is
 // followed from the entry that holds it (`after`, the entries' rowid looked at so far), so one replaced before a look
 // is still found; those waiting as the station starts are followed too.
+let SLACK_DV_POLL_MS : Int64 = 200L
+
 struct SlackCardsShown {
   mut after : Int64
   mut looked : Bool
+  mut seen_total_changes : Int64
+  mut seen_transport_seq : Int64
+  mut seen_data_version : Int64
+  mut last_dv_check_ms : Int64
+  mut dv_deferred : Bool
+  mut has_more : Bool
   // The cards followed: their entry's rowid, thread and number.
   open : Map[Int64, (Int64, Int64)]
 }
 
-fn SlackCardsShown::new() -> SlackCardsShown { SlackCardsShown::{ after: 0L, looked: false, open: Map::new() } }
+fn SlackCardsShown::new() -> SlackCardsShown {
+  SlackCardsShown::{
+    after: 0L,
+    looked: false,
+    seen_total_changes: 0L,
+    seen_transport_seq: -1L,
+    seen_data_version: -1L,
+    last_dv_check_ms: -1L,
+    dv_deferred: false,
+    has_more: false,
+    open: Map::new(),
+  }
+}
+
+fn SlackCardsShown::delay(self : SlackCardsShown, now_ms : Int64) -> Int64 {
+  if self.has_more { return 0L }
+  if !self.dv_deferred { return -1L }
+  if self.last_dv_check_ms < 0L || now_ms < 0L { return 0L }
+  let elapsed = now_ms - self.last_dv_check_ms
+  if elapsed < 0L || elapsed >= SLACK_DV_POLL_MS { 0L } else { SLACK_DV_POLL_MS - elapsed }
+}
 
 fn slack_int(row : Map[String, base_codec::Json], k : String) -> Int64 {
   match sql_db::row_val(row, k) { Num(d, r) => sql_db::parse_int64_strict(r).unwrap_or(d.to_int64()); _ => 0L }
 }
 
-fn SlackCardsShown::look(self : SlackCardsShown, w : World, db : sql_db::Db, data : String, pool : WaitPool, answered : SlackAnswered) -> Unit {
+fn slack_data_version(db : sql_db::Db) -> Result[Int64, sql_db::SqlError] {
+  match db.first("PRAGMA main.data_version", []) {
+    Ok(Some(r)) => Ok(slack_int(r, "data_version"))
+    Ok(None) => Ok(0L)
+    Err(e) => Err(e)
+  }
+}
+
+fn SlackCardsShown::look(
+  self : SlackCardsShown,
+  w : World,
+  db : sql_db::Db,
+  data : String,
+  pool : WaitPool,
+  answered : SlackAnswered,
+  transport_seq~ : Int64 = -1L,
+  now_ms~ : Int64 = -1L,
+) -> Unit {
+  self.look_with_limit(Some(w), db, data, pool, answered, transport_seq=transport_seq, now_ms=now_ms, limit=500)
+}
+
+fn SlackCardsShown::look_with_limit(
+  self : SlackCardsShown,
+  w : Option[World],
+  db : sql_db::Db,
+  data : String,
+  pool : WaitPool,
+  answered : SlackAnswered,
+  transport_seq~ : Int64 = -1L,
+  now_ms~ : Int64 = -1L,
+  limit~ : Int = 500,
+) -> Unit {
   if !self.looked {
-    self.looked = true
-    self.after = match db.first("SELECT COALESCE(MAX(rowid), 0) AS m FROM entries", []) { Ok(Some(r)) => slack_int(r, "m"); _ => 0L }
-    match db.all("SELECT e.rowid AS id, p.thread AS thread, p.n AS n FROM pending_cards p JOIN threads t ON t.id=p.thread JOIN entries e ON e.thread=p.thread AND e.n=p.n WHERE t.surface LIKE 'slack:%'", []) {
-      Ok(rows) => { for r in rows { self.open.set(slack_int(r, "id"), (slack_int(r, "thread"), slack_int(r, "n"))) } }
-      Err(_) => ()
+    let tc = db.total_changes()
+    let dv = match slack_data_version(db) {
+      Ok(v) => v
+      Err(_) => {
+        self.dv_deferred = true
+        return
+      }
     }
+    let tip = match db.first("SELECT COALESCE(MAX(rowid), 0) AS m FROM entries", []) {
+      Ok(Some(r)) => slack_int(r, "m")
+      Ok(None) => 0L
+      Err(_) => {
+        self.dv_deferred = true
+        return
+      }
+    }
+    let rows = match db.all("SELECT e.rowid AS id, p.thread AS thread, p.n AS n FROM pending_cards p JOIN threads t ON t.id=p.thread JOIN entries e ON e.thread=p.thread AND e.n=p.n WHERE t.surface LIKE 'slack:%'", []) {
+      Ok(rows) => rows
+      Err(_) => {
+        self.dv_deferred = true
+        return
+      }
+    }
+    for r in rows { self.open.set(slack_int(r, "id"), (slack_int(r, "thread"), slack_int(r, "n"))) }
+    self.after = tip
+    self.looked = true
+    self.seen_total_changes = tc
+    self.seen_transport_seq = transport_seq
+    self.seen_data_version = dv
+    self.last_dv_check_ms = now_ms
+    self.dv_deferred = false
+    self.has_more = false
     return
   }
-  match db.all("SELECT e.rowid AS id, e.thread AS thread, e.n AS n FROM entries e JOIN threads t ON t.id=e.thread WHERE e.rowid>?1 AND e.kind='message' AND e.author_kind='agent' AND e.card IS NOT NULL AND t.surface LIKE 'slack:%' ORDER BY e.rowid LIMIT 500", [sql_db::int64_to_json(self.after)]) {
-    Ok(rows) => {
-      for r in rows { self.open.set(slack_int(r, "id"), (slack_int(r, "thread"), slack_int(r, "n"))) }
-      // (on from the last card looked at, never past one another connection put in meanwhile)
-      if rows.length() > 0 { self.after = slack_int(rows[rows.length() - 1], "id") }
+  let tc = db.total_changes()
+  let mut dv_opt : Option[Int64] = None
+  if !self.has_more && transport_seq >= 0L && tc == self.seen_total_changes && transport_seq == self.seen_transport_seq {
+    if now_ms >= 0L && self.last_dv_check_ms >= 0L && now_ms >= self.last_dv_check_ms && now_ms - self.last_dv_check_ms < SLACK_DV_POLL_MS {
+      self.dv_deferred = true
+      return
     }
-    Err(_) => return
+    let dv = match slack_data_version(db) {
+      Ok(v) => v
+      Err(_) => {
+        self.dv_deferred = true
+        return
+      }
+    }
+    self.last_dv_check_ms = now_ms
+    self.dv_deferred = false
+    if dv == self.seen_data_version {
+      return
+    }
+    dv_opt = Some(dv)
   }
+  // Snapshot `PRAGMA main.data_version` BEFORE scanning `entries` so any concurrent cross-connection
+  // commit with `rowid > tip` is guaranteed to advance `data_version` past `dv_before` and trigger a rescan.
+  let dv_before = match dv_opt {
+    Some(v) => v
+    None => match slack_data_version(db) {
+      Ok(v) => v
+      Err(_) => {
+        self.dv_deferred = true
+        return
+      }
+    }
+  }
+  let tip = match db.first("SELECT COALESCE(MAX(rowid), 0) AS m FROM entries", []) {
+    Ok(Some(r)) => slack_int(r, "m")
+    Ok(None) => 0L
+    Err(_) => {
+      self.dv_deferred = true
+      return
+    }
+  }
+  let lim = if limit > 0 { limit } else { 1 }
+  if tip > self.after {
+    match db.all(
+      "SELECT e.rowid AS id, e.thread AS thread, e.n AS n FROM entries e JOIN threads t ON t.id=e.thread WHERE e.rowid>?1 AND e.rowid<=?2 AND e.kind='message' AND e.author_kind='agent' AND e.card IS NOT NULL AND t.surface LIKE 'slack:%' ORDER BY e.rowid LIMIT ?3",
+      [sql_db::int64_to_json(self.after), sql_db::int64_to_json(tip), base_codec::json_int(lim)],
+    ) {
+      Ok(rows) => {
+        for r in rows { self.open.set(slack_int(r, "id"), (slack_int(r, "thread"), slack_int(r, "n"))) }
+        if rows.length() >= lim {
+          self.after = slack_int(rows[rows.length() - 1], "id")
+          self.has_more = true
+        } else {
+          // Safe to skip non-Slack / non-card tail up to `tip` because the query was upper-bounded by `<= tip`.
+          self.after = tip
+          self.has_more = false
+        }
+      }
+      Err(_) => {
+        self.dv_deferred = true
+        return
+      }
+    }
+  } else {
+    self.has_more = false
+  }
+  let mut all_ok = true
   let gone : Array[Int64] = []
   for id in self.open.keys() {
     let (thread, n) = self.open[id]
-    let waits = match db.first("SELECT 1 FROM pending_cards WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(thread), sql_db::int64_to_json(n)]) { Ok(Some(_)) => true; Ok(None) => false; Err(_) => true }
-    if !waits { gone.push(id); slack_card_ended(w, db, data, pool, answered, thread, n) }
+    match db.first("SELECT 1 FROM pending_cards WHERE thread=?1 AND n=?2", [sql_db::int64_to_json(thread), sql_db::int64_to_json(n)]) {
+      Ok(Some(_)) => ()
+      Ok(None) => {
+        gone.push(id)
+        slack_card_ended_opt(w, db, data, pool, answered, thread, n)
+      }
+      Err(_) => { all_ok = false }
+    }
   }
   for id in gone { let _ = self.open.remove(id) }
+  if all_ok {
+    self.seen_total_changes = tc
+    self.seen_transport_seq = transport_seq
+    self.seen_data_version = dv_before
+    self.last_dv_check_ms = now_ms
+    self.dv_deferred = false
+  } else {
+    self.seen_transport_seq = -1L
+    self.dv_deferred = true
+  }
 }
 
 fn resolve_slack_card_ended_reason(db : sql_db::Db, thread : Int64, n : Int64, author : String) -> Option[(String, String)] {
@@ -794,10 +988,30 @@ fn build_slack_card_ended_job(db : sql_db::Db, data : String, home_ws : String, 
   Some(SlackPressJob::{ data: data, connect_id: text_column(row, "connect"), workspace: text_column(row, "ws"), home_ws: home_ws, channel: text_column(row, "channel"), user: by, thread: text_column(row, "thread_ts"), asked: ts, tell: "", payload: "", said: "", words: words, ended: why, card_type: sfield(card, "type"), text: asking })
 }
 
-fn slack_card_ended(w : World, db : sql_db::Db, data : String, pool : WaitPool, answered : SlackAnswered, thread : Int64, n : Int64) -> Unit {
-  match build_slack_card_ended_job(db, data, home_workspace(w, data).unwrap_or(""), host_upkeep::config_lang(w, data), answered, thread, n) {
+fn slack_card_ended_opt(w : Option[World], db : sql_db::Db, data : String, pool : WaitPool, answered : SlackAnswered, thread : Int64, n : Int64) -> Unit {
+  let (home_ws, words) = match w {
+    Some(ww) => (home_workspace(ww, data).unwrap_or(""), host_upkeep::config_lang(ww, data))
+    None => ("", host_upkeep::words_for("en"))
+  }
+  match build_slack_card_ended_job(db, data, home_ws, words, answered, thread, n) {
     Some(job) => { let _ = pool.submit(SlackPress(job)) }
     None => ()
+  }
+}
+
+fn slack_card_ended(w : World, db : sql_db::Db, data : String, pool : WaitPool, answered : SlackAnswered, thread : Int64, n : Int64) -> Unit {
+  slack_card_ended_opt(Some(w), db, data, pool, answered, thread, n)
+}
+
+fn sort_picked_by_index(xs : Array[(Int, String)]) -> Unit {
+  for i in 1..<xs.length() {
+    let cur = xs[i]
+    let mut j = i - 1
+    while j >= 0 && xs[j].0 > cur.0 {
+      xs[j + 1] = xs[j]
+      j = j - 1
+    }
+    xs[j + 1] = cur
   }
 }
 

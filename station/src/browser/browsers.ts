@@ -20,7 +20,7 @@ import { type BrowserOptions, type BrowserStatus, StationBrowser } from "./brows
 import type { Cdp } from "./cdp.ts";
 import type { GateParts } from "./gate.ts";
 import { type Authenticators, sitePasskeys } from "./passkeys.ts";
-import { type SignedIn, expired, keptOf, siteCookies, stateOf } from "./signins.ts";
+import { type CookieParam, type SignInInstallReport, type SignedIn, expired, keptOf, partitionLiveCookies, siteCookies, sitesOverlap, stateOf } from "./signins.ts";
 import type { FarviewTabs } from "./farview.ts";
 import { type SignInForm, TabForm } from "./signin-form.ts";
 import type { TabInfo } from "./tabs.ts";
@@ -756,13 +756,15 @@ export class Browsers {
   }
 
   /// The sign-in to `sites` in `session`'s chat's context (its Farview's profile where that is its browser), or in the
-  /// station's own (`station`), as the vault keeps it (signins.ts `keptOf`): its cookies, and its passkeys (a chat's
+  /// station's own (`station`), as the vault keeps it (signins.ts `keptOf`): its live cookies, and its passkeys (a chat's
   /// only: the station's has no authenticator); the browser started if it is not running.
   async cookies(session: string, sites: string[], station: boolean): Promise<string> {
+    const nowSec = Math.floor(this.#fibers.now() / 1000);
     const fv = this.#fv(session);
     if (fv !== null && !station) {
       await this.#ensureClean(session, "farview");
-      return keptOf({ cookies: siteCookies(await fv.cookies(session), sites), passkeys: sitePasskeys(await fv.passkeys(session), sites) });
+      const live = partitionLiveCookies(siteCookies(await fv.cookies(session), sites), nowSec).live;
+      return keptOf({ cookies: live, passkeys: sitePasskeys(await fv.passkeys(session), sites) });
     }
     if (!station) {
       if (!this.#reconcileDone && this.#hasSignedIn(session, "chrome")) await this.#reconciled;
@@ -772,49 +774,113 @@ export class Browsers {
     const ctx = station ? undefined : await this.context(session);
     const { cookies } = await this.station.send("Storage.getCookies", ctx ? { browserContextId: ctx } : {});
     const passkeys = ctx === undefined ? [] : await (await this.station.passkeys()).read(ctx, sites);
-    return keptOf({ cookies: siteCookies(cookies, sites), passkeys });
+    const live = partitionLiveCookies(siteCookies(cookies, sites), nowSec).live;
+    return keptOf({ cookies: live, passkeys });
   }
 
-  /// A sign-in granted (`request`): its cookies and passkeys of `sites` put into `session`'s chat's context (the browser
-  /// started if it is not running), taken out again at `until` (unix seconds).
-  async signIn(session: string, d: { request: string; workspace?: string; sites: string[]; cookies: string; until: number }): Promise<void> {
+  /// Writes `cookies` to Chrome, falling back to per-cookie writes if a single malformed cookie causes Chrome to reject the whole batch.
+  /// Throws the last error if every cookie fails (matching Pion `put_chrome_cookies`).
+  async #putChromeCookies(ctx: string, cookies: CookieParam[]): Promise<void> {
+    if (cookies.length === 0) return;
+    try {
+      await this.station.send("Storage.setCookies", { browserContextId: ctx, cookies });
+    } catch (batchErr) {
+      let anyOk = false;
+      let lastErr: unknown = batchErr;
+      for (const c of cookies) {
+        try {
+          await this.station.send("Storage.setCookies", { browserContextId: ctx, cookies: [c] });
+          anyOk = true;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      if (!anyOk) throw lastErr;
+    }
+  }
+
+  /// Computes superseded prior active grants in `(session, engine)` whose sites overlap `sites`.
+  #supersede(session: string, engine: "chrome" | "farview", request: string, sites: string[]) {
+    const prev = this.#signedIn.get(session) ?? [];
+    const replacedRequests: string[] = [];
+    const clearSites = new Set<string>(sites);
+    const nextList: SignedIn[] = [];
+    for (const y of prev) {
+      if (y.request === request && this.#matchesEngine(y, engine)) continue;
+      if (!this.#matchesEngine(y, engine) || y.revoked) {
+        nextList.push(y);
+        continue;
+      }
+      const overlapping = y.sites.filter((s) => sites.some((ns) => sitesOverlap(s, ns)));
+      if (overlapping.length === 0) {
+        nextList.push(y);
+        continue;
+      }
+      replacedRequests.push(y.request);
+      for (const s of overlapping) clearSites.add(s);
+      const remaining = y.sites.filter((s) => !sites.some((ns) => sitesOverlap(s, ns)));
+      if (remaining.length > 0) {
+        nextList.push({ ...y, sites: remaining });
+      } else {
+        this.#disarm(y.request, engine);
+      }
+    }
+    return { prev, replacedRequests, clearSites: [...clearSites], nextList };
+  }
+
+  /// A sign-in granted (`request`): its live cookies and passkeys of `sites` put into `session`'s chat's context (the browser
+  /// started if it is not running), clearing any prior state on overlapping sites first, verified on Chrome, and taken out again at `until` (unix seconds).
+  async signIn(session: string, d: { request: string; workspace?: string; sites: string[]; cookies: string; until: number }): Promise<SignInInstallReport> {
     await this.#ensureReadable();
+    const nowSec = Math.floor(this.#fibers.now() / 1000);
     const state = stateOf(d.cookies);
-    const cookies = siteCookies(state.cookies, d.sites);
+    const scopedCookies = siteCookies(state.cookies, d.sites);
+    const { live: cookies, expiredCount, latestExpiredAt } = partitionLiveCookies(scopedCookies, nowSec);
     const passkeys = sitePasskeys(state.passkeys, d.sites);
+    if (cookies.length === 0 && passkeys.length === 0) {
+      if (expiredCount > 0) {
+        const when = latestExpiredAt !== null ? ` (latest expired at ${new Date(latestExpiredAt * 1000).toISOString()})` : "";
+        throw new Error(`All ${expiredCount} saved cookie(s) for ${d.sites.join(", ")} expired${when}. Use sign_in with again: true to sign in again and update the saved vault item.`);
+      }
+      throw new Error("The sign-in holds no cookies or passkeys for its approved sites.");
+    }
     const key = `${session}\0${d.request}`;
-    if (this.#revokedPending.has(key)) return;
+    const emptyReport: SignInInstallReport = { installedCookies: 0, skippedExpired: expiredCount, latestExpiredAt, replacedRequests: [] };
+    if (this.#revokedPending.has(key)) return emptyReport;
     const fvStart = this.#fv(session);
     if (fvStart !== null) await fvStart.endpoint(session);
     else await this.context(session);
-    await this.#serialize(session, async () => {
-      if (this.#revokedPending.has(key)) return;
+    return await this.#serialize(session, async (): Promise<SignInInstallReport> => {
+      if (this.#revokedPending.has(key)) return emptyReport;
       const fv = this.#fv(session);
       if (fv !== null) {
+        const { prev, replacedRequests, clearSites, nextList } = this.#supersede(session, "farview", d.request, d.sites);
         const x: SignedIn = { request: d.request, ...(d.workspace === undefined ? {} : { workspace: d.workspace }), sites: d.sites, until: d.until, engine: "farview" };
-        const prev = this.#signedIn.get(session);
-        this.#signedIn.set(session, [...(prev ?? []).filter((y) => !(y.request === d.request && y.engine === "farview")), x]);
+        this.#signedIn.set(session, [...nextList, x]);
         try {
           await this.#writeDurable();
         } catch (err) {
-          if (prev === undefined) this.#signedIn.delete(session);
+          if (prev.length === 0) this.#signedIn.delete(session);
           else this.#signedIn.set(session, prev);
           throw err;
         }
         try {
+          if (replacedRequests.length > 0 && clearSites.length > 0) {
+            await fv.takeOut(session, clearSites);
+          }
           await fv.putCookies(session, cookies);
           if (this.#revokedPending.has(key)) {
             x.revoked = true;
             await this.#writeDurable().catch(() => {});
             await this.#cleanSessionLocked(session, { engine: "farview" });
-            return;
+            return { installedCookies: 0, skippedExpired: expiredCount, latestExpiredAt, replacedRequests };
           }
           await fv.putPasskeys(session, passkeys);
           if (this.#revokedPending.has(key)) {
             x.revoked = true;
             await this.#writeDurable().catch(() => {});
             await this.#cleanSessionLocked(session, { engine: "farview" });
-            return;
+            return { installedCookies: 0, skippedExpired: expiredCount, latestExpiredAt, replacedRequests };
           }
         } catch (err) {
           if (!x.revoked) {
@@ -824,36 +890,52 @@ export class Browsers {
           }
           throw err;
         }
-        log.info("browser", "a sign-in put into a chat's Farview", { session, request: d.request, sites: d.sites, cookies: cookies.length, passkeys: passkeys.length });
+        log.info("browser", "a sign-in put into a chat's Farview", { session, request: d.request, sites: d.sites, cookies: cookies.length, passkeys: passkeys.length, skippedExpired: expiredCount, replaced: replacedRequests });
         this.#arm(session, x);
-        return;
+        return { installedCookies: cookies.length, skippedExpired: expiredCount, latestExpiredAt, replacedRequests };
       }
       const ctx = await this.context(session);
-      if (this.#revokedPending.has(key)) return;
+      if (this.#revokedPending.has(key)) return emptyReport;
+      const { prev, replacedRequests, clearSites, nextList } = this.#supersede(session, "chrome", d.request, d.sites);
       const x: SignedIn = { request: d.request, ...(d.workspace === undefined ? {} : { workspace: d.workspace }), sites: d.sites, until: d.until, engine: "chrome" };
-      const prev = this.#signedIn.get(session);
-      this.#signedIn.set(session, [...(prev ?? []).filter((y) => !(y.request === d.request && y.engine === "chrome")), x]);
+      this.#signedIn.set(session, [...nextList, x]);
       try {
         await this.#writeDurable();
       } catch (err) {
-        if (prev === undefined) this.#signedIn.delete(session);
+        if (prev.length === 0) this.#signedIn.delete(session);
         else this.#signedIn.set(session, prev);
         throw err;
       }
+      let installedCookies = 0;
       try {
-        if (cookies.length > 0) await this.station.send("Storage.setCookies", { browserContextId: ctx, cookies });
+        // Clear any prior cookies/passkeys on overlapping sites before writing the new grant so stale cookies never leak across grants.
+        if (clearSites.length > 0) {
+          const { cookies: existing } = await this.station.send("Storage.getCookies", { browserContextId: ctx });
+          const stale = siteCookies(existing, clearSites);
+          if (stale.length > 0) await this.#putChromeCookies(ctx, expired(stale));
+          if (replacedRequests.length > 0) await (await this.station.passkeys()).takeOut(ctx, clearSites);
+        }
+        if (cookies.length > 0) {
+          await this.#putChromeCookies(ctx, cookies);
+          const { cookies: landedRaw } = await this.station.send("Storage.getCookies", { browserContextId: ctx });
+          const landed = partitionLiveCookies(siteCookies(landedRaw, d.sites), nowSec).live;
+          if (landed.length === 0) {
+            throw new Error(`Chrome accepted Storage.setCookies but 0 live cookies landed for ${d.sites.join(", ")} (all ${cookies.length} cookie(s) were rejected or dropped by Chrome). Use sign_in with again: true to sign in again and update the saved vault item.`);
+          }
+          installedCookies = landed.length;
+        }
         if (this.#revokedPending.has(key)) {
           x.revoked = true;
           await this.#writeDurable().catch(() => {});
           await this.#cleanSessionLocked(session, { engine: "chrome" });
-          return;
+          return { installedCookies: 0, skippedExpired: expiredCount, latestExpiredAt, replacedRequests };
         }
         await (await this.station.passkeys()).put(ctx, passkeys);
         if (this.#revokedPending.has(key)) {
           x.revoked = true;
           await this.#writeDurable().catch(() => {});
           await this.#cleanSessionLocked(session, { engine: "chrome" });
-          return;
+          return { installedCookies: 0, skippedExpired: expiredCount, latestExpiredAt, replacedRequests };
         }
       } catch (err) {
         if (!x.revoked) {
@@ -863,8 +945,9 @@ export class Browsers {
         }
         throw err;
       }
-      log.info("browser", "a sign-in put into a chat's context", { session, request: d.request, sites: d.sites, cookies: cookies.length, passkeys: passkeys.length });
+      log.info("browser", "a sign-in put into a chat's context", { session, request: d.request, sites: d.sites, cookies: installedCookies, passkeys: passkeys.length, skippedExpired: expiredCount, replaced: replacedRequests });
       this.#arm(session, x);
+      return { installedCookies, skippedExpired: expiredCount, latestExpiredAt, replacedRequests };
     });
   }
 
@@ -928,18 +1011,22 @@ export class Browsers {
             const keys = opts?.chrome ? opts.chrome.keys : await this.station.passkeys();
             const { cookies: read } = await send("Storage.getCookies", { browserContextId: ctx });
             for (const x of chromeDirty) {
-              const cookies = siteCookies(read, x.sites);
+              const otherActive = (this.#signedIn.get(session) ?? []).filter(
+                (o) => o !== x && !this.#isDirty(o, now) && this.#matchesEngine(o, "chrome"),
+              );
+              const ownedSites = x.sites.filter((s) => !otherActive.some((o) => o.sites.some((os) => sitesOverlap(s, os))));
+              const cookies = ownedSites.length > 0 ? siteCookies(read, ownedSites) : [];
               if (cookies.length > 0) await send("Storage.setCookies", { browserContextId: ctx, cookies: expired(cookies) });
-              const passkeys = await keys.takeOut(ctx, x.sites);
+              const passkeys = ownedSites.length > 0 ? await keys.takeOut(ctx, ownedSites) : [];
               this.#markEngineCleaned(session, x, "chrome");
               this.#write();
               log.info(
                 "browser",
                 x.revoked ? "a revoked sign-in taken out of a chat's context" : "a sign-in taken out of a chat's context as its grant ended",
-                { session, request: x.request, sites: x.sites },
+                { session, request: x.request, sites: ownedSites },
               );
               const renewChrome = !multiEngineRequests.has(x.request) || activeEngine === "chrome";
-              if (!x.revoked && renewChrome && (cookies.length > 0 || passkeys.length > 0)) {
+              if (!x.revoked && renewChrome && ownedSites.length === x.sites.length && (cookies.length > 0 || passkeys.length > 0)) {
                 this.#takenOut(session, x.request, keptOf({ cookies, passkeys }), x.workspace);
               }
             }
@@ -976,19 +1063,25 @@ export class Browsers {
       const fv = this.#farview;
       for (const x of farviewDirty) {
         try {
-          const res = await fv.takeOut(session, x.sites, {
-            ...(opts?.farviewAgent === undefined ? { ephemeral: true } : { agent: opts.farviewAgent }),
-          });
+          const otherActive = (this.#signedIn.get(session) ?? []).filter(
+            (o) => o !== x && !this.#isDirty(o, now) && this.#matchesEngine(o, "farview"),
+          );
+          const ownedSites = x.sites.filter((s) => !otherActive.some((o) => o.sites.some((os) => sitesOverlap(s, os))));
+          const res = ownedSites.length > 0
+            ? await fv.takeOut(session, ownedSites, {
+                ...(opts?.farviewAgent === undefined ? { ephemeral: true } : { agent: opts.farviewAgent }),
+              })
+            : { cleaned: true, cookies: [], passkeys: [] };
           if (!res.cleaned) throw new Error("Farview profile could not be cleaned because the host binary is unavailable");
           this.#markEngineCleaned(session, x, "farview");
           this.#write();
           log.info(
             "browser",
             x.revoked ? "a revoked sign-in taken out of a chat's Farview" : "a sign-in taken out of a chat's Farview as its grant ended",
-            { session, request: x.request, sites: x.sites },
+            { session, request: x.request, sites: ownedSites },
           );
           const renewFarview = !multiEngineRequests.has(x.request) || activeEngine === "farview";
-          if (!x.revoked && renewFarview && (res.cookies.length > 0 || res.passkeys.length > 0)) {
+          if (!x.revoked && renewFarview && ownedSites.length === x.sites.length && (res.cookies.length > 0 || res.passkeys.length > 0)) {
             this.#takenOut(session, x.request, keptOf({ cookies: res.cookies, passkeys: res.passkeys }), x.workspace);
           }
         } catch (err) {

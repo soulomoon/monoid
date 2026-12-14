@@ -1,0 +1,122 @@
+// Each thread's `thread.last` held in memory for history planning (`thread_last_cached`): a warm slice costs no
+// statement, and every write of `thread` lets go of it however it was written.
+import "base_codec"
+import "effect"
+import "sqlite_shell"
+import "sql"
+import "store"
+
+let TLC_LAST_SQL : String = "SELECT k.value, COALESCE(t.last, 0) FROM json_each"
+
+fn tlc_seed(core : ClientCore, n : Int) -> Unit {
+  let params = [base_codec::json_str(DL_ST), base_codec::json_int(n)]
+  let seeded = pcb_ok(core.db.run(
+    "WITH RECURSIVE ns(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM ns WHERE n < ?2) INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) SELECT ?1, n, 1, n, n, 0, 1000 + n, 1000 + n, 'chat', 's' || n, '{}' FROM ns",
+    params=params,
+  ))
+  hrb_must(seeded == n, "seed threads")
+}
+
+/// Every thread's summary, `HISTORY_SLICE_THREADS` a call as the planner asks them; how many last-only reads ran.
+fn tlc_round(core : ClientCore, sh : sqlite_shell::SqliteShell, n : Int, sums : Map[Int, store::EntryFillSummary]) -> Int {
+  sh.ran.clear()
+  let mut at = 1
+  while at <= n {
+    let ids : Array[Int] = []
+    let end = if at + HISTORY_SLICE_THREADS - 1 < n { at + HISTORY_SLICE_THREADS - 1 } else { n }
+    for id in at..=end { ids.push(id) }
+    let part : Map[Int, store::EntryFillSummary] = Map::new()
+    hrb_must(core.history_slice_summaries(DL_ST, ids, part), "slice summaries")
+    for id in part.keys() {
+      match part.get(id) { Some(s) => sums.set(id, s); None => () }
+    }
+    at = end + 1
+  }
+  let mut lasts = 0
+  for q in sh.ran {
+    if q.starts_with(TLC_LAST_SQL) { lasts += 1 }
+  }
+  lasts
+}
+
+fn tlc_last(core : ClientCore, id : Int) -> Int {
+  let sums : Map[Int, store::EntryFillSummary] = Map::new()
+  hrb_must(core.history_slice_summaries(DL_ST, [id], sums), "one summary")
+  match sums.get(id) {
+    Some(s) => s.last
+    None => panic("no summary for " + id.to_string())
+  }
+}
+
+test "thread lasts: a warm slice over 500 threads runs no statement" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let n = 500
+  tlc_seed(core, n)
+  let cold : Map[Int, store::EntryFillSummary] = Map::new()
+  let _ = tlc_round(core, sh, n, cold)
+  hrb_must(cold.length() == n, "every thread summed")
+  let warm : Map[Int, store::EntryFillSummary] = Map::new()
+  hrb_must(tlc_round(core, sh, n, warm) == 0 && sh.ran.length() == 0, "a warm round runs no statement, got " + sh.ran.length().to_string())
+  for id in 1..=n {
+    match (cold.get(id), warm.get(id)) {
+      (Some(a), Some(b)) => hrb_must(a.last == id && b.last == a.last && b.cnt == a.cnt && b.min_n == a.min_n && b.max_n == a.max_n, "same summary")
+      _ => panic("missing summary")
+    }
+  }
+  // Spans held but positions let go of (another thread written): one last-only read a slice, then none again.
+  let _ = pcb_ok(core.db.run("UPDATE thread SET read = read WHERE station = ? AND id = 1", params=[base_codec::json_str(DL_ST)]))
+  let again : Map[Int, store::EntryFillSummary] = Map::new()
+  let slices = (n + HISTORY_SLICE_THREADS - 1) / HISTORY_SLICE_THREADS
+  hrb_must(tlc_round(core, sh, n, again) == slices, "last-only reads after a thread write")
+  hrb_must(tlc_round(core, sh, n, again) == 0 && sh.ran.length() == 0, "warm again")
+  core.stop()
+  sh.dispose()
+}
+
+test "thread lasts: every write of thread, a rollback and a read-only handle read what is kept" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let st = [base_codec::json_str(DL_ST)]
+  tlc_seed(core, 4)
+  hrb_must(tlc_last(core, 1) == 1 && tlc_last(core, 1) == 1, "warm")
+  hrb_must(core.thread_last_cached(DL_ST, 1) == Some(1), "held")
+  // A statement written straight at the database.
+  let _ = pcb_ok(core.db.run("UPDATE thread SET last = 77 WHERE station = ? AND id = 1", params=st))
+  hrb_must(core.thread_last_cached(DL_ST, 1).is_none(), "a direct write lets go of it")
+  hrb_must(tlc_last(core, 1) == 77, "direct write read")
+  // A write rolled back: read inside, then gone with it.
+  let _ = pcb_ok(core.db.run("BEGIN", params=[]))
+  let _ = pcb_ok(core.db.run("UPDATE thread SET last = 88 WHERE station = ? AND id = 1", params=st))
+  hrb_must(tlc_last(core, 1) == 88, "the transaction's own write read")
+  let _ = pcb_ok(core.db.run("ROLLBACK", params=[]))
+  hrb_must(tlc_last(core, 1) == 77, "a rollback lets go of what it wrote")
+  // `history_raise_last`.
+  store::history_raise_last(core.db, DL_ST, 1, 99)
+  hrb_must(tlc_last(core, 1) == 99, "raised last read")
+  // A read-only handle holds nothing and reads every time.
+  hrb_must(tlc_last(core, 2) == 2, "warm 2")
+  core.db.set_read_only(true)
+  hrb_must(core.thread_last_cached(DL_ST, 2).is_none(), "read-only holds none")
+  for _ in 0..<2 {
+    sh.ran.clear()
+    hrb_must(tlc_last(core, 2) == 2 && sh.ran.length() > 0, "each read-only summary reads the database")
+  }
+  core.db.set_read_only(false)
+  // A position read under an older generation is never held.
+  let old = core.db.table_generation("thread")
+  let _ = pcb_ok(core.db.run("UPDATE thread SET last = 3 WHERE station = ? AND id = 3", params=st))
+  core.thread_last_put(DL_ST, 3, old, 1)
+  hrb_must(core.thread_last_cached(DL_ST, 3).is_none(), "an older generation's position is not held")
+  // The station let go of, and the account.
+  hrb_must(tlc_last(core, 4) == 4 && core.thread_last_cached(DL_ST, 4) == Some(4), "warm 4")
+  core.history.drop_stations([DL_ST])
+  hrb_must(core.thread_last_cached(DL_ST, 4).is_none(), "dropped with its station")
+  hrb_must(tlc_last(core, 4) == 4 && core.thread_last_cached(DL_ST, 4) == Some(4), "warm 4 again")
+  core.history.clear()
+  hrb_must(core.thread_last_cached(DL_ST, 4).is_none(), "cleared with the account")
+  core.stop()
+  sh.dispose()
+}

@@ -208,6 +208,25 @@ export function procStatTicks(stat: string): [busy: number, total: number] | nul
   return [total - idle, total];
 }
 
+/// Which process a pid is, as Linux's /proc tells it with no clock read (platform `processIdentity`): this boot's id
+/// (`/proc/sys/kernel/random/boot_id`), the process's start in clock ticks since boot (`/proc/<pid>/stat` field 22) and
+/// that start on the machine's clock (`/proc/stat` btime, USER_HZ 100 on every Linux), its thread group (`/proc/<pid>/status`
+/// `Tgid`: a thread's id is a pid too, and signal 0 reaches it) and whether it is a zombie (`State: Z`). None when the
+/// files do not say it.
+export function procIdentityOf(bootId: string | null, stat: string | null, status: string | null, procStat: string | null): { bootId: string; startTicks: number; startedAt: number | null; tgid: number; zombie: boolean } | null {
+  const boot = bootId?.trim() ?? "";
+  if (boot === "" || stat === null || status === null) return null;
+  const close = stat.lastIndexOf(")");
+  if (close < 0) return null;
+  // After comm: state (field 3, index 0) … starttime (field 22, index 19).
+  const startTicks = parseU64(splitWords(stat.slice(close + 1))[19] ?? "");
+  const tgid = parseU64(/^Tgid:\s*(\d+)/m.exec(status)?.[1] ?? "");
+  const state = /^State:\s*(\S)/m.exec(status)?.[1];
+  if (startTicks === null || tgid === null || state === undefined) return null;
+  const btime = parseU64(/^btime\s+(\d+)/m.exec(procStat ?? "")?.[1] ?? "");
+  return { bootId: boot, startTicks, startedAt: btime === null ? null : btime * 1000 + startTicks * 10, tgid, zombie: state === "Z" };
+}
+
 /// lsof -Fn's names of the sockets listening at `port`: `n127.0.0.1:8085`, `n[::1]:8085`, `n*:8085` → the addresses.
 export function parseLsof(text: string, port: number): string[] {
   const found: string[] = [];

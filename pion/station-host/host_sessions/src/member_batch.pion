@@ -11,6 +11,8 @@ struct MemberBatch {
   paths : Array[String]
   mut at : Int
   cancel : host_runtime::CancelToken
+  // where its end is told back, as the door tells it (`MemberNote::Gone`): a line the lane could not send ends it there
+  notes : Option[host_mesh::MemberQueue]
 }
 
 fn member_batch_type(headers : String) -> String {
@@ -36,27 +38,28 @@ fn member_batch_path(path : String) -> Bool {
   parts[1] == "sessions" && (parts.length() == 3 || (parts.length() == 4 && parts[3] == "timeline"))
 }
 
-fn batch_line_at(db : sql_db::Db, data : String, names : Map[String, String], batch : MemberBatch, path_query : String, now_ms : Int64, moved_text : () -> String) -> String {
+// A batch's line, read on the members' read lane's connection (`BatchLine`, `BatchWhole`).
+fn batch_line_at(conn : ReadConn, data : String, names : Map[String, String], batch_ask : host_mesh::MemberAsk, cancel : host_runtime::CancelToken, path_query : String, now_ms : Int64, moved_text : () -> String, bring : Option[BringBudget] = None) -> String {
   let at = path_query.index_of("?")
   let path = if at < 0 { path_query } else { path_query.slice(0, at) }
   let query = if at < 0 { "" } else { path_query.slice(at + 1, path_query.length()) }
-  let ask = host_mesh::member_batch_read(batch.ask, path_query)
+  let ask = host_mesh::member_batch_read(batch_ask, path_query)
   let raw_r = if !member_batch_path(path) { generic(400,"not read in a batch: " + path) }
   else {
-    match unseen_path(db, ask.viewer, ask.method, path, moved_text) {
+    match unseen_path(conn.db, ask.viewer, ask.method, path, moved_text) {
       Some(r) => r
-      None => member_read_view_at(db, data, names, ask.viewer, ask.headers, path, query, now_ms, cancel=Some(batch.cancel)).unwrap_or(no_route("GET",path,"no route GET " + path))
+      None => member_read_view_at(conn, data, names, ask.viewer, ask.headers, path, query, now_ms, cancel=Some(cancel), bring=bring).unwrap_or(no_route("GET",path,"no route GET " + path))
     }
   }
-  let r = runtime_compatible_reply(path_query, batch.ask.headers, "", raw_r)
+  let r = runtime_compatible_reply(path_query, batch_ask.headers, "", raw_r)
   "{\"status\":" + r.status.to_string() + ",\"body\":" + r.body + "}"
 }
 
-fn member_read_at(db : sql_db::Db, data : String, names : Map[String, String], ask : host_mesh::MemberAsk, path : String, query : String, now_ms : Int64, cancel : Option[host_runtime::CancelToken] = None, etag_out : Option[Array[String]] = None) -> Option[host_http::Reply] {
+fn member_read_at(conn : ReadConn, data : String, names : Map[String, String], ask : host_mesh::MemberAsk, path : String, query : String, now_ms : Int64, cancel : Option[host_runtime::CancelToken] = None, etag_out : Option[Array[String]] = None, bring : Option[BringBudget] = None) -> Option[host_http::Reply] {
   let changed = ask.method == "POST" && path.starts_with("/changed/")
   if ask.method != "GET" && !changed { return None }
   let tok = match cancel { Some(c) => c; None => host_runtime::CancelToken::any(ask.cancel, active_read_cancel()) }
-  member_read_view_at(db, data, names, ask.viewer, ask.headers, path, query, now_ms, changed=if changed { Some(ask.body) } else { None }, cancel=Some(tok), etag_out=etag_out)
+  member_read_view_at(conn, data, names, ask.viewer, ask.headers, path, query, now_ms, changed=if changed { Some(ask.body) } else { None }, cancel=Some(tok), bring=bring, etag_out=etag_out)
 }
 
 fn batch_collect_pages(paths : Array[String], cancel : host_runtime::CancelToken, read_one : (String) -> String) -> host_http::Reply {
@@ -69,7 +72,8 @@ fn batch_collect_pages(paths : Array[String], cancel : host_runtime::CancelToken
   reply(200, "{\"answers\":[" + lines.join(",") + "]}")
 }
 
-fn batch_open_at(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : String, names : Map[String, String], ask : host_mesh::MemberAsk, now_ms : Int64, moved_text : () -> String) -> Option[host_http::Reply] {
+// None: a batch streamed as its lines are read, or answered whole by the read lane (`hand`, `BatchWhole`).
+fn batch_open_at(batches : Map[Int64, MemberBatch], data : String, names : Map[String, String], ask : host_mesh::MemberAsk, hand : (LaneJob) -> Unit, notes~ : Option[host_mesh::MemberQueue] = None) -> Option[host_http::Reply] {
   if ask.body.length() > 1000000 { return Some(generic(413,"request too large")) }
   let paths : Array[String] = []
   match base_codec::json_get(ask.json(), "gets") {
@@ -78,13 +82,12 @@ fn batch_open_at(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : Stri
     }
     _ => return Some(generic(400,"gets: at most 64 paths to read"))
   }
-  let batch = MemberBatch::{ ask, paths, at: 0, cancel: host_runtime::CancelToken::any(ask.cancel, active_read_cancel()) }
+  let batch = MemberBatch::{ ask, paths, at: 0, cancel: host_runtime::CancelToken::any(ask.cancel, active_read_cancel()), notes }
   if host_runtime::cancelled(batch.cancel) { return Some(generic(503, "read cancelled")) }
   let kind = member_batch_type(ask.headers)
   if kind == "" {
-    return Some(batch_collect_pages(paths, batch.cancel, fn(path : String) -> String {
-      batch_line_at(db, data, names, batch, path, now_ms, moved_text)
-    }))
+    hand(LaneJob::Whole(BatchWhole::{ ask: ask, paths: paths.to_imm(), cancel: batch.cancel, data: own_str(data), names: names_copy(names) }))
+    return None
   }
   if ask.stream(200,[("content-type",kind),("cache-control","no-store")],"") {
     batches.set(ask.token(),batch)
@@ -103,7 +106,8 @@ fn batch_gone(batches : Map[Int64, MemberBatch], token : Int64) -> Unit {
   }
 }
 
-fn batch_next_at(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : String, names : Map[String, String], token : Int64, now_ms : Int64, moved_text : () -> String) -> Unit {
+// The next line of a streaming batch, as its device has room for it: handed to the read lane, which sends it.
+fn batch_next_at(batches : Map[Int64, MemberBatch], data : String, names : Map[String, String], token : Int64, hand : (LaneJob) -> Unit) -> Unit {
   let batch = match batches.get(token) { Some(b) => b; None => return }
   if host_runtime::cancelled(batch.cancel) {
     let _ = batches.remove(token)
@@ -114,17 +118,62 @@ fn batch_next_at(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : Stri
     let _ = batches.remove(token)
     return
   }
-  let text = batch_line_at(db, data, names, batch, batch.paths[batch.at], now_ms, moved_text)
-  if host_runtime::cancelled(batch.cancel) {
-    let _ = batches.remove(token)
-    return
-  }
+  let path_query = batch.paths[batch.at]
   batch.at += 1
   let last = batch.at == batch.paths.length()
-  if !batch.ask.more(text + "\n",last) || last || !batch.ask.read_more() { batch_gone(batches, token) }
+  // (the last line's read ends it: the lane cancels the batch where the device took no more)
+  if last { let _ = batches.remove(token) }
+  hand(LaneJob::Line(BatchLine::{ ask: batch.ask, path_query: own_str(path_query), last: last, cancel: batch.cancel, data: own_str(data), names: names_copy(names), notes: batch.notes }))
+}
+
+// What reads a batch hands on goes to `data`'s read lane.
+fn lane_hand(data : String) -> (LaneJob) -> Unit {
+  fn(job : LaneJob) -> Unit {
+    match member_read_lane_for(data) {
+      Some(l) => { let _ = l.submit(job) }
+      None => job.refuse(lane_stopping())
+    }
+  }
+}
+
+fn BatchLine::run(self : BatchLine, w : World, conn : ReadConn, now_ms : Int64) -> Unit {
+  self.run_with(conn, now_ms, moved_text_of(w, self.data), Some(BringBudget::lane(w, false)))
+}
+
+fn BatchLine::run_with(self : BatchLine, conn : ReadConn, now_ms : Int64, moved : () -> String, bring : Option[BringBudget]) -> Unit {
+  if host_runtime::cancelled(self.cancel) { return }
+  let text = batch_line_at(conn, self.data, names_of(self.names), self.ask, self.cancel, self.path_query, now_ms, moved, bring=bring)
+  if host_runtime::cancelled(self.cancel) { return }
+  // (the lane stopped while it read: the line may have been cut short, so the batch ends saying the station stops)
+  if conn.stopped() {
+    LaneJob::Line(self).refuse(lane_stopping())
+    return
+  }
+  if !self.ask.more(text + "\n", self.last) || self.last || !self.ask.read_more() {
+    host_runtime::cancel(self.cancel)
+    // (a line before the last not sent: the actor lets the batch go at once, as for a device gone, never at its next note)
+    match self.notes {
+      Some(q) if !self.last => if q.put(host_mesh::MemberNote::Gone(self.ask.token())) { sth_push_sys(MESH_WAKE, ptr_null(), 0L) }
+      _ => ()
+    }
+  }
+}
+
+fn BatchWhole::run(self : BatchWhole, w : World, conn : ReadConn, now_ms : Int64) -> Unit {
+  let raw = self.read(conn, now_ms, moved_text_of(w, self.data), Some(BringBudget::lane(w, false)))
+  let raw = if conn.stopped() { lane_stopping() } else { raw }
+  let r = runtime_compatible_reply(self.ask.path, self.ask.headers, self.ask.body, raw)
+  self.ask.answer(r.status, "application/json", r.body)
+}
+
+// The batch's every line, as one answer (before what an older client reads is made of it).
+fn BatchWhole::read(self : BatchWhole, conn : ReadConn, now_ms : Int64, moved : () -> String, bring : Option[BringBudget]) -> host_http::Reply {
+  let names = names_of(self.names)
+  batch_collect_pages(self.paths.to_array(), self.cancel, fn(path : String) -> String {
+    batch_line_at(conn, self.data, names, self.ask, self.cancel, path, now_ms, moved, bring=bring)
+  })
 }
 
 fn Remoting::batch_open(self : Remoting, w : World, names : Map[String, String], ask : host_mesh::MemberAsk) -> Option[host_http::Reply] {
-  if READ_INDEXES_MADE.load() == 0 { match read_indexes(self.db) { Err(e) => io_eprintln(w, "the store's read indexes are not made yet: " + e); Ok(_) => () } }
-  batch_open_at(self.batches, self.db, self.data, names, ask, clock_now_ms(w), fn() -> String { host_upkeep::config_lang(w, self.data).tr("station.move.movedThere", []) })
+  batch_open_at(self.batches, self.data, names, ask, lane_hand(self.data), notes=Some(self.members_in))
 }

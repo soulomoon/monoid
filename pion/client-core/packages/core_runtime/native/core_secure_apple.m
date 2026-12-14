@@ -5,7 +5,8 @@
 // on>\n<key>[\nuser]"), readable once the device is unlocked after a restart and never with a Keychain dialog (none
 // can be answered on a station's locked screen: it fails instead). MBUI_KEYS_IN_FILES=1 keeps them as files of
 // `<data>/secure` instead (0600, the key's UTF-8 in hex, `.user` after a `user` one's), for unsigned development
-// builds, which a Keychain item made by one build would ask about when the next build reads it.
+// builds: the Keychain refuses an unsigned build the keys another build kept (it fails, it never asks), so such a build runs
+// with MBUI_KEYS_IN_FILES=1 and a data directory of its own (MBUI_CORE_DATA).
 // `user` (a vault's box key): given only once the person said yes to LocalAuthentication's device owner policy (Touch
 // ID, Face ID or the device's password, the core's `reason` in it), one prompt at a time off the core's thread
 // (person_queue). A `user` value is kept under an account (a file) of its own, so it is read only as it was kept.
@@ -90,8 +91,40 @@ static int marked_deleted(NSString *sdir, NSString *key, BOOL user, NSString **e
   return -1;
 }
 
-// (kSecUseAuthenticationUIFail, deprecated for LAContext.interactionNotAllowed, is what also keeps macOS's legacy
-// keychain from asking whether this build may read an item another build made: kept, as apple_core.mm keeps it)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+// Every SecItem call goes through here, so a kept key never shows a Keychain dialog. kSecUseAuthenticationUIFail is kept,
+// but macOS's legacy keychain ignores it for an item whose ACL names another build and asks the person anyway: its user
+// interaction is off around each call instead, so such an item is refused (errSecAuthFailed / errSecInteractionNotAllowed),
+// never asked about. iOS has no legacy keychain: called through.
+// A leaf lock around the single call, never held while the person is asked.
+#if TARGET_OS_OSX
+static pthread_mutex_t kc_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
+static OSStatus kc_quiet(OSStatus (^call)(void)) {
+#if TARGET_OS_OSX
+  pthread_mutex_lock(&kc_lock);
+  Boolean was = true;
+  // interaction is turned off only where it can be turned back to what it was: if it can't be read, or can't be turned
+  // off, the call fails closed and is never run with the person to be asked
+  OSStatus st = SecKeychainGetUserInteractionAllowed(&was);
+  if (st == errSecSuccess) st = SecKeychainSetUserInteractionAllowed(false);
+  if (st == errSecSuccess) {
+    st = call();
+    SecKeychainSetUserInteractionAllowed(was);
+  }
+  pthread_mutex_unlock(&kc_lock);
+  return st;
+#else
+  return call();
+#endif
+}
+static OSStatus kc_copy(CFDictionaryRef q, CFTypeRef *out) { return kc_quiet(^{ return SecItemCopyMatching(q, out); }); }
+static OSStatus kc_add(CFDictionaryRef q) { return kc_quiet(^{ return SecItemAdd(q, NULL); }); }
+static OSStatus kc_update(CFDictionaryRef q, CFDictionaryRef change) { return kc_quiet(^{ return SecItemUpdate(q, change); }); }
+static OSStatus kc_delete(CFDictionaryRef q) { return kc_quiet(^{ return SecItemDelete(q); }); }
+#pragma clang diagnostic pop
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 static NSMutableDictionary *keychain_item(NSString *account) {
@@ -135,7 +168,7 @@ static NSArray<NSString *> *past_accounts(NSString *sdir, NSString *key, BOOL us
   q[(id)kSecReturnAttributes] = @YES;
   q[(id)kSecMatchLimit] = (id)kSecMatchLimitAll;
   CFTypeRef out = NULL;
-  OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+  OSStatus st = kc_copy((__bridge CFDictionaryRef)q, &out);
   if (st == errSecItemNotFound) return @[];
   if (st != errSecSuccess) {
     *error = [NSString stringWithFormat:@"secure: Keychain %d", (int)st];
@@ -171,7 +204,7 @@ static NSData *account_value_status(NSString *account, OSStatus *st) {
   q[(id)kSecReturnData] = @YES;
   q[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
   CFTypeRef out = NULL;
-  *st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+  *st = kc_copy((__bridge CFDictionaryRef)q, &out);
   return *st == errSecSuccess ? (__bridge_transfer NSData *)out : nil;
 }
 
@@ -200,9 +233,9 @@ static NSArray<NSData *> *kept_past(NSString *sdir, NSString *key, BOOL user, NS
 // safeStorage keeps in the Keychain ("<app> Safe Storage", the userData's name being the app's), which this app reads
 // unasked as its designated requirement is that app's. nil and no `*error` only where there is none: no such file, or
 // one kept with the other `user` (opened, its sealed text saying so too). A file that is there but is not read, whose
-// password the Keychain does not give (gone, locked, or asked about: errSecInteractionNotAllowed under
-// kSecUseAuthenticationUIFail) or that does not open is the call's failure (`*error`), never none: taken as none, a
-// caller would make a key anew in place of the person's.
+// password the Keychain does not give (gone, locked, or another build's: refused, never asked about) or that does not
+// open is the call's failure (`*error`), never none: taken as none, a caller would make a key anew in place of the
+// person's.
 #ifndef CORE_SECURE_SAFE_STORAGE_COPY
 #define CORE_SECURE_SAFE_STORAGE_COPY(query, out) SecItemCopyMatching((query), (out))
 #endif
@@ -227,8 +260,8 @@ static NSData *electron_sealed(NSString *sdir, NSString *key, BOOL user, NSStrin
     (id)kSecMatchLimit : (id)kSecMatchLimitOne,
     (id)kSecUseAuthenticationUI : (id)kSecUseAuthenticationUIFail,
   };
-  CFTypeRef out = NULL;
-  OSStatus st = CORE_SECURE_SAFE_STORAGE_COPY((__bridge CFDictionaryRef)q, &out);
+  __block CFTypeRef out = NULL;
+  OSStatus st = kc_quiet(^{ return CORE_SECURE_SAFE_STORAGE_COPY((__bridge CFDictionaryRef)q, &out); });
   if (st != errSecSuccess) {
     if (out) CFRelease(out);
     *error = [NSString stringWithFormat:@"secure.get: Keychain %d (the desktop app's Safe Storage)", (int)st];
@@ -258,11 +291,11 @@ static NSString *kept_set_held(NSString *sdir, NSString *key, BOOL user, NSData 
       (id)kSecValueData : value,
       (id)kSecAttrAccessible : (id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
     };
-    OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)keychain_query(sdir, key, user), (__bridge CFDictionaryRef)change);
+    OSStatus st = kc_update((__bridge CFDictionaryRef)keychain_query(sdir, key, user), (__bridge CFDictionaryRef)change);
     if (st == errSecItemNotFound) {
       NSMutableDictionary *q = keychain_query(sdir, key, user);
       [q addEntriesFromDictionary:change];
-      st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
+      st = kc_add((__bridge CFDictionaryRef)q);
     }
     if (st != errSecSuccess) why = [NSString stringWithFormat:@"secure.set: Keychain %d", (int)st];
   }
@@ -293,7 +326,7 @@ static NSData *kept_get(uint64_t gen, NSString *sdir, NSString *key, BOOL user, 
   q[(id)kSecReturnData] = @YES;
   q[(id)kSecMatchLimit] = (id)kSecMatchLimitOne;
   CFTypeRef out = NULL;
-  OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)q, &out);
+  OSStatus st = kc_copy((__bridge CFDictionaryRef)q, &out);
   if (st == errSecSuccess) return (__bridge_transfer NSData *)out;
   if (st != errSecItemNotFound) {
     *error = [NSString stringWithFormat:@"secure.get: Keychain %d", (int)st];
@@ -344,7 +377,7 @@ static BOOL kept_delete(NSString *sdir, NSString *key, NSString **error) {
         }
       }
     } else {
-      OSStatus st = SecItemDelete((__bridge CFDictionaryRef)keychain_query(sdir, key, user));
+      OSStatus st = kc_delete((__bridge CFDictionaryRef)keychain_query(sdir, key, user));
       if (st != errSecSuccess && st != errSecItemNotFound) {
         if (!*error) *error = [NSString stringWithFormat:@"secure.delete: Keychain %d", (int)st];
         ok = NO;
@@ -357,7 +390,7 @@ static BOOL kept_delete(NSString *sdir, NSString *key, NSString **error) {
         ok = NO;
       }
       for (NSString *a in past) {
-        OSStatus pst = SecItemDelete((__bridge CFDictionaryRef)keychain_item(a));
+        OSStatus pst = kc_delete((__bridge CFDictionaryRef)keychain_item(a));
         if (pst != errSecSuccess && pst != errSecItemNotFound) {
           if (!*error) *error = [NSString stringWithFormat:@"secure.delete: Keychain %d", (int)pst];
           ok = NO;
@@ -714,7 +747,7 @@ void pion_core_picked_release(int64_t id, int32_t file) {
   });
 }
 
-#import "../../../../../client/hermes-host/apple_collate.h"
+#import "apple_collate.h"
 
 void *pion_core_collate_names(const char *ask, int64_t ask_len, int64_t *out_len) {
   *out_len = 0;

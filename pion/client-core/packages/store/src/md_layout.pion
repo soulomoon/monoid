@@ -1,0 +1,123 @@
+// Keep old trees readable while the account moves them to a rowid table, as md-layout.ts and
+// AccountDb.maintTasks do. The two cores share the triggers, cursor and range statements via gen-maint.
+import "base_codec"
+import "sql"
+
+fn md_layout_on_open(db : sql::Sql, objects : Map[String, String]) -> Unit {
+  let table = match objects.get("md_kept") { Some(t) => t; None => return }
+  if maint_ascii_lower(room_spaced(table)).contains("without rowid") {
+    db.tasks_later.set("md.copy", true)
+  } else if objects.get("md_kept_used").unwrap_or("").ends_with(MD_USED_COLUMNS) &&
+  objects.get("md_kept_of").unwrap_or("").ends_with(MD_OWNER_COLUMNS) {
+    return
+  }
+  db.tasks_later.set("md.swap", true)
+}
+
+/// Counted rows are unchanged. Discard a partial cursor before dropping its triggers, and let
+/// log.bytes rebuild incomplete counts. Empty databases are counted immediately.
+fn md_switch(db : sql::Sql, empty : Bool) -> sql::SqlResult[Unit] {
+  // (where the counts' tables could not be made, only the table moves)
+  let counts = match db.all(MD_COUNTS) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => rows.length() == 1 && sql::col_int(rows[0], 0) == 2
+  }
+  let counted = if empty || !counts { false } else {
+    match db.all("SELECT 1 FROM log_bytes_done WHERE tbl = 'md_kept' AND station = ''") {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows.length() > 0
+    }
+  }
+  match log_count_cursor_made(db) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(made) => if made {
+      match log_count_cursor_drop(db, "md_kept") {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        _ => ()
+      }
+    }
+  }
+  match db.exec(if empty { "DROP TABLE md_kept; " + MD_TABLE } else { MD_SWITCH }) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  if !counts { return sql::SqlResult::Ok(()) }
+  if !counted { return md_kept_bytes_made(db, Map::new()) }
+  for t in md_kept_triggers() {
+    match db.exec(t.1) { sql::SqlResult::Err(e) => return sql::SqlResult::Err(e); _ => () }
+  }
+  sql::SqlResult::Ok(())
+}
+
+/// No cursor before setup, [] at the start, [station,key] between pages and [null] at the end.
+/// Pages read keys and the kept size column, never json. A tree over the byte limit moves alone.
+fn md_copy_part(db : sql::Sql, n : Int) -> sql::SqlResult[Bool] {
+  let cur = match db.all(MD_CURSOR) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => rows
+  }
+  if cur.length() == 0 {
+    let empty = match db.all(MD_ANY) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows.length() == 0
+    }
+    let setup = if empty { md_switch(db, true) } else { db.exec(MD_START) }
+    return match setup {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(!empty)
+    }
+  }
+  let state = sql::col_int(cur[0], 0)
+  if state == 1 { return sql::SqlResult::Ok(false) }
+  let next = state == 2
+  let limit = base_codec::json_int(n)
+  let page = if next { [cur[0][1], cur[0][2], limit] } else { [limit] }
+  let rows = match db.all(if next { MD_NEXT } else { MD_FIRST }, params=page) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rs) => rs
+  }
+  if rows.length() == 0 {
+    return match db.exec(MD_READY) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(false)
+    }
+  }
+  let mut bytes = 0
+  let mut last = rows[0]
+  for row in rows {
+    bytes += sql::col_int(row, 2)
+    if bytes > 128 * 1024 { break }
+    last = row
+  }
+  let range = if next { [cur[0][1], cur[0][2], last[0], last[1]] } else { [last[0], last[1]] }
+  match db.run(if next { MD_COPY_NEXT } else { MD_COPY_FIRST }, params=range) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  match db.run(MD_ADVANCE, params=[last[0], last[1]]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(true)
+  }
+}
+
+pub fn maint_md_copy(db : sql::Sql, b : Option[sql::Budget], n : Int) -> MaintStepped {
+  maint_stepped_of(maint_within(db, b, fn(d : sql::Sql) -> sql::SqlResult[Bool] { md_copy_part(d, n) }), fn(more : Bool) -> Bool { more })
+}
+
+fn md_swap(db : sql::Sql) -> sql::SqlResult[Unit] {
+  if !db.tasks_later.contains("md.copy") { return db.exec(MD_REINDEX) }
+  // A refused copy can also release the dependency. Never switch without the committed end marker.
+  match db.all(MD_CURSOR) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => if rows.length() == 1 && sql::col_int(rows[0], 0) == 1 { md_switch(db, false) } else { sql::SqlResult::Ok(()) }
+  }
+}
+
+pub fn maint_md_swap(db : sql::Sql, b : Option[sql::Budget]) -> MaintStepped {
+  let result = maint_stepped_of(maint_within(db, b, md_swap), fn(_u : Unit) -> Bool { false })
+  if result is MaintStepped::More(false) {
+    db.tasks_later.remove("md.copy")
+    db.tasks_later.remove("md.swap")
+  }
+  result
+}

@@ -3,8 +3,8 @@
 import { shortcutOf, useKeymap } from "./keymap.ts";
 import { setPrefs, usePrefs } from "./prefs.ts";
 import type { RuntimeKind, Stamp } from "./api.ts";
-import { FeishuLogo, RuntimeLogo as RuntimeMark, SlackLogo, WeixinLogo } from "@stillfail/ui/brands.tsx";
-export { FeishuLogo, SlackLogo, WeixinLogo };
+import { FeishuLogo, RuntimeLogo as RuntimeMark, SlackLogo, TelegramLogo, WeixinLogo } from "@stillfail/ui/brands.tsx";
+export { FeishuLogo, SlackLogo, TelegramLogo, WeixinLogo };
 import { ChevronLeft } from "@stillfail/ui/icons.tsx";
 import { setShortcuts } from "@stillfail/ui/shortcuts.ts";
 import { ICON, Tip } from "@stillfail/ui/parts.tsx";

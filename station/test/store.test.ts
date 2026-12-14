@@ -1,5 +1,6 @@
 // the Rust station's store/tests.rs ported (same names, same checks), and what else the write side promises: cards closed
 // and withdrawn, turns, jobs, bindings and usage.
+import { withoutSidebarProjection } from "./legacy-message-fixture.ts";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -423,6 +424,42 @@ test("a write waits its turn while another of the station's writers writes, not 
   assert.ok(begun.includes("BEGIN IMMEDIATE"));
   raw.close();
   other.close();
+});
+
+test("a message's deferred files are told after the message is committed, once, and not at all when the message rolls back", () => {
+  const path = join(tempdir(), "deferred.db");
+  const store = open(path);
+  session(store, "k");
+  const thread = store.openThread("chat", "CHAT", "1.0", null, null).id;
+  const files = [{ id: "F1", name: "a.png", size: 3, url: "https://files.example/a.png" }];
+  // (another connection reads what is committed: a listener told inside the transaction sees none of it)
+  const reader = new DatabaseSync(path, { readOnly: true });
+  const committed = () => Number(reader.prepare("SELECT count(*) AS n FROM deferred_files WHERE thread = ?").get(thread)!.n);
+  const seen: number[] = [];
+  const stop = store.subscribe((c) => {
+    if (c.type === "thread" && c.id === thread) seen.push(committed());
+  });
+  const [n, fresh] = store.insertMessage(newMessage(thread, "1.1", "person", "u", "see"), undefined, undefined, files);
+  assert.equal(fresh, true);
+  assert.deepEqual(store.deferredFiles(thread, [n]).get(n)?.map((f) => f.name), ["a.png"], "recorded with the message");
+  assert.ok(seen.length > 0 && seen.every((c) => c === 1), `every change is told once it is committed: ${seen}`);
+  // the message already there (a redelivery) is the same message: its files are not recorded twice
+  const before = seen.length;
+  store.insertMessage(newMessage(thread, "1.1", "person", "u", "see"), undefined, undefined, files);
+  assert.equal(committed(), 1);
+  assert.equal(seen.length, before, "nothing is told of what did not change");
+  // a message that rolls back after its files were written (the second file's row fails, as a full disk or a busy
+  // database in a handover would, as a trigger says it) leaves no file, and tells nothing of it
+  seen.length = 0;
+  const db = (store as unknown as { db: { exec(sql: string): void } }).db;
+  db.exec("CREATE TEMP TRIGGER deferred_boom AFTER INSERT ON main.deferred_files WHEN NEW.file_id = 'F3' BEGIN SELECT RAISE(ABORT, 'no'); END");
+  const two = [{ id: "F2", name: "b.png", size: 3, url: "https://files.example/b.png" }, { id: "F3", name: "c.png", size: 3, url: "https://files.example/c.png" }];
+  assert.throws(() => store.insertMessage(newMessage(thread, "1.2", "person", "u", "again"), undefined, undefined, two), /no/);
+  assert.equal(committed(), 1, "no file of the rolled back message, though the first of its files was written");
+  assert.deepEqual(seen.filter((c) => c !== 1), [], "nothing told of it either");
+  assert.equal(store.messageNumberAt(thread, "1.2"), null);
+  stop();
+  reader.close();
 });
 
 test("a database of another schema version is refused", () => {
@@ -899,6 +936,7 @@ test("letters from before they were marked are marked as the column comes, by th
   store.close();
   // As a station from before letters left it (from before the lists' kept state too, whose trigger reads the column).
   const db = new DatabaseSync(path);
+  withoutSidebarProjection(db);
   db.exec("DROP TRIGGER said_state_before_insert; DROP TRIGGER said_state_before_delete; DROP TRIGGER said_state_before_update; DROP TABLE said_state_guard");
   db.exec("DROP TRIGGER thread_state_add; DROP TRIGGER thread_state_drop; DROP TRIGGER session_first_add; DROP TRIGGER session_first_drop");
   db.exec("DROP TABLE thread_state; DROP TABLE thread_people; DROP TABLE session_first");
@@ -1106,6 +1144,24 @@ test("a session's own chat is archived with it, a chat of its own alone; anythin
   store.setArchived("b", true, AUTO);
   say(store, other.id, "2.5", "agent", "b", "news");
   assert.deepEqual([row().archivedAt, store.getSession("b")!.archivedAt], [null, null]);
+});
+
+test("a new database has the current columns and usage defaults before upgrades", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  db.exec(SCHEMA);
+  db.exec(`SELECT ws FROM archive_policy;
+           SELECT told_notes, ws, came_from, began_on, cloud_evicted_at FROM sessions;
+           SELECT cloud_evicted_at FROM threads;
+           SELECT profile, person, thread FROM turns;
+           SELECT counter_cutoff, counter_anchor, speed FROM usage_files;
+           SELECT opener_title, led FROM opened_chats;
+           INSERT INTO usage (id, at, session, runtime, input, cache_read, cache_write, cache_write_long, output)
+           VALUES ('u', 1, 's', 'claude', 0, 0, 0, 0, 0)`);
+  assert.deepEqual(
+    { ...db.prepare("SELECT rollup_counted, gen_ms, gen_output FROM usage").get() },
+    { rollup_counted: 0, gen_ms: 0, gen_output: 0 },
+  );
 });
 
 test("a database made before archiving gains its columns and each session's first chat is its own", () => {
@@ -1397,6 +1453,30 @@ test("an options card is kept as options too, and a choice that closes it ends t
   const answers = referenceAnswersSince(store, 0);
   assert.deepEqual(answers.map((a) => [a.question.n, a.by, a.answer]), [[k, "local", null]]);
   h.stop();
+});
+
+test("a running turn's wait said or left is told as its session's change, what clients offer going by it", () => {
+  const store = memory();
+  session(store, "a");
+  const thread = store.openThread("chat", "CHAT", "1.1", null, null);
+  store.joinThread(thread.id, "a", "chat");
+  const told = heard(store);
+  const said = (turn: string, declared: string | null) => {
+    const before = told.changes.length;
+    store.declareTurn(turn, declared, declared === "waiting" ? 600 : null);
+    return told.changes.slice(before).filter((c) => c.type === "session").map((c) => c.key);
+  };
+  store.startTurnFor("t1", "a", "input", { profile: "cc", person: "local", thread: thread.id });
+  assert.deepEqual(said("t1", "all_done"), [], "a state said with no wait before: told as the turn ends");
+  assert.deepEqual(said("t1", "waiting"), ["a"], "a wait said");
+  assert.deepEqual(said("t1", "all_done"), ["a"], "waiting, then all_done");
+  assert.deepEqual(said("t1", "need_human"), [], "and nothing more once out of its wait");
+  assert.deepEqual(said("t1", "waiting"), ["a"]);
+  assert.deepEqual(said("t1", "need_human"), ["a"], "waiting, then need_human");
+  assert.deepEqual(said("t1", null), ["a"], "a state let go");
+  assert.deepEqual(said("gone", "waiting"), [], "no running turn, nothing told");
+  told.stop();
+  assert.equal(store.lastTurn("a")!.declared, null);
 });
 
 test("a card closes while the agent that asked is still in its turn, and that turn ends final", () => {
@@ -1863,7 +1943,7 @@ test("what the station asks again and again is planned by an index, never a scan
   // turn, job or entry, never.
   const planned: [string, unknown[]][] = [
     [read.ORIGINAL_RUNTIME, ["a"]],
-    [ACTIVE_SESSIONS, [0]], [LIVE_SESSIONS, []], [ANY_RUNNING, []], [RUNNING_SESSIONS, []], [IN_USE_SESSION_PATHS, []], [JOBS_RUNNING, []], [JOBS_UP, []], [JOB_AT_PORT, [5100]], [SESSION_JOBS, ["a"]],
+    [ACTIVE_SESSIONS, [0]], [LIVE_SESSIONS, []], [ANY_RUNNING, []], [RUNNING_SESSIONS, []], [IN_USE_SESSION_PATHS, []], [JOBS_RUNNING, []], [JOBS_UP, []], [JOB_AT_PORT, [5100]], [SESSION_JOBS, ["a", 100]],
     [HAS_SESSION_ACTIVE_WATCH, ["a"]], [RUNNING_WAIT_JOBS, ["a"]], [SESSION_THREAD_BY_ID, [1, "a"]],
     [LATEST_THREAD_ATTEMPT, ["a"]], [LATEST_THREAD_SCOPE, ["a"]],
     [THREAD_INSERT_IF_ABSENT, ["slack", "C", "1", null, null, 1, null]],
@@ -2531,4 +2611,9 @@ test("unreadCount and messageCount use covering index entries_said and skip lett
   assert.equal(store.unreadCount("me@x", thread.id), 2, "skips the viewer's own, edits, and letters");
   assert.equal(store.unreadCount("me@x", thread.id), oldUnreadMe, "matches the previous unreadCount query on the same data");
   assert.equal(store.unreadCount("you@x", thread.id), 2);
+
+  // Unread count is capped at 100 while messageCount continues returning the true total.
+  for (let i = 0; i < 120; i++) say(store, thread.id, `10.${i}`, "agent", "a", `bulk ${i}`);
+  assert.equal(store.unreadCount("me@x", thread.id), 100, "unreadCount caps at 100");
+  assert.equal(store.messageCount(thread.id), 123, "messageCount remains uncapped");
 });

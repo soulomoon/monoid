@@ -570,7 +570,7 @@ test("a_hidden_chat_that_needs_the_viewer_remains_in_attention", async () => {
   assert.deepEqual(marks.value.workspaces.ws.items.map((item: J) => [item.kind, item.session]), [["wait", "hidden"]]);
 });
 
-test("待处理_lists_the_unread_the_badge_counts_last_of_all_with_how_far_to_read_them", async () => {
+test("待处理_lists_the_unread_last_of_all_with_how_far_to_read_them_whatever_the_badge_counts", async () => {
   const t = setup();
   const marks = ui();
   t.subscribe(1, { topic: "workspaceMarks" });
@@ -597,10 +597,10 @@ test("待处理_lists_the_unread_the_badge_counts_last_of_all_with_how_far_to_re
   const listed = () => marks.value.workspaces.ws.items.map((i: J) => [i.kind, i.session, i.seq]);
   assert.deepEqual(listed(), [["wait", "k1", 5], ["done", "person", 30], ["done", "agent", 30]]);
   assert.equal(marks.value.badge, listed().length, "every number on the badge can be found in it");
-  // a kind the badge does not count is not listed
+  // a kind the badge does not count is listed all the same: the badge is the app icon's number alone
   t.set(prefs(), { badgeKinds: { on: true, wait: true, failed: true, done: false, message: true, services: true } });
   await t.readAll([[marks, 1]]);
-  assert.deepEqual([listed(), marks.value.badge], [[["wait", "k1", 5], ["done", "person", 30]], 2]);
+  assert.deepEqual([listed(), marks.value.badge], [[["wait", "k1", 5], ["done", "person", 30], ["done", "agent", 30]], 2]);
 });
 
 test("a_chat_silenced_counts_only_what_asks_its_person_by_name", async () => {
@@ -690,10 +690,10 @@ test("待处理_is_what_went_wrong_till_let_go_and_what_waits_till_answered_of_w
   t.set(rows("ws/st"), [failed("new", now - 1000, true), fine, waits]);
   await t.readAll([[marks, 1]]);
   assert.deepEqual([listed(), marks.value.workspaces.ws.alert], [[["alert", "new"], ["wait", "k1"]], 1]);
-  // the badge counting only the cards: 待处理 has only them
+  // the badge counting only the cards: the app icon's number alone, what went wrong still in 待处理
   t.set(prefs(), { badgeKinds: { failed: false } });
   await t.readAll([[marks, 1]]);
-  assert.deepEqual([listed(), marks.value.badge], [[["wait", "k1"]], 1]);
+  assert.deepEqual([listed(), marks.value.badge], [[["alert", "new"], ["wait", "k1"]], 1]);
 });
 
 test("workspace_marks_follow_rows_read_directly_from_data_without_manual_invalidation", async () => {
@@ -984,9 +984,6 @@ test("a_chat_lists_rows_are_made_as_its_page_shows_them", async () => {
   for (let i = 1; i < topics.length; i++) t.subscribe(1 + i, topics[i]);
   const shown = topics.slice(1).map(() => ui());
   await t.readAll(shown.map((u, i) => [u, 2 + i] as [Ui, number]));
-  const whole = t.views.chatsWhole("ws") as J;
-  assert.equal(madeItems(whole.ok).length, 420);
-  assert.deepEqual(t.store.value(list), { ok: firstOf(whole.ok, 100) });
   assert.ok(shown[1].value.items.length > 100, "the `@` menu lists past the page");
   for (const i of shown[1].value.items) assert.ok(typeof i.title === "string");
   for (const topic of topics) {
@@ -994,7 +991,6 @@ test("a_chat_lists_rows_are_made_as_its_page_shows_them", async () => {
     assert.ok(v !== undefined && "ok" in v, `${topicKey(topic)} has a value`);
     assert.ok(!holdsStandIn(v.ok), `${topicKey(topic)} holds no row not made`);
   }
-  assert.ok(!holdsStandIn(whole.ok), "the whole list holds no row not made");
   assert.ok(![page, ...shown].some((u) => holdsStandIn(u.value)), "none went out");
 });
 
@@ -1693,6 +1689,32 @@ async function allUp(t: ReturnType<typeof setup>, ids = ["a", "b", "c"]): Promis
   for (const id of ids) t.set(hostOf(`ws/${id}`), hostInfo(id));
 }
 
+test("a_persons_own_google_accounts_page_offers_signing_in_to_google_ai_ultra_with_pi_where_its_station_runs_pi", async () => {
+  // (`profileDetail`'s station head says its one way, `ultra`: the tile whose ways it opens and its words)
+  const t = setup({ all: true });
+  const [mine, company, claude] = [ui(), ui(), ui()];
+  const agy = (id: string, access: J): J => profile(id, { runtime: "agy", runtimes: ["agy"], access, check: { state: "ok", detail: "可用", checkedAt: 1, plan: "ultra" } });
+  const runs = (id: string): J => ({ id, name: id, installed: true, updatable: false, newer: false, state: "idle" });
+  const profiles = [agy("g", { kind: "subscription", key: "" }), agy("e", { kind: "subscription", key: "", enterprise: true }), profile("c")];
+  await allUp(t, ["a"]);
+  t.set(overview("ws/a"), { ...busyOverview(20, false), profiles, updates: [runs("agy"), runs("pi")], ultraRuntimes: ["pi"] });
+  t.subscribe(1, { topic: "profileDetail", scope: "ws", station: "ws/a", id: "g" });
+  t.subscribe(2, { topic: "profileDetail", scope: "ws", station: "ws/a", id: "e" });
+  t.subscribe(3, { topic: "profileDetail", scope: "ws", station: "ws/a", id: "c" });
+  await t.readAll([[mine, 1], [company, 2], [claude, 3]]);
+  assert.deepEqual(mine.value.station.overview.ultra, [{ id: "ultra", label: "用 Ultra 额度登录合作工具" }]);
+  assert.deepEqual(company.value.station.overview.ultra, [], "a company's Google account: none");
+  assert.deepEqual(claude.value.station.overview.ultra, [], "a Claude account: none");
+  // An older station that lists Pi without advertising `ultraRuntimes`: none.
+  t.set(overview("ws/a"), { ...busyOverview(20, false), profiles, updates: [runs("agy"), runs("pi")] });
+  await t.read(mine, 1);
+  assert.deepEqual(mine.value.station.overview.ultra, []);
+  // A station that does not run Pi: none.
+  t.set(overview("ws/a"), { ...busyOverview(20, false), profiles, updates: [runs("agy")], ultraRuntimes: ["pi"] });
+  await t.read(mine, 1);
+  assert.deepEqual(mine.value.station.overview.ultra, []);
+});
+
 test("a_list_of_stations_is_rows_one_station_its_page_and_the_models_are_the_cores_own", async () => {
   // Each model with each account's quota was most of a phone's list (463 KB, 25-86 ms each time it came, 2026-11-10):
   // a list's item is what its row shows, a station's page asks that station.
@@ -1939,7 +1961,7 @@ test("a_database_from_before_the_rows_part_and_verdicts_is_brought_to_them_and_l
   assert.deepEqual(parts(), ["ws/a object", "ws/b object", "ws/c object"]);
   // (what the chat list reads, and an older core reads, as it was)
   assert.deepEqual(sql.all("SELECT address, part FROM station_part ORDER BY address"), partsBefore);
-  assert.ok(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'station_part_set'")[0]?.[0]).includes("(address, part, row, chat, formerly, software, connects, settings, origin)"));
+  assert.ok(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'station_part_set'")[0]?.[0]).includes("(address, part, row, chat, formerly, software, connects, settings, origin, alerts)"));
   assert.ok(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'station_part_profiles_set'")[0]?.[0]).includes("(address, profiles, profiled)"));
   assert.equal(again.made.overviewsRead, 3, "read only to be judged");
   assert.deepEqual(rowsOf(again.list), rowsOf(first.list));
@@ -2147,6 +2169,28 @@ test("connects_say_the_slack_apps_waiting_and_whether_the_first_step_is_a_profil
   assert.deepEqual([all.value.noProfile, mine.value.noProfile], [false, false]);
 });
 
+test("connects_say_the_platforms_each_up_station_offers_a_new_connect_on", async () => {
+  // Where a new connect may go once its platform is chosen first: each station up whose overview is read, in its
+  // wizard's order; none of a station whose overview is not read yet or could not be.
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, { topic: "connects", scope: "ws" });
+  t.set(workspace(), stations(t.nowS()));
+  for (const st of ["ws/a", "ws/b", "ws/c"]) t.set(link(st), { state: "online" });
+  t.set(overview("ws/a"), { ...overviewOf([], []), group: true, comma: true, weixinRegistrations: [], feishuRegistrations: [] });
+  t.fail(overview("ws/c"), new CoreError("offline", "连不上"));
+  await t.read(u, 1);
+  assert.deepEqual(u.value.stationPlatforms, { "ws/a": ["slack", "feishu", "weixin", "comma", "group"] });
+  t.set(overview("ws/b"), { ...overviewOf([], []), weixin: true });
+  await t.read(u, 1);
+  assert.deepEqual(u.value.stationPlatforms, { "ws/a": ["slack", "feishu", "weixin", "comma", "group"], "ws/b": ["slack", "weixin"] });
+  // (Slack's and Feishu's alone, what a station not said is taken to offer: not said)
+  t.set(overview("ws/b"), { ...overviewOf([], []), feishuRegistrations: [] });
+  await t.read(u, 1);
+  assert.deepEqual(u.value.stationPlatforms, { "ws/a": ["slack", "feishu", "weixin", "comma", "group"] });
+  assert.ok("ok" in conformTy("ConnectsView", u.value));
+});
+
 test("a_stopped_view_lets_its_topics_go", async () => {
   const t = setup();
   const u = ui();
@@ -2288,7 +2332,7 @@ test("connects_lists_every_online_stations_connects", async () => {
   sameTopics(t.started(), [workspace(), ...each("ws/a"), ...each("ws/b"), ...each("ws/c")]);
   t.set(link("ws/c"), { state: "offline" });
   const me = { id: "Me@x.com", email: "Me@x.com" };
-  assert.deepEqual(u.value as J, { me, items: [], wait: { reading: true, text: "正在从 3 台 station 读取", failing: [], empty: false }, slackApps: [], noProfile: false });
+  assert.deepEqual(u.value as J, { me, items: [], wait: { reading: true, text: "正在从 3 台 station 读取", failing: [], empty: false }, slackApps: [], noProfile: false, stationPlatforms: {} });
   const c1 = { ...connect("c1", "one"), createdBy: { id: "me@x.com", name: "我" } };
   const c2 = connect("c2", "two");
   t.set(overview("ws/a"), overviewOf([c1, c2], []));
@@ -2761,11 +2805,18 @@ test("external_failure_notices_are_never_reportable_and_offer_continue_when_curr
     const m = u.value.messages[i + 1 + externalTexts.length];
     assert.equal(m.reportable ?? false, true, `potentially still.fail notice stays reportable: ${reportableTexts[i]}`);
   }
-  // Current rate_limit turn offers continueSession (· 继续) and no reportable.
+  // Current rate_limit turn offers continueSession (· 继续) and no reportable; without cancelRefill, no retrySession.
   assert.equal(u.value.messages[1].notice.continueSession, "k");
+  assert.equal(u.value.messages[1].notice.retrySession, undefined, "older station without cancelRefill must not offer dead 停止");
   assert.equal(u.value.messages[1].notice.againSession, undefined);
   assert.equal(u.value.messages[1].reportable, undefined);
-  // Blocked, denied, context also offer continueSession when current.
+  // Updated station with cancelRefill: true offers both continueSession (· 继续) and retrySession (· 停止) on rate_limit alone.
+  t.set(overview("ws/a"), { ...overviewOf([], []), feedback: true, continueFailed: true, cancelRefill: true });
+  await t.read(u, 1);
+  assert.equal(u.value.messages[1].notice.continueSession, "k");
+  assert.equal(u.value.messages[1].notice.retrySession, "k");
+  assert.equal(u.value.messages[1].reportable, undefined);
+  // Blocked, denied, context also offer continueSession when current, and never retrySession.
   for (const [idx, detail] of [[10, "blocked: cloudflare"], [11, "denied: 403"], [9, "context: too long"]] as const) {
     const seq = idx + 1;
     const turn = { kind: "input", outcome: "failed", declared: null, detail, startedAt: 3, endedAt: 4, about: { thread: 7, seq, ts: `${seq}.0` } };
@@ -2775,8 +2826,10 @@ test("external_failure_notices_are_never_reportable_and_offer_continue_when_curr
     t.set(rows("ws/a"), [{ ...r, agents: [...r.agents] }]);
     await t.read(u, 1);
     assert.equal(u.value.messages[idx].notice.continueSession, "k", detail);
+    assert.equal(u.value.messages[idx].notice.retrySession, undefined, `${detail} does not auto-retry`);
     assert.equal(u.value.messages[idx].reportable, undefined, detail);
     assert.equal(u.value.messages[1].notice.continueSession, undefined, "older rate_limit loses continueSession");
+    assert.equal(u.value.messages[1].notice.retrySession, undefined, "older rate_limit loses retrySession");
     assert.equal(u.value.messages[1].reportable, undefined, "older rate_limit stays non-reportable");
   }
 });
@@ -2876,6 +2929,7 @@ test("a_profiles_notice_names_its_profile_as_its_station_names_it_and_ends_in_wh
 
 test("a_notice_comes_with_its_words_read_as_markdown_a_chat_it_opened_a_link_to_it", async () => {
   const t = setup();
+  t.host.origin = "https://app.still.fail";
   const u = ui();
   t.subscribe(1, chatTopic("ws/a", 7));
   const now = t.host.nowMs();
@@ -2897,6 +2951,7 @@ test("a_notice_comes_with_its_words_read_as_markdown_a_chat_it_opened_a_link_to_
 
 test("a_message_says_the_chats_it_links_to_their_titles_and_which_are_archived", async () => {
   const t = setup();
+  t.host.origin = "https://app.still.fail";
   const u = ui();
   t.subscribe(1, chatTopic("ws/a", 7));
   const now = t.host.nowMs();
@@ -3185,6 +3240,7 @@ test("a_chat_that_links_others_reads_their_rows_alone_not_their_stations_lists",
   // A station's archive is thousands of rows: read whole to find a linked chat's title, it was most of what opening a
   // chat with a link in it took (0.65-0.83 s on a phone, 2026-10-31).
   const t = setup();
+  t.host.origin = "https://app.still.fail";
   const u = ui();
   t.subscribe(1, chatTopic("ws/a", 7));
   const now = t.host.nowMs();
@@ -3354,6 +3410,56 @@ test("a_chats_decisions_show_their_options_and_where_they_stand", async () => {
   assert.deepEqual(busy.ok.messages[3].decision, { resolved: false });
 });
 
+test("a_login_card_still_waits_after_words_sent_here_and_the_page_still_leads_to_it", async () => {
+  // A person's message never settles a system card (station/src/store/card-kinds.ts): neither an in-flight outbox
+  // message nor one already sent from here may mark it resolved or drop its bell/marks.
+  let loginEnds = 0;
+  const t = setup({ env: () => ({ loginOf: (st, id) => (st === "ws/st" && id === "l1" ? { name: "gh", ends: loginEnds } : null) }) });
+  const [u, marks] = [ui(), ui()];
+  t.subscribe(1, chatTopic("ws/st", 7));
+  t.subscribe(2, { topic: "workspaceMarks" });
+  await t.readAll([[u, 1], [marks, 2]]);
+  t.set({ topic: "workspaces" }, [{ workspaces: [{ id: "ws" }] }]);
+  t.set(workspace(), oneStation());
+  t.set(prefs(), {});
+  t.set(link("ws/st"), { state: "online" });
+  const now = t.host.nowMs();
+  loginEnds = now + 60_000;
+  t.set(threads("ws/st"), [thread(7, ["k"], now)]);
+  const login = { type: "login", login: "l1" };
+  const asks = { ...entry(2, "登录一下"), authorKind: "agent", author: "k", card: login };
+  t.set(pageOf("ws/st", 7), { first: 1, last: 2, entries: [entry(1, "做吧"), asks], thread: null });
+  const loginRow = { ...row("k", now), thread: 7, mine: true, creator: { email: "me@x.com" }, card: { seq: 2, card: login, message: { seq: 2, text: "登录一下" }, before: [] } };
+  const optRow = deciding("k2", 8, 2, now - 1000, false);
+  t.set(rows("ws/st"), [loginRow, optRow]);
+  await t.readAll([[u, 1], [marks, 2]]);
+  // While a message is still in outbox (sending): login card stays open on both chat page and workspaceMarks;
+  // a conversational card on thread 8 still clears optimistically.
+  const id = t.views.outboxAdd("ws/st", 7, { text: "稍等", attachments: [], quotes: [] });
+  t.views.outboxAdd("ws/st", 8, { text: "好", attachments: [], quotes: [] });
+  await t.readAll([[u, 1], [marks, 2]]);
+  assert.deepEqual(u.value.asks.map((a: J) => a.seq), [2]);
+  assert.deepEqual(u.value.messages[1].decision, { resolved: false });
+  assert.ok(u.value.decision !== undefined);
+  assert.deepEqual([marks.value.workspaces.ws.wait, marks.value.badge], [1, 1]);
+  assert.deepEqual(
+    marks.value.workspaces.ws.items.map((i: J) => [i.kind, i.session, i.seq, i.login, i.loginEnds]),
+    [["wait", "k", 2, "l1", loginEnds]],
+  );
+  // Once sent from here and present on the station: still open on both chat page and workspaceMarks.
+  t.views.outboxSent("ws/st", 7, id, 3);
+  t.set(pageOf("ws/st", 7), { first: 1, last: 4, entries: [entry(1, "做吧"), asks, entry(3, "稍等"), { ...entry(4, "好"), authorKind: "agent", author: "k" }], thread: null });
+  await t.readAll([[u, 1], [marks, 2]]);
+  assert.deepEqual(u.value.asks.map((a: J) => a.seq), [2]);
+  assert.deepEqual(u.value.messages[1].decision, { resolved: false });
+  assert.ok(u.value.decision !== undefined);
+  assert.deepEqual([marks.value.workspaces.ws.wait, marks.value.badge], [1, 1]);
+  assert.deepEqual(
+    marks.value.workspaces.ws.items.map((i: J) => [i.kind, i.session, i.seq, i.login, i.loginEnds]),
+    [["wait", "k", 2, "l1", loginEnds]],
+  );
+});
+
 test("an_agents_need_without_a_card_is_let_go_where_the_chats_end_says_it", async () => {
   const t = setup();
   const u = ui();
@@ -3488,6 +3594,10 @@ test("only the overload notice belonging to a waiting retry offers its cancellat
     await t.read(u, 1);
     assert.equal(u.value.messages[2].notice.retrySession, undefined);
   }
+  // A wait to try again a model not reached is cancelled the same way.
+  t.set(sessionOf("ws/a", "k"), { session: fullSession("k", { lastTurn: { ...waiting, detail: "network: EAI_AGAIN" } }), threads: [chat], turns: [] });
+  await t.read(u, 1);
+  assert.equal(u.value.messages[2].notice.retrySession, "k");
 });
 
 test("only the notice of a failed turn still where its agent stands offers 重试, for a failure a retry can mend", async () => {
@@ -3556,6 +3666,61 @@ test("only the notice of a failed turn still where its agent stands offers 重�
   assert.equal(u.value.messages[2].notice.againSession, undefined);
 });
 
+test("only the current queued turn's coded account choice offers both retry and switching", async () => {
+  const t = setup();
+  const u = ui();
+  t.subscribe(1, chatTopic("ws/st", 7));
+  const chat = thread(7, ["k"], t.host.nowMs());
+  t.set(workspace(), oneStation());
+  t.set(threads("ws/st"), [chat]);
+  const args = { profile: "Work", active: 8, cap: 8 };
+  const offer = { key: "station.notice.accountCapChoice", args };
+  const message = (n: number, noticeCode: J) => ({
+    ...entry(n, words(offer.key, args)), authorKind: "station", author: "station", noticeCode,
+  });
+  const entries = [
+    message(1, offer), message(2, offer),
+    message(3, { ...offer, key: "station.notice.accountCapProtectionChoice" }),
+    message(4, { ...offer, key: "station.notice.accountCapPaused" }),
+    message(5, { ...offer, key: "station.notice.accountCapProtectionPaused" }),
+    message(6, { ...offer, args: { profile: "Work", active: 8 } }),
+    message(7, undefined), { ...entry(8, "queued"), noticeCode: offer },
+    message(9, offer), { ...entry(10, "changed"), kind: "edit", target: 9 },
+    message(11, { key: "station.notice.accountCapChoiceUnavailable" }),
+  ];
+  t.set(pageOf("ws/st", 7), { first: 1, last: 11, entries, end: false, thread: chat });
+  const show = async (seq: number, patch: J = {}, state: J = {}) => {
+    const lastTurn = { kind: "input", outcome: "failed", declared: null, detail: "other: session_cap",
+      about: { thread: 7, seq, ts: `${seq}.0` }, startedAt: 10, endedAt: 11, ...patch };
+    t.set(sessionOf("ws/st", "k"), { session: fullSession("k", { lastTurn, ...state }), threads: [chat], turns: [] });
+    await t.read(u, 1);
+    const ms: J[] = u.value.messages;
+    for (const m of ms) {
+      assert.equal(m.noticeCode, undefined);
+      if (m.seq !== seq) assert.equal(m.notice?.reassignSession, undefined);
+    }
+    const m = ms.find((m) => m.seq === seq);
+    assert.equal(m.reportable, undefined);
+    return [m.notice?.againSession, m.notice?.reassignSession];
+  };
+  t.set(link("ws/st"), { state: "offline" });
+  assert.deepEqual(await show(2), ["k", "k"]);
+  assert.equal(u.value.offline, true);
+  assert.equal(u.value.messages[1].notice.short, "⏳ 排队中 · 并发已满（8/8）");
+  assert.match(u.value.messages[1].notice.lines[0], /补充消息会一起排队/);
+  t.set(link("ws/st"), { state: "online" });
+  assert.deepEqual(await show(2, {}, { pending: 2 }), ["k", "k"]);
+  assert.equal(u.value.offline, false);
+  assert.deepEqual(await show(3), ["k", "k"]);
+  for (const n of [4, 5, 6, 7, 9, 11]) assert.deepEqual(await show(n), ["k", undefined]);
+  assert.deepEqual(await show(8), [undefined, undefined]);
+  for (const about of [{ thread: 8, seq: 2, ts: "2.0" }, { thread: 7, seq: 1, ts: "2.0" }, { thread: 7, seq: 2, ts: "1.0" }]) {
+    assert.deepEqual(await show(2, { about }), [undefined, undefined]);
+  }
+  assert.deepEqual(await show(2, { detail: "other: different" }), ["k", undefined]);
+  assert.deepEqual(await show(2, {}, { process: "running" }), [undefined, undefined]);
+});
+
 test("chats view aggregates online stations' restart-interrupted summaries and omits the field when empty", async () => {
   const t = setup();
   const u = ui();
@@ -3571,8 +3736,8 @@ test("chats view aggregates online stations' restart-interrupted summaries and o
     interrupted: {
       count: 3,
       items: [
-        { key: "k1", thread: 11, title: "修复登录态" },
-        { key: "k2", thread: 12, title: "检查内存压力" },
+        { key: "k1", thread: 11, title: "修复登录态", at: 1_700_000_000_000, last: "正在跑 pnpm test" },
+        { key: "k2", thread: 12, title: "检查内存压力", led: true, last: "" },
       ],
     },
   });
@@ -3583,8 +3748,8 @@ test("chats view aggregates online stations' restart-interrupted summaries and o
       stationName: "studio",
       count: 3,
       chats: [
-        { key: "k1", thread: 11, title: "修复登录态" },
-        { key: "k2", thread: 12, title: "检查内存压力" },
+        { key: "k1", thread: 11, title: "修复登录态", at: 1_700_000_000_000, last: "正在跑 pnpm test" },
+        { key: "k2", thread: 12, title: "检查内存压力", led: true },
       ],
     },
   ]);
@@ -4660,7 +4825,7 @@ test("an_agent_only_in_slack_shows_what_was_said_there_on_its_page", async () =>
     [0, { at: "1970-01-01T00:00:01Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="Mia (U9)" ts="1.5">看看项目\n\nAttached files:\n- /ws/k/uploads/shot.png (shot.png, 13 bytes)</message>' }],
     [1, call("mcp__stillfail__chat_post", { to: "C0OPS/1.5", text: "*看了*" }, "1970-01-01T00:00:03Z", "c1")],
     [2, { at: "1970-01-01T00:00:03Z", kind: "tool_result", text: "posted", ok: true, callId: "c1" }],
-    [3, { at: "1970-01-01T00:00:04Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="GPT-Ember (<@UB2>)" ts="4.0">也看了\n\nAttached files:\n- /ws/j/uploads/pic.png (pic.png, 7 bytes)</message>' }],
+    [3, { at: "1970-01-01T00:00:04Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="GPT-Ember (<@UB2>)" ts="4.0">也看了\n\nAttached files:\n- /ws/j/uploads/pic.png (pic.png, 7 bytes)\n- /data/session-uploads/189f40034be7a199f1fa9891/pic.png (pic.png, 9 bytes)</message>' }],
     [4, { at: "1970-01-01T00:00:05Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="Mia (U9)" ts="5.0"><@UB2> 继续</message>' }],
     [5, { at: "1970-01-01T00:00:06Z", kind: "user", text: '<message via="slack" thread="C0OPS/1.5" from="Mia (U9)" ts="6.0">还有提醒\n\nUnfetched files (call chat_history with to="C0OPS/1.5" and fetch=["<id>"] to download what you need):\n- id=F0DEF1 (CleanShot.png, 107978 bytes)</message>' }],
   ]);
@@ -4686,7 +4851,10 @@ test("an_agent_only_in_slack_shows_what_was_said_there_on_its_page", async () =>
   assert.deepEqual(v.elsewhere.map((s: J) => s.attachments ?? []), [
     [{ name: "shot.png", path: "/ws/k/uploads/shot.png", size: 13, owner: "k" }],
     [],
-    [{ name: "pic.png", path: "/ws/j/uploads/pic.png", size: 7, owner: "j" }],
+    [
+      { name: "pic.png", path: "/ws/j/uploads/pic.png", size: 7, owner: "j" },
+      { name: "pic.png", path: "/data/session-uploads/189f40034be7a199f1fa9891/pic.png", size: 9, owner: "j" },
+    ],
     [],
     [{ name: "CleanShot.png", path: "F0DEF1-CleanShot.png", size: 107978, owner: "k" }],
   ]);
@@ -4729,6 +4897,7 @@ test("an_agent_in_feishu_keeps_historical_model_labels_and_makers_after_switchin
 
 test("another_chats_letter_given_in_a_slack_thread_is_on_the_letters_page_not_said_in_slack_and_bots_go_by_their_names", async () => {
   const t = setup({ all: true });
+  t.host.origin = "https://app.still.fail";
   const u = ui();
   const letters = ui();
   t.subscribe(1, chatTopic("ws/a", 7));
@@ -4744,7 +4913,7 @@ test("another_chats_letter_given_in_a_slack_thread_is_on_the_letters_page_not_sa
   const title = `<@${bot}> 你来领导 UIUX，看看上下文，现在哪些做得不对`;
   const link = "https://app.still.fail/o/w/s/chat%3Ac-src";
   const said = `同步一个 \`mbui words_over\` 遮挡判定假阳性问题（cc <@${bot}>）`;
-  t.set({ topic: "letters", station: "ws/a", thread: 7 }, { entries: [], whole: true, letters: [
+  t.set({ topic: "letters", station: "ws/a", thread: 7, legacy: true }, { entries: [], whole: true, letters: [
     { thread: 7, n: 1, kind: "message", ts: "l1", authorKind: "agent", author: "peer/chat:c-src", authorName: null, at: 5, text: `来自 [${title}](${link})：\n\n${said}`, letter: { way: "in", title, link } },
   ] });
   // A core from before kept that letter as said in the thread (slack_said, as Markdown).
@@ -5407,6 +5576,7 @@ test("a terminal reminds the opener even where two members have the same name", 
 
 test("a_chat_link_an_agent_names_is_titled_as_its_stations_list_has_it", () => {
   const t = setup();
+  t.host.origin = "https://app.still.fail";
   const r = row("c-90f6", t.host.nowMs());
   r.session = "chat:c-90f6";
   r.title = "安卓启动超时";
@@ -5438,6 +5608,9 @@ test("a_chat_going_to_another_station_shuts_its_composer_saying_where_till_it_is
   await t.read(u, 1);
   assert.equal(u.value.moving, undefined, "another goes");
   t.set(overview("ws/a"), { ...overviewOf([], []), move: { offered: true, chats: [{ sessions: ["k"], to: "b", toName: "beta", held: true }] } });
+  await t.read(u, 1);
+  assert.deepEqual(u.value.moving, { to: "beta", text: "正在迁移到「beta」，迁完前暂不能发送", held: true, detail: "连不上原 station，正在确认迁移状态" });
+  t.set(link("ws/a"), { state: "online" });
   await t.read(u, 1);
   assert.deepEqual(u.value.moving, { to: "beta", text: "正在迁移到「beta」，迁完前暂不能发送", held: true });
   t.set(overview("ws/a"), { ...overviewOf([], []), move: { offered: true, chats: [] } });
@@ -5602,4 +5775,307 @@ test("passwordsChanged_and_vaultChanged_with_null_reproject_chat_cards", async (
   } finally {
     t.store.runner.shutdown();
   }
+});
+
+test("an_accounts_page_names_the_chat_a_colab_machines_task_is_of_where_its_station_told_it_and_the_device_has_that_chat", async () => {
+  const t = setup({ all: true });
+  const other = "a".repeat(64);
+  t.set(workspace(), { id: "ws", stations: [{ id: "st", name: "studio", last_seen: null, version: null }, { id: other, name: "lab", last_seen: null, version: null }] });
+  t.set(link("ws/st"), { state: "online" });
+  t.set(link(`ws/${other}`), { state: "online" });
+  t.set(overview(`ws/${other}`), overviewOf([], []));
+  const now = t.host.nowMs();
+  const machine = (id: string, chat?: J): J => ({ id, gpu: "G4", highRam: false, pool: { startedAt: now - 60_000, ...(chat !== undefined ? { chat } : {}) } });
+  const quota = { state: "ok", windows: [], detail: null, checkedAt: now, machines: [
+    // (this station's chat; another station's of the workspace; one this device's lists have not; one told nothing)
+    machine("gpu-g4-s-1", { session: "chat:c-here" }),
+    machine("gpu-g4-s-2", { station: other, session: "chat:c-there" }),
+    machine("gpu-g4-s-3", { session: "chat:c-unknown" }),
+    machine("gpu-g4-s-4"),
+  ] };
+  t.set(overview("ws/st"), overviewOf([], [profile("colab-1", { quota })]));
+  t.set(rows("ws/st"), [{ ...row("c-here", now), session: "chat:c-here", title: "训练 LoRA" }]);
+  t.set(rows(`ws/${other}`), [{ ...row("c-there", now), session: "chat:c-there", title: "渲染样片" }]);
+  const u = ui();
+  t.subscribe(1, { topic: "profileDetail", scope: "ws", station: "ws/st", id: "colab-1" });
+  await t.host.time.pass(100);
+  await t.read(u, 1);
+  assert.ok(u.value !== undefined, JSON.stringify(u.error));
+  const machines = (u.value as J).profile.quota.machines as J[];
+  assert.deepEqual(machines.map((m) => m.chat ?? null), [
+    { station: "ws/st", session: "chat:c-here", title: "训练 LoRA" },
+    { station: `ws/${other}`, session: "chat:c-there", title: "渲染样片" },
+    null,
+    null,
+  ]);
+  // (nothing of the station's own words for it goes out: no pool, the rows' words alone)
+  assert.equal(JSON.stringify(machines).includes("chat:c-unknown"), false);
+  assert.ok(machines.every((m) => !("pool" in m)));
+  // A chat renamed: its row says so (the page reads its lists).
+  t.set(rows("ws/st"), [{ ...row("c-here", now), session: "chat:c-here", title: "训练 LoRA（二）" }]);
+  await t.read(u, 1);
+  assert.equal(((u.value as J).profile.quota.machines as J[])[0].chat.title, "训练 LoRA（二）");
+  // Its station telling no chat (a viewer of another workspace is told none): no row names one.
+  t.set(overview("ws/st"), overviewOf([], [profile("colab-1", { quota: { ...quota, machines: quota.machines.map((m: J) => ({ ...m, pool: { startedAt: m.pool.startedAt } })) } })]));
+  await t.read(u, 1);
+  assert.ok(((u.value as J).profile.quota.machines as J[]).every((m) => !("chat" in m)));
+});
+
+test("Hub model candidates follow the live route, bound accounts and permission only on request", async () => {
+  const row = signal<J>({ connectId: "bot", kind: "slack", revision: 3, allowlist: ["a", "b", "c", "d"],
+    bind: { runtime: "claude", profile: "p1", profiles: [] } });
+  const admin = signal(true);
+  const t = setup({ env: () => ({
+    hubConnectorsOf: () => ({ hubConnectorsAvailable: true, hubCanManage: admin.get(), rows: [row.get()] }),
+  }) });
+  const detail = ui(), choices = ui();
+  t.subscribe(1, { topic: "connect", station: "hub", scope: "ws", id: "bot" });
+  const names = ["a", "b", "c", "d", "e"];
+  t.set(workspace(), { id: "ws", role: "owner", stations: names.map((id) => ({
+    id, name: id, last_seen: null, version: null, ...(id === "c" ? { mode: "tasks" } : {}),
+  })) });
+  await t.read(detail, 1);
+  const set = (id: string, models: string[]) => {
+    t.set(overview("ws/" + id), { ...overviewOf([], [
+      profile("p1", { models }), profile("p2", { models: ["wrong-account"] }),
+      profile("p3", { models: ["wrong-runtime"], runtimes: ["codex"] }),
+    ]), autoChats: { enabled: id !== "a", canEdit: true } });
+  };
+  for (const id of names) {
+    t.set(link("ws/" + id), { state: id === "d" ? "offline" : "online" });
+    set(id, id === "b" ? ["a", "b"] : [id]);
+    assert.equal(t.data.overviewFit("ws/" + id), true);
+  }
+  await t.read(detail, 1);
+  assert.equal(detail.value.hubModels, undefined);
+  t.subscribe(2, { topic: "connectCandidates", station: "hub", scope: "ws", id: "bot" });
+  const read = async (expected: string[]) => {
+    await t.read(choices, 2);
+    assert.deepEqual(choices.value.hubModels?.map((m: J) => m.id).sort(), expected);
+  };
+  await read(["a", "b"]);
+  assert.deepEqual(choices.value.hubModels.filter((m: J) => m.partial).map((m: J) => m.id), ["b"]);
+  set("b", ["changed"]);
+  await read(["a", "changed"]);
+  row.set({ ...row.get(), autoStation: true });
+  await read(["changed", "e"]);
+  t.set(link("ws/e"), { state: "offline" });
+  await read(["changed"]);
+  const bound = "gateway/gpt-6.2-astra";
+  row.set({ ...row.get(), autoStation: false, bind: { runtime: "codex", model: bound, profiles: [] } });
+  for (const [id, model, levels] of [["a", "openai/gpt-6.2-astra", ["low", "medium"]], ["b", "gpt-6.2-astra", ["medium", "high"]]] as const) {
+    t.set(overview("ws/" + id), overviewOf([], [profile("p1", {
+      runtime: "codex", runtimes: ["codex"], models: [model],
+      check: { state: "ok", checkedAt: 1, detail: "", modelEfforts: { codex: { [model]: levels } } },
+    })]));
+    assert.equal(t.data.overviewFit("ws/" + id), true);
+  }
+  await read([bound]);
+  assert.equal(choices.value.hubModels[0].partial, undefined);
+  assert.deepEqual(choices.value.hubModels[0].efforts, ["medium"]);
+  row.set({ ...row.get(), bind: { runtime: "claude", profiles: ["unknown"] } });
+  await read([]);
+  admin.set(false);
+  await t.read(choices, 2);
+  assert.equal(choices.value.hubModels, undefined);
+});
+
+test("stationPart checks the current roster, authorization and pending edits on every read", async () => {
+  const t = setup({ all: true });
+  const part: Topic = { topic: "stationPart", scope: "ws", station: "ws/a", part: "profiles" };
+  const u = ui();
+  const listed = { id: "ws", stations: [{ id: 1 }, {}, { id: "a" }, { id: "a" }] };
+  const raw = overviewOf([], [profile("p", { models: ["a", "b", "c"], named: ["a", "b"] })]);
+  t.set(workspace(), listed);
+  t.subscribe(1, part);
+  await t.read(u, 1);
+  const withoutOverview = u.value;
+  assert.equal(withoutOverview, null, "no overview");
+  t.set(overview("ws/a"), raw);
+  await t.read(u, 1);
+  assert.equal(u.value[0].id, "p");
+  t.data.beginModels("ws/a", "p", ["a"]);
+  t.data.beginModels("ws/a", "p", undefined, ["c"]);
+  await t.read(u, 1);
+  assert.deepEqual(u.value[0].modelsSaving, ["b", "c"]);
+  t.set(workspace(), { id: "ws", stations: [{ id: "b" }] });
+  await t.read(u, 1);
+  const afterRemoval = u.value;
+  assert.equal(afterRemoval, null, "removed while the overview remains");
+  t.set(workspace(), listed);
+  await t.read(u, 1);
+  assert.equal(u.value[0].id, "p");
+  t.store.setAuthorize((topic) => topic.topic !== "workspace");
+  t.store.authGen.bumpWorkspace("ws");
+  assert.equal(t.views.compute(part), undefined, "a warm index grants no access");
+  t.store.setAuthorize(null);
+  t.store.changed(workspace());
+  await t.read(u, 1);
+  assert.equal(u.value[0].id, "p");
+  t.set(overview("ws/a"), { ...raw, viewer: 12345 });
+  await t.read(u, 1);
+  assert.equal(u.value, null, "unreadable");
+  t.fail(workspace(), new CoreError("not_found", "gone"));
+  await t.read(u, 1);
+  assert.equal(u.error.code, "not_found");
+});
+
+test("stationPart compares whole addresses on each published roster", () => {
+  const t = setup({ all: true });
+  t.set(workspace(), { id: "ws", stations: [{ id: "a" }] });
+  const shown = (station: string, scope = "ws") => {
+    const part: Topic = { topic: "stationPart", scope, station, part: "profiles" };
+    t.views.start(part);
+    const value = t.views.compute(part);
+    t.views.stop(part);
+    assert.ok(value && "ok" in value);
+    return value.ok;
+  };
+  for (const station of ["ws/a", "ws/", "ws/x/a", "ws/1"]) t.set(overview(station), overviewOf([], [profile("p")]));
+  assert.ok(Array.isArray(shown("ws/a")));
+  t.set(workspace(), { id: "ws", stations: [{ id: "b" }] });
+  assert.equal(shown("ws/a"), null);
+  t.set(workspace(), { id: "ws", stations: [{ id: "" }, { id: "x/a" }, { id: 1 }] });
+  t.set({ topic: "workspace", workspace: "ws/x" }, { id: "ws/x", stations: [{ id: "x/a" }] });
+  assert.ok(Array.isArray(shown("ws/")));
+  assert.ok(Array.isArray(shown("ws/x/a")));
+  assert.equal(shown("ws/x/a", "ws/x"), null);
+  assert.equal(shown("ws/1"), null);
+  assert.equal(shown("ws/a"), null);
+});
+
+test("newChat follows policy and profiles as the preferred pool changes", async () => {
+  const t = setup({ all: true, owners: ({ host, store, data }) => [new Choose({ store, data, now: () => host.nowMs(), agent: () => null })] });
+  const u = ui();
+  t.subscribe(1, { topic: "newChat", scope: "ws" });
+  await allUp(t, ["a", "b"]);
+  await t.read(u, 1);
+  assert.equal(u.value.autoStation, false);
+  t.set(overview("ws/b"), { ...busyOverview(20, false), schedulingEnforced: true });
+  await t.read(u, 1);
+  assert.deepEqual([u.value.autoStation, u.value.autoPoolCount], [true, 2]);
+  t.set(overview("ws/a"), overviewOf([], []));
+  await t.read(u, 1);
+  assert.deepEqual([u.value.autoPoolCount, u.value.station.id], [1, "b"]);
+  t.set(overview("ws/a"), busyOverview(20, false));
+  await t.read(u, 1);
+  assert.deepEqual([u.value.autoPoolCount, u.value.station.id], [2, "b"], "keep the current winner on a tie");
+  t.set(overview("ws/b"), busyOverview(20, false));
+  await t.read(u, 1);
+  assert.deepEqual([u.value.autoStation, u.value.autoPoolCount], [false, 0]);
+});
+
+test("stationPart watches just its listed link and follows it through reconnect and release", async () => {
+  const t = setup({ all: true });
+  const part: Topic = { topic: "stationPart", scope: "ws", station: "ws/a", part: "profiles" };
+  const a = link("ws/a");
+  const profiles = overview("ws/a");
+  const listed = { id: "ws", stations: [{ id: "b" }, { id: "a" }, { id: "a" }] };
+  const u = ui();
+  t.subscribe(1, part);
+  await t.read(u, 1);
+  assert.equal(u.messages, 0);
+  sameTopics(t.started(), [workspace()]);
+  t.set(workspace(), listed);
+  await t.read(u, 1);
+  sameTopics(t.started(), [a, profiles]);
+  assert.equal(t.store.watched(a), true);
+  assert.equal(t.store.inUse(link("ws/b")), false);
+  t.set(a, { state: "offline", message: "away" });
+  await t.read(u, 1);
+  assert.equal(t.store.watched(profiles), false);
+  t.set(a, { state: "online" });
+  await t.read(u, 1);
+  assert.equal(t.store.watched(profiles), true);
+  t.set(profiles, overviewOf([], [profile("p")]));
+  await t.read(u, 1);
+  assert.equal(u.value[0].id, "p");
+  t.set(a, { state: "connecting", last: "offline" });
+  await t.read(u, 1);
+  assert.equal(t.store.watched(profiles), false);
+  assert.equal(u.value[0].id, "p", "keep the held part while down");
+  t.set(a, { state: "online" });
+  await t.read(u, 1);
+  assert.equal(t.store.watched(profiles), true);
+  t.set(workspace(), { id: "ws", stations: [{ id: "b" }] });
+  await t.read(u, 1);
+  const afterRemoval = u.value;
+  assert.equal(afterRemoval, null);
+  assert.equal(t.store.inUse(a), false);
+  assert.equal(t.store.watched(profiles), false);
+  t.set(workspace(), listed);
+  await t.read(u, 1);
+  assert.equal(u.value[0].id, "p");
+  assert.equal(t.store.watched(a) && t.store.watched(profiles), true);
+  t.subscribe(2, part);
+  t.store.unsubscribe(1, 1);
+  await t.read(u, 2);
+  assert.equal(t.store.watched(a), true);
+  t.store.unsubscribe(1, 2);
+  // The view and then its sources each get their eviction grace.
+  await t.host.time.pass((EVICT_AFTER_MS * 5) / 2, 1000);
+  assert.equal(t.store.inUse(a), false);
+  sameTopics(t.stopped().filter((s) => s.topic === "link"), [a]);
+
+  const list = setup({ all: true });
+  list.set(workspace(), stations(list.nowS()));
+  list.subscribe(1, { topic: "stations", scope: "ws" });
+  await list.read(ui(), 1);
+  sameTopics(list.started().filter((s) => s.topic === "link"), ["a", "b", "c"].map((id) => link("ws/" + id)));
+});
+
+test("stationPart waits for a known offline link before watching the overview", async () => {
+  const t = setup({ all: true });
+  const a = link("ws/a");
+  const keep = t.store.watch(a, () => {});
+  t.set(a, { state: "offline", message: "away" });
+  t.subscribe(1, { topic: "stationPart", scope: "ws", station: "ws/a", part: "profiles" });
+  const u = ui();
+  await t.read(u, 1);
+  t.set(workspace(), stations(t.nowS()));
+  await t.read(u, 1);
+  keep.drop();
+  assert.equal(t.store.watched(a), true);
+  assert.equal(t.store.watched(overview("ws/a")), false);
+  t.set(a, { state: "online" });
+  await t.read(u, 1);
+  assert.equal(t.store.watched(overview("ws/a")), true);
+  sameTopics(t.started().filter((s) => s.topic === "link"), [a]);
+});
+
+test("an outline, its search and the chat resolve external messages in each agent's own threads", async () => {
+  const t = setup();
+  const u = ui();
+  const st = "ws/a";
+  const now = t.host.nowMs();
+  const agents = ["a", "b"].map((key) => fullSession(key, { connect: "ember" }));
+  const home = thread(7, ["a", "b"], now);
+  const source = (id: number, key: string, name: string) => ({ ...slackThread(id), channelName: name, sessions: [member(id, key, "ember")] });
+  const a = source(8, "a", "alpha");
+  const b = source(9, "b", "beta");
+  const other = { ...source(10, "a", "other"), threadTs: "2.0" };
+  t.subscribe(1, chatTopic(st, 7));
+  t.set(sessions(st), agents);
+  t.set(threads(st), [home, a, b, other]);
+  t.set(sessionOf(st, "a"), { session: agents[0], threads: [a, other], turns: [] });
+  t.set(sessionOf(st, "b"), { session: agents[1], threads: [b], turns: [] });
+  t.set(pageOf(st, 7), { first: 1, last: 1, entries: [{ ...entry(1, "start"), at: 1000 }], thread: null });
+  const heard = (to: string, at: number) => ({ kind: "user", at: "1970-01-01T00:00:02Z", text: `<message via="slack" thread="${to}" from="Lin (U9)" ts="${at}.0">needle ${at}</message>` });
+  t.data.putItems("transcript", st, "a", [[0, heard("C1/1.0", 2)], [1, heard("C1/2.0", 4)], [2, heard("C1/1.0", 5)]]);
+  t.data.putItems("transcript", st, "b", [[0, heard("C1/1.0", 3)]]);
+  await t.read(u, 1);
+  const names = (rows: J[]) => rows.map((r) => r.place.name);
+  const expected = ["#alpha", "#beta", "#other", "#alpha"];
+  assert.deepEqual(names([...u.value.elsewhere, ...u.value.messages.flatMap((m: J) => m.elsewhere ?? [])]), expected);
+  const found = (word: string) => t.views.outlineFound(st, 7, { words: [word], found: [], held: 1, of: 1, whole: true }).days.flatMap((d: J) => d.items);
+  assert.deepEqual(found("absent"), []);
+  const hits = found("needle");
+  assert.deepEqual(names(hits), expected);
+  const rows = () => t.views.outlineRows(st, 7, [], hits.map((r: J) => r.key)).rows;
+  const before = rows();
+  assert.deepEqual(names(before), expected);
+  assert.deepEqual(rows(), before);
+  t.set(threads(st), [home, { ...a, channelName: "renamed" }, b, other]);
+  assert.deepEqual(names(rows()), ["#renamed", "#beta", "#other", "#renamed"]);
+  assert.deepEqual(names(before), expected);
 });

@@ -18,6 +18,7 @@ test("an account deletes itself, its own workspaces with it; the last owner of a
     const invitation = ((await (await bob("GET", "/v1/me")).json()) as any).invitations[0];
     assert.equal((await bob("POST", `/v1/invitations/${invitation.id}/accept`)).status, 200);
     const solo = ((await (await bob("POST", "/v1/workspaces", { name: "Solo" })).json()) as any).id as string;
+    const solo2 = ((await (await bob("POST", "/v1/workspaces", { name: "Solo 2" })).json()) as any).id as string;
     await bob("POST", "/v1/feedback", { key: "k1", title: "broken", body: "it broke" });
 
     // alice is Home's only owner, and bob is in it.
@@ -28,7 +29,7 @@ test("an account deletes itself, its own workspaces with it; the last owner of a
 
     assert.deepEqual(await (await bob("DELETE", "/v1/me")).json(), { deleted: true });
     assert.equal((await bob("GET", "/v1/me")).status, 401, "bob's session ended");
-    assert.deepEqual(await names(), ["Home"], `bob's own workspace (${solo}) went with him`);
+    assert.deepEqual(await names(), ["Home"], `bob's own workspaces (${solo}, ${solo2}) went with him`);
     const members = ((await (await alice("GET", `/v1/workspaces/${home}`)).json()) as any).members as any[];
     assert.deepEqual(members.map((m) => m.email), ["alice@example.test"], "bob left Home");
 

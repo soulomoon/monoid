@@ -1,0 +1,193 @@
+import "station_sys"
+
+fn activity_manager(mem : MemFs, backend : ProcBackend) -> JobManager {
+  JobManager::new("/data", mem.to_port(), backend, "", fn(_ : String, _ : String) -> Unit {}, fn(_ : JobRecord) -> Unit {})
+}
+
+// The original list() order and predicates, deliberately independent of the indexes.
+fn check_activity(jm : JobManager) -> Unit {
+  check_job_catalog(jm)
+  let active = jm.active_remote_jobs()
+  let mut n = 0
+  let mut tasks = 0
+  let mut jobs = 0
+  let mut services = 0
+  for j in jm.list() {
+    if (j.state is Running || j.state is Queued) && j.session.starts_with("remote:") {
+      expect(n < active.length() && physical_equal(active[n], j), "active order and identity")
+      n += 1
+    }
+    if job_state_is_up(j.state) {
+      if j.id.starts_with("remote_") { tasks += 1 }
+      else if j.port.is_some() { services += 1 }
+      else { jobs += 1 }
+    }
+  }
+  expect(n == active.length() && jm.has_active_remote_jobs() == (n > 0), "active cardinality")
+  let c = jm.running_counts()
+  expect(c.remote_tasks == tasks && c.services == services && c.jobs == jobs && c.turns == 0, "up counts")
+}
+
+test "job activity tracks register, stop, exit, spawn failure, service restart and stale completions" {
+  let mem = MemFs::new(1000L)
+  let (backend, _, _, _) = make_test_backend()
+  let jm = activity_manager(mem, backend)
+  let req = JobStartRequest::{
+    session: "remote:w:p:s", id: Some("plain"), name: "task", command: "true", cwd: "/",
+    port: None, watch: false, queued: false, screen: false, small: false, pipe_stdio: false,
+  }
+  let start = fn(r : JobStartRequest) -> JobRecord {
+    match jm.start(r, 1000L) { Ok(j) => j; Err(e) => panic(e) }
+  }
+  let exit = fn(event : Int64) -> Unit {
+    let status = station_sys::ExitStatus::{ code: 0, signal: 0, signal_name: "" }
+    expect(jm.handle_sys_event(event, station_sys::SysEvent::ProcExit(status), 2000L), "exit")
+    check_activity(jm)
+  }
+  let event = jm.next_event_id
+  let task = start(req)
+  expect(physical_equal(task, start(req)), "duplicate start")
+  check_activity(jm)
+  jm.forget([task.id])
+  expect(jm.by_token(task.token) is Some(_), "live child kept")
+  let service = start(JobStartRequest::{ ..req, id: Some("svc"), port: Some(9000) })
+  let other = start(JobStartRequest::{ ..req, id: Some("remote_id_only"), session: "local" })
+  check_activity(jm)
+  expect(jm.stop(task.id, 1200L).is_ok() && task.state is Stopping, "stop")
+  check_activity(jm)
+  expect(jm.stop(task.id, 1201L).is_ok(), "repeat stop")
+  check_activity(jm)
+  exit(event)
+  exit(event + 1L)
+  expect(service.state is Queued, "backoff still a rig candidate")
+  let restart = jm.next_event_id
+  expect(jm.tick_restarts(100000L) == [service.id], "restart")
+  check_activity(jm)
+  exit(event + 2L)
+  expect(other.state is Exited, "normal exit")
+  exit(restart)
+  expect(jm.stop(service.id, 100001L).is_ok(), "end backoff")
+  check_activity(jm)
+  jm.forget([task.id, service.id, other.id])
+  expect(jm.activity.remote.links.length() == 0 && jm.by_token(task.token) is None, "forgotten")
+  let replacement = g5_job(task.id, JobState::Queued, None)
+  expect(jm.load_from_store(replacement), "reuse id")
+  jm.set_state(task, JobState::Running)
+  expect(task.state is Running && replacement.state is Queued, "stale completion only updates old record")
+  check_activity(jm)
+  let failed = activity_manager(mem, ProcBackend::{
+    ..backend,
+    spawn_proc: fn(_ : Int64, _ : station_sys::SpawnOptions) -> Result[station_sys::ChildProcess, String] { Err("spawn failed") },
+  })
+  expect(failed.start(req, 1100L).is_err(), "spawn failed")
+  check_activity(failed)
+  check_activity(jm)
+}
+
+test "job activity matches the catalog across store adoption, handover and disk relaunch" {
+  let mem = MemFs::new(1000L)
+  let (backend, _, _, alive) = make_test_backend()
+  let jm = activity_manager(mem, backend)
+  let service = JobRecord::{ ..g5_job("service", JobState::Exited, None), session: "local", port: Some(9001) }
+  let waiting = JobRecord::{ ..g5_job("waiting", JobState::Running, None), queued: true }
+  alive.set(501, true)
+  alive.set(502, true)
+  mem.put_file(jm.exit_file("ended"), "0")
+  for j in [
+    service, waiting, g5_job("live", JobState::Running, Some(501)),
+    g5_job("stopping", JobState::Stopping, Some(502)), g5_job("gone", JobState::Stopping, None),
+    g5_job("lost", JobState::Running, None), g5_job("ended", JobState::Running, None),
+    g5_job("finished", JobState::Exited, None),
+  ] {
+    expect(jm.adopt_from_store(j, 1000L) && !jm.adopt_from_store(j, 1000L), "adopt once")
+    check_activity(jm)
+    jm.persist_job(j)
+  }
+  expect(service.state is Queued && jm.active_remote_jobs().length() == 2, "queued service, two active tasks")
+  expect(jm.tick_restarts(1100L) == [service.id], "restart the local service before handover")
+  check_activity(jm)
+  jm.detach_all_for_handover()
+  check_activity(jm)
+  let next = activity_manager(mem, backend)
+  mem.put_file(next.state_file("db"), job_state_persist_json(g5_job("db", JobState::Running, None)))
+  mem.put_file(next.state_file("orphan"), job_state_persist_json(g5_job("orphan", JobState::Running, None)))
+  let report = next.relaunch(2000L, Some(fn(id : String) -> Result[Option[(String, Option[Int], Option[Int64])], String] {
+    if id == "db" { Ok(Some(("exited", Some(0), Some(1500L)))) } else { Ok(None) }
+  }))
+  expect(report.adopted.contains("live") && report.finished.contains("db") && report.finished.contains("orphan"), "adoption paths")
+  expect(next.active_remote_jobs().length() == 2, "live and waiting restored")
+  check_activity(next)
+  mem.put_file(next.exit_file("live"), "0")
+  expect(next.poll_followed(3000L).contains("live"), "adopted exit")
+  check_activity(next)
+  expect(next.stop(waiting.id, 3001L).is_ok() && !next.has_active_remote_jobs(), "last waiting task stopped")
+  check_activity(next)
+}
+
+test "job activity visits only active records after large remote histories, including reactivation" {
+  for n in [1250, 2500, 5000] {
+    let (backend, _, _, _) = make_test_backend()
+    let jm = activity_manager(MemFs::new(0L), backend)
+    for i in 0..<n {
+      let j = g5_job("old-" + i.to_string(), JobState::Running, None)
+      expect(jm.load_from_store(j), "register history")
+    }
+    // Leave the map at its historical high-water mark.
+    for j in jm.list() { jm.set_state(j, JobState::Exited) }
+    for count in [0, 1, 7] {
+      for i in jm.active_remote_jobs().length()..<count {
+        let j = g5_job("active-" + i.to_string(), if i == 0 { JobState::Running } else { JobState::Queued }, None)
+        expect(jm.load_from_store(j), "new active")
+        check_activity(jm)
+      }
+      expect(jm.list().length() == n + count && jm.active_remote_jobs().length() == count, "materialized records")
+      check_activity(jm)
+      for token in ["tok-old-0", "tok-active-0", "missing", ""] {
+        let mut found : Option[String] = None
+        for j in jm.list() { if token != "" && token == j.token { found = Some(j.id); break } }
+        let got = match jm.by_token(token) { Some(j) => Some(j.id); None => None }
+        expect(got == found, "indexed token agrees with newest-first scan")
+      }
+    }
+    let snapshot = jm.active_remote_jobs()
+    for j in snapshot {
+      for state in [JobState::Stopping, JobState::Stopped, JobState::Running, JobState::Queued] {
+        jm.set_state(j, state)
+        check_activity(jm)
+      }
+    }
+    for j in snapshot {
+      jm.forget([j.id, j.id])
+      check_activity(jm)
+    }
+    expect(!jm.has_active_remote_jobs(), "snapshot survives synchronous removals")
+  }
+}
+
+test "job catalog repeated relaunch still reports disk jobs without replacing registered records" {
+  let mem = MemFs::new(1000L)
+  let (backend, signals, spawns, alive) = make_test_backend()
+  let changes : Array[JobRecord] = []
+  let jm = JobManager::new("/data", mem.to_port(), backend, "", fn(_ : String, _ : String) -> Unit {}, fn(_ : JobRecord) -> Unit {})
+  jm.on_job_changed = fn(j : JobRecord) -> Unit { changes.push(j) }
+  for pid in [501, 502] {
+    alive.set(pid, true)
+    let j = g5_job(pid.to_string(), JobState::Running, Some(pid))
+    mem.put_file(jm.state_file(j.id), job_state_persist_json(j))
+  }
+  let first = jm.relaunch(2000L)
+  expect(first.adopted.length() == 2 && first.finished.length() == 0 && first.relaunched.length() == 0, "first report")
+  let registered = jm.list()
+  alive.remove(502)
+  let second = jm.relaunch(2200L, Some(fn(_ : String) -> Result[Option[(String, Option[Int], Option[Int64])], String] {
+    Ok(Some(("exited", Some(0), Some(2100L))))
+  }))
+  expect(second.adopted == ["501"] && second.finished == ["502"] && second.relaunched.length() == 0, "disk report")
+  expect(changes.length() == 1 && changes[0].id == "502" && changes[0].state is Exited, "terminal disk object")
+  let current = jm.list()
+  expect(current.length() == 2 && jm.running_counts().jobs == 2, "two original running jobs")
+  for i in 0..<current.length() {
+    expect(physical_equal(current[i], registered[i]) && current[i].state is Running && !physical_equal(current[i], changes[0]), "catalog unchanged")
+  }
+  expect(signals.length() == 0 && spawns.length() == 0, "fake probes only")
+}

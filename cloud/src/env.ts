@@ -67,8 +67,11 @@ export interface Env {
   /** This cloud's own relay; defaults to PUBLIC_ORIGIN (whose /relay is the relay: relay-worker.ts). The others are the
    * cloud's list (relay-registry.ts), its operator's, never a var. */
   RELAY_URL?: string;
-  L4ES_DEFAULT_URL?: string;
-  L4ES_ALLOWED_ORIGINS?: string;
+  /** The L4ES service workspaces connect their compute from (l4es.ts): its OAuth issuer, https://l4es.afk.surf by default. */
+  L4ES_ORIGIN?: string;
+  /** Monoid's OAuth client there, a confidential one (l4es.ts): its id and secret, secrets a deploy gives (deploy.py `l4es`). */
+  L4ES_CLIENT_ID?: string;
+  L4ES_CLIENT_SECRET?: string;
   /** "globalping": the relays are probed from China's networks every half hour (probes.ts). */
   RELAY_PROBES?: string;
   /** How loaded the relays are, for the console (relay-load.ts). */
@@ -125,6 +128,8 @@ export interface Env {
   ACCESS_AUD?: string;
   /** Ed25519 private JWK (JSON) that signs station grants. */
   GRANT_SIGNING_JWK: string;
+  /** Optional 32-byte base64url FIPS 204 ML-DSA-87 seed published alongside GRANT_SIGNING_JWK for PQ offline credentials & relay tokens. */
+  GRANT_MLDSA87_SEED?: string;
   /** The Google Cloud service account (its JSON) that writes traces and logs to its project (tracing.ts); without it nothing is sent. */
   GCP_TELEMETRY?: string;
   /** still.fail cloud's VAPID key for Web Push (webpush.ts): the P-256 public point and private scalar, base64url. Without them there is no Web Push. */

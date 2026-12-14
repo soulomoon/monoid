@@ -1,0 +1,353 @@
+import "base_codec"
+import "host_connects"
+import "host_upkeep"
+
+// Telegram bot connects' routes (`station/src/api/routes/telegram.ts`): a token checked against Telegram, a connect made
+// of it with a pairing code for its maker, pairing codes, users unbound and a bot's new token. They ask Telegram, so
+// they run on the sessions actor's wait pool with the other connect routes (connects_calls.pion).
+
+fn tg_digit(c : Int) -> Bool { c >= 48 && c <= 57 }
+
+fn tg_token_char(c : Int) -> Bool { tg_digit(c) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45 }
+
+/// `^\d{5,20}:[A-Za-z0-9_-]{30,64}$` (client.ts `TOKEN_RE`).
+fn tg_token_shape(t : String) -> Bool {
+  let n = t.length()
+  let mut i = 0
+  while i < n && tg_digit(t.code_unit_at(i)) { i = i + 1 }
+  if i < 5 || i > 20 || i >= n || t.code_unit_at(i) != 58 { return false }
+  let rest = n - i - 1
+  if rest < 30 || rest > 64 { return false }
+  let mut k = i + 1
+  while k < n {
+    if !tg_token_char(t.code_unit_at(k)) { return false }
+    k = k + 1
+  }
+  true
+}
+
+fn tg_scalar(j : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(j, key) {
+    Some(Str(s)) => s
+    Some(Num(n, repr)) => if repr != "" { repr } else { n.to_int64().to_string() }
+    _ => ""
+  }
+}
+
+struct TgLooked {
+  me : base_codec::Json
+  webhook : String
+}
+
+/// Who a token's bot is, and its webhook's address ("" for none); what a person is told where Telegram refuses it.
+fn telegram_looked(asker : Asker, token : String) -> Result[TgLooked, Refusal] {
+  if !tg_token_shape(token) { return Err(refusal(400, asker.tr("station.telegram.badToken", []))) }
+  let me = match host_connects::tg_api(token, "getMe", base_codec::json_obj([])) {
+    Ok(m) => m
+    Err(e) => return Err(if e.status == 401 || e.status == 404 { refusal(400, asker.tr("station.telegram.badToken", [])) } else { refusal(502, e.text()) })
+  }
+  let info = match host_connects::tg_api(token, "getWebhookInfo", base_codec::json_obj([])) {
+    Ok(i) => i
+    Err(e) => return Err(refusal(502, e.text()))
+  }
+  Ok(TgLooked::{ me: me, webhook: field(info, "url") })
+}
+
+fn telegram_identity(me : base_codec::Json) -> base_codec::Json {
+  base_codec::json_obj([
+    ("botId", base_codec::json_str(tg_scalar(me, "id"))),
+    ("username", base_codec::json_str(field(me, "username"))),
+    ("botName", base_codec::json_str(field(me, "first_name"))),
+    ("canJoinGroups", base_codec::json_bool(prop(me, "can_join_groups") is Bool(true))),
+    ("readsAllGroupMessages", base_codec::json_bool(prop(me, "can_read_all_group_messages") is Bool(true))),
+  ])
+}
+
+fn tg_verify_answer(identity : base_codec::Json, webhook : base_codec::Json, errors : Array[String]) -> Answered {
+  let es : Array[base_codec::Json] = []
+  for e in errors { es.push(base_codec::json_str(e)) }
+  route_answer(base_codec::json_obj([("identity", identity), ("webhook", webhook), ("errors", base_codec::json_arr(es))]), "", false)
+}
+
+// POST /telegram/verify
+fn telegram_verify(w : World, asker : Asker, input : base_codec::Json) -> Result[Answered, Refusal] {
+  let _ = w
+  let token = trimmed(input, "botToken")
+  match telegram_looked(asker, token) {
+    Ok(l) => Ok(tg_verify_answer(telegram_identity(l.me), if l.webhook == "" { base_codec::json_null() } else { base_codec::json_str(l.webhook) }, []))
+    Err(r) => Ok(tg_verify_answer(base_codec::json_null(), base_codec::json_null(), [r.words]))
+  }
+}
+
+fn tg_existing(asker : Asker, cfg : base_codec::Json, id : String) -> Result[base_codec::Json, Refusal] {
+  for c in connects_of(cfg) {
+    if field(c, "id") == id && field(c, "kind") == "telegram" && asker.sees(c) { return Ok(c) }
+  }
+  Err(refusal(404, "unknown connect " + id))
+}
+
+fn tg_moving(moving : Bool, id : String) -> Result[Unit, Refusal] {
+  if moving { return Err(refusal(409, "connect " + id + " is moving to another station: edit it once it is there")) }
+  Ok(())
+}
+
+fn tg_busy(w : World, data : String, id : String) -> Result[Unit, Refusal] {
+  tg_moving(host_upkeep::connect_busy(w, data, id), id)
+}
+
+// A bot one Bot API reader serves: another workspace of this station connected it already, and two would read the same
+// updates. Said without naming that workspace, its connect or its people (the asker may not see them).
+fn tg_bot_in_use(asker : Asker, cfg : base_codec::Json, bot_id : String) -> Result[Unit, Refusal] {
+  for c in connects_of(cfg) {
+    if field(c, "kind") == "telegram" && field(prop(c, "telegram"), "botId") == bot_id && !asker.sees(c) {
+      return Err(refusal(409, asker.tr("station.telegram.botInUse", [])))
+    }
+  }
+  Ok(())
+}
+
+// The connect this workspace has for a bot ("" for none).
+fn tg_own_bot_connect(asker : Asker, cfg : base_codec::Json, bot_id : String) -> String {
+  for c in connects_of(cfg) {
+    if field(c, "kind") == "telegram" && field(prop(c, "telegram"), "botId") == bot_id && asker.sees(c) { return field(c, "id") }
+  }
+  ""
+}
+
+// What a create checks on the config where it is written, after every wait (`putConnect`'s guard in telegram.ts): this
+// workspace has the bot's connect now (its id is noted in `reused` and nothing is written: the create becomes that
+// connect's reuse), or another workspace has the bot.
+fn tg_create_guard(asker : Asker, cfg : base_codec::Json, bot_id : String, reused : Array[String]) -> Result[Unit, Refusal] {
+  let same = tg_own_bot_connect(asker, cfg, bot_id)
+  if same != "" {
+    reused.push(same)
+    return Err(refusal(409, "connect " + same + " has this bot already"))
+  }
+  tg_bot_in_use(asker, cfg, bot_id)
+}
+
+// The connect this workspace has for the bot, with a new code (as a pairing asked for it: a connect moving is not
+// paired, and one with all its people takes no more).
+fn tg_reuse(w : World, data : String, asker : Asker, c : base_codec::Json) -> Result[Answered, Refusal] {
+  tg_busy(w, data, field(c, "id"))?
+  if tg_connect_full(c) { return Err(refusal(400, asker.tr("station.telegram.tooManyUsers", []))) }
+  let p = telegram_pairing_start(w, data, field(c, "id"), asker)?
+  Ok(Answered::{ body: base_codec::json_obj([("id", base_codec::json_str(field(c, "id"))), ("pairing", p)]), overview: "overview", changed: false, reconnect: "", clear_binding: "" })
+}
+
+fn tg_pair_answer(pairing : base_codec::Json) -> Answered {
+  route_answer(pairing, "overview", false)
+}
+
+// POST /telegram/connects: a connect of a token (once for each bot), with a pairing code for its maker.
+fn telegram_create(w : World, job : MemberConnects, asker : Asker, call : ConnectsCall, input : base_codec::Json) -> Result[Answered, Refusal] {
+  let _ = call
+  let data = job.data
+  let given = prop(input, "telegram")
+  let token = trimmed(given, "botToken")
+  let l = telegram_looked(asker, token)?
+  let bot_id = tg_scalar(l.me, "id")
+  let ws = if asker.viewer.workspace != "" { asker.viewer.workspace } else { asker.home }
+  let pair = fn(id : String) -> Result[base_codec::Json, Refusal] { telegram_pairing_start(w, data, id, asker) }
+  let cfg = base_codec::json_obj(read_config_obj(w, data))
+  // A bot already connected here: that connect (a second request, or one whose answer was lost), with a new code.
+  for c in connects_of(cfg) {
+    if field(c, "kind") == "telegram" && field(prop(c, "telegram"), "botId") == bot_id && asker.sees(c) {
+      return tg_reuse(w, data, asker, c)
+    }
+  }
+  tg_bot_in_use(asker, cfg, bot_id)?
+  let held = held_by(job.plane, ws, "telegram", base_codec::json_obj([("botId", base_codec::json_str(bot_id))]))
+  if held != "" { return Err(refusal(409, asker.tr("station.connect.heldElsewhere", [("station", held)]))) }
+  if l.webhook != "" {
+    if !(prop(given, "takeOverWebhook") is Bool(true)) { return Err(refusal(409, asker.tr("station.telegram.webhookSet", [("url", l.webhook)]))) }
+    match host_connects::tg_api(token, "deleteWebhook", base_codec::json_obj([("drop_pending_updates", base_codec::json_bool(false))])) {
+      Ok(_) => ()
+      Err(e) => return Err(refusal(502, e.text()))
+    }
+  }
+  let username = field(l.me, "username")
+  let name = field(l.me, "first_name")
+  let id = free_id_of(w, data, if username != "" { username } else { name }, "telegram")
+  let fields = base_codec::json_obj([
+    ("botToken", base_codec::json_str(token)),
+    ("botId", base_codec::json_str(bot_id)),
+    ("username", base_codec::json_str(username)),
+    ("botName", base_codec::json_str(name)),
+    ("users", base_codec::json_arr([])),
+  ])
+  // (checked again where it is written: Telegram and the webhook were asked meanwhile)
+  let reused : Array[String] = []
+  match add_connect_held_guarded(w, job, asker, id, with_input(input, "telegram", fields), fn(doc : Array[(String, base_codec::Json)]) -> Result[Unit, Refusal] { tg_create_guard(asker, base_codec::json_obj(doc), bot_id, reused) }) {
+    Ok(_) => ()
+    Err(r) => {
+      // (this workspace connected the bot meanwhile, a second request of the same person: that connect is reused, nothing was written)
+      if reused.length() == 0 { return Err(r) }
+      let now = base_codec::json_obj(read_config_obj(w, data))
+      return match tg_existing(asker, now, reused[0]) {
+        Ok(c) => tg_reuse(w, data, asker, c)
+        Err(gone) => Err(gone)
+      }
+    }
+  }
+  let p = pair(id)?
+  Ok(Answered::{ body: base_codec::json_obj([("id", base_codec::json_str(id)), ("pairing", p)]), overview: "overview", changed: true, reconnect: "", clear_binding: "" })
+}
+
+/// Whether the connect has as many people as one takes (`MAX_USERS`): no code is made for it.
+fn tg_connect_full(c : base_codec::Json) -> Bool {
+  match prop(prop(c, "telegram"), "users") { Arr(xs) => xs.length() >= TG_MAX_USERS; _ => false }
+}
+
+// POST /telegram/connects/:id/pairings
+fn telegram_pair(w : World, job : MemberConnects, asker : Asker, call : ConnectsCall, id : String) -> Result[Answered, Refusal] {
+  let _ = call
+  let cfg = base_codec::json_obj(read_config_obj(w, job.data))
+  let _ = asker.mine(connects_of(cfg), id)?
+  tg_busy(w, job.data, id)?
+  let c = tg_existing(asker, cfg, id)?
+  if tg_connect_full(c) { return Err(refusal(400, asker.tr("station.telegram.tooManyUsers", []))) }
+  Ok(tg_pair_answer(telegram_pairing_start(w, job.data, id, asker)?))
+}
+
+// DELETE /telegram/connects/:id/pairings
+fn telegram_unpair(w : World, job : MemberConnects, asker : Asker, call : ConnectsCall, id : String) -> Result[Answered, Refusal] {
+  let _ = call
+  let cfg = base_codec::json_obj(read_config_obj(w, job.data))
+  let _ = asker.mine(connects_of(cfg), id)?
+  let _ = tg_existing(asker, cfg, id)?
+  let mut mine_there = false
+  for p in host_connects::telegram_pairings(job.data, clock_now_ms(w)) {
+    if p.connect == id && p.by == asker.id() { mine_there = true }
+  }
+  if !mine_there || !host_connects::telegram_remove_pairings(job.data, id, Some(asker.id()), None) {
+    return Err(refusal(404, asker.tr("station.telegram.pairingNotFound", [])))
+  }
+  Ok(route_answer(base_codec::json_null(), "*", false))
+}
+
+// DELETE /telegram/connects/:id/users/:user
+fn telegram_unbind(w : World, job : MemberConnects, asker : Asker, call : ConnectsCall, id : String, user : String) -> Result[Answered, Refusal] {
+  let _ = call
+  let cfg = base_codec::json_obj(read_config_obj(w, job.data))
+  let _ = asker.mine(connects_of(cfg), id)?
+  tg_busy(w, job.data, id)?
+  let _ = tg_existing(asker, cfg, id)?
+  edit_config(w, job.data, fn(doc : Array[(String, base_codec::Json)]) -> Result[Bool, Refusal] {
+    let list : Array[base_codec::Json] = []
+    for e in connects_of(base_codec::json_obj(doc)) {
+      if field(e, "id") == id && field(e, "kind") == "telegram" {
+        let own = prop(e, "telegram")
+        let users : Array[base_codec::Json] = match prop(own, "users") { Arr(xs) => xs; _ => [] }
+        let kept : Array[base_codec::Json] = []
+        for u in users { if field(u, "id") != user { kept.push(u) } }
+        if kept.length() == users.length() { return Err(refusal(404, "unknown Telegram user " + user)) }
+        list.push(with_key(e, "telegram", with_key(own, "users", base_codec::json_arr(kept))))
+      } else {
+        list.push(e)
+      }
+    }
+    base_codec::json_obj_set(doc, "connects", base_codec::json_arr(list))
+    Ok(true)
+  })?
+  Ok(route_answer(base_codec::json_null(), "*", true))
+}
+
+// What a new token is checked against where it is written, on the config as it is then: the connect is still there
+// (404) and still the bot the token was checked against (400, `otherBot`).
+fn tg_token_target(asker : Asker, cfg : base_codec::Json, id : String, bot_id : String, username : String) -> Result[Unit, Refusal] {
+  let c = tg_existing(asker, cfg, id)?
+  if bot_id != field(prop(c, "telegram"), "botId") {
+    return Err(refusal(400, asker.tr("station.telegram.otherBot", [("username", username)])))
+  }
+  Ok(())
+}
+
+// PUT /telegram/connects/:id/token: the same bot's new token.
+fn telegram_set_token(w : World, job : MemberConnects, asker : Asker, call : ConnectsCall, id : String, input : base_codec::Json) -> Result[Answered, Refusal] {
+  let _ = call
+  let cfg = base_codec::json_obj(read_config_obj(w, job.data))
+  let _ = asker.mine(connects_of(cfg), id)?
+  tg_busy(w, job.data, id)?
+  let had = tg_existing(asker, cfg, id)?
+  let token = trimmed(input, "botToken")
+  let l = telegram_looked(asker, token)?
+  if tg_scalar(l.me, "id") != field(prop(had, "telegram"), "botId") {
+    return Err(refusal(400, asker.tr("station.telegram.otherBot", [("username", field(l.me, "username"))])))
+  }
+  let me = l.me
+  edit_config(w, job.data, fn(doc : Array[(String, base_codec::Json)]) -> Result[Bool, Refusal] {
+    // (a move may have begun, the connect gone or become another bot's while Telegram was asked)
+    tg_busy(w, job.data, id)?
+    tg_token_target(asker, base_codec::json_obj(doc), id, tg_scalar(me, "id"), field(me, "username"))?
+    let list : Array[base_codec::Json] = []
+    for c in connects_of(base_codec::json_obj(doc)) {
+      if field(c, "id") == id {
+        let own = prop(c, "telegram")
+        let username = if field(me, "username") != "" { field(me, "username") } else { field(own, "username") }
+        let name = if field(me, "first_name") != "" { field(me, "first_name") } else { field(own, "botName") }
+        list.push(with_key(c, "telegram", with_key(with_key(with_key(own, "botToken", base_codec::json_str(token)), "username", base_codec::json_str(username)), "botName", base_codec::json_str(name))))
+      } else {
+        list.push(c)
+      }
+    }
+    base_codec::json_obj_set(doc, "connects", base_codec::json_arr(list))
+    Ok(true)
+  })?
+  Ok(route_answer(base_codec::json_null(), "*", true))
+}
+
+// The part of `PUT /connects/:id` that is a Telegram connect's (`telegramEntry`): its bot, token and users are read-only
+// there (a token changes by `/telegram/connects/:id/token`, users by pairing and unbinding). A connect is made by
+// `/telegram/connects`, which is the only way to a new one (`telegram_put_new_refused`).
+fn telegram_entry(given : base_codec::Json, had : base_codec::Json) -> Result[Option[base_codec::Json], Refusal] {
+  if had is Null {
+    return Ok(if is_obj(given) { Some(given) } else { None })
+  }
+  for key in ["botToken", "botId", "username"] {
+    match base_codec::json_get(given, key) {
+      Some(v) => {
+        let had_v = match prop(had, key) { Str(s) => Some(s.trim()); _ => None }
+        let same = match (v, had_v) { (Str(a), Some(b)) => a.trim() == b; _ => false }
+        if !same { return Err(refusal(400, "Telegram " + key + " cannot be edited directly")) }
+      }
+      None => ()
+    }
+  }
+  match base_codec::json_get(given, "users") {
+    Some(users) => {
+      let ids = fn(v : base_codec::Json) -> String {
+        let out : Array[String] = []
+        match v { Arr(xs) => { for u in xs { out.push(field(u, "id")) } }; _ => () }
+        out.sort()
+        out.join(",")
+      }
+      if ids(users) != ids(prop(had, "users")) { return Err(refusal(400, "Telegram users cannot be edited directly; pair or unbind them")) }
+    }
+    None => ()
+  }
+  Ok(Some(had))
+}
+
+// `PUT /connects/:id` for a Telegram connect that is not there (the generic route is no way to make one).
+fn telegram_put_new_refused(cfg : base_codec::Json, id : String, input : base_codec::Json) -> Result[Unit, Refusal] {
+  if field(input, "kind") != "telegram" { return Ok(()) }
+  for c in connects_of(cfg) { if field(c, "id") == id { return Ok(()) } }
+  if is_obj(prop(input, "telegram")) { return Err(refusal(400, "Telegram connects are added through the Telegram setup, not by editing a connect")) }
+  Ok(())
+}
+
+/// A local edit of a Telegram connect that names its bot, token or users otherwise than they are (the local door patches
+/// only the parts it knows, so it asks `telegram_entry` first): why it is refused, none if it is not.
+fn telegram_edit_refused(cfg : Array[(String, base_codec::Json)], id : String, input : base_codec::Json) -> Option[String] {
+  if !is_obj(prop(input, "telegram")) { return None }
+  for c in connects_of(base_codec::json_obj(cfg)) {
+    if field(c, "id") == id && field(c, "kind") == "telegram" {
+      match telegram_entry(prop(input, "telegram"), prop(c, "telegram")) {
+        Err(r) => return Some(r.words)
+        Ok(_) => ()
+      }
+    }
+  }
+  None
+}

@@ -115,22 +115,7 @@ pub fn ClientCore::chat_sub_resolved_target(self : ClientCore, id : Int64) -> Op
 /// Whether any active `chat` subscription currently resolves to `(station, thread)`
 /// (fail-open if an active subscription on `station` has not yet resolved to a concrete thread).
 pub fn ClientCore::has_open_chat_sub_for_thread(self : ClientCore, station : String, thread : Int) -> Bool {
-  let ks = self.chat_sub_targets.keys()
-  for i in 0..<ks.length() {
-    match self.chat_sub_targets.get(ks[i]) {
-      Some((res_st, Some(res_th))) => if res_st == station && res_th == thread { return true }
-      Some((res_st, None)) => if res_st == station { return true }
-      None => ()
-    }
-  }
-  let sks = self.chat_sub_snapshots.keys()
-  for i in 0..<sks.length() {
-    match self.chat_sub_snapshots.get(sks[i]) {
-      Some(snap) => if snap.station == station && (snap.thread == Some(thread) || snap.thread.is_none()) { return true }
-      None => ()
-    }
-  }
-  false
+  self.chat_sub_targets.counts.open(station, thread) || self.snapshot_counts.open(station, thread)
 }
 
 /// Snapshot `rows` (`chat.window`) once when a `chat` subscription opens and reuse it for every
@@ -155,6 +140,7 @@ fn ClientCore::chat_sub_window(
         weighted: wanted > 0,
       }
       self.chat_sub_snapshots.set(id, snap)
+      self.snapshot_counts.adjust(station, thread, session, 1)
       snap
     }
   }
@@ -171,36 +157,14 @@ pub fn ClientCore::chat_sub_window_rows_for(
 }
 
 fn ClientCore::prune_unused_failed_chat_peeks(self : ClientCore, ignore_sid : Option[Int64] = None) -> Unit {
-  let active_keys : Map[String, Bool] = Map::new()
-  let subs = self.router.active_subs_snapshot()
-  for i in 0..<subs.length() {
-    let (sid, topic) = subs[i]
-    match ignore_sid {
-      Some(skip) => if sid == skip { continue }
-      None => ()
-    }
-    if topic.name != "chatPeek" {
-      continue
-    }
-    let st = match topic.param("station") {
-      Some(base_codec::Json::Str(s)) => if s.length() > 0 { s } else { self.station }
-      _ => self.station
-    }
-    let sess = match topic.param("session") {
-      Some(base_codec::Json::Str(s)) => s
-      _ => ""
-    }
-    if sess.length() > 0 {
-      let (fst, fsess) = self.resolve_chat_peek_target(st, sess)
-      active_keys.set(chat_peek_slot_key(fst, fsess), true)
-    }
-  }
-  let ks = self.chat_peeks.slots.keys()
-  for i in 0..<ks.length() {
-    if active_keys.get(ks[i]).is_none() {
-      match self.chat_peeks.slots.get(ks[i]) {
-        Some(slot) => self.chat_peeks.drop_failed(slot.station, slot.key)
-        None => ()
+  // Above capacity touch_lru evicted every failure. Below it, walk
+  // the bounded LRU itself: drop_failed removes only the slot, and the
+  // slot table may still have room for a previous burst of loads.
+  if self.chat_peeks.slots.length() == 0 || self.chat_peeks.slots.length() > CHAT_PEEK_CAPACITY { return }
+  for key in self.chat_peeks.lru_keys() {
+    if self.chat_peeks.slots.get(key) is Some(slot) && slot.state is ChatPeekState::Failed(_, _) {
+      if slot.key == "" || !self.peek_destination_held(slot.station, slot.key, ignore_sid) {
+        self.chat_peeks.drop_failed(slot.station, slot.key)
       }
     }
   }
@@ -216,49 +180,29 @@ pub fn ClientCore::close_chat_sub_snapshot(self : ClientCore, id : Int64) -> Uni
 /// The `chat_windows` keys a `chat` topic names as its page told them (`chat.window`'s): its station's (else this
 /// core's) thread and session.
 fn ClientCore::chat_window_keys_of(self : ClientCore, topic : protocol::Topic) -> Array[String] {
-  let out : Array[String] = []
-  if topic.name != "chat" {
-    return out
-  }
-  let st = match topic.param("station") {
-    Some(base_codec::Json::Str(s)) => if s.length() > 0 { s } else { self.station }
-    _ => self.station
-  }
-  match topic.param("thread") {
-    Some(base_codec::Json::Num(n, _)) => out.push(st + ":t:" + n.to_int().to_string())
-    _ => ()
-  }
-  match topic.param("session") {
-    Some(base_codec::Json::Str(sk)) => if sk.length() > 0 { out.push(st + ":s:" + sk) }
-    _ => ()
-  }
-  out
+  if topic.name != "chat" { return [] }
+  let raw = topic_text(topic, "station")
+  window_keys(topic, if raw == "" { self.station } else { raw })
 }
 
-/// Whether a `chat` subscription still held, the router's or `core_runtime`'s own, names chat window `key`
-/// (`views.ts` `stop`: let go of only once none does).
 fn ClientCore::chat_window_in_use(self : ClientCore, key : String) -> Bool {
-  let subs = self.router.active_subs_snapshot()
-  for i in 0..<subs.length() {
-    if self.chat_window_keys_of(subs[i].1).contains(key) {
-      return true
-    }
-  }
-  for id in self.runtime_chats.keys() {
-    match self.runtime_chats.get(id) {
-      Some(t) => if self.chat_window_keys_of(t).contains(key) { return true }
-      None => ()
-    }
-  }
-  false
+  self.holders.windows.contains(key) ||
+  (key.starts_with(self.station) && self.holders.defaults.contains(key.slice(self.station.length(), key.length())))
 }
 
-/// `core_runtime`'s own subscription `id` holds `topic` now (none: let go of); only a `chat` topic is kept.
+/// Mirror the runtime's topics at set/remove. A waiting chat already
+/// holds its windows even though it has no snapshot yet.
 pub fn ClientCore::runtime_chat_held(self : ClientCore, id : Int64, topic : Option[protocol::Topic]) -> Unit {
+  let was = self.runtime_holders.get(id)
+  let held = was is Some(old) && old.name == "chat"
+  let holds = topic is Some(now) && now.name == "chat"
+  if held != holds { self.chat_sub_targets.hold(id, holds) }
   match topic {
-    Some(t) => if t.name == "chat" { self.runtime_chats.set(id, t) } else { self.runtime_chats.remove(id) }
-    None => self.runtime_chats.remove(id)
+    Some(t) => self.runtime_holders.set(id, t)
+    None => self.runtime_holders.remove(id)
   }
+  if topic.is_some() { self.holders.runtime_order.append(id) } else { self.holders.runtime_order.drop(id) }
+  self.holders.change(self.holders.runtime, id, was, topic)
 }
 
 /// A `chat` subscription let go of (`Unsubscribe`, `drop_router_sub`): the windows its page told for it let go of where
@@ -305,28 +249,14 @@ pub fn ClientCore::drop_chat_sub_snapshot(self : ClientCore, id : Int64) -> Unit
     }
     Some(snap) => {
       self.chat_sub_snapshots.remove(id)
-      let rem_ids = self.chat_sub_snapshots.keys()
+      self.snapshot_counts.adjust(snap.station, snap.thread, snap.session, -1)
       match snap.thread {
         Some(th) => {
-          let mut in_use = false
-          for i in 0..<rem_ids.length() {
-            match self.chat_sub_snapshots.get(rem_ids[i]) {
-              Some(other) => {
-                if other.station == snap.station {
-                  match other.thread {
-                    Some(oth) => if oth == th { in_use = true }
-                    None => ()
-                  }
-                }
-              }
-              None => ()
-            }
-          }
-          if !in_use {
+          if !self.snapshot_counts.threads.contains(chat_page_key(snap.station, th)) {
             if !self.chat_window_in_use(snap.station + ":t:" + th.to_string()) {
               self.chat_windows.remove(snap.station + ":t:" + th.to_string())
             }
-            self.chat_pages.remove(chat_page_key(snap.station, th))
+            self.chat_page_let_go(snap.station, th)
             self.close_chat_open_slot(snap.station, th)
           }
         }
@@ -334,21 +264,7 @@ pub fn ClientCore::drop_chat_sub_snapshot(self : ClientCore, id : Int64) -> Unit
       }
       match snap.session {
         Some(sk) => if sk.length() > 0 {
-          let mut in_use = false
-          for i in 0..<rem_ids.length() {
-            match self.chat_sub_snapshots.get(rem_ids[i]) {
-              Some(other) => {
-                if other.station == snap.station {
-                  match other.session {
-                    Some(osk) => if osk == sk { in_use = true }
-                    None => ()
-                  }
-                }
-              }
-              None => ()
-            }
-          }
-          if !in_use && !self.chat_window_in_use(snap.station + ":s:" + sk) {
+          if !self.snapshot_counts.has_session(snap.station, sk) && !self.chat_window_in_use(snap.station + ":s:" + sk) {
             self.chat_windows.remove(snap.station + ":s:" + sk)
           }
         }
@@ -548,6 +464,13 @@ pub fn ClientCore::set_cloud_origin(self : ClientCore, origin : String) -> Unit 
   if origin.length() > 0 {
     self.cloud_origin = origin
     self.local_outbox.origin = origin
+    self.events.shared_origin = origin
+    for st in self.extra_events.keys() {
+      match self.extra_events.get(st) {
+        Some(ev) => ev.shared_origin = origin
+        None => ()
+      }
+    }
   }
 }
 
@@ -557,8 +480,9 @@ fn ClientCore::confirmed_station_briefs(
   key_prefix : String = "chats:",
   is_online : Option[(String) -> Bool] = None,
   lang : Option[String] = None,
+  incomplete : () -> Unit = fn() { },
 ) -> Array[views::StationBrief] {
-  let raw_briefs = self.station_briefs_for_scope(ws_scope, is_online=is_online, lang=lang)
+  let raw_briefs = self.station_briefs_for_scope(ws_scope, is_online=is_online, lang=lang, incomplete=incomplete)
   let out : Array[views::StationBrief] = []
   for i in 0..<raw_briefs.length() {
     let addr = if raw_briefs[i].address.length() > 0 { raw_briefs[i].address } else { raw_briefs[i].id }

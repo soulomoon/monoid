@@ -112,7 +112,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 prof=$(/usr/bin/basename "\${CLAUDE_CONFIG_DIR:-none}")
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
 tok="$STILLFAIL_MCP_TOKEN"
 say() { printf '%s\\n' "$1"; }
 while IFS= read -r line; do

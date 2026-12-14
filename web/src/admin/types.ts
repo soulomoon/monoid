@@ -1,7 +1,7 @@
-// What the core gives the console's pages (client/core-ts/src/views/admin.ts, admin-relays.ts), as they draw it.
+// What the console's pages read (views/admin.ts, admin-relays.ts), as they draw it.
 import type { Stamp } from "../api.ts";
 import type { Presence, Tone } from "../ui.tsx";
-import type { FeedbackStatus } from "../cloud/api.ts";
+import type { FeedbackStatus } from "../../../cloud/src/types.ts";
 
 export type List = "users" | "workspaces" | "invite-codes" | "feedback" | "audit" | "keys";
 export type Timed = { time?: Record<string, Stamp> };

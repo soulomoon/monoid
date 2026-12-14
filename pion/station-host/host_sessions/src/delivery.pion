@@ -17,7 +17,7 @@ fn recipients(db : sql_db::Db, thread : base_codec::Json, workspace : Option[bas
   let members = db.all("SELECT s.key,s.ws,s.archived_by FROM thread_sessions m JOIN sessions s ON s.key=m.session WHERE m.thread=?1 AND m.left_at IS NULL",[thread])?
   let keys : Array[String] = []
   for member in members {
-    if text_column(member,"archived_by") == "manual" { return Err(reject("that chat was archived by hand")) }
+    if text_column(member,"archived_by") == "manual" { return Err(reject(ARCHIVED_BY_HAND_WORDS)) }
     match workspace {
       Some(ws) => if base_codec::json_stringify(ws) != base_codec::json_stringify(sql_db::row_val(member,"ws")) { return Err(reject("unknown chat")) }
       None => ()
@@ -28,39 +28,10 @@ fn recipients(db : sql_db::Db, thread : base_codec::Json, workspace : Option[bas
   Ok(keys)
 }
 
-fn person_thread_entry_json(thread : Int64, n : Int64, ts : String, author : String, text : String, files : Option[String], at : Int64, quotes~ : Option[String] = None) -> base_codec::Json {
-  let attachments = match files {
-    Some(raw) => match base_codec::json_parse(raw) {
-      Ok(Arr(items)) => base_codec::json_arr(items)
-      _ => base_codec::json_arr([])
-    }
-    None => base_codec::json_arr([])
-  }
-  let quote_items = match quotes {
-    Some(raw) => match base_codec::json_parse(raw) {
-      Ok(Arr(items)) => base_codec::json_arr(items)
-      _ => base_codec::json_arr([])
-    }
-    None => base_codec::json_arr([])
-  }
-  base_codec::json_obj([
-    ("thread", sql_db::int64_to_json(thread)),
-    ("n", sql_db::int64_to_json(n)),
-    ("kind", base_codec::json_str("message")),
-    ("target", base_codec::json_null()),
-    ("ts", base_codec::json_str(ts)),
-    ("authorKind", base_codec::json_str("person")),
-    ("author", base_codec::json_str(author)),
-    ("text", base_codec::json_str(text)),
-    ("attachments", attachments),
-    ("quotes", quote_items),
-    ("declared", base_codec::json_null()),
-    ("at", sql_db::int64_to_json(at)),
-  ])
-}
-
-fn message(w : World, db : sql_db::Db, data : String, id : String, body : String, author : String, events : Option[MemberEvents] = None, owner : Option[TurnOwner] = None, lang : String = "", viewer_ws : String = "") -> host_http::Reply {
-  let thread = match sql_db::parse_int64_strict(id) { Some(i) if i > 0L => i; _ => return reply(400,"invalid thread") }
+// A keyed message's answer (`receipt`) is kept in the store in the transaction that writes it, and in the book before it
+// is given: a retry, after a crash too, is answered as it was, nothing written, delivered or told again (member_once_store.pion).
+fn message(w : World, db : sql_db::Db, data : String, id : String, body : String, author : String, events : Option[MemberEvents] = None, owner : Option[TurnOwner] = None, lang : String = "", viewer_ws : String = "", receipt : Option[host_mesh::OnceReceipt] = None, previews : String = "") -> host_http::Reply {
+  let thread = match sql_db::parse_int64_strict(id) { Some(i) if i > 0L => i; _ => return said(400,"invalid thread") }
   let parsed = match base_codec::json_parse(body) { Ok(j) => j; Err(_) => base_codec::json_null() }
   let text = match IncomingMessage::from_json(body) { Ok(v) => v.text.trim(); _ => "" }
   // (a chat handed to another station and shown there: said where it went, run nothing here)
@@ -70,25 +41,34 @@ fn message(w : World, db : sql_db::Db, data : String, id : String, body : String
   }
   // (its files moved into the chat's uploads before its message goes in, as hub.ts `attachments` does)
   let given = base_codec::json_get(parsed,"attachments").unwrap_or(base_codec::json_null())
-  let files = match message_attachments(db,data,thread,given) { Ok(f) => f; Err(e) => return reply(400,e) }
+  let files = match message_attachments(db,data,thread,given, previews=previews) {
+    Ok(f) => f
+    Err(e) => return attachment_refused(host_upkeep::config_lang(w, data).in_lang(lang), e)
+  }
   let raw_quotes = base_codec::json_get(parsed,"quotes").unwrap_or(base_codec::json_null())
-  let (quotes_json, quotes_count) = parse_message_quotes(w, data, raw_quotes)
-  if text == "" && files.is_none() && quotes_count == 0 { return reply(400,"a message needs text") }
+  let (quotes_json, quotes_count) = match parse_message_quotes(w, data, raw_quotes) {
+    Ok(q) => q
+    Err(_) => return said_coded(host_upkeep::config_lang(w, data).in_lang(lang), 400, "station.admin.tooManyQuotes")
+  }
+  if text == "" && files.is_none() && quotes_count == 0 { return said_coded(host_upkeep::config_lang(w, data).in_lang(lang), 400, "station.admin.emptyMessage") }
   let answered_card : Option[Int64] = match check_quoted_card_option(w, data, lang, db, thread, text, files.is_some(), raw_quotes) {
     Ok(QuotedCardCheck::Allow(ans)) => ans
     Ok(QuotedCardCheck::Conflict(rep)) => return rep
     Ok(QuotedCardCheck::NeedPrep(_)) => return said(503, "card lookup is not ready")
-    Err(e) => return reply(500, e.message)
+    Err(e) => return said(500, e.message)
   }
   let client = sanitize_client_header(base_codec::json_get(parsed, "client").unwrap_or(base_codec::json_null()))
   let at = clock_now_ms(w)
-  let result = db.tx(fn(t : sql_db::Db) -> Result[(Int64, Option[base_codec::Json]),sql_db::SqlError] {
+  let result = db.tx(fn(t : sql_db::Db) -> Result[(Int64, Option[base_codec::Json], String),sql_db::SqlError] {
     let tid = sql_db::int64_to_json(thread)
     let row = match t.first("SELECT hidden_by,created_by FROM threads WHERE id=?1",[tid])? { Some(r) => r; None => return Err(reject("unknown thread")) }
-    if text_column(row,"hidden_by") == "manual" { return Err(reject("that chat was archived by hand")) }
+    if text_column(row,"hidden_by") == "manual" { return Err(reject(ARCHIVED_BY_HAND_WORDS)) }
     let targets = recipients(t,tid,None)?
     let msg = station_store::NewMessage::{thread:thread,ts:None,author_kind:"person",author:author,agent_identity:None,text:Some(text),attachments:files,quotes:quotes_json,declared:None,client:client,card:None,options:None,proposal:None,at:at}
     let (n,_) = station_store::insert_message_in_tx(t,msg,deliver_to=targets)?
+    // (its answer, said once: kept here, kept in the book, given)
+    let said = base_codec::json_stringify(station_store::member_message_reply(n))
+    match receipt { Some(r) => r.put(t, at, said)?; None => () }
     let read_n : Option[base_codec::Json] = match answered_card {
       Some(card_n) => match t.first("INSERT INTO reads(viewer,thread,n,at) VALUES(?1,?2,?3,?4) ON CONFLICT(viewer,thread) DO UPDATE SET n=MAX(n,excluded.n),at=excluded.at RETURNING n", [base_codec::json_str(author), tid, sql_db::int64_to_json(card_n), sql_db::int64_to_json(at)])? {
         Some(r) => Some(sql_db::row_val(r, "n"))
@@ -96,44 +76,68 @@ fn message(w : World, db : sql_db::Db, data : String, id : String, body : String
       }
       None => None
     }
-    Ok((n, read_n))
+    Ok((n, read_n, said))
   })
   match result {
-    Ok((n, read_n)) => {
-      if events.is_some() || owner.is_some() {
-        let ts = station_store::format_message_ts(at, n)
-        let entry = person_thread_entry_json(thread, n, ts, author, text, files, at, quotes=quotes_json)
-        match events {
-          Some(ev) => {
-            let payload = base_codec::json_obj([
-              ("id", sql_db::int64_to_json(thread)),
-              ("entries", base_codec::json_arr([entry])),
-            ])
-            ev.tell("thread", payload, base_codec::json_obj([("sees", base_codec::json_obj([("thread", sql_db::int64_to_json(thread))]))]), None)
-            ev.changed([base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", sql_db::int64_to_json(thread))])])
-            match read_n {
-              Some(rn) => {
-                let viewer_j = base_codec::json_str(author)
-                ev.tell(
-                  "read",
-                  base_codec::json_obj([("thread", sql_db::int64_to_json(thread)), ("n", rn), ("viewer", viewer_j)]),
-                  base_codec::json_obj([("email", viewer_j), ("workspace", base_codec::json_str(viewer_ws))]),
-                  None,
-                )
-              }
-              None => ()
-            }
-          }
-          None => ()
-        }
-        match owner {
-          Some(o) => cloud_notify_said_entries(Some(w), db, data, o, thread, [entry], at)
-          None => ()
-        }
+    Ok((n, read_n, said)) => {
+      // (kept before anything is told: what the store keeps, the same answer at the same time)
+      match receipt { Some(r) => r.kept(at, said); None => () }
+      let (entry, answered) = member_message_written(events, thread, n, read_n, author, text, files, quotes_json, at, viewer_ws, said=said)
+      match owner {
+        Some(o) => cloud_notify_said_entries(Some(w), db, data, o, thread, [entry], at)
+        None => ()
       }
-      reply(200,base_codec::json_stringify(base_codec::json_obj([("n",sql_db::int64_to_json(n))])))
+      answered
     }
-    Err(e) => reply(if e.code == -1 { 409 } else { 500 },e.message)
+    Err(e) => message_refused(host_upkeep::config_lang(w, data), e)
+  }
+}
+
+/// The 400 of a message's attachments (hub.ts `attachments`): a path outside the chat's uploads is `station.files.notUploaded`,
+/// in the asker's words; any other cause is the store's own words, with no code.
+fn attachment_refused(words : host_upkeep::Words, e : String) -> host_http::Reply {
+  if e == NOT_UPLOADED_WORDS { return said_coded(words, 400, "station.files.notUploaded") }
+  said(400, e)
+}
+
+/// What `uploads.pion` says of a path outside the chat's uploads (hub.ts `attachments`: `station.files.notUploaded`).
+let NOT_UPLOADED_WORDS : String = "the file was not uploaded"
+
+/// What `recipients` and `message` say of a chat that was archived by hand (`say`'s `checkChat`).
+let ARCHIVED_BY_HAND_WORDS : String = "that chat was archived by hand"
+
+/// The refusal of a message's transaction: a chat archived by hand is `station.chat.archived` in the station's own words
+/// (Node's `Said(station.chat.archived, stationLang())`, 409 here, `thrownAnswer`'s 500 there); any other refusal of
+/// the chat (`unknown chat`, a chat that is moving) is 409 with no code, and a store failure 500, both as JSON.
+fn message_refused(station_words : host_upkeep::Words, e : sql_db::SqlError) -> host_http::Reply {
+  if e.code != -1 { return said(500, e.message) }
+  if e.message == ARCHIVED_BY_HAND_WORDS { return said_coded(station_words, 409, "station.chat.archived") }
+  said(409, e.message)
+}
+
+// A person's message `n` written in thread `thread` at `at`: its entry, told to the members who see it (with the read
+// mark it moved, `read_n`, told to its writer), and the answer to its writer.
+fn member_message_written(events : Option[MemberEvents], thread : Int64, n : Int64, read_n : Option[base_codec::Json], author : String, text : String, files : Option[String], quotes : Option[String], at : Int64, viewer_ws : String, said : String = "") -> (base_codec::Json, host_http::Reply) {
+  let entry = station_store::member_message_entry(thread, n, station_store::format_message_ts(at, n), author, text, files, at, quotes=quotes)
+  match events {
+    Some(ev) => tell_member_message(ev, thread, entry, read_n, author, viewer_ws)
+    None => ()
+  }
+  (entry, reply(200,if said != "" { said } else { base_codec::json_stringify(station_store::member_message_reply(n)) }))
+}
+
+// A person's message `entry` written in thread `thread` told to the members who see it, with the read mark it moved
+// (a card's option answered, `read_n`) told to its writer.
+fn tell_member_message(ev : MemberEvents, thread : Int64, entry : base_codec::Json, read_n : Option[base_codec::Json], author : String, viewer_ws : String) -> Unit {
+  let tid = sql_db::int64_to_json(thread)
+  ev.tell(station_store::MEMBER_MESSAGE_EVENT, station_store::member_message_told(thread, [entry]), base_codec::json_obj([("sees", base_codec::json_obj([("thread", tid)]))]), None)
+  ev.changed([base_codec::json_obj([("type", base_codec::json_str("thread")), ("id", tid)])])
+  match read_n {
+    Some(rn) => {
+      let viewer = base_codec::json_str(author)
+      ev.tell(station_store::MEMBER_READ_EVENT, station_store::member_read_mark(tid, rn, viewer), base_codec::json_obj([("email", viewer), ("workspace", base_codec::json_str(viewer_ws))]), None)
+    }
+    None => ()
   }
 }
 
@@ -233,7 +237,10 @@ fn letter_thread(t : sql_db::Db, sender : String, to : String, now : Int64 = 0L,
           }
         }
         _ => {
-          if station_store::chat_share_lapsed(t, to, Some([caller_ws]), now).unwrap_or(false) { return Err(reject(station_store::LAPSED)) }
+          match station_store::chat_share_lapsed_idle_ms(t, to, Some([caller_ws]), now).unwrap_or(None) {
+            Some(idle) => return Err(reject(station_store::lapsed_message(idle)))
+            None => ()
+          }
           return Err(reject(if cross_ws { "that chat is not shared with your workspace" } else { "unknown chat" }))
         }
       }

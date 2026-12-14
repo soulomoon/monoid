@@ -1,0 +1,229 @@
+import "base_codec"
+import "host_mesh"
+import "host_plugins"
+import "host_runtime"
+import "host_vault"
+import "plugin_proto" as proto
+
+// A member's speech-to-text session on this station (host_plugins `stt_driver.pion`, `stt_hub.pion`), over the mesh
+// alone (never `cloud/`): POST /plugins/stt/start `{plugin, sampleRate, channels, encoding, locale, hints}` answers
+// `{sessionId, mode}` once the plugin began (later, from a pool thread), POST /plugins/stt/audio `{sessionId, seq,
+// audioBase64, durationMs}` and POST /plugins/stt/end `{sessionId, reason: commit|cancel, mimeType}` are taken at once
+// (202). What the session hears goes to the member's own event streams as it comes, the device that began it alone
+// (`stt.transcript` `{sessionId, segment, text, final}`, then `stt.ended` `{sessionId, reason, code, message}` once),
+// in memory: never the event log, never on disk, never another member. The actor reads nothing and waits for nothing
+// here: an ask is checked by its shape and put in the hub, the plugin loaded and run on the STT pool's
+// `host_plugins::STT_MOST` fixed threads (`serve_stt`), refused once full.
+
+let STT_BODY_MOST : Int = 393216
+
+fn stt_refused(status : Int, code : String, words : String) -> host_http::Reply {
+  reply(status, base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(words)), ("code", base_codec::json_str(code))])))
+}
+
+fn stt_int(body : base_codec::Json, key : String, dflt : Int64, lo : Int64, hi : Int64) -> Option[Int64] {
+  match prop(body, key) {
+    Null => Some(dflt)
+    Num(n, _) if n >= lo.to_double() && n <= hi.to_double() && n.to_int64().to_double() == n => Some(n.to_int64())
+    _ => None
+  }
+}
+
+fn stt_str(body : base_codec::Json, key : String) -> String {
+  match prop(body, key) {
+    Str(s) => s
+    _ => ""
+  }
+}
+
+/// A member's ask to begin, read from its body (None: not of the shape).
+fn stt_ask_of(v : host_mesh::Viewer, body : base_codec::Json) -> Option[host_plugins::SttAsk] {
+  let plugin = stt_str(body, "plugin")
+  let encoding = stt_str(body, "encoding")
+  if plugin == "" || plugin.length() > 128 || encoding == "" || encoding.length() > 32 {
+    return None
+  }
+  let rate = stt_int(body, "sampleRate", 16000L, 8000L, 48000L)?
+  let channels = stt_int(body, "channels", 1L, 1L, 2L)?
+  let locale = stt_str(body, "locale")
+  if locale.length() > 35 {
+    return None
+  }
+  let hints : Array[String] = []
+  match prop(body, "hints") {
+    Arr(xs) => {
+      if xs.length() > 64 {
+        return None
+      }
+      for x in xs {
+        match x {
+          Str(h) if h.length() <= 128 => hints.push(h)
+          _ => return None
+        }
+      }
+    }
+    Null => ()
+    _ => return None
+  }
+  Some(host_plugins::SttAsk::{ ws: v.workspace, plugin, sub: v.sub, device: v.device, sample_rate: rate, channels, encoding, locale, hints })
+}
+
+fn Remoting::stt_route(self : Remoting, ask : host_mesh::MemberAsk, path : String) -> SettingsRouted {
+  let what = match (ask.method, path) {
+    ("POST", "/plugins/stt/start") => "start"
+    ("POST", "/plugins/stt/audio") => "audio"
+    ("POST", "/plugins/stt/end") => "end"
+    _ => return SettingsNot
+  }
+  let v = ask.viewer
+  if !sched_member(v) {
+    return SettingsAnswered(stt_refused(403, "not_member", "speech-to-text sessions belong to a workspace's members"))
+  }
+  let tools = match self.plugins {
+    Some(t) => t
+    None => return SettingsAnswered(stt_refused(503, "unavailable", "plugins are not available on this station yet; try again shortly"))
+  }
+  if ask.body.to_bytes().length() > STT_BODY_MOST {
+    return SettingsAnswered(stt_refused(413, "too_large", "request too large: send audio in smaller pieces"))
+  }
+  let body = match base_codec::json_parse(if ask.body == "" { "{}" } else { ask.body }) {
+    Ok(Obj(f)) => base_codec::json_obj(f)
+    _ => return SettingsAnswered(stt_refused(400, "bad_request", "invalid JSON"))
+  }
+  let hub = tools.stt
+  let refused = fn(r : host_plugins::SttRefusal) { SettingsAnswered(stt_refused(r.status, r.code, r.message)) }
+  let taken = SettingsAnswered(reply(202, "{\"ok\":true}"))
+  match what {
+    "start" =>
+    match stt_ask_of(v, body) {
+      Some(a) =>
+      match hub.begin(a, ask.bare()) {
+        Ok(_) => SettingsLater
+        Err(r) => refused(r)
+      }
+      None => SettingsAnswered(stt_refused(400, "bad_request", "expected {plugin, encoding, sampleRate, channels, locale, hints}"))
+    }
+    "audio" => {
+      let id = stt_str(body, "sessionId")
+      let seq = stt_int(body, "seq", -1L, 0L, 9007199254740991L)
+      let ms = stt_int(body, "durationMs", 0L, 0L, 600000L)
+      match (host_plugins::is_stt_session(id), seq, ms, prop(body, "audioBase64")) {
+        (true, Some(k), Some(d), Str(b64)) =>
+        match hub.audio(v.workspace, v.sub, id, k, b64, d) {
+          Ok(_) => taken
+          Err(r) => refused(r)
+        }
+        _ => SettingsAnswered(stt_refused(400, "bad_request", "expected {sessionId, seq, audioBase64, durationMs}"))
+      }
+    }
+    _ => {
+      let id = stt_str(body, "sessionId")
+      let reason = stt_str(body, "reason")
+      if !host_plugins::is_stt_session(id) || (reason != "commit" && reason != "cancel") {
+        return SettingsAnswered(stt_refused(400, "bad_request", "expected {sessionId, reason: commit or cancel}"))
+      }
+      match hub.end(v.workspace, v.sub, id, reason, stt_str(body, "mimeType")) {
+        Ok(_) => taken
+        Err(r) => refused(r)
+      }
+    }
+  }
+}
+
+fn stt_event_json(ev : host_plugins::SttEvent) -> base_codec::Json {
+  if ev.kind == "transcript" {
+    base_codec::json_obj([
+      ("sessionId", base_codec::json_str(ev.session)),
+      ("segment", base_codec::json_num(ev.segment.to_double())),
+      ("text", base_codec::json_str(ev.text)),
+      ("final", base_codec::json_bool(ev.final_)),
+    ])
+  } else {
+    base_codec::json_obj([
+      ("sessionId", base_codec::json_str(ev.session)),
+      ("reason", base_codec::json_str(ev.reason)),
+      ("code", base_codec::json_str(ev.code)),
+      ("message", base_codec::json_str(ev.message)),
+    ])
+  }
+}
+
+/// What sessions said since, told each to the member's own streams on the device that began it (on the actor).
+fn tell_stt_changes(events : MemberEvents, plugins : Option[host_plugins::PluginTools]) -> Unit {
+  match plugins {
+    Some(t) => {
+      for ev in t.stt.events.drain() {
+        let to = base_codec::json_obj([
+          ("workspace", base_codec::json_str(ev.ws)),
+          ("subs", base_codec::json_arr([base_codec::json_str(ev.sub)])),
+          ("device", base_codec::json_str(ev.device)),
+        ])
+        events.tell_now("stt." + ev.kind, stt_event_json(ev), to)
+      }
+    }
+    None => ()
+  }
+}
+
+// One session of the STT pool, on this thread until it ends: the plugin loaded and checked, its start answered, then
+// driven until it ends or the station stops; each of its sockets read on a thread of its own.
+fn run_stt_session(w : World, tools : host_plugins::PluginTools, slot : host_plugins::SttSlot, vault : Option[host_vault::VaultDoor], stop : host_runtime::CancelToken) -> Unit {
+  let a = slot.ask
+  let answer_err = fn(status : Int, code : String, words : String) {
+    slot.reply.answer(status, "application/json", base_codec::json_stringify(base_codec::json_obj([("error", base_codec::json_str(words)), ("code", base_codec::json_str(code))])))
+  }
+  let loaded = match tools.policy(w, a.ws) {
+    Some(policy) => tools.stt_module(a.ws, policy, a.plugin)
+    None => Err("not_full: this is no full station of the workspace now")
+  }
+  let (m, sha, wasm) = match loaded {
+    Ok(x) => x
+    Err(e) => {
+      let k = e.index_of(": ")
+      let code = if k > 0 { e.slice(0, k) } else { "unavailable" }
+      answer_err(if code == "not_stt" || code == "invalid" { 400 } else { 409 }, code, if k > 0 { e.slice(k + 2, e.length()) } else { e })
+      tools.stt.done(slot.id)
+      return
+    }
+  }
+  let hard = host_runtime::CancelToken::new()
+  let wake = host_runtime::subscribe(hard)
+  scope(w, fn(ls : Scope) -> Unit {
+    // (the station's stop reaches the driver through the hub: `SttHub::close` wakes every session to end)
+    let net = match host_plugins::system_net(wake) {
+      Ok(n) => n
+      Err(e) => host_plugins::Net::{ resolve: fn(_h, _ms) { Err(e) }, dial: fn(_i, _p, _n, _c, _ms) { Err(e) } }
+    }
+    let secret = fn(key : String, host : String) { tools.connect_secret(w, a.ws, a.plugin, key, host, fn(item, h) { connect_vault(w, vault, a.ws, item, h) }, net, hard, fn(words) { io_eprintln(w, "plugins: " + words) }) }
+    let inbox = slot.inbox
+    let wire = host_plugins::station_wire(wake, secret, host_plugins::wall_clock, fn(conn : Int64, h : Int64, first : String) -> Unit {
+      spawn(ls, fn() -> Unit { host_plugins::read_link_into(inbox.sink(), conn, h, wake, first) })
+    })
+    let env = host_plugins::CallEnv::{ secret: fn(_p, k, h) { secret(k, h) }, net, stop: hard, now_ms: clock_now_ms(w), clock: host_plugins::wall_clock }
+    let events = tools.stt.events
+    let d = host_plugins::SttDriver::new(tools, a.ws, a.plugin, slot.id, m, sha, wasm, wire, env, a.sub, a.device, fn(ev) { events.push(ev) })
+    match d.start(a) {
+      Ok(mode) => {
+        slot.reply.answer(200, "application/json", base_codec::json_stringify(base_codec::json_obj([("sessionId", base_codec::json_str(slot.id)), ("mode", base_codec::json_str(mode))])))
+        d.run(slot.inbox, stop)
+      }
+      Err((code, words)) => answer_err(if code == "unsupported_format" { 400 } else { 502 }, code, words)
+    }
+    slot.inbox.close()
+    host_runtime::cancel(hard)
+  })
+  if wake >= 0 {
+    host_runtime::unsubscribe(w, hard, wake)
+  }
+  tools.stt.done(slot.id)
+}
+
+/// One thread of the STT pool: sessions run one at a time until the hub closes.
+fn serve_stt(w : World, tools : host_plugins::PluginTools, vault : Option[host_vault::VaultDoor], stop : host_runtime::CancelToken) -> Unit {
+  while true {
+    match tools.stt.take() {
+      Some(slot) => run_stt_session(w, tools, slot, vault, stop)
+      None => break
+    }
+  }
+}

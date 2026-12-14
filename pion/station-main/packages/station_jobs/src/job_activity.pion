@@ -1,0 +1,247 @@
+// Registration order is independent of started_at. A queued job can start
+// later, and an older job can rejoin any of the three sets after a restart.
+struct JobPosition {
+  order : Int64
+  mut port_slot : Int
+}
+
+struct JobLink {
+  order : Int64
+  mut newer : Option[String]
+  mut older : Option[String]
+}
+
+// Only members have links. Walk the links, never the map's historical capacity.
+struct JobIds {
+  links : Map[String, JobLink]
+  mut newest : Option[String]
+  mut oldest : Option[String]
+}
+
+fn JobIds::new() -> JobIds {
+  JobIds::{ links: Map::new(), newest: None, oldest: None }
+}
+
+fn JobIds::link(self : JobIds, id : String, order : Int64) -> Unit {
+  if self.links.contains(id) { return }
+  let mut newer : Option[String] = None
+  let mut older = self.newest
+  // New registrations take the first slot. Only reactivation can search.
+  while older is Some(key) {
+    let other = match self.links.get(key) { Some(link) => link; None => return }
+    if other.order < order { break }
+    newer = older
+    older = other.older
+  }
+  self.links.set(id, JobLink::{ order, newer, older })
+  match older {
+    Some(key) => self.links[key].newer = Some(id)
+    None => self.oldest = Some(id)
+  }
+  match newer {
+    Some(key) => self.links[key].older = Some(id)
+    None => self.newest = Some(id)
+  }
+}
+
+fn JobIds::unlink(self : JobIds, id : String) -> Unit {
+  let link = match self.links.get(id) { Some(l) => l; None => return }
+  match link.newer {
+    Some(key) => match self.links.get(key) { Some(l) => l.older = link.older; None => () }
+    None => if self.newest == Some(id) { self.newest = link.older }
+  }
+  match link.older {
+    Some(key) => match self.links.get(key) { Some(l) => l.newer = link.newer; None => () }
+    None => if self.oldest == Some(id) { self.oldest = link.newer }
+  }
+  self.links.remove(id)
+}
+
+fn JobIds::change(self : JobIds, id : String, order : Int64, was : Bool, now : Bool) -> Unit {
+  if was != now {
+    if now { self.link(id, order) } else { self.unlink(id) }
+  }
+}
+
+// A callback can synchronously stop a job. Take the whole candidate snapshot
+// first, skipping absent records just as list() does.
+fn JobIds::snapshot(self : JobIds, jobs : Map[String, JobRecord], oldest_first : Bool) -> Array[JobRecord] {
+  let out : Array[JobRecord] = Array::with_capacity(self.links.length())
+  let mut at = if oldest_first { self.oldest } else { self.newest }
+  while at is Some(id) {
+    match jobs.get(id) { Some(j) => out.push(j); None => () }
+    let link = match self.links.get(id) { Some(l) => l; None => break }
+    at = if oldest_first { link.newer } else { link.older }
+  }
+  out
+}
+
+struct SessionJobs {
+  ids : Array[String]
+  mut running : Int
+}
+
+struct JobActivity {
+  mut tasks : Int
+  mut services : Int
+  mut jobs : Int
+  mut running : Int
+  mut next_order : Int64
+  positions : Map[String, JobPosition]
+  sessions : Map[String, SessionJobs]
+  ports : Map[Int, PortJobs]
+  token_fallback : Map[String, String]
+  restarts : JobDeadlines
+  stops : JobDeadlines
+  up : JobIds
+  store : JobIds
+  remote : JobIds
+}
+
+fn JobActivity::new() -> JobActivity {
+  JobActivity::{
+    tasks: 0, services: 0, jobs: 0, running: 0, next_order: 0L,
+    positions: Map::new(), sessions: Map::new(), ports: Map::new(), token_fallback: Map::new(),
+    restarts: JobDeadlines::new(), stops: JobDeadlines::new(),
+    up: JobIds::new(), store: JobIds::new(), remote: JobIds::new(),
+  }
+}
+
+fn JobActivity::add_session(self : JobActivity, job : JobRecord, running : Bool) -> Unit {
+  let group = match self.sessions.get(job.session) {
+    Some(s) => s
+    None => {
+      let s = SessionJobs::{ ids: [], running: 0 }
+      self.sessions.set(job.session, s)
+      s
+    }
+  }
+  group.ids.push(job.id)
+  if running { group.running += 1 }
+}
+
+fn rig_candidate(state : JobState) -> Bool {
+  state is Running || state is Queued
+}
+
+fn store_candidate(state : JobState, port : Option[Int]) -> Bool {
+  state is Running || (state is Exited && port.is_some())
+}
+
+// Failed has no memberships. Use it for the absent side of add and remove.
+fn JobManager::change_activity(self : JobManager, job : JobRecord, old : JobState, state : JobState, deferred : Option[Map[Int, Bool]] = None) -> Unit {
+  let a = self.activity
+  let pos = match a.positions.get(job.id) { Some(p) => p; None => return }
+  let was_up = job_state_is_up(old)
+  let up = job_state_is_up(state)
+  if was_up != up {
+    let delta = if up { 1 } else { -1 }
+    if job.id.starts_with("remote_") { a.tasks += delta }
+    else if job.port.is_some() { a.services += delta }
+    else { a.jobs += delta }
+    a.up.change(job.id, pos.order, was_up, up)
+  }
+  if job.session.starts_with("remote:") {
+    a.remote.change(job.id, pos.order, rig_candidate(old), rig_candidate(state))
+  }
+  let was_stored = store_candidate(old, job.port)
+  let stored = store_candidate(state, job.port)
+  if was_stored != stored {
+    a.store.change(job.id, pos.order, was_stored, stored)
+    match job.port {
+      Some(port) => self.change_port(job, pos, port, stored, deferred)
+      None => ()
+    }
+  }
+  if (old is Running) != (state is Running) {
+    let delta = if state is Running { 1 } else { -1 }
+    a.running += delta
+    match a.sessions.get(job.session) { Some(s) => s.running += delta; None => () }
+  }
+}
+
+fn JobManager::register_activity(self : JobManager, job : JobRecord) -> Unit {
+  let a = self.activity
+  a.positions.set(job.id, JobPosition::{ order: a.next_order, port_slot: -1 })
+  if job.next_restart_at.is_some() { a.restarts.set(job, a.next_order, job.next_restart_at) }
+  if job.stop_deadline_at.is_some() { a.stops.set(job, a.next_order, job.stop_deadline_at) }
+  if self.followed_jobs.contains(job.id) { self.followed_jobs.ids.link(job.id, a.next_order) }
+  a.next_order += 1L
+  a.add_session(job, false)
+  self.change_activity(job, JobState::Failed, job.state)
+}
+
+fn JobManager::is_current(self : JobManager, job : JobRecord) -> Bool {
+  match self.jobs.get(job.id) { Some(current) => physical_equal(current, job); None => false }
+}
+
+pub fn JobManager::set_state(self : JobManager, job : JobRecord, state : JobState) -> Unit {
+  // An old completion still updates its own object after forget and ID reuse.
+  if self.is_current(job) { self.change_activity(job, job.state, state) }
+  job.state = state
+}
+
+pub fn JobManager::running_counts(self : JobManager) -> RunningCounts {
+  let a = self.activity
+  RunningCounts::{ remote_tasks: a.tasks, jobs: a.jobs, services: a.services, turns: 0 }
+}
+
+pub fn JobManager::running_jobs_at_least(self : JobManager, session : String, threshold : Int) -> Bool {
+  let n = if session == "" { self.activity.running } else {
+    match self.activity.sessions.get(session) { Some(s) => s.running; None => 0 }
+  }
+  n >= threshold
+}
+
+pub fn JobManager::up_jobs(self : JobManager, oldest_first : Bool = false) -> Array[JobRecord] {
+  self.activity.up.snapshot(self.jobs, oldest_first)
+}
+
+pub fn JobManager::store_jobs_up(self : JobManager) -> Array[JobRecord] {
+  self.activity.store.snapshot(self.jobs, false)
+}
+
+pub fn JobManager::has_active_remote_jobs(self : JobManager) -> Bool {
+  self.activity.remote.newest.is_some()
+}
+
+pub fn JobManager::active_remote_jobs(self : JobManager) -> Array[JobRecord] {
+  self.activity.remote.snapshot(self.jobs, false)
+}
+
+pub fn JobManager::by_token(self : JobManager, token : String) -> Option[JobRecord] {
+  if token == "" { return None }
+  let id = match self.token_to_job.get(token) {
+    Some(id) => id
+    None => match self.activity.token_fallback.get(token) { Some(id) => id; None => return None }
+  }
+  match self.jobs.get(id) { Some(j) if j.token == token => Some(j); _ => None }
+}
+
+// Read-only predicates can stop at the first match without a snapshot.
+fn JobIds::any_job(self : JobIds, jobs : Map[String, JobRecord], oldest_first : Bool, matches : (JobRecord) -> Bool) -> Bool {
+  let mut at = if oldest_first { self.oldest } else { self.newest }
+  while at is Some(id) {
+    match jobs.get(id) { Some(j) if matches(j) => return true; _ => () }
+    let link = match self.links.get(id) { Some(l) => l; None => break }
+    at = if oldest_first { link.newer } else { link.older }
+  }
+  false
+}
+
+// Partition the union so each candidate's path is resolved at most once.
+// A deadline by itself holds a room, even for a terminal record.
+pub fn JobManager::any_room_job(self : JobManager, matches : (JobRecord) -> Bool) -> Bool {
+  let a = self.activity
+  if a.up.any_job(self.jobs, false, matches) { return true }
+  if a.store.any_job(self.jobs, false, fn(j : JobRecord) -> Bool { j.state is Exited && matches(j) }) { return true }
+  for timer in a.restarts.queue.items {
+    let j = timer.job
+    if !job_state_is_up(j.state) && !store_candidate(j.state, j.port) && matches(j) { return true }
+  }
+  for timer in a.stops.queue.items {
+    let j = timer.job
+    if j.next_restart_at.is_none() && !job_state_is_up(j.state) && !store_candidate(j.state, j.port) && matches(j) { return true }
+  }
+  false
+}

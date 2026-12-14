@@ -1,0 +1,631 @@
+// The project calls of client/core-ts/src/views/projects.ts. Like cc_ws_renames, show a field over
+// confirmed data until the station answers. A lost reply starts a read, never another write.
+
+import "base_codec"
+import "effect"
+import "i18n"
+import "protocol"
+import "views"
+
+enum ProjectStage {
+  Waiting
+  Sending
+  ChangingLink
+  Reading
+  Done
+}
+
+struct ProjectEdit {
+  note : Option[Option[String]]
+  refs : Option[Array[String]]
+}
+
+/// A move admitted on these totals can survive individual chat events. Keep no
+/// chat ids, edits or station payloads once the info reads have finished.
+struct ProjectMove {
+  from : String
+  to : String
+  total : Int
+  mut remaining : Int
+  db_id : Int
+  epoch : Int64
+  auth : Int
+  sub : String
+}
+
+fn ProjectMove::tracks(self : ProjectMove, totals : ProjectTotals, rows : views::ProjectRows) -> Bool {
+  let left = rows.chat_count(self.from)
+  if totals.db_id != self.db_id || totals.epoch != self.epoch || totals.auth != self.auth || totals.sub != self.sub ||
+  left > self.remaining || left + rows.chat_count(self.to) != self.total { return false }
+  self.remaining = left
+  true
+}
+
+struct ProjectWrite {
+  id : Int64
+  ws : String
+  sub : String
+  epoch : Int64
+  gen : Int
+  preferred : Option[String]
+  mut station : String
+  call : String
+  target : Option[String]
+  pending : Map[String, Bool]
+  mut visible : Bool
+  body : base_codec::Json
+  name : String
+  mut edit : Option[ProjectEdit]
+  mut stage : ProjectStage
+  mut sent : Bool
+  mut admitted : Option[ProjectMove]
+  mut can_follow : Bool
+}
+
+enum ProjectPreparation {
+  Idle
+  Admit(ProjectWrite)
+  Recheck
+}
+
+struct ProjectLane {
+  mut writes : Array[ProjectWrite]
+  // Only disjoint moves with chats still under their old names.
+  following : Array[ProjectMove]
+  mut preparing : ProjectPreparation
+  reading : Map[String, Bool]
+  mut counts : Option[ProjectTotals]
+  mut snapshot : Option[(String, Map[String, views::ProjectInfo])]
+}
+
+fn ClientCore::project_lane(self : ClientCore, ws : String) -> ProjectLane {
+  match self.project_lanes.get(ws) {
+    Some(lane) => lane
+    None => {
+      let lane = ProjectLane::{ writes: [], following: [], preparing: ProjectPreparation::Idle, reading: Map::new(), counts: None, snapshot: None }
+      self.project_lanes.set(ws, lane)
+      lane
+    }
+  }
+}
+
+/// Use the same strict limits as the station. It alone gives a refusal or confirms a deletion.
+fn project_name_valid(name : String) -> Bool {
+  if name == "" || views::utf16_len(name) > 80 { return false }
+  let bs = name.to_bytes()
+  for i in 0..<bs.length() {
+    let b = bs[i].to_int()
+    if b < 32 || b == 127 || b == 44 { return false }
+  }
+  true
+}
+
+fn project_edit(name : String, body : base_codec::Json) -> Option[ProjectEdit] {
+  if !project_name_valid(name) || base_codec::json_get(body, "delete").is_some() { return None }
+  let note : Option[Option[String]] = match base_codec::json_get(body, "note") {
+    None => None
+    Some(base_codec::Json::Null) => Some(None)
+    Some(base_codec::Json::Str(s)) => {
+      let n = views::js_trim(s)
+      if views::utf16_len(n) > 2000 { return None }
+      Some(if n == "" { None } else { Some(n) })
+    }
+    _ => return None
+  }
+  let refs : Option[Array[String]] = match base_codec::json_get(body, "refs") {
+    None => None
+    Some(base_codec::Json::Null) => Some([])
+    Some(base_codec::Json::Arr(xs)) => {
+      let rs : Array[String] = []
+      for x in xs {
+        let r = match x { base_codec::Json::Str(s) => views::js_trim(s); _ => return None }
+        if r == "" || rs.contains(r) { continue }
+        if views::utf16_len(r) > 512 { return None }
+        rs.push(r)
+        if rs.length() == 32 && xs.length() > 32 { return None }
+      }
+      Some(rs)
+    }
+    _ => return None
+  }
+  Some(ProjectEdit::{ note, refs })
+}
+
+/// In UTF-16 order supplementary characters come before U+E000 through U+FFFF.
+fn project_ref_order(a : String, b : String) -> Int {
+  let x = a.to_bytes()
+  let y = b.to_bytes()
+  let rank = fn(n : Int) -> Int { if n == 238 || n == 239 { n + 16 } else { n } }
+  for i in 0..<x.length() {
+    if i >= y.length() { return 1 }
+    if x[i] != y[i] { return rank(x[i].to_int()) - rank(y[i].to_int()) }
+  }
+  x.length() - y.length()
+}
+
+/// A removal gives all refs the same time. Otherwise only the new ones go first.
+fn project_refs(old : Array[String], next : Array[String]) -> Array[String] {
+  for r in old {
+    if !next.contains(r) { return views::js_sort(next, project_ref_order) }
+  }
+  let added : Array[String] = []
+  for r in next { if !old.contains(r) { added.push(r) } }
+  let out = views::js_sort(added, project_ref_order)
+  for r in old { if !out.contains(r) { out.push(r) } }
+  out
+}
+
+fn ClientCore::project_write_live(self : ClientCore, w : ProjectWrite) -> Bool {
+  if w.stage is ProjectStage::Done { return false }
+  self.account_epoch == w.epoch && self.membership.effective_sub() == w.sub &&
+  self.auth.workspace_auth_gen(w.ws) == w.gen && self.can_read_workspace(w.ws) &&
+  !self.membership.has_pending_auth_confirm(w.ws)
+}
+
+fn ProjectWrite::project_move(self : ProjectWrite, to : String, totals : ProjectTotals, rows : views::ProjectRows, preparing : ProjectPreparation) -> Bool {
+  if to == "" { return rows.move_name(self.name, to, false) }
+  match self.admitted {
+    Some(m) => {
+      if !m.tracks(totals, rows) { self.visible = false; return false }
+      // The destination can now be present because the first chat has arrived.
+      rows.move_name(self.name, to, false)
+    }
+    None => {
+      // Only the synchronous enqueue turn may admit a move. Never infer its
+      // original destination from a later chat event or read.
+      match preparing {
+        ProjectPreparation::Admit(w) if physical_equal(self, w) && totals.complete => ()
+        _ => return false
+      }
+      let remaining = rows.chat_count(self.name)
+      if !rows.move_name(self.name, to, self.call == "project.rename") { return false }
+      self.admitted = Some(ProjectMove::{ from: self.name, to, total: rows.chat_count(to), remaining,
+        db_id: totals.db_id, epoch: totals.epoch, auth: totals.auth, sub: totals.sub })
+      true
+    }
+  }
+}
+
+/// Apply each live edit once, in request order. A detail follows a chain of names only
+/// while it is shown. The routes and the chats themselves keep their confirmed names.
+fn ClientCore::project_shown(self : ClientCore, ws : String, totals : ProjectTotals, rows : views::ProjectRows, name : String) -> String {
+  let lane = match self.project_lanes.get(ws) { Some(l) => l; None => return name }
+  // The snapshot settled the names. Only combine counts, before any later edits.
+  let preparing = lane.preparing
+  lane.preparing = ProjectPreparation::Idle
+  let mut kept = 0
+  for i in 0..<lane.following.length() {
+    let m = lane.following[i]
+    if totals.complete && !self.membership.has_pending_auth_confirm(ws) && rows.entry(m.from).is_none() && rows.entry(m.to).is_some() &&
+    m.tracks(totals, rows) && m.remaining > 0 {
+      let _ = rows.move_name(m.from, m.to, false)
+      if kept != i { lane.following[kept] = m }
+      kept += 1
+    }
+  }
+  while lane.following.length() > kept { let _ = lane.following.pop() }
+  let mut shown = name
+  for w in lane.writes {
+    if !w.visible || !self.project_write_live(w) { continue }
+    match w.target {
+      Some(to) => {
+        if w.project_move(to, totals, rows, preparing) && shown == w.name && to != "" { shown = to }
+      }
+      None => {
+        let patch = match w.edit { Some(p) => p; None => continue }
+        let old = rows.entry(w.name).unwrap_or(views::ProjectInfo::{ note: None, refs: [] })
+        let refs = match patch.refs { Some(rs) => project_refs(old.refs, rs); None => old.refs }
+        rows.put(w.name, views::ProjectInfo::{ note: patch.note.unwrap_or(old.note), refs })
+        if name == w.name { shown = name }
+      }
+    }
+  }
+  shown
+}
+
+fn ClientCore::drop_project_lanes(self : ClientCore, ws_scope : Option[String]) -> Array[Int64] {
+  let ids : Array[Int64] = []
+  let keys = match ws_scope { Some(ws) => [ws]; None => self.project_lanes.keys() }
+  for ws in keys {
+    match self.project_lanes.get(ws) {
+      Some(lane) => {
+        for w in lane.writes {
+          match w.stage { ProjectStage::Waiting | ProjectStage::Sending | ProjectStage::ChangingLink => ids.push(w.id); _ => () }
+          w.stage = ProjectStage::Done
+        }
+        self.project_lanes.remove(ws)
+      }
+      None => ()
+    }
+  }
+  ids
+}
+
+/// A link change invalidates reads immediately. Before dispatch the queued task
+/// picks again. After dispatch only the original transport can settle the write.
+fn ClientCore::project_transport_changed(self : ClientCore, ws : String, st : String) -> Unit {
+  let lane = self.project_lanes.get(ws)
+  match self.projects_info.get(ws) {
+    Some(info) => {
+      info.loaded.remove(st)
+      let seq = info.req_seq.get(st).unwrap_or(0) + 1
+      info.req_seq.set(st, seq)
+      if self.project_needs_read(ws, st) {
+        let _ = self.rt.fork_quiet_named("projects:read-link", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+          match self.projects_info.get(ws) {
+            Some(now) if physical_equal(now, info) && info.req_seq.get(st) == Some(seq) && self.project_needs_read(ws, st) => self.fetch_projects_info(st)
+            _ => ()
+          }
+          done(effect::Exit::Succeeded(()))
+        })
+      }
+    }
+    None => ()
+  }
+  let held = match lane { Some(l) => l; None => return }
+  held.counts = None
+  if !held.following.is_empty() {
+    held.following.clear()
+    self.project_refresh(ws)
+  }
+  for w in held.writes {
+    if (w.stage is ProjectStage::Reading) || w.sent { w.can_follow = false }
+  }
+  for w in held.writes {
+    if w.station != st || !(w.stage is ProjectStage::Sending) { continue }
+    w.stage = ProjectStage::ChangingLink
+    return
+  }
+}
+
+fn project_overlap(from : String, to : String, name : String, target : Option[String]) -> Bool {
+  name == from || name == to || target == Some(from) || target == Some(to)
+}
+
+fn ClientCore::project_enqueue(self : ClientCore, id : Int64, ws : String, preferred : Option[String], body : base_codec::Json, params : base_codec::Json, call : String = "project.updateInfo") -> Unit {
+  let first = match self.projects_pick(ws, preferred) {
+    Ok(addrs) => addrs[0]
+    Err(e) => {
+      self.doing_not_shown_at_once(id, call, params)
+      self.reply_later(protocol::CoreEvent::Err(id, e))
+      return
+    }
+  }
+  match self.write_refused(first) {
+    Some(e) => {
+      self.doing_not_shown_at_once(id, call, params)
+      self.reply_later(protocol::CoreEvent::Err(id, e))
+      return
+    }
+    None => ()
+  }
+  let moving = call != "project.updateInfo"
+  let name = views::js_trim(projects_text(body, if moving { "from" } else { "name" }).unwrap_or(""))
+  let target = if moving { Some(views::js_trim(projects_text(body, "to").unwrap_or(""))) } else { None }
+  let edit = if moving { None } else { project_edit(name, body) }
+  let visible = match target {
+    None => edit.is_some()
+    Some(to) => name != to && project_name_valid(name) && (project_name_valid(to) || (call == "project.merge" && to == ""))
+  }
+  let lane = self.project_lane(ws)
+  let mut kept = 0
+  for i in 0..<lane.following.length() {
+    let m = lane.following[i]
+    if project_overlap(m.from, m.to, name, target) { continue }
+    if kept != i { lane.following[kept] = m }
+    kept += 1
+  }
+  let cleared = kept != lane.following.length()
+  while lane.following.length() > kept { let _ = lane.following.pop() }
+  for old in lane.writes {
+    match old.target {
+      Some(to) if project_overlap(old.name, to, name, target) => old.can_follow = false
+      _ => ()
+    }
+  }
+  let w = ProjectWrite::{ id, ws, sub: self.membership.effective_sub(), epoch: self.account_epoch,
+    gen: self.auth.workspace_auth_gen(ws), preferred, station: first, body, name, edit, call, target,
+    pending: Map::new(), visible, stage: ProjectStage::Waiting, sent: false, admitted: None, can_follow: moving }
+  lane.writes.push(w)
+  if !visible { self.doing_not_shown_at_once(id, call, params) }
+  if visible && moving { lane.preparing = ProjectPreparation::Admit(w) }
+  if cleared || (visible && moving) { self.project_refresh(ws) } else if visible { self.project_refresh(ws, name=Some(name)) }
+  self.project_send_next(lane)
+}
+
+fn ClientCore::project_send_next(self : ClientCore, lane : ProjectLane) -> Unit {
+  for w in lane.writes {
+    match w.stage { ProjectStage::Sending | ProjectStage::ChangingLink => return; ProjectStage::Waiting => (); _ => continue }
+    w.stage = ProjectStage::Sending
+    let k = fn(r : Result[(String, base_codec::Json), protocol::CoreError]) -> Unit {
+      self.project_answer(lane, w, r)
+    }
+    let (method, path) = match w.call {
+      "project.rename" => ("POST", "/projects/rename")
+      "project.merge" => ("POST", "/projects/merge")
+      _ => ("PUT", "/projects/info")
+    }
+    self.projects_ask_step(ProjectsAsk::{ ws: w.ws, preferred: w.preferred, method, path,
+      body: w.body, write: Some(w), k, tried: [], last: None })
+    return
+  }
+}
+
+fn ProjectLane::forget_done(self : ProjectLane) -> Unit {
+  let keep : Array[ProjectWrite] = []
+  for w in self.writes {
+    match w.stage { ProjectStage::Done => (); _ => keep.push(w) }
+  }
+  self.writes = keep
+}
+
+/// Only a GET started after the missing reply can settle that write (gen and req_seq checked by the caller).
+/// Return whether any write advanced and whether its projection needs checking. A move stays on screen
+/// until its last participant answers. Its pending station set alone does not enter the projection.
+fn ClientCore::project_read_back(self : ClientCore, ws : String, st : String, failed : Bool = false, snapshot : Bool = false) -> (Bool, Bool) {
+  let lane = match self.project_lanes.get(ws) { Some(l) => l; None => return (false, false) }
+  let mut advanced = false
+  let mut redraw = false
+  for w in lane.writes {
+    if !(w.stage is ProjectStage::Reading) { continue }
+    if w.target.is_some() {
+      if !w.pending.contains(st) { continue }
+      w.pending.remove(st)
+      advanced = true
+      if failed { w.visible = false; redraw = true }
+      if !snapshot { w.can_follow = false }
+      if w.pending.length() == 0 {
+        // Overlapping later writes already fenced this move at enqueue.
+        // Recheck the remaining source against the newly stored snapshot.
+        match w.admitted {
+          Some(m) if w.visible && w.can_follow && m.remaining > 0 && self.project_write_live(w) => {
+            lane.following.push(m)
+            lane.preparing = ProjectPreparation::Recheck
+          }
+          _ => ()
+        }
+        w.stage = ProjectStage::Done
+        redraw = true
+      }
+    } else if w.station == st {
+      w.stage = ProjectStage::Done
+      advanced = true
+      redraw = true
+    }
+  }
+  lane.reading.remove(st)
+  if advanced { lane.forget_done() }
+  (advanced, redraw)
+}
+
+/// A later confirmation on another station takes precedence only for the fields it changes.
+/// Keep waiting for the other fields without holding up the next write.
+fn ProjectLane::confirmed(self : ProjectLane, newer : ProjectWrite) -> Unit {
+  for old in self.writes {
+    if !(old.stage is ProjectStage::Reading) || old.target.is_some() || old.name != newer.name { continue }
+    if base_codec::json_get(newer.body, "delete").is_some() { old.stage = ProjectStage::Done; continue }
+    let edit = match old.edit { Some(e) => e; None => continue }
+    let note = if base_codec::json_get(newer.body, "note").is_some() { None } else { edit.note }
+    let refs = if base_codec::json_get(newer.body, "refs").is_some() { None } else { edit.refs }
+    if note.is_none() && refs.is_none() { old.stage = ProjectStage::Done } else {
+      old.edit = Some(ProjectEdit::{ note, refs })
+    }
+  }
+}
+
+fn ClientCore::project_needs_read(self : ClientCore, ws : String, st : String) -> Bool {
+  let lane = match self.project_lanes.get(ws) { Some(l) => l; None => return false }
+  for w in lane.writes {
+    if (w.stage is ProjectStage::Reading) && (w.pending.contains(st) || (w.target.is_none() && w.station == st)) { return true }
+  }
+  false
+}
+
+/// A failed read cannot confirm an edit. The next stream open or notice can still supply the truth.
+fn ClientCore::project_read_failed(self : ClientCore, ws : String, st : String) -> Unit {
+  let (advanced, _) = self.project_read_back(ws, st, failed=true)
+  if advanced { self.project_refresh(ws); self.project_drain_reads(ws) }
+}
+
+fn ClientCore::project_reads_lost(self : ClientCore, ws : String) -> Unit {
+  let lane = match self.project_lanes.get(ws) { Some(l) => l; None => return }
+  lane.following.clear()
+  lane.preparing = ProjectPreparation::Idle
+  lane.reading.clear()
+  for w in lane.writes { if w.stage is ProjectStage::Reading { w.stage = ProjectStage::Done } }
+  lane.forget_done()
+}
+
+/// A detail on the old route follows a pending move. Let the router compare
+/// the full projected value with the last value sent under this authorization.
+fn ClientCore::project_refresh(self : ClientCore, ws : String, name : Option[String] = None) -> Unit {
+  let mut all = name.is_none()
+  if !all {
+    match self.project_lanes.get(ws) {
+      Some(lane) => {
+        for w in lane.writes {
+          if w.target.is_some() && w.visible && self.project_write_live(w) { all = true; break }
+        }
+      }
+      None => ()
+    }
+  }
+  let include_all = all
+  let changed = self.router.refresh_names_matching(["project", "projects"], fn(t : protocol::Topic) -> Bool {
+    topic_text(t, "scope") == ws && (t.name == "projects" || include_all || name == Some(topic_text(t, "name")))
+  })
+  // A live page normally made this read already. Absent or hidden pages
+  // must not delay admission until after POST, or keep completed moves.
+  match self.project_lanes.get(ws) {
+    Some(lane) if !(lane.preparing is ProjectPreparation::Idle) => {
+      match self.project_rows(0L, ws, "") {
+        Ok(_) => ()
+        Err(_) => { lane.preparing = ProjectPreparation::Idle; lane.following.clear() }
+      }
+    }
+    _ => ()
+  }
+  for pair in changed {
+    let (json, bytes) = self.encode_sub_event(pair.0, pair.1)
+    self.emit_wire_out(json, bytes=bytes)
+  }
+}
+
+fn ClientCore::project_answer(self : ClientCore, lane : ProjectLane, w : ProjectWrite, result : Result[(String, base_codec::Json), protocol::CoreError]) -> Unit {
+  let replaced = match w.stage {
+    ProjectStage::Sending => false
+    ProjectStage::ChangingLink if w.sent => true
+    _ => return
+  }
+  let ws = w.ws
+  let st = w.station
+  let live = self.project_write_live(w) && (replaced || !w.sent || self.projects_pick(ws, Some(st)).is_ok())
+  w.stage = ProjectStage::Done
+  if !live {
+    self.puts_let_go([w.id])
+    self.project_refresh(ws)
+  } else if w.target.is_some() {
+    self.project_move_answer(w, result)
+  } else {
+    let receipt : Result[(String, base_codec::Json), protocol::CoreError] = match result {
+      Ok((_, body)) if !project_info_receipt(body) => Err(protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.invalidReply") })
+      _ => result
+    }
+    // A previous link can answer the caller, but only the current link
+    // can confirm the snapshot. A transport failure also needs a read.
+    if w.sent && (replaced || receipt.is_err()) {
+      let info = self.projects_info_of(ws)
+      info.gen += 1
+      info.loaded.remove(st)
+      w.stage = ProjectStage::Reading
+      self.fetch_projects_info(st)
+    }
+    match receipt {
+      Ok((_, res)) if replaced => self.reply_later(protocol::CoreEvent::Ok(w.id, res, None))
+      Ok((_, res)) => {
+        let info = self.projects_info_of(ws)
+        info.gen += 1
+        let _ = self.project_read_back(ws, st)
+        lane.confirmed(w)
+        match self.project_confirm_info(w, info, res) {
+          Some(e) => {
+            if w.edit.is_some() { self.doing_fail_brief("project.updateInfo", w.body, e.message) }
+            self.reply_later(protocol::CoreEvent::Err(w.id, e))
+            lane.forget_done()
+            self.project_send_next(lane)
+            return
+          }
+          None => ()
+        }
+        self.reply_later(protocol::CoreEvent::Ok(w.id, res, None))
+      }
+      Err(e) => {
+        if !w.sent && w.edit.is_some() {
+          self.project_refresh(ws, name=Some(w.name))
+        }
+        if w.edit.is_some() && !doing_ends_quietly(e.code) {
+          self.doing_fail_brief("project.updateInfo", base_codec::json_obj([("scope", base_codec::json_str(ws)), ("name", base_codec::json_str(w.name))]), e.message)
+        }
+        self.reply_later(protocol::CoreEvent::Err(w.id, e))
+      }
+    }
+  }
+  lane.forget_done()
+  self.project_drain_reads(ws)
+  self.project_send_next(lane)
+}
+
+fn ClientCore::project_confirm_info(self : ClientCore, w : ProjectWrite, info : ProjectsInfoWs, res : base_codec::Json) -> Option[protocol::CoreError] {
+  let incoming = projects_info_normalize(base_codec::json_get(res, "projects"))
+  let deleting = base_codec::json_get(w.body, "delete").is_some()
+  info.loaded.set(w.station, true)
+  info.by_station.set(w.station, incoming)
+  for key in info.by_station.keys() {
+    if key == w.station { continue }
+    let old = match info.by_station.get(key) { Some(m) => m; None => continue }
+    let next : Array[(String, base_codec::Json)] = []
+    for pair in projects_info_fields(old) {
+      if !deleting || pair.0 != w.name { next.push(pair) }
+    }
+    if !deleting {
+      match base_codec::json_get(incoming, w.name) {
+        Some(v) => base_codec::json_obj_set(next, w.name, v)
+        None => ()
+      }
+    }
+    info.by_station.set(key, base_codec::json_obj(next))
+  }
+  self.projects_info_persist(w.ws, info, answer=true)
+}
+
+/// The POST acknowledges the operation, not a snapshot. Reconcile only participants.
+/// Old stations can omit the roster. In that case include other known copies of the source.
+fn ClientCore::project_move_answer(self : ClientCore, w : ProjectWrite, result : Result[(String, base_codec::Json), protocol::CoreError]) -> Unit {
+  let ws = w.ws
+  let reply = match result {
+    Ok((_, res)) => Some(res)
+    Err(_) => None
+  }
+  if w.sent || reply.is_some() {
+    let info = self.projects_info_of(ws)
+    info.gen += 1
+    w.stage = ProjectStage::Reading
+    w.pending.set(w.station, true)
+    let said = reply.unwrap_or(base_codec::json_null())
+    if projects_text(said, "from") != Some(w.name) || projects_text(said, "to") != w.target ||
+    projects_text(said, "action") != Some(if w.call == "project.rename" { "rename" } else { "merge" }) { w.can_follow = false }
+    let local = base_codec::json_get(said, "local").unwrap_or(base_codec::json_null())
+    if projects_u64(local, "skippedLocked").unwrap_or(0L) > 0L ||
+    projects_text(said, "infoError").is_some() || projects_text(said, "rosterError").is_some() {
+      w.visible = false
+    }
+    match base_codec::json_get(said, "peers") {
+      Some(base_codec::Json::Arr(peers)) => {
+        for p in peers {
+          let status = projects_text(p, "status").unwrap_or("")
+          if status == "rig" { continue }
+          if status != "ok" || projects_u64(p, "skippedLocked").unwrap_or(0L) > 0L { w.visible = false }
+          if status != "ok" && status != "error" { continue }
+          let peer = match projects_text(p, "station") { Some(id) => ws + "/" + id; None => continue }
+          w.pending.set(peer, true)
+        }
+      }
+      _ => {
+        for pair in info.by_station.entries() {
+          if pair.0 != PROJECTS_LEGACY && base_codec::json_get(pair.1, w.name).is_some() { w.pending.set(pair.0, true) }
+        }
+      }
+    }
+    for st in w.pending.keys() { info.loaded.remove(st) }
+    if !w.visible { self.project_refresh(ws) }
+  } else {
+    self.project_refresh(ws)
+  }
+  match result {
+    Ok((_, res)) => self.reply_later(protocol::CoreEvent::Ok(w.id, res, None))
+    Err(e) => {
+      if w.visible && !doing_ends_quietly(e.code) { self.doing_fail_brief(w.call, w.body, e.message) }
+      self.reply_later(protocol::CoreEvent::Err(w.id, e))
+    }
+  }
+}
+
+/// At most two move checks at a time. A newer write raises gen. The old read then
+/// asks again for both writes instead of starting another read at each click.
+fn ClientCore::project_drain_reads(self : ClientCore, ws : String) -> Unit {
+  let lane = match self.project_lanes.get(ws) { Some(l) => l; None => return }
+  for w in lane.writes {
+    if !(w.stage is ProjectStage::Reading) || w.target.is_none() { continue }
+    for st in w.pending.keys() {
+      if lane.reading.length() >= 2 { return }
+      if lane.reading.contains(st) { continue }
+      if !self.project_write_live(w) || !self.projects_eligible(ws, st) {
+        let _ = self.project_read_back(ws, st, failed=true)
+        self.project_refresh(ws)
+        continue
+      }
+      lane.reading.set(st, true)
+      self.fetch_projects_info(st)
+    }
+  }
+}

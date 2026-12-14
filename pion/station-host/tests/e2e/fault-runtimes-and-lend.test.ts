@@ -164,7 +164,7 @@ done
 project=$(pwd -P | /usr/bin/sed 's/[^A-Za-z0-9]/-/g')
 transcript="$CLAUDE_CONFIG_DIR/projects/$project/$sid.jsonl"
 /bin/mkdir -p "$CLAUDE_CONFIG_DIR/projects/$project"
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
 tok="$STILLFAIL_MCP_TOKEN"
 say() { printf '%s\\n' "$1"; }
 while IFS= read -r line; do
@@ -274,7 +274,7 @@ while IFS= read -r line; do
   case "$m" in
     initialize) say '{"jsonrpc":"2.0","id":'"$id"',"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"_meta":{"antigravity":{"tier":true,"systemPrompt":{"append":true}}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.9"}}}' ;;
     session/new|session/load)
-      url=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+      url=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"name":"stillfail","url":"\\([^"]*\\)".*/\\1/p')
       tok=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"value":"Bearer \\([^"]*\\)".*/\\1/p')
       if [ "$m" = session/new ]; then
         next convs; sid="conv-$pid-$n"; printf 'conversation' > "$convs/$sid.db"
@@ -378,6 +378,8 @@ async function launch(data: string, app: string, env: Record<string, string>): P
     env: {
       HOME: fresh("home"), TMPDIR: tmpdir(),
       STILLFAIL_RUNNER: runner, STILLFAIL_LOCAL_ADMIN: "1", STILLFAIL_NO_DISCOVERY: "1", STILLFAIL_AGENT_NICE: "0", STILLFAIL_HELD_EVERY_MS: "200",
+      // (nothing asked of the providers' own services: a fixture's login is never sent there, its answer never read)
+      STILLFAIL_ANTHROPIC_API: "http://127.0.0.1:1", STILLFAIL_CLAUDE_TOKEN_URL: "http://127.0.0.1:1/v1/oauth/token", STILLFAIL_CHATGPT_API: "http://127.0.0.1:1",
       ...env,
     },
   });

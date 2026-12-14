@@ -1,0 +1,134 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+fn close_parallel(w : World, root : String, slow_s3 : Bool) -> Unit {
+  debug_assert(station_sys::mkdir_p(root), "create scratch station")
+  debug_assert(host_native::acquire_shell(root), "start the local exporter shell")
+  let key = "chat:parallel-close"
+  let db = root + "/stillfail.db"
+  let store = match station_store::Store::open(db) { Ok(v) => v; Err(e) => panic(e.message) }
+  let tid = cl_insert_chat(store.db,root,key,3)
+  let keeper = root + "/keeper"
+  let slow_keeper = root + "/slow-keeper"
+  let peers = if slow_s3 { [CL_P2] } else { [CL_P1,CL_P2] }
+  let stations = if slow_s3 { "\"" + CL_P2 + "\"" } else { "\"" + CL_P1 + "\",\"" + CL_P2 + "\"" }
+  let config = fn(s3 : String) -> String { "{\"backup\":{\"stations\":[" + stations + "]" + s3 + "}}" }
+  debug_assert(station_sys::write_file_atomic(root+"/config.json",config("").to_bytes()), "configure the keepers")
+  let target = if slow_s3 {
+    ",\"s3\":[{\"id\":\"test\",\"name\":\"Test\",\"endpoint\":\"http://127.0.0.1:9\",\"bucket\":\"synthetic\",\"accessKeyId\":\"ak\",\"secretAccessKey\":\"sk\",\"encryptionKey\":\"" + CL_ORIGIN + "\"}]"
+  } else { "" }
+
+  let plane = host_mesh::PlaneInbox::new()
+  let exports : host_runtime::BoundedChan[host_upkeep::ExportAsk] = host_runtime::BoundedChan::new(16)
+  let registered : Channel[host_mesh::PeerQueue] = Channel::new(1)
+  let old_hello : Channel[Bool] = Channel::new(2)
+  let hello_answered : Channel[Bool] = Channel::new(2)
+  let passes : Channel[Bool] = Channel::new(4)
+  let offered : Channel[Int64] = Channel::new(1)
+  let slow_asks = AtomicInt::new(0)
+  let closing = AtomicInt::new(0)
+  let mut received = false
+  let mut elapsed = 0L
+  let mut drained = false
+  scope(w,fn(s : Scope) -> Unit {
+    spawn(s,fn() -> Unit {
+      while let Some(note) = cl_asked(plane.input.recv()) {
+        match note {
+          host_mesh::PlaneMessage::Serve(_,_,requests,_,_,_,_) => { let _ = registered.send(requests) }
+          host_mesh::PlaneMessage::Rosters(reply) => {
+            reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN,CL_HOME,if slow_s3 { [CL_P2] } else { [CL_P1,CL_P2] }),None)))
+          }
+          host_mesh::PlaneMessage::Answered(_,answer,_) => { let _ = hello_answered.send(answer.is_ok()) }
+          host_mesh::PlaneMessage::Ask(ws,peer,line,raw,_,reply) => {
+            if line.contains("\"replica.hello\"") { let _ = old_hello.send(true); continue }
+            if closing.load() != 0 && peer == CL_P1 {
+              let _ = slow_asks.fetch_add(1)
+              continue
+            }
+            let data = if peer == CL_P2 { keeper } else { slow_keeper }
+            let bytes = match raw { Some(v) => Some(v.to_bytes()); None => None }
+            let result = cl_serve_kept(data,ws.unwrap_or(CL_HOME),line,bytes,false)
+            if closing.load() != 0 && line.contains("\"kind\":\"head\"") && result.is_ok() {
+              let _ = offered.send(clock_monotonic_us())
+            }
+            reply.tell(result)
+          }
+          _ => ()
+        }
+      }
+    })
+    spawn(s,fn() -> Unit {
+      let exp = match builders_replica::Exporter::new(
+        builders_core::ShellClient::new(),"/",db,root+"/replica",root,CL_ORIGIN,fn() { 1000.0 },
+      ) { Ok(v) => v; Err(e) => panic(e) }
+      while let Some(ask) = exports.recv() {
+        let pass = cl_is_pass(ask.line)
+        let ok = cl_run_exporter_ok(exp,ask)
+        if pass { let _ = passes.send(ok) }
+      }
+      exp.close()
+    })
+    let h = host_upkeep::CopiesHandle::start(w,s,root,plane,exports,clock_ms=Some(AtomicInt::new(1000)))
+    let requests = match registered.recv_timeout(5000L) { Ok(Some(q)) => q; _ => panic("register replica service") }
+    for _ in peers { debug_assert(old_hello.recv_timeout(5000L) is Ok(Some(true)), "initial backup reaches each keeper") }
+    debug_assert(passes.recv_timeout(5000L) is Ok(Some(true)), "finish the initial export")
+    let before = host_upkeep::kept_held(keeper,CL_HOME,CL_ORIGIN).gens[0].head
+    let initial = match before { Some(v) => v; None => panic("seed the healthy keeper") }
+    debug_assert(initial.messages == 3, "seed the old head")
+    for peer in peers {
+      let hello = "{\"method\":\"replica.hello\",\"workspace\":\"" + CL_HOME + "\",\"acceptCopies\":true}"
+      let req = host_mesh::PeerRequest::local(CL_HOME,peer,hello,plane)
+      debug_assert(requests.try_put(req).is_some(), "submit an admitted hello")
+    }
+    for _ in peers { debug_assert(hello_answered.recv_timeout(5000L) is Ok(Some(true)), "admit each online keeper's hello") }
+    // Let Copies process both hellos and their ordinary refresh before starting the drain.
+    h.poke()
+    h.advance_clock_ms(1000L)
+    debug_assert(passes.recv_timeout(5000L) is Ok(Some(true)), "finish the online keepers' ordinary refresh")
+    let configured = config(target)
+    debug_assert(station_sys::write_file_atomic(root+"/config.json",configured.to_bytes()), "save the shutdown configuration")
+    let routes = host_upkeep::delete_routes(CL_ORIGIN,CL_HOME,[],station_replica::read_backup_config(copies_close_json(configured)))
+    let tails : Array[base_codec::Json] = []
+    debug_assert(h.begin_deletion(), "reserve the deletion before shutdown")
+    debug_assert(store.delete_session(key,routes=Some(routes),tails=Some(tails),now=1001L) is Ok(true), "commit the deletion")
+    if slow_s3 {
+      let jobs = match station_store::cloud_delete_queue_list(store.db,ready_only=true) { Ok(v) => v; Err(e) => panic(e.message) }
+      debug_assert(jobs.length() == 1 && jobs[0].attempts == 0, "one S3 deletion stays pending without a completion notice")
+    }
+    let began = clock_monotonic_us()
+    let until_us = began + 2000000L
+    let reply = match h.begin_deletion_drain(until_us=until_us) { Some(v) => v; None => panic("start deletion drain") }
+    closing.store(1)
+    h.removed(key,CL_HOME,[tid],tails[0])
+    h.end_deletion()
+    received = match offered.recv_timeout((until_us-clock_monotonic_us())/1000L) {
+      Ok(Some(at)) => at < until_us
+      _ => false
+    }
+    if received {
+      let kept = host_upkeep::kept_held(keeper,CL_HOME,CL_ORIGIN).gens[0].head
+      let head = match kept { Some(v) => v; None => panic("read kept deletion head") }
+      debug_assert(head.gen == initial.gen && head.to > initial.to && head.messages == 0, "receive the new deletion head in the same generation")
+    }
+    let left = (until_us-clock_monotonic_us())/1000L
+    drained = reply.recv_timeout((if left > 0L { left } else { 0L }) + 350L) is Ok(Some(Ok(())))
+    elapsed = clock_monotonic_us() - began
+    h.stop()
+    exports.close()
+    plane.input.close()
+  })
+  store.close()
+  host_native::release_shell()
+  let name = if slow_s3 { "slow S3" } else { "slow first keeper" }
+  io_println(w,name+": elapsed_us="+elapsed.to_string()+" healthy_in_budget="+received.to_string()+" unanswered_asks="+slow_asks.load().to_string())
+  debug_assert(slow_s3 || slow_asks.load() == 1, "the first keeper really had an unanswered request")
+  debug_assert(drained && elapsed >= 1950000L && elapsed < 2350000L, "the slow target ends at the original shared deadline")
+  debug_assert(received, name + " starved the healthy keeper")
+}

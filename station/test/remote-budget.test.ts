@@ -21,12 +21,12 @@ after(async () => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 
-function station(jobsEnds?: (store: Store, ids: readonly string[]) => Promise<Record<string, { state: string; endedAt: number | null }>>) {
+function station(jobsEnds?: (store: Store, ids: readonly string[], interactive?: boolean, withNotices?: boolean) => Promise<Record<string, { state: string; endedAt: number | null; notices?: { at: number; text: string }[] }>>) {
   const dir = mkdtempSync(join(tmpdir(), "remote-budget-"));
   dirs.push(dir);
   const store = Store.open(":memory:");
   const jobs = new Jobs({ store, data: dir, notify: () => {}, link: () => null });
-  const remote = new Remote({ data: dir, store, jobs, notify: () => {}, version: "0.1.1", ...(jobsEnds ? { jobsEnds: (ids) => jobsEnds(store, ids) } : {}) });
+  const remote = new Remote({ data: dir, store, jobs, notify: () => {}, version: "0.1.1", ...(jobsEnds ? { jobsEnds: (ids, interactive, withNotices) => jobsEnds(store, ids, interactive, withNotices) } : {}) });
   cleanup.push(async () => {
     await remote.close();
     await jobs.shutdown();
@@ -200,6 +200,86 @@ describe("remote's budget", { concurrency: true }, () => {
     assert.deepEqual(batchSizes.sort((a, b) => b - a), [500, 20]);
     for (let i = 0; i < 5; i++) assert.equal(existsSync(join(incoming, `task${i}`)), false);
     for (let i = 5; i < N; i++) assert.equal(existsSync(join(incoming, `task${i}`)), true);
+  });
+
+  test("attach push_missed batches >500 incoming dirs off-thread via jobsEnds(withNotices=true)", async () => {
+    const batches: { size: number; interactive?: boolean; withNotices?: boolean }[] = [];
+    let readEnds: ((ids: readonly string[], withNotices?: boolean) => Record<string, { state: string; endedAt: number | null; notices?: { at: number; text: string }[] }>) | null = null;
+    const r = station(async (_store, ids, interactive, withNotices) => {
+      batches.push({ size: ids.length, interactive, withNotices });
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      return readEnds!(ids, withNotices);
+    });
+    readEnds = r.store.jobsEnds.bind(r.store);
+    const origGetJob = r.store.getJob.bind(r.store);
+    const origJobNotices = r.store.jobNotices.bind(r.store);
+    let onThreadJobsEnds = 0;
+    let getJobCalls = 0;
+    let jobNoticesCalls = 0;
+    r.store.jobsEnds = (ids: readonly string[], withNotices?: boolean) => (onThreadJobsEnds++, readEnds!(ids, withNotices));
+    r.store.getJob = (id: string) => (getJobCalls++, origGetJob(id));
+    r.store.jobNotices = (id: string, limit: number) => (jobNoticesCalls++, origJobNotices(id, limit));
+
+    const now = Date.now();
+    const incoming = join(r.remote.root, "incoming");
+    mkdirSync(incoming, { recursive: true });
+    const N = 520;
+    const endedAt = now - 60_000;
+    const emptyHash = hash(["exited", endedAt, []]);
+    for (let i = 0; i < N; i++) {
+      const name = `pm${i}`;
+      mkdirSync(join(incoming, name), { recursive: true });
+      r.store.insertJob({
+        id: `remote_${name}`, sessionKey: "remote:ws:peer-a:s", name, command: "true", cwd: r.dir,
+        port: null, token: `t-pm-${i}`, state: "exited", pgid: null, exitCode: 0,
+        startedAt: endedAt - 1000, endedAt, restarts: 0, log: join(r.dir, `${name}.log`), watch: false,
+      });
+      if (i === 0) {
+        r.store.addJobNotice(`remote_${name}`, "first");
+        r.store.addJobNotice(`remote_${name}`, "second");
+        const withNoticeHash = hash(["exited", endedAt, origJobNotices(`remote_${name}`, 20)]);
+        writeFileSync(join(incoming, name, "task.json"), JSON.stringify({ workspace: "ws", station: "peer-a", push: `ref_${i}`, pushed: withNoticeHash }));
+      } else if (i === 518) {
+        // Never pushed yet.
+        writeFileSync(join(incoming, name, "task.json"), JSON.stringify({ workspace: "ws", station: "peer-a", push: `ref_${i}` }));
+      } else if (i === 519) {
+        // Late OOM notice added after `pushed`.
+        r.store.addJobNotice(`remote_${name}`, "oom killed");
+        writeFileSync(join(incoming, name, "task.json"), JSON.stringify({ workspace: "ws", station: "peer-a", push: `ref_${i}`, pushed: emptyHash }));
+      } else {
+        writeFileSync(join(incoming, name, "task.json"), JSON.stringify({ workspace: "ws", station: "peer-a", push: `ref_${i}`, pushed: emptyHash }));
+      }
+    }
+
+    const pushedRefs: string[] = [];
+    r.remote.attach(async (_target, _ws, request) => {
+      if (request.method === "task.changed" && typeof request.ref === "string") pushedRefs.push(request.ref);
+      return { taken: true };
+    });
+
+    const deadline = Date.now() + 10_000;
+    while (pushedRefs.length < 2 && Date.now() < deadline) await new Promise((res) => setTimeout(res, 15));
+    assert.deepEqual([...pushedRefs].sort(), ["ref_518", "ref_519"]);
+    assert.equal(onThreadJobsEnds, 0, "push_missed must never hit Store.jobsEnds synchronously on main thread");
+    assert.deepEqual(batches.map((b) => b.size).sort((a, b) => b - a), [500, 20]);
+    for (const b of batches) {
+      assert.equal(b.interactive, false);
+      assert.equal(b.withNotices, true);
+    }
+    assert.ok(getJobCalls <= 2, `getJob only for changed tasks, got ${getJobCalls}`);
+    assert.ok(jobNoticesCalls <= 2, `jobNotices only for changed tasks, got ${jobNoticesCalls}`);
+
+    // Real-DB hash parity: Store.jobsEnds(..., true) matches Store.getJob + Store.jobNotices(id, 20) byte-for-byte.
+    const endedSample = readEnds!(["remote_pm0", "remote_pm1", "remote_pm519"], true);
+    for (const jid of ["remote_pm0", "remote_pm1", "remote_pm519"]) {
+      const job = origGetJob(jid)!;
+      const end = endedSample[jid]!;
+      assert.equal(
+        hash([end.state, end.endedAt, end.notices ?? []]),
+        hash([job.state, job.endedAt, origJobNotices(jid, 20)]),
+        `hash parity for ${jid}`,
+      );
+    }
   });
 
   test("when a tree last changed is not looked for past its bound, nor on another disk", async () => {

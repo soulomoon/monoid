@@ -20,6 +20,7 @@
 
 import assert from "node:assert/strict";
 import { buildPion, nodeSql, spaced } from "./parity-b6d2-budgets-support.mjs";
+import { MD_LAYOUT } from "../../../client/core-ts/src/db/md-layout.ts";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -29,7 +30,8 @@ import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { CHAT_READS } from "../../../client/core-ts/src/db/chat-reads.ts";
-import { ensureChatColumns, ensureFilesKept, ensureKept, ensureLetters, ensureLogBytes, ensureLogNumbers, ensureMdKept, ensureMoved, ensureSlackSaid, ensureSlackWho, migrate } from "../../../client/core-ts/src/db/schema.ts";
+import { THREAD_UNREAD, ensureChatColumns, ensureFilesKept, ensureKept, ensureLetters, ensureLogBytes, ensureLogNumbers, ensureMdKept, ensureMoved, ensureSlackSaid, ensureSlackWho, migrate } from "../../../client/core-ts/src/db/schema.ts";
+import { SessionsThreadsStore } from "../../../client/core-ts/src/db/sessions-threads.ts";
 import { makeRng, slackItem } from "./slack-fuzz.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
@@ -42,23 +44,17 @@ const storeDir = path.join(repoRoot, "pion/client-core/packages/store/src");
 /// says. Those of the chat list's tables apart (`KNOWN_CHAT_PLAN_GAPS`): never one reading `chat` whole but those
 /// `KNOWN_CHAT_SCANS` names.
 const KNOWN_PLAN_GAPS = {
-  "cache_usage.pion:SELECT tbl, station, id, bytes FROM log_bytes #d0e53c": "SCAN log_bytes",
-  "cache_usage.pion:SELECT 'entry', station, thread, sum(length(json)) FROM entry GROUP BY s #e50a21": "SCAN entry",
-  "cache_usage.pion:SELECT 'transcript', station, session, sum(length(json)) FROM transcript #a63b4e": "SCAN transcript",
-  "cache_usage.pion:SELECT station, session, thread FROM thread_member ORDER BY station, ses #9b7858": "SCAN thread_member USING COVERING INDEX sqlite_autoindex_thread_member_1",
-  "cache_usage.pion:SELECT station, session, sum(size) FROM file_kept GROUP BY station, sess #5ce83b": "SCAN file_kept USING INDEX sqlite_autoindex_file_kept_1",
-  "cache_usage.pion:SELECT station, of, sum(size) FROM md_kept GROUP BY station, of #1920b2": "SCAN md_kept USING INDEX md_kept_of",
   "chat_list.pion:SELECT station, thread, json FROM outbox ORDER BY station, thread #baa373": "SCAN outbox USING INDEX sqlite_autoindex_outbox_1",
   "chat_list.pion:SELECT key, station, json FROM pending ORDER BY station, key #ac1f3a": "SCAN pending USING INDEX pending_station",
   "chat_list.pion:SELECT station, id, json FROM changing ORDER BY station, id #4943c2": "SCAN changing USING INDEX sqlite_autoindex_changing_1",
   "chat_list.pion:SELECT id, json, confirmed FROM workspace ORDER BY id #9997cc": "SCAN workspace USING INDEX sqlite_autoindex_workspace_1",
   "jobs_kept.pion:SELECT rowid FROM job NOT INDEXED WHERE open = 0 ORDER BY rowid DESC LIM #ee2177": "SCAN job",
-  "md.pion:SELECT coalesce(sum(size), 0) FROM md_kept #e1a0e9": "SCAN md_kept",
-  "md.pion:SELECT station, key, size FROM md_kept ORDER BY used #d9b30e": "SCAN md_kept USING INDEX md_kept_used",
+  "md.pion:SELECT coalesce(sum(size), 0) FROM md_kept #e1a0e9": "SCAN md_kept USING COVERING INDEX md_kept_of",
+  "md.pion:SELECT station, key, size FROM md_kept ORDER BY used, station, key #ab1ca4": "SCAN md_kept USING COVERING INDEX md_kept_used",
   "ops.pion:SELECT station, thread, seq, n, at, text FROM said WHERE instr(lower(tex #c082b3": "SCAN said USING INDEX said_at",
   "slack_said.pion:SELECT DISTINCT station, session FROM transcript #d3f073": "SCAN transcript USING COVERING INDEX transcript_n",
   "slack_said.pion:SELECT user, who FROM slack_who WHERE station = ? ORDER BY first, user #3a2633": "USE TEMP B-TREE FOR ORDER BY",
-  "transcript.pion:SELECT t.json FROM json_each(?) AS k CROSS JOIN thread AS t WHERE t.stat #7c62c1": "USE TEMP B-TREE FOR ORDER BY",
+  "transcript.pion:SELECT t.json, t.last, t.read, t.unread FROM json_each(?) AS k CROSS JOI #577473": "USE TEMP B-TREE FOR ORDER BY",
   "transcript_room.pion:WITH RECURSIVE x(station, session) AS ( SELECT station, session FROM (SE #0eacbe": "SCAN transcript USING COVERING INDEX transcript_n; USE TEMP B-TREE FOR ORDER BY",
   "transcript_room.pion:SELECT kind, station, id FROM log_use WHERE evicted = 1 #37cccb": "SCAN log_use USING COVERING INDEX log_use_evicted"
 };
@@ -67,6 +63,12 @@ const KNOWN_PLAN_GAPS = {
 /// `groupSummary*` their groups; printed beside with `CORE_PERF_PRINT=1`)
 const KNOWN_CHAT_PLAN_GAPS = {
   "chat_filter.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord FR #948c60": "USE TEMP B-TREE FOR ORDER BY",
+  "chat_filter.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord, g #18244e": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
+  "chat_filter.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord, g #675305": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
+  "chat_filter.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord, g #72171d": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
+  "chat_filter.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord, g #9ab169": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
+  "chat_filter.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord, g #d5f795": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
+  "chat_filter.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord, g #e5aeb2": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
   "chat_list.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord FR #ed50e4": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
   "chat_list.pion:SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord FR #fb9de7": "USE TEMP B-TREE FOR LAST 3 TERMS OF ORDER BY",
   "chat_list.pion:SELECT c.station, c.archived, c.id, c.title, c.mine FROM chat_agent AS a #176637": "USE TEMP B-TREE FOR ORDER BY",
@@ -365,6 +367,14 @@ test("no store statement reads chat whole, and the others' gaps are the known on
   const { whole, parts } = storeStatements();
   assert.ok(whole.length > 150, `the store's statements were found (${whole.length}, ${parts} built of parts)`);
   const db = dbs[3].sql.raw;
+  // (made only as a station's logs are first counted in parts: `transcript_room.pion` `log_count_cursor_ddl`)
+  db.exec("CREATE TABLE IF NOT EXISTS pc_log_count (tbl TEXT NOT NULL PRIMARY KEY, station TEXT NOT NULL, k NOT NULL, n INTEGER NOT NULL) WITHOUT ROWID");
+  // (made lazily on first profile_pace write so cold-start open runs zero extra DDL: `profile_pace.pion` `sql_ensure_profile_pace`)
+  db.exec("CREATE TABLE IF NOT EXISTS profile_pace (address TEXT PRIMARY KEY, etag TEXT NOT NULL, rev TEXT NOT NULL, from_hour INTEGER NOT NULL, max_hour INTEGER NOT NULL, max_quarter INTEGER NOT NULL, body TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+  // Only present during the bounded copy. Check both ordered range plans against the real shadow.
+  db.exec("SAVEPOINT md_copy_plan");
+  db.exec(MD_LAYOUT.MD_START);
+  db.exec("DELETE FROM meta WHERE key = 'md_kept_copy'");
   const plan = (sql) => db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all();
   const gaps = {};
   const chatGaps = {};
@@ -403,10 +413,150 @@ test("no store statement reads chat whole, and the others' gaps are the known on
     }
   }
   if (process.env.CORE_PERF_PRINT) console.log(JSON.stringify({ chatGaps, gaps, unprepared, tsGaps }, null, 1));
+  db.exec("ROLLBACK TO md_copy_plan; RELEASE md_copy_plan");
   assert.deepEqual(chatScans, KNOWN_CHAT_SCANS, "a statement reads chat whole (KNOWN_CHAT_SCANS only falls)");
   assert.deepEqual(chatGaps, KNOWN_CHAT_PLAN_GAPS, "chat list plans that sort apart (KNOWN_CHAT_PLAN_GAPS only falls)");
   assert.deepEqual(unprepared, KNOWN_UNPREPARED, "statements that do not prepare (KNOWN_UNPREPARED only falls)");
   assert.deepEqual(gaps, KNOWN_PLAN_GAPS, "plans that read a table whole or sort apart (KNOWN_PLAN_GAPS only falls)");
+});
+
+// The threads a reconnect's tally finds behind among the first of a station (`history_reads.pion`
+// `history_first_found`, byte for byte `sessions-threads.ts` `FIRST_FOUND`), by the same plan on a database the
+// TypeScript core made, one the Pion core's `open_account_db` made (whose `chat_recent` the runtime remakes later), and one from before (`chat_recent` of the first schema's three columns,
+// `thread_unread` made after the first views): each looked up by the thread's key, of those unread by `thread_unread`,
+// the latest by `thread_listed` as far as its LIMIT and the pinned by `chat_recent`. Never every listed thread of the
+// station walked (`thread_listed`, which SQLite takes without the key named), nor every chat of it (`chat_thread`, which
+// SQLite 3.53 took for the pinned without `chat_recent` named), and nothing sorted (`IN` makes the three one set).
+const FIRST_FOUND_PLAN = [
+  "SEARCH t USING INDEX sqlite_autoindex_thread_1 (station=? AND id=?)",
+  "LIST SUBQUERY 4",
+  "COMPOUND QUERY",
+  "LEFT-MOST SUBQUERY",
+  "SEARCH thread USING COVERING INDEX thread_unread (station=?)",
+  "UNION ALL",
+  "CO-ROUTINE (subquery-2)",
+  "SEARCH thread USING COVERING INDEX thread_listed (station=? AND listed=?)",
+  "SCAN (subquery-2)",
+  "UNION ALL",
+  "SEARCH chat USING INDEX chat_recent (archived=? AND pinned_at>?)",
+  "CORRELATED SCALAR SUBQUERY 5",
+  "SEARCH entry USING COVERING INDEX entry_n (station=? AND thread=?)",
+];
+test("the threads behind among the first are found by three small sets, by one plan on every database", async () => {
+  const made = {
+    ts: async (sql) => {
+      migrate(sql);
+      ensureChatColumns(sql, () => ({ state: null, watched: false }));
+      ensureLetters(sql);
+      ensureLogNumbers(sql);
+      sql.exec(THREAD_UNREAD);
+    },
+    pion: async (sql) => {
+      await pion.call(sql, "l5real.initPionDb", {}, false);
+    },
+    before: async (sql) => {
+      migrate(sql);
+      ensureLetters(sql);
+      ensureLogNumbers(sql);
+      sql.exec(THREAD_UNREAD);
+    },
+  };
+  const captureSql = (baseSql, bucket) => ({
+    raw: baseSql.raw,
+    exec: (s) => baseSql.exec(s),
+    run: (s, p) => baseSql.run(s, p),
+    all: (s, p) => {
+      bucket.push(s);
+      return baseSql.all(s, p);
+    },
+    close: () => baseSql.close(),
+  });
+  for (const [name, make] of Object.entries(made)) {
+    const sql = nodeSql(path.join(dir, `first-found-${name}.db`));
+    await make(sql);
+    const recent = String(sql.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'chat_recent'")[0]?.[0] ?? "");
+    if (name !== "pion") assert.equal(/WHERE archived = 0/.test(recent), name === "ts", `${name}: chat_recent ${recent}`);
+    assert.equal(sql.all("SELECT 1 FROM sqlite_master WHERE name = 'sqlite_stat1'").length, 0, `${name}: no sqlite_stat1`);
+
+    const tsRan = [];
+    const tsSql = captureSql(sql, tsRan);
+    const tsStore = new SessionsThreadsStore(
+      { sql: tsSql, readOnly: false, unbuilt: new Set(), cache: new Map() },
+      { summaryCame() {}, readRows() {}, tellLog() {}, forgetEntries() {} },
+    );
+    tsStore.firstFound();
+
+    const ops = [
+      {
+        label: "threadsBehind",
+        runTs: () => tsStore.threadsBehind("w/a", 20),
+        runPion: (s) => pion.call(s, "l5real.history", { what: "threadsBehind", station: "w/a", first: 20 }, false),
+        params: ["w/a", 20],
+        exactPlan: FIRST_FOUND_PLAN,
+      },
+      {
+        label: "threadIds(false)",
+        runTs: () => tsStore.threadIds("w/a", 20, false),
+        runPion: (s) => pion.call(s, "l5real.history", { what: "threadIds", station: "w/a", first: 20, older: false }, false),
+        params: ["w/a", 20],
+      },
+      {
+        label: "threadIds(true)",
+        runTs: () => tsStore.threadIds("w/a", 20, true),
+        runPion: (s) => pion.call(s, "l5real.history", { what: "threadIds", station: "w/a", first: 20, older: true }, false),
+        params: ["w/a", 20],
+      },
+      {
+        label: "entriesBatch",
+        runTs: () => tsStore.entriesFillBatch("w/a", [1, 2]),
+        runPion: (s) => pion.call(s, "l5real.history", { what: "entriesBatch", station: "w/a", ids: [1, 2] }, false),
+        params: ["[1,2]", "w/a"],
+        sameSql: false,
+      },
+      {
+        label: "threadPage",
+        runTs: () => tsStore.threadPage("w/a", 9, 64),
+        runPion: (s) => pion.call(s, "l5real.history", { what: "threadPage", station: "w/a", before: 9, most: 64 }, false),
+        params: ["w/a", 9, 64],
+      },
+      {
+        label: "sessionPage",
+        runTs: () => tsStore.sessionPage("w/a", "k", 32),
+        runPion: (s) => pion.call(s, "l5real.history", { what: "sessionPage", station: "w/a", after: "k", most: 32 }, false),
+        params: ["w/a", "k", 32],
+      },
+      {
+        label: "numbersBelow",
+        runTs: () => tsStore.numbersBelow("w/a", 1, 600, 512),
+        runPion: (s) => pion.call(s, "l5real.history", { what: "numbersBelow", station: "w/a", thread: 1, top: 600, most: 512 }, false),
+        params: ["w/a", 1, 600, 512],
+      },
+    ];
+    for (const op of ops) {
+      tsRan.length = 0;
+      op.runTs();
+      const tsStmt = tsRan[tsRan.length - 1];
+      const pionRan = [];
+      await op.runPion(captureSql(sql, pionRan));
+      const pionStmt = pionRan.filter((s) => !s.includes("sqlite_master"))[0];
+      assert.ok(tsStmt && pionStmt, `${name} ${op.label}: captured both SQL statements`);
+      if (op.sameSql !== false) {
+        assert.equal(spaced(pionStmt), spaced(tsStmt), `${name} ${op.label}: identical SQL in TS and Pion`);
+      }
+      const rows = sql.raw.prepare(`EXPLAIN QUERY PLAN ${pionStmt}`).all(...op.params);
+      if (process.env.CORE_PERF_PRINT) console.log(JSON.stringify({ plan: `${name}:${op.label}`, rows: rows.map((r) => r.detail) }));
+      if (op.exactPlan) {
+        assert.deepEqual(rows.map((r) => String(r.detail).replace("COVERING INDEX chat_recent", "INDEX chat_recent")), op.exactPlan, `${name}: ${op.label}`);
+      } else {
+        assert.deepEqual(badOf(rows), [], `${name}: ${op.label} plan has no scan or temp B-tree: ${JSON.stringify(rows.map((r) => r.detail))}`);
+      }
+      if (op.label === "entriesBatch") {
+        const correlated = rows.filter((r) => String(r.detail).includes("CORRELATED SCALAR SUBQUERY")).length;
+        assert.equal(correlated, 3, `${name}: entriesBatch evaluates lo/hi once each (3 correlated subqueries, not 5)`);
+      }
+    }
+    sql.close();
+  }
 });
 
 test("scoped marks probe the composite key and return the same rows at 10 and 1000 marks", () => {
@@ -473,4 +623,264 @@ test("station events read in proportion to what they write at 1× and 3×", asyn
     assert.ok(three.bytes <= Math.max(8192, one.bytes) * 1.2 * Math.max(1, three.writtenBytes / Math.max(1, one.writtenBytes)), event);
     if (process.env.CORE_PERF_PRINT) console.log(JSON.stringify({ event, samples }));
   }
+});
+
+test("letters_told (200 letters) + keep_file (10 thumbs) batch into a single soon COMMIT", async () => {
+  const { sql, stations } = dbs[1];
+  const station = stations[0].address;
+  sql.run(
+    "INSERT OR REPLACE INTO thread (station,id,listed,json,last,read,unread) VALUES (?,99,1,?,0,0,0)",
+    [station, JSON.stringify({ id: 99, letters: 0, lettersLast: 0 })],
+  );
+  const { ok, count } = await pion.call(
+    sql,
+    "perf.cacheWritesSoon",
+    { workspace: WS, station, thread: 99, letterCount: 200, keepCount: 10, flush: true },
+  );
+  assert.deepEqual(ok, { letters: 200, kept: 10 });
+  assert.equal(count.transactions, 1, `expected 1 COMMIT for 200 letters + thread summary + 10 thumbs, got ${JSON.stringify(count)}`);
+  assert.ok(count.writes >= 211, `expected >=211 writes, got ${count.writes}`);
+  assert.deepEqual(sql.all("SELECT count(*) FROM letter WHERE station = ? AND thread = 99", [station]), [[200]]);
+  assert.deepEqual(sql.all("SELECT json_extract(json, '$.lettersLast') FROM thread WHERE station = ? AND id = 99", [station]), [[200]]);
+  assert.deepEqual(sql.all("SELECT count(*) FROM file_kept WHERE station = ? AND session = 'c-0' AND name LIKE 'perf-thumb-%'", [station]), [[10]]);
+});
+
+test("StationEvents mixed bursts (81 shared delta + 5 SSE + thread list + letters) coalesce into 1 COMMIT with <= 4 shared_mark queries", async () => {
+  const { sql, stations } = dbs[1];
+  const station = stations[0].address;
+  sql.run(
+    "INSERT OR REPLACE INTO thread (station,id,listed,json,last,read,unread) VALUES (?,99,1,?,0,0,0)",
+    [station, JSON.stringify({ id: 99, letters: 0, lettersLast: 0 })],
+  );
+  let sharedMarkSelects = 0;
+  const origAll = sql.all;
+  sql.all = (s, p) => {
+    if (/SELECT\b[\s\S]*\bFROM\s+shared_mark\b/i.test(s)) sharedMarkSelects += 1;
+    return origAll(s, p);
+  };
+  try {
+    const { ok, count } = await pion.call(
+      sql,
+      "perf.stationEventsSoonBench",
+      { workspace: WS, station, sharedCount: 81, letterCount: 20, flush: true },
+    );
+    assert.deepEqual(ok, { shared: 81, letters: 20 });
+    assert.equal(count.transactions, 1, `expected 1 COMMIT for all StationEvents + delta + SSE + thread list + letters, got ${JSON.stringify(count)}`);
+    assert.ok(sharedMarkSelects <= 4, `expected <= 4 SELECT FROM shared_mark across marks + 81 delta + 2 SSE bursts, got ${sharedMarkSelects}`);
+    assert.deepEqual(sql.all("SELECT count(*) FROM chat WHERE station = ? AND id LIKE 'sh-%'", [station]), [[81]]);
+  } finally {
+    sql.all = origAll;
+  }
+});
+
+test("existing chat updates hit targeted UPDATE (0 INSERT INTO chat) with intact chat_counts and list view", async () => {
+  const { sql, stations } = dbs[1];
+  const station = stations[0].address;
+  const baseChat = (overrides = {}) => ({
+    id: "targeted-gate-1",
+    ord: 1,
+    thread: 7001,
+    session: "targeted-gate-1",
+    clientKey: "ck-gate-1",
+    title: "Targeted Gate",
+    project: "Alpha",
+    lastActiveAt: NOW + 1000,
+    mine: false,
+    unread: false,
+    agents: [],
+    tags: ["red"],
+    last: { text: "v0" },
+    ...overrides,
+  });
+  await pion.call(sql, "budget.open", { workspace: WS, station, sub: "s-tg", email: "alice@example.com", openAccount: true });
+  // Seed initial row so `made = 5` and all derived columns + chat_counts are initialized.
+  await pion.call(sql, "budget.snapshot", { chats: [baseChat()] });
+
+  let insertChat = 0;
+  let targetedUpdate = 0;
+  const origRun = sql.run;
+  sql.run = (s, p) => {
+    if (/^INSERT INTO chat\b/i.test(s)) insertChat += 1;
+    if (/^UPDATE chat SET json = \?1,/i.test(s)) targetedUpdate += 1;
+    return origRun(s, p);
+  };
+  try {
+    // 1) json-only update
+    await pion.call(sql, "budget.snapshot", { chats: [baseChat({ last: { text: "v1-json-only" } })] });
+    // 2) json + last_active update
+    await pion.call(sql, "budget.snapshot", { chats: [baseChat({ lastActiveAt: NOW + 2000, last: { text: "v2-active" } })] });
+    // 3) json + state/running/waiting/tone/asks update
+    const runAgents = [{ key: "ag-gate", process: "running" }];
+    await pion.call(sql, "budget.snapshot", { chats: [baseChat({ lastActiveAt: NOW + 2000, agents: runAgents, last: { text: "v3-running" } })] });
+    // 4) json + unread update (keeping agents=runAgents so only unread changes)
+    await pion.call(sql, "budget.snapshot", { chats: [baseChat({ lastActiveAt: NOW + 2000, agents: runAgents, unread: true, last: { text: "v4-unread" } })] });
+  } finally {
+    sql.run = origRun;
+  }
+  assert.equal(insertChat, 0, `expected 0 INSERT INTO chat on hot-path updates, got ${insertChat}`);
+  assert.equal(targetedUpdate, 4, `expected 4 targeted UPDATE chat statements, got ${targetedUpdate}`);
+  assert.deepEqual(
+    sql.all("SELECT last_active, state, running, unread, made FROM chat WHERE station = ? AND archived = 0 AND id = 'targeted-gate-1'", [station]),
+    [[NOW + 2000, "run", 1, 1, 5]],
+  );
+  const counts = sql.all(
+    "SELECT sum(n), sum(run) FROM chat_counts WHERE station = ? AND project = 'Alpha' AND unread = 1 AND mine = 0",
+    [station],
+  );
+  assert.ok(counts[0][0] >= 1 && counts[0][1] >= 1, `chat_counts must reflect targeted status+unread updates: ${JSON.stringify(counts)}`);
+  const listed = await pion.call(sql, "chats.filter", { workspace: WS, stations, me: "alice@example.com", now: NOW + 3000, tzMin: 540, lang: "zh", window: 50, lists: [{ project: "Alpha", unread: true }] });
+  assert.ok(JSON.stringify(listed.ok).includes("targeted-gate-1"), "updated chat must appear in filtered list view");
+});
+
+/// What a gate asked of the database, split by the steps it began with `SELECT 'gate:<step>'`: step → the statements.
+function gateSteps(log) {
+  const steps = {};
+  let at = "before";
+  for (const { sql } of log) {
+    const step = /^SELECT 'gate:(\w+)'$/.exec(String(sql ?? ""));
+    if (step) at = step[1];
+    else (steps[at] ??= []).push(String(sql ?? ""));
+  }
+  return steps;
+}
+
+// `workspaceMarks`' station alerts (#12273): one statement for every station of the workspace read cold, none while
+// nothing moved (held by the station tables' generation), and read again once an overview is written.
+test("workspaceMarks reads every station's alerts in one statement cold and none again until an overview moves", async () => {
+  const touched = (sqls) => sqls.filter((s) => /\bstation_part\b/.test(s)).length;
+  const seen = {};
+  for (const scale of [1, 3]) {
+    const { sql, stations } = dbs[scale];
+    const addresses = stations.map((s) => s.address);
+    pion.log = [];
+    let ok;
+    try {
+      ({ ok } = await pion.call(sql, "perf.workspaceMarksGate", { workspace: WS, stations: addresses, refreshes: 20 }));
+    } finally {
+      seen[scale] = gateSteps(pion.log);
+      pion.log = null;
+    }
+    const steps = seen[scale];
+    assert.deepEqual(Object.keys(ok.cold), addresses, `${scale}×: every station's alerts read`);
+    assert.ok(touched(steps.cold ?? []) <= 1, `${scale}×: cold read asks station_part at most once: ${JSON.stringify(steps.cold)}`);
+    assert.equal(ok.same, 20, `${scale}×: 20 refreshes answer what was held`);
+    assert.equal((steps.steady ?? []).length, 0, `${scale}×: 20 refreshes ask nothing: ${JSON.stringify(steps.steady)}`);
+    const last = addresses[addresses.length - 1];
+    assert.match(ok.after[last], /token_revoked/, `${scale}×: the overview written is read again`);
+    assert.doesNotMatch(ok.cold[last], /token_revoked/);
+    for (const st of addresses.slice(0, -1)) assert.equal(ok.after[st], ok.cold[st], `${scale}×: ${st} unchanged`);
+    assert.ok(touched(steps.after ?? []) <= 1, `${scale}×: read again in one statement: ${JSON.stringify(steps.after)}`);
+  }
+  assert.equal((seen[3].cold ?? []).length, (seen[1].cold ?? []).length, "as many statements at 6 stations as at 2");
+});
+
+// `thread_digest` (#12266), the Pion core's own sidecar of `thread`: a row the TypeScript core's write on `thread` makes
+// stale goes with that write (the triggers `thread_digest_drop_ins`/`_upd`/`_del`, in its statement and its
+// transaction), every other row survives both cores opening the database again, and the cold start's read of them
+// (`cc_thread_list.pion` `load_persisted_thread_held`, read out of its source) finds them by key.
+test("a TypeScript core's write on thread drops the digests it makes stale, and the rest survive a cold open", async () => {
+  const file = path.join(dir, "thread-digest.db");
+  const make = (sql) => {
+    migrate(sql);
+    ensureChatColumns(sql, () => ({ state: null, watched: false }));
+    for (const ensure of [ensureLetters, ensureMoved, ensureKept, ensureLogBytes, ensureLogNumbers, ensureFilesKept, ensureMdKept, ensureSlackSaid, ensureSlackWho]) ensure(sql);
+  };
+  let sql = nodeSql(file);
+  make(sql);
+  await pion.call(sql, "l5real.initPionDb", {}, false);
+  const triggers = sql.all("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'thread' AND name LIKE 'thread_digest_drop_%' ORDER BY name").map((r) => r[0]);
+  assert.deepEqual(triggers, ["thread_digest_drop_del", "thread_digest_drop_ins", "thread_digest_drop_upd"]);
+  const [st, other] = [`${WS}/st-0`, `${WS}/st-1`];
+  const N = 12;
+  const putThread = (station, id) =>
+    sql.run("INSERT INTO thread (station, id, listed, json, last, read, unread) VALUES (?, ?, 1, ?, 10, 10, 0)", [station, id, JSON.stringify({ id, last: 10, read: 10, unread: 0 })]);
+  const putDigest = (station, id) => sql.run("INSERT OR REPLACE INTO thread_digest (station, id, digest) VALUES (?, ?, ?)", [station, id, `d-${id}`]);
+  for (let id = 1; id <= N; id++) {
+    putThread(st, id);
+    putDigest(st, id);
+  }
+  putThread(other, 2);
+  putDigest(other, 2);
+  // (a digest left of a thread gone, its thread put back by the other core)
+  putDigest(st, N + 1);
+  const held = (s = sql, station = st) => s.all("SELECT id FROM thread_digest WHERE station = ? ORDER BY id", [station]).map((r) => r[0]);
+  assert.equal(held().length, N + 1);
+
+  // The TypeScript core's writes, straight to `thread`.
+  sql.run("UPDATE thread SET read = 12, unread = 0, json = ? WHERE station = ? AND id = 2", [JSON.stringify({ id: 2, last: 12, read: 12, unread: 0 }), st]);
+  sql.run("DELETE FROM thread WHERE station = ? AND id = 3", [st]);
+  sql.run("INSERT OR REPLACE INTO thread (station, id, listed, json, last, read, unread) VALUES (?, 4, 1, ?, 11, 10, 1)", [st, JSON.stringify({ id: 4, last: 11, read: 10, unread: 1 })]);
+  putThread(st, N + 1);
+  // One rolled back takes its drop back with it.
+  sql.exec("BEGIN");
+  sql.run("UPDATE thread SET listed = 0 WHERE station = ? AND id = 5", [st]);
+  assert.ok(!held().includes(5), "dropped in the write's own statement");
+  sql.exec("ROLLBACK");
+  const kept = [1, 5, 6, 7, 8, 9, 10, 11, 12];
+  assert.deepEqual(held(), kept, "the stale digests dropped, every other kept");
+  assert.deepEqual(held(sql, other), [2], "another station's same thread untouched");
+  sql.close();
+
+  // Both cores open it again cold: the TypeScript core's migrations, then the Pion core's `open_account_db`.
+  sql = nodeSql(file);
+  make(sql);
+  await pion.call(sql, "l5real.initPionDb", {}, false);
+  assert.deepEqual(held(), kept, "kept across a cold open of both cores");
+  const source = fs.readFileSync(path.join(repoRoot, "pion/client-core/packages/sync/src/cc_thread_list.pion"), "utf8");
+  const read = literals(source).map(({ value }) => value).find((v) => v.startsWith("SELECT d.id, d.digest FROM thread_digest"));
+  assert.ok(read, "the cold start's read found in its source");
+  assert.deepEqual(sql.all(read, [st]).map((r) => [r[0], r[1]]), kept.map((id) => [id, `d-${id}`]), "the cold start reads every one kept");
+  const plan = sql.raw.prepare(`EXPLAIN QUERY PLAN ${read}`).all(st);
+  assert.deepEqual(badOf(plan), [], `the cold start's read is by key: ${JSON.stringify(plan.map((r) => r.detail))}`);
+  sql.close();
+});
+
+// Physical SQLite write-amplification and real COMMIT regression gates (Wave-2 G1):
+// runs on a real file-backed WAL SQLite database (`parity_cli`'s `sql_phys_meter.c`, matching
+// `client/shell/src/sql.rs` PRAGMAs) and measures `SQLITE_DBSTATUS_CACHE_WRITE` (`dirtyPages`)
+// and `sqlite3_commit_hook` (`commits`).
+test("physical SQLite dirty_pages and real COMMIT regression gates", async () => {
+  const dbPath = path.join(dir, "physical-write-gate.db");
+  const { ok } = await pion.call(
+    null,
+    "perf.physicalWriteGate",
+    {
+      dbPath,
+      workspace: WS,
+      station: `${WS}/st-phys`,
+      replayCount: 30,
+      summaryUpdates: 20,
+      detailBytes: 122880,
+      burstEntries: 50,
+    },
+    false,
+  );
+  if (process.env.CORE_PERF_PRINT) console.log(JSON.stringify({ physicalWriteGate: ok }, null, 1));
+
+  // (a) Identical replay zero-dirty-pages gate: replaying 30 identical entry/letter/job/thread records
+  // must write 0 physical dirty pages (guarded writes + targeted thread updates).
+  for (const kind of ["entry", "letter", "job", "thread"]) {
+    const r = ok.replay[kind];
+    assert.equal(r.dirtyPages, 0, `identical ${kind} replay must dirty 0 physical pages, got ${JSON.stringify(r)}`);
+  }
+
+  // (b) session_detail split-table write-amplification gate: with a 120 KB session_detail present,
+  // 20 consecutive session.summary updates must stay far below an inline rewrite (~30+ pages/update).
+  // Baseline measured: 40 dirty pages across 20 updates (2.00 pages/update); ceiling: <= 5 pages/update (100 total).
+  const sd = ok.sessionDetailSplit;
+  assert.equal(sd.inlineIsNull, true, `session.detail must remain NULL on split write: ${JSON.stringify(sd)}`);
+  assert.ok(sd.detailLen >= 122880, `session_detail must hold >=120 KB payload: ${JSON.stringify(sd)}`);
+  assert.equal(sd.commits, 20, `expected 20 real commits across 20 flushed summary updates: ${JSON.stringify(sd)}`);
+  const pagesPerUpdate = sd.dirtyPages / sd.updates;
+  assert.ok(
+    sd.dirtyPages > 0 && pagesPerUpdate <= 5,
+    `session.summary updates with 120 KB session_detail must dirty <= 5 pages/update, got ${pagesPerUpdate.toFixed(2)} (${JSON.stringify(sd)})`,
+  );
+
+  // (c) Batch sync real COMMIT coalescing gate: 50 new entries in one burst must commit in O(1) real commits.
+  // Baseline measured: 1 real commit, 12 dirty pages; ceiling: <= 2 commits, <= 24 dirty pages.
+  const bc = ok.burstCommit;
+  assert.equal(bc.entriesStored, 50, `all 50 burst entries must be stored: ${JSON.stringify(bc)}`);
+  assert.ok(bc.dirtyPages > 0 && bc.dirtyPages <= 24, `50-entry burst must flush 1..24 physical dirty pages, got ${JSON.stringify(bc)}`);
+  assert.ok(bc.commits >= 1 && bc.commits <= 2, `50-entry burst must coalesce into O(1) real commits (<=2), got ${JSON.stringify(bc)}`);
 });

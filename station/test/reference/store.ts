@@ -25,7 +25,8 @@ import { SESSION_BINDINGS_PENDING, SESSION_BINDINGS_SELECTED, sessionBindingsRea
 import { sessionUpJobsReady } from "../../src/store/session-up-jobs.ts";
 import { WORKSPACE_UP_JOBS, remoteForm, remoteFormWs, workspaceUpJobsReady } from "./backfill/workspace-up-jobs.ts";
 import { JOB_NAME_FIRST_LARGE, JOB_NAME_FIRST_PENDING, JOB_NAME_FIRST_ROW, checkJobNameFirst } from "./backfill/job-name-first.ts";
-import { SAID_BATCH_SIZE, SAID_INFORMATIONAL, SAID_LATEST, SAID_SCAN, SAID_STATE, saidBoundary } from "../../src/store/said-state.ts";
+import { sidebarRead } from "./backfill/said-state.ts";
+import { SAID_BATCH_SIZE, SAID_LATEST, SAID_SCAN, SAID_STATE, type Latest, saidBoundary } from "../../src/store/said-state.ts";
 import { archiveLastKey } from "./backfill/archive-last.ts";
 import { PAGE_LETTER_KEYS, PAGE_LETTER_KEYS_AFTER, pageLetterReady } from "./backfill/page-letter-index.ts";
 import { legacyMergedReadReady } from "../../src/store/legacy-edits-build.ts";
@@ -35,7 +36,7 @@ import { ANSWER_AFTER, ANSWER_AT, ANSWER_BETWEEN, ASKED_DURING_NO_PROPOSAL, ASKE
 import { TURN_COUNT_BATCH } from "./turn-state.ts";
 import { type UsageGroup, usageGroupOf } from "../../src/store/usage.ts";
 import * as rows from "../../src/store/rows.ts";
-import { type CardAnswer, type DeliveryCardState, type EntryRow, type InWorkspace, JOBS_RUNNING, LEGACY_MESSAGE_KEYS_BEFORE, LEGACY_MESSAGES_BEFORE, MESSAGE_KEYS_BEFORE, MESSAGE_PAGE_ENTRIES, MESSAGES_BEFORE, type Membership, type MessageRow, type PendingMessage, PEOPLE_AT, SESSION_JOBS, SESSION_OF_RUNTIME, STILLFAIL_SURFACE, type ThreadRow, I64_MAX, MANUAL, authorKind, cardOf, liveShare, ending, parsed, saidBefore, sees, seesMissing, takeChars, toChatShare, toEntry, letterEntry, letterMessage, toMembership, toMessage, toThread } from "../../src/store/rows.ts";
+import { type CardAnswer, type DeliveryCardState, type EntryRow, type InWorkspace, JOBS_RUNNING, LEGACY_MESSAGE_KEYS_BEFORE, LEGACY_MESSAGES_BEFORE, MESSAGE_KEYS_BEFORE, MESSAGE_PAGE_ENTRIES, MESSAGES_BEFORE, type Membership, type MessageRow, type PendingMessage, PEOPLE_AT, SESSION_JOBS, SESSION_OF_RUNTIME, STILLFAIL_SURFACE, type ThreadRow, I64_MAX, MANUAL, XSHARE_IDLE_MS, authorKind, cardOf, liveShare, ending, parsed, saidBefore, sees, seesMissing, takeChars, toChatShare, toEntry, letterEntry, letterMessage, toMembership, toMessage, toThread } from "../../src/store/rows.ts";
 import { type Json, type SessionRow, toSession, type Store, makeStore, one, all, getSession, getThread, threadSessions, LAST_MESSAGE_PENDING, boundedEditKey, mergedWithBoundedEdit, SAID_PENDING, LEGACY_SAID_PENDING, PAGE_LETTER_PENDING, pendingCardNumber, threadsWithCards, TURN_COUNT_PENDING, USAGE_CHATS_PENDING, REMOTE_RUNS_PENDING } from "../../src/read/store.ts";
 
 export * from "../../src/read/store.ts";
@@ -51,6 +52,7 @@ export const nowMs = () => wall.now();
 export type ThreadSummary = {
   thread: ThreadRow; sessions: Membership[]; last: number; lastMessage: MessageRow | null; read: number; unread: number;
   people: string[]; firstText: string | null;
+  sidebar?: ReturnType<typeof stationChoice>;
   /// How many letters it has (store/rows.ts Letter), in either way.
   letters: number;
   /// Its own log of letters' last (store/schema.ts LETTERS; 0: none).
@@ -568,8 +570,10 @@ export function birthExternalThread(s: Store, key: string): number | null {
 /// Threads with their sessions, last entry, latest message and the viewer's unread count, most recently said in
 /// first: those of one session, one thread (or those named), or all. A list that only needs to know whether there are
 /// unread messages can ask for existence instead of their exact count. A workspace-scoped list checks membership
-/// before reading each thread's message and other details.
-export function listThreads(s: Store, viewer: string, session: string | null, thread: number | number[] | null, unread: "count" | "exists" | "none" = "count", visibleTo?: InWorkspace): ThreadSummary[] {
+/// before reading each thread's message and other details. Without `includeArchived` (all threads), only those a live
+/// chat is in: not hidden, their home session (if any) not archived, one of their sessions unarchived (in the
+/// workspace), read from `sessions_live`.
+export function listThreads(s: Store, viewer: string, session: string | null, thread: number | number[] | null, unread: "count" | "exists" | "none" = "count", visibleTo?: InWorkspace, sidebar?: number[], includeArchived = true): ThreadSummary[] {
   const base = "SELECT t.*, COALESCE(r.n, 0) AS read_n FROM threads t LEFT JOIN reads r ON r.thread = t.id AND r.viewer = ?1";
   const where: string[] = [], args: Json[] = [viewer];
   if (Array.isArray(thread)) {
@@ -585,9 +589,16 @@ export function listThreads(s: Store, viewer: string, session: string | null, th
   }
   const selected = where.length === 0 ? base : `${base} WHERE ${where.join(" AND ")}`;
   const and = where.length === 0 ? " WHERE " : " AND ";
+  const activeOnly = !includeArchived && thread === null && session === null;
+  const putAway = "t.hidden_at IS NULL AND (t.home IS NULL OR NOT EXISTS (SELECT 1 FROM sessions hs WHERE hs.key = t.home AND hs.archived_at IS NOT NULL))";
+  // CROSS JOIN: the live sessions first (`sessions_live`, walked as a range of its `last_active_at`, which is never
+  // null: the live sessions alone), each one's threads by `thread_sessions_session`.
+  const live = (ws: string) => `t.id IN (SELECT DISTINCT ts.thread FROM sessions visible_session CROSS JOIN thread_sessions ts ON ts.session = visible_session.key WHERE visible_session.archived_at IS NULL AND visible_session.last_active_at >= -9223372036854775808${ws})`;
   let rows: Json[];
   if (visibleTo !== undefined) {
-    const scope = `EXISTS (SELECT 1 FROM thread_sessions visible_member
+    const scope = activeOnly
+      ? `${putAway} AND ${live(` AND (visible_session.ws = ?${args.length + 1} OR (?${args.length + 2} AND visible_session.ws IS NULL))`)}`
+      : `EXISTS (SELECT 1 FROM thread_sessions visible_member
       LEFT JOIN sessions visible_session ON visible_session.key = visible_member.session
       WHERE visible_member.thread = t.id AND (visible_session.ws = ?${args.length + 1}
         OR (?${args.length + 2} AND visible_session.ws IS NULL)))`;
@@ -596,19 +607,33 @@ export function listThreads(s: Store, viewer: string, session: string | null, th
       // Before sessions had `ws`, every session (including a missing one) belonged to the home workspace.
       if (!(error instanceof Error) || !error.message.includes("no such column: visible_session.ws")) throw error;
       if (visibleTo.home === false) return [];
-      rows = all(s, selected + and + "EXISTS (SELECT 1 FROM thread_sessions visible_member WHERE visible_member.thread = t.id)", ...args);
+      rows = all(s, selected + and + (activeOnly ? `${putAway} AND ${live("")}` : "EXISTS (SELECT 1 FROM thread_sessions visible_member WHERE visible_member.thread = t.id)"), ...args);
     }
-  } else rows = all(s, selected, ...args);
+  } else rows = all(s, activeOnly ? `${selected}${and}${putAway} AND ${live("")}` : selected, ...args);
   if (rows.length === 0) return [];
   // Who the viewer is: themselves, and in a Slack thread the Slack users they are too.
   const selves = { own: [viewer], slack: [viewer, ...slackIdentities(s, viewer)] };
   const summaries: ThreadSummary[] = rows.map((r) => {
     const t = toThread(r);
     const read: number = r.read_n;
+    let lastMessage = lastSaid(s, t.id);
+    let choice: ReturnType<typeof stationChoice> | undefined;
+    if (sidebar && lastMessage?.authorKind === "station") {
+      const head = { n: lastMessage.n, author_kind: lastMessage.authorKind, author: lastMessage.author };
+      try {
+        choice = stationChoice(s, t.id, head);
+        if (t.surface === STILLFAIL_SURFACE) lastMessage = sidebarMessage(s, t.id, lastMessage, choice);
+      } catch (e) {
+        if (!(e instanceof SaidUnavailable)) throw e;
+        sidebar.push(...e.threads);
+        choice = null; // This request will retry. Do not visit the same page for unread.
+      }
+    }
     return {
       sessions: threadSessions(s, t.id),
       last: lastEntry(s, t.id),
-      lastMessage: lastSaid(s, t.id),
+      lastMessage,
+      ...(choice !== undefined ? { sidebar: choice } : {}),
       read,
       unread: unread === "none" ? 0 : unreadOf(s, t.id, read, t.surface !== STILLFAIL_SURFACE ? selves.slack : selves.own, unread),
       people: threadPeople(s, t.id, t.surface),
@@ -618,7 +643,8 @@ export function listThreads(s: Store, viewer: string, session: string | null, th
       thread: t,
     };
   });
-  const said = (t: ThreadSummary) => t.lastMessage?.createdAt ?? 0;
+  const said = (t: ThreadSummary) => sidebar && t.thread.surface === STILLFAIL_SURFACE
+    ? Math.max(t.thread.createdAt, t.lastMessage?.createdAt ?? 0) : t.lastMessage?.createdAt ?? 0;
   summaries.sort((a, b) => said(b) - said(a) || b.thread.createdAt - a.thread.createdAt || b.thread.id - a.thread.id);
   return summaries;
 }
@@ -716,6 +742,30 @@ export function lettersBefore(s: Store, thread: number, n: bigint | null, limit:
   return all(s, "SELECT * FROM letters WHERE thread = ? AND n < ? ORDER BY n DESC LIMIT ?", thread, n ?? I64_MAX, limit).map(letterEntry).reverse();
 }
 
+function stationChoice(s: Store, thread: number, head: Latest, other: number | null = head.n) {
+  const chosen = sidebarRead(s.db, thread, head, other);
+  if (chosen === undefined) throw new SaidUnavailable([thread]);
+  return chosen;
+}
+
+/// External conversations show no message. Keep the original thread for naming and read only the time.
+export function sourceActivity(t: ThreadSummary): number {
+  if (t.sidebar === null) return t.thread.createdAt;
+  return t.sidebar?.at ?? t.lastMessage?.createdAt ?? t.thread.createdAt;
+}
+
+export function sidebarBoundary(p: ReturnType<typeof stationChoice>) {
+  return p && { n: p.n, authorKind: authorKind(p.author_kind), author: p.author, other: p.other_n };
+}
+
+function sidebarMessage(s: Store, thread: number, head: MessageRow, chosen: ReturnType<typeof stationChoice>): MessageRow | null {
+  if (!chosen) return null;
+  if (chosen.n === head.n) return head;
+  if (!legacyMergedReadReady(s.db)) return mergedWithBoundedEdit(s, thread, String(chosen.n));
+  const row = one(s, LAST_MESSAGE_KEYED, thread, chosen.n);
+  return row ? toMessage(row) : null;
+}
+
 /// The thread's latest message that is not a letter (isLetter), for lists: what they show and sort by.
 export function lastSaid(s: Store, thread: number): MessageRow | null {
   s.db.exec("SAVEPOINT last_said_read");
@@ -774,25 +824,6 @@ export class LegacySaidUnavailable extends Refused {
   constructor() { super(503, LEGACY_SAID_PENDING); }
 }
 
-/// A chat whose latest message is the station's own notice that asks nothing (SAID_INFORMATIONAL) is not unread for it:
-/// the latest before it not such a notice within SAID_BATCH_SIZE, with the latest before that its author did not write
-/// (none past those). Undefined: no such notice, or as many in a row, read as before; null: nothing but such notices
-/// (stillfail-pion readops_chats `said_past_station`).
-function saidPastStation(s: Store, thread: number, n: number): { n: number; authorKind: string; author: string; other: number | null } | null | undefined {
-  const informational = (at: number) => {
-    try { return one(s, SAID_INFORMATIONAL, thread, at) !== undefined; } catch { return false; }
-  };
-  if (!informational(n)) return undefined;
-  const nearby = all(s, SAID_SCAN, thread, n, SAID_BATCH_SIZE);
-  const passed = (p: { n: number; author_kind: string }) => p.author_kind === "station" && informational(p.n);
-  const at = nearby.findIndex((p) => !passed(p));
-  if (at < 0) return nearby.length === SAID_BATCH_SIZE ? undefined : null;
-  const p = nearby[at];
-  const other = p.author_kind !== "person" ? p.n
-    : nearby.slice(at + 1).find((q) => !passed(q) && (q.author_kind !== "person" || q.author !== p.author))?.n ?? null;
-  return { n: p.n, authorKind: p.author_kind, author: p.author, other };
-}
-
 export function saidOf(s: Store, thread: number): { n: number; authorKind: string; author: string; other: number | null } | null {
   // On old stores the bounded head probe, dirty-key check and boundary read must see the same snapshot.
   if (s.legacySaid) s.db.exec("SAVEPOINT said_read");
@@ -801,9 +832,8 @@ export function saidOf(s: Store, thread: number): { n: number; authorKind: strin
     if (!head.known) throw new SaidUnavailable([thread]);
     const r = head.row;
     if (!r) return null;
-    if (!s.legacySaid && r.author_kind === "station") {
-      const past = saidPastStation(s, thread, r.n);
-      if (past !== undefined) return past;
+    if (authorKind(r.author_kind) === "station") {
+      return sidebarBoundary(stationChoice(s, thread, r));
     }
     const state = r.author_kind === "person" ? one(s, SAID_STATE, thread) : null;
     const boundary = saidBoundary(state, r);
@@ -820,6 +850,12 @@ export function saidOf(s: Store, thread: number): { n: number; authorKind: strin
         const previous = nearby.find((p) => p.author_kind !== "person" || p.author !== r.author);
         if (previous) other = previous.n;
         else if (nearby.length === SAID_BATCH_SIZE) throw new SaidUnavailable([thread]);
+      }
+    }
+    if (r.author_kind === "person" && other !== null) {
+      const previous = one(s, "SELECT n, author_kind, author FROM entries WHERE thread = ? AND n = ?", thread, other);
+      if (previous && authorKind(previous.author_kind) === "station") {
+        other = stationChoice(s, thread, r, other)?.other_n ?? null;
       }
     }
     return { n: r.n, authorKind: r.author_kind, author: r.author, other };
@@ -862,7 +898,7 @@ function unreadOf(s: Store, thread: number, read: number, selves: string[], mode
 /// index of its messages alone (store/schema.ts entries_said): from the messages themselves, each was a page read.
 const UNREAD_MESSAGES = `FROM entries WHERE thread = ?1 AND n > ?2 AND kind = 'message' AND letter IS NULL
   AND NOT (author_kind = 'person' AND author IN (SELECT value FROM json_each(?3)))`;
-export const UNREAD = `SELECT COUNT(*) AS c ${UNREAD_MESSAGES}`;
+export const UNREAD = `SELECT COUNT(*) AS c FROM (SELECT 1 ${UNREAD_MESSAGES} LIMIT 100)`;
 export const HAS_UNREAD = `SELECT EXISTS (SELECT 1 ${UNREAD_MESSAGES}) AS c`;
 
 /// Everyone who wrote in a thread, as creator references (a Slack user through a connect in it), earliest first.
@@ -1226,12 +1262,12 @@ export const SHARES_OF = "SELECT * FROM chat_shares WHERE session IN (SELECT val
 const OPENERS = "SELECT o.child, o.parent_station, o.parent, o.opener_title, o.led, p.title AS parent_title FROM opened_chats o LEFT JOIN sessions p ON o.parent_station = '' AND p.key = o.parent";
 export const OPENERS_OF = `${OPENERS} WHERE o.child_station = '' AND o.child IN (SELECT value FROM json_each(?))`;
 const OPENED = "SELECT o.parent, o.child_station, o.child, o.title, c.title AS child_title, o.led, o.state, c.archived_at AS child_archived FROM opened_chats o LEFT JOIN sessions c ON o.child_station = '' AND c.key = o.child";
-export const OPENED_OF = `${OPENED} WHERE o.parent_station = '' AND o.parent IN (SELECT value FROM json_each(?)) ORDER BY o.created_at, o.rowid`;
+export const OPENED_OF = `${OPENED} WHERE o.parent_station = '' AND (o.child_station <> '' OR c.key IS NOT NULL) AND o.parent IN (SELECT value FROM json_each(?)) ORDER BY o.created_at, o.rowid`;
 
 /// What each chat shared with other workspaces is shared with now (its shares not lapsed, store/rows.ts), by the
 /// session key its link names (none on a database from before the table): of those `sessions` name alone (a sidebar's
 /// items a change touched, a chat), or of all.
-export function chatShares(s: Store, sessions: string[] | null = null): Map<string, { to: { workspace: string; name: string }[]; write: boolean; by: string; at: number; thread: number | null }> {
+export function chatShares(s: Store, sessions: string[] | null = null): Map<string, { to: { workspace: string; name: string }[]; write: boolean; by: string; at: number; thread: number | null; idleMs: number }> {
   let rows: Json[];
   try {
     rows = sessions === null ? all(s, "SELECT * FROM chat_shares") : all(s, SHARES_OF, JSON.stringify(sessions));
@@ -1243,7 +1279,7 @@ export function chatShares(s: Store, sessions: string[] | null = null): Map<stri
     rows.flatMap((r) => {
       // (a share kept with no chat, from before the chat was kept with it, gives none)
       const share = typeof r.thread === "number" ? liveShare(toChatShare(r), now) : null;
-      return share === null ? [] : [[r.session, { ...share, to: share.to.map(({ workspace, name }) => ({ workspace, name })) }] as const];
+      return share === null ? [] : [[r.session, { ...share, to: share.to.map(({ workspace, name }) => ({ workspace, name })), idleMs: share.to[0]?.idleMs ?? XSHARE_IDLE_MS }] as const];
     }),
   );
 }
@@ -1285,7 +1321,7 @@ export function openers(s: Store, children: string[] | null = null): Map<string,
 export function openedChats(s: Store, parents: string[] | null = null): Map<string, { station: string | null; session: string; title: string | null; led?: true; active?: true; asks?: true }[]> {
   let rows: Json[];
   try {
-    rows = parents === null ? all(s, `${OPENED} WHERE o.parent_station = '' ORDER BY o.created_at, o.rowid`) : all(s, OPENED_OF, JSON.stringify(parents));
+    rows = parents === null ? all(s, `${OPENED} WHERE o.parent_station = '' AND (o.child_station <> '' OR c.key IS NOT NULL) ORDER BY o.created_at, o.rowid`) : all(s, OPENED_OF, JSON.stringify(parents));
   } catch {
     return new Map();
   }
@@ -1882,7 +1918,7 @@ export function jobsNow(s: Store, session: string): JobRow[] {
 
 /// A session's jobs (all sessions' with null), newest first.
 export function listJobs(s: Store, session: string | null): JobRow[] {
-  return (session === null ? all(s, "SELECT * FROM jobs ORDER BY started_at DESC") : all(s, SESSION_JOBS, session)).map(toJob);
+  return (session === null ? all(s, "SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?", 100) : all(s, SESSION_JOBS, session, 100)).map(toJob);
 }
 
 /// A job's notices, newest first (at most `limit`).

@@ -28,6 +28,12 @@ const VIEW_ID = /^[a-z][a-z0-9_]{0,63}$/;
 const REASON_BYTES = 512;
 
 const STATES = ["ready", "disabled", "quarantined", "needs_reapproval", "invalid"];
+/// What a speech-to-text provider may say of its audio (`plugin_proto` manifest.pion `STT_MODES`, `STT_FORMATS`,
+/// `MAX_STT_DURATION_SEC`, `DEFAULT_STT_DURATION_SEC`).
+const STT_MODES = ["stream", "batch"];
+const STT_FORMATS = ["pcm_s16le", "wav", "ogg/opus", "webm/opus", "mp4", "m4a", "mp3", "flac"];
+const STT_MOST_SEC = 3600;
+const STT_DEFAULT_SEC = 300;
 
 /// What a station said of its plugins, as the topics read it.
 export type PluginsRead = {
@@ -77,6 +83,13 @@ export function readOf(answer: unknown, ws: string): PluginsRead | null {
 
 /// What a character costs: its UTF-8 bytes, a quote or backslash 2, a control 6 (as JSON escapes them at most).
 const cost = (c: number): number => (c < 32 || c === 127 ? 6 : c === 34 || c === 92 ? 2 : c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4);
+
+/// What `s` costs whole (`cost` of each character).
+export function costOf(s: string): number {
+  let used = 0;
+  for (const ch of s) used += cost(ch.codePointAt(0)!);
+  return used;
+}
 
 /// `s` as long as it costs at most `most`, cut before the first character that would cost more.
 export function cut(s: string, most: number): string {
@@ -144,6 +157,51 @@ function shownOf(manifest: string, granted: string): { name: string; summary: st
     if (typeof x?.id === "string" && VIEW_ID.test(x.id)) views.push(x.id);
   }
   return { name: fits(o?.name, NAME_BYTES), summary: fits(o?.summary, SUMMARY_BYTES), views };
+}
+
+/// Whether `granted` (an entry's `granted_caps`) gives a provider of kind `kind` (`plugin_proto` `perm("provider", [kind])`).
+function providerGranted(granted: string, kind: string): boolean {
+  let j: unknown;
+  try {
+    j = JSON.parse(granted);
+  } catch {
+    return false;
+  }
+  return (Array.isArray(j) ? j : []).some((g) => {
+    const o = obj(g);
+    return o?.key === "provider" && Array.isArray(o.params) && o.params.length === 1 && o.params[0] === kind;
+  });
+}
+
+export type PluginStt = { mode: string; formats: string[]; maxDurationSec: number };
+
+/// What a speech-to-text provider the manifest names and `granted` gives says of its audio (`plugin_proto`
+/// manifest.pion `parse_stt`, its defaults where it says none); null where it has none granted, or says what that
+/// manifest reader would refuse.
+export function sttOf(manifest: string, granted: string): PluginStt | null {
+  let m: unknown;
+  try {
+    m = JSON.parse(manifest);
+  } catch {
+    return null;
+  }
+  const p = obj(obj(obj(m)?.contributes)?.provider);
+  if (p === null || p.kind !== "stt" || !providerGranted(granted, "stt")) return null;
+  const mode = p.mode === undefined ? "stream" : p.mode;
+  if (typeof mode !== "string" || !STT_MODES.includes(mode)) return null;
+  let formats: string[] = ["pcm_s16le"];
+  if (p.formats !== undefined) {
+    if (!Array.isArray(p.formats) || p.formats.length === 0 || p.formats.length > STT_FORMATS.length) return null;
+    const seen = new Set<string>();
+    for (const f of p.formats) {
+      if (typeof f !== "string" || !STT_FORMATS.includes(f) || seen.has(f)) return null;
+      seen.add(f);
+    }
+    formats = p.formats as string[];
+  }
+  const most = p.maxDurationSec === undefined ? STT_DEFAULT_SEC : p.maxDurationSec;
+  if (typeof most !== "number" || !Number.isSafeInteger(most) || most < 1 || most > STT_MOST_SEC) return null;
+  return { mode, formats, maxDurationSec: most };
 }
 
 /// The tier a grant needs (`plugin_proto` `permissions`): an unknown one the highest.
@@ -216,7 +274,7 @@ function permissionsOf(granted: string): { permissions: Permission[]; total: num
 
 function rowOf(read: PluginsRead, e: PluginRegistry["entries"][number]) {
   const shown = shownOf(e.manifest_json, e.granted_caps);
-  return {
+  const row: Record<string, unknown> = {
     id: e.id,
     name: shown.name,
     version: e.version,
@@ -225,6 +283,9 @@ function rowOf(read: PluginsRead, e: PluginRegistry["entries"][number]) {
     state: read.states.get(e.id)?.state ?? (read.headOk ? "invalid" : "needs_reapproval"),
     views: shown.views,
   };
+  const stt = sttOf(e.manifest_json, e.granted_caps);
+  if (stt !== null) row.stt = stt;
+  return row;
 }
 
 /// The last page there can be (`MAX_PLUGINS` / `PAGE_SIZE`): a page asked past it is said as it.

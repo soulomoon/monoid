@@ -1,0 +1,186 @@
+// A delete and its outbox entries commit together, even for a cold conversation.
+import "base_codec"
+import "crypto"
+import "host_upkeep"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+test "backup removal: cloud deletion preserves shared members and ignores an old session instance" {
+  let store = dm_open_store()
+  let db = store.db
+  debug_assert(db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,conv,ws) VALUES" +
+    "('a','ember','a','claude','cc','/a','a',11,1,'a','ws'),('b','ember','b','claude','cc','/b','b',12,1,'a','ws');" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'ember','CHAT','own',1),(2,'ember','CHAT','shared',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','ember',1),(2,'a','ember',1),(2,'b','ember',1);" +
+    "INSERT INTO cloud_archives(conversation_key,target_id,ws,origin,archive_id,manifest_key,manifest_sha256,max_archived_at," +
+    "max_entry_n_json,has_chat,has_transcripts,uploaded_at,evicted_at,target_scope) VALUES('a','r','ws','old','id','m','hash',1,'{}',1,1,2,3,'physical');" +
+    "CREATE TRIGGER reject_queue BEFORE INSERT ON cloud_delete_queue BEGIN SELECT RAISE(ABORT,'queue'); END;",
+  ).is_ok(), "fixtures")
+  let routes = Some(station_store::DeleteRoutes::{ home: "ws", owner: "here", destinations: "[[\"r\",\"physical\",\"here\"],[\"r\",\"physical\",\"old\"]]" })
+  debug_assert(store.delete_session("a", routes=routes, now=15L).is_err(), "abort on missing intent")
+  debug_assert(db.exec("DROP TRIGGER reject_queue").is_ok(), "remove fault")
+  debug_assert(store.delete_session("a", routes=routes, now=15L).unwrap_or(false), "retry")
+  let rows = station_store::cloud_delete_queue_list(db).unwrap_or([])
+  debug_assert(rows.length() == 2, "live and cold")
+  for item in rows {
+    debug_assert(item.session_key == "a" && item.session_created_at == 11L && item.survivor == "b", "member")
+    debug_assert(item.removed_threads.length() == 1 && item.removed_threads[0] == 1L, "keep shared thread")
+    debug_assert((item.origin == "old") == (item.archive_id == "id"), "old receipt")
+  }
+  debug_assert(db.first("SELECT 1 FROM cloud_archives WHERE conversation_key='b' AND evicted_at=3", []).unwrap_or(None).is_some(), "cold survivor")
+  let mark = station_store::retire_old_gens_needed(db, "ws", "r").unwrap_or(0L)
+  debug_assert(mark == 15L && station_store::clear_retire_old_gens(db, "ws", "r", mark).is_ok(), "mark")
+  debug_assert(store.delete_session("b", routes=routes, now=15L).unwrap_or(false), "second delete")
+  debug_assert(station_store::retire_old_gens_needed(db, "ws", "r").unwrap_or(0L) > mark, "same millisecond")
+  debug_assert(!store.delete_session("missing", now=100L).unwrap_or(true), "no deletion")
+  debug_assert(station_store::retire_old_gens_needed(db, "other", "r").unwrap_or(-1L) == 0L, "no global authorization")
+  db.close()
+}
+
+test "backup removal: only administrators can submit an empty cleanup request for their workspace" {
+  let work : Array[String] = []
+  let submit = fn(ws : String) -> Result[Unit, (Int, String)] {
+    if ws == "empty" { return Err((409, "No target.")) }
+    work.push(ws)
+    Ok(())
+  }
+  debug_assert(compact_reply(false, "w", "{}", submit).status == 403, "member")
+  debug_assert(compact_reply(true, "empty", "{}", submit).status == 409, "no target")
+  for invalid in ["", "null", "[]", "{\"workspace\":\"other\"}"] {
+    debug_assert(compact_reply(true, "w", invalid, submit).status == 400, "invalid request")
+  }
+  let accepted = compact_reply(true, "w", "{}", submit)
+  debug_assert(accepted.status == 202 && accepted.body == "{\"accepted\":true}", "accepted")
+  debug_assert(work.length() == 1 && work[0] == "w", "one request")
+}
+
+test "backup removal: dropping an import does not retire backups" {
+  let st = dm_open_store()
+  let db = st.db
+  dm_insert_session(db, "fresh")
+  let state = station_store::HandoverImportState::new("old", "/old", "/new", "w")
+  state.added_sessions.push("fresh")
+  debug_assert(db.exec("BEGIN IMMEDIATE").is_ok(), "begin")
+  debug_assert(station_store::drop_import_in_tx(db, state).is_ok(), "rollback import")
+  debug_assert(db.exec("COMMIT").is_ok(), "commit")
+  debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM sessions", []) == 0L, "removed")
+  debug_assert(dm_count(db, "SELECT COUNT(*) AS n FROM cloud_delete_queue", []) == 0L, "no deletion")
+  debug_assert(station_store::retire_old_gens_needed(db, "w", "r2").unwrap_or(-1L) == 0L, "no retirement")
+  db.close()
+}
+
+test "backup removal: replay queues only the offline backup and waits for session cleanup" {
+  let dir = lw_temp_dir("delete-replay")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db).is_ok(), "schema")
+  let jobs = abp_jobs(dir)
+  let key = "chat:replay"
+  let room = lw_mk_room(dir, "replay")
+  lw_insert_session(db, key, "codex", room, room, "sid-replay")
+  let origin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let a = station_replica::NormalizedS3Target::{
+    id: "a", name: "a", endpoint: "https://s3.example.com", region: "auto", bucket: "online", prefix: "backup",
+    force_path_style: true, access_key_id: "example", secret_access_key: "example", encryption_key: origin, include_transcripts: true,
+  }
+  let b = station_replica::NormalizedS3Target::{ ..a, id: "b", bucket: "offline" }
+  let cfg = station_replica::read_backup_config(base_codec::json_null())
+  cfg.s3.push(a)
+  cfg.s3.push(b)
+  let previous = host_upkeep::cloud_delete_routes()
+  let routes = host_upkeep::delete_routes(origin, "w", [], cfg)
+  host_upkeep::publish_delete_routes(Some(routes))
+  let open = fn(t : station_replica::NormalizedS3Target) -> host_upkeep::CatalogAccess {
+    match host_upkeep::catalog_access(db, t, "w", origin, origin, [], fn() -> station_replica::NormalizedBackupConfig { cfg }) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+  }
+  let events = fn(t : station_replica::NormalizedS3Target) -> Array[station_replica::S3Tombstone] {
+    let fence = match host_upkeep::local_fence(t, "w", origin) { Ok(f) => f; Err(e) => panic(e) }
+    [station_replica::S3Tombstone::{ session_tag: fence.session_tag(key, 1L).unwrap_or(""), deleted_at: 5L, archive_id: None }]
+  }
+  debug_assert(db.exec(
+    "UPDATE sessions SET ws='w';" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at,cloud_evicted_at) VALUES(1,'ember','CHAT','own',1,2);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'chat:replay','local',1);" +
+    "INSERT INTO evicted_attachments(thread,path) VALUES(1,'/early');"
+  ).is_ok(), "cold attachment")
+  for dest in cfg.s3 {
+    debug_assert(db.run("INSERT INTO cloud_archives(conversation_key,target_id,ws,origin,archive_id,manifest_key,manifest_sha256," +
+      "max_archived_at,max_entry_n_json,has_chat,has_transcripts,uploaded_at,target_scope) VALUES(?1,?2,'w',?3,?2,'manifest','hash',1,'{}',1,1,2,?4)",
+      [base_codec::json_str(key), base_codec::json_str(dest.id), base_codec::json_str(origin), base_codec::json_str(host_upkeep::delete_target_scope(dest))]).is_ok(), "receipt")
+  }
+  let thumb = dir + "/thumbs/" + crypto::sha256_hex("/early".to_bytes()).slice(0, 32) + ".p.jpg"
+  debug_assert(station_sys::mkdir_p(dir + "/thumbs") && station_sys::write_file_atomic(thumb, "cache".to_bytes()), "thumbnail")
+  let pin = station_replica::FencePin::{ owner: origin, hash: origin, epoch: 1L, revision: 1L, ledger: None }
+  let before = wt_test_owner(dir)
+  let stop = match bind_session_replay(db, before.box) { Ok(f) => f; Err(e) => panic(e) }
+  let replay = fn(access : host_upkeep::CatalogAccess, t : station_replica::NormalizedS3Target) -> Result[Unit,String] {
+    let batch = (access.replay)(t,"w",origin)
+    (batch.observe)(events(t))?
+    (batch.submit)()
+  }
+  let first = open(a)
+  debug_assert(replay(first,a).is_err() && (first.save)(pin, true).is_err(), "no pin advance")
+  stop()
+  let owner = wt_test_owner(dir)
+  let pool = WaitPool::new(1, 8)
+  owner.failover.waits = Some(pool)
+  let unbind = match bind_session_replay(db, owner.box) { Ok(f) => f; Err(e) => panic(e) }
+  let pending = fn(t : station_replica::NormalizedS3Target) -> Unit {
+    let access = open(t)
+    debug_assert(access.pin.is_none() && replay(access,t).is_err(), "pending replay")
+  }
+  let dispatch = fn() -> Unit {
+    match owner.box.try_recv() {
+      Ok(Some(Request::ReplayDeletion(item))) => replay_session_at(None, 8L, db, jobs, owner, item, None, None, None, None)
+      _ => panic("expected one deletion in the sessions mailbox")
+    }
+  }
+  for reason in ["config", "instance", "failure", "retry"] {
+    debug_assert(owner.rooms.start(key, true), "hold the seal lease")
+    pending(a)
+    pending(b)
+    pending(a)
+    dispatch()
+    debug_assert(owner.box.try_recv() is Err(_), "same instance closes once")
+    debug_assert(dm_count(db, "SELECT count(*) AS n FROM sessions", []) == 1L, "still held")
+    if reason == "config" { host_upkeep::publish_delete_routes(None) }
+    if reason == "instance" { debug_assert(db.exec("UPDATE sessions SET created_at=2").is_ok(), "replace session") }
+    if reason == "failure" {
+      debug_assert(db.exec("CREATE TRIGGER reject_delete BEFORE INSERT ON cloud_delete_queue BEGIN SELECT RAISE(ABORT,'queue'); END").is_ok(), "inject failure")
+    }
+    owner.rooms.end(key)
+    complete_pending_closes_at(None, 9L, db, jobs, owner, key, None, None, None)
+    if reason == "retry" { break }
+    debug_assert(dm_count(db, "SELECT count(*) AS n FROM cloud_archives", []) == 2L, "keep both receipts")
+    debug_assert(station_sys::lstat_raw(thumb).is_some() && station_sys::lstat_raw(room).is_some(), "keep files")
+    host_upkeep::publish_delete_routes(Some(routes))
+    debug_assert(db.exec("UPDATE sessions SET created_at=1; DROP TRIGGER IF EXISTS reject_delete").is_ok(), "restore snapshot")
+  }
+  let rows = station_store::cloud_delete_queue_list(db).unwrap_or([])
+  debug_assert(rows.length() == 1 && rows[0].target_scope == host_upkeep::delete_target_scope(b) &&
+    rows[0].origin == origin && rows[0].session_created_at == 1L && rows[0].archive_id == "b", "keep B only")
+  pending(a)
+  match pool.queue.try_recv() {
+    Ok(Some(Job::DeleteSessionFiles(job))) => job.run()
+    _ => panic("missing cleanup job")
+  }
+  match owner.box.try_recv() {
+    Ok(Some(Request::DeleteSessionDone(id, k, rep))) => {
+      debug_assert(rep.status == 200, "cleanup succeeded")
+      finish_delete_session_done(owner, id, k, rep)
+    }
+    _ => panic("missing cleanup result")
+  }
+  debug_assert(station_sys::lstat_raw(room).is_none() && station_sys::lstat_raw(thumb).is_none(), "removed workspace and thumbnail")
+  let retry = open(a)
+  debug_assert(replay(retry,a).is_ok() && (retry.save)(pin, true).is_ok(), "advance after cleanup")
+  unbind()
+  host_upkeep::publish_delete_routes(previous)
+  db.close()
+  lw_rm(dir)
+}

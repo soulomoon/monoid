@@ -8,8 +8,10 @@ struct OverviewRead {
   account : Int64
   mut whole : Option[Array[(String, base_codec::Json)]]
   edits : Map[String, Option[base_codec::Json]]
-  profile_edits : Array[(String, base_codec::Json)]
+  mut profile_edits : ProfileEdits
   mut profile_patch_failed : Bool
+  /// Its number among the station's whole reads (`overview_reads_begun`).
+  seq : Int
 }
 
 fn extract_profiles_patch_items(payload : base_codec::Json) -> Option[Array[(String, base_codec::Json)]] {
@@ -44,33 +46,78 @@ fn apply_profiles_patch_array(
   base : Array[base_codec::Json],
   items : Array[(String, base_codec::Json)],
 ) -> Option[Array[base_codec::Json]] {
+  // A single application only needs an index of the changes. Consume each at its first base row.
+  let pending : Map[String, base_codec::Json] = Map::new()
+  for item in items { pending.set(item.0, item.1) }
   let next : Array[base_codec::Json] = []
-  for i in 0..<base.length() {
-    next.push(base[i])
-  }
-  for ii in 0..<items.length() {
-    let (id, item) = items[ii]
-    let mut found = -1
-    for bi in 0..<next.length() {
-      match next[bi] {
-        base_codec::Json::Obj(pfs) => {
-          match base_codec::json_obj_get(pfs, "id") {
-            Some(base_codec::Json::Str(pid)) if pid == id => {
-              found = bi
-              break
-            }
-            _ => ()
-          }
-        }
-        _ => ()
+  for row in base {
+    if pending.length() > 0 && base_codec::json_get(row, "id") is Some(base_codec::Json::Str(id)) {
+      if pending.get(id) is Some(value) {
+        next.push(value)
+        pending.remove(id)
+        continue
       }
     }
-    if found < 0 {
-      return None
-    }
-    next[found] = item
+    next.push(row)
   }
-  Some(next)
+  if pending.length() == 0 { Some(next) } else { None }
+}
+
+/// Private to a burst or a GET. Until set.profiles arrives, positions refer to the ordered edits.
+/// A new set or deletion starts over. Only the first edit against a whole list copies and indexes it.
+struct ProfileEdits {
+  items : Array[(String, base_codec::Json)]
+  positions : Map[String, Int]
+  mut rows : Option[Array[base_codec::Json]]
+}
+
+fn ProfileEdits::new() -> ProfileEdits {
+  ProfileEdits::{ items: [], positions: Map::new(), rows: None }
+}
+
+fn ProfileEdits::length(self : ProfileEdits) -> Int {
+  self.items.length()
+}
+
+fn ProfileEdits::remember(self : ProfileEdits, items : Array[(String, base_codec::Json)]) -> Unit {
+  for item in items {
+    match self.positions.get(item.0) {
+      Some(i) => self.items[i] = item
+      None => {
+        self.positions.set(item.0, self.items.length())
+        self.items.push(item)
+      }
+    }
+  }
+}
+
+fn ProfileEdits::fold_into(
+  self : ProfileEdits,
+  base : Array[base_codec::Json],
+  items : Array[(String, base_codec::Json)],
+) -> Option[Array[base_codec::Json]] {
+  let rows = match self.rows {
+    Some(rows) => rows
+    None => {
+      let copy : Array[base_codec::Json] = []
+      for row in base {
+        if base_codec::json_get(row, "id") is Some(base_codec::Json::Str(id)) && self.positions.get(id).is_none() {
+          self.positions.set(id, copy.length())
+        }
+        copy.push(row)
+      }
+      self.rows = Some(copy)
+      copy
+    }
+  }
+  // A failed frame must leave earlier successes intact for the GET fallback.
+  for item in items {
+    if self.positions.get(item.0).is_none() { return None }
+  }
+  for item in items {
+    if self.positions.get(item.0) is Some(i) { rows[i] = item.1 }
+  }
+  Some(rows)
 }
 
 fn overview_patch_edits(edits : Map[String, Option[base_codec::Json]], patch : base_codec::Json) -> Unit {
@@ -139,7 +186,7 @@ fn OverviewRead::heard(self : OverviewRead, name : String, payload : base_codec:
     if payload is base_codec::Json::Obj(fields) {
       self.whole = Some(fields)
       self.edits.clear()
-      self.profile_edits.clear()
+      self.profile_edits = ProfileEdits::new()
       self.profile_patch_failed = false
     }
   } else {
@@ -160,7 +207,7 @@ fn OverviewRead::heard(self : OverviewRead, name : String, payload : base_codec:
     }
     overview_patch_edits(self.edits, payload)
     if touched_profiles_whole {
-      self.profile_edits.clear()
+      self.profile_edits = ProfileEdits::new()
       self.profile_patch_failed = false
     }
     match extract_profiles_patch_items(payload) {
@@ -169,17 +216,13 @@ fn OverviewRead::heard(self : OverviewRead, name : String, payload : base_codec:
         match self.edits.get("profiles") {
           Some(None) => self.profile_patch_failed = true
           Some(Some(base_codec::Json::Arr(arr))) => {
-            match apply_profiles_patch_array(arr, items) {
+            match self.profile_edits.fold_into(arr, items) {
               Some(updated) => self.edits.set("profiles", Some(base_codec::json_arr(updated)))
               None => self.profile_patch_failed = true
             }
           }
           Some(Some(_)) => self.profile_patch_failed = true
-          None => {
-            for i in 0..<items.length() {
-              base_codec::json_obj_set(self.profile_edits, items[i].0, items[i].1)
-            }
-          }
+          None => self.profile_edits.remember(items)
         }
       }
       _ => ()
@@ -196,11 +239,13 @@ fn StationEvents::overview_auth(self : StationEvents) -> Int {
 
 fn OverviewRead::stands(self : OverviewRead, events : StationEvents) -> Bool {
   !events.stopped && self.epoch == events.stream_epoch && self.auth == events.overview_auth() &&
-  self.account == events.current_account_epoch()
+  self.account == events.current_account_epoch() &&
+  (match events.overview_fetch { Some(active) => active.seq == self.seq; None => false })
 }
 
 fn StationEvents::retell_overview(self : StationEvents, events : Array[(String, base_codec::Json)]) -> Unit {
   let mut pace = false
+  let mut pace_force = false
   for event in events {
     match self.overview_fetch {
       Some(read) if read.stands(self) => read.heard(event.0, event.1)
@@ -210,20 +255,20 @@ fn StationEvents::retell_overview(self : StationEvents, events : Array[(String, 
       pace = true
     } else {
       match base_codec::json_get(event.1, "profilesPatch") {
-        Some(base_codec::Json::Obj(_)) => pace = true
+        Some(base_codec::Json::Obj(_)) => { pace = true; pace_force = true }
         _ => ()
       }
       match base_codec::json_get(event.1, "set") {
-        Some(base_codec::Json::Obj(fields)) => if base_codec::json_obj_get(fields, "profiles").is_some() { pace = true }
+        Some(base_codec::Json::Obj(fields)) => if base_codec::json_obj_get(fields, "profiles").is_some() { pace = true; pace_force = true }
         _ => ()
       }
       match base_codec::json_get(event.1, "del") {
         Some(base_codec::Json::Arr(fields)) => {
-          for field in fields { if field is base_codec::Json::Str("profiles") { pace = true } }
+          for field in fields { if field is base_codec::Json::Str("profiles") { pace = true; pace_force = true } }
         }
         _ => ()
       }
     }
   }
-  if pace { (self.on_memory_event)("overview-pace", base_codec::json_null()) }
+  if pace { (self.on_memory_event)("overview-pace", base_codec::json_obj([("force", base_codec::json_bool(pace_force))])) }
 }

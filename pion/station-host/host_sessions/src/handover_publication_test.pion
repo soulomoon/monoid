@@ -1,0 +1,134 @@
+import "host_http"
+import "host_runtime"
+import "js_json"
+
+fn publication_step() -> String {
+  "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}}\n" +
+  "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}}\n" +
+  "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_stop\",\"index\":0}}\n"
+}
+
+fn publication_result() -> String {
+  "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n"
+}
+
+fn publication_stream(input : RunnerInput, io : AgentIo) -> Result[Unit, String] {
+  stream_turn_with(None, "", input, ActiveCredential::{ token: None, known: false }, "", io.write, io.read, BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES), io.consumed)
+}
+
+fn publication_input(door : String) -> RunnerInput {
+  let input = warm_input("")
+  if door == "closed" {
+    input.events.stop()
+  } else if door == "full" {
+    // No consumer drains this mailbox until the turn returns.
+    let prior = host_http::Publication::{ name: "prior", data: "" }
+    for _ in 0..<input.events.capacity { debug_assert(input.events.try_send(prior), "fill the HTTP mailbox") }
+    debug_assert(!input.events.try_send(prior), "the mailbox is full")
+  }
+  input
+}
+
+fn publication_check(input : RunnerInput, door : String) -> Unit {
+  let mut steps = 0
+  for r in rdl_drain_requests(input.sessions) {
+    match r { LiveEvent("chat:k", _) => steps = steps + 1; _ => () }
+  }
+  debug_assert(steps > 0, "sessions received the step")
+  let events = rdl_drain_events(input.events)
+  if door == "full" {
+    debug_assert(events.length() == input.events.capacity, "the queue stayed full")
+    for e in events { debug_assert(e.name == "prior", "keep earlier events") }
+  } else if door == "closed" {
+    debug_assert(events.length() == 0, "nothing sent after shutdown")
+  } else {
+    debug_assert(events.length() == steps, "HTTP received each step")
+    for e in events { debug_assert(e.name == "live", "live event") }
+  }
+}
+
+test "handover publication: Claude reads through the result with an open, closed or full HTTP mailbox" {
+  for door in ["open", "closed", "full"] {
+    let input = publication_input(door)
+    let chunks = [publication_step().to_bytes(), publication_result().to_bytes()]
+    let offsets : Array[Int64] = []
+    let writes : Array[String] = []
+    let result = publication_stream(input, frame_io(chunks, offsets, writes))
+    debug_assert(result.is_ok(), "Claude result with " + door + " mailbox")
+    debug_assert(offsets.length() > 0 && offsets[offsets.length() - 1] == frame_total(chunks), "acknowledged the result")
+    debug_assert(writes.length() == 0, "no second prompt")
+    publication_check(input, door)
+  }
+}
+
+test "handover publication: Claude reports a model error even after HTTP closes" {
+  let input = publication_input("closed")
+  let error = "{\"type\":\"result\",\"subtype\":\"error\",\"is_error\":true,\"result\":\"model refused this request\"}\n"
+  let result = publication_stream(input, frame_io([publication_step().to_bytes(), error.to_bytes()], [], []))
+  debug_assert(result is Err("model refused this request"), "preserve the error from Claude")
+  publication_check(input, "closed")
+}
+
+test "handover publication: a bridge keeps both success and failure after a live step" {
+  let parse = fn(s : String) -> js_json::JValue {
+    match js_json::parse(s) { Ok(j) => j; Err(_) => panic("invalid test event") }
+  }
+  let live = parse("{\"type\":\"live\",\"event\":{\"text\":\"hello\"}}")
+  let done = parse("{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"completed\"}}")
+  let failed = parse("{\"type\":\"turnEnded\",\"outcome\":{\"kind\":\"failed\",\"reason\":\"rate_limit\",\"message\":\"busy\"}}")
+  for door in ["open", "closed", "full"] {
+    let input = publication_input(door)
+    debug_assert(bridge_emit_events(input, [live, done], []) is Ok(Some(Completed)), "bridge result with " + door + " mailbox")
+    publication_check(input, door)
+    let other = publication_input(door)
+    debug_assert(bridge_emit_events(other, [live, failed], []) is Ok(Some(Failed("rate_limit", "busy"))), "keep the model error")
+    publication_check(other, door)
+  }
+}
+
+test "handover publication: Claude leaves a running turn and its partial result for the next station" {
+  let input = publication_input("closed")
+  let slot = osr_make_warm(input.key, input.turn)
+  let step = publication_step()
+  let writes : Array[String] = []
+  let offsets : Array[Int64] = []
+  let io = frame_io([(step + "{\"type\":\"res").to_bytes()], offsets, writes)
+  // The HTTP door closes first. Deliver one more step before sessions asks the runner to leave.
+  let read = fn() -> Result[AgentOutput, String] {
+    if offsets.length() == 0 { return (io.read)() }
+    host_runtime::cancel(slot.leave)
+    host_runtime::cancel(slot.stop)
+    Err("agent stopped")
+  }
+  let agent = WarmAgent::{
+    turn: fn(t : WarmTurn, _ : Array[TurnFailKind]) -> Result[Unit, String] {
+      publication_stream(t.input, AgentIo::{ ..io, read: read })
+    },
+    leavable: fn() -> Bool { true },
+    close: fn(_ : Bool) -> String { "" },
+    outlived: None, sign_in_expired: None, credential_lease: None,
+  }
+  let (_, kept, exited) = warm_session_run(
+    slot.stop, slot.leave, WarmTurn::{ mar: None, input: input, prompt: "", warm_only: false }, agent, slot.told,
+    fn() -> Bool { false }, fn() -> Option[WarmTurn] { None }, fn() -> Unit { slot.box.stop() },
+    fn(_ : host_runtime::Mailbox[String]) -> Unit {}, fn() -> Unit {}, fn() -> Bool { true },
+  )
+  debug_assert(kept && !exited, "leave the runner alive")
+  debug_assert(offsets == [step.to_bytes().length().to_int64()], "only whole output lines acknowledged")
+  let dir = scratch("handover-live-publication")
+  let owner = wt_test_owner(dir)
+  let db = hr_open_db(dir)
+  let engine = r2_test_engine(dir, owner.events)
+  owner.active.set(input.key, hr_mk_running(input.turn, 1L, None, opening=false))
+  owner.warm.set(input.key, slot)
+  let _ = slot.joined.send(exited)
+  let (handed, _) = settle_for_handover_at(None, engine, db, owner, input.sessions, fn() -> Int64 { 2000L }, wait_ms=0L)
+  engine.close()
+  db.close()
+  debug_assert(handed.get(input.key) == Some(input.turn), "hand the same turn to the next station")
+  let successor = warm_input("")
+  let result = publication_stream(successor, frame_io([publication_result().to_bytes()], [], writes))
+  debug_assert(result.is_ok() && writes.length() == 0, "finish from the last whole line without sending the prompt again")
+  let reports = rdl_drain_requests(successor.sessions)
+  debug_assert(reports.length() == 1 && reports[0] is Answer("chat:k", "t-1", "ok"), "one answer for the original turn")
+}

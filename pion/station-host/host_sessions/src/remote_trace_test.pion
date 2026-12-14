@@ -1,0 +1,205 @@
+import "base_codec"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+
+fn task_trace_json(raw : String) -> base_codec::Json {
+  match base_codec::json_parse(raw) { Ok(j) => j; Err(_) => panic("invalid trace fixture or OTLP") }
+}
+
+// Only the peer's answer is synthetic. The source reads the outgoing record and settles it through #remote.
+fn trace_task_end(h : DsHarness, key : String, job : String) -> Unit {
+  let path = ds_outgoing_path(h.a, "private-session", key)
+  let entry = base_codec::json_obj([
+    ("workspace", base_codec::json_str("ws1")),
+    ("session", base_codec::json_str("private-session")),
+    ("station", base_codec::json_str("station-B")),
+    ("key", base_codec::json_str(key)),
+    ("small", base_codec::json_bool(true)),
+    ("screen", base_codec::json_bool(false)),
+    ("since", base_codec::json_int64(h.clock[0] - 5L)),
+    ("delivered", base_codec::json_bool(false)),
+  ])
+  ds_write(path, base_codec::json_stringify(entry))
+  h.faults.task_gets = Some(task_trace_json("{\"tasks\":[{\"result\":{\"job\":" + job + ",\"log\":\"private-output\"}}]}"))
+  let hosts = match h.a.remoting.hosts { Some(v) => v; None => panic("missing remote host") }
+  let ref_id = path.slice(path.length() - 69, path.length() - 5)
+  let req = base_codec::json_obj([("method", base_codec::json_str("task.changed")), ("ref", base_codec::json_str(ref_id))])
+  let seen : Array[Bool] = []
+  for _ in 0..<2 {
+    hosts.remote.changed_there("ws1", req, fn(r : Result[base_codec::Json, String]) -> Unit {
+      match r { Ok(j) => seen.push(flag_of(j, "taken")); Err(e) => panic(e) }
+    })
+    h.drain()
+    ds_must(flag_of(ds_read_json(path), "delivered"), "the terminal result still reaches the session")
+  }
+  ds_must(seen.length() == 2 && seen[0] && seen[1], "both task.changed notifications were handled")
+}
+
+// Capture the arguments to post_cloud_traces_json. The mesh tests check the resulting OTLP resource.
+fn capture_task_export(tx : TraceExportQueue) -> Array[base_codec::Json] {
+  let batches : Array[String] = []
+  tx.close()
+  drain_trace_exports(host_mesh::Traces::new(true), tx, host_runtime::CancelToken::new(), "test-data", "1.2.3", fn() -> Int64 { 1700000000000L },
+    fn(_data : String, spans : String, ver : String, _now : Int64) -> Result[Unit, String] {
+      ds_must(ver == "1.2.3", "the export loop forwards the running station version")
+      batches.push(spans)
+      Ok(())
+    },
+  )
+  ds_must(batches.length() == 1, "one export")
+  ds_must(!batches[0].contains("private-") && !batches[0].contains("station-B"), "no task data or peer identity")
+  match task_trace_json(batches[0]) { Arr(spans) => spans; _ => panic("expected a span array") }
+}
+
+test "station.task export carries the station version even for other spans" {
+  let tx = TraceExportQueue::new(1)
+  ds_must(tx.try_push("[{\"name\":\"mcp.tool\"}]", 1, 0L), "enqueue an existing span")
+  let spans = capture_task_export(tx)
+  ds_must(spans.length() == 1 && field(spans[0], "name") == "mcp.tool", "the other span is unchanged")
+}
+
+test "station.task export keeps fast and failed tasks once and respects opt-out" {
+  let tmp = ds_tmp("trace-shell")
+  ds_must(host_native::acquire_shell(tmp), "acquire shell")
+  let h = DsHarness::open("trace")
+  h.a.register_session("private-session", h.root + "/private-path", h.clock[0])
+  let success = "{\"state\":\"exited\",\"exitCode\":0,\"command\":\"private-command\"}"
+  trace_task_end(h, "private-unbound", success)
+  let off = host_mesh::Traces::new(false)
+  let tx = TraceExportQueue::new(1)
+  h.a.remoting.bind_traces(off, tx, h.a.remoting.now_fn)
+  trace_task_end(h, "private-off", success)
+  ds_must(off.spans.length() == 0 && tx.queued.load() == 0, "no export when disabled")
+  let clock = McpTraceClock::{ ns: 1000L }
+  let tr = host_mesh::Traces::new(true, tail_only=true, mono_ns=fn() -> Int64 { clock.ns })
+  h.a.remoting.bind_traces(tr, tx, h.a.remoting.now_fn)
+  trace_task_end(h, "private-fast", success)
+  trace_task_end(h, "private-failed", "{\"state\":\"exited\",\"exitCode\":7}")
+  trace_task_end(h, "private-stopped", "{\"state\":\"stopped\"}")
+  ds_must(tr.spans.length() == 3, "one station.task per terminal task, including a 5 ms success")
+  clock.ns += 3000000000L
+  ds_must(tr.flush_if_due() && tx.queued.load() == 1, "automatic flush uses the shared queue")
+  trace_task_end(h, "private-busy", success)
+  tr.flush()
+  ds_must(tx.queued.load() == 1 && tr.spans.length() == 1, "a full queue leaves the batch for retry")
+  let spans = capture_task_export(tx)
+  ds_must(spans.length() == 3, "the batch has no duplicates")
+  for i in 0..<spans.length() {
+    let span = spans[i]
+    ds_must(field(span, "name") == "station.task", "fixed span name")
+    ds_must(field(span, "startTimeUnixNano") == (h.clock[0] - 5L).to_string() + "000000", "start time")
+    ds_must(field(span, "endTimeUnixNano") == h.clock[0].to_string() + "000000", "end time")
+    ds_must(num_of(prop(span, "status"), "code") == (if i == 0 { 1L } else { 2L }), "task result")
+    let attrs = arr_of(span, "attributes")
+    ds_must(attrs.length() == (if i == 2 { 3 } else { 4 }), "only task flags and optional exit code")
+    let keys = ["stillfail.task.small", "stillfail.task.screen", "stillfail.task.sync"]
+    for j in 0..<keys.length() {
+      ds_must(field(attrs[j], "key") == keys[j] && base_codec::json_eq(prop(prop(attrs[j], "value"), "boolValue"), base_codec::json_bool(j == 0)), "typed task flag")
+    }
+    if i < 2 {
+      ds_must(field(attrs[3], "key") == "stillfail.task.exit_code" && field(prop(attrs[3], "value"), "intValue") == (if i == 0 { "0" } else { "7" }), "numeric exit code")
+    }
+  }
+  tr.close()
+  h.close()
+  host_native::release_shell()
+  ds_rm_rf(tmp)
+}
+
+test "station.task export rejects unexpected names and does not forward arbitrary attributes" {
+  let root = ds_tmp("trace-privacy")
+  let st = ds_open_station("source", root + "/data", [1700000000000L], 0L, 1L)
+  let remote = match st.remoting.hosts { Some(h) => h.remote; None => panic("missing remote host") }
+  let tx = TraceExportQueue::new(1)
+  let tr = host_mesh::Traces::new(true, tail_only=true)
+  st.remoting.bind_traces(tr, tx, st.remoting.now_fn)
+  remote.handle_tell("trace", [task_trace_json("{\"name\":\"private-name\",\"alwaysKeep\":true}")])
+  remote.handle_tell("trace", [task_trace_json("{\"name\":\"station.task\",\"startMs\":10,\"endMs\":11}")])
+  ds_must(tr.spans.length() == 0, "unknown names and unforced fast successes are not recorded")
+  let payload = task_trace_json("{\"name\":\"station.task\",\"startMs\":10,\"endMs\":11,\"failed\":true,\"attributes\":{\"stillfail.task.small\":\"private-text\",\"stillfail.task.sync\":true,\"stillfail.task.screen\":{},\"stillfail.task.exit_code\":\"private-code\",\"private-extra\":true}}")
+  remote.handle_tell("trace", [payload])
+  ds_must(tr.spans.length() == 1, "tail sampling keeps a fast failure")
+  let attrs = arr_of(tr.spans[0], "attributes")
+  ds_must(attrs.length() == 1 && field(attrs[0], "key") == "stillfail.task.sync" && flag_of(prop(attrs[0], "value"), "boolValue"), "only the allowed, typed flag survives")
+  tr.close()
+  remote.handle_tell("trace", [payload])
+  ds_must(tr.spans.length() == 1 && tx.queued.load() == 0, "late tells cannot rearm the closed exporter")
+  tx.close()
+  st.close()
+  ds_rm_rf(root)
+}
+
+test "station.task.sync export from a rejected directory sync before any task starts" {
+  let tmp = ds_tmp("trace-sync-shell")
+  ds_must(host_native::acquire_shell(tmp), "acquire shell")
+  let h = DsHarness::open("trace-sync")
+  let home = h.root + "/private-home"
+  h.a.register_session("s1", home, h.clock[0])
+  let dir = home + "/private-dir"
+  ds_write(dir + "/private-file", "private-content")
+  let tx = TraceExportQueue::new(1)
+  let tr = host_mesh::Traces::new(true, tail_only=true)
+  h.a.remoting.bind_traces(tr, tx, h.a.remoting.now_fn)
+  let key = base_codec::json_str("private-key")
+  ds_must(ds_task(h, [
+    ("key", key), ("action", base_codec::json_str("prepare")),
+    ("command", base_codec::json_str("true")), ("dir", base_codec::json_str(dir)),
+  ]).is_ok(), "prepare unchanged")
+  ds_must(tr.spans.length() == 0, "prepare is not a directory sync")
+  h.faults.legacy_no_dirsync = true
+  match ds_task(h, [("key", key), ("action", base_codec::json_str("start"))]) {
+    Err(e) => ds_must(e.contains("nothing was started"), "sync refusal still reaches caller")
+    Ok(_) => panic("expected sync.begin refusal")
+  }
+  tr.flush()
+  let spans = capture_task_export(tx)
+  ds_must(spans.length() == 1 && field(spans[0], "name") == "station.task.sync", "one sync without a terminal task")
+  ds_must(num_of(prop(spans[0], "status"), "code") == 2L, "failed sync")
+  let attrs = arr_of(spans[0], "attributes")
+  ds_must(attrs.length() == 16, "only phase counts, maxima, put modes and failure labels")
+  let mut begin = false
+  let mut failed = false
+  for attr in attrs {
+    let value = prop(attr, "value")
+    match field(attr, "key") {
+      "stillfail.sync.begin.count" => begin = field(value, "intValue") == "1"
+      "stillfail.sync.failure_stage" => failed = field(value, "stringValue") == "begin"
+      _ => ()
+    }
+  }
+  ds_must(begin && failed, "the peer refusal is attributed to the single begin attempt")
+  tr.close()
+  h.close()
+  host_native::release_shell()
+  ds_rm_rf(tmp)
+}
+
+test "station.task.sync export isolates fields and uses the configured tail threshold" {
+  let root = ds_tmp("sync-fields")
+  let st = ds_open_station("source", root + "/data", [1700000000000L], 0L, 1L)
+  let remote = match st.remoting.hosts { Some(h) => h.remote; None => panic("missing remote host") }
+  let tx = TraceExportQueue::new(1)
+  let slow = task_trace_json("{\"name\":\"station.task.sync\",\"startMs\":10,\"endMs\":510,\"attributes\":{\"stillfail.sync.put.max_ms\":456,\"stillfail.sync.error\":\"other\",\"stillfail.task.small\":true}}")
+  st.remoting.bind_traces(host_mesh::Traces::new(false), tx, st.remoting.now_fn)
+  remote.handle_tell("trace", [slow])
+  let tr = host_mesh::Traces::new(true, tail_only=true, slow_ms=500)
+  st.remoting.bind_traces(tr, tx, st.remoting.now_fn)
+  remote.handle_tell("trace", [task_trace_json("{\"name\":\"station.task.sync\",\"startMs\":10,\"endMs\":509,\"alwaysKeep\":true,\"slowMs\":0}")])
+  ds_must(tr.spans.length() == 0 && tx.queued.load() == 0, "fast sync cannot override tail sampling")
+  remote.handle_tell("trace", [slow])
+  remote.handle_tell("trace", [task_trace_json("{\"name\":\"station.task.sync\",\"startMs\":12,\"endMs\":10,\"failed\":true,\"attributes\":{\"stillfail.sync.put.count\":1.5,\"stillfail.sync.abort.count\":-1,\"stillfail.sync.error\":\"private-error\",\"stillfail.sync.failure_stage\":\"private-path\",\"stillfail.sync.commit.max_ms\":\"private-text\",\"private-key\":true}}")])
+  remote.handle_tell("trace", [task_trace_json("{\"name\":\"station.task\",\"startMs\":10,\"endMs\":11,\"alwaysKeep\":true,\"attributes\":{\"stillfail.sync.put.count\":4}}")])
+  tr.flush()
+  let spans = capture_task_export(tx)
+  ds_must(spans.length() == 3, "one slow sync, a fast failure and the forced terminal task")
+  let attrs = arr_of(spans[0], "attributes")
+  ds_must(attrs.length() == 1 && field(attrs[0], "key") == "stillfail.sync.put.max_ms" && field(prop(attrs[0], "value"), "intValue") == "456", "only the numeric sync value")
+  ds_must(field(spans[1], "startTimeUnixNano") == "12000000" && field(spans[1], "endTimeUnixNano") == "12000000", "rollback clamped")
+  ds_must(arr_of(spans[1], "attributes").length() == 0 && arr_of(spans[2], "attributes").length() == 0, "malformed and cross-name fields rejected")
+  tr.close()
+  remote.handle_tell("trace", [slow])
+  ds_must(tr.spans.length() == 0, "closed observer ignores late syncs")
+  st.close()
+  ds_rm_rf(root)
+}

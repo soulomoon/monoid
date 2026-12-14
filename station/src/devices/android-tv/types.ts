@@ -1,6 +1,6 @@
 // Shared types for Android TV / Google TV / Android TV box devices attached to a station.
-import type { AndroidTvProtocol } from "../../../../client/core-ts/src/rig-form.ts";
-export { ANDROID_TV_PROTOCOLS, type AndroidTvProtocol } from "../../../../client/core-ts/src/rig-form.ts";
+import type { AndroidTvProtocol } from "../../../../shared/rig-form.ts";
+export { ANDROID_TV_PROTOCOLS, type AndroidTvProtocol } from "../../../../shared/rig-form.ts";
 
 export type AndroidTvAdbMode = "legacy_tcp" | "tls_wireless";
 

@@ -75,11 +75,16 @@ struct HubRuntime {
   mut output_bytes : Int
   asks : Map[String, HubAsk]
   inbound : Map[Int64, HubPeerWork]
+  // A state.event may advance heads before the first state.sync.ok.
+  memory_loaded : Map[String, Bool]
+  memory_sync : Map[String, String]
   heads : Map[String, Int64]
   state : Map[String, Int64]
   dir_state : Map[String, base_codec::Json]
   memory_state : Map[String, base_codec::Json]
   describes : Map[String, base_codec::Json]
+  // What this station last put of its own `describe` in each workspace, its `load` apart (`hub_put_describe`).
+  described : Map[String, String]
   marks : Map[String, base_codec::Json]
   marks_sync : MarksSyncState
   // The workspaces' scheduling policies as they stand here and on the hub (hub_sched.pion).
@@ -111,7 +116,7 @@ fn HubRuntime::new(data : String, path : String, env_url : String, fs : station_
     outbox: [], out_at: 0, out_bytes: 0, streams: Map::new(), members: Map::new(), unpacking: Map::new(), connector_asks: Map::new(),
     connector_streams: Map::new(), connector_next: station_mesh::HUB_CONNECTOR_STREAM_START,
     packing: 0L, packed: None, output: [], output_at: 0, output_bytes: 0,
-    asks: Map::new(), inbound: Map::new(), heads: Map::new(), state: Map::new(), dir_state: Map::new(), memory_state: Map::new(), describes: Map::new(), marks: load_hub_marks(fs, data), marks_sync: MarksSyncState::new(), sched: HubSched::new(),
+    asks: Map::new(), inbound: Map::new(), heads: Map::new(), memory_loaded: Map::new(), memory_sync: Map::new(), state: Map::new(), dir_state: Map::new(), memory_state: Map::new(), describes: Map::new(), described: Map::new(), marks: load_hub_marks(fs, data), marks_sync: MarksSyncState::new(), sched: HubSched::new(),
     fanouts: Map::new(), puts: Map::new(), dir_exchanges: Map::new(), memory_puts: Map::new(), sleep: None, idle_ms, clock_ms,
   }
 }
@@ -214,10 +219,13 @@ fn Plane::hub_on_change(self : Plane, now : Int64, secs : Int64) -> Unit {
         h.machine = station_mesh::HubLinkMachine::new(cursor)
         h.inbound.clear()
         h.heads.clear()
+        h.memory_loaded.clear()
+        h.memory_sync.clear()
         h.state.clear()
         h.dir_state.clear()
         h.memory_state.clear()
         h.describes.clear()
+        h.described.clear()
       }
     }
     None => ()
@@ -235,6 +243,9 @@ fn Plane::hub_on_change(self : Plane, now : Int64, secs : Int64) -> Unit {
 fn Plane::hub_disconnect(self : Plane, now : Int64, secs : Int64, why : String) -> Unit {
   self.inbox.hub_connectors_available.store(0)
   let h = self.hub
+  if h.handle.is_some() && why != "station stopping" && why != "Hub configuration changed" && why != "asleep" && why != "reconnecting" {
+    self.emit_mesh_log("WARN", "hub disconnected", [("why", base_codec::json_str(why))])
+  }
   match h.handle { Some(id) => { let _ = self.call("ws.close", socket_arg(id)) }; None => () }
   if h.opening != 0L { h.stale_open = true }
   h.handle = None
@@ -247,6 +258,8 @@ fn Plane::hub_disconnect(self : Plane, now : Int64, secs : Int64, why : String) 
   h.asked_nonce = ""
   h.reconfigure_by = 0L
   h.announced = []
+  h.memory_loaded.clear()
+  h.memory_sync.clear()
   h.outbox = []
   h.out_at = 0
   h.out_bytes = 0
@@ -286,11 +299,7 @@ fn Plane::hub_tick(self : Plane, now : Int64, secs : Int64) -> Unit {
     let generation = self.inbox.description_generation.load()
     if h.machine.welcomed && generation != h.description_generation {
       h.description_generation = generation
-      for ws in h.announced {
-        let desc = self.hub_described(ws)
-        self.hub.describes.set(ws + "\ndescribe\n" + self.client.key.id, desc)
-        self.hub_state_put(ws, "describe", self.client.key.id, desc)
-      }
+      for ws in h.announced { self.hub_put_describe(ws, false) }
     }
     return
   }
@@ -330,6 +339,8 @@ fn hub_ws_open_args(url : String, dscp : Option[Int]) -> Array[(String, base_cod
     ("url", base_codec::json_str(url)),
     ("binary", base_codec::json_bool(true)),
     ("timeoutMs", base_codec::json_int(15000)),
+    // The shell keeps as many frames queued each way as the Hub outbox holds (`HUB_OUTBOX_FRAMES`).
+    ("maxFrames", base_codec::json_int(HUB_OUTBOX_FRAMES)),
   ]
   match dscp { Some(d) => ws_args.push(("dscp", base_codec::json_int(d))); None => () }
   ws_args
@@ -565,6 +576,51 @@ fn hub_sync_crypto(op : String, args : Array[(String, base_codec::Json)]) -> bas
   // sync: bounded keygen/signature operations on the Rust shell, without network or disk access.
   let result = host_shim::shell_sync(op, base_codec::json_stringify(base_codec::json_obj(args)))
   base_codec::json_get(decoded(result), "value").unwrap_or(base_codec::json_null())
+}
+
+/// Unified release signature verifier for `station_cli` (`verify_feed`, `verify_rescue_feed`, `earlier_in`):
+/// RFC 8032 strict Ed25519 in-process and FIPS 204 ML-DSA-87 via the Rust shell's official `ml-dsa`
+/// (`crypto.mldsa87Verify`). Fails closed for any other algorithm.
+pub fn verify_release_signature(alg : String, pk : Bytes, sig : Bytes, msg : Bytes) -> Bool {
+  if alg == "Ed25519" {
+    return crypto::ed25519_verify(pk, msg, sig)
+  }
+  if alg == "ML-DSA-87" {
+    // sync: bounded in-memory FIPS 204 ML-DSA-87 signature verification on the Rust shell.
+    let res = hub_sync_crypto("crypto.mldsa87Verify", [
+      ("publicKey", base_codec::json_str(base_codec::hex_encode(pk))),
+      ("signature", base_codec::json_str(base_codec::hex_encode(sig))),
+      ("message", base_codec::json_str(base_codec::hex_encode(msg))),
+    ])
+    return match base_codec::json_get(res, "ok") {
+      Some(base_codec::Json::Bool(ok)) => ok
+      _ => false
+    }
+  }
+  false
+}
+
+/// General CLI signature verifier for `CliPorts.verify_fn`: supports both lock-chain algorithms
+/// (`Ed25519`, `ES256`, `ES256-der` matching `station_rules_bridge::signature_ok_with`) and
+/// `ML-DSA-87` (via `verify_release_signature` -> Rust shell `crypto.mldsa87Verify`). Fails closed
+/// for any unknown algorithm.
+pub fn verify_cli_signature(alg : String, pk : Bytes, sig : Bytes, msg : Bytes) -> Bool {
+  if alg == "Ed25519" || alg == "ML-DSA-87" {
+    return verify_release_signature(alg, pk, sig, msg)
+  }
+  if alg == "ES256" {
+    return match crypto::p256_verify_es256(pk, msg, sig) {
+      Ok(_) => true
+      Err(_) => false
+    }
+  }
+  if alg == "ES256-der" {
+    return match crypto::p256_verify_der(pk, msg, sig) {
+      Ok(_) => true
+      Err(_) => false
+    }
+  }
+  false
 }
 
 fn sbx_wake_id(raw : String) -> Option[String] {

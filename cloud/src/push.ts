@@ -145,18 +145,7 @@ export async function stationNotify(request: Request, env: Env): Promise<Respons
   const targets = await dir.pushTargets(station, notices.flatMap((n) => n.to), workspace, includeManagers);
   // Enrolled (stationSender says so), but not in the workspace it named.
   if (!targets) return workspace ? reply({ error: "not_in_workspace" }, 403) : reply({ error: "invalid_signature" }, 401);
-  const keys = vapid(env);
-  const fcm = serviceAccounts(env.FCM_SERVICE_ACCOUNT, env.FCM_SERVICE_ACCOUNT_MORE);
-  const apns = apnsKeys(env.APNS_KEY, env.APNS_KEY_MORE);
-  const pushes: Promise<{ device: PushRegistration; outcome: Outcome; app?: string }>[] = [];
-  // (the push services' failures worth the operator's eye, by service and status or error: one line each, PushFailure)
-  const failures = new Map<string, { provider: string; failure: PushFailure; count: number }>();
-  const failedBy = (provider: string) => (failure: PushFailure) => {
-    const key = `${provider} ${failure.status ?? ""} ${failure.error ?? ""}`;
-    const was = failures.get(key);
-    if (was) was.count++;
-    else failures.set(key, { provider, failure, count: 1 });
-  };
+  const sends: Send[] = [];
   for (const n of notices) {
     const base = `${targets.workspace}/${station}`;
     // In each device's language, saying what was said only where it shows that.
@@ -196,22 +185,50 @@ export async function stationNotify(request: Request, env: Env): Promise<Respons
       for (const email of n.to) for (const device of targets.devices[email.toLowerCase()] ?? []) addDevice(device);
     }
     for (const device of devices.values()) {
-      if (pushes.length >= MAX_PUSHES) break;
       // (a kind it does not show, or of a workspace it turned off, is not sent)
       if (!shown(device.shows, n.kind, targets.workspace)) continue;
-      const said = payload(device.lang, device.shows);
-      // (an app's push: by whichever of its product's credentials takes its token, the one that took it last first)
-      const push: Promise<{ outcome: Outcome; app?: string }> | null =
-        device.kind === "web" ? (keys ? webPush(keys, device, JSON.stringify(said), said.tag!, undefined, failedBy("webpush")).then((outcome) => ({ outcome })) : null)
-        : device.kind === "apns" ? (apns.length ? apnsPushAny(apns, device.token, device.sandbox, device.app, said, failedBy("apns")) : null)
-        : fcm.length ? fcmPushAny(fcm, device.token, device.app, said, failedBy("fcm")) : null;
-      if (!push) continue;
-      pushes.push(push.then(({ outcome, app }) => ({ device, outcome, app }), (error) => {
-        console.warn(`push: ${error}`);
-        failedBy(device.kind === "web" ? "webpush" : device.kind)({ error: errorText(error) });
-        return { device, outcome: "failed" as const };
-      }));
+      // (made only for those pushed: a burst past MAX_PUSHES makes no more of them, as before)
+      sends.push({ device, said: () => payload(device.lang, device.shows) });
     }
+  }
+  return reply({ sent: await deliver(env, dir, sends) });
+}
+
+/** A device to push to and what it is told, made as it is pushed (in its language). */
+type Send = { device: PushRegistration; said: () => Record<string, string> };
+
+/**
+ * Pushes each of `sends` (a device and what it is told, made in its language), MAX_PUSHES at most: the services'
+ * failures logged once each, a device its service says is gone dropped, the credentials that took an app's token kept
+ * to be tried first. How many were sent.
+ */
+async function deliver(env: Env, dir: ReturnType<Env["DIRECTORY"]["getByName"]>, sends: Send[]): Promise<number> {
+  const keys = vapid(env);
+  const fcm = serviceAccounts(env.FCM_SERVICE_ACCOUNT, env.FCM_SERVICE_ACCOUNT_MORE);
+  const apns = apnsKeys(env.APNS_KEY, env.APNS_KEY_MORE);
+  const pushes: Promise<{ device: PushRegistration; outcome: Outcome; app?: string }>[] = [];
+  // (the push services' failures worth the operator's eye, by service and status or error: one line each, PushFailure)
+  const failures = new Map<string, { provider: string; failure: PushFailure; count: number }>();
+  const failedBy = (provider: string) => (failure: PushFailure) => {
+    const key = `${provider} ${failure.status ?? ""} ${failure.error ?? ""}`;
+    const was = failures.get(key);
+    if (was) was.count++;
+    else failures.set(key, { provider, failure, count: 1 });
+  };
+  for (const { device, said: make } of sends) {
+    if (pushes.length >= MAX_PUSHES) break;
+    const said = make();
+    // (an app's push: by whichever of its product's credentials takes its token, the one that took it last first)
+    const push: Promise<{ outcome: Outcome; app?: string }> | null =
+      device.kind === "web" ? (keys ? webPush(keys, device, JSON.stringify(said), said.tag!, undefined, failedBy("webpush")).then((outcome) => ({ outcome })) : null)
+      : device.kind === "apns" ? (apns.length ? apnsPushAny(apns, device.token, device.sandbox, device.app, said, failedBy("apns")) : null)
+      : fcm.length ? fcmPushAny(fcm, device.token, device.app, said, failedBy("fcm")) : null;
+    if (!push) continue;
+    pushes.push(push.then(({ outcome, app }) => ({ device, outcome, app }), (error) => {
+      console.warn(`push: ${error}`);
+      failedBy(device.kind === "web" ? "webpush" : device.kind)({ error: errorText(error) });
+      return { device, outcome: "failed" as const };
+    }));
   }
   const results = await Promise.all(pushes);
   await Promise.all([...failures.values()].map(({ provider, failure, count }) =>
@@ -222,5 +239,24 @@ export async function stationNotify(request: Request, env: Env): Promise<Respons
   const took = new Map<string, string>();
   for (const r of results) if (r.app && r.device.kind !== "web" && r.device.app !== r.app) took.set(r.device.token, r.app);
   if (took.size) await dir.pushApps([...took].map(([token, app]) => ({ token, app })));
-  return reply({ sent: results.filter((r) => r.outcome === "sent").length });
+  return results.filter((r) => r.outcome === "sent").length;
+}
+
+/**
+ * A safe-mode newcomer's device waiting to be let in (`cloud.notice.approveAsk`, to the workspace's owners and admins),
+ * or an owner or admin there to let it in now (`cloud.notice.approveReady`, to the newcomer): pushed to `devices`, each
+ * in its language, opening 设置 › 安全 of the workspace (`/w/<workspace>/security`). The words name the person alone:
+ * nothing of the lock, which only the devices decide. How many were sent.
+ */
+export async function lockRequestPush(env: Env, devices: PushRegistration[], workspace: string, title: string, words: "cloud.notice.approveAsk" | "cloud.notice.approveReady", name: string, tag: string): Promise<number> {
+  const dir = env.DIRECTORY.getByName("primary");
+  const seen = new Set<string>();
+  const sends: Send[] = [];
+  for (const device of devices) {
+    const key = device.kind === "web" ? `web ${device.endpoint}` : `${device.kind} ${device.token}`;
+    if (seen.has(key) || !shown(device.shows, "approve", workspace)) continue;
+    seen.add(key);
+    sends.push({ device, said: () => ({ type: "notice", kind: "approve", title: line(title), body: noticeBodyFor(device.shows, "approve", name, undefined, device.lang, words), tag: `${workspace}/${tag}`, url: `/w/${workspace}/security`, workspace, at: String(clock.now()) }) });
+  }
+  return deliver(env, dir, sends);
 }

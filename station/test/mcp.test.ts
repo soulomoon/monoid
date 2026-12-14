@@ -4,7 +4,14 @@ import { test } from "node:test";
 import { AGY_TOOL_BUDGET } from "../src/agents/agy.ts";
 import { CLAUDE_TOOL_LOADED, CLAUDE_TURN_ENDED } from "../src/agents/claude.ts";
 import { listingFor } from "../src/sessions/agents.ts";
-import { CORE, EVERY_TURN, fitted, HIDDEN, INDIRECT, indirectTool, type Listing, McpEndpoint, OUTWARD, PRIORITY, type Tool, UNBOUND_REFUSAL, weight } from "../src/tools/mcp.ts";
+import { CORE, EVERY_TURN, fitted, HIDDEN, INDIRECT, indirectTool, type Listing, McpEndpoint, type McpScope, OUTWARD, PRIORITY, type Tool, UNBOUND_REFUSAL, weight } from "../src/tools/mcp.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { openAgentsDoor, parseMcpScope, peerHttpBase } from "../src/tools/http.ts";
+import { isSessionServerTool } from "../src/comma/cmft.ts";
+import { localToolNames, mountDisplayName } from "../src/tools/managed-mcp-config.ts";
 
 const echo: Tool = {
   name: "echo",
@@ -372,4 +379,258 @@ test("linear fitted() and indirectTool() match brute-force byte accounting acros
   assert.ok(countZero.description.includes(`(${sample.length} of them`));
   assert.equal(indirectTool(sample, fullW).description, full.description);
   assert.notEqual(indirectTool(sample, fullW - 1).description, full.description);
+});
+
+test("scoped MCP endpoints (/mcp, /mcp/core, /mcp/x/<server>) isolate core tools from external & session servers", async () => {
+  assert.deepEqual(parseMcpScope("/mcp"), { kind: "all" });
+  assert.deepEqual(parseMcpScope("/mcp/core"), { kind: "core" });
+  assert.deepEqual(parseMcpScope("/mcp/x/winnow"), { kind: "server", server: "winnow" });
+  assert.deepEqual(parseMcpScope("/mcp/x/open-loop%20v2"), { kind: "server", server: "open-loop v2" });
+  assert.deepEqual(parseMcpScope("/mcp/x/aaaa11_winnow%3Dwinnow%40aaaa1111"), { kind: "server", server: "aaaa11_winnow=winnow@aaaa1111" });
+  assert.equal(parseMcpScope("/mcp/x/"), null);
+  assert.equal(parseMcpScope("/mcp/x/a/b"), null);
+  assert.equal(peerHttpBase("http://127.0.0.1:4750/mcp"), "http://127.0.0.1:4750/peer");
+  assert.equal(peerHttpBase("http://127.0.0.1:4750/mcp/core"), "http://127.0.0.1:4750/peer");
+
+  assert.equal(isSessionServerTool("mcp__sf-cft__reply_to_user", ["cft"]), true);
+  assert.equal(isSessionServerTool("mcp__stillfail__cft__reply_to_user", ["cft"]), true);
+  assert.equal(isSessionServerTool("mcp__sf-other__reply_to_user", ["cft"]), false);
+
+  const calls: string[] = [];
+  const extTool: Tool = {
+    name: "winnow__query",
+    description: "[winnow] Query logs",
+    inputSchema: { type: "object" },
+    mcpServer: "winnow",
+    mcpTool: "query",
+    run: async () => {
+      calls.push("winnow:query");
+      return "winnow-ok";
+    },
+  };
+  const globalCft: Tool = {
+    name: "cft__legacy",
+    description: "[cft] Global legacy",
+    inputSchema: { type: "object" },
+    mcpServer: "cft",
+    mcpTool: "legacy",
+    run: async () => {
+      calls.push("global-cft:legacy");
+      return "global-cft";
+    },
+  };
+  const sessionCft: Tool = {
+    name: "cft__reply",
+    description: "[cft] Session reply",
+    inputSchema: { type: "object" },
+    mcpServer: "cft",
+    mcpTool: "reply",
+    run: async () => {
+      calls.push("session-cft:reply");
+      return "session-cft";
+    },
+  };
+
+  const e = new McpEndpoint(
+    (token) => (token === "good" ? "session-1" : undefined),
+    [echo],
+    undefined,
+    undefined,
+    {
+      dynamicTools: async () => [extTool, globalCft],
+      sessionTools: () => ({ tools: [sessionCft], shadowedServers: new Set(["cft"]) }),
+    },
+  );
+  const callScope = (scope: McpScope, body: unknown) => e.handle("POST", "Bearer good", JSON.stringify(body), undefined, scope);
+
+  assert.deepEqual(await e.externalServersFor("session-1"), ["cft", "winnow"]);
+
+  // /mcp merged view keeps native + external + session (with global cft shadowed).
+  const allList: any = (await callScope({ kind: "all" }, { jsonrpc: "2.0", id: 1, method: "tools/list" })).body;
+  assert.deepEqual(allList.result.tools.map((t: any) => t.name).sort(), ["cft__reply", "echo", "winnow__query"]);
+
+  // /mcp/core exposes ONLY native tools (no winnow, no cft).
+  const coreList: any = (await callScope({ kind: "core" }, { jsonrpc: "2.0", id: 2, method: "tools/list" })).body;
+  assert.deepEqual(coreList.result.tools.map((t: any) => t.name), ["echo"]);
+  const coreExtCall: any = (await callScope({ kind: "core" }, { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "winnow__query", arguments: {} } })).body;
+  assert.equal(coreExtCall.error?.code, -32602);
+
+  // /mcp/x/winnow exposes bare tool name `query` and routes calls cleanly.
+  const wInit: any = (await callScope({ kind: "server", server: "winnow" }, { jsonrpc: "2.0", id: 4, method: "initialize", params: {} })).body;
+  assert.equal(wInit.result.serverInfo.name, "sf-winnow");
+  const wList: any = (await callScope({ kind: "server", server: "winnow" }, { jsonrpc: "2.0", id: 5, method: "tools/list" })).body;
+  assert.deepEqual(wList.result.tools.map((t: any) => t.name), ["query"]);
+  const wCall: any = (await callScope({ kind: "server", server: "winnow" }, { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "query", arguments: {} } })).body;
+  assert.equal(wCall.result.content[0].text, "winnow-ok");
+
+  // /mcp/x/cft respects CMFT session shadowing (lists bare `reply`, blocks global `legacy`).
+  const cList: any = (await callScope({ kind: "server", server: "cft" }, { jsonrpc: "2.0", id: 7, method: "tools/list" })).body;
+  assert.deepEqual(cList.result.tools.map((t: any) => t.name), ["reply"]);
+  const cLegacy: any = (await callScope({ kind: "server", server: "cft" }, { jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "legacy", arguments: {} } })).body;
+  assert.equal(cLegacy.error?.code, -32602);
+  const cReply: any = (await callScope({ kind: "server", server: "cft" }, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "reply", arguments: {} } })).body;
+  assert.equal(cReply.result.content[0].text, "session-cft");
+  assert.deepEqual(calls, ["winnow:query", "session-cft:reply"]);
+});
+
+test("/mcp/core reads only what a session is withheld, never waiting on its session servers' handshake", async () => {
+  let asked = 0;
+  const e = new McpEndpoint((token) => (token === "good" ? "session-1" : undefined), tools(["chat_post", "chat_state", "job_start"]), undefined, undefined, {
+    sessionTools: () => {
+      asked++;
+      return new Promise(() => {}); // (a session server's handshake that never ends)
+    },
+    withheldFor: (session) => (session === "session-1" ? new Set(["chat_post"]) : undefined),
+  });
+  const list = await e.handle("POST", "Bearer good", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), undefined, { kind: "core" });
+  assert.deepEqual((list.body as any).result.tools.map((t: any) => t.name).sort(), ["chat_state", "job_start"]);
+  const call = await e.handle("POST", "Bearer good", JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "job_start", arguments: {} } }), undefined, { kind: "core" });
+  assert.equal((call.body as any).result.content[0].text, "job_start ran");
+  const refused = await e.handle("POST", "Bearer good", JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "chat_post", arguments: {} } }), undefined, { kind: "core" });
+  assert.match((refused.body as any).error.message, /unknown tool chat_post/);
+  assert.equal(asked, 0, "the session servers were never asked");
+});
+
+test("a Claude process's mounts come from one source, each name shortened once; a long session server's tools fit its display", async () => {
+  const long = "customer-feedback-triage-and-routing-service-v2";
+  const display = mountDisplayName(long);
+  assert.ok(display.length <= 38 && display !== long);
+  const upstream = "summarize_all_open_customer_feedback_threads";
+  const named = localToolNames(display, [upstream]).get(upstream)!;
+  const sessionTool: Tool = { name: `${long}__x`, mcpServer: long, mcpTool: named, description: "", inputSchema: { type: "object" }, run: async () => "session ran" };
+  const managed: Tool = { name: "winnow__q", mcpServer: "winnow", mcpTool: "q", description: "", inputSchema: { type: "object" }, run: async () => "managed ran" };
+  const e = new McpEndpoint((token) => (token === "good" ? "session-1" : undefined), [managed], undefined, undefined, {
+    dynamicTools: async () => [],
+    dynamicMounts: () => ["winnow=winnow", "cft=cft"],
+    sessionTools: () => ({ tools: [sessionTool], shadowedServers: new Set([long, "cft"]) }),
+  });
+  // (the global `winnow` once, as its mount; the session's `cft` shadowing the station's)
+  assert.deepEqual(await e.externalServersFor("session-1"), [`${display}=${long}`, "cft=cft", "winnow=winnow"].sort());
+  const scope = { kind: "server" as const, server: `${display}=${long}` };
+  const list = await e.handle("POST", "Bearer good", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), undefined, scope);
+  const listed = (list.body as any).result.tools.map((t: any) => t.name);
+  assert.deepEqual(listed, [named]);
+  assert.ok(`mcp__sf-${display}__${named}`.length <= 64);
+  const call = await e.handle("POST", "Bearer good", JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: named, arguments: {} } }), undefined, scope);
+  assert.equal((call.body as any).result.content[0].text, "session ran");
+  // (Cue's contract still knows the session server's tool under its shortened mount)
+  assert.equal(isSessionServerTool(`mcp__sf-${display}__${named}`, [long]), true);
+});
+
+test("X-Stillfail-Mcp-Scope names a mount on /mcp; one missing keeps the whole list, one wrong or against the path is refused", () => {
+  assert.deepEqual(parseMcpScope("/mcp", "core"), { kind: "core" });
+  assert.deepEqual(parseMcpScope("/mcp", "x:cft%3Dcft"), { kind: "server", server: "cft=cft" });
+  assert.deepEqual(parseMcpScope("/mcp", "x:open%20loop%40st1"), { kind: "server", server: "open loop@st1" });
+  assert.deepEqual(parseMcpScope("/mcp", undefined), { kind: "all" });
+  for (const bad of ["", "all", "CORE", "plugins", "x:", "x:%E0%A4%A", "x:%FF", "x:a%2Fb", "x:a/b", "core, core", "x:cft, x:github"]) assert.equal(parseMcpScope("/mcp", bad), "bad", bad);
+  assert.equal(parseMcpScope("/mcp", ["core", "core"]), "bad");
+  // A scoped path agrees with its header or is refused.
+  assert.deepEqual(parseMcpScope("/mcp/core", "core"), { kind: "core" });
+  assert.equal(parseMcpScope("/mcp/core", "x:cft"), "bad");
+  assert.deepEqual(parseMcpScope("/mcp/x/cft", "x:cft"), { kind: "server", server: "cft" });
+  assert.equal(parseMcpScope("/mcp/x/cft", "x:github"), "bad");
+  assert.equal(parseMcpScope("/mcp/x/cft", "core"), "bad");
+  // (not an MCP path: none)
+  assert.equal(parseMcpScope("/other", "core"), null);
+});
+
+test("the agents' door and its Unix socket answer a mount by its header, and refuse a wrong one with 400", { skip: process.platform === "win32" ? "no Unix sockets" : false }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-scope-"));
+  const sock = join(dir, "mcp.sock");
+  const ext: Tool = { name: "cft__reply", description: "[cft] Reply", inputSchema: { type: "object" }, mcpServer: "cft", mcpTool: "reply", run: async () => "ok" };
+  const e = new McpEndpoint((t) => (t === "good" ? "s" : undefined), [echo], undefined, undefined, { dynamicTools: async (_s, server) => (server === undefined || server === "cft" ? [ext] : []) });
+  const door = await openAgentsDoor({ port: 0 }, e, () => ({ status: 404, body: null }), () => null, () => [], undefined, sock);
+  try {
+    const ask = (headers: Record<string, string> | string[], unix: boolean) =>
+      new Promise<{ status: number; body: any }>((resolve, reject) => {
+        const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+        const req = httpRequest(
+          { ...(unix ? { socketPath: sock } : { host: "127.0.0.1", port: door.port }), path: "/mcp", method: "POST", headers: Array.isArray(headers) ? ["authorization", "Bearer good", "content-type", "application/json", ...headers] : { authorization: "Bearer good", "content-type": "application/json", ...headers } },
+          (res) => {
+            let text = "";
+            res.on("data", (c) => (text += c));
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text ? JSON.parse(text) : null }));
+          },
+        );
+        req.on("error", reject);
+        req.end(body);
+      });
+    for (const unix of [true, false]) {
+      const names = (r: { body: any }) => r.body.result.tools.map((t: any) => t.name);
+      assert.deepEqual(names(await ask({}, unix)), ["echo", "cft__reply"]);
+      assert.deepEqual(names(await ask({ "X-Stillfail-Mcp-Scope": "core" }, unix)), ["echo"]);
+      assert.deepEqual(names(await ask({ "X-Stillfail-Mcp-Scope": "x:cft" }, unix)), ["reply"]);
+      assert.equal((await ask({ "X-Stillfail-Mcp-Scope": "nope" }, unix)).status, 400);
+      assert.equal((await ask({ "X-Stillfail-Mcp-Scope": "x:%E0" }, unix)).status, 400);
+      // (said twice, which Node would join as `x:cft, x:github`)
+      assert.equal((await ask(["X-Stillfail-Mcp-Scope", "x:cft", "X-Stillfail-Mcp-Scope", "x:github"], unix)).status, 400);
+      assert.equal((await ask(["X-Stillfail-Mcp-Scope", "core", "x-stillfail-mcp-scope", "core"], unix)).status, 400);
+    }
+  } finally {
+    await door.close(0);
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("/mcp/core keeps a budgeted runtime within its budget, and station_tool there lists and runs only what it left undeclared of the station's own", async () => {
+  const all = station();
+  const ext: Tool = { name: "cft__reply", description: "[cft] Reply", inputSchema: { type: "object" }, mcpServer: "cft", mcpTool: "reply", run: async () => "cft ran" };
+  const e = new McpEndpoint(() => "s", [...all, ext], undefined, () => ({ budget: AGY_TOOL_BUDGET }));
+  const core = (body: unknown) => e.handle("POST", "Bearer t", JSON.stringify(body), undefined, { kind: "core" });
+  const list: any[] = ((await core({ jsonrpc: "2.0", id: 1, method: "tools/list" })).body as any).result.tools;
+  const bytes = list.reduce((n, t) => n + Buffer.byteLength(JSON.stringify(t)), 0);
+  assert.ok(bytes <= AGY_TOOL_BUDGET, `declared ${bytes} B`);
+  assert.equal(list.at(-1).name, INDIRECT);
+  const declaredNames = list.slice(0, -1).map((t) => t.name);
+  assert.ok(!declaredNames.includes("cft__reply"));
+  const listed: string = ((await core({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: INDIRECT, arguments: {} } })).body as any).result.content[0].text;
+  const undeclared = listed.split("\n").map((l) => l.split(":")[0]);
+  // Each other's complement over the station's own tools, never a server's.
+  assert.deepEqual([...declaredNames, ...undeclared].sort(), all.map((t) => t.name).sort());
+  assert.deepEqual(undeclared, fitted(all, AGY_TOOL_BUDGET).indirect.map((t) => t.name));
+  const ran: any = (await core({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: INDIRECT, arguments: { name: "secret_save", arguments: { a: 1 } } } })).body;
+  assert.equal(ran.result.content[0].text, 'secret_save ran {"a":1}');
+  const serverTool: any = (await core({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: INDIRECT, arguments: { name: "cft__reply", arguments: {} } } })).body;
+  assert.equal(serverTool.result.isError, true);
+  // A runtime with no budget is declared every one of them, as before.
+  const plain = new McpEndpoint(() => "s", [...all, ext]);
+  const plainList: any[] = ((await plain.handle("POST", "Bearer t", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }), undefined, { kind: "core" })).body as any).result.tools;
+  assert.deepEqual(plainList.map((t) => t.name), all.map((t) => t.name));
+});
+
+test("station_tool with room for no names says how many each server gives, most first, the first eight", () => {
+  const named = (n: string) => ({ name: n, description: "", inputSchema: { type: "object" }, run: async () => "" }) as Tool;
+  const rest = [
+    ...Array.from({ length: 50 }, (_, i) => named(`cft__t${i}`)),
+    ...Array.from({ length: 40 }, (_, i) => named(`github__t${i}`)),
+    ...Array.from({ length: 3 }, (_, i) => named(`station_${i}`)),
+    ...Array.from({ length: 3 }, (_, i) => named(`b__t${i}`)),
+  ];
+  assert.equal(
+    indirectTool(rest, 0).description,
+    "Call a station tool not declared to you (96 of them, including cft: 50, github: 40, b: 3, station: 3), by name. Call it with no name first to list them with what each does, then with only name to read one's description and parameters, then with name and arguments to run it.",
+  );
+  const many = Array.from({ length: 10 }, (_, i) => named(`s${i}__x`));
+  assert.match(indirectTool(many, 0).description, /\(10 of them, including s0: 1, s1: 1, s2: 1, s3: 1, s4: 1, s5: 1, s6: 1, s7: 1, \.\.\.\)/);
+  assert.match(indirectTool([], 0).description, /\(0 of them\), by name/);
+});
+
+test("fitted keeps within its budget when fewer tools behind station_tool name a longer ninth server", () => {
+  const t = (name: string, bytes = 120) => ({ name, description: "x".repeat(bytes), inputSchema: { type: "object" }, run: async () => "" }) as Tool;
+  const tools = [
+    t("chat_post"),
+    ...["search", "chat_list", "chat_create"].map((n) => t(n, 300)),
+    ...Array.from({ length: 7 }, (_, i) => [t(`s${i}__a`, 4000), t(`s${i}__b`, 4000)]).flat(),
+    t(`${"z".repeat(60)}__a`, 4000),
+  ];
+  let checked = 0;
+  for (let budget = 200; budget < 3000; budget++) {
+    const { declared, indirect, room } = fitted(tools, budget);
+    const core = declared.filter((d) => CORE.includes(d.name)).reduce((n, d) => n + weight(d), 0);
+    if (core + weight(indirectTool(tools.filter((x) => !CORE.includes(x.name)), 0)) > budget) continue;
+    checked++;
+    const total = declared.reduce((n, d) => n + weight(d), 0) + (indirect.length ? weight(indirectTool(indirect, room)) : 0);
+    assert.ok(total <= budget, `budget ${budget}: ${total} B declared`);
+  }
+  assert.ok(checked > 100, `checked ${checked}`);
 });

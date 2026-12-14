@@ -2,6 +2,7 @@
 // a moved workspace's entries as plain JSON, so a process of its own walks the same ones.
 import { createHash } from "node:crypto";
 import { endpointProof, sigValid, taggedSigValid, validKeyId } from "../../shared/lock.ts";
+import type { RULES_FUNCTIONS } from "../../shared/rules-runtime.ts";
 import type { World } from "./lock-moved-world.ts";
 
 const crypto = { sha256Hex: (s: string) => createHash("sha256").update(s).digest("hex"), sigValid, validKeyId, endpointProof, taggedSigValid };
@@ -21,7 +22,7 @@ export type Walked = ReturnType<typeof walkOf>;
 /// A folded chain, an entry applied to it, who signs, a connection admitted, the chain's fork choice, and a moved
 /// workspace read from its people's logs through `carried_js` (state4 and roster), each step taking the handles the
 /// one before gave.
-export function walk(r: Record<string, (...a: any[]) => any>, w: Walked) {
+export function walk(r: Record<(typeof RULES_FUNCTIONS)[number], (...a: any[]) => any>, w: Walked) {
   const g = r.genesis_js(w.first, crypto);
   const moved = r.apply_js(g.rules, w.moved, NOW, crypto);
   const held = r.fold_held_js([w.first, w.moved], NOW, crypto);

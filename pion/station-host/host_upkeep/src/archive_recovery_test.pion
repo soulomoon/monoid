@@ -1,0 +1,498 @@
+import "base_codec"
+import "crypto"
+import "station_replica"
+import "station_store"
+
+fn removal_settings(rig : CaRig, targets : Array[station_replica::NormalizedS3Target]) -> (Array[station_replica::NormalizedS3Target],String) -> (Int,Int) {
+  let cfg = (rig.cloud().cfg.backup)()
+  let fields = [("backup",backup_raw(station_replica::NormalizedBackupConfig::{..cfg,s3:targets}))]
+  let mut token = ""
+  fn(next,force) {
+    let items : Array[base_codec::Json] = []
+    for target in next { items.push(s3_target_raw(target)) }
+    let body = [("s3",base_codec::json_arr(items))]
+    if force!="" { body.push(("forceRemovePending",match base_codec::json_parse(force) { Ok(v) => v; Err(e) => panic(e) })) }
+    if token!="" && force=="true" { body.push(("forceRemoveToken",base_codec::json_str(token))) }
+    match change_backup(rig.root,fields,base_codec::json_obj(body)) {
+      Ok(_) => (200,0)
+      Err(ArchiveHeld(_,held)) => (409,held)
+      Err(CleanupPending(_,_,t)) => { token=t; (409,0) }
+      Err(Conflict(_)) => (409,0)
+      Err(Invalid(_)) => (400,0)
+    }
+  }
+}
+
+test "receipt pass protects the last of two cold targets across separate updates" {
+  let rig = CaRig::new()
+  let a = rig.cloud().targets(false)[0]
+  let b = station_replica::NormalizedS3Target::{..a,id:"second",bucket:"second"}
+  let c = station_replica::NormalizedS3Target::{..a,id:"other",bucket:"other"}
+  let r = old_fixture(rig,old_catalog(rig),"cold",[])
+  for t in [a,b] {
+    debug_assert(live_ok(catalog_sql(station_store::put_cloud_receipt_if(rig.db,station_store::CloudReceipt::{..r,target_id:t.id},fn(_){ true },target_scope=delete_target_scope(t)))),"receipt")
+  }
+  let put = removal_settings(rig,[a,b,c])
+  let read = station_replica::NormalizedS3Target::{..b,include_transcripts:false}
+  debug_assert(put([a,b],"")== (200,0) && put([read],"")== (200,0),"remove unrelated target and A")
+  debug_assert(put([],"")== (409,1),"B is the only readable backup")
+  old_enqueue(rig,station_store::CloudReceipt::{..r,target_id:b.id})
+  cb_run(rig.db,"UPDATE cloud_delete_queue SET target_scope='"+delete_target_scope(b)+"'")
+  debug_assert(put([],"true")== (409,1) && put([],"")== (409,1),"pending cleanup cannot override archive protection")
+  cb_run(rig.db,"DELETE FROM cloud_delete_queue")
+  let alias = station_replica::NormalizedS3Target::{..read,id:"alias"}
+  debug_assert(put([alias],"")== (200,0) && put([],"")== (409,1),"alias keeps the binding")
+  cb_run(rig.db,"UPDATE cloud_archives SET target_scope=''")
+  let old = removal_settings(rig,[b,c])
+  debug_assert(old([read],"")== (200,0) && old([alias],"")== (409,1),"old receipts require the original id")
+  debug_assert(old([station_replica::NormalizedS3Target::{..b,bucket:"changed"}],"true")== (409,1),"old binding changed")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass holds a mixed bundle until compaction or explicit removal" {
+  let rig = CaRig::new()
+  let t = rig.cloud().targets(false)[0]
+  let alias = station_replica::NormalizedS3Target::{..t,id:"alias"}
+  let writer = old_catalog(rig)
+  let small = "x".to_bytes()
+  let kept = page_value(10000).to_bytes()
+  let gone = crypto::sha256_hex(small)
+  live_ok(writer.stage_small(gone,small.length(),"s",fn(){ Ok(small) }))
+  live_ok(writer.stage_small(crypto::sha256_hex(kept),kept.length(),"s",fn(){ Ok(kept) }))
+  live_ok(writer.commit([],100L))
+  let drop = old_catalog(rig)
+  live_ok(drop.release_cas(gone))
+  live_ok(drop.commit([],200L))
+  debug_assert(cb_count(rig.db,"SELECT count(*) AS c FROM cloud_catalog_upkeep WHERE pending_compaction=1")==1,"marker on commit")
+  let next = old_catalog(rig)
+  debug_assert(live_ok(next.entries("d:")).length()==1,"dirty bundle")
+  cb_run(rig.db,"DELETE FROM cloud_catalog_upkeep")
+  let _ = old_catalog(rig)
+  debug_assert(cb_count(rig.db,"SELECT count(*) AS c FROM cloud_catalog_upkeep WHERE pending_compaction=1")==1,"recover the marker on open")
+  let put = removal_settings(rig,[t,alias])
+  debug_assert(put([t],"")== (200,0),"alias")
+  let moved = station_replica::NormalizedS3Target::{..t,bucket:"changed"}
+  debug_assert(put([moved],"")== (409,0) && put([],"")== (409,0),"cleanup pending")
+  debug_assert(put([],"false")== (409,0) && put([],"null")== (400,0),"strict boolean")
+  debug_assert(put([],"true")== (200,0),"explicit removal")
+  debug_assert(cb_count(rig.db,"SELECT count(*) AS c FROM cloud_catalog_upkeep WHERE pending_compaction=1")==1,"keep pending work")
+  live_ok(next.compact_bundles(300L,true))
+  live_ok(next.commit([],300L))
+  debug_assert(removal_settings(rig,[t])([],"")== (200,0),"compacted")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+fn missing_receipt(rig : CaRig,name : String) -> Unit {
+  cb_run(rig.db,"INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,archived_at,cloud_evicted_at) VALUES ('"+name+"','cl','thread','claude','cc','/nowhere','tok-"+name+"',7,7,8,10)")
+}
+
+test "receipt pass resumes across catalog and legacy pages before writing receipts" {
+  let rig = CaRig::new()
+  let cat = old_catalog(rig)
+  for i in 0..<9 {
+    let name = "cold-"+i.to_string()
+    missing_receipt(rig,name)
+    let r = old_fixture(rig,cat,name,[])
+    if i<4 {
+      let text = live_ok(cat.legacy_text(r.archive_id,LegacyBudget::{tries:1,bytes:CLOUD_MANIFEST_MOST}))
+      live_ok(cat.set("a:"+r.archive_id,Some(text)))
+      live_ok(cat.set("x:"+r.archive_id,Some(r.manifest_sha256)))
+    }
+  }
+  live_ok(cat.commit([],100L))
+  let (meter,count) = old_meter(rig)
+  let cloud = CloudArchive::new(meter.cfg,recover_most=3)
+  let t = cloud.targets(false)[0]
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==0 && count.lists==0 && live_ok(cloud.has_unverified_recovery(rig.db,t)),"first catalog page")
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==0 && count.gets==2 && live_ok(cloud.has_unverified_recovery(rig.db,t)),"two legacy reads")
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==9 && count.gets==5 && cloud.verified_recovery_scopes.length()==1,"recover each receipt once")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass allows private deletion while shared keys wait" {
+  let rig = CaRig::new()
+  missing_receipt(rig,"missing")
+  let cat = old_catalog(rig)
+  for i in 0..<7 { let _ = old_fixture(rig,cat,"other-"+i.to_string(),[]) }
+  let gone = old_fixture(rig,cat,"gone",["pic"])
+  old_enqueue(rig,gone)
+  let cloud = CloudArchive::new(rig.cloud().cfg,recover_most=3)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==1 && !rig.bucket.objects.contains(gone.manifest_key)
+    && !rig.bucket.objects.contains(station_replica::cloud_chat_key(cat.base,gone.archive_id)),"private deletion")
+  let next = old_catalog(rig)
+  debug_assert(rig.bucket.objects.contains(old_blob(next,"pic")) && live_ok(next.entries("w:")).length()==1 && live_ok(next.get("v:pending")).is_some(),"defer shared cleanup")
+  for _ in 0..<3 { let _ = live_ok(cloud.recover_receipts(rig.db)) }
+  debug_assert(cloud.verified_recovery_scopes.length()==1,"finish the pass")
+  live_ok(cloud.compact(rig.db,200L,true,"ws"))
+  debug_assert(!rig.bucket.objects.contains(old_blob(next,"pic")) && live_ok(old_catalog(rig).get("v:pending")).is_none(),"retire after proof")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass migrates an older store and retains work after forced removal" {
+  let rig = CaRig::new()
+  let t = rig.cloud().targets(false)[0]
+  let alias = station_replica::NormalizedS3Target::{..t,id:"other"}
+  let db = rig.db
+  let binding = delete_target_scope(t)
+  cb_run(db,"ALTER TABLE cloud_catalog_upkeep DROP COLUMN pending_compaction")
+  cb_run(db,"INSERT INTO cloud_catalog_upkeep VALUES('"+binding+"','ws','source','r2',1,123)")
+  let _ = live_ok(catalog_sql(station_store::init_schema(db,1)))
+  let _ = live_ok(catalog_sql(station_store::init_schema(db,1)))
+  debug_assert(cb_count(db,"SELECT count(*) AS c FROM cloud_catalog_upkeep WHERE pending_legacy=1 AND pending_compaction=0 AND swept_at=123")==1,"forward migration")
+  let cat = old_catalog(rig)
+  for name in ["one","two"] { old_enqueue(rig,old_fixture(rig,cat,name,[])) }
+  let put = removal_settings(rig,[t,alias])
+  debug_assert(put([alias],"")== (200,0),"keep one physical route")
+  let fields = [("backup",backup_raw(station_replica::NormalizedBackupConfig::{..(rig.cloud().cfg.backup)(),s3:[alias]}))]
+  let empty = base_codec::json_obj([("s3",base_codec::json_arr([]))])
+  match change_backup(rig.root,fields,empty) {
+    Err(CleanupPending(_,p,_)) => debug_assert(p.deletes==2 && p.legacy==1 && p.compaction==0,"counts")
+    _ => panic("expected pending cleanup")
+  }
+  debug_assert(put([],"1")== (400,0) && put([],"")== (409,0) && put([],"true")== (200,0),"force removal requires a boolean")
+  debug_assert(cb_count(db,"SELECT count(*) AS c FROM cloud_delete_queue")==2 && cb_count(db,"SELECT count(*) AS c FROM cloud_catalog_upkeep WHERE pending_legacy=1")==1,"keep both records")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass restarts if an archive page changes and finishes exactly at the limit" {
+  let rig = CaRig::new()
+  let cat = old_catalog(rig)
+  let keys : Array[String] = []
+  for name in ["one","two","three","four"] {
+    missing_receipt(rig,name)
+    let r = old_fixture(rig,cat,name,[])
+    let text = live_ok(cat.legacy_text(r.archive_id,LegacyBudget::{tries:1,bytes:CLOUD_MANIFEST_MOST}))
+    live_ok(cat.set("a:"+r.archive_id,Some(text)))
+    live_ok(cat.set("x:"+r.archive_id,Some(r.manifest_sha256)))
+    keys.push("a:"+r.archive_id)
+  }
+  live_ok(cat.commit([],10L))
+  let (meter,count) = old_meter(rig)
+  let cloud = CloudArchive::new(meter.cfg,recover_most=3)
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==0,"nothing until complete")
+  keys.sort()
+  let changed = old_catalog(rig)
+  live_ok(changed.set(keys[0],None))
+  live_ok(changed.commit([],11L))
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==3 && count.gets==0,"only current catalog entries")
+  debug_assert(cb_count(rig.db,"SELECT count(*) AS c FROM cloud_archives WHERE manifest_key='"+keys[0]+"'")==0,"discard old candidates")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass checks retired legacy paths again even if archive pages did not change" {
+  let rig = CaRig::new()
+  let cat = old_catalog(rig)
+  let keys : Array[String] = []
+  for name in ["one","two","three"] {
+    missing_receipt(rig,name)
+    keys.push(old_fixture(rig,cat,name,[]).manifest_key)
+  }
+  keys.sort()
+  // Force the next x: write into its own family.
+  live_ok(cat.set("pad",Some(page_value(4194304))))
+  live_ok(cat.set("l:log",Some("row")))
+  live_ok(cat.commit([],10L))
+  let cloud = CloudArchive::new(rig.cloud().cfg,recover_most=2)
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==0,"two pending")
+  let changed = old_catalog(rig)
+  let hash = changed.archive_pages_hash()
+  let id = keys[0].slice(cat.base.length()+6,cat.base.length()+38)
+  live_ok(changed.set("x:"+id,Some(CA_ORIGIN)))
+  live_ok(changed.commit([],11L))
+  debug_assert(old_catalog(rig).archive_pages_hash()==hash,"no archive leaf changed")
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==0 && cloud.verified_recovery_scopes.length()==0,"reject the old visible set")
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==2 && cloud.verified_recovery_scopes.length()==1,"retry the current set")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass gives aliases one budget and denies deletion after a read error" {
+  let rig = CaRig::new()
+  missing_receipt(rig,"missing")
+  let cat = old_catalog(rig)
+  let keys : Array[String] = []
+  for name in ["one","two","three","four","five","six","seven"] {
+    keys.push(old_fixture(rig,cat,name,[]).manifest_key)
+  }
+  let (meter,count) = old_meter(rig)
+  let cfg = (meter.cfg.backup)()
+  let alias = station_replica::NormalizedS3Target::{..cfg.s3[0],id:"other"}
+  let cloud = CloudArchive::new(CloudArchiveConfig::{..meter.cfg,backup:fn(){ station_replica::NormalizedBackupConfig::{..cfg,s3:[cfg.s3[0],alias]} }},recover_most=3)
+  keys.sort()
+  rig.bucket.objects.set(keys[0],"broken".to_bytes())
+  let _ = live_ok(cloud.upkeep(rig.db,100L))
+  debug_assert(count.gets==3,"one budget across both aliases")
+  let gone = old_fixture(rig,cat,"gone",[])
+  old_enqueue(rig,gone)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==0 && count.gets==6 && rig.bucket.objects.contains(gone.manifest_key),"dirty partial pass")
+  let _ = live_ok(cloud.recover_receipts(rig.db))
+  debug_assert(cloud.verified_recovery_scopes.length()==0,"the read error survives the last page")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass keeps invalid names pending after its last receipt and allows private deletion" {
+  let rig = CaRig::new()
+  let (meter,count) = old_meter(rig)
+  let cloud = CloudArchive::new(meter.cfg,recover_most=1)
+  let t = cloud.targets(false)[0]
+  let cat = old_catalog(rig)
+  missing_receipt(rig,"kept")
+  let _ = old_fixture(rig,cat,"kept",[])
+  let gone = old_fixture(rig,cat,"gone",["pic"])
+  let bad = [cat.base+"/conv/!bad/manifest.json.enc",cat.base+"/conv/junk/manifest.json.enc"]
+  for key in bad { rig.bucket.objects.set(key,"invalid".to_bytes()) }
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==0 && count.gets==1,"no partial write")
+  debug_assert(!live_ok(cloud.has_unverified_recovery(rig.db,t,allow_partial=true)),"invalid name permits private deletion during the pass")
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==1 && count.gets==2,"read only valid names")
+  debug_assert(live_ok(catalog_sql(station_store::cloud_unreceipted_ws(rig.db,target_id=t.id))).length()==0,"no missing receipt")
+  debug_assert(live_ok(cloud.has_unverified_recovery(rig.db,t)),"dirty scope is still pending")
+  old_enqueue(rig,gone)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==1 && !rig.bucket.objects.contains(gone.manifest_key),"private deletion")
+  let next = old_catalog(rig)
+  debug_assert(live_ok(next.entries("w:")).length()==1 && live_ok(next.get("v:pending")).is_some(),"shared work is queued")
+  debug_assert(cloud.compact(rig.db,200L,true,"ws").is_err() && rig.bucket.objects.contains(old_blob(next,"pic")),"still dirty")
+  for key in bad { let _ = rig.bucket.objects.remove(key) }
+  live_ok(cloud.compact(rig.db,201L,true,"ws"))
+  debug_assert(cloud.verified_recovery_scopes.length()==1 && !rig.bucket.objects.contains(old_blob(next,"pic")),"clean scan allows shared cleanup")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass keeps an unreadable manifest blocked even after the last receipt" {
+  let rig = CaRig::new()
+  let cloud = rig.cloud()
+  let cat = old_catalog(rig)
+  missing_receipt(rig,"kept")
+  let _ = old_fixture(rig,cat,"kept",[])
+  let bad = old_fixture(rig,cat,"broken",[]).manifest_key
+  rig.bucket.objects.set(bad,"invalid".to_bytes())
+  debug_assert(live_ok(cloud.recover_receipts(rig.db))==1,"restore the valid archive")
+  let gone = old_fixture(rig,cat,"gone",["pic"])
+  old_enqueue(rig,gone)
+  debug_assert(live_ok(cloud.drain_delete_queue(rig.db))==0 && rig.bucket.objects.contains(gone.manifest_key),"block private deletion too")
+  debug_assert(cloud.compact(rig.db,200L,true,"ws").is_err(),"the manifest still fails")
+  let _ = rig.bucket.objects.remove(bad)
+  live_ok(cloud.compact(rig.db,201L,true,"ws"))
+  debug_assert(cloud.verified_recovery_scopes.length()==1 && live_ok(cloud.drain_delete_queue(rig.db))==1,"clean scan allows deletion")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass rejects a duplicate, reversed or foreign listing without partial receipts" {
+  let rig = CaRig::new()
+  let cat = old_catalog(rig)
+  missing_receipt(rig,"cold")
+  let key = old_fixture(rig,cat,"cold",[]).manifest_key
+  let cfg = rig.cloud().cfg
+  for bad in [key,cat.base+"/conv/0/manifest.json.enc","outside/manifest.json.enc"] {
+    let cloud = CloudArchive::new(CloudArchiveConfig::{..cfg,send:fn(method,url,h,body) {
+      if method=="GET" && url.contains("list-type=2") {
+        let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>"+key+"</Key></Contents><Contents><Key>"+bad+"</Key></Contents></ListBucketResult>"
+        return Ok(station_replica::S3HttpResponse::{status:200,headers:Map::new(),body:xml.to_bytes()})
+      }
+      (cfg.send)(method,url,h,body)
+    }})
+    debug_assert(live_ok(cloud.recover_receipts(rig.db))==0 && cloud.verified_recovery_scopes.length()==0,"reject entire pass")
+  }
+  debug_assert(live_ok(rig.cloud().recover_receipts(rig.db))==1,"normal listing succeeds")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass binds confirmation to both the old and removed targets" {
+  let sample = [("a","bucket-a")]
+  let digest = removal_token(sample,sample)
+  debug_assert(digest=="1ac1151041799c0ba00d2a0f35f22192e2b1d2cf1d26c9d3e890dbaea2c904a0",digest)
+  let unordered = [("aa","z"),("a","b"),("a","a")]
+  let ordered = [("a","a"),("a","b"),("aa","z")]
+  debug_assert(removal_token(unordered,unordered)==removal_token(ordered,ordered),"pair order")
+  debug_assert(removal_token(ordered,sample)!=removal_token(ordered,ordered),"removed subset")
+
+  let rig = CaRig::new()
+  let cfg = (rig.cloud().cfg.backup)()
+  let a = cfg.s3[0]
+  let c = station_replica::NormalizedS3Target::{..a,id:"other",bucket:"other"}
+  let fields = [("backup",backup_raw(cfg))]
+  let pending = fn(t : station_replica::NormalizedS3Target) {
+    live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(rig.db,t.id,"ws",CA_ORIGIN,"gone","","","","","",1L,target_scope=delete_target_scope(t))))
+  }
+  let put = fn(targets : Array[station_replica::NormalizedS3Target],force : Bool,token : Option[base_codec::Json]) -> (Int,Int,String) {
+    let items : Array[base_codec::Json] = []
+    for t in targets { items.push(s3_target_raw(t)) }
+    let request = [("s3",base_codec::json_arr(items)),("forceRemovePending",base_codec::json_bool(force))]
+    if let Some(v) = token { request.push(("forceRemoveToken",v)) }
+    match change_backup(rig.root,fields,base_codec::json_obj(request)) {
+      Ok(_) => (200,0,"")
+      Err(CleanupPending(_,p,t)) => (409,p.deletes,t)
+      Err(ArchiveHeld(_,held)) => (409,held,"held")
+      Err(Conflict(_)) => (409,0,"")
+      Err(Invalid(_)) => (400,0,"")
+    }
+  }
+  let saved = fn() -> Array[(String,String)] { backup_bindings(station_replica::read_backup_config(base_codec::json_obj(fields))) }
+  pending(a)
+  let first = put([],false,None)
+  let t1 = Some(base_codec::json_str(first.2))
+  debug_assert(first.0==409 && first.1==1 && first.2.length()==64,"confirm A")
+  let conflict = (409,0,"")
+  debug_assert(put([],true,None)==first && put([],true,Some(base_codec::json_str("")))==first,"request a first confirmation")
+  debug_assert(put([],true,Some(base_codec::json_str("wrong")))==conflict,"a bad token gets no replacement")
+  debug_assert(put([],false,t1)==first,"both flag and token")
+  debug_assert(put([],true,Some(base_codec::json_null())).0==400 && put([],true,Some(base_codec::json_int(1))).0==400,"invalid token type")
+  pending(c)
+  debug_assert(put([a,c],false,None).0==200,"another editor adds C")
+  let both = saved()
+  debug_assert(put([],true,t1)==conflict && saved()==both && both.length()==2,"reject the stale snapshot")
+  let second = put([],false,None)
+  debug_assert(second.0==409 && second.1==2 && second.2!=first.2,"confirm the new snapshot separately")
+  debug_assert(put([c,a],false,None).0==200 && put([],false,None)==second,"reorder")
+  debug_assert(put([a],true,t1)==conflict,"another removed subset")
+  debug_assert(put([],true,Some(base_codec::json_str(second.2))).0==200 && saved().length()==0,"fresh confirmation")
+  let rebound = station_replica::NormalizedS3Target::{..c,id:a.id}
+  debug_assert(put([rebound],false,None).0==200,"reuse A's ID")
+  debug_assert(put([],true,t1)==conflict && saved()==[(a.id,delete_target_scope(c))],"same ID, new binding")
+  let stale = put([],false,None)
+  debug_assert(stale.0==409 && stale.1==1 && stale.2!=first.2,"new binding needs its own confirmation")
+  debug_assert(put([],true,Some(base_codec::json_str(stale.2))).0==200 && put([a],false,None).0==200,"restore A")
+  let r = old_fixture(rig,old_catalog(rig),"cold",[])
+  debug_assert(live_ok(catalog_sql(station_store::put_cloud_receipt_if(rig.db,r,fn(_){true},target_scope=delete_target_scope(a)))),"only archive")
+  debug_assert(put([],true,t1)==(409,1,"held") && put([],true,None)==(409,1,"held"),"archive protection always comes first")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass refuses a stale confirmation even after cleanup finishes" {
+  let rig = CaRig::new()
+  let cfg = (rig.cloud().cfg.backup)()
+  let a = cfg.s3[0]
+  let c = station_replica::NormalizedS3Target::{..a,id:"other",bucket:"other"}
+  let fields = [("backup",backup_raw(cfg))]
+  let put = fn(body : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,BackupRefusal] { change_backup(rig.root,fields,base_codec::json_obj(body)) }
+  live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(rig.db,a.id,"ws",CA_ORIGIN,"gone","","","","","",1L,target_scope=delete_target_scope(a))))
+  let clear = ("s3",base_codec::json_arr([]))
+  let token = match put([clear]) {
+    Err(CleanupPending(_,p,t)) => { debug_assert(p.deletes==1,"A pending"); t }
+    _ => panic("missing confirmation")
+  }
+  debug_assert(put([("s3",base_codec::json_arr([s3_target_raw(a),s3_target_raw(c)]))]).is_ok(),"another editor adds C")
+  let both = base_codec::json_stringify(base_codec::json_obj(fields))
+  let confirm = ("forceRemovePending",base_codec::json_bool(true))
+  let stale = ("forceRemoveToken",base_codec::json_str(token))
+  for pending in [true,false] {
+    if !pending { cb_run(rig.db,"DELETE FROM cloud_delete_queue") }
+    let old = ("expectedS3Version",base_codec::json_str(s3_config_version(cfg.s3)))
+    debug_assert(put([clear,confirm,stale,old]) is Err(Conflict("Backup settings changed. Reload and try again.")),"version before confirmation")
+    debug_assert(put([clear,confirm,stale]) is Err(Conflict("Backup settings changed before confirmation. Reload and try again.")),"legacy confirmation")
+    debug_assert(base_codec::json_stringify(base_codec::json_obj(fields))==both,"both targets stay")
+  }
+  debug_assert(put([clear,confirm]) is Err(Conflict(_)),"nothing pending and no token")
+  debug_assert(put([confirm,stale,("uploadMbps",base_codec::json_int(2))]) is Err(Conflict(_)),"no target moved")
+  debug_assert(base_codec::json_stringify(base_codec::json_obj(fields))==both,"no partial update")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass checks the expected S3 version before applying the update" {
+  let rig = CaRig::new()
+  let cfg = (rig.cloud().cfg.backup)()
+  let fields = [("backup",backup_raw(cfg))]
+  let initial = base_codec::json_stringify(base_codec::json_obj(fields))
+  let stale = ("expectedS3Version",base_codec::json_str("bf04031818c9d8a9161a8d7d9e3db79c20cbb2ada4abae260f95fd9c5783d725"))
+  let clear = ("s3",base_codec::json_arr([]))
+  debug_assert(change_backup(rig.root,fields,base_codec::json_obj([stale,clear])) is Err(Conflict("Backup settings changed. Reload and try again.")),"stale deletion")
+  debug_assert(change_backup(rig.root,fields,base_codec::json_obj([stale,("s3",base_codec::json_null())])) is Err(Conflict(_)),"before target validation")
+  for value in [base_codec::json_null(),base_codec::json_int(1),base_codec::json_bool(false)] {
+    let request = base_codec::json_obj([("expectedS3Version",value),clear])
+    debug_assert(change_backup(rig.root,fields,request) is Err(Invalid("Set expectedS3Version to a string.")),"version type")
+  }
+  debug_assert(base_codec::json_stringify(base_codec::json_obj(fields))==initial,"no write")
+  debug_assert(change_backup(rig.root,fields,base_codec::json_obj([clear])).is_ok(),"old client without a version")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+fn versioned_targets(targets : Array[station_replica::NormalizedS3Target], version : String, token : String = "") -> base_codec::Json {
+  let rows : Array[base_codec::Json] = []
+  for target in targets { rows.push(s3_target_raw(target)) }
+  let request = [("s3",base_codec::json_arr(rows)),("expectedS3Version",base_codec::json_str(version))]
+  if token!="" {
+    request.push(("forceRemovePending",base_codec::json_bool(true)))
+    request.push(("forceRemoveToken",base_codec::json_str(token)))
+  }
+  base_codec::json_obj(request)
+}
+
+test "receipt pass keeps a concurrent target across stale edits, additions and removals" {
+  let rig = CaRig::new()
+  let cfg = (rig.cloud().cfg.backup)()
+  let a = cfg.s3[0]
+  let c = station_replica::NormalizedS3Target::{..a,id:"other",bucket:"other",secret_access_key:"other-secret"}
+  let d = station_replica::NormalizedS3Target::{..a,id:"extra",bucket:"extra"}
+  let edit = station_replica::NormalizedS3Target::{..a,name:"Edited"}
+  let old = s3_config_version(cfg.s3)
+  for pending in [false,true] {
+    let fields = [("backup",backup_raw(cfg))]
+    let put = fn(body : base_codec::Json) -> Result[base_codec::Json,BackupRefusal] { change_backup(rig.root,fields,body) }
+    let saved = fn() -> station_replica::NormalizedBackupConfig { station_replica::read_backup_config(base_codec::json_obj(fields)) }
+    if pending {
+      live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(rig.db,a.id,"ws",CA_ORIGIN,"gone","","","","","",1L,target_scope=delete_target_scope(a))))
+    }
+    debug_assert(put(versioned_targets([a,c],old)).is_ok(),"another editor adds C")
+    let both = base_codec::json_stringify(fields[0].1)
+    for request in [versioned_targets([edit],old),versioned_targets([a,d],old),versioned_targets([],old)] {
+      debug_assert(put(request) is Err(Conflict("Backup settings changed. Reload and try again.")),"reject stale list")
+      debug_assert(base_codec::json_stringify(fields[0].1)==both,"preserve both targets")
+    }
+    debug_assert(put(versioned_targets([edit,c],s3_config_version(saved().s3))).is_ok(),"edit after reload")
+    debug_assert(put(versioned_targets([edit,c,d],s3_config_version(saved().s3))).is_ok(),"add after reload")
+    let latest = s3_config_version(saved().s3)
+    if pending {
+      let token = match put(versioned_targets([c,d],latest)) {
+        Err(CleanupPending(_,p,t)) => { debug_assert(p.deletes==1,"only A pending"); t }
+        _ => panic("missing confirmation")
+      }
+      debug_assert(put(versioned_targets([c,d],latest,token)).is_ok(),"confirm after reload")
+    } else {
+      debug_assert(put(versioned_targets([c,d],latest)).is_ok(),"remove after reload")
+    }
+    let expected = backup_raw(station_replica::NormalizedBackupConfig::{..cfg,s3:[c,d]})
+    debug_assert(base_codec::json_stringify(fields[0].1)==base_codec::json_stringify(expected),"keep the full settings of C and D")
+  }
+  rig.db.close()
+  ca_cleanup(rig.root)
+}
+
+test "receipt pass rejects a stale key and a force retry even when the removal token still matches" {
+  let rig = CaRig::new()
+  let cfg = (rig.cloud().cfg.backup)()
+  let a = cfg.s3[0]
+  let fields = [("backup",backup_raw(cfg))]
+  let put = fn(body : base_codec::Json) -> Result[base_codec::Json,BackupRefusal] { change_backup(rig.root,fields,body) }
+  let old = s3_config_version(cfg.s3)
+  let rotated = station_replica::NormalizedS3Target::{..a,encryption_key:if a.encryption_key==rep("2",64) { rep("1",64) } else { rep("2",64) }}
+  debug_assert(put(versioned_targets([rotated],old)).is_ok(),"rotate encryption key")
+  let current = s3_config_version([rotated])
+  debug_assert(current!=old && put(versioned_targets([],old)) is Err(Conflict(_)),"same ID, different key")
+  debug_assert(put(versioned_targets([a],old)) is Err(Conflict(_)),"cannot undo rotation")
+  live_ok(catalog_sql(station_store::cloud_delete_queue_enqueue_one(rig.db,a.id,"ws",CA_ORIGIN,"gone","","","","","",1L,target_scope=delete_target_scope(rotated))))
+  let token = match put(versioned_targets([],current)) {
+    Err(CleanupPending(_,_,t)) => t
+    _ => panic("missing confirmation")
+  }
+  let renamed = station_replica::NormalizedS3Target::{..rotated,name:"New name"}
+  debug_assert(put(versioned_targets([renamed],current)).is_ok(),"rename without moving")
+  let before = base_codec::json_stringify(fields[0].1)
+  debug_assert(put(versioned_targets([],current,token)) is Err(Conflict("Backup settings changed. Reload and try again.")),"stale forced retry")
+  debug_assert(base_codec::json_stringify(fields[0].1)==before,"preserve renamed target")
+  let latest = s3_config_version([renamed])
+  debug_assert(put(versioned_targets([],latest,token)).is_ok(),"same removal token with fresh version")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}

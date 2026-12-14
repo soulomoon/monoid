@@ -1,0 +1,188 @@
+// Row refresh is ordered by the router. Record reads even when every answer is unchanged.
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "wire"
+
+fn row_index_sub(core : ClientCore, id : Int64, name : String, st : String, session : String, key : String = "") -> Unit {
+  let topic = protocol::Topic::{ name, params: [
+    ("station", base_codec::json_str(st)),
+    ("session", base_codec::json_str(session)),
+    ("key", base_codec::json_str(key)),
+  ] }
+  let reply = core.router.handle(protocol::CoreRequest::Subscribe(id, topic, false, None, None, protocol::SubGen::none()))
+  tch_must(reply is Some(protocol::CoreEvent::Value(_, _, _)), "first row answer")
+}
+
+fn row_index_reads(core : ClientCore) -> Array[Int64] {
+  let reads : Array[Int64] = []
+  core.router.set_topic_evaluator(fn(id : Int64, _topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+    reads.push(id)
+    Some(protocol::CoreEvent::Value(id, base_codec::json_int(1), None))
+  })
+  reads
+}
+
+fn row_index_expect(reads : Array[Int64], expected : Array[Int64]) -> Unit {
+  tch_must(reads.length() == expected.length(), "row reads " + reads.length().to_string() + " expected " + expected.length().to_string())
+  for i in 0..<reads.length() { tch_must(reads[i] == expected[i], "row order at " + i.to_string()) }
+  reads.clear()
+}
+
+test "row index: station aliases, empty and pending keys, duplicates and active order" {
+  let rt = effect::Runtime::new()
+  let (core, _, _, st) = b6e1a_cc_rig(rt, "row-index")
+  let _ = core.local_outbox.create_pending_chat(rt, "new:made", "T", 1L, station=Some(st))
+  match core.local_outbox.pending_of("new:made") {
+    Some(op) => op.made = Some(("k1", 7))
+    None => panic("no pending chat")
+  }
+  let reads = row_index_reads(core)
+  let other = "elsewhere/st1"
+  row_index_sub(core, 11L, "chatRow", st, "k1")
+  row_index_sub(core, 7L, "chatWatch", "st1", "new:made")
+  row_index_sub(core, 9L, "chatPeek", "", "new:waiting")
+  row_index_sub(core, 6L, "chatJobs", st, "", key="k2")
+  row_index_sub(core, 8L, "chatJobs", st, "")
+  row_index_sub(core, 2L, "chatRow", other, "k2")
+  row_index_sub(core, 1L, "chatRow", other, "k1")
+  row_index_sub(core, 5L, "chatSubchats", st, "k1")
+  reads.clear()
+  let check = fn(dirty : Bool, changes : Array[(String, String)], want : Array[Int64]) -> Unit {
+    let deltas = core.refresh_chat_row_topics_for(dirty, changes)
+    tch_must(deltas.length() == 0, "stable values")
+    row_index_expect(reads, want)
+  }
+  check(false, [], [])
+  check(false, [(st, "k1")], [11L, 7L, 9L, 8L])
+  check(false, [(st, "new:made"), (st, "k2")], [7L, 9L, 6L, 8L])
+  check(false, [(other, "k2"), ("st1", "k1"), (st, "k1")], [11L, 7L, 9L, 8L, 2L])
+  check(false, [(st, "k2"), ("st1", "k1")], [11L, 7L, 9L, 6L, 8L])
+  check(true, [], [11L, 7L, 9L, 6L, 8L, 2L, 1L])
+  let _ = core.membership.bind_station(CH_WS, "st1")
+  let _ = core.membership.bind_station("elsewhere", "st1")
+  check(false, [("st1", "new:made"), ("st1", "k2")], [7L])
+  core.stop()
+}
+
+test "row index: a real commit, its drain and an independent whole refresh" {
+  let rt = effect::Runtime::new()
+  let (core, _, _, st) = b6e1a_cc_rig(rt, "row-drain")
+  let reads = row_index_reads(core)
+  row_index_sub(core, 3L, "chatRow", st, "k2")
+  row_index_sub(core, 1L, "chatRow", st, "k1")
+  row_index_sub(core, 2L, "chatRow", st, "alias")
+  row_index_sub(core, 4L, "chatRow", st, "other")
+  let _ = core.drain_frame()
+  reads.clear()
+  let row = fn(id : String, session : String, thread : Int) -> wire::Event {
+    let data = "{\"id\":\"" + id + "\",\"session\":\"" + session + "\",\"thread\":" + thread.to_string() + ",\"title\":\"Fresh\",\"lastActiveAt\":9000,\"said\":{}}"
+    wire::Event::{ id: None, name: "chat-shared", data }
+  }
+  let applied = core.events.apply_sse_batch([row("k1", "alias", 7), row("k2", "k2", 8)])
+  tch_must(applied is sql::SqlResult::Ok(_), "committed two rows")
+  row_index_expect(reads, [2L, 3L, 1L])
+  let t = ChatTally::new()
+  for ev in core.drain_frame() { let _ = core.tally_chat_event(t, ev) }
+  tch_must(t.rows_meta && t.keys.length() == 2, "two committed keys")
+  let _ = core.chat_tally_refresh(t, [], false, false)
+  row_index_expect(reads, [3L, 1L])
+  let _ = core.refresh_chat_row_topics_for(true, [])
+  row_index_expect(reads, [3L, 1L, 2L, 4L])
+  core.stop()
+}
+
+test "row index: successive commits answer before drain and agree with a full read" {
+  let rt = effect::Runtime::new()
+  let (core, _, _, st) = b6e1a_cc_rig(rt, "row-full")
+  row_index_sub(core, 20L, "chatRow", st, "k2")
+  row_index_sub(core, 10L, "chatRow", st, "k1")
+  let _ = core.drain_pending_wire_events()
+  page_test_frame(core)
+  for title in ["First", "Second"] {
+    let batch : Array[wire::Event] = []
+    for pair in [("k1", 7), ("k2", 8)] {
+      let (id, th) = pair
+      let data = "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + th.to_string() +
+      ",\"title\":\"" + title + "\",\"lastActiveAt\":9000,\"said\":{}}"
+      batch.push(wire::Event::{ id: None, name: "chat-shared", data })
+    }
+    tch_must(core.events.apply_sse_batch(batch) is sql::SqlResult::Ok(_), "row batch")
+    let frames = core.drain_pending_wire_events()
+    tch_must(frames.length() == 2, "both changes said immediately")
+    tch_must(frames[0].0.contains("\"id\":20,") && frames[1].0.contains("\"id\":10,"), "in active order")
+    for frame in frames { tch_must(frame.0.contains(title), "current title") }
+    page_test_frame(core)
+    tch_must(core.refresh_chat_row_topics_for(true, []).length() == 0, "full read matches")
+  }
+  core.stop()
+}
+
+test "row index: a second station adds a key after a commit supplied exact ids" {
+  let rt = effect::Runtime::new()
+  let (core, _, _, st) = b6e1a_cc_rig(rt, "row-mixed")
+  let other = ch_st("st2")
+  core.attach_station_transport(other, ChStation::new().transport())
+  let events = match core.station_events(other) { Some(e) => e; None => panic("no second station") }
+  let work : Map[String, Int] = Map::new()
+  work.set("rowIndex", 0)
+  core.chat_page_reads.work = Some(work)
+  let reads = row_index_reads(core)
+  row_index_sub(core, 12L, "chatRow", st, "k2")
+  row_index_sub(core, 6L, "chatRow", other, "k3")
+  row_index_sub(core, 1L, "chatRow", st, "k1")
+  row_index_sub(core, 7L, "chatRow", st, "k3")
+  row_index_sub(core, 2L, "chatRow", other, "k1")
+  let _ = core.drain_frame()
+  reads.clear()
+  let batch : Array[wire::Event] = []
+  for pair in [("k1", 7), ("k2", 8)] {
+    let (id, th) = pair
+    let data = "{\"id\":\"" + id + "\",\"session\":\"" + id + "\",\"thread\":" + th.to_string() +
+    ",\"title\":\"Mixed\",\"lastActiveAt\":9000,\"said\":{}}"
+    batch.push(wire::Event::{ id: None, name: "chat-shared", data })
+  }
+  tch_must(core.events.apply_sse_batch(batch) is sql::SqlResult::Ok(_), "committed both rows")
+  row_index_expect(reads, [12L, 1L])
+  let t = ChatTally::new()
+  for ev in core.drain_frame() { let _ = core.tally_chat_event(t, ev) }
+  tch_must(t.row_ids.is_some() && t.keys.length() == 2, "the first commit supplied its exact ids")
+  tch_must(work.get("rowReuse") == Some(2) && work.get("rowIndex") == Some(0), "reused the first station's exact set")
+  let data = "{\"id\":\"k3\",\"session\":\"k3\",\"thread\":9,\"title\":\"Next\",\"lastActiveAt\":9000,\"said\":{}}"
+  let second = events.apply_sse_batch([wire::Event::{ id: None, name: "chat-shared", data }])
+  tch_must(second is sql::SqlResult::Ok(_), "second station committed")
+  row_index_expect(reads, [6L])
+  for ev in core.drain_frame() { let _ = core.tally_chat_event(t, ev) }
+  tch_must(t.keys.length() == 3 && t.scopes.length() == 2, "one tally holds both stations")
+  let _ = core.chat_tally_refresh(t, [], false, false)
+  row_index_expect(reads, [12L, 6L, 1L])
+  tch_must(work.get("rowIndex") == Some(3) && work.get("rowReuse") == Some(2), "one mixed index, no stale reuse")
+  core.stop()
+}
+
+test "row index: 32 keys consumed once before projecting subscribers, including 300 misses" {
+  let rt = effect::Runtime::new()
+  let (core, _, _, st) = b6e1a_cc_rig(rt, "row-work")
+  let work : Map[String, Int] = Map::new()
+  work.set("rowIndex", 0)
+  core.chat_page_reads.work = Some(work)
+  let batch : Array[(String, String)] = []
+  let reads : Array[Int64] = []
+  core.router.set_topic_evaluator(fn(id : Int64, _topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+    reads.push(id)
+    // The first projection reuses the caller's buffer. A per-subscriber scan
+    // of that buffer would now lose the last row and select the wrong one.
+    if id == 4L && batch.length() == 32 { batch[31] = (st, "miss-0") }
+    Some(protocol::CoreEvent::Value(id, base_codec::json_int(1), None))
+  })
+  row_index_sub(core, 4L, "chatRow", st, "row-0")
+  for i in 0..<300 { row_index_sub(core, (100 + i).to_int64(), "chatRow", st, "miss-" + i.to_string()) }
+  row_index_sub(core, 3L, "chatRow", st, "row-31")
+  reads.clear()
+  for i in 0..<32 { batch.push((st, "row-" + i.to_string())) }
+  let _ = core.refresh_chat_row_topics_for(false, batch)
+  row_index_expect(reads, [4L, 3L])
+  tch_must(work.get("rowIndex") == Some(32), "one trip through the input keys")
+  core.stop()
+}

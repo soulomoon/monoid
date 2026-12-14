@@ -13,7 +13,7 @@ import { current, t } from "../i18n.ts";
 import { codeWords, NO_ROUTE, validCode } from "../notice-code.ts";
 import { encode } from "../ops.ts";
 import { stationWhat } from "../status.ts";
-import { route } from "../route.ts";
+import { queryKeys, route } from "../route.ts";
 import { recordInbound, recording, stationTag } from "../record.ts";
 import { Kind, type Span, type SpanContext } from "../trace.ts";
 import { fromBase64, get, hex, isObject, parseJson, toJsonBytes } from "../util.ts";
@@ -26,6 +26,7 @@ const hubFallbackReason = (code: string): string =>
 const isHubBodyFallback = (code: string): boolean => code === "timeout" || HUB_FALLBACK.has(code);
 import { timed } from "../spent.ts";
 import { BUILD_HEADER, ownBuild, stationTooOld } from "./oldest.ts";
+import { GetEtagCache, etagCacheKey } from "./etag-cache.ts";
 
 export const IDEMPOTENCY_KEY = "idempotency-key";
 /// The code of a request's failure where the chat it asked of went to another station (`onMoved`).
@@ -112,6 +113,13 @@ export function httpError(status: number, data: unknown): CoreError {
     const words = coded.key === NO_ROUTE ? (typeof e === "string" ? e : t("station.core.requestFailed", { status })) : codeWords(coded)!;
     const error = new CoreError(kind, words, status);
     error.coded = coded;
+    if (status === 409 && (coded.key === "station.refused.copies.cleanupPending" || coded.key === "station.refused.copies.archiveHeld")) {
+      error.sendCode = true;
+      if (coded.key === "station.refused.copies.cleanupPending") {
+        const token = get(data, "forceToken");
+        if (typeof token === "string" && token !== "") error.forceToken = token;
+      }
+    }
     if (typeof e === "string" && coded.key !== NO_ROUTE) error.cause = e;
     return error;
   }
@@ -227,11 +235,15 @@ export class Requests {
   /// Told of each answer whose body was read whole (any status), its body's bytes as they came over the link, and the
   /// bytes its request sent (`first-round.ts`).
   onReplied: (station: StationAddr, path: string, status: number, bytes: number, sent: number) => void = () => {};
-  /// Told of the bytes a stream brought as they come (`first-round.ts`).
+  /// Told of the bytes a stream brought as they come (`first-round.ts`), and of none where it was unchanged (304).
   onStreamed: (station: StationAddr, path: string, bytes: number) => void = () => {};
   /// Told of a station's answer that the chat asked of went to another station (`409 {error, moved}`: station/src/api/
   /// routes/hub.ts `Moved`), before the request fails (`chat_moved`), so what fails of it is aimed there (views/moved.ts).
   onMoved: (station: StationAddr, moved: unknown) => void = () => {};
+  /// Bounded in-memory conditional GET ETag/304 cache for GET requests without an explicit caller `held`/`if-none-match`.
+  readonly etagCache = new GetEtagCache();
+  /// Returns the current authorization scope for `station` (null disables generic ETag caching).
+  etagScope: ((station: string) => string | null) | null = null;
 
   constructor(core: Inner, wire: StationWire) {
     this.#core = core;
@@ -250,6 +262,8 @@ export class Requests {
     const span = this.#core.tracer.span(`${method} ${route(full)}`, Kind.Client, ctx);
     span.set("http.request.method", method);
     span.set("url.path", route(full));
+    const keys = queryKeys(full);
+    if (keys !== "") span.set("url.query_keys", keys);
     span.set("stillfail.station", station.station);
     if (bodySize > 0) span.set("http.request.body.size", bodySize);
     const h: [string, string][] = [...headers, ["traceparent", span.context.traceparent()], [LANG_HEADER, current()]];
@@ -421,7 +435,7 @@ export class Requests {
   /// `held`: what the station answered this read with last and its tag (`etag`), asked again only if changed
   /// (`if-none-match`): unchanged (304, no body), it is that answer again. `tagged`: told the tag of what it answers (none
   /// from a station from before tags, which answers whole every time).
-  call(station: StationAddr, method: string, path: string, body: unknown, options: { quiet?: boolean; ctx?: SpanContext | null; headers?: [string, string][]; noHedge?: boolean; wake?: boolean; dial?: boolean; guard?: () => boolean; held?: { tag: string; answer: unknown } | null; tagged?: (tag: string | null) => void } = {}): Effect.Effect<unknown, CoreError> {
+  call(station: StationAddr, method: string, path: string, body: unknown, options: { quiet?: boolean; ctx?: SpanContext | null; headers?: [string, string][]; noHedge?: boolean; wake?: boolean; dial?: boolean; guard?: () => boolean; held?: { tag: string; answer: unknown } | null; tagged?: (tag: string | null) => void; notModified?: (headers: [string, string][]) => unknown } = {}): Effect.Effect<unknown, CoreError> {
     const bytes = body === undefined || body === null ? empty : toJsonBytes(body);
     const headers: [string, string][] = body === undefined || body === null ? [] : [["content-type", "application/json"]];
     if (options.headers) headers.push(...options.headers);
@@ -430,16 +444,43 @@ export class Requests {
     if (options.dial) headers.push([P2P_DIAL, "1"]);
     const held = options.held ?? null;
     if (held !== null) headers.push(["if-none-match", held.tag]);
+    const isGet = method.toUpperCase() === "GET";
+    const stationStr = station.toString();
+    const useEtagCache = isGet && held === null && headerOf(headers, "if-none-match") === undefined && this.etagScope !== null;
+    const scope = useEtagCache ? this.etagScope!(stationStr) : null;
+    const cacheKey = scope !== null ? etagCacheKey(stationStr, scope, path) : null;
+    const cached = cacheKey !== null ? this.etagCache.peek(cacheKey) : undefined;
+    if (cached !== undefined) headers.push(["if-none-match", cached.etag]);
     return Effect.flatMap(this.exchange(station, method, path, headers, bytes, options.quiet ?? false, options.ctx ?? null, undefined, undefined, undefined, undefined, true, false, options.guard), (r) => {
       if (r.status === 304 && held !== null) {
         options.tagged?.(held.tag);
-        return Effect.succeed(held.answer);
+        return Effect.succeed(options.notModified ? options.notModified(r.headers) : held.answer);
+      }
+      if (r.status === 304 && cached !== undefined && cacheKey !== null) {
+        this.etagCache.touch(cacheKey);
+        const effTag = headerOf(r.headers, "etag") ?? cached.etag;
+        options.tagged?.(effTag);
+        return Effect.succeed(options.notModified ? options.notModified(r.headers) : cached.answer);
       }
       // Parsed inside the exchange: invalid JSON also fails its request span.
       const data = r.json === undefined ? {} : r.json;
       if (r.status >= 200 && r.status < 300) {
-        options.tagged?.(headerOf(r.headers, "etag") ?? null);
+        if (method === "POST" && path === "/copies/compact" && (r.status !== 202 || get(data, "accepted") !== true)) {
+          return Effect.fail(new CoreError("bad_response", t("station.core.invalidReply")));
+        }
+        const tag = headerOf(r.headers, "etag") ?? null;
+        if (cacheKey !== null) {
+          if (tag !== null && tag !== "" && this.etagScope?.(stationStr) === scope) {
+            this.etagCache.set(cacheKey, tag, data, r.body.length);
+          } else {
+            this.etagCache.delete(cacheKey);
+          }
+        }
+        options.tagged?.(tag);
         return Effect.succeed(data as unknown);
+      }
+      if (cacheKey !== null && r.status >= 400 && r.status < 500) {
+        this.etagCache.delete(cacheKey);
       }
       const error = httpError(r.status, data);
       if (r.status === 409 && isObject(get(data, "moved"))) {
@@ -536,12 +577,14 @@ export class Requests {
     );
   }
 
-  /// Opens an event stream (in the caller's scope); a non-2xx answer is an error. Its span ends once it is open.
-  stream(station: StationAddr, path: string, ctx: SpanContext | null): Effect.Effect<WireReply & { came?: { bytes: number } }, CoreError, Scope.Scope> {
+  /// Opens an event stream (in the caller's scope); a non-2xx answer is an error (304 allowed when `ifNoneMatch` is given). Its span ends once it is open.
+  stream(station: StationAddr, path: string, ctx: SpanContext | null, options?: { accept?: string; ifNoneMatch?: string | null }): Effect.Effect<WireReply & { came?: { bytes: number } }, CoreError, Scope.Scope> {
     return Effect.gen({ self: this }, function* () {
       const status = this.#status(station);
       const waiting = status.begin({ station: station.toString() }, stationWhat("GET", path), false);
-      const [span, head] = this.#head(station, "GET", path, [["accept", EVENT_STREAM]], 0, ctx);
+      const reqHeaders: [string, string][] = [["accept", options?.accept ?? EVENT_STREAM]];
+      if (options?.ifNoneMatch) reqHeaders.push(["if-none-match", options.ifNoneMatch]);
+      const [span, head] = this.#head(station, "GET", path, reqHeaders, 0, ctx);
       span.set("stillfail.stream", true);
       // Let go of before it opened (a link's `slow` or `dropped` won its race: link.ts `#follow`): its span ends too, said
       // so, or the trace kept nothing of where the wait went.
@@ -551,6 +594,7 @@ export class Requests {
           Effect.onInterrupt(() =>
             Effect.sync(() => {
               span.set("stillfail.interrupted", true);
+              span.set("error.type", "interrupted");
               span.fail();
               span.end();
             }),
@@ -567,6 +611,11 @@ export class Requests {
       span.end();
       const tooOld = stationTooOld(reply.headers, path);
       if (tooOld !== null) return yield* Effect.fail(tooOld);
+      if (reply.status === 304 && options?.ifNoneMatch) {
+        // (unchanged: nothing came, which is what it weighed: read-slots.ts)
+        this.onStreamed(station, path, 0);
+        return { ...reply, came: { bytes: 0 } };
+      }
       if (reply.status < 200 || reply.status >= 300) {
         const bytes = yield* Effect.orElseSucceed(readAll(yield* plain(this.#core.host, reply)), () => empty);
         const data = parseJson(bytes);

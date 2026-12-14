@@ -9,13 +9,15 @@ import { CLOSE, SILENT_MS, sockets, type Delivery } from "./directory";
 import { personLockReplyFrame, personLockRetryFrame, readPersonalLockWithRetry } from "./directory/sockets";
 import type { Env } from "./env";
 import { RELAY_TOKEN_TTL_SEC, relayTokenFrame } from "./grants";
+import { giveMembership, membershipDue, type MemberGiven, type MemberWant } from "./membership";
 
 /** How long a station's socket opening is taken as noted (`fetch`): one replacing it meanwhile, same version, only reads its state. */
 const STATION_SEEN_WINDOW_SEC = 300;
 
 /** `gen`: as the Directory counted this socket's opening (stationConnected), said back as it closes. `origin`: a
  * guest's it connected on (guests.ts), which its state frames name in this cloud's place, so it stays where it is. */
-type Attachment = { station: string; at: number; gen: number; dropped?: boolean; origin?: string; relayAt?: number };
+/** `member`: the membership token it was last given (when, for which workspaces and origin: grants.ts `membershipFrame`). */
+type Attachment = { station: string; at: number; gen: number; dropped?: boolean; origin?: string; relayAt?: number; member?: MemberGiven; memberWant?: MemberWant };
 
 /** A station's relay token is given again once half its life has gone, at the heartbeat's check (`sweep`). */
 const RELAY_TOKEN_RENEW_MS = (RELAY_TOKEN_TTL_SEC * 1000) / 2;
@@ -109,6 +111,7 @@ export class Station extends DurableObject<Env> {
     pair[1].serializeAttachment({ station, at, gen: said.gen, relayAt: at, ...(origin ? { origin } : {}) } satisfies Attachment);
     pair[1].send(framed(said.frame, origin));
     pair[1].send(relayToken);
+    await this.#member(pair[1], framed(said.frame, origin));
     const frames = this.#opening === 0 ? this.#framesMeanwhile.splice(0) : [...this.#framesMeanwhile];
     const told = this.#toldMeanwhile;
     if (this.#opening === 0) this.#toldMeanwhile = false;
@@ -169,7 +172,28 @@ export class Station extends DurableObject<Env> {
       return false;
     }
     this.#send(frame);
+    for (const ws of this.#open()) await this.#member(ws, framed(frame, (ws.deserializeAttachment() as Attachment).origin));
     return true;
+  }
+
+  /** Its membership token (membership.ts `giveMembership`) for state frame `frame`, the station's as it is now. */
+  async #member(ws: WebSocket, frame: string | null): Promise<void> {
+    await giveMembership(this.env, ws, frame, Date.now(), this.signMembership);
+  }
+
+  /** How a membership frame is signed (a test makes it fail or late). */
+  protected signMembership: Parameters<typeof giveMembership>[4];
+
+  /** At the heartbeat's check: a token due whatever the state says (membership.ts `membershipDue`) given for the state
+   * as the Directory has it now, never as it was last given. */
+  async #memberDue(ws: WebSocket, station: string, now: number): Promise<void> {
+    if (!membershipDue(ws.deserializeAttachment() as Attachment, now)) return;
+    try {
+      const frame = await this.#directory().stationState(station);
+      await this.#member(ws, frame === null ? null : framed(frame, (ws.deserializeAttachment() as Attachment).origin));
+    } catch {
+      // Given at the next check.
+    }
   }
 
   /** In no workspace: no longer a station, its socket closed for good (4004: it stops reconnecting). */
@@ -301,6 +325,7 @@ export class Station extends DurableObject<Env> {
             // Closing already: it is given one as it connects again.
           }
         }
+        await this.#memberDue(ws, attachment.station, now);
       }
     }
     return connected;

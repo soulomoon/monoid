@@ -1,0 +1,147 @@
+import "station_sys"
+import "station_cloud"
+
+fn snapshot_path() -> String {
+  let suffix = match station_sys::random_hex(12) { Ok(s) => s; Err(_) => panic("random path") }
+  station_sys::tmpdir() + "/snapshot-" + suffix
+}
+
+fn snapshot_at(path : String) -> StationSnapshot {
+  match station_snapshot(StationFile::Config, path) { Ok(s) => s; Err(_) => panic("snapshot") }
+}
+
+// Keep the stamp fixed so that only a real generation change can invalidate it.
+fn fixed_snapshot_stamp(_path : String) -> Result[Option[String], String] {
+  Ok(Some("stable"))
+}
+
+test "snapshot: strict reads share immutable projections and separate file kinds and limits" {
+  let p = snapshot_path()
+  let raw = "{\"language\":\"zh\",\"homeGen\":17,\"origin\":\"example.org\"}"
+  debug_assert(station_sys::write_file_atomic(p, raw.to_bytes()), "write")
+  let calls = AtomicInt::new(0)
+  let read = fn() -> Result[Bytes, station_sys::StrictReadErr] {
+    let _ = calls.fetch_add(1)
+    station_sys::read_file_strict(p)
+  }
+  for _ in 0..<8 {
+    let s = match strict_snapshot(StationFile::Config, p, 512L, read, probe=fixed_snapshot_stamp) { Ok(v) => v; Err(_) => panic("read") }
+    debug_assert(s.language == "zh" && s.raw == raw && s.home_gen == 17L && s.origin == "example.org", "projection")
+  }
+  debug_assert(calls.load() == 1, "one open")
+  let _ = strict_snapshot(StationFile::Cloud, p, 512L, read, probe=fixed_snapshot_stamp)
+  invalidate_config()
+  let _ = strict_snapshot(StationFile::Config, p, 512L, read, probe=fixed_snapshot_stamp)
+  let _ = strict_snapshot(StationFile::Cloud, p, 512L, read, probe=fixed_snapshot_stamp)
+  debug_assert(calls.load() == 3, "generation scoped by file kind")
+  cloud_changed(p + "/mesh/cloud.json")
+  let _ = strict_snapshot(StationFile::Cloud, p, 512L, read, probe=fixed_snapshot_stamp)
+  debug_assert(calls.load() == 4, "cloud write invalidated")
+  match station_snapshot(StationFile::Config, p, cap=1L) { Err(TooLarge) => (); _ => panic("cap bypass") }
+  let _ = station_sys::unlink(p)
+  match station_snapshot(StationFile::Config, p, cap=512L) { Err(NotFound) => (); _ => panic("deleted file returned") }
+}
+
+test "snapshot: an unstable fingerprint bypasses an existing slot" {
+  let p = snapshot_path()
+  debug_assert(station_sys::write_file_atomic(p, "{}".to_bytes()), "write")
+  let calls = AtomicInt::new(0)
+  let read = fn() -> Result[Bytes, station_sys::StrictReadErr] {
+    let _ = calls.fetch_add(1)
+    station_sys::read_file_strict(p)
+  }
+  let unstable = fn(_path : String) -> Result[Option[String], String] { Err("unreadable") }
+  let _ = strict_snapshot(StationFile::Config, p, 32L, read, probe=fixed_snapshot_stamp)
+  for _ in 0..<2 {
+    let res = strict_snapshot(StationFile::Config, p, 32L, read, probe=unstable)
+    debug_assert(res.is_ok(), "strict read succeeds")
+  }
+  debug_assert(calls.load() == 3, "no hit while the stamp is unsafe")
+  let _ = station_sys::unlink(p)
+}
+
+test "snapshot: in-place edits, same-length replacement, bad document and recovery" {
+  let p = snapshot_path()
+  for lang in ["en", "zh", "fr"] {
+    let text = "{\"language\":\"" + lang + "\"}"
+    debug_assert(station_sys::write_file_mode(p, text.to_bytes()), "overwrite")
+    debug_assert(snapshot_at(p).language == lang, "in-place change")
+  }
+  debug_assert(station_sys::write_file_atomic(p, "{\"language\":\"de\"}".to_bytes()), "replace")
+  debug_assert(snapshot_at(p).language == "de", "same length")
+  debug_assert(station_sys::write_file_mode(p, "{".to_bytes()), "damage")
+  debug_assert(snapshot_at(p).language == "" && snapshot_at(p).raw == "{", "no stale projection")
+  debug_assert(station_sys::write_file_mode(p, "{\"language\":\"ja\"}".to_bytes()), "repair")
+  debug_assert(snapshot_at(p).language == "ja", "recovered")
+  let _ = station_sys::unlink(p)
+}
+
+test "snapshot: generation changes during a fill and a denied retry never publishes old data" {
+  let p = snapshot_path()
+  debug_assert(station_sys::write_file_atomic(p, "{}".to_bytes()), "write")
+  let calls = AtomicInt::new(0)
+  let res = strict_snapshot(StationFile::Config, p, 32L, fn() -> Result[Bytes, station_sys::StrictReadErr] {
+    if calls.fetch_add(1) == 0 {
+      let bytes = station_sys::read_file_strict(p)
+      invalidate_config()
+      return bytes
+    }
+    Err(station_sys::StrictReadErr::PermissionDenied)
+  }, probe=fixed_snapshot_stamp)
+  match res { Err(PermissionDenied) => (); _ => panic("denial lost") }
+  debug_assert(calls.load() == 2, "racing fill discarded")
+  let after = strict_snapshot(StationFile::Config, p, 32L, fn() -> Result[Bytes, station_sys::StrictReadErr] {
+    let _ = calls.fetch_add(1)
+    station_sys::read_file_strict(p)
+  }, probe=fixed_snapshot_stamp)
+  match after { Ok(s) => debug_assert(s.raw == "{}", "read after denial"); Err(_) => panic("recovery") }
+  debug_assert(calls.load() == 3, "denied fill left the slot empty")
+  let _ = station_sys::unlink(p)
+}
+
+test "snapshot: symlinks keep the caller's strict read semantics and never hit cache" {
+  if station_sys::os_name() != "win32" {
+    let p = snapshot_path()
+    let link = p + "-link"
+    debug_assert(station_sys::write_file_atomic(p, "{}".to_bytes()) && station_sys::symlink(p, link, false), "link")
+    match file_fingerprint(link) { Err(e) => debug_assert(e == "invalid_file", "link kind"); _ => panic("link stamp") }
+    let calls = AtomicInt::new(0)
+    for _ in 0..<2 {
+      let _ = strict_snapshot(StationFile::Config, link, 32L, fn() -> Result[Bytes, station_sys::StrictReadErr] {
+        let _ = calls.fetch_add(1)
+        station_sys::read_file_strict(link)
+      })
+    }
+    debug_assert(calls.load() == 2, "no link hits")
+    let _ = station_sys::unlink(link)
+    let _ = station_sys::unlink(p)
+  }
+}
+
+test "snapshot: home generation uses the host projection without changing merge semantics" {
+  let dir = snapshot_path()
+  let file = station_cloud::state_path(dir)
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mesh")
+  debug_assert(station_sys::write_file_atomic(file, "{\"homeGen\":14}".to_bytes()), "cloud")
+  station_cloud::set_home_gen_reader(Some(cloud_home_gen))
+  debug_assert(station_cloud::home_workspace_gen(dir) == 14L, "read generation")
+  let injected = station_cloud::CloudFs::{
+    read_text: fn(path : String) -> Result[Option[String], String] {
+      debug_assert(path == file, "injected path")
+      Ok(Some("{\"homeGen\":99}"))
+    },
+    write_private_text: fn(_p : String, _body : String) -> Result[Unit, String] { panic("write") },
+    remove_file: fn(_p : String) -> Result[Unit, String] { panic("remove") },
+    rename_file: fn(_p : String, _dest : String) -> Result[Unit, String] { panic("rename") },
+    mkdir_p: fn(_p : String) -> Result[Unit, String] { panic("mkdir") },
+    exists: fn(_p : String) -> Bool { panic("exists") },
+    with_lock: None,
+  }
+  debug_assert(station_cloud::home_workspace_gen(dir, fs=Some(injected)) == 99L, "injected filesystem wins")
+  debug_assert(station_cloud::home_workspace_gen(dir) == 14L, "injected read did not publish")
+  let _ = station_sys::unlink(file)
+  debug_assert(station_cloud::home_workspace_gen(dir) == 0L, "read did not change memory")
+  station_cloud::set_home_gen_reader(None)
+  let _ = station_sys::rmdir(dir + "/mesh")
+  let _ = station_sys::rmdir(dir)
+}

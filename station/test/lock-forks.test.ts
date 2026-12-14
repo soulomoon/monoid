@@ -1,7 +1,7 @@
 // A station keeps every entry of the workspace's lock the rules take after a parent it keeps that another keeper took
 // (a station of the lock, a device saying so), and goes by the chain the rules' fork choice gives (cloud/log-keep.ts,
 // cloud/state.ts `keepLock`): by weight, then a removal, then the tie value; another branch winning later moves it
-// there, and what was let in on the lost one is turned away. What a device brings itself, a hello, the control plane:
+// there, and what was let in on the lost one is turned away. A device on an unmoved lock, a hello, a plane delta:
 // only what goes on from the head, as before. Kept through a restart; a device told as before where its entry lost;
 // two stations that keep different entries come to the same, with a station from before as before; at most
 // ASIDE_MOST kept aside. Keys are made per run; nothing depends on time.
@@ -339,7 +339,7 @@ test("an owner's disable that lost its place to an entry after the same one, tak
   }
 });
 
-test("what a device brings itself, its hello and the control plane are taken only where they go on from the head: one signer's two entries after one parent, the second answered a fork as before, nothing kept aside", async () => {
+test("what a device brings itself, its hello and control plane deltas are taken only where they go on from the head: one signer's two entries after one parent, the second answered a fork as before, nothing kept aside", async () => {
   const { applyState } = await import("../src/cloud/presence.ts");
   const { inLockBringing } = await import("../src/mesh/serve.ts");
   const w = workspace();
@@ -359,14 +359,50 @@ test("what a device brings itself, its hello and the control plane are taken onl
   // (what put it in, after the entry the station did not take: as a device on that branch would bring it)
   const hello = child(other, "device", { id: v.lockDevice.base, sub: "carol", kind: "app", label: "hello" }, w.carol.signer);
   assert.throws(() => inLockBringing(c, asked, "member", v.device, { lock: { entries: [other, hello] } }));
-  applyState(c, JSON.stringify({ type: "lock", entries: [w.first, third] }));
+  applyState(c, JSON.stringify({ type: "lock", entries: [third] }));
   assert.deepEqual(chainOf(c), hashes([w.first, device]));
   assert.deepEqual(onDisk(c), { entries: hashes([w.first, device]), aside: [] });
   assert.equal(c.lockKept().length, 2, "nothing kept aside");
 });
 
-test("a control plane whose chain parted from the station's (it took the entry that lost): given, once for that head, what the station goes by from where they part, as another keeper's (`keep`); its own entries still taken only on the head", async () => {
+for (const seq of [1, 2, 3]) test(`cloudLevel: refuse device keep, verify a winning revocation from the plane at ${seq} against local 2`, async () => {
   const { applyState } = await import("../src/cloud/presence.ts");
+  const w = workspace();
+  const c = station(w);
+  c.cloudLevel = Cloud.prototype.cloudLevel;
+  assert.equal(c.cloudLevel(null, false), true);
+  const local = member(w.first, "erin", w.bob.signer);
+  const next = member(local, "fay", w.bob.signer);
+  c.takeLock([local, next]);
+  const revoke = child(w.first, "member.remove", { sub: "carol" }, w.alice.signer);
+  const extra = child(revoke, "device.remove", { id: w.dan.base.hex }, w.alice.signer);
+  const remote = [w.first, revoke, extra, member(extra, "kim", w.alice.signer)].slice(0, seq + 1);
+  const [status, result] = post(c, [w.first, revoke], w.alice, true);
+  assert.equal(status, 409);
+  assert.equal(result.off[0].kept, false);
+  assert.deepEqual(onDisk(c), { entries: hashes([w.first, local, next]), aside: [] });
+  const state = JSON.stringify({ ...c.state, type: "state", lock: { seq, hash: entryHash(remote.at(-1)!), genesis: entryHash(w.first) } });
+  const sent: unknown[] = [];
+  const send = (f: unknown) => void sent.push(f);
+  applyState(c, state, send);
+  if (seq > 2) {
+    assert.deepEqual(sent.splice(0), [{ type: "lock.get", after: 2 }]);
+    const delta = JSON.stringify({ type: "lock", entries: remote.slice(3) });
+    applyState(c, delta, send);
+    applyState(c, delta, send);
+  } else applyState(c, state, send);
+  assert.deepEqual(sent.splice(0), [{ type: "lock.get", after: -1 }]);
+  assert.ok(c.locked()?.state?.members.has("carol"));
+  applyState(c, JSON.stringify({ type: "lock", entries: remote }), send);
+  assert.equal(c.locked()?.state?.members.has("carol"), false);
+  assert.equal(c.locked()?.state?.devices.has(w.dan.base.hex), seq < 2);
+  assert.deepEqual(onDisk(c), { entries: hashes(remote), aside: hashes([local, next]).sort() });
+  applyState(c, state, send);
+  assert.deepEqual(sent, []);
+});
+
+test("a divergent control plane gets no fork, even when the local chain advances", async (t) => {
+  const { applyState, planeTeller } = await import("../src/cloud/presence.ts");
   const w = workspace();
   const c = station(w);
   const bobs = member(w.first, "erin", w.bob.signer);
@@ -382,21 +418,39 @@ test("a control plane whose chain parted from the station's (it took the entry t
   });
   const sent: any[] = [];
   const send = (f: unknown) => void sent.push(f);
-  // The plane's head the entry that lost, kept aside here: given the chain from its parent on.
-  applyState(c, state({ seq: 1, hash: entryHash(bobs), genesis: g }), send);
-  assert.deepEqual(sent.map((f) => [f.type, f.keep, hashes(f.entries)]), [["lock.put", true, hashes([alices, after])]]);
-  // The same head said again (a plane from before refusing it says its head again): nothing more.
-  applyState(c, state({ seq: 1, hash: entryHash(bobs), genesis: g }), send);
-  assert.equal(sent.length, 1, "once a head");
-  // A head this station keeps nothing of (an entry no station took): the last of its chain, from the genesis here.
+  const { tell } = planeTeller(c, send, () => true);
+  tell();
+  for (const e of [bobs, bobs, member(w.first, "ivy", w.dan.signer)]) {
+    applyState(c, state({ seq: 1, hash: entryHash(e), genesis: g }), send);
+  }
   const nobodys = member(bobs, "hal", w.bob.signer);
-  const elsewhere = member(w.first, "ivy", w.dan.signer);
-  applyState(c, state({ seq: 1, hash: entryHash(elsewhere), genesis: g }), send);
-  assert.deepEqual(sent.slice(1).map((f) => [f.type, f.keep, hashes(f.entries)]), [["lock.put", true, hashes([w.first, alices, after])]]);
-  // What the plane brings of its branch: not kept, as before.
+  applyState(c, state({ seq: 2, hash: entryHash(nobodys), genesis: g }), send);
+  assert.deepEqual(sent.splice(0), Array(3).fill({ type: "lock.get", after: -1 }));
+  const { log } = await import("../src/ops/log.ts");
+  const warn = t.mock.method(log, "warn", () => {});
+  const forged = { ...nobodys, sig: alices.sig };
+  for (let i = 0; i < 2; i++) applyState(c, JSON.stringify({ type: "lock", entries: [w.first, bobs, forged] }), send);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.ok(!c.lockKept().some((e) => entryHash(e) === entryHash(nobodys)));
+  // The legitimate but weaker branch can be kept aside. It cannot replace the winner.
   applyState(c, JSON.stringify({ type: "lock", entries: [w.first, bobs, nobodys] }), send);
   assert.deepEqual(chainOf(c), hashes([w.first, alices, after]));
-  assert.ok(!c.lockKept().some((e) => entryHash(e) === entryHash(nobodys)), "its own entry not kept");
+  assert.ok(c.lockKept().some((e) => entryHash(e) === entryHash(nobodys)));
+  applyState(c, JSON.stringify({ type: "lock", entries: [w.first, alices] }), send);
+  assert.deepEqual(chainOf(c), hashes([w.first, alices, after]), "a prefix cannot roll the lock back");
+  const next = member(after, "kim", w.alice.signer);
+  assert.deepEqual(take(c, next), []);
+  tell();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(chainOf(c), hashes([w.first, alices, after, next]));
+  for (const lock of [{ seq: 2, hash: entryHash(after), genesis: g }, { seq: 2, genesis: g }]) {
+    applyState(c, state(lock), send);
+    tell();
+    applyState(c, state(lock), send);
+    assert.deepEqual(sent.splice(0), [{ type: "lock.put", entries: [next] }]);
+  }
+  applyState(c, state({ seq: 4, hash: entryHash(bobs), genesis: g }), send);
+  assert.deepEqual(sent, [{ type: "lock.get", after: 3 }]);
 });
 
 test("an entry a station takes while it brings a peer level is brought to that peer too (followLock goes by what it kept as the sync began)", async () => {

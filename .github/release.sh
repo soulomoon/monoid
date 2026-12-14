@@ -1,7 +1,7 @@
 #!/bin/sh
 # scripts/release.sh --beta in CI (.github/workflows/pipeline.yml): the test channel's station release (its four
 # platforms) or test app (android), uploaded to the releases bucket. What it needs comes from the environment's secrets
-# and is removed after: POSTHOG_JSON (the key the station and the Android app report errors with), ANDROID_DEBUG_KEYSTORE_B64 (the key
+# and is removed after: ANDROID_DEBUG_KEYSTORE_B64 (the key
 # every Android release is signed with: test station's ~/.android/debug.keystore; another would stop installed apps updating),
 # CLOUDFLARE_API_TOKEN (the bucket; without it, the machine's own `wrangler login`).
 #   sh .github/release.sh [--product monoid] [--stable] station|android
@@ -20,7 +20,6 @@ cd "$(dirname "$0")/.."
 dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/stillfail-release.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
 [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || unset CLOUDFLARE_API_TOKEN
-if [ -n "${POSTHOG_JSON:-}" ]; then (umask 077 && printf '%s' "$POSTHOG_JSON" > "$dir/posthog.json"); export STILLFAIL_POSTHOG="$dir/posthog.json"; fi
 
 case "${1:?usage: release.sh station|android}" in
   station)

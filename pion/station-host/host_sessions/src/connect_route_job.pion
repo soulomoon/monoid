@@ -1,0 +1,396 @@
+import "base_codec"
+import "host_connects"
+import "host_mesh"
+import "host_plugins"
+import "host_runtime"
+import "host_upkeep"
+import "station_mesh"
+
+// A connect message's route job (workspace.ts:1053–1199, `inTurn`'s body): an existing route's hand-on, or a fresh
+// conversation's placement, its station pinned and marked before it is handed the message (connect_route_intents.pion).
+// Its rules for stations (probing, ranking, what a failure may have done) are connect_peer_routing.pion's.
+
+/// Async WaitPool job for both existing-route forwarding (with off-actor gone-station check) and
+/// fresh-conversation outbound `connect.event` routing (single-station, multi-station, or `autoStation`).
+/// Always settles `route_key` via `Request::ConnectRouteSettled` so queued same-thread events replay in FIFO order.
+/// A fresh conversation's message is never handed to a station before the sessions actor pinned the thread to it and
+/// marked it not yet taken there (connect_route_intents.pion): the run that chooses the station ends with
+/// `Request::ConnectRouteChosen`, the actor writes both and runs the job again to hand it (`hand_to`), and a station
+/// that says no sends that run back to choosing, from where it was (`next`).
+struct PeerConnectRouteJob {
+  plane : host_mesh::PlaneInbox
+  stop : host_runtime::CancelToken
+  box : host_runtime::Mailbox[Request]
+  data : String
+  home_ws : String
+  here : String
+  ws : String
+  connect_id : String
+  kind : String
+  existing_target : String
+  is_message : Bool
+  is_mention : Bool
+  auto_mode : Bool
+  raw_allow : Array[String]
+  route_key : String
+  // (the thread `existing_target` is kept under: a claimed user's own of a connect plugin, else the event's)
+  routed_ts : String
+  request : base_codec::Json
+  local_item : PendingInboundItem
+  ev : host_connects::ConnectInboundEvent
+  on_done : Option[(World, Bool) -> Unit]
+  groups : Option[host_connects::GroupBridge]
+  // The workspace's scheduling policy as kept when a fresh chat may be placed (none: `SchedPolicy::none`), and the
+  // runtime and model the chat is bound to ("": any), for connect_peer_sched.pion.
+  policy : SchedPolicy
+  runtime : String
+  model : String
+  // Why this station, where the policy placed the chat, did not begin it ("": not placed here yet): set as the job
+  // is run again for it (connect_peer_sched.pion), so the policy is asked with this station full or left out, and
+  // the chat is not handed to it a second time.
+  here_refused : String
+  // The station's plugins, whose schedule plugins and signals a placement by the policy reads (none: none here).
+  plugins : Option[host_plugins::PluginTools]
+  // Whether `existing_target`'s pin is one not yet taken by that station (connect_route_intents.pion): one that says
+  // no lets it go, and the message is placed afresh, no notice told.
+  unconfirmed : Bool
+  // The station this run hands the message to, the thread pinned to it and marked first ("": a run that chooses), how
+  // many stations this placement marked so far, and where choosing goes on from should that station say no.
+  hand_to : String
+  attempt : Int
+  next : RouteNext
+  // Whether the thread's pin is let go where the message is kept here or nowhere: one to a station gone, or one this
+  // placement marked (`attempt` > 0).
+  dropping : Bool
+}
+
+// Where a fresh placement goes on once the station it chose said no: the connect's one station's (kept here), the
+// ranked candidates left (with the pool they were ranked of and the list the connect names), or the policy's stations
+// left (with what each said of itself).
+enum RouteNext {
+  Single
+  Ranked(Array[StationCandidate], Array[String], Array[String])
+  Policy(Array[(String, base_codec::Json)], Array[String])
+}
+
+// What a station's answer to `connect.event` says of the message handed it: taken (any answer, whatever it says of
+// `delivered`: workspace.ts `forward` reads none, and a `delivered: false` only says no agent was woken), not taken (a
+// failure before anything began there: refused, or not reached before the request was written), or not known (a
+// failure after it may have begun: `may_have_taken`).
+enum ConnectAnswer {
+  Taken
+  NotTaken(String)
+  Unsure(String)
+}
+
+fn connect_answer_of(rep : host_mesh::PeerReply) -> ConnectAnswer {
+  match rep.result {
+    Ok(_) => ConnectAnswer::Taken
+    Err(e) => if may_have_taken_peer_reply(rep) { ConnectAnswer::Unsure(e) } else { ConnectAnswer::NotTaken(e) }
+  }
+}
+
+// Whether a station refused outright (it answered, and said no): what lets a pin it never took go (`unconfirmed`).
+fn connect_refused_outright(rep : host_mesh::PeerReply) -> Bool {
+  match connect_answer_of(rep) { NotTaken(e) => !rep.unreached && connect_station_said_no(e); _ => false }
+}
+
+// A fresh placement's job, as it is first run.
+fn route_fresh_fields(job : PeerConnectRouteJob) -> PeerConnectRouteJob {
+  PeerConnectRouteJob::{ ..job, hand_to: "", attempt: 0, next: RouteNext::Single, dropping: false, unconfirmed: false }
+}
+
+// The jobs whose station the sessions actor is pinning the thread to now (`Request::ConnectRouteChosen`), by route key.
+let ROUTE_CHOSEN_JOBS : Mutex[Map[String, PeerConnectRouteJob]] = Mutex::new(Map::new())
+
+fn take_route_chosen_job(key : String) -> Option[PeerConnectRouteJob] {
+  let mut out : Option[PeerConnectRouteJob] = None
+  ROUTE_CHOSEN_JOBS.with_lock(fn(m : Map[String, PeerConnectRouteJob]) -> Unit {
+    out = m.get(key)
+    let _ = m.remove(key)
+  })
+  out
+}
+
+// A connect message's word to its platform (`ack`: host_connects inbound_taken.pion) and its card's caller: `taken`,
+// the station it went to having it (or it settled with nothing to hand), and `ok`, it delivered.
+fn PeerConnectRouteJob::told(self : PeerConnectRouteJob, w : World, taken : Bool, ok : Bool) -> Unit {
+  match self.on_done { Some(cb) => cb(w, ok); None => () }
+  match self.ev.ack { Some(ch) => { let _ = ch.send(taken) }; None => () }
+}
+
+// The thread's pin to let go should the message be kept here or nowhere (`dropping`).
+fn PeerConnectRouteJob::drop_of(self : PeerConnectRouteJob) -> Option[(String, String, String)] {
+  // (a pin this placement marked is the event's thread's; a station gone's, the thread it was kept under)
+  if self.attempt > 0 { Some((self.connect_id, self.ev.channel, self.ev.thread_ts)) } else if self.dropping { Some((self.connect_id, self.ev.channel, self.routed_ts)) } else { None }
+}
+
+fn PeerConnectRouteJob::settle(
+  self : PeerConnectRouteJob,
+  pin : Option[(String, String, String, String)],
+  drop_old : Option[(String, String, String)],
+  deliver_local : Option[PendingInboundItem],
+  // (the pin left marked not yet taken by its station: what it did of the message is not known)
+  unsure~ : Bool = false,
+) -> Unit {
+  match deliver_local {
+    Some(item) => SETTLED_LOCAL_ITEMS.with_lock(fn(m : Map[String, PendingInboundItem]) -> Unit { m.set(self.route_key, item) })
+    None => ()
+  }
+  let (cid, ch, tts, st, should_drop) = match (pin, drop_old) {
+    (Some((c, h, t, s)), _) => (c, h, t, s, false)
+    (None, Some((c, h, t))) => (c, h, t, "", true)
+    _ => ("", "", "", "", false)
+  }
+  if self.box.send(Request::ConnectRouteSettled(self.route_key, cid, ch, tts, st, should_drop, unsure)) {
+    wake()
+  } else {
+    let _ = take_settled_local_item(self.route_key)
+    let _ = take_settled_local_job(self.route_key)
+    let _ = thread_route_finish(self.route_key)
+  }
+}
+
+// Hands the message to `station` once the sessions actor pinned the thread to it and marked it not yet taken there:
+// this run ends here, the actor running the job again to hand it (`connect_route_chosen_in_actor`).
+fn PeerConnectRouteJob::choose(self : PeerConnectRouteJob, station : String, next : RouteNext) -> Unit {
+  let attempt = self.attempt + 1
+  ROUTE_CHOSEN_JOBS.with_lock(fn(m : Map[String, PeerConnectRouteJob]) -> Unit {
+    m.set(self.route_key, PeerConnectRouteJob::{ ..self, existing_target: "", hand_to: station, attempt, next })
+  })
+  if self.box.send(Request::ConnectRouteChosen(self.route_key, self.connect_id, self.ev.channel, self.ev.thread_ts, station, attempt)) {
+    wake()
+  } else {
+    let _ = take_route_chosen_job(self.route_key)
+    let _ = take_settled_local_job(self.route_key)
+    let _ = thread_route_finish(self.route_key)
+  }
+}
+
+// A connect plugin's claimed user whose own chat's station left the workspace: that route alone let go and the message looked
+// at again, as the channel's own chat may run on another station still. False for any other.
+fn PeerConnectRouteJob::look_again(self : PeerConnectRouteJob) -> Bool {
+  if self.routed_ts == self.ev.thread_ts { return false }
+  let _ = thread_route_try_enter(self.route_key, self.local_item)
+  self.settle(None, Some((self.connect_id, self.ev.channel, self.routed_ts)), None)
+  true
+}
+
+fn PeerConnectRouteJob::run(self : PeerConnectRouteJob, w : World, cache : host_plugins::CompiledSchedCache) -> Unit {
+  if host_runtime::cancelled(self.stop) {
+    // (a station chosen and marked keeps its mark: the platform gives the message again, handed to it then)
+    self.told(w, false, false)
+    self.settle(None, None, None)
+    return
+  }
+  if self.hand_to != "" {
+    self.hand_off(w, cache)
+    return
+  }
+  if self.existing_target != "" {
+    let ws_stations = stations_in(self.plane, self.ws)
+    let act = decide_existing_route_action(self.existing_target, self.here, ws_stations, self.is_message, self.is_mention)
+    match act {
+      Forward(dest) => {
+        let akey = away_key_of(self.ws, self.connect_id, self.ev.channel, self.ev.thread_ts)
+        let mut refused = false
+        // (an answer, whatever it says of `delivered`, is the station having it: workspace.ts `forward` reads none)
+        let ok = if dest == station_mesh::HUB_PEER {
+          self.plane.connector_ask(self.stop, self.ws, "connect.call", self.request).is_ok()
+        } else {
+          let rep = ask_connect_event_with_stopping_retry(self.plane, self.stop, self.ws, dest, self.request)
+          match rep.result {
+            Ok(_) => true
+            Err(e) => {
+              io_eprintln(w, "connect.event forward to " + dest + " failed: " + e)
+              refused = self.unconfirmed && connect_refused_outright(rep)
+              false
+            }
+          }
+        }
+        if refused {
+          // (a pin its station never took, now refused: let go, and the message placed afresh by the one loop)
+          io_eprintln(w, "connect.event: " + dest + " refused a thread pinned to it but never taken; placing it afresh")
+          away_told_clear(akey)
+          PeerConnectRouteJob::{ ..self, existing_target: "", unconfirmed: false, dropping: true }.fresh(w, cache)
+          return
+        }
+        if ok {
+          away_told_clear(akey)
+        } else if self.is_message && away_told_should_post(akey, self.is_mention) {
+          let words = host_upkeep::config_lang(w, self.data)
+          let st_name = station_display_name(self.plane, self.ws, dest)
+          let notice = "⚠️ " + words.tr("station.connect.stationAway", [("station", st_name)])
+          post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.ev.channel, self.ev.thread_ts, notice, self.groups)
+        }
+        self.told(w, ok, ok)
+        // (a pin not yet taken, taken now: kept)
+        let kept = if ok && self.unconfirmed { Some((self.connect_id, self.ev.channel, self.ev.thread_ts, dest)) } else { None }
+        self.settle(kept, None, None)
+        return
+      }
+      GoneDrop | GoneReopen => {
+        away_told_clear(away_key_of(self.ws, self.connect_id, self.ev.channel, self.ev.thread_ts))
+        if self.is_message {
+          let words = host_upkeep::config_lang(w, self.data)
+          let st_name = station_display_name(self.plane, self.ws, self.existing_target)
+          let notice = "⚠️ " + words.tr("station.connect.stationGone", [("station", st_name)])
+          post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.ev.channel, self.ev.thread_ts, notice, self.groups)
+        }
+        if act is GoneReopen && self.look_again() { return }
+        if act is GoneDrop {
+          // (settled: the message is for a station gone, its pin let go, told in its thread)
+          self.told(w, true, false)
+          self.settle(None, Some((self.connect_id, self.ev.channel, self.routed_ts)), None)
+          return
+        }
+        PeerConnectRouteJob::{ ..self, existing_target: "", unconfirmed: false, dropping: true }.fresh(w, cache)
+        return
+      }
+      KeepLocal => {
+        self.settle(None, None, Some(self.local_item))
+        return
+      }
+    }
+  }
+  self.fresh(w, cache)
+}
+
+// Fresh conversation routing (either brand-new thread, one whose station left, or one its marked station refused).
+fn PeerConnectRouteJob::fresh(self : PeerConnectRouteJob, w : World, cache : host_plugins::CompiledSchedCache) -> Unit {
+  if !self.is_message || !self.is_mention || (!self.auto_mode && self.raw_allow.length() == 0) {
+    self.settle(None, self.drop_of(), Some(self.local_item))
+    return
+  }
+  let ws_stations = stations_in(self.plane, self.ws)
+  let full_ws = full_stations_in(self.plane, self.ws)
+  let raw_pool : Array[String] = []
+  let pool : Array[String] = []
+  if self.auto_mode {
+    for s in ws_stations { if s != "" && !raw_pool.contains(s) { raw_pool.push(s) } }
+    if !raw_pool.contains(self.here) { raw_pool.push(self.here) }
+    for s in raw_pool { if s == self.here || full_ws.contains(s) { pool.push(s) } }
+  } else {
+    for s in self.raw_allow { if s != "" && !raw_pool.contains(s) { raw_pool.push(s) } }
+    for s in raw_pool { if (s == self.here || ws_stations.contains(s)) && (s == self.here || full_ws.contains(s)) { pool.push(s) } }
+  }
+  // Where the workspace's scheduling policy is in force it places the chat among these stations (connect_peer_sched.pion);
+  // with none, or one that is off or only shadowed, everything below goes as before.
+  match self.policy.enforced() {
+    Some(policy) => { self.place_by_policy(w, policy, raw_pool, pool, cache); return }
+    None => ()
+  }
+  // 1. Single-station manual allowlist (`workspace.ts:1110-1127`).
+  if !self.auto_mode && raw_pool.length() == 1 {
+    if pool.length() == 0 || pool[0] == self.here {
+      self.settle(None, self.drop_of(), Some(self.local_item))
+      return
+    }
+    self.choose(pool[0], RouteNext::Single)
+    return
+  }
+  // 2. Multi-station allowlist or `autoStation` (`workspace.ts:1131-1198`).
+  let probed = probe_stations_concurrent(w, self.plane, self.stop, self.data, self.ws, self.here, self.connect_id, pool, self.auto_mode)
+  let cursor = rr_cursor_get(self.connect_id, pool.length())
+  self.rank_on(w, rank_station_candidates(probed, pool.length(), cursor), pool, raw_pool)
+}
+
+// The next of `ranked` chosen (this station's: kept here), or, none left, the connect's allowlist rule.
+fn PeerConnectRouteJob::rank_on(self : PeerConnectRouteJob, w : World, ranked : Array[StationCandidate], pool : Array[String], raw_pool : Array[String]) -> Unit {
+  if ranked.length() > 0 {
+    if host_runtime::cancelled(self.stop) {
+      self.told(w, false, false)
+      self.settle(None, None, None)
+      return
+    }
+    let cand = ranked[0]
+    if cand.station == self.here {
+      rr_cursor_set(self.connect_id, (cand.idx + 1) % pool.length())
+      self.settle(None, self.drop_of(), Some(self.local_item))
+      return
+    }
+    // (the one handed it first: the round robin moves past it once it answers, and the rest are tried should it not)
+    self.choose(cand.station, RouteNext::Ranked(ranked, pool, raw_pool))
+    return
+  }
+  // Hard allowlist safety invariant (`workspace.ts:1188-1197`).
+  match decide_fresh_fallback(self.auto_mode, pool, self.here) {
+    FallbackLocal => self.settle(None, self.drop_of(), Some(self.local_item))
+    RefusePostAway => {
+      let words = host_upkeep::config_lang(w, self.data)
+      let names : Array[String] = []
+      for s in raw_pool { names.push(station_display_name(self.plane, self.ws, s)) }
+      let notice = "⚠️ " + words.tr("station.connect.stationAway", [("station", names.join(words.tr("station.list.separator", [])))])
+      post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.ev.channel, self.ev.thread_ts, notice, self.groups)
+      self.told(w, false, false)
+      self.settle(None, self.drop_of(), None)
+    }
+  }
+}
+
+// The message handed to `hand_to`, the thread pinned to it and marked: taken (whatever its answer says of `delivered`),
+// the pin is kept and the platform told; not known (`may_have_taken`), the mark stays and the platform is not told, so
+// it gives the message again, to the same station; refused, choosing goes on from where it was.
+fn PeerConnectRouteJob::hand_off(self : PeerConnectRouteJob, w : World, cache : host_plugins::CompiledSchedCache) -> Unit {
+  let station = self.hand_to
+  let pin = Some((self.connect_id, self.ev.channel, self.ev.thread_ts, station))
+  inflight_add(self.connect_id, station, 1)
+  let rep = match self.next {
+    Policy(_, _) => self.plane.ask_cancel_reply(self.stop, Some(self.ws), station, self.request, None)
+    _ => ask_connect_event_with_stopping_retry(self.plane, self.stop, self.ws, station, self.request)
+  }
+  inflight_add(self.connect_id, station, -1)
+  let e = match connect_answer_of(rep) {
+    Taken => {
+      self.rr_past()
+      self.told(w, true, true)
+      self.settle(pin, None, None)
+      return
+    }
+    Unsure(e) => {
+      io_eprintln(w, "connect.event fresh hand-off ambiguous; pinning to " + station + " without local fallback: " + e)
+      self.rr_past()
+      self.told(w, false, false)
+      self.settle(pin, None, None, unsure=true)
+      return
+    }
+    NotTaken(e) => e
+  }
+  match self.next {
+    Single => {
+      io_eprintln(w, "connect.event fresh hand-off to " + station + " failed; falling back locally: " + e)
+      self.settle(None, self.drop_of(), Some(self.local_item))
+    }
+    Ranked(ranked, pool, raw_pool) => {
+      io_eprintln(w, "connect.event candidate " + station + " did not take fresh chat; trying next: " + e)
+      let rest : Array[StationCandidate] = []
+      for i in 1..<ranked.length() { rest.push(ranked[i]) }
+      self.rank_on(w, rest, pool, raw_pool)
+    }
+    Policy(left, raw_pool) => {
+      // (one that said it is full or its circuits open stays in so, one that could not be reached as offline, which
+      // the policy's spillover reads; one that said no for another reason is left out)
+      let said_no = connect_station_said_no(e)
+      io_eprintln(w, "connect.event: " + station + ", placed by the scheduling policy, did not take the fresh chat; asking the policy again " + (if e.contains(CONNECT_FULL) { "with it full: " } else if e.contains(CONNECT_CIRCUIT_OPEN) { "with its circuits open: " } else if said_no { "without it: " } else { "with it offline: " }) + e)
+      match self.policy.enforced() {
+        Some(policy) => {
+          let plugins = sched_plugins_live(w, self.plugins, self.ws, cache)
+          self.place_among(w, policy, raw_pool, connect_left_without(left, self.ws, station, e, said_no), plugins)
+          sched_plugins_done(w, plugins)
+        }
+        None => {
+          self.told(w, false, false)
+          self.settle(None, self.drop_of(), None)
+        }
+      }
+    }
+  }
+}
+
+// The round robin moved past the ranked candidate just handed the message.
+fn PeerConnectRouteJob::rr_past(self : PeerConnectRouteJob) -> Unit {
+  match self.next {
+    Ranked(ranked, pool, _) if ranked.length() > 0 && pool.length() > 0 => rr_cursor_set(self.connect_id, (ranked[0].idx + 1) % pool.length())
+    _ => ()
+  }
+}

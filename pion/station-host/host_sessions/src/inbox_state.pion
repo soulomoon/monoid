@@ -1,0 +1,253 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "sql_db"
+
+// Per-person inbox triage state (dismissed alerts/failures and snoozed items) carried across devices,
+// 1:1 with `client/core-ts/src/inbox-state.ts` and `station/src/api/routes/inbox-state.ts`.
+
+let INBOX_STATE_BODY_MOST : Int = 65536
+let INBOX_STATE_ENTRIES_MOST : Int = 256
+let INBOX_STATE_KEY_MOST : Int = 256
+
+struct InboxDismissed {
+  at : Int64
+  deleted : Bool
+}
+
+struct InboxSnoozed {
+  until : Int64
+  at : Int64
+  wake_seq : Option[Int64]
+}
+
+struct InboxState {
+  dismissed : Array[(String,InboxDismissed)]
+  snoozed : Array[(String,InboxSnoozed)]
+}
+
+fn inbox_dismissed_json(e : InboxDismissed) -> base_codec::Json {
+  let fields : Array[(String,base_codec::Json)] = [("at",base_codec::json_int64(e.at))]
+  if e.deleted { fields.push(("deleted",base_codec::json_bool(true))) }
+  base_codec::json_obj(fields)
+}
+
+fn inbox_snoozed_json(e : InboxSnoozed) -> base_codec::Json {
+  let fields : Array[(String,base_codec::Json)] = [("until",base_codec::json_int64(e.until)),("at",base_codec::json_int64(e.at))]
+  match e.wake_seq { Some(w) => fields.push(("wakeSeq",base_codec::json_int64(w))); None => () }
+  base_codec::json_obj(fields)
+}
+
+fn inbox_state_json(s : InboxState) -> base_codec::Json {
+  let df : Array[(String,base_codec::Json)] = []
+  for kv in s.dismissed { df.push((kv.0,inbox_dismissed_json(kv.1))) }
+  let sf : Array[(String,base_codec::Json)] = []
+  for kv in s.snoozed { sf.push((kv.0,inbox_snoozed_json(kv.1))) }
+  base_codec::json_obj([("v",base_codec::json_int(1)),("dismissed",base_codec::json_obj(df)),("snoozed",base_codec::json_obj(sf))])
+}
+
+fn inbox_state_of(raw : base_codec::Json) -> Result[InboxState,String] {
+  if !is_obj(raw) { return Err("inboxState: {v: 1, dismissed, snoozed}") }
+  match safe_count(base_codec::json_get(raw,"v"),1L) {
+    Some(v) if v == 1L => ()
+    _ => return Err("inboxState: v must be 1")
+  }
+  let d_fields = match base_codec::json_get(raw,"dismissed") {
+    Some(Obj(f)) => f
+    _ => return Err("inboxState: dismissed must be an object")
+  }
+  let s_fields = match base_codec::json_get(raw,"snoozed") {
+    Some(Obj(f)) => f
+    _ => return Err("inboxState: snoozed must be an object")
+  }
+  let dismissed : Array[(String,InboxDismissed)] = []
+  for kv in d_fields {
+    let k = kv.0
+    if k.length() == 0 || k.length() > INBOX_STATE_KEY_MOST { return Err("inboxState: invalid dismissed key") }
+    if !is_obj(kv.1) { return Err("inboxState: invalid dismissed entry") }
+    let at = match safe_count(base_codec::json_get(kv.1,"at"),0L) {
+      Some(n) => n
+      None => return Err("inboxState: dismissed.at must be a whole number")
+    }
+    let deleted = match base_codec::json_get(kv.1,"deleted") {
+      None => false
+      Some(Bool(b)) => b
+      Some(_) => return Err("inboxState: dismissed.deleted must be a boolean")
+    }
+    dismissed.push((k,InboxDismissed::{at:at,deleted:deleted}))
+  }
+  let snoozed : Array[(String,InboxSnoozed)] = []
+  for kv in s_fields {
+    let k = kv.0
+    if k.length() == 0 || k.length() > INBOX_STATE_KEY_MOST { return Err("inboxState: invalid snoozed key") }
+    if !is_obj(kv.1) { return Err("inboxState: invalid snoozed entry") }
+    let until = match safe_count(base_codec::json_get(kv.1,"until"),0L) {
+      Some(n) => n
+      None => return Err("inboxState: snoozed.until and at must be whole numbers")
+    }
+    let at = match safe_count(base_codec::json_get(kv.1,"at"),0L) {
+      Some(n) => n
+      None => return Err("inboxState: snoozed.until and at must be whole numbers")
+    }
+    let wake_seq = match base_codec::json_get(kv.1,"wakeSeq") {
+      None => None
+      Some(_) => match safe_count(base_codec::json_get(kv.1,"wakeSeq"),0L) {
+        Some(n) => Some(n)
+        None => return Err("inboxState: snoozed.wakeSeq must be a whole number")
+      }
+    }
+    snoozed.push((k,InboxSnoozed::{until:until,at:at,wake_seq:wake_seq}))
+  }
+  Ok(trim_inbox_state(InboxState::{dismissed:dismissed,snoozed:snoozed},0L))
+}
+
+fn newer_inbox_dismissed(a : InboxDismissed, b : InboxDismissed) -> InboxDismissed {
+  if a.at != b.at { return if a.at > b.at { a } else { b } }
+  if canonical_json(inbox_dismissed_json(a)) >= canonical_json(inbox_dismissed_json(b)) { a } else { b }
+}
+
+fn newer_inbox_snoozed(a : InboxSnoozed, b : InboxSnoozed) -> InboxSnoozed {
+  if a.at != b.at { return if a.at > b.at { a } else { b } }
+  if canonical_json(inbox_snoozed_json(a)) >= canonical_json(inbox_snoozed_json(b)) { a } else { b }
+}
+
+struct InboxTag {
+  kind : String
+  key : String
+  at : Int64
+  tier : Int
+}
+
+fn inbox_tag_less(a : InboxTag, b : InboxTag) -> Bool {
+  if a.tier != b.tier { return a.tier < b.tier }
+  if a.at != b.at { return a.at < b.at }
+  if a.kind != b.kind { return a.kind < b.kind }
+  a.key < b.key
+}
+
+fn sort_inbox_tags(items : Array[InboxTag]) -> Unit {
+  let n = items.length()
+  let mut i = 1
+  while i < n {
+    let cur = items[i]
+    let mut j = i
+    while j > 0 && inbox_tag_less(cur, items[j - 1]) {
+      items[j] = items[j - 1]
+      j -= 1
+    }
+    items[j] = cur
+    i += 1
+  }
+}
+
+fn trim_inbox_state(s : InboxState, now_ms : Int64) -> InboxState {
+  let d_map : Map[String,InboxDismissed] = Map::new()
+  for kv in s.dismissed { d_map.set(kv.0,kv.1) }
+  let s_map : Map[String,InboxSnoozed] = Map::new()
+  for kv in s.snoozed {
+    if now_ms > 0L && kv.1.until > 0L && kv.1.until <= now_ms { continue }
+    s_map.set(kv.0,kv.1)
+  }
+  let items : Array[InboxTag] = []
+  let s_keys = s_map.keys()
+  s_keys.sort()
+  for k in s_keys {
+    match s_map.get(k) {
+      Some(e) => {
+        let tier = if e.until == 0L || (now_ms > 0L && e.until <= now_ms) { 0 } else { 2 }
+        items.push(InboxTag::{kind:"s",key:k,at:e.at,tier:tier})
+      }
+      None => ()
+    }
+  }
+  let d_keys = d_map.keys()
+  d_keys.sort()
+  for k in d_keys {
+    match d_map.get(k) {
+      Some(e) => {
+        let tier = if e.deleted { 1 } else { 2 }
+        items.push(InboxTag::{kind:"d",key:k,at:e.at,tier:tier})
+      }
+      None => ()
+    }
+  }
+  if items.length() > INBOX_STATE_ENTRIES_MOST {
+    sort_inbox_tags(items)
+    let drop_n = items.length() - INBOX_STATE_ENTRIES_MOST
+    for i in 0..<drop_n {
+      let it = items[i]
+      if it.kind == "d" { d_map.remove(it.key) } else { s_map.remove(it.key) }
+    }
+  }
+  let d_out : Array[(String,InboxDismissed)] = []
+  let d_kept = d_map.keys()
+  d_kept.sort()
+  for k in d_kept {
+    match d_map.get(k) { Some(e) => d_out.push((k,e)); None => () }
+  }
+  let s_out : Array[(String,InboxSnoozed)] = []
+  let s_kept = s_map.keys()
+  s_kept.sort()
+  for k in s_kept {
+    match s_map.get(k) { Some(e) => s_out.push((k,e)); None => () }
+  }
+  InboxState::{dismissed:d_out,snoozed:s_out}
+}
+
+fn merge_inbox_state(a : InboxState, b : InboxState, now_ms : Int64) -> InboxState {
+  let d_map : Map[String,InboxDismissed] = Map::new()
+  for kv in a.dismissed { d_map.set(kv.0,kv.1) }
+  for kv in b.dismissed {
+    match d_map.get(kv.0) {
+      Some(ea) => d_map.set(kv.0,newer_inbox_dismissed(ea,kv.1))
+      None => d_map.set(kv.0,kv.1)
+    }
+  }
+  let s_map : Map[String,InboxSnoozed] = Map::new()
+  for kv in a.snoozed { s_map.set(kv.0,kv.1) }
+  for kv in b.snoozed {
+    match s_map.get(kv.0) {
+      Some(ea) => s_map.set(kv.0,newer_inbox_snoozed(ea,kv.1))
+      None => s_map.set(kv.0,kv.1)
+    }
+  }
+  let d_list : Array[(String,InboxDismissed)] = []
+  for k in d_map.keys() {
+    match d_map.get(k) { Some(e) => d_list.push((k,e)); None => () }
+  }
+  let s_list : Array[(String,InboxSnoozed)] = []
+  for k in s_map.keys() {
+    match s_map.get(k) { Some(e) => s_list.push((k,e)); None => () }
+  }
+  trim_inbox_state(InboxState::{dismissed:d_list,snoozed:s_list},now_ms)
+}
+
+fn inbox_state_route(db : sql_db::Db, events : MemberEvents, ask : SettingsAsk, now_ms : Int64) -> host_http::Reply {
+  let v = ask.viewer
+  if v.sub == "" { return said(403,"inbox state is a person's own") }
+  let keys = [base_codec::json_str(v.workspace),base_codec::json_str(v.sub)]
+  let kept = match db.first("SELECT json FROM inbox_state WHERE ws=?1 AND sub=?2",keys) {
+    Ok(Some(r)) => match base_codec::json_parse(text_column(r,"json")) { Ok(j) => match inbox_state_of(j) { Ok(s) => Some(s); Err(_) => None }; Err(_) => None }
+    Ok(None) => None
+    Err(_) => return said(500,"cannot read inbox state")
+  }
+  if ask.method == "GET" {
+    return reply(200,base_codec::json_stringify(base_codec::json_obj([("state",match kept { Some(s) => inbox_state_json(s); None => base_codec::json_null() })])))
+  }
+  if ask.body.to_bytes().length() > INBOX_STATE_BODY_MOST { return generic(413,"request too large") }
+  let body = match body_of(ask,true) { Some(b) => b; None => return generic(400,"invalid JSON") }
+  let given = match inbox_state_of(prop(body,"state")) { Ok(s) => s; Err(e) => return said(400,e) }
+  let merged = match kept { Some(was) => merge_inbox_state(was,given,now_ms); None => merge_inbox_state(given,given,now_ms) }
+  let merged_json = inbox_state_json(merged)
+  let merged_canon = canonical_json(merged_json)
+  let same = match kept { Some(was) => canonical_json(inbox_state_json(was)) == merged_canon; None => false }
+  if !same {
+    let text = base_codec::json_stringify(merged_json)
+    if db.run("INSERT INTO inbox_state (ws, sub, json) VALUES (?1, ?2, ?3) ON CONFLICT (ws, sub) DO UPDATE SET json = excluded.json",[keys[0],keys[1],base_codec::json_str(text)]).is_err() {
+      return said(500,"cannot save inbox state")
+    }
+    events.tell("inboxState",base_codec::json_obj([("workspace",keys[0])]),base_codec::json_obj([("workspace",keys[0]),("subs",base_codec::json_arr([keys[1]]))]),
+      Some("inboxState\u{0}" + v.workspace + "\u{0}" + v.sub))
+  }
+  reply(200,base_codec::json_stringify(base_codec::json_obj([("state",merged_json)])))
+}

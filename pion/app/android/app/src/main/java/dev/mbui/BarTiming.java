@@ -2,7 +2,6 @@ package dev.mbui;
 
 import android.app.Activity;
 import android.app.Application;
-import android.content.Context;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -25,11 +24,9 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * How long a switch between places on the bottom bar takes, and where the time goes, as still.fail's Android app times
@@ -37,7 +34,7 @@ import java.util.UUID;
  * stack (src/sfapp go_place, told by src/stillfail/reports.mbt), to the end of the first frame's build that had it and
  * the frame after (handed to the display); and for each topic the page subscribed anew, how long the core took to give
  * its first value (taken and decoded on the UI's thread) and how big it was. Logged on the device ({@code adb logcat -s
- * StillfailTiming}), and to PostHog as the account signed in, in a build with its key, unless turned off (Crashes).
+ * StillfailTiming}) and handed to the core for Cloud Trace when reporting is enabled.
  * Only names of places and topics, counts and times: nothing a person wrote, no ids.
  * An account's page opened by a press is timed the same way, its {@code to} "account" and no {@code from}
  * (src/sfbase account_open.mbt open_timing): from the finger lifted to the page drawn, through what it waited for.
@@ -52,11 +49,6 @@ final class BarTiming {
     private static final long LONGEST_MS = 3_000L;
     /** A finger lifted longer ago than this is not what switched (the back gesture). */
     private static final long TAP_MS = 1_000L;
-    /** Sent to PostHog in batches: once this many are waiting, or this long after the first. */
-    private static final int BATCH = 20;
-    private static final long BATCH_MS = 60_000L;
-
-    private static volatile Context context;
     private static volatile long lastUp;
     private static volatile String coreKind = "";
     private static final Handler main = new Handler(Looper.getMainLooper());
@@ -66,7 +58,6 @@ final class BarTiming {
     private static final HashMap<String, Long> left = new HashMap<>();
     /** The switch being timed; a new one tells it as it stands. */
     private static Switch on;
-    private static final List<JSONObject> waiting = new ArrayList<>();
 
     private static final class Topic {
         final String name;
@@ -120,7 +111,6 @@ final class BarTiming {
     /** Every touch of the activity, through its window's callback (mbui's MainActivity is the host's): the last
      *  finger lifted is where a switch from the bar begins. */
     static void start(Application app) {
-        context = app;
         app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             @Override
             public void onActivityCreated(Activity a, Bundle saved) {
@@ -243,7 +233,6 @@ final class BarTiming {
         for (long f : s.frames) if (s.frame == 0L || f <= s.frame) frames.add(f);
         List<Double> gaps = new ArrayList<>();
         for (int i = 1; i < frames.size(); i++) gaps.add(Math.round((frames.get(i) - frames.get(i - 1)) / 100_000.0) / 10.0);
-        long at = System.currentTimeMillis() - (System.nanoTime() - s.tap) / 1_000_000L;
         Crashes.runTelemetry(() -> {
             try {
                 JSONObject e = new JSONObject();
@@ -287,7 +276,6 @@ final class BarTiming {
                     dev.invar.Native.post("native:bar.switch", payload);
                 } catch (Throwable ignored) {
                 }
-                send(at, e);
             } catch (Exception ignored) {
             }
         });
@@ -295,50 +283,6 @@ final class BarTiming {
 
     private static void put(JSONObject o, String k, Double v) throws Exception {
         o.put(k, v != null ? v : JSONObject.NULL);
-    }
-
-    private static void send(long at, JSONObject properties) throws Exception {
-        if (!Crashes.hasKey()) return;
-        Context c = context;
-        if (c == null) return;
-        String account = Crashes.account(c);
-        if (account == null) return;
-        JSONObject p = new JSONObject(properties.toString());
-        JSONObject d = Crashes.device();
-        for (Iterator<String> k = d.keys(); k.hasNext(); ) {
-            String key = k.next();
-            p.put(key, d.get(key));
-        }
-        JSONObject event = new JSONObject().put("event", "bar_switch").put("distinct_id", account)
-                .put("uuid", UUID.randomUUID().toString()).put("timestamp", Crashes.iso(at)).put("properties", p);
-        List<JSONObject> batch;
-        synchronized (waiting) {
-            waiting.add(event);
-            if (waiting.size() == 1) main.postDelayed(BarTiming::flush, BATCH_MS);
-            if (waiting.size() < BATCH) return;
-            batch = new ArrayList<>(waiting);
-            waiting.clear();
-        }
-        try {
-            Crashes.send(c, batch);
-        } catch (Exception ignored) {
-        }
-    }
-
-    private static void flush() {
-        Context c = context;
-        if (c == null) return;
-        List<JSONObject> batch;
-        synchronized (waiting) {
-            batch = new ArrayList<>(waiting);
-            waiting.clear();
-        }
-        if (!batch.isEmpty()) Crashes.runTelemetry(() -> {
-            try {
-                Crashes.send(c, batch);
-            } catch (Exception ignored) {
-            }
-        });
     }
 
     /** The activity's window's callback, the touches seen on their way (Android's MainActivity.dispatchTouchEvent). */

@@ -9,7 +9,7 @@ import { describe, it, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { windowsInstallScript } from "../../../../cloud/src/install-windows.ts";
-import { inputsIn, inputsOf, key, tree } from "../../../../scripts/native.ts";
+import { inputsIn, inputsOf, key, readInputsOffListing, tree } from "../../../../scripts/native.ts";
 
 const execFileAsync = promisify(execFile);
 const ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
@@ -141,17 +141,62 @@ function findLauncherBinary(): string | null {
   return null;
 }
 
+function pionStationBin(): string {
+  let bin = process.env.STILLFAIL_MB_STATION_BIN;
+  if (!bin || !existsSync(bin)) {
+    try {
+      const target = `${process.platform}-${process.arch}`;
+      bin = execFileSync(process.execPath, [join(ROOT, "scripts/native.ts"), "file", "station-pion", target], {
+        cwd: ROOT,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+    } catch {
+      bin = "";
+    }
+  }
+  assert.ok(bin && existsSync(bin), "stillfail-station-pion binary must be set via STILLFAIL_MB_STATION_BIN or cached");
+  return bin;
+}
+
+function concWorktreeRepo(dir: string): { repo: string; gitEnv: NodeJS.ProcessEnv; head: string } {
+  const repo = join(dir, "repo");
+  mkdirSync(repo, { recursive: true });
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "lin@example.com",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "lin@example.com",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo, env: gitEnv });
+  writeFileSync(join(repo, "file.txt"), "hello-conc\n", "utf8");
+  // 64 KiB file so btrfs/xfs always allocates an out-of-line extent (never inline) for per-worktree reflink proof.
+  writeFileSync(join(repo, "blob.bin"), Buffer.alloc(65536, 0x41));
+  execFileSync("git", ["add", "."], { cwd: repo, env: gitEnv });
+  execFileSync("git", ["commit", "-m", "c1"], { cwd: repo, env: gitEnv });
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, env: gitEnv, encoding: "utf8" }).trim();
+  return { repo, gitEnv, head };
+}
+
 describe("launcher-install-guards-parity", () => {
   test("cache-key isolation and pion-station-main.yml paths dispatch cover exhaustive native inputs", () => {
+    // The key a single command reads by git, the default (two git processes a part), before the keys below are read
+    // off one listing (some 30 of them, each recipe's shell part by git, took 50-90 s of a 4 vCPU runner).
+    const byGit = key("station-pion", "linux-x64");
+    readInputsOffListing();
+    assert.equal(key("station-pion", "linux-x64"), byGit, "one listing and git read station-pion's inputs alike");
     const pushPaths = parseWorkflowPaths(join(ROOT, ".github/workflows/pion-station-main.yml"), "push");
     const prPaths = parseWorkflowPaths(join(ROOT, ".github/workflows/pion-station-main.yml"), "pull_request");
     assert.ok(pushPaths.length > 0, "pion-station-main.yml must declare on.push.paths");
-    assert.equal(prPaths.length, 0, "pion-station-main.yml must not declare on.pull_request");
+    assert.deepEqual(prPaths, pushPaths, "pion-station-main.yml on.pull_request.paths must match on.push.paths");
 
     const baseTree = tree(ROOT);
     const target = "linux-x64" as const;
     const baseReader = keyWithMutatedTree(baseTree, "pion-reader", target);
     const baseStation = keyWithMutatedTree(baseTree, "station-pion", target);
+    assert.equal(baseStation, byGit);
 
     for (const part of ["station-pion", "shell-station"] as const) {
       const entries = inputsIn(baseTree, inputsOf(part));
@@ -603,39 +648,10 @@ pub fn local_only() -> Unit {
   });
 
   test("4-way concurrent Pion station worktree creation + promotion leaves zero .tmp-* leftovers", { skip: process.platform === "win32" }, async () => {
-    let bin = process.env.STILLFAIL_MB_STATION_BIN;
-    if (!bin || !existsSync(bin)) {
-      try {
-        const target = `${process.platform}-${process.arch}`;
-        bin = execFileSync(process.execPath, [join(ROOT, "scripts/native.ts"), "file", "station-pion", target], {
-          cwd: ROOT,
-          encoding: "utf8",
-          stdio: ["ignore", "pipe", "ignore"],
-        }).trim();
-      } catch {
-        bin = "";
-      }
-    }
-    assert.ok(bin && existsSync(bin), "stillfail-station-pion binary must be set via STILLFAIL_MB_STATION_BIN or cached");
+    const bin = pionStationBin();
     const dir = mkdtempSync(join(tmpdir(), "pion-wt-conc-"));
     try {
-      const repo = join(dir, "repo");
-      mkdirSync(repo, { recursive: true });
-      const gitEnv = {
-        ...process.env,
-        GIT_AUTHOR_NAME: "Test",
-        GIT_AUTHOR_EMAIL: "lin@example.com",
-        GIT_COMMITTER_NAME: "Test",
-        GIT_COMMITTER_EMAIL: "lin@example.com",
-        GIT_TERMINAL_PROMPT: "0",
-      };
-      execFileSync("git", ["init", "-b", "main"], { cwd: repo, env: gitEnv });
-      writeFileSync(join(repo, "file.txt"), "hello-conc\n", "utf8");
-      // 64 KiB file so btrfs/xfs always allocates an out-of-line extent (never inline) for per-worktree reflink proof.
-      writeFileSync(join(repo, "blob.bin"), Buffer.alloc(65536, 0x41));
-      execFileSync("git", ["add", "."], { cwd: repo, env: gitEnv });
-      execFileSync("git", ["commit", "-m", "c1"], { cwd: repo, env: gitEnv });
-      const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, env: gitEnv, encoding: "utf8" }).trim();
+      const { repo, gitEnv, head } = concWorktreeRepo(dir);
 
       const probeSrc = join(dir, "cow-probe-src");
       const probeDst = join(dir, "cow-probe-dst");
@@ -736,6 +752,32 @@ pub fn local_only() -> Unit {
           }
         }
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("4-way concurrent Pion station non-CoW passthrough worktree add holds the worktree lock", { skip: process.platform === "win32" }, async () => {
+    // STILLFAIL_WORKTREE_COW=0 forces native `git worktree add` on every volume, the path an ext4 /tmp takes on CI
+    // runners: without the lock one add reads another's half-written `.git/worktrees/<name>/commondir` and dies.
+    const bin = pionStationBin();
+    const dir = mkdtempSync(join(tmpdir(), "pion-wt-pass-"));
+    try {
+      const { repo, gitEnv, head } = concWorktreeRepo(dir);
+      const env = { ...gitEnv, STILLFAIL_WORKTREE_COW: "0" };
+      const results = await Promise.all(
+        [0, 1, 2, 3].map((i) => execFileAsync(bin, ["-C", repo, "worktree", "add", "--detach", join(dir, `pass-${i}`), head], { env })),
+      );
+      assert.equal(results.length, 4);
+      const listed = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repo, env: gitEnv, encoding: "utf8" });
+      for (const i of [0, 1, 2, 3]) {
+        assert.equal(readFileSync(join(dir, `pass-${i}`, "file.txt"), "utf8"), "hello-conc\n");
+        assert.ok(listed.includes(`worktree ${join(dir, `pass-${i}`)}\n`), `git worktree list must show pass-${i}`);
+      }
+      assert.equal(existsSync(join(repo, ".git", "cow")), false, "STILLFAIL_WORKTREE_COW=0 must not materialize .git/cow");
+      assert.equal(existsSync(join(repo, ".git", "stillfail-worktree-add.lock")), true, "passthrough add must take the worktree lock");
+      const tmps = execFileSync("ls", ["-A", dir], { encoding: "utf8" }).split("\n").filter((n) => n.startsWith(".tmp-"));
+      assert.deepEqual(tmps, [], "no leftover .tmp-* entries after 4-way concurrent passthrough adds");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

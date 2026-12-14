@@ -1,10 +1,11 @@
 // The station's place with still.fail cloud (src/cloud/state.ts) as kept in memory and in <data>/mesh/cloud.json.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Cloud, readState, writeState, type CloudState } from "../src/cloud/state.ts";
+import { Cloud, readState, seenDevicesOf, writeState, type CloudState } from "../src/cloud/state.ts";
 import { applyState } from "../src/cloud/presence.ts";
 import { member } from "../src/mesh/peer.ts";
 import { setStationLang } from "../src/ops/i18n.ts";
@@ -219,4 +220,32 @@ test("applyState persists workspace_emoji and workspace_icon for home and joined
     cloud.close();
     rmSync(data, { recursive: true, force: true });
   }
+});
+
+test("Cloud.close drains pending async mesh file writes before resolving", async () => {
+  const data = mkdtempSync(join(tmpdir(), "cloud-close-drain-"));
+  writeState(data, enrolled);
+  const cloud = new Cloud(data, false);
+  const seen = seenDevicesOf(cloud);
+  seen.saw(
+    1_700_000_000,
+    { workspace: enrolled.workspace, sub: "usr_close", email: "close@example.invalid", role: "owner" },
+    "dev_close_1",
+    null,
+    { kind: "app", label: "CloseTest" },
+  );
+  await cloud.close();
+
+  const mesh = join(data, "mesh");
+  const seenPath = join(mesh, "seen-devices.json");
+  assert.equal(existsSync(seenPath), true, "seen-devices.json must be flushed before Cloud.close() resolves");
+  const entries = readdirSync(mesh);
+  assert.deepEqual(entries.filter((name) => name.includes(".tmp")), [], "no temporary write files may remain after Cloud.close()");
+  const persisted = JSON.parse(readFileSync(seenPath, "utf8")) as Array<{ device: string; sub: string }>;
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0]?.device, "dev_close_1");
+  assert.equal(persisted[0]?.sub, "usr_close");
+
+  await rm(data, { recursive: true, force: true });
+  assert.equal(existsSync(data), false);
 });

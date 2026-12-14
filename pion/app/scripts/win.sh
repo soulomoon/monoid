@@ -1,16 +1,16 @@
 #!/bin/bash
-# The Windows app: the pure-Pion UI (pion/app/packages/stillfail_host_ts) on still.fail's core in Hermes
-# (client/hermes-host/win_core.c, its #pragma naming the engine's and the shell's import libraries), in Git Bash on
-# Windows with MSVC's environment (a Developer Command Prompt's) and Visual Studio's clang. The engine and the shell are
-# prebuilt for Windows (this checkout's scripts/native.ts parts `engine` and `shell`, win32-x64: from the release
-# native-artifacts, or built here, as only Windows can), the core is Hermes bytecode (scripts/core.sh hermes, with the
-# engine's own hermesc). Linked by link-stillfail-ts.sh with clang for x86_64-pc-windows-msvc and lld (CC, CXX; invar's
-# host needs WebView2's SDK, fetched into its checkout by its tools/fetch-webview2.sh, run here) into
-# out/pion-ui/windows/stillfail.exe, the engine, the shell and the core's bytecode beside it.
-#   scripts/win.sh [build]          the app (MBUI_WIN_CORE=0: the core's bytecode not made first)
-#   scripts/win.sh run | core | put       run it; the core's bytecode (out/core/core.hbc); the core and its parts put beside it
-#   scripts/win.sh collate           the host's order of names (client/hermes-host/win_collate.h) checked
-#   scripts/win.sh engine-sync       synchronous host answers across the engine DLL checked
+# The Windows app: the pure-Pion UI on the pure-Pion core (pion/app/packages/stillfail_host, STILLFAIL_CORE=pion), in
+# Git Bash on Windows with MSVC's environment (a Developer Command Prompt's) and Visual Studio's clang. The core's one
+# part of its own is the Rust shell, prebuilt for Windows (this checkout's scripts/native.ts part `shell`, win32-x64:
+# from the release native-artifacts, or built here), linked through its import library stillfail_shell.dll.lib. Linked
+# by link-stillfail.sh with clang for x86_64-pc-windows-msvc and lld (CC, CXX; invar's host needs WebView2's SDK,
+# fetched into its checkout by its tools/fetch-webview2.sh, run here) into out/pion-ui/windows/stillfail.exe, the shell
+# and ghostty-vt.dll (the app's terminals, link-stillfail.sh: libghostty-vt's Windows build is MinGW's, a DLL the app
+# imports, native.ts's ghostty-vt win32-x64 or win32-arm64) beside it: no engine, no core.hbc, nothing of Hermes, held
+# to that by check-zero-hermes.sh at its build, `put` and `setup`.
+#   scripts/win.sh [build]          the app
+#   scripts/win.sh run | put        run it; the shell and ghostty-vt.dll put beside it
+#   scripts/win.sh collate           the host's order of names (pion/client-core's win_collate.h) checked
 #   scripts/win.sh sealed            the desktop app's sealed values opened (pion/app/native/win_electron_sealed.h) checked
 #   scripts/win.sh hello             Windows Hello as secure.* asks it (pion/app/native/win_hello.h) checked
 #   scripts/win.sh setup             the installer (windows/setup.c) with the app built and put packed after it
@@ -24,20 +24,13 @@
 # still.fail's desktop app (fail.still.mbui, the test channel's, no links of that app's); stable and beta still.fail's
 # desktop app itself, to take its place (apps/desktop/package.json, build.sh): its id (fail.still.desktop, .beta: its
 # AppUserModelID, its pinned shortcuts'), its name (still.fail, youdid.wtf: its userData, %APPDATA%\<name>, whose data,
-# sign-in and sealed keys it takes: client/hermes-host/win_core.c), its links (stillfail, stillfail-beta), MBUI_OWN; the
+# sign-in and sealed keys it takes: stillfail_host_win_dir.h, core_secure_win.c), its links (stillfail, stillfail-beta), MBUI_OWN; the
 # beta's core a beta's.
-# STILLFAIL_CORE=pion (opt-in; ts, the Hermes core above, is what ships): the app on pion/client-core's core instead
-# (packages/stillfail_host's library, link-stillfail.sh windows, with the shell alone: its import library
-# stillfail_shell.dll.lib, scripts/native.ts's name, as win_core.c's #pragma links it) into
-# out/pion-ui/windows-pion (windows-arm64-pion), the shell's DLL alone beside it and packed by setup: no win_core.c, no
-# engine, no core.hbc, held to that by check-zero-hermes.sh. Its files where win_core.c keeps the Hermes core's
-# (stillfail_host_glue.c, stillfail_host_win_dir.h). `core` has nothing to make for it.
 # MBUI_WIN_ARCH=arm64: the app for Windows on ARM64, cross-built on x64 Windows, for aarch64-pc-windows-msvc (pionc's
-# arm64_win) into out/pion-ui/windows-arm64 with win32-arm64's engine and shell: CC and CXX a clang that targets it by
+# arm64_win) into out/pion-ui/windows-arm64 with win32-arm64's shell: CC and CXX a clang that targets it by
 # itself (pionc passes them no target), Visual Studio's ARM64 LLVM on ARM64 Windows, else
 # aarch64-pc-windows-msvc-clang(++) on PATH (a copy of x64's clang under that name, beside it: clang takes its target
-# from the prefix). The core's bytecode is made by win32-x64's hermesc (the same Hermes, the same bytecode whatever
-# machine compiles it), its updates on its own feeds (win-arm64, win-arm64/beta, win-arm64/mbui); its installer's
+# from the prefix), its updates on its own feeds (win-arm64, win-arm64/beta, win-arm64/mbui); its installer's
 # program built for ARM64 by clang-cl (win-compiler.sh's arm64_env) and packed by x64's (setup.c --pack --stub), every
 # file checked for ARM64 (check_machine) and for needing no Visual C++ redistributable.
 AD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -51,42 +44,31 @@ case $ARCH in
   *) echo "win.sh: MBUI_WIN_ARCH is x64 or arm64, not $ARCH" >&2; exit 1 ;;
 esac
 case ${STILLFAIL_UI:-pion} in pion) ;; *) echo "win.sh: the UI is pion's alone, not $STILLFAIL_UI" >&2; exit 1 ;; esac
-STILLFAIL_CORE=${STILLFAIL_CORE:-ts}
-case $STILLFAIL_CORE in ts | pion) ;; *) echo "win.sh: STILLFAIL_CORE is ts or pion, not $STILLFAIL_CORE" >&2; exit 1 ;; esac
-# (the Pion core's installer apart from the Hermes core's: out/setup-pion, out/setup-pion-arm64)
-[ "$STILLFAIL_CORE" = ts ] || SETUP_OUT=${SETUP_OUT/out\/setup/out\/setup-pion}
+STILLFAIL_CORE=${STILLFAIL_CORE:-pion}
+[ "$STILLFAIL_CORE" = pion ] || { echo "win.sh: STILLFAIL_CORE is pion alone, not $STILLFAIL_CORE" >&2; exit 1; }
 # (sourced with MBUI_IN_WIN_SH=1, test/app-nomoon-fallbacks.test.ts: its functions alone, nothing fetched or built)
 if [ -z "${MBUI_IN_WIN_SH:-}" ]; then
   # (its commands, the dispatch's at its end: a word not among them refused before anything is fetched;
   # test/win-commands.test.ts holds the two to one list)
-  WIN_COMMANDS="build run core put collate engine-sync sealed hello setup setup-bare reports-build"
+  WIN_COMMANDS="build run put collate sealed hello setup setup-bare reports-build"
   case "${1:-build}" in *[!a-z-]*) false ;; *) case " $WIN_COMMANDS " in *" ${1:-build} "*) ;; *) false ;; esac ;; esac || { echo "win.sh: one of $WIN_COMMANDS, not $1" >&2; exit 1; }
   shell=$(cd "$SF_SRC" && node scripts/native.ts path shell win32-$ARCH) || exit 1
-  if [ "$STILLFAIL_CORE" = pion ]; then
-    export LIB="$(cygpath -w "$shell");$LIB"
-    export shell
-  else
-    engine=$(cd "$SF_SRC" && node scripts/native.ts path engine win32-$ARCH) || exit 1
-    # (the core's compiler: x64's, which this machine runs, whichever app it is for)
-    hermesc=$engine
-    [ "$ARCH" = x64 ] || hermesc=$(cd "$SF_SRC" && node scripts/native.ts path engine win32-x64) || exit 1
-    # (the engine's and the shell's import libraries, for cl's checks below: the app asks the shell itself for a remote
-    # screen's frames, client/hermes-host/win_core.c)
-    export LIB="$(cygpath -w "$engine");$(cygpath -w "$shell");$LIB"
-    export engine shell hermesc
-  fi
+  ghostty_vt=$(cd "$SF_SRC" && node scripts/native.ts path ghostty-vt win32-$ARCH | tr -d '\r') || exit 1
+  # (link-stillfail.sh's: the one fetched here, not looked up again)
+  export STILLFAIL_GHOSTTY_VT_DIR="$(cygpath -m "$ghostty_vt")" ghostty_vt
+  export LIB="$(cygpath -w "$shell");$LIB"
+  export shell
 fi
-core() { HERMESC=$(cygpath -m "$hermesc/hermesc.exe") bash "$AD/core.sh" hermes; }
 # the app's directory, for this machine
 built_dir() {
   local d=$A/out/pion-ui/windows
   [ "$ARCH" = x64 ] || d=$d-$ARCH
-  [ "$STILLFAIL_CORE" = ts ] || d=$d-pion
   echo "$d"
 }
-# the libraries put beside the app: the engine and the shell (the Pion core's app: the shell alone)
+# the libraries put beside the app: the shell and ghostty-vt.dll
 app_dlls() {
-  if [ "$STILLFAIL_CORE" = pion ]; then echo stillfail_shell.dll; else echo stillfail_engine.dll stillfail_shell.dll; fi
+  echo stillfail_shell.dll
+  echo ghostty-vt.dll
 }
 # variant: what MBUI_VARIANT builds the app as (from pion/app/mbui.json): its id, its name, its program's name where
 # it is put (the desktop app's own program's in its place; preview uses stillfail.exe on Windows), the folder it is put
@@ -99,9 +81,12 @@ variant() {
     MBUI_ENV_KV MBUI_MAC_MIN_VERSION MBUI_WIN_INSTALL_DIR MBUI_WIN_COMPANY
   # (mbui.json read with node as its packager read it: the variant deep-merged over the top level, matching mac-app.sh's
   # python3)
-  local manifest_path
+  local manifest_path meta_js meta_js_path
   manifest_path=$(cygpath -w "$A/mbui.json" 2>/dev/null || printf '%s' "$A/mbui.json")
-  meta=$(node - "$manifest_path" "$v" <<'JS'
+  # (the program in a file of its own, as macOS's bash 3.2 cannot parse a heredoc inside $( ): check-shell-syntax.py)
+  meta_js=$(mktemp "${TMPDIR:-/tmp}/win-variant.XXXXXX")
+  meta_js_path=$(cygpath -w "$meta_js" 2>/dev/null || printf '%s' "$meta_js")
+  cat > "$meta_js" <<'JS'
 const fs = require("node:fs");
 const root = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const variants = root && typeof root.variants === "object" && !Array.isArray(root.variants) ? root.variants : {};
@@ -136,10 +121,12 @@ for (const [k, x] of [
   process.stdout.write(`${k}=${quote(x)}\n`);
 }
 JS
-) || {
+  meta=$(node "$meta_js_path" "$manifest_path" "$v") || {
+    rm -f "$meta_js"
     echo "win.sh: MBUI_VARIANT is preview, stable, beta, monoid or monoid-beta, not $v" >&2
     return 1
   }
+  rm -f "$meta_js"
   meta=${meta//$'\r'/}
   eval "$meta"
   id=$MBUI_APP_ID
@@ -184,17 +171,6 @@ MBUI_SCHEMES=$schemes"
 $extra"
   env_lines="$env_lines
 MBUI_URL_SCHEMES=${MBUI_URL_SCHEMES:-comma,comma-staging,comma-dev,slack}"
-  if [ -n "${STILLFAIL_POSTHOG:-}" ] && { [ "${MBUI_VARIANT:-preview}" = stable ] || [ "${MBUI_VARIANT:-preview}" = beta ]; }; then
-    local ph_path ph_host ph_key
-    ph_path=$(cygpath -w "$STILLFAIL_POSTHOG" 2>/dev/null || printf '%s' "$STILLFAIL_POSTHOG")
-    ph_host=$(node -e 'const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(typeof d.host === "string" ? d.host : "");' "$ph_path") || return 1
-    ph_key=$(node -e 'const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); process.stdout.write(typeof d.key === "string" ? d.key : "");' "$ph_path") || return 1
-    [ -n "$ph_key" ] || { echo "win.sh: no PostHog key in $STILLFAIL_POSTHOG" >&2; return 1; }
-    [ -z "$ph_host" ] || env_lines="$env_lines
-STILLFAIL_POSTHOG_HOST=$ph_host"
-    env_lines="$env_lines
-STILLFAIL_POSTHOG_KEY=$ph_key"
-  fi
   printf '%s\n' "$env_lines" > "$r/app.env"
   cat > "$r/app.rc" <<RC
 1 ICON "app.ico"
@@ -235,60 +211,43 @@ RC
   export MBUI_WIN_RES=$res
   echo "win.sh: $name 0.1.$n ($id), its resources $(wc -c < "$res") bytes ($(basename "$res"))"
 }
-# put [core]: the engine and the shell beside the app's .exe, the core's bytecode too when asked
+# put: the shell and ghostty-vt.dll beside the app's .exe
 put() {
   dir=$(built_dir)
-  if [ "$STILLFAIL_CORE" = pion ]; then
-    cp "$shell/stillfail_shell.dll" "$dir/" || return 1
-    sh "$AD/check-zero-hermes.sh" windows "$dir" "$dir/stillfail.exe" "$dir/stillfail_shell.dll" || return 1
-    ls -la "$dir"
-    return 0
-  fi
-  cp "$engine/stillfail_engine.dll" "$shell/stillfail_shell.dll" "$dir/" || return 1
-  [ "${1:-}" != core ] || cp "$A/out/core/core.hbc" "$dir/" || return 1
+  cp "$shell/stillfail_shell.dll" "$ghostty_vt/bin/ghostty-vt.dll" "$dir/" || return 1
+  sh "$AD/check-zero-hermes.sh" windows "$dir" "$dir/stillfail.exe" "$dir/stillfail_shell.dll" "$dir/ghostty-vt.dll" || return 1
   ls -la "$dir"
 }
-# collate: the order of names the core asks of the host (client/hermes-host/win_collate.h), checked by
-# client/hermes-host/core/collate_test_win.c
+# collate: the order of names the core asks of the host (pion/client-core/packages/core_runtime/native/win_collate.h),
+# checked by win_collate_test.c beside it
 collate() {
   local out=$A/out/collate
   mkdir -p "$out"
-  (cd "$HERMES_HOST" && cl.exe -nologo -O2 -W3 -I. core/collate_test_win.c -Fe"$(cygpath -w "$out/collate_test_win.exe")" \
+  (cd "$SF_SRC/pion/client-core/packages/core_runtime/native" && cl.exe -nologo -O2 -W3 -I. win_collate_test.c -Fe"$(cygpath -w "$out/collate_test_win.exe")" \
     -Fo"$(cygpath -w "$out/")" > "$out/build.log") || { cat "$out/build.log"; return 1; }
   "$out/collate_test_win.exe"
 }
-# The real engine DLL takes host answers through its C ABI (the host and the engine have separate CRTs).
-engine_sync() {
-  [ "$ARCH" = x64 ] || { echo "win.sh: engine-sync runs the engine here: x64's alone" >&2; return 1; }
-  local built out=$A/out/engine-sync
-  built=$(built_dir)
-  mkdir -p "$out/data"
-  (cd "$HERMES_HOST" && cl.exe -nologo -O2 -W3 -Iengine -I. core/engine_sync_test_win.c \
-    -Fe"$(cygpath -w "$built/engine_sync_test.exe")" -Fo"$(cygpath -w "$out/")" > "$out/build.log") || { cat "$out/build.log"; return 1; }
-  "$built/engine_sync_test.exe" "$(cygpath -m "$out/data")"
-}
 # sealed: the desktop app's sealed values opened in its place (pion/app/native/win_electron_sealed.h), checked by
-# client/hermes-host/core/sealed_test_win.c
+# pion/app/native/win_electron_sealed_test.c
 sealed() {
   local out=$A/out/sealed
   mkdir -p "$out"
-  (cd "$HERMES_HOST" && cl.exe -nologo -O2 -W3 -I"$(cygpath -w "$NATIVE")" core/sealed_test_win.c -Fe"$(cygpath -w "$out/sealed_test_win.exe")" \
+  (cd "$NATIVE" && cl.exe -nologo -O2 -W3 -I. win_electron_sealed_test.c -Fe"$(cygpath -w "$out/sealed_test_win.exe")" \
     -Fo"$(cygpath -w "$out/")" > "$out/build.log") || { cat "$out/build.log"; return 1; }
   "$out/sealed_test_win.exe"
 }
 # hello: Windows Hello as the core's secure.* asks it (pion/app/native/win_hello.h), checked by
-# client/hermes-host/core/hello_test_win.c (pure C at
-# -W4 -WX, as win_core.c takes it), and the program it makes needing no Visual C++ redistributable (check_crt: WinRT's
-# runtimeobject.lib is the system's own)
+# pion/app/native/win_hello_test.c (pure C at -W4 -WX), and the program it makes needing no Visual C++ redistributable
+# (check_crt: WinRT's runtimeobject.lib is the system's own)
 hello() {
   local out=$A/out/hello
   mkdir -p "$out"
-  (cd "$HERMES_HOST" && cl.exe -nologo -O2 -W4 -WX -I"$(cygpath -w "$NATIVE")" core/hello_test_win.c -Fe"$(cygpath -w "$out/hello_test_win.exe")" \
+  (cd "$NATIVE" && cl.exe -nologo -O2 -W4 -WX -I. win_hello_test.c -Fe"$(cygpath -w "$out/hello_test_win.exe")" \
     -Fo"$(cygpath -w "$out/")" > "$out/build.log") || { cat "$out/build.log"; return 1; }
   check_crt "$out/hello_test_win.exe" || return 1
   "$out/hello_test_win.exe"
 }
-# setup: the installer (windows/setup.c) with the app as built and put (put: the program, its engine and shell, core.hbc)
+# setup: the installer (windows/setup.c) with the app as built and put (put: the program, the shell, ghostty-vt.dll)
 # packed after it, as MBUI_VARIANT has it: <MBUI_SETUP_OUT, else out/setup>/<name> (MBUI_SETUP_NAME, else
 # stillfail-setup-0.1.<n>.exe); with MBUI_SETUP_RAW (a path) its raw form (setup.c --raw's) written there as it is packed
 # the installer's own program (windows/setup.c), bare: made once for its source, apart from the app (CI makes it while
@@ -510,12 +469,8 @@ RC
   cp "$bare" "$out/setup-bare.exe"
   cp "$built/stillfail.exe" "$out/files/$exe.exe"
   cp "${dlls[@]}" "$out/files/"
-  if [ "$STILLFAIL_CORE" = pion ]; then
-    # (every program and library it packs: the app, its launcher, its updater, the shell)
-    sh "$AD/check-zero-hermes.sh" windows "$out/files" "$out/files/"*.exe "$out/files/"*.dll || return 1
-  else
-    cp "$built/core.hbc" "$out/files/"
-  fi
+  # (every program and library it packs: the app, its launcher, its updater, the shell, ghostty-vt.dll)
+  sh "$AD/check-zero-hermes.sh" windows "$out/files" "$out/files/"*.exe "$out/files/"*.dll || return 1
   win_sign_pe "$out/files/$exe.exe" || return 1
   win_sign_pe "$out/files/_launcher_stub.exe" || return 1
   win_sign_pe "$out/files/stillfail-updater.exe" || return 1
@@ -539,7 +494,6 @@ case ${1:-build} in
       export CC=aarch64-pc-windows-msvc-clang CXX=aarch64-pc-windows-msvc-clang++
     fi
     export MBUI_WIN_ARCH=$ARCH
-    [ "$STILLFAIL_CORE" = pion ] || [ "${MBUI_WIN_CORE:-1}" = 0 ] || core || exit 1
     res || exit 1
     mkdir -p "$dir"
     # invar's Windows host includes WebView2's SDK and links its static loader from its own checkout at the pin
@@ -550,32 +504,18 @@ case ${1:-build} in
     [ -n "$host_tools" ] || host_tools="${PION_CACHE_DIR:-$HOME/.cache/pion}/git/checkouts/$invar_rev/packages/host"
     [ -f "$host_tools/tools/fetch-webview2.sh" ] || { echo "win.sh: no invar host at $host_tools (pionc fetch pion/app)" >&2; exit 1; }
     ls "$host_tools"/native/webview2/*/build/native/*/WebView2LoaderStatic.lib > /dev/null 2>&1 || sh "$host_tools/tools/fetch-webview2.sh" || exit 1
-    if [ "$STILLFAIL_CORE" = pion ]; then
-      # (made anew: nothing of a build before left beside it; linked with no LIB, as below)
-      rm -rf "$dir" && mkdir -p "$dir"
-      env -u LIB -u LIBPATH STILLFAIL_CORE=pion sh "$AD/link-stillfail.sh" windows "$dir/stillfail.exe" "$MBUI_WIN_RES" \
-        "$(cygpath -m "$shell/stillfail_shell.dll.lib")" || exit 1
-      cp "$shell/stillfail_shell.dll" "$dir/" || exit 1
-      sh "$AD/check-zero-hermes.sh" windows "$dir" "$dir/stillfail.exe" "$dir/stillfail_shell.dll" || exit 1
-      ls -la "$dir"
-      exit 0
-    fi
-    # (Windows paths for clang's -I and -L: Git Bash turns a bare /c/… argument into one, not one after -I)
-    ${CC:-clang} -O2 -D_CRT_SECURE_NO_WARNINGS -c "$HERMES_HOST/win_core.c" -I"$(cygpath -m "$HERMES_HOST")" \
-      -I"$(cygpath -m "$HERMES_HOST/engine")" -I"$(cygpath -m "$NATIVE")" -o "$dir/win_core.obj" || exit 1
-    # (linked with no LIB: given MSVC's environment's LIB, lld-link found none of the system's libraries under clang
-    # for either machine; without it clang finds Visual Studio's and the SDK's for the target itself, as pion-ui.yml's
-    # Windows jobs link. The engine's and the shell's import libraries are the -L below.)
-    env -u LIB -u LIBPATH sh "$AD/link-stillfail-ts.sh" windows "$dir/stillfail.exe" "$dir/win_core.obj" "$MBUI_WIN_RES" \
-      -L"$(cygpath -m "$engine")" -L"$(cygpath -m "$shell")" || exit 1
-    cp "$engine/stillfail_engine.dll" "$shell/stillfail_shell.dll" "$dir/" || exit 1
-    [ "${MBUI_WIN_CORE:-1}" = 0 ] || cp "$A/out/core/core.hbc" "$dir/" || exit 1
+    # (made anew: nothing of a build before left beside it. Linked with no LIB: given MSVC's environment's LIB, lld-link
+    # found none of the system's libraries under clang for either machine; without it clang finds Visual Studio's and
+    # the SDK's for the target itself, as pion-ui.yml's Windows jobs link. The shell's import library named whole.)
+    rm -rf "$dir" && mkdir -p "$dir"
+    env -u LIB -u LIBPATH STILLFAIL_CORE=pion sh "$AD/link-stillfail.sh" windows "$dir/stillfail.exe" "$MBUI_WIN_RES" \
+      "$(cygpath -m "$shell/stillfail_shell.dll.lib")" || exit 1
+    cp "$shell/stillfail_shell.dll" "$ghostty_vt/bin/ghostty-vt.dll" "$dir/" || exit 1
+    sh "$AD/check-zero-hermes.sh" windows "$dir" "$dir/stillfail.exe" "$dir/stillfail_shell.dll" "$dir/ghostty-vt.dll" || exit 1
     ls -la "$dir" ;;
   run) cd "$dir" && exec ./stillfail.exe ;;
-  core) if [ "$STILLFAIL_CORE" = pion ]; then echo "win.sh: the Pion core has no bytecode to make (STILLFAIL_CORE=pion)"; else core; fi ;;
-  put) put core ;;
+  put) put ;;
   collate) collate ;;
-  engine-sync) engine_sync ;;
   sealed) sealed ;;
   hello) hello ;;
   setup) setup ;;

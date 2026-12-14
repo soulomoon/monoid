@@ -1,5 +1,7 @@
-// Chat opening sync, visited-chat jump & silent older backfill, stream-resume retry, and F2a catching priority
-// (`client/core-ts/src/station/topics.ts` `#opening`, `#thread` & `client/core-ts/src/station/sync.ts` `prioritizeOpenedThread`).
+// Chat opening sync, visited-chat jump & silent older backfill, stream-resume retry, and the opened chat's gap mended
+// (`client/core-ts/src/station/topics.ts` `#opening`, `#thread`, `newer`); F2a catching priority is `cc_chat_open_f2a.pion`.
+// Every read here is bounded (`read_json_reply_k`: silent past `JSON_IDLE_MS`, failed and asked again after a
+// backoff) and let go of as the chat's last subscription goes (`ChatOpenSlot::cancel_all`).
 
 import "base_codec"
 import "effect"
@@ -24,8 +26,26 @@ struct ChatOpenSlot {
   mut cold_cancel : Option[() -> Unit]
   mut cold_done : Bool
   mut range_in_flight : Option[(Int, Int, Int64)]
+  mut range_cancel : Option[() -> Unit]
   mut after_in_flight : Option[(Int, Int64)]
+  mut after_cancel : Option[() -> Unit]
   mut backfill_req : Int64
+  mut backfill_cancel : Option[() -> Unit]
+  mut f2a_cancel : Option[() -> Unit]
+  /// The catch-up read after what is held (`schedule_chat_open_after`) that failed: asked again after its backoff and
+  /// as the stream reopens, up to the furthest it was asked for (`pending_after_target`), or once whatever the summary
+  /// says (`pending_after_probe`: the station's own word wanted, `chat_after_again`).
+  mut pending_after : Bool
+  mut pending_after_target : Int
+  mut pending_after_probe : Bool
+  /// The gap's range last asked (`from`, `to`, the chat's latest then) that the station answered without any of it:
+  /// not asked again till the window or the chat's latest moves (`chat_gap_mend`).
+  mut gap_tried : Option[(Int, Int, Int, Int)]
+  /// The stream of its station its reads were last let go of and asked again on (`chat_gaps_stream_opened`).
+  mut gap_stream : Int
+  /// The range an unread opening asked (`from`, `to`, weighted) not had yet: asked again after its backoff and as the
+  /// stream reopens though the chat is open (its window may hold no later entry to show a gap by).
+  mut pending_range : Option[(Int, Int, Bool)]
   mut retry_req : Int64
   mut retry_fiber : Option[effect::Fiber[Unit]]
   mut retry_attempt : Int
@@ -66,8 +86,18 @@ fn ChatOpenSlot::new(slot_id : Int64, station : String, thread : Int) -> ChatOpe
     cold_cancel: None,
     cold_done: false,
     range_in_flight: None,
+    range_cancel: None,
     after_in_flight: None,
+    after_cancel: None,
     backfill_req: 0L,
+    backfill_cancel: None,
+    f2a_cancel: None,
+    pending_after: false,
+    pending_after_target: 0,
+    pending_after_probe: false,
+    gap_tried: None,
+    gap_stream: -1,
+    pending_range: None,
     retry_req: 0L,
     retry_fiber: None,
     retry_attempt: 0,
@@ -108,6 +138,28 @@ fn ChatOpenSlot::cancel_retry(self : ChatOpenSlot) -> Unit {
   }
 }
 
+/// The range read on its way no longer asked (replaced, or the station found down): asked no more, then let go of.
+fn ChatOpenSlot::drop_range(self : ChatOpenSlot) -> Unit {
+  let stop = self.range_cancel
+  self.range_cancel = None
+  self.range_in_flight = None
+  match stop {
+    Some(f) => f()
+    None => ()
+  }
+}
+
+/// The catch-up read on its way no longer asked: asked no more, then let go of.
+fn ChatOpenSlot::drop_after(self : ChatOpenSlot) -> Unit {
+  let stop = self.after_cancel
+  self.after_cancel = None
+  self.after_in_flight = None
+  match stop {
+    Some(f) => f()
+    None => ()
+  }
+}
+
 fn ChatOpenSlot::cancel_all(self : ChatOpenSlot) -> Unit {
   self.cancel_retry()
   let cancel_cold = self.cold_cancel
@@ -116,6 +168,22 @@ fn ChatOpenSlot::cancel_all(self : ChatOpenSlot) -> Unit {
   self.range_in_flight = None
   self.after_in_flight = None
   self.backfill_req = 0L
+  self.pending_range = None
+  // (each read on its way let go of at once: its answer finds it no longer asked)
+  self.pending_after = false
+  self.pending_after_target = 0
+  self.pending_after_probe = false
+  let reads = [self.range_cancel, self.after_cancel, self.backfill_cancel, self.f2a_cancel]
+  self.range_cancel = None
+  self.after_cancel = None
+  self.backfill_cancel = None
+  self.f2a_cancel = None
+  for stop in reads {
+    match stop {
+      Some(f) => f()
+      None => ()
+    }
+  }
   self.live_seqs.clear()
   self.said_seqs.clear()
   self.agent_statuses.clear()
@@ -129,6 +197,8 @@ fn ChatOpenSlot::cancel_all(self : ChatOpenSlot) -> Unit {
 
 pub struct ChatOpenSyncState {
   slots : Map[String, ChatOpenSlot]
+  slots_by_station : Map[String, Map[String, Bool]]
+  waiting_by_station : Map[String, Map[String, Bool]]
   making : Map[String, Bool]
   mut next_slot_id : Int64
   mut next_req_gen : Int64
@@ -137,10 +207,118 @@ pub struct ChatOpenSyncState {
 pub fn ChatOpenSyncState::new() -> ChatOpenSyncState {
   ChatOpenSyncState::{
     slots: Map::new(),
+    slots_by_station: Map::new(),
+    waiting_by_station: Map::new(),
     making: Map::new(),
     next_slot_id: 1L,
     next_req_gen: 1L,
   }
+}
+
+fn ChatOpenSyncState::insert_slot(self : ChatOpenSyncState, st : String, key : String, slot : ChatOpenSlot) -> Unit {
+  self.slots.set(key, slot)
+  match self.slots_by_station.get(st) {
+    Some(bucket) => bucket.set(key, true)
+    None => {
+      let bucket : Map[String, Bool] = Map::new()
+      bucket.set(key, true)
+      self.slots_by_station.set(st, bucket)
+    }
+  }
+  if !slot.opened {
+    match self.waiting_by_station.get(st) {
+      Some(bucket) => bucket.set(key, true)
+      None => {
+        let bucket : Map[String, Bool] = Map::new()
+        bucket.set(key, true)
+        self.waiting_by_station.set(st, bucket)
+      }
+    }
+  }
+}
+
+fn ChatOpenSyncState::remove_slot(self : ChatOpenSyncState, st : String, key : String) -> Option[ChatOpenSlot] {
+  let removed = self.slots.get(key)
+  if removed.is_none() {
+    return None
+  }
+  self.slots.remove(key)
+  match self.slots_by_station.get(st) {
+    Some(bucket) => {
+      bucket.remove(key)
+      if bucket.length() == 0 {
+        self.slots_by_station.remove(st)
+      }
+    }
+    None => ()
+  }
+  match self.waiting_by_station.get(st) {
+    Some(bucket) => {
+      bucket.remove(key)
+      if bucket.length() == 0 {
+        self.waiting_by_station.remove(st)
+      }
+    }
+    None => ()
+  }
+  removed
+}
+
+fn ChatOpenSyncState::mark_slot_opened(self : ChatOpenSyncState, slot : ChatOpenSlot) -> Unit {
+  slot.opened = true
+  let key = cos_slot_key(slot.station, slot.thread)
+  match self.waiting_by_station.get(slot.station) {
+    Some(bucket) => {
+      bucket.remove(key)
+      if bucket.length() == 0 {
+        self.waiting_by_station.remove(slot.station)
+      }
+    }
+    None => ()
+  }
+}
+
+fn ChatOpenSyncState::mark_slot_waiting(self : ChatOpenSyncState, slot : ChatOpenSlot) -> Unit {
+  slot.opened = false
+  let key = cos_slot_key(slot.station, slot.thread)
+  match self.waiting_by_station.get(slot.station) {
+    Some(bucket) => bucket.set(key, true)
+    None => {
+      let bucket : Map[String, Bool] = Map::new()
+      bucket.set(key, true)
+      self.waiting_by_station.set(slot.station, bucket)
+    }
+  }
+}
+
+fn ChatOpenSyncState::has_waiting_station(self : ChatOpenSyncState, st : String) -> Bool {
+  match self.waiting_by_station.get(st) {
+    Some(bucket) => {
+      let ks = bucket.keys()
+      for i in 0..<ks.length() {
+        let k = ks[i]
+        match self.slots.get(k) {
+          Some(slot) if !slot.opened => return true
+          _ => bucket.remove(k)
+        }
+      }
+      if bucket.length() == 0 {
+        self.waiting_by_station.remove(st)
+      }
+      false
+    }
+    None => false
+  }
+}
+
+fn ChatOpenSyncState::has_any_waiting(self : ChatOpenSyncState) -> Bool {
+  let sts = self.waiting_by_station.keys()
+  for i in 0..<sts.length() {
+    if self.has_waiting_station(sts[i]) {
+      return true
+    }
+  }
+  false
 }
 
 pub fn ChatOpenSyncState::clear(self : ChatOpenSyncState) -> Unit {
@@ -152,23 +330,31 @@ pub fn ChatOpenSyncState::clear(self : ChatOpenSyncState) -> Unit {
     }
   }
   self.slots.clear()
+  self.slots_by_station.clear()
+  self.waiting_by_station.clear()
   self.making.clear()
 }
 
 /// Drop open-chat slots ONLY for the given `stations` without disturbing other workspaces' open slots!
 pub fn ChatOpenSyncState::drop_stations(self : ChatOpenSyncState, stations : Array[String]) -> Unit {
   for i in 0..<stations.length() {
-    let pref = stations[i] + "\u{01}"
-    let sks = self.slots.keys()
-    for j in 0..<sks.length() {
-      if sks[j].starts_with(pref) {
-        match self.slots.get(sks[j]) {
-          Some(s) => s.cancel_all()
-          None => ()
+    let st = stations[i]
+    match self.slots_by_station.get(st) {
+      Some(bucket) => {
+        let sks = bucket.keys()
+        for j in 0..<sks.length() {
+          match self.slots.get(sks[j]) {
+            Some(s) => s.cancel_all()
+            None => ()
+          }
+          self.slots.remove(sks[j])
         }
-        self.slots.remove(sks[j])
+        self.slots_by_station.remove(st)
       }
+      None => ()
     }
+    self.waiting_by_station.remove(st)
+    let pref = st + "\u{01}"
     let mks = self.making.keys()
     for j in 0..<mks.length() {
       if mks[j].starts_with(pref) {
@@ -197,7 +383,7 @@ fn ClientCore::chat_open_slot_for(self : ClientCore, st : String, th : Int) -> C
       self.chat_open_sync.next_slot_id = sid + 1L
       let s = ChatOpenSlot::new(sid, st, th)
       s.visit_visible = self.attend_shown()
-      self.chat_open_sync.slots.set(key, s)
+      self.chat_open_sync.insert_slot(st, key, s)
       s
     }
   }
@@ -207,9 +393,8 @@ fn ClientCore::chat_open_slot_for(self : ClientCore, st : String, th : Int) -> C
 /// `chat` subscription for `(station, thread)` unsubscribes.
 pub fn ClientCore::close_chat_open_slot(self : ClientCore, station : String, thread : Int) -> Unit {
   let key = cos_slot_key(station, thread)
-  match self.chat_open_sync.slots.get(key) {
+  match self.chat_open_sync.remove_slot(station, key) {
     Some(s) => {
-      self.chat_open_sync.slots.remove(key)
       s.cancel_all()
       self.sync_page_waiting_hook(station)
     }
@@ -262,17 +447,7 @@ fn ClientCore::refresh_open_chat_subs(self : ClientCore, st : String, th : Int) 
 
 /// Whether any subscribed `chat` slot on `station` is currently waiting for its initial value (`link.ts:1166`).
 pub fn ClientCore::has_waiting_chat_open(self : ClientCore, station : String) -> Bool {
-  let pref = station + "\u{01}"
-  let ks = self.chat_open_sync.slots.keys()
-  for i in 0..<ks.length() {
-    if ks[i].starts_with(pref) {
-      match self.chat_open_sync.slots.get(ks[i]) {
-        Some(slot) => if !slot.opened { return true }
-        None => ()
-      }
-    }
-  }
-  false
+  self.chat_open_sync.has_waiting_station(station)
 }
 
 /// O(log N) 1-row PK lookup of the highest locally held `entry` sequence for `(st, th)` (`0` when empty),
@@ -282,6 +457,11 @@ fn ClientCore::held_entry_max_n(self : ClientCore, st : String, th : Int) -> Int
     sql::SqlResult::Ok(n) => n
     _ => 0
   }
+  self.held_entry_max_from(st, th, max_n)
+}
+
+/// `held_entry_max_n` given what `store::log_max_n` read of it (`max_n`), so one opening reads it once.
+fn ClientCore::held_entry_max_from(self : ClientCore, st : String, th : Int, max_n : Int) -> Int {
   if max_n > 0 {
     return max_n
   }
@@ -336,14 +516,15 @@ pub fn ClientCore::prepare_chat_open_sync(
   online : Bool,
   weighted : Bool,
   for_sub : Bool,
+  read_parent : Option[ChatOpenReadParent] = None,
 ) -> Option[protocol::CoreEvent] {
   if !for_sub || !self.has_live_chat_sync(st) {
     return None
   }
   let slot = self.chat_open_slot_for(st, th)
 
-  // Fast path: once opened in this subscription lifecycle, perform ZERO SQL scans on refreshes unless
-  // recovering from `capped_offline` or boosting a newly started `catching` epoch (`P1-5`).
+  // Fast path: once opened in this subscription lifecycle, perform ZERO SQL scans on non-empty opened pages
+  // unless recovering from `capped_offline`, recovering an empty-opened page, or boosting a newly started `catching` epoch (`P1-5`).
   if slot.opened {
     if online && self.has_unboosted_catching_epoch(st, th, slot) {
       let has_summary = match store::get_thread(self.db, st, th) {
@@ -351,13 +532,30 @@ pub fn ClientCore::prepare_chat_open_sync(
         _ => false
       }
       if has_summary {
-        let span_max = self.held_entry_max_n(st, th)
-        let latest = self.chat_latest(st, th)
-        let latest_page_start = if latest > CHAT_PAGE { latest - CHAT_PAGE + 1 } else { 1 }
-        let jumping_to_latest = span_max > 0 && span_max < latest_page_start
-        self.maybe_prioritize_catching_thread(st, th, slot, span_max > 0 && !jumping_to_latest)
+        // (an opened window jumps nowhere, so its entries after what is held are read however far behind it is)
+        self.maybe_prioritize_catching_thread(st, th, slot, self.held_entry_max_n(st, th) > 0)
       }
     }
+    // (an unread opening's range not had whole: what is missing of it asked again, after its backoff, unless the
+    // station answered that same ask without it; a catch-up read after what is held that failed, again too)
+    if online && slot.range_in_flight.is_none() && slot.retry_fiber.is_none() {
+      match slot.pending_range {
+        Some((pf, pt, pw)) => {
+          let held = self.entry_window_numbers(st, th, pf, pt, false)
+          let mut miss = pf
+          for n in held {
+            if n == miss { miss += 1 } else if n > miss { break }
+          }
+          if miss > pt {
+            slot.pending_range = None
+          } else if slot.gap_tried != Some((miss, pt, self.chat_latest(st, th), self.station_stream_no(st))) {
+            self.schedule_chat_open_range(st, th, miss, pt, pw, None, None, false)
+          }
+        }
+        None => ()
+      }
+    }
+    if online { self.chat_after_again(st, th, slot) }
     if online && slot.capped_offline {
       slot.capped_offline = false
       match self.chat_pages.get(chat_page_key(st, th)) {
@@ -371,23 +569,32 @@ pub fn ClientCore::prepare_chat_open_sync(
       let latest = self.chat_latest(st, th)
       if span_max > 0 && span_max < latest {
         self.schedule_chat_open_after(st, th, span_max)
+      } else if span_max == 0 {
+        self.chat_open_sync.mark_slot_waiting(slot)
       }
     }
-    return None
+    if slot.opened {
+      self.maybe_reset_empty_opened_page(st, th, slot)
+    }
+    if slot.opened {
+      return None
+    }
   }
 
+  // (its summary and the highest entry held read once for all of the opening's questions: `chat_latest`,
+  // `held_entry_max_n` and `effective_read_position` each read them again otherwise)
   let summary_rec = match store::get_thread(self.db, st, th) {
     sql::SqlResult::Ok(r) => r
     _ => None
   }
-  let known_chat = summary_rec.is_some() || (match store::get_chat_by_thread(self.db, st, th) {
-    sql::SqlResult::Ok(Some(_)) => true
-    _ => false
-  })
-  let span_max = self.held_entry_max_n(st, th)
+  let held_max = match store::log_max_n(self.db, "entry", st, th) {
+    sql::SqlResult::Ok(n) => n
+    _ => 0
+  }
+  let span_max = self.held_entry_max_from(st, th, held_max)
   let has_span = span_max > 0
-  let latest = self.chat_latest(st, th)
-  let eff_read = self.effective_read_position(st, th)
+  let latest = latest_of(summary_rec, held_max)
+  let eff_read = self.effective_read_position(st, th, thread_read=Some(match summary_rec { Some(r) => r.read; None => None }))
   let summary_unread = match summary_rec {
     Some(r) => r.unread.unwrap_or(0)
     None => 0
@@ -425,10 +632,12 @@ pub fn ClientCore::prepare_chat_open_sync(
       let to = if latest - n < CHAT_PAGE { latest } else { n + CHAT_PAGE - 1 }
       let held_in_win = self.entry_window_numbers(st, th, from, to, false)
       let missing_in_win = held_in_win.length() < (to - from + 1)
-      if missing_in_win && online {
-        self.schedule_chat_open_range(st, th, from, to, weighted, Some(n), target_at_offset, false)
-      }
       let held_up_to_n = self.entry_window_numbers(st, th, from, n, false)
+      if missing_in_win && online {
+        slot.pending_range = Some((from, to, weighted))
+        self.schedule_chat_open_range(st, th, from, to, weighted, Some(n), target_at_offset, false,
+          read_parent=if held_up_to_n.length() == 0 { read_parent } else { None })
+      }
       if held_up_to_n.length() == 0 {
         if online || !has_span {
           self.sync_page_waiting_hook(st)
@@ -455,7 +664,7 @@ pub fn ClientCore::prepare_chat_open_sync(
         page.at = Some(n)
         page.at_offset = target_at_offset
         self.chat_pages.set(chat_page_key(st, th), page)
-        slot.opened = true
+        self.chat_open_sync.mark_slot_opened(slot)
         self.sync_page_waiting_hook(st)
         return None
       }
@@ -465,26 +674,32 @@ pub fn ClientCore::prepare_chat_open_sync(
 
   // Branch 2: Cold chat (`!has_span`, or retrying missing cold `summary` after partial fallback, `chat-reconnect.test.ts` `[1]-[4]`).
   if !has_span || (summary_rec.is_none() && slot.retry_attempt > 0 && !slot.cold_done) {
-    if known_chat && latest == 0 {
-      slot.opened = true
+    if summary_rec.is_some() && latest == 0 {
+      self.chat_open_sync.mark_slot_opened(slot)
       self.sync_page_waiting_hook(st)
       return None
     }
     if slot.cold_done {
-      slot.opened = true
+      self.chat_open_sync.mark_slot_opened(slot)
+      self.sync_page_waiting_hook(st)
+      return None
+    }
+    let has_outbox = !has_span && self.thread_has_outbox(st, th)
+    if has_outbox {
+      if online {
+        self.schedule_chat_open_cold(st, th, summary_rec.is_none(), read_parent)
+      } else {
+        slot.capped_offline = true
+        self.chat_open_sync.mark_slot_opened(slot)
+      }
       self.sync_page_waiting_hook(st)
       return None
     }
     if !online {
-      if known_chat {
-        slot.opened = true
-        self.sync_page_waiting_hook(st)
-        return None
-      }
       self.sync_page_waiting_hook(st)
       return Some(protocol::CoreEvent::Waiting(id))
     }
-    self.schedule_chat_open_cold(st, th, summary_rec.is_none())
+    self.schedule_chat_open_cold(st, th, summary_rec.is_none(), read_parent)
     self.sync_page_waiting_hook(st)
     return Some(protocol::CoreEvent::Waiting(id))
   }
@@ -493,7 +708,7 @@ pub fn ClientCore::prepare_chat_open_sync(
   let latest_from = if latest > CHAT_PAGE { latest - CHAT_PAGE + 1 } else { 1 }
   if span_max < latest_from && online {
     // >= 1 page behind while station is up: jump directly to latest page (`from=151&to=200`), then backfill gaps!
-    self.schedule_chat_open_range(st, th, latest_from, latest, weighted, None, None, true)
+    self.schedule_chat_open_range(st, th, latest_from, latest, weighted, None, None, true, read_parent=read_parent)
     self.sync_page_waiting_hook(st)
     return Some(protocol::CoreEvent::Waiting(id))
   }
@@ -501,7 +716,7 @@ pub fn ClientCore::prepare_chat_open_sync(
   if !online && span_max < latest {
     // Offline (or went offline while waiting): fall back immediately to held entries (`newer: true`).
     slot.cancel_retry()
-    slot.range_in_flight = None
+    slot.drop_range()
     slot.capped_offline = true
     let first_from = if span_max > CHAT_PAGE { span_max - CHAT_PAGE + 1 } else { 1 }
     let first_held = self.entry_window_numbers(st, th, first_from, span_max, false)
@@ -511,13 +726,13 @@ pub fn ClientCore::prepare_chat_open_sync(
     page.first = Some(first_n)
     page.last = Some(span_max)
     self.chat_pages.set(chat_page_key(st, th), page)
-    slot.opened = true
+    self.chat_open_sync.mark_slot_opened(slot)
     self.sync_page_waiting_hook(st)
     return None
   }
 
   // < 1 page behind (or caught up): open immediately on cached entries and issue 1 `after=` read if behind!
-  slot.opened = true
+  self.chat_open_sync.mark_slot_opened(slot)
   self.sync_page_waiting_hook(st)
   if online && span_max < latest {
     self.schedule_chat_open_after(st, th, span_max)
@@ -528,30 +743,37 @@ pub fn ClientCore::prepare_chat_open_sync(
 /// Retry any waiting or failed open-chat reads (and failed focused auto-reads) when `st`'s `/events` stream opens or resumes (`chat-reconnect.test.ts`).
 pub fn ClientCore::retry_open_chats_on_stream_open(self : ClientCore, st : String) -> Unit {
   self.clear_attend_failed_station(st)
-  let pref = st + "\u{01}"
-  let ks = self.chat_open_sync.slots.keys()
+  self.send_parked_reads(st)
+  let ks = match self.chat_open_sync.slots_by_station.get(st) {
+    Some(bucket) => bucket.keys()
+    None => return
+  }
+  let shown : Array[(Int, Int64)] = []
   for i in 0..<ks.length() {
-    if !ks[i].starts_with(pref) {
-      continue
-    }
     match self.chat_open_sync.slots.get(ks[i]) {
       Some(slot) => {
+        if slot.opened && !slot.capped_offline { shown.push((slot.thread, slot.slot_id)) }
         slot.cancel_retry()
         slot.retry_attempt = 0
         if !slot.opened {
-          // Force immediate retry on stream resume if no request is currently in flight!
-          if slot.cold_req == 0L && slot.range_in_flight.is_none() {
+          // Force immediate retry on stream resume if no request is currently in flight! (a range on its way or
+          // answered without: asked again by `chat_gaps_stream_opened` alone, once)
+          if slot.cold_req == 0L && slot.range_in_flight.is_none() && slot.gap_tried.is_none() {
             self.refresh_open_chat_subs(st, slot.thread)
           }
         } else if slot.capped_offline {
           self.refresh_open_chat_subs(st, slot.thread)
-        } else if slot.view_rendered {
-          self.attend_check_due_read(st, slot.thread, None, slot.view_shown_newest, slot.view_short, slot.view_tail)
+        } else {
+          if slot.view_rendered {
+            self.attend_check_due_read(st, slot.thread, None, slot.view_shown_newest, slot.view_short, slot.view_tail)
+          }
         }
       }
       None => ()
     }
   }
+  self.chat_gaps_stream_opened(st, connected=true)
+  for o in shown { self.chat_tail_catch_up(st, o.0, o.1) }
 }
 
 fn ClientCore::schedule_chat_open_retry(self : ClientCore, st : String, th : Int, slot_id : Int64) -> Unit {
@@ -612,7 +834,7 @@ fn ClientCore::chat_open_cold_stands(
 
 /// Cold-open fetch (`GET /threads/<th>/entries?limit=50` + optional `GET /threads/<th>`, via `POST /batch` unless
 /// `batch_refused` is active, falling back cleanly on `404 no route`, 1:1 with `chat-reconnect.test.ts` `[1]-[4]`).
-fn ClientCore::schedule_chat_open_cold(self : ClientCore, st : String, th : Int, need_summary : Bool) -> Unit {
+fn ClientCore::schedule_chat_open_cold(self : ClientCore, st : String, th : Int, need_summary : Bool, read_parent : Option[ChatOpenReadParent]) -> Unit {
   let slot = self.chat_open_slot_for(st, th)
   if slot.cold_req != 0L || slot.retry_fiber.is_some() {
     return
@@ -650,7 +872,7 @@ fn ClientCore::schedule_chat_open_cold(self : ClientCore, st : String, th : Int,
       cur.cancel_retry()
       cur.retry_attempt = 0
       cur.cold_done = true
-      cur.opened = true
+      self.chat_open_sync.mark_slot_opened(cur)
       self.sync_page_waiting_hook(st)
       self.refresh_open_chat_subs(st, th)
     } else if !auth_still_same {
@@ -665,7 +887,7 @@ fn ClientCore::schedule_chat_open_cold(self : ClientCore, st : String, th : Int,
   }
   if use_batch {
     let paths : Array[String] = if need_summary { [summary_p, entries_p] } else { [entries_p] }
-    self.run_chat_open_batch_k(st, th, ws, acct, gen, my_slot_id, my_req, paths, fn(outcome : ChatOpenBatchResult) -> Unit {
+    self.run_chat_open_batch_k(st, th, ws, acct, gen, my_slot_id, my_req, paths, read_parent, fn(outcome : ChatOpenBatchResult) -> Unit {
       match outcome {
         ChatOpenBatchResult::NoRoute => {
           if !self.chat_open_cold_stands(st, th, ws, acct, gen, my_slot_id, my_req) {
@@ -673,13 +895,13 @@ fn ClientCore::schedule_chat_open_cold(self : ClientCore, st : String, th : Int,
             return
           }
           link.batch_refused = Some(self.rt.now())
-          self.run_chat_open_direct_cold_k(st, th, ws, acct, gen, my_slot_id, my_req, need_summary, finish)
+          self.run_chat_open_direct_cold_k(st, th, ws, acct, gen, my_slot_id, my_req, need_summary, read_parent, finish)
         }
         ChatOpenBatchResult::Done(ok) => finish(ok)
       }
     })
   } else {
-    self.run_chat_open_direct_cold_k(st, th, ws, acct, gen, my_slot_id, my_req, need_summary, finish)
+    self.run_chat_open_direct_cold_k(st, th, ws, acct, gen, my_slot_id, my_req, need_summary, read_parent, finish)
   }
 }
 
@@ -698,9 +920,11 @@ fn ClientCore::run_chat_open_batch_k(
   slot_id : Int64,
   req_gen : Int64,
   paths : Array[String],
+  read_parent : Option[ChatOpenReadParent],
   k : (ChatOpenBatchResult) -> Unit,
 ) -> Unit {
-  let streams = match self.station_streams_of(st) {
+  let stands = fn() -> Bool { self.chat_open_cold_stands(st, th, ws, acct, gen, slot_id, req_gen) }
+  let streams = match self.station_streams_of(st, read_parent=read_parent, may=stands) {
     Some(s) => s
     None => {
       k(ChatOpenBatchResult::Done(false))
@@ -727,9 +951,6 @@ fn ClientCore::run_chat_open_batch_k(
   let bad : Array[Bool] = [false]
   let ended : Array[Bool] = [false]
   let reading : Array[Option[effect::Fiber[Unit]]] = [None]
-  let stands = fn() -> Bool {
-    self.chat_open_cold_stands(st, th, ws, acct, gen, slot_id, req_gen)
-  }
   let finish_once = fn(outcome : ChatOpenBatchResult) -> Unit {
     if ended[0] {
       return
@@ -749,6 +970,7 @@ fn ClientCore::run_chat_open_batch_k(
     }
     _ => ()
   }
+  let cut = self.revision_cut(st)
   let apply_item = fn(idx : Int, item_j : base_codec::Json) -> Unit {
     if idx < 0 || idx >= paths.length() || !stands() {
       bad[0] = true
@@ -768,7 +990,7 @@ fn ClientCore::run_chat_open_batch_k(
     let p = paths[idx]
     if p.contains("/entries") {
       match self.station_events(st) {
-        Some(ev) => match ev.apply_thread_entries(th, b_json, quiet=true) {
+        Some(ev) => match ev.apply_thread_entries(th, b_json, quiet=true, cut=cut) {
           sql::SqlResult::Ok(_) => {
             match base_codec::json_get(b_json, "last") {
               Some(base_codec::Json::Num(n, _)) => store::history_raise_last(self.db, st, th, n.to_int())
@@ -781,7 +1003,7 @@ fn ClientCore::run_chat_open_batch_k(
         None => bad[0] = true
       }
     } else {
-      if !self.put_station_thread_summary(st, th, b_json) { bad[0] = true }
+      if !self.put_station_thread_summary(st, th, b_json, cut=cut) { bad[0] = true }
     }
   }
   let fiber = self.rt.fork_quiet_named("chat-open-batch:" + st + ":" + th.to_string(), fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -959,6 +1181,7 @@ fn ClientCore::run_chat_open_direct_cold_k(
   slot_id : Int64,
   req_gen : Int64,
   need_summary : Bool,
+  read_parent : Option[ChatOpenReadParent],
   finish : (Bool) -> Unit,
 ) -> Unit {
   // Independent completion tracking for `summary` and `entries` (`P1-1`): `cold_req` stays active until BOTH legs
@@ -980,12 +1203,29 @@ fn ClientCore::run_chat_open_direct_cold_k(
       settle_now(entries_ok[0] && !bad[0])
     }
   }
+  // (both reads let go of as the chat goes: its `cold_req` no longer this one's first, `cancel_all`)
+  let handles : Array[RequestHandle] = []
+  let stands = fn() -> Bool { self.chat_open_cold_stands(st, th, ws, acct, gen, slot_id, req_gen) }
+  let keep = fn(h : RequestHandle) -> Unit {
+    if settled[0] || !stands() {
+      h.cancel()
+    } else if !h.is_over() {
+      handles.push(h)
+    }
+  }
   match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
     Some(s) if s.slot_id == slot_id && s.cold_req == req_gen => {
-      s.cold_cancel = Some(fn() -> Unit { settle_now(false) })
+      s.cold_cancel = Some(fn() -> Unit {
+        settle_now(false)
+        for h in handles {
+          h.cancel()
+        }
+        handles.clear()
+      })
     }
     _ => ()
   }
+  let summary_cut = self.revision_cut(st)
   if need_summary {
     let sent_sum = self.station_get_k(st, "/threads/" + th.to_string(), "chat-open-thread", fn(got : StationGot) -> Unit {
       if settled[0] {
@@ -996,7 +1236,7 @@ fn ClientCore::run_chat_open_direct_cold_k(
         return
       }
       match got {
-        StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => if !self.put_station_thread_summary(st, th, body) { bad[0] = true }
+        StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => if !self.put_station_thread_summary(st, th, body, cut=summary_cut) { bad[0] = true }
         StationGot::Answered(404, _) => ()
         _ => bad[0] = true
       }
@@ -1006,12 +1246,13 @@ fn ClientCore::run_chat_open_direct_cold_k(
       summary_done[0] = true
       bad[0] = true
       maybe_settle()
-    })
+    }, may=stands, bounded=true, on_request=Some(keep), read_parent=read_parent)
     if !sent_sum {
       summary_done[0] = true
       bad[0] = true
     }
   }
+  let cut = self.revision_cut(st)
   let sent_ent = self.station_get_k(st, entries_path(th, TRead::Latest), "chat-open-entries", fn(got : StationGot) -> Unit {
     if settled[0] {
       return
@@ -1023,7 +1264,7 @@ fn ClientCore::run_chat_open_direct_cold_k(
     match got {
       StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => {
         let applied = match self.station_events(st) {
-          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true) {
+          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true, cut=cut) {
             sql::SqlResult::Ok(_) => true
             sql::SqlResult::Err(_) => false
           }
@@ -1047,7 +1288,7 @@ fn ClientCore::run_chat_open_direct_cold_k(
     entries_done[0] = true
     entries_ok[0] = false
     maybe_settle()
-  })
+  }, may=stands, bounded=true, on_request=Some(keep), read_parent=read_parent)
   if !sent_ent {
     entries_done[0] = true
     entries_ok[0] = false
@@ -1067,6 +1308,7 @@ fn ClientCore::schedule_chat_open_range(
   _at : Option[Int],
   _at_offset : Option[Double],
   jump_to_latest : Bool,
+  read_parent : Option[ChatOpenReadParent] = None,
 ) -> Unit {
   let slot = self.chat_open_slot_for(st, th)
   match slot.range_in_flight {
@@ -1076,29 +1318,43 @@ fn ClientCore::schedule_chat_open_range(
   if slot.retry_fiber.is_some() {
     return
   }
+  // (the station answered this very range without any of it on this stream: not asked of it again till the stream
+  // opens again or the chat goes further, whoever asks)
+  let req_stream = self.station_stream_no(st)
+  if slot.gap_tried == Some((from, to, self.chat_latest(st, th), req_stream)) {
+    return
+  }
   let my_slot_id = slot.slot_id
   let my_req = self.alloc_chat_open_req_gen()
+  // (another range on its way: let go of first, its answer no longer asked for)
+  if slot.range_in_flight.is_some() {
+    slot.drop_range()
+  }
   slot.range_in_flight = Some((from, to, my_req))
   let acct = self.account_epoch
   let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
   let gen = self.auth.workspace_auth_gen(ws)
   let path = entries_path(th, TRead::Range(from, to, false))
-  let sent = self.station_get_k(st, path, "chat-open-range", fn(got : StationGot) -> Unit {
+  let mine = fn() -> Option[ChatOpenSlot] {
     if self.account_epoch != acct {
-      return
+      return None
     }
-    let cur = match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(s) if s.slot_id == my_slot_id => s
-      _ => return
+    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+      Some(s) if s.slot_id == my_slot_id => match s.range_in_flight {
+        Some((_, _, rg)) if rg == my_req => Some(s)
+        _ => None
+      }
+      _ => None
     }
-    let still_mine = match cur.range_in_flight {
-      Some((_, _, rg)) => rg == my_req
-      None => false
-    }
-    if !still_mine {
-      return
+  }
+  let cut = self.revision_cut(st)
+  let sent = self.station_get_k(st, path, "chat-open-range", fn(got : StationGot) -> Unit {
+    let cur = match mine() {
+      Some(s) => s
+      None => return
     }
     cur.range_in_flight = None
+    cur.range_cancel = None
     if self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) {
       if self.station_read_open(st) && !self.station_down(st) {
         self.refresh_open_chat_subs(st, th)
@@ -1107,9 +1363,13 @@ fn ClientCore::schedule_chat_open_range(
     }
     match got {
       StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => {
+        if self.station_events(st) is Some(ev) && ev.revisions.stale(th, cut) {
+          self.schedule_chat_open_range(st, th, from, to, weighted, _at, _at_offset, jump_to_latest, read_parent=read_parent)
+          return
+        }
         let held_before = self.entry_window_numbers(st, th, from, to, false).length()
         let applied = match self.station_events(st) {
-          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true) {
+          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true, cut=cut) {
             sql::SqlResult::Ok(_) => true
             sql::SqlResult::Err(_) => false
           }
@@ -1118,9 +1378,27 @@ fn ClientCore::schedule_chat_open_range(
         // An answer that brought none of the range changed nothing: the chat is not made again for it, so the same
         // range is not asked again at once (`channels.ts` `range` fails it as `incompleteReply`; `topics.ts` `chat`
         // brings it again only once its entries change). Asked again it would answer the same.
+        // (the unread range had whole only once all of it is held: a part of it come, the rest asked again)
+        match cur.pending_range {
+          Some((pf, pt, _)) if applied && self.entry_window_numbers(st, th, pf, pt, false).length() >= pt - pf + 1 => cur.pending_range = None
+          _ => ()
+        }
         if applied && self.entry_window_numbers(st, th, from, to, false).length() == held_before {
           cur.cancel_retry()
           cur.retry_attempt = 0
+          // (said on the stream it was asked on alone: one of a stream before blocks nothing on this one)
+          if req_stream == self.station_stream_no(st) {
+            cur.gap_tried = Some((from, to, self.chat_latest(st, th), req_stream))
+          }
+          if !cur.opened {
+            if !cur.cold_done {
+              self.schedule_chat_open_cold(st, th, false, read_parent)
+            } else {
+              cur.opened = true
+              self.sync_page_waiting_hook(st)
+              self.refresh_open_chat_subs(st, th)
+            }
+          }
           return
         }
         if applied {
@@ -1135,12 +1413,14 @@ fn ClientCore::schedule_chat_open_range(
             let page = ChatPage::new(weighted)
             page.first = Some(from)
             self.chat_pages.set(chat_page_key(st, th), page)
-            cur.opened = true
+            self.chat_open_sync.mark_slot_opened(cur)
             self.sync_page_waiting_hook(st)
             self.refresh_open_chat_subs(st, th)
             self.start_silent_older_backfill(st, th)
           } else {
-            // Unread jump (`at` is `Some(n)`): let `prepare_chat_open_sync` compute exact unbroken `[first..last]`!
+            // Unread jump (`at` is `Some(n)`): widen `p.first` backward when `[from..cur_first]` becomes contiguous;
+            // a window already open whose gap was mended reads on from what it shows.
+            self.chat_page_range_applied(st, th, from, to)
             self.refresh_open_chat_subs(st, th)
           }
         } else if !self.station_down(st) {
@@ -1158,20 +1438,33 @@ fn ClientCore::schedule_chat_open_range(
       }
     }
   }, on_drop=fn() -> Unit {
-    if self.account_epoch != acct {
-      return
-    }
-    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(cur) if cur.slot_id == my_slot_id => match cur.range_in_flight {
-        Some((_, _, rg)) if rg == my_req => cur.range_in_flight = None
-        _ => ()
+    match mine() {
+      Some(cur) => {
+        cur.range_in_flight = None
+        cur.range_cancel = None
+        if self.station_down(st) {
+          self.refresh_open_chat_subs(st, th)
+        } else if self.station_read_open(st) {
+          self.schedule_chat_open_retry(st, th, my_slot_id)
+        }
       }
-      _ => ()
+      None => ()
     }
-  })
+  }, may=fn() -> Bool { mine().is_some() }, bounded=true, read_parent=read_parent, on_request=Some(fn(h : RequestHandle) -> Unit {
+    match mine() {
+      Some(cur) if !h.is_over() => cur.range_cancel = Some(fn() -> Unit { h.cancel() })
+      _ => h.cancel()
+    }
+  }))
   if !sent {
     match slot.range_in_flight {
-      Some((_, _, rg)) if rg == my_req => slot.range_in_flight = None
+      Some((_, _, rg)) if rg == my_req => {
+        slot.range_in_flight = None
+        slot.range_cancel = None
+        if !self.station_down(st) && self.station_read_open(st) {
+          self.schedule_chat_open_retry(st, th, my_slot_id)
+        }
+      }
       _ => ()
     }
   }
@@ -1187,299 +1480,9 @@ fn ClientCore::start_silent_older_backfill(self : ClientCore, st : String, th : 
   if slot.backfill_req != 0L || self.station_down(st) {
     return
   }
-  let held = self.entry_window_numbers(st, th, 0, 2147483647, true)
-  let last = self.chat_latest(st, th)
-  let next_read = match fill_next(held, last, CHAT_PAGE) {
-    Some(r) => r
-    None => return
-  }
-  let my_slot_id = slot.slot_id
-  let my_req = self.alloc_chat_open_req_gen()
-  slot.backfill_req = my_req
-  let acct = self.account_epoch
+  let req = self.alloc_chat_open_req_gen()
+  slot.backfill_req = req
   let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
-  let gen = self.auth.workspace_auth_gen(ws)
-  let path = entries_path(th, next_read)
-  let sent = self.station_get_k(st, path, "chat-open-backfill", fn(got : StationGot) -> Unit {
-    if self.account_epoch != acct {
-      return
-    }
-    let cur = match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(s) if s.slot_id == my_slot_id => s
-      _ => return
-    }
-    if cur.backfill_req != my_req {
-      return
-    }
-    cur.backfill_req = 0L
-    if self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) {
-      return
-    }
-    match got {
-      StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => {
-        let came = present::hw_arr(body, "entries").length()
-        let ok = match self.station_events(st) {
-          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true) {
-            sql::SqlResult::Ok(_) => true
-            sql::SqlResult::Err(_) => false
-          }
-          None => false
-        }
-        if ok && came > 0 {
-          self.chat_page_reads.touched = true
-          self.start_silent_older_backfill(st, th)
-        }
-      }
-      _ => ()
-    }
-  }, on_drop=fn() -> Unit {
-    if self.account_epoch != acct {
-      return
-    }
-    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(cur) if cur.slot_id == my_slot_id && cur.backfill_req == my_req => cur.backfill_req = 0L
-      _ => ()
-    }
-  })
-  if !sent && slot.backfill_req == my_req {
-    slot.backfill_req = 0L
-  }
-}
-
-/// `< 1` page behind catch-up read (`GET /threads/<th>/entries?after=<span_max>&limit=50`, `visited-chat-open.test.ts` `[2]`).
-fn ClientCore::schedule_chat_open_after(self : ClientCore, st : String, th : Int, after_seq : Int) -> Unit {
-  let slot = self.chat_open_slot_for(st, th)
-  match slot.after_in_flight {
-    Some((a_seq, _)) if a_seq == after_seq => return
-    _ => ()
-  }
-  let my_slot_id = slot.slot_id
-  let my_req = self.alloc_chat_open_req_gen()
-  slot.after_in_flight = Some((after_seq, my_req))
-  let acct = self.account_epoch
-  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
-  let gen = self.auth.workspace_auth_gen(ws)
-  let path = entries_path(th, TRead::After(after_seq))
-  let sent = self.station_get_k(st, path, "chat-open-after", fn(got : StationGot) -> Unit {
-    if self.account_epoch != acct {
-      return
-    }
-    let cur = match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(s) if s.slot_id == my_slot_id => s
-      _ => return
-    }
-    let still_mine = match cur.after_in_flight {
-      Some((_, rg)) => rg == my_req
-      None => false
-    }
-    if !still_mine {
-      return
-    }
-    cur.after_in_flight = None
-    if self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) {
-      return
-    }
-    match got {
-      StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => {
-        let came = present::hw_arr(body, "entries").length()
-        let ok = match self.station_events(st) {
-          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true) {
-            sql::SqlResult::Ok(_) => true
-            sql::SqlResult::Err(_) => false
-          }
-          None => false
-        }
-        if ok {
-          match base_codec::json_get(body, "last") {
-            Some(base_codec::Json::Num(n, _)) => store::history_raise_last(self.db, st, th, n.to_int())
-            _ => ()
-          }
-          self.history_caught_up(st, th, false)
-          if came > 0 {
-            match self.chat_pages.get(chat_page_key(st, th)) {
-              Some(p) => if p.last.is_none() { p.entries = None }
-              None => ()
-            }
-            self.refresh_open_chat_subs(st, th)
-          }
-        }
-      }
-      _ => ()
-    }
-  }, on_drop=fn() -> Unit {
-    if self.account_epoch != acct {
-      return
-    }
-    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(cur) if cur.slot_id == my_slot_id => match cur.after_in_flight {
-        Some((_, rg)) if rg == my_req => cur.after_in_flight = None
-        _ => ()
-      }
-      _ => ()
-    }
-  })
-  if !sent {
-    match slot.after_in_flight {
-      Some((_, rg)) if rg == my_req => slot.after_in_flight = None
-      _ => ()
-    }
-  }
-}
-
-/// F2a: when opening a cached thread while `st` is catching up, schedule a focused `GET /threads/<th>` summary refresh
-/// + bounded `after=` continuation on `sy.lane` once per `catching.epoch` (`f2a-catching-priority.test.ts` `[1]`).
-fn ClientCore::maybe_prioritize_catching_thread(
-  self : ClientCore,
-  st : String,
-  th : Int,
-  slot : ChatOpenSlot,
-  catch_up_entries : Bool,
-) -> Unit {
-  let link = match self.history.links.get(st) {
-    Some(l) => l
-    None => return
-  }
-  let c = match link.catching {
-    Some(catching) => catching
-    None => return
-  }
-  if slot.f2a_boosted_epoch == c.epoch || c.boosted.get(th) == Some(true) {
-    return
-  }
-  let sy = match self.station_sync(st) {
-    Some(s) => s
-    None => return
-  }
-  slot.f2a_boosted_epoch = c.epoch
-  c.boosted.set(th, true)
-  let my_slot_id = slot.slot_id
-  let acct = self.account_epoch
-  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
-  let gen = self.auth.workspace_auth_gen(ws)
-  let slot_alive = fn() -> Bool {
-    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(cur) => cur.slot_id == my_slot_id
-      None => false
-    }
-  }
-  let lane_key = st + ":f2a:" + th.to_string()
-  let _ = self.rt.fork_quiet_named(lane_key, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    sy.lane.run_k(lane_key, effect::priority_focused(), fn(_preempt : effect::Preempt, tk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      if self.account_epoch != acct || self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) || !slot_alive() {
-        tk(effect::Exit::Succeeded(()))
-        return
-      }
-      let sent = self.station_get_k(st, "/threads/" + th.to_string(), "f2a-thread", fn(got : StationGot) -> Unit {
-        if self.account_epoch != acct || self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) || !slot_alive() {
-          tk(effect::Exit::Succeeded(()))
-          return
-        }
-        match got {
-          StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => {
-            let _ = self.put_station_thread_summary(st, th, body)
-            if catch_up_entries {
-              self.run_f2a_continuation_k(st, th, acct, my_slot_id, ws, gen, 0, fn() -> Unit {
-                if self.account_epoch == acct && self.auth.workspace_auth_gen(ws) == gen && self.station_read_open(st) && slot_alive() {
-                  self.refresh_open_chat_subs(st, th)
-                }
-                tk(effect::Exit::Succeeded(()))
-              })
-              return
-            }
-            self.refresh_open_chat_subs(st, th)
-            tk(effect::Exit::Succeeded(()))
-          }
-          _ => tk(effect::Exit::Succeeded(()))
-        }
-      }, on_drop=fn() -> Unit { tk(effect::Exit::Succeeded(())) })
-      if !sent {
-        tk(effect::Exit::Succeeded(()))
-      }
-    }, fn(_ex : effect::Exit[Unit]) -> Unit {
-      fk(effect::Exit::Succeeded(()))
-    })
-  })
-}
-
-fn ClientCore::run_f2a_continuation_k(
-  self : ClientCore,
-  st : String,
-  th : Int,
-  acct : Int64,
-  slot_id : Int64,
-  ws : String,
-  gen : Int,
-  pages_done : Int,
-  done : () -> Unit,
-) -> Unit {
-  let cur_slot = match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-    Some(s) if s.slot_id == slot_id => s
-    _ => {
-      done()
-      return
-    }
-  }
-  if pages_done >= 20 || self.account_epoch != acct || self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) {
-    done()
-    return
-  }
-  let held_max = self.held_entry_max_n(st, th)
-  let target_last = self.chat_latest(st, th)
-  if held_max <= 0 || held_max >= target_last {
-    self.history_caught_up(st, th, false)
-    done()
-    return
-  }
-  // Avoid duplicating an identical `after=` read already in flight from `schedule_chat_open_after`.
-  match cur_slot.after_in_flight {
-    Some((a_seq, _)) if a_seq == held_max => {
-      done()
-      return
-    }
-    _ => ()
-  }
-  let path = entries_path(th, TRead::After(held_max))
-  let sent = self.station_get_k(st, path, "f2a-entries", fn(got : StationGot) -> Unit {
-    if self.account_epoch != acct || self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) {
-      done()
-      return
-    }
-    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
-      Some(s) if s.slot_id == slot_id => ()
-      _ => {
-        done()
-        return
-      }
-    }
-    match got {
-      StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => {
-        let came = present::hw_arr(body, "entries").length()
-        let ok = match self.station_events(st) {
-          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true) {
-            sql::SqlResult::Ok(_) => true
-            sql::SqlResult::Err(_) => false
-          }
-          None => false
-        }
-        if ok && came > 0 {
-          match base_codec::json_get(body, "last") {
-            Some(base_codec::Json::Num(n, _)) => store::history_raise_last(self.db, st, th, n.to_int())
-            _ => ()
-          }
-          match self.chat_pages.get(chat_page_key(st, th)) {
-            Some(p) => if p.last.is_none() { p.entries = None }
-            None => ()
-          }
-          self.run_f2a_continuation_k(st, th, acct, slot_id, ws, gen, pages_done + 1, done)
-          return
-        }
-        self.history_caught_up(st, th, false)
-        done()
-      }
-      _ => done()
-    }
-  }, on_drop=fn() -> Unit { done() })
-  if !sent {
-    done()
-  }
+  let fence = (self.account_epoch, ws, self.auth.workspace_auth_gen(ws))
+  self.silent_older_step(st, th, slot, req, fence, self.entry_walk(st))
 }

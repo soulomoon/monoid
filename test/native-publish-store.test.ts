@@ -40,11 +40,13 @@ async function world(t: TestContext, stored: Set<string>) {
   // Cloudflare's API: each PUT logged with the size of what it sent, answered with an etag.
   const curlLog = join(dir, "curl.log");
   writeFileSync(join(binDir, "curl"), `#!/bin/sh
-file=""; url=""
+file=""; url=""; status=""
 while [ $# -gt 0 ]; do
-  case $1 in -T) file=$2; shift ;; https://*) url=$1 ;; esac
+  case $1 in -T) file=$2; shift ;; -w) status=$2; shift ;; https://*) url=$1 ;; esac
   shift
 done
+# (release-put.sh looking at what a name written once holds before it puts it: none of these is there)
+[ -z "$status" ] || { printf 404; exit 0; }
 echo "$url $(wc -c < "$file" | tr -d ' ')" >> ${JSON.stringify(curlLog)}
 printf '{"success":true,"result":{"etag":"00000000000000000000000000000000"}}'
 `);

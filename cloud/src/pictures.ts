@@ -4,7 +4,7 @@
 // address is refused, and what comes back is answered only when it is a picture (not SVG, which runs scripts) of up to
 // PICTURE_BYTES. Their addresses name each picture for good, so they are kept a day, here and by the browser.
 import { reply } from "./auth";
-import { relayedPicture } from "../../client/core-ts/src/picture-relay.ts";
+import { relayedPicture } from "../../shared/picture-relay.ts";
 
 /** How large a picture fetched for a page may be. */
 export const PICTURE_BYTES = 2 * 1024 * 1024;

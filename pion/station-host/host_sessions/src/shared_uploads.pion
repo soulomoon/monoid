@@ -1,0 +1,368 @@
+import "base_codec"
+import "host_http"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "nodepath"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// File work runs on the wait pool. Only the transaction on the sessions actor changes messages.
+pub struct SharedUploads {
+  pub home : String
+  pub deleted_set : String
+  pub signature : String
+  pub transfers : Array[station_store::UploadTransfer]
+}
+
+fn shared_changed() -> sql_db::SqlError { reject("The shared attachments changed. Check the chat and try again.") }
+
+fn shared_routes(replay : Option[station_store::CloudReplay]) -> Option[station_store::DeleteRoutes] {
+  match replay { Some(item) => Some(item.routes); None => host_upkeep::cloud_delete_routes() }
+}
+
+fn shared_home(routes : Option[station_store::DeleteRoutes]) -> String {
+  match routes { Some(r) => r.home; None => "" }
+}
+
+fn shared_dir(data : String, key : String, workspace : String) -> String {
+  if workspace == "" || data == "" { return "" }
+  let ws = nodepath::join("/", [workspace])
+  if ws.starts_with(data + "/sessions/") { return ws + "/uploads" }
+  if within_or_at(ws, data) { return "" }
+  data + "/session-uploads/" + session_upload_tag(key)
+}
+
+fn shared_identity(db : sql_db::Db, key : String, home : String) -> Result[String, sql_db::SqlError] {
+  match db.first("SELECT json_array(created_at,workspace,COALESCE(ws,NULLIF(?2,'')),conv) AS identity FROM sessions WHERE key=?1",
+    [base_codec::json_str(key),base_codec::json_str(home)])? {
+    Some(row) => Ok(text_column(row, "identity"))
+    None => Err(shared_changed())
+  }
+}
+
+let SHARED_OWNERS : String =
+"SELECT a.thread,s.workspace AS source,b.key,b.workspace," +
+"json_array(a.thread,b.key,b.workspace,b.created_at,(SELECT json_group_array(json_array(m.session,m.left_at,m.joined_at,v.created_at,v.workspace,COALESCE(v.ws,NULLIF(?3,''))) ORDER BY m.session) FROM thread_sessions m JOIN sessions v ON v.key=m.session WHERE m.thread=a.thread)) AS identity," +
+"(COALESCE(b.ws,NULLIF(?3,'')) IS COALESCE(s.ws,NULLIF(?3,''))) AS same_ws," +
+"(t.cloud_evicted_at IS NOT NULL OR s.cloud_evicted_at IS NOT NULL OR " +
+"(b.cloud_evicted_at IS NOT NULL AND (COALESCE(b.ws,NULLIF(?3,'')) IS COALESCE(s.ws,NULLIF(?3,''))))) AS cold " +
+"FROM thread_sessions a JOIN sessions s ON s.key=a.session JOIN threads t ON t.id=a.thread " +
+"JOIN sessions b ON b.key=COALESCE((SELECT u.session FROM thread_sessions u JOIN sessions v ON v.key=u.session " +
+"WHERE u.thread=a.thread AND u.session<>a.session AND COALESCE(v.ws,NULLIF(?3,'')) IS COALESCE(s.ws,NULLIF(?3,'')) " +
+"ORDER BY u.left_at IS NOT NULL,v.created_at,v.key LIMIT 1)," +
+"(SELECT u.session FROM thread_sessions u JOIN sessions v ON v.key=u.session " +
+"WHERE u.thread=a.thread AND u.session<>a.session AND COALESCE(v.ws,NULLIF(?3,'')) IS NOT COALESCE(s.ws,NULLIF(?3,'')) " +
+"AND (v.ws IS NULL OR (v.ws NOT LIKE 'handed:%' AND v.ws NOT LIKE 'coming:%' AND v.ws NOT LIKE 'retired:%')) " +
+"AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session=v.key) " +
+"ORDER BY v.created_at,v.key LIMIT 1)) WHERE a.session=?1 AND a.thread>?2 ORDER BY a.thread LIMIT 128"
+
+fn shared_state(db : sql_db::Db, data : String, key : String, home : String, cold : Bool) -> Result[Bool,sql_db::SqlError] {
+  let mut last = 0L
+  while true {
+    let page = db.all(SHARED_OWNERS, [base_codec::json_str(key),sql_db::int64_to_json(last),base_codec::json_str(home)])?
+    for row in page {
+      last = station_store::json_i64(sql_db::row_val(row,"thread")).unwrap_or(0L)
+      if shared_dir(data,key,text_column(row,"source")) != "" && (!cold || station_store::json_i64(sql_db::row_val(row,"cold")) == Some(1L)) { return Ok(true) }
+    }
+    if page.length() < 128 { break }
+  }
+  Ok(false)
+}
+
+// Both passes visit the same ordered membership and message rows. On the second pass any
+// difference aborts the write transaction, including updates already made on earlier pages.
+fn visit_shared(db : sql_db::Db, data : String, key : String, home : String, apply : Option[SharedUploads],
+  removed : Option[Map[String,Bool]] = None) -> Result[SharedUploads,sql_db::SqlError] {
+  let parts = [shared_identity(db,key,home)?]
+  let files : Array[station_store::UploadTransfer] = []
+  let targets : Map[String,String] = Map::new()
+  if let Some(plan) = apply {
+    for f in plan.transfers { targets.set(f.thread.to_string()+":"+f.from,f.to) }
+  }
+  let mut last = 0L
+  while true {
+    let owners = db.all(SHARED_OWNERS, [base_codec::json_str(key),sql_db::int64_to_json(last),base_codec::json_str(home)])?
+    for o in owners {
+      let id = sql_db::row_val(o,"thread")
+      last = station_store::json_i64(id).unwrap_or(0L)
+      let src = shared_dir(data,key,text_column(o,"source"))
+      if src == "" { continue }
+      let same = station_store::json_i64(sql_db::row_val(o,"same_ws")) == Some(1L)
+      if station_store::json_i64(sql_db::row_val(o,"cold")) == Some(1L) { return Err(reject("Restore the shared chat before deleting this session.")) }
+      parts.push(text_column(o,"identity"))
+      let owner = text_column(o,"key")
+      let dest = shared_dir(data,owner,text_column(o,"workspace"))
+      for table in ["entries","letters"] {
+        let mut after = -9007199254740991L
+        while true {
+          let rows = db.all("SELECT n,attachments FROM "+table+" WHERE thread=? AND n>? ORDER BY n LIMIT 500",[id,sql_db::int64_to_json(after)])?
+          for r in rows {
+            let n = sql_db::row_val(r,"n")
+            after = station_store::json_i64(n).unwrap_or(0L)
+            let raw = text_column(r,"attachments")
+            if raw == "" || raw == "[]" { continue }
+            let items = match base_codec::json_parse(raw) {
+              Ok(Arr(items)) => items
+              _ => { if same { return Err(shared_changed()) }; continue }
+            }
+            let mut found = false
+            for i in 0..<items.length() {
+              let item = items[i]
+              let from = match base_codec::json_get(item,"path") { Some(Str(p)) => p; _ => continue }
+              if from.contains("\x00") { continue }
+              let name = nodepath::basename("/",from)
+              if from != src + "/" + name || name == "" || name == "." || name == ".." { continue }
+              found = true
+              if !same {
+                if let Some(paths) = removed {
+                  if let Obj(fields) = item {
+                    let kept : Array[(String,base_codec::Json)] = []
+                    for field in fields { if field.0 != "inlinePreview" { kept.push(field) } }
+                    base_codec::json_obj_set(kept,"path",base_codec::json_str(""))
+                    items[i] = base_codec::json_obj(kept)
+                  }
+                  paths.set(from,true)
+                }
+                continue
+              }
+              if src == dest || dest == "" { return Err(shared_changed()) }
+              let token = last.to_string()+":"+from
+              if apply.is_some() {
+                let to = match targets.get(token) { Some(p) => p; None => return Err(shared_changed()) }
+                if let Obj(fields) = item { base_codec::json_obj_set(fields,"path",base_codec::json_str(to)) }
+              } else if !targets.contains(token) {
+                let nonce = match station_sys::random_hex(16) { Ok(v) => v; Err(_) => return Err(shared_changed()) }
+                let to = dest + "/" + nonce + "-" + (if name.length() <= 180 { name } else { "upload" })
+                targets.set(token,to)
+                files.push(station_store::UploadTransfer::{ thread:last, from:from, to:to, owner:owner })
+              }
+            }
+            if found {
+              parts.push(table+after.to_string())
+              parts.push(raw)
+              if apply.is_some() {
+                let changed = base_codec::json_stringify(base_codec::json_arr(items))
+                let updated = db.run("UPDATE "+table+" SET attachments=? WHERE thread=? AND n=? AND attachments=?",[base_codec::json_str(changed),id,n,base_codec::json_str(raw)])?
+                if updated != 1 { return Err(shared_changed()) }
+              }
+            }
+          }
+          if rows.length() < 500 { break }
+        }
+      }
+    }
+    if owners.length() < 128 { break }
+  }
+  let signature = encode_string_list(parts)
+  if let Some(plan) = apply { if plan.signature != signature { return Err(shared_changed()) } }
+  Ok(SharedUploads::{home:home,signature:signature,transfers:files,deleted_set:""})
+}
+
+fn rollback_shared(data : String, files : Array[station_store::UploadTransfer]) -> Unit {
+  let root = real_dir(data)
+  for f in files { let _ = station_sys::unlink_under_nofollow(root,f.to.slice(data.length()+1,f.to.length())) }
+}
+
+fn shared_room(data : String, path : String) -> Result[Option[String],sql_db::SqlError] {
+  let ws = del_dirname(del_dirname(path))
+  if !ws.starts_with(data+"/sessions/") { return Ok(None) }
+  let root = real_dir(data)
+  let sessions = root+"/sessions"
+  match room_of(data,ws) {
+    Some(room) if inside_dir(room,sessions) && room.slice(sessions.length()+1,room.length()).split("/").length()==2 &&
+    inside_dir(root+path.slice(data.length(),path.length()),room) &&
+    station_sys::lstat_raw(room).unwrap_or("").starts_with("dir|") => Ok(Some(room))
+    _ => Err(shared_changed())
+  }
+}
+
+fn unlock_shared(locks : Array[station_sys::FlockHandle]) -> Unit {
+  for lock in locks { let _ = lock.unlock() }
+}
+
+fn lock_shared(data : String, transfers : Array[station_store::UploadTransfer]) -> Result[Array[station_sys::FlockHandle],sql_db::SqlError] {
+  let rooms : Map[String,Bool] = Map::new()
+  for f in transfers {
+    for path in [f.from,f.to] {
+      if let Some(room) = shared_room(data,path)? { rooms.set(room,true) }
+    }
+  }
+  let paths = rooms.keys()
+  paths.sort()
+  let locks : Array[station_sys::FlockHandle] = []
+  for room in paths {
+    match station_sys::flock_try_nofollow(room+"/archive.lock",true) {
+      Acquired(lock) => locks.push(lock)
+      Busy => {
+        unlock_shared(locks)
+        return Err(reject("A shared attachment room is busy. Try again."))
+      }
+      Missing | Error => { unlock_shared(locks); return Err(shared_changed()) }
+    }
+  }
+  Ok(locks)
+}
+
+// A locally archived room keeps the old workspace in a tar file. Extract only
+// the referenced member. The caller holds the room lock.
+fn copy_packed_upload(data : String, from : String, dest : String) -> Bool {
+  let ws = del_dirname(del_dirname(from))
+  let room = match shared_room(data,from) { Ok(Some(dir)) => dir; _ => return false }
+  let root = real_dir(data)
+  if !room.starts_with(root+"/sessions/") || root+ws.slice(data.length(),ws.length()) != room+"/workspace" { return false }
+  let archive = room+"/workspace.tar.zst"
+  if station_sys::realpath(archive) != Some(archive) || station_sys::lstat_raw(from).is_some() { return false }
+  let tag = match station_sys::random_hex(16) { Ok(v) => v; Err(_) => return false }
+  let out = "workspace.tar.zst.reading-"+tag
+  let args = base_codec::json_stringify(base_codec::json_obj([
+    ("path",base_codec::json_str(archive)),
+    ("wanted",base_codec::json_arr([base_codec::json_str("uploads"),base_codec::json_str(nodepath::basename("/",from))])),
+    ("out",base_codec::json_str(room+"/"+out)),
+  ]))
+  let copied = match host_native::shell_run("tar.file",args,None,-1,0) {
+    Ok(_) => match station_sys::file_open_ro_under_nofollow(room,out) {
+      Ok(ro) => {
+        let result = stream_copy_handle_new(ro,root,dest)
+        let _ = ro.close()
+        result.is_ok()
+      }
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+  let _ = station_sys::unlink_under_nofollow(room,out)
+  copied
+}
+
+fn copy_shared(data : String, f : station_store::UploadTransfer) -> Bool {
+  let root = real_dir(data)
+  let dest = f.to.slice(data.length()+1,f.to.length())
+  if station_sys::ensure_dir_mode_under_nofollow(root,del_dirname(dest),448).is_err() { return false }
+  let ro = match station_sys::file_open_ro_under_nofollow(root,f.from.slice(data.length()+1,f.from.length())) {
+    Ok(file) => file
+    Err(_) => return copy_packed_upload(data,f.from,dest)
+  }
+  let result = stream_copy_handle_new(ro,root,dest)
+  let _ = ro.close()
+  result.is_ok()
+}
+
+fn prepare_shared(db : sql_db::Db, data : String, key : String, home : String, identity : String, replay : Option[station_store::CloudReplay], stop : host_runtime::CancelToken) -> Result[(SharedUploads,Array[station_sys::FlockHandle]),sql_db::SqlError] {
+  if let Some(item) = replay { if !replay_current(db,item) { return Err(shared_changed()) } }
+  if shared_home(shared_routes(replay)) != home || shared_identity(db,key,home)? != identity { return Err(shared_changed()) }
+  let deleted_set : Array[String] = []
+  if shared_state(db,data,key,home,true)? {
+    match host_upkeep::cloud_back_ask([],[key],true,stop,replay_key=if replay.is_some() { key } else { "" },deleted_set=deleted_set) {
+      Ok(_) => ()
+      Err(_) => return Err(reject("Restore the shared chat from its backup before deleting this session."))
+    }
+  }
+  if let Some(item) = replay { if !replay_current(db,item) { return Err(shared_changed()) } }
+  if shared_home(shared_routes(replay)) != home || shared_identity(db,key,home)? != identity { return Err(shared_changed()) }
+  if replay.is_some() && deleted_set.length()==1 {
+    return Ok((SharedUploads::{home:home,signature:identity,transfers:[],deleted_set:deleted_set[0]},[]))
+  }
+  let plan = visit_shared(db,data,key,home,None)?
+  let locks = lock_shared(data,plan.transfers)?
+  match copy_shared_plan(data,plan.transfers,stop) {
+    Ok(_) => Ok((plan,locks))
+    Err(e) => { unlock_shared(locks); Err(e) }
+  }
+}
+
+fn copy_shared_plan(data : String, transfers : Array[station_store::UploadTransfer], stop : host_runtime::CancelToken) -> Result[Unit,sql_db::SqlError] {
+  let copied : Array[station_store::UploadTransfer] = []
+  let stamps : Map[String,String] = Map::new()
+  for f in transfers {
+    let path = if station_sys::lstat_raw(f.from).is_some() { f.from } else { del_dirname(del_dirname(del_dirname(f.from)))+"/workspace.tar.zst" }
+    stamps.set(path,station_sys::lstat_raw(path).unwrap_or(""))
+    if host_runtime::cancelled(stop) || !copy_shared(data,f) {
+      rollback_shared(data,copied)
+      return Err(reject("Could not copy a shared attachment. The session was kept."))
+    }
+    copied.push(f)
+    stamps.set(f.to,station_sys::lstat_raw(f.to).unwrap_or(""))
+  }
+  for path in stamps.keys() {
+    if stamps[path] == "" || station_sys::lstat_raw(path) != Some(stamps[path]) {
+      rollback_shared(data,copied)
+      return Err(shared_changed())
+    }
+  }
+  Ok(())
+}
+
+pub struct SharedUploadJob {
+  pub data : String
+  pub key : String
+  pub home : String
+  pub identity : String
+  pub op : Int64
+  pub replay : Option[station_store::CloudReplay]
+  pub retention : Bool
+  pub box : host_runtime::Mailbox[Request]
+}
+
+pub struct SharedCommit {
+  pub job : SharedUploadJob
+  pub uploads : Mutex[SharedUploads]
+  pub claimed : AtomicInt
+  pub answer : Channel[Result[DeleteSessionCleanup,host_http::Reply]]
+}
+
+fn schedule_shared(pool : WaitPool, db : sql_db::Db, owner : TurnOwner, key : String, waiters : Array[CloseWaiter], retention : Bool, replay : Option[station_store::CloudReplay]) -> Bool {
+  let home = shared_home(shared_routes(replay))
+  if shared_state(db,owner.data,key,home,false) is Ok(false) { return false }
+  for waiter in waiters { owner.rooms.add_close_waiter(key,waiter) }
+  let op = owner.rooms.begin_delete_op(key)
+  let identity = shared_identity(db,key,home).unwrap_or("")
+  if identity == "" || !pool.submit(Job::ShareUploads(SharedUploadJob::{data:owner.data,key:key,home:home,identity:identity,op:op,replay:replay,retention:retention,box:owner.box})) {
+    finish_delete_session_done(owner,op,key,said(503,"The station is busy. Try again shortly."))
+  }
+  true
+}
+
+fn SharedUploadJob::finish(self : SharedUploadJob, rep : host_http::Reply) -> Unit {
+  if self.box.send(Request::DeleteSessionDone(self.op,self.key,rep)) { wake() }
+}
+
+fn SharedUploadJob::run(self : SharedUploadJob, stop : host_runtime::CancelToken) -> Unit {
+  let db = match sql_db::Db::attach(self.data+"/stillfail.db") {
+    Ok(d) => d
+    Err(e) => { self.finish(said(503,e.message)); return }
+  }
+  let prepared = prepare_shared(db,self.data,self.key,self.home,self.identity,self.replay,stop)
+  db.close()
+  let (uploads,locks) = match prepared {
+    Ok(p) => p
+    Err(e) => { self.finish(said(409,e.message)); return }
+  }
+  let answer = self.commit_shared(uploads,stop)
+  if !(answer is Some(Ok(_))) { rollback_shared(self.data,uploads.transfers) }
+  unlock_shared(locks)
+  match answer {
+    Some(Ok(cleanup)) => self.finish(delete_session_reply(cleanup.run_fs()))
+    Some(Err(rep)) => self.finish(rep)
+    None => ()
+  }
+}
+
+fn SharedUploadJob::commit_shared(self : SharedUploadJob, uploads : SharedUploads, stop : host_runtime::CancelToken) -> Option[Result[DeleteSessionCleanup,host_http::Reply]] {
+  if host_runtime::cancelled(stop) { return None }
+  let req = SharedCommit::{job:self,uploads:Mutex::new(uploads),claimed:AtomicInt::new(0),answer:Channel::new(1)}
+  if !self.box.try_send(Request::CommitShared(req)) {
+    return Some(Err(said(503,"The station is busy. Try again shortly.")))
+  }
+  wake()
+  // timer: the shutdown token must release the worker if the actor stops before taking the request.
+  while true {
+    match req.answer.recv_timeout(100L) {
+      Ok(Some(reply)) => return Some(reply)
+      Ok(None) => break
+      Err(_) => if host_runtime::cancelled(stop) && req.claimed.fetch_add(1) == 0 { break }
+    }
+  }
+  None
+}

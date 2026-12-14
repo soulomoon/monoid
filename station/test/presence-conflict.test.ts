@@ -194,6 +194,10 @@ test("changing cloud.state.origin disconnects the old presence socket and reconn
   state.update((s) => { s.origin = originB; });
   await until(() => fakeB.sockets.length === 1);
   assert.equal(fakeA.sockets.length, 1);
+  await Effect.runPromise(SubscriptionRef.set(up, false));
+  await until(() => fakeB.sockets[0]!.readyState === 3);
+  await time.adjust(CONFLICT_BACKOFF_MS);
+  assert.equal(fakeB.sockets.length, 1);
 });
 
 test("changing cloud.state.origin while presence is sleeping in backoff reconnects immediately", async (t) => {
@@ -217,7 +221,8 @@ test("changing cloud.state.origin while presence is sleeping in backoff reconnec
   const { spec } = makeControlPlane({ state, changes: Stream.never, key, up });
   const every = (_ms: number, _f: () => void) => () => {};
   const time = testClock();
-  const fiber = Effect.runFork(presenceTs.presence({ cloud: { state, changes: Stream.never }, key, up, spec, every }).pipe(Effect.provideService(Clock.Clock, time.clock)));
+  let attempts = 0;
+  const fiber = Effect.runFork(presenceTs.presence({ cloud: { state, changes: Stream.never }, key, up, spec: () => { attempts++; return spec(); }, every }).pipe(Effect.provideService(Clock.Clock, time.clock)));
   t.after(async () => {
     await Effect.runPromise(Fiber.interrupt(fiber));
     await time.close();
@@ -229,7 +234,121 @@ test("changing cloud.state.origin while presence is sleeping in backoff reconnec
   // Give the failed connect attempt a moment to enter Effect.sleep(backoff) on TestClock.
   await until(() => existsSync(join(data, "run", "presence.json")));
   assert.equal(fakeB.sockets.length, 0);
+  await time.asleep(1000, "failed connect");
+  await Effect.runPromise(SubscriptionRef.set(up, false));
+  assert.equal(attempts, 1);
+  await time.adjust(1000);
+  assert.equal(attempts, 1);
+  assert.equal(fakeB.sockets.length, 0);
+  await Effect.runPromise(SubscriptionRef.set(up, true));
+  await time.asleep(1000, "resumed after going down");
   // Switching origin must wake presence from backoff sleep immediately without advancing TestClock.
   state.update((s) => { s.origin = originB; });
   await until(() => fakeB.sockets.length === 1);
+});
+
+test("handover leaves the successor's presence intact even with writes queued", async (t) => {
+  const data = mkdtempSync(join(tmpdir(), "presence-handover-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  mkdirSync(join(data, "run"));
+  const path = join(data, "run", "presence.json");
+  let handedOver = false;
+  const write = presenceTs.presenceWriter(data, () => handedOver);
+  await write(true, null);
+  assert.equal(JSON.parse(readFileSync(path, "utf8")).online, true);
+  const queued = write(false, "replaced");
+  handedOver = true;
+  const next = JSON.stringify({ online: true, at: 42 });
+  writeFileSync(path, next);
+  await queued;
+  await write(false, "stopping");
+  assert.equal(readFileSync(path, "utf8"), next);
+});
+
+test("a handing-over plane closes its socket and leaves presence.json to the next process", async (t) => {
+  const fake = new FakeControlPlane({ provider: "stillfail" });
+  const origin = await fake.start();
+  const data = mkdtempSync(join(tmpdir(), "presence-handing-over-"));
+  const quiet = console.log;
+  console.log = () => {};
+  try {
+    await enroll(data, origin, "tok", "stillfail");
+  } finally {
+    console.log = quiet;
+  }
+  const state = new Cloud(data);
+  const key = loadKey(data);
+  const up = Effect.runSync(SubscriptionRef.make(true));
+  const plane = makeControlPlane({ state, changes: Stream.never, key, up });
+  const time = testClock();
+  const fiber = Effect.runFork(plane.presence.pipe(Effect.provideService(Clock.Clock, time.clock)));
+  t.after(async () => {
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    await time.close();
+    state.close();
+    await fake.close();
+    rmSync(data, { recursive: true, force: true });
+  });
+  const path = join(data, "run", "presence.json");
+  await until(() => fake.sockets.length === 1 && existsSync(path) && JSON.parse(readFileSync(path, "utf8")).online === true);
+  const next = JSON.stringify({ online: true, at: 42, error: null }) + "\n";
+  writeFileSync(path, next);
+  plane.retirePresence(true);
+  await until(() => fake.sockets[0]!.readyState === 3);
+  await time.adjust(CONFLICT_BACKOFF_MS);
+  assert.equal(fake.sockets.length, 1, "no socket again while handing over");
+  assert.equal(readFileSync(path, "utf8"), next);
+  assert.equal(SubscriptionRef.getUnsafe(up), true, "external up stays true while handing over");
+});
+
+test("retirePresence while sleeping in backoff prevents reconnects and keeps external up true", async (t) => {
+  const fakeA = new FakeControlPlane({ provider: "stillfail" });
+  const fakeB = new FakeControlPlane({ provider: "stillfail" });
+  const originA = await fakeA.start();
+  const originB = await fakeB.start();
+  const data = mkdtempSync(join(tmpdir(), "presence-retire-backoff-"));
+  const quiet = console.log;
+  console.log = () => {};
+  try {
+    await enroll(data, originA, "tok", "stillfail");
+  } finally {
+    console.log = quiet;
+  }
+  await fakeA.close();
+  const state = new Cloud(data);
+  const key = loadKey(data);
+  const up = Effect.runSync(SubscriptionRef.make(true));
+  const plane = makeControlPlane({ state, changes: Stream.never, key, up });
+  const time = testClock();
+  const fiber = Effect.runFork(plane.presence.pipe(Effect.provideService(Clock.Clock, time.clock)));
+  t.after(async () => {
+    await Effect.runPromise(Fiber.interrupt(fiber));
+    await time.close();
+    state.close();
+    await fakeB.close();
+    rmSync(data, { recursive: true, force: true });
+  });
+
+  await until(() => existsSync(join(data, "run", "presence.json")));
+  await time.asleep(1000, "failed connect");
+  const path = join(data, "run", "presence.json");
+  const next = JSON.stringify({ online: true, at: 42, error: null }) + "\n";
+  writeFileSync(path, next);
+  plane.retirePresence(true);
+  await time.adjust(CONFLICT_BACKOFF_MS);
+  state.update((s) => { s.origin = originB; });
+  for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(fakeB.sockets.length, 0, "no reconnect after retirePresence during backoff");
+  assert.equal(readFileSync(path, "utf8"), next);
+  assert.equal(SubscriptionRef.getUnsafe(up), true, "external up stays true after retirePresence");
+});
+
+test("the station retires its presence before it carries or stops anything (main.ts)", () => {
+  const main = readFileSync(join(import.meta.dirname, "../src/main.ts"), "utf8");
+  const handover = main.slice(main.indexOf('control.on("handover"'));
+  assert.ok(handover.indexOf("retire(true)") >= 0 && handover.indexOf("retire(true)") < handover.indexOf("carry()"), "handover retires before the carry");
+  const stop = main.slice(main.indexOf("function stop("));
+  assert.ok(stop.indexOf("retire(false)") >= 0 && stop.indexOf("retire(false)") < stop.indexOf("Fiber.interrupt(fiber)"), "stop retires before the interrupt");
+  assert.match(main, /retire = \(handover\) => plane\.retirePresence\(handover\);/);
+  assert.doesNotMatch(main, /SubscriptionRef\.set\(up,\s*false\)/);
 });

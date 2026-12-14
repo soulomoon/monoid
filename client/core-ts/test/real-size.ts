@@ -18,7 +18,7 @@ import { type Entry, entryHash, signedBytes as lockBytes } from "../src/lock.ts"
 import { hex, utf8 } from "../src/util.ts";
 import { TAG, boxPublic, encryptWith, itemContext, keyContext, sealWith, sign } from "../src/vault/crypto.ts";
 import { activity } from "../src/history.ts";
-import { PENDING_MOST, type Pending } from "../src/lock-pending.ts";
+import { FAILED_MOST, type Pending } from "../src/lock-pending.ts";
 import type { Topic } from "../src/protocol.ts";
 import { PAGE } from "../src/station/channel-kinds.ts";
 import { localDay } from "../src/views/usage.ts";
@@ -245,6 +245,12 @@ const CODEX_MODELS = ["gpt-6-astra", "gpt-6", "gpt-6-mini", "gpt-6-codex", "gpt-
 const DEVIN_MODELS = ["swe-1.6", "swe-1.6-fast", "claude-opus-5-5", "claude-sonnet-5", "gpt-6", "gpt-6-codex"];
 const DSH_MODELS = ["deepseek-v4", "deepseek-v4-1", "deepseek-v4-1-flash", "deepseek-v4-reasoner", "deepseek-v3.2"];
 const ROUTER_MODELS = ["anthropic/claude-opus-5-5", "openai/gpt-6", "google/gemini-4-pro", "google/gemini-4-flash", "moonshotai/kimi-k3", "z-ai/glm-5", "qwen/qwen4-coder", "x-ai/grok-5"];
+/// A large provider announces this many distinct IDs to a single account. Keep the stress case apart from unrelated
+/// real-size topics, which only ask their normal small profiles.
+export function largeModelCatalog(count = 334): string[] {
+  return Array.from({ length: count }, (_, i) => "catalog-vendor-" + (i % 17) + "/example-model-" + i + "-instruct");
+}
+
 const OPENCODE_MODELS = ["kimi-k3", "glm-5", "qwen4-coder", "minimax-m3"];
 const GROK_MODELS = ["grok-5", "grok-5-code"];
 const CURSOR_MODELS = ["composer-2", "claude-sonnet-5", "gpt-6"];
@@ -419,7 +425,14 @@ function connectsOf(station: number): J[] {
     group: { server: "3f9a1c0e7d2b4a6f8e1c3b5a7d9f2e4c6b8a0d1f3e5c7b9a2d4f6e8c0a1b8b0d", relays: ["https://relay-tokyo.group.example"], botName: "Claude", memberId: `m-${station}`, device: "7c1e9a3f5b2d4c6e8a0f1b3d5c7e9a2f4b6d8c0e1a3f5b7d9c2e4a6f8b0d1c3e", joining: false },
     connection: { state: "connected" }, createdBy: { id: pick(PEOPLE, station + 5).email, name: pick(PEOPLE, station + 5).name }, sessions: 4 + station, session: null,
   };
-  return station === 0 ? [slack(1), slack(2), slack(3), feishu, group] : station % 2 === 0 ? [slack(1), slack(2), slack(3), feishu] : [slack(1), slack(2), feishu];
+  const telegram: J = {
+    id: "c-telegram-1", name: "Telegram 助手", team: null, enabled: true, kind: "telegram", mode: "multi-session", requireMention: true, bind: { runtime: "claude", model: null, effort: null, profile: null },
+    slack: { appToken: "", botToken: "" },
+    telegram: { botId: "7012345678", username: "still_fail_bot", botName: "still.fail", hasToken: true, link: "https://t.me/still_fail_bot", users: [{ id: "555000111", name: "Alice", by: PEOPLE[0].email }] },
+    connection: { state: "connected" }, createdBy: { id: PEOPLE[0].email, name: PEOPLE[0].name }, sessions: 3 + station, session: null,
+  };
+  // Telegram sits on station 1, not 0: station 0's `station` topic has ~95 B left under the 32 KB bar, and a sixth connect row there tips it.
+  return station === 0 ? [slack(1), slack(2), slack(3), feishu, group] : station % 2 === 0 ? [slack(1), slack(2), slack(3), feishu] : station === 1 ? [slack(1), slack(2), feishu, telegram] : [slack(1), slack(2), feishu];
 }
 
 function decisionsOf(now: number, station: number, profiles: J[]): J {
@@ -468,6 +481,7 @@ export function overviewOf(now: number, station: number): J {
   return {
     viewer: { via: "mesh", email: PEOPLE[0].email, name: PEOPLE[0].name, sub: "s1", role: "owner", workspace: "ws", device: "d-phone-1" },
     connects: connectsOf(station),
+    telegramPairings: station === 1 ? [{ connect: "c-telegram-1", code: "K7M2QX9P", link: "https://t.me/still_fail_bot?start=K7M2QX9P", expiresAt: 1_700_000_600_000 }] : [],
     profiles,
     processes: Array.from({ length: running + 2 }, (_, i) => ({
       pgid: 41000 + station * 100 + i, startedAt: now - (i + 1) * 23 * MIN, runtime: i % 3 === 0 ? "codex" : "claude", label: pick(TITLES, station * 5 + i), rssMb: 180 + i * 37.5,
@@ -607,6 +621,9 @@ const keyOf = (station: number, i: number) => `k-${STATIONS[station]!.id}-${i}`;
 
 /// An agent's options card, as `chat_post` posts one.
 const optionsCard = (): J => ({ type: "options", options: [{ label: "可以，周六 9 点", detail: "按计划停写 4 分钟", recommended: true }, { label: "改到周日上午" }, { label: "先不做" }], assignee: PEOPLE[0].email });
+/// An agent's options card of a few short answers and nothing more said of them: answered in 待处理's row too
+/// (`decisions.quickOptions`).
+const quickCard = (): J => ({ type: "options", options: [{ label: "合并" }, { label: "先不合" }, { label: "合并并删分支", recommended: true }], assignee: PEOPLE[0].email });
 /// An agent's request for a vault item, as the station posts it (station/src/vault/secrets.ts: its scopes, then 拒绝).
 const vaultCard = (i: number): J => ({
   type: "options", options: [{ label: "允许这一次" }, { label: "允许一小时", recommended: true }, { label: "拒绝", detail: "通知 agent 已拒绝" }], assignee: PEOPLE[0].email,
@@ -659,17 +676,21 @@ function rowOf(now: number, station: number, i: number, archived = false): J {
           ? { project: "monoid", tags: ["bug"] }
           : i % 40 === 20
             ? { project: pick(["monoid", "invar", "farview", "board", "cue"], Math.floor(i / 40) + station) }
-            : i % 40 === 21
-              ? { project: "" }
-              : {}),
-    ...(i > 20 && i % 40 === 22 ? { tags: [pick(["bug", "feat", "perf", "docs"], Math.floor(i / 40) + station)] } : {}),
+            : !archived && i >= 20 && i % 12 === 10
+              ? { project: "board" }
+              : !archived && i >= 20 && i % 16 === 15
+                ? { project: pick(["invar", "farview", "cue"], Math.floor(i / 16) + station) }
+              : i % 40 === 21
+                ? { project: "" }
+                : {}),
+    ...((i === 77 && station === 0) || (i > 20 && !(i === 62 && station === 0) && i % 40 === 22) ? { tags: [pick(["bug", "feat", "perf", "docs"], Math.floor(i / 40) + station)] } : {}),
   };
   if (archived) row.archived = { at: at + DAY, by: "auto", alone: true };
   // (those whose agent asks a person wait on its card, every other one a vault item's request; the chat's its last)
   else if (i % 5 === 3 || (station === 0 && i === 0)) {
     const seq = station === 0 && i === 0 ? CHAT_MESSAGES : row.last.seq;
-    const text = i % 10 === 3 ? "需要你决定：周六上午 9 点做生产库迁移可以吗？" : "需要用 GitHub token 推送 PR，请批准。";
-    Object.assign(row, waiting(seq, key, text, at, i % 10 === 3 ? optionsCard() : vaultCard(i)));
+    const text = i % 20 === 13 ? "需要你决定：CI 绿了，要合并这个 PR 吗？" : i % 10 === 3 ? "需要你决定：周六上午 9 点做生产库迁移可以吗？" : "需要用 GitHub token 推送 PR，请批准。";
+    Object.assign(row, waiting(seq, key, text, at, i % 20 === 13 ? quickCard() : i % 10 === 3 ? optionsCard() : vaultCard(i)));
   }
   // (some shared with the owner's other workspace, as its station says it: read/views.ts `xshare`)
   if (!archived && i % 13 === 4) row.xshare = { to: [OTHER_WORKSPACE.id], write: false };
@@ -747,7 +768,7 @@ function entryOf(now: number, n: number): J {
   }
   const attached = n % 23 === 0;
   // (an agent's text places the picture it attached where it names it, placed.ts; now and then links an earlier chat)
-  const text = words(n) + (agent && attached ? `\n\n![](screenshot-${n}.png)` : "") + (agent && n % 50 === 10 ? `\n\n和[上次的讨论](https://still.fail/o/ws/maple/${keyOf(0, 12)})是同一个问题。` : "");
+  const text = words(n) + (agent && attached ? `\n\n![](screenshot-${n}.png)` : "") + (agent && n % 50 === 10 ? `\n\n和[上次的讨论](https://app.still.fail/o/ws/maple/${keyOf(0, 12)})是同一个问题。` : "");
   // (now and then an agent's options card, every third of them a vault item's request; the last message asks for one, waiting)
   const card = agent && (n === CHAT_MESSAGES || n % 60 === 20) ? (n === CHAT_MESSAGES || n % 180 === 20 ? vaultCard(n) : optionsCard()) : undefined;
   return {
@@ -763,6 +784,18 @@ function entryOf(now: number, n: number): J {
       ? { proposal: { id: "prop-rs-1", name: "monoid", note: "Core client and station runtime", refs: ["github.com/AFK-surf/monoid"], status: "pending" } }
       : {}),
   };
+}
+
+/// The same page with one placed HTML report in place of its agent's screenshot. Keep the original
+/// picture workload as the control, including its words and file count (topic-bytes.test.ts).
+export function withInlineReport(value: J, report?: { text: string; inline: boolean }): J {
+  const entries = value.entries.map((e: J) => {
+    if (e.n !== 276) return e;
+    const inlinePreview = report?.text ?? "<p>Results</p>";
+    const file = { name: "report.html", path: ".stillfail/uploads/276-report.html", size: Buffer.byteLength(inlinePreview), ...(report?.inline === false ? {} : { inlinePreview }) };
+    return { ...e, text: e.text.replace("![](screenshot-276.png)", "[Results 1](report.html)"), attachments: [file] };
+  });
+  return { ...value, entries };
 }
 
 /// The chat's thread as its station's page of the last `count` of its messages has it (older ones before, `first`).
@@ -794,6 +827,13 @@ function outlinedEntry(now: number, n: number, at = now - (OUTLINED_ENTRIES - n 
   if (k % 19 === 0) return { ...head, authorKind: "person", ...who, text: "", attachments: [{ name: `photo-${n}.jpg`, path: `.stillfail/uploads/${n}-photo.jpg`, size: 812_331 + n, width: 3024, height: 4032 }] };
   const text = k % 6 === 0 ? pick(SHORT, k) : k % 6 === 1 ? pick(MEDIUM, k) : k % 6 === 5 ? pick(LONG, k) : pick(LINES, k);
   return { ...head, authorKind: "person", ...who, text };
+}
+
+/// The same two corrected entries for the sync write and both Pion replays.
+export function outlinedRevision(base: number) {
+  const file = { name: "report.html", path: ".stillfail/uploads/report.html", size: 3, inlinePreview: "new" };
+  const entries = [1, OUTLINED_ENTRIES - 2].map((n) => ({ ...outlinedEntry(base, n), attachments: [file] }));
+  return { last: OUTLINED_ENTRIES, entries, revisedThrough: 2 };
 }
 
 /// What the device holds of the long chat (made at `now`): its entries by number.
@@ -1292,6 +1332,11 @@ export function lettersHeld(base: number, letters = LETTERS_COUNT, more: J[] = [
   return { entries: [...chatPage(base).entries, ...more], letters: lettersOf(base, letters), whole: true, thread: { ...threadOf(base, 0, 0), lettersLast: letters } };
 }
 
+/// What the chat's things are read of (`letters`' `things`): its entries, none of its letters.
+export function thingsHeld(base: number, more: J[] = []): J {
+  return { entries: [...chatPage(base).entries, ...more], letters: [], whole: true, thread: { ...threadOf(base, 0, 0), lettersLast: LETTERS_COUNT } };
+}
+
 /// Maple's screens as it tells them at `at` (its `screens` event): the chat's agent's browser tab moved to the PR's
 /// checks, the person looking at it gone.
 export function screensMoved(base: number, at: number): J {
@@ -1366,6 +1411,17 @@ export function overviewMoved(base: number, at: number, what: "decided" | "updat
   const ad = o.automaticDecisions;
   const made = { ...ad.recent[0], id: 9010, session: keyOf(0, 11), title: pick(TITLES, 11), at, label: "已完成", accepted: true, elapsedMs: 3100 };
   return { ...o, automaticDecisions: { ...ad, recent: [made, ...ad.recent.slice(0, -1)], policy: { ...ad.policy, checked: ad.policy.checked + 1 } } };
+}
+
+/// What Willow says of its Telegram connect as it moves: the code used by a second person, who is then listed among the
+/// connect's users, the code gone.
+export function telegramMoved(base: number): J {
+  const o = overviewOf(base, 1);
+  return {
+    ...o,
+    telegramPairings: [],
+    connects: o.connects.map((c: J) => (c.kind === "telegram" ? { ...c, telegram: { ...c.telegram, users: [...c.telegram.users, { id: "555000222", name: "Bob", by: PEOPLE[1].email }] } } : c)),
+  };
 }
 
 /// The person's presets as the device carries them (src/presets-kept.ts): Maple's two and one made on Willow, one of
@@ -1508,6 +1564,20 @@ export function records(now: number): [string, string, unknown][] {
     ["choice", "ws:ws:presetUsage", [{ id: "p-app", count: 5, last: now - 2 * HOUR }]],
     ["presetRecords", "ws", presetRecordsOf(now)],
     ["boardDrafts", "ws", boardDraftsOf(now)],
+    // The owner's Git commit identity (views/git-identity.ts): taken by the stations up, the one from before too old to keep it.
+    [
+      "gitIdentityPrefs",
+      "ws",
+      {
+        sub: "s1",
+        confirmed: { gitName: PEOPLE[0].name, gitEmail: PEOPLE[0].email, updatedAt: now - DAY },
+        pending: null,
+        owed: [],
+        met: STATIONS.slice(0, UP.length).map((s) => s.id),
+        held: STATIONS.slice(0, UP.length).map((s) => s.id),
+        outdated: STATIONS.slice(UP.length).map((s) => s.id),
+      },
+    ],
     ...UP.map((at, st): [string, string, unknown] => ["memberships", at, { workspaces: [{ workspace: "ws", workspaceName: "Acme", name: STATIONS[st]!.name, home: true }], canJoin: true }]),
     ["lock", "ws", lockOf(now)],
     ["lockPending", "ws", pendingOf(now)],
@@ -1542,33 +1612,32 @@ function presetsOf(now: number, station: number): J {
 /// (each a phone and a computer or two, a web page for some) and its stations, and when each device was last seen. Its
 /// entries are not signed (the lock's view folds them as they are). A lock that does not check out keeps no plain
 /// library (views/vault.ts `plainMode`): that is `PLAIN_WORKSPACE`'s, which has no lock.
-/// What this device signed in the workspace's lock that no station took yet (src/lock-pending.ts), as many as are kept:
-/// PENDING_MOST waiting (the bound on signing more) and as many failed (the bound on those kept), by the longest names.
+/// The maximum number of failed actions, with long names.
 function pendingOf(now: number): J {
   const at = Math.floor(now / 1000);
-  const item = (i: number, state: "waiting" | "failed") => {
+  const item = (i: number) => {
     const p = PEOPLE[i % PEOPLE.length]!;
     const name = `macos still.fail 桌面版 · ${p.name} 的 MacBook Pro`;
     const entry = { v: 1, ws: "ws", seq: 40, prev: `${i}`.padStart(64, "a"), at: at - i * 60, kind: "device.remove", body: { id: `dev-${p.sub}-mac` }, sig: { key: `sk-${PEOPLE[0].sub}-mac`, alg: "Ed25519", sig: "ab".repeat(64) } };
-    const failed = state === "failed" ? (i % 2 === 0 ? { what: name } : { why: "the entry disagrees with this station's lock (a fork)" }) : {};
+    const state = "failed" as const;
+    const failed = i % 2 === 0 ? { what: name } : { why: "the entry disagrees with this station's lock (a fork)" };
     return { id: `${state}${i}`.padEnd(64, "0"), entry, act: "removeDevice", name, at: now - i * 60_000, state, ...failed };
   };
-  return { items: [...Array.from({ length: PENDING_MOST }, (_, i) => item(i, "waiting")), ...Array.from({ length: PENDING_MOST }, (_, i) => item(i + PENDING_MOST, "failed"))] };
+  return { items: Array.from({ length: FAILED_MOST }, (_, i) => item(i + FAILED_MOST)) };
 }
 
-/// What this device signed in its person's own lock that no station of theirs took yet, as many as are kept (as
-/// `pendingOf`), each about a device none of the workspace's pending ones is about: the workspace's `lock` topic says
-/// them after its own (views/lock.ts `ownPendingRows`).
+/// The same number of failed personal actions on distinct devices, shown after the workspace's rows.
 export function ownPendingOf(now: number): Pending[] {
   const at = Math.floor(now / 1000);
-  const item = (i: number, state: "waiting" | "failed"): Pending => {
+  const item = (i: number): Pending => {
     const p = PEOPLE[i % PEOPLE.length]!;
     const name = `android still.fail 手机版 · ${p.name} 的 Pixel 9 Pro XL`;
     const entry = { v: 1 as const, ws: "person:s1", seq: 12, prev: `${i}`.padStart(64, "b"), at: at - i * 60, kind: "device.remove", body: { key: `ed25519:${`${i}`.padStart(64, "c")}` }, sig: { key: `ed25519:${"d".repeat(64)}`, alg: "Ed25519" as const, sig: "ab".repeat(64) } };
-    const failed = state === "failed" ? (i % 2 === 0 ? { what: name } : { why: "the entry disagrees with this station's lock (a fork)" }) : {};
+    const state = "failed" as const;
+    const failed = i % 2 === 0 ? { what: name } : { why: "the entry disagrees with this station's lock (a fork)" };
     return { id: `${state}${i}`.padEnd(64, "1"), entry, act: "removeDevice", name, at: now - i * 60_000, state, ...failed };
   };
-  return [...Array.from({ length: PENDING_MOST }, (_, i) => item(i, "waiting")), ...Array.from({ length: PENDING_MOST }, (_, i) => item(i + PENDING_MOST, "failed"))];
+  return Array.from({ length: FAILED_MOST }, (_, i) => item(i + FAILED_MOST));
 }
 
 function lockOf(now: number): J {
@@ -1720,7 +1789,7 @@ function lettersOf(now: number, count = LETTERS_COUNT): J[] {
   return Array.from({ length: count }, (_, k) => {
     const other = [12, 20, 33][k % 3]!;
     const title = pick(TITLES, other);
-    const link = `https://still.fail/o/ws/maple/${keyOf(0, other)}`;
+    const link = `https://app.still.fail/o/ws/maple/${keyOf(0, other)}`;
     const way = k % 2 === 0 ? "in" : "out";
     const body = words(k * 3 + 1);
     // (now and then one coming with a file, which its words place)
@@ -1802,7 +1871,9 @@ export function more(now: number): [Topic, unknown][] {
   for (const [st, at] of UP.entries()) out.push([{ topic: "presets", station: at }, presetsOf(now, st)]);
   out.push([{ topic: "workspaces" }, [{ account: { sub: "s1", email: PEOPLE[0].email }, workspaces: ACCOUNT_WORKSPACES, invitations: [], relay_url: RELAYS[0], loaded: true }]]);
   out.push([{ topic: "workspace", workspace: OTHER_WORKSPACE.id }, { id: OTHER_WORKSPACE.id, name: OTHER_WORKSPACE.name, role: "owner", stations: OTHER_STATIONS.map((s) => ({ ...s, last_seen: Math.trunc(now / 1000) - 9 })), members: [{ sub: "s1", email: PEOPLE[0].email, name: PEOPLE[0].name, role: "owner" }] }]);
-  out.push([{ topic: "letters", station: CHAT.station, thread: CHAT.thread }, { entries: chatPage(now).entries, letters: lettersOf(now), whole: true, thread: { ...threadOf(now, 0, 0), lettersLast: LETTERS_COUNT } }]);
+  out.push([{ topic: "letters", station: CHAT.station, thread: CHAT.thread, legacy: true }, { entries: chatPage(now).entries, letters: lettersOf(now), whole: true, thread: { ...threadOf(now, 0, 0), lettersLast: LETTERS_COUNT } }]);
+  // (what its things are read of: its entries alone, `letters`' `things`)
+  out.push([{ topic: "letters", station: CHAT.station, thread: CHAT.thread, things: true }, thingsHeld(now)]);
   out.push([{ topic: "net", station: CHAT.station }, netOf(now)]);
   for (const lines of JOB_LOG_LINES) out.push([{ topic: "jobLog", station: CHAT.station, job: JOB, lines }, jobLogOf(now, lines)]);
   out.push([{ topic: "drive", ...DRIVE }, driveOf(now)]);

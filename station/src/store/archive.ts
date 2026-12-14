@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import { type EntryRow, type Json, attachment, authorKind, quote, withChange, withFromBot, withLetter, withNoticeCode, withProposal } from "./rows.ts";
+import { type EntryRow, type Json, entryAttachment, authorKind, quote, withChange, withFromBot, withLetter, withNoticeCode, withProposal } from "./rows.ts";
 import { STATION_AUTHOR } from "./rows.ts";
 
 export const threadFile = (archiveDir: string, thread: number): string => join(archiveDir, "threads", `${thread}.jsonl.zst`);
@@ -23,7 +23,7 @@ export function entryJson(e: EntryRow): Record<string, Json> {
   if (e.agentIdentity !== undefined) v.agentIdentity = e.agentIdentity;
   Object.assign(v, {
     thread: e.thread, n: e.n, kind: e.kind, target: e.target, ts: e.ts, authorKind: e.authorKind, author: e.author,
-    text: e.text, attachments: e.attachments.map(attachment), quotes: e.quotes.map(quote), declared: e.declared,
+    text: e.text, attachments: e.attachments.map(entryAttachment(e.authorKind, e.kind, e.letter)), quotes: e.quotes.map(quote), declared: e.declared,
   });
   if (e.client !== null) v.client = e.client;
   if (e.profile !== null) v.profile = e.profile;
@@ -48,7 +48,7 @@ export function archivedEntry(e: Json): EntryRow {
   const some = (v: Json) => (v === undefined || v === null ? undefined : v);
   return {
     agentIdentity: some(e.agentIdentity), thread: e.thread, n: e.n, kind, target: e.target ?? null, ts: e.ts ?? null,
-    authorKind: authorKind(e.authorKind), author: e.author, text: e.text ?? null, attachments: (e.attachments ?? []).map(attachment),
+    authorKind: authorKind(e.authorKind), author: e.author, text: e.text ?? null, attachments: (e.attachments ?? []).map(entryAttachment(e.authorKind, e.kind, e.letter)),
     quotes: (e.quotes ?? []).map(quote), declared: e.declared ?? null, client: e.client ?? null, profile: e.profile ?? null, runtime: e.runtime ?? null,
     options: some(e.options), card: some(e.card), at: e.at,
     ...withLetter(e.letter), ...withChange(e.change), ...withNoticeCode(e.noticeCode), ...withProposal(e.proposal), ...withFromBot(e.fromBot),

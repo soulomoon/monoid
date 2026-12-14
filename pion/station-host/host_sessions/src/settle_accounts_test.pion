@@ -1,0 +1,222 @@
+import "base_codec"
+import "host_shim"
+import "station_store"
+import "station_sys"
+import "host_http"
+import "host_runtime"
+import "station_drivers"
+
+// The worker cannot reach its report until the actor takes Written. Use the
+// acknowledgement clock as the point at which the mailbox slot is free.
+fn settle_shared_case(label : String, reports : Bool, moved : Bool = false) -> Unit {
+  let dir = scratch("settle-shared-" + label)
+  let db = hr_open_db(dir)
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(8)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic(e) }
+  let engine = r2_test_engine(dir, admin)
+  let owner = wt_test_owner(dir)
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(1)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+  let inbox_r : Result[host_runtime::Mailbox[CodexTurn], String] = host_runtime::Mailbox::new(1)
+  let inbox = match inbox_r { Ok(m) => m; Err(e) => panic(e) }
+  let id = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "cc")
+  let adopted : Array[(String, String, String)] = if moved { [("a", "ta", "old-id")] } else { [] }
+  let acct = AccountRunner::new(inbox, host_runtime::CancelToken::new(), Channel::new(1), id=id, assigned=adopted)
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','a',1000),(2,'chat','CHAT','b',1000)").is_ok(), "threads")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at) VALUES('a','chat','CHAT/a','codex','cc','/tmp','ta',1,1000,1000),('b','chat','CHAT/b','codex','cc','/tmp','tb',1,1000,1000)").is_ok(), "sessions")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','chat',1000),(2,'b','chat',1000)").is_ok(), "members")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('ta','a',1,'message',1000),('tb','b',2,'message',1000)").is_ok(), "turns")
+  owner.active.set("a", hr_mk_running("ta", 1L, None))
+  owner.active.set("b", hr_mk_running("tb", 2L, None, opening=false))
+  let current = if moved { acct } else { acct.assign(owner, "a", "ta") }
+  owner.accounts.set("cc", current.assign(owner, "b", "tb"))
+  debug_assert(box.try_send(Request::Written("a", "ta")), "one outstanding acknowledgement")
+  if moved { debug_assert(db.exec("UPDATE sessions SET runtime='claude', profile='new' WHERE key='a'").is_ok(), "runtime changed for the next turn") }
+  let sent = [false]
+  let (handed, told) = settle_for_handover_at(None, engine, db, owner, box, fn() -> Int64 {
+    if reports && !sent[0] && host_runtime::cancelled(acct.leave) && !box.waiting() {
+      sent[0] = true
+      debug_assert(acct.handed.send("a\tta\t\"remote-a\"\nb\ttb\t\"remote-b\""), "the worker can leave")
+    }
+    2000L
+  }, wait_ms=0L)
+  debug_assert(handed.get("a") == Some("ta") && handed.get("b") == Some("tb"), "both written turns remain open")
+  debug_assert(hr_running_flag(db, "a") == 1 && hr_running_flag(db, "b") == 1, "no synthetic station stop")
+  debug_assert(told.get("a").unwrap_or("").starts_with(CODEX_LEFT_ON + id), "A kept on its runner")
+  debug_assert(told.get("b").unwrap_or("").starts_with(CODEX_LEFT_ON + id), "B kept on its runner")
+  if moved { debug_assert(told["a"] == CODEX_LEFT_ON + id + "\told-id", "preserve the actual host and remote turn") }
+  if reports {
+    debug_assert(told["a"] == CODEX_LEFT_ON + id + "\tremote-a" && told["b"] == CODEX_LEFT_ON + id + "\tremote-b", "consume the report as the slot opens")
+  }
+  db.close()
+}
+
+test "settle shared Codex: take a blocked worker's last write before waiting for its report" {
+  settle_shared_case("write", true)
+}
+
+test "settle shared Codex: an expired deadline leaves written turns to the next station" {
+  settle_shared_case("timeout", false)
+}
+
+test "settle shared Codex: an adopted turn keeps its host after the session changes runtime" {
+  settle_shared_case("moved", false, true)
+}
+
+test "settle shared Codex: a refilled mailbox cannot extend the deadline" {
+  let dir = scratch("settle-refill")
+  let owner = wt_test_owner(dir)
+  let made : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(2)
+  let box = match made { Ok(m) => m; Err(e) => panic(e) }
+  for _ in 0..<2 { debug_assert(box.try_send(Request::Written("a", "t")), "fill the mailbox") }
+  let taken = [0]
+  let _ = settle_runner_reports(owner, box, 0L, fn(_ : Request) -> Unit {
+    taken[0] = taken[0] + 1
+    if taken[0] < 8 { debug_assert(box.try_send(Request::Written("b", "u")), "refill the slot") }
+  })
+  debug_assert(taken[0] == 4 && box.waiting(), "one batch before checking reports and one final batch")
+}
+
+// A next-turn choice does not move a prompt already written to the old
+// account. Exercise both the worker report and the deadline fallback.
+fn settle_changed_runtime(mode : String) -> Unit {
+  let dir = scratch("settle-codex-" + mode)
+  let runners = station_drivers::runners_dir(dir, "/")
+  debug_assert(station_sys::mkdir_p(runners), "runners")
+  let id = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "cc") + ".17"
+  orp_seed_runner(runners, id, host_shim::pid())
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+  let engine = r2_test_engine(dir, owner.events)
+  debug_assert(db.exec("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','a',1000)").is_ok(), "thread")
+  debug_assert(db.exec("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,runtime_session_id,running,created_at,last_active_at) VALUES('a','chat','CHAT/a','codex','cc','/tmp','ta','original-thread',1,1000,1000)").is_ok(), "session")
+  debug_assert(db.exec("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'a','chat',1000)").is_ok(), "membership")
+  debug_assert(db.exec("INSERT INTO turns(id,session_key,thread,kind,started_at) VALUES('ta','a',1,'message',1000)").is_ok(), "turn")
+  let adopted : Array[(String, String, String)] = if mode == "second" { [("a", "ta", "remote")] } else { [] }
+  let acct = AccountRunner::{ ..arh_account(), id: id, assigned: adopted.to_imm() }
+  let k = if mode == "second" { codex_drain_key("cc", id) } else { "cc" }
+  owner.accounts.set(k, if mode == "second" { acct } else { acct.assign(owner, "a", "ta") })
+  owner.active.set("a", hr_mk_running("ta", 1L, None, opening=false))
+  if mode == "report" { debug_assert(acct.handed.send("a\tta\t\"remote\""), "worker report") }
+  debug_assert(station_store::ran_in(db, "a", "original-thread", Some("cc"), 1001L).is_ok(), "prior runtime")
+  debug_assert(station_store::set_session_runtime(db, "a", "claude", "next", true, None, None, None, None).is_ok(), "next turn")
+  if mode == "second" { debug_assert(db.exec("UPDATE sessions SET runtime_session_id=NULL WHERE key='a'").is_ok(), "thread selection cleared") }
+  let (handed, told) = settle_for_handover_at(None, engine, db, owner, owner.box, fn() -> Int64 { 2000L }, wait_ms=0L)
+  debug_assert(handed.get("a") == Some("ta") && hr_running_flag(db, "a") == 1, "written turn survives a runtime change")
+  let profiles : Map[String, String] = Map::new()
+  profiles.set(id, codex_account_profile(k))
+  let snaps = left_running(db, dir, 2000L, runner_keys(owner, told), handed, codex_profiles=profiles)
+  debug_assert(write_handover_file(dir + "/run", snaps).is_ok(), "snapshot")
+  let (claimed, why) = claim_handover_file(dir + "/run")
+  debug_assert(why.is_none() && claimed.turns.get("a") == Some("ta"), "same open turn")
+  reconcile_claimed_handover(db, claimed)
+  let wanted = codex_left_wanted(db, claimed.agents, live=[id], handed_turns=Some(claimed.turns), runtimes=claimed.runtimes).unwrap_or(Map::new())
+  debug_assert(wanted.contains(id), "honor the handed Codex host after a runtime change")
+  debug_assert(codex_left_wanted(db, Map::new()).unwrap_or(Map::new()).length() == 0, "do not infer a Codex runner for Claude")
+  let next = wt_test_owner(dir)
+  debug_assert(take_up_left_from(db, next, 30000L, 3000L, agents=claimed.agents, handed_turns=Some(claimed.turns), runtimes=claimed.runtimes).is_ok(), "take up")
+  let said = sched_j(next.left[id].agent)
+  debug_assert(field(said, "profile") == "cc" && base_codec::json_stringify(prop(said, "sessions")) == "[\"a\"]", "follow the old profile")
+  let remote = field(prop(said, "turnIds"), "a")
+  debug_assert(remote == (if mode == "fresh" { "" } else { "remote" }), "keep an acknowledged remote id")
+  let row = match db.first("SELECT * FROM sessions WHERE key='a'", []) { Ok(Some(r)) => r; _ => panic("missing session") }
+  let host = codex_host_row(db, row, field(said, "profile"), field(prop(said, "threadIds"), "a"))
+  debug_assert(text_column(host, "runtime") == "codex" && text_column(host, "profile") == "cc", "plan on the actual runtime and profile")
+  debug_assert(text_column(row, "runtime") == "claude" && text_column(row, "profile") == "next", "do not change the next turn")
+  let input = RunnerInput::{ ..warm_input(text_column(host, "runtime_session_id")), key: "a", turn: "ta" }
+  let state = arh_codex_state(input)
+  codex_follow(state, CodexRun::none(), CodexTurn::{ input: input, options: "", prompt: "", stop: input.stop, service_tier: "" }, remote)
+  debug_assert(state.turns["a"].thread_id == "original-thread" && state.turns["a"].turn_id == remote, "resume on the original thread")
+  claimed.settle()
+  engine.close()
+  db.close()
+  let _ = station_sys::unlink(runners + "/" + id + ".json")
+}
+
+test "Codex handover: a newly written turn outlives its next runtime choice at the deadline" {
+  settle_changed_runtime("fresh")
+}
+
+test "Codex handover: the worker's report wins over the new session runtime" {
+  settle_changed_runtime("report")
+}
+
+test "Codex handover: a second handover follows the original app-server" {
+  settle_changed_runtime("second")
+}
+
+test "Codex handover: keep the named thread when the new runtime cleared it, but discard a conflicting turn id" {
+  let db = hr_open_db(scratch("settle-cleared-thread"))
+  afb_seed_session(db, "a", "claude", "next", None)
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='a'").is_ok(), "running")
+  let id = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "cc")
+  let agents : Map[String, String] = Map::new()
+  agents.set("a", "{\"host\":{\"runner\":\"" + id + "\",\"profile\":\"cc\"},\"threadId\":\"old\",\"turnId\":\"remote\"}")
+  let turns : Map[String, String] = Map::new()
+  turns.set("a", "ta")
+  let runtimes : Map[String, (String, String)] = Map::new()
+  runtimes.set("a", ("ta", "codex"))
+  debug_assert(!codex_left_wanted(db, agents).unwrap_or(Map::new()).contains(id), "a runner name alone cannot override the next runtime")
+  let wanted = codex_left_wanted(db, agents, handed_turns=Some(turns), runtimes~).unwrap_or(Map::new())
+  debug_assert(field(prop(wanted[id], "turnIds"), "a") == "remote", "keep the Codex turn id")
+  let row = match db.first("SELECT * FROM sessions WHERE key='a'", []) { Ok(Some(r)) => r; _ => panic("missing session") }
+  let host = codex_host_row(db, row, "cc", field(prop(wanted[id], "threadIds"), "a"))
+  debug_assert(text_column(host, "runtime_session_id") == "old", "the thread named with the turn")
+  debug_assert(db.exec("UPDATE sessions SET runtime_session_id='changed' WHERE key='a'").is_ok(), "different thread")
+  let changed = codex_left_wanted(db, agents, handed_turns=Some(turns), runtimes~).unwrap_or(Map::new())
+  debug_assert(field(prop(changed[id], "turnIds"), "a") == "", "do not steer an unrelated thread")
+  db.close()
+}
+
+test "settle shared Codex: late worker keeps stopping turn as CODEX_LEFT_PENDING while skipping switching and clearing" {
+  let owner = wt_test_owner(scratch("settle-late-stopping"))
+  let id = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "cc") + ".9"
+  let assigned : Array[(String, String, String)] = [
+    ("s-stop", "t-stop", "r-stop"),
+    ("s-switch", "t-switch", "r-switch"),
+    ("s-clear", "t-clear", "r-clear"),
+    ("s-norm", "t-norm", "r-norm"),
+  ]
+  owner.accounts.set("cc", AccountRunner::{ ..arh_account(), id: id, assigned: assigned.to_imm() })
+  owner.active.set("s-stop", Running::{ ..hr_mk_running("t-stop", 1L, None, opening=false), profile: "cc" })
+  owner.active.set("s-switch", Running::{ ..hr_mk_running("t-switch", 2L, None, opening=false), profile: "cc" })
+  owner.active.set("s-clear", Running::{ ..hr_mk_running("t-clear", 3L, None, opening=false), profile: "cc" })
+  owner.active.set("s-norm", Running::{ ..hr_mk_running("t-norm", 4L, None, opening=false), profile: "cc" })
+  owner.stopping.set("s-stop", "t-stop")
+  owner.switching.set("s-switch", "t-switch")
+  owner.clearing.set("s-clear", ("t-clear", false))
+  let pending : Map[String, Bool] = Map::new()
+  pending.set("cc", true)
+  let left : Map[String, Bool] = Map::new()
+  let told : Map[String, String] = Map::new()
+  keep_unreported_codex(owner, pending, left, told)
+  debug_assert(left.contains("s-stop"), "stopping turn must be kept fail-open on late worker")
+  debug_assert(told.get("s-stop") == Some(CODEX_LEFT_PENDING + id + "\tr-stop"), "stopping turn tagged CODEX_LEFT_PENDING")
+  debug_assert(left.contains("s-norm"), "normal turn kept")
+  debug_assert(told.get("s-norm") == Some(CODEX_LEFT_ON + id + "\tr-norm"), "normal turn tagged CODEX_LEFT_ON")
+  debug_assert(!left.contains("s-switch") && !told.contains("s-switch"), "switching turn still skipped")
+  debug_assert(!left.contains("s-clear") && !told.contains("s-clear"), "clearing turn still skipped")
+}
+
+test "Codex handover: top-level agent.profile fallback selects matching profile when host.profile is absent" {
+  let db = hr_open_db(scratch("codex-top-profile"))
+  afb_seed_session(db, "a", "claude", "next", None)
+  debug_assert(db.exec("UPDATE sessions SET running=1 WHERE key='a'").is_ok(), "running")
+  let id = station_drivers::runner_id(station_drivers::RuntimeKind::Codex, "cc")
+  let turns : Map[String, String] = Map::new()
+  turns.set("a", "ta")
+  let runtimes : Map[String, (String, String)] = Map::new()
+  runtimes.set("a", ("ta", "codex"))
+  // Node snapshot with top-level profile only (no host.profile)
+  let agents_top : Map[String, String] = Map::new()
+  agents_top.set("a", "{\"host\":{\"runner\":\"" + id + "\"},\"profile\":\"cc\",\"threadId\":\"old\",\"turnId\":\"remote\"}")
+  let wanted = codex_left_wanted(db, agents_top, handed_turns=Some(turns), runtimes~).unwrap_or(Map::new())
+  debug_assert(wanted.contains(id), "runner id present")
+  debug_assert(field(wanted[id], "profile") == "cc", "top-level profile fallback picked cc, got " + field(wanted[id], "profile"))
+  // When host.profile is present, it takes precedence over top-level profile
+  let agents_both : Map[String, String] = Map::new()
+  agents_both.set("a", "{\"host\":{\"runner\":\"" + id + "\",\"profile\":\"cc\"},\"profile\":\"other\",\"threadId\":\"old\",\"turnId\":\"remote\"}")
+  let wanted_both = codex_left_wanted(db, agents_both, handed_turns=Some(turns), runtimes~).unwrap_or(Map::new())
+  debug_assert(field(wanted_both[id], "profile") == "cc", "host.profile takes precedence over top-level profile")
+  db.close()
+}

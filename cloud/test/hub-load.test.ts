@@ -411,3 +411,25 @@ test("Hub report ingress verifies ML-DSA-87 Hub identity, binds aud/htu/bsh, and
   assert.equal((await post(signLoad(keyA2, bodyExpired, { now: nowExpired }), bodyExpired)).status, 503);
   hubAFailing = false;
 });
+
+test("A report writes its own minute's row once, its gauges and its share of the interval together", async (t) => {
+  const h = await harness();
+  t.after(() => h.close());
+  const db = await h.object("RELAY_LOAD", "primary") as LoadObject & { hubSlotWrites(load: HubLoad): Promise<number> };
+  const start = hubSlot(h.now()) - 600;
+  // The first report of a pod: its minute's gauges alone.
+  assert.equal(await db.hubSlotWrites(loadOf("once", start + 10, { active_stations: 4, active_clients: 2, active_streams: 1 })), 1);
+  // Within the same minute: one write of that minute, its share and its gauges.
+  assert.equal(await db.hubSlotWrites(loadOf("once", start + 40, { bytes_out: 300, active_stations: 5, active_clients: 3, active_streams: 2 })), 1);
+  // Across into the next minute: the minute before (its share) and its own (share and gauges), once each.
+  assert.equal(await db.hubSlotWrites(loadOf("once", start + 70, { bytes_out: 600, active_stations: 6, active_clients: 4, active_streams: 3 })), 2);
+  // Ending exactly on a minute: the loop stops short of it, so its gauges are written alone.
+  assert.equal(await db.hubSlotWrites(loadOf("once", start + 120, { bytes_out: 900, active_stations: 7, active_clients: 5, active_streams: 4 })), 2);
+  const rows = await (db as unknown as { sqlRows(q: string, ...a: unknown[]): Promise<Record<string, number>[]> })
+    .sqlRows("SELECT slot - ? AS slot, dt, bytes_out, active_stations, active_clients, active_streams FROM hub_slots WHERE pod = 'once' ORDER BY slot", start);
+  assert.deepEqual(rows.map((r) => ({ ...r })), [
+    { slot: 0, dt: 50, bytes_out: 500, active_stations: 5, active_clients: 3, active_streams: 2 },
+    { slot: 60, dt: 60, bytes_out: 400, active_stations: 6, active_clients: 4, active_streams: 3 },
+    { slot: 120, dt: 0, bytes_out: 0, active_stations: 7, active_clients: 5, active_streams: 4 },
+  ]);
+});

@@ -7,14 +7,17 @@ import { applyKeyed, type AnyOp } from "../src/collections.ts";
 import { CoreError } from "../src/error.ts";
 import { holdLanguage } from "../src/i18n.ts";
 import { Output } from "../src/output.ts";
+import { subscriptionWire } from "../src/inline-preview-wire.ts";
 import type { Topic } from "../src/protocol.ts";
 import { Runner } from "../src/runtime.ts";
 import { COALESCE_MS, EVICT_AFTER_MS, KEPT_PER_CLIENT, OPENINGS_IN_ROW, Store, type Source, type Value } from "../src/store.ts";
-import { spent, spentClock } from "../src/spent.ts";
-import { observe } from "../src/reactive.ts";
+import { spent, spentClock, sqliteTotalBy, sqlTimed, sqlTotals, threadCpuBy, timed, turnBegin, turnEnd, turnSql, turnSqliteUs, turnTop } from "../src/spent.ts";
+import { minute } from "../src/clock.ts";
+import { observe, signal } from "../src/reactive.ts";
 import { FakeHost, flush } from "../src/testing.ts";
 import { token, version } from "../src/digest.ts";
 import { work } from "../src/work.ts";
+import { Wakes, WakingHost } from "../src/wake.ts";
 import { topicDebug } from "../src/protocol.ts";
 
 holdLanguage();
@@ -393,12 +396,12 @@ test("a_topic_of_words_typed_let_go_of_is_made_again_only_as_it_is_asked_again",
   await pass(COALESCE_MS * 2);
   source.take();
   host.takeEmitted();
-  // a chat changed: what reads every chat is made again, the words shown and those let go of last too, but not those
-  // let go of before
+  // a chat changed: only the active subscription (`Mon`) and `chats` recompute; idle `chatSearch` topics (including
+  // the last let-go `Mo`, lazyWhenIdle) stay deferred until subscribed again
   for (const q of ["", "M", "Mo", "Mon"]) store.invalidate(typed(q));
   store.invalidate(chats);
   await pass(COALESCE_MS * 2);
-  assert.deepEqual(source.take().sort(), [`compute ${topicDebug(chats)}`, `compute ${topicDebug(typed("Mo"))}`, `compute ${topicDebug(typed("Mon"))}`].sort());
+  assert.deepEqual(source.take().sort(), [`compute ${topicDebug(chats)}`, `compute ${topicDebug(typed("Mon"))}`].sort());
   host.takeEmitted();
   // asked again, it is made then, and what it is now goes out
   source.computed = { ok: { items: ["found"] } };
@@ -440,15 +443,12 @@ test("stationSearch_wordsKind_tracks_each_station_independently_and_skips_stale_
   source.take();
   host.takeEmitted();
 
-  // Invalidate all three while idle: st1("ab") and st2("x") recompute; older st1("a") does not.
+  // Invalidate all three while idle: all idle ASKED_BY_WORDS topics stay skipped until subscribed again.
   store.invalidate(st1("a"));
   store.invalidate(st1("ab"));
   store.invalidate(st2("x"));
   await pass(COALESCE_MS * 2);
-  assert.deepEqual(
-    source.take().sort(),
-    [`compute ${topicDebug(st1("ab"))}`, `compute ${topicDebug(st2("x"))}`].sort(),
-  );
+  assert.deepEqual(source.take(), []);
 
   // Re-subscribing older st1("a") recomputes it on demand and emits the fresh value.
   source.computed = { ok: { items: ["hit-a"] } };
@@ -659,6 +659,24 @@ test("a_change_not_gone_out_as_an_unsubscribe_that_keeps_comes_is_not_in_its_ver
     [1, { id: 11, same: true }],
     [1, value(11, { n: 2 })],
   ]);
+});
+
+test("home_s_status_and_doing_let_go_of_keeping_them_are_answered_same_as_they_are_asked_again", async () => {
+  const { host, store, pass } = setup();
+  for (const topic of [{ topic: "status", workspace: "ws" }, { topic: "doing" }] as Topic[]) {
+    store.subscribe(1, 10, topic);
+    store.set(topic, { ok: { n: 1 } });
+    await pass(COALESCE_MS * 2);
+    host.takeEmitted();
+    store.unsubscribe(1, 10, true);
+    const [[, { v }]] = host.takeEmitted() as [number, { v: string | null }][];
+    assert.equal(typeof v, "string", topic.topic);
+    store.subscribe(1, 11, topic, false, undefined, v as string);
+    await pass(COALESCE_MS * 2);
+    assert.deepEqual(host.takeEmitted(), [[1, { id: 11, same: true }]], topic.topic);
+    store.unsubscribe(1, 11);
+    host.takeEmitted();
+  }
 });
 
 test("a_subscription_asked_with_the_version_it_holds_is_answered_same_where_the_value_is_that_one", async () => {
@@ -1877,4 +1895,320 @@ test("hidden_watched_topic_released_before_inView_delivers_fresh_value_on_resubs
   await pass(COALESCE_MS * 2);
   assert.deepEqual(host.takeEmitted(), [[1, value(3, { n: 3 })]]);
   watcher2.drop();
+});
+
+test("runner_shutdown_detaches_store_and_output_observers", async () => {
+  const subsOf = (s: { subs: { nextSub?: unknown } | undefined }): number => {
+    let n = 0;
+    for (let l = s.subs; l !== undefined; l = l.nextSub as { nextSub?: unknown } | undefined) n++;
+    return n;
+  };
+  const minuteBefore = subsOf(minute);
+  const { host, store, pass } = setup();
+  let externalDetached = false;
+  const external = signal(1, () => {
+    externalDetached = true;
+  });
+  let computes = 0;
+  const topic: Topic = { topic: "page" };
+  store.setSource({
+    start() {},
+    stop() {},
+    compute() {
+      computes++;
+      const n = external.get();
+      return { ok: { title: `c-${n}`, lastActiveAt: host.nowMs() - 2 * 60_000 } };
+    },
+  });
+  store.subscribe(1, 1, topic);
+  store.invalidate(topic);
+  await pass(COALESCE_MS * 2);
+  assert.equal(computes, 1);
+  assert.equal(external.hasSubscribers(), true, "derived topic subscribes to external signal");
+  assert.ok(subsOf(minute) > minuteBefore, "shaped output subscribes to shared clock minute signal");
+
+  store.runner.shutdown();
+  await flush();
+  assert.equal(external.hasSubscribers(), false, "runner.shutdown detaches topic reactive observer");
+  assert.equal(externalDetached, true, "external signal onIdle fires on runner.shutdown");
+  assert.equal(subsOf(minute), minuteBefore, "runner.shutdown detaches Output clock observer");
+
+  // Mutating the external signal after shutdown must not re-run compute.
+  external.set(2);
+  await flush();
+  assert.equal(computes, 1);
+});
+
+test("a_turn_that_held_the_core_says_its_holder_and_the_statements_of_the_most_steps", () => {
+  // (`core.held`, 1:1 with pion/client-core core_runtime's held.pion: one at once, then at most one a minute)
+  const host = new FakeHost();
+  const spans: { name: string; attrs: Record<string, unknown> }[] = [];
+  const tracer = { root: (name: string) => { const s = { name, attrs: {} as Record<string, unknown> }; spans.push(s); return { set: (k: string, v: unknown) => void (s.attrs[k] = v), end: () => {} }; } };
+  const turns: number[] = [];
+  const meters: boolean[] = [];
+  const top = [{ fp: "0123456789abcdef", text: "SELECT k FROM t WHERE k = ?", calls: 3, steps: 90, us: 120 }];
+  Object.assign(host, {
+    sqlTurn: (ms: number) => (turns.push(ms), { top, lost: false }),
+    sqlMeter: (take: boolean) => (meters.push(take), { entries: [{ ...top[0], stepsMax: 30, fullscan: 0, sorts: 0, autoindex: 0, misses: 0, usMax: 50, preempted: 0, hist: [] }], other: {} }),
+  });
+  // (through the host the core runs on: what it asks of the host goes through `WakingHost`, core.ts `make`)
+  const store = new Store(new WakingHost(host, new Wakes()) as never, new Runner(host.time.clock), tracer as never);
+  let named = 0;
+  const holder = () => (named++, "call:cache.usage");
+  // a turn shorter asks nothing of the host and names nothing
+  let t0 = host.monotonicMs();
+  store.heldTurn(holder, t0);
+  assert.equal(named, 0);
+  assert.deepEqual(turns, []);
+  // one that held it: told at once
+  host.advance(150);
+  store.heldTurn(holder, t0);
+  assert.equal(spans.length, 1);
+  assert.equal(spans[0]!.name, "core.held");
+  assert.equal(spans[0]!.attrs["stillfail.holder"], "call:cache.usage");
+  assert.equal(spans[0]!.attrs["stillfail.held_ms"], 150);
+  assert.deepEqual(JSON.parse(spans[0]!.attrs["stillfail.sql.turn"] as string), top);
+  assert.deepEqual(JSON.parse(spans[0]!.attrs["stillfail.sql.window"] as string), top);
+  assert.deepEqual(turns, [150]);
+  assert.deepEqual(meters, [true]);
+  // the next within a minute counted, not told
+  t0 = host.monotonicMs();
+  host.advance(200);
+  store.heldTurn(holder, t0);
+  assert.equal(spans.length, 1);
+});
+
+test("a_turn_that_held_the_core_says_where_its_time_went_its_parts_and_its_statements", () => {
+  // (`core.held`'s steps, statements and their ms, 1:1 with pion/client-core core_runtime's held.pion)
+  const host = new FakeHost();
+  spentClock(() => host.monotonicMs());
+  // (what the host ran so far: each statement asked below takes 4 ms of SQLite)
+  let sqliteUs = 500_000;
+  sqliteTotalBy(() => sqliteUs);
+  const spans: { name: string; attrs: Record<string, unknown> }[] = [];
+  const tracer = { root: (name: string) => { const s = { name, attrs: {} as Record<string, unknown> }; spans.push(s); return { set: (k: string, v: unknown) => void (s.attrs[k] = v), end: () => {} }; } };
+  Object.assign(host, { sqlTurn: () => ({ top: [], lost: false }), sqlMeter: () => ({ entries: [], other: {} }) });
+  const store = new Store(new WakingHost(host, new Wakes()) as never, new Runner(host.time.clock), tracer as never);
+  // a turn drawn out: a part with one inside it, another twice, statements asked of the host
+  const writes0 = sqlTotals.writeCalls;
+  turnBegin();
+  const t0 = host.monotonicMs();
+  timed("chats.rows", () => {
+    host.advance(10);
+    timed("chat.links", () => host.advance(20));
+  });
+  timed("chat.draw", () => host.advance(80));
+  timed("chat.draw", () => host.advance(40));
+  for (let i = 0; i < 3; i++) sqlTimed(() => (host.advance(10), (sqliteUs += 4000)), i === 0);
+  host.advance(5);
+  store.heldTurn(() => "call:cache.usage", t0);
+  turnEnd();
+  assert.equal(spans.length, 1);
+  const a = spans[0]!.attrs;
+  assert.equal(a["stillfail.held_ms"], 185);
+  // (chats.rows by its own time: the 20 ms of chat.links inside it are chat.links' alone)
+  assert.deepEqual(JSON.parse(a["stillfail.steps"] as string), [{ step: "chat.draw", ms: 120 }, { step: "chat.links", ms: 20 }, { step: "chats.rows", ms: 10 }, { step: "rest", ms: 35 }]);
+  assert.equal(a["stillfail.sql.calls"], 3);
+  assert.equal(a["stillfail.sql.ms"], 30);
+  assert.equal(a["stillfail.sql.sqlite_ms"], 12);
+  // (the statements only ever grow, the writes apart: here one of the three)
+  assert.equal(sqlTotals.writeCalls - writes0, 1);
+  // parts past the five longest are said as `other`
+  turnBegin();
+  for (let i = 1; i <= 7; i++) timed(`p${i}`, () => host.advance(i * 10));
+  assert.deepEqual(turnTop(310, 5), [{ step: "p7", ms: 70 }, { step: "p6", ms: 60 }, { step: "p5", ms: 50 }, { step: "p4", ms: 40 }, { step: "p3", ms: 30 }, { step: "other", ms: 30 }, { step: "rest", ms: 30 }]);
+  turnEnd();
+  // the next turn counts from nothing, and one that asked no statement says no SQLite time
+  turnBegin();
+  assert.deepEqual(turnTop(0, 5), []);
+  assert.equal(turnSql().calls, 0);
+  assert.equal(turnSqliteUs(), null);
+  turnEnd();
+  // outside a turn (background work between turns) nothing is kept and the host is never asked
+  let asked = 0;
+  sqliteTotalBy(() => (asked++, 0));
+  for (let i = 0; i < 1000; i++) {
+    timed("reply.parse", () => host.advance(1));
+    sqlTimed(() => host.advance(1), true);
+  }
+  assert.equal(asked, 0);
+  turnBegin();
+  assert.deepEqual(turnTop(0, 5), []);
+  // a part under a millisecond is no top one
+  timed("tiny", () => host.advance(0.5));
+  timed("big", () => host.advance(3));
+  assert.deepEqual(turnTop(5, 5), [{ step: "big", ms: 3 }, { step: "rest", ms: 1 }]);
+  turnEnd();
+  sqliteTotalBy(() => null);
+});
+
+test("a_held_turn_says_its_thread_cpu_time_when_known_and_omits_it_when_unavailable", () => {
+  const host = new FakeHost();
+  spentClock(() => host.monotonicMs());
+  let cpuUs: number | null = 100_000;
+  threadCpuBy(() => cpuUs);
+  const spans: { name: string; attrs: Record<string, unknown> }[] = [];
+  const tracer = { root: (name: string) => { const s = { name, attrs: {} as Record<string, unknown> }; spans.push(s); return { set: (k: string, v: unknown) => void (s.attrs[k] = v), end: () => {} }; } };
+  Object.assign(host, { sqlTurn: () => ({ top: [], lost: false }), sqlMeter: () => ({ entries: [], other: {} }) });
+  const store = new Store(new WakingHost(host, new Wakes()) as never, new Runner(host.time.clock), tracer as never);
+  try {
+    // (1) known CPU: 200 ms wall / 15 ms CPU suspended turn
+    turnBegin();
+    let t0 = host.monotonicMs();
+    host.advance(200);
+    cpuUs! += 15_000;
+    store.heldTurn(() => "wake", t0);
+    turnEnd();
+    assert.equal(spans.length, 1);
+    assert.equal(spans[0]!.attrs["stillfail.held_ms"], 200);
+    assert.equal(spans[0]!.attrs["stillfail.cpu_ms"], 15);
+    assert.equal(spans[0]!.attrs["stillfail.rounds_cpu_ms"], 15);
+    // multi-round accumulation within the next minute window
+    turnBegin();
+    t0 = host.monotonicMs();
+    host.advance(120);
+    cpuUs! += 10_600;
+    store.heldTurn(() => "wake", t0);
+    turnEnd();
+    assert.equal(spans.length, 1);
+    host.advance(60_000);
+    turnBegin();
+    t0 = host.monotonicMs();
+    host.advance(250);
+    cpuUs! += 14_600;
+    store.heldTurn(() => "call:chat", t0);
+    turnEnd();
+    assert.equal(spans.length, 2);
+    assert.equal(spans[1]!.attrs["stillfail.rounds"], 2);
+    assert.equal(spans[1]!.attrs["stillfail.cpu_ms"], 15);
+    assert.equal(spans[1]!.attrs["stillfail.rounds_cpu_ms"], 25);
+    // (2) unknown CPU (null): omit both cpu_ms and rounds_cpu_ms
+    cpuUs = null;
+    host.advance(60_000);
+    turnBegin();
+    t0 = host.monotonicMs();
+    host.advance(180);
+    store.heldTurn(() => "wake", t0);
+    turnEnd();
+    assert.equal(spans.length, 3);
+    assert.equal("stillfail.cpu_ms" in spans[2]!.attrs, false);
+    assert.equal("stillfail.rounds_cpu_ms" in spans[2]!.attrs, false);
+  } finally {
+    threadCpuBy(() => null);
+  }
+});
+
+test("flushSubscribed takes one snapshot of first values and updates for the caller and leaves the pump running", async () => {
+  const { host, store, pass } = setup();
+  const topic = (station: string): Topic => ({ topic: "overview", station });
+  store.subscribe(1, 1, topic("ws/a"));
+  store.set(topic("ws/a"), { ok: 1 });
+  await pass(COALESCE_MS * 2);
+  host.takeEmitted();
+  store.set(topic("ws/a"), { ok: 2 });
+  store.subscribe(1, 2, topic("ws/b"));
+  store.set(topic("ws/b"), { ok: 3 });
+  store.subscribe(2, 3, topic("ws/c"));
+  store.set(topic("ws/c"), { ok: 4 });
+  store.subscribe(1, 4, topic("other/d"));
+  store.set(topic("other/d"), { ok: 5 });
+  store.flushSubscribed(1, (t) => t.station !== "other/d");
+  assert.deepEqual(host.takeEmitted(), [[1, value(2, 3)], [1, value(1, 2)]]);
+  await pass(COALESCE_MS * 2);
+  assert.deepEqual(host.takeEmitted(), [[2, value(3, 4)], [1, value(4, 5)]]);
+});
+
+test("inline preview travels with chat, including cached, from, same and kept frames", async () => {
+  const { host, store, pass } = setup();
+  const chat = { topic: "chat", station: "ws/st", thread: 1, compact: true, limit: 10 };
+  const page = { messages: [{ seq: 1, text: "hello" }], inlinePreviews: { "/a.mbui": "雪🌙", "/b.htm": "<p>" } };
+  const wire = { messages: page.messages, inlinePreviews: { "/a.mbui": [0, 7], "/b.htm": [7, 3] } };
+  const bytes = new TextEncoder().encode("雪🌙<p>");
+  store.subscribe(1, 1, chat, true);
+  store.subscribe(2, 1, chat, true);
+  store.set(chat, { ok: page });
+  await pass(COALESCE_MS * 2);
+  assert.deepEqual(host.takeEmitted(), [1, 2].map((c) => [c, { id: 1, value: wire, bytes }]));
+  assert.deepEqual(store.get(chat), page);
+  store.subscribe(3, 1, chat, true);
+  assert.deepEqual(host.takeEmitted(), [[3, { id: 1, value: wire, bytes }]]);
+  store.unsubscribe(3, 1);
+  store.unsubscribe(2, 1, true);
+  const [[, { v }]] = host.takeEmitted() as [number, { v: string }][];
+  store.subscribe(2, 2, chat, true, undefined, v);
+  assert.deepEqual(host.takeEmitted(), [[2, { id: 2, same: true }]]);
+  store.unsubscribe(2, 2, true);
+  const [[, { v: kept }]] = host.takeEmitted() as [number, { v: string }][];
+  const more = { ...chat, limit: 20 };
+  const next = { ...page, inlinePreviews: { "/a.mbui": "新" } };
+  const change = {
+    delta: [{ path: ["inlinePreviews", "/a.mbui"], set: [0, 3] }, { path: ["inlinePreviews", "/b.htm"], remove: true }],
+    bytes: new TextEncoder().encode("新"),
+  };
+  store.subscribe(1, 2, more, true, 1);
+  store.set(more, { ok: next });
+  await pass(COALESCE_MS * 2);
+  assert.deepEqual(host.takeEmitted(), [[1, { id: 2, from: 1, ...change }]]);
+  store.set(chat, { ok: next });
+  await pass(COALESCE_MS * 2);
+  assert.deepEqual(host.takeEmitted(), [[1, { id: 1, ...change }]]);
+  store.subscribe(2, 3, chat, true, undefined, kept);
+  assert.deepEqual(host.takeEmitted(), [[2, { id: 3, kept: true, ...change }]]);
+  store.set(chat, { ok: { ...next, messages: [...next.messages, { seq: 2, text: "hello again" }] } });
+  await pass(COALESCE_MS * 2);
+  const emitted = host.takeEmitted();
+  assert.equal(emitted.length, 2);
+  for (const [, msg] of emitted) assert.ok("delta" in msg && !msg.bytes && !JSON.stringify(msg).includes("inlinePreviews"));
+});
+
+test("inline preview keeps the chat generation through a deferred handshake and replay after failure", async () => {
+  const { host, store, pass } = setup();
+  const chat = { topic: "chat", station: "ws/st", thread: 1 };
+  for (const client of [1, 2, 3]) {
+    store.registerClient(client, 7, false, false);
+    store.subscribe(client, 1, chat, true);
+  }
+  store.set(chat, { ok: { inlinePreviews: { "/a.mbui": "雪🌙" } } });
+  await pass(COALESCE_MS * 2);
+  assert.deepEqual(host.takeEmitted(), []);
+  store.updateClientConn(2, 8);
+  store.failClientAuth(3, "failed");
+  store.registerClient(3, 9, false, false);
+  for (const client of [1, 2, 3]) {
+    store.markClientAuthReady(client);
+    const frames = host.takeEmitted();
+    assert.ok("auth" in frames[0]![1]);
+    assert.equal(frames.length, client === 2 ? 1 : 2);
+    if (client !== 2) assert.deepEqual(frames[1], [client, {
+      id: 1, value: { inlinePreviews: { "/a.mbui": [0, 7] } }, bytes: new TextEncoder().encode("雪🌙"),
+      conn: client === 1 ? 7 : 9, authGen: store.authGen.authGenOf(chat),
+    }]);
+  }
+});
+
+test("inline preview bounds the whole event, leaving messages and unrelated topics alone", () => {
+  const chat = { topic: "chat" };
+  const text = '{"text":"雪"}\n'.repeat(1024);
+  const page = { messages: [{ seq: 1, text: "hello" }], inlinePreviews: { "/a.mbui": text } };
+  const msg = { id: 1, value: page };
+  assert.equal(subscriptionWire({ topic: "chatRow" }, msg), msg);
+  const packed = subscriptionWire(chat, msg);
+  assert.ok("value" in packed);
+  const { bytes, ...head } = packed;
+  assert.equal(bytes?.length, Buffer.byteLength(text));
+  assert.deepEqual(JSON.parse(JSON.stringify(head)), { id: 1, value: { messages: page.messages, inlinePreviews: { "/a.mbui": [0, bytes!.length] } } });
+  assert.ok(Buffer.byteLength(JSON.stringify(head)) < 32768);
+  const delta = subscriptionWire(chat, { id: 1, delta: [
+    { path: [], set: page }, { path: ["inlinePreviews"], set: { "/b.html": "x".repeat(4096), "/c.htm": "🌙" } },
+    { path: ["inlinePreviews", "/d.htm"], set: "\ud800" },
+  ] });
+  assert.ok("delta" in delta);
+  const { bytes: payload, ...ops } = delta;
+  assert.deepEqual(payload, new TextEncoder().encode(text + "🌙"));
+  assert.deepEqual(JSON.parse(JSON.stringify(ops.delta)), [
+    { path: [], set: JSON.parse(JSON.stringify(head.value)) }, { path: ["inlinePreviews"], set: { "/c.htm": [bytes!.length, 4] } },
+    { path: ["inlinePreviews", "/d.htm"], remove: true },
+  ]);
+  assert.ok(Buffer.byteLength(JSON.stringify(ops)) < 4096);
+  assert.deepEqual(subscriptionWire(chat, { id: 1, value: { inlinePreviews: { a: "\0", ['"'.repeat(512)]: "no", b: 42, c: "x".repeat(16385) } } }), { id: 1, value: {} });
 });

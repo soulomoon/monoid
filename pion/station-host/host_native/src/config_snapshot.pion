@@ -1,0 +1,197 @@
+import "station_sys"
+import "base_codec"
+import "station_cloud"
+
+extern "C" fn host_file_fingerprint(path : Ptr, buf : Ptr, cap : Int, stable_only : Int) -> Int
+
+// Nanosecond-resolution regular-file fingerprint: Ok(Some(fp)) for a regular file, Ok(None) ONLY on ENOENT,
+// Err("invalid_file") for symlink/dir/special, Err("unreadable") for other lstat errors (e.g. EACCES/ENOTDIR).
+pub fn file_fingerprint(path : String) -> Result[Option[String], String] {
+  fingerprint(path, false)
+}
+
+fn fingerprint(path : String, stable : Bool) -> Result[Option[String], String] {
+  let cap = 256
+  let buf = ptr_alloc(cap.to_int64())
+  let n = host_file_fingerprint(path.as_cstr(), buf, cap, if stable { 1 } else { 0 })
+  let _ = path.length()
+  let res : Result[Option[String], String] = if n == 0 {
+    Ok(None)
+  } else if n == -2 {
+    Err("invalid_file")
+  } else if n < 0 {
+    Err("unreadable")
+  } else {
+    Ok(Some(bytes_from_ptr(buf, n).to_string()))
+  }
+  ptr_free(buf)
+  res
+}
+
+// Cache only strict reads. A writer, a caller with an injected filesystem, and a
+// caller that must open beneath a directory without following links read directly.
+pub enum StationFile {
+  Config
+  Cloud
+}
+
+let CONFIG_GEN : AtomicInt = AtomicInt::new(0)
+let CLOUD_GEN : AtomicInt = AtomicInt::new(0)
+
+pub fn config_generation() -> Int { CONFIG_GEN.load() }
+pub fn invalidate_config() -> Unit { let _ = CONFIG_GEN.fetch_add(1) }
+
+fn cloud_changed(path : String) -> Unit {
+  if path.ends_with("/cloud.json") || path.ends_with("\\cloud.json") || path == "cloud.json" {
+    let _ = CLOUD_GEN.fetch_add(1)
+  }
+}
+
+// Never expose a parsed object or its mutable field arrays to another consumer.
+pub struct StationSnapshot {
+  pub raw : String
+  pub language : String
+  pub origin : String
+  pub home_gen : Int64
+  pub stamp : String
+  pub telemetry_logs_enabled : Bool
+}
+
+fn snapshot_string(doc : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(doc, key) { Some(Str(s)) => s; _ => "" }
+}
+
+fn snapshot_telemetry_logs_enabled(doc : base_codec::Json) -> Bool {
+  match base_codec::json_get(doc, "telemetry") {
+    Some(t) => !(base_codec::json_get(t, "logs") is Some(base_codec::Json::Bool(false)))
+    None => true
+  }
+}
+
+fn project_snapshot(raw : String, stamp : String = "") -> StationSnapshot {
+  match base_codec::json_parse(raw) {
+    Ok(doc) => StationSnapshot::{
+      raw: raw,
+      language: snapshot_string(doc, "language"),
+      origin: snapshot_string(doc, "origin"),
+      home_gen: station_cloud::disk_home_gen(doc),
+      stamp: stamp,
+      telemetry_logs_enabled: snapshot_telemetry_logs_enabled(doc),
+    }
+    Err(_) => StationSnapshot::{
+      raw: raw,
+      language: "",
+      origin: "",
+      home_gen: 0L,
+      stamp: stamp,
+      telemetry_logs_enabled: true,
+    }
+  }
+}
+
+struct SnapshotSlot {
+  stamp : String
+  value : StationSnapshot
+}
+
+let SNAPSHOTS : Mutex[Map[String, SnapshotSlot]] = Mutex::new(Map::new())
+
+fn stable_fingerprint(path : String) -> Result[Option[String], String] {
+  fingerprint(path, true)
+}
+
+fn snapshot_stamp(path : String, generation : AtomicInt, probe : (String) -> Result[Option[String], String]) -> Option[String] {
+  let before = generation.load()
+  let fp = match probe(path) { Ok(Some(f)) => f; _ => return None }
+  if generation.load() != before { return None }
+  Some(before.to_string() + ":" + fp)
+}
+
+fn strict_snapshot(
+  kind : StationFile,
+  path : String,
+  cap : Int64,
+  read : () -> Result[Bytes, station_sys::StrictReadErr],
+  probe : (String) -> Result[Option[String], String] = stable_fingerprint,
+) -> Result[StationSnapshot, station_sys::StrictReadErr] {
+  let generation = match kind { Config => CONFIG_GEN; Cloud => CLOUD_GEN }
+  let prefix = match kind { Config => "config:"; Cloud => "cloud:" }
+  let key = prefix + cap.to_string() + ":" + path
+  // A hit observes the file at the first fingerprint. Only a fill needs
+  // another fingerprint after the read. Keep I/O and parsing outside the lock.
+  // Under churn fall back to a strict read with its original error classification.
+  for _ in 0..<2 {
+    let before = match snapshot_stamp(path, generation, probe) { Some(s) => s; None => break }
+    let slots = SNAPSHOTS.lock()
+    let cached = slots.get(key)
+    SNAPSHOTS.unlock()
+    match cached { Some(slot) if slot.stamp == before => return Ok(slot.value); _ => () }
+    let raw_text = read()?.to_string()
+    match snapshot_stamp(path, generation, probe) {
+      Some(after) if after == before => {
+        if raw_text.length() <= 1048576 {
+          let value = project_snapshot(raw_text, stamp=before)
+          let next = SNAPSHOTS.lock()
+          if next.length() >= 16 && next.get(key).is_none() { next.clear() }
+          next.set(key, SnapshotSlot::{ stamp: before, value: value })
+          SNAPSHOTS.unlock()
+          return Ok(value)
+        }
+        return Ok(project_snapshot(raw_text, stamp=""))
+      }
+      _ => ()
+    }
+  }
+  Ok(project_snapshot(read()?.to_string(), stamp=""))
+}
+
+pub fn station_snapshot(kind : StationFile, path : String, cap : Int64 = 1073741824L) -> Result[StationSnapshot, station_sys::StrictReadErr] {
+  strict_snapshot(kind, path, cap, fn() -> Result[Bytes, station_sys::StrictReadErr] {
+    station_sys::read_file_strict_capped(path, cap)
+  })
+}
+
+pub fn cloud_home_gen(path : String) -> Int64 {
+  match station_snapshot(StationFile::Cloud, path) { Ok(s) => s.home_gen; Err(_) => 0L }
+}
+
+pub fn config_snapshot(data : String) -> Result[StationSnapshot, station_sys::StrictReadErr] {
+  station_snapshot(StationFile::Config, data + "/config.json")
+}
+
+pub fn cloud_snapshot(data : String) -> Result[StationSnapshot, station_sys::StrictReadErr] {
+  station_snapshot(StationFile::Cloud, data + "/mesh/cloud.json")
+}
+
+// Shared JSON readers also load files unrelated to the station. Only select
+// the two station documents; keep each caller's error handling and parser.
+fn station_document(path : String) -> Option[StationFile] {
+  if path.ends_with("/config.json") { return Some(StationFile::Config) }
+  if path.ends_with("/mesh/cloud.json") { return Some(StationFile::Cloud) }
+  None
+}
+
+pub fn station_disk_text(path : String) -> Result[String, String] {
+  match station_document(path) {
+    Some(kind) => match station_snapshot(kind, path) { Ok(s) => Ok(s.raw); Err(_) => Err("cannot read " + path) }
+    None => match station_sys::read_file_strict(path) { Ok(b) => Ok(b.to_string()); Err(_) => Err("cannot read " + path) }
+  }
+}
+
+// A config override need not end in config.json.
+pub fn station_text(w : World, path : String, config_override : Bool = false) -> Result[String, String] {
+  let file = if config_override { Some(StationFile::Config) } else { station_document(path) }
+  match file {
+    Some(kind) => match station_snapshot(kind, path) { Ok(s) => Ok(s.raw); Err(_) => fs_read(w, path) }
+    None => fs_read(w, path)
+  }
+}
+
+// Match the optional-file contract. Only a missing file represents absence.
+pub fn optional_station_text(kind : StationFile, path : String) -> Result[Option[String], String] {
+  match station_snapshot(kind, path) {
+    Ok(s) => Ok(Some(s.raw))
+    Err(NotFound) => Ok(None)
+    Err(_) => Err("cannot read " + path)
+  }
+}

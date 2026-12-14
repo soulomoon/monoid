@@ -308,3 +308,54 @@ test("memory writes immediately on backward clock jumps and flush hurries an act
   for (const [, run] of timers.splice(0)) run();
   assert.deepEqual(writes, [["lastSeen", 1000, true]]);
 });
+
+test("a bounded key written again after its wait never brings back a row the keeper's bound took away", () => {
+  const kept = new Map<string, unknown>();
+  const order: string[] = [];
+  const timers: [number, () => void][] = [];
+  let now = 0;
+  const k: Keeper = {
+    read: (key) => kept.get(key),
+    write: (key, value) => {
+      const i = order.indexOf(key);
+      if (i >= 0) order.splice(i, 1);
+      if (value === undefined) kept.delete(key);
+      else {
+        kept.set(key, value);
+        order.push(key);
+      }
+    },
+    bound: (prefix, most) => {
+      const mine = order.filter((x) => x.startsWith(prefix));
+      for (const x of mine.slice(0, Math.max(0, mine.length - most))) {
+        kept.delete(x);
+        order.splice(order.indexOf(x), 1);
+      }
+    },
+    now: () => now,
+    later: (ms, run) => void timers.push([now + ms, run]),
+  };
+  const pass = (ms: number) => {
+    now += ms;
+    for (const t of timers.splice(0).sort((a, b) => a[0] - b[0])) {
+      if (t[0] <= now) t[1]();
+      else timers.push(t);
+    }
+  };
+  const m = new Memory(k, [["workload\n", 2]]);
+  m.set("workload\na", 1);
+  m.set("workload\na", 2); // (waits out KEEP_MS)
+  m.set("workload\nb", 1);
+  m.set("workload\nc", 1);
+  m.set("workload\nd", 1);
+  assert.ok(kept.size <= 2);
+  pass(KEEP_MS);
+  assert.ok(kept.size <= 2, `kept ${[...kept.keys()].join(",")}`);
+  // (a key evicted from memory past the bound takes its pending write with it)
+  m.set("workload\ne", 1);
+  m.set("workload\ne", 2);
+  m.set("workload\nf", 1);
+  m.set("workload\ng", 1);
+  pass(KEEP_MS);
+  assert.ok(kept.size <= 2, `kept ${[...kept.keys()].join(",")}`);
+});

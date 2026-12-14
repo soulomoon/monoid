@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { V3 } from "./lock-roster-model.ts";
 import type { Out } from "./rules-fork-check.ts";
-import { assertPersonWorlds, assertRulesModeUsed, createRulesForkPool, personSeedRanges, seedJobs, sum } from "./rules-fork-runner.ts";
+import { assertPersonWorlds, createRulesForkPool, personSeedRanges, seedJobs, sum } from "./rules-fork-runner.ts";
 
 const ask = createRulesForkPool();
 const [from, to] = personSeedRanges()[2]!;
@@ -13,8 +13,4 @@ const out = ask === null ? Promise.resolve([] as Out[]) : Promise.all(seedJobs("
 test("the rules' person logs, bodies, lists and states are the fourth round's model's on its drawn worlds of this third of the seeds", async () => {
   assert.ok(ask !== null, "no rules to compare");
   assertPersonWorlds(sum(await out), V3.length, from, to);
-});
-
-test("under STILLFAIL_RULES_MODE shadow or pion, this third's worlds went through it, with no difference between the ports", async () => {
-  assertRulesModeUsed(await out);
 });

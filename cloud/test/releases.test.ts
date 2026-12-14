@@ -539,10 +539,11 @@ test("natives/ archives are immutable and cached at the edge via cachedRelease",
     };
     try {
       const req = new Request(`https://app.monoid.build/releases/${nativeFile}`);
+      const etag = async () => '"e1"';
       const r1 = await cachedRelease(req, ctx, nativeFile, async () => {
         loads++;
-        return new Response("payload", { status: 200, headers: { "cache-control": "public, max-age=31536000, immutable" } });
-      });
+        return new Response("payload", { status: 200, headers: { "cache-control": "public, max-age=31536000, immutable", etag: '"e1"' } });
+      }, etag);
       await Promise.all(waited);
       assert.equal(await r1.text(), "payload");
       assert.equal(loads, 1);
@@ -550,7 +551,7 @@ test("natives/ archives are immutable and cached at the edge via cachedRelease",
       const r2 = await cachedRelease(req, ctx, nativeFile, async () => {
         loads++;
         return new Response("fresh", { status: 200 });
-      });
+      }, etag);
       assert.equal(await r2.text(), "payload");
       assert.equal(loads, 1, "second GET served from edge cache");
 
@@ -559,16 +560,162 @@ test("natives/ archives are immutable and cached at the edge via cachedRelease",
       await cachedRelease(feedReq, ctx, "station.json", async () => {
         loads++;
         return new Response("{}", { status: 200 });
-      });
+      }, etag);
       await cachedRelease(feedReq, ctx, "station.json", async () => {
         loads++;
         return new Response("{}", { status: 200 });
-      });
+      }, etag);
       assert.equal(loads, 3, "mutable feed never cached");
     } finally {
       (globalThis as { caches?: unknown }).caches = prevCaches;
     }
   } finally {
     await h.close();
+  }
+});
+
+// FB-138: a stable run made twice of 0.1.13817 put another installer under the same name; data centers that had kept
+// the first answered it (4 bytes longer) for a year against a feed naming the second's size and SHA-256.
+test("cachedRelease serves the edge's copy only while it is the object the origin holds", async () => {
+  const file = "desktop/monoid-0.1.13817-x64-win.exe";
+  assert.ok(VERSIONED.test(file));
+  // (each match a response of its own, as workerd's Cache API gives: no tee between the copy kept and the one served)
+  const store = new Map<string, { body: string; headers: [string, string][] }>();
+  const prevCaches = (globalThis as { caches?: unknown }).caches;
+  const waited: Promise<unknown>[] = [];
+  const ctx = { waitUntil: (p: Promise<unknown>) => void waited.push(p) };
+  (globalThis as { caches?: unknown }).caches = {
+    default: {
+      async match(req: Request) {
+        const kept = store.get(req.url);
+        return kept && new Response(kept.body, { status: 200, headers: kept.headers });
+      },
+      async put(req: Request, res: Response) {
+        store.set(req.url, { body: await res.text(), headers: [...res.headers] });
+      },
+    },
+  };
+  try {
+    let origin = { body: "first-run-bytes", etag: '"first"' };
+    let loads = 0;
+    const load = async () => {
+      loads++;
+      return new Response(origin.body, { status: 200, headers: { etag: origin.etag, "content-length": String(origin.body.length) } });
+    };
+    const now = async () => origin.etag;
+    const get = async (method = "GET") => {
+      const r = await cachedRelease(new Request(`https://app.monoid.build/releases/${file}`, { method }), ctx, file, load, now);
+      await Promise.all(waited.splice(0));
+      return r;
+    };
+    assert.equal(await (await get()).text(), "first-run-bytes");
+    assert.equal(await (await get()).text(), "first-run-bytes");
+    assert.equal(loads, 1, "the same object: the copy");
+
+    // the second run's bytes under the same name
+    origin = { body: "rerun", etag: '"second"' };
+    const head = await get("HEAD");
+    assert.equal(head.headers.get("etag"), '"second"', "HEAD says the object there now");
+    assert.equal(loads, 2);
+    const fresh = await get();
+    assert.equal(fresh.headers.get("etag"), '"second"');
+    assert.equal(await fresh.text(), "rerun", "never the first run's bytes again");
+    assert.equal(loads, 3);
+    assert.equal(await (await get()).text(), "rerun");
+    assert.equal(loads, 3, "the new copy kept and served");
+
+    // asked for no copy (an updater after bytes that were not the feed's): the origin's, kept anew
+    const reloads = loads;
+    const noCache = await cachedRelease(new Request(`https://app.monoid.build/releases/${file}`, { headers: { "cache-control": "no-cache" } }), ctx, file, load, now);
+    await Promise.all(waited.splice(0));
+    assert.equal(await noCache.text(), "rerun");
+    assert.equal(loads, reloads + 1);
+    await cachedRelease(new Request(`https://app.monoid.build/releases/${file}`, { headers: { pragma: "no-cache" } }), ctx, file, load, now);
+    await Promise.all(waited.splice(0));
+    assert.equal(loads, reloads + 2);
+
+    // a copy kept without an ETag is never taken for the object
+    store.set(`https://app.monoid.build/releases/${file}`, { body: "no-etag", headers: [] });
+    {
+      let looked = 0;
+      const r = await cachedRelease(new Request(`https://app.monoid.build/releases/${file}`), ctx, file, load, async () => {
+        looked++;
+        return origin.etag;
+      });
+      await Promise.all(waited.splice(0));
+      assert.equal(await r.text(), "rerun");
+      assert.equal(looked, 0, "dropped without asking the origin's ETag");
+    }
+
+    // an answer with no ETag is never kept, and asks the origin's nothing on its way
+    {
+      const plain = "desktop/monoid-0.1.13818-x64-win.exe";
+      let looks = 0, plainLoads = 0;
+      const ask = async () => {
+        const r = await cachedRelease(new Request(`https://app.monoid.build/releases/${plain}`), ctx, plain, async () => {
+          plainLoads++;
+          return new Response("no-etag-answer", { status: 200 });
+        }, async () => {
+          looks++;
+          return null;
+        });
+        await Promise.all(waited.splice(0));
+        return r.text();
+      };
+      assert.equal(await ask(), "no-etag-answer");
+      assert.equal(await ask(), "no-etag-answer");
+      assert.equal(store.has(`https://app.monoid.build/releases/${plain}`), false, "not kept");
+      assert.equal(plainLoads, 2);
+      assert.equal(looks, 0, "no HEAD to the origin for it");
+    }
+
+    // gone from the origin: not served from the edge
+    origin = { body: "", etag: '"x"' };
+    const gone = await cachedRelease(new Request(`https://app.monoid.build/releases/${file}`), ctx, file, async () => {
+      loads++;
+      return new Response("missing", { status: 404 });
+    }, async () => null);
+    assert.equal(gone.status, 404);
+
+    // the origin's ETag not read (R2 failing): the copy, as the read would fail too
+    const kept = await cachedRelease(new Request(`https://app.monoid.build/releases/${file}`), ctx, file, async () => {
+      throw new Error("not read");
+    }, async () => {
+      throw new Error("R2 10001");
+    });
+    assert.equal(await kept.text(), "rerun");
+  } finally {
+    (globalThis as { caches?: unknown }).caches = prevCaches;
+  }
+});
+
+test("releaseEtag: the bucket's, else the upstream's (never through the zone's cache), else none", async () => {
+  const { releaseEtag } = await import("../src/releases.ts");
+  const bucket = {
+    async head(key: string) {
+      return key === "here" ? { size: 1, httpEtag: '"b"' } : null;
+    },
+    async get() {
+      return null;
+    },
+  };
+  assert.equal(await releaseEtag(bucket, null, "here"), '"b"');
+  assert.equal(await releaseEtag(bucket, null, "elsewhere"), null);
+  const originalFetch = globalThis.fetch;
+  const asked: RequestInit[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    asked.push(init);
+    if (String(url).endsWith("/elsewhere")) return new Response(null, { status: 200, headers: { etag: '"u"' } });
+    if (String(url).endsWith("/broken")) return new Response(null, { status: 503 });
+    return new Response(null, { status: 404 });
+  }) as typeof fetch;
+  try {
+    assert.equal(await releaseEtag(bucket, "https://up.example/releases/", "elsewhere"), '"u"');
+    assert.equal(asked[0]!.method, "HEAD");
+    assert.equal(asked[0]!.cache, "no-store");
+    assert.equal(await releaseEtag(bucket, "https://up.example/releases", "nowhere"), null);
+    await assert.rejects(releaseEtag(bucket, "https://up.example/releases", "broken"));
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

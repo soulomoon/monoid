@@ -18,11 +18,19 @@ import { giveBackfill, takeBackfill } from "../store/backfill.ts";
 import { type TelemetryEngine, classifyProgram, readerTelemetry } from "./reader-telemetry.ts";
 
 /// A read asked of a reader (reader_data `answer`).
-export type Ask = { id: number; op: string; args: any; lang: Lang; names: [string, string][]; processes: [string, string][]; clientKeys: [string, string][]; catalog?: Record<string, unknown> };
+/// `names`, `processes`, `clientKeys`: what Node keeps of the station, given whole; `<field>Delta` what changed of it since
+/// it was last given this reader (`[key, value]` set, `[key, null]` gone); neither: the reader reads it as it holds it
+/// (pool.ts `give`, stillfail-pion `ReaderState::learn_known`).
+export type Ask = {
+  id: number; op: string; args: any; lang: Lang;
+  names?: [string, string][]; processes?: [string, string][]; clientKeys?: [string, string][];
+  namesDelta?: [string, string | null][]; processesDelta?: [string, string | null][]; clientKeysDelta?: [string, string | null][];
+  catalog?: Record<string, unknown>;
+};
 /// A read's answer. `body`: the text as its bytes, as the program gives it (`Said`).
-export type Answer = { id: number; text?: string; body?: Buffer; status?: number; error?: string; errorCode?: unknown; prepareUpJobs?: string; prepareWorkspaceUpJobs?: boolean; etag?: string };
+export type Answer = { id: number; text?: string; body?: Buffer; status?: number; error?: string; errorCode?: unknown; prepareUpJobs?: string; prepareWorkspaceUpJobs?: boolean; etag?: string; sql?: string; readerUs?: unknown; readerCpuUs?: unknown; attachUs?: unknown };
 /// Said once, as a reader is ready: how long it took from its first line (its code read in) to its store opened.
-export type Ready = { ready: { loadedMs: number; openedMs: number } };
+export type Ready = { ready: { loadedMs: number; openedMs: number; slowUs?: unknown } };
 
 function isExecutableFile(path: string): boolean {
   try {

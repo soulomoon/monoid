@@ -183,7 +183,7 @@ function world(boundedAfter = false) {
   };
   /// The station says items of a channel as they are added (the push).
   const tell = (c: Channel, ...ns: number[]) => channels.told(c, ns.map((n) => [n, item(c.id, n)]));
-  return { there, asked, state, letGo, heads, held, numbers, of, waiting, answers, channels, work, burstOver, tell };
+  return { reach, there, asked, state, letGo, heads, held, numbers, of, waiting, answers, channels, work, burstOver, tell };
 }
 
 test("what_is_told_in_order_is_held_and_nothing_is_read", async () => {
@@ -712,18 +712,14 @@ test("a channel held whole is behind or not, and its next read said, as fill.ts 
   // (a fixed sequence of pseudo-random holdings: the same every run)
   let seed = 11;
   const rand = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2147483648), seed % n);
-  const holes = { kind: { ...LOG, holes: true, whole: false } as Kind };
   for (let round = 0; round < 400; round++) {
     const w = world();
     const c = log(`r${round}`);
-    const h: Channel = { ...holes, station: ST, id: `h${round}` };
     const from = 1 + rand(12);
     const held = run(from, from + rand(15)).filter(() => rand(6) !== 0);
     const head = rand(3) === 0 ? 0 : rand(40);
-    for (const x of [c, h]) {
-      w.held.put(x, held.map((n) => [n, item(x.id, n)]), null);
-      if (head > 0) w.held.raise(x, head);
-    }
+    w.held.put(c, held.map((n) => [n, item(c.id, n)]), null);
+    if (head > 0) w.held.raise(c, head);
     let read = 0;
     const numbers = w.held.numbers;
     w.held.numbers = (x) => (read++, numbers(x));
@@ -732,11 +728,239 @@ test("a channel held whole is behind or not, and its next read said, as fill.ts 
     assert.deepEqual(w.channels.next(c), next(held, last, PAGE), `next, round ${round}`);
     const unbroken = held.length === 0 || held.length === held[held.length - 1]! - held[0]! + 1;
     if (unbroken) assert.equal(read, 0, `none of its numbers read, round ${round}`);
-    // (one kept whole from what is held, beside: the same, but what is before all it holds)
-    const ahead = next(held, w.held.head(h), PAGE);
-    const own = w.channels.next(h);
-    if (held.length === 0) assert.deepEqual(own, { latest: true });
-    else if (ahead !== null && !("to" in ahead && ahead.to < held[0]!)) assert.deepEqual(own, ahead, `holes, round ${round}`);
-    else assert.equal(own, null, `holes, round ${round}`);
+  }
+});
+
+test("a transcript read whole is behind only on its latest page, and gone back in a page a bring, never a hole below its latest page in one go", async () => {
+  const w = world();
+  const c = tail("router");
+  const wholeOf = new Set<string>([c.id]);
+  w.held.whole = (x) => wholeOf.has(x.id);
+  // (held from before: 1 to 8, unbroken; it went on since to 200, as a stream or a read says)
+  w.held.put(c, run(1, 8).map((n) => [n, item(c.id, n)]), null);
+  const heads = new Map<string, number>([[c.id, 200]]);
+  w.held.head = (x) => heads.get(x.id) ?? 0;
+  // Its latest page, not what came after what is held: what is between is a hole below its latest page.
+  assert.equal(w.channels.behind(c), true);
+  assert.deepEqual(w.channels.next(c), { latest: true });
+  w.held.put(c, run(196, 200).map((n) => [n, item(c.id, n)]), null);
+  // Its latest page held: not behind, and the page before it once a bring goes back, not the hole's highest page.
+  assert.equal(w.channels.behind(c), false);
+  assert.deepEqual(w.channels.next(c), { before: 196 });
+  w.held.put(c, run(191, 195).map((n) => [n, item(c.id, n)]), null);
+  assert.equal(w.channels.behind(c), false, "a page gone back in is not behind: no loop down the hole");
+  assert.deepEqual(w.channels.next(c), { before: 191 });
+  // Not read whole: nothing before its latest page but as asked.
+  wholeOf.clear();
+  assert.equal(w.channels.next(c), null);
+  // A hole in its latest page is read.
+  w.held.put(c, [[201, item(c.id, 201)], [203, item(c.id, 203)]], null);
+  heads.set(c.id, 203);
+  assert.equal(w.channels.behind(c), true);
+  assert.deepEqual(w.channels.next(c), { from: 202, to: 202 });
+});
+
+test("entry gap old notice asks After once, then only an internal hole", async () => {
+  for (const last of [5, 6]) {
+    const w = world();
+    const c = log("c");
+    w.tell(c, 1, 3, 4, 5);
+    w.held.raise(c, last);
+    w.there.set("c", 5);
+    const asked = Effect.runPromise(w.channels.pushed(c, null, Priority.focused));
+    await w.work(asked);
+    assert.deepEqual(w.asked, last === 5 ? ["c?after=5", "c?from=2&to=2"] : ["c?after=5"]);
+  }
+});
+
+test("entry gap unrelated keys cannot advance a background range", async () => {
+  const w = world();
+  const c = log("c");
+  w.tell(c, 1, 6);
+  w.reach.read = (_, path) => {
+    w.asked.push(path);
+    return Effect.succeed({ last: 6, items: [[7, "outside"]] });
+  };
+  w.channels.bring(c, Priority.shown);
+  await w.work();
+  assert.deepEqual(w.asked, ["c?from=2&to=5"]);
+  assert.equal(w.of(c).get(7), "outside");
+});
+
+test("entry gap automatic reads check the requested keys, manual reads still count items", async () => {
+  const w = world();
+  const c = log("c");
+  w.tell(c, 1, 4);
+  w.held.raise(c, 5);
+  w.reach.read = (_, path) => {
+    w.asked.push(path);
+    return Effect.succeed({ last: 5, items: [[4, "updated"]] });
+  };
+  assert.equal(await Effect.runPromise(w.channels.readNext(c)), false);
+  assert.equal(w.of(c).get(4), "updated");
+  assert.equal(await Effect.runPromise(w.channels.read(c, { after: 4 }, { quiet: true })), 1);
+  const after = w.channels.batched(c)!;
+  assert.equal(after.took({ _tag: "Success", success: { last: 5, items: [[4, "again"]] } }), 1);
+  assert.equal(after.progressed, false);
+  w.tell(c, 5);
+  const range = w.channels.batched(c)!;
+  assert.equal(range.path, "c?from=2&to=3");
+  assert.equal(range.took({ _tag: "Success", success: { last: 5, items: [[1, "outside"]] } }), 1);
+  assert.equal(range.progressed, false);
+  const concurrent = w.channels.batched(c)!;
+  w.tell(c, 3);
+  assert.equal(concurrent.took({ _tag: "Success", success: { last: 5, items: [] } }), 0);
+  assert.equal(concurrent.progressed, true);
+  assert.deepEqual(w.channels.next(c), { from: 2, to: 2 });
+  assert.equal(await Effect.runPromise(w.channels.readNext(c)), false);
+  assert.equal(w.of(c).get(4), "again", "foreground range still filters before writing");
+  assert.deepEqual(w.asked, ["c?after=4", "c?after=4", "c?from=2&to=2"]);
+  const latest = w.channels.batched(log("empty"))!;
+  assert.equal(latest.took({ _tag: "Success", success: { items: [] } }), 0);
+  assert.equal(latest.progressed, false);
+});
+
+test("entry gap a long catch-up yields between probes and verifies After from the ends alone", async () => {
+  const w = world();
+  const c = log("long");
+  w.held.raise(c, 30000);
+  w.held.put(c, [[1, "first"], [30000, "tail"]], null);
+  w.held.ends = () => ({ min: 1, max: 30000 });
+  w.held.kept = () => undefined;
+  w.held.span = () => assert.fail("no span");
+  w.held.numbers = () => assert.fail("no full numbers");
+  let windows = 0;
+  let turns = 0;
+  w.reach.turn = () => Effect.sync(() => { turns++; });
+  w.held.unbrokenLowStep = () => ++windows < 3 ? { done: false } : { done: true, low: 30000 };
+  w.held.numbersBetween = () => [];
+  w.reach.read = (_, path) => {
+    w.asked.push(path);
+    return Effect.succeed({ last: 30000, items: [[30000, "duplicate"]] });
+  };
+  w.channels.catchUp(c, Priority.shown);
+  await w.work();
+  assert.deepEqual(w.asked, ["long?after=30000", "long?from=" + (30000 - c.kind.page) + "&to=29999"]);
+  assert.equal(turns, 1);
+  const batch = w.channels.batchedAs(c, { after: 30000 });
+  assert.equal(batch.took({ _tag: "Success", success: { items: [[30000, "rewrite"]] } }), 1);
+  assert.equal(batch.progressed, false);
+  assert.equal(w.of(c).get(30000), "rewrite");
+});
+
+function longEntries(known: boolean) {
+  const w = world();
+  const c = log("thread");
+  const top = 30000;
+  w.held.raise(c, top);
+  w.there.set(c.id, top);
+  w.held.put(c, [[1, "first"], [top, "last"]], null);
+  // A contiguous suffix starting at 22, with four pages missing below it.
+  let low = 22;
+  let windows = 0;
+  const max = () => Math.max(...w.of(c).keys());
+  w.held.ends = () => ({ min: 1, max: max() });
+  w.held.kept = () => known ? { min: 1, max: max(), count: top - 21 + w.of(c).size - 1 } : undefined;
+  w.held.span = () => assert.fail("foreground read counted the log");
+  w.held.numbers = () => assert.fail("foreground read copied the log");
+  w.held.numbersBetween = (_, from, to) => {
+    assert.ok(to - from < PAGE);
+    return w.numbers(c).filter((n) => n >= from && n <= to).reverse();
+  };
+  w.held.unbrokenLowStep = () => {
+    if (++windows < 3) return { done: false };
+    if (max() > top && !w.of(c).has(top + 1)) return { done: true, low: top + 2 };
+    while (w.of(c).has(low - 1)) low--;
+    return { done: true, low };
+  };
+  return { w, c, top };
+}
+
+test("entry gap foreground resolves four pages with either a known sparse span or an unknown one", async () => {
+  for (const known of [true, false]) {
+    const { w, c } = longEntries(known);
+    let turns = 0;
+    w.reach.turn = () => Effect.sync(() => { turns++; });
+    for (let i = 0; i < 4; i++) {
+      assert.equal(await Effect.runPromise(w.channels.readNext(c)), true);
+      w.tell(c, 30000);
+    }
+    assert.equal(await Effect.runPromise(w.channels.readNext(c)), false);
+    assert.equal(turns, 2);
+    assert.deepEqual(w.asked, ["thread?from=17&to=21", "thread?from=12&to=16", "thread?from=7&to=11", "thread?from=2&to=6"]);
+  }
+});
+
+test("entry gap a suspended foreground read rechecks the tail, reachability and eviction", async () => {
+  for (const change of ["hole", "head", "offline", "evict"]) {
+    const { w, c, top } = longEntries(false);
+    w.reach.turn = () => Effect.sync(() => {
+      if (change === "evict") w.letGo.add("log/thread");
+      if (change === "offline") w.state.reached = false;
+      if (change === "head") w.held.raise(c, top + 1);
+      if (change === "hole") w.tell(c, top + 2);
+      w.there.set(c.id, top + 1);
+    });
+    const path = change === "head" ? "thread?after=30000" : change === "hole" ? "thread?from=30001&to=30001" : null;
+    assert.equal(await Effect.runPromise(w.channels.readNext(c)), path !== null, change);
+    assert.deepEqual(w.asked, path ? [path] : []);
+  }
+});
+
+test("entry gap exact coverage matches next even offline with zero, a prefix or eviction", () => {
+  for (let mask = 0; mask < 64; mask++) {
+    const { held, channels, state, letGo } = world();
+    const c = log("held");
+    const keys = run(0, 5).filter((n) => mask & (1 << n));
+    held.put(c, keys.map((n) => [n, item(c.id, n)]), null);
+    const span = held.span(c);
+    let reads = 0;
+    held.span = () => { reads++; return span; };
+    held.numbers = () => assert.fail("exact answer copied keys");
+    state.reached = false;
+    for (const last of [0, 3, 6]) {
+      held.raise(c, last);
+      for (const gone of [false, true]) {
+        if (gone) letGo.add("log/held"); else letGo.clear();
+        reads = 0;
+        assert.deepEqual(channels.coverage(c), { count: keys.length, max: keys.at(-1) ?? 0, whole: !gone && next(keys, last, PAGE) === null });
+        assert.equal(reads, 1);
+      }
+    }
+  }
+});
+
+test("entry gap a higher last on a duplicate answer cannot requeue that After at burst end", async () => {
+  const w = world();
+  const c = log("old");
+  w.tell(c, 1, 3);
+  w.reach.read = (_, path) => {
+    w.asked.push(path);
+    return Effect.succeed({ last: 4, items: [[3, "rewrite"]] });
+  };
+  w.channels.catchUp(c, Priority.shown);
+  await w.work();
+  await w.burstOver();
+  await w.work();
+  assert.equal(w.held.head(c), 4);
+  assert.deepEqual(w.asked, ["old?after=3"]);
+});
+
+test("entry gap latest leaves a contiguous tail alone with a cold or cached span", async () => {
+  for (const cached of [false, true]) {
+    const w = world();
+    const c = log("latest");
+    w.held.raise(c, 200);
+    w.held.put(c, run(151, 200).map((n) => [n, item(c.id, n)]), null);
+    w.held.kept = () => cached ? { min: 151, max: 200, count: 50 } : undefined;
+    w.held.ends = () => ({ min: 151, max: 200 });
+    w.held.unbrokenLowStep = () => ({ done: true, low: 151 });
+    w.held.numbersBetween = () => assert.fail("no read below the oldest held key");
+    w.channels.bring(c, Priority.shown, "latest");
+    await w.work();
+    assert.deepEqual(w.asked, []);
+    w.there.set(c.id, 200);
+    assert.equal(await Effect.runPromise(w.channels.readNext(c)), true);
+    assert.deepEqual(w.asked, ["latest?from=146&to=150"]);
   }
 });

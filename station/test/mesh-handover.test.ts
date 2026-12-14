@@ -18,7 +18,7 @@ import { StationParts } from "../src/parts.ts";
 import { Store as DbStore } from "../src/store/store.ts";
 import { given, settle, testClock } from "./hub-fakes.ts";
 
-function startup(t: TestContext, bindAddr: string | undefined, congestion?: "cubic" | "bbr", scenario: { front?: boolean; failures?: number; ended?: number; store?: DbStore; clock?: Clock.Clock; peers?: PeerBus } = {}) {
+function startup(t: TestContext, bindAddr: string | undefined, congestion?: "cubic" | "bbr", scenario: { front?: boolean; failures?: number; ended?: number; store?: DbStore; clock?: Clock.Clock; peers?: PeerBus; beforePeersClose?: () => Promise<void> } = {}) {
   const original = process.env.STILLFAIL_MESH_BIND_ADDR;
   const originalFront = process.env.STILLFAIL_MESH_FRONT;
   if (bindAddr === undefined) delete process.env.STILLFAIL_MESH_BIND_ADDR;
@@ -50,8 +50,8 @@ function startup(t: TestContext, bindAddr: string | undefined, congestion?: "cub
   if (!scenario.store) t.after(() => store.close());
   let station: Endpoint | null = null;
   const inputs = Layer.mergeAll(
-    Layer.succeed(MeshSide)({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null }),
-    Layer.succeed(Previous)({ pid: scenario.front ? 123 : null, gone: previous.promise, exited: exited.promise }),
+    Layer.succeed(MeshSide)({ beforePeersClose: scenario.beforePeersClose, net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null }),
+    Layer.succeed(Previous)({ pid: scenario.front ? 123 : null, gone: previous.promise, exited: exited.promise, mark: `{"pid":${process.pid}}\n` }),
     Layer.succeed(Own)({ paths: () => [] } as never),
     Layer.succeed(Peers)(scenario.peers ?? ({ attach: () => {}, detach: () => {}, close: () => {} } as never)),
     Layer.succeed(Parts)(new StationParts()),
@@ -309,6 +309,30 @@ for (const bindAddr of [undefined, "0.0.0.0:0", "[::]:0"]) {
   });
 }
 
+test("MeshLive waits for the final copy while PeerBus is attached", async (t) => {
+  const peers = new PeerBus({ sleep: async () => {} });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const seen: boolean[] = [];
+  const s = startup(t, undefined, undefined, { peers, beforePeersClose: async () => {
+    seen.push(peers.isAttached());
+    entered.resolve();
+    await release.promise;
+    seen.push(peers.isAttached());
+  } });
+  await given(s.accepting.promise, "mesh accepts connections");
+  const stopping = Effect.runPromise(Fiber.interrupt(s.running));
+  try {
+    await Promise.race([entered.promise, stopping]);
+    assert.deepEqual(seen, [true]);
+  } finally {
+    release.resolve();
+    await stopping;
+  }
+  assert.deepEqual(seen, [true, true]);
+  assert.equal(peers.isAttached(), false);
+});
+
 test("MeshLive shutdown closes PeerBus so post-shutdown asks fail immediately instead of waiting waitMs", async (t) => {
   let sleeps = 0;
   const peers = new PeerBus({ waitMs: 5_000, sleep: () => { sleeps++; return new Promise<void>(() => {}); } });
@@ -328,7 +352,8 @@ test("MeshLive shutdown closes PeerBus so post-shutdown asks fail immediately in
 test("transient mesh restart detaches PeerBus without closing it so asks wait for the next bind", async (t) => {
   const time = testClock();
   const peers = new PeerBus({ waitMs: 5_000, sleep: () => new Promise<void>(() => {}) });
-  const s = startup(t, undefined, undefined, { peers, clock: time.clock, ended: 1 });
+  let stops = 0;
+  const s = startup(t, undefined, undefined, { peers, clock: time.clock, ended: 1, beforePeersClose: async () => { stops++; } });
   try {
     await given(s.built.promise, "mesh layer built");
     await settle();
@@ -340,7 +365,9 @@ test("transient mesh restart detaches PeerBus without closing it so asks wait fo
     await settle();
     assert.equal(s.calls(), 2);
     assert.equal(peers.isAttached(), true, "re-attached after keptRunning retry");
+    assert.equal(stops, 0);
   } finally {
     await Effect.runPromise(Fiber.interrupt(s.running));
   }
+  assert.equal(stops, 1);
 });

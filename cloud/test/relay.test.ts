@@ -280,3 +280,9 @@ test("a client's relay token (or one handed on) goes on to the relay process; it
     await h.close();
   }
 });
+
+test("relay-entrypoint configures iroh-relay's [limits.client.rx] table", async () => {
+  const entrypoint = await fs.readFile(new URL("../relay-entrypoint.sh", import.meta.url), "utf8");
+  assert.match(entrypoint, /^enable_quic_addr_discovery = false$/m);
+  assert.match(entrypoint, /^\[limits\.client\.rx\]\nbytes_per_second = 4194304\nmax_burst_bytes = 8388608$/m);
+});

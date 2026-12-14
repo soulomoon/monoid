@@ -5,7 +5,7 @@
 // reads them as one (read/tail.ts ChainTail).
 import { access, mkdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { agyCacheOver, coldAfresh, coldWorth, stationAfresh, thresholdFor } from "../../../client/core-ts/src/cache-policy.ts";
+import { agyCacheOver, coldAfresh, coldWorth, stationAfresh, thresholdFor } from "../../../shared/cache-policy.ts";
 import { LONG_CHAT, afresh, cleared, longChat, resumeLost, threadAddress } from "../agents/instructions.ts";
 import type { Profile } from "../agents/runtime.ts";
 import { cloneFile } from "../ops/clone.ts";
@@ -48,9 +48,11 @@ export function toldCleared(hub: Hub, key: string, readBack = false): string {
 /// Whether session `key` started at `now` (by a message, or a notice) is to start afresh: set to in its chat, or else its
 /// station (`afreshWhenCold`), its runtime session's prompt cache over (read/usage.ts `usageNow`: as its runtime told
 /// what it wrote), and its context worth it. The station's default takes the estimated reread cost into account.
-export function goesAfresh(hub: Hub, key: string, now: number): boolean {
+export function goesAfresh(hub: Hub, key: string, now: number): boolean | "compactions" {
   const row = hub.store.getSession(key);
   if (row?.runtimeSessionId == null) return false;
+  const limit = hub.config().afreshAfterCompactions;
+  if (limit > 0 && (row.compactions ?? 0) >= limit) return "compactions";
   const u = usageNow(hub.store, key);
   if (u?.lastCallAt === undefined || u.cacheMs === undefined || u.lastCallAt + u.cacheMs > now) return false;
   const { afreshWhenCold, agyColdAfterHour } = hub.config();

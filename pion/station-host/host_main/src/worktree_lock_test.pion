@@ -1,0 +1,131 @@
+// Cross-process lock around `git worktree add`/`remove` in `station_cli::run_worktree_cow_detailed`: concurrent adds
+// can read another add's half-written `.git/worktrees/<name>/commondir`, so only those metadata steps are serialized.
+import "station_cli"
+import "station_ops"
+import "station_sys"
+
+test "with_file_lock: bounded attempts time out while held and never unlink the lock file" {
+  let raw_base = station_sys::tmpdir() + "/wt-file-lock-" + station_sys::random_hex(6).unwrap_or("0")
+  debug_assert(station_sys::mkdir_p(raw_base), "mkdir base")
+  let path = raw_base + "/x.lock"
+  let held = match station_sys::flock_try(path) {
+    station_sys::FlockResult::Acquired(h) => h
+    _ => panic("expected first flock to be acquired")
+  }
+  let runs : Array[Int] = [0]
+  match station_ops::with_file_lock(path, fn() -> Result[Int, String] { runs[0] = runs[0] + 1; Ok(1) }, attempts=3) {
+    Err(e) => debug_assert(e.contains("timed out acquiring lock"), "timeout error: " + e)
+    Ok(_) => panic("with_file_lock must not run f while the lock is held")
+  }
+  debug_assert(runs[0] == 0, "f not run while held")
+  debug_assert(held.unlock(), "unlock held")
+  match station_ops::with_file_lock(path, fn() -> Result[Int, String] { runs[0] = runs[0] + 1; Ok(7) }, attempts=1) {
+    Ok(v) => debug_assert(v == 7, "f result")
+    Err(e) => panic("expected lock after unlock: " + e)
+  }
+  debug_assert(runs[0] == 1, "f run once after unlock")
+  debug_assert(station_sys::stat_raw(path) is Some(_), "lock file kept after release")
+  let _ = wt_live_remove_tree(raw_base)
+}
+
+fn wt_lock_is_worktree_change(args : Array[String]) -> Bool {
+  for i in 0..<(args.length() - 1) {
+    if args[i] == "worktree" && (args[i + 1] == "add" || args[i + 1] == "remove") {
+      return true
+    }
+  }
+  false
+}
+
+test "worktree-cow live: worktree add holds the common-dir lock, other git steps run outside it" {
+  let raw_base = station_sys::tmpdir() + "/wt-cow-live-lock-" + station_sys::random_hex(6).unwrap_or("0")
+  debug_assert(station_sys::mkdir_p(raw_base), "mkdir base")
+  let base = station_sys::realpath(raw_base).unwrap_or(raw_base)
+  let repo = base + "/repo"
+  let (c1, _, _) = wt_live_init_repo(repo)
+  let lock_path = repo + "/.git/stillfail-worktree-add.lock"
+  // [worktree steps run, worktree steps that found the lock free, other steps that found it held]
+  let seen : Array[Int] = [0, 0, 0]
+  let base_ports = wt_live_ports(base, station_sys::same_cloneable_volume(base, base))
+  let ports = station_cli::CliPorts::{
+    ..base_ports,
+    run_git: Some(fn(
+      cwd : String,
+      args : Array[String],
+      extra_env : Option[Map[String, String]],
+      stdin_bytes : Option[Bytes],
+    ) -> Result[station_cli::GitExecResult, String] {
+      let held = match station_sys::flock_try(lock_path) {
+        station_sys::FlockResult::Acquired(h) => { let _ = h.unlock(); false }
+        _ => true
+      }
+      if wt_lock_is_worktree_change(args) {
+        seen[0] = seen[0] + 1
+        if !held { seen[1] = seen[1] + 1 }
+      } else if held {
+        seen[2] = seen[2] + 1
+      }
+      wt_live_run_git(cwd, args, extra_env, stdin_bytes)
+    }),
+  }
+  let env : Map[String, String] = Map::new()
+  let wt1 = base + "/wt1"
+  let r1 = station_cli::run_worktree_cow_detailed(["-C", repo, "worktree", "add", "--detach", wt1, c1], env, ports)
+  debug_assert(r1.result.exit_code == 0 && r1.used_cow && r1.promoted, "cold add promotes c1: " + r1.result.stderr)
+  debug_assert(seen[0] == 1, "one worktree add, got " + seen[0].to_string())
+  debug_assert(seen[1] == 0, "worktree add must run under the lock")
+  debug_assert(seen[2] == 0, "clone, reset and promotion steps must run outside the lock")
+  debug_assert(station_sys::stat_raw(lock_path) is Some(_), "lock file kept at the common git dir's root")
+  for name in station_sys::read_dir(repo + "/.git/cow").unwrap_or([]) {
+    debug_assert(wt_live_is_gen_key(name), "unexpected entry under .git/cow: " + name)
+  }
+  debug_assert(wt_live_git(repo, ["worktree", "list", "--porcelain"]).contains("worktree " + wt1), "git worktree list sees wt1")
+  debug_assert(wt_live_git(repo, ["status", "--porcelain"]) == "", "lock file leaves git status clean")
+  debug_assert(wt_live_git(wt1, ["status", "--porcelain"]) == "", "wt1 is clean")
+  let _ = wt_live_remove_tree(base)
+}
+
+test "worktree passthrough live: a non-CoW add and remove hold the common-dir lock" {
+  // The CI runner's /tmp is not on the repository's cloneable volume, so preflight declines CoW and native git
+  // runs `worktree add` itself: it must still serialize with concurrent adds on the same lock.
+  let raw_base = station_sys::tmpdir() + "/wt-pass-live-lock-" + station_sys::random_hex(6).unwrap_or("0")
+  debug_assert(station_sys::mkdir_p(raw_base), "mkdir base")
+  let base = station_sys::realpath(raw_base).unwrap_or(raw_base)
+  let repo = base + "/repo"
+  let (c1, _, _) = wt_live_init_repo(repo)
+  let lock_path = repo + "/.git/stillfail-worktree-add.lock"
+  // [worktree changes run, worktree changes that found the lock free]
+  let seen : Array[Int] = [0, 0]
+  let base_ports = wt_live_ports(base, false)
+  let ports = station_cli::CliPorts::{
+    ..base_ports,
+    same_cloneable_volume: Some(fn(_a : String, _b : String) -> Bool { false }),
+    run_git: Some(fn(
+      cwd : String,
+      args : Array[String],
+      extra_env : Option[Map[String, String]],
+      stdin_bytes : Option[Bytes],
+    ) -> Result[station_cli::GitExecResult, String] {
+      if wt_lock_is_worktree_change(args) {
+        seen[0] = seen[0] + 1
+        match station_sys::flock_try(lock_path) {
+          station_sys::FlockResult::Acquired(h) => { let _ = h.unlock(); seen[1] = seen[1] + 1 }
+          _ => ()
+        }
+      }
+      wt_live_run_git(cwd, args, extra_env, stdin_bytes)
+    }),
+  }
+  let env : Map[String, String] = Map::new()
+  let wt1 = base + "/wt1"
+  let r1 = station_cli::run_worktree_cow_detailed(["-C", repo, "worktree", "add", "--detach", wt1, c1], env, ports)
+  debug_assert(r1.result.exit_code == 0 && !r1.used_cow, "non-CoW add succeeds natively: " + r1.result.stderr)
+  debug_assert(station_sys::stat_raw(repo + "/.git/cow") is None, "non-CoW add makes no .git/cow")
+  let r2 = station_cli::run_worktree_cow_detailed(["-C", repo, "worktree", "remove", "--force", wt1], env, ports)
+  debug_assert(r2.result.exit_code == 0, "passthrough remove succeeds: " + r2.result.stderr)
+  debug_assert(seen[0] == 2, "one add and one remove, got " + seen[0].to_string())
+  debug_assert(seen[1] == 0, "passthrough add and remove must run under the lock")
+  debug_assert(station_sys::stat_raw(lock_path) is Some(_), "lock file kept at the common git dir's root")
+  debug_assert(!wt_live_git(repo, ["worktree", "list", "--porcelain"]).contains("worktree " + wt1), "wt1 removed")
+  let _ = wt_live_remove_tree(base)
+}

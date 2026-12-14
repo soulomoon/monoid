@@ -1,0 +1,120 @@
+import "base_codec"
+import "station_drivers"
+
+// Where a turn's opening is (0 initialize, 1 its asks before the session, 2 the session opened, 3 its asks after, 4 the
+// prompt given): the request whose answer comes next, the asks still to send after it, the session it is.
+struct AcpOpening {
+  mut stage : Int
+  mut waiting : AcpAsk
+  asks : Array[AcpAsk]
+  // (how many of `asks` were sent)
+  mut sent : Int
+  mut session : String
+  // (whether the session asked for is one loaded again: a new one's transcript is opened by its first line)
+  mut loading : Bool
+  mut publish_id : Bool
+  mut retried : Bool
+  mut prompt_id : String
+}
+
+fn acp_ask(id : String, method : String, params : base_codec::Json, optional~ : Bool = false) -> AcpAsk {
+  AcpAsk::{id:id,method:method,params:params,optional:optional}
+}
+
+// `session/new` or (`load`) `session/load`'s params: the working directory, the station's tools, what the runtime takes
+// besides (acp.ts `opening`, `meta`).
+fn acp_opening(spec : station_drivers::DriverLaunchSpec, run : AcpRun, session : String, load : Bool) -> base_codec::Json {
+  let mcp = if run.runtime == "acp" { run.generic_mcp } else { match base_codec::json_parse(spec.mcp_config_json.unwrap_or("[]")) { Ok(j) => j; Err(_) => base_codec::json_arr([]) } }
+  let o = [("cwd",base_codec::json_str(spec.cwd)),("mcpServers",mcp)]
+  for pair in run.opening { o.push(pair) }
+  for pair in run.fx_opening(load,session) { o.push(pair) }
+  match run.meta { Some(m) => o.push(("_meta",m)); None => () }
+  if load { o.push(("sessionId",base_codec::json_str(session))) }
+  base_codec::json_obj(o)
+}
+
+fn AcpOpening::send(self : AcpOpening, io : AgentIo, ask : AcpAsk) -> Result[Unit,String] {
+  self.waiting = ask
+  acp_call(io,ask.id,ask.method,ask.params)
+}
+
+// The next of the opening's requests, else (stage 1) the session opened or (stage 3) the prompt given.
+fn AcpOpening::next(self : AcpOpening, w : Option[World], p : AcpProcess, spec : station_drivers::DriverLaunchSpec, run : AcpRun, input : RunnerInput, said : String, skills_dir~ : Option[String] = None) -> Result[Unit,String] {
+  if self.sent < self.asks.length() { self.sent = self.sent + 1; return self.send(p.io,self.asks[self.sent-1]) }
+  if self.stage == 1 {
+    if (p.proxied || p.transport_unknown) && (spec.bridge_script.is_none() || !station_drivers::acp_mcp_all_unix(spec.mcp_config_json.unwrap_or(""))) {
+      return Err("proxied Antigravity process cannot fall back to HTTP MCP")
+    }
+    if spec.runtime is Agy {
+      match skills_dir {
+        Some(sd) => {
+          let (_, agy_left) = agy_skills(spec.cwd, Some(sd))
+          if agy_left.length() > 0 && run.instructions != "" {
+            run.instructions = agy_with_omitted_skills(run.instructions, agy_left.length())
+            run.meta = Some(agy_opening_meta_with_omitted(run.meta, run.instructions))
+          }
+        }
+        None => ()
+      }
+    }
+    self.stage = 2
+    if spec.runtime is Acp {
+      let session_caps = prop(p.generic_caps,"sessionCapabilities")
+      run.generic_mcp = generic_tool_servers(input, prop(prop(p.generic_caps,"mcpCapabilities"),"http") is Bool(true))?
+      let can_resume = generic_capability(prop(session_caps,"resume"))
+      let can_load = prop(p.generic_caps,"loadSession") is Bool(true)
+      let had = self.session != ""
+      self.loading = had && (can_resume || can_load)
+      if self.loading {
+        return self.send(p.io,acp_ask("open",if can_resume { "session/resume" } else { "session/load" },acp_opening(spec,run,self.session,true)))
+      }
+      self.retried = self.retried || had
+      self.session = ""
+      return self.send(p.io,acp_ask("open","session/new",acp_opening(spec,run,"",false)))
+    }
+    let had_resume = self.session != ""
+    let can_resume = run.resumable(input,self.session)
+    if !can_resume {
+      if had_resume { self.retried = true }
+      self.session = ""
+    }
+    self.loading = self.session != ""
+    return self.send(p.io,acp_ask("open",if self.loading { run.resume_method() } else { "session/new" },acp_opening(spec,run,self.session,self.loading)))
+  }
+  self.stage = 4
+  // (open now: its next turns are prompted on it at once, unless the station's tools are told elsewhere by then)
+  p.session = self.session
+  p.tools = input.mcp_url
+  if spec.runtime is Agy {
+    match skills_dir {
+      Some(sd) => refresh_agy_skill_links(spec.cwd, Some(sd))
+      None => ()
+    }
+  }
+  let effective_said = if self.retried && said != "" {
+    let note = acp_resume_lost_from_disk(input.data, input.key, already_has_long=said.contains("This chat is long"))
+    note + "\n\n" + said
+  } else {
+    said
+  }
+  let blocks = base_codec::json_arr([base_codec::json_obj([("type",base_codec::json_str("text")),("text",base_codec::json_str(run.prompt_text(effective_said)))])])
+  // (the prompt goes by its own id, `prompt:` and a fresh UUID, as acp.ts names it)
+  self.prompt_id = "prompt:" + match w { Some(world) => new_id(world); None => fresh_id() }
+  p.owner = self.prompt_id
+  p.kept.prompted(self.prompt_id,effective_said,on_live=acp_emit_live(input,run.secrets))
+  self.send(p.io,acp_ask(self.prompt_id,"session/prompt",base_codec::json_obj([("sessionId",base_codec::json_str(self.session)),("prompt",blocks)])))?
+  run.fx_given()
+  if spec.runtime is Acp {
+    p.warm.generic_instructions_due = run.fx_due
+    p.warm.generic_instructions_hash = run.fx_hash
+  }
+  p.opening = false
+  if self.publish_id && !input.report(Request::RuntimeId(input.key,input.turn,if spec.runtime is Acp { p.generic_id } else { self.session })) { return Err("station stopped") }
+  if !input.report(Request::Written(input.key,input.turn)) { return Err("station stopped") }
+  Ok(())
+}
+
+// A process taken over after a crash may have no record of its prompt id.
+fn AcpOpening::expects(self : AcpOpening, id : String) -> Bool {
+  id == self.waiting.id || (self.waiting.id == "" && self.stage == 4 && (id.starts_with("prompt:") || id.starts_with("steer:")))
+}

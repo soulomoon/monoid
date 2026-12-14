@@ -1,0 +1,2248 @@
+import "codec"
+import "collections"
+import "dmath"
+import "motion"
+import "settings"
+import "sf"
+import "sfbase"
+import "sffixture"
+import "sfpages"
+import "signals"
+import "ui"
+import "utf16"
+import "words"
+
+// Section 11 comprehensive verification suite (`design-mention-rendering.md` v5):
+// - Delayed core reply frame-by-frame continuity + zero bracket flicker + local vs core row field-by-field parity
+// - Atomic editing: backspace, selection, arrows, undo/redo, copy serialization, same-name target swap
+// - Edge cases: `]`/backticks in title, emoji, long title wrap, `?history=` suffix, literal `@[名字]` save/reopen,
+//   inline-code `@` suppression, bare chat URL paste lookup via `chatRow`
+// - Outside-workspace duplicate pick -> core echo -> delete -> undo -> core echo -> immediate send
+// - Outside-share wait: attachment add during wait invalidates stale confirmation and re-checks; double-send dedup
+// - `↑` recall with mentions, send-failure recovery, and 4 window sizes (phone / medium / compact / wide)
+// - UI-thread local parse timing percentiles across text lengths and mention counts
+
+fn mention_obj(pairs : Array[(String, codec::Json)]) -> codec::Json {
+  codec::Json::Object(collections::ordered_map_from_array(pairs))
+}
+
+/// Hold text, take and send replies independently. Typing only changes contentRev;
+/// taking also advances the field revision and starts a new draft.
+fn mention_chat(calls : Array[Made], queue : Array[() -> Unit], delay : Bool) -> (ui::Tester, sfbase::Source) {
+  new_run()
+  let key = "ws1/st1:s-c1"
+  let text = signals::ref_new("")
+  let rev = signals::ref_new(0)
+  let version = signals::ref_new(if delay { 0 } else { 2 })
+  let content = signals::ref_new(version.v)
+  let files : Array[codec::Json] = []
+  if !delay {
+    files.push(mention_obj([
+      ("id", codec::Json::String("path")), ("name", codec::Json::String("a.txt")),
+      ("ref", mention_obj([
+        ("station", codec::Json::String("ws1/st1")), ("stationName", codec::Json::String("Studio")),
+        ("path", codec::Json::String("/a.txt")), ("mode", codec::Json::String("path")),
+      ])),
+    ]))
+    files.push(mention_obj([
+      ("id", codec::Json::String("page")), ("name", codec::Json::String("Page")),
+      ("link", mention_obj([("url", codec::Json::String("https://example.org/page")), ("title", codec::Json::String("Page"))])),
+    ]))
+  }
+  let number = fn(i : Int) { codec::Json::Number(i.to_double(), Option::None) }
+  let draft = fn() {
+    mention_obj([
+      ("text", codec::Json::String(text.v)), ("rev", number(rev.v)), ("version", number(version.v)),
+      ("draftId", codec::Json::String("draft-" + rev.v.to_string())), ("contentRev", number(content.v)),
+      ("encoding", number(1)), ("quotes", codec::Json::Array([])),
+      ("files", codec::Json::Array(if rev.v == 0 { files } else { [] })),
+      ("ready", if text.v != "" || (rev.v == 0 && !files.is_empty()) { codec::Json::True } else { codec::Json::False }),
+    ])
+  }
+  let topic = signals::signal((1, draft()))
+  let base = sffixture::fixture("chat")
+  sffixture::fix_clock.v = Some(fn() { 0.0 })
+  let src = sfbase::Source::{
+    ..base,
+    topic_read: fn(name, params) {
+      if name == "composer" && settings::text(Some(codec::Json::Object(params)), "key") == key {
+        let (generation, value) = topic.get()
+        sfbase::Topic::{ value: Some(value), error: Option::None, version: generation }
+      } else {
+        (base.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      calls.push(Made::{ name, params, bytes: Option::None, done })
+      // Freeze the topic until its own delivery, even when the reply releases the last pending write.
+      let snapshot = signals::ref_new(codec::Json::Null)
+      let publish = fn() { topic.set((topic.untracked().0 + 1, snapshot.v)) }
+      let reply = fn() {
+        if name == "composer.text" {
+          let next = settings::text(Some(params), "text")
+          if next != text.v {
+            text.v = next
+            content.v += 1
+          }
+          snapshot.v = draft()
+          done(Ok(snapshot.v))
+        } else {
+          let parts = [words::js_space_trim(text.v)]
+          for f in files {
+            match settings::field(Some(f), "link") {
+              Some(l) => parts.push(settings::text(Some(l), "title") + "\n" + settings::text(Some(l), "url"))
+              None => ()
+            }
+          }
+          for f in files {
+            let r = settings::field(Some(f), "ref")
+            if settings::text(r, "mode") == "path" {
+              parts.push(sf::t("common.pathOn", args=[("station", settings::text(r, "stationName")), ("path", settings::text(r, "path"))]))
+            }
+          }
+          text.v = ""
+          rev.v += 1
+          version.v += 1
+          content.v += 1
+          snapshot.v = draft()
+          done(Ok(mention_obj([
+            ("text", codec::Json::String(parts.join("\n"))), ("version", number(version.v)),
+            ("attachments", codec::Json::Array([])), ("quotes", codec::Json::Array([])), ("uploads", codec::Json::Array([])),
+          ])))
+        }
+      }
+      match name {
+        "composer.text" | "composer.take" => if delay {
+          queue.push(reply)
+          queue.push(publish)
+        } else {
+          reply()
+          publish()
+        }
+        "chat.send" => queue.push(fn() { (base.call)(name, params, done) })
+        _ => (base.call)(name, params, done)
+      }
+    },
+  }
+  sfbase::open_chat(sfbase::ChatRef::{ station: "ws1/st1", session: "s-c1", title: "整理发布清单", station_name: "Willow" })
+  let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=390.0, h=844.0, platform=2, loc="src/sfapp/mention_rendering_wbtest_test.pion@stillfail")
+  t.run_for(ui::move_most_ms)
+  t.tap_text("发消息")
+  (t, src)
+}
+
+test "mention_s11: same workspace send clears immediately and keeps the next draft while text is pending" {
+  let calls : Array[Made] = []
+  let queue : Array[() -> Unit] = []
+  let (t, src) = mention_chat(calls, queue, true)
+  let f = recall_field(src)
+  let first = "请看 [标题](https://app.still.fail/w/ws1/s/st1/chats/c2)"
+  t.paste(first)
+  t.frame()
+  if queue.length() != 2 || f.text() != "请看 @标题" { panic("composer.text must be held") }
+  tap_send(t)
+  let takes = named(calls, "composer.take")
+  let rows = sfbase::sending_of("ws1/st1\u{1}s-c1")
+  if rows.length() != 1 || rows[0].row.text != first || f.text() != "" || takes.length() != 1 || settings::field(Some(takes[0].params), "contentRev").is_some() {
+    panic("send missed frame zero: rows=\{rows.length()} takes=\{takes.length()} field=\{f.text()}")
+  }
+  t.type_text("下一条")
+  if f.text() != "下一条" { panic("next input not accepted: focus=\{f.focused()} field=\{f.text()} queue=\{queue.length()}") }
+  if queue.length() != 6 { panic("expected three separate reply/topic pairs") }
+  let mut i = 0
+  while i < queue.length() && i < 8 {
+    (queue[i])()
+    t.frame()
+    if i == 4 {
+      let w = sfbase::writing(src, "ws1/st1:s-c1")
+      let previous = (src.topic_read)("composer", collections::ordered_map_from_array([("key", codec::Json::String(w.key))])).value
+      if w.pending.untracked() != 0 || settings::number(previous, "contentRev") != 2.0 || settings::text(previous, "text") != "" {
+        panic("expected next text acknowledged while the take topic is still visible")
+      }
+    }
+    if f.text() != "下一条" { panic("reply \{i} cleared next input: queue=\{queue.length()} field=\{f.text()}") }
+    i += 1
+  }
+  if i != queue.length() { panic("unresolved composer replies") }
+  queue.clear()
+  t.run_for(ui::move_most_ms)
+  let sent = named(calls, "chat.send")
+  if sent.length() != 1 || settings::text(Some(sent[0].params), "text") != first || !settings::flag(Some(sent[0].params), "serialized") || f.text() != "下一条" || !named(calls, "chat.outsideRefs").is_empty() {
+    panic("first send or next draft lost: sent=\{sent.length()} field=\{f.text()}")
+  }
+  sffixture::fix_clock.v = Option::None
+}
+
+///|
+test "mention_s11: delayed handover frame-by-frame continuity, zero bracket flicker, and local vs core row parity" {
+  let calls : Array[Made] = []
+  let queue : Array[() -> Unit] = []
+  let (t, _) = mention_chat(calls, queue, false)
+  let link1 = "https://app.still.fail/w/ws1/s/st1/chats/c2"
+  let link2 = "https://app.still.fail/w/ws1/s/st1/chats/s-c3"
+  let serialized = "\u{3000}对比 [发布清单](\{link1}) 和 [发布清单](\{link2}) **重点** `v2`\u{3000}"
+  t.paste(serialized)
+  t.draw()
+  // Zero parser core calls on paste/render
+  for name in ["ref.at", "ref.marks", "ref.words", "ref.styles", "ref.enter", "ref.pasted", "chat.ref"] {
+    if !(named(calls, name).length() == 0) {
+      panic("expected 0 \{name} calls")
+    }
+  }
+  // Editor displays natural text without brackets
+  let (_, ed, _, _) = t.ime()
+  if !(ed == "\u{3000}对比 @发布清单 和 @发布清单 **重点** `v2`\u{3000}") {
+    panic("unexpected editor text: " + ed)
+  }
+  // No frame draws stray `@[发布清单]`
+  let words_before = collections::arr_map(t.words(), fn(w) { w.0 }).join("|")
+  if words_before.contains("@[发布清单]") {
+    panic("composer drew stray brackets before send: " + words_before)
+  }
+  // Press send (chat.send is held by fake_core — delayed core reply!)
+  tap_send(t)
+  // Step frame-by-frame through flight: zero frames ever show `@[发布清单]` or raw URL
+  for step in 0..<12 {
+    t.frame()
+    t.draw()
+    let drawn = collections::arr_map(t.words(), fn(w) { w.0 }).join("|")
+    if drawn.contains("@[") || drawn.contains("https://app.still.fail/w/") {
+      panic("frame \{step} flickered brackets or raw URL: " + drawn)
+    }
+  }
+  let sent_calls = named(calls, "chat.send")
+  if !(sent_calls.length() == 1) {
+    panic("expected 1 chat.send call, got \{sent_calls.length()}")
+  }
+  let wire_text = settings::text(Some(sent_calls[0].params), "text")
+  let expected_trimmed = "对比 [发布清单](\{link1}) 和 [发布清单](\{link2}) **重点** `v2`\nPage\nhttps://example.org/page\nStudio 上的文件：/a.txt"
+  if !(wire_text == expected_trimmed) {
+    panic("wire text mismatch: " + wire_text)
+  }
+  if !(settings::flag(Some(sent_calls[0].params), "serialized")) {
+    panic("expected serialized: true on chat.send")
+  }
+  // Compare local optimistic row runs vs core `words::words_runs_of` on identical trimmed text (field-by-field parity)
+  let sending = sfbase::sending_of("ws1/st1\u{1}s-c1")
+  if !(sending.length() == 1) {
+    panic("expected 1 optimistic local row, got \{sending.length()}")
+  }
+  let local_runs_json = match sending[0].row.words {
+    Some(j) => j
+    Option::None => panic("expected local row words runs")
+  }
+  let core_runs = words::words_runs_of(wire_text, marks=false, origin=sfbase::cloud_origin())
+  let core_runs_json = match codec::parse_json(words::words_runs_json_str(core_runs)) {
+    Ok(v) => v
+    Err(_) => panic("invalid core runs")
+  }
+  if !(local_runs_json.stringify() == core_runs_json.stringify()) {
+    panic("local vs core runs mismatch:\nlocal=\{local_runs_json.stringify()}\ncore=\{core_runs_json.stringify()}")
+  }
+  // Verify the two duplicate-named mentions keep distinct link targets (`c2` vs `s-c3`)
+  let parts = match local_runs_json {
+    codec::Json::Array(a) => a
+    _ => []
+  }
+  let ref_links = collections::arr_filter_map(parts, fn(p) {
+    if settings::flag(Some(p), "ref") {
+      Some((settings::text(Some(p), "text"), settings::text(Some(p), "link")))
+    } else {
+      Option::None
+    }
+  })
+  if !(ref_links == [("发布清单", link1), ("发布清单", link2)]) {
+    panic("duplicate-name distinct targets lost: " + ref_links.length().to_string())
+  }
+  let painted = "对比 @发布清单 和 @发布清单 重点 v2\nPage\nhttps://example.org/page\nStudio 上的文件：/a.txt"
+  let layout = fn() {
+    match board_words_at(t, painted) {
+      Some(rect) => rect
+      None => panic("message text changed: " + collections::arr_map(t.words(), fn(x) { x.0 }).join("|"))
+    }
+  }
+  t.run_for(ui::move_most_ms)
+  let before = layout()
+  (queue[0])()
+  queue.clear()
+  let chat = sffixture::fix_chat("s-c1")
+  let id = settings::text(Some(chat.outbox[0]), "id")
+  sffixture::fix_now(fn() {
+    sffixture::fix_deliver("s-c1", id)
+    match chat.sent[chat.sent.length() - 1] {
+      codec::Json::Object(m) => m.set("words", core_runs_json)
+      _ => panic("missing core message")
+    }
+  })
+  t.run_for(ui::move_most_ms)
+  if !sfbase::sending_of("ws1/st1\u{1}s-c1").is_empty() || !chat.outbox.is_empty() || settings::text(Some(chat.sent[chat.sent.length() - 1]), "text") != wire_text {
+    panic("the topic did not replace the optimistic row")
+  }
+  let after = layout()
+  ui::log("MENTION_LAYOUT local=\{before.2}x\{before.3} core=\{after.2}x\{after.3}")
+  if before.2 <= 0.0 || before.3 <= 0.0 || (before.2 - after.2).abs() > 0.5 || (before.3 - after.3).abs() > 0.5 {
+    panic("layout changed on handover: \{before.2} x \{before.3} -> \{after.2} x \{after.3}")
+  }
+  for i in 0..<2 {
+    // Include a neighbour to distinguish equal text. The middle of each range is inside the chip.
+    let rects = t.run_rects(if i == 0 { "@发布清单 和" } else { "@发布清单 重点" })
+    if rects.is_empty() { panic("missing painted link") }
+    let (x, y, width, height) = rects[0]
+    t.tap(x + width / 2.0, y + height / 2.0)
+    t.run_for(ui::move_most_ms)
+    let target = if i == 0 { "c2" } else { "s-c3" }
+    if !top_session_is(target) { panic("wrong chat for chip " + target) }
+    t.back()
+    t.run_for(ui::move_most_ms)
+  }
+  sffixture::fix_clock.v = Option::None
+}
+
+///|
+test "mention_s11: atomic backspace, undo/redo, copy serialization, and same-name target swap" {
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls)
+  let key = "ws1/st1:s-c1"
+  let w = sfbase::writing(src, key)
+  desk_focus(t)
+  t.type_text("看 @首页")
+  t.frame()
+  t.key(ui::key_code_enter)
+  t.frame()
+  let link1 = "https://app.still.fail/w/ws1/s/st1/chats/c2"
+  if !(w.field.text() == "看 @首页的列表改成按天分组 ") {
+    panic("unexpected editor text after pick: " + w.field.text())
+  }
+  if !(sfbase::refs_serialized(key, w.field) == "看 [首页的列表改成按天分组](\{link1}) ") {
+    panic("unexpected serialized text after pick: " + sfbase::refs_serialized(key, w.field))
+  }
+  // Backspace deletes trailing space, second backspace deletes mention whole
+  t.backspace()
+  t.backspace()
+  t.frame()
+  if !(w.field.text() == "看 ") {
+    panic("expected whole mention deleted, got: " + w.field.text())
+  }
+  // Undo restores mention WITH its original link identity
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  if !(w.field.text() == "看 @首页的列表改成按天分组") {
+    panic("undo did not restore mention text: " + w.field.text())
+  }
+  if !(sfbase::refs_serialized(key, w.field) == "看 [首页的列表改成按天分组](\{link1})") {
+    panic("undo lost mention link identity: " + sfbase::refs_serialized(key, w.field))
+  }
+  // Redo deletes again, undo restores again
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.frame()
+  if !(w.field.text() == "看 ") {
+    panic("redo did not re-delete mention: " + w.field.text())
+  }
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  if !(sfbase::refs_serialized(key, w.field) == "看 [首页的列表改成按天分组](\{link1})") {
+    panic("second undo lost mention link: " + sfbase::refs_serialized(key, w.field))
+  }
+  // Copy selection containing mention produces serialized Markdown link
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  t.frame()
+  let copied = t.clipboard()
+  if !(copied == "看 [首页的列表改成按天分组](\{link1})") {
+    panic("copy_text did not serialize mention: " + copied)
+  }
+  // Same-name different-target swap via single adapter layer MUST take effect
+  let link_other = "https://app.still.fail/w/ws1/s/st1/chats/s-other"
+  let swapped = sfbase::refs_apply_serialized(key, w.field, "看 [首页的列表改成按天分组](\{link_other})")
+  if !swapped {
+    panic("expected refs_apply_serialized to return true on same-name target swap")
+  }
+  if !(sfbase::refs_serialized(key, w.field) == "看 [首页的列表改成按天分组](\{link_other})") {
+    panic("same-name target swap did not update link: " + sfbase::refs_serialized(key, w.field))
+  }
+  // Identical serialized echo is a no-op (preserves undo stack and span IDs)
+  let spans_before = w.field.spans()
+  let noop = sfbase::refs_apply_serialized(key, w.field, "看 [首页的列表改成按天分组](\{link_other})")
+  if noop {
+    panic("expected refs_apply_serialized to no-op on identical serialized echo")
+  }
+  if !(w.field.spans() == spans_before) {
+    panic("no-op echo mutated atomic span IDs")
+  }
+}
+
+///|
+test "mention_s11: edge cases (brackets/emoji/long title, ?history, literal @[name], inline code, bare URL paste)" {
+  let calls : Array[Made] = []
+  let t = fake_core(calls)
+  t.tap_text("发消息")
+  // 1) Title with `]`, backtick, backslash normalized cleanly by ref_title
+  let norm = words::ref_title("zh", "修复 [BUG] `a` \\ b 🚀")
+  if norm.contains("[") || norm.contains("]") || norm.contains("`") || norm.contains("\\") {
+    panic("ref_title left unsafe syntax chars: " + norm)
+  }
+  if !norm.contains("🚀") {
+    panic("ref_title dropped emoji: " + norm)
+  }
+  // 2) Literal `@[名字]` typed by user stays literal text, 0 atomic spans, 0 chat.outsideRefs
+  t.type_text("字面 @[名字] 原样保留")
+  t.draw()
+  let (_, ed_lit, _, _) = t.ime()
+  if !(ed_lit == "字面 @[名字] 原样保留") {
+    panic("literal @[名字] altered: " + ed_lit)
+  }
+  tap_send(t)
+  t.draw()
+  if !(named(calls, "chat.outsideRefs").length() == 0) {
+    panic("literal @[名字] must not trigger chat.outsideRefs")
+  }
+  let sent_lit = named(calls, "chat.send")
+  if !(sent_lit.length() == 1 && settings::text(Some(sent_lit[0].params), "text") == "字面 @[名字] 原样保留" && settings::flag(Some(sent_lit[0].params), "serialized")) {
+    panic("literal @[名字] not sent verbatim with serialized:true")
+  }
+  // 3) Inline code `@foo` suppresses `@` menu
+  t.run_for(ui::move_most_ms)
+  t.type_text("`看 @首页`")
+  t.key(ui::key_code_left)
+  t.run_for(motion::pop_out_ms)
+  if !(sfbase::refs_at("ws1/st1:s-c1") is Option::None) {
+    panic("@ inside inline code must not trigger refs_at")
+  }
+  if !(t.find("引用对话") is Option::None) {
+    panic("@ inside inline code must not open @ menu")
+  }
+  // 4) Bare chat URL paste with ?history= suffix resolves via chatRow and preserves suffix
+  t.clear()
+  let bare_url = "https://app.still.fail/w/ws1/s/st1/chats/s-c2?history=k&entry=9"
+  t.paste(bare_url)
+  t.draw()
+  t.draw()
+  let (_, ed_bare, _, _) = t.ime()
+  if !(ed_bare == "@首页的列表改成按天分组") {
+    panic("bare chat URL paste did not resolve via chatRow: " + ed_bare)
+  }
+  let tc = named(calls, "composer.text")
+  let last_ser = settings::text(Some(tc[tc.length() - 1].params), "text")
+  if !(last_ser == "[首页的列表改成按天分组](\{bare_url})") {
+    panic("bare URL paste lost ?history suffix: " + last_ser)
+  }
+}
+
+///|
+test "mention_s11: outside-workspace pick -> core echo -> delete -> undo -> core echo -> immediate send" {
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls)
+  let key = "ws1/st1:s-c1"
+  let w = sfbase::writing(src, key)
+  desk_focus(t)
+  t.type_text("@路线")
+  t.frame()
+  t.key(ui::key_code_enter)
+  t.frame()
+  let expected_link = "https://app.still.fail/w/ws2/s/st9/chats/s-p1"
+  let expected_ser = "[季度路线图](\{expected_link}) "
+  if !(sfbase::refs_serialized(key, w.field) == expected_ser) {
+    panic("picked outside mention mismatch: " + sfbase::refs_serialized(key, w.field))
+  }
+  // Core echo before delete: must be a no-op so undo stack stays intact
+  let applied1 = sfbase::refs_apply_serialized(key, w.field, expected_ser)
+  if applied1 {
+    panic("core echo before delete must not reset field")
+  }
+  // Delete trailing space + atomic mention whole
+  t.backspace()
+  t.backspace()
+  t.frame()
+  if !(w.field.text() == "") {
+    panic("expected empty editor after deleting mention: " + w.field.text())
+  }
+  // Undo restores mention and its outside-workspace link
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  let restored_ser = "[季度路线图](\{expected_link})"
+  if !(sfbase::refs_serialized(key, w.field) == restored_ser) {
+    panic("undo did not restore outside-workspace link: " + sfbase::refs_serialized(key, w.field))
+  }
+  // Core echo after undo: no-op
+  let applied2 = sfbase::refs_apply_serialized(key, w.field, restored_ser)
+  if applied2 {
+    panic("core echo after undo must not reset field")
+  }
+  // Immediately press Enter -> chat.outsideRefs fires with serialized: true & outside link
+  t.enter()
+  t.frame()
+  let asked = named(calls, "chat.outsideRefs")
+  if !(asked.length() == 1) {
+    panic("expected 1 chat.outsideRefs after undo+send, got \{asked.length()}")
+  }
+  if !(settings::text(Some(asked[0].params), "text") == restored_ser && settings::flag(Some(asked[0].params), "serialized")) {
+    panic("outsideRefs params mismatch: " + asked[0].params.stringify())
+  }
+}
+
+///|
+test "mention_s11: a changed attachment requires a visible fresh confirmation before sharing" {
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls)
+  let key = "ws1/st1:s-c1"
+  let w = sfbase::writing(src, key)
+  desk_focus(t)
+  let ser = "先看 [季度路线图](https://app.still.fail/w/ws2/s/st9/chats/s-p1)"
+  t.paste(ser)
+  t.frame()
+  t.enter()
+  t.frame()
+  // Dialog is now open (sffixture answered chat.outsideRefs synchronously)
+  if !(t.find("分享对话") is Some(_)) {
+    panic("expected 分享对话 dialog open")
+  }
+  let refs_before = named(calls, "chat.outsideRefs").length()
+  // Mutate draft while confirmation is open (add attachment -> bumps local_content_seq)
+  sfbase::writing_add(src, w, "ws1/st1", "note.txt", utf16::encode_utf8("hi"))
+  t.frame()
+  // A stale confirmation must open a fresh dialog without sharing or sending.
+  t.tap_text("分享并发送")
+  t.frame()
+  if !(sfbase::outside_asking(key) is Some(_)) {
+    panic("stale confirmation must ask again")
+  }
+  if !(named(calls, "chat.outsideShare").length() == 0 && named(calls, "chat.send").length() == 0) {
+    panic("stale confirmation must not call chat.outsideShare or chat.send")
+  }
+  if !(named(calls, "chat.outsideRefs").length() == refs_before + 1) {
+    panic("stale confirmation must recheck exactly once")
+  }
+  if sfbase::toast_words() != sf::t("web-main.outside.changed") { panic("missing draft change notice") }
+  t.run_for(ui::move_most_ms)
+  if t.find("分享对话").is_none() || t.find("分享并发送").is_none() { panic("replacement panel lost during dismissal") }
+  t.tap_text("分享并发送")
+  t.run_for(ui::move_most_ms)
+  if named(calls, "chat.outsideShare").length() != 1 || named(calls, "chat.send").length() != 1 || sfbase::outside_asking(key).is_some() {
+    panic("only the second confirmation should share and send once")
+  }
+  // Same text + same attachment count (1 file replaced by another -> core bumps contentRev 1 -> 2):
+  // immutable OutsideAsk.content_rev detects stale immediately and aborts on confirm with 0 share / 0 send.
+  let raw2 = sffixture::fixture("chat")
+  let calls2 : Array[Made] = []
+  let ver2 : Array[Int] = [1]
+  let make_v2 = fn(ver : Int, crev : Int, fname : String) -> codec::Json {
+    codec::Json::Object(collections::ordered_map_from_array([
+      ("text", codec::Json::String(ser)),
+      ("rev", codec::Json::Number(ver.to_double(), Option::None)),
+      ("version", codec::Json::Number(ver.to_double(), Option::None)),
+      ("draftId", codec::Json::String("d-rep")),
+      ("contentRev", codec::Json::Number(crev.to_double(), Option::None)),
+      ("encoding", codec::Json::Number(1.0, Option::None)),
+      ("quotes", codec::Json::Array([])),
+      ("files", codec::Json::Array([codec::Json::Object(collections::ordered_map_from_array([
+        ("id", codec::Json::String("f-\{crev}")),
+        ("name", codec::Json::String(fname)),
+      ]))])),
+      ("ready", codec::Json::True),
+    ]))
+  }
+  let empty = signals::ref_new(false)
+  let hold_text = signals::ref_new(false)
+  let topic2 = signals::signal(Some(make_v2(1, 1, "a.txt")))
+  let src2 = sfbase::Source::{
+    ..raw2,
+    topic_read: fn(name, params) {
+      if name == "composer" && settings::text(Some(codec::Json::Object(params)), "key") == "ws1/st1:s-rep" {
+        sfbase::Topic::{ value: topic2.get(), error: Option::None, version: ver2[0] }
+      } else {
+        (raw2.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      calls2.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "chat.outsideRefs" =>
+        done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+          ("chats", codec::Json::Array(if empty.v { [] } else { [outside_chat("s-p1", "季度路线图", true)] })),
+        ]))))
+        "composer.text" if hold_text.v => () // the fixture normally answers with only version
+        "chat.outsideShare" => () // release before or after the updated topic below
+        _ => (raw2.call)(name, params, done)
+      }
+    },
+  }
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let w2 = sfbase::writing(src2, "ws1/st1:s-rep")
+    let _ = ui::field(root, w2.field, label="composer-rep")
+    root.reacts(fn() { w2.text.get() }, fn(_) { })
+  }, w=400.0, h=200.0, loc="src/sfapp/mention_rendering_wbtest_test.pion:365:1-365:1@stillfail")
+  t2.frame()
+  let sent2 : Array[Int] = [0]
+  sfbase::send_sharing(src2, "ws1/st1:s-rep", "ws1/st1", ser, fn(_) { sent2[0] += 1 })
+  let ask = match sfbase::outside_asking("ws1/st1:s-rep") {
+    Some(s) => s
+    Option::None => panic("expected outside dialog open for replaced-attachment check")
+  }
+  // Another window replaces a.txt with b.txt (same text, same files_len=1, bumped contentRev=2)
+  ver2[0] += 1
+  topic2.set(Some(make_v2(2, 2, "b.txt")))
+  t2.frame()
+  sfbase::outside_yes(src2, ask)
+  if !(sfbase::outside_asking("ws1/st1:s-rep") is Some(_) && named(calls2, "chat.outsideRefs").length() == 2 &&
+    named(calls2, "chat.outsideShare").length() == 0 &&
+    sent2[0] == 0) {
+    panic("replaced attachment with same count must abort stale OutsideAsk with 0 share and 0 send")
+  }
+  let key2 = "ws1/st1:s-rep"
+  let confirm = fn() {
+    match sfbase::outside_asking(key2) {
+      Some(current) => sfbase::outside_yes(src2, current)
+      None => panic("missing fresh confirmation")
+    }
+  }
+  let changed = mention_obj([("code", codec::Json::String("draft_changed"))])
+  confirm()
+  let notice = sfbase::app.toast.get().n
+  (named(calls2, "chat.outsideShare")[0].done)(Err(changed))
+  sfbase::outside_yes(src2, ask)
+  if sfbase::outside_asking(key2).is_some() || named(calls2, "chat.outsideRefs").length() != 2 || sent2[0] != 0 ||
+  sfbase::app.toast.get().n == notice || sfbase::toast_words() != sf::t("web-main.outside.changed") {
+    panic("draft_changed before the topic must close and warn without rechecking stale content")
+  }
+  ver2[0] += 1
+  topic2.set(Some(make_v2(3, 3, "c.txt")))
+  t2.frame()
+  sfbase::send_sharing(src2, key2, "ws1/st1", ser, fn(_) { sent2[0] += 1 })
+  confirm()
+  ver2[0] += 1
+  topic2.set(Some(make_v2(4, 4, "d.txt")))
+  t2.frame()
+  (named(calls2, "chat.outsideShare")[1].done)(Err(changed))
+  if sfbase::outside_asking(key2).is_none() || named(calls2, "chat.outsideRefs").length() != 4 || sent2[0] != 0 {
+    panic("draft_changed after a new topic must ask again exactly once")
+  }
+  empty.v = true
+  ver2[0] += 1
+  topic2.set(Some(make_v2(5, 5, "e.txt")))
+  t2.frame()
+  confirm()
+  if sfbase::outside_asking(key2).is_some() || named(calls2, "chat.outsideRefs").length() != 5 || sent2[0] != 0 {
+    panic("no chats on recheck must close without sending")
+  }
+  empty.v = false
+  let w2 = sfbase::writing(src2, key2)
+  sfbase::send_sharing(src2, key2, "ws1/st1", ser, fn(_) { sent2[0] += 1 })
+  sfbase::writing_recalled.insert(key2)
+  confirm()
+  sfbase::writing_recalled.remove(key2)
+  if sfbase::outside_asking(key2).is_some() || named(calls2, "chat.outsideRefs").length() != 6 || sent2[0] != 0 {
+    panic("recall mode changed while asking, cannot reuse send")
+  }
+  for replacement in ["local", ""] {
+    sfbase::refs_put(key2, w2.field, ser)
+    sfbase::send_sharing(src2, key2, "ws1/st1", ser, fn(_) { sent2[0] += 1 })
+    sfbase::refs_put(key2, w2.field, replacement)
+    confirm()
+    if sfbase::outside_asking(key2).is_some() || sent2[0] != 0 { panic("removed mention must not send") }
+  }
+  if named(calls2, "chat.outsideRefs").length() != 8 || named(calls2, "chat.outsideShare").length() != 2 {
+    panic("removed mentions must not issue another lookup or share")
+  }
+  // Keep the IME composition active until the stale confirmation reads the new draft.
+  calls2.clear()
+  sfbase::refs_put(key2, w2.field, ser)
+  sfbase::send_sharing(src2, key2, "ws1/st1", ser, fn(_) { sent2[0] += 1 })
+  sfbase::refs_put(key2, w2.field, ser + " 约")
+  t2.tap(20.0, 12.0)
+  let end = utf16::len(w2.field.text())
+  w2.field.pick(end, end)
+  t2.compose("明天")
+  if !w2.field.composing() { panic("expected marked text before recheck") }
+  hold_text.v = true
+  confirm()
+  let committed = ser + " 约明天"
+  let writes = named(calls2, "composer.text")
+  if writes.length() != 1 || settings::text(Some(writes[0].params), "text") != committed ||
+  w2.field.composing() || w2.text.get() != committed || named(calls2, "chat.outsideRefs").length() != 1 {
+    panic("recheck must write the composition and wait for its reply")
+  }
+  (writes[0].done)(Ok(mention_obj([
+    ("version", codec::Json::Number(5.0, Option::None)),
+    ("draftId", codec::Json::String("d-rep")),
+    ("contentRev", codec::Json::Number(6.0, Option::None)),
+  ])))
+  let checks = named(calls2, "chat.outsideRefs")
+  if checks.length() != 2 || settings::text(Some(checks[1].params), "text") != committed ||
+  !named(calls2, "chat.outsideShare").is_empty() || sent2[0] != 0 {
+    panic("recheck must ask about the committed text without sharing or sending")
+  }
+  guard sfbase::outside_asking(key2) is Some(current) else { panic("missing confirmation after composition") }
+  if current.draft_id != "d-rep" || current.content_rev != 6.0 { panic("confirmation kept the pre-IME revision") }
+  confirm()
+  let shares = named(calls2, "chat.outsideShare")
+  if shares.length() != 1 || settings::text(Some(shares[0].params), "text") != committed ||
+  settings::number(Some(shares[0].params), "contentRev") != 6.0 {
+    panic("share must use the acknowledged text and revision")
+  }
+  (shares[0].done)(Ok(mention_obj([])))
+  if sent2[0] != 1 { panic("expected one send after explicit confirmation") }
+  sfbase::outside_gone(current)
+}
+
+///|
+test "mention_s11: four window sizes render composer with @mention without brackets or crash" {
+  let sizes : Array[(String, Double, Double, Int)] = [
+    ("phone", 390.0, 844.0, 2),
+    ("medium", 768.0, 1024.0, 0),
+    ("compact", 1024.0, 768.0, 0),
+    ("wide", 1440.0, 900.0, 0),
+  ]
+  for s in sizes {
+    let (label, w, h, platform) = s
+    let calls : Array[Made] = []
+    let t = fake_core(calls, platform=platform)
+    if w != 390.0 || h != 844.0 {
+      t.resize(w, h)
+      t.run_for(ui::move_most_ms)
+    }
+    outside_tap_field(t, "发消息")
+    t.paste("同步 [首页的列表改成按天分组](https://app.still.fail/w/ws1/s/st1/chats/c2) 进展")
+    t.draw()
+    let (_, ed, _, _) = t.ime()
+    if !(ed == "同步 @首页的列表改成按天分组 进展") {
+      panic("\{label}: unexpected editor text: " + ed)
+    }
+    let drawn = collections::arr_map(t.words(), fn(x) { x.0 }).join("|")
+    if drawn.contains("@[首页") {
+      panic("\{label}: drew stray brackets: " + drawn)
+    }
+  }
+}
+
+///|
+test "mention_s11: UI-thread local parse/style/runs timing percentiles across lengths and mention counts" {
+  let make_doc = fn(mentions : Int, pad_words : Int) -> String {
+    let parts : Array[String] = []
+    for i in 0..<mentions {
+      parts.push("请查看 [发布清单\{i}](https://app.still.fail/w/ws1/s/st1/chats/s-c\{i}) 和 **重点** `code` ")
+    }
+    for _ in 0..<pad_words {
+      parts.push("普通正文段落内容 ")
+    }
+    parts.join("")
+  }
+  let cases : Array[(String, String)] = [
+    ("short_1m", make_doc(1, 2)),
+    ("med_5m", make_doc(5, 20)),
+    ("long_20m", make_doc(20, 80)),
+    ("xl_50m", make_doc(50, 200)),
+  ]
+  let summary : Array[String] = []
+  for c in cases {
+    let (label, doc) = c
+    let times : Array[Double] = []
+    let stages : Array[Array[Int64]] = [[], [], [], []]
+    let iters = 200
+    for sample in 0..<(iters + 10) {
+      let t0 = clock_monotonic_us()
+      let shown = words::parse_mentions(doc)
+      let t1 = clock_monotonic_us()
+      let ser = words::serialize_mentions(shown)
+      let t2 = clock_monotonic_us()
+      let _ = words::words_styles_of(ser, marks=false)
+      let t3 = clock_monotonic_us()
+      let _ = words::words_runs_of(ser, marks=false)
+      let t4 = clock_monotonic_us()
+      if sample >= 10 {
+        times.push((t4 - t0).to_double())
+        stages[0].push(t1 - t0)
+        stages[1].push(t2 - t1)
+        stages[2].push(t3 - t2)
+        stages[3].push(t4 - t3)
+      }
+    }
+    collections::arr_sort_by(times, fn(a, b) { a.compare(b) })
+    let p50 = times[iters / 2 - 1]
+    let p95 = times[(iters * 95) / 100 - 1]
+    let p99 = times[(iters * 99) / 100 - 1]
+    if p99 <= 0.0 { panic("monotonic timing unavailable: " + label) }
+    let fmt = fn(us : Double) { dmath::format_double_shortest(us) + "us/" + dmath::format_double_shortest(us / 1000.0) + "ms" }
+    let names = ["parse", "serialize", "styles", "runs"]
+    for j in 0..<4 {
+      let xs = stages[j]
+      xs.sort()
+      ui::log("MENTION_STAGE \{label} \{names[j]} p50/p95/p99 us \{xs[99]}/\{xs[189]}/\{xs[197]}")
+    }
+    summary.push("\{label}(len=\{utf16::len(doc)}):p50=\{fmt(p50)},p95=\{fmt(p95)},p99=\{fmt(p99)}")
+  }
+  ui::log("MENTION_PARSE_TIMING " + summary.join(" | "))
+}
+
+///|
+test "mention_s11: pasting outside mention and sending immediately while composer.text is in flight completes share+send in one shot" {
+  new_run()
+  let base = sffixture::fixture("chat")
+  let calls : Array[Made] = []
+  let held_text : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+  let held_refs : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+  let held_share : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+  let composer_v : signals::Signal[Option[codec::Json]] = signals::signal(Some(codec::Json::Object(collections::ordered_map_from_array([
+    ("text", codec::Json::String("")),
+    ("rev", codec::Json::Number(0.0, Option::None)),
+    ("draftId", codec::Json::String("d-1")),
+    ("contentRev", codec::Json::Number(1.0, Option::None)),
+    ("encoding", codec::Json::Number(1.0, Option::None)),
+    ("quotes", codec::Json::Array([])),
+    ("files", codec::Json::Array([])),
+    ("uploading", codec::Json::False),
+    ("ready", codec::Json::False),
+    ("starting", codec::Json::False),
+    ("version", codec::Json::Number(1.0, Option::None)),
+  ]))))
+  let composer_ver = signals::ref_new(1)
+  let src : sfbase::Source = sfbase::Source::{
+    ..base,
+    topic_read: fn(name, params) {
+      if name == "composer" && settings::text(Some(codec::Json::Object(params)), "key") == "ws1/st1:s-c1" {
+        sfbase::Topic::{ value: composer_v.get(), error: Option::None, version: composer_ver.v }
+      } else {
+        (base.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      calls.push(Made::{ name: name, params: params, bytes: Option::None, done: done })
+      match name {
+        "composer.text" => held_text.push(done)
+        "chat.outsideRefs" => held_refs.push(done)
+        "chat.outsideShare" => held_share.push(done)
+        "chat.send" => done(Ok(codec::Json::Object(collections::ordered_map_new())))
+        _ => (base.call)(name, params, done)
+      }
+    },
+  }
+  sfbase::open_chat(sfbase::ChatRef::{ station: "ws1/st1", session: "s-c1", title: "整理发布清单", station_name: "Willow" })
+  let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=1280.0, h=800.0, platform=0, loc="src/sfapp/mention_rendering_wbtest_test.pion@stillfail")
+  t.run_for(ui::move_most_ms)
+  desk_focus(t)
+  let ser = "先看 [季度路线图](https://app.still.fail/w/ws2/s/st9/chats/s-p1)"
+  t.paste(ser)
+  t.frame()
+  if !(held_text.length() == 1) {
+    panic("expected 1 in-flight composer.text after paste, got \{held_text.length()}")
+  }
+  // Immediately press Enter while composer.text is still in flight
+  t.enter()
+  t.frame()
+  // composer_submit must NOT issue a duplicate composer.text for identical words
+  if !(held_text.length() == 1) {
+    panic("composer_submit issued duplicate composer.text: \{held_text.length()}")
+  }
+  // send_sharing waits for in-flight composer.text to settle before creating immutable OutsideAsk / chat.outsideRefs
+  if !(held_refs.length() == 0) {
+    panic("expected 0 chat.outsideRefs while composer.text is still in flight, got \{held_refs.length()}")
+  }
+  // In-flight composer.text now answers with bumped contentRev=2 and echoes the same text
+  composer_ver.v += 1
+  composer_v.set(Some(codec::Json::Object(collections::ordered_map_from_array([
+    ("text", codec::Json::String(ser)),
+    ("rev", codec::Json::Number(1.0, Option::None)),
+    ("draftId", codec::Json::String("d-1")),
+    ("contentRev", codec::Json::Number(2.0, Option::None)),
+    ("encoding", codec::Json::Number(1.0, Option::None)),
+    ("quotes", codec::Json::Array([])),
+    ("files", codec::Json::Array([])),
+    ("uploading", codec::Json::False),
+    ("ready", codec::Json::True),
+    ("starting", codec::Json::False),
+    ("version", codec::Json::Number(2.0, Option::None)),
+  ]))))
+  (held_text[0])(Ok(codec::Json::Object(collections::ordered_map_from_array([
+    ("version", codec::Json::Number(2.0, Option::None)),
+    ("draftId", codec::Json::String("d-1")),
+    ("contentRev", codec::Json::Number(2.0, Option::None)),
+  ]))))
+  t.frame()
+  if !(held_refs.length() == 1) {
+    panic("expected 1 chat.outsideRefs once composer.text settled, got \{held_refs.length()}")
+  }
+  // chat.outsideRefs answers -> dialog opens without false stale re-check
+  (held_refs[0])(Ok(codec::Json::Object(collections::ordered_map_from_array([("chats", codec::Json::Array([outside_chat("s-p1", "季度路线图", true)]))]))))
+  t.frame()
+  t.run_for(ui::move_most_ms)
+  if !(held_refs.length() == 1) {
+    panic("in-flight composer.text echo falsely triggered stale outsideRefs re-check: \{held_refs.length()}")
+  }
+  if !(t.find("分享对话") is Some(_)) {
+    panic("expected 分享对话 dialog open")
+  }
+  // Confirm -> chat.outsideShare receives updated contentRev=2 and succeeds in one shot
+  t.tap_text("分享并发送")
+  t.frame()
+  if !(held_share.length() == 1) {
+    panic("expected 1 chat.outsideShare call, got \{held_share.length()}")
+  }
+  let share_calls = named(calls, "chat.outsideShare")
+  if !(settings::number(Some(share_calls[0].params), "contentRev").to_int() == 2) {
+    panic("expected chat.outsideShare to carry updated contentRev=2, got: " + share_calls[0].params.stringify())
+  }
+  (held_share[0])(Ok(codec::Json::Object(collections::ordered_map_new())))
+  t.frame()
+  t.frame()
+  if !(named(calls, "chat.send").length() == 1) {
+    panic("expected 1 chat.send after one-shot share, got \{named(calls, "chat.send").length()}")
+  }
+}
+
+///|
+test "mention_s11: multi-line recall with @mention preserves upstream caret affinity and undo-to-original" {
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls)
+  let key = "ws1/st1:s-c1"
+  let w = sfbase::writing(src, key)
+  desk_focus(t)
+  let orig = "第一行 [首页](https://app.still.fail/w/ws1/s/st1/chats/c2)\n第二行"
+  let edited = "第一行 [首页](https://app.still.fail/w/ws1/s/st1/chats/c2) 改\n第二行"
+  // Recall moving upwards (first_line_end = true): caret sits at end of line 1 with upstream affinity and undo->orig
+  sfbase::refs_recall_put(key, w.field, edited, orig, true)
+  t.frame()
+  if !(w.field.text() == "第一行 @首页 改\n第二行") {
+    panic("unexpected recalled editor text: " + w.field.text())
+  }
+  if !(w.field.spans().length() == 1) {
+    panic("expected 1 atomic mention span in recalled message, got \{w.field.spans().length()}")
+  }
+  if !(w.field.caret_lines().0) {
+    panic("expected caret on first line after upward multi-line recall")
+  }
+  // Cmd+Z must undo back to original recalled display text AND preserve mention link identity
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  if !(w.field.text() == "第一行 @首页\n第二行") {
+    panic("undo on edited recalled message did not restore original display text: " + w.field.text())
+  }
+  if !(sfbase::refs_serialized(key, w.field) == orig) {
+    panic("undo on edited recalled message lost mention link identity: " + sfbase::refs_serialized(key, w.field))
+  }
+}
+
+///|
+test "mention_s11: recall recheck sends edited text B instead of stale A, and local fast-path arms draftId/contentRev" {
+  let calls : Array[Made] = []
+  let held_refs : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+  let take_count : Array[Int] = [0]
+  let raw = sffixture::fixture("chat")
+  let src = sfbase::Source::{
+    ..raw,
+    call: fn(name, params, done) {
+      calls.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "chat.outsideRefs" => held_refs.push(done)
+        "composer.take" => {
+          take_count[0] += 1
+          if take_count[0] == 1 {
+            done(Err(codec::Json::Object(collections::ordered_map_from_array([
+              ("code", codec::Json::String("draft_changed")),
+              ("message", codec::Json::String("draft changed")),
+            ]))))
+          } else {
+            done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+              ("text", codec::Json::String(settings::text(Some(params), "text"))),
+              ("attachments", codec::Json::Array([])),
+              ("quotes", codec::Json::Array([])),
+            ]))))
+          }
+        }
+        _ => (raw.call)(name, params, done)
+      }
+    },
+  }
+  let key = "ws1/st1:s-c1"
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let w = sfbase::writing(src, key)
+    let _ = ui::field(root, w.field, label="composer")
+  }, w=400.0, h=200.0, loc="src/sfapp/mention_rendering_wbtest_test.pion:560:1-560:1@stillfail")
+  t.frame()
+  let w = sfbase::writing(src, key)
+  // Part A: editing recalled message A -> B while chat.outsideRefs is in flight aborts cleanly (0 dialog, 0 send)
+  let text_a = "发A [外](https://app.still.fail/w/ws2/s/st2/chats/p1)"
+  let text_b = "发B 无外部引用"
+  sfbase::refs_put(key, w.field, text_a)
+  let sent_confirmed : Array[String] = []
+  sfbase::send_sharing(src, key, "ws1/st1", text_a, fn(confirmed) { sent_confirmed.push(confirmed) })
+  if !(held_refs.length() == 1) {
+    panic("expected 1 chat.outsideRefs for text A, got \{held_refs.length()}")
+  }
+  sfbase::refs_put(key, w.field, text_b)
+  (held_refs[0])(Ok(codec::Json::Object(collections::ordered_map_from_array([("chats", codec::Json::Array([]))]))))
+  if !(sent_confirmed.is_empty() && sfbase::outside_asking(key) is Option::None) {
+    panic("editing during chat.outsideRefs wait must abort without sending stale A or unsubmitted B: " + sent_confirmed.join(","))
+  }
+  // Part B: draft_changed aborts send (0 auto-resend), adopts core's pushed composer topic, and only sends when user
+  // submits again — covering BOTH (B1) same draftId + new contentRev and (B2) new draftId + same contentRev,
+  // Part C takes immediately when a text update is pending and omits the old revision.
+  let fast_key = "ws1/st1:s-c2"
+  let core_draft_id : Array[String] = ["d-fast"]
+  let core_rev : Array[Int] = [2]
+  let core_text : Array[String] = ["核心更新后"]
+  let take_ok : Array[Int] = [0]
+  let held_fast_text : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+  let fast_ver : Array[Int] = [1]
+  let make_composer_json = fn(ver : Int, did : String, rev : Int, text : String) -> codec::Json {
+    codec::Json::Object(collections::ordered_map_from_array([
+      ("text", codec::Json::String(text)),
+      ("rev", codec::Json::Number(ver.to_double(), Option::None)),
+      ("version", codec::Json::Number(ver.to_double(), Option::None)),
+      ("draftId", codec::Json::String(did)),
+      ("contentRev", codec::Json::Number(rev.to_double(), Option::None)),
+      ("encoding", codec::Json::Number(1.0, Option::None)),
+      ("quotes", codec::Json::Array([])),
+      ("files", codec::Json::Array([])),
+      ("ready", codec::Json::True),
+    ]))
+  }
+  let fast_topic_val = signals::signal(Some(make_composer_json(1, "d-fast", 1, "普通文本")))
+  let fast_calls : Array[Made] = []
+  let fast_src = sfbase::Source::{
+    ..raw,
+    topic_read: fn(name, params) {
+      if name == "composer" && settings::text(Some(codec::Json::Object(params)), "key") == fast_key {
+        sfbase::Topic::{ value: fast_topic_val.get(), error: Option::None, version: fast_ver[0] }
+      } else {
+        (raw.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      fast_calls.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "draft.get" => done(Ok(codec::Json::Object(collections::ordered_map_new())))
+        "composer.text" => held_fast_text.push(done)
+        "composer.take" => {
+          let got_id = settings::text(Some(params), "draftId")
+          let got_rev = settings::number(Some(params), "contentRev").to_int()
+          if got_id != "" && (got_id != core_draft_id[0] || got_rev != core_rev[0]) {
+            // Core guarantees pushing latest composer topic on draft_changed
+            fast_ver[0] += 1
+            fast_topic_val.set(Some(make_composer_json(fast_ver[0], core_draft_id[0], core_rev[0], core_text[0])))
+            done(Err(codec::Json::Object(collections::ordered_map_from_array([
+              ("code", codec::Json::String("draft_changed")),
+              ("message", codec::Json::String("draft changed")),
+            ]))))
+          } else {
+            take_ok[0] += 1
+            done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+              ("text", codec::Json::String(core_text[0])),
+              ("attachments", codec::Json::Array([])),
+              ("quotes", codec::Json::Array([])),
+            ]))))
+          }
+        }
+        _ => (raw.call)(name, params, done)
+      }
+    },
+  }
+  let t2 = ui::Tester::tree(fn(root : view::View) {
+    let w2 = sfbase::writing(fast_src, fast_key)
+    let _ = ui::field(root, w2.field, label="composer-fast")
+    root.reacts(fn() { w2.text.get() }, fn(_) { })
+  }, w=400.0, h=200.0, loc="src/sfapp/mention_rendering_wbtest_test.pion:600:1-600:1@stillfail")
+  t2.frame()
+  let w2 = sfbase::writing(fast_src, fast_key)
+  // Case B1: same draftId, new contentRev (1 -> 2): first take fails draft_changed, 0 auto-resend, adopts new draft!
+  sfbase::send_sharing(fast_src, fast_key, "ws1/st1", "普通文本", fn(_) {
+    sfbase::writing_take(fast_src, w2, fn(_) { })
+  })
+  t2.frame()
+  let takes_b1 = named(fast_calls, "composer.take")
+  if !(takes_b1.length() == 1 && take_ok[0] == 0 && w2.field.text() == "核心更新后") {
+    panic("draft_changed must abort without auto-resend and adopt new draft: takes=\{takes_b1.length()} ok=\{take_ok[0]} field=\{w2.field.text()}")
+  }
+  // User sees updated draft and submits again -> succeeds once with contentRev=2
+  sfbase::send_sharing(fast_src, fast_key, "ws1/st1", "核心更新后", fn(_) {
+    sfbase::writing_take(fast_src, w2, fn(_) { })
+  })
+  t2.frame()
+  let takes_b1_after = named(fast_calls, "composer.take")
+  if !(takes_b1_after.length() == 2 && settings::number(Some(takes_b1_after[1].params), "contentRev").to_int() == 2 && take_ok[0] == 1) {
+    panic("expected user retry to succeed once at rev=2, got len=\{takes_b1_after.length()} ok=\{take_ok[0]}")
+  }
+  // Case B2: new draftId ("d-reborn"), SAME contentRev (2 == 2): aborts, adopts new draftId, user retry succeeds once
+  core_draft_id[0] = "d-reborn"
+  core_rev[0] = 2
+  core_text[0] = "重启后新草稿"
+  sfbase::refs_put(fast_key, w2.field, "核心更新后")
+  sfbase::send_sharing(fast_src, fast_key, "ws1/st1", "核心更新后", fn(_) {
+    sfbase::writing_take(fast_src, w2, fn(_) { })
+  })
+  t2.frame()
+  if !(named(fast_calls, "composer.take").length() == 3 && take_ok[0] == 1 && w2.field.text() == "重启后新草稿") {
+    panic("new draftId draft_changed must abort without auto-resend and adopt new draft")
+  }
+  sfbase::send_sharing(fast_src, fast_key, "ws1/st1", "重启后新草稿", fn(_) {
+    sfbase::writing_take(fast_src, w2, fn(_) { })
+  })
+  t2.frame()
+  let takes_b2 = named(fast_calls, "composer.take")
+  if !(takes_b2.length() == 4 &&
+    settings::text(Some(takes_b2[3].params), "draftId") == "d-reborn" &&
+    settings::number(Some(takes_b2[3].params), "contentRev").to_int() == 2 &&
+    take_ok[0] == 2) {
+    panic("expected user retry with (d-reborn, rev=2) to succeed once, got len=\{takes_b2.length()} ok=\{take_ok[0]}")
+  }
+  // Part C: in_flight_text > 0 fast-path queues take immediately after composer.text without guarding an obsolete revision
+  core_rev[0] = 3
+  core_text[0] = "新输入"
+  sfbase::refs_put(fast_key, w2.field, "新输入")
+  sfbase::writing_text(fast_src, w2, "新输入")
+  sfbase::send_sharing(fast_src, fast_key, "ws1/st1", "新输入", fn(_) {
+    sfbase::writing_take(fast_src, w2, fn(_) { })
+  })
+  if !(named(fast_calls, "composer.take").length() == 5) {
+    panic("fast path waited for composer.text")
+  }
+  (held_fast_text[0])(Ok(codec::Json::Object(collections::ordered_map_from_array([
+    ("version", codec::Json::Number(5.0, Option::None)),
+    ("draftId", codec::Json::String("d-reborn")),
+    ("contentRev", codec::Json::Number(3.0, Option::None)),
+  ]))))
+  let takes_after = named(fast_calls, "composer.take")
+  if !(takes_after.length() == 5 &&
+    settings::field(Some(takes_after[4].params), "draftId").is_none() &&
+    settings::field(Some(takes_after[4].params), "contentRev").is_none() &&
+    take_ok[0] == 3) {
+    panic("expected one unguarded take, got \{takes_after.length()} ok=\{take_ok[0]}")
+  }
+  // Part D (R5): recall send of A when another window adds attachment new.txt to draft D (rev=2):
+  // take(text=A, rev=1) fails draft_changed -> 0 chat.send (neither new.txt nor D is sent unreviewed),
+  // and draft D + new.txt are preserved!
+  let recall_key = "ws1/st1:s-c3"
+  let recall_ver : Array[Int] = [1]
+  let recall_topic = signals::signal(Some(make_composer_json(1, "d-unsent", 1, "未发草稿D")))
+  let recall_calls : Array[Made] = []
+  let recall_src = sfbase::Source::{
+    ..raw,
+    topic_read: fn(name, params) {
+      if name == "composer" && settings::text(Some(codec::Json::Object(params)), "key") == recall_key {
+        sfbase::Topic::{ value: recall_topic.get(), error: Option::None, version: recall_ver[0] }
+      } else {
+        (raw.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      recall_calls.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "composer.take" => {
+          let got_rev = settings::number(Some(params), "contentRev").to_int()
+          if got_rev != 2 {
+            recall_ver[0] += 1
+            recall_topic.set(Some(codec::Json::Object(collections::ordered_map_from_array([
+              ("text", codec::Json::String("未发草稿D")),
+              ("rev", codec::Json::Number(2.0, Option::None)),
+              ("version", codec::Json::Number(2.0, Option::None)),
+              ("draftId", codec::Json::String("d-unsent")),
+              ("contentRev", codec::Json::Number(2.0, Option::None)),
+              ("encoding", codec::Json::Number(1.0, Option::None)),
+              ("quotes", codec::Json::Array([])),
+              ("files", codec::Json::Array([codec::Json::Object(collections::ordered_map_from_array([
+                ("id", codec::Json::String("f-new")),
+                ("name", codec::Json::String("new.txt")),
+              ]))])),
+              ("ready", codec::Json::True),
+            ]))))
+            done(Err(codec::Json::Object(collections::ordered_map_from_array([
+              ("code", codec::Json::String("draft_changed")),
+              ("message", codec::Json::String("draft D gained attachment new.txt")),
+            ]))))
+          } else {
+            done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+              ("text", codec::Json::String(settings::text(Some(params), "text"))),
+              ("attachments", codec::Json::Array([])),
+              ("quotes", codec::Json::Array([])),
+            ]))))
+          }
+        }
+        _ => (raw.call)(name, params, done)
+      }
+    },
+  }
+  let t3 = ui::Tester::tree(fn(root : view::View) {
+    let w3 = sfbase::writing(recall_src, recall_key)
+    let _ = ui::field(root, w3.field, label="composer-recall-d")
+    root.reacts(fn() { w3.text.get() }, fn(_) { })
+  }, w=400.0, h=200.0, loc="src/sfapp/mention_rendering_wbtest_test.pion:710:1-710:1@stillfail")
+  t3.frame()
+  let w3 = sfbase::writing(recall_src, recall_key)
+  let hist_a = "历史消息A"
+  let sent_texts : Array[String] = []
+  sfbase::send_sharing(recall_src, recall_key, "ws1/st1", hist_a, fn(confirmed) {
+    sfbase::writing_take(recall_src, w3, words=confirmed, fn(res) {
+      match res {
+        Some(v) => sent_texts.push(settings::text(Some(v), "text"))
+        Option::None => ()
+      }
+    })
+  })
+  t3.frame()
+  let r_takes = named(recall_calls, "composer.take")
+  if !(r_takes.length() == 1 &&
+    settings::number(Some(r_takes[0].params), "contentRev").to_int() == 1 &&
+    sent_texts.is_empty() &&
+    named(recall_calls, "chat.send").length() == 0) {
+    panic("recall draft_changed must abort with 0 send (never auto-send new.txt or D): takes=\{r_takes.length()} sent=\{sent_texts.length()}")
+  }
+  if !(w3.text.untracked() == "未发草稿D" && w3.files.untracked().length() == 1) {
+    panic("recall draft_changed must preserve draft D and adopt new.txt, got text=\{w3.text.untracked()} files=\{w3.files.untracked().length()}")
+  }
+}
+
+///|
+test "mention_s11: clearing or escaping recalled outside message during chat.outsideRefs wait aborts with 0 dialog and 0 send" {
+  new_run()
+  sf::set_words(sfbase::fill)
+  let calls : Array[Made] = []
+  let held_refs : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+  let raw = sffixture::fixture("chat")
+  let src = sfbase::Source::{
+    ..raw,
+    call: fn(name, params, done) {
+      calls.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "chat.outsideRefs" => held_refs.push(done)
+        "chat.said.mine" =>
+        done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+          ("items", codec::Json::Array([codec::Json::Object(collections::ordered_map_from_array([
+            ("key", codec::Json::String("s:5")),
+            ("seq", codec::Json::Number(5.0, Option::None)),
+            ("text", codec::Json::String("发A [外](https://app.still.fail/w/ws2/s/st2/chats/p1)")),
+          ]))])),
+          ("first", codec::Json::True),
+          ("ceiling", codec::Json::Number(5.0, Option::None)),
+        ]))))
+        _ => (raw.call)(name, params, done)
+      }
+    },
+  }
+  // Real app_tree + real ↑ recall + real composer_submit + real Esc back to non-empty draft D
+  let r = sfbase::ChatRef::{ station: "ws1/st1", session: "s-c1", title: "整理发布清单", station_name: "Willow" }
+  sfbase::open_chat(r)
+  let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=1280.0, h=800.0, platform=0, loc="src/sfapp/mention_rendering_wbtest_test.pion@stillfail")
+  t.run_for(ui::move_most_ms)
+  t.draw()
+  t.tap_text("发消息")
+  t.run_for(ui::move_most_ms)
+  let key = "ws1/st1:s-c1"
+  let f = recall_field(src)
+  // Start with unsent draft D in the composer, then recall outside message A via ↑, press Enter to submit via real
+  // composer_submit, then press Esc to exit recall back to draft D while chat.outsideRefs is still in flight.
+  t.type_text("未发草稿D")
+  t.frame()
+  recall_up(t)
+  t.enter()
+  t.frame()
+  t.frame()
+  if !(held_refs.length() == 1) {
+    panic("expected 1 chat.outsideRefs from real recall composer_submit, got \{held_refs.length()}")
+  }
+  // Press Esc to exit recall back to non-empty draft D while chat.outsideRefs is held
+  t.key(ui::key_escape)
+  t.frame()
+  if !(f.text() == "未发草稿D") {
+    panic("expected Esc to restore draft D, got: " + f.text())
+  }
+  // Release chat.outsideRefs -> stale -> must abort with 0 dialog and 0 send (must NOT send A or D!)
+  (held_refs[0])(Ok(codec::Json::Object(collections::ordered_map_from_array([
+    ("chats", codec::Json::Array([outside_chat("s-p1", "外", true)])),
+  ]))))
+  t.frame()
+  if !(sfbase::outside_asking(key) is Option::None && named(calls, "chat.send").length() == 0) {
+    panic("Esc from recall during chat.outsideRefs wait must abort with 0 dialog and 0 send")
+  }
+  // Also verify clearing to empty aborts with 0 dialog and 0 send even when outsideRefs returns 0 chats
+  let msg_a = "发A [外](https://app.still.fail/w/ws2/s/st2/chats/p1)"
+  let sent_count : Array[Int] = [0]
+  sfbase::refs_put(key, f, msg_a)
+  sfbase::send_sharing(src, key, "ws1/st1", msg_a, fn(_) { sent_count[0] += 1 })
+  sfbase::refs_put(key, f, "")
+  (held_refs[1])(Ok(codec::Json::Object(collections::ordered_map_from_array([("chats", codec::Json::Array([]))]))))
+  if !(sfbase::outside_asking(key) is Option::None && sent_count[0] == 0 && named(calls, "chat.send").length() == 0) {
+    panic("clearing field to empty during chat.outsideRefs wait must abort with 0 dialog and 0 send")
+  }
+  // Also verify: draft D has in-flight composer.text -> ↑ recall A and submit (parks on_text_settled) ->
+  // Esc back to D before composer.text settles -> release composer.text -> 0 outsideRefs, 0 take, 0 send!
+  new_run()
+  sf::set_words(sfbase::fill)
+  let calls_esc : Array[Made] = []
+  let held_esc_text : Array[(Result[codec::Json, codec::Json]) -> Unit] = []
+  let raw_esc = sffixture::fixture("chat")
+  let esc_topic = signals::signal(Some(codec::Json::Object(collections::ordered_map_from_array([
+    ("text", codec::Json::String("")),
+    ("rev", codec::Json::Number(0.0, Option::None)),
+    ("version", codec::Json::Number(1.0, Option::None)),
+    ("draftId", codec::Json::String("d-esc-wait")),
+    ("contentRev", codec::Json::Number(1.0, Option::None)),
+    ("encoding", codec::Json::Number(1.0, Option::None)),
+    ("quotes", codec::Json::Array([])),
+    ("files", codec::Json::Array([])),
+    ("ready", codec::Json::False),
+  ]))))
+  let src_esc = sfbase::Source::{
+    ..raw_esc,
+    topic_read: fn(name, params) {
+      if name == "composer" && settings::text(Some(codec::Json::Object(params)), "key") == key {
+        sfbase::Topic::{ value: esc_topic.get(), error: Option::None, version: 1 }
+      } else {
+        (raw_esc.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      calls_esc.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "composer.text" => held_esc_text.push(done)
+        "chat.said.mine" =>
+        done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+          ("items", codec::Json::Array([codec::Json::Object(collections::ordered_map_from_array([
+            ("key", codec::Json::String("s:6")),
+            ("seq", codec::Json::Number(6.0, Option::None)),
+            ("text", codec::Json::String("历史消息A [外](https://app.still.fail/w/ws2/s/st2/chats/p1)")),
+          ]))])),
+          ("first", codec::Json::True),
+          ("ceiling", codec::Json::Number(6.0, Option::None)),
+        ]))))
+        _ => (raw_esc.call)(name, params, done)
+      }
+    },
+  }
+  sfbase::open_chat(r)
+  let t_esc = ui::Tester::new(fn(c) { view(c, src_esc) }, tree=app_tree(src_esc), w=1280.0, h=800.0, platform=0, loc="src/sfapp/mention_rendering_wbtest_test.pion@stillfail")
+  t_esc.run_for(ui::move_most_ms)
+  t_esc.draw()
+  t_esc.tap_text("发消息")
+  t_esc.run_for(ui::move_most_ms)
+  let f_esc = recall_field(src_esc)
+  // Type draft D -> composer.text is held in flight
+  t_esc.type_text("未发草稿D")
+  t_esc.frame()
+  if !(held_esc_text.length() >= 1) {
+    panic("expected in-flight composer.text for draft D")
+  }
+  // ↑ recall A and press Enter -> parks on_text_settled waiting for composer.text
+  recall_up(t_esc)
+  t_esc.enter()
+  t_esc.frame()
+  t_esc.frame()
+  // Press Esc back to D BEFORE composer.text settles
+  t_esc.key(ui::key_escape)
+  t_esc.frame()
+  if !(f_esc.text() == "未发草稿D") {
+    panic("expected Esc to restore draft D before composer.text settles, got: " + f_esc.text())
+  }
+  // Release all held composer.text replies -> on_text_settled sees recall/text changed and aborts cleanly!
+  let mut rev_n = 2.0
+  for cb in held_esc_text {
+    cb(Ok(codec::Json::Object(collections::ordered_map_from_array([
+      ("version", codec::Json::Number(rev_n, Option::None)),
+      ("draftId", codec::Json::String("d-esc-wait")),
+      ("contentRev", codec::Json::Number(rev_n, Option::None)),
+    ]))))
+    rev_n += 1.0
+  }
+  t_esc.frame()
+  if !(named(calls_esc, "chat.outsideRefs").length() == 0 &&
+    named(calls_esc, "composer.take").length() == 0 &&
+    named(calls_esc, "chat.send").length() == 0) {
+    panic("Esc from recall during in-flight composer.text must abort with 0 outsideRefs/take/send")
+  }
+}
+
+///|
+test "mention_s11: board card with @mention and attachment saved via arm_take=false leaves no dangling take_expect on board_start" {
+  let calls : Array[Made] = []
+  let raw = sffixture::fixture("board")
+  let wkey = sfbase::board_file_key("ws1", "bd-attach-1")
+  let board_topic_val = signals::signal(Some(codec::Json::Object(collections::ordered_map_from_array([
+    ("text", codec::Json::String("")),
+    ("rev", codec::Json::Number(1.0, Option::None)),
+    ("version", codec::Json::Number(1.0, Option::None)),
+    ("draftId", codec::Json::String("d-board-1")),
+    ("contentRev", codec::Json::Number(1.0, Option::None)),
+    ("encoding", codec::Json::Number(1.0, Option::None)),
+    ("quotes", codec::Json::Array([])),
+    ("files", codec::Json::Array([codec::Json::Object(collections::ordered_map_from_array([
+      ("id", codec::Json::String("f-b1")),
+      ("name", codec::Json::String("a.png")),
+    ]))])),
+    ("ready", codec::Json::True),
+  ]))))
+  let src = sfbase::Source::{
+    ..raw,
+    topic_read: fn(name, params) {
+      if name == "composer" && settings::text(Some(codec::Json::Object(params)), "key") == wkey {
+        sfbase::Topic::{ value: board_topic_val.get(), error: Option::None, version: 1 }
+      } else {
+        (raw.topic_read)(name, params)
+      }
+    },
+    call: fn(name, params, done) {
+      calls.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "board.drafts" | "newChat.create" | "chat.send" =>
+        done(Ok(codec::Json::Object(collections::ordered_map_new())))
+        "composer.take" => {
+          if settings::text(Some(params), "draftId") != "" {
+            done(Err(codec::Json::Object(collections::ordered_map_from_array([
+              ("code", codec::Json::String("draft_changed")),
+              ("message", codec::Json::String("stale board take_expect")),
+            ]))))
+          } else {
+            done(Ok(codec::Json::Object(collections::ordered_map_from_array([
+              ("text", codec::Json::String("")),
+              ("attachments", codec::Json::Array([codec::Json::Object(collections::ordered_map_from_array([
+                ("name", codec::Json::String("a.png")),
+                ("path", codec::Json::String("/u/a.png")),
+              ]))])),
+              ("quotes", codec::Json::Array([])),
+            ]))))
+          }
+        }
+        _ => (raw.call)(name, params, done)
+      }
+    },
+  }
+  let t = ui::Tester::tree(fn(root : view::View) {
+    let w = sfbase::writing(src, wkey)
+    let _ = ui::field(root, w.field, label="board-attach-composer")
+    let _ = w.text.get()
+  }, w=400.0, h=200.0, loc="src/sfapp/mention_rendering_wbtest_test.pion:760:1-760:1@stillfail")
+  t.frame()
+  let w = sfbase::writing(src, wkey)
+  let ser = "带图任务 [首页](https://app.still.fail/w/ws1/s/st1/chats/c2)"
+  sfbase::refs_put(wkey, w.field, ser)
+  let add_invocations : Array[Int] = [0]
+  // Board save path passes arm_take=false (no composer.take on save)
+  sfbase::send_sharing(src, wkey, "ws1/st1", ser, fn(confirmed) {
+    add_invocations[0] += 1
+    sfbase::board_draft_add(src, "ws1", confirmed, "ws1/st1", "Willow", id="bd-attach-1", files=[sfbase::BoardFile::{ id: "f-b1", name: "a.png" }]) |> ignore
+  }, arm_take=false)
+  if !(add_invocations[0] == 1) {
+    panic("expected 1 board save invocation, got \{add_invocations[0]}")
+  }
+  // Dispatching the saved board card calls writing_take -> must NOT see any dangling take_expect!
+  let d = sfbase::BoardDraft::{ id: "bd-attach-1", title: ser, station: "ws1/st1", station_name: "Willow", files: [sfbase::BoardFile::{ id: "f-b1", name: "a.png" }], encoding: 1 }
+  sfbase::board_start(src, "ws1", d)
+  let takes = named(calls, "composer.take")
+  let sends = named(calls, "chat.send")
+  if !(takes.length() == 1 && sends.length() == 1 && add_invocations[0] == 1) {
+    panic("board_start must take+send once without dangling take_expect re-invoking board_add: takes=\{takes.length()} sends=\{sends.length()} adds=\{add_invocations[0]}")
+  }
+  if !(settings::text(Some(takes[0].params), "draftId") == "" && settings::text(Some(sends[0].params), "text") == ser && settings::flag(Some(sends[0].params), "serialized")) {
+    panic("unexpected board_start take/send params: " + takes[0].params.stringify() + " / " + sends[0].params.stringify())
+  }
+}
+
+///|
+test "mention_s11: board draft preserves serialized @mention link and encoding across add, station edit, and dispatch" {
+  let calls : Array[Made] = []
+  let raw = sffixture::fixture("board")
+  let src = sfbase::Source::{
+    ..raw,
+    call: fn(name, params, done) {
+      calls.push(Made::{ name, params, bytes: Option::None, done })
+      match name {
+        "board.drafts" | "newChat.create" | "chat.send" =>
+        done(Ok(codec::Json::Object(collections::ordered_map_new())))
+        _ => (raw.call)(name, params, done)
+      }
+    },
+  }
+  let legacy = "检查 @[旧标题]"
+  let padded = "　" + legacy + "\r\n"
+  sffixture::board_drafts_set(mention_obj([
+    ("workspace", codec::Json::String("ws1")),
+    ("drafts", codec::Json::Array([mention_obj([
+      ("id", codec::Json::String("legacy")), ("title", codec::Json::String(legacy)),
+      ("station", codec::Json::String("ws1/st1")), ("stationName", codec::Json::String("Willow")),
+    ])])),
+  ]))
+  sfbase::board_draft_set(src, "ws1", "legacy", padded, "ws1/st2", "Oak")
+  let moved = sfbase::board_drafts_of(src, "ws1")[0]
+  if moved.station != "ws1/st2" || moved.title != legacy || moved.encoding != 0 {
+    panic("station-only edit upgraded a legacy draft")
+  }
+  sfbase::board_draft_set(src, "ws1", "legacy", legacy + " 明天", "", "")
+  let appended = sfbase::board_drafts_of(src, "ws1")[0]
+  if appended.title != legacy + " 明天" || appended.encoding != 1 {
+    panic("edited title still uses legacy expansion")
+  }
+  sfbase::board_draft_set(src, "ws1", "legacy", appended.title + " [首页](https://app.still.fail/w/ws1/s/st1/chats/c2)", "", "")
+  if sfbase::board_drafts_of(src, "ws1")[0].encoding != 1 { panic("a serialized reference needs the new encoding") }
+  calls.clear()
+  let link = "https://app.still.fail/w/ws1/s/st1/chats/c2"
+  let ser = "请看 [首页](\{link})"
+  let wkey = sfbase::board_file_key("ws1", "bd-mention-1")
+  let w = sfbase::writing(src, wkey)
+  sfbase::refs_put(wkey, w.field, ser)
+  if !(w.field.text() == "请看 @首页") {
+    panic("expected board editor display text '请看 @首页', got: " + w.field.text())
+  }
+  let read_ser = sfbase::refs_serialized(wkey, w.field)
+  if !(read_ser == ser) {
+    panic("expected board refs_serialized to match serialized mention, got: " + read_ser)
+  }
+  let added = sfbase::board_draft_add(src, "ws1", read_ser, "ws1/st1", "Willow", id="bd-mention-1")
+  if !(added == Some("bd-mention-1")) {
+    panic("board_draft_add failed")
+  }
+  let put1 = named(calls, "board.drafts")
+  if !(put1.length() == 1) {
+    panic("expected 1 board.drafts call after add, got \{put1.length()}")
+  }
+  let d1_items = settings::items(Some(put1[0].params), "drafts")
+  if !(d1_items.length() == 1 && settings::text(Some(d1_items[0]), "title") == ser && settings::number(Some(d1_items[0]), "encoding").to_int() == 1) {
+    panic("board.drafts add lost title or encoding=1: " + put1[0].params.stringify())
+  }
+  // Edit station -> encoding=1 and serialized link must be preserved
+  sfbase::board_draft_set(src, "ws1", "bd-mention-1", ser, "ws1/st2", "Oak")
+  let put2 = named(calls, "board.drafts")
+  if !(put2.length() == 2) {
+    panic("expected 2 board.drafts calls after station edit, got \{put2.length()}")
+  }
+  let d2_items = settings::items(Some(put2[1].params), "drafts")
+  if !(d2_items.length() == 1 && settings::text(Some(d2_items[0]), "station") == "ws1/st2" && settings::text(Some(d2_items[0]), "title") == ser && settings::number(Some(d2_items[0]), "encoding").to_int() == 1) {
+    panic("board.drafts station edit wiped encoding=1 or link: " + put2[1].params.stringify())
+  }
+  // Dispatch -> chat.send must carry full [首页](href) and serialized: true
+  let drafts = sfbase::board_drafts_of(src, "ws1")
+  let mut found : Option[sfbase::BoardDraft] = Option::None
+  for d in drafts {
+    if d.id == "bd-mention-1" {
+      found = Some(d)
+    }
+  }
+  match found {
+    Some(d) => sfbase::board_start(src, "ws1", d)
+    Option::None => panic("edited board draft not found in board_drafts_of")
+  }
+  if !collections::arr_iter(sfbase::board_items(src, "ws1")).any(fn(item) { item.pending && sfbase::board_title_of(item) == "请看 @首页" }) {
+    panic("pending board card exposed the serialized link")
+  }
+  if sfbase::board_draft_display_title(ser, 0) != ser { panic("legacy title must remain literal") }
+  let sent = named(calls, "chat.send")
+  if !(sent.length() == 1) {
+    panic("expected 1 chat.send on board dispatch, got \{sent.length()}")
+  }
+  if !(settings::text(Some(sent[0].params), "text") == ser && settings::flag(Some(sent[0].params), "serialized")) {
+    panic("board dispatch chat.send missing serialized link or serialized=true: " + sent[0].params.stringify())
+  }
+}
+
+///|
+test "mention_s11: board card and panel preserve the atomic link through deletion, undo and save" {
+  let (t, src) = board_at("board", 1280.0, 800.0, platform=0)
+  let ser = "查看 [标题](https://app.still.fail/w/ws1/s/st1/chats/c2)"
+  let shown = "查看 @标题"
+  let _ = sfbase::board_draft_add(src, "ws1", ser, "ws1/st1", "Willow")
+  t.run_for(ui::move_most_ms)
+  let card = fn(label : String) {
+    if board_words_at(t, label).is_none() || collections::arr_iter(t.words()).any(fn(x) { x.0.contains("https://") }) {
+      panic("board card did not render " + label + ": " + collections::arr_map(t.words(), fn(x) { x.0 }).join("|"))
+    }
+  }
+  card(shown)
+  t.click(.Button, label=shown)
+  t.run_for(ui::move_most_ms)
+  let value = fn() { collections::opt_map(t.focused(), fn(f) { f.value }).unwrap_or("") }
+  if value() != shown { panic("board panel: " + value()) }
+  t.click(.Button, label="完成")
+  // Reopen before the old panel's gone callback drops its private reference state.
+  t.click(.Button, label=shown)
+  t.run_for(ui::move_most_ms)
+  if value() != shown { panic("reopened board panel: " + value()) }
+  t.backspace()
+  t.frame()
+  if value() != "查看 " { panic("board backspace split the atomic reference: " + value()) }
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  if value() != shown { panic("board undo: " + value()) }
+  t.type_text("，请确认")
+  t.click(.Button, label="完成")
+  t.run_for(ui::move_most_ms)
+  let saved = signals::untracked(fn() { sfbase::board_drafts_of(src, "ws1")[0] })
+  if saved.title != ser + "，请确认" || saved.encoding != 1 || board_kept_drafts()[0] != saved.title {
+    panic("board save lost its link: " + saved.title)
+  }
+  card(shown + "，请确认")
+}
+
+///|
+test "mention_s11: code wrapping removes atomic spans and code paste stays literal" {
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls)
+  let key = "ws1/st1:s-c1"
+  let f = sfbase::writing(src, key).field
+  let url = "https://app.still.fail/w/ws1/s/st1/chats/c2"
+  desk_focus(t)
+  t.paste("[标题](" + url + ")")
+  t.frame()
+  if f.spans().length() != 1 { panic("missing initial span") }
+  t.type_text("`")
+  t.key(ui::key_code_left)
+  t.key(ui::key_code_left)
+  t.type_text("`")
+  t.frame()
+  if !f.spans().is_empty() || sfbase::refs_serialized(key, f) != "`@标题`" || f.selection().1 != 1 {
+    panic("wrapping did not remove the span: " + sfbase::refs_serialized(key, f))
+  }
+  let chunk = "[标题](" + url + ") " + url + " "
+  t.paste(chunk)
+  t.run_for(ui::move_most_ms)
+  if !f.spans().is_empty() || f.text() != "`" + chunk + "@标题`" { panic("code paste: " + f.text()) }
+  f.set("")
+  let mixed = "`code` [标题](" + url + ")"
+  t.paste(mixed)
+  t.frame()
+  if f.text() != "`code` @标题" || f.spans().length() != 1 || sfbase::refs_serialized(key, f) != mixed {
+    panic("leading code hid the following mention: " + f.text())
+  }
+  let token = "[标题](" + url + ")"
+  f.set("`")
+  t.key(ui::key_code_left)
+  t.paste("`" + token + " ")
+  t.frame()
+  if f.text() != "`" + token + " `" || !f.spans().is_empty() { panic("closing delimiter after paste: " + f.text()) }
+  f.set("\\")
+  t.paste(token)
+  t.frame()
+  if f.text() != "\\" + token || !f.spans().is_empty() { panic("escaped pasted link: " + f.text()) }
+  f.set("`foo")
+  t.paste("` " + token)
+  t.frame()
+  if f.text() != "`foo` @标题" || f.spans().length() != 1 || sfbase::refs_serialized(key, f) != "`foo` " + token {
+    panic("paste closing existing code: " + f.text())
+  }
+}
+
+///|
+test "mention_s11: a bare link escaped before or during lookup stays literal" {
+  let held = signals::signal(true)
+  let reads = signals::ref_new(0)
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls, over=fn(name, topic) {
+    if name == "chatRow" {
+      reads.v += 1
+      if held.get() { return sfbase::Topic::{ value: Option::None, error: Option::None, version: 0 } }
+    }
+    topic
+  })
+  desk_focus(t)
+  let f = sfbase::writing(src, "ws1/st1:s-c1").field
+  let url = "https://app.still.fail/w/ws1/s/st1/chats/s-c2"
+  f.set("\\")
+  let before = reads.v
+  t.paste(url)
+  t.frame()
+  if reads.v != before || f.text() != "\\" + url { panic("escaped URL requested chatRow") }
+  f.set("")
+  t.paste(url)
+  t.frame()
+  if reads.v == before || f.text() != url { panic("expected a held chatRow") }
+  f.pick(0, 0)
+  t.type_text("\\")
+  let requested = reads.v
+  held.set(false)
+  t.frame()
+  if reads.v == requested || f.text() != "\\" + url || !f.spans().is_empty() { panic("late chatRow replaced escaped URL") }
+}
+
+test "mention_s11: a skill replaces only its slash word, including after undo and sharing" {
+  let calls : Array[Made] = []
+  new_run()
+  let raw = sffixture::fixture("chat")
+  let src = sfbase::Source::{ ..raw, call: fn(name, params, done) {
+    calls.push(Made::{ name, params, done, bytes: Option::None })
+    match name {
+      "skill.at" => {
+        let start = settings::number(Some(params), "caret") - 3.0
+        done(Ok(mention_obj([("at", mention_obj([("start", codec::Json::Number(start, Option::None)), ("query", codec::Json::String("sk"))]))])))
+      }
+      "chat.skills" => done(Ok(mention_obj([("skills", codec::Json::Array([mention_obj([("name", codec::Json::String("skill"))])]))])))
+      _ => (raw.call)(name, params, done)
+    }
+  } }
+  sfbase::open_chat(sfbase::ChatRef::{ station: "ws1/st1", session: "s-c1", title: "整理发布清单", station_name: "Willow" })
+  let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=1280.0, h=800.0, platform=0, loc="src/sfapp/mention_rendering_wbtest_test.pion@stillfail")
+  t.run_for(ui::move_most_ms)
+  desk_focus(t)
+  let key = "ws1/st1:s-c1"
+  let field = recall_field(src)
+  for pair in [("ws1/st1", "c2"), ("ws2/st9", "s-p1")] {
+    let at = field.selection().1
+    t.type_text("@")
+    sfbase::refs_pick_now(src, key, field, at, "ws1/st1", pair.0, pair.1, "发布清单", fn(e) { panic(e) })
+    t.frame()
+  }
+  let prefix = "[发布清单](https://app.still.fail/w/ws1/s/st1/chats/c2) [发布清单](https://app.still.fail/w/ws2/s/st9/chats/s-p1) "
+  let spans = field.spans()
+  if spans.length() != 2 || sfbase::refs_serialized(key, field) != prefix { panic("missing selected references: " + field.text()) }
+  t.type_text("/sk")
+  t.frame()
+  t.run_for(motion::pop_ms)
+  if t.find("/skill").is_none() { panic("missing /skill option: " + field.text()) }
+  t.key(ui::key_code_enter)
+  t.frame()
+  let check = fn(suffix : String) {
+    if spans.length() != 2 || field.spans() != spans || sfbase::refs_serialized(key, field) != prefix + suffix {
+      panic("skill changed mention identities: " + sfbase::refs_serialized(key, field))
+    }
+  }
+  check("/skill ")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frame()
+  check("/sk")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.frame()
+  check("/skill ")
+  t.enter()
+  t.run_for(ui::move_most_ms)
+  if t.find("分享对话").is_none() || !named(calls, "chat.send").is_empty() { panic("missing confirmation after skill pick") }
+  t.tap_text("分享并发送")
+  t.run_for(ui::move_most_ms)
+  let sends = named(calls, "chat.send")
+  if sends.length() != 1 || settings::text(Some(sends[0].params), "text") != prefix + "/skill" {
+    panic("skill send lost a link: " + collections::arr_map(sends, fn(x) { x.params.stringify() }).join("|"))
+  }
+}
+
+test "mention_s11: a single escape turns an atomic mention into literal text" {
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls)
+  desk_focus(t)
+  let key = "ws1/st1:s-c1"
+  let field = sfbase::writing(src, key).field
+  t.paste("[标题](https://app.still.fail/w/ws1/s/st1/chats/c2)")
+  t.frame()
+  if field.spans().length() != 1 { panic("expected atomic mention") }
+  t.key(ui::key_code_left)
+  for expected in ["\\@标题", "\\\\@标题"] {
+    t.type_text("\\")
+    t.frame()
+    if !field.spans().is_empty() || field.text() != expected || sfbase::refs_serialized(key, field) != expected {
+      panic("escaped mention: " + sfbase::refs_serialized(key, field))
+    }
+  }
+}
+
+test "mention_s11: outsideRefs failure aborts sending and releases the ask" {
+  new_run()
+  sf::set_words(sfbase::fill)
+  let sent = signals::ref_new(0)
+  let key = "board-dispatch:ws1"
+  for code in ["timeout", "unknown_call"] {
+    let src = sfbase::made_source(call=fn(name, _, done) {
+      if name != "chat.outsideRefs" { panic("unexpected call " + name) }
+      done(Err(mention_obj([("code", codec::Json::String(code)), ("message", codec::Json::String("检查失败 " + code))])))
+    })
+    sfbase::send_sharing(src, key, "ws1/st1", "[标题](https://app.still.fail/w/ws2/s/st9/chats/s-p1)", fn(_) { sent.v += 1 }, arm_take=false, recheck=code == "unknown_call")
+    if sent.v != 0 || sfbase::outside_asking(key).is_some() || !sfbase::toast_words().contains("检查失败 " + code) {
+      panic("outsideRefs failure: " + sfbase::toast_words())
+    }
+  }
+}
+
+/// Capture saves and shares before the fixture applies them, with the real board and presenters mounted.
+fn mention_board(calls : Array[Made], hold : String) -> (ui::Tester, sfbase::Source) {
+  new_run()
+  let raw = sffixture::fixture("board")
+  let src = sfbase::Source::{ ..raw, call: fn(name, params, done) {
+    calls.push(Made::{ name, params, done, bytes: Option::None })
+    // Full snapshots seed the fixture. Hold only the panel's merge writes.
+    if name == "chat.outsideShare" || (name == hold && (name != "board.drafts" || settings::flag(Some(params), "merge"))) { return }
+    (raw.call)(name, params, done)
+  } }
+  open_fixture_over("board", src)
+  let t = ui::Tester::new(fn(c) { view(c, src) }, tree=app_tree(src), w=1440.0, h=900.0, platform=0, loc="src/sfapp/mention_rendering_wbtest_test.pion@stillfail")
+  t.run_for(ui::move_most_ms)
+  (t, src)
+}
+
+fn mention_not_started(calls : Array[Made]) -> Unit {
+  if !named(calls, "newChat.create").is_empty() || !named(calls, "chat.send").is_empty() { panic("board dispatched before approval") }
+}
+
+fn mention_sent_once(calls : Array[Made], title : String) -> Unit {
+  let sent = named(calls, "chat.send")
+  if named(calls, "newChat.create").length() != 1 || sent.length() != 1 ||
+  settings::text(Some(sent[0].params), "text") != title || !settings::flag(Some(sent[0].params), "serialized") {
+    panic("board sent wrong draft: " + collections::arr_map(sent, fn(x) { x.params.stringify() }).join("|"))
+  }
+}
+
+test "mention_s11: rejected board edits stay editable and dispatch waits for the corrected title" {
+  // Each action must show its own refusal on a fresh board and let the user retry.
+  for label in ["完成", "派发"] {
+    let calls : Array[Made] = []
+    let (t, src) = mention_board(calls, "board.drafts")
+    let d = sfbase::board_drafts_of(src, "ws1")[0]
+    let link = "[清单](https://app.still.fail/w/ws1/s/st1/chats/c2)"
+    t.click(.Button, label=d.title)
+    t.run_for(ui::move_most_ms)
+    t.paste(" " + link + "长")
+    t.frame()
+    t.click(.Button, label=label)
+    t.frame()
+    let puts = named(calls, "board.drafts")
+    if puts.length() != 1 { panic("missing board edit request") }
+    mention_not_started(calls)
+    let why = label + "失败，最多 4000 个字符"
+    (puts[0].done)(Err(mention_obj([("message", codec::Json::String(why))])))
+    t.run_for(ui::move_most_ms)
+    if sfbase::toast_words() != why || t.find(why).is_none() || t.find("编辑待办").is_none() ||
+    collections::opt_map(t.focused(), fn(f) { f.value }) != Some(d.title + " @清单长") {
+      panic("rejected edit lost: " + sfbase::toast_words() + " " + collections::opt_map(t.focused(), fn(f) { f.value }).unwrap_or("unfocused"))
+    }
+    mention_not_started(calls)
+    t.backspace()
+    t.click(.Button, label="派发")
+    t.frame()
+    t.click(.Button, label="派发")
+    let puts = named(calls, "board.drafts")
+    if puts.length() != 2 { panic("save reentered") }
+    mention_not_started(calls)
+    sffixture::board_drafts_set(puts[1].params)
+    (puts[1].done)(Ok(mention_obj([])))
+    t.run_for(ui::move_most_ms)
+    if sfbase::board_unsaved_edit("ws1", d.id).is_some() || !named(calls, "chat.outsideRefs").is_empty() { panic("saved local draft retained a failed edit or asked to share") }
+    mention_sent_once(calls, d.title + " " + link)
+  }
+}
+
+test "mention_s11: a failed save on Escape restores the panel's atomic title" {
+  let calls : Array[Made] = []
+  let (t, src) = mention_board(calls, "board.drafts")
+  let d = sfbase::board_drafts_of(src, "ws1")[0]
+  let link = "[清单](https://app.still.fail/w/ws1/s/st1/chats/c2)"
+  t.click(.Button, label=d.title)
+  t.run_for(ui::move_most_ms)
+  t.paste(" " + link)
+  t.key(ui::key_escape)
+  t.run_for(ui::move_most_ms)
+  let puts = named(calls, "board.drafts")
+  if puts.length() != 1 { panic("Escape did not save") }
+  (puts[0].done)(Err(mention_obj([("message", codec::Json::String("保存被拒"))])))
+  t.run_for(ui::move_most_ms)
+  if sfbase::toast_words() != "保存被拒" || sfbase::board_unsaved_edit("ws1", d.id) != Some((d.title + " " + link, d.station)) { panic("refused edit lost") }
+  t.click(.Button, label=d.title)
+  t.run_for(ui::move_most_ms)
+  let value = fn() { collections::opt_map(t.focused(), fn(f) { f.value }).unwrap_or("") }
+  if value() != d.title + " @清单" { panic("reopened edit: " + value()) }
+  t.backspace()
+  t.frame()
+  if value() != d.title + " " { panic("reopened link split") }
+  t.enter()
+  t.run_for(ui::move_most_ms)
+  if sfbase::board_unsaved_edit("ws1", d.id).is_some() || t.find("编辑待办").is_some() { panic("no-op save did not finish") }
+  mention_not_started(calls)
+}
+
+test "mention_s11: board saves during composer.text, then asks on card, direct or panel dispatch" {
+  let link = "[清单](https://app.still.fail/w/ws2/s/st9/chats/s-p1)"
+  for route in ["card", "direct", "panel"] {
+    let calls : Array[Made] = []
+    let panel = route == "panel"
+    let (t, src) = mention_board(calls, if panel { "board.drafts" } else { "composer.text" })
+    let d = sfbase::board_drafts_of(src, "ws1")[0]
+    let title = if panel { d.title + " " + link } else { "查看 " + link }
+    if panel {
+      t.click(.Button, label=d.title)
+      t.run_for(ui::move_most_ms)
+      t.paste(" " + link)
+      t.frame()
+      t.click(.Button, label="派发")
+      t.frame()
+      let saves = named(calls, "board.drafts")
+      if saves.length() != 1 || !named(calls, "chat.outsideRefs").is_empty() { panic("share before save") }
+      mention_not_started(calls)
+      sffixture::board_drafts_set(saves[0].params)
+      (saves[0].done)(Ok(mention_obj([])))
+    } else {
+      t.click(.Button, label="新待办")
+      t.run_for(ui::move_most_ms)
+      let w = sfbase::writing(src, sfbase::board_file_key("ws1", sfbase::board_writing_id("ws1")))
+      t.paste(title)
+      t.frame()
+      if w.pending.untracked() != 1 || w.pending_text() != 1 { panic("expected one pending text write") }
+      if route == "direct" {
+        t.hold_mods(ui::mod_cmd)
+        t.draw()
+        t.click(.Button, label="派发")
+        t.hold_mods(0)
+      } else {
+        t.click(.Button, label="添加")
+        t.run_for(ui::move_most_ms)
+        if !board_kept_drafts().contains(title) || !named(calls, "chat.outsideRefs").is_empty() || t.find("分享对话").is_some() {
+          panic("saving a card should not ask to share")
+        }
+        guard board_words_at(t, "查看 @清单") is Some((x, y, _, _)) else { panic("missing board card") }
+        guard collections::arr_iter(t.all(.Button, label="开始")).find_first(fn(n) { n.rect.0 > x && (n.rect.1 - y).abs() < 40.0 }) is Some(go) else { panic("missing play button") }
+        t.tap(go.rect.0 + go.rect.2 / 2.0, go.rect.1 + go.rect.3 / 2.0)
+      }
+      for put in named(calls, "composer.text") { (put.done)(Ok(mention_obj([]))) }
+    }
+    t.run_for(ui::move_most_ms)
+    if named(calls, "chat.outsideRefs").length() != 1 || t.find("分享对话").is_none() ||
+    t.find("分享并发送").is_none() || !named(calls, "chat.outsideShare").is_empty() {
+      panic(route + " missing board share dialog: " + collections::arr_map(calls, fn(x) { x.name }).join("|"))
+    }
+    mention_not_started(calls)
+    t.tap_text("分享并发送")
+    t.frame()
+    let shares = named(calls, "chat.outsideShare")
+    if shares.length() != 1 || settings::text(Some(shares[0].params), "text") != title ||
+    settings::field(Some(shares[0].params), "draftKey").is_some() { panic("incorrect share " + route) }
+    mention_not_started(calls)
+    (shares[0].done)(Ok(mention_obj([])))
+    t.run_for(ui::move_most_ms)
+    mention_sent_once(calls, title)
+  }
+}
+
+test "mention_s11: replacing an unresolved board title keeps typed brackets literal on reopen and dispatch" {
+  let old = "@[NoSuch]"
+  let title = "@[Deploy]"
+  for action in ["完成", "派发"] {
+    let calls : Array[Made] = []
+    let (t, src) = mention_board(calls, "board.drafts")
+    let card = mention_obj([
+      ("id", codec::Json::String("d2")), ("title", codec::Json::String(old)),
+      ("station", codec::Json::String("ws1/st1")), ("stationName", codec::Json::String("Willow")),
+    ])
+    let publish = fn(drafts : Array[codec::Json]) {
+      (src.call)("board.drafts", mention_obj([("workspace", codec::Json::String("ws1")), ("drafts", codec::Json::Array(drafts))]), fn(_) { })
+    }
+    publish([card])
+    calls.clear()
+    sfbase::board_draft_set(src, "ws1", "d2", old, "ws1/st2", "Oak")
+    let change = named(calls, "board.drafts")[0]
+    publish(settings::items(Some(change.params), "drafts"))
+    (change.done)(Ok(mention_obj([])))
+    t.run_for(ui::move_most_ms)
+    calls.clear()
+    let moved = sfbase::board_drafts_of(src, "ws1")[0]
+    if moved.station != "ws1/st2" || moved.title != old || moved.encoding != 0 { panic("station change upgraded unresolved title") }
+    t.click(.Button, label=old)
+    t.run_for(ui::move_most_ms)
+    t.key(ui::key_code_select_all, mods=ui::mod_cmd)
+    t.type_text(title)
+    t.frame()
+    t.click(.Button, label=action)
+    t.frame()
+    let saves = named(calls, "board.drafts")
+    if saves.length() != 1 { panic("missing edited title") }
+    let sent = settings::items(Some(saves[0].params), "drafts")
+    if sent.length() != 1 || settings::text(Some(sent[0]), "title") != title || settings::number(Some(sent[0]), "encoding") != 1.0 {
+      panic("literal title saved as a legacy reference: " + saves[0].params.stringify())
+    }
+    mention_not_started(calls)
+    // The save succeeds before the new boardDrafts topic arrives.
+    (saves[0].done)(Ok(mention_obj([])))
+    t.run_for(ui::move_most_ms)
+    if !named(calls, "chat.outsideRefs").is_empty() { panic("literal title requested sharing") }
+    if action == "派发" {
+      mention_sent_once(calls, title)
+    } else {
+      mention_not_started(calls)
+      publish(sent)
+      t.run_for(ui::move_most_ms)
+      let saved = sfbase::board_drafts_of(src, "ws1")[0]
+      if saved.encoding != 1 || saved.title != title { panic("literal title lost on reload") }
+      t.click(.Button, label=title)
+      t.run_for(ui::move_most_ms)
+      if t.field_words() != title { panic("literal title expanded on reopen: " + t.field_words()) }
+    }
+  }
+}
+
+test "mention_s11: restoring the original title after a refusal releases the pending dispatch" {
+  let calls : Array[Made] = []
+  let (_, src) = mention_board(calls, "board.drafts")
+  let d = sfbase::board_drafts_of(src, "ws1")[0]
+  sfbase::board_draft_set(src, "ws1", d.id, d.title + "更新", "", "", on_failed=fn(_) {
+    sfbase::board_draft_set(src, "ws1", d.id, d.title, "", "")
+  })
+  let replies : Array[Bool] = []
+  if !sfbase::board_wait_save("ws1", d.id, fn(ok) { replies.push(ok) }) { panic("no pending edit") }
+  (named(calls, "board.drafts")[0].done)(Err(mention_obj([])))
+  if replies != [true] || sfbase::board_unsaved_edit("ws1", d.id).is_some() { panic("dispatch lost after restoring the original") }
+}
+
+test "mention_s11: a literal typed into a plain legacy board card uses serialized encoding" {
+  let (_, src) = board_at("board", 1440.0, 900.0)
+  let d = sfbase::board_drafts_of(src, "ws1")[0]
+  if d.encoding != 0 || d.title.contains("@[") { panic("expected a plain legacy draft") }
+  let title = d.title + " @[名字]"
+  sfbase::board_draft_set(src, "ws1", d.id, title, "", "")
+  let edited = sfbase::board_drafts_of(src, "ws1")[0]
+  if edited.title != title || edited.encoding != 1 { panic("typed literal would expand as a legacy reference") }
+}
+
+test "mention_s11: Escape keeps edits made during a pending board dispatch" {
+  let calls : Array[Made] = []
+  let (t, src) = mention_board(calls, "board.drafts")
+  let d = sfbase::board_drafts_of(src, "ws1")[0]
+  let link = "[清单](https://app.still.fail/w/ws1/s/st1/chats/c2)"
+  t.click(.Button, label=d.title)
+  t.run_for(ui::move_most_ms)
+  t.paste(" " + link)
+  t.frame()
+  t.click(.Button, label="派发")
+  t.frame()
+  t.type_text("更新")
+  t.key(ui::key_escape)
+  t.run_for(ui::move_most_ms)
+  let first = named(calls, "board.drafts")
+  if first.length() != 1 { panic("overlapping board saves") }
+  mention_start_first(t, false)
+  mention_not_started(calls)
+  sffixture::board_drafts_set(first[0].params)
+  (first[0].done)(Ok(mention_obj([])))
+  let both = named(calls, "board.drafts")
+  if both.length() != 2 { panic("missing final save") }
+  mention_not_started(calls)
+  (both[1].done)(Err(mention_obj([("message", codec::Json::String("保存被拒"))])))
+  t.run_for(ui::move_most_ms)
+  if sfbase::board_unsaved_edit("ws1", d.id) != Some((d.title + " " + link + "更新", d.station)) { panic("lost last edit") }
+  mention_not_started(calls)
+}
+
+test "mention_s11: deleting identical literal text can expose an escaped atomic mention" {
+  let calls : Array[Made] = []
+  let (t, src) = desk_composer_tester(calls)
+  desk_focus(t)
+  let key = "ws1/st1:s-c1"
+  let field = sfbase::writing(src, key).field
+  t.paste("\\@标题[标题](https://app.still.fail/w/ws1/s/st1/chats/c2)")
+  t.frame()
+  if field.text() != "\\@标题@标题" || field.spans().length() != 1 || field.spans()[0].start != 4 { panic("missing second mention") }
+  t.key(ui::key_code_left)
+  for _ in 0..<3 { t.key(ui::key_code_left, mods=ui::mod_shift_key) }
+  if field.selection() != (4, 1) && field.selection() != (1, 4) { panic("wrong literal selection") }
+  t.backspace()
+  t.frame()
+  if !field.spans().is_empty() || field.text() != "\\@标题" || sfbase::refs_serialized(key, field) != "\\@标题" {
+    panic("escaped survivor: " + sfbase::refs_serialized(key, field))
+  }
+}
+
+test "mention_s11: board checks the current card before sharing but accepts a legacy echo" {
+  for change in ["edit", "remove", "legacy", "after-share"] {
+    let calls : Array[Made] = []
+    let (t, src) = mention_board(calls, "")
+    let d = sfbase::board_drafts_of(src, "ws1")[0]
+    let link = "[清单](https://app.still.fail/w/ws2/s/st9/chats/s-p1)"
+    let title = d.title + " " + link
+    t.click(.Button, label=d.title)
+    t.run_for(ui::move_most_ms)
+    t.paste(" " + link)
+    t.frame()
+    t.click(.Button, label="派发")
+    t.run_for(ui::move_most_ms)
+    if t.find("分享对话").is_none() || !named(calls, "chat.outsideShare").is_empty() { panic("expected pending confirmation") }
+    let late = change == "after-share"
+    if late {
+      t.tap_text("分享并发送")
+      t.frame()
+    }
+    // Publish a new boardDrafts snapshot through the fixture without touching the panel.
+    let card = mention_obj([
+      ("id", codec::Json::String(d.id)),
+      ("station", codec::Json::String(d.station)),
+      ("stationName", codec::Json::String("Renamed")),
+      ("title", codec::Json::String(if change == "legacy" { title } else { "更新" })),
+    ])
+    let drafts = if change == "remove" { [] } else { [card] }
+    (src.call)("board.drafts", mention_obj([("workspace", codec::Json::String("ws1")), ("drafts", codec::Json::Array(drafts))]), fn(_) { })
+    t.frame()
+    let current = sfbase::board_drafts_of(src, "ws1")
+    if change == "remove" {
+      if !current.is_empty() { panic("card still present") }
+    } else if current.length() != 1 || current[0].encoding != 0 || current[0].station_name != "Renamed" {
+      panic("board snapshot not applied")
+    }
+    if !late {
+      t.tap_text("分享并发送")
+      t.frame()
+    }
+    mention_not_started(calls)
+    let shares = named(calls, "chat.outsideShare")
+    if late || change == "legacy" {
+      if shares.length() != 1 { panic("missing allowed share") }
+      (shares[0].done)(Ok(mention_obj([])))
+    } else if !shares.is_empty() {
+      panic("shared a changed or removed card")
+    }
+    t.run_for(ui::move_most_ms)
+    if change == "legacy" {
+      mention_sent_once(calls, title)
+    } else {
+      mention_not_started(calls)
+      if sfbase::toast_words() != sf::t("web-main.outside.changed") { panic("missing changed warning") }
+    }
+  }
+}
+
+test "mention_s11: Escape does not repeat a refused save and reopening restores the station" {
+  let calls : Array[Made] = []
+  let (t, src) = mention_board(calls, "board.drafts")
+  let d = sfbase::board_drafts_of(src, "ws1")[0]
+  t.click(.Button, label=d.title)
+  t.run_for(ui::move_most_ms)
+  t.type_text("更新")
+  t.click(.Button, label="在哪台机器上运行: Willow")
+  t.run_for(ui::move_most_ms)
+  t.click(.MenuItemRadio, label="Maple")
+  t.run_for(ui::move_most_ms)
+  t.click(.Button, label="完成")
+  t.frame()
+  let saves = named(calls, "board.drafts")
+  if saves.length() != 1 { panic("missing board save") }
+  (saves[0].done)(Err(mention_obj([("message", codec::Json::String("保存被拒"))])))
+  t.run_for(ui::move_most_ms)
+  if sfbase::toast_words() != "保存被拒" { panic("missing refusal") }
+  t.key(ui::key_escape)
+  t.run_for(ui::move_most_ms)
+  if named(calls, "board.drafts").length() != 1 || sfbase::board_unsaved_edit("ws1", d.id) != Some((d.title + "更新", "ws1/st2")) {
+    panic("retried or forgot the rejected edit")
+  }
+  t.click(.Button, label=d.title)
+  t.run_for(ui::move_most_ms)
+  if t.query(.Button, label="在哪台机器上运行: Maple").is_none() || collections::opt_map(t.focused(), fn(f) { f.value }) != Some(d.title + "更新") {
+    panic("failed edit did not restore its station and title")
+  }
+  mention_not_started(calls)
+}
+
+fn mention_start_first(t : ui::Tester, menu : Bool) -> Unit {
+  let (x, y, w, h) = t.all(.Button, label="开始")[0].rect
+  if menu {
+    t.right_click(x - 40.0, y + h / 2.0)
+    t.run_for(ui::move_most_ms)
+    t.tap_text("立即派发")
+  } else {
+    t.tap(x + w / 2.0, y + h / 2.0)
+  }
+  t.run_for(ui::move_most_ms)
+}
+
+test "mention_s11: a projected legacy card asks before dispatch and keeps both links on edit" {
+  let title = "检查 [Deploy](https://app.still.fail/w/ws2/s/st9/chats/s-p1)"
+  let link = "[清单](https://app.still.fail/w/ws1/s/st1/chats/c2)"
+  for edit in [false, true] {
+    let calls : Array[Made] = []
+    let (t, src) = mention_board(calls, "")
+    let card = mention_obj([
+      ("id", codec::Json::String("legacy")), ("station", codec::Json::String("ws1/st1")),
+      ("stationName", codec::Json::String("Willow")), ("title", codec::Json::String(title)),
+      ("encoding", codec::Json::Number(1.0, None)),
+    ])
+    (src.call)("board.drafts", mention_obj([("workspace", codec::Json::String("ws1")), ("drafts", codec::Json::Array([card]))]), fn(_) { })
+    t.run_for(ui::move_most_ms)
+    if edit {
+      t.click(.Button, label="检查 @Deploy")
+      t.run_for(ui::move_most_ms)
+      t.paste(" " + link)
+      t.frame()
+      t.click(.Button, label="完成")
+      t.run_for(ui::move_most_ms)
+      let saved = sfbase::board_drafts_of(src, "ws1")[0]
+      if saved.title != title + " " + link || saved.encoding != 1 || board_kept_drafts() != [saved.title] ||
+      words::parse_mentions(saved.title).mentions.length() != 2 { panic("edit lost a link: " + saved.title) }
+    } else {
+      mention_start_first(t, false)
+      let refs = named(calls, "chat.outsideRefs")
+      if refs.length() != 1 || settings::text(Some(refs[0].params), "text") != title ||
+      t.find("分享对话").is_none() || t.find("分享并发送").is_none() || !named(calls, "chat.outsideShare").is_empty() {
+        panic("legacy card skipped confirmation")
+      }
+    }
+    mention_not_started(calls)
+  }
+}
+
+test "mention_s11: card and menu wait for Escape to save and reopen a rejected edit" {
+  for route in ["card", "menu", "saved"] {
+    let calls : Array[Made] = []
+    let (t, src) = mention_board(calls, "board.drafts")
+    let d = sfbase::board_drafts_of(src, "ws1")[0]
+    let ok = route == "saved"
+    let links : Array[String] = []
+    for _ in 0..<(if ok { 1 } else { 90 }) {
+      links.push("[清单](https://app.still.fail/w/ws1/s/st1/chats/c2)")
+    }
+    let suffix = " " + links.join(" ")
+    let title = d.title + suffix
+    t.click(.Button, label=d.title)
+    t.run_for(ui::move_most_ms)
+    t.paste(suffix)
+    t.key(ui::key_escape)
+    t.run_for(ui::move_most_ms)
+    let puts = named(calls, "board.drafts")
+    if puts.length() != 1 || sfbase::board_drafts_of(src, "ws1")[0].title != title || (!ok && utf16::len(title) <= 4000) {
+      panic("missing optimistic edit")
+    }
+    mention_start_first(t, route == "menu")
+    mention_not_started(calls)
+    if ok {
+      mention_start_first(t, false)
+      mention_not_started(calls)
+      sffixture::board_drafts_set(puts[0].params)
+      (puts[0].done)(Ok(mention_obj([])))
+      t.run_for(ui::move_most_ms)
+      mention_sent_once(calls, title)
+    } else {
+      (puts[0].done)(Err(mention_obj([("message", codec::Json::String("保存被拒"))])))
+      t.run_for(ui::move_most_ms)
+      mention_not_started(calls)
+      let failed = Some((title, d.station))
+      if sfbase::board_unsaved_edit("ws1", d.id) != failed { panic("rejection lost the edit") }
+      mention_start_first(t, false)
+      mention_not_started(calls)
+      if sfbase::board_unsaved_edit("ws1", d.id) != failed || t.find("编辑待办").is_none() ||
+      collections::opt_map(t.focused(), fn(f) { f.value }) != Some(words::parse_mentions(title).text) {
+        panic("start did not restore the rejected title")
+      }
+    }
+  }
+}
+
+extern "C" fn mention_getenv(name : Ptr) -> Ptr = "getenv"
+
+test "mention_s11: click to first local frame with composer replies held" {
+  let samples : Array[Array[Int64]] = [[], []]
+  let p = mention_getenv(str_data_ptr("MENTION_BENCH\u{0}"))
+  let bench = !ptr_is_null(p) && cstr_to_str(p) == "1"
+  let warm = if bench { 5 } else { 0 }
+  let count = if bench { 100 } else { 2 }
+  for i in 0..<(warm + count) {
+    for j in 0..<2 {
+      let slot = (i + j) % 2
+      let text = if slot == 1 { "请看 [标题](https://app.still.fail/w/ws1/s/st1/chats/c2)" } else { "请看 标题" }
+      let calls : Array[Made] = []
+      let queue : Array[() -> Unit] = []
+      let (t, src) = mention_chat(calls, queue, true)
+      let f = recall_field(src)
+      t.paste(text)
+      t.frame()
+      if queue.length() != 2 || f.text() == "" { panic("missing pending composer text") }
+      let t0 = clock_monotonic_us()
+      tap_send(t)
+      t.frame()
+      let elapsed = clock_monotonic_us() - t0
+      let rows = sfbase::sending_of("ws1/st1\u{1}s-c1")
+      if rows.length() != 1 || rows[0].row.text != text || f.text() != "" { panic("missed first local frame") }
+      if i >= warm { samples[slot].push(elapsed) }
+      queue.clear()
+      calls.clear()
+      sffixture::fix_clock.v = None
+    }
+  }
+  for slot in 0..<2 {
+    let xs = samples[slot]
+    xs.sort()
+    let at = fn(pct : Int) { xs[(count * pct + 99) / 100 - 1] }
+    if at(99) <= 0L { panic("missing monotonic click timing") }
+    ui::log("MENTION_CLICK_SEND mention=\{slot == 1} samples=\{count} p50=\{at(50)} p90=\{at(90)} p99=\{at(99)} max=\{at(100)} us")
+  }
+}

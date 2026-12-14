@@ -230,6 +230,61 @@ test("blackbox HTTP: board-drafts (GET/PUT /board/drafts, multi-member isolation
   }
 });
 
+test("blackbox HTTP: a team skill's life (POST/DELETE /memory, PUT resolveConflict, viewer 403, coded refusals)", { skip, timeout: 60000 }, async () => {
+  const s = await bootStation();
+  try {
+    const skills = join(s.a.data, "agent", "skills");
+    const text = "---\nname: deploy-checklist\ndescription: how we ship\n---\n\n- tag\n";
+    // A read-only member is refused before anything is made.
+    assert.equal((await s.ask(s.viewer, "POST", "/memory", { name: "deploy-checklist", text })).status, 403);
+    const made = await s.ask(s.owner, "POST", "/memory", { name: "deploy-checklist", text });
+    assert.equal(made.status, 200, made.text);
+    assert.deepEqual(made.json, { ok: true, path: "skills/deploy-checklist/SKILL.md", hash: sha(text), size: Buffer.byteLength(text) });
+    assert.equal(statSync(join(skills, "deploy-checklist", "SKILL.md")).mode & 0o777, 0o644);
+    const again = await s.ask(s.owner, "POST", "/memory", { name: "Deploy-Checklist", text });
+    assert.equal(again.status, 409, again.text);
+    assert.deepEqual(again.json, { error: "a skill of that name is there already", errorCode: { key: "station.refused.memory.exists" } });
+    assert.deepEqual((await s.ask(s.owner, "POST", "/memory", { name: "stillfail-chats", text })).json, { error: "not a name of a skill a person makes" });
+    const listed = await s.ask(s.owner, "GET", "/memory");
+    assert.equal("conflicts" in listed.json.skills.find((k: any) => k.name === "deploy-checklist"), false);
+
+    // A copy kept beside it: GET /memory says it; taken in with the version read, the copy goes with it.
+    writeFileSync(join(skills, "deploy-checklist", "SKILL.conflict-laptop-studio.md"), "theirs\n");
+    const seen = await s.ask(s.owner, "GET", "/memory");
+    assert.deepEqual(seen.json.skills.find((k: any) => k.name === "deploy-checklist").conflicts, [{ name: "SKILL.conflict-laptop-studio.md", text: "theirs\n" }]);
+    const copy = "skills/deploy-checklist/SKILL.conflict-laptop-studio.md";
+    const stale = await s.ask(s.owner, "PUT", "/memory", { path: "skills/deploy-checklist/SKILL.md", text: "theirs\n", baseHash: sha("x"), resolveConflict: copy });
+    assert.equal(stale.status, 409, stale.text);
+    assert.equal(readFileSync(join(skills, "deploy-checklist", "SKILL.conflict-laptop-studio.md"), "utf8"), "theirs\n");
+    const taken = await s.ask(s.owner, "PUT", "/memory", { path: "skills/deploy-checklist/SKILL.md", text: "theirs\n", baseHash: sha(text), resolveConflict: copy });
+    assert.equal(taken.status, 200, taken.text);
+    assert.equal(readFileSync(join(skills, "deploy-checklist", "SKILL.md"), "utf8"), "theirs\n");
+    assert.throws(() => statSync(join(skills, "deploy-checklist", "SKILL.conflict-laptop-studio.md")));
+
+    // 保留当前: a copy dropped by DELETE with the version read.
+    writeFileSync(join(skills, "deploy-checklist", "SKILL.conflict-work-station.md"), "older\n");
+    const other = encodeURIComponent("skills/deploy-checklist/SKILL.conflict-work-station.md");
+    assert.equal((await s.ask(s.owner, "DELETE", `/memory?path=${other}&baseHash=${sha("x")}`)).status, 409);
+    assert.equal((await s.ask(s.owner, "DELETE", `/memory?path=${other}&baseHash=${sha("older\n")}`)).status, 200);
+
+    // The skill deleted whole: never with a key of this machine's in it, never by a viewer, never MEMORY.md.
+    writeFileSync(join(skills, "deploy-checklist", "host.key"), "secret\n", { mode: 0o600 });
+    const priv = await s.ask(s.owner, "DELETE", "/memory?path=skills%2Fdeploy-checklist");
+    assert.equal(priv.status, 403, priv.text);
+    assert.equal(priv.json.errorCode.key, "station.refused.memory.privateFile");
+    rmSync(join(skills, "deploy-checklist", "host.key"));
+    assert.equal((await s.ask(s.viewer, "DELETE", "/memory?path=skills%2Fdeploy-checklist")).status, 403);
+    assert.equal((await s.ask(s.owner, "DELETE", "/memory?path=MEMORY.md")).status, 400);
+    const gone = await s.ask(s.owner, "DELETE", "/memory?path=skills%2Fdeploy-checklist");
+    assert.equal(gone.status, 200, gone.text);
+    assert.deepEqual(gone.json, { ok: true });
+    assert.throws(() => statSync(join(skills, "deploy-checklist")));
+    assert.deepEqual((await s.ask(s.owner, "DELETE", "/memory?path=skills%2Fdeploy-checklist")).json, { error: "no such skill" });
+  } finally {
+    await s.close();
+  }
+});
+
 test("blackbox HTTP: memory-reader & memory-edit (GET/PUT /memory, workspace isolation, 409/413/400/404/403)", { skip, timeout: 60000 }, async () => {
   const s = await bootStation();
   const elsewhere = mkdtempSync(join(tmpdir(), "bb-mem-other-"));

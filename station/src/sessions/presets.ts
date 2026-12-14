@@ -1,4 +1,4 @@
-import type { ModelSpeed } from "../../../client/core-ts/src/model-speed.ts";
+import type { ModelSpeed } from "../../../shared/model-speed.ts";
 // Presets: what a chat starts knowing, chosen as it is opened. A preset names the directories its
 // chats work with and what people want of them there; it does not bind the agent to them (it runs in its own session
 // workspace as every chat does). A workspace's presets are its agent home's presets.json; a chat opened with one keeps a
@@ -36,7 +36,7 @@ import {
   recordOf,
   recordsKept,
   stationsOf,
-} from "../../../client/core-ts/src/preset-records.ts";
+} from "../../../shared/preset-records.ts";
 
 /// A directory a preset works with: a path, and the repository it is a clone of (its origin), if one. `station`: the
 /// station it is on (its address: what a device carried says of every folder, what the app says of another station's);
@@ -121,7 +121,7 @@ const FILE = "presets.json";
 export const COPY = ".stillfail-preset.json";
 // (the deleted presets it keeps: preset-records.ts `goneKept`, so many of each owner's, the rule a device keeps too)
 /// The live presets a workspace's file keeps at most: one more a device brings is refused.
-export const LIVE_MOST = 1000;
+export const LIVE_MOST = 2000;
 
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 
@@ -399,6 +399,7 @@ export class Presets {
     const given = await presetInput(input);
     return this.#serial(ws, async () => {
       const file = await this.#file(ws);
+      if (file.presets.length >= LIVE_MOST) throw new Error(`this station keeps ${LIVE_MOST} presets of a workspace at most`);
       const now = this.now();
       const preset: Preset = { id: `p-${randomBytes(5).toString("hex")}`, ...given, createdBy: by, createdAt: now, updatedAt: now, owner, rev: 1, home: this.me() };
       await writePresets(this.home(ws), [...file.presets, preset], file.gone);

@@ -1,0 +1,125 @@
+import "base_codec"
+import "station_sys"
+
+fn queue_cloud() -> base_codec::Json {
+  base_codec::json_obj([
+    ("origin", base_codec::json_str("https://example.com")),
+    ("workspace", base_codec::json_str("home")),
+    ("joined", base_codec::json_arr([base_codec::json_obj([("workspace", base_codec::json_str("joined"))])])),
+  ])
+}
+
+fn queue_notices(start : Int, count : Int, ws : String = "home") -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for i in start..<(start + count) {
+    out.push(base_codec::json_obj([("session", base_codec::json_str(i.to_string())), ("ws", base_codec::json_str(ws))]))
+  }
+  out
+}
+
+fn check_queue_range(notices : Array[base_codec::Json], start : Int, count : Int) -> Unit {
+  debug_assert(notices.length() == count, "batch count")
+  for i in 0..<count {
+    debug_assert(field(notices[i], "session") == (start + i).to_string(), "FIFO")
+    debug_assert(base_codec::json_get(notices[i], "ws") is None, "no internal workspace on wire")
+  }
+}
+
+test "cloud notifier skips disk until due and retries a failed read without consuming the head" {
+  let dir = lrm_tmp_dir("cloud-notify")
+  let db = su_open_db(":memory:")
+  let q = CloudNotifier::new(0L)
+  q.enqueue([], 0L)
+  debug_assert(q.next_delay_ms(0L) == -1L && q.take_due_from_disk(None, dir, db, 0L) is None, "empty")
+  q.enqueue(queue_notices(0, 49), 1L)
+  q.enqueue(queue_notices(49, 52), 800L)
+  debug_assert(q.next_delay_ms(1000L) == 1L && q.take_due_from_disk(None, dir, db, 1000L) is None, "missing file untouched before deadline")
+  debug_assert(q.take_due_from_disk(None, dir, db, 1001L) is Some(Err(_)), "due read fails")
+  debug_assert(q.next_delay_ms(1001L) == 0L, "deadline still due")
+  debug_assert(station_sys::mkdir_p(dir + "/mesh"), "mesh")
+  let path = dir + "/mesh/cloud.json"
+  let body = base_codec::json_stringify(queue_cloud()).to_bytes()
+  debug_assert(station_sys::write_file_atomic(path, body), "cloud file")
+  let first = match q.take_due_from_disk(None, dir, db, 1030L) { Some(Ok(xs)) => xs; _ => panic("retry") }
+  check_queue_range(first[0].1, 0, 50)
+  debug_assert(station_sys::write_file_atomic(path, "{".to_bytes()), "invalid cloud file")
+  debug_assert(q.take_due_from_disk(None, dir, db, 2029L) is None, "next window starts at retry")
+  debug_assert(q.take_due_from_disk(None, dir, db, 2030L) is Some(Err(_)), "invalid file keeps partial queue")
+  debug_assert(station_sys::write_file_atomic(path, body), "restore")
+  let second = match q.take_due_from_disk(None, dir, db, 2030L) { Some(Ok(xs)) => xs; _ => panic("second retry") }
+  check_queue_range(second[0].1, 50, 50)
+  check_queue_range(q.take_due_batches(db, queue_cloud(), 3030L)[0].1, 100, 1)
+  debug_assert(q.next_delay_ms(3030L) == -1L, "drained")
+  q.enqueue(queue_notices(101, 50), 3100L)
+  debug_assert(q.take_due_batches(db, queue_cloud(), 4099L).length() == 0, "fresh window")
+  check_queue_range(q.take_due_batches(db, queue_cloud(), 4100L)[0].1, 101, 50)
+  debug_assert(q.next_delay_ms(4100L) == -1L, "exact batch drains")
+  db.close()
+  lrm_rm_dir(dir + "/mesh")
+  lrm_rm_dir(dir)
+}
+
+test "cloud notifier caps before filtering, groups in first-seen order and consumes removed batches" {
+  let db = su_open_db(":memory:")
+  let cloud = queue_cloud()
+  let q = CloudNotifier::new(0L)
+  q.enqueue(queue_notices(0, 1, "joined"), 0L)
+  q.enqueue(queue_notices(1, 46), 0L)
+  q.enqueue(queue_notices(47, 1, "gone"), 0L)
+  q.enqueue(queue_notices(48, 3, "joined"), 0L)
+  let groups = q.take_due_batches(db, cloud, 1000L)
+  debug_assert(groups.length() == 2 && groups[0].0 == Some("joined") && groups[1].0 is None, "workspace order")
+  debug_assert(groups[0].1.length() == 3 && field(groups[0].1[0], "session") == "0" && field(groups[0].1[1], "session") == "48" && field(groups[0].1[2], "session") == "49", "joined FIFO")
+  check_queue_range(groups[1].1, 1, 46)
+  check_queue_range(q.take_due_batches(db, cloud, 2000L)[0].1, 50, 1)
+  q.enqueue(queue_notices(51, 101), 2000L)
+  let removed = with_key(cloud, "removed_at", base_codec::json_int(1))
+  debug_assert(q.take_due_batches(db, removed, 3000L).length() == 0, "removed")
+  debug_assert(q.take_due_batches(db, with_key(cloud, "origin", base_codec::json_str("")), 4000L).length() == 0, "no origin")
+  check_queue_range(q.take_due_batches(db, cloud, 5000L)[0].1, 151, 1)
+  db.close()
+}
+
+test "cloud notifier releases consumed slots and bounds storage under continuous arrivals" {
+  let db = su_open_db(":memory:")
+  let cloud = queue_cloud()
+  let q = CloudNotifier::new(0L)
+  q.enqueue(queue_notices(0, 151), 0L)
+  for i in 0..<100 {
+    let now = (i + 1).to_int64() * 1000L
+    check_queue_range(q.take_due_batches(db, cloud, now)[0].1, i * 50, 50)
+    debug_assert(q.waiting.length() - q.head == 101 && q.waiting.length() <= 202, "bounded live tail")
+    for j in 0..<q.head { debug_assert(q.waiting[j] is Null, "consumed JSON released") }
+    q.enqueue(queue_notices(151 + i * 50, 50), now + 1L)
+    debug_assert(q.next_delay_ms(now + 1L) == 999L, "arrivals do not extend window")
+  }
+  db.close()
+}
+
+test "cloud notifier drain moves at most one extra live slot per notice at n, 2n and 4n" {
+  let db = su_open_db(":memory:")
+  let cloud = queue_cloud()
+  for sample in [(2500, 2350), (5000, 4850), (10000, 9850)] {
+    let (n, expected) = sample
+    let q = CloudNotifier::new(0L)
+    q.enqueue(queue_notices(0, n), 0L)
+    let mut moved = 0
+    for i in 0..<(n / 50) {
+      let before = q.waiting
+      let head = q.head
+      let batches = q.take_due_batches(db, cloud, (i + 1).to_int64() * 1000L)
+      debug_assert(batches.length() == 1 && batches[0].0 is None, "one home batch")
+      check_queue_range(batches[0].1, i * 50, 50)
+      // Each new array holds exactly the live slots copied by a compaction.
+      if physical_equal(before, q.waiting) {
+        debug_assert(q.head == head + 50, "advance in place")
+      } else {
+        debug_assert(q.head == 0, "compacted")
+        moved += q.waiting.length()
+      }
+    }
+    debug_assert(q.waiting.length() == 0 && q.gather_due_at is None, "drained")
+    debug_assert(moved == expected && moved <= n, "live slots moved: " + moved.to_string())
+  }
+  db.close()
+}

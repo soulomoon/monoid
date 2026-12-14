@@ -243,3 +243,60 @@ test("an installer request to a moved guest is forwarded with its origin and cha
   assert.equal(await got.text(), "forwarded installer");
   assert.deepEqual(seen, [{ url: own + "/install-tui.sh?channel=stable", origin: guestBeta }]);
 });
+
+test("TUI feed verifier enforces hybrid Ed25519 + ML-DSA-87 signatures when an ml-dsa-87 key is trusted", async (t) => {
+  const { ml_dsa87 } = await import("@noble/post-quantum/ml-dsa.js");
+  const dir = mkdtempSync(join(tmpdir(), "install-tui-pq-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  const pqPair = ml_dsa87.keygen();
+  const pqRawB64 = Buffer.from(pqPair.publicKey).toString("base64");
+  const pqEntry = `ml-dsa-87:${pqRawB64}`;
+  const pqId = keyId(pqEntry);
+
+  const base = fixture(dir, 80, "pq-hybrid");
+  const payload = Buffer.from(base.feed.release, "base64");
+  const pqSigB64 = Buffer.from(ml_dsa87.sign(payload, pqPair.secretKey)).toString("base64");
+  const dualFeed = {
+    ...base.feed,
+    signatures: [
+      { alg: "ed25519", key: base.feed.key, sig: base.feed.signature },
+      { alg: "ml-dsa-87", key: pqId, sig: pqSigB64 },
+    ],
+  };
+
+  const h = await harness({
+    origin: own,
+    betaOrigin: beta,
+    forwardSecret: secret,
+    releaseKeys: `${releasePublicB64},${pqEntry}`,
+  });
+  t.after(() => h.close());
+  const bucket = await h.mf.getR2Bucket("RELEASES", "api") as unknown as {
+    put(key: string, value: string | Uint8Array): Promise<unknown>;
+  };
+
+  // 1. Dual-signed feed succeeds and preserves `signatures` in canonical response.
+  await bucket.put("tui/latest.json", JSON.stringify(dualFeed));
+  const okRes = await h.fetch("/releases/tui/latest.json");
+  assert.equal(okRes.status, 200);
+  const okBody = await okRes.json() as { signatures?: Array<{ alg: string; key: string }> };
+  assert.deepEqual(okBody.signatures?.map((s) => s.alg), ["ed25519", "ml-dsa-87"]);
+
+  // 2. Ed25519-only feed (ML-DSA-87 stripped) MUST be rejected with 502.
+  await bucket.put("tui/latest.json", JSON.stringify(base.feed));
+  const strippedRes = await h.fetch("/releases/tui/latest.json");
+  assert.equal(strippedRes.status, 502);
+  await strippedRes.arrayBuffer();
+
+  // 3. Tampered ML-DSA-87 signature MUST be rejected with 502 even with valid Ed25519.
+  const badSig = Buffer.from(pqSigB64, "base64");
+  badSig[0] = (badSig[0]! ^ 0xff) & 0xff;
+  await bucket.put("tui/latest.json", JSON.stringify({
+    ...dualFeed,
+    signatures: [dualFeed.signatures[0], { alg: "ml-dsa-87", key: pqId, sig: badSig.toString("base64") }],
+  }));
+  const tamperedRes = await h.fetch("/releases/tui/latest.json");
+  assert.equal(tamperedRes.status, 502);
+  await tamperedRes.arrayBuffer();
+});

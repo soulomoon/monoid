@@ -90,15 +90,24 @@ export function joinable(inner: Inner, workspace: string): J {
   // A station in any workspace with security mode joins only workspaces in it too: listed, not to be picked, saying so.
   // (each by the lock this device holds there, the cloud's word only where it holds none: views/lock.ts `safeMode`)
   const locked = safeMode(inner, workspace);
+  let lockedById: Map<string, string> | null = null;
   const lockedElsewhere = (id: string): string | null => {
     if (locked) return null;
-    for (const q of others) {
-      if (!safeMode(inner, q.id)) continue;
-      const inStations = stationsOf(inner, q.id)?.some((s) => get(s, "id") === id) === true;
-      const inRigs = rigsOf(inner, q.id)?.some((r) => get(r, "id") === id) === true;
-      if (inStations || inRigs) return q.name;
+    if (lockedById === null) {
+      lockedById = new Map();
+      for (const q of others) {
+        if (!safeMode(inner, q.id)) continue;
+        for (const s of stationsOf(inner, q.id) ?? []) {
+          const sid = str(get(s, "id"));
+          if (sid !== null && !lockedById.has(sid)) lockedById.set(sid, q.name);
+        }
+        for (const r of rigsOf(inner, q.id) ?? []) {
+          const rid = str(get(r, "id"));
+          if (rid !== null && !lockedById.has(rid)) lockedById.set(rid, q.name);
+        }
+      }
     }
-    return null;
+    return lockedById.get(id) ?? null;
   };
 
   let hasSource = false;
@@ -149,25 +158,32 @@ export function joinable(inner: Inner, workspace: string): J {
     const owner = inner.workspaces.owner(p.id);
     if (owner === null) continue;
     const rigViews = arr(inner.rigs?.value(p.id)?.rigs);
-    for (const r of rigs) {
-      if (get(r, "owner") !== owner) continue;
-      hasSource = true;
-      const id = str(get(r, "id"));
-      if (id === null || here.has(id) || seen.has(id)) continue;
-      seen.add(id);
-      const rv = rigViews.find((x) => get(x, "id") === id);
-      let online: boolean;
-      if (rv !== undefined && typeof rv.reached === "boolean") {
-        online = rv.reached;
-      } else {
+    const rigViewById = new Map<string, J>();
+    for (const rv of rigViews) {
+      const rid = str(get(rv, "id"));
+      if (rid !== null && !rigViewById.has(rid)) rigViewById.set(rid, rv);
+    }
+    let wsAnyOnline: boolean | null = null;
+    const anyOnlineInWs = (): boolean => {
+      if (wsAnyOnline === null) {
         const ps = stationsOf(inner, p.id) ?? [];
-        online = ps.some((st) => {
+        wsAnyOnline = ps.some((st) => {
           const sid = str(get(st, "id"));
           if (sid === null) return false;
           inner.stations.seen.read(`${p.id}/${sid}`, "link");
           return !down(inner.stations.link(`${p.id}/${sid}`)?.state ?? { state: "offline" });
         });
       }
+      return wsAnyOnline;
+    };
+    for (const r of rigs) {
+      if (get(r, "owner") !== owner) continue;
+      hasSource = true;
+      const id = str(get(r, "id"));
+      if (id === null || here.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      const rv = rigViewById.get(id);
+      const online = rv !== undefined && typeof rv.reached === "boolean" ? rv.reached : anyOnlineInWs();
       const lockedWsName = lockedElsewhere(id);
       const needsLock = lockedWsName !== null;
       items.push({

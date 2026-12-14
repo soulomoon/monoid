@@ -1,0 +1,1057 @@
+///| `apk lock`, `apk fetch` and `apk build`: the dependencies fetched and checked, the app's Java compiled and dexed,
+///| its resources and manifest linked, everything packed, repacked by the app's own deflater, aligned and signed
+///| (main.pion says why it is made so).
+import "json"
+
+/// R8's version (from Google's Maven).
+let r8_version : String = "9.0.55"
+
+/// The Maven repositories, in the order they are asked.
+let repos : Array[String] = ["https://dl.google.com/dl/android/maven2", "https://repo1.maven.org/maven2"]
+
+pub fn say(w : World, msg : String) -> Unit {
+  io_println(w, "apk: " + msg)
+}
+
+/// Where everything fetched or made once is kept: $APK_CACHE (default ~/.cache/mbui-apk).
+pub fn cache_dir(w : World) -> String {
+  let d = match env_set(w, "APK_CACHE") {
+    Some(d) => d
+    None => join(home(w), ".cache/mbui-apk")
+  }
+  makedirs(w, d)
+  d
+}
+
+/// `url` into `dest`; false where the repository has no such file. (Once: what is fetched is kept in the cache, CI's by
+/// its Actions cache, so a build fetches only what a change of the lock asks for.) A name of its own (Maven Central
+/// turns some default agents away); Google's Maven answers 403 for what it does not have: the next repository's.
+fn fetch(w : World, url : String, dest : String) -> Result[Bool, String] {
+  let tmp = dest + ".part"
+  match try_sh(w, "curl -fsSL --retry 2 --max-time 300 -A mbui-apk/1 -o " + q(tmp) + " " + q(url)) {
+    Some(_) => {
+      let _ = sh(w, "mv -f " + q(tmp) + " " + q(dest), "mv")?
+      Ok(true)
+    }
+    None => {
+      remove(w, tmp)
+      Ok(false)
+    }
+  }
+}
+
+fn fetch_any(w : World, path : String, dest : String) -> Result[Bool, String] {
+  for r in repos {
+    if fetch(w, r + "/" + path, dest)? {
+      return Ok(true)
+    }
+  }
+  Ok(false)
+}
+
+/// A dependency's path in a Maven repository: group:artifact:version[:classifier] (hermes-android's AAR is only its
+/// -release one).
+pub fn artifact_path(coord : String, ext : String) -> String {
+  let p = coord.split(":")
+  let g = p[0].replace(".", "/")
+  let c = if p.length() > 3 { "-" + p[3] } else { "" }
+  g + "/" + p[1] + "/" + p[2] + "/" + p[1] + "-" + p[2] + c + "." + ext
+}
+
+/// The artifact coord.ext, from the cache or the repositories (None: neither has it); checked against `sha` when given.
+fn get_artifact(w : World, coord : String, ext : String, sha : String) -> Result[Option[String], String] {
+  let dest = join(cache_dir(w), "m2/" + coord.replace(":", "_") + "." + ext)
+  makedirs(w, dirname(dest))
+  if !exists(w, dest) {
+    if !fetch_any(w, artifact_path(coord, ext), dest)? {
+      return Ok(None)
+    }
+  }
+  if sha != "" && sha256_file(w, dest)? != sha {
+    remove(w, dest)
+    return Err(coord + "." + ext + ": not the SHA-256 the lock has (" + sha + ")")
+  }
+  Ok(Some(dest))
+}
+
+/// `apk fetch PATH SHA256`: a file of the Maven repositories (its path in one), checked, kept: its local path.
+pub fn cmd_fetch(w : World, path : String, sha : String) -> Result[Unit, String] {
+  let dest = join(cache_dir(w), "m2/" + path.replace("/", "_"))
+  makedirs(w, dirname(dest))
+  if !exists(w, dest) && !fetch_any(w, path, dest)? {
+    return Err(path + ": not found")
+  }
+  if sha256_file(w, dest)? != sha {
+    remove(w, dest)
+    return Err(path + ": not the SHA-256 asked for (" + sha + ")")
+  }
+  io_println(w, dest)
+  Ok(())
+}
+
+// ── the dependencies' lock ─────────────────────────────────────────────
+
+/// A line of the lock: group:artifact:version, its extension (aar, jar or none; "" before `apk lock`), its SHA-256.
+pub struct LockLine {
+  coord : String
+  ext : String
+  sha : String
+}
+
+/// The lock's lines, its # comments left out.
+pub fn parse_lock(text : String) -> Array[LockLine] {
+  let out : Array[LockLine] = []
+  for raw in text.split("\n") {
+    let hash = raw.index_of("#")
+    let line = trim_chars(if hash >= 0 { raw.slice(0, hash) } else { raw }, " \t\r")
+    if line == "" {
+      continue
+    }
+    let parts : Array[String] = []
+    for x in line.split(" ") {
+      if x != "" {
+        parts.push(x)
+      }
+    }
+    out.push(LockLine::{
+      coord: parts[0],
+      ext: if parts.length() > 1 { parts[1] } else { "" },
+      sha: if parts.length() > 2 { parts[2] } else { "" },
+    })
+  }
+  out
+}
+
+/// APP.json read, and the directory its paths are relative to.
+fn load(w : World, app : String) -> Result[(json::Json, String), String] {
+  let cfg = match parse_json(read_text(w, app)) {
+    Ok(v) => v
+    Err(_) => return Err(app + ": not JSON")
+  }
+  Ok((cfg, dirname(abspath(w, app))))
+}
+
+/// `apk lock APP.json`: its dependencies (APP.json's "lock": group:artifact:version[:classifier] a line) fetched once
+/// and their SHA-256 written beside each, so builds take those bytes and no others.
+pub fn cmd_lock(w : World, app : String) -> Result[Unit, String] {
+  let (cfg, base) = load(w, app)?
+  let path = join(base, text_of(cfg, "lock"))
+  let text = read_text(w, path)
+  let lines : Array[String] = []
+  for l in text.split("\n") {
+    if l.starts_with("#") {
+      lines.push(l)
+    }
+  }
+  let mut n = 0
+  for d in parse_lock(text) {
+    let mut done = false
+    for ext in ["aar", "jar"] {
+      match get_artifact(w, d.coord, ext, "")? {
+        Some(p) => {
+          lines.push(d.coord + " " + ext + " " + sha256_file(w, p)?)
+          done = true
+          break
+        }
+        None => ()
+      }
+    }
+    if !done {
+      // a BOM, or a root of Kotlin's multiplatform: nothing to pack
+      lines.push(d.coord + " none")
+    }
+    n = n + 1
+  }
+  let _ = write_text(w, path, lines.join("\n") + "\n")
+  say(w, path + ": " + n.to_string() + " dependencies")
+  Ok(())
+}
+
+// ── the build ──────────────────────────────────────────────────────────
+
+/// The Android SDK: $ANDROID_HOME, $ANDROID_SDK_ROOT, else ~/Library/Android/sdk.
+fn sdk(w : World) -> String {
+  match env_set(w, "ANDROID_HOME") {
+    Some(s) => s
+    None =>
+    match env_set(w, "ANDROID_SDK_ROOT") {
+      Some(s) => s
+      None => join(home(w), "Library/Android/sdk")
+    }
+  }
+}
+
+/// The newest of `names` (x.y.z, compared as numbers).
+pub fn newest_version(names : Array[String]) -> Option[String] {
+  let num = rx("^\\d+\\.\\d+\\.\\d+$")
+  let vs : Array[String] = []
+  for d in names {
+    if num.is_match(d) {
+      vs.push(d)
+    }
+  }
+  if vs.length() == 0 {
+    return None
+  }
+  let s = sorted(vs, version_cmp)
+  Some(s[s.length() - 1])
+}
+
+/// The newest build-tools directory in the SDK.
+fn newest_build_tools(w : World) -> Result[String, String] {
+  match newest_version(list_dir(w, join(sdk(w), "build-tools"))) {
+    Some(v) => Ok(join(sdk(w), "build-tools/" + v))
+    None => Err("no build-tools in " + sdk(w))
+  }
+}
+
+/// The ART binary profile format version passed to `profgen bin` and folded into the dex cache key.
+let baseline_profile_format : String = "v0_1_5_s"
+
+let baseline_profile_cache_tag : String = "profgen-v0_1_5_s"
+
+/// Candidate directory names under `$ANDROID_HOME/cmdline-tools`, in search order: `latest` first, then numeric
+/// versions newest-first, then any remaining entries in reverse lexicographical order.
+pub fn profgen_candidates(cmdline_dirs : Array[String]) -> Array[String] {
+  let num = rx("^\\d+(\\.\\d+)*$")
+  let mut has_latest = false
+  let versioned : Array[String] = []
+  let other : Array[String] = []
+  for d in cmdline_dirs {
+    if d == "" {
+      continue
+    }
+    if d == "latest" {
+      has_latest = true
+    } else if num.is_match(d) {
+      versioned.push(d)
+    } else {
+      other.push(d)
+    }
+  }
+  let out : Array[String] = []
+  if has_latest {
+    out.push("latest")
+  }
+  for v in sorted(versioned, fn(a : String, b : String) -> Int { version_cmp(b, a) }) {
+    out.push(v)
+  }
+  for o in sorted(other, fn(a : String, b : String) -> Int { str_cmp(b, a) }) {
+    out.push(o)
+  }
+  out
+}
+
+/// Select `$ANDROID_HOME/cmdline-tools/<dir>/bin/profgen` from `cmdline_dirs` using `has_file`.
+pub fn select_profgen(
+  cmdline_root : String,
+  cmdline_dirs : Array[String],
+  has_file : (String) -> Bool,
+) -> Result[String, String] {
+  for d in profgen_candidates(cmdline_dirs) {
+    let p = join(cmdline_root, d + "/bin/profgen")
+    if has_file(p) {
+      return Ok(p)
+    }
+  }
+  Err("no profgen in " + cmdline_root + " (install Android SDK cmdline-tools)")
+}
+
+/// Locate Android SDK `profgen` (`cmdline-tools/latest/bin/profgen`, else newest `cmdline-tools/*/bin/profgen`).
+fn find_profgen(w : World) -> Result[String, String] {
+  let root = join(sdk(w), "cmdline-tools")
+  let dirs = if is_dir(w, root) { list_dir(w, root) } else { [] }
+  select_profgen(root, dirs, fn(p : String) -> Bool { exists(w, p) })
+}
+
+/// Resolve the optional top-level `baselineProfile` path in `APP.json` relative to `base`.
+pub fn resolve_baseline_profile(cfg : json::Json, base : String) -> Option[String] {
+  let p = text_of(cfg, "baselineProfile")
+  if p == "" { None } else { Some(join(base, p)) }
+}
+
+/// Cache key entry for baseline profile generation (only when minifying and `baselineProfile` is configured).
+pub fn baseline_profile_cache_entry(minify : Bool, baseline_prof_sha : Option[String]) -> Option[String] {
+  if !minify {
+    return None
+  }
+  match baseline_prof_sha {
+    Some(sha) if sha != "" => Some(baseline_profile_cache_tag + " " + sha)
+    _ => None
+  }
+}
+
+/// Whether an expanded human-readable profile contains at least one non-empty, non-comment rule line.
+pub fn has_profile_rules(text : String) -> Bool {
+  for raw in text.split("\n") {
+    let line = trim_chars(raw, " \t\r")
+    if line != "" && !line.starts_with("#") {
+      return true
+    }
+  }
+  false
+}
+
+/// Whether `b` is a non-empty ART binary profile: magic `pro\0` (`70 72 6f 00`) followed by payload past the 8-byte header.
+pub fn is_valid_art_profile(b : Bytes) -> Bool {
+  b.length() > 8 &&
+  b[0].to_int() == 0x70 &&
+  b[1].to_int() == 0x72 &&
+  b[2].to_int() == 0x6f &&
+  b[3].to_int() == 0x00
+}
+
+/// The newest platforms/android-<N>/android.jar in the SDK.
+fn newest_android_jar(w : World) -> Result[String, String] {
+  let plats = join(sdk(w), "platforms")
+  let rx_plat = rx("^android-(\\d+)$")
+  let found : Array[(Int, String)] = []
+  if is_dir(w, plats) {
+    for d in list_dir(w, plats) {
+      match search(rx_plat, d) {
+        Some(m) => {
+          let jar = join(plats, d + "/android.jar")
+          if exists(w, jar) {
+            found.push((int_of(group(m, 1)), jar))
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  if found.length() == 0 {
+    return Err("no platforms/android-*/android.jar in " + sdk(w))
+  }
+  let s = sorted(found, fn(a : (Int, String), b : (Int, String)) -> Int { a.0 - b.0 })
+  Ok(s[s.length() - 1].1)
+}
+
+/// An AAR unpacked once into the cache (by its hash): its classes, libraries, res, manifest, rules, R.txt.
+fn extract_aar(w : World, path : String, sha : String) -> Result[String, String] {
+  let d = join(cache_dir(w), "aar/" + sha.slice(0, 24))
+  if !exists(w, join(d, ".done")) {
+    let _ = try_sh(w, "rm -rf " + q(d))
+    makedirs(w, d)
+    let _ = sh(w, "unzip -q -o " + q(path) + " -d " + q(d), "unzip")?
+    let _ = write_text(w, join(d, ".done"), "")
+  }
+  Ok(d)
+}
+
+/// A value as Python's str shows it, for a string resource.
+fn resource_text(v : Option[json::Json]) -> String {
+  match v {
+    Some(json::Json::Str(s)) => s
+    Some(json::Json::Bool(b)) => if b { "True" } else { "False" }
+    Some(x) => num_text(x).unwrap_or("")
+    None => ""
+  }
+}
+
+/// A string resource's value escaped as aapt2 reads it.
+pub fn resource_escape(v : String) -> String {
+  v.replace("\\", "\\\\").replace("\"", "\\\"").replace("&", "&amp;").replace("<", "&lt;").replace("'", "\\'")
+}
+
+/// The build's string resources from the environment (APP.json's "strings"), as a values file under `d`.
+fn write_strings(w : World, cfg : json::Json, d : String) -> Unit {
+  let vals : Array[String] = []
+  let kvs = entries(jget(cfg, "strings").unwrap_or(null()))
+  for kv in sorted(kvs, fn(a : (String, json::Json), b : (String, json::Json)) -> Int { str_cmp(a.0, b.0) }) {
+    let (name, spec) = kv
+    let pair = match spec {
+      json::Json::Array(xs) => xs
+      _ => []
+    }
+    let env_var = if pair.length() == 2 { str_of(pair[0]).unwrap_or("") } else { "" }
+    let key = if pair.length() == 2 { str_of(pair[1]).unwrap_or("") } else { "" }
+    let ok = pair.length() == 2 && str_of(pair[0]) is Some(_) && str_of(pair[1]) is Some(_)
+    let mut v = ""
+    if ok {
+      match env_set(w, env_var) {
+        Some(p) if exists(w, p) => {
+          let j = match parse_json(read_text(w, p)) {
+            Ok(j) => j
+            Err(_) => null()
+          }
+          v = resource_text(jget(j, key))
+        }
+        _ => ()
+      }
+    }
+    vals.push("  <string name=\"" + name + "\" translatable=\"false\">" + resource_escape(v) + "</string>")
+  }
+  makedirs(w, join(d, "values"))
+  let _ = write_text(
+    w,
+    join(d, "values/build_strings.xml"),
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources>\n" + vals.join("\n") + "\n</resources>\n",
+  )
+}
+
+/// The app's manifest as it goes to aapt2 (manifest_text_of), read from where APP.json says, its libraries' beside.
+fn manifest_text(
+  w : World,
+  cfg : json::Json,
+  base : String,
+  variant : json::Json,
+  app_id : String,
+  libs : Array[(String, String)],
+) -> Result[String, String] {
+  let mfile = resolve_manifest_path(cfg, base, getenv(w, "APK_HOME").unwrap_or("."))
+  let text = read_text(w, mfile)
+  if text == "" {
+    return Err("manifest not found or empty: " + mfile)
+  }
+  let lms : Array[LibManifest] = []
+  for lib in libs {
+    let mpath = join(lib.1, "AndroidManifest.xml")
+    lms.push(LibManifest::{ name: lib.0, text: if exists(w, mpath) { read_text(w, mpath) } else { "" } })
+  }
+  manifest_text_of(text, cfg, variant, app_id, lms)
+}
+
+/// The NDK's llvm-strip (the newest NDK's), as AGP strips a release's native libraries with.
+fn llvm_strip(w : World) -> Result[String, String] {
+  let nd = join(sdk(w), "ndk")
+  let ndks = if is_dir(w, nd) { list_dir(w, nd) } else { [] }
+  for n in sorted(ndks, fn(a : String, b : String) -> Int { version_cmp(b, a) }) {
+    for host in ["darwin-x86_64", "linux-x86_64", "windows-x86_64"] {
+      let p = join(nd, n + "/toolchains/llvm/prebuilt/" + host + "/bin/llvm-strip")
+      if exists(w, p) {
+        return Ok(p)
+      }
+    }
+  }
+  Err("no NDK llvm-strip in " + nd)
+}
+
+/// `path` with its debug symbols stripped (--strip-unneeded, as AGP's stripReleaseDebugSymbols), kept by its content's
+/// hash.
+fn stripped(w : World, path : String) -> Result[String, String] {
+  let out = join(cache_dir(w), "strip/" + sha256_file(w, path)?.slice(0, 32) + ".so")
+  if exists(w, out) {
+    let _ = try_sh(w, "touch " + q(out))
+  } else {
+    makedirs(w, dirname(out))
+    let _ = sh(w, q(llvm_strip(w)?) + " --strip-unneeded -o " + q(out + ".tmp") + " " + q(path), "llvm-strip")?
+    let _ = sh(w, "mv -f " + q(out + ".tmp") + " " + q(out), "mv")?
+  }
+  Ok(out)
+}
+
+/// A dex file's number: classes.dex 1, classesN.dex N.
+fn dex_number(n : String) -> Int {
+  let mid = n.slice(7, n.length() - 4)
+  if mid == "" { 1 } else { int_of(mid) }
+}
+
+/// classes.dex, then classes2.dex, classes3.dex… in their number's order.
+fn dex_names(w : World, dir : String) -> Array[String] {
+  let names : Array[String] = []
+  for n in list_dir(w, dir) {
+    if n.starts_with("classes") && n.ends_with(".dex") {
+      names.push(n)
+    }
+  }
+  let out : Array[String] = []
+  for n in sorted(names, fn(a : String, b : String) -> Int { dex_number(a) - dex_number(b) }) {
+    out.push(join(dir, n))
+  }
+  out
+}
+
+/// A dependency's jar dexed (D8, debug) once, kept by its bytes, R8's version and the API level.
+fn lib_dex(
+  w : World,
+  r8 : String,
+  android_jar : String,
+  min_api : String,
+  jar : String,
+  others : Array[String],
+) -> Result[String, String] {
+  let key = sha256_text(sha256_file(w, jar)? + " " + r8_version + " " + min_api).slice(0, 32)
+  let d = join(cache_dir(w), "dexlib/" + key)
+  if !exists(w, join(d, ".done")) {
+    let _ = try_sh(w, "rm -rf " + q(d))
+    makedirs(w, d)
+    let cp : Array[String] = []
+    for o in others {
+      cp.push("--classpath " + q(o))
+    }
+    let _ = sh(
+      w,
+      "java -cp " + q(r8) + " com.android.tools.r8.D8 --debug --min-api " + min_api + " --lib " + q(android_jar) +
+      " --output " + q(d) + " " + q(jar) + " " + cp.join(" "),
+      "d8",
+    )?
+    let _ = write_text(w, join(d, ".done"), "")
+  }
+  Ok(d)
+}
+
+/// dev.mbui.Delta and JZlib, of the app's Java sources, compiled for this machine's JVM (the APK's repack): kept by
+/// their sources' hash; "" where the app has no Delta. Compiled on their own rather than taken from the dex step's
+/// javac: that step's classes are there only when its dex is not kept (and are built against android.jar), while
+/// these few files compile in a second, and their key is exactly what the repack's bytes depend on besides the APK.
+fn delta_classes(w : World, srcs : Array[String]) -> Result[String, String] {
+  let mine : Array[String] = []
+  let mut has_delta = false
+  for p in srcs {
+    if p.ends_with("/dev/mbui/Delta.java") || p.contains("/com/jcraft/jzlib/") {
+      mine.push(p)
+    }
+    if p.ends_with("/dev/mbui/Delta.java") {
+      has_delta = true
+    }
+  }
+  if !has_delta {
+    return Ok("")
+  }
+  let sums = sha256_files(w, mine)?
+  let key : Array[String] = []
+  for p in mine {
+    key.push(basename(p) + " " + sums.get(p).unwrap_or(""))
+  }
+  let d = join(cache_dir(w), "delta/" + sha256_text(sorted_strings(key).join("\n")).slice(0, 32))
+  if !exists(w, join(d, ".done")) {
+    let _ = try_sh(w, "rm -rf " + q(d))
+    makedirs(w, d)
+    let qs : Array[String] = []
+    for p in mine {
+      qs.push(q(p))
+    }
+    let _ = sh(
+      w,
+      "javac -nowarn -encoding UTF-8 -source 17 -target 17 -Xlint:-options -d " + q(d) + " " + qs.join(" "),
+      "javac (Delta)",
+    )?
+    let _ = write_text(w, join(d, ".done"), "")
+  } else {
+    let _ = try_sh(w, "touch " + q(d))
+  }
+  Ok(d)
+}
+
+/// The cache kept small: the newest 6 dex outputs, the newest 24 stripped libraries, the newest 6 Delta compiles.
+fn prune(w : World) -> Unit {
+  for kv in [("dex", 6), ("strip", 24), ("delta", 6)] {
+    let d = join(cache_dir(w), kv.0)
+    if is_dir(w, d) {
+      let _ = try_sh(
+        w,
+        "cd " + q(d) + " && ls -t | tail -n +" + (kv.1 + 1).to_string() + " | while IFS= read -r n; do rm -rf \"$n\"; done",
+      )
+    }
+  }
+}
+
+/// Every file under `dir`, sorted (its path below `dir`).
+fn files_under(w : World, dir : String) -> Result[Array[String], String] {
+  if !is_dir(w, dir) {
+    return Ok([])
+  }
+  let out = sh(w, "cd " + q(dir) + " && find . -type f | LC_ALL=C sort", "find")?
+  let files : Array[String] = []
+  for l in out.split("\n") {
+    if l.starts_with("./") {
+      files.push(l.slice(2, l.length()))
+    }
+  }
+  Ok(files)
+}
+
+fn default_debug_keystore(w : World) -> String {
+  join(getenv(w, "ANDROID_USER_HOME").unwrap_or(join(home(w), ".android")), "debug.keystore")
+}
+
+/// `aligned` signed into `out`, its signer's certificate checked when one is asked for.
+pub fn sign_and_verify(w : World, bt : String, s : SigningArgs, aligned : String, out : String) -> Result[Unit, String] {
+  let default_ks = default_debug_keystore(w)
+  let ks_path = if s.keystore != "" { s.keystore } else { default_ks }
+  let resolved = resolve_signing(s, default_ks, exists(w, ks_path))?
+  if resolved.needs_debug_gen {
+    // (no key given, as a branch's CI has none: a debug key of its own, as Gradle made one)
+    makedirs(w, dirname(abspath(w, resolved.keystore)))
+    let _ = sh(
+      w,
+      "keytool -genkeypair -keystore " + q(resolved.keystore) +
+      " -storepass android -alias androiddebugkey -keypass android -keyalg RSA -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'",
+      "keytool",
+    )?
+  }
+  makedirs(w, dirname(abspath(w, out)))
+  let apksigner = join(bt, "apksigner")
+  let _ = sh(w, apksigner_sign_cmd(apksigner, resolved, aligned, out), "apksigner")?
+  if s.verify_cert != "" {
+    let vout = sh(w, q(apksigner) + " verify --print-certs " + q(out), "apksigner verify")?
+    match verify_cert_match(vout, s.verify_cert) {
+      Ok(_) => ()
+      Err(msg) => {
+        remove(w, out)
+        return Err(msg)
+      }
+    }
+  }
+  Ok(())
+}
+
+/// What `apk build` is asked.
+pub struct BuildArgs {
+  app : String
+  variant : String
+  version_code : String
+  version_name : String
+  out : String
+  abi : String
+  signing : SigningArgs
+  dex_only : Bool
+}
+
+/// How long each step took, said at the end.
+struct Laps {
+  w : World
+  t0 : Double
+  mut t : Double
+  times : Array[(String, Double)]
+}
+
+fn Laps::lap(self : Laps, what : String) -> Unit {
+  let n = now_s(self.w)
+  self.times.push((what, n - self.t))
+  self.t = n
+}
+
+fn Laps::said(self : Laps) -> String {
+  let parts : Array[String] = []
+  for x in self.times {
+    parts.push(x.0 + " " + secs(x.1) + " s")
+  }
+  secs(now_s(self.w) - self.t0) + " s: " + parts.join(", ")
+}
+
+fn quoted(xs : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  for x in xs {
+    out.push(q(x))
+  }
+  out
+}
+
+/// `apk build`.
+pub fn cmd_build(w : World, a : BuildArgs) -> Result[Unit, String] {
+  let t0 = now_s(w)
+  let laps = Laps::{ w: w, t0: t0, t: t0, times: [] }
+  let (cfg, base) = load(w, a.app)?
+  let variant = match jget(cfg, "variants") {
+    Some(v) =>
+    match jget(v, a.variant) {
+      Some(x) => x
+      None => return Err("no variant " + a.variant + " in " + a.app)
+    }
+    None => null()
+  }
+  let own_id = text_of(variant, "applicationId")
+  let app_id = (if own_id == "" { text_of(cfg, "applicationId") } else { own_id }) + text_of(variant, "applicationIdSuffix")
+  let minify = flag_of(variant, "minify")
+  let baseline_prof = resolve_baseline_profile(cfg, base)
+  match baseline_prof {
+    Some(p) =>
+    if !exists(w, p) {
+      return Err("baselineProfile not found: " + p)
+    }
+    None => ()
+  }
+  let want_baseline = minify && baseline_prof is Some(_)
+  let min_sdk = text_of(cfg, "minSdk")
+  let android_jar = join(sdk(w), "platforms/android-" + text_of(cfg, "compileSdk") + "/android.jar")
+  if !exists(w, android_jar) {
+    return Err("no " + android_jar)
+  }
+  let bt = newest_build_tools(w)?
+  let aapt2 = join(bt, "aapt2")
+  let work = ws_trim(sh(w, "mktemp -d -t apk-XXXXXX", "mktemp")?)
+  // the dependencies: AARs unpacked (classes, their res), jars as they are
+  let deps : Array[LockLine] = []
+  for d in parse_lock(read_text(w, join(base, text_of(cfg, "lock")))) {
+    if d.ext != "" && d.ext != "none" {
+      deps.push(d)
+    }
+  }
+  let jars : Array[String] = []
+  let libs : Array[(String, String)] = []
+  let rules : Array[String] = []
+  // (each got first, then all checked against the lock's SHA-256 at once)
+  let got : Array[String] = []
+  for dep in deps {
+    match get_artifact(w, dep.coord, dep.ext, "")? {
+      Some(p) => got.push(p)
+      None => return Err(dep.coord + "." + dep.ext + ": not found")
+    }
+  }
+  let checked : Array[String] = []
+  for i, dep in deps {
+    if dep.sha != "" {
+      checked.push(got[i])
+    }
+  }
+  let sums = sha256_files(w, checked)?
+  for i, dep in deps {
+    if dep.sha != "" && sums.get(got[i]).unwrap_or("") != dep.sha {
+      remove(w, got[i])
+      return Err(dep.coord + "." + dep.ext + ": not the SHA-256 the lock has (" + dep.sha + ")")
+    }
+  }
+  for i, dep in deps {
+    let p = got[i]
+    if dep.ext == "jar" {
+      jars.push(p)
+      continue
+    }
+    let d = extract_aar(w, p, dep.sha)?
+    libs.push((dep.coord, d))
+    let inner = [join(d, "classes.jar")]
+    let ld = join(d, "libs")
+    if is_dir(w, ld) {
+      for n in sorted_strings(list_dir(w, ld)) {
+        inner.push(join(ld, n))
+      }
+    }
+    for j in inner {
+      if exists(w, j) {
+        jars.push(j)
+      }
+    }
+    if exists(w, join(d, "proguard.txt")) {
+      rules.push(join(d, "proguard.txt"))
+    }
+  }
+  laps.lap("dependencies")
+  // resources: each library's compiled once (by its own content), the app's and the build's strings each time
+  let strings = join(work, "strings")
+  write_strings(w, cfg, strings)
+  let compiled : Array[String] = []
+  let lib_packages : Array[String] = []
+  let pkg_rx = rx("package=\"([^\"]+)\"")
+  for lib in libs {
+    let d = lib.1
+    let res = join(d, "res")
+    if !is_dir(w, res) || list_dir(w, res).length() == 0 {
+      continue
+    }
+    match search(pkg_rx, read_text(w, join(d, "AndroidManifest.xml"))) {
+      Some(m) => lib_packages.push(group(m, 1))
+      None => ()
+    }
+    // (kept by the AAR's own hash, the lock's: `d` is where it was unpacked by it, aar/<24 hex>, once and not
+    // changed after; its res hashed file by file was half of this step, 2026-11-20)
+    let out = join(cache_dir(w), "flat/aar-" + basename(d) + ".zip")
+    if !exists(w, out) {
+      makedirs(w, dirname(out))
+      let _ = sh(w, q(aapt2) + " compile --dir " + q(res) + " -o " + q(out + ".tmp"), "aapt2 compile")?
+      let _ = sh(w, "mv -f " + q(out + ".tmp") + " " + q(out), "mv")?
+    }
+    compiled.push(out)
+  }
+  let app_flat : Array[String] = []
+  // (the variant's own after the app's: linked as overlays, what it says again is its)
+  let res_dirs : Array[String] = []
+  for r in texts_of(cfg, "res") {
+    res_dirs.push(join(base, r))
+  }
+  for r in texts_of(variant, "res") {
+    res_dirs.push(join(base, r))
+  }
+  res_dirs.push(strings)
+  for i, res in res_dirs {
+    if is_dir(w, res) {
+      let out = join(work, "app" + i.to_string() + ".zip")
+      let _ = sh(w, q(aapt2) + " compile --dir " + q(res) + " -o " + q(out), "aapt2 compile")?
+      app_flat.push(out)
+    }
+  }
+  laps.lap("resources compiled")
+  // the manifest, linked with everything: resources.arsc, res/, the binary manifest, R.java, the rules it keeps
+  let man = join(work, "AndroidManifest.xml")
+  let _ = write_text(w, man, manifest_text(w, cfg, base, variant, app_id, libs)?)
+  let gen = join(work, "gen")
+  let ap = join(work, "res.ap_")
+  let aapt_rules = join(work, "aapt_rules.txt")
+  let mut link = q(aapt2) + " link -I " + q(android_jar) + " --manifest " + q(man) + " -o " + q(ap) + " --java " +
+  q(gen) + " --proguard " + q(aapt_rules) + " --min-sdk-version " + min_sdk + " --target-sdk-version " +
+  text_of(cfg, "targetSdk") + " --version-code " + a.version_code + " --version-name " + q(a.version_name) +
+  " --custom-package " + q(text_of(cfg, "namespace")) + " --auto-add-overlay --no-version-vectors"
+  if lib_packages.length() > 0 {
+    let uniq : Array[String] = []
+    for p in lib_packages {
+      if !uniq.contains(p) {
+        uniq.push(p)
+      }
+    }
+    link = link + " --extra-packages " + q(sorted_strings(uniq).join(":"))
+  }
+  for c in compiled {
+    link = link + " -R " + q(c)
+  }
+  for c in app_flat {
+    link = link + " -R " + q(c)
+  }
+  let _ = sh(w, link, "aapt2 link")?
+  laps.lap("linked")
+  // dex: javac, then R8 (release) or D8, kept by what they are made of: the Java's sources (the app's and R's), the
+  // dependencies, the rules, the tools (not the manifest: the build's number is in it); kept, neither runs
+  let srcs : Array[String] = []
+  let java_dirs : Array[String] = []
+  for j in texts_of(cfg, "java") {
+    java_dirs.push(join(base, j))
+  }
+  java_dirs.push(gen)
+  for d in java_dirs {
+    for f in files_under(w, d)? {
+      if f.ends_with(".java") {
+        srcs.push(join(d, f))
+      }
+    }
+  }
+  let r8 = match get_artifact(w, "com.android.tools:r8:" + r8_version, "jar", "")? {
+    Some(p) => p
+    None => return Err("no R8 " + r8_version)
+  }
+  let all_rules : Array[String] = []
+  for r in texts_of(cfg, "rules") {
+    all_rules.push(join(base, r))
+  }
+  all_rules.extend(rules)
+  let default_rules = join(getenv(w, "APK_HOME").unwrap_or("."), "apk-proguard-android-optimize.txt")
+  // (aapt2's rules say where each came from: this build's own temporary paths, not what they keep)
+  let kept_lines : Array[String] = []
+  for l in read_text(w, aapt_rules).split("\n") {
+    if !trim_chars(l, " \t").starts_with("#") {
+      kept_lines.push(l)
+    }
+  }
+  let kept = kept_lines.join("\n")
+  let _ = write_text(w, aapt_rules, kept)
+  let key : Array[String] = []
+  key.push(
+    r8_version + " " + (if minify { "true" } else { "false" }) + " " + min_sdk + " " + a.variant + " " +
+    getenv(w, "JAVA_HOME").unwrap_or(""),
+  )
+  let made_of : Array[String] = []
+  made_of.extend(jars)
+  made_of.extend(all_rules)
+  made_of.push(default_rules)
+  made_of.push(android_jar)
+  let hashed : Array[String] = []
+  hashed.extend(srcs)
+  hashed.extend(made_of)
+  match baseline_prof {
+    Some(p) if minify => hashed.push(p)
+    _ => ()
+  }
+  let src_sums = sha256_files(w, hashed)?
+  for p in srcs {
+    key.push(basename(p) + " " + src_sums.get(p).unwrap_or(""))
+  }
+  for p in made_of {
+    key.push(src_sums.get(p).unwrap_or(""))
+  }
+  key.push(kept)
+  match baseline_prof {
+    Some(p) =>
+    match baseline_profile_cache_entry(minify, src_sums.get(p)) {
+      Some(entry) => key.push(entry)
+      None => ()
+    }
+    None => ()
+  }
+  let dex_dir = join(cache_dir(w), "dex/" + sha256_text(key.join("\n")).slice(0, 32))
+  if !exists(w, join(dex_dir, ".done")) {
+    let classes = join(work, "classes")
+    makedirs(w, classes)
+    let _ = write_text(w, join(work, "srcs.txt"), srcs.join("\n"))
+    let cp_parts = [android_jar]
+    cp_parts.extend(jars)
+    let _ = sh(
+      w,
+      "javac -nowarn -encoding UTF-8 -source 17 -target 17 -Xlint:-options -cp " + q(cp_parts.join(":")) + " -d " +
+      q(classes) + " @" + q(join(work, "srcs.txt")),
+      "javac",
+    )?
+    laps.lap("javac")
+    let _ = try_sh(w, "rm -rf " + q(dex_dir))
+    makedirs(w, dex_dir)
+    let jar_in = join(work, "app-classes.jar")
+    let _ = sh(w, "cd " + q(classes) + " && find . -type f | LC_ALL=C sort | zip -q -X " + q(jar_in) + " -@", "zip classes")?
+    let cmd = if minify {
+      let confs = StringBuilder()
+      for r in all_rules {
+        confs.write_string(" --pg-conf " + q(r))
+      }
+      "java -cp " + q(r8) + " com.android.tools.r8.R8 --release --min-api " + min_sdk + " --lib " + q(android_jar) +
+      " --output " + q(dex_dir) + " --pg-conf " + q(default_rules) + " --pg-conf " + q(aapt_rules) + " --pg-map-output " +
+      q(join(dex_dir, "mapping.txt")) + confs.to_string() + " " + q(jar_in) + " " + quoted(jars).join(" ")
+    } else {
+      // (debug: the app's own classes alone, the dependencies on their classpath: they are dexed apart, below)
+      let cps = StringBuilder()
+      for j in jars {
+        cps.write_string(" --classpath " + q(j))
+      }
+      "java -cp " + q(r8) + " com.android.tools.r8.D8 --debug --min-api " + min_sdk + " --lib " + q(android_jar) +
+      " --output " + q(dex_dir) + " " + q(jar_in) + cps.to_string()
+    }
+    let _ = sh(w, cmd, if minify { "r8" } else { "d8" })?
+    laps.lap(if minify { "r8" } else { "d8" })
+    match baseline_prof {
+      Some(bp) if minify => {
+        let profgen = find_profgen(w)?
+        let expanded = join(work, "expanded-prof.txt")
+        let program_jars : Array[String] = [jar_in]
+        program_jars.extend(jars)
+        let _ = sh(
+          w,
+          q(profgen) + " expandWildcards --profile " + q(bp) + " --output " + q(expanded) + " " +
+          quoted(program_jars).join(" "),
+          "profgen expandWildcards",
+        )?
+        if !has_profile_rules(read_text(w, expanded)) {
+          return Err("profgen expandWildcards matched no classes or methods for " + bp)
+        }
+        let dex_stage = join(work, "dex-prof")
+        makedirs(w, dex_stage)
+        let built_dexes = dex_names(w, dex_dir)
+        if built_dexes.length() == 0 {
+          return Err("no classes*.dex produced in " + dex_dir)
+        }
+        let built_names : Array[String] = []
+        for p in built_dexes {
+          let n = basename(p)
+          let _ = sh(w, "cp " + q(p) + " " + q(join(dex_stage, n)), "cp")?
+          built_names.push(n)
+        }
+        let dex_only_apk = join(work, "dex-only.apk")
+        let _ = sh(
+          w,
+          "cd " + q(dex_stage) + " && zip -q -X -0 " + q(dex_only_apk) + " " + built_names.join(" "),
+          "zip dex-only.apk",
+        )?
+        let out_prof = join(dex_dir, "baseline.prof")
+        let out_profm = join(dex_dir, "baseline.profm")
+        let _ = sh(
+          w,
+          q(profgen) + " bin " + q(expanded) + " --apk " + q(dex_only_apk) + " --map " +
+          q(join(dex_dir, "mapping.txt")) + " --output " + q(out_prof) + " --output-meta " + q(out_profm) +
+          " --profile-format " + baseline_profile_format,
+          "profgen bin",
+        )?
+        let prof_bytes = read_bytes(w, out_prof)?
+        if !is_valid_art_profile(prof_bytes) {
+          return Err("profgen produced invalid or empty baseline.prof (" + prof_bytes.length().to_string() + " bytes)")
+        }
+        laps.lap("baseline.prof")
+      }
+      _ => ()
+    }
+    let _ = write_text(w, join(dex_dir, ".done"), "")
+  } else {
+    let _ = try_sh(w, "touch " + q(dex_dir))
+    laps.lap("dex (kept)")
+  }
+  // a debug build's dependencies: each dexed once, by its own bytes (the lock's), side by side with the app's
+  // (classes2.dex on: minSdk 29 loads them all), as Gradle's debug builds dex each library apart
+  let dexes = dex_names(w, dex_dir)
+  if !minify {
+    for j in jars {
+      let others : Array[String] = []
+      for x in jars {
+        if x != j {
+          others.push(x)
+        }
+      }
+      let d = lib_dex(w, r8, android_jar, min_sdk, j, others)?
+      dexes.extend(dex_names(w, d))
+    }
+    laps.lap("dependencies dexed")
+  }
+  // (--dex-only: no further: its dex is kept, and the build after it, with the app's native libraries and assets
+  // made meanwhile, finds it there)
+  if a.dex_only {
+    let _ = try_sh(w, "rm -rf " + q(work))
+    say(w, "dex of " + a.variant + " in " + laps.said())
+    return Ok(())
+  }
+  // the APK: what aapt2 linked, the dex (stored), the native libraries (compressed), the assets, the jars' resources
+  let unsigned = join(work, "unsigned.apk")
+  let _ = sh(w, "cp " + q(ap) + " " + q(unsigned), "cp")?
+  let stage = join(work, "stage")
+  makedirs(w, stage)
+  let dex_files : Array[String] = []
+  for i, p in dexes {
+    let n = if i == 0 { "classes.dex" } else { "classes" + (i + 1).to_string() + ".dex" }
+    let _ = sh(w, "cp " + q(p) + " " + q(join(stage, n)), "cp")?
+    dex_files.push(n)
+  }
+  let _ = sh(w, "cd " + q(stage) + " && zip -q -X -0 " + q(unsigned) + " " + dex_files.join(" "), "zip dex")?
+  let packed = join(work, "packed")
+  makedirs(w, packed)
+  for x in texts_of(cfg, "jniLibs") {
+    let jd = join(base, x)
+    let abis = if a.abi != "" { [a.abi] } else if is_dir(w, jd) { sorted_strings(list_dir(w, jd)) } else { [] }
+    for abi in abis {
+      let ad = join(jd, abi)
+      if is_dir(w, ad) {
+        for n in sorted_strings(list_dir(w, ad)) {
+          if n.ends_with(".so") {
+            makedirs(w, join(packed, "lib/" + abi))
+            let _ = sh(w, "cp " + q(stripped(w, join(ad, n))?) + " " + q(join(packed, "lib/" + abi + "/" + n)), "cp")?
+          }
+        }
+      }
+    }
+  }
+  for x in texts_of(cfg, "assets") {
+    let asd = join(base, x)
+    if is_dir(w, asd) {
+      makedirs(w, join(packed, "assets"))
+      let _ = sh(w, "cp -R " + q(asd) + "/. " + q(join(packed, "assets")), "cp assets")?
+    }
+  }
+  // the jars' Kotlin builtins and version files, the first of each name (what the app's own linking did not put)
+  for j in jars {
+    let _ = try_sh(w, "unzip -n -q " + q(j) + " '*.kotlin_builtins' 'META-INF/*.version' -d " + q(packed))
+  }
+  if want_baseline {
+    let cached_prof = join(dex_dir, "baseline.prof")
+    if !exists(w, cached_prof) {
+      return Err("cached baseline.prof missing in " + dex_dir)
+    }
+    makedirs(w, join(packed, "assets/dexopt"))
+    let _ = sh(w, "cp " + q(cached_prof) + " " + q(join(packed, "assets/dexopt/baseline.prof")), "cp baseline.prof")?
+    let cached_profm = join(dex_dir, "baseline.profm")
+    if exists(w, cached_profm) {
+      let _ = sh(w, "cp " + q(cached_profm) + " " + q(join(packed, "assets/dexopt/baseline.profm")), "cp baseline.profm")?
+    }
+  }
+  if files_under(w, packed)?.length() > 0 {
+    let _ = sh(w, "cd " + q(packed) + " && find . -type f | LC_ALL=C sort | zip -q -X " + q(unsigned) + " -@", "zip")?
+  }
+  laps.lap("packed")
+  let classes = delta_classes(w, srcs)?
+  let to_align = if classes == "" {
+    unsigned
+  } else {
+    let repacked = join(work, "repacked.apk")
+    let _ = sh(w, "java -cp " + q(classes) + " dev.mbui.Delta repack " + q(unsigned) + " " + q(repacked), "repack")?
+    laps.lap("repacked")
+    repacked
+  }
+  let aligned = join(work, "aligned.apk")
+  let _ = sh(w, q(join(bt, "zipalign")) + " -P 16 -f 4 " + q(to_align) + " " + q(aligned), "zipalign")?
+  sign_and_verify(w, bt, a.signing, aligned, a.out)?
+  laps.lap("signed")
+  let _ = try_sh(w, "rm -rf " + q(work))
+  prune(w)
+  let size = ws_trim(sh(w, "wc -c < " + q(a.out), "wc")?)
+  say(w, a.out + ": " + size + " bytes in " + laps.said())
+  Ok(())
+}

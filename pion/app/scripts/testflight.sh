@@ -68,15 +68,6 @@ profile() {
 }
 profile app "$IOS_BUNDLE_ID"
 profile share "$IOS_BUNDLE_ID.share"
-# PostHog's key the app reports its crashes with (pion/app/packages/stillfail_host/native/stillfail_reports_apple.m, ios-bundle.sh: its Info.plist), as
-# the Android release has it (beta.sh build): the file STILLFAIL_POSTHOG names, from POSTHOG_JSON, removed with $T.
-# Without it (the environment has none) the build sends nothing.
-if [ -n "${POSTHOG_JSON:-}" ]; then
-  printf '%s' "$POSTHOG_JSON" > "$T/posthog.json"
-  export STILLFAIL_POSTHOG=$T/posthog.json
-else
-  echo '::warning::no POSTHOG_JSON in the ios-testflight environment: this build sends no crash reports'
-fi
 export APP=stillfail MBUI_IOS_SDK=iphoneos MBUI_IOS_ID=$IOS_BUNDLE_ID MBUI_IOS_PRODUCT=$RELEASE_PRODUCT
 export MBUI_BUILD=$RELEASE_BUILD MBUI_IOS_BUILD=$RELEASE_BUILD MBUI_IOS_VERSION=$RELEASE_VERSION SF_SRC=$PWD
 bash "$D/ios.sh" build
@@ -103,8 +94,10 @@ security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$password" "
 security find-identity -v -p codesigning "$KEYCHAIN" | grep -i "$IOS_SIGNING_SHA1.*Apple Distribution:" >/dev/null || fail 'not an available Apple Distribution identity'
 # Known native bundle layout: fail on unexpected nested code rather than silently omit signing it.
 [ "$(find "$APPDIR" -type d -name '*.appex' | wc -l | tr -d ' ')" = 1 ] || fail 'unexpected extensions'
-[ "$(find "$APPDIR" -type d -name '*.framework' | wc -l | tr -d ' ')" = 1 ] || fail 'unexpected frameworks'
-[ -d "$APPDIR/Frameworks/hermes.framework" ] || fail 'missing Hermes'
+[ "$(find "$APPDIR" -type d -name '*.framework' | wc -l | tr -d ' ')" = 0 ] || fail 'unexpected frameworks'
+# (the Pion core alone: nothing of Hermes)
+[ ! -e "$APPDIR/core.hbc" ] || fail 'unexpected core.hbc'
+[ ! -e "$APPDIR/Frameworks/hermes.framework" ] || fail 'unexpected Hermes'
 testflight_sign_bundles
 mkdir "$T/Payload"
 cp -R "$APPDIR" "$T/Payload/"

@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { type GrantBody, type Timeout, latest, signedBytes } from "../../client/core-ts/src/rig-form.ts";
+import { type GrantBody, type Timeout, latest, signedBytes } from "../../shared/rig-form.ts";
 import { NOT_GIVEN } from "../src/cloud/state.ts";
 import { Refused as PeerRefused } from "../src/mesh/bus.ts";
 import { Fibers } from "../src/ops/fibers.ts";

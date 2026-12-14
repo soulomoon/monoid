@@ -138,6 +138,10 @@ test("blackbox HTTP: GET /usage preserves historical totals across session archi
       seedDb.prepare(
         "INSERT INTO usage (id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u-legacy-1', ?, 'sess-legacy', 'turn-1', 1, 'o@example.com', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 1500, 0, 0, 0, 300, 1)",
       ).run(Date.now() - 2000);
+      // More than one batch of the old per-call detail (store/usage-retire.ts frees 256 a write).
+      const detail = seedDb.prepare("INSERT INTO usage_detail VALUES ('sess-old', ?, 1)");
+      for (let i = 0; i < 300; i++) detail.run(i);
+      assert.equal((seedDb.prepare("SELECT COUNT(*) AS n FROM usage_detail").get() as { n: number }).n, 301);
     } finally {
       seedDb.close();
     }
@@ -171,6 +175,29 @@ test("blackbox HTTP: GET /usage preserves historical totals across session archi
       const outputSum = (json.rows ?? []).reduce((acc: number, row: any) => acc + Number(row?.output ?? 0), 0);
       assert.equal(inputSum, 1500);
       assert.equal(outputSum, 300);
+      // No trigger left writing the old statistics; the contexts kept from now on.
+      const db = new DatabaseSync(dbPath, { timeout: 5000 });
+      try {
+        const triggers = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all() as { name: string; sql: string }[];
+        assert.deepEqual(triggers.filter((t) => /\busage_(detail|history|compact|minute|summary)(?:_\w+)?\b|\busage_main_calls\b/.test(t.sql)
+          && !/usage_compact_context|usage_minute_scope/.test(t.sql)).map((t) => t.name), []);
+        for (const name of ["usage_detail", "usage_detail_lookup", "usage_compact_total", "usage_history", "usage_main_calls"]) {
+          assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name), undefined, name);
+        }
+        assert.ok(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_contexts'").get(), "the contexts are kept");
+        // The calls go on being recorded and counted.
+        db.prepare(
+          "INSERT INTO usage (id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('u-new-1', ?, 'sess-legacy', 'turn-2', 1, 'o@example.com', 'cc', 'claude', 'claude-opus-5-5', 0, 0, 500, 0, 0, 0, 100, 1)",
+        ).run(Date.now() - 1000);
+      } finally {
+        db.close();
+      }
+      const r2 = await adminRaw(owner.conn, "GET", "/usage?history=1", { "stillfail-lang": "en" });
+      assert.equal(r2.status, 200, r2.body.toString("utf8"));
+      const j2 = JSON.parse(r2.body.toString("utf8"));
+      const sum = (k: string) => (j2.rows ?? []).reduce((acc: number, row: any) => acc + Number(row?.[k] ?? 0), 0);
+      assert.deepEqual([sum("calls"), sum("input"), sum("output")], [2, 2000, 400], JSON.stringify(j2.rows));
+      assert.deepEqual((j2.history?.days ?? []).map((d: any) => [d.calls, d.tokens]), [[2, 2400]], JSON.stringify(j2.history));
     } finally {
       await Promise.all(eps.map((e) => e.close()));
       await second.stop();
@@ -185,5 +212,71 @@ test("blackbox HTTP: GET /usage preserves historical totals across session archi
     } finally {
       await third.stop();
     }
+  }
+});
+
+test("blackbox: an interrupted retirement resumes and reopening does not restore the old statistics", { skip, timeout: 90000 }, async () => {
+  const a = stationDir({
+    language: "en",
+    profiles: [{ id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] }],
+  });
+  const env = { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a" };
+  const dbPath = join(a.data, "stillfail.db");
+  // A station with nothing to retire or take in: the contexts kept from now on.
+  const first = await launch(a.data, a.app, env);
+  const contextsKept = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+    try {
+      return db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'usage_contexts'").get() !== undefined;
+    } finally {
+      db.close();
+    }
+  };
+  try {
+    await given("the contexts kept", contextsKept, first.err);
+  } finally {
+    await first.stop();
+  }
+  // As a retirement cut short left it: the old writers stopped (no trigger), their tables not yet freed.
+  const seed = new DatabaseSync(dbPath, { timeout: 5000 });
+  try {
+    seed.exec(`CREATE TABLE usage_detail (session TEXT NOT NULL, bucket INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (session, bucket)) WITHOUT ROWID;
+      CREATE TABLE usage_detail_lookup (session TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TABLE usage_history (scope TEXT NOT NULL, quarter INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY (scope, quarter)) WITHOUT ROWID;`);
+    seed.prepare("INSERT INTO usage_detail VALUES ('a', 1, 2)").run();
+    seed.prepare(
+      "INSERT INTO usage (id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('old', ?, 'a', NULL, NULL, NULL, 'cc', 'claude', 'm', 0, 0, 2, 0, 0, 0, 1, 1)",
+    ).run(Date.now() - 2000);
+  } finally {
+    seed.close();
+  }
+  const tables = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+    try {
+      return (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('usage_detail','usage_detail_lookup','usage_history','usage_main_calls','usage_minute','usage_compact')").all() as { name: string }[]).map((r) => r.name);
+    } finally {
+      db.close();
+    }
+  };
+  const second = await launch(a.data, a.app, env);
+  try {
+    await given("the interrupted retirement finished", () => tables().length === 0, second.err);
+  } finally {
+    await second.stop();
+  }
+  const third = await launch(a.data, a.app, env);
+  try {
+    const db = new DatabaseSync(dbPath, { timeout: 5000 });
+    try {
+      db.prepare(
+        "INSERT INTO usage (id, at, session, turn, thread, person, profile, runtime, model, subagent, fast, input, cache_read, cache_write, cache_write_long, output, calls) VALUES ('after-reopen', ?, 'a', NULL, NULL, NULL, 'cc', 'claude', 'm', 0, 0, 5, 0, 0, 0, 1, 1)",
+      ).run(Date.now() - 1000);
+      assert.deepEqual(tables(), [], "reopening never restores the old statistics");
+      assert.deepEqual({ ...(db.prepare("SELECT SUM(calls) AS calls, SUM(input) AS input FROM usage WHERE session = 'a'").get() as object) }, { calls: 2, input: 7 });
+    } finally {
+      db.close();
+    }
+  } finally {
+    await third.stop();
   }
 });

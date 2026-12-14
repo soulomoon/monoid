@@ -1,0 +1,192 @@
+import "base_codec"
+import "host_mesh"
+import "sql_db"
+
+// A connect thread's first station, kept before the thread's first message is handed to it (connect_peer_routing.pion):
+// `connect_threads` gets the pin as Node reads it, and `connect_route_intents` marks it as not yet taken by that station.
+// A process stopping while the hand-off is under way leaves both: the platform, never told the message was taken, gives
+// it again, and whoever takes over hands it to the same station (which keeps it once by its ts), never to another, as
+// Node's `setConnectThreadStation` after `forward` (workspace.ts:1110–1198) leaves a window for. The station taking it
+// turns the pin into a kept one (the intent deleted); one that says no lets it go and the message is placed afresh, by
+// the one loop that places it. Node reads none of this table and takes such a pin as kept (it never re-places one).
+// The actor alone writes both (`route_intent_write`, `settle_connect_route_core`). The table is made with the first mark
+// written, so a store that never routed a thread's first message keeps none (a Node-made one, rows_parity's): every
+// read and let-go of a store without it finds no mark.
+
+// How long an intent stays neither taken nor refused before it is let go with its pin.
+let ROUTE_INTENT_MOST_MS : Int64 = 604800000L
+
+let ROUTE_INTENTS_DDL : String = "CREATE TABLE IF NOT EXISTS connect_route_intents (connect TEXT NOT NULL, channel TEXT NOT NULL, thread_ts TEXT NOT NULL, station TEXT NOT NULL, attempt INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (connect, channel, thread_ts))"
+
+fn route_intents_ensure(db : sql_db::Db) -> Result[Unit, String] {
+  match db.exec(ROUTE_INTENTS_DDL) {
+    Ok(_) => Ok(())
+    Err(e) => Err("cannot make the connect route intents' table: " + e.message)
+  }
+}
+
+fn ri_key(connect : String, channel : String, thread_ts : String) -> Array[base_codec::Json] {
+  [base_codec::json_str(connect), base_codec::json_str(channel), base_codec::json_str(thread_ts)]
+}
+
+// The thread pinned to `station` and marked not yet taken there (`attempt`: the how-many-th station tried), in one
+// transaction: never a pin with no mark while it is under way, nor a mark with no pin.
+fn route_intent_write(db : sql_db::Db, connect : String, channel : String, thread_ts : String, station : String, attempt : Int, at : Int64) -> Result[Unit, String] {
+  let key = ri_key(connect, channel, thread_ts)
+  let with_station = [key[0], key[1], key[2], base_codec::json_str(station)]
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec(ROUTE_INTENTS_DDL)?
+    let _ = t.run("INSERT OR REPLACE INTO connect_threads(connect, channel, thread_ts, station) VALUES(?1,?2,?3,?4)", with_station)?
+    let _ = t.run("INSERT OR REPLACE INTO connect_route_intents(connect, channel, thread_ts, station, attempt, at) VALUES(?1,?2,?3,?4,?5,?6)", [key[0], key[1], key[2], base_codec::json_str(station), base_codec::json_int(attempt), sql_db::int64_to_json(at)])?
+    Ok(())
+  }) {
+    Ok(_) => Ok(())
+    Err(e) => Err("connect route intent not written for " + connect + "/" + channel + "/" + thread_ts + " -> " + station + ": " + e.message)
+  }
+}
+
+// The station the thread's pin is not yet taken by, if it is marked so.
+// Whether the store keeps the marks' table: none before the first mark (a store that cannot say is taken to keep it,
+// so what reads it fails aloud rather than finding nothing).
+fn route_intents_kept(db : sql_db::Db) -> Bool { db.has_schema("table", "connect_route_intents").unwrap_or(true) }
+
+fn route_intent_of(db : sql_db::Db, connect : String, channel : String, thread_ts : String) -> Option[String] {
+  if !route_intents_kept(db) { return None }
+  match db.first("SELECT station FROM connect_route_intents WHERE connect=?1 AND channel=?2 AND thread_ts=?3", ri_key(connect, channel, thread_ts)) {
+    Ok(Some(r)) => Some(text_column(r, "station"))
+    _ => None
+  }
+}
+
+// The thread's mark let go: its pin taken by its station, or let go with it.
+fn route_intent_forget(db : sql_db::Db, connect : String, channel : String, thread_ts : String) -> Result[Unit, String] {
+  if !route_intents_kept(db) { return Ok(()) }
+  match db.run("DELETE FROM connect_route_intents WHERE connect=?1 AND channel=?2 AND thread_ts=?3", ri_key(connect, channel, thread_ts)) {
+    Ok(_) => Ok(())
+    Err(e) => Err("connect route intent not let go for " + connect + "/" + channel + "/" + thread_ts + ": " + e.message)
+  }
+}
+
+// The thread's pin and its mark let go together, in one transaction: never a mark left with no pin.
+fn route_pin_and_intent_drop(db : sql_db::Db, connect : String, channel : String, thread_ts : String) -> Result[Unit, String] {
+  let key = ri_key(connect, channel, thread_ts)
+  let marked = route_intents_kept(db)
+  match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("DELETE FROM connect_threads WHERE connect=?1 AND channel=?2 AND thread_ts=?3", key)?
+    if marked { let _ = t.run("DELETE FROM connect_route_intents WHERE connect=?1 AND channel=?2 AND thread_ts=?3", key)? }
+    Ok(())
+  }) {
+    Ok(_) => Ok(())
+    Err(e) => Err("connect_threads pin delete failed for " + connect + "/" + channel + "/" + thread_ts + ": " + e.message)
+  }
+}
+
+struct RouteIntent {
+  connect : String
+  channel : String
+  thread_ts : String
+  station : String
+  at : Int64
+  // The station the thread's pin names now ("": none).
+  pinned : String
+}
+
+fn route_intents_all(db : sql_db::Db) -> Result[Array[RouteIntent], String] {
+  if !route_intents_kept(db) { return Ok([]) }
+  // (each intent's pin sought by connect_threads' key: the intents are few, the pins many)
+  match db.all("SELECT i.connect AS connect, i.channel AS channel, i.thread_ts AS thread_ts, i.station AS station, i.at AS at, COALESCE(p.station, '') AS pinned FROM connect_route_intents i LEFT JOIN connect_threads p ON p.connect=i.connect AND p.channel=i.channel AND p.thread_ts=i.thread_ts", []) {
+    Ok(rows) => {
+      let out : Array[RouteIntent] = []
+      for r in rows {
+        out.push(RouteIntent::{ connect: text_column(r, "connect"), channel: text_column(r, "channel"), thread_ts: text_column(r, "thread_ts"), station: text_column(r, "station"), at: int_column(r, "at"), pinned: text_column(r, "pinned") })
+      }
+      Ok(out)
+    }
+    Err(e) => Err("connect route intents not read: " + e.message)
+  }
+}
+
+// What the store's intents break of their one rule, `route_intent_without_pin`: each intent has its thread's pin, naming
+// the same station. Said once the store is opened and tidied, and as the station hands over.
+fn route_intent_without_pin(db : sql_db::Db) -> Array[String] {
+  let out : Array[String] = []
+  match route_intents_all(db) {
+    Ok(all) => {
+      for i in all {
+        if i.pinned != i.station { out.push("route_intent_without_pin: " + i.connect + "/" + i.channel + "/" + i.thread_ts + " marked for " + i.station + ", pinned to " + (if i.pinned == "" { "none" } else { i.pinned })) }
+      }
+    }
+    Err(e) => out.push(e)
+  }
+  out
+}
+
+// What a tidy of the intents did: the marks let go, the pins let go with them, and what to warn of.
+struct RouteIntentsTidied {
+  forgot : Int
+  unpinned : Int
+  warned : Array[String]
+}
+
+// The store's intents tidied, once it is opened or taken over and as the workspaces' stations are known: one whose
+// thread's pin names another station now (changed while Node held the store) is let go, the pin standing; with
+// `roster` saying a thread's workspace's stations (None: not known yet, when nothing more is let go), one whose station
+// is no longer of it, or older than `ROUTE_INTENT_MOST_MS` (warned of), is let go with its pin, so the thread's next
+// mention places it afresh, as a station gone does (`GoneDrop`). Every other is kept, to be taken or refused.
+fn route_intents_tidy(db : sql_db::Db, now : Int64, roster : (String) -> Option[Array[String]]) -> Result[RouteIntentsTidied, String] {
+  let warned : Array[String] = []
+  let mut forgot = 0
+  let mut unpinned = 0
+  for i in route_intents_all(db)? {
+    // (whether the mark goes, and its pin with it)
+    let mut forget = i.pinned != i.station
+    let mut unpin = false
+    if !forget {
+      match roster(i.connect) {
+        Some(stations) => {
+          let old = now - i.at > ROUTE_INTENT_MOST_MS
+          if old { warned.push("connect route intent for " + i.connect + "/" + i.channel + "/" + i.thread_ts + " -> " + i.station + " neither taken nor refused in " + ROUTE_INTENT_MOST_MS.to_string() + " ms: let go with its pin") }
+          if old || !stations.contains(i.station) { forget = true; unpin = true }
+        }
+        None => ()
+      }
+    }
+    if !forget { continue }
+    let key = ri_key(i.connect, i.channel, i.thread_ts)
+    let pinned = [key[0], key[1], key[2], base_codec::json_str(i.station)]
+    match db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("DELETE FROM connect_route_intents WHERE connect=?1 AND channel=?2 AND thread_ts=?3", key)?
+      if unpin { let _ = t.run("DELETE FROM connect_threads WHERE connect=?1 AND channel=?2 AND thread_ts=?3 AND station=?4", pinned)? }
+      Ok(())
+    }) {
+      Ok(_) => { forgot = forgot + 1; if unpin { unpinned = unpinned + 1 } }
+      Err(e) => return Err("connect route intent not tidied for " + i.connect + "/" + i.channel + "/" + i.thread_ts + ": " + e.message)
+    }
+  }
+  Ok(RouteIntentsTidied::{ forgot, unpinned, warned })
+}
+
+// `route_intents_tidy` as the sessions actor runs it, its findings logged: the stations of a thread's workspace as the
+// plane says them now (its connect's, else this station's home workspace), none where it says none yet.
+fn route_intents_tidy_logged(w : World, db : sql_db::Db, data : String, plane : Option[host_mesh::PlaneInbox]) -> Unit {
+  let home = home_workspace(w, data)
+  let roster = fn(connect : String) -> Option[Array[String]] {
+    let p = match plane { Some(v) => v; None => return None }
+    let ws = match local_connect_entry(data, connect) {
+      Some(entry) => connect_effective_ws(entry, home)
+      // (a connect plugin's route is `plugin:<id>@<workspace>`: host_upkeep `plugin_route_id`)
+      None => if connect.starts_with("plugin:") && connect.index_of("@") > 0 { connect.slice(connect.index_of("@") + 1, connect.length()) } else { home.unwrap_or("") } // cap: the whole workspace after the route's `@`, nothing dropped
+    }
+    if ws == "" { return None }
+    let stations = stations_in(p, ws)
+    if stations.length() == 0 { None } else { Some(stations) }
+  }
+  match route_intents_tidy(db, clock_now_ms(w), roster) {
+    Ok(t) => {
+      for line in t.warned { io_eprintln(w, "WARN " + line) }
+      if t.forgot > 0 { io_eprintln(w, "connect route intents: " + t.forgot.to_string() + " let go, " + t.unpinned.to_string() + " with their pins") }
+    }
+    Err(e) => io_eprintln(w, e)
+  }
+  for broken in route_intent_without_pin(db) { io_eprintln(w, "WARN " + broken) }
+}

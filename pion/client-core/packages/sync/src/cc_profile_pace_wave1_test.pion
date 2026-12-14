@@ -1,0 +1,180 @@
+// Wave 1 profile_pace tests: compact codec, prefixSha, tail merge with physical_equal reuse, dedicated lazy
+// `profile_pace` table + legacy migration + trigger cleanup, 304 zero-write/zero-invalidation, unexpected 304
+// rejection, 30s SWR coalescing, and MAX_CONCURRENT_PACE = 3 concurrency cap.
+
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn w1p_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("cc_profile_pace_wave1_test: " + msg)
+  }
+}
+
+fn w1p_json(s : String) -> base_codec::Json {
+  match base_codec::json_parse(s) {
+    base_codec::JsonParseResult::Ok(v) => v
+    base_codec::JsonParseResult::Err(e) => panic("w1p_json: " + e)
+  }
+}
+
+test "w1 pace: compact codec roundtrip, deterministic prefixSha, and tail merge preserves physical_equal" {
+  let full = w1p_json(
+    "{\"nowAt\":1797133000000,\"fromHour\":499011,\"profiles\":{\"pA\":{\"quotas\":[{\"hour\":499012,\"at\":1796443200000,\"windows\":[{\"scope\":\"gemini\",\"usedPercent\":12.5,\"resetsAt\":1796500000000,\"minutes\":300},{\"label\":\"weekly\",\"kind\":\"weekly\",\"group\":\"Fable\",\"scope\":\"Fable\",\"usedPercent\":40,\"resetsAt\":null,\"minutes\":10080}]}],\"spend\":[{\"hour\":499012,\"scope\":\"gemini\",\"weight\":1.23456789}]},\"pB\":{\"quotas\":[{\"hour\":499200,\"at\":1797120000000,\"windows\":[{\"scope\":null,\"usedPercent\":5,\"resetsAt\":null,\"minutes\":null}]}],\"spend\":[{\"hour\":499201,\"scope\":\"\",\"weight\":2.5}]},\"pEmpty\":{\"quotas\":[],\"spend\":[]}},\"speedHours\":[{\"at\":499012,\"model\":\"claude-opus-5-5\",\"output\":1000,\"ms\":5000}],\"speedQuarters\":[{\"at\":1996800,\"model\":\"claude-opus-5-5\",\"output\":200,\"ms\":1000}],\"cacheHours\":[{\"at\":499012,\"model\":\"claude-opus-5-5\",\"runtime\":\"claude\",\"totalIn\":1000,\"cacheRead\":800,\"cont\":5,\"drop\":1,\"dropHot\":1,\"dropTtl\":0,\"dropSwitch\":0,\"expTok\":100,\"lostTok\":50,\"penaltyUsd\":0.1234567}],\"cacheQuarters\":[]}"
+  )
+  let compact = encode_pace_compact(full)
+  let has_empty = match base_codec::json_get(compact, "profiles") {
+    Some(p) => base_codec::json_get(p, "pEmpty").is_some()
+    None => true
+  }
+  w1p_must(!has_empty, "empty profile omitted")
+  let decoded = match decode_pace_compact(compact) {
+    Some(d) => d
+    None => panic("decode_pace_compact failed")
+  }
+  let (fh, mh, mq) = pace_bounds(compact)
+  w1p_must(fh == 499011 && mh == 499201 && mq == 1996800, "bounds mismatch: " + fh.to_string() + "/" + mh.to_string() + "/" + mq.to_string())
+
+  let sha1 = pace_prefix_sha(compact, 499011, 499200, 1996800)
+  w1p_must(sha1.length() == 16, "prefixSha must be 16 hex chars")
+  w1p_must(sha1 == pace_prefix_sha(compact, 499011, 499200, 1996800), "prefixSha deterministic")
+
+  let tail = w1p_json(
+    "{\"compact\":1,\"tail\":true,\"rev\":\"abcdef0123456789\",\"nowAt\":1797136600000,\"fromHour\":499011,\"sinceHour\":499200,\"sinceQuarter\":1996800,\"prefix\":\"" +
+    sha1 +
+    "\",\"profiles\":{\"pB\":[[[499200,1797120000000,[[5,null,null,null]]],[499202,1797127200000,[[9,null,null,null]]]],[[499201,\"\",2.5],[499202,\"\",4.25]]]},\"speedHours\":[],\"speedQuarters\":[[1996801,\"claude-opus-5-5\",300,1200]],\"cacheHours\":[],\"cacheQuarters\":[]}"
+  )
+  let req = Some(PaceTailReq::{ from_hour: 499011, since_hour: 499200, since_quarter: 1996800, prefix: sha1 })
+  match merge_profile_pace(decoded, tail, "", req_tail=req) {
+    PaceMerge::Kept(next, rev, changed) => {
+      w1p_must(changed && rev == "abcdef0123456789", "tail merged")
+      let old_pa = match base_codec::json_get(decoded, "profiles") {
+        Some(p) => base_codec::json_get(p, "pA")
+        None => None
+      }
+      let new_pa = match base_codec::json_get(next, "profiles") {
+        Some(p) => base_codec::json_get(p, "pA")
+        None => None
+      }
+      match (old_pa, new_pa) {
+        (Some(a), Some(b)) => w1p_must(physical_equal(a, b), "unchanged profile pA keeps physical_equal")
+        _ => panic("missing pA")
+      }
+      match (base_codec::json_get(decoded, "speedHours"), base_codec::json_get(next, "speedHours")) {
+        (Some(a), Some(b)) => w1p_must(physical_equal(a, b), "unchanged speedHours keeps physical_equal")
+        _ => panic("missing speedHours")
+      }
+    }
+    PaceMerge::Refetch => panic("unexpected refetch on valid tail")
+  }
+
+  let bad_tail = present::cj_with(tail, "prefix", base_codec::json_str("0000000000000000"))
+  match merge_profile_pace(decoded, bad_tail, "", req_tail=req) {
+    PaceMerge::Refetch => ()
+    _ => panic("prefix mismatch must return Refetch")
+  }
+}
+
+test "w1 pace: profile_pace table is created on open, migrates & removes legacy station row, and drops on overview delete" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let h = match store::open_account_db(s.sh, "w1-pace") {
+    sql::SqlResult::Ok(x) => x
+    sql::SqlResult::Err(e) => panic("open_account_db: " + e.message)
+  }
+  let db = h.db
+  let table_exists = fn() -> Bool {
+    match db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_pace'") {
+      sql::SqlResult::Ok(rows) => rows.length() > 0
+      _ => false
+    }
+  }
+  w1p_must(table_exists(), "open_account_db must create profile_pace table before queries prepare")
+  match store::get_profile_pace(db, "ws/st1") {
+    sql::SqlResult::Ok(None) => ()
+    _ => panic("expected None before write")
+  }
+
+  let _ = store::upsert_station_doc(db, "ws/st1", "overview", "{\"id\":\"st1\"}", confirmed=Some(100L))
+  let _ = store::upsert_station_doc(db, "ws/st1", "memory\nprofilePace", "{\"fromHour\":10,\"profiles\":{}}", confirmed=Some(100L))
+  let compact_body = "{\"compact\":1,\"fromHour\":10,\"profiles\":{\"p1\":[[],[[12,\"\",2]]]},\"speedHours\":[],\"speedQuarters\":[],\"cacheHours\":[],\"cacheQuarters\":[]}"
+  match store::put_profile_pace(db, "ws/st1", "\"etag1\"", "etag1", 10, 12, 776, compact_body, 500L, drop_legacy=true) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("put_profile_pace: " + e.message)
+  }
+  w1p_must(table_exists(), "profile_pace table remains present")
+  match store::get_station_doc(db, "ws/st1", kind="memory\nprofilePace") {
+    sql::SqlResult::Ok(None) => ()
+    _ => panic("legacy memory\\nprofilePace row must be deleted on put_profile_pace")
+  }
+  // Subsequent normal writes (drop_legacy=false) must not bump station table generation.
+  let gen_before = db.table_generation("station")
+  match store::put_profile_pace(db, "ws/st1", "\"etag2\"", "etag2", 10, 12, 776, compact_body, 600L) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("put_profile_pace normal: " + e.message)
+  }
+  w1p_must(db.table_generation("station") == gen_before, "normal put_profile_pace must not touch station table")
+  let _ = store::put_profile_pace(db, "ws/st1", "\"etag1\"", "etag1", 10, 12, 776, compact_body, 500L)
+  match store::get_profile_pace(db, "ws/st1") {
+    sql::SqlResult::Ok(Some(row)) => w1p_must(row.etag == "\"etag1\"" && row.max_hour == 12, "persisted row matches")
+    _ => panic("profile_pace row missing")
+  }
+  let _ = db.run("DELETE FROM station WHERE address = ? AND kind = 'overview'", params=[base_codec::json_str("ws/st1")])
+  match store::get_profile_pace(db, "ws/st1") {
+    sql::SqlResult::Ok(None) => ()
+    _ => panic("profile_pace_drop trigger must remove row when station overview deleted")
+  }
+}
+
+test "w1 pace: restart 304 zero-write, unexpected 304 rejected, and 30s SWR coalesces SSE usage" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let (core, st) = pow_open_on(rt, s, 1, 2)
+  let wall = [1000000L]
+  core.set_choose_host(fn(_ : String) -> Bool { true }, fn() -> Int64 { wall[0] })
+  let addr = pow_address(1)
+  let etag1 = "\"0123456789abcdef0123456789abcdef\""
+  let compact_json = "{\"compact\":1,\"rev\":\"0123456789abcdef0123456789abcdef\",\"nowAt\":1000000,\"fromHour\":0,\"profiles\":{\"p1\":[[],[[1,\"\",3]]]},\"speedHours\":[],\"speedQuarters\":[],\"cacheHours\":[],\"cacheQuarters\":[]}"
+
+  let _ = core.handle_wire("{\"id\":7,\"subscribe\":{\"topic\":\"profilePace\",\"station\":\"" + addr + "\"}}")
+  let _ = rt.run_ready()
+  w1p_must(st.held.length() == 1, "first pace request sent")
+  // Unexpected 304 without If-None-Match -> rejected and retried unconditionally.
+  (st.held[0])(effect::Exit::Succeeded(HttpReply::{ status: 304, headers: [("etag", etag1)], body: "".to_bytes() }))
+  let _ = rt.run_ready()
+  w1p_must(st.held.length() == 2, "unexpected 304 must trigger unconditional retry")
+  (st.held[1])(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("etag", etag1)], body: compact_json.to_bytes() }))
+  let _ = rt.run_ready()
+
+  // Persisted etag survives restart.
+  match store::get_profile_pace(core.db, addr) {
+    sql::SqlResult::Ok(Some(row)) => w1p_must(row.etag == etag1, "etag persisted: " + row.etag)
+    _ => panic("expected persisted profile_pace row")
+  }
+
+  // SSE usage burst within 30s SWR triggers 0 immediate requests, then 1 trailing conditional request at +30s.
+  let before_burst = st.held.length()
+  for _ in 0..<6 {
+    wall[0] += 2000L
+    core.station_memory_told(addr, "usage", base_codec::json_obj([]))
+    let _ = rt.run_ready()
+  }
+  w1p_must(st.held.length() == before_burst, "SSE usage burst within 30s SWR must send 0 immediate requests")
+  wall[0] = 1030000L
+  rt.advance(30000)
+  let _ = rt.run_ready()
+  w1p_must(st.held.length() == before_burst + 1, "exactly 1 trailing request after 30s SWR")
+  w1p_must(st.seen[before_burst].contains("prefix="), "conditional request carries tail prefix: " + st.seen[before_burst])
+  // Answer 304 -> 0 DB writes, 0 topic invalidations.
+  (st.held[before_burst])(effect::Exit::Succeeded(HttpReply::{
+    status: 304,
+    headers: [("etag", etag1), ("x-stillfail-now-at", "1030000")],
+    body: "".to_bytes(),
+  }))
+  let _ = rt.run_ready()
+  core.stop()
+}

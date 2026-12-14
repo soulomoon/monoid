@@ -20,6 +20,10 @@ pub let ACP_STALL_MS : Int64 = 900000L
 /// timeout waits 10 minutes silently while normal calls stream chunks incrementally.
 pub let AGY_STALL_MS : Int64 = 240000L
 
+/// Grace period after Antigravity CLI streams a terminal runtime error banner (`noticeFailure`)
+/// with no open tool before ending a hung process that never answers `session/prompt` (`agy.ts`).
+pub let AGY_TERMINAL_NOTICE_GRACE_MS : Int64 = 15000L
+
 pub fn acp_stall_ms_for(kind : RuntimeKind, agy_fast_reset : Bool) -> Int64 {
   match kind {
     RuntimeKind::Agy => if agy_fast_reset { AGY_STALL_MS } else { ACP_STALL_MS }
@@ -152,11 +156,6 @@ pub fn OwnProcessStopGuard::on_exited(self : OwnProcessStopGuard, said : String,
   outcome
 }
 
-pub fn OwnProcessStopGuard::on_handover_or_dispose(self : OwnProcessStopGuard) -> Unit {
-  self.closed = true
-  self.stop_over()
-}
-
 // ---------------------------------------------------------------------------
 // 2. AcpSession silent-turn stall guard (`4c40d123d8` #9057)
 // ---------------------------------------------------------------------------
@@ -182,11 +181,14 @@ pub struct AcpTurnGuard {
   pub mut awaiting_bg_after_text : Bool
   pub mut background_count : Int
   pub mut stall_deadline_at : Option[Int64]
+  pub mut terminal_notice_grace_ms : Option[Int64]
   pub mut armed_stall_ms : Int64
   pub mut armed_passive_wait : Bool
+  pub mut armed_terminal_notice : Bool
   pub mut stalled : Bool
   pub mut stalled_ms : Int64
   pub mut stalled_passive_wait : Bool
+  pub mut stalled_terminal_notice : Bool
 }
 
 pub fn AcpTurnGuard::with_stall_ms(
@@ -205,11 +207,14 @@ pub fn AcpTurnGuard::with_stall_ms(
     awaiting_bg_after_text: false,
     background_count: 0,
     stall_deadline_at: None,
+    terminal_notice_grace_ms: None,
     armed_stall_ms: stall_ms,
     armed_passive_wait: false,
+    armed_terminal_notice: false,
     stalled: false,
     stalled_ms: stall_ms,
     stalled_passive_wait: false,
+    stalled_terminal_notice: false,
   }
 }
 
@@ -342,17 +347,26 @@ pub fn AcpTurnGuard::on_steer(self : AcpTurnGuard) -> Unit {
 }
 
 /// Re-arm or disarm the ACP stall deadline based on current turn state.
-pub fn AcpTurnGuard::arm_stall(self : AcpTurnGuard, now_ms : Int64) -> Option[Int64] {
+/// `elapsed_ms` subtracts already-elapsed silence after a handover so frequent station restarts
+/// never stretch the stall ceiling indefinitely.
+pub fn AcpTurnGuard::arm_stall(self : AcpTurnGuard, now_ms : Int64, elapsed_ms~ : Int64 = 0L) -> Option[Int64] {
   self.stall_deadline_at = None
   self.armed_passive_wait = false
+  self.armed_terminal_notice = false
   if self.stop.closed || !self.stop.busy || self.stop.is_stop_asked() || self.open_calls.length() > 0 || self.background_count > 0 {
     return None
   }
   let passive_wait = self.is_passive_bg_wait()
-  let ms = if passive_wait && ACP_STALL_MS > self.stall_ms { ACP_STALL_MS } else { self.stall_ms }
-  let dl = now_ms + ms
+  let base_ms = if passive_wait && ACP_STALL_MS > self.stall_ms { ACP_STALL_MS } else { self.stall_ms }
+  let (ms, term_notice) = match self.terminal_notice_grace_ms {
+    Some(g) if g < base_ms => (g, true)
+    _ => (base_ms, false)
+  }
+  let clamped = if elapsed_ms <= 0L { 0L } else if elapsed_ms >= ms { ms } else { elapsed_ms }
+  let dl = now_ms + (ms - clamped)
   self.armed_stall_ms = ms
   self.armed_passive_wait = passive_wait
+  self.armed_terminal_notice = term_notice
   self.stall_deadline_at = Some(dl)
   Some(dl)
 }
@@ -360,6 +374,7 @@ pub fn AcpTurnGuard::arm_stall(self : AcpTurnGuard, now_ms : Int64) -> Option[In
 pub fn AcpTurnGuard::stop_stall(self : AcpTurnGuard) -> Unit {
   self.stall_deadline_at = None
   self.armed_passive_wait = false
+  self.armed_terminal_notice = false
 }
 
 pub fn AcpTurnGuard::on_turn_ended(self : AcpTurnGuard) -> Unit {
@@ -367,22 +382,148 @@ pub fn AcpTurnGuard::on_turn_ended(self : AcpTurnGuard) -> Unit {
   acp_clear_calls(self.bg_calls)
   self.awaiting_bg_after_text = false
   self.background_count = 0
+  self.terminal_notice_grace_ms = None
   self.stop_stall()
   self.stop.on_turn_ended()
 }
 
-pub fn AcpTurnGuard::abort(self : AcpTurnGuard, now_ms : Int64) -> AbortAction {
-  let act = self.stop.abort(now_ms)
-  match act {
-    AbortAction::NoOp => ()
-    _ => self.stop_stall()
+/// Seed `open_calls`, `bg_calls`, and `awaiting_bg_after_text` from a handover snapshot or crash-recovery state
+/// (`acp.ts` `#seed`): restores `fastReset` first so cross-config handovers preserve the process's original guard
+/// mode, partitions `live.background` into `bg_calls` when `background_calls_rearm_stall` is enabled, and sets
+/// `awaiting_bg_after_text` when `live.said` ends with `"/text"` with no open foreground calls.
+pub fn AcpTurnGuard::seed_from_state(self : AcpTurnGuard, state : base_codec::Json) -> Unit {
+  acp_clear_calls(self.open_calls)
+  acp_clear_calls(self.bg_calls)
+  self.awaiting_bg_after_text = false
+  self.background_count = 0
+  if self.stop.kind is Agy {
+    match base_codec::json_get(state, "fastReset") {
+      Some(base_codec::Json::Bool(v)) => {
+        self.background_calls_rearm_stall = v
+        self.stall_ms = acp_stall_ms_for(self.stop.kind, v)
+        self.auto_reopen_on_stall = acp_auto_reopen_on_stall_for(self.stop.kind, v)
+      }
+      _ => ()
+    }
   }
-  act
+  let rearm = self.background_calls_rearm_stall
+  let mut said_text = false
+  match base_codec::json_get(state, "live") {
+    Some(live) => {
+      let bg : Array[String] = []
+      if rearm {
+        match json_get_arr(live, "background") {
+          Some(barr) => {
+            for i in 0..<barr.length() {
+              match barr[i] {
+                base_codec::Json::Str(id) => bg.push(id)
+                _ => ()
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      match json_get_arr(live, "open") {
+        Some(arr) => {
+          for i in 0..<arr.length() {
+            match arr[i] {
+              base_codec::Json::Str(id) => {
+                if station_common::str_has_prefix(id, "call:") {
+                  if station_common::str_array_contains(bg, id) {
+                    if !station_common::str_array_contains(self.bg_calls, id) {
+                      self.bg_calls.push(id)
+                    }
+                  } else {
+                    self.on_tool_call_start(id)
+                  }
+                }
+              }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+      match base_codec::json_get(live, "said") {
+        Some(base_codec::Json::Str(s)) => {
+          if station_common::str_has_suffix(s, "/text") {
+            said_text = true
+          }
+        }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  match json_get_arr(state, "children") {
+    Some(children) => {
+      for i in 0..<children.length() {
+        match children[i] {
+          base_codec::Json::Arr(pair) => {
+            if pair.length() >= 2 {
+              match pair[0] {
+                base_codec::Json::Str(child_id) => {
+                  match base_codec::json_get(pair[1], "live") {
+                    Some(clive) => {
+                      let cbg : Array[String] = []
+                      if rearm {
+                        match json_get_arr(clive, "background") {
+                          Some(cbarr) => {
+                            for j in 0..<cbarr.length() {
+                              match cbarr[j] {
+                                base_codec::Json::Str(cid) => cbg.push(cid)
+                                _ => ()
+                              }
+                            }
+                          }
+                          None => ()
+                        }
+                      }
+                      match json_get_arr(clive, "open") {
+                        Some(carr) => {
+                          for j in 0..<carr.length() {
+                            match carr[j] {
+                              base_codec::Json::Str(cid) => {
+                                if station_common::str_has_prefix(cid, "call:") {
+                                  let scoped = "sub:" + child_id + ":" + cid
+                                  if station_common::str_array_contains(cbg, cid) {
+                                    if !station_common::str_array_contains(self.bg_calls, scoped) {
+                                      self.bg_calls.push(scoped)
+                                    }
+                                  } else {
+                                    self.on_tool_call_start(scoped)
+                                  }
+                                }
+                              }
+                              _ => ()
+                            }
+                          }
+                        }
+                        None => ()
+                      }
+                    }
+                    None => ()
+                  }
+                }
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  if rearm && self.open_calls.length() == 0 && self.has_main_bg_call() && said_text {
+    self.awaiting_bg_after_text = true
+  }
 }
 
-pub fn AcpTurnGuard::adopted(self : AcpTurnGuard, now_ms : Int64) -> Unit {
+pub fn AcpTurnGuard::adopted(self : AcpTurnGuard, now_ms : Int64, elapsed_ms~ : Int64 = 0L) -> Unit {
   let _ = self.stop.adopted(now_ms)
-  let _ = self.arm_stall(now_ms)
+  let _ = self.arm_stall(now_ms, elapsed_ms=elapsed_ms)
 }
 
 /// Advance virtual clock for both stop-grace and ACP stall deadlines.
@@ -402,11 +543,15 @@ pub fn AcpTurnGuard::tick(self : AcpTurnGuard, now_ms : Int64) -> Option[String]
         if !self.stop.closed && self.stop.busy && !self.stop.is_stop_asked() && self.open_calls.length() == 0 && self.background_count == 0 {
           let ms = self.armed_stall_ms
           let passive_wait = self.armed_passive_wait
+          let term_notice = self.armed_terminal_notice
           self.stalled = true
           self.stalled_ms = ms
           self.stalled_passive_wait = passive_wait
+          self.stalled_terminal_notice = term_notice
           let mins = ms / 60000L
-          let why = if passive_wait {
+          let why = if term_notice {
+            "its turn emitted a terminal error notice and heard nothing for " + (ms / 1000L).to_string() + " s"
+          } else if passive_wait {
             "its turn heard nothing for " + mins.to_string() + " min while waiting on a backgrounded call"
           } else {
             "its turn heard nothing for " + mins.to_string() + " min with no call open"
@@ -450,11 +595,6 @@ pub fn AcpTurnGuard::on_exited(self : AcpTurnGuard, said : String, why : String)
     }
     _ => base
   }
-}
-
-pub fn AcpTurnGuard::on_handover_or_dispose(self : AcpTurnGuard) -> Unit {
-  self.stop_stall()
-  self.stop.on_handover_or_dispose()
 }
 
 // ---------------------------------------------------------------------------

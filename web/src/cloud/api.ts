@@ -8,9 +8,9 @@ import { core } from "../core/react.ts";
 import { prefs, setPrefs } from "../prefs.ts";
 import { t } from "../i18n.ts";
 import type {  } from "./accounts.ts";
-import type { AddedView, AdminHubConfig, AdminHubMode, AdminKeyScope, AdminKeyView, AdminUser, AdminWorkspace, Admission, FeedbackStatus, InvitationView, InviteCodeView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView } from "../../../cloud/src/types.ts";
+import type { AddedView, Admission, InvitationView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView } from "../../../cloud/src/types.ts";
 
-export type { AddedView, AdminHubConfig, AdminHubMode, AdminKeyScope, AdminKeyView, AdminUser, AdminWorkspace, Admission, FeedbackStatus, InvitationView, InviteCodeView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView };
+export type { AddedView, Admission, InvitationView, MeView, MemberView, PendingInvitation, Role, UserView, WayView, WorkspaceSummary, WorkspaceView };
 
 /** Has the core do `name` (client/core-ts/src/ops.ts) on still.fail cloud as the account `sub`, with `params`. */
 const operations = (account: string) => bindCloudOperations((name, params) => core().call(name, { ...params, account }));
@@ -49,74 +49,6 @@ export const cloud = {
    * makes the enrollment here and has the station join with it (client/core-ts/src/views/memberships.ts). */
   joinStation: (workspace: string, station: string) => core().call("station.join", { workspace, station }) as Promise<{ joined: { workspace: string; workspaceName: string; name: string } | null }>,
   revokeLoginSession: (sub: string, id: string) => operations(sub).loginSessionRevoke<{ ok: true }>({ id }),
-};
-
-/** The admin's console (on its own host, src/admin/); every call is a 404 for other accounts. */
-export const admin = {
-  me: (sub: string) => operations(sub).adminMe<{ email: string }>(),
-  /** Each with its sign-up link on the web app. */
-  /** With `beta`, whoever redeems it is let into the test channel too. */
-  createCode: (sub: string, note: string, days: number, beta = false) =>
-    operations(sub).adminCreateCode<InviteCodeView & { url: string; links?: { product: string; url: string }[] }>({ note, days, ...(beta ? { beta } : {}) }),
-  revokeCode: (sub: string, code: string) => operations(sub).adminRevokeCode<{ ok: true }>({ code }),
-  /** Lets the account `user` into the test channel (app.youdid.wtf), or out of it. */
-  setBeta: (sub: string, user: string, on: boolean) => operations(sub).adminSetBeta<{ sub: string; beta: boolean }>({ user, on }),
-  /** Gives the account `user` the right to create workspaces, as an invite code would, or takes it back. */
-  setMayCreate: (sub: string, user: string, on: boolean) => operations(sub).adminSetMayCreate<{ sub: string; may_create: boolean }>({ user, on }),
-  /** Blocks the account `user` (signed out everywhere, kept out), or lets it back. */
-  block: (sub: string, user: string, on: boolean) => operations(sub).adminBlock<{ blocked: boolean }>({ user, on }),
-  /** Gives an email the test channel or the standard plan (one left out stays as it was): an account signed in with it at
-   *  once (its `sub`), otherwise (`sub` null) the first that signs in with it. */
-  setPending: (sub: string, email: string, rights: { beta?: boolean; may_create?: boolean }) =>
-    operations(sub).adminSetPending<{ email: string; sub: string | null }>({ email, ...rights }),
-  /** Takes back what an email nobody signed in with yet was given. */
-  removePending: (sub: string, email: string) => operations(sub).adminRemovePending<{ ok: true }>({ email }),
-  deleteWorkspace: (sub: string, workspace: string) => operations(sub).adminDeleteWorkspace<{ ok: true }>({ workspace }),
-  /** A workspace for a company: its owners by email (members when they first sign in), and limits of its own. */
-  createWorkspace: (sub: string, input: { name: string; owners: string[]; members: number; stations: number }) =>
-    operations(sub).adminCreateWorkspace<{ id: string; joined: string[]; added: string[] }>(input),
-  /** Its limits; `reset` back to its creator's plan (no limits of its own). */
-  setLimits: (sub: string, workspace: string, limits: { members: number; stations: number } | { reset: true }) =>
-    operations(sub).adminSetLimits<{ members: number; stations: number; reset?: true }>({ workspace, ...limits }),
-  /** Owners put in by the admin, not in it: members made owners, others joined or added till they sign in. */
-  addOwners: (sub: string, workspace: string, emails: string[]) =>
-    operations(sub).adminAddOwners<{ joined: string[]; added: string[]; already: string[]; unmailed: string[] }>({ workspace, emails }),
-  /** An email added that has not signed in yet, taken back. */
-  removeAdded: (sub: string, workspace: string, email: string) => operations(sub).adminRemoveAdded<{ ok: true }>({ workspace, email }),
-  /** A station's enrollment for any workspace, the admin not in it: its install command for each system. */
-  enroll: (sub: string, workspace: string, name: string) =>
-    operations(sub).adminEnroll<{ token: string; expires_at: number; install: string; installWindows?: string; installDocker?: string; command: string }>({ workspace, name }),
-  /** Where a bug report stands. */
-  feedbackStatus: (sub: string, id: string, status: FeedbackStatus) => operations(sub).adminFeedbackStatus<{ ok: true }>({ id, status }),
-  /** The team's reply to the chat a report came from (shown to its people, never to a station or its agents). */
-  feedbackReply: (sub: string, id: string, text: string) => operations(sub).adminFeedbackReply<{ id: string; delivery: "pending" }>({ id, text }),
-  /** A token for a relay to put itself on the cloud's list with, and the command its machine runs; with `target`, a
-   *  way into that relay of the list (an entry) whose machine says its own URL. */
-  relayToken: (sub: string, name: string, url: string, target = "") =>
-    operations(sub).adminRelayToken<{ token: string; name: string; url: string | null; expires_at: number; command: string }>({ name, ...(url ? { url } : {}), ...(target ? { target } : {}) }),
-  /** A token not used yet taken back, by its id (the page's `tokens`). */
-  relayTokenRevoke: (sub: string, id: string) => operations(sub).adminRelayTokenRevoke<{ revoked: true }>({ id }),
-  /** A relay on the list named anew (an entry kept a way into the relay it is). */
-  relayPut: (sub: string, url: string, name: string, target?: string) =>
-    operations(sub).adminRelayPut<{ url: string; name: string; target: string | null }>({ url, name, ...(target ? { target } : {}) }),
-  /** A relay, or a way into one, taken off the cloud's list. */
-  relayRemove: (sub: string, url: string) => operations(sub).adminRelayRemove<{ removed: true }>({ url }),
-  /** Creates an Admin API key; the plaintext `key` is returned once here. */
-  createKey: (sub: string, name: string, days?: number, scopes?: AdminKeyScope[]) =>
-    operations(sub).adminCreateKey<AdminKeyView & { key: string; origin: string; host: string }>({
-      name,
-      ...(days !== undefined ? { days } : {}),
-      ...(scopes !== undefined ? { scopes } : {}),
-    }),
-  /** Revokes an Admin API key immediately. */
-  revokeKey: (sub: string, id: string) => operations(sub).adminRevokeKey<{ ok: true }>({ id }),
-  /** Updates Monoid Hub URL and/or rollout mode (`off` | `allowlist` | `all`). */
-  hubSet: (sub: string, input: { url?: string; mode?: AdminHubMode }) => operations(sub).adminHubSet<AdminHubConfig>(input),
-  /** Rotates the dynamically generated ML-DSA-87 signing seed (previous public key kept 24 h grace). */
-  hubRotateKey: (sub: string) => operations(sub).adminHubRotateKey<AdminHubConfig>({}),
-  /** Enables or disables Monoid Hub for a workspace on the allowlist. */
-  workspaceSetHub: (sub: string, workspace: string, enabled: boolean) =>
-    operations(sub).adminWorkspaceSetHub<{ id: string; hub_enabled: boolean }>({ workspace, enabled }),
 };
 
 // still.fail cloud's invite-code errors in words; the core passes their codes through (see CoreError).

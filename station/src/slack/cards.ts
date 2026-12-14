@@ -46,16 +46,22 @@ export function questionBlocks(text: string, question: Json, lang: Lang): Json[]
   const said: string[] = text.trim() === "" ? [] : [text];
   if (question?.type === "options") {
     const given: Json[] = Array.isArray(question.options) ? question.options : [];
-    const ordered = [...given.filter((o) => o?.recommended !== true), ...given.filter((o) => o?.recommended === true)];
+    const multiple = question.multiple === true;
+    const ordered = multiple ? given : [...given.filter((o) => o?.recommended !== true), ...given.filter((o) => o?.recommended === true)];
     const labels = ordered.map((o) => String(o?.label ?? ""));
     const details = ordered.map((o) => (typeof o?.detail === "string" ? o.detail.trim() : ""));
     const long = labels.some((l) => [...l].length > OPTION_CHARS) || details.some((d) => [...d].length > OPTION_CHARS);
     if (long) said.push(labels.map((l, i) => `**${l}**${details[i] !== "" ? `\n${details[i]}` : ""}`).join("\n\n"));
     const options = labels.map((l, i) => ({ text: plain(cut(l, OPTION_CHARS)), value: String(i), ...(!long && details[i] !== "" ? { description: plain(details[i]!) } : {}) }));
-    const chosen = ordered.findIndex((o) => o?.recommended === true);
-    // Radio buttons take 10 options; a card has 6 at most.
-    const pick: Json = { type: "radio_buttons", action_id: PICK, options };
-    if (chosen >= 0) pick.initial_option = options[chosen];
+    // Radio buttons and checkboxes both take 10 options; a card has 6 at most.
+    // Multi-select checkboxes leave `initial_options` unset so people do not accidentally submit pre-checked defaults.
+    const pick: Json = multiple
+      ? { type: "checkboxes", action_id: PICK, options }
+      : { type: "radio_buttons", action_id: PICK, options };
+    if (!multiple) {
+      const chosen = ordered.findIndex((o) => o?.recommended === true);
+      if (chosen >= 0) pick.initial_option = options[chosen];
+    }
     let sent: Sent = { l: labels };
     // Labels too long to carry are read from the option chosen instead (its start, as shown).
     if (JSON.stringify(sent).length > VALUE_CHARS) sent = {};
@@ -165,7 +171,25 @@ export function answerOf(payload: Json): { said: string; field: boolean } | null
   const values: Json[] = Object.values(payload?.state?.values ?? {});
   const field = values.map((v) => v?.[FIELD]).find((v) => v !== undefined);
   if (field !== undefined) return { said: typeof field?.value === "string" ? field.value.trim() : "", field: true };
-  const option = values.map((v) => v?.[PICK]?.selected_option).find((v) => v !== undefined && v !== null);
+  const pickState = values.map((v) => v?.[PICK]).find((v) => v !== undefined && v !== null);
+  if (Array.isArray(pickState?.selected_options)) {
+    const picked = (pickState.selected_options as Json[])
+      .map((opt) => {
+        const idx = Number(opt?.value);
+        const label = Array.isArray(sent.l) && Number.isInteger(idx) && typeof sent.l[idx] === "string"
+          ? sent.l[idx]!
+          : typeof opt?.text?.text === "string"
+            ? opt.text.text
+            : "";
+        return { idx: Number.isInteger(idx) ? idx : Number.MAX_SAFE_INTEGER, label };
+      })
+      .filter((x) => x.label !== "")
+      .sort((a, b) => a.idx - b.idx)
+      .map((x) => x.label);
+    const said = picked.length === 0 ? "" : picked.length === 1 ? picked[0]! : picked.map((l) => `- ${l}`).join("\n");
+    return { said, field: false };
+  }
+  const option = pickState?.selected_option;
   const label = option && Array.isArray(sent.l) ? sent.l[Number(option.value)] : undefined;
   const said = typeof label === "string" ? label : typeof option?.text?.text === "string" ? option.text.text : "";
   return { said, field: false };

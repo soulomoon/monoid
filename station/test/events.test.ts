@@ -7,7 +7,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, write
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
-import { changedKeysFromMemos, Events, type EventsDeps, OVERVIEW_COUNTS_ONLY_LEGACY_MS, OVERVIEW_VIEWER_BATCH, overviewChangedKeys, overviewComparable, overviewComparableMemo, serializeRawOverview } from "../src/api/events.ts";
+import { changedKeysFromMemos, Events, type EventsDeps, mergeOverviewPatchJson, OVERVIEW_COUNTS_ONLY_LEGACY_MS, OVERVIEW_VIEWER_BATCH, overviewChangedKeys, overviewComparable, overviewComparableMemo, serializeRawOverview } from "../src/api/events.ts";
 import { log } from "../src/ops/log.ts";
 import { KEPT_MS } from "../src/api/event-log.ts";
 import type { StoreChange } from "../src/store/rows.ts";
@@ -81,6 +81,7 @@ const previous = (gone: Promise<void> = Promise.resolve()) => ({ pid: process.pi
 /// Opens a@x's stream from `since`: whether it was resumed, and what it is told.
 async function opened(events: Events, since: string | null = null) {
   const answer = await events.open(viewer("a@x"), "zh", false, [], [], since);
+  assert.equal(answer.headers["stillfail-usage-days"], "1");
   return { resumed: (answer.headers as Record<string, string>)["stillfail-resumed"] === "1", ...reader(answer.body as AsyncIterable<Buffer>) };
 }
 
@@ -161,6 +162,40 @@ test("changes while the first shared list is read are included in its baseline",
   await settle();
   assert.ok(stream.got.some((e) => e.event === "chat-shared" && e.data.title === "old"));
   await stream.close();
+});
+
+test("handover updates only changed shared rows from an older row version", async () => {
+  const time = testClock();
+  const file = join(mkdtempSync(join(tmpdir(), "events-")), "run", "events.json");
+  const before = setup(time.clock, { file, previous: previous() });
+  const stable = { id: "2", ws: "w", lastActiveAt: 20 };
+  before.rows["a@x"] = [{ id: "1", ws: "w", lastActiveAt: 30 }, stable];
+  const lost = await opened(before.events);
+  before.change({ type: "session", key: "1" });
+  await settle();
+  const heard = lost.got.findLast((e) => e.id)!.id!;
+  await before.events.handOver();
+  await lost.close();
+  const handed = JSON.parse(readFileSync(file, "utf8"));
+  const corrected = { id: "1", ws: "w", lastActiveAt: 10 };
+  before.rows["a@x"] = [stable, corrected];
+  for (const rowVersion of [undefined, 3]) {
+    handed.shared.rowVersion = rowVersion;
+    writeFileSync(file, JSON.stringify(handed));
+    const after = setup(time.clock, { file, previous: previous() }, before);
+    // The previous process is gone. Hand over again while its file is still being read.
+    await Promise.resolve();
+    await after.events.handOver();
+    assert.deepEqual(after.reads.filter((op) => op === "sharedOf"), ["sharedOf"]);
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).shared.rowVersion, 2);
+    const next = setup(time.clock, { file, previous: previous() }, after);
+    const back = await opened(next.events, heard);
+    await settle();
+    assert.equal(back.resumed, true);
+    assert.deepEqual(back.got.filter((e) => e.event === "chat-shared").map((e) => e.data), [corrected]);
+    assert.ok(!next.reads.includes("sharedOf"), "same version reuses the baseline");
+    await back.close();
+  }
 });
 
 test("an old handover without a shared baseline cannot resume a shared stream", async () => {
@@ -3096,6 +3131,18 @@ test("profiles checkedAt-only changes are suppressed; profilePatch=1 emits per-p
   }
 });
 
+test("overview profile edits replace the first matching row, or reject the whole frame", () => {
+  const profiles = [null, [], { id: "a" }, { id: "a", v: 2 }, { id: "b" }];
+  const prev = JSON.stringify({ set: { profiles, z: 1 }, del: ["y"] });
+  const merge = (...set: unknown[]) => mergeOverviewPatchJson(prev, JSON.stringify({ profilesPatch: { set } }));
+  assert.equal(merge({ id: "b" }, { id: "a", v: 3 }, { id: "a", v: 4 }),
+    JSON.stringify({ set: { profiles: [null, [], { id: "a", v: 4 }, { id: "a", v: 2 }, { id: "b" }], z: 1 }, del: ["y"] }));
+  for (const bad of [null, [], {}, { id: 1 }, { id: "" }, { id: "missing" }]) {
+    assert.equal(merge({ id: "a", v: 5 }, bad), null);
+  }
+  assert.equal(mergeOverviewPatchJson(prev, JSON.stringify({ del: ["profiles"], profilesPatch: { set: [{ id: "a" }] } })), null);
+});
+
 test("back-to-back profilesPatch events merge by id, fold into set.profiles, and clear on set.profiles/del.profiles", async () => {
   const time = testClock();
   const { events } = setup(time.clock);
@@ -3579,4 +3626,470 @@ test("mixed full-overview and overviewPatch streams on the same device sync prof
     await fullStream.close();
     await patchStream.close();
   }
+});
+
+test("held followers merge in join order, recheck visibility and exclude named listeners", async () => {
+  const { events } = setup(testClock().clock);
+  const heard: string[] = [];
+  const seen: string[] = [];
+  let hidden = "b";
+  const controllers = new Map<string, AbortController>();
+  events.follow({ held: () => [], live: () => () => {} });
+  (events as any).deps.seen = (v: { email: string }) => {
+    seen.push(v.email);
+    return v.email !== hidden;
+  };
+  const join = async (id: string, spare: string[] | null, running = true) => {
+    const controller = new AbortController();
+    controllers.set(id, controller);
+    const answer = await events.open(viewer(id), "zh", false, [["k", 0, null]], [], null, false, [], running, spare, false, { signal: controller.signal });
+    const stream = answer.body as unknown as { relay(send: (text: string) => void, end: () => void): void };
+    stream.relay((text) => {
+      if (!text.startsWith("event: live")) return;
+      heard.push(id);
+      if (id === "a") controllers.get(id)!.abort();
+    }, () => {});
+  };
+  await join("a", ["k", "k"]);
+  await join("b", null);
+  await join("other", ["elsewhere"]);
+  await join("c", ["k"]);
+  await join("named", null, false);
+  await join("d", null);
+  events.heldTold("k", { type: "clear" });
+  assert.deepEqual(seen.splice(0), ["a", "b", "c", "d"]);
+  assert.deepEqual(heard.splice(0), ["a", "c", "d"]);
+  hidden = "d";
+  events.heldTold("k", { type: "clear" });
+  assert.deepEqual(seen.splice(0), ["b", "c", "d"]);
+  assert.deepEqual(heard, ["b", "c"]);
+  for (const controller of controllers.values()) controller.abort();
+  events.heldTold("k", { type: "clear" });
+  assert.deepEqual(seen, []);
+});
+
+test("a host sample goes to current subscribers and the first ping listener starts a fresh interval", async () => {
+  const time = testClock();
+  const pending = Promise.withResolvers<{ cpu: number }>();
+  let samples = 0;
+  const { events } = setup(time.clock, undefined, undefined, async () => ++samples === 2 ? pending.promise : { cpu: samples });
+  const join = async (host: boolean, noping: boolean) => reader(
+    (await events.open(viewer("a@x"), "zh", host, [], [], null, false, [], false, null, false, { noping })).body as AsyncIterable<Buffer>,
+  );
+  const idle = await join(false, true);
+  const first = await join(true, false);
+  await settle();
+  await time.adjust(10_000);
+  await settle();
+  assert.equal(samples, 2);
+  await first.close();
+  const next = await join(true, false);
+  pending.resolve({ cpu: 42 });
+  await settle();
+  assert.deepEqual(first.got.filter((e) => e.event === "host").map((e) => e.data.cpu), [1]);
+  assert.deepEqual(next.got.filter((e) => e.event === "host").map((e) => e.data.cpu), [3, 42]);
+  const pings = (s: typeof idle) => s.got.filter((e) => e.raw === ": ping\n\n").length;
+  await time.adjust(24_999);
+  await settle();
+  assert.equal(pings(next), 0);
+  await time.adjust(1);
+  await settle();
+  assert.equal(pings(next), 1);
+  await next.close();
+  const stopped = samples;
+  await time.adjust(30_000);
+  await settle();
+  assert.equal(samples, stopped);
+  assert.equal(pings(idle), 0);
+  assert.equal(idle.got.some((e) => e.event === "host"), false);
+  await idle.close();
+});
+
+test("only the last stream cancels a device's deferred counts, without delaying the next deadline", async () => {
+  const time = testClock();
+  const { events } = setup(time.clock);
+  const made: string[] = [];
+  events.follow({ overview: async (v) => (made.push(v.email), { running: 0 }) });
+  const join = async (id: string) => reader((await events.open(viewer(id), "zh", false, [], [])).body as AsyncIterable<Buffer>);
+  const a = await join("a");
+  const twin = await join("a");
+  const b = await join("b");
+  const c = await join("c");
+  await settle();
+  made.length = 0;
+  const source = events as any;
+  const now = source.time.now();
+  const later = (id: string, ms: number) => source.deferLegacyCounts(id + "\0w\0zh\0d", now + ms);
+  later("b", 300);
+  later("a", 100);
+  later("c", 400);
+  later("b", 200);
+  await a.close();
+  assert.equal(source.overviewCountsDue.size, 3);
+  await twin.close();
+  assert.equal(source.overviewCountsDue.size, 2);
+  await time.adjust(100);
+  await settle();
+  assert.deepEqual(made, []);
+  await time.adjust(100);
+  await settle();
+  assert.deepEqual(made, ["b"]);
+  await c.close();
+  assert.equal(source.overviewCountsDue.size, 0);
+  assert.equal(source.overviewCountsTimer, null);
+  await time.adjust(300);
+  await settle();
+  assert.deepEqual(made, ["b"]);
+  await b.close();
+});
+
+test("broadcast keeps its snapshot when a stop callback reopens the same device", async () => {
+  const { events } = setup(testClock().clock);
+  const seen: string[] = [];
+  const heard: string[] = [];
+  const controllers: AbortController[] = [];
+  (events as any).deps.seen = (v: { email: string }) => (seen.push(v.email), true);
+  const join = async (id: string, label: string, live = false) => {
+    const controller = new AbortController();
+    controllers.push(controller);
+    const answer = await events.open(viewer(id), "zh", false, live ? [["k", 0, null]] : [], [], null, false, [], false, null, false, { signal: controller.signal });
+    const stream = answer.body as unknown as { relay(send: (text: string) => void, end: () => void): void };
+    stream.relay((text) => {
+      if (!text.startsWith("event: sample")) return;
+      heard.push(label);
+      if (id === "a") controllers[1]!.abort();
+    }, () => {});
+  };
+  let reopened: Promise<void> | undefined;
+  events.follow({ live: () => () => {
+    reopened = join("b", "replacement");
+    const source = events as any;
+    source.deferLegacyCounts("b\0w\0zh\0d", source.time.now() + 500);
+  } });
+  await join("a", "first");
+  await join("b", "original", true);
+  await join("c", "last");
+  seen.length = 0;
+  events.sendLive("sample", {}, { sees: { session: "k" } });
+  await reopened;
+  assert.deepEqual(seen.splice(0), ["a", "b", "c"]);
+  assert.deepEqual(heard.splice(0), ["first", "last"]);
+  assert.equal((events as any).overviewCountsDue.size, 1);
+  controllers[0]!.abort();
+  events.sendLive("sample", {}, { sees: { session: "k" } });
+  assert.deepEqual(heard, ["last", "replacement"]);
+  for (const controller of controllers) controller.abort();
+  assert.equal((events as any).overviewCountsTimer, null);
+});
+
+test("missed overview waits for the read and catches up only the original streams still connected, in order", async () => {
+  const { events, change } = setup(testClock().clock);
+  const v = viewer("a@x");
+  const witness = reader((await events.open(v, "zh", false, [], [])).body as AsyncIterable<Buffer>);
+  change({ type: "thread", id: 3, entries: [{ n: 1 } as any] });
+  await settle();
+  const since = witness.got.findLast((e) => e.event === "thread")!.id!;
+  events.overviewChanged();
+  await settle();
+  change({ type: "thread", id: 3, entries: [{ n: 2 } as any] });
+  await settle();
+  const head = witness.got.findLast((e) => e.event === "thread")!.id!;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  events.follow({ overview: async () => {
+    started.resolve();
+    await release.promise;
+    return { running: 0 };
+  } });
+  const caught: string[] = [];
+  const join = async (name: string, cursor: string) => {
+    const controller = new AbortController();
+    const answer = await events.open(v, "zh", false, [], [], cursor, false, [], false, null, false, { signal: controller.signal });
+    const frames: string[] = [];
+    const stream = answer.body as unknown as { relay(send: (text: string) => void, end: () => void): void };
+    stream.relay((text) => {
+      if (text.includes("\nevent: overview\n")) caught.push(name);
+      if (text.startsWith("id: ")) frames.push(text);
+    }, () => {});
+    return { frames, controller };
+  };
+  const [first, old, last] = await Promise.all(["first", "old", "last"].map((name) => join(name, since)));
+  await given(started.promise, "the resumed streams are waiting for overview");
+  old!.controller.abort();
+  const fresh = await join("fresh", head);
+  assert.deepEqual(caught, []);
+  release.resolve();
+  await settle();
+  assert.deepEqual(caught, ["first", "last"]);
+  assert.deepEqual(fresh.frames, []);
+  assert.equal(old!.frames.length, 1);
+  assert.deepEqual(first!.frames, last!.frames);
+  assert.equal(first!.frames.length, 2);
+  assert.ok(first!.frames[0]!.startsWith("id: " + head + "\nevent: thread\n"));
+  assert.ok(first!.frames[1]!.includes("\nevent: overview\n"));
+  const seq = (id: string) => Number(id.split(".")[1]);
+  assert.ok(seq(first!.frames[1]!.split("\n")[0]!) > seq(head) && seq(head) > seq(since));
+  assert.equal(witness.got.filter((e) => e.event === "overview").length, 1);
+  for (const s of [first, last, fresh]) s!.controller.abort();
+  await witness.close();
+});
+
+test("a long stream backlog keeps every thread in order and moves only the newest full or merged patch to the tail", async () => {
+  const { events, change } = setup(testClock().clock);
+  let revision = 0;
+  events.follow({ overview: async () => ({ counts: { running: revision }, profiles: [{ id: "p" + revision }] }) });
+  const controller = new AbortController();
+  const answer = await events.open(viewer("a@x"), "zh", false, [], [], null, false, [], false, null, true, { signal: controller.signal });
+  const stream = answer.body as AsyncIterableIterator<Buffer>;
+  const take = async () => {
+    const item = await stream.next();
+    assert.equal(item.done, false);
+    return item.value.toString() as string;
+  };
+  for (let i = 0; i < 3; i++) await given(take(), "opening");
+  const ids: number[] = [];
+  const parse = (text: string, event: string) => {
+    const [id, kind, data] = text.split("\n");
+    assert.equal(kind, "event: " + event);
+    ids.push(Number(id!.split(".")[1]));
+    return JSON.parse(data!.slice(6));
+  };
+  const burst = async (start: number) => {
+    for (let i = start; i < start + 256; i++) {
+      change({ type: "thread", id: 9, entries: [{ n: i } as any] });
+      if (i % 32 === 31) {
+        revision = i;
+        events.overviewChanged();
+        await settle();
+      }
+    }
+  };
+  events.overviewChanged();
+  await settle();
+  await burst(0);
+  await given((async () => {
+    for (let i = 0; i < 256; i++) assert.equal(parse(await take(), "thread").entries[0].n, i);
+    assert.equal(parse(await take(), "overview").counts.running, 255);
+  })(), "the pending full moves past the first burst");
+  await burst(256);
+  controller.abort();
+  await given((async () => {
+    for (let i = 256; i < 512; i++) assert.equal(parse(await take(), "thread").entries[0].n, i);
+    const patch = parse(await take(), "overview-patch");
+    assert.equal(patch.set.counts.running, 511);
+    assert.deepEqual(patch.set.profiles, [{ id: "p511" }]);
+    assert.equal((await stream.next()).done, true);
+  })(), "queued pieces drain after abort");
+  assert.ok(ids.every((id, i) => i === 0 || id > ids[i - 1]!));
+});
+
+test("overview replacement, failed merge and relay detach leave no pending frame behind", async () => {
+  const { events } = setup(testClock().clock);
+  const controller = new AbortController();
+  const answer = await events.open(viewer("a@x"), "zh", false, [], [], null, false, [], false, null, true, { signal: controller.signal });
+  const stream = answer.body as unknown as AsyncIterableIterator<Buffer> & { relay(send: (text: string) => void, end: () => void): void };
+  for (let i = 0; i < 3; i++) await given(stream.next(), "opening");
+  // Drive the stream's internal sink to cover combinations the normal patch producer avoids.
+  const client = (events as any).clients.values().next().value;
+  const patch = (id: number, json: string) => client.rawOverview("patch " + id, false, json, "r." + id);
+  client.rawOverview("full 1", true);
+  patch(2, '{"set":{"a":1}}');
+  client.raw("middle");
+  client.rawOverview("full 3", true);
+  assert.equal(client.hasPendingFullOverview(), true);
+  assert.equal((await given(stream.next(), "middle")).value.toString(), "middle");
+  assert.equal((await given(stream.next(), "latest full")).value.toString(), "full 3");
+  assert.equal(client.hasPendingFullOverview(), false);
+  patch(4, "invalid");
+  patch(5, '{"set":{"a":2}}');
+  assert.equal((await given(stream.next(), "fallback")).value.toString(), "patch 5");
+  patch(6, '{"set":{"b":1}}');
+  const expected = Array.from({ length: 512 }, (_, i) => "ordinary " + i);
+  for (const text of expected) client.raw(text);
+  patch(7, '{"set":{"c":2}}');
+  const sent: string[] = [];
+  let ends = 0;
+  stream.relay((text) => {
+    sent.push(text);
+    if (sent.length === 1) client.raw("during snapshot");
+  }, () => ends++);
+  assert.deepEqual(sent, [...expected, 'id: r.7\nevent: overview-patch\ndata: {"set":{"b":1,"c":2}}\n\n']);
+  assert.equal((await given(stream.next(), "reentrant piece")).value.toString(), "during snapshot");
+  client.rawOverview("direct full", true);
+  patch(8, '{"set":{"d":3}}');
+  assert.deepEqual(sent.slice(-2), ["direct full", "patch 8"]);
+  assert.equal(client.hasPendingFullOverview(), false);
+  const waiting = stream.next();
+  controller.abort();
+  await stream.return!();
+  assert.equal((await given(waiting, "abort wakes the reader")).done, true);
+  assert.equal(ends, 1);
+});
+
+test("pending patches keep each stream's own profile rows across batches and serialize only the latest frame on relay", async () => {
+  const { events } = setup(testClock().clock);
+  const open = async () => {
+    const answer = await events.open(viewer("a@x"), "zh", false, [], [], null, false, [], false, null, true);
+    const stream = answer.body as unknown as AsyncIterableIterator<Buffer> & { relay(send: (text: string) => void, end: () => void): void };
+    for (let i = 0; i < 3; i++) await given(stream.next(), "opening");
+    const client = [...(events as any).clients].at(-1);
+    return {
+      stream,
+      patch: (id: number, json: string) => client.rawOverview(frame(id, json), false, json, "r." + id),
+      ordinary: (text: string) => client.raw(text),
+      read: async () => (await given(stream.next(), "queued piece")).value.toString(),
+    };
+  };
+  const frame = (id: number, json: string) => `id: r.${id}\nevent: overview-patch\ndata: ${json}\n\n`;
+  const left = await open();
+  const right = await open();
+  const base = '{"set":{"z":0,"profiles":[{"id":"a"},{"id":"a","v":2},null,{"id":"b"}]},"del":["q","d"]}';
+  for (const side of [left, right]) {
+    side.patch(1, base);
+    side.patch(2, '{"profilesPatch":{"set":[{"id":"b","v":3}]}}');
+    side.ordinary("middle");
+  }
+  left.patch(3, '{"set":{"q":4},"del":["c"],"profilesPatch":{"set":[{"id":"a","v":4},{"id":"a","v":5}]}}');
+  right.patch(3, '{"profilesPatch":{"set":[{"id":"b","v":6}]}}');
+  assert.equal(await left.read(), "middle");
+  left.patch(4, '{"set":{"a":0}}');
+  const sent: string[] = [];
+  right.stream.relay((text) => sent.push(text), () => {});
+  right.patch(4, '{ "set": {"direct":1} }');
+  assert.deepEqual(sent, ["middle",
+    frame(3, '{"set":{"profiles":[{"id":"a"},{"id":"a","v":2},null,{"id":"b","v":6}],"z":0},"del":["d","q"]}'),
+    frame(4, '{ "set": {"direct":1} }')]);
+  assert.equal(await left.read(), frame(4, '{"set":{"a":0,"profiles":[{"id":"a","v":5},{"id":"a","v":2},null,{"id":"b","v":3}],"q":4,"z":0},"del":["c","d"]}'));
+  left.patch(5, base);
+  assert.equal(await left.read(), frame(5, base));
+  await left.stream.return!();
+  await right.stream.return!();
+});
+
+test("a new profiles array invalidates positions and a failed queued merge restarts with the incoming bytes", async () => {
+  const { events } = setup(testClock().clock);
+  const answer = await events.open(viewer("a@x"), "zh", false, [], [], null, false, [], false, null, true);
+  const stream = answer.body as unknown as AsyncIterableIterator<Buffer>;
+  for (let i = 0; i < 3; i++) await given(stream.next(), "opening");
+  const client = (events as any).clients.values().next().value;
+  const patch = (id: number, json: string) => client.rawOverview("raw " + id, false, json, "r." + id);
+  const read = async () => (await given(stream.next(), "queued patch")).value.toString();
+  patch(1, '{"set":{"profiles":[{"id":"a"}]}}');
+  patch(2, '{"profilesPatch":{"set":[{"id":"a","v":1}]}}');
+  patch(3, '{"set":{"profiles":[{"id":"b"},{"id":"a"}]}}');
+  patch(4, '{"profilesPatch":{"set":[{"id":"a","v":2}]}}');
+  assert.equal(await read(), 'id: r.4\nevent: overview-patch\ndata: {"set":{"profiles":[{"id":"b"},{"id":"a","v":2}]}}\n\n');
+  patch(5, '{"set":{"profiles":[{"id":"a"}]}}');
+  patch(6, '{"profilesPatch":{"set":[{"id":"a","v":3}]}}');
+  patch(7, '{"profilesPatch":{"set":[{"id":"a"},{"id":"missing"}]}}');
+  patch(8, '{"profilesPatch":{"set":[{"id":"c"},{"id":"a","v":4}]}}');
+  patch(9, '{"profilesPatch":{"set":[{"id":"missing","v":5}]}}');
+  assert.equal(await read(), 'id: r.9\nevent: overview-patch\ndata: {"profilesPatch":{"set":[{"id":"a","v":4},{"id":"missing","v":5},{"id":"c"}]}}\n\n');
+  patch(10, '{"set":{"profiles":[{"id":"a"}]}}');
+  patch(11, '{"profilesPatch":{"set":[{"id":"a","v":1}]}}');
+  patch(12, '{"del":["profiles"]}');
+  patch(13, '{"profilesPatch":{"set":[{"id":"a"}]}}');
+  assert.equal(await read(), "raw 13");
+  patch(14, '{"set":{"a":1}}');
+  patch(15, '{"set":{"b":2}}');
+  patch(16, "bad");
+  patch(17, '{"set":{"c":3}}');
+  patch(18, '{"del":["a"]}');
+  assert.equal(await read(), 'id: r.18\nevent: overview-patch\ndata: {"set":{"c":3},"del":["a"]}\n\n');
+  patch(19, '{"set":{"d":4}}');
+  patch(20, '{"del":["d"]}');
+  client.rawOverview("full", true);
+  client.raw("after");
+  assert.equal(await read(), "full");
+  assert.equal(await read(), "after");
+  await stream.return!();
+});
+
+test("resumed devices use the first remaining stream in join order across batches, including replacements", async () => {
+  const { events } = setup(testClock().clock);
+  const reads: string[] = [];
+  const told: [string, number][] = [];
+  const controllers: AbortController[] = [];
+  let revision = 1;
+  events.follow({ overview: async (v) => {
+    reads.push(v.name);
+    return { device: v.device, revision };
+  } });
+  const join = async (device: string, name = device, since: string | null = null) => {
+    const c = new AbortController();
+    controllers.push(c);
+    const answer = await events.open({ ...viewer("a@x"), device, name }, "zh", false, [], [], since, false, [], false, null, false, { signal: c.signal, noping: true });
+    const stream = answer.body as unknown as { relay(send: (text: string) => void, end: () => void): void };
+    stream.relay((text) => {
+      if (text.includes("\nevent: overview\n")) told.push([name, Number(text.split("\n")[0]!.split(".")[1])]);
+    }, () => {});
+    return c;
+  };
+  const old = await join("a", "old");
+  await join("b");
+  const gone = await join("gone");
+  const replaced = await join("x", "replaced");
+  await join("a", "second");
+  await join("c");
+  await join("a", "third");
+  await join("d");
+  await join("e");
+  const idle = Array.from({ length: 32 }, (_, i) => "idle" + i);
+  for (const key of idle) await join(key);
+  const cursor = (events as any).log.at();
+  // Real resumes mark the keys dirty, then leave before the round begins.
+  for (const key of ["x", "e", "d", "gone", "c", "a", "b"]) (await join(key, "temporary", cursor)).abort();
+  old.abort();
+  gone.abort();
+  replaced.abort();
+  await join("x", "new");
+  await settle();
+  const selected = ["b", "second", "c", "d", "e", "new"];
+  assert.deepEqual(reads.splice(0), selected);
+  assert.deepEqual(told.map(([name]) => name), ["b", "second", "third", "c", "d", "e", "new"]);
+  const ids = told.splice(0).map(([, id]) => id);
+  assert.equal(ids[1], ids[2]);
+  assert.ok(ids.every((id, i) => i === 0 || i === 2 || id > ids[i - 1]!));
+
+  revision++;
+  events.overviewChanged();
+  await settle();
+  assert.deepEqual(reads, [...selected.slice(0, -1), ...idle, "new"]);
+  assert.deepEqual(told.map(([name]) => name), ["b", "second", "third", "c", "d", "e", ...idle, "new"]);
+  for (const c of controllers) c.abort();
+});
+
+test("sparse deadlines preserve registration order through nested opens and snapshot later batches before reading", async () => {
+  const time = testClock();
+  const { events } = setup(time.clock);
+  const source = events as any;
+  const reads: string[] = [];
+  const streams = new Map<string, AbortController>();
+  const join = async (id: string, live = false) => {
+    const c = new AbortController();
+    streams.set(id, c);
+    await events.open(viewer(id), "zh", false, live ? [["k", 0, null]] : [], [], null, false, [], false, null, false, { signal: c.signal, noping: true });
+  };
+  for (let i = 0; i < 24; i++) await join("idle" + i);
+  let nested: Promise<void> | undefined;
+  events.follow({
+    live: () => {
+      nested = join("inner");
+      return () => {};
+    },
+    overview: async (v) => {
+      reads.push(v.email);
+      if (v.email === "inner") streams.get("last")!.abort();
+      return { device: v.email };
+    },
+  });
+  await join("outer", true);
+  await nested;
+  for (const id of ["a", "b", "last"]) await join(id);
+  for (const id of ["last", "b", "a", "outer", "inner"]) source.deferLegacyCounts(id + "\0w\0zh\0d", source.time.now() + 100);
+  await time.adjust(100);
+  await settle();
+  assert.deepEqual(reads, ["inner", "outer", "a", "b", "last"]);
+  assert.equal(source.overviewCountsTimer, null);
+  for (const c of streams.values()) c.abort();
 });

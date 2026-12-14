@@ -2,7 +2,7 @@
 // - GET /mcp-servers: masked config + live status for any workspace member
 // - PUT /mcp-servers: patch `{ servers: { [name]: entry | null } }` for workspace owners and admins (masked values preserved)
 // - POST /mcp-servers/reload (or POST /mcp-servers/:name/reload): reconnect and refresh tools for owners and admins
-import { type Answer, type Request, error, genericError, json } from "../request.ts";
+import { type Answer, type Request, codedError, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
@@ -28,7 +28,7 @@ export const routes = ({ config, managedMcp, changed }: McpServersDeps): Route[]
     method: "PUT",
     pattern: /^\/mcp-servers$/,
     handle: async (r: Request): Promise<Answer> => {
-      if (!managesStation(r.viewer)) return error(403, "Only workspace owners and admins can manage MCP servers.");
+      if (!managesStation(r.viewer)) return codedError(403, "Only workspace owners and admins can manage MCP servers.", "station.refused.mcp.managersOnly");
       let body: Record<string, unknown>;
       try {
         const parsed = JSON.parse(r.body.toString("utf8") || "{}");
@@ -64,7 +64,7 @@ export const routes = ({ config, managedMcp, changed }: McpServersDeps): Route[]
     method: "POST",
     pattern: /^\/mcp-servers\/reload$/,
     handle: async (r: Request): Promise<Answer> => {
-      if (!managesStation(r.viewer)) return error(403, "Only workspace owners and admins can reload MCP servers.");
+      if (!managesStation(r.viewer)) return codedError(403, "Only workspace owners and admins can reload MCP servers.", "station.refused.mcp.managersOnly");
       void managedMcp.reload();
       changed?.();
       return json(200, JSON.stringify({ servers: managedMcp.view() }));
@@ -74,7 +74,7 @@ export const routes = ({ config, managedMcp, changed }: McpServersDeps): Route[]
     method: "POST",
     pattern: /^\/mcp-servers\/([^/]+)\/reload$/,
     handle: async (r: Request, [rawName]: string[]): Promise<Answer> => {
-      if (!managesStation(r.viewer)) return error(403, "Only workspace owners and admins can reload MCP servers.");
+      if (!managesStation(r.viewer)) return codedError(403, "Only workspace owners and admins can reload MCP servers.", "station.refused.mcp.managersOnly");
       let name: string;
       try {
         name = decodeURIComponent(rawName ?? "");

@@ -21,6 +21,7 @@ import { plainText } from "../../../client/core-ts/src/plain.ts";
 import * as formatTs from "../../../client/core-ts/src/format.ts";
 import * as presentTs from "../../../client/core-ts/src/present.ts";
 import { badgeOf, Counts, failureOf } from "../../../client/core-ts/src/views/marks.ts";
+import { quickOptions } from "../../../client/core-ts/src/decisions.ts";
 import { parse as parseMdTs } from "../../../client/core-ts/src/markdown.ts";
 import { conform } from "../../../client/core-ts/src/conform.ts";
 import { sessionSpeedMarkText } from "../../../client/core-ts/src/choose.ts";
@@ -748,7 +749,11 @@ fn handle(world : World, req : base_codec::Json) -> String {
           ("card", base_codec::json_obj([
             ("type", base_codec::json_str("options")),
             ("assignee", base_codec::json_str("alice@still.fail")),
-            ("options", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("Approve"))])])),
+            ("options", base_codec::json_arr([
+              base_codec::json_obj([("label", base_codec::json_str("Approve")), ("recommended", base_codec::json_bool(true))]),
+              base_codec::json_obj([("label", base_codec::json_str("  Later ")), ("detail", base_codec::json_str("  稍后再看：先等 CI 全绿再合并，避免主干变红😀 并通知值班同学和所有相关的人，这一段很长要截到六十个单位以内😀😀才放进行里 "))]),
+              base_codec::json_obj([("label", base_codec::json_str(""))]),
+            ])),
           ])),
         ])))
       }
@@ -834,12 +839,29 @@ fn handle(world : World, req : base_codec::Json) -> String {
       sql::SqlResult::Ok(v) => v
       sql::SqlResult::Err(e) => panic(e.message)
     }
+    let badge_off_prefs = base_codec::json_obj([
+      ("badgeKinds", base_codec::json_obj([
+        ("on", base_codec::json_bool(true)), ("wait", base_codec::json_bool(false)),
+        ("failed", base_codec::json_bool(false)), ("done", base_codec::json_bool(true)),
+        ("message", base_codec::json_bool(true)), ("services", base_codec::json_bool(true)),
+      ])),
+    ])
+    let marks_badge_off = match views::project_workspace_marks(db, "alice@still.fail", viewer_id="u-alice", lang="zh", prefs=Some(badge_off_prefs)) {
+      sql::SqlResult::Ok(v) => v
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
+    let marks_muted = match views::project_workspace_marks(db, "alice@still.fail", viewer_id="u-alice", lang="zh", summary=true, muted=[ws_id]) {
+      sql::SqlResult::Ok(v) => v
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
     return base_codec::json_stringify(base_codec::json_obj([
       ("ok", base_codec::json_obj([
         ("chats", chats_v),
         ("chat", chat_v),
         ("marksAll", marks_all),
         ("marksFiltered", marks_filtered),
+        ("marksBadgeOff", marks_badge_off),
+        ("marksMuted", marks_muted),
       ])),
     ]))
   }
@@ -961,7 +983,7 @@ after(() => {
   if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-test("TS plain.ts + titles.ts vs compiled Pion plain_text_preview (34 vectors, zh & en, 0 diffs)", () => {
+test("TS plain.ts + titles.ts vs compiled Pion plain_text_preview (zh & en, 0 diffs)", () => {
   const vectors = [
     // UTF-8 0xA0 CJK trail-byte safety (你 E4 BD A0, 无 E6 97 A0, 加 E5 8A A0)
     "https://still.fail/你",
@@ -993,6 +1015,12 @@ test("TS plain.ts + titles.ts vs compiled Pion plain_text_preview (34 vectors, z
     // Inline code spans preserved verbatim
     "keep `**raw** *code* https://a.b` here",
     "double `` `nested` **raw** `` end",
+    "**run `**literal**` now**",
+    "[use `foo_bar`](https://example.com)",
+    "\uE001 `a` \uE000 `b\uE002` \uF8FF",
+    "https://example.com`code` https://example.com\uE000",
+    "![`gone`](photo.png) **`kept`**",
+    "\uE000".repeat(6400) + "\uF8FF`**overflow**`",
     // Tables, HR, fences, headings, blockquotes, lists, HTML entities
     "| 列一 | 列二 |\n| --- | :---: |\n| 值1 | **值2** |",
     "---\n***\n___\n正文",
@@ -1100,7 +1128,7 @@ test("Real Pion project_chats / project_chat (MdStore + markdown-v0.2.1) / proje
     },
   ]);
 
-  const { chats, chat, marksAll, marksFiltered } = bundleResp.ok;
+  const { chats, chat, marksAll, marksFiltered, marksBadgeOff, marksMuted } = bundleResp.ok;
 
   // 1. Validate REAL Pion JSON outputs through real `conform(TOPIC_SHAPES.*, payload)`!
   const chatsRes = conform(TOPIC_SHAPES.chats, chats);
@@ -1144,14 +1172,40 @@ test("Real Pion project_chats / project_chat (MdStore + markdown-v0.2.1) / proje
   });
   assert.equal(failKeyResp.ok, tsFailKey);
 
-  // 5. Verify `prefs` (`badgeKinds.done = false` + `failsGone` suppressing c-2) matches TS `badgeOf` AND filters `items`!
+  // 5. Verify `prefs` (`badgeKinds.done = false` + `failsGone` suppressing c-2) matches TS `badgeOf`; `items` keeps the
+  // unread all the same (what the badge counts is the app icon's number alone).
   const wsFilt = marksFiltered.workspaces["ws-demo"];
   assert.equal(wsFilt.alert, 2, "failsGone must suppress c-2 leaving only failed outbox #99 + #3");
   assert.equal(wsFilt.wait, 1);
   assert.equal(wsFilt.unread, 1);
-  assert.equal(wsFilt.items.some((it) => it.kind === "done"), false, "badgeKinds.done=false must filter done items out of items[] (marks.ts:277)");
+  assert.equal(wsFilt.items.some((it) => it.kind === "done"), true, "badgeKinds.done=false must not drop done items from items[] (marks.ts computeStationMark)");
   const expectedFilteredBadge = badgeOf({ badgeKinds: { on: true, wait: true, failed: true, done: false, message: true, services: true } }, new Counts(2, 1, 1), 0);
   assert.equal(wsFilt.badge, expectedFilteredBadge, "filtered badge must match TS marks.ts badgeOf");
+
+  // 5b. A plain card's answers ride with it for 待处理's row, as TS `quickOptions` makes them.
+  const card205 = wsAll.items.find((it) => it.session === "c-205");
+  const quick205 = quickOptions({ type: "options", options: [{ label: "Approve", recommended: true }, { label: "  Later ", detail: "  稍后再看：先等 CI 全绿再合并，避免主干变红😀 并通知值班同学和所有相关的人，这一段很长要截到六十个单位以内😀😀才放进行里 " }, { label: "" }] });
+  assert.deepEqual(card205?.options, quick205.labels);
+  assert.deepEqual(card205?.options, ["Later", "Approve"]);
+  // (an answer that says more of itself: each one's detail beside it, cut as TS cuts it, "" for one that says none)
+  assert.deepEqual(card205?.optionDetails, quick205.details);
+  assert.ok(card205?.optionDetails[0].length <= 60 && card205?.optionDetails[0].endsWith("…"));
+  assert.equal(card205?.optionDetails[1], "");
+
+  // 5c. A workspace turned off on the notifications page says so and adds nothing to the badge; the bell's count is
+  // what is failed and what waits (`marks.ts` `marks`, `workspaceMark` `actionCount`).
+  const wsMuted = marksMuted.workspaces["ws-demo"];
+  assert.equal(wsMuted.muted, true);
+  assert.equal(marksMuted.workspaces["ws-other"].muted, undefined);
+  assert.equal(wsMuted.actionCount, wsMuted.alert + (wsMuted.wait ?? 0));
+  assert.deepEqual(wsMuted.items, []);
+  assert.equal(marksMuted.badge, marksAll.badge - marksAll.workspaces["ws-demo"].badge);
+
+  // 6. The badge's kinds are the app icon's number alone: with its cards and failures off, 待处理 still lists every one.
+  const wsOff = marksBadgeOff.workspaces["ws-demo"];
+  const kindsOf = (items) => items.map((it) => it.kind).sort().join(",");
+  assert.equal(kindsOf(wsOff.items), kindsOf(wsAll.items), "badgeKinds.wait/failed=false must not drop cards or failures from items[]");
+  assert.equal(wsOff.badge, badgeOf({ badgeKinds: { on: true, wait: false, failed: false, done: true, message: true, services: true } }, new Counts(3, 1, 1), 0));
 });
 
 test("Real SQLite 3,000-row EXPLAIN QUERY PLAN: marks_view hits chat_marks partial index (ZERO SCAN chat)", () => {
@@ -1224,6 +1278,10 @@ test("A chat's agents (`build_chat_agent` → `chat_agent_shown`) match TS `view
     { key: "s-claude", runtime: "claude", model: "claude-opus-5-5", process: "running", pending: 1, runtimeSessionId: "r1", contextActions: ["compact", "clear"], lastTurn: { kind: "input", startedAt: 1795459990000, endedAt: null, outcome: null } },
     // an Antigravity agent keeping watch: its turn ended waiting on CI
     { key: "s-agy", runtime: "agy", model: "gemini-4-neon", process: "cold", pending: 0, watch: { names: ["CI"], since: 1, at: 2 }, lastTurn: { kind: "input", ending: "waiting", waitFor: "CI", waitSeconds: 600, startedAt: 5, endedAt: 100, outcome: "done" } },
+    // an Antigravity agent whose turn said it waits but has not ended: its context can be cleared (the station stops it first), not compacted
+    { key: "s-agy-open", runtime: "agy", model: "gemini-4-neon", process: "running", running: true, pending: 0, runtimeSessionId: "r3", contextActions: ["clear"], lastTurn: { kind: "input", declared: "waiting", waitSeconds: 600, startedAt: 5, endedAt: null, outcome: null } },
+    // the same, its turn's end not said at all
+    { key: "s-agy-open2", runtime: "agy", process: "running", running: true, pending: 0, runtimeSessionId: "r4", contextActions: ["clear"], lastTurn: { kind: "input", declared: "waiting", startedAt: 5 } },
     // the same waiting without a watch: its wait said
     { key: "s-wait", runtime: "claude", process: "cold", pending: 0, lastTurn: { kind: "input", ending: "waiting", waitFor: "CI", waitSeconds: 60, startedAt: 5, endedAt: 100, outcome: "done" } },
     // a DeepSeek agent whose turn failed on a model's own limit
@@ -1254,7 +1312,7 @@ test("A chat's agents (`build_chat_agent` → `chat_agent_shown`) match TS `view
     setCurrent(lang);
     const want = agents.map((raw) => {
       // (`views.ts` `agent(station, key, true)` of `#rowAgent`: the row's agent with the row's connect, no overview read)
-      const session = presentTs.session({ ...structuredClone(raw), connect: meta.connect });
+      const session = presentTs.session({ ...structuredClone(raw), connect: meta.connect }, NOW);
       const lastTurn = raw.lastTurn;
       const since = lastTurn && typeof lastTurn === "object" && (lastTurn.endedAt === undefined || lastTurn.endedAt === null) ? (lastTurn.startedAt ?? null) : null;
       // (`#chatOverviewFor`: the overview with the agent's profile alone)
@@ -1285,6 +1343,12 @@ test("A chat's agents (`build_chat_agent` → `chat_agent_shown`) match TS `view
     });
     setCurrent("zh");
     assert.deepEqual(chat.agents, want, `Pion's chat agents are TS's, field for field (${lang})`);
+    const open = chat.agents.find((a) => a.session.key === "s-agy-open").session;
+    assert.deepEqual([open.canCompact, open.canClear], [false, true], "a turn that said it waits and goes on can be cleared");
+    const open2 = chat.agents.find((a) => a.session.key === "s-agy-open2").session;
+    assert.equal(open2.canClear, true, "a turn with no end said is open too");
+    const busy = chat.agents.find((a) => a.session.key === "s-claude").session;
+    assert.deepEqual([busy.canCompact, busy.canClear], [false, false], "a turn at work cannot");
   }
 });
 
@@ -1478,8 +1542,8 @@ test("W24-v5 real Station chat-shared (mine:false, unread:false, mineOf+said) + 
   const result = await new Promise((resolve, reject) => {
     child.on("error", reject);
     child.stderr.on("data", (d) => reject(new Error(`driver stderr: ${d.toString()}`)));
-    child.stdout.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      buf += chunk;
       let nl;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -1625,8 +1689,8 @@ for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) tes
   const result = await new Promise((resolve, reject) => {
     child.on("error", reject);
     child.stderr.on("data", (d) => reject(new Error(`driver stderr: ${d.toString()}`)));
-    child.stdout.on("data", (chunk) => {
-      buf += chunk.toString("utf8");
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      buf += chunk;
       let nl;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -1637,8 +1701,8 @@ for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) tes
           const { op, args } = msg.sql_rpc;
           try {
             if (op === "seed_legacy_and_check_initial_7") {
-              // Pin c-partial to TS-written `made = 4` (no `$.unread` in json) to test exact `made = 4` preservation!
-              db.prepare("UPDATE chat SET made = 4 WHERE station = ? AND id = 'c-partial'").run(stAddr);
+              // Pin c-partial to TS-written `made = 5` (no `$.unread` in json) to test exact `made = 5` preservation!
+              db.prepare("UPDATE chat SET made = 5 WHERE station = ? AND id = 'c-partial'").run(stAddr);
               const legacyJson = JSON.stringify({
                 id: "c-legacy",
                 session: "c-legacy",
@@ -1653,7 +1717,7 @@ for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) tes
                 creator: { id: "u-alice", email: "alice@example.com" },
               });
               db.prepare(
-                "INSERT INTO chat (station, id, archived, ord, thread, session, last_active, unread, mine, running, tone, asks, desk, hidden, led, watched, json, made) VALUES (?, 'c-legacy', 0, 2.0, 7, 'c-legacy', ?, 1, 1, 0, 'done', 0, 0, 0, 0, 0, ?, 4)"
+                "INSERT INTO chat (station, id, archived, ord, thread, session, last_active, unread, mine, running, tone, asks, desk, hidden, led, watched, waiting, json, made) VALUES (?, 'c-legacy', 0, 2.0, 7, 'c-legacy', ?, 1, 1, 0, 'done', 0, 0, 0, 0, 0, 0, ?, 5)"
               ).run(stAddr, now - 1500, legacyJson);
               snapInitial7 = {
                 chat7: db.prepare(`SELECT unread, tone, made, json_type(json, '$.unread') AS jsonUnreadType FROM chat WHERE station = '${stAddr}' AND id = 'c-partial'`).get(),
@@ -1772,9 +1836,9 @@ for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) tes
   const out = result.ok;
 
   // 1. R5 P1-1 + R6 P2-1 + R6 P2-3 on real SQLite (`chat_unread` + `chat_tag_unread` indexes + `chat_tag_set` & `chat_made_set` triggers):
-  assert.equal(snapInitial7.chat7.made, 4, "TS-formatted row c-partial starts with made === 4");
+  assert.equal(snapInitial7.chat7.made, 5, "TS-formatted row c-partial starts with made === 5");
   assert.equal(snapInitial7.chat7.jsonUnreadType, null, "TS-formatted row c-partial starts with no $.unread in json");
-  assert.equal(snapInitial7.legacy7.made, 4, "legacy row c-legacy starts with made === 4");
+  assert.equal(snapInitial7.legacy7.made, 5, "legacy row c-legacy starts with made === 5");
   assert.equal(snapInitial7.legacy7.jsonUnreadType, "true", "legacy row c-legacy starts with $.unread === true in json");
   assert.ok(out.subUnread0.includes('"c-partial"') && out.subUnread0.includes('"c-legacy"'), "initial chats(unread:true) contains c-partial and c-legacy");
   assert.ok(out.subTag0.includes('"c-partial"') && out.subTag0.includes('"c-legacy"'), "initial chats(unread:true, tag:'ops') contains c-partial and c-legacy");
@@ -1782,7 +1846,7 @@ for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) tes
   assert.equal(snapAfterPartial7.th7.unread, 1, "R6 P2-1: partial read(5) on last=10, unread=1 preserves thread.unread === 1 (never inflated to 5!)");
   assert.equal(snapAfterPartial7.chat7.unread, 1, "partial read(5) keeps boolean chat.unread === 1");
   assert.equal(snapAfterPartial7.chat7.tone, "done", "partial read(5) keeps tone === 'done'");
-  assert.equal(snapAfterPartial7.chat7.made, 4, "partial read(5) keeps c-partial made === 4");
+  assert.equal(snapAfterPartial7.chat7.made, 5, "partial read(5) keeps c-partial made === 5");
   assert.equal(snapAfterPartial7.tag7.unread, 1, "partial read(5) keeps chat_tag.unread === 1");
   assert.equal(snapAfterPartial7.legacyTag7.unread, 1, "partial read(5) keeps legacy chat_tag.unread === 1");
   assert.equal(snapAfterPartial7.sm7?.v, "5", "partial read(5) writes shared_mark = '5'");
@@ -1796,8 +1860,8 @@ for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) tes
   const legacyTag7Final = db.prepare(`SELECT unread FROM chat_tag WHERE station = '${stAddr}' AND id = 'c-legacy' AND tag = 'ops'`).get();
   if (readEventFirst) {
     assert.deepEqual(afterReadEvent.map((row) => ({ ...row })), [
-      { id: "c-legacy", unread: 0, tone: null, made: -4 },
-      { id: "c-partial", unread: 0, tone: null, made: 4 },
+      { id: "c-legacy", unread: 0, tone: null, made: -5 },
+      { id: "c-partial", unread: 0, tone: null, made: 5 },
     ]);
   }
   if (summaryFirst) {
@@ -1812,12 +1876,12 @@ for (const readMode of ["PUT alone", "SSE before PUT", "authoritative GET"]) tes
   assert.equal(chat7Final.unread, 0, "full read(10) clears chat.unread to 0");
   assert.equal(chat7Final.tone, null, "full read(10) clears tone='done' to NULL");
   assert.equal(chat7Final.jsonUnreadType, null, "c-partial json still has no $.unread");
-  assert.equal(chat7Final.made, summaryFirst ? -4 : 4, "authoritative reconciliation keeps the normal row in the derived format");
+  assert.equal(chat7Final.made, summaryFirst ? -5 : 5, "authoritative reconciliation keeps the normal row in the derived format");
   assert.equal(tag7Final.unread, 0, "chat_tag_set trigger clears chat_tag.unread to 0 on full read(10)");
   assert.equal(legacy7Final.unread, 0, "full read(10) clears legacy row unread to 0");
   assert.equal(legacy7Final.tone, null, "full read(10) clears legacy row tone='done' to NULL");
   assert.equal(legacy7Final.jsonUnreadType, null, "R6 P2-3: full read(10) strips $.unread from legacy row json");
-  assert.equal(legacy7Final.made, -4, "R6 P2-3: legacy row flips made 4 -> -4 (never null)");
+  assert.equal(legacy7Final.made, -5, "R6 P2-3: legacy row flips made 5 -> -5 (never null)");
   assert.equal(legacyTag7Final.unread, 0, "chat_tag_set trigger clears legacy chat_tag.unread to 0");
   assert.ok(!out.subUnreadAfter10.includes('"c-partial"') && !out.subUnreadAfter10.includes('"c-legacy"'), "chats(unread:true) removes both rows after full read(10)");
   assert.ok(!out.subTagAfter10.includes('"c-partial"') && !out.subTagAfter10.includes('"c-legacy"'), "chats(unread:true, tag:'ops') removes both rows after full read(10)");

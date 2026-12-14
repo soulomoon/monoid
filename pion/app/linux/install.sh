@@ -13,6 +13,10 @@
 # where GStreamer is, its base and good plugins with a decoder of H.264, which most phones' videos are (gst-libav's or
 # openh264's); one it cannot play the app says so of.
 set -e
+clear_quarantine_flag=
+for arg in "$@"; do
+  [ "$arg" = "--clear-quarantine" ] && clear_quarantine_flag="--clear-quarantine"
+done
 from=$(cd "$(dirname "$0")" && pwd)
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 id=fail.still.mbui
@@ -28,11 +32,12 @@ case "$build" in
 esac
 [ -x "$from/stillfail-updater" ] || { echo "install.sh: missing stillfail-updater in $from" >&2; exit 1; }
 # Which core the archive's app runs (its CORE, beta.sh linux's; none: ts, as every archive from before): the Hermes
-# core's with its core.hbc, or the Pion core's (STILLFAIL_CORE=pion) with none, either refused otherwise.
+# core's with its core.hbc (ts, or dual, which carries both cores), or the Pion core's (STILLFAIL_CORE=pion) with none,
+# either refused otherwise.
 core=ts
 [ ! -f "$from/CORE" ] || core=$(tr -d ' \t\r\n' < "$from/CORE")
 case "$core" in
-  ts) [ -f "$from/core.hbc" ] || { echo "install.sh: missing core.hbc in $from" >&2; exit 1; }; hbc="$from/core.hbc" ;;
+  ts | dual) [ -f "$from/core.hbc" ] || { echo "install.sh: missing core.hbc in $from" >&2; exit 1; }; hbc="$from/core.hbc" ;;
   pion) [ ! -e "$from/core.hbc" ] || { echo "install.sh: core.hbc in $from, whose app runs the Pion core" >&2; exit 1; }; hbc= ;;
   *) echo "install.sh: invalid CORE '$core'" >&2; exit 1 ;;
 esac
@@ -152,10 +157,10 @@ fi
 if [ "$slot_identical" = 1 ]; then
   rm -rf "$slot_stage"
   # shellcheck disable=SC2086
-  "$from/stillfail-updater" stage-slot --root "$root" --state-dir "$state_dir" --build "$build" $prev_build_args --exe stillfail
+  "$from/stillfail-updater" stage-slot --root "$root" --state-dir "$state_dir" --build "$build" $prev_build_args --exe stillfail $clear_quarantine_flag
 else
   # shellcheck disable=SC2086
-  if ! "$from/stillfail-updater" stage-slot --root "$root" --state-dir "$state_dir" --build "$build" $prev_build_args --promote-from "$slot_stage" --exe stillfail; then
+  if ! "$from/stillfail-updater" stage-slot --root "$root" --state-dir "$state_dir" --build "$build" $prev_build_args --promote-from "$slot_stage" --exe stillfail $clear_quarantine_flag; then
     rm -rf "$slot_stage"
     exit 1
   fi

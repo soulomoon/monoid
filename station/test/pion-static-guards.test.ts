@@ -3,6 +3,10 @@
 // - raw transaction SQL (`BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`/`RELEASE`) anywhere in a SQLite-linked package but
 //   `sql_db.pion` (and the `sqlite_ffi` smoke helper);
 // - blocking shell operations and raw `host_shim` wait/call in `front`, `readops_*`, `reader_*` and `sessions_*`.
+// - SQL reading `sqlite_master` itself in any Pion station package but `sql_db` (`pion/station/packages`,
+//   `pion/station-main/packages`, `pion/station-host`): they ask `sql_db`'s `has_schema`/`sqlite_master_sql`, kept by
+//   the connection across reads while the schema cookie stays (`sql_db/src/schema.pion`); those reading it before only
+//   fall (`SCHEMA_READS_ALLOWED`).
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -110,6 +114,7 @@ function extractPionStringExprs(source: string): PionStringExpr[] {
               }
               if (depth === 0 && (ch === "+" || ch === "," || ch === ";" || ch === "\n")) break;
               if (ch === '"') { readStringLiteral(); continue; }
+              if (ch === "\n") line++;
               i++;
             }
             combined += " __expr__ ";
@@ -742,4 +747,83 @@ test("pion-sqlite-tx-scanner catches concatenated, interpolated and identifier t
   } finally {
     rmSync(mutDir, { recursive: true, force: true });
   }
+});
+
+// ── Station packages ask sql_db's kept schema, never read `sqlite_master` themselves: a scan of it each question was
+// most of a small read ──
+
+function findSchemaTableReads(source: string): { line: number; fn: string; sql: string }[] {
+  const lines = source.split("\n");
+  return extractPionStringExprs(source)
+    .filter((e) => /\bsqlite_(master|schema|temp_master|temp_schema)\b/i.test(e.value))
+    .map((e) => {
+      let fn = "(top level)";
+      for (let at = e.line - 1; at >= 0; at--) {
+        const m = /^\s*(?:pub\s+)?fn\s+([A-Za-z_][\w:]*)/.exec(lines[at] ?? "");
+        if (m) { fn = m[1]!; break; }
+      }
+      return { line: e.line, fn, sql: e.value.slice(0, 120) };
+    });
+}
+
+// The reads of `sqlite_master` there were when the guard came, by file and the fn each is in, and where it runs:
+// `actor` on an actor as it handles a message (host_sessions' sessions actor, host_devices', host_vault's), `builder` in
+// a background builder's or upkeep's step, `open` as a store or index is opened, installed or migrated. None answers a
+// read someone waits for (a reader's request, a search, a vault lookup): those ask the kept schema. This list only
+// falls: move a read to `Db::has_schema`/`sqlite_master_sql` and drop its entry; add none.
+const SCHEMA_READS_ALLOWED: Record<string, [fn: string, where: "actor" | "builder" | "open"][]> = {
+  "pion/station/packages/builders_core/src/usage_retire.pion": [["usage_retire_drop_step", "builder"], ["usage_retire_drop_step", "builder"]],
+  "pion/station/packages/builders_usage/src/usage_cache_sql.pion": [["(top level)", "builder"]],
+  "pion/station-main/packages/station_store/src/card_scan_guard.pion": [["triggers_valid", "open"]],
+  "pion/station-main/packages/station_store/src/schema.pion": [["init_schema", "open"], ["ensure_restore_target_schema", "open"], ["ensure_restore_target_schema", "open"]],
+  "pion/station-main/packages/station_store/src/usage_compact.pion": [["install_compact_usage", "open"], ["stop_usage_indexes", "open"], ["stop_usage_indexes", "open"]],
+  "pion/station-host/host_devices/src/phone_card_outbox.pion": [["table_exists_in_tx", "actor"]],
+  "pion/station-host/host_devices/src/store.pion": [["DevicesStore::init_schema", "open"]],
+  "pion/station-host/host_sessions/src/usage_maintenance.pion": [["usage_maint_install_all", "open"], ["has_retired_usage_tables", "open"]],
+  "pion/station-host/host_vault/src/schema.pion": [["schema_installed", "open"], ["has_legacy_lookup_triggers", "open"]],
+};
+
+/// Every Pion station package's production source but sql_db's (which keeps the schema) and tests.
+function stationPionSources(): string[] {
+  const out: string[] = [];
+  for (const root of ["pion/station/packages", "pion/station-main/packages", "pion/station-host"]) {
+    for (const full of walkPionFiles(join(REPO_ROOT, root))) {
+      const rel = relative(REPO_ROOT, full).replace(/\\/g, "/");
+      if (rel.startsWith("pion/station/packages/sql_db/")) continue;
+      if (rel.endsWith("_test.pion") || /\/tests?\//.test(rel)) continue;
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+test("Static guard: station packages ask sql_db's kept schema, never read sqlite_master themselves", () => {
+  assert.equal(findSchemaTableReads('let _ = db.all("SELECT 1 FROM sqlite_master WHERE name = ?", [n])').length, 1);
+  assert.equal(findSchemaTableReads('let _ = db.all("SELECT name FROM " +\n  "sqlite_schema WHERE type=\'index\'", [])').length, 1);
+  assert.equal(findSchemaTableReads('let _ = db.all("select sql from SQLITE_MASTER", [])').length, 1);
+  assert.equal(findSchemaTableReads('let _ = db.sqlite_master_sql("table", "threads")').length, 0, "the kept probe's name is no read");
+  assert.equal(findSchemaTableReads('// SELECT sql FROM sqlite_master\nlet x = 1').length, 0, "a comment is no read");
+  assert.equal(findSchemaTableReads('pub fn a() {\n  1\n}\nfn Db::b() {\n  db.first("SELECT 1 FROM sqlite_master", [])\n}')[0]!.fn, "Db::b");
+  const across = findSchemaTableReads('fn a() {\n  let _ = "SELECT " + f(\n    1,\n  ) + " FROM t"\n}\nfn b() {\n  db.first("SELECT 1 FROM sqlite_master", [])\n}');
+  assert.deepStrictEqual([across[0]!.line, across[0]!.fn], [7, "b"], "lines inside a folded `+ expr(...)` are counted");
+  const sources = stationPionSources();
+  assert.ok(sources.some((f) => f.startsWith("pion/station/packages/readops_core/")), "readops guarded");
+  assert.ok(sources.some((f) => f.startsWith("pion/station-host/host_sessions/src/")), "station-host guarded");
+  assert.ok(!sources.some((f) => f.startsWith("pion/station/packages/sql_db/")), "sql_db keeps the schema");
+  const seen = new Set<string>();
+  for (const rel of sources) {
+    const found = findSchemaTableReads(readFileSync(join(REPO_ROOT, rel), "utf8"));
+    if (found.length === 0) continue;
+    seen.add(rel);
+    const allowed = (SCHEMA_READS_ALLOWED[rel] ?? []).map(([fn]) => fn);
+    const left = [...allowed];
+    for (const r of found) {
+      const at = left.indexOf(r.fn);
+      assert.ok(at >= 0, `sqlite_master read in ${rel}:${r.line} (${r.fn}): ask Db::has_schema or sqlite_master_sql — ${r.sql}`);
+      left.splice(at, 1);
+    }
+    assert.deepStrictEqual(left, [], `${rel} reads sqlite_master less now: drop ${left.join(", ")} from SCHEMA_READS_ALLOWED`);
+  }
+  const gone = Object.keys(SCHEMA_READS_ALLOWED).filter((f) => !seen.has(f));
+  assert.deepStrictEqual(gone, [], "no longer read sqlite_master: drop them from SCHEMA_READS_ALLOWED");
 });

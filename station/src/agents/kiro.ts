@@ -320,7 +320,7 @@ export function kiroOption(configOptions: Json, category: string): Json | null {
 }
 
 /// The choices of a select option, those of its groups too.
-function choices(option: Json): Json[] {
+export function kiroChoices(option: Json): Json[] {
   const listed: Json[] = Array.isArray(option?.options) ? option.options : [];
   return listed.flatMap((o) => (Array.isArray(o?.options) ? o.options : [o])).filter((o) => typeof o?.value === "string" && o.value !== "");
 }
@@ -334,7 +334,7 @@ export function kiroOptionCatalog(configOptions: Json): KiroCatalog | null {
   if (typeof option.currentValue === "string" && option.currentValue !== "") models.add(option.currentValue);
   const efforts: Record<string, string[]> = {};
   const defaults: Record<string, string> = {};
-  for (const choice of choices(option)) {
+  for (const choice of kiroChoices(option)) {
     const model: string = choice.value;
     models.add(model);
     const meta = choice._meta?.kiro;
@@ -592,7 +592,7 @@ export class KiroSession extends AcpSession {
     if (typeof current !== "string" || current === "") return;
     this.currentModelId = current;
     const thought = kiroOption(configOptions, "thought_level");
-    this.levels[current] = thought === null ? [] : kiroLevels(choices(thought).map((o) => o.value));
+    this.levels[current] = thought === null ? [] : kiroLevels(kiroChoices(thought).map((o) => o.value));
   }
 
   /// Its config options are read here beside what the protocol's own reading makes of the line: in any answer, and in
@@ -665,7 +665,7 @@ export class KiroSession extends AcpSession {
       const thought = kiroOption(this.configOptions, "thought_level");
       const level = effort ?? this.defaults[model];
       if (thought === null || level === undefined || thought.currentValue === level) return;
-      if (!choices(thought).some((o) => o.value === level)) return;
+      if (!kiroChoices(thought).some((o) => o.value === level)) return;
       await this.request(`config:${uuid()}`, "session/set_config_option", { sessionId, configId: thought.id, value: level });
       return;
     }

@@ -465,7 +465,7 @@ test "wave_b5a: After catch-up page warms 50 locally held replies using local lo
     ]))
   }
   let body = base_codec::json_obj([("last", base_codec::json_int(1000)), ("entries", base_codec::json_arr(entries))])
-  let _ = core.history_apply("ws/st", HistoryRead::Entries(7, path), 200, body)
+  let _ = core.history_apply("ws/st", HistoryRead::Entries(7, read), 200, body)
   b5a_must(sim.entry_count("ws/st", 7) == 51, "after page stored")
   b5a_must(core.md_ahead.remaining() == 50, "catch-up page must queue all 50 newly held replies, got " + core.md_ahead.remaining().to_string())
   b5a_must(rt.next_due().is_none(), "enqueuing leaves zero live timers")
@@ -498,10 +498,10 @@ test "wave_b5a: ranged history page from=/before= outside both windows skips log
   }
   let body = base_codec::json_obj([("last", base_codec::json_int(1000)), ("entries", base_codec::json_arr(entries))])
   let start = sim.ran.length()
-  let _ = core.history_apply("ws/st", HistoryRead::Entries(7, path), 200, body)
+  let _ = core.history_apply("ws/st", HistoryRead::Entries(7, read), 200, body)
   b5a_must(sim.entry_count("ws/st", 7) == 100, "page was stored")
   for i in start..<sim.ran.length() {
-    b5a_must(!sim.ran[i].contains("SELECT count(*), coalesce(max(n), 0) FROM entry"), "ranged page must not run log_span SQL")
+    b5a_must(!(sim.ran[i].starts_with("SELECT count(*), ") && sim.ran[i].contains("FROM entry WHERE")), "ranged page must not run log_span SQL")
     b5a_must(!sim.ran[i].contains("SELECT n, json FROM entry WHERE station = ? AND thread = ? AND n BETWEEN"), "ranged page outside windows must not reload Markdown candidates")
   }
   b5a_must(core.md_ahead.remaining() == 0, "no unrelated Markdown queued")
@@ -678,9 +678,9 @@ test "wave_b5a: history_apply_entries_group batches multiple threads in 1 tx and
   }
   let from = sim.ran.length()
   let _ = core.history_apply_entries_group("ws/st", [
-    (11, "/threads/11/entries?limit=50", make_body(11)),
-    (12, "/threads/12/entries?limit=50", make_body(12)),
-    (13, "/threads/13/entries?limit=50", make_body(13)),
+    (11, TRead::Latest, make_body(11)),
+    (12, TRead::Latest, make_body(12)),
+    (13, TRead::Latest, make_body(13)),
   ], true)
   let mut begins = 0
   for i in from..<sim.ran.length() {
@@ -706,19 +706,21 @@ test "wave_b5a: put_threads_listed skips unchanged rows and still unlists remove
       }
       let stmt = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(s)) => s; _ => "" }
       let ps = match base_codec::json_get(args, "params") { Some(base_codec::Json::Arr(xs)) => xs; _ => [] }
-      if op == "sql.all" && stmt == "SELECT id, last, read, unread, json FROM thread WHERE station = ? AND listed = 1" {
+      if op == "sql.all" && stmt == SQL_THREAD_LIST_SLICE {
         return shell::AskResult::Ok(base_codec::json_arr([
           base_codec::json_arr([
             base_codec::json_int(1), base_codec::json_int(5),
-            base_codec::json_int(5), base_codec::json_int(0), base_codec::json_str(thread_json),
-          ]),
-          base_codec::json_arr([
-            base_codec::json_int(2), base_codec::json_int(1),
-            base_codec::json_int(0), base_codec::json_int(1), base_codec::json_str("{\"id\":2}"),
+            base_codec::json_int(5), base_codec::json_int(0), base_codec::json_str(thread_json), base_codec::json_int(1),
           ]),
         ]))
       }
-      if op == "sql.run" && stmt == sql_thread_upsert() {
+      if op == "sql.all" && stmt == "SELECT id FROM thread WHERE station = ? AND listed = 1" {
+        return shell::AskResult::Ok(base_codec::json_arr([
+          base_codec::json_arr([base_codec::json_int(1)]),
+          base_codec::json_arr([base_codec::json_int(2)]),
+        ]))
+      }
+      if op == "sql.run" && sql_is_thread_put(stmt) {
         upserts[0] += 1
         return shell::AskResult::Ok(base_codec::json_obj([("changes", base_codec::json_int(1))]))
       }
@@ -783,9 +785,53 @@ test "wave_b5a: md_warmed counts distinct threads so continuation pages keep war
     ])
   }
   // Already-warmed thread 1 still warms continuation pages even at budget.
-  let _ = core.history_apply("ws/st", HistoryRead::Entries(1, "/threads/1/entries?after=1&limit=50"), 200, make_page(1, 2), idle=false)
+  let _ = core.history_apply("ws/st", HistoryRead::Entries(1, TRead::After(1)), 200, make_page(1, 2), idle=false)
   b5a_must(core.md_ahead.remaining() == 1, "continuation page of already-warmed thread must still warm")
   // New unopened thread 99 beyond PRIORITY_THREADS does not warm.
-  let _ = core.history_apply("ws/st", HistoryRead::Entries(99, "/threads/99/entries?limit=50"), 200, make_page(99, 1), idle=false)
+  let _ = core.history_apply("ws/st", HistoryRead::Entries(99, TRead::Latest), 200, make_page(99, 1), idle=false)
   b5a_must(core.md_ahead.remaining() == 1, "new thread beyond PRIORITY_THREADS budget must not warm")
+}
+
+test "MdAhead gives way to the app before each item and reads at most MD_STEP_CHARS a step, a longer item alone" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let db = b5a_open_db(sim_db)
+  let core = ClientCore::new("ws", "ws/st", rt, db, SimStation::new(rt).transport(), fn() -> Unit {})
+  let text_of = fn(i : Int, units : Int) -> String {
+    let sb = StringBuilder::new()
+    sb.write_string("reply " + i.to_string() + " ")
+    while sb.length() < units { sb.write_string("x") }
+    sb.to_string()
+  }
+  // (eight of 600 units, then one of 5,000, then two of 100)
+  let texts : Array[String] = []
+  for i in 0..<8 { texts.push(text_of(i, 600)) }
+  texts.push(text_of(8, 5000))
+  texts.push(text_of(9, 100))
+  texts.push(text_of(10, 100))
+  for t in texts {
+    core.md_ahead.queue.push(MdAheadItem::{ station: "ws/st", of_: "t:1", text: t, key: store::md_key(t) })
+  }
+  let read = fn() -> Int64 { core.md_fresh_chars() }
+  // The app waits: nothing is read, the queue as it was.
+  let r0 = read()
+  b5a_must(core.md_ahead_step(yield_now=fn() { true }), "items remain while the app waits")
+  b5a_must(core.md_ahead.remaining() == 11 && read() == r0, "none read while the app waits")
+  // The app's message comes after the first: one item, then it gives way.
+  let asked = [0]
+  b5a_must(core.md_ahead_step(yield_now=fn() { asked[0] += 1; asked[0] > 1 }), "more remain")
+  b5a_must(core.md_ahead.remaining() == 10 && read() - r0 == 600L, "one item read before giving way")
+  // Free: as many as fit in MD_STEP_CHARS (three of 600 more), never the next past it.
+  let r1 = read()
+  b5a_must(core.md_ahead_step(), "more remain")
+  b5a_must(core.md_ahead.remaining() == 7 && read() - r1 == 1800L, "three items, 1,800 units: " + (read() - r1).to_string())
+  b5a_must(read() - r1 <= MD_STEP_CHARS.to_int64(), "a step reads at most MD_STEP_CHARS")
+  // (four of 600 left: three, then one; the long one is a step's first and read whole alone)
+  let _ = core.md_ahead_step()
+  let _ = core.md_ahead_step()
+  b5a_must(core.md_ahead.remaining() == 3, "the 600s done: " + core.md_ahead.remaining().to_string())
+  let r2 = read()
+  b5a_must(core.md_ahead_step(), "more remain after the long one")
+  b5a_must(read() - r2 == 5000L && core.md_ahead.remaining() == 2, "the long one read whole, alone")
+  b5a_must(!core.md_ahead_step() && core.md_ahead.remaining() == 0, "the short ones together, the queue done")
 }

@@ -2,6 +2,7 @@
 // durable stdout. Terminal bytes are private to the PTY, and chat replies use the session's usual MCP server.
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { request as httpRequest } from "node:http";
 import { createConnection, createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -37,7 +38,23 @@ async function notify(event) {
 
 // This station's MCP is stateless HTTP JSON-RPC. Give Claude the same responses over stdio so the
 // first paste can wait until Claude itself has received the list, including its per-tool loading hints.
+function mcpPost(url, body, signal) {
+  // Use a direct HTTP request, independent of proxy-related process settings, and never follow redirects.
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(url, {
+      method: "POST", agent: false, signal,
+      headers: { "content-type": "application/json", authorization: "Bearer " + process.env.STILLFAIL_MCP_TOKEN },
+    }, resolve);
+    req.once("error", reject);
+    req.end(body);
+  });
+}
+
 async function serveMcp(url) {
+  const authority = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?(?=[/?#]|$)/i.exec(url ?? "");
+  if (!authority || /[\\\s]/.test(url) || (authority[2] && (Number(authority[2]) < 1 || Number(authority[2]) > 65535))) {
+    throw new Error("mcp requires a loopback HTTP URL");
+  }
   const calls = new Map();
   const input = createInterface({ input: process.stdin });
   input.once("close", () => { for (const call of calls.values()) call.abort(); });
@@ -49,14 +66,15 @@ async function serveMcp(url) {
     if (expectsReply) calls.set(request.id, call);
     let listed = false;
     try {
-      const reply = await fetch(url, {
-        method: "POST", redirect: "error", signal: call.signal,
-        headers: { "content-type": "application/json", authorization: "Bearer " + process.env.STILLFAIL_MCP_TOKEN },
-        body: line,
-      });
-      if (!reply.ok) throw new Error("Station MCP returned HTTP " + reply.status);
-      if (!expectsReply) { await reply.arrayBuffer(); return; }
-      const result = await reply.json();
+      const reply = await mcpPost(url, line, call.signal);
+      if (reply.statusCode < 200 || reply.statusCode >= 300) {
+        reply.resume();
+        throw new Error("Station MCP returned HTTP " + reply.statusCode);
+      }
+      if (!expectsReply) { for await (const _ of reply) {} return; }
+      const chunks = [];
+      for await (const chunk of reply) chunks.push(chunk);
+      const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       await new Promise((resolve, reject) => process.stdout.write(JSON.stringify(result) + "\n", err => err ? reject(err) : resolve()));
       listed = request.method === "tools/list" && Array.isArray(result.result?.tools) && !result.result.nextCursor;
     } catch (error) {
@@ -64,7 +82,7 @@ async function serveMcp(url) {
     } finally {
       if (expectsReply) calls.delete(request.id);
     }
-    if (listed) await notify({ key: process.env.STILLFAIL_TUI_KEY, event: "ToolsListed" });
+    if (listed && process.env.STILLFAIL_TUI_PORT) await notify({ key: process.env.STILLFAIL_TUI_KEY, event: "ToolsListed" });
   }
 
   for await (const line of input) {

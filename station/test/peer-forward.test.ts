@@ -12,7 +12,7 @@ import { Effect, Scope, type Clock } from "effect";
 import { TestClock } from "effect/testing";
 import WebSocket, { WebSocketServer } from "ws";
 import { Cloud } from "../src/cloud/state.ts";
-import { Forwards, IDLE_MS, type JobState, pipeTcp, reachLocal } from "../src/mesh/peer-forward.ts";
+import { type DeviceTarget, Forwards, IDLE_MS, type JobState, pipeTcp, reachLocal } from "../src/mesh/peer-forward.ts";
 import { type HereLocal, PEER_HTTP_ALPN, PeerHttp, peerNamed, rigAllowed, serveHttp } from "../src/mesh/peer-http.ts";
 import { PEER_ALPN } from "../src/mesh/peer.ts";
 import type { Endpoint, Stream } from "../src/mesh/native.ts";
@@ -590,6 +590,24 @@ test("peer_forward: opens, lists and closes; an explicit local port taken is ref
     await assert.rejects(s.tool.run("chat-1", { close: Number(other.local.split(":")[1]) }), /no forward of this session/);
     await assert.rejects(s.tool.run("chat-1", { station: "old", port: 5432 }), /needs an update/);
     assert.equal(await s.tool.run("chat-1", { close: port }), `Closed 127.0.0.1:${port} (to Studio:${port}).`);
+
+    // Reverse index checks: duplicate target dedup, device forwards, and narrow closeDevice combinations.
+    const dev1: DeviceTarget = { id: "dev-1", name: "Phone 1", here: async () => { throw new Error("unused"); }, admit: null };
+    const dev2: DeviceTarget = { id: "dev-2", name: "Phone 2", here: async () => { throw new Error("unused"); }, admit: null };
+    const d1 = await s.forwards.openDevice("chat-1", "self", dev1, true);
+    const d1Dup = await s.forwards.openDevice("chat-1", "self", dev1, true);
+    assert.equal(d1Dup.local, d1.local);
+    assert.equal(d1Dup.note, "already forwarded");
+    await s.forwards.openDevice("chat-2", "self", dev1, true);
+    await s.forwards.openDevice("chat-2", "self", dev2, true);
+    assert.equal(s.forwards.devicePort("chat-1", "dev-1"), Number(d1.local.split(":")[1]));
+    s.forwards.closeDevice("chat-1", "dev-1", "revoked");
+    assert.equal(s.forwards.devicePort("chat-1", "dev-1"), null);
+    assert.notEqual(s.forwards.devicePort("chat-2", "dev-1"), null);
+    s.forwards.closeDevice("chat-2", null, "session device grant ended");
+    assert.equal(s.forwards.devicePort("chat-2", "dev-1"), null);
+    assert.equal(s.forwards.devicePort("chat-2", "dev-2"), null);
+    assert.equal(s.forwards.count("chat-2"), 1);
   } finally {
     service.close();
     await s.close();

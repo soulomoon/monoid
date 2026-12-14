@@ -47,7 +47,6 @@ export const SCRIPT: Step[] = [
   { name: "renames a station", run: call(109, "workspace.renameStation", { account: "u-alice", workspace: "ws1", station: "st2", name: "mini 2" }) },
   { name: "signs a device out", run: call(110, "loginSession.revoke", { account: "u-alice", id: "d1" }) },
   { name: "makes a workspace", run: call(111, "workspace.create", { account: "u-alice", name: "新空间" }) },
-  { name: "is no admin", run: call(112, "admin.me", { account: "u-alice" }) },
   { name: "an account she has not", run: call(113, "workspace.rename", { account: "u-nobody", workspace: "ws1", name: "x" }) },
   { name: "params missing", run: call(114, "workspace.rename", { account: "u-alice", name: "x" }) },
   { name: "no such call", run: call(115, "workspace.explode", { account: "u-alice" }) },

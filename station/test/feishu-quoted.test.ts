@@ -147,6 +147,49 @@ test("quoted: the bot's own message quoted brings nothing: the agent has its ans
   }
 });
 
+test("quoted: another bot's message quoted comes as a blockquote", async () => {
+  const r = await quotedRig();
+  try {
+    r.fake.answer("GET /open-apis/im/v1/messages/om_peer9", {
+      code: 0,
+      data: {
+        items: [
+          {
+            message_id: "om_peer9",
+            chat_id: "oc_g",
+            create_time: "1700000000000",
+            msg_type: "text",
+            body: { content: JSON.stringify({ text: "CFT 机器人回复" }) },
+            sender: { id: "cli_peer", id_type: "app_id", sender_type: "app" },
+          },
+        ],
+      },
+    });
+    await r.say({ id: "om_q", text: "接着这个看", at: true, parent: "om_peer9" });
+    assert.deepEqual(r.said("om_q").map((m) => [m.text, m.attachments.length]), [["> CFT 机器人回复\n\n@Codex 机器人 接着这个看", 0]]);
+  } finally {
+    await r.close();
+  }
+});
+
+test("quoted: a message the OpenAPI says a \"bot\" sent: a peer's quoted, this bot's own not", async () => {
+  const r = await quotedRig();
+  const item = (id: string, sender: string, said: string) => ({
+    code: 0,
+    data: { items: [{ message_id: id, chat_id: "oc_g", create_time: "1700000000000", msg_type: "text", body: { content: JSON.stringify({ text: said }) }, sender: { id: sender, id_type: "open_id", sender_type: "bot" } }] },
+  });
+  try {
+    r.fake.answer("GET /open-apis/im/v1/messages/om_peer_bot", item("om_peer_bot", "ou_peer", "另一个机器人说"));
+    r.fake.answer("GET /open-apis/im/v1/messages/om_own_bot", item("om_own_bot", "ou_bot", "自己说过"));
+    await r.say({ id: "om_q", text: "接着", at: true, parent: "om_peer_bot" });
+    await r.say({ id: "om_r", text: "这个呢", at: true, parent: "om_own_bot" });
+    // Both in one conversation: the second reply, quoting this bot's own, comes without a blockquote.
+    assert.deepEqual(r.said("om_q").map((m) => m.text), ["> 另一个机器人说\n\n@Codex 机器人 接着", "@Codex 机器人 这个呢"]);
+  } finally {
+    await r.close();
+  }
+});
+
 test("quoted: a quoted message that cannot be read leaves the reply as it is, still kept, its session begun", async () => {
   const r = await quotedRig();
   try {

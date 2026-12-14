@@ -42,6 +42,8 @@ export type WorkloadSource = {
   name: string;
   online: boolean;
   value: Value | undefined;
+  /// The window kept nearest the one shown, while that one is read (views.ts): shown, and still reading.
+  stale?: boolean;
 };
 
 const two = (n: number): string => String(n).padStart(2, "0");
@@ -309,7 +311,8 @@ function parseStation(s: WorkloadSource): ParsedStation {
     source: s,
     reported: true,
     unsupported: false,
-    waiting: false,
+    // (shown while its window is read, where it is: one offline shows it as it was, reading nothing)
+    waiting: s.stale === true && s.online,
     asOf: asOfRaw !== null ? Math.round(asOfRaw) : null,
     standingCount: nonNegInt(get(ok, "standingCount")),
     hostSince: hostSinceRaw !== null && hostSinceRaw > 0 ? Math.round(hostSinceRaw) : null,

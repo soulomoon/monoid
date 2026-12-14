@@ -46,19 +46,25 @@ function fixture(path = ":memory:", count = 120) {
     onRead: (run: () => void) => { onRead = run; }, prior };
 }
 
-test("asking for an early plain listing need not read all the owner's later items", async () => {
+test("asking for an early plain listing by exact id need not read all the owner's later items, and ambiguous names refuse", async () => {
   const f = fixture();
   try {
+    // Exact item id early-stops in the 32-row prefix.
     f.reset();
-    await f.secrets.ask("s", { item: "  tärget  ", reason: "test" });
+    await f.secrets.ask("s", { item: "  i001  ", reason: "test" });
     assert.equal(f.requested.at(-1)?.item, "i001");
     assert.ok(f.count() <= 40, `read ${f.count()} item bodies`);
 
-    // A name before an exact item id wins, just as in the full ordered list.
+    // Exact item id wins over another item whose name equals that id (disambiguating `pass the item id instead`).
     f.reset();
     await f.secrets.ask("s", { item: "I100", reason: "test" });
-    assert.equal(f.requested.at(-1)?.item, "i002");
-    assert.ok(f.count() <= 40, `read ${f.count()} item bodies`);
+    assert.equal(f.requested.at(-1)?.item, "i100");
+
+    // Duplicate local names (`i001` and `i003` both named "TÄRGET") are refused with both item ids.
+    await assert.rejects(
+      f.secrets.ask("s", { item: "  tärget  ", reason: "test" }),
+      (err: any) => /Multiple secrets named "TÄRGET"/.test(err.message) && err.message.includes("i001") && err.message.includes("i003"),
+    );
   } finally { f.prior.resolve(); await f.secrets.close(); f.db.close(); }
 });
 
@@ -98,32 +104,36 @@ test("a prefix and its remaining items share a snapshot when another connection 
     f.onRead(() => { other.prepare("UPDATE vault_plain SET body=? WHERE ws=? AND id=?").run(JSON.stringify(item), "w", "i004"); });
     await f.secrets.ask("s", { item: "fresh name", reason: "test" });
     assert.equal(f.requested.at(-1)?.item, "i050");
-    await f.secrets.ask("s", { item: "fresh name", reason: "test" });
-    assert.equal(f.requested.at(-1)?.item, "i004");
+    await assert.rejects(
+      f.secrets.ask("s", { item: "fresh name", reason: "test" }),
+      (err: any) => /Multiple secrets named "fresh name"/.test(err.message) && err.message.includes("i004") && err.message.includes("i050"),
+    );
   } finally {
     f.prior.resolve(); await f.secrets.close(); other.close(); f.db.close(); rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("a listing search releases its snapshot on success and on an unreadable prefix", async () => {
+test("a listing search releases its snapshot on success, on ambiguous refusal, and on an unreadable prefix", async () => {
   const f = fixture();
   try {
     f.db.exec("BEGIN");
-    await f.secrets.ask("s", { item: "tärget", reason: "test" });
+    await f.secrets.ask("s", { item: "i001", reason: "test" });
+    assert.equal(f.db.isTransaction, true);
+    await assert.rejects(f.secrets.ask("s", { item: "tärget", reason: "test" }), /Multiple secrets named/);
     assert.equal(f.db.isTransaction, true);
     f.db.prepare("UPDATE vault_plain SET body=? WHERE ws=? AND id=?").run("{broken", "w", "i000");
-    await assert.rejects(f.secrets.ask("s", { item: "tärget", reason: "test" }), SyntaxError);
+    await assert.rejects(f.secrets.ask("s", { item: "i001", reason: "test" }), SyntaxError);
     assert.equal(f.db.isTransaction, true);
     f.db.exec("ROLLBACK");
     assert.equal(f.db.prepare("SELECT count(*) AS n FROM vault_requests").get()?.n, 0);
   } finally { f.prior.resolve(); await f.secrets.close(); f.db.close(); }
 });
 
-test("an unreadable later item does not prevent asking for an earlier listed item", async () => {
+test("an unreadable later item does not prevent asking for an earlier listed item by exact id", async () => {
   const f = fixture();
   try {
     f.db.prepare("UPDATE vault_plain SET body=? WHERE ws=? AND id=?").run("{broken", "w", "i119");
-    await f.secrets.ask("s", { item: "tärget", reason: "test" });
+    await f.secrets.ask("s", { item: "i001", reason: "test" });
     assert.equal(f.requested.at(-1)?.item, "i001");
     assert.throws(() => f.secrets.listings("s"), SyntaxError);
   } finally { f.prior.resolve(); await f.secrets.close(); f.db.close(); }

@@ -177,7 +177,7 @@ fn ClientCore::vault_reveal_match(self : ClientCore, ws : String, sub : String, 
       Some(id) => if id != f.0 { continue }
       None => ()
     }
-    match vault_core::open_seal(rpriv, vj_text(v, "recovery"), vault_core::key_context(ws, f.0, vj_num(v, "epoch"))) {
+    match vault_core::open_seal(rpriv, vj_text(v, "recovery"), vault_core::key_context(ws, f.0, vj_num(v, "epoch")), kem=self.vault_kem()) {
       Ok(dek) => {
         let any = dek.length() > 0
         vault_core::zero_bytes(dek)
@@ -433,6 +433,176 @@ fn ClientCore::vault_recover_k(self : ClientCore, ws : String, words : String, k
     vault_core::zero_bytes(sseed)
     k(r)
   }
+  let sub0 = self.membership.effective_sub()
+  let tag0 = vault_core::recovery_ws_tag(sub0, ws)
+  // State 2 Locked 24-word unlock (outside safe mode, device not yet a member on its personal lock, or downgraded via nonCasHead):
+  // verify locally against station/Cloud chains before any Cloud CAS write (Opus P0-3 / P1-1 / P1-2 / Astra #4).
+  if !self.vault_safe(ws) && (self.personal_standing() != "member" || self.lock_writes.personal.non_cas_head.is_some()) {
+    let fence = self.personal_fence()
+    let st_ids = self.vault_station_ids(ws)
+    // Snapshot station read timestamps before refreshing so we can count workspace-scoped unanswered stations.
+    let prev_at : Map[String, Int64] = Map::new()
+    match self.vault_held(ws) {
+      Ok(held_raw) => {
+        let h_pre = VaultHeldEdit::of(held_raw)
+        for sid in st_ids {
+          let at_val = match h_pre.get_in("at", sid) { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => 0L }
+          prev_at.set(sid, at_val)
+        }
+      }
+      Err(_) => ()
+    }
+    self.vault_recover_read_k(ws, st_ids, 0, fn() -> Unit {
+      self.personal_refresh_with_pin_k(fence, None, fn(_ : Result[Option[LockRead], protocol::CoreError]) -> Unit {
+        if self.account_epoch != epoch || self.membership.effective_sub() != sub0 {
+          k(Err(self.vault_stale()))
+          return
+        }
+        // If we are now a member and not downgraded by nonCasHead (e.g. approved concurrently), fall through to normal recovery.
+        if self.personal_standing() == "member" && self.lock_writes.personal.non_cas_head.is_none() {
+          self.vault_recover_member_k(ws, start, epoch, rpub, rpriv, spub, sseed, entropy, k)
+          return
+        }
+        // Count unanswered stations strictly within the current workspace `ws`.
+        let mut ws_unanswered = 0
+        let cur_at_map : Map[String, Int64] = Map::new()
+        match self.vault_held(ws) {
+          Ok(held_raw) => {
+            let h_post = VaultHeldEdit::of(held_raw)
+            for sid in st_ids {
+              let at_val = match h_post.get_in("at", sid) { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => 0L }
+              cur_at_map.set(sid, at_val)
+            }
+          }
+          Err(_) => ()
+        }
+        for sid in st_ids {
+          let addr = ws + "/" + sid
+          let lock_answered = self.lock_writes.personal.read.shown_last.contains(addr)
+          let vault_answered = cur_at_map.get(sid).unwrap_or(0L) > prev_at.get(sid).unwrap_or(0L)
+          if !lock_answered && !vault_answered {
+            ws_unanswered = ws_unanswered + 1
+          }
+        }
+        // Collect candidate old chains from ownStationChains, pinned, personal.seen, and personal.cloud_seen.
+        let cands : Array[Array[form::Json]] = []
+        let seen_roots : Array[String] = []
+        let push_cand = fn(ch : Array[form::Json]) -> Unit {
+          if ch.length() == 0 { return }
+          let r = personal_root_of(ch)
+          if r.length() == 0 || seen_roots.contains(r) { return }
+          seen_roots.push(r)
+          cands.push(ch)
+        }
+        match self.vault_held(ws) {
+          Ok(held_raw) => {
+            let h0 = VaultHeldEdit::of(held_raw)
+            for pair in h0.map("ownStationChains") {
+              let ch : Array[form::Json] = []
+              for e in vj_arr(Some(pair.1)) { ch.push(codec_to_form(e)) }
+              push_cand(ch)
+            }
+          }
+          Err(_) => ()
+        }
+        let pinned_early = self.personal_pinned()
+        if pinned_early.length() > 0 { push_cand(pinned_early) }
+        if self.lock_writes.personal.seen.length() > 0 {
+          let ch : Array[form::Json] = []
+          for e in self.lock_writes.personal.seen { ch.push(codec_to_form(e)) }
+          push_cand(ch)
+        }
+        if self.lock_writes.personal.cloud_seen.length() > 0 {
+          let ch : Array[form::Json] = []
+          for e in self.lock_writes.personal.cloud_seen { ch.push(codec_to_form(e)) }
+          push_cand(ch)
+        }
+        let pc = self.verified_person_crypto()
+        let mut saw_any_pin = false
+        let mut matched_chain : Option[Array[form::Json]] = None
+        let mut matched_root = ""
+        let mut matched_by_genesis = false
+        let succeeds_roots : Array[String] = []
+        for ch in cands {
+          match lock::fold_person(ch, sub0, pc) {
+            Ok(pf) => {
+              let r = personal_root_of(ch)
+              let has_gen = pf.genesis_recovery_pub.is_some()
+              let ws_pub = pf.recovery_pubs.get(tag0)
+              if has_gen || ws_pub.is_some() { saw_any_pin = true }
+              let matches_gen = pf.genesis_recovery_pub == Some(spub)
+              let matches_ws = ws_pub == Some(spub)
+              if (matches_gen || matches_ws) && !succeeds_roots.contains(r) {
+                succeeds_roots.push(r)
+              }
+              // P0-5 #3: Skip retired chains as the Cloud `replace` target (still kept in `succeeds_roots`).
+              if pf.retired { continue }
+              if matches_gen && !matched_by_genesis {
+                matched_chain = Some(ch)
+                matched_root = r
+                matched_by_genesis = true
+              } else if matches_ws && matched_chain.is_none() {
+                matched_chain = Some(ch)
+                matched_root = r
+              }
+            }
+            Err(_) => ()
+          }
+        }
+        match matched_chain {
+          None => {
+            // P0-5 #2: Fail closed when any workspace station did not answer and no verified recovery root matched.
+            if cands.length() == 0 || ws_unanswered > 0 {
+              k(Err(vault_err("vault_recovery_stations_offline", i18n::tr(self.lang, "core-misc.vault.recoveryStationsOffline", []))))
+            } else if !saw_any_pin {
+              // Opus P0-3 pre-replace gate: refuse blind replace when old root lacks a pinned recovery key.
+              k(Err(vault_err("vault_recovery_pin_missing", i18n::tr(self.lang, "core-misc.vault.recoveryPinMissing", []))))
+            } else {
+              k(Err(vault_err("vault_recovery_wrong_words", i18n::tr(self.lang, "core-misc.vault.recoveryWrongWords", []))))
+            }
+          }
+          Some(old_chain) => {
+            // P0-3: Separate Cloud `replace` target (`non_cas_head ?? matched_root`) from the verified predecessor `matched_root`.
+            let cloud_replace_target = match self.lock_writes.personal.non_cas_head {
+              Some(cr) if cr.length() == 64 => cr
+              _ => matched_root
+            }
+            self.personal_replace_with_recovery_batch_k(
+              fence, ws, matched_root, tag0, spub, sseed, succeeds_roots,
+              i18n::tr(self.lang, "core-misc.vault.reason.turnOn", []),
+              fn(rep : Result[(String, Array[form::Json], Bool), protocol::CoreError]) -> Unit {
+                match rep {
+                  Err(e) => k(Err(e))
+                  Ok((_, _, _)) => {
+                    self.vault_recover_member_k(ws, start, epoch, rpub, rpriv, spub, sseed, entropy, k)
+                  }
+                }
+              },
+              cloud_replace_target~,
+              old_chain=if matched_by_genesis { Some(old_chain) } else { None },
+              retire_reason="recovery",
+            )
+          }
+        }
+      }, corroborate=true)
+    })
+    return
+  }
+  self.vault_recover_member_k(ws, start, epoch, rpub, rpriv, spub, sseed, entropy, k)
+}
+
+fn ClientCore::vault_recover_member_k(
+  self : ClientCore,
+  ws : String,
+  start : AuthCapability,
+  epoch : Int64,
+  rpub : String,
+  rpriv : Bytes,
+  spub : String,
+  sseed : Bytes,
+  entropy : Bytes,
+  k : (Result[base_codec::Json, protocol::CoreError]) -> Unit,
+) -> Unit {
   let (lock, device, sub) = match self.vault_ready(ws) {
     Ok(x) => x
     Err(e) => {
@@ -590,7 +760,7 @@ fn ClientCore::vault_recover_step(self : ClientCore, r : VaultRecovering, i : In
   // (sealed to these words; else, of a vault keyed here whose words were another's while these are the ones pinned
   // on the person's own lock, its key read here and its recovery brought onto these words)
   let opened = match base_codec::json_get(v, "recovery") {
-    Some(base_codec::Json::Str(seal)) => match vault_core::open_seal(r.rpriv, seal, ctx) { Ok(key) => Some(key); Err(_) => None }
+    Some(base_codec::Json::Str(seal)) => match vault_core::open_seal(r.rpriv, seal, ctx, kem=self.vault_kem()) { Ok(key) => Some(key); Err(_) => None }
     _ => None
   }
   match opened {
@@ -751,7 +921,7 @@ fn ClientCore::vault_recover_one(
     }
     if !keyed {
       let eph = self.vault_random(32)
-      let sealed = vault_core::try_seal_with(here_box, key, ctx, eph)
+      let sealed = vault_core::try_seal_with(here_box, key, ctx, eph, kem=self.vault_kem())
       vault_core::zero_bytes(eph)
       match sealed {
         Some(w) => keys.push(base_codec::json_obj([("cert", mine), ("wrapped", base_codec::json_str(w))]))
@@ -764,7 +934,7 @@ fn ClientCore::vault_recover_one(
     let set : Array[(String, base_codec::Json)] = [("keys", base_codec::json_arr(keys))]
     if rewrap {
       let eph = self.vault_random(32)
-      let sealed = vault_core::try_seal_with(r.rpub, key, ctx, eph)
+      let sealed = vault_core::try_seal_with(r.rpub, key, ctx, eph, kem=self.vault_kem())
       vault_core::zero_bytes(eph)
       match sealed {
         Some(w) => set.push(("recovery", base_codec::json_str(w)))

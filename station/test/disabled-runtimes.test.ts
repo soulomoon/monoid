@@ -23,10 +23,10 @@ describe("disabledRuntimes", () => {
     );
     assert.deepEqual(cfg.disabledRuntimes, ["dsh", "codex"]);
     const cx = cfg.profiles.find((p) => p.id === "cx")!;
-    assert.deepEqual(cx.runtimes, []);
+    assert.deepEqual(cx.runtimes, ["mar"]);
     assert.equal(cx.runtime, "codex");
     const groq = cfg.profiles.find((p) => p.id === "groq")!;
-    assert.deepEqual(groq.runtimes, ["pi"]);
+    assert.deepEqual(groq.runtimes, ["pi", "mar"]);
     const cc = cfg.profiles.find((p) => p.id === "cc")!;
     assert.deepEqual(cc.runtimes, ["claude"]);
   });

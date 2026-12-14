@@ -152,6 +152,19 @@ const registries = [
     }),
     fx.entryOf(8, { manifest: JSON.stringify({ name: "n", contributes: { views: { slot: "sidebar_applet", id: "x" } } }) }),
     fx.entryOf(9, { manifest: JSON.stringify({ name: "n", contributes: [] }) }),
+    // (speech-to-text providers: the defaults, all said, granted or not, and what the manifest's reader refuses)
+    ...[
+      [{ kind: "stt" }, true],
+      [{ kind: "stt", mode: "batch", formats: ["wav", "ogg/opus"], maxDurationSec: 120 }, true],
+      [{ kind: "stt", mode: "batch" }, false],
+      [{ kind: "stt", mode: "live" }, true],
+      [{ kind: "stt", formats: ["aiff"] }, true],
+      [{ kind: "stt", formats: ["wav", "wav"] }, true],
+      [{ kind: "stt", formats: [] }, true],
+      [{ kind: "stt", maxDurationSec: 60.5 }, true],
+      [{ kind: "stt", maxDurationSec: 3601 }, true],
+      [{ kind: "credentials" }, true],
+    ].map(([provider, granted], i) => fx.entryOf(11 + i, { manifest: JSON.stringify({ name: "stt", contributes: { provider } }), grants: granted ? [["provider", [provider.kind]]] : [["provider", ["credentials"]]] })),
   ], 4);
   const answers = [
     ["many", fx.answerOf(many, { states: { "dev.example.p003": ["quarantined", "trapped"], "dev.example.p004": ["weird", "?"] }, quarantined: { "dev.example.p003": ["trapped 3 times", 3, 1790000000123] } })],

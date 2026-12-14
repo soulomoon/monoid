@@ -610,6 +610,7 @@ pub struct S3Pace {
 /// Injectable HTTP transport port for `S3Client`.
 pub struct S3Client {
   pub target : NormalizedS3Target
+  conditions_checked : Map[String, Bool]
   now_ms : () -> Int64
   send : (String, String, Map[String, String], Bytes) -> Result[S3HttpResponse, String]
   abort_send : Option[(String, String, Map[String, String], Bytes) -> Result[S3HttpResponse, String]]
@@ -629,6 +630,7 @@ pub fn S3Client::new(
 ) -> S3Client {
   S3Client::{
     target: target,
+    conditions_checked: Map::new(),
     now_ms: now_ms,
     send: send,
     abort_send: abort_send,
@@ -637,6 +639,8 @@ pub fn S3Client::new(
     pace: pace,
   }
 }
+
+pub fn S3Client::catalog_time(self : S3Client) -> Int64 { (self.now_ms)() }
 
 fn header_get_ci(headers : Map[String, String], name : String) -> Option[String] {
   let target_lower = station_common::ascii_lower(name)
@@ -698,6 +702,7 @@ fn S3Client::request(
   query : Map[String, String],
   body : Bytes,
   extra_headers : Map[String, String],
+  limit~ : Int = 0,
 ) -> Result[S3HttpResponse, S3ErrorKind] {
   let hdrs : Map[String, String] = Map::new()
   let ekeys = extra_headers.keys()
@@ -713,8 +718,13 @@ fn S3Client::request(
   }
   self.pace_body(method_name, body.length())?
   let signed = sign_s3_request(self.target, method_name, key, query, body, hdrs, (self.now_ms)())
+  // A local transport option. The host takes it out before it builds the HTTP headers.
+  if limit > 0 { signed.headers.set(":response-limit", limit.to_string()) }
   match (self.send)(method_name, signed.url, signed.headers, body) {
-    Ok(res) => Ok(res)
+    Ok(res) => {
+      if res.status >= 200 && res.status < 300 { check_version_headers(res.headers)? }
+      Ok(res)
+    }
     Err(_) => Err(S3ErrorKind::Offline)
   }
 }
@@ -732,72 +742,6 @@ fn S3Client::abort_multipart(self : S3Client, key : String, upload_id : String) 
   let _ = transport("DELETE", signed.url, signed.headers, Bytes::new(0))
 }
 
-fn S3Client::put_multipart(self : S3Client, key : String, body : Bytes) -> Result[Bytes, S3ErrorKind] {
-  let init_query : Map[String, String] = Map::new()
-  init_query.set("uploads", "")
-  let init_extra : Map[String, String] = Map::new()
-  init_extra.set("content-type", "application/octet-stream")
-  let init_res = self.request("POST", key, init_query, Bytes::new(0), init_extra)?
-  if init_res.status < 200 || init_res.status >= 300 {
-    return Err(s3_status_error(init_res.status, init_res.body))
-  }
-  let upload_id = match extract_xml_tag(init_res.body.to_string(), "UploadId") {
-    Some(id) if id != "" => id
-    _ => return Err(S3ErrorKind::ProtocolError("S3 CreateMultipartUpload returned no UploadId"))
-  }
-  let part_size = if self.multipart_part_size > 0 { self.multipart_part_size } else { multipart_part_size }
-  let parts : Array[(Int, String)] = []
-  let mut offset = 0
-  while offset < body.length() {
-    let end = if offset + part_size < body.length() { offset + part_size } else { body.length() }
-    let chunk = station_common::bytes_slice(body, offset, end)
-    let part_num = parts.length() + 1
-    let pq : Map[String, String] = Map::new()
-    pq.set("partNumber", part_num.to_string())
-    pq.set("uploadId", upload_id)
-    let pres = match self.request("PUT", key, pq, chunk, Map::new()) {
-      Ok(r) => r
-      Err(e) => {
-        self.abort_multipart(key, upload_id)
-        return Err(e)
-      }
-    }
-    if pres.status < 200 || pres.status >= 300 {
-      self.abort_multipart(key, upload_id)
-      return Err(s3_status_error(pres.status, pres.body))
-    }
-    let etag = header_get_ci(pres.headers, "etag").unwrap_or("")
-    parts.push((part_num, etag))
-    offset = end
-  }
-  let sb = StringBuilder::new()
-  sb.write_string("<CompleteMultipartUpload>")
-  for i in 0..<parts.length() {
-    sb.write_string("<Part><PartNumber>")
-    sb.write_string(parts[i].0.to_string())
-    sb.write_string("</PartNumber><ETag>")
-    sb.write_string(parts[i].1)
-    sb.write_string("</ETag></Part>")
-  }
-  sb.write_string("</CompleteMultipartUpload>")
-  let cq : Map[String, String] = Map::new()
-  cq.set("uploadId", upload_id)
-  let ce : Map[String, String] = Map::new()
-  ce.set("content-type", "application/xml")
-  let cres = match self.request("POST", key, cq, sb.to_string().to_bytes(), ce) {
-    Ok(r) => r
-    Err(e) => {
-      self.abort_multipart(key, upload_id)
-      return Err(e)
-    }
-  }
-  if cres.status < 200 || cres.status >= 300 {
-    self.abort_multipart(key, upload_id)
-    return Err(s3_status_error(cres.status, cres.body))
-  }
-  Ok(cres.body)
-}
-
 /// PUT, GET and LIST requests used by the host's backup worker.
 /// PUT objects larger than `multipart_threshold` automatically use S3 Multipart Upload and abort on failure.
 pub fn S3Client::object_request(
@@ -807,8 +751,9 @@ pub fn S3Client::object_request(
   query : Map[String, String],
   body : Bytes,
 ) -> Result[Bytes, S3ErrorKind] {
-  if method_name == "PUT" && query.length() == 0 && body.length() > self.multipart_threshold {
-    return self.put_multipart(key, body)
+  if method_name == "PUT" && query.length() == 0 {
+    let (response, _) = self.put_body(key, body)?
+    return Ok(response)
   }
   let extra : Map[String, String] = Map::new()
   if method_name == "PUT" { extra.set("content-type", "application/octet-stream") }
@@ -819,7 +764,7 @@ pub fn S3Client::object_request(
 
 /// `POST /copies/s3/test` (`s3.ts` `testConnection`): one ListObjectsV2 of at most one key under the target's prefix.
 /// Refused in the words Node's says: `S3 <status>: <Code> <Message>` (or `S3 <status>`), or the transport's own.
-pub fn S3Client::test_connection(self : S3Client) -> Result[Unit, String] {
+fn S3Client::test_list(self : S3Client) -> Result[Unit, String] {
   let query : Map[String, String] = Map::new()
   query.set("list-type", "2")
   query.set("max-keys", "1")
@@ -834,6 +779,48 @@ pub fn S3Client::test_connection(self : S3Client) -> Result[Unit, String] {
   Err(("S3 " + res.status.to_string() + ": " + code.unwrap_or("") + " " + msg.unwrap_or("")).trim())
 }
 
+pub enum S3ConnectionError {
+  ListFailed(String)
+  WriteFailed(String)
+}
+
+// This private, single-use marker neither reads nor grants a fence capability.
+pub fn S3Client::test_connection(self : S3Client, nonce : () -> Result[Bytes, String]) -> Result[Unit, S3ConnectionError] {
+  match self.test_list() { Err(e) => return Err(ListFailed(e)); Ok(_) => () }
+  let failed = S3ConnectionError::WriteFailed("Check read, write and delete permissions. Inspect .stillfail-test/ for leftover objects. Use a bucket that supports conditional writes and strong ETags.")
+  let prefix = if self.target.prefix == "" { "" } else { self.target.prefix + "/" }
+  let salt = match nonce() { Ok(b) if b.length() >= 16 => b; _ => return Err(failed) }
+  let key = prefix + ".stillfail-test/" + crypto::sha256_hex(salt) + ".probe"
+  match self.get_versioned(key, 4096) { Err(NotFound) => (); _ => return Err(failed) }
+  let body = match nonce() { Ok(b) if b.length() >= 16 => b; _ => return Err(failed) }
+  let changed = match nonce() { Ok(b) if b.length() >= 16 && b != body => b; _ => return Err(failed) }
+  let tag = match self.put_conditional_tag(key, body, None) { Ok(t) => t; Err(_) => return Err(failed) }
+  let result = match strong_tag(tag) {
+    Ok(t) => self.verify_conditions(key, body, changed, t)
+    Err(e) => Err(e)
+  }
+  let found = match self.clean_test_marker(key, body, changed) {
+    Ok(obj) => obj
+    Err(_) => return Err(WriteFailed("Check read and delete permissions and inspect the .stillfail-test/ folder before trying again."))
+  }
+  match result {
+    Ok(current) if found.body == changed && found.etag == current => Ok(())
+    _ => Err(failed)
+  }
+}
+
+fn S3Client::clean_test_marker(self : S3Client, key : String, body : Bytes, changed : Bytes) -> Result[S3Range, S3ErrorKind] {
+  let invalid = S3ErrorKind::ProtocolError("Cannot verify S3 test object")
+  let found = self.get_versioned(key, 4096)?
+  if found.body != body && found.body != changed { return Err(invalid) }
+  let result = self.delete_objects([key])?
+  if result.errors.length() != 0 || result.deleted != [key] { return Err(invalid) }
+  match self.get_versioned(key, 4096) {
+    Err(NotFound) => Ok(found)
+    _ => Err(invalid)
+  }
+}
+
 /// Computes deterministic S3 privacy-preserving HMAC tags matching `S3Place` in `station/src/replica/s3.ts`.
 pub fn s3_ws_tag(key : Bytes, ws : String) -> String {
   crypto::hmac_sha256_hex(key, ("ws:" + ws).to_bytes()).slice(0, 32)
@@ -845,4 +832,110 @@ pub fn s3_origin_tag(key : Bytes, origin : String) -> String {
 
 pub fn s3_file_tag(key : Bytes, hash : String) -> String {
   crypto::hmac_sha256_hex(key, ("file:" + hash).to_bytes())
+}
+
+pub fn classify_s3_status(status : Int, body_text : String) -> S3ErrorKind {
+  if status == 401 || status == 403 {
+    return S3ErrorKind::Auth
+  }
+  if status == 404 {
+    return S3ErrorKind::NotFound
+  }
+  let code = match extract_xml_tag(body_text, "Code") {
+    Some(c) => c
+    None => ""
+  }
+  let msg = match extract_xml_tag(body_text, "Message") {
+    Some(m) => m
+    None => ""
+  }
+  let summary = if code != "" || msg != "" {
+    "S3 " + status.to_string() + ": " + station_common::trim_ascii(code + " " + msg)
+  } else {
+    "S3 " + status.to_string()
+  }
+  S3ErrorKind::HttpError(status, summary)
+}
+
+/// Paginated `POST /?delete` (`DeleteObjects`, 1000 keys/request with `Content-MD5`).
+pub fn S3Client::delete_objects(self : S3Client, keys : Array[String]) -> Result[S3DeleteResult, S3ErrorKind] {
+  let deleted : Array[String] = []
+  let errors : Array[S3DeleteError] = []
+  if keys.length() == 0 {
+    return Ok(S3DeleteResult::{ deleted: deleted, errors: errors })
+  }
+  let mut i = 0
+  while i < keys.length() {
+    let end = if i + delete_objects_batch < keys.length() { i + delete_objects_batch } else { keys.length() }
+    let sb = StringBuilder::new()
+    sb.write_string("<Delete><Quiet>false</Quiet>")
+    for k in i..<end {
+      sb.write_string("<Object><Key>")
+      sb.write_string(escape_xml(keys[k]))
+      sb.write_string("</Key></Object>")
+    }
+    sb.write_string("</Delete>")
+    let body = sb.to_string().to_bytes()
+    let content_md5 = md5_base64(body)
+    let query : Map[String, String] = Map::new()
+    query.set("delete", "")
+    let extra : Map[String, String] = Map::new()
+    extra.set("content-md5", content_md5)
+    extra.set("content-type", "application/xml")
+    let res = match self.request("POST", "", query, body, extra) {
+      Ok(r) => r
+      Err(e) => return Err(e)
+    }
+    let text = (res.body).to_string()
+    if res.status < 200 || res.status >= 300 {
+      return Err(classify_s3_status(res.status, text))
+    }
+    let accounted : Map[String, Bool] = Map::new()
+    let del_blocks = extract_all_xml_tags(text, "Deleted")
+    for j in 0..<del_blocks.length() {
+      match extract_xml_tag(del_blocks[j], "Key") {
+        Some(k) => {
+          deleted.push(k)
+          accounted.set(k, true)
+        }
+        None => ()
+      }
+    }
+    let err_blocks = extract_all_xml_tags(text, "Error")
+    for j in 0..<err_blocks.length() {
+      let blk = err_blocks[j]
+      let k = match extract_xml_tag(blk, "Key") {
+        Some(s) => s
+        None => ""
+      }
+      let code = match extract_xml_tag(blk, "Code") {
+        Some(s) => s
+        None => "UnknownError"
+      }
+      let msg = match extract_xml_tag(blk, "Message") {
+        Some(s) => s
+        None => ""
+      }
+      errors.push(S3DeleteError::{ key: k, code: code, message: msg })
+      if k != "" {
+        accounted.set(k, true)
+      }
+    }
+    for k in i..<end {
+      let key = keys[k]
+      match accounted.get(key) {
+        Some(_) => ()
+        None =>
+        errors.push(
+          S3DeleteError::{
+            key: key,
+            code: "MissingFromResponse",
+            message: "key omitted from S3 DeleteObjects response",
+          },
+        )
+      }
+    }
+    i = end
+  }
+  Ok(S3DeleteResult::{ deleted: deleted, errors: errors })
 }

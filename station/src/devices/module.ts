@@ -17,9 +17,9 @@ import {
   ANDROID_TV_PROTOCOLS,
   type AirPlayProtocol,
   type AndroidTvProtocol,
-} from "../../../client/core-ts/src/rig-form.ts";
+} from "../../../shared/rig-form.ts";
 import type { Route } from "../api/admin.ts";
-import { type Answer, type Request, error, json } from "../api/request.ts";
+import { type Answer, type Request, codedError, error, json, refusalFields } from "../api/request.ts";
 import { gate } from "../adb/door.ts";
 import { runnerId } from "../agents/process.ts";
 import { runnerOf } from "../agents/runner.ts";
@@ -38,6 +38,7 @@ import { AirPlayCredentialStore } from "./airplay/credentials.ts";
 import { AirPlayPairingManager } from "./airplay/pairing.ts";
 import { AirPlayControlServer, sendAirPlayAction, sendAirPlayAudio } from "./airplay/server.ts";
 import { AirPlayError, type AirPlayAdapter } from "./airplay/types.ts";
+import { deviceAttachCode, deviceErrorCode } from "./refusal-codes.ts";
 import { PyAtvAdapter } from "./airplay/worker.ts";
 import { LocalAndroidTvAdapter } from "./android-tv/adapter.ts";
 import {
@@ -109,7 +110,7 @@ export function androidTvCapabilities(protocols?: readonly string[]): string[] {
   return [...caps];
 }
 
-function deviceErrorAnswer(err: unknown): Answer {
+export function deviceErrorAnswer(err: unknown): Answer {
   if (err instanceof AirPlayError || err instanceof AndroidTvError) {
     const status =
       err.code === "invalid_params" || err.code === "invalid_pin" || err.code === "invalid_pair_id" || err.code === "invalid_pair_token"
@@ -121,7 +122,7 @@ function deviceErrorAnswer(err: unknown): Answer {
         : err.code === "pyatv_missing" || err.code === "adb_missing"
         ? 503
         : 502;
-    return json(status, JSON.stringify({ error: err.message, code: err.code }));
+    return json(status, JSON.stringify(refusalFields(err.message, deviceErrorCode(err), { code: err.code })));
   }
   return error(500, err instanceof Error ? err.message : String(err));
 }
@@ -543,7 +544,7 @@ export const DevicesLive = Layer.effectDiscard(
             body(r) as Record<string, unknown>,
             Math.floor(wall.now() / 1000),
           );
-          if (!res.ok) return error(res.status, res.message);
+          if (!res.ok) return error(res.status, res.message, deviceAttachCode(res.message));
           tell(ws);
           return answered({ device: { ...res.device, station: self(), stationName: nameOf(cloud, self()) } });
         },
@@ -556,7 +557,7 @@ export const DevicesLive = Layer.effectDiscard(
           const d = registry.get(ws, id!);
           if (d === null) return error(404, "no such device on this station");
           if (d.owner !== r.viewer.sub && !managesStation(r.viewer)) {
-            return error(403, "only the device's owner, or the workspace's owners and admins, can re-pair it");
+            return codedError(403, "only the device's owner, or the workspace's owners and admins, can re-pair it", "station.refused.device.ownerOrManagers");
           }
           const b = body(r);
           const pairId = typeof b.pairId === "string" ? b.pairId.trim() : "";
@@ -568,7 +569,7 @@ export const DevicesLive = Layer.effectDiscard(
             id!,
             pairId,
           );
-          if (!res.ok) return error(res.status, res.message);
+          if (!res.ok) return error(res.status, res.message, deviceAttachCode(res.message));
           tell(ws);
           return answered({ device: { ...res.device, station: self(), stationName: nameOf(cloud, self()) } });
         },
@@ -581,7 +582,7 @@ export const DevicesLive = Layer.effectDiscard(
           const ws = r.viewer.workspace;
           const d = registry.get(ws, id!);
           if (d === null) return error(404, "no such device on this station");
-          if (d.owner !== r.viewer.sub && !managesStation(r.viewer)) return error(403, "only the device's owner, or the workspace's owners and admins, take it off");
+          if (d.owner !== r.viewer.sub && !managesStation(r.viewer)) return codedError(403, "only the device's owner, or the workspace's owners and admins, take it off", "station.refused.device.ownerOrManagers");
           registry.remove(ws, id!);
           await sharedCredentials.delete(ws, id!);
           forwards.closeDevice(null, id!, "the device was taken off its station");

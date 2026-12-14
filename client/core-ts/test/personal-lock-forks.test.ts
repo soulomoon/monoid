@@ -10,7 +10,8 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import { Effect } from "effect";
 import { CoreError } from "../src/error.ts";
 import { type Entry, entryHash, signedBytes } from "../src/lock.ts";
-import { PersonalLock } from "../src/personal-lock.ts";
+import { PersonalLock, personRules } from "../src/personal-lock.ts";
+import { preservesRevocations } from "../../../shared/revocations.ts";
 import { Runner } from "../src/runtime.ts";
 import { FakeHost } from "../src/testing.ts";
 import { hex, utf8 } from "../src/util.ts";
@@ -22,16 +23,35 @@ const short = (e: Entry) => entryHash(e).slice(0, 6);
 /// A cloud linear CAS coordinator (up by default).
 function cloud() {
   const kept = { entries: [] as Entry[] };
-  const say = { down: false };
+  const say = { down: false, oldCloud: false };
+  /// Every write, as `cas`, `reconcile` or plain, with how many entries it carried.
+  const writes: string[] = [];
   const headOf = (es: Entry[]) => (es.length === 0 ? null : { seq: es.length - 1, hash: entryHash(es.at(-1)!), genesis: entryHash(es[0]!) });
   return {
     kept,
     say,
+    writes,
     call: (_sub: string, method: string, _path: string, body: unknown) =>
       Effect.suspend(() => {
         if (say.down) return Effect.fail(new CoreError("network", "the cloud is down"));
         if (method === "GET") return Effect.succeed({ head: headOf(kept.entries), entries: [...kept.entries] });
         const adding = (body as { entries?: Entry[] })?.entries ?? [];
+        const reconcile = (body as { reconcile?: boolean })?.reconcile === true;
+        writes.push(`${reconcile ? "reconcile" : "cas"}:${adding.length}`);
+        // (cloud/src/personal-lock.ts `tryReconcile`: a branch hung off an entry kept, taken only where the rules'
+        // fork choice among both holds all of it)
+        if (reconcile && !say.oldCloud && adding.length > 0 && kept.entries.length > 0 && kept.entries.some((e) => entryHash(e) === adding[0]!.prev)) {
+          const all = [...kept.entries, ...adding.filter((a) => !kept.entries.some((e) => entryHash(e) === entryHash(a)))];
+          const chain = personRules(SUB, entryHash(kept.entries[0]!)).chain(all);
+          const on = new Set(chain.hashes);
+          if (adding.every((a) => on.has(entryHash(a))) && chain.hashes.length > 0) {
+            kept.entries = chain.at.map((i) => all[i]!);
+            return Effect.succeed({ head: headOf(kept.entries), entries: [...kept.entries] });
+          }
+          const err = new CoreError("lock_conflict", "personal lock conflict", 409);
+          err.data = { head: headOf(kept.entries), entries: [...kept.entries] };
+          return Effect.fail(err);
+        }
         if (adding.length === 0) return Effect.succeed({ head: headOf(kept.entries), entries: [...kept.entries] });
         if (adding[0]!.seq === 0) {
           if (kept.entries.length > 0 && entryHash(kept.entries[0]!) !== entryHash(adding[0]!)) {
@@ -214,6 +234,35 @@ test("an entry signed here while cloud moved to another winning branch loses its
   assert.equal(pinned.length, 5);
   assert.deepEqual(pinned[4]!.body, other("66"));
   assert.equal(w.a.lock.standing(SUB), "member");
+  assert.ok(w.c.writes.every((x) => x.startsWith("cas:")), `the cloud on the winning branch: no reconcile, ${w.c.writes.join(" ")}`);
+});
+
+test("the cloud on a branch that loses to the one pinned here (a fork from before its CAS): the pinned branch reconciled there once, then the new entry committed linearly after it", async () => {
+  const w = await setUp(true);
+  w.pins([w.g, w.P, w.X], [], "X, a removal, signed here");
+  // The cloud took Y (putting c on), which X beats at P: its strict CAS refused every write after X for ever.
+  w.c.kept.entries = [w.g, w.P, w.Y];
+  w.c.writes.length = 0;
+  const out = await w.a.runner.run(Effect.result(w.a.lock.addDevice(SUB, other("66"), "why")));
+  assert.equal(out._tag, "Success", JSON.stringify(out) + w.c.writes.join(" "));
+  assert.deepEqual(w.c.writes, ["cas:1", "reconcile:1", "cas:1"], "refused, the pinned branch from the fork reconciled (nothing unpinned), then the new entry");
+  const pinned = w.a.lock.entries(SUB);
+  assert.equal(w.said(pinned.slice(0, 3)), "g,P,X");
+  assert.deepEqual(pinned[3]!.body, other("66"));
+  assert.deepEqual(w.c.kept.entries.map(entryHash), pinned.map(entryHash), "the cloud and the device on one chain");
+  assert.equal(w.said(w.st.say.chains[0]), w.said(pinned), "and the stations brought it");
+});
+
+test("a cloud that refuses the reconcile too (one from before it: strict CAS alone) fails the write, reconciling once, never in a loop", async () => {
+  const w = await setUp(true);
+  w.c.kept.entries = [w.g, w.P, w.Y];
+  w.c.say.oldCloud = true;
+  w.c.writes.length = 0;
+  const out = await w.a.runner.run(Effect.result(w.a.lock.addDevice(SUB, other("66"), "why")));
+  assert.equal(out._tag, "Failure");
+  assert.deepEqual(w.c.writes, ["cas:1", "reconcile:1"], "refused, reconciled once, refused again: the write fails");
+  assert.equal(w.said(w.c.kept.entries), "g,P,Y", "the cloud as it was");
+  w.pins([w.g, w.P, w.X], [w.Y], "the device on its branch, the cloud's kept aside");
 });
 
 test("a device whose own entry lost its place is outside until it is put on again", async () => {
@@ -259,4 +308,52 @@ test("what is pinned is stored as before (the chain, an array from the genesis),
   st.say.chains = [[w.g, w.P, w.Y, w.Z]];
   await again.runner.run(again.lock.refresh(SUB));
   assert.equal(w.said(again.lock.entries(SUB)), "g,P,Y,Z");
+});
+
+test("a cloud answer whose branch a device taken off signed from before its removal is never pinned, though the fork choice takes it", async () => {
+  const c = cloud();
+  const st = stations();
+  const a = device(c, "a", st);
+  await a.runner.run(a.lock.signGrant(SUB, grantBody, "why"));
+  const g = a.lock.entries(SUB)[0]!;
+  const keyOf = (n: string) => `ed25519:${hex(ed25519.getPublicKey(new Uint8Array(32).fill(n.charCodeAt(0))))}`;
+  // (a device whose removal of a, from before a took it off, wins at their parent by the tie value)
+  let picked: { addN: Entry; off: Entry; evil: Entry } | null = null;
+  for (const n of "bcdefghijklmnopqrstuvwxyz") {
+    const addN = signed([g], "a", "device", { key: keyOf(n), id: n.charCodeAt(0).toString(16).repeat(32), label: n });
+    const off = signed([g, addN], "a", "device.remove", { key: keyOf(n) });
+    const evil = signed([g, addN], n, "device.remove", { key: keyOf("a") });
+    if (personRules(SUB, entryHash(g)).chain([g, addN, off, evil]).hashes.at(-1) === entryHash(evil)) {
+      picked = { addN, off, evil };
+      break;
+    }
+  }
+  assert.ok(picked !== null, "a device whose removal wins by the tie value");
+  const { addN, off, evil } = picked;
+  st.say.follow = false;
+  st.say.chains = [[g, addN, off]];
+  await a.runner.run(a.lock.refresh(SUB));
+  assert.deepEqual(a.lock.entries(SUB).map(entryHash), [g, addN, off].map(entryHash), "pinned: it took the device off");
+  // a station's read bringing it (`#heard`): never pinned either
+  st.say.chains = [[g, addN, evil]];
+  await a.runner.run(a.lock.refresh(SUB));
+  assert.deepEqual(a.lock.entries(SUB).map(entryHash), [g, addN, off].map(entryHash), "a station's read: not pinned");
+  c.kept.entries = [g, addN, evil];
+  const out = await a.runner.run(Effect.result(a.lock.addDevice(SUB, other("66"), "why")));
+  assert.equal(out._tag, "Failure");
+  assert.deepEqual(a.lock.entries(SUB).map(entryHash), [g, addN, off].map(entryHash), "never over to the branch of the device it took off");
+  assert.equal(a.lock.standing(SUB), "member");
+});
+
+
+test("the pinned chain never goes to a branch keeping on a device it took off before the fork, nor by two steps (shared/revocations.ts, as `#chosen` reads it)", () => {
+  const g = signed([], "a", "genesis", { sub: SUB, device: { key: `ed25519:${hex(ed25519.getPublicKey(new Uint8Array(32).fill(97)))}`, id: "61".repeat(32), label: "a" } });
+  const addB = signed([g], "a", "device", other("22"));
+  const addD = signed([g, addB], "a", "device", other("44"));
+  const removeB = signed([g, addB, addD], "a", "device.remove", { key: other("22").key });
+  const c0 = [g, addB, addD, removeB];
+  assert.equal(preservesRevocations(c0, [g, addB, addD, signed([g, addB, addD], "a", "device", other("33"))], entryHash), false);
+  const c1 = [g, addB, signed([g, addB], "a", "device.remove", { key: other("22").key })];
+  assert.equal(preservesRevocations(c0, c1, entryHash), true);
+  assert.equal(preservesRevocations(c0, [...c0, signed(c0, "a", "device", other("22"))], entryHash), true);
 });

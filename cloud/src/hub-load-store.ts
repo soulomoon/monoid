@@ -49,23 +49,36 @@ function putHubDaily(sql: SqlStorage, from: number, at: number, delta: HubTotals
   }
 }
 
+/** A report's own minute: its gauges replace what was there. */
+const OWN_GAUGES = "active_stations = excluded.active_stations, active_clients = excluded.active_clients, active_streams = excluded.active_streams";
+/** A minute between two reports: the gauge carried forward fills only what no report said. */
+const CARRIED_GAUGES = `active_stations = COALESCE(active_stations, excluded.active_stations),
+          active_clients = COALESCE(active_clients, excluded.active_clients),
+          active_streams = COALESCE(active_streams, excluded.active_streams)`;
+
 /** Called in a transaction so the accumulated intervals and the latest sample advance together. */
 export function putHubLoad(sql: SqlStorage, load: HubLoad, now: number): boolean {
   const at = Math.min(load.time, now);
   if (at < now - KEEP) return false;
-  const previous = sql.exec<Pick<PodRow, "at" | "load">>("SELECT at, load FROM hub_pods WHERE pod = ?", load.hub_id).toArray()[0];
+  // (one older than KEEP is as if pruned: pruneHubLoad runs at most hourly on reports, recordHubLoad)
+  const previous = sql.exec<Pick<PodRow, "at" | "load">>("SELECT at, load FROM hub_pods WHERE pod = ? AND at >= ?", load.hub_id, now - KEEP).toArray()[0];
   if (previous && at <= previous.at) return false;
   const before = previous && { at: previous.at, load: JSON.parse(previous.load) as HubLoad };
   const interval = hubInterval(before, { at, load });
+  const lastSlot = hubSlot(at);
+  // This report's own minute takes its gauges: written with its share of the interval where the loop reaches it, alone where not.
+  let gaugeWritten = false;
   if (before && interval && interval.dt <= GAP) {
-    const firstSlot = hubSlot(before.at), lastSlot = hubSlot(at);
+    const firstSlot = hubSlot(before.at);
     for (let slot = firstSlot; slot < at; slot += HUB_SLOT) {
       const from = Math.max(before.at, slot), until = Math.min(at, slot + HUB_SLOT);
       const dt = until - from;
       const share = dt / interval.dt;
       // Carry forward the gauge only between observations. A pod that stops has no following interval.
-      const gauge = slot > firstSlot && slot < lastSlot ? before.load : null;
+      const own = slot === lastSlot;
+      const gauge = own ? load : slot > firstSlot && slot < lastSlot ? before.load : null;
       const delta = interval.delta;
+      gaugeWritten ||= own;
       sql.exec(`
         INSERT INTO hub_slots (slot, pod, dt, covered_from, covered_until,
           bytes_in, bytes_out, streams_opened, streams_rst, outbox_overflows, active_stations, active_clients, active_streams)
@@ -77,9 +90,7 @@ export function putHubLoad(sql: SqlStorage, load: HubLoad, now: number): boolean
           bytes_in = bytes_in + excluded.bytes_in, bytes_out = bytes_out + excluded.bytes_out,
           streams_opened = streams_opened + excluded.streams_opened, streams_rst = streams_rst + excluded.streams_rst,
           outbox_overflows = outbox_overflows + excluded.outbox_overflows,
-          active_stations = COALESCE(active_stations, excluded.active_stations),
-          active_clients = COALESCE(active_clients, excluded.active_clients),
-          active_streams = COALESCE(active_streams, excluded.active_streams)
+          ${own ? OWN_GAUGES : CARRIED_GAUGES}
       `, slot, load.hub_id, dt, from, until,
         delta.bytes_in * share, delta.bytes_out * share, delta.streams_opened * share, delta.streams_rst * share, delta.outbox_overflows * share,
         gauge?.active_stations ?? null, gauge?.active_clients ?? null, gauge?.active_streams ?? null);
@@ -89,12 +100,13 @@ export function putHubLoad(sql: SqlStorage, load: HubLoad, now: number): boolean
   if (before && interval && (interval.dt <= GAP || hubMidnight(before.at) === hubMidnight(at))) {
     putHubDaily(sql, before.at, at, interval.delta);
   }
-  sql.exec(`
-    INSERT INTO hub_slots (slot, pod, active_stations, active_clients, active_streams)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT (slot, pod) DO UPDATE SET active_stations = excluded.active_stations,
-      active_clients = excluded.active_clients, active_streams = excluded.active_streams
-  `, hubSlot(at), load.hub_id, load.active_stations, load.active_clients, load.active_streams);
+  if (!gaugeWritten) {
+    sql.exec(`
+      INSERT INTO hub_slots (slot, pod, active_stations, active_clients, active_streams)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (slot, pod) DO UPDATE SET ${OWN_GAUGES}
+    `, lastSlot, load.hub_id, load.active_stations, load.active_clients, load.active_streams);
+  }
   sql.exec(`
     INSERT INTO hub_pods (pod, at, load, prev_at, prev_load) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT (pod) DO UPDATE SET at = excluded.at, load = excluded.load,

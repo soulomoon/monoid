@@ -6,7 +6,9 @@
 // ended, failing when it broke. It lives in the Scope it was opened in: closing that scope closes it.
 import type { Recorder } from "./record.ts";
 import type { Effect, Scope } from "effect";
+import type { Sql, SqlError, SqlMeterTable, SqlTurnTop } from "./host-sql.ts";
 import { HostError } from "./error.ts";
+export * from "./host-sql.ts";
 export { HostError };
 
 /// One connected UI (a tab, a window).
@@ -55,44 +57,6 @@ export const SOCKET_PING_MS = 25_000;
 /// Keys `[from, to)` of one table of the former records store (the KV `records` table, IndexedDB `records`), in key
 /// order: read once, when an account's database is first made (db/import.ts).
 export type DbRange = { table: string; from: string; to: string };
-
-/// A value SQLite takes and gives: no BigInt (integers stay within 2^53), text, bytes, null.
-export type SqlValue = null | number | string | Uint8Array;
-export type SqlRow = SqlValue[];
-
-/// One SQLite database, used synchronously by the core's thread (db/account.ts): the host prepares each statement once and
-/// keeps it. What fails throws a SqlError.
-export interface Sql {
-  /// Statements without parameters, one after another.
-  exec(sql: string): void;
-  /// One statement; how many rows it changed.
-  run(sql: string, params?: readonly SqlValue[]): number;
-  /// One statement's rows, each its columns in order.
-  all(sql: string, params?: readonly SqlValue[]): SqlRow[];
-  close(): void;
-}
-
-/// What SQLite said went wrong: `full` (no room left: the disk or the browser's quota), `busy` (another process holds
-/// the database), `corrupt` (its file is damaged, or no database at all), or anything else.
-export class SqlError extends Error {
-  readonly kind: "full" | "busy" | "corrupt" | "other";
-  constructor(message: string, kind: "full" | "busy" | "corrupt" | "other") {
-    super(message);
-    this.kind = kind;
-  }
-}
-
-/// SQLite's error as a SqlError, by its result code or its words.
-export function sqlError(e: unknown): SqlError {
-  if (e instanceof SqlError) return e;
-  const message = e instanceof Error ? e.message : String(e);
-  const code = typeof (e as { errcode?: unknown })?.errcode === "number" ? (e as { errcode: number }).errcode : typeof (e as { resultCode?: unknown })?.resultCode === "number" ? (e as { resultCode: number }).resultCode : null;
-  const primary = code === null ? null : code & 0xff;
-  if (primary === 13 || /SQLITE_FULL|database or disk is full|quota/i.test(message)) return new SqlError(message, "full");
-  if (primary === 5 || primary === 6 || /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(message)) return new SqlError(message, "busy");
-  if (primary === 11 || primary === 26 || /SQLITE_CORRUPT|SQLITE_NOTADB|disk image is malformed|file is not a database/i.test(message)) return new SqlError(message, "corrupt");
-  return new SqlError(message, "other");
-}
 
 /// What the mesh and the traces ask of a host, and no more: a program built on them gives these alone, whatever else
 /// its host is. The compiler holds it where a `BaseHost` is what is taken: mesh.ts (`MeshEnv.host`), trace.ts
@@ -149,7 +113,7 @@ export interface HostOf<Message> extends BaseHost {
   /// Whether `signature` is `key`'s over `message`: Ed25519, or ECDSA P-256 over SHA-256 (`ES256` r‖s, `ES256-der`),
   /// where the host checks it by a formally verified implementation of its own (a native app's shell: libcrux, HACL*'s
   /// proved in F*). None, or null for a host that cannot: the core's own, noble's (vault/verified.ts).
-  verify?(alg: "Ed25519" | "ES256" | "ES256-der", key: Uint8Array, signature: Uint8Array, message: Uint8Array): boolean | null;
+  verify?(alg: "Ed25519" | "ES256" | "ES256-der" | "ML-DSA-87", key: Uint8Array, signature: Uint8Array, message: Uint8Array): boolean | null;
 
   /// Argon2id key derivation (Bitwarden KDF type 1), where the host runs it natively (a native app's shell: Rust
   /// `argon2` crate, off Hermes' interpreter). None or null falls back to JS (`@noble/hashes/argon2.js`).
@@ -221,6 +185,23 @@ export interface HostOf<Message> extends BaseHost {
   memoryDb?(): Sql | undefined;
   /// An account's database gone (it signed out, or its file was damaged and is made again).
   deleteDb?(name: string): Effect.Effect<void, HostError>;
+  /// What the statements on this host's databases cost since last taken, by fingerprint (`take` starts again): none
+  /// where the host keeps no meter (node:sqlite's).
+  sqlMeter?(take?: boolean): SqlMeterTable | null;
+  /// The fingerprints of the most steps among the statements that ended in the last `ms` (a turn that held the core
+  /// long, asked as it ends: store.ts `heldTurn`).
+  sqlTurn?(ms: number): SqlTurnTop | null;
+  /// Every statement the host's databases ran so far and the µs SQLite took for them, only ever growing (`sql.total`):
+  /// what a turn's statements took is what they grew by (store.ts `heldTurn`).
+  sqlTotal?(): { calls: number; us: number } | null;
+  /// A test's ceiling on every statement's steps outside a step, on each of the host's databases (0 lets it go): a
+  /// statement over it fails, naming its fingerprint. Tests alone set it.
+  sqlStrict?(steps: number): void;
+  /// Whether a budget that gives way (`SqlBudget.yield`) does give way on this host: it sees the app's messages wait
+  /// while SQLite runs (the native shell, true), or not (the web's worker, false). None where the host runs no budget.
+  /// What the core keeps up of one statement goes by it (db/maintenance.ts `budgetOf`): where it gives way, nothing but
+  /// a message waiting interrupts it; where not, a time does.
+  readonly sqlYields?: boolean;
   /// An error the core goes on after, told to the host's error tracking (the web's goes to its page's):
   /// one that says why the device keeps less than it should (an account's database that cannot be opened, or was made
   /// again). Its message names no one's content. A host without error tracking has none.

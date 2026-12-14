@@ -1,32 +1,33 @@
 #!/bin/sh
-# Link the pure-Pion still.fail UI (`STILLFAIL_CORE=ts`, `packages/stillfail_host_ts`, `STILLFAIL_CORE=pion`,
-# `packages/stillfail_host`, or Android's `STILLFAIL_CORE=dual`, `packages/stillfail_host_dual`) into an app's program
-# or Android JNI library: what
-# `scripts/{mac-app,ios,linux,win,android-pion}.sh` run. It builds the
-# static library (`build-stillfail.sh`), holds `STILLFAIL_CORE=ts` to the symbol gate (`check-ui-ts-symbols.sh`),
-# builds Pion's runtime for the target and links the three with the system libraries the native code takes and the
-# core's own parts, given after the output path as the linker takes them (for `ts`: the core's objects and archives,
-# Hermes, the shell, rpaths; for `pion`: `-lstillfail_shell` and allocator object). The link leaves no symbol
-# unresolved, or fails.
+# Link the pure-Pion still.fail UI (`STILLFAIL_CORE=pion`, `packages/stillfail_host`) into an app's program or Android
+# JNI library: what `scripts/{mac-app,ios,linux,win,android-pion}.sh` run. It builds the static library
+# (`build-stillfail.sh`), builds Pion's runtime for the target and links the two with the system libraries the native
+# code takes and the core's own parts, given after the output path as the linker takes them (`-lstillfail_shell`,
+# rpaths and an allocator's object). The link leaves no symbol unresolved, or fails.
 #
 # The system libraries are read, never written here: every `[link]`, `[link.<os>]` and `[link.<target>]` (`libs`,
-# `frameworks`, `objects`, `flags`, `search_paths`, `rpaths`) of the host package (`stillfail_host_ts` or
-# `stillfail_host`) and the packages it depends on (`[dependencies]`, as `pionc fetch pion/app` resolves them: invar's
+# `frameworks`, `objects`, `flags`, `search_paths`, `rpaths`) of the host package
+# (`stillfail_host`) and the packages it depends on (`[dependencies]`, as `pionc fetch pion/app` resolves them: invar's
 # `packages/host` at the pinned rev among them), the very lists pionc compiled the library's C for. Only what is the
 # platform's own way of linking is said below (macOS's weak MetricKit, GNU ld's archive group, Windows' stack,
 # Android's JNI library).
+#
+# Every app links its terminals (`pion/app/native/terminal_ghostty.c` over libghostty-vt, `scripts/native.ts`'s
+# `ghostty-vt` for the target): that file compiled here with libghostty-vt's headers and invar's `compat/`, its object
+# linked as an object (so its `mb_host_term_*` take the place of `term.h`'s defaults: the file says why) with the
+# static library (Windows: the DLL's import library; `win.sh` carries `ghostty-vt.dll` beside the program). The link
+# fails where the program's `mb_host_term_open` is not that file's or it calls into no libghostty-vt.
 #
 # Usage:
 #   sh pion/app/scripts/link-stillfail.sh <macos|ios-sim|ios|linux|windows|android> <out_program> [core link args...]
 #
 # android links a JNI library (`libinvar_android.so`: invar's `dev.invar.Native` loads it) for arm64-v8a, whole: the
-# library, Pion's runtime, the core's parts given (`android_core.c` + `-lstillfail_hermes` for `ts`,
-# `-lstillfail_shell` for `pion`, both with `android_core.c` built `-DSTILLFAIL_CORE_DUAL` for `dual`), with
+# library, Pion's runtime, the core's parts given (`-lstillfail_shell`), with
 # `-Bsymbolic` (QBE addresses Pion's globals PC-relatively) and `--no-undefined`.
 #
 # Environment:
-#   STILLFAIL_CORE     ts (default, matching link-stillfail-ts.sh), pion (pure-Pion client core, zero Hermes) or dual
-#                      (Android alone: both cores, one chosen a process)
+#   STILLFAIL_CORE     pion (the default and the only one: the pure-Pion client core, zero Hermes)
+#   STILLFAIL_RERECORD 1 with pion on Linux: the recording app (`packages/stillfail_host_rerecord`, build-stillfail.sh's)
 #   PIONC              pionc (as build-stillfail.sh)
 #   STILLFAIL_UI_LIB   the static library already built for this platform (default: built in STILLFAIL_UI_WORK)
 #   STILLFAIL_UI_WORK  where the static library and the runtime are built (default: beside the program; an app bundle's
@@ -42,6 +43,7 @@
 #                      aarch64-pc-windows-msvc for arm64 (lld-link)
 #   ANDROID_NDK_HOME   android: the NDK (else ANDROID_NDK_LATEST_HOME, ANDROID_NDK_ROOT, or the newest under the SDK);
 #   ANDROID_API        android: the API level linked against (default 30, the app's minSdk)
+#   STILLFAIL_GHOSTTY_VT_DIR  libghostty-vt for this target already at hand (default: `scripts/native.ts path ghostty-vt`)
 set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
@@ -53,26 +55,17 @@ PLATFORM="$1"
 OUT="$2"
 shift 2
 
-STILLFAIL_CORE="${STILLFAIL_CORE:-ts}"
+STILLFAIL_CORE="${STILLFAIL_CORE:-pion}"
 case "$STILLFAIL_CORE" in
-  ts)
-    HOST_PKG="$APP_DIR/packages/stillfail_host_ts"
-    LIB_TAG="_ui_ts"
-    CORE_DESC="its core_api.h core (STILLFAIL_UI=pion, STILLFAIL_CORE=ts)"
-    ;;
   pion)
     HOST_PKG="$APP_DIR/packages/stillfail_host"
     LIB_TAG=""
+    # (STILLFAIL_RERECORD=1: the recording app, build-stillfail.sh's)
+    if [ "${STILLFAIL_RERECORD:-}" = 1 ]; then HOST_PKG="$APP_DIR/packages/stillfail_host_rerecord"; LIB_TAG="_ui_rerecord"; fi
     CORE_DESC="pion/client-core (STILLFAIL_UI=pion, STILLFAIL_CORE=pion)"
     ;;
-  dual)
-    HOST_PKG="$APP_DIR/packages/stillfail_host_dual"
-    LIB_TAG="_ui_dual"
-    CORE_DESC="both pion/client-core and its core_api.h core in Hermes (STILLFAIL_UI=pion, STILLFAIL_CORE=dual)"
-    [ "$PLATFORM" = android ] || { echo "link-stillfail.sh: STILLFAIL_CORE=dual is Android's alone, not $PLATFORM's" >&2; exit 2; }
-    ;;
   *)
-    echo "link-stillfail.sh: STILLFAIL_CORE must be ts, pion or dual, not $STILLFAIL_CORE" >&2
+    echo "link-stillfail.sh: STILLFAIL_CORE must be pion, not $STILLFAIL_CORE" >&2
     exit 2
     ;;
 esac
@@ -119,7 +112,7 @@ case "$PLATFORM" in
     case "${MBUI_WIN_ARCH:-x64}" in
       x64) WIN_ARCH=x64 WIN_TRIPLE=x86_64 TARGET=amd64_win ;;
       arm64) WIN_ARCH=arm64 WIN_TRIPLE=aarch64 TARGET=arm64_win ;;
-      *) echo "link-stillfail-ts.sh: MBUI_WIN_ARCH is x64 or arm64, not $MBUI_WIN_ARCH" >&2; exit 2 ;;
+      *) echo "link-stillfail.sh: MBUI_WIN_ARCH is x64 or arm64, not $MBUI_WIN_ARCH" >&2; exit 2 ;;
     esac
     OS=windows
     export CC="${CC:-clang}" CXX="${CXX:-clang++}"
@@ -130,7 +123,7 @@ case "$PLATFORM" in
       tool_machine="$("$tool_cmd" -dumpmachine 2>/dev/null | tr -d '\r' || true)"
       case "$tool_machine" in
         "$WIN_TRIPLE"-*-windows-msvc) ;;
-        *) echo "link-stillfail-ts.sh: MBUI_WIN_ARCH=$WIN_ARCH links with a clang for $WIN_TRIPLE-pc-windows-msvc, not $tool=$tool_cmd (${tool_machine:-no -dumpmachine})" >&2; exit 2 ;;
+        *) echo "link-stillfail.sh: MBUI_WIN_ARCH=$WIN_ARCH links with a clang for $WIN_TRIPLE-pc-windows-msvc, not $tool=$tool_cmd (${tool_machine:-no -dumpmachine})" >&2; exit 2 ;;
       esac
     done
     CC_CMD="$CC"
@@ -153,14 +146,35 @@ case "$PLATFORM" in
   *) echo "link-stillfail.sh: no platform $PLATFORM" >&2; exit 2 ;;
 esac
 
+# libghostty-vt for the target (the app's terminals), before anything is built: a link without it fails at once.
+case "$PLATFORM" in
+  macos) GVT_TARGET=darwin-arm64 ;;
+  ios) GVT_TARGET=ios-arm64 ;;
+  ios-sim) GVT_TARGET=ios-sim-arm64 ;;
+  linux) case "$TARGET" in arm64) GVT_TARGET=linux-arm64 ;; *) GVT_TARGET=linux-x64 ;; esac ;;
+  windows) GVT_TARGET=win32-$WIN_ARCH ;;
+  android) GVT_TARGET=android-arm64 ;;
+esac
+GVT="${STILLFAIL_GHOSTTY_VT_DIR:-}"
+[ -n "$GVT" ] || GVT="$(cd "$REPO_ROOT" && node scripts/native.ts path ghostty-vt "$GVT_TARGET" | tr -d '\r')" ||
+  { echo "link-stillfail.sh: no libghostty-vt for $GVT_TARGET (scripts/native.ts path ghostty-vt $GVT_TARGET)" >&2; exit 1; }
+# (on Windows a path clang and lld-link take whatever form native.ts said it in)
+[ "$PLATFORM" != windows ] || ! command -v cygpath > /dev/null 2>&1 || GVT="$(cygpath -m "$GVT")"
+case "$PLATFORM" in
+  windows) GVT_LIB="$GVT/lib/ghostty-vt.lib" TERM_OBJ="$WORK/terminal_ghostty.obj" ;;
+  *) GVT_LIB="$GVT/lib/libghostty-vt.a" TERM_OBJ="$WORK/terminal_ghostty.o" ;;
+esac
+for f in "$GVT/include/ghostty/vt.h" "$GVT_LIB"; do
+  [ -f "$f" ] || { echo "link-stillfail.sh: libghostty-vt for $GVT_TARGET has no $f" >&2; exit 1; }
+done
+
 # Pion's runtime, built for this target (and this macOS) from its source when there is one.
-# Start compiling it in the background beside build-stillfail.sh, check-ui-ts-symbols.sh and `pionc fetch`
+# Start compiling it in the background beside build-stillfail.sh and `pionc fetch`
 # since pion_rt.c has no dependency on the UI staticlib (~15-25 s saved on Windows).
 RT="${PION_RT_LIB:-}"
 PID_RT=""
 PID_FETCH=""
-PID_SYM=""
-trap 'kill ${PID_RT:+"$PID_RT"} ${PID_FETCH:+"$PID_FETCH"} ${PID_SYM:+"$PID_SYM"} 2>/dev/null || true' INT TERM
+trap 'kill ${PID_RT:+"$PID_RT"} ${PID_FETCH:+"$PID_FETCH"} 2>/dev/null || true' INT TERM
 if [ -z "$RT" ]; then
   PIONC_DIR="$(CDPATH= cd -- "$(dirname "$PIONC_BIN")" && pwd)"
   # (a bootstrapped pionc keeps its libpionrt.a beside it, where a link such as ~/.pion/bin/pionc points)
@@ -190,7 +204,7 @@ if [ -z "$RT" ]; then
   fi
 fi
 
-# The static library (for ts, held to its symbol gate: it leaves the core's names alone to the core passed below).
+# The static library.
 LIB="${STILLFAIL_UI_LIB:-}"
 RC_BUILD=0
 if [ -z "$LIB" ]; then
@@ -208,20 +222,10 @@ if [ "$RC_BUILD" -ne 0 ]; then
   exit "$RC_BUILD"
 fi
 
-# Run the symbol gate and `pionc fetch pion/app` in parallel (and overlapped with pion_rt.c above).
+# `pionc fetch pion/app` (overlapped with pion_rt.c above).
 FETCH="$WORK/link-fetch.json"
 (cd "$REPO_ROOT" && "$PIONC_BIN" fetch pion/app) > "$FETCH" 2> "$WORK/link-fetch.err" &
 PID_FETCH=$!
-PID_SYM=""
-if [ "$STILLFAIL_CORE" = ts ]; then
-  sh "$SCRIPT_DIR/check-ui-ts-symbols.sh" "$LIB" "$NM" > "$WORK/ui-ts-syms.log" 2>&1 &
-  PID_SYM=$!
-fi
-RC_SYM=0
-if [ -n "$PID_SYM" ]; then
-  wait "$PID_SYM" || RC_SYM=$?
-  cat "$WORK/ui-ts-syms.log"
-fi
 RC_RT=0
 if [ -n "$PID_RT" ]; then
   wait "$PID_RT" || RC_RT=$?
@@ -233,14 +237,23 @@ trap - INT TERM
 if [ -s "$WORK/link-fetch.err" ]; then
   cat "$WORK/link-fetch.err" >&2
 fi
-[ "$RC_SYM" -eq 0 ] || exit "$RC_SYM"
 [ "$RC_RT" -eq 0 ] || exit "$RC_RT"
 [ "$RC_FETCH" -eq 0 ] || exit "$RC_FETCH"
+
+# The app's terminals: terminal_ghostty.c over term.h's ABI (invar's compat/moonbit.h, at the rev `pionc fetch`
+# resolved) and libghostty-vt's headers, given to the link as an object with the library.
+HOST_DIR="$("$PY" -c 'import json, sys; print(next(p["dir"] for p in json.load(open(sys.argv[1]))["packages"] if p["name"] == "host"))' "$FETCH" | tr -d '\r')"
+[ -f "$HOST_DIR/compat/moonbit.h" ] || { echo "link-stillfail.sh: no compat/moonbit.h in invar's host as pionc fetch resolves it (${HOST_DIR:-none})" >&2; exit 1; }
+# shellcheck disable=SC2086 # CC_CMD is a command and its flags
+$CC_CMD -O2 -c "$APP_DIR/native/terminal_ghostty.c" -I"$GVT/include" -I"$HOST_DIR/compat" -o "$TERM_OBJ"
+set -- "$@" "$TERM_OBJ" "$GVT_LIB"
+# (Android: libghostty-vt's names stay the library's own, never exported beside the JNI natives)
+[ "$PLATFORM" != android ] || set -- "$@" -Wl,--exclude-libs,libghostty-vt.a
 
 # What the native code takes of the system, one linker argument a line: the `[link]`, `[link.$OS]` and
 # `[link.$TARGET]` (pionc's target: `amd64_win` or `arm64_win` for Windows' objects of one machine) of the host package
 # and of every package it depends on, in that order, each once (relative objects and search paths are their package's).
-SYS_ARGS="$("$PY" - "$FETCH" "$HOST_PKG" "$OS" "$TARGET" "$WEAK" << 'PY' | tr -d '\r'
+cat << 'PY' > "$WORK/link-sys-args.py"
 import json, os, re, sys
 
 fetch, root, os_name, target, weak = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5].split()
@@ -283,8 +296,11 @@ def toml(path):
     return secs
 
 
+# (a name can be two packages' (invar's utf16 over pion-packages' utf16, the one it takes as `utf16_pkg`): each kept)
+by_name = {}
 with open(fetch, encoding='utf-8') as f:
-    by_name = {p['name']: p['dir'] for p in json.load(f)['packages']}
+    for p in json.load(f)['packages']:
+        by_name.setdefault(p['name'], []).append(os.path.realpath(p['dir']))
 
 out, seen_args, seen_dirs, order = [], set(), set(), []
 
@@ -305,9 +321,19 @@ def visit(d):
         m = re.search(r'\bpath\s*=\s*"([^"]*)"', v)
         if m:
             visit(os.path.join(d, m.group(1)))
-        elif name in by_name:
-            visit(by_name[name])
         else:
+            # (a dependency named otherwise than its package (`x = { package = "y", ... }`) is package y; of two of that
+            # name, the one other than the package asking it, and of those the one at the subdir it names)
+            pm = re.search(r'\bpackage\s*=\s*"([^"]*)"', v)
+            want = pm.group(1) if pm else name
+            dirs = [x for x in by_name.get(want, []) if x != os.path.realpath(d)]
+            sm = re.search(r'\bsubdir\s*=\s*"([^"]*)"', v)
+            if sm:
+                sub = os.path.normpath(sm.group(1).strip('/'))
+                dirs = [x for x in dirs if x.endswith(os.sep + sub)] or dirs
+            if dirs:
+                visit(dirs[0])
+                continue
             sys.exit('link-stillfail.sh: %s depends on %s, which `pionc fetch pion/app` does not resolve' % (d, name))
 
 
@@ -347,7 +373,7 @@ for d, sec, link in links:
 for a in out:
     print(a)
 PY
-)"
+SYS_ARGS="$("$PY" "$WORK/link-sys-args.py" "$FETCH" "$HOST_PKG" "$OS" "$TARGET" "$WEAK" | tr -d '\r')"
 [ -n "$SYS_ARGS" ] || {
   echo "link-stillfail.sh: no system libraries for $PLATFORM: none of [link], [link.$OS] or [link.$TARGET] of $HOST_PKG or the packages it depends on names any (pionc fetch pion/app said: $FETCH)" >&2
   exit 1
@@ -374,20 +400,16 @@ case "$PLATFORM" in
     "$CXX" -fuse-ld=lld -o "$OUT" "$RT" "$LIB" "$@" -Wl,/STACK:16777216
     ;;
   android)
-    # (over the Pion core: core_runtime's initializer named as stillfail_host_android.c calls it, core-init-sym.sh)
-    if [ "$STILLFAIL_CORE" != ts ]; then
-      set -- "$@" "$(sh "$SCRIPT_DIR/core-init-sym.sh" "$NM" "$LIB")"
-    fi
+    # (core_runtime's initializer named as stillfail_host_android.c calls it, core-init-sym.sh)
+    set -- "$@" "$(sh "$SCRIPT_DIR/core-init-sym.sh" "$NM" "$LIB")"
     # The JNI library whole (invar's android_host.c's Java_dev_invar_* are reached only from Java), bound to its own
     # definitions (QBE addresses Pion's own globals PC-relatively), with no symbol left for the loader to find.
     # shellcheck disable=SC2086
     $CC_CMD -shared -o "$OUT" -Wl,-soname,"$(basename "$OUT")" -Wl,-Bsymbolic -Wl,--no-undefined -Wl,--gc-sections \
       -Wl,--whole-archive "$LIB" -Wl,--no-whole-archive "$RT" "$@"
     "$NM" -D --defined-only "$OUT" | awk '{print $NF}' > "$WORK/dynsym.txt"
-    # (over the Pion core, and both, CoreHost's and AdbCore's natives too: a push's core, the core started ahead,
-    # 共享调试's own client; android_core.c alone registers its own)
-    jni="JNI_OnLoad Java_dev_invar_Native_start invar_main"
-    [ "$STILLFAIL_CORE" = ts ] || jni="$jni Java_dev_mbui_CoreHost_startAlone Java_dev_mbui_CoreHost_stopAlone \
+    # (CoreHost's and AdbCore's natives too: a push's core, the core started ahead, 共享调试's own client)
+    jni="JNI_OnLoad Java_dev_invar_Native_start invar_main Java_dev_mbui_CoreHost_startAlone Java_dev_mbui_CoreHost_stopAlone \
 Java_dev_mbui_CoreHost_acquireAlone Java_dev_mbui_CoreHost_releaseAlone \
 Java_dev_mbui_CoreHost_running Java_dev_mbui_AdbCore_send"
     for sym in $jni; do
@@ -398,6 +420,30 @@ Java_dev_mbui_CoreHost_running Java_dev_mbui_AdbCore_send"
       echo "link-stillfail.sh: $OUT exports an allocator (above)" >&2
       exit 1
     fi
+    ;;
+esac
+# The program's terminals are libghostty-vt's: its mb_host_term_open terminal_ghostty.c's (a strong definition, never
+# term.h's weak one) calling into the library linked in (Windows: imported from ghostty-vt.dll).
+case "$PLATFORM" in
+  macos|ios-sim|ios)
+    nm -m "$OUT" > "$WORK/term-syms.txt"
+    grep -E ' external _mb_host_term_open$' "$WORK/term-syms.txt" | grep -qv weak &&
+      grep -qE ' _ghostty_terminal_new$' "$WORK/term-syms.txt" ||
+      { echo "link-stillfail.sh: $OUT keeps no terminal of libghostty-vt (mb_host_term_open, ghostty_terminal_new)" >&2; exit 1; }
+    ;;
+  linux|android)
+    "$NM" "$OUT" > "$WORK/term-syms.txt"
+    grep -qE ' T mb_host_term_open$' "$WORK/term-syms.txt" && grep -qE ' [Tt] ghostty_terminal_new$' "$WORK/term-syms.txt" ||
+      { echo "link-stillfail.sh: $OUT keeps no terminal of libghostty-vt (mb_host_term_open, ghostty_terminal_new)" >&2; exit 1; }
+    ;;
+  windows)
+    # (a PE keeps no symbol table: what it imports says it)
+    # (LLVM's, on the PATH or beside the clang that linked it)
+    READOBJ="$(command -v llvm-readobj || echo "$(dirname "$(command -v "$CC")")/llvm-readobj")"
+    "$READOBJ" --coff-imports "$OUT" > "$WORK/term-imports.txt"
+    tr -d '\r' < "$WORK/term-imports.txt" | grep -qi 'Name: ghostty-vt.dll' &&
+      tr -d '\r' < "$WORK/term-imports.txt" | grep -q 'Symbol: ghostty_terminal_new ' ||
+      { echo "link-stillfail.sh: $OUT imports no ghostty_terminal_new from ghostty-vt.dll" >&2; exit 1; }
     ;;
 esac
 echo "Linked the pure-Pion $PLATFORM app with $CORE_DESC: $OUT ($(wc -c < "$OUT" | tr -d ' ') B)"

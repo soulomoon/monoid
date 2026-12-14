@@ -33,6 +33,14 @@ pub struct Turn {
   pub mut open_tools : Array[String]
 }
 
+/// A person's clear asked while `turn` said it waits but went on (`called_k` `clear`): done once that same turn ends
+/// stopped (`on_turn_ended_notices_k`), let go on any other end or a failed stop.
+pub struct ClearAfter {
+  pub turn : String
+  pub say : Bool
+  pub read_back : Bool
+}
+
 pub struct QueuedRetry {
   pub kind : String
   pub text : String
@@ -84,6 +92,7 @@ pub enum ActorTimerAction {
   FireSteerSilent(Int, String)
   FireRefill(Int)
   FireToolsRetry(Int)
+  FireOpenRetry
   OpenTimeout(Int)
 }
 
@@ -148,6 +157,10 @@ pub struct Actor {
   pub mut read_back : Bool
   pub mut phase : String
   pub mut turn : Option[Turn]
+  pub mut clear_after : Option[ClearAfter]
+  /// The turn a person's change of its run stopped (`changed` with `now`): taken up again on the new run as it ends
+  /// stopped (`on_turn_ended_notices_k`).
+  pub mut switch_after : Option[String]
   pub mut turn_epoch : Int
   pub mut warm : Bool
   pub mut deferred_end : Option[DeferredEnd]
@@ -165,6 +178,23 @@ pub struct Actor {
   pub mut overloads : Int
   pub mut stall_retries : Int
   pub mut stall_reopens : Int
+  /// Turns in a row that could not reach the model service, each tried again by itself (`net_retry_of`).
+  pub mut net_failures : Int
+  /// It waits to try such a turn again: woken sooner once another turn on its runtime reached its model.
+  pub mut net_waiting : Bool
+  /// GO_ON_AFTER_NETWORK's words, once asked: a turn of them tries again one that could not reach its model, about
+  /// what that one was about (as one of GO_ON_AFTER_OVERLOADED's), however it came to start.
+  pub mut net_words : String
+  /// Startups in a row that timed out, each tried again by itself (`after_open_timeout`).
+  pub mut open_retries : Int
+  /// When the startup that timed out is tried again (`open_retry` armed), for a handover's snapshot.
+  pub mut open_retry_at : Double
+  /// Startups that failed and were left to be tried again by themselves, counted for good: a kick heard before the
+  /// last of them (one queued while it opened) waits on that try rather than starting it again at once.
+  pub mut open_fails : Int
+  /// It tries its runtime's model again now, as the startup it waited to try again (`fire_open_retry_k`): until that
+  /// startup is under way or ended, the others waiting on that model wait on it (`net_probe_busy`).
+  pub mut net_trying : Bool
   pub mut tools_lost : Option[String]
   pub mut tools_lost_heard : Option[Double]
   pub mut tools_restarts : Int
@@ -230,6 +260,8 @@ pub struct Actor {
   pub mut paused_cap : Bool
   pub mut force_session_cap : Bool
   pub mut cap_wait_notified : Bool
+  pub mut cap_account : String
+  pub mut cap_choice : Bool
   pub mut opening_rpc : Option[Int]
   /// Plain IDs of in-flight non-open RPCs for this actor (value-only; zero RC cycles).
   pub rpc_ids : Array[Int]
@@ -250,6 +282,12 @@ pub struct ActorsGen {
   pub store_db : Option[StoreDb]
   pub actor_timers : Map[Int, PendingActorTimer]
   pub mut live : ActorLiveHooks
+  /// The running turns that said they wait (`declareTurn` in the local store): one leaving its wait is told as its
+  /// session's change too.
+  pub waited : Map[String, Bool]
+  /// By runtime, the session whose turn tries again, for all of that runtime's waiting on the model service, whether it
+  /// is reached again (`net_probe_busy`): one at a time, never every waiting session at once.
+  pub net_probes : Map[String, String]
 }
 
 pub fn ActorsGen::new_with_store(
@@ -268,6 +306,8 @@ pub fn ActorsGen::new_with_store(
     store_db: store_db,
     actor_timers: Map::new(),
     live: ActorLiveHooks::noop(),
+    waited: Map::new(),
+    net_probes: Map::new(),
   }
 }
 
@@ -705,6 +745,8 @@ pub fn ActorsGen::actor(self : ActorsGen, key : String, runtime : String) -> Act
         read_back: false,
         phase: "idle",
         turn: None,
+        clear_after: None,
+        switch_after: None,
         turn_epoch: 0,
         warm: false,
         deferred_end: None,
@@ -722,6 +764,13 @@ pub fn ActorsGen::actor(self : ActorsGen, key : String, runtime : String) -> Act
         overloads: 0,
         stall_retries: 0,
         stall_reopens: 0,
+        net_failures: 0,
+        net_waiting: false,
+        net_words: "",
+        open_retries: 0,
+        open_retry_at: 0.0,
+        open_fails: 0,
+        net_trying: false,
         tools_lost: None,
         tools_lost_heard: None,
         tools_restarts: 0,
@@ -786,6 +835,8 @@ pub fn ActorsGen::actor(self : ActorsGen, key : String, runtime : String) -> Act
         paused_cap: false,
         force_session_cap: false,
         cap_wait_notified: false,
+        cap_account: "",
+        cap_choice: false,
         opening_rpc: None,
         rpc_ids: [],
         timers: Map::new(),
@@ -855,6 +906,7 @@ pub fn ActorsGen::mirror(self : ActorsGen, a : Actor) -> Unit {
     ("queued", sessions_core::jint(a.queued)),
     ("seen", sessions_core::jint(a.seen)),
     ("turn", turn_json),
+    ("stale", sessions_core::jbool(a.stale)),
     ("warm", sessions_core::jbool(a.warm)),
     ("deferredEnd", sessions_core::jbool(is_some(a.deferred_end))),
     ("codexUpdate", sessions_core::jbool(is_some(a.codex_update))),
@@ -1163,6 +1215,8 @@ pub fn ActorsGen::close(self : ActorsGen, a : Actor) -> Unit {
     )
   }
   a.turn = None
+  a.clear_after = None
+  a.switch_after = None
   a.turn_epoch = a.turn_epoch + 1
   a.warm = false
   a.deferred_end = None
@@ -1354,8 +1408,37 @@ pub fn ActorsGen::remove_cap_wait(self : ActorsGen, key : String) -> Unit {
   }
 }
 
-/// Serially drain `cap_wait_queue` in strict FIFO order, skipping runtimes already known full
-/// in this pass (`actors.mbt:679-734`).
+/// Upper bound on earlier waiters that could take this account's slots. A pool-wide
+/// waiter on the same runtime might take one, so honor the explicit switch if unsure.
+/// Before recovery a saved choice may have no queue position and a drain cannot resume it.
+fn ActorsGen::cap_wait_ahead(self : ActorsGen, a : Actor) -> Int {
+  if a.cap_account == "" {
+    return -1
+  }
+  let q = self.gen.resources.cap_wait_queue
+  let mut ahead = 0
+  for i in 0..<q.length() {
+    if q[i] == a.key {
+      return ahead
+    }
+    match self.actors.get(q[i]) {
+      Some(other) => {
+        // A drain clears paused_cap before the wake has claimed a slot. Keep its place until a turn exists.
+        let waiting = other.paused_cap || other.cap_wait_notified
+        let pool_waiter = other.cap_account == "" && other.runtime == a.runtime
+        let may_claim = other.cap_account == a.cap_account || pool_waiter
+        if may_claim && waiting && other.phase != "closed" && !is_some(other.turn) {
+          ahead = ahead + 1
+        }
+      }
+      None => ()
+    }
+  }
+  -1
+}
+
+/// Drain in FIFO order. A returning chat can only speak for its own account. A start that tried
+/// the whole pool can block other such starts, but never a chat waiting for a specific account.
 pub fn ActorsGen::drain_cap_queue(self : ActorsGen) -> Unit {
   let gen = self.gen
   if gen.counters.sealed || gen.resources.cap_wait_queue.length() == 0 {
@@ -1367,7 +1450,7 @@ pub fn ActorsGen::drain_cap_queue(self : ActorsGen) -> Unit {
   }
   gen.counters.draining_cap = true
   self.spawn_work(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
-    let blocked_runtimes : Array[String] = []
+    let blocked : Array[String] = []
     let mut idx = 0
     let mut saw_interrupted = false
     sessions_core::iter_sync_k(
@@ -1393,7 +1476,8 @@ pub fn ActorsGen::drain_cap_queue(self : ActorsGen) -> Unit {
               sk(effect::Exit::Succeeded(sessions_core::IterStep::Continue))
               return
             }
-            if array_contains_str(blocked_runtimes, actor.runtime) {
+            let group = if actor.cap_account == "" { actor.runtime } else { actor.cap_account }
+            if array_contains_str(blocked, group) {
               idx = idx + 1
               sk(effect::Exit::Succeeded(sessions_core::IterStep::Continue))
               return
@@ -1409,8 +1493,9 @@ pub fn ActorsGen::drain_cap_queue(self : ActorsGen) -> Unit {
                 _ => ()
               }
               if actor.paused_cap {
-                if !array_contains_str(blocked_runtimes, actor.runtime) {
-                  blocked_runtimes.push(actor.runtime)
+                let full = if actor.cap_account == "" { actor.runtime } else { actor.cap_account }
+                if !array_contains_str(blocked, full) {
+                  blocked.push(full)
                 }
                 match array_index_of_str(gen.resources.cap_wait_queue, key) {
                   Some(pos) => idx = pos + 1

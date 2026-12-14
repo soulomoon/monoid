@@ -370,9 +370,18 @@ void hn_response_free(hn_response *rs) {
 void *hn_http_bytes(const char *method, const char *url, const char *headers, const void *body,
                     int32_t body_len, int wake, int32_t timeout_ms, int32_t most,
                     int32_t *status, int32_t *body_out_len) {
+  return hn_http_bytes_via(method, url, headers, body, body_len, wake, timeout_ms, most, 0, NULL, status, body_out_len);
+}
+
+// As hn_http_bytes, its proxy said by the caller (host_connects' HttpProxyMode): 0 the environment's, 1 `proxy`, 2
+// none (never the environment's).
+void *hn_http_bytes_via(const char *method, const char *url, const char *headers, const void *body,
+                        int32_t body_len, int wake, int32_t timeout_ms, int32_t most, int32_t proxy_mode,
+                        const char *proxy, int32_t *status, int32_t *body_out_len) {
   hn_request rq = {
     .method = method, .url = url, .headers = headers, .body = body, .body_len = (size_t)body_len,
-    .wake = wake, .timeout_ms = timeout_ms, .most = most
+    .wake = wake, .timeout_ms = timeout_ms, .most = most,
+    .direct = proxy_mode == 2, .proxy = proxy_mode == 1 ? proxy : NULL
   };
   hn_response rs;
   if (!hn_http(&rq, &rs)) {
@@ -569,9 +578,18 @@ int32_t hn_http_stream_to_fd(const char *method, const char *url, const char *he
 void *hn_http_full(const char *method, const char *url, const char *headers, const void *body,
                    int32_t body_len, int wake, int32_t timeout_ms, int32_t most,
                    int32_t *status, int32_t *head_out_len, int32_t *body_out_len) {
+  return hn_http_full_via(method, url, headers, body, body_len, wake, timeout_ms, most, 0, NULL, status, head_out_len,
+                          body_out_len);
+}
+
+// As hn_http_full, its proxy said as hn_http_bytes_via's.
+void *hn_http_full_via(const char *method, const char *url, const char *headers, const void *body,
+                       int32_t body_len, int wake, int32_t timeout_ms, int32_t most, int32_t proxy_mode,
+                       const char *proxy, int32_t *status, int32_t *head_out_len, int32_t *body_out_len) {
   hn_request rq = {
     .method = method, .url = url, .headers = headers, .body = body, .body_len = (size_t)body_len,
-    .wake = wake, .timeout_ms = timeout_ms, .most = most
+    .wake = wake, .timeout_ms = timeout_ms, .most = most,
+    .direct = proxy_mode == 2, .proxy = proxy_mode == 1 ? proxy : NULL
   };
   hn_response rs;
   if (!hn_http(&rq, &rs)) {
@@ -606,6 +624,13 @@ static void hn_copy_err(char *dst, int32_t cap, const char *msg) {
 int64_t hn_http_stream_open(const char *method, const char *url, const char *headers,
                             int wake, int32_t timeout_ms, int32_t *out_status,
                             char *out_err, int32_t out_err_cap) {
+  return hn_http_stream_open_via(method, url, headers, wake, timeout_ms, 0, NULL, out_status, out_err, out_err_cap);
+}
+
+// As hn_http_stream_open, its proxy said as hn_http_bytes_via's.
+int64_t hn_http_stream_open_via(const char *method, const char *url, const char *headers,
+                                int wake, int32_t timeout_ms, int32_t proxy_mode, const char *via,
+                                int32_t *out_status, char *out_err, int32_t out_err_cap) {
   if (out_status) *out_status = 0;
   hn_copy_err(out_err, out_err_cap, "");
   char *env_ca = NULL;
@@ -628,7 +653,7 @@ int64_t hn_http_stream_open(const char *method, const char *url, const char *hea
   hn_put_str(&j, url, strlen(url));
   hn_puts(&j, ",\"redirect\":\"manual\"");
   put_headers(&j, headers, 0);
-  const char *proxy = env_proxy(url);
+  const char *proxy = proxy_mode == 2 ? NULL : (proxy_mode == 1 && via && *via ? via : env_proxy(url));
   if (proxy) { hn_puts(&j, ",\"proxy\":"); hn_put_str(&j, proxy, strlen(proxy)); }
   if (env_ca && *env_ca) { hn_puts(&j, ",\"caPem\":"); hn_put_str(&j, env_ca, strlen(env_ca)); }
   if (deadline) {

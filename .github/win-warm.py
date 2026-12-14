@@ -34,7 +34,7 @@ LIBRARY_HEAD = 4 << 20
 # What the app's link takes beyond the packages' [link] libraries (link-stillfail.sh, check-native-host.sh): the C and
 # C++ runtimes clang's objects name by /DEFAULTLIB (clang links the static ones, as MSVC's /MT).
 RUNTIME_LIBS = ["libcmt", "libcpmt", "libvcruntime", "libucrt", "oldnames", "uuid"]
-# The packages' [link.windows] system libraries (stillfail_host, stillfail_host_ts, invar's host) and
+# The packages' [link.windows] system libraries (stillfail_host, invar's host) and
 # check-native-host.sh's: a library named here and not linked costs its read alone.
 SYSTEM_LIBS = [
     "advapi32", "bcrypt", "crypt32", "d2d1", "d3d11", "d3dcompiler", "dwmapi", "dwrite", "dxgi", "gdi32", "kernel32",

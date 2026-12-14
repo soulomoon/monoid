@@ -1,0 +1,164 @@
+import "host_runtime"
+import "host_mesh"
+import "base_codec"
+
+// Reserve at most one inbound and one outbound job per peer in a full
+// PEER_QUEUED_MOST burst. Unlike a request with a reply, each of these may
+// replace earlier pending work. Never submit a call or a stream here.
+pub enum PeerOperation {
+  Digest(String)
+  Pull(String, ImmArray[(String, String)])
+  Tell(String, String)
+}
+
+pub struct PeerWork {
+  priv ws : String
+  priv peer : String
+  priv key : String
+  priv ticket : Int64
+  priv op : PeerOperation
+}
+
+// Serialise changes and commits, not network I/O. Track only outstanding
+// generations. Even an A -> B -> A sequence invalidates the first A.
+pub struct PeerStamp {
+  priv generation : Int64
+  priv last : Int64
+  priv queued_pull : Bool
+}
+
+fn peer_stamp(ticket : Int64, pull : Bool = false) -> PeerStamp {
+  PeerStamp::{ generation: ticket, last: ticket, queued_pull: pull }
+}
+
+pub struct PeerVersions {
+  priv mut serial : Int64
+  priv latest : Map[String, PeerStamp]
+}
+
+fn peer_versions() -> Mutex[PeerVersions] {
+  Mutex::new(PeerVersions::{ serial: 0L, latest: Map::new() })
+}
+
+fn ManagedMcp::submit_refresh(self : ManagedMcp, versions : PeerVersions, ws : String, peer : String, op : PeerOperation) -> host_runtime::Submission {
+  let pk = peer_sync_key(ws, peer)
+  let key = (if op is Tell(_, _) { "out:" } else { "in:" }) + pk
+  let ticket = versions.serial + 1L
+  // A roster hint asks us to look again. It carries no new catalog, so
+  // keep the current reply valid. Never replace a queued authoritative
+  // pull with a hint: that pull already serves as the pending refresh.
+  let stamp = match (op, versions.latest.get(key)) {
+    (Digest(_), Some(prev)) => {
+      if prev.queued_pull { return host_runtime::Submission::Coalesced }
+      PeerStamp::{ ..prev, last: ticket }
+    }
+    _ => peer_stamp(ticket, pull=op is Pull(_, _))
+  }
+  versions.serial = ticket
+  let job = PeerWork::{ ws, peer, key, ticket, op }
+  let sent = match self.refresh {
+    Some(pool) if self.running.load() != 0 => pool.submit(job, key=Some(key))
+    _ => host_runtime::Submission::Closed
+  }
+  match sent {
+    Accepted | Coalesced => versions.latest.set(key, stamp)
+    Full | Closed => {
+      let _ = versions.latest.remove(key)
+      match op {
+        Tell(_, hash) => self.changed_told(ws, peer, false, false, 0L, pk, hash)
+        _ => {
+          // No remote failure. Make the next tools listing eligible immediately.
+          let attempts = self.peer_last_attempt.lock()
+          let _ = attempts.remove(pk)
+          self.peer_last_attempt.unlock()
+        }
+      }
+    }
+  }
+  sent
+}
+
+fn ManagedMcp::queue_digest(self : ManagedMcp, ws : String, peer : String, name : String, now : Int64, force : Bool) -> Unit {
+  let key = peer_sync_key(ws, peer)
+  let versions = self.versions.lock()
+  let synced = self.peer_synced.lock()
+  let cooldown = if synced.contains(key) { SYNCED_REVALIDATE_MS } else { RESYNC_COOLDOWN_MS }
+  self.peer_synced.unlock()
+  let attempts = self.peer_last_attempt.lock()
+  let due = force || (match attempts.get(key) { Some(ts) => now - ts >= cooldown; None => true })
+  if due { attempts.set(key, now) }
+  self.peer_last_attempt.unlock()
+  if due { let _ = self.submit_refresh(versions, ws, peer, PeerOperation::Digest(name)) }
+  self.versions.unlock()
+}
+
+fn ManagedMcp::current_refresh(self : ManagedMcp, job : PeerWork, commit : () -> Unit) -> Bool {
+  let versions = self.versions.lock()
+  let current = self.running.load() != 0 && (match versions.latest.get(job.key) {
+    Some(stamp) => job.ticket >= stamp.generation && job.ticket <= stamp.last
+    None => false
+  })
+  if current { commit() }
+  self.versions.unlock()
+  current
+}
+
+fn ManagedMcp::do_peer_work(self : ManagedMcp, w : World, job : PeerWork) -> Unit {
+  let ws = job.ws
+  let peer = job.peer
+  let now = clock_now_ms(w)
+  let edit = CatalogEdit::{ dirty: false }
+  let state = self.versions.lock()
+  let start = match state.latest.get(job.key) {
+    Some(stamp) if job.ticket >= stamp.generation && job.ticket <= stamp.last => {
+      if stamp.queued_pull { state.latest.set(job.key, PeerStamp::{ ..stamp, queued_pull: false }) }
+      true
+    }
+    _ => false
+  }
+  self.versions.unlock()
+  if start && self.running.load() != 0 {
+    match job.op {
+      Digest(name) => self.sync_peer(job, name, now, edit)
+      Pull(name, targets) => self.fetch_peer_servers(job, name, targets, now, edit)
+      Tell(raw, hash) => match (self.plane, base_codec::json_parse(raw)) {
+        (Some(plane), Ok(req)) => {
+          let (res, unreached) = ask_peer_bounded(plane, self.stop, ws, peer, req)
+          let _ = self.current_refresh(job, fn() -> Unit {
+            self.changed_told(ws, peer, res is Ok(_), unreached, now, peer_sync_key(ws, peer), hash, edit=Some(edit))
+          })
+        }
+        _ => ()
+      }
+    }
+  }
+  let versions = self.versions.lock()
+  match versions.latest.get(job.key) {
+    Some(stamp) if stamp.last == job.ticket => { let _ = versions.latest.remove(job.key) }
+    _ => ()
+  }
+  self.versions.unlock()
+  if edit.dirty { self.persist_catalog() }
+}
+
+// A departing peer may still have a first pull in flight and no catalog yet.
+// Drop both generations before pruning so the reply cannot restore its entry.
+fn ManagedMcp::forget_refreshes(self : ManagedMcp, versions : PeerVersions, gone : (String, String) -> Bool) -> Unit {
+  let remove = fn(pk : String) -> Bool {
+    let parts = pk.split("\u{0}")
+    parts.length() == 2 && gone(parts[0], parts[1])
+  }
+  for k in versions.latest.keys() {
+    let prefix = if k.starts_with("in:") { 3 } else { 4 }
+    if remove(k.slice(prefix, k.length())) { let _ = versions.latest.remove(k) }
+  }
+  let ps = self.peer_synced.lock()
+  for k in ps.keys() { if remove(k) { let _ = ps.remove(k) } }
+  self.peer_synced.unlock()
+  let pa = self.peer_last_attempt.lock()
+  for k in pa.keys() { if remove(k) { let _ = pa.remove(k) } }
+  self.peer_last_attempt.unlock()
+  let lb = self.last_broadcast.lock()
+  for k in lb.keys() { if remove(k) { let _ = lb.remove(k) } }
+  self.last_broadcast.unlock()
+}

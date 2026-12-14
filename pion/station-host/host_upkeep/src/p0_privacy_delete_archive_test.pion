@@ -1,0 +1,588 @@
+// Deterministic Pion unit tests for P0 privacy stop-bleeding & S3 live-copies cleanup:
+// 1. S3 `level_s3` retires old `head/<oldGen>.enc`, drops obsolete batches, and prunes orphan `files/<tag>.enc`
+// 2. Cloud Archive remote delete queue (`drain_delete_queue`) protects shared CAS and fails closed on corrupt manifest
+// 3. Cold-stored `.jsonl.zst` transcripts are stored with `raw: true` (no double zstd) and restore byte-for-byte
+import "base_codec"
+import "crypto"
+import "host_runtime"
+import "locate"
+import "sql_db"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+test "P0-3: level_s3 retires old gen head, drops obsolete batches, and prunes orphan files" {
+  let target = test_s3_target()
+  let key = base_codec::hex_decode(target.encryption_key).unwrap_or(Bytes::new(0))
+  let root = "/tmp/host-upkeep-p0-s3-" + station_sys::random_hex(8).unwrap_or(clock_monotonic_us().to_string())
+  let gen1 = "1700000000000-aaaaaaaa"
+  let gen2 = "1700000010000-bbbbbbbb"
+  let old_batch = "0000000001-0000000001-11111111.ndjson.zst"
+  let cur_batch = "0000000001-0000000002-22222222.ndjson.zst"
+  let batch_dir = root + "/replica/own/w1/" + gen2 + "/log"
+  debug_assert(station_sys::mkdir_p(batch_dir), "mkdir batch_dir")
+  debug_assert(station_sys::write_file_atomic(batch_dir + "/" + cur_batch, "batch2".to_bytes()), "write batch")
+
+  let live_bytes = "live-attachment".to_bytes()
+  let live_hash = crypto::sha256_hex(live_bytes)
+  let live_path = root + "/live.bin"
+  debug_assert(station_sys::write_file_atomic(live_path, live_bytes), "write live file")
+  let orphan_hash = crypto::sha256_hex("orphan-attachment".to_bytes())
+
+  let base = station_replica::s3_known_base(target.prefix, key, "w1", ORIGIN)
+  let old_head_key = base + "head/" + gen1 + ".enc"
+  let old_gen_batch_key = base + "log/" + gen1 + "/" + old_batch + ".enc"
+  let obsolete_cur_batch_key = base + "log/" + gen2 + "/" + old_batch + ".enc"
+  let orphan_file_key = base + "files/" + station_replica::s3_file_tag(key, orphan_hash) + ".enc"
+  let (meta, _) = cas_pack(live_bytes)
+  let live_file_key = station_replica::cas_key(target.prefix, key, "w1", ORIGIN, meta.stored_sha256)
+  let cur_head_key = base + "head/" + gen2 + ".enc"
+
+  let old_files : Map[String, Int64] = Map::new()
+  old_files.set(orphan_hash, 17L)
+  let old_head_obj = station_replica::Head::{ ..test_head(1L, [old_batch], old_files), gen: gen1 }
+  let old_head_ctx = station_replica::Sfb1Context::{ ws: "w1", origin: station_replica::s3_origin_tag(key, ORIGIN), logical_path: "head/" + gen1 }
+  let old_head_salt = station_sys::random_bytes(station_replica::sfb1_salt_len).unwrap_or(Bytes::new(station_replica::sfb1_salt_len))
+  let old_head_sealed = match station_replica::sfb1_seal(key, old_head_ctx, station_replica::head_to_bytes(old_head_obj), old_head_salt) { Ok(b) => b; Err(e) => panic(e) }
+
+  let bucket = CaBucket::new()
+  let held = bucket.objects_in(target.bucket)
+  held.set(old_head_key, old_head_sealed)
+  held.set(old_gen_batch_key, "old-gen-batch".to_bytes())
+  held.set(obsolete_cur_batch_key, "obsolete-cur-batch".to_bytes())
+  held.set(orphan_file_key, "orphan-file".to_bytes())
+
+  let client = station_replica::S3Client::new(target, fn() -> Int64 { 1700000000000L }, bucket.send(target.bucket))
+
+  let known = match list_s3(client, base) { Ok(k) => k; Err(e) => panic(e.why) }
+  let stop = host_runtime::CancelToken::new()
+  let level = S3Level::{ client: client, key: key, base: base, stop: stop }
+  let files : Map[String, Int64] = Map::new()
+  files.set(live_hash, live_bytes.length().to_int64())
+  let head = station_replica::Head::{ ..test_head(2L, [cur_batch], files), gen: gen2 }
+  let paths : Map[String, String] = Map::new()
+  paths.set(live_hash, live_path)
+  // First: corrupted head fails closed (neither retires old head nor prunes orphan file).
+  let corrupt_head_key = base + "head/1600000000000-cccccccc.enc"
+  held.set(corrupt_head_key, "corrupt-ciphertext".to_bytes())
+  let known_corrupt = match list_s3(client, base) { Ok(k) => k; Err(e) => panic(e.why) }
+  match level_s3(level, root, head, known_corrupt, fn(_ : Array[String]) -> Result[Map[String, String], String] { Ok(paths) }, fn(_ : Int64) -> Unit { () }, retire_older_gens=true) {
+    Ok(missing) => debug_assert(missing == 0, "no missing files")
+    Err(e) => panic(e.why)
+  }
+  debug_assert(held.contains(old_head_key), "corrupt head fails closed: old head preserved")
+  debug_assert(held.contains(orphan_file_key), "corrupt head fails closed: orphan file preserved")
+  let _ = held.remove(corrupt_head_key)
+
+  // Second: with all heads valid and retire_older_gens=true, old gen is retired and orphan file is pruned.
+  let known = match list_s3(client, base) { Ok(k) => k; Err(e) => panic(e.why) }
+  match level_s3(level, root, head, known, fn(_ : Array[String]) -> Result[Map[String, String], String] { Ok(paths) }, fn(_ : Int64) -> Unit { () }, retire_older_gens=true) {
+    Ok(missing) => debug_assert(missing == 0, "no missing files")
+    Err(e) => panic(e.why)
+  }
+  debug_assert(!held.contains(old_head_key), "old gen1 head retired")
+  debug_assert(!held.contains(old_gen_batch_key), "old gen1 batch retired")
+  debug_assert(!held.contains(obsolete_cur_batch_key), "obsolete gen2 batch dropped")
+  debug_assert(!held.contains(orphan_file_key), "orphan file pruned")
+  debug_assert(held.contains(cur_head_key), "current gen2 head kept")
+  let cipher = match held.get(live_file_key) { Some(b) => b; None => panic("live file missing from shared CAS") }
+  let ctx = station_replica::Sfb1Context::{ ws: "w1", origin: ORIGIN, logical_path: "cas/" + meta.stored_sha256 }
+  let stored = match station_replica::sfb1_open(key, ctx, cipher) { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(stored == live_bytes, "live attachment bytes match")
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+test "P0-3b: switching include_transcripts=false preserves 2-level transcript_manifest root, leaf, and chunks" {
+  let target = station_replica::NormalizedS3Target::{ ..test_s3_target(), include_transcripts: false }
+  let key = base_codec::hex_decode(target.encryption_key).unwrap_or(Bytes::new(0))
+  let root = "/tmp/monoid-p0-s3-tx-manifest-" + station_sys::random_hex(8).unwrap_or(clock_monotonic_us().to_string())
+  let gen = "1700000000000-aaaaaaaa"
+  let batch = "0000000001-0000000001-11111111.ndjson.zst"
+  let batch_dir = root + "/replica/own/w1/" + gen + "/log"
+  debug_assert(station_sys::mkdir_p(batch_dir), "mkdir log")
+  debug_assert(station_sys::write_file_atomic(batch_dir + "/" + batch, "batch".to_bytes()), "write batch")
+  let live_bytes = "live-attachment".to_bytes()
+  let live_hash = crypto::sha256_hex(live_bytes)
+  let live_path = root + "/live.bin"
+  debug_assert(station_sys::write_file_atomic(live_path, live_bytes), "write live")
+
+  let chunk_bytes = "transcript-chunk-data".to_bytes()
+  let chunk_hash = crypto::sha256_hex(chunk_bytes)
+  let leaf_json = "{\"v\":1,\"files\":{\"" + chunk_hash + "\":" + chunk_bytes.length().to_string() + "}}"
+  let leaf_bytes = leaf_json.to_bytes()
+  let leaf_hash = crypto::sha256_hex(leaf_bytes)
+  let root_json = "{\"v\":1,\"buckets\":{\"" + chunk_hash.slice(0, 2) + "\":\"" + leaf_hash + "\"}}"
+  let root_bytes = root_json.to_bytes()
+  let root_hash = crypto::sha256_hex(root_bytes)
+  let orphan_hash = crypto::sha256_hex("orphan-stale-file".to_bytes())
+
+  let base = station_replica::s3_known_base(target.prefix, key, "w1", ORIGIN)
+
+  let seal_file = fn(hash : String, plain : Bytes) -> (String, Bytes) {
+    let tag = station_replica::s3_file_tag(key, hash)
+    let ctx = station_replica::Sfb1Context::{ ws: "w1", origin: ORIGIN, logical_path: "files/" + hash }
+    let salt = station_sys::random_bytes(station_replica::sfb1_salt_len).unwrap_or(Bytes::new(station_replica::sfb1_salt_len))
+    let sealed = match station_replica::sfb1_seal(key, ctx, plain, salt) { Ok(b) => b; Err(e) => panic(e) }
+    (base + "files/" + tag + ".enc", sealed)
+  }
+
+  let (chunk_key, chunk_sealed) = seal_file(chunk_hash, chunk_bytes)
+  let (leaf_key, leaf_sealed) = seal_file(leaf_hash, leaf_bytes)
+  let (root_key, root_sealed) = seal_file(root_hash, root_bytes)
+  let (live_key, live_sealed) = seal_file(live_hash, live_bytes)
+  let orphan_file_key = base + "files/" + station_replica::s3_file_tag(key, orphan_hash) + ".enc"
+
+  let files : Map[String, Int64] = Map::new()
+  files.set(live_hash, live_bytes.length().to_int64())
+  let prev_head = station_replica::Head::{ ..test_head(1L, [batch], files), gen: gen, transcript_manifest: Some(root_hash) }
+  let head_ctx = station_replica::Sfb1Context::{ ws: "w1", origin: station_replica::s3_origin_tag(key, ORIGIN), logical_path: "head/" + gen }
+  let head_salt = station_sys::random_bytes(station_replica::sfb1_salt_len).unwrap_or(Bytes::new(station_replica::sfb1_salt_len))
+  let head_sealed = match station_replica::sfb1_seal(key, head_ctx, station_replica::head_to_bytes(prev_head), head_salt) { Ok(b) => b; Err(e) => panic(e) }
+
+  let bucket = CaBucket::new()
+  let held = bucket.objects_in(target.bucket)
+  held.set(base + "head/" + gen + ".enc", head_sealed)
+  held.set(base + "log/" + gen + "/" + batch + ".enc", "b".to_bytes())
+  held.set(live_key, live_sealed)
+  held.set(root_key, root_sealed)
+  held.set(leaf_key, leaf_sealed)
+  held.set(chunk_key, chunk_sealed)
+  held.set(orphan_file_key, "orphan".to_bytes())
+
+  let client = station_replica::S3Client::new(target, fn() -> Int64 { 1700000000000L }, bucket.send(target.bucket))
+
+  let next_head = station_replica::Head::{ ..test_head(1L, [batch], files), gen: gen, transcript_manifest: None }
+  let known = match list_s3(client, base) { Ok(k) => k; Err(e) => panic(e.why) }
+  known.head = match s3_read_head(client, base, key, next_head) { Ok(h) => h; Err(e) => panic(e.why) }
+  let level = S3Level::{ client: client, key: key, base: base, stop: host_runtime::CancelToken::new() }
+  let paths : Map[String, String] = Map::new()
+  paths.set(live_hash, live_path)
+  match level_s3(level, root, next_head, known, fn(_ : Array[String]) -> Result[Map[String, String], String] { Ok(paths) }, fn(_ : Int64) -> Unit { () }) {
+    Ok(missing) => debug_assert(missing == 0, "no missing files")
+    Err(e) => panic(e.why)
+  }
+  debug_assert(!held.contains(orphan_file_key), "orphan file pruned while preserving transcript_manifest")
+  debug_assert(held.contains(root_key), "transcript manifest root preserved when include_transcripts=false")
+  debug_assert(held.contains(leaf_key), "transcript manifest leaf preserved when include_transcripts=false")
+  debug_assert(held.contains(chunk_key), "transcript chunk preserved when include_transcripts=false")
+  debug_assert(held.contains(live_key), "live file preserved")
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+test "P0: an unreadable archive root protects data and a retry reclaims the deleted chat" {
+  let rig = CaRig::new()
+  let bucket = rig.bucket
+  let db = rig.db
+  let base_archive = rig.cloud()
+  let (tr1, _, ws1) = rig.add_archived("s1", 1L, 1000L, "sid1")
+  let (_, _, ws2) = rig.add_archived("s2", 2L, 1000L, "sid2")
+  debug_assert(station_sys::write_file_atomic(ws1 + "/uploads/shared.bin", "SHARED".to_bytes()), "s1 shared")
+  debug_assert(station_sys::write_file_atomic(ws2 + "/uploads/shared.bin", "SHARED".to_bytes()), "s2 shared")
+  debug_assert(station_sys::write_file_atomic(ws1 + "/uploads/only1.bin", "ONLY1".to_bytes()), "s1 only1")
+  debug_assert(station_sys::write_file_atomic(ws2 + "/uploads/only2.bin", "ONLY2".to_bytes()), "s2 only2")
+  let _ = station_sys::unlink(tr1)
+  let zst_path = tr1 + ".zst"
+  let zst_bytes = match ca_zstd_all("{\"type\":\"user\",\"text\":\"hello\"}\n".to_bytes()) { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(station_sys::write_file_atomic(zst_path, zst_bytes), "write zst transcript")
+
+  let archive = CloudArchive::new(CloudArchiveConfig::{
+    ..base_archive.cfg,
+    locate_fn: fn(sources : Array[locate::Source], _places : Array[String]) -> Result[Array[(String, String)], String] {
+      let out : Array[(String, String)] = []
+      for source in sources {
+        if source.id == "sid1" { out.push((zst_path, "claude")) }
+      }
+      Ok(out)
+    },
+  })
+  rig.now_ref[0] = 1000L + 16L * CLOUD_DAY_MS
+  let sealed = match archive.upkeep(db, rig.now_ref[0]) { Ok(r) => r; Err(e) => panic(e) }
+  debug_assert(sealed.sealed == 2 && sealed.evicted == 2, "both chats sealed and evicted")
+  let r1 = ca_receipt(rig, "s1")
+  let r2 = ca_receipt(rig, "s2")
+  let (cat, text) = ca_published(archive, r1)
+  let m1 = match cat.manifest(r1.manifest_key, text) { Ok(m) => m; Err(e) => panic(e) }
+  debug_assert(m1.transcripts.length() == 1 && m1.transcripts[0].chunks.length() == 1, "one zst chunk")
+  let chunk = m1.transcripts[0].chunks[0]
+  debug_assert(chunk.raw && chunk.comp_size == chunk.raw_size, "zst chunk stored raw")
+  let packed_id = ca_catalog_value(cat, chunk.key)
+  debug_assert(cat.read_small(packed_id).unwrap_or(Bytes::new(0)) == zst_bytes, "stored zst bytes match")
+  match cloud_bring_back(rig.root, CA_ORIGIN, db, archive.targets(false), bucket.send("kept"), rig.now_ref[0], "s1", true, true) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  debug_assert(station_sys::read_file_strict(zst_path).unwrap_or(Bytes::new(0)) == zst_bytes, "restored zst bytes match")
+  match archive.evict_now(db, "s1") { Ok(v) => debug_assert(v, "s1 let go again"); Err(e) => panic(e) }
+
+  let mut shared = ""
+  let mut exclusive = ""
+  for a in m1.attachments {
+    if a.name == "shared.bin" { shared = a.key }
+    if a.name == "only1.bin" { exclusive = a.key }
+  }
+  debug_assert(shared != "" && exclusive != "", "attachment references")
+  let removed = [m1.chat_key, exclusive, chunk.key]
+  let old_objects : Array[String] = []
+  for ref in removed { old_objects.push(ca_archived_object(cat, ref)) }
+  let shared_object = ca_archived_object(cat, shared)
+  let root_id = match cat.state { Some(state) => state.root.unwrap_or(""); None => "" }
+  debug_assert(station_replica::is_hash(root_id), "the current catalog root")
+  let root_key = cat.base + "/idx/" + root_id + ".enc"
+  let saved = match bucket.objects.get(root_key) { Some(b) => b; None => panic("missing catalog root") }
+  bucket.objects.set(root_key, "corrupted-ciphertext".to_bytes())
+  let st = station_store::Store::{ db: db, path: rig.root + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  let routes = Some(delete_routes(CA_ORIGIN, "ws", [], (archive.cfg.backup)()))
+  match st.delete_session("s1", routes=routes, now=rig.now_ref[0]) {
+    Ok(v) => debug_assert(v, "delete s1")
+    Err(e) => panic(e.message)
+  }
+  debug_assert(archive.drain_delete_queue(db).unwrap_or(-1) == 0, "corrupt root blocks deletion")
+  debug_assert(station_store::cloud_delete_pending(db, ["r2"]).unwrap_or(-1) == 1, "queue item retained")
+  for path in old_objects { debug_assert(bucket.objects.contains(path), "the unreadable root protects all data") }
+  debug_assert(bucket.objects.contains(shared_object), "the unreadable root also protects shared data")
+  bucket.objects.set(root_key, saved)
+  debug_assert(archive.drain_delete_queue(db).unwrap_or(-1) == 1, "the retry drains the deletion")
+  let after = ca_catalog(archive, r1)
+  debug_assert(after.get(r1.manifest_key) is Ok(None), "the deleted manifest is gone")
+  for ref in removed { debug_assert(after.get(ref) is Ok(None), "the deleted content is no longer reachable") }
+  match archive.compact(db, rig.now_ref[0], true, workspace="ws") { Ok(_) => (); Err(e) => panic(e) }
+  for path in old_objects { debug_assert(!bucket.objects.contains(path), "the physical object is reclaimed") }
+  match cloud_bring_back(rig.root, CA_ORIGIN, db, archive.targets(false), bucket.send("kept"), rig.now_ref[0], "s2", true, true) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  debug_assert(station_sys::read_file_strict(ws2 + "/uploads/shared.bin").unwrap_or(Bytes::new(0)).to_string() == "SHARED", "shared bytes restored")
+  debug_assert(station_sys::read_file_strict(ws2 + "/uploads/only2.bin").unwrap_or(Bytes::new(0)).to_string() == "ONLY2", "surviving bytes restored")
+  match st.delete_session("s2", routes=routes, now=rig.now_ref[0]) { Ok(v) => debug_assert(v, "delete s2"); Err(e) => panic(e.message) }
+  debug_assert(archive.drain_delete_queue(db).unwrap_or(-1) == 1, "final deletion drains")
+  match archive.compact(db, rig.now_ref[0], true, workspace="ws") { Ok(_) => (); Err(e) => panic(e) }
+  let final = ca_catalog(archive, r2)
+  debug_assert(final.entries("a:").unwrap_or([("missing", "result")]).length() == 0, "no archive manifests remain")
+  for path in bucket.objects.keys() { debug_assert(!path.contains("/objects/"), "no archive data remains") }
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "P0: a recovered survivor keeps shared content after the original anchor is erased" {
+  let rig = CaRig::new()
+  let bucket = rig.bucket
+  let db = rig.db
+  let archive = rig.cloud()
+  let (_, _, ws_a) = rig.add_archived("sa", 1L, 1000L, "sida")
+  let (_, _, ws_b) = rig.add_archived("sb", 2L, 1000L, "sidb")
+  let (_, _, ws_c) = rig.add_archived("sc", 3L, 1000L, "sidc")
+  cb_run(db, "UPDATE sessions SET conv = 'sa' WHERE key = 'sb'")
+  debug_assert(station_sys::write_file_atomic(ws_a + "/uploads/shared.bin", "SHARED-PION".to_bytes()), "sa shared")
+  debug_assert(station_sys::write_file_atomic(ws_a + "/uploads/a-only.bin", "A-ONLY".to_bytes()), "sa exclusive")
+  debug_assert(station_sys::write_file_atomic(ws_b + "/uploads/shared.bin", "SHARED-PION".to_bytes()), "sb shared")
+  debug_assert(station_sys::write_file_atomic(ws_c + "/uploads/shared.bin", "SHARED-PION".to_bytes()), "sc shared")
+  debug_assert(station_sys::write_file_atomic(ws_c + "/uploads/c-only.bin", "C-ONLY-PION".to_bytes()), "sc exclusive")
+
+  let t_seal = 1000L + 14L * CLOUD_DAY_MS
+  rig.now_ref[0] = t_seal
+  let r_seal = match archive.upkeep(db, t_seal) { Ok(r) => r; Err(e) => panic(e) }
+  debug_assert(r_seal.sealed == 2, "sealed AB and C")
+  let t_evict = t_seal + CLOUD_DAY_MS
+  rig.now_ref[0] = t_evict
+  let r_evict = match archive.upkeep(db, t_evict) { Ok(r) => r; Err(e) => panic(e) }
+  debug_assert(r_evict.evicted == 2, "evicted AB and C")
+
+  let r_ab = ca_receipt(rig, "sa")
+  let r_c = ca_receipt(rig, "sc")
+  let (cat, text) = ca_published(archive, r_ab)
+  let m_ab = match cat.manifest(r_ab.manifest_key, text) { Ok(m) => m; Err(e) => panic(e) }
+  debug_assert(m_ab.members.contains("sa") && m_ab.members.contains("sb"), "both members in the original manifest")
+  let mut shared = ""
+  let mut a_only = ""
+  for a in m_ab.attachments {
+    if a.name == "shared.bin" { shared = a.key }
+    if a.name == "a-only.bin" { a_only = a.key }
+  }
+  debug_assert(shared != "" && a_only != "", "shared and exclusive attachment references")
+  let a_object = ca_archived_object(cat, a_only)
+  let st = station_store::Store::{ db: db, path: rig.root + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  let routes = Some(delete_routes(CA_ORIGIN, "ws", [], (archive.cfg.backup)()))
+  match st.delete_session("sa", routes=routes, now=rig.now_ref[0]) { Ok(v) => debug_assert(v, "delete sa"); Err(e) => panic(e.message) }
+  debug_assert(archive.drain_delete_queue(db).unwrap_or(-1) == 1, "the anchor deletion drains")
+  let rb = ca_receipt(rig, "sb")
+  let (replaced, updated) = ca_published(archive, rb)
+  let survivor = match replaced.manifest(rb.manifest_key, updated) { Ok(m) => m; Err(e) => panic(e) }
+  debug_assert(survivor.members == ["sb"] && !survivor.threads.contains(1L), "the manifest keeps only the survivor")
+  debug_assert(replaced.get(a_only) is Ok(None), "the anchor's attachment is no longer reachable")
+
+  cb_run(db, "DELETE FROM cloud_archives WHERE conversation_key = 'sb'")
+  match st.delete_session("sc", routes=routes, now=rig.now_ref[0]) { Ok(v) => debug_assert(v, "delete sc"); Err(e) => panic(e.message) }
+  rig.now_ref[0] = t_evict + CLOUD_DAY_MS
+  let _ = match archive.upkeep(db, rig.now_ref[0]) { Ok(r) => r; Err(e) => panic(e) }
+  let found = ca_receipt(rig, "sb")
+  match archive.compact(db, rig.now_ref[0], true, workspace="ws") { Ok(_) => (); Err(e) => panic(e) }
+  let recovered = ca_catalog(archive, found)
+  debug_assert(bucket.objects.contains(ca_archived_object(recovered, shared)), "the survivor still holds shared data")
+  debug_assert(recovered.get(r_c.manifest_key) is Ok(None), "sc's manifest is gone")
+  debug_assert(!bucket.objects.contains(a_object), "the old object with sa's attachment is gone")
+
+  match cloud_bring_back(rig.root, CA_ORIGIN, db, archive.targets(false), bucket.send("kept"), rig.now_ref[0], "sb", true, true) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  debug_assert(station_sys::read_file_strict(ws_b + "/uploads/shared.bin").unwrap_or(Bytes::new(0)).to_string() == "SHARED-PION", "sb shared bytes restored")
+  debug_assert(station_sys::lstat_raw(ws_a + "/uploads/a-only.bin").is_none(), "restore does not materialize sa's attachment")
+  debug_assert(cb_count(db, "SELECT COUNT(*) AS c FROM threads WHERE id = 1") == 0, "restore does not revive sa's thread")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+fn cmft_archived_worker(rig : CaRig) -> (String, String, Int64) {
+  let db = rig.db
+  let (transcript, upload, _) = rig.add_archived("worker", 1L, 1000L, "rt-worker")
+  let due = 4L + 30L * CLOUD_DAY_MS
+  cb_run(db,
+    "CREATE TABLE cmft_short_lived(session TEXT PRIMARY KEY,first_id TEXT,version INTEGER,days INTEGER,explicit INTEGER,due INTEGER);" +
+    "CREATE TABLE cloud_channel_sessions(chat_key TEXT,transport TEXT,outbound_mode TEXT,meta_json TEXT);" +
+    "CREATE TABLE cloud_channel_inbound(id TEXT,chat_key TEXT);" +
+    "UPDATE sessions SET connect='channel' WHERE key='worker';" +
+    "UPDATE threads SET home='worker' WHERE id=1;" +
+    "DELETE FROM turns WHERE id='turn1-worker';" +
+    "UPDATE turns SET declared='all_done' WHERE id='turn2-worker';" +
+    "INSERT INTO cloud_channel_sessions VALUES('worker','connect','mcp_only','{\"ephemeral\":true,\"retention_days\":30}');" +
+    "INSERT INTO cloud_channel_inbound VALUES('m1-worker','worker');" +
+    "INSERT INTO cmft_short_lived VALUES('worker','m1-worker',1,30,1," + due.to_string() + ");",
+  )
+  (transcript, upload, due)
+}
+
+test "CMFT retention skips remote eviction checks and protects chats that qualify during a read" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let (transcript, upload, _) = cmft_archived_worker(rig)
+  let cfg = rig.cloud().cfg
+  let mut requests = 0
+  let mut restore_inbound = false
+  let archive = CloudArchive::new(CloudArchiveConfig::{
+    ..cfg,
+    send: fn(method : String, url : String, headers : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+      requests += 1
+      let response = (cfg.send)(method, url, headers, body)?
+      if restore_inbound && response.status == 206 && url.contains("/objects/bundle/") {
+        cb_run(db, "INSERT INTO cloud_channel_inbound VALUES('m1-worker','worker')")
+        restore_inbound = false
+      }
+      Ok(response)
+    },
+  })
+  rig.now_ref[0] = 1000L + 14L * CLOUD_DAY_MS
+  debug_assert(live_ok(archive.upkeep(db, rig.now_ref[0])).sealed == 1, "seal the worker before eviction is due")
+  for day in [16L, 17L] {
+    rig.now_ref[0] = 1000L + day * CLOUD_DAY_MS
+    let ranges = rig.bucket.ranges
+    let result = live_ok(archive.upkeep(db, rig.now_ref[0]))
+    debug_assert(result.sealed == 0 && result.evicted == 0 && rig.bucket.ranges == ranges, "upkeep skips bundle verification")
+    let before = requests
+    debug_assert(!live_ok(archive.evict_if_due(db, "worker", rig.now_ref[0], (cfg.backup)().evict_archived_after_days)), "keep the evidence after 15 days")
+    debug_assert(!live_ok(archive.evict_now(db, "worker")), "manual eviction keeps the evidence")
+    debug_assert(requests == before, "neither eviction path contacts the bucket")
+  }
+  // The retention row alone does not qualify the worker. Restore the missing evidence during the read.
+  cb_run(db, "DELETE FROM cloud_channel_inbound WHERE id='m1-worker'")
+  restore_inbound = true
+  debug_assert(!live_ok(archive.evict_now(db, "worker")) && !restore_inbound, "the transaction checks retention again after the range read")
+  debug_assert(station_store::cloud_evicted_session(db, "worker") is Ok(false) && cb_count(db, "SELECT COUNT(*) AS c FROM entries WHERE thread = 1") == 2, "keep both local entries")
+  debug_assert(station_sys::lstat_raw(transcript).is_some() && station_sys::lstat_raw(upload).is_some(), "keep both local files")
+  cb_run(db, "DELETE FROM cmft_short_lived WHERE session='worker'")
+  debug_assert(live_ok(archive.upkeep(db, rig.now_ref[0])).evicted == 1, "ordinary eviction resumes when retention ends")
+  debug_assert(station_sys::lstat_raw(transcript).is_none() && station_sys::lstat_raw(upload).is_none(), "release both files")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "CMFT retention preserves the sealed evidence until expiry and reclaims its archive" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let (transcript, upload, due) = cmft_archived_worker(rig)
+  let archive = rig.cloud()
+  rig.now_ref[0] = 1000L + 16L * CLOUD_DAY_MS
+  let result = live_ok(archive.upkeep(db, rig.now_ref[0]))
+  debug_assert(result.sealed == 1 && result.evicted == 0, "the short-lived worker is sealed without eviction")
+  debug_assert(station_sys::lstat_raw(transcript).is_some() && station_sys::lstat_raw(upload).is_some(), "retention evidence stays local")
+  let receipt = ca_receipt(rig, "worker")
+  let payload : Array[String] = []
+  for path in rig.bucket.objects.keys() { if path.contains("/objects/") { payload.push(path) } }
+  debug_assert(payload.length() > 0, "the archive has physical payload")
+  let st = station_store::Store::{ db: db, path: rig.root + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  let routes = Some(delete_routes(CA_ORIGIN, "ws", [], (archive.cfg.backup)()))
+  let expire = fn(now : Int64) -> Result[Bool, sql_db::SqlError] {
+    st.delete_session("worker", now=now, routes=routes, may_delete=Some(fn(t : sql_db::Db) -> Bool {
+      t.first(station_store::CMFT_READY, [base_codec::json_str("worker"), sql_db::int64_to_json(now)]) is Ok(Some(_))
+    }))
+  }
+  debug_assert(expire(due - 1L) is Ok(false), "the expiry transaction refuses one millisecond early")
+  debug_assert(live_ok(catalog_sql(station_store::cloud_delete_queue_list(db))).length() == 0, "no remote cleanup is queued early")
+  rig.now_ref[0] = due
+  debug_assert(expire(due) is Ok(true), "the completed worker expires at the exact deadline")
+  debug_assert(live_ok(archive.drain_delete_queue(db)) == 1, "the expiry queues and drains one remote deletion")
+  debug_assert(live_ok(catalog_sql(station_store::cloud_delete_queue_list(db))).length() == 0, "the queue is empty")
+  for path in payload { debug_assert(!rig.bucket.objects.contains(path), "removed archived payload " + path) }
+  let after = ca_catalog(archive, receipt)
+  debug_assert(live_ok(after.entries("")).length() == 0, "no active catalog entries remain")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "seal removes unpublished objects and restores a commit after lost PUT responses" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let (_, upload, workspace) = rig.add_archived("s1", 1L, 1000L, "rt-1")
+  let _ = rig.add_archived("neighbor", 2L, 1000L, "rt-2")
+  debug_assert(station_sys::write_file_atomic(workspace + "/uploads/unique.bin", "only here".to_bytes()), "the next seal needs a new bundle")
+  let message = cc_repeat("long chat ", 60000)
+  debug_assert(db.run("UPDATE entries SET text=?1 WHERE thread=1 AND n=1", [base_codec::json_str(message)]).is_ok(), "large chat uses a direct object")
+  let cfg = rig.cloud().cfg
+  let mut mode = ""
+  let orphans : Map[String, String] = Map::new()
+  let uploaded : Map[String, Bool] = Map::new()
+  let mut delete_batches = 0
+  let mut cancelled = false
+  let mut lost_fence = false
+  let archive = CloudArchive::new(CloudArchiveConfig::{
+    ..cfg,
+    send: fn(method : String, url : String, headers : Map[String, String], body : Bytes) -> Result[station_replica::S3HttpResponse, String] {
+      if mode != "" && mode != "fence" && method == "POST" && ca_query_param(url, "delete").is_some() {
+        delete_batches += 1
+        let keys = station_replica::extract_all_xml_tags(body.to_string(), "Key")
+        debug_assert(keys.length() == uploaded.length(), "one batch names every newly uploaded key")
+        for key in keys { debug_assert(uploaded.contains(key), "the batch names only new objects and index pages") }
+        if mode == "cleanup" {
+          let failed = orphans["cleanup"]
+          let response = StringBuilder::new()
+          response.write_string("<DeleteResult>")
+          for key in keys {
+            let escaped = station_replica::escape_xml(key)
+            if key == failed {
+              response.write_string("<Error><Key>" + escaped + "</Key><Code>AccessDenied</Code><Message>Cleanup failed</Message></Error>")
+            } else {
+              let _ = rig.bucket.objects.remove(key)
+              response.write_string("<Deleted><Key>" + escaped + "</Key></Deleted>")
+            }
+          }
+          response.write_string("</DeleteResult>")
+          return Ok(station_replica::S3HttpResponse::{ status: 200, headers: Map::new(), body: response.to_string().to_bytes() })
+        }
+      }
+      let response = (cfg.send)(method, url, headers, body)?
+      if method == "PUT" && response.status == 200 {
+        let prefix = "http://127.0.0.1:9000/kept/"
+        let path = ca_unquote(url.slice(prefix.length(), url.length()))
+        if mode != "" && mode != "fence" && (path.contains("/objects/") || path.contains("/idx/")) {
+          uploaded.set(path, true)
+        }
+        let lost = if mode == "cleanup" { "bundle" } else { mode }
+        if (lost == "chat" || lost == "bundle") && path.contains("/objects/" + lost + "/") {
+          orphans.set(mode, path)
+          return Err("lost " + lost + " PUT response")
+        }
+        if mode == "final check" && path.contains("/idx/") && !cancelled {
+          cancelled = true
+          cloud_deleting_begin("s1")
+        }
+        if mode == "fence" && url.ends_with("/fence.enc") && headers.get("if-match").is_some() {
+          lost_fence = true
+          return Err("lost fence PUT response")
+        }
+      }
+      Ok(response)
+    },
+  })
+  let now = 1000L + 14L * CLOUD_DAY_MS
+  rig.now_ref[0] = now
+  let target = archive.targets(true)[0]
+  let open = fn() -> Catalog { live_ok(Catalog::open(archive.client_of(target), "ws", CA_ORIGIN, None)) }
+  let neighbor = live_ok(archive.seal(db, "neighbor", target.id))
+  let (prior, prior_text) = ca_published(archive, neighbor)
+  let neighbor_manifest = live_ok(prior.manifest(neighbor.manifest_key, prior_text))
+  debug_assert(neighbor_manifest.attachments.length() == 1, "the neighbor holds the shared upload")
+  let shared = ca_archived_object(prior, neighbor_manifest.attachments[0].key)
+  let old_paths = rig.bucket.objects.keys()
+  for kind in ["chat", "bundle", "final check", "cleanup"] {
+    mode = kind
+    uploaded.clear()
+    delete_batches = 0
+    let result = archive.seal(db, "s1", target.id)
+    if kind == "final check" { cloud_deleting_end("s1") }
+    let original = match kind {
+      "chat" => "S3 upload failed: offline"
+      "final check" => "Conversation changed during seal"
+      _ => s3_error_text(station_replica::S3ErrorKind::Offline)
+    }
+    match result {
+      Err(e) => debug_assert(e == original, kind + ": the seal returned " + e)
+      _ => debug_assert(false, kind + ": the seal must fail")
+    }
+    debug_assert(delete_batches == 1, "the failed seal tries cleanup once")
+    if kind == "final check" {
+      let mut pages = 0
+      for path in uploaded.keys() { if path.contains("/idx/") { pages = pages + 1 } }
+      debug_assert(cancelled && pages == 2, "the final check runs after both index writes")
+    }
+    let failed = orphans.get("cleanup").unwrap_or("")
+    for path in uploaded.keys() {
+      debug_assert(rig.bucket.objects.contains(path) == (path == failed), "only a key the batch refused can remain")
+    }
+    for path in old_paths { debug_assert(rig.bucket.objects.contains(path), "the neighbor's objects and index pages stay") }
+    let published = live_ok(open().entries("a:"))
+    debug_assert(published.length() == 1 && published[0].0 == neighbor.manifest_key && published[0].1 == prior_text, "only the neighbor is published")
+  }
+  mode = "fence"
+  debug_assert(archive.seal(db, "s1", target.id).is_err() && lost_fence, "the client sees the lost fence response")
+  debug_assert(cb_count(db, "SELECT COUNT(*) AS c FROM cloud_archives WHERE conversation_key='s1'") == 0, "there is no acknowledged local receipt")
+  let catalog = open()
+  let manifests = live_ok(catalog.entries("a:"))
+  debug_assert(manifests.length() == 2, "the fence committed the second manifest")
+  let (key, value) = if manifests[0].0 == neighbor.manifest_key { manifests[1] } else { manifests[0] }
+  let manifest = live_ok(catalog.manifest(key, value))
+  let committed = ca_archived_object(catalog, manifest.chat_key)
+  debug_assert(committed != orphans["chat"] && rig.bucket.objects.contains(committed), "the commit points to a fresh chat object")
+  let mut reuses_upload = false
+  for attachment in manifest.attachments {
+    if attachment.name == "shot.png" { reuses_upload = ca_archived_object(catalog, attachment.key) == shared }
+  }
+  debug_assert(reuses_upload, "both manifests share the same upload object")
+  let failed = orphans["cleanup"]
+  mode = ""
+  live_ok(archive.compact(db, now, false))
+  debug_assert(rig.bucket.objects.contains(failed), "the first sweep gives the failed key its grace period")
+  rig.now_ref[0] = now + CLOUD_DAY_MS
+  live_ok(archive.compact(db, rig.now_ref[0], false))
+  debug_assert(!rig.bucket.objects.contains(failed), "the sweep reclaims the failed key")
+  debug_assert(rig.bucket.objects.contains(committed) && rig.bucket.objects.contains(shared), "the committed chat and shared upload stay")
+  debug_assert(live_ok(open().get(key)) == Some(value), "the published manifest is unchanged")
+
+  // A restored station knows the conversation is cold but lacks its local receipt.
+  cb_run(db, "UPDATE sessions SET cloud_evicted_at=1 WHERE key='s1'; UPDATE threads SET cloud_evicted_at=1 WHERE id=1; DELETE FROM entries WHERE thread=1 AND n=1")
+  debug_assert(station_sys::unlink(upload), "start with no local upload")
+  debug_assert(live_ok(archive.recover_receipts(db)) == 1 && ca_receipt(rig, "s1").manifest_key == key, "recover the exact committed archive")
+  live_ok(cloud_bring_back(rig.root, CA_ORIGIN, db, [target], cfg.send, rig.now_ref[0], "s1", true, true))
+  let restored = db.first("SELECT text FROM entries WHERE thread=1 AND n=1", [])
+  debug_assert(match restored { Ok(Some(row)) => text_of(row, "text") == message; _ => false }, "the committed chat restores the original text")
+  debug_assert(station_sys::read_file_strict(upload).unwrap_or(Bytes::new(0)) == "a picture".to_bytes(), "the committed attachment restores byte-for-byte")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "one chat deletion queues all 65 targets and drains in pages" {
+  let rig = CaRig::new()
+  let _ = rig.add_archived("many",1L,1000L,"sid-many")
+  debug_assert(rig.db.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<65) INSERT INTO cloud_archives(conversation_key,target_id,ws,archive_id,manifest_key,manifest_sha256,max_archived_at,max_entry_n_json,has_chat,has_transcripts,uploaded_at) SELECT 'many','target-'||i,'ws','a','manifest-'||i,'sha',1,'{}',1,1,1 FROM n").is_ok(), "seed receipts")
+  let st = station_store::Store::{ db: rig.db, path: rig.root + "/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false }
+  debug_assert(st.delete_session("many") is Ok(true), "delete through Store")
+  debug_assert(station_store::cloud_delete_queue_list(rig.db).unwrap_or([]).length() == 64, "first page")
+  let all = station_store::cloud_delete_queue_list(rig.db,limit=65).unwrap_or([])
+  debug_assert(all.length() == 65, "all queued")
+  let seen : Map[String,String] = Map::new()
+  for item in all { seen.set(item.target_id,item.manifest_key) }
+  for n in 1..<66 {
+    debug_assert(seen.get("target-" + n.to_string()) == Some("manifest-" + n.to_string()), "receipt " + n.to_string())
+  }
+  debug_assert(match station_store::cloud_receipts(rig.db,"many") { Ok(xs) => xs.length() == 0; Err(_) => false }, "no receipts left")
+  rig.db.close()
+  ca_cleanup(rig.root)
+}

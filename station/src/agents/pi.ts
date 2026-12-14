@@ -9,12 +9,18 @@
 //   compaction on overflow, steered messages) and ends with `agent_settled`: the station's turn is that whole run;
 // - the profile's provider and the station's tools are this process's alone, given by the station's extension
 //   (./pi-bridge.mjs, STILLFAIL_PI_SETUP): the provider registered as "stillfail" on pi-ai's routes as DeepSeek
-//   Harness's are (profiles.ts `piRoute`), its key read from STILLFAIL_PI_KEY; the station's tools its built-in MCP's,
-//   declared to the model as mcp__stillfail__<tool>. Pi's own files in its directory (models.json, mcp.json) are shared
-//   by every session of the profile, each of a model of its own;
+//   Harness's are (profiles.ts `piRoute`), its key read from STILLFAIL_PI_KEY; the station's tools its built-in MCP's
+//   (`/mcp/core`), declared to the model as mcp__stillfail__<tool>, and each third-party server the station hosts for
+//   the session on a mount of its own (`/mcp/x/<mount>`, as Claude Code's, named `sf_<server>` or
+//   `sfx_<head>_<hash>`: mcp-mounts.ts `piMountName`), deferred behind Pi's `tool_search`. Pi's own files in its directory (models.json, mcp.json) are shared by every session of the profile,
+//   each of a model of its own;
+// - a profile signed in to the Google AI Ultra plan (Pi's own sign-in, accounts/ultra.ts, kept in its directory's
+//   auth.json, which Pi renews itself) has no route and no provider of the station's: the session runs the plan's
+//   model as Pi names it (`google-ai-ultra/<model>`, Pi 1.9.0);
 // - nothing of the person's Pi: its directory (PI_CODING_AGENT_DIR) is the profile home's pi/, no extension but the
-//   built-in MCP and the station's, no skill but the session's workspace's, no project-local Pi resource (`--no-approve`:
-//   a project's extension would run inside the process the station speaks to), no update check and no telemetry;
+//   built-in MCP, the built-in tool search and the station's, no skill but the session's workspace's, no project-local
+//   Pi resource (`--no-approve`: a project's extension would run inside the process the station speaks to), no update
+//   check and no telemetry;
 // - the station's instructions after Pi's own system prompt (`--append-system-prompt`, a file per session).
 // A dialog an extension opens (`extension_ui_request`) has nobody to answer it here: it is cancelled at once.
 import { mkdir, stat, writeFile } from "node:fs/promises";
@@ -27,10 +33,16 @@ import { log } from "../ops/log.ts";
 import { peerHttpBase } from "../tools/http.ts";
 import { type Events, type Replayed, OwnProcessDriver, OwnProcessSession, type TurnState, parseLine } from "./own-process.ts";
 import { PI_KEY, expandRoute, piRoute, profileEnv, profileModel, type PiRoute } from "./profiles.ts";
+import { ultraModel, ultraOf } from "../accounts/ultra.ts";
 import type { RunnerInfo } from "./runner.ts";
 import { cleanEnv, uuid, type OpenOptions } from "./runtime.ts";
 import { keepLocal } from "../ops/agent-env.ts";
 import { applyGitIdentityEnv } from "../ops/git-identity.ts";
+import { mcpMounts, normalizeMcpUrl } from "./claude.ts";
+import { piMountName } from "../tools/mcp-mounts.ts";
+
+/// The workspace's plugins' mount on the Pion station (station_drivers `CLAUDE_PLUGINS_MOUNT`), never a server's.
+const PLUGINS_MOUNT = "sf_plugins";
 
 type Json = any;
 
@@ -96,10 +108,27 @@ export type PiSetup = { args: string[]; setup: Json };
 /// The process's arguments and its extension's setup for a session. A profile that brings its own configuration (custom
 /// variables) names its model as Pi finds it (its own providers, by the person's variables).
 export function piSetup(route: PiRoute | null, model: string | undefined, options: OpenOptions, file: string, instructions: string | null, bridge = BRIDGE): PiSetup {
-  const args = ["--mode", "rpc", "--offline", "--no-extensions", "-e", "builtin:mcp", "-e", bridge, "--no-approve", "--no-skills", "--session", file];
+  // (Pi has no text-only run: its own shell and file tools would be there: runtime.ts `textOnly`)
+  if (options.textOnly) throw new Error("pi: textOnly is not supported");
+  const args = ["--mode", "rpc", "--offline", "--no-extensions", "-e", "builtin:mcp", "-e", "builtin:tool-search", "-e", bridge, "--no-approve", "--no-skills", "--session", file];
   if (options.skills !== undefined) args.push("--skill", options.skills);
   if (instructions !== null) args.push("--append-system-prompt", instructions);
-  const setup: Json = { tools: { url: options.mcpUrl } };
+  // The station's own tools at `/mcp/core`; each third-party server it hosts for the session on a mount of its own, as
+  // Claude Code's are (claude.ts `mcpMounts`), named as Pi keeps it apart (`piMountName`), which the bridge defers
+  // behind Pi's `tool_search`. None for a session with no local tools; no tools where the station gives no address.
+  const base = normalizeMcpUrl(options.mcpUrl);
+  const setup: Json = {};
+  if (base !== "") {
+    const servers: { name: string; url: string }[] = [];
+    const names = new Set<string>(["stillfail", PLUGINS_MOUNT]);
+    for (const { display, url } of options.noLocalTools ? [] : mcpMounts(base, options.mcpServers ?? [])) {
+      const name = piMountName(display);
+      if (names.has(name)) continue;
+      names.add(name);
+      servers.push({ name, url });
+    }
+    setup.tools = { url: `${base}/core`, ...(servers.length ? { servers } : {}) };
+  }
   if (route !== null) {
     if (model === undefined) throw new Error("the profile names no model for Pi");
     setup.provider = piProvider(route, model, options.effort, options.route);
@@ -166,7 +195,11 @@ export class PiDriver extends OwnProcessDriver<PiSession> {
       instructions = join(own, `${createHash("sha256").update(options.key).digest("hex").slice(0, 16)}.md`);
       await writeFile(instructions, options.instructions, { mode: 0o600 });
     }
-    const { args, setup } = piSetup(piRoute(options.profile), options.model ?? profileModel(options.profile), options, file, instructions, this.bridge);
+    // (a Google AI Ultra plan's: Pi's own provider, its sign-in in Pi's directory, no key here)
+    const ultra = ultraOf(this.runtime(), options.profile.access);
+    const named = options.model ?? profileModel(options.profile);
+    const model = ultra !== undefined ? ultraModel(ultra, named) : named;
+    const { args, setup } = piSetup(piRoute(options.profile), model, options, file, instructions, this.bridge);
 
     const env: Record<string, string> = keepLocal({ ...cleanEnv(SCRUBBED), ...expandRoute(profileEnv(options.profile, "pi"), options.route) });
     env.PI_CODING_AGENT_DIR = dir;

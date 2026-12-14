@@ -3,6 +3,7 @@
 
 import "admit"
 import "base_codec"
+import "host_shim"
 import "station_common"
 import "nodepath"
 import "station_sys"
@@ -271,12 +272,13 @@ pub struct JobManager {
   /// What each queued task asked of the machine (`job_asks`), kept from its `node.newJob` until it ends: a task's
   /// asks are not in the store, so one queued over a restart of the station runs as it would have asked nothing.
   pub asks : Map[String, JobResourceLimits]
-  pub jobs : Map[String, JobRecord]
-  pub job_ids : Array[String]
-  pub token_to_job : Map[String, String]
+  jobs : Map[String, JobRecord]
+  job_ids : Array[String]
+  activity : JobActivity
+  token_to_job : Map[String, String]
   active_by_job : Map[String, ActiveJobProc]
   event_to_job : Map[Int64, String]
-  followed_jobs : Map[String, Int]
+  followed_jobs : FollowedJobs
   kill_sent_jobs : Map[String, Bool]
   ending_groups : Map[Int, Int64]
   mut ending_group_pgids : Array[Int]
@@ -298,6 +300,7 @@ pub fn JobManager::new(
   let _ = (fs.mkdir_p)(nodepath::join(fs.sep, [jobs_dir, "bin"]))
   let _ = (fs.mkdir_p)(nodepath::join(fs.sep, [jobs_dir, "exit"]))
   let _ = (fs.mkdir_p)(nodepath::join(fs.sep, [jobs_dir, "state"]))
+  let activity = JobActivity::new()
   JobManager::{
     data_dir: data_dir,
     jobs_dir: jobs_dir,
@@ -317,10 +320,11 @@ pub fn JobManager::new(
     asks: Map::new(),
     jobs: Map::new(),
     job_ids: [],
+    activity,
     token_to_job: Map::new(),
     active_by_job: Map::new(),
     event_to_job: Map::new(),
-    followed_jobs: Map::new(),
+    followed_jobs: FollowedJobs::{ pgids: Map::new(), positions: activity.positions, ids: JobIds::new() },
     kill_sent_jobs: Map::new(),
     ending_groups: Map::new(),
     ending_group_pgids: [],
@@ -567,15 +571,15 @@ fn JobManager::spawn_job_record(
   }
   match (self.backend.spawn_proc)(event_id, opts) {
     Err(msg) => {
-      job.state = JobState::Failed
+      self.set_state(job, JobState::Failed)
       job.ended_at = Some(now_ms)
-      job.next_restart_at = None
-      job.stop_deadline_at = None
+      self.set_restart(job, None)
+      self.set_stop_deadline(job, None)
       self.persist_job(job, notify=notify_changed)
       Err(msg)
     }
     Ok(child) => {
-      job.state = JobState::Running
+      self.set_state(job, JobState::Running)
       job.pgid = Some(child.pid)
       job.start_time_ms = match (self.backend.proc_start_time_ms)(child.pid) {
         Some(ts) => Some(ts)
@@ -583,7 +587,7 @@ fn JobManager::spawn_job_record(
       }
       if !restarted {
         if job.queued {
-          job.started_at = now_ms
+          self.set_started_at(job, now_ms)
         }
         if job.ran_at is None {
           job.ran_at = Some(now_ms)
@@ -594,8 +598,8 @@ fn JobManager::spawn_job_record(
       job.queued = false
       job.ended_at = None
       job.exit_code = None
-      job.next_restart_at = None
-      job.stop_deadline_at = None
+      self.set_restart(job, None)
+      self.set_stop_deadline(job, None)
       self.active_by_job.set(
         job.id,
         ActiveJobProc::{
@@ -691,9 +695,7 @@ pub fn JobManager::start(
     next_restart_at: None,
     stop_deadline_at: None,
   }
-  self.jobs.set(job_id, job)
-  self.job_ids.push(job_id)
-  self.token_to_job.set(token, job_id)
+  let _ = self.load_from_store(job)
   match self.spawn_job_record(job, now_ms, req.pipe_stdio, notify_changed=false) {
     Ok(_) => Ok(job)
     Err(e) => Err(e)
@@ -737,7 +739,7 @@ fn JobManager::finalize_job_exit(
   let ran_ms = (now_ms - run_start).to_double()
   job.exit_code = exit_code
   job.ended_at = Some(now_ms)
-  job.stop_deadline_at = None
+  self.set_stop_deadline(job, None)
   self.kill_sent_jobs.remove(job.id)
   match job.pgid {
     Some(pgid) => {
@@ -752,9 +754,9 @@ fn JobManager::finalize_job_exit(
     None => ()
   }
   if was_stopping {
-    job.state = JobState::Stopped
+    self.set_state(job, JobState::Stopped)
     job.pgid = None
-    job.next_restart_at = None
+    self.set_restart(job, None)
     self.persist_job(job)
     if station_common::str_has_prefix(job.session, "remote:") {
       (self.on_remote_changed)(job)
@@ -769,15 +771,15 @@ fn JobManager::finalize_job_exit(
     Some(_) => {
       let pause_ms = admit::restart_pause(job.restarts, ran_ms).to_int64()
       job.restarts = job.restarts + 1
-      job.state = JobState::Queued
+      self.set_state(job, JobState::Queued)
       job.pgid = None
-      job.next_restart_at = Some(now_ms + pause_ms)
+      self.set_restart(job, Some(now_ms + pause_ms))
       self.persist_job(job)
       self.tell_job(job, job_named(job) + " exited with code " + code_str + "; restarting.")
     }
     None => {
       // (ended by itself, whatever its code: `exited`, as Node's `#jobs` keeps it, the code saying how it went)
-      job.state = JobState::Exited
+      self.set_state(job, JobState::Exited)
       job.pgid = None
       self.persist_job(job)
       self.tell_job(job, job_named(job) + " ended with code " + code_str + ".")
@@ -875,22 +877,15 @@ pub fn JobManager::still_ours(self : JobManager, job : JobRecord, pgid : Int) ->
 }
 
 pub fn JobManager::list(self : JobManager, session_opt : Option[String] = None) -> Array[JobRecord] {
-  let out : Array[JobRecord] = []
-  let mut i = self.job_ids.length() - 1
+  let ids = match session_opt {
+    Some(session) => match self.activity.sessions.get(session) { Some(group) => group.ids; None => return [] }
+    None => self.job_ids
+  }
+  let out : Array[JobRecord] = Array::with_capacity(ids.length())
+  let mut i = ids.length() - 1
   while i >= 0 {
-    match self.jobs.get(self.job_ids[i]) {
-      Some(job) => {
-        let keep = match session_opt {
-          Some(s) => job.session == s
-          None => true
-        }
-        if keep {
-          out.push(job)
-        }
-      }
-      None => ()
-    }
-    i = i - 1
+    match self.jobs.get(ids[i]) { Some(job) => out.push(job); None => () }
+    i -= 1
   }
   out
 }
@@ -954,8 +949,8 @@ fn JobManager::read_single_log_tail(
       None => return Ok([])
     }
     let nl = count_newlines(chunk)
-    text = (chunk).to_string()
     if off == 0.to_int64() || nl > lines || window >= TAIL_MAX_SCAN {
+      text = host_shim::decode_utf8_lossy_bytes(chunk)
       break
     }
     window = window * 2.to_int64()
@@ -1029,17 +1024,17 @@ pub fn JobManager::stop(
     Some(j) => j
     None => return Err("unknown job: " + id)
   }
-  job.next_restart_at = None
+  self.set_restart(job, None)
   match self.active_by_job.get(id) {
     Some(active) => {
       active.stopping = true
-      job.state = JobState::Stopping
+      self.set_state(job, JobState::Stopping)
       let sig = if force_kill { station_sys::SIG_KILL } else { station_sys::SIG_TERM }
       let _ = (self.backend.kill_handle)(active.child, sig, true)
       if force_kill {
         self.kill_sent_jobs.set(id, true)
       }
-      job.stop_deadline_at = Some(now_ms + JOB_STOP_GRACE_MS)
+      self.set_stop_deadline(job, Some(now_ms + JOB_STOP_GRACE_MS))
       self.persist_job(job)
       return Ok(job)
     }
@@ -1048,13 +1043,13 @@ pub fn JobManager::stop(
   match self.followed_jobs.get(id) {
     Some(pgid) => {
       if self.still_ours(job, pgid) {
-        job.state = JobState::Stopping
+        self.set_state(job, JobState::Stopping)
         let sig = if force_kill { station_sys::SIG_KILL } else { station_sys::SIG_TERM }
         let _ = (self.backend.kill_pid)(pgid, sig, true)
         if force_kill {
           self.kill_sent_jobs.set(id, true)
         }
-        job.stop_deadline_at = Some(now_ms + JOB_STOP_GRACE_MS)
+        self.set_stop_deadline(job, Some(now_ms + JOB_STOP_GRACE_MS))
         self.persist_job(job)
         return Ok(job)
       }
@@ -1064,10 +1059,10 @@ pub fn JobManager::stop(
   }
   // Not running (Queued backoff or already ended): never signal a stale pgid!
   if job_state_is_up(job.state) {
-    job.state = JobState::Stopped
+    self.set_state(job, JobState::Stopped)
     job.pgid = None
     job.ended_at = Some(now_ms)
-    job.stop_deadline_at = None
+    self.set_stop_deadline(job, None)
     self.persist_job(job)
   }
   Ok(job)
@@ -1077,50 +1072,46 @@ pub fn JobManager::get(self : JobManager, id : String) -> Option[JobRecord] {
   self.jobs.get(id)
 }
 
-pub fn JobManager::running_counts(self : JobManager) -> RunningCounts {
-  let mut remote_tasks = 0
-  let mut jobs = 0
-  let mut services = 0
-  for i in 0..<self.job_ids.length() {
-    match self.jobs.get(self.job_ids[i]) {
-      Some(j) => {
-        if !job_state_is_up(j.state) {
-          continue
-        }
-        if station_common::str_has_prefix(j.id, "remote_") {
-          remote_tasks = remote_tasks + 1
-        } else {
-          match j.port {
-            Some(_) => services = services + 1
-            None => jobs = jobs + 1
-          }
-        }
-      }
-      None => ()
-    }
-  }
-  RunningCounts::{
-    remote_tasks: remote_tasks,
-    jobs: jobs,
-    services: services,
-    turns: 0,
-  }
-}
-
 /// Jobs taken off the record (jobs.ts `clearEnded`): what is kept of them here let go, never one still running.
 pub fn JobManager::forget(self : JobManager, ids : Array[String]) -> Unit {
+  let affected : Map[String, Bool] = Map::new()
+  let ports : Map[Int, Bool] = Map::new()
+  let tokens : Map[String, Bool] = Map::new()
+  let a = self.activity
   for id in ids {
+    let job = match self.jobs.get(id) { Some(j) => j; None => continue }
+    if self.active_by_job.contains(id) { continue }
+    self.change_activity(job, job.state, JobState::Failed, Some(ports))
+    self.followed_jobs.remove(id)
+    if job.next_restart_at.is_some() { a.restarts.set(job, a.positions[id].order, None) }
+    if job.stop_deadline_at.is_some() { a.stops.set(job, a.positions[id].order, None) }
+    a.positions.remove(id)
+    affected.set(job.session, true)
+    a.sessions.remove(job.session)
+    // Both local endpoints lose the token unconditionally, as before. Only
+    // jobByToken must still find the newest surviving duplicate.
+    self.token_to_job.remove(job.token)
+    if job.token != "" {
+      tokens.set(job.token, true)
+      a.token_fallback.remove(job.token)
+    }
+    self.jobs.remove(id)
+  }
+  // No callbacks during compaction. Re-elect at most once per affected port.
+  for port in ports.keys() {
+    match a.ports.get(port) { Some(bucket) => self.reselect_port(bucket); None => () }
+  }
+  let kept : Array[String] = []
+  for id in self.job_ids {
     match self.jobs.get(id) {
-      Some(job) => {
-        if self.active_by_job.contains(id) { continue }
-        let _ = self.token_to_job.remove(job.token)
-        let _ = self.jobs.remove(id)
+      Some(j) => {
+        kept.push(id)
+        if affected.contains(j.session) { a.add_session(j, j.state is Running) }
+        if tokens.contains(j.token) { a.token_fallback.set(j.token, id) }
       }
       None => ()
     }
   }
-  let kept : Array[String] = []
-  for id in self.job_ids { if self.jobs.contains(id) { kept.push(id) } }
   self.job_ids.truncate(0)
   for id in kept { self.job_ids.push(id) }
 }

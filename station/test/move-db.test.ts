@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { openMoveDb } from "../../client/core-ts/e2e/move-db.ts";
+import { openMoveDb } from "./move-db-fixture.ts";
 import { Store } from "../src/store/store.ts";
 
-describe("client/core-ts/e2e/move-db", () => {
+describe("station/test/move-db-fixture", () => {
   it("writes sessions, threads, memberships, and messages readable by Store", () => {
     const dir = mkdtempSync(join(tmpdir(), "stillfail-move-db-"));
     try {

@@ -11,32 +11,8 @@ export type RequestId = number;
 
 /// Original authorization context attached by a UI to write calls so delayed calls arriving at Core
 /// are rejected if the account, workspace authorization, or vault lock generation changed in flight.
-export type CallAuth = {
-  conn?: number;
-  account?: string;
-  workspace?: string;
-  authGen?: number;
-  vault?: string;
-  vaultGen?: number;
-};
-
-/// Authoritative connection and scoped generation boundary pushed by Core to connected UIs.
-export type AuthBoundary = {
-  conn: number;
-  global: number;
-  aggregate?: number;
-  vaultGlobal?: number;
-  workspace?: string;
-  authGen?: number;
-  vault?: string;
-  vaultGen?: number;
-  vaultAll?: boolean;
-  dependentWorkspaces?: string[];
-  dependentVaultGens?: Record<string, number>;
-  scopes?: Record<string, number>;
-  vaults?: Record<string, number>;
-  vaultsAll?: Record<string, number>;
-};
+import type { AuthBoundary, CallAuth } from "../../client-auth.ts";
+export type { AuthBoundary, CallAuth };
 
 /// Optional connection and generation identity carried on subscription messages.
 export type WireGen = {
@@ -68,11 +44,12 @@ export type CoreMessage =
   | ({ id: RequestId; ok: unknown; bytes?: Uint8Array } & WireGen)
   | ({ id: RequestId; error: CoreError } & WireGen)
   /// `bytes`: a call's value may carry bytes beside its JSON (a screen view's frames): the web transfers them, the
-  /// native hosts hand them over as they are (never as base64 in the JSON).
+  /// native hosts hand them over as they are (never as base64 in the JSON). Chat subscriptions also carry
+  /// inlinePreviews beside a value or delta: [UTF-8 byte offset, length] on the wire, strings on both sides.
   | ({ id: RequestId; value: unknown; bytes?: Uint8Array } & WireGen)
-  | ({ id: RequestId; delta: AnyOp[] } & WireGen)
+  | ({ id: RequestId; delta: AnyOp[]; bytes?: Uint8Array } & WireGen)
   /// A subscription's first value as what changed from what its `from` has now (a subscribe's `from`).
-  | ({ id: RequestId; delta: AnyOp[]; from: RequestId } & WireGen)
+  | ({ id: RequestId; delta: AnyOp[]; bytes?: Uint8Array; from: RequestId } & WireGen)
   /// A topic with no value yet whose value waits on a station (or the cloud), not on the core reading what the device
   /// holds (store.ts `waits`): what shows it can show what is to come now, not what it holds a moment later.
   | ({ id: RequestId; waiting: true } & WireGen)
@@ -80,7 +57,7 @@ export type CoreMessage =
   | ({ id: RequestId; same: true } & WireGen)
   /// A subscription asked with `have`, its first message: what changed from the value of that token, which the client
   /// kept as it let go of the topic, to the topic's value now (keyed ops to a keyed subscriber, as `delta`).
-  | ({ id: RequestId; delta: AnyOp[]; kept: true } & WireGen)
+  | ({ id: RequestId; delta: AnyOp[]; bytes?: Uint8Array; kept: true } & WireGen)
   /// An unsubscribe with `keep` answered, its id's last message: the token of the value the client holds of it now
   /// (null: it had none).
   | ({ id: RequestId; v: string | null } & WireGen);
@@ -142,13 +119,6 @@ export const TOPICS = {
   machineLogin: { station: S, id: S },
   machineLoginScreen: { station: S, id: S },
   loginSessions: { account: S },
-  admin: { account: S, list: S },
-  adminList: { account: S, list: S, query: ["string", "def"], filter: ["string", "skip"], sort: ["string", "skip"], limit: ["u32", "skip"] },
-  adminItem: { account: S, list: S, id: S },
-  adminOverview: { account: S },
-  adminRelays: { account: S, range: ["string", "skip"] },
-  adminHubLoad: { account: S, range: ["string", "skip"] },
-  adminClientMetrics: { account: S, range: ["string", "skip"] },
   // (how many of its rows go out is no part of it: its window, `chats.window`, views.ts Views `chatsWindow`)
   chats: {
     scope: S,
@@ -178,8 +148,16 @@ export const TOPICS = {
   stationPart: { scope: S, station: S, part: S },
   // A list's accounts, each its row (ProfileRow); one account's pages ask that account (WorkspaceProfile): by its key,
   // or by a profile of it on a station (`station`, `id`), as a profile's page is opened.
-  profiles: { scope: S },
+  // (`rows`/`cursor`: a window of the list, its `total` and the place of its last row said beside; none asked, the list
+  // whole. The TypeScript core says it whole whatever is asked.)
+  profiles: { scope: S, rows: ["u32", "skip"], cursor: ["string", "skip"] },
   profile: { scope: S, key: ["string", "skip"], station: ["string", "skip"], id: ["string", "skip"] },
+  // One account's page, bounded (ProfileDetail): by its key or a profile of it on a station, its station's head, that
+  // profile, the connects using it and its account counted with a page of its members (`membersAfter`: the page after
+  // that place). `profilePlaces`: a page of the workspace's stations, whether the account may be used on each.
+  profileModels: { scope: S, station: S, id: S, cursor: ["string", "skip"] },
+  profileDetail: { scope: S, key: ["string", "skip"], station: ["string", "skip"], id: ["string", "skip"], membersAfter: ["string", "skip"] },
+  profilePlaces: { scope: S, key: ["string", "skip"], station: ["string", "skip"], id: ["string", "skip"], rows: ["u32", "skip"], cursor: ["string", "skip"] },
   // The Profile overview's pools (views/profiles-overview.ts), and what each station said of its accounts' last hours
   // (GET /profiles/pace), read while the overview shows.
   profilesOverview: { scope: S },
@@ -222,6 +200,7 @@ export const TOPICS = {
   shareIn: { scope: S, source: S, query: ["string", "def"] },
   pick: { station: S, of: S },
   chatJobs: { station: S, thread: ["u64", "opt"], session: ["string", "opt"], compact: ["bool", "skipFalse"], summary: ["bool", "skipFalse"] },
+  chatGpus: { station: S, thread: ["u64", "opt"], session: ["string", "opt"] },
   chatLetters: { station: S, thread: ["u64", "req"] },
   chatFeedback: { station: S, session: S },
   chatThings: { station: S, thread: ["u64", "req"], q: ["string", "skip"] },
@@ -260,7 +239,7 @@ export const TOPICS = {
   changelog: { news: ["bool", "skipFalse"], part: ["string", "skip"], limit: ["u32", "skip"] },
   releases: {},
   fonts: {},
-  workspaceMarks: {},
+  workspaceMarks: { summary: ["bool", "skipFalse"] },
   workspaceWays: { workspace: S },
   lock: { workspace: S },
   joinable: { workspace: S },
@@ -278,6 +257,8 @@ export const TOPICS = {
   plugins: { workspace: S, station: S, page: ["u32", "skip"] },
   /// One plugin installed on a station, whole (views/plugins.ts).
   plugin: { workspace: S, station: S, id: S },
+  /// A speech-to-text session this device began on a station (`plugin.stt.start`), what it heard so far (views/plugin-stt.ts).
+  sttSession: { workspace: S, station: S, id: S },
   vaultItems: { workspace: S, vault: S },
   driveTransfers: { workspace: S },
   driveBrowse: { owner: S, place: S, view: S, station: S, root: S, path: ["string", "def"], write: ["bool", "skipFalse"], filter: ["string", "skip"] },
@@ -376,7 +357,7 @@ export function sameTopic(a: Topic, b: Topic): boolean {
 }
 
 const STATION_TOPICS = new Set(["link", "overview", "sessions", "host", "hostLive", "net", "way", "threads", "chatRows", "jobs", "archivedRows", "stationUsage", "stationWorkload", "stationRates", "stationResources", "session", "live", "thread", "letters", "slackApp", "jobLog", "drive", "screens", "terminals", "screenCard", "terminalCard", "machineLogins", "machineLogin", "machineLoginScreen", "stationSearch", "memory", "presets", "profilePace", "stationMove", "linkPreview", "filePeek", "messagePeek", "chatPeek"]);
-const VIEWS = new Set(["chats", "chatRow", "chatWatch", "stations", "station", "stationPart", "profiles", "profile", "connects", "connect", "connectCandidates", "chat", "history", "agentCard", "stationNet", "stationDiag", "chatSearch", "search", "archive", "chatJobs", "chatLetters", "chatThings", "chatOutline", "chatSubchats", "imageNear", "longJobs", "workspaceMarks", "decisions", "usage", "usageWorkload", "agentRates", "fleet", "stationUpdates", "settings", "resources", "adminList", "adminItem", "adminOverview", "adminRelays", "adminHubLoad", "adminClientMetrics", "workspaceWays", "projects", "project", "tags", "hub"]);
+const VIEWS = new Set(["chats", "chatRow", "chatWatch", "stations", "station", "stationPart", "profiles", "profile", "profileDetail", "profileModels", "profilePlaces", "connects", "connect", "connectCandidates", "chat", "history", "agentCard", "stationNet", "stationDiag", "chatSearch", "search", "archive", "chatJobs", "chatGpus", "chatLetters", "chatThings", "chatOutline", "chatSubchats", "imageNear", "longJobs", "workspaceMarks", "decisions", "usage", "usageWorkload", "agentRates", "fleet", "stationUpdates", "settings", "resources", "workspaceWays", "projects", "project", "tags", "hub"]);
 
 /// The station a station topic belongs to; null for the account topics, the core's own and the views.
 export function topicStation(topic: Topic): string | null {

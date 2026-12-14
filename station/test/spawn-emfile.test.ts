@@ -21,7 +21,7 @@ test("a spawn failing with EMFILE is told as an error and an end, never thrown n
   assert.deepEqual(said.uncaught, []);
   assert.deepEqual(said.mbProcess, { emfile: true, threw: null, errors: ["EMFILE"], exited: -24, live: 0 });
   assert.equal(said.runRepoGitSpared, true);
-  assert.deepEqual(said.runRepoGit, { emfile: true, threw: null, answer: { ok: false, stdout: "", stderr: "" } });
+  assert.deepEqual(said.runRepoGit, { emfile: true, threw: null, answer: { ok: false, stdout: "", stderr: "", code: null } });
   assert.deepEqual(said.runGit, { emfile: true, threw: null, ok: false, said: true });
   assert.deepEqual(said.sessionsProgram, { emfile: true, threw: null, started: true, exited: -24, ended: true });
   assert.deepEqual(said.vaultRun, { emfile: true, threw: null, code: null, said: true });

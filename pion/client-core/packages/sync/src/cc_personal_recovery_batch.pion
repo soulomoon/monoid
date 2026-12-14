@@ -1,0 +1,602 @@
+// 1Password-style atomic `[genesis, seq1]` recovery CAS batch with crash-safe WAL (Opus P1-1 / Astra #4)
+// and `#11352` Phase 2 `chain.retire { by: "recovery", successor }` write-side (1:1 mirror of TS
+// `client/core-ts/src/personal-lock.ts` `replaceWithRecoveryBatch` and `retireOldRootByRecovery`).
+
+import "base_codec"
+import "crypto"
+import "form"
+import "i18n"
+import "lock"
+import "protocol"
+import "vault_core"
+
+/// Storage key for crash-safe recovery WAL (stores signed entries only; NEVER raw recovery entropy).
+fn personal_recovery_wal_key(sub : String) -> String {
+  "personal-lock-recovery-wal-" + base_codec::hex_encode(sub.to_bytes())
+}
+
+/// Drains a persisted `stage: "retire_pending"` Recovery WAL on startup / Cloud sync / refresh by retrying
+/// the pre-signed Phase 2 `chain.retire { by: "recovery", successor }` POST to Cloud (`root: old_root, reconcile: true`).
+fn ClientCore::personal_drain_pending_retire(self : ClientCore, sub : String) -> Unit {
+  if sub.length() == 0 || sub != self.membership.effective_sub() || self.lock_writes.personal.retire_draining {
+    return
+  }
+  let host = match self.lock_writes.personal_host {
+    Some(h) => h
+    None => return
+  }
+  self.lock_writes.personal.retire_draining = true
+  let epoch = self.account_epoch
+  let wal_key = personal_recovery_wal_key(sub)
+  let done_flag = fn() -> Unit {
+    if self.account_epoch == epoch {
+      self.lock_writes.personal.retire_draining = false
+    }
+  }
+  (host.read)(wal_key, fn(res : Result[Option[base_codec::Json], String]) -> Unit {
+    if self.account_epoch != epoch || sub != self.membership.effective_sub() {
+      done_flag()
+      return
+    }
+    match res {
+      Ok(Some(doc)) if vj_text(doc, "stage") == "retire_pending" => {
+        let wal_target = vj_text(doc, "targetRoot")
+        let raw_rc = vj_arr(base_codec::json_get(doc, "retiredChain"))
+        if raw_rc.length() == 0 {
+          done_flag()
+          return
+        }
+        let rc : Array[form::Json] = []
+        for e in raw_rc { rc.push(codec_to_form(e)) }
+        let r_root_raw = vj_text(doc, "retiredOldRoot")
+        let r_root = if r_root_raw.length() == 64 { r_root_raw } else { personal_root_of(rc) }
+        let r_body = base_codec::json_obj([
+          ("entries", base_codec::json_arr(raw_rc)),
+          ("cas", base_codec::json_bool(true)),
+          ("root", base_codec::json_str(r_root)),
+          ("reconcile", base_codec::json_bool(true)),
+        ])
+        let r_deadline : Int64 = self.rt.now() + CLOUD_WRITE_MS.to_int64()
+        let r_may = fn() -> Bool { self.rt.now() < r_deadline && self.account_epoch == epoch && sub == self.membership.effective_sub() }
+        let clear_if_same = fn() -> Unit {
+          (host.read)(wal_key, fn(cur_res : Result[Option[base_codec::Json], String]) -> Unit {
+            match cur_res {
+              Ok(Some(cur)) if vj_text(cur, "stage") == "retire_pending" && vj_text(cur, "targetRoot") == wal_target => {
+                self.personal_write(wal_key, None, fn(_ : Result[Unit, String]) -> Unit { done_flag() })
+              }
+              _ => done_flag()
+            }
+          })
+        }
+        self.cloud_lock_req_k(sub, "POST", PERSONAL_LOCK_PATH, Some(r_body), CLOUD_WRITE_MS, r_may, fn(r_step : CloudLockStep) -> Unit {
+          if self.account_epoch == epoch && sub == self.membership.effective_sub() {
+            self.personal_bring_k(self.personal_fence(), rc, fn(_ : PersonalBrought) -> Unit { () })
+          }
+          match r_step {
+            CloudLockStep::Done(_) => clear_if_same()
+            CloudLockStep::Refused(err, _, _) if err.code == "lock_refused" => clear_if_same()
+            CloudLockStep::Refused(_, _, _) => done_flag()
+          }
+        })
+      }
+      _ => done_flag()
+    }
+  })
+}
+
+/// Build a signed Phase 2 `#11352` `chain.retire { by: "recovery", successor }` chain when `cloud_retire_served` is
+/// active and `old_chain` pins `recovery_pub` on genesis. Never stores raw entropy.
+fn ClientCore::personal_build_retired_chain(
+  self : ClientCore,
+  sub : String,
+  old_chain : Array[form::Json],
+  recovery_seed : Bytes,
+  recovery_pub : String,
+  successor_root : String,
+  reason : String,
+) -> Option[Array[form::Json]] {
+  if !self.lock_writes.personal.cloud_retire_served || old_chain.length() == 0 {
+    return None
+  }
+  let pc = self.verified_person_crypto()
+  let folded_old = match lock::fold_person(old_chain, sub, pc) {
+    Ok(p) => p
+    Err(_) => return None
+  }
+  if folded_old.retired || folded_old.genesis_recovery_pub != Some(recovery_pub) {
+    return None
+  }
+  let old_root = personal_root_of(old_chain)
+  if successor_root.length() != 64 || successor_root == old_root {
+    return None
+  }
+  let c = native_lock_crypto()
+  let last = old_chain[old_chain.length() - 1]
+  let last_seq = lock_entry_seq(last)
+  let last_at = match form::json_field(Some(last), "at") {
+    Some(form::Json::Num(n)) => n
+    _ => 0.0
+  }
+  let now_sec = (self.rt.now().to_double() / 1000.0).floor()
+  let at = if now_sec >= last_at { now_sec } else { last_at }
+  let body_fields : Array[(String, form::Json)] = [
+    ("by", form::Json::Str("recovery")),
+    ("successor", form::Json::Str(successor_root)),
+  ]
+  if reason.length() > 0 {
+    body_fields.push(("reason", form::Json::Str(reason)))
+  }
+  let unsigned = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("ws", form::Json::Str(lock::person_ws(sub))),
+    ("seq", form::Json::Num((last_seq + 1).to_double())),
+    ("prev", form::Json::Str(lock_entry_hash(last, c))),
+    ("at", form::Json::Num(at)),
+    ("kind", form::Json::Str("chain.retire")),
+    ("body", form::Json::Obj(body_fields)),
+  ])
+  let h = match lock::entry_hash(unsigned, c) {
+    Ok(x) => x
+    Err(_) => return None
+  }
+  let msg = match lock_signed_bytes(h) {
+    Some(m) => m
+    None => return None
+  }
+  let sig_bytes = match crypto::ed25519_sign(recovery_seed, msg) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  let retire_entry = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("ws", form::Json::Str(lock::person_ws(sub))),
+    ("seq", form::Json::Num((last_seq + 1).to_double())),
+    ("prev", form::Json::Str(lock_entry_hash(last, c))),
+    ("at", form::Json::Num(at)),
+    ("kind", form::Json::Str("chain.retire")),
+    ("body", form::Json::Obj(body_fields)),
+    ("sig", form::Json::Obj([
+      ("key", form::Json::Str(recovery_pub)),
+      ("alg", form::Json::Str("Ed25519")),
+      ("sig", form::Json::Str(base_codec::hex_encode(sig_bytes))),
+    ])),
+  ])
+  let retired_chain = old_chain.copy()
+  retired_chain.push(retire_entry)
+  match lock::fold_person(retired_chain, sub, pc) {
+    Ok(rf) => if rf.retired { Some(retired_chain) } else { None }
+    Err(_) => None
+  }
+}
+
+/// Atomically commits `[genesis, seq1]` to Cloud Account DO with `{ entries, cas: true, replace: replace_target }`,
+/// persisting a crash-safe WAL (including pre-signed `retiredChain`, zero raw entropy) before the Cloud write.
+/// Returns `(new_root, batch, retired_delivered)`.
+fn ClientCore::personal_replace_with_recovery_batch_k(
+  self : ClientCore,
+  fence : PersonalFence,
+  ws : String,
+  old_root : String,
+  ws_tag : String,
+  recovery_pub : String,
+  recovery_seed : Bytes,
+  succeeds_roots : Array[String],
+  reason : String,
+  k : (Result[(String, Array[form::Json], Bool), protocol::CoreError]) -> Unit,
+  cloud_replace_target : String = "",
+  old_chain : Option[Array[form::Json]] = None,
+  retire_reason : String = "recovery",
+) -> Unit {
+  let sub = fence.sub
+  let replace_target = if cloud_replace_target.length() == 64 { cloud_replace_target } else { old_root }
+  let host = match self.lock_writes.personal_host {
+    Some(h) => h
+    None => {
+      k(Err(self.personal_no_key_err()))
+      return
+    }
+  }
+  self.in_personal_turn(fn(done : () -> Unit) -> Unit {
+    let finish = fn(r : Result[(String, Array[form::Json], Bool), protocol::CoreError]) -> Unit {
+      done()
+      k(r)
+    }
+    match self.personal_fence_broken(fence) {
+      Some(e) => {
+        finish(Err(e))
+        return
+      }
+      None => ()
+    }
+    let wal_key = personal_recovery_wal_key(sub)
+    let commit_batch = fn(batch : Array[form::Json], new_root : String, retired_chain : Option[Array[form::Json]], already_cas : Bool) -> Unit {
+      let deadline : Int64 = self.rt.now() + CLOUD_WRITE_MS.to_int64()
+      let may = fn() -> Bool { self.rt.now() < deadline && self.personal_fence_broken(fence).is_none() }
+      let wire_entries : Array[base_codec::Json] = []
+      for e in batch { wire_entries.push(form_to_codec(e)) }
+      let make_wal_doc = fn(stage : String) -> base_codec::Json {
+        let fields : Array[(String, base_codec::Json)] = [
+          ("ws", base_codec::json_str(ws)),
+          ("oldRoot", base_codec::json_str(old_root)),
+          ("cloudReplaceTarget", base_codec::json_str(replace_target)),
+          ("targetRoot", base_codec::json_str(new_root)),
+          ("entries", base_codec::json_arr(wire_entries)),
+          ("stage", base_codec::json_str(stage)),
+        ]
+        match retired_chain {
+          Some(rc) => {
+            let rc_wire : Array[base_codec::Json] = []
+            for e in rc { rc_wire.push(form_to_codec(e)) }
+            fields.push(("retiredChain", base_codec::json_arr(rc_wire)))
+            fields.push(("retiredOldRoot", base_codec::json_str(personal_root_of(rc))))
+          }
+          None => ()
+        }
+        base_codec::json_obj(fields)
+      }
+      let after_cas = fn(committed : Array[form::Json]) -> Unit {
+        self.personal_clear_non_cas_head(sub)
+        self.personal_pin_k(fence, committed, Some([]), fn(pr : Result[Unit, protocol::CoreError]) -> Unit {
+          match pr {
+            Err(e) => finish(Err(e))
+            Ok(_) => {
+              let leave_roots = if replace_target != old_root { [old_root, replace_target] } else { [old_root] }
+              self.personal_leave_k(fence, leave_roots, fn(_ : Result[Unit, protocol::CoreError]) -> Unit {
+                let deliver_bring = fn(retired_delivered : Bool) -> Unit {
+                  // P1-4: Wait with a bounded 3s timeout for `personal_bring_k` to deliver the new root to reachable stations.
+                  let done_bring = [false]
+                  let settle_bring = fn() -> Unit {
+                    if !done_bring[0] {
+                      done_bring[0] = true
+                      self.adb_lock_changed()
+                      finish(Ok((new_root, committed, retired_delivered)))
+                    }
+                  }
+                  self.rt.after(3000, settle_bring)
+                  self.personal_bring_k(fence, committed, fn(_ : PersonalBrought) -> Unit { settle_bring() })
+                }
+                match retired_chain {
+                  Some(rc) if rc.length() > 0 => {
+                    let rc_wire : Array[base_codec::Json] = []
+                    for e in rc { rc_wire.push(form_to_codec(e)) }
+                    let r_root = personal_root_of(rc)
+                    let r_body = base_codec::json_obj([
+                      ("entries", base_codec::json_arr(rc_wire)),
+                      ("cas", base_codec::json_bool(true)),
+                      ("root", base_codec::json_str(r_root)),
+                      ("reconcile", base_codec::json_bool(true)),
+                    ])
+                    let r_deadline : Int64 = self.rt.now() + CLOUD_WRITE_MS.to_int64()
+                    let r_may = fn() -> Bool { self.rt.now() < r_deadline && self.personal_fence_broken(fence).is_none() }
+                    self.cloud_lock_req_k(sub, "POST", PERSONAL_LOCK_PATH, Some(r_body), CLOUD_WRITE_MS, r_may, fn(r_step : CloudLockStep) -> Unit {
+                      self.personal_bring_k(fence, rc, fn(_ : PersonalBrought) -> Unit { () })
+                      match r_step {
+                        CloudLockStep::Done(_) => {
+                          self.personal_write(wal_key, None, fn(_ : Result[Unit, String]) -> Unit {
+                            deliver_bring(true)
+                          })
+                        }
+                        CloudLockStep::Refused(_, _, _) => {
+                          self.personal_write(wal_key, Some(make_wal_doc("retire_pending")), fn(_ : Result[Unit, String]) -> Unit {
+                            deliver_bring(false)
+                          })
+                        }
+                      }
+                    })
+                  }
+                  _ => {
+                    self.personal_write(wal_key, None, fn(_ : Result[Unit, String]) -> Unit {
+                      deliver_bring(false)
+                    })
+                  }
+                }
+              })
+            }
+          }
+        })
+      }
+      if already_cas {
+        after_cas(batch)
+        return
+      }
+      // Persist WAL BEFORE Cloud CAS write (Opus P1-1 / Astra #4 / P0-5 #1: fail closed on storage write failure).
+      self.personal_write(wal_key, Some(make_wal_doc("prepared")), fn(w_res : Result[Unit, String]) -> Unit {
+        match w_res {
+          Err(msg) => {
+            finish(Err(personal_err("storage_failed", msg)))
+            return
+          }
+          Ok(_) => ()
+        }
+        let post_body = base_codec::json_obj([
+          ("entries", base_codec::json_arr(wire_entries)),
+          ("cas", base_codec::json_bool(true)),
+          ("replace", base_codec::json_str(replace_target)),
+        ])
+        self.cloud_lock_req_k(sub, "POST", PERSONAL_LOCK_PATH, Some(post_body), CLOUD_WRITE_MS, may, fn(step : CloudLockStep) -> Unit {
+          match step {
+            CloudLockStep::Done(_) => after_cas(batch)
+            CloudLockStep::Refused(err, _, _) => {
+              // Definitive Cloud refusal (409 lock_exists / lock_conflict / lock_refused): clear WAL so caller retries cleanly.
+              if err.code == "lock_exists" || err.code == "lock_conflict" || err.code == "lock_refused" {
+                self.personal_write(wal_key, None, fn(_ : Result[Unit, String]) -> Unit {
+                  finish(Err(err))
+                })
+                return
+              }
+              // Uncertain transport error: GET Cloud to verify whether our exact batch committed before failing.
+              let v_deadline : Int64 = self.rt.now() + 3000L
+              let v_may = fn() -> Bool { self.rt.now() < v_deadline && self.personal_fence_broken(fence).is_none() }
+              self.cloud_lock_req_k(sub, "GET", PERSONAL_LOCK_PATH, None, 3000, v_may, fn(get_step : CloudLockStep) -> Unit {
+                match get_step {
+                  CloudLockStep::Done(j) => {
+                    match cloud_lock_entries_of(j) {
+                      Some(ce) if ce.length() >= batch.length() && personal_root_of(ce) == new_root && personal_check(ce, sub, self.verified_person_crypto()).is_some() => {
+                        after_cas(ce)
+                      }
+                      _ => finish(Err(err))
+                    }
+                  }
+                  CloudLockStep::Refused(_, _, _) => finish(Err(err))
+                }
+              })
+            }
+          }
+        })
+      })
+    }
+    // Check WAL for an in-flight batch for the same `(ws, old_root, replace_target)`.
+    (host.read)(wal_key, fn(wal_res : Result[Option[base_codec::Json], String]) -> Unit {
+      match wal_res {
+        Ok(Some(doc)) => {
+          let w_ws = vj_text(doc, "ws")
+          let w_old = vj_text(doc, "oldRoot")
+          let w_rep = vj_text(doc, "cloudReplaceTarget")
+          let w_rep_eff = if w_rep.length() == 64 { w_rep } else { w_old }
+          let w_target = vj_text(doc, "targetRoot")
+          let w_stage = vj_text(doc, "stage")
+          if w_ws == ws && w_old == old_root && w_rep_eff == replace_target && w_target.length() == 64 {
+            let resumed : Array[form::Json] = []
+            for e in vj_arr(base_codec::json_get(doc, "entries")) { resumed.push(codec_to_form(e)) }
+            if resumed.length() == 2 && personal_root_of(resumed) == w_target && personal_check(resumed, sub, self.verified_person_crypto()).is_some() {
+              let wal_rc : Option[Array[form::Json]] = {
+                let raw_rc = vj_arr(base_codec::json_get(doc, "retiredChain"))
+                if raw_rc.length() > 0 {
+                  let xs : Array[form::Json] = []
+                  for e in raw_rc { xs.push(codec_to_form(e)) }
+                  Some(xs)
+                } else {
+                  match old_chain {
+                    Some(oc) => self.personal_build_retired_chain(sub, oc, recovery_seed, recovery_pub, w_target, retire_reason)
+                    None => None
+                  }
+                }
+              }
+              commit_batch(resumed, w_target, wal_rc, w_stage == "retire_pending")
+              return
+            }
+          }
+        }
+        _ => ()
+      }
+      // Build fresh `[genesis, seq1]` batch.
+      self.lock_signer_made_k(fn(sr : Result[String, protocol::CoreError]) -> Unit {
+        let sign_key = match sr {
+          Ok(sk) => sk
+          Err(e) => {
+            finish(Err(e))
+            return
+          }
+        }
+        self.personal_make_k(Some(reason), fn(mk : Result[(String, Option[Int]), String]) -> Unit {
+          let with_handle = fn(key : String, handle : Int) -> Unit {
+            let release_and_err = fn(e : protocol::CoreError) -> Unit {
+              (host.release)(handle)
+              finish(Err(e))
+            }
+            let base = self.device_id
+            let dev_fields : Array[(String, form::Json)] = [
+              ("key", form::Json::Str(key)),
+              ("id", form::Json::Str(base)),
+              ("label", form::Json::Str(self.lock_device_name())),
+              ("sign_key", form::Json::Str(sign_key)),
+            ]
+            let gen_body_fields : Array[(String, form::Json)] = [
+              ("sub", form::Json::Str(sub)),
+              ("device", form::Json::Obj(dev_fields)),
+            ]
+            if self.lock_writes.personal.cloud_retire_served {
+              match vault_core::sign_person_recovery_genesis(recovery_seed, sub, key) {
+                Ok(gsig) => gen_body_fields.push(("recovery_pub", form::Json::Obj([("pub", form::Json::Str(recovery_pub)), ("sig", form::Json::Str(gsig))])))
+                Err(_) => ()
+              }
+            }
+            let genesis = match self.personal_entry(sub, handle, key, "genesis", form::Json::Obj(gen_body_fields), []) {
+              Ok(g) => g
+              Err(e) => {
+                release_and_err(e)
+                return
+              }
+            }
+            let new_root = personal_root_of([genesis])
+            let rpub_sig = match vault_core::sign_person_recovery_pub(recovery_seed, sub, ws_tag, new_root) {
+              Ok(s) => s
+              Err(msg) => {
+                release_and_err(personal_err("lock_invalid", msg))
+                return
+              }
+            }
+            let suc_items : Array[form::Json] = []
+            for pr in succeeds_roots {
+              if pr != new_root && pr.length() == 64 {
+                match vault_core::sign_person_succeed(recovery_seed, sub, ws_tag, pr, new_root) {
+                  Ok(ssig) => suc_items.push(form::Json::Obj([("root", form::Json::Str(pr)), ("sig", form::Json::Str(ssig))]))
+                  Err(_) => ()
+                }
+              }
+            }
+            let seq1_fields : Array[(String, form::Json)] = [
+              ("key", form::Json::Str(key)),
+              ("id", form::Json::Str(base)),
+              ("label", form::Json::Str(self.lock_device_name())),
+              ("sign_key", form::Json::Str(sign_key)),
+              ("recovery_pub", form::Json::Obj([("t", form::Json::Str(ws_tag)), ("pub", form::Json::Str(recovery_pub)), ("sig", form::Json::Str(rpub_sig))])),
+            ]
+            if suc_items.length() > 0 {
+              seq1_fields.push(("recovery_succeeds", form::Json::Obj([("t", form::Json::Str(ws_tag)), ("roots", form::Json::Arr(suc_items))])))
+            }
+            let seq1 = match self.personal_entry(sub, handle, key, "device", form::Json::Obj(seq1_fields), [genesis]) {
+              Ok(s1) => s1
+              Err(e) => {
+                release_and_err(e)
+                return
+              }
+            }
+            (host.release)(handle)
+            let batch = [genesis, seq1]
+            if personal_check(batch, sub, self.verified_person_crypto()).is_none() {
+              finish(Err(personal_err("lock_invalid", i18n::tr(self.lang, "core-misc.lock.chainInvalid"))))
+              return
+            }
+            let pre_rc = match old_chain {
+              Some(oc) => self.personal_build_retired_chain(sub, oc, recovery_seed, recovery_pub, new_root, retire_reason)
+              None => None
+            }
+            commit_batch(batch, new_root, pre_rc, false)
+          }
+          match mk {
+            Err(e) => finish(Err(self.personal_key_refused(e)))
+            Ok((key, Some(h))) => with_handle(key, h)
+            Ok((key, None)) =>
+            (host.unseal)(reason, fn(u : Result[Int, String]) -> Unit {
+              match u {
+                Err(e) => finish(Err(self.personal_key_refused(e)))
+                Ok(h) => with_handle(key, h)
+              }
+            })
+          }
+        })
+      })
+    })
+  })
+}
+
+/// Phase 2 `#11352` `chain.retire { by: "recovery", successor }` writer: signs a terminal retirement entry on
+/// `old_chain` using the genesis recovery key and submits it to Cloud (`root: old_root, reconcile: true`) and stations.
+fn ClientCore::personal_retire_old_root_by_recovery_k(
+  self : ClientCore,
+  fence : PersonalFence,
+  old_chain : Array[form::Json],
+  recovery_seed : Bytes,
+  recovery_pub : String,
+  successor_root : String,
+  reason : String,
+  k : (Bool) -> Unit,
+) -> Unit {
+  if !self.lock_writes.personal.cloud_retire_served || old_chain.length() == 0 {
+    k(false)
+    return
+  }
+  let sub = fence.sub
+  let pc = self.verified_person_crypto()
+  let folded_old = match lock::fold_person(old_chain, sub, pc) {
+    Ok(p) => p
+    Err(_) => {
+      k(false)
+      return
+    }
+  }
+  if folded_old.retired || folded_old.genesis_recovery_pub != Some(recovery_pub) {
+    k(false)
+    return
+  }
+  let old_root = personal_root_of(old_chain)
+  if successor_root.length() != 64 || successor_root == old_root {
+    k(false)
+    return
+  }
+  let c = native_lock_crypto()
+  let last = old_chain[old_chain.length() - 1]
+  let last_seq = lock_entry_seq(last)
+  let last_at = match form::json_field(Some(last), "at") {
+    Some(form::Json::Num(n)) => n
+    _ => 0.0
+  }
+  let now_sec = (self.rt.now().to_double() / 1000.0).floor()
+  let at = if now_sec >= last_at { now_sec } else { last_at }
+  let body_fields : Array[(String, form::Json)] = [
+    ("by", form::Json::Str("recovery")),
+    ("successor", form::Json::Str(successor_root)),
+  ]
+  if reason.length() > 0 {
+    body_fields.push(("reason", form::Json::Str(reason)))
+  }
+  let unsigned = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("ws", form::Json::Str(lock::person_ws(sub))),
+    ("seq", form::Json::Num((last_seq + 1).to_double())),
+    ("prev", form::Json::Str(lock_entry_hash(last, c))),
+    ("at", form::Json::Num(at)),
+    ("kind", form::Json::Str("chain.retire")),
+    ("body", form::Json::Obj(body_fields)),
+  ])
+  let h = match lock::entry_hash(unsigned, c) {
+    Ok(x) => x
+    Err(_) => {
+      k(false)
+      return
+    }
+  }
+  let msg = match lock_signed_bytes(h) {
+    Some(m) => m
+    None => {
+      k(false)
+      return
+    }
+  }
+  let sig_bytes = match crypto::ed25519_sign(recovery_seed, msg) {
+    Ok(s) => s
+    Err(_) => {
+      k(false)
+      return
+    }
+  }
+  let retire_entry = form::Json::Obj([
+    ("v", form::Json::Num(1.0)),
+    ("ws", form::Json::Str(lock::person_ws(sub))),
+    ("seq", form::Json::Num((last_seq + 1).to_double())),
+    ("prev", form::Json::Str(lock_entry_hash(last, c))),
+    ("at", form::Json::Num(at)),
+    ("kind", form::Json::Str("chain.retire")),
+    ("body", form::Json::Obj(body_fields)),
+    ("sig", form::Json::Obj([
+      ("key", form::Json::Str(recovery_pub)),
+      ("alg", form::Json::Str("Ed25519")),
+      ("sig", form::Json::Str(base_codec::hex_encode(sig_bytes))),
+    ])),
+  ])
+  let retired_chain : Array[form::Json] = []
+  for e in old_chain { retired_chain.push(e) }
+  retired_chain.push(retire_entry)
+  match lock::fold_person(retired_chain, sub, pc) {
+    Ok(p) if p.retired => ()
+    _ => {
+      k(false)
+      return
+    }
+  }
+  let wire_entries : Array[base_codec::Json] = []
+  for e in retired_chain { wire_entries.push(form_to_codec(e)) }
+  let post_body = base_codec::json_obj([
+    ("entries", base_codec::json_arr(wire_entries)),
+    ("cas", base_codec::json_bool(true)),
+    ("root", base_codec::json_str(old_root)),
+    ("reconcile", base_codec::json_bool(true)),
+  ])
+  let deadline : Int64 = self.rt.now() + CLOUD_WRITE_MS.to_int64()
+  let may = fn() -> Bool { self.rt.now() < deadline && self.personal_fence_broken(fence).is_none() }
+  self.cloud_lock_req_k(sub, "POST", PERSONAL_LOCK_PATH, Some(post_body), CLOUD_WRITE_MS, may, fn(_ : CloudLockStep) -> Unit {
+    self.personal_bring_k(fence, retired_chain, fn(_ : PersonalBrought) -> Unit { () })
+    k(true)
+  })
+}

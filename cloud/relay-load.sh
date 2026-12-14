@@ -44,9 +44,15 @@ conns=$(ss -tinH state established '( sport = :443 )' 2>/dev/null | awk '
     if (last + 0 < 60000) print "node_conn " ip " " port " " rtt " " minrtt " " sent " " again " " rate " " last " " limited
     peer = ""
   }' | head -n 200)
-# (the secret as one argument, where there is one)
+# (pass the secret via fd 3 so it never appears in /proc/<pid>/cmdline)
 set --
-if [ -n "${RELAY_SECRET:-}" ]; then set -- -H "authorization: Bearer $RELAY_SECRET"; fi
+if [ -n "${RELAY_NOW:-}" ]; then set -- "$@" -H "x-stillfail-relay-now: $RELAY_NOW"; fi
+if [ -n "${RELAY_SECRET:-}" ]; then
+  exec 3<<EOF
+header = "authorization: Bearer $RELAY_SECRET"
+EOF
+  set -- "$@" -K /dev/fd/3
+fi
 printf '%s\n%s\n%s\n' "$metrics" "$machine" "$conns" | curl -4 -fsS --max-time 20 -o /dev/null \
   -H "x-stillfail-relay: $RELAY_URL" "$@" -H "content-type: text/plain" \
   --data-binary @- "${CLOUD:-https://app.still.fail}/v1/relays/load"

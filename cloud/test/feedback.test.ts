@@ -1629,3 +1629,38 @@ test("POST /v1/releases/out prewarms fixes, released versions, and Directory mar
     await h.close();
   }
 });
+
+test("GET /v1/me includes feedback_latest revision tokens only for workspaces with team-replied reports", async () => {
+  const h = await harness();
+  try {
+    const { id: ws1, station, aliceTokens } = await workspace(h);
+    const alice = h.as(aliceTokens);
+    const admin = h.as(aliceTokens, "admin");
+    const ws2 = ((await (await alice("POST", "/v1/workspaces", { name: "Quiet Workspace" })).json()) as { id: string }).id;
+
+    // 1. Before any report or team reply, feedback_latest is empty.
+    const me0 = (await (await alice("GET", "/v1/me")).json()) as { feedback_latest: Record<string, string> };
+    assert.deepEqual(me0.feedback_latest, {});
+
+    // A report with no team reply yet must not appear in feedback_latest.
+    await send(h, station, report({ key: "k-latest-1", context: { session: "chat:c-1", thread: "CHAT/1.1", workspace: ws1 } }));
+    const fbId = (((await (await admin("GET", "/v1/admin/feedback")).json()) as any).feedback[0].id) as string;
+    const me1 = (await (await alice("GET", "/v1/me")).json()) as { feedback_latest: Record<string, string> };
+    assert.deepEqual(me1.feedback_latest, {});
+
+    // 2. After a team reply on ws1, feedback_latest carries ws1's "<reports>:<maxNumber>:<replies>:<maxReplyId>" and omits ws2.
+    const teamAns = (await (await admin("POST", `/v1/admin/feedback/${fbId}/reply`, { text: "Looking into it" })).json()) as { id: string };
+    const me2 = (await (await alice("GET", "/v1/me")).json()) as { feedback_latest: Record<string, string> };
+    assert.deepEqual(me2.feedback_latest, { [ws1]: `1:1:1:${teamAns.id}` });
+    assert.equal(ws2 in me2.feedback_latest, false);
+
+    // 3. After a member reply on ws1, the reply count and maxReplyId advance in feedback_latest
+    //    (sort ids defensively since two ulid() calls in the same millisecond order randomly).
+    const memberAns = (await (await alice("POST", `/v1/workspaces/${ws1}/feedback/${fbId}/reply`, { text: "Thanks!" })).json()) as { id: string };
+    const maxReplyId = [teamAns.id, memberAns.id].sort().at(-1)!;
+    const me3 = (await (await alice("GET", "/v1/me")).json()) as { feedback_latest: Record<string, string> };
+    assert.deepEqual(me3.feedback_latest, { [ws1]: `1:1:2:${maxReplyId}` });
+  } finally {
+    await h.close();
+  }
+});

@@ -4,6 +4,7 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { renameRetrying, type RenameRetry } from "./files.ts";
+import type { RepoGcFailure } from "./repo-branches.ts";
 
 export const UPKEEP_STATE_FILE = "upkeep-state.json";
 export const IDLE_MEASURED_MAX = 4096;
@@ -18,6 +19,8 @@ export type UpkeepState = {
   lastFullRelieveAt: number | null;
   lastArchiveUpkeepAt: number | null;
   lastExternalCachesAt: number | null;
+  /// Shared clones whose maintenance keeps failing, by clone path (`repo-branches.ts` `RepoGcFailure`).
+  repoGcFailures: Record<string, RepoGcFailure>;
 };
 
 export type UpkeepStatePatch = Partial<UpkeepState>;
@@ -31,6 +34,7 @@ export function emptyUpkeepState(): UpkeepState {
     lastFullRelieveAt: null,
     lastArchiveUpkeepAt: null,
     lastExternalCachesAt: null,
+    repoGcFailures: {},
   };
 }
 
@@ -50,6 +54,23 @@ function normalizeIdleMeasured(raw: unknown): Record<string, number> {
   return out;
 }
 
+/// At most this many clones' failures are kept (a data directory holds a few shared clones).
+const REPO_GC_FAILURES_MAX = 256;
+
+function normalizeRepoGcFailures(raw: unknown): Record<string, RepoGcFailure> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, RepoGcFailure> = {};
+  for (const [path, v] of Object.entries(raw as Record<string, unknown>).slice(-REPO_GC_FAILURES_MAX)) {
+    if (v === null || typeof v !== "object" || Array.isArray(v)) continue;
+    const f = v as Record<string, unknown>;
+    const count = finiteNumberOrNull(f.count);
+    const firstAt = finiteNumberOrNull(f.firstAt);
+    if (count === null || count < 1 || firstAt === null) continue;
+    out[path] = { count, firstAt, error: typeof f.error === "string" ? f.error : "", errorAt: finiteNumberOrNull(f.errorAt) };
+  }
+  return out;
+}
+
 export function parseUpkeepState(text: string): UpkeepState {
   try {
     const parsed = JSON.parse(text);
@@ -64,6 +85,7 @@ export function parseUpkeepState(text: string): UpkeepState {
       lastFullRelieveAt: finiteNumberOrNull(obj.lastFullRelieveAt),
       lastArchiveUpkeepAt: finiteNumberOrNull(obj.lastArchiveUpkeepAt),
       lastExternalCachesAt: finiteNumberOrNull(obj.lastExternalCachesAt),
+      repoGcFailures: normalizeRepoGcFailures(obj.repoGcFailures),
     };
   } catch {
     return emptyUpkeepState();
@@ -98,6 +120,7 @@ function sameUpkeepState(a: UpkeepState, b: UpkeepState): boolean {
     a.lastFullRelieveAt === b.lastFullRelieveAt &&
     a.lastArchiveUpkeepAt === b.lastArchiveUpkeepAt &&
     a.lastExternalCachesAt === b.lastExternalCachesAt &&
+    JSON.stringify(a.repoGcFailures) === JSON.stringify(b.repoGcFailures) &&
     sameIdleMeasured(a.idleMeasured, b.idleMeasured)
   );
 }
@@ -128,6 +151,7 @@ export function patchUpkeepState(dataDir: string, patch: UpkeepStatePatch, opts?
       lastFullRelieveAt: patch.lastFullRelieveAt !== undefined ? finiteNumberOrNull(patch.lastFullRelieveAt) : current.lastFullRelieveAt,
       lastArchiveUpkeepAt: patch.lastArchiveUpkeepAt !== undefined ? finiteNumberOrNull(patch.lastArchiveUpkeepAt) : current.lastArchiveUpkeepAt,
       lastExternalCachesAt: patch.lastExternalCachesAt !== undefined ? finiteNumberOrNull(patch.lastExternalCachesAt) : current.lastExternalCachesAt,
+      repoGcFailures: patch.repoGcFailures !== undefined ? normalizeRepoGcFailures(patch.repoGcFailures) : current.repoGcFailures,
     };
     if (sameUpkeepState(current, next)) return false;
     // This process's own: two of them write it during a handover.

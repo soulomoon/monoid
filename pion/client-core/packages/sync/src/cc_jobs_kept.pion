@@ -33,6 +33,9 @@ pub struct JobsKeptState {
   resumed_jobs_read : Map[String, Bool]
   mut epoch : Int64
   station_epochs : Map[String, Int64]
+  /// `chat_agent` and `chat_tag` made again after the first views (`chat.remake`, cc_maint.pion), not yet told:
+  /// what reads them is read again (`touched_refresh`).
+  mut chat_remade : Bool
 }
 
 pub fn JobsKeptState::new() -> JobsKeptState {
@@ -45,6 +48,7 @@ pub fn JobsKeptState::new() -> JobsKeptState {
     resumed_jobs_read: Map::new(),
     epoch: 0L,
     station_epochs: Map::new(),
+    chat_remade: false,
   }
 }
 
@@ -109,10 +113,12 @@ fn ClientCore::wire_jobs_kept(self : ClientCore, events : StationEvents) -> Unit
   events.on_searched = fn() -> Unit { self.search_station_changed(st) }
   events.on_jobs_listed = fn() -> Unit {
     if !self.db.is_read_only() {
-      let _ = self.db.run(
-        "INSERT INTO list (station, list, confirmed, rev) VALUES (?, 'jobs', NULL, 1) ON CONFLICT (station, list) DO UPDATE SET rev = rev + 1",
-        params=[base_codec::json_str(st)],
-      )
+      let _ = self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Int] {
+        self.db.run(
+          "INSERT INTO list (station, list, confirmed, rev) VALUES (?, 'jobs', NULL, 1) ON CONFLICT (station, list) DO UPDATE SET rev = rev + 1",
+          params=[base_codec::json_str(st)],
+        )
+      })
     }
     self.job_unheld(st, None)
     self.jobs_link_moved(st)
@@ -164,120 +170,22 @@ pub fn ClientCore::jobs_pruning(self : ClientCore) -> Bool {
   self.jobs_kept.pruning
 }
 
-/// `#pruneClosedJobs`: the jobs over past what the database keeps let go of, `CLOSED_JOBS_STEP` at a time, each step
-/// its own transaction and a turn of its own after what was being answered, those shown spared; the room they took given back to the device after. One at a time; the count of those
-/// written taken as it begins.
+/// Whether `chat_agent` and `chat_tag` were made again since last asked (`chat.remake`, cc_maint.pion).
+pub fn ClientCore::take_chat_remade(self : ClientCore) -> Bool {
+  let t = self.jobs_kept.chat_remade
+  self.jobs_kept.chat_remade = false
+  t
+}
+
+/// `#pruneClosedJobs`: the jobs over past what the database keeps let go of, a step of the register at a time
+/// (`jobs.prune`, cc_maint.pion), those shown spared, the room they took given back after (`room.trim`).
 pub fn ClientCore::jobs_prune(self : ClientCore) -> Unit {
   // (nothing let go of in a newer core's database, held read-only: `data.ts` `#pruneClosedJobs`' `readOnly`)
   if self.jobs_kept.pruning || self.membership.is_unauthenticated() || self.db.is_read_only() {
     return
   }
   self.jobs_kept.pruning = true
-  let db = self.db
-  let epoch = self.account_epoch
-  let turn = self.jobs_kept.epoch
-  let _ = self.rt.fork_quiet_named("jobs-prune", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    let p = JobsPrune::{ db, epoch, turn, gone: false, fk }
-    effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
-      let _ = self.jobs_kept.count.count(true)
-      self.jobs_ensure_log_numbers(p, 0)
-    })
-  })
-}
-
-/// What a letting go of jobs over carries from one step to the next: each step a call of its own over it, never a
-/// closure kept where it reads itself back, which would keep what it captured.
-struct JobsPrune {
-  db : sql::Sql
-  epoch : Int64
-  turn : Int64
-  /// Some were let go of: the room they took may be given back after.
-  mut gone : Bool
-  fk : (effect::Exit[Unit]) -> Unit
-}
-
-/// Whether the account's turn it began in stands.
-fn ClientCore::jobs_prune_current(self : ClientCore, p : JobsPrune) -> Bool {
-  self.account_epoch == p.epoch && self.jobs_kept.epoch == p.turn
-}
-
-/// The room given back after, a step a turn while more is left (`#giveBackRoom`).
-fn ClientCore::jobs_prune_give_back(self : ClientCore, p : JobsPrune) -> Unit {
-  effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
-    if self.jobs_prune_current(p) && store::give_back_room_step(p.db, store::ROOM_BACK_PAGES, 1L) {
-      self.jobs_prune_give_back(p)
-    } else {
-      (p.fk)(effect::Exit::Succeeded(()))
-    }
-  })
-}
-
-/// Its flag let go of only while its account's turn stands: another's letting go may be under way by then.
-fn ClientCore::jobs_prune_finish(self : ClientCore, p : JobsPrune) -> Unit {
-  if !self.jobs_prune_current(p) {
-    (p.fk)(effect::Exit::Succeeded(()))
-    return
-  }
-  self.jobs_kept.pruning = false
-  if p.gone && store::freelist_pages(p.db) >= store::ROOM_BACK_PAGES.to_int64() {
-    self.jobs_prune_give_back(p)
-  } else {
-    (p.fk)(effect::Exit::Succeeded(()))
-  }
-}
-
-/// Builds any deferred `LOG_NUMBERS` covering indexes one per turn before pruning closed jobs (`#ensureLogNumbers`).
-fn ClientCore::jobs_ensure_log_numbers(self : ClientCore, p : JobsPrune, from : Int) -> Unit {
-  if !self.jobs_prune_current(p) {
-    self.jobs_prune_finish(p)
-    return
-  }
-  match store::ensure_log_number_step(p.db, from) {
-    Some(next) => effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
-      self.jobs_ensure_log_numbers(p, next)
-    })
-    None => self.jobs_backfill_slack_said(p)
-  }
-}
-
-/// Resumable background `slack_said` `bot`/`group`/`comma` backfill, one session per turn after deferred indexes.
-fn ClientCore::jobs_backfill_slack_said(self : ClientCore, p : JobsPrune) -> Unit {
-  if !self.jobs_prune_current(p) {
-    self.jobs_prune_finish(p)
-    return
-  }
-  match store::slack_said_backfill_step(p.db, slack_read_item) {
-    Some((st, sess, changed)) => {
-      if changed {
-        self.transcripts.slack_touched.set(tk(st, sess), (st, sess))
-        self.transcripts.drop_slack_said_cache(tk(st, sess))
-      }
-      effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
-        self.jobs_backfill_slack_said(p)
-      })
-    }
-    None => self.jobs_prune_step(p, 0L)
-  }
-}
-
-/// The next `CLOSED_JOBS_STEP` after `after` let go of, a turn of its own.
-fn ClientCore::jobs_prune_step(self : ClientCore, p : JobsPrune, after : Int64) -> Unit {
-  effect::pause_k(fn(_ex : effect::Exit[Unit]) -> Unit {
-    if !self.jobs_prune_current(p) {
-      self.jobs_prune_finish(p)
-      return
-    }
-    // (each step a turn of its own: this core's writes are each one transaction run whole in its turn, so none is
-    // under way as a step begins, and none is hurried)
-    match store::prune_closed_jobs(p.db, after, store::CLOSED_JOBS_STEP, fn(st : String, id : String) -> Bool { self.job_shown(st, id) }) {
-      sql::SqlResult::Ok(store::PruneStep::Reached(at)) => {
-        self.jobs_kept.steps += 1
-        p.gone = true
-        self.jobs_prune_step(p, at)
-      }
-      _ => self.jobs_prune_finish(p)
-    }
-  })
+  self.maint_prune()
 }
 
 /// `jobAsked`: whether a job's card is being read.
@@ -349,7 +257,9 @@ fn ClientCore::job_ask(self : ClientCore, st : String, id : String, attempt : In
       StationGot::Answered(status, body) => if status >= 200 && status < 300 {
         // (what it is, held: written as one shown is, `putJob`'s `keepClosed`)
         self.jobs_kept.errors.remove(key)
-        let _ = store::job_put_shown(self.db, self.jobs_kept.count, st, body)
+        let _ = self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[Unit] {
+          store::job_put_shown(self.db, self.jobs_kept.count, st, body)
+        })
         over()
       } else if status >= 500 && attempt < HISTORY_RETRIES {
         self.job_again(st, id, attempt, stands)

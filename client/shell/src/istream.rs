@@ -1,14 +1,16 @@
 //! Iroh QUIC stream lifecycle (`istream.*`), framed Unix-socket piping (`istream.pipe`, `istream.hand`), and routed
 //! stream handover (`conn.hand`).
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::net::{SocketRead, SocketWrite, open_unix, open_unix_routed, tell_unix};
+use crate::net::{SocketRead, SocketWrite, open_unix, open_unix_routed, open_unix_routed_ack, tell_unix};
 use crate::screen_dgram::{AckRx, KEYFRAME_FRAME, MediaIn, MediaOut, MediaRx};
 use crate::screen_tap::ScreenTap;
 use crate::{Answer, Done, Handle, Inner, err, id_of, str_of, tally};
@@ -76,6 +78,8 @@ pub(crate) struct InputLine {
 #[derive(Default)]
 struct InputQueue {
     waiting: std::collections::VecDeque<Value>,
+    // A writer can outlive a tap. Never coalesce moves across calls.
+    last_call: Option<u64>,
     /// A task writes what waits.
     draining: bool,
 }
@@ -199,19 +203,20 @@ impl InputLine {
         InputLine { halves: Arc::downgrade(halves), queue: Mutex::default() }
     }
 
-    pub(crate) fn halves_alive(&self) -> bool {
-        self.halves.strong_count() > 0
-    }
-
-    pub(crate) fn is_of(&self, halves: &Arc<Halves>) -> bool {
-        std::ptr::eq(self.halves.as_ptr(), Arc::as_ptr(halves))
-    }
-
     /// `input` (checked) to be sent after what waits; a task started to send it where none sends.
-    pub(crate) fn send(self: &Arc<Self>, input: Value, runtime: &tokio::runtime::Handle) {
+    pub(crate) fn send(
+        self: &Arc<Self>,
+        call: u64,
+        input: Value,
+        runtime: &tokio::runtime::Handle,
+    ) {
         {
             let mut q = self.queue.lock().unwrap();
-            if q.waiting.back_mut().is_some_and(|last| merged(last, &input)) {
+            if q.last_call.replace(call) == Some(call)
+                && q.waiting
+                    .back_mut()
+                    .is_some_and(|last| merged(last, &input))
+            {
                 tally("tap.inputs.merged");
             } else {
                 q.waiting.push_back(input);
@@ -265,8 +270,102 @@ impl InputLine {
 /// then its bytes; its end, or what failed it (the frame's tag, then the words' length and the words), as one of these.
 pub(crate) const PIPE_END: u32 = 0xFFFF_FFFE;
 pub(crate) const PIPE_FAILED: u32 = 0xFFFF_FFFD;
+/// Application-level acceptance proof returned by a `--serve` worker right after reading a `HEAD_KIND_ROUTED_ACK` header.
+pub(crate) const PIPE_ACK: u32 = 0xFFFF_FFFC;
+/// Stream header `kind` values (`head[16]`): 2 = normal indexed stream, 3 = skip notice to Node,
+/// 4 = routed stream requiring `PIPE_ACK` before committing to the worker.
+const HEAD_KIND_STREAM: u8 = 2;
+const HEAD_KIND_SKIP: u8 = 3;
+const HEAD_KIND_ROUTED_ACK: u8 = 4;
+/// Default deadline waiting for a worker's `PIPE_ACK` before failing over to the next worker or Node.
+const ROUTED_ACK_TIMEOUT_MS: u64 = 1_500;
+/// Default cooldown after a worker fails connect or misses `PIPE_ACK`, avoiding repeated stalls on a wedged socket.
+const ROUTED_COOLDOWN_MS: u64 = 5_000;
 /// A frame no longer than this (the longest a read gives, and what the other side sends).
 const PIPE_MOST: u32 = 1 << 20;
+
+#[derive(Clone, Debug)]
+pub(crate) struct RouteSnapshot {
+    pub(crate) alpn: Option<String>,
+    pub(crate) fronts: Vec<String>,
+    pub(crate) routes: Vec<String>,
+    pub(crate) ack: bool,
+    pub(crate) ack_timeout_ms: u64,
+    pub(crate) cooldown_ms: u64,
+}
+
+impl RouteSnapshot {
+    pub(crate) fn from_json(a: &Value) -> Self {
+        let alpn = a.get("alpn").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let fronts = a.get("front").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let routes = a.get("routes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+        let ack = a.get("ack").and_then(Value::as_bool).unwrap_or(false);
+        let ack_timeout_ms = a.get("ackTimeoutMs").and_then(Value::as_u64).map(|ms| ms.clamp(10, 30_000)).unwrap_or(ROUTED_ACK_TIMEOUT_MS);
+        let cooldown_ms = a.get("cooldownMs").and_then(Value::as_u64).map(|ms| ms.min(60_000)).unwrap_or(ROUTED_COOLDOWN_MS);
+        Self { alpn, fronts, routes, ack, ack_timeout_ms, cooldown_ms }
+    }
+}
+
+/// Shared live routing table for a station client (`conn.routes`), read on every stream by `conn.hand` so
+/// worker additions, removals, and fail-open cooldowns apply immediately to already-open QUIC connections.
+pub(crate) struct RoutedTable {
+    state: Mutex<RoutedTableState>,
+}
+
+struct RoutedTableState {
+    snapshot: Arc<RouteSnapshot>,
+    cooled_until: HashMap<String, Instant>,
+}
+
+impl RoutedTable {
+    pub(crate) fn new(snapshot: RouteSnapshot) -> Self {
+        Self {
+            state: Mutex::new(RoutedTableState {
+                snapshot: Arc::new(snapshot),
+                cooled_until: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn update(&self, snapshot: RouteSnapshot) {
+        let mut st = self.state.lock().unwrap();
+        st.cooled_until.retain(|path, _| snapshot.fronts.iter().any(|f| f == path));
+        st.snapshot = Arc::new(snapshot);
+    }
+
+    pub(crate) fn matches_alpn(&self, conn_alpn: &str) -> bool {
+        let st = self.state.lock().unwrap();
+        st.snapshot.alpn.as_deref() == Some(conn_alpn)
+    }
+
+    pub(crate) fn pick_candidates(&self, start: usize, now: Instant) -> (Arc<RouteSnapshot>, Vec<String>) {
+        let mut st = self.state.lock().unwrap();
+        st.cooled_until.retain(|_, until| *until > now);
+        let snap = st.snapshot.clone();
+        let n = snap.fronts.len();
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            let front = &snap.fronts[start.wrapping_add(k) % n];
+            if !st.cooled_until.contains_key(front) {
+                out.push(front.clone());
+            }
+        }
+        (snap, out)
+    }
+
+    pub(crate) fn mark_failed(&self, front: &str, now: Instant) {
+        let mut st = self.state.lock().unwrap();
+        let cooldown = st.snapshot.cooldown_ms;
+        if cooldown > 0 && st.snapshot.fronts.iter().any(|f| f == front) {
+            st.cooled_until.insert(front.to_string(), now + Duration::from_millis(cooldown));
+        }
+    }
+
+    pub(crate) fn mark_ok(&self, front: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.cooled_until.remove(front);
+    }
+}
 
 /// What a stream's other end sent first, up to its first line's end (16 KiB at most; less where it ended or failed):
 /// all of what was read, to be carried on before the rest (a frame of `pipe`'s).
@@ -313,7 +412,7 @@ fn skip_head(on: u64, id: u64, index: u64) -> [u8; 25] {
     let mut skip = [0u8; 25];
     skip[..8].copy_from_slice(&on.to_be_bytes());
     skip[8..16].copy_from_slice(&id.to_be_bytes());
-    skip[16] = 3;
+    skip[16] = HEAD_KIND_SKIP;
     skip[17..25].copy_from_slice(&index.to_be_bytes());
     skip
 }
@@ -361,9 +460,35 @@ fn gathered(recv: &mut RecvStream, first: bytes::Bytes) -> Vec<u8> {
 }
 
 impl Inner {
-    fn istream_done(&self, id: u64, halves: &Halves) {
+    pub(crate) fn update_routes(&self, a: &Value) -> Result<Value, String> {
+        let path = str_of(a, "path")?.to_string();
+        let mut map = self.routed.lock().unwrap();
+        if a.get("remove").and_then(Value::as_bool) == Some(true) {
+            map.remove(&path);
+            return Ok(json!({}));
+        }
+        let snap = RouteSnapshot::from_json(a);
+        if let Some(table) = map.get(&path) {
+            table.update(snap);
+        } else {
+            map.insert(path, Arc::new(RoutedTable::new(snap)));
+        }
+        Ok(json!({}))
+    }
+
+    fn resolve_route_table(&self, path: &str, conn_alpn: &str, inline: Option<Arc<RoutedTable>>) -> Option<Arc<RoutedTable>> {
+        if let Some(table) = self.routed.lock().unwrap().get(path).cloned() {
+            return if table.matches_alpn(conn_alpn) { Some(table) } else { None };
+        }
+        inline
+    }
+
+    fn istream_done(&self, id: u64, halves: &Arc<Halves>) {
+        // Serialize the two completion checks so concurrent read and finish
+        // cannot both miss the other half's store.
+        let mut handles = self.handles.lock().unwrap();
         if halves.ended.load(Ordering::Relaxed) && halves.finished.load(Ordering::Relaxed) {
-            self.drop_handle(id);
+            handles.remove_stream(id, halves);
         }
     }
 
@@ -382,15 +507,15 @@ impl Inner {
                 Ok(())
             }
             Err(e) => {
-                self.reset_stream(id).await;
+                self.reset_stream(id, &halves).await;
                 Err(e)
             }
         }
     }
 
     /// A stream ended at once both ways, and let go (`istream.reset`'s).
-    async fn reset_stream(&self, id: u64) {
-        if let Some(Handle::IStream(halves)) = self.drop_handle(id) {
+    async fn reset_stream(&self, id: u64, halves: &Arc<Halves>) {
+        if self.handles.lock().unwrap().remove_stream(id, halves) {
             halves.reset.send_replace(Some(0));
             if let Some(send) = halves.send.lock().await.as_mut() {
                 let _ = send.reset(0u32.into());
@@ -695,7 +820,10 @@ impl Inner {
             "istream.tap" => {
                 // A remote screen's view (`call` the app's): its frames read here from now on, beginning with `bytes`
                 // (what the core read past the stream's reply); false where nothing says to the app from here.
-                let Handle::IStream(halves) = self.handle(id_of(a)?)? else { return Err("not a stream".into()) };
+                let id = id_of(a)?;
+                let Handle::IStream(halves) = self.handle(id)? else {
+                    return Err("not a stream".into());
+                };
                 let call = a.get("call").and_then(Value::as_u64).ok_or("no call")?;
                 if self.say.lock().unwrap().is_none() {
                     return Ok(Answer::json(json!({ "tapped": false })));
@@ -704,7 +832,7 @@ impl Inner {
                 let cursor = a.get("cursor").and_then(Value::as_bool) == Some(true);
                 let mut tap = ScreenTap::new(call, cursor);
                 tap.take(&bytes.unwrap_or_default(), &**self);
-                *halves.tap.lock().unwrap() = Some(tap);
+                self.install_tap(id, &halves, tap);
                 tally("tap.views");
                 Ok(Answer::json(json!({ "tapped": true, "cursor": cursor })))
             }
@@ -918,7 +1046,7 @@ impl Inner {
                 };
                 let code = stopped.await;
                 if !halves.has_recv && halves.finished.load(Ordering::Relaxed) {
-                    self.drop_handle(id);
+                    self.handles.lock().unwrap().remove_stream(id, &halves);
                 }
                 let code = code.map_err(err)?;
                 Ok(Answer::json(json!({ "code": code.map(|c| c.into_inner()) })))
@@ -967,22 +1095,33 @@ impl Inner {
             // (`istream.stopped`, `istream.reset`). Answered once the connection is gone.
             // What station/mb's front gives its Node, with no step of the program's for each stream.
             //
-            // With `front` (Unix sockets' paths, each taking the next in turn) and `routes` ("GET /admin/api/chats", …): a stream past the first
-            // whose head line (its first, read here) asks one of those, by its method and its path without the query,
-            // goes there instead, with what was read of it, and `path` is told its index went elsewhere (its head the
-            // ids, a 3 and the index): what the front answers itself. A route's segment `*` is any one segment. One
-            // of them that takes no connection (its program ended, the next not listening yet) is passed over for the
-            // next in turn; none taking it, the stream goes to `path` as any other does, with what was read of it, and
-            // Node answers it (`path` told nothing went elsewhere): a request is not reset for a program between two runs.
+            // With `front` (Unix sockets' paths, each taking the next in turn) and `routes` ("GET /admin/api/chats", …),
+            // either updated live for all open connections via `conn.routes` (keyed by `path`) or passed inline on
+            // `conn.hand` by older fronts: a stream past the first whose head line (its first, read here) asks one of
+            // those, by its method and its path without the query, goes there instead, with what was read of it, and
+            // `path` is told its index went elsewhere (its head the ids, a 3 and the index): what the front answers
+            // itself. A route's segment `*` is any one segment. When `ack` is true, the header uses `HEAD_KIND_ROUTED_ACK`
+            // (kind 4, without `PIPE_END`) and waits up to `ackTimeoutMs` (default 1500 ms) for the worker's 4-byte
+            // `PIPE_ACK` before sending `skip` and piping; closing pre-`PIPE_END` ensures zero duplicate execution. A
+            // worker that refuses connect or misses `PIPE_ACK` is cooled down for `cooldownMs` (default 5000 ms) and
+            // passed over for the next in turn; none taking it, the stream goes to `path` as any other does, with what
+            // was read of it, and Node answers it (`path` told nothing went elsewhere): a request is not reset for a
+            // program between two runs or wedged before `accept`. Note: `PIPE_ACK` proves `accept` + header read; a
+            // worker that stalls *after* returning `PIPE_ACK` holds that committed stream until the liveness watchdog
+            // terminates it.
+            "conn.routes" => Ok(Answer::json(self.update_routes(&a)?)),
             "conn.hand" => {
                 let on = id_of(a)?;
                 let path = str_of(a, "path")?.to_string();
-                let fronts: Arc<Vec<String>> = Arc::new(a.get("front").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect());
+                let inline_snap = RouteSnapshot::from_json(&a);
+                let inline_table = if !inline_snap.fronts.is_empty() && !inline_snap.routes.is_empty() {
+                    Some(Arc::new(RoutedTable::new(inline_snap)))
+                } else {
+                    None
+                };
                 let mut turn = 0usize;
-                let routes: Arc<Vec<String>> = Arc::new(
-                    a.get("routes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
-                );
                 let Handle::Conn(conn) = self.handle(on)? else { return Ok(Answer::json(json!({}))) };
+                let conn_alpn = Arc::new(hex::encode(conn.alpn()));
                 while let Ok((send, recv)) = conn.accept_bi().await {
                     let index = recv.id().index();
                     let halves = Arc::new(Halves {
@@ -1013,11 +1152,11 @@ impl Inner {
                     };
                     let mut head = on.to_be_bytes().to_vec();
                     head.extend(id.to_be_bytes());
-                    head.push(2);
+                    head.push(HEAD_KIND_STREAM);
                     head.extend(index.to_be_bytes());
                     let start = turn;
                     turn = turn.wrapping_add(1);
-                    let (inner, conn, path, routes, fronts) = (self.clone(), conn.clone(), path.clone(), routes.clone(), fronts.clone());
+                    let (inner, conn, path, conn_alpn, inline_table) = (self.clone(), conn.clone(), path.clone(), conn_alpn.clone(), inline_table.clone());
                     tokio::spawn(async move {
                         /// Where a stream goes, found before it is carried.
                         enum Found {
@@ -1032,32 +1171,49 @@ impl Inner {
                         let node_touched = std::sync::atomic::AtomicBool::new(false);
                         let finding = async {
                             let mut head = head;
-                            if index > 0 && !fronts.is_empty() && !routes.is_empty() {
-                                let read = read_head_line(&halves).await;
-                                let routed = route_of(&read).is_some_and(|r| routes.iter().any(|p| route_matches(p, &r)));
-                                // (as the frame `pipe` would have carried it: its length first; the same to a program or Node)
-                                if !read.is_empty() {
-                                    head.extend((read.len() as u32).to_be_bytes());
-                                    head.extend(read);
-                                }
-                                if routed {
-                                    for k in 0..fronts.len() {
-                                        let front = &fronts[start.wrapping_add(k) % fronts.len()];
-                                        match open_unix_routed(front, &head).await {
-                                            Ok((read, write)) => {
-                                                // Node told the index went elsewhere only once it has: else it waits for it.
-                                                let skip = skip_head(on, id, index);
-                                                node_touched.store(true, Ordering::Relaxed);
-                                                if let Err(e) = tell_unix(&path, &skip).await {
-                                                    crate::log::info(&format!("mesh: a stream's index not told: {e}"));
-                                                    return Found::IndexLost;
-                                                }
-                                                return Found::Carry(read, write);
-                                            }
-                                            Err(e) => crate::log::info(&format!("mesh: a routed stream not taken at {front} ({e}); the next")),
-                                        }
+                            let active_table = inner.resolve_route_table(&path, &conn_alpn, inline_table);
+                            if index > 0
+                                && let Some(table) = active_table
+                            {
+                                let (snap, candidates) = table.pick_candidates(start, Instant::now());
+                                if !candidates.is_empty() && !snap.routes.is_empty() {
+                                    let read = read_head_line(&halves).await;
+                                    let routed = route_of(&read).is_some_and(|r| snap.routes.iter().any(|p| route_matches(p, &r)));
+                                    // (as the frame `pipe` would have carried it: its length first; the same to a program or Node)
+                                    if !read.is_empty() {
+                                        head.extend((read.len() as u32).to_be_bytes());
+                                        head.extend(read);
                                     }
-                                    crate::log::info(&format!("mesh: no program took a routed stream; Node answers it"));
+                                    if routed {
+                                        head[16] = if snap.ack { HEAD_KIND_ROUTED_ACK } else { HEAD_KIND_STREAM };
+                                        let ack_timeout = Duration::from_millis(snap.ack_timeout_ms);
+                                        for front in &candidates {
+                                            let opened = if snap.ack {
+                                                open_unix_routed_ack(front, &head, PIPE_ACK, ack_timeout).await
+                                            } else {
+                                                open_unix_routed(front, &head).await
+                                            };
+                                            match opened {
+                                                Ok((read, write)) => {
+                                                    table.mark_ok(front);
+                                                    // Node told the index went elsewhere only once it has: else it waits for it.
+                                                    let skip = skip_head(on, id, index);
+                                                    node_touched.store(true, Ordering::Relaxed);
+                                                    if let Err(e) = tell_unix(&path, &skip).await {
+                                                        crate::log::info(&format!("mesh: a stream's index not told: {e}"));
+                                                        return Found::IndexLost;
+                                                    }
+                                                    return Found::Carry(read, write);
+                                                }
+                                                Err(e) => {
+                                                    table.mark_failed(front, Instant::now());
+                                                    crate::log::info(&format!("mesh: a routed stream not taken at {front} ({e}); the next"));
+                                                }
+                                            }
+                                        }
+                                        head[16] = HEAD_KIND_STREAM;
+                                        crate::log::info("mesh: no program took a routed stream; Node answers it");
+                                    }
                                 }
                             }
                             node_touched.store(true, Ordering::Relaxed);
@@ -1079,7 +1235,7 @@ impl Inner {
                         };
                         match outcome {
                             FindOutcome::ConnClosed => {
-                                inner.reset_stream(id).await;
+                                inner.reset_stream(id, &halves).await;
                             }
                             // Let go by whoever reset it: its halves stopped here too, with its code. Node, which takes a
                             // connection's streams in order, is told to pass over one it never had, or, where it may
@@ -1107,10 +1263,10 @@ impl Inner {
                             FindOutcome::Done(Found::Carry(read, write)) => inner.pipe(id, halves, read, write).await,
                             FindOutcome::Done(Found::IndexLost) => {
                                 conn.close(0u32.into(), b"stream index lost");
-                                inner.reset_stream(id).await;
+                                inner.reset_stream(id, &halves).await;
                             }
                             FindOutcome::Done(Found::NotGiven(e)) => {
-                                inner.reset_stream(id).await;
+                                inner.reset_stream(id, &halves).await;
                                 crate::log::info(&format!("mesh: a stream not given: {e}"));
                                 tokio::select! {
                                     biased;
@@ -1186,7 +1342,14 @@ mod tests {
     extern "C" fn no_answers(_: *mut std::ffi::c_void, _: u64, _: *const u8, _: usize, _: *const u8, _: usize, _: *const u8, _: usize, _: u8) {}
 
     /// A tapped view on a real iroh connection on this machine, its station's end (what the frames come on).
-    fn tapped(shell: &crate::Shell, call: u64) -> (Arc<Halves>, iroh::endpoint::RecvStream, Vec<Endpoint>) {
+    fn tapped(
+        shell: &crate::Shell,
+        call: u64,
+    ) -> (
+        Arc<Halves>,
+        iroh::endpoint::RecvStream,
+        (Vec<Endpoint>, Connection),
+    ) {
         shell.runtime.block_on(async {
             let alpn = b"stillfail/test".to_vec();
             let bind = |alpns: Vec<Vec<u8>>| Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).alpns(alpns).bind();
@@ -1219,8 +1382,7 @@ mod tests {
                 ack_ready: tokio::sync::watch::channel(false).0,
             });
             shell.inner.handles.lock().unwrap().insert(900 + call, crate::Handle::IStream(halves.clone()));
-            std::mem::forget(station);
-            (halves, srecv, vec![a, b])
+            (halves, srecv, (vec![a, b], station))
         })
     }
 
@@ -1238,6 +1400,218 @@ mod tests {
             }
             got
         })
+    }
+
+    #[test]
+    fn retapping_keeps_input_order_and_reusing_a_call_never_redirects_a_writer() {
+        let dir =
+            std::env::temp_dir().join(format!("stillfail-shell-retap-{}", std::process::id()));
+        let shell = crate::Shell::start(dir, no_answers, std::ptr::null_mut()).unwrap();
+        let (first, mut first_recv, _a) = tapped(&shell, 3);
+        let (second, mut second_recv, _b) = tapped(&shell, 4);
+        let tap = |id, call| {
+            shell
+                .runtime
+                .block_on(
+                    shell
+                        .inner
+                        .run("istream.tap", json!({"id":id,"call":call}), None),
+                )
+                .unwrap()
+                .json
+        };
+        let input =
+            |call, bytes: &[u8]| assert_eq!(crate::ffi::screen_input(&shell, call, bytes), 1);
+        let line = |call| shell.inner.handles.lock().unwrap().existing_input(call);
+        assert_eq!(tap(903, 5), json!({"tapped":false}));
+        assert_eq!(crate::ffi::screen_ack(&shell, 5, 1., 0), 0);
+        assert_eq!(crate::ffi::screen_input(&shell, 3, b"{}"), 0);
+        assert!(line(3).is_none());
+        extern "C" fn say(
+            _: *mut std::ffi::c_void,
+            _: *const u8,
+            _: usize,
+            _: *const u8,
+            _: usize,
+        ) {
+        }
+        *shell.inner.say.lock().unwrap() = Some((say, crate::Ctx(std::ptr::null_mut())));
+        let held = shell.runtime.block_on(first.send.lock());
+        let down = br#"{"t":"key","kind":"down","key":"a"}"#;
+        let up = br#"{"t":"key","kind":"up","key":"a"}"#;
+        let move_a = br#"{"t":"pointer","kind":"move","x":0.25,"y":0}"#;
+        let move_b = br#"{"t":"pointer","kind":"move","x":0.5,"y":0}"#;
+        input(3, down);
+        let old = line(3).unwrap();
+        assert_eq!(tap(903, 3), json!({"tapped":true,"cursor":false}));
+        assert!(Arc::ptr_eq(&old, &line(3).unwrap()));
+        input(3, move_a);
+        tap(903, 5);
+        assert!(line(3).is_none() && line(5).is_none());
+        input(5, move_b);
+        tap(903, 3);
+        input(3, up);
+        assert!(Arc::ptr_eq(&old, &line(3).unwrap()));
+        shell.inner.drop_handle(903);
+        tap(904, 3);
+        input(3, up);
+        assert!(!Arc::ptr_eq(&old, &line(3).unwrap()));
+        assert_eq!(
+            read_inputs(&shell, &mut second_recv, 1),
+            [r#"{"t":"key","kind":"up","key":"a","code":"","mods":0}"#]
+        );
+        drop(held);
+        assert_eq!(
+            read_inputs(&shell, &mut first_recv, 4),
+            [
+                r#"{"t":"key","kind":"down","key":"a","code":"","mods":0}"#,
+                r#"{"t":"pointer","kind":"move","x":0.25,"y":0,"buttons":0}"#,
+                r#"{"t":"pointer","kind":"move","x":0.5,"y":0,"buttons":0}"#,
+                r#"{"t":"key","kind":"up","key":"a","code":"","mods":0}"#,
+            ]
+        );
+        shell
+            .runtime
+            .block_on(
+                shell
+                    .inner
+                    .run("istream.reset", json!({"id":904,"code":13}), None),
+            )
+            .unwrap();
+        assert_eq!(*second.reset.borrow(), Some(13));
+        assert!(line(3).is_none());
+        assert_eq!(crate::ffi::screen_input(&shell, 3, down), 0);
+    }
+
+    #[test]
+    fn a_close_during_the_initial_callback_cannot_republish_or_remove_a_replacement() {
+        use std::sync::Barrier;
+
+        extern "C" fn pause(
+            ctx: *mut std::ffi::c_void,
+            _: *const u8,
+            _: usize,
+            _: *const u8,
+            _: usize,
+        ) {
+            // SAFETY: the scoped worker joins before this barrier is dropped.
+            let barrier = unsafe { &*ctx.cast::<Barrier>() };
+            barrier.wait();
+            barrier.wait();
+        }
+        let barrier = Barrier::new(2);
+        let dir =
+            std::env::temp_dir().join(format!("stillfail-shell-replace-{}", std::process::id()));
+        let shell = crate::Shell::start(dir, no_answers, std::ptr::null_mut()).unwrap();
+        let inner = &shell.inner;
+        let (old, _old_recv, _a) = tapped(&shell, 6);
+        let (new, _new_recv, _b) = tapped(&shell, 7);
+        *inner.say.lock().unwrap() = Some((
+            pause,
+            crate::Ctx(std::ptr::from_ref(&barrier).cast_mut().cast()),
+        ));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let args = json!({"id":906,"call":8,"cursor":true});
+                shell
+                    .runtime
+                    .block_on(inner.run("istream.tap", args, Some(vec![7, 0, 0, 0, 0])))
+                    .unwrap()
+            });
+            barrier.wait();
+            inner.drop_handle(906);
+            let replacement = inner.drop_handle(907).unwrap();
+            inner.handles.lock().unwrap().insert(906, replacement);
+            barrier.wait();
+            assert_eq!(
+                worker.join().unwrap().json,
+                json!({"tapped":true,"cursor":true})
+            );
+        });
+        *inner.say.lock().unwrap() = None;
+        old.ended.store(true, Ordering::Relaxed);
+        old.finished.store(true, Ordering::Relaxed);
+        inner.istream_done(906, &old);
+        shell.runtime.block_on(inner.reset_stream(906, &old));
+        assert!(new.reset.borrow().is_none());
+        let table = inner.handles.lock().unwrap();
+        assert!(table.tapped(6).is_none() && table.tapped(8).is_none());
+        assert!(Arc::ptr_eq(&new, &table.tapped(7).unwrap()));
+        drop(table);
+        // An in-flight read still splits video on its own Arc. The core sees
+        // the pending cursor (if any) and the video header without its payload.
+        let check_read = |h: &Halves, call: u64, cursor: &[u8]| {
+            let mut guard = h.tap.lock().unwrap();
+            let tap = guard.as_mut().unwrap();
+            assert_eq!(tap.call, call);
+            let video = [2, 0, 0, 0, 10, 1, 0, 0, 0, 0, 0, 0, 0, 1, 42];
+            tap.take(&video, &**inner);
+            let mut header = video[..14].to_vec();
+            header[4] = 9;
+            assert_eq!(tap.out, [cursor, &header].concat());
+        };
+        check_read(&old, 8, &[7, 0, 0, 0, 0]);
+        assert_eq!(new.tap.lock().unwrap().as_ref().unwrap().call, 7);
+        shell
+            .runtime
+            .block_on(inner.run("stream.close", json!({"id":906}), None))
+            .unwrap();
+        inner.install_tap(906, &new, ScreenTap::new(9, false));
+        check_read(&new, 9, &[]);
+        let table = inner.handles.lock().unwrap();
+        assert!(table.tapped(7).is_none());
+        assert!(table.tapped(9).is_none());
+    }
+
+    #[test]
+    fn a_stream_registered_during_forget_is_refused_or_released_with_its_connection() {
+        let dir =
+            std::env::temp_dir().join(format!("stillfail-shell-forget-{}", std::process::id()));
+        let shell = crate::Shell::start(dir, no_answers, std::ptr::null_mut()).unwrap();
+        let inner = &shell.inner;
+        let (h, mut recv, (_endpoints, conn)) = tapped(&shell, 10);
+        // A tap with no datagram target still writes exactly the legacy ACK.
+        assert_eq!(crate::ffi::screen_ack(&shell, 10, 42.9, 0), 1);
+        let mut frame = [0u8; 13];
+        shell.runtime.block_on(recv.read_exact(&mut frame)).unwrap();
+        assert_eq!(
+            frame,
+            [
+                crate::screen_dgram::FRAME_ACK,
+                0,
+                0,
+                0,
+                8,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                42
+            ]
+        );
+        inner.drop_handle(910);
+        inner.handles.lock().unwrap().insert(0, Handle::Conn(conn));
+        let barrier = std::sync::Barrier::new(2);
+        let kept = std::thread::scope(|scope| {
+            let insert = scope.spawn(|| {
+                barrier.wait();
+                inner.keep_stream_of(0, h.clone())
+            });
+            barrier.wait();
+            shell
+                .runtime
+                .block_on(inner.run("conn.close", json!({"id":0,"forget":true}), None))
+                .unwrap();
+            insert.join().unwrap()
+        });
+        assert_eq!(*h.reset.borrow(), kept.map(|_| 0));
+        assert!(inner.keep_stream_of(0, h).is_none());
+        let table = inner.handles.lock().unwrap();
+        assert!(table.tapped(10).is_none());
+        assert_eq!(table.len(), 0);
     }
 
     #[test]
@@ -1280,7 +1654,13 @@ mod tests {
         assert_eq!(read_inputs(&shell, &mut recv, want.len()), want);
         // a great many at once, from two threads in turn, as fast as they come: each thread's in its order, no move's
         // distance lost
-        let line = shell.inner.inputs.lock().unwrap().get(&7).unwrap().clone();
+        let line = shell
+            .inner
+            .handles
+            .lock()
+            .unwrap()
+            .existing_input(7)
+            .unwrap();
         std::thread::scope(|s| {
             for who in ["a", "b"] {
                 let send = &send;

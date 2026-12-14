@@ -65,6 +65,7 @@ struct InferJob {
 // A generated title for the sessions actor to keep (`setGeneratedTitle`), its answer (the chat) given back to the
 // wait-pool thread that answers the member.
 pub struct TitleDone {
+  expired : AtomicInt
   thread : Int64
   title : String
   revision : Int
@@ -169,8 +170,20 @@ fn apply_generated_title(db : sql_db::Db, thread : Int64, title : String, revisi
 }
 
 // The sessions actor keeps a generated title only if it is still the latest asked and no person named the chat since.
+fn TitleDone::expire(self : TitleDone) -> Unit {
+  // A later request rejected by the pool can restore a previous id. The
+  // queued result itself must stay invalid in that case too.
+  self.expired.store(1)
+  release_title_ask(self.thread,self.id)
+}
+
+fn TitleDone::apply_if_live(self : TitleDone, db : sql_db::Db) -> Result[Bool,String] {
+  if self.expired.load() != 0 { release_title_ask(self.thread,self.id); return Ok(false) }
+  apply_generated_title(db,self.thread,self.title,self.revision,self.id)
+}
+
 fn keep_title(w : World, db : sql_db::Db, owner : TurnOwner, events : MemberEvents, done : TitleDone) -> Unit {
-  match apply_generated_title(db, done.thread, done.title, done.revision, done.id) {
+  match done.apply_if_live(db) {
     Ok(false) => {
       let _ = done.reply.send(coded(409, words(w, owner.data, done.lang, "station.title.changed"), "station.title.changed"))
       return
@@ -182,8 +195,9 @@ fn keep_title(w : World, db : sql_db::Db, owner : TurnOwner, events : MemberEven
     Ok(true) => ()
   }
   events.changed([base_codec::json_obj([("type",base_codec::json_str("thread")),("id",sql_db::int64_to_json(done.thread))])])
-  let r = answer_read(w,db,owner.data,owner.names,done.lang,"thread",[("id",base_codec::json_str(done.thread.to_string())),("viewer",viewer_json(done.viewer)),("lang",base_codec::json_str(done.lang))])
-  let _ = done.reply.send(r)
+  // (answered with the chat as GET /threads/:id has it, read on the members' read lane)
+  let _ = keep_read(owner.data, LaneRead::{ what: op_asked("thread", [("id",base_codec::json_str(done.thread.to_string())),("viewer",viewer_json(done.viewer)),("lang",base_codec::json_str(done.lang))], done.lang), to: LaneTo::Chan(done.reply), data: own_str(owner.data), names: names_copy(owner.names), wait: ReadWait::WaitShown, cancel: active_read_cancel() })
+  hand_reads(owner.data)
 }
 
 fn said_body(e : String) -> String { base_codec::json_stringify(base_codec::json_obj([("error",base_codec::json_str(e))])) }
@@ -202,20 +216,8 @@ fn InferProfile::checked(self : InferProfile) -> Array[String] {
 
 fn InferProfile::runs(self : InferProfile, rt : String) -> Bool { self.runtimes.contains(rt) }
 
-// config.ts `spelling`: the profile's own spelling of a model, none for one it has turned off.
-fn InferProfile::spelling(self : InferProfile, model : String) -> Option[String] {
-  if station_drivers::profile_model_disabled_for(self.p,"",model) { return None }
-  for m in self.p.models { if m == model { return Some(m) } }
-  for m in self.p.models { if station_sessions::same_model(m,model) { return Some(m) } }
-  if self.runs("agy") {
-    let (base,_) = station_sessions::agy_base_model(model)
-    for m in self.p.models {
-      let (mb,_) = station_sessions::agy_base_model(m)
-      if m == base || station_sessions::same_model(m,base) || mb == base { return Some(m) }
-    }
-  }
-  None
-}
+// config.ts `spelling`: the profile's own spelling of a model, none for one it has turned off (launch_open.pion).
+fn InferProfile::spelling(self : InferProfile, model : String) -> Option[String] { profile_spelling(self.p, model) }
 
 fn InferProfile::refuses(self : InferProfile, model : Option[String]) -> Bool { station_drivers::profile_refuses_model(self.p,model) }
 
@@ -243,19 +245,14 @@ fn infer_profile_in(db : sql_db::Db, data : String, cfg : base_codec::Json, id :
   if field(entry,"runtime") != "" { runtimes.push(field(entry,"runtime")) }
   for r in string_items(prop(entry,"runtimes")) { if !runtimes.contains(r) { runtimes.push(r) } }
   if runtimes.length() == 0 { return None }
-  let p = match parse_profile_config(cfg,data,id,runtimes[0]) { Ok(p) => p; Err(_) => return None }
+  // (as the pool reads it: `live_catalog`, its last check's models, accounts.ts `profile`)
+  let p = match parse_profile_config(cfg,data,id,runtimes[0]) { Ok(p) => live_catalog(db,p); Err(_) => return None }
   for k in station_drivers::profile_runtimes(p) { let r = station_drivers::runtime_kind_to_str(k); if !runtimes.contains(r) { runtimes.push(r) } }
   let ws = optional(text_column(row,"ws"))
   if !profile_allowed_in(entry,p,ws,home) || !borrowed_ok(id,ws,home) { return None }
   let bhost = borrowed_host_of(entry)
   let down = if bhost == "" { false } else { match share { Some(sh) => sh.is_host_unreachable(bhost); None => false } }
   Some(InferProfile::{p:p,runtimes:runtimes,billed:station_drivers::billed_per_use(p),health:candidate_health(db,id,host_unreachable=down)})
-}
-
-// A profile of this station as the helper may use it for session `row` (accounts.ts `profile` and `allows`).
-fn infer_profile(w : World, db : sql_db::Db, data : String, cfg : base_codec::Json, id : String, row : Map[String,base_codec::Json]) -> Option[InferProfile] {
-  let home = home_workspace(w,data)
-  infer_profile_in(db,data,cfg,id,row,home,fn(pid : String, ws : Option[String], h : Option[String]) -> Bool { borrowed_serves(w,data,pid,ws,h) })
 }
 
 // title-completion.ts `titleCompletion`: a keyed DeepSeek Harness profile whose provider speaks chat completions.
@@ -323,11 +320,12 @@ fn fallback_model(ip : InferProfile, row_model : Option[String]) -> Result[Optio
   if station_drivers::profile_all_models_disabled(ip.p) { return Err(()) }
   match row_model {
     Some(m) => {
-      if !ip.refuses(Some(m)) { return Ok(Some(ip.spelled(m))) }
+      match ip.spelling(m) { Some(own) => return Ok(Some(own)); None => () }
+      if !ip.refuses(Some(m)) { return Ok(Some(m)) }
       let pool = model_pool(ip)
       if pool.length() > 0 { Ok(Some(pool[0])) } else { Err(()) }
     }
-    None => Ok(if ip.p.disabled_models.length() > 0 { match ip.p.model { Some(m) => Some(m); None => if ip.p.models.length() > 0 { Some(ip.p.models[0]) } else { None } } } else { None })
+    None => Ok(if (ip.p.allowed_models is Some(_)) || ip.p.disabled_models.length() > 0 { match ip.p.model { Some(m) => Some(m); None => if ip.p.models.length() > 0 { Some(ip.p.models[0]) } else { None } } } else { None })
   }
 }
 
@@ -514,7 +512,7 @@ fn title_candidate_in(db : sql_db::Db, data : String, cfg : base_codec::Json, ro
     } else {
       match row_model {
         Some(m) => match ip.spelling(m) { Some(s) => Some(s); None => if ip.refuses(Some(m)) { if ip.p.models.length() > 0 { Some(ip.p.models[0]) } else { None } } else { Some(m) } }
-        None => if ip.p.disabled_models.length() > 0 { match ip.p.model { Some(m) => Some(m); None => if ip.p.models.length() > 0 { Some(ip.p.models[0]) } else { None } } } else { None }
+        None => if (ip.p.allowed_models is Some(_)) || ip.p.disabled_models.length() > 0 { match ip.p.model { Some(m) => Some(m); None => if ip.p.models.length() > 0 { Some(ip.p.models[0]) } else { None } } } else { None }
       }
     }
     return Some(Candidate::{row:row,ip:ip,runtime:rt,model:model,completion:if rt == "api" { completion } else { None },tier:"fallback",chosen:false})

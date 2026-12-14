@@ -5,7 +5,7 @@ import { parseThreadAddress, threadAddress } from "../agents/instructions.ts";
 import { wall } from "../ops/fibers.ts";
 import { iso, type TimelineEntry } from "../read/transcript.ts";
 import { type ChatListFilter, matchesChatFilter } from "../store/chat-list.ts";
-import { LAPSED } from "../store/rows.ts";
+import { lapsedMessage } from "../store/rows.ts";
 import { type Attachment, type HandedChat, STILLFAIL_SURFACE, type SessionThread, type ThreadRow } from "../store/store.ts";
 import { type Args, jsNumber, jsString } from "./args.ts";
 import { threadHistory } from "./conversations.ts";
@@ -577,7 +577,8 @@ export function named(hub: Hub, given: string, ws: string | null = null, write =
       throw new Error(`${reference} names session ${key}, which is not in workspace ${there}`);
     }
     if (known && !reachable(hub, key, ws, false) && there !== null && there !== ws) {
-      if (ws !== null && hub.store.chatShareLapsed(key, [ws])) throw new Error(`${reference} is a chat of another workspace: ${LAPSED}`);
+      const lapsedIdle = ws !== null ? hub.store.chatShareLapsedIdleMs(key, [ws]) : null;
+      if (lapsedIdle !== null) throw new Error(`${reference} is a chat of another workspace: ${lapsedMessage(lapsedIdle)}`);
       throw new Error(`${reference} is a chat of another workspace: that chat is not shared with your workspace`);
     }
     if (!known || !reachable(hub, key, ws, false)) throw new Error(`${reference} names session ${key}, which is not on this station (it may be another station's, or deleted)`);

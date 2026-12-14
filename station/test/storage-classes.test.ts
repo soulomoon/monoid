@@ -62,6 +62,21 @@ describe("<data>'s manifest", () => {
     assert.equal(storageEntry("repos")?.class, "session-bound");
     assert.equal(storageEntry("config.json.bak-1794678500")?.class, "bounded-ephemeral");
   });
+
+  test("what an entry says holds it is code that is there, and the homes name what lets an Antigravity conversation go", () => {
+    for (const e of STORAGE_MANIFEST) {
+      for (const [, file, name] of (e.reclaim ?? "").matchAll(/([\w/.-]+\.ts) (\w+)/g)) {
+        const path = join(src, file!);
+        assert.ok(existsSync(path), `${e.name}: ${file} is there`);
+        assert.match(readFileSync(path, "utf8"), new RegExp(`\\b${name}\\b`), `${e.name}: ${file} has ${name}`);
+      }
+    }
+    // (each way a conversation's files in a profile's home follow its session: agents/agy-kept.ts)
+    const homes = storageEntry("homes")?.reclaim ?? "";
+    for (const way of ["sessions/lifecycle.ts deleteSession", "sessions/cold.ts dropLeftAgy", "replica/cloud-archive.ts dropDerivedCaches", "agents/agy.ts agyBringIn", "ops/storage.ts relieveAgyOrphans", "ops/storage.ts relieveOrphanTranscripts"]) {
+      assert.ok(homes.includes(way), `homes: ${way}`);
+    }
+  });
 });
 
 describe("the upkeep", () => {

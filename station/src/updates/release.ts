@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type Lang, installerLang, tr } from "../ops/i18n.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import { log } from "../ops/log.ts";
 import { platform as machine } from "../platform/index.ts";
 import { type Build, type Release, type ReleaseIncludedRef, Unverified, allowed, expected, sha256, trustedKeys, verifyFeed } from "../../../shared/release-signed.ts";
@@ -48,8 +49,8 @@ export async function readFeed(channel: Channel, base: string, ms = 15_000, requ
   const url = feed(channel, base);
   const once = async () => {
     const response = await request(url, { headers: UA, signal: AbortSignal.timeout(ms) });
-    if ([502, 503, 504].includes(response.status)) throw new OnTheWay(`${url}: ${response.status}`);
-    if (!response.ok) throw new Error(`${url}: ${response.status}`);
+    if ([502, 503, 504].includes(response.status)) throw Object.assign(new OnTheWay(`${url}: ${response.status}`), { status: response.status });
+    if (!response.ok) throw Object.assign(new Error(`${url}: ${response.status}`), { status: response.status });
     return response.json();
   };
   for (let i = 0; ; i++) {
@@ -63,6 +64,25 @@ export async function readFeed(channel: Channel, base: string, ms = 15_000, requ
     }
   }
 }
+
+/// A failed feed read said with its code (`update.feedInvalid`, `feedStatus`, `feedUnreachable`): by what it is, never by its
+/// words. A body that is not JSON (SyntaxError), an answer that was not 2xx (`readFeed` hangs its number on the error),
+/// the network or the deadline (TypeError, TimeoutError). Anything else (a cancel / AbortError, a closed cloud transport)
+/// is rethrown as it was, with no code: nothing says what it was.
+export function feedRefusal(e: unknown): unknown {
+  if (!(e instanceof Error)) return e;
+  const status = (e as { status?: unknown }).status;
+  if (e instanceof SyntaxError) return new CodedRefusal(e.message, { errorCode: code("station.refused.update.feedInvalid") });
+  if (typeof status === "number") return new CodedRefusal(e.message, { errorCode: code("station.refused.update.feedStatus", { status }) });
+  if (e instanceof TypeError || e.name === "TimeoutError") return new CodedRefusal(e.message, { errorCode: code("station.refused.update.feedUnreachable") });
+  return e;
+}
+
+/// The feed of `channel` read for a plan, a failure of it coded (`feedRefusal`).
+const feedFor = (o: { base: string; channel: Channel; request?: CloudFetch; wait?: (ms: number) => Promise<void> }) =>
+  readFeed(o.channel, o.base, 15_000, o.request, o.wait).catch((e) => {
+    throw feedRefusal(e);
+  });
 
 /// The release `said` (a feed as served) names, verified; null when it does not verify (said in the log by the caller:
 /// `why`).
@@ -150,7 +170,7 @@ export async function readIncluded(
 /// for this machine, no installer in this release.
 /// `wait`: the feed read again after a failure on the way (readFeed).
 export async function planUpdate(o: { base: string; channel: Channel; app: string; installed: Channel; lang: Lang; override?: OverrideMeta | null; trusted?: Map<string, string>; request?: CloudFetch; wait?: (ms: number) => Promise<void> }): Promise<Plan> {
-  const said = await readFeed(o.channel, o.base, 15_000, o.request, o.wait);
+  const said = await feedFor(o);
   const { release, why } = verifiedOrNull(said, o.trusted);
   if (release === null) throw new Error(tr(o.lang, "station.updates.unverified", { why }));
   const version = (await stationVersionSoon(o.app)) ?? null;
@@ -335,7 +355,7 @@ export type Back = Plan & { archive: { url: string; sha256: string; size: number
 /// version it does not name (or not verified), one not older than the build this station runs, none for this machine,
 /// no installer in this release.
 export async function planBack(o: { base: string; channel: Channel; app: string; to: string; lang: Lang; trusted?: Map<string, string>; request?: CloudFetch; wait?: (ms: number) => Promise<void> }): Promise<Back> {
-  const said = await readFeed(o.channel, o.base, 15_000, o.request, o.wait);
+  const said = await feedFor(o);
   const { releases, why } = earlierIn(said, o.trusted);
   if (why.length > 0) log.warn("updates", "releases before the latest do not verify: not offered", { channel: o.channel, why });
   const release = releases.find((r) => r.version === o.to);

@@ -34,6 +34,10 @@ static void *request(const char *method, const char *url, const char *headers, c
     rs.body = NULL;
     *len = (int32_t)rs.body_len;
     if (head) { *head = rs.head; *head_len = (int32_t)rs.head_len; rs.head = NULL; }
+  } else if (!ok && head && rs.error && rs.error[0]) {
+    *head = rs.error;
+    *head_len = (int32_t)strlen(rs.error);
+    rs.error = NULL;
   }
   hn_response_free(&rs);
   return out;
@@ -85,11 +89,6 @@ void *host_cli_fetch(const char *method, const char *url, const char *headers, c
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
-
-int32_t host_cpu_count(void) {
-  long n = sysconf(_SC_NPROCESSORS_ONLN);
-  return (n > 0) ? (int32_t)n : 1;
-}
 
 int64_t host_mem_total(void) {
 #ifdef __linux__
@@ -476,11 +475,6 @@ static BOOL CALLBACK admin_wsa_start(PINIT_ONCE once, PVOID param, PVOID *ctx) {
   return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
 }
 static int admin_wsa(void) { return InitOnceExecuteOnce(&admin_wsa_once, admin_wsa_start, NULL, NULL) != 0; }
-
-int32_t host_cpu_count(void) {
-  DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-  return n > 0 ? (int32_t)n : 1;
-}
 
 static int admin_memory(MEMORYSTATUSEX *m) {
   memset(m, 0, sizeof *m);

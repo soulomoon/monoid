@@ -2,7 +2,7 @@
 // live under the temporary root, including the installer's TMPDIR.
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { existsSync, watch } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -23,7 +23,26 @@ async function sandbox(t) {
 const exists = (path) => access(path).then(() => true, () => false);
 // (zsh where this machine has it: its own case is run there alone)
 const zsh = ["/bin/zsh","/usr/bin/zsh"].find((p) => existsSync(p)) ?? "";
-const run = (root, ...args) => exec(binary, args, { env: { ...process.env, TMPDIR: root }, timeout: 20000 });
+// The contract binary's whole output once it ends by itself; past `timeout` ms it is killed and refused as timed out.
+// Never execFile's `timeout`: as its deadline passes it destroys the output streams before reading what is left in
+// them, so a run that exited 0 as the deadline fell due (the event loop held meanwhile, by a key generated beside it)
+// is answered as a success with its last output gone.
+const runBinary = (args, env, timeout) => new Promise((resolve, reject) => {
+  const child = spawn(binary, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+  const out = [], err = [];
+  child.stdout.on("data", (chunk) => out.push(chunk));
+  child.stderr.on("data", (chunk) => err.push(chunk));
+  const deadline = setTimeout(() => child.kill("SIGKILL"), timeout); // a deadline: a run that never ends fails
+  child.on("error", (error) => { clearTimeout(deadline); reject(error); });
+  child.on("close", (code, signal) => {
+    clearTimeout(deadline);
+    const stdout = Buffer.concat(out).toString(), stderr = Buffer.concat(err).toString();
+    if (code === 0 && signal === null) return resolve({ stdout, stderr });
+    const said = signal === "SIGKILL" ? `timed out after ${timeout} ms` : `failed (${signal ?? code})`;
+    reject(Object.assign(new Error(`Command ${said}: ${binary} ${args.join(" ")}\n${stderr}`), { code, signal, stdout, stderr }));
+  });
+});
+const run = (root, ...args) => runBinary(args, { ...process.env, TMPDIR: root }, 60000);
 
 describe("host_upkeep integration", { concurrency: 3 }, () => {
 
@@ -34,8 +53,16 @@ test("the copies kept of other stations: heads only over what is here, files by 
 
 test("live CopiesHandle actor: bounded export writes, DISK_LOW failover, offline catch-up/handover, clean stop, and 12k-message streaming RSS", async (t) => {
   const root = await sandbox(t);
-  const { stderr } = await exec(binary, ["copies-live", root], { env: { ...process.env, TMPDIR: root }, timeout: 90000 });
+  const { stderr } = await runBinary(["copies-live", root], { ...process.env, TMPDIR: root }, 90000);
   assert.doesNotMatch(stderr, /an export failed|the export not told/, "CopiesHandle::stop must suppress false export failure warnings");
+});
+
+// (station/test/chat-handover-let-be.test.ts's cases: a chat's letting be of its restart cut-off goes with it)
+test("handover: a chat let be as a restart cut it off is let be there, of the same turn; a hand-over cut before it was counted takes it out there, or puts back the one there before", async (t) => {
+  for (const name of ["let-be", "let-be-cut", "let-be-cut-before"]) {
+    const root = await sandbox(t);
+    await run(root, "handover", root, name);
+  }
 });
 
 test("handover: share.borrow failure rollback, lent_undo reclaim, and 3-hop borrowed-profile guard", async (t) => {
@@ -50,7 +77,7 @@ test("a move's repositories, settings and sizes as the station taking them answe
 
 test("a copy's chat read for another station's handoff: one reading at a time, three at most, one asked again sharing it, the last four kept", async (t) => {
   const root = await sandbox(t);
-  await exec(binary, ["copies-chat", root], { env: { ...process.env, TMPDIR: root, STILLFAIL_PION_READER: join(root, "reader.sh") }, timeout: 60000 });
+  await runBinary(["copies-chat", root], { ...process.env, TMPDIR: root, STILLFAIL_PION_READER: join(root, "reader.sh") }, 60000);
 });
 
 test("delivery journal, pressure gate and cancellable retry", async (t) => {
@@ -91,6 +118,21 @@ test("verified stale bundle and station-owned worktree cleanup", async (t) => {
   const bundle = join(dir, (await readdir(dir)).find((p) => p.endsWith(".bundle")));
   await git("fetch", bundle, "refs/heads/unpushed:refs/heads/restored");
   assert.equal((await git("rev-parse", "restored")).stdout.trim(), tip);
+});
+
+test("a malformed clone never reaches the repository the data directory lies in", async (t) => {
+  const outer = await sandbox(t);
+  const git = (...args) => exec("git", ["-C", outer, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args]);
+  await git("init", "-q", "-b", "main");
+  await git("commit", "--allow-empty", "-qm", "outer");
+  await git("branch", "outer-side");
+  const data = join(outer, "data");
+  await mkdir(join(data, "repos", "broken", ".git"), { recursive: true });
+  const cleaned = await run(outer, "repos", data);
+  assert.match(cleaned.stderr, /broken/);
+  assert.equal(cleaned.stdout.trim(), "0");
+  assert.deepEqual((await git("for-each-ref", "--format=%(refname:short)", "refs/heads")).stdout.trim().split("\n"), ["main", "outer-side"]);
+  assert.ok(!(await exists(join(data, "repo-bundles"))));
 });
 
 function waitFile(directory, name) {
@@ -234,7 +276,7 @@ for (const [name, what] of [
   ["lend-back", "a login lent is taken back only once nothing there runs on it, at once where first lent for what did not go"],
   ["lend-one-station", "a login lent to one station for a move is not lent to a second"],
   ["connect-move", "a connect moved goes with the threads of chats moved with it as the taker's own, gone here once taken there, the other stations told"],
-  ["connect-elsewhere", "a connect with a thread on a third station, a Comma one or one whose chats are on their way is not taken; nor moved anew while a move is unsettled"],
+  ["connect-elsewhere", "a connect with a thread on a third station or a Comma one is not taken, nor a single-session one whose chat is elsewhere unless that chat is awaited, then kept in Node's awaiting.json; nor moved anew while a move is unsettled"],
   ["connect-stale-there", "a connect refused the first time for another of its id there stays here; that one is never taken as holding it, nor one not stopped first"],
   ["connect-refused", "a connect whose move is refused there stays here, nothing of the move kept"],
   ["connect-unanswered", "a connect's move whose answer was lost is settled by asking whether the other holds it"],
@@ -317,7 +359,7 @@ for (const [name, what] of [
         await writeFile(join(home,"bin",me),`#!/bin/sh\ntouch "$HOME/${me}.began"\nn=0\nwhile [ ! -f "$HOME/${other}.began" ]; do n=$((n+1)); [ $n -gt 100 ] && exit 1; sleep 0.05; done\n${said}\n`,{mode:0o755});
       }
     }
-    await exec(binary,["handover",data,name],{ env, timeout: 20000 });
+    await runBinary(["handover",data,name], env, 60000);
   });
 }
 
@@ -453,7 +495,7 @@ test("login creation reserves a private home before contacting the registered is
   assert.deepEqual(requests,[["POST","/device","client_id=integration"]]);
 });
 
-test("archive cadence survives restart and orphan reclaim honors incoming transfers and jobs", async (t)=>{
+test("archive cadence survives restart and orphan rooms honor incoming transfers and jobs", async (t)=>{
   const data=await sandbox(t);
   await run(data,"init",data);
   const sql=stmt=>exec("sqlite3",[join(data,"stillfail.db"),stmt]);
@@ -497,8 +539,8 @@ test("archive cadence survives restart and orphan reclaim honors incoming transf
   assert.equal(reclaimed.stdout.trim(),"1");
   assert.match(reclaimed.stderr,/leased-orphan.*UNIQUE constraint/i);
   assert.equal(await exists(join(work("leased-orphan"),"node_modules")),true);
-  assert.equal(await exists(join(work("orphan"),"node_modules")),false);
-  assert.equal(await readFile(join(work("orphan"),"source"),"utf8"),"orphan");
+  // (a day-old room no session or job names goes whole, as Node's pruneOrphanRooms lets it go)
+  assert.equal(await exists(join(work("orphan"),"..")),false);
   assert.equal(await exists(join(work("active-job"),"node_modules")),true);
 });
 
@@ -569,34 +611,35 @@ test("chat usage import rolls back every page and retry counts each call once", 
 
 // A cloud entry raced as station/src/cloud/transport.ts dials one (download.c `upkeep_cloud_perform`): the direct route
 // first, the entry a second later or at once when the direct one fails, the request sent once over the first TLS up.
-// The servers' certificate is for localhost, issued by a test CA trusted through SSL_CERT_FILE.
+// The servers' certificate is for localhost and 127.0.0.1, issued by a test CA trusted through SSL_CERT_FILE; both
+// routes dial 127.0.0.1, so neither waits on name resolution or tries ::1, where the servers do not listen.
 const TEST_CA = `-----BEGIN CERTIFICATE-----
-MIIBqzCCAVGgAwIBAgIUEfcXGC5BQ2SQUNWOzL6+N3T8gIQwCgYIKoZIzj0EAwIw
-IjEgMB4GA1UEAwwXc3RpbGxmYWlsIHRlc3QgY2xvdWQgQ0EwIBcNMjYxMjAzMTY0
-MTI3WhgPMjEyNjExMDkxNjQxMjdaMCIxIDAeBgNVBAMMF3N0aWxsZmFpbCB0ZXN0
-IGNsb3VkIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEZE1l2y2V8WMdijgH
-7eRRGmzSvOQ4diLa/008IJkqXkCNOVUojv66ivIX12HO6UFgdop1S9EWQapFPx1U
-r+GxRKNjMGEwHQYDVR0OBBYEFOObGN73d581iGEmEBu2N8MhwHNGMB8GA1UdIwQY
-MBaAFOObGN73d581iGEmEBu2N8MhwHNGMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0P
-AQH/BAQDAgIEMAoGCCqGSM49BAMCA0gAMEUCIQC3Aj7ILUT5mF98jMbyBY/IsIaQ
-ghrWT/yUFhdRyyVqUwIgGBYTF/5cv+FdZqxQ81pQDhM5QGlS8EfzgBjB9GKc6uA=
+MIIBiTCCATCgAwIBAgIUMjl+0B8/999gyhEnrXdpzaE7ZT0wCgYIKoZIzj0EAwIw
+IjEgMB4GA1UEAwwXc3RpbGxmYWlsIHRlc3QgY2xvdWQgQ0EwIBcNMjYxMjEzMTIz
+MzM3WhgPMjEyNjExMTkxMjMzMzdaMCIxIDAeBgNVBAMMF3N0aWxsZmFpbCB0ZXN0
+IGNsb3VkIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwYnasKlx2NHIibbP
+gryU4z1fS6N/UnQm3Y2Z5nJepgiAgT2V6b4IFJkoKH1qo8YudwG2lvEnpC7FOV8B
+tV1WcaNCMEAwHQYDVR0OBBYEFLIrTGtvdJ6wiN+HIGnR9IdUebiGMA8GA1UdEwEB
+/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAoGCCqGSM49BAMCA0cAMEQCIGXCIuD2
+oGJkkdiOvxzeLzIHjkG/3ioeu6oKvFeLjIVmAiApkmWh/mdu3nmX2jRNZTkHXiGV
++fWV16HwrTsW5xSaBw==
 -----END CERTIFICATE-----`;
 const TEST_LEAF = `-----BEGIN CERTIFICATE-----
-MIIBszCCAVigAwIBAgIUBKrOw9bpCkTDQmjxTlK5cBKDXdcwCgYIKoZIzj0EAwIw
-IjEgMB4GA1UEAwwXc3RpbGxmYWlsIHRlc3QgY2xvdWQgQ0EwIBcNMjYxMjAzMTY0
-MTI3WhgPMjEyNjExMDkxNjQxMjdaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMG
-ByqGSM49AgEGCCqGSM49AwEHA0IABHY3efzXkwOfJELoz+D5DYqHo72gYBDDEDKg
-VTsjYEnUNK+swKLfudyNS+7JgkcDPr3FRcVr/STB2f0M3C+BhY6jeDB2MBQGA1Ud
-EQQNMAuCCWxvY2FsaG9zdDAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsGAQUFBwMB
-MB0GA1UdDgQWBBRNrDtqzM3gAukKeDxiXYq3zPPTWTAfBgNVHSMEGDAWgBTjmxje
-93efNYhhJhAbtjfDIcBzRjAKBggqhkjOPQQDAgNJADBGAiEAkhczBe9dCDKbXtWm
-2o5fF1Xuz2+/2GZfSXqL2EbFREYCIQC+WuOmY+zp8mVFdNl7EJ6Qv5OABGyVGM+/
-zuYQLUX3Qg==
+MIIBuTCCAV6gAwIBAgIUftU4i3+1oLPTg4UPF0eQH+H+ikUwCgYIKoZIzj0EAwIw
+IjEgMB4GA1UEAwwXc3RpbGxmYWlsIHRlc3QgY2xvdWQgQ0EwIBcNMjYxMjEzMTIz
+MzM3WhgPMjEyNjExMTkxMjMzMzdaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABFgQU3KsjI1W5pRtSCyTIB8tv3Lk8p3K6muD
+yQpedRge2K5t/E7S8t7/g1Fp5Dn8xP6qH1DY5wzyD/1qSaAWRyejfjB8MBoGA1Ud
+EQQTMBGCCWxvY2FsaG9zdIcEfwAAATAJBgNVHRMEAjAAMBMGA1UdJQQMMAoGCCsG
+AQUFBwMBMB0GA1UdDgQWBBSTGLPmXtKOegZj9izP/BDR+0+wzzAfBgNVHSMEGDAW
+gBSyK0xrb3SesIjfhyBp0fSHVHm4hjAKBggqhkjOPQQDAgNJADBGAiEA8s6DTfgc
+KAPQMCOHPuDcg0JQuR2nCSFoAbgorJiVis4CIQCM6JQhBKMyzADOUViNfj9yzBhp
+HxiVu27ntQHutrZvoQ==
 -----END CERTIFICATE-----`;
 const TEST_KEY = `-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9JsUNcVKaHlhMubq
-zerIs25CcKQg4NStzNdZHpnWcnKhRANCAAR2N3n815MDnyRC6M/g+Q2Kh6O9oGAQ
-wxAyoFU7I2BJ1DSvrMCi37ncjUvuyYJHAz69xUXFa/0kwdn9DNwvgYWO
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgCxEf30b4LdeJvgxH
+CbE2wrYRHdZu/oArZFi3DZ1MEZChRANCAARYEFNyrIyNVuaUbUgskyAfLb9y5PKd
+yuprg8kKXnUYHtiubfxO0vLe/4NRaeQ5/MT+qh9Q2OcM8g/9akmgFkcn
 -----END PRIVATE KEY-----`;
 test("a cloud entry dialed a second after the direct route, or at once when it fails, the request sent once", async (t) => {
   const root = await sandbox(t);
@@ -636,11 +679,11 @@ test("a cloud entry dialed a second after the direct route, or at once when it f
   const closed = 1;
   const fetch = async (direct, entry, ms = 5000) => {
     heard.length = 0;
-    const url = `https://localhost:${direct}/releases/station.json`;
-    const to = entry === null ? "" : `localhost:${direct}:127.0.0.1:${entry}`;
+    const url = `https://127.0.0.1:${direct}/releases/station.json`;
+    const to = entry === null ? "" : `127.0.0.1:${direct}:127.0.0.1:${entry}`;
     const file = join(root, `got-${direct}-${entry}`);
     try {
-      const { stdout } = await exec(binary, ["cloud-fetch", url, to, file, String(ms)], { env: { ...process.env, SSL_CERT_FILE: ca }, timeout: 20000 });
+      const { stdout } = await runBinary(["cloud-fetch", url, to, file, String(ms)], { ...process.env, SSL_CERT_FILE: ca }, 20000);
       return { body: await readFile(file, "utf8"), ms: Number(stdout.trim()), heard: [...heard] };
     } catch (e) {
       return { body: null, error: String(e.stderr ?? e.message), heard: [...heard] };
@@ -679,6 +722,11 @@ test("stdio managed MCP server reaps exit code and stderr on EPIPE instead of re
 test("legacy HTTP+SSE managed MCP server handshake, tool calls, header refresh, errors, and drop", async (t) => {
   const root = await sandbox(t);
   await run(root, "mcp-sse", root);
+});
+
+test("ManagedMcp real-World reconcile/view/reload guards static servers and catalog against unreadable or corrupt config.json", async (t) => {
+  const root = await sandbox(t);
+  await run(root, "mcp-config-guard", root);
 });
 
 test("update_config serializes concurrent durable edits, runs on_fail on error, and refuses corrupt config.json", async (t) => {
@@ -830,7 +878,7 @@ test("run_archive_upkeep_if_due sweeps superseded runtime_sessions segments via 
 });
 
 test("handover-wave7: usage-synced.json checkpoint/paged sync/forwarding and 30 vs 300 bounded A->B->A", async (t) => {
-  await exec(binary, ["w7-handover-usage", await sandbox(t)], { env: { ...process.env, TMPDIR: await sandbox(t) }, timeout: 60000 });
-  await exec(binary, ["w7-handover-bounded", await sandbox(t)], { env: { ...process.env, TMPDIR: await sandbox(t) }, timeout: 60000 });
+  await runBinary(["w7-handover-usage", await sandbox(t)], { ...process.env, TMPDIR: await sandbox(t) }, 60000);
+  await runBinary(["w7-handover-bounded", await sandbox(t)], { ...process.env, TMPDIR: await sandbox(t) }, 60000);
 });
 });

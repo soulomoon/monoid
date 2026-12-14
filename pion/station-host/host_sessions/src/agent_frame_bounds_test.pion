@@ -1,0 +1,452 @@
+import "host_runtime"
+import "host_upkeep"
+import "station_drivers"
+import "station_ops"
+
+// Share one 64 KiB chunk across reads, as the runner splits the agent's output.
+fn frame_fill(chunks : Array[Bytes], count : Int) -> Unit {
+  let block = ad_repeat("0123456789abcdef",4096).to_bytes()
+  for _ in 0..<count { chunks.push(block) }
+}
+
+fn frame_io(chunks : Array[Bytes], offsets : Array[Int64], writes : Array[String]) -> AgentIo {
+  let mut i = 0
+  let mut at = 0L
+  AgentIo::{
+    write: fn(s : String) -> Result[Unit,String] { writes.push(s); Ok(()) },
+    read: fn() -> Result[AgentOutput,String] {
+      if i >= chunks.length() { return Ok(Closed) }
+      i = i + 1
+      Ok(Out(chunks[i - 1]))
+    },
+    consumed: fn(n : Int64) -> Unit { at = at + n; offsets.push(at) },
+    pid: 0,
+  }
+}
+
+fn frame_total(chunks : Array[Bytes]) -> Int64 {
+  let mut total = 0L
+  for chunk in chunks { total = total + chunk.length().to_int64() }
+  total
+}
+
+fn frame_done(tid : String) -> String {
+  "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"" + tid + "\",\"turn\":{\"id\":\"t\",\"status\":\"completed\"}}}\n"
+}
+
+test "agent_frame_bounds Codex keeps both turns through large notifications" {
+  let sessions = warm_input("").sessions
+  let (a, _, _) = cx_make_turn("", "a", "A", "one", "{}", "", false, sessions)
+  let (b, _, _) = cx_make_turn("", "b", "B", "two", "{}", "", false, sessions)
+  let made : Result[host_runtime::Mailbox[CodexTurn],String] = host_runtime::Mailbox::new(4)
+  let box = match made { Ok(m) => m; Err(e) => panic(e) }
+  let account = AccountRunner::new(box,host_runtime::CancelToken::new(),Channel::new(4))
+  let state = CodexState::{ profile: "p", sessions: sessions, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: false }
+  let chunks : Array[Bytes] = []
+  for method in ["turn/diff/updated","item/commandExecution/outputDelta","large"] {
+    chunks.push(("{\"method\":\"" + method + "\",\"params\":\"").to_bytes())
+    frame_fill(chunks,if method == "large" { 513 } else { 24 })
+    chunks.push("\"}\n".to_bytes())
+  }
+  chunks.push((frame_done("one") + frame_done("two")).to_bytes())
+  let offsets : Array[Int64] = []
+  let keeps : Array[Int64] = []
+  let run = CodexRun::{ ..CodexRun::none(), taken: true, followed: [(a, ""), (b, "")], stale: true,
+    at: fn() -> Int64 { if offsets.length() == 0 { 0L } else { offsets[offsets.length()-1] } },
+    before: fn() -> Int64 { 0L }, keep: fn(k : Int64) -> Unit { keeps.push(k) } }
+  match codex_actor_loop_on(frame_io(chunks,offsets,[]),account,state,None,run) {
+    Err(e) => panic(e)
+    Ok(_) => ()
+  }
+  let ended : Array[String] = []
+  for r in rdl_drain_requests(sessions) {
+    match r { Request::Ended(k,_,None,_) => ended.push(k); _ => () }
+  }
+  debug_assert(ended == ["a","b"], "both turns finished")
+  let last = chunks.length()-1
+  debug_assert(offsets[24] == 0L && offsets[last-1] > 32L*1024L*1024L, "only complete lines acknowledged")
+  debug_assert(keeps[last-1] == 0L && keeps[last] == frame_total(chunks) && offsets[last] == keeps[last], "exact final offset")
+}
+
+test "agent_frame_bounds byte accounting is independent of chunk boundaries" {
+  let bytes = "\n123456\r\nskip!xx+abc\n12345678\nok\nskip!z\nabc".to_bytes()
+  for step in 1..<(bytes.length()+1) {
+    let reader = BoundedLineScanner::new(7,drop_prefixes=["skip!".to_bytes()])
+    let got : Array[String] = []
+    let mut at = 0
+    let mut acked = 0L
+    while at < bytes.length() {
+      let chunk = slice_bytes(bytes,at,step)
+      at += chunk.length()
+      let (lines,taken) = reader.push(chunk)
+      let mut count = 0L
+      for line in lines {
+        count += line.wire_bytes()
+        match line {
+          Whole(b) => got.push(b.to_string())
+          Skipped(n,head,large) => {
+            debug_assert(n == head.length().to_int64()+1L,"wire length")
+            got.push(if large { "large " + head } else { "drop " + head })
+          }
+        }
+      }
+      acked += taken
+      debug_assert(count == taken && acked + reader.pending_bytes() == at.to_int64(),"only whole lines count")
+      if step == 1 && (at == 14 || at == 29) {
+        debug_assert(reader.skipping && reader.parts.size == 0,"skip immediately")
+      }
+    }
+    debug_assert(got == ["","123456\r","drop skip!xx+abc","large 12345678","ok","drop skip!z"],"step " + step.to_string())
+    debug_assert(reader.pending_bytes() == 3L,"partial tail")
+  }
+}
+
+test "agent_frame_bounds discard megabytes without holding or acknowledging them" {
+  for prefix in CODEX_DROP_PREFIXES {
+    let scanner = BoundedLineScanner::new(1024,drop_prefixes=CODEX_DROP_PREFIXES)
+    for i in 0..<prefix.length() {
+      let (_,taken) = scanner.push(slice_bytes(prefix,i,1))
+      debug_assert(taken == 0L,"split prefix")
+    }
+    debug_assert(scanner.skipping && !scanner.skip_oversized && scanner.parts.size == 0,"matched byte by byte")
+    let chunks : Array[Bytes] = []
+    frame_fill(chunks,33)
+    for chunk in chunks {
+      let (_,taken) = scanner.push(chunk)
+      debug_assert(taken == 0L && scanner.parts.size == 0 && scanner.head.length() == 256,"bounded prefix skip")
+    }
+    let pending = prefix.length().to_int64()+frame_total(chunks)
+    debug_assert(scanner.pending_bytes() == pending,"prefix not yet acknowledged")
+    let (lines,taken) = scanner.push("\nnext\n".to_bytes())
+    debug_assert(lines.length() == 2 && lines[0] is Skipped(_,_,false) && taken == pending+6L,"prefix and following line")
+    for chunk in chunks {
+      let (_,n) = scanner.push(chunk)
+      debug_assert(n == 0L && scanner.parts.size == 0 && scanner.head.length() == 256,"bounded oversized skip")
+    }
+    let (done,total) = scanner.push("\n\n".to_bytes())
+    debug_assert(done[0] is Skipped(_,_,true) && total == frame_total(chunks)+2L && scanner.pending_bytes() == 0L,"over limit and empty line")
+  }
+}
+
+test "agent_frame_bounds RPC ids must be complete top-level fields" {
+  debug_assert(extract_json_rpc_int_id("{\"jsonrpc\":\"2.0\", \"id\" : 42, \"result\":{") == Some(42),"integer id")
+  debug_assert(extract_json_rpc_str_id("{\"a\":[{\"id\":\"bad\"}],\"id\":\"prompt:1\",\"result\":\"") == Some("prompt:1"),"string id")
+  for head in ["{\"id\":12","{\"id\":1.5,","{\"id\":4294967297,","{\"id\":\"1\",","{\"params\":{\"id\":1},","{\"msg\":\"\\\",\\\"id\\\":1,\","] {
+    debug_assert(extract_json_rpc_int_id(head).is_none(),head)
+  }
+  debug_assert(extract_json_rpc_str_id("{\"id\":\"unfinished").is_none(),"truncated id")
+}
+
+test "agent_frame_bounds Codex fails only the matching open and accepts another turn" {
+  let sessions = warm_input("").sessions
+  let (a,_,_) = cx_make_turn("","a","A","","{}",user_line("a"),false,sessions)
+  let (b,_,_) = cx_make_turn("","b","B","","{}",user_line("b"),false,sessions)
+  let (c,_,_) = cx_make_turn("","c","C","","{}",user_line("c"),false,sessions)
+  let made : Result[host_runtime::Mailbox[CodexTurn],String] = host_runtime::Mailbox::new(4)
+  let box = match made { Ok(m) => m; Err(e) => panic(e) }
+  let account = AccountRunner::new(box,host_runtime::CancelToken::new(),Channel::new(4))
+  let state = CodexState::{ profile: "p", sessions: sessions, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: false }
+  debug_assert(box.send(b),"queue B")
+  let chunks = ["{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"".to_bytes()]
+  frame_fill(chunks,513)
+  chunks.push(("\"}\n{\"id\":3,\"result\":{\"thread\":{\"id\":\"two\"}}}\n" + frame_done("two")).to_bytes())
+  chunks.push(("{\"id\":5,\"result\":{\"thread\":{\"id\":\"three\"}}}\n" + frame_done("three")).to_bytes())
+  let offsets : Array[Int64] = []
+  let writes : Array[String] = []
+  let io = frame_io(chunks,offsets,writes)
+  let run = CodexRun::{ ..CodexRun::none(), taken: true }
+  let live = AgentIo::{ ..io, consumed: fn(n : Int64) -> Unit {
+    (io.consumed)(n)
+    if offsets.length() == chunks.length()-1 {
+      debug_assert(state.turns.length() == 0 && box.send(c),"queue C after A and B")
+    }
+    if offsets.length() == chunks.length() { run.stale = true }
+  } }
+  match codex_actor_loop_on(live,account,state,Some(a),run) { Err(e) => panic(e); Ok(_) => () }
+  let ended : Array[String] = []
+  for r in rdl_drain_requests(sessions) {
+    match r {
+      Request::Ended("a",_,Some(why),TurnFailKind::Other) => {
+        debug_assert(why == "other: oversized Codex reply" && failure_detail(TurnFailKind::Other,why) == why,"local failure")
+        ended.push("a")
+      }
+      Request::Ended(k,_,None,_) => ended.push(k)
+      _ => ()
+    }
+  }
+  debug_assert(ended == ["a","b","c"] && state.pending.length() == 0 && writes.length() == 5,"same actor served B and C")
+  debug_assert(offsets[offsets.length()-1] == frame_total(chunks),"all bytes acknowledged")
+}
+
+test "agent_frame_bounds probe EOF yields only the last in-budget line" {
+  let scanner = BoundedLineScanner::new(5)
+  let _ = scanner.push("one\nhel".to_bytes())
+  let _ = scanner.push("lo".to_bytes())
+  match scanner.rest() { Some(b) => debug_assert(b.to_string() == "hello","tail"); None => panic("missing tail") }
+  debug_assert(scanner.rest().is_none(),"once")
+  let _ = scanner.push("longer".to_bytes())
+  debug_assert(scanner.rest().is_none(),"no partial reply")
+}
+
+test "agent_frame_bounds oversized Codex requests, initialization, steering and renewal" {
+  let sessions = warm_input("").sessions
+  let state = CodexState::{ profile: "p", sessions: sessions, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: false }
+  let writes : Array[String] = []
+  let io = frame_io([],[],writes)
+  debug_assert(codex_oversized(io.write,state,"{\"id\":1,\"result\":{") == Err("Codex initialization failed") && !state.ready,"init cannot hang")
+  state.ready = true
+  let (t,_,_) = cx_make_turn("","a","A","one","{}","",false,sessions)
+  codex_follow(state, CodexRun::none(), t, "")
+  state.turns["a"].thread_id = ""
+  debug_assert(codex_oversized(io.write,state,"{\"method\":\"turn/completed\",\"params\":{").is_ok() && state.turns.contains("a"),"no dispatch of a partial notification")
+  state.turns["a"].thread_id = "one"
+  state.pending.set(2, Answer::Steer(state.turns["a"], "hi", false))
+  state.pending.set(3,Answer::Renew)
+  debug_assert(codex_oversized(io.write,state,"{\"id\":2,\"method\":\"ask\",\"params\":{").is_ok(),"answer request")
+  debug_assert(state.pending.contains(2) && writes.length() == 1 && writes[0].contains("-32601"),"server id independent")
+  debug_assert(codex_oversized(io.write,state,"{\"id\":2, \"method\" : \"long").is_ok() && state.pending.contains(2) && writes.length() == 2,"truncated server method")
+  debug_assert(codex_oversized(io.write,state,"{\"id\":2,\"result\":{").is_ok(),"steer")
+  debug_assert(state.turns.contains("a") && !state.pending.contains(2) && rdl_drain_requests(sessions).length() == 0,"steer unconfirmed")
+  debug_assert(codex_oversized(io.write,state,"{\"id\":3,\"result\":{").is_ok(),"renew")
+  let reports = rdl_drain_requests(sessions)
+  debug_assert(reports.length() == 1 && reports[0] is Renewed("p","oversized Codex reply") && !codex_renewing(state),"renew released")
+}
+
+test "agent_frame_bounds an oversized reply cannot erase an accepted Codex steer" {
+  let input = warm_input("thr")
+  let state = arh_codex_state(input)
+  let request = CodexTurn::{ input: input, options: "", prompt: "", stop: input.stop, service_tier: "" }
+  codex_follow(state, CodexRun::none(), request, "remote")
+  state.pending.set(12, Steer(state.turns[input.key], "hi", false))
+  let write = fn(_ : String) -> Result[Unit, String] { panic("no prompt replay") }
+  let frame = fn(json : String) -> Unit { debug_assert(codex_frame(write, state, sched_j(json)).is_ok(), "frame") }
+  frame("{\"id\":12,\"result\":{}}")
+  debug_assert(codex_oversized(write, state, "{\"id\":12,\"result\":{").is_ok(), "oversized duplicate")
+  debug_assert(state.pending.get(12) is Some(Accepted(_, "hi")), "keep the accepted steer")
+  let echo = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thr\",\"turnId\":\"remote\",\"item\":{\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}}"
+  frame(echo)
+  frame(echo)
+  let reports = rdl_drain_requests(input.sessions)
+  debug_assert(reports.length() == 2 && reports[0] is Written("chat:k", "t-1") && reports[1] is Read("chat:k", "t-1"), "one write and one read")
+  debug_assert(state.pending.length() == 0 && state.turns.contains(input.key), "only the steer was acknowledged")
+}
+
+// One legal line over the old limit, then a line over the current limit.
+// The final chunk also carries the end of this turn and optionally the next.
+fn frame_chunks(start : String, end : String) -> Array[Bytes] {
+  let chunks = [start.to_bytes()]
+  frame_fill(chunks,17)
+  chunks.push(("\"}\n" + start).to_bytes())
+  frame_fill(chunks,257)
+  chunks.push(("\"}\n" + end).to_bytes())
+  chunks
+}
+
+test "agent_frame_bounds claude continues to result and acks both lines" {
+  let chunks = frame_chunks("{\"type\":\"stream_event\",\"data\":\"","{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n")
+  let offsets : Array[Int64] = []
+  let io = frame_io(chunks,offsets,[])
+  let scanner = BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES)
+  let result = stream_turn_with(None,"",warm_input(""),ActiveCredential::{ token: None, known: false },"",io.write,io.read,scanner,io.consumed)
+  debug_assert(result.is_ok() && offsets[offsets.length()-1] == frame_total(chunks),"Claude consumed through result")
+}
+
+test "agent_frame_bounds acp skips notifications but fails a matching prompt" {
+  let spec = warm_spec(station_drivers::RuntimeKind::Agy)
+  let done = "{\"id\":\"prompt:1\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+  let tail = "{\"id\":\"prompt:2\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+  for fail in [false,true] {
+    let chunks = if fail {
+      let parts = ["{\"jsonrpc\":\"2.0\",\"id\":\"prompt:1\",\"result\":\"".to_bytes()]
+      frame_fill(parts,257)
+      parts.push(("\"}\n" + tail).to_bytes())
+      parts
+    } else {
+      frame_chunks("{\"method\":\"session/update\",\"params\":\"",done + tail)
+    }
+    let offsets : Array[Int64] = []
+    let input = warm_input("s")
+    let p = AcpProcess::new(frame_io(chunks,offsets,[]),spec,input,AgyState::unwatched())
+    p.session = "s"
+    p.owner = "prompt:1"
+    let result = acp_exchange(None,p,spec,"",input,host_runtime::CancelToken::new())
+    if fail { debug_assert(result == Err("other: oversized ACP reply"),"matching reply failed") }
+    else { debug_assert(result.is_ok(),"prompt finished") }
+    debug_assert(p.pending_lines.length() == 1 && p.pending_lines[0].wire_bytes() == tail.length().to_int64(),"tail saved")
+    debug_assert(offsets[offsets.length()-1] == frame_total(chunks)-tail.length().to_int64(),"tail not acknowledged")
+  }
+}
+
+test "agent_frame_bounds bridge end keeps the following turn for Pi Cursor and dsh" {
+  for kind in [station_drivers::RuntimeKind::Pi,station_drivers::RuntimeKind::Cursor,station_drivers::RuntimeKind::Dsh] {
+    let end = match kind {
+      Pi => "{\"type\":\"agent_settled\"}\n"
+      Cursor => "{\"ev\":\"end\",\"status\":\"finished\"}\n"
+      _ => "{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":{\"reason\":\"stop\"}}\n"
+    }
+    let spec = warm_spec(kind)
+    let chunks = frame_chunks("{\"data\":\"",end + end)
+    let offsets : Array[Int64] = []
+    let p = BridgeProcess::new(frame_io(chunks,offsets,[]),true)
+    for i in 0..<2 {
+      let stop = host_runtime::CancelToken::new()
+      let result = if kind is Dsh { dsh_exchange(p,spec,"",stop,warm_input("")) }
+      else { bridge_exchange(p,spec,"",stop,warm_input("")) }
+      match result { Err(e) => panic(e); Ok(_) => () }
+      let rest = if i == 0 { end.length().to_int64() } else { 0L }
+      debug_assert(offsets[offsets.length()-1] == frame_total(chunks)-rest && p.pending.length() == 1-i,"only this turn")
+    }
+  }
+  let offsets : Array[Int64] = []
+  let p = BridgeProcess::{ ..BridgeProcess::new(frame_io(["ok\ntoolong\nx\n".to_bytes()],offsets,[]),true), scanner: BoundedLineScanner::new(2) }
+  match p.next() {
+    Ok(BridgeLines(lines,taken)) => p.ended_at(lines,0,taken)
+    _ => panic("expected bridge lines")
+  }
+  debug_assert(offsets == [3L],"oversized tail held")
+  match p.next() {
+    Ok(BridgeLines(lines,taken)) => {
+      debug_assert(lines[0] is Skipped(_,_,true) && lines[0].wire_bytes() == 8L && taken == 10L,"replayed skipped tail")
+      p.ended_at(lines,1,taken)
+    }
+    _ => panic("missing bridge tail")
+  }
+  debug_assert(offsets == [3L,13L],"tail counted once")
+}
+
+test "agent_frame_bounds Codex infer continues after notifications and fails a pending reply" {
+  for fail in [false,true] {
+    let chunks = ["{\"method\":\"turn/diff/updated\",\"params\":\"".to_bytes()]
+    frame_fill(chunks,24)
+    if !fail {
+      chunks.push("\"}\n{\"id\":1,\"method\":\"ask\",\"params\":\"".to_bytes())
+      frame_fill(chunks,257)
+    }
+    chunks.push(if fail { "\"}\n{\"id\":1,\"result\":\"".to_bytes() } else { "\"}\n{\"method\":\"large\",\"params\":\"".to_bytes() })
+    frame_fill(chunks,257)
+    chunks.push(("\"}\n{\"id\":1,\"result\":{}}\n{\"id\":2,\"result\":{\"data\":[]}}\n" +
+      "{\"id\":3,\"result\":{\"thread\":{\"id\":\"one\"}}}\n{\"id\":4,\"result\":{\"data\":[]}}\n" +
+      "{\"id\":5,\"result\":{\"turn\":{\"id\":\"t\"}}}\n" +
+      "{\"method\":\"item/started\",\"params\":{\"threadId\":\"one\",\"turnId\":\"t\",\"item\":{\"id\":\"m\",\"type\":\"agentMessage\"}}}\n" +
+      "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"one\",\"turnId\":\"t\",\"itemId\":\"m\",\"delta\":\"ok\"}}\n" + frame_done("one")).to_bytes())
+    let writes : Array[String] = []
+    let heard = Heard::{ said: "", text_id: "", used_tool: false, most: 4096, stop_at_tool: true }
+    let result = codex_infer_exchange(frame_io(chunks,[],writes),host_runtime::CancelToken::new(),host_runtime::CancelToken::new(),[],"hi",heard,clock_monotonic_us()+30000000L)
+    match result {
+      Ok(text) => debug_assert(!fail && text == "ok" && writes[1].contains("-32601"),"answered server and got answer")
+      Err(a) => debug_assert(fail && a.reason == "other" && a.message == "oversized Codex reply",a.message)
+    }
+  }
+}
+
+test "agent_frame_bounds RPC heads keep split UTF-8 out of complete fields" {
+  for key in ["result","error"] {
+    let prefix = "{\"id\":42, \"" + key + "\" : {\"message\":\""
+    let bytes = (prefix + ad_repeat("x",255-prefix.length()) + "中文\"}}\n").to_bytes()
+    let scanner = BoundedLineScanner::new(128)
+    let (lines,taken) = scanner.push(bytes)
+    debug_assert(taken == bytes.length().to_int64(),"wire bytes include the split character")
+    let h = match lines[0] { Skipped(_,head,true) => rpc_head(head); _ => panic("missing head") }
+    debug_assert(rpc_int_id(h) == Some(42) && prop(h,key) is Bool(true),"cut " + key)
+    debug_assert(matches_null(prop(h,if key == "result" { "error" } else { "result" })),"only the cut key")
+  }
+  let complete = rpc_head("{\"id\":1,\"result\":{\"message\":\"中文\"},\"extra\":{")
+  debug_assert(field(prop(complete,"result"),"message") == "中文","preserve complete result")
+}
+
+test "agent_frame_bounds Codex resumes a long thread only for a successful reply" {
+  for key in ["result","error"] {
+    let sessions = warm_input("").sessions
+    let (t,_,_) = cx_make_turn("","a","A","one","{}",user_line("a"),false,sessions)
+    let made : Result[host_runtime::Mailbox[CodexTurn],String] = host_runtime::Mailbox::new(4)
+    let box = match made { Ok(m) => m; Err(e) => panic(e) }
+    let account = AccountRunner::new(box,host_runtime::CancelToken::new(),Channel::new(4))
+    let state = CodexState::{ profile: "p", sessions: sessions, pending: Map::new(), turns: Map::new(), loaded: Map::new(), refused: Map::new(), next_id: 2, ready: false }
+    let chunks = [("{\"jsonrpc\":\"2.0\",\"id\":2,\""+key+"\":{\"message\":\"").to_bytes()]
+    frame_fill(chunks,513)
+    chunks.push(("\"}}\n" + if key == "result" { frame_done("one") } else { "" }).to_bytes())
+    let writes : Array[String] = []
+    let offsets : Array[Int64] = []
+    let run = CodexRun::{ ..CodexRun::none(), taken: true, stale: true }
+    match codex_actor_loop_on(frame_io(chunks,offsets,writes),account,state,Some(t),run) { Err(e) => panic(e); Ok(_) => () }
+    debug_assert(writes[0].contains("thread/resume") && state.pending.length() == 0,"resume answered")
+    debug_assert(offsets[offsets.length()-1] == frame_total(chunks),"resume counted once")
+    let reports : Array[String] = []
+    for r in rdl_drain_requests(sessions) {
+      match r {
+        Request::RuntimeId("a","A",tid) => reports.push(tid)
+        Request::Ended("a","A",why,_) => reports.push(why.unwrap_or("done"))
+        _ => ()
+      }
+    }
+    if key == "result" {
+      debug_assert(writes.length() == 2 && writes[1].contains("turn/start") && writes[1].contains("one"),"prompt on resumed thread")
+      debug_assert(state.loaded.get("a") == Some(("one","{}")) && reports == ["one","done"],"thread loaded")
+    } else {
+      debug_assert(writes.length() == 1 && !state.loaded.contains("a") && reports == ["other: oversized Codex reply"],"resume refused")
+    }
+  }
+}
+
+test "agent_frame_bounds claude fails an oversized result once" {
+  let chunks = [("{\"type\": \"result\",\"result\":\""+ad_repeat("x",320)+"\"}\n").to_bytes()]
+  let offsets : Array[Int64] = []
+  let io = frame_io(chunks,offsets,[])
+  let kinds = [TurnFailKind::Model]
+  let result = stream_turn_with(None,"",warm_input(""),ActiveCredential::{ token: None, known: false },"",io.write,io.read,BoundedLineScanner::new(64),io.consumed,fail_kind=kinds)
+  debug_assert(result == Err("other: oversized agent reply") && kinds[0] is Other,"local error")
+  debug_assert(offsets == [frame_total(chunks)],"only one ack")
+}
+
+test "agent_frame_bounds acp answers an oversized server request with a matching id" {
+  let spec = warm_spec(station_drivers::RuntimeKind::Agy)
+  let req = "{\"method\":\"session/request_permission\",\"id\":\"prompt:1\",\"params\":\""+ad_repeat("x",320)+"\"}\n"
+  let chunks = [(req+"{\"id\":\"prompt:1\",\"result\":{\"stopReason\":\"end_turn\"}}\n").to_bytes()]
+  let input = warm_input("s")
+  let writes : Array[String] = []
+  let offsets : Array[Int64] = []
+  let p = AcpProcess::{ ..AcpProcess::new(frame_io(chunks,offsets,writes),spec,input,AgyState::unwatched()), scanner: BoundedLineScanner::new(96) }
+  p.session = "s"
+  p.owner = "prompt:1"
+  let result = acp_exchange(None,p,spec,"",input,host_runtime::CancelToken::new())
+  debug_assert(result.is_ok() && offsets == [frame_total(chunks)],"still waiting for the real reply")
+  debug_assert(writes.length() == 1 && writes[0].contains("-32601") && writes[0].contains("prompt:1"),"server request rejected")
+}
+
+test "agent_frame_bounds bridge open and terminal replies cannot leave a caller waiting" {
+  for kind in [station_drivers::RuntimeKind::Pi,station_drivers::RuntimeKind::Cursor,station_drivers::RuntimeKind::Dsh] {
+    let label = match kind { Pi => "Pi"; Cursor => "Cursor"; _ => "dsh" }
+    let open = if kind is Pi { "{\"type\":\"response\",\"command\":\"get_state\",\"data\":\"" } else { "{\"id\":\"open\",\"result\":\"" }
+    let end = match kind {
+      Pi => "{\"type\":\"agent_settled\",\"data\":\""
+      Cursor => "{\"ev\":\"end\",\"data\":\""
+      _ => "{\"ev\":\"event\",\"type\":\"turn/end\",\"data\":\""
+    }
+    let rejected = if kind is Pi { "{\"type\":\"response\",\"command\":\"prompt\",\"success\":false,\"error\":\"" } else { "{\"id\":\"prompt:1\",\"error\":\"" }
+    for start in [open,end,rejected] {
+      let dialog = if kind is Pi && start == end { "{\"type\":\"extension_ui_request\",\"id\":11,\"method\":\"select\",\"options\":\""+ad_repeat("x",320)+"\"}\n" } else { "" }
+      let chunks = [(dialog+start+ad_repeat("x",320)+"\"}\n{}\n").to_bytes()]
+      let offsets : Array[Int64] = []
+      let writes : Array[String] = []
+      let p = BridgeProcess::{ ..BridgeProcess::new(frame_io(chunks,offsets,writes),start != open), scanner: BoundedLineScanner::new(96) }
+      let stop = host_runtime::CancelToken::new()
+      let result = if kind is Dsh { dsh_exchange(p,warm_spec(kind),"",stop,warm_input("")) }
+      else { bridge_exchange(p,warm_spec(kind),"",stop,warm_input("")) }
+      debug_assert(result == Err("other: oversized "+label+" reply"),label+" "+start)
+      if start != open {
+        debug_assert(!p.busy && offsets == [frame_total(chunks)-3L] && p.pending.length() == 1,"terminal ack without tail")
+      }
+      if dialog != "" { debug_assert(writes.length() == 1 && writes[0].contains("\"cancelled\":true"),"Pi dialog answered") }
+    }
+  }
+}
+
+test "agent_frame_bounds failure notice hides the internal category" {
+  let why = "other: oversized Codex reply"
+  let (msg,notice) = failed_turn_notice_payload(why)
+  let words = host_upkeep::Words::{ lang: station_ops::lang_of(None), product: station_ops::stillfail_product() }
+  debug_assert(msg == "⚠️ " + with_said(words.tr("station.notice.failedWhy", [("why", "oversized Codex reply")]), "oversized Codex reply"),"plain notice: " + msg)
+  debug_assert(!msg.contains("other:"),"no internal category: " + msg)
+  debug_assert(notice.notice.unwrap_or("").contains("\"oversized Codex reply\""),"translated notice")
+  debug_assert(failure_detail(TurnFailKind::Other,why) == why,"storage keeps category")
+}

@@ -17,19 +17,21 @@ import { join } from "node:path";
 import { platform } from "../platform/index.ts";
 import { PrivateFile } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
+import { type NoticeCode, code, errorCodeOf, quote } from "../ops/notice-code.ts";
 import { type Drive, DriveError, type Entry, MAX_READ } from "./drive.ts";
 
 type Json = any;
 
 /// One thing a transfer copies, relative to the folder its names are in (`/` between components): a folder made, or a
 /// file of `size` (as the source found it when walking).
-export type Item = { path: string; dir: boolean; size: number };
+export type Item = { path: string; readonly dir: boolean; size: number };
 export type Conflict = "replace" | "keep" | "skip";
 export type State = "queued" | "walking" | "copying" | "done" | "failed" | "cancelled";
 
 /// Where the files come from: walked, read a part at a time, and let go of (a move) once all are in place.
 export interface Source {
   readonly station: string | null;
+  /// The transfer takes ownership of the returned list and may update file sizes.
   walk(names: string[]): Promise<{ items: Item[] }>;
   read(path: string, offset: number, length: number): Promise<{ bytes: Buffer; size: number; mtime: number }>;
   release(names: string[]): Promise<void>;
@@ -55,7 +57,7 @@ export type Transfer = {
   conflicts: Record<string, Conflict>;
   state: State;
   /// What is copied, once walked; `done` of them in place, the next one `at` bytes in.
-  items: Item[];
+  items: readonly Item[];
   done: number;
   at: number;
   /// Bytes in all, and copied.
@@ -64,6 +66,8 @@ export type Transfer = {
   /// The names as they are where they go (a name kept beside another: its own).
   placed: Record<string, string>;
   error?: string;
+  /// The code of `error`, for a client to say it in its own language (none: its words alone).
+  errorCode?: NoticeCode;
   createdAt: number;
   endedAt?: number;
 };
@@ -89,10 +93,25 @@ export function free(name: string, dir: boolean, taken: (name: string) => boolea
   }
 }
 
+/// Only lists taken over from a walk or read from disk have fixed membership and file kinds.
+/// Keep this off the record and out of the JSON. A caller's own mutable list is counted at each call.
+const fileCounts = new WeakMap<readonly Item[], number>();
+
+// A damaged record may have no list or contain null. Counting must not change which records load.
+function countRestoredFiles(items: readonly Item[]): void {
+  if (!Array.isArray(items)) return;
+  let files = 0;
+  for (const item of items) {
+    if (item == null) return;
+    if (!item.dir) files++;
+  }
+  fileCounts.set(items, files);
+}
+
 /// A transfer as the pages are told it: without its list of what it copies.
 export function shown(t: Transfer): Json {
   const { items, placed: _placed, ...rest } = t;
-  const files = items.filter((i) => !i.dir).length;
+  const files = fileCounts.get(items) ?? items.filter((i) => !i.dir).length;
   return { ...rest, count: items.length, files, ...(t.state === "copying" && items[t.done] ? { current: items[t.done]!.path } : {}) };
 }
 
@@ -101,12 +120,12 @@ export function shown(t: Transfer): Json {
 export async function walkDrive(drive: Drive, root: string, path: string, names: string[], anywhere: boolean): Promise<Item[]> {
   const items: Item[] = [];
   const add = (item: Item) => {
-    if (items.length >= MOST_ITEMS) throw new DriveError("too_large", `more than ${MOST_ITEMS} files and folders`);
+    if (items.length >= MOST_ITEMS) throw new DriveError("too_large", `more than ${MOST_ITEMS} files and folders`, undefined, code("station.refused.drive.tooManyItems", { limit: MOST_ITEMS }));
     items.push(item);
   };
   const into = async (rel: string): Promise<void> => {
     const listed = await drive.list(root, join2(path, rel), anywhere);
-    if (listed.truncated) throw new DriveError("too_large", `${rel}: too many entries to list; select fewer files or smaller folders`);
+    if (listed.truncated) throw new DriveError("too_large", `${rel}: too many entries to list; select fewer files or smaller folders`, undefined, code("station.refused.drive.tooManyEntries", { path: quote(rel) }));
     for (const e of listed.entries) await one(join2(rel, e.name), e);
   };
   const one = async (rel: string, e: Entry): Promise<void> => {
@@ -162,10 +181,77 @@ export type TransfersDeps = {
   changed: (t: Transfer) => void;
 };
 
+/// A transfer has one entry for its lifetime. Retries keep its first registration order, even on a clock tie.
+type TransferEntry = { transfer: Transfer; order: number; slot: number };
+type History = { times: number[]; groups: Map<number, Transfer[]> };
+
+const earlier = (a: TransferEntry, b: TransferEntry) => a.transfer.createdAt - b.transfer.createdAt || a.order - b.order;
+
+/// One slot per waiting transfer. Claiming or cancelling it removes its slot immediately.
+class Ready {
+  readonly #heap: TransferEntry[] = [];
+
+  constructor(entries: Iterable<TransferEntry>) {
+    for (const entry of entries) {
+      if (!ended(entry.transfer) && entry.transfer.state !== "failed") this.#put(this.#heap.length, entry);
+    }
+    for (let i = Math.floor(this.#heap.length / 2) - 1; i >= 0; i--) this.#sink(i, this.#heap[i]!);
+  }
+
+  add(entry: TransferEntry): void {
+    this.#sift(this.#heap.length, entry);
+  }
+
+  remove(entry: TransferEntry): void {
+    const i = entry.slot;
+    if (i < 0) return;
+    entry.slot = -1;
+    const last = this.#heap.pop()!;
+    if (i < this.#heap.length) this.#sift(i, last);
+  }
+
+  take(): Transfer | undefined {
+    const entry = this.#heap[0];
+    if (entry) this.remove(entry);
+    return entry?.transfer;
+  }
+
+  #put(i: number, entry: TransferEntry): void {
+    this.#heap[i] = entry;
+    entry.slot = i;
+  }
+
+  #sift(start: number, entry: TransferEntry): void {
+    let i = start;
+    while (i > 0) {
+      const parent = Math.floor((i - 1) / 2);
+      if (earlier(entry, this.#heap[parent]!) >= 0) break;
+      this.#put(i, this.#heap[parent]!);
+      i = parent;
+    }
+    if (i === start) this.#sink(i, entry);
+    else this.#put(i, entry);
+  }
+
+  #sink(i: number, entry: TransferEntry): void {
+    const heap = this.#heap;
+    while (2 * i + 1 < heap.length) {
+      let child = 2 * i + 1;
+      if (child + 1 < heap.length && earlier(heap[child + 1]!, heap[child]!) < 0) child++;
+      if (earlier(heap[child]!, entry) >= 0) break;
+      this.#put(i, heap[child]!);
+      i = child;
+    }
+    this.#put(i, entry);
+  }
+}
+
 /// The transfers into this station, run one at a time in the order asked.
 export class Transfers {
   readonly #deps: TransfersDeps;
-  readonly #all = new Map<string, Transfer>();
+  readonly #all = new Map<string, TransferEntry>();
+  readonly #members = new Map<string, History>();
+  readonly #ready: Ready;
   /// The one running, and what ends it early (cancelled): checked between parts.
   #running: string | null = null;
   #stop = new Set<string>();
@@ -190,29 +276,62 @@ export class Transfers {
           this.#cleaning.push(rm(join(deps.dir, name), { force: true }).catch(() => {}));
           continue;
         }
-        this.#all.set(t.id, t);
+        // A duplicate replaces the value, retaining the id's original position in directory order.
+        this.#all.set(t.id, { transfer: t, order: this.#all.get(t.id)?.order ?? this.#all.size, slot: -1 });
       } catch (e) {
         log.warn("drive", "a kept transfer could not be read", { name, error: (e as Error).message });
       }
     }
+    for (const { transfer } of this.#all.values()) {
+      this.#index(transfer, true);
+      countRestoredFiles(transfer.items);
+    }
+    for (const h of this.#members.values()) h.times.sort((a, b) => a - b);
+    this.#ready = new Ready(this.#all.values());
     // What was under way when the station stopped goes on (a file from where it was).
-    if ([...this.#all.values()].some((t) => !ended(t))) this.#kick();
+    this.#kick();
   }
 
   /// The asker's transfers, newest first.
   list(by: string): Transfer[] {
-    return [...this.#all.values()].filter((t) => t.by === by).sort((a, b) => b.createdAt - a.createdAt);
+    const out: Transfer[] = [];
+    const h = this.#members.get(by);
+    if (h) {
+      for (let i = h.times.length - 1; i >= 0; i--) {
+        for (const t of h.groups.get(h.times[i]!)!) out.push(t);
+      }
+    }
+    return out;
+  }
+
+  /// Milliseconds usually append. A new one behind the clock shifts only later groups of this member.
+  /// Appending to a tie is constant time, even there. At startup sort once after all files are read.
+  #index(t: Transfer, loading: boolean): void {
+    let h = this.#members.get(t.by);
+    if (!h) this.#members.set(t.by, (h = { times: [], groups: new Map() }));
+    const group = h.groups.get(t.createdAt);
+    if (group) {
+      group.push(t);
+      return;
+    }
+    h.groups.set(t.createdAt, [t]);
+    let i = h.times.length;
+    while (!loading && i > 0 && h.times[i - 1]! > t.createdAt) {
+      h.times[i] = h.times[i - 1]!;
+      i--;
+    }
+    h.times[i] = t.createdAt;
   }
 
   get(id: string): Transfer | undefined {
-    return this.#all.get(id);
+    return this.#all.get(id)?.transfer;
   }
 
   /// A transfer asked: kept, and run once those before it are.
   start(spec: Omit<Transfer, "id" | "state" | "items" | "done" | "at" | "total" | "copied" | "placed" | "createdAt">): Transfer {
     if (spec.from.names.length === 0) throw new DriveError("invalid_request", "nothing to copy");
     const t: Transfer = { ...spec, id: randomUUID().replaceAll("-", ""), state: "queued", items: [], done: 0, at: 0, total: 0, copied: 0, placed: {}, createdAt: this.#deps.now() };
-    this.#save(t, true);
+    this.#save(t);
     this.#kick();
     return t;
   }
@@ -232,8 +351,9 @@ export class Transfers {
     if (t.state !== "failed") return t;
     t.state = t.items.length > 0 ? "copying" : "queued";
     delete t.error;
+    delete t.errorCode;
     delete t.endedAt;
-    this.#save(t, true);
+    this.#save(t, "retry");
     this.#kick();
     return t;
   }
@@ -258,31 +378,40 @@ export class Transfers {
   }
 
   #mine(by: string, id: string): Transfer {
-    const t = this.#all.get(id);
+    const t = this.get(id);
     if (!t || t.by !== by) throw new DriveError("not_found", "no such transfer");
     return t;
   }
 
-  #save(t: Transfer, tell: boolean): void {
-    this.#all.set(t.id, t);
+  #save(t: Transfer, reason?: "retry"): void {
+    // Publish before changed(), which may cancel or retry synchronously while the previous run unwinds.
+    let entry = this.#all.get(t.id);
+    if (!entry) {
+      entry = { transfer: t, order: this.#all.size, slot: -1 };
+      this.#all.set(t.id, entry);
+      this.#index(t, false);
+      this.#ready.add(entry);
+    } else if (reason === "retry") this.#ready.add(entry);
+    else if (ended(t)) this.#ready.remove(entry);
     let file = this.#files.get(t.id);
     if (file === undefined) this.#files.set(t.id, (file = new PrivateFile(join(this.#deps.dir, `${t.id}.json`))));
     file.write(JSON.stringify(t)).catch((e) => log.warn("drive", "a transfer was not kept", { id: t.id, error: (e as Error).message }));
     this.#lastSave = this.#deps.now();
-    if (tell) this.#deps.changed(t);
+    this.#deps.changed(t);
   }
 
-  #end(t: Transfer, state: "done" | "failed" | "cancelled", error?: string): void {
+  #end(t: Transfer, state: "done" | "failed" | "cancelled", error?: string, errorCode?: NoticeCode): void {
     t.state = state;
     if (error !== undefined) t.error = error;
+    if (errorCode !== undefined) t.errorCode = errorCode;
     t.endedAt = this.#deps.now();
-    this.#save(t, true);
+    this.#save(t);
   }
 
   /// The next one run, unless one runs.
   #kick(): void {
     if (this.#running !== null || this.#closed) return;
-    const next = [...this.#all.values()].filter((t) => !ended(t) && t.state !== "failed").sort((a, b) => a.createdAt - b.createdAt)[0];
+    const next = this.#ready.take();
     if (!next) {
       for (const resolve of this.#waiting.splice(0)) resolve();
       return;
@@ -304,16 +433,21 @@ export class Transfers {
       if (stopped()) return;
       if (t.items.length === 0) {
         t.state = "walking";
-        this.#save(t, true);
+        this.#save(t);
         const names = t.from.names.filter((n) => t.conflicts[n] !== "skip");
         const { items } = await source.walk(names);
         if (stopped()) return;
         await this.#place(t, drive, items, stopped);
         if (stopped()) return;
         t.items = items;
-        t.total = items.reduce((n, i) => n + i.size, 0);
+        let files = 0;
+        t.total = items.reduce((n, i) => {
+          if (!i.dir) files++;
+          return n + i.size;
+        }, 0);
+        fileCounts.set(items, files);
         t.state = "copying";
-        this.#save(t, true);
+        this.#save(t);
       }
       while (t.done < t.items.length) {
         if (stopped()) return;
@@ -321,7 +455,7 @@ export class Transfers {
         if (stopped()) return;
         t.done++;
         t.at = 0;
-        this.#save(t, true);
+        this.#save(t);
       }
       if (t.move) await source.release(Object.keys(t.placed));
       this.#end(t, "done");
@@ -329,7 +463,7 @@ export class Transfers {
       if (stopped()) return;
       const message = e instanceof Error ? e.message : String(e);
       log.warn("drive", "a transfer failed", { id: t.id, error: message });
-      this.#end(t, "failed", message);
+      this.#end(t, "failed", message, errorCodeOf(e));
     }
   }
 
@@ -342,14 +476,14 @@ export class Transfers {
     const names = t.from.names.filter((name) => t.conflicts[name] !== "skip");
     const sources = await Promise.all(names.map((name) => drive.locate(t.from.root, join2(t.from.path, name), t.anywhere)));
     if (sources.some((from) => inside(into.found, from.found))) {
-      throw new DriveError("invalid_request", "choose a different destination folder: a folder cannot go into itself");
+      throw new DriveError("invalid_request", "choose a different destination folder: a folder cannot go into itself", undefined, code("station.refused.drive.intoItself"));
     }
     for (const name of names) {
       // Keeping both chooses a fresh name in #place; a resumed copy already knows that name.
       if (t.conflicts[name] === "keep" && t.placed[name] === undefined) continue;
       const to = await drive.locate(t.to.root, join2(t.to.path, t.placed[name] ?? name), t.anywhere);
       if (sources.some((from) => inside(from.entry, to.entry) || inside(from.found, to.entry))) {
-        throw new DriveError("invalid_request", "choose a different destination or keep both: replacing it would remove a source");
+        throw new DriveError("invalid_request", "choose a different destination or keep both: replacing it would remove a source", undefined, code("station.refused.drive.wouldRemoveSource"));
       }
     }
   }
@@ -369,7 +503,7 @@ export class Transfers {
         continue;
       }
       if (there.has(key(name)) && answer === "replace") await removeOrTrash(drive, t.to.root, join2(t.to.path, name), t.anywhere);
-      else if (there.has(key(name))) throw new DriveError("exists", `${name}: there is already one by that name`);
+      else if (there.has(key(name))) throw new DriveError("exists", `${name}: there is already one by that name`, undefined, code("station.refused.drive.nameTaken", { name: quote(name) }));
       t.placed[name] = name;
     }
   }
@@ -415,7 +549,7 @@ export class Transfers {
       t.at = put.have;
       if (put.entry !== null || t.at >= got.size) return;
       if (stopped()) return;
-      if (this.#deps.now() - this.#lastSave >= SAVE_EVERY_MS) this.#save(t, true);
+      if (this.#deps.now() - this.#lastSave >= SAVE_EVERY_MS) this.#save(t);
     }
   }
 }

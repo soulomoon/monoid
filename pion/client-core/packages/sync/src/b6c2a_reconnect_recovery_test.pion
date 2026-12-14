@@ -235,6 +235,7 @@ fn b6c2a_rr_run_sqlite_failure_stage(stage : String) -> Unit {
   }
 
   push_ev(4)
+  let _ = db.flush_soon()
   b6c2a_rr_must(fdb.inner.entry_count(st, 7) == 1, stage + ": entry 4 committed")
   b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.4"), stage + ": heard == abcdef.4")
 
@@ -242,6 +243,11 @@ fn b6c2a_rr_run_sqlite_failure_stage(stage : String) -> Unit {
   fdb.failure_stage = stage
   fdb.full = true
   push_ev(5)
+  if stage == "COMMIT" {
+    b6c2a_rr_pump(rt, 2000, step=50)
+    core.drain_station_observations()
+    let _ = rt.run_ready()
+  }
   b6c2a_rr_must(fdb.rejected > 0, stage + ": SQLite failure injected")
   b6c2a_rr_must(fdb.inner.entry_count(st, 7) == 1, stage + ": entry 5 rolled back")
   b6c2a_rr_must(store::heard_read(db, "ws", st) == Some("abcdef.4"), stage + ": heard stayed abcdef.4")
@@ -320,6 +326,7 @@ test "b6c2a reconnect-recovery [2]: a replay that fills SQLite again backs off (
     None => ()
   }
   b6c2a_rr_pump(rt, 20, step=10)
+  let _ = db.flush_soon()
   let before = stream_paths.length()
 
   // Small `can_commit_sql` probe (~100B) succeeds, while a large 16 KiB message overflows `max_param_bytes = 4096`!
@@ -435,6 +442,9 @@ test "b6c2a reconnect-recovery [3]: a snapshot held open before a rollback does 
     None => ()
   }
   b6c2a_rr_pump(rt, 20, step=10)
+  b6c2a_rr_pump(rt, 2000, step=50)
+  core.drain_station_observations()
+  let _ = rt.run_ready()
   fdb.full = false
   let count_before = stream_paths.length()
 
@@ -694,6 +704,10 @@ test "b6c2a reconnect-recovery [9]: failed CloudSync wake replacement keeps open
         }
         return
       }
+      if op == "ws.send" {
+        s.answer(call_id, base_codec::json_null())
+        return
+      }
       if op == "ws.next" {
         // Hold open silently (no frames / no heartbeat) until closed
         return
@@ -754,6 +768,205 @@ test "b6c2a reconnect-recovery [9]: failed CloudSync wake replacement keeps open
 
   cs.stop()
   let _ = rt.run_ready()
+}
+
+// The test controls when each handshake and write completes, independently of inbound frames.
+struct CloudPingTest {
+  rt : effect::Runtime
+  cs : CloudSync
+  shell_box : Array[shell::Shell]
+  opens : Array[Int64]
+  closed : Map[Int64, Bool]
+  reads : Map[Int64, Int64]
+  sends : Array[(Int64, Int64)]
+  events : Array[CloudEvent]
+  opened : Array[Unit]
+}
+
+fn CloudPingTest::new() -> CloudPingTest {
+  let rt = effect::Runtime::new()
+  let shell_box : Array[shell::Shell] = []
+  let opens : Array[Int64] = []
+  let closed : Map[Int64, Bool] = Map::new()
+  let reads : Map[Int64, Int64] = Map::new()
+  let sends : Array[(Int64, Int64)] = []
+  let events : Array[CloudEvent] = []
+  let opened : Array[Unit] = []
+  let sh = shell::Shell::stood_in(rt, fn(call : Int64, op : String, args : base_codec::Json, bytes : Option[Bytes]) -> Unit {
+    let ws = j_int64(args, "id")
+    match op {
+      "ws.open" => opens.push(call)
+      "ws.next" => reads.set(ws, call)
+      "ws.send" => {
+        b6c2a_rr_must(bytes.is_none() && j_str(args, "text") == "ping", "literal text ping on the wire")
+        b6c2a_rr_must(closed.get(ws).is_none(), "no send on a closed socket")
+        sends.push((ws, call))
+      }
+      "ws.close" => {
+        closed.set(ws, true)
+        if reads.get(ws) is Some(read) {
+          reads.remove(ws)
+          shell_box[0].answer(read, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+        }
+      }
+      "fetch" => shell_box[0].answer(call, base_codec::json_obj([("status", base_codec::json_int(200))]), bytes=Some("{\"sub\":\"u-alice\",\"email\":\"alice@example.com\",\"workspaces\":[]}".to_bytes()))
+      _ => panic("unexpected cloud heartbeat shell call: " + op)
+    }
+  }, fn(op : String, _args : base_codec::Json) -> shell::AskResult {
+    if op == "sql.open" {
+      return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+    }
+    shell::AskResult::Ok(base_codec::json_null())
+  }, fn(n : Int) -> Bytes { Bytes::new(n) })
+  shell_box.push(sh)
+  let db = match sql::Sql::open(sh, "cloud-events-heartbeat") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let cs = CloudSync::new(sh, db, "https://cloud.example", token="tok", bound_sub="u-alice")
+  cs.start_events_ws(fn(ev : CloudEvent) -> Unit { events.push(ev) }, on_reconnect=Some(fn() -> Unit { opened.push(()) }))
+  let _ = rt.run_ready()
+  CloudPingTest::{ rt, cs, shell_box, opens, closed, reads, sends, events, opened }
+}
+
+fn CloudPingTest::accept(self : CloudPingTest, ws : Int64) -> Unit {
+  self.shell_box[0].answer(self.opens[self.opens.length() - 1], base_codec::json_obj([("id", base_codec::json_int64(ws))]))
+  let _ = self.rt.run_ready()
+}
+
+fn CloudPingTest::answer_ping(self : CloudPingTest, index : Int, ws : Int64, pong : Bool) -> Unit {
+  b6c2a_rr_must(self.sends.length() == index + 1 && self.sends[index].0 == ws, "one ping on the expected socket")
+  self.shell_box[0].answer(self.sends[index].1, base_codec::json_null())
+  if pong {
+    guard self.reads.get(ws) is Some(read) else { panic("socket has no pending read") }
+    self.reads.remove(ws)
+    self.shell_box[0].answer(read, base_codec::json_obj([("text", base_codec::json_str("pong"))]))
+  }
+  let _ = self.rt.run_ready()
+}
+
+fn CloudPingTest::stop(self : CloudPingTest) -> Unit {
+  let sent = self.sends.length()
+  self.cs.stop()
+  let _ = self.rt.run_ready()
+  b6c2a_rr_must(self.rt.next_timer().is_none() && self.rt.root().running() == 0, "stop releases timers and fibers")
+  self.rt.advance(75000)
+  b6c2a_rr_must(self.sends.length() == sent, "no ping after stop")
+  self.shell_box.clear()
+}
+
+test "cloud events heartbeat: only text pongs keep an idle socket open" {
+  let h = CloudPingTest::new()
+  h.rt.advance(75000)
+  b6c2a_rr_must(h.opens.length() == 1 && h.sends.length() == 0, "no ping during handshake")
+  h.accept(11L)
+  for i in 0..<4 {
+    h.rt.advance(24999)
+    b6c2a_rr_must(h.sends.length() == i, "no early ping")
+    h.rt.advance(1)
+    h.answer_ping(i, 11L, true)
+  }
+  b6c2a_rr_must(h.opens.length() == 1 && h.opened.length() == 1 && h.closed.get(11L).is_none(), "one socket through four pong-only periods")
+  b6c2a_rr_must(h.events.length() == 0, "text pong is not a business event")
+  h.stop()
+}
+
+test "cloud events heartbeat: send failure is ignored and local writes do not extend the idle deadline" {
+  let h = CloudPingTest::new()
+  h.accept(11L)
+  h.rt.advance(25000)
+  b6c2a_rr_must(h.sends.length() == 1 && h.sends[0].0 == 11L, "first ping")
+  h.shell_box[0].refuse(h.sends[0].1, "write failed")
+  let _ = h.rt.run_ready()
+  h.rt.advance(24999)
+  b6c2a_rr_must(h.opens.length() == 1 && h.sends.length() == 1, "failure causes no reconnect or early retry")
+  h.rt.advance(1)
+  h.answer_ping(1, 11L, false)
+  h.rt.advance(9999)
+  b6c2a_rr_must(h.closed.get(11L).is_none() && h.opens.length() == 1, "still open at 59999")
+  h.rt.advance(1)
+  b6c2a_rr_must(h.closed.get(11L) == Some(true) && h.opens.length() == 2, "close and redial at 60000")
+  h.shell_box[0].refuse(h.opens[1], "temporary outage")
+  let _ = h.rt.run_ready()
+  h.rt.advance(999)
+  b6c2a_rr_must(h.opens.length() == 2, "failed handshake waits")
+  h.rt.advance(1)
+  b6c2a_rr_must(h.opens.length() == 3, "redial 1000 ms after refused handshake")
+  h.accept(22L)
+  h.rt.advance(25000)
+  h.answer_ping(2, 22L, true)
+  h.stop()
+}
+
+test "cloud events heartbeat: failed wake keeps the cadence, replacement starts its own" {
+  let h = CloudPingTest::new()
+  h.accept(11L)
+  h.rt.advance(10000)
+  h.cs.note_wake(true)
+  let _ = h.rt.run_ready()
+  b6c2a_rr_must(h.opens.length() == 2, "wake dials alongside the first socket")
+  h.shell_box[0].refuse(h.opens[1], "temporary outage")
+  let _ = h.rt.run_ready()
+  h.rt.advance(15000)
+  h.answer_ping(0, 11L, true)
+  h.cs.note_wake(true)
+  let _ = h.rt.run_ready()
+  b6c2a_rr_must(h.opens.length() == 3, "next wake dials again")
+  h.rt.advance(25000)
+  b6c2a_rr_must(h.sends.length() == 2 && h.sends[1].0 == 11L, "only the original pings during replacement handshake")
+  h.rt.advance(3000)
+  h.accept(22L)
+  b6c2a_rr_must(h.closed.get(11L) == Some(true) && h.opened.length() == 2, "successful wake replaces the old socket")
+  h.shell_box[0].answer(h.sends[1].1, base_codec::json_null())
+  h.rt.advance(24999)
+  b6c2a_rr_must(h.sends.length() == 2, "late old send completion has no effect")
+  h.rt.advance(1)
+  h.answer_ping(2, 22L, true)
+  h.stop()
+}
+
+test "cloud events heartbeat: a peer close cancels the pending tick and keeps ordinary backoff" {
+  let h = CloudPingTest::new()
+  h.accept(11L)
+  h.rt.advance(24999)
+  guard h.reads.get(11L) is Some(read) else { panic("no pending read") }
+  h.reads.remove(11L)
+  h.shell_box[0].answer(read, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+  let _ = h.rt.run_ready()
+  h.rt.advance(999)
+  b6c2a_rr_must(h.sends.length() == 0 && h.opens.length() == 1 && h.closed.get(11L) == Some(true), "closed before the first tick")
+  h.rt.advance(1)
+  b6c2a_rr_must(h.opens.length() == 2, "peer close waits the ordinary 1000 ms")
+  h.accept(22L)
+  h.rt.advance(25000)
+  h.answer_ping(0, 22L, true)
+  h.stop()
+}
+
+test "cloud events heartbeat: a held write cannot overlap or catch up, and stop interrupts it" {
+  let h = CloudPingTest::new()
+  h.accept(11L)
+  h.rt.advance(25000)
+  h.rt.advance(30000)
+  h.answer_ping(0, 11L, true)
+  h.rt.advance(24999)
+  b6c2a_rr_must(h.sends.length() == 1, "next period starts when the held write settles")
+  h.rt.advance(1)
+  b6c2a_rr_must(h.sends.length() == 2 && h.sends[1].0 == 11L, "one next write")
+  let sh = h.shell_box[0]
+  h.stop()
+  sh.answer(h.sends[1].1, base_codec::json_null())
+  h.rt.advance(75000)
+  b6c2a_rr_must(h.sends.length() == 2 && h.closed.get(11L) == Some(true), "late completion cannot restart a stopped writer")
+}
+
+test "cloud events heartbeat: stop on the due tick prevents a ready ping" {
+  let h = CloudPingTest::new()
+  h.accept(11L)
+  h.rt.after(25000, fn() -> Unit { h.cs.stop() })
+  h.rt.advance(25000)
+  b6c2a_rr_must(h.sends.length() == 0 && h.closed.get(11L) == Some(true), "stop before dispatch wins even on the due tick")
+  h.stop()
 }
 
 test "b6c2a reconnect-recovery [10]-[15]: resumed brief cap BRIEF_MAX_MS, note_answered & healthChange fast recovery, cloud_events_opened on OFFLINE_RETRY_MS, and connection recorder" {
@@ -987,7 +1200,7 @@ test "b6c2a reconnect-recovery [16]-[20],[23]-[26]: down causes (lock, unreached
         k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: k1_body.to_bytes() }))
         return
       }
-      if path == "/threads" {
+      if path == "/threads?archived=0" {
         let t7_body = "[" + t7_row_str + "]"
         k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: t7_body.to_bytes() }))
         return

@@ -663,6 +663,36 @@ int64_t pion_core_wall_now_ms(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
 }
 
+// A monotonic clock in microseconds, for what the core times of its own work (`sync` `timed_part`: a chat's opening
+// told by its parts, `stillfail.ms.*`); the wall clock above jumps and counts whole milliseconds.
+int64_t pion_core_mono_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+}
+
+// The CPU time the calling thread (the core's) has run, in microseconds: beside the monotonic clock, it tells the
+// core's own work from the time it was off the CPU (`chat.open`'s `cpu_ms` beside `work_ms`). -1 where none is known.
+int64_t pion_core_thread_cpu_us(void) {
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) {
+        return -1;
+    }
+    uint64_t k = ((uint64_t)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime;
+    uint64_t u = ((uint64_t)user.dwHighDateTime << 32) | user.dwLowDateTime;
+    return (int64_t)((k + u) / 10ULL);
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+        return -1;
+    }
+    return (int64_t)ts.tv_sec * 1000000LL + (int64_t)(ts.tv_nsec / 1000L);
+#endif
+}
+
 int32_t pion_core_dscp_supported(void) {
 #if defined(__linux__) || defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX)
     return 1;
@@ -757,6 +787,11 @@ typedef struct mb_core_driver {
 
 extern void mb_core_register_driver(const mb_core_driver_t *driver);
 extern void mb_core_register_wake(mb_core_driver_wake_fn on_wake, void *user_ctx);
+extern void mb_core_register_trim(void (*on_trim_thread)(void), void (*on_trim_all)(void));
+// The Pion runtime's slab trims (its `pion_rt.c`, linked into every program this file is): `pion_rt_trim` gives back
+// every thread's cached memory it can reach, `pion_rt_trim_thread` the calling thread's, and only once a trim was asked.
+extern void pion_rt_trim(void);
+extern void pion_rt_trim_thread(void);
 extern void mb_core_register_screen_ack_wait(mb_core_driver_screen_ack_wait_fn on_screen_ack_wait, void *user_ctx);
 extern void mb_core_wake(void);
 extern int mb_core_emit(const char *json, size_t len, const uint8_t *bytes, size_t blen);
@@ -879,6 +914,9 @@ void mb_core_attach_pion_runtime(void) {
     mb_core_register_driver(&drv);
     mb_core_register_screen_ack_wait(bridge_on_screen_ack_wait, NULL);
     mb_core_register_wake(bridge_on_wake, NULL);
+    // The core's thread keeps its freed memory until it trims itself: it does as it goes to sleep after work, wholly
+    // at most every 30 s (`core_pion.c` `mb_core_register_trim`).
+    mb_core_register_trim(pion_rt_trim_thread, pion_rt_trim);
 }
 
 // ── E2E driver host hooks ──
@@ -890,6 +928,12 @@ int32_t pion_core_e2e_handover_auto(void) { return 0; }
 int32_t pion_core_e2e_handover_by_tests(void) { return 0; }
 int32_t pion_core_e2e_trace_requests(void) { return 0; }
 int32_t pion_core_e2e_use_mesh(void) { return 0; }
+// The Hub's stream head / keepalive / probe grace timers in ms (`which` 0, 1, 2) a test shortens; 0 keeps the
+// production one (`hub_wire.pion` `HubClientPool::set_timeouts`).
+int32_t pion_core_e2e_hub_timeout_ms(int32_t which) {
+    (void)which;
+    return 0;
+}
 void pion_core_e2e_emit_trace_line(const char *line, int64_t len) {
     (void)line;
     (void)len;

@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { holdLanguage, setCurrent } from "../../../client/core-ts/src/i18n.ts";
 import { CoreError } from "../../../client/core-ts/src/error.ts";
 import { usageView } from "../../../client/core-ts/src/views/usage.ts";
+import { buildUsageRollup } from "../../../client/core-ts/src/views/usage-rollup.ts";
 import { parseUsageCsvParams, usageCsv } from "../../../client/core-ts/src/views/usage-csv.ts";
 import { Pion, nodeSql } from "./parity-b6d2-budgets-support.mjs";
 
@@ -327,4 +328,68 @@ test("TS and Pion parity on unread stations (P2-3) and mixed-billing profile row
   assert.ok(tsPartialPrep.csv.includes("note,note_1,"), "partial detailsPreparing station emits reading note");
   assert.ok(cOnlyPrep.err && cOnlyPrep.err.length > 0, `Pion must fail on detailsPreparing-only station: ${JSON.stringify(cOnlyPrep)}`);
   assert.throws(() => usageCsv([srcPrep], "ws1", 7, NOW, 480, {}, []), (e) => e instanceof CoreError && e.code === "unavailable");
+});
+
+// Costs in thousandths (`(i % 81) / 1000`) and on half cents, which added in another order or grouping in doubles round
+// either way: both cores add them up in billionths of a dollar, whole numbers, so the 60 days read call by call and their
+// 7- and 30-day rollups say the same to the last bit, in each core and across them.
+test("TS and Pion parity on decimal costs: 60-day documents and their 7- and 30-day rollups, every split", () => {
+  const DAY = 86_400_000;
+  const now = Date.UTC(2026, 11, 11, 15, 0, 0);
+  const offset = 480;
+  const dayOf = (ms) => new Date(ms + offset * 60_000).toISOString().slice(0, 10);
+  const todayFrom = Math.floor((now + offset * 60_000) / DAY) * DAY - offset * 60_000;
+  const models = ["claude-sonnet-4-6", "claude-opus-5-5", "gpt-5.4", "unpriced-local-x"];
+  const doc = (idx, chats) => {
+    const rows = [];
+    const threads = {};
+    const owners = {};
+    let i = 0;
+    for (let d = 0; d < 60; d++) {
+      const day = dayOf(todayFrom - d * DAY);
+      for (let c = 0; c < chats; c++) {
+        if ((c + d) % 5 === 4) continue;
+        const tid = 1000 + idx * 1000 + c;
+        const session = c === chats - 1 ? `channel:cmft-${idx}` : `s-${idx}-${c}`;
+        if (c % 7 !== 3) threads[String(tid)] = { title: c % 9 === 0 ? "" : `Chat ${idx}-${c % 11}`, surface: c % 4 ? "chat" : "slack", home: session, archived: c % 6 === 0 };
+        const auto = c % 5 === 0;
+        if (auto && c !== chats - 1) owners[session] = c % 10 === 0 ? "lin@example.com" : "ana@example.com";
+        const model = models[(c + d) % models.length];
+        i++;
+        rows.push({ day, session, thread: c === chats - 1 ? null : tid, person: auto ? "system:auto" : c % 2 ? "lin@example.com" : "ana@example.com",
+          profile: c % 2 ? "p-api" : "p-sub", runtime: "claude", model, calls: 1 + ((c * 7 + d) % 9), input: 1000 * (c + 1) + d, cacheRead: 300 * c,
+          cacheWrite: 50 * d, output: 120 + c, cost: model === "unpriced-local-x" ? null : (i % 81) / 1000 + 0.005 * ((c + d) % 2) });
+      }
+    }
+    const from = todayFrom - 59 * DAY;
+    return { from, to: now, since: from - 10 * DAY, reading: false, rows, threads, owners,
+      people: { "lin@example.com": { id: "lin@example.com", name: "Lin", email: "lin@example.com" }, "ana@example.com": { id: "ana@example.com", name: "Ana", email: "ana@example.com" } },
+      profiles: { "p-api": { name: "API", access: { kind: "anthropic-api" } }, "p-sub": { name: "Max", access: { kind: "subscription" } } } };
+  };
+  const docs = [doc(0, 26), doc(1, 31)];
+  const src = (values) => values.map((v, i) => ({ address: `ws/s${i}`, name: `Station ${i}`, online: true, value: { ok: v } }));
+  const me = { id: "u-lin", email: "lin@example.com" };
+  const members = [{ id: "u-lin", name: "Lin", email: "lin@example.com" }, { id: "u-ana", name: "Ana", email: "ana@example.com" }];
+  const byDays = { 7: src(docs.map((d) => buildUsageRollup(d, offset, 7))), 30: src(docs.map((d) => buildUsageRollup(d, offset, 30))) };
+  const cases = [];
+  for (const days of [7, 30]) {
+    for (const split of [undefined, "people", "chats", "profiles", "models"]) {
+      for (const autoToOwner of [false, true]) {
+        const pick = { ...(split ? { split } : {}), autoToOwner };
+        cases.push({ days, pick, sources: src(docs), name: `${days}d whole split=${split} owners=${autoToOwner}` });
+        cases.push({ days, pick, sources: byDays[days], name: `${days}d rollup split=${split} owners=${autoToOwner}` });
+      }
+    }
+  }
+  const replies = runCli(cases.map((c) => ({ op: "usage.view", args: { sources: c.sources, days: c.days, now, offset, me, members, accounts: [], pick: c.pick, lang: "en" } })));
+  setCurrent("en");
+  for (let k = 0; k < cases.length; k++) {
+    const c = cases[k];
+    const tsView = JSON.parse(JSON.stringify(usageView(c.sources, c.days, now, offset, me, members, c.pick, [])));
+    assert.ok(replies[k].ok !== undefined, `usage.view failed (${c.name}): ${JSON.stringify(replies[k])}`);
+    assert.deepEqual(replies[k].ok, tsView, `Pion vs TS (${c.name})`);
+    // (the rollup says what the 60 days say, to the last bit)
+    if (k % 2 === 1) assert.deepEqual(tsView, JSON.parse(JSON.stringify(usageView(cases[k - 1].sources, c.days, now, offset, me, members, c.pick, []))), `rollup vs whole (${c.name})`);
+  }
+  setCurrent("zh");
 });

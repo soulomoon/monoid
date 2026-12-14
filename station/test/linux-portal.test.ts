@@ -146,7 +146,7 @@ test("a station started outside the desktop uses the active session's environmen
   t.after(async () => { await rm(dir, { recursive: true, force: true }); });
   const uid = process.getuid!();
   const loginctl = join(dir, "loginctl"), systemctl = join(dir, "systemctl");
-  const session = async (type: string, display: string) => writeFile(loginctl, `#!/bin/sh\nif [ "$1" = list-sessions ]; then\n  printf '7 ${uid} test seat0 tty2\\n'\nelse\n  printf 'User=${uid}\\nType=${type}\\nClass=user\\nActive=yes\\nRemote=no\\nDisplay=${display}\\n'\nfi\n`, { mode: 0o755 });
+  const session = async (type: string, display: string) => writeFile(loginctl, `#!/bin/sh\ncase "$*" in *--property=*,*) exit 0;; esac\nif [ "$1" = list-sessions ]; then\n  printf '7 ${uid} test seat0 tty2\\n'\nelse\n  printf 'User=${uid}\\nType=${type}\\nClass=user\\nActive=yes\\nRemote=no\\nDisplay=${display}\\n'\nfi\n`, { mode: 0o755 });
   const base = { ...process.env, PATH: dir, HOME: dir, DISPLAY: ":old", XAUTHORITY: "/stale-auth", WAYLAND_DISPLAY: "wayland-old" };
   await Promise.all([session("wayland", ""), writeFile(systemctl, "#!/bin/sh\nprintf 'WAYLAND_DISPLAY=wayland-9\\n'\n", { mode: 0o755 })]);
   const wayland = await desktopEnvironment(base);

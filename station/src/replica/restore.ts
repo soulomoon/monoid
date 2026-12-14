@@ -16,7 +16,12 @@ export const readyFile = (data: string) => join(restoreDir(data), "ready.json");
 /// `merge`: the copy of a station retired into this one (retire.ts), put in beside this station's own chats;
 /// `connects`: how the ids of that station's connects go here (retire.ts `connectsThere`); `ws`: what its sessions'
 /// `ws` is here (null: this station's home workspace), whatever it was there.
-export type Ready = { origin: string; workspace: string; gen: string; name: string; from: string; merge?: boolean; connects?: Record<string, string>; ws?: string | null };
+export type LiveRestoreSource = {
+  origin: string; owner: string; workspace: string; target: string; scope: string;
+  gen: string; key: string; digest: string;
+};
+
+export type Ready = { liveSource?: LiveRestoreSource; liveFilter?: Awaited<ReturnType<typeof import("./live-filter.ts").stageLiveFilter>>; origin: string; workspace: string; gen: string; name: string; from: string; merge?: boolean; connects?: Record<string, string>; ws?: string | null };
 
 /// The generation brought, as `<restore>/copy/` holds it: `head.json`, `log/`, `files/`.
 export const copyDir = (data: string) => join(restoreDir(data), "copy");
@@ -55,7 +60,7 @@ export function moved(path: string, from: string, to: string): string {
 /// What came of a restore, as the settings say it after the restart (copies.ts `overview`): `error` its words for the
 /// log, `reason` the settings' (the station got a chat of its own first, the disk full, or something else); `pending`:
 /// its chats are in and their files not all placed yet (`left` of them), the next start placing them.
-export type Outcome = { origin: string; name: string; from: string; at: number; rows: Record<string, number>; files: number; missing: number; error: string | null; reason: "notEmpty" | "full" | "error" | null; pending: boolean; left: number };
+export type Outcome = { liveSource?: LiveRestoreSource; origin: string; name: string; from: string; at: number; rows: Record<string, number>; files: number; missing: number; error: string | null; reason: "notEmpty" | "full" | "error" | null; pending: boolean; left: number };
 
 /// A copy is taken back only into a station with no chat of its own.
 export class NotEmpty extends Error {

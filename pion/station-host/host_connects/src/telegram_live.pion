@@ -1,0 +1,527 @@
+// Telegram live connect worker (station/src/telegram/surface.ts `pollLoop`, `handleUpdate`, `paired`, `pressed`): HTTPS
+// long polling of `getUpdates` (no webhook: nothing listens), the bot token in config.json, and only the Telegram users
+// paired to the connect speak to it. An update is taken only once the sessions actor has kept it, and only then is its
+// offset kept (telegram_state.pion), so what the station was killed in the middle of comes again and the hub's
+// `(thread, ts)` drops it. Telegram gives a bot's updates to one reader: another reader's request ends this one's (409),
+// and the polling then stops until a person reconnects it, as it does for a refused token (`SocketEvent::AuthFailed`).
+// Sending is telegram_send.pion's; the calls are telegram_api.pion's.
+//
+// Inbound events: kind "telegram" (a message, `quoted` the message it answers, `files_json` its files, their `url` the
+// `tg-file:<file_id>` that `telegram_download` takes), "telegram-edit" (a message changed), and "telegram-pair" (a person
+// not paired sent a pairing code: `text` is the code, `author` their Telegram id, `quoted` their name, `channel` their
+// chat; its `ack` answers whether the code paired them; the worker tells the person so, the receiver never waits on the network).
+// A button pressed is a "telegram" message of the person's, its `message_ts` `cb-<id>`, its text the button's words.
+
+import "base_codec"
+import "connects_proto"
+import "host_native"
+import "host_runtime"
+import "host_upkeep"
+import "station_connects"
+import "station_sys"
+
+let TG_QUIET_FAILURES : Int = 3
+let TG_MAX_MISSES : Int = 5
+let TG_INITIAL_BACKOFF_MS : Int64 = 1000L
+let TG_MAX_BACKOFF_MS : Int64 = 60000L
+
+/// What the polling does with a failed request: stop (a person's to put right), wait as Telegram asks, or back off
+/// (`Bool`: whether the status says so yet: the first failures are what a connection does).
+pub enum TgPollStep {
+  StepHalt(station_connects::TgHalt)
+  StepWait(Int64)
+  StepBackoff(Bool)
+}
+
+/// `failures`: failures in a row, this one included.
+pub fn telegram_poll_step(err : TgApiError, failures : Int) -> TgPollStep {
+  match station_connects::tg_poll_action(err.status, err.description, err.retry_after) {
+    Halt(h) => TgPollStep::StepHalt(h)
+    Wait(ms) => TgPollStep::StepWait(ms)
+    Backoff => TgPollStep::StepBackoff(failures >= TG_QUIET_FAILURES)
+  }
+}
+
+/// The wait after a failure, doubled each time up to a minute.
+pub fn telegram_next_wait(wait_ms : Int64) -> Int64 {
+  let n = wait_ms * 2L
+  if n > TG_MAX_BACKOFF_MS { TG_MAX_BACKOFF_MS } else { n }
+}
+
+fn tg_update_id(update : base_codec::Json) -> Option[Int64] {
+  match base_codec::json_get(update, "update_id") {
+    Some(base_codec::Json::Num(n, repr)) => {
+      if repr != "" && !repr.contains(".") {
+        match base_codec::parse_int64_str(repr) {
+          Some(v) => return Some(v)
+          None => ()
+        }
+      }
+      Some(n.to_int64())
+    }
+    _ => None
+  }
+}
+
+/// What a processed batch says of the connect's status, as the status stands (`told`: it says the state file cannot be
+/// kept): that it cannot, that it can be again, or nothing new.
+pub enum TgBatchStatus {
+  Unwritable
+  Writable
+  Same
+}
+
+pub fn telegram_batch_status(told : Bool, unwritten : Bool) -> TgBatchStatus {
+  if unwritten && !told {
+    TgBatchStatus::Unwritable
+  } else if told && !unwritten {
+    TgBatchStatus::Writable
+  } else {
+    TgBatchStatus::Same
+  }
+}
+
+/// Whether a failed batch says the station cannot take its messages: the batch has failed `failed` times in a row, and
+/// the status does not already say it (`told`; a batch taken, or another word in its place, clears it), as Node says it.
+pub fn telegram_not_kept(failed : Int, told : Bool) -> Bool {
+  failed >= TG_QUIET_FAILURES && !told
+}
+
+/// What the connect's status says now of what was told: the state file cannot be kept, or a batch's messages are not.
+pub struct TgTold {
+  pub unwritable : Bool
+  pub not_kept : Bool
+}
+
+/// What stands told after a poll failed: the state file's words never (the status is the poll's now), and a batch's
+/// `not_kept` only where the failure's own words were not put in the status (`said`): a rate limit's words replace it as
+/// a backoff's do, so a batch that still fails says it again (Node's `notKept` on every failed batch).
+pub fn telegram_told_after_error(t : TgTold, said : Bool) -> TgTold {
+  TgTold::{ unwritable: false, not_kept: if said { false } else { t.not_kept } }
+}
+
+/// The offset the worker keeps in memory beside the file's: a state file that is there but cannot be read or written is
+/// never written over, so without this the same updates would be asked for again at once, for ever.
+pub struct TgOffsetMem {
+  mut at : Option[Int64]
+  /// The last offset could not be kept in the file (said as the connect's transient error).
+  mut unwritten : Bool
+}
+
+pub fn TgOffsetMem::new() -> TgOffsetMem { TgOffsetMem::{ at: None, unwritten: false } }
+
+/// The next update to ask for: the larger of the file's offset and the one this worker holds.
+pub fn telegram_ask_offset(data : String, bot_key : String, mem : TgOffsetMem) -> Option[Int64] {
+  match (telegram_state_offset(data, bot_key), mem.at) {
+    (Some(a), Some(b)) => Some(if a > b { a } else { b })
+    (Some(a), None) => Some(a)
+    (None, m) => m
+  }
+}
+
+/// Hands each update of a batch to `handle`, keeping its offset (`update_id + 1`) once it was handled. A failed one
+/// stops the batch with its offset kept, so it comes again. Gives how many were handled.
+pub fn telegram_process_updates(
+  data : String,
+  bot_key : String,
+  updates : Array[base_codec::Json],
+  mem : TgOffsetMem,
+  handle : (base_codec::Json) -> Result[Unit, String],
+) -> Result[Int, String] {
+  let mut handled = 0
+  for update in updates {
+    match handle(update) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match tg_update_id(update) {
+      Some(id) => {
+        let next = id + 1L
+        mem.at = match mem.at { Some(m) if m > next => Some(m); _ => Some(next) }
+        mem.unwritten = !telegram_state_set_offset(data, bot_key, next)
+      }
+      None => ()
+    }
+    handled = handled + 1
+  }
+  Ok(handled)
+}
+
+/// The Telegram users the connect admits, read afresh from config.json for each update (fail closed: none when the
+/// connect is gone, changed under this worker, or the file cannot be read).
+fn tg_binding_users(w : World, data : String, cfg : LiveConnectConfig, expected_fp : String) -> Option[Array[String]] {
+  if data.trim() == "" { return Some(cfg.telegram_users) }
+  for cur in read_connects_config(w, data) {
+    if cur.id == cfg.id {
+      if connect_worker_fingerprint(data, cur) != expected_fp { return None }
+      return Some(cur.telegram_users)
+    }
+  }
+  None
+}
+
+fn tg_files_json(files : Array[station_connects::InboundFile]) -> String {
+  let out : Array[base_codec::Json] = []
+  for f in files {
+    let fields : Array[(String, base_codec::Json)] = [
+      ("id", base_codec::json_str(f.id)),
+      ("name", base_codec::json_str(f.name)),
+      ("size", base_codec::json_int64(f.size)),
+    ]
+    match f.url {
+      Some(u) => fields.push(("url", base_codec::json_str(u)))
+      None => fields.push(("url", base_codec::json_null()))
+    }
+    match f.width {
+      Some(n) => fields.push(("width", base_codec::json_int64(n)))
+      None => ()
+    }
+    match f.height {
+      Some(n) => fields.push(("height", base_codec::json_int64(n)))
+      None => ()
+    }
+    out.push(base_codec::json_obj(fields))
+  }
+  if out.length() == 0 { "" } else { base_codec::json_stringify(base_codec::json_arr(out)) }
+}
+
+fn tg_event(
+  cfg : LiveConnectConfig,
+  kind : String,
+  channel : String,
+  thread_ts : String,
+  ts : String,
+  author : String,
+  text : String,
+  mention : Bool,
+  files_json : String,
+  quoted : String,
+) -> ConnectInboundEvent {
+  ConnectInboundEvent::{
+    kind: kind,
+    connect_id: cfg.id,
+    workspace: cfg.workspace,
+    surface: "telegram:" + cfg.id,
+    channel: channel,
+    thread_ts: thread_ts,
+    message_ts: ts,
+    author: author,
+    text: text,
+    attachments: None,
+    is_mention: mention,
+    bind_runtime: cfg.bind_runtime,
+    bind_profile: cfg.bind_profile,
+    explicit_runtime: "",
+    explicit_model: "",
+    ack: None,
+    files_json: files_json,
+    quoted: quoted,
+    // (a bot's message is never taken: station_connects `tg_parse_update` drops it)
+    from_bot: false,
+  }
+}
+
+struct TgRun {
+  /// One entry per wrong pairing code, by Telegram user id.
+  mut misses : Array[String]
+}
+
+fn TgRun::miss_count(self : TgRun, user : String) -> Int {
+  let mut n = 0
+  for m in self.misses {
+    if m == user { n = n + 1 }
+  }
+  n
+}
+
+fn TgRun::forget(self : TgRun, user : String) -> Unit {
+  let next : Array[String] = []
+  for m in self.misses {
+    if m != user { next.push(m) }
+  }
+  self.misses = next
+}
+
+fn tg_webhook_url(token : String) -> String {
+  match tg_api(token, "getWebhookInfo", base_codec::json_obj([])) {
+    Ok(info) => match base_codec::json_get(info, "url") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => ""
+    }
+    Err(_) => ""
+  }
+}
+
+/// The station's name as people know it (`mesh/cloud.json`), as a pairing says it.
+fn tg_station_name(data : String) -> String {
+  match host_native::cloud_snapshot(data) {
+    Ok(b) => match base_codec::json_parse(b.raw) {
+      Ok(c) => {
+        let name = tg_text(c, "name")
+        if name != "" { name } else { tg_text(c, "station") }
+      }
+      Err(_) => ""
+    }
+    Err(_) => ""
+  }
+}
+
+fn tg_halt_key(h : station_connects::TgHalt) -> String {
+  match h {
+    BadToken => "station.telegram.badToken"
+    Conflict => "station.telegram.conflict"
+    Webhook => "station.telegram.webhookSet"
+  }
+}
+
+pub fn run_telegram_worker(
+  w : World,
+  data : String,
+  cfg : LiveConnectConfig,
+  handle : ConnectsHandle,
+  inbound : Channel[ConnectInboundEvent],
+  on_change : Channel[Bool],
+  stop : host_runtime::CancelToken,
+) -> Unit {
+  let token = cfg.telegram_bot_token
+  let bot_key = telegram_state_key(cfg.workspace, cfg.telegram_bot_id, cfg.id)
+  let expected_fp = connect_worker_fingerprint(data, cfg)
+  let is_current = fn() -> Bool {
+    !host_runtime::cancelled(stop) && tg_binding_users(w, data, cfg, expected_fp).is_some()
+  }
+  let run = TgRun::{ misses: [] }
+  let status = fn(ev : SocketEvent) -> Unit {
+    if is_current() {
+      let _ = handle.apply_socket_event(cfg.id, ev)
+      let _ = on_change.send(true)
+    }
+  }
+  // The sessions actor's answer: whether the event was durably taken (for a pairing: whether the code paired).
+  let deliver = fn(ev : ConnectInboundEvent) -> Bool {
+    if !is_current() { return false }
+    let ack_ch : Channel[Bool] = Channel::new(INBOUND_ACK_ROOM)
+    let stamped = ConnectInboundEvent::{
+      kind: ev.kind,
+      connect_id: ev.connect_id,
+      workspace: ev.workspace,
+      surface: ev.surface,
+      channel: ev.channel,
+      thread_ts: ev.thread_ts,
+      message_ts: ev.message_ts,
+      author: ev.author,
+      text: ev.text,
+      attachments: ev.attachments,
+      is_mention: ev.is_mention,
+      bind_runtime: ev.bind_runtime,
+      bind_profile: ev.bind_profile,
+      explicit_runtime: ev.explicit_runtime,
+      explicit_model: ev.explicit_model,
+      ack: Some(ack_ch),
+      files_json: ev.files_json,
+      quoted: ev.quoted,
+      from_bot: ev.from_bot,
+    }
+    if !inbound.send(move stamped) { return false }
+    match ack_ch.recv() {
+      Some(ok) => ok
+      None => false
+    }
+  }
+  let handle_update = fn(update : base_codec::Json) -> Result[Unit, String] {
+    if !is_current() { return Err("telegram connect stopped") }
+    let users = match tg_binding_users(w, data, cfg, expected_fp) {
+      Some(u) => u
+      None => return Err("telegram connect stopped")
+    }
+    match station_connects::tg_parse_update(update, cfg.telegram_bot_id, cfg.telegram_username, users) {
+      Ignore => Ok(())
+      Pair(code, user, chat) => {
+        // A person not paired tries a code: heard only while the connect has a code to guess, and not at all after too
+        // many wrong ones.
+        let mut live = false
+        for p in telegram_pairings(data, hc_wall_ms()) {
+          if p.connect == cfg.id { live = true }
+        }
+        if !live {
+          run.misses = []
+          return Ok(())
+        }
+        if run.miss_count(user.id) >= TG_MAX_MISSES { return Ok(()) }
+        let chat_s = chat.to_string()
+        let ok = match code {
+          Some(c) => deliver(tg_event(cfg, "telegram-pair", station_connects::tg_channel_of(chat_s), station_connects::tg_channel_of(chat_s), "pair:" + user.id, user.id, c, false, "", user.name))
+          None => false
+        }
+        if !is_current() { return Err("telegram connect stopped") }
+        if ok {
+          run.forget(user.id)
+          // (the sessions actor kept the binding and never speaks to Telegram itself: it never waits on the network)
+          let _ = telegram_say(token, chat_s, host_upkeep::config_lang(w, data).tr("station.telegram.paired", [("station", tg_station_name(data))]))
+        } else {
+          run.misses.push(user.id)
+          let _ = telegram_say(token, chat_s, host_upkeep::config_lang(w, data).tr("station.telegram.pairInvalid", []))
+        }
+        Ok(())
+      }
+      Callback(cb) => {
+        // A card's button: said in its thread as the person's message, and the card shows the answer.
+        let words = host_upkeep::config_lang(w, data)
+        let label = match cb.label {
+          Some(l) if cb.admitted => l
+          _ => {
+            telegram_answer_callback(token, cb.id, "")
+            return Ok(())
+          }
+        }
+        let chat_s = cb.chat.to_string()
+        let msg_s = cb.message.to_string()
+        if telegram_was_answered(cfg.id, chat_s, msg_s) {
+          telegram_answer_callback(token, cb.id, words.tr("station.telegram.answeredBefore", []))
+          return Ok(())
+        }
+        // (the person is known before their message is handed over, as for an event: it is named by it)
+        telegram_note_person(data, cfg.id, cb.user.id, cb.user.name, false, hc_wall_ms())
+        telegram_note_handle(cfg.id, cb.user.id, cb.user.handle)
+        handle.people.learn(cfg.id, cb.user.id, cb.user.name)
+        if !deliver(tg_event(cfg, "telegram", cb.channel, cb.thread_ts, "cb-" + cb.id, cb.user.id, label, true, "", "")) {
+          return Err("telegram inbound delivery not durably accepted")
+        }
+        telegram_answered(cfg.id, chat_s, msg_s)
+        let who = match telegram_known_person(data, cfg.id, cb.user.id) {
+          Some(n) if n != "" => n
+          _ => cb.user.name
+        }
+        telegram_answer_callback(token, cb.id, words.tr("station.telegram.sent", []))
+        telegram_clear_keyboard(token, chat_s, msg_s)
+        telegram_edit_text(token, chat_s, msg_s, cb.text + "\n\n" + words.tr("station.telegram.answeredBy", [("name", who), ("answer", label)]), false)
+        Ok(())
+      }
+      Event(ev, user, title) => {
+        telegram_note_person(data, cfg.id, user.id, user.name, true, hc_wall_ms())
+        telegram_note_handle(cfg.id, user.id, user.handle)
+        handle.people.learn(cfg.id, user.id, user.name)
+        match (ev, title) {
+          (Message(m), Some(t)) => telegram_note_channel(data, cfg.id, m.channel, t, hc_wall_ms())
+          _ => ()
+        }
+        let out = match ev {
+          Message(m) => {
+            let quoted = match m.quoted {
+              Some(q) => q
+              None => ""
+            }
+            tg_event(cfg, "telegram", m.channel, m.thread_ts, m.ts, m.user, m.text, m.addressed, tg_files_json(m.files), quoted)
+          }
+          Changed(channel, thread_ts, ts, text) => tg_event(cfg, "telegram-edit", channel, thread_ts, ts, user.id, text, false, "", "")
+        }
+        if !deliver(out) { return Err("telegram inbound delivery not durably accepted") }
+        Ok(())
+      }
+    }
+  }
+  let mem = TgOffsetMem::new()
+  let mut wait_ms = TG_INITIAL_BACKOFF_MS
+  let mut failures = 0
+  let mut batch_failures = 0
+  let mut told_not_kept = false
+  // (the status says the state file cannot be kept)
+  let mut told_unwritable = false
+  let mut connected = false
+  let mut halted = false
+  while is_current() {
+    let cancel_fd = host_runtime::subscribe(stop)
+    let res = tg_get_updates(token, telegram_ask_offset(data, bot_key, mem), cancel_fd)
+    if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
+    // (an answer that comes after a stop is nothing: a 409 for the reader that took over included)
+    if !is_current() { break }
+    match res {
+      Err(err) => {
+        match telegram_poll_step(err, failures + 1) {
+          StepHalt(h) => {
+            let url = match h {
+              Webhook => tg_webhook_url(token)
+              _ => ""
+            }
+            if !is_current() { break }
+            halted = true
+            status(SocketEvent::AuthFailed(host_upkeep::config_lang(w, data).tr(tg_halt_key(h), [("url", url)])))
+            break
+          }
+          StepWait(ms) => {
+            connected = false
+            let told = telegram_told_after_error(TgTold::{ unwritable: told_unwritable, not_kept: told_not_kept }, true)
+            told_unwritable = told.unwritable
+            told_not_kept = told.not_kept
+            let secs = (ms + 999L) / 1000L
+            status(SocketEvent::TransientError(host_upkeep::config_lang(w, data).tr("station.telegram.rateLimited", [("seconds", secs.to_string())])))
+            // timer: wait as Telegram's retry_after says; its Bot API has no push to an outbound client
+            sleep_cancellable(w, stop, ms)
+          }
+          StepBackoff(report) => {
+            failures = failures + 1
+            connected = false
+            let told = telegram_told_after_error(TgTold::{ unwritable: told_unwritable, not_kept: told_not_kept }, report)
+            told_unwritable = told.unwritable
+            told_not_kept = told.not_kept
+            if report {
+              status(SocketEvent::TransientError(err.text()))
+            }
+            // timer: retry after a failure; Telegram's Bot API has no push to an outbound client
+            sleep_cancellable(w, stop, wait_ms)
+            wait_ms = telegram_next_wait(wait_ms)
+          }
+        }
+      }
+      Ok(updates) => {
+        failures = 0
+        // (open as soon as a batch is asked for, unless the station cannot take what it was given: a state file it cannot
+        // keep, or batches that keep failing)
+        if !connected && batch_failures < TG_QUIET_FAILURES && !mem.unwritten {
+          connected = true
+          status(SocketEvent::Opened(cfg.telegram_bot_id))
+        }
+        let taken = telegram_process_updates(data, bot_key, updates, mem, handle_update)
+        match taken {
+          Ok(_) => {
+            batch_failures = 0
+            told_not_kept = false
+            // (the state file cannot be kept: said as the connect's error, the offset held in memory meanwhile; open again once it is)
+            match telegram_batch_status(told_unwritable, mem.unwritten) {
+              Unwritable => if is_current() {
+                connected = false
+                told_unwritable = true
+                status(SocketEvent::TransientError(host_upkeep::config_lang(w, data).tr("station.telegram.stateUnwritable", [])))
+              }
+              Writable => if is_current() {
+                connected = true
+                told_unwritable = false
+                status(SocketEvent::Opened(cfg.telegram_bot_id))
+              }
+              Same => if !connected && !mem.unwritten && is_current() {
+                connected = true
+                status(SocketEvent::Opened(cfg.telegram_bot_id))
+              }
+            }
+            wait_ms = TG_INITIAL_BACKOFF_MS
+          }
+          Err(_) => {
+            if !is_current() { break }
+            batch_failures = batch_failures + 1
+            if telegram_not_kept(batch_failures, told_not_kept) {
+              connected = false
+              told_not_kept = true
+              status(SocketEvent::TransientError(host_upkeep::config_lang(w, data).tr("station.telegram.notKept", [])))
+            }
+            // timer: retry after a failure; Telegram's Bot API has no push to an outbound client
+            sleep_cancellable(w, stop, wait_ms)
+            wait_ms = telegram_next_wait(wait_ms)
+          }
+        }
+      }
+    }
+  }
+  if !halted && tg_binding_users(w, data, cfg, expected_fp).is_some() {
+    let _ = handle.apply_socket_event(cfg.id, SocketEvent::Closed("disconnected"))
+    let _ = on_change.send(true)
+  }
+}

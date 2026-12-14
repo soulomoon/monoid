@@ -1,4 +1,4 @@
-// Every file a deployed part is built from deploys it: for cloud's api, the station and the beta apps' core, the files
+// Every file a deployed part is built from deploys it: for cloud's api and the station, the files
 // their bundles take in (esbuild's metafile, npm's packages aside: package.json and the lockfiles say those), each asked
 // of scripts/plan.sh on its own. A file the plan does not name for a part that is built from it is a change that part
 // never gets (rules/js deployed nothing until 2026-11-05: #3935's and #3983's rules reached no station, cloud or app).
@@ -27,14 +27,7 @@ const parts: Part[] = [
   // cloud's worker (cloud/wrangler.jsonc `main`)
   { name: "cloud's api", entries: ["cloud/src/index.ts"], keys: ["api"] },
   { name: "the station", entries: stationEntries, keys: ["station"] },
-  // the core the beta apps carry (pion/app/scripts/core.sh: its entry and aliases)
-  {
-    name: "the beta apps' core",
-    entries: ["client/hermes-host/core/hermes.ts"],
-    keys: ["android_beta", "mac_beta", "win_beta"],
-    alias: { "@core": resolve(root, "client/core-ts/src"), "@ember": root },
-    conditions: ["hermes"],
-  },
+  // (the beta apps carry the Pion core, pion/client-core, which plan.sh names whole: no TypeScript bundle of theirs)
 ];
 
 async function inputs(p: Part): Promise<string[]> {
@@ -62,7 +55,7 @@ async function inputs(p: Part): Promise<string[]> {
 
 const files = new Map<string, Part[]>();
 for (const p of parts) for (const f of await inputs(p)) files.set(f, [...(files.get(f) ?? []), p]);
-// Native inputs of `station-pion` (pion/station-main, pion/rules/packages, pion/sched's sched_core, shared
+// Native inputs of `station-pion` (pion/station-main, pion/rules/packages, pion/sched's sched_core and sched_plugin, shared
 // pion/station packages, i18n):
 // every non-test, non-doc input must trigger `station=true` in scripts/plan.sh.
 const stationPionPart: Part = { name: "station-pion", entries: [], keys: ["station"] };
@@ -86,7 +79,7 @@ visitTuiPackage("pion/tui/packages/monoid_app");
 const tuiInputs = [
   ...tuiPackages,
   "pion/tui/scripts/build-monoid-tui.sh", "pion/app/TOOLCHAIN", "pion/app/TOOLCHAIN_SEED",
-  "pion/station/scripts/ensure-pionc.sh", "client/hermes-host/core_api.h", "client/hermes-host/apple_collate.h", "pion/app/native/electron_sealed.h",
+  "pion/station/scripts/ensure-pionc.sh", "pion/client-core/packages/core_abi/native/core_api.h", "pion/client-core/packages/core_runtime/native/apple_collate.h", "pion/app/native/electron_sealed.h",
   ...inputsOf("shell-station"), ...inputsOf("shell-apple-station"),
   "scripts/native.ts", "scripts/tui-release.ts", "scripts/release-sign.ts", "scripts/release-put.sh",
   "shared/release-signed.ts", "shared/release-keys.ts",
@@ -114,7 +107,7 @@ for (const line of out.trim().split("\n")) {
 }
 // The agents' rules are built into none of them, and deploy nothing wherever they lie (plan.sh `decide`).
 const rules = execFileSync("git", ["ls-files", "AGENTS.md", "CLAUDE.md", "*/AGENTS.md", "*/CLAUDE.md"], { cwd: root, encoding: "utf8" }).trim().split("\n");
-const all = `PLAN_SOURCE=1; . scripts/plan.sh; range=
+const all = `PLAN_SOURCE=1; GITHUB_EVENT_NAME=workflow_dispatch; . scripts/plan.sh; range=
 while IFS= read -r changed; do decide; echo "$changed parts=\${static[*]-} api=$api relay=$relay station=$station tui=$tui android_beta=$android_beta mac_beta=$mac_beta win_beta=$win_beta windows_natives=$windows_natives check_mac=$check_mac"; done`;
 for (const line of execFileSync("bash", ["-c", all], { cwd: root, input: rules.join("\n") + "\n", encoding: "utf8" }).trim().split("\n")) {
   const [file, ...said] = line.split(" ");

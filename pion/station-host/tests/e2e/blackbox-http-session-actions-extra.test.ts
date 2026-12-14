@@ -71,6 +71,13 @@ test("blackbox HTTP: /sessions/:key/{compact,reassign,retry,settings,warm} & int
     }
     assert.equal((await ask(homeViewer, "POST", "/sessions/dismiss-interrupted", {})).status, 403);
     assert.equal((await ask(homeViewer, "POST", "/sessions/resume-interrupted", {})).status, 403);
+    // (those a restart cut off, all of them: a read-only member reads them as the overview's own, never takes one up)
+    const seen = await ask(homeViewer, "GET", "/interrupted");
+    assert.equal(seen.status, 200, seen.text);
+    assert.deepEqual(seen.json, { count: 0, items: [] });
+    assert.equal((await ask(homeViewer, "POST", "/sessions/resume-interrupted", { keys: [key] })).status, 403);
+    assert.equal((await ask(homeViewer, "POST", "/sessions/dismiss-interrupted", { keys: [key] })).status, 403);
+    assert.deepEqual((await ask(joinedOwner, "GET", "/interrupted")).json, { count: 0, items: [] });
 
     // 2. Cross-workspace isolation: w2 owner gets 404 on w1 session actions.
     for (const act of ["compact", "reassign", "retry", "settings", "warm"]) {

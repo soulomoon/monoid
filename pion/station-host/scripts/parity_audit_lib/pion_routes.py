@@ -40,7 +40,8 @@ MOUNTS: list[dict[str, Any]] = [
         "prefix": "",
         "methods": frozenset({"GET"}),
         "strip": "/admin/api",
-        "evidence": ("pion/station-host/host_sessions/src/member_reads.pion", ['if ask.method != "GET" && !changed { return None }', 'reader_serve::route_read("/admin/api" + path']),
+        "evidence": ("pion/station-host/host_sessions/src/members.pion", ['_ if ask.method == "GET" || (ask.method == "POST" && path.starts_with("/changed/")) =>', "read_later(owner,ask,LaneAsked::Route(path,query,changed)"]),
+        "chain": [("pion/station-host/host_sessions/src/member_reads.pion", ['reader_serve::route_read("/admin/api" + path'])],
     },
     {
         "fn": "presets_route",
@@ -64,7 +65,8 @@ MOUNTS: list[dict[str, Any]] = [
         "prefix": "",
         "methods": frozenset({"POST"}),
         "strip": "/admin/api",
-        "evidence": ("pion/station-host/host_sessions/src/member_reads.pion", ['let changed = ask.method == "POST" && path.starts_with("/changed/")', 'reader_serve::changed_read("/admin/api" + path']),
+        "evidence": ("pion/station-host/host_sessions/src/members.pion", ['let changed = if ask.method == "POST" { Some(ask.body) } else { None }', "read_later(owner,ask,LaneAsked::Route(path,query,changed)"]),
+        "chain": [("pion/station-host/host_sessions/src/member_reads.pion", ['reader_serve::changed_read("/admin/api" + path'])],
     },
     {
         "fn": "site_signin_member_action",

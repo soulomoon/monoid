@@ -221,7 +221,7 @@ export function timelineOf(runtime: RuntimeKind, record: Json, state: ReadState,
   if (runtime === "claude") claudeTimeline(record, state, out);
   else if (runtime === "dsh") dshTimeline(record, out);
   else if (runtime === "grok") grokTimeline(record, out);
-  else if (runtime === "cursor" || runtime === "devin" || runtime === "hermes" || runtime === "agy" || runtime === "copilot" || runtime === "kiro") cursorTimeline(record, out);
+  else if (runtime === "cursor" || runtime === "devin" || runtime === "hermes" || runtime === "agy" || runtime === "copilot" || runtime === "kiro" || runtime === "fx" || runtime === "acp") cursorTimeline(record, out);
   else codexTimeline(record, state, out);
 }
 

@@ -1,0 +1,129 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "station_replica"
+
+// The deletion watermark and the latest complete head in that generation.
+struct PeerDeletion {
+  to : Int64
+  head : station_replica::Head
+}
+
+fn Copies::remember_removal_bases(self : Copies) -> Unit {
+  let remember = fn(ws : String) -> Unit {
+    if self.of.contains(ws) && !self.removal_bases.contains(ws) {
+      self.removal_bases.set(ws, match self.heads.get(ws) { Some(h) => Some((h.gen, h.to)); None => None })
+    }
+  }
+  for r in self.removed_sessions {
+    let ws = jstr(r, "ws")
+    remember(if ws == "" { self.home } else { ws })
+  }
+  for r in self.removed_threads {
+    let ws = jstr(r, "ws")
+    if ws == "" { for candidate in self.workspaces { remember(candidate) } }
+    else { remember(ws) }
+  }
+}
+
+// Keep the before-head across export pages and retries. Only a complete export can become a close candidate.
+fn Copies::finish_peer_deletion(self : Copies, ws : String, h : station_replica::Head) -> Unit {
+  if h.workspace != ws || h.origin != self.here || h.partial || !publishable_head(h) { return }
+  let watermark = match self.peer_deletions.get(ws) {
+    Some(d) if d.head.gen == h.gen && h.to >= d.to => d.to
+    _ => { let _ = self.peer_deletions.remove(ws); -1L }
+  }
+  let to = match self.removal_bases.get(ws) {
+    Some(Some((gen, before))) if h.gen == gen && h.to > before => h.to
+    Some(None) => h.to
+    _ => watermark
+  }
+  if to >= 0L { self.peer_deletions.set(ws, PeerDeletion::{ to: to, head: h }) }
+}
+
+// Snapshot the completed export before the S3 drain can change the actor's heads.
+fn Copies::close_peer_jobs(self : Copies, closing : () -> Bool) -> Map[String,Array[String]] {
+  let jobs : Map[String,Array[String]] = Map::new()
+  if !self.known_rosters { return jobs }
+  for ws in self.workspaces {
+    if !closing() { break }
+    let d = match self.peer_deletions.get(ws) { Some(v) => v; None => continue }
+    let h = d.head
+    match self.heads.get(ws) { Some(current) if current.gen == h.gen => (); _ => continue }
+    let mut wire = ""
+    for peer in self.targets(ws) {
+      if !closing() { return jobs }
+      if self.online.get(peer) != Some(true) || self.old.contains(peer) || self.accepts.get(peer) == Some(false) { continue }
+      if let Some(place) = self.keeping.get(ws + "\n" + peer) {
+        if let Some(known) = place.known {
+          if known.gen == h.gen && known.to >= d.to && place.missing == 0 { continue }
+        }
+      }
+      if wire == "" { wire = base_codec::json_stringify(station_replica::head_to_json(h)) }
+      match jobs.get(peer) { Some(heads) => heads.push(wire); None => jobs.set(peer,[wire]) }
+    }
+  }
+  jobs
+}
+
+struct ClosePeerSender {
+  real : String
+  plane : host_mesh::PlaneInbox
+  exports : host_runtime::BoundedChan[ExportAsk]
+  stop : AtomicInt
+  until_us : Int64
+  upload_mbps : Double
+  clock_ms : Option[AtomicInt]
+  traffic : Channel[ClosePeerTraffic]
+}
+
+fn ClosePeerSender::allowed(self : ClosePeerSender) -> Bool {
+  self.stop.load() == COPIES_DRAINING && clock_monotonic_us() < self.until_us
+}
+
+fn Copies::start_close_peers(self : Copies, w : World, workers : Scope, until_us : Int64, traffic : Channel[ClosePeerTraffic]) -> Unit {
+  self.read_backup(w)
+  let sender = ClosePeerSender::{
+    real:self.real, plane:self.plane, exports:self.exports, stop:self.stop, until_us:until_us,
+    upload_mbps:self.backup.upload_mbps, clock_ms:self.clock_ms, traffic:traffic,
+  }
+  let jobs = self.close_peer_jobs(fn() { sender.allowed() })
+  for peer in jobs.keys() {
+    if !sender.allowed() { return }
+    let heads = jobs[peer].copy()
+    spawn(workers,fn() -> Unit {
+      close_peer_heads(sender.real,peer,move heads,fn() { sender.allowed() },
+        fn(ws,p,r,b) { sender.ask(w,ws,p,r,b) },
+        fn(hashes) { export_sources(sender.exports,fn() { !sender.allowed() },hashes,until_us=until_us) },
+      )
+    })
+  }
+}
+
+fn close_peer_heads(
+  real : String, peer : String, heads : Array[String], closing : () -> Bool,
+  ask : (String, String, base_codec::Json, Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed],
+  sources : (Array[String]) -> Result[Map[String,String],String],
+) -> Unit {
+  for wire in heads {
+    if !closing() { return }
+    let h = match base_codec::json_parse(wire) {
+      Ok(value) => match station_replica::as_head(value) { Some(head) => head; None => continue }
+      Err(_) => continue
+    }
+    // Start with fresh holdings. Normal catch-up handles ahead heads and failed transfers on restart.
+    let request = fn(r : base_codec::Json, bytes : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+      if !closing() { return Err(Failed::{why:"station stopping",unreached:true}) }
+      ask(h.workspace, peer, r, bytes)
+    }
+    let load = fn(hashes : Array[String]) -> Result[Map[String,String],String] {
+      if !closing() { return Err("station stopping") }
+      sources(hashes)
+    }
+    match level_place_with(real,h.workspace,h,None,load,fn(_,_) { () },request,
+      fn(head) { own_transcripts(real,head) },include_transcripts=false,allow_encoding_fallback=false) {
+      Err(f) if f.why.contains("not accepting copies") || f.why.contains("disk is low") || f.why == host_mesh::NOT_LAN_WHY => return
+      _ => ()
+    }
+  }
+}

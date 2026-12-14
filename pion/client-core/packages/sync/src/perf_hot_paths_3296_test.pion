@@ -1,0 +1,246 @@
+// Regression and large-N equivalence tests for Wave 2 PR #19 Pion hot paths:
+// - F28: `ChatOpenSyncState` per-station slot & waiting index (`has_waiting_chat_open`, `drop_stations`, `clear`, `transfers_wait_for_first_values`)
+// - F29: `cc_drive_transfers` O(1) index-backed in-place updates, prepend-new ordering, and `take_drive_transfers` merge
+// - F64: `TurnQueue[T]` FIFO ordering, head-pointer compaction, drain-to-empty reset, `clear`/`each`/`any`, and serial turn queues
+
+import "base_codec"
+import "effect"
+import "protocol"
+
+fn p3296_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("p3296 check failed: " + msg)
+  }
+}
+
+fn p3296_transfer_json(id : String, copied : Int, state : String, created_at : Int) -> base_codec::Json {
+  base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("state", base_codec::json_str(state)),
+    ("copied", base_codec::json_int(copied)),
+    ("total", base_codec::json_int(1000)),
+    ("count", base_codec::json_int(1)),
+    ("files", base_codec::json_int(1)),
+    ("createdAt", base_codec::json_int(created_at)),
+  ])
+}
+
+test "F28: ChatOpenSyncState per-station waiting index tracks open, close, drop_stations, clear, and direct opened mutation" {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+
+  // Populate 20 stations x 10 slots = 200 slots
+  for s in 0..<20 {
+    let st = "ws/st-" + s.to_string()
+    p3296_must(!core.has_waiting_chat_open(st), "initially no waiting on " + st)
+    for th in 1..<11 {
+      let _ = core.chat_open_slot_for(st, th)
+    }
+    p3296_must(core.has_waiting_chat_open(st), "waiting after creating slots on " + st)
+  }
+  p3296_must(core.transfers_wait_for_first_values(), "transfers_wait_for_first_values true while waiting")
+  p3296_must(core.chat_open_sync.slots.length() == 200, "200 slots created")
+
+  // Mark all 10 slots on ws/st-0 opened via mark_slot_opened
+  for th in 1..<11 {
+    let slot = core.chat_open_slot_for("ws/st-0", th)
+    core.chat_open_sync.mark_slot_opened(slot)
+    if th < 10 {
+      p3296_must(core.has_waiting_chat_open("ws/st-0"), "still waiting until last slot opened")
+    }
+  }
+  p3296_must(!core.has_waiting_chat_open("ws/st-0"), "no longer waiting once all slots opened")
+  p3296_must(core.has_waiting_chat_open("ws/st-1"), "other station unaffected")
+
+  // Close all slots on ws/st-1
+  for th in 1..<11 {
+    core.close_chat_open_slot("ws/st-1", th)
+  }
+  p3296_must(!core.has_waiting_chat_open("ws/st-1"), "no waiting after closing all slots on ws/st-1")
+  p3296_must(core.chat_open_sync.slots_by_station.get("ws/st-1").is_none(), "station bucket pruned when empty")
+
+  // Direct mutation fallback (`slot.opened = true`) on ws/st-2 still observed accurately
+  for th in 1..<11 {
+    let slot = core.chat_open_slot_for("ws/st-2", th)
+    slot.opened = true
+  }
+  p3296_must(!core.has_waiting_chat_open("ws/st-2"), "direct slot.opened = true lazily pruned")
+
+  // drop_stations removes only targeted stations
+  core.chat_open_sync.drop_stations(["ws/st-3", "ws/st-4"])
+  p3296_must(!core.has_waiting_chat_open("ws/st-3"), "ws/st-3 dropped")
+  p3296_must(!core.has_waiting_chat_open("ws/st-4"), "ws/st-4 dropped")
+  p3296_must(core.has_waiting_chat_open("ws/st-5"), "ws/st-5 untouched by drop_stations")
+
+  // clear resets all indices
+  core.chat_open_sync.clear()
+  p3296_must(!core.has_waiting_chat_open("ws/st-5"), "ws/st-5 cleared")
+  p3296_must(!core.transfers_wait_for_first_values(), "transfers_wait_for_first_values false after clear")
+  p3296_must(core.chat_open_sync.slots_by_station.length() == 0, "slots_by_station empty after clear")
+  p3296_must(core.chat_open_sync.waiting_by_station.length() == 0, "waiting_by_station empty after clear")
+}
+
+test "F29: put_drive_transfer updates existing transfers in place and prepends new ones across 100+ items" {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+  let st = "ws/s1"
+
+  // Insert 100 transfers t0..t99; each new one prepends at index 0 -> [t99, t98, ..., t0]
+  for i in 0..<100 {
+    core.put_drive_transfer(st, p3296_transfer_json("t" + i.to_string(), 0, "queued", i + 1), true)
+  }
+  let initial = match core.drive_transfers_now(st) {
+    Some(h) => h.transfers
+    None => panic("expected held transfers")
+  }
+  p3296_must(initial.length() == 100, "100 transfers held")
+  p3296_must(transfer_id(initial[0]) == Some("t99"), "newest at head")
+  p3296_must(transfer_id(initial[99]) == Some("t0"), "oldest at tail")
+
+  // Update head (t99), middle (t50), tail (t0) repeatedly in place
+  for step in 1..<51 {
+    core.put_drive_transfer(st, p3296_transfer_json("t99", step * 10, "copying", 100), true)
+    core.put_drive_transfer(st, p3296_transfer_json("t50", step * 5, "copying", 51), true)
+    core.put_drive_transfer(st, p3296_transfer_json("t0", step * 20, "done", 1), true)
+  }
+
+  // Insert a brand-new transfer t100 -> goes to index 0, shifting existing indices by +1
+  core.put_drive_transfer(st, p3296_transfer_json("t100", 1, "walking", 101), true)
+  // Update t50 again after the prepend shift
+  core.put_drive_transfer(st, p3296_transfer_json("t50", 999, "done", 51), true)
+
+  let after = match core.drive_transfers_now(st) {
+    Some(h) => h.transfers
+    None => panic("expected held transfers after updates")
+  }
+  p3296_must(after.length() == 101, "101 transfers held")
+  p3296_must(transfer_id(after[0]) == Some("t100"), "t100 at index 0")
+  p3296_must(transfer_id(after[1]) == Some("t99"), "t99 shifted to index 1")
+  p3296_must(transfer_id(after[50]) == Some("t50"), "t50 shifted to index 50")
+  p3296_must(transfer_id(after[100]) == Some("t0"), "t0 shifted to index 100")
+  let t50_copied = match base_codec::json_get(after[50], "copied") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => -1
+  }
+  let t0_copied = match base_codec::json_get(after[100], "copied") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int()
+    _ => -1
+  }
+  p3296_must(t50_copied == 999, "t50 updated in place after prepend")
+  p3296_must(t0_copied == 1000, "t0 updated in place")
+}
+
+test "F64: TurnQueue preserves FIFO order across 2000 items, compacts head pointer, and resets on empty/clear" {
+  let q : TurnQueue[Int] = TurnQueue::new()
+  p3296_must(q.is_empty() && q.length() == 0, "starts empty")
+  p3296_must(q.pop().is_none(), "pop on empty is None")
+
+  // Interleaved push/pop triggering multiple compactions (head >= 16 && head * 2 >= items.length())
+  let mut next_push = 0
+  let mut next_pop = 0
+  for round in 0..<100 {
+    for _ in 0..<20 {
+      q.push(next_push)
+      next_push += 1
+    }
+    // Pop 18 items per round so queue grows slightly and triggers compaction periodically
+    let to_pop = if round == 99 { q.length() } else { 18 }
+    for _ in 0..<to_pop {
+      match q.pop() {
+        Some(v) => {
+          p3296_must(v == next_pop, "FIFO mismatch: got " + v.to_string() + ", expected " + next_pop.to_string())
+          next_pop += 1
+        }
+        None => panic("unexpected None")
+      }
+    }
+  }
+  p3296_must(next_push == 2000 && next_pop == 2000, "all 2000 items processed")
+  p3296_must(q.is_empty() && q.length() == 0 && q.head == 0 && q.items.length() == 0, "empty queue resets backing storage")
+
+  // Test each, any, and clear with non-zero head
+  for i in 0..<10 {
+    q.push(i)
+  }
+  p3296_must(q.pop() == Some(0), "pop 0")
+  p3296_must(q.pop() == Some(1), "pop 1")
+  p3296_must(q.length() == 8, "length 8 after 2 pops")
+  p3296_must(!q.any(fn(x) { x == 0 || x == 1 }), "any skips popped head items")
+  p3296_must(q.any(fn(x) { x == 9 }), "any finds live tail item")
+  let seen : Array[Int] = []
+  q.each(fn(x) { seen.push(x) })
+  p3296_must(seen.length() == 8 && seen[0] == 2 && seen[7] == 9, "each iterates only live slice")
+  q.clear()
+  p3296_must(q.is_empty() && q.head == 0 && q.items.length() == 0, "clear resets head and items")
+
+  // A slot taken is emptied at once, before any compaction or drain
+  for i in 0..<5 {
+    q.push(i)
+  }
+  p3296_must(q.pop() == Some(0), "pop first of 5")
+  p3296_must(q.head == 1 && q.items.length() == 5, "no compaction or drain after one pop")
+  p3296_must(q.items[0].is_none(), "taken slot no longer holds its item")
+  for i in 1..<5 {
+    p3296_must(q.pop() == Some(i), "rest in order: " + i.to_string())
+  }
+  p3296_must(q.is_empty() && q.items.length() == 0, "drained")
+}
+
+test "F64: serial turn queues (pw_turn, vault_turn_k, vault_disk_turn_k) execute large bursts strictly in FIFO order" {
+  let rt = effect::Runtime::new()
+  let core = ops_core(rt, SimAccountDb::new(rt), HeldStation::new())
+
+  let pw_order : Array[Int] = []
+  let pw_ends : Array[() -> Unit] = []
+  for i in 0..<64 {
+    let idx = i
+    core.pw_turn(fn(end : () -> Unit) -> Unit {
+      pw_order.push(idx)
+      pw_ends.push(end)
+    })
+  }
+  p3296_must(pw_order.length() == 1 && pw_order[0] == 0, "only first pw_turn starts immediately")
+  let mut cur = 0
+  while cur < pw_ends.length() {
+    (pw_ends[cur])()
+    cur += 1
+  }
+  p3296_must(pw_order.length() == 64 && pw_order[63] == 63, "all 64 pw_turn items ran in order")
+  p3296_must(!core.passwords.busy && core.passwords.turns.is_empty(), "pw_turn idle after drain")
+
+  let vt_order : Array[Int] = []
+  let vt_ends : Array[() -> Unit] = []
+  for i in 0..<64 {
+    let idx = i
+    core.vault_turn_k("slot-a", fn(end : () -> Unit) -> Unit {
+      vt_order.push(idx)
+      vt_ends.push(end)
+    }, fn() -> Unit { () })
+  }
+  p3296_must(vt_order.length() == 1 && vt_order[0] == 0, "only first vault_turn_k starts immediately")
+  cur = 0
+  while cur < vt_ends.length() {
+    (vt_ends[cur])()
+    cur += 1
+  }
+  p3296_must(vt_order.length() == 64 && vt_order[63] == 63, "all 64 vault_turn_k items ran in order")
+  p3296_must(core.vault.turns.length() == 0, "vault.turns slot removed after drain")
+
+  let dt_order : Array[Int] = []
+  let dt_ends : Array[() -> Unit] = []
+  for i in 0..<64 {
+    let idx = i
+    core.vault_disk_turn_k("disk-a", fn(end : () -> Unit) -> Unit {
+      dt_order.push(idx)
+      dt_ends.push(end)
+    })
+  }
+  p3296_must(dt_order.length() == 1 && dt_order[0] == 0, "only first vault_disk_turn_k starts immediately")
+  cur = 0
+  while cur < dt_ends.length() {
+    (dt_ends[cur])()
+    cur += 1
+  }
+  p3296_must(dt_order.length() == 64 && dt_order[63] == 63, "all 64 vault_disk_turn_k items ran in order")
+  p3296_must(core.vault.disk_turns.length() == 0, "vault.disk_turns slot removed after drain")
+}

@@ -13,7 +13,7 @@ import { Data, dbName } from "../src/data.ts";
 import { CoreError } from "../src/error.ts";
 import { AccountDb } from "../src/db/account.ts";
 import { KEPT } from "../src/db/kept.ts";
-import { CHAT_MADE } from "../src/db/schema.ts";
+import { CHAT_MADE, migrate, VERSION, versionOf } from "../src/db/schema.ts";
 import { HostError, SqlError, type Sql, type SqlRow, type SqlValue } from "../src/host.ts";
 import { NodeSql } from "../src/hosts/node-sql.ts";
 import { Signer } from "../src/lock.ts";
@@ -416,6 +416,166 @@ test("B1: Signer.load coalesces legacy plain-file cleanup and retries after stor
   await run(Signer.load(host));
   await host.settle();
   assert.equal(deleteCalls, 2, "succeeded legacy cleanup must not repeat");
+});
+
+// Count transaction statements, not the BEGIN in each trigger definition. Check SQLite's actual
+// transaction state too: counting commits alone misses DDL run in autocommit mode.
+function opening(t: import("node:test").TestContext) {
+  const raw = new DatabaseSync(":memory:");
+  const outside: string[] = [];
+  const forks: boolean[] = [];
+  const sql = new class extends CountingSql {
+    before: (statement: string) => void = () => {};
+    override exec(q: string): void {
+      if (!raw.isTransaction && /\b(CREATE|ALTER|DROP|INSERT|REPLACE|UPDATE|DELETE|user_version)\b/i.test(q)) outside.push(q);
+      this.before(q);
+      super.exec(q);
+    }
+    override run(q: string, params?: readonly SqlValue[]): number {
+      if (!raw.isTransaction) outside.push(q);
+      this.before(q);
+      return super.run(q, params);
+    }
+  }(new NodeSql(raw, true));
+  const runner = new class extends Runner {
+    override fork<A, E>(effect: Effect.Effect<A, E>, scoped = this.root) {
+      forks.push(raw.isTransaction);
+      return super.fork(effect, scoped);
+    }
+  }(new FakeHost().time.clock);
+  t.after(() => {
+    runner.shutdown();
+    raw.close();
+  });
+  const open = () => new AccountDb("s1", "account-s1", sql, runner, chatDerive);
+  const schema = () => [
+    sql.inner.all("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name"),
+    sql.inner.all("SELECT key, value FROM meta ORDER BY key"),
+    versionOf(sql.inner),
+  ];
+  return { raw, sql, outside, forks, open, schema };
+}
+
+test("B1: fresh account commits once before starting the writer", (t) => {
+  const fresh = opening(t);
+  const { sql, raw, outside, forks, open } = fresh;
+  open().close();
+  assert.deepEqual({
+    begin: sql.execs.filter(q => /^BEGIN IMMEDIATE$/i.test(q.trim())).length,
+    commit: sql.execs.filter(q => /^COMMIT$/i.test(q.trim())).length,
+    outside: outside.length,
+  }, { begin: 1, commit: 1, outside: 0 });
+  assert.equal(raw.isTransaction, false);
+  assert.deepEqual(forks, [false]);
+
+  const separate = opening(t);
+  assert.equal(migrate(separate.sql), true);
+  assert.equal(separate.sql.beginImmediates(), VERSION);
+  separate.sql.reset();
+  separate.open().close();
+  assert.deepEqual(fresh.schema(), separate.schema());
+  const probe = "SELECT 1 FROM sqlite_master LIMIT 1";
+  assert.equal(sql.reads.filter(q => q === probe).length, 1);
+  assert.deepEqual(sql.reads.filter(q => q !== probe), separate.sql.reads);
+  sql.reset();
+  open().close();
+  assert.deepEqual(sql.ddlOrWrites(), []);
+  assert.ok(!sql.reads.includes(probe));
+});
+
+test("B1: a version-zero database with an object and a future database keep their open paths", (t) => {
+  const { raw, sql, open } = opening(t);
+  raw.exec("CREATE VIEW existing AS SELECT 1");
+  open().close();
+  assert.ok(sql.beginImmediates() > VERSION);
+  assert.ok(!sql.execs.some(q => /^SAVEPOINT/i.test(q)));
+  assert.equal(versionOf(sql), VERSION);
+  raw.exec(`PRAGMA user_version = ${VERSION + 1}`);
+  sql.reset();
+  const future = open();
+  assert.equal(future.readOnly, true);
+  future.close();
+  assert.deepEqual(sql.ddlOrWrites(), []);
+  assert.equal(versionOf(sql), VERSION + 1);
+});
+
+test("B1: a failed optional install rolls back only its own table and triggers", (t) => {
+  const { sql, open, outside } = opening(t);
+  sql.before = q => {
+    if (q.startsWith("CREATE TRIGGER entry_thing_set ")) throw new SqlError("no room", "full");
+  };
+  open().close();
+  assert.ok(sql.execs.some(q => q.startsWith("CREATE TRIGGER entry_thing_put ")));
+  assert.deepEqual(sql.all("SELECT name FROM sqlite_master WHERE name LIKE 'entry_thing%'"), []);
+  assert.deepEqual(sql.all("SELECT value FROM meta WHERE key = 'account'"), [["s1"]]);
+  assert.equal(sql.all("SELECT 1 FROM sqlite_master WHERE name = 'log_bytes'").length, 1);
+  assert.deepEqual(outside, []);
+  sql.before = () => {};
+  open().close();
+  assert.equal(sql.all("SELECT 1 FROM sqlite_master WHERE name = 'entry_thing_set'").length, 1);
+});
+
+test("B1: an optional statement failing outside a schema step keeps the creation going", (t) => {
+  const { sql, raw, forks, open, outside } = opening(t);
+  let refused = 0;
+  sql.before = q => {
+    if (!q.startsWith("PRAGMA journal_size_limit")) return;
+    refused++;
+    assert.equal(raw.isTransaction, true);
+    throw new SqlError("not supported", "other");
+  };
+  open().close();
+  assert.equal(refused, 1);
+  assert.deepEqual({
+    begin: sql.execs.filter(q => /^BEGIN IMMEDIATE$/i.test(q.trim())).length,
+    commit: sql.execs.filter(q => /^COMMIT$/i.test(q.trim())).length,
+  }, { begin: 1, commit: 1 });
+  assert.deepEqual(outside, []);
+  assert.equal(raw.isTransaction, false);
+  assert.deepEqual(forks, [false]);
+  assert.equal(versionOf(sql), VERSION);
+  assert.deepEqual(sql.all("SELECT value FROM meta WHERE key = 'account'"), [["s1"]]);
+  assert.equal(sql.all("SELECT 1 FROM sqlite_master WHERE name = 'log_bytes'").length, 1);
+});
+
+test("B1: failed creation leaves no schema or writer, even if SQLite already rolled back", (t) => {
+  for (const [at, abort] of [
+    ["CREATE TABLE IF NOT EXISTS letter ", false],
+    ["COMMIT", false],
+    ["CREATE TRIGGER entry_thing_set ", true],
+    ["CREATE TABLE IF NOT EXISTS moved ", true],
+    ["CREATE TABLE IF NOT EXISTS log_bytes ", true],
+  ] as const) {
+    const { sql, raw, forks, open, outside } = opening(t);
+    const failure = new SqlError(at, "full");
+    sql.before = q => {
+      if (!q.includes(at)) return;
+      if (abort) {
+        // Force SQLite itself to discard the whole transaction, as it can on SQLITE_FULL.
+        assert.throws(() => raw.exec("INSERT OR ROLLBACK INTO meta VALUES ('account','duplicate')"), /UNIQUE/);
+      }
+      throw failure;
+    };
+    assert.throws(open, e => e === failure, at);
+    assert.equal(raw.isTransaction, false);
+    assert.deepEqual(forks, []);
+    assert.deepEqual(outside, []);
+    assert.equal(versionOf(sql), 0);
+    assert.deepEqual(sql.all("SELECT name FROM sqlite_master"), []);
+    sql.before = () => {};
+    open().close();
+    assert.deepEqual(forks, [false]);
+  }
+});
+
+test("B1: a failed BEGIN leaves the caller's transaction open", (t) => {
+  const { raw, sql, open } = opening(t);
+  raw.exec("BEGIN IMMEDIATE");
+  assert.throws(open, /within a transaction/);
+  assert.equal(raw.isTransaction, true);
+  assert.throws(() => migrate(sql), /within a transaction/);
+  assert.equal(raw.isTransaction, true);
+  raw.exec("ROLLBACK");
 });
 
 test("B1: steady-state AccountDb cold open performs zero write transactions while initializing all state and repairing downgrade mutations", async () => {
@@ -5979,5 +6139,88 @@ test("R2-E1: post-outbox chat.send interrupt or deliver cancelled/auth_stale emi
     const res = await Effect.runPromise(Deferred.await(ack));
     assert.equal(res.error?.code, "cancelled", `pre-outbox close interrupt must still emit cancelled, got: ${JSON.stringify(res)}`);
     assert.deepEqual(core.inner.data.db("s2")!.locals("outbox"), [], "no outbox row written before close");
+  }
+});
+
+test("an AccountDb's open times each of its steps (core.start's stillfail.ensure.<step>)", () => {
+  const sql = new NodeSql(new DatabaseSync(":memory:"), true);
+  const runner = new Runner(new FakeHost().time.clock);
+  let at = 0;
+  const db = new AccountDb("s1", "account-s1", sql, runner, chatDerive, () => (at += 1));
+  const steps = ["migrate", "readSchemaSnapshot", "ensureLetters", "ensureLogNumbersOnOpen", "ensureThreadUnreadOnOpen", "openMoved", "openSharedSidecar", "openSaid", "openParts", "openDetail", "kept.open", "ensureChatFind", "ensureChatColumns", "slack.open", "openEvicted", "openLogBytes", "openMediaTables"];
+  assert.deepEqual(Object.keys(db.openSteps).sort(), [...steps].sort());
+  for (const step of steps) assert.equal(db.openSteps[step], 1, step);
+  // (none timed where no clock is given)
+  assert.deepEqual(new AccountDb("s1", "account-s1", sql, runner, chatDerive).openSteps, {});
+  db.close();
+  runner.shutdown();
+});
+
+test("read-only AccountDb falls back to FIRST when thread_unread exists but chat_recent is missing", () => {
+  const raw = new DatabaseSync(":memory:");
+  const counted = new CountingSql(new NodeSql(raw, true));
+  const runner = new Runner(new FakeHost().time.clock);
+  try {
+    const seed = new AccountDb("s1", "account-s1", counted, runner, chatDerive);
+    counted.run("INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, json) VALUES ('w/a', 1, 1, 3, 0, 1, 10, 10, '{}')");
+    counted.run("INSERT INTO chat (station, id, archived, ord, thread, pinned_at, json) VALUES ('w/a', 'c1', 0, 0, 1, 5, '{\"id\":\"c1\",\"thread\":1}')");
+    seed.close();
+
+    const recentSql = String(counted.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'chat_recent'")[0]![0]);
+    counted.exec("DROP INDEX chat_recent");
+    counted.exec("PRAGMA user_version = 9999");
+
+    const roMissing = new AccountDb("s1", "account-s1", counted, runner, chatDerive);
+    assert.equal(roMissing.readOnly, true);
+    counted.reset();
+    assert.deepEqual(roMissing.threadsBehind("w/a", 20), [1]);
+    assert.ok(counted.reads.length > 0 && counted.reads.every((q) => !q.includes("sqlite_autoindex_thread_1")), "read-only open without chat_recent must read FIRST");
+    roMissing.close();
+
+    counted.exec(recentSql);
+    const roBoth = new AccountDb("s1", "account-s1", counted, runner, chatDerive);
+    assert.equal(roBoth.readOnly, true);
+    counted.reset();
+    assert.deepEqual(roBoth.threadsBehind("w/a", 20), [1]);
+    assert.ok(counted.reads.some((q) => q.includes("sqlite_autoindex_thread_1")), "read-only open with both indexes reads FIRST_FOUND");
+    roBoth.close();
+  } finally {
+    runner.shutdown();
+    raw.close();
+  }
+});
+
+test("non-empty thread defers thread_unread to index:thread_unread and switches from FIRST to FIRST_FOUND", () => {
+  const raw = new DatabaseSync(":memory:");
+  const counted = new CountingSql(new NodeSql(raw, true));
+  const runner = new Runner(new FakeHost().time.clock);
+  try {
+    const seed = new AccountDb("s1", "account-s1", counted, runner, chatDerive);
+    counted.run("INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, json) VALUES ('w/a', 1, 1, 3, 0, 1, 10, 10, '{}')");
+    counted.run("INSERT INTO chat (station, id, archived, ord, thread, pinned_at, json) VALUES ('w/a', 'c1', 0, 0, 1, 5, '{\"id\":\"c1\",\"thread\":1}')");
+    seed.close();
+
+    counted.exec("DROP INDEX thread_unread");
+    const db = new AccountDb("s1", "account-s1", counted, runner, chatDerive);
+    assert.equal(db.readOnly, false);
+    assert.equal(counted.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'thread_unread'").length, 0, "non-empty thread defers thread_unread on open");
+
+    counted.reset();
+    assert.deepEqual(db.threadsBehind("w/a", 20), [1]);
+    assert.ok(counted.reads.length > 0 && counted.reads.every((q) => !q.includes("sqlite_autoindex_thread_1")), "reads FIRST before index:thread_unread");
+
+    const task = db.maintTasks().find((t) => t.name === "index:thread_unread");
+    assert.ok(task !== undefined, "index:thread_unread queued in maintTasks");
+    const stepped = task.step(db.maintCtx(1, null));
+    assert.deepEqual(stepped, { more: false });
+    assert.equal(counted.all("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'thread_unread'").length, 1, "thread_unread created by maint task");
+
+    counted.reset();
+    assert.deepEqual(db.threadsBehind("w/a", 20), [1]);
+    assert.ok(counted.reads.some((q) => q.includes("sqlite_autoindex_thread_1")), "switches to FIRST_FOUND after index:thread_unread");
+    db.close();
+  } finally {
+    runner.shutdown();
+    raw.close();
   }
 });

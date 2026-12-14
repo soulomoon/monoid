@@ -1,4 +1,7 @@
-// Shared background refresh turns for the router-owned heavy views.
+// Shared background refresh turns for the router-owned heavy views: a burst of changes settles for
+// `VIEW_COALESCE_MS`, then each key it staged is made again and sent in a task of its own (`effect::pause_k` between
+// them), so the core's host takes the app's messages between two keys (`core_runtime`'s `drain.pion`: `tick_while`,
+// `run_ready_while` asking `app_waits` after each task, and a message's own run leaving them, `run_ready_from`).
 
 import "base_codec"
 import "effect"
@@ -8,11 +11,45 @@ let VIEW_COALESCE_MS : Int = 50
 let VIEW_IDLE_MS : Int = 60000
 
 struct ViewRefresh {
+  /// The keys a burst staged while it settles, by the `authGen` / `vaultGen` they were staged under, in `order`.
   mut pending : Map[String, (Int64, Int64)]
   mut order : Array[String]
+  /// The burst's settling (`VIEW_COALESCE_MS`).
   mut wake : Option[effect::Fiber[Unit]]
+  /// The keys settled bursts left to make, one a step, from `head`, each under the generations it waits by in `waits`
+  /// (a key staged again while it waits is made once, as it stands at its turn).
+  mut keys : Array[String]
+  mut head : Int
+  waits : Map[String, (Int64, Int64)]
+  /// The fiber making them (none between rounds), the account they are of, and which round this is (a step of a round
+  /// let go of does nothing more).
+  mut making : Option[effect::Fiber[Unit]]
+  mut epoch : Int64
+  mut round : Int
+  /// What the round's steps spent, the waits between them aside (`core.flush`).
+  mut spent : ViewRoundSpent
   idle_profiles : Map[String, effect::Fiber[Unit]]
   reports : ViewFlushReports
+}
+
+/// What a round of heavy views spent in its own steps (the time between them, the app's messages and other tasks,
+/// not counted).
+struct ViewRoundSpent {
+  timing : protocol::RefreshTiming
+  mut elapsed : Int64
+  mut shape : Int64
+  mut send : Int64
+  mut pick_make : Int64
+}
+
+fn ViewRoundSpent::new(now : () -> Int64) -> ViewRoundSpent {
+  ViewRoundSpent::{
+    timing: protocol::RefreshTiming::{ now, compute: 0L, diff: 0L, topics: 0, slowest: "", slowest_ms: 0L },
+    elapsed: 0L,
+    shape: 0L,
+    send: 0L,
+    pick_make: 0L,
+  }
 }
 
 struct ViewFlushSample {
@@ -26,6 +63,8 @@ struct ViewFlushSample {
   send : Int64
   chats_rows : Int64
   pick_make : Int64
+  /// Its own parts besides (`stillfail.ms.<part>`, ms): a chat's page made again, by part (`report_chat_update`).
+  parts : Array[(String, Int64)]
 }
 
 struct ViewFlushReports {
@@ -66,11 +105,61 @@ fn ClientCore::report_view_flush(self : ClientCore, report : ViewFlushSample) ->
   if worst.pick_make > 0L {
     attrs.push(("stillfail.ms.pick.make", base_codec::json_int64(worst.pick_make)))
   }
+  for part in worst.parts {
+    attrs.push(("stillfail.ms." + part.0, base_codec::json_int64(part.1)))
+  }
   self.client_span("core.flush", attrs)
   summary.sent_at = Some(now)
   summary.rounds = 0
   summary.elapsed = 0L
   summary.worst = None
+}
+
+/// The parts a chat's page is made again by (`report_chat_update`), in this order.
+let CHAT_UPDATE_PARTS : Array[String] = [
+  "chat.gate", "chat.sync", "chat.entries", "chat.overview", "chat.project", "chat.project.md", "chat.project.reads", "chat.project.agents",
+  "chat.project.people", "chat.project.notices", "chat.project.elsewhere", "chat.draw", "chat.with_opened", "chat.opened",
+  "chat.cards", "chat.share", "chat.agents", "chat.station", "chat.attend", "chat.tabs", "chat.shape", "md.tree_parse",
+  "md.fresh",
+]
+
+/// What the core spent so far on each of `CHAT_UPDATE_PARTS`, µs: taken before a chat's page is made again.
+pub fn ClientCore::chat_update_parts_now(self : ClientCore) -> Array[Int64] {
+  let out : Array[Int64] = []
+  let md = self.md_stores.default_store.work()
+  for part in CHAT_UPDATE_PARTS {
+    if part.starts_with("md.") {
+      let mut us = 0L
+      for w in md {
+        if w.0 == part { us = w.1 }
+      }
+      out.push(us)
+    } else {
+      out.push(self.spent_part_us(part))
+    }
+  }
+  out
+}
+
+/// A chat's page made again for what changed in it (not its opening: `chat.open`), held the core's thread `held_ms`:
+/// said as the views' flush is (`core.flush`, the slowest of a minute, from 50 ms: `store.ts` `#heldFor`), with each
+/// part it took since `from` (`chat_update_parts_now`), `chat.shape` among them.
+pub fn ClientCore::report_chat_update(self : ClientCore, held_ms : Int64, from : Array[Int64]) -> Unit {
+  if held_ms < 50L {
+    return
+  }
+  let now = self.chat_update_parts_now()
+  let parts : Array[(String, Int64)] = []
+  for i in 0..<CHAT_UPDATE_PARTS.length() {
+    let us = if i < from.length() { now[i] - from[i] } else { 0L }
+    if us >= 500L {
+      parts.push((CHAT_UPDATE_PARTS[i], (us + 500L) / 1000L))
+    }
+  }
+  self.report_view_flush(ViewFlushSample::{
+    elapsed: held_ms, compute: held_ms, diff: 0L, topics: 1, slowest: "chat", slowest_ms: held_ms, shape: 0L, send: 0L,
+    chats_rows: 0L, pick_make: 0L, parts,
+  })
 }
 
 /// A refresh reports chat rows separately from the remainder of its compute time.
@@ -95,14 +184,27 @@ pub fn ClientCore::finish_chat_list_work(self : ClientCore, work : Option[ChatLi
   match work {
     Some(w) if w.topics > 0 => self.report_view_flush(ViewFlushSample::{
       elapsed: (w.now)() - w.started, compute: w.compute - w.rows, diff: 0L, topics: w.topics,
-      slowest: "chats", slowest_ms: w.compute, shape: 0L, send: 0L, chats_rows: w.rows, pick_make: 0L,
+      slowest: "chats", slowest_ms: w.compute, shape: 0L, send: 0L, chats_rows: w.rows, pick_make: 0L, parts: [],
     })
     _ => ()
   }
 }
 
 fn ViewRefresh::new() -> ViewRefresh {
-  ViewRefresh::{ pending: Map::new(), order: [], wake: None, idle_profiles: Map::new(), reports: ViewFlushReports::{ sent_at: None, rounds: 0, elapsed: 0L, worst: None } }
+  ViewRefresh::{
+    pending: Map::new(),
+    order: [],
+    wake: None,
+    keys: [],
+    head: 0,
+    waits: Map::new(),
+    making: None,
+    epoch: 0L,
+    round: 0,
+    spent: ViewRoundSpent::new(fn() -> Int64 { 0L }),
+    idle_profiles: Map::new(),
+    reports: ViewFlushReports::{ sent_at: None, rounds: 0, elapsed: 0L, worst: None },
+  }
 }
 
 fn ViewRefresh::clear(self : ViewRefresh) -> Unit {
@@ -114,6 +216,18 @@ fn ViewRefresh::clear(self : ViewRefresh) -> Unit {
   let wake = self.wake
   self.wake = None
   match wake { Some(f) => f.interrupt(); None => () }
+  self.let_go_round()
+}
+
+/// The round being made let go of: none of its keys left made, its fiber stopped where it waits.
+fn ViewRefresh::let_go_round(self : ViewRefresh) -> Unit {
+  self.keys = []
+  self.head = 0
+  self.waits.clear()
+  self.round += 1
+  let making = self.making
+  self.making = None
+  match making { Some(f) => f.interrupt(); None => () }
 }
 
 fn ViewRefresh::cancel_profiles_eviction(self : ViewRefresh, ws : String) -> Unit {
@@ -152,16 +266,26 @@ fn ClientCore::profiles_overview_hidden(self : ClientCore, topic : protocol::Top
 }
 
 /// Stage a background change only if a displayed, router-owned projection observes it. Opening messages still
-/// evaluate on the caller's turn; a pending refresh updates each displayed key once when the burst ends.
-pub fn ClientCore::queue_view_refresh(self : ClientCore, include : (protocol::Topic) -> Bool) -> Unit {
+/// evaluate on the caller's turn; a pending refresh updates each displayed key once when the burst ends, a key a step.
+pub fn ClientCore::queue_view_refresh(
+  self : ClientCore, include : (protocol::Topic) -> Bool,
+  name : Option[String] = None, topic_key : Option[String] = None,
+) -> Unit {
   let queue = self.view_refresh
-  for sub in self.router.active_subs_snapshot() {
-    let t = sub.1
-    if protocol::evaluate_topic_policy(t).lazy_when_idle && include(t) && self.router.stage_refresh(sub.0) {
-      let key = protocol::topic_key(t)
-      if !queue.pending.contains(key) { queue.order.push(key) }
-      queue.pending.set(key, (self.auth.auth_gen_of(t).to_int64(), self.auth.vault_gen_of(t).to_int64()))
+  let staged = fn(t : protocol::Topic, key : String) -> Unit {
+    let gens = (self.auth.auth_gen_of(t).to_int64(), self.auth.vault_gen_of(t).to_int64())
+    // (a key a round waits to make is made as it stands at its turn: once, under the generations now)
+    if queue.waits.contains(key) {
+      queue.waits.set(key, gens)
+      return
     }
+    if !queue.pending.contains(key) { queue.order.push(key) }
+    queue.pending.set(key, gens)
+  }
+  match (topic_key, name) {
+    (Some(key), _) => self.router.stage_lazy_key(key, include, staged)
+    (_, Some(n)) => self.router.stage_lazy_named(n, include, staged)
+    _ => self.router.stage_lazy_where(include, staged)
   }
   if queue.pending.length() == 0 || queue.wake.is_some() { return }
   queue.wake = Some(self.rt.fork_quiet_named("heavy views", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -169,57 +293,139 @@ pub fn ClientCore::queue_view_refresh(self : ClientCore, include : (protocol::To
     effect::sleep_k(VIEW_COALESCE_MS, fn(ex : effect::Exit[Unit]) -> Unit {
       match ex {
         effect::Exit::Succeeded(_) => {
+          let me = queue.wake
           queue.wake = None
-          let pending = queue.pending
-          let order = queue.order
-          queue.pending = Map::new()
-          queue.order = []
-          let start = self.rt.now()
-          let before_pick_make = self.spent_part_ms("pick.make")
-          let timing = protocol::RefreshTiming::{ now: fn() -> Int64 { self.rt.now() }, compute: 0L, diff: 0L, topics: 0, slowest: "", slowest_ms: 0L }
-          let mut shape = 0L
-          let mut send = 0L
-          let outgoing : Map[String, Array[(protocol::Topic, protocol::CoreEvent)]] = Map::new()
-          for entry in self.router.refresh_topics_matching(fn(t : protocol::Topic) -> Bool {
-            let gens = (self.auth.auth_gen_of(t).to_int64(), self.auth.vault_gen_of(t).to_int64())
-            pending.get(protocol::topic_key(t)) == Some(gens)
-          }, timing=Some(timing)) {
-            let key = protocol::topic_key(entry.0)
-            let group = match outgoing.get(key) {
-              Some(entries) => entries
-              None => {
-                let entries : Array[(protocol::Topic, protocol::CoreEvent)] = []
-                outgoing.set(key, entries)
-                entries
-              }
-            }
-            group.push(entry)
+          if self.view_round_take() {
+            // (a round under way takes these after its own: this fiber is done)
+            done(ex)
+            return
           }
-          for key in order {
-            match outgoing.get(key) {
-              Some(entries) => {
-                for entry in entries {
-                  let (topic, event) = entry
-                  let before_shape = self.rt.now()
-                  let (json, bytes) = self.encode_sub_event(topic, event)
-                  let before_send = self.rt.now()
-                  shape += before_send - before_shape
-                  self.emit_wire_out(json, bytes=bytes)
-                  send += self.rt.now() - before_send
-                }
-              }
-              None => ()
-            }
-          }
-          self.report_view_flush(ViewFlushSample::{
-            elapsed: self.rt.now() - start, compute: timing.compute, diff: timing.diff, topics: timing.topics,
-            slowest: timing.slowest, slowest_ms: timing.slowest_ms, shape, send, chats_rows: 0L,
-            pick_make: self.spent_part_ms("pick.make") - before_pick_make,
-          })
+          queue.making = me
+          self.view_round_step(queue.round, done)
         }
-        _ => ()
+        _ => done(ex)
       }
-      done(ex)
     })
   }))
+}
+
+/// The burst settled put after what the round under way waits to make, in its order; whether a round was under way
+/// (its fiber makes them), else one begun for them.
+fn ClientCore::view_round_take(self : ClientCore) -> Bool {
+  let queue = self.view_refresh
+  let pending = queue.pending
+  let order = queue.order
+  queue.pending = Map::new()
+  queue.order = []
+  // (a round of the account before: let go of)
+  if queue.making.is_some() && queue.epoch != self.account_epoch { queue.let_go_round() }
+  let under_way = queue.making.is_some()
+  if under_way {
+    // (what it made let go of, so what it holds is what waits however long bursts keep coming; and what it spent so far
+    // told as a round of its own, so a round that keeps being added to is still told)
+    let left : Array[String] = []
+    for i in queue.head..<queue.keys.length() { left.push(queue.keys[i]) }
+    queue.keys = left
+    queue.head = 0
+    self.view_round_told()
+  } else {
+    queue.keys = []
+    queue.head = 0
+    queue.waits.clear()
+    queue.epoch = self.account_epoch
+  }
+  // (the runtime alone, as cc_core.pion's `drive_kept`: a closure holding `self` kept in what `self` keeps is a cycle)
+  let rt = self.rt
+  queue.spent = ViewRoundSpent::new(fn() -> Int64 { rt.now() })
+  for key in order {
+    match pending.get(key) {
+      Some(gens) => {
+        if !queue.waits.contains(key) { queue.keys.push(key) }
+        queue.waits.set(key, gens)
+      }
+      None => ()
+    }
+  }
+  under_way
+}
+
+/// One step of round `round`: its next key made and sent, then, with more left, the next step a task of its own
+/// (`effect::pause_k`: the app's messages and the tasks before it go first); the round told once all are made.
+fn ClientCore::view_round_step(self : ClientCore, round : Int, done : (effect::Exit[Unit]) -> Unit) -> Unit {
+  let queue = self.view_refresh
+  // (its account moved on: none of what it waits to make is made)
+  if queue.round == round && queue.epoch != self.account_epoch {
+    // (this fiber ends here itself: not interrupted as the round is let go of)
+    queue.making = None
+    queue.let_go_round()
+  }
+  if queue.round != round {
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  if queue.head < queue.keys.length() {
+    let key = queue.keys[queue.head]
+    queue.head += 1
+    match queue.waits.get(key) {
+      Some(gens) => {
+        queue.waits.remove(key)
+        self.view_make_key(key, gens, queue.spent)
+      }
+      None => ()
+    }
+    // (the round let go of as the key was made: a stop, an account switched)
+    if queue.round != round {
+      done(effect::Exit::Succeeded(()))
+      return
+    }
+  }
+  if queue.head < queue.keys.length() {
+    effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Succeeded(_) => self.view_round_step(round, done)
+        _ => done(ex)
+      }
+    })
+    return
+  }
+  queue.keys = []
+  queue.head = 0
+  queue.making = None
+  queue.round += 1
+  self.view_round_told()
+  done(effect::Exit::Succeeded(()))
+}
+
+/// What the round's steps spent since it was last told, told (`core.flush`: its steps' own time, never the waits).
+fn ClientCore::view_round_told(self : ClientCore) -> Unit {
+  let spent = self.view_refresh.spent
+  let timing = spent.timing
+  self.report_view_flush(ViewFlushSample::{
+    elapsed: spent.elapsed, compute: timing.compute, diff: timing.diff, topics: timing.topics,
+    slowest: timing.slowest, slowest_ms: timing.slowest_ms, shape: spent.shape, send: spent.send, chats_rows: 0L,
+    pick_make: spent.pick_make, parts: [],
+  })
+}
+
+/// Heavy view `key` made again where its subscriptions stand now under the generations it was staged by (one under
+/// others is a boundary's, said again by it), each sent its own change; what it spent added to `spent`.
+fn ClientCore::view_make_key(self : ClientCore, key : String, gens : (Int64, Int64), spent : ViewRoundSpent) -> Unit {
+  let start = self.rt.now()
+  let before_pick_make = self.spent_part_ms("pick.make")
+  let made = self.router.refresh_lazy_key(key, fn(t : protocol::Topic) -> Bool {
+    (self.auth.auth_gen_of(t).to_int64(), self.auth.vault_gen_of(t).to_int64()) == gens
+  }, timing=Some(spent.timing))
+  for entry in made {
+    let (topic, event) = entry
+    let before_shape = self.rt.now()
+    let (json, bytes) = self.encode_sub_event(topic, event)
+    let before_send = self.rt.now()
+    spent.shape += before_send - before_shape
+    self.emit_wire_out(json, bytes=bytes)
+    spent.send += self.rt.now() - before_send
+  }
+  // (staged again as it was made: what making it marked fresh is stale, made again once its burst settles)
+  if self.view_refresh.pending.contains(key) { self.router.stale_lazy_key(key) }
+  spent.pick_make += self.spent_part_ms("pick.make") - before_pick_make
+  spent.elapsed += self.rt.now() - start
 }

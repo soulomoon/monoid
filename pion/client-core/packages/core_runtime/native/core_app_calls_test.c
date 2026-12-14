@@ -10,7 +10,7 @@
 //   of them); an answer
 //   to a call made before pion_core_secure_close dropped;
 // - picked.*: answered `unsupported` (no picked file is held on Linux).
-// cc -Wall -Wextra -Werror -I<client/hermes-host> core_app_calls_test.c <invar>/packages/host/native/linux_listen.c -lpthread
+// cc -Wall -Wextra -Werror -I<pion/client-core/packages/core_abi/native> core_app_calls_test.c <invar>/packages/host/native/linux_listen.c -lpthread
 // (add -fsanitize=address,undefined or -fsanitize=thread)
 #define PION_CORE_IN_PION_APP 1
 #include "core_secure_posix.c"
@@ -50,38 +50,45 @@ typedef struct {
   size_t blen;
 } answer_t;
 
+static int decode_answer(uint8_t *f, int64_t n, answer_t *a) {
+  memset(a, 0, sizeof *a);
+  for (int i = 0; i < 8; i++) a->id |= (int64_t)f[i] << (8 * i);
+  a->kind = f[8];
+  uint32_t tn = 0;
+  for (int i = 0; i < 4; i++) tn |= (uint32_t)f[9 + i] << (8 * i);
+  size_t tl = tn < sizeof a->text - 1 ? tn : sizeof a->text - 1;
+  memcpy(a->text, f + 13, tl);
+  a->blen = (size_t)n - 13 - tn;
+  if (a->blen > sizeof a->bytes) a->blen = sizeof a->bytes;
+  memcpy(a->bytes, f + 13 + tn, a->blen);
+  pion_core_secure_free(f, n);
+  return 1;
+}
+
 // The next answer queued (waiting up to 5 s for one to come), 0 when none came.
 static int take(answer_t *a) {
   struct timespec until;
   clock_gettime(CLOCK_REALTIME, &until);
   until.tv_sec += 5;
   for (;;) {
+    // Snapshot `woken` before checking the queue so a `cs_answer` + `mb_core_wake`
+    // racing between `pion_core_secure_take` returning NULL and `pthread_cond_timedwait`
+    // cannot be missed.
+    pthread_mutex_lock(&woke_lock);
+    int before = woken;
+    pthread_mutex_unlock(&woke_lock);
     int64_t n = 0;
     uint8_t *f = (uint8_t *)pion_core_secure_take(&n);
-    if (f) {
-      memset(a, 0, sizeof *a);
-      for (int i = 0; i < 8; i++) a->id |= (int64_t)f[i] << (8 * i);
-      a->kind = f[8];
-      uint32_t tn = 0;
-      for (int i = 0; i < 4; i++) tn |= (uint32_t)f[9 + i] << (8 * i);
-      size_t tl = tn < sizeof a->text - 1 ? tn : sizeof a->text - 1;
-      memcpy(a->text, f + 13, tl);
-      a->blen = (size_t)n - 13 - tn;
-      if (a->blen > sizeof a->bytes) a->blen = sizeof a->bytes;
-      memcpy(a->bytes, f + 13 + tn, a->blen);
-      pion_core_secure_free(f, n);
-      return 1;
-    }
+    if (f) return decode_answer(f, n, a);
     pthread_mutex_lock(&woke_lock);
-    int before = woken, r = 0;
+    int r = 0;
     while (woken == before && r == 0) r = pthread_cond_timedwait(&woke_more, &woke_lock, &until);
     pthread_mutex_unlock(&woke_lock);
     if (r != 0) {
       int64_t m = 0;
       uint8_t *g = (uint8_t *)pion_core_secure_take(&m);
       if (!g) return 0;
-      pion_core_secure_free(g, m);
-      return 0;
+      return decode_answer(g, m, a);
     }
   }
 }

@@ -3,14 +3,14 @@
 // Credentials are stored in `homes/<id>/colab-auth.json` (0600) in a format compatible with
 // `google.oauth2.credentials.Credentials.to_json()` so PR 3 can reuse it directly.
 import { createHash, randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { profileFetch } from "../ops/agent-env.ts";
 import { wall } from "../ops/fibers.ts";
 import { writePrivateSoon } from "../ops/files.ts";
 import { type Lang, tr } from "../ops/i18n.ts";
 import { postForm } from "./console.ts";
-import type { ProfileCheck, ProfileQuota } from "./profiles.ts";
+import type { ProfileCheck, ProfileQuota, QuotaMachine } from "./profiles.ts";
 import { defaultServiceShareRefusal, type ServiceProfileAdapter } from "./services.ts";
 
 export const COLAB_SERVICE_ID = "colab";
@@ -31,6 +31,11 @@ export const COLAB_XSSI_PREFIX = ")]}'\n";
 
 const REFRESH_MARGIN_MS = 60_000;
 const FETCH_TIMEOUT_MS = 20_000;
+/// The machines a quota lists at most, and the bytes read of Colab's list and of the pool's records for them.
+export const COLAB_MACHINES_MOST = 32;
+const ASSIGNMENTS_MOST_BYTES = 256 * 1024;
+const POOL_STATE_MOST_BYTES = 1024 * 1024;
+const VM_RECORD_MOST_BYTES = 64 * 1024;
 
 export type ColabUrls = {
   authUri: string;
@@ -349,11 +354,290 @@ export async function fetchCcuInfo(urls: ColabUrls, accessToken: string): Promis
   };
 }
 
+/// One VM Colab lists for the account (`GET /tun/m/assignments`, the CLI's `list_assignments`). Its
+/// `runtimeProxyInfo` (a live proxy token) is never taken.
+export type ColabAssignment = { endpoint: string; accelerator: string; machineShape: number };
+
+/// At most `most` bytes of a response's body, or null past them.
+async function boundedText(response: Response, most: number): Promise<string | null> {
+  if (response.body === null) return "";
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    total += chunk.byteLength;
+    if (total > most) {
+      await response.body.cancel().catch(() => undefined);
+      return null;
+    }
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/// The account's VMs as Colab lists them; null when the list could not be read (it then says nothing of them).
+export async function fetchColabAssignments(urls: ColabUrls, accessToken: string): Promise<ColabAssignment[] | null> {
+  const base = urls.colabDomain.replace(/\/+$/, "");
+  try {
+    const response = await profileFetch(`${base}/tun/m/assignments?authuser=0`, {
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        accept: "application/json",
+        "x-colab-client-agent": "colab-cli",
+      },
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const text = await boundedText(response, ASSIGNMENTS_MOST_BYTES);
+    if (text === null) return null;
+    const parsed = JSON.parse(stripXssi(text));
+    if (!Array.isArray(parsed?.assignments)) return null;
+    const out: ColabAssignment[] = [];
+    for (const a of parsed.assignments) {
+      if (out.length >= COLAB_MACHINES_MOST) break;
+      if (typeof a?.endpoint !== "string" || a.endpoint === "") continue;
+      out.push({
+        endpoint: a.endpoint,
+        accelerator: typeof a.accelerator === "string" ? a.accelerator : "NONE",
+        machineShape: typeof a.machineShape === "number" ? a.machineShape : 0,
+      });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/// A regular file's text, or null when it is not there, not one, or past `most` bytes.
+async function readSmallFile(path: string, most: number): Promise<string | null> {
+  let fh;
+  try {
+    fh = await open(path, "r");
+  } catch {
+    return null;
+  }
+  try {
+    const st = await fh.stat();
+    if (!st.isFile() || st.size > most) return null;
+    const buf = Buffer.alloc(most + 1);
+    let got = 0;
+    while (got < buf.length) {
+      const { bytesRead } = await fh.read(buf, got, buf.length - got, got);
+      if (bytesRead === 0) break;
+      got += bytesRead;
+    }
+    return got > most ? null : buf.subarray(0, got).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await fh.close().catch(() => undefined);
+  }
+}
+
+/// Names colab-sandbox.mjs gives its VMs (`<gpu>-<hex>`): nothing else is read as a file name under the pool.
+const POOL_VM_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/// Where the station keeps its Colab pool (colab-sandbox.mjs: its CLI venv, synced CLI homes and VM records;
+/// bounded-ephemeral, no authoritative credentials), for the sandboxes (agents/sandbox.ts) and the quota alike.
+export const colabPool = (data: string) => join(data, "colab");
+
+/// The VMs of this station's Colab pool (`pool`: colab-sandbox.mjs's state.json and the CLI's `vms/<vm>.json`, whose
+/// `endpoint` is the name Colab lists) on `account` that `take` takes of their state.json record, by endpoint: at most
+/// COLAB_MACHINES_MOST of the account's looked at, a record left out without an endpoint of its own.
+async function colabPoolRead<T>(pool: string, account: string, take: (v: Record<string, unknown>) => T | undefined): Promise<Map<string, T>> {
+  const out = new Map<string, T>();
+  const raw = await readSmallFile(join(pool, "state.json"), POOL_STATE_MOST_BYTES);
+  if (raw === null) return out;
+  let vms: Record<string, any>;
+  try {
+    const st = JSON.parse(raw);
+    vms = st && typeof st.vms === "object" && !Array.isArray(st.vms) && st.vms !== null ? st.vms : {};
+  } catch {
+    return out;
+  }
+  let read = 0;
+  for (const [vm, v] of Object.entries(vms)) {
+    if (read >= COLAB_MACHINES_MOST) break;
+    if (!POOL_VM_RE.test(vm) || v?.account !== account) continue;
+    read++;
+    const taken = take(v);
+    if (taken === undefined) continue;
+    const record = await readSmallFile(join(pool, "vms", `${vm}.json`), VM_RECORD_MOST_BYTES);
+    if (record === null) continue;
+    let endpoint: unknown;
+    try {
+      endpoint = JSON.parse(record)?.[vm]?.endpoint;
+    } catch {
+      continue;
+    }
+    if (typeof endpoint !== "string" || endpoint === "") continue;
+    out.set(endpoint, taken);
+  }
+  return out;
+}
+
+/// The VMs this station's Colab pool started on `account`, by endpoint: when it started each (one with no time of its
+/// own is left out). Not the chat it is held for: a quota is one answer for every viewer of the profile, in each
+/// workspace it serves, and that chat may be another station's or another workspace's (`colabPoolHeld` says it, to
+/// each viewer apart: `colabQuotaSeen`).
+export function colabPoolVms(pool: string, account: string): Promise<Map<string, number>> {
+  return colabPoolRead(pool, account, (v) => {
+    const started = v.started;
+    return typeof started === "number" && Number.isFinite(started) && started > 0 ? started : undefined;
+  });
+}
+
+/// A pool VM's task as the pool says it: the chat whose task holds it now (colab-sandbox.mjs `acquire`: this station's
+/// session key, or `<station>:<key>` for another station's) and the workspace that chat is of (`ws`, "": the home
+/// one).
+export type ColabHeld = { chat: string; ws: string };
+
+/// The longest chat key a pool record is taken with.
+const HELD_CHAT_MOST = 512;
+
+/// The VMs of this station's Colab pool on `account` a chat's task holds now, by endpoint: a holder process still
+/// running (`alive`), and the chat and its workspace written with it. One taken by a pool from before workspaces were
+/// written with it (no `ws`) says no chat, so no chat is ever told to a workspace that cannot be told apart.
+export function colabPoolHeld(pool: string, account: string, alive: (pid: number) => boolean): Promise<Map<string, ColabHeld>> {
+  return colabPoolRead(pool, account, (v) => {
+    const { holder, chat, ws } = v;
+    if (typeof holder !== "number" || !Number.isSafeInteger(holder) || holder <= 0) return undefined;
+    if (typeof chat !== "string" || chat === "" || chat.length > HELD_CHAT_MOST || typeof ws !== "string" || ws.length > HELD_CHAT_MOST) return undefined;
+    return alive(holder) ? { chat, ws } : undefined;
+  });
+}
+
+/// Another station's chat as the pool names it: `<station>:<key>`, a station by its mesh id.
+const OTHER_STATIONS_CHAT_RE = /^([0-9a-f]{64}):(.+)$/;
+
+/// A quota as a viewer is told it: each of its machines the pool holds for a chat (`held`, by endpoint) says that
+/// chat (`pool.chat`: its session key, and the station it is on where that is not this one) only where the viewer
+/// sees the chat's workspace (`sees`, given its `ws`; "": the home one, null). Every other viewer, and one of another
+/// workspace above all, is told nothing of it: not its key, its station or that a chat holds it. The quota itself is
+/// never written: a new one where a chat is told.
+export function colabQuotaSeen<Q extends { machines?: QuotaMachine[] }>(quota: Q, held: ReadonlyMap<string, ColabHeld> | undefined, sees: (ws: string | null) => boolean): Q {
+  if (held === undefined || held.size === 0 || !Array.isArray(quota.machines)) return quota;
+  let machines: QuotaMachine[] | null = null;
+  quota.machines.forEach((m, i) => {
+    const h = m.pool === undefined ? undefined : held.get(m.id);
+    if (m.pool === undefined || h === undefined || !sees(h.ws === "" ? null : h.ws)) return;
+    const other = OTHER_STATIONS_CHAT_RE.exec(h.chat);
+    const chat = other !== null ? { station: other[1]!, session: other[2]! } : { session: h.chat };
+    (machines ??= [...quota.machines!])[i] = { ...m, pool: { ...m.pool, chat } };
+  });
+  return machines === null ? quota : { ...quota, machines };
+}
+
+/// An active or warm-kept pool VM on this station's Colab pool (`colab-sandbox.mjs` state.json + `vms/<vm>.json`),
+/// keyed by Colab endpoint id. Includes VMs with a live holder process as well as warm keep-alive VMs (`state: "ready"`,
+/// `holder: null`); excludes `starting`, `stopping`, dead non-null holders, and records missing `chat` or `ws`.
+export type ColabPoolEntry = { id: string; gpu: string | null; startedAt: number; chat: string; ws: string };
+
+/// Active and warm-kept pool VMs on `account`, by endpoint.
+export async function colabPoolActive(pool: string, account: string, alive: (pid: number) => boolean): Promise<Map<string, ColabPoolEntry>> {
+  const entries = await colabPoolRead(pool, account, (v) => {
+    const state = v.state;
+    if (state === "starting" || state === "stopping") return undefined;
+    const { holder, chat, ws, started } = v;
+    if (typeof started !== "number" || !Number.isFinite(started) || started <= 0) return undefined;
+    if (typeof chat !== "string" || chat === "" || chat.length > HELD_CHAT_MOST || typeof ws !== "string" || ws.length > HELD_CHAT_MOST) return undefined;
+    const liveHolder = typeof holder === "number" && Number.isSafeInteger(holder) && holder > 0 && alive(holder);
+    const warmReady = holder === null && state === "ready";
+    if (!liveHolder && !warmReady) return undefined;
+    const gpu = typeof v.gpu === "string" && v.gpu !== "" && v.gpu !== "NONE" ? v.gpu : null;
+    return { gpu, startedAt: started, chat, ws };
+  });
+  const out = new Map<string, ColabPoolEntry>();
+  for (const [id, entry] of entries) out.set(id, { id, ...entry });
+  return out;
+}
+
+function colabChatRef(rawChat: string): { station?: string; session: string } {
+  const other = OTHER_STATIONS_CHAT_RE.exec(rawChat);
+  return other !== null ? { station: other[1]!, session: other[2]! } : { session: rawChat };
+}
+
+/// A Colab quota as a viewer is told it, merged with this station's active/warm pool entries:
+/// - Matching listed machines receive `pool.chat` (and `pool.startedAt` when absent) only where `sees(ws)` is true.
+/// - Active/warm pool VMs not yet listed in `quota.machines` are synthesized on `quota.state === "ok"` (up to
+///   `COLAB_MACHINES_MOST`) only where `sees(ws)` is true.
+/// - Never mutates `quota`; returns `quota` unchanged when nothing is visible to the viewer.
+export function colabQuotaWithPool<Q extends { state?: string; machines?: QuotaMachine[] }>(
+  quota: Q,
+  active: ReadonlyMap<string, ColabPoolEntry> | undefined,
+  sees: (ws: string | null) => boolean,
+): Q {
+  if (active === undefined || active.size === 0) return quota;
+  const existing = Array.isArray(quota.machines) ? quota.machines : [];
+  let machines: QuotaMachine[] | null = null;
+  const seenIds = new Set<string>();
+  existing.forEach((m, i) => {
+    seenIds.add(m.id);
+    const entry = active.get(m.id);
+    if (entry === undefined || !sees(entry.ws === "" ? null : entry.ws)) return;
+    const chat = colabChatRef(entry.chat);
+    const pool = {
+      ...(m.pool ?? {}),
+      startedAt: m.pool?.startedAt ?? entry.startedAt,
+      chat,
+    };
+    (machines ??= [...existing])[i] = { ...m, pool };
+  });
+  if (quota.state === "ok") {
+    for (const [id, entry] of active) {
+      if (seenIds.has(id)) continue;
+      if (!sees(entry.ws === "" ? null : entry.ws)) continue;
+      const list = (machines ??= [...existing]);
+      if (list.length >= COLAB_MACHINES_MOST) break;
+      list.push({
+        id,
+        gpu: entry.gpu,
+        highRam: false,
+        pool: {
+          startedAt: entry.startedAt,
+          chat: colabChatRef(entry.chat),
+        },
+      });
+      seenIds.add(id);
+    }
+  }
+  return machines === null ? quota : { ...quota, machines };
+}
+
+/// A listed machine's accelerator as Colab names it; null for none (`NONE`).
+const colabGpu = (a: ColabAssignment): string | null => (a.accelerator === "" || a.accelerator === "NONE" ? null : a.accelerator);
+
+/// What each listed machine uses an hour, where it can be told from the account's total alone: the list holds every
+/// machine the total counts (as many as `count`) and all of one kind, so each takes an even share. Hundredths.
+export function colabMachineRate(listed: readonly ColabAssignment[], count: number, totalHourly: number): number | undefined {
+  // (a total past any real one is taken as none, as no machine's share of it can be written in hundredths)
+  if (listed.length === 0 || listed.length !== count || !(totalHourly > 0 && totalHourly <= 1e15)) return undefined;
+  const kind = (a: ColabAssignment) => `${colabGpu(a)}|${a.machineShape === 1}`;
+  if (listed.some((a) => kind(a) !== kind(listed[0]!))) return undefined;
+  return Math.round((totalHourly / listed.length) * 100) / 100;
+}
+
+/// The account's machines for its quota: Colab's list, each matched to this station's pool where it started it.
+export function colabMachines(listed: readonly ColabAssignment[], pooled: ReadonlyMap<string, number>, rateHourly?: number): QuotaMachine[] {
+  return listed.slice(0, COLAB_MACHINES_MOST).map((a) => {
+    const startedAt = pooled.get(a.endpoint);
+    return {
+      id: a.endpoint,
+      gpu: colabGpu(a),
+      highRam: a.machineShape === 1,
+      ...(rateHourly !== undefined ? { rateHourly } : {}),
+      ...(startedAt !== undefined ? { pool: { startedAt } } : {}),
+    };
+  });
+}
+
 async function queryCcuWithRefresh(
   home: string,
   urls: ColabUrls,
 ): Promise<
-  | { ok: true; info: CcuInfo; auth: ColabAuth }
+  | { ok: true; info: CcuInfo; auth: ColabAuth; token: string }
   | { ok: false; missingScope: true }
   | { ok: false; missingScope: false; signedOut: boolean; detail: string }
 > {
@@ -363,7 +647,7 @@ async function queryCcuWithRefresh(
     return { ok: false, missingScope: true };
   }
   const res = await fetchCcuInfo(urls, first.token);
-  if (res.ok) return { ok: true, info: res.info, auth: first.auth };
+  if (res.ok) return { ok: true, info: res.info, auth: first.auth, token: first.token };
   if (res.status === 401) {
     const refreshed = await ensureColabToken(home, urls, wall.now(), true);
     if (!refreshed.ok) return { ok: false, missingScope: false, signedOut: refreshed.signedOut, detail: refreshed.detail };
@@ -371,7 +655,7 @@ async function queryCcuWithRefresh(
       return { ok: false, missingScope: true };
     }
     const retry = await fetchCcuInfo(urls, refreshed.token);
-    if (retry.ok) return { ok: true, info: retry.info, auth: refreshed.auth };
+    if (retry.ok) return { ok: true, info: retry.info, auth: refreshed.auth, token: refreshed.token };
     return { ok: false, missingScope: false, signedOut: retry.signedOut, detail: retry.detail };
   }
   return { ok: false, missingScope: false, signedOut: res.signedOut, detail: res.detail };
@@ -409,7 +693,7 @@ export function makeColabServiceAdapter(urls?: ColabUrls): ServiceProfileAdapter
       return { state: "ok", detail, models: null, checkedAt: 0 };
     },
 
-    async quota(profile, { lang }): Promise<ProfileQuota> {
+    async quota(profile, { lang, data }): Promise<ProfileQuota> {
       const res = await queryCcuWithRefresh(profile.home, resolved());
       if (!res.ok) {
         if (res.missingScope) {
@@ -425,6 +709,10 @@ export function makeColabServiceAdapter(urls?: ColabUrls): ServiceProfileAdapter
         assignmentsCount > 0 || consumptionRateHourly > 0
           ? tr(lang, "station.colab.activeVms", { n: assignmentsCount, rate: consumptionRateHourly.toFixed(2) })
           : null;
+      // Each machine, where Colab lists them: none asked for when it says it runs none, and a list it does not give
+      // leaves the quota as it is.
+      const listed = assignmentsCount > 0 ? await fetchColabAssignments(resolved(), res.token) : null;
+      const pooled = listed !== null && listed.length > 0 && data !== undefined ? await colabPoolVms(colabPool(data), profile.id) : new Map<string, number>();
       return {
         state: "ok",
         windows: [],
@@ -433,6 +721,7 @@ export function makeColabServiceAdapter(urls?: ColabUrls): ServiceProfileAdapter
           unlimited: false,
           balance: `${currentBalance.toFixed(2)} CU`,
         },
+        ...(listed !== null ? { machines: colabMachines(listed, pooled, colabMachineRate(listed, assignmentsCount, consumptionRateHourly)) } : {}),
         detail,
         checkedAt: 0,
       };

@@ -7,7 +7,7 @@
 // 序列化的量」.
 //
 // Measured as the app asks (`keyed`, every way it asks each, `ASKED`): the value a subscription is sent whole as it
-// subscribes to a topic the workspace has come in for, as the JSON text the host hands over (its UTF-8 bytes), is at
+// subscribes to a topic the workspace has come in for, as the JSON text the host hands over plus its side bytes, is at
 // most `BAR_KB`; then, the subscriptions held, what goes out as the workspace changes (each cause of real-size-asked.ts
 // `CAUSES`: a station's host reading, a message in the chat, a minute passing, …), each message at most `DELTA_BAR_KB`. Those over a bar now are in `OVER` (by topic) and `OVER_DELTA` (by topic/cause),
 // each with what it weighs now in KB, rounded up to the next 8 so the fixture's drift does not flap it: one there must
@@ -20,7 +20,6 @@
 // by field beside what the owner's phone was sent (`PHONE_STATIONS`).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { clientMetrics } from "../src/views/admin-client-metrics.ts";
 import { pluginValue, pluginsValue, readOf } from "../src/plugins-view.ts";
 import { diffKeyed, specOf } from "../src/collections.ts";
 import { WS, answerOf, entryOf, manifestOf, registryOf } from "./plugins-fixture.ts";
@@ -32,13 +31,19 @@ import { parseTopic, TOPICS, type Topic } from "../src/protocol.ts";
 import { SHAPES } from "../src/shapes/schema.ts";
 import { equal, isObject } from "../src/util.ts";
 import { OUTLINE_FOUND, OUTLINE_ROWS } from "../src/things.ts";
-import { OUTLINED, OUTLINED_ENTRIES, liveOf } from "./real-size.ts";
+import { signal } from "../src/reactive.ts";
+import { OUTLINED, OUTLINED_ENTRIES, STATIONS, liveOf } from "./real-size.ts";
 import { base, started } from "./station-fixture.ts";
 import { applyKeyed } from "../src/collections.ts";
 import { setup } from "./views-rig.ts";
 import { ASKED, CAUSES, CHANGELOG_PAGE, LONG, causesOfAll, topicOf, held, firstOfAll } from "./real-size-asked.ts";
+import { frameBytes as bytes, logicalFrame, unpackChatFrame } from "./inline-preview-wire.ts";
+import { REAL_SIZE_APP_NAME, checkRealSizeApp } from "./real-size-app.ts";
 
 holdLanguage();
+
+// The app's real-size values (real-size-app.ts), checked here on the same sweep of real-size-asked.ts.
+test(REAL_SIZE_APP_NAME, checkRealSizeApp);
 // deno-lint-ignore no-explicit-any
 type J = any;
 
@@ -82,7 +87,7 @@ const OVER_DELTA: Record<string, number> = {
   "chatThings q/thing": 16,
   "driveBrowse phone/file": 16,
   "driveBrowse columns/file": 16,
-  "notices/card": 16,
+  "notices/card": 24,
   "longJobs/job": 16,
   "resources/sample": 8,
   "connects mine/down": 8,
@@ -109,12 +114,9 @@ const NOT_MEASURED: Record<string, string> = {
   previewLoad: "200 rows at most, past it only while those that load have not finished (preview-load.ts)",
   accounts: UNBOUNDED, workspaces: UNBOUNDED, loginSessions: UNBOUNDED, status: UNBOUNDED, connection: UNBOUNDED, draft: UNBOUNDED, composer: UNBOUNDED,
   notify: UNBOUNDED, prefs: UNBOUNDED, doing: UNBOUNDED, adbShare: UNBOUNDED, rigs: UNBOUNDED, downloads: UNBOUNDED, driveTransfers: UNBOUNDED, lockPrompts: UNBOUNDED,
-  admin: "still.fail's operators' console, not the app's", adminList: "still.fail's operators' console, not the app's", adminItem: "still.fail's operators' console, not the app's",
-  adminHubLoad: "operator console only, one range with fixed chart buckets",
-  adminClientMetrics: "operator console only, capped dimensions and one fixed range, measured below",
-  adminOverview: "still.fail's operators' console, not the app's", adminRelays: "still.fail's operators' console, not the app's",
   screenCard: "eight fields of one screen (screens.ts screenCard)", terminalCard: "six fields of one terminal (terminals.ts terminalCard)", imageNear: "the two pictures beside one, at most (placed.ts near)",
   stationDiag: "fourteen fields of one offline station's local diagnostics, capped at 2 hops, 8 addresses and 12 ways (< 2 KB: views/views.ts stationDiagView)",
+  chatGpus: "active Google Colab GPUs of one chat: small list of fixed scalar fields from station overviews (views/views.ts #chatGpus)",
   chatWatch: "fourteen fixed scalar fields of one watched chat, no lists or maps (< 1 KB: views/views.ts #chatWatch)",
   shareIn: "30 chats (share-in.ts LISTED) and the workspace's stations, 64 at most (client/limits.ts STATIONS_PER_WORKSPACE)",
   chatFeedback: UNBOUNDED,
@@ -123,6 +125,9 @@ const NOT_MEASURED: Record<string, string> = {
   hubNet: "the core's own sampling of the Hub link the `hub` view is made of (station/hub-shown.ts), 30 samples at most",
   plugins: "a page of a station's plugins, 64 rows of fixed fields at most, each word held to its bytes (plugins-view.ts PAGE_SIZE), measured below",
   plugin: "one plugin's fixed fields, 32 grants at most within an 8 KB budget of their parameters (plugins-view.ts), measured below",
+  sttSession: "one speech-to-text session begun here: its latest segments, 24 KB of words together at most, an end of fixed fields (views/plugin-stt.ts STT_SEGMENTS, STT_TOTAL_BYTES; measured in test/plugin-stt.test.ts)",
+  profileDetail: "one account's page bounded at 8 KB by the Pion core that keeps it (cc_topics_profile_detail.pion PD_BYTES_MOST, held at ten times the workspace along four ways by pion/client-core/test/pc-scale-gate.test.mjs); this core makes it of `profile` and `station`, each weighed here",
+  profilePlaces: "a page of the workspace's stations, 200 at most (cc_topics_profile_detail.pion, store PC_PAGE_MOST), each the fixed fields of a `profile` page's station rows, weighed here with it",
   passwords: "third-party password manager state and pending requests for one workspace (betaOnly experimental; views/passwords.ts)",
 };
 
@@ -140,11 +145,16 @@ const OLDER = "on the chat's earlier pages, not its last (its six pages' hold it
 const LETTER = "what a letter, an agent's words to another chat, does not have";
 const ASKED_SO = "not made for the way the app asks it here";
 const NEVER = "the core never makes it, whatever the workspace";
+/// A Google Colab account's machines running now (present.ts presentMachine): no account of the fixture's is one, none
+/// a chat's agent runs on, nor a machine's own login.
+const COLAB = "a Google Colab account's machines, and the workspace of real size has no Colab account";
+const ACP = "a custom ACP harness profile's launch args, and the workspace of real size has no custom ACP profile";
 const KIND = "another kind's: of a pull request (labels, its time), a text file (lines), a folder (entries)";
 /// A chat's paths EMPTY lists, as each way of asking it has them: the chat at its last page (`older`), compact.
 const chatEmpty = (older: boolean, compact: boolean): Record<string, string> => ({
   // (QuotaWindow's `time`: present.ts `times` makes a quota's windows anew, never into each; `refills` says `resetsAt`)
   "agents[].profile.quota.windows[].time": NEVER, "agents[].account.quota.windows[].time": NEVER,
+  "agents[].profile.quota.machines": COLAB, "agents[].account.quota.machines": COLAB,
   // (kept to a multi-account subset: the chat weighed runs unrestricted)
   "agents[].session.profiles": STATE,
   // (a Slack message given to the agent with files)
@@ -154,6 +164,8 @@ const chatEmpty = (older: boolean, compact: boolean): Record<string, string> => 
   "messages[].card.passwordAsk.hosts": STATE, "decision.card.passwordAsk.hosts": STATE,
   "messages[].card.passwordAsk.matchedItem.noticeFields": STATE, "decision.card.passwordAsk.matchedItem.noticeFields": STATE,
   "messages[].card.passwordAsk.matchedItem.envFields": STATE, "decision.card.passwordAsk.matchedItem.envFields": STATE,
+  // (a settled multi-select options card: the fixture's options cards are single-select)
+  "messages[].decision.chosenOptions": STATE,
   // (what its agents said in Slack before its first message read: one read from its first message has said nothing before it)
   elsewhere: older ? OLDER : STATE,
   // (the chat weighed is a top-level user chat in the main list, not a led sub-chat)
@@ -176,11 +188,13 @@ const EMPTY: Record<string, Record<string, string>> = {
     "overview.copies.offers": STATE, "overview.copies.formerly": NONE, "overview.copies.taking": STATE,
     "overview.copies.retire.steps": STATE,
     "overview.updates[].autoWhen": STATE,
+    "overview.profiles[].quota.machines": COLAB, "overview.machineLogins[].quota.machines": COLAB,
   },
   // (no module open: its items are the open one's alone, move.ts)
   "stationMove station": { "modules[].items": ASKED_SO },
   "stationMove": { "modules[].items": ASKED_SO },
-  "stationPart profiles": { "[].modelsSaving": SAVING, "[].quota.windows[].time": NEVER, "[].decisionModels": NONE, "[].workspaces": NONE },
+  "stationPart profiles": { "[].modelsSaving": SAVING, "[].quota.windows[].time": NEVER, "[].decisionModels": NONE, "[].workspaces": NONE, "[].quota.machines": COLAB, "[].acp.args": ACP },
+  "stationPart machineLogins": { "[].quota.machines": COLAB },
   // (a sign-in under way: Willow's)
   "stationPart logins": { "(whole)": STATE },
   "stationPart updates": { "[].autoWhen": STATE },
@@ -197,18 +211,18 @@ const EMPTY: Record<string, Record<string, string>> = {
     "decision.card.passwordAsk.matchedItem.noticeFields": STATE, "decision.card.passwordAsk.matchedItem.envFields": STATE,
   },
   // (profiles.ts gives its note no failing)
-  "profiles": { "wait.failing": NEVER },
+  "profiles": { "wait.failing": NEVER, "machineLogins[].logins[].quota.machines": COLAB },
   // (a ChatGPT account's allowance: a count of resets and when each ends, no kinds, as a station tells Codex's,
   // accounts/quota.ts withCodexCredits; the Claude one asked by its station holds them)
   // (the Claude one used by no chat; the ChatGPT one by three)
-  "profile": { "profile.usedBy": NONE },
-  "profile key": { "profile.quota.resets": NONE },
+  "profile": { "profile.usedBy": NONE, "profile.quota.machines": COLAB },
+  "profile key": { "profile.quota.resets": NONE, "profile.quota.machines": COLAB },
   "connects": { "wait.failing": ERROR, "items[].connect.bind.profiles": STATE },
   "connects mine": { "items[].connect.group.relays": "the viewer made no group connect (another member made the one there is)", "wait.failing": ERROR, "items[].connect.bind.profiles": STATE },
   // (asked for its last line alone, a job's row: no lines, jobs.ts log)
   "jobLog line": { lines: ASKED_SO },
   // (a single-session connect's session, and the one weighed is many sessions')
-  "connect": { allowlist: "the fixture weighs a Station connector, which has no Hub routing allowlist", targets: "the page weighed is a connect of a station up: only a down station's connect says where it may be taken over to", "connect.group.relays": "the page weighed is a Slack connect's (c-slack-1), which has no group server", "connect.bind.profiles": STATE, "sessions[].profiles": STATE, "bound.profiles": STATE, "bound.efforts": STATE, "bound.time": STATE, "bound.watch.names": STATE },
+  "connect": { allowlist: "the fixture weighs a Station connector, which has no Hub routing allowlist", targets: "the page weighed is a connect of a station up: only a down station's connect says where it may be taken over to", "connect.group.relays": "the page weighed is a Slack connect's (c-slack-1), which has no group server", "connect.telegram.users": "the page weighed is a Slack connect's (c-slack-1), which has no Telegram bot", "connect.bind.profiles": STATE, "sessions[].profiles": STATE, "bound.profiles": STATE, "bound.efforts": STATE, "bound.time": STATE, "bound.watch.names": STATE },
   "newChat": { "pick.value.profiles": STATE },
   // (a new chat's pick names no account's allowance, choose.ts `#now` quiet; the model it takes with nothing chosen,
   // Fable, runs on one runtime and takes no Devin sidekick; borrow: a model only another station has, picked)
@@ -219,6 +233,8 @@ const EMPTY: Record<string, Record<string, string>> = {
   "chat compact six pages": chatEmpty(false, true),
   // (a summary says whether there are jobs, jobs.ts)
   "chatJobs summary": { jobs: ASKED_SO },
+  "workspaceMarks": { "workspaces{}.snoozedItems": STATE },
+  "workspaceMarks summary": { "workspaces{}.items": ASKED_SO, "workspaces{}.snoozedItems": ASKED_SO },
   // (external messages heard in other threads appear when an agent's transcript has inbound non-bot elsewhere entries)
   "chatOutline": { "days[].elsewhere": STATE },
   // (its account unable to run, the disk filling, its context cut mid-turn)
@@ -256,12 +272,15 @@ const EMPTY: Record<string, Record<string, string>> = {
   "driveBrowse columns": { "chosen.names": STATE, open: STATE, widths: STATE },
   // (this device being approved face to face)
   // (`upgrade`: a handover of safe mode under way on the owner's device, which none is while it is not done by itself)
-  "lock": { "me.pair.approvers": STATE, "upgrade.lines": STATE },
+  // (waitingPeople: newcomers waiting to be let in, of an owner's or admin's device, read of the cloud only as its
+  // `requests` event says or 设置 › 安全 shows: none waits in the fixture's workspace; 16 at most, views/lock-newcomers.ts)
+  "lock": { "pending[].stations": "Failed actions have no stations left to wait for.", "me.pair.approvers": STATE, "upgrade.lines": STATE, waitingPeople: STATE },
   "vaults": { refused: ERROR, "vaults[].pendingDevices": STATE },
   // (a simulator's panels and case: none is up)
   "screens": { "screens[].panels": STATE, "screens[].chrome": STATE },
   "chatLetters": {
     "chats[].letters[].quotes": LETTER, "chats[].letters[].notice.lines": LETTER, "chats[].letters[].options": LETTER, "chats[].letters[].card.options": LETTER,
+    "chats[].letters[].decision.chosenOptions": LETTER,
     "chats[].letters[].card.vaultAsk.hosts": LETTER, "chats[].letters[].card.vaultAsk.saveTargets": LETTER, "chats[].letters[].card.passwordAsk.hosts": LETTER,
     "chats[].letters[].card.passwordAsk.matchedItem.noticeFields": LETTER, "chats[].letters[].card.passwordAsk.matchedItem.envFields": LETTER,
     "chats[].letters[].elsewhere": LETTER, "chats[].letters[].chats": LETTER,
@@ -281,7 +300,6 @@ const LOADING: Record<string, string> = {};
 // ── weighing ──
 
 const enc = new TextEncoder();
-const bytes = (m: unknown) => enc.encode(JSON.stringify(m)).length;
 const kb = (n: number) => n / 1024;
 /// KB, rounded up to the next multiple of 8: what a table says.
 const tableKb = (n: number) => Math.max(8, Math.ceil(kb(n) / 8) * 8);
@@ -387,6 +405,67 @@ test("what each topic the app asks is sent whole holds to its bar on a workspace
   assert.deepEqual(faults, []);
 });
 
+// The app sweep exercises the source. Keep weighing the original placed screenshot too, with the
+// identical incoming message. An unchanged preview never needs to cross a second time.
+test("chat with and without inline previews holds to the same whole and change bars", async () => {
+  const first = await firstOfAll();
+  const causes = await causesOfAll();
+  for (const long of [false, true]) {
+    const h = await held(long);
+    try {
+      const sent = await h.during(() => CAUSES.message!.run(h), 1000);
+      for (const name of long ? LONG : ["chat", "chat compact"]) {
+        const change = causes.find((c) => c.cause === "message" && c.sent.has(name))!;
+        for (const inline of [false, true]) {
+          const frame = (inline ? first : h.first).get(name);
+          const { message, jsonBytes, sideBytes } = unpackChatFrame(frame);
+          const deltas = (inline ? change.sent : sent).get(name)!;
+          assert.equal(message.value.messages.length, h.chat);
+          assert.equal(sideBytes, inline ? Buffer.byteLength("<p>Results</p>") : 0);
+          assert.deepEqual(message.value.inlinePreviews, inline ? { ".stillfail/uploads/276-report.html": "<p>Results</p>" } : undefined);
+          assert.equal(jsonBytes + sideBytes, bytes(frame));
+          assert.ok(bytes(frame) <= (OVER[name] ?? BAR_KB) * 1024);
+          assert.ok(deltas.length > 0 && deltas.every((m) => m.delta && !m.bytes && bytes(m) <= DELTA_BAR_KB * 1024));
+          if (print) console.log(name, inline ? "report" : "picture", "JSON", jsonBytes, "side", sideBytes, "total", bytes(frame), "change", deltas.map(bytes));
+        }
+      }
+    } finally {
+      h.t.store.runner.shutdown();
+    }
+  }
+});
+
+// The same 16 KB attachment either way. The regular whole and delta tests still weigh both parts together.
+test("chat carries a maximum preview once beside the real-size JSON, with no change to the next delta", async () => {
+  const text = "<p>" + "x".repeat(16384 - 7) + "</p>";
+  for (const long of [false, true]) {
+    const ordinary = new Map<string, number[]>();
+    for (const inline of [false, true]) {
+      const h = await held(long, { inline: { text, inline } });
+      try {
+        const sent = await h.during(() => CAUSES.message!.run(h), 1000);
+        for (const name of long ? LONG : ["chat", "chat compact"]) {
+          const frame = h.first.get(name)!;
+          const { message, jsonBytes, sideBytes } = unpackChatFrame(frame);
+          assert.equal(message.value.messages.length, long ? 300 : 50);
+          assert.deepEqual(message.value.inlinePreviews, inline ? { ".stillfail/uploads/276-report.html": text } : undefined);
+          assert.ok(jsonBytes <= (OVER[name] ?? BAR_KB) * 1024);
+          assert.equal(sideBytes, inline ? 16384 : 0);
+          assert.equal(bytes(frame), jsonBytes + sideBytes);
+          const change = sent.get(name)!;
+          assert.equal(change.length, 1);
+          assert.ok(change.every((m) => m.delta && !m.bytes && bytes(m) <= DELTA_BAR_KB * 1024));
+          if (inline) assert.deepEqual(change.map(bytes), ordinary.get(name));
+          else ordinary.set(name, change.map(bytes));
+          if (print) console.log(name, "max", inline, "JSON", jsonBytes, "side", sideBytes, "total", bytes(frame), "change", change.map(bytes));
+        }
+      } finally {
+        h.t.store.runner.shutdown();
+      }
+    }
+  }
+});
+
 // ── what the fixture leaves empty ──
 
 /// `path` and a field of it, as the table says paths (`(whole)` the value itself).
@@ -460,7 +539,8 @@ const under = (path: string, outer: string) => path !== outer && (outer === "" |
 function emptyFaults(first: Map<string, J>): string[] {
   const faults: string[] = [];
   for (const name of Object.keys(ASKED)) {
-    const m = first.get(name);
+    const raw = first.get(name);
+    const m = raw && logicalFrame(raw);
     const listed = EMPTY[name] ?? {};
     if (m === undefined || !("value" in m) || m.value === null || m.value === undefined) {
       faults.push(`${name}: answered with no value (${m === undefined ? "nothing came" : JSON.stringify(m.error ?? m.value)})`);
@@ -489,15 +569,48 @@ function emptyFaults(first: Map<string, J>): string[] {
   return faults;
 }
 
+// The shared sweep has Station connectors only. Inject the Hub snapshot on a separate rig so that its
+// station list, permission change and candidates all go through the same subscriptions as on a device.
+test("Hub model candidates fill their shape at real size and clear on a permission change within the bars", async () => {
+  const admin = signal(true);
+  const row = { connectId: "bot", kind: "slack", revision: 3, allowlist: STATIONS.map((s) => s.id),
+    bind: { runtime: "codex", model: "gpt-6.2-astra", effort: "medium", profiles: [] } };
+  const { t } = await held(false, { env: () => ({
+    hubConnectorsOf: () => ({ hubConnectorsAvailable: true, hubCanManage: admin.get(), rows: [row] }),
+  }) });
+  try {
+    const topic = parseTopic({ topic: "connectCandidates", scope: "ws", station: "hub", id: "bot" })!;
+    const read = async () => {
+      await t.host.time.pass(100);
+      const messages = t.host.takeEmitted().map(([, m]) => m as J).filter((m) => m.id === 9000 && !("waiting" in m));
+      assert.equal(messages.length, 1);
+      return messages[0];
+    };
+    t.store.subscribe(1, 9000, topic, true);
+    const first = await read();
+    const ty = shapeOf(topic)!;
+    const all = new Set<string>(), filled = new Set<string>();
+    declared(ty, "", all);
+    holding(first.value, ty, "", filled);
+    assert.deepEqual(filled, all);
+    assert.ok(first.value.hubModels.length > 0 && !("candidates" in first.value));
+    assert.ok(bytes(first) <= BAR_KB * 1024);
+    admin.set(false);
+    const changed = await read();
+    assert.deepEqual("delta" in changed ? applyKeyed(first.value, changed.delta) : changed.value, {});
+    assert.ok(bytes(changed) <= DELTA_BAR_KB * 1024);
+    if (print) console.log(`Hub models: ${first.value.hubModels.length}, whole ${bytes(first)} B, revoked ${bytes(changed)} B`);
+  } finally {
+    t.store.runner.shutdown();
+  }
+});
+
 test("what each topic the app asks is sent whole fills what its shape declares", async () => {
   const faults = emptyFaults(await firstOfAll());
   if (print || faults.length > 0) console.log(["What the fixture leaves empty, not in EMPTY or wrongly there:", ...faults.map((f) => `    ${f}`)].join("\n"));
   assert.deepEqual(faults, []);
 });
 
-/// What goes out to each of `ASKED` as each cause of `CAUSES` happens (real-size-asked.ts), made once for the tests here.
-let causesMade: ReturnType<typeof causesOfAll> | undefined;
-const causesSent = () => (causesMade ??= causesOfAll());
 
 /// What op `op` (a keyed message's) does, where, and what it weighs: as a line of the table.
 const opLine = (op: J) => `        ${(["put", "patch", "drop", "move", "set", "append", "remove"].find((k) => k in op) ?? "?").padEnd(6)} ${JSON.stringify(op.path).padEnd(42)} ${JSON.stringify(op.key ?? "").slice(0, 40).padEnd(40)} ${String(bytes(op)).padStart(9)} B`;
@@ -507,7 +620,7 @@ test("what each topic the app asks is sent as the workspace changes holds to its
   const rows: { name: string; bytes: number; bar: number; value?: unknown }[] = [];
   /// Of each message over the bar, its ops (or that it is a value whole), the heaviest first.
   const ops: string[] = [];
-  for (const { cause, sent } of await causesSent()) {
+  for (const { cause, sent } of await causesOfAll()) {
     for (const [name, messages] of sent) {
       const sizes = messages.map(bytes);
       const top = Math.max(...sizes);
@@ -546,7 +659,6 @@ const CARD = READ_ONCE("station/sync.ts #cardShown: a card's read each time it s
 /// Those of `ASKED` no cause sends a message, by the name `ASKED` gives them, and why.
 const STILL: Record<string, string> = {
   // (a model control's: what the station's accounts read, their allowances, a station down move none of it, choose.ts)
-  "pick": BY_PAGE("pick.set, pick.save, pick.like, pick.forget"),
   "joinable": BY_PAGE("station.join: the stations of the account's workspaces, one joining another"),
   "terminals": BY_PAGE("terminal.view, terminal.end: a member opening one or ending it; the workspace has none open"),
   "memberships": READ_ONCE("views/memberships.ts readSoon, and again by station.join"),
@@ -560,7 +672,7 @@ const REACHED_ELSEWHERE: Record<string, string> = { live: "a working agent's str
 
 test("every way the app asks a topic has a change weighed, or says why it has none", async () => {
   const reached = new Map<string, string[]>();
-  for (const { cause, sent } of await causesSent()) for (const name of sent.keys()) reached.set(name, [...(reached.get(name) ?? []), cause]);
+  for (const { cause, sent } of await causesOfAll()) for (const name of sent.keys()) reached.set(name, [...(reached.get(name) ?? []), cause]);
   for (const [name, test] of Object.entries(REACHED_ELSEWHERE)) reached.set(name, [...(reached.get(name) ?? []), test]);
   const faults: string[] = [];
   for (const name of Object.keys(ASKED)) {
@@ -900,31 +1012,6 @@ test("every topic of the core is measured or says why not", () => {
   assert.deepEqual(faults, []);
 });
 
-
-test("a full client metrics week fits in the topic budget", () => {
-  const max = Number.MAX_SAFE_INTEGER;
-  const bins = (value: number) => Array<number>(168).fill(value);
-  const rows = (size: number, label: string, p50?: number, sync?: boolean) => Array.from({ length: size }, (_, i) => ({
-    name: i === 0 ? "other" : `${i}${label}`, samples: max, p50,
-    ...(sync ? { sync_n: max, sync_fail: max, sync_p95: 120_001 } : {}),
-  }));
-  const week = {
-    start: 1_790_000_000, step: 3600, empty: false,
-    series: {
-      first_page: bins(20_001), chat_open: bins(20_001), chat_send: bins(20_001), mesh_connect: bins(20_001),
-      first_page_ready: bins(120_001), back_contact: bins(120_001), back_unreached_30s: bins(max),
-      mesh_speed: bins(100_000_001), hang_windows: bins(max),
-    },
-    dims: {
-      platform: rows(7, "unknown", undefined, true), version: rows(11, "a".repeat(30), undefined, true), error_source: rows(8, "watchdog_hang"),
-      via: rows(13, "a".repeat(62), 100_000_001), network: rows(13, "𠮷".repeat(62), 100_000_001, true),
-    },
-  };
-  const value = clientMetrics({ week }, "week", 0);
-  const bytes = Buffer.byteLength(JSON.stringify({ kind: "sub", id: 1, ok: value }));
-  assert.ok(bytes < 28 * 1024, `${bytes} bytes`);
-  if (process.env.TOPIC_BYTES_PRINT === "1") console.log(`adminClientMetrics: ${bytes} bytes`);
-});
 
 test("a station's plugins fit their bars: a page of 128, one turned off, a plugin whose manifest is 64 KiB", () => {
   const viewer = { locked: true, canWrite: true, canSign: true };

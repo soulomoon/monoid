@@ -1,0 +1,269 @@
+// Reopen a primary account on real SQLite. Its account document already matches the one on the device.
+
+import "base_codec"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "sync"
+import "shell"
+
+fn mg_open(s : sqlite_shell::SqliteShell, a : AccountInfo) -> sql::Sql {
+  match open_checked_account_db(s.sh, encode_account_db_name(a.sub)) {
+    Ok((db, _)) => db
+    Err(e) => panic(e)
+  }
+}
+
+fn mg_primary(s : sqlite_shell::SqliteShell, a : AccountInfo) -> RuntimeSession {
+  let db = mg_open(s, a)
+  let core = sync::ClientCore::new("", "", s.sh.rt, db, offline_transport(), fn() -> Unit {}, conn_seq=Some(1L))
+  let reads = BootReads::{
+    pending: 0, prefs: None, notice: None, personal: None, notify_late: None, prefs_late: None, device_docs: Map::new(),
+  }
+  reads.device_docs.set(sync::host_pending_purges_key_for_sub(a.sub), sync::HostStorageRead::Absent)
+  reads.device_docs.set(sync::HOST_PENDING_PURGES_KEY, sync::HostStorageRead::Absent)
+  start_primary_account(core, Map::new(), [a], reads, 0)
+  let sess = new_runtime_session("/it", 1L, s.sh, db, core, [a], Map::new(), None, "", 1L, false, checked_db=true)
+  wire_core_session_hooks(sess)
+  sess
+}
+
+fn mg_exec(db : sql::Sql, q : String) -> Unit {
+  match db.exec(q) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(q + ": " + e.message)
+  }
+}
+
+fn mg_count(db : sql::Sql, q : String) -> Int {
+  match db.all(q) {
+    sql::SqlResult::Ok(rows) => sql::col_int(rows[0], 0)
+    sql::SqlResult::Err(e) => panic(q + ": " + e.message)
+  }
+}
+
+fn mg_seed(s : sqlite_shell::SqliteShell, a : AccountInfo, newer : Bool) -> Unit {
+  let db = mg_primary(s, a).db
+  mg_exec(db, "INSERT INTO thread(station,id,listed,last,unread,json) VALUES ('s',7,1,2,1,'{}')")
+  mg_exec(db, "INSERT INTO entry(station,thread,n,json) VALUES ('s',7,1,'{}')")
+  mg_exec(db, "INSERT INTO chat(station,id,archived,ord,json,made) VALUES ('s','a',0,1,'{}',5)")
+  mg_exec(db, "DROP INDEX thread_unread; DROP TABLE entry_thing")
+  mg_exec(db, "DROP TRIGGER chat_counts_put; DROP TRIGGER chat_counts_set; DROP TRIGGER chat_counts_drop; DROP TABLE chat_counts")
+  if newer { mg_exec(db, "PRAGMA user_version = " + (store::schema_version() + 1).to_string()) }
+  db.close()
+}
+
+fn mg_history(s : sqlite_shell::SqliteShell, db : sql::Sql, indexed : Bool) -> Unit {
+  let at = s.ran.length()
+  let ids = store::history_threads_behind(db, "s", 0)
+  mg_must(ids.length() == 1 && ids[0] == 7, "the unread thread is behind")
+  mg_must(s.ran[at].contains("INDEXED BY thread_unread") == indexed, s.ran[at])
+}
+
+fn mg_view(h : Harness, sess : RuntimeSession) -> Unit {
+  pion_rt_test_emitted_clear()
+  send(h, sess, "{\"id\":40,\"subscribe\":{\"topic\":\"status\"}}")
+  mg_must(emitted("{\"id\":40,") > 0 && !sess.core.maint_begun(), "first value before maintenance")
+}
+
+test "runtime: primary account startup registers maintenance and switches history reads after the first view" {
+  let h = Harness::new()
+  let s = sqlite_shell::SqliteShell::new(h.rt)
+  let a = sl_account("primary")
+  mg_seed(s, a, false)
+  let sess = mg_primary(s, a)
+  let db = sess.db
+  let core = sess.core
+  mg_must(core.maint_pending() > 0, "primary account maintenance")
+  for name in ["index:thread_unread", "entry.things", "chat.counts", "md.upgrade"] {
+    mg_must(core.maint_has(name), "missing " + name + " in " + core.maint_names().join(","))
+  }
+  let marker = "SELECT count(*) FROM meta WHERE key='chat_counts_rebuild'"
+  let indexes = "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('thread_unread','entry_things')"
+  mg_must(mg_count(db, marker) == 1 && mg_count(db, indexes) == 0, "deferred at open")
+  mg_history(s, db, false)
+  pion_rt_test_set_queued(0L, 0L)
+  let _ = h.rt.advance(store::MAINT_IDLE_MS.to_int())
+  let before = s.ran.length()
+  for _ in 0..<5 {
+    let _ = maint_wake(sess)
+  }
+  mg_must(!core.maint_begun() && s.ran.length() == before, "no SQL before the first view")
+  mg_view(h, sess)
+  let pending = fn() -> Bool {
+    core.maint_has("index:thread_unread") || core.maint_has("entry.things") || core.maint_has("chat.counts")
+  }
+  for _ in 0..<50 {
+    if !pending() { break }
+    let delay = pion_core_runtime_on_wake()
+    let _ = h.rt.run_ready()
+    if delay > 0L {
+      let _ = h.rt.advance(delay.to_int())
+    }
+  }
+  mg_must(!pending(), "still pending after 50 wakes: " + core.maint_names().join(","))
+  mg_must(mg_count(db, marker) == 0, "counts rebuilt")
+  mg_must(db.verified_tables.contains("chat_counts") && mg_count(db, "SELECT n FROM chat_counts WHERE station='s'") == 1, "one chat")
+  mg_must(mg_count(db, indexes) == 1 && db.verified_tables.contains("entry_thing"), "both reads ready")
+  mg_history(s, db, true)
+  set_current_session(None)
+  s.dispose()
+}
+
+test "runtime: primary account startup leaves a newer database read only through the first view" {
+  let h = Harness::new()
+  let s = sqlite_shell::SqliteShell::new(h.rt)
+  let a = sl_account("primary")
+  mg_seed(s, a, true)
+  let before = sql::statements(s.sh).write_calls
+  let sess = mg_primary(s, a)
+  mg_must(sess.db.is_read_only() && sess.core.maint_pending() == 0, "no maintenance at open")
+  pion_rt_test_set_queued(0L, 0L)
+  mg_view(h, sess)
+  for _ in 0..<5 {
+    let (due, name) = maint_wake(sess)
+    mg_must(due.is_none() && name == "register", "nothing to run: " + name)
+  }
+  mg_must(sess.core.maint_pending() == 0 && sql::statements(s.sh).write_calls == before, "no writes")
+  set_current_session(None)
+  s.dispose()
+}
+
+test "runtime: a foreground subscription is answered between entry.things pages on a 20k upgrade" {
+  let h = Harness::new()
+  let s = sqlite_shell::SqliteShell::new(h.rt)
+  let a = sl_account("primary")
+  let old = mg_primary(s, a).db
+  mg_exec(old, "WITH RECURSIVE r(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM r WHERE n<20000) INSERT INTO entry SELECT 's',1,n,'{}' FROM r")
+  mg_exec(old, "DROP TABLE entry_thing")
+  old.close()
+  let sess = mg_primary(s, a)
+  sess.core.maint_only("entry.things")
+  mg_must(sess.core.maint_has("entry.things"), "pending on open")
+  pion_rt_test_set_queued(0L, 0L)
+  mg_view(h, sess)
+  let cursor = "SELECT CAST(json_extract(value,'$[2]') AS INTEGER) FROM meta WHERE key='entry_thing_fill'"
+  let mut peak_steps = 0L
+  let mut peak_us = 0L
+  let mut pages = 0
+  pion_rt_test_set_mono_real(1)
+  for _ in 0..<500 {
+    if !sess.core.maint_has("entry.things") { break }
+    let at = s.ran_steps.length()
+    let begin = pion_core_mono_us()
+    let (delay, stepped) = maint_wake(sess)
+    let us = pion_core_mono_us() - begin
+    let mut steps = 0L
+    for i in at..<s.ran_steps.length() { steps += s.ran_steps[i] }
+    if steps > peak_steps { peak_steps = steps }
+    if us > peak_us { peak_us = us }
+    if at < s.ran.length() && sess.core.maint_has("entry.things") && mg_count(sess.db, cursor) > 0 {
+      if pages == 0 {
+        // (the wake's step named by the task it ran, never the register whole: `core_runtime`'s `maint_wake`)
+        mg_must(stepped == "entry.things", "a step of entry.things noted as its own: " + stepped)
+        let n = mg_count(sess.db, cursor)
+        mg_must(n <= 256, "exactly one bounded page before foreground")
+        pion_rt_test_set_queued(1L, 0L)
+        let _ = maint_wake(sess)
+        pion_rt_test_emitted_clear()
+        send(h, sess, "{\"id\":41,\"subscribe\":{\"topic\":\"status\"}}")
+        mg_must(emitted("{\"id\":41,") > 0 && mg_count(sess.db, cursor) == n, "foreground answered before next page")
+        pion_rt_test_set_queued(0L, 0L)
+      }
+      pages += 1
+    }
+    match delay { Some(d) if d > 0L => { let _ = h.rt.advance(d.to_int()) }; _ => () }
+  }
+  pion_rt_test_set_mono_real(0)
+  mg_must(pages > 1 && !sess.core.maint_has("entry.things"), "all pages committed")
+  srp_say("entry.things 20000 entries peak_us=" + peak_us.to_string() + " peak_vm_steps=" + peak_steps.to_string())
+  set_current_session(None)
+  s.dispose()
+}
+
+fn runtime_tally_peak(size : Int) -> Int64 {
+  let h = Harness::new()
+  let s = sqlite_shell::SqliteShell::new(h.rt)
+  let a = sl_account("primary")
+  let batches = [0]
+  let replies_at_second = [-1]
+  let needle = "{\"id\":43,\"value\":"
+  let wrap = shell::Shell::stood_in(h.rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let stmt = match base_codec::json_get(args, "sql") { Some(base_codec::Json::Str(q)) => q; _ => "" }
+      if stmt == store::sql_history_entries_batch() {
+        batches[0] += 1
+        if batches[0] == 2 {
+          replies_at_second[0] = emitted(needle)
+          srp_say("tally SQL batch 2: status replies already emitted=" + replies_at_second[0].to_string())
+        }
+      }
+      s.answer(op, args)
+    }, fn(n : Int) -> Bytes { Bytes::new(n) })
+  let db = match open_checked_account_db(wrap, encode_account_db_name(a.sub)) { Ok((db, _)) => db; Err(e) => panic(e) }
+  let st = IT_WS1 + "/" + IT_ST1
+  let transport = rh_station().transport()
+  let core = sync::ClientCore::new(IT_WS1, st, h.rt, db, transport, fn() -> Unit {})
+  core.membership.set_unauthenticated(false)
+  let _ = core.membership.bind_station(IT_WS1, st)
+  let sess = new_runtime_session("/it", 1L, s.sh, db, core, [a], Map::new(), None, "", 1L, false, checked_db=true)
+  wire_core_session_hooks(sess)
+  core.set_prefs_override(Some(base_codec::json_obj([])))
+  core.note_station_link(st, sync::ConnectionState::Connected)
+  mg_exec(db, "WITH RECURSIVE r(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM r WHERE id<" + size.to_string() + ") INSERT INTO thread(station,id,listed,last,unread,json) SELECT '" + st + "',id,1,1,1,'{}' FROM r")
+  let idle = s.ran.length()
+  core.history_stream_resumed(st)
+  // The link notification can read the workspace for its cloud status.
+  for i in idle..<s.ran.length() {
+    mg_must(s.ran[i] == "SELECT id, json, confirmed FROM workspace WHERE id = ?", "unexpected idle resume SQL: " + s.ran[i])
+  }
+  mg_must(core.history_catching(st).is_none(), "idle resume clears catching")
+  let link = match core.history.links.get(st) { Some(l) => l; None => panic("no station link") }
+  link.queued = 1
+  let begin = s.ran.length()
+  let pages = fn() -> Int {
+    let mut count = 0
+    for i in begin..<s.ran.length() { if s.ran[i] == store::sql_history_entries_batch() { count += 1 } }
+    count
+  }
+  batches[0] = 0
+  core.history_stream_resumed(st)
+  mg_must(pages() == 1 && core.history_catching(st) == Some(-1), "one page before yielding")
+  pion_rt_test_emitted_clear()
+  set_current_session(Some(sess))
+  let request = "{\"id\":43,\"subscribe\":{\"topic\":\"status\"}}".to_bytes()
+  let empty = Bytes::new(0)
+  pion_core_runtime_send(bytes_data_ptr(request), request.length().to_int64(), bytes_data_ptr(empty), 0L)
+  let _ = request.length()
+  srp_say("tally at ABI return: batches=" + pages().to_string() + " status replies=" + emitted(needle).to_string())
+  for _ in 0..<100 {
+    let before = pages()
+    let done = h.rt.tick_while(fn() -> Bool { false })
+    mg_must(pages() <= before + 1, "one page per task " + before.to_string() + " -> " + pages().to_string())
+    if done { break }
+  }
+  mg_must(replies_at_second[0] > 0 && emitted(needle) > 0, "status reply before second batch")
+  mg_must(pages() == (size+63)/64 && core.history_catching(st) == Some(size), "full tally")
+  let mut peak = 0L
+  let mut cost = 0L
+  for i in begin..<s.ran.length() {
+    let q = s.ran[i]
+    if q.starts_with("SELECT id FROM thread WHERE station = ? AND listed = 1 AND unread") { cost = s.ran_steps[i] }
+    if q == store::sql_history_entries_batch() {
+      cost += s.ran_steps[i]
+      if cost > peak { peak = cost }
+      cost = 0L
+    }
+  }
+  srp_say("history.tally unread=" + size.to_string() + " pages=" + pages().to_string() + " peak_page_vm_steps=" + peak.to_string())
+  set_current_session(None)
+  s.dispose()
+  peak
+}
+
+test "runtime: idle history issues no reads and a foreground request precedes the second summary batch" {
+  let small = runtime_tally_peak(200)
+  let large = runtime_tally_peak(2000)
+  mg_must(small > 0L && large * 100L <= small * 115L, "bounded page work")
+}

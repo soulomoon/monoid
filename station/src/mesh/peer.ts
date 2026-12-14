@@ -9,7 +9,7 @@
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { type Cloud, NOT_GIVEN, UNPROTECTED, personChainsOf } from "../cloud/state.ts";
-import { BOOTSTRAP_PEER, BYTES, CHECK_BYTES, type Bytes, NoBytes, NoLink, type PeerBus, type PeerCall, Refused, type Rtt, bytesOf } from "./bus.ts";
+import { BOOTSTRAP_PEER, BYTES, CHECK_BYTES, type Bytes, LAN_ONLY, REUSE_ONLY, NoBytes, NoLink, NotLan, type PeerBus, type Meter, type PathKind, type PeerCall, Refused, type Rtt, bytesOf, meterOf } from "./bus.ts";
 import { LocalStreamHandoffError } from "./front.ts";
 import type { Addr, Connection, Endpoint, Stream } from "./native.ts";
 import { answerLock, answerLockBootstrap } from "./lock-sync.ts";
@@ -18,6 +18,7 @@ import { answerWays, waysOf } from "./ways.ts";
 import { goesThrough, onRelaysChanged, stationAddr } from "./relays.ts";
 import { peerRelaysOf } from "./peer-relays.ts";
 import { Reader } from "./serve.ts";
+import { onLan } from "./lan.ts";
 
 export const PEER_ALPN = Buffer.from("stillfail/station/1");
 /// The station transport with bytes after a head: offered first, and listed before `/1` by a station, which picks by its
@@ -206,6 +207,50 @@ async function sendBytes(stream: Stream, bytes: Bytes, failed?: (source: boolean
   }
 }
 
+/// `stream`, what it takes and what comes on it counted in `meter` (bus.ts `METER`): a write once it was taken.
+export function metered(stream: Stream, meter: Meter): Stream {
+  return new Proxy(stream, {
+    get(target, key) {
+      if (key === "write") return async (piece: Buffer) => { await target.write(piece); meter.sent += piece.length; };
+      if (key === "read") return async () => { const piece = await target.read(); if (piece !== null) meter.recv += piece.length; return piece; };
+      const v = (target as any)[key];
+      return typeof v === "function" ? v.bind(target) : v;
+    },
+  });
+}
+
+/// The kind of path `conn` goes on now, asked of it (the front's answered anew, front.ts `pathsNow`).
+async function pathNow(conn: Connection): Promise<PathKind> {
+  const paths = conn.pathsNow !== undefined ? await conn.pathsNow() : (conn.paths?.() ?? []);
+  const p = paths.find((x) => x.selected);
+  return p?.relay ? "relay" : p?.ip ? "direct" : "unknown";
+}
+
+/// How long a request that may go only on the local network waits for its connection's path to turn direct: iroh
+/// answers a dial as its handshake ends, often on a relay, and moves it to a direct path a moment later.
+export const LAN_WAIT_MS = 3_000;
+/// How often its path is asked again meanwhile.
+const LAN_ASK_MS = 250;
+
+/// Whether `conn` goes direct on the local network (mesh/lan.ts), asked of it as `pathNow` is, again every LAN_ASK_MS
+/// for `waitMs`. Its paths not given, the connection gone meanwhile, or no path chosen by then (a connection gone or
+/// dead), throws as that (`PeerGone`), never NotLan: only a path chosen off the local network is, said as what it goes
+/// by (its relay, or its address).
+async function lanWithin(conn: Connection, waitMs: number): Promise<true | string> {
+  const until = wall.now() + waitMs;
+  for (;;) {
+    const paths = conn.pathsNow !== undefined ? await conn.pathsNow() : (conn.paths?.() ?? []);
+    if (onLan(paths)) return true;
+    if (conn.isClosed()) throw new PeerGone();
+    if (wall.now() >= until) {
+      const chosen = paths.find((p) => p.selected);
+      if (chosen === undefined) throw new PeerGone();
+      return chosen.relay ? `relay ${chosen.relay}` : chosen.ip ? chosen.ip : JSON.stringify(paths);
+    }
+    await wall.sleep(LAN_ASK_MS); // timer: a deadline (a new connection's path turning direct, asked again till then)
+  }
+}
+
 /// Stations of other workspaces this one shares chats with (xshare/index.ts): whether it may ask one.
 export type Outside = { reaches(target: string, workspace: string): boolean };
 
@@ -240,6 +285,9 @@ export function lateWords(method: unknown): string {
   if (/\.(read|list|get|size|query)$/.test(m)) return "peer request timed out; it only reads: ask again";
   return "peer request timed out; execution may have happened";
 }
+/// What a request fails with when no connection to its station came within its answer time (NoLink: nothing was sent;
+/// Pion host_mesh peer_pool.pion says the same of a Connect timeout).
+export const NOT_CONNECTED = "the other station did not answer: its connection timed out";
 /// How long the receiving station waits to read a request's head line (aligned with ANSWER_MS so weak links carrying
 /// large JSON heads do not fail earlier than the caller's own deadline).
 const HEAD_READ_MS = ANSWER_MS;
@@ -308,7 +356,7 @@ const received = (conn: Connection): number | null => {
 /// ask takes at most, `idleMs` how long a request's bytes wait for the other end to take a piece (tests shorten them).
 export function peerCall(
   endpoint: Endpoint, cloud: Cloud, given?: (id: string, workspace?: string | null) => Addr, outside?: Outside, answerMs = ANSWER_MS,
-  timing: { checkMs?: number; heardMs?: number; idleMs?: number } = {},
+  timing: { checkMs?: number; heardMs?: number; idleMs?: number; lanWaitMs?: number } = {},
   meshScope?: (target: string, workspace: string | null) => string | undefined,
 ): StationCall {
   const addr = given ?? ((id: string, workspace?: string | null) => stationAddr(cloud, id, workspace ?? null));
@@ -327,6 +375,7 @@ export function peerCall(
   const checkMs = timing.checkMs ?? CHECK_MS;
   const heardMs = timing.heardMs ?? HEARD_MS;
   const idleMs = timing.idleMs ?? IDLE_MS;
+  const lanWaitMs = timing.lanWaitMs ?? LAN_WAIT_MS;
   const connections = new Map<string, Connection>();
   /// The workspace each station was last asked in: what a connection kept to it is held to as the ways change.
   const askedIn = new Map<string, string | null>();
@@ -391,7 +440,7 @@ export function peerCall(
   // its Initial packets to every relay for the connection's idle timeout, ten minutes, and to a station started again
   // meanwhile they came as `authentication failed` by the batch (2026-11-16); one that came up too late is closed.
   const dialing = new Map<string, Dial>();
-  const connected = (target: string, ws: string | null): { made: Promise<Connection>; dial: Dial | null; leave(): void } => {
+  const connected = (target: string, ws: string | null, reuseOnly: boolean): { made: Promise<Connection>; dial: Dial | null; leave(): void } => {
     const open = connections.get(target);
     if (open !== undefined && !open.isClosed()) {
       // Kept from before its relay was turned off (the workspace's ways): let go, dialed anew through those on.
@@ -400,6 +449,7 @@ export function peerCall(
       log.info("mesh", "a station's connection goes through a relay turned off: closed, dialed anew", { peer: target.slice(0, 12) });
       open.close(0, "its relay turned off");
     }
+    if (reuseOnly) throw new NoLink("no open connection to that station");
     let dial = dialing.get(target);
     if (dial === undefined) {
       let giveUp = () => {};
@@ -496,6 +546,18 @@ export function peerCall(
     let starved = false;
     // Whether bytes of this request were written to the stream (once true, a non-Refused error is ambiguous).
     let wrote = false;
+    let cancelled = false;
+    // Whether the request was given up before its connection came (its dial late): said NoLink, so nothing may go after.
+    let dialTimedOut = false;
+    const beforeWrite = () => {
+      try {
+        request?.[CHECK_BYTES]?.();
+      } catch (error) {
+        cancelled = true;
+        throw error;
+      }
+      wrote = true;
+    };
     const mark = <T>(e: T): T => {
       if (wrote && !(e instanceof Refused) && !(e instanceof NoBytes) && e !== null && typeof e === "object") {
         (e as { [MAY_HAVE_RUN]?: boolean })[MAY_HAVE_RUN] = true;
@@ -512,6 +574,17 @@ export function peerCall(
       try {
         const stream = body === null ? await c.openBi() : await within(answerMs, c.openBi(), late);
         opened = stream;
+        // (a request that may go only on the local network: its connection's path asked before anything is written)
+        const lan = lanOnly ? await lanWithin(c, lanWaitMs) : true;
+        if (lan !== true) {
+          log.info("mesh", `a copy not sent: its connection goes by ${lan}, not direct on the local network`, { peer: target });
+          void stream.reset(STOPPED).catch(() => {});
+          throw new NotLan("that station is not reached directly on this station's local network");
+        }
+        if (meter !== null) {
+          void pathNow(c).then((p) => { meter.path = p; }, () => {});
+          return metered(stream, meter);
+        }
         return stream;
       } catch (error) {
         if ((error as Error)?.message === late) starved = true;
@@ -521,23 +594,28 @@ export function peerCall(
       }
     };
     const late = lateWords(request?.method);
+    const meter = meterOf(request);
+    const lanOnly = request !== null && typeof request === "object" && request[LAN_ONLY] === true;
     // What goes after the request (a file): sent as the other end takes it, however long that is; the answer is
     // waited for answerMs once they all went.
     const body = bytesOf(request);
     // Requests are bounded and retriable by their task key: a timeout is never "not run" (ask again by the key).
     const call = async () => {
-      const dialed = connected(target, ws);
+      const dialed = connected(target, ws, request?.[REUSE_ONLY] === true);
       dial = dialed.dial;
       leave = dialed.leave;
       conn = body === null ? await dialed.made : await within(answerMs, dialed.made, late);
       leave();
+      // (its dial came up after the request was given up as not connected, another request keeping the dial: nothing
+      // goes, as its caller was told none went)
+      if (dialTimedOut) throw new NoLink(NOT_CONNECTED);
       if (!conn.alpn().equals(PEER_BYTES_ALPN)) {
         if (body !== null) throw new NoBytes("that station takes files only in chunks (it is not updated yet)");
         const stream = await open(conn);
         const before = received(conn);
         const bytes = Buffer.from(JSON.stringify({ workspace: ws, request }));
         if (bytes.length > MAX_MESSAGE) throw new Error("peer request too large");
-        wrote = true;
+        beforeWrite();
         await stream.write(bytes);
         await stream.finish();
         const watched = watch(target, conn, before);
@@ -556,14 +634,13 @@ export function peerCall(
       if (head.length > MAX_MESSAGE) throw new Error("peer request too large");
       const reader = new Reader(stream, MAX_MESSAGE);
       let answer: any;
+      beforeWrite();
       if (body === null) {
-        wrote = true;
         await stream.write(head);
         await stream.finish();
         const watched = watch(target, conn, before);
         answer = await Promise.race([reader.line(), watched.gone]).finally(watched.stop);
       } else {
-        wrote = true;
         await within(idleMs, stream.write(head), late);
         // A refusal can come before they all went (the other end read none of them): the rest is not sent.
         const answered = reader.line();
@@ -604,15 +681,20 @@ export function peerCall(
       // Set inside `call` (which TypeScript does not follow).
       const failed = conn as Connection | null;
       const dialed = dial as Dial | null;
+      if (failed === null && (error as Error)?.message === late) dialTimedOut = true;
       // (no longer waiting for its dial: the last to stop gives it up)
       leave();
       // Given up on (its answer late, its connection gone, its bytes not taken): its stream ended both ways, so that it
       // stops counting against the connection's streams, and its other end stops waiting to send an answer nobody reads.
       const stream = opened as Stream | null;
       if (stream !== null && !(error instanceof Refused) && !(error instanceof NoBytes)) void stream.reset(STOPPED).catch(() => {});
+      // A local cancellation says nothing about the connection.
+      if (cancelled) throw error;
       // Local front-to-Node Unix socket handoff failed (e.g. backlog full under local load): the remote peer QUIC
       // connection itself is healthy, so fail only this request without closing or probing/evicting the peer link.
       if (error instanceof LocalStreamHandoffError) throw mark(error);
+      // (a request kept off a path not of the local network: nothing went, and its connection is as it was)
+      if (error instanceof NotLan) throw error;
       // (its connection found gone, by this request or another: said so, whatever the stream failed with as it closed)
       if (failed !== null && found.has(failed)) throw mark(error instanceof PeerGone ? error : new PeerGone());
       // (no stream came in time on a connection that is there: it has none left to give, whatever its other end answers;
@@ -640,6 +722,9 @@ export function peerCall(
       if (!(error instanceof Refused) && !(error instanceof NoBytes) && failed !== null) void letGo(target, failed);
       // Not connected in time: the next request dials again rather than wait on this dial.
       if (failed === null && dialed !== null && dialing.get(target) === dialed) dialing.delete(target);
+      // (no connection came in time: nothing was written, and the station was not reached, as Pion's host_mesh says a
+      // Connect timeout: `unreached`, never "execution may have happened")
+      if (dialTimedOut) throw new NoLink(NOT_CONNECTED);
       throw mark(error);
     }
   };
@@ -721,7 +806,15 @@ export async function answerPeerRequest(
   const there = ours && inPeers;
   if (asRig !== null) {
     const method = request?.method;
-    if (method !== "task.changed" && !(typeof method === "string" && RIG_TELLS.has(method))) throw new Error("a rig asks nothing of a station");
+    if (method !== "task.changed" && !(typeof method === "string" && RIG_TELLS.has(method))) {
+      // A rig of `workspace` that is a whole station of another workspace (`as`) is heard as that workspace's station
+      // for the chats shared with it, as any other outsider is: what it asks for the one it is a rig of stays refused.
+      const as = request?.as;
+      if (!localIsRig && remote.hearsOutside?.() === true && typeof as === "string" && as !== "" && as !== workspace) {
+        return await remote.handleOutside(peer, request ?? null, workspace);
+      }
+      throw new Error("a rig asks nothing of a station");
+    }
     return await remote.handle(workspace, peer, request ?? null);
   } else if (bootstrap !== null) {
     const method = request?.method;

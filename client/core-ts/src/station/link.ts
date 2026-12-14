@@ -28,6 +28,7 @@ import { LIVE_RATES, HEAD, REPLAY_END, RESUMED, type Requests } from "./requests
 import { BUILD_HEADER } from "./oldest.ts";
 import { SseParser } from "../sse.ts";
 import { replyHeader } from "./wire.ts";
+import { placeStationBack } from "../choose-place.ts";
 
 /// How long a failed or ended stream waits before it is opened again; a station not reached is tried again at
 /// RECONNECT_MS, doubling up to RECONNECT_MAX_MS.
@@ -59,7 +60,31 @@ export const LOGS_KEPT = 40;
 export const MEMORY = "agentMemory";
 /// The workspace's presets on the station as it answered GET /presets last (the `presets` topic), in the link's memory.
 export const PRESETS = "presets";
-/// Its accounts' last hours as it answered GET /profiles/pace last (the `profilePace` topic), in the link's memory.
+import type { PaceCompact } from "./pace-codec.ts";
+
+export type PaceLinkState = {
+  loaded: boolean;
+  value: unknown;
+  compact: PaceCompact | null;
+  etag: string;
+  rev: string;
+  fromHour: number;
+  maxHour: number;
+  maxQuarter: number;
+  prefixKey: string;
+  prefixSha: string;
+  lastOkAt: number | null;
+  nowAt: number | null;
+  lastWrittenAt: number | null;
+  dirty: boolean;
+  writeDue: boolean;
+  writeTurn: number;
+  swrPending: boolean;
+  swrTurn: number;
+  hasLegacy: boolean;
+};
+
+/// Its accounts' last hours as it answered GET /profiles/pace last (the `profilePace` topic), persisted in `profile_pace`.
 export const PACE = "profilePace";
 /// What a web link in a message is, as the station answered GET /link-preview for it last (the `linkPreview` topic), in
 /// the link's memory: the latest few kept (each may carry its page's icon and picture inline).
@@ -76,11 +101,13 @@ export const FILE_PEEKS_KEPT = 30;
 export const MESSAGE_PEEK_KEY = "messagePeek\n";
 export const messagePeekKey = (thread: number, seq: number) => `${MESSAGE_PEEK_KEY}${thread}\n${seq}`;
 export const MESSAGE_PEEKS_KEPT = 30;
-/// Windowed concurrency and machine resource series (`GET /usage/workload`, the `stationWorkload` topic), held in RAM
-/// alone (bounded to the latest 8 windows per station; zero SQLite writes).
+/// Windowed concurrency and machine resource series (`GET /usage/workload`, the `stationWorkload` topic), persisted
+/// in the station memory namespace (`memory\nworkload\n…`) and bounded to the latest 4 windows per station.
 export const WORKLOAD_KEY = "workload\n";
 export const workloadKey = (from: number, to: number, stepMs: number) => `${WORKLOAD_KEY}${from}\n${to}\n${stepMs}`;
-export const WORKLOADS_KEPT = 8;
+export const WORKLOADS_KEPT = 4;
+/// Windows of a station held in memory at least (and every window a page shows), apart from the 4 kept.
+export const WORKLOADS_HELD = 8;
 /// One chat's row (archived or unlisted), as the station answered GET /chats?archived=1&session=… for it last (the
 /// `chatPeek` topic), in the link's memory: the latest few kept.
 export const CHAT_PEEK_KEY = "chatPeek\n";
@@ -158,19 +185,45 @@ export const LOCK_ENDED = "lock_unconfirmed";
 /// station's rates are shown) only the open sessions' live events.
 export type EventsFor = { host: boolean; logs: [string, number][]; logins?: string[]; spare?: string[] | null };
 
-/// Whether a stream opened for `open` gives what `wants` asks: the same host samples, logs, logins and spare filter.
+/// The sessions asked for before, beyond those shown, a stream asks again as it opens for one more: going back to a
+/// chat just left opens nothing (a session at rest is told nothing, one at work its live events).
+export const OPEN_KEPT = 4;
+/// The most `open=` a station takes (station/src/api/routes/events.ts).
+export const OPEN_MOST = 16;
+
+/// Whether a stream opened for `open` gives what `wants` asks: the same host samples, logs and logins, and the live
+/// events of every session `wants` asks (one let go of left on it).
+/// Whether a page shows the window `key` (`workloadKey`) of `address` now.
+function workloadShown(core: Inner, address: string, key: string): boolean {
+  for (const t of core.store.liveTopics()) {
+    if (t.topic !== "stationWorkload" || t.station !== address || !core.store.inUse(t)) continue;
+    if (workloadKey(t.from as number, t.to as number, t.stepMs as number) === key) return true;
+  }
+  return false;
+}
+
 function covers(open: EventsFor, wants: EventsFor): boolean {
-  return (
-    open.host === wants.host &&
-    equal(open.logs, wants.logs) &&
-    equal(open.logins ?? [], wants.logins ?? []) &&
-    equal(open.spare ?? null, wants.spare ?? null)
-  );
+  const spare = open.spare ?? null;
+  const asked = wants.spare ?? null;
+  if (open.host !== wants.host || !equal(open.logs, wants.logs) || !equal(open.logins ?? [], wants.logins ?? [])) return false;
+  if (spare === null || asked === null) return spare === asked;
+  if (asked.length === 0) return true;
+  if (spare.length <= OPEN_MOST) return asked.every((key) => spare.includes(key));
+  const carried = new Set(spare);
+  return asked.every((key) => carried.has(key));
+}
+
+/// The sessions shown, then of those asked last the latest `OPEN_KEPT` (never past `OPEN_MOST` with those shown).
+function openWithKept(shown: string[], recent: string[]): string[] {
+  const out = [...new Set(shown)];
+  const most = out.length + Math.min(OPEN_KEPT, OPEN_MOST - out.length);
+  for (const key of recent) if (out.length < most && !out.includes(key)) out.push(key);
+  return out.sort();
 }
 
 /// A read of a station's history (sync.ts `#history`): its path, how much of a batch it takes, and what its answer
 /// does (and the read after it, as a channel has more to bring).
-export type HistoryRead = { path: string; apply: (answer: { status: number; body: unknown }, readGen: number) => HistoryRead | null };
+export type HistoryRead = { path: string; detail?: boolean; apply: (answer: { status: number; body: unknown }, readGen: number, window: { used: boolean }) => HistoryRead | null };
 
 /// Local link diagnostics recorded as `#follow` connects, disconnects and backs off (`Link.diag`).
 export type LinkDiag = {
@@ -192,6 +245,44 @@ export type OwedRead = "screens" | "terminals" | "machineLogins";
 /// The streams opened of all links, each numbered by it (`Link.stream`).
 let streamsOpened = 0;
 
+/// A batch can put back only reads it took from the front. Release consumed slots as we go.
+export class HistoryQueue<T> {
+  #head = 0;
+  #tail = 0;
+  readonly #items = new Map<number, T>();
+  get length() { return this.#tail - this.#head; }
+  push(item: T) { this.#items.set(this.#tail++, item); }
+  take(): T {
+    const item = this.#items.get(this.#head)!;
+    this.#items.delete(this.#head++);
+    return item;
+  }
+  putBack(items: T[]) {
+    for (let i = items.length - 1; i >= 0; i--) this.#items.set(--this.#head, items[i]!);
+  }
+  snapshot(): T[] {
+    const out: T[] = [];
+    for (let i = this.#head; i < this.#tail; i++) out.push(this.#items.get(i)!);
+    return out;
+  }
+}
+
+export class HoleProbes {
+  readonly #queue = new HistoryQueue<number>();
+  readonly #ids = new Set<number>();
+  get length() { return this.#queue.length; }
+  push(id: number) {
+    if (this.#ids.has(id)) return;
+    this.#ids.add(id);
+    this.#queue.push(id);
+  }
+  take() {
+    const id = this.#queue.take();
+    this.#ids.delete(id);
+    return id;
+  }
+}
+
 export class Link {
   readonly address: string;
   readonly addr: StationAddr;
@@ -204,7 +295,15 @@ export class Link {
   generation = 0;
   /// The stream open now (or opening), and what it was opened for; the one it replaces, until it is open.
   events: { fiber: Fiber.Fiber<void, never>; wants: EventsFor } | null = null;
+  /// The generation of the stream that opened last: one opening (or waiting to try again) is never begun again for a
+  /// change; each try asks as it is wanted then, and it is looked at again as it opens (`openEvents`).
+  openedGeneration = -1;
+  /// How many times a stream of it opened (each one, a stream back in the same reconnect loop too): what a read answered
+  /// without what it asked is asked again on the next.
+  streamsOpened = 0;
   replaced: Fiber.Fiber<void, never> | null = null;
+  /// The sessions shown, the latest first (`OPEN_MOST`): those a stream opened asks again (`openWithKept`).
+  recentOpen: string[] = [];
   /// When the open stream last gave anything; null while none is open.
   heard: number | null = null;
   /// Whether the open stream came by the Hub (`via: "hub"`), which keeps it alive by its own WebSocket's pings (the
@@ -235,6 +334,8 @@ export class Link {
   ratesSupported: boolean | null = null;
   /// Threads whose summaries are read again once a burst of events is over.
   readonly dirty = new Set<number>();
+  /// A chat-changed requires a station summary even if a concurrent append accounts for every n.
+  readonly changedThreads = new Set<number>();
   /// Unlisted sessions whose detail has been read on this link so stale cached turns reconcile once per connection.
   readonly unlistedRead = new Set<string>();
   flushing = false;
@@ -249,10 +350,22 @@ export class Link {
   /// logins, jobs' logs…), kept with them (memory.ts).
   readonly memory: Memory;
   /// Whether the usage held is as the station has it: read since it last said its usage changed.
+  /// Whether its stream says it reads usage by day (`stillfail-usage-days`): null till a stream of this run opened.
+  usageDays: boolean | null = null;
+  usageBlocks = false;
+  usageMismatch = false;
   usageCurrent = false;
   /// Since the usage held was read: when the earliest call the station recorded since was made, as it said (what is
   /// read again of it, from that day on); null where it said a change without when (all of it), none where it said none.
   usageFrom: number | null | undefined = undefined;
+  /// Next `/usage` read must fetch the full 60-day window (set on coverage/baseline mismatch or authGen refresh).
+  usageForceWhole = false;
+  /// A `/usage` read is already queued in the scheduler for this link.
+  usageQueued = false;
+  /// Fleet opened and requires `remoteRuns` on the next/re-fetched `/usage` read.
+  usageWantRemoteRuns = false;
+  /// Whether the currently in-flight `/usage` request asked for `remoteRuns`.
+  usageInFlightRemoteRuns = false;
   /// The chat list the station makes once for everyone (`GET /chats?shared=1`, chat-row.ts), by row id (null till read).
   sharedRows: Map<string, Record<string, any>> | null = null;
   /// All row ids currently in the station's shared list (including unchanged rows backed by persisted `chat` + `shared_sidecar`).
@@ -263,6 +376,8 @@ export class Link {
   sharedReadSeq = 0;
   /// Monotonic dirty counters for in-flight conditional GET (`304`) race protection.
   overviewDirtyGen = 0;
+  // Keep the lower bound after confirmation too. Older answers must never replace the new overview.
+  moveReadAfter = 0;
   marksDirtyGen = 0;
   sharedDirtyGen = 0;
   /// Conditional validators staged until `#made` commits `shared_meta` / `shared_mark` in one SQLite transaction.
@@ -307,17 +422,21 @@ export class Link {
   sharedChangesRefused: number | null = null;
   /// Verified station build from the open stream's `stillfail-build` header (null if unknown).
   build: string | null = null;
-  /// Revision token of the last `GET /profiles/pace?v=2` response held in `memory` (in-memory only, never persisted).
-  paceRev: string | null = null;
+  /// Compact profile pace state (in-memory view + persisted `profile_pace` ETag/rev/bounds + 60s write/30s SWR state).
+  pace: PaceLinkState | null = null;
   /// When the station said it has no POST /batch (one from before): its history is read a request a read a while.
   batchRefused: number | null = null;
   /// What is left of the sweep of its history under way (#history), and what the sweep asked (each read once).
-  history: HistoryRead[] = [];
+  history = new HistoryQueue<HistoryRead>();
+  historyDetails = new HistoryQueue<HistoryRead>();
   /// What is left of the rest of it, brought only while the lane has nothing else to do (#history `idle`).
-  idleHistory: HistoryRead[] = [];
+  idleHistory = new HistoryQueue<HistoryRead>();
+  restCursor: Generator<void | "busy", HistoryQueue<HistoryRead>> | null = null;
   /// The rest of the sweep not looked for yet: its workspace was out of view as the sweep was prepared (sync.ts
   /// `#workspaceInView`). Looked for, and brought, once it is in view.
   idleHistoryOwed = false;
+  /// Long threads' holes still to look for, a window a turn, as the rest is looked for (sync.ts `#probe`).
+  holeProbes = new HoleProbes();
   /// The sweep whose first is all asked (sync.ts `#historyRest`): from then on its rest may go while in view.
   historyFirstDone = 0;
   /// Done as its workspace goes out of view: a batch of the rest under way gives way, what did not come put back.
@@ -329,7 +448,7 @@ export class Link {
   /// was, until the threads it found behind have their latest on the device. Before it has looked (`tallied`), what is
   /// behind is not known; null once caught up, or while it is not reached. `epoch` and `boosted` deduplicate
   /// opened-thread priority refreshes within one catching period.
-  catching: { epoch: number; tallied: boolean; behind: Set<number>; boosted: Set<number> } | null = null;
+  catching: { epoch: number; tallied: boolean; tallyCaught?: Set<number>; behind: Set<number>; boosted: Set<number> } | null = null;
   catchingEpoch = 0;
   /// Whether its open jobs' list was answered on this link (sync.ts `#read` of `jobs`): only then is a job it has not
   /// one it has none of (topics.ts `job`: gone), not one still to come.
@@ -702,12 +821,14 @@ export class Links {
       bound: (prefix, most) => core.data.boundStationMemory(address, prefix, most),
       now: () => core.host.nowMs(),
       later: (ms, run) => void core.runner.fork(Effect.andThen(laterSleep(ms), Effect.sync(run)), scoped),
+      shown: (key) => key.startsWith(WORKLOAD_KEY) && workloadShown(core, address, key),
     };
     const memory = new Memory(
       keeper,
-      [[LOG_KEY, LOGS_KEPT], [LINK_PREVIEW_KEY, LINK_PREVIEWS_KEPT], [FILE_PEEK_KEY, FILE_PEEKS_KEPT], [MESSAGE_PEEK_KEY, MESSAGE_PEEKS_KEPT], [CHAT_PEEK_KEY, CHAT_PEEKS_KEPT], [WORKLOAD_KEY, WORKLOADS_KEPT]],
-      [PRESETS, LOG_KEY, WORKLOAD_KEY],
+      [[LOG_KEY, LOGS_KEPT], [LINK_PREVIEW_KEY, LINK_PREVIEWS_KEPT], [FILE_PEEK_KEY, FILE_PEEKS_KEPT], [MESSAGE_PEEK_KEY, MESSAGE_PEEKS_KEPT], [CHAT_PEEK_KEY, CHAT_PEEKS_KEPT], [WORKLOAD_KEY, WORKLOADS_KEPT, WORKLOADS_HELD]],
+      [PRESETS, LOG_KEY],
       [[LAST_SEEN, LAST_SEEN_KEEP_MS]],
+      [WORKLOAD_KEY],
     );
     const link = new Link(address, addr, scoped, memory);
     this.#links.set(address, link);
@@ -815,7 +936,7 @@ export class Links {
     );
   }
 
-  setLink(address: string, value: Record<string, unknown>): void {
+  setLink(address: string, value: Record<string, unknown>, opening = false): void {
     const link = this.#links.get(address);
     if (!link) return;
     const state = value.state;
@@ -829,6 +950,14 @@ export class Links {
     // Gone as its update takes it down: said so from the moment it goes, not only once it is taken for offline.
     if (state !== "online" && value.cause !== "lock" && value.cause !== "network" && this.#updating(address)) value = { ...value, cause: "updating" };
     link.state = value;
+    if ((state === "online") !== (was === "online") && this.#core.views?.anyMoving(address)) {
+      link.moveReadAfter = this.#core.views.local.checkMoves(address);
+      // An open stream can recover from missed pings without going through snapshot or resume.
+      if (state === "online" && !opening) this.#core.runner.fork(Effect.ignore(this.#core.stations.overviewNow(address)), link.scoped);
+    } else if (state === "online" && was !== "online") {
+      // The last move may have finished while down. Keep the lower bound for late answers.
+      this.#core.views?.local.movesCurrent(address);
+    }
     // Not reached: nothing is being caught up on (its stream says so again once it opens).
     if (state !== "online") link.catching = null;
     this.#told.changed(address, "link");
@@ -839,6 +968,8 @@ export class Links {
       this.#core.downloads?.stationBack(address);
       this.#core.fill?.stationBack(address);
       this.#core.membershipsBack?.(address);
+      // (and what a station from before answered of where a new chat goes asked of it again: choose-place.ts)
+      if (this.#core.choose !== undefined) placeStationBack(this.#core.choose, address);
     }
   }
 
@@ -873,7 +1004,11 @@ export class Links {
     const link = this.#links.get(address);
     if (!link || !this.reachable(address)) return;
     const wants = this.#wants(address);
+    if (wants.spare) link.recentOpen = [...new Set([...wants.spare, ...link.recentOpen])].slice(0, OPEN_MOST);
     if (!anew && link.events && covers(link.events.wants, wants)) return;
+    // Still opening: it goes on opening, and is looked at again once it has (as many changes meanwhile as one).
+    if (!anew && link.events && link.openedGeneration !== link.generation) return;
+    if (wants.spare) wants.spare = openWithKept(wants.spare, link.recentOpen);
     // Handed over from a stream that is open and alive (wanted for more or less now): it kept the records current until
     // the new one opens, so the new one reads nothing again (it goes on from the old one's last event, `since`; a
     // station that cannot tell all after it says `missed`, and is read afresh). One quiet past a keepalive may have died
@@ -889,8 +1024,13 @@ export class Links {
       link.replaced = link.events.fiber;
     }
     const generation = ++link.generation;
+    // The link's wait is the new one's from here: one the one before waited (to try again) shows no more, before the new
+    // one may set its own as it starts, and is told once it is in place (`link.events`).
+    const waited = link.diag !== null && (link.diag.retryAt !== null || link.diag.retryWaitMs !== null);
+    if (waited) this.#setDiag(link, { retryAt: null, retryWaitMs: null }, false);
     const fiber = this.#core.runner.fork(this.#follow(link, wants, generation, handover), link.scoped);
     link.events = { fiber, wants };
+    if (waited) this.#told.changed(address, "link");
   }
 
   /// The stream's path for `wants`, each session asked for from the transcript items held; `since`: the last event the
@@ -973,13 +1113,20 @@ export class Links {
             // Asked anew each time: a session is followed from what is held of it by then. From the last event heard
             // (taking over from a stream still open, or coming back after one went): what came after it comes first.
             const since = link.cursor.since;
+            // (each try asks as it is wanted now: a change made while the one before opened, or failed)
+            if (link.events && link.generation === generation) {
+              wants = self.#wants(address);
+              if (wants.spare) wants.spare = openWithKept(wants.spare, link.recentOpen);
+              link.events.wants = wants;
+            }
             const path = self.#path(address, wants, since);
             const sent = core.host.nowMs();
             const races = self.#requests.wire.races?.() ?? false;
             // Still opening as the UI comes back from being away since before: tried anew.
             const dropped = Effect.flatMap(
               core.wakes.until((w) => {
-                if (!w.forTarget(address)) return false;
+                // (one its successor took over from leaves the wake to the successor's own)
+                if (!w.forTarget(address) || link.generation !== generation) return false;
                 self.#noteWake(link, w);
                 if (w.suspectsConnections() || w.dropsRequest(sent)) {
                   if (!(!races && w.dropsRequest(sent))) self.#retrying(address);
@@ -993,10 +1140,20 @@ export class Links {
             // station killed and started anew, its connection left open here: every open waited on it for good).
             const slow = Effect.sleep(STREAM_IDLE_MS).pipe(Effect.as({ slow: true } as const)); // timer: a timeout
             const streamReadGen = core.store.authGen.workspaceAuthGen(ofAddress(address));
-            const opened = yield* Effect.raceAllFirst([Effect.result(self.#requests.stream(link.addr, path, span.context)), dropped, slow]);
+            // Stopped while it opened (its successor opened, or the link went): its try ends, said so.
+            const opened = yield* Effect.raceAllFirst([Effect.result(self.#requests.stream(link.addr, path, span.context)), dropped, slow]).pipe(
+              Effect.onInterrupt(() => Effect.sync(() => span.cancel())),
+            );
+            // Its successor took over meanwhile: it touches nothing of the link (the way, the state, the successor's wait),
+            // however this one's try ended.
+            if (link.generation !== generation) {
+              span.cancel();
+              return { done: true } as const;
+            }
             if ("slow" in opened) {
               self.#requests.wire.reset?.(link.addr);
               span.fail();
+              span.set("error.type", "timeout");
               span.end();
               if (self.#mayPostWakeHurry(link, startWakeGen, hurriedWakeGen)) {
                 hurriedWakeGen = link.wakeGen;
@@ -1018,8 +1175,6 @@ export class Links {
               span.end();
               return { again: true, why: GONE } as const;
             }
-            // Its successor took over meanwhile.
-            if (link.generation !== generation) return { done: true } as const;
             if (link.replaced) {
               core.runner.interrupt(link.replaced as Fiber.Fiber<unknown, unknown>);
               link.replaced = null;
@@ -1056,10 +1211,24 @@ export class Links {
             const streamBuild = replyHeader(opened.success, BUILD_HEADER);
             if (typeof streamBuild === "string" && streamBuild !== "") link.build = streamBuild;
             // Live events are not in the event log. Even a resumed stream gives a new snapshot of running sessions.
+            const daily = replyHeader(opened.success, "stillfail-usage-days") === "1";
+            if (daily || link.usageDays) {
+              link.usageCurrent = false;
+              link.usageBlocks = false;
+              link.usageForceWhole ||= !daily;
+            }
+            link.usageDays = daily;
             self.#told.ratesOpened(address, replyHeader(opened.success, LIVE_RATES) === "1");
             self.#setDiag(link, { misses: 0, slowBackoff: false, retryAt: null, retryWaitMs: null, downAt: null, cloudDown: core.status.cloudDown() }, false);
             if (!handing && link.state.state !== "online") self.#told.freshOpening?.(address);
-            self.setLink(address, { state: "online" });
+            // (counted before its readers are told it is online: what they asked on the stream before is asked again)
+            link.streamsOpened++;
+            self.setLink(address, { state: "online" }, !handing);
+            // What it is wanted for changed while it opened: taken over once by one asking as it is wanted now.
+            link.openedGeneration = generation;
+            if (link.events && link.generation === generation && !covers(link.events.wants, self.#wants(address))) {
+              self.openEvents(address, false);
+            }
             // Told what came after the last event heard (RESUMED): nothing is read again. Otherwise (the first stream,
             // one that could not be resumed, a station from before) what the station holds is read now, in the trace of
             // its connecting; unless this stream took over from one still open (a station from before resuming says
@@ -1197,6 +1366,7 @@ export class Links {
               let authStale = false;
               let left = false;
               const burst = parser.feed(chunk);
+              const wasEstablished = established;
               if (!established) {
                 for (const [evName, , evId] of burst) {
                   if (resumed) {
@@ -1215,6 +1385,8 @@ export class Links {
                   }
                 }
               }
+              // (established on the Hub: its backoff of handing streams back to it begins anew, `HubStationWire`)
+              if (viaHub && established && !wasEstablished) opened.success.established?.();
               // (what a later event of the burst makes nothing of is not told: burst.ts)
               const told = coalesced(burst);
               let sliceAt = core.host.monotonicMs();
@@ -1316,7 +1488,10 @@ export class Links {
             return { again: woke || authFast || postWakeHurry || postFreezeIdle || (!authRotated && standing && lasted >= RECONNECT_MS && brief <= 1), hurry, why, lasted, bytes: opened.success.came?.bytes ?? read, read, events } as const;
           }),
         );
-        if ("done" in ended) return;
+        // Its successor took over as it ended: what comes next (the wait, what it says of the link) is the successor's.
+        if ("done" in ended || link.generation !== generation) return;
+        // (ended: the next try is one opening, asking as it is wanted then)
+        link.openedGeneration = -1;
         if ("again" in ended) {
           previous = "lasted" in ended
             ? { why: ended.why ?? "", lasted: ended.lasted ?? 0, bytes: ended.bytes ?? 0, read: ended.read ?? 0, events: ended.events ?? 0 }
@@ -1363,6 +1538,9 @@ export class Links {
             back.pipe(Effect.as("back" as const)),
           ),
         );
+        // Its successor took over while it waited (opened anew, its own try failed and waiting in turn): its wait, its
+        // tries and what woke it are the successor's to say, never this one's.
+        if (link.generation !== generation) return;
         self.#told.freshBackoff?.(address, Math.max(0, core.host.monotonicMs() - waitFromMono), offline);
         const byWake = woken !== null && woken !== "back";
         if (byWake) self.#noteWake(link, woken.wake);

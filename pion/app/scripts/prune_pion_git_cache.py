@@ -127,13 +127,18 @@ def verify_and_prune(cache_dir: Path, lock_paths: list[Path]) -> tuple[bool, str
 
     pinned_revs = {rev for rev, _ in pairs}
     dropped_repos = False
-    for mirror_name in ("repos", "repos-v2"):
+    for mirror_name in ("repos", "repos-v2", "trash"):
         repos_dir = cache_dir / mirror_name
         if repos_dir.exists() or repos_dir.is_symlink():
             _force_remove(repos_dir)
             dropped_repos = True
 
     dropped_entries = 0
+    if cache_dir.is_dir():
+        for entry in sorted(cache_dir.iterdir()):
+            if ".tmp." in entry.name:
+                _force_remove(entry)
+                dropped_entries += 1
     for bucket in ("checkouts", "sparse"):
         bucket_dir = cache_dir / bucket
         if bucket_dir.is_dir():

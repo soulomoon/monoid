@@ -9,7 +9,7 @@ import { crc32, deflateRawSync, inflateRawSync } from "node:zlib";
 import { entriesInBlob, makeApk, parseHeader, readOld, wholeFiles, zipEntries } from "../scripts/delta.ts";
 
 // An Android update's delta is made into the released APK by the app's own applier (dev.mbui.Delta, Java, its deflater
-// JZlib), the release's APK repacked first by the same code (tools/apk). Here: the Java applier makes the new APK byte
+// JZlib), the release's APK repacked first by the same code (platform/apk). Here: the Java applier makes the new APK byte
 // for byte from what scripts/delta.ts made, refuses what is not its delta, and repack keeps every entry's contents.
 // With DELTA_APK_OLD and DELTA_APK_NEW (two released APKs), the same on them, with what it took said.
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -19,7 +19,7 @@ const has = (cmd: string) => spawnSync(cmd, ["-version"], { encoding: "utf8" }).
 const skip = has("javac") && has("java") ? false : "no javac or java here: the Java applier is not tested";
 
 let compiled: string | undefined;
-/** Delta.java and JZlib compiled once, for this JVM (as tools/apk compiles them). */
+/** Delta.java and JZlib compiled once, for this JVM (as platform/apk compiles them). */
 function classes(): string {
   if (compiled) return compiled;
   const dir = mkdtempSync(join(tmpdir(), "delta-apk-classes-"));

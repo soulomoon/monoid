@@ -74,6 +74,7 @@ function between(burst: readonly Heard[]): ([string, string] | null)[] {
   const set = new Map<string, unknown>();
   const del = new Set<string>();
   const profilesPatch = new Map<string, unknown>();
+  let positions: Map<string, number> | undefined;
   for (const i of patches) {
     let data: unknown;
     try {
@@ -89,7 +90,10 @@ function between(burst: readonly Heard[]): ([string, string] | null)[] {
       for (const [k, v] of Object.entries(s)) {
         set.set(k, v);
         del.delete(k);
-        if (k === "profiles") profilesPatch.clear();
+        if (k === "profiles") {
+          profilesPatch.clear();
+          positions = undefined;
+        }
       }
     }
     if (Array.isArray(d)) {
@@ -97,7 +101,10 @@ function between(burst: readonly Heard[]): ([string, string] | null)[] {
         if (typeof k !== "string") continue;
         del.add(k);
         set.delete(k);
-        if (k === "profiles") profilesPatch.clear();
+        if (k === "profiles") {
+          profilesPatch.clear();
+          positions = undefined;
+        }
       }
     }
     const pp = data.profilesPatch;
@@ -113,14 +120,19 @@ function between(burst: readonly Heard[]): ([string, string] | null)[] {
         if (set.has("profiles")) {
           const base = set.get("profiles");
           if (!Array.isArray(base)) return out;
-          const arr = base.slice();
-          for (const [id, item] of items) {
-            const idx = arr.findIndex((x) => isObject(x) && x.id === id);
-            if (idx < 0) return out;
-            arr[idx] = item;
+          // JSON.parse gave this burst its own array. Index it once, even across many one-row frames.
+          if (!positions) {
+            positions = new Map();
+            for (let j = 0; j < base.length; j++) {
+              const row = base[j];
+              if (isObject(row) && typeof row.id === "string" && !positions.has(row.id)) positions.set(row.id, j);
+            }
           }
-          set.set("profiles", arr);
-          profilesPatch.clear();
+          for (const [id, item] of items) {
+            const idx = positions.get(id);
+            if (idx === undefined) return out;
+            base[idx] = item;
+          }
         } else {
           for (const [id, item] of items) profilesPatch.set(id, item);
         }

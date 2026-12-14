@@ -163,6 +163,10 @@ struct PairState {
   mut serial : Int
   mut runs : Int
   mut begin_seq : Int64
+  // `approvePending` calls under way, by id: one asked again meanwhile answered with the same (`approvingPending`)
+  approving : Map[String, Array[(Result[base_codec::Json, protocol::CoreError]) -> Unit]]
+  // a prune of what is kept asked as the prompts were read (`pruneAsked`): one a turn
+  mut prune_asked : Bool
 }
 
 fn PairState::new() -> PairState {
@@ -180,6 +184,8 @@ fn PairState::new() -> PairState {
     serial: 0,
     runs: 0,
     begin_seq: 0L,
+    approving: Map::new(),
+    prune_asked: false,
   }
 }
 
@@ -279,6 +285,10 @@ pub fn ClientCore::take_pair_touched(self : ClientCore) -> (Bool, Bool) {
 fn ClientCore::pair_told(self : ClientCore, prompts : Bool, lock : Bool) -> Unit {
   if prompts {
     self.pair.touched_prompts = true
+    if self.inbox_feature_enabled() {
+      self.device_touch("workspaceMarks")
+      self.push_topic_changes("workspaceMarks")
+    }
   }
   if lock {
     self.pair.touched_lock = true
@@ -588,12 +598,17 @@ fn pair_two(n : Int) -> String {
   if n < 10 { "0" + n.to_string() } else { n.to_string() }
 }
 
-/// 14:05 前有效: when a code is too old, as the clock says it here (`untilText`, `format.clock`).
+/// 14:05 前有效: when a live code is too old, as the clock says it here (`untilText`, `format.clock`).
 fn ClientCore::pair_until_text(self : ClientCore, until : Int64) -> String {
   let local_min = until / 60000L + self.utc_offset_min.to_int64()
   let day_min = ((local_min % 1440L) + 1440L) % 1440L
   let time = pair_two((day_min / 60L).to_int()) + ":" + pair_two((day_min % 60L).to_int())
   i18n::tr(self.lang, "core-misc.lock.pairUntil", [("time", time)])
+}
+
+/// 12月12日 14:05 前有效: when a 24h persisted pending approval is too old (`pendingUntilText`, `format.dateClock`).
+fn ClientCore::pair_pending_until_text(self : ClientCore, until : Int64) -> String {
+  i18n::tr(self.lang, "core-misc.lock.pairUntil", [("time", views::format_date_clock(until, self.utc_offset_min, self.lang))])
 }
 
 /// A workspace's name as people know it (`nameOf`): the cloud view's, else its id.
@@ -618,7 +633,9 @@ fn pair_live(d : lock::Device, now : Double) -> Bool {
 // ── the calls ──
 
 /// A `lockPrompt.*` call (`runPrompt`): `deny {device}`, a new device showing this one's code turned away; `hide
-/// {device}`, its prompt closed (the code still good); `state`, the `lockPrompts` topic's value.
+/// {device}`, its prompt closed (the code still good); `approvePending {id}`, an approval proved here that did not
+/// finish, asked again on the person's press; `dismissPending {id}`, that one no longer offered
+/// (`cc_lock_pair_pending.pion`); `state`, the `lockPrompts` topic's value.
 fn ClientCore::call_lock_prompt(self : ClientCore, id : Int64, name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
   if name == "lockPrompt.state" {
     return match self.evaluate_lock_prompts_topic(id, protocol::Topic::{ name: "lockPrompts", params: [] }) {
@@ -626,12 +643,45 @@ fn ClientCore::call_lock_prompt(self : ClientCore, id : Int64, name : String, pa
       other => other
     }
   }
+  if name == "lockPrompt.approvePending" || name == "lockPrompt.dismissPending" {
+    let pid = match proto_str(params, "id") {
+      Some(d) => d
+      None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: "id: expected a string" }))
+    }
+    if name == "lockPrompt.dismissPending" {
+      return match self.pair_pending_dismiss(pid) {
+        Ok(found) => {
+          // Only a miss routes back to the primary. An unreadable account may still own the id.
+          if !found && self.all_cores() is Some(cores) {
+            for core in cores {
+              if core.pair_pending_read() is Err(e) {
+                return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "storage", message: e }))
+              }
+            }
+          }
+          Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+        }
+        Err(e) => Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "storage", message: e }))
+      }
+    }
+    return self.answer_once(fn(say : (protocol::CoreEvent) -> Unit) -> Unit {
+      self.pair_pending_approve_k(pid, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+        match r {
+          Ok(v) => say(protocol::CoreEvent::Ok(id, v, None))
+          Err(e) => say(protocol::CoreEvent::Err(id, e))
+        }
+      })
+    })
+  }
   let device = match proto_str(params, "device") {
     Some(d) => d
     None => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "invalid_params", message: "device: expected a string" }))
   }
   if name == "lockPrompt.deny" {
-    self.pair_deny(device)
+    match self.pair_deny(device) {
+      Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "storage", message: e }))
+      Ok(_) => ()
+    }
   } else {
     self.pair_hide(device)
   }
@@ -932,6 +982,24 @@ fn ClientCore::pair_adopt_said(self : ClientCore, ws : String, p : base_codec::J
     }
     _ => p
   }
+}
+
+fn ClientCore::own_lock_view(self : ClientCore, inp : views::SafeModeInput, metadata : Option[Array[base_codec::Json]]) -> Option[base_codec::Json] {
+  let sub = self.membership.effective_sub()
+  if sub == "" || sub != inp.viewer_sub { return None }
+  let standing = self.personal_standing()
+  let devices = if standing == "member" {
+    match self.personal_pin_view().devices { Some(ds) => ds.values(); None => [] }
+  } else { [] }
+  let st = self.lock_writes.personal
+  let checking = standing == "none" && (st.page_reading || !st.page_checked) && self.needs_personal_read()
+  Some(views::lock_own(inp, standing, self.personal_key(), devices, self.pair_now_secs(), self.lang, self.cloud_origin, metadata, checking))
+}
+
+fn ClientCore::own_device_count(self : ClientCore) -> Option[Int] {
+  if self.membership.effective_sub() != "" && self.personal_standing() == "member" {
+    match self.personal_pin_view().devices { Some(ds) => Some(ds.length()); None => None }
+  } else { None }
 }
 
 /// The `lock` topic's value with this device's try in its `me` (`lockView`'s `pair`), where it waits there (not in the

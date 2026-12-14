@@ -8,7 +8,7 @@
 import { tr, type Lang } from "../ops/i18n.ts";
 
 /// The runtimes that take a cap.
-export const CONTEXT_RUNTIMES: readonly string[] = ["claude", "codex", "agy"];
+export const CONTEXT_RUNTIMES: readonly string[] = ["claude", "codex", "agy", "mar"];
 /// The least a cap can be: Claude Code's autoCompactWindow takes 100,000 tokens and up.
 export const CONTEXT_LEAST = 100_000;
 /// The most: past any model's window (one past its own is its whole window anyway).

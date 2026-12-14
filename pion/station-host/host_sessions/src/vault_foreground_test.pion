@@ -1,0 +1,98 @@
+import "host_shim"
+import "host_upkeep"
+import "host_vault"
+import "station_sys"
+
+// Unit tests have no World for scope/spawn. The child confirms the write lock, then waits for the
+// caller's signal before it starts the 400 ms interval. A second SQLite writer measures that interval
+// with its own busy timeout. Neither connection crosses a thread boundary.
+let VAULT_LOCKER : String =
+"import sqlite3, sys\n" +
+"from contextlib import closing\n" +
+"with closing(sqlite3.connect(sys.argv[1])) as db, closing(sqlite3.connect(sys.argv[1], timeout=0.4)) as probe:\n" +
+"    db.execute('BEGIN IMMEDIATE')\n" +
+"    try:\n" +
+"        print('L', flush=True)\n" +
+"        if sys.stdin.readline():\n" +
+"            try:\n" +
+"                probe.execute('BEGIN IMMEDIATE')\n" +
+"            except sqlite3.OperationalError as e:\n" +
+"                if str(e) != 'database is locked': raise\n" +
+"            else: raise AssertionError('writer did not hold the lock')\n" +
+"    finally: db.rollback()\n"
+
+fn during_vault_lock[T](path : String, write : () -> Result[T, String]) -> Result[T, String] {
+  let id = clock_monotonic_us()
+  let child = station_sys::proc_spawn(id, station_sys::SpawnOptions::{
+    program: "python3", args: ["-c", VAULT_LOCKER, path], env: None, cwd: "",
+    new_pgid: false, strip_malloc_space_efficient: false, pipe_stdin: true, pipe_stdout: true, pipe_stderr: false,
+  })?
+  let end = host_shim::now_ms() + 10000L
+  let mut result : Result[T, String] = Err("writer did not signal the lock")
+  let mut started = false
+  while true {
+    let left = end - host_shim::now_ms()
+    if left <= 0L { break }
+    match host_shim::wait(left) {
+      Some(host_shim::HostEvent::Sys(key, payload)) if key == id =>
+      match station_sys::decode_sys_event(payload) {
+        Some(station_sys::SysEvent::ProcStdout(bytes)) if !started && bytes.to_string().contains("L") => {
+          started = true
+          let start = clock_monotonic_us()
+          if child.write_stdin("go\n".to_bytes()) {
+            result = write()
+            if result.is_ok() && clock_monotonic_us() - start <= 250000L {
+              result = Err("write did not wait for the lock")
+            }
+          }
+          let _ = child.close_stdin()
+        }
+        Some(station_sys::SysEvent::ProcExit(status)) => {
+          let _ = child.close()
+          if status.code != 0 || status.signal != 0 { return Err("SQLite writer failed") }
+          return result
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  let _ = child.close_stdin()
+  let _ = child.close()
+  Err("SQLite writer did not exit")
+}
+
+test "foreground vault browse and use cards each wait for a concurrent SQLite writer" {
+  let (dir, path) = bpb_tmp_db("vault-cards")
+  let db = bpb_open(path)
+  lrm_exec(db, "PRAGMA journal_mode=WAL")
+  vdp_ok(host_vault::ensure_vault_use_index_schema(db), "vault schema")
+  lrm_exec(db,
+    "INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,created_by,created_at,last_active_at) VALUES('s','w','c','thread','claude','p','room','tok','lin@example.com',1,1);" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1.0',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','c',1);" +
+    "INSERT INTO vault_requests(ws,id,session,status,body) VALUES('w','r_browse','s','pending','{}'),('w','r_use','s','pending','{}');",
+  )
+  let caller = host_vault::Caller::{ token: "tok", workspace: "w" }
+  let words = host_upkeep::words_for("en")
+  let browse = host_vault::BrowseAsked::{ request: "r_browse", owner: "lin@example.com", reason: "deploy", workspace: "", session: "s" }
+  let use = host_vault::UseAsked::{
+    request: "r_use", name: "deployment", reason: "deploy", command: "", mode: "env", hosts: [],
+    owner: browse.owner, scopes: ["once"], timeout: ("idle", 3600), cross: None, mine: false, mine_ask: false,
+    reused: "", run_on: "", reply: "asked",
+  }
+  let listed = during_vault_lock(path, fn() -> Result[String, String] {
+    post_browse_card(dir, None, caller, browse, words)
+  })
+  let asked = during_vault_lock(path, fn() -> Result[String, String] {
+    post_use_card(dir, None, caller, use, words)
+  })
+  let linked = lrm_count(db,
+    "SELECT count(*) AS n FROM vault_requests r JOIN entries e ON e.thread=r.thread AND e.ts=r.card_ts " +
+    "WHERE r.thread=1 AND r.status='pending' AND json_extract(e.card,'$.vault.request')=r.id", [])
+  db.close()
+  lrm_rm_dir(dir)
+  if let Err(e) = listed { panic("browse card: " + e) }
+  if let Err(e) = asked { panic("use card: " + e) }
+  debug_assert(linked == 2L, "each request links to its card in the chat")
+}

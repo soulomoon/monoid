@@ -1,0 +1,148 @@
+import "base_codec"
+import "sql_db"
+
+// Spending-only Comma refreshes narrow `outflowUsage` and stats tombstoning to the last two UTC days
+// (`comma_recent_usage_from`, station/test/comma-usage-recent-2d.test.ts) while keeping 31-day `outflowChats`
+// (`comma_build_from`) so older stats and tasks are never tombstoned and the hourly full build reconciles >2d rows.
+
+let R2_DAY : Int64 = 86400000L
+// 2026-12-13 12:00:00 UTC
+let R2_NOW : Int64 = 1797163200000L
+
+fn r2_usage_row(day : String, session : String, input : Int) -> String {
+  "{\"day\":\"" + day + "\",\"session\":\"" + session + "\",\"thread\":1,\"person\":\"ann@x\",\"account\":\"cc\",\"runtime\":\"claude\",\"model\":\"m\",\"calls\":1,\"input\":" + input.to_string() + ",\"cacheRead\":0,\"cacheWrite\":0,\"output\":0}"
+}
+
+fn r2_chat_row(thread : Int, title : String, updated_at : Int64) -> String {
+  "{\"thread\":" + thread.to_string() + ",\"title\":\"" + title + "\",\"createdBy\":\"ann@x\",\"updatedAt\":" + updated_at.to_string() + ",\"state\":\"done\",\"active\":false}"
+}
+
+fn r2_active_usage(idb : sql_db::Db) -> Array[(String, Int)] {
+  let stats = match RevIndex::open(idb, "stats_index") { Ok(s) => s; Err(e) => panic(e) }
+  let rows = match stats.since(0L, 1000) { Ok(rs) => rs; Err(e) => panic(e) }
+  let out : Array[(String, Int)] = []
+  for r in rows {
+    if r.removed || r.kind != "usage" { continue }
+    let j = match base_codec::json_parse(r.json) { Ok(v) => v; Err(_) => panic("bad usage json") }
+    let day = field(j, "day")
+    let sess = field(j, "session")
+    let inp = match base_codec::json_get(j, "input") { Some(Num(d, _)) => d.to_int(); _ => -1 }
+    out.push((day + ":" + sess, inp))
+  }
+  out
+}
+
+fn r2_active_tasks(idb : sql_db::Db) -> Array[String] {
+  let tasks = match RevIndex::open(idb, "task_index") { Ok(t) => t; Err(e) => panic(e) }
+  let rows = match tasks.since(0L, 1000) { Ok(rs) => rs; Err(e) => panic(e) }
+  let out : Array[String] = []
+  for r in rows {
+    if r.removed { continue }
+    let j = match base_codec::json_parse(r.json) { Ok(v) => v; Err(_) => panic("bad task json") }
+    out.push(field(j, "task"))
+  }
+  out
+}
+
+fn r2_has_usage(rows : Array[(String, Int)], k : String, v : Int) -> Bool {
+  for r in rows { if r.0 == k && r.1 == v { return true } }
+  false
+}
+
+test "comma-usage-recent-2d: comma_recent_usage_from aligns to yesterday UTC midnight and stays distinct from 31-day comma_build_from" {
+  let yest = R2_NOW - 12L * 3600000L - R2_DAY
+  debug_assert(comma_recent_usage_from(R2_NOW) == yest, "noon -> yesterday 00:00 UTC")
+  debug_assert(comma_recent_usage_from(R2_NOW - 12L * 3600000L) == yest, "midnight -> yesterday 00:00 UTC")
+  debug_assert(comma_day_of(comma_recent_usage_from(R2_NOW)) == "2026-12-12", "yesterday day")
+  debug_assert(comma_day_of(comma_build_from(R2_NOW, BUILD_SPAN_MS)) == "2026-11-12", "31d buildFrom day")
+}
+
+test "comma-usage-recent-2d: usage_from narrows outflowUsage to 2 UTC days while outflowChats keeps 31-day buildFrom and preserves 5-25d stats and tasks" {
+  let chats_from = comma_build_from(R2_NOW, BUILD_SPAN_MS)
+  let usage_from = comma_recent_usage_from(R2_NOW)
+  let old20d = "2026-11-23"
+  let old12d = "2026-12-01"
+  let old7d = "2026-12-06"
+  let yest = "2026-12-12"
+  let today = "2026-12-13"
+  let old_chat_at = R2_NOW - 15L * R2_DAY
+  let fresh_chat_at = R2_NOW - 60000L
+
+  let idb = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  // 1. Seed initial full 31-day build: 20d/7d/yesterday/today stats + 15d-old & fresh tasks.
+  let init_usage = "{\"from\":" + chats_from.to_string() + ",\"to\":" + R2_NOW.to_string() + ",\"tz\":0,\"rows\":[" +
+  r2_usage_row(old20d, "s-20d", 200) + "," +
+  r2_usage_row(old7d, "s-7d", 70) + "," +
+  r2_usage_row(yest, "s-yest", 10) + "," +
+  r2_usage_row(yest, "s-drop", 5) + "," +
+  r2_usage_row(today, "s-today", 1) +
+  "],\"people\":{\"ann@x\":{\"email\":\"ann@x\"}}}"
+  let init_chats = [
+    match base_codec::json_parse(r2_chat_row(10, "Old 15d chat", old_chat_at)) { Ok(j) => j; Err(_) => panic("c10") },
+    match base_codec::json_parse(r2_chat_row(11, "Fresh chat", fresh_chat_at)) { Ok(j) => j; Err(_) => panic("c11") },
+  ]
+  let init_st = StationRows::{ station: None, usage: Some(match base_codec::json_parse(init_usage) { Ok(j) => j; Err(_) => panic("u0") }), chats: init_chats }
+  match comma_apply_rows(idb, [init_st], [], comma_day_of(chats_from), true) { Ok(_) => (); Err(e) => panic(e) }
+  let u0 = r2_active_usage(idb)
+  debug_assert(u0.length() == 5, "5 initial usage rows")
+  debug_assert(r2_active_tasks(idb).length() == 2, "2 initial tasks")
+
+  // 2. Spending refresh with whole-station chat read (keys=None):
+  //    outflowUsage gets usage_from (2 days, 1 read even with 31d cap), outflowChats gets chats_from (31 days).
+  let asked_usage : Array[(Int64, Int64)] = []
+  let asked_chats : Array[Int64] = []
+  let ask_recent = fn(op : String, args : base_codec::Json) -> Result[String, String] {
+    if op == "outflowUsage" {
+      let f = match base_codec::json_get(args, "from") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+      let t = match base_codec::json_get(args, "to") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+      asked_usage.push((f, t))
+      let cap_to = if t < f + 31L * R2_DAY { t } else { f + 31L * R2_DAY }
+      return Ok("{\"from\":" + f.to_string() + ",\"to\":" + cap_to.to_string() + ",\"tz\":0,\"rows\":[" +
+        r2_usage_row(yest, "s-yest", 10) + "," +
+        r2_usage_row(today, "s-today", 99) +
+        "],\"people\":{\"ann@x\":{\"email\":\"ann@x\"}}}")
+    }
+    let since = match base_codec::json_get(args, "since") { Some(Num(d, _)) => d.to_int64(); _ => -1L }
+    asked_chats.push(since)
+    let cs : Array[String] = []
+    if old_chat_at >= since { cs.push(r2_chat_row(10, "Old 15d chat", old_chat_at)) }
+    if fresh_chat_at >= since { cs.push(r2_chat_row(11, "Fresh chat", fresh_chat_at)) }
+    Ok("{\"chats\":[" + cs.join(",") + "],\"more\":false}")
+  }
+  let (recent_rows, recent_gone) = match comma_station_rows_keyed(ask_recent, None, chats_from, R2_NOW, true, None, chats=true, usage_from=Some(usage_from)) {
+    Ok(v) => v
+    Err(e) => panic(e)
+  }
+  debug_assert(asked_usage.length() == 1 && asked_usage[0].0 == usage_from && asked_usage[0].1 == R2_NOW, "usage_from passed to outflowUsage in 1 read")
+  debug_assert(asked_chats.length() == 1 && asked_chats[0] == chats_from, "31-day chats_from preserved for outflowChats")
+  let drop_whole = comma_moved_drop([("", recent_gone)], [])
+  match comma_apply_rows(idb, [recent_rows], [], comma_day_of(usage_from), false, task_drop=Some(drop_whole)) {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  let u1 = r2_active_usage(idb)
+  debug_assert(u1.length() == 4, "4 active usage rows after 2d refresh: got " + u1.length().to_string())
+  debug_assert(r2_has_usage(u1, old20d + ":s-20d", 200), "20d usage row preserved")
+  debug_assert(r2_has_usage(u1, old7d + ":s-7d", 70), "7d usage row preserved (no false tombstone)")
+  debug_assert(r2_has_usage(u1, yest + ":s-yest", 10), "yesterday kept")
+  debug_assert(r2_has_usage(u1, today + ":s-today", 99), "today updated")
+  let t1 = r2_active_tasks(idb)
+  debug_assert(t1.length() == 2 && t1.contains("10") && t1.contains("11"), "15d-old task 10 preserved under whole read")
+
+  // 3. Full hourly build(true): uses 31-day chats_from, tombstones missing 7d row and backfills 12d row.
+  let full_usage = "{\"from\":" + chats_from.to_string() + ",\"to\":" + R2_NOW.to_string() + ",\"tz\":0,\"rows\":[" +
+  r2_usage_row(old20d, "s-20d", 200) + "," +
+  r2_usage_row(old12d, "s-12d", 120) + "," +
+  r2_usage_row(yest, "s-yest", 10) + "," +
+  r2_usage_row(today, "s-today", 99) +
+  "],\"people\":{\"ann@x\":{\"email\":\"ann@x\"}}}"
+  let full_st = StationRows::{ station: None, usage: Some(match base_codec::json_parse(full_usage) { Ok(j) => j; Err(_) => panic("u2") }), chats: init_chats }
+  match comma_apply_rows(idb, [full_st], [], comma_day_of(chats_from), true) { Ok(_) => (); Err(e) => panic(e) }
+  let u2 = r2_active_usage(idb)
+  debug_assert(u2.length() == 4, "4 active usage rows after full build")
+  debug_assert(r2_has_usage(u2, old20d + ":s-20d", 200), "20d still kept")
+  debug_assert(r2_has_usage(u2, old12d + ":s-12d", 120), "12d backfilled by full build")
+  debug_assert(!r2_has_usage(u2, old7d + ":s-7d", 70), "7d tombstoned by full build")
+  debug_assert(r2_has_usage(u2, yest + ":s-yest", 10) && r2_has_usage(u2, today + ":s-today", 99), "recent rows kept")
+  idb.close()
+}

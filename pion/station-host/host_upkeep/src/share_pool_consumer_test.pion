@@ -1,0 +1,404 @@
+import "base_codec"
+import "crypto"
+import "host_http"
+import "host_mesh"
+import "host_shim"
+import "station_sys"
+
+// End-to-end consumer account pool unit tests (station/test/share-pool.test.ts):
+// trusted host management (local, console workspace records, manager GET/PUT/DELETE /pool/hosts),
+// pool host notices (`share.changed`, `share.slots`, `share.copilotInvalidate`), placement barrier,
+// multi-workspace narrowing & revocation purge, `share.list` with membership proof & backoff,
+// outbound RPC routing (`share.lend`, `share.status`, `share.slot*`, `share.copilotLease`, `share.quotaReset`),
+// `pool_state` `borrowed_leases`, and `legacyHosts` migration. All names and accounts are made up.
+
+let SPC_SEED : String = "12345678901234567890123456789012"
+let SPC_HOST_A : String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+let SPC_HOST_B : String = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn spc_setup(tag : String) -> (String, String, Sharing) {
+  let root = "/tmp/stillfail-spc-" + tag + "-" + clock_monotonic_us().to_string()
+  debug_assert(station_sys::mkdir_p(root + "/share") && station_sys::mkdir_p(root + "/mesh"), "mkdir")
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", "{\"profiles\":[]}".to_bytes()), "config")
+  debug_assert(station_sys::write_file_atomic(root + "/mesh/secret.key", SPC_SEED.to_bytes()), "secret.key")
+  let me = match crypto::Ed25519KeyPair::from_seed(SPC_SEED.to_bytes()) {
+    Ok(k) => base_codec::hex_encode(k.public_key())
+    Err(_) => panic("seed")
+  }
+  let sharing = sp_sharing(root)
+  sharing.passing = false
+  sharing.rosters = parse_rosters(share_json("{\"current\":true,\"station\":\"" + me + "\",\"home\":\"cust-ws\",\"origin\":\"https://cloud.example\",\"workspaces\":[{\"workspace\":\"cust-ws\",\"stations\":[\"" + me + "\",\"st-mate\"]},{\"workspace\":\"cust-ws-2\",\"stations\":[\"" + me + "\"]}],\"membership_token\":{\"token\":\"mem-tok-1\",\"expires_at\":" + (host_shim::wall_ms() / 1000L + 3600L).to_string() + "}}"))
+  (root, me, sharing)
+}
+
+fn spc_peer_req(peer : String, ws : String, body : String) -> (host_mesh::PeerRequest, host_mesh::PlaneInbox) {
+  let ans = host_mesh::PlaneInbox::new()
+  let req = host_mesh::PeerRequest::{
+    token: 1L,
+    peer: peer,
+    workspace: ws,
+    outside: true,
+    request: body,
+    raw: None,
+    spool: None,
+    allow_rig: false,
+    bootstrap_peer: false,
+    inbox: ans,
+    cancelled: AtomicInt::new(0),
+  }
+  (req, ans)
+}
+
+fn spc_take_ans(ans : host_mesh::PlaneInbox) -> Option[Result[host_mesh::PeerAnswer, String]] {
+  match ans.input.try_recv() {
+    Ok(Some(host_mesh::PlaneMessage::Answered(_, res, _))) => Some(res)
+    _ => None
+  }
+}
+
+test "pool consumer: GET/PUT/DELETE /pool/hosts validates inputs, enforces local managed 409, signs member records, and handles write failure" {
+  let (root, me, sharing) = spc_setup("hosts")
+  // Local agent trusts SPC_HOST_A in cust-ws.
+  let cfg_put = sharing.put_pool_config(None, sp_config("{\"revision\":1,\"role\":\"consumer\",\"trusted_hosts\":[{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Agent Pool\"}]}"))
+  debug_assert(cfg_put.is_ok(), "put_pool_config consumer ok")
+
+  // GET /pool/hosts lists SPC_HOST_A for cust-ws and empty for cust-ws-2.
+  let g1 = sharing.pool_hosts_get_reply("cust-ws")
+  debug_assert(g1.status == 200 && pool_array(share_json(g1.body), "hosts").length() == 1, "cust-ws has 1 host")
+  let g2 = sharing.pool_hosts_get_reply("cust-ws-2")
+  debug_assert(g2.status == 200 && pool_array(share_json(g2.body), "hosts").length() == 0, "cust-ws-2 has 0 hosts")
+
+  // 400 validation errors: bad station, bad workspace, same workspace, joined workspace, long name.
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"short\",\"workspace\":\"pool-ws-b\"}").status == 400, "bad station")
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_B + "\",\"workspace\":\"a/b\"}").status == 400, "bad workspace")
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_B + "\",\"workspace\":\"cust-ws\"}").status == 400, "same workspace")
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_B + "\",\"workspace\":\"cust-ws-2\"}").status == 400, "joined workspace")
+  let mut long_name = ""
+  for _ in 0..<121 { long_name = long_name + "x" }
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_B + "\",\"workspace\":\"pool-ws-b\",\"name\":\"" + long_name + "\"}").status == 400, "long name")
+
+  // 409 managed by machine's own agent on both PUT and DELETE.
+  let c_put = sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Override\"}")
+  debug_assert(c_put.status == 409 && jstr(share_json(c_put.body), "error") == POOL_HOST_MANAGED, "PUT local host 409")
+  let c_del = sharing.delete_pool_host(None, "cust-ws", SPC_HOST_A)
+  debug_assert(c_del.status == 409 && jstr(share_json(c_del.body), "error") == POOL_HOST_MANAGED, "DELETE local host 409")
+
+  // PUT member host SPC_HOST_B succeeds, signs record, queues sync to st-mate.
+  let p_ok = sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_B + "\",\"workspace\":\"pool-ws-b\",\"name\":\"Team Pool\"}")
+  debug_assert(p_ok.status == 200 && pool_array(share_json(p_ok.body), "hosts").length() == 2, "PUT member host ok")
+  let mrec = jget(jget(jget(sharing.pool, "records"), "cust-ws"), "member")
+  debug_assert(jstr(mrec, "station") == me && pool_record_signed("cust-ws", "member", "", mrec), "member record validly signed")
+  debug_assert(sharing.pool_untold.contains("st-mate\ncust-ws"), "queued poolHosts tell to peer")
+
+  // Unwritable pool.json: PUT fails 500 without trusting; DELETE fails 500 while removing trust immediately.
+  let _ = remove_tree_under_root("/tmp", root + "/share/pool.json")
+  debug_assert(station_sys::mkdir_p(root + "/share/pool.json"), "block pool.json")
+  let p_500 = sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SP_C + "\",\"workspace\":\"pool-ws-c\",\"name\":\"Fail\"}")
+  debug_assert(p_500.status == 500 && jstr(share_json(p_500.body), "error") == POOL_NOT_KEPT, "PUT write failure 500")
+  debug_assert(sharing.pool_host_of(SP_C, as_ws="cust-ws").is_none(), "unwritten PUT not trusted")
+
+  let d_500 = sharing.delete_pool_host(None, "cust-ws", SPC_HOST_B)
+  debug_assert(d_500.status == 500 && jstr(share_json(d_500.body), "error") == POOL_NOT_KEPT, "DELETE write failure 500")
+  debug_assert(sharing.pool_host_of(SPC_HOST_B, as_ws="cust-ws").is_none(), "unwritten DELETE still removes trust immediately")
+
+  // Restore writable pool.json and verify clean DELETE 200.
+  let _ = remove_tree_under_root("/tmp", root + "/share/pool.json")
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_B + "\",\"workspace\":\"pool-ws-b\"}").status == 200, "re-add B")
+  let d_ok = sharing.delete_pool_host(None, "cust-ws", SPC_HOST_B)
+  debug_assert(d_ok.status == 200 && pool_array(share_json(d_ok.body), "hosts").length() == 1, "DELETE member host 200")
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+test "pool consumer: heard_from_pool validates notices, parks until share.get places pool-<id>, narrows multi-ws, and purges on gone" {
+  let (root, _, sharing) = spc_setup("heard")
+  // Pre-seed a conflicting local profile id `pool-sh-aaaaaaaaaaaa` to verify `-2` collision avoidance,
+  // plus an own profile with share id `sh-own000000001` to verify own-share collision refusal.
+  let init_cfg = "{\"profiles\":[{\"id\":\"pool-sh-aaaaaaaaaaaa\",\"runtime\":\"claude\",\"home\":\"homes/pool-sh-aaaaaaaaaaaa\"},{\"id\":\"own-p\",\"runtime\":\"claude\",\"home\":\"homes/own-p\",\"share\":{\"id\":\"sh-own000000001\",\"allow\":null}}]}"
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", init_cfg.to_bytes()), "init config")
+  // Trust SPC_HOST_A for both cust-ws and cust-ws-2.
+  let cfg_put = sharing.put_pool_config(None, sp_config("{\"revision\":1,\"role\":\"consumer\",\"trusted_hosts\":[{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Pool Alpha\",\"consumer_workspace\":\"cust-ws\"},{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Pool Alpha\",\"consumer_workspace\":\"cust-ws-2\"}]}"))
+  debug_assert(cfg_put.is_ok(), "trust in two workspaces")
+
+  // Refusals: missing pool flag, untrusted host, wrong from workspace, own share collision, non-profile kind, move attempt.
+  let (r1, c1) = spc_peer_req(SPC_HOST_A, "cust-ws", "{\"method\":\"share.changed\",\"id\":\"sh-aaaaaaaaaaaa\",\"kind\":\"profile\",\"version\":1,\"from\":\"pool-ws-a\"}")
+  sharing.serve(None, r1)
+  match spc_take_ans(c1) { Some(Err(e)) => debug_assert(e.contains("says the pool"), e); _ => panic("expected refusal") }
+
+  let (r2, c2) = spc_peer_req(SPC_HOST_B, "cust-ws", "{\"method\":\"share.changed\",\"id\":\"sh-aaaaaaaaaaaa\",\"kind\":\"profile\",\"version\":1,\"from\":\"pool-ws-a\",\"pool\":true}")
+  sharing.serve(None, r2)
+  match spc_take_ans(c2) { Some(Err(e)) => debug_assert(e.contains("takes no account pool's word"), e); _ => panic("expected untrusted refusal") }
+
+  let (r3, c3) = spc_peer_req(SPC_HOST_A, "cust-ws", "{\"method\":\"share.changed\",\"id\":\"sh-own000000001\",\"kind\":\"profile\",\"version\":1,\"from\":\"pool-ws-a\",\"pool\":true}")
+  sharing.serve(None, r3)
+  match spc_take_ans(c3) { Some(Err(e)) => debug_assert(e.contains("share of that id of its own"), e); _ => panic("expected own share refusal") }
+
+  let (r4, c4) = spc_peer_req(SPC_HOST_A, "cust-ws", "{\"method\":\"share.changed\",\"id\":\"sh-aaaaaaaaaaaa\",\"kind\":\"skill\",\"version\":1,\"from\":\"pool-ws-a\",\"pool\":true}")
+  sharing.serve(None, r4)
+  match spc_take_ans(c4) { Some(Err(e)) => debug_assert(e.contains("profiles alone"), e); _ => panic("expected skill refusal") }
+
+  // Valid share.changed for cust-ws parks waiter and emits PoolGet.
+  sharing.asks.clear()
+  let (r_ok, c_ok) = spc_peer_req(SPC_HOST_A, "cust-ws", "{\"method\":\"share.changed\",\"id\":\"sh-aaaaaaaaaaaa\",\"kind\":\"profile\",\"name\":\"Claude Pool #1\",\"version\":1,\"from\":\"pool-ws-a\",\"pool\":true}")
+  sharing.serve(None, r_ok)
+  debug_assert(spc_take_ans(c_ok).is_none(), "waiter stays parked until share.get places copy")
+  let mut pg_tok = 0L
+  for k in sharing.asks.keys() {
+    match sharing.asks[k] { PoolGet(id, host, _) if id == "sh-aaaaaaaaaaaa" && host == SPC_HOST_A => { pg_tok = k }; _ => () }
+  }
+  debug_assert(pg_tok > 0L, "PoolGet ask emitted")
+
+  // Simulate share.get answer -> places `pool-sh-aaaaaaaaaaaa-2` with origin:"pool", env:{}, workspaces:["cust-ws"].
+  let get_body = share_json("{\"version\":1,\"profile\":{\"id\":\"p1\",\"name\":\"Claude Pool #1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"env\":{\"SECRET\":\"nope\"}},\"email\":\"lin@example.com\",\"allow\":null,\"workspaces\":[\"cust-ws\"],\"quotaRevision\":1,\"otherActive\":0,\"hostCap\":2,\"slotEpoch\":\"ep-1\"}")
+  let asked = sharing.asks[pg_tok]
+  let _ = sharing.asks.remove(pg_tok)
+  sharing.answered(None, asked, Ok(host_mesh::PeerAnswer::of(get_body, None)), false)
+  match spc_take_ans(c_ok) {
+    Some(Ok(ans)) => debug_assert(jtrue(ans.json(), "heard"), "waiter answered heard:true after placement")
+    _ => panic("expected waiter heard:true")
+  }
+  let placed_p = match profile_by_id_disk(root, "pool-sh-aaaaaaaaaaaa-2") { Some(p) => p; None => panic("expected -2 id avoiding collision") }
+  debug_assert(jstr(jget(placed_p, "share"), "origin") == "pool" && jstr(jget(placed_p, "share"), "hostWorkspace") == "pool-ws-a" && jstr(jget(placed_p, "share"), "poolName") == "Pool Alpha", "pool metadata placed")
+  debug_assert(json_strings(jget(jget(placed_p, "share"), "workspaces")) == ["cust-ws"], "workspaces=[\"cust-ws\"]")
+  debug_assert(obj_fields(jget(placed_p, "env")).length() == 0, "host env stripped")
+
+  // pool_state reports borrowed_leases with origin and reachability.
+  let st1 = sharing.pool_state(None)
+  debug_assert(jstr(st1, "origin") == "https://cloud.example" && pool_array(st1, "borrowed_leases").length() == 1, "borrowed_leases reported")
+  debug_assert(jtrue(pool_array(st1, "borrowed_leases")[0], "reachable"), "reachable true")
+
+  // Inject poolLocal and widen to cust-ws-2, then verify gone for cust-ws narrows to cust-ws-2 and drops poolLocal.
+  let _ = update_profiles(None, root, fn(list : Array[base_codec::Json]) -> Result[Array[base_codec::Json], String] {
+    for p in list {
+      if jstr(p, "id") == "pool-sh-aaaaaaaaaaaa-2" {
+        base_codec::json_obj_set(obj_fields(jget(p, "share")), "poolLocal", share_json("{\"maxConcurrentSessions\":1}"))
+      }
+    }
+    Ok(list)
+  })
+  // Widen to cust-ws-2 via share.changed
+  sharing.asks.clear()
+  let (r_w2, c_w2) = spc_peer_req(SPC_HOST_A, "cust-ws-2", "{\"method\":\"share.changed\",\"id\":\"sh-aaaaaaaaaaaa\",\"kind\":\"profile\",\"name\":\"Claude Pool #1\",\"version\":1,\"from\":\"pool-ws-a\",\"pool\":true}")
+  sharing.serve(None, r_w2)
+  let mut pg2 = 0L
+  for k in sharing.asks.keys() { match sharing.asks[k] { PoolGet(_, _, _) => pg2 = k; _ => () } }
+  let asked2 = sharing.asks[pg2]
+  let _ = sharing.asks.remove(pg2)
+  sharing.answered(None, asked2, Ok(host_mesh::PeerAnswer::of(get_body, None)), false)
+  match spc_take_ans(c_w2) { Some(Ok(a)) => debug_assert(jtrue(a.json(), "heard"), "widened"); _ => panic("expected widened heard") }
+
+  // Hold two slots (one as cust-ws, one as cust-ws-2) and place lent auth.json.
+  sharing.slots.borrowed_held.set("sess-w1", HeldSlot::{ host: SPC_HOST_A, as_ws: "cust-ws", share_id: "sh-aaaaaaaaaaaa", profile_id: "pool-sh-aaaaaaaaaaaa-2" })
+  sharing.slots.borrowed_held.set("sess-w2", HeldSlot::{ host: SPC_HOST_A, as_ws: "cust-ws-2", share_id: "sh-aaaaaaaaaaaa", profile_id: "pool-sh-aaaaaaaaaaaa-2" })
+  let copy_home = root + "/homes/pool-sh-aaaaaaaaaaaa-2"
+  debug_assert(station_sys::mkdir_p(copy_home) && station_sys::write_file_atomic(copy_home + "/auth.json", "{}".to_bytes()), "lent auth")
+
+  // Pool sends gone for cust-ws -> narrows to cust-ws-2, drops sess-w1 slot, keeps sess-w2 slot, keeps profile.
+  let (r_g1, c_g1) = spc_peer_req(SPC_HOST_A, "cust-ws", "{\"method\":\"share.changed\",\"id\":\"sh-aaaaaaaaaaaa\",\"gone\":true,\"from\":\"pool-ws-a\",\"pool\":true}")
+  sharing.serve(None, r_g1)
+  match spc_take_ans(c_g1) { Some(Ok(a)) => debug_assert(jtrue(a.json(), "heard"), "narrowed gone"); _ => panic("expected gone 1 ok") }
+  let narrowed = match profile_by_id_disk(root, "pool-sh-aaaaaaaaaaaa-2") { Some(p) => p; None => panic("copy should stay for cust-ws-2") }
+  debug_assert(json_strings(jget(jget(narrowed, "share"), "workspaces")) == ["cust-ws-2"], "narrowed to cust-ws-2")
+  debug_assert(jget(jget(narrowed, "share"), "poolLocal") is Null, "poolLocal dropped when workspace set narrowed")
+  debug_assert(!sharing.slots.borrowed_held.contains("sess-w1") && sharing.slots.borrowed_held.contains("sess-w2"), "dropped removed ws slot only")
+
+  // Pool sends gone for cust-ws-2 -> removes profile, purges lent auth.json, clears borrowed_held and state.
+  let (r_g2, c_g2) = spc_peer_req(SPC_HOST_A, "cust-ws-2", "{\"method\":\"share.changed\",\"id\":\"sh-aaaaaaaaaaaa\",\"gone\":true,\"from\":\"pool-ws-a\",\"pool\":true}")
+  sharing.serve(None, r_g2)
+  match spc_take_ans(c_g2) { Some(Ok(a)) => debug_assert(jtrue(a.json(), "heard"), "final gone"); _ => panic("expected gone 2 ok") }
+  debug_assert(profile_by_id_disk(root, "pool-sh-aaaaaaaaaaaa-2").is_none(), "pool copy removed")
+  debug_assert(!sharing.state.borrowed.contains("sh-aaaaaaaaaaaa"), "borrowed state removed")
+  debug_assert(station_sys::read_file_strict(copy_home + "/auth.json").is_err(), "lent auth.json purged")
+  debug_assert(sharing.slots.borrowed_held.length() == 0, "all slots cleared")
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+test "pool consumer: share.list adopts listed shares, drops unlisted, backs off on unreached, and copilot pool_gen blocks late cache" {
+  let (root, _, sharing) = spc_setup("list")
+  debug_assert(sharing.put_pool_config(None, sp_config("{\"revision\":1,\"role\":\"consumer\",\"trusted_hosts\":[{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Pool A\"}]}")).is_ok(), "trust A")
+  // Verify pool_proof_fields includes unexpired membership token.
+  let pf = base_codec::json_obj(sharing.pool_proof_fields())
+  debug_assert(jstr(pf, "proof") == "mem-tok-1", "membership proof attached")
+
+  // Trigger pool_list_soon -> emits PoolList.
+  sharing.asks.clear()
+  sharing.pool_c.listing = 0
+  sharing.pool_list_soon(None)
+  let mut pl_tok = 0L
+  for k in sharing.asks.keys() { match sharing.asks[k] { PoolList(st, _, _) if st == SPC_HOST_A => pl_tok = k; _ => () } }
+  debug_assert(pl_tok > 0L, "PoolList emitted")
+
+  // Unreached failure -> schedules retry backoff (5s -> 10s).
+  let pl_asked = sharing.asks[pl_tok]
+  let _ = sharing.asks.remove(pl_tok)
+  sharing.answered(None, pl_asked, Err("peer offline"), true)
+  debug_assert(sharing.pool_c.list_retry_at > 0L && sharing.pool_c.list_retry_ms == 10000L, "backoff scheduled & doubled")
+
+  // Now simulate successful share.list returning sh-bbbbbbbbbbbb -> triggers PoolGet.
+  sharing.asks.clear()
+  sharing.pool_list_soon(None)
+  pl_tok = 0L
+  for k in sharing.asks.keys() { match sharing.asks[k] { PoolList(_, _, _) => pl_tok = k; _ => () } }
+  let pl2 = sharing.asks[pl_tok]
+  let _ = sharing.asks.remove(pl_tok)
+  sharing.answered(None, pl2, Ok(host_mesh::PeerAnswer::of(share_json("{\"shares\":[{\"id\":\"sh-bbbbbbbbbbbb\",\"version\":2,\"name\":\"Copilot Pool\"}]}"), None)), false)
+  debug_assert(sharing.pool_c.list_retry_at == -1L && sharing.pool_c.list_retry_ms == POOL_LIST_RETRY_MS, "backoff reset on success")
+
+  let mut pg_tok = 0L
+  for k in sharing.asks.keys() { match sharing.asks[k] { PoolGet(id, _, _) if id == "sh-bbbbbbbbbbbb" => pg_tok = k; _ => () } }
+  debug_assert(pg_tok > 0L, "PoolGet emitted for listed share")
+  let pg_asked = sharing.asks[pg_tok]
+  let _ = sharing.asks.remove(pg_tok)
+  let copilot_get = share_json("{\"version\":2,\"profile\":{\"id\":\"cp1\",\"name\":\"Copilot Pool\",\"runtime\":\"copilot\",\"access\":{\"kind\":\"subscription\"}},\"allow\":null,\"workspaces\":[\"cust-ws\"],\"quotaRevision\":0}")
+  sharing.answered(None, pg_asked, Ok(host_mesh::PeerAnswer::of(copilot_get, None)), false)
+  debug_assert(profile_by_id_disk(root, "pool-sh-bbbbbbbbbbbb").is_some(), "copilot pool copy placed")
+
+  // Ask copilot lease, then revoke lease before answer arrives -> pool_gen prevents caching!
+  sharing.asks.clear()
+  let cop_reply : Channel[Result[CopilotLease, String]] = Channel::new(1)
+  sharing.borrow_copilot_lease(None, "pool-sh-bbbbbbbbbbbb", "", cop_reply)
+  let mut cp_tok = 0L
+  for k in sharing.asks.keys() { match sharing.asks[k] { CopilotLeaseAsked(id, _, _, _) if id == "sh-bbbbbbbbbbbb" => cp_tok = k; _ => () } }
+  debug_assert(cp_tok > 0L, "CopilotLeaseAsked emitted")
+  // Revoke while in flight
+  debug_assert(sharing.pool_gone(None, SPC_HOST_A, "sh-bbbbbbbbbbbb", "cust-ws").is_ok(), "revoked while copilot lease in flight")
+  let cp_asked = sharing.asks[cp_tok]
+  let _ = sharing.asks.remove(cp_tok)
+  let now = sh_now(None)
+  sharing.answered(None, cp_asked, Ok(host_mesh::PeerAnswer::of(share_json("{\"token\":\"gh-tok\",\"expiresAt\":" + (now + 300000L).to_string() + ",\"api\":\"https://api.githubcopilot.com\"}"), None)), false)
+  match cop_reply.try_recv() {
+    Ok(Some(Err(_))) => debug_assert(sharing.borrowed_copilot.cached("sh-bbbbbbbbbbbb", now, "").is_none(), "revoked lease never cached")
+    _ => panic("expected late copilot lease refusal after revocation")
+  }
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+test "pool consumer: legacyHosts migrate into signed member record at time 0 once station identity is known" {
+  let (root, me, sharing) = spc_setup("legacy")
+  let raw_pool = "{\"revision\":2,\"role\":\"none\",\"leases\":[],\"hosts\":[{\"station\":\"" + SPC_HOST_B + "\",\"workspace\":\"pool-ws-b\",\"name\":\"Old Pool\",\"source\":\"member\",\"consumerWorkspace\":\"cust-ws\"}],\"told\":{},\"owed\":{}}"
+  debug_assert(station_sys::write_file_atomic(root + "/share/pool.json", raw_pool.to_bytes()), "legacy pool.json")
+  sharing.pool = load_pool(None, root)
+  debug_assert(pool_array(sharing.pool, "legacyHosts").length() == 1, "loaded into legacyHosts")
+  sharing.pool_legacy(None)
+  debug_assert(pool_array(sharing.pool, "legacyHosts").length() == 0, "migrated out of legacyHosts")
+  let mrec = jget(jget(jget(sharing.pool, "records"), "cust-ws"), "member")
+  debug_assert(jstr(mrec, "station") == me && pool_record_at(mrec) == 0.0 && pool_record_signed("cust-ws", "member", "", mrec), "signed at time 0")
+  debug_assert(sharing.pool_host_of(SPC_HOST_B, workspace="pool-ws-b", as_ws="cust-ws").is_some(), "still trusted via migrated record")
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+fn spc_drain_asks(sharing : Sharing) -> Array[(Option[String], String, base_codec::Json)] {
+  let out : Array[(Option[String], String, base_codec::Json)] = []
+  while true {
+    match sharing.plane.input.try_recv() {
+      Ok(Some(host_mesh::PlaneMessage::Ask(ws, to, req_str, _, _, _))) => out.push((ws, to, share_json(req_str)))
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  out
+}
+
+test "pool consumer: cross-workspace slot claim/adopt/renew preserves per-workspace as and survives gone(W1)" {
+  let (root, _, sharing) = spc_setup("slots-multi-ws")
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Pool A\"}").status == 200, "trust cust-ws")
+  debug_assert(sharing.put_pool_host(None, "cust-ws-2", "{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Pool A\"}").status == 200, "trust cust-ws-2")
+  let _ = spc_drain_asks(sharing)
+
+  // Seed a pool copy lent to both cust-ws and cust-ws-2.
+  let cfg_str = "{\"profiles\":[{\"id\":\"pool-multi\",\"name\":\"Pool Claude\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"share\":{\"id\":\"sh-multi\",\"host\":\"" + SPC_HOST_A + "\",\"borrowed\":true,\"origin\":\"pool\",\"hostWorkspace\":\"pool-ws-a\",\"workspaces\":[\"cust-ws\",\"cust-ws-2\"]}}]}"
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", cfg_str.to_bytes()), "write config")
+  sharing.state.borrowed.set("sh-multi", [
+    ("kind", base_codec::json_str("profile")),
+    ("name", base_codec::json_str("Pool Claude")),
+    ("host", base_codec::json_str(SPC_HOST_A)),
+    ("pool", base_codec::json_bool(true)),
+    ("hostWorkspace", base_codec::json_str("pool-ws-a")),
+    ("as", base_codec::json_str("cust-ws")),
+    ("ases", station_common::json_str_arr(["cust-ws", "cust-ws-2"])),
+  ])
+
+  // 1) Claiming for cust-ws-2 sends `as: "cust-ws-2"` (NOT ases[0] "cust-ws") and records HeldSlot.as_ws == "cust-ws-2".
+  let ch_b : Channel[Result[String, String]] = Channel::new(1)
+  sharing.claim_borrowed_slot(1000L, "pool-multi", "sess-b", false, ch_b, ws="cust-ws-2")
+  let asks_b = spc_drain_asks(sharing)
+  debug_assert(asks_b.length() == 1 && asks_b[0].0 == Some("pool-ws-a") && jstr(asks_b[0].2, "method") == "share.slotClaim" && jstr(asks_b[0].2, "as") == "cust-ws-2", "cust-ws-2 claim must carry as=cust-ws-2")
+  let tok_b = sharing.next
+  sharing.slot_claim_answered(None, tok_b, Ok(host_mesh::PeerAnswer::of(share_json("{\"ok\":true,\"otherActive\":0,\"cap\":3}"), None)), false)
+  debug_assert(ch_b.try_recv().unwrap_or(None) is Some(Ok(_)), "cust-ws-2 claim granted")
+  match sharing.slots.borrowed_held.get("sess-b") {
+    Some(h) => debug_assert(h.as_ws == "cust-ws-2", "HeldSlot for sess-b must record as_ws=cust-ws-2")
+    None => debug_assert(false, "sess-b must be held")
+  }
+
+  // 2) Claiming with explicit ws="cust-ws" and empty ws="" (falls back to rosters.home="cust-ws") both send as="cust-ws".
+  let ch_a : Channel[Result[String, String]] = Channel::new(1)
+  sharing.claim_borrowed_slot(1001L, "pool-multi", "sess-a", false, ch_a, ws="cust-ws")
+  let asks_a = spc_drain_asks(sharing)
+  debug_assert(asks_a.length() == 1 && jstr(asks_a[0].2, "as") == "cust-ws", "cust-ws claim must carry as=cust-ws")
+  let tok_a = sharing.next
+  sharing.slot_claim_answered(None, tok_a, Ok(host_mesh::PeerAnswer::of(share_json("{\"ok\":true,\"otherActive\":1,\"cap\":3}"), None)), false)
+
+  let ch_home : Channel[Result[String, String]] = Channel::new(1)
+  sharing.claim_borrowed_slot(1002L, "pool-multi", "sess-home", false, ch_home, ws="")
+  let asks_home = spc_drain_asks(sharing)
+  debug_assert(asks_home.length() == 1 && jstr(asks_home[0].2, "as") == "cust-ws", "empty ws falls back to home cust-ws")
+  let tok_home = sharing.next
+  sharing.slot_claim_answered(None, tok_home, Ok(host_mesh::PeerAnswer::of(share_json("{\"ok\":true,\"otherActive\":2,\"cap\":3}"), None)), false)
+
+  // 3) Unauthorized workspace ws-other is refused immediately (no fallback to ases[0], zero RPC sent).
+  let ch_c : Channel[Result[String, String]] = Channel::new(1)
+  sharing.claim_borrowed_slot(1003L, "pool-multi", "sess-c", false, ch_c, ws="ws-other")
+  debug_assert(spc_drain_asks(sharing).length() == 0, "unauthorized ws-other must send no RPC")
+  debug_assert(ch_c.try_recv().unwrap_or(None) is Some(Err(_)), "unauthorized ws-other must be refused")
+
+  // 4) adopt_borrowed_slot ignores unauthorized ws-other and records exact cust-ws-2 for sess-b2.
+  sharing.adopt_borrowed_slot(1004L, "pool-multi", "sess-c-adopt", ws="ws-other")
+  debug_assert(!sharing.slots.borrowed_held.contains("sess-c-adopt"), "unauthorized adopt must be ignored")
+  sharing.adopt_borrowed_slot(1005L, "pool-multi", "sess-b2", ws="cust-ws-2")
+  match sharing.slots.borrowed_held.get("sess-b2") {
+    Some(h) => debug_assert(h.as_ws == "cust-ws-2", "adopted sess-b2 must record as_ws=cust-ws-2")
+    None => debug_assert(false, "sess-b2 must be adopted")
+  }
+  let _ = spc_drain_asks(sharing)
+
+  // 5) pool_gone for cust-ws drops sess-a/sess-home while preserving sess-b/sess-b2; renewal sends ONLY as=cust-ws-2.
+  let gone_res = sharing.pool_gone(None, SPC_HOST_A, "sh-multi", "cust-ws")
+  debug_assert(gone_res.is_ok(), "pool_gone(cust-ws) must succeed")
+  debug_assert(!sharing.slots.borrowed_held.contains("sess-a") && !sharing.slots.borrowed_held.contains("sess-home"), "cust-ws slots must be dropped")
+  debug_assert(sharing.slots.borrowed_held.contains("sess-b") && sharing.slots.borrowed_held.contains("sess-b2"), "cust-ws-2 slots must survive gone(cust-ws)")
+  let _ = spc_drain_asks(sharing)
+
+  sharing.renew_borrowed_slots_for_host(SPC_HOST_A)
+  let renews = spc_drain_asks(sharing)
+  debug_assert(renews.length() == 1, "expected exactly 1 grouped renewal for cust-ws-2, got " + renews.length().to_string())
+  debug_assert(renews[0].0 == Some("pool-ws-a") && jstr(renews[0].2, "method") == "share.slotRenew" && jstr(renews[0].2, "as") == "cust-ws-2", "renewal must target pool-ws-a as cust-ws-2")
+  let active_items = match jget(renews[0].2, "active") { Arr(xs) => xs; _ => [] }
+  debug_assert(active_items.length() == 2, "renewal must include both cust-ws-2 sessions and exclude cust-ws")
+
+  // 6) Once cust-ws-2 is also gone, renew_borrowed_slots_for_host sends zero RPCs (never falls back to ungrouped ws=None).
+  debug_assert(sharing.pool_gone(None, SPC_HOST_A, "sh-multi", "cust-ws-2").is_ok(), "pool_gone(cust-ws-2) ok")
+  let _ = spc_drain_asks(sharing)
+  sharing.renew_borrowed_slots_for_host(SPC_HOST_A)
+  debug_assert(spc_drain_asks(sharing).length() == 0, "empty pool host must emit zero renewals")
+
+  let _ = remove_tree_under_root("/tmp", root)
+}
+
+test "pool consumer: share.list rejects entries colliding with own hosted share or local non-pool profile" {
+  let (root, _, sharing) = spc_setup("list-own-conflict")
+  debug_assert(sharing.put_pool_host(None, "cust-ws", "{\"station\":\"" + SPC_HOST_A + "\",\"workspace\":\"pool-ws-a\",\"name\":\"Pool A\"}").status == 200, "trust cust-ws")
+  let _ = spc_drain_asks(sharing)
+
+  // Seed (a) a locally hosted share in state.hosted and (b) a non-pool profile in config.json.
+  sharing.state.hosted.set("own-hosted-1", [("kind", base_codec::json_str("skill"))])
+  let cfg_str = "{\"profiles\":[{\"id\":\"local-1\",\"name\":\"Local\",\"runtime\":\"claude\",\"share\":{\"id\":\"own-prof-2\",\"host\":\"other\",\"borrowed\":true}}]}"
+  debug_assert(station_sys::write_file_atomic(root + "/config.json", cfg_str.to_bytes()), "write config")
+
+  let list_body = share_json("{\"shares\":[{\"id\":\"own-hosted-1\",\"version\":1,\"name\":\"Collide Skill\"},{\"id\":\"own-prof-2\",\"version\":1,\"name\":\"Collide Prof\"}]}")
+  sharing.pool_listed_one(None, SPC_HOST_A, "pool-ws-a", "cust-ws", Ok(host_mesh::PeerAnswer::of(list_body, None)), false)
+  debug_assert(!sharing.state.borrowed.contains("own-hosted-1"), "share.list must not overwrite or insert own hosted share id")
+  debug_assert(!sharing.state.borrowed.contains("own-prof-2"), "share.list must not insert id owned by non-pool local profile")
+  debug_assert(spc_drain_asks(sharing).length() == 0, "conflicting share.list entries must trigger zero share.get requests")
+
+  let _ = remove_tree_under_root("/tmp", root)
+}

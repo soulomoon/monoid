@@ -220,6 +220,11 @@ export class Fill {
     });
   }
 
+  /// Every chat's file no longer brought (`cache.clearAll`: what was kept of them goes), the one coming stopped first.
+  stopChats(): Effect.Effect<void> {
+    return this.stop(this.#list.filter((f) => f.id.startsWith("chat\n")).map((f) => f.id));
+  }
+
   #changed(): void {
     this.#seen.touch();
   }
@@ -426,13 +431,15 @@ export class Fill {
       // (only what was opened: a viewer said where; a still read off a film in its message, none)
       // (one asked to load whatever the prefs say; others only what was opened, within the prefs' bound)
       const list = files.filter((f) => (f.wanted || (on && from.has(f.id) && f.size <= most)) && !this.#failed.has(f.id) && !this.#stopping.has(f.id) && !inner.downloads.has(f.id) && partOf(f) !== null);
+      const listedIds = new Set<string>();
+      for (const f of list) listedIds.add(f.id);
       // the one coming no longer to be (turned off, past the bound now): its part stops, what came of it kept
-      if (this.#going !== null && !list.some((f) => f.id === this.#going?.id)) this.#stop?.();
+      if (this.#going !== null && !listedIds.has(this.#going.id)) this.#stop?.();
       const was = this.#list;
       this.#list = list;
       // (how fast each came, and what was told of it, kept only while it is listed)
-      for (const id of this.#flows.keys()) if (!list.some((f) => f.id === id)) this.#flows.delete(id);
-      for (const id of this.#told.keys()) if (!list.some((f) => f.id === id)) this.#told.delete(id);
+      for (const id of this.#flows.keys()) if (!listedIds.has(id)) this.#flows.delete(id);
+      for (const id of this.#told.keys()) if (!listedIds.has(id)) this.#told.delete(id);
       if (was.length !== list.length || was.some((f, i) => f.id !== list[i].id || f.have !== list[i].have || f.wanted !== list[i].wanted)) this.#changed();
       return list;
     });

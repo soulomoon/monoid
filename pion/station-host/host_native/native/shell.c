@@ -1,5 +1,10 @@
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0A00
+#endif
+
 // Sessions owns the asynchronous event queue. Search uses only synchronous
 // builder calls and captures its two index notices on the calling thread.
+#define STH_SHARED_QUEUE 1
 #define sth_write_stdout host_reader_stdout
 #include "../../../station/packages/host_shim/native/station_host.c"
 #undef sth_write_stdout
@@ -21,7 +26,7 @@ int host_acquire_shell(const char *dir) {
         if (shell_directory && sth_start(dir, 0)) ok = 1;
         else { free(shell_directory); shell_directory = NULL; }
     } else {
-        ok = strcmp(dir, shell_directory) == 0;
+        ok = shell_directory != NULL && strcmp(dir, shell_directory) == 0;
     }
     if (ok) ++owners;
     sth_unlock(&owners_lock);
@@ -30,7 +35,7 @@ int host_acquire_shell(const char *dir) {
 
 void host_release_shell(void) {
     sth_lock(&owners_lock);
-    if (--owners == 0) {
+    if (owners > 0 && --owners == 0) {
         sth_stop();
         free(shell_directory);
         shell_directory = NULL;
@@ -61,6 +66,7 @@ int upkeep_search_signals(void) {
 }
 
 void upkeep_search_close(void) {
+    if (notices < 0) return;
     notices = -1;
     host_release_shell();
 }
@@ -181,5 +187,94 @@ char *host_read_regular(const char *path, int64_t *len) {
 // 1 when `path` is gone (removed now or not there), 0 when it could not be removed.
 int host_remove_file(const char *path) {
     return unlink(path) == 0 || errno == ENOENT;
+}
+#endif
+
+// Only snapshot reads request the stability check. On -3 the caller
+// reads the file strictly without using or populating the cache.
+#include "snapshot_time.h"
+#ifdef _WIN32
+
+// Nanosecond-resolution regular-file fingerprint (dev:ino:size:mtimeNs:ctimeNs).
+// Returns: >0 (written length) for a regular file, 0 ONLY for ENOENT/ERROR_FILE_NOT_FOUND, -2 for non-regular file, -1 on other errors.
+int host_file_fingerprint(const char *path, char *buf, int cap, int stable_only) {
+    if (!path || !buf || cap < 64) return -1;
+    FILETIME sampled;
+    if (stable_only) GetSystemTimeAsFileTime(&sampled);
+    wchar_t *wp = host_wide_path(path);
+    if (!wp) return -1;
+    DWORD attrs = GetFileAttributesW(wp);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        DWORD err = GetLastError();
+        free(wp);
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        free(wp);
+        return -2;
+    }
+    HANDLE h = CreateFileW(wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, &info)) {
+        CloseHandle(h);
+        return -1;
+    }
+    FILE_BASIC_INFO basic;
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, (DWORD)sizeof(basic))) {
+        CloseHandle(h);
+        return -1;
+    }
+    CloseHandle(h);
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return -2;
+    uint64_t ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+    uint64_t sz = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
+    uint64_t mtime = ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)info.ftLastWriteTime.dwLowDateTime;
+    uint64_t ctime = (uint64_t)basic.ChangeTime.QuadPart;
+    if (stable_only) {
+        uint64_t now = ((uint64_t)sampled.dwHighDateTime << 32) | sampled.dwLowDateTime;
+        if (!host_snapshot_filetime_stable(now, mtime, ctime)) return -3;
+    }
+    int n = snprintf(buf, (size_t)cap, "%lu:%llu:%llu:%llu:%llu",
+        (unsigned long)info.dwVolumeSerialNumber, (unsigned long long)ino,
+        (unsigned long long)sz, (unsigned long long)mtime, (unsigned long long)ctime);
+    return (n > 0 && n < cap) ? n : -1;
+}
+#else
+#include <sys/stat.h>
+#include <time.h>
+
+// Nanosecond-resolution regular-file fingerprint (dev:ino:size:mtimeSec.mtimeNsec:ctimeSec.ctimeNsec).
+// Returns: >0 (written length) for a regular file, 0 ONLY for ENOENT, -2 for non-regular file (e.g. symlink/dir), -1 on other errors.
+int host_file_fingerprint(const char *path, char *buf, int cap, int stable_only) {
+    if (!path || !buf || cap < 64) return -1;
+    struct timespec sampled;
+    if (stable_only) {
+#ifdef CLOCK_REALTIME_COARSE
+        if (clock_gettime(CLOCK_REALTIME_COARSE, &sampled) != 0) return -1;
+#else
+        if (clock_gettime(CLOCK_REALTIME, &sampled) != 0) return -1;
+#endif
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISREG(st.st_mode)) return -2;
+#ifdef __APPLE__
+    long long m_sec = (long long)st.st_mtimespec.tv_sec, m_ns = (long long)st.st_mtimespec.tv_nsec;
+    long long c_sec = (long long)st.st_ctimespec.tv_sec, c_ns = (long long)st.st_ctimespec.tv_nsec;
+#else
+    long long m_sec = (long long)st.st_mtim.tv_sec, m_ns = (long long)st.st_mtim.tv_nsec;
+    long long c_sec = (long long)st.st_ctim.tv_sec, c_ns = (long long)st.st_ctim.tv_nsec;
+#endif
+    if (stable_only && !host_snapshot_stable(sampled.tv_sec, sampled.tv_nsec,
+                                             m_sec, m_ns, c_sec, c_ns)) return -3;
+    int n = snprintf(buf, (size_t)cap, "%llu:%llu:%lld:%lld.%09lld:%lld.%09lld",
+        (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, (long long)st.st_size,
+        m_sec, m_ns, c_sec, c_ns);
+    return (n > 0 && n < cap) ? n : -1;
 }
 #endif

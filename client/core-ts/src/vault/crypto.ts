@@ -5,13 +5,34 @@ import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
+import {
+  CLASSICAL_SEAL_OVERHEAD,
+  HYBRID_BOX_PRIV_BYTES,
+  HYBRID_SEAL_OVERHEAD,
+  MLKEM768_CT_BYTES,
+  X25519_KEY_BYTES,
+  formatHybridBoxKey,
+  hybridSealInfo,
+  isBoxKeyShape,
+  isCanonicalX25519,
+  isValidMlKem768EkEncoding,
+  parseBoxKey,
+} from "../../../../shared/box-keys.ts";
 import { CoreError } from "../error.ts";
 import { canonical } from "../lock.ts";
-import { ed25519Ok, p256Ok } from "./verified.ts";
+import { ed25519Ok, mldsa87Ok, p256Ok } from "./verified.ts";
 import { base64url, hex, utf8 } from "../util.ts";
+import {
+  MLDSA87_ALG,
+  isMlDsa87KeyId,
+  isMlDsa87SigEncoding,
+  parseMlDsa87KeyId,
+  parseMlDsa87Sig,
+} from "../../../../shared/pq-sig.ts";
 
-export type Sig = { key: string; alg: "Ed25519" | "ES256"; sig: string };
+export type Sig = { key: string; alg: "Ed25519" | "ES256" | "ML-DSA-87"; sig: string };
 /// A device's box key, signed by that device's lock `sign_key`; `recovery`: its person's recovery key (what any of
 /// their devices seals a new vault's key to).
 export type BoxCert = { v: 1; ws: string; device: string; box: string; recovery?: string; at: number; sig: Sig };
@@ -88,38 +109,26 @@ function sigShapeOk(sig: unknown): sig is Sig {
   const sigKeys = Object.keys(sig);
   if (sigKeys.length !== SIG_KEYS.size || !sigKeys.every((k) => SIG_KEYS.has(k))) return false;
   const s = sig as Partial<Sig>;
-  if (typeof s.key !== "string" || s.key.length > 200 || typeof s.sig !== "string" || s.sig.length > 256) return false;
+  if (typeof s.key !== "string" || typeof s.sig !== "string") return false;
+  if (s.alg === MLDSA87_ALG) return isMlDsa87KeyId(s.key) && isMlDsa87SigEncoding(s.sig);
+  if (s.key.length > 200 || s.sig.length > 256) return false;
   if (s.alg === "Ed25519") return ED_KEY_RE.test(s.key) && ED_SIG_RE.test(s.sig);
   if (s.alg === "ES256") return s.key.startsWith("p256:") && B64URL_RE.test(s.key.slice(5)) && s.key.slice(5).length % 4 !== 1 && B64URL_RE.test(s.sig) && s.sig.length % 4 !== 1;
   return false;
 }
 
-/// Whether a 32-byte little-endian X25519 u-coordinate is in canonical range `[0, 2^255 - 19)`.
-function isCanonicalX25519(raw: Uint8Array): boolean {
-  if (raw.length !== 32) return false;
-  if ((raw[31]! & 0x80) !== 0) return false;
-  if (raw[31] === 0x7f) {
-    let allFF = true;
-    for (let i = 1; i <= 30; i++) {
-      if (raw[i] !== 0xff) {
-        allFF = false;
-        break;
-      }
-    }
-    if (allFF && raw[0]! >= 0xed) return false;
-  }
-  return true;
-}
-
-/// Whether `pub` is a usable canonical X25519 box public key (rejecting malformed or non-canonical encodings and
-/// low-order/all-zero shared points so HKDF binds the exact public key bytes used by `openSeal`).
+/// Whether `pub` is a usable canonical classical (`x25519:`) or hybrid (`x25519-mlkem768:`) box public key
+/// (rejecting malformed/non-canonical encodings, low-order X25519 points, and invalid FIPS 203 ML-KEM-768 keys).
 export function usableBoxKey(pub: string): boolean {
-  if (!BOX.test(pub)) return false;
-  const raw = unhex(pub.slice(7));
-  if (!isCanonicalX25519(raw)) return false;
+  const parsed = parseBoxKey(pub);
+  if (!parsed) return false;
+  if (!isCanonicalX25519(parsed.x25519)) return false;
+  if (parsed.alg === "x25519-mlkem768" && !isValidMlKem768EkEncoding(parsed.mlkem768)) return false;
   try {
-    const shared = x25519.getSharedSecret(new Uint8Array(32).fill(9), raw);
-    return shared.some((b) => b !== 0);
+    const shared = x25519.getSharedSecret(new Uint8Array(32).fill(9), parsed.x25519);
+    const ok = shared.some((b) => b !== 0);
+    shared.fill(0);
+    return ok;
   } catch {
     return false;
   }
@@ -141,7 +150,7 @@ export function askOk(lock: AskLockView, raw: unknown, ever = false): string | n
   if (a.v !== 1 || a.ws !== lock.ws) return "a key ask is {v: 1, ws, vault, device, box, to?, at, sig} of this workspace";
   if (typeof a.vault !== "string" || !VAULT_ID_RE.test(a.vault)) return "a key ask's vault is v_<ULID>";
   if (typeof a.device !== "string" || !HEX32_RE.test(a.device)) return "a key ask's device is a 32-byte hex id";
-  if (typeof a.box !== "string" || !BOX.test(a.box)) return "a key ask's box is an x25519 key";
+  if (typeof a.box !== "string" || !isBoxKeyShape(a.box)) return "a key ask's box is an x25519 key";
   if (a.to !== undefined && (typeof a.to !== "string" || a.to === "" || a.to.length > 200)) return "a key ask's to is invalid";
   if (typeof a.at !== "number" || !Number.isSafeInteger(a.at) || a.at < 0) return "a key ask's at is a whole number";
   if (!sigShapeOk(a.sig)) return "a key ask's sig is invalid";
@@ -264,8 +273,9 @@ export type Scope = "once" | "hour" | "chat";
 /// The scopes, shortest first.
 export const SCOPES: Scope[] = ["once", "hour", "chat"];
 /// How agents may ask for an item; `lasts`: the longest grant its owner gives (absent: as its vault says); `about`: what
-/// it is and how it is used, the item's notes as agents are shown them beside its name (never a secret).
-export type Listing = { name: string; kind: Kind; modes: Mode[]; hosts: string[]; env?: string; lasts?: Scope; about?: string };
+/// it is and how it is used, the item's notes as agents are shown them beside its name (never a secret); `mine`: its
+/// owner lets one approval be shared by the chats they start on the same station (a personal vault's item only).
+export type Listing = { name: string; kind: Kind; modes: Mode[]; hosts: string[]; env?: string; lasts?: Scope; about?: string; mine?: true };
 /// Whether a grant may last as long as `scope` for an item that allows `lasts` at most (none: any).
 export const allows = (lasts: Scope | null | undefined, scope: Scope): boolean =>
   SCOPES.indexOf(scope) >= 0 && SCOPES.indexOf(scope) <= SCOPES.indexOf(lasts ?? "chat");
@@ -319,12 +329,21 @@ export type Request = {
   browse?: { workspace?: string; workspaces?: number; items?: number };
   /// An agent asking to use a personal secret from another workspace.
   cross?: { workspace: string; workspaceName: string; vaultName: string };
+  /// The station offers sharing its grant with the owner's other chats on that station (the item's listing says
+  /// `mine`, its vault personal, the chat its owner's alone): approved so with `Grant.mine`.
+  mine?: true;
+  /// As `mine`, its item's listing not saying `mine` yet: `approve` with `mine` shares the item first (written with
+  /// `listing.mine`), then signs the grant.
+  mineAsk?: true;
+  /// Granted by the station reusing the grant of this request (one its owner approved with `mine`): no card.
+  reused?: string;
 };
 /// `typed`: its secret is what the person types in on its card (nothing sealed: the app writes what was typed); with
 /// `oauth`, the token they sign in to that service for on the card (vault/oauth.ts) instead.
 export type Save = { kind: Kind; name: string; modes: Mode[]; hosts: string[]; env?: string; username?: string; public_key?: string; filename?: string; typed?: true; oauth?: string; about?: string; vaultName?: string; shared?: true };
 export type Timeout = { kind: "idle" | "fixed"; seconds: number };
-export type Grant = { v: 1; ws: string; request: string; vault: string; item: string; mode: Mode; hosts: string[]; scope: Scope; exp: number; timeout?: Timeout; sourceWs?: string; secret: string; at: number; sig: Sig };
+/// `mine`: shared by the chats its signer starts on the station (scope `chat`, with a timeout; Request `mine`).
+export type Grant = { v: 1; ws: string; request: string; vault: string; item: string; mode: Mode; hosts: string[]; scope: Scope; exp: number; timeout?: Timeout; sourceWs?: string; mine?: true; secret: string; at: number; sig: Sig };
 export type Deny = { v: 1; ws: string; request: string; at: number; sig: Sig };
 
 export const TAG = {
@@ -406,6 +425,11 @@ function sigOver(sig: Sig, bytes: Uint8Array): boolean {
   try {
     if (sig === null || typeof sig !== "object" || typeof sig.key !== "string" || typeof sig.sig !== "string") return false;
     if (sig.alg === "Ed25519" && /^ed25519:[0-9a-f]{64}$/.test(sig.key) && /^[0-9a-f]{128}$/.test(sig.sig)) return ed25519Ok(unhex(sig.sig), bytes, unhex(sig.key.slice(8)));
+    if (sig.alg === MLDSA87_ALG) {
+      const pub = parseMlDsa87KeyId(sig.key);
+      const raw = parseMlDsa87Sig(sig.sig);
+      return pub !== null && raw !== null && mldsa87Ok(raw, bytes, pub);
+    }
     if (sig.alg === "ES256" && sig.key.startsWith("p256:")) {
       const point = fromB64url(sig.key.slice(5)), s = fromB64url(sig.sig);
       return point !== null && s !== null && point.length === 65 && p256Ok(s, bytes, point);
@@ -429,42 +453,133 @@ export function boxBytes(pub: string): Uint8Array {
   return unhex(pub.slice(7));
 }
 
-/// The public half of a raw X25519 private key, as `x25519:<hex>`.
-export const boxPublic = (priv: Uint8Array) => `x25519:${hex(x25519.getPublicKey(priv))}`;
+/// The public half of a box private key: 32-byte X25519 (`x25519:<hex>`) or
+/// 96-byte hybrid X25519 || ML-KEM-768 seed (`x25519-mlkem768:<base64url>`).
+export function boxPublic(priv: Uint8Array): string {
+  if (priv.length === X25519_KEY_BYTES) {
+    return `x25519:${hex(x25519.getPublicKey(priv))}`;
+  }
+  if (priv.length === HYBRID_BOX_PRIV_BYTES) {
+    const xPub = x25519.getPublicKey(priv.subarray(0, X25519_KEY_BYTES));
+    const { publicKey: kemEk, secretKey: kemSk } = ml_kem768.keygen(priv.subarray(X25519_KEY_BYTES));
+    kemSk.fill(0);
+    return formatHybridBoxKey(xPub, kemEk);
+  }
+  throw new CoreError("vault_invalid", "invalid box private key length");
+}
 
-const SEAL_INFO = utf8("stillfail-vault-seal/1");
+const SEAL_INFO_TEXT = "stillfail-vault-seal/1";
+const SEAL_INFO = utf8(SEAL_INFO_TEXT);
+const HYBRID_SEAL_INFO = utf8(hybridSealInfo(SEAL_INFO_TEXT));
 const NONCE0 = new Uint8Array(12);
 
-/// `plain` sealed to the box key `pub` under `context`, with this ephemeral private key (32 random bytes).
-export function sealWith(pub: string, plain: Uint8Array, context: string, eph: Uint8Array): string {
-  const to = boxBytes(pub);
+/// `plain` sealed to a classical (`x25519:`) or hybrid (`x25519-mlkem768:`) box key `pub` under `context`,
+/// with this ephemeral X25519 private key (32 random bytes; optional 32-byte `kemCoins` for deterministic tests).
+export function sealWith(pub: string, plain: Uint8Array, context: string, eph: Uint8Array, kemCoins?: Uint8Array): string {
+  const parsed = parseBoxKey(pub);
+  if (!parsed) throw new CoreError("vault_invalid", "not an x25519 key");
   const ephPub = x25519.getPublicKey(eph);
-  const key = hkdf(sha256, x25519.getSharedSecret(eph, to), concat(ephPub, to), SEAL_INFO, 32);
-  return base64url(concat(ephPub, chacha20poly1305(key, NONCE0, utf8(context)).encrypt(plain)));
+  const shared = x25519.getSharedSecret(eph, parsed.x25519);
+  if (!shared.some((b) => b !== 0)) {
+    shared.fill(0);
+    throw new CoreError("vault_invalid", "invalid box key");
+  }
+  if (parsed.alg === "x25519") {
+    const key = hkdf(sha256, shared, concat(ephPub, parsed.x25519), SEAL_INFO, 32);
+    try {
+      return base64url(concat(ephPub, chacha20poly1305(key, NONCE0, utf8(context)).encrypt(plain)));
+    } finally {
+      shared.fill(0);
+      key.fill(0);
+    }
+  }
+  if (!isValidMlKem768EkEncoding(parsed.mlkem768)) {
+    shared.fill(0);
+    throw new CoreError("vault_invalid", "invalid ml-kem-768 box key");
+  }
+  const { cipherText: kemCt, sharedSecret: kemSs } = kemCoins
+    ? ml_kem768.encapsulate(parsed.mlkem768, kemCoins)
+    : ml_kem768.encapsulate(parsed.mlkem768);
+  const ikm = concat(kemSs, shared);
+  const salt = concat(ephPub, parsed.x25519, kemCt, parsed.mlkem768);
+  const key = hkdf(sha256, ikm, salt, HYBRID_SEAL_INFO, 32);
+  try {
+    return base64url(concat(ephPub, kemCt, chacha20poly1305(key, NONCE0, utf8(context)).encrypt(plain)));
+  } finally {
+    shared.fill(0);
+    kemSs.fill(0);
+    ikm.fill(0);
+    key.fill(0);
+  }
 }
 
 /// Fault-isolating variant of `sealWith` that validates `usableBoxKey(pub)` and returns null if sealing fails
 /// (so a single corrupted or low-order device certificate never blocks sealing keys for other devices).
-export function trySealWith(pub: string, plain: Uint8Array, context: string, eph: Uint8Array): string | null {
+export function trySealWith(pub: string, plain: Uint8Array, context: string, eph: Uint8Array, kemCoins?: Uint8Array): string | null {
   if (!usableBoxKey(pub)) return null;
   try {
-    return sealWith(pub, plain, context, eph);
+    return sealWith(pub, plain, context, eph, kemCoins);
   } catch {
     return null;
   }
 }
 
-/// What `sealWith` sealed to `priv`'s public half under `context`; throws when it is not.
+/// What `sealWith` sealed to `priv`'s public half (32B classical or 96B hybrid) under `context`; throws when it is not.
 export function openSeal(priv: Uint8Array, sealed: string, context: string): Uint8Array {
   const b = b64(sealed, "a seal");
-  if (b.length < 48) throw new CoreError("vault_invalid", "not a seal");
-  const ephPub = b.subarray(0, 32);
-  const key = hkdf(sha256, x25519.getSharedSecret(priv, ephPub), concat(ephPub, x25519.getPublicKey(priv)), SEAL_INFO, 32);
-  try {
-    return chacha20poly1305(key, NONCE0, utf8(context)).decrypt(b.subarray(32));
-  } catch {
-    throw new CoreError("vault_unsealed", "this key does not open it");
+  if (priv.length === X25519_KEY_BYTES) {
+    if (b.length < CLASSICAL_SEAL_OVERHEAD) throw new CoreError("vault_invalid", "not a seal");
+    const ephPub = b.subarray(0, X25519_KEY_BYTES);
+    const shared = x25519.getSharedSecret(priv, ephPub);
+    if (!shared.some((v) => v !== 0)) {
+      shared.fill(0);
+      throw new CoreError("vault_unsealed", "this key does not open it");
+    }
+    const key = hkdf(sha256, shared, concat(ephPub, x25519.getPublicKey(priv)), SEAL_INFO, 32);
+    try {
+      return chacha20poly1305(key, NONCE0, utf8(context)).decrypt(b.subarray(X25519_KEY_BYTES));
+    } catch {
+      throw new CoreError("vault_unsealed", "this key does not open it");
+    } finally {
+      shared.fill(0);
+      key.fill(0);
+    }
   }
+  if (priv.length === HYBRID_BOX_PRIV_BYTES) {
+    if (b.length < HYBRID_SEAL_OVERHEAD) throw new CoreError("vault_invalid", "not a seal");
+    const ephPub = b.subarray(0, X25519_KEY_BYTES);
+    const kemCt = b.subarray(X25519_KEY_BYTES, X25519_KEY_BYTES + MLKEM768_CT_BYTES);
+    const ctTag = b.subarray(X25519_KEY_BYTES + MLKEM768_CT_BYTES);
+    const xPriv = priv.subarray(0, X25519_KEY_BYTES);
+    const kemSeed = priv.subarray(X25519_KEY_BYTES);
+    const shared = x25519.getSharedSecret(xPriv, ephPub);
+    if (!shared.some((v) => v !== 0)) {
+      shared.fill(0);
+      throw new CoreError("vault_unsealed", "this key does not open it");
+    }
+    let kemSk: Uint8Array | undefined;
+    let kemSs: Uint8Array | undefined;
+    let ikm: Uint8Array | undefined;
+    let key: Uint8Array | undefined;
+    try {
+      const kp = ml_kem768.keygen(kemSeed);
+      kemSk = kp.secretKey;
+      kemSs = ml_kem768.decapsulate(kemCt, kemSk);
+      ikm = concat(kemSs, shared);
+      const salt = concat(ephPub, x25519.getPublicKey(xPriv), kemCt, kp.publicKey);
+      key = hkdf(sha256, ikm, salt, HYBRID_SEAL_INFO, 32);
+      return chacha20poly1305(key, NONCE0, utf8(context)).decrypt(ctTag);
+    } catch {
+      throw new CoreError("vault_unsealed", "this key does not open it");
+    } finally {
+      shared.fill(0);
+      kemSk?.fill(0);
+      kemSs?.fill(0);
+      ikm?.fill(0);
+      key?.fill(0);
+    }
+  }
+  throw new CoreError("vault_invalid", "invalid box private key length");
 }
 
 /// An item's ciphertext: a 12-byte nonce, then ChaCha20-Poly1305 under the vault key with `context` as additional data.
@@ -482,9 +597,19 @@ export function decrypt(key: Uint8Array, ct: string, context: string): Uint8Arra
   }
 }
 
-/// The recovery key pair from the 32 bytes the recovery words hold.
+/// The classical recovery key pair from the 32 bytes the recovery words hold.
 export function recoveryPair(entropy: Uint8Array): { pub: string; priv: Uint8Array } {
   const priv = hkdf(sha256, entropy, new Uint8Array(0), utf8("stillfail-vault-recovery/1"), 32);
+  return { pub: boxPublic(priv), priv };
+}
+
+/// The hybrid X25519 + ML-KEM-768 recovery key pair derived from the same 32-byte 24-word recovery entropy.
+export function hybridRecoveryPair(entropy: Uint8Array): { pub: string; priv: Uint8Array } {
+  const xPriv = hkdf(sha256, entropy, new Uint8Array(0), utf8("stillfail-vault-recovery/1"), 32);
+  const kemSeed = hkdf(sha256, entropy, new Uint8Array(0), utf8("stillfail-vault-recovery-mlkem768/1"), 64);
+  const priv = concat(xPriv, kemSeed);
+  xPriv.fill(0);
+  kemSeed.fill(0);
   return { pub: boxPublic(priv), priv };
 }
 
@@ -502,6 +627,13 @@ export function recoveryWsTag(sub: string, ws: string): string {
 export function recoverySignPair(entropy: Uint8Array): { pub: string; seed: Uint8Array } {
   const seed = hkdf(sha256, entropy, new Uint8Array(0), utf8("stillfail-vault-recovery-sign/1"), 32);
   return { pub: `ed25519:${hex(ed25519.getPublicKey(seed))}`, seed };
+}
+
+/// Signs `recovery_pub` on `person:<sub>` (`seq === 0`, genesis) binding `(sub, deviceKey, pub)` to the 24-word private key.
+export function signPersonRecoveryGenesis(seed: Uint8Array, sub: string, deviceKey: string, pub?: string): string {
+  const rpub = pub ?? `ed25519:${hex(ed25519.getPublicKey(seed))}`;
+  const digest = sha256(utf8(canonical({ v: 1, sub, device: deviceKey, pub: rpub })));
+  return hex(ed25519.sign(concat(utf8("stillfail-person-recovery-genesis/1\0"), digest), seed));
 }
 
 /// Signs `recovery_pub` on `person:<sub>` (`seq >= 1`) binding `(sub, wsTag, genesis, pub)` to the 24-word private key.

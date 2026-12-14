@@ -1,7 +1,7 @@
 /-
 Axiom audit for every theorem in `RulesProofs`.
-`pion/rules/scripts/prove-lean.sh` runs `lake env lean RulesProofs/CheckAxioms.lean`
-and rejects any axiom outside `{propext, Classical.choice, Quot.sound}`.
+`pion/rules/scripts/prove-lean.sh` runs `lean RulesProofs/CheckAxioms.lean`
+and rejects dependencies outside `{propext, Classical.choice, Quot.sound}`.
 -/
 import RulesProofs.ForkProofs
 import RulesProofs.HistoryProofs
@@ -22,6 +22,8 @@ import RulesProofs.CoreInvariantsProofs
 #print axioms RulesProofs.ForkP.best_loop0_body_spec
 #print axioms RulesProofs.ForkP.best_chosen
 #print axioms RulesProofs.ForkP.same_choice
+#print axioms RulesProofs.ForkP.chosen_in_any_part
+#print axioms RulesProofs.ForkP.beaten_never_chosen
 
 -- HistoryProofs
 #print axioms RulesProofs.HistoryP.follows_post
@@ -100,3 +102,10 @@ import RulesProofs.CoreInvariantsProofs
 #print axioms RulesProofs.CoreInvariantsP.merge_ranges_spec
 #print axioms RulesProofs.CoreInvariantsP.missing_loop0_spec
 #print axioms RulesProofs.CoreInvariantsP.missing_ranges_spec
+#print axioms RulesProofs.CoreInvariantsP.rangeLe_trans
+#print axioms RulesProofs.CoreInvariantsP.rangeLe_refl
+#print axioms RulesProofs.CoreInvariantsP.merge_loop0_body_spec
+#print axioms RulesProofs.CoreInvariantsP.merge_loop2_body_spec
+#print axioms RulesProofs.CoreInvariantsP.merge_loop1_body_spec
+#print axioms RulesProofs.CoreInvariantsP.merge_loop3_body_spec
+#print axioms RulesProofs.CoreInvariantsP.missing_loop0_body_spec

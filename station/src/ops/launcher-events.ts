@@ -11,6 +11,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { readFile, rename, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { Cause, Exit } from "effect";
 import { wall } from "./fibers.ts";
 import { log } from "./log.ts";
 
@@ -72,6 +73,18 @@ const CRASH_FILE = "node-crash.json";
 const CRASH_FIELDS = ["at", "pid", "version", "origin", "error"] as const;
 /// The most of an error kept, in characters.
 const CRASH_ERROR_MAX = 4_000;
+
+/// How the station's fiber ended, as said of it: a defect's or a failure's own words with their stack, which
+/// `String(exit)` leaves out (`Die(Error: database is locked)`, never where it was thrown), at most CRASH_ERROR_MAX.
+export function exitWords(exit: Exit.Exit<unknown, unknown>): string {
+  let words: string;
+  try {
+    words = Exit.isFailure(exit) ? Cause.pretty(exit.cause) : String(exit);
+  } catch {
+    words = String(exit);
+  }
+  return words.slice(0, CRASH_ERROR_MAX);
+}
 
 export type NodeCrash = { origin: string; error: string; version: string; pid?: number; at?: number };
 export type NodeCrashEmit = (fields: Record<string, unknown>) => void;

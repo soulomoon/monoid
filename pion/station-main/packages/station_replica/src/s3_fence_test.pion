@@ -1,0 +1,366 @@
+import "crypto"
+
+fn fence_ok[T](r : Result[T, S3ErrorKind]) -> T {
+  match r {
+    Ok(v) => v
+    Err(ProtocolError(msg)) => panic(msg)
+    Err(HttpError(n, _)) => panic("HTTP " + n.to_string())
+    Err(_) => panic("S3 error")
+  }
+}
+
+fn fence_conflict[T](r : Result[T, S3ErrorKind]) -> Bool {
+  match r {
+    Err(e) => is_s3_conflict(e)
+    Ok(_) => false
+  }
+}
+
+struct FenceStore {
+  data : Map[String, Bytes]
+  mut ignore : String
+  mut missing : Bool
+  mut fail : String
+  mut deletes : Int
+  mut probes : Int
+  mut salt : Int
+}
+
+fn FenceStore::new() -> FenceStore {
+  FenceStore::{ data: Map::new(), ignore: "", missing: false, fail: "", deletes: 0, probes: 0, salt: 0 }
+}
+
+fn FenceStore::nonce(self : FenceStore) -> () -> Result[Bytes, String] {
+  fn() -> Result[Bytes, String] {
+    self.salt = self.salt + 1
+    let salt = Bytes::new(16)
+    salt[0] = self.salt.to_byte()
+    Ok(salt)
+  }
+}
+
+fn FenceStore::client(self : FenceStore, before_first_put : () -> Unit = fn() -> Unit { () }) -> S3Client {
+  S3Client::new(
+    sk_target("bucket", "backup"),
+    fn() -> Int64 { 0L },
+    fn(method : String, url : String, headers : Map[String, String], body : Bytes) -> Result[S3HttpResponse, String] {
+      let limit = take_s3_limit(headers)
+      let empty = Bytes::new(0)
+      let answer = fn(status : Int, text : String) -> Result[S3HttpResponse, String] {
+        Ok(S3HttpResponse::{ status: status, headers: Map::new(), body: text.to_bytes() })
+      }
+      if method == "GET" && url.contains("list-type=2") {
+        assert(url.contains("max-keys=1") && url.contains("prefix=backup%2F"))
+        if self.fail == "list" { return answer(403, "<Error><Code>AccessDenied</Code></Error>") }
+        return answer(200, "<ListBucketResult/>")
+      }
+      if method == "POST" && url.contains("delete=") {
+        let keys = extract_all_xml_tags(body.to_string(), "Key")
+        assert(keys.length() == 1 && keys[0].starts_with("backup/.stillfail-test/"))
+        self.deletes += 1
+        if self.fail == "receipt" { return answer(200, "<DeleteResult/>") }
+        if self.fail != "retained" { self.data.remove(keys[0]) }
+        return answer(200, "<DeleteResult><Deleted><Key>" + keys[0] + "</Key></Deleted></DeleteResult>")
+      }
+      assert(limit > 0 && headers.get(":response-limit") is None)
+      let key = url.slice("https://s3.example.com/bucket/".length(), url.length())
+      if method == "PUT" && self.probes == 0 { before_first_put() }
+      if self.fail == "existing" || (self.fail == "replaced" && method == "GET" && self.data.contains(key)) {
+        self.data.set(key, "foreign".to_bytes())
+      }
+      let old = self.data.get(key)
+      let tag = fn(b : Bytes) -> String { if self.ignore == "etag" { "\"fixed\"" } else { "\"" + crypto::sha256_hex(b) + "\"" } }
+      let h : Map[String, String] = Map::new()
+      let reply = fn(status : Int, b : Bytes) -> Result[S3HttpResponse, String] {
+        if !self.missing && status == 200 { h.set("ETag", tag(b)) }
+        Ok(S3HttpResponse::{ status: status, headers: h, body: b })
+      }
+      if method == "GET" {
+        return match old {
+          Some(b) => reply(200, b)
+          None => reply(404, empty)
+        }
+      }
+      assert(method == "PUT")
+      if key.ends_with(".probe") { self.probes = self.probes + 1 }
+      if self.fail == "race" { return reply(409, empty) }
+      if self.fail == "denied" { return reply(403, empty) }
+      if self.fail == "lost" { self.data.set(key, body); return Err("offline") }
+      if self.fail != "" && key.ends_with(self.fail) { return reply(503, empty) }
+      let cond = if headers.get("if-match") is None { "if-none-match" } else { "if-match" }
+      assert(headers["authorization"].contains(cond))
+      if cond == "if-none-match" { assert(headers[cond] == "*") }
+      if self.ignore != cond {
+        match old {
+          Some(b) => if cond == "if-none-match" || headers[cond] != tag(b) { return reply(412, empty) }
+          None => if cond == "if-match" { return reply(412, empty) }
+        }
+      }
+      self.data.set(key, body)
+      reply(200, body)
+    },
+    multipart_threshold=1,
+  )
+}
+
+fn fence_skip(_ : Array[S3Tombstone]) -> Result[Unit, String] {
+  Ok(())
+}
+
+fn fence_read(f : S3Fence, pin : Option[FencePin]) -> FenceState {
+  match fence_ok(f.read(pin, fence_skip)) {
+    Some(v) => v
+    None => panic("missing fence")
+  }
+}
+
+test "S3 fence: a stale owner cannot publish a staged deletion after takeover" {
+  let store = FenceStore::new()
+  let f = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+  assert(fence_ok(f.read(None, fence_skip)) is None)
+  let first = fence_ok(f.claim(sk_origin))
+  let tag = fence_ok(f.session_tag("k", 10L))
+  assert(tag != fence_ok(f.session_tag("k", 11L)))
+  let e = S3Tombstone::{ session_tag: tag, deleted_at: 7L, archive_id: None }
+  let checkpoint = fence_ok(f.commit(first, sk_origin, Some(test_hash_1), [e]))
+  let competitor = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+  let observed = fence_read(competitor, None)
+  let latest = fence_ok(competitor.claim_formerly(Some(observed), test_station_b, sk_origin))
+  assert(fence_conflict(f.commit(checkpoint, sk_origin, None, [e])))
+  assert(fence_conflict(f.claim_formerly(Some(checkpoint), test_station_c, sk_origin)))
+  assert(fence_conflict(f.claim(sk_origin)))
+  let seen : Array[S3Tombstone] = []
+  let _ = fence_ok(f.read(Some(first.pin), fn(events : Array[S3Tombstone]) -> Result[Unit, String] {
+    for item in events { seen.push(item) }
+    Ok(())
+  }))
+  assert(seen.length() == 1 && seen[0].session_tag == tag)
+  assert(latest.pin.epoch == 2L && latest.pin.revision == 3L && latest.pin.owner == test_station_b)
+  assert(latest.root == Some(test_hash_1))
+  assert(f.commit(latest, sk_origin, None, []).is_err())
+  assert(store.probes == 7)
+}
+
+test "S3 fence: rollback, forks, missing pages and replay errors do not return a pin" {
+  let store = FenceStore::new()
+  let f = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+  let first = fence_ok(f.claim(sk_origin))
+  let key = f.base + "/fence.enc"
+  let old = store.data[key]
+  let e = S3Tombstone::{ session_tag: test_hash_1, deleted_at: 2L, archive_id: Some("00112233445566778899aabbccddeeff") }
+  let a = fence_ok(f.commit(first, sk_origin, None, [e]))
+  let b = fence_ok(f.commit(a, sk_origin, None, [e]))
+  let seen : Map[String, Bool] = Map::new()
+  let take = fn(events : Array[S3Tombstone]) -> Result[Unit, String] {
+    for item in events { seen.set(item.session_tag, true) }
+    Ok(())
+  }
+  assert(f.read(Some(first.pin), fn(_ : Array[S3Tombstone]) -> Result[Unit, String] { Err("disk") }).is_err())
+  let _ = fence_ok(f.read(Some(first.pin), take))
+  assert(seen.length() == 1)
+  let fork = FencePin::{ owner: sk_origin, epoch: 1L, revision: b.pin.revision, hash: test_hash_1, ledger: b.pin.ledger }
+  let missing = FencePin::{ owner: sk_origin, epoch: 1L, revision: a.pin.revision, hash: a.pin.hash, ledger: Some(test_hash_2) }
+  assert(f.read(Some(fork), take).is_err())
+  assert(f.read(Some(missing), take).is_err())
+  let page = f.base + "/" + a.pin.ledger.unwrap_or("") + "/tombstones.enc"
+  store.data.set(page, old)
+  assert(f.read(Some(first.pin), take).is_err())
+  store.data.remove(page)
+  assert(f.read(Some(first.pin), take).is_err())
+  assert(fence_read(f, Some(a.pin)).pin.hash == b.pin.hash)
+  store.data.set(key, old)
+  assert(f.read(Some(b.pin), take).is_err())
+  store.data.remove(key)
+  assert(f.read(Some(first.pin), take).is_err())
+}
+
+test "S3 fence: unsupported conditions and missing ETags fail closed for writes" {
+  let store = FenceStore::new()
+  for ignore in ["if-match", "if-none-match", "etag"] {
+    store.ignore = ignore
+    let f = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+    assert(f.claim(sk_origin).is_err())
+    assert(store.data.length() == 1)
+  }
+  store.ignore = ""
+  let client = store.client()
+  let f = fence_ok(S3Fence::new(client, "ws", sk_origin, store.nonce()))
+  let first = fence_ok(f.claim(sk_origin))
+  store.missing = true
+  let read = fence_read(f, None)
+  assert(read.etag == "")
+  assert(f.claim_formerly(Some(read), test_station_b, sk_origin).is_err())
+  assert(client.put_conditional("k", "b".to_bytes(), None).is_err())
+  for tag in ["*", "W/\"x\"", "\"a\",\"b\"", "\"\nx\""] {
+    assert(client.put_conditional("k", Bytes::new(0), Some(tag)).is_err())
+  }
+  store.missing = false
+  let event = S3Tombstone::{ session_tag: test_hash_1, deleted_at: 4L, archive_id: None }
+  for suffix in ["tombstones.enc", "fence.enc"] {
+    store.fail = suffix
+    assert(f.commit(first, sk_origin, None, [event]).is_err())
+    assert(fence_read(f, None).pin.hash == first.pin.hash)
+  }
+}
+
+test "SFB1 fence and deletion page match Node" {
+  let store = FenceStore::new()
+  let f = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+  assert(f.base == "backup/archive/210bb07260131424ba3cf305b51d5b7b/64a0c04d8c7423bf2374d8cb175be3f2")
+  let tag = fence_ok(f.session_tag("synthetic", 17L))
+  let first = fence_ok(f.claim(sk_origin))
+  let event = S3Tombstone::{ session_tag: tag, deleted_at: 23L, archive_id: None }
+  let state = fence_ok(f.commit(first, sk_origin, None, [event]))
+  assert(state.pin.ledger == Some("acc991ba4b85d55bbcbd14d75c206d0ebf8b5cf11988abb5d6200f31cddd5d7d"))
+  assert(state.pin.hash == "c64ce07c8ccf1780dd6d190e3983d90acf3ae97627cc8418511f8471f84e9368")
+  let fence = store.data[f.base + "/fence.enc"]
+  let seen : Array[S3Tombstone] = []
+  let _ = fence_ok(f.read(None, fn(events : Array[S3Tombstone]) -> Result[Unit, String] {
+    for e in events { seen.push(e) }
+    Ok(())
+  }))
+  assert(seen.length() == 1 && seen[0].session_tag == tag && seen[0].deleted_at == 23L)
+  let other = fence_ok(S3Fence::new(store.client(), "elsewhere", sk_origin, store.nonce()))
+  store.data.set(other.base + "/fence.enc", fence)
+  assert(other.read(None, fence_skip).is_err())
+}
+
+test "S3 strict ranges sign their preconditions and cap the native response" {
+  let calls : Array[String] = []
+  let h : Map[String, String] = Map::new()
+  h.set("Content-Range", "bytes 2-4/5")
+  h.set("ETag", "\"v1\"")
+  let status = [206]
+  let body = ["abc"]
+  let c = S3Client::new(
+    sk_target("bucket", "backup"),
+    fn() -> Int64 { 0L },
+    fn(method : String, _url : String, headers : Map[String, String], _body : Bytes) -> Result[S3HttpResponse, String] {
+      assert(method == "GET" && headers["authorization"].contains("range"))
+      if headers.get("if-match") is Some(_) { assert(headers["authorization"].contains("if-match")) }
+      let range = headers["range"]
+      calls.push(range)
+      assert(take_s3_limit(headers) == (if range == "bytes=-9" { 9 } else { 3 }))
+      Ok(S3HttpResponse::{ status: status[0], headers: h, body: body[0].to_bytes() })
+    },
+  )
+  let read = fn() -> Result[S3Range, S3ErrorKind] { c.get_range("k", Some(2L), 3, Some("\"v1\"")) }
+  assert(fence_ok(read()).body.to_string() == "abc")
+  assert(fence_ok(c.get_range("k", None, 3)).total == 5L)
+  h.set("Content-Range", "bytes 0-2/3")
+  assert(fence_ok(c.get_range("k", None, 9)).total == 3L)
+  assert(c.get_range("k", Some(-1L), 1).is_err())
+  assert(c.get_range("k", Some(0L), 0).is_err())
+  assert(c.get_range("k", Some(s3_safe_int), 1).is_err())
+  assert(c.get_range("k", None, s3_range_max + 1).is_err())
+  assert(calls.length() == 3 && calls[0] == "bytes=2-4" && calls[1] == "bytes=-3" && calls[2] == "bytes=-9")
+  for cr in ["bytes 1-3/5", "bytes 2-5/6", "bytes 2-4/4", "bytes 2-4/*", "bytes 2-4/9007199254740992"] {
+    h.set("Content-Range", cr)
+    assert(read().is_err())
+  }
+  h.set("Content-Range", "bytes 2-4/5")
+  h.set("ETag", "\"changed\"")
+  assert(read().is_err())
+  h.set("ETag", "\"v1\"")
+  h.set("Content-Length", "4")
+  assert(read().is_err())
+  h.remove("Content-Length")
+  body[0] = "ab"
+  assert(read().is_err())
+  body[0] = "abcd"
+  assert(read().is_err())
+  status[0] = 200
+  assert(read().is_err())
+  status[0] = 409
+  assert(fence_conflict(read()))
+}
+
+test "S3 fence: a verified restore can advance a legacy backup directly to epoch two" {
+  let store = FenceStore::new()
+  let f = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+  assert(f.claim(test_station_b).is_err())
+  assert(f.claim_formerly(None, test_station_b, test_station_c).is_err())
+  assert(store.data.length() == 0)
+  let current = fence_ok(f.claim_formerly(None, test_station_b, sk_origin))
+  assert(current.pin.epoch == 2L && current.pin.revision == 2L)
+  assert(fence_conflict(f.claim(sk_origin)))
+  assert(fence_conflict(f.claim_formerly(None, test_station_c, sk_origin)))
+  assert(f.claim_formerly(Some(current), test_station_c, sk_origin).is_err())
+  let updated = fence_ok(f.commit(current, test_station_b, Some(test_hash_1), []))
+  assert(fence_conflict(f.claim_formerly(Some(current), test_station_c, test_station_b)))
+  assert(fence_read(f, None).pin.hash == updated.pin.hash)
+}
+
+let fence_probe_name : String = "/ba7d9f1ffeea16dffcb87cddc471a25af769445165cdd5044218842a88d43fca.probe"
+
+test "S3 fence: overlapping probes keep one private marker per workspace and origin" {
+  let store = FenceStore::new()
+  let old = "backup/archive/conditional-write-probe"
+  store.data.set(old, "user data".to_bytes())
+  let b = fence_ok(S3Fence::new(store.client(), "ws2", sk_origin, store.nonce()))
+  // Complete the other workspace's claim between the first GET and PUT.
+  let shared = store.client(fn() -> Unit { let _ = fence_ok(b.claim(sk_origin)) })
+  let a = fence_ok(S3Fence::new(shared, "ws", sk_origin, store.nonce()))
+  let c = fence_ok(S3Fence::new(shared, "ws", test_station_b, store.nonce()))
+  let first = fence_ok(a.claim(sk_origin))
+  let _ = fence_ok(c.claim(test_station_b))
+  assert(store.data[old].to_string() == "user data")
+  assert(store.data[a.base + fence_probe_name].to_string() == "e7fe2d81d567423776b593e259623d23bebee0e0b486449a9deda10add6643e5")
+  for f in [a, b, c] {
+    let mut count = 0
+    for key in store.data.keys() {
+      if key.starts_with(f.base + "/") && key.ends_with(".probe") { count = count + 1 }
+    }
+    assert(count == 1)
+  }
+  assert(store.probes == 12)
+  let same = fence_ok(S3Fence::new(shared, "ws", sk_origin, store.nonce()))
+  let next = fence_ok(same.commit(first, sk_origin, None, []))
+  assert(store.probes == 12)
+  let fresh = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+  let _ = fence_ok(fresh.commit(next, sk_origin, None, []))
+  assert(store.probes == 15 && store.data.length() == 7)
+}
+
+test "S3 fence: an unknown probe marker prevents even the first conditional write" {
+  let store = FenceStore::new()
+  let f = fence_ok(S3Fence::new(store.client(), "ws", sk_origin, store.nonce()))
+  let key = f.base + fence_probe_name
+  store.ignore = "if-none-match"
+  for value in ["0", "1", test_station_a, "user data"] {
+    store.data.set(key, value.to_bytes())
+    assert(f.claim(sk_origin).is_err())
+    assert(store.data[key].to_string() == value)
+  }
+  assert(store.probes == 0 && store.data.length() == 1)
+}
+
+test "S3 fence: the connection test checks writes and cleans only its own marker" {
+  for fault in ["ok", "if-match", "if-none-match", "etag", "missing", "list", "existing", "race", "denied", "lost", "replaced", "receipt", "retained"] {
+    let store = FenceStore::new()
+    let keep = "backup/archive/other/fence.enc"
+    store.data.set(keep, "keep".to_bytes())
+    store.ignore = fault
+    store.missing = fault == "missing"
+    store.fail = fault
+    let client = store.client()
+    let result = client.test_connection(store.nonce())
+    assert(client.conditions_checked.length() == 0)
+    assert(store.data[keep] == "keep".to_bytes())
+    match fault {
+      "ok" => assert(result.is_ok() && store.probes == 4)
+      "list" => assert(result is Err(ListFailed("S3 403: AccessDenied")))
+      _ => assert(result is Err(WriteFailed(_)))
+    }
+    match fault {
+      "list" | "existing" => assert(store.probes == 0 && store.deletes == 0)
+      "race" | "denied" | "lost" | "replaced" => assert(store.deletes == 0)
+      "receipt" | "retained" => assert(store.deletes == 1 && store.data.length() == 2)
+      _ => assert(store.deletes == 1 && store.data.length() == 1)
+    }
+    if fault == "existing" || fault == "replaced" {
+      assert(store.data.length() == 2)
+      for k in store.data.keys() { if k != keep { assert(store.data[k] == "foreign".to_bytes()) } }
+    }
+  }
+}

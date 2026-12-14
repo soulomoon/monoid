@@ -1,13 +1,51 @@
 // How a person's agents are asked for progress (api/routes/progress.ts): kept by its person, the newer of two, and gone by
 // for the sessions they started alone, at their interval and in their strength.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { routes } from "../src/api/routes/progress.ts";
 import { sessionKey } from "../src/sessions/hub.ts";
+import { addProgressLastPost } from "../src/store/schema.ts";
+import { Store } from "../src/store/store.ts";
 import { Rig, message, settle } from "./hub-fakes.ts";
 
 const viewer = { sub: "u1", email: "A@x.com", name: "A", role: "member", workspace: "w1", device: "d" };
 const pref = (minutes: number, strength: string, rev = 1) => ({ minutes, strength, rev, at: 10 * rev });
+
+test("Store.open records the latest agent post across threads on fresh and upgraded stores without copying history", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "progress-post-"));
+  const path = join(dir, "stillfail.db");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const insert = "INSERT INTO entries(thread,n,kind,author_kind,author,at) VALUES";
+  const times = (store: Store) => store.db.prepare("SELECT at FROM progress_last_post").all().map((row) => row.at);
+  const fresh = Store.open(path);
+  try {
+    fresh.db.exec(`${insert}(1,1,'message','agent','s1',900)`);
+    assert.deepEqual(times(fresh), [900]);
+    fresh.db.exec("DROP TRIGGER progress_last_post_add; DROP TABLE progress_last_post");
+  } finally { fresh.close(); }
+
+  const upgraded = Store.open(path);
+  try {
+    assert.deepEqual(times(upgraded), [], "do not copy the old post");
+    upgraded.db.exec(`${insert}(1,2,'message','agent','s1',200),(2,1,'message','agent','s1',400),
+      (1,3,'message','agent','s1',300),(2,2,'message','person','s1',800),(2,3,'notice','agent','s1',800)`);
+    assert.deepEqual(times(upgraded), [400]);
+    upgraded.db.exec("DROP TRIGGER progress_last_post_add");
+  } finally { upgraded.close(); }
+
+  const reopened = Store.open(path);
+  try {
+    assert.deepEqual(times(reopened), [400]);
+    reopened.db.exec(`${insert}(1,4,'message','agent','s1',500)`);
+    assert.deepEqual(times(reopened), [500], "restore a missing trigger");
+    reopened.db.exec("PRAGMA query_only = ON");
+    addProgressLastPost(reopened.db);
+    reopened.db.exec("PRAGMA query_only = OFF");
+  } finally { reopened.close(); }
+});
 
 test("a person's own is kept, the newer of two, and told to their devices once it changes", async () => {
   const r = new Rig();

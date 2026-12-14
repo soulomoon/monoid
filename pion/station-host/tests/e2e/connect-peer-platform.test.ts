@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { loadAddon, type Endpoint } from "../../../../station/src/mesh/endpoint.ts";
 import { RemoteSurface } from "../../../../station/src/connects/remote.ts";
@@ -18,6 +20,7 @@ import { closers, given, launch, plane, readJson, rows, setupRetireHarness, skip
 
 setupRetireHarness();
 
+const { WebSocketServer } = createRequire(new URL("../../../../station/package.json", import.meta.url))("ws") as typeof import("ws");
 const PEER_ALPN = Buffer.from("stillfail/station/2");
 const NOTICE_MARK = "\u2063";
 const CHIP_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jY3sAAAAASUVORK5CYII=", "base64");
@@ -188,6 +191,12 @@ async function mockPlatforms() {
       if (path === "/open-apis/auth/v3/tenant_access_token/internal") {
         return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ code: 0, tenant_access_token: "fixture" }));
       }
+      if (path === "/open-apis/bot/v3/info") {
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ code: 0, bot: { open_id: "ou_bot_fixture" } }));
+      }
+      if (path === "/callback/ws/endpoint") {
+        return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ code: 0, data: { URL: `ws://127.0.0.1:${port}/feishu-ws` } }));
+      }
       if (path === "/open-apis/contact/v3/users/batch_get_id") {
         return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ code: 0, data: { user_list: [{ email: "lin@example.com", user_id: "ou_lin" }] } }));
       }
@@ -270,8 +279,11 @@ async function mockPlatforms() {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(payload));
     });
   });
+  const wss = new WebSocketServer({ server, path: "/feishu-ws" });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   closers.push(() => {
+    for (const socket of wss.clients) socket.terminate();
+    wss.close();
     server.closeAllConnections();
     server.close();
   });
@@ -279,6 +291,10 @@ async function mockPlatforms() {
   return {
     origin: `http://127.0.0.1:${port}`,
     calls,
+    async waitFeishuWorkersReady(expected: number): Promise<void> {
+      const signal = AbortSignal.timeout(10_000);
+      while (wss.clients.size < expected) await once(wss, "connection", { signal });
+    },
     barrier,
     release: () => releaseBarrier?.(),
     uploadedBytes: () => uploadedBytes,
@@ -549,7 +565,7 @@ test("final 7 peer RPCs + connect.moved: Slack/Feishu contracts, 1 GiB cap, uplo
     const gr = await ask(peerEp, host.id, addr, "w1", { method: "connect.call", connect: { id: "grp", origin: host.id }, op, args, whole: true });
     assert.notEqual(gr.error, "that connect has no such call", `group ${op} must dispatch through GroupBridge`);
   }
-  // R16 P1: Slack & Feishu `connect.call working` dispatch to real platform endpoints (`agents.sessions.setStatus`, CardKit + interactive + recall).
+  // R16 P1: Slack & Feishu `connect.call working` dispatch to real platform endpoints (`agents.sessions.setStatus`, CardKit + interactive + done, never DELETE: FB-145).
   const beforeWork = plat.calls.length;
   await ask(peerEp, host.id, addr, "w1", { method: "connect.call", connect: connectRef, op: "working", args: [{ channel: "CWORK", threadTs: "1700.5" }, "1700.5", "Thinking", null] });
   await ask(peerEp, host.id, addr, "w1", { method: "connect.call", connect: connectRef, op: "working", args: [{ channel: "CWORK", threadTs: "1700.5" }, "1700.5", "", null] });
@@ -564,8 +580,9 @@ test("final 7 peer RPCs + connect.moved: Slack/Feishu contracts, 1 GiB cap, uplo
     "/open-apis/cardkit/v1/cards",
     "/open-apis/im/v1/messages/om_reply/reply",
     "/open-apis/cardkit/v1/cards/card_work_1",
-    "/open-apis/im/v1/messages/om_file_1",
+    "/open-apis/cardkit/v1/cards/card_work_1",
   ]);
+  assert.equal(JSON.parse(fsWorkCalls[3]!.body).sequence, 2);
   assert.equal(JSON.parse(fsWorkCalls[1]!.body).msg_type, "interactive");
 
   // R17 P2: Slack `missing_scope` fallback adds & removes eyes on the SAME reply message `100.09` (never root `100.01`).
@@ -583,6 +600,8 @@ test("final 7 peer RPCs + connect.moved: Slack/Feishu contracts, 1 GiB cap, uplo
   ]);
 
   // R17 P2: Feishu background turn (no trigger messageTs) sends 0 requests; turn that spoke updates card via PUT (no DELETE).
+  // Both workers must finish their startup API calls before we count requests.
+  await plat.waitFeishuWorkersReady(2);
   const beforeFsBg = plat.calls.length;
   await ask(peerEp, host.id, addr, "w1", { method: "connect.call", connect: { id: "fs-home", origin: host.id }, op: "working", args: [{ channel: "oc_fixture", threadTs: "om_reply" }, null, "Thinking", null] });
   assert.equal(plat.calls.slice(beforeFsBg).filter((c) => c.path.startsWith("/open-apis/")).length, 0);

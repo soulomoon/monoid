@@ -8,7 +8,7 @@
 // Where the station is stricter than the model it is so here too: "no root" (the root's log not kept here) is
 // `waiting`, naming nobody and nothing, never the folded chain's list.
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../rules/js/rules.js";
+import * as rules from "./rules-frozen.js";
 import { type Entry, canonical } from "./lock.ts";
 import { crypto } from "./personal-lock.ts";
 import { type Checked, checkedOf } from "./vault/lock-check.ts";

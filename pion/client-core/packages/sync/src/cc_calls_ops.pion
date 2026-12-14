@@ -24,8 +24,9 @@ pub fn ClientCore::set_cloud_op_executor(
   self.cloud_op_exec = Some(exec)
 }
 
-fn ClientCore::reply_later(self : ClientCore, ev : protocol::CoreEvent) -> Unit {
-  self.client_reports.finish_call_span(ev)
+/// A call answered later: its span and its row on `doing` settled (`finish_call`), its answer sent.
+fn ClientCore::reply_later(self : ClientCore, ev : protocol::CoreEvent, coalesced : Bool = false) -> Unit {
+  self.finish_call(ev, coalesced=coalesced)
   let (j, b) = self.encode_call_event(ev)
   self.emit_wire_out(j, bytes=b)
 }
@@ -75,12 +76,45 @@ pub fn ClientCore::roster_change_refused(self : ClientCore, sub : String, ws : S
   }
 }
 
+/// Whether `req` takes account `sub` itself out of a workspace (`DELETE /v1/workspaces/<ws>/members/<sub>`).
+fn is_leaving(req : OpRequest, sub : String) -> Bool {
+  let p = cloud_path_parts(req.path)
+  match roster_act_of(req.method, req.path, req.body) {
+    Some((_, RosterAct::MemberOut(m))) => p[3] == "members" && m == sub
+    _ => false
+  }
+}
+
+/// Whether `req` takes one of workspace `ws`'s rigs out (`DELETE /v1/workspaces/<ws>/stations/<rig>`, a rig as its view
+/// lists them): its person's, never a station of the lock, so it goes to the cloud as it is (`roster`'s `rigIn`).
+fn ClientCore::is_rig_out(self : ClientCore, req : OpRequest, ws : String) -> Bool {
+  let station = match roster_act_of(req.method, req.path, req.body) {
+    Some((_, RosterAct::StationOut(k))) => k
+    _ => return false
+  }
+  match self.lock_workspace_view(ws) {
+    Some(v) => match base_codec::json_get(v, "rigs") {
+      Some(base_codec::Json::Arr(rs)) => {
+        for r in rs {
+          match base_codec::json_get(r, "id") {
+            Some(base_codec::Json::Str(x)) => if x == station { return true }
+            _ => ()
+          }
+        }
+        false
+      }
+      _ => false
+    }
+    None => false
+  }
+}
+
 /// Answer a cloud operation (`ops.ts` `OpTarget::Cloud`) as account `sub` through the host's executor.
 /// Refused at once when no account is signed in, when the account is not one this core holds, or when no
 /// executor is wired (headless tests). A roster change `roster_change_refused` does not let through (the
 /// workspace in safe mode, or not known out of it) is signed into the lock first (`call_cloud_op_signed`,
 /// `execute.ts` `hooks.roster` / `added` / `enrolled`), or refused where this device does not sign it there.
-fn ClientCore::call_cloud_op(self : ClientCore, id : Int64, call_name : String, req : OpRequest, sub : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+fn ClientCore::call_cloud_op(self : ClientCore, id : Int64, call_name : String, req : OpRequest, sub : String) -> Option[protocol::CoreEvent] {
   if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
     return Some(protocol::CoreEvent::Err(id, signed_out_error(self.lang)))
   }
@@ -98,7 +132,9 @@ fn ClientCore::call_cloud_op(self : ClientCore, id : Int64, call_name : String, 
     Some(ws) => if self.roster_change_refused(sub, ws) {
       // (where this device does not sign it there, refused before anything else: the lock must say it first)
       match self.roster_managed_for(sub, ws, roster_act_of(req.method, req.path, req.body).is_some()) {
-        Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+        // (a member leaving goes to the cloud as it is where this device signs nothing for them: nobody is held in a
+        // workspace for want of a trusted device, `roster`'s `leaving`)
+        Err(e) => if is_leaving(req, sub) || self.is_rig_out(req, ws) { None } else { return Some(protocol::CoreEvent::Err(id, e)) }
         Ok(_) => Some(ws)
       }
     } else {
@@ -115,35 +151,11 @@ fn ClientCore::call_cloud_op(self : ClientCore, id : Int64, call_name : String, 
     }))
   }
   let epoch = self.account_epoch
-  let doing = if req.method == "GET" { None } else {
-    let started = self.doing.start(call_name, params, self.choose_now())
-    self.push_topic_changes("doing")
-    Some(started)
-  }
   let answer = fn(res : Result[base_codec::Json, protocol::CoreError]) -> Unit {
     // An answer for an account the core has since let go of goes nowhere a later account sees.
     if self.account_epoch != epoch {
       self.reply_later(protocol::CoreEvent::Err(id, signed_out_error(self.lang)))
       return
-    }
-    match doing {
-      Some(entry) => {
-        match res {
-          Ok(_) => self.doing.end(entry)
-          Err(error) => {
-            self.doing.fail(entry, error.message)
-            // timer: a failed write stays on the doing topic for FAILED_SHOWN_MS.
-            self.rt.after(doing_failed_shown_ms(), fn() -> Unit {
-              if self.account_epoch == epoch && self.doing.get(entry).is_some() {
-                self.doing.end(entry)
-                self.push_topic_changes("doing")
-              }
-            })
-          }
-        }
-        self.push_topic_changes("doing")
-      }
-      None => ()
     }
     match res {
       Ok(v) => {
@@ -178,13 +190,14 @@ fn ClientCore::station_display_name(self : ClientCore, st : String) -> String {
     i if i >= 0 => st.slice(i + 1, st.length())
     _ => st
   }
-  let listed = list_workspace_stations(self.db, ws)
-  for i in 0..<listed.length() {
-    if listed[i].id == sid && listed[i].name.length() > 0 {
-      return listed[i].name
-    }
+  if ws.length() == 0 || self.db.is_closed() { return sid }
+  self.ensure_search_chat_observer()
+  // A name can be requested during page assembly. On an unchecked
+  // database read the row again even if the page holds a previous copy.
+  match self.station_searches.workspace_kept(self.db, ws, use_held=false) {
+    sql::SqlResult::Ok(record) => record.display_name(ws, sid)
+    sql::SqlResult::Err(_) => sid
   }
-  sid
 }
 
 /// `^station\.[a-zA-Z]+\.[a-zA-Z.]+$` (`requests.ts` `httpError`).
@@ -383,7 +396,6 @@ fn ClientCore::call_station_read(
   call_name : String,
   req : OpRequest,
   st : String,
-  params : Option[base_codec::Json] = None,
 ) -> Option[protocol::CoreEvent] {
   let is_write = req.method != "GET"
   if is_write {
@@ -412,82 +424,94 @@ fn ClientCore::call_station_read(
   let gen = self.auth.workspace_auth_gen(ws)
   let epoch = self.account_epoch
   let lang = self.lang
-  let doing = if is_write {
-    let started = self.doing.start(call_name, params.unwrap_or(base_codec::json_obj([])), self.choose_now())
-    self.push_topic_changes("doing")
-    Some(started)
-  } else {
-    None
-  }
-  let settle_doing = fn(ev : protocol::CoreEvent) -> Unit {
-    if self.account_epoch != epoch {
-      return
-    }
-    match doing {
-      Some(entry) => {
-        match ev {
-          protocol::CoreEvent::Ok(_, _, _) => self.doing.end(entry)
-          protocol::CoreEvent::Err(_, error) => {
-            self.doing.fail(entry, error.message)
-            // timer: a failed write stays on the doing topic for FAILED_SHOWN_MS.
-            self.rt.after(doing_failed_shown_ms(), fn() -> Unit {
-              if self.account_epoch == epoch && self.doing.get(entry).is_some() {
-                self.doing.end(entry)
-                self.push_topic_changes("doing")
-              }
-            })
-          }
-          _ => self.doing.end(entry)
-        }
-        self.push_topic_changes("doing")
-      }
-      None => ()
-    }
-  }
   let still_readable = fn() -> Bool { self.station_op_readable(st, ws, gen, epoch, is_write) }
   let fence_err = fn() -> protocol::CoreError { self.station_op_fence_err(st, ws, is_write) }
+  let use_etag_cache = !is_write
+  let etag_key = etag_cache_key(canon, gen.to_int64(), req.path)
+  let cached_etag = if use_etag_cache { self.etag_cache.peek(etag_key) } else { None }
   // (waited on until it is answered: what is brought after everything else yields to it)
   let waiting = self.status_begin(st, req.method, req.path)
-  let on_wire_bytes = fn(n : Int) -> Unit { self.status_receive(waiting, n.to_int64()) }
-  let finish = fn(ex : effect::Exit[HttpReply], fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+  // (what the read on its way may hold on the wire: `ReadCap`, one a request, its fallback's its own)
+  let caps : Array[ReadCap] = [ReadCap::json()]
+  let on_wire_bytes = fn(n : Int) -> Unit {
+    caps[0].wire(n)
+    self.status_receive(waiting, n.to_int64())
+  }
+  let finish = fn(
+    ex : effect::Exit[HttpReply],
+    fk : (effect::Exit[Unit]) -> Unit,
+    eff_method : String,
+    eff_path : String,
+    eff_etag_key : String,
+    eff_cached : Option[EtagCacheEntry],
+    eff_use_cache : Bool,
+  ) -> Unit {
     self.status_end(waiting, 0L)
     if !still_readable() {
-      let ev = protocol::CoreEvent::Err(id, fence_err())
-      settle_doing(ev)
-      self.reply_later(ev)
+      self.reply_later(protocol::CoreEvent::Err(id, fence_err()))
       fk(effect::Exit::Succeeded(()))
       return
     }
     let ev = match station_http_outcome(ex) {
       effect::Exit::Interrupted => protocol::CoreEvent::Err(id, host_failure(lang, "interrupted"))
       effect::Exit::Failed(e) => {
-        let text = effect_error_text(e)
-        if text == "offline" {
-          protocol::CoreEvent::Err(id, offline)
-        } else if text == IDLE_TIMEOUT {
-          protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "timeout", message: i18n::tr(lang, "core-logic.mesh.timed_out") })
-        } else if text == "bad_station_response" {
-          protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(lang, "station.core.invalidReply") })
-        } else {
-          protocol::CoreEvent::Err(id, host_failure(lang, text))
+        match handshake_refusal_core_error(e, lang, self.cloud_origin) {
+          Some(ce) => protocol::CoreEvent::Err(id, ce)
+          None => {
+            let text = effect_error_text(e)
+            if text == "offline" {
+              protocol::CoreEvent::Err(id, offline)
+            } else if text == IDLE_TIMEOUT {
+              protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "timeout", message: i18n::tr(lang, "core-logic.mesh.timed_out") })
+            } else if text == "bad_station_response" {
+              protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(lang, "station.core.invalidReply") })
+            } else {
+              protocol::CoreEvent::Err(id, host_failure(lang, text))
+            }
+          }
         }
       }
       effect::Exit::Succeeded(reply) =>
-      if reply.status >= 200 && reply.status < 300 {
+      if reply.status == 304 && eff_use_cache {
+        match eff_cached {
+          Some(entry) => {
+            let _ = self.etag_cache.touch(eff_etag_key)
+            protocol::CoreEvent::Ok(id, shape_station_answer(lang, eff_method, eff_path, entry.json, self.rt.now(), self.utc_offset_min), None)
+          }
+          None => protocol::CoreEvent::Err(id, station_http_error(lang, reply.status, reply.body, origin=self.cloud_origin))
+        }
+      } else if reply.status >= 200 && reply.status < 300 {
+        let raw = bytes_to_str(reply.body)
         let parsed = if reply.body.length() == 0 && (reply.status == 204 || reply.status == 205 || is_write) {
           base_codec::JsonParseResult::Ok(base_codec::json_obj([]))
         } else {
-          base_codec::json_parse(bytes_to_str(reply.body))
+          base_codec::json_parse(raw)
         }
         match parsed {
-          base_codec::JsonParseResult::Ok(value) => protocol::CoreEvent::Ok(id, shape_station_answer(lang, req.method, req.path, value, self.rt.now(), self.utc_offset_min), None)
+          base_codec::JsonParseResult::Ok(value) if call_name == "copies.compact" && (reply.status != 202 || !j_bool(value, "accepted")) =>
+          protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(lang, "station.core.invalidReply") })
+          base_codec::JsonParseResult::Ok(value) => {
+            if eff_use_cache {
+              match etag_header_of(reply.headers) {
+                Some(tag) => {
+                  let _ = self.etag_cache.put(eff_etag_key, EtagCacheEntry::{ etag: tag, raw: raw, json: value, bytes: reply.body.length() })
+                }
+                None => {
+                  let _ = self.etag_cache.delete(eff_etag_key)
+                }
+              }
+            }
+            protocol::CoreEvent::Ok(id, shape_station_answer(lang, eff_method, eff_path, value, self.rt.now(), self.utc_offset_min), None)
+          }
           base_codec::JsonParseResult::Err(_) => protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(lang, "station.core.invalidReply") })
         }
       } else {
+        if eff_use_cache && reply.status >= 400 && reply.status < 500 {
+          let _ = self.etag_cache.delete(eff_etag_key)
+        }
         protocol::CoreEvent::Err(id, station_http_error(lang, reply.status, reply.body, origin=self.cloud_origin))
       }
     }
-    settle_doing(ev)
     match (req.effect, ev) {
       (OpEffect::Drive(root, paths), protocol::CoreEvent::Ok(_, _, _)) => {
         self.drive_read_changed(canon, root, paths, DriveReadReply::{
@@ -502,8 +526,9 @@ fn ClientCore::call_station_read(
       self.archive_changed(canon)
     }
     self.reply_later(ev)
-    // (a file of the memory written, or refused for a version that moved on: the memory read again, `afterWrite`)
-    if call_name == "memory.put" {
+    // (a file of the memory written, a skill made or deleted, or refused for a version that moved on: the memory read
+    // again, `afterWrite`)
+    if call_name == "memory.put" || call_name == "memory.create" || call_name == "memory.delete" {
       match ex {
         effect::Exit::Succeeded(reply) => if (reply.status >= 200 && reply.status < 300) || reply.status == 409 { self.memory_doc_written(st) }
         _ => ()
@@ -524,47 +549,63 @@ fn ClientCore::call_station_read(
     fk(effect::Exit::Succeeded(()))
   }
   // (a write asked at once rather than queued, `memory.put`: its body as JSON)
-  let (headers, body) = match req.body {
+  let (base_headers, body) = match req.body {
     Some(b) => ([("accept", "application/json"), ("content-type", "application/json")], base_codec::json_stringify(b).to_bytes())
     None => ([("accept", "application/json")], Bytes::new(0))
   }
   let parent = self.client_reports.parent_header()
   match parent {
-    Some(p) => headers.push(("traceparent", p))
+    Some(p) => base_headers.push(("traceparent", p))
+    None => ()
+  }
+  let headers : Array[(String, String)] = []
+  for h in base_headers { headers.push(h) }
+  match cached_etag {
+    Some(entry) => headers.push(("if-none-match", entry.etag))
     None => ()
   }
   let _ = self.rt.fork_quiet_named("station-read:" + st + ":" + call_name, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
     if !still_readable() {
       self.status_end(waiting, 0L)
-      let ev = protocol::CoreEvent::Err(id, fence_err())
-      settle_doing(ev)
-      self.reply_later(ev)
+      self.reply_later(protocol::CoreEvent::Err(id, fence_err()))
       fk(effect::Exit::Succeeded(()))
       return
     }
     let streams = self.station_streams_of(st, on_wire_bytes=on_wire_bytes).unwrap_or(streams_over(tr, on_wire_bytes=on_wire_bytes))
     read_json_reply_k(streams, req.method, req.path, headers, body, fn(ex : effect::Exit[HttpReply]) -> Unit {
       match (ex, req.fallback) {
-        (effect::Exit::Succeeded(reply), Some(fb)) if reply.status == 404 && still_readable() =>
-        read_json_reply_k(streams, fb.method, fb.path, headers, if fb.method == "GET" { Bytes::new(0) } else { body },
-          fn(ex2 : effect::Exit[HttpReply]) -> Unit { finish(ex2, fk) }, still_readable)
-        _ => finish(ex, fk)
+        (effect::Exit::Succeeded(reply), Some(fb)) if reply.status == 404 && still_readable() => {
+          if use_etag_cache {
+            let _ = self.etag_cache.delete(etag_key)
+          }
+          caps[0] = ReadCap::json()
+          let fb_use_cache = fb.method == "GET"
+          let fb_key = etag_cache_key(canon, gen.to_int64(), fb.path)
+          let fb_cached = if fb_use_cache { self.etag_cache.peek(fb_key) } else { None }
+          let fb_headers : Array[(String, String)] = []
+          for h in base_headers { fb_headers.push(h) }
+          match fb_cached {
+            Some(entry) => fb_headers.push(("if-none-match", entry.etag))
+            None => ()
+          }
+          read_json_reply_k(streams, fb.method, fb.path, fb_headers, if fb.method == "GET" { Bytes::new(0) } else { body },
+            fn(ex2 : effect::Exit[HttpReply]) -> Unit { finish(ex2, fk, fb.method, fb.path, fb_key, fb_cached, fb_use_cache) }, still_readable, cap=caps[0])
+        }
+        _ => finish(ex, fk, req.method, req.path, etag_key, cached_etag, use_etag_cache)
       }
-    }, still_readable)
+    }, still_readable, cap=caps[0])
   })
   None
 }
 
 /// Execute an optimistic chat/decision overlay operation (`chat.rename`, `chat.pin`, `chat.archive`,
 /// `chat.unarchive`, `chat.keep`, `chat.hide`, `chat.mute`, `decision.dismiss`, `decision.close`):
-/// applies the local SQLite `changing` overlay immediately for instant UI response, tracks `doing`,
-/// and answers the caller with the real station result (or `{ waiting: true }` when an offline archive is held).
+/// applies the local SQLite `changing` overlay immediately for instant UI response (under way on `doing` as its call
+/// is, `cc_call_doing.pion`), and answers the caller with the real station result (or `{ waiting: true }` when an offline archive is held).
 fn ClientCore::call_overlay_op(
   self : ClientCore,
   id : Int64,
   op_kind : String,
-  doing_name : String,
-  params : base_codec::Json,
   req : OpRequest,
   st_target : String,
   chat_id : String,
@@ -574,27 +615,9 @@ fn ClientCore::call_overlay_op(
     None => ()
   }
   let epoch = self.account_epoch
-  let entry = self.doing.start(doing_name, params, self.choose_now())
-  self.push_topic_changes("doing")
   let replied : Array[Option[protocol::CoreEvent]] = [None]
   let async_mode : Array[Bool] = [false]
   let on_done = fn(res : Result[base_codec::Json, protocol::CoreError]) -> Unit {
-    if self.account_epoch == epoch {
-      match res {
-        Ok(_) => self.doing.end(entry)
-        Err(error) => {
-          self.doing.fail(entry, error.message)
-          // timer: a failed write stays on the doing topic for FAILED_SHOWN_MS.
-          self.rt.after(doing_failed_shown_ms(), fn() -> Unit {
-            if self.account_epoch == epoch && self.doing.get(entry).is_some() {
-              self.doing.end(entry)
-              self.push_topic_changes("doing")
-            }
-          })
-        }
-      }
-      self.push_topic_changes("doing")
-    }
     let ev = if self.account_epoch != epoch {
       protocol::CoreEvent::Err(id, signed_out_error(self.lang))
     } else {
@@ -618,12 +641,6 @@ fn ClientCore::call_overlay_op(
         None
       }
     }
-    sql::SqlResult::Err(e) => {
-      if self.account_epoch == epoch {
-        self.doing.fail(entry, e.to_string())
-        self.push_topic_changes("doing")
-      }
-      Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
-    }
+    sql::SqlResult::Err(e) => Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
   }
 }

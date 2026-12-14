@@ -1,23 +1,34 @@
-// A page of the app hidden and shown again (src/mbui/core.ts): as it is hidden (`pagehide`) it lets go of what it asked
-// of the core (`bye`: the worker drops its client, and the core its subscriptions); kept by the browser (its
-// back/forward cache) and shown again (`pageshow` with `persisted`), the same page, its app still holding what it had
-// asked, asks the core again (`rejoin`), as it does when another tab's worker takes the core over. A page shown again
-// that never said goodbye (the core not started) asks nothing again.
-
-/** What a page does as it is hidden (`bye`: true when it let go of the core) and shown again from the cache. */
+// A page can freeze with or without entering the back/forward cache. Release the worker
+// on the first event and wait for both conditions to clear before starting another.
 export interface PageLife {
-  bye(): boolean;
-  rejoin(): void;
+  leave(): void;
+  suspend(): void;
+  resume(): void;
 }
 
-export function pageLife(page: Pick<EventTarget, "addEventListener">, life: PageLife): void {
-  let gone = false;
-  page.addEventListener("pagehide", () => {
-    if (life.bye()) gone = true;
+type Events = Pick<EventTarget, "addEventListener">;
+
+export function pageLife(page: Events, doc: Events, life: PageLife): () => boolean {
+  let cached = false, frozen = false;
+  const suspended = () => cached || frozen;
+
+  function update(inCache: boolean, isFrozen: boolean) {
+    const was = suspended();
+    cached = inCache;
+    frozen = isFrozen;
+    if (was === suspended()) return;
+    if (was) life.resume();
+    else life.suspend();
+  }
+
+  doc.addEventListener("freeze", () => update(cached, true));
+  doc.addEventListener("resume", () => update(cached, false));
+  page.addEventListener("pagehide", (event) => {
+    if ((event as PageTransitionEvent).persisted) update(true, frozen);
+    else if (!suspended()) life.leave();
   });
   page.addEventListener("pageshow", (event) => {
-    if (!(event as PageTransitionEvent).persisted || !gone) return;
-    gone = false;
-    life.rejoin();
+    if ((event as PageTransitionEvent).persisted) update(false, frozen);
   });
+  return suspended;
 }

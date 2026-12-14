@@ -172,11 +172,13 @@ function pickSmallCompletionModel(profile: RunOn, fallback: string | null, check
 function allowedFallbackModel(profile: RunOn, rowModel: string | null, checkedModels?: string[] | null): string | undefined | null {
   if (allModelsDisabled(profile)) return null;
   if (rowModel) {
-    if (!refusesModel(profile, rowModel)) return profile.spelling(rowModel) ?? rowModel;
+    const own = profile.spelling(rowModel);
+    if (own !== null) return own;
+    if (!refusesModel(profile, rowModel)) return rowModel;
     const pool = modelPool(profile, checkedModels);
     return pool[0] ?? null;
   }
-  return (profile.disabledModels?.length ?? 0) > 0 ? (profile.model ?? profile.models[0]) : undefined;
+  return (profile.modelPolicy === "allowlist" || (profile.disabledModels?.length ?? 0) > 0) ? (profile.model ?? profile.models[0]) : undefined;
 }
 
 type PreferTier = "claude-haiku" | "codex-luna" | "agy-hydrogen" | "api-small" | "fallback";

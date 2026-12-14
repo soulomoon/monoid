@@ -36,12 +36,27 @@ struct ChatPage {
   mut tail_changed : Bool
   mut older : ChatOlder
   mut entries : Option[Array[(Int, base_codec::Json)]]
+  /// The jumps asked of the window so far (`chat.latest`, `chat.around`), counted as each is asked: a jump answered
+  /// moves it only while none was asked after it, and a page after or before (`chat.newer`, `chat.older`) only while
+  /// none was asked since it was (`chat_page_jumped`).
+  mut jump_gen : Int
+  /// The window's page before asked so far, a new one each time the window is moved there: what an older read or its
+  /// backoff says touches `older` only while it is its own.
+  mut older_gen : Int
+  /// Its page calls on their way, let go of with it (`chat_page_let_go`).
+  calls : Array[OpenCall]
+  /// The furthest entry its chat's row and asks name (`chat_view_frontier`), as its view last read them: a window at
+  /// its end that shows less is not at the chat's end, whatever the summary says (`chat_tail_mend`, `chat.latest`).
+  mut known_end : Int
+  /// Its known end, what it showed and its station's stream when its tail was last looked at for it (`chat_tail_mend`):
+  /// looked at once for each, so a tail the station cannot give costs no statement each time it is shown.
+  mut mend_seen : (Int, Int, Int)
 }
 
 fn chat_page_key(station : String, thread : Int) -> String { station + "\u{01}" + thread.to_string() }
 
 fn ChatPage::new(weighted : Bool) -> ChatPage {
-  ChatPage::{ first: None, last: None, has_gap: false, at: None, at_offset: None, weighted, draw: DrawReads::new(), messages: views::ChatMessages::new(), tail_changed: false, older: ChatOlder::Ready(0), entries: None }
+  ChatPage::{ first: None, last: None, has_gap: false, at: None, at_offset: None, weighted, draw: DrawReads::new(), messages: views::ChatMessages::new(), tail_changed: false, older: ChatOlder::Ready(0), entries: None, jump_gen: 0, older_gen: 0, calls: [], known_end: 0, mend_seen: (0, 0, 0) }
 }
 
 fn ClientCore::open_chat_page(self : ClientCore, station : String, thread : Int, weighted : Bool) -> ChatPage {
@@ -67,7 +82,7 @@ fn ClientCore::open_chat_page(self : ClientCore, station : String, thread : Int,
           while i > 0 && held[i - 1] == held[i] - 1 { i -= 1 }
           let to = if latest - n < CHAT_PAGE { latest } else { n + CHAT_PAGE - 1 }
           self.md_store_for(station).note_opened("entry", thread.to_string(), self.rt.now())
-          page = ChatPage::{ first: Some(held[i]), last: if to < latest { Some(to) } else { None }, has_gap: false, at, at_offset, weighted, draw: DrawReads::new(), messages: views::ChatMessages::new(), tail_changed: false, older: ChatOlder::Ready(0), entries: None }
+          page = ChatPage::{ first: Some(held[i]), last: if to < latest { Some(to) } else { None }, has_gap: false, at, at_offset, weighted, draw: DrawReads::new(), messages: views::ChatMessages::new(), tail_changed: false, older: ChatOlder::Ready(0), entries: None, jump_gen: 0, older_gen: 0, calls: [], known_end: 0, mend_seen: (0, 0, 0) }
         }
       }
     }
@@ -103,11 +118,22 @@ fn ClientCore::page_entries(self : ClientCore, p : ChatPage, st : String, th : I
     Some(first) => match store::chat_entry_range(md, th, first, p.last.unwrap_or(2147483647)) {
       sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
       sql::SqlResult::Ok((raw, gap)) => {
-        p.has_gap = gap
-        sql::SqlResult::Ok(raw)
+        if raw.length() == 0 && gap && p.last.is_none() {
+          p.first = None
+          p.has_gap = false
+          p.at = None
+          p.at_offset = None
+          store::read_chat_entries(md, th, now, rows=rows, weighted=p.weighted)
+        } else {
+          p.has_gap = gap
+          sql::SqlResult::Ok(raw)
+        }
       }
     }
-    None => store::read_chat_entries(md, th, now, rows=rows, weighted=p.weighted)
+    None => {
+      p.has_gap = false
+      store::read_chat_entries(md, th, now, rows=rows, weighted=p.weighted)
+    }
   }
   match result {
     sql::SqlResult::Ok(raw) => {
@@ -136,6 +162,28 @@ fn invalidate_chat_entry(pages : Map[String, ChatPage], station : String, thread
   }
 }
 
+/// Whether `(station, thread)` currently has an open window that cannot display entry `n` yet
+/// (upper-bounded by `page.last`, stopped at a gap, or separated by a newly arrived jump past `shown_last + 1`).
+/// While true, live entry ingestion must not drop the matching outbox item before the view can show `n`.
+fn chat_page_hides_entry(pages : Map[String, ChatPage], station : String, thread : Int, n : Int) -> Bool {
+  match pages.get(chat_page_key(station, thread)) {
+    Some(page) => {
+      match page.last {
+        Some(last) if n > last => return true
+        _ => ()
+      }
+      if page.has_gap && n > page.shown_last() {
+        return true
+      }
+      match page.entries {
+        Some(raw) if raw.length() > 0 && n > page.shown_last() + 1 => true
+        _ => false
+      }
+    }
+    None => false
+  }
+}
+
 pub fn ClientCore::chat_entry_changed(self : ClientCore, station : String, thread : Int, n : Int) -> Unit {
   invalidate_chat_entry(self.chat_pages, station, thread, n)
 }
@@ -156,16 +204,37 @@ fn ClientCore::forget_chat_pages(self : ClientCore, prefix : String) -> Unit {
   }
 }
 
+/// Single-pass removal of all moved windows belonging to `ws_prefix` (e.g. `ws + "/"`) or any station in `station_set`.
+fn ClientCore::forget_chat_pages_for_stations(
+  self : ClientCore,
+  ws_prefix : String,
+  station_set : Map[String, Bool],
+  soh_prefixes : Array[String],
+) -> Unit {
+  let ks = self.chat_pages.keys()
+  for i in 0..<ks.length() {
+    let k = ks[i]
+    if (ws_prefix.length() > 0 && k.starts_with(ws_prefix)) ||
+    key_matches_station_soh(k, station_set, soh_prefixes) {
+      self.chat_pages.remove(k)
+    }
+  }
+}
+
 /// The chat's last entry (its summary's `last`), else the last held.
 fn ClientCore::chat_latest(self : ClientCore, station : String, thread : Int) -> Int {
   let held_last = match store::log_max_n(self.db, "entry", station, thread) { sql::SqlResult::Ok(n) => n; _ => 0 }
-  match store::get_thread(self.db, station, thread) {
-    sql::SqlResult::Ok(Some(t)) =>
-    match t.last {
+  latest_of(match store::get_thread(self.db, station, thread) { sql::SqlResult::Ok(t) => t; _ => None }, held_last)
+}
+
+/// A thread's latest entry: its summary's `last` or the highest held (`held_last`), whichever is higher.
+fn latest_of(summary : Option[store::ThreadRecord], held_last : Int) -> Int {
+  match summary {
+    Some(t) => match t.last {
       Some(l) => if l > held_last { l } else { held_last }
       None => held_last
     }
-    _ => held_last
+    None => held_last
   }
 }
 
@@ -178,14 +247,19 @@ fn ClientCore::chat_window_bounds(self : ClientCore, st : String, th : Int, rows
 
 /// Read `path` (a page of the thread's entries) over the station's transport and write what it brings to the `entry`
 /// table, then `k`: `Err` with the station named offline where it is not reached, the gate's error where its access
-/// changed meanwhile.
+/// changed meanwhile, `timeout` once it was silent past `JSON_IDLE_MS` (`requests.ts` `exchange`'s `within`: a
+/// half-open link never holds a page's spinner for good). Answered at once (`None`) where nothing could be sent, else
+/// its handle: cancelling it answers `k` `interrupted` at once and lets go of the read.
 fn ClientCore::read_entries_page_k(
   self : ClientCore,
   station : String,
   thread : Int,
   path : String,
   k : (Result[Unit, protocol::CoreError]) -> Unit,
-) -> Unit {
+  waited : Bool = false,
+  around : Option[AroundTime] = None,
+  targeted : Bool = false,
+) -> Option[RequestHandle] {
   let ws = self.membership.station_workspace(station, fallback_ws=self.workspace)
   let canon = self.membership.canonicalize(station, fallback_ws=self.workspace)
   let offline = protocol::CoreError::{
@@ -199,7 +273,7 @@ fn ClientCore::read_entries_page_k(
       Some(t) => t
       None => {
         k(Err(offline))
-        return
+        return None
       }
     }
   }
@@ -215,40 +289,195 @@ fn ClientCore::read_entries_page_k(
   let epoch = self.account_epoch
   let lang = self.lang
   let headers = self.trace_call_headers([("accept", "application/json")])
-  let _ = self.rt.fork_quiet_named("chat-page:" + station + ":" + path, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    (tr.request_k)("GET", path, headers, Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
-      // (what comes after the account or the workspace's access changed is not written)
-      // (nor while its workspace's permissions are confirmed again: `PendingAuthConfirm`)
-      if self.account_epoch != epoch || !self.station_read_open(station) || self.auth.workspace_auth_gen(ws) != gen {
-        k(Err(self.gate_err()))
-        fk(effect::Exit::Succeeded(()))
-        return
-      }
-      let res : Result[Unit, protocol::CoreError] = match ex {
-        effect::Exit::Interrupted => Err(host_failure(lang, "interrupted"))
-        effect::Exit::Failed(e) => if effect_error_text(e) == "offline" { Err(offline) } else { Err(host_failure(lang, effect_error_text(e))) }
-        effect::Exit::Succeeded(reply) =>
-        if reply.status >= 200 && reply.status < 300 {
-          match base_codec::json_parse(bytes_to_str(reply.body)) {
-            base_codec::JsonParseResult::Ok(j) =>
-            match events {
-              Some(ev) =>
-              match ev.apply_thread_entries(thread, j) {
-                sql::SqlResult::Ok(_) => Ok(())
-                sql::SqlResult::Err(e) => Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
-              }
-              None => Err(offline)
-            }
-            base_codec::JsonParseResult::Err(_) => Err(protocol::CoreError::{ code: "bad_response", message: "malformed_thread_entries" })
-          }
+  // (what comes after the account or the workspace's access changed is not written)
+  // (nor while its workspace's permissions are confirmed again: `PendingAuthConfirm`)
+  // (nor where what it read would be put over an entry walk begun after it: `entry_current`)
+  let cut = self.revision_cut(station)
+  let bound = self.entry_walk(station)
+  let stands = fn() -> Bool {
+    self.entry_current(station, bound) && self.account_epoch == epoch && self.station_read_open(station) && self.auth.workspace_auth_gen(ws) == gen
+  }
+  // (a page asked by the person: waited on until it is answered, what is brought after everything else yields to it)
+  let waiting = if waited { Some(self.status_begin(station, "GET", path)) } else { None }
+  // (what it may hold on the wire, and decoded: `ReadCap`)
+  let cap = ReadCap::json()
+  let on_wire_bytes = fn(n : Int) -> Unit {
+    cap.wire(n)
+    match waiting { Some(w) => self.status_receive(w, n.to_int64()); None => () }
+  }
+  let streams = self.station_streams_of(station, on_wire_bytes=on_wire_bytes).unwrap_or(streams_over(tr, on_wire_bytes=on_wire_bytes))
+  Some(read_json_cancelable_k(self.rt, "chat-page:" + station + ":" + path, streams, "GET", path, headers, Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+    match waiting { Some(w) => self.status_end(w, 0L); None => () }
+    if !stands() {
+      k(Err(self.gate_err()))
+      return
+    }
+    let res : Result[Unit, protocol::CoreError] = match station_http_outcome(ex) {
+      effect::Exit::Interrupted => Err(host_failure(lang, "interrupted"))
+      effect::Exit::Failed(e) => {
+        let text = effect_error_text(e)
+        if text == "offline" {
+          Err(offline)
+        } else if text == IDLE_TIMEOUT {
+          Err(protocol::CoreError::{ code: "timeout", message: i18n::tr(lang, "core-logic.mesh.timed_out") })
         } else {
-          Err(station_http_error(lang, reply.status, reply.body, origin=self.cloud_origin))
+          Err(station_transport_failure(e, lang, self.cloud_origin))
         }
       }
-      k(res)
-      fk(effect::Exit::Succeeded(()))
-    })
-  })
+      effect::Exit::Succeeded(reply) =>
+      if reply.status >= 200 && reply.status < 300 {
+        match base_codec::json_parse(bytes_to_str(reply.body)) {
+          base_codec::JsonParseResult::Ok(j) => {
+            let page = match around {
+              Some(a) => {
+                // An ordinary page already on its way can still fill its gap
+                // after a newer jump in the same window. A targeted reply cannot.
+                a.reply = match a.token {
+                  Some((p, _)) if !self.chat_page_is(station, thread, p) => AroundReply::Missing
+                  // Only the GET carrying aroundTs gives seq its lookup meaning.
+                  _ if !targeted => AroundReply::Ordinary
+                  Some((p, jump)) if p.jump_gen != jump && base_codec::json_get(j, "seq").is_some() => AroundReply::Missing
+                  _ => around_reply(j, thread, a.ts)
+                }
+                a.reply
+              }
+              None => AroundReply::Ordinary
+            }
+            match page {
+              AroundReply::Invalid => Err(protocol::CoreError::{ code: "bad_response", message: "malformed_thread_entries" })
+              AroundReply::Missing => Ok(())
+              _ => match events {
+                Some(ev) => {
+                  if ev.revisions.stale(thread, cut) {
+                    if around is Some(a) { a.reply = AroundReply::Ordinary }
+                    let _ = self.read_entries_page_k(station, thread, path, k, waited=waited, around=around)
+                    return
+                  }
+                  match ev.apply_thread_entries(thread, j, around_found=page is AroundReply::Found(_), cut=cut) {
+                    sql::SqlResult::Ok(_) => Ok(())
+                    sql::SqlResult::Err(e) => Err(protocol::CoreError::{ code: "sql_error", message: e.to_string() })
+                  }
+                }
+                None => Err(offline)
+              }
+            }
+          }
+          base_codec::JsonParseResult::Err(_) => Err(protocol::CoreError::{ code: "bad_response", message: "malformed_thread_entries" })
+        }
+      } else {
+        Err(station_http_error(lang, reply.status, reply.body, origin=self.cloud_origin))
+      }
+    }
+    k(res)
+  }, stands, cap=cap))
+}
+
+/// A page call (`chat.older` / `newer` / `latest` / `around`) held open while its page is read (`cc_calls_open.pion`):
+/// its page's `cancel`, the account let go of or its workspace's authorization moving (`open_calls_boundary`) lets go of
+/// the read at once and runs `cleanup` (what it set as it began, put back). Answered only through `chat_page_answer`.
+fn ClientCore::chat_page_read(
+  self : ClientCore,
+  id : Int64,
+  st : String,
+  th : Int,
+  path : String,
+  k : (OpenCall, Result[Unit, protocol::CoreError]) -> Unit,
+  cleanup : () -> Unit = fn() -> Unit { () },
+  page : Option[ChatPage] = None,
+  call : Option[OpenCall] = None,
+) -> Unit {
+  // (a call already held open goes on as it was: `chat.around`'s steps of `bring`)
+  let c = match call {
+    Some(c) => c
+    None => self.open_call_begin(id, st)
+  }
+  match page {
+    Some(p) => {
+      let open : Array[OpenCall] = []
+      for x in p.calls {
+        if !x.over { open.push(x) }
+      }
+      open.push(c)
+      p.calls.clear()
+      for x in open { p.calls.push(x) }
+    }
+    None => ()
+  }
+  let handle = self.read_entries_page_k(st, th, path, fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+    if c.over {
+      return
+    }
+    k(c, r)
+  }, waited=true)
+  if c.over {
+    return
+  }
+  match handle {
+    Some(h) if !h.is_over() => c.stop = fn() -> Unit {
+      h.cancel()
+      cleanup()
+    }
+    _ => c.stop = cleanup
+  }
+}
+
+/// A page call's answer (`chat_page_read`), once.
+fn ClientCore::chat_page_answer(self : ClientCore, c : OpenCall, ev : protocol::CoreEvent) -> Unit {
+  self.open_call_answer(c, ev)
+}
+
+/// Whether `p` is still `(st, th)`'s window (one let go of and opened again is another's).
+fn ClientCore::chat_page_is(self : ClientCore, st : String, th : Int, p : ChatPage) -> Bool {
+  match self.chat_pages.get(chat_page_key(st, th)) {
+    Some(cur) => physical_equal(cur, p)
+    None => false
+  }
+}
+
+/// Whether a jump was asked of `p` since `jump` (`jump_gen`): what a page call asked before it read moves nothing then,
+/// a jump asked after it winning whichever answers first.
+fn ClientCore::chat_page_jumped(self : ClientCore, st : String, th : Int, p : ChatPage, jump : Int) -> Bool {
+  !self.chat_page_is(st, th, p) || p.jump_gen != jump
+}
+
+/// A jump asked of `(st, th)`'s window (`chat.latest`, `chat.around`), counted as it is asked; its count.
+fn ClientCore::chat_page_jump(self : ClientCore, p : ChatPage) -> Int {
+  p.jump_gen = p.jump_gen + 1
+  p.jump_gen
+}
+
+/// `(st, th)`'s window let go of (its last subscription gone): its page calls on their way answered `cancelled` and
+/// their reads let go of at once.
+fn ClientCore::chat_page_let_go(self : ClientCore, st : String, th : Int) -> Unit {
+  self.end_unpaged_arounds(st, th, true)
+  let key = chat_page_key(st, th)
+  match self.chat_pages.get(key) {
+    Some(p) => {
+      self.chat_pages.remove(key)
+      let calls : Array[OpenCall] = []
+      for c in p.calls { calls.push(c) }
+      p.calls.clear()
+      for c in calls {
+        if !c.over {
+          self.open_call_answer(c, protocol::CoreEvent::Err(c.id, protocol::CoreError::{ code: "cancelled", message: i18n::tr(self.lang, "core-misc.call.cancelled") }))
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+/// Its window's entries read as a page call begins: where that read brought what the topic has not shown yet (a tail
+/// written in the background, a gap filled), the window is said (`chat_window`) before the call answers, so an answer
+/// of nothing to read never leaves the page on what it showed before.
+fn ClientCore::page_entries_said(self : ClientCore, p : ChatPage, st : String, th : Int, rows : Int) -> Unit {
+  let had_tail = p.tail_changed || p.entries.is_none()
+  let was_gap = p.has_gap
+  let prev_last = p.shown_last()
+  let _ = self.page_entries(p, st, th, rows, self.rt.now())
+  if (had_tail && p.shown_last() != prev_last) || (was_gap && !p.has_gap) {
+    self.outbox.tell(CoreEvent::OverlayApplied(st, "thread:" + th.to_string(), "chat_window"))
+  }
 }
 
 /// The window of `(station, thread)` moved (`store.invalidate` of its `thread` topic): its `chat` topic read again.
@@ -260,6 +489,10 @@ fn ClientCore::chat_page_moved(self : ClientCore, station : String, thread : Int
   page.last = last
   page.entries = None
   page.tail_changed = false
+  page.has_gap = false
+  // (moved: the page before it asked for anew, what was asked of the one before and its backoff no longer its own)
+  page.older = ChatOlder::Ready(0)
+  page.older_gen = page.older_gen + 1
   self.outbox.tell(CoreEvent::OverlayApplied(station, "thread:" + thread.to_string(), "chat_window"))
 }
 
@@ -338,8 +571,10 @@ fn ClientCore::call_chat_older(self : ClientCore, id : Int64, params : base_code
   }
   let asked = match proto_int(params, "rows") { Some(n) if n > 0 => Some(n); _ => None }
   let md = self.md_store_for(st)
+  // (a jump asked meanwhile wins: the page before it read is not put over it)
+  let jump = p.jump_gen
   let finish = fn(prior : Array[(Int, base_codec::Json)]) -> protocol::CoreEvent {
-    if prior.length() == 0 || p.first != Some(before) { return page_more(id, false) }
+    if prior.length() == 0 || p.first != Some(before) || p.jump_gen != jump { return page_more(id, false) }
     match self.page_entries(p, st, th, size, self.rt.now()) {
       sql::SqlResult::Err(e) => return protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() })
       sql::SqlResult::Ok(current) => { for row in current { prior.push(row) } }
@@ -353,21 +588,30 @@ fn ClientCore::call_chat_older(self : ClientCore, id : Int64, params : base_code
     sql::SqlResult::Err(e) => return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() }))
     _ => ()
   }
-  let key = chat_page_key(st, th)
   let epoch = self.account_epoch
-  let current = fn() -> Bool {
-    self.account_epoch == epoch && (match self.chat_pages.get(key) {
-      Some(open_page) => physical_equal(open_page, p)
-      None => false
-    })
-  }
+  // (this read's own: one asked after it, or the window moved, makes what it says and its backoff nothing)
+  p.older_gen = p.older_gen + 1
+  let mine = p.older_gen
+  // (its own still: the same window, not moved since, `older_gen`; a backoff ending puts it back then)
+  let current = fn() -> Bool { self.account_epoch == epoch && self.chat_page_is(st, th, p) && p.older_gen == mine }
   p.older = ChatOlder::Reading
   self.refresh_open_chat_subs(st, th)
-  self.read_entries_page_k(st, th, "/threads/" + th.to_string() + "/entries?before=" + before.to_string() + "&limit=50", fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+  // (let go of before it was answered, its page's cancel or an authorization boundary: never left `Reading`)
+  let put_back = fn() -> Unit {
     if !current() {
+      return
+    }
+    if p.older is ChatOlder::Reading {
+      p.older = ChatOlder::Ready(misses)
+      self.refresh_open_chat_subs(st, th)
+    }
+  }
+  self.chat_page_read(id, st, th, "/threads/" + th.to_string() + "/entries?before=" + before.to_string() + "&limit=50", fn(c : OpenCall, r : Result[Unit, protocol::CoreError]) -> Unit {
+    if !current() {
+      put_back()
       match r {
-        Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
-        Ok(_) => self.reply_later(page_more(id, false))
+        Err(e) => self.chat_page_answer(c, protocol::CoreEvent::Err(id, e))
+        Ok(_) => self.chat_page_answer(c, page_more(id, false))
       }
       return
     }
@@ -395,8 +639,8 @@ fn ClientCore::call_chat_older(self : ClientCore, id : Int64, params : base_code
       _ => p.older = ChatOlder::Ready(0)
     }
     self.refresh_open_chat_subs(st, th)
-    self.reply_later(result)
-  })
+    self.chat_page_answer(c, result)
+  }, cleanup=put_back, page=Some(p))
   None
 }
 
@@ -407,7 +651,7 @@ fn ClientCore::call_chat_newer(self : ClientCore, id : Int64, params : base_code
     None => return Some(page_more(id, false))
   }
   let size = self.chat_window_for(st, Some(th), None)
-  let _ = self.page_entries(p, st, th, size, self.rt.now())
+  self.page_entries_said(p, st, th, size)
   let latest = self.chat_latest(st, th)
   let after = p.shown_last()
   let first = p.first
@@ -419,13 +663,27 @@ fn ClientCore::call_chat_newer(self : ClientCore, id : Int64, params : base_code
     return Some(page_more(id, false))
   }
   let to = if latest - after > CHAT_PAGE { after + CHAT_PAGE } else { latest }
+  let jump = p.jump_gen
+  // (what of it was held unbroken before it was read: a read that brought none of it more is the station's word)
+  let held_before = [-1]
+  // (the stream it is asked on: what a stream before answered without blocks nothing on this one)
+  let req_stream = self.station_stream_no(st)
   let finish = fn() -> protocol::CoreEvent {
-    if p.first != first || p.last != last { return page_more(id, p.last.is_some() || p.has_gap) }
+    // (a jump asked meanwhile, let go of, opened again, or moved: what it read is not put over it)
+    if self.chat_page_jumped(st, th, p, jump) || p.first != first || p.last != last { return page_more(id, p.last.is_some() || p.has_gap) }
     // A bounded page is usable only when every requested entry is held (channels.ts range).
     // Keep partial entries cached for retry without advancing the reader's window.
     let next = match store::chat_entry_range(self.md_store_for(st), th, after + 1, to) {
       sql::SqlResult::Ok((rows, _)) if rows.length() == to - after => rows
-      sql::SqlResult::Ok(_) => return protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.incompleteReply") })
+      sql::SqlResult::Ok((rows, _)) => {
+        // (the station answered without any more of it: not asked the same again, by this or the chat's own gap read,
+        // `gap_tried`; a part of it come, asked again as the reader asks)
+        match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+          Some(slot) if rows.length() <= held_before[0] && req_stream == self.station_stream_no(st) => slot.gap_tried = Some((after + 1, to, latest, req_stream))
+          _ => ()
+        }
+        return protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.incompleteReply") })
+      }
       sql::SqlResult::Err(e) => return protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "sql_error", message: e.to_string() })
     }
     match self.page_entries(p, st, th, size, self.rt.now()) {
@@ -445,9 +703,28 @@ fn ClientCore::call_chat_newer(self : ClientCore, id : Int64, params : base_code
     }
   }
   if self.entry_window_numbers(st, th, after + 1, to, to >= latest).length() >= to - after { return Some(finish()) }
-  self.read_entries_page_k(st, th, "/threads/" + th.to_string() + "/entries?from=" + (after + 1).to_string() + "&to=" + to.to_string(), fn(r : Result[Unit, protocol::CoreError]) -> Unit {
-    match r { Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e)); Ok(_) => self.reply_later(finish()) }
-  })
+  held_before[0] = match store::chat_entry_range(self.md_store_for(st), th, after + 1, to) {
+    sql::SqlResult::Ok((rows, _)) => rows.length()
+    _ => 0
+  }
+  // (the same entries on their way already, the chat's own gap read: not asked twice, the window said as they come;
+  // the station answered that very ask without them: said so again, not asked of it again till the stream opens again
+  // or the chat goes further)
+  match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+    Some(slot) => {
+      match slot.range_in_flight {
+        Some((rf, rto, _)) if rf <= after + 1 && rto >= to => return Some(page_more(id, true))
+        _ => ()
+      }
+      if slot.gap_tried == Some((after + 1, to, latest, self.station_stream_no(st))) {
+        return Some(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.incompleteReply") }))
+      }
+    }
+    None => ()
+  }
+  self.chat_page_read(id, st, th, "/threads/" + th.to_string() + "/entries?from=" + (after + 1).to_string() + "&to=" + to.to_string(), fn(c : OpenCall, r : Result[Unit, protocol::CoreError]) -> Unit {
+    match r { Err(e) => self.chat_page_answer(c, protocol::CoreEvent::Err(id, e)); Ok(_) => self.chat_page_answer(c, finish()) }
+  }, page=Some(p))
   None
 }
 
@@ -462,9 +739,17 @@ fn ClientCore::call_chat_latest(self : ClientCore, id : Int64, params : base_cod
     Some(p) => p
     None => return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
-  let _ = self.page_entries(page, st, th, base_rows, self.rt.now())
+  self.page_entries_said(page, st, th, base_rows)
+  // (asked now: a jump asked before it, still on its way, moves nothing once it comes)
+  self.end_unpaged_arounds(st, th, false)
+  let jump = self.chat_page_jump(page)
   let latest = self.chat_latest(st, th)
   if page.last.is_none() && page.shown_last() >= latest {
+    // (at its end as its summary says, short of what its row names: what is after what is held read, and shown as it
+    // comes, `chat_tail_mend`; a person asking asks again whatever the station answered before)
+    if page.known_end > page.shown_last() && self.chat_open_sync.slots.get(cos_slot_key(st, th)) is Some(_) && self.station_read_open(st) && !self.station_down(st) {
+      self.schedule_chat_open_after(st, th, self.held_entry_max_n(st, th), min_target=page.known_end)
+    }
     return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
   let from = if latest - CHAT_PAGE + 1 < 1 { 1 } else { latest - CHAT_PAGE + 1 }
@@ -472,11 +757,18 @@ fn ClientCore::call_chat_latest(self : ClientCore, id : Int64, params : base_cod
     self.chat_page_moved(st, th, from, None)
     return Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
   }
-  self.read_entries_page_k(st, th, "/threads/" + th.to_string() + "/entries?from=" + from.to_string() + "&to=" + latest.to_string(), fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+  self.chat_page_read(id, st, th, "/threads/" + th.to_string() + "/entries?from=" + from.to_string() + "&to=" + latest.to_string(), fn(c : OpenCall, r : Result[Unit, protocol::CoreError]) -> Unit {
     match r {
-      Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+      Err(e) => self.chat_page_answer(c, protocol::CoreEvent::Err(id, e))
+      // (a jump asked after it, let go of, or opened again: the later wins, nothing made again for it)
+      Ok(_) if self.chat_page_jumped(st, th, page, jump) => self.chat_page_answer(c, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
       Ok(_) => {
         let held = self.entry_window_numbers(st, th, from, latest, true)
+        // (a page usable only whole, `channels.ts` `range`: its window left as it was)
+        if held.length() < latest - from + 1 {
+          self.chat_page_answer(c, protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.incompleteReply") }))
+          return
+        }
         let mut first = latest
         let mut i = held.length() - 1
         while i >= 0 && held[i] == first {
@@ -485,11 +777,89 @@ fn ClientCore::call_chat_latest(self : ClientCore, id : Int64, params : base_cod
           i -= 1
         }
         self.chat_page_moved(st, th, first, None)
-        self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
+        self.chat_page_answer(c, protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
       }
     }
-  })
+  }, page=Some(page))
   None
+}
+
+// Only the first gap read can answer the time directly. An absent seq belongs
+// to the ordinary page protocol, including its progress and retry rules.
+enum AroundReply {
+  Ordinary
+  Missing
+  Found(Int)
+  Invalid
+}
+
+struct AroundTime {
+  ts : String
+  token : Option[(ChatPage, Int)]
+  mut sent : Bool
+  mut reply : AroundReply
+}
+
+// No page existed to take a jump token. A later jump or the last
+// unsubscribe ends just these calls, even while the first view is waiting.
+fn ClientCore::end_unpaged_arounds(self : ClientCore, st : String, th : Int, closing : Bool) -> Unit {
+  for id in self.open_calls.calls.keys() {
+    match self.open_calls.calls.get(id) {
+      Some(c) if c.station == st && c.before_page == Some(th) => {
+        if closing {
+          self.open_call_answer(c, protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "cancelled", message: i18n::tr(self.lang, "core-misc.call.cancelled") }))
+        } else {
+          self.open_call_answer(c, chat_around_answer(id, None))
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn ClientCore::around_overtaken(self : ClientCore, st : String, th : Int, around : Option[AroundTime]) -> Bool {
+  match around {
+    Some(a) => match a.token {
+      Some((p, jump)) => self.chat_page_jumped(st, th, p, jump)
+      None => false
+    }
+    None => false
+  }
+}
+
+// Validate the entire projection before any writes. The ordinary validator
+// checks the safe last and every thread and n, including their numeric syntax.
+fn around_reply(j : base_codec::Json, thread : Int, ts : String) -> AroundReply {
+  let seq = match base_codec::json_get(j, "seq") {
+    None => return AroundReply::Ordinary
+    Some(v) => v
+  }
+  let rows = match base_codec::json_get(j, "entries") {
+    Some(base_codec::Json::Arr(xs)) if xs.length() <= 2 * CHAT_PAGE => xs
+    _ => return AroundReply::Invalid
+  }
+  if !is_valid_thread_entries_payload(j, thread) { return AroundReply::Invalid }
+  if seq is base_codec::Json::Null {
+    return if rows.length() == 0 { AroundReply::Missing } else { AroundReply::Invalid }
+  }
+  let last = j_int64(j, "last")
+  let at = match strict_non_neg_json_int_bounded(seq, MAX_I32_JSON_INT) {
+    Some(n) if n > 0L && n <= last => n
+    _ => return AroundReply::Invalid
+  }
+  let mut prev = 0L
+  let mut found = false
+  for row in rows {
+    let n = j_int64(row, "n")
+    if n <= prev || n > last || n < at - CHAT_PAGE.to_int64() || n >= at + CHAT_PAGE.to_int64() {
+      return AroundReply::Invalid
+    }
+    if n == at {
+      found = proto_str(row, "kind") == Some("message") && proto_str(row, "ts") == Some(ts)
+    }
+    prev = n
+  }
+  if found { AroundReply::Found(at.to_int()) } else { AroundReply::Invalid }
 }
 
 fn chat_around_answer(id : Int64, seq : Option[Int]) -> protocol::CoreEvent {
@@ -512,34 +882,81 @@ fn ClientCore::call_chat_around(self : ClientCore, id : Int64, params : base_cod
     Some(n) => self.chat_around_seq(id, st, th, n)
     None => {
       let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
-      self.bring_step(id, st, th, self.account_epoch, ws, self.auth.workspace_auth_gen(ws), fn() -> Option[protocol::CoreEvent] {
-        match store::message_at(self.db, st, th, ts) {
-          Some(n) => self.chat_around_seq(id, st, th, n)
-          None => Some(chat_around_answer(id, None))
+      // (every page of `bring` and the window's own read held as one call: its cancel lets go of the read on its way
+      // and asks no further page)
+      self.end_unpaged_arounds(st, th, false)
+      let c = self.open_call_begin(id, st)
+      // (the window open now holds it from its first step: let go of with it, its jump asked now, not as its time is
+      // found: one asked meanwhile wins)
+      let token = match self.chat_pages.get(chat_page_key(st, th)) {
+        Some(p) => {
+          p.calls.push(c)
+          Some((p, self.chat_page_jump(p)))
         }
-      })
+        None => {
+          c.before_page = Some(th)
+          None
+        }
+      }
+      let around = AroundTime::{ ts, token, sent: false, reply: AroundReply::Ordinary }
+      let ev = self.bring_step(id, st, th, self.account_epoch, ws, self.auth.workspace_auth_gen(ws), fn() -> Option[protocol::CoreEvent] {
+        match around.reply {
+          AroundReply::Found(n) => self.chat_around_seq(id, st, th, n, call=Some(c), token=token, fetched=true)
+          AroundReply::Ordinary => match store::message_at(self.db, st, th, ts) {
+            Some(n) => self.chat_around_seq(id, st, th, n, call=Some(c), token=token)
+            None => Some(chat_around_answer(id, None))
+          }
+          _ => Some(chat_around_answer(id, None))
+        }
+      }, call=Some(c), around=Some(around))
+      match ev {
+        // (answered now: held open no more)
+        Some(_) => {
+          c.over = true
+          self.open_call_forget(c)
+        }
+        None => ()
+      }
+      ev
     }
   }
 }
 
-fn ClientCore::chat_around_seq(self : ClientCore, id : Int64, st : String, th : Int, at : Int) -> Option[protocol::CoreEvent] {
+/// `token`: the window and the jump an `around` of a time took as it was asked (its own, not one taken now).
+fn ClientCore::chat_around_seq(self : ClientCore, id : Int64, st : String, th : Int, at : Int, call : Option[OpenCall] = None, token : Option[(ChatPage, Int)] = None, fetched : Bool = false) -> Option[protocol::CoreEvent] {
   let answer = fn(seq : Option[Int]) -> protocol::CoreEvent { chat_around_answer(id, seq) }
   let latest = self.chat_latest(st, th)
   if at < 1 || at > latest {
     return Some(answer(None))
   }
   let base_rows = self.chat_window_for(st, Some(th), None)
-  let page = self.open_chat_page(st, th, self.requested_chat_rows(st, Some(th), None) > 0)
-  let _ = self.page_entries(page, st, th, base_rows, self.rt.now())
+  // (asked now, though found in what shows: a jump asked before it, still on its way, moves nothing once it comes; one
+  // asked as its time was looked for keeps the jump it took then, and is overtaken by one asked since)
+  let (page, jump) = match token {
+    Some((p, j)) => {
+      if self.chat_page_jumped(st, th, p, j) {
+        return Some(answer(None))
+      }
+      (p, j)
+    }
+    None => {
+      if call.is_none() { self.end_unpaged_arounds(st, th, false) }
+      let p = self.open_chat_page(st, th, self.requested_chat_rows(st, Some(th), None) > 0)
+      (p, self.chat_page_jump(p))
+    }
+  }
+  self.page_entries_said(page, st, th, base_rows)
   let first = page.first.unwrap_or(1)
   let end = page.shown_last()
   // already in it, and not at its edge: left as it is
-  if at >= first && at <= end && (at - first >= CHAT_AROUND || first == 1) && (end - at >= CHAT_AROUND || end >= latest) {
+  if !fetched && at >= first && at <= end && (at - first >= CHAT_AROUND || first == 1) && (end - at >= CHAT_AROUND || end >= latest) {
     return Some(answer(Some(at)))
   }
   let from = if at - CHAT_PAGE < 1 { 1 } else { at - CHAT_PAGE }
   let to = if latest - at >= CHAT_PAGE { at + CHAT_PAGE - 1 } else { latest }
   let settle = fn() -> protocol::CoreEvent {
+    // (a jump asked after it, let go of, or opened again: the later wins)
+    if self.chat_page_jumped(st, th, page, jump) { return answer(None) }
     let held = self.entry_window_numbers(st, th, from, to, to >= latest)
     let mut idx = 0
     while idx < held.length() && held[idx] < at { idx += 1 }
@@ -551,15 +968,16 @@ fn ClientCore::chat_around_seq(self : ClientCore, id : Int64, st : String, th : 
     self.chat_page_moved(st, th, held[lo], if held[hi] < latest { Some(held[hi]) } else { None })
     answer(Some(at))
   }
-  if self.entry_window_numbers(st, th, from, to, to >= latest).length() >= to - from + 1 {
+  // A time lookup already fetched this range. Settle on the held run even if the reply was sparse.
+  if fetched || self.entry_window_numbers(st, th, from, to, to >= latest).length() >= to - from + 1 {
     return Some(settle())
   }
-  self.read_entries_page_k(st, th, "/threads/" + th.to_string() + "/entries?from=" + from.to_string() + "&to=" + to.to_string(), fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+  self.chat_page_read(id, st, th, "/threads/" + th.to_string() + "/entries?from=" + from.to_string() + "&to=" + to.to_string(), fn(c : OpenCall, r : Result[Unit, protocol::CoreError]) -> Unit {
     match r {
-      Ok(_) => self.reply_later(settle())
-      Err(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+      Ok(_) => self.chat_page_answer(c, settle())
+      Err(e) => self.chat_page_answer(c, protocol::CoreEvent::Err(id, e))
     }
-  })
+  }, page=Some(page), call=call)
   None
 }
 

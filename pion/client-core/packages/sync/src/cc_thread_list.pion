@@ -1,0 +1,828 @@
+import "base_codec"
+import "effect"
+import "protocol"
+import "sql"
+import "store"
+
+fn HistoryLink::clear_thread_list(self : HistoryLink) -> Unit {
+  match self.thread_watch { Some(w) => w.release(); None => () }
+  self.thread_watch = None
+  self.thread_held = None
+}
+
+fn HistoryState::clear_thread_lists(self : HistoryState) -> Unit {
+  for st in self.links.keys() {
+    match self.links.get(st) { Some(link) => link.clear_thread_list(); None => () }
+  }
+}
+
+/// A transient thread list failure leaves the cursor owed and retries under the same roster and account.
+fn ClientCore::read_threads_list(self : ClientCore, st : String, f : HistoryFence, turn : Int, heard_epoch : Option[Int], attempt : Int, listed : (Bool) -> Unit) -> Unit {
+  let run = self.run_epoch
+  let db = self.db.id
+  let owner = self.db_account_sub
+  let member = self.membership.account_sub
+  let (stream, stream_epoch) = match self.station_events(st) { Some(ev) => (ev.stream_no(), ev.stream_epoch); None => (0, 0L) }
+  let connected = match self.station_events(st) {
+    Some(ev) => ev.connection_state() is ConnectionState::Connected
+    None => false
+  }
+  let current = fn() -> Bool {
+    if heard_epoch.is_none() && self.station_stream_no(st) != stream { return false }
+    match self.history.links.get(st) {
+      Some(link) if self.run_epoch == run && self.db.id == db && self.db_account_sub == owner && self.membership.account_sub == member && link.lists_turn == turn => {
+        let now = self.history_fence(st, link.sweep)
+        now.acct == f.acct && now.epoch == f.epoch && now.station_epoch == f.station_epoch && now.ws == f.ws && now.gen == f.gen &&
+        self.history_stands(st, now)
+      }
+      _ => false
+    }
+  }
+  let valid = fn() -> Bool {
+    if !current() { return false }
+    match self.station_events(st) {
+      Some(ev) => ev.stream_no() == stream && ev.stream_epoch == stream_epoch &&
+      (match heard_epoch { Some(epoch) => ev.heard_epoch() == epoch; None => true }) &&
+      (!connected || ev.connection_state() is ConnectionState::Connected)
+      None => false
+    }
+  }
+  let finish_with = fn(published : Bool, retry : Bool, schedule_retry : Bool) -> Bool {
+    if !current() { return false }
+    guard heard_epoch is Some(epoch) else { listed(published); return false }
+    // Answers with a conflict can publish the other rows. Only a complete list pays the cursor.
+    match self.station_events(st) {
+      Some(ev) => ev.heard_list_read("threads", epoch, published && !retry)
+      None => ()
+    }
+    if attempt == 0 {
+      listed(published)
+    } else if published {
+      self.history_start(st)
+    }
+    if retry && attempt < HISTORY_RETRIES {
+      if !schedule_retry { return true }
+      let _ = self.rt.fork_quiet_named("threads-list-retry:" + st, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+        // timer: a transient failure of the thread list, with the history retry cadence.
+        effect::sleep_k(retry_after_ms(attempt), fn(ex : effect::Exit[Unit]) -> Unit {
+          let same_stream = match self.station_events(st) {
+            Some(ev) => ev.stream_no() == stream && ev.connection_state() is ConnectionState::Connected
+            None => false
+          }
+          if ex is effect::Exit::Succeeded(_) && valid() && same_stream {
+            self.read_threads_list(st, f, turn, heard_epoch, attempt + 1, listed)
+          }
+          done(ex)
+        })
+      })
+    }
+    false
+  }
+  let finish = fn(published : Bool, retry : Bool) -> Unit {
+    let _ = finish_with(published, retry, true)
+  }
+  if !valid() { finish(false, false); return }
+  let link = self.history_link(st)
+  if self.db.is_read_only() || self.db.is_closed() {
+    link.clear_thread_list()
+    finish(false, false)
+    return
+  }
+  // A one-time legacy attachment-revision check (heard_epoch is None) must read the whole list.
+  let refused = match link.thread_refused {
+    Some(at) => self.rt.now() - at < CHANGES_RETRY_MS
+    None => false
+  }
+  let held = if heard_epoch.is_none() {
+    None
+  } else {
+    match link.thread_held {
+      Some(h) if self.thread_held_valid(st, h) => if refused { None } else { Some(h) }
+      _ => { link.thread_held = None; None }
+    }
+  }
+  // Freeze exactly the keys we can offer. The answer must supply every other listed row.
+  let mut gen = self.db.table_generation("thread")
+  let mut offered = match held {
+    Some(h) => match store::thread_since(self.db, st, h.gen) {
+      Some(writes) => {
+        for id in writes.rows.keys() { h.sums.remove(id) }
+        for id in writes.water.keys() { h.sums.remove(id) }
+        if writes.rows.length() > 0 || writes.water.length() > 0 { h.partial = true }
+        h.gen = gen
+        Some(h)
+      }
+      None => None
+    }
+    None => None
+  }
+  link.clear_thread_list()
+  let watch = store::watch_thread_list(self.db, st)
+  link.thread_watch = watch
+  if offered.is_none() && attempt == 0 && heard_epoch.is_some() && !refused && watch.is_some() {
+    let gen_now = self.db.table_generation("thread")
+    match self.load_persisted_thread_held(st, link, gen_now) {
+      Some(h) => {
+        offered = Some(h)
+        gen = gen_now
+      }
+      None => ()
+    }
+  }
+  // A whole list answered with a concurrent-write retry waits for both the retry backoff and the digests of
+  // what it listed, so the retry offers them as a small `POST /changed/threads` instead of the whole list again.
+  let retry_with_digests = fn(prepare : (() -> Unit) -> Unit) -> Unit {
+    if !finish_with(true, true, false) {
+      prepare(fn() -> Unit {})
+      return
+    }
+    let left : Array[Int] = [2]
+    let fire = fn() -> Unit {
+      left[0] -= 1
+      if left[0] != 0 { return }
+      let same_stream = match self.station_events(st) {
+        Some(ev) => ev.stream_no() == stream && ev.connection_state() is ConnectionState::Connected
+        None => false
+      }
+      if valid() && same_stream {
+        self.read_threads_list(st, f, turn, heard_epoch, attempt + 1, listed)
+      }
+    }
+    let _ = self.rt.fork_quiet_named("threads-list-retry:" + st, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: a transient failure of the thread list, with the history retry cadence.
+      effect::sleep_k(retry_after_ms(attempt), fn(ex : effect::Exit[Unit]) -> Unit {
+        if ex is effect::Exit::Succeeded(_) { fire() }
+        done(ex)
+      })
+    })
+    prepare(fire)
+  }
+  self.ask_thread_list(st, link, offered, gen, watch, valid, connected, finish, complete_retry_with_digests=Some(retry_with_digests))
+}
+
+/// Only a whole read can follow a bad change reply. Never retry a change as another change here.
+fn ClientCore::ask_thread_list(
+  self : ClientCore,
+  st : String,
+  link : HistoryLink,
+  held : Option[ThreadHeld],
+  gen : Int64,
+  watch : Option[store::ThreadWatch],
+  valid : () -> Bool,
+  connected : Bool,
+  complete : (Bool, Bool) -> Unit,
+  complete_retry_with_digests : Option[((() -> Unit) -> Unit) -> Unit] = None,
+) -> Unit {
+  let finish = fn(ok : Bool, retry : Bool) -> Unit {
+    if !ok { match watch { Some(w) => w.release(); None => () } }
+    complete(ok, retry)
+  }
+  if !valid() { finish(false, false); return }
+  let writable = fn() -> Bool { !self.db.is_read_only() && !self.db.is_closed() }
+  let body = match held {
+    Some(h) => thread_held_body(h)
+    None => None
+  }
+  let sent_held = if body.is_some() { held } else { None }
+  // Live chats' threads first (`archived=0`); an archived one is read by its session as it is opened. A station from
+  // before reads past the parameter and answers them all.
+  let path = if body.is_some() { "/changed/threads?archived=0" } else { "/threads?archived=0" }
+  let may = fn() -> Bool {
+    if !valid() || !writable() { return false }
+    match held {
+      Some(h) if body.is_some() => self.thread_held_valid(st, h) && (match store::thread_since(self.db, st, gen) {
+        Some(w) => w.rows.length() == 0 && w.water.length() == 0
+        None => false
+      })
+      _ => true
+    }
+  }
+  let fallback = fn() -> Unit {
+    if valid() && writable() { self.ask_thread_list(st, link, None, gen, watch, valid, connected, complete, complete_retry_with_digests=complete_retry_with_digests) } else { finish(false, false) }
+  }
+  let dropped = fn() -> Unit {
+    if body.is_some() && valid() { fallback() } else { finish(false, false) }
+  }
+  let lost = fn() -> Unit {
+    if !valid() || !writable() { finish(false, false); return }
+    // A lost response pays no cursor. Keep only the offer that went on the wire.
+    // valid() checks the same connected stream when the read started connected.
+    match (sent_held, watch) {
+      (Some(h), Some(w)) if connected && self.thread_held_valid(st, h) => {
+        match store::thread_since(self.db, st, gen) {
+          Some(changes) if changes.rows.length() == 0 && changes.water.length() == 0 && changes.absent.length() == 0 && w.finish() => {
+            // finish moved the start past any writes on other stations.
+            h.gen = self.db.table_generation("thread")
+            link.thread_held = Some(h)
+            complete(false, true)
+            return
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+    finish(false, true)
+  }
+  let summary_cut = self.revision_cut(st)
+  let parse_reply = fn(status : Int) -> Bool {
+    if !valid() || !writable() { return false }
+    if status == 401 || status == 403 { return false }
+    if status < 200 || status >= 300 {
+      return body.is_some() && status == 404
+    }
+    match watch {
+      Some(_) => store::thread_covered(self.db, st, gen)
+      None => false
+    }
+  }
+  let sent = self.station_read_k(st, path, "threads", fn(got : StationGot) -> Unit {
+    if !valid() || !writable() { finish(false, false); return }
+    let ev = match self.station_events(st) { Some(e) => e; None => { finish(false, false); return } }
+    match got {
+      StationGot::NotAnswered(_) => finish(false, true)
+      StationGot::Answered(status, value) => {
+        if status == 401 || status == 403 { finish(false, false); return }
+        if status < 200 || status >= 300 {
+          if body.is_none() { finish(false, status >= 500); return }
+          if status == 404 && station_no_route(status, base_codec::json_stringify(value).to_bytes()) {
+            link.thread_refused = Some(self.rt.now())
+          }
+          fallback()
+          return
+        }
+        let writes = match watch {
+          Some(_) => match store::thread_since(self.db, st, gen) {
+            Some(changes) => changes
+            None => { finish(false, true); return }
+          }
+          None => { finish(false, false); return }
+        }
+        let writes_gen = self.db.table_generation("thread")
+        let delta = match held {
+          Some(h) if body.is_some() => match thread_changes(value, h) {
+            Some(d) => d
+            None => { fallback(); return }
+          }
+          _ => match thread_whole(value) {
+            Some(d) => d
+            None => { finish(false, false); return }
+          }
+        }
+        let finalize = fn() -> Unit {
+          // Discard the list's own writes before tracking the next offer.
+          let stamp = match watch {
+            Some(w) if w.finish() => self.new_thread_held(st, link, delta)
+            _ => None
+          }
+          if delta.changed { self.thread_list_changed(st) }
+          for id in delta.recheck.keys() { self.schedule_read_summary(st, id, self.rt.now()) }
+          // `complete` can let go of the watch (`listed`), so whether digests are prepared is asked only after it.
+          let prepare = fn(on_done : () -> Unit) -> Unit {
+            match (stamp, watch, link.thread_watch) {
+              (Some(next), Some(w), Some(now)) if physical_equal(w, now) => self.prepare_thread_held(st, link, next, delta.fresh, valid, on_done=on_done)
+              _ => {
+                match watch { Some(w) => w.release(); None => () }
+                on_done()
+              }
+            }
+          }
+          match complete_retry_with_digests {
+            Some(on_retry) if delta.retry && stamp.is_some() => {
+              on_retry(prepare)
+              return
+            }
+            _ => ()
+          }
+          finish(true, delta.retry)
+          prepare(fn() -> Unit {})
+        }
+        let state = ThreadWholeApply::{
+          st,
+          ev,
+          delta,
+          held: sent_held,
+          ext_writes: writes,
+          prev_gen: writes_gen,
+          cut: summary_cut,
+          valid,
+          writable,
+          finish,
+          finalize,
+        }
+        if delta.rows.length() > THREAD_APPLY_SLICE_ROWS {
+          let _ = self.rt.fork_quiet_named("thread-list-apply:" + st, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+            self.apply_thread_whole_k(state, 0, done)
+          })
+          return
+        }
+        if !ev.put_thread_changes(delta, sent_held, writes, cut=summary_cut, unlist_limit=THREAD_UNLIST_SLICE) { finish(false, true); return }
+        if delta.unlist_left.length() == 0 {
+          finalize()
+          return
+        }
+        // A short list over many threads it no longer names unlists the rest a slice a turn.
+        state.prev_gen = self.db.table_generation("thread")
+        let _ = self.rt.fork_quiet_named("thread-list-apply:" + st, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+          self.unlist_thread_k(state, 0, done)
+        })
+      }
+    }
+  }, held=body, may=may, on_drop=dropped, on_lost_post=Some(lost), parse_reply=parse_reply)
+  if !sent { finish(false, false) }
+}
+
+/// The first marker also releases chats that were waiting for the list, even an empty one.
+fn ClientCore::thread_list_changed(self : ClientCore, st : String) -> Unit {
+  self.chat_page_reads.deps.changed("station:" + self.page_station(st))
+  if self.chat_sub_targets.counts.stations.contains(st) {
+    self.outbox.tell(CoreEvent::OverlayApplied(st, "", "history_threads"))
+  }
+}
+
+struct ThreadWholeApply {
+  st : String
+  ev : StationEvents
+  delta : ThreadChanges
+  held : Option[ThreadHeld]
+  ext_writes : store::ThreadWrites
+  mut prev_gen : Int64
+  cut : Int64
+  valid : () -> Bool
+  writable : () -> Bool
+  finish : (Bool, Bool) -> Unit
+  finalize : () -> Unit
+}
+
+fn merge_thread_writes(into : store::ThreadWrites, more : store::ThreadWrites) -> Unit {
+  for id in more.rows.keys() {
+    match more.rows.get(id) {
+      Some(kind) => into.rows.set(id, kind)
+      None => ()
+    }
+  }
+  for id in more.water.keys() {
+    into.water.set(id, true)
+  }
+  for id in more.absent.keys() {
+    match more.absent.get(id) {
+      Some(n) => {
+        let prev = into.absent.get(id).unwrap_or(-1)
+        if n > prev { into.absent.set(id, n) }
+      }
+      None => ()
+    }
+  }
+}
+
+fn ClientCore::apply_thread_whole_k(
+  self : ClientCore,
+  s : ThreadWholeApply,
+  start : Int,
+  done : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if !(s.valid)() || !(s.writable)() {
+    (s.finish)(false, false)
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  match store::thread_since(self.db, s.st, s.prev_gen) {
+    Some(more) => merge_thread_writes(s.ext_writes, more)
+    None => {
+      (s.finish)(false, true)
+      done(effect::Exit::Succeeded(()))
+      return
+    }
+  }
+  let total = s.delta.rows.length()
+  let end = if start + THREAD_APPLY_SLICE_ROWS < total { start + THREAD_APPLY_SLICE_ROWS } else { total }
+  let is_last = end >= total
+  if !s.ev.put_thread_slice(s.delta, s.held, s.ext_writes, start, end, is_last, cut=s.cut, unlist_limit=THREAD_UNLIST_SLICE) {
+    (s.finish)(false, true)
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  s.prev_gen = self.db.table_generation("thread")
+  if is_last && s.delta.unlist_left.length() == 0 {
+    self.settle_thread_whole(s)
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    if ex is effect::Exit::Succeeded(_) {
+      if is_last { self.unlist_thread_k(s, 0, done) } else { self.apply_thread_whole_k(s, end, done) }
+    } else {
+      (s.finish)(false, false)
+      done(ex)
+    }
+  })
+}
+
+/// Drop any earlier-slice `fresh` row that an external concurrent write later modified, then publish.
+fn ClientCore::settle_thread_whole(self : ClientCore, s : ThreadWholeApply) -> Unit {
+  if s.ext_writes.rows.length() > 0 || s.ext_writes.water.length() > 0 {
+    let filtered : Array[base_codec::Json] = []
+    for row in s.delta.fresh {
+      let id = thread_row_id(row).unwrap_or(-1)
+      if s.ext_writes.rows.contains(id) || s.ext_writes.water.contains(id) {
+        s.delta.partial = true
+      } else {
+        filtered.push(row)
+      }
+    }
+    s.delta.fresh.clear()
+    for row in filtered { s.delta.fresh.push(row) }
+  }
+  (s.finalize)()
+}
+
+/// Unlist `s.delta.unlist_left[at..]` a `THREAD_UNLIST_SLICE` a turn, each slice under the same checks as a row
+/// slice. A thread written meanwhile is never unlisted, and every write meanwhile is reconciled as
+/// `put_thread_slice` reconciles one: one the list named is checked again, any other (not removed) asks for the list
+/// again. `list('threads')` is marked only with the last slice.
+fn ClientCore::unlist_thread_k(
+  self : ClientCore,
+  s : ThreadWholeApply,
+  at : Int,
+  done : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if !(s.valid)() || !(s.writable)() {
+    (s.finish)(false, false)
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  match store::thread_since(self.db, s.st, s.prev_gen) {
+    Some(more) => {
+      merge_thread_writes(s.ext_writes, more)
+      // The rows' reconciliation (`put_thread_slice`) is behind: a write since owns its summary, a listed one the
+      // list did not name asks for the list again.
+      for id in more.rows.keys() {
+        s.delta.kept.remove(id)
+        if more.rows.get(id) == Some("removed") { continue }
+        s.delta.partial = true
+        if s.delta.order.contains(id) { s.delta.recheck.set(id, true) } else { s.delta.retry = true }
+      }
+      for id in more.water.keys() {
+        if s.delta.kept.contains(id) {
+          s.delta.kept.remove(id)
+          s.delta.partial = true
+          s.delta.recheck.set(id, true)
+        }
+      }
+    }
+    None => {
+      (s.finish)(false, true)
+      done(effect::Exit::Succeeded(()))
+      return
+    }
+  }
+  let left = s.delta.unlist_left
+  let end = if at + THREAD_UNLIST_SLICE < left.length() { at + THREAD_UNLIST_SLICE } else { left.length() }
+  let is_last = end >= left.length()
+  let ids : Array[Int] = []
+  for i in at..<end {
+    let id = left[i]
+    if !s.ext_writes.rows.contains(id) { ids.push(id) }
+  }
+  if !s.ev.unlist_thread_slice(s.delta, s.held, ids, is_last) {
+    (s.finish)(false, true)
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  s.prev_gen = self.db.table_generation("thread")
+  if is_last {
+    s.delta.unlist_left.clear()
+    self.settle_thread_whole(s)
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    if ex is effect::Exit::Succeeded(_) {
+      self.unlist_thread_k(s, end, done)
+    } else {
+      (s.finish)(false, false)
+      done(ex)
+    }
+  })
+}
+
+/// Only validated changes reach the burst. A missing row stays in the database, unlisted.
+struct ThreadChanges {
+  rows : Array[base_codec::Json]
+  order : Map[Int, Bool]
+  kept : Map[Int, String]
+  fresh : Array[base_codec::Json]
+  recheck : Map[Int, Bool]
+  // What `put_thread_slice` left to unlist after its first `unlist_limit` (`unlist_thread_k`).
+  unlist_left : Array[Int]
+  mut changed : Bool
+  mut retry : Bool
+  mut partial : Bool
+}
+
+fn ThreadChanges::new() -> ThreadChanges {
+  ThreadChanges::{rows: [], order: Map::new(), kept: Map::new(), fresh: [], recheck: Map::new(), unlist_left: [], changed: false, retry: false, partial: false}
+}
+
+fn thread_row_id(row : base_codec::Json) -> Option[Int] {
+  let value = match base_codec::json_get(row, "id") { Some(v) => v; None => return None }
+  match strict_non_neg_json_int_bounded(value, MAX_I32_JSON_INT) {
+    Some(id) if id > 0L => Some(id.to_int())
+    _ => None
+  }
+}
+
+/// Accept both whole-list envelopes. Keep the first valid row for each ID.
+/// A malformed answer must not withdraw the old list.
+fn thread_whole(value : base_codec::Json) -> Option[ThreadChanges] {
+  let rows = match value {
+    base_codec::Json::Arr(xs) => xs
+    _ => match base_codec::json_get(value, "threads") {
+      Some(base_codec::Json::Arr(xs)) => xs
+      _ => return None
+    }
+  }
+  let change = ThreadChanges::new()
+  for row in rows {
+    let id = match thread_row_id(row) { Some(n) => n; None => return None }
+    if !change.order.contains(id) {
+      change.order.set(id, true)
+      change.rows.push(row)
+    }
+  }
+  Some(change)
+}
+
+/// The station sends the IDs of all listed threads, but only rows that differ from held.
+fn thread_changes(value : base_codec::Json, held : ThreadHeld) -> Option[ThreadChanges] {
+  let order = match base_codec::json_get(value, "order") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return None
+  }
+  let rows = match base_codec::json_get(value, "rows") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return None
+  }
+  let sent : Map[Int, base_codec::Json] = Map::new()
+  for row in rows {
+    let id = match thread_row_id(row) { Some(n) => n; None => return None }
+    if sent.contains(id) { return None }
+    sent.set(id, row)
+  }
+  let change = ThreadChanges::new()
+  for key in order {
+    let id = match strict_non_neg_json_int_bounded(key, MAX_I32_JSON_INT) {
+      Some(n) if n > 0L => n.to_int()
+      _ => return None
+    }
+    if change.order.contains(id) { return None }
+    change.order.set(id, true)
+    match sent.get(id) {
+      Some(row) => change.rows.push(row)
+      None => match held.sums.get(id) {
+        Some(sum) => change.kept.set(id, sum)
+        None => return None
+      }
+    }
+  }
+  if change.rows.length() != rows.length() { return None }
+  Some(change)
+}
+
+/// The station can fill gaps in the digests. Keep only a bounded subset.
+/// The station limits the encoded request to one million bytes.
+let THREAD_HELD_MAX : Int = 8192
+let THREAD_DIGEST_BYTES : Int = 65536
+let THREAD_DIGEST_SLICE_ROWS : Int = 16
+let THREAD_DIGEST_SLICE_BYTES : Int = 16384
+
+struct ThreadHeld {
+  owner : String
+  db : Int
+  run : Int64
+  fence : HistoryFence
+  mut gen : Int64
+  mut partial : Bool
+  sums : Map[Int, String]
+}
+
+fn ClientCore::thread_held_valid(self : ClientCore, st : String, h : ThreadHeld) -> Bool {
+  let f = h.fence
+  let epoch = self.history.station_epochs.get(st).unwrap_or(0L)
+  epoch == f.station_epoch && self.run_epoch == h.run && self.account_epoch == f.acct && self.history.epoch == f.epoch &&
+  !self.db.is_read_only() && self.db.id == h.db && self.db_account_sub == Some(h.owner) && self.membership.account_sub == h.owner &&
+  self.membership.station_workspace(st) == f.ws && self.history_read_permitted(st, f) &&
+  store::thread_list_trusted(self.db) && store::thread_covered(self.db, st, h.gen)
+}
+
+fn thread_held_body(h : ThreadHeld) -> Option[Bytes] {
+  if h.sums.length() == 0 { return None }
+  let fields : Array[(String, base_codec::Json)] = []
+  for id in h.sums.keys() {
+    match h.sums.get(id) {
+      Some(d) => fields.push((id.to_string(), base_codec::json_str(d)))
+      None => return None
+    }
+  }
+  let bytes = base_codec::json_stringify(base_codec::json_obj([("held", base_codec::json_obj(fields))])).to_bytes()
+  if bytes.length() <= 1000000 { Some(bytes) } else { None }
+}
+
+fn ClientCore::new_thread_held(self : ClientCore, st : String, link : HistoryLink, change : ThreadChanges) -> Option[ThreadHeld] {
+  let count = change.kept.length() + change.fresh.length()
+  if !store::thread_list_trusted(self.db) || count == 0 { return None }
+  let owner = match self.db_account_sub { Some(sub) if sub.length() > 0 => sub; _ => return None }
+  let fence = self.history_fence(st, link.sweep)
+  if fence.ws.length() == 0 || self.membership.station_workspace(st) != fence.ws || self.membership.account_sub != owner { return None }
+  Some(ThreadHeld::{ owner, db: self.db.id, run: self.run_epoch, fence, gen: self.db.table_generation("thread"), partial: change.partial, sums: change.kept })
+}
+
+/// Hash the station's original rows after the list callback. Never retain the rows on the link.
+fn ClientCore::prepare_thread_held(
+  self : ClientCore,
+  st : String,
+  link : HistoryLink,
+  next : ThreadHeld,
+  rows : Array[base_codec::Json],
+  valid : () -> Bool,
+  on_done : () -> Unit = fn() -> Unit {},
+) -> Unit {
+  let watch = link.thread_watch
+  // A replacement can start at the same generation. thread_held_valid
+  // separately checks continuous coverage across each pause. The next
+  // request omits rows written since next.gen, including writes during hashing.
+  let current = fn() -> Bool {
+    if !valid() { return false }
+    match (watch, link.thread_watch) {
+      (Some(w), Some(now)) => physical_equal(w, now) && w.held_for_reuse()
+      _ => false
+    }
+  }
+  let _ = self.rt.fork_quiet_named("thread-digests", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let fresh_sums : Array[(Int, String)] = []
+    self.thread_digests_k(st, link, next, rows, fresh_sums, 0, current, fn(ex : effect::Exit[Unit]) -> Unit {
+      if link.thread_held.is_none() {
+        match watch { Some(w) => w.release(); None => () }
+      }
+      on_done()
+      done(ex)
+    })
+  })
+}
+
+fn ClientCore::thread_digests_k(
+  self : ClientCore,
+  st : String,
+  link : HistoryLink,
+  next : ThreadHeld,
+  rows : Array[base_codec::Json],
+  fresh_sums : Array[(Int, String)],
+  start : Int,
+  valid : () -> Bool,
+  done : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if !valid() || !self.thread_held_valid(st, next) {
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  let mut at = start
+  let mut bytes = 0
+  while at < rows.length() && at - start < THREAD_DIGEST_SLICE_ROWS && bytes < THREAD_DIGEST_SLICE_BYTES {
+    let row = rows[at]
+    if next.sums.length() >= THREAD_HELD_MAX {
+      next.partial = true
+      at = rows.length()
+      break
+    }
+    // Only the first row may exceed the slice budget. Retry any later
+    // non-fitting row at the start of the next slice with the full row limit.
+    let limit = if at == start { THREAD_DIGEST_BYTES } else { THREAD_DIGEST_SLICE_BYTES - bytes }
+    let size = protocol::json_length(row, limit=limit)
+    if size > limit {
+      if at == start {
+        next.partial = true
+        rows[at] = base_codec::Json::Null
+        at += 1
+      }
+      break
+    }
+    bytes += size
+    match thread_row_id(row) {
+      Some(id) => {
+        let dig = protocol::digest(row)
+        next.sums.set(id, dig)
+        fresh_sums.push((id, dig))
+      }
+      None => { done(effect::Exit::Succeeded(())); return }
+    }
+    // Only the digest builder owns the fresh array. Drop each row in its turn.
+    rows[at] = base_codec::Json::Null
+    at += 1
+  }
+  if at == rows.length() {
+    link.thread_held = Some(next)
+    if fresh_sums.length() > 0 && store::thread_list_trusted(self.db) {
+      self.persist_thread_digests(st, next, fresh_sums, valid)
+    }
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    if ex is effect::Exit::Succeeded(_) {
+      self.thread_digests_k(st, link, next, rows, fresh_sums, at, valid, done)
+    } else {
+      done(ex)
+    }
+  })
+}
+
+fn ClientCore::persist_thread_digests(
+  self : ClientCore,
+  st : String,
+  next : ThreadHeld,
+  fresh_sums : Array[(Int, String)],
+  valid : () -> Bool,
+) -> Unit {
+  let ev = match self.station_events(st) { Some(e) => e; None => return }
+  let _ = ev.mirror_in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    if !valid() || !self.thread_held_valid(st, next) {
+      return sql::SqlResult::Ok(())
+    }
+    let writes = match store::thread_since(self.db, st, next.gen) {
+      Some(w) => w
+      None => return sql::SqlResult::Ok(())
+    }
+    let st_json = base_codec::json_str(st)
+    let mut params : Array[base_codec::Json] = []
+    for pair in fresh_sums {
+      let (id, dig) = pair
+      if writes.rows.contains(id) || writes.water.contains(id) || writes.absent.contains(id) {
+        continue
+      }
+      params.push(st_json)
+      params.push(base_codec::json_int(id))
+      params.push(base_codec::json_str(dig))
+      if params.length() == 64 * 3 {
+        match insert_thread_digests(b, params) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => { params = [] }
+        }
+      }
+    }
+    insert_thread_digests(b, params)
+  })
+}
+
+fn insert_thread_digests(b : sql::Burst, params : Array[base_codec::Json]) -> sql::SqlResult[Unit] {
+  if params.length() == 0 { return sql::SqlResult::Ok(()) }
+  let groups : Array[String] = []
+  for _ in 0..<(params.length() / 3) { groups.push("(?, ?, ?)") }
+  let statement = "INSERT OR REPLACE INTO thread_digest(station, id, digest) VALUES " + groups.join(", ")
+  match b.run(statement, params=params) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+  }
+}
+
+fn ClientCore::load_persisted_thread_held(
+  self : ClientCore,
+  st : String,
+  link : HistoryLink,
+  gen_now : Int64,
+) -> Option[ThreadHeld] {
+  if !store::thread_list_trusted(self.db) { return None }
+  let owner = match self.db_account_sub { Some(sub) if sub.length() > 0 => sub; _ => return None }
+  let fence = self.history_fence(st, link.sweep)
+  if fence.ws.length() == 0 || self.membership.station_workspace(st) != fence.ws ||
+  self.membership.account_sub != owner || !self.history_read_permitted(st, fence) {
+    return None
+  }
+  let rows = match self.db.all(
+    "SELECT d.id, d.digest FROM thread_digest d JOIN thread t ON t.station = d.station AND t.id = d.id AND t.listed = 1 WHERE d.station = ? ORDER BY d.id LIMIT 8192",
+    params=[base_codec::json_str(st)],
+  ) {
+    sql::SqlResult::Ok(rs) => rs
+    sql::SqlResult::Err(_) => return None
+  }
+  if rows.length() == 0 { return None }
+  let sums : Map[Int, String] = Map::new()
+  for row in rows {
+    if row.length() >= 2 {
+      let id = sql::col_int(row, 0)
+      let dig = sql::col_text(row, 1)
+      if id > 0 && dig.length() > 0 {
+        sums.set(id, dig)
+      }
+    }
+  }
+  if sums.length() == 0 { return None }
+  Some(ThreadHeld::{
+    owner,
+    db: self.db.id,
+    run: self.run_epoch,
+    fence,
+    gen: gen_now,
+    partial: true,
+    sums,
+  })
+}

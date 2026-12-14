@@ -1,0 +1,293 @@
+// Exercise the runtime subscription on real SQLite. Every release of a held reply is a virtual clock step.
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "sync"
+
+fn ow_entries(first : Int, last : Int, latest : Int) -> String {
+  let rows : Array[String] = []
+  for n in first..<(last + 1) {
+    rows.push("{\"n\":" + n.to_string() + ",\"thread\":7,\"kind\":\"message\",\"authorKind\":\"agent\",\"author\":\"fixture\",\"text\":\"fixture\",\"at\":100}")
+  }
+  "{\"entries\":[" + rows.join(",") + "],\"last\":" + latest.to_string() + "}"
+}
+
+fn ow_require_reads(actual : Array[String], expected : Array[String]) -> Unit {
+  ct_must(actual.length() == expected.length(), "request count: " + actual.join("|") + " expected " + expected.join("|"))
+  for wanted in expected {
+    let mut hits = 0
+    for got in actual {
+      if got == wanted { hits += 1 }
+    }
+    ct_must(hits == 1, "request missing or repeated: " + wanted + " in " + actual.join("|"))
+  }
+}
+
+fn ow_run(mode : String, entries_first : Bool, direct_stream : Bool, lifecycle : String = "") -> Unit {
+  let base = Harness::new()
+  let sqlite = sqlite_shell::SqliteShell::new(base.rt,
+    asks=Some(fn(op, args) { base.sh.ask(op, args) }),
+    calls=Some(fn(id, op, args, b) { base.held.push(HeldCall::{ id, op, args, bytes: b, taken: false }) }))
+  let h = Harness::{ ..base, sh: sqlite.sh }
+  let db = match store::open_account_db(h.sh, "account-u-a") {
+    sql::SqlResult::Ok(opened) => opened.db
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let sess = signed_in_db(h, db, false)
+  let core = sess.core
+  core.init_client_reporting(base_codec::json_obj([]))
+  ct_reports(h, sess, true)
+  queue_fill(sess, 0)
+  let st = IT_WS1 + "/" + IT_ST1
+  let summary = "{\"id\":7,\"surface\":\"chat\",\"last\":3,\"read\":3,\"unread\":0,\"title\":\"Fixture\",\"people\":[]}"
+  let station = RgnStation::{ asked: [], answered: [] }
+  let raw = station.transport()
+  let headers_seen : Array[String] = []
+  let paths_seen : Array[String] = []
+  let transport = sync::StationTransport::{ ..raw, request_k: fn(m,p,hs,b,k) {
+    if p == "/batch" || p.starts_with("/threads/7") {
+      let mut parent = ""
+      for header in hs { if header.0 == "traceparent" { parent = header.1 } }
+      headers_seen.push(m + " " + p + " " + parent)
+      paths_seen.push(m + " " + p)
+      (raw.request_k)(m,p,hs,b,k)
+    } else if lifecycle == "f2a" && (p == "/threads?archived=0" || p == "/sessions") {
+      (raw.request_k)(m,p,hs,b,k)
+    } else {
+      let body = if p == "/threads?archived=0" || p == "/sessions" || p.starts_with("/chats?shared") { "[]" }
+      else if p.starts_with("/lock?") { "{\"head\":null,\"entries\":[],\"serves\":[\"told\"]}" }
+      else { "{}" }
+      k(effect::Exit::Succeeded(sync::HttpReply::{ status: 200, headers: [], body: body.to_bytes() }))
+    }
+  } }
+  let events = sync::StationEventStream::{ open_live_k: None, open_k: fn(_,_,head,piece,_) {
+    head([])
+    piece("id: abcdef.40\nevent: workload\ndata: {}\n\n".to_bytes())
+  } }
+  core.attach_station_transport(st, transport, workspace=IT_WS1, event_stream=Some(events),
+    streams=if direct_stream { Some(sync::streams_over(transport)) } else { None })
+  // Match station_autodial's session state when its transport has been attached.
+  sess.desired_live_sync = true
+  sess.live_sync_enabled = true
+  core.start()
+  rgn_settle(h, sess)
+  let immediate = mode == "local"
+  let cold = mode == "batch" || mode == "fallback"
+  if !cold {
+    let unread = if mode == "unread" { "60,60" } else { "120,0" }
+    mg_exec(db, "INSERT INTO thread(station,id,listed,last,read,unread,surface,json) VALUES ('" + st + "',7,1,120," + unread + ",'chat','{\"id\":7,\"title\":\"Fixture\",\"surface\":\"chat\"}')")
+    let n = if immediate { 60 } else { 1 }
+    mg_exec(db, "INSERT INTO entry(station,thread,n,json) VALUES ('" + st + "',7," + n.to_string() + ",'{\"n\":" + n.to_string() + ",\"thread\":7,\"kind\":\"message\",\"text\":\"fixture\"}')")
+    if mode == "saved" || immediate {
+      if store::put_workspace_pref(db, IT_WS1, "place:" + st + "/7", "{\"at\":61}") is sql::SqlResult::Err(e) { panic(e.message) }
+    }
+  }
+  let name = mode + (if lifecycle == "" { "" } else { " " + lifecycle }) + " entries_first=" + entries_first.to_string() + " stream=" + direct_stream.to_string()
+  let start = h.rt.now()
+  // A held warm-up read of this chat would make it impossible to attribute a later reply to the subscription.
+  ow_require_reads(paths_seen, [])
+  headers_seen.clear()
+  let first = if mode == "behind" { 71 } else { 11 }
+  let last = if mode == "behind" { 120 } else { 110 }
+  let range = "/threads/7/entries?from=" + first.to_string() + "&to=" + last.to_string()
+  let ep = "/threads/7/entries?limit=50"
+  let expected = if cold { ["POST /batch"] } else { ["GET " + range] }
+  let settle = fn() {
+    let _ = h.rt.run_ready()
+    let mut due = drain_and_emit(sess)
+    sess.station_online.set(st, lifecycle != "offline")
+    let mut turns = 0
+    while due == Some(h.rt.now()) && frame_refreshes_left([sess]) {
+      ct_must(turns < 32, "same-clock drain did not settle")
+      turns += 1
+
+      due = drain_and_emit(sess)
+    }
+  }
+  pion_rt_test_emitted_clear()
+  let selector = if lifecycle == "error" { ",\"session\":\"fixture-session\"" } else { "" }
+  let subscribe = fn(id : Int) {
+    send(h, sess, "{\"id\":" + id.to_string() + ",\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + st + "\",\"thread\":7" + selector + "}}")
+  }
+  if lifecycle == "offline" {
+    core.note_station_link(st, sync::ConnectionState::Disconnected("stopped"))
+    sess.station_online.set(st,false)
+  }
+  if lifecycle == "f2a" { ct_must(core.history_catching(st).is_some(), "snapshot lists still pending") }
+  subscribe(7301)
+  settle()
+
+  if lifecycle == "offline" {
+    ow_require_reads(paths_seen, [])
+    ct_must(emitted("\"id\":7301,\"waiting\":true") == 1, "offline cold subscription waits without HTTP")
+    stop_runtime_session(sess)
+    set_current_session(None)
+    sqlite.dispose()
+    return
+  }
+  if lifecycle == "f2a" {
+    ow_require_reads(paths_seen, [expected[0], "GET /threads/7"])
+    ct_must(emitted("\"id\":7301,\"waiting\":true") == 1, "a full page behind")
+    let root = match rf_sub_of(sess, 7301L).opening { Some(o) => (o.span.traceparent_at_send)().unwrap_or(""); None => panic("missing root") }
+    for record in headers_seen {
+      let header = record.split(" ")[2]
+      ct_must(header.length() == 55 && (header.slice(3,35) == root.slice(3,35)) == record.starts_with(expected[0] + " "), "only the page-blocking range took the opening")
+    }
+    stop_runtime_session(sess)
+    set_current_session(None)
+    sqlite.dispose()
+    return
+  }
+  ow_require_reads(paths_seen, expected)
+  ct_must(h.rt.now() == start, "subscription answered at its starting clock")
+  ct_must(emitted("\"id\":7301,\"waiting\":true") == (if immediate { 0 } else { 1 }) &&
+    emitted("\"id\":7301,\"value\"") == (if immediate { 1 } else { 0 }), "initial waiting and value frames in " + name + ": " + emitted_text())
+  let reply = fn(path : String, status : Int, payload : String) {
+    let _ = station.answer(if path == "/batch" { "POST" } else { "GET" }, path, status, payload)
+    settle()
+  }
+  if lifecycle == "inflight" {
+    let prior = match rf_sub_of(sess, 7301L).opening { Some(o) => (o.span.traceparent_at_send)().unwrap_or(""); None => panic("missing initial opening") }
+    send(h, sess, "{\"id\":7302,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + st + "\",\"thread\":7,\"compact\":true}}")
+    let later = match rf_sub_of(sess, 7302L).opening { Some(o) => (o.span.traceparent_at_send)().unwrap_or(""); None => panic("missing distinct opening") }
+    ct_must(prior != later && emitted("\"id\":7302,\"waiting\":true") == 1, "a different projection shares the in-flight slot")
+    ow_require_reads(paths_seen, ["POST /batch"])
+    send(h, sess, "{\"id\":7301,\"unsubscribe\":true}")
+    reply("/batch",404,"{\"error\":\"no route\"}")
+    ow_require_reads(paths_seen, ["POST /batch", "GET /threads/7", "GET " + ep])
+    for i in 1..<3 {
+      let header = headers_seen[i].split(" ")[2]
+      ct_must(header.length() == 55 && header.slice(3,35) != prior.slice(3,35) && header.slice(3,35) != later.slice(3,35),
+        "late fallback neither reused the retired opening nor adopted the newer one")
+    }
+    reply(ep,200,ow_entries(1,3,3))
+    reply("/threads/7",200,summary)
+    ct_must(emitted("\"id\":7302,\"value\"") == 1 && emitted("\"id\":7301,\"value\"") == 0, "in-flight slot still answers the remaining projection")
+    stop_runtime_session(sess)
+    set_current_session(None)
+    sqlite.dispose()
+    return
+  }
+  if lifecycle == "shared" || lifecycle == "resub" || lifecycle == "cancel" || lifecycle == "error" {
+    let opening = match rf_sub_of(sess, 7301L).opening { Some(o) => o; None => panic("first opening absent") }
+    let old_header = (opening.span.traceparent_at_send)().unwrap_or("")
+    if lifecycle == "shared" {
+      subscribe(7302)
+      ct_must(rf_sub_of(sess, 7302L).opening is Some(o) && physical_equal(o, opening), "second subscriber shares the waiting root")
+      send(h, sess, "{\"id\":7302,\"unsubscribe\":true}")
+      ow_require_reads(paths_seen, ["POST /batch"])
+    } else if lifecycle == "error" {
+      mg_exec(db, "INSERT INTO chat(station,id,archived,ord,thread,session,json) VALUES ('" + st + "','fixture-session',0,1,8,'fixture-session','{\"thread\":8}')")
+      // The existing batch response drives the real refresh.
+      reply("/batch",200,"{\"answers\":[{\"status\":200,\"body\":" + summary + "},{\"status\":200,\"body\":" + ow_entries(1,3,3) + "}]}")
+      ct_must(emitted("\"id\":7301,\"error\":{\"code\":\"chat_selector_mismatch\"") == 1 && rf_sub_of(sess, 7301L).opening.is_none(), "first error retired the opening: " + emitted_text())
+      ow_require_reads(paths_seen, ["POST /batch"])
+      stop_runtime_session(sess)
+      set_current_session(None)
+      sqlite.dispose()
+      return
+    } else {
+      send(h, sess, "{\"id\":7301,\"unsubscribe\":true}")
+      ct_must(sess.runtime_subs.length() == 0, "last subscriber left")
+      if lifecycle == "resub" {
+        subscribe(7301)
+        let next = match rf_sub_of(sess, 7301L).opening { Some(o) => o; None => panic("new opening absent") }
+        ct_must(!physical_equal(next, opening) && paths_seen.length() == 2 && paths_seen[1] == "POST /batch", "new opening issued its own POST")
+        let next_header = (next.span.traceparent_at_send)().unwrap_or("")
+        ct_must(headers_seen[0].split(" ")[2].slice(3,35) == old_header.slice(3,35) && headers_seen[1].split(" ")[2].slice(3,35) == next_header.slice(3,35) &&
+          old_header.slice(3,35) != next_header.slice(3,35), "each wire child belongs to its own instance")
+      }
+      reply("/batch",404,"{\"error\":\"no route\"}")
+      ct_must(paths_seen.length() == (if lifecycle == "resub" { 2 } else { 1 }) &&
+        emitted("\"id\":7301,\"value\"") == 0, "a cancelled batch's late refusal issued no fallback")
+      if lifecycle == "resub" {
+        reply("/batch",404,"{\"error\":\"no route\"}")
+        ct_must(paths_seen.length() == 4 && paths_seen[2] == "GET /threads/7" && paths_seen[3] == "GET " + ep, "new refusal issued both fallback reads")
+        for i in 2..<4 {
+          ct_must(headers_seen[i].split(" ")[2].slice(3,35) == headers_seen[1].split(" ")[2].slice(3,35), "the new fallback was not borrowed by the old opening")
+        }
+        reply(ep,200,ow_entries(1,3,3))
+        reply("/threads/7",200,summary)
+        ct_must(emitted("\"id\":7301,\"value\"") == 1, "only new subscription received a value")
+      }
+      stop_runtime_session(sess)
+      set_current_session(None)
+      sqlite.dispose()
+      return
+    }
+  }
+  h.rt.advance(5)
+  if cold {
+    let entries = ow_entries(1,3,3)
+    if mode == "batch" {
+      reply("/batch", 200, "{\"answers\":[{\"status\":200,\"body\":" + summary + "},{\"status\":200,\"body\":" + entries + "}]}")
+    } else {
+      reply("/batch", 404, "{\"error\":\"no route\"}")
+      expected.push("GET /threads/7")
+      expected.push("GET " + ep)
+      ow_require_reads(paths_seen, expected)
+      ct_must(paths_seen[0] == expected[0] && paths_seen[1] == expected[1] && paths_seen[2] == expected[2],
+        "batch refusal starts summary and entries in order")
+      h.rt.advance(10)
+      if entries_first { reply(ep,200,entries) } else { reply("/threads/7",200,summary) }
+      ct_must(emitted("\"id\":7301,\"value\"") == 0, "first fallback response still waiting")
+      h.rt.advance(80)
+      if entries_first { reply("/threads/7",200,summary) } else { reply(ep,200,entries) }
+    }
+  } else {
+    reply(range,200,ow_entries(first,last,120))
+  }
+
+  ct_must(h.rt.now() - start == (if mode == "fallback" { 95L } else { 5L }), "reply clock")
+  // An entire page behind may start silent older backfill once the requested page arrives.
+  if mode == "behind" {
+    let background = "GET /threads/7/entries?from=21&to=70"
+    ow_require_reads(paths_seen, [expected[0], background])
+    ct_must(headers_seen[1].starts_with(background + " "), "wire header observed on silent backfill")
+  } else { ow_require_reads(paths_seen, expected) }
+  let expected_headers : Array[String] = []
+  for i in 0..<paths_seen.length() {
+    if expected.contains(paths_seen[i]) { expected_headers.push(headers_seen[i]) }
+  }
+  ct_must(expected_headers.length() == expected.length(), "one header observation per expected read")
+  ct_must(emitted("\"id\":7301,\"value\"") >= 1, "value " + name + " " + emitted_text())
+  ct_pass(h, sess, 3000)
+  let batch = ct_body(ct_take(h, CT_EXPORT))
+  let opening = ct_named(batch, "chat.open")
+  if mode == "behind" {
+    let silent = headers_seen[1].split(" ")[2]
+    ct_must(silent.length() == 55 && Some(silent.slice(3,35)) != opt_str_param(opening,"traceId"), "silent backfill started independently")
+  }
+  for record in expected_headers {
+    let parts = record.split(" ")
+    ct_must(parts.length() == 3 && parts[2].length() == 55, "existing HTTP traceparent on " + record)
+    let header = parts[2]
+    let child = ct_span_id(batch, header.slice(36, 52))
+    ct_must(opt_str_param(child, "traceId") == Some(header.slice(3, 35)), "wire identifies its own span")
+    let related = opt_str_param(child, "parentSpanId") == opt_str_param(opening, "spanId") &&
+    opt_str_param(child, "traceId") == opt_str_param(opening, "traceId")
+    ct_must(related == !immediate, "opening relationship on " + record +
+      " opening=" + base_codec::json_stringify(opening) + " child=" + base_codec::json_stringify(child))
+  }
+  stop_runtime_session(sess)
+  set_current_session(None)
+  sqlite.dispose()
+}
+
+test "open wait: fallback entries first" { ow_run("fallback",true,false) }
+test "open wait: fallback summary first" { ow_run("fallback",false,false) }
+test "open wait: batch" { ow_run("batch",true,true) }
+test "open wait: saved" { ow_run("saved",false,true) }
+test "open wait: unread" { ow_run("unread",false,true) }
+test "open wait: behind" { ow_run("behind",false,true) }
+test "open wait: local" { ow_run("local",false,true) }
+
+test "open wait lifecycle: one of two waiting subscribers leaves" { ow_run("fallback",false,false,lifecycle="shared") }
+test "open wait lifecycle: cancelled batch refuses late" { ow_run("fallback",false,false,lifecycle="cancel") }
+test "open wait lifecycle: resubscribe before old refusal" { ow_run("fallback",false,false,lifecycle="resub") }
+test "open wait lifecycle: first error retires shared opening" { ow_run("batch",true,true,lifecycle="error") }
+test "open wait lifecycle: offline cold read waits without a request" { ow_run("batch",false,true,lifecycle="offline") }
+test "open wait lifecycle: catching summary remains independent of waiting range" { ow_run("behind",false,true,lifecycle="f2a") }
+test "open wait lifecycle: existing in-flight slot outlives its original subscription" { ow_run("fallback",false,false,lifecycle="inflight") }

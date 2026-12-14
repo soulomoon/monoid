@@ -1,0 +1,383 @@
+import "base_codec"
+import "i18n"
+import "plugin_proto" as proto
+import "protocol"
+
+// A speech-to-text session a workspace plugin runs on one of its stations (pion/station-host host_plugins
+// `stt_driver.pion`, its member door host_sessions `plugin_stt_door.pion`): the `plugin.stt.start`, `plugin.stt.audio`
+// and `plugin.stt.end` calls and the `sttSession { workspace, station, id }` topic, 1:1 with
+// `client/core-ts/src/views/plugin-stt.ts` (`runStt`, `sttBegun`, `sttHeard`, `sttValue`, `STT_SEGMENTS`,
+// `STT_TEXT_BYTES`, `STT_HELD`). What a session hears comes on the member's own stream (`stt.transcript`, `stt.ended`),
+// never asked for or polled; only a session this device began is held, in memory alone, under the `authGen` it was
+// begun in.
+
+/// The segments a session's topic says at most, the bytes each segment's words keep, the bytes all its segments' words
+/// keep together (the oldest go first, the latest always kept), the sessions held at once.
+pub let STT_SEGMENTS : Int = 128
+
+pub let STT_TEXT_BYTES : Int = 16384
+
+pub let STT_TOTAL_BYTES : Int = 24576
+
+pub let STT_HELD : Int = 8
+
+/// One segment as heard last: its number, its words, whether final.
+struct SttSeg {
+  seg : Int64
+  text : String
+  fin : Bool
+}
+
+/// A session held here (`SttHeld`).
+struct SttKept {
+  ws : String
+  gen : Int
+  session : String
+  /// Its segments in the order first heard (one heard again moves to the end, as the TypeScript core's `Map`).
+  segs : Array[SttSeg]
+  mut ended : Option[(String, String, String)]
+  mut turn : Int64
+}
+
+/// Every session held here, by `<workspace>/<station>/<session>`.
+struct SttStore {
+  held : Map[String, SttKept]
+  mut turn : Int64
+}
+
+fn SttStore::new() -> SttStore {
+  SttStore::{ held: Map::new(), turn: 0L }
+}
+
+fn stt_key(address : String, session : String) -> String {
+  address + "/" + session
+}
+
+/// Holds a session begun here (`sttBegun`): the oldest ended, else the oldest, let go of past `STT_HELD`.
+fn SttStore::begun(self : SttStore, ws : String, station : String, session : String, gen : Int) -> Unit {
+  self.turn += 1L
+  self.held.set(stt_key(ws + "/" + station, session), SttKept::{ ws, gen, session, segs: [], ended: None, turn: self.turn })
+  while self.held.length() > STT_HELD {
+    let mut gone = ""
+    let mut gone_rank = 9223372036854775807L
+    for k in self.held.keys() {
+      match self.held.get(k) {
+        Some(h) => {
+          let rank = (if h.ended.is_none() { 1000000000000000L } else { 0L }) + h.turn
+          if rank < gone_rank {
+            gone = k
+            gone_rank = rank
+          }
+        }
+        None => ()
+      }
+    }
+    if gone == "" {
+      break
+    }
+    self.held.remove(gone)
+  }
+}
+
+fn stt_str(data : base_codec::Json, key : String) -> String {
+  match base_codec::json_get(data, key) {
+    Some(base_codec::Json::Str(s)) => s
+    _ => ""
+  }
+}
+
+/// A station's event `name` on `address`'s stream (`sttHeard`): the key of the session it changed; None where it is
+/// no session's held here or not of the shape the station writes.
+fn SttStore::heard(self : SttStore, address : String, name : String, data : base_codec::Json) -> Option[String] {
+  if name != "stt.transcript" && name != "stt.ended" {
+    return None
+  }
+  let session = match base_codec::json_get(data, "sessionId") {
+    Some(base_codec::Json::Str(s)) if s.length() > 0 => s
+    _ => return None
+  }
+  let key = stt_key(address, session)
+  let h = match self.held.get(key) {
+    Some(h) if h.ended.is_none() => h
+    _ => return None
+  }
+  self.turn += 1L
+  h.turn = self.turn
+  if name == "stt.ended" {
+    h.ended = Some((plugins_cut(stt_str(data, "reason"), 32), plugins_cut(stt_str(data, "code"), 64), plugins_cut(stt_str(data, "message"), 512)))
+    return Some(key)
+  }
+  let seg = match base_codec::json_get(data, "segment") {
+    Some(base_codec::Json::Num(n, _)) if n >= 0.0 && n <= 9007199254740991.0 && n.floor() == n => n.to_int64()
+    _ => return None
+  }
+  let text = match base_codec::json_get(data, "text") {
+    Some(base_codec::Json::Str(s)) => s
+    _ => return None
+  }
+  let fin = match base_codec::json_get(data, "final") {
+    Some(base_codec::Json::Bool(b)) => b
+    _ => return None
+  }
+  let kept : Array[SttSeg] = []
+  for s in h.segs {
+    if s.seg == seg {
+      // (a final is never taken back by a partial of its segment come after it)
+      if s.fin && !fin {
+        return None
+      }
+    } else {
+      kept.push(s)
+    }
+  }
+  kept.push(SttSeg::{ seg, text: plugins_cut(text, STT_TEXT_BYTES), fin })
+  let mut total = 0
+  for k in kept {
+    total += plugins_cost_of(k.text)
+  }
+  let mut from = 0
+  while kept.length() - from > 1 && (kept.length() - from > STT_SEGMENTS || total > STT_TOTAL_BYTES) {
+    total -= plugins_cost_of(kept[from].text)
+    from += 1
+  }
+  h.segs.clear()
+  for i in from..<kept.length() {
+    h.segs.push(kept[i])
+  }
+  Some(key)
+}
+
+/// The `sttSession` topic's value of a session held (`sttValue`): its segments by number.
+fn stt_value(h : SttKept) -> base_codec::Json {
+  // (by number: an insertion sort over at most `STT_SEGMENTS`)
+  let segs : Array[SttSeg] = []
+  for s in h.segs {
+    let mut at = segs.length()
+    while at > 0 && segs[at - 1].seg > s.seg {
+      at = at - 1
+    }
+    let tail : Array[SttSeg] = []
+    for i in at..<segs.length() {
+      tail.push(segs[i])
+    }
+    while segs.length() > at {
+      let _ = segs.pop()
+    }
+    segs.push(s)
+    for t in tail {
+      segs.push(t)
+    }
+  }
+  let rows : Array[base_codec::Json] = []
+  for s in segs {
+    rows.push(base_codec::json_obj([("segment", base_codec::json_int64(s.seg)), ("text", base_codec::json_str(s.text)), ("final", base_codec::json_bool(s.fin))]))
+  }
+  let out = [("sessionId", base_codec::json_str(h.session)), ("segments", base_codec::json_arr(rows))]
+  match h.ended {
+    Some((reason, code, message)) =>
+    out.push(("ended", base_codec::json_obj([("reason", base_codec::json_str(reason)), ("code", base_codec::json_str(code)), ("message", base_codec::json_str(message))])))
+    None => ()
+  }
+  base_codec::json_obj(out)
+}
+
+fn is_stt_topic(t : protocol::Topic) -> Bool {
+  t.name == "sttSession"
+}
+
+fn stt_topic_key(t : protocol::Topic) -> Option[String] {
+  let ws = topic_text(t, "workspace")
+  let st = topic_text(t, "station")
+  let session = topic_text(t, "id")
+  if ws.length() == 0 || st.length() == 0 || st.index_of("/") >= 0 || session.length() == 0 {
+    None
+  } else {
+    Some(stt_key(ws + "/" + st, session))
+  }
+}
+
+fn ClientCore::push_stt(self : ClientCore, key : String) -> Unit {
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool { is_stt_topic(t) && stt_topic_key(t) == Some(key) })
+}
+
+/// What station `st`'s stream said (`installStt`'s `event`).
+fn ClientCore::stt_told(self : ClientCore, st : String, name : String, data : base_codec::Json) -> Unit {
+  match self.plugins.stt.heard(st, name, data) {
+    Some(key) => self.push_stt(key)
+    None => ()
+  }
+}
+
+/// The `sttSession` topic: nothing held (not begun here, or under another authorization) says nothing.
+fn ClientCore::evaluate_stt_topic(self : ClientCore, id : Int64, topic : protocol::Topic) -> Option[protocol::CoreEvent] {
+  let key = match stt_topic_key(topic) {
+    Some(k) => k
+    None => return Some(protocol::CoreEvent::Err(id, self.rig_missing("id")))
+  }
+  match self.plugins.stt.held.get(key) {
+    Some(h) =>
+    if h.gen == self.auth.workspace_auth_gen(h.ws) {
+      Some(protocol::CoreEvent::Value(id, stt_value(h), None))
+    } else {
+      self.plugins.stt.held.remove(key)
+      Some(protocol::CoreEvent::Waiting(id))
+    }
+    None => Some(protocol::CoreEvent::Waiting(id))
+  }
+}
+
+fn stt_session_ok(s : String) -> Bool {
+  if s.length() != 28 || !s.starts_with("stt-") {
+    return false
+  }
+  for i in 4..<28 {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}
+
+fn stt_int(params : base_codec::Json, field : String, dflt : Int64, lo : Double, hi : Double) -> Option[Int64] {
+  match base_codec::json_get(params, field) {
+    None | Some(base_codec::Json::Null) => Some(dflt)
+    Some(base_codec::Json::Num(n, _)) if n >= lo && n <= hi && n.floor() == n => Some(n.to_int64())
+    _ => None
+  }
+}
+
+/// `plugin.stt.start`, `plugin.stt.audio`, `plugin.stt.end` (`parsePlugin`'s, `runStt`): the station's door asked while
+/// the workspace's account and `authGen` stand; a start answered holds its session for the topic.
+fn ClientCore::call_plugin_stt(self : ClientCore, id : Int64, name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let refused = fn(e : protocol::CoreError) -> Option[protocol::CoreEvent] { Some(protocol::CoreEvent::Err(id, e)) }
+  let text = fn(field : String) -> Option[String] {
+    match base_codec::json_get(params, field) {
+      Some(base_codec::Json::Str(s)) if s.length() > 0 => Some(s)
+      _ => None
+    }
+  }
+  let ws = match text("workspace") {
+    Some(w) => w
+    None => return refused(self.rig_missing("workspace"))
+  }
+  let station = match text("station") {
+    Some(s) if s.index_of("/") < 0 => s
+    _ => return refused(self.rig_missing("station"))
+  }
+  let st = ws + "/" + station
+  let (path, body) = if name == "plugin.stt.start" {
+    let pid = match text("id") {
+      Some(p) if proto::is_valid_plugin_id(p) => p
+      _ => return refused(self.rig_missing("id"))
+    }
+    let enc = match text("encoding") {
+      Some(e) => e
+      None => return refused(self.rig_missing("encoding"))
+    }
+    let rate = match stt_int(params, "sampleRate", 16000L, 8000.0, 48000.0) {
+      Some(r) => r
+      None => return refused(self.rig_missing("sampleRate"))
+    }
+    let ch = match stt_int(params, "channels", 1L, 1.0, 2.0) {
+      Some(c) => c
+      None => return refused(self.rig_missing("channels"))
+    }
+    let locale = match base_codec::json_get(params, "locale") {
+      None | Some(base_codec::Json::Null) => ""
+      Some(base_codec::Json::Str(l)) if l.length() <= 35 => l
+      _ => return refused(self.rig_missing("locale"))
+    }
+    let hints : Array[base_codec::Json] = []
+    match base_codec::json_get(params, "hints") {
+      None | Some(base_codec::Json::Null) => ()
+      Some(base_codec::Json::Arr(xs)) if xs.length() <= 64 => {
+        for x in xs {
+          match x {
+            base_codec::Json::Str(h) if h.length() <= 128 => hints.push(x)
+            _ => return refused(self.rig_missing("hints"))
+          }
+        }
+      }
+      _ => return refused(self.rig_missing("hints"))
+    }
+    (
+      "/plugins/stt/start",
+      base_codec::json_obj([
+        ("plugin", base_codec::json_str(pid)),
+        ("encoding", base_codec::json_str(enc)),
+        ("sampleRate", base_codec::json_int64(rate)),
+        ("channels", base_codec::json_int64(ch)),
+        ("locale", base_codec::json_str(locale)),
+        ("hints", base_codec::json_arr(hints)),
+      ]),
+    )
+  } else {
+    let session = match text("sessionId") {
+      Some(s) if stt_session_ok(s) => s
+      _ => return refused(self.rig_missing("sessionId"))
+    }
+    if name == "plugin.stt.audio" {
+      let seq = match stt_int(params, "seq", -1L, 0.0, 9007199254740991.0) {
+        Some(k) if k >= 0L => k
+        _ => return refused(self.rig_missing("seq"))
+      }
+      let ms = match base_codec::json_get(params, "durationMs") {
+        Some(base_codec::Json::Num(n, _)) if n >= 0.0 && n <= 600000.0 && n.floor() == n => n.to_int64()
+        _ => return refused(self.rig_missing("durationMs"))
+      }
+      let audio = match text("audioBase64") {
+        Some(a) => a
+        None => return refused(self.rig_missing("audioBase64"))
+      }
+      (
+        "/plugins/stt/audio",
+        base_codec::json_obj([("sessionId", base_codec::json_str(session)), ("seq", base_codec::json_int64(seq)), ("audioBase64", base_codec::json_str(audio)), ("durationMs", base_codec::json_int64(ms))]),
+      )
+    } else {
+      let reason = match text("reason") {
+        Some(r) if r == "commit" || r == "cancel" => r
+        _ => return refused(self.rig_missing("reason"))
+      }
+      let fields = [("sessionId", base_codec::json_str(session)), ("reason", base_codec::json_str(reason))]
+      match base_codec::json_get(params, "mimeType") {
+        None | Some(base_codec::Json::Null) => ()
+        Some(base_codec::Json::Str(m)) => if m.length() > 0 { fields.push(("mimeType", base_codec::json_str(m))) }
+        _ => return refused(self.rig_missing("mimeType"))
+      }
+      ("/plugins/stt/end", base_codec::json_obj(fields))
+    }
+  }
+  let f = self.plugin_fence(ws)
+  match self.plugin_fence_err(f) {
+    Some(e) => return refused(e)
+    None => ()
+  }
+  let gen = self.auth.workspace_auth_gen(ws)
+  self.rig_call_k(st, "POST", path, body, "plugin-stt", fn(r : Result[base_codec::Json, (protocol::CoreError, Int)]) -> Unit {
+    match r {
+      Ok(said) =>
+      if name != "plugin.stt.start" {
+        self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([("ok", base_codec::json_bool(true))]), None))
+      } else {
+        let session = match base_codec::json_get(said, "sessionId") {
+          Some(base_codec::Json::Str(s)) => s
+          _ => ""
+        }
+        let mode = match base_codec::json_get(said, "mode") {
+          Some(base_codec::Json::Str(m)) if m == "stream" || m == "batch" => m
+          _ => ""
+        }
+        if session == "" || mode == "" || self.plugin_fence_err(f).is_some() || self.auth.workspace_auth_gen(ws) != gen {
+          self.reply_later(protocol::CoreEvent::Err(id, protocol::CoreError::{ code: "bad_response", message: i18n::tr(self.lang, "station.core.invalidReply") }))
+          return
+        }
+        self.plugins.stt.begun(ws, station, session, gen)
+        self.push_stt(stt_key(st, session))
+        self.reply_later(protocol::CoreEvent::Ok(id, base_codec::json_obj([("sessionId", base_codec::json_str(session)), ("mode", base_codec::json_str(mode))]), None))
+      }
+      Err((e, _)) => self.reply_later(protocol::CoreEvent::Err(id, e))
+    }
+  }, may=fn() -> Option[protocol::CoreError] { self.plugin_fence_err(f) })
+  None
+}

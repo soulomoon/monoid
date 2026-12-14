@@ -13,7 +13,8 @@ import { Effect } from "effect";
 import { Data, HEARD_FLUSH_MS, TRANSCRIPT_FLUSH_MS, dbName, type RowChange } from "../src/data.ts";
 import { CHUNK, importFormer } from "../src/db/import.ts";
 import { placesFor, sameTurns } from "../src/db/account.ts";
-import { VERSION, giveBackRoomStep } from "../src/db/schema.ts";
+import { outboxAsideKey } from "../src/db/docs.ts";
+import { MIGRATIONS, VERSION, trimRoomStep } from "../src/db/schema.ts";
 import { type Sql, type SqlRow, type SqlValue, SqlError } from "../src/host.ts";
 import { NodeSql } from "../src/hosts/node-sql.ts";
 import type { Topic } from "../src/protocol.ts";
@@ -22,6 +23,7 @@ import { Runner } from "../src/runtime.ts";
 import { FakeHost, flush } from "../src/testing.ts";
 import { run } from "./run.ts";
 import { work, workSince } from "../src/work.ts";
+import { VACUUM_FREE_OF } from "../src/db/schema.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
@@ -492,6 +494,46 @@ test("the_sessions_to_refresh_match_their_held_turns_including_unusual_values", 
   runner.shutdown();
 });
 
+// Asked for some keys, each is sought by the primary key, never by walking `session_listed` (every listed session of
+// the station in `ord`), which the planner chose without `ANALYZE`'s statistics; sessions alike in `ord` keep the whole
+// list's order.
+test("the_sessions_to_read_asked_by_key_are_sought_by_key_in_the_lists_order", async () => {
+  const host = new FakeHost();
+  const runner = new Runner(host.time.clock);
+  class Asked extends Counted {
+    asked: [string, readonly SqlValue[]][] = [];
+    override all(sql: string, params?: readonly SqlValue[]): SqlRow[] {
+      this.asked.push([sql, params ?? []]);
+      return super.all(sql, params);
+    }
+  }
+  const sql = new Asked(new NodeSql(new DatabaseSync(":memory:"), true));
+  host.openDbHook = () => sql;
+  const data = new Data(host, runner, { owner: () => "s1" });
+  await run(data.open(["s1"]));
+  const last = { kind: "chat", outcome: "done", startedAt: 7, endedAt: 8 };
+  for (let i = 0; i < 400; i++) {
+    const key = `k${String((i * 37) % 400).padStart(3, "0")}`;
+    sql.run("INSERT INTO session (station, key, listed, ord, summary, detail) VALUES (?, ?, 1, ?, ?, ?)", ["w/a", key, Math.floor(i / 4), JSON.stringify({ turns: 1, lastTurn: last }), i % 3 === 0 ? null : JSON.stringify({ turns: [last] })]);
+  }
+  sql.run("INSERT INTO session (station, key, listed, ord) VALUES ('w/b', 'k001', 1, 0), ('w/a', 'gone', 0, 0)");
+  const keys = ["k399", "k000", "k037", "k074", "k111", "k148", "k001", "gone", "nothing"];
+  const whole = data.sessionsToRead("w/a");
+  const want = whole.filter(([k]) => keys.includes(k));
+  assert.equal(want.length, 7);
+  for (const stats of [false, true]) {
+    if (stats) sql.exec("ANALYZE");
+    sql.asked = [];
+    assert.deepEqual(data.sessionsToRead("w/a", keys), want, `ANALYZE ${stats}`);
+    const [q, params] = sql.asked.find(([s]) => s.includes("FROM session s"))!;
+    const plan = sql.all(`EXPLAIN QUERY PLAN ${q}`, params).map((r) => String(r[3]));
+    assert.ok(plan.some((d) => /^SEARCH s USING (INDEX sqlite_autoindex_session_1|PRIMARY KEY) \(station=\? AND key=\?\)$/.test(d)), plan.join(" | "));
+    assert.ok(plan.every((d) => !d.includes("session_listed")), plan.join(" | "));
+    assert.deepEqual(data.sessionsToRead("w/a"), whole, `the whole list, ANALYZE ${stats}`);
+  }
+  runner.shutdown();
+});
+
 test("a_sessions_detail_says_its_summary_as_the_station_last_said_it_in_its_list_too", async () => {
   const { data, open, again, runner } = fresh();
   await open();
@@ -713,6 +755,7 @@ test("what_is_kept_of_each_chat_is_counted_and_forgotten", async () => {
   data.putItems("entry", "w/a", "8", [[1, { text: "other" }]]);
   data.keepFile("w/a", "k1", "a.png", "thumb", "image/png", "q".repeat(1000));
   await flush();
+  await run(data.logsCounted());
   const usage = data.cacheUsage().sort((a, b) => a.thread - b.thread);
   assert.deepEqual(usage.map((u) => [u.thread, u.view?.title ?? null, u.sessions]), [[7, "大视频", ["k1"]], [8, null, []]]);
   assert.ok(usage[0]!.bytes > 1150, "its entries, its session's transcript and what it shows small");
@@ -777,6 +820,7 @@ test("what_agents_said_is_kept_read_as_the_app_starts_anew_and_let_go_with_its_c
   assert.equal(data.mdStore("w/a", "t:8")!.has("1.a"), true, "by its text, whichever chat asks");
   assert.equal(data.mdStore("w/b", "t:7")!.has("1.a"), false, "a station's own");
   // Counted with the chat it was read for (an agent's, with its first chat): its entries' and its trees' characters.
+  await run(data.logsCounted());
   assert.deepEqual(data.cacheUsage().map((u) => [u.thread, u.bytes]).sort((a, b) => a[0]! - b[0]!), [[7, tree.length + 2], [8, '{"text":"other"}'.length + 2]]);
   // Kept as the app starts anew.
   await run(data.written);
@@ -869,6 +913,7 @@ test("what_was_said_is_found_by_its_words_as_its_entries_change", async () => {
   // A database from before (none of it) has it filled from the entries held when opened.
   db().exec("DROP TRIGGER said_put; DROP TRIGGER said_drop; DROP TABLE said;");
   const d = await again();
+  await run(d.maintained);
   assert.deepEqual(found(d, "说法"), ["w/b 10 4 新的说法"]);
   assert.deepEqual(found(d, "排查"), ["w/a 7 1 排查登录很慢"]);
   runner.shutdown();
@@ -1038,6 +1083,7 @@ test("past_its_room_agents_transcripts_least_recently_used_go_and_a_chats_messag
     await run(data.written);
   }
   await run(data.written);
+  await run(data.maintained);
   // The transcripts not shown went; every chat's messages stayed, and what was said in them is found.
   assert.deepEqual(sql.all("SELECT DISTINCT session FROM transcript"), [["k3"]]);
   assert.equal(data.evicted("transcript", "w/a", "k1"), true);
@@ -1114,10 +1160,12 @@ test("the_room_a_database_file_holds_and_no_longer_uses_is_given_back_to_the_dev
   for (let t = 1; t <= 40; t++) data.putItems("entry", "w/a", String(t), Array.from({ length: 50 }, (_, i) => [i + 1, { n: i + 1, kind: "message", text: `${t} 号对话第 ${i} 条 ${"排查登录很慢为什么".repeat(30)}`, at: 1 }]));
   await run(data.written);
   sql.exec("DROP TRIGGER said_index_put; DROP TABLE said_index");
+  // (and what else it kept, so that what is free is worth a rewrite: a quarter of the file, `vacuumWorth`)
+  sql.exec("CREATE TABLE said_kept (x); INSERT INTO said_kept SELECT zeroblob(4096) FROM said; DROP TABLE said_kept");
   sql.all("PRAGMA wal_checkpoint(TRUNCATE)");
   const before = onDisk();
   const freed = free();
-  assert.ok(freed > 256 * 1024, `${freed}`);
+  assert.ok(freed > 256 * 1024 && freed * VACUUM_FREE_OF >= Number(sql.all("PRAGMA page_count")[0]?.[0]) * Number(sql.all("PRAGMA page_size")[0]?.[0]), `${freed}`);
   const d = await again();
   // `open` does not block on vacuum/checkpoint: free pages remain until background reclamation runs.
   assert.ok(free() > 0, `expected free pages right after open, got ${free()}`);
@@ -1141,7 +1189,7 @@ test("the_room_a_database_file_holds_and_no_longer_uses_is_given_back_to_the_dev
   }
 });
 
-test("giveBackRoomStep_stops_without_checkpoint_if_freelist_does_not_shrink", () => {
+test("trimRoomStep_stops_without_checkpoint_if_freelist_does_not_shrink", () => {
   const seen: string[] = [];
   const stub: Sql = {
     exec(q) {
@@ -1158,7 +1206,8 @@ test("giveBackRoomStep_stops_without_checkpoint_if_freelist_does_not_shrink", ()
     },
     close() {},
   };
-  assert.equal(giveBackRoomStep(stub), false);
+  const ctx = { within: <T>(fn: () => T) => ({ done: fn() }), alone: (q: string) => (seen.push(q), { done: 0 }) };
+  assert.deepEqual(trimRoomStep(stub, 256, ctx), { more: false });
   assert.ok(seen.includes("PRAGMA incremental_vacuum(256)"));
   assert.ok(!seen.some((q) => q.includes("wal_checkpoint")), `should not checkpoint when no pages were freed: ${JSON.stringify(seen)}`);
 });
@@ -1185,7 +1234,7 @@ test("model_selection_survives_old_events_and_finishes_without_reverting", async
   const restart = await again();
   assert.deepEqual((restart.shown(topic) as J).profiles[0].models, ["a", "b", "c"]);
   data.set(topic, { profiles: [{ id: "p", models: ["a", "c"], named: ["a"] }] });
-  assert.deepEqual((data.shown(topic) as J).profiles[0].modelsSaving, ["b", "c"]);
+  assert.deepEqual((data.shown(topic) as J).profiles[0].modelsSaving, ["c"], "only the model whose change is not yet confirmed is marked");
   data.endModels("w/s", "p");
   assert.deepEqual((data.shown(topic) as J).profiles[0].models, ["a", "c"]);
   assert.equal((data.shown(topic) as J).profiles[0].modelsSaving, undefined);
@@ -1425,12 +1474,14 @@ test("what_agents_said_in_slack_is_read_as_their_transcripts_are_written_kept_pa
   // A core before it held the transcript only: the table is made and filled as the database opens.
   db().run("DROP TABLE slack_said", []);
   let d = await again();
+  await run(d.maintained);
   assert.deepEqual(d.slackSaid("w/a", "k1").map((s) => [s.i, s.failed]), [[1, true]]);
   // One whose table had no `refused` yet: it is added and the table filled again, so what it kept says which it was.
   db().run("DROP TABLE slack_said", []);
   db().run("CREATE TABLE slack_said (station TEXT NOT NULL, session TEXT NOT NULL, i INTEGER NOT NULL, k INTEGER NOT NULL, out INTEGER NOT NULL, call TEXT, user TEXT, who TEXT, at INTEGER NOT NULL, dest TEXT NOT NULL, text TEXT NOT NULL, failed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (station, session, i, k))", []);
   db().run("INSERT INTO slack_said VALUES ('w/a', 'k1', 1, 0, 1, 'c1', NULL, NULL, 2000, 'C0OPS/1.2', '**好了**', 1)", []);
   d = await again();
+  await run(d.maintained);
   assert.deepEqual(d.slackSaid("w/a", "k1").map((s) => [s.i, s.failed, s.refused]), [[1, true, true]]);
   // Its transcript cut before it: it goes.
   d.putItems("transcript", "w/a", "k1", [], 0);
@@ -1457,6 +1508,7 @@ test("what_agents_said_in_slack_is_read_as_their_transcripts_are_written_kept_pa
   db().reads = [];
   d = await again();
   assert.equal(db().reads.some((q) => /FROM transcript/i.test(q)), false, "agent_identity upgrade must not read transcript rows into JS");
+  await run(d.maintained);
   assert.deepEqual(d.slackSaid("w/a", "k1").map((s) => [s.i, s.agentIdentity]), [[1, opus], [2, null], [3, null], [4, null]]);
   assert.deepEqual(d.slackNames("w/a"), [["U_KEPT", "Kept"]], "slack_who stays untouched during agent_identity upgrade");
   runner.shutdown();
@@ -1670,18 +1722,21 @@ test("kept_eviction_backs_off_when_transcripts_that_may_not_go_exceed_cap", asyn
     data.putItems("transcript", "w/a", "pin", Array.from({ length: 40 }, (_, i) => [i, { text: `${i} ${big}` }] as [number, J]));
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.evicted("transcript", "w/a", "k1"), true, "initial pass evicts k1 and enters backoff");
     // 15 s later (within 10 min backoff), a newly written transcript is not immediately evicted.
     host.advance(15_000);
     data.putItems("transcript", "w/a", "k2", [[0, { text: "two" }]]);
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.evicted("transcript", "w/a", "k2"), false, "backoff prevents 10s thrashing loop");
     // Once the 10 min backoff expires, the next log write evicts k2.
     host.advance(10 * 60_000);
     data.putItems("transcript", "w/a", "k3", [[0, { text: "three" }]]);
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.evicted("transcript", "w/a", "k2"), true, "eviction resumes after backoff");
   } finally { runner.shutdown(); }
 });
@@ -1759,6 +1814,28 @@ test("closing_last_view_of_shown_transcript_clears_kept_backoff_for_next_write",
     await run(data.written);
     await flush();
     assert.equal(data.evicted("transcript", "w/a", "big"), true, "closing last view clears backoff and allows immediate eviction");
+  } finally { runner.shutdown(); }
+});
+
+test("overview projections preserve nulls, types and empty arrays across updates and invalid input", async () => {
+  const { open, db, runner } = fresh();
+  await open();
+  try {
+    const sql = db().inner;
+    const put = (json: string) => sql.run("INSERT INTO station(address,kind,json) VALUES ('w/a','overview',?) ON CONFLICT(address,kind) DO UPDATE SET json=excluded.json", [json]);
+    const parts = () => sql.all("SELECT row,chat,settings,json_type(connects,'$.profiled'),profiled FROM station_part JOIN station_part_profiles USING(address) WHERE address='w/a'");
+    put('{"disk":null,"drive":null,"features":null,"autoChats":null,"viewer":null,"counts":null,"profiles":[],"archiving":null}');
+    assert.deepEqual(parts(), [['{"viewer":null,"counts":null}', '{"disk":null,"features":null}', '{"archiving":null}', "false", '{"autoChats":null,"profiles":[]}']]);
+    for (const suffix of [', "shareAllowAuto":true', ', "shareAllowAuto":1', ', "shareAllowAuto":null', '']) {
+      const json = '{"profiles":[null]' + suffix + '}';
+      put(json);
+      assert.deepEqual(parts(), [["{}", "{}", "{}", "true", JSON.stringify(JSON.parse(json))]]);
+    }
+    put("broken");
+    assert.deepEqual(parts(), []);
+    assert.deepEqual(sql.all("SELECT address FROM station_part_profiles WHERE address='w/a'"), []);
+    put("{}");
+    assert.deepEqual(parts(), [["{}", "{}", "{}", "false", "{}"]]);
   } finally { runner.shutdown(); }
 });
 
@@ -1884,12 +1961,14 @@ test("transcriptOverBudget_flags_unshown_transcripts_while_those_that_may_not_go
     }
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.transcriptOverBudget("w/a", "bg"), false, "messages take no room of the transcripts'");
     host.advance(15_000);
     data.opened("transcript", "w/a", "pin", true);
     data.putItems("transcript", "w/a", "pin", Array.from({ length: 40 }, (_, i) => [i, { text: `${i} ${big}` }] as [number, J]));
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.transcriptOverBudget("w/a", "bg"), true, "unshown transcript flagged over budget");
     data.opened("transcript", "w/a", "bg", true);
     assert.equal(data.transcriptOverBudget("w/a", "bg"), false, "shown transcript never flagged over budget");
@@ -2094,6 +2173,7 @@ test("a_transcript_whose_slack_messages_a_chat_shows_is_not_left_for_want_of_roo
     data.putItems("transcript", "w/a", "pin", Array.from({ length: 40 }, (_, i) => [i, { text: `${i} ${"字".repeat(4000)}` }] as [number, J]));
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.transcriptOverBudget("w/a", "bg"), true);
     // A chat's page reads what its agent said in Slack, the agent's history not open.
     const stop = observe(() => void data.slackSaid("w/a", "bg"), () => {});
@@ -2127,6 +2207,7 @@ test("a_transcript_let_go_for_room_is_taken_again_while_a_page_reads_what_it_sai
     data.putItems("transcript", "w/a", "bg", Array.from({ length: 60 }, (_, i) => [i, { kind: "user", text: `${i} ${big}` }] as [number, J]));
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.evicted("transcript", "w/a", "bg"), true, "past its room, not shown: let go");
     const stop = observe(() => void data.slackSaid("w/a", "bg"), () => {});
     assert.equal(data.evicted("transcript", "w/a", "bg"), false, "read on a page: the sync takes its items again");
@@ -2135,6 +2216,7 @@ test("a_transcript_let_go_for_room_is_taken_again_while_a_page_reads_what_it_sai
     data.putItems("entry", "w/a", "1", [[1, { n: 1, kind: "message", text: "a", at: 1 }]]);
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.logNumbers("transcript", "w/a", "bg").length, 60, "nothing a page reads is let go");
     stop();
   } finally { runner.shutdown(); }
@@ -2166,6 +2248,7 @@ for (const [how, at] of [
       data.putLocal("outbox", "w/a", "1", { text: "x" });
       await run(data.written);
       await flush();
+      await run(data.maintained);
       assert.equal(fail, false, "the failure happened");
       assert.equal(String(db().all("SELECT json FROM station WHERE address = 'w/a' AND kind = 'overview'")[0]![0]), '{"name":"before"}');
       assert.equal(heard(), "abc.1", "not past the event that was lost");
@@ -2238,6 +2321,7 @@ test("room_is_made_past_fifty_transcripts_a_page_reads_and_room_again_is_not_tol
     data.putItems("transcript", "w/a", "zz-large", Array.from({ length: 120 }, (_, i) => [i, { kind: "user", text: `${i} ${"字".repeat(4000)}` }] as [number, J]));
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.logNumbers("transcript", "w/a", "zz-large").length, 0, "the one nothing reads is let go, though fifty before it are read");
     assert.equal(data.logNumbers("transcript", "w/a", "r00").length, 1);
     // Room owed in one account's database is not told as another's commits.
@@ -2250,6 +2334,7 @@ test("room_is_made_past_fifty_transcripts_a_page_reads_and_room_again_is_not_tol
     data.putItems("entry", "w/a", "1", [[2, { n: 2, kind: "message", text: "b", at: 2 }]]);
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.transcriptOverBudget("w/a", "bg"), true);
     // (its room made in a burst not committed yet, which may still be rolled back)
     data.db("s1")!.soon(60_000, () => data.putItems("transcript", "w/a", "pin", [], -1));
@@ -2292,6 +2377,84 @@ test("db_used_caches_pragma_reads_across_repeated_over_budget_checks_and_invalid
     assert.equal(capped.transcriptOverBudget("w/a", "bg-after"), false);
     const afterWritePragmas = counted.reads.slice(beforeWrite).filter((q) => q.startsWith("PRAGMA "));
     assert.deepEqual(afterWritePragmas, ["PRAGMA page_count", "PRAGMA freelist_count"]);
+  } finally { runner.shutdown(); }
+});
+
+test("job keys and missing agents stay in their own database, tied agents use ord then id", async () => {
+  const { data, open, runner } = fresh({ s1: ["w1"], s2: ["w2"] });
+  await open();
+  try {
+    const a = "w1/a", b = "w2/a", gone = "hidden/a";
+    const row = (id: string, title: string) => ({ id, session: id, title, thread: 1, lastActiveAt: 1000, mine: true, agents: [{ key: id }, { key: "helper" }] });
+    const queries: [string, string, string[][]][] = [];
+    for (const station of [a, b]) {
+      data.set(rows(station), [row("z", station), row("a", station)]);
+      const sql = (data.of(station) as J).sql;
+      const all = sql.all.bind(sql);
+      sql.all = (q: string, params: J) => {
+        if (q.includes("AS req_id") || q.includes("chat_agent AS a")) {
+          queries.push([station, q.includes("chat_agent") ? "agent" : "named", JSON.parse(params[0])]);
+        }
+        return all(q, params);
+      };
+    }
+    const batch = () => data.chatsOfJobs([[a, "z"], [a, "helper"], [a, "helper"], [b, "helper"], [b, "a"], [gone, "helper"]]);
+    const check = () => {
+      const found = batch();
+      assert.equal(found(a, "z")?.title, a);
+      assert.equal(found(b, "a")?.title, b);
+      assert.equal(found(gone, "helper"), undefined);
+      assert.equal(found(a, "helper")?.id, "z");
+      assert.equal(found(b, "helper")?.title, b);
+      const calls = queries.splice(0);
+      assert.equal(calls.length, 4);
+      for (const station of [a, b]) {
+        const named = station === a ? [[a, "z"], [a, "helper"]] : [[b, "helper"], [b, "a"]];
+        assert.deepEqual(calls.filter(([st]) => st === station), [
+          [station, "named", named], [station, "agent", [[station, "helper"]]],
+        ]);
+      }
+    };
+    check();
+    const stop = observe(check, (run) => run());
+    stop();
+    data.putChat(a, row("a", a), 0);
+    assert.equal(batch()(a, "helper")?.id, "a");
+  } finally { runner.shutdown(); }
+});
+
+test("job lookup removes a duplicate id hit only within the same request and archive side", async () => {
+  const { data, open, db, runner } = fresh();
+  await open();
+  try {
+    const st = "w/a";
+    const row = (id: string, session: string, title: string) => ({ id, session, title, thread: 1, lastActiveAt: 1000, mine: true });
+    data.set(rows(st), [row("alias", "same", "alias"), row("same", "same", "direct"), row("local", "other", "listed")]);
+    data.set({ topic: "archivedRows", station: st }, [row("same", "same", "old"), row("other", "other", "archived")]);
+    const sql = db();
+    const all = sql.all.bind(sql);
+    const hits: unknown[][] = [];
+    sql.all = (q, params) => {
+      const result = all(q, params);
+      if (q.includes("AS req_id") && q.includes("c.mine")) {
+        for (const r of result) {
+          assert.equal(r.length, 7);
+          hits.push([r[1], r[2], r[3]]);
+        }
+      }
+      return result;
+    };
+    const found = data.chatsOfJobs([[st, "same"], [st, "alias"], [st, "other"], [st, "local"], [st, "same"]]);
+    assert.deepEqual(hits.sort(), [
+      [0, "alias", "alias"], [0, "alias", "same"], [0, "same", "same"], [1, "same", "same"],
+      [0, "local", "local"], [0, "local", "other"], [1, "other", "other"],
+    ].sort());
+    for (const name of ["same", "alias", "other", "local"]) {
+      const f = found(st, name)!;
+      assert.deepEqual({ id: f.id, archived: f.archived, title: f.title }, data.chatTitled(st, name));
+    }
+    assert.equal(found(st, "same")!.title, "direct");
+    assert.equal(found(st, "other")!.title, "listed");
   } finally { runner.shutdown(); }
 });
 
@@ -2431,6 +2594,7 @@ test("the_room_is_the_transcripts_alone_messages_past_it_let_none_go_and_one_let
     for (let t = 1; t <= 8; t++) data.putItems("entry", "w/a", String(t), Array.from({ length: 10 }, (_, i) => [i + 1, { n: i + 1, kind: "message", text: `${t} ${big}`, at: i }] as [number, J]));
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.ok(data.db("s1")!.used() > 64 * 1024 * 3, "the database is past the room many times");
     assert.equal(data.evicted("transcript", "w/a", "small"), false, "messages take none of the transcripts' room");
     // Read a chat's messages (held in memory after), then a large transcript goes for room: they are not read again.
@@ -2439,6 +2603,7 @@ test("the_room_is_the_transcripts_alone_messages_past_it_let_none_go_and_one_let
     data.putItems("transcript", "w/a", "large", Array.from({ length: 20 }, (_, i) => [i, { text: `${i} ${big}` }] as [number, J]));
     await run(data.written);
     await flush();
+    await run(data.maintained);
     assert.equal(data.evicted("transcript", "w/a", "large"), true, "past its room by transcripts: let go");
     const reads = sql.reads.length;
     for (let t = 1; t <= 8; t++) assert.equal(data.logRange("entry", "w/a", String(t), 1, 10).size, 10);
@@ -2465,5 +2630,230 @@ test("letting_many_transcripts_go_counts_what_they_take_once_not_once_for_each",
     assert.ok(gone >= 30, `${gone} let go`);
     const sums = sql.reads.slice(from).filter((q) => /sum\(bytes\)/.test(q) && /log_bytes/.test(q)).length;
     assert.ok(sums <= 2, `${sums} sums of every transcript's count for ${gone} let go`);
+  } finally { runner.shutdown(); }
+});
+
+/// An account an older core wrote (the base schema alone, none of the tables, columns and triggers made at open), one
+/// of its chats' documents broken JSON, its queued message and draft beside it (`dirty_db_test.pion`'s twin).
+function olderWithBrokenChat(host: FakeHost, sub: string): void {
+  const sql = new NodeSql(new DatabaseSync(":memory:"), true);
+  host.sqls.set(dbName(sub), sql);
+  sql.exec(MIGRATIONS[0]!);
+  sql.exec(`PRAGMA user_version = ${VERSION}`);
+  for (let i = 0; i < 4; i++) {
+    const doc = i === 3 ? "{" : JSON.stringify({ id: `c-${i}`, session: `k-${i}`, thread: 100 + i, title: `Chat ${i}`, lastActiveAt: 2000 + i * 10 });
+    sql.run("INSERT INTO chat (station, id, archived, ord, thread, session, last_active, unread, json) VALUES (?, ?, 0, ?, ?, ?, ?, 0, ?)",
+      ["w/a", `c-${i}`, i, 100 + i, `k-${i}`, 2000 + i * 10, doc]);
+  }
+  sql.run("INSERT INTO outbox (station, thread, json) VALUES (?, ?, ?)", ["w/a", 101, JSON.stringify([{ id: "out-1", text: "queued while away" }])]);
+  sql.run("INSERT INTO outbox (station, thread, json) VALUES (?, ?, ?)", ["w/a", 102, "{"]);
+  sql.run("INSERT INTO draft (station, chat, json) VALUES (?, ?, ?)", ["w/a", "c-2", JSON.stringify({ text: "half written" })]);
+  // (an unreadable outbox row's text set aside before: `docs.ts` `#outboxAside`)
+  sql.run("INSERT INTO meta (key, value) VALUES (?, ?)", [outboxAsideKey("w/a", 103, "{"), "{"]);
+}
+
+test("an_account_whose_chat_document_is_broken_json_is_made_again_with_what_was_done_here_never_locked_out", async () => {
+  const host = new FakeHost();
+  const runner = new Runner(host.time.clock);
+  olderWithBrokenChat(host, "s1");
+  const before = host.sqls.get(dbName("s1"));
+  const data = new Data(host, runner, { owner: () => "s1" });
+  await run(data.open(["s1"]));
+  assert.deepEqual([...data.notes.values()], [], "the account opens on its file, not in memory this run");
+  assert.notEqual(host.sqls.get(dbName("s1")), before, "made again, as a damaged one is");
+  assert.deepEqual(host.reported.map((e) => e.name), ["LocalDbMadeAgain"]);
+  assert.match(host.reported[0]!.message, /malformed JSON/);
+  // What was done here is kept as it was, the unreadable outbox row's text too; the chats come again from the station.
+  assert.deepEqual(host.rows(dbName("s1"), "SELECT thread, json FROM outbox ORDER BY thread"),
+    [[101, JSON.stringify([{ id: "out-1", text: "queued while away" }])], [102, "{"]]);
+  assert.deepEqual(data.locals("outbox").map(([, k, v]) => [k, Array.isArray(v)]), [["101", true], ["102", false]], "the unreadable row is not read as messages");
+  assert.deepEqual(host.rows(dbName("s1"), "SELECT json FROM draft"), [[JSON.stringify({ text: "half written" })]]);
+  assert.deepEqual(host.rows(dbName("s1"), "SELECT count(*) FROM chat"), [[0]]);
+  assert.deepEqual(host.rows(dbName("s1"), "SELECT key, value FROM meta WHERE key LIKE 'outbox-aside:%'"), [[outboxAsideKey("w/a", 103, "{"), "{"]], "what was set aside is kept too");
+  runner.shutdown();
+});
+
+test("an_outbox_row_that_cannot_be_read_is_set_aside_whole_never_written_over_by_the_next_message", async () => {
+  for (const raw of ["{", JSON.stringify({ id: "out-0", text: "a lone object no core writes" })]) {
+    const host = new FakeHost();
+    const runner = new Runner(host.time.clock);
+    const data = new Data(host, runner, { owner: () => "s1" });
+    await run(data.open(["s1"]));
+    host.sqls.get(dbName("s1"))!.run("INSERT INTO outbox (station, thread, json) VALUES (?, ?, ?)", ["w/a", 102, raw]);
+    assert.deepEqual(data.locals("outbox").map(([, k, v]) => [k, v === undefined || !Array.isArray(v)]), [["102", true]], "read as no list, never thrown");
+    data.putLocal("outbox", "w/a", "102", [{ id: "out-2", text: "sent after it" }]);
+    await run(data.written);
+    assert.deepEqual(host.rows(dbName("s1"), "SELECT json FROM outbox WHERE thread = 102"), [[JSON.stringify([{ id: "out-2", text: "sent after it" }])]]);
+    assert.deepEqual(host.rows(dbName("s1"), "SELECT key, value FROM meta WHERE key LIKE 'outbox-aside:%'"), [[outboxAsideKey("w/a", 102, raw), raw]], "the unreadable text kept whole beside it");
+    // (its last message confirmed: the row deleted, what was set aside stays)
+    data.putLocal("outbox", "w/a", "102", undefined);
+    await run(data.written);
+    assert.equal(host.rows(dbName("s1"), "SELECT key FROM meta WHERE key LIKE 'outbox-aside:%'").length, 1);
+    runner.shutdown();
+  }
+});
+
+test("an_outbox_aside_key_is_the_pion_cores", () => {
+  // (`dirty_db_test.pion` holds the same two)
+  assert.equal(outboxAsideKey("w/a", 102, "{"), "outbox-aside:w/a:102:021fb596db81e6d0");
+  assert.equal(outboxAsideKey("ws/st", 7, "中文"), "outbox-aside:ws/st:7:72726d8818f69306");
+});
+
+test("a_patch_of_a_station's_readings_alone_writes_and_reads_nothing_and_shows_them_over_the_overview_kept", async () => {
+  const readings = (cpu: number, freeGb: number, formerly: string[] = []) => ({
+    machine: { cpu, memory: cpu * 3 },
+    disk: { freeBytes: freeGb * 1024 ** 3, totalBytes: 1000 * 1024 ** 3 },
+    processes: [{ name: "node", rssMb: cpu * 7 }],
+    copies: { to: cpu, formerly },
+  });
+  for (const size of [50, 500]) {
+    const { data, open, db, told, runner } = fresh();
+    await open();
+    try {
+      const notes = Array.from({ length: size }, (_, i) => `note ${i} of what a station says of itself, long enough to weigh`);
+      data.set(overview("w/a"), { id: "a", name: "Station A", notes, ...readings(1, 500) });
+      await run(data.written);
+      const kept = () => JSON.parse(String(db().all("SELECT json FROM station WHERE address = 'w/a' AND kind = 'overview'")[0]![0]));
+      const before = db().statements.length;
+      const reads = db().reads.length;
+      told.length = 0;
+      assert.equal(data.patchOverview("w/a", readings(2, 501), null), true);
+      assert.equal(data.patchOverview("w/a", readings(3, 502), null), true);
+      await run(data.written);
+      assert.equal(db().statements.length, before, "nothing written");
+      assert.equal(db().reads.length, reads, "nothing read: the overview kept is in memory");
+      assert.ok(told.some((t) => t.topic === "overview" && t.station === "w/a"), "its overview told");
+      assert.ok(!told.some((t) => t.topic.startsWith("$overview-")), "nothing made of the overview kept told");
+      assert.deepEqual((data.get(overview("w/a")) as J).machine, { cpu: 3, memory: 9 }, "shown: the latest");
+      assert.deepEqual(kept().machine, { cpu: 1, memory: 3 }, "kept: the readings of its last write");
+      for (const k of ["machine", "disk", "processes", "copies"]) assert.ok(k in kept(), `an older core reads ${k} of what is kept`);
+      // (anything else: written whole with the readings it says now)
+      assert.equal(data.patchOverview("w/a", { ...readings(4, 502), name: "Station A, renamed" }, null), true);
+      await run(data.written);
+      assert.deepEqual(kept().machine, { cpu: 4, memory: 12 });
+      assert.equal(kept().name, "Station A, renamed");
+      // (a disk across its step, 50 GiB of 1000 under a tenth, is written; within it, not)
+      const w1 = db().writes().length;
+      data.patchOverview("w/a", readings(4, 50), null);
+      await run(data.written);
+      assert.ok(db().writes().length > w1, "a disk across its step is written");
+      const w2 = db().writes().length;
+      data.patchOverview("w/a", readings(4, 51), null);
+      await run(data.written);
+      assert.equal(db().writes().length, w2, "a disk within its step is not written");
+      // (the stations a copy took the place of)
+      data.patchOverview("w/a", readings(4, 51, ["w/old"]), null);
+      await run(data.written);
+      assert.deepEqual(kept().copies.formerly, ["w/old"]);
+    } finally { runner.shutdown(); }
+  }
+});
+
+test("a_reading_the_overview_kept_never_had_taken_off_again_is_not_shown", async () => {
+  const { data, open, db, runner } = fresh();
+  await open();
+  try {
+    data.set(overview("w/a"), { id: "a", name: "Station A", machine: { cpu: 1 } });
+    await run(data.written);
+    const writes = db().writes().length;
+    data.patchOverview("w/a", { machine: { cpu: 2 }, copies: { to: 1 } }, null);
+    assert.deepEqual((data.get(overview("w/a")) as J).copies, { to: 1 }, "shown: its copies");
+    data.patchOverview("w/a", null, ["copies"]);
+    await run(data.written);
+    assert.equal("copies" in (data.get(overview("w/a")) as J), false, "taken off: not shown");
+    assert.deepEqual((data.get(overview("w/a")) as J).machine, { cpu: 2 });
+    assert.deepEqual(db().writes().slice(writes).filter((w) => /station/.test(w)), [], "nothing written of the station");
+  } finally { runner.shutdown(); }
+});
+
+test("cold chat lists keep the actual parts by account, with misses, rollback and a station removed", async () => {
+  const { data, db, open, again, runner } = fresh({ s1: ["w1"], s2: ["w2"] });
+  await open();
+  const a = "w1/a", b = "w1/b", missing = "w1/missing", c = "w2/a", d = "w2/b";
+  const stations = [a, b, a, missing, c, d, "other/x"];
+  const doc = (running: number) => ({ counts: { running }, slackUsers: ["one", "two"] });
+  try {
+    for (const st of [a, b, c, d]) {
+      data.set(rows(st), []);
+      data.set(overview(st), doc(4));
+    }
+    data.set(overview(missing), doc(5));
+    await run(data.written);
+    const cold = await again();
+    db().run("DELETE FROM station_part WHERE address = ?", [b]);
+    const text = db().all("SELECT part FROM station_part WHERE address = ?", [a])[0]![0] as string;
+    const reads: string[] = [];
+    for (const account of ["s1", "s2"]) {
+      const sql = db(account);
+      const all = sql.all.bind(sql);
+      sql.all = (q, params) => {
+        if (q.includes("SELECT p.part FROM list")) reads.push(String(params![0]));
+        return all(q, params);
+      };
+    }
+    const before = { ...work };
+    for (const st of stations) cold.listed(st, "chats", true);
+    assert.deepEqual(reads, [a, b, missing, c, d]);
+    assert.equal(workSince(before).overviewParts, 3);
+    assert.equal(workSince(before).overviewPartChars, text.length * 3);
+    assert.equal(cold.listed(missing, "chats"), false);
+    assert.equal(cold.listed(b, "chats"), true);
+    const part = cold.overviewPart(a);
+    assert.deepEqual(part, JSON.parse(text));
+    assert.ok(Object.isFrozen(part));
+    assert.deepEqual(cold.overviewPart(b), part);
+    assert.equal((cold.overviewPart(missing) as J).running, 5);
+    const count = db().reads.length;
+    for (const st of stations) cold.listed(st, "chats", true);
+    assert.equal(cold.overviewPart(a), part);
+    assert.equal(db().reads.length, count);
+    cold.set(overview(a), doc(6));
+    assert.equal((cold.overviewPart(a) as J).running, 6);
+    assert.equal((cold.overviewPart(b) as J).running, 4);
+    await run(cold.written);
+    db().failing = (q) => {
+      if (q !== "COMMIT") return null;
+      db().failing = null;
+      return new SqlError("database or disk is full", "full");
+    };
+    cold.set(overview(a), doc(9));
+    assert.equal((cold.overviewPart(a) as J).running, 9);
+    await flush();
+    cold.listed(a, "chats", true);
+    assert.equal((cold.overviewPart(a) as J).running, 6);
+    cold.retain((st) => st !== a, null);
+    await run(cold.written);
+    assert.equal(cold.listed(a, "chats"), false);
+    assert.equal(cold.overviewPart(a), undefined);
+    assert.equal(cold.listed(b, "chats"), true);
+  } finally { runner.shutdown(); }
+});
+
+
+test("cold chat lists join only two cold keys, retry errors and keep listed reactive", async () => {
+  const { data, open, db, runner } = fresh();
+  await open();
+  try {
+    const a = "w/a", b = "w/b", c = "w/c";
+    const sql = db();
+    const all = sql.all.bind(sql);
+    let calls = 0;
+    sql.all = (q, params) => {
+      if (q.includes("SELECT p.part FROM list") && ++calls === 1) throw new Error("read failed");
+      return all(q, params);
+    };
+    data.listed(a, "chats");
+    data.overviewPart(b);
+    assert.equal(data.listed(a, "chats", true), false);
+    assert.equal(data.listed(b, "chats", true), false);
+    assert.equal(calls, 0);
+    assert.throws(() => data.listed(c, "chats", true), /read failed/);
+    const history: boolean[] = [];
+    const stop = observe(() => { history.push(data.listed(c, "chats", true)); }, (run) => run());
+    data.set(rows(c), []);
+    await run(data.written);
+    stop();
+    assert.deepEqual(history, [false, true]);
+    assert.equal(calls, 2);
   } finally { runner.shutdown(); }
 });

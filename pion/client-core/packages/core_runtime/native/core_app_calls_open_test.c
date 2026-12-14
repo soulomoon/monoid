@@ -2,7 +2,7 @@
 // (`in_open`: its end said, the open still writing its id and freeing it, never the end) answered with its id, a
 // listen.next of it `{"end":true}`; one refused as it ends freed once; pion_core_listen_close_all asking each listener
 // once however many there are, one whose end comes later not asked again.
-// cc -Wall -Wextra -Werror -I<client/hermes-host> core_app_calls_open_test.c -lpthread [-ldl]
+// cc -Wall -Wextra -Werror -I<pion/client-core/packages/core_abi/native> core_app_calls_open_test.c -lpthread [-ldl]
 // (add -fsanitize=address,undefined or -fsanitize=thread)
 #define PION_CORE_IN_PION_APP 1
 #include "core_secure_posix.c"

@@ -8,28 +8,52 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { SERVED_STEADY_MS, Served, type ServingProcess } from "../src/mesh/served.ts";
+import {
+  FRONT_ROUTES,
+  SERVED_ROUTES,
+  SERVED_CONFIRM_MS,
+  SERVED_KILL_MS,
+  SERVED_PROBE_EVERY_MS,
+  SERVED_STEADY_MS,
+  Served,
+  type ProbeSocket,
+  type ServingProcess,
+  probeUnixServe,
+} from "../src/mesh/served.ts";
 
 /// A program as the test plays it: what it is told, and what it says.
 class Program extends EventEmitter implements ServingProcess {
   told: any[] = [];
   readonly path: string;
+  ignoreTerminate = false;
+  killed = false;
   constructor(args: string[]) {
     super();
     this.path = args[args.indexOf("--serve") + 1]!;
   }
   postMessage(m: unknown) { this.told.push(m); }
-  async terminate() { this.emit("exit", 0); return 0; }
+  async terminate() {
+    if (this.ignoreTerminate) {
+      return await new Promise<number>((resolve) => this.once("exit", (code) => resolve(code)));
+    }
+    this.emit("exit", 0);
+    return 0;
+  }
+  kill() {
+    this.killed = true;
+    this.emit("exit", 137);
+  }
   say(m: unknown) { this.emit("message", m); }
   /// It listens, as the program says once it does.
-  listen() { this.say({ listening: this.path }); }
+  listen(ack = true) { this.say(ack ? { listening: this.path, ack: true } : { listening: this.path }); }
 }
 
-function served() {
+function served(probe?: (path: string, ack: boolean, timeoutMs: number) => Promise<boolean>) {
   const programs: Program[] = [];
   let now = 1_000_000;
-  const due: { at: number; f: () => void }[] = [];
+  const due: { at: number; f: () => void; cancelled: boolean }[] = [];
   const routes: string[][] = [];
+  const acks: boolean[] = [];
   const settled: { by: string; answer: unknown }[] = [];
   const s = new Served("stillfail-pion", mkdtempSync(join(tmpdir(), "served-")), async () => ({ status: 200, headers: {}, body: Buffer.alloc(0) }), () => {}, undefined, {
     spawn: (_binary, args) => {
@@ -39,11 +63,16 @@ function served() {
     },
     now: () => now,
     after: (ms, f) => {
-      due.push({ at: now + ms, f });
-      return () => {};
+      const entry = { at: now + ms, f, cancelled: false };
+      due.push(entry);
+      return () => { entry.cancelled = true; };
     },
+    probe,
   });
-  s.onRoutes = (paths) => void routes.push(paths);
+  s.onRoutes = (paths, ack) => {
+    routes.push(paths);
+    acks.push(ack);
+  };
   let claims = 0;
   s.says = {
     claim: async (_viewer, path) => {
@@ -55,17 +84,31 @@ function served() {
   const pass = (ms: number) => {
     now += ms;
     for (const d of due.splice(0).sort((a, b) => a.at - b.at)) {
+      if (d.cancelled) continue;
       if (d.at <= now) d.f();
       else due.push(d);
     }
   };
-  return { s, programs, routes, settled, pass };
+  return { s, programs, routes, acks, settled, pass };
 }
 
 /// Turns of the loop for what was set going to come back.
 const turns = async () => {
   for (let i = 0; i < 5; i++) await new Promise<void>((r) => setImmediate(r));
 };
+
+test("the front leaves chat writes with Admin except for reader claims and read progress", () => {
+  const viaAdmin = [
+    "PUT /admin/api/threads/*/hidden", "PUT /admin/api/threads/*/muted", "PUT /admin/api/threads/*/keep", "DELETE /admin/api/threads/*/keep",
+    "PUT /admin/api/sessions/*/pin", "DELETE /admin/api/sessions/*/pin", "POST /admin/api/sessions/*/title",
+    "PUT /admin/api/threads/*/title", "PUT /admin/api/threads/*/dismissed",
+  ];
+  assert.deepEqual([...FRONT_ROUTES, ...viaAdmin].sort(), [...SERVED_ROUTES].sort());
+  assert.deepEqual(FRONT_ROUTES.filter((r) => !r.startsWith("GET ")), [
+    "POST /admin/api/changed/chats", "POST /admin/api/changed/shared", "POST /admin/api/changed/sessions", "POST /admin/api/changed/threads",
+    "PUT /admin/api/threads/*/read", "POST /admin/api/threads/*/messages",
+  ]);
+});
 
 test("two programs each claim their message 0: each is settled by its own, and those of one that ends with nothing", async () => {
   const { s, programs, settled } = served();
@@ -91,6 +134,33 @@ test("two programs each claim their message 0: each is settled by its own, and t
   await s.close();
 });
 
+test("a failed notification cannot lose a committed claim or repeat it, including an older program's", async () => {
+  const { s, programs, settled } = served();
+  const started = s.start();
+  for (const p of programs) p.listen();
+  await started;
+  s.viewer(7, { email: "lin@example.com" });
+  const p = programs[0]!;
+  const notified: unknown[] = [];
+  s.says!.said = (_thread, _n, _text, _row, targets) => {
+    notified.push(targets);
+    throw new Error("database is locked");
+  };
+  for (const n of [0, 1]) {
+    p.say({ claim: n, conn: 7, path: "/chat", ...(n ? { enqueue: true, candidate: "<@A> -STOP" } : {}) });
+    await turns();
+    assert.deepEqual(p.told.find((m) => m.claimed === n), { claimed: n, ts: "/chat#" + n, ...(n ? { command: true } : {}) });
+    const message = { thread: 8, n, text: "<@A> -STOP", row: {}, ...(n ? { targets: [] } : {}) };
+    const reply = { said: message, of: n, answer: { status: 200, headers: {}, text: "saved" } };
+    p.say(reply);
+    p.say(reply);
+    assert.deepEqual(settled[n], { by: "/chat#" + n, answer: { status: 200, headers: {}, body: Buffer.from("saved") } });
+  }
+  await s.close();
+  assert.deepEqual(notified, [undefined, []]);
+  assert.equal(settled.length, 2);
+});
+
 test("a claim answered after its program ended is let go at once", async () => {
   const { s, programs, settled } = served();
   const started = s.start();
@@ -105,7 +175,7 @@ test("a claim answered after its program ended is let go at once", async () => {
   await s.close();
 });
 
-test("a program that ends after running a while is off the routes at once, started again at once, and on them once it listens", async () => {
+test("a program that ends after running a while is off the routes at once, started again on a fresh socket path, and on them once it listens", async () => {
   const { s, programs, routes, pass } = served();
   const started = s.start();
   for (const p of programs) p.listen();
@@ -115,13 +185,13 @@ test("a program that ends after running a while is off the routes at once, start
   programs[0]!.emit("exit", 1);
   assert.deepEqual(routes, [[paths[1]]]);
   assert.equal(programs.length, 3, "started again with no wait");
-  assert.equal(programs[2]!.path, paths[0], "on the socket its connections' streams go to");
+  assert.notEqual(programs[2]!.path, paths[0], "fresh generation socket path avoids races with the exited worker");
   programs[2]!.listen();
-  assert.deepEqual(routes, [[paths[1]], paths]);
+  assert.deepEqual(routes, [[paths[1]], [programs[2]!.path, paths[1]]]);
   await s.close();
 });
 
-test("a program that ends as it starts is started again a second later, and its routes come back as it listens", async () => {
+test("a program that ends as it starts backs off exponentially, and its routes come back as it listens", async () => {
   const { s, programs, routes, pass } = served();
   const started = s.start();
   for (const p of programs) p.listen();
@@ -134,11 +204,18 @@ test("a program that ends as it starts is started again a second later, and its 
   assert.equal(programs.length, 2);
   pass(1);
   assert.equal(programs.length, 3);
-  // both gone a moment: no route left, every request this process's
+  // both gone a moment: no route left, every request this process's (slot 0 ran >= SERVED_STEADY_MS so it restarts immediately as programs[3])
   programs[0]!.emit("exit", 1);
   assert.deepEqual(routes.at(-1), []);
+  assert.equal(programs.length, 4);
   programs[2]!.listen();
-  assert.deepEqual(routes.at(-1), [paths[1]]);
+  assert.deepEqual(routes.at(-1), [programs[2]!.path]);
+  // a second rapid exit in slot 1 doubles backoff to 2000 ms
+  programs[2]!.emit("exit", 1);
+  pass(1999);
+  assert.equal(programs.length, 4);
+  pass(1);
+  assert.equal(programs.length, 5);
   await s.close();
 });
 
@@ -238,4 +315,181 @@ test("relayed stream pieces coalesce interleaved identical texts across distinct
     { done: 10 },
   ]);
   await s.close();
+});
+
+test("watchdog quarantines on first probe miss, restores on recovery without restart, and kills+replaces after second miss (with SIGKILL escalation)", async () => {
+  const results = new Map<string, boolean>();
+  const { s, programs, routes, acks, pass } = served(async (path) => results.get(path) ?? true);
+  const started = s.start();
+  programs[0]!.listen(true);
+  programs[1]!.listen(true);
+  const paths = await started;
+  assert.equal(s.routesAck(), true);
+
+  // First heartbeat passes for both (marks healthyProbes > 0)
+  pass(SERVED_PROBE_EVERY_MS);
+  await turns();
+  assert.deepEqual(routes, []);
+
+  // Worker 0 misses one probe (transient slow read): quarantined off routes, NOT killed yet
+  results.set(paths[0]!, false);
+  pass(SERVED_PROBE_EVERY_MS);
+  await turns();
+  assert.deepEqual(routes, [[paths[1]]]);
+  assert.deepEqual(acks, [true]);
+  assert.equal(programs.length, 2);
+
+  // Worker 0 recovers on confirmation probe: restored to routes with zero restart
+  results.set(paths[0]!, true);
+  pass(SERVED_CONFIRM_MS);
+  await turns();
+  assert.deepEqual(routes.at(-1), paths);
+  assert.equal(programs.length, 2);
+
+  // Now worker 0 permanently wedges AND ignores SIGTERM
+  programs[0]!.ignoreTerminate = true;
+  results.set(paths[0]!, false);
+  pass(SERVED_PROBE_EVERY_MS);
+  await turns();
+  assert.deepEqual(routes.at(-1), [paths[1]], "strike 1 takes wedged worker off routes");
+  assert.equal(programs.length, 2);
+
+  // Strike 2 confirms wedge -> terminate() called, ignores SIGTERM -> SIGKILL after SERVED_KILL_MS -> replaced on new path
+  pass(SERVED_CONFIRM_MS);
+  await turns();
+  assert.equal(programs[0]!.killed, false, "not SIGKILLed before grace period");
+  pass(SERVED_KILL_MS);
+  await turns();
+  assert.equal(programs[0]!.killed, true, "escalated to SIGKILL after grace period");
+  assert.equal(programs.length, 3, "replacement spawned immediately after steady worker wedged");
+  assert.notEqual(programs[2]!.path, paths[0]);
+  programs[2]!.listen(true);
+  assert.deepEqual(routes.at(-1), [programs[2]!.path, paths[1]]);
+  await s.close();
+});
+
+test("routesAck is true only when every live worker announces ack: true", async () => {
+  const { s, programs, acks } = served();
+  const started = s.start();
+  programs[0]!.listen(true);
+  programs[1]!.listen(false);
+  await started;
+  assert.equal(s.routesAck(), false);
+  programs[1]!.emit("exit", 1);
+  assert.equal(acks.at(-1), true, "only the ack-capable worker remains live");
+  await s.close();
+});
+
+class FakeProbeSocket extends EventEmitter implements ProbeSocket {
+  written: Buffer[] = [];
+  ended: Buffer[] = [];
+  resumed = false;
+  destroyed = false;
+  write(chunk: Buffer): boolean {
+    this.written.push(chunk);
+    return true;
+  }
+  end(chunk?: Buffer): this {
+    if (chunk) this.ended.push(chunk);
+    return this;
+  }
+  resume(): this {
+    this.resumed = true;
+    return this;
+  }
+  destroy(): this {
+    this.destroyed = true;
+    return this;
+  }
+}
+
+test("probeUnixServe speaks kind-5 ack and legacy PIPE_END frames and fails deterministically on timeout or error", async () => {
+  const timers: { ms: number; f: () => void; cancelled: boolean }[] = [];
+  const after = (ms: number, f: () => void) => {
+    const entry = { ms, f, cancelled: false };
+    timers.push(entry);
+    return () => {
+      entry.cancelled = true;
+    };
+  };
+
+  // 1. Ack-capable worker: writes 25-byte kind=5 probe, succeeds when split 4-byte PIPE_ACK arrives.
+  const ackSock = new FakeProbeSocket();
+  const ackP = probeUnixServe("/fake/ack.sock", true, 5_000, after, () => ackSock);
+  ackSock.emit("connect");
+  assert.equal(ackSock.written.length, 1);
+  assert.equal(ackSock.written[0]!.length, 25);
+  assert.equal(ackSock.written[0]![16], 5);
+  ackSock.emit("data", Buffer.from([0xff, 0xff]));
+  ackSock.emit("data", Buffer.from([0xff, 0xfc]));
+  assert.equal(await ackP, true);
+  assert.equal(ackSock.destroyed, true);
+  assert.equal(timers.at(-1)!.cancelled, true);
+
+  // 2. Ack-capable worker returning wrong tag fails immediately.
+  const badAckSock = new FakeProbeSocket();
+  const badAckP = probeUnixServe("/fake/bad-ack.sock", true, 5_000, after, () => badAckSock);
+  badAckSock.emit("connect");
+  badAckSock.emit("data", Buffer.from([0xff, 0xff, 0xff, 0xfd]));
+  assert.equal(await badAckP, false);
+  assert.equal(badAckSock.destroyed, true);
+
+  // 3. Ack-capable worker closing without PIPE_ACK fails.
+  const closedAckSock = new FakeProbeSocket();
+  const closedAckP = probeUnixServe("/fake/closed-ack.sock", true, 5_000, after, () => closedAckSock);
+  closedAckSock.emit("connect");
+  closedAckSock.emit("close", false);
+  assert.equal(await closedAckP, false);
+
+  // 4. Legacy worker: sends 29-byte kind=0 + PIPE_END via end(), succeeds on clean end.
+  const legacySock = new FakeProbeSocket();
+  const legacyP = probeUnixServe("/fake/legacy.sock", false, 5_000, after, () => legacySock);
+  legacySock.emit("connect");
+  assert.equal(legacySock.resumed, true);
+  assert.equal(legacySock.ended.length, 1);
+  assert.equal(legacySock.ended[0]!.length, 29);
+  assert.equal(legacySock.ended[0]!.readUInt32BE(25), 0xffff_fffe);
+  legacySock.emit("end");
+  assert.equal(await legacyP, true);
+  assert.equal(legacySock.destroyed, true);
+  assert.equal(timers.at(-1)!.cancelled, true);
+
+  // 5. Wedged worker (connects into backlog, never replies): deterministic fake deadline expires -> false.
+  for (const ack of [true, false]) {
+    const wedgedSock = new FakeProbeSocket();
+    const wedgedP = probeUnixServe("/fake/wedged.sock", ack, 5_000, after, () => wedgedSock);
+    wedgedSock.emit("connect");
+    const t = timers.at(-1)!;
+    assert.equal(t.ms, 5_000);
+    assert.equal(t.cancelled, false);
+    t.f();
+    assert.equal(await wedgedP, false);
+    assert.equal(wedgedSock.destroyed, true);
+  }
+
+  // 6. Missing socket (connect error) fails immediately and cancels timer.
+  const errSock = new FakeProbeSocket();
+  const errP = probeUnixServe("/fake/missing.sock", true, 5_000, after, () => errSock);
+  errSock.emit("error", new Error("ENOENT"));
+  assert.equal(await errP, false);
+  assert.equal(errSock.destroyed, true);
+  assert.equal(timers.at(-1)!.cancelled, true);
+});
+
+test("a read a program took long on is logged as the readers' slow reads are, its mode `serve`", async () => {
+  const { log } = await import("../src/ops/log.ts");
+  const warned: { at: string; message: string; fields?: Record<string, unknown> }[] = [];
+  const warn = log.warn;
+  log.warn = (at, message, fields) => { warned.push({ at, message, fields }); };
+  try {
+    const { s, programs } = served();
+    const started = s.start();
+    for (const p of programs) p.listen();
+    await started;
+    const slow = { op: "threads", ms: 250, cpuMs: 40, waitedMs: 2500, sql: "abc 900st×1 250ms SELECT 1" };
+    programs[0]!.say({ slow });
+    assert.deepEqual(warned.filter((w) => w.message === "a read went slowly"), [{ at: "readers", message: "a read went slowly", fields: { mode: "serve", ...slow } }]);
+  } finally {
+    log.warn = warn;
+  }
 });

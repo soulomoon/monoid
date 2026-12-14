@@ -53,6 +53,8 @@ static int g_stub_inflight = 0;
 static sf_complete g_last_complete = NULL;
 static void *g_last_ctx = NULL;
 static atomic_int g_stop_count = 0;
+static uint64_t held_ids[3];
+static int held_count;
 
 static void stub_wait_all_workers_done(void) {
     pthread_mutex_lock(&g_stub_mu);
@@ -113,6 +115,14 @@ void sf_shell_call(
     size_t bytes_len,
     uint8_t has_bytes) {
     const stub_shell_t *sh = (const stub_shell_t *)shell;
+    if (strcmp(op, "hold") == 0) {
+        pthread_mutex_lock(&g_stub_mu);
+        assert(held_count < 3);
+        held_ids[held_count++] = id;
+        pthread_cond_broadcast(&g_stub_done);
+        pthread_mutex_unlock(&g_stub_mu);
+        return;
+    }
     async_req_t *r = (async_req_t *)calloc(1, sizeof(*r));
     assert(r != NULL);
     r->complete = sh->complete;
@@ -390,6 +400,72 @@ static void test_shell_lifecycle_and_foreign_thread_race(void) {
     stub_wait_all_workers_done();
 }
 
+typedef struct reply {
+    uint8_t *frame;
+    int64_t len;
+} reply_t;
+
+static void *direct_worker(void *arg) {
+    reply_t *r = arg;
+    r->len = -1;
+    r->frame = sth_shell_call_wait("hold", NULL, 0, NULL, 0, 0, &r->len);
+    return NULL;
+}
+
+static void test_private_replies(void) {
+    pthread_t workers[3];
+    reply_t replies[3];
+    assert(sth_start("/tmp/fake-shell", 0) == 1);
+    sf_complete complete = g_last_complete;
+    void *ctx = g_last_ctx;
+    for (int i = 0; i < 3; ++i) {
+        assert(pthread_create(&workers[i], NULL, direct_worker, &replies[i]) == 0);
+        pthread_mutex_lock(&g_stub_mu);
+        while (held_count <= i) pthread_cond_wait(&g_stub_done, &g_stub_mu);
+        pthread_mutex_unlock(&g_stub_mu);
+    }
+
+    // The actor and the workers all have calls out. Answer the workers
+    // out of order. Neither a system wake nor the actor's reply may move.
+    sth_push_sys(1, NULL, 0);
+    sth_shell_call(1, "echo", (const uint8_t *)"{}", 2, NULL, 0, 0);
+    complete(ctx, held_ids[1], NULL, 0, (const uint8_t *)"error", 5, NULL, 0, 0);
+    complete(ctx, held_ids[0], (const uint8_t *)"{}", 2, NULL, 0, NULL, 0, 1);
+    for (int i = 0; i < 2; ++i) {
+        pthread_join(workers[i], NULL);
+        uint8_t *ev = replies[i].frame;
+        assert(ev && replies[i].len == (i ? 31 : 28));
+        assert(ev[0] == STH_EV_SHELL_DONE && read_u64_le(ev + 1) == held_ids[i]);
+        if (i) {
+            assert(read_u64_le(ev + 9) == 5 && memcmp(ev + 17, "error", 5) == 0);
+        } else {
+            assert(read_u64_le(ev + 9) == 0 && read_u64_le(ev + 17) == 2 && ev[27] == 1);
+        }
+        sth_free(ev);
+    }
+    int64_t len = 0;
+    uint8_t *ev = sth_wait(0, &len);
+    assert(ev && ev[0] == STH_EV_SYS && read_u64_le(ev + 1) == 1);
+    sth_free(ev);
+    stub_wait_all_workers_done();
+    ev = sth_wait(0, &len);
+    assert(ev && ev[0] == STH_EV_SHELL_DONE && read_u64_le(ev + 1) == 1);
+    sth_free(ev);
+    // A duplicate from the same generation has no owner. The actor never sees it.
+    complete(ctx, held_ids[1], NULL, 0, NULL, 0, NULL, 0, 0);
+    assert(sth_wait(0, &len) == NULL);
+
+    // The third call has no reply. Stop must wake it and discard its late callback.
+    sth_stop();
+    pthread_join(workers[2], NULL);
+    assert(!replies[2].frame && replies[2].len == 0);
+    assert(sth_shell_call_wait("hold", NULL, 0, NULL, 0, 0, &len) == NULL && len == 0);
+    assert(sth_start("/tmp/fake-shell", 0) == 1);
+    complete(ctx, held_ids[2], NULL, 0, NULL, 0, NULL, 0, 0);
+    assert(sth_wait(0, &len) == NULL);
+    sth_stop();
+}
+
 static void *sys_worker(void *arg) {
     uint64_t base = (uint64_t)(uintptr_t)arg;
     for (uint64_t i = 0; i < 64; i++) {
@@ -421,6 +497,30 @@ static void test_mt_sys_queue(void) {
     for (int i = 0; i < 4; i++) {
         pthread_join(th[i], NULL);
     }
+}
+
+static int64_t g_test_clock = 0;
+static int64_t test_clock(void) { return g_test_clock; }
+
+// Each event says when the host had it (`sth_last_event_at_ms`, its enqueue), never when it was taken.
+static void test_event_enqueue_time(void) {
+    uint8_t b[4] = {1, 2, 3, 4};
+    sth_set_event_clock_for_test(test_clock);
+    g_test_clock = 1000;
+    sth_push_sys(7001, b, sizeof(b));
+    g_test_clock = 1200;
+    sth_push_sys(7002, b, sizeof(b));
+    g_test_clock = 5000;
+    int64_t n = 0;
+    uint8_t *ev = (uint8_t *)sth_wait(1000, &n);
+    assert(ev != NULL && ev[0] == STH_EV_SYS);
+    assert(sth_last_event_at_ms() == 1000);
+    sth_free(ev);
+    ev = (uint8_t *)sth_wait(1000, &n);
+    assert(ev != NULL && ev[0] == STH_EV_SYS);
+    assert(sth_last_event_at_ms() == 1200 && sth_last_event_at_ms() < g_test_clock);
+    sth_free(ev);
+    sth_set_event_clock_for_test(NULL);
 }
 
 static void test_process_utils(void) {
@@ -617,8 +717,10 @@ int main(void) {
     test_sth_stop_preserves_stdin_and_eof();
     test_sth_stop_wakes_indefinite_wait_on_empty_queue();
     test_shell_lifecycle_and_foreign_thread_race();
+    test_private_replies();
     test_side_lane();
     test_mt_sys_queue();
+    test_event_enqueue_time();
     test_process_utils();
     sth_disable_thp();
     sth_malloc_trim();

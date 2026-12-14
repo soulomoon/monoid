@@ -1,0 +1,387 @@
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_jobs"
+import "station_store"
+
+fn dreg_turn_row(db : sql_db::Db, key : String, turn : String) -> Map[String, base_codec::Json] {
+  match db.first("SELECT * FROM turns WHERE session_key=?1 AND id=?2", [base_codec::json_str(key), base_codec::json_str(turn)]) {
+    Ok(Some(r)) => r
+    _ => panic("missing turn " + turn)
+  }
+}
+
+fn dreg_arm_wait(db : sql_db::Db, owner : TurnOwner, key : String, turn : String, at : Int64, secs : Int) -> Unit {
+  let args = base_codec::json_obj([
+    ("kind", base_codec::json_str("waiting")),
+    ("for", base_codec::json_str("dreg-fixture")),
+    ("seconds", base_codec::json_int(secs)),
+  ])
+  let result = post_state_at(db, owner, key, args, false, at, now_mono_ms=at)
+  debug_assert(!(prop(result, "isError") is Bool(true)), base_codec::json_stringify(result))
+  let row = dreg_turn_row(db, key, turn)
+  debug_assert(text_column(row, "declared") == "waiting" && int_column(row, "wait_seconds") == secs.to_int64(), "waiting recorded")
+  debug_assert(snapshot_mid_turn_waits(owner.data, at).contains(key), "mid-turn timer armed")
+}
+
+fn dreg_seed_base(db : sql_db::Db, key : String, turn : String) -> Unit {
+  debug_assert(install_progress_last_post(db).is_ok(), "install progress_last_post")
+  fo_seed_session(db, key, "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(
+    db.exec(
+      "UPDATE sessions SET running=1, created_by='Lin@Example.com', ws='w1' WHERE key='" + key + "';" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'" + key + "','ember',1);" +
+      "INSERT INTO progress_prefs(ws,sub,email,json) VALUES('w1','sub-lin','lin@example.com','{\"minutes\":10,\"strength\":\"require\",\"duringTurn\":true,\"rev\":1796447500000,\"at\":5}');",
+    ).is_ok(),
+    "seed session and progress prefs",
+  )
+  // Seed >20 historical messages on thread 1 so handle_compacted triggers long-chat reminder.
+  for n in 1..<22 {
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,?1,'0.000' || ?1,'message','person','lin@example.com','hist',100)",
+        [base_codec::json_int(n)],
+      ).is_ok(),
+      "seed hist entry",
+    )
+  }
+  r2_seed_turn(db, key, turn, "cc1", "message", 1000L)
+}
+
+fn dreg_insert_incoming(db : sql_db::Db, key : String, letter : Bool, seq : Int, text : String, at : Int64) -> Unit {
+  if letter {
+    debug_assert(append_letter(db, base_codec::json_int(1), "peer-" + seq.to_string(), text, "in", "Peer", at).is_ok(), "append letter")
+    debug_assert(
+      db.run(
+        "INSERT INTO letter_deliveries(thread,n,session) SELECT thread,n,?1 FROM letters WHERE thread=1 AND text=?2",
+        [base_codec::json_str(key), base_codec::json_str(text)],
+      ).is_ok(),
+      "insert letter delivery",
+    )
+  } else {
+    debug_assert(
+      db.run(
+        "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,?1,?2,'message','person','lin@example.com',?3,?4)",
+        [
+          base_codec::json_int(seq),
+          base_codec::json_str("1." + seq.to_string() + "00001"),
+          base_codec::json_str(text),
+          sql_db::int64_to_json(at),
+        ],
+      ).is_ok(),
+      "insert entry",
+    )
+    debug_assert(
+      db.run(
+        "INSERT INTO deliveries(thread,n,session) VALUES(1,?1,?2)",
+        [base_codec::json_int(seq), base_codec::json_str(key)],
+      ).is_ok(),
+      "insert delivery",
+    )
+  }
+}
+
+fn dreg_stamp_of(db : sql_db::Db, key : String, letter : Bool, text : String) -> Int64 {
+  let sql = if letter {
+    "SELECT ld.delivered_at FROM letter_deliveries ld JOIN letters l ON l.thread=ld.thread AND l.n=ld.n WHERE ld.session=?1 AND l.text=?2"
+  } else {
+    "SELECT d.delivered_at FROM deliveries d JOIN entries e ON e.thread=d.thread AND e.n=d.n WHERE d.session=?1 AND e.text=?2"
+  }
+  match db.first(sql, [base_codec::json_str(key), base_codec::json_str(text)]) {
+    Ok(Some(r)) => int_column(r, "delivered_at")
+    _ => panic("missing delivery for " + text)
+  }
+}
+
+fn dreg_fire_direct_entry(db : sql_db::Db, owner : TurnOwner, key : String, turn : String, entry : String) -> Unit {
+  if entry == "progress" {
+    let min = 60000L
+    let start_ev = "{\"type\":\"step\",\"event\":{\"kind\":\"start\",\"step\":\"tool\",\"id\":\"c1\"}}"
+    let end_ev = "{\"type\":\"step\",\"event\":{\"kind\":\"end\",\"id\":\"c1\"}}"
+    active_progress_live(db, owner, key, fn() -> String { "w1" }, start_ev, 1000L + 1L * min)
+    active_progress_live(db, owner, key, fn() -> String { "w1" }, end_ev, 1000L + 11L * min)
+    debug_assert(owner.progress_reminded.get(key) == Some(1000L + 11L * min), "progress entry steered")
+  } else if entry == "wait" {
+    dreg_arm_wait(db, owner, key, turn, 2000L, 60)
+    debug_assert(poll_mid_turn_waits(db, owner, 63000L, home=fn() -> String { "w1" }, now_wall_ms=63000L) == 1, "wait entry steered")
+  } else {
+    debug_assert(handle_compacted(db, owner, key, turn, now_ms=2000L), "compacted entry steered")
+  }
+}
+
+// 1. Real direct entry -> real stream_turn_with runner -> A arrives before direct Written reaches actor ->
+//    real settle_for_handover_at consumes direct Written -> reopen on-disk DB -> successor delivers A strictly once.
+fn dreg_handover_reopen(entry : String, letter : Bool) -> Unit {
+  let dir = fo_temp("dreg-ho-" + entry)
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+  let key = "chat:dreg"
+  let turn = "t"
+  dreg_seed_base(db, key, turn)
+  let run = Running::{ ..r2_make_run("cc1", turn, ["cc1"]), steerable: true }
+  owner.active.set(key, run)
+  owner.failed_input.set(key, "sentinel-failed")
+  owner.read_back.set(key, true)
+  owner.long_chat_pending.set(key, turn)
+  let engine = r2_test_engine(dir, owner.events)
+  let slot = osr_make_warm(key, turn)
+  owner.warm.set(key, slot)
+  let (template, sessions, _) = rdl_make_input(dir, key, turn, "opus", "", "", "", false, host_runtime::CancelToken::new())
+  let input = RunnerInput::{ ..template, inbox: run.input, stop: run.stop }
+
+  dreg_fire_direct_entry(db, owner, key, turn, entry)
+
+  let old_writes : Array[String] = []
+  let write = fn(line : String) -> Result[Unit, String] {
+    debug_assert(!line.contains("follow-up-A"), "old runner must only write direct reminder: " + line)
+    old_writes.push(line)
+    Ok(())
+  }
+  let read = fn() -> Result[AgentOutput, String] {
+    debug_assert(old_writes.length() == 1, "direct reminder written once to old runner")
+    let mut direct_w = 0
+    for req in rdl_drain_requests(sessions) {
+      match req {
+        Written(k, t) => {
+          direct_w += 1
+          debug_assert(owner.box.send(Request::Written(k, t)))
+        }
+        _ => ()
+      }
+    }
+    debug_assert(direct_w == 1, "old runner reported direct Written once")
+    // Insert A BEFORE actor consumes direct Written.
+    dreg_insert_incoming(db, key, letter, 100, "follow-up-A", 64000L)
+    debug_assert(pt_deliver(db, owner, key, [], [], 64100L).is_ok())
+    debug_assert(run.pending.is_none() && !run.unread, "A must wait while direct reminder is in flight")
+    debug_assert(dreg_stamp_of(db, key, letter, "follow-up-A") == -1L, "A must stay unstamped in DB before settle")
+    // Run real settle_for_handover_at to consume direct Written.
+    let _ = slot.joined.send(false)
+    let (handed, _) = settle_for_handover_at(None, engine, db, owner, owner.box, fn() -> Int64 { 65000L }, wait_ms=0L)
+    debug_assert(handed.get(key) == Some(turn), "turn handed over")
+    debug_assert(dreg_stamp_of(db, key, letter, "follow-up-A") == -1L, "direct Written in settle must NOT stamp A")
+    debug_assert(owner.failed_input.get(key) == Some("sentinel-failed"), "direct Written must NOT clear failed_input")
+    debug_assert(owner.read_back.contains(key), "direct Written must NOT clear read_back")
+    debug_assert(owner.long_chat_pending.get(key) == Some(turn), "direct Written must NOT clear long_chat_pending")
+    Err("dreg: old runner left for handover")
+  }
+  debug_assert(
+    stream_turn_with(None, "", input, ActiveCredential::{ token: None, known: false }, "", write, read, BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES), fn(_ : Int64) {}) is Err("dreg: old runner left for handover"),
+  )
+  debug_assert(old_writes.length() == 1)
+  cancel_mid_turn_wait(owner, key)
+  engine.close()
+  db.close()
+
+  // Reopen on-disk DB in a successor TurnOwner and actually deliver A through a successor runner.
+  let db2 = hr_open_db(dir)
+  let succ = wt_test_owner(dir)
+  let run2 = Running::{ ..hr_mk_running(turn, 1L, None, opening=false), steerable: true }
+  succ.active.set(key, run2)
+  debug_assert(dreg_stamp_of(db2, key, letter, "follow-up-A") == -1L, "A still unstamped after DB reopen")
+  debug_assert(has_pending_delivery(db2, key), "successor sees pending A in DB")
+  debug_assert(pt_deliver(db2, succ, key, [], [], 66000L).is_ok())
+  debug_assert(run2.pending.is_some() && run2.unread, "successor queued A for steer")
+  let (tmpl2, sess2, _) = rdl_make_input(dir, key, turn, "opus", "", "", "", false, host_runtime::CancelToken::new())
+  let input2 = RunnerInput::{ ..tmpl2, inbox: run2.input, stop: run2.stop }
+  let succ_writes : Array[String] = []
+  let mut phase2 = 0
+  let read2 = fn() -> Result[AgentOutput, String] {
+    phase2 += 1
+    for req in rdl_drain_requests(sess2) {
+      match req {
+        Written(k, t) => debug_assert(handle_turn_written(db2, succ, k, t, 66100L) is Ok(false))
+        Read(k, t) => debug_assert(!handle_turn_read(db2, succ, k, t))
+        _ => ()
+      }
+    }
+    if phase2 == 1 {
+      debug_assert(dreg_stamp_of(db2, key, letter, "follow-up-A") == 66100L, "successor A stamped on its own Written")
+      return Ok(Out("{\"type\":\"system\",\"subtype\":\"status\",\"status\":\"requesting\"}\n".to_bytes()))
+    }
+    debug_assert(!run2.unread && run2.pending.is_none() && !has_pending_delivery(db2, key), "A completed cleanly")
+    debug_assert(pt_deliver(db2, succ, key, [], [], 66200L).is_ok(), "second deliver is no-op")
+    Ok(Out("{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\"}\n".to_bytes()))
+  }
+  let write2 = fn(line : String) -> Result[Unit, String] {
+    debug_assert(line.contains("follow-up-A"), "successor runner writes A: " + line)
+    succ_writes.push(line)
+    Ok(())
+  }
+  debug_assert(
+    stream_turn_with(None, "", input2, ActiveCredential::{ token: None, known: false }, "", write2, read2, BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES), fn(_ : Int64) {}).is_ok(),
+  )
+  debug_assert(succ_writes.length() == 1, "A written strictly once on successor")
+  db2.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "dreg handover reopen: progress + message" { dreg_handover_reopen("progress", false) }
+test "dreg handover reopen: progress + letter" { dreg_handover_reopen("progress", true) }
+test "dreg handover reopen: mid-turn wait + message" { dreg_handover_reopen("wait", false) }
+test "dreg handover reopen: mid-turn wait + letter" { dreg_handover_reopen("wait", true) }
+test "dreg handover reopen: compacted + message" { dreg_handover_reopen("compacted", false) }
+test "dreg handover reopen: compacted + letter" { dreg_handover_reopen("compacted", true) }
+
+// 2. Normal continuation: both ack orders (Written->Read and Read->Written), stale/duplicate receipts,
+//    direct Read must NOT clear newly re-armed waiting, A stamps on own Written and clears wait on own Read, B once.
+fn dreg_continue_orders(read_first : Bool, letter : Bool) -> Unit {
+  let dir = fo_temp("dreg-ord")
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+  let key = "chat:dreg"
+  let turn = "t"
+  dreg_seed_base(db, key, turn)
+  let run = Running::{ ..r2_make_run("cc1", turn, ["cc1"]), steerable: true }
+  owner.active.set(key, run)
+  owner.failed_input.set(key, "sentinel-failed")
+  owner.read_back.set(key, true)
+  owner.long_chat_pending.set(key, turn)
+
+  dreg_fire_direct_entry(db, owner, key, turn, "progress")
+  debug_assert(run.input.try_recv() is Ok(Some(_)), "consume direct reminder from inbox")
+
+  // Re-arm waiting declaration BEFORE direct Read arrives.
+  dreg_arm_wait(db, owner, key, turn, 5000L, 900)
+  // Insert A while direct reminder is still in flight.
+  dreg_insert_incoming(db, key, letter, 100, "msg-A", 5100L)
+  debug_assert(pt_deliver(db, owner, key, [], [], 5150L).is_ok())
+  debug_assert(run.pending.is_none() && dreg_stamp_of(db, key, letter, "msg-A") == -1L, "A held while direct in flight")
+
+  // Stale turn receipts must be ignored.
+  debug_assert(handle_turn_written(db, owner, key, "old-turn", 5200L) is Ok(false))
+  debug_assert(!handle_turn_read(db, owner, key, "old-turn"))
+
+  // First direct receipt + duplicate of that same receipt while the other direct receipt is still missing.
+  if read_first {
+    debug_assert(!handle_turn_read(db, owner, key, turn), "direct Read alone must not wake A before direct Written")
+    debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "waiting", "direct Read must NOT clear re-armed wait")
+    debug_assert(snapshot_mid_turn_waits(dir, 5210L).contains(key), "mid-turn wait stays armed after direct Read")
+    // Duplicate Read while direct Written is still missing must remain in direct branch.
+    debug_assert(!handle_turn_read(db, owner, key, turn), "duplicate direct Read must not wake A")
+    debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "waiting", "duplicate direct Read preserves wait")
+    // Now direct Written arrives -> both receipts paired -> wakes A, without touching sentinels or stamping A!
+    debug_assert(handle_turn_written(db, owner, key, turn, 5250L) is Ok(true), "paired direct Written wakes A")
+  } else {
+    debug_assert(handle_turn_written(db, owner, key, turn, 5250L) is Ok(false), "direct Written alone must not wake A before direct Read")
+    debug_assert(dreg_stamp_of(db, key, letter, "msg-A") == -1L, "direct Written must NOT stamp A")
+    debug_assert(owner.failed_input.get(key) == Some("sentinel-failed") && owner.read_back.contains(key) && owner.long_chat_pending.get(key) == Some(turn), "sentinels untouched")
+    // Duplicate Written while direct Read is still missing must NOT fall through to normal branch!
+    debug_assert(handle_turn_written(db, owner, key, turn, 5260L) is Ok(false), "duplicate direct Written must stay in direct branch")
+    debug_assert(owner.failed_input.get(key) == Some("sentinel-failed") && owner.read_back.contains(key) && owner.long_chat_pending.get(key) == Some(turn), "duplicate Written must NOT clear sentinels")
+    // Now direct Read arrives -> both receipts paired -> wakes A without clearing re-armed wait!
+    debug_assert(handle_turn_read(db, owner, key, turn), "paired direct Read wakes A")
+    debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "waiting", "paired direct Read must NOT clear re-armed wait")
+    debug_assert(snapshot_mid_turn_waits(dir, 5270L).contains(key), "mid-turn wait stays armed after paired direct Read")
+  }
+  debug_assert(dreg_stamp_of(db, key, letter, "msg-A") == -1L, "A still unstamped before A is delivered")
+  debug_assert(owner.failed_input.get(key) == Some("sentinel-failed") && owner.read_back.contains(key) && owner.long_chat_pending.get(key) == Some(turn), "direct receipts never clear sentinels")
+
+  // Deliver A, then insert B while A is in flight.
+  debug_assert(pt_deliver(db, owner, key, [], [], 5300L).is_ok())
+  debug_assert(run.pending.is_some() && run.unread && dreg_stamp_of(db, key, letter, "msg-A") == -1L, "A steered")
+  match run.input.try_recv() {
+    Ok(Some(line)) => debug_assert(line.contains("msg-A"), "inbox got A: " + line)
+    _ => panic("missing A in inbox")
+  }
+  dreg_insert_incoming(db, key, letter, 101, "msg-B", 5350L)
+  debug_assert(pt_deliver(db, owner, key, [], [], 5360L).is_ok())
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "B blocked while A in flight")
+
+  // Ack A in both orders too:
+  if read_first {
+    debug_assert(!handle_turn_read(db, owner, key, turn), "A Read before A Written clears wait but waits for Written")
+    debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "", "A Read clears re-armed waiting")
+    debug_assert(!snapshot_mid_turn_waits(dir, 5400L).contains(key), "A Read cancels mid-turn wait")
+    debug_assert(dreg_stamp_of(db, key, letter, "msg-A") == -1L, "A not stamped until A Written")
+    debug_assert(handle_turn_written(db, owner, key, turn, 5450L) is Ok(true), "A Written stamps A and wakes B")
+  } else {
+    debug_assert(handle_turn_written(db, owner, key, turn, 5450L) is Ok(false), "A Written stamps A and waits for A Read")
+    debug_assert(dreg_stamp_of(db, key, letter, "msg-A") == 5450L && dreg_stamp_of(db, key, letter, "msg-B") == -1L, "only A stamped")
+    debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "waiting", "wait kept until A Read")
+    debug_assert(handle_turn_read(db, owner, key, turn), "A Read clears wait and wakes B")
+    debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "" && !snapshot_mid_turn_waits(dir, 5460L).contains(key), "A Read clears wait")
+  }
+  debug_assert(dreg_stamp_of(db, key, letter, "msg-A") == 5450L && dreg_stamp_of(db, key, letter, "msg-B") == -1L, "A stamped, B unstamped")
+
+  // Deliver B strictly once.
+  debug_assert(pt_deliver(db, owner, key, [], [], 5500L).is_ok())
+  match run.input.try_recv() {
+    Ok(Some(line)) => debug_assert(line.contains("msg-B") && !line.contains("msg-A"), "inbox got B alone: " + line)
+    _ => panic("missing B in inbox")
+  }
+  debug_assert(handle_turn_written(db, owner, key, turn, 5550L) is Ok(false))
+  debug_assert(!handle_turn_read(db, owner, key, turn))
+  debug_assert(dreg_stamp_of(db, key, letter, "msg-B") == 5550L)
+  debug_assert(pt_deliver(db, owner, key, [], [], 5600L).is_ok())
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "B delivered strictly once")
+
+  cancel_mid_turn_wait(owner, key)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "dreg continue: Written->Read message" { dreg_continue_orders(false, false) }
+test "dreg continue: Read->Written message" { dreg_continue_orders(true, false) }
+test "dreg continue: Written->Read letter" { dreg_continue_orders(false, true) }
+test "dreg continue: Read->Written letter" { dreg_continue_orders(true, true) }
+
+// 3. Busy-path guarantees for all three direct entries:
+//    - silent_progress when busy: no steer, no progress_reminded
+//    - handle_compacted when busy: no steer, falls back to owner.long_chat_pending
+//    - poll_mid_turn_waits when busy: preserves DB declared='waiting' + timer, bounded backoff, no drop/spin/dup
+test "dreg busy paths: progress, compacted, and mid-turn wait backoff" {
+  let dir = fo_temp("dreg-busy")
+  let db = hr_open_db(dir)
+  let owner = wt_test_owner(dir)
+  let key = "chat:busy"
+  let turn = "t-busy"
+  dreg_seed_base(db, key, turn)
+  let run = Running::{ ..r2_make_run("cc1", turn, ["cc1"]), steerable: true, opening: true }
+  owner.active.set(key, run)
+
+  // (a) silent_progress while opening=true must NOT steer and must NOT set progress_reminded.
+  let min = 60000L
+  let start_ev = "{\"type\":\"step\",\"event\":{\"kind\":\"start\",\"step\":\"tool\",\"id\":\"b1\"}}"
+  let end_ev = "{\"type\":\"step\",\"event\":{\"kind\":\"end\",\"id\":\"b1\"}}"
+  active_progress_live(db, owner, key, fn() -> String { "w1" }, start_ev, 1000L + 1L * min)
+  active_progress_live(db, owner, key, fn() -> String { "w1" }, end_ev, 1000L + 11L * min)
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "silent_progress must not steer while opening")
+  debug_assert(owner.progress_reminded.get(key).is_none(), "silent_progress must not record progress_reminded when busy")
+
+  // (b) handle_compacted while opening=true must NOT steer and must queue long_chat_pending.
+  debug_assert(handle_compacted(db, owner, key, turn, now_ms=2000L))
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "handle_compacted must not steer while opening")
+  debug_assert(owner.long_chat_pending.get(key) == Some(""), "handle_compacted falls back to long_chat_pending when busy")
+  let _ = owner.long_chat_pending.remove(key)
+
+  // (c) poll_mid_turn_waits while opening=true must NOT clear DB waiting, must preserve timer & back off.
+  dreg_arm_wait(db, owner, key, turn, 2000L, 60)
+  debug_assert(poll_mid_turn_waits(db, owner, 63000L, home=fn() -> String { "w1" }, now_wall_ms=63000L) == 0, "mid-turn wait deferred when busy")
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "no steer when mid-turn wait busy")
+  debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "waiting", "DB declared='waiting' preserved while busy")
+  debug_assert(snapshot_mid_turn_waits(dir, 63000L).contains(key), "timer preserved in MID_TURN_WAITS while busy")
+  // Immediate retry +1ms later must NOT spin/fire before backoff window.
+  debug_assert(poll_mid_turn_waits(db, owner, 63001L, home=fn() -> String { "w1" }, now_wall_ms=63001L) == 0, "backoff prevents immediate busy spin")
+  // Clear opening (initial prompt Written), advance past backoff -> fires strictly once and clears DB!
+  run.opening = false
+  debug_assert(poll_mid_turn_waits(db, owner, 64000L, home=fn() -> String { "w1" }, now_wall_ms=64000L) == 1, "preserved wait fires once after free + backoff")
+  debug_assert(run.input.try_recv() is Ok(Some(_)), "wait steer received once")
+  debug_assert(text_column(dreg_turn_row(db, key, turn), "declared") == "", "DB declared cleared once steered")
+  debug_assert(poll_mid_turn_waits(db, owner, 65000L, home=fn() -> String { "w1" }, now_wall_ms=65000L) == 0, "no duplicate fire")
+
+  // (d) While direct wait steer is still in flight (before Written/Read), handle_compacted and silent_progress also treat it as busy!
+  debug_assert(handle_compacted(db, owner, key, turn, now_ms=66000L))
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "compacted blocked while direct steer in flight")
+  debug_assert(owner.long_chat_pending.get(key) == Some(""), "compacted queues next-turn note while direct steer in flight")
+  let start_ev2 = "{\"type\":\"step\",\"event\":{\"kind\":\"start\",\"step\":\"tool\",\"id\":\"b2\"}}"
+  let end_ev2 = "{\"type\":\"step\",\"event\":{\"kind\":\"end\",\"id\":\"b2\"}}"
+  active_progress_live(db, owner, key, fn() -> String { "w1" }, start_ev2, 1000L + 12L * min)
+  active_progress_live(db, owner, key, fn() -> String { "w1" }, end_ev2, 1000L + 22L * min)
+  debug_assert(!(run.input.try_recv() is Ok(Some(_))), "silent_progress blocked while direct steer in flight")
+  debug_assert(owner.progress_reminded.get(key).is_none(), "progress_reminded not set when blocked by direct steer")
+
+  cancel_mid_turn_wait(owner, key)
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

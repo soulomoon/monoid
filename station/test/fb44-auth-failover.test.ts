@@ -5,7 +5,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ProfileLoginOver, RenewRefused, ShareNotLent } from "../src/accounts/console.ts";
-import { pickProfile } from "../src/sessions/pool.ts";
+import { pickProfile, type ProfileHealth } from "../src/sessions/pool.ts";
+import { Clock } from "effect";
+import { Accounts } from "../src/sessions/accounts.ts";
+import { hubConfig } from "../src/sessions/config.ts";
+import { Store } from "../src/store/store.ts";
 import { Rig, message, settle } from "./hub-fakes.ts";
 import { code } from "../src/ops/notice-code.ts";
 
@@ -296,4 +300,78 @@ test("pickProfile prefers reachable host profiles over hostUnreachable ones and 
   // When all profiles are hostUnreachable, still fall back to picking one.
   healths["host-up"] = { check: { state: "ok" }, quota: { state: "ok", windows: [{ label: "5h", usedPercent: 50, resetsAt: null }] }, hostUnreachable: true };
   assert.equal(pickProfile([a, b], "claude-opus-5-5", signals, true).id, "host-down", "falls back when every host is unreachable");
+});
+
+// A borrowed profile whose host went away (2026-12-11): its lent token ran out, the host could not lend another
+// (`markBorrowUnavailable`: check `failed`), and every other profile's allowance was used up. Sessions on it were moved
+// to one whose week was spent, to wait two days for its refill, while their own came back 17 minutes later.
+test("a session whose borrowed profile's host is away waits for it, never moved to a profile that only signs in", () => {
+  const now = 1_765_440_000_000;
+  const clock = { currentTimeMillisUnsafe: () => now } as unknown as Clock.Clock;
+  const store = Store.open(":memory:", null);
+  try {
+    const raw = {
+      profiles: ["lent", "spent", "fresh"].map((id) => ({ id, name: id, runtime: "claude", access: { kind: "subscription" }, home: `homes/${id}` })),
+    };
+    let ids = ["lent", "spent"];
+    const config = () => {
+      const c = hubConfig(raw, "/tmp/data");
+      return { ...c, profiles: c.profiles.filter((p) => ids.includes(p.id)) };
+    };
+    const moved: string[] = [];
+    const accounts = new Accounts({ store, config, clock, running: () => [], moved: (key) => moved.push(key) });
+    const week = (used: number) => ({ state: "ok", windows: [{ label: "7d", usedPercent: used, resetsAt: now + 2 * 86_400_000 }], detail: null, checkedAt: now });
+    const health: Record<string, ProfileHealth> = {
+      lent: { check: { state: "failed", detail: "host offline", models: null, checkedAt: 0 }, quota: week(43), hostUnreachable: true },
+      spent: { check: { state: "ok", detail: "", models: null, checkedAt: now }, quota: week(100) },
+      fresh: { check: { state: "ok", detail: "", models: null, checkedAt: now }, quota: week(10) },
+    };
+    accounts.setHealth((id) => health[id] ?? {});
+    store.insertSession({ key: "s1", connect: "internal", runtime: "claude", profile: "lent", workspace: "/tmp/w1", token: "t1", createdAt: 1, lastActiveAt: 1 });
+
+    assert.equal(accounts.runOn("s1").id, "lent", "waits for its host rather than moving to a spent account");
+    assert.equal(store.getSession("s1")!.profile, "lent");
+    assert.deepEqual(moved, []);
+
+    // A login that is over where the host answers (FB-44) is no wait: it still moves to one that signs in.
+    health.lent = { ...health.lent!, hostUnreachable: false };
+    assert.equal(accounts.runOn("s1").id, "spent", "a dead login with its host reachable still moves");
+    store.setSessionProfile("s1", "lent", false, null);
+
+    // Its host away, one able to run it now takes it.
+    health.lent = { ...health.lent!, hostUnreachable: true };
+    ids = ["lent", "spent", "fresh"];
+    assert.equal(accounts.runOn("s1").id, "fresh", "moves to one that can run it now");
+  } finally {
+    store.close();
+  }
+});
+
+test("FB-44: a Kimi sign-in whose token cannot be made current is rechecked and left as its process opens", async () => {
+  const r = new Rig();
+  try {
+    const said: Record<string, Said> = { kimi: { state: "ok", used: 0 }, healthy: { state: "ok", used: 0 } };
+    pool(r, ["kimi", "healthy"], said);
+    // What the accounts module answers for a Kimi sign-in it cannot renew (accounts/index.ts `keyReady`): said as the
+    // profile it is of, so a session that could not start on it goes on on another (sessions/actor.ts `openAgent`).
+    r.hub.accounts.setKeyReady(async (p) => (p.id === "kimi" ? { key: "station.profile.kimiSignInAgain" } : null));
+    const rechecked: string[] = [];
+    r.hub.accounts.setRecheck(async (id) => {
+      rechecked.push(id);
+      if (id === "kimi") said[id]!.state = "login";
+    });
+    const m = message();
+    await r.accept(m);
+    await settle();
+    const on = r.claude.last();
+    assert.equal(on.options.profile.id, "healthy", "it opens on the healthy profile");
+    assert.deepEqual(rechecked, ["kimi"], "the sign-in whose token cannot be made current is rechecked");
+    const key = on.options.route;
+    await r.call(key, "chat_post", { to: `C1/${m.threadTs}`, text: "done", kind: "all_done", done: "Finished on the healthy profile." });
+    on.complete();
+    await settle();
+    assert.equal(r.session(key).profile, "healthy");
+  } finally {
+    await r.close();
+  }
 });

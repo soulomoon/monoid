@@ -43,7 +43,7 @@ test("a_workspace_not_in_view_catches_up_on_its_first_layer_alone_and_has_the_re
     assert.equal(link.catching, null, "caught up on what it catches up on first");
     assert.equal(link.historyFirstDone, link.historySweep);
     assert.equal(link.idleHistoryOwed, true, "its rest owed");
-    assert.deepEqual(link.idleHistory, [], "not looked for");
+    assert.deepEqual(link.idleHistory.snapshot(), [], "not looked for");
     for (const id of [41, 60]) assert.deepEqual(s.core.inner.data.logNumbers("entry", ST, String(id)), [1, 2, 3], `latest chat ${id}`);
     for (const id of [1, 40]) assert.deepEqual(s.core.inner.data.logNumbers("entry", ST, String(id)), [], `older chat ${id} not brought`);
     assert.ok(!s.core.inner.scheduler.pending().some((p) => p.includes("history")), s.core.inner.scheduler.pending().join(", "));
@@ -57,7 +57,7 @@ test("a_workspace_not_in_view_catches_up_on_its_first_layer_alone_and_has_the_re
     assert.deepEqual(batchGets(s.host).map((b) => b.length), [21, 10, 10, 10, 10]);
     for (let id = 1; id <= 60; id++) assert.deepEqual(s.core.inner.data.logNumbers("entry", ST, String(id)), [1, 2, 3], `chat ${id}`);
     assert.equal(link.idleHistoryOwed, false);
-    assert.deepEqual(link.idleHistory, []);
+    assert.deepEqual(link.idleHistory.snapshot(), []);
   } finally {
     s.core.close();
   }
@@ -84,7 +84,7 @@ test("the_rest_under_way_gives_way_as_its_workspace_is_left_and_goes_on_from_whe
     await s.host.time.pass(10_000, 100);
     assert.equal(link.historySweep, 1);
     assert.equal(batchGets(s.host).length, 2, "nothing more asked while out of view");
-    assert.deepEqual(link.idleHistory.slice(0, 10).map((r) => r.path), held, "what did not come put back first");
+    assert.deepEqual(link.idleHistory.snapshot().slice(0, 10).map((r) => r.path), held, "what did not come put back first");
     assert.equal(link.idleHistory.length, 40);
     for (const p of held) assert.ok(!link.historyAsked.has(p), p);
     // Back: it goes on where it was, the reads put back asked first, nothing asked twice beside them.

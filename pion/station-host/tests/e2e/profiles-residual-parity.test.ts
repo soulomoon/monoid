@@ -77,7 +77,8 @@ test("Slice 2 parity: 11 /profiles/* member routes and 6 residual member routes 
     assert.equal((await call(owner, "PUT", `/profiles/${pid}`, { workspaces: ["w1"], withheld: ["w2"] })).status, 400, "both workspaces and withheld 400");
     const edited = await call(owner, "PUT", `/profiles/${pid}`, { name: "Keyed Updated", priority: 5 });
     assert.equal(edited.status, 200, edited.body);
-    assert.equal((await call(owner, "PUT", "/profiles/no-such", { name: "X" })).status, 404);
+    // (accounts/index.ts `putProfile`: an id config.json lacks, given no runtime or access, is no profile to make)
+    assert.equal((await call(owner, "PUT", "/profiles/no-such", { name: "X" })).status, 400);
     // Per-profile disabledModels toggle does not affect sibling profiles (`accounts-routes.test.ts:2850`).
     const dm1 = await call(owner, "PUT", `/profiles/${pid}`, { disabledModels: ["claude-opus-5-5"] });
     assert.equal(dm1.status, 200, dm1.body);
@@ -144,7 +145,8 @@ test("Slice 2 parity: 11 /profiles/* member routes and 6 residual member routes 
 
     assert.equal((await call(viewer, "DELETE", `/profiles/${pid}`)).status, 403);
     assert.equal((await call(owner, "DELETE", `/profiles/${pid}`)).status, 200);
-    assert.equal((await call(owner, "DELETE", `/profiles/${pid}`)).status, 404);
+    // (gone: Node's deleteProfile refuses it 400 through accounts/index.ts `save`)
+    assert.equal((await call(owner, "DELETE", `/profiles/${pid}`)).status, 400);
 
     // 2. Residual local-admin -> member door routes + permission & workspace isolation
     // P2-1: GET /host returns real non-zero memTotalBytes via native sampler off actor.

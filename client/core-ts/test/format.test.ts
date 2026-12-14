@@ -311,7 +311,7 @@ test("reported_levels_aliases_empty_and_legacy", () => {
 
 test("deepseek_harness_is_named_thinks_at_its_own_levels_and_runs_on_any_endpoint", () => {
   assert.deepEqual(["claude", "codex", "dsh"].map(f.runtimeLabel), ["Claude Code", "Codex", "DeepSeek Harness"]);
-  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"]);
+  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "fx", "acp", "mar", "codebuddy"]);
   assert.deepEqual(fallback("dsh"), ["low", "medium", "high", "max"]);
   assert.deepEqual(available("dsh", "deepseek-v4", { codex: { "deepseek-v4": ["low"] } }), fallback("dsh"));
   const runs = (id: string, endpoint: string | null = null, protocol: string | null = null) => {
@@ -319,18 +319,18 @@ test("deepseek_harness_is_named_thinks_at_its_own_levels_and_runs_on_any_endpoin
     return at === null ? null : providers.runtimes(providers.uses(at, id));
   };
   // Pi runs wherever DeepSeek Harness does (a station offers either only where it lists it).
-  assert.deepEqual(runs("opencode-go"), ["claude", "codex", "dsh", "pi"]);
+  assert.deepEqual(runs("opencode-go"), ["claude", "codex", "dsh", "pi", "mar"]);
   for (const id of ["command-code", "open-design"]) {
     const source = providers.find(id)!;
     assert.deepEqual([source.group, source.mark, source.auth, source.sessionHeader], ["gateways", id, "bearer", undefined]);
-    assert.deepEqual(runs(id), ["claude", "codex", "dsh", "pi"]);
+    assert.deepEqual(runs(id), ["claude", "codex", "dsh", "pi", "mar"]);
     assert.equal(providers.uses(providers.endpoints(source, null, null)!, id).decision, true, "chat completions: the automatic decisions too");
   }
-  assert.deepEqual(runs("anthropic"), ["claude", "dsh", "pi"]);
-  assert.deepEqual(runs("openai"), ["codex", "dsh", "pi"]);
-  assert.deepEqual(runs("deepseek"), ["dsh", "pi"]);
+  assert.deepEqual(runs("anthropic"), ["claude", "dsh", "pi", "mar"]);
+  assert.deepEqual(runs("openai"), ["codex", "dsh", "pi", "mar"]);
+  assert.deepEqual(runs("deepseek"), ["dsh", "pi", "mar"]);
   assert.deepEqual(runs("jev"), []);
-  assert.deepEqual(runs("cloudflare-ai-gateway", "https://gateway.ai.cloudflare.com/v1/a/b/compat", "chat_completions"), ["dsh", "pi"]);
+  assert.deepEqual(runs("cloudflare-ai-gateway", "https://gateway.ai.cloudflare.com/v1/a/b/compat", "chat_completions"), ["dsh", "pi", "mar"]);
   // Anthropic's protocol at an address given with /v1: clients add /v1/messages to the root above it.
   assert.equal(providers.endpoints(providers.find("custom")!, "http://127.0.0.1:4000/v1/", "anthropic")!.anthropic, "http://127.0.0.1:4000");
   assert.equal(providers.endpoints(providers.find("custom")!, "http://127.0.0.1:4000", "anthropic")!.anthropic, "http://127.0.0.1:4000");
@@ -342,15 +342,15 @@ test("grok_build_is_named_thinks_up_to_max_and_runs_on_xais_own_api_alone", () =
   assert.deepEqual(available("grok", "grok-5", { codex: { "grok-5": ["low"] } }), fallback("grok"));
   assert.deepEqual(available("grok", "grok-5", { grok: { "grok-5": ["low", "high"] } }), ["low", "high"]);
   const runs = (id: string) => providers.runtimes(providers.uses(providers.endpoints(providers.find(id)!, null, null)!, id));
-  assert.deepEqual(runs("xai"), ["codex", "dsh", "grok", "pi"]);
+  assert.deepEqual(runs("xai"), ["codex", "dsh", "grok", "pi", "mar"]);
   // Another provider speaking the same protocol does not run it, nor xAI's endpoints said with no provider.
-  assert.deepEqual(runs("openai"), ["codex", "dsh", "pi"]);
-  assert.deepEqual(providers.runtimes(providers.uses(providers.endpoints(providers.find("xai")!, null, null)!)), ["codex", "dsh", "pi"]);
+  assert.deepEqual(runs("openai"), ["codex", "dsh", "pi", "mar"]);
+  assert.deepEqual(providers.runtimes(providers.uses(providers.endpoints(providers.find("xai")!, null, null)!)), ["codex", "dsh", "pi", "mar"]);
 });
 
 test("cursor_is_named_last_sets_no_effort_and_runs_on_no_providers_key", () => {
   assert.equal(f.runtimeLabel("cursor"), "Cursor");
-  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"]);
+  assert.deepEqual(f.RUNTIMES, ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "fx", "acp", "mar", "codebuddy"]);
   assert.deepEqual([f.efforts("cursor"), fallback("cursor")], [[], []]);
   assert.deepEqual(available("cursor", "composer-2", { codex: { "composer-2": ["low"] } }), []);
   assert.deepEqual(f.makerOf("composer-2"), ["cursor", "Cursor"]);
@@ -416,6 +416,27 @@ test("pi_is_named_pi_everywhere_and_thinks_up_to_max_its_model_clamping_it", () 
   assert.deepEqual(available("pi", "deepseek-v4", { pi: { "deepseek-v4": ["low", "high"] } }), ["low", "high"]);
 });
 
+test("telegram_thread_addresses_parse_consistently", () => {
+  assert.equal(f.isTelegramChat("tg_987654321"), true);
+  assert.equal(f.isTelegramChat("tg_-1001234567890"), true);
+  assert.equal(f.isTelegramChat("tg_abc"), false);
+  assert.equal(f.isTelegramChat("tg_"), false);
+  assert.equal(f.isTelegramChat("tg_12.t3"), false);
+  assert.deepEqual(f.splitThread("tg_987654321/tg_987654321"), ["tg_987654321", "tg_987654321"]);
+  assert.deepEqual(f.splitThread("tg_-1001234567890/tg_-1001234567890.t42"), ["tg_-1001234567890", "tg_-1001234567890.t42"]);
+  assert.equal(f.splitThread("tg_1/tg_2"), null);
+  assert.equal(f.splitThread("tg_1/tg_1.tx"), null);
+  assert.equal(f.splitThread("tg_1/tg_1.t"), null);
+  assert.equal(f.splitThread("tg_1/1727.0001"), null);
+  // The mark an app draws it with: by the connect's surface, else by the chat's id (never Slack's).
+  assert.equal(f.placeKind("telegram:mybot", ""), "telegram");
+  assert.equal(f.placeKind("", "tg_-1001234567890"), "telegram");
+  assert.equal(f.placeKind("slack", "C0OPS"), "slack");
+  assert.equal(f.placeName("telegram:mybot", "tg_5", "Ops group"), "Ops group");
+  assert.equal(typeof f.placeName("telegram:mybot", "tg_5", ""), "string");
+  assert.equal(f.connection({ state: "disconnected" }, "telegram")[1], "offline");
+});
+
 test("weixin_thread_addresses_parse_consistently", () => {
   assert.equal(f.isWeixinChat("o9cq80_abc@im.wechat"), true);
   assert.equal(f.isWeixinChat("wxid_abc123"), true);
@@ -432,4 +453,48 @@ test("weixin_thread_addresses_parse_consistently", () => {
   assert.equal(f.splitThread("alice@im.wechat/alice@im.wechat."), null);
   assert.equal(f.splitThread("wxid_abc123/wxid_other999"), null);
   assert.equal(f.splitThread("wx_legacy_bad/wx_legacy_bad"), null);
+});
+
+test("a projection looks no further than needed and retains both first matches", () => {
+  const reads: number[] = [];
+  const raw = [
+    { channel: "A/B", threadTs: "C" }, { channel: "A", threadTs: "B/C" },
+    { channel: "C", threadTs: "1.0", channelName: 1 }, { channel: "C", channelName: "" },
+    { channel: "C", threadTs: "1.0", channelName: "later" }, { channel: "", threadTs: "" },
+  ];
+  const places = new f.ThreadPlaces(new Proxy(raw, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads.push(Number(key));
+      return Reflect.get(target, key, receiver);
+    },
+  }), true);
+  assert.equal(f.place(places, "bad", 0, new Map()), null);
+  assert.deepEqual(reads, []);
+  assert.equal(places.find("A/B", "C"), raw[0]);
+  assert.deepEqual(reads, [0]);
+  assert.equal(places.find("C"), raw[3]);
+  assert.deepEqual(reads, [0, 1, 2, 3]);
+  assert.equal(places.find("A", "B/C"), raw[1]);
+  assert.equal(places.find("missing"), undefined);
+  assert.equal(places.find("C", "1.0"), raw[2]);
+  assert.equal(places.find("C"), raw[3]);
+  assert.equal(places.find("", ""), raw[5]);
+  assert.equal(places.find("C", ""), undefined);
+  assert.deepEqual(reads, [0, 1, 2, 3, 4, 5]);
+});
+
+test("a first channel lookup includes rows that exact lookups passed", () => {
+  let reads = 0;
+  const first = { channel: "C", get channelName() { reads++; return ""; } };
+  const last = { channel: "C", threadTs: "2.0", channelName: "later" };
+  const tail = { channel: "D", channelName: "tail" };
+  const places = new f.ThreadPlaces([{ channel: "C", channelName: 1 }, first, last, tail]);
+  assert.equal(places.find("C", "2.0"), last);
+  assert.equal(reads, 0);
+  assert.equal(places.find("C"), first);
+  assert.equal(places.find("D"), tail);
+  assert.equal(places.find("missing"), undefined);
+  assert.equal(places.find("C"), first);
+  assert.equal(places.find("C", "2.0"), last);
+  assert.equal(reads, 1);
 });

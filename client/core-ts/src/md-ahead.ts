@@ -7,7 +7,7 @@
 import { Effect } from "effect";
 import type { Data } from "./data.ts";
 import { merge } from "./entries.ts";
-import { MD_READING, mdKey, oldMdKey, refreshMarkdown } from "./markdown.ts";
+import { MD_READING, mdKey, oldMdKey, olderMdKeys, refreshMarkdown } from "./markdown.ts";
 import { current as lang } from "./i18n.ts";
 import { noticeShown } from "./notice-code.ts";
 import { runChangeOf } from "./run-change.ts";
@@ -66,6 +66,8 @@ export class MdAhead {
   /// A kept entry is immutable: reuse its text's key while that entry is held (and the language is), without keeping the entry alive.
   readonly #keys = new WeakMap<object, { lang: string; key: string }>();
   #running = false;
+  /// Moved as every chat kept was let go of (`forgetAll`): what `md.upgrade` holds of what it was reading let go.
+  #gen = 0;
   /// A background step's turn: after what pages wait for (store.ts `turn`).
   readonly #turn: () => Effect.Effect<void>;
 
@@ -97,53 +99,95 @@ export class MdAhead {
   }
 
   /// After a reader change, update trees already on the device as background work too, including old and archived
-  /// chats. The old cache did not keep its source, so read it from each owner's kept entries in bounded pages.
+  /// chats. The old cache did not keep its source, so read it from each owner's kept entries in bounded pages: a task
+  /// of each database's executor (`md.upgrade`, db/maintenance.ts), `n` replies a step.
   #upgrade(): void {
-    this.#runner.fork(Effect.gen({ self: this }, function* () {
-      dbs: for (const db of this.#data.dbs()) {
-        if (db.meta("md_reading_ahead") === String(MD_READING)) continue;
-        let after = { station: "", of: "" };
-        for (;;) {
-          yield* Effect.yieldNow;
-          if (!this.#data.dbs().includes(db)) continue dbs;
-          const owners = db.oldMdOwners(MD_READING, after);
-          if (owners.length === 0) break;
-          for (const owner of owners) {
-            after = owner;
-            let before = Number.MAX_SAFE_INTEGER;
-            const store = this.#data.mdStore(owner.station, owner.of);
-            if (store === undefined) continue;
-            for (;;) {
-              yield* Effect.yieldNow;
-              if (!this.#data.dbs().includes(db)) continue dbs;
-              if (!db.hasOldMd(owner.station, owner.of, MD_READING)) break;
-              const page = db.mdSourcePage(owner.station, owner.of, before);
-              if (page.length === 0) break;
-              before = page[page.length - 1]!.n;
-              const candidates: { text: string; key: string }[] = [];
-              for (const row of page) {
-                for (const text of sourceTexts(row.json)) {
-                  if (text === "") continue;
-                  candidates.push({ text, key: mdKey(text) });
-                }
-              }
-              const kept = store.hasMany && candidates.length > 0 ? store.hasMany(candidates.map((c) => c.key)) : null;
-              for (const c of candidates) {
-                if (kept !== null && kept.has(c.key)) continue;
-                yield* Effect.yieldNow;
-                if (!this.#data.dbs().includes(db)) continue dbs;
-                if (store.has(c.key)) continue;
-                const old = oldMdKey(store, c.key, 1);
-                if (old !== null) timed("md.upgrade", () => refreshMarkdown(c.text, store, old));
-              }
-              // (a page's trees written in one transaction, before its owner is looked at again: `hasOldMd`)
-              this.#data.flushMd();
+    for (const db of this.#data.dbs()) {
+      if (db.readOnly || db.meta("md_reading_ahead") === String(MD_READING)) continue;
+      let after = { station: "", of: "" };
+      let owners: { station: string; of: string }[] = [];
+      // (`old`: the keys of its trees from an older reading not yet met in its sources, read once as it is taken up)
+      let owner: { station: string; of: string; before: number; old: Set<string> } | null = null;
+      let candidates: { text: string; key: string }[] = [];
+      const store = () => (owner === null ? undefined : this.#data.mdStore(owner.station, owner.of));
+      let gen = this.#gen;
+      this.#data.maintain(db, {
+        name: "md.upgrade",
+        step: (ctx) => {
+          // (every chat kept let go of meanwhile: what it held of their replies is of nothing kept, read anew)
+          if (gen !== this.#gen) {
+            gen = this.#gen;
+            candidates = [];
+            owners = [];
+            owner = null;
+            after = { station: "", of: "" };
+          }
+          if (candidates.length > 0) {
+            const s = store();
+            for (const c of candidates.splice(0, ctx.n)) {
+              if (s === undefined || s.has(c.key)) continue;
+              const old = oldMdKey(s, c.key, 1);
+              if (old !== null) timed("md.upgrade", () => refreshMarkdown(c.text, s, old));
+            }
+            // (a page's trees written in one transaction, before its owner is looked at again)
+            if (candidates.length === 0) this.#data.flushMd();
+            return { more: true };
+          }
+          if (owner === null) {
+            if (owners.length === 0) owners = db.oldMdOwners(MD_READING, after);
+            const next = owners.shift();
+            if (next === undefined) {
+              db.setMeta("md_reading_ahead", String(MD_READING));
+              return { more: false };
+            }
+            after = next;
+            owner = { ...next, before: Number.MAX_SAFE_INTEGER, old: new Set() };
+            if (store() === undefined) owner = null;
+            else owner.old = db.oldMdKeys(next.station, next.of, MD_READING);
+            return { more: true };
+          }
+          if (owner.old.size === 0) {
+            owner = null;
+            return { more: true };
+          }
+          const page = db.mdSourcePage(owner.station, owner.of, owner.before);
+          if (page.length === 0) {
+            owner = null;
+            return { more: true };
+          }
+          owner.before = page[page.length - 1]!.n;
+          const found: { text: string; key: string }[] = [];
+          for (const row of page) {
+            for (const text of sourceTexts(row.json)) {
+              if (text === "") continue;
+              const key = mdKey(text);
+              found.push({ text, key });
+              // (its older trees met: read again below, or kept already in this reading)
+              for (const old of olderMdKeys(key, 1)) owner.old.delete(old);
             }
           }
-        }
-        if (!db.readOnly && this.#data.dbs().includes(db)) db.setMeta("md_reading_ahead", String(MD_READING));
-      }
-    }));
+          const s = store();
+          const kept = s?.hasMany && found.length > 0 ? s.hasMany(found.map((c) => c.key)) : null;
+          candidates = found.filter((c) => kept === null || !kept.has(c.key));
+          if (candidates.length === 0) this.#data.flushMd();
+          return { more: true };
+        },
+      });
+    }
+  }
+
+  /// Every chat kept let go of (`cache.clearAll`, data.ts `onClearedAll`): nothing waits to be read ahead, and what
+  /// `md.upgrade` held is read anew; what waited on one read is told now (its trees are none now).
+  forgetAll(): void {
+    this.#gen++;
+    this.#queue.length = 0;
+    this.#queued.clear();
+    for (const countKey of this.#waitingCounts.keys()) {
+      const at = countKey.indexOf("\u0001");
+      this.#changed(countKey.slice(0, at), countKey.slice(at + 1));
+    }
+    this.#waiting.clear();
+    this.#waitingCounts.clear();
   }
 
   /// A chat's entries held changed: what its agents said on its latest page and is not read yet, read in turn, however
@@ -151,7 +195,7 @@ export class MdAhead {
   /// station/topics.ts `#opening`), the page about there too.
   thread(station: string, thread: number): void {
     const id = String(thread);
-    const span = this.#data.logSpan("entry", station, id);
+    const span = this.#data.logEnds("entry", station, id);
     const store = this.#data.mdStore(station, `t:${thread}`);
     if (span === null || store === undefined) return;
     const ranges: [number, number][] = [[Math.max(1, span.max - PAGE + 1), span.max]];

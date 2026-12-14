@@ -1,7 +1,8 @@
 // still.fail's links as what is written names them (src/refLinks.ts), as every client reads them.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { adbOfLink, chatOfLink, copiedRef, draftStyles, draftWords, itemAfter, isChatLink, linkTo, personWords, REF_LINK, REF_MARK, screenOfLink, shareLink, splitBy, stationOfLink } from "../src/refLinks.ts";
+import { markdown, mdForOrigin } from "../src/markdown.ts";
+import { adbOfLink, chatOfLink, copiedRef, draftStyles, draftWords, itemAfter, isChatLink, linkTo, mentionLinksIn, parseMentions, personWords, REF_LINK, REF_MARK, screenOfLink, shareLink, splitBy, stationOfLink } from "../src/refLinks.ts";
 
 const runs = (text: string, pattern: RegExp) => splitBy(text, pattern).map((p) => (typeof p === "string" ? p : [...p]));
 
@@ -24,7 +25,17 @@ test("a_chats_link_is_its_page_or_its_still_fail_link", () => {
   assert.equal(isChatLink("/w/ws/s/st/chats/7"), true);
   assert.equal(isChatLink("https://app.still.fail/w/ws/s/st/chats/7/?history=k2"), true);
   assert.equal(isChatLink("https://app.still.fail/o/ws/st/k1?history=k2"), true);
+  assert.equal(isChatLink("https://app.youdid.wtf/o/ws/st/k1"), true);
+  assert.equal(isChatLink("https://app.still.fail/O/ws/st/k1"), false);
+  assert.equal(isChatLink("https://app.still.fail/o/a?next=evil.com/b/c"), false);
+  assert.equal(isChatLink("https://app.still.fail/o#a/b/c"), false);
+  assert.equal(isChatLink("https://app.still.fail/o/w s/st/k"), false);
+  assert.equal(isChatLink("https://app.stillfail/o/ws/st/k1"), false);
+  assert.equal(isChatLink("https://accounts.google.com/o/oauth2/auth?x=1"), false);
+  assert.equal(isChatLink("http://app.still.fail/o/ws/st/k1"), false);
+  assert.equal(isChatLink("https://app.still.fail:8443/o/ws/st/k1"), false);
   assert.equal(isChatLink("https://app.still.fail/o/ws/st/k1?service=job_1"), false);
+  assert.equal(isChatLink("HTTPS://app.still.fail/o/ws/st/k1?service=preview"), false);
   assert.equal(isChatLink("https://app.still.fail/o/ws/st"), false);
   assert.equal(isChatLink("https://example.com/chats/"), false);
   assert.equal(isChatLink(undefined), false);
@@ -111,6 +122,11 @@ test("a person's words in runs: a chat referenced, a web address written bare, a
   // (a mark opens after an item's mark as after a space; what only looks like an item is none)
   assert.deepEqual(personWords("- _斜_"), [{ text: "• ", li: [0] }, { text: "斜", i: true }]);
   assert.deepEqual(personWords("5 - 3 = 2\n1.5 倍\n-x"), [{ text: "5 - 3 = 2\n1.5 倍\n-x" }]);
+  assert.deepEqual(personWords("[D1](https://app.stillfail/o/ws/st/k1)"), [
+    { text: "[D1](" },
+    { text: "https://app.stillfail/o/ws/st/k1", link: "https://app.stillfail/o/ws/st/k1" },
+    { text: ")" },
+  ]);
   assert.deepEqual(personWords("代码：\n```ts\nconst a = *b*;\n- x\n```\n后面"), [{ text: "代码：\n" }, { text: "const a = *b*;\n- x", pre: true }, { text: "\n后面" }]);
   // Words written with no thought of Markdown stay as written: a mark with no partner on its line, a name's or a
   // path's `_`, `*` in sums and file patterns, a `#`, a fence never closed.
@@ -137,6 +153,17 @@ test("a person's words in runs: a chat referenced, a web address written bare, a
   assert.deepEqual(linkTo("https://app.still.fail/w/ws1/s/st1/terminal/term-1"), { card: "terminal", station: "ws1/st1", terminal: "term-1" });
   assert.deepEqual(linkTo("/w/ws1/s/st1/adb"), { card: "adb", station: "ws1/st1" });
   assert.deepEqual(linkTo("https://app.still.fail/o/ws1/st1/c-1?service=job_1"), { card: "service", station: "ws1/st1", job: "job_1" });
+  assert.deepEqual(linkTo("HTTPS://app.still.fail/o/ws1/st1/c-1?service=preview"), { card: "service", station: "ws1/st1", job: "preview" });
+  assert.equal(linkTo("https://app.still.fail/O/ws1/st1/c-1"), null);
+  assert.deepEqual(linkTo("HTTPS://APP.YOUDID.WTF/o/ws1/st1/c-1"), { chat: true });
+  assert.equal(linkTo("https://app.still.fail/o/a?next=evil.com/b/c"), null);
+  assert.equal(linkTo("https://app.stillfail/o/ws1/st1/c-1"), null);
+  const bad = "https://app.stillfail/o/ws1/st1/c-1";
+  assert.deepEqual(personWords(`[D1](${bad})`), [
+    { text: "[D1](" },
+    { text: bad, link: bad },
+    { text: ")" },
+  ]);
   const svc = "https://app.still.fail/o/ws1/st1/c-1?service=job_1";
   assert.deepEqual(personWords(`打开 [监控面板](${svc}) 或 ${svc}`), [
     { text: "打开 " },
@@ -156,4 +183,52 @@ test("a workflow run or a specific attempt in a message opens a rich preview", (
   assert.deepEqual(linkTo(url), { peek: "run" });
   assert.deepEqual(linkTo(url + "/attempts/2#summary"), { peek: "run" });
   assert.equal(linkTo(url + "/job/123"), null);
+});
+
+test("self-hosted /o/ links work with matching origin while mdForOrigin leaves cached trees untouched", () => {
+  const selfOrigin = "https://cloud.example.com";
+  const selfLink = "https://cloud.example.com/o/other/st/chat%3Ac-1";
+  const cloudLink = "https://app.still.fail/o/other/st/chat%3Ac-1";
+  const badLink = "https://app.stillfail/o/other/st/chat%3Ac-1";
+
+  assert.equal(isChatLink(selfLink), false);
+  assert.equal(isChatLink(selfLink, selfOrigin), true);
+  assert.equal(isChatLink(cloudLink, selfOrigin), false);
+  assert.equal(isChatLink(cloudLink, "https://app.youdid.wtf"), true);
+  assert.equal(isChatLink(badLink, selfOrigin), false);
+
+  assert.equal(parseMentions(`[D1](${selfLink})`, selfOrigin).text, "@D1");
+  assert.equal(mentionLinksIn(`[D1](${selfLink})`, selfOrigin).length, 1);
+  assert.equal(mentionLinksIn(`[D1](${badLink})`, selfOrigin).length, 0);
+
+  assert.deepEqual(personWords(`[D1](${selfLink})`, selfOrigin), [
+    { text: "D1", link: selfLink, ref: true, to: { chat: true } },
+  ]);
+  assert.deepEqual(personWords(`[D1](${selfLink})`, "https://app.still.fail"), [
+    { text: "[D1](" },
+    { text: selfLink, link: selfLink },
+    { text: ")" },
+  ]);
+
+  const rawText = `[self](${selfLink}) and [cloud](${cloudLink})`;
+  const cached = markdown(rawText);
+  const onCloud = mdForOrigin(cached, "https://app.youdid.wtf");
+  assert.equal(onCloud, cached);
+  const onSelf = mdForOrigin(cached, selfOrigin);
+  assert.notEqual(onSelf, cached);
+  assert.equal(JSON.stringify(cached).includes(`"href":"${selfLink}","to":{"chat":true}`), false);
+  assert.equal(JSON.stringify(onSelf).includes(`"href":"${selfLink}","to":{"chat":true}`), true);
+  assert.equal(JSON.stringify(onSelf).includes(`"href":"${cloudLink}","to":{"chat":true}`), false);
+});
+
+test("odd and even escapes agree with parseMentions", () => {
+  const token = "[title](https://app.still.fail/w/ws1/s/st1/chats/c2)";
+  for (const prefix of ["\\", "\\\\", "\\\\\\"]) {
+    const text = prefix + token;
+    const runs = personWords(text);
+    const count = prefix.length === 2 ? 1 : 0;
+    assert.equal(runs.filter((r) => r.ref).length, count);
+    assert.equal(parseMentions(text).mentions.length, count);
+    assert.equal(runs.map((r) => r.text).join(""), count ? prefix + "title" : text);
+  }
 });

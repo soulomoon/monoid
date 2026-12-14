@@ -233,6 +233,11 @@ test("sessions a restart cut off are offered to be taken up again or let be, of 
     assert.equal(overview.interrupted?.count, 2, JSON.stringify(overview.interrupted));
     assert.deepEqual(new Set(overview.interrupted.items.map((i: any) => i.key)), new Set(keys));
     assert.equal((await askOn(conns.joined)("GET", "/overview")).json.interrupted, undefined, "another workspace's are none of theirs");
+    // (all of them, as their card reads them open: the overview's order, another workspace's none)
+    const all = (await ask("GET", "/interrupted")).json;
+    assert.equal(all.count, 2);
+    assert.deepEqual(all.items.map((i: any) => i.key), overview.interrupted.items.map((i: any) => i.key));
+    assert.deepEqual((await askOn(conns.joined)("GET", "/interrupted")).json, { count: 0, items: [] });
     assert.deepEqual((await askOn(conns.joined)("POST", "/sessions/dismiss-interrupted", {})).json, { ok: true, dismissed: 0 });
     // (one that can no longer be taken up is still its workspace's: another's members neither let it go nor count it)
     assert.equal((await ask("POST", `/sessions/${keys[0]}/archive`)).status, 200);
@@ -255,8 +260,8 @@ function keepingClaude(): string {
 mode=new; case " $* " in *" --resume "*) mode=resume ;; esac
 sid=""; cfg=""; listed=0
 while [ $# -gt 0 ]; do case "$1" in --session-id|--resume) sid="$2"; shift ;; --mcp-config) cfg="$2"; shift ;; esac; shift; done
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
-[ -z "$url" ] && [ -f "$cfg" ] && url=$(/usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p' "$cfg")
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
+[ -z "$url" ] && [ -f "$cfg" ] && url=$(/usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p' "$cfg")
 printf '%s %s\\n' "$mode" "$sid" >> "$FAKE_OUT/started"
 while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac

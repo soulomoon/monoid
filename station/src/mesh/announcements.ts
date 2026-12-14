@@ -184,19 +184,25 @@ export class Announcements {
     if (pending.length === 0) return { changed: false, cacheUpdated };
     const written: Announcement[] = [];
     const raced: string[] = [];
-    this.db.exec("BEGIN IMMEDIATE");
-    let committed = false;
+    // Another writer holding the write lock fails this batch at once instead of stalling the main thread for
+    // busy_timeout; the exchange that brought it tries again with its backoff.
+    const timeout = Number(this.db.prepare("PRAGMA busy_timeout").get()!.timeout);
+    this.db.exec("PRAGMA busy_timeout=0");
     try {
-      for (const entry of pending) {
-        if (this.#keep(scope, entry.value.node, entry.value.revision, entry.raw)) written.push(entry.raw);
-        else raced.push(entry.value.node);
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        for (const entry of pending) {
+          if (this.#keep(scope, entry.value.node, entry.value.revision, entry.raw)) written.push(entry.raw);
+          else raced.push(entry.value.node);
+        }
+        this.db.exec("COMMIT");
+      } catch (error) {
+        if (this.db.isTransaction) {
+          try { this.db.exec("ROLLBACK"); } catch { /* the first error is the one told */ }
+        }
+        throw error;
       }
-      this.db.exec("COMMIT");
-      committed = true;
-    } catch (error) {
-      if (!committed) this.db.exec("ROLLBACK");
-      throw error;
-    }
+    } finally { this.db.exec(`PRAGMA busy_timeout=${timeout}`); }
     for (const raw of written) if (this.#remember(scope, raw)) cacheUpdated = true;
     for (const node of raced) if (this.#rememberFromRow(scope, node, this.#selectRow(scope, node))) cacheUpdated = true;
     return { changed: written.length > 0, cacheUpdated };

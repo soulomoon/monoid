@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer as createHttpServer, request } from "node:http";
 import { type AddressInfo, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
@@ -301,10 +301,19 @@ test("P2-1 & P2-3: slow machine profile refresh does not block concurrent overvi
   const home = fresh("p2-home");
   mkdirSync(join(home, ".claude"), { recursive: true });
   writeFileSync(join(home, ".claude/.credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok-slow" } }));
+  const gateDir = fresh("p2-gate");
+  const enteredFile = join(gateDir, "entered");
+  const releaseFifo = join(gateDir, "release.fifo");
+  const quote = (file: string) => `'${file.replaceAll("'", "'\\''")}'`;
   const path = toolsPath({
     claude: `#!/bin/sh
 if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
-  sleep 1.5
+  if [ ! -p ${quote(releaseFifo)} ]; then
+    printf '{"loggedIn":false}\\n'
+    exit 0
+  fi
+  printf 'entered\\n' > ${quote(enteredFile)}
+  IFS= read -r _ < ${quote(releaseFifo)} || exit 1
   printf '{"loggedIn":true,"email":"slow@example.com","subscriptionType":"max"}\\n'
   exit 0
 fi
@@ -316,18 +325,40 @@ exit 1
     await s.next("ready", (m) => m.ready === true);
     const port = (await s.next("mcp", (m) => m.serving === "mcp")).port as number;
 
-    // P2-1: start slow POST /admin-api/profiles/machine and concurrently fetch GET /admin-api/overview
-    const postPromise = ask(port, "/admin-api/profiles/machine", { body: JSON.stringify({ runtime: "claude" }) });
-    await new Promise((r) => setTimeout(r, 150));
-    const t0 = Date.now();
-    const ovRes = await ask(port, "/admin-api/overview");
-    const elapsed = Date.now() - t0;
-    assert.equal(ovRes.status, 200, ovRes.body);
-    assert.ok(elapsed < 800, `overview should not be blocked by 1.5s refresh_now (took ${elapsed}ms)`);
+    // MachineLogins probes at startup. Only the POST's fresh probe may signal entry.
+    await within("initial Claude login probe", 10_000, async () => {
+      const overview = JSON.parse((await ask(port, "/admin-api/overview")).body);
+      return overview.machineLogins.find((l: any) => l.runtime === "claude" && l.loggedIn === false) ?? null;
+    });
+    const fifo = spawnSync("mkfifo", [releaseFifo], { encoding: "utf8" });
+    assert.equal(fifo.status, 0, fifo.stderr);
+    // P2-1: Hold the CLI probe until the overview responds.
+    const releaseFd = openSync(releaseFifo, constants.O_RDWR | constants.O_NONBLOCK);
+    let released = false;
+    let postDone = false;
+    const postPromise = ask(port, "/admin-api/profiles/machine", { body: JSON.stringify({ runtime: "claude" }) }).then((r) => {
+      postDone = true;
+      return r;
+    });
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!existsSync(enteredFile)) {
+        assert.ok(Date.now() < deadline, "claude auth status did not start");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const ovRes = await ask(port, "/admin-api/overview");
+      assert.equal(ovRes.status, 200, ovRes.body);
+      assert.equal(postDone, false, "overview must finish while refresh_now is still blocked inside claude auth status");
 
-    const postRes = await postPromise;
-    assert.equal(postRes.status, 200, postRes.body);
-    assert.equal(JSON.parse(postRes.body).id, "machine-claude");
+      writeSync(releaseFd, "go\n");
+      released = true;
+      const postRes = await postPromise;
+      assert.equal(postRes.status, 200, postRes.body);
+      assert.equal(JSON.parse(postRes.body).id, "machine-claude");
+    } finally {
+      if (!released) writeSync(releaseFd, "go\n");
+      closeSync(releaseFd);
+    }
 
     // P2-3: PUT /admin-api/threads/:id/title with 81 Chinese chars truncates to 80
     const opened = await ask(port, "/admin-api/sessions", { body: JSON.stringify({ runtime: "claude", workspace: fresh("ws") }) });
@@ -426,6 +457,8 @@ test("a Claude chat receives station instructions and resumes its SQLite session
   writeFileSync(join(data, "agent/skills/machines/here.md"), "Fixture station memory", { mode: 0o644 });
   writeFileSync(join(data, "config.json"), JSON.stringify({
     maxWarmClaude: 0,
+    // Naming an untitled chat would resume Claude before the cold restart.
+    askToName: false,
     profiles: [{ id: "cc", name: "cc", runtime: "claude", access: { kind: "api", key: "fixture" }, home: "homes/cc" }],
   }));
   inWorkspace(data);
@@ -502,6 +535,9 @@ test("a Claude chat receives station instructions and resumes its SQLite session
     station = await launch(data, app, env);
     await send(await ready(station), "After restart");
     assert.equal((await completed(key, 2)).runtime_session_id, saved);
+    using db = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true });
+    const turns = db.prepare("SELECT kind FROM turns WHERE session_key=? ORDER BY rowid").all(key);
+    assert.deepEqual(turns.map((turn) => turn.kind), ["message", "message"]);
     assert.deepEqual(readFileSync(join(profile, "launches"), "utf8").trim().split("\n"), ["--session-id " + saved, "--resume " + saved]);
   } finally {
     if (station.child.exitCode === null && station.child.signalCode === null) station.tell({ op: "stop" });

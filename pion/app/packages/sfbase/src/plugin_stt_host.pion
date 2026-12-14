@@ -1,0 +1,938 @@
+import "crypto"
+import "plugin_proto" as proto
+import "wasm_vm"
+
+// A speech-to-text provider (`contributes.provider` of kind `stt`, `monoid-plugin-v1`'s `OP_STT_*`) run on this device,
+// with no station reached: the one session driver the app's speech input uses whatever the service (PR 2's recorder
+// and system dictation say what they hear through the same `SttHostEvents`). Like a view (plugin_view_host.pion) it
+// runs on `pion/wasm_vm` alone and decodes or executes nothing itself: its module hashed against the registry's (or the
+// person's own installed) `wasmSha256`, its manifest cut to what was granted (`plugin_proto`'s `effective_manifest`,
+// the one manifest everything here is checked against), the module audited against that (`audit_wasm`), and its API
+// (`provider.stt`) held to what this app speaks before any of it compiles.
+//
+// The host is Sans-IO towards the network: every request and socket goes through `SttNet`, which the app's shell bridge
+// (`client/shell` `net.rs`) serves in production and tests serve deterministically, each answered later through its
+// callback, so nothing here blocks the app's thread. Every effect is checked by `plugin_proto`'s
+// `check_effect_with` before anything goes, with the person's own `NetOpts::local` ports (the local services they let
+// this plugin reach, at `127.0.0.1`/`[::1]` alone; a name resolving to the loopback stays refused,
+// `check_resolved_for`). A secret is looked up on this device (`secret(key, host)`), added by the host after
+// `plan_secret` (over TLS to a host the manifest names, never in the clear), and nothing echoing it reaches the plugin
+// or the person (`withhold_secret_echoes`). Redirects are not followed: the plugin is handed the answer as it came. A
+// name is resolved once, every address it gave checked, and the request or socket goes to the address checked
+// (`pinned_ip`, the URL's name kept for TLS and `Host`): the network never resolves it again, so no answer changed
+// in between (DNS rebinding) reaches what was refused.
+//
+// A session holds no memory of the plugin's between ops: the host keeps its sockets (`wsConns`) and its `state`, runs
+// one op at a time (what comes meanwhile waits its turn), each on the manifest's fuel and memory within
+// plugin_stt_fuel_most, a `batch` provider's recording kept here (`MAX_STT_BATCH_AUDIO`, cancelled past it, never cut)
+// and handed whole to `OP_STT_END`. A trap, fuel run out or an answer that is not the protocol's ends the session as
+// an error (`on_error`), every socket closed; nothing else of the app is touched. Timers are the embedder's to fire on
+// its clock (`next_due`, `fire_due`), never a loop of the host's own.
+
+///|
+/// The most fuel one op (its continuations together) runs on, whatever the manifest says.
+pub let plugin_stt_fuel_most : Int64 = 100_000_000L
+
+///|
+/// Sockets and timers one session holds at most, and the continuations one op may take.
+pub let plugin_stt_conns_most : Int = 2
+
+///|
+pub let plugin_stt_timers_most : Int = 4
+
+///|
+pub let plugin_stt_steps_most : Int64 = 16L
+
+///|
+/// An HTTP request as the host makes it: its body the bytes that go (each a code unit), the plugin's secret added.
+pub struct SttHttp {
+  pub method : String
+  pub url : String
+  pub headers : Array[proto::Header]
+  pub body : String
+  /// The address checked for the URL's name, to connect to and to nothing else (TLS and `Host` the URL's own).
+  pub pinned_ip : String
+}
+
+///|
+/// How the host reaches the network, each answer given later through its callback. `resolve` a name's addresses;
+/// `http` a request (its status, headers and body); `ws_open` a WebSocket (its id, > 0) whose messages and end the
+/// embedder hands back (`SttHost::ws_frame`, `SttHost::ws_dropped`); `ws_send` a message on one (a binary one's bytes
+/// as code units); `ws_close` one. `http` and `ws_open` connect to the checked address they are given, never resolving
+/// the URL's name again.
+pub struct SttNet {
+  pub resolve : (String, (Result[Array[String], String]) -> Unit) -> Unit
+  pub http : (SttHttp, (Result[(Int, Array[proto::Header], String), String]) -> Unit) -> Unit
+  pub ws_open : (String, String, Array[proto::Header], (Result[Int64, String]) -> Unit) -> Unit
+  pub ws_send : (Int64, String, Bool) -> Result[Unit, String]
+  pub ws_close : (Int64) -> Unit
+}
+
+///|
+/// What a session says as it goes: what it heard (a segment's text, partial or `final`), its end once (`on_done`
+/// after a commit or cancel, `on_error` with a code and words otherwise).
+pub struct SttHostEvents {
+  pub on_transcript : (Int64, String, Bool) -> Unit
+  pub on_done : (String) -> Unit
+  pub on_error : (String, String) -> Unit
+}
+
+///|
+enum SttHostOp {
+  Start(String, Int64, Int64, String, Array[String])
+  Audio(String, Int64)
+  Frame(Int64, String, Bool)
+  End(String, String)
+  Timer(Int64)
+}
+
+///|
+struct SttHostTimer {
+  id : Int64
+  due : Int64
+  seq : Int64
+}
+
+///|
+pub struct SttHost {
+  pub session : String
+  m : proto::Manifest
+  pub mode : String
+  inst : wasm_vm::WasmInstance
+  net : SttNet
+  opts : proto::NetOpts
+  secret : (String, String) -> Option[String]
+  ev : SttHostEvents
+  clock : () -> Int64
+  config : proto::Json
+  given : Array[String]
+  conns : Array[Int64]
+  timers : Array[SttHostTimer]
+  queue : Array[SttHostOp]
+  mut seq : Int64
+  mut state : String
+  // (0 not begun, 1 live, 2 committed and flushing, 3 ended)
+  mut phase : Int
+  mut busy : Bool
+  mut fuel_left : Int64
+  mut steps : Int64
+  mut flush_until : Int64
+  mut next_seq : Int64
+  batch : StringBuilder
+  mut batch_bytes : Int
+  /// Why the host refused what the plugin asked for, the latest 16.
+  pub refused : Array[String]
+  // (an op under way waiting on its effects: its continuation state, its results so far, how many are still out)
+  mut waiting_state : String
+  results : Array[proto::AsyncResult]
+  mut out : Int
+  // (a step's effects being made: a result the network gives at once waits for the rest)
+  mut performing : Bool
+  mut began : Int64
+  mut encoding : String
+}
+
+///|
+/// The API (`provider.stt`) a manifest is held to on this app; experiments (`plugins`) decide its alpha.
+pub fn plugin_stt_api(m : proto::Manifest, allow_alpha : Bool) -> Result[String, String] {
+  match proto::check_surface_api(m, "provider.stt", proto::api_supports_of("provider.stt"), allow_alpha) {
+    proto::ApiCompat::Compatible(v) => Ok(proto::api_version_text(v))
+    c => Err(proto::api_compat_code(c))
+  }
+}
+
+///|
+/// Checks a provider's module before anything runs: hashed against `sha`, the manifest cut to `granted`, a granted
+/// speech-to-text provider at an API this app speaks, the module audited; its effective manifest.
+pub fn plugin_stt_check(sha : String, manifest_text : String, granted : String, bytes : Bytes, allow_alpha : Bool) -> Result[proto::Manifest, String] {
+  let actual = crypto::sha256_hex(bytes)
+  if actual != sha {
+    return Err("module hash " + actual + " is not the registry's " + sha)
+  }
+  let asked = match proto::parse_manifest(manifest_text) {
+    Ok(m) => m
+    Err(issues) => return Err("manifest: " + (if issues.length() > 0 { issues[0].path + " " + issues[0].message } else { "invalid" }))
+  }
+  match plugin_stt_api(asked, allow_alpha) {
+    Err(code) => return Err(code)
+    Ok(_) => ()
+  }
+  let m = proto::effective_of_grants(asked, granted)?
+  if m.contributes.provider != Some("stt") || m.contributes.stt.is_none() {
+    return Err("no speech-to-text provider granted")
+  }
+  let report = proto::audit_wasm(m, bytes, actual)
+  if !report.ok {
+    return Err("audit: " + (if report.issues.length() > 0 { report.issues[0].code + " " + report.issues[0].message } else { "refused" }))
+  }
+  Ok(m)
+}
+
+///|
+fn sh_keep(xs : Array[String], s : String) -> Unit {
+  if xs.length() >= 16 {
+    let rest = xs.copy()
+    xs.clear()
+    for k in 1..<rest.length() {
+      xs.push(rest[k])
+    }
+  }
+  xs.push(s)
+}
+
+///|
+fn sh_u32(x : Int64) -> Int64 {
+  x & 0xffffffffL
+}
+
+///|
+fn sh_fuel(m : proto::Manifest) -> Int64 {
+  if m.limits.fuel_per_call <= 0L || m.limits.fuel_per_call > plugin_stt_fuel_most { plugin_stt_fuel_most } else { m.limits.fuel_per_call }
+}
+
+///|
+/// Begins a host for session `session` of provider `m` (checked by plugin_stt_check) on module `bytes`: compiled,
+/// its `monoid` imports linked (`log`, `now_ms` and the hashes as a view has them, held to `import_allowed_in`),
+/// `monoid_plugin_abi` and `monoid_plugin_init` run. Nothing is said to it yet (`SttHost::start`).
+pub fn SttHost::open(session : String, m : proto::Manifest, bytes : Bytes, net : SttNet, opts : proto::NetOpts, secret : (String, String) -> Option[String], ev : SttHostEvents, clock : () -> Int64, config~ : proto::Json = proto::obj([])) -> Result[SttHost, String] {
+  let pages = if m.limits.max_memory_pages > 0L && m.limits.max_memory_pages <= 256L { m.limits.max_memory_pages } else { 256L }
+  let base = if pages <= 64L { wasm_vm::WasmConfig::sandbox_4mib() } else { wasm_vm::WasmConfig::sandbox_16mib() }
+  let cfg = wasm_vm::WasmConfig::{ ..base, max_pages: pages }
+  let module = wasm_vm::compile(bytes, cfg)?
+  let linker = wasm_vm::HostLinker::new()
+  for imp in module.imports() {
+    let t = match imp.ty {
+      wasm_vm::ImportType::FuncImport(t) if imp.module == proto::HOST_MODULE => t
+      _ => return Err("import " + imp.module + "." + imp.name + " is not served")
+    }
+    let name = imp.name
+    linker.define_func(imp.module, name, t.params(), t.results(), fn(i : wasm_vm::WasmInstance, a : Array[Int64]) -> Result[Array[Int64], wasm_vm::WasmTrap] {
+      Ok(sh_import(m, clock, i, name, a))
+    })
+  }
+  let inst = wasm_vm::instantiate(module, linker, cfg)?
+  inst.set_fuel(sh_fuel(m))
+  match inst.call("monoid_plugin_abi", []) {
+    Ok(r) if r.length() == 1 && r[0] == 1L => ()
+    Ok(_) => return sh_shut(inst, "monoid_plugin_abi is not 1")
+    Err(t) => return sh_shut(inst, viz_trap_text(t))
+  }
+  inst.set_fuel(sh_fuel(m))
+  match sh_called(inst, -1, "{}") {
+    Ok(proto::InvokeResult::Done(_)) => ()
+    Ok(proto::InvokeResult::Err(code, msg)) => return sh_shut(inst, code + ": " + msg)
+    Ok(_) => return sh_shut(inst, "monoid_plugin_init answered no result")
+    Err(e) => return sh_shut(inst, e)
+  }
+  let mode = match m.contributes.stt {
+    Some(st) => st.mode
+    None => "stream"
+  }
+  Ok(SttHost::{
+    session, m, mode, inst, net, opts, secret, ev, clock, config, given: [], conns: [], timers: [], queue: [], seq: 0L, state: "", phase: 0, busy: false,
+    fuel_left: 0L, steps: 0L, flush_until: -1L, next_seq: 0L, batch: StringBuilder::new(), batch_bytes: 0, refused: [], waiting_state: "", results: [],
+    out: 0, performing: false, began: -1L, encoding: "",
+  })
+}
+
+///|
+fn sh_shut(inst : wasm_vm::WasmInstance, e : String) -> Result[SttHost, String] {
+  inst.release_memory() |> ignore
+  Err(e)
+}
+
+///|
+fn sh_import(m : proto::Manifest, clock : () -> Int64, i : wasm_vm::WasmInstance, name : String, a : Array[Int64]) -> Array[Int64] {
+  if proto::import_allowed_in(m, proto::OpClass::Stt, name) is Err(_) {
+    return if name == "log" { [] } else { [if name == "kv_get" || name == "now_ms" { 0L } else { 1L }] }
+  }
+  let arg = fn(k : Int) { if k < a.length() { sh_u32(a[k]) } else { 0L } }
+  match name {
+    "log" => []
+    "now_ms" => [clock()]
+    "crypto_sha256" if arg(1) <= 65536L =>
+    match i.read_mem(arg(0), arg(1).to_int()) {
+      Ok(b) => [if i.write_mem(arg(2), crypto::sha256(b)) is Ok(_) { 0L } else { 1L }]
+      Err(_) => [1L]
+    }
+    "crypto_hmac_sha256" if arg(1) + arg(3) <= 65536L =>
+    match (i.read_mem(arg(0), arg(1).to_int()), i.read_mem(arg(2), arg(3).to_int())) {
+      (Ok(k), Ok(b)) => [if i.write_mem(arg(4), crypto::hmac_sha256(k, b)) is Ok(_) { 0L } else { 1L }]
+      _ => [1L]
+    }
+    "kv_get" => [0L]
+    _ => [1L]
+  }
+}
+
+///|
+fn sh_called(i : wasm_vm::WasmInstance, op : Int, req : String) -> Result[proto::InvokeResult, String] {
+  let b = req.to_bytes()
+  let p = match i.put_bytes(b) {
+    Ok(p) => p
+    Err(t) => return Err(viz_trap_text(t))
+  }
+  let called = if op < 0 {
+    i.call("monoid_plugin_init", [p, b.length().to_int64()])
+  } else {
+    i.call("monoid_plugin_invoke", [op.to_int64(), p, b.length().to_int64()])
+  }
+  let packed = match called {
+    Ok(r) if r.length() == 1 => r[0]
+    Ok(_) => return Err("monoid_plugin_invoke answered no address")
+    Err(t) => return Err(viz_trap_text(t))
+  }
+  let at = (packed >> 32) & 0xffffffffL
+  let n = (packed & 0xffffffffL).to_int()
+  if n > proto::MAX_RESULT_BYTES {
+    return Err("an answer is at most " + proto::MAX_RESULT_BYTES.to_string() + " bytes")
+  }
+  let text = match i.read_mem(at, n) {
+    Ok(t) => t.to_string()
+    Err(e) => return Err(e)
+  }
+  match i.free_ptr(at) {
+    Ok(_) => ()
+    Err(t) => return Err(viz_trap_text(t))
+  }
+  proto::parse_result(text)
+}
+
+///|
+pub fn SttHost::conns(self : SttHost) -> Array[Int64] {
+  self.conns.copy()
+}
+
+///|
+pub fn SttHost::ended(self : SttHost) -> Bool {
+  self.phase == 3
+}
+
+///|
+/// The linear memory the session holds now (0 once ended).
+pub fn SttHost::memory(self : SttHost) -> Int64 {
+  self.inst.memory_size()
+}
+
+///|
+fn SttHost::now(self : SttHost) -> Int64 {
+  (self.clock)()
+}
+
+///|
+fn SttHost::max_ms(self : SttHost) -> Int64 {
+  match self.m.contributes.stt {
+    Some(st) => st.max_duration_sec * 1000L
+    None => proto::DEFAULT_STT_DURATION_SEC * 1000L
+  }
+}
+
+///|
+/// The session's end, said once: every socket closed, the recording and the instance's memory let go of.
+fn SttHost::finish(self : SttHost, code : String, message : String, reason : String) -> Unit {
+  if self.phase == 3 {
+    return
+  }
+  self.phase = 3
+  self.timers.clear()
+  self.queue.clear()
+  for c in self.conns.copy() {
+    (self.net.ws_close)(c)
+  }
+  self.conns.clear()
+  self.batch.reset()
+  self.batch_bytes = 0
+  self.inst.release_memory() |> ignore
+  if code == "" {
+    (self.ev.on_done)(reason)
+  } else {
+    (self.ev.on_error)(code, proto::redact_secrets(self.given, message))
+  }
+}
+
+///|
+fn sh_split(e : String) -> (String, String) {
+  let k = e.index_of(": ")
+  if k > 0 {
+    (e.slice(0, k), e.slice(k + 2, e.length()))
+  } else {
+    ("plugin_failed", e)
+  }
+}
+
+///|
+/// Begins the session (`OP_STT_START`): `encoding` one the provider names, `locale` the person's language.
+pub fn SttHost::start(self : SttHost, encoding : String, sample_rate : Int64, channels : Int64, locale : String, hints : Array[String]) -> Unit {
+  if self.phase != 0 {
+    return
+  }
+  let formats = match self.m.contributes.stt {
+    Some(st) => st.formats
+    None => []
+  }
+  if !formats.contains(encoding) {
+    self.finish("unsupported_format", "this provider does not take " + encoding, "")
+    return
+  }
+  self.phase = 1
+  self.began = self.now()
+  self.encoding = encoding
+  self.push(SttHostOp::Start(encoding, sample_rate, channels, locale, hints))
+}
+
+///|
+/// A piece of live audio (its bytes, each a code unit, `duration_ms` long): handed to a `stream` provider, kept for a
+/// `batch` one (cancelled past `MAX_STT_BATCH_AUDIO`).
+pub fn SttHost::audio(self : SttHost, bytes : String, duration_ms : Int64) -> Unit {
+  if self.phase != 1 {
+    return
+  }
+  if self.mode == "batch" {
+    if self.batch_bytes + bytes.length() > proto::MAX_STT_BATCH_AUDIO {
+      self.cancel_now("too_long", "the recording is longer than this provider takes in one go")
+      return
+    }
+    self.batch.write_string(bytes)
+    self.batch_bytes = self.batch_bytes + bytes.length()
+    return
+  }
+  self.push(SttHostOp::Audio(proto::b64_encode(bytes), duration_ms))
+}
+
+///|
+/// A message socket `conn` read (a binary one's bytes as code units).
+pub fn SttHost::ws_frame(self : SttHost, conn : Int64, frame : String, binary : Bool) -> Unit {
+  if (self.phase != 1 && self.phase != 2) || !self.conns.contains(conn) || proto::echoes_secret(self.given, frame) {
+    return
+  }
+  self.push(SttHostOp::Frame(conn, if binary { proto::b64_encode(frame) } else { frame }, binary))
+}
+
+///|
+/// Socket `conn` ended.
+pub fn SttHost::ws_dropped(self : SttHost, conn : Int64) -> Unit {
+  if !self.conns.contains(conn) {
+    return
+  }
+  self.forget(conn)
+  if self.phase == 2 && self.conns.length() == 0 && !self.busy {
+    self.finish("", "", "commit")
+  } else if self.phase == 1 && self.mode == "stream" && self.conns.length() == 0 {
+    self.cancel_now("stt_unavailable", "the speech-to-text service ended the connection")
+  }
+}
+
+///|
+/// Ends the session: `commit` (a batch provider handed the recording as `mime`) or `cancel`.
+pub fn SttHost::end(self : SttHost, reason : String, mime : String) -> Unit {
+  // (a cancel is taken while the session hears or flushes a commit; a commit only while it hears)
+  if reason != "commit" {
+    if self.phase == 1 || self.phase == 2 {
+      self.cancel_now("", "")
+    }
+    return
+  }
+  if self.phase != 1 {
+    return
+  }
+  if self.mode == "batch" && self.batch_bytes == 0 {
+    self.cancel_now("empty_recording", "nothing was recorded")
+    return
+  }
+  self.push(SttHostOp::End("commit", mime))
+}
+
+///|
+// Cancelled: the plugin told at once (sockets closed whatever it does), said as `code` ("": as the person asked).
+fn SttHost::cancel_now(self : SttHost, code : String, message : String) -> Unit {
+  // (no op waits on a cancel: what was queued is dropped and the plugin told now, its sockets closed after)
+  self.queue.clear()
+  if !self.busy && (self.phase == 1 || self.phase == 2) {
+    // (told on a tank of its own: an op that ran out of fuel still lets the plugin hear it is cancelled; whatever it
+    // answers, the session ends)
+    self.fuel_left = sh_fuel(self.m)
+    let _ = self.invoke(proto::OP_STT_END, [("reason", proto::js("cancel"))])
+  }
+  self.finish(code, message, "cancel")
+}
+
+///|
+/// When the session is next due (a timer, the longest recording, a flush's end); -1 for none.
+pub fn SttHost::next_due(self : SttHost) -> Int64 {
+  if self.phase == 0 || self.phase == 3 {
+    return -1L
+  }
+  let mut due = if self.phase == 1 { self.began + self.max_ms() } else { self.flush_until }
+  for t in self.timers {
+    if due < 0L || t.due < due {
+      due = t.due
+    }
+  }
+  due
+}
+
+///|
+/// Fires what is due by the clock: each timer due (`OP_STT_TIMER`), the longest recording (committed for the person),
+/// a flush's end.
+pub fn SttHost::fire_due(self : SttHost) -> Unit {
+  let began = self.began
+  let now = self.now()
+  let due : Array[SttHostTimer] = []
+  let rest : Array[SttHostTimer] = []
+  for t in self.timers {
+    if t.due <= now { due.push(t) } else { rest.push(t) }
+  }
+  self.timers.clear()
+  for t in rest {
+    self.timers.push(t)
+  }
+  for t in due {
+    self.push(SttHostOp::Timer(t.id))
+  }
+  if self.phase == 1 && began >= 0L && now >= began + self.max_ms() {
+    self.end("commit", "")
+  } else if self.phase == 2 && self.flush_until >= 0L && now >= self.flush_until && !self.busy {
+    self.finish("", "", "commit")
+  }
+}
+
+///|
+fn SttHost::push(self : SttHost, op : SttHostOp) -> Unit {
+  self.queue.push(op)
+  self.pump()
+}
+
+///|
+// Runs what waits, one op at a time, while none waits on the network.
+fn SttHost::pump(self : SttHost) -> Unit {
+  while !self.busy && self.queue.length() > 0 && self.phase != 3 {
+    let op = self.queue[0]
+    let rest = self.queue.copy()
+    self.queue.clear()
+    for k in 1..<rest.length() {
+      self.queue.push(rest[k])
+    }
+    self.run(op)
+  }
+}
+
+///|
+fn SttHost::run(self : SttHost, op : SttHostOp) -> Unit {
+  let (code, fields) = match op {
+    SttHostOp::Start(enc, rate, ch, locale, hints) => {
+      let hs : Array[proto::Json] = []
+      for h in hints {
+        hs.push(proto::js(h))
+      }
+      let fs = [
+        ("sampleRate", proto::ji(rate)),
+        ("channels", proto::ji(ch)),
+        ("encoding", proto::js(enc)),
+        ("locale", proto::js(locale)),
+        ("hints", proto::Json::Arr(hs)),
+      ]
+      for f in proto::handshake_fields(self.m, proto::OP_STT_START, proto::api_supports_of("provider.stt"), true) {
+        fs.push(f)
+      }
+      (proto::OP_STT_START, fs)
+    }
+    SttHostOp::Audio(b64, ms) => {
+      let k = self.next_seq
+      self.next_seq = k + 1L
+      (proto::OP_STT_AUDIO, [("seq", proto::ji(k)), ("audioBase64", proto::js(b64)), ("durationMs", proto::ji(ms))])
+    }
+    SttHostOp::Frame(conn, frame, binary) => (proto::OP_STT_WS_FRAME, [("conn", proto::ji(conn)), ("frame", proto::js(frame)), ("binary", proto::Json::Bool(binary))])
+    SttHostOp::End(reason, mime) => {
+      let fs = [("reason", proto::js(reason))]
+      if self.mode == "batch" {
+        fs.push(("audioBase64", proto::js(proto::b64_encode(self.batch.to_string()))))
+        fs.push(("mimeType", proto::js(if mime != "" { mime } else { stt_host_mime_of(self.encoding) })))
+        self.batch.reset()
+        self.batch_bytes = 0
+      }
+      (proto::OP_STT_END, fs)
+    }
+    SttHostOp::Timer(id) => (proto::OP_STT_TIMER, [("timer", proto::ji(id))])
+  }
+  self.fuel_left = plugin_stt_fuel_most
+  self.steps = 0L
+  match self.invoke(code, fields) {
+    Ok(r) => self.answered(code, r)
+    Err(e) => {
+      let (c, m) = sh_split(e)
+      self.finish(c, m, "")
+    }
+  }
+}
+
+///|
+// One call of the plugin with op `op`'s request, on the op's fuel as far as it has it left.
+fn SttHost::invoke(self : SttHost, op : Int, fields : Array[(String, proto::Json)]) -> Result[proto::InvokeResult, String] {
+  let fs : Array[(String, proto::Json)] = [("sessionId", proto::js(self.session))]
+  if op != proto::OP_STT_START {
+    fs.push(("state", proto::js(self.state)))
+    let ids : Array[proto::Json] = []
+    for c in self.conns {
+      ids.push(proto::ji(c))
+    }
+    fs.push(("wsConns", proto::Json::Arr(ids)))
+  }
+  for f in fields {
+    fs.push(f)
+  }
+  fs.push(("nowMs", proto::ji(self.now())))
+  fs.push(("config", self.config))
+  self.call(op, proto::obj(fs))
+}
+
+///|
+fn SttHost::call(self : SttHost, op : Int, req : proto::Json) -> Result[proto::InvokeResult, String] {
+  let text = proto::json_text(req)
+  if proto::echoes_secret(self.given, text) {
+    return Err("secret_echo_blocked: a request carrying a secret was not delivered")
+  }
+  let tank = if sh_fuel(self.m) < self.fuel_left { sh_fuel(self.m) } else { self.fuel_left }
+  if tank <= 0L {
+    return Err("plugin_failed: the plugin ran out of fuel")
+  }
+  self.inst.set_fuel(tank)
+  let r = sh_called(self.inst, op, text)
+  let left = self.inst.fuel_remaining()
+  self.fuel_left = self.fuel_left - (tank - (if left < 0L { 0L } else { left }))
+  if self.inst.memory_size() > self.m.limits.max_memory_pages * 65536L {
+    return Err("plugin_failed: memory grew past the manifest's " + self.m.limits.max_memory_pages.to_string() + " pages")
+  }
+  match r {
+    Ok(x) => Ok(x)
+    Err(e) => Err("plugin_failed: " + e)
+  }
+}
+
+///|
+// What one call of op `op` answered: its state kept where done, its effects made where pending.
+fn SttHost::answered(self : SttHost, op : Int, r : proto::InvokeResult) -> Unit {
+  match r {
+    proto::InvokeResult::Done(j) => {
+      match proto::jstr(j, "state") {
+        Some(st) if st.length() <= 4096 => self.state = st
+        _ => ()
+      }
+      self.op_done(op)
+    }
+    proto::InvokeResult::Err(code, msg) => self.finish(code, msg, "")
+    proto::InvokeResult::Pending(effects, state) => self.perform_all(op, effects, state)
+  }
+}
+
+///|
+// An op ran to its end: a committed stream flushes until its sockets close, a batch's commit is the end.
+fn SttHost::op_done(self : SttHost, op : Int) -> Unit {
+  self.busy = false
+  if op == proto::OP_STT_END && self.phase == 1 {
+    if self.mode == "batch" || self.conns.length() == 0 {
+      self.finish("", "", "commit")
+      return
+    }
+    self.phase = 2
+    self.flush_until = self.now() + 10000L
+    self.timers.clear()
+  } else if self.phase == 2 && self.conns.length() == 0 {
+    self.finish("", "", "commit")
+    return
+  }
+  self.pump()
+}
+
+///|
+fn SttHost::forget(self : SttHost, conn : Int64) -> Unit {
+  let kept = self.conns.copy()
+  self.conns.clear()
+  for c in kept {
+    if c != conn {
+      self.conns.push(c)
+    }
+  }
+}
+
+///|
+// The effects of a step of op `op`: each checked, those answered at once taken, those the network answers later
+// waited on (the op busy meanwhile); once all are in, the plugin resumed with them.
+fn SttHost::perform_all(self : SttHost, op : Int, effects : Array[proto::Effect], state : String) -> Unit {
+  self.busy = true
+  if state != "" {
+    self.steps = self.steps + 1L
+    let most = if self.m.limits.max_async_steps < plugin_stt_steps_most { self.m.limits.max_async_steps } else { plugin_stt_steps_most }
+    if self.steps > most {
+      self.finish("max_async_steps", "more than " + most.to_string() + " continuations", "")
+      return
+    }
+  }
+  self.waiting_state = state
+  self.results.clear()
+  self.out = 0
+  self.performing = true
+  let mut awaiting = 0L
+  for e in effects {
+    let id = proto::effect_id(e)
+    match proto::check_effect_with(self.m, proto::OpClass::Stt, e, self.opts) {
+      Err(pe) => {
+        sh_keep(self.refused, pe.code + ": " + pe.message)
+        self.results.push(proto::AsyncResult::Failed(id, pe.code, pe.message))
+        continue
+      }
+      Ok(_) => ()
+    }
+    if proto::effect_awaits(e) {
+      awaiting = awaiting + 1L
+      if awaiting > self.m.limits.max_concurrent_ops {
+        self.results.push(proto::AsyncResult::Failed(id, "concurrency", "too many operations in flight"))
+        continue
+      }
+    }
+    self.perform(op, e)
+    if self.phase == 3 {
+      return
+    }
+  }
+  self.performing = false
+  self.settle(op)
+}
+
+///|
+// Resumes the plugin once nothing it waits on is out.
+fn SttHost::settle(self : SttHost, op : Int) -> Unit {
+  if self.out > 0 || self.phase == 3 {
+    return
+  }
+  if self.waiting_state == "" {
+    self.op_done(op)
+    return
+  }
+  let (results, _) = proto::withhold_secret_echoes(self.given, self.results.copy())
+  let req = match proto::async_request_json(self.waiting_state, results, self.now()) {
+    proto::Json::Obj(fs) => {
+      fs.push(("config", self.config))
+      proto::Json::Obj(fs)
+    }
+    j => j
+  }
+  match self.call(proto::OP_ASYNC_COMPLETE, req) {
+    Ok(r) => self.answered(op, r)
+    Err(e) => {
+      let (c, m) = sh_split(e)
+      self.finish(c, m, "")
+    }
+  }
+}
+
+///|
+// The secret header for `u` where `secret_ref` names one: planned (`plan_secret`), looked up on this device.
+fn SttHost::inject(self : SttHost, secret_ref : String, u : proto::ParsedUrl) -> Result[Array[proto::Header], proto::PolicyError] {
+  if secret_ref == "" {
+    return Ok([])
+  }
+  let plan = proto::plan_secret(self.m, secret_ref, u)?
+  match (self.secret)(plan.secret_key, u.host) {
+    Some(v) => {
+      proto::check_secret_value(v)?
+      if !self.given.contains(v) {
+        self.given.push(v)
+      }
+      Ok([proto::Header::{ name: plan.header, value: plan.prefix + v }])
+    }
+    None => Err(proto::policy_err("secret_unset", "no secret `" + secret_ref + "` on this device"))
+  }
+}
+
+///|
+// A name's addresses, each checked (one private answer among public ones is a rebinding attempt), then `go` with the
+// first of them, the one to connect to.
+fn SttHost::resolved(self : SttHost, kind : proto::NetKind, u : proto::ParsedUrl, go : (Result[String, proto::PolicyError]) -> Unit) -> Unit {
+  match u.ip {
+    Some(_) =>
+    match proto::check_resolved_for(self.m, kind, u, u.host, self.opts) {
+      Ok(_) => go(Ok(u.host))
+      Err(pe) => go(Err(pe))
+    }
+    None =>
+    (self.net.resolve)(u.host, fn(r) {
+      match r {
+        Ok(ips) => {
+          if ips.length() == 0 {
+            go(Err(proto::policy_err("dns", "no address for " + u.host)))
+            return
+          }
+          for ip in ips {
+            match proto::check_resolved_for(self.m, kind, u, ip, self.opts) {
+              Err(pe) => {
+                go(Err(pe))
+                return
+              }
+              Ok(_) => ()
+            }
+          }
+          go(Ok(ips[0]))
+        }
+        Err(e) => go(Err(proto::policy_err("dns", e)))
+      }
+    })
+  }
+}
+
+///|
+// One effect, checked already. What the network answers later is counted out and settled as it comes.
+fn SttHost::perform(self : SttHost, op : Int, e : proto::Effect) -> Unit {
+  let id = proto::effect_id(e)
+  let failed = fn(code : String, msg : String) { self.results.push(proto::AsyncResult::Failed(id, code, msg)) }
+  match e {
+    proto::Effect::HttpRequest(_, method, url, headers, body, secret_ref, enc) => {
+      let u = match proto::check_outbound_with(self.m, proto::NetKind::Http, url, self.opts) {
+        Ok(u) => u
+        Err(pe) => return failed(pe.code, pe.message)
+      }
+      let hs = match self.inject(secret_ref, u) {
+        Ok(h) => h
+        Err(pe) => return failed(pe.code, pe.message)
+      }
+      let bytes = if enc == proto::BODY_BASE64 {
+        match proto::b64_decode(body) {
+          Some(b) => b
+          None => return failed("http_body", "a `base64` body must be standard base64")
+        }
+      } else {
+        body
+      }
+      let all = headers.copy()
+      for h in hs {
+        all.push(h)
+      }
+      self.out = self.out + 1
+      self.resolved(proto::NetKind::Http, u, fn(ok) {
+        // (a session ended while the name resolved sends nothing: no recording, no key)
+        if self.phase == 3 {
+          return self.came(op, proto::AsyncResult::Failed(id, "ended", "the session has ended"))
+        }
+        match ok {
+          Err(pe) => self.came(op, proto::AsyncResult::Failed(id, pe.code, pe.message))
+          Ok(ip) =>
+          (self.net.http)(SttHttp::{ method, url: proto::url_text(u), headers: all, body: bytes, pinned_ip: ip }, fn(r) {
+            match r {
+              Ok((status, rh, rb)) =>
+              if rb.length() > proto::MAX_HTTP_BODY {
+                self.came(op, proto::AsyncResult::Failed(id, "http_body", "the answer is larger than the host takes"))
+              } else {
+                self.came(op, proto::AsyncResult::HttpResponse(id, status, rh, rb))
+              }
+              Err(why) => self.came(op, proto::AsyncResult::Failed(id, "network", why))
+            }
+          })
+        }
+      })
+    }
+    proto::Effect::WsConnect(_, url, secret_ref) => {
+      if self.conns.length() >= plugin_stt_conns_most {
+        return failed("ws_limit", "a session holds at most " + plugin_stt_conns_most.to_string() + " sockets")
+      }
+      let u = match proto::check_outbound_with(self.m, proto::NetKind::Ws, url, self.opts) {
+        Ok(u) => u
+        Err(pe) => return failed(pe.code, pe.message)
+      }
+      let hs = match self.inject(secret_ref, u) {
+        Ok(h) => h
+        Err(pe) => return failed(pe.code, pe.message)
+      }
+      self.out = self.out + 1
+      self.resolved(proto::NetKind::Ws, u, fn(ok) {
+        if self.phase == 3 {
+          return self.came(op, proto::AsyncResult::Failed(id, "ended", "the session has ended"))
+        }
+        match ok {
+          Err(pe) => self.came(op, proto::AsyncResult::Failed(id, pe.code, pe.message))
+          Ok(ip) =>
+          (self.net.ws_open)(proto::url_text(u), ip, hs, fn(r) {
+            match r {
+              Ok(conn) => {
+                if self.phase == 3 {
+                  (self.net.ws_close)(conn)
+                } else {
+                  self.conns.push(conn)
+                }
+                self.came(op, proto::AsyncResult::WsOpened(id, conn))
+              }
+              Err(why) => self.came(op, proto::AsyncResult::Failed(id, "network", why))
+            }
+          })
+        }
+      })
+    }
+    proto::Effect::WsSend(_, conn, payload, binary) =>
+    if !self.conns.contains(conn) {
+      failed("ws_unknown", "no such connection")
+    } else {
+      let bytes = if binary {
+        match proto::b64_decode(payload) {
+          Some(b) => b
+          None => return failed("ws_payload", "a binary message's payload must be standard base64")
+        }
+      } else {
+        payload
+      }
+      match (self.net.ws_send)(conn, bytes, binary) {
+        Ok(_) => self.results.push(proto::AsyncResult::Ack(id))
+        Err(why) => failed("ws_closed", why)
+      }
+    }
+    proto::Effect::WsClose(_, conn) =>
+    if !self.conns.contains(conn) {
+      failed("ws_unknown", "no such connection")
+    } else {
+      self.forget(conn)
+      (self.net.ws_close)(conn)
+      self.results.push(proto::AsyncResult::Ack(id))
+    }
+    proto::Effect::SetTimer(_, delay) =>
+    if self.timers.length() >= plugin_stt_timers_most {
+      failed("timer_limit", "a session keeps at most " + plugin_stt_timers_most.to_string() + " timers")
+    } else {
+      self.seq = self.seq + 1L
+      self.timers.push(SttHostTimer::{ id, due: self.now() + (if delay < 100L { 100L } else { delay }), seq: self.seq })
+      self.results.push(proto::AsyncResult::Ack(id))
+    }
+    proto::Effect::EmitTranscript(_, segment, text, fin) =>
+    if proto::echoes_secret(self.given, text) {
+      failed("secret_echo_blocked", "the transcript carried a secret and was withheld")
+    } else {
+      (self.ev.on_transcript)(segment, text, fin)
+      self.results.push(proto::AsyncResult::Ack(id))
+    }
+    _ => failed("effect_forbidden", "not a speech-to-text session's effect")
+  }
+}
+
+///|
+// A result the network gave: kept, and the plugin resumed once nothing else is out.
+fn SttHost::came(self : SttHost, op : Int, r : proto::AsyncResult) -> Unit {
+  if self.phase == 3 {
+    return
+  }
+  self.results.push(r)
+  self.out = self.out - 1
+  if !self.performing {
+    self.settle(op)
+  }
+}
+
+///|
+/// The MIME type audio of `encoding` is uploaded as where a commit names none (one made for the person at the longest
+/// recording); host_plugins' `stt_mime_of` alike.
+pub fn stt_host_mime_of(encoding : String) -> String {
+  match encoding {
+    "wav" => "audio/wav"
+    "ogg/opus" => "audio/ogg"
+    "webm/opus" => "audio/webm"
+    "mp4" | "m4a" => "audio/mp4"
+    "mp3" => "audio/mpeg"
+    "flac" => "audio/flac"
+    _ => "audio/L16"
+  }
+}

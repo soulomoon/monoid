@@ -55,14 +55,21 @@ const H = {
   post(channel, json, bytes) {
     if (!channel) return;
     const first = posted.length === 0;
-    posted.push([String(channel), String(json), bytes ? new Uint8Array(bytes) : new Uint8Array(0)]);
+    const ch = String(channel);
+    const js = String(json);
+    const bs = bytes ? new Uint8Array(bytes) : new Uint8Array(0);
+    const byteLen = Buffer.byteLength(ch, "utf8") + Buffer.byteLength(js, "utf8") + bs.length;
+    posted.push([ch, js, bs, byteLen]);
     if (!first) return;
     if (host.outside) queueMicrotask(() => host.outside(OUTSIDE_POSTED, 0, 0));
     else H.requestFrame();
   },
   postTake() {
-    postTaken = postTaken.concat(posted.splice(0));
+    if (posted.length > 0) postTaken = postTaken.concat(posted.splice(0));
     return postTaken.length;
+  },
+  postPeekBytes() {
+    return postTaken.length === 0 ? -1 : postTaken[0][3];
   },
   postNext() {
     postCur = postTaken.shift() || null;
@@ -70,6 +77,15 @@ const H = {
   },
   postJson: () => (postCur ? postCur[1] : ""),
   postBytes: () => (postCur ? postCur[2] : new Uint8Array(0)),
+  postDrop(channel) {
+    const ch = String(channel || "");
+    let w = 0;
+    for (let i = 0; i < posted.length; i++) {
+      if (posted[i][0] !== ch) posted[w++] = posted[i];
+    }
+    posted.length = w;
+    postTaken = postTaken.filter((m) => m[0] !== ch);
+  },
   fontMetrics(size, _weight, _style, out) {
     out[0] = size * 0.95;
     out[1] = size * 0.25;

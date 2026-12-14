@@ -1,0 +1,157 @@
+#!/bin/sh
+# Resolve the current public endpoint from L4ES-injected SBX_ENDPOINTS (preferred) or
+# fallback RELAY_PUBLIC_IP, obtain/verify the TLS certificate, write /run/stillfail-relay.env
+# and /run/stillfail-relay.toml, and exec iroh-relay.
+# Expose TCP 80 -> 80 for ACME HTTP-01 and the chosen relay port -> 443.
+set -eu
+
+runtime_env=$(python3 - <<'PYEND'
+import ipaddress
+import json
+import os
+import re
+import shlex
+
+def parse_port(raw, label):
+    if isinstance(raw, bool):
+        raise SystemExit(f"Invalid {label}: {raw!r}")
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        raise SystemExit(f"Invalid {label}: {raw!r}")
+    if val < 1 or val > 65535:
+        raise SystemExit(f"Invalid {label}: {val}")
+    return val
+
+raw_endpoints = os.environ.get("SBX_ENDPOINTS", "").strip()
+if raw_endpoints:
+    try:
+        endpoints = json.loads(raw_endpoints)
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"Invalid SBX_ENDPOINTS JSON: {exc}")
+    if not isinstance(endpoints, list):
+        raise SystemExit("SBX_ENDPOINTS must be a JSON array.")
+    relay_eps = []
+    has_http01 = False
+    for ep in endpoints:
+        if not isinstance(ep, dict):
+            raise SystemExit("Each SBX_ENDPOINTS entry must be an object.")
+        host = ep.get("host")
+        if not isinstance(host, str) or not host.strip():
+            raise SystemExit("SBX_ENDPOINTS entry missing valid host.")
+        listen = parse_port(ep.get("listen"), "SBX_ENDPOINTS listen port")
+        target = parse_port(ep.get("target"), "SBX_ENDPOINTS target port")
+        if target == 443:
+            relay_eps.append((host.strip(), listen))
+        if listen == 80 and target == 80:
+            has_http01 = True
+    if len(relay_eps) != 1:
+        raise SystemExit(f"SBX_ENDPOINTS must contain exactly one target=443 mapping (found {len(relay_eps)}).")
+    if not has_http01:
+        raise SystemExit("SBX_ENDPOINTS must expose TCP 80 -> 80 for ACME HTTP-01.")
+    public_ip = str(ipaddress.IPv4Address(relay_eps[0][0]))
+    public_port = relay_eps[0][1]
+else:
+    raw_ip = os.environ.get("RELAY_PUBLIC_IP", "").strip()
+    if not raw_ip:
+        raise SystemExit("Set SBX_ENDPOINTS or RELAY_PUBLIC_IP to the current service endpoint IPv4 address.")
+    public_ip = str(ipaddress.IPv4Address(raw_ip))
+    public_port = parse_port(os.environ.get("RELAY_PUBLIC_PORT", "443"), "RELAY_PUBLIC_PORT")
+
+hostname = os.environ.get("RELAY_HOSTNAME", "").strip()
+if hostname:
+    if not re.fullmatch(r"[A-Za-z0-9.-]{1,253}", hostname):
+        raise SystemExit(f"Invalid RELAY_HOSTNAME: {hostname!r}")
+    url_host = hostname
+else:
+    url_host = public_ip
+
+relay_url = f"https://{url_host}" if public_port == 443 else f"https://{url_host}:{public_port}"
+print(f"RELAY_IP={shlex.quote(public_ip)}")
+print(f"RELAY_URL={shlex.quote(relay_url)}")
+print(f"RELAY_NOW={shlex.quote(relay_url)}")
+PYEND
+)
+
+eval "$runtime_env"
+export RELAY_IP RELAY_URL RELAY_NOW
+
+config=$(python3 - <<'PYCONF'
+import ipaddress
+import os
+import re
+
+raw_ip = os.environ.get("RELAY_IP") or os.environ.get("RELAY_PUBLIC_IP", "")
+public_ip = str(ipaddress.IPv4Address(raw_ip))
+
+mode = os.environ.get("RELAY_ACCESS", "off")
+if mode == "off":
+    access = 'access = "everyone"'
+elif mode in ("observe", "enforce"):
+    keys = os.environ.get("RELAY_TOKEN_KEYS", "").split(",")
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{43}", key) for key in keys):
+        raise SystemExit("Set RELAY_TOKEN_KEYS to comma-separated Ed25519 public keys.")
+    quoted = ", ".join(f'"{key}"' for key in keys)
+    access = "\n".join([
+        "[access.signed_token]",
+        f"keys = [{quoted}]",
+        'issuer = "stillfail-cloud"',
+        'typ = "stillfail-relay+jwt"',
+        f"enforce = {'true' if mode == 'enforce' else 'false'}",
+    ])
+else:
+    raise SystemExit("Set RELAY_ACCESS to off, observe, or enforce.")
+
+def parse_u32(name, default, minimum):
+    raw = os.environ.get(name, str(default))
+    try:
+        val = int(raw, 10)
+    except ValueError:
+        raise SystemExit(f"Set {name} to an integer in {minimum}..4294967295.")
+    if val < minimum or val > 4294967295:
+        raise SystemExit(f"Set {name} to an integer in {minimum}..4294967295.")
+    return val
+
+# iroh-relay refills the token bucket every 100 ms in integer bytes, so < 10 B/s truncates to 0
+# and rejects every client connection at accept().
+rx_bps = parse_u32("RELAY_CLIENT_RX_BYTES_PER_SECOND", 4194304, 10)
+rx_burst = parse_u32("RELAY_CLIENT_RX_MAX_BURST_BYTES", 8388608, 1)
+
+print("\n".join([
+    'enable_relay = true',
+    'http_bind_addr = "127.0.0.1:8080"',
+    # L4ES service expose forwards TCP only; keep QAD off until UDP 7842 ingress exists.
+    'enable_quic_addr_discovery = false',
+    'enable_metrics = true',
+    'metrics_bind_addr = "127.0.0.1:9090"',
+    access,
+    '[limits.client.rx]',
+    f'bytes_per_second = {rx_bps}',
+    f'max_burst_bytes = {rx_burst}',
+    '[tls]',
+    'https_bind_addr = "0.0.0.0:443"',
+    'cert_mode = "Reloading"',
+    f'manual_cert_path = "/etc/letsencrypt/live/{public_ip}/fullchain.pem"',
+    f'manual_key_path = "/etc/letsencrypt/live/{public_ip}/privkey.pem"',
+]))
+PYCONF
+)
+
+# A certificate name per IP also handles an operator or failover updating the endpoint.
+# Certbot keeps the account, key, certificate and renewal config on the data disk.
+set --
+if [ -n "${RELAY_HOSTNAME:-}" ]; then
+    set -- --domain "$RELAY_HOSTNAME" --expand
+fi
+/opt/certbot/bin/certbot certonly --standalone --non-interactive \
+    --agree-tos --register-unsafely-without-email --preferred-profile shortlived \
+    --preferred-challenges http --ip-address "$RELAY_IP" \
+    --cert-name "$RELAY_IP" --keep-until-expiring "$@"
+
+# Publish /run/stillfail-relay.env only after certificate readiness so the load reporter
+# and renewal unit observe a validated endpoint.
+umask 077
+printf '%s\n' "$runtime_env" > /run/stillfail-relay.env.tmp
+mv -f /run/stillfail-relay.env.tmp /run/stillfail-relay.env
+printf '%s\n' "$config" > /run/stillfail-relay.toml
+exec /usr/libexec/stillfail/iroh-relay --config-path /run/stillfail-relay.toml

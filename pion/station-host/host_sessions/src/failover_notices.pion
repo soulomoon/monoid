@@ -16,26 +16,39 @@ fn is_rate_limit_failure(fail_kind : TurnFailKind, msg : String) -> Bool {
   }
 }
 
+// The reasons a failed turn's `detail` begins with (`<reason>: <message>`, sessions_actors `actor_run_turn.pion`),
+// as the cores' `failureText` and `station_sessions` `is_failed_again` / `is_failed_continue` read them.
+let FAILURE_DETAIL_REASONS : Array[String] = ["auth", "refused", "blocked", "denied", "rate_limit", "overloaded", "network", "context", "model", "model_unsupported", "exited", "other", "limit"]
+
+// A failed turn's `detail` as the Node station keeps it (sessions_actors `actor_run_turn.pion`): `<reason>: <message>`.
+// One its runtime ended (`ran`) leads with its failure's kind, else what the message says (`station_drivers::failure_of`,
+// `runtime.ts` `failureOf`); one the station failed itself (its process not opened, its files not restored) with
+// `other`, as the actor's `start_turn_handle_error` says it, but for a limit, which waits for its refill. One already
+// led by a reason is kept as it came.
+fn failure_detail(fail_kind : TurnFailKind, msg : String, ran~ : Bool = true) -> String {
+  let colon = msg.index_of(":")
+  if colon > 0 && FAILURE_DETAIL_REASONS.contains(msg.slice(0, colon)) { return msg }
+  let reason = if is_rate_limit_failure(fail_kind, msg) {
+    "rate_limit"
+  } else if !ran {
+    "other"
+  } else if upstream_failed(fail_kind, msg) {
+    "overloaded"
+  } else {
+    match fail_kind {
+      TurnFailKind::Auth => "auth"
+      TurnFailKind::ModelUnsupported => "model_unsupported"
+      TurnFailKind::Model => "model"
+      _ => station_drivers::failure_reason_to_str(station_drivers::failure_of(msg, station_drivers::FailureWords::empty()))
+    }
+  }
+  reason + ": " + msg
+}
+
 fn insert_station_notice(db : sql_db::Db, key : String, said : String, notice : station_store::EntryNotice, now_ms : Int64) -> Unit {
   let _ = db.tx(fn(t : sql_db::Db) -> Result[Bool, sql_db::SqlError] {
     let thread = match session_notice_thread(t, key)? { Some(id) => id; None => return Ok(false) }
-    let msg = station_store::NewMessage::{
-      thread: thread,
-      ts: None,
-      author_kind: "station",
-      author: "station",
-      agent_identity: None,
-      text: Some(said),
-      attachments: None,
-      quotes: None,
-      declared: None,
-      client: None,
-      card: None,
-      options: None,
-      proposal: None,
-      at: now_ms,
-    }
-    let _ = station_store::insert_message_in_tx(t, msg, notice=Some(notice))?
+    let _ = station_says_in_tx(t, key, thread, said, now_ms, notice=Some(notice))?
     Ok(true)
   })
 }
@@ -100,4 +113,317 @@ fn post_run_switch_notice(
     notice: Some(base_codec::json_stringify(code)),
   }
   insert_station_notice(db, key, said, notice, now_ms)
+}
+
+// How a session ran before and runs after a configure write (`station/src/sessions/run-change.ts` `RunShown`).
+struct RunShown {
+  runtime : String
+  model : Option[String]
+  effort : Option[String]
+  fast : Option[Bool]
+  tui : Bool
+  speed : Option[String]
+  profile : String
+  account : Option[String]
+  pinned : Bool
+  context : Option[Int64]
+}
+
+struct ConfigureEffect {
+  before : RunShown
+  after : RunShown
+  updated : Bool
+  afresh_only : Bool
+}
+
+fn RunShown::empty() -> RunShown {
+  RunShown::{
+    runtime: "",
+    model: None,
+    effort: None,
+    fast: None,
+    tui: false,
+    speed: None,
+    profile: "",
+    account: None,
+    pinned: false,
+    context: None,
+  }
+}
+
+fn RunShown::chosen_speed(self : RunShown) -> String {
+  match self.speed {
+    Some(s) if s == "standard" || s == "fast" || s == "ultrafast" => s
+    _ => match self.fast { Some(true) => "fast"; Some(false) => "standard"; None => "" }
+  }
+}
+
+fn RunShown::to_json(self : RunShown) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("runtime", base_codec::json_str(self.runtime)),
+    ("model", match self.model { Some(m) => base_codec::json_str(m); None => base_codec::json_null() }),
+    ("effort", match self.effort { Some(e) => base_codec::json_str(e); None => base_codec::json_null() }),
+    ("fast", match self.fast { Some(b) => base_codec::json_bool(b); None => base_codec::json_null() }),
+  ]
+  if self.tui { fs.push(("tui", base_codec::json_bool(true))) }
+  match self.speed { Some(s) if s != "" => fs.push(("speed", base_codec::json_str(s))); _ => () }
+  fs.push(("profile", base_codec::json_str(self.profile)))
+  fs.push(("account", match self.account { Some(a) => base_codec::json_str(a); None => base_codec::json_null() }))
+  fs.push(("pinned", base_codec::json_bool(self.pinned)))
+  fs.push(("context", match self.context { Some(c) => sql_db::int64_to_json(c); None => base_codec::json_null() }))
+  base_codec::json_obj(fs)
+}
+
+fn profile_account_name_in_cfg(cfg : base_codec::Json, id : String) -> Option[String] {
+  if id == "" { return None }
+  match prop(cfg, "profiles") {
+    Arr(ps) => {
+      for p in ps {
+        if field(p, "id") == id {
+          return match base_codec::json_get(p, "name") {
+            Some(Str(n)) => Some(n)
+            _ => None
+          }
+        }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+fn run_shown_from_db(db : sql_db::Db, key : String, cfg : base_codec::Json) -> Result[RunShown, sql_db::SqlError] {
+  let row = match db.first(
+    "SELECT runtime, profile, profile_pinned, model, effort, fast, speed, tui, context FROM sessions WHERE key=?1",
+    [base_codec::json_str(key)],
+  )? {
+    Some(r) => r
+    None => return Err(reject("unknown chat"))
+  }
+  let prof = text_column(row, "profile")
+  Ok(RunShown::{
+    runtime: text_column(row, "runtime"),
+    model: optional(text_column(row, "model")),
+    effort: optional(text_column(row, "effort")),
+    fast: match sql_db::row_val(row, "fast") { Num(n, _) => Some(n != 0.0); _ => None },
+    tui: int_column(row, "tui") == 1L,
+    speed: optional(text_column(row, "speed")),
+    profile: prof,
+    account: profile_account_name_in_cfg(cfg, prof),
+    pinned: int_column(row, "profile_pinned") > 0L,
+    context: match sql_db::row_val(row, "context") { Num(n, _) => Some(n.to_int64()); _ => None },
+  })
+}
+
+fn run_shown_changed(was : RunShown, now : RunShown) -> Bool {
+  was.runtime != now.runtime ||
+  was.model != now.model ||
+  was.effort != now.effort ||
+  was.chosen_speed() != now.chosen_speed() ||
+  was.tui != now.tui
+}
+
+fn run_shown_part_differs(was : RunShown, now : RunShown, part : String) -> Bool {
+  match part {
+    "runtime" => was.runtime != now.runtime
+    "model" => was.model != now.model
+    "effort" => was.effort != now.effort
+    "fast" => was.chosen_speed() != now.chosen_speed()
+    "tui" => was.tui != now.tui
+    "profile" => was.profile != now.profile
+    _ => false
+  }
+}
+
+fn run_shown_part_text(r : RunShown, part : String, lang : host_upkeep::Words) -> String {
+  match part {
+    "runtime" => {
+      let lbl = runtime_title_of(r.runtime)
+      if lbl != "" { lbl } else { station_drivers::runtime_label(station_drivers::RuntimeKind::Claude) }
+    }
+    "model" => match r.model {
+      None => lang.tr("station.notice.runDefaultModel", [])
+      Some(m) => station_ops::model_name(m, lang=Some(lang.lang))
+    }
+    "effort" => match r.effort {
+      Some(e) => e
+      None => lang.tr("station.notice.runDefaultEffort", [])
+    }
+    "fast" => {
+      let sp = r.chosen_speed()
+      if sp == "ultrafast" { "Ultrafast" } else if sp == "fast" { "Fast" } else { lang.tr("station.notice.runStandard", []) }
+    }
+    "tui" => if r.tui { "TUI" } else { "Print" }
+    "profile" => match r.account { Some(a) => a; None => r.profile }
+    _ => ""
+  }
+}
+
+// Posts a `station.notice.runChanged` (with structured `{was, now}` `change` JSON) matching `run-change.ts`.
+fn post_run_changed_notice(w : Option[World], db : sql_db::Db, data : String, key : String, was : RunShown, now : RunShown, now_ms : Int64) -> Unit {
+  let lang = failover_words(w, data)
+  let all_parts = ["runtime", "model", "effort", "fast", "tui", "profile"]
+  let differs : Array[String] = []
+  for p in all_parts {
+    if run_shown_part_differs(was, now, p) { differs.push(p) }
+  }
+  if differs.length() == 0 { return }
+  let changed : Array[String] = if differs.length() > 1 {
+    let kept : Array[String] = []
+    for p in differs { if p != "profile" { kept.push(p) } }
+    kept
+  } else {
+    differs
+  }
+  let was_parts : Array[String] = []
+  let now_parts : Array[String] = []
+  for p in changed {
+    was_parts.push(run_shown_part_text(was, p, lang))
+    now_parts.push(run_shown_part_text(now, p, lang))
+  }
+  let was_side = was_parts.join(" · ")
+  let now_side = now_parts.join(" · ")
+  let words_key = if changed.length() == 1 && changed[0] == "profile" { "station.notice.runAccountChanged" } else { "station.notice.runChanged" }
+  let said = lang.tr(words_key, [("was", was_side), ("now", now_side)])
+  let code = station_ops::notice_code(
+    words_key,
+    args=[("was", base_codec::json_str(was_side)), ("now", base_codec::json_str(now_side))],
+  )
+  let change = base_codec::json_obj([("was", was.to_json()), ("now", now.to_json())])
+  let notice = station_store::EntryNotice::{
+    profile: Some(now.profile),
+    runtime: Some(now.runtime),
+    change: Some(base_codec::json_stringify(change)),
+    notice: Some(base_codec::json_stringify(code)),
+  }
+  insert_station_notice(db, key, said, notice, now_ms)
+}
+
+// Unified post-configure finisher shared across all 5 configure channels (App member settings,
+// local Settings, MCP `chat_configure`, peer `session.configure`, and single-session connect bind sync):
+// 1. Posts `station.notice.runChanged` (before `switch_now` when stopping a live turn, else after `evict_idle`);
+// 2. Runs `try_compact_to_cap`;
+// 3. When idle after a `rate_limit` or `overloaded`/`network:` waiting failure, immediately clears expired
+//    waits and delivers pending input or resumes the session (`lifecycle.ts:475-496`, `actor_run_lifecycle.pion:3234-3270`).
+fn after_session_configured_with(
+  w_opt : Option[World],
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  eff : ConfigureEffect,
+  now_ms : Int64,
+  now_switch~ : Bool = false,
+  on_compact~ : Option[(String) -> Unit] = None,
+  on_deliver~ : Option[(String) -> Unit] = None,
+  on_resume~ : Option[(Map[String, base_codec::Json], Int64, String) -> Bool] = None,
+) -> Unit {
+  if !eff.updated {
+    if eff.afresh_only { told_session(owner, key) }
+    return
+  }
+  let ran_anew = run_shown_changed(eff.before, eff.after)
+  let acp_switch = eff.after.runtime == "acp" && eff.before.runtime == "acp" && eff.before.profile != eff.after.profile
+  let context_changed = eff.before.context != eff.after.context
+  let runtime_changed = eff.before.runtime != eff.after.runtime
+  let mode_changed = eff.before.tui != eff.after.tui
+  let switching = now_switch && (ran_anew || acp_switch) && can_switch_now_run(db, owner, key)
+  if switching {
+    if ran_anew {
+      post_run_changed_notice(w_opt, db, owner.data, key, eff.before, eff.after, now_ms)
+    }
+    let _ = stop_for_switch_now(db, owner, key)
+    told_session(owner, key)
+  } else {
+    if context_changed || runtime_changed || acp_switch || mode_changed {
+      evict_idle(owner, key)
+    }
+    if ran_anew {
+      post_run_changed_notice(w_opt, db, owner.data, key, eff.before, eff.after, now_ms)
+    }
+    told_session(owner, key)
+  }
+  match on_compact { Some(f) => f(key); None => () }
+  if owner.active.contains(key) || has_suspended_turn(owner, key) || owner.rooms.held(key) || moving_here(owner, key) {
+    return
+  }
+  let srow = match db.first(
+    "SELECT * FROM sessions WHERE key=?1 AND archived_at IS NULL AND (ws IS NULL OR (ws NOT LIKE 'handed:%' AND ws NOT LIKE 'coming:%')) AND NOT EXISTS (SELECT 1 FROM handed_over WHERE session=key)",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return
+  }
+  let last = match db.first(
+    "SELECT id, thread, outcome, COALESCE(detail,'') AS detail, COALESCE(declared,'') AS declared FROM turns WHERE session_key=?1 AND ended_at IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(Some(r)) => r
+    _ => return
+  }
+  if text_column(last, "outcome") != "failed" { return }
+  let detail = text_column(last, "detail")
+  let declared = text_column(last, "declared")
+  let is_overloaded_retry = detail.starts_with("overloaded") && declared == "waiting"
+  let is_network_retry = detail.starts_with("network:") && declared == "waiting"
+  let is_rate_limit = detail.starts_with("rate_limit")
+  if !is_rate_limit && !is_overloaded_retry && !is_network_retry { return }
+  let words = if is_overloaded_retry {
+    station_drivers::GO_ON_AFTER_OVERLOADED
+  } else if is_network_retry {
+    station_drivers::GO_ON_AFTER_NETWORK
+  } else {
+    station_drivers::GO_ON_AFTER_SPENT
+  }
+  if has_pending_delivery(db, key, notices=Some(owner.notices)) {
+    cancel_waiting(owner, key)
+    net_forget(owner, key)
+    let _ = owner.failover.refill_failures.remove(key)
+    match on_deliver { Some(f) => f(key); None => () }
+    return
+  }
+  let tid = match sql_db::row_val(last, "thread") {
+    Num(d, _) if d > 0.0 => d.to_int64()
+    _ => match session_notice_thread(db, key) { Ok(Some(t)) => t; _ => 0L }
+  }
+  if tid <= 0L { return }
+  let resumed = match on_resume {
+    Some(f) => f(srow, tid, words)
+    None => false
+  }
+  if !resumed { return }
+  cancel_waiting(owner, key)
+  net_forget(owner, key)
+  let _ = owner.failover.refill_failures.remove(key)
+}
+
+fn after_session_configured(
+  w : World,
+  s : Scope,
+  e : SessionEngine,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  key : String,
+  eff : ConfigureEffect,
+  now_switch~ : Bool = false,
+) -> Unit {
+  after_session_configured_with(
+    Some(w),
+    db,
+    owner,
+    key,
+    eff,
+    owner.wall_ms(w),
+    now_switch=now_switch,
+    on_compact=Some(fn(k : String) -> Unit { let _ = try_compact_to_cap(w, s, e, db, owner, k) }),
+    on_deliver=Some(fn(k : String) -> Unit { match deliver_pending(w, s, e, db, owner, only_keys=Some([k])) { Err(err) => io_eprintln(w, err); _ => () } }),
+    on_resume=Some(fn(srow : Map[String, base_codec::Json], tid : Int64, words : String) -> Bool {
+      match resume_turn(w, s, e, db, owner, srow, key, tid, words) {
+        Err((_, err)) => {
+          io_eprintln(w, "going on with " + key + " after configure failed: " + err)
+          false
+        }
+        Ok(_) => true
+      }
+    }),
+  )
 }

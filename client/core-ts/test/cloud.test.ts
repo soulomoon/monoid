@@ -11,7 +11,7 @@ import { request } from "../src/ops.ts";
 import { laterSleep, Runner } from "../src/runtime.ts";
 import { RELAY, Status, stationWhat, value } from "../src/status.ts";
 import { FakeHost, jsonResponse } from "../src/testing.ts";
-import { TRACES, route } from "../src/route.ts";
+import { TRACES, queryKeys, route } from "../src/route.ts";
 import { EXPORT_MS, Kind, RETRY_MAX_MS, Tracer } from "../src/trace.ts";
 import { ofAddress, Workspaces } from "../src/workspace.ts";
 import * as brand from "../src/brand.ts";
@@ -224,10 +224,6 @@ test("operations_make_their_requests", () => {
   assert.deepEqual([r.target, r.method, r.path, r.body], [{ station: "w/s" }, "POST", "/updates/channel", { channel: "beta" }]);
   r = req("software.auto", { station: "w/s", on: true });
   assert.deepEqual([r.method, r.path, r.body], ["POST", "/updates/auto", { on: true }]);
-  r = req("admin.setBeta", { account: "a", user: "sub-1", on: true });
-  assert.deepEqual([r.method, r.path, r.body], ["POST", "/v1/admin/users/sub-1/beta", { on: true }]);
-  r = req("admin.feedbackStatus", { account: "a", id: "01J0000000000000000000000A", status: "fixed" });
-  assert.deepEqual([r.target, r.method, r.path, r.body], [{ cloud: "a" }, "POST", "/v1/admin/feedback/01J0000000000000000000000A/status", { status: "fixed" }]);
 });
 
 test("pinning_a_chat_goes_by_its_session", () => {
@@ -277,6 +273,18 @@ test("routes_hide_ids_and_queries", () => {
   assert.equal(route("/v1/workspaces/01J8ZK4Q3M5N6P7R8S9T0V1W2X/stations/9f3a"), "/v1/workspaces/:id/stations/:id");
   assert.equal(route("/v1/invitations/preview"), "/v1/invitations/preview");
   assert.equal(route("/admin/api/events"), "/admin/api/events");
+});
+
+test("query_keys_name_the_read_without_its_values", () => {
+  assert.equal(queryKeys("/admin/api/threads/42/entries?after=9&limit=50"), "after,limit");
+  assert.equal(queryKeys("/admin/api/threads/42/entries?from=7&to=7"), "from,to");
+  assert.equal(queryKeys("/admin/api/sessions/abc/files?name=报告.pdf&name=b#x"), "name");
+  assert.equal(queryKeys("/admin/api/threads/42/entries?limit=50&"), "limit");
+  assert.equal(queryKeys("/admin/api/events"), "");
+  assert.equal(queryKeys("/admin/api/events#a?b=1"), "");
+  // (a preview's query is the service's behind it: none of it named)
+  assert.equal(queryKeys("/admin/api/preview/5180/accounts/budget.pdf?access=demo"), "");
+  assert.equal(queryKeys("/preview/5180/x?sk_live_secret"), "");
 });
 
 function exported(bodies: unknown[]) {
@@ -448,15 +456,18 @@ test("nothing_is_recorded_when_off_and_a_dropped_span_is_cancelled", async () =>
   assert.deepEqual((exported(onBodies)[0].attributes as unknown[])[0], { key: "stillfail.cancelled", value: { boolValue: true } });
 });
 
-test("L4ES workspace operations send the token only in the binding body", () => {
-  const args = { account: "owner", workspace: "workspace", url: "https://sandbox.example.test", wakeToken: "sbx_wake_example" };
-  const set = request("workspace.setL4es", args);
-  assert.equal(set?.method, "PUT");
-  assert.equal(set?.path, "/v1/workspaces/workspace/l4es");
-  assert.deepEqual(set?.target, { cloud: "owner" });
-  assert.deepEqual(set?.body, { url: args.url, wake_token: args.wakeToken });
-  const del = request("workspace.deleteL4es", { account: args.account, workspace: args.workspace });
-  assert.equal(del?.method, "DELETE");
-  assert.equal(del?.path, set?.path);
-  assert.equal(del?.body, null);
+test("L4ES workspace operations go to the connect, binding and serverless station routes", () => {
+  const at = { account: "owner", workspace: "workspace" };
+  const connect = request("workspace.connectL4es", at);
+  assert.deepEqual([connect?.method, connect?.path, connect?.target, connect?.body], ["POST", "/v1/workspaces/workspace/l4es/connect", { cloud: "owner" }, {}]);
+  const finish = request("workspace.finishL4es", { ...at, code: "the-code", state: "the-state" });
+  assert.deepEqual([finish?.method, finish?.path, finish?.target, finish?.body], ["POST", "/v1/workspaces/workspace/l4es/finish", { cloud: "owner" }, { code: "the-code", state: "the-state" }]);
+  const del = request("workspace.deleteL4es", at);
+  assert.deepEqual([del?.method, del?.path, del?.body], ["DELETE", "/v1/workspaces/workspace/l4es", null]);
+  const add = request("workspace.addServerless", { ...at, size: "large" });
+  assert.deepEqual([add?.method, add?.path, add?.body], ["POST", "/v1/workspaces/workspace/serverless-stations", { size: "large" }]);
+  const gone = request("workspace.deleteServerless", { ...at, id: "0a1b2c3d4e" });
+  assert.deepEqual([gone?.method, gone?.path, gone?.body], ["DELETE", "/v1/workspaces/workspace/serverless-stations/0a1b2c3d4e", null]);
+  assert.equal(request("workspace.deleteServerless", { ...at, id: "0a1b2c3d4e", force: true })?.path, "/v1/workspaces/workspace/serverless-stations/0a1b2c3d4e?force=1");
+  assert.deepEqual(request("workspace.finishL4es", { ...at, code: "c", state: "s", iss: "https://l4es.example" })?.body, { code: "c", state: "s", iss: "https://l4es.example" });
 });

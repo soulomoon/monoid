@@ -1,0 +1,235 @@
+import "crypto"
+import "station_replica"
+
+test "catalog mark reads a bundle across sixteen leaves and stops on a missing leaf" {
+  let objects : Map[String,Bytes] = Map::new()
+  let ranges = HrRanges::{ asked:0, change_after:0 }
+  let read_range = hr_range_send(objects,ranges)
+  let mut reads = 0
+  let mut fail = false
+  let client = station_replica::S3Client::new(test_s3_target(),fn() -> Int64 { 1700000000000L },
+    fn(method,url,headers,body) {
+      if headers.contains("range") { return read_range(method,url,headers,body) }
+      if method == "GET" && url.contains("/idx/") && ranges.asked > 0 {
+        reads += 1
+        if fail { return test_s3_reply(404,Bytes::new(0)) }
+      }
+      let tag = fn(b : Bytes) -> String { "\"" + crypto::sha256_hex(b) + "\"" }
+      let b = if method == "GET" {
+        match objects.get(url) { Some(v) => v; None => return test_s3_reply(404,Bytes::new(0)) }
+      } else {
+        let old = objects.get(url)
+        let etag = match old { Some(v) => tag(v); None => "" }
+        if (headers.contains("if-none-match") && old.is_some()) || headers.get("if-match").unwrap_or(etag) != etag {
+          return test_s3_reply(412,Bytes::new(0))
+        }
+        objects.set(url,body)
+        body
+      }
+      let h : Map[String,String] = Map::new()
+      h.set("ETag",tag(b))
+      Ok(station_replica::S3HttpResponse::{ status:200,headers:h,body:if method=="GET" { b } else { Bytes::new(0) } })
+  })
+  let access = CatalogAccess::{
+    owner:ORIGIN, formerly:false, pin:None, check:fn(){ Ok(()) },
+    save:fn(_pin,_clear){ Ok(()) }, replay:empty_catalog_replay,
+  }
+  let open = fn() { match Catalog::open(client,"w1",ORIGIN,Some(access)) { Ok(c) => c; Err(e) => panic(e) } }
+  let writer = open()
+  let mut first = ""
+  for i in 0..<256 {
+    let b = i.to_string().to_bytes()
+    let item = station_replica::BundleItem::{ hash:crypto::sha256_hex(b), stored:false, raw_size:b.length(),
+      tier:"T1", expiry:"", session:"", load:fn(){ Ok(b) } }
+    let key = match writer.stage(item) { Ok(v) => v; Err(e) => panic(e) }
+    if i == 0 { first = key }
+  }
+  let pad = page_value(132000)
+  for i in 0..<32 {
+    match writer.set("pad:"+i.to_string(),Some(pad)) { Ok(_) => (); Err(e) => panic(e) }
+  }
+  match writer.commit([],1700000000000L) { Ok(_) => (); Err(e) => panic(e) }
+  let before = objects.length()
+  fail = true
+  let bad = open()
+  bad.released.set(first,true)
+  debug_assert(bad.commit([],1700000000001L).is_err() && reads == 1 && objects.length() == before,"no publication")
+  fail = false
+  ranges.asked = 0
+  reads = 0
+  let cat = open()
+  debug_assert(cat.pages.length() == 16, "more leaves than the cache")
+  cat.released.set(first,true)
+  match cat.flush_bundles(1700000000001L) { Ok(_) => (); Err(e) => panic(e) }
+  debug_assert(reads >= 8 && reads <= 16, "one pass")
+  match cat.entries("d:") {
+    Ok(rows) => debug_assert(rows.length()==1 && rows[0].1.split(" ")[1]=="0","retain the bundle")
+    Err(e) => panic(e)
+  }
+  let before_due = reads
+  match cat.compaction_due(1700000000002L,false) {
+    Ok(due) => debug_assert(!due && reads == before_due,"idle check reads no leaf")
+    Err(e) => panic(e)
+  }
+  reads = 0
+  match cat.compact_bundles(1700000000002L,true) { Ok(_) => (); Err(e) => panic(e) }
+  debug_assert(reads <= 32,"at most one pass each to match and update")
+  match cat.entries("d:") { Ok(rows) => debug_assert(rows.length()==0,"marker removed"); Err(e) => panic(e) }
+}
+
+test "catalog mark publishes 150 attachments together and rewrites the last live item" {
+  let bucket = CaBucket::new()
+  let target = ca_backup_cfg(true,true,15,"kept").s3[0]
+  let now = 1700000000000L
+  let client = station_replica::S3Client::new(target,fn(){ now },bucket.send("kept"))
+  let open = fn() { live_ok(Catalog::open(client,"ws",CA_ORIGIN,Some(catalog_test_access()))) }
+  let writer = open()
+  let hashes : Array[String] = []
+  let puts = bucket.puts
+  for i in 0..<150 {
+    let bytes = ("stored "+i.to_string()).to_bytes()
+    let hash = crypto::sha256_hex(bytes)
+    hashes.push(hash)
+    live_ok(writer.stage_small(hash,bytes.length(),"conversation",fn(){ Ok(bytes) }))
+  }
+  live_ok(writer.commit([]))
+  debug_assert(bucket.puts-puts==4,"bundle, leaf, root and fence")
+  let packs = archive_bundle_keys(bucket.objects)
+  debug_assert(packs.length()==1,"all attachments share one pack")
+  bucket.require_range_key = packs[0]
+  bucket.ranges = 0
+  let cold = open()
+  let hash = hashes[14]
+  let expected = "stored 14".to_bytes()
+  let ref = live_ok(cold.get("c:"+hash)).unwrap_or("")
+  let old_locator = live_ok(cold.get(ref))
+  debug_assert(live_ok(cold.read_small(ref))==expected && bucket.ranges==2,"only the directory and one item")
+
+  let stale = open()
+  live_ok(cold.set("f:"+hash,Some("1")))
+  for released in hashes { live_ok(cold.release_cas(released)) }
+  live_ok(cold.commit([],now))
+  match stale.commit([]) {
+    Err(e) => debug_assert(e.starts_with("S3 412:"),e)
+    Ok(_) => panic("stale writer committed after the release")
+  }
+  let rewrite = open()
+  debug_assert(live_ok(rewrite.entries("c:"))==[("c:"+hash,ref)],"only the live reference remains")
+  live_ok(rewrite.compact_bundles(now,false))
+  live_ok(rewrite.commit([]))
+  let fresh = open()
+  debug_assert(live_ok(fresh.get(ref))!=old_locator && live_ok(fresh.get("p:"+packs[0])).is_none(),"the new locator replaces the old proof")
+  live_ok(fresh.verify_small([ref],eviction=true))
+  debug_assert(live_ok(fresh.read_small(ref))==expected,"the surviving attachment keeps its bytes")
+  debug_assert(!bucket.objects.contains(packs[0]) && archive_bundle_keys(bucket.objects).length()==1,"the old pack is gone")
+}
+
+test "catalog mark publishes a mixed pack rewrite before deleting the old pack and retries retirement" {
+  let bucket = CaBucket::new()
+  let target = ca_backup_cfg(true,true,15,"kept").s3[0]
+  let now = 1700000000000L
+  let send = bucket.send("kept")
+  let mut retiring = ""
+  let mut block_delete = false
+  let mut failed_deletes = 0
+  let client = station_replica::S3Client::new(target,fn(){ now },fn(method,url,headers,body) {
+    if block_delete && method=="POST" && ca_query_param(url,"delete").is_some() && body.to_string().contains(retiring) {
+      failed_deletes += 1
+      return Err("retirement outage")
+    }
+    send(method,url,headers,body)
+  })
+  let open = fn() { live_ok(Catalog::open(client,"ws",CA_ORIGIN,Some(catalog_test_access()))) }
+  let writer = open()
+  let small = "x".to_bytes()
+  let kept = page_value(10000).to_bytes()
+  let gone = crypto::sha256_hex(small)
+  let keep = crypto::sha256_hex(kept)
+  live_ok(writer.stage_small(gone,small.length(),"s",fn(){ Ok(small) }))
+  live_ok(writer.stage_small(keep,kept.length(),"s",fn(){ Ok(kept) }))
+  live_ok(writer.commit([]))
+  let packs = archive_bundle_keys(bucket.objects)
+  debug_assert(packs.length()==1,"one mixed pack")
+  retiring = packs[0]
+
+  let drop = open()
+  let pin = match drop.state { Some(s) => s.pin; None => panic("missing fence") }
+  let tag = live_ok(catalog_s3(drop.fence.session_tag("old",0L)))
+  let event = station_replica::S3Tombstone::{session_tag:tag,archive_id:None,deleted_at:now}
+  live_ok(drop.release_cas(gone))
+  live_ok(drop.commit([event],now))
+  let replayed : Array[station_replica::S3Tombstone] = []
+  let access = CatalogAccess::{..catalog_test_access(),pin:Some(pin),replay:fn(_target,_ws,_origin) {
+    CatalogReplay::{sync:fn(_,_,_){ Ok(()) },stage:fn(_){ () },observe:fn(events){ for item in events { replayed.push(item) }; Ok(()) },submit:fn(){ Ok(()) }}
+  }}
+  let clean = live_ok(Catalog::open(client,"ws",CA_ORIGIN,Some(access)))
+  debug_assert(clean.replayed && replayed.length()==1 && replayed[0].session_tag==tag && replayed[0].deleted_at==now,
+    "reopen from the earlier pin replays the deletion")
+  let due = now+72000000L
+  live_ok(clean.compact_bundles(due-1L,false))
+  debug_assert(!clean.changed() && bucket.objects.contains(retiring),"keep the mixed pack until twenty hours")
+  live_ok(clean.compact_bundles(due,false))
+  debug_assert(clean.changed(),"rewrite at exactly twenty hours")
+  block_delete = true
+  match clean.commit([],due) {
+    Err(e) => debug_assert(e==s3_error_text(station_replica::S3ErrorKind::Offline) && failed_deletes==1,e)
+    Ok(_) => panic("retirement fault was not reached")
+  }
+  block_delete = false
+  debug_assert(bucket.objects.contains(retiring) && archive_bundle_keys(bucket.objects).length()==2,"new pack stored while old bytes remain")
+  let next = open()
+  let ref = live_ok(next.get("c:"+keep)).unwrap_or("")
+  debug_assert(next.previous.contains(retiring) && live_ok(next.get("p:"+retiring)).is_none(),"the published root records the physical retirement")
+  debug_assert(live_ok(next.get("c:"+gone)).is_none() && live_ok(next.read_small(ref))==kept,"the already published rewrite is readable")
+  live_ok(next.commit([],due))
+  debug_assert(!bucket.objects.contains(retiring) && archive_bundle_keys(bucket.objects).length()==1,"reopening can finish the committed retirement")
+}
+
+test "catalog mark fences a paused writer and gives orphans a full day" {
+  let bucket = CaBucket::new()
+  let target = ca_backup_cfg(true,true,15,"kept").s3[0]
+  let first_seen = 1700000000000L
+  let client = station_replica::S3Client::new(target,fn(){ first_seen },bucket.send("kept"))
+  let old_access = catalog_test_access()
+  let new_access = catalog_test_access(owner=CA_NEXT,formerly=true)
+  let open = fn(access : CatalogAccess) { Catalog::open(client,"ws",CA_ORIGIN,Some(access)) }
+  let writer = live_ok(open(old_access))
+  let held = writer.allocate("cas")
+  live_ok(writer.upload(held,"live backup".to_bytes()))
+  live_ok(writer.commit([]))
+
+  let paused = live_ok(open(old_access))
+  let orphan = paused.allocate("cas")
+  live_ok(paused.upload(orphan,"unpublished backup".to_bytes()))
+  let takeover = fn() -> Result[Unit,String] {
+    let next = live_ok(open(new_access))
+    debug_assert(next.owner==CA_NEXT,"replacement has the fence")
+    Ok(())
+  }
+  match paused.commit([],before_publish=Some(takeover)) {
+    Err(e) => debug_assert(e.starts_with("S3 412:"),e)
+    Ok(_) => panic("old writer published after takeover")
+  }
+  debug_assert(open(old_access).is_err(),"old owner cannot reopen for writes")
+  let sweep = fn(now : Int64) {
+    let catalog = live_ok(open(new_access))
+    debug_assert(live_ok(catalog.get("p:"+orphan)).is_none(),"old writer left no published proof")
+    let _ = live_ok(catalog.sweep(now))
+    if catalog.changed() { live_ok(catalog.commit([],now)) }
+  }
+  sweep(first_seen)
+  sweep(first_seen+CLOUD_DAY_MS-1L)
+  debug_assert(bucket.objects.contains(orphan),"keep it for a full day after the first mark")
+  sweep(first_seen+CLOUD_DAY_MS)
+  debug_assert(!bucket.objects.contains(orphan) && bucket.objects.contains(held),"collect only the orphan")
+
+  let catalog = live_ok(open(new_access))
+  let leaf = catalog.path(catalog.pages[catalog.bucket("p:"+held)])
+  let _ = bucket.objects.remove(leaf)
+  let broken = live_ok(open(new_access))
+  match broken.sweep(first_seen+2L*CLOUD_DAY_MS) {
+    Err(e) => debug_assert(e==s3_error_text(station_replica::S3ErrorKind::NotFound),e)
+    Ok(_) => panic("sweep accepted a missing proof leaf")
+  }
+  debug_assert(!broken.changed() && bucket.objects.contains(held),"stop before marking any live bytes for removal")
+}

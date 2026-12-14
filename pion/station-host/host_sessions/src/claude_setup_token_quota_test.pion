@@ -1,0 +1,507 @@
+import "base_codec"
+import "crypto"
+import "host_mesh"
+import "host_runtime"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+test "claude setup_token quota: Checked ok routes through Probe, never QuotaAny, and preserves ok reading" {
+  let dir = scratch("claude-setup-token-quota")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now = 1700000000000L
+
+  let cc_home = dir + "/homes/cc-tok"
+  debug_assert(station_sys::mkdir_p(cc_home), "mkdir cc_home")
+  let token = "sk-ant-oat01-test-setup-token-value"
+  let creds = base_codec::json_obj([
+    ("claudeAiOauth", base_codec::json_obj([
+      ("accessToken", base_codec::json_str(token)),
+      ("scopes", base_codec::json_arr([base_codec::json_str("user:inference")])),
+      ("expiresAt", sql_db::int64_to_json(now + 3600000L)),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(cc_home + "/.credentials.json", base_codec::json_stringify(creds).to_bytes(), mode=384), "write setup token creds")
+
+  let cc_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cc-tok")),
+    ("name", base_codec::json_str("cc-tok")),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/cc-tok")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let codex_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cx-sub")),
+    ("name", base_codec::json_str("cx-sub")),
+    ("runtime", base_codec::json_str("codex")),
+    ("home", base_codec::json_str("homes/cx-sub")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([cc_prof, codex_prof]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config.json")
+
+  let (door, pool) = br_make_door(dir)
+  let owner = wt_test_owner(dir)
+
+  debug_assert(is_local_claude_setup_token_at(dir, cc_prof, now), "cc-tok detected as local claude setup_token")
+  debug_assert(!is_local_claude_setup_token_at(dir, codex_prof, now), "cx-sub is not claude setup_token")
+  debug_assert(!is_local_claude_setup_token_at(dir, br_lent_profile("cc-tok", "host-a"), now), "borrowed profile is not local setup_token")
+
+  // 1) Claude setup_token Checked -> ok with then=false and prev_quota=None: must enqueue Probe, NEVER QuotaAny.
+  let ok_check = base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(now))])
+  keep_checked_at(db, "cc-tok", ok_check, "", false, now)
+  door.checked_follow_up_quota_at(None, db, owner, "cc-tok", false, "ok", None, Some(cc_prof), now)
+
+  let mut probes = 0
+  let mut quota_anys = 0
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      Probe(pid, _, tok, _, _) => {
+        debug_assert(pid == "cc-tok" && tok == token, "Probe targets cc-tok with setup token")
+        probes += 1
+      }
+      QuotaAny(_, _, _, _) => quota_anys += 1
+      _ => ()
+    }
+  }
+  debug_assert(probes == 1, "expected 1 Probe job for claude setup_token")
+  debug_assert(quota_anys == 0, "must never enqueue QuotaAny for claude setup_token")
+
+  // Stored quota was not clobbered to unsupported.
+  let (_, stored_after_probe_submit) = status_of(db, "cc-tok")
+  match stored_after_probe_submit {
+    Some(q) => debug_assert(field(q, "state") != "unsupported", "must not overwrite with unsupported")
+    None => ()
+  }
+
+  // 2) Existing ok reading with matching generation stays ok (never overwritten with unsupported).
+  let gen = crypto::sha256_hex(token.to_bytes())
+  let ok_quota = base_codec::json_obj([
+    ("state", base_codec::json_str("ok")),
+    ("windows", base_codec::json_arr([base_codec::json_obj([("label", base_codec::json_str("5h")), ("usedPercent", base_codec::json_int(12))])])),
+    ("checkedAt", sql_db::int64_to_json(now)),
+  ])
+  keep_quota_at(db, "cc-tok", ok_quota, now)
+  owner.quota_generation.set("cc-tok", gen)
+  let _ = door.token_quota_at(None, db, owner, "cc-tok", false, None, now + 1000L)
+  let (_, stored_ok) = status_of(db, "cc-tok")
+  debug_assert(match stored_ok { Some(q) => field(q, "state") == "ok"; None => false }, "ok quota preserved")
+
+  // 3) Non-setup-token subscription (Codex) still enqueues QuotaAny on Checked -> ok with prev_quota=None.
+  door.checked_follow_up_quota_at(None, db, owner, "cx-sub", false, "ok", None, Some(codex_prof), now)
+  let mut cx_quota_anys = 0
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      QuotaAny(pid, _, _, _) if pid == "cx-sub" => cx_quota_anys += 1
+      _ => ()
+    }
+  }
+  debug_assert(cx_quota_anys == 1, "codex subscription still enqueues QuotaAny")
+
+  // 4) Negative background AskHost token occupying `in_flight_host` releases slot on empty HostSaid without clobbering `ok` quota.
+  let neg_token = -7L
+  door.tokens.borrowed.in_flight_host.set(neg_token, "host-a")
+  door.tokens.borrowed.lanes.set("host-a", HostAskLane::{ running: 1, urgent: [], waiting: station_common::FifoQueue::new() })
+  let res_hs = door.apply_host_said_core(db, neg_token, "cc-tok", false, "", "", false, "", now + 2000L)
+  debug_assert(res_hs.is_ok(), "apply_host_said_core ok for empty background HostSaid")
+  debug_assert(!door.tokens.borrowed.in_flight_host.contains(neg_token), "negative AskHost token released from in_flight_host")
+  debug_assert(door.tokens.borrowed.lanes.length() == 0, "host-a lane released")
+  let (_, stored_after_hs) = status_of(db, "cc-tok")
+  debug_assert(match stored_after_hs { Some(q) => field(q, "state") == "ok"; None => false }, "ok quota preserved after background HostSaid")
+
+  db.close()
+}
+
+test "claude setup_token quota: manual POST /profiles/:id/quota coalesces onto in-flight background Probe and answers ok" {
+  let dir = scratch("claude-setup-token-coalesce-ok")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now = 1700000000000L
+
+  let cc_home = dir + "/homes/cc-tok"
+  debug_assert(station_sys::mkdir_p(cc_home), "mkdir cc_home")
+  let token = "sk-ant-oat01-coalesce-ok-token"
+  let gen = crypto::sha256_hex(token.to_bytes())
+  let creds = base_codec::json_obj([
+    ("claudeAiOauth", base_codec::json_obj([
+      ("accessToken", base_codec::json_str(token)),
+      ("scopes", base_codec::json_arr([base_codec::json_str("user:inference")])),
+      ("expiresAt", sql_db::int64_to_json(now + 3600000L)),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(cc_home + "/.credentials.json", base_codec::json_stringify(creds).to_bytes(), mode=384), "write creds")
+
+  let cc_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cc-tok")),
+    ("name", base_codec::json_str("cc-tok")),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/cc-tok")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([cc_prof]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config")
+
+  let (door, pool) = br_make_door(dir)
+  let owner = wt_test_owner(dir)
+  let ok_check = base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(now))])
+  keep_checked_at(db, "cc-tok", ok_check, "", false, now)
+
+  // 1) Background probe starts (ask = None).
+  let bg = door.token_quota_at(None, db, owner, "cc-tok", false, None, now)
+  debug_assert(bg.is_none(), "background probe started asynchronously")
+  let mut probe_ticket = 0L
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      Probe(pid, _, _, _, t) if pid == "cc-tok" => probe_ticket = t
+      _ => ()
+    }
+  }
+  debug_assert(probe_ticket > 0L, "captured in-flight Probe ticket")
+
+  // 2) Manual POST /profiles/cc-tok/quota arrives while Probe is in flight: must coalesce onto quota_waiters[ticket] and NOT write unsupported.
+  let inbox = host_mesh::PlaneInbox::new()
+  let waiter = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/cc-tok/quota", "{}", "", 501L, inbox)
+  let manual_res = door.token_quota_at(None, db, owner, "cc-tok", true, Some(waiter), now + 10L)
+  debug_assert(manual_res.is_none(), "manual request must coalesce onto in-flight Probe instead of returning unsupported")
+  debug_assert(match door.tokens.quota_waiters.get(probe_ticket) { Some(ws) => ws.length() == 1; None => false }, "waiter attached to quota_waiters[ticket]")
+  let (_, stored_mid) = status_of(db, "cc-tok")
+  debug_assert(stored_mid.is_none(), "DB must not have unsupported written while Probe is in flight")
+
+  // 3) Background Probe completes with kind="told": coalesced waiter receives 200 state="ok" and quota_waiters is drained.
+  let info = "{\"status\":\"allowed\",\"utilization\":0.25,\"resetsAt\":1700010000,\"rateLimitType\":\"five_hour\"}"
+  let _ = door.probed_at(None, db, owner, None, "cc-tok", gen, info, "told", probe_ticket, now + 50L)
+  debug_assert(!door.tokens.quota_waiters.contains(probe_ticket), "quota_waiters drained on probed completion")
+  let (st, body) = pm_take_told(inbox, 501L)
+  debug_assert(st == 200, "waiter answered 200, got " + st.to_string() + " " + body)
+  let ans = match base_codec::json_parse(body) { Ok(j) => j; Err(e) => panic(e) }
+  debug_assert(field(ans, "state") == "ok", "waiter received state=ok, got " + body)
+
+  db.close()
+}
+
+test "claude setup_token quota: waiter coalesced onto in-flight Probe is drained and answered even if forget() triggers probed_early_exit" {
+  let dir = scratch("claude-setup-token-coalesce-forget")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now = 1700000000000L
+
+  let cc_home = dir + "/homes/cc-tok"
+  debug_assert(station_sys::mkdir_p(cc_home), "mkdir cc_home")
+  let token = "sk-ant-oat01-coalesce-forget-token"
+  let gen = crypto::sha256_hex(token.to_bytes())
+  let creds = base_codec::json_obj([
+    ("claudeAiOauth", base_codec::json_obj([
+      ("accessToken", base_codec::json_str(token)),
+      ("scopes", base_codec::json_arr([base_codec::json_str("user:inference")])),
+      ("expiresAt", sql_db::int64_to_json(now + 3600000L)),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(cc_home + "/.credentials.json", base_codec::json_stringify(creds).to_bytes(), mode=384), "write creds")
+
+  let cc_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cc-tok")),
+    ("name", base_codec::json_str("cc-tok")),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/cc-tok")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([cc_prof]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config")
+
+  let (door, pool) = br_make_door(dir)
+  let owner = wt_test_owner(dir)
+  let ok_check = base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(now))])
+  keep_checked_at(db, "cc-tok", ok_check, "", false, now)
+
+  let _ = door.token_quota_at(None, db, owner, "cc-tok", false, None, now)
+  let mut probe_ticket = 0L
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      Probe(pid, _, _, _, t) if pid == "cc-tok" => probe_ticket = t
+      _ => ()
+    }
+  }
+  debug_assert(probe_ticket > 0L, "captured Probe ticket")
+
+  let inbox = host_mesh::PlaneInbox::new()
+  let waiter = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/cc-tok/quota", "{}", "", 502L, inbox)
+  debug_assert(door.token_quota_at(None, db, owner, "cc-tok", true, Some(waiter), now + 10L).is_none(), "waiter coalesced")
+
+  // Profile state forgotten while Probe is in flight; stale probed(ticket) must take probed_early_exit and still answer waiter.
+  door.tokens.forget(owner, "cc-tok")
+  let changed = door.probed_at(None, db, owner, None, "cc-tok", gen, "{}", "told", probe_ticket, now + 50L)
+  debug_assert(!changed, "probed_early_exit returns false")
+  debug_assert(!door.tokens.quota_waiters.contains(probe_ticket), "quota_waiters drained on early exit")
+  let (st, _body) = pm_take_told(inbox, 502L)
+  debug_assert(st == 200, "waiter still received a reply (never leaked/hung), got status " + st.to_string())
+
+  db.close()
+}
+
+test "claude setup_token quota: Order A - restricted stored before manual waiters arrive returns restricted directly and stale Probe does not overwrite" {
+  let dir = scratch("claude-setup-token-restricted-order-a")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now = 1700000000000L
+
+  let cc_home = dir + "/homes/cc-tok"
+  debug_assert(station_sys::mkdir_p(cc_home), "mkdir cc_home")
+  let token = "sk-ant-oat01-restricted-order-a-token"
+  let gen = crypto::sha256_hex(token.to_bytes())
+  let creds = base_codec::json_obj([
+    ("claudeAiOauth", base_codec::json_obj([
+      ("accessToken", base_codec::json_str(token)),
+      ("scopes", base_codec::json_arr([base_codec::json_str("user:inference")])),
+      ("expiresAt", sql_db::int64_to_json(now + 3600000L)),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(cc_home + "/.credentials.json", base_codec::json_stringify(creds).to_bytes(), mode=384), "write creds")
+
+  let cc_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cc-tok")),
+    ("name", base_codec::json_str("cc-tok")),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/cc-tok")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([cc_prof]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config")
+
+  let (door, pool) = br_make_door(dir)
+  let owner = wt_test_owner(dir)
+  let ok_check = base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(now))])
+  keep_checked_at(db, "cc-tok", ok_check, "", false, now)
+
+  // 1) Background Probe starts.
+  debug_assert(door.token_quota_at(None, db, owner, "cc-tok", false, None, now).is_none(), "bg probe started")
+  let mut probe_ticket = 0L
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      Probe(pid, _, _, _, t) if pid == "cc-tok" => probe_ticket = t
+      _ => ()
+    }
+  }
+  debug_assert(probe_ticket > 0L, "captured bg Probe ticket")
+
+  // 2) Account becomes restricted/blocked in DB while Probe is still in flight.
+  let restricted_quota = base_codec::json_obj([
+    ("state", base_codec::json_str("blocked")),
+    ("restricted", base_codec::json_bool(true)),
+    ("detail", base_codec::json_str("account restricted")),
+    ("checkedAt", sql_db::int64_to_json(now + 5L)),
+  ])
+  keep_quota_at(db, "cc-tok", restricted_quota, now + 5L)
+
+  // 3) Two manual quota requests arrive: must NOT attach to quota_waiters, must return restricted directly.
+  let inbox = host_mesh::PlaneInbox::new()
+  let w1 = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/cc-tok/quota", "{}", "", 601L, inbox)
+  let w2 = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/cc-tok/quota", "{}", "", 602L, inbox)
+  let r1 = door.token_quota_at(None, db, owner, "cc-tok", true, Some(w1), now + 10L)
+  let r2 = door.token_quota_at(None, db, owner, "cc-tok", true, Some(w2), now + 11L)
+  debug_assert(!door.tokens.quota_waiters.contains(probe_ticket), "restricted profile must not queue manual waiters")
+  match r1 {
+    Some(rep) => {
+      debug_assert(rep.status == 200, "w1 direct 200")
+      let j = match base_codec::json_parse(rep.body) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(prop(j, "restricted") is Bool(true) && field(j, "state") == "blocked", "w1 got restricted/blocked: " + rep.body)
+    }
+    None => panic("w1 expected direct restricted reply")
+  }
+  match r2 {
+    Some(rep) => {
+      debug_assert(rep.status == 200, "w2 direct 200")
+      let j = match base_codec::json_parse(rep.body) { Ok(v) => v; Err(e) => panic(e) }
+      debug_assert(prop(j, "restricted") is Bool(true) && field(j, "state") == "blocked", "w2 got restricted/blocked: " + rep.body)
+    }
+    None => panic("w2 expected direct restricted reply")
+  }
+
+  // 4) Stale background Probe returns told/allowed: must NOT overwrite restricted/blocked in DB, and no extra replies sent.
+  let info = "{\"status\":\"allowed\",\"utilization\":0.1,\"resetsAt\":1700010000,\"rateLimitType\":\"five_hour\"}"
+  let changed = door.probed_at(None, db, owner, None, "cc-tok", gen, info, "told", probe_ticket, now + 50L)
+  debug_assert(!changed, "stale bg probe exits early without overwriting restricted")
+  let (_, stored_after) = status_of(db, "cc-tok")
+  match stored_after {
+    Some(q) => debug_assert(field(q, "state") == "blocked" && (prop(q, "restricted") is Bool(true)), "DB keeps blocked/restricted")
+    None => panic("expected stored restricted quota")
+  }
+  debug_assert(match inbox.input.try_recv() { Ok(Some(_)) => false; _ => true }, "no extra async replies queued for direct callers")
+
+  db.close()
+}
+
+test "claude setup_token quota: Order B - manual waiters attached before restricted stored get blocked/restricted once and DB stays restricted" {
+  let dir = scratch("claude-setup-token-restricted-order-b")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now = 1700000000000L
+
+  let cc_home = dir + "/homes/cc-tok"
+  debug_assert(station_sys::mkdir_p(cc_home), "mkdir cc_home")
+  let token = "sk-ant-oat01-restricted-order-b-token"
+  let gen = crypto::sha256_hex(token.to_bytes())
+  let creds = base_codec::json_obj([
+    ("claudeAiOauth", base_codec::json_obj([
+      ("accessToken", base_codec::json_str(token)),
+      ("scopes", base_codec::json_arr([base_codec::json_str("user:inference")])),
+      ("expiresAt", sql_db::int64_to_json(now + 3600000L)),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(cc_home + "/.credentials.json", base_codec::json_stringify(creds).to_bytes(), mode=384), "write creds")
+
+  let cc_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cc-tok")),
+    ("name", base_codec::json_str("cc-tok")),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/cc-tok")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([cc_prof]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config")
+
+  let (door, pool) = br_make_door(dir)
+  let owner = wt_test_owner(dir)
+  let ok_check = base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(now))])
+  keep_checked_at(db, "cc-tok", ok_check, "", false, now)
+
+  // 1) Background Probe starts.
+  debug_assert(door.token_quota_at(None, db, owner, "cc-tok", false, None, now).is_none(), "bg probe started")
+  let mut probe_ticket = 0L
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      Probe(pid, _, _, _, t) if pid == "cc-tok" => probe_ticket = t
+      _ => ()
+    }
+  }
+  debug_assert(probe_ticket > 0L, "captured bg Probe ticket")
+
+  // 2) Two manual waiters coalesce onto the in-flight background Probe before restriction happens.
+  let inbox = host_mesh::PlaneInbox::new()
+  let w1 = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/cc-tok/quota", "{}", "", 701L, inbox)
+  let w2 = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/cc-tok/quota", "{}", "", 702L, inbox)
+  debug_assert(door.token_quota_at(None, db, owner, "cc-tok", true, Some(w1), now + 10L).is_none(), "w1 coalesced")
+  debug_assert(door.token_quota_at(None, db, owner, "cc-tok", true, Some(w2), now + 11L).is_none(), "w2 coalesced")
+  debug_assert(match door.tokens.quota_waiters.get(probe_ticket) { Some(ws) => ws.length() == 2; None => false }, "2 waiters attached")
+
+  // 3) Account becomes restricted/blocked in DB before Probe completes.
+  let restricted_quota = base_codec::json_obj([
+    ("state", base_codec::json_str("blocked")),
+    ("restricted", base_codec::json_bool(true)),
+    ("detail", base_codec::json_str("account restricted")),
+    ("checkedAt", sql_db::int64_to_json(now + 20L)),
+  ])
+  keep_quota_at(db, "cc-tok", restricted_quota, now + 20L)
+
+  // 4) Stale background Probe returns told/allowed: must take probed_early_exit, keep DB blocked/restricted, and answer each waiter once with blocked/restricted.
+  let info = "{\"status\":\"allowed\",\"utilization\":0.1,\"resetsAt\":1700010000,\"rateLimitType\":\"five_hour\"}"
+  let changed = door.probed_at(None, db, owner, None, "cc-tok", gen, info, "told", probe_ticket, now + 50L)
+  debug_assert(!changed, "stale bg probe must not overwrite restricted even with coalesced waiters")
+  debug_assert(!door.tokens.quota_waiters.contains(probe_ticket), "quota_waiters drained")
+  let (_, stored_after) = status_of(db, "cc-tok")
+  match stored_after {
+    Some(q) => debug_assert(field(q, "state") == "blocked" && (prop(q, "restricted") is Bool(true)), "DB remains blocked/restricted")
+    None => panic("expected stored restricted quota")
+  }
+  let (st1, body1) = pm_take_told(inbox, 701L)
+  let (st2, body2) = pm_take_told(inbox, 702L)
+  debug_assert(st1 == 200 && st2 == 200, "both waiters answered 200")
+  let j1 = match base_codec::json_parse(body1) { Ok(v) => v; Err(e) => panic(e) }
+  let j2 = match base_codec::json_parse(body2) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(field(j1, "state") == "blocked" && (prop(j1, "restricted") is Bool(true)), "w1 got blocked/restricted: " + body1)
+  debug_assert(field(j2, "state") == "blocked" && (prop(j2, "restricted") is Bool(true)), "w2 got blocked/restricted: " + body2)
+  debug_assert(match inbox.input.try_recv() { Ok(Some(_)) => false; _ => true }, "exactly 1 reply per waiter")
+
+  db.close()
+}
+
+test "claude setup_token quota: suppress_bg_io drops background probe without leaving ghost probing so manual probe runs and answers ok" {
+  let dir = scratch("claude-setup-token-suppress-bg-io")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let now = 1700000000000L
+
+  let cc_home = dir + "/homes/cc-tok"
+  debug_assert(station_sys::mkdir_p(cc_home), "mkdir cc_home")
+  let token = "sk-ant-oat01-suppress-bg-io-token"
+  let gen = crypto::sha256_hex(token.to_bytes())
+  let creds = base_codec::json_obj([
+    ("claudeAiOauth", base_codec::json_obj([
+      ("accessToken", base_codec::json_str(token)),
+      ("scopes", base_codec::json_arr([base_codec::json_str("user:inference")])),
+      ("expiresAt", sql_db::int64_to_json(now + 3600000L)),
+    ])),
+  ])
+  debug_assert(station_sys::write_file_atomic(cc_home + "/.credentials.json", base_codec::json_stringify(creds).to_bytes(), mode=384), "write creds")
+
+  let cc_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cc-tok")),
+    ("name", base_codec::json_str("cc-tok")),
+    ("runtime", base_codec::json_str("claude")),
+    ("home", base_codec::json_str("homes/cc-tok")),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let cfg = base_codec::json_obj([("profiles", base_codec::json_arr([cc_prof]))])
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", base_codec::json_stringify(cfg).to_bytes(), mode=384), "write config")
+
+  let stop = host_runtime::CancelToken::new()
+  let req_box_res : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(64)
+  let box = match req_box_res { Ok(b) => b; Err(e) => panic(e) }
+  let pool = WaitPool::new(1, 64)
+  let door = ProfileDoor::{
+    data: dir,
+    stop: stop,
+    box: box,
+    pool: pool,
+    share: None,
+    logins: open_profile_logins(dir),
+    machine: open_logins(dir),
+    tokens: TokenQuotas::new(suppress_bg_io=true),
+    login_cooldown: ProfileLoginCooldown::new(),
+    asks: Map::new(),
+    pending_overviews: PendingOverviews::new(),
+    next: 0L,
+    next_round: 0L,
+    next_kimi_renew: 0L,
+    kimi_scan_in_flight: false,
+    kimi_backoff: Map::new(),
+  }
+  let owner = wt_test_owner(dir)
+  let ok_check = base_codec::json_obj([("state", base_codec::json_str("ok")), ("checkedAt", sql_db::int64_to_json(now))])
+  keep_checked_at(db, "cc-tok", ok_check, "", false, now)
+
+  // 1) Background probe under suppress_bg_io=true returns None without recording probing or probed_at.
+  let bg = door.token_quota_at(None, db, owner, "cc-tok", false, None, now)
+  debug_assert(bg.is_none(), "suppressed bg probe returns None")
+  debug_assert(!door.tokens.probing.contains("cc-tok"), "suppressed bg probe leaves no ghost probing")
+  debug_assert(!door.tokens.probed_at.contains("cc-tok"), "suppressed bg probe leaves no ghost probed_at")
+  debug_assert(ajq_drain_pool_jobs(pool).length() == 0, "suppressed bg probe enqueues no pool job")
+
+  // 2) Subsequent manual probe enters WaitPool independently and answers 200 state="ok" on probed_at.
+  let inbox = host_mesh::PlaneInbox::new()
+  let ask = host_mesh::MemberAsk::new(pm_viewer("owner"), "POST", "/profiles/cc-tok/quota", "{}", "", 801L, inbox)
+  let man = door.token_quota_at(None, db, owner, "cc-tok", true, Some(ask), now + 10L)
+  debug_assert(man.is_none(), "manual probe submitted asynchronously")
+  let mut manual_ticket = 0L
+  let mut manual_ask_tok = 0L
+  for pj in ajq_drain_pool_jobs(pool) {
+    match pj.work {
+      Probe(pid, _, _, _, t) if pid == "cc-tok" => {
+        manual_ticket = t
+        manual_ask_tok = pj.ask
+      }
+      _ => ()
+    }
+  }
+  debug_assert(manual_ticket > 0L && manual_ask_tok > 0L, "manual Probe enqueued with ask token")
+  let req_ask = door.asker(manual_ask_tok)
+  debug_assert(req_ask.is_some(), "manual ask registered in door.asks")
+  let info = "{\"status\":\"allowed\",\"utilization\":0.33,\"resetsAt\":1700010000,\"rateLimitType\":\"five_hour\"}"
+  let _ = door.probed_at(None, db, owner, req_ask, "cc-tok", gen, info, "told", manual_ticket, now + 50L)
+  let (st, body) = pm_take_told(inbox, 801L)
+  debug_assert(st == 200, "manual probe answered 200, got " + st.to_string() + " " + body)
+  let j = match base_codec::json_parse(body) { Ok(v) => v; Err(e) => panic(e) }
+  debug_assert(field(j, "state") == "ok", "manual probe received state=ok: " + body)
+
+  db.close()
+}

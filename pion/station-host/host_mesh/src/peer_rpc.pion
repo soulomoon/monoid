@@ -278,7 +278,7 @@ fn dispatch_peer_request(sinks : Array[Sink], method : String, asked : PeerReque
   }
 }
 
-enum Step { Connect; Open; Write; WriteBody; Finish; Read; AcceptStream; Handle; Reply; ReplyBody; End }
+enum Step { Connect; Open; Path; Write; WriteBody; Finish; Read; AcceptStream; Handle; Reply; ReplyBody; End }
 
 // Bytes read on a stream: the head line, then what follows it.
 struct Frame {
@@ -380,6 +380,14 @@ struct Exchange {
   mut pooled : Bool
   mut sent_at : Int64
   mut probed : Bool
+  // What the asker counts of it (ask_meter.pion), and the bytes of the write under way on `call_id` and on
+  // `write_call_id`, counted once the stream took them.
+  mut meter : Option[AskMeter]
+  // Till when an ask that goes only on the local network waits for its path to turn direct, and when it is asked next.
+  mut path_until : Int64
+  mut path_again_at : Int64
+  mut c_writing : Int
+  mut w_writing : Int
 }
 
 // A bind that failed is tried again a second after, then after twice as long each time, at most 30 s apart.
@@ -425,7 +433,7 @@ fn PeerTransport::new() -> PeerTransport {
 fn background_peer_method(method : String) -> Bool {
   method.starts_with("lock.") || method.starts_with("memory.") || method.starts_with("ways.") || method.starts_with("stationMarks.") ||
   method == "meshScopes.exchange" || method == "meshRelays.exchange" || method == "sched.policy" || method.starts_with("plugin.") ||
-  method == "share.autoChats"
+  method == "share.autoChats" || method == "mcp.digest" || method == "mcp.changed" || method == "mcp.list"
 }
 
 fn priority_peer_method(method : String) -> Bool {
@@ -437,7 +445,7 @@ fn exchange_for(peer : String, ws : String, head : Bytes, body : Option[Bytes], 
     priority:if answer.is_some() { Some(false) } else { None },background:false,
     deadline:deadline,peer:peer,workspace:ws,wanted_workspace:None,method:"",head:head,body:body,listed:listed,answer:answer,connection:connection,stream:-1L,stage:stage,call_id:0L,
     read_call_id:0L,write_call_id:0L,write_done:false,source_err:"",
-    cancel:host_runtime::CancelToken::new(),cancel_reason:"",spool_gate:None,spool_watch:0L,frame:Frame::new(),source:None,source_at:0L,keep_on_no_bytes:false,allow_lock_off:false,allow_moved_offered:false,allow_rig:false,bootstrap_peer:false,outsider:false,outside:false,outside_as:"",outside_chat:"",outside_put_to:"",outside_msg_to:"",outside_owed:false,outside_reply_ok:false,req_cancelled:None,pooled:false,sent_at:0L,probed:false,
+    cancel:host_runtime::CancelToken::new(),cancel_reason:"",spool_gate:None,spool_watch:0L,frame:Frame::new(),source:None,source_at:0L,keep_on_no_bytes:false,allow_lock_off:false,allow_moved_offered:false,allow_rig:false,bootstrap_peer:false,outsider:false,outside:false,outside_as:"",outside_chat:"",outside_put_to:"",outside_msg_to:"",outside_owed:false,outside_reply_ok:false,req_cancelled:None,pooled:false,sent_at:0L,probed:false,meter:None,c_writing:0,w_writing:0,path_until:0L,path_again_at:0L,
   }
 }
 
@@ -512,6 +520,7 @@ fn Plane::end_unreached(
   stopping : Bool = false,
   relay_disabled : Bool = false,
   secs : Int64 = 0L,
+  dial_failed : Bool = false,
 ) -> Unit {
   if q.connection < 0L && q.answer.is_some() {
     self.inbox.peer_rtts.on_dial_failed(q.peer)
@@ -537,6 +546,8 @@ fn Plane::end_unreached(
     }
     None => ()
   }
+  // (a direct dial to the station failed: what waits for a slot to it would only dial it again, peer_slots.pion)
+  if dial_failed { self.net.bus.dial_failed.set(q.peer, why) }
 }
 
 fn decoded(raw : String) -> base_codec::Json {
@@ -593,6 +604,7 @@ fn Plane::mesh_tick(self : Plane,w : World,now : Int64) -> Unit {
   self.members_tick(now,clock_now_ms(w)/1000L)
   self.front_tick(now)
   self.waiting_tick(now)
+  self.slot_waits_tick(now,clock_now_ms(w)/1000L)
 }
 
 fn Plane::waiting_tick(self : Plane, now : Int64) -> Unit {
@@ -625,12 +637,14 @@ fn Plane::remove_active(self : Plane, q : Exchange) -> Unit {
 
 fn Plane::exchange(self : Plane,q : Exchange,stage : Step,op : mesh_door::ShellEnvelope) -> Unit {
   q.stage=stage
+  q.c_writing=written_by(op)
   q.call_id=self.issue(op)
   self.net.active.set(q.call_id,q)
 }
 
 fn Plane::exchange_write(self : Plane, q : Exchange, stage : Step, op : mesh_door::ShellEnvelope) -> Unit {
   q.stage = stage
+  q.w_writing = written_by(op)
   q.write_call_id = self.issue(op)
   self.net.active.set(q.write_call_id, q)
 }
@@ -650,7 +664,7 @@ fn Plane::start_body_duplex(self : Plane, q : Exchange, now : Int64) -> Unit {
 }
 
 // Start dialing `id` with `request` without touching `answer` on synchronous pre-dial refusal.
-fn Plane::ask_start(self : Plane,wanted : Option[String],id : String,request : base_codec::Json,body : Option[Bytes],listed : Option[String],answer : Reply,now : Int64,secs : Int64,source : Option[station_sys::ReadOnlyFile]=None,allow_lock_off : Bool=false,allow_rig : Bool=false,allow_moved_offered : Bool=false,keep_on_no_bytes : Bool=false,background : Bool=false) -> Result[Unit,(String,Bool)] {
+fn Plane::ask_start(self : Plane,wanted : Option[String],id : String,request : base_codec::Json,body : Option[Bytes],listed : Option[String],answer : Reply,now : Int64,secs : Int64,source : Option[station_sys::ReadOnlyFile]=None,allow_lock_off : Bool=false,allow_rig : Bool=false,allow_moved_offered : Bool=false,keep_on_no_bytes : Bool=false,background : Bool=false,meter : Option[AskMeter]=None) -> Result[Unit,(String,Bool)] {
   let store=self.client.store
   let method=station_common::json_str_field(request,"method").unwrap_or("")
   let has_bytes=body.is_some() || source.is_some()
@@ -668,33 +682,22 @@ fn Plane::ask_start(self : Plane,wanted : Option[String],id : String,request : b
   if !self.net.below_capacity(id,priority,background=background) { return Err((PEER_TRANSPORT_BUSY,true)) }
   let env=station_mesh::PeerRequestEnvelope::{workspace:ws,request:request,has_bytes:has_bytes}
   let head=match station_mesh::encode_peer_request(env,true) { Ok(b) => b; Err(e) => return Err((e,false)) }
-  let mut ips = collect_peer_ips(store, wanted, id, secs)
-  if ips.length()==0 { match self.net.rig_ips.get(id) { Some(xs) => ips = filter_peer_ips(xs); None => () } }
-  let addr=self.dial_addr(ws,id,secs)
   let q=exchange_for(id,ws,head,body,listed,Some(answer),-1L,Connect,now+(if listed.is_some() { LIST_MS } else { CONNECT_MS }))
   q.wanted_workspace=wanted
   q.method=method
+  q.meter=meter
   q.priority=priority
   q.background=background
   q.source=source; q.keep_on_no_bytes=keep_on_no_bytes; q.allow_lock_off=allow_lock_off; q.allow_moved_offered=used_moved_offered; q.allow_rig=used_rig; q.bootstrap_peer=(allow_rig && method=="rig.proof"); q.outside=outside.is_some(); q.outside_owed=outside.is_some() && outside_owed
+  if q.close_ask() {
+    if outside.is_some() { return Err(("peer is not a station of this workspace",false)) }
+    return self.pool_ask_closing(q,now)
+  }
+  let mut ips = collect_peer_ips(store, wanted, id, secs)
+  if ips.length()==0 { match self.net.rig_ips.get(id) { Some(xs) => ips = filter_peer_ips(xs); None => () } }
+  let addr=self.dial_addr(ws,id,secs)
   self.pool_ask(q,addr.relays,ips,now,secs)
   Ok(())
-}
-
-// Dial `id` and ask it `request` in workspace `wanted` (the shared one when absent).
-fn Plane::ask(self : Plane,wanted : Option[String],id : String,request : base_codec::Json,body : Option[Bytes],listed : Option[String],answer : Reply,now : Int64,secs : Int64,source : Option[station_sys::ReadOnlyFile]=None,allow_rig : Bool=false,keep_on_no_bytes : Bool=false,background : Bool=false) -> Unit {
-  if body.is_none() && source.is_none() && self.hub_ask(wanted,id,request,listed,answer,now,secs,background=background) { return }
-  match self.ask_start(wanted,id,request,body,listed,answer,now,secs,source=source,allow_rig=allow_rig,keep_on_no_bytes=keep_on_no_bytes,background=background) {
-    Ok(_) => ()
-    Err((why,unreached)) => {
-      if unreached && self.net.endpoint < 0L && self.mesh_bind_eligible() && self.net.bus.wait_ms > 0L && self.inbox.stopping.load() == 0 {
-        self.net.bus.enqueue_pending(PendingAsk::{ wanted: wanted, peer: id, request: request, body: body, listed: listed, answer: answer, source: source, allow_rig: allow_rig, keep_on_no_bytes: keep_on_no_bytes, background: background, deadline_ms: now + self.net.bus.wait_ms })
-        return
-      }
-      match source { Some(f) => { let _=f.close() }; None => () }
-      if unreached { answer.tell_unreached(why) } else { deliver(answer,Err(why)) }
-    }
-  }
 }
 
 fn Plane::lookup(self : Plane,wanted : Option[String],name : String,answer : Reply,now : Int64,secs : Int64) -> Unit {
@@ -715,7 +718,7 @@ fn Plane::roster(self : Plane,wanted : Option[String],secs : Int64) -> base_code
 
 fn Plane::rosters(self : Plane,secs : Int64) -> base_codec::Json {
   let store=self.client.store
-  let (station,removed,rig)=match store.state { Some(st) => (st.station,st.removed_at.is_some(),st.rig.is_some()); None => ("",false,false) }
+  let (station,home_name,removed,rig)=match store.state { Some(st) => (st.station,st.workspace_name,st.removed_at.is_some(),st.rig.is_some()); None => ("","",false,false) }
   let workspaces : Array[base_codec::Json]=[]
   for m in store.full_memberships(secs.to_double()) {
     let ids : Array[base_codec::Json]=[]
@@ -726,9 +729,16 @@ fn Plane::rosters(self : Plane,secs : Int64) -> base_codec::Json {
     workspaces.push(base_codec::json_obj([("workspace",base_codec::json_str(m.workspace)),("stations",base_codec::json_arr(ids))]))
   }
   base_codec::json_obj([
-    ("station",base_codec::json_str(station)),("home",base_codec::json_str(store.home().unwrap_or(""))),
+    ("station",base_codec::json_str(station)),("home",base_codec::json_str(store.home().unwrap_or(""))),("home_name",base_codec::json_str(home_name)),
     ("current",base_codec::json_bool(store.peers_current && store.state.is_some())),("removed",base_codec::json_bool(removed)),("rig",base_codec::json_bool(rig)),
     ("workspaces",base_codec::json_arr(workspaces)),
+    // (what an account pool checks a consumer's membership token by: this station's origin and grant keys,
+    // membership.pion `verify_membership`)
+    ("origin",base_codec::json_str(match store.state { Some(st) => st.origin; None => "" })),("grant_keys",store.grant_keys(secs.to_double())),
+    ("membership_token",match self.membership_token {
+      Some((tok, exp)) => base_codec::json_obj([("token",base_codec::json_str(tok)),("expires_at",base_codec::json_int64(exp))])
+      None => base_codec::json_null()
+    }),
   ])
 }
 
@@ -745,6 +755,7 @@ fn Plane::described(self : Plane, workspace : String) -> base_codec::Json {
     ("version", base_codec::json_str(self.version)),
     ("tasks", base_codec::json_bool(false)),
     ("peerPool", base_codec::json_bool(true)),
+    ("caps", base_codec::json_arr([base_codec::json_str("modelPolicy")])),
   ]
   let out=base_codec::json_obj(fields)
   match out {

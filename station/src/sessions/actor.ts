@@ -5,7 +5,8 @@
 // each (mb-actor.ts) that answers it with these.
 import { presetCopyOf, presetInstructions } from "./presets.ts";
 import { RenewRefused, ShareNotLent } from "../accounts/console.ts";
-import { markNotice } from "./chat.ts";
+import { markNotice, sessionKey, type ChatSurface } from "./chat.ts";
+import { capChoiceNotice } from "./accounts.ts";
 import { sessionSkills } from "./agent-home.ts";
 import { extractSlashInvocations, formatSkillInvocations, type ResolvedSkill } from "./skills.ts";
 import { writeFile } from "node:fs/promises";
@@ -146,9 +147,10 @@ export type SessionStore = {
 };
 
 /// A chat surface, as far as a session uses one (chat/mod.rs `ChatSurface`).
-export type Surface = {
+export type Surface = Pick<ChatSurface, "platform" | "sessionLink"> & {
   post(thread: { channel: string; threadTs: string }, text: string, files: unknown[]): Promise<string>;
   userName?(user: string): Promise<string | null>;
+  userHandle?(user: string): Promise<string | null>;
   working?(thread: { channel: string; threadTs: string }, messageTs: string | null, status: string, page?: string | null): void;
   standsAt?(thread: { channel: string; threadTs: string }, stands: { kind: "done" | "need" | "left"; words: string | null } | null): void;
   mention?(user: string): string;
@@ -164,6 +166,8 @@ export type SessionDeps = {
   linkSkills(row: any, person?: string): Promise<string>;
   /// Slash-invocable skills resolved for session `key`'s attached runtime, used when a person's message invokes `/<skill>`.
   sessionSkills?(key: string): Promise<readonly ResolvedSkill[]>;
+  /// A move has closed this chat to new turns while the current one finishes.
+  moving?(key: string): boolean;
   /// Pending messages and letters, merged as they are now, read off the station thread.
   pendingDeliveries(key: string, signal?: AbortSignal): Promise<PendingMessage[]>;
   /// Card state for a person's delivery, read off the station thread.
@@ -177,8 +181,14 @@ export type SessionDeps = {
   /// its process has work going in the background, kept on its account unless that cannot run it; `across`: before a turn, so another
   /// runtime's when none of its own can run it, accounts.ts `runOn`; `forceCap`: bypasses account concurrency caps).
   runOn(key: string, holding?: boolean, across?: boolean, forceCap?: boolean): Profile & { spelling?(model: string): string | null };
+  /// Explicitly change the subscription of a queued turn, if its notice and another slot are still current.
+  /// `ahead` counts live waiters on the source account before this chat, or -1 before its queue is restored.
+  reassignCap?(key: string, thread: number, seq: number, ahead: number): Promise<boolean>;
   /// Async version of `runOn` that claims a cross-station concurrency slot when the chosen profile is borrowed.
   acquireRunOn?(key: string, holding?: boolean, across?: boolean, forceCap?: boolean): Promise<Profile & { spelling?(model: string): string | null }>;
+  /// A profile's key made current before its process is given it (a Kimi sign-in's token: accounts.ts `keyReady`):
+  /// what to tell the person when it cannot be, null when it is. A runtime reads a key of its own only as it opens.
+  keyReady?(profile: Profile): Promise<NoticeCode | null>;
   /// Releases an in-flight / borrowed concurrency slot claim if opening or starting a turn fails before running.
   releaseClaim?(key: string): void;
   /// A turn ran into the allowance of `ranOn`, the profile its process was started on (null: the session's own), or
@@ -186,8 +196,9 @@ export type SessionDeps = {
   /// `{ retry, credit: true }` when a billed-per-use key should wait and retry before failing over,
   /// or `{ paused: "session_cap", ... }` when only capped accounts remain.
   spend(key: string, ranOn: string | null, model?: string | null, message?: string, reason?: string, tried?: readonly string[]): [string, string] | { paused: "session_cap"; profile: string; profileId: string; active: number; cap: number } | { retry: number; credit: true } | null;
-  /// A turn completed on session `key`: clears transient credit-failure strikes on its profile.
-  turnSucceeded?(key: string): void;
+  /// A turn completed on session `key`, its process on `profile` running `model` (null: the profile's default), begun
+  /// at `startedAt`: clears what it says is over of that account's limits.
+  turnSucceeded?(key: string, profile?: string, model?: string | null, startedAt?: number): void;
   /// When session `key`'s profile, its allowance run out, is expected to run again (absent: in an hour).
   refillsAt?(key: string): number;
   /// A runtime failed to sign in on `profile`: it is checked again (the pool passes over one whose login is over);
@@ -205,6 +216,8 @@ export type SessionDeps = {
   /// Posts a one-time notice in `key`'s chat when its subscription profile enters overage-credit spending.
   noteOverageCredits?(key: string, knownRow?: SessionRow | null): Promise<void> | void;
   mcpUrl(): string;
+  /// External/session MCP server names visible to `key` (for Claude Code split `sf-<server>` mounting).
+  mcpServersFor?(key: string): Promise<readonly string[]> | readonly string[];
   /// How many requests session `key`'s token made of the agents' MCP endpoint (mcp.ts `heard`); absent where unknown.
   toolsHeard?(key: string): number;
   reposDir(): string;
@@ -252,7 +265,7 @@ export type SessionDeps = {
   cleared?(key: string, readBack: boolean): string;
   /// Whether its next message or notice is to start it afresh, at `now` (sessions/afresh.ts `goesAfresh`): its chat or
   /// station set to, and its large context's prompt cache over.
-  coldAfresh?(key: string, now: number): boolean;
+  coldAfresh?(key: string, now: number): boolean | "compactions";
   /// What a session whose runtime session could not be resumed is told with its next prompt (sessions/afresh.ts
   /// `toldResumeLost`), found off the station's thread.
   resumeLost?(key: string): string | Promise<string>;
@@ -335,6 +348,12 @@ export type Snapshot = {
   /// Whether the current turn had produced real output before handover (optional: a station from before does not say).
   turnHadOutput?: boolean;
   stopRequested: boolean;
+  /// Resume on the new settings after this turn ends.
+  switchAfter?: string;
+  /// Pion hands over the runner id without a Node driver snapshot.
+  codexRunner?: string;
+  /// The switching turn was prompted but still lacks the id needed for turn/interrupt.
+  codexInterruptPending?: boolean;
   /// Its allowance ran out with no account to move to: how long until it goes on (optional: a station from before
   /// it does not say).
   refillMs?: number | null;
@@ -383,7 +402,22 @@ export async function postNotice(deps: SessionDeps, key: string, text: string, p
     return false;
   }
   try {
-    const ts = await chat.post({ channel: latest.thread.channel, threadTs: latest.thread.threadTs }, markNotice(text), []);
+    const { channel, threadTs } = latest.thread;
+    let outgoing = text;
+    if (capChoiceNotice(notice?.key) && latest.connect !== INTERNAL_CONNECT && latest.thread.surface !== STILLFAIL_SURFACE) {
+      // Only this thread's own session may share its page. A single-session connect or a handoff can lead elsewhere.
+      const label = tr(stationLang(), "station.slack.viewSession");
+      const page = key === sessionKey(latest.connect, channel, threadTs) ? deps.pageOf?.(key) : undefined;
+      let hint = label;
+      if (page) {
+        // A queued turn has no Feishu status card to carry its link.
+        const via = chat.platform?.();
+        if (via === "feishu" || via === "lark") hint = `${label} ${page}`;
+        else hint = chat.sessionLink ? chat.sessionLink(page, label) ?? label : `<${page}|${label}>`;
+      }
+      outgoing += `\n${hint}`;
+    }
+    const ts = await chat.post({ channel, threadTs }, markNotice(outgoing), []);
     const [n] = store.insertMessage({ thread: latest.thread.id, ts, authorKind: STATION_AUTHOR, author: STATION_AUTHOR, text, profile, runtime, attachments: [], quotes: [], declared: null, client: null, card: null, options: null, agentIdentity: null, ...(change !== undefined ? { change } : {}), ...(notice ? { notice } : {}) });
     recorded?.([latest.thread.id, n, ts]);
     return true;
@@ -413,7 +447,7 @@ export async function retuneAgent(deps: SessionDeps, key: string, session: Agent
   const retunes = row && profile && !restart && profile.id === profileNow && session.retune;
   const person = retunes ? await personOf(row, deps) : "";
   const ready = retunes ? await deps.linkSkills(row, person) : "";
-  if (!restart && row && profile && profile.id === profileNow && session.retune?.(await openOptions(row, profile, deps, ready, person))) {
+  if (!restart && row && profile && profile.id === profileNow && await session.retune?.(await openOptions(row, profile, deps, ready, person))) {
     return { runtime, model: (row.model ?? null) as string | null, effort: (row.effort ?? null) as string | null };
   }
   return null;
@@ -515,6 +549,12 @@ export async function openAgent(deps: SessionDeps, key: string, how: OpenHow): P
     if (!runtime) throw new Error(`session ${key} runs an unknown runtime ${row.runtime}`);
     if (runtime !== was) how.runtime(runtime);
     const driver = deps.driver(runtime);
+    // Its key made current first: a runtime given a key of its own (agents/claude.ts `apiKeyHelper`) reads it as it
+    // opens and not again for a minute, and one that ran out fails every request until it does (accounts.ts `keyReady`).
+    const notReady = (await deps.keyReady?.(profile)) ?? null;
+    // (a sign-in found over, said as the profile it is of: a session not kept to it goes on on another, mb-actor.ts
+    // `errorOf` `auth`, and the pool passes it over — `RenewRefused`, not a plain `Said`)
+    if (notReady !== null) throw new RenewRefused(null, notReady);
     const person = await personOf(row, deps);
     const memory = await deps.linkSkills(row, person);
     const base = await openOptions(row, profile, deps, memory, person);
@@ -552,21 +592,25 @@ export async function openAgent(deps: SessionDeps, key: string, how: OpenHow): P
     if (afresh !== null) {
       log.info("session", "going on in a new runtime session on another account", { session: key, left: row.runtimeSessionId, profile: profile.id });
       agent = await open(base);
-      told.afresh = afresh;
       const from = store.runtimeSessionSource ? store.runtimeSessionSource(key, row.runtimeSessionId!) ?? undefined
         : store.runtimeSessionSources?.(key).find((s) => s.id === row.runtimeSessionId);
+      // A local prewarm on another account needs a new process, but has no conversation to read back.
+      const prewarmed = from !== undefined && from.runtime === row.runtime && !!from.profile && from.profile !== profile.id
+        && !row.cwd && !how.readBack && !store.hasTurns(key);
+      if (!prewarmed) told.afresh = afresh;
       if (from === undefined || from.runtime === row.runtime) resumable = (await deps.carrySubagents?.(row.runtimeSessionId!, agent.id(), profile, subagents)) ?? [];
     } else if (row.runtimeSessionId) {
       try {
         agent = await open({ ...base, resume: row.runtimeSessionId });
-        resumable = subagents;
+        if (runtime === "acp" && row.runtimeSessionId !== agent.id()) told.resumeLost = true;
+        else resumable = subagents;
       } catch (error) {
         // (given up, or timed out: nothing said of the conversation, which stays the session's)
         if (error instanceof OpenAborted || how.signal?.aborted) throw error;
         // Nothing wrong with the conversation (the network, the account, a borrowing): it stays the session's, opened
         // again with its next turn. Left for a new one, a long chat lost its whole conversation to a process that could
         // not reach its provider once (tokyo-mac-studio-0, 2026-11-16, as the machine came up).
-        if (isNonSessionOpenError(error)) throw error;
+        if (runtime === "acp" || isNonSessionOpenError(error)) throw error;
         log.warn("session", "resume failed; starting a new runtime session", { session: key, id: row.runtimeSessionId, error: (error as Error).message });
         agent = await open(base);
         told.resumeLost = true;
@@ -657,6 +701,7 @@ export async function formatDelivery(deps: SessionDeps, key: string, said: any[]
   const heard = new Set(store.heardThreads(key, threads));
   const newThreads = new Set<number>(threads.filter((t) => !heard.has(t)));
   const names = new Map<string, string>();
+  const handles = new Map<string, string>();
   for (const m of said) {
     if (names.has(m.message.author)) continue;
     if (m.message.authorKind === "agent") {
@@ -668,6 +713,8 @@ export async function formatDelivery(deps: SessionDeps, key: string, said: any[]
     if (m.message.authorKind !== "person") continue;
     const name = await deps.chat(m.connect)?.userName?.(m.message.author).catch(() => null);
     if (name) names.set(m.message.author, name);
+    const handle = await deps.chat(m.connect)?.userHandle?.(m.message.author).catch(() => null);
+    if (handle) handles.set(m.message.author, handle);
   }
   // What the agent is called in each connect these came through: the bot's name there and its mention.
   const selves = new Map<string, string>();
@@ -732,7 +779,7 @@ export async function formatDelivery(deps: SessionDeps, key: string, said: any[]
         return next;
       })
     : said;
-  let text = formatInbound(inboundSaid, newThreads, names, selves, posts, cards, key, deferred);
+  let text = formatInbound(inboundSaid, newThreads, names, selves, posts, cards, key, deferred, handles);
   if (deps.sessionSkills) {
     const humanTexts = said
       .filter((m) => m.message?.authorKind === "person" && typeof m.message?.text === "string")
@@ -852,15 +899,31 @@ export async function personOf(row: any, deps: Pick<SessionDeps, "starterEmail">
   return personTag(by) === "" ? "" : by.toLowerCase();
 }
 
+/// The runtimes that mount each third-party server apart from `stillfail` (`/mcp/core`): one budget, `stillfail`'s, no
+/// longer pushes a server's tools behind `station_tool` (Pion `turns.pion` `mounts_apart`).
+export const MOUNTS_APART: ReadonlySet<string> = new Set(["claude", "pi", "agy"]);
+
 /// `memory`: its workspace's memory as `linkSkills` gave it. `person`: who it is for (`personOf`).
-export async function openOptions(row: any, profile: Profile & { spelling?(model: string): string | null }, deps: Pick<SessionDeps, "mcpUrl" | "reposDir" | "memoryPath" | "siteInstructions" | "extraInstructions" | "hostIsolated" | "ownName" | "moveOn" | "projectsOn" | "commaMemory" | "gitIdentity">, memory: string, person = ""): Promise<OpenOptions> {
+export async function openOptions(row: any, profile: Profile & { spelling?(model: string): string | null }, deps: Pick<SessionDeps, "mcpUrl" | "mcpServersFor" | "reposDir" | "memoryPath" | "siteInstructions" | "extraInstructions" | "hostIsolated" | "ownName" | "moveOn" | "projectsOn" | "commaMemory" | "gitIdentity">, memory: string, person = ""): Promise<OpenOptions> {
   const cm = deps.commaMemory?.(row.key) ?? null;
   const extra = deps.extraInstructions?.(row.key)?.trim() ?? "";
   const skills = row.cwd ? undefined : join(dirname(deps.memoryPath(row.key)), "skills");
   // The model as this profile spells it (openai/gpt-6-astra on a router for gpt-6-astra).
-  const model = row.model ? (profile.spelling?.(row.model) ?? row.model) : undefined;
+  let model: string | undefined;
+  if (profile.modelPolicy === "allowlist") {
+    const requested = row.model || (typeof profile.model === "string" ? profile.model : "");
+    model = profile.spelling?.(requested) ?? undefined;
+    if (model === undefined) {
+      const name = typeof profile.name === "string" ? profile.name : profile.id;
+      throw new Error(row.model ? t("station.session.modelOff", { profile: name, model: row.model })
+        : `profile "${name}" has all models disabled; enable a model first`);
+    }
+  } else if (row.model) {
+    model = row.runtime === "acp" ? row.model : profile.spelling?.(row.model) ?? row.model;
+  }
   // What its chat was opened with (presets.ts): told after the station's own instructions (its folders' skills are in
   // its workspace already).
+  if (row.runtime === "mar" && /^plugin:/i.test(String(row.createdBy ?? row.created_by ?? "").trim())) throw new Error("MAR cannot run an external plugin session");
   const isolated = isolatedOf(deps, row.key);
   const preset = row.cwd || isolated ? null : await presetCopyOf(row.workspace);
   const gitIdentity = person !== "" && deps.gitIdentity ? await deps.gitIdentity(person, row.key) : null;
@@ -880,7 +943,13 @@ export async function openOptions(row: any, profile: Profile & { spelling?(model
     ...(row.cwd || basename(row.workspace) !== "workspace" ? {} : { tmpDir: sessionTmpDir(row.workspace) }),
     mcpToken: row.token,
     mcpUrl: deps.mcpUrl(),
+    // (Claude Code, Pi and Antigravity CLI mount each third-party server apart from `stillfail`: claude.ts `mcpMounts`)
+    ...(MOUNTS_APART.has(runtimeKind(row.runtime) ?? "") && deps.mcpServersFor !== undefined
+      ? { mcpServers: await Promise.resolve(deps.mcpServersFor(row.key)).catch(() => []) }
+      : {}),
     route: row.key,
+    ...(row.runtime === "mar" ? { hostIsolated: isolated, noLocalTools: isolated } : {}),
+    ...(row.runtime === "acp" && (row.noLocalTools === true || isolated) ? { noLocalTools: true } : {}),
     ...(gitIdentity !== null ? { gitIdentity } : {}),
   };
 }

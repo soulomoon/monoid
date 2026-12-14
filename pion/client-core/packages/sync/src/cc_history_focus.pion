@@ -114,54 +114,594 @@ fn ClientCore::history_idle_on(self : ClientCore, st : String) -> Unit {
     None => return
   }
   let sweep = link.sweep
-  if link.first_done != sweep {
+  if link.first_done != sweep || !self.history_in_view(st) || link.probing || link.each_busy {
     return
   }
-  if link.rest.length() > 0 {
-    if link.idle_queued == 0 {
-      self.history_enqueue(st, sweep, 0, true)
+  if link.each_sweep == sweep {
+    while link.rest.length() > 0 {
+      let r = link.rest.shift()
+      if link.asked.contains(r.path()) { continue }
+      self.history_one(st, sweep, r, effect::priority_idle())
+      return
     }
+  } else if link.rest.length() > 0 {
+    if link.idle_queued == 0 { self.history_enqueue(st, sweep, 0, true) }
     return
   }
-  if !link.rest_owed {
-    return
+  if link.hole_probes.length() > 0 || link.rest_owed {
+    self.history_idle_probe(st, link, sweep)
   }
-  let sy = match self.station_sync(st) {
-    Some(s) => s
-    None => return
-  }
+}
+
+/// Reserve one wake per sweep, including while waiting for the lane. Each task releases
+/// the lane after at most one window or page. A failed read stays owed for the next wake.
+fn ClientCore::history_idle_probe(self : ClientCore, st : String, link : HistoryLink, sweep : Int) -> Unit {
+  let sy = match self.station_sync(st) { Some(s) => s; None => return }
   let f = self.history_fence(st, sweep)
-  let key = st + ":history/rest/" + sweep.to_string()
-  let lane = sy.lane
-  link.queued += 1
-  let started : Array[Bool] = [false]
-  let begun = fn() -> Unit {
-    if !started[0] {
-      started[0] = true
-      link.queued -= 1
+  let run = self.run_epoch
+  let key = st + (if link.hole_probes.length() > 0 { ":history/probe/" } else { ":history/rest/" }) + sweep.to_string()
+  link.probing = true
+  let current = fn() -> Bool { self.run_epoch == run && self.history_stands(st, f) && self.history_in_view(st) }
+  self.fork_after_message(key, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let finish = fn(more : Bool) -> Unit {
+      if link.sweep == sweep {
+        link.probing = false
+        if more && current() { self.history_idle_on(st) }
+      }
+      fk(effect::Exit::Succeeded(()))
     }
-  }
-  let current = fn() -> Bool { self.history_stands(st, f) && link.rest_owed && self.history_in_view(st) }
-  let _ = self.rt.fork_quiet_named(key, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-    lane.run_k(key, effect::priority_idle(), fn(_p : effect::Preempt, tk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      begun()
+    if !current() { finish(false); return }
+    let more = [false]
+    sy.lane.run_k(key, effect::priority_idle(), fn(preempt : effect::Preempt, tk : (effect::Exit[Unit]) -> Unit) -> Unit {
       if current() {
-        let (_, rest) = self.history_reads(st, true)
-        match rest {
-          Some(r) => if current() {
-            link.rest_owed = false
-            link.rest = r
-            if r.length() > 0 {
-              self.history_enqueue(st, sweep, 0, true)
-            }
+        if preempt.is_preempted() {
+          more[0] = true
+        } else if link.hole_probes.length() > 0 {
+          match self.history_probe_step(st, link.hole_probes) {
+            Some(r) => if !link.asked.contains(r.path()) { link.rest.push(r) }
+            None => ()
           }
-          None => ()
+          more[0] = !link.hole_probes.failed
+        } else if link.rest_owed {
+          more[0] = self.history_idle_slice(st, link)
         }
       }
       tk(effect::Exit::Succeeded(()))
-    }, fn(_ex : effect::Exit[Unit]) -> Unit {
-      begun()
-      fk(effect::Exit::Succeeded(()))
+    }, fn(ex : effect::Exit[Unit]) -> Unit { finish(more[0] && (ex is effect::Exit::Succeeded(_))) })
+  })
+}
+
+/// Resumable cursor for idle rest preparation so `sy.lane` can be released on `Preempt` between slices. The first
+/// layer's recent and pinned ids are read first (`PRIORITY_THREADS` plus pins); every other thread and session a
+/// page at a time by its key (`history_thread_page`, `history_session_page`), never all of a station's at once.
+pub struct HistoryIdleCursor {
+  first_threads : Array[Int]
+  first_sessions : Array[String]
+  first_seen_threads : Map[Int, Bool]
+  first_seen_sessions : Map[String, Bool]
+  mut older_before : Option[Int]
+  mut older_session_after : Option[String]
+  mut phase : Int
+  mut at : Int
+  reads : Array[HistoryRead]
+  probes : HoleProbes
+}
+
+/// Threads read per page of the rest (`history_thread_page`), sessions per page (`history_session_page`).
+let HISTORY_REST_THREAD_PAGE : Int = 64
+let HISTORY_REST_SESSION_PAGE : Int = 32
+
+/// Resume at the saved cursor. False leaves the page owed after an SQL error.
+fn ClientCore::history_idle_slice(self : ClientCore, st : String, link : HistoryLink) -> Bool {
+  self.history_sync_losses()
+  let cursor_box = link.rest_cursor
+  let cur = match cursor_box[0] {
+    Some(c) => c
+    None => {
+      // The first layer's ids read now; every other, those not of it, paged by the key after it (a chat that moves
+      // between the layers meanwhile is looked at in one or the other, its key never moving).
+      let first_threads = store::history_priority_threads(self.db, st, PRIORITY_THREADS)
+      let first_sessions = store::history_session_keys(self.db, st, PRIORITY_SESSIONS, false)
+      let seen_threads : Map[Int, Bool] = Map::new()
+      for id in first_threads {
+        seen_threads.set(id, true)
+      }
+      let seen_sessions : Map[String, Bool] = Map::new()
+      for k in first_sessions {
+        seen_sessions.set(k, true)
+      }
+      let probes = HoleProbes::new()
+      let c = HistoryIdleCursor::{
+        first_threads,
+        first_sessions,
+        first_seen_threads: seen_threads,
+        first_seen_sessions: seen_sessions,
+        older_before: None,
+        older_session_after: None,
+        phase: 0,
+        at: 0,
+        reads: [],
+        probes,
+      }
+      cursor_box[0] = Some(c)
+      c
+    }
+  }
+  // Advance past empty phases until we have a non-empty slice or finish: 0 the first threads, 1 the first sessions,
+  // 2 every other thread (paged), 3 every other session (paged), 4 long threads' holes (a window a slice).
+  while cur.phase < 5 {
+    if cur.phase == 0 && cur.at >= cur.first_threads.length() {
+      cur.phase = 1
+      cur.at = 0
+      continue
+    }
+    if cur.phase == 1 && cur.at >= cur.first_sessions.length() {
+      cur.phase = 2
+      cur.at = 0
+      continue
+    }
+    if cur.phase == 4 && cur.probes.length() == 0 {
+      cur.phase = 5
+    }
+    break
+  }
+  if cur.phase >= 5 {
+    cursor_box[0] = None
+    link.rest_owed = false
+    link.rest.set_all(cur.reads)
+    return true
+  }
+  // Execute exactly one bounded slice: 64 threads, 32 sessions, or one window of a long thread.
+  if cur.phase == 0 {
+    let end = if cur.at + HISTORY_SLICE_THREADS < cur.first_threads.length() { cur.at + HISTORY_SLICE_THREADS } else { cur.first_threads.length() }
+    let slice : Array[Int] = []
+    for i in cur.at..<end {
+      slice.push(cur.first_threads[i])
+    }
+    if !self.history_threads_slice(st, slice, cur.reads, cur.probes) {
+      // Fail closed: leave `link.rest_owed = true` on SQL error.
+      return false
+    }
+    cur.at = end
+  } else if cur.phase == 1 {
+    let end = if cur.at + HISTORY_SESSION_GROUP < cur.first_sessions.length() { cur.at + HISTORY_SESSION_GROUP } else { cur.first_sessions.length() }
+    let group : Array[String] = []
+    for i in cur.at..<end {
+      group.push(cur.first_sessions[i])
+    }
+    for pair in store::history_sessions_to_read(self.db, st, group) {
+      if pair.1 {
+        cur.reads.push(HistoryRead::Detail(pair.0, history_session_path(pair.0)))
+      }
+    }
+    cur.at = end
+  } else if cur.phase == 2 {
+    let (ids, next_before) = match store::history_listed_thread_page(self.db, st, cur.older_before, HISTORY_REST_THREAD_PAGE) {
+      sql::SqlResult::Ok(p) => p
+      // (not read: the rest stays owed, never taken for none)
+      sql::SqlResult::Err(_) => {
+        return false
+      }
+    }
+    let slice : Array[Int] = []
+    for id in ids {
+      if cur.first_seen_threads.get(id).is_none() {
+        slice.push(id)
+      }
+    }
+    if !self.history_threads_slice(st, slice, cur.reads, cur.probes) {
+      return false
+    }
+    match next_before {
+      None => cur.phase = 3
+      Some(b) => cur.older_before = Some(b)
+    }
+  } else if cur.phase == 3 {
+    let (keys, next_after) = match store::history_listed_session_page(self.db, st, cur.older_session_after, HISTORY_REST_SESSION_PAGE) {
+      sql::SqlResult::Ok(p) => p
+      sql::SqlResult::Err(_) => {
+        return false
+      }
+    }
+    let group : Array[String] = []
+    for key in keys {
+      if cur.first_seen_sessions.get(key).is_none() {
+        group.push(key)
+      }
+    }
+    if group.length() > 0 {
+      for pair in store::history_sessions_to_read(self.db, st, group) {
+        if pair.1 {
+          cur.reads.push(HistoryRead::Detail(pair.0, history_session_path(pair.0)))
+        }
+      }
+    }
+    match next_after {
+      None => cur.phase = 4
+      Some(a) => cur.older_session_after = Some(a)
+    }
+  } else {
+    match self.history_probe_step(st, cur.probes) {
+      Some(r) => cur.reads.push(r)
+      None => if cur.probes.failed {
+        return false
+      }
+    }
+  }
+  true
+}
+
+/// Threads batched per cooperative slice during history prepare (`history_entries_batch`).
+let HISTORY_SLICE_THREADS : Int = 64
+
+/// Both the tally and the history planner need the same entry spans and current thread positions.
+/// Publish new spans only after both reads succeed under the same entry generation.
+fn ClientCore::history_slice_summaries(
+  self : ClientCore,
+  st : String,
+  ids : Array[Int],
+  sums : Map[Int, store::EntryFillSummary],
+) -> Bool {
+  let gen = self.db.table_generation("entry")
+  let thread_gen = self.db.table_generation("thread")
+  let need_last : Array[Int] = []
+  let missing : Array[Int] = []
+  let spans : Map[Int, Option[(Int, Int, Int)]] = Map::new()
+  for id in ids {
+    if spans.contains(id) { continue }
+    match self.entry_span_cached(st, id) {
+      Some(span) => {
+        let (min_n, max_n, cnt) = span.unwrap_or((0, 0, 0))
+        spans.set(id, Some((min_n, max_n, cnt)))
+        // A position held under this `thread` generation costs no statement.
+        match self.thread_last_cached(st, id) {
+          Some(last) => sums.set(id, store::EntryFillSummary::{ id, last, cnt, min_n, max_n })
+          None => need_last.push(id)
+        }
+      }
+      None => {
+        missing.push(id)
+        spans.set(id, None)
+      }
+    }
+  }
+  let lasts : Array[(Int, Int)] = []
+  if need_last.length() > 0 {
+    let rows = match store::history_threads_last_batch(self.db, st, need_last) {
+      sql::SqlResult::Ok(rs) => rs
+      sql::SqlResult::Err(_) => return false
+    }
+    for row in rows {
+      let (id, last) = row
+      let (min_n, max_n, cnt) = match spans.get(id) {
+        Some(Some(span)) => span
+        _ => return false
+      }
+      sums.set(id, store::EntryFillSummary::{ id, last, cnt, min_n, max_n })
+      lasts.push((id, last))
+    }
+  }
+  if missing.length() > 0 {
+    let rows = match store::history_entries_batch(self.db, st, missing) {
+      sql::SqlResult::Ok(rs) => rs
+      sql::SqlResult::Err(_) => return false
+    }
+    for sum in rows {
+      sums.set(sum.id, sum)
+    }
+  }
+  if sums.length() != spans.length() || self.db.table_generation("entry") != gen { return false }
+  for id in missing {
+    match sums.get(id) {
+      Some(s) => self.entry_span_put(st, id, gen, if s.cnt == 0 { None } else { Some((s.min_n, s.max_n, s.cnt)) })
+      None => return false
+    }
+  }
+  // Positions read under one `thread` generation are held only while it stands.
+  if !self.db.is_read_only() && self.db.table_generation("thread") == thread_gen {
+    for pair in lasts { self.thread_last_put(st, pair.0, thread_gen, pair.1) }
+    for id in missing {
+      match sums.get(id) {
+        Some(s) => self.thread_last_put(st, id, thread_gen, s.last)
+        None => ()
+      }
+    }
+  }
+  true
+}
+
+/// Plan in input order. Long threads share one probe window.
+fn ClientCore::history_threads_slice(self : ClientCore, st : String, ids : Array[Int], reads : Array[HistoryRead], probes : HoleProbes) -> Bool {
+  if ids.length() == 0 { return true }
+  let sums : Map[Int, store::EntryFillSummary] = Map::new()
+  if !self.history_slice_summaries(st, ids, sums) { return false }
+  let window = [false]
+  for id in ids {
+    match sums.get(id) {
+      Some(sum) => match self.history_entries_read_summary(st, sum, probes, window) {
+        Some(r) => reads.push(r)
+        None => ()
+      }
+      None => return false
+    }
+  }
+  true
+}
+
+fn ClientCore::history_link_busy(self : ClientCore, st : String, link : HistoryLink) -> Bool {
+  link.queued > 0 || (match self.station_sync(st) { Some(sy) => sy.lane.busy(); None => false })
+}
+
+fn ClientCore::history_tally_end(self : ClientCore, st : String, link : HistoryLink, result : Option[HistoryCatching]) -> Unit {
+  link.catching = result
+  self.fresh_link(st)
+  self.history_told(station=st)
+}
+
+fn ClientCore::history_tally_slice(self : ClientCore, st : String, ids : Array[Int], behind : Map[Int, Bool]) -> Bool {
+  let sums : Map[Int, store::EntryFillSummary] = Map::new()
+  if !self.history_slice_summaries(st, ids, sums) { return false }
+  for id in ids {
+    let s = match sums.get(id) { Some(s) => s; None => return false }
+    // Empty spans have max_n = 0. Uncounted spans still have an exact, possibly negative, maximum.
+    if s.last > s.max_n { behind.set(id, true) }
+  }
+  true
+}
+
+/// Only priority IDs can recur. Unread pages use a strictly decreasing key.
+struct HistoryTally {
+  run_epoch : Int64
+  fence : HistoryFence
+  priority : Map[Int, Bool]
+  behind : Map[Int, Bool]
+  mut before : Option[Int64]
+  mut ids : Array[Int]
+  mut at : Int
+}
+
+fn ClientCore::history_tally_start(self : ClientCore, st : String, link : HistoryLink, c : HistoryCatching) -> Unit {
+  let ids = store::history_priority_threads(self.db, st, PRIORITY_THREADS)
+  // Every nonempty listed set has a latest thread. This read also returns [] on failure.
+  if ids.length() == 0 {
+    self.history_tally_end(st, link, None)
+    return
+  }
+  let priority : Map[Int, Bool] = Map::new()
+  for id in ids { priority.set(id, true) }
+  let t = HistoryTally::{ run_epoch: self.run_epoch, fence: self.history_fence(st, link.sweep), priority, behind: Map::new(), before: Some(2147483648L), ids, at: 0 }
+  if !self.history_tally_turn(st, link, c, t) { return }
+  // The stream callback can finish now. Only the continuation owns this fiber.
+  let _ = self.rt.fork_quiet_named("history-tally", fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    self.history_tally_k(st, link, c, t, done)
+  })
+}
+
+/// A short unread page can finish in this turn if the combined IDs fit in two batches.
+/// Otherwise yield between batches, even when most threads are pinned.
+fn ClientCore::history_tally_turn(self : ClientCore, st : String, link : HistoryLink, c : HistoryCatching, t : HistoryTally) -> Bool {
+  match t.before {
+    Some(before) if t.at == 0 => {
+      let page = match store::history_unread_page(self.db, st, before, HISTORY_SLICE_THREADS) {
+        sql::SqlResult::Ok(ids) => ids
+        sql::SqlResult::Err(_) => { self.history_tally_end(st, link, None); return false }
+      }
+      for id in page { if !t.priority.contains(id) { t.ids.push(id) } }
+      t.before = if page.length() == HISTORY_SLICE_THREADS { Some(page[page.length() - 1].to_int64()) } else { None }
+    }
+    _ => ()
+  }
+  while t.at < t.ids.length() {
+    let slice : Array[Int] = []
+    while t.at < t.ids.length() && slice.length() < HISTORY_SLICE_THREADS {
+      slice.push(t.ids[t.at])
+      t.at += 1
+    }
+    if !self.history_tally_slice(st, slice, t.behind) {
+      self.history_tally_end(st, link, None)
+      return false
+    }
+    if (t.before.is_some() || t.ids.length() > 2 * HISTORY_SLICE_THREADS) && t.at < t.ids.length() { return true }
+  }
+  if t.before.is_some() {
+    t.at = 0
+    t.ids = []
+    return true
+  }
+  for id in c.caught.keys() { t.behind.remove(id) }
+  let result = if t.behind.length() == 0 || !self.history_link_busy(st, link) {
+    None
+  } else {
+    Some(HistoryCatching::{ epoch: c.epoch, tallied: true, tallying: false, caught: Map::new(), behind: t.behind, boosted: c.boosted })
+  }
+  self.history_tally_end(st, link, result)
+  false
+}
+
+/// A newer sweep can still belong to this catch. The catch epoch, not the sweep, owns the tally.
+fn ClientCore::history_tally_current(self : ClientCore, st : String, link : HistoryLink, c : HistoryCatching, t : HistoryTally) -> Bool {
+  let f = t.fence
+  self.run_epoch == t.run_epoch && self.account_epoch == f.acct && self.history.epoch == f.epoch &&
+  self.history.station_epochs.get(st).unwrap_or(0L) == f.station_epoch &&
+  (match link.catching { Some(cur) => cur.epoch == c.epoch && !cur.tallied; None => false })
+}
+
+fn ClientCore::history_tally_k(
+  self : ClientCore,
+  st : String,
+  link : HistoryLink,
+  c : HistoryCatching,
+  t : HistoryTally,
+  done : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if !self.history_tally_current(st, link, c, t) {
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  if !self.history_link_busy(st, link) || !self.history_read_permitted(st, t.fence) {
+    self.history_tally_end(st, link, None)
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  if !self.history_tally_turn(st, link, c, t) {
+    done(effect::Exit::Succeeded(()))
+    return
+  }
+  effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    if ex is effect::Exit::Succeeded(_) {
+      self.history_tally_k(st, link, c, t, done)
+    } else {
+      if self.history_tally_current(st, link, c, t) { self.history_tally_end(st, link, None) }
+      done(ex)
+    }
+  })
+}
+
+/// Cooperatively inspect `ids` in `HISTORY_SLICE_THREADS` batches, then long threads' holes a
+/// window a slice (`probes`), yielding via `effect::pause_k` between slices and aborting immediately if `still_current()`
+/// turns false.
+fn ClientCore::history_layer_threads_k(
+  self : ClientCore,
+  st : String,
+  ids : Array[Int],
+  at : Int,
+  reads : Array[HistoryRead],
+  probes : HoleProbes,
+  still_current : () -> Bool,
+  done : (Option[Array[HistoryRead]]) -> Unit,
+) -> Unit {
+  if !still_current() {
+    done(None)
+    return
+  }
+  if at >= ids.length() {
+    if probes.length() == 0 {
+      done(Some(reads))
+      return
+    }
+    match self.history_probe_step(st, probes) {
+      Some(r) => reads.push(r)
+      None => if probes.failed {
+        done(None)
+        return
+      }
+    }
+  } else {
+    let end = if at + HISTORY_SLICE_THREADS < ids.length() { at + HISTORY_SLICE_THREADS } else { ids.length() }
+    let slice : Array[Int] = []
+    for i in at..<end {
+      slice.push(ids[i])
+    }
+    if !self.history_threads_slice(st, slice, reads, probes) {
+      done(None)
+      return
+    }
+    if end >= ids.length() && probes.length() == 0 {
+      done(Some(reads))
+      return
+    }
+  }
+  let next = if at + HISTORY_SLICE_THREADS < ids.length() { at + HISTORY_SLICE_THREADS } else { ids.length() }
+  effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    if ex is effect::Exit::Succeeded(_) {
+      self.history_layer_threads_k(st, ids, next, reads, probes, still_current, done)
+    } else {
+      done(None)
+    }
+  })
+}
+
+/// Cooperatively inspect `keys` in `HISTORY_SESSION_GROUP` batches via `history_sessions_to_read`, yielding between
+/// groups and aborting if `still_current()` turns false.
+fn ClientCore::history_layer_sessions_k(
+  self : ClientCore,
+  st : String,
+  keys : Array[String],
+  at : Int,
+  reads : Array[HistoryRead],
+  still_current : () -> Bool,
+  done : (Option[Array[HistoryRead]]) -> Unit,
+) -> Unit {
+  if !still_current() {
+    done(None)
+    return
+  }
+  if at >= keys.length() {
+    done(Some(reads))
+    return
+  }
+  let end = if at + HISTORY_SESSION_GROUP < keys.length() { at + HISTORY_SESSION_GROUP } else { keys.length() }
+  let group : Array[String] = []
+  for i in at..<end {
+    group.push(keys[i])
+  }
+  for pair in store::history_sessions_to_read(self.db, st, group) {
+    if pair.1 {
+      reads.push(HistoryRead::Detail(pair.0, history_session_path(pair.0)))
+    }
+  }
+  if end >= keys.length() {
+    done(Some(reads))
+    return
+  }
+  effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    if ex is effect::Exit::Succeeded(_) {
+      self.history_layer_sessions_k(st, keys, end, reads, still_current, done)
+    } else {
+      done(None)
+    }
+  })
+}
+
+/// The latest and pinned threads first. Page the rest of the unread set by the covering index.
+fn ClientCore::history_layer_k(
+  self : ClientCore,
+  st : String,
+  thread_ids : Array[Int],
+  session_keys : Array[String],
+  still_current : () -> Bool,
+  done : (Option[Array[HistoryRead]]) -> Unit,
+) -> Unit {
+  let seen : Map[Int, Bool] = Map::new()
+  for id in thread_ids { seen.set(id, true) }
+  self.history_layer_threads_k(st, thread_ids, 0, [], HoleProbes::new(), still_current, fn(res : Option[Array[HistoryRead]]) -> Unit {
+    match res {
+      None => done(None)
+      Some(out) => self.history_unread_k(st, seen, 2147483648L, out, session_keys, still_current, done)
+    }
+  })
+}
+
+fn ClientCore::history_unread_k(
+  self : ClientCore,
+  st : String,
+  seen : Map[Int, Bool],
+  before : Int64,
+  reads : Array[HistoryRead],
+  keys : Array[String],
+  current : () -> Bool,
+  done : (Option[Array[HistoryRead]]) -> Unit,
+) -> Unit {
+  effect::pause_k(fn(ex : effect::Exit[Unit]) -> Unit {
+    if !(ex is effect::Exit::Succeeded(_)) || !current() {
+      done(None)
+      return
+    }
+    let page = match store::history_unread_page(self.db, st, before, HISTORY_SLICE_THREADS) {
+      sql::SqlResult::Ok(ids) => ids
+      sql::SqlResult::Err(_) => { done(None); return }
+    }
+    let ids : Array[Int] = []
+    for id in page { if !seen.contains(id) { ids.push(id) } }
+    self.history_layer_threads_k(st, ids, 0, reads, HoleProbes::new(), current, fn(res : Option[Array[HistoryRead]]) -> Unit {
+      match res {
+        None => done(None)
+        Some(out) => if page.length() == HISTORY_SLICE_THREADS {
+          self.history_unread_k(st, seen, page[page.length() - 1].to_int64(), out, keys, current, done)
+        } else {
+          self.history_layer_sessions_k(st, keys, 0, out, current, done)
+        }
+      }
     })
   })
 }

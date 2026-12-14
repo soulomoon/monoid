@@ -1,0 +1,217 @@
+// Regression test: `open_remoting_opt` initializes `<data>/remote/*` and `#remote`'s `state.root`
+// eagerly before peer RPCs are advertised, so an early `task.prepare` arriving before
+// `Request::Serving` / `Remoting::start` writes under `<data>/remote/incoming/<id>/task.json`
+// (never cwd `incoming/`) and a subsequent `task.get` / `task.start` after `attached` finds it.
+
+import "base_codec"
+import "effect"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_shim"
+import "js_json"
+import "sessions_actors"
+import "sessions_core"
+import "sql_db"
+import "station_jobs"
+import "station_ops"
+import "station_sessions_host"
+import "station_store"
+import "station_sys"
+
+test "host_sessions: early task.prepare before Remoting::start writes under data/remote and survives Serving" {
+  if !host_shim::shell_active() { let _ = host_shim::start(station_sys::tmpdir(), false) }
+  while host_shim::wait(0L).is_some() {}
+  let root = ds_tmp("eager-root")
+  let data = root + "/b"
+  let _ = station_sys::mkdir_p(data + "/mesh")
+  let init_db = match sql_db::Db::create(data + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  let _ = init_db.exec("PRAGMA synchronous=OFF")
+  ds_must(station_store::init_schema(init_db).is_ok(), "init_schema")
+  init_db.close()
+
+  let cloud_json = base_codec::json_obj([
+    ("station", base_codec::json_str("station-B")),
+    ("workspace", base_codec::json_str("ws1")),
+    ("stations", base_codec::json_arr([
+      base_codec::json_obj([("id", base_codec::json_str("station-A")), ("name", base_codec::json_str("station-A"))]),
+      base_codec::json_obj([("id", base_codec::json_str("station-B")), ("name", base_codec::json_str("station-B"))]),
+    ])),
+  ])
+  ds_write(data + "/mesh/cloud.json", base_codec::json_stringify(cloud_json))
+
+  let admin_r : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(32)
+  let admin = match admin_r { Ok(m) => m; Err(e) => panic("admin mailbox: " + e) }
+  let requests_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(32)
+  let requests = match requests_r { Ok(m) => m; Err(e) => panic("requests mailbox: " + e) }
+
+  let clock : Array[Int64] = [host_shim::wall_ms()]
+  let clock_ref = clock
+  let live = sessions_core::HostTransport::live()
+  let base = sessions_core::HostTransport::{
+    ..live,
+    now_ms: fn() -> Int64 { clock_ref[0] },
+    attach_db: fn(path : String, _ : Int) -> Result[sql_db::Db, sql_db::SqlError] { attach_host_db(path) },
+    exit_process: fn(_ : Int) -> Unit { () },
+    shell_call: fn(id : Int64, op : String, json : String, bytes : Option[Bytes]) -> Unit {
+      host_shim::shell_call(id, op, json, bytes)
+    },
+  }
+  let tr = station_sessions_host::InProcessSessionsTransport::new_with(
+    effect::Runtime::live(base.now_ms),
+    base,
+    "/",
+    sessions_actors::default_sql_store_db,
+    js_json::num_text,
+  )
+  tr.start()
+  let app = tr.app
+  app.heard_json(base_codec::json_obj([("db", base_codec::json_str(data + "/stillfail.db"))]))
+  tr.drain()
+  let engine = SessionEngine::{ app: app, tr: tr, hooks: HookFeed::new(), owns_shell: false }
+  let db = match engine.app.gen().resources.db {
+    Some(d) => d
+    None => panic("db missing")
+  }
+  let _ = db.exec("PRAGMA synchronous=OFF")
+  let schedule = JobSchedule::new()
+  let notices = InboxNotices::new()
+  let jobs = station_jobs::JobManager::new(
+    data,
+    station_jobs::sys_fs(),
+    station_jobs::real_proc_backend(),
+    "http://127.0.0.1:0/jobs/notify",
+    jobs_tell(db, notices, fn(_ : String) -> Unit {}),
+    fn(_ : station_jobs::JobRecord) -> Unit {},
+  )
+  jobs.on_job_changed = fn(j : station_jobs::JobRecord) -> Unit { let _ = persist_job_state(db, schedule, j) }
+  let plane = host_mesh::PlaneInbox::new()
+  let disk_fn = fn() -> Option[station_ops::DiskSpace] {
+    Some(station_ops::DiskSpace::{ free: 200L * 1073741824L, total: 500L * 1073741824L })
+  }
+
+  // Construct Remoting WITHOUT calling `Remoting::start` (before `Request::Serving`).
+  let remoting = open_remoting_opt(
+    None, engine, data, "", 0, db, jobs, notices, Some(plane), requests, admin, None,
+    rig_only=false,
+    now_fn=fn() -> Int64 { clock_ref[0] },
+    disk_fn=Some(disk_fn),
+  )
+
+  // `#remote` root must already be initialized eagerly inside `open_remoting_opt`.
+  ds_must(engine.app.remote_ctx().state.root == data + "/remote", "expected eager remote root, got: " + engine.app.remote_ctx().state.root)
+
+  let hosts = match remoting.hosts {
+    Some(h) => h
+    None => panic("hosts missing")
+  }
+
+  let pump = fn(done : () -> Bool) -> Unit {
+    let mut i = 0
+    while !done() && i < 2000 {
+      engine.tr.drain()
+      match host_shim::wait(5L) {
+        Some(host_shim::HostEvent::ShellDone(d)) => {
+          engine.tr.on_shell_done(d)
+          engine.tr.drain()
+        }
+        _ => ()
+      }
+      i += 1
+    }
+    ds_must(done(), "timed out waiting for peer RPC reply")
+  }
+
+  // 1. Early `task.prepare` before `Request::Serving` / `Remoting::start`.
+  let prep_req = base_codec::json_obj([
+    ("method", base_codec::json_str("task.prepare")),
+    ("session", base_codec::json_str("s-early")),
+    ("key", base_codec::json_str("k-early")),
+    ("spec", base_codec::json_obj([
+      ("command", base_codec::json_str("echo early-ok")),
+      ("name", base_codec::json_str("early")),
+    ])),
+  ])
+  let mut prep_res : Option[Result[station_sessions_host::HandleResult, station_sessions_host::RpcError]] = None
+  hosts.remote.handle_peer_request("ws1", "station-A", prep_req, None, fn(r) -> Unit {
+    prep_res = Some(r)
+  })
+  pump(fn() -> Bool { prep_res.is_some() })
+
+  match prep_res {
+    Some(Ok(hr)) => {
+      let prepared = match base_codec::json_get(hr.response, "prepared") { Some(Bool(b)) => b; _ => false }
+      ds_must(prepared, "expected prepared=true, got: " + base_codec::json_stringify(hr.response))
+      ds_must(field(hr.response, "key") == "k-early", "expected key=k-early, got: " + base_codec::json_stringify(hr.response))
+    }
+    Some(Err(e)) => panic("early task.prepare failed: " + e.message)
+    None => panic("missing task.prepare reply")
+  }
+
+  // `task.json` must be written under `<data>/remote/incoming/<id>/task.json`, NEVER cwd `incoming/`.
+  let incoming_entries = match (station_jobs::sys_fs().read_dir)(data + "/remote/incoming") {
+    Some(names) => names
+    None => panic("read_dir data/remote/incoming returned None")
+  }
+  ds_must(incoming_entries.length() == 1, "expected exactly 1 prepared incoming entry under data/remote/incoming, got " + incoming_entries.length().to_string())
+  let task_id = incoming_entries[0]
+  let expected_path = data + "/remote/incoming/" + task_id + "/task.json"
+  ds_must(ds_read(expected_path).is_some(), "expected task.json at " + expected_path)
+  ds_must(ds_read("incoming/" + task_id + "/task.json").is_none(), "unexpected relative incoming/" + task_id + "/task.json in cwd")
+
+  // 2. Simulate `Request::Serving` (`Remoting::start` attaches `#remote`) and immediately issue `task.get`.
+  let mut attached_done = false
+  let _ = hosts.actors.call_raw("#remote", "attached", [], None, fn(_ : Result[base_codec::Json, String]) -> Unit {
+    attached_done = true
+  })
+  pump(fn() -> Bool { attached_done })
+
+  let get_req = base_codec::json_obj([
+    ("method", base_codec::json_str("task.get")),
+    ("session", base_codec::json_str("s-early")),
+    ("key", base_codec::json_str("k-early")),
+  ])
+  let mut get_res : Option[Result[station_sessions_host::HandleResult, station_sessions_host::RpcError]] = None
+  hosts.remote.handle_peer_request("ws1", "station-A", get_req, None, fn(r) -> Unit {
+    get_res = Some(r)
+  })
+  pump(fn() -> Bool { get_res.is_some() })
+
+  match get_res {
+    Some(Ok(hr)) => {
+      ds_must(field(hr.response, "key") == "k-early", "expected task.get key=k-early, got: " + base_codec::json_stringify(hr.response))
+    }
+    Some(Err(e)) => panic("task.get after Serving failed (expected same prepared task, not unknown task): " + e.message)
+    None => panic("missing task.get reply")
+  }
+
+  let start_req = base_codec::json_obj([
+    ("method", base_codec::json_str("task.start")),
+    ("session", base_codec::json_str("s-early")),
+    ("key", base_codec::json_str("k-early")),
+  ])
+  let mut start_res : Option[Result[station_sessions_host::HandleResult, station_sessions_host::RpcError]] = None
+  hosts.remote.handle_peer_request("ws1", "station-A", start_req, None, fn(r) -> Unit {
+    start_res = Some(r)
+  })
+  pump(fn() -> Bool { start_res.is_some() })
+
+  match start_res {
+    Some(Ok(hr)) => {
+      ds_must(field(hr.response, "key") == "k-early", "expected task.start key=k-early, got: " + base_codec::json_stringify(hr.response))
+      let has_job = match base_codec::json_get(hr.response, "job") { Some(Obj(_)) => true; _ => false }
+      ds_must(has_job, "expected task.start to return started job, got: " + base_codec::json_stringify(hr.response))
+    }
+    Some(Err(e)) => panic("task.start after Serving failed (expected started job, not unknown task): " + e.message)
+    None => panic("missing task.start reply")
+  }
+
+  remoting.close()
+  plane.stop(100L)
+  engine.close()
+  while host_shim::wait(0L).is_some() {}
+  ds_rm_rf(root)
+}

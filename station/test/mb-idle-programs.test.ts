@@ -72,7 +72,7 @@ const lines = (readers: Readers) => {
   return { asked: r.asked.slots.length, told: r.told.slots.length, pages: r.pages.slots.length, log: r.log.slots.length, moved: r.moved.slots.length, slots: r.moved.slots };
 };
 
-test("with the reader no reader thread is started: warmed, read, a card's pages and the log checkpointed; one reader kept", { skip }, async () => {
+test("with the reader no reader thread is started: warmed, read, a card's pages and the log checkpointed; two readers kept", { skip }, async () => {
   const data = mkdtempSync(join(tmpdir(), "mb-idle-readers-"));
   const store = Store.open(join(data, "stillfail.db"), join(data, "archive"));
   const t = timers();
@@ -86,9 +86,8 @@ test("with the reader no reader thread is started: warmed, read, a card's pages 
     store.insertMessage({ ...newMessage(thread, "1", "person", "a@x", "hello"), at: 10 } as ReturnType<typeof newMessage>);
     assert.ok(readers.mbReader !== null);
     readers.warm();
-    assert.deepEqual({ ...lines(readers), slots: undefined }, { asked: 0, told: 0, pages: 0, log: 0, moved: 1, slots: undefined });
-    // Two at once: a second reader of the program beside the first.
-    // (two a person waits on: what is in bulk leaves the second reader to them)
+    assert.deepEqual({ ...lines(readers), slots: undefined }, { asked: 0, told: 0, pages: 0, log: 0, moved: 2, slots: undefined });
+    // Two at once: both warm readers serve concurrently without spawning a third.
     const [list, again] = await Promise.all([readers.read("latestMessages", { thread, limit: 5 }, "en"), readers.read("latestMessages", { thread, limit: 5 }, "en")]);
     assert.ok(list.includes("hello"), list);
     assert.equal(again, list);
@@ -98,15 +97,16 @@ test("with the reader no reader thread is started: warmed, read, a card's pages 
     const seen = lines(readers);
     assert.equal(seen.asked + seen.told, 0, "no reader thread");
     assert.equal(seen.moved, 2);
-    // Idle: the second reader goes, the first is kept.
-    const [first] = seen.slots;
+    // Idle: both warm readers are kept; the checkpoint reader goes.
+    const [first, second] = seen.slots;
     t.fire(IDLE_MS);
     await e.ended();
-    assert.equal(lines(readers).moved, 1);
+    assert.equal(lines(readers).moved, 2);
     assert.equal(lines(readers).slots[0], first);
+    assert.equal(lines(readers).slots[1], second);
     assert.equal(lines(readers).log, 0, "the checkpoint's reader went too");
-    // Short of memory: the kept one goes as well, and the next read starts one again.
-    assert.ok(readers.trimIdle() >= 1);
+    // Short of memory: both kept readers go as well, and the next read starts one again.
+    assert.ok(readers.trimIdle() >= 2);
     await e.ended();
     assert.equal(lines(readers).moved, 0);
     assert.equal(running(`--data`), 0);
@@ -127,7 +127,7 @@ test("the station's readers start no usage checker: made and warmed, it waits fo
       const readers = yield* ReadersService;
       assert.equal((readers as unknown as { minutes: MinuteReader | null }).minutes, null, "no checker made");
       assert.equal(running("usage-check"), 0, "no checker's program");
-    })).pipe(Effect.provide(ReadersAndStore.pipe(Layer.provide(Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve() })), Layer.provide(paths)))));
+    })).pipe(Effect.provide(ReadersAndStore.pipe(Layer.provide(Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve(), mark: `{"pid":${process.pid}}\n` })), Layer.provide(paths)))));
   } finally {
     rmSync(data, { recursive: true, force: true });
   }

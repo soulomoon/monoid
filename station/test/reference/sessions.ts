@@ -218,6 +218,30 @@ function threadKeys(t: ThreadSummary): string[] {
 const namedOpener = (o: { station: string | null; session: string; title: string | null; led?: true }) =>
   ({ ...(o.station !== null ? { station: o.station } : {}), session: o.session, ...(o.title !== null ? { title: o.title } : {}), ...(o.led === true ? { led: true } : {}) });
 
+/// How many characters (code points) of its latest message a thread summary carries, as `firstText` does
+/// (stillfail-pion `THREAD_LAST_TEXT_CHARS`), and of each of its quotes' `text` and `comment` (`THREAD_LAST_QUOTE_CHARS`).
+export const THREAD_LAST_TEXT_CHARS = 300;
+export const THREAD_LAST_QUOTE_CHARS = 200;
+
+/// stillfail-pion `bounded_last_message`: a thread summary's latest message as lists need it, its `text` and its
+/// quotes' `text`/`comment` cut to their first characters, everything else as it is.
+export function boundedLastMessage(v: Json): Json {
+  const cut = (x: unknown, n: number) => (typeof x === "string" ? store.takeChars(x, n) : x);
+  const out: Json = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (k === "text") out[k] = cut(x, THREAD_LAST_TEXT_CHARS);
+    else if (k === "quotes" && Array.isArray(x)) {
+      out[k] = x.map((q) => {
+        if (q === null || typeof q !== "object" || Array.isArray(q)) return q;
+        const nq: Json = {};
+        for (const [qk, qx] of Object.entries(q as Json)) nq[qk] = qk === "text" || qk === "comment" ? cut(qx, THREAD_LAST_QUOTE_CHARS) : qx;
+        return nq;
+      });
+    } else out[k] = x;
+  }
+  return out;
+}
+
 /// views.rs `thread_view`: a thread with its sessions, last entry and message, what the viewer read, who wrote. Of one
 /// thread (what is told of it as it changes, for each viewer), its own shares alone.
 function threadView(
@@ -230,7 +254,7 @@ function threadView(
   const v = threadJson(t.thread);
   v.sessions = t.sessions.map((m) => ({ thread: m.thread, session: m.session, connect: m.connect, joinedAt: m.joinedAt }));
   v.last = t.last;
-  v.lastMessage = t.lastMessage === null ? null : messageView(t.lastMessage, names, s);
+  v.lastMessage = t.lastMessage === null ? null : boundedLastMessage(messageView(t.lastMessage, names, s));
   v.read = t.read;
   v.unread = t.unread;
   v.people = people(s, t.people);
@@ -250,7 +274,7 @@ function threadView(
   }
   // Which other workspaces it is shared with, by the session key its link names, on the one chat the share gives alone.
   const shared = shares.get(t.thread.home ?? t.sessions[0]?.session ?? "");
-  v.xshare = shared === undefined || shared.thread !== t.thread.id ? null : { to: shared.to, write: shared.write, by: shared.by, at: shared.at };
+  v.xshare = shared === undefined || shared.thread !== t.thread.id ? null : { to: shared.to, write: shared.write, by: shared.by, at: shared.at, idleMs: shared.idleMs };
   for (const mk of threadKeys(t)) {
     const op = openers.get(mk);
     if (op !== undefined) {
@@ -261,9 +285,9 @@ function threadView(
   return v;
 }
 
-/// The threads of the viewer's workspace (of one session).
-function threadViews(s: Store, viewer: Viewer, session: string | null): Json[] {
-  const visible = store.listThreads(s, viewer.email, session, null, "count", viewer);
+/// The threads of the viewer's workspace (of one session; without `includeArchived`, only live chats').
+function threadViews(s: Store, viewer: Viewer, session: string | null, includeArchived = true): Json[] {
+  const visible = store.listThreads(s, viewer.email, session, null, "count", viewer, undefined, includeArchived);
   // A pending chat would otherwise make the reader rebuild this whole list once for each unprepared session.
   store.requireCcSessions(s, visible.flatMap((t) => t.thread.surface === store.STILLFAIL_SURFACE
     ? t.sessions.map((m) => m.session) : []));
@@ -273,9 +297,9 @@ function threadViews(s: Store, viewer: Viewer, session: string | null): Json[] {
   return visible.map((t) => threadView(s, t, shares, openers));
 }
 
-/// GET /threads?session=: the threads (of one session).
-export function threads(s: Store, viewer: Viewer, session: string | null, lang: Lang): Json[] {
-  return threadViews(s, viewer, session);
+/// GET /threads?session=&archived=0: the threads (of one session; `archived=0` only live chats').
+export function threads(s: Store, viewer: Viewer, session: string | null, lang: Lang, includeArchived = true): Json[] {
+  return threadViews(s, viewer, session, includeArchived);
 }
 
 /// GET /threads/:id (admin/mod.rs): the id an i64, the thread there.

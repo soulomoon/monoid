@@ -1,0 +1,434 @@
+// Outbox and first sends in client/core-ts/src/views/local.ts, delivered by views/calls.ts.
+// One record, several orders (all, station, thread, exact key, ...). The links are
+// sequence numbers, never references back to the list or to another record. Unlike
+// form::OrderedMap, deletion releases the value and iteration skips no dead slots.
+import "base_codec"
+
+struct OutboxSlot[T] {
+  number : Int64
+  mut value : T
+  mut awaiting : Bool
+}
+
+struct OutboxLink[T] {
+  slot : OutboxSlot[T]
+  mut prev : Int64
+  mut next : Int64
+}
+
+struct OutboxSpan {
+  mut first : Int64
+  mut last : Int64
+  mut cursor : Int64
+  mut recent : Int64
+}
+
+struct OutboxOrder[T] {
+  spans : Map[String, OutboxSpan]
+  links : Map[Int64, OutboxLink[T]]
+}
+
+fn OutboxOrder::new[T]() -> OutboxOrder[T] {
+  OutboxOrder::{ spans: Map::new(), links: Map::new() }
+}
+
+fn OutboxOrder::length[T](self : OutboxOrder[T]) -> Int {
+  self.links.length()
+}
+
+fn OutboxOrder::link[T](self : OutboxOrder[T], n : Int64) -> OutboxLink[T] {
+  match self.links.get(n) {
+    Some(link) => link
+    None => panic("missing outbox link")
+  }
+}
+
+fn OutboxOrder::add[T](self : OutboxOrder[T], key : String, slot : OutboxSlot[T]) -> Unit {
+  let n = slot.number
+  let span = match self.spans.get(key) {
+    Some(s) => s
+    None => {
+      let s = OutboxSpan::{ first: 0L, last: 0L, cursor: 0L, recent: 0L }
+      self.spans.set(key, s)
+      s
+    }
+  }
+  let mut prev = span.last
+  let mut next = 0L
+  if prev > n {
+    // A move keeps its original position. Merge the two ordered runs in one
+    // forward pass, resuming at the previous insertion into this destination.
+    prev = if span.recent < n { span.recent } else { 0L }
+    next = if prev == 0L { span.first } else { self.link(prev).next }
+    while next != 0L && next < n {
+      prev = next
+      next = self.link(next).next
+    }
+  }
+  self.links.set(n, OutboxLink::{ slot, prev, next })
+  if prev == 0L { span.first = n } else { self.link(prev).next = n }
+  if next == 0L { span.last = n } else { self.link(next).prev = n }
+  if span.cursor == 0L || n < span.cursor { span.cursor = n }
+  span.recent = n
+}
+
+fn OutboxOrder::drop[T](self : OutboxOrder[T], key : String, slot : OutboxSlot[T]) -> Unit {
+  let span = match self.spans.get(key) { Some(s) => s; None => return }
+  let n = slot.number
+  let link = self.link(n)
+  if link.prev == 0L { span.first = link.next } else { self.link(link.prev).next = link.next }
+  if link.next == 0L { span.last = link.prev } else { self.link(link.next).prev = link.prev }
+  if span.cursor == n { span.cursor = link.next }
+  if span.recent == n { span.recent = link.prev }
+  self.links.remove(n)
+  if span.first == 0L { self.spans.remove(key) }
+}
+
+fn OutboxOrder::first[T](self : OutboxOrder[T], key : String) -> Option[OutboxSlot[T]] {
+  match self.spans.get(key) {
+    Some(span) => Some(self.link(span.first).slot)
+    None => None
+  }
+}
+
+fn OutboxOrder::slots[T](self : OutboxOrder[T], key : String) -> Array[OutboxSlot[T]] {
+  let out : Array[OutboxSlot[T]] = []
+  if self.spans.get(key) is Some(span) {
+    let mut n = span.first
+    while n != 0L {
+      let link = self.link(n)
+      out.push(link.slot)
+      n = link.next
+    }
+  }
+  out
+}
+
+// Read-only walks need no snapshot. Take values or slots first when a
+// callback can change the order (reconnect, clearing and moving work).
+fn OutboxOrder::each[T](self : OutboxOrder[T], key : String, visit : (T) -> Unit) -> Unit {
+  if self.spans.get(key) is Some(span) {
+    let mut n = span.first
+    while n != 0L {
+      let link = self.link(n)
+      visit(link.slot.value)
+      n = link.next
+    }
+  }
+}
+
+fn OutboxOrder::values[T](self : OutboxOrder[T], key : String = "") -> Array[T] {
+  let out : Array[T] = []
+  self.each(key, fn(value : T) -> Unit { out.push(value) })
+  out
+}
+
+// A sent or answered prefix stays visible until its transcript arrives. Pass
+// it only once, rewinding to an earlier slot if a person retries that entry.
+fn OutboxOrder::ready[T](self : OutboxOrder[T], key : String, active : (T) -> Bool) -> Option[T] {
+  if self.spans.get(key) is Some(span) {
+    while span.cursor != 0L {
+      let link = self.link(span.cursor)
+      if active(link.slot.value) { return Some(link.slot.value) }
+      span.cursor = link.next
+    }
+  }
+  None
+}
+
+fn OutboxOrder::rearm[T](self : OutboxOrder[T], key : String, slot : OutboxSlot[T]) -> Unit {
+  if self.spans.get(key) is Some(span) {
+    if span.cursor == 0L || slot.number < span.cursor { span.cursor = slot.number }
+  }
+}
+
+fn earlier_outbox_slot[T](a : Option[OutboxSlot[T]], b : Option[OutboxSlot[T]]) -> Option[OutboxSlot[T]] {
+  match (a, b) {
+    (Some(x), Some(y)) => if x.number < y.number { a } else { b }
+    (Some(_), _) => a
+    _ => b
+  }
+}
+
+fn outbox_pair(st : String, key : String) -> String {
+  st.length().to_string() + ":" + st + key
+}
+
+fn outbox_message_key(st : String, th : Int, key : String) -> String {
+  outbox_pair(thread_flight_key(st, th), key)
+}
+
+fn LocalOutbox::new_slot[T](self : LocalOutbox, value : T) -> OutboxSlot[T] {
+  self.last_slot += 1L
+  OutboxSlot::{ number: self.last_slot, value, awaiting: false }
+}
+
+fn LocalOutbox::count_key(self : LocalOutbox, key : String, delta : Int) -> Unit {
+  let count = self.message_keys.get(key).unwrap_or(0) + delta
+  if count == 0 { self.message_keys.remove(key) } else { self.message_keys.set(key, count) }
+}
+
+fn LocalOutbox::count_queue(self : LocalOutbox, queue : Array[base_codec::Json], delta : Int) -> Unit {
+  for entry in queue { self.count_key(j_str(entry, "idem"), delta) }
+}
+
+// A station may reconnect with nothing to do. Count each live slot once,
+// even when the same state is published again after a retry or failed write.
+fn LocalOutbox::set_awaiting[T](self : LocalOutbox, station : String, slot : OutboxSlot[T], active : Bool) -> Unit {
+  if slot.awaiting == active { return }
+  slot.awaiting = active
+  let n = self.awaiting.get(station).unwrap_or(0) + (if active { 1 } else { -1 })
+  if n == 0 { self.awaiting.remove(station) } else { self.awaiting.set(station, n) }
+}
+
+fn LocalOutbox::pending_activity(self : LocalOutbox, op : PendingChatOp) -> Unit {
+  if self.pending_slot(op) is Some(slot) {
+    self.set_awaiting(op.station, slot, !op.listed && (op.making || op.unsent || !op.queue.is_empty()))
+  }
+}
+
+fn LocalOutbox::index_message(self : LocalOutbox, slot : OutboxSlot[OutboxMessage]) -> Unit {
+  let m = slot.value
+  self.count_failed(m, 1)
+  self.set_awaiting(m.station, slot, outbox_active(m))
+  self.messages_at.add(m.station, slot)
+  self.threads.add(thread_flight_key(m.station, m.thread), slot)
+  self.by_client.add(outbox_message_key(m.station, m.thread, m.client_key), slot)
+  self.by_id.add(outbox_message_key(m.station, m.thread, m.id), slot)
+}
+
+fn LocalOutbox::unindex_message(self : LocalOutbox, slot : OutboxSlot[OutboxMessage]) -> Unit {
+  let m = slot.value
+  self.count_failed(m, -1)
+  self.set_awaiting(m.station, slot, false)
+  self.messages_at.drop(m.station, slot)
+  self.threads.drop(thread_flight_key(m.station, m.thread), slot)
+  self.by_client.drop(outbox_message_key(m.station, m.thread, m.client_key), slot)
+  self.by_id.drop(outbox_message_key(m.station, m.thread, m.id), slot)
+}
+
+/// Counts `m`, held or let go of, among the messages failed (`failed_message_count`) by `by`, where it is `"failed"`.
+fn LocalOutbox::count_failed(self : LocalOutbox, m : OutboxMessage, by : Int) -> Unit {
+  if m.state == "failed" { self.failed_message_count += by }
+}
+
+/// Puts `st` in `m`'s state, counted among the messages failed as it leaves or takes `"failed"` where `m` is held by
+/// its key (a message not yet held, or let go of, is counted as it is held).
+fn LocalOutbox::set_message_state(self : LocalOutbox, m : OutboxMessage, st : String) -> Unit {
+  if m.state == st { return }
+  if (m.state == "failed" || st == "failed") && self.holds_message(m) {
+    self.failed_message_count += if st == "failed" { 1 } else { -1 }
+  }
+  m.state = st
+}
+
+/// Whether `m` itself is a message held by its key.
+fn LocalOutbox::holds_message(self : LocalOutbox, m : OutboxMessage) -> Bool {
+  for slot in self.by_client.slots(outbox_message_key(m.station, m.thread, m.client_key)) {
+    if physical_equal(slot.value, m) { return true }
+  }
+  false
+}
+
+// A file can be on several messages, even more than once on one message.
+// Moves keep the same slot. Only a change of files changes this membership.
+fn LocalOutbox::attach_uploads(self : LocalOutbox, slot : OutboxSlot[OutboxMessage]) -> Unit {
+  for id in upload_ids_of(slot.value.raw_json) {
+    let rows = match self.upload_messages.get(id) {
+      Some(order) => order
+      None => {
+        let order : OutboxOrder[OutboxMessage] = OutboxOrder::new()
+        self.upload_messages.set(id, order)
+        order
+      }
+    }
+    if !rows.links.contains(slot.number) { rows.add("", slot) }
+  }
+}
+
+fn LocalOutbox::detach_uploads(self : LocalOutbox, slot : OutboxSlot[OutboxMessage]) -> Unit {
+  for id in upload_ids_of(slot.value.raw_json) {
+    if self.upload_messages.get(id) is Some(rows) && rows.links.contains(slot.number) {
+      rows.drop("", slot)
+      if rows.length() == 0 { self.upload_messages.remove(id) }
+    }
+  }
+}
+
+fn LocalOutbox::queue_message(self : LocalOutbox, m : OutboxMessage) -> OutboxSlot[OutboxMessage] {
+  let slot = self.new_slot(m)
+  self.queued_messages.add("", slot)
+  self.index_message(slot)
+  self.attach_uploads(slot)
+  self.count_key(m.client_key, 1)
+  slot
+}
+
+fn LocalOutbox::drop_message(self : LocalOutbox, slot : OutboxSlot[OutboxMessage]) -> Unit {
+  self.queued_messages.drop("", slot)
+  self.unindex_message(slot)
+  self.detach_uploads(slot)
+  self.count_key(slot.value.client_key, -1)
+}
+
+fn LocalOutbox::message_slot(self : LocalOutbox, st : String, th : Int, key : String) -> Option[OutboxSlot[OutboxMessage]] {
+  self.by_client.first(outbox_message_key(st, th, key))
+}
+
+fn LocalOutbox::remove_queued_message_in_thread(self : LocalOutbox, station : String, thread : Int, client_key : String) -> Option[OutboxMessage] {
+  match self.message_slot(station, thread, client_key) {
+    Some(slot) => {
+      self.drop_message(slot)
+      Some(slot.value)
+    }
+    None => None
+  }
+}
+
+fn LocalOutbox::thread_messages(self : LocalOutbox, station : String, thread : Int) -> Array[OutboxMessage] {
+  self.threads.values(thread_flight_key(station, thread))
+}
+
+fn outbox_active(m : OutboxMessage) -> Bool {
+  m.seq.is_none() && !m.final_failed && (m.state == "sending" || (m.state == "failed" && m.unreached))
+}
+
+fn LocalOutbox::queue_pending(self : LocalOutbox, p : PendingChatOp) -> Unit {
+  let slot = self.new_slot(p)
+  self.queued_pending.add("", slot)
+  self.pending_at.add(p.station, slot)
+  self.by_pending.add(outbox_pair(p.station, p.client_key), slot)
+  self.pending_keys.add(p.client_key, slot)
+  if p.made is Some((session, _)) && p.client_key.starts_with(PENDING_PREFIX) {
+    self.made_sessions.add(outbox_pair(p.station, session), slot)
+  }
+  self.count_queue(p.queue, 1)
+  self.set_awaiting(p.station, slot, !p.listed && (p.making || p.unsent || !p.queue.is_empty()))
+}
+
+fn LocalOutbox::pending_slot(self : LocalOutbox, op : PendingChatOp) -> Option[OutboxSlot[PendingChatOp]] {
+  match self.by_pending.first(outbox_pair(op.station, op.client_key)) {
+    Some(slot) if physical_equal(slot.value, op) => Some(slot)
+    _ => None
+  }
+}
+
+fn LocalOutbox::pending_made(self : LocalOutbox, op : PendingChatOp, session : String, thread : Int) -> Unit {
+  if self.pending_slot(op) is Some(slot) && op.client_key.starts_with(PENDING_PREFIX) {
+    if op.made is Some((prev, _)) { self.made_sessions.drop(outbox_pair(op.station, prev), slot) }
+    self.made_sessions.add(outbox_pair(op.station, session), slot)
+  }
+  op.made = Some((session, thread))
+}
+
+fn LocalOutbox::empty_pending_queue(self : LocalOutbox, op : PendingChatOp) -> Unit {
+  if self.pending_slot(op).is_some() { self.count_queue(op.queue, -1) }
+  op.queue = []
+  self.pending_activity(op)
+}
+
+fn LocalOutbox::remove_queued_pending(self : LocalOutbox, station : String, client_key : String) -> Option[PendingChatOp] {
+  let key = outbox_pair(station, client_key)
+  let slot = match self.by_pending.first(key) { Some(s) => s; None => return None }
+  let p = slot.value
+  self.set_awaiting(station, slot, false)
+  self.queued_pending.drop("", slot)
+  self.pending_at.drop(station, slot)
+  self.by_pending.drop(key, slot)
+  self.pending_keys.drop(client_key, slot)
+  if p.made is Some((ms, _)) {
+    if p.client_key.starts_with(PENDING_PREFIX) { self.made_sessions.drop(outbox_pair(station, ms), slot) }
+    self.unlisted_made_pending.remove(station_item_key(station, ms))
+  }
+  self.count_queue(p.queue, -1)
+  Some(p)
+}
+
+fn LocalOutbox::index_overlay(self : LocalOutbox, slot : OutboxSlot[ChangingOverlay]) -> Unit {
+  let ov = slot.value
+  self.set_awaiting(ov.station, slot, ov.done_rev.is_none())
+  self.overlays_at.add(ov.station, slot)
+  if ov.resolved_thread is Some(th) { self.overlay_threads.add(thread_flight_key(ov.station, th), slot) }
+  self.overlay_ids.add(thread_flight_key(ov.station, ov.op_id), slot)
+  self.overlay_lanes.add(ov.lane_key, slot)
+}
+
+fn LocalOutbox::unindex_overlay(self : LocalOutbox, slot : OutboxSlot[ChangingOverlay]) -> Unit {
+  let ov = slot.value
+  self.set_awaiting(ov.station, slot, false)
+  self.overlays_at.drop(ov.station, slot)
+  if ov.resolved_thread is Some(th) { self.overlay_threads.drop(thread_flight_key(ov.station, th), slot) }
+  self.overlay_ids.drop(thread_flight_key(ov.station, ov.op_id), slot)
+  self.overlay_lanes.drop(ov.lane_key, slot)
+}
+
+fn LocalOutbox::queue_overlay(self : LocalOutbox, ov : ChangingOverlay) -> Unit {
+  let slot = self.new_slot(ov)
+  ov.order = slot.number
+  self.queued_overlays.add("", slot)
+  self.index_overlay(slot)
+}
+
+fn LocalOutbox::remove_queued_overlay(self : LocalOutbox, station : String, op_id : Int) -> Option[ChangingOverlay] {
+  let slot = match self.overlay_ids.first(thread_flight_key(station, op_id)) { Some(s) => s; None => return None }
+  self.queued_overlays.drop("", slot)
+  self.unindex_overlay(slot)
+  Some(slot.value)
+}
+
+// A lane key starts with its station (station_item_key or thread_flight_key).
+// Keep the value in its station alone. Clearing it releases the entire bucket.
+struct OutboxByStation[T] {
+  buckets : Map[String, Map[String, T]]
+  mut size : Int
+}
+
+fn OutboxByStation::new[T]() -> OutboxByStation[T] {
+  OutboxByStation::{ buckets: Map::new(), size: 0 }
+}
+
+fn OutboxByStation::length[T](self : OutboxByStation[T]) -> Int { self.size }
+
+fn OutboxByStation::get[T](self : OutboxByStation[T], key : String) -> Option[T] {
+  match self.buckets.get(made_station_of(key)) {
+    Some(bucket) => bucket.get(key)
+    None => None
+  }
+}
+
+fn OutboxByStation::set[T](self : OutboxByStation[T], key : String, value : T) -> Unit {
+  let station = made_station_of(key)
+  let bucket = match self.buckets.get(station) {
+    Some(b) => b
+    None => {
+      let b : Map[String, T] = Map::new()
+      self.buckets.set(station, b)
+      b
+    }
+  }
+  let before = bucket.length()
+  bucket.set(key, value)
+  self.size += bucket.length() - before
+}
+
+fn OutboxByStation::remove[T](self : OutboxByStation[T], key : String) -> Unit {
+  let station = made_station_of(key)
+  if self.buckets.get(station) is Some(bucket) {
+    let before = bucket.length()
+    bucket.remove(key)
+    self.size -= before - bucket.length()
+    if bucket.length() == 0 { self.buckets.remove(station) }
+  }
+}
+
+fn OutboxByStation::forget[T](self : OutboxByStation[T], station : String) -> Unit {
+  if self.buckets.get(station) is Some(bucket) {
+    self.size -= bucket.length()
+    self.buckets.remove(station)
+  }
+}
+
+fn OutboxByStation::clear[T](self : OutboxByStation[T]) -> Unit {
+  self.buckets.clear()
+  self.size = 0
+}

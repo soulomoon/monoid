@@ -256,70 +256,12 @@ fn run_codex_quota_reset(
   // machine's login there, on the station's environment less `codex_scrubbed` and the profile's own over it)
   let launch = match codex_reset_launch(w, data, profile, station_environment()) { Ok(l) => l; Err(_) => return Err((503, words.tr("station.quota.resetUnsupported", []))) }
   let (argv, env_set, codex_home) = launch
-  let mut outcome_str = ""
-  let run_res : Result[Unit, String] = host_runtime::with_child(
-    w,
-    argv,
-    proc::SpawnOptions::{ ..proc::spawn_options(), cwd: codex_home, env_set: env_set, clear_env: true },
-    fn(child : proc::Child) -> Result[Unit, String] {
-      let init_req = base_codec::json_obj([
-        ("jsonrpc", base_codec::json_str("2.0")),
-        ("id", base_codec::json_int(1)),
-        ("method", base_codec::json_str("initialize")),
-        ("params", base_codec::json_obj([("clientInfo", base_codec::json_obj([("name", base_codec::json_str("stillfail")), ("version", base_codec::json_str("1"))]))])),
-      ])
-      write_line(w, child, base_codec::json_stringify(init_req) + "\n")?
-      let parts = pieces::Pieces::new()
-      let deadline = clock_monotonic_us() + 25000000L
-      let mut sent_consume = false
-      while !host_runtime::cancelled(stop) && clock_monotonic_us() < deadline {
-        let _ = proc::child_read_stderr_timeout(w, child, 65536, 0)
-        match proc::child_read_stdout_timeout(w, child, 16384, 50)? {
-          Data(bytes) => {
-            for raw in parts.lines(bytes) {
-              match base_codec::json_parse(raw.to_string()) {
-                Ok(frame) => {
-                  let method = field(frame, "method")
-                  let fid = match prop(frame, "id") { Num(n, _) => n.to_int(); _ => -1 }
-                  if method != "" && fid >= 0 {
-                    let fail = base_codec::json_obj([
-                      ("jsonrpc", base_codec::json_str("2.0")),
-                      ("id", prop(frame, "id")),
-                      ("error", base_codec::json_obj([("code", base_codec::json_int(-32601)), ("message", base_codec::json_str("unsupported app-server request"))])),
-                    ])
-                    write_line(w, child, base_codec::json_stringify(fail) + "\n")?
-                  } else if fid == 1 && !sent_consume {
-                    if !matches_null(prop(frame, "error")) { return Err("codex init failed") }
-                    let inited = base_codec::json_obj([("jsonrpc", base_codec::json_str("2.0")), ("method", base_codec::json_str("initialized")), ("params", base_codec::json_obj([]))])
-                    write_line(w, child, base_codec::json_stringify(inited) + "\n")?
-                    let consume = base_codec::json_obj([
-                      ("jsonrpc", base_codec::json_str("2.0")),
-                      ("id", base_codec::json_int(2)),
-                      ("method", base_codec::json_str("account/rateLimitResetCredit/consume")),
-                      ("params", base_codec::json_obj([("idempotencyKey", base_codec::json_str(key))])),
-                    ])
-                    write_line(w, child, base_codec::json_stringify(consume) + "\n")?
-                    sent_consume = true
-                  } else if fid == 2 {
-                    if !matches_null(prop(frame, "error")) { return Err(field(prop(frame, "error"), "message")) }
-                    outcome_str = field(prop(frame, "result"), "outcome")
-                    return Ok(())
-                  }
-                }
-                Err(_) => ()
-              }
-            }
-          }
-          Eof => return Err("codex app-server disconnected")
-          Timeout => ()
-        }
-      }
-      Err("codex resetQuota timed out")
-    },
-  )
-  match run_res {
-    Ok(_) => Ok(outcome_str)
-    Err(e) if e.contains("No such file") || e.contains("not found") || e.contains("spawn") => Err((503, words.tr("station.quota.resetUnsupported", [])))
+  let consumed = codex_app_server_call(w, stop, argv, env_set, codex_home, "account/rateLimitResetCredit/consume", base_codec::json_obj([("idempotencyKey", base_codec::json_str(key))]))
+  // (the app-server may renew the machine's login as it asks: kept the machine's own, codex_refresh.pion)
+  if prop(profile, "machine") is Bool(true) { let _ = codex_machine_login_kept(w, codex_home) }
+  match consumed {
+    Ok(result) => Ok(field(result, "outcome"))
+    Err(NotStarted(_)) => Err((503, words.tr("station.quota.resetUnsupported", [])))
     Err(_) => Err((502, words.tr("station.quota.resetUnconfirmed", [])))
   }
 }
@@ -423,28 +365,44 @@ fn run_quota_reset(w : World, stop : host_runtime::CancelToken, data : String, s
 }
 
 // The Codex app-server an allowance's reset runs in, as Node starts a profile's (codex.ts `Host.start`): its argv, its
-// whole environment (`station_env`, the station's, less `codex_scrubbed`, the profile's over it, `CODEX_HOME` its home, this machine
-// kept out of a proxy) and its home, where a machine profile's login is the machine's own, linked again when replaced
-// (machine-logins.ts `linkCodexAuthSoon`).
-pub fn codex_reset_launch(w : World, data : String, raw : base_codec::Json, station_env : Array[(String, String)]) -> Result[(Array[String], Map[String, String], String), String] {
-  let profile = profile_config(w, data, field(raw, "id"), "codex")?
-  let _ = station_sys::mkdir_p(profile.home)
-  if profile.machine {
-    let codex = match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => env_get(w, "HOME").unwrap_or("") + "/.codex" }
-    let src = codex + "/auth.json"
-    let dst = profile.home + "/auth.json"
-    if station_sys::readlink(dst) != Some(src) {
-      let _ = station_sys::unlink(dst)
-      if !station_sys::symlink(src, dst) { return Err("cannot link the machine's Codex login") }
+// whole environment (`codex_reset_env`) and its home, where a machine profile's login is the machine's own, linked again
+// when replaced (machine-logins.ts `linkCodexAuthSoon`), never by deleting a login the home holds alone.
+pub fn codex_reset_launch(w : World, data : String, raw : base_codec::Json, station_env : Array[(String, String)], allow_raw~ : Bool = false, allow_disabled~ : Bool = false) -> Result[(Array[String], Map[String, String], String), String] {
+  let id = field(raw, "id")
+  let profile = if allow_raw {
+    match parse_profile_entry(raw, data, id, "codex", allow_disabled=allow_disabled) {
+      Ok(p) => p
+      Err(_) => profile_config(w, data, id, "codex", allow_disabled=allow_disabled)?
     }
+  } else {
+    profile_config(w, data, id, "codex", allow_disabled=allow_disabled)?
   }
+  let _ = station_sys::mkdir_p(profile.home)
+  // (a login of the home's own not yet the machine's is put back first, else used as it is: codex_refresh.pion)
+  if profile.machine && !codex_machine_login_kept(w, profile.home) && !station_sys::read_file_strict(profile.home + "/auth.json").is_ok() {
+    return Err("cannot link the machine's Codex login")
+  }
+  // (config.json read here: every caller runs on a pool, never the actor)
+  let agent_env = agent_env_of(disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null()))
+  let os = station_sys::os_name()
+  let sep = path_sep(os)
+  let set = codex_reset_env(profile, station_env, agent_env, sep, fn(p : String) -> Bool { fs_exists(w, p) })
+  let argv = ["codex"]
+  for a in station_drivers::codex_host_args(profile, sep=sep, os=os) { argv.push(a) }
+  Ok((argv, set, profile.home))
+}
+
+/// The environment of `codex_reset_launch`'s app-server, as codex.ts `Host.start` gives a session's (drivers.pion
+/// `build_codex_launch` alike): `station_env`, the station's, less `codex_scrubbed`, config.json's `agentEnv` over it
+/// (`cleanEnv`, so a proxy or certificate the station's owners set for what it starts is there), the profile's over that
+/// (its files named with `sep`), `CODEX_HOME` its home, the system's root certificates where none is named (`exists`),
+/// this machine kept out of a proxy.
+fn codex_reset_env(profile : station_drivers::Profile, station_env : Array[(String, String)], agent_env : Array[(String, String)], sep : String, exists : (String) -> Bool) -> Map[String, String] {
   let env = station_drivers::keep_local(station_drivers::env_merge(
-    station_drivers::clean_env(station_env, [], station_drivers::codex_scrubbed()),
-    station_drivers::expand_route(station_drivers::profile_env(profile, station_drivers::RuntimeKind::Codex, "/"), profile.id),
+    station_drivers::clean_env(station_env, agent_env, station_drivers::codex_scrubbed()),
+    station_drivers::expand_route(station_drivers::profile_env(profile, station_drivers::RuntimeKind::Codex, sep), profile.id),
   ))
   let set : Map[String, String] = Map::new()
-  for pair in station_drivers::env_set(env, "CODEX_HOME", profile.home) { set.set(pair.0, pair.1) }
-  let argv = ["codex"]
-  for a in station_drivers::codex_host_args(profile) { argv.push(a) }
-  Ok((argv, set, profile.home))
+  for pair in station_drivers::with_ca_bundle(station_drivers::env_set(env, "CODEX_HOME", profile.home), exists) { set.set(pair.0, pair.1) }
+  set
 }

@@ -1,7 +1,7 @@
 // How far the control plane's gateway may go on this machine (the device tools, src/device/tools.ts): GET says it to
 // any member; PUT `{access}` (off | read | full) is for the workspace's owners and admins. Kept in config.json
 // (`tools.access`).
-import { type Answer, type Request, error, genericError, json } from "../request.ts";
+import { type Answer, type Request, codedError, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
@@ -26,7 +26,7 @@ export const routes = ({ config, changed }: ToolsDeps): Route[] => [
     method: "PUT",
     pattern: /^\/tools\/access$/,
     handle: async (r: Request): Promise<Answer> => {
-      if (!manages(r)) return error(403, "only the workspace's owners and admins set the device tools' access");
+      if (!manages(r)) return codedError(403, "only the workspace's owners and admins set the device tools' access", "station.refused.tool.managersOnly");
       let asked: unknown;
       try {
         asked = JSON.parse(r.body.toString("utf8") || "{}")?.access;

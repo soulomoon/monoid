@@ -22,7 +22,8 @@ export interface Runner {
   pass(told: Told): Promise<WorkPassed>;
   newGenerations(after: number): Promise<void>;
   sources(hashes: string[]): Promise<Record<string, string>>;
-  close(): Promise<void>;
+  /// `graceMs` 0: kill the process at once (a process handover, where the next process exports what was left).
+  close(graceMs?: number): Promise<void>;
 }
 
 export type RunnerOptions = {
@@ -153,12 +154,23 @@ export class ProgramRunner implements Runner {
   sources(hashes: string[]) {
     return this.#ask<Record<string, string>>({ type: "sources", hashes });
   }
-  async close() {
+  async close(graceMs = this.#closeGraceMs) {
     this.#closed = true;
     const worker = this.#worker;
     this.#worker = null;
     if (worker === null) return;
     this.#closing = worker;
+    if (graceMs <= 0) {
+      try {
+        worker.kill?.();
+      } finally {
+        if (this.#closing === worker) this.#closing = null;
+        const err = new Error("the copies' thread is closed");
+        for (const w of this.#waiting.values()) w.reject(err);
+        this.#waiting.clear();
+      }
+      return;
+    }
     const id = ++this.#next;
     const ack = new Promise<void>((resolve, reject) => {
       const at = wall.now();
@@ -173,7 +185,7 @@ export class ProgramRunner implements Runner {
     let stop = () => {};
     const timedOut = Symbol("timeout");
     const timer = new Promise<typeof timedOut>((resolve) => {
-      stop = wall.after(this.#closeGraceMs, () => resolve(timedOut)); // timer: a timeout waiting for the export process to close
+      stop = wall.after(graceMs, () => resolve(timedOut)); // timer: a timeout waiting for the export process to close
     });
     try {
       const res = await Promise.race([ack.catch(() => timedOut), timer]);

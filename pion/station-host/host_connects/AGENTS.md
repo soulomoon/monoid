@@ -13,6 +13,16 @@ and directory watching, Screens enumeration, and member PTY Terminals.
 - Fatal auth errors (`invalid_auth`, `token_revoked`, `account_inactive`,
   `not_authed`, Feishu auth codes) stop reconnect immediately (`StoppedAuth`)
   and fire the stop-reconnect callback rather than looping.
+- Telegram's bot token is in the URL path of every call, so no log line, error or status text carries a URL or the token
+  (`telegram_api.pion` scrubs it). Calls go only to `api.telegram.org` (`STILLFAIL_TELEGRAM_API_URL` moves it for tests, and only to a loopback address: `127.0.0.1`, `localhost` or `[::1]`, no userinfo; any other value is ignored).
+  A 409 (another reader, or a webhook) or a 401 is a fatal auth stop with no retry (`AuthFailed`), and an offset is kept
+  only after its update was durably taken, in the file Node's station writes byte for byte (`telegram_state.pion`). A card a button answered and one that ended another way share one answered set (`telegram_answered.pion`), so neither changes or accepts the other's.
+- A Slack envelope or a Feishu frame of a message is answered only on the sessions actor's word that it is kept
+  (`inbound_taken`), within `INBOUND_TAKEN_MS` shared with asking its author's name; a channel the actor answers on
+  has room for every word it says of one event, so the actor never waits on a reader that gave up.
+- A Feishu chat's reconnect position (`seen` in `feishu-threads.json`) moves only past what the sessions actor kept: a
+  message holds it below itself until kept, a catch-up run where it began (`FeishuSeenTracker`). One not kept holds it
+  for the worker's life, so a newer one kept first never moves it past; the next process reads it again.
 - Slack download requests only attach the bot Bearer token to verified HTTPS
   Slack hosts (`slack.com`, `*.slack.com`, `*.slack-edge.com`) or the exact
   configured base origin.
@@ -27,7 +37,8 @@ and directory watching, Screens enumeration, and member PTY Terminals.
   which a handover between the engines takes up as it is.
 - The browser actor owns browser startup and CDP operations independently of the connects registry. On cancellation it refuses queued requests before joining its processes.
 - Profile sign-ins open a separate Chrome context. Only the opening workspace can list or view its page. The
-  page saves its cookies and passkeys to the profile home before its context is disposed.
+  page saves its cookies and passkeys to the profile home before its context is disposed. Pool sign-in contexts stay
+  off member screens and use a request guard from the first navigation until the context closes.
 - Chrome opens at most one station-owned process. On launcher handover it leaves the live browser running. The next host checks the process, its private profile and DevTools identity, then reconciles inherited contexts and vault grants before exposing them. The agents’ browser door admits an unarchived session and gates DevTools target, context and cookie commands to it. Never hand an agent the station browser’s upstream address.
 - Farview honors the station's `browser.farview`, `engine` and `sessions`, and stores the chat's choice in Node's
   `browser/farview/<chat>/engine`. The pinned release is checked before extraction and published by rename. The host
@@ -58,6 +69,20 @@ and directory watching, Screens enumeration, and member PTY Terminals.
 - Interactive member PTY sessions are served via `serve_terminal_duplex` (taking
   an already-authenticated `TerminalViewer` and duplex fd, entering a cancellable
   `Reactor` before the first byte for async PTY stdout push and idle cancel).
+- A terminal view never holds the hub, nor more than its bound beside the last screen given it and one frame (a screen
+  is the whole picture anew, never a backlog: one larger than the bound still reaches a view, which then takes output).
+  The typing view falling behind is never let go (that would end its typing for output it was too slow to want): its
+  backlog is dropped and it is given the state and screen anew once its thread caught up (`lag_view`). A view only
+  looking, one behind that lost its typing too, is let go and its client opens it again. Nothing a view waits for may
+  depend on an event that might not come: a terminal over tells every view at once (`tell_over`), and a view's
+  catching up is answered, false where the hub no longer has it. A view's stream ends only at a frame's end: one whose
+  terminal went before it caught up writes out the whole frames it holds first (a frame cut short is a client's decode
+  error).
+- A runner's line past `TERM_RUNNER_LINE_MAX` (only a screen is that long) is dropped to its newline and answered as
+  that screen's failure; the link is never cut for it, which would take the terminal off the list while its runner
+  lives on.
+- A test waiting for a new terminal's first state waits `HUB_OPEN_MS` (`TERM_RUNNER_READY_MS`, which the host gives
+  its runner before refusing, plus the hub's round trip), never a literal of its own, shorter or longer.
 
 ## Checks
 

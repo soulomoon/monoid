@@ -9,12 +9,23 @@ pub struct ShellError {
   pub message : String
 }
 
+/// A synchronous ask under a budget that ran out (the shell's `{"preempted": …}`), its message this and then the JSON
+/// of what ran out; one the shell would not run (`{"refused": why}`), this and then why. A caller that gave no budget
+/// never sees either (`sql`'s `*_within`).
+pub let ASK_PREEMPTED : String = "preempted: "
+pub let ASK_REFUSED : String = "refused: "
+
 pub fn ShellError::to_string(self : ShellError) -> String {
   self.message
 }
 
 pub enum AskResult {
   Ok(base_codec::Json)
+  Err(ShellError)
+}
+
+pub enum AskBinResult {
+  Ok(Bytes)
   Err(ShellError)
 }
 
@@ -63,8 +74,42 @@ pub struct Shell {
   mut next : Int64
   calls_fn : (Int64, String, base_codec::Json, Option[Bytes]) -> Unit
   asks_fn : (String, base_codec::Json) -> AskResult
+  asks_bin_fn : Option[(String, base_codec::Json) -> AskBinResult]
   draws_fn : (Int) -> Bytes
   pump_fn : (Int64) -> Option[Bytes]
+  mut tally : Option[AskTally]
+}
+
+/// What the sync asks of `ops` took (`Shell::tally_asks`, the shell's one): how many, and the µs they held the caller
+/// by `clock`, the asker's own encoding and the other side's answer within it, those of `writes` apart too; only ever
+/// growing, each reader taking what they grew by over what it times. `mark` ("" none), an op asked just before the
+/// first ask counted after `begin`, its answer kept in `marked` (what the other side has counted so far).
+pub struct AskTally {
+  ops : Array[String]
+  writes : Array[String]
+  pub mut clock : () -> Int64
+  pub mut mark : String
+  mut marking : Bool
+  pub mut marked : Option[AskResult]
+  pub mut calls : Int64
+  pub mut us : Int64
+  pub mut write_calls : Int64
+  pub mut write_us : Int64
+}
+
+/// A span begins (a turn of the caller's): `mark` asked again before the first ask counted after it.
+pub fn AskTally::begin(self : AskTally) -> Unit {
+  self.marking = self.mark.length() > 0
+  self.marked = None
+}
+
+fn names(list : Array[String], op : String) -> Bool {
+  for e in list {
+    if e == op {
+      return true
+    }
+  }
+  false
 }
 
 /// A deterministic test stand-in shell: every async call goes to `calls` and is settled
@@ -87,7 +132,9 @@ pub fn Shell::stood_in(
     calls_fn: calls,
     asks_fn: asks,
     draws_fn: draws,
+    asks_bin_fn: None,
     pump_fn: fn(_ms : Int64) -> Option[Bytes] { None },
+    tally: None,
   }
 }
 
@@ -99,6 +146,7 @@ pub fn Shell::with_hooks(
   asks : (String, base_codec::Json) -> AskResult,
   draws : (Int) -> Bytes,
   pump : (Int64) -> Option[Bytes],
+  asks_bin : Option[(String, base_codec::Json) -> AskBinResult] = None,
 ) -> Shell {
   Shell::{
     rt: rt,
@@ -112,6 +160,8 @@ pub fn Shell::with_hooks(
     asks_fn: asks,
     draws_fn: draws,
     pump_fn: pump,
+    asks_bin_fn: asks_bin,
+    tally: None,
   }
 }
 
@@ -190,7 +240,8 @@ fn Shell::call_raw_k(
   let releases_handle = (waking && (op == "stream.open" || op == "ws.open")) || op == "iroh.bind" || op == "conn.openBi" || op == "conn.openUni" || op == "conn.acceptBi"
   let changes_relay_access = relay_access_changed(op)
   let reads_relay_access = op == "iroh.relayStatus"
-  if !releases_handle && !changes_relay_access && !reads_relay_access && !waking && seen.is_none() {
+  let sends_text = op == "ws.send" && bytes.is_none()
+  if !releases_handle && !changes_relay_access && !reads_relay_access && !waking && !sends_text && seen.is_none() {
     done.wait_k(k)
     return
   }
@@ -217,6 +268,7 @@ fn Shell::call_raw_k(
         self.waiting.remove(id)
         self.give_up(id)
       }
+      effect::Exit::Interrupted if sends_text => self.waiting.remove(id)
       _ => ()
     }
     match seen { Some(settled) => settled(ex); None => () }
@@ -263,8 +315,51 @@ pub fn Shell::tell(self : Shell, op : String, args : base_codec::Json, bytes : O
 }
 
 pub fn Shell::ask(self : Shell, op : String, args : base_codec::Json) -> AskResult {
-  let f = self.asks_fn
-  f(op, args)
+  self.counted_ask(op, args, self.asks_fn)
+}
+
+/// None means this host has no binary transport. No call was made or counted.
+pub fn Shell::ask_bin(self : Shell, op : String, args : base_codec::Json) -> Option[AskBinResult] {
+  match self.asks_bin_fn {
+    None => None
+    Some(f) => Some(self.counted_ask(op, args, f))
+  }
+}
+
+fn Shell::counted_ask[T](self : Shell, op : String, args : base_codec::Json, f : (String, base_codec::Json) -> T) -> T {
+  match self.tally {
+    Some(t) if names(t.ops, op) => {
+      if t.marking {
+        t.marking = false
+        let mark = self.asks_fn
+        t.marked = Some(mark(t.mark, base_codec::json_obj([])))
+      }
+      let clock = t.clock
+      let from = clock()
+      let r = f(op, args)
+      let took = clock() - from
+      t.calls += 1L
+      t.us += took
+      if names(t.writes, op) {
+        t.write_calls += 1L
+        t.write_us += took
+      }
+      r
+    }
+    _ => f(op, args)
+  }
+}
+
+/// The shell's tally of the sync asks of `ops` (`writes` among them counted apart too), made as it is first asked for
+/// (no clock yet: each owner sets `clock` and `mark`); asked for again, the same one.
+pub fn Shell::tally_asks(self : Shell, ops : Array[String], writes : Array[String]) -> AskTally {
+  match self.tally {
+    Some(t) => return t
+    None => ()
+  }
+  let t = AskTally::{ ops, writes, clock: fn() -> Int64 { 0L }, mark: "", marking: false, marked: None, calls: 0L, us: 0L, write_calls: 0L, write_us: 0L }
+  self.tally = Some(t)
+  t
 }
 
 pub fn Shell::give_up(self : Shell, id : Int64) -> Unit {
@@ -364,11 +459,34 @@ pub fn Shell::pump(self : Shell, ms : Int64) -> Bool {
   }
 }
 
-/// Drive one non-blocking turn for a host run loop, returning when the next timer is due.
-pub fn Shell::turn_taking(self : Shell, take : () -> Bool) -> Option[Int64] {
+/// Take at most one queued answer from the backing transport without waiting: whether one came. A host loop that
+/// gives way between answers (`turn_taking`'s `yield_now`) takes them this way, so one turn never readies every
+/// fiber a burst of answers wakes before it can look again.
+pub fn Shell::pump_one(self : Shell) -> Bool {
+  let pf = self.pump_fn
+  match pf(0.to_int64()) {
+    None => false
+    Some(first) => {
+      if first.length() == 0 {
+        return false
+      }
+      self.answered(first)
+      true
+    }
+  }
+}
+
+/// Drive one non-blocking turn for a host run loop, returning when the next timer is due. With `yield_now`, the turn
+/// gives way as soon as it says so after a step (one `tick` of the runtime), answering `now` so the host runs what
+/// waits on it and comes back for the rest; without it, the turn runs until nothing is ready.
+pub fn Shell::turn_taking(self : Shell, take : () -> Bool, yield_now : Option[() -> Bool] = None) -> Option[Int64] {
   let _ = take()
   while true {
     self.rt.tick()
+    match yield_now {
+      Some(y) => if y() { return Some(self.rt.now()) }
+      None => ()
+    }
     if !take() && self.rt.idle() {
       break
     }

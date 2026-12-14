@@ -12,38 +12,36 @@
 //   share   each page's values one after another, held as a subscription holds them, and what changed said
 //   present every page's values put through `present::present_times` and structural `protocol::json_equal`
 //
-// `ALLOC_BUDGET` holds each at most: a count over it fails, and so does one `SLACK` or more under it (take it down to
-// what is counted: the budget only falls). The counts are the same every run, on every machine of one target; a new
-// toolchain (`pion/app/TOOLCHAIN`) may move them, and its PR sets them again.
+// `ALLOC_BUDGET` (`core-alloc-budget.txt`) holds each at most: a count over it fails, and so does one `SLACK` or more
+// under it (take it down to what is counted). The counts are the same every run, on every machine of one target; a new
+// toolchain (`pion/app/TOOLCHAIN`) or corpus may move them, and its PR sets them again.
 //
 //   PIONC=<pionc> node --test pion/client-core/test/core-alloc-gate.test.mjs
-//   ALLOC_GATE_PRINT=1 ... (prints what was counted, as `ALLOC_BUDGET` would hold it)
+//   ALLOC_GATE_PRINT=1 ... (prints what was counted)
+//   ALLOC_GATE_WRITE=<key,...|all> ... (writes what was counted over those budgets instead of judging them, and
+//     judges the rest: `scripts/alloc-budget.mjs --write`)
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, before, test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { BUDGET_FILE, COUNTS, KEYS, formatBudget, parseBudget, parseBudgetArgs, readBudget, writeBudget } from "./core-alloc-budget.mjs";
 import { loadRealSize } from "./real-size-replay.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 /// Each work's managed objects made (`count`) and their bytes, the bytes of buffers grown (`backing`), and references
-/// counted up and down (`rc`), at most.
-const ALLOC_BUDGET = {
-  json: { count: 1356042, bytes: 67618200, backing: 27384276, rc: 8072257 },
-  shape: { count: 644878, bytes: 27401784, backing: 4724800, rc: 5481498 },
-  share: { count: 177555, bytes: 8251888, backing: 2564896, rc: 6594577 },
-  present: { count: 258294, bytes: 11518664, backing: 2133378, rc: 3173334 },
-};
+/// counted up and down (`rc`), at most: `core-alloc-budget.txt`, one line a budget (`core-alloc-budget.mjs`).
+const ALLOC_BUDGET = readBudget();
 /// The shape a topic's value is sent through (`client/core-ts/src/shapes` `TOPIC_SHAPES`, its struct alone where it is
 /// an option of one); a topic not here is not shaped.
 const TOPIC_SHAPE = {
   station: "StationView", chats: "ChatsView", projects: "ProjectsView", project: "ProjectDetailView", tags: "TagsView",
-  chatRow: "ChatItem", profiles: "ProfilesView", profile: "WorkspaceProfile", profilesOverview: "ProfilesOverviewView",
+  chatRow: "ChatItem", profiles: "ProfilesView", profile: "WorkspaceProfile", profileModels: "ProfileModels", profilesOverview: "ProfilesOverviewView",
   modelCache: "ModelCacheView", connects: "ConnectsView", connect: "ConnectView", connectCandidates: "ConnectCandidates",
   newChat: "NewChatView", pick: "PickView", settings: "SettingsView", chat: "ChatView", chatJobs: "ChatJobsView",
   history: "HistoryView", agentCard: "AgentCardView", usage: "UsageView", usageWorkload: "UsageWorkloadView",
@@ -117,16 +115,19 @@ export function pagesOf(corpus) {
   return pages;
 }
 
-before(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), "core-alloc-gate-"));
-  bin = path.join(dir, "alloc_gate");
+// (built on the first count, so the tests that count nothing need no pionc)
+function built() {
+  if (bin) return;
+  dir ??= fs.mkdtempSync(path.join(os.tmpdir(), "core-alloc-gate-"));
+  const out = path.join(dir, "alloc_gate");
   // (the profiling runtime in place of the plain one: `PION_RT_LIB` names the plain one, which `--profile` refuses)
   const env = { ...process.env };
   delete env.PION_RT_LIB;
-  execFileSync(pionc(), ["build", "--profile=alloc,rc", "-o", bin, "pion/client-core/packages/alloc_gate"], { cwd: repoRoot, stdio: "inherit", env });
+  execFileSync(pionc(), ["build", "--profile=alloc,rc", "-o", out, "pion/client-core/packages/alloc_gate"], { cwd: repoRoot, stdio: "inherit", env });
   pagesFile = path.join(dir, "pages.json");
   fs.writeFileSync(pagesFile, JSON.stringify(pagesOf(loadRealSize())));
-});
+  bin = out;
+}
 
 after(() => {
   if (dir) fs.rmSync(dir, { recursive: true, force: true });
@@ -134,6 +135,7 @@ after(() => {
 
 /// `work` run on the pages by a profiled `alloc_gate` of its own: what it made, as the runtime counted it.
 function counted(work) {
+  built();
   const out = path.join(dir, `${work}.pionprof.raw`);
   // (totals are exact at any rate of sampling stacks: one in a million keeps stack walks out of the way)
   const env = { ...process.env, PION_PROF_OUT: out, PION_PROF_MODES: "6", PION_PROF_SAMPLE_RATE: "1000000" };
@@ -149,11 +151,24 @@ test("the core's hot steps over the real-size workspace's pages allocate no more
   const none = counted("none");
   assert.ok(none.count < 16, `the count begins once the pages are read: ${JSON.stringify(none)}`);
   if (process.env.ALLOC_GATE_PRINT) console.log(JSON.stringify(seen, null, 2));
+  for (const [work, got] of Object.entries(seen)) {
+    for (const k of COUNTS) assert.ok(Number.isSafeInteger(got[k]) && got[k] >= 0, `${work} ${k} is no count: ${got[k]}`);
+  }
+  // (`ALLOC_GATE_WRITE`: those budgets are written as counted and not judged; every other one is judged as ever)
+  const write = process.env.ALLOC_GATE_WRITE;
+  let written = [];
+  if (write !== undefined) {
+    written = write === "all" ? KEYS : write.split(",");
+    const bad = written.filter((k) => !KEYS.includes(k));
+    assert.ok(write !== "" && bad.length === 0, `ALLOC_GATE_WRITE names no budget: ${JSON.stringify(write)}`);
+    writeBudget(seen, written);
+    console.log(`core-alloc-gate: written, not judged: ${written.join(", ")}`);
+  }
   const faults = [];
   for (const [work, got] of Object.entries(seen)) {
-    for (const k of ["count", "bytes", "backing", "rc"]) {
+    for (const k of COUNTS) {
+      if (written.includes(`${work}.${k}`)) continue;
       const most = ALLOC_BUDGET[work][k];
-      assert.ok(Number.isSafeInteger(got[k]) && got[k] >= 0, `${work} ${k} is no count: ${got[k]}`);
       if (got[k] > most) faults.push(`${work} ${k}: ${got[k]} over its budget ${most} (+${(((got[k] - most) / Math.max(most, 1)) * 100).toFixed(2)}%)`);
       else if (got[k] < most * (1 - SLACK)) faults.push(`${work} ${k}: ${got[k]}, its budget ${most} can fall to it`);
     }
@@ -161,9 +176,28 @@ test("the core's hot steps over the real-size workspace's pages allocate no more
   assert.deepEqual(faults, []);
 });
 
+test("the budgets file is one sorted line a budget, as `scripts/alloc-budget.mjs --write` makes it", () => {
+  const text = fs.readFileSync(BUDGET_FILE, "utf8");
+  assert.equal(formatBudget(parseBudget(text)), text);
+  assert.throws(() => parseBudget(text.replace("json.rc", "json.rcx")), /keys must be/);
+  assert.throws(() => parseBudget(text.replace(/^(json\.rc) \d+$/m, "$1 -1")), /not a/);
+});
+
+test("`alloc-budget.mjs` takes `--check` or `--write [--keys <list>|--keys=<list>]` and refuses anything else", () => {
+  assert.deepEqual(parseBudgetArgs(["--check"]), { mode: "check" });
+  assert.deepEqual(parseBudgetArgs(["--write"]), { mode: "write", keys: undefined });
+  assert.deepEqual(parseBudgetArgs(["--write", "--keys", "json.rc,share.rc"]), { mode: "write", keys: ["json.rc", "share.rc"] });
+  assert.deepEqual(parseBudgetArgs(["--keys=json.rc", "--write"]), { mode: "write", keys: ["json.rc"] });
+  for (const bad of [[], ["--check", "--write"], ["--write", "--write"], ["--write", "--keys"], ["--write", "--keys="], ["--write", "--keys", "--check"],
+    ["--write", "--keys", "json.rcx"], ["--write", "--keys=json.rc,"], ["--write", "--keys=json.rc", "--keys=share.rc"], ["--check", "--keys=json.rc"],
+    ["--write", "json.rc"], ["--write", "--key=json.rc"], ["--check", "--verbose"]]) {
+    assert.throws(() => parseBudgetArgs(bad), Error, JSON.stringify(bad));
+  }
+});
+
 test("every page is read, and every topic shaped is one the corpus asks", () => {
   const pages = pagesOf(loadRealSize());
-  assert.equal(pages.length, 94);
+  assert.equal(pages.length, 96);
   assert.ok(pages.reduce((n, p) => n + p.values.length, 0) > 250);
   const asked = new Set(pages.map((p) => p.topic));
   for (const topic of Object.keys(TOPIC_SHAPE)) assert.ok(asked.has(topic), `${topic} is never asked`);

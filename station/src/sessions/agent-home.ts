@@ -5,9 +5,10 @@
 // instructions, the skills linked where it runs (`sessionSkills`). The station's own skills are written into each at
 // start. Their text is src/skills/*.md (with the scripts some bring in src/skills/<name>/), read from there when running from source and from dist/skills/ (copied there by
 // the build) when bundled.
-import { link as hardLink, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, link as hardLink, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { RUNTIME_KINDS } from "../agents/runtime.ts";
+import { type RenameRetry, renameRetrying } from "../ops/files.ts";
 import { link } from "../ops/links.ts";
 import { log } from "../ops/log.ts";
 import { within } from "../ops/paths.ts";
@@ -119,8 +120,10 @@ export const MOVE_SKILL = "stillfail-move";
 /// Writes the station's own skills into the shared skills directory; `feedback`: the stillfail-feedback skill too
 /// (else it is taken away, unless someone added to it); `site`: the deployment's skills linked beside them
 /// (`linkSiteSkills`); `move`: stillfail-move too (else it is taken away so, as stillfail-feedback is). The retired
-/// skills (`RETIRED_SKILLS`) are taken away so, always.
-export async function writeBuiltinSkills(agentHome: string, feedback: boolean, site: string | null = siteSkills(), move = true): Promise<void> {
+/// skills (`RETIRED_SKILLS`) are taken away so, always. A file that cannot be replaced (Windows: another process
+/// holding it) is said and left as it is, to be tried again at the next start; the rest are still written. `replace`:
+/// how a file is put in place (tests).
+export async function writeBuiltinSkills(agentHome: string, feedback: boolean, site: string | null = siteSkills(), move = true, replace?: RenameRetry): Promise<void> {
   const [, skills] = agentHomePaths(agentHome);
   if (site !== null) await linkSiteSkills(skills, site);
   if (!feedback && (await onlySkill(join(skills, FEEDBACK_SKILL)))) await rm(join(skills, FEEDBACK_SKILL), { recursive: true, force: true });
@@ -132,14 +135,34 @@ export async function writeBuiltinSkills(agentHome: string, feedback: boolean, s
     await mkdir(dir, { recursive: true });
     const path = join(dir, "SKILL.md");
     const now = await readFile(path, "utf8").catch(() => null);
-    if (now !== text) await writeFile(path, text);
+    if (now !== text) await replaceFile(path, text, undefined, replace);
     for (const [file, body] of files) {
       const at = join(dir, file);
       const had = await readFile(at).catch(() => null);
-      if (had === null || !had.equals(body)) await writeFile(at, body, { mode: 0o755 });
+      if (had === null || !had.equals(body)) await replaceFile(at, body, 0o755, replace);
     }
   }
 }
+
+/// `path` made `body` by a file of its own beside it, renamed over it: never written over in place. A script a session
+/// runs (a skill's ci-wait.sh, waiting for minutes) is read by bash as it goes, so bytes changed under it ran as
+/// whatever stood at its offset; a rename leaves it its old file whole. The file keeps the mode it had (no set-id or
+/// sticky bit, as a write in place cleared them); a new one is
+/// made as `writeFile` makes it (`mode`, else 0666, through the umask). One that cannot be put in place is said, and
+/// what was left beside it goes.
+async function replaceFile(path: string, body: string | Buffer, mode: number | undefined, replace?: RenameRetry): Promise<void> {
+  const tmp = `${path}.${process.pid}.${++replaceSeq}.tmp`;
+  try {
+    const was = await stat(path).catch(() => null);
+    await writeFile(tmp, body, mode === undefined ? {} : { mode });
+    if (was !== null) await chmod(tmp, was.mode & 0o777);
+    await renameRetrying(tmp, path, replace);
+  } catch (error) {
+    await rm(tmp, { force: true }).catch(() => {});
+    log.warn("agent_home", "a skill's file could not be replaced: left as it is until the next start", { path, error: (error as Error).message });
+  }
+}
+let replaceSeq = 0;
 
 /// Links each of the deployment's skills (the entries of directory `site`) into `skills`, an agent home's, where they
 /// change with the deployment: not copied, as the station's own are, since the deployment may write them after the
@@ -249,7 +272,7 @@ export async function linkTranscripts(dataDir: string, profiles: ProfileHome[]):
   for (const { id, runtimes, home } of profiles) {
     await mkdir(home, { recursive: true });
     const inData = within(await canonical(home), data);
-    for (const runtime of runtimes) await share(join(home, transcriptDir(runtime)), sharedTranscripts(dataDir, runtime), inData, id);
+    for (const runtime of runtimes) if (runtime !== "acp" && runtime !== "mar") await share(join(home, transcriptDir(runtime)), sharedTranscripts(dataDir, runtime), inData, id);
   }
   const named = new Set(await Promise.all(profiles.map((p) => canonical(p.home))));
   const homes = join(dataDir, "homes");
@@ -257,6 +280,7 @@ export async function linkTranscripts(dataDir: string, profiles: ProfileHome[]):
     const home = join(homes, name);
     if (named.has(await canonical(home)) || !(await realDir(home))) continue;
     for (const runtime of RUNTIME_KINDS) {
+      if (runtime === "acp" || runtime === "mar") continue;
       const dir = join(home, transcriptDir(runtime));
       if (!(await realDir(dir))) continue;
       // Codex keeps its rollouts by date, in directories; Claude Code's own sessions/ in a home of its holds files only.

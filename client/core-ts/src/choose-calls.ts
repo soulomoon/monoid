@@ -9,7 +9,7 @@ import type { Call } from "./core/calls.ts";
 import * as ops from "./ops.ts";
 import { Priority } from "./sync/scheduler.ts";
 import { asCoreError } from "./error.ts";
-import { carryAll, whoIn } from "./views/presets.ts";
+import { carryAll } from "./views/presets.ts";
 import { stationsGuard } from "./views/lock.ts";
 import { arr as arrU, get as getU } from "./util.ts";
 import { ofAddress } from "./workspace.ts";
@@ -26,7 +26,6 @@ export function installChoose(inner: Inner): Choose {
     now: () => inner.host.nowMs(),
     agent: (station, key) => inner.views.agent(station, key),
     overviewUnreadable: (station) => inner.views.overviewUnreadable(station),
-    who: (scope) => whoIn(inner, scope),
     othersFound: (scope, id) => inner.presets?.othersFound(scope, id),
     starsChanged: (scope) => carryAll(inner, scope, "stars"),
     guard: (scope) => stationsGuard(inner, scope),
@@ -78,7 +77,8 @@ export function installChoose(inner: Inner): Choose {
           return Effect.as(attempt(() => choose.pickNew(field("scope"), params)), null);
         case "newChat.place":
           // (where a new chat's first words go before anything of them does: choose-place.ts)
-          return Effect.map(placeNew(inner, choose, field("scope"), field("station"), field("key"), field("of") || "new"), (p) => ({ station: p.station, name: p.name }));
+          // (`ahead`: as the page's first words or files are put in, before they are sent: answered null)
+          return Effect.map(placeNew(inner, choose, field("scope"), field("station"), field("key"), field("of") || "new", params.ahead === true), (p) => (p === null ? null : { station: p.station, name: p.name }));
         case "newChat.migrate":
           return Effect.as(attempt(() => choose.migrate(params)), null);
         case "newChat.create":

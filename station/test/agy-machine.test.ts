@@ -135,6 +135,7 @@ test("deleting an imported Antigravity session removes its profile database so r
   let ts = 1000;
   const hub: any = {
     store,
+    homeWorkspace: () => "",
     internal: true,
     config: () => ({ dataDir, profiles: [profile] }),
     profilesIn: () => [profile],

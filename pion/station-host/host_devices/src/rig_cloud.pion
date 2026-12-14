@@ -1,5 +1,6 @@
 // Node `cloud.json` (`joined[]` + `rig` object) and `rig/grants.json` (signed devices/settings/grants/revocations)
 // persistence alignment for `host_devices`, strictly partitioned by `(workspace, station)` with fail-closed `open: false` default.
+import "host_native"
 import "base_codec"
 import "form"
 import "host_runtime"
@@ -132,7 +133,9 @@ fn apply_grants_bucket(
   auth_keys : Array[String],
   now_secs : Int64,
   backfill : Array[(String, Int64)],
+  has_verified_chain : Bool = false,
 ) -> Result[Unit, String] {
+  if auth_keys.length() == 0 && has_verified_chain { return Ok(()) }
   for i in 0..<bucket.length() {
     let (req_id, entry_val) = bucket[i]
     let entry_obj = match entry_val {
@@ -186,6 +189,7 @@ fn apply_rig_grants_json_for_rig(
   rebuilt : RigState,
   auth_keys : Array[String],
   now_secs : Int64,
+  has_verified_chain : Bool = false,
 ) -> Result[Bool, String] {
   if path.length() == 0 { return Ok(false) }
   let raw = match read_optional_file_strict(path)? {
@@ -276,14 +280,19 @@ fn apply_rig_grants_json_for_rig(
       for i in 0..<ws_devs.length() {
         let (dev_id, dv) = ws_devs[i]
         if auth_keys.length() == 0 {
+          if has_verified_chain { continue }
           return Err("cannot verify signed device " + dev_id + " without verified personal lock chain")
         }
-        let (spec, removed) = verify_signed_rig_device(dv, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, auth_keys)?
-        if spec.id != dev_id {
-          return Err("signed device id mismatch for " + dev_id)
-        }
-        if !removed {
-          rebuilt.devices.set(spec.id, spec)
+        match verify_signed_rig_device(dv, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, auth_keys) {
+          Ok((spec, removed)) => {
+            if spec.id != dev_id {
+              return Err("signed device id mismatch for " + dev_id)
+            }
+            if !removed {
+              rebuilt.devices.set(spec.id, spec)
+            }
+          }
+          Err(e) => if !is_skippable_reload_grant_err(e) { return Err(e) }
         }
       }
     }
@@ -312,11 +321,18 @@ fn apply_rig_grants_json_for_rig(
       match maybe_s {
         Some(s_entry) => {
           if auth_keys.length() == 0 {
-            return Err("cannot verify signed rig settings without verified personal lock chain")
+            if !has_verified_chain {
+              return Err("cannot verify signed rig settings without verified personal lock chain")
+            }
+          } else {
+            match verify_signed_rig_settings(s_entry, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, None, auth_keys) {
+              Ok((open, seq)) => {
+                rebuilt.open = open
+                rebuilt.settings_seq = seq
+              }
+              Err(e) => if !is_skippable_reload_grant_err(e) { return Err(e) }
+            }
           }
-          let (open, seq) = verify_signed_rig_settings(s_entry, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, None, auth_keys)?
-          rebuilt.open = open
-          rebuilt.settings_seq = seq
         }
         None => ()
       }
@@ -345,10 +361,13 @@ fn apply_rig_grants_json_for_rig(
           None => continue
           Some(cur) => {
             if auth_keys.length() == 0 {
+              if has_verified_chain { continue }
               return Err("cannot verify signed device settings without verified personal lock chain")
             }
-            let (open, seq) = verify_signed_rig_settings(dsv, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, Some(dev_id), auth_keys)?
-            rebuilt.devices.set(dev_id, rig_proto::RigDeviceSpec::{ ..cur, open: open, settings: seq })
+            match verify_signed_rig_settings(dsv, rebuilt.workspace, rebuilt.rig_id, rebuilt.owner, Some(dev_id), auth_keys) {
+              Ok((open, seq)) => rebuilt.devices.set(dev_id, rig_proto::RigDeviceSpec::{ ..cur, open: open, settings: seq })
+              Err(e) => if !is_skippable_reload_grant_err(e) { return Err(e) }
+            }
           }
         }
       }
@@ -361,13 +380,13 @@ fn apply_rig_grants_json_for_rig(
   match form::json_obj_get(root, "scopedGrants") {
     Some(form::Json::Obj(sgm)) => {
       match form::json_obj_get(sgm, rebuilt.workspace) {
-        Some(form::Json::Obj(bucket)) => apply_grants_bucket(store, rebuilt, bucket, auth_keys, now_secs, backfill)?
+        Some(form::Json::Obj(bucket)) => apply_grants_bucket(store, rebuilt, bucket, auth_keys, now_secs, backfill, has_verified_chain=has_verified_chain)?
         _ => ()
       }
     }
     _ => {
       match form::json_obj_get(root, "grants") {
-        Some(form::Json::Obj(gm)) => apply_grants_bucket(store, rebuilt, gm, auth_keys, now_secs, backfill)?
+        Some(form::Json::Obj(gm)) => apply_grants_bucket(store, rebuilt, gm, auth_keys, now_secs, backfill, has_verified_chain=has_verified_chain)?
         _ => ()
       }
     }
@@ -380,8 +399,13 @@ fn apply_rig_grants_json_for_rig(
 }
 
 fn handle_set_rig_person_chain(
+  cfg : DevicesConfig,
   store : DevicesStore,
   rigs : Map[String, RigState],
+  rig_tunnels : Map[Int64, ActiveRigTunnel],
+  rig_mod : station_rig::Rig,
+  event_subs : Array[DeviceEventsQueue],
+  now_ms : Int64,
   now_secs : Int64,
   ws_opt : Option[String],
   rig_id : String,
@@ -398,7 +422,17 @@ fn handle_set_rig_person_chain(
       Some(rig) => {
         match store.advance_person_chain(rig.person, rig.owner, chain_json, now_secs) {
           Err(e) => { let _ = reply.send(Err(e)); return }
-          Ok(_) => { rig.rev = rig.rev + 1L }
+          Ok(vc) => {
+            let _ = sync_person_chain_to_rig_grants(cfg, rigs, rig_mod, rig, rig.workspace, vc.to_json_array())
+            let is_primary_rig = match find_rig_for_workspace(rigs, rig.workspace) {
+              Some(primary) => primary.rig_id == rig.rig_id
+              None => true
+            }
+            match reload_one_rig(cfg, store, rig, rig_tunnels, now_secs, is_primary_rig=is_primary_rig, event_subs=Some(event_subs), now_ms=now_ms) {
+              Err(e) => { let _ = reply.send(Err(e)); return }
+              Ok(_) => ()
+            }
+          }
         }
       }
       None => ()
@@ -466,7 +500,6 @@ fn handle_clear_rig_workspace(
 }
 
 fn handle_sync_rigs_from_cloud(
-  w : World,
   cfg : DevicesConfig,
   store : DevicesStore,
   rigs : Map[String, RigState],
@@ -474,9 +507,11 @@ fn handle_sync_rigs_from_cloud(
   now_secs : Int64,
   data_dir : String,
   reply : Channel[Result[Int, String]],
+  event_subs : Option[Array[DeviceEventsQueue]] = None,
+  now_ms : Int64 = 0L,
 ) -> Unit {
   let cloud_path = data_dir + "/mesh/cloud.json"
-  let raw_opt = match read_optional_file_strict(cloud_path) {
+  let raw_opt = match host_native::optional_station_text(host_native::StationFile::Cloud, cloud_path) {
     Ok(v) => v
     Err(e) => {
       for k in rigs.keys() {
@@ -534,7 +569,7 @@ fn handle_sync_rigs_from_cloud(
       }
     }
     let sub_reply : Channel[Result[Unit, String]] = Channel::new(1)
-    handle_reload_rig_grants(cfg, store, rigs, rig_tunnels, now_secs, Some(e.workspace), e.rig_id, sub_reply)
+    handle_reload_rig_grants(cfg, store, rigs, rig_tunnels, now_secs, Some(e.workspace), e.rig_id, sub_reply, person_chains_dir=Some(data_dir), event_subs=event_subs, now_ms=now_ms)
     match sub_reply.recv() {
       Some(Err(err)) if first_err.length() == 0 => first_err = err
       _ => ()
@@ -680,14 +715,6 @@ pub fn DevicesService::sync_rigs_from_cloud_json(self : DevicesService, data_dir
   reply.recv().unwrap_or(Err("devices actor stopped"))
 }
 
-pub fn DevicesService::clear_rig_workspace(self : DevicesService, workspace : String) -> Result[Int, String] {
-  let reply : Channel[Result[Int, String]] = Channel::new(1)
-  if !self.mailbox.send(DeviceCommand::ClearRigWorkspace(workspace, reply)) {
-    return Err("devices actor stopped")
-  }
-  reply.recv().unwrap_or(Err("devices actor stopped"))
-}
-
 pub fn DevicesService::reload_rig_grants_ws(self : DevicesService, workspace : String, rig_id : String) -> Result[Unit, String] {
   let reply : Channel[Result[Unit, String]] = Channel::new(1)
   if !self.mailbox.send(DeviceCommand::ReloadRigGrants(Some(workspace), rig_id, reply)) { return Err("devices actor stopped") }
@@ -709,11 +736,5 @@ pub fn DevicesService::detach_rig_device_ws(self : DevicesService, workspace : S
 pub fn DevicesService::set_rig_held_ws(self : DevicesService, workspace : String, rig_id : String, held : Bool) -> Result[Unit, String] {
   let reply : Channel[Result[Unit, String]] = Channel::new(1)
   if !self.mailbox.send(DeviceCommand::SetRigHeld(Some(workspace), rig_id, held, reply)) { return Err("devices actor stopped") }
-  reply.recv().unwrap_or(Err("devices actor stopped"))
-}
-
-pub fn DevicesService::set_rig_person_chain_ws(self : DevicesService, workspace : String, rig_id : String, chain_json : String) -> Result[Unit, String] {
-  let reply : Channel[Result[Unit, String]] = Channel::new(1)
-  if !self.mailbox.send(DeviceCommand::SetRigPersonChain(Some(workspace), rig_id, chain_json, reply)) { return Err("devices actor stopped") }
   reply.recv().unwrap_or(Err("devices actor stopped"))
 }

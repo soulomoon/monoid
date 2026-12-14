@@ -143,7 +143,19 @@ fn build_host_ops_fs(w : World) -> station_ops::OpsFs {
   }
 }
 
-fn cli_http_via_curl(w : World, entry : Result[Option[host_mesh::CloudEntry], String], req : station_cli::CliHttpRequest, stop : Option[host_runtime::CancelToken] = None) -> Result[station_cli::CliHttpResponse, String] {
+fn cli_fetch_error_is_local(err_why : String) -> Bool {
+  err_why == "the answer is too large" || err_why == "the answer could not be kept" || err_why == "the CA file SSL_CERT_FILE or NODE_EXTRA_CA_CERTS names cannot be read" || err_why == "unsupported URL" || err_why == "too many redirects" || err_why == "unsupported redirect" || err_why == "out of memory" || err_why == "the network shell did not start" || err_why == "no stream"
+}
+
+fn cli_fetch_error_outcome(url : String, err_why : String, cancelled : Bool) -> (String, Bool) {
+  if cancelled || err_why == "cancelled" { return (url + ": cancelled", true) }
+  // Preserve the legacy `<url>: network error` text for older cores while signaling local/limit errors separately
+  // so `station_cli` does not classify them as `update.feedUnreachable`.
+  (url + station_cli::FEED_NETWORK_ERROR, cli_fetch_error_is_local(err_why))
+}
+
+fn cli_http_via_curl(w : World, entry : Result[Option[host_mesh::CloudEntry], String], req : station_cli::CliHttpRequest, stop : Option[host_runtime::CancelToken] = None, local_err : Array[Bool] = []) -> Result[station_cli::CliHttpResponse, String] {
+  if local_err.length() > 0 { local_err[0] = false }
   match stop { Some(tok) if host_runtime::cancelled(tok) => return Err(req.url + ": cancelled"); _ => () }
   let connect_to = host_mesh::connect_to_for(entry, req.url)?
   let hb = StringBuilder::new()
@@ -168,6 +180,17 @@ fn cli_http_via_curl(w : World, entry : Result[Option[host_mesh::CloudEntry], St
   let head_ptr = ptr_read_ptr(out, 8L)
   let head_n = ptr_read_i32(out, 16L)
   ptr_free(out)
+  if ptr_is_null(p) {
+    let err_why = if !ptr_is_null(head_ptr) {
+      let s = bytes_from_ptr(head_ptr, head_n).to_string()
+      ptr_free(head_ptr)
+      s
+    } else { "" }
+    let stopped = match stop { Some(tok) => host_runtime::cancelled(tok); None => false }
+    let (msg, is_local) = cli_fetch_error_outcome(req.url, err_why, stopped)
+    if local_err.length() > 0 { local_err[0] = is_local }
+    return Err(msg)
+  }
   let headers : Array[(String, String)] = []
   if !ptr_is_null(head_ptr) {
     for line in bytes_from_ptr(head_ptr, head_n).to_string().split("\n") {
@@ -176,7 +199,6 @@ fn cli_http_via_curl(w : World, entry : Result[Option[host_mesh::CloudEntry], St
     }
     ptr_free(head_ptr)
   }
-  if ptr_is_null(p) { return Err(req.url + ": network error") }
   let raw = bytes_from_ptr(p, n)
   ptr_free(p)
   Ok(station_cli::CliHttpResponse::{ status: status, headers: headers, body: raw })
@@ -275,7 +297,7 @@ fn host_wait_for_file(w : World, ops_fs : station_ops::OpsFs, path : String, wai
   }
 }
 
-fn build_host_cli_ports(w : World, data : String, default_app : String, process_start_ms : Int64 = 0L, create_identity : Bool = false, stop : Option[host_runtime::CancelToken] = None) -> station_cli::CliPorts {
+fn build_host_cli_ports(w : World, data : String, default_app : String, process_start_ms : Int64 = 0L, create_identity : Bool = false, stop : Option[host_runtime::CancelToken] = None, local_err : Array[Bool] = []) -> station_cli::CliPorts {
   let ops_fs = build_host_ops_fs(w)
   let cloud_fs = station_cli::cloud_fs_from_ops(
     ops_fs,
@@ -316,7 +338,7 @@ fn build_host_cli_ports(w : World, data : String, default_app : String, process_
     cloud_fs: cloud_fs,
     key_fs: key_fs,
     http: fn(req : station_cli::CliHttpRequest) -> Result[station_cli::CliHttpResponse, String] {
-      cli_http_via_curl(w, entry, req, stop=stop)
+      cli_http_via_curl(w, entry, req, stop=stop, local_err=local_err)
     },
     now_ms: fn() -> Int64 { clock_now_ms(w) },
     pid_alive: fn(pid : Int) -> Bool {
@@ -351,7 +373,7 @@ fn build_host_cli_ports(w : World, data : String, default_app : String, process_
     arch: arch,
     sep: "/",
     default_app: default_app,
-    verify_fn: None,
+    verify_fn: Some(host_mesh::verify_cli_signature),
     random_hex: fn(n : Int) -> String {
       match station_sys::random_hex(n) {
         Ok(h) => h
@@ -441,6 +463,10 @@ fn build_host_cli_ports(w : World, data : String, default_app : String, process_
       }
     }),
     is_executable: Some(station_sys::is_executable),
+    with_worktree_lock: Some(fn(path : String, f : () -> Result[Unit, String]) -> Result[Unit, String] {
+      // Several agents may add worktrees of one repository at once: wait up to 15 s (1500 x 10 ms) in turn.
+      station_ops::with_file_lock(path, f, attempts=1500)
+    }),
     warm_os: Some(station_cli::WarmOsOps::{
       run_warm: fn(repo : String, from : String, clear : Bool) -> (Int, String, String) {
         let req = base_codec::json_stringify(base_codec::json_obj([("repo", base_codec::json_str(repo)), ("from", base_codec::json_str(from)), ("clear", base_codec::json_bool(clear))]))
@@ -615,8 +641,25 @@ fn run_station_cli(w : World, args : Array[String], cmd : String, cli_args : Arr
   let data = station_ops::data_dir(cli_args, env.get("STILLFAIL_DATA"), home, sep="/")
   let default_app = opt(args, "--app").unwrap_or(resolve_default_app(args))
   let create_identity = cmd == "id" || cmd == "enroll"
-  let ports = build_host_cli_ports(w, data, default_app, process_start_ms=process_start_ms, create_identity=create_identity)
+  let base = build_host_cli_ports(w, data, default_app, process_start_ms=process_start_ms, create_identity=create_identity)
+  // ML-DSA-87 is verified on the Rust shell (`crypto.mldsa87Verify`), which a CLI process has not started: start one
+  // for the first such signature, else every hybrid- or ML-DSA-signed release is refused as not verifying.
+  let shell_dir = station_sys::tmpdir() + "/stillfail-cli-" + host_shim::pid().to_string()
+  let started : Array[Bool] = [false]
+  let ports = station_cli::CliPorts::{
+    ..base,
+    verify_fn: Some(fn(alg : String, pk : Bytes, sig : Bytes, msg : Bytes) -> Bool {
+      if alg == "ML-DSA-87" && !started[0] && !host_shim::shell_active() {
+        started[0] = host_shim::start(shell_dir, false)
+      }
+      host_mesh::verify_cli_signature(alg, pk, sig, msg)
+    }),
+  }
   let res = station_cli::dispatch_cli(cli_args, env, ports)
+  if started[0] {
+    host_shim::stop()
+    let _ = station_sys::rmdir(shell_dir)
+  }
   if res.stdout.length() > 0 { io_println(w, strip_trailing_nl(res.stdout)) }
   if res.stderr.length() > 0 { io_eprintln(w, strip_trailing_nl(res.stderr)) }
   res.exit_code
@@ -628,6 +671,55 @@ fn register_updates_check(routes : host_http::Routes, app : String, pool : Admin
   routes.add("POST", "/admin-api/updates/check", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
     host_http::Handler::Later(fn(_ : json::JsonValue, done : host_http::Pending) -> Unit {
       submit_or_503(pool, AdminTask::CheckUpdates(app, updates, done), done)
+    })
+  }))
+}
+
+struct BootstrapGate {
+  handover : AtomicInt
+  carries : Bool
+  took_over : AtomicInt
+  handed_over : AtomicInt
+  vault_finished : AtomicInt
+}
+
+fn BootstrapGate::blocked(self : BootstrapGate) -> Bool {
+  self.handover.load() != 0 || (self.carries && self.took_over.load() == 1 && self.handed_over.load() == 0 && self.vault_finished.load() == 0)
+}
+
+/// The local status socket's `GET /v1/bootstrap` and `PUT /v1/bootstrap` (station/src/api/status.ts).
+fn register_bootstrap_routes(
+  routes : host_http::Routes,
+  pool : AdminPool,
+  state : host_upkeep::BootstrapState,
+  gate : BootstrapGate,
+  share : host_upkeep::ShareHandle,
+  updates : host_upkeep::UpdatesDoor,
+) -> Unit {
+  routes.add("GET", "/v1/bootstrap", host_http::Route::Handle(fn(_ : host_http::Request) -> host_http::Handler {
+    if gate.blocked() {
+      return host_http::Handler::Respond(upkeep_err(503, "the station is starting; ask again"))
+    }
+    host_http::Handler::LaterText(fn(_ : String, done : host_http::Pending) -> Unit {
+      submit_or_503(pool, AdminTask::BootstrapGet(state, updates, done), done)
+    })
+  }))
+  routes.add("PUT", "/v1/bootstrap", host_http::Route::Handle(fn(req : host_http::Request) -> host_http::Handler {
+    if gate.blocked() {
+      return host_http::Handler::Respond(upkeep_err(503, "the station is starting; ask again"))
+    }
+    match req.head.content_length() {
+      Some(n) if n > host_upkeep::BOOTSTRAP_BODY_MOST.to_int64() => {
+        return host_http::Handler::Respond(upkeep_err(413, "the bootstrap request is too large"))
+      }
+      _ => ()
+    }
+    host_http::Handler::LaterText(fn(text : String, done : host_http::Pending) -> Unit {
+      if text.to_bytes().length() > host_upkeep::BOOTSTRAP_BODY_MOST {
+        let _ = done.send(upkeep_err(413, "the bootstrap request is too large"))
+        return
+      }
+      submit_or_503(pool, AdminTask::BootstrapPut(state, text, share, updates, done), done)
     })
   }))
 }

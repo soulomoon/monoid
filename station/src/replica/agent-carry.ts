@@ -19,7 +19,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { cloneFile } from "../ops/clone.ts";
 import { type CarriedFile, type CarriedHome, safePlaceUnder, safeSingleFileIn, validSingleFilename } from "./carry.ts";
 import { HASH } from "./format.ts";
-import { type KeptRecord, canonical, newerRecord } from "../../../client/core-ts/src/preset-records.ts";
+import { type KeptRecord, PRESETS_MOST, canonical, goneKept, newerRecord } from "../../../shared/preset-records.ts";
 
 /// What an agent home is made with (sessions/agent-home.ts `workspaceAgentHome`): as good as none.
 const MADE_EMPTY = "# still.fail memory";
@@ -161,21 +161,32 @@ const weighed = (x: any): KeptRecord => ({ ...x, rev: Number.isSafeInteger(x?.re
 export function mergePresets(ours: { presets: any[]; gone?: any[] }, theirs: { presets: any[]; gone?: any[] }): { file: { presets: any[]; gone: any[] }; taken: number } {
   const all = new Map<string, any>();
   const order: string[] = [];
-  const put = (x: any): boolean => {
+  let liveCount = 0;
+  const put = (x: any, enforceCap: boolean): boolean => {
     if (typeof x?.id !== "string") return false;
     const was = all.get(x.id);
-    if (was === undefined) order.push(x.id);
-    else {
+    if (was !== undefined) {
       const a = weighed(was);
       const b = weighed(x);
       if (canonical(a) === canonical(b) || newerRecord(a, b) === a) return false;
     }
+    const wasLive = was !== undefined && was?.gone !== true;
+    const nowLive = x?.gone !== true;
+    if (enforceCap && !wasLive && nowLive && liveCount >= PRESETS_MOST) return false;
+    if (was === undefined) order.push(x.id);
+    if (!wasLive && nowLive) liveCount++;
+    else if (wasLive && !nowLive) liveCount--;
     all.set(x.id, x);
     return true;
   };
-  for (const x of [...ours.presets, ...(Array.isArray(ours.gone) ? ours.gone : [])]) put(x);
+  for (const x of [...ours.presets, ...(Array.isArray(ours.gone) ? ours.gone : [])]) put(x, false);
   let taken = 0;
-  for (const x of [...theirs.presets, ...(Array.isArray(theirs.gone) ? theirs.gone : [])]) if (put(x)) taken++;
+  for (const x of [...theirs.presets, ...(Array.isArray(theirs.gone) ? theirs.gone : [])]) if (put(x, true)) taken++;
   const kept = order.map((id) => all.get(id));
-  return { file: { ...ours, presets: kept.filter((x) => x?.gone !== true), gone: kept.filter((x) => x?.gone === true) }, taken };
+  const live = kept.filter((x) => x?.gone !== true);
+  const rawGone = kept.filter((x) => x?.gone === true);
+  const keptGoneIds = new Set(
+    goneKept(rawGone.map((x) => ({ ...weighed(x), owner: typeof x?.owner === "string" ? x.owner : "", gone: true as const }))).map((g) => g.id),
+  );
+  return { file: { ...ours, presets: live, gone: rawGone.filter((x) => keptGoneIds.has(x.id)) }, taken };
 }

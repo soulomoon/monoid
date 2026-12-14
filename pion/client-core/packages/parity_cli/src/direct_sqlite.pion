@@ -1,0 +1,428 @@
+// In-process SQLite shell for `parity_cli` (`budget.open` and `viewwork.open` when given `dbPath`).
+// Runs SQLite directly via `sqlite_ffi` with a prepared statement cache, avoiding per-statement JSON
+// stdio round trips to Node while keeping the exact same statement/row/byte/write/ranked-search/chat-json
+// counters that `parity-b6d2-budgets-support.mjs` and `view-work-3scale.mjs` assert.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sqlite_ffi"
+
+let DS_RANKED_SEARCH_MARKER : String = "SELECT station, archived, id, thread, last_active, json FROM chat"
+let DS_CHAT_JSON_MARKER : String = "FROM chat"
+
+struct DirectSql {
+  db : sqlite_ffi::Db
+  stmts : Map[String, sqlite_ffi::Stmt]
+  len_buf : Ptr
+  count_enabled : Bool
+  mut statements : Int
+  mut rows : Int
+  mut bytes : Int
+  mut writes : Int
+  mut ranked_search_rows : Int
+  mut ranked_search_bytes : Int
+  mut chat_json_rows : Int
+  mut chat_json_bytes : Int
+  mut closed : Bool
+}
+
+fn DirectSql::open(path : String, pragma : String, count_enabled : Bool) -> Result[DirectSql, String] {
+  let flags = sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_CREATE | sqlite_ffi::OPEN_NO_MUTEX
+  let db = match sqlite_ffi::Db::open(path, flags, busy_timeout_ms=5000) {
+    Ok(d) => d
+    Err(e) => return Err("direct sqlite open failed: " + e.message)
+  }
+  if pragma.length() > 0 {
+    match db.exec(pragma) {
+      Ok(_) => ()
+      Err(e) => {
+        let _ = db.close()
+        return Err("direct sqlite pragma failed: " + e.message)
+      }
+    }
+  }
+  Ok(DirectSql::{
+    db,
+    stmts: Map::new(),
+    len_buf: sqlite_ffi::alloc_len_buf(),
+    count_enabled,
+    statements: 0,
+    rows: 0,
+    bytes: 0,
+    writes: 0,
+    ranked_search_rows: 0,
+    ranked_search_bytes: 0,
+    chat_json_rows: 0,
+    chat_json_bytes: 0,
+    closed: false,
+  })
+}
+
+fn DirectSql::clear_stmts(self : DirectSql) -> Unit {
+  for k in self.stmts.keys() {
+    match self.stmts.get(k) {
+      Some(st) => {
+        let _ = st.finalize()
+      }
+      None => ()
+    }
+  }
+  self.stmts.clear()
+}
+
+fn DirectSql::close(self : DirectSql) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.clear_stmts()
+  sqlite_ffi::free_ptr(self.len_buf)
+  let _ = self.db.close()
+}
+
+fn DirectSql::reset_counts(self : DirectSql) -> Unit {
+  self.statements = 0
+  self.rows = 0
+  self.bytes = 0
+  self.writes = 0
+  self.ranked_search_rows = 0
+  self.ranked_search_bytes = 0
+  self.chat_json_rows = 0
+  self.chat_json_bytes = 0
+}
+
+fn DirectSql::counts_json(self : DirectSql) -> base_codec::Json {
+  base_codec::json_obj([
+    ("statements", base_codec::json_int(self.statements)),
+    ("rows", base_codec::json_int(self.rows)),
+    ("bytes", base_codec::json_int(self.bytes)),
+    ("writes", base_codec::json_int(self.writes)),
+    ("rankedSearchRows", base_codec::json_int(self.ranked_search_rows)),
+    ("rankedSearchBytes", base_codec::json_int(self.ranked_search_bytes)),
+    ("chatJsonRows", base_codec::json_int(self.chat_json_rows)),
+    ("chatJsonBytes", base_codec::json_int(self.chat_json_bytes)),
+  ])
+}
+
+fn ds_is_ws(b : Byte) -> Bool {
+  let c = b.to_int()
+  c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11
+}
+
+fn ds_is_word(b : Byte) -> Bool {
+  let c = b.to_int()
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn ds_is_write_sql(sql : String) -> Bool {
+  let bs = sql.to_bytes()
+  let n = bs.length()
+  let mut i = 0
+  while i < n && ds_is_ws(bs[i]) {
+    i += 1
+  }
+  let start = i
+  while i < n && ds_is_word(bs[i]) {
+    i += 1
+  }
+  let len = i - start
+  if len < 4 || len > 7 {
+    return false
+  }
+  let sb = StringBuilder::new()
+  for k in start..<i {
+    let c = bs[k].to_int()
+    if c >= 97 && c <= 122 {
+      sb.write_byte((c - 32).to_byte())
+    } else {
+      sb.write_byte(bs[k])
+    }
+  }
+  let w = sb.to_string()
+  w == "INSERT" || w == "UPDATE" || w == "DELETE" || w == "REPLACE" || w == "CREATE" || w == "DROP" || w == "ALTER"
+}
+
+fn ds_norm_ws(sql : String) -> String {
+  let bs = sql.to_bytes()
+  let n = bs.length()
+  let sb = StringBuilder::new()
+  let mut in_ws = false
+  for i in 0..<n {
+    if ds_is_ws(bs[i]) {
+      if !in_ws {
+        sb.write_byte(32 as Byte)
+        in_ws = true
+      }
+    } else {
+      sb.write_byte(bs[i])
+      in_ws = false
+    }
+  }
+  sb.to_string()
+}
+
+fn ds_contains_word_json(prefix : String) -> Bool {
+  let bs = prefix.to_bytes()
+  let n = bs.length()
+  if n < 4 {
+    return false
+  }
+  let mut i = 0
+  while i + 4 <= n {
+    if bs[i].to_int() == 106 && bs[i + 1].to_int() == 115 && bs[i + 2].to_int() == 111 && bs[i + 3].to_int() == 110 {
+      let left_ok = i == 0 || !ds_is_word(bs[i - 1])
+      let right_ok = i + 4 == n || !ds_is_word(bs[i + 4])
+      if left_ok && right_ok {
+        return true
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+fn ds_is_chat_json_read(norm : String) -> Bool {
+  if !norm.contains(DS_CHAT_JSON_MARKER) {
+    return false
+  }
+  let idx = norm.index_of("FROM")
+  if idx < 0 {
+    return false
+  }
+  ds_contains_word_json(norm.slice(0, idx))
+}
+
+fn ds_bind_param(st : sqlite_ffi::Stmt, i : Int, p : base_codec::Json) -> Int {
+  match p {
+    base_codec::Json::Null => st.bind_null(i)
+    base_codec::Json::Bool(b) => st.bind_int64(i, if b { 1L } else { 0L })
+    base_codec::Json::Num(d, repr) =>
+    if repr.length() > 0 {
+      match base_codec::parse_int64_str(repr) {
+        Some(v) => st.bind_int64(i, v)
+        None => st.bind_double(i, d)
+      }
+    } else if d == d && d >= -9223372036854775808.0 && d < 9223372036854775808.0 && d.to_int64().to_double() == d {
+      st.bind_int64(i, d.to_int64())
+    } else {
+      st.bind_double(i, d)
+    }
+    base_codec::Json::Str(s) => st.bind_text(i, s)
+    base_codec::Json::Arr(items) => {
+      let b = Bytes::new(items.length())
+      for k in 0..<items.length() {
+        b[k] = match items[k] {
+          base_codec::Json::Num(n, _) if n >= 0.0 => (n.to_int64() & 255L).to_int().to_byte()
+          _ => 0 as Byte
+        }
+      }
+      st.bind_blob(i, b)
+    }
+    base_codec::Json::Obj(_) => st.bind_text(i, base_codec::json_stringify(p))
+  }
+}
+
+fn DirectSql::prepare_cached(self : DirectSql, sql : String) -> Result[sqlite_ffi::Stmt, String] {
+  match self.stmts.get(sql) {
+    Some(st) => Ok(st)
+    None =>
+    match self.db.prepare(sql) {
+      Ok(st) => {
+        if st.handle != 0L {
+          self.stmts.set(sql, st)
+        }
+        Ok(st)
+      }
+      Err(e) => Err(e.message)
+    }
+  }
+}
+
+fn DirectSql::run_sql(self : DirectSql, sql : String, params : Array[base_codec::Json]) -> Result[Int, String] {
+  let st = match self.prepare_cached(sql) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  if st.handle == 0L {
+    return Ok(0)
+  }
+  let _ = st.reset()
+  let _ = st.clear_bindings()
+  let want = st.bind_parameter_count()
+  if want != params.length() {
+    return Err("Wrong number of parameters passed to query. Got " + params.length().to_string() + ", needed " + want.to_string())
+  }
+  for i in 0..<params.length() {
+    let rc = ds_bind_param(st, i + 1, params[i])
+    if rc != sqlite_ffi::SQLITE_OK {
+      let msg = self.db.errmsg()
+      let _ = st.reset()
+      let _ = st.clear_bindings()
+      return Err(msg)
+    }
+  }
+  let mut rc = st.step()
+  while rc == sqlite_ffi::SQLITE_ROW {
+    rc = st.step()
+  }
+  let changes = self.db.changes()
+  let _ = st.reset()
+  let _ = st.clear_bindings()
+  if rc != sqlite_ffi::SQLITE_DONE {
+    return Err(self.db.errmsg())
+  }
+  Ok(changes)
+}
+
+fn DirectSql::all_sql(
+  self : DirectSql,
+  sql : String,
+  params : Array[base_codec::Json],
+) -> Result[Array[base_codec::Json], String] {
+  let st = match self.prepare_cached(sql) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  if st.handle == 0L {
+    return Ok([])
+  }
+  let _ = st.reset()
+  let _ = st.clear_bindings()
+  let want = st.bind_parameter_count()
+  if want != params.length() {
+    return Err("Wrong number of parameters passed to query. Got " + params.length().to_string() + ", needed " + want.to_string())
+  }
+  for i in 0..<params.length() {
+    let rc = ds_bind_param(st, i + 1, params[i])
+    if rc != sqlite_ffi::SQLITE_OK {
+      let msg = self.db.errmsg()
+      let _ = st.reset()
+      let _ = st.clear_bindings()
+      return Err(msg)
+    }
+  }
+  let ncols = st.column_count()
+  let rows : Array[base_codec::Json] = []
+  let mut total_bytes = 0
+  let mut text_bytes = 0
+  let mut rc = st.step()
+  while rc == sqlite_ffi::SQLITE_ROW {
+    let row : Array[base_codec::Json] = []
+    for c in 0..<ncols {
+      let t = st.column_type(c)
+      if t == sqlite_ffi::COL_INTEGER {
+        row.push(base_codec::json_int64(st.column_int64(c)))
+      } else if t == sqlite_ffi::COL_FLOAT {
+        row.push(base_codec::json_num(st.column_double(c)))
+      } else if t == sqlite_ffi::COL_TEXT {
+        let b = st.column_text_bytes_with(c, self.len_buf)
+        if self.count_enabled {
+          total_bytes += b.length()
+          text_bytes += b.length()
+        }
+        row.push(base_codec::json_str(b.to_string()))
+      } else if t == sqlite_ffi::COL_BLOB {
+        let b = st.column_blob_with(c, self.len_buf)
+        if self.count_enabled {
+          total_bytes += b.length()
+        }
+        let out : Array[base_codec::Json] = []
+        for k in 0..<b.length() {
+          out.push(base_codec::json_int(b[k].to_int()))
+        }
+        row.push(base_codec::json_arr(out))
+      } else {
+        row.push(base_codec::json_null())
+      }
+    }
+    rows.push(base_codec::json_arr(row))
+    rc = st.step()
+  }
+  let _ = st.reset()
+  let _ = st.clear_bindings()
+  if rc != sqlite_ffi::SQLITE_DONE {
+    return Err(self.db.errmsg())
+  }
+  if self.count_enabled && rows.length() > 0 {
+    self.rows += rows.length()
+    self.bytes += total_bytes
+    let norm = ds_norm_ws(sql)
+    if norm.contains(DS_RANKED_SEARCH_MARKER) {
+      self.ranked_search_rows += rows.length()
+      self.ranked_search_bytes += text_bytes
+    }
+    if ds_is_chat_json_read(norm) {
+      self.chat_json_rows += rows.length()
+      self.chat_json_bytes += text_bytes
+    }
+  }
+  Ok(rows)
+}
+
+fn DirectSql::answer(self : DirectSql, op : String, args : base_codec::Json) -> shell::AskResult {
+  if self.closed {
+    return shell::AskResult::Err(shell::ShellError::{ message: "direct sqlite closed" })
+  }
+  if op == "sql.open" {
+    return shell::AskResult::Ok(base_codec::json_obj([("id", base_codec::json_int(1))]))
+  }
+  if op == "sql.close" {
+    return shell::AskResult::Ok(base_codec::json_null())
+  }
+  if op == "sql.inTransaction" {
+    return shell::AskResult::Ok(base_codec::json_bool(!self.db.autocommit()))
+  }
+  let sql = j_s(args, "sql")
+  if self.count_enabled {
+    self.statements += 1
+    if ds_is_write_sql(sql) {
+      self.writes += 1
+    }
+  }
+  if op == "sql.exec" {
+    self.clear_stmts()
+    return match self.db.exec(sql) {
+      Ok(_) => shell::AskResult::Ok(base_codec::json_null())
+      Err(e) => shell::AskResult::Err(shell::ShellError::{ message: e.message })
+    }
+  }
+  if op == "sql.run" {
+    return match self.run_sql(sql, get_arr(args, "params")) {
+      Ok(n) => shell::AskResult::Ok(base_codec::json_int(n))
+      Err(e) => shell::AskResult::Err(shell::ShellError::{ message: e })
+    }
+  }
+  if op == "sql.all" {
+    return match self.all_sql(sql, get_arr(args, "params")) {
+      Ok(rows) => shell::AskResult::Ok(base_codec::json_arr(rows))
+      Err(e) => shell::AskResult::Err(shell::ShellError::{ message: e })
+    }
+  }
+  shell::AskResult::Err(shell::ShellError::{ message: "unsupported " + op })
+}
+
+fn make_direct_sqlite_shell(
+  rt : effect::Runtime,
+  ds : DirectSql,
+  random_seed : Option[Int] = None,
+) -> shell::Shell {
+  let rng = match random_seed { Some(seed) => Some(effect::Rng::new(seed)); None => None }
+  shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      ds.answer(op, args)
+    },
+    fn(n : Int) -> Bytes {
+      let bytes = Bytes::new(n)
+      match rng {
+        Some(r) => {
+          for i in 0..<n { bytes[i] = r.below(256).to_byte() }
+        }
+        None => ()
+      }
+      bytes
+    },
+  )
+}

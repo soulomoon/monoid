@@ -1,18 +1,9 @@
-import "base_codec"
 import "host_mesh"
 import "host_runtime"
 import "net"
 
-// Folders of the drive a member's device shows, watched while it does (station/src/drive/watch.ts `FolderWatches`,
-// api/routes/drive.ts `GET /drive/watch`), all on one thread of their own: a device that follows a folder as events
-// is told `changed` each time something in it changes (a burst of writes once, SETTLE_MS) for as long as its stream is
-// open (`Follow`, ended as the plane says it went: `gone`); a device from before asks again and again, each asking
-// answered as soon as something changes, else after HELD_MS with nothing (`Poll`), its watch (`id`) kept KEPT_MS past
-// its last asking so a change between two askings is told at the next. At most MOST watches at once (each a
-// descriptor): past it the one asked least lately with nobody waiting goes, else none is made.
-
-let HELD_MS : Int64 = 25000L
-let KEPT_MS : Int64 = 60000L
+// Each GET /drive/watch stream follows one folder until the plane says it went (Gone).
+// The watches share a reactor. Each burst of writes produces one change, as in station/src/drive/watch.ts.
 let MOST : Int = 256
 let SETTLE_MS : Int64 = 250L
 let SSE_CHANGED : String = "event: changed\ndata: {}\n\n"
@@ -25,8 +16,6 @@ let NOT_WATCHED : String = "{\"error\":\"the folder cannot be watched now\"}"
 enum WatchCmd {
   // A device following folder `dir` as events (its stream not opened yet).
   Follow(host_mesh::MemberAsk, String)
-  // A device from before asking whether `dir` changed since its asking `id` last asked.
-  Poll(host_mesh::MemberAsk, String, String)
   // A member's stream went (its request's token).
   Gone(Int64)
 }
@@ -59,196 +48,87 @@ struct WatchOps {
 }
 
 struct Watched {
-  ifd : Int
-  // The follower's sink (its stream), none for a poll's watch.
-  follower : Option[WatchSink]
-  mut changed : Bool
-  // An asking waiting on it and when it is answered with nothing (a poll's).
-  mut waiting : Option[(WatchSink, Int64)]
-  // When a burst of changes is told (-1: none under way), and when a poll's watch nobody asks goes (-1: kept).
+  // A terminal drain releases the fd (-1). The stream still counts toward MOST until gone.
+  mut ifd : Int
+  sink : WatchSink
   mut settle_at : Int64
-  mut drop_at : Int64
-  mut asked : Int64
-  // Its folder went (removed, renamed): nothing more is read of it (a follower's, kept till its stream goes).
-  mut lost : Bool
 }
 
 struct WatchTable {
   ops : WatchOps
-  held_ms : Int64
-  kept_ms : Int64
-  settle_ms : Int64
-  ping_ms : Int64
-  // (each watch by its key: `\u0001<token>` a follower's, `<id>\u0000<dir>` a poll's), its descriptor's key
-  by : Map[String, Watched]
-  of_fd : Map[Int, String]
-  // (askings with no watch to wait on, none to be had: answered with nothing once held)
-  unwatched : Array[(WatchSink, Int64)]
+  by_token : Map[Int64, Watched]
+  of_fd : Map[Int, Int64]
   mut next_ping : Int64
 }
 
-fn WatchTable::new(ops : WatchOps, held_ms : Int64 = HELD_MS, kept_ms : Int64 = KEPT_MS, settle_ms : Int64 = SETTLE_MS, ping_ms : Int64 = PING_MS) -> WatchTable {
-  WatchTable::{
-    ops: ops,
-    held_ms: held_ms,
-    kept_ms: kept_ms,
-    settle_ms: settle_ms,
-    ping_ms: ping_ms,
-    by: Map::new(),
-    of_fd: Map::new(),
-    unwatched: [],
-    next_ping: -1L,
-  }
-}
-
-fn WatchTable::close_key(self : WatchTable, key : String) -> Unit {
-  match self.by.get(key) {
-    Some(x) => {
-      if !x.lost { (self.ops.detach)(x.ifd) }
-      let _ = self.of_fd.remove(x.ifd)
-      (self.ops.close_fd)(x.ifd)
-      let _ = self.by.remove(key)
-    }
-    None => ()
-  }
-}
-
-fn WatchTable::open_watch(self : WatchTable, key : String, dir : String, follower : Option[WatchSink], now : Int64) -> Option[Watched] {
-  if self.by.length() >= MOST {
-    let mut oldest = ""
-    let mut at = 0L
-    for k in self.by.keys() {
-      let x = self.by[k]
-      if x.follower is None && x.waiting is None && (oldest == "" || x.asked < at) { oldest = k; at = x.asked }
-    }
-    if oldest == "" { return None }
-    self.close_key(oldest)
-  }
-  let ifd = (self.ops.open_dir)(dir)
-  if ifd < 0 { return None }
-  let x = Watched::{ ifd: ifd, follower: follower, changed: false, waiting: None, settle_at: -1L, drop_at: -1L, asked: now, lost: false }
-  self.by.set(key, x)
-  self.of_fd.set(ifd, key)
-  Some(x)
-}
-
-fn WatchTable::tell(self : WatchTable, key : String, now : Int64) -> Unit {
-  let x = match self.by.get(key) { Some(x) => x; None => return }
-  match x.follower {
-    Some(sink) => { let _ = (sink.more)(SSE_CHANGED, false) }
-    None => match x.waiting {
-      Some((sink, _)) => {
-        (sink.answer)(200, "application/json", changed_json(true))
-        x.waiting = None
-        x.drop_at = now + self.kept_ms
-      }
-      None => x.changed = true
-    }
-  }
+fn WatchTable::new(ops : WatchOps) -> WatchTable {
+  WatchTable::{ ops: ops, by_token: Map::new(), of_fd: Map::new(), next_ping: -1L }
 }
 
 fn WatchTable::on_follow(self : WatchTable, sink : WatchSink, dir : String, now : Int64) -> Unit {
-  let key = "\u{1}" + sink.token.to_string()
-  match self.open_watch(key, dir, Some(sink), now) {
-    Some(_) => {
-      let _ = (sink.stream)(200, [("content-type", "text/event-stream"), ("cache-control", "no-store"), ("x-accel-buffering", "no")], "")
-      if self.next_ping < 0L { self.next_ping = now + self.ping_ms }
-    }
-    None => (sink.answer)(503, "application/json", NOT_WATCHED)
+  let fd = if self.by_token.length() >= MOST { -1 } else { (self.ops.open_dir)(dir) }
+  if fd < 0 { (sink.answer)(503, "application/json", NOT_WATCHED); return }
+  self.by_token.set(sink.token, Watched::{ ifd: fd, sink: sink, settle_at: -1L })
+  self.of_fd.set(fd, sink.token)
+  if !(sink.stream)(200, [("content-type", "text/event-stream"), ("cache-control", "no-store"), ("x-accel-buffering", "no")], "") {
+    self.on_gone(sink.token)
+    return
   }
+  if self.next_ping < 0L { self.next_ping = now + PING_MS }
 }
 
-fn WatchTable::on_poll(self : WatchTable, sink : WatchSink, dir : String, id : String, now : Int64) -> Unit {
-  let key = id + "\u{0}" + dir
-  let made = match self.by.get(key) { Some(x) => Some(x); None => self.open_watch(key, dir, None, now) }
-  match made {
-    None => self.unwatched.push((sink, now + self.held_ms))
-    Some(x) => {
-      x.drop_at = -1L
-      x.asked = now
-      // (an asking before still waiting on it is answered with nothing: this one waits now)
-      match x.waiting { Some((before, _)) => (before.answer)(200, "application/json", changed_json(false)); None => () }
-      x.waiting = None
-      if x.changed {
-        x.changed = false
-        (sink.answer)(200, "application/json", changed_json(true))
-        x.drop_at = now + self.kept_ms
-      } else { x.waiting = Some((sink, now + self.held_ms)) }
-    }
-  }
+fn WatchTable::release_fd(self : WatchTable, x : Watched) -> Unit {
+  let fd = x.ifd
+  if fd < 0 { return }
+  x.ifd = -1
+  x.settle_at = -1L
+  (self.ops.detach)(fd)
+  let _ = self.of_fd.remove(fd)
+  (self.ops.close_fd)(fd)
 }
 
 fn WatchTable::on_gone(self : WatchTable, token : Int64) -> Unit {
-  self.close_key("\u{1}" + token.to_string())
+  let x = match self.by_token.get(token) { Some(x) => x; None => return }
+  self.release_fd(x)
+  let _ = self.by_token.remove(token)
+  if self.by_token.length() == 0 { self.next_ping = -1L }
 }
 
 fn WatchTable::on_fd_ready(self : WatchTable, fd : Int, now : Int64) -> Unit {
-  match self.of_fd.get(fd) {
-    Some(key) => {
-      let x = self.by[key]
-      let n = (self.ops.drain)(fd)
-      if n < 0 {
-        // (gone: told as a change, for the device to read it and be told so; nothing more read of it)
-        (self.ops.detach)(fd)
-        x.lost = true
-        x.settle_at = -1L
-        self.tell(key, now)
-        // (a poll's watch closed, as watch.ts's on an error: a next asking watches it anew; a follower's stream
-        // stays open, told nothing more)
-        if x.follower is None { self.close_key(key) }
-      } else if n > 0 && x.settle_at < 0L { x.settle_at = now + self.settle_ms }
-    }
-    None => ()
-  }
+  let token = match self.of_fd.get(fd) { Some(t) => t; None => return }
+  let x = self.by_token[token]
+  let n = (self.ops.drain)(fd)
+  if n < 0 {
+    self.release_fd(x)
+    if !(x.sink.more)(SSE_CHANGED, false) { self.on_gone(token) }
+  } else if n > 0 && x.settle_at < 0L { x.settle_at = now + SETTLE_MS }
 }
 
 fn WatchTable::next_deadline(self : WatchTable) -> Int64 {
-  let mut next = -1L
-  let soonest = fn(a : Int64) -> Unit { if a >= 0L && (next < 0L || a < next) { next = a } }
-  for u in self.unwatched { soonest(u.1) }
-  soonest(self.next_ping)
-  for k in self.by.keys() {
-    let x = self.by[k]
-    soonest(x.settle_at)
-    match x.waiting { Some((_, at)) => soonest(at); None => () }
-    soonest(x.drop_at)
+  let mut next = self.next_ping
+  for token in self.by_token.keys() {
+    let at = self.by_token[token].settle_at
+    if at >= 0L && (next < 0L || at < next) { next = at }
   }
   next
 }
 
 fn WatchTable::on_tick(self : WatchTable, now : Int64) -> Unit {
-  let still : Array[(WatchSink, Int64)] = []
-  for u in self.unwatched { if u.1 <= now { (u.0.answer)(200, "application/json", changed_json(false)) } else { still.push(u) } }
-  self.unwatched.clear()
-  for u in still { self.unwatched.push(u) }
-  for k in self.by.keys() {
-    let x = self.by[k]
-    if x.settle_at >= 0L && x.settle_at <= now { x.settle_at = -1L; self.tell(k, now) }
-    match x.waiting {
-      Some((sink, at)) if at <= now => {
-        (sink.answer)(200, "application/json", changed_json(false))
-        x.waiting = None
-        x.drop_at = now + self.kept_ms
-      }
-      _ => ()
+  // timer: a heartbeat lets the plane notice a disconnect even when the folder stays quiet.
+  let ping = self.next_ping >= 0L && self.next_ping <= now
+  if ping { self.next_ping = now + PING_MS }
+  for token in self.by_token.keys() {
+    let x = self.by_token[token]
+    if x.settle_at >= 0L && x.settle_at <= now {
+      x.settle_at = -1L
+      if !(x.sink.more)(SSE_CHANGED, false) { self.on_gone(token); continue }
     }
-    if x.drop_at >= 0L && x.drop_at <= now { self.close_key(k) }
-  }
-  // timer: a heartbeat to each follower, so a stream gone is found by its write failing (`Gone`)
-  if self.next_ping >= 0L && self.next_ping <= now {
-    let mut any = false
-    for k in self.by.keys() { match self.by[k].follower { Some(sink) => { let _ = (sink.more)(SSE_PING, false); any = true }; None => () } }
-    self.next_ping = if any { now + self.ping_ms } else { -1L }
+    if ping && !(x.sink.more)(SSE_PING, false) { self.on_gone(token) }
   }
 }
 
 fn WatchTable::shutdown(self : WatchTable) -> Unit {
-  for u in self.unwatched { (u.0.answer)(200, "application/json", changed_json(false)) }
-  self.unwatched.clear()
-  for k in self.by.keys() {
-    match self.by[k].waiting { Some((sink, _)) => (sink.answer)(200, "application/json", changed_json(false)); None => () }
-    self.close_key(k)
-  }
+  for token in self.by_token.keys() { self.on_gone(token) }
 }
 
 fn now_ms() -> Int64 { clock_monotonic_us() / 1000L }
@@ -264,15 +144,8 @@ pub fn DriveWatches::follow(self : DriveWatches, ask : host_mesh::MemberAsk, dir
   if !self.box.try_send(Follow(ask, dir)) { ask.answer(503, "application/json", NOT_WATCHED) }
 }
 
-// GET /drive/watch asked again and again (`id`, the device's own asking).
-pub fn DriveWatches::poll(self : DriveWatches, ask : host_mesh::MemberAsk, dir : String, id : String) -> Unit {
-  if !self.box.try_send(Poll(ask, dir, id)) { ask.answer(503, "application/json", NOT_WATCHED) }
-}
-
 // A member's stream went: its following ended.
 pub fn DriveWatches::gone(self : DriveWatches, token : Int64) -> Unit { let _ = self.box.send(Gone(token)) }
-
-fn changed_json(changed : Bool) -> String { if changed { "{\"changed\":true}" } else { "{\"changed\":false}" } }
 
 fn run_watches(w : World, box : host_runtime::Mailbox[WatchCmd], stop : host_runtime::CancelToken) -> Unit {
   let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, stop)
@@ -302,7 +175,6 @@ fn run_watches(w : World, box : host_runtime::Mailbox[WatchCmd], stop : host_run
           while true {
             match box.try_recv() {
               Ok(Some(Follow(ask, dir))) => table.on_follow(WatchSink::of_ask(ask), dir, now_ms())
-              Ok(Some(Poll(ask, dir, id))) => table.on_poll(WatchSink::of_ask(ask), dir, id, now_ms())
               Ok(Some(Gone(token))) => table.on_gone(token)
               Ok(None) => { closed = true; break }
               Err(_) => break
@@ -317,7 +189,6 @@ fn run_watches(w : World, box : host_runtime::Mailbox[WatchCmd], stop : host_run
     if closed { break }
     table.on_tick(now_ms())
   }
-  // (the station stopping: every asking answered, every watch closed)
   table.shutdown()
   reactor.close(w)
   box.stop()

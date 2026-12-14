@@ -1,0 +1,830 @@
+// A chat deleted with the sub-chats it leads (连锁删除), 1:1 with `client/core-ts/src/session-delete.ts`
+// (`parseSessionDelete`, `preview`, `cascade`): what would go with it, read (`session.deletePreview {station, key}`), and
+// it deleted with them (`session.delete {station, key, cascade: true, targets?, keptByPreview?}`). A chat deleted
+// without `cascade` is `ops.pion`'s one `DELETE /sessions/:key`, as it always was.
+//
+// The preview walks the stations from the chat's own, breadth first: each asked `POST /sessions/subchats` (a read,
+// `stillfail-reads`) with remaining depth/node budgets (and `subchats: true` on hops > 0 so the remote station validates
+// and includes each led sub-chat in `deletable` itself, carrying `expectedParentStation`/`expectedParent`/`createdAt`).
+// `asked` and `emitted` are tracked separately per `(station, key)`. At most `SD_HOPS_MOST` hops, `SD_DEPTH_MOST` total
+// depth, and `SD_NODES_MOST` total sub-chats; anything cut increments `truncatedCount`. A batch 404 on a remote station
+// with multiple keys splits per key so surviving siblings are not lost; an outdated root station sets `rootOutdated`.
+//
+// Deleting with them asks each other station `POST /sessions/delete {subchats}` at once, reconciling every requested
+// target key against `deleted`. The chat itself (`root`) is included on its own station only when preview saw no
+// blockers (`!kept_by_preview`) and every other station acknowledged every requested target (`left == 0`); else it stays
+// (`cascade_kept`).
+
+import "base_codec"
+import "i18n"
+import "protocol"
+
+/// How many stations away from the chat's own a sub-chat is still looked for (`HOPS_MOST`).
+let SD_HOPS_MOST : Int = 4
+
+/// Total depth across stations from the root chat (`DEPTH_MOST`).
+let SD_DEPTH_MOST : Int = 16
+
+/// How many sub-chats a plan holds at most across all stations (`NODES_MOST`).
+let SD_NODES_MOST : Int = 512
+
+/// `session.deletePreview`, and `session.delete` with `cascade` (`core/calls.ts` `kind: "sessionDelete"`).
+fn is_session_delete_call(call_name : String, params : base_codec::Json) -> Bool {
+  call_name == "session.deletePreview" || (call_name == "session.delete" && j_bool(params, "cascade"))
+}
+
+/// What a station from before `/sessions/subchats` and `/sessions/delete` answers them (`before`).
+fn sd_before(status : Int, said : base_codec::Json) -> Bool {
+  status == 405 || status == 501 || station_no_route(status, base_codec::json_stringify(said).to_bytes())
+}
+
+/// One station's part of a plan: its address, optional BFS hop, and the targets (string or target object) it deletes, leaves first.
+struct SdGroup {
+  station : String
+  keys : Array[base_codec::Json]
+  hop : Option[Int]
+}
+
+/// One key queued to be asked of a station at its current depth from the root.
+struct SdAskEntry {
+  key : String
+  depth : Int
+}
+
+/// One hop's collected targets per station in discovery order.
+struct SdHopBucket {
+  hop : Int
+  groups : Map[String, Array[base_codec::Json]]
+  order : Array[String]
+}
+
+/// A preview under way: what was found so far, and what it answers to once done (`then`).
+struct SdWalk {
+  id : Int64
+  station : String
+  key : String
+  ws : String
+  gen : Int
+  asked : Map[String, Bool]
+  emitted : Map[String, Bool]
+  /// Targets grouped by BFS hop then station; emitted in reverse hop order `max .. 1` then `0` last.
+  hop_buckets : Array[SdHopBucket]
+  mut nodes : Int
+  mut running : Int
+  mut unarchived : Int
+  mut protected : Int
+  mut independent : Int
+  mut unreachable : Int
+  mut outdated : Int
+  mut truncated : Int
+  mut root_outdated : Bool
+  mut failed : Option[protocol::CoreError]
+  mut stale : Bool
+  then : (SdWalk) -> Unit
+}
+
+/// One hop of a walk: the stations asked at once, and how many have not answered yet.
+struct SdHop {
+  n : Int
+  asked : Array[(String, Array[SdAskEntry])]
+  said : Array[Option[(Int, base_codec::Json)]]
+  mut left : Int
+}
+
+/// Per-key split queries after a remote station returned 404 on a multi-key batch.
+struct SdSplit {
+  hop_n : Int
+  next : Array[(String, Array[SdAskEntry])]
+  entries : Array[(String, SdAskEntry)]
+  said : Array[Option[(Int, base_codec::Json)]]
+  mut left : Int
+}
+
+/// A count a station said (`count`): a whole number above 0, else 0.
+fn sd_count(v : Option[base_codec::Json]) -> Int {
+  match v {
+    Some(base_codec::Json::Num(n, _)) => if n > 0.0 && n == n.floor() { n.to_int() } else { 0 }
+    _ => 0
+  }
+}
+
+/// The strings of a list a station said, none empty (`strings`).
+fn sd_strings(v : Option[base_codec::Json]) -> Array[String] {
+  let out : Array[String] = []
+  match v {
+    Some(base_codec::Json::Arr(xs)) => {
+      for x in xs {
+        match x {
+          base_codec::Json::Str(s) => if s.length() > 0 { out.push(s) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Extract the session key from a normalized target (string or `{key, ...}`).
+fn sd_target_key(t : base_codec::Json) -> String {
+  match t {
+    base_codec::Json::Str(s) => s
+    base_codec::Json::Obj(_) => {
+      match base_codec::json_get(t, "key") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+    }
+    _ => ""
+  }
+}
+
+/// Parse a target entry (`string` or `{key, expectedParentStation?, expectedParent?, createdAt?}`).
+fn sd_parse_target(v : base_codec::Json) -> Option[base_codec::Json] {
+  match v {
+    base_codec::Json::Str(s) => if s.length() > 0 { Some(v) } else { None }
+    base_codec::Json::Obj(_) => {
+      let key = match base_codec::json_get(v, "key") {
+        Some(base_codec::Json::Str(s)) if s.length() > 0 => s
+        _ => return None
+      }
+      let pairs : Array[(String, base_codec::Json)] = [("key", base_codec::json_str(key))]
+      let mut has_meta = false
+      match base_codec::json_get(v, "expectedParentStation") {
+        None => ()
+        Some(base_codec::Json::Str(s)) => {
+          pairs.push(("expectedParentStation", base_codec::json_str(s)))
+          has_meta = true
+        }
+        _ => return None
+      }
+      match base_codec::json_get(v, "expectedParent") {
+        None => ()
+        Some(base_codec::Json::Str(s)) => {
+          pairs.push(("expectedParent", base_codec::json_str(s)))
+          has_meta = true
+        }
+        _ => return None
+      }
+      match base_codec::json_get(v, "createdAt") {
+        None => ()
+        Some(base_codec::Json::Num(n, raw)) => {
+          pairs.push(("createdAt", base_codec::Json::Num(n, raw)))
+          has_meta = true
+        }
+        _ => return None
+      }
+      if has_meta {
+        Some(base_codec::json_obj(pairs))
+      } else {
+        Some(base_codec::json_str(key))
+      }
+    }
+    _ => None
+  }
+}
+
+/// `keys` as a JSON list of strings.
+fn sd_json_strs(keys : Array[String]) -> base_codec::Json {
+  let out : Array[base_codec::Json] = []
+  for k in keys { out.push(base_codec::json_str(k)) }
+  base_codec::json_arr(out)
+}
+
+fn sd_text(params : base_codec::Json, field : String) -> Option[String] {
+  match base_codec::json_get(params, field) {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+}
+
+/// `targetsOf`: each `{station, keys}` of the chat's workspace, keys strings or target objects; `Ok(None)` where absent.
+fn sd_targets_of(lang : String, params : base_codec::Json, ws : String) -> Result[Option[Array[SdGroup]], protocol::CoreError] {
+  let missing = invalid_params(i18n::tr(lang, "core-misc.params.missing", [("field", "targets")]))
+  let items = match base_codec::json_get(params, "targets") {
+    None | Some(base_codec::Json::Null) => return Ok(None)
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => return Err(missing)
+  }
+  let out : Array[SdGroup] = []
+  for g in items {
+    let station = match base_codec::json_get(g, "station") {
+      Some(base_codec::Json::Str(s)) => s
+      _ => return Err(missing)
+    }
+    let hop : Option[Int] = match base_codec::json_get(g, "hop") {
+      None | Some(base_codec::Json::Null) => None
+      Some(base_codec::Json::Num(n, _)) if n >= 0.0 && n == n.floor() => Some(n.to_int())
+      _ => return Err(missing)
+    }
+    let keys : Array[base_codec::Json] = []
+    match base_codec::json_get(g, "keys") {
+      Some(base_codec::Json::Arr(xs)) => {
+        for x in xs {
+          match sd_parse_target(x) {
+            Some(t) => keys.push(t)
+            None => return Err(missing)
+          }
+        }
+      }
+      _ => return Err(missing)
+    }
+    match station_addr_error(lang, station) {
+      Some(e) => return Err(e)
+      None => ()
+    }
+    if ca_of_address(station) != ws {
+      return Err(missing)
+    }
+    out.push(SdGroup::{ station, keys, hop })
+  }
+  Ok(Some(out))
+}
+
+/// `session.deletePreview {station, key}` and `session.delete {station, key, cascade: true, targets?, keptByPreview?}`:
+/// answered once the stations asked have answered (`None` now).
+fn ClientCore::call_session_delete(self : ClientCore, id : Int64, call_name : String, params : base_codec::Json) -> Option[protocol::CoreEvent] {
+  let lang = self.lang
+  let station = match sd_text(params, "station") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(lang, "core-misc.params.missing", [("field", "station")]))))
+  }
+  match station_addr_error(lang, station) {
+    Some(e) => return Some(protocol::CoreEvent::Err(id, e))
+    None => ()
+  }
+  let key = match sd_text(params, "key") {
+    Some(s) => s
+    None => return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(lang, "core-misc.params.missing", [("field", "key")]))))
+  }
+  let ws = ca_of_address(station)
+  if call_name == "session.deletePreview" {
+    self.sd_walk(id, station, key, fn(w : SdWalk) -> Unit {
+      self.reply_later(match sd_walk_failed(w) {
+        Some(e) => protocol::CoreEvent::Err(id, e)
+        None => protocol::CoreEvent::Ok(id, sd_plan_json(w), None)
+      })
+    })
+    return None
+  }
+  let targets = match sd_targets_of(lang, params, ws) {
+    Ok(t) => t
+    Err(e) => return Some(protocol::CoreEvent::Err(id, e))
+  }
+  let kept_by_preview = j_bool(params, "keptByPreview")
+  match targets {
+    Some(t) => self.sd_cascade(id, station, key, t, kept_by_preview)
+    None =>
+    self.sd_walk(id, station, key, fn(w : SdWalk) -> Unit {
+      match sd_walk_failed(w) {
+        Some(e) => self.reply_later(protocol::CoreEvent::Err(id, e))
+        None => {
+          let preview_blocked = kept_by_preview || w.protected > 0 || w.unreachable > 0 || w.outdated > 0 || w.truncated > 0 || w.root_outdated
+          self.sd_cascade(id, station, key, sd_plan_groups(w), preview_blocked)
+        }
+      }
+    })
+  }
+  None
+}
+
+/// What stops a walk short: what it was asked under gone, or its chat's own station not reached.
+fn sd_walk_failed(w : SdWalk) -> Option[protocol::CoreError] {
+  w.failed
+}
+
+/// A walk of the stations begun from `station` (the module's head), `then` told once it is over.
+fn ClientCore::sd_walk(self : ClientCore, id : Int64, station : String, key : String, then : (SdWalk) -> Unit) -> Unit {
+  let ws = ca_of_address(station)
+  let root_norm = station + "\u{1}" + key
+  let asked : Map[String, Bool] = Map::new()
+  asked.set(root_norm, true)
+  let emitted : Map[String, Bool] = Map::new()
+  emitted.set(root_norm, true)
+  let g0 : Map[String, Array[base_codec::Json]] = Map::new()
+  g0.set(station, [])
+  let b0 = SdHopBucket::{ hop: 0, groups: g0, order: [station] }
+  let w = SdWalk::{
+    id, station, key, ws, gen: self.auth.workspace_auth_gen(ws), asked, emitted, hop_buckets: [b0],
+    nodes: 0, running: 0, unarchived: 0, protected: 0, independent: 0, unreachable: 0, outdated: 0,
+    truncated: 0, root_outdated: false, failed: None, stale: false, then,
+  }
+  self.sd_hop(w, 0, [(station, [SdAskEntry::{ key, depth: 0 }])])
+}
+
+fn sd_subchats_body(keys : Array[String], hop_n : Int, max_depth : Int, max_nodes : Int) -> base_codec::Json {
+  let pairs : Array[(String, base_codec::Json)] = [
+    ("keys", sd_json_strs(keys)),
+    ("maxDepth", base_codec::json_int(max_depth)),
+    ("maxNodes", base_codec::json_int(max_nodes)),
+  ]
+  if hop_n > 0 {
+    pairs.push(("subchats", base_codec::json_bool(true)))
+  }
+  base_codec::json_obj(pairs)
+}
+
+/// Hop `n` of a walk: the stations of `asks` asked at once; with none left (or past the hops/nodes), the walk over.
+fn ClientCore::sd_hop(self : ClientCore, w : SdWalk, n : Int, asks : Array[(String, Array[SdAskEntry])]) -> Unit {
+  if asks.length() == 0 {
+    (w.then)(w)
+    return
+  }
+  if n > SD_HOPS_MOST {
+    for a in asks { w.truncated += a.1.length() }
+    (w.then)(w)
+    return
+  }
+  let remaining_nodes = SD_NODES_MOST - w.nodes
+  if remaining_nodes <= 0 {
+    for a in asks { w.truncated += a.1.length() }
+    (w.then)(w)
+    return
+  }
+  let said : Array[Option[(Int, base_codec::Json)]] = []
+  for _i in 0..<asks.length() { said.push(None) }
+  let hop = SdHop::{ n, asked: asks, said, left: asks.length() }
+  for i in 0..<asks.length() {
+    let at = asks[i].0
+    let entries = asks[i].1
+    let keys : Array[String] = []
+    let mut min_depth = SD_DEPTH_MOST
+    for e in entries {
+      keys.push(e.key)
+      if e.depth < min_depth { min_depth = e.depth }
+    }
+    let max_depth = if SD_DEPTH_MOST - min_depth > 1 { SD_DEPTH_MOST - min_depth } else { 1 }
+    let body = sd_subchats_body(keys, n, max_depth, remaining_nodes)
+    let got = fn(g : StationGot) -> Unit { self.sd_said(w, hop, i, g) }
+    let dropped = fn() -> Unit {
+      w.stale = true
+      self.sd_said(w, hop, i, StationGot::NotAnswered("auth_stale"))
+    }
+    if !self.station_send_k(at, "POST", "/sessions/subchats", body, "session-subchats", got, on_drop=dropped, reads=true, require_json=true) {
+      self.sd_said(w, hop, i, StationGot::NotAnswered("offline"))
+    }
+  }
+}
+
+fn sd_hop_bucket(w : SdWalk, hop : Int) -> SdHopBucket {
+  for b in w.hop_buckets {
+    if b.hop == hop { return b }
+  }
+  let b = SdHopBucket::{ hop, groups: Map::new(), order: [] }
+  w.hop_buckets.push(b)
+  b
+}
+
+fn sd_consume_items(w : SdWalk, at : String, hop : Int, entries : Array[SdAskEntry], j : base_codec::Json, next : Array[(String, Array[SdAskEntry])]) -> Unit {
+  let depth_by_key : Map[String, Int] = Map::new()
+  for e in entries { depth_by_key.set(e.key, e.depth) }
+  let bucket = sd_hop_bucket(w, hop)
+  let items = match base_codec::json_get(j, "items") {
+    Some(base_codec::Json::Arr(xs)) => xs
+    _ => []
+  }
+  for item in items {
+    match item {
+      base_codec::Json::Obj(_) => ()
+      _ => continue
+    }
+    let base_depth = match base_codec::json_get(item, "root") {
+      Some(base_codec::Json::Str(root)) => depth_by_key.get(root).unwrap_or(0)
+      _ => 0
+    }
+    let group = match bucket.groups.get(at) {
+      Some(g) => g
+      None => []
+    }
+    match base_codec::json_get(item, "deletable") {
+      Some(base_codec::Json::Arr(ds)) => {
+        for raw in ds {
+          match sd_parse_target(raw) {
+            Some(parsed) => {
+              let dk = sd_target_key(parsed)
+              let emit_key = at + "\u{1}" + dk
+              if w.emitted.contains(emit_key) {
+                continue
+              }
+              if w.nodes >= SD_NODES_MOST {
+                w.truncated += 1
+                continue
+              }
+              w.emitted.set(emit_key, true)
+              w.asked.set(emit_key, true)
+              w.nodes += 1
+              group.push(parsed)
+            }
+            None => ()
+          }
+        }
+      }
+      _ => ()
+    }
+    if group.length() > 0 {
+      if bucket.groups.get(at).is_none() { bucket.order.push(at) }
+      bucket.groups.set(at, group)
+    }
+    w.running += sd_count(base_codec::json_get(item, "runningCount"))
+    w.unarchived += sd_count(base_codec::json_get(item, "unarchivedCount"))
+    match base_codec::json_get(item, "protected") {
+      Some(kept) => w.protected += sd_count(base_codec::json_get(kept, "held")) + sd_count(base_codec::json_get(kept, "moving"))
+      None => ()
+    }
+    w.independent += sd_count(base_codec::json_get(item, "independentCount"))
+    let trunc_n = sd_count(base_codec::json_get(item, "truncatedCount")) + sd_count(base_codec::json_get(item, "truncated"))
+    if trunc_n > 0 {
+      w.truncated += trunc_n
+    } else if j_bool(item, "truncated") {
+      w.truncated += 1
+    }
+    match base_codec::json_get(item, "remote") {
+      Some(base_codec::Json::Arr(rs)) => {
+        for r in rs {
+          let there = match base_codec::json_get(r, "station") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+          let session = match base_codec::json_get(r, "session") { Some(base_codec::Json::Str(s)) => s; _ => "" }
+          if there.length() == 0 || there.contains("/") || session.length() == 0 {
+            continue
+          }
+          let addr = w.ws + "/" + there
+          let ask_key = addr + "\u{1}" + session
+          if w.asked.contains(ask_key) {
+            continue
+          }
+          let raw_step = sd_count(base_codec::json_get(r, "depth"))
+          let step = if raw_step > 0 { raw_step } else { 1 }
+          let next_depth = base_depth + step
+          if next_depth >= SD_DEPTH_MOST {
+            w.truncated += 1
+            continue
+          }
+          w.asked.set(ask_key, true)
+          let mut placed = false
+          for x in 0..<next.length() {
+            if next[x].0 == addr {
+              next[x].1.push(SdAskEntry::{ key: session, depth: next_depth })
+              placed = true
+              break
+            }
+          }
+          if !placed { next.push((addr, [SdAskEntry::{ key: session, depth: next_depth }])) }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// What station `i` of a hop said, kept till all of them have; then taken in the order they were asked.
+fn ClientCore::sd_said(self : ClientCore, w : SdWalk, hop : SdHop, i : Int, g : StationGot) -> Unit {
+  hop.said[i] = match g {
+    StationGot::Answered(status, j) => Some((status, j))
+    StationGot::NotAnswered(why) => Some((0, base_codec::json_obj([("error", base_codec::json_str(why))])))
+  }
+  hop.left -= 1
+  if hop.left > 0 {
+    return
+  }
+  if w.stale || self.auth.workspace_auth_gen(w.ws) != w.gen {
+    w.failed = Some(self.auth_stale_err())
+    (w.then)(w)
+    return
+  }
+  let next : Array[(String, Array[SdAskEntry])] = []
+  let to_split : Array[(String, SdAskEntry)] = []
+  for k in 0..<hop.asked.length() {
+    let (at, entries) = hop.asked[k]
+    let (status, j) = hop.said[k].unwrap_or((0, base_codec::json_null()))
+    if status < 200 || status >= 300 {
+      if hop.n == 0 {
+        if status != 0 && sd_before(status, j) {
+          w.root_outdated = true
+          continue
+        }
+        w.failed = Some(if status == 0 {
+          self.sd_offline(at)
+        } else {
+          station_http_error(self.lang, status, base_codec::json_stringify(j).to_bytes(), origin=self.cloud_origin)
+        })
+        (w.then)(w)
+        return
+      }
+      if status == 0 {
+        w.unreachable += entries.length()
+      } else if sd_before(status, j) {
+        w.outdated += entries.length()
+      } else if status == 404 {
+        if entries.length() > 1 {
+          for e in entries { to_split.push((at, e)) }
+        }
+      } else {
+        w.unreachable += entries.length()
+      }
+      continue
+    }
+    sd_consume_items(w, at, hop.n, entries, j, next)
+  }
+  if to_split.length() > 0 {
+    self.sd_split_run(w, hop.n, next, to_split)
+    return
+  }
+  self.sd_hop(w, hop.n + 1, next)
+}
+
+/// Re-query each key individually after a remote batch 404 so surviving siblings on that station are not lost.
+fn ClientCore::sd_split_run(self : ClientCore, w : SdWalk, hop_n : Int, next : Array[(String, Array[SdAskEntry])], entries : Array[(String, SdAskEntry)]) -> Unit {
+  let said : Array[Option[(Int, base_codec::Json)]] = []
+  for _i in 0..<entries.length() { said.push(None) }
+  let sp = SdSplit::{ hop_n, next, entries, said, left: entries.length() }
+  for i in 0..<entries.length() {
+    let (at, entry) = entries[i]
+    let max_depth = if SD_DEPTH_MOST - entry.depth > 1 { SD_DEPTH_MOST - entry.depth } else { 1 }
+    let max_nodes = if SD_NODES_MOST - w.nodes > 1 { SD_NODES_MOST - w.nodes } else { 1 }
+    let body = sd_subchats_body([entry.key], hop_n, max_depth, max_nodes)
+    let got = fn(g : StationGot) -> Unit { self.sd_split_said(w, sp, i, g) }
+    let dropped = fn() -> Unit {
+      w.stale = true
+      self.sd_split_said(w, sp, i, StationGot::NotAnswered("auth_stale"))
+    }
+    if !self.station_send_k(at, "POST", "/sessions/subchats", body, "session-subchats", got, on_drop=dropped, reads=true, require_json=true) {
+      self.sd_split_said(w, sp, i, StationGot::NotAnswered("offline"))
+    }
+  }
+}
+
+fn ClientCore::sd_split_said(self : ClientCore, w : SdWalk, sp : SdSplit, i : Int, g : StationGot) -> Unit {
+  sp.said[i] = match g {
+    StationGot::Answered(status, j) => Some((status, j))
+    StationGot::NotAnswered(why) => Some((0, base_codec::json_obj([("error", base_codec::json_str(why))])))
+  }
+  sp.left -= 1
+  if sp.left > 0 {
+    return
+  }
+  if w.stale || self.auth.workspace_auth_gen(w.ws) != w.gen {
+    w.failed = Some(self.auth_stale_err())
+    (w.then)(w)
+    return
+  }
+  for k in 0..<sp.entries.length() {
+    let (at, entry) = sp.entries[k]
+    let (status, j) = sp.said[k].unwrap_or((0, base_codec::json_null()))
+    if status < 200 || status >= 300 {
+      if status == 0 {
+        w.unreachable += 1
+      } else if sd_before(status, j) {
+        w.outdated += 1
+      } else if status != 404 {
+        w.unreachable += 1
+      }
+      continue
+    }
+    sd_consume_items(w, at, sp.hop_n, [entry], j, sp.next)
+  }
+  self.sd_hop(w, sp.hop_n + 1, sp.next)
+}
+
+/// The plan's groups in reverse hop order (`hop = max .. 1` first, then `hop = 0` root station last).
+fn sd_plan_groups(w : SdWalk) -> Array[SdGroup] {
+  let out : Array[SdGroup] = []
+  let mut max_hop = 0
+  for b in w.hop_buckets {
+    if b.hop > max_hop { max_hop = b.hop }
+  }
+  let mut h = max_hop
+  while h >= 1 {
+    for b in w.hop_buckets {
+      if b.hop == h {
+        for at in b.order {
+          let keys = b.groups.get(at).unwrap_or([])
+          if keys.length() > 0 { out.push(SdGroup::{ station: at, keys, hop: Some(h) }) }
+        }
+      }
+    }
+    h -= 1
+  }
+  let root_keys = match w.hop_buckets[0].groups.get(w.station) {
+    Some(ks) => ks
+    None => []
+  }
+  out.push(SdGroup::{ station: w.station, keys: root_keys, hop: Some(0) })
+  out
+}
+
+/// What `session.deletePreview` answers (`preview`'s answer).
+fn sd_plan_json(w : SdWalk) -> base_codec::Json {
+  let groups = sd_plan_groups(w)
+  let mut remote = 0
+  let targets : Array[base_codec::Json] = []
+  for g in groups {
+    if g.station != w.station { remote += g.keys.length() }
+    let pairs : Array[(String, base_codec::Json)] = [
+      ("station", base_codec::json_str(g.station)),
+      ("keys", base_codec::json_arr(g.keys)),
+    ]
+    match g.hop {
+      Some(h) => pairs.push(("hop", base_codec::json_int(h)))
+      None => ()
+    }
+    targets.push(base_codec::json_obj(pairs))
+  }
+  base_codec::json_obj([
+    ("station", base_codec::json_str(w.station)),
+    ("key", base_codec::json_str(w.key)),
+    ("targets", base_codec::json_arr(targets)),
+    ("deletableCount", base_codec::json_int(w.nodes)),
+    ("remoteCount", base_codec::json_int(remote)),
+    ("runningCount", base_codec::json_int(w.running)),
+    ("unarchivedCount", base_codec::json_int(w.unarchived)),
+    ("protectedCount", base_codec::json_int(w.protected)),
+    ("independentCount", base_codec::json_int(w.independent)),
+    ("unreachableCount", base_codec::json_int(w.unreachable)),
+    ("outdatedCount", base_codec::json_int(w.outdated)),
+    ("truncatedCount", base_codec::json_int(w.truncated)),
+    ("rootOutdated", base_codec::json_bool(w.root_outdated)),
+  ])
+}
+
+/// Reconcile a `POST /sessions/delete` response against the exact requested targets: unacknowledged keys count as left.
+fn sd_reconcile(resp : base_codec::Json, requested : Array[base_codec::Json]) -> (Int, Int, Map[String, Bool]) {
+  let deleted_set : Map[String, Bool] = Map::new()
+  match resp {
+    base_codec::Json::Obj(_) => {
+      for k in sd_strings(base_codec::json_get(resp, "deleted")) {
+        deleted_set.set(k, true)
+      }
+    }
+    _ => ()
+  }
+  let mut acked = 0
+  for item in requested {
+    if deleted_set.contains(sd_target_key(item)) {
+      acked += 1
+    }
+  }
+  (acked, requested.length() - acked, deleted_set)
+}
+
+/// A cascade under way: hop > 0 waves run sequentially from highest hop down to 1, then hop = 0 root station.
+struct SdCascade {
+  id : Int64
+  station : String
+  key : String
+  own : Array[base_codec::Json]
+  waves : Array[Array[SdGroup]]
+  mut wave_idx : Int
+  kept_by_preview : Bool
+  mut left_in_wave : Int
+  mut deleted : Int
+  mut left : Int
+}
+
+/// `key` deleted with `targets` (`cascade`): hop > 0 waves in descending hop order, then hop = 0 root station.
+fn ClientCore::sd_cascade(self : ClientCore, id : Int64, station : String, key : String, targets : Array[SdGroup], kept_by_preview : Bool) -> Unit {
+  let own : Array[base_codec::Json] = []
+  let by_hop : Map[Int, Array[SdGroup]] = Map::new()
+  let mut max_hop = 0
+  for g in targets {
+    let h_opt = g.hop
+    let is_root_hop = g.station == station && (match h_opt { None => true; Some(h) => h == 0 })
+    if is_root_hop {
+      for k in g.keys { own.push(k) }
+    } else if g.keys.length() > 0 {
+      let h = match h_opt { Some(x) if x > 0 => x; _ => 1 }
+      if h > max_hop { max_hop = h }
+      let list = match by_hop.get(h) { Some(xs) => xs; None => [] }
+      list.push(g)
+      by_hop.set(h, list)
+    }
+  }
+  let waves : Array[Array[SdGroup]] = []
+  let mut h = max_hop
+  while h >= 1 {
+    match by_hop.get(h) {
+      Some(xs) if xs.length() > 0 => waves.push(xs)
+      _ => ()
+    }
+    h -= 1
+  }
+  let c = SdCascade::{ id, station, key, own, waves, wave_idx: 0, kept_by_preview, left_in_wave: 0, deleted: 0, left: 0 }
+  self.sd_cascade_next_wave(c)
+}
+
+fn ClientCore::sd_cascade_next_wave(self : ClientCore, c : SdCascade) -> Unit {
+  if c.wave_idx >= c.waves.length() {
+    self.sd_cascade_own(c)
+    return
+  }
+  let wave = c.waves[c.wave_idx]
+  c.wave_idx += 1
+  c.left_in_wave = wave.length()
+  for g in wave {
+    let body = base_codec::json_obj([("subchats", base_codec::json_arr(g.keys))])
+    let req_keys = g.keys
+    let got = fn(r : StationGot) -> Unit {
+      match r {
+        StationGot::Answered(status, j) if status >= 200 && status < 300 => {
+          let (acked, missed, _) = sd_reconcile(j, req_keys)
+          c.deleted += acked
+          c.left += missed
+          self.archive_changed(self.membership.canonicalize(g.station, fallback_ws=self.workspace))
+        }
+        _ => c.left += req_keys.length()
+      }
+      c.left_in_wave -= 1
+      if c.left_in_wave == 0 { self.sd_cascade_next_wave(c) }
+    }
+    if !self.station_send_k(g.station, "POST", "/sessions/delete", body, "session-delete", got, on_drop=fn() { got(StationGot::NotAnswered("auth_stale")) }) {
+      got(StationGot::NotAnswered("offline"))
+    }
+  }
+}
+
+/// The chat's own station asked: the chat with its own sub-chats where preview had no blockers and all others went, else its sub-chats with `keepRoot: true`.
+fn ClientCore::sd_cascade_own(self : ClientCore, c : SdCascade) -> Unit {
+  let with_root = !c.kept_by_preview && c.left == 0
+  if !with_root && c.own.length() == 0 {
+    self.sd_cascade_done(c, true)
+    return
+  }
+  let subchats = base_codec::json_arr(c.own)
+  let body = if with_root {
+    base_codec::json_obj([("root", base_codec::json_str(c.key)), ("subchats", subchats)])
+  } else {
+    base_codec::json_obj([("root", base_codec::json_str(c.key)), ("keepRoot", base_codec::json_bool(true)), ("subchats", subchats)])
+  }
+  let canon = self.membership.canonicalize(c.station, fallback_ws=self.workspace)
+  let got = fn(r : StationGot) -> Unit {
+    match r {
+      StationGot::Answered(status, j) if status >= 200 && status < 300 => {
+        self.archive_changed(canon)
+        let (acked, missed, deleted_set) = sd_reconcile(j, c.own)
+        c.deleted += acked
+        c.left += missed
+        let is_obj = match j { base_codec::Json::Obj(_) => true; _ => false }
+        let kept = if with_root { !is_obj || j_bool(j, "rootKept") || !deleted_set.contains(c.key) || missed > 0 } else { true }
+        self.sd_cascade_done(c, kept)
+      }
+      StationGot::Answered(status, j) => {
+        if with_root && c.own.length() == 0 && sd_before(status, j) {
+          let alone = fn(r2 : StationGot) -> Unit {
+            match r2 {
+              StationGot::Answered(s2, _) if s2 >= 200 && s2 < 300 => {
+                self.archive_changed(canon)
+                self.reply_later(protocol::CoreEvent::Ok(c.id, sd_done_json(c.deleted), None))
+              }
+              StationGot::Answered(s2, j2) => self.reply_later(protocol::CoreEvent::Err(c.id, station_http_error(self.lang, s2, base_codec::json_stringify(j2).to_bytes(), origin=self.cloud_origin)))
+              StationGot::NotAnswered(_) => self.reply_later(protocol::CoreEvent::Err(c.id, self.sd_offline(c.station)))
+            }
+          }
+          if !self.station_send_k(c.station, "DELETE", "/sessions/" + encode_uri_component(c.key), base_codec::json_null(), "session-delete", alone, on_drop=fn() { self.reply_later(protocol::CoreEvent::Err(c.id, self.auth_stale_err())) }, bare=true) {
+            self.reply_later(protocol::CoreEvent::Err(c.id, self.sd_offline(c.station)))
+          }
+          return
+        }
+        if c.deleted == 0 && !c.kept_by_preview {
+          self.reply_later(protocol::CoreEvent::Err(c.id, station_http_error(self.lang, status, base_codec::json_stringify(j).to_bytes(), origin=self.cloud_origin)))
+          return
+        }
+        c.left += c.own.length()
+        self.sd_cascade_done(c, true)
+      }
+      StationGot::NotAnswered(_) => {
+        if c.deleted == 0 && !c.kept_by_preview {
+          self.reply_later(protocol::CoreEvent::Err(c.id, self.sd_offline(c.station)))
+          return
+        }
+        c.left += c.own.length()
+        self.sd_cascade_done(c, true)
+      }
+    }
+  }
+  if !self.station_send_k(c.station, "POST", "/sessions/delete", body, "session-delete", got, on_drop=fn() { self.reply_later(protocol::CoreEvent::Err(c.id, self.auth_stale_err())) }) {
+    got(StationGot::NotAnswered("offline"))
+  }
+}
+
+fn ClientCore::sd_offline(self : ClientCore, st : String) -> protocol::CoreError {
+  protocol::CoreError::{ code: "offline", message: i18n::tr(self.lang, "core-views.station.offline", [("name", self.station_display_name(st))]) }
+}
+
+fn sd_done_json(deleted : Int) -> base_codec::Json {
+  base_codec::json_obj([("deleted", base_codec::json_int(deleted)), ("rootKept", base_codec::json_bool(false))])
+}
+
+/// The cascade answered: done, or the chat kept and why (`cascade_kept`).
+fn ClientCore::sd_cascade_done(self : ClientCore, c : SdCascade, root_kept : Bool) -> Unit {
+  if root_kept {
+    let msg = if c.left > 0 {
+      i18n::tr(self.lang, "core-misc.sessionDelete.kept", [("deleted", c.deleted.to_string()), ("left", c.left.to_string())])
+    } else {
+      i18n::tr(self.lang, "core-misc.sessionDelete.keptPreview", [("deleted", c.deleted.to_string())])
+    }
+    self.reply_later(protocol::CoreEvent::Err(c.id, protocol::CoreError::{
+      code: "cascade_kept",
+      message: msg,
+    }))
+    return
+  }
+  self.reply_later(protocol::CoreEvent::Ok(c.id, sd_done_json(c.deleted), None))
+}

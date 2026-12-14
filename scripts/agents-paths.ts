@@ -23,14 +23,12 @@ for (const file of tracked) {
 
 const AGENTS_MOST = 16_384;
 const OVER: Record<string, number> = {
-  ".github/AGENTS.md": 17_383,
-  "pion/station/AGENTS.md": 26_741,
-  "pion/station-host/host_mesh/AGENTS.md": 16_392,
-  "pion/station-main/AGENTS.md": 18_452,
-  "station/src/agents/AGENTS.md": 19_664,
-  "station/src/move/AGENTS.md": 17_133,
-  "station/src/replica/AGENTS.md": 20_019,
-  "station/src/sessions/AGENTS.md": 18_868,
+  "pion/station/AGENTS.md": 26_181,
+  "pion/station-main/AGENTS.md": 18_422,
+  "station/src/agents/AGENTS.md": 19_752,
+  "station/src/move/AGENTS.md": 17_033,
+  "station/src/replica/AGENTS.md": 18_947,
+  "station/src/sessions/AGENTS.md": 18_862,
 };
 
 const PATH = /^[\w.@+-]+(\/[\w.@+-]+)*\/?$/;

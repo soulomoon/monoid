@@ -1,0 +1,120 @@
+// The pool browser capability is issued by the sessions actor and used only on status.sock.
+import "base_codec"
+import "host_connects"
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+import "http"
+import "http1"
+import "net"
+import "station_devices"
+
+pub struct PoolBrowserAccess {
+  pub page : host_connects::LoginPageAsk
+  pub open : Option[host_connects::PoolBrowserHandle]
+}
+
+fn ProfileLogins::pool_browser_available(self : ProfileLogins) -> Bool {
+  match self.connects { Some(connects) => connects.user_screens.available; None => false }
+}
+
+fn ProfileLogins::pool_browser_access(self : ProfileLogins, q : host_upkeep::ShareEventQueue, id : String, left : Int64, opening : Bool) -> Result[PoolBrowserAccess,host_http::Reply] {
+  let (gen,pool) = q.pool_role_state()
+  if !pool || gen != left { return Err(pool_refused(409,host_upkeep::POOL_NOT_POOL,None)) }
+  let not_waiting = pool_refused(409,"the pool login is not waiting for browser sign-in",None)
+  let e = match self.pool_login { Some(e) if e.id == id && e.ended.is_none() => e; _ => return Err(not_waiting) }
+  let p = match self.pending.get(e.key) {
+    Some(p) if p.event_id == e.run && p.workspace == "" && !pool_login_terminal(p.state) => p
+    _ => return Err(not_waiting)
+  }
+  if opening && p.state != "needs_code" && p.state != "needs_approval" { return Err(not_waiting) }
+  if !self.pool_browser_available() { return Err(pool_refused(409,"the station browser is unavailable",None)) }
+  let browser = p.page.pool_browser()
+  if !opening && browser.is_none() { return Err(pool_refused(409,"open the pool login browser first",None)) }
+  let url = if opening { profile_opened_url(p,true) } else { "" }
+  if opening && url == "" && browser.is_none() { return Err(pool_refused(409,"could not open the sign-in browser",None)) }
+  let port = match station_devices::loopback_of(url) { Some(o) => Some(o.port); None => host_connects::pool_direct_callback_port(url) }
+  p.page.arm_url_wake(1)
+  let page = host_connects::LoginPageAsk::{id:"pool:"+p.id,generation:p.event_id,workspace:"",home:p.home,url,life:p.page,pool:true,pool_port:port}
+  Ok(PoolBrowserAccess::{page,open:browser})
+}
+
+fn pool_browser_ask(box : host_runtime::Mailbox[Request], id : String, left : Int64, opening : Bool) -> Result[PoolBrowserAccess,host_http::Reply] {
+  let answer : Channel[Result[PoolBrowserAccess,host_http::Reply]] = Channel::new(1)
+  if box.try_send(Request::PoolBrowserAccess(id,left,opening,answer)) {
+    wake()
+    if let Ok(Some(access)) = answer.recv_timeout(5000L) { return access }
+  }
+  Err(pool_refused(503,"the station is busy or stopping",None))
+}
+
+fn pool_send_open(w : World, fd : Int, id : String, access : PoolBrowserAccess, connects : host_connects::ConnectsHandle, still_pool : () -> Bool) -> Unit {
+  if !still_pool() {
+    host_connects::write_drive_watch_error_fd(w,fd,pool_refused(409,host_upkeep::POOL_NOT_POOL,None))
+    return
+  }
+  let browser = match access.open {
+    Some(browser) => Some(browser)
+    None => {
+      if connects.open_login_page(access.page).is_err() {
+        host_connects::write_drive_watch_error_fd(w,fd,pool_refused(409,"could not open the sign-in browser",None))
+        return
+      }
+      access.page.life.pool_browser()
+    }
+  }
+  if !still_pool() {
+    access.page.life.end_pool_browser("not_pool")
+    host_connects::write_drive_watch_error_fd(w,fd,pool_refused(409,host_upkeep::POOL_NOT_POOL,None))
+    return
+  }
+  if let Some(b) = browser {
+    if b.is_open() {
+      if let Ok(Obj(items)) = base_codec::json_parse(b.summary()) {
+        let body = [("ok",base_codec::json_bool(true)),("id",base_codec::json_str(id)),("browser_open",base_codec::json_bool(true))]
+        for item in items { body.push(item) }
+        let text = base_codec::json_stringify(base_codec::json_obj(body))
+        let _ = tcp_write(w,fd,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "+text.length().to_string()+"\r\n\r\n"+text)
+        return
+      }
+    }
+  }
+  host_connects::write_drive_watch_error_fd(w,fd,pool_refused(409,"the sign-in browser closed",None))
+}
+
+fn pool_browser_route(req : host_http::Request, box : host_runtime::Mailbox[Request], share : host_upkeep::ShareHandle, connects : host_connects::ConnectsHandle, opening : Bool) -> host_http::HijackDecision {
+  let (left,pool) = share.pool_role_state()
+  if !pool { return host_http::HijackDecision::Reject(pool_refused(409,host_upkeep::POOL_NOT_POOL,None)) }
+  if !opening {
+    let connection = http::ascii_lower(req.head.header("connection").unwrap_or("")).split(",")
+    let upgrade = http::ascii_lower(req.head.header("upgrade").unwrap_or(""))
+    let mut token = false
+    for field in connection { if field.trim() == "upgrade" { token = true } }
+    if !(req.head.version is http1::Version::Http11) || upgrade != host_connects::POOL_BROWSER_UPGRADE || !token {
+      return host_http::HijackDecision::Reject(pool_refused(400,"a pool browser stream needs an HTTP upgrade",None))
+    }
+  }
+  let id = http::url_decode(req.path.split("/")[4].replace("+","%2B"))
+  host_http::HijackDecision::Accept(fn(w : World, fd : Int, initial : Bytes, stop : host_runtime::CancelToken) -> Unit {
+    let still_pool = fn() -> Bool {
+      let (gen,pool) = share.pool_role_state()
+      pool && gen == left && !host_runtime::cancelled(stop)
+    }
+    match pool_browser_ask(box,id,left,opening) {
+      Err(rep) => host_connects::write_drive_watch_error_fd(w,fd,rep)
+      Ok(access) => {
+        if opening { pool_send_open(w,fd,id,access,connects,still_pool) }
+        else if let Some(browser) = access.open { browser.serve(w,fd,initial,stop,still_pool) }
+      }
+    }
+  })
+}
+
+pub fn register_pool_browser(routes : host_http::Routes, box : host_runtime::Mailbox[Request], share : host_upkeep::ShareHandle, connects : host_connects::ConnectsHandle) -> Unit {
+  routes.pattern("POST","/v1/pool/logins/:id/browser",host_http::Route::Hijack(fn(req : host_http::Request) -> host_http::HijackDecision {
+    pool_browser_route(req,box,share,connects,true)
+  }))
+  routes.pattern("GET","/v1/pool/logins/:id/browser/stream",host_http::Route::Hijack(fn(req : host_http::Request) -> host_http::HijackDecision {
+    pool_browser_route(req,box,share,connects,false)
+  }))
+}

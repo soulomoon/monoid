@@ -64,9 +64,10 @@ import { FileSource } from "../file-source.ts";
 import { HostError } from "../error.ts";
 import type { CloseReason, Iroh, IrohAddr, IrohConnection, IrohEndpoint, IrohPath, IrohStats, IrohStream } from "../iroh.ts";
 import { createAccessCache } from "../iroh-access.ts";
-import { SOCKET_PING, SOCKET_PING_MS, type DbRange, type DuplexSocket, type Host, type HttpRequest, type HttpResponse, type LoopbackRequest, type Pull, type Sql, type SqlRow, type SqlValue, type StreamResponse, type TcpConnection, type SqlError, type Unzstd, sqlError } from "../host.ts";
+import { SOCKET_PING, SOCKET_PING_MS, type DbRange, type DuplexSocket, type Host, type HttpRequest, type HttpResponse, type LoopbackRequest, type Pull, type Sql, type SqlRow, type SqlValue, type StreamResponse, type TcpConnection, type SqlError, type Unzstd, sqlError, type SqlBudget, type SqlPreempted, type SqlWithin, type SqlMeterTable, type SqlTurnTop, SqlOutOfBudget } from "../host.ts";
 import type { ClientId, CoreMessage } from "../protocol.ts";
 import { t } from "../i18n.ts";
+import { sqlTimed } from "../spent.ts";
 import { service } from "../trace.ts";
 import { laterSleep } from "../runtime.ts";
 
@@ -138,8 +139,11 @@ export class Bridge {
 
   sync(op: string, json: unknown): unknown {
     const out = this.native.callSync(op, JSON.stringify(json ?? {}));
-    const parsed = JSON.parse(out) as { error?: string; value?: unknown };
+    const parsed = JSON.parse(out) as { error?: string; value?: unknown; preempted?: SqlPreempted; refused?: string };
     if (typeof parsed.error === "string") throw new HostError(parsed.error);
+    // (only a call that gave a budget, or one inside a step that ran out: sql.rs `SqlFail`)
+    if (parsed.preempted !== undefined) throw new SqlOutOfBudget(parsed.preempted);
+    if (typeof parsed.refused === "string") throw new SqlRefused(parsed.refused);
     return parsed.value;
   }
 
@@ -248,9 +252,27 @@ export class BridgeHost implements Host {
     return null;
   }
 
-  /// The shell's signature check (`crypto.verify`: libcrux), until it says it has none.
+  /// The shell's signature check (`crypto.verify`: libcrux, `crypto.mldsa87Verify`: FIPS 204), until it says it has none.
   #verifies = true;
-  verify(alg: "Ed25519" | "ES256" | "ES256-der", key: Uint8Array, signature: Uint8Array, message: Uint8Array): boolean | null {
+  #verifiesMlDsa87 = true;
+  verify(alg: "Ed25519" | "ES256" | "ES256-der" | "ML-DSA-87", key: Uint8Array, signature: Uint8Array, message: Uint8Array): boolean | null {
+    if (alg === "ML-DSA-87") {
+      if (!this.#verifiesMlDsa87) return null;
+      try {
+        const out = this.#bridge.sync("crypto.mldsa87Verify", {
+          publicKey: hex(key),
+          signature: hex(signature),
+          message: hex(message),
+        });
+        if (typeof out === "object" && out !== null && typeof (out as { ok?: unknown }).ok === "boolean") {
+          return (out as { ok: boolean }).ok;
+        }
+      } catch {
+        // A shell from before crypto.mldsa87Verify: fall back to @noble/post-quantum.
+      }
+      this.#verifiesMlDsa87 = false;
+      return null;
+    }
     if (!this.#verifies) return null;
     try {
       const out = this.#bridge.sync("crypto.verify", { alg, key: hex(key), signature: hex(signature), message: hex(message) });
@@ -522,16 +544,16 @@ export class BridgeHost implements Host {
     return Effect.asVoid(this.#bridge.call("secure.delete", { key }));
   }
   /// A host from before `secure.past` (and every one but Apple's, whose Keychain items were named by a home that moves)
-  /// fails it: none.
+  /// answers `unsupported`: none. Any other failure is passed on, not taken as none.
   securePast(key: string): Effect.Effect<Uint8Array[], HostError> {
-    return Effect.orElseSucceed(
+    return Effect.catch(
       Effect.map(this.#bridge.call("secure.past", { key }), (a) => {
         const sizes = ((a.json as J)?.sizes ?? []) as number[];
         const bytes = a.bytes ?? new Uint8Array(0);
         let at = 0;
         return sizes.map((n) => bytes.slice(at, (at += n)));
       }),
-      () => [],
+      (e) => (e.message === "unsupported" ? Effect.succeed([]) : Effect.fail(e)),
     );
   }
   secureAsk(reason: string): Effect.Effect<void, HostError> {
@@ -549,6 +571,37 @@ export class BridgeHost implements Host {
         return [k, v] as [string, Uint8Array];
       });
     });
+  }
+
+  /// The shell sees the app's messages wait while SQLite runs: a budget that gives way does (host-of.ts `sqlYields`).
+  readonly sqlYields = true;
+
+  sqlMeter(take = false): SqlMeterTable | null {
+    try {
+      return this.#bridge.sync("sql.meter", { take }) as SqlMeterTable;
+    } catch {
+      return null;
+    }
+  }
+
+  sqlTotal(): { calls: number; us: number } | null {
+    try {
+      return this.#bridge.sync("sql.total", {}) as { calls: number; us: number };
+    } catch {
+      return null;
+    }
+  }
+
+  sqlTurn(ms: number): SqlTurnTop | null {
+    try {
+      return this.#bridge.sync("sql.turn", { ms }) as SqlTurnTop;
+    } catch {
+      return null;
+    }
+  }
+
+  sqlStrict(steps: number): void {
+    this.#bridge.sync("sql.meter", { strict: steps });
   }
 
   openDb(name: string): Effect.Effect<Sql, HostError | SqlError> {
@@ -587,8 +640,29 @@ export class BridgeHost implements Host {
   }
 }
 
+/// A budget the shell would not run (`refused`): it would have rolled back a transaction another opened.
+class SqlRefused extends Error {
+  readonly why: string;
+  constructor(why: string) {
+    super(`refused: ${why}`);
+    this.why = why;
+  }
+}
+
+/// A call under a budget, as `Sql`'s `*Within` say how it ended.
+function within<T>(run: () => T): SqlWithin<T> {
+  try {
+    return { done: run() };
+  } catch (e) {
+    if (e instanceof SqlOutOfBudget) return { preempted: e.preempted };
+    if (e instanceof SqlRefused) return { refused: e.why };
+    throw e;
+  }
+}
+
 /// An account's database in the shell (SQLite, its statements prepared once there and kept), asked synchronously.
 export class BridgeSql implements Sql {
+  entryGeneration = 0;
   readonly #bridge: Bridge;
   readonly #id: number;
   #closed = false;
@@ -600,17 +674,47 @@ export class BridgeSql implements Sql {
 
   #ask(op: string, json: unknown): unknown {
     try {
-      return this.#bridge.sync(op, json);
+      // (a statement counted, a write apart: opening, a step's ends and closing are none)
+      const write = op === "sql.run" || op === "sql.exec";
+      return write || op === "sql.all" ? sqlTimed(() => this.#bridge.sync(op, json), write) : this.#bridge.sync(op, json);
     } catch (e) {
+      // (a statement out of its budget and one refused pass as they are: `within` and the step tell them apart)
+      if (e instanceof SqlOutOfBudget || e instanceof SqlRefused) throw e;
       throw sqlError(e);
     }
   }
 
+  allWithin(budget: SqlBudget, sql: string, params: readonly SqlValue[] = []): SqlWithin<SqlRow[]> {
+    return within(() => this.#ask("sql.all", { id: this.#id, sql, params, budget }) as SqlRow[]);
+  }
+
+  runWithin(budget: SqlBudget, sql: string, params: readonly SqlValue[] = []): SqlWithin<number> {
+    if (/\bentry\b/i.test(sql)) this.entryGeneration++;
+    return within(() => this.#ask("sql.run", { id: this.#id, sql, params, budget }) as number);
+  }
+
+  step<T>(budget: SqlBudget, fn: () => T): SqlWithin<T> {
+    const begun = within(() => this.#ask("sql.begin", { id: this.#id, budget }));
+    if (!("done" in begun)) return begun as SqlWithin<T>;
+    let out: { ok: T } | { err: unknown };
+    try {
+      out = { ok: fn() };
+    } catch (e) {
+      out = { err: e };
+    }
+    const end = this.#ask("sql.end", { id: this.#id, commit: "ok" in out }) as { preempted?: SqlPreempted } | null;
+    if (end?.preempted !== undefined) return { preempted: end.preempted };
+    if ("err" in out) throw out.err;
+    return { done: out.ok };
+  }
+
   exec(sql: string): void {
+    if (/\bentry\b/i.test(sql)) this.entryGeneration++;
     this.#ask("sql.exec", { id: this.#id, sql });
   }
 
   run(sql: string, params: readonly SqlValue[] = []): number {
+    if (/\bentry\b/i.test(sql)) this.entryGeneration++;
     return this.#ask("sql.run", { id: this.#id, sql, params }) as number;
   }
 

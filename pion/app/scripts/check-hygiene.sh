@@ -110,4 +110,206 @@ if grep -rn 'extern "C"' "$ROOT/pion/app/packages/sfreplay/src/platform_wasm.pio
   exit 1
 fi
 
-echo "OK: check-hygiene.sh passed all 6 static hygiene gates"
+# Verify kept_styles wrappers and test rosters across the 5 app packages:
+# 1. Every production fn calling css_kept(...) or style_kept(...) is listed in kept_styles_wbtest_test.pion (no missing, extra, duplicate, or unsorted entries).
+# 2. Every style_kept("<key>", ...) passes a string literal key strictly equal to its enclosing function name.
+python3 - "$ROOT" <<'PY'
+import glob
+import os
+import re
+import sys
+
+root = sys.argv[1]
+pkgs = ["settings", "sfapp", "sfbase", "sfdesk", "sfpages"]
+
+def tokenize_pion(text: str):
+    """Lightweight Pion tokenizer skipping // comments, #| / $| multiline strings, and quoted literals."""
+    tokens = []
+    n = len(text)
+    i = 0
+    lineno = 1
+    at_line_start = True
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            lineno += 1
+            i += 1
+            at_line_start = True
+            continue
+        if ch in " \t\r":
+            i += 1
+            continue
+        # Multiline raw/interpolated string lines (#|... or $|...)
+        if at_line_start and ch in "#$" and i + 1 < n and text[i + 1] == "|":
+            end = text.find("\n", i)
+            if end == -1:
+                end = n
+            tokens.append(("RAW_STR", text[i + 2:end], lineno))
+            i = end
+            at_line_start = False
+            continue
+        at_line_start = False
+        # Line comment
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            end = text.find("\n", i)
+            i = n if end == -1 else end
+            continue
+        # String literal
+        if ch == '"':
+            start_line = lineno
+            i += 1
+            buf = []
+            interp = False
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    if i + 1 < n:
+                        nxt = text[i + 1]
+                        if nxt == "{":
+                            interp = True
+                        buf.append(c)
+                        buf.append(nxt)
+                        i += 2
+                        continue
+                if c == '"':
+                    i += 1
+                    break
+                if c == "\n":
+                    lineno += 1
+                buf.append(c)
+                i += 1
+            tokens.append(("STR_INTERP" if interp else "STR", "".join(buf), start_line))
+            continue
+        # Char literal
+        if ch == "'":
+            start_line = lineno
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "'":
+                    i += 1
+                    break
+                if c == "\n":
+                    lineno += 1
+                i += 1
+            tokens.append(("CHAR", "", start_line))
+            continue
+        # Identifier
+        if ch.isalpha() or ch == "_":
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            tokens.append(("ID", text[i:j], lineno))
+            i = j
+            continue
+        # Double colon
+        if ch == ":" and i + 1 < n and text[i + 1] == ":":
+            tokens.append(("SYM", "::", lineno))
+            i += 2
+            continue
+        tokens.append(("SYM", ch, lineno))
+        i += 1
+    return tokens
+
+errors = []
+
+for pkg in pkgs:
+    src_dir = os.path.join(root, "pion", "app", "packages", pkg, "src")
+    if not os.path.isdir(src_dir):
+        errors.append(f"{pkg}: missing src directory {src_dir}")
+        continue
+
+    prod_fns = set()
+    for path in sorted(glob.glob(os.path.join(src_dir, "*.pion"))):
+        base = os.path.basename(path)
+        if base.endswith("_test.pion"):
+            continue
+        rel = os.path.relpath(path, root)
+        with open(path, "r", encoding="utf-8") as f:
+            toks = tokenize_pion(f.read())
+        cur_fn = None
+        brace_depth = 0
+        ntoks = len(toks)
+        idx = 0
+        while idx < ntoks:
+            kind, val, lineno = toks[idx]
+            if kind == "SYM":
+                if val == "{":
+                    brace_depth += 1
+                elif val == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                    if brace_depth == 0:
+                        cur_fn = None
+            elif kind == "ID":
+                if brace_depth == 0 and val == "fn" and idx + 1 < ntoks and toks[idx + 1][0] == "ID":
+                    cur_fn = toks[idx + 1][1]
+                elif val in ("css_kept", "style_kept") and idx + 1 < ntoks and toks[idx + 1][:2] == ("SYM", "("):
+                    prev = toks[idx - 1][:2] if idx > 0 else (None, None)
+                    if prev not in (("ID", "fn"), ("SYM", "::"), ("SYM", ".")):
+                        if not (base == "kept_styles.pion" and cur_fn in ("css_kept", "style_kept")):
+                            if cur_fn is None:
+                                errors.append(f"{rel}:{lineno}: {val}() called outside a top-level named function")
+                            else:
+                                prod_fns.add(cur_fn)
+                                if val == "style_kept":
+                                    if (
+                                        idx + 3 < ntoks
+                                        and toks[idx + 2][0] == "STR"
+                                        and toks[idx + 3][:2] == ("SYM", ",")
+                                    ):
+                                        key = toks[idx + 2][1]
+                                        if key != cur_fn:
+                                            errors.append(
+                                                f"{rel}:{lineno}: style_kept key {key!r} does not match enclosing fn {cur_fn!r}"
+                                            )
+                                    else:
+                                        errors.append(
+                                            f"{rel}:{lineno}: style_kept() in fn {cur_fn} must pass a string literal key equal to {cur_fn!r}"
+                                        )
+            idx += 1
+
+    wbtest = os.path.join(src_dir, "kept_styles_wbtest_test.pion")
+    if not os.path.isfile(wbtest):
+        errors.append(f"{pkg}: missing {os.path.relpath(wbtest, root)}")
+        continue
+    rel_test = os.path.relpath(wbtest, root)
+    with open(wbtest, "r", encoding="utf-8") as f:
+        text = f.read()
+    m_arr = re.search(r"let\s+kept_styles\s*:\s*Array\[\(\)\s*->\s*ui::Style\]\s*=\s*\[(.*?)\]", text, re.S)
+    if not m_arr:
+        errors.append(f"{rel_test}: could not find `let kept_styles : Array[() -> ui::Style] = [...]`")
+        continue
+    test_list = [val for kind, val, _ in tokenize_pion(m_arr.group(1)) if kind == "ID"]
+    seen = set()
+    dups = []
+    for name in test_list:
+        if name in seen:
+            dups.append(name)
+        seen.add(name)
+    if dups:
+        errors.append(f"{rel_test}: duplicate entries in kept_styles: {', '.join(sorted(set(dups)))}")
+    missing = sorted(prod_fns - seen)
+    if missing:
+        errors.append(f"{rel_test}: missing kept_styles entries ({len(missing)}): {', '.join(missing)}")
+    extra = sorted(seen - prod_fns)
+    if extra:
+        errors.append(f"{rel_test}: extra kept_styles entries not calling css_kept/style_kept ({len(extra)}): {', '.join(extra)}")
+    if test_list != sorted(test_list):
+        for prev, cur in zip(test_list, test_list[1:]):
+            if prev > cur:
+                errors.append(f"{rel_test}: kept_styles must stay sorted by name ({prev} appears before {cur})")
+                break
+
+if errors:
+    for e in errors:
+        print(f"::error::kept_styles hygiene: {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+python3 "$ROOT/pion/app/scripts/check-window-globals.py" --self-test
+python3 "$ROOT/pion/app/scripts/check-window-globals.py" "$ROOT"
+
+echo "OK: check-hygiene.sh passed all 8 static hygiene gates"

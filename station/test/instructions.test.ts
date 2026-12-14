@@ -87,6 +87,17 @@ test("a session is opened with what the deployment adds to its instructions", as
   assert.equal(site, `${without}\n\nThis machine is a Monoid Machine.`);
 });
 
+test("openOptions passes an approved model explicitly for an allowlist", async () => {
+  const { openOptions } = await import("../src/sessions/actor.ts");
+  const id = "openai/gpt-oss-120b";
+  const row = { key: "k", workspace: "/w/s/workspace", token: "t", cwd: "/w/project", runtime: "claude" };
+  const deps = { mcpUrl: () => "http://127.0.0.1:1/mcp", reposDir: () => "/w/repos", memoryPath: () => "/w/agent/MEMORY.md" };
+  const profile = { id: "router", home: "/h", modelPolicy: "allowlist", model: id, spelling: (model: string) => model === id ? id : null };
+  assert.equal((await openOptions(row, profile, deps, "")).model, id);
+  await assert.rejects(openOptions({ ...row, model: "groq/gpt-oss-120b" }, profile, deps, ""));
+  await assert.rejects(openOptions(row, { ...profile, model: undefined }, deps, ""), /enable a model/);
+});
+
 test("the fixed prompts", () => {
   for (const name of ["NUDGE", "RESUME_AFTER_RESTART", "GO_ON_AFTER_AUTH", "GO_ON_AFTER_SPENT", "GO_ON_AFTER_STALL"] as const) assert.ok(ts[name].length > 20, name);
   assert.ok(ts.waitOver(90).includes("(90 seconds)"));
@@ -500,9 +511,9 @@ test("sessionInstructions Comma memory overlay matches Pion station_drivers byte
   const { createHash } = await import("node:crypto");
   const hostMem = "HOST_RULE\n\n<station-memory station=\"gt1\" path=\"/mem/skills/machines/gt1.md\">\nSTATION_FACT\n</station-memory>";
   const cases: readonly [string, ts.CommaMemory | null, number, string][] = [
-    ["comma-nonempty", { mode: "comma", content: "Comma Router fact" }, 7903, "d8807e5dbd3b9c01644f963c4788b20eb26702753a4134f647543b4ca97ddc57"],
-    ["comma-empty", { mode: "comma", content: "" }, 7853, "d4884630b3bc85c9b6e79594ff580af23048abad0e5ba1bfc26bcb9303554c1b"],
-    ["normal", null, 9858, "ea1427b72622892f238ef0d327f0926a3eb3bf4c2d9027987c5df5a554c317dd"],
+    ["comma-nonempty", { mode: "comma", content: "Comma Router fact" }, 8088, "4d7f3e00eadecac7b948413d8a318c144b18350826af4aa6384e27815f651e58"],
+    ["comma-empty", { mode: "comma", content: "" }, 8038, "0945b9b293d648435a0e018f171c5b1f4e7e7f986f6a4b421eedc2f5e89b2b51"],
+    ["normal", null, 10043, "3fc523c012a29c5b18cd04db607ace33f3331ddc7bfe362198e1c7e1ee70e9ed"],
   ];
   for (const [label, cm, expectedBytes, expectedSha] of cases) {
     const out = ts.sessionInstructions("/ws/3", null, "/repos", "/mem/MEMORY.md", hostMem, "Site note.", "gt1", true, true, "alice@example.com", cm);

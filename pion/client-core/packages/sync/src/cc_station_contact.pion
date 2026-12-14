@@ -20,6 +20,7 @@ struct ContactDue {
 struct StationContact {
   db : sql::Sql
   address : String
+  last_seen_kept : Map[String, Option[Double]]
   mut active : Bool
   mut last : Option[Int64]
   mut queued : Option[Int64]
@@ -42,19 +43,26 @@ fn StationContact::queue(self : StationContact, now : Int64, later : (() -> Unit
   self.cancel_due()
   let loss = self.db.soon_rollback_count()
   match self.last {
-    Some(at) if self.active && (self.queued != Some(at) || self.written_under != loss) =>
-    match self.db.run_soon(store::sql_station_doc_put(), [
-      base_codec::json_str(self.address),
-      base_codec::json_str(CONTACT_DOC),
-      base_codec::json_str(at.to_string()),
-      base_codec::json_int64(now),
-    ], later) {
-      sql::SqlResult::Ok(_) => {
-        self.queued = Some(at)
-        self.written_ms = Some(now)
-        self.written_under = loss
+    Some(at) if self.active && (self.queued != Some(at) || self.written_under != loss) => {
+      let before_gen = self.db.table_generation("station")
+      match self.db.run_soon(store::sql_station_doc_put(), [
+        base_codec::json_str(self.address),
+        base_codec::json_str(CONTACT_DOC),
+        base_codec::json_str(at.to_string()),
+        base_codec::json_int64(now),
+      ], later, deadline_ms=Some(self.db.shell.rt.now() + CONTACT_SOON_MS.to_int64())) {
+        sql::SqlResult::Ok(_) => {
+          self.last_seen_kept.remove(self.address)
+          store::station_brief_cache_preserved(self.db, before_gen)
+          store::station_usage_cache_preserved(self.db, before_gen)
+          store::station_last_seen_cache_preserved(self.db, before_gen)
+          store::station_overview_row_preserved(self.db, before_gen)
+          self.queued = Some(at)
+          self.written_ms = Some(now)
+          self.written_under = loss
+        }
+        sql::SqlResult::Err(_) => ()
       }
-      sql::SqlResult::Err(_) => ()
     }
     _ => ()
   }
@@ -119,6 +127,7 @@ fn ClientCore::station_contact(self : ClientCore, st : String) -> StationContact
       let contact = StationContact::{
         db: self.db,
         address: st,
+        last_seen_kept: self.overview_cache.station_rows.last_seen_kept,
         active: true,
         last: None,
         queued: kept,
@@ -178,6 +187,9 @@ pub fn ClientCore::with_station_contact(
           }
           _ => ()
         }
+        // (what the core's thread is told now, by its route alone: `core_runtime`'s steps)
+        let keys = client_trace_query_keys(path)
+        self.client_reports.answering = method + " " + client_trace_route(path) + (if keys.length() > 0 { "?" + keys } else { "" })
         k(answer)
       })
     },
@@ -186,6 +198,7 @@ pub fn ClientCore::with_station_contact(
 }
 
 fn ClientCore::drop_station_contact(self : ClientCore, st : String) -> Unit {
+  self.overview_cache.station_rows.last_seen_kept.remove(st)
   match self.station_contacts.get(st) {
     Some(contact) => {
       contact.active = false
@@ -195,6 +208,12 @@ fn ClientCore::drop_station_contact(self : ClientCore, st : String) -> Unit {
     }
     None => ()
   }
+}
+
+/// Record a station contact now and flush the delayed contact write (used by scale-gate harness).
+pub fn ClientCore::note_station_contact_now(self : ClientCore, st : String) -> Unit {
+  self.station_contact(st).heard(self.choose_now(), self.rt, self.station_contact_due)
+  let _ = self.db.flush_soon()
 }
 
 fn ClientCore::forget_station_contact(self : ClientCore, st : String) -> Unit {
@@ -210,6 +229,7 @@ fn ClientCore::forget_station_contact(self : ClientCore, st : String) -> Unit {
 fn ClientCore::close_station_contacts(self : ClientCore) -> Unit {
   self.pause_station_contacts()
   self.station_contacts.clear()
+  self.overview_cache.station_rows.last_seen_kept.clear()
 }
 
 fn ClientCore::station_last_seen(self : ClientCore, st : String) -> Option[Double] {
@@ -221,7 +241,43 @@ fn ClientCore::station_last_seen(self : ClientCore, st : String) -> Option[Doubl
     }
     None => ()
   }
-  present::pt_u64(Some(self.read_kept_station_memory(st, "lastSeen")))
+  let memo = self.overview_cache.station_rows
+  let trusted = workspace_db_trusted(self.db)
+  let st_gen = store::station_last_seen_gen_sync(self.db)
+  if !trusted {
+    if memo.last_seen_kept.length() > 0 {
+      memo.last_seen_kept.clear()
+    }
+    memo.last_seen_db_id = -1
+    memo.last_seen_gen = -1L
+  } else {
+    if memo.last_seen_db_id != self.db.id || memo.last_seen_gen != st_gen {
+      memo.last_seen_kept.clear()
+      memo.last_seen_db_id = self.db.id
+      memo.last_seen_gen = st_gen
+    }
+    match memo.last_seen_kept.get(st) {
+      Some(cached) => return cached
+      None => ()
+    }
+  }
+  match store::get_station_doc(self.db, st, kind="memory\nlastSeen") {
+    sql::SqlResult::Ok(opt_row) => {
+      let seen = match opt_row {
+        Some(row) =>
+        match base_codec::json_parse(row.json) {
+          base_codec::JsonParseResult::Ok(value) => present::pt_u64(Some(value))
+          _ => None
+        }
+        None => None
+      }
+      if trusted && memo.last_seen_db_id == self.db.id && memo.last_seen_gen == store::station_last_seen_gen_sync(self.db) {
+        memo.last_seen_kept.set(st, seen)
+      }
+      seen
+    }
+    sql::SqlResult::Err(_) => None
+  }
 }
 
 fn ClientCore::station_last_seen_with_cloud(self : ClientCore, st : String, cloud : Option[base_codec::Json]) -> Option[Double] {
@@ -255,4 +311,11 @@ fn ClientCore::resume_station_contacts(self : ClientCore) -> Unit {
       None => ()
     }
   }
+}
+
+/// The route of the station request whose answer was told last since asked, let go of as it is taken ("" none).
+pub fn ClientCore::take_answering(self : ClientCore) -> String {
+  let a = self.client_reports.answering
+  self.client_reports.answering = ""
+  a
 }

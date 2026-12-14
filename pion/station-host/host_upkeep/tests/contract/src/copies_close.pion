@@ -1,0 +1,231 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_mesh"
+import "host_upkeep"
+import "js_json"
+import "station_replica"
+import "station_store"
+import "station_sys"
+import "host_runtime"
+
+fn copies_close_delete(w : World, root : String, reserved : Bool) -> Unit {
+  let key = "chat:delete-before-close"
+  let data = root + (if reserved { "/copies-close-reserved" } else { "/copies-close-queued" })
+  let workspace = data + "/sessions/" + key + "/workspace"
+  let uploads = workspace + "/uploads"
+  debug_assert(station_sys::mkdir_p(uploads), "mkdir uploads")
+  let attachment = uploads + "/private.txt"
+  debug_assert(station_sys::write_file_atomic(attachment, "private attachment".to_bytes()), "seed attachment")
+  let store = match station_store::Store::open(data + "/stillfail.db") {
+    Ok(st) => st
+    Err(e) => panic(e.message)
+  }
+  let tid = cl_insert_chat(store.db, data, key, 3)
+  let files = base_codec::json_arr([base_codec::json_obj([
+    ("name", base_codec::json_str("private.txt")),
+    ("path", base_codec::json_str(attachment)),
+  ])])
+  debug_assert(store.db.run("UPDATE entries SET attachments=?1 WHERE thread=?2 AND n=1", [
+    base_codec::json_str(base_codec::json_stringify(files)), base_codec::json_int64(tid),
+  ]).is_ok(), "attach private file to entry")
+
+  let plane = host_mesh::PlaneInbox::new()
+  let exports : host_runtime::BoundedChan[host_upkeep::ExportAsk] = host_runtime::BoundedChan::new(16)
+  let first_head : Channel[String] = Channel::new(1)
+  let mut head_path = ""
+  let mut drain_ok = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while let Some(m) = plane.input.recv() {
+        if m is host_mesh::PlaneMessage::Rosters(reply) {
+          reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, []), None)))
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      let exp = match builders_replica::Exporter::new(
+        builders_core::ShellClient::new(), "/", data + "/stillfail.db", data + "/replica", data, CL_ORIGIN,
+        fn() -> Double { 1000.0 },
+      ) { Ok(e) => e; Err(e) => panic(e) }
+      let mut first = true
+      while let Some(ask) = exports.recv() {
+        if cl_is_pass(ask.line) {
+          let req = match js_json::parse(ask.line) { Ok(v) => v; Err(e) => panic(e) }
+          match exp.pass(cl_jget(req, "told").unwrap_or(js_json::JValue::Null)) {
+            Ok(answer) => {
+              let text = js_json::stringify(answer)
+              let _ = ask.reply.send(Ok(text))
+              if first {
+                let _ = first_head.send(text)
+                first = false
+              }
+            }
+            Err(e) => { let _ = ask.reply.send(Err(e)) }
+          }
+        } else { cl_run_exporter(exp, ask) }
+      }
+      exp.close()
+    })
+    let handle = host_upkeep::CopiesHandle::start(w, s, data, plane, exports, clock_ms=Some(AtomicInt::new(1000)))
+    let before = first_head.recv_timeout(5000L)
+    let mut drained : Option[Channel[Result[Unit, String]]] = None
+    if let Ok(Some(text)) = before {
+      let answer = copies_close_json(text)
+      let heads = base_codec::json_get(answer, "heads").unwrap_or(base_codec::json_null())
+      let h = copies_close_head(base_codec::json_get(heads, CL_HOME).unwrap_or(base_codec::json_null()))
+      debug_assert(h.messages == 3 && h.files.length() == 1, "seeded head must contain 3 messages and 1 attachment")
+      head_path = data + "/replica/own/" + CL_HOME + "/" + h.gen + "/head.json"
+      debug_assert(handle.begin_deletion(), "the running station admits a delete")
+      if reserved {
+        drained = handle.begin_deletion_drain()
+        debug_assert(drained.is_some() && !handle.begin_deletion(), "the closing station refuses a new delete")
+      }
+      let tails : Array[base_codec::Json] = []
+      debug_assert(store.delete_session(key, tails=Some(tails), now=1001L) is Ok(true), "commit the session deletion")
+      debug_assert(store.get_session(key) is Ok(None) && store.get_thread(tid) is Ok(None), "the source has deleted the chat and thread")
+      debug_assert(tails.length() == 1, "the deletion transaction captured the tails")
+      handle.removed(key, "", [tid], tails[0])
+      handle.end_deletion()
+    }
+    if !reserved { drained = handle.begin_deletion_drain() }
+    if let Some(reply) = drained {
+      drain_ok = reply.recv_timeout(2000L) is Ok(Some(Ok(())))
+    }
+    handle.stop()
+    exports.close()
+    plane.input.close()
+  })
+  store.close()
+  debug_assert(head_path != "", "initial backup reached its first export pass")
+  debug_assert(drain_ok, "the Copies actor confirmed the deletion export")
+  let saved = match station_sys::read_file_strict(head_path) {
+    Ok(bytes) => bytes.to_string()
+    Err(_) => panic("read the local backup head")
+  }
+  let after = copies_close_head(copies_close_json(saved))
+  let observed = after.messages.to_string() + " messages and " + after.files.length().to_string() + " attachments"
+  io_eprintln(w, "replica after deleting and stopping: " + observed)
+  debug_assert(after.messages == 0 && after.files.length() == 0, "the local backup still holds " + observed)
+}
+
+fn copies_close_json(text : String) -> base_codec::Json {
+  match base_codec::json_parse(text) { Ok(v) => v; Err(_) => panic("parse the backup export answer") }
+}
+
+fn copies_close_head(value : base_codec::Json) -> station_replica::Head {
+  match station_replica::as_head(value) { Some(h) => h; None => panic("read the backup head fields") }
+}
+
+fn copies_close_next_pass(
+  asks : host_runtime::BoundedChan[host_upkeep::ExportAsk], stage : String, passes : AtomicInt, clock : AtomicInt,
+) -> host_upkeep::ExportAsk {
+  match asks.recv_timeout(5000L) {
+    Ok(Some(ask)) => ask
+    _ => panic(stage + ": Copies actor started " + passes.load().to_string() + " passes at clock " + clock.load().to_string())
+  }
+}
+
+fn copies_close_passes(w : World, root : String, case : String) -> Unit {
+  let data = root + "/copies-close-" + case
+  debug_assert(station_sys::mkdir_p(data), "create a fresh station directory")
+  let busy_db = if case == "busy-stamps" {
+    let config = "{\"backup\":{\"s3\":[{\"id\":\"test\",\"name\":\"Test\",\"endpoint\":\"http://127.0.0.1:9\",\"bucket\":\"test-bucket\",\"accessKeyId\":\"synthetic-ak\",\"secretAccessKey\":\"synthetic-sk\",\"encryptionKey\":\"" + CL_ORIGIN + "\"}]}}"
+    debug_assert(station_replica::read_backup_config(copies_close_json(config)).s3.length() == 1, "configure an S3 target")
+    debug_assert(station_sys::write_file_atomic(data + "/config.json", config.to_bytes()), "save S3 configuration")
+    Some(cl_init_db(data + "/stillfail.db"))
+  } else {
+    None
+  }
+  let plane = host_mesh::PlaneInbox::new()
+  let exports : host_runtime::BoundedChan[host_upkeep::ExportAsk] = host_runtime::BoundedChan::new(16)
+  let asks : host_runtime::BoundedChan[host_upkeep::ExportAsk] = host_runtime::BoundedChan::new(8)
+  let peer_asks = AtomicInt::new(0)
+  let passes = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while let Some(m) = cl_asked(plane.input.recv()) {
+        match m {
+          host_mesh::PlaneMessage::Rosters(reply) => reply.tell(Ok(host_mesh::PeerAnswer::of(cl_rosters_json(CL_ORIGIN, CL_HOME, if case == "idle" { [CL_P1] } else { [] }), None)))
+          host_mesh::PlaneMessage::Ask(_, _, _, _, _, reply) => {
+            let _ = peer_asks.fetch_add(1)
+            reply.tell(Err("peer is offline"))
+          }
+          _ => ()
+        }
+      }
+    })
+    spawn(s, fn() -> Unit {
+      while let Some(ask) = exports.recv() {
+        if cl_is_pass(ask.line) {
+          let _ = passes.fetch_add(1)
+          let _ = asks.send(ask)
+        } else {
+          let _ = ask.reply.send(Ok("{}"))
+        }
+      }
+    })
+    let clock = AtomicInt::new(1000)
+    let handle = host_upkeep::CopiesHandle::start(w, s, data, plane, exports, clock_ms=Some(clock))
+    let initial = copies_close_next_pass(asks, case + " initial", passes, clock)
+    let complete : Result[String, String] = Ok("{\"heads\":{},\"more\":false}")
+    if let Some(db) = busy_db {
+      debug_assert(db.exec("PRAGMA locking_mode = EXCLUSIVE").is_ok(), "hold the source database lock")
+      debug_assert(station_store::mark_retire_old_gens_in_tx(db, CL_HOME, 2L).is_ok(), "keep a retirement request on disk")
+      handle.removed("chat:busy-stamps", "", [2L], base_codec::json_null())
+      let drained = match handle.begin_deletion_drain() { Some(r) => r; None => panic("start drain") }
+      let _ = initial.reply.send(complete)
+      let removal = copies_close_next_pass(asks, "busy stamps deletion", passes, clock)
+      debug_assert(removal.line.contains("chat:busy-stamps"), "the blocked stamp read allowed the local pass to start")
+      let _ = removal.reply.send(complete)
+      debug_assert(drained.recv_timeout(2000L) is Ok(Some(Ok(()))), "local drain completes while the database remains locked")
+      debug_assert(station_store::retire_old_gens_needed(db, CL_HOME, "test").unwrap_or(-1L) == 2L, "the retirement request still awaits S3")
+      db.close()
+    } else if case == "idle" {
+      handle.poke()
+      let drained = match handle.begin_deletion_drain() { Some(r) => r; None => panic("start drain") }
+      let _ = initial.reply.send(complete)
+      debug_assert(drained.recv_timeout(2000L) is Ok(Some(Ok(()))), "ordinary changes need no extra shutdown pass")
+    } else {
+      let _ = initial.reply.send(complete)
+      let tails = base_codec::json_obj([("entries", base_codec::json_int(11)), ("letters", base_codec::json_int(9))])
+      handle.removed("chat:removed", "", [2L], tails)
+      handle.advance_clock_ms(1000L)
+      let removal = copies_close_next_pass(asks, case + " deletion", passes, clock)
+      debug_assert(removal.line.contains("\"key\":\"chat:removed\"") && removal.line.contains("\"tails\":{\"entries\":11,\"letters\":9}"), "the in-flight pass carries the deletion and both tails")
+      if case == "overlap" {
+        handle.removed("chat:second", "", [3L], tails)
+        handle.told("[{\"type\":\"session\",\"key\":\"chat:new\"}]")
+      }
+      let drained = match handle.begin_deletion_drain() { Some(r) => r; None => panic("start drain") }
+      let before = peer_asks.load()
+      if case == "overlap" {
+        let _ = removal.reply.send(complete)
+        let second = copies_close_next_pass(asks, "second deletion", passes, clock)
+        debug_assert(second.line.contains("\"key\":\"chat:second\"") && !second.line.contains("chat:removed") &&
+          second.line.contains("\"sessions\":[\"chat:new\"]"), "carry only the second deletion and the new session")
+        let _ = second.reply.send(Ok("{\"heads\":{},\"more\":true}"))
+        let last = copies_close_next_pass(asks, "last page", passes, clock)
+        debug_assert(last.line.contains("\"removedSessions\":[]") && last.line.contains("\"removedThreads\":[]"), "continue without repeated removals")
+        let _ = last.reply.send(complete)
+        debug_assert(drained.recv_timeout(2000L) is Ok(Some(Ok(()))), "finish both deletions")
+      } else if case == "more" {
+        let _ = removal.reply.send(Ok("{\"heads\":{},\"more\":true}"))
+        let continuation = copies_close_next_pass(asks, case + " continuation", passes, clock)
+        debug_assert(continuation.line.contains("\"removedSessions\":[]"), "continue the in-flight deletion without resending it")
+        let _ = continuation.reply.send(complete)
+        debug_assert(drained.recv_timeout(2000L) is Ok(Some(Ok(()))), "wait for the deletion continuation")
+      } else {
+        debug_assert(drained.recv_timeout(0L) is Err(_), "a held deletion pass can time out without a success reply")
+      }
+      debug_assert(peer_asks.load() == before, "deletion drain starts no peer requests")
+    }
+    handle.stop()
+    asks.close()
+    exports.close()
+    plane.input.close()
+  })
+  let expected = if case == "idle" { 1 } else if case == "more" { 3 } else if case == "overlap" { 4 } else { 2 }
+  debug_assert(passes.load() == expected, "only the pending deletion requires an extra pass")
+  if case == "idle" { debug_assert(peer_asks.load() == 0, "idle drain starts no peer requests") }
+}

@@ -14,7 +14,7 @@ import { WINDOWS } from "../src/platform/index.ts";
 import { tr } from "../src/ops/i18n.ts";
 import { type Env, type Found, Unable, findCommandSoon, howToUninstallSoon, runLines } from "../src/updates/runtimes.ts";
 import { Updates, type UpdatesOptions } from "../src/updates/updates.ts";
-import type { RuntimeKind } from "../src/agents/runtime.ts";
+import type { Kind } from "../src/updates/runtimes.ts";
 import { exe, script } from "./accounts-fakes.ts";
 
 delete process.env.STILLFAIL_CONFIG;
@@ -121,7 +121,7 @@ describe("how each runtime is removed", () => {
 
   test("what has no way to be removed from here says how to remove it on the machine", async () => {
     const env: Env = { PATH: "/nowhere" };
-    const cases: [RuntimeKind, string, string, string][] = [
+    const cases: [Exclude<Kind, "station">, string, string, string][] = [
       ["agy", "/Users/a/.local/bin/agy", "station.updates.uninstallAgy", "请在这台机器上删掉 /Users/a/.local/bin/agy"],
       ["hermes", "/Users/a/.local/bin/hermes", "station.updates.uninstallHermes", "请在这台机器上按 Hermes 的说明卸载"],
       ["pi", "/Users/a/.pi/agent/managed/pi", "station.updates.uninstallPi", "curl -fsSL https://pi.dev/install.sh | sh"],
@@ -159,7 +159,7 @@ exit 0
   mkdirSync(app, { recursive: true });
   writeFileSync(join(app, "BUILD"), "1300");
   const updates = new Updates({
-    app, data: dir, config: new ConfigFile(dir), origin: () => "http://127.0.0.1:1", registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1",
+    app, data: dir, config: new ConfigFile(dir), origin: () => "http://127.0.0.1:1", registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", agyManifests: "http://127.0.0.1:1",
     env: { PATH: `${join(node, "bin")}:${join(dir, "bin")}:/usr/bin:/bin`, HOME: dir }, ...more,
   });
   return { updates, node, asked };
@@ -235,7 +235,7 @@ describe("POST /updates/uninstall", () => {
     const app = join(dir, "app");
     mkdirSync(app, { recursive: true });
     writeFileSync(join(app, "BUILD"), "1300");
-    const updates = new Updates({ app, data: dir, config: new ConfigFile(dir), origin: () => "http://127.0.0.1:1", registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", env: { PATH: "/nowhere" } });
+    const updates = new Updates({ app, data: dir, config: new ConfigFile(dir), origin: () => "http://127.0.0.1:1", registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", agyManifests: "http://127.0.0.1:1", env: { PATH: "/nowhere" } });
     t.after(() => updates.close());
     const ask = rig(updates);
     assert.deepEqual(await ask({ id: "claude" }, "member"), [403, { error: "只有 workspace 的 owner 或管理员能更新 station 和它的运行时" }]);

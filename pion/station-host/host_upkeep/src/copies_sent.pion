@@ -1,0 +1,212 @@
+import "base_codec"
+import "host_mesh"
+
+// What this station's backup sent to each keeper station and heard back, said once a minute per place
+// (`replica sent minute`; station/src/replica/sent.ts, field for field). Each request is counted by its RPC kind
+// (`put:batch`, `put:file`, `put:head`, `put:head-patch`, `put:head-on`, `held`, `list`, `drop`), its purpose (`sync`:
+// a level; `handover`: copies handed to another keeper) and the path of the connection it went on
+// (`direct`, `relay`, `unknown`), with the bytes its stream took (its head and the bytes after it, compressed where
+// they were; a failed one's so far) and those that came back (its answer's head and bytes, one cut short's so far),
+// as the plane counted them (host_mesh `AskMeter`). A write cut off part-way counts as not sent (Pion by whole write,
+// Node by 64 KiB slice), and QUIC and framing are not counted, so this is a lower bound of what a relay carries. A
+// restore's reads of a copy are not counted. A place's minute is said as its next request is counted once the
+// minute is over, or by `SentMinutes::due` at the deadline the copies thread already wakes for; one with nothing
+// counted is not said.
+
+// How long a minute of a place's requests is, at least (sent.ts SENT_MINUTE_MS).
+let SENT_MINUTE_MS : Int64 = 60000L
+
+struct SentCell {
+  mut n : Int64
+  mut sent : Int64
+  mut recv : Int64
+}
+
+// One place's minute.
+struct SentMinute {
+  cells : Map[String, SentCell]
+  mut from : Int64
+}
+
+// Every place's minute.
+pub struct SentMinutes {
+  minutes : Map[String, SentMinute]
+}
+
+pub fn SentMinutes::new() -> SentMinutes { SentMinutes::{ minutes: Map::new() } }
+
+// The RPC kind of a `replica.*` request (sent.ts `sentKind`); "" for one not counted (`hello`, `get`, `chat`).
+fn sent_kind(request : base_codec::Json) -> String {
+  match jstr(request, "method") {
+    "replica.put" => match jstr(request, "kind") {
+      "batch" => "put:batch"
+      "file" => "put:file"
+      "head" => "put:head"
+      "head-patch" => "put:head-patch"
+      "head-on" => "put:head-on"
+      _ => ""
+    }
+    "replica.drop" => "drop"
+    "replica.held" => "held"
+    "replica.list" => "list"
+    _ => ""
+  }
+}
+
+// A minute's line once SENT_MINUTE_MS has passed (sent.ts `SentMinute.take`): `place`, `secs`, `n`, `sent`, `recv` in
+// all, then each cell's `<kind>.<purpose>.<path>.n`, `.sent` and `.recv`, by key; None with nothing counted.
+fn sent_line(place : String, m : SentMinute, now : Int64) -> Option[Array[(String, base_codec::Json)]] {
+  if m.cells.length() == 0 { return None }
+  let keys = m.cells.keys()
+  keys.sort()
+  let mut n = 0L
+  let mut sent = 0L
+  let mut recv = 0L
+  let cells : Array[(String, base_codec::Json)] = []
+  for k in keys {
+    let c = m.cells[k]
+    n += c.n
+    sent += c.sent
+    recv += c.recv
+    cells.push((k + ".n", base_codec::json_int64(c.n)))
+    cells.push((k + ".sent", base_codec::json_int64(c.sent)))
+    cells.push((k + ".recv", base_codec::json_int64(c.recv)))
+  }
+  let secs = (now - m.from + 500L) / 1000L
+  let out : Array[(String, base_codec::Json)] = [
+    ("place", base_codec::json_str(place)),
+    ("secs", base_codec::json_int64(secs)),
+    ("n", base_codec::json_int64(n)),
+    ("sent", base_codec::json_int64(sent)),
+    ("recv", base_codec::json_int64(recv)),
+  ]
+  for c in cells { out.push(c) }
+  Some(out)
+}
+
+// One request to `place` (`n` 1) or more of its bytes: the line of the minute it ended, where a request begins once
+// that minute is over (sent.ts `SentMinutes.add`).
+pub fn SentMinutes::add(self : SentMinutes, place : String, key : String, n : Int64, sent : Int64, recv : Int64, now : Int64) -> Option[Array[(String, base_codec::Json)]] {
+  let mut said : Option[Array[(String, base_codec::Json)]] = None
+  let m = match self.minutes.get(place) {
+    Some(m) => {
+      if n > 0L && now - m.from >= SENT_MINUTE_MS {
+        said = sent_line(place, m, now)
+        m.cells.clear()
+        m.from = now
+      }
+      m
+    }
+    None => {
+      let m = SentMinute::{ cells: Map::new(), from: now }
+      self.minutes.set(place, m)
+      m
+    }
+  }
+  // (a minute begins with the first thing counted in it)
+  if m.cells.length() == 0 { m.from = now }
+  let c = match m.cells.get(key) {
+    Some(c) => c
+    None => {
+      let c = SentCell::{ n: 0L, sent: 0L, recv: 0L }
+      m.cells.set(key, c)
+      c
+    }
+  }
+  c.n += n
+  c.sent += sent
+  c.recv += recv
+  said
+}
+
+// When the oldest minute with something counted is over (-1: none): the copies thread wakes for it then.
+pub fn SentMinutes::next_due(self : SentMinutes) -> Int64 {
+  let mut at = -1L
+  for place in self.minutes.keys() {
+    let m = self.minutes[place]
+    if m.cells.length() == 0 { continue }
+    let due = m.from + SENT_MINUTE_MS
+    if at < 0L || due < at { at = due }
+  }
+  at
+}
+
+// The lines of every minute over by `now` with something counted, each place's next minute begun.
+// `all`: every minute with something counted, over or not (the station stopping).
+pub fn SentMinutes::due(self : SentMinutes, now : Int64, all~ : Bool = false) -> Array[Array[(String, base_codec::Json)]] {
+  let out : Array[Array[(String, base_codec::Json)]] = []
+  for place in self.minutes.keys() {
+    let m = self.minutes[place]
+    if m.cells.length() == 0 || (!all && now - m.from < SENT_MINUTE_MS) { continue }
+    match sent_line(place, m, now) { Some(l) => out.push(l); None => () }
+    m.cells.clear()
+    m.from = now
+  }
+  out
+}
+
+// A request to `peer` (`purpose`: "sync" or "handover"), counted once `ask` ends by what its meter says, its place's
+// minute said where it is over.
+fn sent_ask(
+  minutes : SentMinutes,
+  purpose : String,
+  peer : String,
+  request : base_codec::Json,
+  now : () -> Int64,
+  say : (Array[(String, base_codec::Json)]) -> Unit,
+  ask : (Option[host_mesh::AskMeter]) -> Result[host_mesh::PeerAnswer, Failed],
+) -> Result[host_mesh::PeerAnswer, Failed] {
+  let kind = sent_kind(request)
+  let meter = host_mesh::AskMeter::new(lan_only=true)
+  let got = ask(Some(meter))
+  if kind == "" { return got }
+  let key = kind + "." + purpose + "." + meter.path()
+  match minutes.add(peer, key, 1L, meter.sent(), meter.recv(), now()) { Some(line) => say(line); None => () }
+  got
+}
+
+// `ask_place`, counted (`sent_ask`) with this station's own minutes.
+fn Copies::ask_counted(self : Copies, w : World, purpose : String, ws : String, peer : String, request : base_codec::Json, bytes : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+  let got = sent_ask(
+    self.sent,
+    purpose,
+    peer,
+    request,
+    fn() -> Int64 { self.now_ms(w) },
+    fn(line : Array[(String, base_codec::Json)]) -> Unit { station_log_info(w, "replica", "replica sent minute", line) },
+    fn(meter : Option[host_mesh::AskMeter]) -> Result[host_mesh::PeerAnswer, Failed] { ask_place(self.plane, self.stop, ws, peer, request, bytes, meter=meter) },
+  )
+  if got is Ok(_) { self.lan_went(peer) }
+  got
+}
+
+struct ClosePeerTraffic {
+  peer : String
+  kind : String
+  sent : Int64
+  recv : Int64
+  at : Int64
+}
+
+fn ClosePeerSender::ask(self : ClosePeerSender, w : World, ws : String, peer : String, request : base_codec::Json, bytes : Option[Bytes]) -> Result[host_mesh::PeerAnswer, Failed] {
+  if !self.allowed() { return Err(Failed::{why:"station stopping",unreached:true}) }
+  if let Some(body) = bytes {
+    if !try_close_upload(body.length(),self.upload_mbps) {
+      return Err(Failed::{why:"no backup bandwidth immediately available",unreached:false})
+    }
+  }
+  let meter = host_mesh::AskMeter::new(lan_only=true).during_close(self.until_us,self.stop,COPIES_DRAINING)
+  let result = ask_place_closing(self.plane,self.stop,ws,peer,request,bytes,meter,self.until_us)
+  let kind = sent_kind(request)
+  if kind != "" {
+    let at = match self.clock_ms { Some(c) => c.load().to_int64(); None => clock_now_ms(w) }
+    let sample = ClosePeerTraffic::{peer:peer,kind:kind+".sync."+meter.path(),sent:meter.sent(),recv:meter.recv(),at:at}
+    let _ = self.traffic.send(move sample)
+  }
+  result
+}
+
+// Every minute over by now said (the copies thread's wake, `next_due`).
+fn Copies::say_sent(self : Copies, w : World, all~ : Bool = false) -> Unit {
+  for line in self.sent.due(self.now_ms(w), all=all) { station_log_info(w, "replica", "replica sent minute", line) }
+}

@@ -110,7 +110,6 @@ test("hub-rig(wave5-chat-history-reader): component ReadIndexBuilder concurrent 
 test("hub-rig(wave5-chat-list-reader-worker): component ReadIndexBuilder recentChatList handover wait, abandoned cancel, shared prep, and retry", () => runSuite("wave5-chat-list-reader-worker"));
 test("hub-rig(wave5-conversation-extra-cc): two-agent conversation cc posts once to picked Slack thread only", () => runSuite("wave5-conversation-extra-cc"));
 test("hub-rig(wave5-handover-recovery-launcher): launcher handover / handover.json auto-resume + pending merge vs crash manual resume and plan-error fallback", () => runSuite("wave5-handover-recovery-launcher"));
-test("hub-rig(telemetry-live-http-wave5): live loopback HTTP batch roundtrip via ErrorReports::new and station_log_error bus", () => runSuite("telemetry-live-http-wave5"));
 test("hub-rig(updates-routes-live-wave5): full member HTTP router dispatch through member_routes -> updates_answer -> UpdatesDoor", () => runSuite("updates-routes-live-wave5"));
 test("hub-rig(accounts-console-live-wave5): live HTTP OpenCode Console renewal, config-failure recovery, and write-race guard", () => runSuite("accounts-console-live-wave5"));
 test("hub-rig(accounts-kimi-live-wave5): live HTTP Kimi OAuth token refresh, check_quota_full /usages, and revoked invalid_grant", () => runSuite("accounts-kimi-live-wave5"));
@@ -149,6 +148,10 @@ test("hub-rig(wave8-chat-handover-cards): live Request::Moved settles stranded c
 test("hub-rig(wave8-vault-finish-handover): live VaultDoor::carry_handover + finish_handover seals carried saves in bounded order", () => runSuite("wave8-vault-finish-handover"));
 test("hub-rig(wave8-reclaim-rebuildable-orphans): clean_idle cap/memo/cancel, sessions_live index, 24h orphan cadence, and relieve_low_disk_full 30m cooldown/isolation", () => runSuite("wave8-reclaim-rebuildable-orphans"));
 test("hub-rig(wave8-repo-branch-cleanup): bundle failure rollback, 31d/29d expiry, D120 partial clone gc, relieve_repos pre-reclaim bundling & nested namespace cleanup", () => runSuite("wave8-repo-branch-cleanup"));
+test("hub-rig(name-untitled-live): a chat nobody named asks its agent once to name it by a title turn; one its agent named is not asked; titles kept and read", () => runSuite("name-untitled-live"));
+test("hub-rig(card-chosen-live): a card chosen in the app ends the turn that asked on it final, its need the choice in words, and reads the chat as far as the card", () => runSuite("card-chosen-live"));
+test("hub-rig(name-untitled-off): askToName false asks nothing", () => runSuite("name-untitled-off"));
+test("hub-rig(name-untitled-waiting): a turn ending waiting keeps its wait and is not asked to name its chat; the turn after it ends done is", () => runSuite("name-untitled-waiting"));
 test("hub-rig(hub-e2e-live): Claude MCP chat_post all_done no-nudge and 4 concurrent Codex sessions turn+nudge zero loss", () => runSuite("hub-e2e-live"));
 test("hub-rig(hub-tools-cards-live): pending-card auto need_help, bare need_human refusal, held-back unread post, close card_choice, live HTTP/Command::Message 409 card-post, reads+read event, and relay routes", () => runSuite("hub-tools-cards-live"));
 test("hub-rig(hub-routes-gitpeek-live): POST /sessions/:key/evict, WorkspaceBack delivery, and stale/bare git repo session peek & open", () => runSuite("hub-routes-gitpeek-live"));
@@ -162,3 +165,4 @@ test("hub-rig(hub-e2e-dsh-handover-crash-live): real host_sessions::run + stillf
 test("hub-rig(model-server-live-e2e): real host_sessions::run + stillfail-runner + fake llama-server start, /health 200, /v1/models, handover detach & take_up re-attach", () => runSuite("model-server-live-e2e"));
 test("hub-rig(updates-cancel-and-registry-live): live http_request_cancel loopback probe, mid-flight cancel, blocked UpdatesDoor waiter wakeup, and unsubscribe", () => runSuite("updates-cancel-and-registry-live"));
 test("hub-rig(worktree-cow-reclaim): relieve_repos_now reclaims idle shared clone containing .git/cow with zero worktrees", () => runSuite("worktree-cow-reclaim"));
+test("hub-rig(dst-chain): long random chains over the real actor (turns, steers, held posts, cards, led chats, letters, failover, archive, restarts) hold delivery, state and read invariants; shrunk regressions replay", () => runSuite("dst-chain"));

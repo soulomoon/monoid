@@ -1,0 +1,165 @@
+// pending_batches_read reads only what waits: the deliveries and letter_deliveries it asks across every session use
+// their partial pending indexes, never a scan of the delivered history, and with nothing waiting neither is asked.
+
+import "base_codec"
+import "nodepath"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let PBI_SESSIONS : Int = 60
+let PBI_HISTORY : Int = 2000
+
+fn pbi_open(name : String) -> (String, String, sql_db::Db) {
+  let sep = peer_path_sep()
+  let dir = nodepath::join(sep, [station_sys::tmpdir(), name + "-" + clock_monotonic_us().to_string()])
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let path = nodepath::join(sep, [dir, "store.db"])
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  (dir, path, db)
+}
+
+// Sessions s1..sN, each in its own thread, with `PBI_HISTORY` delivered messages and letters spread over them.
+fn pbi_seed_history(db : sql_db::Db) -> Unit {
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..=PBI_SESSIONS {
+        let k = base_codec::json_str("s" + i.to_string())
+        let id = base_codec::json_int(i)
+        let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'ember','s','claude','cc','/w',?1,1,1,'ws1')", [k])?
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(?1,'chat','CHAT','t'||?1,1)", [id])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'ember',1)", [id, k])?
+      }
+      for n in 1..=PBI_HISTORY {
+        let i = n % PBI_SESSIONS + 1
+        let k = base_codec::json_str("s" + i.to_string())
+        let id = base_codec::json_int(i)
+        let nn = base_codec::json_int(n)
+        let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,?2,?3,5)", [id, nn, k])?
+        let _ = t.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(?1,?2,?3,5)", [id, nn, k])?
+      }
+      Ok(())
+    }).is_ok(),
+    "seed delivered history",
+  )
+}
+
+fn pbi_pending(db : sql_db::Db, session : Int, n : Int) -> Unit {
+  let k = base_codec::json_str("s" + session.to_string())
+  let id = base_codec::json_int(session)
+  let nn = base_codec::json_int(n)
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,?2,'message',?2||'.1','person','p','message-'||?2,?2)", [id, nn])?
+      let _ = t.run("INSERT INTO deliveries(thread,n,session) VALUES(?1,?2,?3)", [id, nn, k])?
+      let _ = t.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,attachments,at,letter) VALUES(?1,?2,'l.'||?2,'agent','peer','letter-'||?2,'',?2,'{}')", [id, nn])?
+      let _ = t.run("INSERT INTO letter_deliveries(thread,n,session) VALUES(?1,?2,?3)", [id, nn, k])?
+      Ok(())
+    }).is_ok(),
+    "seed pending",
+  )
+}
+
+// The SQL pending_batches_read ran against deliveries and letter_deliveries, as the connection saw it.
+fn pbi_read(db : sql_db::Db) -> (Array[InputBatch], Array[String], Array[String]) {
+  let said : Array[String] = []
+  let letters : Array[String] = []
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if sql.contains("FROM deliveries d JOIN") { said.push(sql) }
+    if sql.contains("FROM letter_deliveries d JOIN") { letters.push(sql) }
+  }))
+  let batches = match pending_batches_read(db, InboxNotices::new()) {
+    Ok((b, _)) => b
+    Err(e) => panic("pending_batches_read: " + e.message)
+  }
+  db.set_query_observer(None)
+  (batches, said, letters)
+}
+
+// Every step of the plan that reads `d` goes through `index`; none scans the table itself.
+fn pbi_plan_uses(db : sql_db::Db, sql : String, index : String) -> Unit {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, []) { Ok(r) => r; Err(e) => panic(e.message) }
+  let mut uses = false
+  let sb = StringBuilder()
+  for r in rows {
+    let d = text_column(r, "detail")
+    sb.write_string(d + " | ")
+    if d.contains(index) { uses = true }
+    if (d == "SCAN d" || d.contains("SCAN d ")) && !d.contains("USING INDEX " + index) {
+      panic("plan scans d without " + index + ": " + sb.to_string())
+    }
+  }
+  debug_assert(uses, "plan must use " + index + ": " + sb.to_string())
+}
+
+fn pbi_no_bind(_s : Ptr) -> Unit { () }
+
+test "pending_batches_read: nothing waiting asks neither deliveries nor letter_deliveries" {
+  let (dir, _path, db) = pbi_open("pbi-none")
+  pbi_seed_history(db)
+  let (batches, said, letters) = pbi_read(db)
+  debug_assert(batches.length() == 0, "nothing waits")
+  debug_assert(said.length() == 0, "deliveries not read: " + said.length().to_string())
+  debug_assert(letters.length() == 0, "letter_deliveries not read: " + letters.length().to_string())
+  db.close()
+  clone_rm_rf(dir)
+}
+
+// The station never runs ANALYZE, so a store's planner has no statistics: that is the plan production gets. The same
+// holds once a store is analyzed.
+test "pending_batches_read: one message and one letter among 2000 delivered read through the pending indexes" {
+  let (dir, path, db) = pbi_open("pbi-one")
+  pbi_seed_history(db)
+  pbi_pending(db, 7, PBI_HISTORY + 1)
+  for analyzed in [false, true] {
+    if analyzed { debug_assert(db.exec("ANALYZE").is_ok(), "analyze") }
+    let at = if analyzed { "analyzed: " } else { "unanalyzed: " }
+    let (batches, said, letters) = pbi_read(db)
+    debug_assert(said.length() == 1 && letters.length() == 1, at + "both read once: " + said.length().to_string() + "/" + letters.length().to_string())
+    debug_assert(batches.length() == 1 && batches[0].messages.length() == 2, at + "one batch of the message and the letter")
+    pbi_plan_uses(db, said[0], "deliveries_pending")
+    pbi_plan_uses(db, letters[0], "letter_deliveries_pending")
+    let (fs_s, vm_s) = d4_measure_steps(path, said[0], pbi_no_bind)
+    let (fs_l, vm_l) = d4_measure_steps(path, letters[0], pbi_no_bind)
+    debug_assert(fs_s == 0 && vm_s < 600, at + "said reads no history: fs=" + fs_s.to_string() + " vm=" + vm_s.to_string())
+    debug_assert(fs_l == 0 && vm_l < 600, at + "letters read no history: fs=" + fs_l.to_string() + " vm=" + vm_l.to_string())
+  }
+  db.close()
+  clone_rm_rf(dir)
+}
+
+test "pending_batches_read: a store without the partial pending indexes still reads what waits" {
+  let (dir, _path, db) = pbi_open("pbi-noindex")
+  pbi_seed_history(db)
+  pbi_pending(db, 3, PBI_HISTORY + 1)
+  debug_assert(db.exec("DROP INDEX deliveries_pending; DROP INDEX letter_deliveries_pending;").is_ok(), "drop partial indexes")
+  let (batches, said, letters) = pbi_read(db)
+  debug_assert(said.length() == 1 && letters.length() == 1, "both read")
+  debug_assert(batches.length() == 1 && batches[0].messages.length() == 2, "message and letter still delivered")
+  debug_assert(batches[0].messages[0].contains("message-2001") || batches[0].messages[1].contains("message-2001"), "the message")
+  db.close()
+  clone_rm_rf(dir)
+}
+
+test "pending_batches_read: what waits comes in delivery order, not index order" {
+  let (dir, _path, db) = pbi_open("pbi-order")
+  pbi_seed_history(db)
+  // Rowid order s9, s2, s9, s2: the index on (session) holds them s2, s2, s9, s9.
+  pbi_pending(db, 9, 3001)
+  pbi_pending(db, 2, 3002)
+  pbi_pending(db, 9, 3003)
+  pbi_pending(db, 2, 3004)
+  let (batches, said, letters) = pbi_read(db)
+  debug_assert(said.length() == 1 && letters.length() == 1, "both read")
+  for sql in [said[0], letters[0]] {
+    let rows = match db.all(sql, []) { Ok(r) => r; Err(e) => panic(e.message) }
+    let got = StringBuilder()
+    for r in rows { got.write_string(text_column(r, "key") + ":" + base_codec::json_stringify(sql_db::row_val(r, "n")) + " ") }
+    debug_assert(got.to_string() == "s9:3001 s2:3002 s9:3003 s2:3004 ", "rowid order: " + got.to_string())
+  }
+  debug_assert(batches.length() == 2, "two sessions")
+  debug_assert(text_column(batches[0].session, "key") == "s9", "first waiting session first")
+  db.close()
+  clone_rm_rf(dir)
+}

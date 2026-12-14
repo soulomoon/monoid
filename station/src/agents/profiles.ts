@@ -3,6 +3,8 @@
 // needs there plus the profile's own variables, which win). A profile here is config.json's, its home made absolute.
 import { join } from "node:path";
 import { KIMI_TOKEN_FILE } from "../accounts/kimi.ts";
+import { platform } from "../platform/index.ts";
+import { acpLocal } from "./generic-acp-profile.ts";
 import { runtimeKind, type Profile, type RuntimeKind } from "./runtime.ts";
 import { cleanEndpoint, endpoints, find, runtimesOf, type Endpoints, type Source } from "./providers.ts";
 
@@ -22,18 +24,20 @@ const access = (p: Profile): ProfileAccess => (p.access && typeof p.access === "
 export const accessKind = (p: Profile): AccessKind => access(p).kind ?? "env";
 /// The service id of a service profile (`access.kind === "service"`).
 export const profileService = (p: Profile): string | undefined => (accessKind(p) === "service" ? str(access(p).service) : undefined);
-/// The provider of Kimi Code's membership (providers.ts).
+/// The providers of Kimi Code's membership (providers.ts): China (`kimi-code`, api.kimi.com) and Global (`kimi-code-global`, api.kimi.ai).
 export const KIMI_CODE = "kimi-code";
+export const KIMI_CODE_GLOBAL = "kimi-code-global";
+export const isKimiCode = (provider: unknown): boolean => provider === KIMI_CODE || provider === KIMI_CODE_GLOBAL;
 /// Whether a profile's account is billed for what it uses, not paid for already: an Anthropic key, a provider's key
 /// (but Kimi Code's membership), or a runtime's own variables (a gateway of one's own). The pool runs on these only when
 /// no account paid for already can (sessions/pool.ts).
 export const billedPerUse = (p: Profile): boolean => {
   const kind = accessKind(p);
-  return kind === "anthropic-api" || kind === "env" || (kind === "api-provider" && access(p).provider !== KIMI_CODE);
+  return kind === "anthropic-api" || kind === "env" || (kind === "api-provider" && !isKimiCode(access(p).provider));
 };
 /// A Kimi Code profile signed in to the person's Kimi account (accounts/kimi.ts): its token, renewed every few minutes,
-/// is in its home, never its key; Claude Code reads it there for each request (`keyFile`).
-export const kimiSignedIn = (p: Profile): boolean => accessKind(p) === "api-provider" && access(p).provider === KIMI_CODE && access(p).login === true;
+/// is in its home, never its key; Claude Code, Codex and MAR read it there (`keyFile`).
+export const kimiSignedIn = (p: Profile): boolean => accessKind(p) === "api-provider" && isKimiCode(access(p).provider) && access(p).login === true;
 /// The file a profile's runtime reads its current key from, where it has one (a Kimi sign-in's token: KIMI_TOKEN_FILE).
 export const keyFile = (p: Profile): string | undefined => (kimiSignedIn(p) ? join(p.home, KIMI_TOKEN_FILE) : undefined);
 /// Where a Google Vertex AI profile's service account JSON is written for `agy` (`GOOGLE_APPLICATION_CREDENTIALS`).
@@ -166,7 +170,15 @@ const CODEX_FEATURES_OFF: [string, string][] = [
 
 /// Codex reads its model provider from config; the station passes it as `-c` overrides when it starts the app-server,
 /// so config.toml stays the user's. Values are TOML. In key order (a BTreeMap in Rust).
-export function codexOverrides(kind: AccessKind, model: string | undefined, via: Via): [string, string][] {
+/// When `keyFilePath` is given (a Kimi Code OAuth sign-in), Codex reads the rotating token via `model_providers.api.auth`
+/// command-backed bearer auth (refreshed every 60 s and on 401) instead of a static `env_key`.
+export function codexOverrides(
+  kind: AccessKind,
+  model: string | undefined,
+  via: Via,
+  keyFilePath?: string,
+  readFileCmd: (path: string) => { command: string; args: string[] } = (p) => platform.readFileCommand(p),
+): [string, string][] {
   const out = new Map<string, string>(CODEX_FEATURES_OFF);
   const sorted = () => [...out.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   if (kind === "api-provider") {
@@ -178,7 +190,14 @@ export function codexOverrides(kind: AccessKind, model: string | undefined, via:
     if (model !== undefined) out.set("model", JSON.stringify(model));
     out.set("model_providers.api.name", JSON.stringify(source.name));
     out.set("model_providers.api.base_url", JSON.stringify(at.responses));
-    out.set("model_providers.api.env_key", `"${CODEX_KEY}"`);
+    if (keyFilePath !== undefined) {
+      const reader = readFileCmd(keyFilePath);
+      out.set("model_providers.api.auth.command", JSON.stringify(reader.command));
+      out.set("model_providers.api.auth.args", JSON.stringify(reader.args));
+      out.set("model_providers.api.auth.refresh_interval_ms", "60000");
+    } else {
+      out.set("model_providers.api.env_key", `"${CODEX_KEY}"`);
+    }
     out.set("model_providers.api.wire_api", '"responses"');
     if (source.sessionHeader) out.set("model_providers.api.env_http_headers", '{"x-opencode-session"="OPENCODE_SESSION"}');
     return sorted();
@@ -249,28 +268,31 @@ export const servedAt = <P extends Profile>(p: P, address: string): P => ({ ...p
 
 /// The runtimes an account runs: an OpenCode Go key Claude Code, Codex, DeepSeek Harness and Pi, an Anthropic key
 /// Claude Code, DeepSeek Harness and Pi, a provider's what it speaks; a subscription (and custom variables) the runtime
-/// it was made for.
+/// it was made for (Pi's: the Google AI Ultra plan).
 export function profileRuntimes(p: Profile): Runtime[] {
+  if (p.runtime === "mar") return []; // Execution target only.
+  if (p.runtime === "acp") return acpLocal(p) ? ["acp"] : [];
   const kind = accessKind(p);
   if (kind === "service") return [];
   if (kind === "api-provider") {
     const found = apiSource(profileVia(p));
     if (!found) return [];
-    // xAI's key runs Grok Build too (its own API, not one of the protocols). A Kimi sign-in runs Claude Code alone: only
-    // it reads its key again as the token is renewed (`keyFile`).
-    if (kimiSignedIn(p)) return ["claude"];
-    // A server the station starts runs Claude Code alone where only Anthropic is declared (Portato, Ollama, llama.cpp,
+    // Claude Code (`apiKeyHelper`), Codex (`model_providers.api.auth`), and MAR (`key_file`) reload the Kimi sign-in token.
+    if (kimiSignedIn(p)) return ["claude", "codex", "mar"];
+    // Servers speaking just Anthropic run through Claude Code and MAR (Portato, Ollama, llama.cpp,
     // LM Studio); one speaking all protocols (Splash) runs every runtime its endpoints support.
-    if (found[0].served && found[0].protocols.length === 1 && found[0].protocols[0] === "anthropic") return ["claude"];
+    if (found[0].served && found[0].protocols.length === 1 && found[0].protocols[0] === "anthropic") return ["claude", "mar"];
     // A Google Vertex AI service account runs the Antigravity CLI alone; a Gemini key runs it too.
     if (found[0].id === "google-vertex") return ["agy"];
-    return found[0].id === "xai" ? [...runtimesOf(found[1]), "grok"] : found[0].id === "google" ? [...runtimesOf(found[1]), "agy"] : runtimesOf(found[1]);
+    return runtimesOf(found[1], found[0].id === "xai" ? ["grok"] : found[0].id === "google" ? ["agy"] : []);
   }
-  if (kind === "opencode-go") return ["claude", "codex", "dsh", "pi"];
-  if (kind === "anthropic-api") return ["claude", "dsh", "pi"];
+  if (kind === "opencode-go") return ["claude", "codex", "dsh", "pi", "mar"];
+  if (kind === "anthropic-api") return ["claude", "dsh", "pi", "mar"];
   const own = runtimeKind(p.runtime);
-  // DeepSeek Harness and Pi have no subscription to sign in to here: their own account is set up by variables.
-  if ((own === "dsh" || own === "pi") && kind === "subscription") return [];
+  // DeepSeek Harness has no subscription to sign in to here: its own account is set up by variables. (Pi's is the
+  // Google AI Ultra plan, its own sign-in: pi.ts.)
+  if (own === "dsh" && kind === "subscription") return [];
+  if (kind === "subscription" && own === "codex") return [own, "mar"];
   return own ? [own] : [];
 }
 
@@ -304,10 +326,11 @@ export function profileEnv(p: Profile, runtime: Runtime): Record<string, string>
       env.GOOGLE_APPLICATION_CREDENTIALS = vertexKeyFile(p.home);
     }
   }
-  // Its key read from a file instead (`keyFile`): none given, or Claude Code would take it over the file's.
+  // Its key read from a file instead (`keyFile`): none given, or Claude Code / Codex would take it over the file's.
   if (keyFile(p) !== undefined) {
     delete env.ANTHROPIC_AUTH_TOKEN;
     delete env.ANTHROPIC_API_KEY;
+    delete env[CODEX_KEY];
   }
   return { ...env, ...custom };
 }

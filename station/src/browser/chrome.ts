@@ -21,6 +21,7 @@ import { writePrivateSoon } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
 import { startLasting } from "../ops/processes.ts";
 import { niced } from "../ops/nice.ts";
+import { agentScopes, dropMarker, markerMissing } from "../jobs/agent-scope.ts";
 import { platform } from "../platform/index.ts";
 import { endGroup, groupAlive, pidAlive, startTimeOf } from "../ops/group.ts";
 import { type Cdp, connectCdp } from "./cdp.ts";
@@ -352,8 +353,9 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
   }
 
   /// `retried`: started again for its user agent; `anyPort`: the port it had last time was not had; `recovered`:
-  /// already reclaimed a profile lock once on exit 21.
-  async function launch(retried = false, anyPort = false, recovered = false): Promise<Running> {
+  /// already reclaimed a profile lock once on exit 21; `due`: started again as before after its cgroup scope's shell
+  /// never ran, the first start's deadline (on `wall.mono`), which this one keeps: none is spawned past it.
+  async function launch(retried = false, anyPort = false, recovered = false, due?: number): Promise<Running> {
     const binary = o.binary ?? (await look());
     if (binary === undefined) throw new Error("There is no Chrome on this machine: install Google Chrome (or Chromium or Edge) and ask again.");
     const headless = o.headless ?? true;
@@ -376,52 +378,71 @@ export function chromeHost(o: ChromeOptions): ChromeHost {
     const agent = headless && known && known.binary === binary && known.mtimeMs === mtimeMs ? known.agent : undefined;
     // As low as what the agents run (ops/nice.ts): a page drawn in software (a headless Chrome's GPU process, SwiftShader)
     // took six of a machine's 16 cores for 25 minutes and held the station's thread from its CPU for seconds at a time.
-    const child = startLasting(...niced(binary, chromeArgs({ profile, port, headless, userAgent: agent })), { cwd: o.dir, stdio: "ignore", env: process.env });
-    let ended: number | null | undefined;
-    child.once("exit", (code) => (ended = code));
-    child.once("error", () => (ended = -1));
-    const pid = child.pid ?? null;
-    const started = pid === null ? null : await startTimeOf(pid);
-    // Chrome's own time: looked at until it answers at its port (given; or chosen, and said in DevToolsActivePort,
-    // which Chrome writes only then), or ends.
-    let at = port === 0 ? null : port;
-    let v: { ws: string; agent: string } | null = null;
-    for (let waited = 0; v === null; waited += LOOK_MS) {
-      if (ended !== undefined) {
-        if (ended === PROFILE_IN_USE_EXIT && !recovered) {
-          const existing = await find(RECLAIM_PROBE_MS);
-          if (existing !== null) return existing;
-          log.warn("browser", "Chrome exited with profile-in-use (21); reclaiming profile lock and retrying", { binary, profile });
-          if (await reclaimProfile(had.running)) return launch(retried, anyPort, true);
+    const [program, given] = niced(binary, chromeArgs({ profile, port, headless, userAgent: agent }));
+    // (in the agents' cgroup scope where there is one: jobs/agent-scope.ts)
+    const scoped = agentScopes.start(o.dir, "chrome", program, given, process.env);
+    // (one started again as before is spawned only within its first start's time: asked here, nothing awaited between)
+    if (due !== undefined && wall.mono() >= due) throw new Error(`Chrome (${binary}) did not open its DevTools port within ${START_MS / 1000} s`);
+    const child = startLasting(scoped.command, scoped.args, { cwd: o.dir, stdio: "ignore", env: scoped.env });
+    // (one deadline on the monotonic clock from its start, kept by a start again as before; the port it had is given
+    // its own time from this spawn)
+    const spawned = wall.mono();
+    const by = due ?? spawned + START_MS;
+    try {
+      let ended: number | null | undefined;
+      child.once("exit", (code) => (ended = code));
+      child.once("error", () => (ended = -1));
+      const pid = child.pid ?? null;
+      const started = pid === null ? null : await startTimeOf(pid);
+      // Chrome's own time: looked at until it answers at its port (given; or chosen, and said in DevToolsActivePort,
+      // which Chrome writes only then), or ends.
+      let at = port === 0 ? null : port;
+      let v: { ws: string; agent: string } | null = null;
+      while (v === null) {
+        if (ended !== undefined) {
+          // Its scope's shell never ran: started again as before (its own restarts below are for a Chrome that ran),
+          // within this start's time, which the new one keeps and checks again right before it spawns.
+          if ((await markerMissing(scoped.marker)) && wall.mono() < by) {
+            agentScopes.fellBack("chrome", `exit ${ended}`);
+            return launch(retried, anyPort, recovered, by);
+          }
+          if (ended === PROFILE_IN_USE_EXIT && !recovered) {
+            const existing = await find(RECLAIM_PROBE_MS);
+            if (existing !== null) return existing;
+            log.warn("browser", "Chrome exited with profile-in-use (21); reclaiming profile lock and retrying", { binary, profile });
+            if (await reclaimProfile(had.running)) return launch(retried, anyPort, true);
+          }
+          throw new Error(`Chrome (${binary}) ended as it started (exit ${ended}); is this profile open in another Chrome? ${profile}`);
         }
-        throw new Error(`Chrome (${binary}) ended as it started (exit ${ended}); is this profile open in another Chrome? ${profile}`);
+        // The port it had is not answered on (taken meanwhile): any other, then.
+        if (port !== 0 && wall.mono() - spawned >= GIVEN_PORT_MS) {
+          if (pid !== null) platform.signalGroup(pid, "SIGKILL");
+          log.warn("browser", "Chrome did not answer on the port it had; starting it on another", { port });
+          await wall.sleep(END_MS);
+          return launch(retried, true, recovered);
+        }
+        if (wall.mono() >= by) {
+          if (pid !== null) platform.signalGroup(pid, "SIGKILL");
+          throw new Error(`Chrome (${binary}) did not open its DevTools port within ${START_MS / 1000} s`);
+        }
+        await wall.sleep(LOOK_MS);
+        at ??= (await readActive())?.port ?? null;
+        if (at !== null) v = await version(at);
       }
-      // The port it had is not answered on (taken meanwhile): any other, then.
-      if (port !== 0 && waited >= GIVEN_PORT_MS) {
-        if (pid !== null) platform.signalGroup(pid, "SIGKILL");
-        log.warn("browser", "Chrome did not answer on the port it had; starting it on another", { port });
-        await wall.sleep(END_MS);
-        return launch(retried, true, recovered);
+      const said = v;
+      const running: Running = { pid, started, port: at!, ws: said.ws, binary, headless, userAgent: said.agent };
+      // A headless Chrome names itself in its user agent: started again with the headful one's, kept for next time.
+      if (headless && agent === undefined && /HeadlessChrome/.test(said.agent) && !retried) {
+        await state.change((s) => ({ ...s, headlessAgent: { binary, mtimeMs, agent: headfulAgent(said.agent) } }));
+        await closeAndKill(running);
+        return launch(true, anyPort, recovered);
       }
-      if (waited >= START_MS) {
-        if (pid !== null) platform.signalGroup(pid, "SIGKILL");
-        throw new Error(`Chrome (${binary}) did not open its DevTools port within ${START_MS / 1000} s`);
-      }
-      await wall.sleep(LOOK_MS);
-      at ??= (await readActive())?.port ?? null;
-      if (at !== null) v = await version(at);
+      await state.change((s) => ({ ...s, running, port: running.port }));
+      log.info("browser", "Chrome started", { binary, port: running.port, pid, headless });
+      return running;
+    } finally {
+      await dropMarker(scoped.marker);
     }
-    const said = v;
-    const running: Running = { pid, started, port: at!, ws: said.ws, binary, headless, userAgent: said.agent };
-    // A headless Chrome names itself in its user agent: started again with the headful one's, kept for next time.
-    if (headless && agent === undefined && /HeadlessChrome/.test(said.agent) && !retried) {
-      await state.change((s) => ({ ...s, headlessAgent: { binary, mtimeMs, agent: headfulAgent(said.agent) } }));
-      await closeAndKill(running);
-      return launch(true, anyPort, recovered);
-    }
-    await state.change((s) => ({ ...s, running, port: running.port }));
-    log.info("browser", "Chrome started", { binary, port: running.port, pid, headless });
-    return running;
   }
 
   async function closeAndKill(running: Running) {

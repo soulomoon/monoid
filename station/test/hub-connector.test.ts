@@ -9,7 +9,7 @@ import {
 } from "../../shared/hub-stream-frame.ts";
 import { FeishuFile } from "../src/feishu/web.ts";
 import { FeishuThreads } from "../src/feishu/threads.ts";
-import { HubConnectSurface, hubConfigFromStation, hubConnectIdFor, stationConfigFromHub } from "../src/connects/hub.ts";
+import { HubConnectSurface, slackWriteThread, hubConfigFromStation, hubConnectIdFor, stationConfigFromHub } from "../src/connects/hub.ts";
 import { WorkspaceConnects, fingerprint } from "../src/connects/workspace.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import type { ChatSurface } from "../src/sessions/chat.ts";
@@ -111,6 +111,27 @@ test("Hub Surface sends positional arguments and claims a new thread with CAS", 
   await surface.moveRoute("C1", "100.2", "b".repeat(64));
   assert.equal(f.sent.filter((frame) => frame.type === "connect.route" && "expectedRev" in frame).length, 2);
   assert.deepEqual(await surface.api!("auth.test", {}), { ok: true });
+  // (a read routes nothing)
+  assert.equal(f.sent.filter((frame) => frame.type === "connect.route" && "expectedRev" in frame).length, 2);
+});
+
+test("A slack_api write through the Hub claims its thread, so replies there reach this station", async (t) => {
+  const f = fixture([STREAMS_V1, HUB_CONNECTORS]);
+  t.after(() => f.client.stop());
+  await f.opened;
+  const surface = new HubConnectSurface(`${connectId}@hub.${workspace}`, { id: connectId, origin: "hub" }, described, () => f.client, null);
+  assert.deepEqual(await surface.api!("chat.postMessage", { channel: "C2", thread_ts: "300.1", text: "x" }), { ok: true });
+  assert.deepEqual(f.routes.get("C2/300.1"), { station: here, revision: 42 });
+  // (a thread another station holds stays its own, and the write is answered all the same)
+  f.routes.set("C3/400.1", { station: "b".repeat(64), revision: 7 });
+  assert.deepEqual(await surface.api!("chat.postMessage", { channel: "C3", thread_ts: "400.1", text: "x" }), { ok: true });
+  assert.deepEqual(f.routes.get("C3/400.1"), { station: "b".repeat(64), revision: 7 });
+  assert.deepEqual(slackWriteThread("chat.postMessage", { channel: "C1", text: "x" }, { ok: true, channel: "C1", ts: "200.1" }), { channel: "C1", threadTs: "200.1" });
+  assert.deepEqual(slackWriteThread("chat.postMessage", { channel: "U1", text: "x" }, { ok: true, channel: "D9", ts: "200.2" }), { channel: "D9", threadTs: "200.2" });
+  assert.deepEqual(slackWriteThread("chat.postMessage", { channel: "C1", thread_ts: "100.2", text: "x" }, { ok: true, channel: "C1", ts: "200.3" }), { channel: "C1", threadTs: "100.2" });
+  assert.deepEqual(slackWriteThread("reactions.add", { channel: "C1", timestamp: "100.2", name: "eyes" }, { ok: true }), null);
+  assert.equal(slackWriteThread("conversations.replies", { channel: "C1", ts: "100.2" }, { ok: true }), null);
+  assert.equal(slackWriteThread("chat.postMessage", { channel: "C1" }, { ok: false, error: "channel_not_found" }), null);
 });
 
 test("Hub connector streams use high IDs and independent bounded credit in both directions", async (t) => {

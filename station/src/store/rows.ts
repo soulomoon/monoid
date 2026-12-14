@@ -1,11 +1,11 @@
-import type { ModelSpeed } from "../../../client/core-ts/src/model-speed.ts";
+import type { ModelSpeed } from "../../../shared/model-speed.ts";
 // The store's rows (the Rust station's store.rs `// ── rows`), camelCase, and how they are read from and written to the database.
 // Option is `T | null`; where the Rust leaves a None Value out (EntryRow's agentIdentity, options, card) it is undefined.
 // The readers (read/store.ts) read rows with these same conversions, leaving out what is not for the pages (tokens).
 
 import type { SandboxPlace } from "../agents/sandbox.ts";
 import { LEGACY_SAID_LATEST } from "./legacy-said-build.ts";
-import type { NoticeCode } from "../ops/notice-code.ts";
+import { CodedRefusal, code, type NoticeCode } from "../ops/notice-code.ts";
 
 export type Json = any;
 
@@ -52,6 +52,9 @@ export const groupSurface = (connect: string): string => `group:${connect}`;
 /// Where a personal WeChat (ClawBot / iLink) connect's threads live: the connect's own.
 export const weixinSurface = (connect: string): string => `weixin:${connect}`;
 
+/// Where a Telegram bot connect's threads live: the connect's own.
+export const telegramSurface = (connect: string): string => `telegram:${connect}`;
+
 export type SessionScope = "thread" | "all";
 
 /// Who looks, as far as the station's workspaces go: their workspace, and whether it is the
@@ -92,6 +95,8 @@ export type SessionRow = {
   /// Times its runtime session compacted its context (on its own or by hand), counted afresh with each runtime session
   /// (none: never yet).
   compactions?: number;
+  /// Epoch-ms timestamps of the most recent compactions (bounded to COMPACTION_TIMES_MAX, ascending).
+  compactionTimes?: number[];
   runtimeSessionId: string | null; workspace: string; cwd: string | null;
   /// Which of the station's workspaces its chat is in: null is its home workspace (sessions
   /// from before, and those made outside any workspace's request). Not the `workspace` above, its directory.
@@ -140,8 +145,8 @@ const FORBIDDEN_LABEL_CHAR = /[\x00-\x1f\x7f,]/;
 /// Normalizes a project name: trims whitespace, preserves "" (explicitly unclassified), rejects control chars, commas, and overlong values.
 export function normalizeProject(raw: string): string {
   const s = raw.trim();
-  if (s.length > MAX_PROJECT_NAME) throw new Error(`project name must be at most ${MAX_PROJECT_NAME} characters`);
-  if (FORBIDDEN_LABEL_CHAR.test(s)) throw new Error("project name must not contain control characters or commas");
+  if (s.length > MAX_PROJECT_NAME) throw new CodedRefusal(`project name must be at most ${MAX_PROJECT_NAME} characters`, { errorCode: code("station.refused.project.nameTooLong", { limit: MAX_PROJECT_NAME }) });
+  if (FORBIDDEN_LABEL_CHAR.test(s)) throw new CodedRefusal("project name must not contain control characters or commas", { errorCode: code("station.refused.project.nameChars") });
   return s;
 }
 
@@ -158,16 +163,16 @@ export function normalizeTags(raw: readonly unknown[], strict = false): string[]
     const t = item.trim();
     if (t === "") continue;
     if (t.length > MAX_TAG_LENGTH) {
-      if (strict) throw new Error(`tag must be at most ${MAX_TAG_LENGTH} characters: ${t}`);
+      if (strict) throw new CodedRefusal(`tag must be at most ${MAX_TAG_LENGTH} characters: ${t}`, { errorCode: code("station.refused.project.tagTooLong", { limit: MAX_TAG_LENGTH }) });
       continue;
     }
     if (FORBIDDEN_LABEL_CHAR.test(t)) {
-      if (strict) throw new Error(`tag must not contain control characters or commas: ${t}`);
+      if (strict) throw new CodedRefusal(`tag must not contain control characters or commas: ${t}`, { errorCode: code("station.refused.project.tagChars") });
       continue;
     }
     if (seen.has(t)) continue;
     if (out.length >= MAX_THREAD_TAGS) {
-      if (strict) throw new Error(`at most ${MAX_THREAD_TAGS} tags are allowed`);
+      if (strict) throw new CodedRefusal(`at most ${MAX_THREAD_TAGS} tags are allowed`, { errorCode: code("station.refused.project.tooManyTags", { limit: MAX_THREAD_TAGS }) });
       break;
     }
     seen.add(t);
@@ -260,7 +265,7 @@ export type EntryKind = "message" | "edit";
 export type Quote = { author: string; text: string; comment: string; ts?: string; role?: string; file?: string };
 /// `width`, `height`: a picture's or a film's size as shown; `duration` (ms) and `frames`: a film's length and how many
 /// frames its picture has (sessions/image-size.ts shownFactsSoon), so a page says them before it reads the film.
-export type Attachment = { name: string; path: string; size: number; width?: number; height?: number; thumbhash?: string; duration?: number; frames?: number };
+export type Attachment = { name: string; path: string; size: number; width?: number; height?: number; thumbhash?: string; duration?: number; frames?: number; inlinePreview?: string };
 
 /// One entry of a thread's log (as the archive files hold them, one per line).
 export type EntryRow = {
@@ -446,7 +451,7 @@ export type StoreChange =
   /// Anything about that session changed; `pending`: how many messages it has yet to take, as it took some.
   | { type: "session"; key: string; pending?: number }
   /// It was deleted; `ws` the workspace its chat was in (null: the home one).
-  | { type: "sessionRemoved"; key: string; ws?: string | null }
+  | { type: "sessionRemoved"; key: string; ws?: string | null; tails?: { entries: number; letters: number } }
   /// Entries were appended there (contiguous, in order), or its sessions changed (none); `closed`: the post (its n)
   /// whose card was closed or withdrawn without a message (closed_cards).
   /// `answered`: a person's message handed to a session in a platform's thread that settled the conversational card
@@ -554,6 +559,30 @@ export function attachment(a: Json): Attachment {
   return v;
 }
 
+// Raw UTF-8 bytes per post. Only entries carry source. Messages used in lists, histories and prompts
+// keep the ordinary attachment fields. A malformed preview must never discard the file or its neighbours.
+export const INLINE_PREVIEW_BYTES = 16 * 1024;
+export const previewFile = (name: string) => /\.(?:mbui|html?)$/i.test(name);
+export const previewText = (text: string) => text.isWellFormed() && !/[\x00-\x08\x0b\x0e-\x1f\x7f]/.test(text);
+
+export function entryAttachment(author: string, kind: string, letter: unknown): (a: Json) => Attachment {
+  if (author !== "agent" || kind !== "message" || letter != null) return attachment;
+  let left = INLINE_PREVIEW_BYTES;
+  return (a) => {
+    // An agent post can have a detached file with no path. Keep its metadata, but never
+    // its source. A path of the wrong type still invalidates the list.
+    const file = attachment(isObj(a) && a.path === undefined ? { ...a, path: "" } : a);
+    if (file.path === "") return file;
+    const text = a.inlinePreview;
+    if (typeof text === "string" && file.size > 0 && file.size <= left && previewFile(file.name) &&
+      Buffer.byteLength(text) === file.size && previewText(text)) {
+      file.inlinePreview = text;
+      left -= file.size;
+    }
+    return file;
+  };
+}
+
 export function quote(q: Json): Quote {
   if (!isObj(q) || !isStr(q.author) || !isStr(q.text) || !isStr(q.comment)) throw new Error("quote");
   if (!optional(q.ts, isStr) || !optional(q.role, isStr) || !optional(q.file, isStr)) throw new Error("quote");
@@ -601,8 +630,24 @@ function parseProfiles(raw: unknown, profile: string, pinned: boolean): string[]
   return pinned ? [profile] : null;
 }
 
+function parseCompactionTimes(raw: unknown): number[] {
+  if (typeof raw !== "string" || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: number[] = [];
+    for (const item of parsed) {
+      if (typeof item === "number" && Number.isFinite(item) && Math.round(item) > 0) out.push(Math.round(item));
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function toSession(r: Json): SessionRow {
   const profilePinned = r.profile_pinned === 1;
+  const compactionTimes = parseCompactionTimes(r.compaction_times);
   return {
     key: r.key, connect: r.connect, scope: r.scope === "all" ? "all" : "thread", title: r.title, createdBy: r.created_by,
     runtime: r.runtime, profile: r.profile, profilePinned, profiles: parseProfiles(r.profiles, r.profile, profilePinned), model: r.model, effort: r.effort,
@@ -611,6 +656,7 @@ export function toSession(r: Json): SessionRow {
     fast: r.fast === null || r.fast === undefined ? null : r.fast !== 0,
     afresh: r.afresh === null || r.afresh === undefined ? null : r.afresh !== 0, context: typeof r.context === "number" ? r.context : null, contextBefore: typeof r.context_before === "number" ? r.context_before : null,
     ...(typeof r.compactions === "number" && r.compactions > 0 ? { compactions: r.compactions } : {}),
+    ...(compactionTimes.length > 0 ? { compactionTimes } : {}),
     runtimeSessionId: r.runtime_session_id,
     workspace: r.workspace, cwd: r.cwd ?? null, ws: r.ws ?? null, token: r.token, running: r.running === 1, createdAt: r.created_at,
     lastActiveAt: r.last_active_at, archivedAt: r.archived_at, archivedBy: r.archived_by, shownAt: r.shown_at,
@@ -641,30 +687,76 @@ export function toOpened(r: Json): Opened {
 /// How long a chat stays shared with a workspace whose agents neither read it nor write to it:
 /// after that a person must share it again.
 export const XSHARE_IDLE_MS = 6 * 60 * 60_000;
+export const XSHARE_IDLE_MIN_MS = 60_000;
+export const XSHARE_IDLE_MAX_MS = 31_536_000_000;
+/// Sentinel `chat_share_targets.used` value for `idleMs === 0` (permanent / no expiry).
+/// Satisfies `NO_EXPIRY_USED + XSHARE_IDLE_MS <= Number.MAX_SAFE_INTEGER`.
+export const NO_EXPIRY_USED = 9_000_000_000_000_000;
+
+/// Validate and normalize an optional `idleMs` share duration parameter.
+/// Omitted / `null` / `undefined` -> `XSHARE_IDLE_MS`; `0` -> permanent; else integer in `[60_000, 31_536_000_000]`.
+export function parseXshareIdleMs(v: unknown): number {
+  if (v === undefined || v === null) return XSHARE_IDLE_MS;
+  if (typeof v !== "number" || !Number.isFinite(v) || !Number.isInteger(v)) {
+    throw new Error(`idleMs must be 0 (never expires) or an integer between ${XSHARE_IDLE_MIN_MS} and ${XSHARE_IDLE_MAX_MS}`);
+  }
+  if (v === 0) return 0;
+  if (v < XSHARE_IDLE_MIN_MS || v > XSHARE_IDLE_MAX_MS) {
+    throw new Error(`idleMs must be 0 (never expires) or an integer between ${XSHARE_IDLE_MIN_MS} and ${XSHARE_IDLE_MAX_MS}`);
+  }
+  return v;
+}
 
 /// Why a chat once shared with an agent's workspace is not now.
 export const LAPSED = "that chat's share with your workspace lapsed, unused for 6 hours: a person of its workspace must share it again (by @-mentioning it in a message to you, or in its chat info)";
 
+export function lapsedMessage(idleMs: number = XSHARE_IDLE_MS): string {
+  if (idleMs === XSHARE_IDLE_MS) return LAPSED;
+  let dur: string;
+  if (idleMs % 86_400_000 === 0) {
+    const d = idleMs / 86_400_000;
+    dur = `${d} ${d === 1 ? "day" : "days"}`;
+  } else if (idleMs % 3_600_000 === 0) {
+    const h = idleMs / 3_600_000;
+    dur = `${h} ${h === 1 ? "hour" : "hours"}`;
+  } else if (idleMs % 60_000 === 0) {
+    const m = idleMs / 60_000;
+    dur = `${m} ${m === 1 ? "minute" : "minutes"}`;
+  } else {
+    const s = Math.max(1, Math.round(idleMs / 1000));
+    dur = `${s} ${s === 1 ? "second" : "seconds"}`;
+  }
+  return `that chat's share with your workspace lapsed, unused for ${dur}: a person of its workspace must share it again (by @-mentioning it in a message to you, or in its chat info)`;
+}
+
 /// A chat shared with other workspaces (chat_shares): each workspace with when its agents last read
-/// it or wrote to it, or it was shared with them (`used`).
+/// it or wrote to it, or it was shared with them (`used`), and its idle expiry (`idleMs`, 0 = never).
 /// `thread`: the one chat it gives (chat_shares.thread; null: shared before it was kept, which gives none).
-export type ChatShare = { to: { workspace: string; name: string; used: number }[]; write: boolean; by: string; at: number; thread: number | null };
+export type ChatShare = { to: { workspace: string; name: string; used: number; idleMs: number }[]; write: boolean; by: string; at: number; thread: number | null };
 
 /// A chat_shares row as stored: every workspace it names, those whose share lapsed too (one kept from before `used`
-/// was used when it was shared).
+/// was used when it was shared; one without `idleMs` defaults to `XSHARE_IDLE_MS`).
 export function toChatShare(r: Json): ChatShare {
   let to: Json = [];
   try {
     to = JSON.parse(r.shared);
   } catch {}
   const list = Array.isArray(to)
-    ? to.filter((t: Json) => typeof t?.workspace === "string").map((t: Json) => ({ workspace: t.workspace as string, name: String(t.name ?? t.workspace), used: typeof t.used === "number" ? t.used : r.at }))
+    ? to.filter((t: Json) => typeof t?.workspace === "string").map((t: Json) => ({
+      workspace: t.workspace as string,
+      name: String(t.name ?? t.workspace),
+      used: typeof t.used === "number" ? t.used : r.at,
+      idleMs: typeof t.idleMs === "number" && Number.isSafeInteger(t.idleMs) && t.idleMs >= 0 ? t.idleMs : XSHARE_IDLE_MS,
+    }))
     : [];
   return { to: list, write: r.write === 1, by: r.by, at: r.at, thread: typeof r.thread === "number" ? r.thread : null };
 }
 
-/// Whether a workspace's share is still on at `now`: used within XSHARE_IDLE_MS.
-export const shareLive = (t: { used: number }, now: number) => now - t.used < XSHARE_IDLE_MS;
+/// Whether a workspace's share is still on at `now`: permanent (`idleMs === 0`) or used within `idleMs`.
+export const shareLive = (t: { used: number; idleMs?: number }, now: number) => {
+  const idle = t.idleMs ?? XSHARE_IDLE_MS;
+  return idle === 0 || now - t.used < idle;
+};
 
 /// A share as it is at `now`: the workspaces it is still on for; null when none.
 export function liveShare(share: ChatShare, now: number): ChatShare | null {
@@ -708,7 +800,7 @@ export const toMembership = (r: Json): Membership => ({ thread: r.thread, sessio
 export function entryColumns(e: EntryRow): Json {
   return {
     thread: e.thread, n: e.n, kind: e.kind, target: e.target, ts: e.ts, author_kind: e.authorKind, author: e.author, text: e.text,
-    attachments: jsonList<Attachment>(e.attachments, attachment), quotes: jsonList<Quote>(e.quotes, quote), declared: e.declared,
+    attachments: jsonList<Attachment>(e.attachments, entryAttachment(e.authorKind, e.kind, e.letter)), quotes: jsonList<Quote>(e.quotes, quote), declared: e.declared,
     client: e.client, profile: e.profile, runtime: e.runtime, options: e.options === undefined ? null : JSON.stringify(e.options),
     card: e.card === undefined ? null : JSON.stringify(e.card), at: e.at,
     agent_identity: e.agentIdentity === undefined ? null : JSON.stringify(e.agentIdentity), letter: e.letter === undefined ? null : JSON.stringify(e.letter),
@@ -726,7 +818,7 @@ export function toEntry(r: Json): EntryRow {
   return {
     agentIdentity: parsed(r.agent_identity), thread: r.thread, n: r.n, kind: r.kind === "edit" ? "edit" : "message",
     target: r.target, ts: r.ts, authorKind: authorKind(r.author_kind), author: r.author, text: r.text,
-    attachments: fromJsonList(r.attachments, attachment), quotes: fromJsonList(r.quotes, quote), declared: r.declared,
+    attachments: fromJsonList(r.attachments, entryAttachment(r.author_kind, r.kind, r.letter)), quotes: fromJsonList(r.quotes, quote), declared: r.declared,
     client: r.client, profile: r.profile, runtime: r.runtime ?? null, options: parsed(r.options), card: parsed(r.card), at: r.at,
     ...withLetter(r.letter), ...withChange(r.change), ...withNoticeCode(r.notice), ...withProposal(r.proposal), ...withFromBot(r.from_bot),
   };
@@ -885,16 +977,23 @@ export const LIVE_WITNESSES_ON_PROFILES = "SELECT p.value AS profile, (SELECT s.
 /// The profile of one session `?1` if it is currently unarchived and not handed away (O(1) primary-key lookup).
 export const LIVE_PROFILE_OF_SESSION = "SELECT s.profile AS profile FROM sessions s WHERE s.key = ?1 AND s.archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM handed_over h WHERE h.session = s.key) LIMIT 1";
 /// Each of sessions ?1's last job made (its rowid within the session's index) and where it stands: one statement.
-export const LAST_JOBS_OF = "SELECT session_key AS k, rowid AS r, ended_at AS e, state FROM jobs WHERE rowid IN (SELECT MAX(rowid) FROM jobs INDEXED BY jobs_by_session WHERE session_key IN (SELECT value FROM json_each(?1)) GROUP BY session_key)";
+export const LAST_JOBS_OF = "SELECT session_key AS k, rowid AS r, ended_at AS e, state FROM jobs WHERE rowid IN (SELECT (SELECT rowid FROM jobs INDEXED BY jobs_by_session WHERE session_key = je.value ORDER BY rowid DESC LIMIT 1) FROM json_each(?1) je)";
 export const JOB_AT_PORT = `SELECT id, name, port FROM (
   SELECT id, name, port, started_at FROM jobs INDEXED BY jobs_up WHERE state = 'running' AND port = ?1
   UNION ALL
   SELECT id, name, port, started_at FROM jobs INDEXED BY jobs_up WHERE state = 'exited' AND port = ?1
 ) ORDER BY started_at DESC LIMIT 1`;
 
-/// A session's jobs, the latest first, by the index on their session (schema.ts jobs_by_session): the main thread's and
+/// Default and maximum page size for bounded session/station job listings.
+export const SESSION_JOBS_DEFAULT_LIMIT = 100;
+export const SESSION_JOBS_MAX_LIMIT = 500;
+/// A session's jobs, the latest first, bounded by `?2` (`schema.ts` `jobs_by_session`): the main thread's and
 /// the readers'.
-export const SESSION_JOBS = "SELECT * FROM jobs WHERE session_key = ? ORDER BY started_at DESC";
+export const SESSION_JOBS = "SELECT * FROM jobs WHERE session_key = ?1 ORDER BY started_at DESC LIMIT ?2";
+/// A paginated slice of a session's jobs, newest first.
+export const SESSION_JOBS_PAGE = "SELECT * FROM jobs WHERE session_key = ?1 ORDER BY started_at DESC LIMIT ?2 OFFSET ?3";
+/// A bounded page of jobs across all sessions, newest first.
+export const ALL_JOBS_PAGE = "SELECT * FROM jobs ORDER BY started_at DESC LIMIT ?1 OFFSET ?2";
 
 /// The session that went on with a runtime's session (`?1`, `?2`: its current one, or one it ran in before), the latest
 /// active first: by the indexes on them (schema.ts sessions_by_runtime_id, runtime_sessions_by_id), not by asking every
@@ -957,7 +1056,18 @@ export const MESSAGE_PAGE_ENTRIES = `SELECT e.*, COALESCE(e.proposal, ep.proposa
 /// A context falling under half of what the call before sent (at least this much), on the same account and model, was
 /// compacted (sessions/pool.ts; what schema.ts USAGE_COMPACTIONS keeps).
 export const COMPACTED_FROM = 50_000;
+/// Bounded ring size of compaction timestamps persisted in `session_compactions`.
+export const COMPACTION_TIMES_MAX = 20;
+/// Window (ms) within which a usage-inferred compaction is deduplicated against an existing recorded compaction.
+export const COMPACTION_DEDUP_MS = 60_000;
 
 /// Who wrote in a thread, each with when they first did: as the database keeps them (schema.ts LIST_STATE
 /// thread_people), each's first message's time.
 export const PEOPLE_AT = "SELECT p.author, e.at FROM thread_people p JOIN entries e ON e.thread = p.thread AND e.n = p.first_n WHERE p.thread = ?";
+
+/// The chats ?1 of this station opened, ?2 of them at most, each with whether ?1 is told of it as its turns end (`heard`:
+/// led, or from before `led`, or one it was ever told of, `state` written by a notice, its words in ?1's agent's context
+/// even after it was handed to a person), by opened_chats_by_key alone (parent_station, parent, key, child_station: no
+/// sort, ?2 rows at most read whatever they are) (vault/mine.ts `ownChat`; Pion host_vault mine_chat.pion
+/// `LED_CHILDREN`, the same words).
+export const LED_CHILDREN = "SELECT child_station, child, (led IS NOT 0 OR state IS NOT NULL) AS heard FROM opened_chats WHERE parent_station = '' AND parent = ?1 ORDER BY key, child_station LIMIT ?2";

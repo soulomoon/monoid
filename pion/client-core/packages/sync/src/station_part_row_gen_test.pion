@@ -1,0 +1,236 @@
+// What a station's kept parts ask SQLite again on one account with several stations, on real SQLite (`sqlite_shell`):
+// `store::station_part_source` holds each kept part under its station's overview row and part row generations, so
+// another station's writes ask nothing again, its own write, a direct write, a rollback and a lost deferred commit
+// each ask once, and a missing part is asked every time; a station's part revisions are read again only once its own
+// rows may have moved, never for another station's projection or a projection write that changed no row.
+
+import "base_codec"
+import "effect"
+import "outbox"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+let RPG_A : String = "ws/a"
+let RPG_B : String = "ws/b"
+
+/// What each step asked against what it should have: every step is checked, then all of them said at once.
+struct RpgSteps {
+  lines : Array[String]
+  mut failed : Bool
+}
+
+fn RpgSteps::new() -> RpgSteps {
+  RpgSteps::{ lines: [], failed: false }
+}
+
+fn RpgSteps::expect(self : RpgSteps, label : String, got : Int, want : Int) -> Unit {
+  self.lines.push(label + ": " + got.to_string() + " (want " + want.to_string() + ")")
+  if got != want { self.failed = true }
+}
+
+fn RpgSteps::check(self : RpgSteps, what : Bool, label : String) -> Unit {
+  self.lines.push(label + ": " + (if what { "ok" } else { "WRONG" }))
+  if !what { self.failed = true }
+}
+
+fn RpgSteps::done(self : RpgSteps, name : String) -> Unit {
+  if self.failed { panic("station part row gen: " + name + "\n" + self.lines.join("\n")) }
+}
+
+fn rpg_doc(id : String, users : Array[String], decisions : Bool) -> String {
+  let us : Array[base_codec::Json] = []
+  for u in users { us.push(base_codec::json_str(u)) }
+  base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_str(id)),
+    ("name", base_codec::json_str("Station " + id)),
+    ("slackUsers", base_codec::json_arr(us)),
+    ("counts", base_codec::json_obj([("running", base_codec::json_int(1))])),
+    ("automaticDecisions", base_codec::json_bool(decisions)),
+    ("profiles", base_codec::json_arr([base_codec::json_obj([("id", base_codec::json_str("p1")), ("email", base_codec::json_str("lin@example.com"))])])),
+  ]))
+}
+
+fn rpg_tell(ev : StationEvents, name : String, data : String) -> Unit {
+  match ev.apply_sse_batch([wire::Event::{ id: None, name, data }]) {
+    sql::SqlResult::Err(e) => panic("station part row gen: " + name + ": " + e.to_string())
+    _ => ()
+  }
+}
+
+fn rpg_patch(ev : StationEvents, set : Array[(String, base_codec::Json)]) -> Unit {
+  rpg_tell(ev, "overview-patch", base_codec::json_stringify(base_codec::json_obj([("set", base_codec::json_obj(set))])))
+}
+
+/// Station A's events (the core's own) and station B's on the same account database.
+fn rpg_setup(rt : effect::Runtime, sh : sqlite_shell::SqliteShell, name : String) -> (ClientCore, StationEvents, StationEvents) {
+  let core = sqc_core(rt, sh, name)
+  let ob : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let tr = StationTransport::{
+    request_k: fn(_m, _p, _h, _b, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+    stream_k: fn(_p, _h, _c, _k) -> Unit { () },
+  }
+  let b = StationEvents::new("ws", RPG_B, core.db, ob, tr)
+  rpg_tell(core.events, "overview", rpg_doc("a", ["U1"], false))
+  rpg_tell(b, "overview", rpg_doc("b", ["U9"], false))
+  if !core.db.verified_tables.contains("station_part_made") || !store::row_cache_trusted(core.db) {
+    panic("station part row gen: projections written directly on a trusted handle")
+  }
+  (core, core.events, b)
+}
+
+/// The kept parts read here: (column, profile, the statement's head).
+fn rpg_columns() -> Array[(String, Option[String], String)] {
+  [
+    ("chat", None, "SELECT chat IS NOT NULL, chat FROM station_part WHERE"),
+    ("part", None, "SELECT part IS NOT NULL, part FROM station_part WHERE"),
+    ("row", None, "SELECT row IS NOT NULL, row FROM station_part WHERE"),
+    ("profiled", None, "SELECT profiled IS NOT NULL, profiled FROM station_part_profiles WHERE"),
+    ("profiles", Some("p1"), "SELECT profiles IS NOT NULL, profiles -> ?2 FROM station_part_profiles WHERE"),
+  ]
+}
+
+fn rpg_source(db : sql::Sql, station : String, column : String, profile : Option[String]) -> (Option[String], Bool) {
+  match store::station_part_source(db, station, column, profile~) {
+    sql::SqlResult::Ok(v) => v
+    sql::SqlResult::Err(e) => panic("station part row gen: read " + column + ": " + e.message)
+  }
+}
+
+/// Read every kept part of `station` once, and how many statements each asked.
+fn rpg_read_all(sh : sqlite_shell::SqliteShell, db : sql::Sql, station : String) -> Int {
+  let start = sh.ran.length()
+  for c in rpg_columns() {
+    let (text, kept) = rpg_source(db, station, c.0, c.1)
+    if !kept || text.is_none() { panic("station part row gen: " + station + " " + c.0 + " kept") }
+  }
+  sh.ran.length() - start
+}
+
+fn rpg_chat(db : sql::Sql, station : String) -> String {
+  match rpg_source(db, station, "chat", None) {
+    (Some(t), true) => t
+    _ => panic("station part row gen: " + station + " chat not kept")
+  }
+}
+
+fn rpg_asked(sh : sqlite_shell::SqliteShell, from : Int, head : String) -> Int {
+  let mut n = 0
+  for i in from..<sh.ran.length() {
+    if sh.ran[i].starts_with(head) { n += 1 }
+  }
+  n
+}
+
+test "real SQLite: kept parts are asked once a station, kept across another station's writes, and asked again as their own rows may move" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let (core, a, b) = rpg_setup(rt, sh, "rpg-source")
+  let db = core.db
+  let steps = RpgSteps::new()
+  let n = rpg_columns().length()
+  steps.expect("A first read of 5 parts", rpg_read_all(sh, db, RPG_A), n)
+  steps.expect("A read again", rpg_read_all(sh, db, RPG_A), 0)
+  steps.expect("B first read of 5 parts", rpg_read_all(sh, db, RPG_B), n)
+  steps.expect("B read again", rpg_read_all(sh, db, RPG_B), 0)
+  steps.expect("A read after B's first reads", rpg_read_all(sh, db, RPG_A), 0)
+  // B's overview and its projection written: A asks nothing again, B once a part.
+  rpg_patch(b, [("automaticDecisions", base_codec::json_bool(true))])
+  rpg_tell(b, "overview", rpg_doc("b", ["U9", "U8"], true))
+  steps.expect("A after B's projection writes", rpg_read_all(sh, db, RPG_A), 0)
+  steps.expect("B after its own projection writes", rpg_read_all(sh, db, RPG_B), n)
+  // A's own projection written: A once a part, B nothing.
+  rpg_patch(a, [("slackUsers", base_codec::json_arr([base_codec::json_str("U1"), base_codec::json_str("U2")]))])
+  steps.expect("A after its own projection write", rpg_read_all(sh, db, RPG_A), n)
+  steps.check(rpg_chat(db, RPG_A).contains("U2"), "A's new chat part read")
+  steps.expect("B after A's projection write", rpg_read_all(sh, db, RPG_B), 0)
+  // A direct write to A's part, then to A's station row: each asked again once, the new value read.
+  let p = [base_codec::json_str(RPG_A)]
+  match db.run("UPDATE station_part SET chat = '{\"direct\":1}' WHERE address = ?", params=p) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let direct_at = sh.ran.length()
+  steps.check(rpg_chat(db, RPG_A) == "{\"direct\":1}" && rpg_chat(db, RPG_A) == "{\"direct\":1}", "a direct part write read")
+  steps.expect("a direct part write asked", sh.ran.length() - direct_at, 1)
+  match db.run("UPDATE station SET confirmed = 1 WHERE address = ? AND kind = 'overview'", params=p) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let station_at = sh.ran.length()
+  let _ = rpg_chat(db, RPG_A)
+  let _ = rpg_chat(db, RPG_A)
+  steps.expect("a direct station write asked", sh.ran.length() - station_at, 1)
+  // A part read inside a transaction rolled back is not kept past it.
+  let lost = sql::Burst::new(db).in_tx(fn(tx : sql::Burst) -> sql::SqlResult[Unit] {
+    match tx.run("UPDATE station_part SET chat = '{\"rolled\":1}' WHERE address = ?", params=p) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    steps.check(rpg_chat(tx.db, RPG_A) == "{\"rolled\":1}", "the transaction's own write read")
+    sql::SqlResult::Err(shell::ShellError::{ message: "abandoned" })
+  })
+  steps.check(lost is sql::SqlResult::Err(_), "the burst rolled back")
+  let rolled_at = sh.ran.length()
+  steps.check(rpg_chat(db, RPG_A) == "{\"direct\":1}" && rpg_chat(db, RPG_A) == "{\"direct\":1}", "the committed part read after a rollback")
+  steps.expect("a rollback asked", sh.ran.length() - rolled_at, 1)
+  // A part read inside a deferred batch whose commit is lost is not kept past it.
+  let noop = fn(_due : () -> Unit) -> (() -> Unit) { fn() -> Unit { () } }
+  match db.run_soon("UPDATE station_part SET chat = '{\"soon\":1}' WHERE address = ?", p, noop) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  steps.check(rpg_chat(db, RPG_A) == "{\"soon\":1}", "the deferred write read before its commit")
+  sh.fail_commits = 1
+  steps.check(db.flush_soon() is sql::SqlResult::Err(_), "the deferred commit fails")
+  let soon_at = sh.ran.length()
+  steps.check(rpg_chat(db, RPG_A) == "{\"direct\":1}" && rpg_chat(db, RPG_A) == "{\"direct\":1}", "the committed part read after a lost commit")
+  steps.expect("a lost commit asked", sh.ran.length() - soon_at, 1)
+  // A missing part falls back to the overview, and is asked every time.
+  match db.run("DELETE FROM station_part WHERE address = ?", params=p) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let missing_at = sh.ran.length()
+  steps.check(rpg_source(db, RPG_A, "chat", None).1 == false && rpg_source(db, RPG_A, "chat", None).1 == false, "the overview read instead")
+  steps.expect("a missing part asked", rpg_asked(sh, missing_at, "SELECT chat IS NOT NULL, chat FROM station_part"), 2)
+  steps.done("kept parts")
+  sh.dispose()
+}
+
+test "real SQLite: a station's part revisions are not read again for another station's projection or a projection write that changed no row" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let (core, a, b) = rpg_setup(rt, sh, "rpg-revs")
+  let db = core.db
+  let steps = RpgSteps::new()
+  rpg_patch(a, [("name", base_codec::json_str("A0"))])
+  // B's projection written by its patch: A's next plain patch reads nothing again.
+  rpg_patch(b, [("automaticDecisions", base_codec::json_bool(true))])
+  let other_at = sh.ran.length()
+  rpg_patch(a, [("name", base_codec::json_str("A1"))])
+  rpg_patch(a, [("name", base_codec::json_str("A2"))])
+  steps.expect("A's part revisions after B's projection write", rpg_asked(sh, other_at, "SELECT h.part_rev"), 0)
+  // A patch of a projection's input (`builtAt`, of `software`) that leaves every projection as it was: its write
+  // changes no row and keeps A's revisions; a kept part is asked again only for A's overview row written.
+  steps.expect("A read before the unchanged projection", rpg_read_all(sh, db, RPG_A), rpg_columns().length())
+  let same_at = sh.ran.length()
+  rpg_patch(a, [("builtAt", base_codec::json_int(1700000000))])
+  steps.expect("A's part revisions after a projection write of no row", rpg_asked(sh, same_at, "SELECT h.part_rev"), 0)
+  steps.expect("A's projection statements that changed no row", rpg_asked(sh, same_at, "UPDATE station_part SET software"), 1)
+  rpg_patch(a, [("name", base_codec::json_str("A3"))])
+  steps.expect("A's part revisions after the next plain patch", rpg_asked(sh, same_at, "SELECT h.part_rev"), 0)
+  steps.expect("B read after A's patches", rpg_read_all(sh, db, RPG_B), rpg_columns().length())
+  steps.expect("B read again", rpg_read_all(sh, db, RPG_B), 0)
+  rpg_patch(a, [("name", base_codec::json_str("A4"))])
+  steps.expect("B read after A's plain patch", rpg_read_all(sh, db, RPG_B), 0)
+  // A's own projection written: its revisions read again once.
+  let own_at = sh.ran.length()
+  rpg_patch(a, [("automaticDecisions", base_codec::json_bool(true))])
+  rpg_patch(a, [("name", base_codec::json_str("A5"))])
+  steps.expect("A's part revisions after its own projection write", rpg_asked(sh, own_at, "SELECT h.part_rev"), 1)
+  steps.done("part revisions")
+  sh.dispose()
+}

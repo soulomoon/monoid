@@ -2,7 +2,7 @@
 //   Suite 1a: `doing.ts` (`FAILED_SHOWN_MS`, `heavy()`, `Doing` lifecycle & rechecking note vs `sync/doing.pion`)
 //   Suite 2a: `station/sync.ts` reconnect & read-retry exponential backoff (`RECONNECT_MS`, `RECONNECT_MAX_MS`, `retryAfter` vs `sync/station_events.pion`)
 //   Suite 2d: `sync/scheduler.ts` foreground preemption (`Scheduler` + `Runner` + `TestTime` vs `sync/sync_scheduler.pion`)
-//   Suite 3b: `prefs.ts` full `prefs.set` patch & validation semantics (20 steps incl. errors vs `store/prefs.pion` + `protocol/protocol.pion`)
+//   Suite 3b: `prefs.ts` full `prefs.set` patch & validation semantics (including rejections vs `store/prefs.pion` + `protocol/protocol.pion`)
 //
 // Directly imports `client/core-ts/src/*.ts` as 100% ground truth. Zero hardcoded expectations.
 
@@ -38,8 +38,8 @@ class ParityClient {
     this.proc.stderr.on("data", (d) => {
       this.stderr += d.toString("utf8");
     });
-    this.proc.stdout.on("data", (chunk) => {
-      this.buf += chunk.toString("utf8");
+    this.proc.stdout.setEncoding("utf8").on("data", (chunk) => {
+      this.buf += chunk;
       let nl;
       while ((nl = this.buf.indexOf("\n")) >= 0) {
         const line = this.buf.slice(0, nl);
@@ -87,17 +87,21 @@ const counts = {
 };
 
 before(() => {
-  builtBin = path.join(os.tmpdir(), `pion-client-core-parity-l5-${process.pid}`);
-  execFileSync(pioncBin, ["build", "-o", builtBin, "pion/client-core/packages/parity_cli"], {
-    cwd: repoRoot,
-    stdio: "inherit",
-  });
+  // (one build shared by the suites a run takes together, `PION_PARITY_BIN`, else its own)
+  if (process.env.PION_PARITY_BIN) builtBin = process.env.PION_PARITY_BIN;
+  else {
+    builtBin = path.join(os.tmpdir(), `pion-client-core-parity-l5-${process.pid}`);
+    execFileSync(pioncBin, ["build", "-o", builtBin, "pion/client-core/packages/parity_cli"], {
+      cwd: repoRoot,
+      stdio: "inherit",
+    });
+  }
   rpc = new ParityClient(builtBin);
 });
 
 after(() => {
   if (rpc) rpc.close();
-  if (builtBin && fs.existsSync(builtBin)) fs.unlinkSync(builtBin);
+  if (builtBin && builtBin !== process.env.PION_PARITY_BIN && fs.existsSync(builtBin)) fs.unlinkSync(builtBin);
   const total = Object.values(counts).reduce((a, b) => a + b, 0);
   console.log(
     `[parity-l5] total=${total} suite1a(doing)=${counts.suite1aDoing} suite2a(backoff)=${counts.suite2aBackoff} suite2d(preempt)=${counts.suite2dPreempt} suite3b(prefs)=${counts.suite3bPrefs} diffs=0`,
@@ -224,7 +228,7 @@ test("L5 Suite 2d: Foreground priority_shown/focused preempts idle sync (TS Sche
 // Suite 3b: `prefs.set` patch & validation semantics (`prefs.ts` vs `prefs.pion`)
 // ===========================================================================
 
-test("L5 Suite 3b: prefs.set patch semantics (20 steps: replace, null delete, map merge, fill:true, ONE_OF, reader, bars, validation) TS vs Pion 0 diffs", async () => {
+test("L5 Suite 3b: prefs.set patch semantics (replace, null delete, map merge, fill:true, ONE_OF, reader, bars, validation) TS vs Pion 0 diffs", async () => {
   const steps = [
     { patch: { appearance: "dark", accent: "custom:210", language: "en", onlyMine: true }, fill: false, now: 1000 },
     { patch: { onlyWatching: true }, fill: false, now: 1100 },
@@ -239,7 +243,15 @@ test("L5 Suite 3b: prefs.set patch semantics (20 steps: replace, null delete, ma
     { patch: { badgeKinds: { done: true } }, fill: false, now: 2000 },
     { patch: { chatTabs: { "st1:c1": { tabs: ["files"], active: "files" } } }, fill: false, now: 2100 },
     { patch: { chatTabs: { "st1:c2": { tabs: ["preview"], active: "preview" } } }, fill: false, now: 2050 },
+    { patch: { noticeWindow: "off" }, fill: false, now: 2060 },
+    { patch: { noticeWindowOnTop: "off" }, fill: false, now: 2070 },
+    { patch: { noticeWindow: null }, fill: false, now: 2080 },
+    { patch: { noticeWindow: "off", noticeWindowOnTop: null }, fill: false, now: 2090 },
     // Validation rejections (must error in BOTH TS and Pion)
+    { patch: { noticeWindow: null, noticeWindowOnTop: "on" }, fill: false, now: 2101 },
+    { patch: { noticeWindow: null, noticeWindowOnTop: true }, fill: false, now: 2102 },
+    { patch: { noticeWindowOnTop: "off", noticeWindow: "on" }, fill: false, now: 2103 },
+    { patch: { noticeWindowOnTop: "off", noticeWindow: false }, fill: false, now: 2104 },
     { patch: { chatTabs: { "st1:bad": { open: true } } }, fill: false, now: 2199 },
     { patch: { unknownFieldXyz: 123 }, fill: false, now: 2200 },
     { patch: { badge: "bogus" }, fill: false, now: 2201 },

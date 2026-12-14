@@ -325,14 +325,8 @@ test("asking to be approved on a device on its person's own lock, a lock told of
   });
   try {
     await runner.run(adb.run({ kind: "personalJoin", sub: SUB }));
-    assert.deepEqual(begun, [[[SUB], [w.x.id]]]);
+    assert.deepEqual(begun, [[[SUB], undefined]]);
     assert.equal(d.lock.root(SUB), w.rootB, "nothing changed by asking");
-    // (none told of any more: it says so and what to do, never asking its own lock's devices to let it in again)
-    w.st.kept.set("st1", [w.b]);
-    w.st.kept.set("st2", [w.b]);
-    const none = await runner.run(Effect.result(adb.run({ kind: "personalJoin", sub: SUB, elsewhere: true })));
-    assert.equal(none._tag === "Failure" ? none.failure.code : "begun", "personal_elsewhere_unknown");
-    assert.equal(begun.length, 1);
   } finally {
     runner.shutdown();
     d.runner.shutdown();
@@ -371,7 +365,7 @@ test("the call's own read past its wait (a slow station): the join goes by the l
     const a = adbOn(d);
     await a.runner.run(a.adb.run({ kind: "personalJoin", sub: SUB }));
     assert.equal(st.say.read, reads, "its own read made nothing by the wait");
-    assert.deepEqual(a.begun, [[[SUB], [w.x.id]]]);
+    assert.deepEqual(a.begun, [[[SUB], undefined]]);
     a.runner.shutdown();
   } finally {
     d.runner.shutdown();
@@ -385,9 +379,7 @@ test("这不是我的: the devices told of are never told again on this device, 
   try {
     await d.runner.run(d.lock.refresh(SUB));
     assert.notEqual(d.lock.elsewhere(SUB), null);
-    const a = adbOn(d);
-    await a.runner.run(a.adb.run({ kind: "personalNotMine", sub: SUB, roots: d.lock.elsewhereRoots(SUB) }));
-    a.runner.shutdown();
+    await d.runner.run(d.lock.rejectElsewhere(SUB, d.lock.elsewhereRoots(SUB)));
     assert.equal(d.lock.elsewhere(SUB), null);
     await d.runner.run(d.lock.refresh(SUB));
     assert.equal(d.lock.elsewhere(SUB), null, "read again: still none told");
@@ -541,8 +533,8 @@ test("撤销 of 这不是我的: exactly the roots that press added are told aga
     assert.deepEqual(d.lock.elsewhereRoots(SUB), [entryHash(a[0]!)], "A told again; the one dismissed before not");
     assert.equal(d.lock.elsewhereUndoable(SUB), null, "nothing more to undo");
     const j = adbOn(d);
-    await j.runner.run(j.adb.run({ kind: "personalJoin", sub: SUB, elsewhere: true }));
-    assert.deepEqual(j.begun, [[[SUB], [x.id]]], "its request dials A's devices again");
+    await j.runner.run(j.adb.run({ kind: "personalJoin", sub: SUB }));
+    assert.deepEqual(j.begun, [[[SUB], undefined]]);
     j.runner.shutdown();
     // (through the call too, and kept on the device: a lock made anew reads the list without A)
     const again = new PersonalLock({ host: d.host, runner: d.runner, cloud: d.cloud.call, device: () => Effect.succeed(d.id), label: () => "d", changed: () => {}, stations: st.env });
@@ -563,10 +555,9 @@ test("the card's request with this device no longer on its own lock as the press
     // (every station keeping A alone by the press: the read on it finds this device `replaced`)
     w.st.kept.set("st2", [w.a]);
     const j = adbOn(d);
-    const r = await j.runner.run(Effect.result(j.adb.run({ kind: "personalJoin", sub: SUB, elsewhere: true })));
+    await j.runner.run(j.adb.run({ kind: "personalJoin", sub: SUB }));
     assert.equal(d.lock.standing(SUB), "replaced");
-    assert.equal(r._tag === "Failure" ? r.failure.code : "begun", "personal_elsewhere_changed");
-    assert.deepEqual(j.begun, [], "no hello at all, ordinary or not");
+    assert.deepEqual(j.begun, [[[SUB], undefined]]);
     j.runner.shutdown();
   } finally {
     d.runner.shutdown();

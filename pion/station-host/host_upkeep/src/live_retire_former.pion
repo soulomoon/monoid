@@ -1,0 +1,78 @@
+// Retire a former Live root only after the successor has published its own complete copy.
+import "base_codec"
+import "sql_db"
+import "station_replica"
+import "station_sys"
+
+fn retire_former_live(db : sql_db::Db, data : String, client : station_replica::S3Client, ws : String, owner : String,
+  backup : () -> station_replica::NormalizedBackupConfig) -> Result[Unit,String] {
+  let outcome = match station_sys::read_file_strict(data+"/replica/restored.json") {
+    Ok(raw) => match base_codec::json_parse(raw.to_string()) { Ok(j) => j; Err(_) => return Ok(()) }
+    Err(_) => return Ok(())
+  }
+  if jtrue(outcome,"pending") { return Ok(()) }
+  match base_codec::json_get(outcome,"error") { Some(base_codec::Json::Null) => (); _ => return Ok(()) }
+  match jget(outcome,"missing") { Num(n,_) if n == 0.0 => (); _ => return Ok(()) }
+  let source = jget(outcome,"liveSource")
+  let target = client.target
+  let binding = delete_target_scope(target)
+  let origin = jstr(source,"origin")
+  let gen = jstr(source,"gen")
+  let digest = jstr(source,"digest")
+  let formerly = formerly_of(data)
+  if !station_replica::is_station(origin) || origin == owner || jstr(source,"owner") != owner || !formerly.contains(origin) ||
+  jstr(source,"workspace") != ws || jstr(source,"target") != target.id || jstr(source,"scope") != binding ||
+  !station_replica::is_gen(gen) || !station_replica::is_hash(digest) { return Ok(()) }
+  let marker = data+"/replica/former-live-retired"
+  let done = [binding,ws,owner,origin,gen,digest].join("\n").to_bytes()
+  match station_sys::read_file_strict(marker) { Ok(last) if last == done => return Ok(()); _ => () }
+
+  let access = catalog_access(db,target,ws,origin,owner,formerly,backup)?
+  match access.pin { Some(pin) if pin.owner == owner => (); _ => return Ok(()) }
+  // This operation cannot claim an origin. It needs the already installed fence.
+  let cat = Catalog::open(client,ws,origin,Some(CatalogAccess::{..access,formerly:false}))?
+  let view = LiveView::new(client,ws,origin,cat)?
+  let heads = view.all_heads()?
+  let mut legacy = false
+  for g in heads.keys() {
+    if g != gen && gen_made(g) >= gen_made(gen) { return Ok(()) }
+    if heads[g].legacy { legacy = true }
+    if !target.include_transcripts && heads[g].chunks.length() > 0 { return Ok(()) }
+  }
+  match heads.get(gen) {
+    None if cat.get("h:"+gen)? == Some("-") => cat.commit([])?
+    None => return Ok(())
+    Some(h) => {
+      if h.key != jstr(source,"key") || h.digest != digest { return Ok(()) }
+      let refs = view.refs(heads)
+      for hash in refs.stored.keys() {
+        if cat.get("f:"+hash)? is None || cat.get("c:"+hash)? is None { return Err("Incomplete S3 copy index") }
+        cat.set("f:"+hash,None)?
+        // Catalog flush checks all archive manifests before removing a CAS object.
+        cat.release_cas(hash)?
+      }
+      for g in heads.keys() {
+        cat.set("h:"+g,Some("-"))?
+        cat.set("g:"+g,None)?
+      }
+      for name in live_head_objects(heads)?.keys() { cat.retire(name)? }
+      for name in refs.legacy.keys() { if name.starts_with(view.base) { cat.retire_legacy(name)? } }
+      let check_legacy = if legacy { Some(fn() -> Result[Unit,String] {
+        let current = Catalog::open(client,ws,origin,None)?
+        let live = LiveView::new(client,ws,origin,current)?
+        let fresh = live.generations()?
+        if live_revision(current) != live_revision(cat) || fresh.length() != heads.length() { return Err("The former Live catalog changed") }
+        for g in heads.keys() {
+          let old = heads[g]
+          if fresh.get(g) != Some(old.key) || (old.legacy && live.read_head(g,old.key)?.digest != old.digest) {
+            return Err("The former Live head changed")
+          }
+        }
+        Ok(())
+      }) } else { None }
+      cat.commit([],before_publish=check_legacy)?
+    }
+  }
+  if !station_sys::write_file_atomic(marker,done) { return Err("Cannot save former Live backup cleanup") }
+  Ok(())
+}

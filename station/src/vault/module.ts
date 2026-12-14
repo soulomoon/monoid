@@ -35,7 +35,8 @@ export const VaultLive = Layer.effectDiscard(
     const plane = yield* ControlPlane;
     const cloud = plane.state;
     const { hub, remote, cardOutcomes, pages } = yield* Agents;
-    const vaults = vaultStore(store.db);
+    const previous = yield* Previous;
+    const vaults = vaultStore(store.db, previous.pid === null);
     // (what the vault's lock where no safe mode is made of besides the person logs: cloud/vault-lock.ts)
     const held = { version: () => vaults.version(), vaults: (w: string) => vaults.vaults(w), boxes: (w: string) => vaults.boxes(w), certOk: (l: LockState, c: BoxCert) => certOk(l, c) === null };
     // The lock a workspace's vault goes by (Cloud `vaultLock`): its lock in force where it is in security mode, else its
@@ -46,8 +47,13 @@ export const VaultLive = Layer.effectDiscard(
     };
     // What the process before held may come until it is gone (it gives it as it begins to hand over).
     let coming = true;
-    const previous = yield* Previous;
-    const writes = vaultWriteGate(previous.pid === null ? null : previous.exited);
+    const writes = vaultWriteGate(previous.pid === null ? null : previous.exited, wall.after, () => {
+      try { vaults.retireLegacyVaultTables(); return true; }
+      catch (error) {
+        log.error("vault", "could not finish vault migration", { error: String(error) });
+        return false;
+      }
+    });
     yield* Effect.addFinalizer(() => Effect.sync(() => writes.close()));
     const browsers = yield* Browser;
     // The vault's secrets, asked for by agents and granted from the members' apps.
@@ -163,6 +169,7 @@ export const VaultLive = Layer.effectDiscard(
         events,
         beforeWrite: () => writes.wait(),
         boxed: (l, cert) => secrets.boxed(l, cert),
+        now: () => wall.now(),
       }),
       ...requestRoutes({ secrets, plain: secrets.plain, lock: (ws, viewer) => lock(ws, viewer), events }),
       ...signInRoutes(signIns),

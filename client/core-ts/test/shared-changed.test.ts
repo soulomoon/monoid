@@ -579,17 +579,17 @@ test("build-keyed no-route cache skips POST /changed/shared on same old build an
   let coldSame: Core | undefined;
   let coldUpgraded: Core | undefined;
   try {
-    // Old station build 0.1.9000 returns 404 "no route POST /changed/shared".
-    s.gate.build = "0.1.9000";
+    // Old station build 0.1.9129 returns 404 "no route POST /changed/shared".
+    s.gate.build = "0.1.9129";
     s.changes.on = false;
     await run(s.core.inner.data.written);
-    s.core.inner.stations.link(ST)!.build = "0.1.9000";
+    s.core.inner.stations.link(ST)!.build = "0.1.9129";
     s.core.inner.stations.snapshot(ST);
     await s.host.time.pass(500, 50);
     await run(s.core.inner.data.written);
-    assert.equal(s.core.inner.data.sharedMeta(ST)?.noRouteBuild, "0.1.9000");
+    assert.equal(s.core.inner.data.sharedMeta(ST)?.noRouteBuild, "0.1.9129");
 
-    // Cold start against the SAME build 0.1.9000 -> skips POST /changed/shared directly!
+    // Cold start against the SAME build 0.1.9129 -> skips POST /changed/shared directly!
     s.core.close();
     await s.host.settle();
     let mark = s.host.requests.length;

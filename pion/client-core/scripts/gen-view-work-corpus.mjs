@@ -21,6 +21,7 @@ import { DatabaseSync, backup } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from "node:zlib";
+import { attachmentChange } from "../test/real-size-replay.mjs";
 
 const brotli = (buf) => brotliCompressSync(buf, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 9 } });
 
@@ -215,9 +216,12 @@ if (isMainThread) {
       }
       let now = base + 300;
       let vaultReqSeq = 0;
+      const initialEntries = extractThreadEntries(long ? fixtureLong : fixtureShort);
+      let summary;
       const causes = [];
       for (const [name, cause] of Object.entries(CAUSES)) {
-        if (long && !cause.long) continue;
+        // As in real-size-corpus, Maple's model toggle shares the off sample and its clock tick.
+        if (name === "modelToggle" || (long && !cause.long)) continue;
         const key = long ? `${name} six pages` : name;
         const ops = [];
         let extraMs = cause.ms ?? 1000;
@@ -357,7 +361,14 @@ if (isMainThread) {
         const data = {
           putChat: (st, body) => add(st, "chat-shared", body),
           dropChat: (st, cid) => add(st, "chat-shared-removed", { id: cid }),
-          putThread: (st, body) => add(st, "thread", body),
+          patchOverview: (st, _set, _del, profilesPatch) => {
+            add(st, "overview-patch", { profilesPatch });
+            return true;
+          },
+          putThread: (st, body) => {
+            if (st === station && body.id === size.CHAT.thread) summary = body;
+            add(st, "thread", body);
+          },
           putSummary: (st, body) => add(st, "session", body),
           putJob: (st, body) => add(st, "job", body),
           patchDetail: () => {},
@@ -433,7 +444,14 @@ if (isMainThread) {
           store: { inUse: () => false, invalidateAll: () => {} },
           window: (topic, rows) => ops.push({ op: "viewwork.wire", args: { msg: { call: "chats.window", params: { ...topic, rows } } } }),
         };
-        cause.run({
+        if (name === "attachmentRevision") {
+          // Revise a placed picture still on screen after the latest message, without changing its words or number.
+          const original = initialEntries.entries.findLast((e) => e.authorKind === "agent" && e.attachments?.[0]?.name.endsWith(".png"));
+          const file = original.attachments[0];
+          const entry = { ...original, attachments: [{ ...file, path: file.path.replace(".png", "-corrected.png") }] };
+          const page = { last: summary.last, entries: [entry], revisedThrough: 1 };
+          attachmentChange(station, summary, page, (path, body, st) => reply(st, path, body), add);
+        } else cause.run({
           t,
           base,
           chat: (long ? size.CHAT_MESSAGES : size.OPENS) * shown,
@@ -447,6 +465,7 @@ if (isMainThread) {
           },
           screensAre: (body) => add(station, "screens", body),
         });
+        if (name === "off") CAUSES.modelToggle.run({ t, base });
         assert.deepEqual(unsupported, [], `generator had unsupported inputs on ${id}/${key}`);
         causes.push({ key, name, advanceMs: extraMs, ops });
         now += extraMs;
@@ -454,7 +473,7 @@ if (isMainThread) {
       runs.push({
         long,
         asked,
-        initialEntries: extractThreadEntries(long ? fixtureLong : fixtureShort),
+        initialEntries,
         causes,
       });
     }

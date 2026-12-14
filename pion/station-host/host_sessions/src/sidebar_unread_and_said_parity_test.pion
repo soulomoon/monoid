@@ -39,6 +39,7 @@ fn su_ask(args : Array[(String, base_codec::Json)]) -> base_codec::Json {
 
 fn su_open_db(path : String) -> sql_db::Db {
   let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic("create db: " + e.message) }
+  if path != ":memory:" { let _ = db.exec("PRAGMA synchronous = OFF;") }
   debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
   debug_assert(read_indexes(db).is_ok(), "read_indexes")
   let _ = db.exec(
@@ -135,7 +136,7 @@ test "parity(sidebar-unread-bounded): 5000-msg zero-count sidebar, viewer/letter
     Ok(other) => panic("thread_list_of non-arr: " + base_codec::json_stringify(other))
     Err(e) => panic("thread_list_of failed: " + readops_core::read_error_message(e))
   }
-  debug_assert(tlist.length() == 1 && base_codec::json_eq(readops_core::json_val_or_null(tlist[0], "unread"), base_codec::json_int(5000)), "thread_list_of exact 5000")
+  debug_assert(tlist.length() == 1 && base_codec::json_eq(readops_core::json_val_or_null(tlist[0], "unread"), base_codec::json_int(100)), "thread_list_of capped at 100")
 
   let mut unread_scans = 0
   db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
@@ -330,7 +331,7 @@ fn su_drain_said_builder(
   steps
 }
 
-test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool MemberSaidReadJob -> ReadIndexBuilder said_step recovery, handover gating, round-robin fairness, canonical path, cancel, busy, and stop release" {
+test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> the read lane's bounded prepare_said -> ReadIndexBuilder said_step recovery, handover gating, round-robin fairness, canonical path, cancel, busy, and stop release" {
   let dir = lrm_tmp_dir("sidebar-said-recovery")
   debug_assert(station_sys::write_file_atomic(dir + "/config.json", "{\"connects\":[]}".to_bytes()), "write config.json")
   debug_assert(host_native::acquire_shell(dir), "acquire_shell")
@@ -384,12 +385,12 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
     [("viewer", me), ("sessions", base_codec::json_arr([])), ("threads", base_codec::json_arr([]))]
   }
 
-  // 1) Production WaitPool deferral + handover gating + even-length round-robin fairness (P1-1, P1-2, P2-1):
-  //    Actor fast path (`cancel=None`) returns 503 SAID_PENDING without blocking or writing;
+  // 1) Handover gating + even-length round-robin fairness (P1-1, P1-2, P2-1):
+  //    A read given nothing to wait with returns 503 SAID_PENDING without blocking or writing;
   //    `parse_said_pending_from_reply_body` extracts `[t0, t1]` (excluding short `t2`);
   //    handover gate blocks writes until `release_active_read_index_handover` (wired to actor `Serving`);
   //    even-length `[t0, t1]` strictly alternates `[t0, t1, t0, t1]` (no double-rotation starvation);
-  //    WaitPool `MemberSaidReadJob::execute` returns HTTP 200 with exact `said.other == 1` and short chat untouched.
+  //    the lane's read returns HTTP 200 with exact `said.other == 1` and short chat untouched.
   let (p1, db1, tids1) = make_fixture("stillfail", [150, 140, 10])
   let b1 = ReadIndexBuilder::new(p1, host_runtime::CancelToken::new(), handover_open=false)
   b1.finish_work(ReadIndexWork::JobEnds)
@@ -401,7 +402,7 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
     "canonical_db_path matches ./stillfail.db",
   )
 
-  let first_rep = answer_read_at(db1, dir, Map::new(), "en", "sharedChats", shared_fields(), 1000L)
+  let first_rep = answer_read_at(ReadConn::of(db1), dir, Map::new(), "en", "sharedChats", shared_fields(), 1000L)
   debug_assert(first_rep.status == 503, "actor fast path returns 503 SAID_PENDING: " + first_rep.status.to_string())
   let deferred_tids = match parse_said_pending_from_reply_body(first_rep.body) {
     Some(ts) => ts
@@ -412,47 +413,25 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
     "deferred threads are [t0, t1] excluding short t2",
   )
   // Unrelated read succeeds immediately while handover gate is closed.
-  let unrelated = answer_read_at(db1, dir, Map::new(), "en", "sharedChats", empty_fields(), 1000L)
+  let unrelated = answer_read_at(ReadConn::of(db1), dir, Map::new(), "en", "sharedChats", empty_fields(), 1000L)
   debug_assert(
     unrelated.status == 200 && (unrelated.body == "[]" || unrelated.body.contains("\"rows\":[]")),
     "unrelated read succeeds during handover: " + unrelated.body,
   )
 
-  // 1a) Production `defer_said_pending_reply` (P1-B, P2-a):
-  //     - GET /chats?shared=1 with 503 SAID_PENDING -> returns None and submits Job::MemberSaidRead to WaitPool;
-  //     - POST /changed/shared with 503 SAID_PENDING -> returns None and submits Job::MemberSaidRead to WaitPool;
-  //     - POST /threads/1/archive (write route) -> NOT deferred (returns Some(rep), pool untouched).
-  let fake_inbox = host_mesh::PlaneInbox::new()
-  let defer_pool = WaitPool::new(2, 4)
-  let defer_stop = host_runtime::CancelToken::new()
-  let ask_get = host_mesh::MemberAsk::new(viewer_rec, "GET", "/chats?shared=1", "{}", "", 1L, fake_inbox)
-  debug_assert(
-    defer_said_pending_reply(dir, Map::new(), defer_stop, defer_pool, ask_get, "/chats", "shared=1", first_rep).is_none(),
-    "GET /chats?shared=1 with 503 SAID_PENDING must defer to WaitPool (return None)",
-  )
-  let queued_job = match defer_pool.queue.recv_timeout(100L) {
-    Ok(Some(Job::MemberSaidRead(j))) => j
-    _ => panic("expected Job::MemberSaidRead submitted to WaitPool")
+  // 1a) A member's read on the read lane waits for the builder's said state (`prepare_said`, bounded by its budget's
+  //     `said_ms`), never writing it itself: while the handover gate is closed it times out 503 SAID_PENDING, its
+  //     keys left to the builder, no guard written (what the wait pool's deferred `MemberSaidReadJob` did before).
+  let lane_read = fn(tok : host_runtime::CancelToken, now : Int64) -> host_http::Reply {
+    let b = BringBudget::{ ..BringBudget::with_clock(fn() -> Int64 { now }, true), said_ms: 30L }
+    match member_read_view_at(ReadConn::of(db1), dir, Map::new(), viewer_rec, "{}", "/chats", "shared=1", now, cancel=Some(tok), bring=Some(b)) {
+      Some(r) => r
+      None => panic("GET /chats?shared=1 is a read")
+    }
   }
-  debug_assert(
-    queued_job.threads.length() == 2 && queued_job.threads.contains(tids1[0]) && queued_job.threads.contains(tids1[1]),
-    "queued MemberSaidReadJob carries [t0, t1]",
-  )
-  let ask_changed = host_mesh::MemberAsk::new(viewer_rec, "POST", "/changed/shared", "{}", "{}", 2L, fake_inbox)
-  debug_assert(
-    defer_said_pending_reply(dir, Map::new(), defer_stop, defer_pool, ask_changed, "/changed/shared", "", first_rep).is_none(),
-    "POST /changed/shared with 503 SAID_PENDING must defer to WaitPool",
-  )
-  match defer_pool.queue.recv_timeout(100L) {
-    Ok(Some(Job::MemberSaidRead(_))) => ()
-    _ => panic("expected Job::MemberSaidRead for POST /changed/shared")
-  }
-  let ask_write = host_mesh::MemberAsk::new(viewer_rec, "POST", "/threads/1/archive", "{}", "{}", 3L, fake_inbox)
-  match defer_said_pending_reply(dir, Map::new(), defer_stop, defer_pool, ask_write, "/threads/1/archive", "", first_rep) {
-    Some(r) => debug_assert(r.status == 503, "write route returned directly as 503")
-    None => panic("POST /threads/1/archive write route must NOT be deferred to MemberSaidReadJob")
-  }
-  defer_pool.stop()
+  let gated_lane = lane_read(host_runtime::CancelToken::new(), 1000L)
+  debug_assert(gated_lane.status == 503 && gated_lane.body.contains(readops_core::SAID_PENDING), "gated lane read times out boundedly with 503: " + gated_lane.body)
+  debug_assert(su_count(db1, "SELECT COUNT(*) AS n FROM said_state_guard", []) == 0L, "gated lane read wrote no guard")
 
   // 1b) Bounded `prepare_said` wait (P1-B Mutation ② + P2-b + R4 P1 background promotion):
   //     While handover gate is closed, `prepare_said(..., max_wait_ms=30L)` MUST block until deadline,
@@ -466,20 +445,6 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
     Ok(_) => panic("prepare_said must NOT return Ok(()) while handover gate is closed and threads are unready")
   }
   debug_assert(su_count(db1, "SELECT COUNT(*) AS n FROM said_state_guard", []) == 0L, "timed-out prepare_said wrote no guard")
-  // Bounded `MemberSaidReadJob::execute` while gated returns 503 cleanly instead of starving WaitPool.
-  let gated_job = MemberSaidReadJob::{
-    data: dir,
-    names: [],
-    ask: ask_get,
-    path: "/chats",
-    query: "shared=1",
-    threads: deferred_tids,
-    stop: host_runtime::CancelToken::new(),
-    cancel: host_runtime::CancelToken::new(),
-  }
-  let gated_exec = gated_job.execute(1000L, max_wait_ms=30L)
-  debug_assert(gated_exec.status == 503 && gated_exec.body.contains(readops_core::SAID_PENDING), "gated MemberSaidReadJob times out boundedly with 503")
-
   // Handover gate blocks all writes before `release_active_read_index_handover`.
   let wdb1 = match sql_db::Db::attach(p1) { Ok(d) => d; Err(e) => panic("attach wdb1: " + e.message) }
   let scans1 : Map[Int64, builders_requested::SaidScan] = Map::new()
@@ -518,23 +483,11 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
     "even-length said_queue strictly alternates [t0, t1, t0, t1]",
   )
 
-  // Verify cancelled `MemberSaidReadJob::execute` returns exact 503 read cancelled.
-  let job_canc = MemberSaidReadJob::{
-    data: dir,
-    names: [],
-    ask: ask_get,
-    path: "/chats",
-    query: "shared=1",
-    threads: deferred_tids,
-    stop: host_runtime::CancelToken::new(),
-    cancel: {
-      let c = host_runtime::CancelToken::new()
-      host_runtime::cancel(c)
-      c
-    },
-  }
-  let canc_exec = job_canc.execute(1001L)
-  debug_assert(canc_exec.status == 503 && canc_exec.body.contains("read cancelled"), "cancelled MemberSaidReadJob returns 503 read cancelled")
+  // A cancelled lane read returns exactly 503 read cancelled.
+  let canc_tok = host_runtime::CancelToken::new()
+  host_runtime::cancel(canc_tok)
+  let canc_exec = lane_read(canc_tok, 1001L)
+  debug_assert(canc_exec.status == 503 && canc_exec.body.contains("read cancelled"), "cancelled lane read returns 503 read cancelled")
   // Verify `prepare_said` rejects pre-cancelled token.
   let precancel_prep = host_runtime::CancelToken::new()
   host_runtime::cancel(precancel_prep)
@@ -542,11 +495,11 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
     match b1.prepare_said(deferred_tids, precancel_prep) { Err(m) => m.contains("read cancelled"); Ok(_) => false },
     "prepare_said rejects cancelled token",
   )
-  // Stop b1 (clearing active builder) and verify `queued_job.execute(1001L)` returns EXACT HTTP 200 (no tautology!)
+  // Stop b1 (clearing active builder) and verify the lane read returns EXACT HTTP 200 (no tautology!)
   // with `said.other == 1` for all 3 chats and short chat untouched.
   b1.stop()
-  let recovered = queued_job.execute(1001L)
-  debug_assert(recovered.status == 200, "MemberSaidReadJob::execute after drain returns exact 200: " + recovered.status.to_string() + " " + recovered.body)
+  let recovered = lane_read(host_runtime::CancelToken::new(), 1001L)
+  debug_assert(recovered.status == 200, "lane read after drain returns exact 200: " + recovered.status.to_string() + " " + recovered.body)
   let rows1 = match base_codec::json_parse(recovered.body) {
     Ok(base_codec::Json::Arr(rs)) => rs
     Ok(obj) => match readops_core::json_val_or_null(obj, "rows") {
@@ -734,12 +687,14 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
   }
   su_run(db_mem, "UPDATE thread_state SET said_other_known = 0 WHERE thread = ?1", [sql_db::int64_to_json(tid_mem)])
   let pending_msg = readops_core::SAID_PENDING + "[" + tid_mem.to_string() + "]"
-  // 6a. cancel=None (actor thread) NEVER enters sync said_step loop.
-  debug_assert(bring_on(db_mem, pending_msg, cancel=None) is Ok(false), "cancel=None never blocks actor")
-  debug_assert(su_count(db_mem, "SELECT said_other_known AS n FROM thread_state WHERE thread=?1", [sql_db::int64_to_json(tid_mem)]) == 0L, "cancel=None wrote nothing")
-  // 6b. handover-not-ready blocks fallback writes even with cancel=Some.
+  // 6a. A read given nothing to wait with (as the actor's were), or a member's on the lane, NEVER enters the sync
+  //     said_step loop: what the builder does not bring, a member's read does not write.
+  debug_assert(bring_on(ReadConn::of(db_mem), pending_msg, host_runtime::CancelToken::new(), None) is Ok(false), "no budget never writes said state")
+  debug_assert(bring_on(ReadConn::of(db_mem), pending_msg, host_runtime::CancelToken::new(), Some(BringBudget::with_clock(fn() -> Int64 { 1000L }, true))) is Ok(false), "a member's read writes no said state")
+  debug_assert(su_count(db_mem, "SELECT said_other_known AS n FROM thread_state WHERE thread=?1", [sql_db::int64_to_json(tid_mem)]) == 0L, "nothing written")
+  // 6b. handover-not-ready blocks fallback writes even for a read that waits.
   debug_assert(
-    match bring_on(db_mem, pending_msg, cancel=Some(host_runtime::CancelToken::new())) { Err(e) => e == pending_msg; _ => false },
+    match bring_on(ReadConn::of(db_mem), pending_msg, host_runtime::CancelToken::new(), Some(BringBudget::whole())) { Err(e) => e == pending_msg; _ => false },
     "fallback respects handover gate",
   )
   debug_assert(su_count(db_mem, "SELECT COUNT(*) AS n FROM said_state_guard", []) == 0L, "gated fallback wrote no guard")
@@ -751,7 +706,7 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
       host_runtime::cancel(mid_tok)
     }
   }))
-  let mid_res = bring_on(db_mem, pending_msg, cancel=Some(mid_tok))
+  let mid_res = bring_on(ReadConn::of(db_mem), pending_msg, mid_tok, Some(BringBudget::whole()))
   db_mem.set_query_observer(None)
   debug_assert(match mid_res { Err(e) => e == "read cancelled"; _ => false }, "mid-scan fallback cancel returns read cancelled")
   debug_assert(su_count(db_mem, "SELECT COUNT(*) AS n FROM said_state_guard", []) == 0L, "mid-scan fallback cancel deleted guard")
@@ -759,7 +714,7 @@ test "parity(sidebar-said-reader-recovery): bring_on SAID_PENDING -> WaitPool Me
   let ft1 = next_fallback_said_token()
   let ft2 = next_fallback_said_token()
   debug_assert(ft1.starts_with("bring-" + host_shim::pid().to_string() + "-") && ft1 != ft2, "fallback tokens carry pid+wall+seq: " + ft1)
-  let ok_mem = answer_read_at(db_mem, dir, Map::new(), "en", "sharedChats", shared_fields(), 1000L, cancel=Some(host_runtime::CancelToken::new()))
+  let ok_mem = answer_read_at(ReadConn::of(db_mem), dir, Map::new(), "en", "sharedChats", shared_fields(), 1000L, cancel=Some(host_runtime::CancelToken::new()))
   debug_assert(ok_mem.status == 200, "cancellable standalone bring_on recovers 200: " + ok_mem.status.to_string() + " " + ok_mem.body)
   debug_assert(su_count(db_mem, "SELECT said_other_known AS n FROM thread_state WHERE thread=?1", [sql_db::int64_to_json(tid_mem)]) == 1L, "standalone known=1")
   set_legacy_edits_handover_ready(prev_handover)

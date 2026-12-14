@@ -854,7 +854,7 @@ test("workspaceRead skips outflowUsage when options.usage is false while still r
   assert.deepEqual(got.stations.map((s) => s.chats.map((c: Json) => c.thread)), [[1], [2]]);
 });
 
-test("CommaStats runs 1s chat/nudge builds without outflowUsage, preserves usage rows, coalesces 60s usage builds, and retains unread usage retries", async () => {
+test("CommaStats runs 1s chat/nudge builds without outflowUsage, preserves usage rows, coalesces 60s builds of this station's usage, and retains unread usage retries", async () => {
   type Scheduled = { ms: number; fn: () => void; cancelled: boolean };
   const scheduled: Scheduled[] = [];
   const fakeAfter = (ms: number, fn: () => void) => {
@@ -872,7 +872,7 @@ test("CommaStats runs 1s chat/nudge builds without outflowUsage, preserves usage
   };
 
   let emitChange: ((fast?: boolean) => void) | null = null;
-  const calls: boolean[] = [];
+  const calls: (boolean | string)[] = [];
   let peerUsageMissing = true;
   let chatState = "working";
   let costCalls = 3;
@@ -881,6 +881,12 @@ test("CommaStats runs 1s chat/nudge builds without outflowUsage, preserves usage
     tempdir(),
     async (_from, to, options) => {
       const includeUsage = options?.usage !== false;
+      // (a build of this station's spending: its usage alone, none of its chats nor any other station)
+      if (options?.usageOf !== undefined) {
+        calls.push(`usage of ${[...options.usageOf].join(",") || "here"}`);
+        assert.deepEqual([options.usage, options.moved?.size, [...options.usageOf]], [false, 0, [""]]);
+        return { stations: [{ usage: { rows: [usageRow(dayOf(to), "s1", "ann@x", costCalls)], people: {} }, chats: [], gone: [] }], unread: [] };
+      }
       calls.push(includeUsage);
       if (includeUsage) {
         const day = dayOf(to);
@@ -933,7 +939,8 @@ test("CommaStats runs 1s chat/nudge builds without outflowUsage, preserves usage
     assert.ok(rows(stats.stats).some((r) => r.kind === "usage" && r.row?.session === "s2"), "peer usage landed on unread retry");
     assert.equal(active().some((t) => t.ms === 5_000), false, "unread retry cleared once full build succeeds");
 
-    // 4. Overlapping usage (60s) and fast chat (1s) events: 1s fires chats-only while 60s remains armed for usage.
+    // 4. Overlapping usage (60s) and fast chat (1s) events: 1s fires chats-only while 60s remains armed for this
+    // station's usage, read alone.
     costCalls = 9;
     chatState = "all_done";
     emitChange!(false);
@@ -947,8 +954,10 @@ test("CommaStats runs 1s chat/nudge builds without outflowUsage, preserves usage
     assert.equal(rows(stats.stats).find((r) => r.kind === "usage" && r.row?.session === "s1")?.row?.calls, 3, "usage waits for 60s timer");
     fireNext(60_000);
     await stats.settled();
-    assert.deepEqual(calls, [true, false, true, false, true]);
+    assert.deepEqual(calls, [true, false, true, false, "usage of here"]);
     assert.equal(rows(stats.stats).find((r) => r.kind === "usage" && r.row?.session === "s1")?.row?.calls, 9, "usage updated at 60s");
+    assert.ok(rows(stats.stats).some((r) => r.kind === "usage" && r.row?.session === "s2"), "the other station's usage kept");
+    assert.equal(rows(stats.tasks).find((r) => r.row?.task === "20@st-peer")?.row?.status, "done", "its Task rows kept");
   } finally {
     stats.close();
   }

@@ -1,0 +1,267 @@
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "store"
+
+fn window_ok[T](result : sql::SqlResult[T]) -> T {
+  match result {
+    sql::SqlResult::Ok(v) => v
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+}
+
+test "visible windows bound ties, hidden and unselected rows and keep the full SQL order" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = window_ok(store::open_account_db(s.sh, "windows")).db
+  window_ok(db.exec(
+    "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000) " +
+    "INSERT INTO chat(station,id,archived,ord,pinned_at,last_active,mine,json) " +
+    "SELECT CASE i%4 WHEN 0 THEN 'other/a' WHEN 1 THEN 'ws/c' WHEN 2 THEN 'ws/a' ELSE 'ws/b' END, " +
+    "printf('%05d',i),0,(i*37%71)/3.0,CASE WHEN i%7<>0 THEN 100 END,42,i%3," +
+    "CASE i%11 WHEN 1 THEN '{\"hidden\":true}' WHEN 2 THEN '{\"opener\":{\"led\":true}}' ELSE '{}' END FROM seq"
+  ))
+  let stations = ["ws/b","ws/a","ws/b"]
+  for mine in [false,true] {
+    for n in [1,30,90,512] {
+      let q = store::ChatWindowQuery::{ stations: stations, mine: mine, hidden: 0, watching: false, apart_threads: [], apart_sessions: [], limit: n }
+      check_visible(db, q, false)
+    }
+  }
+  db.close()
+  s.dispose()
+}
+
+// Compare every column with the original ordered query, independent of the prefix, counts and merge.
+fn check_visible(db : sql::Sql, q : store::ChatWindowQuery, with_counts : Bool, missing~ : Option[String] = None) -> Unit {
+  let stmt = if q.mine { store::sql_chat_window_mine() } else { store::sql_chat_window() }
+  let expected = window_ok(db.all(stmt, params=[
+    base_codec::json_str(store::in_order(q.stations)),
+    base_codec::json_int(if q.mine { 1 } else { 0 }),
+    base_codec::json_int(0), base_codec::json_int(0),
+    base_codec::json_str(store::keyed_apart(q.apart_threads)),
+    base_codec::json_str(store::keyed_apart(q.apart_sessions)),
+    base_codec::json_int(q.limit),
+  ]))
+  let f = store::chat_list_filter_none()
+  let counts : Map[String, (Int, Int)] = Map::new()
+  if with_counts { window_ok(store::read_chat_counts(db, q, f, counts)) }
+  match missing { Some(station) => counts.remove(station); None => () }
+  let _ = window_ok(sql::meter(db.shell, take=true))
+  let actual = window_ok(store::query_chat_window_filtered(db, q, f, counts=if with_counts { Some(counts) } else { None }))
+  must(actual.length() == expected.length(), "length")
+  for i in 0..<actual.length() {
+    let a = actual[i]
+    let r = expected[i]
+    must(
+      a.station == sql::col_text(r, 0) && a.archived == sql::col_int(r, 1) && a.id == sql::col_text(r, 2) &&
+      a.pinned_at == sql::col_opt_int64(r, 3) && a.last_active == sql::col_int64(r, 4) && a.ord == sql::col_double(r, 5),
+      "row " + i.to_string()
+    )
+  }
+  let m = window_ok(sql::meter(db.shell, take=true))
+  let mut steps = 0
+  match base_codec::json_get(m, "entries") {
+    Some(base_codec::Json::Arr(entries)) => {
+      for e in entries {
+        steps += sql::col_int([base_codec::json_get(e, "steps").unwrap_or(base_codec::json_null())], 0)
+      }
+    }
+    _ => panic("missing meter")
+  }
+  must(steps > 0 && steps < q.limit * 250 + 1000, "steps " + steps.to_string())
+}
+
+test "visible windows use exact counts, skip empty stations and switch only after the index commits" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let first = window_ok(store::open_account_db(s.sh, "upgrade")).db
+  window_ok(first.exec(
+    "DROP INDEX chat_visible; " +
+    "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<90) " +
+    "INSERT INTO chat(station,id,archived,ord,thread,session,pinned_at,last_active,mine,json) " +
+    "SELECT CASE i%2 WHEN 0 THEN 'a' ELSE 'b' END, i,0,i%3,i,i,100,42,1,'{}' FROM seq"
+  ))
+  first.close()
+  let db = window_ok(store::open_account_db(s.sh, "upgrade")).db
+  let q = store::ChatWindowQuery::{ stations: ["b","a"], mine: false, hidden: 0, watching: false, apart_threads: [], apart_sessions: [], limit: 90 }
+  must(db.indexes_later.contains("chat_visible"), "deferred")
+  check_visible(db, q, true)
+  must(store::maint_chat_index(db, None, "chat_visible") is store::MaintStepped::More(false), "built")
+  must(!db.indexes_later.contains("chat_visible"), "available")
+  for n in [89,90,91] {
+    let from = s.ran.length()
+    check_visible(db, store::ChatWindowQuery::{ ..q, limit: n }, true)
+    must(s.ran.length() - from == 3, "reference, counts and a single window query")
+  }
+  let stations = q.stations.copy()
+  for i in 0..<198 { stations.push("empty" + i.to_string()) }
+  let from = s.ran.length()
+  check_visible(db, store::ChatWindowQuery::{ ..q, stations: stations, limit: 30 }, true)
+  must(s.ran.length() - from < 16, "no call per empty station")
+  for i in 0..<40 {
+    let n = (i * 41 + 17) % 91 + 1
+    window_ok(db.exec("UPDATE chat SET mine = (thread * 17 + " + i.to_string() + ") % 3, last_active = (thread * 13 + " + n.to_string() + ") % 9, pinned_at = CASE WHEN thread % 4 = 0 THEN thread % 5 END"))
+    check_visible(db, store::ChatWindowQuery::{
+      ..q, mine: i % 2 == 0, limit: n,
+      apart_threads: if i % 3 == 0 { ["b\u{01}3"] } else { [] },
+      apart_sessions: if i % 5 == 0 { ["a\u{01}4"] } else { [] },
+    }, true)
+  }
+  db.close()
+  s.dispose()
+}
+
+test "visible windows resume a tied boundary in station order even with the prefix reversed" {
+  let rt = effect::Runtime::new()
+  let s = SqliteShell::new(rt)
+  // SQLite promises no order for the outer SELECT. Reverse only the bounded prefix, never the reference.
+  let prefixes = [0]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let got = s.answer(op, args)
+      if op == "sql.all" && s.ran[s.ran.length()-1].contains("ord, hidden, led FROM chat INDEXED BY") {
+        prefixes[0] += 1
+        match got {
+          shell::AskResult::Ok(base_codec::Json::Arr(rows)) => {
+            let reversed : Array[base_codec::Json] = []
+            for i in 0..<rows.length() { reversed.push(rows[rows.length()-1-i]) }
+            return shell::AskResult::Ok(base_codec::json_arr(reversed))
+          }
+          _ => ()
+        }
+      }
+      got
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = window_ok(store::open_account_db(sh, "ties")).db
+  window_ok(db.exec(
+    "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000) " +
+    "INSERT INTO chat(station,id,archived,ord,pinned_at,last_active,mine,json) " +
+    "SELECT CASE WHEN i=1 THEN 'ws/c' WHEN i=2 OR i BETWEEN 4 AND 7 THEN 'ws/b' ELSE 'ws/a' END," +
+    "printf('%05d',i),0,i%7,NULL,CASE WHEN i=1 THEN 102 WHEN i<=3 THEN 101 ELSE 42 END," +
+    "CASE WHEN i<=7 THEN 1 ELSE i%3 END,'{}' FROM seq"
+  ))
+  for pin in ["NULL","100"] {
+    window_ok(db.exec("UPDATE chat SET pinned_at=" + pin))
+    for mine in [false,true] {
+      for n in [1,2,3,4,30,90,512] {
+        let q = store::ChatWindowQuery::{ stations: ["ws/b","ws/a","ws/c"], mine: mine, hidden: 0, watching: false, apart_threads: [], apart_sessions: [], limit: n }
+        let from = s.ran.length()
+        prefixes[0] = 0
+        check_visible(db, q, true)
+        let calls = s.ran.length() - from - 2 // reference and counts
+        let expected = if n == 1 || n == 3 { 1 } else if n <= 4 { 2 } else { 3 }
+        must(prefixes[0] == 1 && calls == expected, "boundary calls " + calls.to_string())
+      }
+    }
+  }
+  db.close()
+  s.dispose()
+}
+
+test "visible windows skip stations without the boundary key only after a miss" {
+  let rt = effect::Runtime::new()
+  let s = SqliteShell::new(rt)
+  let hits = [0]
+  let limited = [false]
+  let sh = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let got = s.answer(op, args)
+      if op == "sql.all" && s.ran[s.ran.length()-1].contains("SELECT k.value FROM json_each") {
+        limited[0] = s.ran[s.ran.length()-1].contains("LIMIT")
+        match got {
+          shell::AskResult::Ok(base_codec::Json::Arr(rows)) => { hits[0] += rows.length() }
+          _ => ()
+        }
+      }
+      got
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = window_ok(store::open_account_db(sh, "sparse_ties")).db
+  window_ok(db.exec(
+    "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000) " +
+    "INSERT INTO chat(station,id,archived,ord,last_active,mine,json) " +
+    "SELECT CASE WHEN i<200 THEN 'ws/'||i ELSE 'ws/hot' END,printf('%05d',i),0,i%7," +
+    "CASE WHEN i<199 THEN 41 ELSE 42 END,CASE WHEN i<200 THEN 1 ELSE i%3 END,'{}' FROM seq"
+  ))
+  for front in [false,true] {
+    let stations : Array[String] = []
+    if front { stations.push("ws/hot") }
+    for i in 1..<200 { stations.push("ws/" + i.to_string()) }
+    stations.push("ws/199")
+    stations.push("ws/hot")
+    for mine in [false,true] {
+      let q = store::ChatWindowQuery::{ stations: stations, mine: mine, hidden: 0, watching: false, apart_threads: [], apart_sessions: [], limit: 90 }
+      let from = s.ran.length()
+      check_visible(db, q, false)
+      let calls = s.ran.length() - from - 1
+      let expected = if front { 2 } else { 5 }
+      must(calls == expected, "sparse calls " + calls.to_string())
+      let matched = if front { 0 } else { 2 }
+      must(hits[0] == matched, "sparse hits")
+      hits[0] = 0
+    }
+  }
+  // 89 earlier rows leave one slot. All 199 remaining stations have that boundary key.
+  window_ok(db.exec("UPDATE chat SET last_active=42 WHERE station!='ws/1'"))
+  window_ok(db.exec("UPDATE chat SET last_active=43,mine=1 WHERE id BETWEEN '00200' AND '00288'"))
+  let dense : Array[String] = []
+  for i in 1..<200 { dense.push("ws/" + i.to_string()) }
+  dense.push("ws/hot")
+  for mine in [false,true] {
+    for n in [90,287,288,289,512] {
+      let q = store::ChatWindowQuery::{ stations: dense, mine: mine, hidden: 0, watching: false, apart_threads: [], apart_sessions: [], limit: n }
+      check_visible(db, q, false)
+      let want = if n-89 < 199 { n-89 } else { 199 }
+      must(hits[0] == want, "dense hits " + hits[0].to_string())
+      must(limited[0] == (199 > n-89), "limit only when fewer slots than stations")
+      hits[0] = 0
+    }
+  }
+  db.close()
+  s.dispose()
+}
+
+test "visible windows read the whole selection only when exact counts fit" {
+  let s = SqliteShell::new(effect::Runtime::new())
+  let db = window_ok(store::open_account_db(s.sh, "direct")).db
+  window_ok(db.exec(
+    "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<90) " +
+    "INSERT INTO chat(station,id,archived,ord,thread,session,pinned_at,last_active,mine,json) " +
+    "SELECT CASE i%2 WHEN 0 THEN 'ws/a' ELSE 'ws/b' END,printf('%05d',i),0,i%3,i,i," +
+    "CASE WHEN i<=44 THEN 100 END,42,1,'{}' FROM seq"
+  ))
+  for mine in [false,true] {
+    for stations in [["ws/a","ws/b","ws/a","ws/empty"],["ws/b","ws/a","ws/b","ws/empty"]] {
+      for n in [89,90,91] {
+        for mode in ["both","missing","none","single","thread","session"] {
+          let q = store::ChatWindowQuery::{
+            stations: if mode == "single" { ["ws/a","ws/a","ws/empty"] } else { stations },
+            mine: mine, hidden: 0, watching: false, limit: n,
+            apart_threads: if mode == "thread" { ["ws/a\u{01}2"] } else { [] },
+            apart_sessions: if mode == "session" { ["ws/b\u{01}3"] } else { [] },
+          }
+          let from = s.ran.length()
+          check_visible(db, q, mode != "none", missing=if mode == "missing" { Some("ws/b") } else { None })
+          let mut direct = 0
+          for i in from..<s.ran.length() {
+            if s.ran[i].contains("json_each(?1) k CROSS JOIN chat c INDEXED BY chat_visible") {
+              must(s.ran[i].contains("LIMIT ?2"), "bounded selection")
+              direct += 1
+            }
+          }
+          let want = if mode == "both" && n >= 90 { 1 } else { 0 }
+          must(direct == want, "read all only with complete counts")
+        }
+      }
+    }
+  }
+  db.close()
+  s.dispose()
+}

@@ -13,6 +13,7 @@
 
 // Declarations from shell_pion.c
 extern int32_t bsh_start(const char *dir_cstr);
+extern void bsh_set_waiting(const int64_t *word);
 extern void bsh_stop(void);
 extern void bsh_attach(void *started, void (*woke)(void *), void *ctx);
 typedef void (*bsh_say_fn)(
@@ -91,6 +92,7 @@ static pthread_mutex_t g_mock_last_lock = PTHREAD_MUTEX_INITIALIZER;
 static mock_shell_t *g_last_mock_shell = NULL;
 
 static atomic_int g_started = 0;
+static _Atomic intptr_t g_waiting_told; // what `sf_shell_set_waiting` was told last
 static atomic_int g_stopped = 0;
 static atomic_llong g_acks_seen = 0;
 static atomic_llong g_ack_waits_seen = 0;
@@ -139,6 +141,11 @@ void sf_shell_set_media(const void *shell, bsh_media_fn media, void *ctx) {
     mock_shell_t *m = live(shell);
     m->media_cb = media;
     m->media_ctx = ctx;
+}
+
+void sf_shell_set_waiting(const void *shell, const int64_t *word) {
+    (void)live(shell);
+    atomic_store(&g_waiting_told, (intptr_t)word);
 }
 
 void sf_shell_stop(void *shell) {
@@ -801,6 +808,24 @@ static void stopping_wake(void *ctx) {
     bsh_stop();
 }
 
+// The waiting word is told to the shell running as it is set, and to each one started after.
+static void test_waiting_word_across_restarts(void) {
+    static int64_t word = 0;
+    atomic_store(&g_waiting_told, 0);
+    bsh_set_waiting(&word);
+    CHECK(atomic_load(&g_waiting_told) == 0); // no shell yet: kept for the next
+    CHECK(bsh_start("/tmp/shell_pion_abi_test") == 1);
+    CHECK(atomic_load(&g_waiting_told) == (intptr_t)&word);
+    atomic_store(&g_waiting_told, 0);
+    CHECK(bsh_start("/tmp/shell_pion_abi_test") == 1);
+    CHECK(atomic_load(&g_waiting_told) == (intptr_t)&word);
+    atomic_store(&g_waiting_told, 0);
+    bsh_set_waiting(&word);
+    CHECK(atomic_load(&g_waiting_told) == (intptr_t)&word);
+    bsh_stop();
+    bsh_set_waiting(NULL);
+}
+
 static void test_stop_in_wake_aborts(void) {
     fflush(NULL);
     pid_t pid = fork();
@@ -825,6 +850,7 @@ int main(void) {
     test_say_and_media_across_restarts();
     test_wake_unregister();
     test_screen_ops_across_restarts();
+    test_waiting_word_across_restarts();
     printf("shell_abi_test: OK\n");
     return 0;
 }

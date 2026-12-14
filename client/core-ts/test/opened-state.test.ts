@@ -16,7 +16,7 @@ type J = any;
 function was(row: J): present.OpenedState {
   const agents: J[] = Array.isArray(row?.agents) ? row.agents : [];
   const state = present.rowState(agents);
-  const shown = decisions.presentRow({ ...row, unread: false, state, agents: agents.map((a: J) => present.session(a)) });
+  const shown = decisions.presentRow({ ...row, unread: false, state, agents: agents.map((a: J) => present.session(a, 0)) });
   const line = present.rowStateLine(shown);
   const lead = line === null ? null : line[3];
   return {

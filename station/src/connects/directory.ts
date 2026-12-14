@@ -20,6 +20,7 @@ import type { Known } from "./remote.ts";
 type Json = any;
 
 export const DIRECTORY_FILE = "connects-directory.json";
+export const MAX_ALLOWLIST = 512;
 
 /// One connect as the workspace's directory has it.
 export type ConnectClaim = {
@@ -76,7 +77,7 @@ export function claimIn(v: Json): ConnectClaim | null {
   if (id === null || origin === null || workspace === null || holder === null || !isEpoch(v?.epoch) || typeof v?.removed !== "boolean") return null;
   const fingerprint = v?.fingerprint === null || v?.fingerprint === undefined ? null : str(v.fingerprint);
   if (v?.fingerprint !== null && v?.fingerprint !== undefined && fingerprint === null) return null;
-  const allowlist = Array.isArray(v?.allowlist) ? [...new Set<string>(v.allowlist.filter((s: unknown): s is string => typeof s === "string" && s !== ""))].slice(0, 64) : [];
+  const allowlist = Array.isArray(v?.allowlist) ? [...new Set<string>(v.allowlist.filter((s: unknown): s is string => typeof s === "string" && s !== ""))].slice(0, MAX_ALLOWLIST) : [];
   const c = sealed({
     known: { id, origin },
     workspace,
@@ -201,7 +202,7 @@ export function claimOfEntry(entry: Json, known: Known, workspace: string, here:
     botImage: str(own?.botImage),
     team: str(own?.team?.name) ?? str(own?.tenant?.name),
     mode: entry?.mode === "single-session" ? "single-session" : "multi-session",
-    allowlist: [...new Set<string>(stations.filter((s: unknown): s is string => typeof s === "string").map(bare).filter((s: string) => s !== ""))],
+    allowlist: [...new Set<string>(stations.filter((s: unknown): s is string => typeof s === "string").map(bare).filter((s: string) => s !== ""))].slice(0, MAX_ALLOWLIST),
     holder: here,
     epoch,
     removed: false,

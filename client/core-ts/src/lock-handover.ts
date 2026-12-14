@@ -6,7 +6,7 @@
 // it moved still says what the logs have not (the lead, 2026-11-14), so `moved` alone hands it over. Pure: what is
 // signed, kept and brought is the caller's.
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../rules/js/rules.js";
+import * as rules from "./rules-frozen.js";
 import { type Entry, canonical, entryHash } from "./lock.ts";
 import { fold, movedRoot } from "./lock-moved.ts";
 import { checkChain, crypto } from "./personal-lock.ts";

@@ -1,0 +1,146 @@
+// A pool belongs to one scope and one class of work. Never wait for a child
+// submitted to the same pool. Long-lived streams need a separate owner.
+pub enum Submission {
+  Accepted
+  Coalesced
+  Full
+  Closed
+}
+
+pub struct WorkQueue[T] {
+  priv pending : Map[String, Option[T]]
+  priv mut serial : Int64
+  priv mut closed : Bool
+}
+
+pub struct WorkerPool[T] {
+  priv ready : BoundedChan[String]
+  priv state : Mutex[WorkQueue[T]]
+  priv limit : Int
+  priv stop : CancelToken
+  // How long an idle worker waits after work before it hands its allocator caches back (trim_idle.pion).
+  priv idle_trim_wait_ms : Int64
+}
+
+fn[T] new_pool(limit : Int, idle_trim_wait_ms~ : Int64 = IDLE_TRIM_WAIT_MS) -> WorkerPool[T] {
+  let queue : WorkQueue[T] = WorkQueue::{ pending: Map::new(), serial: 0L, closed: false }
+  WorkerPool::{ ready: BoundedChan::new(limit), state: Mutex::new(queue), limit: limit, stop: CancelToken::new(), idle_trim_wait_ms }
+}
+
+// The limit counts distinct outstanding jobs, including running jobs. A running
+// key retains its slot so a new value can always go to the tail when it finishes.
+// Use a key only for idempotent refreshes. Requests with individual replies
+// must omit it and handle Full and Closed at the caller.
+pub fn[T] WorkerPool::submit(self : WorkerPool[T], job : T, key : Option[String] = None) -> Submission {
+  let state = self.state.lock()
+  if state.closed {
+    self.state.unlock()
+    return Submission::Closed
+  }
+  let id = match key {
+    Some(k) => "k:" + k
+    None => {
+      state.serial = state.serial + 1L
+      state.serial.to_string()
+    }
+  }
+  if state.pending.get(id).is_some() {
+    state.pending.set(id, Some(move job))
+    self.state.unlock()
+    return Submission::Coalesced
+  }
+  if state.pending.length() >= self.limit || !self.ready.try_send(id) {
+    self.state.unlock()
+    return Submission::Full
+  }
+  state.pending.set(id, Some(move job))
+  self.state.unlock()
+  Submission::Accepted
+}
+
+// Graceful close drains accepted work. Cancellation also signals running jobs.
+// Deliver queued jobs with a cancelled token so their owner can finish replies.
+pub fn[T] WorkerPool::close(self : WorkerPool[T]) -> Unit {
+  let state = self.state.lock()
+  state.closed = true
+  if state.pending.length() == 0 { self.ready.close() }
+  self.state.unlock()
+}
+
+pub fn[T] WorkerPool::cancel_all(self : WorkerPool[T]) -> Unit {
+  let state = self.state.lock()
+  state.closed = true
+  cancel(self.stop)
+  if state.pending.length() == 0 { self.ready.close() }
+  self.state.unlock()
+}
+
+fn[T] WorkerPool::run_worker(self : WorkerPool[T], handle : (T, CancelToken) -> Unit) -> Unit {
+  let mut trimmed_idle = true
+  while true {
+    let (next, idle) = recv_trim_idle(
+      trimmed_idle,
+      fn() -> Option[String] { self.ready.recv() },
+      fn(ms : Int64) -> Result[Option[String], Unit] { self.ready.recv_timeout(ms) },
+      wait_ms=self.idle_trim_wait_ms,
+    )
+    trimmed_idle = idle
+    let id = match next { Some(k) => k; None => break }
+    let queue = self.state.lock()
+    let job = match queue.pending.get(id) {
+      Some(Some(v)) => v
+      _ => panic("worker received an unassigned key")
+    }
+    queue.pending.set(id, None)
+    self.state.unlock()
+    handle(move job, self.stop)
+    let state = self.state.lock()
+    match state.pending.get(id) {
+      Some(Some(_)) => {
+        if !self.ready.try_send(id) { panic("worker lost its reserved slot") }
+      }
+      _ => { let _ = state.pending.remove(id) }
+    }
+    if state.closed && state.pending.length() == 0 { self.ready.close() }
+    self.state.unlock()
+    trim_thread_if_due()
+  }
+}
+
+// The owner closes admission before leaving s. Workers share only pool state.
+pub fn[T] WorkerPool::start(
+  s : Scope,
+  workers : Int,
+  limit : Int,
+  make_handler : (Int) -> (T, CancelToken) -> Unit,
+  idle_trim_wait_ms~ : Int64 = IDLE_TRIM_WAIT_MS,
+) -> WorkerPool[T] {
+  if workers < 1 || limit < workers { panic("invalid worker pool bounds") }
+  let pool : WorkerPool[T] = new_pool(limit, idle_trim_wait_ms=idle_trim_wait_ms)
+  for i in 0..<workers {
+    let handle = make_handler(i)
+    // Transfer a handle to the synchronized state to each worker.
+    let worker = pool
+    spawn(s, fn() -> Unit {
+      let inbox = move worker
+      inbox.run_worker(move handle)
+    })
+  }
+  pool
+}
+
+// Build a separate handler for each worker. Returning from use closes admission.
+// Scope exit joins every worker, including those that were idle at close.
+pub fn[T] with_worker_pool(
+  w : World,
+  workers : Int,
+  limit : Int,
+  make_handler : (Int) -> (T, CancelToken) -> Unit,
+  use : (WorkerPool[T]) -> Unit,
+) -> Unit {
+  scope(w, fn(s : Scope) -> Unit {
+    let pool : WorkerPool[T] = WorkerPool::start(s, workers, limit, make_handler)
+    use(pool)
+    pool.close()
+  })
+}

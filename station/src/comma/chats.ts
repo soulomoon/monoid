@@ -7,6 +7,7 @@ import type { Hub } from "../sessions/hub.ts";
 import { say } from "../sessions/lifecycle.ts";
 import { withLock, workspaceFile } from "../sessions/archive.ts";
 import { roomOfSoon } from "../sessions/footprint.ts";
+import { sessionUploadSearchDirs } from "../sessions/uploads-dir.ts";
 import { clean, within } from "../ops/paths.ts";
 import { wall } from "../ops/fibers.ts";
 import { MANUAL, MessageWriteBusy } from "../store/store.ts";
@@ -168,9 +169,9 @@ export async function routerReadFile(
   const attPath = clean(found.path);
   const dirs = sessions.map((s) => ({
     workspace: clean(s.workspace),
-    uploads: clean(join(s.workspace, "uploads")),
+    uploads: sessionUploadSearchDirs(dataDir, s.key, s.workspace),
   }));
-  const owner = dirs.find((d) => within(attPath, d.uploads));
+  const owner = dirs.find((d) => d.uploads.some((u) => within(attPath, u)));
   if (!owner) return { missing: "no such file" };
 
   const flags = (constants.O_RDONLY ?? 0) | (constants.O_NOFOLLOW ?? 0);

@@ -12,6 +12,14 @@
 
 #ifndef STILLFAIL_CORE_TS
 extern void pion_enter_mt(void);
+
+#if defined(__GNUC__) || defined(__clang__)
+/* Enter MT mode before `main()` runs `core_runtime`'s `init_consts()`, so mutable `!Send` package
+ * globals read by the core worker thread are immortalized (Pion SPEC §4.2 contract (5)). */
+__attribute__((constructor)) static void tui_core_host_pre_init(void) {
+    pion_enter_mt();
+}
+#endif
 #endif
 
 struct TuiCoreMessage {

@@ -64,7 +64,7 @@ function installed(data: string, more: Partial<UpdatesOptions>, installer?: stri
   const config = new ConfigFile(data);
   config.watch();
   configs.push(config);
-  return new Updates({ app, data, config, origin: () => null, env: { PATH: "/nowhere" }, trusted, timing: { followLook: 200 }, ...more });
+  return new Updates({ app, data, config, origin: () => null, registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", agyManifests: "http://127.0.0.1:1", env: { PATH: "/nowhere" }, trusted, timing: { followLook: 200 }, ...more });
 }
 
 /// Until `updates` says what `f` holds: told by its changes, no clock.

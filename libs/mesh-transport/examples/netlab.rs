@@ -1,7 +1,7 @@
 //! Side-run node: isolated namespace by default, optional external-address JSON.
 //! Test keys only. External mode never uses the local UDP fault bridge.
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey, TransportAddr, endpoint::presets::Minimal,
+    EndpointAddr, RelayMode, RelayUrl, SecretKey, TransportAddr,
 };
 use futures_lite::StreamExt;
 use mesh_transport::{runtime::{ALPN, Peer, Runtime}, identity::{Binding, neighbor_secret}};
@@ -180,7 +180,7 @@ async fn main() {
     let policy = mesh_transport::policy::TransitPolicy::new(
         external.as_ref().map(|c| c.relay_urls.clone()).unwrap_or_default(), vec![]).unwrap().digest();
     let outer: OuterConnections = Default::default();
-    let lower_builder = Endpoint::builder(Minimal)
+    let lower_builder = mesh_transport::pq_endpoint_builder()
         .secret_key(lower_key(i, policy))
         .clear_ip_transports()
         .bind_addr(external.as_ref().map(|c| c.nodes[usize::from(i)].lower_bind).unwrap_or_else(|| address(i)))
@@ -212,7 +212,7 @@ async fn main() {
     let native = external.as_ref().map(|c| c.mode == Mode::Direct)
         .unwrap_or_else(|| std::env::var("MESH_SCENARIO").unwrap_or_default().starts_with("native"));
     let mesh = external.as_ref().is_none_or(|c| c.mode == Mode::Mesh);
-    let inner_builder = Endpoint::builder(Minimal)
+    let inner_builder = mesh_transport::pq_endpoint_builder()
         .secret_key(key(i))
         .alpns(vec![APP.to_vec()])
         .clear_ip_transports()

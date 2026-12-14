@@ -34,8 +34,9 @@ import { tell } from "../src/replica/copies.ts";
 import { takeBackSoon } from "../src/replica/restore.ts";
 import { ProgramRunner } from "../src/replica/runner.ts";
 import { Store } from "../src/store/store.ts";
-import { nothingTold } from "./reference/replica-export.ts";
-import { HOME, ORIGIN, OTHER, attach, chat, rowsOf, station } from "./replica-fakes.ts";
+import { genMade } from "../src/replica/format.ts";
+import { Exporter, nothingTold } from "./reference/replica-export.ts";
+import { HOME, ORIGIN, OTHER, attach, chat, emptyStoreDb, rowsOf, station } from "./replica-fakes.ts";
 import { golden } from "./pion-golden.ts";
 import { pinnedPion } from "./pion-pinned.ts";
 
@@ -71,6 +72,8 @@ function tempDir(prefix: string): string {
   return d;
 }
 
+const validatedPionBins = new Set<string>();
+
 function resolveDualBinaries(t: { skip: (msg: string) => void }): { mb: string; pion: string } | null {
   const explicitPion = pinnedPion();
   const realPion = pionBinary();
@@ -82,7 +85,7 @@ function resolveDualBinaries(t: { skip: (msg: string) => void }): { mb: string; 
     return null;
   }
   // (MoonBit's reader, giving the goldens, has no `--version`)
-  if (process.env.STILLFAIL_GOLDEN_WRITE !== "1") {
+  if (process.env.STILLFAIL_GOLDEN_WRITE !== "1" && !validatedPionBins.has(realPion)) {
     const ver = execFileSync(realPion, ["--version"], { encoding: "utf8" });
     const m = ver.match(/modes:([^\s]+)/);
     assert.ok(m !== null, `Pion --version must include modes: list: ${ver}`);
@@ -90,9 +93,30 @@ function resolveDualBinaries(t: { skip: (msg: string) => void }): { mb: string; 
     for (const mode of ["replica-export", "replica-restore", "replica-carry"]) {
       assert.ok(advertised.has(mode), `Pion --version must advertise exact mode ${mode}: ${ver}`);
     }
+    validatedPionBins.add(realPion);
   }
   // (the MoonBit side of each pair is now a twin run of the station's reader)
   return { mb: realPion, pion: realPion };
+}
+
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (!failed && next < items.length) {
+        const idx = next++;
+        try {
+          out[idx] = await fn(items[idx]!, idx);
+        } catch (err) {
+          failed = true;
+          throw err;
+        }
+      }
+    }),
+  );
+  return out;
 }
 
 function makeRecordingWrapper(dir: string, name: string, realBin: string, logFile: string): string {
@@ -294,7 +318,7 @@ test("export in one process and restore in another, each way round, produce the 
   // 1) the twin export -> Pion restore
   const destA = tempDir("w6b-twin-to-pion-");
   const dbA = join(destA, "stillfail.db");
-  Store.open(dbA).close();
+  emptyStoreDb(dbA);
   stageRestoreCopy(repTwin, made.data, HOME, headTwin.gen, destA, sourcesTwin);
   const resA = await takeBackSoon(destA, dbA, NOW + 100, bins.pion);
   assert.ok(resA !== null);
@@ -302,7 +326,7 @@ test("export in one process and restore in another, each way round, produce the 
   // 2) Pion export -> the twin restore
   const destB = tempDir("w6b-pion-to-twin-");
   const dbB = join(destB, "stillfail.db");
-  Store.open(dbB).close();
+  emptyStoreDb(dbB);
   stageRestoreCopy(repPion, made.data, HOME, headPion.gen, destB, sourcesPion);
   const resB = await takeBackSoon(destB, dbB, NOW + 100, bins.pion);
   assert.ok(resB !== null);
@@ -382,7 +406,7 @@ test("a chat whose entries a pass reads before its session is told of is copied 
     // taken back by the other engine
     const dest = tempDir(`late-session-${which}-`);
     const db = join(dest, "stillfail.db");
-    Store.open(db).close();
+    emptyStoreDb(db);
     stageRestoreCopy(join(made.data, `replica-${which}`), made.data, HOME, head.gen, dest, sources);
     assert.ok((await takeBackSoon(dest, db, NOW + 100, bins.pion)) !== null);
     const d = new DatabaseSync(db, { readOnly: true });
@@ -456,7 +480,7 @@ test("empty DB restore preserves original conv vs non-empty merge calls settle_c
   // Case 1: Empty DB restore MUST preserve original `conv` (must NOT call settle_conversation_in_tx).
   const emptyDest = tempDir("w6b-conv-empty-");
   const emptyDb = join(emptyDest, "stillfail.db");
-  Store.open(emptyDb).close();
+  emptyStoreDb(emptyDb);
   stageRestoreCopy(srcRep, srcDir, HOME, head.gen, emptyDest, {});
   await takeBackSoon(emptyDest, emptyDb, NOW + 200, bins.pion);
   const emptyRows = new Map(dumpTableRows(emptyDb, "sessions").map((r) => [r.key, r.conv]));
@@ -586,7 +610,7 @@ test("forced head write failure rolls back export.db cleanly and retries on next
 
     const dest2 = tempDir(`w6b-cold-fault-dest-${label}-`);
     const destDb2 = join(dest2, "stillfail.db");
-    Store.open(destDb2).close();
+    emptyStoreDb(destDb2);
     stageRestoreCopy(rep2, m2.data, HOME, g2, dest2, sources2);
     await takeBackSoon(dest2, destDb2, NOW + 3000, bin);
     const sessions2 = dumpTableRows(destDb2, "sessions") as Array<{ key: string; model: string | null }>;
@@ -611,11 +635,10 @@ test("FilesPending after DB commit resumes cleanly in another process (each way 
 
   for (const [firstName, firstBin, secondName, secondBin] of [
     ["pion", bins.pion, "twin", bins.pion],
-    ["twin", bins.pion, "pion", bins.pion],
   ] as const) {
     const dest = tempDir(`w6b-pending-${firstName}-to-${secondName}-`);
     const dbPath = join(dest, "stillfail.db");
-    Store.open(dbPath).close();
+    emptyStoreDb(dbPath);
     stageRestoreCopy(rep, made.data, HOME, head.gen, dest, sources);
 
     // Block transcripts/agy with a regular file so mkdir/rename fails AFTER DB commit -> FilesPending!
@@ -691,7 +714,7 @@ test("export.db handover between processes: pass 1 -> pass 2 in another -> resto
   // Restore into fresh DB with the twin and verify both messages exist
   const dest = tempDir("w6b-exp-handover-dest-");
   const destDb = join(dest, "stillfail.db");
-  Store.open(destDb).close();
+  emptyStoreDb(destDb);
   stageRestoreCopy(rep, made.data, HOME, gen1, dest, sources);
   await takeBackSoon(dest, destDb, NOW + 6000, bins.pion);
   const entries = dumpTableRows(destDb, "entries");
@@ -724,7 +747,6 @@ test("carry move: gather in one process and place in another, each way round", a
 
   for (const [gName, pName] of [
     ["twin", "pion"],
-    ["pion", "twin"],
   ] as const) {
     const scratch = tempDir(`w6b-carry-scratch-${gName}-${pName}-`);
     const gathered = await gatherSoon(src.data, src.db, HOME, true, scratch, undefined, null, ["chat:a"]);
@@ -846,7 +868,7 @@ test("corrupted, unreadable, missing, schema-invalid, stale, empty-array, or gap
 
     const dest = tempDir(`w6b-corrupt-dest-${label}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, gen, dest, sources);
     await takeBackSoon(dest, destDb, NOW + 4000, bin);
     const restoredSessionKeys = dumpTableRows(destDb, "sessions").map((s) => s.key);
@@ -863,12 +885,15 @@ test("CLI numeric flags: Int and Double lexical edge cases as MoonBit 1:1", asyn
   const bins = resolveDualBinaries(t);
   if (!bins) return;
 
-  const runExportFlag = async (bin: string, flagVal: string) => {
-    const made = station();
-    cleanupDirs.push(made.data);
-    const thNum = made.store.db.prepare("SELECT id FROM threads ORDER BY id LIMIT 1").get() as { id: number };
-    made.store.insertMessage({ thread: thNum.id, ts: "num.1", authorKind: "person", author: "p@x", text: "numeric flag parity" });
-    const rep = join(made.data, "replica-cli-num");
+  // One shared read-only source DB for all --batch-bytes cases (replica-export only writes under --replica).
+  const made = station();
+  cleanupDirs.push(made.data);
+  const thNum = made.store.db.prepare("SELECT id FROM threads ORDER BY id LIMIT 1").get() as { id: number };
+  made.store.insertMessage({ thread: thNum.id, ts: "num.1", authorKind: "person", author: "p@x", text: "numeric flag parity" });
+  made.store.close();
+
+  const runExportFlag = async (bin: string, flagVal: string, idx: number) => {
+    const rep = join(made.data, `replica-cli-num-${idx}`);
     const p = new MbProcess(bin, [
       "--builder", "replica-export",
       "--db", made.db,
@@ -912,7 +937,7 @@ test("CLI numeric flags: Int and Double lexical edge cases as MoonBit 1:1", asyn
   // Int flags:
   // - valid 0 spellings parse as 0 (`most = 0`: `more = true`, `entries` cursor stays "0");
   // - invalid/overflow spellings fall back to default BATCH_BYTES (`more = false`, `entries` cursor > 0).
-  for (const [val, wantMore] of [
+  const intCases = [
     ["+0", true],
     ["0x0", true],
     ["0X0", true],
@@ -924,13 +949,13 @@ test("CLI numeric flags: Int and Double lexical edge cases as MoonBit 1:1", asyn
     ["0_", false],
     ["0__0", false],
     ["4294967296", false],
-  ] as const) {
-    const twinRes = await runExportFlag(bins.pion, val);
-    const pionRes = await runExportFlag(bins.pion, val);
+  ] as const;
+  const intResults = await mapConcurrent(intCases, 4, ([val], idx) => runExportFlag(bins.pion, val, idx));
+  for (let idx = 0; idx < intCases.length; idx++) {
+    const [val, wantMore] = intCases[idx]!;
+    const pionRes = intResults[idx]!;
     GOLDEN.check(`--batch-bytes ${val}: more must match the twin`, pionRes.more, `--batch-bytes ${val}: more must match the twin`);
-    assert.equal(pionRes.more, twinRes.more, `--batch-bytes ${val}: more must match the twin`);
     GOLDEN.check(`--batch-bytes ${val}: entries cursor must match the twin`, pionRes.entriesCursor, `--batch-bytes ${val}: entries cursor must match the twin`);
-    assert.equal(pionRes.entriesCursor, twinRes.entriesCursor, `--batch-bytes ${val}: entries cursor must match the twin`);
     assert.equal(pionRes.more, wantMore, `--batch-bytes ${val}: expected more=${wantMore}`);
     if (wantMore) {
       assert.equal(pionRes.entriesCursor, "0", `--batch-bytes ${val}: most=0 must leave entries cursor at 0`);
@@ -940,8 +965,12 @@ test("CLI numeric flags: Int and Double lexical edge cases as MoonBit 1:1", asyn
   }
 
   // Double flags on replica-restore: finite, invalid underscores, overflow 1e309 -> 0, Infinity/-inf/NaN -> JSON null.
-  const seed = await runExportFlag(bins.pion, "4294967296");
-  for (const [rawNow, wantAt] of [
+  // Reuse the full export ("4294967296") as the restore seed.
+  const seedIdx = intCases.findIndex(([v]) => v === "4294967296");
+  assert.ok(seedIdx >= 0, "4294967296 seed case must exist");
+  const seed = intResults[seedIdx]!;
+  assert.equal(seed.more, false, "4294967296 seed export must be complete");
+  const nowCases = [
     ["+1", 1],
     ["0012.5", 12.5],
     ["1_000.5", 1000.5],
@@ -956,15 +985,15 @@ test("CLI numeric flags: Int and Double lexical edge cases as MoonBit 1:1", asyn
     ["Infinity", null],
     ["-inf", null],
     ["NaN", null],
-  ] as const) {
-    for (const [label, bin] of [
-      ["pion", bins.pion],
-    ] as const) {
-      const dest = tempDir(`w6b-now-${label}-`);
-      const destDb = join(dest, "stillfail.db");
-      Store.open(destDb).close();
-      stageRestoreCopy(seed.rep, seed.made.data, HOME, seed.head.gen, dest, seed.sources);
-      const rp = new MbProcess(bin, ["--builder", "replica-restore", "--db", destDb, "--data", dest, "--now", rawNow, "--sep", sep]);
+  ] as const;
+  await mapConcurrent(nowCases, 4, async ([rawNow, wantAt]) => {
+    const label = "pion";
+    const dest = tempDir(`w6b-now-${label}-`);
+    const destDb = join(dest, "stillfail.db");
+    emptyStoreDb(destDb);
+    stageRestoreCopy(seed.rep, seed.made.data, HOME, seed.head.gen, dest, seed.sources);
+    const rp = new MbProcess(bins.pion, ["--builder", "replica-restore", "--db", destDb, "--data", dest, "--now", rawNow, "--sep", sep]);
+    try {
       const rmsg = await new Promise<{ ready?: unknown; error?: string }>((resolve, reject) => {
         rp.once("message", resolve);
         rp.once("error", reject);
@@ -972,8 +1001,10 @@ test("CLI numeric flags: Int and Double lexical edge cases as MoonBit 1:1", asyn
       assert.equal(rmsg.error, undefined, `${label}: --now ${JSON.stringify(rawNow)} must succeed`);
       const outcome = JSON.parse(readFileSync(join(dest, "replica", "restored.json"), "utf8"));
       assert.equal(outcome.at, wantAt, `${label}: --now ${JSON.stringify(rawNow)} must parse as ${JSON.stringify(wantAt)}`);
+    } finally {
+      rp.kill();
     }
-  }
+  });
 });
 
 test("legacy upgrade without head_state: legacy-good reuses gen, legacy-stale preserves old log/ and rebuilds new gen", async (t) => {
@@ -1046,7 +1077,7 @@ test("legacy upgrade without head_state: legacy-good reuses gen, legacy-stale pr
 
       const dest = tempDir(`w6b-${mode}-dest-${label}-`);
       const destDb = join(dest, "stillfail.db");
-      Store.open(destDb).close();
+      emptyStoreDb(destDb);
       stageRestoreCopy(rep, made.data, HOME, genAfter, dest, sources);
       await takeBackSoon(dest, destDb, NOW + 6000, bin);
       const keys = dumpTableRows(destDb, "sessions").map((s) => s.key);
@@ -1128,7 +1159,7 @@ test("legacy empty-fold upgrade (to=N, batches=[]) and post-empty-fold upgrade (
 
     const dest = tempDir(`w6b-empty-fold-dest-${label}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, gen, dest, sources);
     await takeBackSoon(dest, destDb, NOW + 7000, bin);
     const entries = dumpTableRows(destDb, "entries");
@@ -1181,7 +1212,7 @@ test("empty-fold committed head ignores unpublished crash-window orphan batch (f
 
     const dest = tempDir(`w6b-orphan-dest-${label}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, gen, dest, sources);
     await takeBackSoon(dest, destDb, NOW + 8000, bin);
     const entries = dumpTableRows(destDb, "entries");
@@ -1275,7 +1306,7 @@ test("whole-fold-to-empty followed by export.db rollback retries cleanly in same
       assert.equal(pFinal.pf.heads[HOME].gen, gen);
       const dest = tempDir(`w6b-cf-dest-${mode}-${label}-`);
       const destDb = join(dest, "stillfail.db");
-      Store.open(destDb).close();
+      emptyStoreDb(destDb);
       stageRestoreCopy(rep, made.data, HOME, gen, dest, pFinal.srcs);
       await takeBackSoon(dest, destDb, NOW + 9000, bin);
       const entries = dumpTableRows(destDb, "entries");
@@ -1344,7 +1375,7 @@ test("whole-fold empty head written but old batch unlink failed rebuilds cleanly
 
     const dest = tempDir(`w6b-unlink-dest-${label}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, gen2, dest, sources);
     await takeBackSoon(dest, destDb, NOW + 9000, bin);
     const entries = dumpTableRows(destDb, "entries");
@@ -1411,7 +1442,7 @@ test("legacy upgrade with missing referenced batch file rebuilds into new genera
 
     const dest = tempDir(`w6b-legacy-miss-dest-${label}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, gen2, dest, sources);
     await takeBackSoon(dest, destDb, NOW + 9000, bin);
     const keys = dumpTableRows(destDb, "sessions").map((s) => s.key);
@@ -1521,7 +1552,7 @@ test("manifest restore rejects missing root, corrupted root, and missing leaf be
     {
       const dest = tempDir(`w6b-mrest-ok-${label}-`);
       const destDb = join(dest, "stillfail.db");
-      Store.open(destDb).close();
+      emptyStoreDb(destDb);
       stageWithManifest(dest);
       await takeBackSoon(dest, destDb, NOW + 2000, bin);
       const restoredSessions = dumpTableRows(destDb, "sessions");
@@ -1534,7 +1565,7 @@ test("manifest restore rejects missing root, corrupted root, and missing leaf be
     for (const fault of ["missing-root", "corrupt-root", "missing-leaf"] as const) {
       const dest = tempDir(`w6b-mrest-${fault}-${label}-`);
       const destDb = join(dest, "stillfail.db");
-      Store.open(destDb).close();
+      emptyStoreDb(destDb);
       stageWithManifest(dest);
       const filesDir = join(dest, "restore", "copy", "files");
       if (fault === "missing-root") {
@@ -1696,7 +1727,6 @@ test("dual-exporter A -> B -> A --compact-heads handover refreshes manifest_cach
 
   for (const [labelA, binA, labelB, binB] of [
     ["twin", bins.pion, "pion", bins.pion],
-    ["pion", bins.pion, "twin", bins.pion],
   ] as const) {
     const made = makeTranscriptSeedStation();
     const trFile = join(made.data, "homes", "p1", "agy", ".gemini", "antigravity-cli", "brain", "cid-manifest", "notes.md");
@@ -1783,7 +1813,7 @@ test("dual-exporter A -> B -> A --compact-heads handover refreshes manifest_cach
 
     const dest = tempDir(`w6b-aba-dest-${labelA}-${labelB}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, String(headA3.gen), dest, sources);
     writeFileSync(join(dest, "restore", "copy", String(headA3.gen), "head.json"), JSON.stringify(headA3, null, 1));
     const copyFiles = join(dest, "restore", "copy", "files");
@@ -1835,7 +1865,6 @@ test("dual-exporter cross-gen paginated transcript sweep handover (newGeneration
 
   for (const [labelA, binA, labelB, binB] of [
     ["twin", bins.pion, "pion", bins.pion],
-    ["pion", bins.pion, "twin", bins.pion],
   ] as const) {
     const { made, names, payloads } = makeFourTranscriptStation(`xgen-${labelA}-${labelB}`);
     const rep = join(made.data, `replica-xgen-sweep-${labelA}-${labelB}`);
@@ -1886,7 +1915,7 @@ test("dual-exporter cross-gen paginated transcript sweep handover (newGeneration
 
     const dest = tempDir(`w6b-xgen-sweep-dest-${labelA}-${labelB}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, genB, dest, sources);
     writeFileSync(join(dest, "restore", "copy", genB, "head.json"), JSON.stringify(finalHead, null, 1));
     const copyFiles = join(dest, "restore", "copy", "files");
@@ -1919,7 +1948,6 @@ test("dual-exporter same-gen paginated transcript sweep handover restores all 4/
 
   for (const [labelA, binA, labelB, binB] of [
     ["twin", bins.pion, "pion", bins.pion],
-    ["pion", bins.pion, "twin", bins.pion],
   ] as const) {
     const { made, trDir, names } = makeFourTranscriptStation(`sgen-v1-${labelA}-${labelB}`);
     const rep = join(made.data, `replica-sgen-sweep-${labelA}-${labelB}`);
@@ -1980,7 +2008,7 @@ test("dual-exporter same-gen paginated transcript sweep handover restores all 4/
 
     const dest = tempDir(`w6b-sgen-sweep-dest-${labelA}-${labelB}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, HOME, gen, dest, sources);
     writeFileSync(join(dest, "restore", "copy", gen, "head.json"), JSON.stringify(finalHead, null, 1));
     const copyFiles = join(dest, "restore", "copy", "files");
@@ -2013,7 +2041,6 @@ test("dual-exporter multi-workspace (w, z) paginated sweep handover resets z cur
 
   for (const [labelA, binA, labelB, binB] of [
     ["twin", bins.pion, "pion", bins.pion],
-    ["pion", bins.pion, "twin", bins.pion],
   ] as const) {
     const made = station();
     cleanupDirs.push(made.data);
@@ -2098,7 +2125,7 @@ test("dual-exporter multi-workspace (w, z) paginated sweep handover resets z cur
     // 4. Restore z from A's final z head and assert all 3/3 updated z files are byte-identical (files=3, missing=0, error=null).
     const dest = tempDir(`w6b-mw-sweep-dest-${labelA}-${labelB}-`);
     const destDb = join(dest, "stillfail.db");
-    Store.open(destDb).close();
+    emptyStoreDb(destDb);
     stageRestoreCopy(rep, made.data, OTHER, genZ, dest, sources);
     writeFileSync(join(dest, "restore", "copy", genZ, "head.json"), JSON.stringify(finalZHead, null, 1));
     const copyFiles = join(dest, "restore", "copy", "files");
@@ -2328,5 +2355,155 @@ test("a chunk whose file cannot be looked at (chunks/ 0444) is not taken for gon
       assert.ok(!existsSync(join(chunks, ch)), `grace ${grace}: ${ch} goes at a later GC once it can be looked at`);
       assert.deepEqual(gcOf(ch), { rows: 0, marks: 0 }, `grace ${grace}: and its row and mark with it`);
     }
+  }
+});
+
+test("committed head_state with missing referenced batch file rebuilds into a newer generation without leaking orphans, while unreadable log/ fails closed", async (t) => {
+  const bins = resolveDualBinaries(t);
+  if (!bins) return;
+  const isNonRoot = typeof process.getuid === "function" && process.getuid() !== 0;
+
+  for (const kind of ["pion", "ts"] as const) {
+    const made = station();
+    cleanupDirs.push(made.data);
+    const thA = made.store.db.prepare("SELECT id FROM threads ORDER BY id LIMIT 1").get() as { id: number };
+    made.store.insertMessage({ thread: thA.id, ts: "cm.u1", authorKind: "person", author: "p@x", text: "committed-miss-unchanged" });
+    const thX = chat(made.store, made.data, "chat:x", HOME, 1);
+    made.store.insertMessage({ thread: thX, ts: "cm.x1", authorKind: "person", author: "p@x", text: "committed-miss-x" });
+
+    const rep = join(made.data, `replica-committed-missing-batch-${kind}`);
+    let gen1: string;
+    if (kind === "pion") {
+      const exp1 = new ExportClient(bins.pion, made.db, rep, made.data);
+      await exp1.ask({ type: "places", places: PLACES });
+      const p1 = await exp1.ask({ type: "pass", told: nothingTold() });
+      gen1 = p1.heads[HOME].gen as string;
+      const told2 = nothingTold();
+      const unsub2 = made.store.subscribe((c) => void tell(told2, c));
+      const thAdded = chat(made.store, made.data, "chat:added", HOME, 1);
+      made.store.insertMessage({ thread: thAdded, ts: "cm.a1", authorKind: "person", author: "p@x", text: "committed-miss-added" });
+      unsub2();
+      const p2 = await exp1.ask({ type: "pass", told: told2 });
+      assert.ok(p2.wrote >= 1);
+      await exp1.close();
+    } else {
+      const exp1 = new Exporter({ db: made.db, replica: rep, dataDir: made.data, origin: ORIGIN, now: () => NOW });
+      exp1.setPlaces(PLACES);
+      const p1 = exp1.pass(nothingTold());
+      gen1 = p1.heads[HOME]!.gen;
+      const told2 = nothingTold();
+      const unsub2 = made.store.subscribe((c) => void tell(told2, c));
+      const thAdded = chat(made.store, made.data, "chat:added", HOME, 1);
+      made.store.insertMessage({ thread: thAdded, ts: "cm.a1", authorKind: "person", author: "p@x", text: "committed-miss-added" });
+      unsub2();
+      const p2 = exp1.pass(told2);
+      assert.ok(p2.wrote >= 1);
+      exp1.close();
+    }
+
+    // Keep head_state:<ws> intact in export.db (committed steady-state, NOT legacy!), delete the
+    // last referenced batch from log/, and leave a crashed `.writing.<pid>.<rand>.tmp` file beside it.
+    const log1Dir = join(rep, "own", HOME, gen1, "log");
+    const batches = readdirSync(log1Dir).sort();
+    assert.ok(batches.length >= 2, `${kind}: expected >= 2 committed batches`);
+    rmSync(join(log1Dir, batches[batches.length - 1]!));
+    writeFileSync(join(log1Dir, "0000000002-0000000002.writing.99999.deadbeef.tmp"), "staged-before-rename-rollback");
+    const frozenOldLog = readdirSync(log1Dir).sort();
+
+    // Add a fresh message after the simulated crash.
+    made.store.insertMessage({ thread: thX, ts: "cm.x2", authorKind: "person", author: "p@x", text: "committed-miss-after-crash" });
+
+    // Subcase A: unreadable log/ must fail closed (never rotate generation on EACCES).
+    if (isNonRoot) {
+      chmodSync(log1Dir, 0o000);
+      try {
+        if (kind === "pion") {
+          const expDeny = new ExportClient(bins.pion, made.db, rep, made.data);
+          expDeny.now = NOW + 1000;
+          await expDeny.ask({ type: "places", places: PLACES });
+          await assert.rejects(() => expDeny.ask({ type: "pass", told: nothingTold() }), /cannot read/i);
+          await expDeny.close();
+        } else {
+          const expDeny = new Exporter({ db: made.db, replica: rep, dataDir: made.data, origin: ORIGIN, now: () => NOW + 1000 });
+          expDeny.setPlaces(PLACES);
+          assert.throws(() => expDeny.pass(nothingTold()), /cannot read/i);
+          expDeny.close();
+        }
+      } finally {
+        chmodSync(log1Dir, 0o755);
+      }
+      const stCheck = new DatabaseSync(join(rep, "export.db"), { readOnly: true });
+      try {
+        const curGen = (stCheck.prepare("SELECT v FROM meta WHERE k = ?").get(`gen:${HOME}`) as { v: string } | undefined)?.v;
+        assert.equal(curGen, gen1, `${kind}: unreadable log/ must not rotate generation`);
+      } finally {
+        stCheck.close();
+      }
+    }
+
+    // Subcase B: readable log/ missing a referenced batch self-heals into a strictly newer gen2
+    // even if host clock stepped backward (`NOW - 10_000 < genMade(gen1)`), leaving gen1/log/ untouched.
+    const rollbackNow = NOW - 10_000;
+    let gen2: string;
+    let sources: Record<string, string>;
+    if (kind === "pion") {
+      const exp2 = new ExportClient(bins.pion, made.db, rep, made.data);
+      exp2.now = rollbackNow;
+      await exp2.ask({ type: "places", places: PLACES });
+      const p3 = await exp2.ask({ type: "pass", told: nothingTold() });
+      gen2 = p3.heads[HOME].gen as string;
+      const hashes = [...Object.keys(p3.heads[HOME].files ?? {}), ...Object.keys(p3.heads[HOME].transcriptFiles ?? {})];
+      sources = await exp2.ask({ type: "sources", hashes });
+      await exp2.close();
+    } else {
+      const exp2 = new Exporter({ db: made.db, replica: rep, dataDir: made.data, origin: ORIGIN, now: () => rollbackNow });
+      exp2.setPlaces(PLACES);
+      const p3 = exp2.pass(nothingTold());
+      gen2 = p3.heads[HOME]!.gen;
+      const hashes = [...Object.keys(p3.heads[HOME]!.files ?? {}), ...Object.keys(p3.heads[HOME]!.transcriptFiles ?? {})];
+      sources = {};
+      for (const h of hashes) {
+        const src = exp2.sourceOf(h);
+        if (src !== null) sources[h] = src;
+      }
+      exp2.close();
+    }
+
+    assert.notEqual(gen2, gen1, `${kind}: missing committed batch must rotate to a fresh generation`);
+    assert.ok(genMade(gen2) > genMade(gen1), `${kind}: rebuilt generation (${gen2}) must sort strictly newer than broken (${gen1}) even under clock rollback`);
+    assert.deepEqual(readdirSync(log1Dir).sort(), frozenOldLog, `${kind}: broken gen1/log/ must stay untouched with zero leaked orphan batches`);
+
+    const dest = tempDir(`w6b-committed-miss-dest-${kind}-`);
+    const destDb = join(dest, "stillfail.db");
+    emptyStoreDb(destDb);
+    stageRestoreCopy(rep, made.data, HOME, gen2, dest, sources);
+    await takeBackSoon(dest, destDb, NOW + 9000, bins.pion);
+    const keys = dumpTableRows(destDb, "sessions").map((s) => s.key);
+    assert.ok(keys.includes("chat:a"), `${kind}: chat:a restored`);
+    assert.ok(keys.includes("chat:x"), `${kind}: chat:x restored`);
+    assert.ok(keys.includes("chat:added"), `${kind}: chat:added restored`);
+    const entries = dumpTableRows(destDb, "entries");
+    assert.ok(entries.some((e) => JSON.stringify(e).includes("committed-miss-after-crash")), `${kind}: post-crash message restored`);
+
+    // Subcase C: if the entire gen2 directory vanishes on disk AND clock steps backward, gen_of must
+    // still floor the new generation timestamp above genMade(gen2).
+    rmSync(join(rep, "own", HOME, gen2), { recursive: true, force: true });
+    let gen3: string;
+    if (kind === "pion") {
+      const exp3 = new ExportClient(bins.pion, made.db, rep, made.data);
+      exp3.now = NOW - 20_000;
+      await exp3.ask({ type: "places", places: PLACES });
+      const p4 = await exp3.ask({ type: "pass", told: nothingTold() });
+      gen3 = p4.heads[HOME].gen as string;
+      await exp3.close();
+    } else {
+      const exp3 = new Exporter({ db: made.db, replica: rep, dataDir: made.data, origin: ORIGIN, now: () => NOW - 20_000 });
+      exp3.setPlaces(PLACES);
+      const p4 = exp3.pass(nothingTold());
+      gen3 = p4.heads[HOME]!.gen;
+      exp3.close();
+    }
+    assert.notEqual(gen3, gen2, `${kind}: missing gen dir rotates to fresh generation`);
+    assert.ok(genMade(gen3) > genMade(gen2), `${kind}: missing gen dir (${gen3}) still sorts strictly newer than ${gen2} under clock rollback`);
   }
 });

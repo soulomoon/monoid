@@ -2,11 +2,12 @@
 // profile's sign-in). Whoever may make things run on the station may start, cancel and finish one, in any workspace it is
 // in (a joined workspace's members too: their agents could run `gh auth login` all the same); a read-only member sees
 // how they stand only (the admin API refuses their writes; their reads lose the pages, codes and callbacks).
-import { type Answer, type Request, error, ok, input } from "../request.ts";
+import { type Answer, type Request, error, ok, input, refusedAnswer } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { Logins, Refused, type Login } from "../../logins/index.ts";
 import type { Accounts } from "../../accounts/index.ts";
 import { readOnly } from "../../mesh/credential.ts";
+import { tr } from "../../ops/i18n.ts";
 
 
 
@@ -17,7 +18,7 @@ export const routes = (logins: () => Logins | undefined): Route[] => {
     try {
       return await f(l);
     } catch (e) {
-      if (e instanceof Refused) return error(e.status, e.message);
+      if (e instanceof Refused) return refusedAnswer(e);
       return error(500, (e as Error)?.message ?? String(e));
     }
   };
@@ -129,6 +130,7 @@ export const pageRoutes = (logins: () => Logins | undefined, accounts: () => Acc
           if (a === undefined) throw new Refused(503, "station starting");
           const profile = segment(id!);
           if (!a.profiles().some((p) => p.id === profile)) throw new Refused(404, `unknown profile ${profile}`);
+          if (a.memberJob(profile) === null) throw new Refused(409, tr(r.lang, "station.loginPage.nothing"));
           return a.logins.openPage(profile, r.lang, wsOf(r));
         }),
     },
@@ -140,7 +142,7 @@ export const pageRoutes = (logins: () => Logins | undefined, accounts: () => Acc
           const a = accounts();
           if (a === undefined) throw new Refused(503, "station starting");
           const login = segment(id!);
-          if (!a.hasPending(login)) throw new Refused(404, `no route ${r.method} ${r.path}`);
+          if (!a.hasPending(login) || a.memberJob(login) === null) throw new Refused(404, `no route ${r.method} ${r.path}`);
           return a.logins.openPage(login, r.lang, wsOf(r));
         }),
     },

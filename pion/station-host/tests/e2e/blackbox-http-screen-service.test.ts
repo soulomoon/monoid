@@ -65,7 +65,12 @@ test("blackbox HTTP: PUT /screen-service & GET /overview screenService enforce p
       const rOwner = await ask(owner, "PUT", "/screen-service", { on: true });
       assert.equal(rOwner.status, 404, rOwner.text);
       const rMember = await ask(member, "PUT", "/screen-service", { on: true });
-      assert.ok(rMember.status === 403 || rMember.status === 404, rMember.text);
+      assert.equal(rMember.status, 404, rMember.text);
+      // (no route here to read a body: a malformed one is the same 404, never a 400 or a 500)
+      assert.equal((await ask(owner, "PUT", "/screen-service", "{")).status, 404);
+      assert.equal((await ask(owner, "PUT", "/screen-service", { on: "yes" })).status, 404);
+      // and nothing about it in the overview after asking either
+      assert.equal((await ask(owner, "GET", "/overview")).json?.screenService, undefined);
     }
   } finally {
     await Promise.all(eps.map((e) => e.close()));

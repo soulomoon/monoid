@@ -1773,3 +1773,23 @@ test("chat_discard_in_releases_pending_and_first_send_upload_handles", async () 
     t.core.close();
   }
 });
+
+test("composer trims JS whitespace and emits links before earlier paths", async () => {
+  const t = await setup();
+  const key = "ws/st:k";
+  try {
+    await t.ask("text", { key, text: "\u3000对比 [发布清单](https://app.still.fail/w/ws1/s/st1/chats/c2) 和 [发布清单](https://app.still.fail/w/ws1/s/st1/chats/s-c3) **重点** `v2`\r\u3000", encoding: 1 });
+    await t.ask("add", {
+      key,
+      station: "ws/st",
+      files: [{
+        id: "path", name: "a.txt", size: 3,
+        ref: { station: "ws/st", stationName: "Studio", path: "/a.txt", dir: false, mode: "path" },
+        drive: { root: "/", path: "a.txt" },
+      }],
+    });
+    t.core.inner.composers.link(key, { title: "Page", url: "https://example.org/page" });
+    assert.equal(t.core.inner.composers.take(key, "ws/st").text,
+      "对比 [发布清单](https://app.still.fail/w/ws1/s/st1/chats/c2) 和 [发布清单](https://app.still.fail/w/ws1/s/st1/chats/s-c3) **重点** `v2`\nPage\nhttps://example.org/page\nStudio 上的文件：/a.txt");
+  } finally { t.core.close(); }
+});

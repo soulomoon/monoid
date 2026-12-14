@@ -38,6 +38,7 @@ import { endGroup, groupAlive, startTimeOf } from "../ops/group.ts";
 import { log } from "../ops/log.ts";
 import { startLasting } from "../ops/processes.ts";
 import { niced } from "../ops/nice.ts";
+import { agentScopes, dropMarker, markerMissing } from "../jobs/agent-scope.ts";
 import type { Screens } from "../screens/source.ts";
 import type { BrowserStatus } from "./browser.ts";
 import { askTab } from "./farview-agent.ts";
@@ -386,37 +387,34 @@ export class FarviewTabs {
       // (its id among the profile's tabs: the window id its opener's page holds, else its screen's)
       const tabId = meta?.window ? meta.window : `fv_${chatDir(session)}${n ? `_${n}` : ""}`;
       // (as low as what the agents run, as the station's Chrome is: chrome.ts)
-      const child = startLasting(...niced(config.host, ["--tab", "0", startUrl]), {
-        cwd: dir,
-        stdio: "ignore",
-        env: {
-          ...process.env,
-          FV_STATE_DIR: dir,
-          FV_PROFILE_DIR: this.#profileOf(session),
-          FV_NEW_TABS: "1",
-          FV_AGENT_PORT: "0",
-          FV_FRAME_PORT: "0",
-          FV_BIND: "127.0.0.1",
-          FV_TAB_ID: tabId,
-          ...(meta?.opener ? { FV_OPENER_ID: meta.opener, FV_OPENER_ORIGIN: meta.origin ?? "" } : {}),
-        },
+      const host = new HostStart(config.host, ["--tab", "0", startUrl], dir, {
+        ...process.env,
+        FV_STATE_DIR: dir,
+        FV_PROFILE_DIR: this.#profileOf(session),
+        FV_NEW_TABS: "1",
+        FV_AGENT_PORT: "0",
+        FV_FRAME_PORT: "0",
+        FV_BIND: "127.0.0.1",
+        FV_TAB_ID: tabId,
+        ...(meta?.opener ? { FV_OPENER_ID: meta.opener, FV_OPENER_ORIGIN: meta.origin ?? "" } : {}),
       });
-      let ended: number | null | undefined;
-      child.once("exit", (code) => (ended = code));
-      child.once("error", () => (ended = -1));
-      const pid = child.pid ?? null;
-      // timer: a deadline for a process that tells nothing until it wrote its file.
-      for (let waited = 0; ; waited += LOOK_MS) {
-        if (ended !== undefined) throw new Error(`Farview's host ended as it started (exit ${ended}); its log: ${dir}`);
-        if (waited >= START_MS) {
-          if (pid !== null) await this.#end(pid);
-          throw new Error(`Farview's host did not open its ports within ${START_MS / 1000} s`);
+      try {
+        // timer: a deadline for a process that tells nothing until it wrote its file (one deadline on the monotonic
+        // clock from its start, a start again as before within it).
+        for (const by = wall.mono() + START_MS; ; ) {
+          if (host.ended !== undefined && !(await host.fellBack(() => wall.mono() < by))) throw new Error(`Farview's host ended as it started (exit ${host.ended}); its log: ${dir}`);
+          if (wall.mono() >= by) {
+            if (host.pid !== null) await this.#end(host.pid);
+            throw new Error(`Farview's host did not open its ports within ${START_MS / 1000} s`);
+          }
+          await wall.sleep(LOOK_MS);
+          const file = await this.#fileOf(dir);
+          if (file !== null && (host.pid === null || file.pid === host.pid)) {
+            return { dir, file, started: host.pid === null ? null : await startTimeOf(host.pid), reused: false };
+          }
         }
-        await wall.sleep(LOOK_MS);
-        const file = await this.#fileOf(dir);
-        if (file !== null && (pid === null || file.pid === pid)) {
-          return { dir, file, started: pid === null ? null : await startTimeOf(pid), reused: false };
-        }
+      } finally {
+        await host.done();
       }
     });
     try {
@@ -684,43 +682,40 @@ export class FarviewTabs {
     const dir = join(this.#chatOf(session), "tabs", `.clean-${process.pid}-${++this.#ephemeralSeq}`);
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await mkdir(this.#profileOf(session), { recursive: true, mode: 0o700 });
-    const child = startLasting(...niced(config.host, ["--tab", "0", FIRST_PAGE]), {
-      cwd: dir,
-      stdio: "ignore",
-      env: {
-        ...process.env,
-        FV_STATE_DIR: dir,
-        FV_PROFILE_DIR: this.#profileOf(session),
-        FV_NEW_TABS: "0",
-        FV_AGENT_PORT: "0",
-        FV_FRAME_PORT: "0",
-        FV_BIND: "127.0.0.1",
-        FV_TAB_ID: `fv_clean_${chatDir(session)}_${this.#ephemeralSeq}`,
-      },
+    const host = new HostStart(config.host, ["--tab", "0", FIRST_PAGE], dir, {
+      ...process.env,
+      FV_STATE_DIR: dir,
+      FV_PROFILE_DIR: this.#profileOf(session),
+      FV_NEW_TABS: "0",
+      FV_AGENT_PORT: "0",
+      FV_FRAME_PORT: "0",
+      FV_BIND: "127.0.0.1",
+      FV_TAB_ID: `fv_clean_${chatDir(session)}_${this.#ephemeralSeq}`,
     });
-    let ended: number | null | undefined;
-    child.once("exit", (code) => (ended = code));
-    child.once("error", () => (ended = -1));
-    const pid = child.pid ?? null;
     const cleanup = async (targetPid: number | null) => {
       if (targetPid !== null) await this.#end(targetPid).catch(() => {});
       await rm(dir, { recursive: true, force: true }).catch(() => {});
     };
-    // timer: a deadline for a process that tells nothing until it wrote its file.
-    for (let waited = 0; ; waited += LOOK_MS) {
-      if (ended !== undefined) {
-        await cleanup(null);
-        throw new Error(`Farview's cleanup host ended as it started (exit ${ended})`);
+    try {
+      // timer: a deadline for a process that tells nothing until it wrote its file (one deadline on the monotonic
+      // clock from its start, a start again as before within it).
+      for (const by = wall.mono() + START_MS; ; ) {
+        if (host.ended !== undefined && !(await host.fellBack(() => wall.mono() < by))) {
+          await cleanup(null);
+          throw new Error(`Farview's cleanup host ended as it started (exit ${host.ended})`);
+        }
+        if (wall.mono() >= by) {
+          await cleanup(host.pid);
+          throw new Error(`Farview's cleanup host did not open its ports within ${START_MS / 1000} s`);
+        }
+        await wall.sleep(LOOK_MS);
+        const file = await this.#fileOf(dir);
+        if (file !== null && (host.pid === null || file.pid === host.pid)) {
+          return { agent: file.agent, end: () => cleanup(file.pid) };
+        }
       }
-      if (waited >= START_MS) {
-        await cleanup(pid);
-        throw new Error(`Farview's cleanup host did not open its ports within ${START_MS / 1000} s`);
-      }
-      await wall.sleep(LOOK_MS);
-      const file = await this.#fileOf(dir);
-      if (file !== null && (pid === null || file.pid === pid)) {
-        return { agent: file.agent, end: () => cleanup(file.pid) };
-      }
+    } finally {
+      await host.done();
     }
   }
 
@@ -884,4 +879,51 @@ export function farviewHowTo(config: FarviewConfig, tabs: FarviewTab[]): string 
     "A person can see and drive each tab from their app (the `screen` tool gives the link, by the tab's id); when they act on it, it is theirs: the agent is told \"the person took the tab back\" and waits until they say it is done.",
     "`browser` with engine chrome gives this chat Chrome instead (Farview's tabs end; its profile stays).",
   ].join("\n");
+}
+
+/// A Farview host being started (niced, as the station's Chrome is; in the agents' cgroup scope where there is one:
+/// jobs/agent-scope.ts, its marker in the tab's directory): its pid, and its exit code once it ended.
+export class HostStart {
+  pid: number | null = null;
+  ended: number | null | undefined;
+  #marker: string | null = null;
+  readonly #program: string;
+  readonly #args: string[];
+  readonly #dir: string;
+  readonly #env: NodeJS.ProcessEnv;
+
+  constructor(binary: string, args: string[], dir: string, env: NodeJS.ProcessEnv) {
+    [this.#program, this.#args] = niced(binary, args);
+    this.#dir = dir;
+    this.#env = env;
+    const scoped = agentScopes.start(dir, "farview", this.#program, this.#args, env);
+    this.#marker = scoped.marker;
+    this.#spawn(scoped.command, scoped.args, scoped.env);
+  }
+
+  #spawn(command: string, args: string[], env: NodeJS.ProcessEnv) {
+    this.ended = undefined;
+    const child = startLasting(command, args, { cwd: this.#dir, stdio: "ignore", env });
+    child.once("exit", (code) => (this.ended = code));
+    child.once("error", () => (this.ended = -1));
+    this.pid = child.pid ?? null;
+  }
+
+  /// One that ended started again as before where its scope's shell never ran and it is still `wanted` (asked right
+  /// before, nothing awaited between); whether it was.
+  async fellBack(wanted: () => boolean): Promise<boolean> {
+    const marker = this.#marker;
+    if (!(await markerMissing(marker)) || !wanted()) return false;
+    this.#marker = null;
+    agentScopes.fellBack("farview", `exit ${this.ended}`);
+    this.#spawn(this.#program, this.#args, this.#env);
+    return true;
+  }
+
+  /// Its marker gone, however its start went.
+  done(): Promise<void> {
+    const marker = this.#marker;
+    this.#marker = null;
+    return dropMarker(marker);
+  }
 }

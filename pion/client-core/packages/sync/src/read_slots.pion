@@ -1,0 +1,324 @@
+// How much of one kind of read is out at once across every station (`/usage`, `/usage/workload`, `/profiles/pace`, a
+// reconnect's background reads, archived-chat pages): what is held back is bytes, not requests. A read weighs what its
+// key's last answer brought (`heard`, at least `READ_MIN_WEIGHT`), one never answered `cold` (a third of the budget: a
+// first, cold round goes 3 at a time), and reads go while what is out weighs no more than the budget, at most `most` of
+// them, with none out any one goes (fail-open). The rest wait their turn in the order they asked, one place a key (a
+// station, a window). A place is taken only by the read about to go, and given back however it ends; a key whose turn
+// came is only woken (`turns`): its place and weight are kept for it until it takes it or settles, so nothing that
+// never runs ever holds one. A read in front of the person (`take`'s `front`) takes no place and goes at once; while one
+// is out (till given back or forgotten) its kind lets only one other read out, and only where none is: one never given
+// back slows its kind to one read at a time, never stops it. 1:1 with `client/core-ts/src/station/read-slots.ts`.
+
+/// At most this many reads of one kind out at once however little they weigh (`read-slots.ts` `MAX_INFLIGHT`).
+pub let READ_MAX_INFLIGHT : Int = 6
+/// The least a read weighs (`read-slots.ts` `MIN_WEIGHT`).
+pub let READ_MIN_WEIGHT : Int = 1024
+/// How many keys' last weights are kept (`read-slots.ts` `WEIGHTS_KEPT`).
+pub let READ_WEIGHTS_KEPT : Int = 512
+
+/// At most this many reads of a kind never answered out at once (`read-slots.ts` `MAX_CONCURRENT_*`).
+pub let MAX_CONCURRENT_USAGE : Int = 3
+pub let MAX_CONCURRENT_WORKLOAD : Int = 3
+pub let MAX_CONCURRENT_PACE : Int = 3
+pub let MAX_CONCURRENT_RECONNECT_BG : Int = 3
+pub let MAX_CONCURRENT_ARCHIVE : Int = 3
+
+/// The bytes of `/usage` answers out at once (`read-slots.ts` `USAGE_BUDGET`).
+pub let USAGE_BUDGET : Int = 600 * 1024
+/// The bytes of `/usage/workload` answers out at once (`read-slots.ts` `WORKLOAD_BUDGET`).
+pub let WORKLOAD_BUDGET : Int = 600 * 1024
+/// The bytes of `/profiles/pace` answers out at once (`read-slots.ts` `PACE_BUDGET`).
+pub let PACE_BUDGET : Int = 96 * 1024
+/// The bytes of stations' background reconnect reads out at once (`read-slots.ts` `RECONNECT_BG_BUDGET`).
+pub let RECONNECT_BG_BUDGET : Int = 96 * 1024
+/// At most this many stations' background reconnect reads out at once (`read-slots.ts` `RECONNECT_BG_MOST`).
+pub let RECONNECT_BG_MOST : Int = 12
+/// The bytes of archived-chat pages out at once (`read-slots.ts` `ARCHIVE_BUDGET`).
+pub let ARCHIVE_BUDGET : Int = 48 * 1024
+/// At most this many archived-chat pages out at once (`read-slots.ts` `ARCHIVE_MOST`).
+pub let ARCHIVE_MOST : Int = 12
+/// What an archived-chat page never answered weighs (`read-slots.ts` `ARCHIVE_COLD`).
+pub let ARCHIVE_COLD : Int = 4 * 1024
+
+pub struct ReadSlots {
+  budget : Int
+  /// At most this many out at once.
+  most : Int
+  /// What a key never answered weighs.
+  cold : Int
+  /// Each key out and what it was let go weighing.
+  out : Map[String, Int]
+  /// Keys whose turn came, not taken yet: each counts as out (its weight too) till it takes it or settles.
+  waking : Map[String, Int]
+  waiting : Array[String]
+  /// Each key's last answer's bytes (at least `READ_MIN_WEIGHT`); `weight_order` the oldest first.
+  weights : Map[String, Int]
+  weight_order : Array[String]
+  /// What came for each key while it is out, its weight from when it is given back.
+  heard_out : Map[String, Int]
+  /// The keys with a read in front of the person out (one a key).
+  front_out : Map[String, Bool]
+  mut bytes : Int
+  /// The most ever out at once (tests and benchmarks).
+  mut peak : Int
+  /// The most bytes ever out at once (tests and benchmarks).
+  mut peak_bytes : Int
+}
+
+pub fn ReadSlots::new(budget : Int, most : Int = READ_MAX_INFLIGHT, cold : Int = -1) -> ReadSlots {
+  ReadSlots::{
+    budget: budget,
+    most: most,
+    cold: if cold < 0 { budget / 3 } else { cold },
+    out: Map::new(),
+    waking: Map::new(),
+    waiting: [],
+    weights: Map::new(),
+    weight_order: [],
+    heard_out: Map::new(),
+    front_out: Map::new(),
+    bytes: 0,
+    peak: 0,
+    peak_bytes: 0,
+  }
+}
+
+fn rs_index(arr : Array[String], key : String) -> Int {
+  for i in 0..<arr.length() {
+    if arr[i] == key {
+      return i
+    }
+  }
+  -1
+}
+
+fn rs_remove_at(arr : Array[String], at : Int) -> Unit {
+  let kept : Array[String] = []
+  for i in 0..<arr.length() {
+    if i != at {
+      kept.push(arr[i])
+    }
+  }
+  arr.clear()
+  for k in kept {
+    arr.push(k)
+  }
+}
+
+/// What a read of `key` weighs now: its last answer's bytes, or `cold` where none is kept.
+pub fn ReadSlots::weight(self : ReadSlots, key : String) -> Int {
+  match self.weights.get(key) {
+    Some(w) => w
+    None => self.cold
+  }
+}
+
+fn ReadSlots::fits(self : ReadSlots, weight : Int) -> Bool {
+  let n = self.out.length() + self.waking.length()
+  if n == 0 {
+    return true
+  }
+  if self.front_out.length() > 0 {
+    return false
+  }
+  n < self.most && self.bytes + weight <= self.budget
+}
+
+/// How many keys have a read in front of the person out.
+pub fn ReadSlots::front_count(self : ReadSlots) -> Int {
+  self.front_out.length()
+}
+
+/// A place for `key`, by the read about to go: taken (true; already its own, true), else `key` waits its turn (once)
+/// and false; one woken takes the place kept for it. `front`: in front of the person, it goes at once taking no place
+/// (true).
+pub fn ReadSlots::take(self : ReadSlots, key : String, front : Bool = false) -> Bool {
+  let woken = self.waking.get(key)
+  match woken {
+    Some(w) => {
+      self.waking.remove(key)
+      self.bytes -= w
+    }
+    None => ()
+  }
+  if self.out.contains(key) {
+    return true
+  }
+  if front {
+    let at = rs_index(self.waiting, key)
+    if at >= 0 {
+      rs_remove_at(self.waiting, at)
+    }
+    self.front_out.set(key, true)
+    return true
+  }
+  let w = match woken { Some(x) => x; None => self.weight(key) }
+  // (a key not woken goes only where none waits ahead of it, or none is out: a light read never passes a heavy one
+  // waiting for good)
+  let at = rs_index(self.waiting, key)
+  let first = at == 0 || self.waiting.length() == 0 || self.out.length() + self.waking.length() == 0
+  if woken.is_some() || (first && self.fits(w)) {
+    if at >= 0 {
+      rs_remove_at(self.waiting, at)
+    }
+    self.out.set(key, w)
+    self.bytes += w
+    if self.out.length() > self.peak {
+      self.peak = self.out.length()
+    }
+    if self.bytes > self.peak_bytes {
+      self.peak_bytes = self.bytes
+    }
+    return true
+  }
+  if rs_index(self.waiting, key) < 0 {
+    self.waiting.push(key)
+  }
+  false
+}
+
+/// What came over the link for `key`: while it is out, added to what it weighs from when it is given back (a batch of
+/// reads weighs them all); else what it weighs from now.
+pub fn ReadSlots::heard(self : ReadSlots, key : String, bytes : Int) -> Unit {
+  if self.out.contains(key) {
+    let had = match self.heard_out.get(key) { Some(h) => h; None => 0 }
+    self.heard_out.set(key, had + bytes)
+  } else {
+    self.weigh(key, bytes)
+  }
+}
+
+fn ReadSlots::weigh(self : ReadSlots, key : String, bytes : Int) -> Unit {
+  let at = rs_index(self.weight_order, key)
+  if at >= 0 {
+    rs_remove_at(self.weight_order, at)
+  }
+  self.weights.set(key, if bytes < READ_MIN_WEIGHT { READ_MIN_WEIGHT } else { bytes })
+  self.weight_order.push(key)
+  if self.weight_order.length() > READ_WEIGHTS_KEPT {
+    let oldest = self.weight_order[0]
+    rs_remove_at(self.weight_order, 0)
+    self.weights.remove(oldest)
+  }
+}
+
+pub fn ReadSlots::holds(self : ReadSlots, key : String) -> Bool {
+  self.out.contains(key)
+}
+
+pub fn ReadSlots::waits(self : ReadSlots, key : String) -> Bool {
+  rs_index(self.waiting, key) >= 0 || self.waking.contains(key)
+}
+
+pub fn ReadSlots::out_count(self : ReadSlots) -> Int {
+  self.out.length()
+}
+
+/// The bytes out now (woken keys' included).
+pub fn ReadSlots::out_bytes(self : ReadSlots) -> Int {
+  self.bytes
+}
+
+/// `key`'s place given back (none held: nothing; its read in front of the person ended), what came for it while out
+/// what it weighs from now.
+pub fn ReadSlots::release(self : ReadSlots, key : String) -> Unit {
+  match self.out.get(key) {
+    Some(w) => {
+      self.out.remove(key)
+      self.bytes -= w
+      match self.heard_out.get(key) {
+        Some(h) => {
+          self.heard_out.remove(key)
+          self.weigh(key, h)
+        }
+        None => ()
+      }
+    }
+    None => {
+      self.front_out.remove(key)
+    }
+  }
+}
+
+/// A woken key's task ended (ran or was dropped): its place, if it did not take it, is free again.
+pub fn ReadSlots::settle(self : ReadSlots, key : String) -> Unit {
+  match self.waking.get(key) {
+    Some(w) => {
+      self.waking.remove(key)
+      self.bytes -= w
+    }
+    None => ()
+  }
+}
+
+/// The keys whose turn came, in the order they asked, as many as fit: each woken (its place and weight kept for it till
+/// it takes it or settles), for its owner to ask again. The first that does not fit stops the round.
+pub fn ReadSlots::turns(self : ReadSlots) -> Array[String] {
+  let turn : Array[String] = []
+  while self.waiting.length() > 0 {
+    let k = self.waiting[0]
+    let w = self.weight(k)
+    if !self.fits(w) {
+      break
+    }
+    rs_remove_at(self.waiting, 0)
+    self.waking.set(k, w)
+    self.bytes += w
+    turn.push(k)
+  }
+  turn
+}
+
+/// `key` let go of (its station dropped, its page gone), out, woken, waiting or in front: its bytes out given back.
+/// What it last weighed is kept (a size alone, `READ_WEIGHTS_KEPT` keys at most), so a sweep begun again starts from it.
+pub fn ReadSlots::forget(self : ReadSlots, key : String) -> Unit {
+  self.front_out.remove(key)
+  let at = rs_index(self.waiting, key)
+  if at >= 0 {
+    rs_remove_at(self.waiting, at)
+  }
+  self.settle(key)
+  match self.out.get(key) {
+    Some(w) => {
+      self.out.remove(key)
+      self.bytes -= w
+    }
+    None => ()
+  }
+  self.heard_out.remove(key)
+}
+
+/// Every key `matches` says let go of (a workspace dropped, the account gone).
+pub fn ReadSlots::forget_where(self : ReadSlots, matches : (String) -> Bool) -> Unit {
+  let gone : Array[String] = []
+  let note = fn(k : String) -> Unit {
+    if matches(k) && rs_index(gone, k) < 0 {
+      gone.push(k)
+    }
+  }
+  for k in self.waiting {
+    note(k)
+  }
+  for k in self.waking.keys() {
+    note(k)
+  }
+  for k in self.out.keys() {
+    note(k)
+  }
+  for k in self.front_out.keys() {
+    note(k)
+  }
+  for k in gone {
+    self.forget(k)
+  }
+}
+
+/// Everything let go of (the account switched): no place out, none woken, waiting or in front; what keys weighed kept.
+pub fn ReadSlots::clear(self : ReadSlots) -> Unit {
+  self.out.clear()
+  self.waking.clear()
+  self.waiting.clear()
+  self.heard_out.clear()
+  self.front_out.clear()
+  self.bytes = 0
+}

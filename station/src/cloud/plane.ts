@@ -3,7 +3,7 @@
 // its releases are and which member credentials it takes. still.fail cloud's is what the station always did; Comma's
 // speaks its contract (v1). The service (services.ts `ControlPlane`) follows cloud.json's provider, read anew at each
 // use, so a station enrolled elsewhere while it runs follows without a restart.
-import { Effect, Stream, type SubscriptionRef } from "effect";
+import { Effect, Stream, SubscriptionRef } from "effect";
 import type { Notice } from "../read/notices.ts";
 import { otlpBody } from "../mesh/traces.ts";
 import { nowSecs } from "../ops/files.ts";
@@ -21,7 +21,7 @@ export type ControlPlaneShape = {
   readonly spec: () => ProviderSpec;
   /// The presence socket, kept for good (until interrupted) while the station answers.
   readonly presence: Effect.Effect<never>;
-  /// A batch of notices (at most 50) for people's devices.
+  /// Notices for people's devices, split to at most 20 recipients per notice and 50 notices per post.
   /// `workspace`: a joined one's notices; absent, the home one's, as planes before that read.
   readonly notify: (notices: Notice[], workspace?: string) => Effect.Effect<void, Error>;
   /// Obtains a Cloud-signed post-quantum ML-DSA-87 `monoid-hub+jwt` bound to this station's ML-DSA-87 `pkSha256`.
@@ -38,6 +38,9 @@ export type ControlPlaneShape = {
   /// What the provider tells the station on its presence socket besides its state, as it does: a release is out
   /// (`release`), the models' catalog changed (`models`, with its ETag). Each is read again then, never on a timer.
   readonly told: (what: CloudSaid["type"], f: (said: CloudSaid) => void) => void;
+  /// Retires the presence socket at once (closing it and preventing further reconnects) without changing `Up`;
+  /// when `handover` is true, presence.json is the next process's from now on and never written here again.
+  readonly retirePresence: (handover: boolean) => void;
 };
 
 /// What still.fail cloud tells a station of (cloud/src/types.ts StationEvent).
@@ -54,8 +57,44 @@ export type PlaneParts = {
   traceResource?: [string, string][];
 };
 
+const MIN_RETRY_AFTER_MS = 1_000;
+const MAX_RETRY_AFTER_MS = 120_000;
+/// Cloud's hard limits per `POST /v1/stations/notify` request (`cloud/src/push.ts`).
+export const NOTIFY_MAX_NOTICES = 50;
+export const NOTIFY_MAX_TO = 20;
+
+/// Splits notices so each notice has at most `NOTIFY_MAX_TO` recipients and each batch has at most `NOTIFY_MAX_NOTICES` notices.
+export function splitNotifyBatches(notices: Notice[]): Notice[][] {
+  const expanded: Notice[] = [];
+  for (const notice of notices) {
+    if (Array.isArray(notice.to) && notice.to.length > NOTIFY_MAX_TO) {
+      for (let i = 0; i < notice.to.length; i += NOTIFY_MAX_TO) {
+        expanded.push({ ...notice, to: notice.to.slice(i, i + NOTIFY_MAX_TO) });
+      }
+    } else {
+      expanded.push(notice);
+    }
+  }
+  const batches: Notice[][] = [];
+  for (let i = 0; i < expanded.length; i += NOTIFY_MAX_NOTICES) {
+    batches.push(expanded.slice(i, i + NOTIFY_MAX_NOTICES));
+  }
+  return batches;
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (header === null) return undefined;
+  const trimmed = header.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const secs = Number(trimmed);
+  if (!Number.isFinite(secs)) return undefined;
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, secs * 1_000));
+}
+
 export function makeControlPlane({ state, changes, key, up, provider, traceResource = [] }: PlaneParts): ControlPlaneShape {
   const spec = () => specOf(provider ?? state.provider());
+  const presenceRetired = Effect.runSync(SubscriptionRef.make(false));
+  let handedOver = false;
   const listeners: [CloudSaid["type"], (said: CloudSaid) => void][] = [];
   const said = (event: CloudSaid) => {
     for (const [type, f] of listeners) {
@@ -81,7 +120,13 @@ export function makeControlPlane({ state, changes, key, up, provider, traceResou
         const headers = { "content-type": "application/json", ...signedHeaders(plane.telemetry.prefixes, s.station, ts, (prefix) => key.sign(`${prefix}-station-telemetry-v1:${targetOrigin}:${s.station}:${ts}:${digest}`)) };
         const response = await (plane.provider === "stillfail" ? state.request : fetch)(`${targetOrigin}${to}`, { method: "POST", headers, body, signal: AbortSignal.timeout(30_000) });
         await response.body?.cancel();
-        if (!response.ok) throw Object.assign(new Error(`${plane.name} answered ${response.status}`), { status: response.status });
+        if (!response.ok) {
+          const retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
+          throw Object.assign(new Error(`${plane.name} answered ${response.status}`), {
+            status: response.status,
+            ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+          });
+        }
       },
       catch: (e) => e as Error,
     });
@@ -89,14 +134,23 @@ export function makeControlPlane({ state, changes, key, up, provider, traceResou
     state,
     changes,
     spec,
-    presence: presence({ cloud: { state, changes }, key, up, spec, said }),
+    presence: presence({ cloud: { state, changes }, key, up, retired: presenceRetired, spec, said, handedOver: () => handedOver }),
     told: (type, f) => void listeners.push([type, f]),
+    retirePresence: (handover) => {
+      if (handover) handedOver = true;
+      Effect.runFork(SubscriptionRef.set(presenceRetired, true));
+    },
     notify: (notices, workspace) =>
       Effect.tryPromise({
         try: async () => {
+          const batches = splitNotifyBatches(notices);
+          if (batches.length === 0) return;
           const plane = spec();
+          const transport = plane.provider === "stillfail" ? state.request : fetch;
           // Signed over "<tag>:<origin>:<station>:<ts>:<sha256 of the body, hex>".
-          await signedPost(state, key, plane.notifyPath, plane.notifyTag, workspace === undefined ? { notices } : { notices, workspace }, plane.name, plane.provider === "stillfail" ? state.request : fetch);
+          for (const batch of batches) {
+            await signedPost(state, key, plane.notifyPath, plane.notifyTag, workspace === undefined ? { notices: batch } : { notices: batch, workspace }, plane.name, transport);
+          }
         },
         catch: (e) => e as Error,
       }),

@@ -18,6 +18,41 @@
 # - Any watched target permanently failed/cancelled/unplanned without publishing,
 #   or deadline reached while any still-missing target is still queued -> exit 1
 #   (fail fast instead of fanning out doomed downstream jobs).
+# The acquisition scripts and pion-station source these helpers. The waiter below bounds API calls by JOB_END.
+pipeline_run() {
+  local head="${PIPELINE_HEAD_SHA:-${GITHUB_SHA:-}}" query select_run
+  query="actions/workflows/pipeline.yml/runs?head_sha=$head"
+  if [ "$GITHUB_REF" = refs/heads/main ]; then
+    # Only a push publishes. A cancelled push lets the waiter look for a newer push on main.
+    query+="&event=push"
+    select_run='([.workflow_runs[]? | select(.conclusion != "cancelled")][0] // .workflow_runs[0])'
+  elif [ "${GITHUB_EVENT_NAME:-}" = merge_group ] && [[ "${GITHUB_REF:-}" == refs/heads/gh-readonly-queue/* ]]; then
+    query+="&event=merge_group"
+    select_run='([.workflow_runs[]? | select(.conclusion != "cancelled" and .conclusion != "skipped")][0])'
+  else
+    # A draft can leave a skipped run at the same head before ready_for_review.
+    select_run='[.workflow_runs[]? | select((.event == "pull_request" or .event == "push") and .conclusion != "cancelled" and .conclusion != "skipped")][0]'
+  fi
+  api "$query&per_page=10" "$select_run | $1"
+}
+
+shell_artifact() {
+  local run=$1 target=$2 state=$3 deadline=$4 attempt art
+  # Job completion can precede the artifact index. Allow two short retries only after success.
+  for attempt in 1 2 3; do
+    [ "$(date +%s)" -lt "$deadline" ] || break
+    art="$(api "actions/runs/$run/artifacts?per_page=100" '.artifacts[]? | select(.expired | not) | .name' |
+      grep -m1 -E "^natives-$target-shell-[a-f0-9]{40}$" || true)"
+    if [ -n "$art" ]; then echo "$art"; break; fi
+    [ "$state" = "completed success" ] && [ "$attempt" -lt 3 ] && [ $((deadline - $(date +%s))) -gt 2 ] || break
+    sleep 2
+  done
+}
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  api() { gh api "repos/$GITHUB_REPOSITORY/$1" --jq "$2"; }
+  return 0
+fi
+
 set -euo pipefail
 
 if [ "$#" -eq 0 ]; then
@@ -186,14 +221,15 @@ while :; do
   # Refresh pipeline.yml run metadata (re-queried if not yet found or still active).
   if [ -z "$pipe_run" ] || [ "$pipe_status" != completed ]; then
     rc=0
-    pipe_info="$(api "actions/workflows/pipeline.yml/runs?head_sha=$GITHUB_SHA&per_page=1" \
-      '.workflow_runs[0] | "\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
+    pipe_info="$(pipeline_run '"\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
     [ "$rc" -eq 124 ] && break
     read -r p_id p_st p_con <<< "${pipe_info:-}"
     if [ -n "${p_id:-}" ]; then
       pipe_run="$p_id"
       pipe_status="${p_st:-}"
       pipe_conclusion="${p_con:-}"
+    elif [ "$rc" -eq 0 ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+      pipe_run="" pipe_status="" pipe_conclusion=""
     fi
   fi
 
@@ -239,7 +275,7 @@ while :; do
     eff_natives_state="$natives_state"
     if [ -n "$pipe_run" ] && [ "$pipe_status" = completed ] && [ "$pipe_conclusion" = cancelled ]; then
       rc=0
-      fb_pipe_info="$(api "actions/workflows/pipeline.yml/runs?branch=main&per_page=5" \
+      fb_pipe_info="$(api "actions/workflows/pipeline.yml/runs?branch=main&event=push&per_page=5" \
         '[.workflow_runs[]? | select(.status != "completed")] | (map(select(.status == "in_progress"))[0] // .[0]) | "\(.id // "") \(.status // "") \(.conclusion // "")"' 2>/dev/null)" || rc=$?
       [ "$rc" -eq 124 ] && break
       read -r fp_id fp_st fp_con <<< "${fb_pipe_info:-}"
@@ -427,16 +463,12 @@ while :; do
         pst="$(pipe_job_state "$pipe_jobs_json" "$part" "$target")"
         art=""
         if [ -n "$arts_json" ]; then
-          if [ "$part" = shell-station ]; then
-            art="$(printf '%s' "$arts_json" | jq -r \
-              --arg a "natives-$target-$slot-$GITHUB_SHA" \
-              '[.artifacts[]? | select((.expired | not) and .name == $a) | .name][0] // empty' 2>/dev/null || true)"
-          else
-            art="$(printf '%s' "$arts_json" | jq -r \
-              --arg a "natives-$target-$slot-$GITHUB_SHA" \
-              --arg b "natives-$target-$GITHUB_SHA" \
-              '[.artifacts[]? | select((.expired | not) and (.name == $a or .name == $b)) | .name][0] // empty' 2>/dev/null || true)"
-          fi
+          # A PR run is indexed by head SHA but names receipts after its synthetic merge commit.
+          art="$(printf '%s' "$arts_json" | jq -r \
+            --arg slot "natives-$target-$slot-" --arg prefix "natives-$target-" --arg part "$part" \
+            '[.artifacts[]? | select(.expired | not) | .name
+              | select(.[-40:] | test("^[a-f0-9]{40}$"))
+              | select(.[0:-40] == $slot or ($part != "shell-station" and .[0:-40] == $prefix))][0] // empty' 2>/dev/null || true)"
         fi
         if [ -n "$art" ] || [ "$pst" = "completed success" ]; then
           continue

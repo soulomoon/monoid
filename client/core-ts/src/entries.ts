@@ -1,6 +1,7 @@
 // A thread's entries merged into its messages: the one place edits are applied. A message shows its
 // latest edit's text, attachments and quotes, marked edited.
 import { get, isObject, sharedValue } from "./util.ts";
+import { messageFiles } from "./inline-previews.ts";
 import { t } from "./i18n.ts";
 import { CMFT_CHANNEL_PREFIX, cmftChannelAuthorName, extractLegacyCmftDisplay, isGenericChannelAuthor } from "./cmft-display.ts";
 
@@ -77,7 +78,7 @@ function mergeNow(entries: unknown[], source?: (seq: number, entry: object) => v
         source?.(n, edit);
       }
       out.text = text;
-      out.attachments = edit.attachments === undefined ? [] : edit.attachments;
+      out.attachments = edit.attachments === undefined ? [] : messageFiles(edit.attachments, message.authorKind === "agent");
       out.quotes = edit.quotes === undefined ? [] : edit.quotes;
       if (textChanged) out.editedAt = edit.at === undefined ? null : edit.at;
       // (a code is of the words it came with: an edit's new words say their own, or none, and the same words keep
@@ -118,7 +119,7 @@ function messageOf(n: number, entry: Record<string, unknown>): Record<string, un
     agentIdentity: field("agentIdentity"),
     authorName,
     text: legacyCmft !== null ? legacyCmft.text : rawText,
-    attachments: entry.attachments === undefined ? [] : entry.attachments,
+    attachments: entry.attachments === undefined ? [] : messageFiles(entry.attachments, authorKind === "agent"),
     quotes: entry.quotes === undefined ? [] : entry.quotes,
     declared: field("declared"),
     createdAt: field("at"),

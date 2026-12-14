@@ -6,7 +6,7 @@ import { seenDevicesOf } from "../cloud/state.ts";
 import { wall } from "../ops/fibers.ts";
 import { Agents } from "../sessions/agents.ts";
 import { sender } from "../sessions/messages.ts";
-import { ControlPlane, Events, Parts, Paths, Store } from "../services.ts";
+import { ControlPlane, Events, Parts, Paths, Previous, Store } from "../services.ts";
 import { type BoxCert, certOk } from "../vault/crypto.ts";
 import { vaultStore } from "../vault/store.ts";
 import { Passwords } from "./passwords.ts";
@@ -23,7 +23,7 @@ export const PasswordsLive = Layer.effectDiscard(
     const { hub, cardOutcomes } = yield* Agents;
     // Read-only view of the station's vault store for personal-lock selection outside safe mode
     // (same `VaultsHeld` singleton as `vault/module.ts`; no vault storage is written here).
-    const vaults = vaultStore(store.db);
+    const vaults = vaultStore(store.db, (yield* Previous).pid === null);
     const held = {
       version: () => vaults.version(),
       vaults: (w: string) => vaults.vaults(w),

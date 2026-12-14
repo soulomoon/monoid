@@ -1,4 +1,4 @@
-// The rules (rules/js/rules.js, MoonBit built to JS) as the core's own code calls them, counted: each of its calls
+// The rules (rules-frozen.js, MoonBit built to JS) as the core's own code calls them, counted: each of its calls
 // into them by name, and what those calls ask of the crypto they are given (the hashes, `sha256Hex`; the signatures,
 // `sigValid` and `taggedSigValid`, whether checked in fact or answered as checked before: vault/verified.ts `verifies`
 // counts those checked in fact). A module's exports cannot be wrapped once it is loaded, so the core's imports of it are
@@ -48,7 +48,7 @@ let installed = false;
 export async function countRules(): Promise<void> {
   if (installed) return;
   installed = true;
-  const real = new URL("../../../rules/js/rules.js", import.meta.url).href;
+  const real = new URL("../src/rules-frozen.js", import.meta.url).href;
   const src = new URL("../src/", import.meta.url).href;
   const names = Object.keys(await import(real));
   const counted = `${real}?counted`;
@@ -61,7 +61,7 @@ export async function countRules(): Promise<void> {
   registerHooks({
     resolve(specifier, context, next) {
       const r = next(specifier, context);
-      return r.url === real && context.parentURL?.startsWith(src) ? { ...r, url: counted, shortCircuit: true } : r;
+      return r.url === real && context.parentURL !== counted && context.parentURL?.startsWith(src) ? { ...r, url: counted, shortCircuit: true } : r;
     },
     load(url, context, next) {
       return url === counted ? { format: "module", source, shortCircuit: true } : next(url, context);

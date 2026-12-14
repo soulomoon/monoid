@@ -1,0 +1,166 @@
+import "station_common"
+
+// Strict reads and single-request conditional writes for immutable data and its commit point.
+// The older archive reader still accepts a full response to its first range.
+pub let s3_range_max : Int = 16777216
+let s3_safe_int : Int64 = 9007199254740991L
+
+pub fn is_s3_conflict(error : S3ErrorKind) -> Bool {
+  match error {
+    HttpError(code, _) => code == 409 || code == 412
+    _ => false
+  }
+}
+
+fn strong_tag(tag : String) -> Result[String, S3ErrorKind] {
+  let invalid = S3ErrorKind::ProtocolError("S3 requires a strong ETag")
+  if tag.length() < 3 || !tag.starts_with("\"") || !tag.ends_with("\"") { return Err(invalid) }
+  for i in 1..<(tag.length() - 1) {
+    let c = tag.code_unit_at(i)
+    if c < 33 || c > 126 || c == 34 { return Err(invalid) }
+  }
+  Ok(tag)
+}
+
+// A transport may preserve field names or combine repeated values. Only an opaque
+// quoted tag can contain a comma. Never turn a response with two tags into a missing tag.
+fn check_version_headers(headers : Map[String, String]) -> Result[Unit, S3ErrorKind] {
+  let seen : Map[String, Bool] = Map::new()
+  for key in headers.keys() {
+    let name = station_common::ascii_lower(key)
+    if name != "etag" && name != "content-length" && name != "content-range" { continue }
+    let value = headers[key]
+    if seen.contains(name) || (value.contains(",") && (name != "etag" || strong_tag(value).is_err())) {
+      return Err(S3ErrorKind::ProtocolError("Ambiguous S3 response headers"))
+    }
+    seen.set(name, true)
+  }
+  Ok(())
+}
+
+fn s3_decimal(s : String) -> Int64 {
+  if s.length() > 16 { return -1L }
+  let n = range_digits(s)
+  if n > s3_safe_int { -1L } else { n }
+}
+
+fn s3_check_body(res : S3HttpResponse, limit : Int) -> Result[Unit, S3ErrorKind] {
+  let len = res.body.length()
+  let cl = header_get_ci(res.headers, "content-length").unwrap_or(len.to_string())
+  if len > limit || s3_decimal(cl) != len.to_int64() || header_get_ci(res.headers, "content-encoding").unwrap_or("identity") != "identity" {
+    return Err(S3ErrorKind::ProtocolError("Invalid S3 encoding or length"))
+  }
+  Ok(())
+}
+
+pub fn S3Client::get_versioned(self : S3Client, key : String, max_bytes : Int) -> Result[S3Range, S3ErrorKind] {
+  if max_bytes < 1 || max_bytes > s3_range_max { return Err(S3ErrorKind::ProtocolError("Invalid S3 read limit")) }
+  let headers : Map[String, String] = Map::new()
+  headers.set("accept-encoding", "identity")
+  let res = self.request("GET", key, Map::new(), Bytes::new(0), headers, limit=max_bytes)?
+  if res.status != 200 { return Err(s3_status_error(res.status, res.body)) }
+  s3_check_body(res, max_bytes)?
+  Ok(S3Range::{ status: 200, total: res.body.length().to_int64(), etag: header_get_ci(res.headers, "etag").unwrap_or(""), body: res.body })
+}
+
+pub fn S3Client::get_range(
+  self : S3Client,
+  key : String,
+  offset : Option[Int64],
+  length : Int,
+  etag : Option[String] = None,
+) -> Result[S3Range, S3ErrorKind] {
+  let invalid = S3ErrorKind::ProtocolError("Invalid S3 range")
+  if length <= 0 || length > s3_range_max { return Err(invalid) }
+  let n = length.to_int64()
+  let range = match offset {
+    None => "bytes=-" + length.to_string()
+    Some(at) => {
+      if at < 0L || at > s3_safe_int - n { return Err(invalid) }
+      "bytes=" + at.to_string() + "-" + (at + n - 1L).to_string()
+    }
+  }
+  let headers : Map[String, String] = Map::new()
+  headers.set("range", range)
+  headers.set("accept-encoding", "identity")
+  match etag {
+    Some(tag) => headers.set("if-match", strong_tag(tag)?)
+    None => ()
+  }
+  let res = self.request("GET", key, Map::new(), Bytes::new(0), headers, limit=length)?
+  if res.status != 206 { return Err(s3_status_error(res.status, res.body)) }
+  s3_check_body(res, length)?
+  let cr = header_get_ci(res.headers, "content-range").unwrap_or("")
+  let slash = cr.index_of("/")
+  let dash = cr.index_of("-")
+  if !cr.starts_with("bytes ") || dash <= 6 || slash <= dash + 1 { return Err(invalid) }
+  let total = s3_decimal(cr.slice(slash + 1, cr.length()))
+  let start = offset.unwrap_or(if total > n { total - n } else { 0L })
+  let end = if offset is None { total - 1L } else { start + n - 1L }
+  if total <= 0L || total <= end || s3_decimal(cr.slice(6, dash)) != start ||
+  s3_decimal(cr.slice(dash + 1, slash)) != end || res.body.length().to_int64() != end - start + 1L {
+    return Err(invalid)
+  }
+  let answer = header_get_ci(res.headers, "etag")
+  if etag.is_some() && answer.is_none() { return Err(S3ErrorKind::ProtocolError(missing_range_tag)) }
+  if etag.is_some() && answer != etag { return Err(invalid) }
+  let tag = answer.unwrap_or("")
+  Ok(S3Range::{ status: 206, total: total, etag: tag, body: res.body })
+}
+
+pub fn S3Client::put_conditional(self : S3Client, key : String, body : Bytes, etag : Option[String]) -> Result[String, S3ErrorKind] {
+  strong_tag(self.put_conditional_tag(key, body, etag)?)
+}
+
+// Let the connection test clean up a confirmed PUT even when its ETag is missing.
+fn S3Client::put_conditional_tag(self : S3Client, key : String, body : Bytes, etag : Option[String]) -> Result[String, S3ErrorKind] {
+  if body.length() > s3_range_max { return Err(S3ErrorKind::ProtocolError("S3 conditional PUT exceeds the byte limit")) }
+  let headers : Map[String, String] = Map::new()
+  headers.set("content-type", "application/octet-stream")
+  match etag {
+    Some(tag) => headers.set("if-match", strong_tag(tag)?)
+    None => headers.set("if-none-match", "*")
+  }
+  let res = self.request("PUT", key, Map::new(), body, headers, limit=65536)?
+  if res.status != 200 { return Err(s3_status_error(res.status, res.body)) }
+  Ok(header_get_ci(res.headers, "etag").unwrap_or(""))
+}
+
+/// Call before the transport sends any headers. Zero keeps the old request limit.
+pub fn take_s3_limit(headers : Map[String, String]) -> Int {
+  let n = s3_decimal(headers.get(":response-limit").unwrap_or(""))
+  headers.remove(":response-limit")
+  if n > 0L && n <= s3_range_max.to_int64() { n.to_int() } else { 0 }
+}
+
+let missing_range_tag : String = "Missing S3 range ETag"
+
+/// Only a missing tag on an otherwise valid conditional response permits a digest check.
+pub fn is_s3_missing_etag(e : S3ErrorKind) -> Bool {
+  match e {
+    ProtocolError(message) => message == missing_range_tag
+    _ => false
+  }
+}
+
+pub struct S3Version {
+  pub size : Int64
+  pub etag : Option[String]
+}
+
+pub fn S3Client::head_version(self : S3Client, key : String, etag : String) -> Result[Option[S3Version], S3ErrorKind] {
+  let headers : Map[String, String] = Map::new()
+  headers.set("if-match", strong_tag(etag)?)
+  headers.set("accept-encoding", "identity")
+  let res = self.request("HEAD", key, Map::new(), Bytes::new(0), headers)?
+  if res.status == 404 { return Ok(None) }
+  if res.status != 200 { return Err(s3_status_error(res.status, res.body)) }
+  let size = s3_decimal(header_get_ci(res.headers, "content-length").unwrap_or(""))
+  if size < 0L || res.body.length() != 0 || header_get_ci(res.headers, "content-range").is_some() ||
+  header_get_ci(res.headers, "content-encoding").unwrap_or("identity") != "identity" {
+    return Err(S3ErrorKind::ProtocolError("Invalid S3 HEAD response"))
+  }
+  let tag = header_get_ci(res.headers, "etag")
+  if tag.is_some() && tag != Some(etag) { return Err(S3ErrorKind::ProtocolError("S3 HEAD ETag changed")) }
+  Ok(Some(S3Version::{ size: size, etag: tag }))
+}

@@ -3,6 +3,7 @@
 // empty WITHOUT ROWID tables and O(log N) write triggers in 0 ms, and `session-backfill` (`job-ended-time`) copies
 // historical rows in bounded 64-row steps.
 import type { DatabaseSync } from "node:sqlite";
+import { jobWorkloadEndedReady } from "./job-workload-ended.ts";
 
 export const VERSION = 1;
 export const BATCH = 64;
@@ -94,4 +95,54 @@ export function jobEndedTimeReady(db: DatabaseSync): boolean {
 
 export function jobEndedTimeNeedsWork(db: DatabaseSync): boolean {
   return hasJobEndedTime(db) && installed(db) && jobEndedTimeMeta(db)!.complete === 0;
+}
+
+const RETIRED_TRIGGERS = [
+  "job_ended_time_before_add",
+  "job_ended_time_add",
+  "job_ended_time_before_change",
+  "job_ended_time_change",
+  "job_ended_time_drop",
+  "job_ended_time_id_add",
+  "job_ended_time_id_drop",
+  "job_ended_time_id_change",
+] as const;
+
+const RETIRED_TABLES = [
+  "job_ended_by_time",
+  "job_ended_time_by_id",
+  "job_ended_time_replaced",
+  "job_ended_time_meta",
+] as const;
+
+function hasAnyJobEndedTimeObject(db: DatabaseSync): boolean {
+  return db.prepare(
+    `SELECT 1 FROM sqlite_master WHERE (type = 'trigger' AND name GLOB 'job_ended_time_*')
+      OR (type = 'table' AND name IN ('job_ended_by_time', 'job_ended_time_by_id', 'job_ended_time_replaced', 'job_ended_time_meta'))
+      LIMIT 1`,
+  ).get() !== undefined;
+}
+
+/// Safely retire the transitional `job_ended_by_time` lookup tables and triggers once
+/// `job_workload_ended` (`job_workload_meta.complete = 1`) has fully taken over `usageWorkload`.
+/// Databases still backfilling (`complete = 0` or missing) are left untouched.
+export function retireJobEndedTime(db: DatabaseSync): boolean {
+  if (!jobWorkloadEndedReady(db) || !hasAnyJobEndedTimeObject(db)) return false;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    if (!jobWorkloadEndedReady(db) || !hasAnyJobEndedTimeObject(db)) {
+      db.exec("COMMIT");
+      return false;
+    }
+    const ddl = [
+      ...RETIRED_TRIGGERS.map((name) => `DROP TRIGGER IF EXISTS ${name};`),
+      ...RETIRED_TABLES.map((name) => `DROP TABLE IF EXISTS ${name};`),
+    ].join(" ");
+    db.exec(ddl);
+    db.exec("COMMIT");
+    return true;
+  } catch (error) {
+    try { db.exec("ROLLBACK"); } catch {}
+    throw error;
+  }
 }

@@ -13,6 +13,7 @@ type Answer = Awaited<ReturnType<H["fetch"]>>;
 
 test("the config names none of still.fail's hosts: every name and key is read from the environment", () => {
   const config = workerdConfig();
+  assert.ok(config.includes('(name = "api", worker = (modules = [(name = "api.js", esModule = embed "workers/api.js"), (name = "rules.wasm", wasm = embed "workers/rules.wasm")]'));
   assert.doesNotMatch(config, /still\.fail|monoid\.build|youdid\.wtf|3720\.org|39\.105|cloudflareaccess/);
   for (const name of ["PUBLIC_ORIGIN", "ADMIN_ORIGIN", "RELAY_URL", "AUTH_SIGNING_KEY", "GRANT_SIGNING_JWK", "OIDC_ISSUER", "EMAIL_FROM", "GCP_TELEMETRY", "FCM_SERVICE_ACCOUNT", "FCM_SERVICE_ACCOUNT_MORE", "APNS_KEY", "APNS_KEY_MORE", "MOVING"]) {
     assert.match(config, new RegExp(`\\(name = "${name}", fromEnvironment = "${name}"\\)`), name);

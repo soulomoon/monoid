@@ -17,20 +17,21 @@ import { join } from "node:path";
 import { platform } from "../platform/index.ts";
 import { codexAuthFile, type Env } from "../agents/machine-logins.ts";
 import type { Profile } from "../sessions/config.ts";
-import { accessKind, KIMI_CODE, kimiSignedIn } from "../agents/profiles.ts";
-import { readKimi } from "./kimi.ts";
+import { accessKind, isKimiCode, kimiSignedIn } from "../agents/profiles.ts";
+import { kimiApiBase, readKimi } from "./kimi.ts";
 import { type Lang, stationLang, tr } from "../ops/i18n.ts";
 import { claudeOAuthToken, claudeTokenLoginIn } from "./oauth.ts";
 import { RenewRefused } from "./console.ts";
 import { claudeAuthStatus, type ProfileQuota, type QuotaWindow, type QuotaWindowKind, URLS, type Urls } from "./profiles.ts";
 import { profileFetch } from "../ops/agent-env.ts";
-import { codexQuotaFailure } from "../../../client/core-ts/src/codex-quota.ts";
+import { codexQuotaFailure } from "../../../shared/codex-quota.ts";
 import { claudeHeaders, claudeResets, type QuotaReset, USAGE_PATH } from "./claude-reset.ts";
 import { unanswered } from "../ops/unanswered.ts";
 import { agyQuota } from "./agy-quota.ts";
 import { kiroQuota } from "./kiro-quota.ts";
 import { copilotToken } from "../agents/copilot.ts";
 import { DEFAULT_SERVICES, serviceOf, type ServiceRegistry } from "./services.ts";
+import { ultraOf } from "./ultra.ts";
 
 type Json = any;
 
@@ -383,20 +384,22 @@ function codexFailed(error: unknown, lang: Lang): ProfileQuota {
 
 /// Asks the provider. `codexRateLimits` reaches the profile's codex app-server; `env` is the station's (for a machine
 /// profile's login). Never throws: what went wrong is an unavailable (or blocked) allowance.
-/// `claudeVersion`: the installed Claude Code's (claudeWithRefresh).
-export async function checkQuota(profile: Profile, env: Env, codexRateLimits: CodexRateLimits | undefined, urls: Urls = URLS, lang: Lang = stationLang(), claudeVersion: string | null = null, services: ServiceRegistry = DEFAULT_SERVICES): Promise<ProfileQuota> {
+/// `claudeVersion`: the installed Claude Code's (claudeWithRefresh). `data`: the station's data directory (a service's
+/// own records of the account there, ServiceProfileAdapter.quota).
+export async function checkQuota(profile: Profile, env: Env, codexRateLimits: CodexRateLimits | undefined, urls: Urls = URLS, lang: Lang = stationLang(), claudeVersion: string | null = null, services: ServiceRegistry = DEFAULT_SERVICES, data?: string): Promise<ProfileQuota> {
   try {
     const kind = accessKind(profile);
     if (kind === "service") {
       const id = serviceOf(profile);
       const adapter = id !== undefined ? services.get(id) : undefined;
       if (!adapter) return quota("unsupported", [], null);
-      return await adapter.quota(profile, { env, lang });
+      return await adapter.quota(profile, { env, lang, ...(data !== undefined ? { data } : {}) });
     }
     if (kind === "opencode-go") return await opencode(urls, String((profile.access as Json)?.key ?? "").trim(), lang);
-    if (kind === "api-provider" && (profile.access as Json)?.provider === KIMI_CODE) {
+    if (kind === "api-provider" && isKimiCode((profile.access as Json)?.provider)) {
+      const provider = String((profile.access as Json)?.provider);
       const key = kimiSignedIn(profile) ? ((await readKimi(profile.home))?.access ?? "") : String((profile.access as Json)?.key ?? "").trim();
-      return await kimiQuota(urls, key, lang);
+      return await kimiQuota(urls, provider, key, lang);
     }
     if (kind === "api-provider") {
       const provider = (profile.access as Json)?.provider;
@@ -410,6 +413,8 @@ export async function checkQuota(profile: Profile, env: Env, codexRateLimits: Co
     }
     if (kind === "anthropic-api" || kind === "api-provider") return quota("unsupported", [], tr(lang, "station.quota.payAsYouGo"));
     if (kind === "env") return quota("unsupported", [], tr(lang, "station.quota.envUnsupported"));
+    // Nor does Google of the Google AI Ultra plan's allowance for third-party agents (ultra.ts).
+    if (ultraOf(profile.runtime, profile.access) !== undefined) return quota("unsupported", [], null);
     if (kind === "subscription" && profile.runtime === "grok") return await grokQuota(profile, env, lang);
     // Cursor's API says no allowance of an account's plan to a key.
     if (kind === "subscription" && profile.runtime === "cursor") return quota("unsupported", [], tr(lang, "station.quota.cursorUnsupported"));
@@ -535,8 +540,8 @@ function glmCodingWindows(body: unknown): QuotaWindow[] {
 
 /// Kimi Code's allowance: its answer's `usage` (the week) and `limits` (each with its window, 5 hours say), each as a
 /// limit and what is used or left of it.
-async function kimiQuota(urls: Urls, key: string, lang: Lang): Promise<ProfileQuota> {
-  const response = await profileFetch(`${urls.kimiApi ?? KIMI_API}/usages`, { headers: { authorization: `Bearer ${key}`, accept: "application/json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
+async function kimiQuota(urls: Urls, provider: string, key: string, lang: Lang): Promise<ProfileQuota> {
+  const response = await profileFetch(`${kimiApiBase(provider, urls.kimiApi)}/usages`, { headers: { authorization: `Bearer ${key}`, accept: "application/json" }, signal: AbortSignal.timeout(TIMEOUT_MS) });
   if (!response.ok) return refused("Kimi Code ", response, lang);
   let body: Json;
   try {
@@ -549,8 +554,6 @@ async function kimiQuota(urls: Urls, key: string, lang: Lang): Promise<ProfileQu
   if (isObject(body) && body.usage == null && !(Array.isArray(body.limits) && body.limits.length > 0)) return quota("unsupported", [], tr(lang, "station.quota.kimiNone"));
   return okOrUnavailable(kimiWindows(body), tr(lang, "station.quota.kimiNoWindows"));
 }
-
-const KIMI_API = "https://api.kimi.com/coding/v1";
 
 /// The windows of a Kimi Code usage answer.
 export function kimiWindows(body: Json): QuotaWindow[] {

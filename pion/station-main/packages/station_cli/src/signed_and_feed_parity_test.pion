@@ -548,3 +548,134 @@ test "parity(release-feed-again): feed retries, 3-retry exhaustion, 403/404/500 
   }
   assert_eq(leftover8, 0)
 }
+
+test "hybrid Ed25519 + ML-DSA-87 verify_signed enforces dual verification and blocks downgrade" {
+  let seed = Bytes::new(32)
+  for i in 0..<32 { seed[i] = ((i * 17 + 11) & 0xFF) as Byte }
+  let ed_pk = match crypto::ed25519_public_key(seed) { Ok(b) => b; Err(_) => panic("ed pk") }
+  let ed_b64 = base64::encode(ed_pk)
+  let ed_id = match release_key_id(ed_b64) { Some(id) => id; None => panic("ed id") }
+
+  // Deterministic 2592-byte ML-DSA-87 public key and 4627-byte signature fixture for state-machine verification.
+  let pq_pk = Bytes::new(2592)
+  for i in 0..<2592 { pq_pk[i] = (i & 0xFF) as Byte }
+  let pq_entry = "ml-dsa-87:" + base64::encode(pq_pk)
+  let pq_id = match release_key_id(pq_entry) { Some(id) => id; None => panic("pq id") }
+
+  let pq_sig = Bytes::new(4627)
+  for i in 0..<4627 { pq_sig[i] = ((i * 7 + 3) & 0xFF) as Byte }
+  let pq_sig_b64 = base64::encode(pq_sig)
+
+  let words_json = base_codec::json_obj([
+    ("kind", base_codec::json_str("stillfail-station-release")),
+    ("version", base_codec::json_str("0.1.1500")),
+    ("build", base_codec::json_int64(1500L)),
+  ])
+  let words_bytes = base_codec::json_stringify(words_json).to_bytes()
+  let ed_sig = match crypto::ed25519_sign(seed, words_bytes) { Ok(b) => b; Err(_) => panic("ed sig") }
+  let ed_sig_b64 = base64::encode(ed_sig)
+
+  let dual_env = base_codec::json_obj([
+    ("release", base_codec::json_str(base64::encode(words_bytes))),
+    ("key", base_codec::json_str(ed_id)),
+    ("signature", base_codec::json_str(ed_sig_b64)),
+    ("signatures", base_codec::json_arr([
+      base_codec::json_obj([("alg", base_codec::json_str("ed25519")), ("key", base_codec::json_str(ed_id)), ("sig", base_codec::json_str(ed_sig_b64))]),
+      base_codec::json_obj([("alg", base_codec::json_str("ml-dsa-87")), ("key", base_codec::json_str(pq_id)), ("sig", base_codec::json_str(pq_sig_b64))]),
+    ])),
+  ])
+
+  let hybrid_trusted : Map[String, String] = Map::new()
+  hybrid_trusted.set(ed_id, ed_b64)
+  hybrid_trusted.set(pq_id, pq_entry)
+
+  let mut saw_mldsa = false
+  let ok_vf = fn(alg : String, pk : Bytes, sig : Bytes, msg : Bytes) -> Bool {
+    if alg == "Ed25519" {
+      crypto::ed25519_verify(pk, msg, sig)
+    } else if alg == "ML-DSA-87" {
+      saw_mldsa = true
+      pk == pq_pk && sig == pq_sig && msg == words_bytes
+    } else {
+      false
+    }
+  }
+
+  // 1. Dual-signed envelope passes hybrid trust set and invokes ML-DSA-87 verifier.
+  assert_true(verify_signed(dual_env, hybrid_trusted, verify_fn=Some(ok_vf)).is_ok())
+  assert_true(saw_mldsa)
+
+  // 2. Without verify_fn (None), ML-DSA-87 fails closed.
+  assert_true(verify_signed(dual_env, hybrid_trusted).is_err())
+
+  // 3. Stripping ML-DSA-87 signature (Ed25519-only) is rejected under hybrid trust set.
+  let ed_only_env = base_codec::json_obj([
+    ("release", base_codec::json_str(base64::encode(words_bytes))),
+    ("key", base_codec::json_str(ed_id)),
+    ("signature", base_codec::json_str(ed_sig_b64)),
+  ])
+  match verify_signed(ed_only_env, hybrid_trusted, verify_fn=Some(ok_vf)) {
+    Err(e) => assert_true(e.contains("ML-DSA-87"))
+    Ok(_) => panic("expected ML-DSA-87 stripping refusal")
+  }
+
+  // 4. Rejecting ML-DSA-87 in verify_fn fails even when Ed25519 is valid.
+  let reject_pq_vf = fn(alg : String, pk : Bytes, sig : Bytes, msg : Bytes) -> Bool {
+    if alg == "Ed25519" { crypto::ed25519_verify(pk, msg, sig) } else { false }
+  }
+  assert_true(verify_signed(dual_env, hybrid_trusted, verify_fn=Some(reject_pq_vf)).is_err())
+
+  // 5. ML-DSA-87 alone: verifies under a trust set of only ML-DSA-87 keys, and is refused under a hybrid one, which
+  //    requires an Ed25519 signature too.
+  let pq_only_env = base_codec::json_obj([
+    ("release", base_codec::json_str(base64::encode(words_bytes))),
+    ("signatures", base_codec::json_arr([
+      base_codec::json_obj([("alg", base_codec::json_str("ml-dsa-87")), ("key", base_codec::json_str(pq_id)), ("sig", base_codec::json_str(pq_sig_b64))]),
+    ])),
+  ])
+  let pq_trusted : Map[String, String] = Map::new()
+  pq_trusted.set(pq_id, pq_entry)
+  assert_true(verify_signed(pq_only_env, pq_trusted, verify_fn=Some(ok_vf)).is_ok())
+  match verify_signed(pq_only_env, hybrid_trusted, verify_fn=Some(ok_vf)) {
+    Err(e) => assert_true(e.contains("missing a required Ed25519 signature"))
+    Ok(_) => panic("expected a pure ML-DSA-87 release refused under a hybrid trust set")
+  }
+}
+
+test "feed_fail_is_by_what_failed: a feed read's failure is coded by its kind, and the words of any other have no code" {
+  let mem = MemFs::new()
+  let url = "https://releases.test/releases/station-beta.json"
+  let code_of = fn(f : FeedFail) -> String {
+    match f.code() { Some(c) => base_codec::json_stringify(c); None => "none" }
+  }
+  let failed = fn(http : (CliHttpRequest) -> Result[CliHttpResponse, String]) -> FeedFail {
+    let ports = make_test_ports(mem, http, fn() -> Int64 { 1800000000000L })
+    match fetch_feed_typed("beta", "https://releases.test", ports, retry=false) {
+      Err(f) => f
+      Ok(_) => panic("expected a failed feed read")
+    }
+  }
+  // An answer that is no 2xx: its status, the words as they always were.
+  let st = failed(fn(_ : CliHttpRequest) -> Result[CliHttpResponse, String] { Ok(CliHttpResponse::{ status: 404, headers: [], body: "no".to_bytes() }) })
+  assert_eq(st.text(), url + ": 404")
+  assert_eq(code_of(st), "{\"key\":\"station.refused.update.feedStatus\",\"args\":{\"status\":404}}")
+  // A gateway's answer read once is as a refusal's (the retry is off here).
+  let gw = failed(fn(_ : CliHttpRequest) -> Result[CliHttpResponse, String] { Ok(CliHttpResponse::{ status: 503, headers: [], body: "no".to_bytes() }) })
+  assert_eq(code_of(gw), "{\"key\":\"station.refused.update.feedStatus\",\"args\":{\"status\":503}}")
+  // A body that is no JSON.
+  let bad = failed(fn(_ : CliHttpRequest) -> Result[CliHttpResponse, String] { ok_json_resp("<html>") })
+  assert_true(bad.text().starts_with("invalid feed JSON: "))
+  assert_eq(code_of(bad), "{\"key\":\"station.refused.update.feedInvalid\"}")
+  // The host's fetch says `<url>: network error` where the network gave no answer (host_main `cli_http_via_curl`
+  // builds it from this suffix): pinned here, as a change of it would leave the feed uncoded.
+  assert_eq(FEED_NETWORK_ERROR, ": network error")
+  let net = failed(fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] { Err(req.url + FEED_NETWORK_ERROR) })
+  assert_eq(net.text(), url + ": network error")
+  assert_eq(code_of(net), "{\"key\":\"station.refused.update.feedUnreachable\"}")
+  // Words of no kind have no code: a transport closed, a cancelled read, a feed over its bound.
+  assert_eq(code_of(failed(fn(_ : CliHttpRequest) -> Result[CliHttpResponse, String] { Err("cloud transport closed") })), "none")
+  assert_eq(code_of(failed(fn(req : CliHttpRequest) -> Result[CliHttpResponse, String] { Err(req.url + ": cancelled") })), "none")
+  let big = failed(fn(_ : CliHttpRequest) -> Result[CliHttpResponse, String] { Ok(CliHttpResponse::{ status: 200, headers: [("content-length", "16777217")], body: "{}".to_bytes() }) })
+  assert_true(big.text().ends_with("feed exceeds maximum size"))
+  assert_eq(code_of(big), "none")
+}

@@ -118,6 +118,15 @@ describe("slack markdown blocks", () => {
     assert.deepEqual(markdownBlocks(fenced), [{ type: "markdown", text: fenced }]);
   });
 
+  test("NOTICE_MARK on a closing code fence is moved onto its own line", () => {
+    const notice = "⚠️ 模型服务出错：bad json\n\n```\nUnterminated string\n```\u2063";
+    assert.deepEqual(markdownBlocks(notice), [
+      { type: "markdown", text: "⚠️ 模型服务出错：bad json\n\n```\nUnterminated string\n```\n\u2063" },
+    ]);
+    // Plain notice without a closing fence stays untouched.
+    assert.deepEqual(markdownBlocks("已停止当前任务\u2063"), [{ type: "markdown", text: "已停止当前任务\u2063" }]);
+  });
+
   test("fixMarkdownEmphasis inserts ZWSP only at code-span + star + non-ASCII boundaries", () => {
     const zwsp = "\u200B";
     assert.equal(

@@ -103,15 +103,15 @@ export const CHAT_POST = {
           },
           "login": {
             "type": "string",
-            "description": "For a login card (required): the id the login tool's start answered."
+            "description": "Login card (required): id returned by login start."
           },
           "station": {
             "type": "string",
-            "description": "For a login card on another station's login: that station's key."
+            "description": "Login card on another station: its station key."
           },
           "options": {
             "type": "array",
-            "description": "For an options card (required): the answers (1 to 6).",
+            "description": "Options card answers (1-6; 2-6 if multiple).",
             "items": {
               "type": "object",
               "properties": {
@@ -125,7 +125,7 @@ export const CHAT_POST = {
                 },
                 "recommended": {
                   "type": "boolean",
-                  "description": "The one you recommend (at most one); the card shows it last."
+                  "description": "Recommended (<=1 if single-select, shown last)."
                 },
                 "action": {
                   "type": "string",
@@ -142,13 +142,17 @@ export const CHAT_POST = {
               "additionalProperties": false
             }
           },
+          "multiple": {
+            "type": "boolean",
+            "description": "Allow picking multiple options."
+          },
           "assignee": {
             "type": "string",
             "description": "The email of the person who must decide, from the conversation: the card is in their 待处理 alone. Always set it."
           },
           "placeholder": {
             "type": "string",
-            "description": "For a text card: a hint shown in the empty field (sk_test_…)."
+            "description": "Text card: hint in empty field (sk_test_…)."
           }
         },
         "required": [
@@ -416,15 +420,16 @@ export const CHAT_CREATE = {
       "runtime": {
         "type": "string",
         "enum": RUNTIME_KINDS,
-        "description": "Its agent's runtime (dsh: DeepSeek Harness, grok: Grok Build, cursor: Cursor, devin: Devin, hermes: Hermes Agent, agy: Antigravity CLI, pi: Pi, copilot: GitHub Copilot, kiro: Kiro, codebuddy: CodeBuddy). With a model and no runtime: the opener's runtime."
+        "description": "Runtime (dsh: DeepSeek Harness, grok, cursor, devin, hermes, agy: Antigravity CLI, pi, copilot, kiro, fx, mar: Monoid Agent Runtime, codebuddy: CodeBuddy). Model alone uses opener's runtime."
       },
+      "profile": { "type": "string", "description": "Profile ID or unique name." },
       "model": {
         "type": "string",
         "description": "Full model ID (e.g. gpt-6.2-astra). If omitted, the station picks the person's clearly most-used model, limited to runtime if given."
       },
       "effort": {
         "type": "string",
-        "description": "Its agent's reasoning effort. Default: the one that person has opened most chats with on that runtime and model there lately, else its model's."
+        "description": "Reasoning effort. Defaults to the person's most used lately for this station, runtime and model, else the model's default."
       },
       "speed": {
         "type": "string",
@@ -462,7 +467,7 @@ export const CHAT_CREATE = {
 
 export const CHAT_ARCHIVE = {
   name: "chat_archive",
-  description: "Archive another still.fail chat on this station or another station of your workspace. As when a person archives it in the app, its own session goes with it: its running turn can finish, and its jobs and services stop. The chat and its messages remain, but its workspace files may later be cleaned up. Calling again on an already manually archived chat leaves it as it was.",
+  description: "Archive a chat in your workspace. Its turn can finish, and its jobs and services stop. Its workspace files may be cleaned up.",
   inputSchema: {
     type: "object",
     properties: {
@@ -476,12 +481,13 @@ export const CHAT_ARCHIVE = {
 export const CHAT_CONFIGURE = {
   name: "chat_configure",
   description:
-    "Read or change a session's runtime, model, effort, speed, context, preset, ownership (for), or project/tags, on this station or another workspace station. Omit change fields to inspect; omit chat (or \"self\") for your own. Model/for changes apply next turn and post a notice; project/tags are silent. Skill stillfail-chats says more.",
+    "Read or configure a chat here or on another workspace station. Omit changes to inspect. Model and ownership changes apply next turn. See stillfail-chats.",
   inputSchema: {
     type: "object",
     properties: {
       chat: { type: "string", description: "Target chat: its link (…/chats/<key>, …/o/…/<key>), session key, or local thread address CHANNEL/THREAD_TS. Omit or \"self\" for this session." },
       runtime: { type: "string", enum: RUNTIME_KINDS, description: "New runtime. Default: current, or inferred from model." },
+      profile: { type: "string", description: "Profile ID or unique name." },
       model: { type: "string", description: "New model id (e.g. gemini-4-neon, claude-opus-5-5), or empty string for the runtime's default." },
       effort: { type: "string", description: "New reasoning effort, or empty string for the model's default." },
       speed: { type: "string", enum: ["standard", "fast", "ultrafast"], description: "Generation speed." },

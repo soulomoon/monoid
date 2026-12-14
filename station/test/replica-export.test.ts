@@ -6,7 +6,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync,
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { Exporter, genDir, nothingTold, ownDir } from "./reference/replica-export.ts";
+import { EXPORT_STATE_WAIT_MS, Exporter, genDir, nothingTold, ownDir } from "./reference/replica-export.ts";
 import { tell } from "../src/replica/copies.ts";
 import { decodeBatch } from "./reference/replica-format.ts";
 import { build, readCopy, takeBack } from "./reference/replica-restore.ts";
@@ -73,6 +73,17 @@ test("a station's chats of a workspace come back from its copy as they were: row
   assert.equal(readFileSync(path, "utf8"), "a picture");
   after.close();
   made.store.close();
+});
+
+test("export.db waits longer than the process before holds it at a handover", () => {
+  // copies.ts `#close` gives the last pass 10 s, runner.ts `closeGraceMs` 2 s more.
+  assert.ok(EXPORT_STATE_WAIT_MS > 12_000, `EXPORT_STATE_WAIT_MS ${EXPORT_STATE_WAIT_MS}`);
+  const made = station();
+  const e = exporter(made.data, made.db);
+  const timeout = e.stateBusyTimeoutMs();
+  e.close();
+  made.store.close();
+  assert.ok(timeout >= EXPORT_STATE_WAIT_MS, `export.db busy_timeout ${timeout}`);
 });
 
 test("a chat deleted after it was copied is deleted in the copy, its file with it", () => {

@@ -8,7 +8,8 @@ description: "Keep and use credentials through the person's still.fail vault (se
 The person's vault keeps their secrets encrypted to their own devices (in a workspace without security mode, in their
 library on the station). You never see a value: you ask to keep one (`secret_save`), ask to use one (`secret_use`) and
 run a command with it (`secret_run`). Each is approved by the person on a card in the still.fail app (to keep one: what
-it is, your reason, where it came from; to use one: your reason, the command, the timeout and where it goes).
+it is, your reason, where it came from; to use one: your reason, the command, the timeout and where it goes). A use may
+be granted at once, with no card, when the item's owner approved it for all the chats they start on the station.
 
 Whose vault: whoever started the chat, unless you name another with `person` (their email) on `secret_list`,
 `secret_use` and `secret_save`: someone who wrote in this chat from the still.fail app. Name the one who asked for the
@@ -102,6 +103,10 @@ does not have to.
   with its chat when that is archived. Ask what the task needs and say why in `reason` (a daily task: 24–36 hours), and
   say all you will run with it, so one grant covers it. As with keeping one, it does not wait for the decision, and
   only a grant counts: a yes written in the chat is not one. A grant for one use is spent by one run.
+- `secret_list` marks an item `mine: true` where this chat's request for it would be offered the card's choice for all
+  the person's chats on this station (the chats their agents open included): before handing work that needs it to chats
+  you open (`chat_create`), ask them to choose it, so those chats get it with no card; one who approved for one chat
+  alone is not asked again for the wider choice.
 - `secret_run {grant, command, env?}` runs the command here: through the proxy (the placeholder in `$STILLFAIL_SECRET`
   and the item's variable, swapped on HTTPS to its hosts only), by ssh-agent, with the value in the environment, or
   with the file written out for it, its path in the variable (the output comes back with the value hidden). Never print, encode or send the value elsewhere.

@@ -109,7 +109,9 @@ test("members' usage, processes, settings, link previews and mode: Node's answer
     assert.deepEqual(await end(member, sleeper.pid!, {}).then((r) => [r.status, r.json.error]), [400, "session required"]);
     assert.deepEqual(await end(joined, sleeper.pid!, { session: key }).then((r) => [r.status, r.json.error]), [404, "no such process"], "another workspace's chat");
     assert.deepEqual(await end(member, process.pid, { session: key }).then((r) => [r.status, r.json.error]), [409, "not a chat's"]);
+    assert.deepEqual(await end(member, process.pid, { session: key }).then((r) => r.json.errorCode), { key: "station.refused.usage.processNotChats" });
     assert.deepEqual(await end(member, 2147483646, { session: key }).then((r) => [r.status, r.json.error]), [409, "gone"]);
+    assert.deepEqual(await end(member, 2147483646, { session: key }).then((r) => r.json.errorCode), { key: "station.refused.usage.processGone" });
     // (its program as the machine's table names it: Node's main thread's name on Linux)
     const comm = execFileSync("/bin/ps", ["-o", "comm=", "-p", String(sleeper.pid)], { encoding: "utf8" }).trim();
     const ended = await end(member, sleeper.pid!, { session: key });

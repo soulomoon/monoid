@@ -1,0 +1,692 @@
+// A speech-to-text provider (`contributes.provider` of kind `stt`) as a member's session runs it on this station: one
+// driver a session, on a pool thread of its own (host_sessions `plugin_stt_door.pion`), holding what the plugin is
+// told it holds (the session's sockets, `wsConns`, its timers and its `state`) and running each op of it
+// (`OP_STT_*`) in an instance of its own as a tool's call runs (`Run`, tools.pion), within `STT_OP_MS` and on the
+// plugin's effective manifest alone. The station listens on nothing: every socket is one the host dialed outward
+// (`Wire`, ws_link.pion), and every request is `egress.pion`'s.
+//
+// - A `stream` provider is handed each piece of live audio as it comes (`OP_STT_AUDIO`); a `batch` one is not woken
+//   while the person speaks: the host keeps the recording (at most `MAX_STT_BATCH_AUDIO` bytes: past it the session is
+//   cancelled, never cut) and hands it whole to `OP_STT_END` (`commit`).
+// - What the plugin hears is said as it says it (`EmitTranscript`, its segment, text and whether it is final), to
+//   whoever began the session alone (`SttEvent`, host_sessions telling that member's own stream); `ended` once, last.
+// - A `commit` of a stream ends once the plugin closed its sockets (the service flushed), within `STT_FLUSH_MS`; a
+//   `cancel` ends at once, every socket closed whatever the plugin did. A session the person stops feeding for
+//   `STT_IDLE_MS`, or longer than its provider's `maxDurationSec`, is ended for them (idle: cancelled; too long:
+//   committed), and the station's stop ends every one.
+// - An op that traps counts towards the plugin's quarantine as a tool's call does (`local_traps.pion`); once it is
+//   quarantined here no op of it runs and the session ends.
+// - Its secret is the workspace's (`PluginTools::connect_secret`: a `credentials` provider's, else the vault item the
+//   owner opened to the workspace), as a connect's: a member's session has no agent's lease behind it.
+//
+// What the driver waits for comes into its `SttInbox` (audio, a socket's message or end, the end asked for) or is a
+// deadline of its own: it waits on the inbox until the earliest of them, never on a timer looking for work. Every
+// deadline is read from `CallEnv.clock`, so tests hold the clock and never sleep.
+
+import "crypto"
+import "host_mesh"
+import "host_runtime"
+import "plugin_proto" as proto
+import "station_sys"
+
+/// Sessions a station runs at once, and one member at once.
+pub let STT_MOST : Int = 8
+pub let STT_PER_MEMBER : Int = 2
+pub let STT_OP_MS : Int64 = 15000L
+/// A live session the person sends nothing for this long is cancelled.
+pub let STT_IDLE_MS : Int64 = 20000L
+/// A committed stream's sockets are closed this long after the commit at most.
+pub let STT_FLUSH_MS : Int64 = 10000L
+/// Most base64 one piece of audio is sent as (a piece is a fraction of a second; one larger is refused).
+pub let STT_PIECE_MOST : Int = 262144
+pub let STT_TIMERS_MOST : Int = 4
+pub let STT_CONNS_MOST : Int = 2
+/// Transcripts one op may say (a plugin saying more is refused the rest).
+pub let STT_SAYS_PER_OP : Int = 64
+let STT_INBOX_MOST : Int = 256
+/// Most bytes of audio and frames a session's inbox holds waiting for its driver (past it a member's audio is refused
+/// as behind, and a service's frame that does not fit ends the session: a frame is never dropped unsaid).
+pub let STT_INBOX_BYTES : Int = 2097152
+
+/// What a member asks to begin: the plugin, the audio it will send and what they speak.
+pub struct SttAsk {
+  pub ws : String
+  pub plugin : String
+  pub sub : String
+  pub device : String
+  pub sample_rate : Int64
+  pub channels : Int64
+  pub encoding : String
+  pub locale : String
+  pub hints : Array[String]
+}
+
+/// What a session tells the member who began it: `transcript` (a segment's text, partial or final), then `ended`
+/// once (`reason` `commit`, `cancel` or `error`, with the error's code and words).
+pub struct SttEvent {
+  pub ws : String
+  pub sub : String
+  pub device : String
+  pub session : String
+  pub kind : String
+  pub segment : Int64
+  pub text : String
+  pub final_ : Bool
+  pub reason : String
+  pub code : String
+  pub message : String
+}
+
+pub enum SttItem {
+  Audio(Int64, String, Int64)
+  Frame(Int64, String, Bool)
+  Dropped(Int64, String)
+  End(String, String)
+}
+
+/// What a session's driver is told from other threads, under one lock, waking it once.
+pub struct SttInbox {
+  items : Mutex[Array[SttItem]]
+  wake : host_mesh::RosterLatch
+  closed : AtomicInt
+  // (the bytes waiting, under `items`' lock, and whether a service's frame found no room: the driver ends the session)
+  bytes : AtomicInt
+  pub overflowed : AtomicInt
+}
+
+pub fn SttInbox::new() -> SttInbox {
+  SttInbox::{ items: Mutex::new([]), wake: host_mesh::RosterLatch::new(), closed: AtomicInt::new(0), bytes: AtomicInt::new(0), overflowed: AtomicInt::new(0) }
+}
+
+fn item_bytes(it : SttItem) -> Int {
+  match it {
+    SttItem::Audio(_, b64, _) => b64.length()
+    SttItem::Frame(_, text, _) => text.length()
+    _ => 0
+  }
+}
+
+/// Puts `it` in the inbox (false: closed or full, in items or `STT_INBOX_BYTES`; an end and a socket's end are never
+/// lost to a full one).
+pub fn SttInbox::put(self : SttInbox, it : SttItem) -> Bool {
+  let must = match it {
+    SttItem::Dropped(_, _) | SttItem::End(_, _) => true
+    _ => false
+  }
+  let n = item_bytes(it)
+  let q = self.items.lock()
+  let ok = self.closed.load() == 0 && (must || (q.length() < STT_INBOX_MOST && self.bytes.load() + n <= STT_INBOX_BYTES))
+  if ok {
+    q.push(it)
+    self.bytes.store(self.bytes.load() + n)
+  }
+  self.items.unlock()
+  if ok {
+    self.wake.notify()
+  }
+  ok
+}
+
+/// Where a socket's reader hands what it reads: a frame that finds no room marks the inbox overflowed (the driver
+/// ends the session as an error), never dropped unsaid.
+pub fn SttInbox::sink(self : SttInbox) -> LinkSink {
+  LinkSink::{
+    frame: fn(c, text, binary) {
+      if !self.put(SttItem::Frame(c, text, binary)) && self.closed.load() == 0 {
+        self.overflowed.store(1)
+        self.wake.notify()
+      }
+    },
+    dropped: fn(c, why) { let _ = self.put(SttItem::Dropped(c, why)) },
+  }
+}
+
+pub fn SttInbox::nudge(self : SttInbox) -> Unit {
+  self.wake.notify()
+}
+
+pub fn SttInbox::close(self : SttInbox) -> Unit {
+  let q = self.items.lock()
+  self.closed.store(1)
+  q.clear()
+  self.items.unlock()
+  self.wake.close()
+}
+
+pub fn SttInbox::waiting(self : SttInbox) -> Array[SttItem] {
+  let q = self.items.lock()
+  let out = q.copy()
+  q.clear()
+  self.bytes.store(0)
+  self.items.unlock()
+  out
+}
+
+struct SttTimer {
+  id : Int64
+  due : Int64
+  seq : Int64
+}
+
+pub struct SttDriver {
+  tools : PluginTools
+  ws : String
+  pub id : String
+  pub session : String
+  m : proto::Manifest
+  sha : String
+  wasm : Bytes
+  wire : Wire
+  env : CallEnv
+  emit : (SttEvent) -> Unit
+  sub : String
+  device : String
+  pub mode : String
+  given : Array[String]
+  conns : Array[Int64]
+  timers : Array[SttTimer]
+  mut seq : Int64
+  mut state : String
+  // (0 not begun, 1 live, 2 committed and flushing, 3 ended)
+  mut phase : Int
+  mut began : Int64
+  mut heard : Int64
+  mut flush_until : Int64
+  mut next_seq : Int64
+  // (the audio the session was begun with: the MIME type a commit made for the person says it in)
+  mut encoding : String
+  batch : StringBuilder
+  mut batch_bytes : Int
+  mut said : Int
+  pub mut quarantined : Bool
+}
+
+/// A driver for session `session` of plugin `id` (`m` its effective manifest, `wasm` its module hashing to `sha`),
+/// begun by member `sub` on `device`.
+pub fn SttDriver::new(tools : PluginTools, ws : String, id : String, session : String, m : proto::Manifest, sha : String, wasm : Bytes, wire : Wire, env : CallEnv, sub : String, device : String, emit : (SttEvent) -> Unit) -> SttDriver {
+  let mode = match m.contributes.stt {
+    Some(st) => st.mode
+    None => "stream"
+  }
+  SttDriver::{ tools, ws, id, session, m, sha, wasm, wire, env, emit, sub, device, mode, given: [], conns: [], timers: [], seq: 0L, state: "", phase: 0, began: 0L, heard: 0L, flush_until: -1L, next_seq: 0L, encoding: "", batch: StringBuilder::new(), batch_bytes: 0, said: 0, quarantined: false }
+}
+
+fn SttDriver::now(self : SttDriver) -> Int64 {
+  (self.env.clock)()
+}
+
+pub fn SttDriver::conns(self : SttDriver) -> Array[Int64] {
+  self.conns.copy()
+}
+
+/// Whether the session has ended (its `ended` said).
+pub fn SttDriver::ended(self : SttDriver) -> Bool {
+  self.phase == 3
+}
+
+fn SttDriver::max_ms(self : SttDriver) -> Int64 {
+  match self.m.contributes.stt {
+    Some(st) => st.max_duration_sec * 1000L
+    None => proto::DEFAULT_STT_DURATION_SEC * 1000L
+  }
+}
+
+/// When the driver is next due (a timer, the idle or longest-recording deadline, a flush's end), -1 for none.
+pub fn SttDriver::next_due(self : SttDriver) -> Int64 {
+  if self.phase == 0 || self.phase == 3 {
+    return -1L
+  }
+  let mut due = if self.phase == 1 {
+    let idle = self.heard + STT_IDLE_MS
+    let most = self.began + self.max_ms()
+    if idle < most { idle } else { most }
+  } else {
+    self.flush_until
+  }
+  for t in self.timers {
+    if t.due < due {
+      due = t.due
+    }
+  }
+  due
+}
+
+fn SttDriver::event(self : SttDriver, kind : String) -> SttEvent {
+  SttEvent::{ ws: self.ws, sub: self.sub, device: self.device, session: self.session, kind, segment: 0L, text: "", final_: false, reason: "", code: "", message: "" }
+}
+
+// The session's end, said once: every socket closed, every timer dropped, the recording let go of.
+fn SttDriver::finish(self : SttDriver, reason : String, code : String, message : String) -> Unit {
+  if self.phase == 3 {
+    return
+  }
+  self.phase = 3
+  self.timers.clear()
+  for c in self.conns.copy() {
+    (self.wire.close)(c)
+  }
+  self.conns.clear()
+  self.batch.reset()
+  self.batch_bytes = 0
+  (self.emit)(SttEvent::{ ..self.event("ended"), reason, code, message: proto::redact_secrets(self.given, message) })
+}
+
+// One op of the plugin; its answer's `state` kept. A trap counts as a tool's call's does.
+fn SttDriver::op(self : SttDriver, op : Int, fields : Array[(String, proto::Json)], budget : Int64) -> Result[Unit, String] {
+  if !self.quarantined && is_quarantined_here(self.tools.data, self.ws, self.id, self.sha) {
+    self.quarantined = true
+  }
+  if self.quarantined {
+    return Err("quarantined: the plugin is quarantined here")
+  }
+  self.said = 0
+  let req : Array[(String, proto::Json)] = [("sessionId", proto::js(self.session))]
+  if op != proto::OP_STT_START {
+    req.push(("state", proto::js(self.state)))
+  }
+  for f in fields {
+    req.push(f)
+  }
+  // (the op beginning the session is told no sockets: it holds none yet, and its wire names none)
+  let fx = ConnectFx::{ perform: fn(e) { self.perform(e) }, conns: fn() { self.conns.copy() } }
+  let run = Run::{ tools: self.tools, ws: self.ws, id: self.id, m: self.m, cls: proto::OpClass::Stt, op, env: CallEnv::{ ..self.env, now_ms: self.now() }, given: self.given, deadline: self.now() + budget, signalled: 0, fx: Some(fx) }
+  let r = run.go(self.wasm, proto::obj(req))
+  match self.tools.kept(self.ws, self.id, self.sha, r) {
+    Ran::Trapped(why) => {
+      if is_quarantined_here(self.tools.data, self.ws, self.id, self.sha) {
+        self.quarantined = true
+      }
+      Err("plugin_failed: the plugin failed: " + why)
+    }
+    Ran::Answered(proto::InvokeResult::Done(j)) => {
+      match proto::jstr(j, "state") {
+        Some(st) if st.length() <= 4096 => self.state = st
+        _ => ()
+      }
+      Ok(())
+    }
+    Ran::Answered(proto::InvokeResult::Err(code, msg)) => Err(code + ": " + msg)
+    Ran::Answered(proto::InvokeResult::Pending(_, _)) => Err("plugin_failed: the plugin did not answer")
+  }
+}
+
+// A session's own effect, checked already against its effective manifest (`check_effect`).
+fn SttDriver::perform(self : SttDriver, e : proto::Effect) -> proto::AsyncResult {
+  let failed = fn(id : Int64, code : String, msg : String) { proto::AsyncResult::Failed(id, code, msg) }
+  match e {
+    proto::Effect::WsConnect(id, url, secret_ref) => {
+      if self.phase == 3 {
+        return failed(id, "ended", "the session has ended")
+      }
+      if self.conns.length() >= STT_CONNS_MOST {
+        return failed(id, "ws_limit", "a session holds at most " + STT_CONNS_MOST.to_string() + " sockets")
+      }
+      let own : Array[String] = []
+      let opened = (self.wire.open)(self.m, url, secret_ref, own, self.now() + WS_OPEN_MS)
+      for v in own {
+        if !self.given.contains(v) {
+          self.given.push(v)
+        }
+      }
+      match opened {
+        Ok(conn) => {
+          self.conns.push(conn)
+          proto::AsyncResult::WsOpened(id, conn)
+        }
+        Err(pe) => failed(id, pe.code, pe.message)
+      }
+    }
+    proto::Effect::WsSend(id, conn, payload, binary) =>
+    if !self.conns.contains(conn) {
+      failed(id, "ws_unknown", "no such connection")
+    } else {
+      match (self.wire.send)(conn, payload, binary) {
+        Ok(_) => proto::AsyncResult::Ack(id)
+        Err(why) => failed(id, "ws_closed", why)
+      }
+    }
+    proto::Effect::WsClose(id, conn) =>
+    if !self.conns.contains(conn) {
+      failed(id, "ws_unknown", "no such connection")
+    } else {
+      self.forget(conn)
+      (self.wire.close)(conn)
+      proto::AsyncResult::Ack(id)
+    }
+    proto::Effect::SetTimer(id, delay) =>
+    if self.timers.length() >= STT_TIMERS_MOST {
+      failed(id, "timer_limit", "a session keeps at most " + STT_TIMERS_MOST.to_string() + " timers")
+    } else {
+      self.seq = self.seq + 1L
+      self.timers.push(SttTimer::{ id, due: self.now() + (if delay < MIN_TIMER_MS { MIN_TIMER_MS } else { delay }), seq: self.seq })
+      proto::AsyncResult::Ack(id)
+    }
+    proto::Effect::EmitTranscript(id, segment, text, fin) =>
+    if self.phase == 3 {
+      failed(id, "ended", "the session has ended")
+    } else if self.said >= STT_SAYS_PER_OP {
+      failed(id, "rate_limited", "at most " + STT_SAYS_PER_OP.to_string() + " transcripts an op")
+    } else if proto::echoes_secret(self.given, text) {
+      // (a service reflecting the key is never shown to the person: the transcript is withheld)
+      failed(id, "secret_echo_blocked", "the transcript carried a secret and was withheld")
+    } else {
+      self.said = self.said + 1
+      (self.emit)(SttEvent::{ ..self.event("transcript"), segment, text, final_: fin })
+      proto::AsyncResult::Ack(id)
+    }
+    _ => failed(proto::effect_id(e), "effect_forbidden", "not a speech-to-text session's effect")
+  }
+}
+
+fn SttDriver::forget(self : SttDriver, conn : Int64) -> Unit {
+  let kept = self.conns.copy()
+  self.conns.clear()
+  for c in kept {
+    if c != conn {
+      self.conns.push(c)
+    }
+  }
+}
+
+fn split_err(e : String) -> (String, String) {
+  let k = e.index_of(": ")
+  if k > 0 {
+    (e.slice(0, k), e.slice(k + 2, e.length()))
+  } else {
+    ("plugin_failed", e)
+  }
+}
+
+fn SttDriver::failed(self : SttDriver, e : String) -> Unit {
+  let (code, msg) = split_err(e)
+  self.finish("error", code, msg)
+}
+
+/// Begins the session (`OP_STT_START`): its mode on success; on failure it has ended, its `ended` said, and the
+/// error's code and words answered.
+pub fn SttDriver::start(self : SttDriver, ask : SttAsk) -> Result[String, (String, String)] {
+  let formats = match self.m.contributes.stt {
+    Some(st) => st.formats
+    None => []
+  }
+  if !formats.contains(ask.encoding) {
+    self.phase = 3
+    let sb = StringBuilder::new()
+    for i, f in formats {
+      sb.write_string((if i > 0 { ", " } else { "" }) + f)
+    }
+    return Err(("unsupported_format", "this provider takes " + sb.to_string() + ", not " + ask.encoding))
+  }
+  self.phase = 1
+  self.encoding = ask.encoding
+  self.began = self.now()
+  self.heard = self.began
+  let hints : Array[proto::Json] = []
+  for h in ask.hints {
+    hints.push(proto::js(h))
+  }
+  let out = self.op(
+    proto::OP_STT_START,
+    [
+      ("sampleRate", proto::ji(ask.sample_rate)),
+      ("channels", proto::ji(ask.channels)),
+      ("encoding", proto::js(ask.encoding)),
+      ("locale", proto::js(ask.locale)),
+      ("hints", proto::Json::Arr(hints)),
+    ],
+    STT_OP_MS,
+  )
+  match out {
+    Ok(_) => Ok(self.mode)
+    Err(e) => {
+      let (code, msg) = split_err(e)
+      // (nothing to tell the member's stream yet: the start's answer says it)
+      self.phase = 3
+      self.timers.clear()
+      for c in self.conns.copy() {
+        (self.wire.close)(c)
+      }
+      self.conns.clear()
+      Err((code, proto::redact_secrets(self.given, msg)))
+    }
+  }
+}
+
+/// A piece of live audio (its bytes in standard base64). A `stream` provider is handed it; a `batch` one's recording
+/// keeps it, cancelled past `MAX_STT_BATCH_AUDIO`.
+pub fn SttDriver::audio(self : SttDriver, seq : Int64, b64 : String, duration_ms : Int64) -> Unit {
+  if self.phase != 1 {
+    return
+  }
+  // (pieces come in their order from 0: one given again is passed over, one past a gap ends the session, so a recording
+  // is never stitched out of order)
+  if seq < self.next_seq {
+    return
+  }
+  if seq > self.next_seq {
+    return self.cancel_now("audio_gap", "audio piece " + self.next_seq.to_string() + " never came (got " + seq.to_string() + ")")
+  }
+  self.next_seq = seq + 1L
+  self.heard = self.now()
+  let bytes = match proto::b64_decode(b64) {
+    Some(b) => b
+    None => return self.cancel_now("bad_audio", "the audio is not standard base64")
+  }
+  if self.mode == "batch" {
+    if self.batch_bytes + bytes.length() > proto::MAX_STT_BATCH_AUDIO {
+      return self.cancel_now("too_long", "the recording is longer than this provider takes in one go")
+    }
+    self.batch.write_string(bytes)
+    self.batch_bytes = self.batch_bytes + bytes.length()
+    return
+  }
+  let k = seq
+  self.next_seq = k + 1L
+  match self.op(proto::OP_STT_AUDIO, [("seq", proto::ji(k)), ("audioBase64", proto::js(b64)), ("durationMs", proto::ji(duration_ms))], STT_OP_MS) {
+    Ok(_) => ()
+    Err(e) => self.failed(e)
+  }
+}
+
+// Cancelled by the host itself: the plugin told (`OP_STT_END` `cancel`), then everything closed, said as an error.
+fn SttDriver::cancel_now(self : SttDriver, code : String, message : String) -> Unit {
+  if self.phase == 1 || self.phase == 2 {
+    let _ = self.op(proto::OP_STT_END, [("reason", proto::js("cancel"))], STOP_BUDGET_MS)
+  }
+  self.finish("error", code, message)
+}
+
+/// A message socket `conn` read (`OP_STT_WS_FRAME`; a binary one's bytes in standard base64).
+pub fn SttDriver::frame(self : SttDriver, conn : Int64, frame : String, binary : Bool) -> Unit {
+  if self.phase != 1 && self.phase != 2 || !self.conns.contains(conn) {
+    return
+  }
+  // (what a service said is held to the secrets as it was said: a binary frame's bytes, never their base64)
+  let said = if binary { proto::b64_decode(frame).unwrap_or(frame) } else { frame }
+  if proto::echoes_secret(self.given, said) || proto::echoes_secret(self.given, frame) {
+    return
+  }
+  match self.op(proto::OP_STT_WS_FRAME, [("conn", proto::ji(conn)), ("frame", proto::js(frame)), ("binary", proto::Json::Bool(binary))], STT_OP_MS) {
+    Ok(_) => self.flushed()
+    Err(e) => self.failed(e)
+  }
+}
+
+// A committed stream whose sockets are all closed has said all it heard.
+fn SttDriver::flushed(self : SttDriver) -> Unit {
+  if self.phase == 2 && self.conns.length() == 0 {
+    self.finish("commit", "", "")
+  }
+}
+
+/// Socket `conn` ended.
+pub fn SttDriver::dropped(self : SttDriver, conn : Int64, why : String) -> Unit {
+  if !self.conns.contains(conn) {
+    return
+  }
+  self.forget(conn)
+  (self.wire.close)(conn)
+  if self.phase == 2 {
+    self.flushed()
+  } else if self.phase == 1 && self.mode == "stream" && self.conns.length() == 0 {
+    // (a live stream that lost its service hears nothing more)
+    self.cancel_now("stt_unavailable", "the speech-to-text service ended the connection: " + why)
+  }
+}
+
+/// Ends the session as the member asks: `commit` (a batch provider handed the recording as `mime`) or `cancel`.
+pub fn SttDriver::end(self : SttDriver, reason : String, mime : String) -> Unit {
+  if self.phase != 1 {
+    return
+  }
+  if reason != "commit" {
+    let _ = self.op(proto::OP_STT_END, [("reason", proto::js("cancel"))], STOP_BUDGET_MS)
+    self.finish("cancel", "", "")
+    return
+  }
+  let fields = [("reason", proto::js("commit"))]
+  if self.mode == "batch" {
+    if self.batch_bytes == 0 {
+      return self.cancel_now("empty_recording", "nothing was recorded")
+    }
+    fields.push(("audioBase64", proto::js(proto::b64_encode(self.batch.to_string()))))
+    fields.push(("mimeType", proto::js(if mime != "" { mime } else { stt_mime_of(self.encoding) })))
+    self.batch.reset()
+    self.batch_bytes = 0
+  }
+  match self.op(proto::OP_STT_END, fields, STT_OP_MS) {
+    Ok(_) =>
+    if self.mode == "batch" || self.conns.length() == 0 {
+      self.finish("commit", "", "")
+    } else {
+      self.phase = 2
+      self.flush_until = self.now() + STT_FLUSH_MS
+      self.timers.clear()
+    }
+    Err(e) => self.failed(e)
+  }
+}
+
+/// Fires what is due by the clock: each timer due as it was called, in due order (`OP_STT_TIMER`), then the idle,
+/// longest-recording and flush deadlines.
+pub fn SttDriver::fire_due(self : SttDriver) -> Unit {
+  let set_before = self.seq
+  while self.phase == 1 {
+    let now = self.now()
+    let mut best = -1
+    for i, t in self.timers {
+      if t.due <= now && t.seq <= set_before && (best < 0 || t.due < self.timers[best].due || (t.due == self.timers[best].due && t.seq < self.timers[best].seq)) {
+        best = i
+      }
+    }
+    if best < 0 {
+      break
+    }
+    let t = self.timers[best]
+    let rest = self.timers.copy()
+    self.timers.clear()
+    for i, x in rest {
+      if i != best {
+        self.timers.push(x)
+      }
+    }
+    match self.op(proto::OP_STT_TIMER, [("timer", proto::ji(t.id))], STT_OP_MS) {
+      Ok(_) => ()
+      Err(e) => self.failed(e)
+    }
+  }
+  let now = self.now()
+  if self.phase == 1 && now >= self.began + self.max_ms() {
+    self.end("commit", "")
+  } else if self.phase == 1 && now >= self.heard + STT_IDLE_MS {
+    self.cancel_now("idle", "no audio came for " + (STT_IDLE_MS / 1000L).to_string() + " s")
+  } else if self.phase == 2 && now >= self.flush_until {
+    // (what was heard was said as it came: the service just did not close in time)
+    self.finish("commit", "", "")
+  }
+}
+
+fn SttDriver::take(self : SttDriver, it : SttItem) -> Unit {
+  match it {
+    SttItem::Audio(seq, b64, ms) => self.audio(seq, b64, ms)
+    SttItem::Frame(conn, text, binary) => self.frame(conn, text, binary)
+    SttItem::Dropped(conn, why) => self.dropped(conn, why)
+    SttItem::End(reason, mime) => self.end(reason, mime)
+  }
+}
+
+/// Runs the session on this thread until it ends or `stop`: each thing the inbox brings and each deadline as it falls
+/// due; as the station stops it is cancelled (the plugin told, every socket closed).
+pub fn SttDriver::run(self : SttDriver, inbox : SttInbox, stop : host_runtime::CancelToken) -> Unit {
+  while !self.ended() && !host_runtime::cancelled(stop) {
+    let due = self.next_due()
+    let wait = if due < 0L { -1L } else if due <= self.now() { 0L } else { due - self.now() }
+    if wait < 0L {
+      if !inbox.wake.wait() {
+        break
+      }
+    } else if wait > 0L {
+      // timer: a session's own deadline (a plugin's timer, idle, its longest recording, a flush's end)
+      let _ = inbox.wake.wait_timeout(wait)
+    }
+    if host_runtime::cancelled(stop) {
+      break
+    }
+    for it in inbox.waiting() {
+      if self.ended() || host_runtime::cancelled(stop) {
+        break
+      }
+      self.take(it)
+    }
+    if inbox.overflowed.load() != 0 && !self.ended() {
+      self.cancel_now("behind", "the speech-to-text service said more than this station could take in time")
+    }
+    if !self.ended() && !host_runtime::cancelled(stop) {
+      self.fire_due()
+    }
+  }
+  if !self.ended() {
+    self.cancel_now("stopped", "the station is stopping")
+  }
+  inbox.close()
+}
+
+/// The MIME type audio of `encoding` (one of `plugin_proto`'s `STT_FORMATS`) is uploaded as, where a commit names none
+/// (one the host made for the person at the longest recording).
+pub fn stt_mime_of(encoding : String) -> String {
+  match encoding {
+    "wav" => "audio/wav"
+    "ogg/opus" => "audio/ogg"
+    "webm/opus" => "audio/webm"
+    "mp4" | "m4a" => "audio/mp4"
+    "mp3" => "audio/mpeg"
+    "flac" => "audio/flac"
+    _ => "audio/L16"
+  }
+}
+
+/// A fresh session id: `stt-` and 24 hex digits.
+pub fn new_stt_session() -> String {
+  match station_sys::random_bytes(12) {
+    Ok(b) if b.length() == 12 => "stt-" + crypto::sha256_hex(b).slice(0, 24)
+    _ => "stt-" + crypto::sha256_hex((clock_monotonic_us().to_string() + "\n" + host_shim_wall()).to_bytes()).slice(0, 24)
+  }
+}
+
+fn host_shim_wall() -> String {
+  wall_clock().to_string()
+}
+
+/// Whether `s` is spelled as a session id.
+pub fn is_stt_session(s : String) -> Bool {
+  if s.length() != 28 || !s.starts_with("stt-") {
+    return false
+  }
+  for i in 4..<28 {
+    let c = s.code_unit_at(i)
+    if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+      return false
+    }
+  }
+  true
+}

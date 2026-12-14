@@ -18,6 +18,7 @@ import type { Sql } from "../src/host.ts";
 import { NodeSql } from "../src/hosts/node-sql.ts";
 import { holdLanguage } from "../src/i18n.ts";
 import type { FakeHost } from "../src/testing.ts";
+import type { Topic } from "../src/protocol.ts";
 import { work } from "../src/work.ts";
 import { CAUSES, held, topicOf, type Held } from "./real-size-asked.ts";
 import { UP } from "./real-size.ts";
@@ -32,7 +33,7 @@ type Rig = Held["t"];
 /// How each declaration is exercised: the way of `ASKED` that reads it; its owners in the database; a write of an
 /// owner's record that changes it (`n` a number of the write's own), as the sync writes one; and one as a core that
 /// knows nothing of what is kept writes it (its statement alone: what the triggers are for).
-const HOW: Record<string, { asked: string; owners: (sql: Sql) => Owner[]; write: (t: Rig, owner: Owner, n: number) => void; older: (sql: Sql, owner: Owner) => void }> = {
+const HOW: Record<string, { asked: string; topic?: Topic; owners: (sql: Sql) => Owner[]; write: (t: Rig, owner: Owner, n: number) => void; older: (sql: Sql, owner: Owner) => void }> = {
   listRow: {
     asked: "chats",
     owners: (sql) => sql.all("SELECT station, id FROM chat WHERE archived = 0").map((r) => [String(r[0]), String(r[1])]),
@@ -57,6 +58,25 @@ const HOW: Record<string, { asked: string; owners: (sql: Sql) => Owner[]; write:
       t.set(overview(station), { ...o, profiles: o.profiles.map((p: J, i: number) => (i === 0 ? { ...p, name: `${p.name}·${n}` } : p)) });
     },
     older: (sql, [station]) => sql.run("UPDATE station SET json = json_set(json, '$.profiles[0].name', '旧的核心改了名') WHERE address = ? AND kind = 'overview'", [station]),
+  },
+  usageRollup: {
+    asked: "usage",
+    owners: (sql) => sql.all("SELECT address FROM station WHERE kind = 'usage'").map((r) => [String(r[0])]),
+    write: (t, [station], n) => {
+      const u = t.data.shared({ topic: "stationUsage", station }) as J;
+      t.set({ topic: "stationUsage", station }, { ...u, reading: n % 2 === 1 });
+    },
+    older: (sql, [station]) => sql.run("UPDATE station SET json = json_set(json, '$.reading', json('true')) WHERE address = ? AND kind = 'usage'", [station]),
+  },  usageRollup30: {
+    // (the page at 30 days, asked of `ASKED`'s usage page as it is)
+    asked: "usage",
+    topic: { topic: "usage", scope: "ws", days: 30 },
+    owners: (sql) => sql.all("SELECT address FROM station WHERE kind = 'usage'").map((r) => [String(r[0])]),
+    write: (t, [station], n) => {
+      const u = t.data.shared({ topic: "stationUsage", station }) as J;
+      t.set({ topic: "stationUsage", station }, { ...u, reading: n % 2 === 1 });
+    },
+    older: (sql, [station]) => sql.run("UPDATE station SET json = json_set(json, '$.reading', json('true')) WHERE address = ? AND kind = 'usage'", [station]),
   },
 };
 
@@ -172,7 +192,7 @@ test("a_core_started_anew_answers_what_is_kept_reading_none_of_their_records", a
     try {
       const before = count(`${d.name}Kept`);
       seen = new Set();
-      h.t.store.subscribe(1, 1, topicOf(HOW[d.name]!.asked), true);
+      h.t.store.subscribe(1, 1, HOW[d.name]!.topic ?? topicOf(HOW[d.name]!.asked), true);
       await h.t.host.time.pass(100);
       const read = [...seen].filter((text) => texts.has(text)).map((text) => texts.get(text));
       seen = null;
@@ -215,7 +235,7 @@ test("what_making_costs_follows_each_declarations_policy", async () => {
     assert.deepEqual(await writeAll(1), { made: 0, written: 0 }, `${d.name}: no reader read them`);
     // A reader read some: those made again, and those alone.
     const h = await anew(host);
-    h.t.store.subscribe(1, 1, topicOf(how.asked), true);
+    h.t.store.subscribe(1, 1, how.topic ?? topicOf(how.asked), true);
     await h.t.host.time.pass(100);
     h.t.store.runner.shutdown();
     const k = kept(sql, d, station);

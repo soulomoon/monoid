@@ -650,6 +650,25 @@ test("the phone lends on a signed grant alone, and no more once it is taken back
   }
 });
 
+test("a fresh core converts personal waiting actions, bounds failures and allows dismissal", async () => {
+  const c = cloud();
+  const a = device(c, "a");
+  try {
+    await a.runner.run(a.lock.signGrant(SUB, body({ exp: 4_000_000_000 }), "why"));
+    const entry = a.lock.entries(SUB)[0]!;
+    const items = Array.from({ length: 10 }, (_, i) => ({ id: String(i), entry, act: "approve", name: "a", at: 1, state: i === 9 ? "waiting" : "failed" }));
+    await a.runner.run(a.host.storageSet("personal-lock-pending-7331", new TextEncoder().encode(JSON.stringify([...items, { ...items[9], id: "internal", act: null }]))));
+    const again = new PersonalLock({ host: a.host, runner: a.runner, cloud: c.call, device: () => Effect.succeed(a.id), label: () => "a", changed: () => {} });
+    await a.runner.run(again.refresh(SUB));
+    assert.deepEqual(again.pending(SUB).map((r) => r.id), items.slice(2).map((r) => r.id));
+    assert.equal(again.pending(SUB).at(-1)?.state, "failed");
+    again.dismissPending(SUB, "9");
+    assert.deepEqual(again.pending(SUB).map((r) => r.id), items.slice(2, 9).map((r) => r.id));
+  } finally {
+    a.runner.shutdown();
+  }
+});
+
 test("a phone started anew reads the lock it pinned, and lends for its grants before any station is reached", async () => {
   const c = cloud();
   const a = device(c, "a");
@@ -3219,6 +3238,210 @@ test("persist-before-publish durability: genesis write failure blocks Cloud POST
     } finally {
       failPin = false;
       p.runner.shutdown();
+    }
+  }
+});
+
+test("chain.retire Phase 1 client reader (Refs #11352): standing outside, approvers empty, ADB stops lending, unpinned ignores retired, seenBeside transitions to replaced", async () => {
+  const mkRetireChain = (sub: string, label: string, at: number, retireAt: number, successor?: string) => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const hexKey = (publicKey.export({ format: "der", type: "spki" }) as Buffer).subarray(-32).toString("hex");
+    const key = `ed25519:${hexKey}`;
+    const signE = (e: Omit<Entry, "sig">): Entry => ({
+      ...e,
+      sig: { key, alg: "Ed25519", sig: nodeSign(null, Buffer.from(signedBytes(entryHash(e as Entry))), privateKey).toString("hex") },
+    } as Entry);
+    const g0 = signE({ v: 1, ws: `person:${sub}`, seq: 0, prev: null, at, kind: "genesis", body: { sub, device: { key, id: hexKey, label, sign_key: key } } });
+    const r1 = signE({ v: 1, ws: `person:${sub}`, seq: 1, prev: entryHash(g0), at: retireAt, kind: "chain.retire", body: { by: "device", ...(successor ? { successor } : {}) } });
+    return { privateKey, key, hexKey, g0, r1, root: entryHash(g0) };
+  };
+
+  // 1. checkChain exposes retired/retiredBy/successor
+  const ext = mkRetireChain(SUB, "ext", 1000, 1050, "bb".repeat(32));
+  const folded = checkChain([ext.g0, ext.r1], SUB);
+  assert.notEqual(folded, null);
+  assert.equal(folded!.retired, true);
+  assert.equal(folded!.retiredBy, "device");
+  assert.equal(folded!.successor, "bb".repeat(32));
+
+  // 2. Unpinned device ignores retired chain from stations & cloud (standing stays "none", approvers empty, heardNone true)
+  {
+    const c = cloud();
+    c.kept.entries = [ext.g0, ext.r1];
+    const st = stations();
+    st.kept.set(JSON.stringify(ext.g0), [ext.g0, ext.r1]);
+    const fresh = device(c, "fresh", st);
+    try {
+      const r = await fresh.runner.run(fresh.lock.refresh(SUB));
+      assert.equal(fresh.lock.standing(SUB), "none", "unpinned device ignores retired chain");
+      assert.deepEqual(fresh.lock.approvers(SUB), []);
+      assert.equal(r?.heardNone, true, "retired chain does not block heardNone");
+    } finally {
+      fresh.runner.shutdown();
+    }
+  }
+
+  // 2b. Astra P1-4 & P2-2: mixed stale prefix [g] + retired [g, r] across two stations in EITHER return order
+  //     must NEVER select [g], and 32 retired tombstones before an active chain must NEVER crowd out the active chain!
+  for (const order of ["stale-first", "retired-first"] as const) {
+    const c = cloud();
+    const list: Entry[][] = order === "stale-first" ? [[ext.g0], [ext.g0, ext.r1]] : [[ext.g0, ext.r1], [ext.g0]];
+    const mixed = device(c, "m", undefined, {
+      stations: {
+        read: () => Effect.succeed(list),
+        bring: () => Effect.succeed(null),
+        answered: () => true,
+      },
+    });
+    try {
+      await mixed.runner.run(mixed.lock.refresh(SUB));
+      assert.equal(mixed.lock.standing(SUB), "none", `${order}: stale prefix of retired root must not be selected`);
+      assert.deepEqual(mixed.lock.approvers(SUB), []);
+    } finally {
+      mixed.runner.shutdown();
+    }
+  }
+  // Astra R2 P1-5: a same-root fork where [g, retire(device)] loses to [g, add(D2)] (weight 1 > 0) must NOT hide
+  // the root as retired in either arrival order — standing stays "outside", heardNone is false, and both devices show!
+  {
+    const d2Key = `ed25519:${"22".repeat(32)}`;
+    const addD2U: Omit<Entry, "sig"> = {
+      v: 1, ws: `person:${SUB}`, seq: 1, prev: ext.root, at: 1051, kind: "device",
+      body: { key: d2Key, id: "22".repeat(32), label: "d2", sign_key: d2Key },
+    };
+    const addD2: Entry = {
+      ...addD2U,
+      sig: { key: ext.key, alg: "Ed25519", sig: nodeSign(null, Buffer.from(signedBytes(entryHash(addD2U as Entry))), ext.privateKey).toString("hex") },
+    } as Entry;
+    for (const order of ["retire-first", "add-first"] as const) {
+      const c = cloud();
+      const list: Entry[][] = order === "retire-first" ? [[ext.g0, ext.r1], [ext.g0, addD2]] : [[ext.g0, addD2], [ext.g0, ext.r1]];
+      const forked = device(c, "f", undefined, {
+        stations: {
+          read: () => Effect.succeed(list),
+          bring: () => Effect.succeed(null),
+          answered: () => true,
+        },
+      });
+      try {
+        const res = await forked.runner.run(forked.lock.refresh(SUB));
+        assert.equal(res?.heardNone, false, `${order}: winning active branch beats losing device retire`);
+        assert.equal(forked.lock.standing(SUB), "outside", `${order}: winning active branch keeps standing outside`);
+        assert.equal(forked.lock.approvers(SUB).length, 2, `${order}: both devices on winning branch are approvers`);
+      } finally {
+        forked.runner.shutdown();
+      }
+    }
+  }
+  // Opus R3 P1: genesis recovery retire at depth 3 globally beats stolen D2's higher-level removal at depth 2 in BOTH orders!
+  {
+    const { PERSON_RECOVERY_GENESIS_TAG, personRecoveryGenesisDigest } = await import("../../../shared/lock.ts");
+    const mkEd = () => {
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+      const hex = (publicKey.export({ format: "der", type: "spki" }) as Buffer).subarray(-32).toString("hex");
+      return {
+        hex, key: `ed25519:${hex}`,
+        sign: (e: Omit<Entry, "sig">): Entry => ({ ...e, sig: { key: `ed25519:${hex}`, alg: "Ed25519", sig: nodeSign(null, Buffer.from(signedBytes(entryHash(e as Entry))), privateKey).toString("hex") } } as Entry),
+        signTagged: (tag: string, digest: string) => nodeSign(null, Buffer.concat([Buffer.from(`${tag}\0`), Buffer.from(digest, "hex")]), privateKey).toString("hex"),
+      };
+    };
+    const d1 = mkEd(), d2 = mkEd(), d3 = mkEd(), rec = mkEd();
+    const gRec = d1.sign({
+      v: 1, ws: `person:${SUB}`, seq: 0, prev: null, at: 3000, kind: "genesis",
+      body: { sub: SUB, device: { key: d1.key, id: d1.hex, label: "d1", sign_key: d1.key }, recovery_pub: { pub: rec.key, sig: rec.signTagged(PERSON_RECOVERY_GENESIS_TAG, personRecoveryGenesisDigest(SUB, d1.key, rec.key)) } },
+    });
+    const add2 = d1.sign({ v: 1, ws: `person:${SUB}`, seq: 1, prev: entryHash(gRec), at: 3001, kind: "device", body: { key: d2.key, id: d2.hex, label: "d2", sign_key: d2.key } });
+    const add3 = d1.sign({ v: 1, ws: `person:${SUB}`, seq: 2, prev: entryHash(add2), at: 3002, kind: "device", body: { key: d3.key, id: d3.hex, label: "d3", sign_key: d3.key } });
+    const stolenRm1 = d2.sign({ v: 1, ws: `person:${SUB}`, seq: 2, prev: entryHash(add2), at: 3003, kind: "device.remove", body: { key: d1.key } });
+    const recRet = rec.sign({ v: 1, ws: `person:${SUB}`, seq: 3, prev: entryHash(add3), at: 3004, kind: "chain.retire", body: { by: "recovery" } });
+    for (const order of ["stolen-first", "retire-first"] as const) {
+      const c = cloud();
+      const list: Entry[][] = order === "stolen-first" ? [[gRec, add2, stolenRm1], [gRec, add2, add3, recRet]] : [[gRec, add2, add3, recRet], [gRec, add2, stolenRm1]];
+      const cli = device(c, "r", undefined, { stations: { read: () => Effect.succeed(list), bring: () => Effect.succeed(null), answered: () => true } });
+      try {
+        const res = await cli.runner.run(cli.lock.refresh(SUB));
+        assert.equal(res?.heardNone, true, `${order}: higher-level stolen fork overridden by genesis recovery retire`);
+        assert.equal(cli.lock.standing(SUB), "none", `${order}: retired root ignored by unpinned client`);
+      } finally {
+        cli.runner.shutdown();
+      }
+    }
+  }
+  {
+    const c = cloud();
+    const many: Entry[][] = [];
+    for (let i = 0; i < 32; i++) {
+      const dead = mkRetireChain(SUB, `dead-${i}`, 1000 + i, 1050 + i);
+      many.push([dead.g0, dead.r1]);
+    }
+    const live = mkRetireChain(SUB, "live-active", 2000, 2050);
+    many.push([live.g0]);
+    const capped = device(c, "c", undefined, {
+      stations: {
+        read: () => Effect.succeed(many),
+        bring: () => Effect.succeed(null),
+        answered: () => true,
+      },
+    });
+    try {
+      await capped.runner.run(capped.lock.refresh(SUB));
+      assert.equal(capped.lock.standing(SUB), "outside", "active candidate past 32 retired tombstones is preserved");
+      assert.equal(capped.lock.approvers(SUB).length, 1);
+    } finally {
+      capped.runner.shutdown();
+    }
+  }
+
+  // 3. Pinned device learns its chain was retired -> standing becomes "outside", approvers empty, ADB stops lending,
+  //    and once stations hold active successor B (while pinned A is retired on all stations), standing becomes "replaced"!
+  {
+    const c = cloud();
+    const st = stations();
+    const a = device(c, "a", st);
+    const b = device(cloud(), "b");
+    const p = phone({ personal: a.lock, subOf: () => SUB, subs: () => [{ sub: SUB, email: "a@x" }] });
+    try {
+      const signed = await a.runner.run(a.lock.signGrant(SUB, body({ request: "g-ret", exp: 4_000_000_000 }), "why"));
+      p.adb.heard(STATION, { ...grantOf(signed), id: "g-ret", exp: 4_000_000_000 });
+      assert.deepEqual(p.adb.wanted(), [STATION], "phone lends while pinned chain is active");
+
+      // Sign a valid chain.retire using device a's sealed personal-signer seed (simulating Phase 2 writer)
+      const aEntries = a.lock.entries(SUB);
+      const aSeed = (await a.runner.run(a.host.secureGet!("personal-signer", { user: false })))!;
+      const aPubHex = (aEntries[0]!.body as { device: { key: string } }).device.key.slice("ed25519:".length);
+      const pkcs8Prefix = Buffer.from("302e020100300506032b657004220420", "hex");
+      const { createPrivateKey } = await import("node:crypto");
+      const aPriv = createPrivateKey({ key: Buffer.concat([pkcs8Prefix, Buffer.from(aSeed)]), format: "der", type: "pkcs8" });
+      const retU: Omit<Entry, "sig"> = {
+        v: 1, ws: `person:${SUB}`, seq: aEntries.length, prev: entryHash(aEntries[aEntries.length - 1]!),
+        at: 2000, kind: "chain.retire", body: { by: "device" },
+      };
+      const retE: Entry = {
+        ...retU,
+        sig: { key: `ed25519:${aPubHex}`, alg: "Ed25519", sig: nodeSign(null, Buffer.from(signedBytes(entryHash(retU as Entry))), aPriv).toString("hex") },
+      } as Entry;
+      const retiredA = [...aEntries, retE];
+      st.kept.set(JSON.stringify(aEntries[0]!), retiredA);
+      c.kept.entries = retiredA;
+
+      await a.runner.run(a.lock.refresh(SUB));
+      assert.equal(a.lock.chain(SUB)?.retired, true, "pinned device learns retirement");
+      assert.equal(a.lock.standing(SUB), "outside", "retired pinned chain has standing outside");
+      assert.deepEqual(a.lock.approvers(SUB), [], "retired pinned chain has 0 approvers");
+      // ADB stops lending immediately once rechecked
+      p.adb.heard(STATION, { ...grantOf(signed), id: "g-ret", exp: 4_000_000_000 });
+      assert.deepEqual(p.adb.wanted(), [], "ADB stops lending on retired pinned chain");
+
+      // Now an active successor chain B exists on all stations alongside retired A -> #seenBeside sets standing="replaced"!
+      await b.runner.run(b.lock.open(SUB, "why"));
+      const activeB = b.lock.entries(SUB);
+      st.kept.set(JSON.stringify(activeB[0]!), activeB);
+      await a.runner.run(a.lock.refresh(SUB));
+      assert.equal(a.lock.standing(SUB), "replaced", "retired A + active B on all stations transitions to replaced");
+    } finally {
+      p.runner.shutdown();
+      a.runner.shutdown();
+      b.runner.shutdown();
     }
   }
 });

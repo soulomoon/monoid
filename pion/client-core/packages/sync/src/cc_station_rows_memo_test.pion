@@ -1,0 +1,224 @@
+// Atomic overview + fit writes and retry on `keep_missing_overview_fits` failure (`cc_station_rows_memo.pion`).
+
+import "base_codec"
+import "effect"
+import "present"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn srm_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("srm check failed: " + msg)
+  }
+}
+
+fn srm_core(rt : effect::Runtime) -> ClientCore {
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = mt_core(rt, s)
+  core.set_viewer("lin@example.com", sub="u-lin", role="owner")
+  let ws_json = "{\"id\":\"ws1\",\"name\":\"W\",\"rev\":1,\"members\":[{\"sub\":\"u-lin\",\"email\":\"lin@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st-1\",\"name\":\"One\",\"online\":true}]}"
+  let _ = store::upsert_workspace(core.db, "ws1", ws_json, confirmed=Some(1000L))
+  core.membership.clear_pending_auth_confirm("ws1")
+  core
+}
+
+fn srm_host() -> TopicHost {
+  TopicHost::{
+    now_ms: 10000L,
+    utc_offset_min: 0,
+    lang: "en",
+    viewer_email: "lin@example.com",
+    is_online: Some(fn(_ : String) -> Bool { true }),
+  }
+}
+
+test "sync: keep_missing_overview_fits failure leaves fits_checked unset and retries cleanly" {
+  let rt = effect::Runtime::new()
+  let core = srm_core(rt)
+  let ov = "{\"station\":\"ws1/st-1\",\"counts\":{\"running\":0},\"updates\":[]}"
+  let _ = store::upsert_station_doc(core.db, "ws1/st-1", "overview", ov, confirmed=Some(1000L))
+  mt_run(core.db, "DELETE FROM station_fit WHERE address = ?", params=[base_codec::json_str("ws1/st-1")])
+  mt_run(core.db, "CREATE TEMP TRIGGER srm_fail_fit BEFORE INSERT ON station_fit BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+
+  let _ = core.station_rows_of("ws1", srm_host())
+  srm_must(core.overview_cache.station_rows.fits_checked.get("ws1").is_none(), "fits_checked must stay unset after keep_missing_overview_fits failure")
+
+  mt_run(core.db, "DROP TRIGGER srm_fail_fit;")
+  let _ = core.station_rows_of("ws1", srm_host())
+  srm_must(core.overview_cache.station_rows.fits_checked.get("ws1") == Some(true), "fits_checked set once keep_missing_overview_fits succeeds")
+  srm_must(core.overview_readable("ws1/st-1").is_some(), "station_fit backfilled on retry")
+}
+
+test "sync: keep_software_updates rolls back overview write when station_fit write fails" {
+  let rt = effect::Runtime::new()
+  let core = srm_core(rt)
+  let ov = "{\"station\":\"ws1/st-1\",\"counts\":{\"running\":0},\"updates\":[]}"
+  let _ = store::upsert_station_doc(core.db, "ws1/st-1", "overview", ov, confirmed=Some(1000L))
+  let _ = core.station_rows_of("ws1", srm_host())
+  let _ = core.outbox.take()
+  core.overview_cache.reset_counters()
+
+  let upd = base_codec::json_arr([
+    base_codec::json_obj([("id", base_codec::json_str("station")), ("updatable", base_codec::json_bool(true))]),
+  ])
+  mt_run(core.db, "CREATE TEMP TRIGGER srm_fail_fit BEFORE INSERT ON station_fit BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+  core.keep_software_updates("ws1/st-1", upd)
+  let emitted_fail = core.outbox.take()
+  srm_must(emitted_fail.length() == 0, "failed keep_software_updates must emit no OverviewChanged")
+  let doc_after_fail = match store::get_station_doc(core.db, "ws1/st-1", kind="overview") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => panic("missing overview after rollback")
+  }
+  srm_must(!doc_after_fail.contains("updatable"), "overview write must roll back when station_fit write fails: " + doc_after_fail)
+
+  mt_run(core.db, "DROP TRIGGER srm_fail_fit;")
+  core.keep_software_updates("ws1/st-1", upd)
+  let emitted_ok = core.outbox.take()
+  srm_must(emitted_ok.length() == 1, "succeeding keep_software_updates emits OverviewChanged")
+  let doc_after_ok = match store::get_station_doc(core.db, "ws1/st-1", kind="overview") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => panic("missing overview after commit")
+  }
+  srm_must(doc_after_ok.contains("updatable"), "overview committed with updates: " + doc_after_ok)
+  srm_must(core.overview_readable("ws1/st-1").is_some(), "station_fit committed in same transaction")
+}
+
+test "sync: keep_inline_overview rolls back overview write when station_fit write fails" {
+  let rt = effect::Runtime::new()
+  let core = srm_core(rt)
+  let ov0 = "{\"station\":\"ws1/st-1\",\"counts\":{\"running\":1},\"updates\":[]}"
+  let _ = store::upsert_station_doc(core.db, "ws1/st-1", "overview", ov0, confirmed=Some(1000L))
+  let _ = core.station_rows_of("ws1", srm_host())
+  let _ = core.outbox.take()
+
+  let ov1 = base_codec::json_obj([
+    ("station", base_codec::json_str("ws1/st-1")),
+    ("counts", base_codec::json_obj([("running", base_codec::json_int(7))])),
+    ("updates", base_codec::json_arr([])),
+  ])
+  mt_run(core.db, "CREATE TEMP TRIGGER srm_fail_fit BEFORE INSERT ON station_fit BEGIN SELECT RAISE(ABORT, 'injected'); END;")
+  core.keep_inline_overview("ws1/st-1", ov1)
+  let emitted_fail = core.outbox.take()
+  srm_must(emitted_fail.length() == 0, "failed keep_inline_overview must emit no OverlayApplied")
+  let doc_after_fail = match store::get_station_doc(core.db, "ws1/st-1", kind="overview") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => panic("missing overview after inline rollback")
+  }
+  srm_must(doc_after_fail.contains("\"running\":1") && !doc_after_fail.contains("\"running\":7"), "inline overview write must roll back when station_fit write fails: " + doc_after_fail)
+
+  mt_run(core.db, "DROP TRIGGER srm_fail_fit;")
+  core.keep_inline_overview("ws1/st-1", ov1)
+  let emitted_ok = core.outbox.take()
+  srm_must(emitted_ok.length() == 1, "succeeding keep_inline_overview emits OverlayApplied")
+  let doc_after_ok = match store::get_station_doc(core.db, "ws1/st-1", kind="overview") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => panic("missing overview after inline commit")
+  }
+  srm_must(doc_after_ok.contains("\"running\":7"), "inline overview committed with running=7: " + doc_after_ok)
+  srm_must(core.overview_readable("ws1/st-1").is_some(), "station_fit committed with inline overview")
+}
+
+test "sync: choose_rows respects auth transition and optimistic puts over choose_row_parts memo" {
+  let rt = effect::Runtime::new()
+  let core = srm_core(rt)
+  let ov = "{\"station\":\"ws1/st-1\",\"counts\":{\"running\":3},\"autoChats\":{\"enabled\":false}}"
+  let _ = store::upsert_station_doc(core.db, "ws1/st-1", "overview", ov, confirmed=Some(1000L))
+  let _ = core.station_rows_of("ws1", srm_host())
+  let row_in = [base_codec::json_obj([("station", base_codec::json_str("ws1/st-1")), ("acceptAutoChats", base_codec::json_bool(false))])]
+
+  // 1) Unauthorized first: must return no overview and must NOT poison choose_row_parts with None.
+  let _ = core.membership.install_pending_auth_confirm("ws1", 1L, 1L)
+  let unauth = core.choose_rows(row_in)
+  srm_must(!present::cj_is_obj(present::cj_at(unauth[0], "overview")), "unauthorized choose_rows withholds overview")
+  srm_must(core.overview_cache.station_rows.choose_row_parts.get("ws1/st-1").is_none(), "unauthorized choose_rows must not cache None")
+
+  // 2) Authorized next: immediately sees persisted row part (counts.running = 3, acceptAutoChats = false).
+  core.membership.clear_pending_auth_confirm("ws1")
+  let auth1 = core.choose_rows(row_in)
+  srm_must(present::cj_eq(present::cj_at(present::cj_at(present::cj_at(auth1[0], "overview"), "counts"), "running"), base_codec::json_num(3.0)), "authorized choose_rows sees running=3: " + base_codec::json_stringify(auth1[0]))
+  srm_must(!present::cj_true(auth1[0], "acceptAutoChats"), "acceptAutoChats starts false")
+
+  // 3) Optimistic put flips autoChats.enabled -> true without bumping row_ver: choose_rows sees it immediately.
+  let fields : Map[String, Array[PutField]] = Map::new()
+  fields.set("enabled", [PutField::{ value: base_codec::json_bool(true), how: PUT_EQ, seq: 1, state: 0, known_by: 0 }])
+  let at = PutAt::Root("autoChats")
+  core.puts.shown.set("ws1/st-1\n" + at.key(), PutShown::{ at, ws: "ws1", gen: core.auth.workspace_auth_gen("ws1"), fields })
+  let auth2 = core.choose_rows(row_in)
+  srm_must(present::cj_true(auth2[0], "acceptAutoChats"), "optimistic put visible at once in choose_rows: " + base_codec::json_stringify(auth2[0]))
+}
+
+test "sync: StationContact::queue invalidates only its station in last_seen_kept and keeps offline stations warm" {
+  let rt = effect::Runtime::new()
+  let core = srm_core(rt)
+  // Warm last_seen_kept for both online st-1 and offline st-off.
+  srm_must(core.station_last_seen("ws1/st-1").is_none(), "st-1 starts with no lastSeen")
+  srm_must(core.station_last_seen("ws1/st-off").is_none(), "st-off starts with no lastSeen")
+  let gen_before = store::station_last_seen_gen_sync(core.db)
+  srm_must(core.overview_cache.station_rows.last_seen_kept.get("ws1/st-off").is_some(), "st-off cached in last_seen_kept")
+
+  // Online station writes memory\nlastSeen via StationContact::heard + flush_soon.
+  core.station_contact("ws1/st-1").heard(20000L, rt, core.station_contact_due)
+  let _ = core.db.flush_soon()
+  // Logical lastSeen generation preserved so offline station stays warm (0 SQL).
+  srm_must(store::station_last_seen_gen_sync(core.db) == gen_before, "StationContact::queue preserves station_last_seen_gen_sync for offline stations")
+  srm_must(core.overview_cache.station_rows.last_seen_kept.get("ws1/st-off").is_some(), "st-off remains warm in last_seen_kept")
+  srm_must(core.overview_cache.station_rows.last_seen_kept.get("ws1/st-1").is_none(), "st-1 removed from last_seen_kept on queue")
+
+  // After drop_station_contact, st-1 reads the newly persisted timestamp (20.0) from SQLite, not stale None.
+  core.drop_station_contact("ws1/st-1")
+  srm_must(core.station_last_seen("ws1/st-1") == Some(20.0), "dropped contact reads newly persisted lastSeen=20")
+}
+
+test "sync: warm-hit shadow sample skips rows_checked when SQL read fails" {
+  let rt = effect::Runtime::new()
+  let base = sqlite_shell::SqliteShell::new(rt)
+  let fail_fit_read : Array[Bool] = [false]
+  let guarded = shell::Shell::stood_in(rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      if fail_fit_read[0] && op == "sql.all" {
+        let q = match cj_string(args, "sql") { Some(s) => s; None => "" }
+        if q.contains("FROM station_fit") {
+          return shell::AskResult::Err(shell::ShellError::{ message: "injected fit read error" })
+        }
+      }
+      base.sh.ask(op, args)
+    },
+    fn(n : Int) -> Bytes { base.sh.random(n) },
+  )
+  let h = match store::open_account_db(guarded, "srm-shadow") {
+    sql::SqlResult::Ok(h) => h
+    sql::SqlResult::Err(e) => panic("srm-shadow open: " + e.message)
+  }
+  let core = ClientCore::new(OPS_WS, DL_ST, rt, h.db, FileStation::new().transport(), fn() -> Unit { })
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_viewer("lin@example.com", sub="u-lin", role="owner")
+  let ws_json = "{\"id\":\"ws1\",\"name\":\"W\",\"rev\":1,\"members\":[{\"sub\":\"u-lin\",\"email\":\"lin@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"st-1\",\"name\":\"One\",\"online\":true}]}"
+  let _ = store::upsert_workspace(core.db, "ws1", ws_json, confirmed=Some(1000L))
+  core.membership.clear_pending_auth_confirm("ws1")
+
+  let ov = "{\"station\":\"ws1/st-1\",\"counts\":{\"running\":2},\"updates\":[]}"
+  let _ = store::upsert_station_doc(core.db, "ws1/st-1", "overview", ov, confirmed=Some(1000L))
+  let first = match core.station_rows_of("ws1", srm_host()) {
+    Some(r) => r
+    None => panic("expected warm row")
+  }
+  srm_must(first.length() == 1, "one row built")
+  let reused_before = core.overview_cache.station_rows.reused
+  let unaccounted_before = core.overview_cache.station_rows.unaccounted
+
+  // Enable shadow verification and fail only `FROM station_fit` reads via Shell::stood_in (no DDL/gen bump).
+  core.overview_cache.station_rows.shadow = true
+  fail_fit_read[0] = true
+  let second = match core.station_rows_of("ws1", srm_host()) {
+    Some(r) => r
+    None => panic("expected cached row on sample read_err")
+  }
+  fail_fit_read[0] = false
+  srm_must(core.overview_cache.station_rows.reused == reused_before + 1, "warm-hit shadow path must reuse cached row (Some(m))")
+  srm_must(core.overview_cache.station_rows.unaccounted == unaccounted_before, "read error injection must not trigger unaccounted clear")
+  srm_must(core.overview_cache.station_rows.mismatched == 0, "sample read_err must not record mismatch")
+  srm_must(present::cj_eq(first[0], second[0]), "warm hit keeps trusted cached row when sample read fails")
+}

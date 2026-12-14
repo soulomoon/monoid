@@ -22,7 +22,7 @@ test("the console answers only the admin, and only on its host; everyone else ge
         assert.equal(await response.text(), nobody);
       }
     }
-    assert.deepEqual(await (await aliceAdmin("GET", "/v1/admin/me")).json(), { email: "alice@example.test" });
+    assert.deepEqual(await (await aliceAdmin("GET", "/v1/admin/me")).json(), { email: "alice@example.test", pages: true });
     assert.equal((await aliceAdmin("GET", "/v1/admin/nothing")).status, 404);
     // Its `/v1/me` says whether `/v1/admin/me` answers the same request: on the console's host, alice only.
     const operator = async (who: typeof alice) => ((await (await who("GET", "/v1/me")).json()) as { operator?: boolean }).operator;
@@ -46,7 +46,7 @@ test("with Cloudflare Access in front of the console, whoever it lets through is
     // bob is not ADMIN_EMAIL, and Access let him through: he is in, as himself.
     const through = await me(bobTokens, await h.accessToken("bob@team.example"));
     assert.equal(through.status, 200);
-    assert.deepEqual(await through.json(), { email: "bob@example.test" });
+    assert.deepEqual(await through.json(), { email: "bob@example.test", pages: true });
     assert.equal((await h.fetchAdmin("/v1/admin/users", { headers: { authorization: `Bearer ${bobTokens.access_token}`, "cf-access-jwt-assertion": await h.accessToken("bob@team.example") } })).status, 200);
     // Not through Access, ADMIN_EMAIL's account included; nor with a token of another application, team, or expired; nor
     // signed in to nothing; nor on the main host.

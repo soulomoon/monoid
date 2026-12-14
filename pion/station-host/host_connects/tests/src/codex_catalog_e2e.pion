@@ -1,0 +1,271 @@
+import "base_codec"
+import "host_runtime"
+import "host_sessions"
+import "station_sys"
+
+// End-to-end regression tests for FB-154: Codex `app-server` `model/list` capability discovery in
+// `host_sessions::check_profile_full` across:
+// 1. Codex subscription (including `machine: true`) with paginated `model/list` -> populates `models`,
+//    `modelEfforts.codex`, `modelEffortDefaults.codex`, and `codexUltrafastModels`.
+// 2. API provider with `codex` runtime -> preserves API `models` while attaching `modelEfforts.codex`
+//    and `modelEffortDefaults.codex`.
+// 3. Transient `model/list` failure -> preserves prior `models`, `modelEfforts`, `modelEffortDefaults`,
+//    and `codexUltrafastModels` from `prev_check` and wraps `detail` with `station.profile.modelsStale`.
+
+fn cx_e2e_fake_codex_script(mode_file : String, app_server_log : String) -> String {
+  "#!/bin/sh\n" +
+  "if [ \"$1\" = \"login\" ] && [ \"$2\" = \"status\" ]; then\n" +
+  "  printf 'Logged in using ChatGPT\\n'\n" +
+  "  exit 0\n" +
+  "fi\n" +
+  "printf 'app-server\\n' >> '" + app_server_log + "'\n" +
+  "mode=$(cat '" + mode_file + "' 2>/dev/null || printf 'ok')\n" +
+  "while IFS= read -r line; do\n" +
+  "  id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p')\n" +
+  "  case \"$line\" in\n" +
+  "    *'\"method\":\"initialize\"'*)\n" +
+  "      printf '{\"id\":%s,\"result\":{\"userAgent\":\"fake-codex/1.0\"}}\\n' \"$id\"\n" +
+  "      ;;\n" +
+  "    *'\"method\":\"model/list\"'*)\n" +
+  "      if [ \"$mode\" = \"fail\" ]; then\n" +
+  "        printf '{\"id\":%s,\"error\":{\"code\":-32000,\"message\":\"temporary list failure\"}}\\n' \"$id\"\n" +
+  "        continue\n" +
+  "      fi\n" +
+  "      if [ \"$mode\" = \"loop\" ]; then\n" +
+  "        printf '{\"id\":%s,\"result\":{\"data\":[{\"id\":\"gpt-6.3-astra\"}],\"nextCursor\":\"loop-cur\"}}\\n' \"$id\"\n" +
+  "        continue\n" +
+  "      fi\n" +
+  "      case \"$line\" in\n" +
+  "        *'\"cursor\":\"p2\"'*)\n" +
+  "          printf '{\"id\":%s,\"result\":{\"data\":[{\"id\":\"gpt-6.3-astra\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"low\"},{\"reasoningEffort\":\"high\"},{\"reasoningEffort\":\"high\"}],\"defaultReasoningEffort\":\"high\",\"serviceTiers\":[{\"id\":\"standard\"},{\"id\":\"ultrafast\"}]},{\"id\":\"gpt-hidden\",\"hidden\":true}],\"nextCursor\":null}}\\n' \"$id\"\n" +
+  "          ;;\n" +
+  "        *)\n" +
+  "          printf '{\"id\":%s,\"result\":{\"data\":[{\"model\":\"gpt-6-luna\",\"supportedReasoningEfforts\":[{\"reasoningEffort\":\"medium\"}],\"defaultReasoningEffort\":\"medium\",\"serviceTiers\":[{\"id\":\"standard\"}]}],\"nextCursor\":\"p2\"}}\\n' \"$id\"\n" +
+  "          ;;\n" +
+  "      esac\n" +
+  "      ;;\n" +
+  "  esac\n" +
+  "done\n"
+}
+
+fn test_codex_catalog_e2e(w : World, base : String) -> Result[Unit, String] {
+  let root = base + "/codex-catalog-e2e"
+  let fake_bin = root + "/bin"
+  let mach_codex = root + "/machine-codex-home"
+  if !fs_mkdir_p(w, fake_bin) { return Err("mkdir fake_bin") }
+  if !fs_mkdir_p(w, mach_codex) { return Err("mkdir mach_codex") }
+  if !fs_mkdir_p(w, root + "/homes/cx-sub") { return Err("mkdir cx-sub") }
+  if !fs_mkdir_p(w, root + "/homes/cx-disabled") { return Err("mkdir cx-disabled") }
+  if !station_sys::write_file_atomic(mach_codex + "/auth.json", "{\"tokens\":{\"access_token\":\"tok\"}}".to_bytes(), mode=384) {
+    return Err("write machine auth.json")
+  }
+  let mode_file = root + "/codex-mode"
+  let app_server_log = root + "/app-server.log"
+  if !station_sys::write_file_atomic(mode_file, "ok".to_bytes()) { return Err("write mode") }
+  if !station_sys::write_file_atomic(fake_bin + "/codex", cx_e2e_fake_codex_script(mode_file, app_server_log).to_bytes(), mode=493) {
+    return Err("write fake codex")
+  }
+  let cfg = "{\"language\":\"en\",\"profiles\":[" +
+  "{\"id\":\"machine-codex\",\"runtime\":\"codex\",\"home\":\"homes/machine-codex\",\"machine\":true,\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"cx-sub\",\"runtime\":\"codex\",\"home\":\"homes/cx-sub\",\"env\":{\"CUSTOM_MARKER\":\"old\"},\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"cx-disabled\",\"runtime\":\"codex\",\"home\":\"homes/cx-disabled\",\"enabled\":false,\"access\":{\"kind\":\"subscription\"}}" +
+  "]}"
+  fs_write(w, root + "/config.json", cfg)?
+
+  let old_path = env_get(w, "PATH").unwrap_or("")
+  let old_codex_home = env_get(w, "CODEX_HOME")
+  let new_path = fake_bin + ":" + old_path
+  let _ = setenv("PATH".as_cstr(), new_path.as_cstr(), 1)
+  let _ = setenv("CODEX_HOME".as_cstr(), mach_codex.as_cstr(), 1)
+
+  let restore_env = fn() -> Unit {
+    let _ = setenv("PATH".as_cstr(), old_path.as_cstr(), 1)
+    match old_codex_home {
+      Some(v) => { let _ = setenv("CODEX_HOME".as_cstr(), v.as_cstr(), 1) }
+      None => { let _ = unsetenv("CODEX_HOME".as_cstr()) }
+    }
+  }
+
+  let stop = host_runtime::CancelToken::new()
+
+  // 1. Codex subscription with `machine: true` discovers paginated models, efforts, defaults, ultrafast.
+  let mach_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("machine-codex")),
+    ("runtime", base_codec::json_str("codex")),
+    ("home", base_codec::json_str("homes/machine-codex")),
+    ("machine", base_codec::json_bool(true)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let r_mach = host_sessions::check_profile_full(w, stop, root, mach_prof, false)
+  let s_mach = base_codec::json_stringify(r_mach)
+  if str_of(r_mach, "state") != "ok" {
+    restore_env()
+    return Err("machine-codex state != ok: " + s_mach)
+  }
+  if !s_mach.contains("\"gpt-6.3-astra\"") || !s_mach.contains("\"gpt-6-luna\"") || s_mach.contains("gpt-hidden") {
+    restore_env()
+    return Err("machine-codex models mismatch: " + s_mach)
+  }
+  if !s_mach.contains("\"modelEfforts\":{\"codex\":") || !s_mach.contains("\"modelEffortDefaults\":{\"codex\":") || !s_mach.contains("\"codexUltrafastModels\":[\"gpt-6.3-astra\"]") {
+    restore_env()
+    return Err("machine-codex capabilities mismatch: " + s_mach)
+  }
+  if station_sys::readlink(root + "/homes/machine-codex/auth.json") != Some(mach_codex + "/auth.json") {
+    restore_env()
+    return Err("machine-codex auth.json not linked to machine CODEX_HOME")
+  }
+
+  // 2. API provider with `codex` runtime keeps API models while attaching Codex efforts/defaults.
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  if listener < 0 { restore_env(); return Err("tcp_listen api") }
+  let port = tcp_local_port(w, listener)
+  let api_stop = AtomicInt::new(0)
+  let api_out : Channel[String] = Channel::new(1)
+  let api_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("custom-cx")),
+    ("runtime", base_codec::json_str("codex")),
+    ("home", base_codec::json_str("homes/custom-cx")),
+    ("access", base_codec::json_obj([
+      ("kind", base_codec::json_str("api-provider")),
+      ("provider", base_codec::json_str("custom")),
+      ("endpoint", base_codec::json_str("http://127.0.0.1:" + port.to_string() + "/v1")),
+      ("protocol", base_codec::json_str("responses")),
+      ("key", base_codec::json_str("sk-test")),
+    ])),
+  ])
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      while api_stop.load() == 0 {
+        let fd = tcp_accept(w, listener)
+        if fd < 0 { break }
+        if api_stop.load() != 0 { tcp_close(w, fd); break }
+        let _ = tcp_read(w, fd, 8192)
+        let body = "{\"data\":[{\"id\":\"api-only-model\"}]}"
+        let _ = tcp_write(w, fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: close\r\n\r\n" + body)
+        tcp_close(w, fd)
+      }
+    })
+    let res = host_sessions::check_profile_full(w, stop, root, api_prof, false)
+    api_stop.store(1)
+    let wake = tcp_connect(w, "127.0.0.1", port)
+    if wake >= 0 { tcp_close(w, wake) }
+    let _ = api_out.send(base_codec::json_stringify(res))
+  })
+  tcp_close(w, listener)
+  let s_api = api_out.recv().unwrap_or("")
+  let r_api = match base_codec::json_parse(s_api) { Ok(j) => j; Err(_) => base_codec::json_null() }
+  if str_of(r_api, "state") != "ok" || !s_api.contains("\"models\":[\"api-only-model\"]") || !s_api.contains("\"modelEfforts\":{\"codex\":") || !s_api.contains("\"modelEffortDefaults\":{\"codex\":") {
+    restore_env()
+    return Err("api-provider codex check mismatch: " + s_api)
+  }
+
+  // 3. Transient `model/list` failure preserves prior `models`, `modelEfforts`, `modelEffortDefaults`,
+  //    `codexUltrafastModels` from `prev_check` and wraps `detail` with `modelsStale`.
+  if !station_sys::write_file_atomic(mode_file, "fail".to_bytes()) {
+    restore_env()
+    return Err("write fail mode")
+  }
+  let r_stale = host_sessions::check_profile_full(w, stop, root, mach_prof, false, prev_check=Some(r_mach))
+  let s_stale = base_codec::json_stringify(r_stale)
+  if str_of(r_stale, "state") != "ok" {
+    restore_env()
+    return Err("stale codex state != ok: " + s_stale)
+  }
+  if !str_of(r_stale, "detail").contains("can't refresh models now") {
+    restore_env()
+    return Err("stale codex detail missing modelsStale: " + s_stale)
+  }
+  if !s_stale.contains("\"gpt-6.3-astra\"") || !s_stale.contains("\"modelEfforts\":{\"codex\":") || !s_stale.contains("\"modelEffortDefaults\":{\"codex\":") || !s_stale.contains("\"codexUltrafastModels\":[\"gpt-6.3-astra\"]") {
+    restore_env()
+    return Err("stale codex did not preserve prior capabilities: " + s_stale)
+  }
+
+  // 4. Repeated `nextCursor` breaks out immediately instead of looping infinitely.
+  if !station_sys::write_file_atomic(mode_file, "loop".to_bytes()) {
+    restore_env()
+    return Err("write loop mode")
+  }
+  let r_loop = host_sessions::check_profile_full(w, stop, root, mach_prof, false, prev_check=Some(r_mach))
+  if str_of(r_loop, "state") != "ok" || !str_of(r_loop, "detail").contains("can't refresh models now") {
+    restore_env()
+    return Err("repeated cursor did not fail cleanly to stale: " + base_codec::json_stringify(r_loop))
+  }
+
+  // 5. Disabled (`enabled: false`) Codex subscription profile still discovers models cleanly.
+  if !station_sys::write_file_atomic(mode_file, "ok".to_bytes()) {
+    restore_env()
+    return Err("write ok mode")
+  }
+  let disabled_prof = base_codec::json_obj([
+    ("id", base_codec::json_str("cx-disabled")),
+    ("runtime", base_codec::json_str("codex")),
+    ("home", base_codec::json_str("homes/cx-disabled")),
+    ("enabled", base_codec::json_bool(false)),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let r_dis = host_sessions::check_profile_full(w, stop, root, disabled_prof, false)
+  let s_dis = base_codec::json_stringify(r_dis)
+  if str_of(r_dis, "state") != "ok" || !s_dis.contains("\"gpt-6.3-astra\"") || str_of(r_dis, "detail").contains("can't refresh models now") {
+    restore_env()
+    return Err("disabled codex profile failed to list models: " + s_dis)
+  }
+
+  // 6. `allow_raw=true` prefers edited `raw` profile over stale `config.json` entry.
+  let edited_raw = base_codec::json_obj([
+    ("id", base_codec::json_str("cx-sub")),
+    ("runtime", base_codec::json_str("codex")),
+    ("home", base_codec::json_str("homes/cx-sub")),
+    ("env", base_codec::json_obj([("CUSTOM_MARKER", base_codec::json_str("fresh"))])),
+    ("access", base_codec::json_obj([("kind", base_codec::json_str("subscription"))])),
+  ])
+  let (_, raw_env, _) = match host_sessions::codex_reset_launch(w, root, edited_raw, [("PATH", new_path)], allow_raw=true, allow_disabled=true) {
+    Ok(l) => l
+    Err(e) => { restore_env(); return Err("allow_raw launch failed: " + e) }
+  }
+  if env_of(raw_env, "CUSTOM_MARKER") != "fresh" {
+    restore_env()
+    return Err("allow_raw read stale config.json env instead of raw: " + env_of(raw_env, "CUSTOM_MARKER"))
+  }
+
+  // 7. Revoked Codex subscription (`prev_check.codexRevoked == true`) must NOT spawn `codex app-server`;
+  //    once `codexRevoked` is cleared, `check_profile_full` probes `app-server` again normally.
+  let count_app_server_starts = fn() -> Int {
+    match station_sys::read_file_strict(app_server_log) {
+      Ok(b) => {
+        let mut n = 0
+        for l in b.to_string().split("\n") { if l == "app-server" { n = n + 1 } }
+        n
+      }
+      Err(_) => 0
+    }
+  }
+  let starts_before = count_app_server_starts()
+  let revoked_prev = base_codec::json_obj([
+    ("state", base_codec::json_str("login")),
+    ("codexRevoked", base_codec::json_bool(true)),
+    ("detail", base_codec::json_str("Signed out")),
+    ("models", base_codec::json_arr([base_codec::json_str("gpt-6-luna")])),
+    ("modelEfforts", base_codec::json_obj([("codex", base_codec::json_obj([("gpt-6-luna", base_codec::json_arr([base_codec::json_str("medium")]))]))])),
+    ("modelEffortDefaults", base_codec::json_obj([("codex", base_codec::json_obj([("gpt-6-luna", base_codec::json_str("medium"))]))])),
+    ("codexUltrafastModels", base_codec::json_arr([base_codec::json_str("gpt-6-luna")])),
+  ])
+  let r_revoked = host_sessions::check_profile_full(w, stop, root, mach_prof, false, prev_check=Some(revoked_prev))
+  let s_revoked = base_codec::json_stringify(r_revoked)
+  if count_app_server_starts() != starts_before {
+    restore_env()
+    return Err("codexRevoked profile unexpectedly spawned codex app-server")
+  }
+  if !s_revoked.contains("\"models\":[\"gpt-6-luna\"]") || !s_revoked.contains("\"modelEfforts\":{\"codex\":") || !s_revoked.contains("\"codexUltrafastModels\":[\"gpt-6-luna\"]") {
+    restore_env()
+    return Err("codexRevoked profile did not preserve prior capabilities: " + s_revoked)
+  }
+  let r_recovered = host_sessions::check_profile_full(w, stop, root, mach_prof, false, prev_check=None)
+  let s_recovered = base_codec::json_stringify(r_recovered)
+  if count_app_server_starts() != starts_before + 1 || !s_recovered.contains("\"gpt-6.3-astra\"") {
+    restore_env()
+    return Err("recovered codex profile did not probe app-server: " + s_recovered)
+  }
+
+  restore_env()
+  Ok(())
+}

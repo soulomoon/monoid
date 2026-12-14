@@ -1,0 +1,282 @@
+import "base_codec"
+import "builders_core"
+import "builders_index"
+import "builders_requested"
+import "builders_stateful"
+import "host_runtime"
+import "host_upkeep"
+import "readops_chats"
+import "readops_core"
+import "readops_local"
+import "readops_views"
+import "sql_db"
+
+// What a read was refused for, brought on before it is asked again (read/pool.ts `saidRead`), off the sessions actor:
+// by `ReadIndexBuilder` where it runs (the read waits for it), else by the read's own steps on its connection's writer
+// (`ReadConn::write`), at most `BringBudget` of them on the members' read lane, a `shown` read's before the builder's
+// background ones. Each step is its own small transaction (`Db::tx_err`, `BEGIN IMMEDIATE`). True when the read may be
+// asked again; false for a refusal brought on by nothing here; `BRING_OVER` past the budget, what is left the
+// builder's where it runs.
+//
+// The writes a read brings on are the one kind of write outside the actor and `ReadIndexBuilder`, each listed here:
+// said state, card posts, page letters, archive last, turn counts, closed cards, people since, the cc index, the
+// session list and bindings, a job's first name (and, in `answer_read_at_with_cancel`, the recent chats and outflow
+// chats). They move to the builder (`prepare_*`) as each gets an entry there; none is added.
+fn bring_on(conn : ReadConn, refused : String, cancel : host_runtime::CancelToken, bring : Option[BringBudget]) -> Result[Bool, String] {
+  let path = conn.file()
+  let take = fn() -> Bool { match bring { Some(b) => b.take(); None => true } }
+  // (none given: a read as the actor's was, which waited on no other thread; a member's read on the lane waits on the
+  // builder's said state alone, for a while; the events' reads wait on everything as they did on the wait pool)
+  let waits = match bring { Some(b) => b.waits; None => false }
+  let said_waits = match bring { Some(b) => b.waits || b.said_ms > 0L; None => false }
+  let shown = match bring { Some(b) => b.shown; None => false }
+  let listed = fn(prefix : String) -> Option[Array[base_codec::Json]] {
+    if !refused.starts_with(prefix) { return None }
+    match base_codec::json_parse(refused.slice(prefix.length(), refused.length())) { Ok(Arr(xs)) => Some(xs); Ok(x) => Some([x]); Err(_) => Some([]) }
+  }
+  // (steps taken here: on the writer, within the budget, a `shown` read's first)
+  let steps = fn(items : Array[base_codec::Json], step : (sql_db::Db, base_codec::Json) -> Result[Bool, builders_core::StepError], rest : (base_codec::Json) -> Option[String]) -> Result[Bool, String] {
+    let wdb = conn.write()?
+    let fg = if shown { begin_active_fg_write(path) } else { None }
+    let mut left : Array[String] = []
+    let mut failed : Option[String] = None
+    let mut held = false
+    for item in items {
+      let mut done = false
+      while !done && !held {
+        if host_runtime::cancelled(cancel) { failed = Some("read cancelled"); break }
+        if !take() { break }
+        match step(wdb, item) {
+          Ok(true) => done = true
+          Ok(false) => ()
+          // (another writer holding the store past the writer's short wait: what is left is the builder's, as past
+          // the budget, never a failed read)
+          Err(e) if is_step_busy(e) => { held = true; break }
+          Err(e) => { failed = Some(step_err(e)); break }
+        }
+      }
+      if failed is Some(_) { break }
+      if !done { match rest(item) { Some(k) => left.push(k); None => () } }
+    }
+    end_active_fg_write(fg)
+    match failed { Some(e) => return Err(e); None => () }
+    if left.length() > 0 {
+      match active_read_index_builder_for(path) { Some(b) => b.enqueue_keys(left); None => () }
+      return Err(BRING_OVER)
+    }
+    if held { return Err(BRING_OVER) }
+    Ok(true)
+  }
+  let thread = fn(j : base_codec::Json) -> Int64 {
+    match j {
+      Num(n, repr) => if repr != "" { sql_db::parse_int64_strict(repr).unwrap_or(n.to_int64()) } else { n.to_int64() }
+      _ => 0L
+    }
+  }
+  let tids = fn(ts : Array[Int64]) -> Array[base_codec::Json] {
+    let out : Array[base_codec::Json] = []
+    for t in ts { out.push(sql_db::int64_to_json(t)) }
+    out
+  }
+  let none_left = fn(_ : base_codec::Json) -> Option[String] { None }
+  if host_runtime::cancelled(cancel) { return Err("read cancelled") }
+  // (a chat or a history held in its cloud archive: brought back by the archive's thread, host_upkeep `cloud_back.pion`)
+  let cloud_threads = listed(readops_core::CLOUD_CHAT_PENDING)
+  let cloud_sessions = listed(readops_core::CLOUD_TRANSCRIPTS_PENDING)
+  if cloud_threads is Some(_) || cloud_sessions is Some(_) {
+    if !waits { return Ok(false) }
+    let threads : Array[Int64] = []
+    for j in cloud_threads.unwrap_or([]) { threads.push(thread(j)) }
+    let sessions : Array[String] = []
+    for j in cloud_sessions.unwrap_or([]) { match j { Str(k) => sessions.push(k); _ => () } }
+    host_upkeep::cloud_back_ask(threads, sessions, false, cancel)?
+    return Ok(true)
+  }
+  if refused == readops_core::LEGACY_EDITS_PENDING {
+    wait_legacy_edits_ready(conn.write()?, cancel=if waits { Some(cancel) } else { None })?
+    return Ok(true)
+  }
+  match parse_said_pending_threads(refused) {
+    Some(threads) => {
+      if !said_waits { return Ok(false) }
+      match active_read_index_builder_for(path) {
+        Some(b) => {
+          b.prepare_said(threads, cancel, max_wait_ms=match bring { Some(x) => x.said_ms; None => 0L })?
+          return Ok(true)
+        }
+        None => ()
+      }
+      // (written here only by a read that waits: a member's said only what the builder brings, as on the actor)
+      if !waits { return Ok(false) }
+      if !legacy_edits_handover_ready() { return Err(refused) }
+      let wdb = conn.write()?
+      for tid in threads {
+        let mut scan : Option[builders_requested::SaidScan] = None
+        let mut converged = false
+        for _ in 0..<4096 {
+          if host_runtime::cancelled(cancel) || !take() {
+            match scan {
+              Some(sc) => match builders_requested::said_cancel_guard(wdb, tid, sc.token()) {
+                Ok(_) => ()
+                Err(e) => return Err(e.message)
+              }
+              None => ()
+            }
+            return Err(if host_runtime::cancelled(cancel) { "read cancelled" } else { BRING_OVER })
+          }
+          let tok_str = next_fallback_said_token()
+          match builders_requested::said_step(wdb, tid, scan, fn() -> String { tok_str }, fn() -> Bool { true }, limit=builders_requested::SAID_BATCH) {
+            Ok((true, _)) => { converged = true; break }
+            Ok((false, next_scan)) => scan = next_scan
+            Err(e) => return Err(step_err(e))
+          }
+        }
+        if !converged { return Err("sidebar said state preparation did not finish") }
+      }
+      return Ok(true)
+    }
+    None => ()
+  }
+  match parse_card_posts_pending_threads(refused) {
+    Some(threads) => match active_read_index_builder_for(path) {
+      Some(b) => { b.prepare_card_posts(threads, cancel)?; return Ok(true) }
+      None => return steps(tids(threads), fn(d : sql_db::Db, t : base_codec::Json) -> Result[Bool, builders_core::StepError] { builders_core::card_posts_step(d, thread(t), limit=128) }, none_left)
+    }
+    None => ()
+  }
+  if refused == readops_core::LEGACY_SAID_PENDING {
+    match active_read_index_builder_for(path) {
+      Some(b) => { b.prepare_legacy_said(cancel)?; return Ok(true) }
+      None => ()
+    }
+    if !legacy_edits_handover_ready() { return Err(refused) }
+    return steps([base_codec::json_null()], fn(d : sql_db::Db, _ : base_codec::Json) -> Result[Bool, builders_core::StepError] { step_legacy_said(d) }, none_left)
+  }
+  match parse_pending_int64_list(refused, readops_core::PAGE_LETTER_PENDING) {
+    Some(threads) => {
+      match active_read_index_builder_for(path) {
+        Some(b) => { b.prepare_page_letters(threads, cancel)?; return Ok(true) }
+        None => ()
+      }
+      if !legacy_edits_handover_ready() { return Err(refused) }
+      let letters = builders_stateful::Letters::new(conn.write()?)
+      return steps(tids(threads), fn(_ : sql_db::Db, t : base_codec::Json) -> Result[Bool, builders_core::StepError] { letters.step(thread(t), limit=64) }, none_left)
+    }
+    None => ()
+  }
+  match parse_pending_int64_list(refused, readops_chats::LAST_MESSAGE_PENDING) {
+    Some(threads) => {
+      match active_read_index_builder_for(path) {
+        Some(b) => { b.prepare_archive_last(threads, cancel)?; return Ok(true) }
+        None => ()
+      }
+      if !legacy_edits_handover_ready() { return Err(refused) }
+      let arch = builders_stateful::Archive::new(conn.write()?)
+      return steps(tids(threads), fn(_ : sql_db::Db, t : base_codec::Json) -> Result[Bool, builders_core::StepError] { arch.step(thread(t), limit=64) }, none_left)
+    }
+    None => ()
+  }
+  match parse_pending_string_list(refused, readops_views::TURN_COUNT_PENDING) {
+    Some(sessions) => {
+      match active_read_index_builder_for(path) {
+        Some(b) => { b.prepare_turn_counts(sessions, cancel)?; return Ok(true) }
+        None => ()
+      }
+      if !legacy_edits_handover_ready() { return Err(refused) }
+      let wdb = conn.write()?
+      for sess in sessions {
+        let mut scan : Option[builders_requested::TurnScan] = None
+        let mut done = false
+        while !done {
+          if host_runtime::cancelled(cancel) { return Err("read cancelled") }
+          if !take() { return Err(BRING_OVER) }
+          let tstr = next_fallback_said_token()
+          match builders_requested::turn_counts_step(wdb, sess, scan, fn() -> String { tstr }, fn() -> Bool { true }, limit=builders_requested::TURN_BATCH) {
+            Ok((true, _)) => done = true
+            Ok((false, next_scan)) => scan = next_scan
+            Err(e) => return Err(step_err(e))
+          }
+        }
+      }
+      return Ok(true)
+    }
+    None => ()
+  }
+  match parse_pending_int64_list(refused, readops_chats::CLOSED_CARDS_PENDING) {
+    Some(threads) => match active_read_index_builder_for(path) {
+      Some(b) => { b.prepare_closed_cards(threads, cancel)?; return Ok(true) }
+      None => return steps(tids(threads), fn(d : sql_db::Db, t : base_codec::Json) -> Result[Bool, builders_core::StepError] { builders_core::closed_cards_step(d, thread(t), limit=64) }, none_left)
+    }
+    None => ()
+  }
+  match parse_pending_int64_list(refused, readops_chats::PEOPLE_TIME_PENDING) {
+    Some(threads) => match active_read_index_builder_for(path) {
+      Some(b) => { b.prepare_people_since(threads, cancel)?; return Ok(true) }
+      None => return steps(tids(threads), fn(d : sql_db::Db, t : base_codec::Json) -> Result[Bool, builders_core::StepError] { builders_core::people_since_step(d, thread(t), limit=64) }, none_left)
+    }
+    None => ()
+  }
+  match listed(readops_views::CC_SESSIONS_PENDING) {
+    Some(ks) => match active_read_index_builder_for(path) {
+      Some(b) => {
+        let sessions : Array[String] = []
+        for k in ks { match k { Str(key) => sessions.push(key); _ => () } }
+        b.prepare_cc_sessions(sessions, cancel)?
+        return Ok(true)
+      }
+      None => {
+        let cc = builders_requested::Cc::new()
+        return steps(ks, fn(d : sql_db::Db, k : base_codec::Json) -> Result[Bool, builders_core::StepError] { match k { Str(key) => cc.step(d, key, existing=true, limit=64); _ => Ok(true) } }, fn(k : base_codec::Json) -> Option[String] { match k { Str(key) => Some(KEY_CC_SESSION_PREFIX + key); _ => None } })
+      }
+    }
+    None => ()
+  }
+  if refused == "session list index is still being prepared" {
+    return steps([base_codec::json_null()], fn(d : sql_db::Db, _ : base_codec::Json) -> Result[Bool, builders_core::StepError] { builders_index::session_list_step(d, limit=256) }, fn(_ : base_codec::Json) -> Option[String] { Some(KEY_SESSION_LIST) })
+  }
+  if refused == "session binding index is still being prepared" {
+    return steps([base_codec::json_null()], fn(d : sql_db::Db, _ : base_codec::Json) -> Result[Bool, builders_core::StepError] { builders_core::session_bindings_step(d, limit=256) }, fn(_ : base_codec::Json) -> Option[String] { Some(KEY_SESSION_BINDINGS) })
+  }
+  match listed(readops_local::JOB_NAME_FIRST_PENDING) {
+    Some(pair) if pair.length() == 2 => {
+      let origin = match pair[0] { Str(o) => o; _ => "" }
+      let tid = thread(pair[1])
+      match active_read_index_builder_for(path) {
+        Some(b) => { b.prepare_job_name_first(origin, tid, cancel)?; return Ok(true) }
+        None => return steps([base_codec::json_null()], fn(d : sql_db::Db, _ : base_codec::Json) -> Result[Bool, builders_core::StepError] { builders_index::job_name_first_step(d, origin, tid, limit=64) }, fn(_ : base_codec::Json) -> Option[String] { Some(job_name_first_key(origin, tid)) })
+      }
+    }
+    _ => ()
+  }
+  Ok(false)
+}
+
+// ---- what a read leaves to `ReadIndexBuilder` (read_index_builder.pion `ReadIndexWork`) ----
+
+let KEY_READ_INDEXES : String = "\u{0}read_indexes"
+let KEY_CC_SESSION_PREFIX : String = "ccs:"
+let KEY_JOB_NAME_FIRST_PREFIX : String = "jnf:"
+
+fn job_name_first_key(origin : String, thread : Int64) -> String {
+  KEY_JOB_NAME_FIRST_PREFIX + thread.to_string() + ":" + origin
+}
+
+fn job_name_first_work(key : String) -> ReadIndexWork {
+  let rest = key.slice(KEY_JOB_NAME_FIRST_PREFIX.length(), key.length())
+  let at = rest.index_of(":")
+  if at < 0 { return ReadIndexWork::NoneWork }
+  match sql_db::parse_int64_strict(rest.slice(0, at)) {
+    Some(t) => ReadIndexWork::JobNameFirst(rest.slice(at + 1, rest.length()), t)
+    None => ReadIndexWork::NoneWork
+  }
+}
+
+// The store's read indexes, once (`read_indexes`): a store another writer held is busy, tried again with the builder's
+// backoff.
+fn step_read_indexes(db : sql_db::Db) -> Result[Bool, builders_core::StepError] {
+  if READ_INDEXES_MADE.load() != 0 { return Ok(true) }
+  match read_indexes(db) {
+    Ok(_) => Ok(true)
+    Err(e) => Err(builders_core::StepError::Sql(sql_db::sql_error(if e.contains("locked") || e.contains("busy") { 5 } else { 1 }, e)))
+  }
+}

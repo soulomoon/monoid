@@ -1,0 +1,257 @@
+// The days of a station's usage read again rather than all 60 (`sync.ts` `#usage`'s first branch, `usage-part.ts`
+// `usageDelta`): a live `usage` event's earliest changed day, or, on a cold start, a stream opened afresh or a day
+// rolled over, the day what is held was last confirmed (less a minute). Read conditionally on its own `sync_tag`
+// (scope: its path): an idle station answers 304 (0 B), a busy one its last days, kept with their ETag. Anything that
+// does not fit what is held reads the 60 days whole instead (fail-open, never stitched). Split out of
+// `cc_station_usage.pion`.
+
+import "base_codec"
+import "present"
+import "sql"
+import "store"
+
+/// What one part read is asked under (`fetch_station_usage`'s request), carried to the part's own steps.
+struct UsagePartAsk {
+  st : String
+  req_id : Int64
+  epoch : Int64
+  gen : Int
+  link_id : (Int64, Int64)
+  from_ms : Int64
+  offset : Int
+  remote_from : Int64
+  /// What was told (`pending_seq`) as it was asked.
+  seq : Int64
+  may_send : () -> Bool
+  on_drop : () -> Unit
+  followup : (StationUsageSyncSlot) -> Unit
+}
+
+/// Read only the days since what is held (true: sent, or dropped as unsendable); false: nothing fits, read whole.
+/// `changed`: `> 0` a live event's earliest changed ms; `0`/`-1`: none (the read confirmed last decides, its checks all
+/// made). `pending`: an event's day no read has covered yet, whatever link it came on: read too.
+fn ClientCore::fetch_station_usage_part(
+  self : ClientCore,
+  ask : UsagePartAsk,
+  changed : Int64,
+  pending : Option[Int64],
+  now : Int64,
+  rr_param : String,
+  want_rr : Bool,
+  prefetched_tag : Option[Option[(String, String)]],
+  get_meta : () -> Option[store::UsageDocMeta],
+) -> Bool {
+  let st = ask.st
+  let from_ms = ask.from_ms
+  let offset = ask.offset
+  let held_tag : Option[(String, String)] = match prefetched_tag {
+    Some(t) => t
+    None => match store::get_sync_tag(self.db, st, "usage") {
+      sql::SqlResult::Ok(t) => t
+      _ => None
+    }
+  }
+  // (a database from before what is held was confirmed under a tag reads it whole, as it did, rather than read what is
+  // held to find out: its `json_extract` on 60 days)
+  let tag_scope = match held_tag { Some((_, sc)) => Some(sc); None => None }
+  let resumable = if changed > 0L { changed >= from_ms } else { held_tag.is_some() }
+  if !resumable {
+    return false
+  }
+  let meta_opt = get_meta()
+  let confirmed : Option[Int64] = match meta_opt {
+    Some(m) => match m.confirmed {
+      Some(c) => Some(c)
+      None => self.usage_confirmed_of(st)
+    }
+    None => None
+  }
+  let (part_day, part_from, rolled, with_history) = match usage_delta(meta_opt, from_ms, now, offset, if changed > 0L { Some(changed) } else { None }, want_rr, confirmed, pending=pending, tag=tag_scope) {
+    Some(d) => d
+    None => return false
+  }
+  let (hist_from, hist_to) = usage_history_range(now, offset)
+  let hist_q = if with_history { "&history=1&historyFrom=" + hist_from.to_string() + "&historyTo=" + hist_to.to_string() } else { "" }
+  let path = "/usage?from=" + part_from.to_string() + "&tz=" + offset.to_string() + hist_q + rr_param
+  let can_trust = self.ensure_usage_memo_synced()
+  let before_epoch = self.usage_memo.sync_epoch
+  let before_rev = self.usage_memo.usage_rev_of(st)
+  let before_tag : Option[(String, String)] = match store::get_sync_tag(self.db, st, "usage") {
+    sql::SqlResult::Ok(t) => t
+    _ => None
+  }
+  let before_raw : Option[String] = if !can_trust {
+    match store::get_station_doc(self.db, st, kind="usage") {
+      sql::SqlResult::Ok(Some(row)) => Some(row.json)
+      _ => None
+    }
+  } else {
+    None
+  }
+  let part_tag : Option[(String, String)] = match before_tag {
+    Some((et, sc)) if sc == path => Some((et, sc))
+    _ => None
+  }
+  let inm = match part_tag { Some((et, _)) => Some(et); None => None }
+  let resp_etag : Array[Option[String]] = [None]
+  self.mark_usage_http_inflight(st, ask.req_id)
+  let sent = self.station_get_k(st, path, "usage", fn(got : StationGot) -> Unit {
+    self.usage_part_answered(ask, got, part_day, part_from, rolled, with_history, path, part_tag, resp_etag[0], can_trust, before_epoch, before_rev, before_tag, before_raw)
+  }, on_drop=ask.on_drop, may=ask.may_send, require_json=true, if_none_match=inm, on_etag=Some(fn(et) { resp_etag[0] = et }))
+  if !sent {
+    (ask.on_drop)()
+  }
+  true
+}
+
+/// What is held does not fit the part read: the 60 days read whole (its tag let go of, never stitched).
+fn ClientCore::usage_part_refetch_whole(self : ClientCore, st : String, cur_slot : StationUsageSyncSlot) -> Unit {
+  cur_slot.inflight_req_id = 0L
+  cur_slot.inflight_remote_runs = false
+  cur_slot.retry_attempt = 0
+  cur_slot.force_whole = true
+  cur_slot.current = false
+  cur_slot.from_state = -1L
+  let _ = store::clear_sync_tag(self.db, st, "usage")
+  self.usage_memo.usage_tags.set(st, None)
+  if self.usage_in_use_for_station(st) {
+    self.fetch_station_usage(st)
+  }
+}
+
+fn ClientCore::usage_part_answered(
+  self : ClientCore,
+  ask : UsagePartAsk,
+  got : StationGot,
+  part_day : String,
+  part_from : Int64,
+  rolled : Bool,
+  with_history : Bool,
+  path : String,
+  part_tag : Option[(String, String)],
+  resp_etag : Option[String],
+  can_trust : Bool,
+  before_epoch : Int64,
+  before_rev : Int64,
+  before_tag : Option[(String, String)],
+  before_raw : Option[String],
+) -> Unit {
+  let st = ask.st
+  let from_ms = ask.from_ms
+  let claimed = self.claim_usage_slot_for_reply(st, ask.req_id, ask.epoch, ask.gen, ask.link_id)
+  self.usage_http_settled(st, ask.req_id)
+  let cur_slot = match claimed {
+    Some(s) => s
+    None => return
+  }
+  match got {
+    StationGot::Answered(304, _) => {
+      let (sent_etag, sent_scope) = match part_tag {
+        Some(p) => p
+        None => {
+          self.handle_station_usage_failure(st, ask.req_id, ask.epoch, ask.gen, ask.link_id, None)
+          return
+        }
+      }
+      match store::touch_station_confirmed_if_tag_matches(self.db, st, "usage", self.rt.now(), sent_etag, sent_scope) {
+        store::TagConfirmResult::Matched => {
+          cur_slot.inflight_req_id = 0L
+          cur_slot.retry_attempt = 0
+          cur_slot.covered(part_from, false, ask.seq, true)
+          self.station_usage.errors.remove(st)
+          (ask.followup)(cur_slot)
+        }
+        // (what is held moved while the 304 was out: neither confirmed nor stitched, read whole)
+        store::TagConfirmResult::Mismatch => self.usage_part_refetch_whole(st, cur_slot)
+        store::TagConfirmResult::Failed(_) => self.handle_station_usage_failure(st, ask.req_id, ask.epoch, ask.gen, ask.link_id, None)
+      }
+    }
+    StationGot::Answered(status, answer) =>
+    if status >= 200 && status < 300 {
+      let valid_part = present::cj_is_obj(answer) && (base_codec::json_get(answer, "rows") is Some(base_codec::Json::Arr(_)))
+      if !valid_part {
+        self.handle_station_usage_failure(st, ask.req_id, ask.epoch, ask.gen, ask.link_id, None)
+        return
+      }
+      cur_slot.inflight_req_id = 0L
+      cur_slot.retry_attempt = 0
+      let can_trust_now = self.ensure_usage_memo_synced()
+      let cur_tag : Option[(String, String)] = match store::get_sync_tag(self.db, st, "usage") {
+        sql::SqlResult::Ok(t) => t
+        _ => None
+      }
+      let same_baseline = if can_trust && can_trust_now {
+        self.usage_memo.sync_epoch == before_epoch &&
+        self.usage_memo.usage_rev_of(st) == before_rev &&
+        cur_tag == before_tag
+      } else {
+        let cur_raw : Option[String] = match store::get_station_doc(self.db, st, kind="usage") {
+          sql::SqlResult::Ok(Some(row)) => Some(row.json)
+          _ => None
+        }
+        cur_tag == before_tag && cur_raw == before_raw
+      }
+      let held_now = self.read_held_station_usage_json(st)
+      let base = if same_baseline && rolled && present::cj_is_obj(held_now) { usage_trim_held(held_now, from_ms, ask.offset) } else { held_now }
+      // (its history came and says of each day before the part what what is held says, where it was asked)
+      let (from_day, _) = usage_day_of(from_ms, ask.offset)
+      let history_holds = !with_history || usage_same_history_prefix(held_now, answer, from_day, part_day)
+      // (and prices the days held before the part as what is held does: a price changed since changes their costs)
+      let prices_hold = usage_same_prices_prefix(held_now, answer, part_day)
+      let same_from = match base_codec::json_get(answer, "from") {
+        Some(base_codec::Json::Num(f, _)) => f == part_from.to_double()
+        None => true
+        _ => false
+      }
+      if same_baseline && history_holds && prices_hold && same_from && usage_holds_whole(base, from_ms) && usage_same_detail_coverage(base, answer) && usage_same_owners_coverage(base, answer, part_day) {
+        let merged = usage_with_part(
+          base,
+          answer,
+          part_day,
+          part_from,
+          remote_since=Some(ask.remote_from),
+          remote_floor=Some(ask.remote_from),
+        )
+        // (the part's own ETag kept for its path: the next reconnect asks it conditionally)
+        let save_tag = match resp_etag { Some(et) => Some((et, path)); None => None }
+        let written = self.write_held_station_usage_json(st, merged, tag=save_tag)
+        cur_slot.covered(part_from, false, ask.seq, written)
+        (ask.followup)(cur_slot)
+      } else {
+        self.usage_part_refetch_whole(st, cur_slot)
+      }
+    } else {
+      self.handle_station_usage_failure(st, ask.req_id, ask.epoch, ask.gen, ask.link_id, Some((status, answer)))
+    }
+    StationGot::NotAnswered(_) => self.handle_station_usage_failure(st, ask.req_id, ask.epoch, ask.gen, ask.link_id, None)
+  }
+}
+
+/// The station's `/usage` place given back where its read is not out (it never went, or it was answered): the stations
+/// whose turn came read their usage (`sync.ts` `#usagePlaceBack`).
+fn ClientCore::usage_place_back(self : ClientCore, st : String) -> Unit {
+  if self.has_current_usage_http_inflight(st) {
+    return
+  }
+  self.station_usage.places.release(st)
+  self.usage_pump()
+}
+
+/// The stations whose `/usage` turn came read their usage where still shown, each woken one settling its place as its
+/// read went or did not (`sync.ts` `#usagePump`; a read here goes at once, never waiting in a lane).
+fn ClientCore::usage_pump(self : ClientCore) -> Unit {
+  let mut turn = self.station_usage.places.turns()
+  while turn.length() > 0 {
+    for st in turn {
+      if self.usage_in_use_for_station(st) {
+        self.fetch_station_usage(st)
+      }
+      self.station_usage.places.settle(st)
+      if !self.station_usage.places.holds(st) && !self.has_current_usage_http_inflight(st) {
+        // (the windows held behind its read go now: it never went)
+        self.release_deferred_workloads(st)
+      }
+    }
+    turn = self.station_usage.places.turns()
+  }
+}

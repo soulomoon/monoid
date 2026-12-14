@@ -9,7 +9,7 @@
 //   3. a desktop app's sealed file there that does not open (its Safe Storage password locked or asked about, gone, or
 //      another; the file cut short, not read, a directory) is an error, never none: only no file, or one kept with the
 //      other `user` (its password then not asked for), is none; a file of MBUI_KEYS_IN_FILES=1 there but not read is
-//      an error too;
+//      an error too; and the Safe Storage read runs with the legacy keychain's user interaction off, restored after;
 //   4. with CORE_SECURE_TEST_KEYCHAIN=1 (a login Keychain unlocked: run by hand, never in CI), the Keychain: a key the
 //      Keychain lacks is taken from the desktop app's sealed file beside the data directory (its password in
 //      "<userData> Safe Storage") and kept in the Keychain again, read from there once the sealed file is gone, and
@@ -34,9 +34,21 @@ static BOOL safe_storage_stub = NO;
 static OSStatus safe_storage_status = errSecItemNotFound;
 static NSData *safe_storage_password;
 static int safe_storage_asked;
+// The legacy keychain's user interaction as it was when the stub was called (-1: not called yet).
+static int safe_storage_interaction = -1;
+// (SecKeychain's user interaction is all there is to turn the legacy keychain's prompt off by: deprecated)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static int keychain_interaction(void) {
+  Boolean allowed = true;
+  return SecKeychainGetUserInteractionAllowed(&allowed) == errSecSuccess ? (allowed ? 1 : 0) : -2;
+}
+static void keychain_interaction_set(int on) { SecKeychainSetUserInteractionAllowed(on != 0); }
+#pragma clang diagnostic pop
 static OSStatus safe_storage_copy(CFDictionaryRef query, CFTypeRef *out) {
   if (!safe_storage_stub) return SecItemCopyMatching(query, out);
   safe_storage_asked++;
+  safe_storage_interaction = keychain_interaction();
   *out = NULL;
   if (safe_storage_status == errSecSuccess) *out = CFBridgingRetain(safe_storage_password);
   return safe_storage_status;
@@ -309,6 +321,19 @@ static void sealed_errors(NSString *root) {
   safe_storage_password = password;
   error = nil;
   CHECK(electron_sealed(sdir, key, YES, &error) == nil && error == nil, "a `false` file asked as the person's: %s", error.UTF8String);
+  // the legacy keychain is told not to ask while the Safe Storage password is read, and is as it was after: whether the
+  // process had it on or off before
+  int initial = keychain_interaction();
+  CHECK(initial >= 0, "the Keychain's user interaction not read");
+  for (int start = 1; start >= 0; start--) {
+    keychain_interaction_set(start);
+    safe_storage_interaction = -1;
+    error = nil;
+    (void)electron_sealed(sdir, key, NO, &error);
+    CHECK(safe_storage_interaction == 0, "started %d: the Keychain's user interaction was %d while the Safe Storage was read", start, safe_storage_interaction);
+    CHECK(keychain_interaction() == start, "started %d: the Keychain's user interaction not restored (%d)", start, keychain_interaction());
+  }
+  keychain_interaction_set(initial);
   // its outer `user` byte flipped 0 → 1 (not sealed: changed or damaged): the key is there, never none
   NSMutableData *flipped_user = [blob mutableCopy];
   ((uint8_t *)flipped_user.mutableBytes)[4] = 1;

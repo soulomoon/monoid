@@ -371,6 +371,8 @@ export function followWays(ways: Ways, call: PeerCall, after: (ms: number, f: ()
     const st = cloud.state;
     if (stopped || !st || !cloud.peersCurrent) return;
     for (const m of cloud.memberships()) {
+      // (a workspace this station is a rig of: it asks none of its stations, rig/AGENTS.md; they bring it the ways)
+      if (m.rig !== undefined) continue;
       const skipFull = typeof rigsOnly === "function" ? rigsOnly(m.workspace) : rigsOnly;
       if (!skipFull) for (const p of m.peers) if (typeof p?.id === "string" && p.id !== st.station) bring(p.id, m.workspace, m.home);
       // Its rigs too (stations that only run tasks, rig/): kept on the relays the workspace keeps on, as a station is
@@ -406,6 +408,8 @@ export function tellWays(ways: Ways, tell: Tell): () => void {
   const said = new Map<string, string>();
   const look = () => {
     for (const m of ways.cloud.memberships()) {
+      // (a workspace this station is a rig of has no members' devices here to tell)
+      if (m.rig !== undefined) continue;
       const now = JSON.stringify(ways.cloud.waysSaid(m.workspace));
       const was = said.get(m.workspace);
       said.set(m.workspace, now);

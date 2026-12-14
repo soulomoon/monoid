@@ -576,6 +576,11 @@ class FrontConnection implements Connection {
     this.#again();
     return this.#seen.paths;
   }
+  async pathsNow() {
+    const seen: Seen = await this.#front.ask("conn.seen", { conn: this.#id });
+    this.#seen = seen;
+    return seen.paths;
+  }
   stats() {
     this.#again();
     return this.#seen.stats;
@@ -620,7 +625,7 @@ class FrontEndpoint implements Endpoint {
   /// The link made again, once it is.
   #again: Promise<void> | null = null;
   /// What `route` gave the front, given again on a link made again.
-  #routed: { alpn: string; front: string[]; routes: string[] } | null = null;
+  #routed: { alpn: string; front: string[]; routes: string[]; ack?: boolean } | null = null;
   readonly #closing: () => void;
 
   private constructor(socket: string, bind: Record<string, unknown>, front: Front, said: { id: string; sockets: string[] }, closing: () => void) {
@@ -847,8 +852,8 @@ class FrontEndpoint implements Endpoint {
   }
   networkChange() { return this.#ask("networkChange").then(() => {}); }
 
-  async route(alpn: Buffer, to: string[], routes: string[]): Promise<boolean> {
-    this.#routed = { alpn: hex(alpn), front: to, routes };
+  async route(alpn: Buffer, to: string[], routes: string[], ack = false): Promise<boolean> {
+    this.#routed = ack ? { alpn: hex(alpn), front: to, routes, ack: true } : { alpn: hex(alpn), front: to, routes };
     // (a front from before routes answers no such operation: it hands Node every stream, as before)
     return this.#ask("route", this.#routed).then(() => true, () => false);
   }

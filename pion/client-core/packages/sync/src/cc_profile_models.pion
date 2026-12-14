@@ -12,25 +12,16 @@ import "i18n"
 import "present"
 import "protocol"
 
-/// What a profile's models are being saved as (`#modelEdits`): its named and its turned-off models as asked, either
-/// left as they were, and the models either changes.
-struct ModelEdit {
-  models : Option[base_codec::Json]
-  disabled : Option[base_codec::Json]
-  changed : Array[base_codec::Json]
-}
-
-/// The writes waiting behind the one on the wire, put together (`ProfileModelsSlot`'s `pending`).
+/// A write is immutable once sent. The following batch collects the latest intent on each model axis.
 struct ModelsBatch {
-  input : Array[(String, base_codec::Json)]
-  mut models : Option[base_codec::Json]
-  mut disabled : Option[base_codec::Json]
+  mut input : base_codec::Json
   ids : Array[Int64]
 }
 
 struct ModelsSlot {
   n : Int
-  mut pending : Option[ModelsBatch]
+  mut wire : ModelsBatch
+  mut next : Option[ModelsBatch]
 }
 
 struct LoginStep {
@@ -41,7 +32,7 @@ struct LoginStep {
 
 /// Every profile's models being saved, sign-in steps in flight, and the writes of each, by `[station, id]`.
 pub struct ProfileModels {
-  edits : Map[String, ModelEdit]
+  edits : Map[String, Array[base_codec::Json]]
   slots : Map[String, ModelsSlot]
   login_steps : Map[String, LoginStep]
   mut made : Int
@@ -136,7 +127,10 @@ pub fn is_profile_models_call(name : String, params : base_codec::Json) -> Bool 
     return false
   }
   let input = present::cj_at(params, "input")
-  present::cj_get(input, "models").is_some() || present::cj_get(input, "disabledModels").is_some()
+  for field in ["models", "disabledModels", "modelPolicy", "expectedPolicy", "allowedModels", "addModels", "removeModels", "disableModels", "enableModels"] {
+    if present::cj_get(input, field).is_some() { return true }
+  }
+  false
 }
 
 /// The profile `id` of a station's overview (its `profiles`' first of that id).
@@ -154,33 +148,13 @@ fn pm_profile(overview : Option[base_codec::Json], id : String) -> base_codec::J
   }
 }
 
-/// `beginModels`: a profile's models shown as asked over what its station said, merged over what was asked before.
-fn ClientCore::begin_models(self : ClientCore, station : String, id : String, models : Option[base_codec::Json], disabled : Option[base_codec::Json]) -> Unit {
-  let key = pm_key(station, id)
-  let profile = pm_profile(self.overview_held(station), id)
-  let prev = self.profile_models.edits.get(key)
-  let next_models = match models { Some(m) => Some(m); None => match prev { Some(p) => p.models; None => None } }
-  let next_disabled = match disabled { Some(d) => Some(d); None => match prev { Some(p) => p.disabled; None => None } }
-  let changed : Array[base_codec::Json] = []
-  let differ = fn(before : Array[base_codec::Json], after : Array[base_codec::Json]) -> Unit {
-    for m in before {
-      if pm_has(before, m) != pm_has(after, m) && !pm_has(changed, m) {
-        changed.push(m)
-      }
-    }
-    for m in after {
-      if pm_has(before, m) != pm_has(after, m) && !pm_has(changed, m) {
-        changed.push(m)
-      }
-    }
+/// Show exactly what the wire and next batch say over the confirmed profile.
+fn ClientCore::show_profile_model_slot(self : ClientCore, station : String, id : String, slot : ModelsSlot) -> Unit {
+  let patches = match slot.next {
+    Some(next) => [slot.wire.input, next.input]
+    None => [slot.wire.input]
   }
-  if next_models.is_some() {
-    differ(present::cj_arr(profile, "named"), pm_list(next_models))
-  }
-  if next_disabled.is_some() {
-    differ(present::cj_arr(profile, "disabledModels"), pm_list(next_disabled))
-  }
-  self.profile_models.edits.set(key, ModelEdit::{ models: next_models, disabled: next_disabled, changed })
+  self.profile_models.edits.set(pm_key(station, id), patches)
   self.overview_cache.drop_station(station)
   self.outbox.tell(CoreEvent::OverlayApplied(station, "overview", "overview"))
 }
@@ -289,7 +263,7 @@ pub fn ClientCore::logins_moved(self : ClientCore, station : String) -> Unit {
 
 /// Overlay `profile_models.edits` onto `profiles` in an overview or projection without adding unrelated fields.
 fn ClientCore::overview_profiles_shown(self : ClientCore, station : String, overview : base_codec::Json) -> base_codec::Json {
-  if self.profile_models.edits.length() == 0 {
+  if self.profile_models.edits.length() == 0 && !self.profile_puts_shown() {
     return overview
   }
   match overview {
@@ -316,7 +290,7 @@ fn ClientCore::overview_profiles_shown(self : ClientCore, station : String, over
 /// `Data.shown`'s profiles and logins: each whose models are being saved shown as asked, and each in-flight new-profile
 /// sign-in step shown while the raw overview is still at `step.from`.
 fn ClientCore::overview_shown(self : ClientCore, station : String, overview : base_codec::Json) -> base_codec::Json {
-  let mut cur = self.overview_profiles_shown(station, overview)
+  let mut cur = self.puts_overview_shown(station, self.overview_profiles_shown(station, overview))
   if self.profile_models.login_steps.length() > 0 && present::cj_is_obj(cur) {
     let prefix = station + "\n"
     for k in self.profile_models.login_steps.keys() {
@@ -358,27 +332,70 @@ fn ClientCore::overview_shown(self : ClientCore, station : String, overview : ba
 
 /// One profile of a station's overview as `shown` makes it while its models are saved.
 pub fn ClientCore::profile_shown(self : ClientCore, station : String, p : base_codec::Json) -> base_codec::Json {
+  self.profile_put_shown(station, self.profile_models_shown(station, p))
+}
+
+/// One profile as `shown` makes it while its models are saved, what else is put of it apart.
+fn ClientCore::profile_models_shown(self : ClientCore, station : String, p : base_codec::Json) -> base_codec::Json {
   let fs = match p {
     base_codec::Json::Obj(fs) => fs
     _ => return p
   }
-  let edit = match self.profile_models.edits.get(pm_key(station, present::cj_text(p, "id").unwrap_or(""))) {
-    Some(e) => e
+  let patches = match self.profile_models.edits.get(pm_key(station, present::cj_text(p, "id").unwrap_or(""))) {
+    Some(items) => items
     None => return p
   }
-  let o : Array[(String, base_codec::Json)] = []
-  for f in fs {
-    o.push(f)
+  let mut authoritative = false
+  let saving : Array[base_codec::Json] = []
+  for patch in patches {
+    if present::cj_get(patch, "modelPolicy").is_some() {
+      authoritative = true
+    }
+    for field in ["addModels", "removeModels", "disableModels", "enableModels"] {
+      for m in present::cj_arr(patch, field) { if !pm_has(saving, m) { saving.push(m) } }
+    }
   }
-  base_codec::json_obj_set(o, "modelsSaving", base_codec::json_arr(edit.changed))
+  if authoritative { return present::cj_with(p, "modelsSaving", base_codec::json_arr(saving)) }
+  let key_of = if present::cj_text(p, "modelPolicy") == Some("allowlist") { present::exact_model_key } else { present::model_key }
+  let mut state = p
+  let mut models : Option[base_codec::Json] = None
+  let mut disabled : Option[base_codec::Json] = None
+  for patch in patches {
+    let replacements = pm_replacements(state, patch)
+    match present::cj_get(replacements, "models") {
+      Some(v) => { models = Some(v); state = present::cj_with(state, "named", v) }
+      None => ()
+    }
+    match present::cj_get(replacements, "disabledModels") {
+      Some(v) => { disabled = Some(v); state = present::cj_with(state, "disabledModels", v) }
+      None => ()
+    }
+  }
+  let o = fs.copy()
   let was_named = present::cj_arr(p, "named")
   let was_disabled = present::cj_arr(p, "disabledModels")
-  let next_named = match edit.models { Some(m) => pm_list(Some(m)); None => was_named }
-  let next_disabled = match edit.disabled { Some(d) => pm_list(Some(d)); None => was_disabled }
-  if edit.models.is_some() {
+  let next_named = match models { Some(m) => pm_list(Some(m)); None => was_named }
+  let next_disabled = match disabled { Some(d) => pm_list(Some(d)); None => was_disabled }
+  let changed : Array[base_codec::Json] = []
+  let differ = fn(before : Array[base_codec::Json], after : Array[base_codec::Json]) -> Unit {
+    let a : Map[String, Bool] = Map::new()
+    let b : Map[String, Bool] = Map::new()
+    for item in before { if item is base_codec::Json::Str(m) { a.set(m, true) } }
+    for item in after { if item is base_codec::Json::Str(m) { b.set(m, true) } }
+    for item in before {
+      if item is base_codec::Json::Str(m) && !b.contains(m) && !pm_has(changed, item) { changed.push(item) }
+    }
+    for item in after {
+      if item is base_codec::Json::Str(m) && !a.contains(m) && !pm_has(changed, item) { changed.push(item) }
+    }
+  }
+  if models.is_some() { differ(was_named, next_named) }
+  if disabled.is_some() { differ(was_disabled, next_disabled) }
+  base_codec::json_obj_set(o, "modelsSaving", base_codec::json_arr(changed))
+  if models.is_some() {
     base_codec::json_obj_set(o, "named", base_codec::json_arr(next_named))
   }
-  if edit.disabled.is_some() {
+  if disabled.is_some() {
     if next_disabled.length() > 0 {
       base_codec::json_obj_set(o, "disabledModels", base_codec::json_arr(next_disabled))
     } else {
@@ -411,12 +428,12 @@ pub fn ClientCore::profile_shown(self : ClientCore, station : String, p : base_c
         let mut kept = false
         for n in next_named {
           match n {
-            base_codec::Json::Str(t) => if present::model_key(t) == present::model_key(s) { kept = true }
+            base_codec::Json::Str(t) => if key_of(t) == key_of(s) { kept = true }
             _ => ()
           }
         }
         if !kept {
-          removed.push(present::model_key(s))
+          removed.push(key_of(s))
         }
       }
       _ => ()
@@ -424,7 +441,7 @@ pub fn ClientCore::profile_shown(self : ClientCore, station : String, p : base_c
   }
   for m in was_disabled {
     match m {
-      base_codec::Json::Str(s) => if !pm_in(removed, present::model_key(s)) { pool.push(m) }
+      base_codec::Json::Str(s) => if !pm_in(removed, key_of(s)) { pool.push(m) }
       _ => pool.push(m)
     }
   }
@@ -434,7 +451,7 @@ pub fn ClientCore::profile_shown(self : ClientCore, station : String, p : base_c
   let off : Array[String] = []
   for m in next_disabled {
     match m {
-      base_codec::Json::Str(s) => off.push(present::model_key(s))
+      base_codec::Json::Str(s) => off.push(key_of(s))
       _ => ()
     }
   }
@@ -443,7 +460,7 @@ pub fn ClientCore::profile_shown(self : ClientCore, station : String, p : base_c
   for m in pool {
     match m {
       base_codec::Json::Str(s) => {
-        let k = present::model_key(s)
+        let k = key_of(s)
         if pm_in(seen, k) || pm_in(off, k) {
           continue
         }
@@ -457,13 +474,11 @@ pub fn ClientCore::profile_shown(self : ClientCore, station : String, p : base_c
   base_codec::json_obj(o)
 }
 
-/// `profile.put {station, id, input: {models?, disabledModels?, …}}` (`handlers.profileModels`): shown at once,
-/// answered once its write (or the one it was put together into) is.
+/// `profile.put` naming a profile's model lists or intents, shown immediately and answered once its batch is.
 fn ClientCore::call_profile_models(self : ClientCore, id : Int64, params : base_codec::Json) -> Option[protocol::CoreEvent] {
   let input = present::cj_at(params, "input")
-  let models = present::cj_get(input, "models")
-  let disabled = present::cj_get(input, "disabledModels")
-  if !pm_models_ok(models, false) || !pm_models_ok(disabled, true) {
+  if !pm_models_ok(present::cj_get(input, "models"), false) ||
+  !pm_models_ok(present::cj_get(input, "disabledModels"), true) || !pm_delta_valid(input) {
     return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.bad_models"))))
   }
   let station = match self.call_station_param(params) {
@@ -481,104 +496,122 @@ fn ClientCore::call_profile_models(self : ClientCore, id : Int64, params : base_
   }
   let pid = present::cj_text(params, "id").unwrap_or("")
   let key = pm_key(station, pid)
-  let patch = match input {
-    base_codec::Json::Obj(fs) => fs
-    _ => []
-  }
-  self.begin_models(station, pid, models, disabled)
+  let batch = ModelsBatch::{ input: pm_merge(base_codec::json_obj([]), normalize_profile_input(input)), ids: [id] }
   match self.profile_models.slots.get(key) {
     Some(slot) => {
-      match slot.pending {
-        Some(b) => {
-          for f in patch {
-            base_codec::json_obj_set(b.input, f.0, f.1)
+      match slot.next {
+        Some(next) => {
+          if present::cj_get(next.input, "modelPolicy").is_some() || present::cj_get(batch.input, "modelPolicy").is_some() ||
+          present::cj_text(next.input, "expectedPolicy") != present::cj_text(batch.input, "expectedPolicy") {
+            return Some(protocol::CoreEvent::Err(id, invalid_params(i18n::tr(self.lang, "core-misc.params.bad_models"))))
           }
-          if models.is_some() {
-            b.models = models
-          }
-          if disabled.is_some() {
-            b.disabled = disabled
-          }
-          b.ids.push(id)
+          next.input = pm_merge(next.input, batch.input)
+          next.ids.push(id)
         }
-        None => {
-          let input : Array[(String, base_codec::Json)] = []
-          for f in patch {
-            input.push(f)
-          }
-          slot.pending = Some(ModelsBatch::{ input, models, disabled, ids: [id] })
-        }
+        None => slot.next = Some(batch)
       }
+      self.show_profile_model_slot(station, pid, slot)
     }
     None => {
       self.profile_models.made += 1
-      let slot = ModelsSlot::{ n: self.profile_models.made, pending: None }
+      let slot = ModelsSlot::{ n: self.profile_models.made, wire: batch, next: None }
       self.profile_models.slots.set(key, slot)
-      let input : Array[(String, base_codec::Json)] = []
-      for f in patch {
-        input.push(f)
-      }
-      self.models_write(station, pid, slot, ModelsBatch::{ input, models, disabled, ids: [id] })
+      self.show_profile_model_slot(station, pid, slot)
+      self.models_write(station, pid, slot)
     }
   }
   None
 }
 
-/// A batch of a profile's models written; its callers answered with what its station said; the next put together
-/// meanwhile written after it, else what is shown let go of.
-fn ClientCore::models_write(self : ClientCore, station : String, pid : String, slot : ModelsSlot, batch : ModelsBatch) -> Unit {
-  let key = pm_key(station, pid)
+fn ClientCore::models_write(self : ClientCore, station : String, pid : String, slot : ModelsSlot) -> Unit {
+  let batch = slot.wire
+  let epoch = self.account_epoch
+  let done = fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+    self.models_finished(station, pid, slot, batch, epoch, r)
+  }
+  let ov = self.overview_held(station)
+  if !pm_delta_valid(batch.input) {
+    done(Err(invalid_params(i18n::tr(self.lang, "core-misc.params.bad_models"))))
+    return
+  }
+  let mut input = batch.input
+  if !present::cj_true(ov.unwrap_or(base_codec::Json::Null), "profileModelPolicy") {
+    for field in ["modelPolicy", "expectedPolicy", "allowedModels"] {
+      if present::cj_get(input, field).is_some() {
+        done(Err(invalid_params(i18n::tr(self.lang, "web-pages.profiles.modelsUpdateStation"))))
+        return
+      }
+    }
+  }
+  if !(present::cj_at(ov.unwrap_or(base_codec::Json::Null), "profileModelDelta") is base_codec::Json::Bool(true)) {
+    let replace = pm_replacements(pm_profile(ov, pid), input)
+    for field in ["models", "disabledModels"] {
+      if present::cj_arr(replace, field).length() > 200 {
+        done(Err(invalid_params(i18n::tr(self.lang, "web-pages.profiles.modelsUpdateStation"))))
+        return
+      }
+    }
+    let mut has_intents = false
+    for axis in PM_AXES {
+      let (add, remove, _, _) = axis
+      for field in [add, remove] {
+        if present::cj_get(input, field).is_some() {
+          input = present::cj_without(input, field)
+          has_intents = true
+        }
+      }
+    }
+    if has_intents {
+      for field in ["models", "disabledModels"] {
+        match present::cj_get(replace, field) {
+          Some(value) => input = present::cj_with(input, field, value)
+          None => ()
+        }
+      }
+    }
+  }
   let params = base_codec::json_obj([
     ("station", base_codec::json_str(station)),
     ("id", base_codec::json_str(pid)),
-    ("input", base_codec::json_obj(batch.input)),
+    ("input", input),
   ])
-  let epoch = self.account_epoch
-  self.choose_perform_k("profile.put", params, fn(r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
-    let held = match self.profile_models.slots.get(key) {
-      Some(s) => s.n == slot.n
-      None => false
-    }
-    if self.account_epoch != epoch || !held {
-      // (the account went meanwhile, or the station's workspace: what it showed went with it)
-      for id in batch.ids {
-        self.reply_later(protocol::CoreEvent::Err(id, match r { Err(e) => e; Ok(_) => self.gate_err() }))
-      }
-      match slot.pending {
-        Some(next) => { for id in next.ids { self.reply_later(protocol::CoreEvent::Err(id, self.gate_err())) } }
-        None => ()
-      }
-      return
-    }
-    match (r, slot.pending) {
-      // (a write that failed with later ones waiting: shown only what those still change)
-      (Err(_), Some(next)) => {
-        self.profile_models.edits.remove(key)
-        self.begin_models(station, pid, next.models, next.disabled)
-      }
-      _ => ()
-    }
+  self.choose_perform_k("profile.put", params, done)
+}
+
+/// The normal overview response is committed before this runs. Rebase the waiting batch on that confirmed state,
+/// or on the last confirmed state if this batch failed.
+fn ClientCore::models_finished(self : ClientCore, station : String, pid : String, slot : ModelsSlot, batch : ModelsBatch, epoch : Int64, r : Result[base_codec::Json, protocol::CoreError]) -> Unit {
+  let key = pm_key(station, pid)
+  let held = match self.profile_models.slots.get(key) {
+    Some(s) => s.n == slot.n
+    None => false
+  }
+  if self.account_epoch != epoch || !held {
     for id in batch.ids {
-      self.reply_later(match r {
-        Ok(v) => protocol::CoreEvent::Ok(id, v, None)
-        Err(e) => protocol::CoreEvent::Err(id, e)
-      })
+      self.reply_later(protocol::CoreEvent::Err(id, match r { Err(e) => e; Ok(_) => self.gate_err() }))
     }
-    match slot.pending {
-      Some(next) => {
-        slot.pending = None
-        self.models_write(station, pid, slot, next)
-      }
-      None => {
-        let mine = match self.profile_models.slots.get(key) {
-          Some(s) => s.n == slot.n
-          None => false
-        }
-        if mine {
-          self.profile_models.slots.remove(key)
-          self.end_models(station, pid)
-        }
-      }
+    match slot.next {
+      Some(next) => { for id in next.ids { self.reply_later(protocol::CoreEvent::Err(id, self.gate_err())) } }
+      None => ()
     }
-  })
+    return
+  }
+  for id in batch.ids {
+    self.reply_later(match r {
+      Ok(v) => protocol::CoreEvent::Ok(id, v, None)
+      Err(e) => protocol::CoreEvent::Err(id, e)
+    })
+  }
+  match slot.next {
+    Some(next) => {
+      slot.wire = next
+      slot.next = None
+      self.show_profile_model_slot(station, pid, slot)
+      self.models_write(station, pid, slot)
+    }
+    None => {
+      self.profile_models.slots.remove(key)
+      self.end_models(station, pid)
+    }
+  }
 }

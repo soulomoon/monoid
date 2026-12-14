@@ -43,7 +43,7 @@ export const URGENT_ROOM = 2;
 /// URGENT_ROOM more, what a UI shows in `width`, what is kept current in the background one at a time and only while
 /// nothing more urgent is asked or under way, what is idle alone once nothing else is.
 class Lane {
-  readonly waiting: Waiting[] = [];
+  readonly waiting = new Map<string, Waiting>();
   readonly running = new Map<string, Waiting>();
   readonly width: number;
   /// Requests made in a person's sight that are no task of the lane (`foregroundBegin`): under way now.
@@ -64,6 +64,9 @@ export class Scheduler {
   readonly #boosts = new Map<string, [readonly string[], number]>();
   /// Told when a lane has nothing left to run, a task of it just over.
   onIdle: (lane: string) => void = () => {};
+  /// Told when what a lane may start may have changed: a task of it over, cancelled or dropped, a request in a person's
+  /// sight ended, what a UI makes urgent moved.
+  onReady: (lane: string) => void = () => {};
 
   constructor(runner: Runner, scoped: Scoped) {
     this.#runner = runner;
@@ -101,7 +104,7 @@ export class Scheduler {
   /// Whether anything of a lane more urgent than `than` waits or runs.
   #above(lane: Lane, than: number): boolean {
     for (const w of lane.running.values()) if (this.#effective(w) > than) return true;
-    for (const w of lane.waiting) if (this.#effective(w) > than) return true;
+    for (const w of lane.waiting.values()) if (this.#effective(w) > than) return true;
     return false;
   }
 
@@ -127,7 +130,7 @@ export class Scheduler {
   /// As `ask`, without waiting: the completion to wait on, if one wants to.
   enqueue(lane: string, key: string, priority: number, work: Effect.Effect<void, CoreError>, owner?: object): Deferred.Deferred<void, CoreError> {
     const l = this.#lane(lane);
-    const waiting = l.waiting.find((w) => w.key === key);
+    const waiting = l.waiting.get(key);
     if (waiting) {
       // (raised to the urgent, it may go on now in the room kept for them)
       if (priority > waiting.basePriority) {
@@ -137,7 +140,7 @@ export class Scheduler {
       return waiting.done;
     }
     const task: Waiting = { key, owner, basePriority: priority, seq: ++this.#seq, work, done: Deferred.makeUnsafe<void, CoreError>() };
-    l.waiting.push(task);
+    l.waiting.set(key, task);
     this.#pump(l, lane);
     return task.done;
   }
@@ -145,13 +148,39 @@ export class Scheduler {
   /// Whether the task of `key` waits or runs in `lane`.
   queued(lane: string, key: string): boolean {
     const l = this.#lanes.get(lane);
-    return l !== undefined && (l.running.has(key) || l.waiting.some((w) => w.key === key));
+    return l !== undefined && (l.running.has(key) || l.waiting.has(key));
+  }
+
+  /// How urgent the task of `key` running in `lane` is now (what it was asked at, the most of every time it was, raised
+  /// by what a UI makes urgent): what the task itself goes by while it runs (sync/limited.ts); none where none runs.
+  urgency(lane: string, key: string): number | undefined {
+    const task = this.#lanes.get(lane)?.running.get(key);
+    return task === undefined ? undefined : this.#effective(task);
+  }
+
+  /// Whether a task of `key` asked now at `priority` would start at once in `lane` (as `#pump` would start it): none of
+  /// its key running, none waiting there as urgent or more, and the lane's room for it free.
+  canStart(lane: string, key: string, priority: number): boolean {
+    const l = this.#lanes.get(lane);
+    if (l === undefined) return true;
+    if (l.running.has(key)) return false;
+    const p = this.#boosted(key, priority);
+    for (const w of l.waiting.values()) if (w.key !== key && this.#effective(w) >= p) return false;
+    const busy = l.running.size;
+    if (p >= Priority.focused) return busy < l.width + URGENT_ROOM;
+    if (p > Priority.background) return busy < l.width;
+    if (p > Priority.idle) {
+      if (busy >= l.width || l.foreground > 0 || this.#above(l, Priority.background)) return false;
+      for (const w of l.running.values()) if (this.#effective(w) <= Priority.background) return false;
+      return true;
+    }
+    return busy === 0 && l.foreground === 0 && !this.#above(l, Priority.idle);
   }
 
   /// Whether a lane has anything to run, or running.
   busy(lane: string): boolean {
     const l = this.#lanes.get(lane);
-    return l !== undefined && (l.running.size > 0 || l.waiting.length > 0);
+    return l !== undefined && (l.running.size > 0 || l.waiting.size > 0);
   }
 
   /// A request in a person's sight (not quiet) that is no task of the lane begins: until the returned function is
@@ -166,7 +195,8 @@ export class Scheduler {
       ended = true;
       l.foreground--;
       this.#pump(l, lane);
-      if (l.foreground === 0 && l.running.size === 0 && l.waiting.length === 0) this.onIdle(lane);
+      if (l.foreground === 0 && l.running.size === 0 && l.waiting.size === 0) this.onIdle(lane);
+      this.onReady(lane);
     };
   }
 
@@ -185,18 +215,17 @@ export class Scheduler {
     if (this.#urgent(lane)) this.#preemptIdle(lane);
     for (;;) {
       // The most urgent, then the oldest; one already running for its key waits for that run.
-      let best = -1;
+      let best: Waiting | null = null;
       let bestP = 0;
-      for (let i = 0; i < lane.waiting.length; i++) {
-        const w = lane.waiting[i];
+      for (const w of lane.waiting.values()) {
         if (lane.running.has(w.key)) continue;
         const p = this.#effective(w);
-        if (best < 0 || p > bestP || (p === bestP && w.seq < lane.waiting[best].seq)) {
-          best = i;
+        if (best === null || p > bestP || (p === bestP && w.seq < best.seq)) {
+          best = w;
           bestP = p;
         }
       }
-      if (best < 0) return;
+      if (best === null) return;
       const busy = lane.running.size;
       if (bestP >= Priority.focused) {
         // What a UI has open or a person waits on: the lane's width and the room kept for them.
@@ -213,7 +242,8 @@ export class Scheduler {
         // What is idle: alone, once nothing else is.
         if (busy > 0 || lane.foreground > 0 || this.#above(lane, Priority.idle)) return;
       }
-      const [task] = lane.waiting.splice(best, 1);
+      const task = best;
+      lane.waiting.delete(task.key);
       lane.running.set(task.key, task);
       task.fiber = this.#runner.fork(
         task.work.pipe(
@@ -223,7 +253,8 @@ export class Scheduler {
               if (lane.running.get(task.key) === task) lane.running.delete(task.key);
               Deferred.doneUnsafe(task.done, exit);
               this.#pump(lane, name);
-              if (lane.running.size === 0 && lane.waiting.length === 0) this.onIdle(name);
+              if (lane.running.size === 0 && lane.waiting.size === 0) this.onIdle(name);
+              this.onReady(name);
             }),
           ),
           Effect.onInterrupt(() =>
@@ -231,7 +262,8 @@ export class Scheduler {
               if (lane.running.get(task.key) === task) lane.running.delete(task.key);
               Deferred.doneUnsafe(task.done, Effect.interrupt);
               this.#pump(lane, name);
-              if (lane.running.size === 0 && lane.waiting.length === 0) this.onIdle(name);
+              if (lane.running.size === 0 && lane.waiting.size === 0) this.onIdle(name);
+              this.onReady(name);
             }),
           ),
         ),
@@ -247,12 +279,34 @@ export class Scheduler {
     if (prefixes === null) this.#boosts.delete(who);
     else this.#boosts.set(who, [prefixes, priority]);
     // (raised to the urgent, it may go on now in the room kept for them; let go, it waits its turn again)
-    for (const [name, lane] of this.#lanes) this.#pump(lane, name);
+    for (const [name, lane] of this.#lanes) {
+      this.#pump(lane, name);
+      this.onReady(name);
+    }
   }
 
   /// Cancels the queued or running task of `key` in `lane`, freeing its slot at once.
   cancel(lane: string, key: string): void {
-    this.#cancel(lane, (task) => task.key === key);
+    const l = this.#lanes.get(lane);
+    if (!l) return;
+    let changed = false;
+    const waiting = l.waiting.get(key);
+    if (waiting !== undefined) {
+      l.waiting.delete(key);
+      Deferred.doneUnsafe(waiting.done, Effect.interrupt);
+      changed = true;
+    }
+    const running = l.running.get(key);
+    if (running !== undefined) {
+      l.running.delete(key);
+      Deferred.doneUnsafe(running.done, Effect.interrupt);
+      if (running.fiber) this.#runner.interrupt(running.fiber);
+      changed = true;
+    }
+    if (!changed) return;
+    this.#pump(l, lane);
+    if (l.foreground === 0 && l.running.size === 0 && l.waiting.size === 0) this.onIdle(lane);
+    this.onReady(lane);
   }
 
   /// A retired link's reads must free their slots before its replacement queues the same keys.
@@ -264,10 +318,10 @@ export class Scheduler {
     const l = this.#lanes.get(lane);
     if (!l) return;
     let changed = false;
-    for (let i = l.waiting.length - 1; i >= 0; i--) {
-      if (!matches(l.waiting[i]!)) continue;
-      const [task] = l.waiting.splice(i, 1);
-      Deferred.doneUnsafe(task!.done, Effect.interrupt);
+    for (const [key, task] of l.waiting) {
+      if (!matches(task)) continue;
+      l.waiting.delete(key);
+      Deferred.doneUnsafe(task.done, Effect.interrupt);
       changed = true;
     }
     for (const running of l.running.values()) {
@@ -279,14 +333,18 @@ export class Scheduler {
     }
     if (!changed) return;
     this.#pump(l, lane);
-    if (l.foreground === 0 && l.running.size === 0 && l.waiting.length === 0) this.onIdle(lane);
+    if (l.foreground === 0 && l.running.size === 0 && l.waiting.size === 0) this.onIdle(lane);
+    this.onReady(lane);
   }
 
   /// Drops what waits in a lane (a station no longer reached, a signed-out account): those waiting on it are told.
   drop(lane: string, why: CoreError): void {
     const l = this.#lanes.get(lane);
     if (!l) return;
-    for (const w of l.waiting.splice(0)) Deferred.doneUnsafe(w.done, Effect.fail(why));
+    const waiting = [...l.waiting.values()];
+    l.waiting.clear();
+    for (const w of waiting) Deferred.doneUnsafe(w.done, Effect.fail(why));
+    this.onReady(lane);
   }
 
   /// What waits and runs, for tests: `lane key@priority`, as urgent as each is now.
@@ -294,7 +352,7 @@ export class Scheduler {
     const out: string[] = [];
     for (const [name, lane] of this.#lanes) {
       for (const w of lane.running.values()) out.push(`${name} ${w.key}@${this.#effective(w)} running`);
-      for (const w of lane.waiting) out.push(`${name} ${w.key}@${this.#effective(w)}`);
+      for (const w of lane.waiting.values()) out.push(`${name} ${w.key}@${this.#effective(w)}`);
     }
     return out;
   }

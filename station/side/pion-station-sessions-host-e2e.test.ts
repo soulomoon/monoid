@@ -19,7 +19,7 @@
 // Zero PII: uses strictly fictional identities (`lin@example.com`, `ws-sessions-e2e`).
 // Safe PID hygiene: confirmed-exited PIDs are removed from cleanup sets before `after()`.
 import assert from "node:assert/strict";
-import { type ChildProcess, execFileSync, spawn, spawnSync } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -30,6 +30,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { loadAddon, type Connection, type Endpoint, type Stream } from "../src/mesh/endpoint.ts";
+import { childProcesses, psField } from "../test/child-processes.ts";
 
 const PEER_BYTES_ALPN = Buffer.from("stillfail/station/2");
 const ADMIN_ALPN = Buffer.from("stillfail/admin/1");
@@ -75,9 +76,7 @@ function readProcCmdline(pid: number): string | null {
       return null;
     }
   }
-  const r = spawnSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" });
-  if (r.status !== 0) return null;
-  const out = r.stdout.trim();
+  const out = psField(pid, "args");
   return out.length > 0 ? out : null;
 }
 
@@ -143,14 +142,8 @@ function findSessionsWorkerChildPid(parentPid: number): number | null {
     } catch {}
     return null;
   }
-  const r = spawnSync("ps", ["-eo", "pid=,ppid=,args="], { encoding: "utf8" });
-  if (r.status !== 0) return null;
-  for (const line of r.stdout.split("\n")) {
-    const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
-    if (!m) continue;
-    if (Number(m[2]) === parentPid && m[3]!.includes("stillfail-pion") && m[3]!.includes("--sessions")) {
-      return Number(m[1]);
-    }
+  for (const row of childProcesses(parentPid)) {
+    if (row.command.includes("stillfail-pion") && row.command.includes("--sessions")) return row.pid;
   }
   return null;
 }
@@ -485,14 +478,27 @@ after(async () => {
     ).catch(() => {});
   }
   if (childExits.length > 0) {
-    await Promise.race([Promise.allSettled(childExits), new Promise<void>((r) => setTimeout(r, 3_000))]);
+    let t: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(childExits),
+        new Promise<void>((r) => { t = setTimeout(r, 3_000); t.unref?.(); }),
+      ]);
+    } finally {
+      if (t !== undefined) clearTimeout(t);
+    }
   }
   const toClose = endpoints.splice(0);
   if (toClose.length > 0) {
-    await Promise.race([
-      Promise.allSettled(toClose.map((ep) => ep.close())),
-      new Promise<void>((r) => setTimeout(r, 2000)),
-    ]);
+    let t: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(toClose.map((ep) => ep.close())),
+        new Promise<void>((r) => { t = setTimeout(r, 2000); t.unref?.(); }),
+      ]);
+    } finally {
+      if (t !== undefined) clearTimeout(t);
+    }
   }
   for (const d of dirs.splice(0)) {
     rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 });
@@ -1545,6 +1551,9 @@ rl.on("line", async (line) => {
     JSON.stringify({
       engine: "pion",
       driveRoots: [join(data, "drive")],
+      // (every runtime but Codex keeps its process warm, each idle one counted against this cap as hub.ts `evictIdle`
+      // counts them: room for all eight here, so the legacy agy process is still warm for the handover below)
+      maxWarmClaude: 16,
       profiles: [
         mkProfile("p-agy", "agy", { models: ["gemini-4-neon"] }),
         mkProfile("p-devin", "devin"),
@@ -1684,7 +1693,11 @@ rl.on("line", async (line) => {
       const db = new DatabaseSync(join(data, "stillfail.db"), { readOnly: true, timeout: 5000 });
       try {
         const r = db.prepare("SELECT text FROM entries WHERE thread = ? ORDER BY rowid DESC LIMIT 3").all(noCatTid) as Array<{ text: string }>;
-        return r.some((x) => x.text.includes("could not load its model catalog") || x.text.includes("connection failed"));
+        if (r.some((x) => x.text.includes("could not load its model catalog") || x.text.includes("connection failed"))) return true;
+        // (the network's words before its prompt went: its start made again after a while, a few times, its message held:
+        // sessions_actors transient_step, host_sessions net_retry.pion)
+        const t = db.prepare("SELECT outcome, detail FROM turns WHERE session_key = ? ORDER BY started_at DESC, rowid DESC LIMIT 1").get(noCatObj.key) as { outcome: string | null; detail: string | null } | undefined;
+        return t?.outcome === "failed" && (t.detail ?? "").startsWith("network:");
       } finally { db.close(); }
     }, 8_000);
     const noCatRetries = s1.stderr().slice(stderrBeforeNoCat).match(noCatRetryRe) ?? [];

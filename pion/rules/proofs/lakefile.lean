@@ -1,8 +1,8 @@
 import Lake
 open Lake DSL
 
--- Aeneas Lean backend (`AeneasVerif/aeneas` @ 1dc8ad31b1, `backends/lean`),
--- linked into `.deps/aeneas` by `pion/rules/scripts/prove-lean.sh` (never committed).
+-- Aeneas Lean backend (`AeneasVerif/aeneas` @ 1dc8ad31b1b062a77c50e29144a6c7bba955fa09, `backends/lean`),
+-- use the same upstream revision as prepare-lean.sh when working in Lake.
 require aeneas from "./.deps/aeneas"
 
 package «pionrulesproofs» where

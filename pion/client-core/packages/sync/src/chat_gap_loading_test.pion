@@ -1,0 +1,1317 @@
+// A chat's window with a gap in what is held (an entry missed in a stream's handover, a later one come) and its page
+// reads (`chat.older` / `chat.newer` / `chat.latest`) on a station that never answers: the read gives up past
+// `JSON_IDLE_MS` and lets go of what it set, a cancel lets go of it at once, the gap is read by itself where the chat is
+// open (and not asked again where the station has not got it), and what a page call reads first is said.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+fn cgl_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("chat_gap_loading_test failed: " + msg)
+  }
+}
+
+fn cgl_answer(core : ClientCore, id : Int) -> Option[base_codec::Json] {
+  frame_of(ops_frames(core), id)
+}
+
+/// `(from, to)` of a `?from=&to=` entries read.
+fn cgl_range_of(path : String) -> (Int, Int) {
+  let at = path.index_of("?")
+  let q = if at >= 0 { path.slice(at + 1, path.length()) } else { "" }
+  let mut from = 0
+  let mut to = 0
+  for part in q.split("&") {
+    if part.starts_with("from=") {
+      from = match base_codec::parse_int64_str(part.slice(5, part.length())) { Some(v) => v.to_int(); None => 0 }
+    } else if part.starts_with("to=") {
+      to = match base_codec::parse_int64_str(part.slice(3, part.length())) { Some(v) => v.to_int(); None => 0 }
+    }
+  }
+  (from, to)
+}
+
+/// The device holds 1..38 and 40 of a chat of 40 (39 missed): its window kept to its end, from 1.
+fn cgl_gapped_core() -> (effect::Runtime, SimAccountDb, HeldStation, ClientCore, String) {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  core.set_online(true)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 1, 38)
+  cw_seed(sim_db, station, 7, 40, 40)
+  core.chat_page_moved(station, 7, 1, None)
+  let _ = core.drain_frame()
+  (rt, sim_db, st, core, station)
+}
+
+test "chat gap: a page read on a station that never answers gives up past JSON_IDLE_MS, nothing left open" {
+  let (rt, _sim_db, st, core, station) = cgl_gapped_core()
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  cgl_must(page.has_gap && page.last.is_none() && page.shown_last() == 38, "the window stops at its gap: " + page.shown_last().to_string())
+  cgl_must(cw_call(core, 1, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read")
+  let _ = rt.run_ready()
+  cgl_must(st.seen == ["GET /threads/7/entries?from=1&to=40"], "the latest page asked: " + st.seen.join(","))
+  cgl_must(core.has_open_call(1L), "held open while it reads")
+  rt.advance(JSON_IDLE_MS - 1000)
+  let _ = rt.run_ready()
+  cgl_must(cgl_answer(core, 1).is_none(), "not given up before its bound")
+  rt.advance(1000 + 1500)
+  let _ = rt.run_ready()
+  let f = cgl_answer(core, 1)
+  cgl_must(err_code(f) == "timeout", "given up: " + err_code(f))
+  cgl_must(!core.has_open_call(1L), "nothing left open")
+  // (asked again: a new read, not held behind the one given up)
+  cgl_must(cw_call(core, 2, "chat.newer", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "newer read")
+  let _ = rt.run_ready()
+  cgl_must(st.seen.length() == 2 && st.seen[1] == "GET /threads/7/entries?from=39&to=40", "the gap asked: " + st.seen.join(","))
+  st.next = 1
+  st.answer(200, cw_entries(station, 7, 39, 40))
+  let _ = rt.run_ready()
+  match ok_value(cgl_answer(core, 2)) {
+    Some(v) => cgl_must(base_codec::json_stringify(v) == "{\"more\":false}", "the gap read, at the end: " + base_codec::json_stringify(v))
+    None => cgl_must(false, "newer answered")
+  }
+  let after = core.open_chat_page(station, 7, false)
+  cgl_must(!after.has_gap && after.last.is_none(), "no gap, following its end")
+}
+
+test "chat gap: older given up or cancelled is never left reading; cancel lets go of the read at once" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  core.set_online(true)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 60, 61)
+  cgl_must(cw_call(core, 3, "chat.older", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "older read")
+  let _ = rt.run_ready()
+  let p = core.open_chat_page(station, 7, false)
+  cgl_must(p.older is ChatOlder::Reading, "reading")
+  let _ = core.handle_wire("{\"id\":3,\"cancel\":true}")
+  let _ = rt.run_ready()
+  let f = cgl_answer(core, 3)
+  cgl_must(err_code(f) == "cancelled", "cancelled: " + err_code(f))
+  cgl_must(p.older is ChatOlder::Ready(0), "put back to ready, not reading")
+  cgl_must(!core.has_open_call(3L), "let go of")
+  // (its answer after it was let go of: nothing said, nothing written)
+  st.answer(200, cw_entries(station, 7, 10, 59))
+  let _ = rt.run_ready()
+  cgl_must(cgl_answer(core, 3).is_none(), "nothing said after the cancel")
+  // asked again: read again, then given up past its bound and failed (its backoff), never `Reading`
+  cgl_must(cw_call(core, 4, "chat.older", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "older read again")
+  let _ = rt.run_ready()
+  cgl_must(st.seen.length() == 2, "asked again: " + st.seen.join(","))
+  rt.advance(JSON_IDLE_MS + 3000)
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 4)) == "timeout", "given up")
+  // (failed, its backoff under way or over by then: never left reading)
+  cgl_must(p.older is ChatOlder::Failed(_) || p.older is ChatOlder::Ready(1), "failed, to be asked again after its backoff")
+  rt.advance(60000)
+  let _ = rt.run_ready()
+  cgl_must(p.older is ChatOlder::Ready(1), "ready again after its backoff")
+}
+
+test "chat gap: latest and newer say the window where what they read first moved it" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  core.set_online(true)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 1, 40)
+  core.chat_page_moved(station, 7, 1, None)
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  let _ = core.drain_frame()
+  // 41 written in the background (a range read, quiet): the window's tail to read, not said yet
+  cw_seed(sim_db, station, 7, 41, 41)
+  core.chat_entry_changed(station, 7, 41)
+  cgl_must(page.tail_changed, "its tail to read")
+  let said = cw_now(core, 1, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}")
+  cgl_must(said.contains("\"ok\":null"), "at its end: " + said)
+  let mut told = false
+  for ev in core.drain_frame() {
+    match ev {
+      CoreEvent::OverlayApplied(_, target, kind) if target == "thread:7" && kind == "chat_window" => told = true
+      _ => ()
+    }
+  }
+  cgl_must(told, "the window said as latest found it moved")
+  cgl_must(st.seen.length() == 0, "nothing read")
+  // `thread:<n>` tallied as that thread alone
+  let t = ChatTally::new()
+  core.tally_overlay(StationTally::new(), t, station, "thread:7", "chat_window")
+  cgl_must(!t.chat_all && t.threads.get(chat_thread_key(station, 7)) == Some(true), "one thread, not every chat")
+  // a window moved: no gap said of it
+  page.has_gap = true
+  core.chat_page_moved(station, 7, 1, None)
+  cgl_must(!core.open_chat_page(station, 7, false).has_gap, "moved: its gap forgotten till read again")
+}
+
+/// A station whose thread 7 has `on_server` entries; ranges asked are counted, the first `fail_first` failing.
+fn cgl_station(
+  ranges : Array[String],
+  fail_first : Array[Int],
+  on_server : (Int) -> Bool,
+  summary : base_codec::Json,
+  reads : Int,
+  chunk : Array[Option[(Bytes) -> Unit]],
+  top : Int = 40,
+) -> (StationTransport, StationEventStream) {
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path.starts_with("/threads/7/entries") && path.contains("from=") {
+        ranges.push(path)
+        if fail_first[0] > 0 && path.contains("from=1&to=40") {
+          fail_first[0] -= 1
+          k(effect::Exit::Failed(effect::EffectError::IoError("link down")))
+          return
+        }
+        let (from, to) = cgl_range_of(path)
+        let xs : Array[base_codec::Json] = []
+        for n in from..<(to + 1) {
+          if on_server(n) {
+            xs.push(b6c2a_cor_entry_json(7, n, "msg-" + n.to_string()))
+          }
+        }
+        let body = base_codec::json_obj([("entries", base_codec::json_arr(xs)), ("last", base_codec::json_int(top))])
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(body).to_bytes() }))
+        return
+      }
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path == "/threads?archived=0" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(base_codec::json_arr([summary])).to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        let marks = "{\"reads\":{\"7\":" + reads.to_string() + "},\"pins\":{},\"kept\":[],\"hidden\":[],\"muted\":[],\"dismissed\":[],\"selves\":[]}"
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: marks.to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, _c, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+  }
+  let es = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path, _h, on_headers, on_chunk, _k) -> Unit {
+      on_headers(if path.contains("since=") { [("stillfail-resumed", "1")] } else { [] })
+      chunk[0] = Some(on_chunk)
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  (tr, es)
+}
+
+/// The host's turns for `ms`: the clock on, the frame drained and the chats read again (`core_runtime`).
+fn cgl_pump(core : ClientCore, rt : effect::Runtime, ms : Int) -> Unit {
+  chaos_pages_pump(core, rt, ms)
+}
+
+/// How many times `path` was asked.
+fn cgl_asked(ranges : Array[String], what : String) -> Int {
+  let mut n = 0
+  for r in ranges {
+    if r.contains(what) { n += 1 }
+  }
+  n
+}
+
+fn cgl_shown(view : ChaosPagesView, emitted : Array[String]) -> (Array[Int], String) {
+  match chaos_pages_last_value(view, emitted) {
+    Some(v) => {
+      let seqs : Array[Int] = []
+      let shown = chaos_pages_shown(v)
+      for i in 0..<shown.length() { seqs.push(shown[i].0) }
+      let newer = match base_codec::json_get(v, "newer") { Some(j) => base_codec::json_stringify(j); None => "absent" }
+      (seqs, newer)
+    }
+    None => ([], "none")
+  }
+}
+
+test "chat gap: an unread open whose range read failed mends its gap after the backoff though the chat is open" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let ranges : Array[String] = []
+  let fail_first = [1]
+  let has_39 = [false]
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let summary = b6c2a_cor_thread_summary_json(7, 40, 38, 2)
+  let (tr, es) = cgl_station(ranges, fail_first, fn(n) { n != 39 || has_39[0] }, summary, 38, chunk)
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-unread", st, tr, es=Some(es))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  b6c2a_cor_seed_entries(db, st, 7, 40, 40)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 50)
+  cgl_must(cgl_asked(ranges, "from=1&to=40") == 1 && fail_first[0] == 0, "the unread range asked (and failed): " + ranges.join(","))
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs0, newer0) = cgl_shown(view, emitted)
+  cgl_must(!seqs0.contains(39) && newer0 == "true", "open on what is held, its gap said: " + newer0)
+  // (the station has 39 from now on: what brings it is the opened chat's own read again, after its backoff: its
+  // unread range not had, `pending_range`, else its gap)
+  has_39[0] = true
+  cgl_pump(core, rt, 5000)
+  let again = cgl_asked(ranges, "from=1&to=40") + cgl_asked(ranges, "from=39&to=40")
+  cgl_must(again == 2, "asked again after the backoff though open: " + ranges.join(","))
+  let (seqs, newer) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(39) && seqs.contains(40) && newer == "false", "mended, at its end: " + newer)
+  cgl_pump(core, rt, 5000)
+  cgl_must(cgl_asked(ranges, "from=1&to=40") + cgl_asked(ranges, "from=39&to=40") == again, "not asked again: " + ranges.join(","))
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+test "chat gap: an unread open with nothing held past its read asks its range again after a failed read though open" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let ranges : Array[String] = []
+  let fail_first = [1]
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let summary = b6c2a_cor_thread_summary_json(7, 40, 38, 2)
+  let (tr, es) = cgl_station(ranges, fail_first, fn(_n) { true }, summary, 38, chunk)
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-unread-tail", st, tr, es=Some(es))
+  // (1..38 held, nothing after: no gap in what is held to show)
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 50)
+  cgl_must(cgl_asked(ranges, "from=1&to=40") == 1 && fail_first[0] == 0, "the unread range asked (and failed): " + ranges.join(","))
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs0, _) = cgl_shown(view, emitted)
+  cgl_must(seqs0.contains(38) && !seqs0.contains(39), "open on what is held")
+  cgl_pump(core, rt, 5000)
+  // (what is missing of it asked again: from 39 on)
+  cgl_must(cgl_asked(ranges, "from=1&to=40") + cgl_asked(ranges, "from=39&to=40") == 2, "asked again after its backoff though open: " + ranges.join(","))
+  let (seqs, newer) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(39) && seqs.contains(40) && newer == "false", "had, at its end: " + newer)
+  cgl_pump(core, rt, 5000)
+  cgl_must(cgl_asked(ranges, "from=1&to=40") + cgl_asked(ranges, "from=39&to=40") == 2, "not asked again once had: " + ranges.join(","))
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+fn cgl_stream_case(has_39 : Bool) -> Unit {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let ranges : Array[String] = []
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let summary = b6c2a_cor_thread_summary_json(7, 38, 38, 0)
+  let (tr, es) = cgl_station(ranges, [0], fn(n) { has_39 || n != 39 }, summary, 38, chunk)
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-stream", st, tr, es=Some(es))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 100)
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs0, newer0) = cgl_shown(view, emitted)
+  cgl_must(seqs0.contains(38) && newer0 == "false" && cgl_asked(ranges, "from=39&to=40") == 0, "open at its end: " + newer0 + " " + ranges.join(","))
+  // 40 told on the stream, 39 missed
+  match chunk[0] {
+    Some(cb) => cb(("id: ev-9\nevent: thread\ndata: {\"workspace\":\"ws\",\"id\":7,\"entries\":[" + base_codec::json_stringify(b6c2a_cor_entry_json(7, 40, "msg-40")) + "]}\n\n").to_bytes())
+    None => cgl_must(false, "stream open")
+  }
+  cgl_pump(core, rt, 500)
+  cgl_must(cgl_asked(ranges, "from=39&to=40") == 1, "the gap asked by itself: " + ranges.join(","))
+  let (seqs, newer) = cgl_shown(view, emitted)
+  if has_39 {
+    cgl_must(seqs.contains(39) && seqs.contains(40) && newer == "false", "mended: " + newer)
+  } else {
+    cgl_must(!seqs.contains(39) && newer == "true", "the station has not got it: still short of 40")
+    // read again however often: the same gap not asked again
+    for _ in 0..<5 {
+      core.refresh_open_chat_subs(st, 7)
+      cgl_pump(core, rt, 1000)
+    }
+    cgl_must(cgl_asked(ranges, "from=39&to=40") == 1, "not asked again: " + ranges.join(","))
+  }
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+test "chat gap: an open chat told 40 with 39 missed reads 39 by itself" {
+  cgl_stream_case(true)
+}
+
+test "chat gap: a gap the station answers without is not asked again and again" {
+  cgl_stream_case(false)
+}
+
+/// A transport whose requests wait till answered by hand (`held`), or interrupted where the read is let go of (counted
+/// in `cut`): what a mesh link does.
+fn cgl_hearing(seen : Array[String], held : Array[(effect::Exit[HttpReply]) -> Unit], cut : Array[Int]) -> StationTransport {
+  StationTransport::{
+    request_k: fn(m : String, p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      seen.push(m + " " + p)
+      held.push(k)
+      effect::never_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        if ex is effect::Exit::Interrupted {
+          cut[0] = cut[0] + 1
+          k(effect::Exit::Interrupted)
+        }
+      })
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Failed(effect::EffectError::Custom("offline")))
+    },
+  }
+}
+
+/// A core over `tr` (as `ops_core`), the device holding 1..38 and 40 of thread 7, its window kept to its end from 1.
+fn cgl_core_over(tr : StationTransport) -> (effect::Runtime, SimAccountDb, ClientCore, String) {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "acct-cgl") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let core = ClientCore::new(OPS_WS, OPS_WS + "/st1", rt, db, tr, fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.set_online(true)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 1, 38)
+  cw_seed(sim_db, station, 7, 40, 40)
+  core.chat_page_moved(station, 7, 1, None)
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  let _ = core.drain_frame()
+  (rt, sim_db, core, station)
+}
+
+test "chat gap: page reads given up and cancelled leave no task, timer or row behind, before any late answer" {
+  let seen : Array[String] = []
+  let held : Array[(effect::Exit[HttpReply]) -> Unit] = []
+  let cut = [0]
+  let (rt, sim_db, core, station) = cgl_core_over(cgl_hearing(seen, held, cut))
+  let _ = rt.run_ready()
+  let _ = ops_frames(core)
+  let (tasks0, _, timers0, roots0, _, _) = rt.holding()
+  // newer and latest each given up past JSON_IDLE_MS, again and again; one more cancelled each round
+  for round in 0..<3 {
+    let id = 10 + round * 3
+    cgl_must(cw_call(core, id, "chat.newer", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "newer read")
+    cgl_must(cw_call(core, id + 1, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read")
+    let _ = rt.run_ready()
+    rt.advance(JSON_IDLE_MS + 1000)
+    let _ = rt.run_ready()
+    let frames = ops_frames(core)
+    cgl_must(err_code(frame_of(frames, id)) == "timeout" && err_code(frame_of(frames, id + 1)) == "timeout", "both given up, round " + round.to_string())
+    cgl_must(cw_call(core, id + 2, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read to cancel")
+    let _ = rt.run_ready()
+    let _ = core.handle_wire("{\"id\":" + (id + 2).to_string() + ",\"cancel\":true}")
+    let _ = rt.run_ready()
+    cgl_must(err_code(cgl_answer(core, id + 2)) == "cancelled", "cancelled")
+  }
+  // (no late answer yet: every request let go of as it was interrupted, as a mesh link hears it; a failed call's row
+  // shown its moment on `doing` first)
+  rt.advance(7000)
+  let _ = rt.run_ready()
+  cgl_must(cut[0] == seen.length() && seen.length() == 9, "every request let go of: " + cut[0].to_string() + " of " + seen.length().to_string())
+  let (tasks1, _, timers1, roots1, _, _) = rt.holding()
+  cgl_must(tasks1 == tasks0 && timers1 == timers0 && roots1 == roots0, "no task, timer or root child left: " + tasks1.to_string() + "/" + timers1.to_string() + "/" + roots1.to_string() + " vs " + tasks0.to_string() + "/" + timers0.to_string() + "/" + roots0.to_string())
+  cgl_must(core.doing_calls.length() == 0 && !core.has_open_call(10L) && !core.has_open_call(19L), "no row on doing, nothing held open")
+  // (late answers to every read let go of: nothing written, nothing said, no task ended twice)
+  let before = sim_db.entry_count(station, 7)
+  for k in held {
+    k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: cw_entries(station, 7, 39, 40).to_bytes() }))
+  }
+  let _ = rt.run_ready()
+  cgl_must(sim_db.entry_count(station, 7) == before && ops_frames(core).length() == 0, "a late answer wrote and said nothing")
+  let (tasks2, _, timers2, roots2, _, _) = rt.holding()
+  cgl_must(tasks2 == tasks0 && timers2 == timers0 && roots2 == roots0, "after them too: " + tasks2.to_string() + "/" + timers2.to_string() + "/" + roots2.to_string())
+}
+
+test "chat gap: a page read on a transport that never hears it let go of answers at once, its deadlines gone" {
+  let (rt, sim_db, st, core, station) = cgl_gapped_core()
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  let _ = rt.run_ready()
+  let (_, _, timers0, _, _, _) = rt.holding()
+  cgl_must(cw_call(core, 1, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read")
+  let _ = rt.run_ready()
+  rt.advance(JSON_IDLE_MS + 1000)
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 1)) == "timeout", "given up")
+  rt.advance(7000)
+  let _ = rt.run_ready()
+  let (_, _, timers1, _, _, _) = rt.holding()
+  cgl_must(timers1 == timers0, "no deadline left")
+  // (what such a transport holds stays with it till it answers: then nothing written)
+  let before = sim_db.entry_count(station, 7)
+  st.answer(200, cw_entries(station, 7, 1, 40))
+  let _ = rt.run_ready()
+  cgl_must(sim_db.entry_count(station, 7) == before, "a late answer wrote nothing")
+}
+
+/// Reads over streams whose read gives its head, then `pieces`, then ends, all in the same turn; what it ended with.
+fn cgl_read_now(pieces : Array[Int], cap : ReadCap) -> (String, Int) {
+  let rt = effect::Runtime::new()
+  let out : Array[String] = []
+  let got = [0]
+  let streams = StationStreams::{
+    bulk_lanes: fn() -> Int { 1 },
+    read_k: fn(_m, _p, _h, _b, on_head, on_piece, k) -> Unit {
+      on_head(200, [])
+      for n in pieces {
+        on_piece(Bytes::new(n))
+      }
+      k(effect::Exit::Succeeded(()))
+    },
+    duplex_k: None,
+    screen_k: None,
+  }
+  let _ = rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    read_within_k(streams, "GET", "/x", [], Bytes::new(0), fn(_s, _h) { () }, fn(p : Bytes) -> Unit { got[0] = got[0] + p.length() }, fn(ex : effect::Exit[Unit]) -> Unit {
+      out.push(match ex {
+        effect::Exit::Succeeded(_) => "done"
+        effect::Exit::Failed(effect::EffectError::Custom(m)) => m
+        _ => "other"
+      })
+      fk(effect::Exit::Succeeded(()))
+    }, json=true, cap=cap)
+  })
+  let _ = rt.run_ready()
+  (out.join(","), got[0])
+}
+
+test "chat gap: a read past what it may hold ends too_long however its last piece comes, never its part as whole" {
+  cgl_must(cgl_read_now([5, 5], ReadCap::new(0, 10)) == ("done", 10), "within it")
+  let (said, got) = cgl_read_now([5, 6], ReadCap::new(0, 10))
+  cgl_must(said == TOO_LONG && got == 5, "past it with its end in the same turn: " + said + " " + got.to_string())
+  let (said1, got1) = cgl_read_now([11], ReadCap::new(0, 10))
+  cgl_must(said1 == TOO_LONG && got1 == 0, "one piece past it: " + said1)
+  // (on the wire: past `wire_most`, told by the streams, though its pieces fit)
+  let wire = ReadCap::new(8, 100)
+  wire.wire(5)
+  wire.wire(4)
+  let (said2, _) = cgl_read_now([1], wire)
+  cgl_must(said2 == TOO_LONG, "past its bound on the wire: " + said2)
+  // (a read that is let go of at once as it goes past it, its piece after dropped)
+  let rt = effect::Runtime::new()
+  let out : Array[String] = []
+  let cut = [0]
+  let got3 = [0]
+  let streams = StationStreams::{
+    bulk_lanes: fn() -> Int { 1 },
+    read_k: fn(_m, _p, _h, _b, on_head, on_piece, k) -> Unit {
+      on_head(200, [])
+      on_piece(Bytes::new(5))
+      on_piece(Bytes::new(6))
+      effect::never_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        cut[0] = cut[0] + 1
+        k(ex)
+      })
+    },
+    duplex_k: None,
+    screen_k: None,
+  }
+  let _ = rt.fork_quiet(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    read_within_k(streams, "GET", "/x", [], Bytes::new(0), fn(_s, _h) { () }, fn(p : Bytes) -> Unit { got3[0] = got3[0] + p.length() }, fn(ex : effect::Exit[Unit]) -> Unit {
+      out.push(match ex {
+        effect::Exit::Failed(effect::EffectError::Custom(m)) => m
+        _ => "other"
+      })
+      fk(effect::Exit::Succeeded(()))
+    }, json=true, cap=ReadCap::new(0, 10))
+  })
+  let _ = rt.run_ready()
+  cgl_must(out == [TOO_LONG] && cut[0] == 1 && got3[0] == 5, "let go of at once: " + out.join(",") + " cut " + cut[0].to_string())
+}
+
+test "chat gap: a page call let go of with its window, or overtaken by a jump, moves nothing" {
+  let (rt, _sim_db, st, core, station) = cgl_gapped_core()
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  // latest on its way, the window let go of (its last subscription gone): answered cancelled, its read let go of
+  cgl_must(cw_call(core, 1, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read")
+  let _ = rt.run_ready()
+  core.chat_page_let_go(station, 7)
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 1)) == "cancelled", "let go of with its window")
+  // opened again, latest on its way, then a jump (around 20, all held) asked after it wins
+  core.chat_page_moved(station, 7, 1, None)
+  let again = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(again, station, 7, 30, rt.now())
+  cgl_must(cw_call(core, 2, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read again")
+  let _ = rt.run_ready()
+  let around = cw_now(core, 3, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"seq\":20}")
+  cgl_must(around.contains("\"seq\":20"), "around 20 at once: " + around)
+  let (first, last) = core.chat_window_bounds(station, 7, 30)
+  st.next = st.held.length() - 1
+  st.answer(200, cw_entries(station, 7, 1, 40))
+  let _ = rt.run_ready()
+  cgl_must(ok_value(cgl_answer(core, 2)).is_some(), "the late latest answered")
+  let (first2, last2) = core.chat_window_bounds(station, 7, 30)
+  cgl_must(first2 == first && last2 == last, "the jump after it kept: " + first2.to_string())
+}
+
+test "chat gap: around a time not held reads its pages as one call; its cancel asks no page further and writes nothing" {
+  let (rt, sim_db, st, core, station) = cgl_gapped_core()
+  cgl_must(cw_call(core, 1, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"ts\":\"2026-01-01T00:00:00Z\"}").is_none(), "brought first")
+  let _ = rt.run_ready()
+  cgl_must(st.seen.length() == 1 && core.has_open_call(1L), "one page asked, held open: " + st.seen.join(","))
+  let _ = core.handle_wire("{\"id\":1,\"cancel\":true}")
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 1)) == "cancelled", "cancelled")
+  let before = sim_db.entry_count(station, 7)
+  st.answer(200, cw_entries(station, 7, 39, 39))
+  let _ = rt.run_ready()
+  cgl_must(sim_db.entry_count(station, 7) == before && st.seen.length() == 1, "nothing written, no page further")
+}
+
+test "chat gap: latest whose answer misses an entry fails and keeps the window and its gap" {
+  let (rt, _sim_db, st, core, station) = cgl_gapped_core()
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  cgl_must(cw_call(core, 1, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read")
+  let _ = rt.run_ready()
+  // (the station has not 39 either)
+  st.answer(200, cw_entries(station, 7, 1, 38))
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 1)) == "bad_response", "incomplete: " + err_code(cgl_answer(core, 1)))
+  let kept = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(kept, station, 7, 30, rt.now())
+  cgl_must(kept.first == Some(1) && kept.has_gap && kept.shown_last() == 38, "the window and its gap kept")
+  // (39 come to the station: read whole, at its end)
+  cgl_must(cw_call(core, 2, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read again")
+  let _ = rt.run_ready()
+  st.answer(200, cw_entries(station, 7, 1, 40))
+  let _ = rt.run_ready()
+  cgl_must(ok_value(cgl_answer(core, 2)).is_some(), "whole: answered")
+  let after = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(after, station, 7, 30, rt.now())
+  cgl_must(!after.has_gap && after.last.is_none() && after.shown_last() == 40, "at its end")
+}
+
+test "chat gap: an unread opening's range had in part asks the rest, and a failed catch-up read is asked again" {
+  // (a) the range answered without its last entry: what is missing asked again till it comes
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let ranges : Array[String] = []
+  let has_40 = [false]
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let summary = b6c2a_cor_thread_summary_json(7, 40, 38, 2)
+  let (tr, es) = cgl_station(ranges, [0], fn(n) { n != 40 || has_40[0] }, summary, 38, chunk)
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-part", st, tr, es=Some(es))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 200)
+  cgl_must(cgl_asked(ranges, "from=1&to=40") >= 1, "the unread range asked: " + ranges.join(","))
+  // (asked, not had: not asked the same again; 40 come to the station, the stream back: asked again)
+  let asked_40 = cgl_asked(ranges, "from=40&to=40")
+  cgl_pump(core, rt, 5000)
+  cgl_must(cgl_asked(ranges, "from=40&to=40") == asked_40, "not asked again and again: " + ranges.join(","))
+  has_40[0] = true
+  core.retry_open_chats_on_stream_open(st)
+  cgl_pump(core, rt, 5000)
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs, newer) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(39) && seqs.contains(40) && newer == "false", "the rest had: " + newer + " " + ranges.join(","))
+  match core.chat_open_sync.slots.get(cos_slot_key(st, 7)) {
+    Some(s) => cgl_must(s.pending_range.is_none(), "nothing left to ask")
+    None => cgl_must(false, "open")
+  }
+  core.stop()
+  cgl_pump(core, rt, 50)
+  // (b) a visited chat less than a page behind: its catch-up read fails, asked again after its backoff
+  let rt2 = effect::Runtime::new_at(None, 1700000100000L)
+  let afters : Array[String] = []
+  let fail_after = [1]
+  let summary2 = b6c2a_cor_thread_summary_json(7, 40, 40, 0)
+  let tr2 = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path.starts_with("/threads/7/entries") && path.contains("after=") {
+        afters.push(path)
+        if fail_after[0] > 0 {
+          fail_after[0] -= 1
+          k(effect::Exit::Succeeded(HttpReply::{ status: 503, headers: [], body: "{}".to_bytes() }))
+          return
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(b6c2a_cor_entries_range_body(7, 31, 40, 40)).to_bytes() }))
+        return
+      }
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path == "/threads?archived=0" {
+        // (held: the chat's own reads alone)
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { on_chunk(": ok\n\n".to_bytes()) },
+  }
+  let (core2, db2, emitted2) = b6c2a_cor_setup_core(rt2, "cgl-after", st, tr2)
+  b6c2a_cor_seed_entries(db2, st, 7, 1, 30)
+  let _ = core2.events.put_threads_listed([summary2])
+  core2.start()
+  cgl_pump(core2, rt2, 50)
+  emitted2.push(b6c2a_cor_sub_chat(core2, 1, st, 7))
+  cgl_pump(core2, rt2, 50)
+  cgl_must(afters.length() >= 1, "caught up after what is held: " + afters.join(","))
+  cgl_pump(core2, rt2, 5000)
+  let view2 = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs2, newer2) = cgl_shown(view2, emitted2)
+  cgl_must(afters.length() >= 2 && seqs2.contains(40), "asked again after its backoff: " + newer2 + " " + afters.join(","))
+  core2.stop()
+  cgl_pump(core2, rt2, 50)
+}
+
+test "chat gap: an older read that failed is asked again after its backoff though the window moved meanwhile" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  core.set_online(true)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 140, 200)
+  core.chat_page_moved(station, 7, 150, Some(170))
+  cgl_must(cw_call(core, 1, "chat.older", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "older read")
+  let _ = rt.run_ready()
+  st.answer(503, "{}")
+  let _ = rt.run_ready()
+  let p = core.open_chat_page(station, 7, false)
+  cgl_must(p.older is ChatOlder::Failed(_), "failed")
+  // (a jump meanwhile, held: the window moved, its page before asked for anew)
+  let latest = cw_now(core, 2, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}")
+  cgl_must(latest.contains("\"ok\":null"), "latest at once: " + latest)
+  cgl_must(p.older is ChatOlder::Ready(0), "the page before asked for anew as it moved")
+  rt.advance(60000)
+  let _ = rt.run_ready()
+  let seen = st.seen.length()
+  cgl_must(cw_call(core, 3, "chat.older", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "older read again")
+  let _ = rt.run_ready()
+  cgl_must(st.seen.length() == seen + 1, "asked of the station again: " + st.seen.join(","))
+}
+
+test "chat gap: a jump asked after a page after wins whichever answers first; of two jumps the later wins" {
+  for latest_first in [false, true] {
+    let rt = effect::Runtime::new()
+    let sim_db = SimAccountDb::new(rt)
+    let st = HeldStation::new()
+    let core = ops_core(rt, sim_db, st)
+    core.set_online(true)
+    let station = OPS_WS + "/st1"
+    cw_seed(sim_db, station, 7, 1, 38)
+    sim_db.put_entry_row(station, 7, 200, "{\"thread\":7,\"n\":200,\"kind\":\"message\",\"text\":\"m200\"}")
+    core.chat_page_moved(station, 7, 1, Some(38))
+    cgl_must(cw_call(core, 1, "chat.newer", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "newer read")
+    cgl_must(cw_call(core, 2, "chat.latest", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "latest read")
+    let _ = rt.run_ready()
+    cgl_must(st.seen.length() == 2, "both asked: " + st.seen.join(","))
+    let newer_reply = cw_entries(station, 7, 39, 88)
+    let latest_reply = cw_entries(station, 7, 151, 200)
+    if latest_first {
+      st.next = 1
+      st.answer(200, latest_reply)
+      let _ = rt.run_ready()
+      st.next = 0
+      st.answer(200, newer_reply)
+    } else {
+      st.answer(200, newer_reply)
+      let _ = rt.run_ready()
+      st.answer(200, latest_reply)
+    }
+    let _ = rt.run_ready()
+    let (first, last) = core.chat_window_bounds(station, 7, 30)
+    cgl_must(first == 151 && last.is_none(), "at the latest page, latest first " + latest_first.to_string() + ": " + first.to_string())
+  }
+  // two arounds on their way: the later wins whichever answers first
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  core.set_online(true)
+  let station = OPS_WS + "/st1"
+  sim_db.put_entry_row(station, 7, 300, "{\"thread\":7,\"n\":300,\"kind\":\"message\",\"text\":\"m300\"}")
+  core.chat_page_moved(station, 7, 300, None)
+  cgl_must(cw_call(core, 1, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"seq\":20}").is_none(), "around 20 read")
+  cgl_must(cw_call(core, 2, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"seq\":120}").is_none(), "around 120 read")
+  let _ = rt.run_ready()
+  st.next = 1
+  st.answer(200, cw_entries(station, 7, 70, 169))
+  let _ = rt.run_ready()
+  st.next = 0
+  st.answer(200, cw_entries(station, 7, 1, 69))
+  let _ = rt.run_ready()
+  let (first, last) = core.chat_window_bounds(station, 7, 30)
+  cgl_must(first <= 120 && last.unwrap_or(0) >= 120, "about 120, the later: " + first.to_string())
+  match ok_value(cgl_answer(core, 1)) {
+    Some(v) => cgl_must(base_codec::json_stringify(v) == "{\"seq\":null}", "the earlier moved nothing: " + base_codec::json_stringify(v))
+    None => cgl_must(false, "the earlier answered")
+  }
+}
+
+test "chat gap: around a time not held, its window let go of mid-way: let go of at once, the window opened after untouched" {
+  let (rt, sim_db, st, core, station) = cgl_gapped_core()
+  let _ = core.open_chat_page(station, 7, false)
+  cgl_must(cw_call(core, 1, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"ts\":\"2026-01-01T00:00:00Z\"}").is_none(), "brought first")
+  let _ = rt.run_ready()
+  core.chat_page_let_go(station, 7)
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 1)) == "cancelled", "let go of with its window")
+  core.chat_page_moved(station, 7, 1, None)
+  let (first, last) = core.chat_window_bounds(station, 7, 30)
+  let before = sim_db.entry_count(station, 7)
+  st.answer(200, cw_entries(station, 7, 39, 39))
+  let _ = rt.run_ready()
+  let (first2, last2) = core.chat_window_bounds(station, 7, 30)
+  cgl_must(sim_db.entry_count(station, 7) == before && first2 == first && last2 == last && st.seen.length() == 1, "nothing written or moved")
+}
+
+test "chat gap: newer does not ask what the chat's own gap read asks already, nor again what the station had not" {
+  let (rt, _sim_db, st, core, station) = cgl_gapped_core()
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  let slot = core.chat_open_slot_for(station, 7)
+  slot.range_in_flight = Some((39, 40, 99L))
+  let on_way = cw_now(core, 1, "chat.newer", "{\"station\":\"" + station + "\",\"thread\":7}")
+  cgl_must(on_way.contains("\"more\":true") && st.seen.length() == 0, "on its way already: " + on_way)
+  slot.range_in_flight = None
+  slot.gap_tried = Some((39, 40, 40, core.station_stream_no(station)))
+  let had_not = cw_now(core, 2, "chat.newer", "{\"station\":\"" + station + "\",\"thread\":7}")
+  cgl_must(had_not.contains("bad_response") && st.seen.length() == 0, "answered without it before: " + had_not)
+  // (asked itself and answered without 39: not asked again)
+  slot.gap_tried = None
+  cgl_must(cw_call(core, 3, "chat.newer", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "newer read")
+  let _ = rt.run_ready()
+  st.answer(200, cw_entries(station, 7, 40, 40))
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 3)) == "bad_response", "incomplete")
+  cgl_must(cw_now(core, 4, "chat.newer", "{\"station\":\"" + station + "\",\"thread\":7}").contains("bad_response") && st.seen.length() == 1, "not asked of the station again")
+}
+
+test "chat gap: a window past a wide gap reads what it shows, not what is held past the gap" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 1, 38)
+  cw_seed(sim_db, station, 7, 5001, 6200)
+  core.chat_page_moved(station, 7, 1, None)
+  let page = core.open_chat_page(station, 7, false)
+  match core.page_entries(page, station, 7, 30, rt.now()) {
+    sql::SqlResult::Ok(raw) => cgl_must(raw.length() == 38, "38 shown: " + raw.length().to_string())
+    sql::SqlResult::Err(_) => cgl_must(false, "read")
+  }
+  cgl_must(page.has_gap && page.shown_last() == 38, "its gap known, past it unread")
+  // (a window held unbroken past a chunk read on to its end)
+  match store::chat_entry_range(core.md_store_for(station), 7, 5001, 2147483647) {
+    sql::SqlResult::Ok((raw, gap)) => cgl_must(raw.length() == 1200 && !gap, "unbroken past a chunk: " + raw.length().to_string())
+    sql::SqlResult::Err(_) => cgl_must(false, "read")
+  }
+}
+
+test "chat gap: a catch-up read answered with part or none of what is after it asks the rest, not again till the stream opens" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let afters : Array[String] = []
+  let top = [38]
+  let summary = b6c2a_cor_thread_summary_json(7, 40, 40, 0)
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path.starts_with("/threads/7/entries") && path.contains("after=") {
+        afters.push(path)
+        let i = path.index_of("after=")
+        let rest = path.slice(i + 6, path.length())
+        let amp = rest.index_of("&")
+        let after = match base_codec::parse_int64_str(if amp >= 0 { rest.slice(0, amp) } else { rest }) { Some(v) => v.to_int(); None => 0 }
+        let body = if top[0] > after { b6c2a_cor_entries_range_body(7, after + 1, top[0], 40) } else { base_codec::json_obj([("entries", base_codec::json_arr([])), ("last", base_codec::json_int(40))]) }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(body).to_bytes() }))
+        return
+      }
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path == "/threads?archived=0" {
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { on_chunk(": ok\n\n".to_bytes()) },
+  }
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-after-part", st, tr)
+  b6c2a_cor_seed_entries(db, st, 7, 1, 30)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 50)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 3000)
+  // (none past 38 had: the rest not asked again and again)
+  let asked = afters.length()
+  cgl_must(asked >= 2 && afters.contains("/threads/7/entries?after=38&limit=50"), "the rest asked after 38: " + afters.join(","))
+  cgl_pump(core, rt, 5000)
+  cgl_must(afters.length() == asked, "not asked again and again: " + afters.join(","))
+  // (39 and 40 come to the station, the stream back: asked and had)
+  top[0] = 40
+  core.retry_open_chats_on_stream_open(st)
+  cgl_pump(core, rt, 3000)
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs, _) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(40), "had at last: " + afters.join(","))
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+test "chat gap: a cold open whose fallback entries read hangs gives up past JSON_IDLE_MS and opens on the next" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let entries_asked = [0]
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path == "/threads/7" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(b6c2a_cor_thread_summary_json(7, 3, 3, 0)).to_bytes() }))
+        return
+      }
+      if path.starts_with("/threads/7/entries") {
+        entries_asked[0] += 1
+        // (the first one never answered, nor hears it let go of)
+        if entries_asked[0] == 1 {
+          return
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(b6c2a_cor_entries_range_body(7, 1, 3, 3)).to_bytes() }))
+        return
+      }
+      if path == "/threads?archived=0" {
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { on_chunk(": ok\n\n".to_bytes()) },
+  }
+  let (core, _db, emitted) = b6c2a_cor_setup_core(rt, "cgl-cold", st, tr)
+  core.start()
+  cgl_pump(core, rt, 50)
+  let first = b6c2a_cor_sub_chat(core, 1, st, 7)
+  cgl_must(first.contains("\"waiting\":true"), "waits on its first read: " + first)
+  emitted.push(first)
+  cgl_pump(core, rt, 1000)
+  cgl_must(entries_asked[0] == 1, "its entries asked: " + entries_asked[0].to_string())
+  cgl_pump(core, rt, JSON_IDLE_MS + 10000)
+  cgl_must(entries_asked[0] >= 2, "given up and asked again: " + entries_asked[0].to_string())
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs, _) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(3), "opened on what came")
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+test "chat gap: an around of a time found after a jump asked meanwhile moves nothing" {
+  let (rt, sim_db, st, core, station) = cgl_gapped_core()
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 30, rt.now())
+  cgl_must(cw_call(core, 1, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"ts\":\"T39\"}").is_none(), "its time looked for")
+  let _ = rt.run_ready()
+  // (a jump meanwhile, found in what shows: about 20)
+  cgl_must(cw_now(core, 2, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"seq\":20}").contains("\"seq\":20"), "about 20 at once")
+  let (first, last) = core.chat_window_bounds(station, 7, 30)
+  st.answer(200, "{\"last\":40,\"entries\":[{\"thread\":7,\"n\":39,\"kind\":\"message\",\"text\":\"m39\",\"ts\":\"T39\"}]}")
+  let _ = rt.run_ready()
+  cgl_must(sim_db.entry_count(station, 7) == 40, "its time found")
+  match ok_value(cgl_answer(core, 1)) {
+    Some(v) => cgl_must(base_codec::json_stringify(v) == "{\"seq\":null}", "overtaken: " + base_codec::json_stringify(v))
+    None => cgl_must(false, "answered")
+  }
+  let (first2, last2) = core.chat_window_bounds(station, 7, 30)
+  cgl_must(first2 == first && last2 == last, "the jump after it kept")
+}
+
+test "chat gap: an older read let go of after another began never puts that one's reading back" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  core.set_online(true)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 140, 200)
+  core.chat_page_moved(station, 7, 150, Some(170))
+  cgl_must(cw_call(core, 1, "chat.older", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "A")
+  let _ = rt.run_ready()
+  core.chat_page_moved(station, 7, 160, Some(180))
+  cgl_must(cw_call(core, 2, "chat.older", "{\"station\":\"" + station + "\",\"thread\":7}").is_none(), "B")
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":1,\"cancel\":true}")
+  let _ = rt.run_ready()
+  let p = core.open_chat_page(station, 7, false)
+  cgl_must(p.older is ChatOlder::Reading, "B still reading")
+  let seen = st.seen.length()
+  cgl_must(cw_call(core, 3, "chat.older", "{\"station\":\"" + station + "\",\"thread\":7}").is_some(), "C answered at once")
+  cgl_must(st.seen.length() == seen, "C asked nothing")
+}
+
+test "chat gap: an entry range bounded below the chat's end knows a held entry past its gap within it alone" {
+  let rt = effect::Runtime::new()
+  let sim_db = SimAccountDb::new(rt)
+  let st = HeldStation::new()
+  let core = ops_core(rt, sim_db, st)
+  let station = OPS_WS + "/st1"
+  cw_seed(sim_db, station, 7, 1, 2)
+  cw_seed(sim_db, station, 7, 600, 600)
+  cw_seed(sim_db, station, 7, 900, 900)
+  match store::chat_entry_range(core.md_store_for(station), 7, 1, 800) {
+    sql::SqlResult::Ok((raw, gap)) => cgl_must(raw.length() == 2 && gap, "600 within it")
+    sql::SqlResult::Err(_) => cgl_must(false, "read")
+  }
+  let st2 = OPS_WS + "/st2"
+  cw_seed(sim_db, st2, 7, 1, 2)
+  cw_seed(sim_db, st2, 7, 900, 900)
+  match store::chat_entry_range(core.md_store_for(st2), 7, 1, 800) {
+    sql::SqlResult::Ok((raw, gap)) => cgl_must(raw.length() == 2 && !gap, "900 past it")
+    sql::SqlResult::Err(_) => cgl_must(false, "read")
+  }
+}
+
+test "chat gap: around an entry after a gap is found there; an answer not read is said, the entry not had is none" {
+  let (rt, _sim_db, st, core, station) = cgl_gapped_core()
+  cgl_must(cw_call(core, 1, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"seq\":40}").is_none(), "about 40 read")
+  let _ = rt.run_ready()
+  st.answer(200, "not json")
+  let _ = rt.run_ready()
+  cgl_must(err_code(cgl_answer(core, 1)) == "bad_response", "an answer not read said: " + err_code(cgl_answer(core, 1)))
+  cgl_must(cw_call(core, 2, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"seq\":40}").is_none(), "about 40 again")
+  let _ = rt.run_ready()
+  st.answer(200, cw_entries(station, 7, 40, 40))
+  let _ = rt.run_ready()
+  match ok_value(cgl_answer(core, 2)) {
+    Some(v) => cgl_must(base_codec::json_stringify(v) == "{\"seq\":40}", "40 found: " + base_codec::json_stringify(v))
+    None => cgl_must(false, "answered")
+  }
+  let (first, last) = core.chat_window_bounds(station, 7, 30)
+  cgl_must(first == 40 && last.is_none(), "about it: " + first.to_string())
+  cgl_must(cw_call(core, 3, "chat.around", "{\"station\":\"" + station + "\",\"thread\":7,\"seq\":39}").is_none(), "about 39 read")
+  let _ = rt.run_ready()
+  st.answer(200, cw_entries(station, 7, 40, 40))
+  let _ = rt.run_ready()
+  match ok_value(cgl_answer(core, 3)) {
+    Some(v) => cgl_must(base_codec::json_stringify(v) == "{\"seq\":null}", "39 not had: " + base_codec::json_stringify(v))
+    None => cgl_must(false, "answered")
+  }
+}
+
+test "chat gap: a gap read on the stream before is let go of as the stream opens again, its late empty answer writes nothing" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let held : Array[(effect::Exit[HttpReply]) -> Unit] = []
+  let ranges : Array[String] = []
+  let summary = b6c2a_cor_thread_summary_json(7, 38, 38, 0)
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let (inner, es) = cgl_station(ranges, [0], fn(_n) { true }, summary, 38, chunk)
+  let tr = StationTransport::{
+    request_k: fn(m, path, h, b, k) -> Unit {
+      // (the first gap read held: the stream before)
+      if path.contains("from=39&to=40") && held.length() == 0 {
+        ranges.push(path)
+        held.push(k)
+        return
+      }
+      (inner.request_k)(m, path, h, b, k)
+    },
+    stream_k: inner.stream_k,
+  }
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-reopen", st, tr, es=Some(es))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 100)
+  match chunk[0] {
+    Some(cb) => cb(("id: ev-9\nevent: thread\ndata: {\"workspace\":\"ws\",\"id\":7,\"entries\":[" + base_codec::json_stringify(b6c2a_cor_entry_json(7, 40, "msg-40")) + "]}\n\n").to_bytes())
+    None => cgl_must(false, "stream open")
+  }
+  cgl_pump(core, rt, 300)
+  cgl_must(held.length() == 1, "the gap read on its way: " + ranges.join(","))
+  core.retry_open_chats_on_stream_open(st)
+  cgl_pump(core, rt, 500)
+  cgl_must(cgl_asked(ranges, "from=39&to=40") == 2, "asked again on the stream opened again: " + ranges.join(","))
+  // (the one before answers late, empty)
+  held[0](effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"last\":40,\"entries\":[]}".to_bytes() }))
+  cgl_pump(core, rt, 500)
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs, newer) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(39) && newer == "false", "had on the new one: " + newer)
+  match core.chat_open_sync.slots.get(cos_slot_key(st, 7)) {
+    Some(s) => cgl_must(s.gap_tried.is_none(), "the late empty answer kept no word of it")
+    None => cgl_must(false, "open")
+  }
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+/// A station whose thread 7 runs to `top`: its first read whose path has `hold` held (answered none once let go of),
+/// every other answered with what it asks; `/threads` held so the chat's own reads alone go.
+fn cgl_held_once(top : Int, hold : String, held : Array[(effect::Exit[HttpReply]) -> Unit], asked : Array[String]) -> StationTransport {
+  StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path.starts_with("/threads/7/entries") {
+        asked.push(path)
+        if path.contains(hold) && held.length() == 0 {
+          held.push(k)
+          return
+        }
+        let i = path.index_of("?")
+        let q = path.slice(i + 1, path.length())
+        let mut from = 1
+        let mut to = top
+        for part in q.split("&") {
+          if part.starts_with("from=") {
+            from = match base_codec::parse_int64_str(part.slice(5, part.length())) { Some(v) => v.to_int(); None => 1 }
+          } else if part.starts_with("to=") {
+            to = match base_codec::parse_int64_str(part.slice(3, part.length())) { Some(v) => v.to_int(); None => top }
+          } else if part.starts_with("after=") {
+            from = match base_codec::parse_int64_str(part.slice(6, part.length())) { Some(v) => v.to_int() + 1; None => 1 }
+          }
+        }
+        let body = if from <= to { b6c2a_cor_entries_range_body(7, from, if to > top { top } else { to }, top) } else { base_codec::json_obj([("entries", base_codec::json_arr([])), ("last", base_codec::json_int(top))]) }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(body).to_bytes() }))
+        return
+      }
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path == "/threads?archived=0" {
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, on_chunk, _k) -> Unit { on_chunk(": ok\n\n".to_bytes()) },
+  }
+}
+
+test "chat gap: a catch-up read of the stream before let go of as it opens again is asked again, its late empty answer nothing" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let held : Array[(effect::Exit[HttpReply]) -> Unit] = []
+  let asked : Array[String] = []
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-after-reopen", st, cgl_held_once(40, "after=38", held, asked))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(7, 40, 40, 0)])
+  core.start()
+  cgl_pump(core, rt, 50)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 100)
+  cgl_must(held.length() == 1, "after 38 on its way: " + asked.join(","))
+  core.retry_open_chats_on_stream_open(st)
+  cgl_pump(core, rt, 500)
+  cgl_must(cgl_asked(asked, "after=38") == 2, "asked again on the stream opened again: " + asked.join(","))
+  held[0](effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"last\":40,\"entries\":[]}".to_bytes() }))
+  cgl_pump(core, rt, 500)
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs, _) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(39) && seqs.contains(40) && cgl_asked(asked, "after=38") == 2, "had: " + asked.join(","))
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+test "chat gap: a latest page read of the stream before, the chat not open yet, is asked again as it opens again" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let held : Array[(effect::Exit[HttpReply]) -> Unit] = []
+  let asked : Array[String] = []
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-range-reopen", st, cgl_held_once(200, "from=151&to=200", held, asked))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(7, 200, 200, 0)])
+  core.start()
+  cgl_pump(core, rt, 50)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 100)
+  cgl_must(held.length() == 1, "its latest page on its way: " + asked.join(","))
+  core.retry_open_chats_on_stream_open(st)
+  cgl_pump(core, rt, 500)
+  cgl_must(cgl_asked(asked, "from=151&to=200") == 2, "asked again: " + asked.join(","))
+  held[0](effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"last\":200,\"entries\":[]}".to_bytes() }))
+  cgl_pump(core, rt, 500)
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs, _) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(151) && seqs.contains(200), "open on its latest page")
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+/// The station's `/events` stream: each one opened answers at once and stays open (its sender kept in `chunk`).
+fn cgl_events(chunk : Array[Option[(Bytes) -> Unit]], opened : Array[Int]) -> StationEventStream {
+  StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path, _h, on_headers, on_chunk, _k) -> Unit {
+      opened[0] = opened[0] + 1
+      on_headers(if path.contains("since=") { [("stillfail-resumed", "1")] } else { [] })
+      chunk[0] = Some(on_chunk)
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+}
+
+test "chat gap: a gap answered without on the stream before is asked again as a stream takes over seamlessly" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let ranges : Array[String] = []
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let has_39 = [false]
+  let summary = b6c2a_cor_thread_summary_json(7, 38, 38, 0)
+  let (tr, es) = cgl_station(ranges, [0], fn(n) { has_39[0] || n != 39 }, summary, 38, chunk)
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-handover", st, tr, es=Some(es))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 100)
+  // (40 told on the stream, 39 missed; the station answers its read without 39: not asked again on this stream)
+  match chunk[0] {
+    Some(cb) => cb(("id: ev-9\nevent: thread\ndata: {\"workspace\":\"ws\",\"id\":7,\"entries\":[" + base_codec::json_stringify(b6c2a_cor_entry_json(7, 40, "msg-40")) + "]}\n\n").to_bytes())
+    None => cgl_must(false, "stream open")
+  }
+  cgl_pump(core, rt, 500)
+  cgl_must(cgl_asked(ranges, "from=39&to=40") == 1, "the gap asked by itself: " + ranges.join(","))
+  core.refresh_open_chat_subs(st, 7)
+  cgl_pump(core, rt, 2000)
+  cgl_must(cgl_asked(ranges, "from=39&to=40") == 1, "not asked again on the same stream: " + ranges.join(","))
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (_, newer0) = cgl_shown(view, emitted)
+  cgl_must(newer0 == "true", "still short of 40")
+  // (39 at the station now, nothing said of it; a stream takes over from this one seamlessly, no link state said)
+  has_39[0] = true
+  let no = core.station_stream_no(st)
+  core.events.set_wants_host(rt, true)
+  cgl_pump(core, rt, 10)
+  match chunk[0] {
+    Some(cb) => cb("event: made\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  cgl_pump(core, rt, 1000)
+  cgl_must(core.station_stream_no(st) > no, "a stream took over")
+  cgl_must(cgl_asked(ranges, "from=39&to=40") == 2, "asked again on the stream that took over: " + ranges.join(","))
+  let (seqs, newer) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(39) && seqs.contains(40) && newer == "false", "mended: " + newer)
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+test "chat gap: a page after answered empty late from the stream before blocks nothing on this one" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let held : Array[(effect::Exit[HttpReply]) -> Unit] = []
+  let asked : Array[String] = []
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let opened = [0]
+  let (core, db, _emitted) = b6c2a_cor_setup_core(rt, "cgl-newer-late", st, cgl_held_once(300, "from=151&to=200", held, asked), es=Some(cgl_events(chunk, opened)))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 150)
+  b6c2a_cor_seed_entries(db, st, 7, 300, 300)
+  let _ = core.events.put_threads_listed([b6c2a_cor_thread_summary_json(7, 300, 300, 0)])
+  core.start()
+  cgl_pump(core, rt, 100)
+  match chunk[0] {
+    Some(cb) => cb("id: ev-1\nevent: workload\ndata: {}\n\n".to_bytes())
+    None => cgl_must(false, "stream open")
+  }
+  cgl_pump(core, rt, 50)
+  let _ = b6c2a_cor_sub_chat(core, 1, st, 7)
+  cgl_pump(core, rt, 200)
+  core.chat_page_moved(st, 7, 51, Some(150))
+  cgl_pump(core, rt, 50)
+  cgl_must(b6c2a_cor_call(core, 2, "chat.newer", "{\"station\":\"" + st + "\",\"thread\":7}"), "newer read")
+  cgl_pump(core, rt, 50)
+  cgl_must(held.length() == 1, "151..200 on its way: " + asked.join(","))
+  // (a stream takes over; then the read of the one before answers empty)
+  let no = core.station_stream_no(st)
+  let opens = opened[0]
+  core.events.set_wants_host(rt, true)
+  cgl_pump(core, rt, 200)
+  match chunk[0] {
+    Some(cb) => cb("event: made\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  cgl_pump(core, rt, 300)
+  cgl_must(core.station_stream_no(st) > no && opened[0] > opens, "a stream took over")
+  held[0](effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"last\":300,\"entries\":[]}".to_bytes() }))
+  cgl_pump(core, rt, 300)
+  match core.chat_open_sync.slots.get(cos_slot_key(st, 7)) {
+    Some(s) => cgl_must(s.gap_tried.is_none(), "nothing kept of what the stream before answered")
+    None => ()
+  }
+  // (asked again: read of the station, the window on to 200)
+  let n = cgl_asked(asked, "from=151&to=200")
+  cgl_must(b6c2a_cor_call(core, 3, "chat.newer", "{\"station\":\"" + st + "\",\"thread\":7}"), "newer read again")
+  cgl_pump(core, rt, 300)
+  cgl_must(cgl_asked(asked, "from=151&to=200") == n + 1, "asked of the station again: " + asked.join(","))
+  let (_, last) = core.chat_window_bounds(st, 7, 30)
+  cgl_must(last == Some(200), "on to 200: " + last.unwrap_or(0).to_string())
+  core.stop()
+  cgl_pump(core, rt, 50)
+}
+
+/// A call asked of `core` answered later (true) or at once (false).
+fn b6c2a_cor_call(core : ClientCore, id : Int, call : String, params : String) -> Bool {
+  core.handle_wire("{\"id\":" + id.to_string() + ",\"call\":\"" + call + "\",\"params\":" + params + "}").is_none()
+}
+
+test "chat gap: a latest page answered without on a chat not open yet is asked once a stream, again as a stream takes over seamlessly" {
+  let rt = effect::Runtime::new_at(None, 1700000100000L)
+  let st = "ws/s1"
+  let ranges : Array[String] = []
+  let chunk : Array[Option[(Bytes) -> Unit]] = [None]
+  let has = [false]
+  let summary = b6c2a_cor_thread_summary_json(7, 200, 200, 0)
+  let (tr, es) = cgl_station(ranges, [0], fn(n) { n <= 38 || has[0] }, summary, 200, chunk, top=200)
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "cgl-handover-unopened", st, tr, es=Some(es))
+  b6c2a_cor_seed_entries(db, st, 7, 1, 38)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  match chunk[0] {
+    Some(cb) => cb("id: ev-1\nevent: made\ndata: {}\n\n".to_bytes())
+    None => cgl_must(false, "stream open")
+  }
+  cgl_pump(core, rt, 50)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 300)
+  cgl_must(cgl_asked(ranges, "from=151&to=200") == 1, "its latest page asked: " + ranges.join(","))
+  // (answered without any of it: asked no more on this stream, however the chat is read again)
+  core.refresh_open_chat_subs(st, 7)
+  cgl_pump(core, rt, 2000)
+  cgl_must(cgl_asked(ranges, "from=151&to=200") == 1, "not asked again on the same stream: " + ranges.join(","))
+  // (the station has it now, nothing said of it; a stream takes over from this one seamlessly)
+  has[0] = true
+  let no = core.station_stream_no(st)
+  core.events.set_wants_host(rt, true)
+  cgl_pump(core, rt, 10)
+  match chunk[0] {
+    Some(cb) => cb("event: made\ndata: {}\n\n".to_bytes())
+    None => ()
+  }
+  cgl_pump(core, rt, 1000)
+  cgl_must(core.station_stream_no(st) > no, "a stream took over")
+  cgl_must(cgl_asked(ranges, "from=151&to=200") == 2, "asked once again on the stream that took over: " + ranges.join(","))
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (seqs, _) = cgl_shown(view, emitted)
+  cgl_must(seqs.contains(151) && seqs.contains(200), "open on its latest page: " + seqs.length().to_string())
+  core.stop()
+  cgl_pump(core, rt, 50)
+}

@@ -38,7 +38,7 @@ test("blackbox HTTP: concurrent GET /overview isolates roles & workspaces and in
   const bound = () => addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
 
   const station = await launch(a.data, a.app, env);
-  const eps = [await bound(), await bound(), await bound()];
+  const eps = [await bound(), await bound(), await bound(), await bound(), await bound()];
   try {
     const port = await given("mesh listening", () => station.meshPort(), station.err);
     await given("online", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
@@ -46,7 +46,9 @@ test("blackbox HTTP: concurrent GET /overview isolates roles & workspaces and in
     const w1Owner = await openAdminConn(eps[0]!, a.id, at, signMemberJwt("w1", eps[0]!.id(), "owner", { sub: "u-o1", email: "o1@example.com" }));
     const w1Member = await openAdminConn(eps[1]!, a.id, at, signMemberJwt("w1", eps[1]!.id(), "member", { sub: "u-m1", email: "m1@example.com" }));
     const w2Owner = await openAdminConn(eps[2]!, a.id, at, signMemberJwt("w2", eps[2]!.id(), "owner", { sub: "u-o2", email: "o2@example.com" }));
-    assert.ok(w1Owner.helloReply.ok && w1Member.helloReply.ok && w2Owner.helloReply.ok);
+    const w1Viewer = await openAdminConn(eps[3]!, a.id, at, signMemberJwt("w1", eps[3]!.id(), "viewer", { sub: "u-v1", email: "v1@example.com" }));
+    const w2Admin = await openAdminConn(eps[4]!, a.id, at, signMemberJwt("w2", eps[4]!.id(), "admin", { sub: "u-a2", email: "a2@example.com" }));
+    assert.ok(w1Owner.helloReply.ok && w1Member.helloReply.ok && w2Owner.helloReply.ok && w1Viewer.helloReply.ok && w2Admin.helloReply.ok);
 
     const ask = async (c: typeof w1Owner, method: string, path: string, body?: unknown) => {
       const bytes = body === undefined ? undefined : Buffer.from(typeof body === "string" ? body : JSON.stringify(body));
@@ -117,6 +119,25 @@ test("blackbox HTTP: concurrent GET /overview isolates roles & workspaces and in
     assert.equal(burst[4]!.json?.automaticDecisions?.canEdit, false);
     assert.equal(burst[5]!.status, 200);
     assert.notEqual(burst[5]!.json?.automaticDecisions?.policy?.text, "Dedup coalescing rule", "w2 must not receive w1 policy");
+
+    // 4. Members are kept apart from managers, workspaces from each other, the home workspace from a joined one: asked
+    //    at once, a member and a read-only one are given no policy and may edit nothing; a joined workspace's admin is
+    //    given its own workspace's; a member asking after the managers' view was kept is still not given it.
+    const [o, m, r, w2a] = await Promise.all([
+      ask(w1Owner, "GET", "/overview"), ask(w1Member, "GET", "/overview"), ask(w1Viewer, "GET", "/overview"), ask(w2Admin, "GET", "/overview"),
+    ]);
+    assert.equal(o.json?.automaticDecisions?.policy?.text, "Dedup coalescing rule", o.text);
+    for (const v of [m, r]) {
+      assert.equal(v.status, 200, v.text);
+      assert.equal(v.json?.automaticDecisions?.policy, undefined, "a member is not given the policy");
+      assert.equal(v.json?.automaticDecisions?.canEditPolicy, undefined);
+      assert.equal(v.json?.automaticDecisions?.canEdit, false);
+    }
+    assert.equal(w2a.json?.mesh?.workspaceId, "w2");
+    assert.notEqual(w2a.json?.automaticDecisions?.policy?.text, "Dedup coalescing rule", "a joined workspace's admin reads its own policy");
+    assert.equal(w2a.json?.automaticDecisions?.canEdit, true);
+    const again = await ask(w1Member, "GET", "/overview");
+    assert.equal(again.json?.automaticDecisions?.policy, undefined);
   } finally {
     await Promise.all(eps.map((e) => e.close()));
     await station.stop();

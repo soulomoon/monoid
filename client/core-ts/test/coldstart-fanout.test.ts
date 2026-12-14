@@ -147,7 +147,7 @@ test("Home's long jobs shown, a stream opening reads its station's screens and t
   }
 });
 
-for (const [list, path] of [["shared", "/admin/api/chats?shared=1"], ["marks", "/admin/api/chats?marks=1&own=1"], ["threads", "/admin/api/threads"]] as const) {
+for (const [list, path] of [["shared", "/admin/api/chats?shared=1"], ["marks", "/admin/api/chats?marks=1&own=1"], ["threads", "/admin/api/threads?archived=0"]] as const) {
   test(`a reading whose ${list} failed once in passing writes where the device is down once the read tried again brings it`, async () => {
     let failed = 0;
     const s = await started(base(), 0, undefined, (f) => {

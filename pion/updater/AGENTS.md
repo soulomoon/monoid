@@ -12,7 +12,7 @@ Standalone Pion workspace (`pion.toml`) for the unified, crash-safe desktop and 
   - `verify-manifest` (desktop `stillfail-desktop-{mac,win,linux}` and station `stillfail-station-release` with `--platform`),
   - `stage` (verifies Ed25519 manifest + archive SHA-256/size outside `updater.lock`, optionally extracts atomically into `--slot-root <root>/releases/<build>` with `.updater-slot-verified`, and commits `Staged` WAL under brief lock),
   - `apply-mac` (APFS `RENAME_SWAP`, `NSWorkspace` launch returning real PID + injecting `STILLFAIL_UPDATER_NONCE`/`BUILD`/`STATE_DIR`, health-gated commit or terminate + rollback),
-  - `launch-slot` (Windows/Linux immutable versioned slots + thin stub launcher, `lkg.json` fallback on missing/corrupt `state.json`, active-trial lock & passthrough forwarding, health-gated commit + GC),
+  - `launch-slot` (Windows/Linux immutable versioned slots + thin stub launcher, optional `--run-dir <name>` fixed materialized run directory for stable Windows Firewall path, `lkg.json` fallback on missing/corrupt `state.json`, active-trial and live-instance passthrough forwarding, health-gated commit + GC),
   - `commit-health` (defaults `--pid` to parent app `ppid()`, requires `--nonce` or `STILLFAIL_UPDATER_NONCE` during watched trials, supports `--allow-cold-commit` only when `trial_pid == 0` after quit-time updates),
   - `recover` (idempotent build-identity-verified crash recovery; never sends signals to unverified persisted PIDs, preserves quit-time `trial_pid == 0` trials unless `--force-rollback-trial` is explicitly passed).
 

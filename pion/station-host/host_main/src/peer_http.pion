@@ -1,0 +1,290 @@
+// Another station's web request or WebSocket for a service on this machine (station/src/mesh/peer-http.ts
+// `answer`, after host_mesh admitted its station and port): the stream's head is
+// `{workspace, port, method, path, headers: [[name, value], ...], body}` with the request's body after it as it comes,
+// answered `{status, headers: [[name, value], ...]}\n` and the service's body as it comes (its chunks undone, as Node's
+// client gives them); a WebSocket's (`socket: true`) answered 101 and its messages framed both ways as a preview's
+// (preview_ws.pion). The service is reached as jobs/preview.ts `proxyPreview(..., "peer")` reaches it: the asking
+// program's own authorization and encodings go to it, its answer's framing headers come back.
+import "base_codec"
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "host_sessions"
+import "host_upkeep"
+import "http1"
+import "station_common"
+import "station_ops"
+
+let PEER_HTTP_HEAD_MOST : Int = 65536
+let PEER_HTTP_WRITE_MS : Int = 300000
+
+// The head's `headers` as [name, value] pairs, names lowercase, what is not a pair left out (peer-http.ts `pairs`).
+fn peer_http_pairs(head : base_codec::Json) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match base_codec::json_get(head, "headers") {
+    Some(Arr(items)) => {
+      for item in items {
+        match item {
+          Arr(pair) if pair.length() >= 2 => match (pair[0], pair[1]) {
+            (Str(k), Str(v)) => out.push((station_common::ascii_lower(k), v))
+            _ => ()
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn peer_http_head_line(status : Int, headers : Array[(String, String)]) -> String {
+  let pairs : Array[base_codec::Json] = []
+  for h in headers { pairs.push(base_codec::json_arr([base_codec::json_str(h.0), base_codec::json_str(h.1)])) }
+  base_codec::json_stringify(base_codec::json_obj([("status", base_codec::json_int(status)), ("headers", base_codec::json_arr(pairs))])) + "\n"
+}
+
+fn peer_http_plain(status : Int, text : String) -> String {
+  peer_http_head_line(status, [("content-type", "text/plain; charset=utf-8")]) + text
+}
+
+// The request as the service is asked it (`proxyPreview` with asker "peer"): its headers less the hop's and the
+// station's own, its `Host` the service's, a body of no said length in chunks. Err: why Node's client would refuse it.
+fn peer_http_request_head(method : String, path : String, port : Int, headers : Array[(String, String)], body : Bool) -> Result[(String, Bool), String] {
+  if !host_sessions::is_preview_path_safe(path) { return Err("Request path contains unescaped characters") }
+  let sb = StringBuilder()
+  sb.write_string(method + " " + path + " HTTP/1.1\r\n")
+  sb.write_string("host: localhost:" + port.to_string() + "\r\n")
+  sb.write_string("connection: close\r\n")
+  let mut sized = false
+  for h in headers {
+    if is_preview_hop_header(h.0) || h.0.starts_with("x-stillfail-") { continue }
+    if !host_sessions::is_preview_token(h.0) { return Err("Invalid header name") }
+    if !host_sessions::is_preview_header_value_safe(h.1) { return Err("Invalid character in header content") }
+    if h.0 == "content-length" { sized = true }
+    sb.write_string(h.0 + ": " + h.1 + "\r\n")
+  }
+  let chunked = body && !sized
+  if chunked { sb.write_string("transfer-encoding: chunked\r\n") }
+  sb.write_string("\r\n")
+  Ok((sb.to_string(), chunked))
+}
+
+// The service's headers as they go back: lowercase, a hop's left out, repeats kept, a redirect to the service itself
+// kept on its path.
+fn peer_http_answer_headers(headers : Array[http1::Header], port : Int) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for h in headers {
+    let kl = station_common::ascii_lower(h.name)
+    if is_preview_hop_header(kl) || kl == "authorization" { continue }
+    out.push((kl, if kl == "location" { host_sessions::rewrite_member_preview_location(h.value, port) } else { h.value }))
+  }
+  out
+}
+
+// A service that did not answer: 502, as proxyPreview says it.
+fn peer_http_no_answer(words : host_upkeep::Words, port : Int, detail : String) -> String {
+  peer_http_plain(502, words.tr("station.preview.noAnswerSaying", [("port", port.to_string()), ("error", detail)]))
+}
+
+// The station's own language (stationLang: config.json `language`, Simplified Chinese when it says none) and its words.
+fn peer_http_words(data : String) -> (host_upkeep::Words, String) {
+  let said = match host_native::config_snapshot(data) { Ok(s) => s.language; Err(_) => "" }
+  let lang = if said != "" { said } else { "zh" }
+  (host_upkeep::Words::{ lang: station_ops::lang_of(Some(lang)), product: station_ops::stillfail_product() }, lang)
+}
+
+fn serve_member_peer_http(w : World, data : String, open : host_mesh::MemberDuplexOpen) -> Unit {
+  if host_runtime::cancelled(open.cancel) {
+    open.release_aborted(w)
+    return
+  }
+  let head = match base_codec::json_parse(open.head_json) {
+    Ok(h) => h
+    Err(_) => { open.reply_peer_text(w, 400, "invalid request head"); return }
+  }
+  let port = station_common::json_int_field(head, "port").unwrap_or(0)
+  let headers = peer_http_pairs(head)
+  let (words, lang) = peer_http_words(data)
+  if station_common::json_bool_field(head, "socket").unwrap_or(false) {
+    let cfd = host_runtime::subscribe(open.cancel)
+    let opened = open_preview_ws(headers, port, open.path, lang.starts_with("zh"), cfd, asker_peer=true, lang=lang)
+    if cfd >= 0 { host_runtime::unsubscribe(w, open.cancel, cfd) }
+    let ws = match opened {
+      Ok(c) => c
+      Err((status, msg)) => { open.reply_peer_text(w, status, msg); return }
+    }
+    let chosen : Array[(String, String)] = match ws.protocol { Some(p) => [("sec-websocket-protocol", p)]; None => [] }
+    bridge_member_preview_ws(w, open, ws, peer_http_head_line(101, chosen), fn(e : String) -> Unit { open.reply_peer_text(w, 503, e) })
+    return
+  }
+  if !host_sessions::is_preview_token(open.method) {
+    open.reply_peer_text(w, 400, words.tr("station.preview.badMethod", [("method", open.method)]))
+    return
+  }
+  let body = station_common::json_bool_field(head, "body").unwrap_or(false)
+  let (req_head, chunked) = match peer_http_request_head(open.method, open.path, port, headers, body) {
+    Ok(r) => r
+    Err(e) => { open.reply_raw(w, peer_http_no_answer(words, port, e)); return }
+  }
+  let (mesh_fd, app_fd) = match host_mesh::open_duplex_socketpair() {
+    Ok(pair) => pair
+    Err(e) => { open.reply_peer_text(w, 503, e); return }
+  }
+  let cancel = open.cancel
+  let method = open.method
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      peer_http_exchange(w, app_fd, cancel, port, method, req_head, body, chunked, words)
+      tcp_close(w, app_fd)
+    })
+    // What came with the head is the body's start: the service is given it first.
+    let _ = if body { open.pump_socket(w, mesh_fd, prefix_to_app=open.carry, close_on_app_eof=true) } else { open.pump_socket(w, mesh_fd, close_on_app_eof=true) }
+    host_runtime::cancel(cancel)
+  })
+}
+
+// One request on the service, its answer written to `app_fd` (the stream) as it comes; the request's body read from
+// `app_fd` meanwhile. Ends with the answer, or as soon as the asker goes (`cancel`), closing the service's connection.
+fn peer_http_exchange(
+  w : World,
+  app_fd : Int,
+  cancel : host_runtime::CancelToken,
+  port : Int,
+  method : String,
+  req_head : String,
+  body : Bool,
+  chunked : Bool,
+  words : host_upkeep::Words,
+) -> Unit {
+  let _ = host_fd_set_nonblocking(app_fd)
+  let cfd = host_runtime::subscribe(cancel)
+  let conn = match preview_ws_dial_loopback(port, cfd) {
+    Ok(c) => c
+    Err(e) => {
+      if !host_runtime::cancelled(cancel) { let _ = write_bytes_fd(app_fd, peer_http_no_answer(words, port, e).to_bytes(), cfd, 5000) }
+      if cfd >= 0 { host_runtime::unsubscribe(w, cancel, cfd) }
+      return
+    }
+  }
+  match host_native::sock_write(conn, req_head.to_bytes(), cfd, 15000) {
+    Ok(_) => ()
+    Err(e) => {
+      host_native::sock_close(conn)
+      if !host_runtime::cancelled(cancel) { let _ = write_bytes_fd(app_fd, peer_http_no_answer(words, port, e).to_bytes(), cfd, 5000) }
+      if cfd >= 0 { host_runtime::unsubscribe(w, cancel, cfd) }
+      return
+    }
+  }
+  let upload = host_runtime::CancelToken::new()
+  scope(w, fn(s : Scope) -> Unit {
+    if body {
+      spawn(s, fn() -> Unit { peer_http_upload(w, app_fd, conn, chunked, upload) })
+    }
+    peer_http_answer(w, app_fd, conn, cfd, cancel, port, method, words)
+    // Once answered, what is left of the request is not wanted (peer-http.ts `ended`).
+    host_runtime::cancel(upload)
+  })
+  host_native::sock_close(conn)
+  if cfd >= 0 { host_runtime::unsubscribe(w, cancel, cfd) }
+}
+
+// The request's body from the stream to the service as it comes, in chunks where no length was said. Every wait is
+// on `upload` alone, which the answer's end (or the asker's going) cancels: a service that stopped reading never
+// holds the answer back.
+fn peer_http_upload(w : World, app_fd : Int, conn : Int64, chunked : Bool, upload : host_runtime::CancelToken) -> Unit {
+  let ucfd = host_runtime::subscribe(upload)
+  while !host_runtime::cancelled(upload) {
+    match read_chunk_fd(app_fd, 65536, ucfd, PEER_HTTP_WRITE_MS) {
+      Got(b) => {
+        let framed = if chunked { http1::encode_chunk(b) } else { b }
+        if host_native::sock_write(conn, framed, ucfd, PEER_HTTP_WRITE_MS).is_err() { break }
+      }
+      Eof => {
+        if chunked { match http1::encode_final_chunk([]) { Ok(end) => { let _ = host_native::sock_write(conn, end, ucfd, PEER_HTTP_WRITE_MS) }; Err(_) => () } }
+        break
+      }
+      TimedOut => ()
+      Cancelled | Failed => break
+    }
+  }
+  if ucfd >= 0 { host_runtime::unsubscribe(w, upload, ucfd) }
+}
+
+fn peer_http_answer(
+  w : World,
+  app_fd : Int,
+  conn : Int64,
+  cfd : Int,
+  cancel : host_runtime::CancelToken,
+  port : Int,
+  method : String,
+  words : host_upkeep::Words,
+) -> Unit {
+  let refuse = fn(detail : String) -> Unit {
+    if !host_runtime::cancelled(cancel) { let _ = write_bytes_fd(app_fd, peer_http_no_answer(words, port, detail).to_bytes(), cfd, 5000) }
+  }
+  // The final head; an interim one (100 Continue, 103 Early Hints) is let go.
+  let mut held = Bytes::new(0)
+  let mut head : Option[(http1::Response, Int)] = None
+  while head is None {
+    if held.length() > PEER_HTTP_HEAD_MOST { refuse("response header too large"); return }
+    match http1::parse_response(held) {
+      Ok(http1::ParseStatus::Complete(r, used)) => {
+        if r.status >= 100 && r.status < 200 && r.status != 101 {
+          held = station_common::bytes_slice(held, used, held.length())
+          continue
+        }
+        head = Some((r, used))
+        break
+      }
+      Ok(http1::ParseStatus::Partial) => ()
+      Err(e) => { refuse(http1::http_error_string(e)); return }
+    }
+    match host_native::sock_read(conn, cfd, 0) {
+      Ok(b) if b.length() > 0 => held = station_common::bytes_concat_all([held, b])
+      Ok(_) => { refuse("socket hang up"); return }
+      Err(e) => { refuse(e); return }
+    }
+  }
+  let (res, used) = match head { Some(h) => h; None => return }
+  let line = peer_http_head_line(res.status, peer_http_answer_headers(res.headers, port))
+  if !write_bytes_fd(app_fd, line.to_bytes(), cfd, PEER_HTTP_WRITE_MS) { return }
+  if method == "HEAD" || res.status < 200 || res.status == 204 || res.status == 304 { return }
+  let chunked = res.framing is http1::Framing::Chunked
+  let decoder = http1::ChunkedDecoder::new()
+  let mut remaining : Int64 = match res.framing { http1::Framing::ContentLength(n) => n; _ => -1L }
+  let mut pending = station_common::bytes_slice(held, used, held.length())
+  while !host_runtime::cancelled(cancel) && remaining != 0L {
+    if pending.length() == 0 {
+      match host_native::sock_read(conn, cfd, 0) {
+        Ok(b) if b.length() > 0 => pending = b
+        _ => return
+      }
+    }
+    let piece = if chunked {
+      decoder.feed(pending)
+      let parts : Array[Bytes] = []
+      let mut done = false
+      while true {
+        match decoder.next() {
+          Ok(http1::ChunkStep::Data(d)) => parts.push(d)
+          Ok(http1::ChunkStep::NeedMore) => break
+          Ok(http1::ChunkStep::Done(_)) => { done = true; break }
+          Err(_) => return
+        }
+      }
+      if done { remaining = 0L }
+      station_common::bytes_concat_all(parts)
+    } else if remaining > 0L && pending.length().to_int64() > remaining {
+      let p = station_common::bytes_slice(pending, 0, remaining.to_int())
+      remaining = 0L
+      p
+    } else {
+      if remaining > 0L { remaining -= pending.length().to_int64() }
+      pending
+    }
+    pending = Bytes::new(0)
+    if piece.length() > 0 && !write_bytes_fd(app_fd, piece, cfd, PEER_HTTP_WRITE_MS) { return }
+  }
+}

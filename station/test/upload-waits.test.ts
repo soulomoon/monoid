@@ -25,7 +25,7 @@ import { attach } from "../src/sessions/conversations.ts";
 import type { ChatSurface } from "../src/sessions/chat.ts";
 import { claim, fetchAttachments, fileForPeer, putForPeer, sendable, sendAlong } from "../src/sessions/peer-files.ts";
 import { Store } from "../src/store/store.ts";
-import { exif, film, jpeg } from "../../client/core-ts/test/media-bytes.ts";
+import { exif, film, jpeg } from "./media-bytes.ts";
 import { FakeDriver, Rig, say, settle } from "./hub-fakes.ts";
 
 // Each call takes WAITED_MS by this clock: every one is put down with who made it.

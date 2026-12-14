@@ -3,10 +3,11 @@
 // owners and admins: `{text}`, all of them as a .env file's lines (a secret left as shown, masked, is kept), or `{env}`, a
 // patch (a string sets one, null removes it, one left out stays). The sessions' processes take them now if idle, else
 // before their next turn.
-import { type Answer, type Request, error, genericError, json } from "../request.ts";
+import { type Answer, type Request, codedError, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { managesStation } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
+import { errorCodeOf, quote } from "../../ops/notice-code.ts";
 import { type Lang, tr } from "../../ops/i18n.ts";
 import { log } from "../../ops/log.ts";
 import { ENV_NAME, type EnvLineError, MOST_VALUE, MOST_VARS, agentEnv, maskValue, parseEnvText, secretValue } from "../../ops/agent-env.ts";
@@ -53,7 +54,7 @@ export const routes = ({ config, changed, restart }: AgentEnvDeps): Route[] => [
       } else if (isObject(body.env)) {
         next = { ...before };
         for (const [key, value] of Object.entries(body.env)) {
-          if (!ENV_NAME.test(key)) return error(400, `invalid environment variable name ${key}`);
+          if (!ENV_NAME.test(key)) return codedError(400, `invalid environment variable name ${key}`, "station.refused.env.badName", { name: quote(key) });
           if (value === null) delete next[key];
           else if (typeof value === "string") next[key] = value;
           else return error(400, `env.${key}: a string, or null to remove it`);
@@ -65,7 +66,7 @@ export const routes = ({ config, changed, restart }: AgentEnvDeps): Route[] => [
           else delete raw.agentEnv;
         });
       } catch (e) {
-        return error(400, (e as Error).message);
+        return error(400, (e as Error).message, errorCodeOf(e));
       }
       const after = agentEnv(config.raw());
       if (JSON.stringify(after) !== JSON.stringify(before)) {

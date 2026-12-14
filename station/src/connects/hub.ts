@@ -10,6 +10,7 @@ import { HUB_PEER } from "../mesh/hub-protocol.ts";
 import { mime } from "../read/sessions.ts";
 import type { ThreadRef } from "../sessions/chat.ts";
 import type { Attachment } from "../store/rows.ts";
+import { isSlackWrite } from "../tools/mcp.ts";
 import type { NameBook } from "./names.ts";
 import { type Described, type Known, RemoteSurface } from "./remote.ts";
 
@@ -236,6 +237,28 @@ export function stationConfigFromHub(raw: ConnectorConfig | null, id: string, wo
   };
 }
 
+/// The thread a slack_api write through the Hub's connector lands in: the one it names, or the one a new message starts
+/// (the channel as Slack says it: a person's id given opens their direct message). Null for a read or one in no thread.
+export function slackWriteThread(method: unknown, params: any, answer: any): { channel: string; threadTs: string } | null {
+  if (typeof method !== "string" || !isSlackWrite(method)) return null;
+  const text = (v: unknown) => (typeof v === "string" && v !== "" ? v : null);
+  const named = text(params?.thread_ts);
+  const fresh = method === "chat.postMessage" ? text(answer?.ts) : null;
+  const channel = (fresh !== null ? text(answer?.channel) : null) ?? text(params?.channel) ?? text(params?.channel_id);
+  const threadTs = named ?? fresh;
+  return channel !== null && threadTs !== null ? { channel, threadTs } : null;
+}
+
+/// A write a chat here made with slack_api took part in its thread (conversations.ts `slackApi`), so what is said there
+/// comes to this station: the Hub routes a thread only by its route, and with none drops every reply that does not
+/// mention the bot. A route another station holds stays its own; the write itself never fails for the route.
+async function routeSlackWrite(client: HubClient, described: Described, connectId: string, args: unknown, answer: unknown): Promise<void> {
+  if (described.kind !== "slack" || described.mode === "single-session" || !Array.isArray(args)) return;
+  const thread = slackWriteThread(args[0], args[1], answer);
+  if (thread === null) return;
+  await client.connector({ type: "connect.route", workspace: described.workspace, connectId, ...thread, station: client.station, expectedRev: 0 }).catch(() => undefined);
+}
+
 export class HubConnectSurface extends RemoteSurface {
   readonly #link: () => HubClient;
 
@@ -251,6 +274,7 @@ export class HubConnectSurface extends RemoteSurface {
         return op === "download" || "feishuFile" in meta ? withBytes(answer, oneBytes(bytes)) : answer;
       }
       const answer = await client.connector({ type: "connect.call", workspace, connectId, method: op, params: args });
+      if (op === "api") await routeSlackWrite(client, described, connectId, args, answer.result?.answer);
       return { result: answer.result };
     }, names);
     this.#link = link;

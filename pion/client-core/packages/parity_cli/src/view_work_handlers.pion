@@ -36,6 +36,7 @@ struct ViewWorkState {
   mut vault_seed : Bytes
   mut vault_key_id : String
   mut vault_box_pub : String
+  mut direct_sql : Option[DirectSql]
 }
 
 fn ViewWorkState::new() -> ViewWorkState {
@@ -58,6 +59,7 @@ fn ViewWorkState::new() -> ViewWorkState {
     vault_seed: Bytes::new(32),
     vault_key_id: "",
     vault_box_pub: "",
+    direct_sql: None,
   }
 }
 
@@ -80,6 +82,13 @@ fn ViewWorkState::reset(self : ViewWorkState) -> Unit {
   self.vault_seed = Bytes::new(32)
   self.vault_key_id = ""
   self.vault_box_pub = ""
+  match self.direct_sql {
+    Some(ds) => {
+      ds.close()
+      self.direct_sql = None
+    }
+    None => ()
+  }
 }
 
 fn vw_seed(tag : Int) -> Bytes {
@@ -135,6 +144,25 @@ fn vw_drain_frames(sess : ParityCoreSession) -> Array[base_codec::Json] {
     vw_push_wire(out, item.0)
   }
   frame_told(sess, true, true, true)
+  let _ = sess.rt.run_ready()
+  for item in sess.core.drain_pending_wire_events() {
+    vw_push_wire(out, item.0)
+  }
+  // (the turns after it, the app sending nothing: what finds each chat made and the messages a search looks for walked,
+  // a step a turn, as `core_runtime` does; then the wakes due now, as its drain's next turn fires them
+  // (`fork_after_message`), each told as a frame of its own; the virtual clock never moves)
+  for _ in 0..<512 {
+    while sess.core.chat_find_turn() || sess.core.search_said_turn() {}
+    if sess.rt.next_timer() != Some(sess.rt.now()) {
+      break
+    }
+    sess.rt.advance(0)
+    let _ = sess.rt.run_ready()
+    for item in sess.core.drain_pending_wire_events() {
+      vw_push_wire(out, item.0)
+    }
+    frame_told(sess, true, true, true)
+  }
   let _ = sess.rt.run_ready()
   for item in sess.core.drain_pending_wire_events() {
     vw_push_wire(out, item.0)
@@ -207,6 +235,10 @@ fn vw_match_reply(m : Map[String, (Int, Bytes)], method : String, path : String)
       Some(r) => return Some(r)
       None => ()
     }
+    match m.get(path.split("&compact=")[0]) {
+      Some(r) => return Some(r)
+      None => ()
+    }
     for k in m.keys() {
       let star = k.index_of("*")
       if star >= 0 {
@@ -274,6 +306,7 @@ fn vw_make_event_stream(vw : ViewWorkState, st : String) -> sync::StationEventSt
 
 fn vw_install_hosts(sess : ParityCoreSession, vw : ViewWorkState) -> Unit {
   let rt = sess.rt
+  sess.core.set_frame_driven(fn() -> Bool { true })
   sess.core.set_asks_host(sync::AsksHost::{
     kept: sync::KeptHost::{
       get_k: fn(key : String, k : (Result[Option[Bytes], String]) -> Unit) -> Unit {
@@ -323,6 +356,11 @@ fn vw_install_hosts(sess : ParityCoreSession, vw : ViewWorkState) -> Unit {
 }
 
 fn viewwork_call(op : String, args : base_codec::Json, sess : ParityCoreSession, vw : ViewWorkState, world : World) -> String {
+  if op == "viewwork.close" {
+    sess.core.stop()
+    vw.reset()
+    return ok_resp(base_codec::json_bool(true))
+  }
   if op == "viewwork.open" {
     sess.core.stop()
     vw.reset()
@@ -330,7 +368,17 @@ fn viewwork_call(op : String, args : base_codec::Json, sess : ParityCoreSession,
       Some(start) => sess.rt = effect::Runtime::new_at(None, start)
       None => ()
     }
-    let sh = make_real_sqlite_shell(sess.rt, world)
+    let sh = match j_os(args, "dbPath") {
+      Some(db_path) =>
+      match DirectSql::open(db_path, j_s(args, "pragma"), j_b(args, "countSql")) {
+        Ok(ds) => {
+          vw.direct_sql = Some(ds)
+          make_direct_sqlite_shell(sess.rt, ds)
+        }
+        Err(e) => return err_resp(e)
+      }
+      None => make_real_sqlite_shell(sess.rt, world)
+    }
     sess.db = if j_b(args, "openAccount") {
       match store::open_account_db(sh, "viewwork", slack_read=Some(sync::slack_read_item)) {
         sql::SqlResult::Ok(h) => h.db
@@ -852,6 +900,57 @@ fn viewwork_call(op : String, args : base_codec::Json, sess : ParityCoreSession,
     sess.core.search_station_changed(st)
     return ok_resp(base_codec::json_arr(vw_drain_frames(sess)))
   }
+  // (what is allocated from now on counted alone, where the profiling runtime is linked: `pc-scale-gate.test.mjs`)
+  if op == "viewwork.settled" {
+    // (the workspace's access confirmed again, as a running app's is once its stations answered)
+    sess.core.membership.clear_pending_auth_confirm(j_s(args, "workspace"))
+    return ok_resp(base_codec::json_arr(vw_drain_frames(sess)))
+  }
+  if op == "viewwork.memoryTold" {
+    sess.core.station_memory_told(j_s(args, "station"), j_s(args, "event"), get_json(args, "body"))
+    return ok_resp(base_codec::json_arr(vw_drain_frames(sess)))
+  }
+  if op == "viewwork.stationDocPut" {
+    match store::upsert_station_doc(sess.core.db, j_s(args, "station"), j_s(args, "kind"), base_codec::json_stringify(get_json(args, "body")), confirmed=Some(sess.core.rt.now())) {
+      sql::SqlResult::Ok(_) => return ok_resp(base_codec::json_arr(vw_drain_frames(sess)))
+      sql::SqlResult::Err(e) => return err_resp(e.to_string())
+    }
+  }
+  if op == "viewwork.stationContact" {
+    sess.core.note_station_contact_now(j_s(args, "station"))
+    return ok_resp(base_codec::json_arr(vw_drain_frames(sess)))
+  }
+  if op == "viewwork.keepFile" {
+    sess.core.keep_file(j_s(args, "station"), j_s(args, "session"), j_s(args, "name"), "thumb", "image/png", "AAAA")
+    return ok_resp(base_codec::json_arr(vw_drain_frames(sess)))
+  }
+  if op == "viewwork.pageWork" {
+    let work = sess.core.chat_page_reads.work.unwrap_or(Map::new())
+    sess.core.chat_page_reads.work = Some(Map::new())
+    let fields : Array[(String, base_codec::Json)] = []
+    for k in work.keys() {
+      fields.push((k, base_codec::json_int(work.get(k).unwrap_or(0))))
+    }
+    return ok_resp(base_codec::json_obj(fields))
+  }
+  if op == "viewwork.counters" {
+    let c = sess.core.overview_cache
+    let out = base_codec::json_obj([
+      ("newChatRuns", base_codec::json_int(c.new_chat_runs)),
+      ("pickRuns", base_codec::json_int(c.pick_runs)),
+      ("overviewsRead", base_codec::json_int(c.overviews_read)),
+      ("overviewBytesRead", base_codec::json_int(c.overview_bytes_read)),
+      ("stationRowsMade", base_codec::json_int(c.station_rows_made)),
+      ("stationsRuns", base_codec::json_int(c.stations_runs)),
+      ("stationRowsUnaccounted", base_codec::json_int(c.station_rows.unaccounted)),
+    ])
+    c.reset_counters()
+    return ok_resp(out)
+  }
+  if op == "viewwork.profReset" {
+    pion_prof_reset()
+    return ok_resp(base_codec::json_bool(true))
+  }
   if op == "viewwork.advance" {
     let total = j_i(args, "ms")
     let fixed_step = match base_codec::json_get(args, "stepMs") {
@@ -901,3 +1000,6 @@ fn viewwork_call(op : String, args : base_codec::Json, sess : ParityCoreSession,
   }
   err_resp("unknown viewwork operation: " + op)
 }
+
+/// The profiling runtime's counters set back to none (`native/prof_reset.c`: nothing where it is not linked).
+extern "C" fn pion_prof_reset() -> Unit

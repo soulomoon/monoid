@@ -1,0 +1,663 @@
+import "codec"
+import "collections"
+import "hostapi"
+import "settings"
+import "sf"
+import "sfbase"
+import "signals"
+import "ui"
+
+// 待处理 as an inbox of its own (attention_side_node's on 中屏 and 大屏, attention_page_node's on a phone): what it lists
+// as this window filters it (its tab: 全部, 待处理 the cards and failures alone, 已完成 the unread alone; its space: every
+// workspace heard of, or one asked for, heard of or not), what each of its rows does in place (read, archived, let go,
+// answered) and, beside a chat opened from it, the next of it come to as that one is done with (an answer, a read, an
+// archive, 忽略), the list's own page where none is left.
+
+///|
+/// Whether a row of 待处理 of kind `kind` is in tab `tab` (all | action | done | history).
+fn attention_in_tab(tab : String, kind : String) -> Bool {
+  match tab {
+    "action" => kind == "alert" || kind == "wait"
+    "done" => kind == "done"
+    "history" => false
+    _ => true
+  }
+}
+
+/// Whether `i` is a system-level pending item (not a chat row).
+fn attention_is_system(i : codec::Json) -> Bool {
+  let src = settings::text(Some(i), "source")
+  src != "" && src != "chat"
+}
+
+/// Unified idempotent dismiss/snooze key for `inbox.dismiss` / `inbox.snooze`.
+fn attention_dismiss_key(i : codec::Json) -> String {
+  let v = Some(i)
+  let dk = settings::text(v, "dismissKey")
+  if dk != "" {
+    return dk
+  }
+  let failure = settings::text(v, "failure")
+  if failure != "" {
+    return "fail:" + failure
+  }
+  let st = settings::text(v, "station")
+  let sess = settings::text(v, "session")
+  if sess != "" {
+    "chat:" + st + "/" + sess
+  } else {
+    "chat:" + st + "/thread:" + settings::number(v, "thread").to_int64().to_string()
+  }
+}
+
+/// Three Snooze preset durations from `now_ms`: 1h, 3h, and tomorrow 09:00 in the device's local timezone.
+fn attention_snooze_presets(now_ms : Double) -> Array[(String, Double)] {
+  let one_h = now_ms + 3600000.0
+  let three_h = now_ms + 10800000.0
+  let day_ms = 86400000.0
+  let offset_ms = hostapi::utc_offset_min(now_ms).to_double() * 60000.0
+  let local_now = now_ms + offset_ms
+  let next_day = ((local_now / day_ms).floor() + 1.0) * day_ms + 9.0 * 3600000.0 - offset_ms
+  [
+    (sf::t("web-main.attention.snooze.1h"), one_h),
+    (sf::t("web-main.attention.snooze.3h"), three_h),
+    (sf::t("web-main.attention.snooze.tomorrow"), next_day),
+  ]
+}
+
+/// Snooze item `i` in workspace `ws` until `until_ms` (`<= 0` restores immediately).
+fn attention_snooze_item(src : sfbase::Source, ws : String, i : codec::Json, until_ms : Double) -> Unit {
+  let v = Some(i)
+  let dk = attention_dismiss_key(i)
+  let key = attention_key(i)
+  let pairs : Array[(String, codec::Json)] = [
+    ("workspace", codec::Json::String(if ws != "" { ws } else { settings::text(v, "workspace") })),
+    ("key", codec::Json::String(dk)),
+    ("until", codec::Json::Number(if until_ms > 0.0 { until_ms.floor() } else { 0.0 }, Option::None)),
+  ]
+  if until_ms > 0.0 {
+    match settings::field(v, "seq") {
+      Some(codec::Json::Number(seq, _)) => pairs.push(("wakeSeq", codec::Json::Number(seq, Option::None)))
+      _ => ()
+    }
+    attention_hide_in_flight(key)
+  }
+  ui::haptic(.Confirm)
+  sfbase::act(src, sf::t(if until_ms > 0.0 { "web-main.attention.snooze" } else { "web-main.attention.unsnooze" }), "", "inbox.snooze", codec::Json::Object(collections::ordered_map_from_array(pairs)), ok=fn(_) {
+    if until_ms > 0.0 { attention_hide_ok(key) }
+  }, failed=fn() {
+    if until_ms > 0.0 { attention_hide_failed(key) }
+  })
+}
+
+/// Snoozed items across visible spaces for the collapsible `已延后 · N` footer.
+fn attention_snoozed_items(src : sfbase::Source, w : sfbase::Workspace) -> Array[(String, String, codec::Json)] {
+  let marks = src.topic("workspaceMarks", sfbase::marks_items_asked()).get().value
+  let out : Array[(String, String, codec::Json)] = []
+  let only = wide.attention_ws.get()
+  match settings::field(marks, "workspaces") {
+    Some(codec::Json::Object(by)) => {
+      let it = collections::ordered_map_iter_lazy(by)
+      while true {
+        match (it.next)() {
+          Some((ws, mark)) => {
+            if only != "" && ws != only { continue }
+            if only == "" && !attention_heard(Some(mark)) { continue }
+            let name = match settings::text(Some(mark), "workspaceName") { "" => ws, n => n }
+            for item in settings::items(Some(mark), "snoozedItems") {
+              out.push((ws, name, item))
+            }
+          }
+          Option::None => break
+        }
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// Persistent recent notifications timeline for the 4th tab (`记录`), newest first: a chat's notices alone, each opened
+/// beside the inbox. A station's own notices (an account to sign in again, a connect failing, a billed fallback) lead to
+/// a settings page, and the inbox never leads away, so they are kept for the notifications they were, not listed here.
+fn attention_history_items(src : sfbase::Source, w : sfbase::Workspace) -> Array[codec::Json] {
+  let ws_filter = wide.attention_ws.get()
+  let params = if ws_filter != "" {
+    collections::ordered_map_from_array([("workspace", codec::Json::String(ws_filter))])
+  } else {
+    collections::ordered_map_new()
+  }
+  let _ = w
+  let raw = src.topic("notices", params).get().value
+  let items = settings::items(raw, "items")
+  let out : Array[codec::Json] = []
+  let mut idx = items.length() - 1
+  while idx >= 0 {
+    if attention_history_opens_here(items[idx]) {
+      out.push(items[idx])
+    }
+    idx -= 1
+  }
+  out
+}
+
+/// Whether a notice of `记录` opens beside the inbox: a chat's (a session, no settings target).
+fn attention_history_opens_here(notice : codec::Json) -> Bool {
+  let v = Some(notice)
+  settings::text(v, "session") != "" && !(settings::field(v, "target") is Some(_))
+}
+
+/// Open a system item of 待处理 over the inbox: a device's pairing (`lock_pair`), an approval waiting (`lock_pending`)
+/// or a vault key asked (`vault_ask`), each in its sheet. One already answered elsewhere (gone from `lockPrompts`), or of
+/// any other source, opens nothing: 待处理 never leads to another page.
+fn attention_open_system(src : sfbase::Source, w : sfbase::Workspace, ws : String, i : codec::Json) -> Unit {
+  let _ = ws
+  match attention_system_sheet(src, i) {
+    Some((source, r)) => {
+      let core = sfbase::settings_core(src, w)
+      match source {
+        "lock_pair" => settings::pair_sheet(core, r)
+        "lock_pending" => settings::pending_approval_sheet(core, r)
+        _ => settings::key_ask_sheet(core, r)
+      }
+    }
+    Option::None => ()
+  }
+}
+
+/// The prompt a system item of 待处理 answers in place (its source and its row of `lockPrompts`), none where it is gone
+/// or the item answers nothing in place.
+fn attention_system_sheet(src : sfbase::Source, i : codec::Json) -> Option[(String, codec::Json)] {
+  let v = Some(i)
+  let source = settings::text(v, "source")
+  let tid = settings::text(settings::field(v, "target"), "id")
+  let (list, matches) : (String, (codec::Json) -> Bool) = match source {
+    "lock_pair" => ("pairing", fn(r) { tid == "" || settings::text(Some(r), "device") == tid || settings::text(Some(r), "code") == tid })
+    "lock_pending" => ("pendingApprovals", fn(r) { tid == "" || settings::text(Some(r), "id") == tid || settings::text(Some(r), "device") == tid })
+    "vault_ask" => ("asks", fn(r) {
+      tid == "" || settings::text(Some(r), "vault") + ":" + settings::text(Some(r), "device") == tid || settings::text(Some(r), "device") == tid
+    })
+    _ => return Option::None
+  }
+  let lp = src.topic("lockPrompts", collections::ordered_map_new()).get().value
+  for r in settings::items(lp, list) {
+    if matches(r) {
+      return Some((source, r))
+    }
+  }
+  Option::None
+}
+
+/// Open a recent notification history row from the `记录` tab: its chat beside the inbox, at its exact `seq`. A notice
+/// that would lead to another page (none is listed: `attention_history_opens_here`) opens nothing.
+fn attention_open_history(src : sfbase::Source, w : sfbase::Workspace, notice : codec::Json) -> Unit {
+  let _ = src
+  let _ = w
+  let v = Some(notice)
+  if !attention_history_opens_here(notice) {
+    return
+  }
+  let chat = sfbase::ChatRef::{
+    station: settings::text(v, "station"),
+    session: settings::text(v, "session"),
+    title: settings::text(v, "title"),
+    station_name: settings::text(v, "stationName"),
+  }
+  match settings::field(v, "seq") {
+    Some(codec::Json::Number(seq, _)) if seq > 0.0 => sfbase::go_to(chat, seq)
+    _ => ()
+  }
+  sfbase::history_push()
+  let pages = sfbase::app.nav.pages()
+  if pages.length() > 0 && pages[0] == .Place("attention") {
+    match sfbase::app.nav.top() {
+      .Chat(open) if open.station == chat.station && open.session == chat.session => ()
+      .Chat(_) => sfbase::app.nav.replace(.Chat(chat))
+      _ => sfbase::app.nav.push(.Chat(chat))
+    }
+    show_page()
+  } else {
+    sfbase::open_page(.Chat(chat))
+  }
+}
+
+///|
+/// Each workspace's chats in 待处理 as this window's space shows them (wide.attention_ws: "" every workspace heard of,
+/// else that one), every tab's.
+fn attention_spaced(src : sfbase::Source, w : sfbase::Workspace) -> Array[(String, String, Array[codec::Json])] {
+  let ws = wide.attention_ws.get()
+  if ws == "" {
+    attention_groups(src, w, true)
+  } else {
+    attention_groups(src, w, true, only=ws)
+  }
+}
+
+///|
+/// 待处理 as this window filters it (its space, then its tab: wide.attention_tab): (workspace, its name, its chats),
+/// those with none left out.
+pub fn attention_view(src : sfbase::Source, w : sfbase::Workspace) -> Array[(String, String, Array[codec::Json])] {
+  let tab = wide.attention_tab.get()
+  let out : Array[(String, String, Array[codec::Json])] = []
+  for g in attention_spaced(src, w) {
+    let list = collections::arr_filter(g.2, fn(i) { attention_in_tab(tab, settings::text(Some(i), "kind")) })
+    if list.length() > 0 {
+      out.push((g.0, g.1, list))
+    }
+  }
+  out
+}
+
+///|
+/// Urgency rank for Linear-style triage ordering: alert (0) > wait (1) > done (2).
+fn attention_urgency_rank(kind : String) -> Int {
+  match kind {
+    "alert" => 0
+    "wait" => 1
+    _ => 2
+  }
+}
+
+///|
+/// Flat urgency-sorted list of `(ws_id, ws_name, item)` for the active filter + whether multiple workspaces
+/// exist (`multi_ws`). Ordered by urgency (`alert` > `wait` > `done`), then newest `at` first.
+fn attention_flat_items(src : sfbase::Source, w : sfbase::Workspace) -> (Array[(String, String, codec::Json)], Bool) {
+  let out : Array[(String, String, codec::Json)] = []
+  let seen_ws : Array[String] = []
+  for g in attention_view(src, w) {
+    let (ws_id, ws_name, items) = g
+    if !seen_ws.contains(ws_id) {
+      seen_ws.push(ws_id)
+    }
+    for i in items {
+      out.push((ws_id, ws_name, i))
+    }
+  }
+  collections::arr_sort_by(out, fn(a, b) {
+    let ra = attention_urgency_rank(settings::text(Some(a.2), "kind"))
+    let rb = attention_urgency_rank(settings::text(Some(b.2), "kind"))
+    if ra != rb {
+      ra - rb
+    } else {
+      let ta = settings::number(Some(a.2), "at")
+      let tb = settings::number(Some(b.2), "at")
+      if tb > ta {
+        1
+      } else if tb < ta {
+        -1
+      } else {
+        0
+      }
+    }
+  })
+  let multi_ws = seen_ws.length() >= 2 || attention_spaces(src, w).length() >= 2
+  (out, multi_ws)
+}
+
+///|
+/// What the view lists, in its urgency-sorted order, each with its workspace.
+fn attention_view_items(src : sfbase::Source, w : sfbase::Workspace) -> Array[(String, codec::Json)] {
+  let (flat, _) = attention_flat_items(src, w)
+  collections::arr_map(flat, fn(x) { (x.0, x.2) })
+}
+
+///|
+/// Unique `attention_key` of the single row in `flat` corresponding to the open chat `r`:
+/// prefers the exact `wide.attention_pick` key (distinguishing multiple cards on the same chat by `seq`),
+/// falling back to the first matching row for `r`. Guarantees at most one row is highlighted and `↑/↓` never loops.
+fn attention_selected_key(flat : Array[(String, String, codec::Json)], r : sfbase::ChatRef) -> String {
+  let picked = wide.attention_pick.get()
+  if picked != "" {
+    for x in flat {
+      if attention_is(x.2, r) && attention_key(x.2) == picked {
+        return picked
+      }
+    }
+  }
+  for x in flat {
+    if attention_is(x.2, r) {
+      return attention_key(x.2)
+    }
+  }
+  ""
+}
+
+///|
+/// Position of chat `r` in the current urgency-sorted inbox chat queue (excluding system items): `(index_0, total, ws_name, item)`.
+fn attention_queue_pos(src : sfbase::Source, w : sfbase::Workspace, r : sfbase::ChatRef) -> Option[(Int, Int, String, codec::Json)] {
+  let (flat, _) = attention_flat_items(src, w)
+  let chats = collections::arr_filter(flat, fn(x) { !attention_is_system(x.2) })
+  let total = chats.length()
+  let sel = attention_selected_key(chats, r)
+  guard sel != "" else { return Option::None }
+  for k, x in chats {
+    if attention_key(x.2) == sel {
+      return Some((k, total, x.1, x.2))
+    }
+  }
+  Option::None
+}
+
+///|
+/// How many each tab lists in this window's space: (全部, 待处理, 已完成).
+fn attention_tab_counts(src : sfbase::Source, w : sfbase::Workspace) -> (Int, Int, Int) {
+  let mut action = 0
+  let mut done = 0
+  for g in attention_spaced(src, w) {
+    for i in g.2 {
+      if settings::text(Some(i), "kind") == "done" {
+        done += 1
+      } else {
+        action += 1
+      }
+    }
+  }
+  (action + done, action, done)
+}
+
+///|
+/// The workspaces 待处理's space pill offers, as the core's marks list them: (id, name, turned off on the notifications
+/// page), the one in view first.
+fn attention_spaces(src : sfbase::Source, w : sfbase::Workspace) -> Array[(String, String, Bool)] {
+  let marks = src.topic("workspaceMarks", sfbase::marks_asked()).get().value
+  let out : Array[(String, String, Bool)] = []
+  match settings::field(marks, "workspaces") {
+    Some(codec::Json::Object(by)) => {
+      let order = collections::ordered_map_keys_iter(by).to_array()
+      collections::arr_sort_by(order, fn(a, b) { if a == w.id { -1 } else if b == w.id { 1 } else { 0 } })
+      for ws in order {
+        let mark = collections::ordered_map_get_mapkey(by, ws)
+        let name = match settings::text(mark, "workspaceName") {
+          "" => ws
+          n => n
+        }
+        out.push((ws, name, !attention_heard(mark)))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+///|
+/// What the space pill says now: 全部空间, 当前空间 (the one in view), or the one asked for by its name (已静音 where it is
+/// turned off).
+fn attention_space_words(src : sfbase::Source, w : sfbase::Workspace) -> String {
+  let ws = wide.attention_ws.get()
+  if ws == "" {
+    return sf::t("web-main.attention.space.all")
+  }
+  if ws == w.id {
+    return sf::t("web-main.attention.space.current")
+  }
+  for s in attention_spaces(src, w) {
+    if s.0 == ws {
+      return if s.2 { sf::t("web-main.attention.space.muted", args=[("name", s.1)]) } else { s.1 }
+    }
+  }
+  sf::t("web-main.attention.space.all")
+}
+
+///|
+/// A row's time as the inbox says it at its end, of its `at` as of `now`: 刚刚, then minutes, hours, days.
+fn attention_ago(at : Double, now : Double) -> String {
+  let minutes = ((now - at) / 60000.0).floor().to_int()
+  if minutes < 1 {
+    sf::t("web-main.attention.ago.now")
+  } else if minutes < 60 {
+    sf::t("web-main.attention.ago.minutes", args=[("n", minutes.to_string())])
+  } else if minutes < 60 * 24 {
+    sf::t("web-main.attention.ago.hours", args=[("n", (minutes / 60).to_string())])
+  } else {
+    sf::t("web-main.attention.ago.days", args=[("n", (minutes / (60 * 24)).to_string())])
+  }
+}
+
+///|
+/// A row of 待处理 of unread read up to its last message (`chat.read`, its ✓): gone at once, back if that could not be
+/// done; none where it is not unread.
+fn attention_read_one(src : sfbase::Source, i : codec::Json) -> Option[() -> Unit] {
+  let v = Some(i)
+  guard settings::text(v, "kind") == "done" && settings::number(v, "thread") > 0.0 && settings::field(v, "seq") is Some(codec::Json::Number(_, _)) else {
+    return Option::None
+  }
+  Some(fn() { attention_read_all(src, [i]) })
+}
+
+///|
+/// A row of 待处理 put in the archive (its 归档): unread read first (so it leaves 已完成 too), a failure of a chat with
+/// a message that did go archived as it is; the toast saying it offers its 撤销. None for one whose message did not go
+/// (its alert is that message's) or that has no chat to archive yet.
+fn attention_archive(src : sfbase::Source, i : codec::Json) -> Option[() -> Unit] {
+  let v = Some(i)
+  let kind = settings::text(v, "kind")
+  let thread = settings::number(v, "thread")
+  let session = settings::text(v, "session")
+  guard session != "" && thread > 0.0 else { return Option::None }
+  guard kind == "done" || (kind == "alert" && settings::text(v, "failure") != "") else { return Option::None }
+  Some(fn() {
+    let key = attention_key(i)
+    attention_hide_in_flight(key)
+    if kind == "done" && settings::field(v, "seq") is Some(codec::Json::Number(_, _)) {
+      sfbase::act(src, sf::t("web-main.attention.readAll"), "", "chat.read", codec::Json::Object(collections::ordered_map_from_array([("station", codec::Json::String(settings::text(v, "station"))), ("thread", codec::Json::Number(thread, Option::None)), ("seq", collections::opt_unwrap(settings::field(v, "seq")))])))
+    }
+    let p : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([("station", codec::Json::String(settings::text(v, "station"))), ("session", codec::Json::String(session)), ("archived", codec::Json::True), ("thread", codec::Json::Number(thread, Option::None))])
+    ui::haptic(.Confirm)
+    let title = match settings::text(v, "title") {
+      "" => sf::t("web-main.attention.untitled")
+      t => t
+    }
+    sfbase::act(src, sf::t("android-chat.archive.verb"), "", "chat.archive", codec::Json::Object(p), done=sf::t("web-main.chat.archivedNamed", args=[("title", title)]), done_action=sf::t("android-chat.archived.undo"), done_run=sfbase::archive_undo(src, p), at_once=true, ok=fn(_) { attention_hide_ok(key) }, failed=fn() { attention_hide_failed(key) })
+  })
+}
+
+///|
+/// Whether a row of 待处理 is of chat `r`. System items are never chats.
+fn attention_is(i : codec::Json, r : sfbase::ChatRef) -> Bool {
+  if attention_is_system(i) {
+    return false
+  }
+  let c = attention_chat(i)
+  c.station == r.station && c.session == r.session
+}
+
+///|
+/// The chat open beside 待处理 in this window, where it was in the list as it showed last: its station and session,
+/// its row's kind, its place. Kept by attention_side_node as the list and the page change (attention_beside_seen).
+// moved to 00_init_order.pion: attention_beside
+
+///|
+/// The chat open beside 待处理 now (its list in the sidebar, the chat on top over its own page), if one is.
+fn attention_open_chat() -> Option[sfbase::ChatRef] {
+  let pages = sfbase::app.nav.pages()
+  guard pages.length() >= 2 && pages[0] == .Place("attention") else { return Option::None }
+  match sfbase::app.nav.top() {
+    .Chat(r) => Some(r)
+    _ => Option::None
+  }
+}
+
+///|
+/// What is open beside 待处理 noted as the list shows `items`: the chat open's row's kind and place while it is listed
+/// (kept as it was when it no more is).
+fn attention_beside_seen(items : Array[(String, codec::Json)]) -> Unit {
+  guard attention_open_chat() is Some(r) else {
+    attention_beside.v = Option::None
+    return
+  }
+  for k, it in items {
+    if attention_is(it.1, r) {
+      attention_beside.v = Some((r.station, r.session, settings::text(Some(it.1), "kind"), k))
+      return
+    }
+  }
+  match attention_beside.v {
+    Some((st, se, _, _)) if st == r.station && se == r.session => ()
+    _ => attention_beside.v = Option::None
+  }
+}
+
+///|
+/// A row of 待处理 (`i`, of workspace `ws`) opened beside its list (大屏, 中屏): its chat in the pane, the list kept,
+/// at what waits in it (a card's post: go_to); a chat of another workspace opened here as it is, no switch.
+fn attention_open_beside(i : codec::Json) -> Unit {
+  if attention_is_system(i) {
+    return
+  }
+  let v = Some(i)
+  let chat = attention_chat(i)
+  wide.attention_pick.set(attention_key(i))
+  if settings::text(v, "kind") == "wait" && settings::field(v, "seq") is Some(codec::Json::Number(seq, _)) {
+    sfbase::go_to(chat, seq)
+  }
+  sfbase::history_push()
+  let pages = sfbase::app.nav.pages()
+  if pages.length() == 0 || pages[0] != .Place("attention") {
+    sfbase::go_place("attention", kept=true) |> ignore
+  }
+  match sfbase::app.nav.top() {
+    .Chat(open) if open.station == chat.station && open.session == chat.session => ()
+    .Chat(_) => sfbase::app.nav.replace(.Chat(chat))
+    _ => sfbase::app.nav.push(.Chat(chat))
+  }
+  show_page()
+}
+
+///|
+/// On from chat `r`, done with beside 待处理 (answered, read, archived, let go): the next of the list as it shows
+/// without it, from where it was (the one after it, else the one before); with none left, the list's own page (its
+/// empty state). Only where it is open beside the list now; nothing otherwise.
+pub fn attention_advance(src : sfbase::Source, w : sfbase::Workspace, r : sfbase::ChatRef) -> Unit {
+  guard attention_open_chat() is Some(open) && open.station == r.station && open.session == r.session else { return }
+  let items = collections::arr_filter(signals::untracked(fn() { attention_view_items(src, w) }), fn(it) { !attention_is_system(it.1) && !attention_is(it.1, r) && !attention.gone.contains(attention_key(it.1)) })
+  let at = match attention_beside.v {
+    Some((st, se, _, k)) if st == r.station && se == r.session => k
+    _ => 0
+  }
+  attention_beside.v = Option::None
+  if items.length() == 0 {
+    sfbase::close_page(.Chat(r)) |> ignore
+    return
+  }
+  let next = items[if at < items.length() { at } else { items.length() - 1 }]
+  attention_open_beside(next.1)
+}
+
+///|
+/// The row of 待处理 of chat `r` as the view lists it now (let go here or not), if it does.
+fn attention_row_of(src : sfbase::Source, w : sfbase::Workspace, r : sfbase::ChatRef) -> Option[codec::Json] {
+  for it in signals::untracked(fn() { attention_view_items(src, w) }) {
+    if attention_is(it.1, r) {
+      return Some(it.1)
+    }
+  }
+  Option::None
+}
+
+///|
+/// Whether the raw, unfiltered `workspaceMarks` topic still lists any un-dismissed `wait` item for chat `r`
+/// (across all workspaces, including muted). Returns `None` while the topic is waiting or empty (reconnect placeholder),
+/// so switching tabs/workspaces or a transient empty frame never falsely triggers auto-advance.
+fn attention_has_raw_wait(src : sfbase::Source, r : sfbase::ChatRef) -> Option[Bool] {
+  let topic = src.topic("workspaceMarks", sfbase::marks_items_asked()).get()
+  if topic.waiting {
+    return Option::None
+  }
+  guard topic.error is Option::None && settings::field(topic.value, "workspaces") is Some(codec::Json::Object(by)) else {
+    return Option::None
+  }
+  if by.length() == 0 {
+    return Option::None
+  }
+  let it = collections::ordered_map_iter_lazy(by)
+  while true {
+    match (it.next)() {
+      Some((_, mark)) => {
+        for item in settings::items(Some(mark), "items") {
+          if settings::text(Some(item), "kind") == "wait" && attention_is(item, r) && !attention.gone.contains(attention_key(item)) {
+            return Some(true)
+          }
+        }
+      }
+      Option::None => break
+    }
+  }
+  Some(false)
+}
+
+///|
+/// ⌘⇧M beside 待处理: the chat open read (its unread), or its failure let go, and on to the next; a pending decision
+/// card (`wait`) is never dismissed by ⌘⇧M (it only advances to the next item). Whether it took the key.
+pub fn attention_read_open(src : sfbase::Source, w : sfbase::Workspace) -> Bool {
+  guard attention_open_chat() is Some(r) else { return false }
+  match attention_row_of(src, w, r) {
+    Some(i) => {
+      let kind = settings::text(Some(i), "kind")
+      let act = if kind == "done" {
+        attention_read_one(src, i)
+      } else if kind == "alert" {
+        attention_dismiss(src, i)
+      } else {
+        Option::None
+      }
+      match act {
+        Some(f) => f()
+        Option::None => ()
+      }
+    }
+    Option::None => ()
+  }
+  attention_advance(src, w, r)
+  true
+}
+
+///|
+/// ⌥↑ ⌥↓ beside 待处理: the row before (-1) or after (1) the chat open, as the list shows; none open, its first. Whether
+/// it took the key.
+pub fn attention_neighbour(src : sfbase::Source, w : sfbase::Workspace, way : Int) -> Bool {
+  guard side_place() == "attention" else { return false }
+  let (all_flat, _) = signals::untracked(fn() { attention_flat_items(src, w) })
+  let flat = collections::arr_filter(all_flat, fn(x) { !attention_is_system(x.2) })
+  guard flat.length() > 0 else { return true }
+  let at = match attention_open_chat() {
+    Some(r) => {
+      let sel = signals::untracked(fn() { attention_selected_key(flat, r) })
+      let mut found = -1
+      for k, x in flat {
+        if attention_key(x.2) == sel {
+          found = k
+          break
+        }
+      }
+      if found >= 0 {
+        found + way
+      } else {
+        match attention_beside.v {
+          // (no more listed: the one now where it was is the next)
+          Some((st, se, _, k)) if st == r.station && se == r.session => if way > 0 { k } else { k - 1 }
+          _ => 0
+        }
+      }
+    }
+    Option::None => 0
+  }
+  if at >= 0 && at < flat.length() {
+    attention_open_beside(flat[at].2)
+  }
+  true
+}
+
+///|
+/// The view's first actionable row (`alert` or `wait`) opened beside it, where none is open (待处理 come to on 大屏
+/// or 中屏). Never auto-lands unread `done` rows so opening the inbox does not silently swallow unread state.
+fn attention_land(src : sfbase::Source, w : sfbase::Workspace) -> Unit {
+  guard sfbase::app.nav.top() == .Place("attention") else { return }
+  for it in signals::untracked(fn() { attention_view_items(src, w) }) {
+    if attention_is_system(it.1) { continue }
+    let kind = settings::text(Some(it.1), "kind")
+    if kind == "alert" || kind == "wait" {
+      attention_open_beside(it.1)
+      return
+    }
+  }
+}

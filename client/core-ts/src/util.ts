@@ -1,6 +1,11 @@
 // Bytes and text the core needs on every host (Node, a browser's worker, Hermes): UTF-8, base64, hex, SHA-256, and
 // JSON as the Rust core reads and writes it (objects' keys in order, as serde_json without preserve_order keeps them).
 
+import { B64 } from "../../base64.ts";
+export { base64, base64url } from "../../base64.ts";
+import { isObject, toJson, type Json } from "../../json.ts";
+export { arr, compareKeys, get, isObject, sorted, toJson, type Json, type JsonObject } from "../../json.ts";
+export { local, localDay, remEuclid } from "../../calendar.ts";
 import { walked } from "./work.ts";
 
 const encoder = new TextEncoder();
@@ -12,62 +17,6 @@ export function utf8(text: string): Uint8Array {
 
 export function fromUtf8(bytes: Uint8Array): string {
   return decoder.decode(bytes);
-}
-
-/// The day a moment falls on where the clock is `offsetMin` east of UTC, in days since 1970.
-export function localDay(ms: number, offsetMin: number): number {
-  return Math.floor((ms + offsetMin * 60_000) / 86_400_000);
-}
-
-export function remEuclid(a: number, b: number): number {
-  return ((a % b) + b) % b;
-}
-
-/// A local time's parts: [year, month 1–12, day, weekday 0 = Sunday, hour, minute].
-export function local(ms: number, offsetMin: number): [number, number, number, number, number, number] {
-  const at = ms + offsetMin * 60_000;
-  const days = Math.floor(at / 86_400_000);
-  const inDay = Math.trunc(Math.trunc(at - days * 86_400_000) / 60_000);
-  const z = days + 719_468;
-  const era = Math.floor(z / 146_097);
-  const doe = z - era * 146_097;
-  const yoe = Math.trunc((doe - Math.trunc(doe / 1460) + Math.trunc(doe / 36_524) - Math.trunc(doe / 146_096)) / 365);
-  const doy = doe - (365 * yoe + Math.trunc(yoe / 4) - Math.trunc(yoe / 100));
-  const mp = Math.trunc((5 * doy + 2) / 153);
-  const d = doy - Math.trunc((153 * mp + 2) / 5) + 1;
-  const m = mp < 10 ? mp + 3 : mp - 9;
-  const y = yoe + era * 400 + (m <= 2 ? 1 : 0);
-  const weekday = remEuclid(days + 4, 7);
-  return [y, m, d, weekday, Math.trunc(inDay / 60), inDay % 60];
-}
-
-const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-const B64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-function encode64(bytes: Uint8Array, alphabet: string, pad: boolean): string {
-  let out = "";
-  let i = 0;
-  for (; i + 2 < bytes.length; i += 3) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
-    out += alphabet[(n >> 18) & 63]! + alphabet[(n >> 12) & 63]! + alphabet[(n >> 6) & 63]! + alphabet[n & 63]!;
-  }
-  const rest = bytes.length - i;
-  if (rest === 1) {
-    const n = bytes[i]! << 16;
-    out += alphabet[(n >> 18) & 63]! + alphabet[(n >> 12) & 63]! + (pad ? "==" : "");
-  } else if (rest === 2) {
-    const n = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
-    out += alphabet[(n >> 18) & 63]! + alphabet[(n >> 12) & 63]! + alphabet[(n >> 6) & 63]! + (pad ? "=" : "");
-  }
-  return out;
-}
-
-export function base64(bytes: Uint8Array): string {
-  return encode64(bytes, B64, true);
-}
-
-export function base64url(bytes: Uint8Array): string {
-  return encode64(bytes, B64URL, false);
 }
 
 /// Each character's value in standard base64 (-1: not one of its letters), by its char code.
@@ -176,14 +125,6 @@ export function sha256(data: Uint8Array): Uint8Array {
   return out;
 }
 
-/// A JSON value (serde_json::Value).
-export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
-export type JsonObject = { [key: string]: Json };
-
-export function isObject(v: unknown): v is JsonObject {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
 /// serde_json's equality: objects by their keys whatever the order, numbers by value.
 export function equal(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -203,32 +144,6 @@ export function equal(a: unknown, b: unknown): boolean {
     if (!equal((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
   }
   return true;
-}
-
-/// Keys sorted at every level, as serde_json (a BTreeMap) keeps them: what the Rust core writes and sends.
-export function sorted(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(sorted);
-  if (isObject(v)) {
-    const out: Record<string, unknown> = {};
-    for (const k of Object.keys(v).sort(compareKeys)) out[k] = sorted(v[k]);
-    return out;
-  }
-  return v;
-}
-
-/// Rust's string order: by UTF-8 bytes (code points), not UTF-16 units.
-export function compareKeys(a: string, b: string): number {
-  if (a === b) return 0;
-  const la = a.length;
-  const lb = b.length;
-  for (let i = 0, j = 0; i < la && j < lb; ) {
-    const ca = a.codePointAt(i)!;
-    const cb = b.codePointAt(j)!;
-    if (ca !== cb) return ca < cb ? -1 : 1;
-    i += ca > 0xffff ? 2 : 1;
-    j += cb > 0xffff ? 2 : 1;
-  }
-  return la < lb ? -1 : la > lb ? 1 : 0;
 }
 
 /// What went out of the store as it is (output.ts): never changed after, so it is shared and not shaped again.
@@ -263,11 +178,6 @@ export function deepFreeze(v: unknown): void {
   if (v === null || typeof v !== "object" || Object.isFrozen(v) || ArrayBuffer.isView(v)) return;
   Object.freeze(v);
   for (const k of Object.keys(v)) deepFreeze((v as Record<string, unknown>)[k]);
-}
-
-/// JSON text as serde_json writes it: keys sorted.
-export function toJson(v: unknown): string {
-  return JSON.stringify(sorted(v));
 }
 
 export function toJsonBytes(v: unknown): Uint8Array {
@@ -315,14 +225,6 @@ export function f64(v: unknown): number | undefined {
 export function bool(v: unknown): boolean | undefined {
   return typeof v === "boolean" ? v : undefined;
 }
-export function arr(v: unknown): unknown[] | undefined {
-  return Array.isArray(v) ? v : undefined;
-}
 export function obj(v: unknown): Record<string, unknown> | undefined {
   return isObject(v) ? (v as Record<string, unknown>) : undefined;
-}
-/// `v.get(k)` on an object (undefined otherwise).
-export function get(v: unknown, k: string | number): unknown {
-  if (typeof k === "number") return Array.isArray(v) ? v[k] : undefined;
-  return isObject(v) ? v[k] : undefined;
 }

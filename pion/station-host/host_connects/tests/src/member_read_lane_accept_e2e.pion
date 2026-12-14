@@ -1,0 +1,186 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+
+// The read lane's acceptance on the real sessions actor, through the member door's queue as a device asks: every
+// thread of the slow queue held in a member's read (`POST /batch`, held till the test lets it go, however long that
+// is); meanwhile a write through the actor is answered and a read on the fast queue sees it, and the actor's
+// connection reads nothing. The slow queue filled to its most, one more is refused at once (`station.refused.busy`).
+// The station stopped with those reads held and queued, and one more read in the middle of a statement that would run
+// for ever: that statement is given up as the lane closes (its stop word), within the stop's watch (`STOP_MOST_MS`,
+// 20 s); the held ones, let go only after the close, start no statement; every ask is answered that the station is
+// stopping, none left hanging.
+
+// Every ask of `tokens` answered (a whole answer, or a stream's first part), within `ms`; the rest missing.
+fn rla_collect(plane : host_mesh::PlaneInbox, tokens : Array[Int64], got : Map[Int64, (Int, String)], ms : Int64) -> Array[Int64] {
+  let deadline = clock_monotonic_us() + ms * 1000L
+  let missing = fn() -> Array[Int64] {
+    let out : Array[Int64] = []
+    for t in tokens { if !got.contains(t) { out.push(t) } }
+    out
+  }
+  while missing().length() > 0 && clock_monotonic_us() < deadline {
+    match plane.input.recv_timeout(200L) {
+      Ok(Some(host_mesh::PlaneMessage::Told(t, st, _, body))) => if !got.contains(t) { got.set(t, (st, body)) }
+      Ok(Some(host_mesh::PlaneMessage::Streamed(t, st, _, first, _))) => if !got.contains(t) { got.set(t, (st, first)) }
+      _ => ()
+    }
+  }
+  missing()
+}
+
+fn rla_int(j : base_codec::Json, path : Array[String]) -> Int {
+  let mut cur = j
+  for k in path {
+    match base_codec::json_get(cur, k) { Some(x) => cur = x; None => return -1 }
+  }
+  match cur { Num(n, _) => n.to_int(); _ => -1 }
+}
+
+fn test_member_read_lane_acceptance(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/read-lane-accept"
+  let now_ms = clock_now_ms(w)
+  mrl_seed(data, now_ms)?
+  let admin_box = w7b_pub_box()?
+  let events_box = w7b_pub_box()?
+  let req_box = w7b_req_box()?
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop_actor = host_runtime::CancelToken::new()
+  let plane = host_mesh::PlaneInbox::new()
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+  // (the held reads' gates: each let go on every way out, or its lane thread would hold the actor's stop)
+  let gates : Array[(Channel[Bool], Channel[Bool])] = []
+  let gone = AtomicInt::new(0)
+  let let_go = fn() -> Unit { if gone.fetch_add(1) == 0 { for g in gates { let _ = g.1.send(true) } } }
+  scope(w, fn(s : Scope) -> Unit {
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+    let stopped = AtomicInt::new(0)
+    let stop = fn() -> Unit {
+      if stopped.fetch_add(1) == 0 {
+        host_runtime::cancel(stop_actor)
+        req_box.stop()
+        host_sessions::wake()
+      }
+    }
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready.recv() != Some(true) { return Err("host_sessions::run not ready") }
+      let _ = req_box.send(host_sessions::Request::Serving)
+      host_sessions::wake()
+      let (mq_opt, _) = w7b_drain_plane_queues(w, plane)
+      let (mq, mq_wid) = match mq_opt { Some(pair) => pair; None => return Err("missing MemberQueue") }
+      let viewer = mrl_viewer()
+      let hdrs = "{\"stillfail-lang\":\"en\"}"
+      let mut tok = 8000L
+      let put = fn(method : String, path : String, body : String) -> Int64 {
+        let t = tok
+        tok += 1L
+        let _ = mq.put(host_mesh::MemberNote::Asked(host_mesh::MemberAsk::new(viewer, method, path, hdrs, body, t, plane)))
+        w7b_wake_mesh(mq_wid)
+        t
+      }
+      let got : Map[Int64, (Int, String)] = Map::new()
+      let ask = fn(method : String, path : String, body : String) -> Result[(Int, String), String] {
+        let t = put(method, path, body)
+        let left = rla_collect(plane, [t], got, 5000L)
+        if left.length() > 0 { return Err(method + " " + path + ": no answer") }
+        Ok(got.get(t).unwrap_or((0, "")))
+      }
+      let status = fn() -> Result[base_codec::Json, String] {
+        let (st, b) = ask("GET", "/status", "")?
+        if st != 200 { return Err("GET /status " + st.to_string()) }
+        match base_codec::json_parse(b) {
+          Ok(j) => match base_codec::json_get(j, "edge") { Some(e) => match base_codec::json_get(e, "readLane") { Some(x) => Ok(x); None => Err("no readLane: " + b) }; None => Err("no edge: " + b) }
+          Err(e) => Err("status json: " + e)
+        }
+      }
+      // (an ask answered: the actor is past its start, where it started the lane)
+      let first = status()?
+      let lane = match host_sessions::member_read_lane_for(data) { Some(l) => l; None => return Err("no read lane started for the store") }
+      let slow_threads = rla_int(first, ["slow", "threads"])
+      let slow_most = rla_int(first, ["slow", "most"])
+      if slow_threads < 1 || slow_most <= slow_threads { return Err("the slow queue: " + base_codec::json_stringify(first)) }
+      let batch = "{\"gets\":[\"/threads/1/entries\",\"/sessions/s1\"]}"
+
+      // 1. Every slow thread held in a member's read.
+      let held : Array[Int64] = []
+      for _ in 0..<slow_threads {
+        let entered : Channel[Bool] = Channel::new(1)
+        let release : Channel[Bool] = Channel::new(1)
+        gates.push((entered, release))
+        lane.hold_next(entered, release)
+        held.push(put("POST", "/batch", batch))
+        match entered.recv_timeout(5000L) { Ok(Some(true)) => (); _ => return Err("a held read never reached the lane") }
+      }
+      // 2. Meanwhile a write through the actor is answered and read back on the fast queue; the actor reads nothing for
+      //    it (its meter's account once it answered an ask after them reading nothing there, `GET /devices`: `/status`
+      //    is a route it answers itself, reading there).
+      let actor_reads = fn() -> Result[Int, String] {
+        let (_, _) = ask("GET", "/devices", "")?
+        Ok(rla_int(lane.status_json(), ["actorReads"]))
+      }
+      let reads_before = actor_reads()?
+      let (st_w, b_w) = ask("POST", "/threads/2/messages", "{\"text\":\"written while held\"}")?
+      if st_w != 200 { return Err("a write while the reads are held: " + st_w.to_string() + " " + b_w) }
+      let (st_r, b_r) = ask("GET", "/threads/2/entries", "")?
+      if st_r != 200 || !b_r.contains("written while held") { return Err("the write read back while the reads are held: " + st_r.to_string() + " " + b_r) }
+      let reads_after = actor_reads()?
+      if reads_after != reads_before { return Err("reads on the actor's connection: " + (reads_after - reads_before).to_string() + " " + base_codec::json_stringify(lane.status_json())) }
+      let during = status()?
+      if rla_int(during, ["slow", "held"]) != slow_threads { return Err("the slow queue while held: " + base_codec::json_stringify(during)) }
+      for t in held { if got.contains(t) { return Err("a held read answered before it was let go") } }
+      // 3. The slow queue filled to its most: one more refused at once, busy.
+      let queued : Array[Int64] = []
+      for _ in 0..<(slow_most - slow_threads) { queued.push(put("POST", "/batch", batch)) }
+      let over = put("POST", "/batch", batch)
+      if rla_collect(plane, [over], got, 5000L).length() > 0 { return Err("the ask past a full queue was not answered") }
+      let (st_o, b_o) = got.get(over).unwrap_or((0, ""))
+      if st_o != 503 || !b_o.contains("station.refused.busy") { return Err("the ask past a full queue: " + st_o.to_string() + " " + b_o) }
+      for t in queued { if got.contains(t) { return Err("a queued read answered while every slow thread is held") } }
+      // 4. A read on the fast queue in the middle of a statement that ends only when the lane is stopped.
+      let in_sql : Channel[Bool] = Channel::new(1)
+      lane.hold_next_in_sql(in_sql)
+      let mid = put("GET", "/threads/2/entries", "")
+      match in_sql.recv_timeout(5000L) { Ok(Some(true)) => (); _ => return Err("the read held in a statement never reached the lane") }
+      if rla_collect(plane, [mid], got, 300L).length() == 0 { return Err("a read in a statement that never ends was answered before the stop") }
+      // 5. The station stops with those held, queued and mid-statement; the held let go once the lane closed.
+      let closed = lane.tell_when_closed()
+      stop()
+      match closed.recv_timeout(20000L) { Ok(Some(true)) => (); _ => return Err("the lane did not close within the stop's watch (20 s)") }
+      let_go()
+      let all : Array[Int64] = []
+      for t in held { all.push(t) }
+      for t in queued { all.push(t) }
+      all.push(mid)
+      let left = rla_collect(plane, all, got, 20000L)
+      if left.length() > 0 {
+        let ts : Array[String] = []
+        for t in left { ts.push(t.to_string()) }
+        return Err(left.length().to_string() + " of " + all.length().to_string() + " asks never answered once the station stopped: " + ts.join(","))
+      }
+      // (each read is taken, let go of or cut short after the stop began: told the station is stopping, never what a
+      // read the close cut short made of it)
+      for t in all {
+        let (st, b) = got.get(t).unwrap_or((0, ""))
+        if st != 503 || !b.contains("station.refused.station.stopping") { return Err("a queued read at the stop: " + st.to_string() + " " + b) }
+      }
+      Ok(())
+    })()
+    let_go()
+    stop()
+    let _ = outcome.send(res)
+  })
+  match outcome.try_recv() {
+    Ok(Some(r)) => r
+    _ => Err("read lane acceptance scope produced no outcome")
+  }
+}

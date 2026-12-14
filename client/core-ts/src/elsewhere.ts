@@ -163,6 +163,11 @@ export function heardFiles(text: string): { text: string; files: Heard[] } {
   return { text: attached.text, files: [...attached.files, ...unfetched.files] };
 }
 
+/// Upper bound (exclusive) on valid epoch-millisecond timestamps kept in `slack_said.at` (year 2286; 10-digit Unix
+/// seconds × 1000). Values outside `[0, MAX_SAID_AT)` came from treating an opaque large numeric message id (such as a
+/// WeChat iLink 64-bit `message_id`) as Unix seconds.
+export const MAX_SAID_AT = 10_000_000_000_000;
+
 /// What a transcript item says of Slack: what the agent sends there or was given from there (`said`), or the result of
 /// a call (`result`: its call's id, else none, then it is the item just before's).
 export function readItem(i: number, e: J): { said: Said[] } | { result: { call: string | null; failed: boolean; refused: boolean; ts: string | null } } | null {
@@ -181,15 +186,18 @@ export function readItem(i: number, e: J): { said: Said[] } | { result: { call: 
       // first message of a chat it opened (chat_create) was.
       const sent = m.agent ? sentHead(m.text) : null;
       if (!m.slack || m.text.trim() === "" || (sent !== null && !sent.opened)) return [];
-      // When it was said in Slack (a Unix epoch ts >= 2001, not a small sequence number like group/Comma), else when the agent was given it.
-      const ts = Number(m.ts);
+      // When it was said in Slack (a Unix epoch ts in seconds, 2001–2286, not a small sequence number like group/Comma
+      // or a large opaque id), else when the agent was given it: a Telegram or WeChat message's ts is its platform id,
+      // no time (station instructions.ts `timeAttr`).
       const to = m.thread ?? "";
+      const channel = to.split("/")[0]!;
+      const ts = format.isTelegramChat(channel) || format.isWeixinChat(channel) ? NaN : Number(m.ts);
       // Preserve raw station file trailers (`Attached files:` / `Unfetched files...`) verbatim so Slack mrkdwn
       // transforms (e.g. `*` / `~` in filenames) never mangle attachment metadata.
       const split = heardFiles(m.text);
       const trailer = split.files.length > 0 ? m.text.slice(split.text.length) : "";
       const rendered = split.files.length > 0 ? `${markdownOf(split.text)}${trailer}` : markdownOf(m.text);
-      return [{ i, k, out: false, call: null, user: m.user || null, who: m.name, at: Number.isFinite(ts) && (ts >= 1_000_000_000 || (ts > 0 && at < 1_000_000_000_000)) ? Math.trunc(ts * 1000) : at, to, text: rendered, failed: false, refused: false, agentIdentity: null, bot: m.agent }];
+      return [{ i, k, out: false, call: null, user: m.user || null, who: m.name, at: Number.isFinite(ts) && ts < 10_000_000_000 && (ts >= 1_000_000_000 || (ts > 0 && at < 1_000_000_000_000)) ? Math.trunc(ts * 1000) : at, to, text: rendered, failed: false, refused: false, agentIdentity: null, bot: m.agent }];
     });
     return said.length > 0 ? { said } : null;
   }

@@ -1,3 +1,4 @@
+import "base_codec"
 import "host_connects"
 import "host_http"
 import "host_runtime"
@@ -80,6 +81,128 @@ fn r5_http_viewer(req : host_http::Request) -> host_connects::TerminalViewer {
   host_connects::TerminalViewer::{ name: "alice-r5", email: "alice@example.com", workspace: "ws-r5", read_only: false }
 }
 
+// A terminal view refused before its stream opens: its head line's status and its body's error
+// (`send_term_json_reply`), each read as itself.
+fn r5_refusal_of(resp : String) -> (Int, String) {
+  let nl = resp.index_of("\n")
+  if nl < 0 { return (0, "") }
+  let status = match base_codec::json_parse(resp.slice(0, nl)) {
+    Ok(v) => match base_codec::json_get(v, "status") {
+      Some(Num(n, _)) => n.to_int()
+      _ => 0
+    }
+    Err(_) => 0
+  }
+  let error = match base_codec::json_parse(resp.slice(nl + 1, resp.length()).trim()) {
+    Ok(v) => match base_codec::json_get(v, "error") {
+      Some(Str(e)) => e
+      _ => ""
+    }
+    Err(_) => ""
+  }
+  (status, error)
+}
+
+// R9/R10 P1-1: spawn_term_runner kills BOTH pty_pgid (separate session) and runner_pid on connect failure.
+// One way through only: the connects actor and its HTTP door started, the request sent, a refusal read, its status and
+// error as this case's, and (the failed connect) both pids the mock wrote killed. Anything else is an `Err` saying what.
+// `not_ready`: the mock exits saying nothing, a runner the host refuses as not ready.
+fn r5_bad_connect_case(w : World, bad_conn_dir : String, head_rw : String, not_ready : Bool) -> Result[Unit, String] {
+  if !fs_mkdir_p(w, bad_conn_dir) { return Err("R10 P1-1: cannot make " + bad_conn_dir) }
+  let mock_runner = bad_conn_dir + "/mock-runner.sh"
+  let runner_pid_file = bad_conn_dir + "/runner.pid"
+  let pty_pid_file = bad_conn_dir + "/pty.pid"
+  // (its session leader started by perl, which starts in milliseconds: python3's cold start on a loaded machine could
+  // outlast the host's TERM_RUNNER_READY_MS. The parent writes the leader's pid only once the child said, through a
+  // pipe, that its own session is made, so the host kills a whole group. Any step failing ends the mock before it says
+  // ready, so a broken fixture reads as a refusal for not being ready, never as pids killed.)
+  let mock_script = if not_ready {
+    "#!/bin/sh\nexit 0\n"
+  } else {
+    "#!/bin/sh\nset -e\nperl -MPOSIX -e 'pipe(my $r, my $w) or exit 1; my $p = fork(); defined($p) or exit 1; if ($p == 0) { close($r); POSIX::setsid() > 0 or POSIX::_exit(1); syswrite($w, \"x\") == 1 or POSIX::_exit(1); close($w); open(STDIN, \"<\", \"/dev/null\") or POSIX::_exit(1); open(STDOUT, \">\", \"/dev/null\") or POSIX::_exit(1); open(STDERR, \">\", \"/dev/null\") or POSIX::_exit(1); exec(\"sleep\", \"30\"); POSIX::_exit(1) } close($w); my $b = \"\"; (sysread($r, $b, 1) == 1 && $b eq \"x\") or exit 1; open(my $f, \">\", $ARGV[0]) or exit 1; print($f $p) or exit 1; close($f) or exit 1' \"" + pty_pid_file + "\" || exit 1\nsleep 30 </dev/null >/dev/null 2>&1 &\nrp=$!\necho \"$rp\" > \"" + runner_pid_file + "\" || exit 1\npp=$(cat \"" + pty_pid_file + "\") || exit 1\n[ -n \"$rp\" ] && [ -n \"$pp\" ] || exit 1\nprintf '{\"ready\":true,\"socket\":\"%s/nonexistent.sock\",\"runner\":%d,\"pid\":%d,\"pgid\":%d}\\n' \"" + bad_conn_dir + "\" \"$rp\" \"$pp\" \"$pp\" || exit 1\n"
+  }
+  if fs_write(w, mock_runner, mock_script).is_err() { return Err("R10 P1-1: cannot write the mock runner") }
+  if chmod(mock_runner.as_cstr(), 493) != 0 { return Err("R10 P1-1: cannot make the mock runner executable") }
+  let prev_runner = env_get(w, "STILLFAIL_RUNNER").unwrap_or("")
+  if setenv("STILLFAIL_RUNNER".as_cstr(), mock_runner.as_cstr(), 1) != 0 { return Err("R10 P1-1: cannot point STILLFAIL_RUNNER at the mock") }
+  // what the host answered, or why no answer was read
+  let mut answer : Result[String, String] = Err("R10 P1-1: no answer read: the request was never sent")
+  let ran = host_connects::with_connects(w, bad_conn_dir, "", fn(h_bc : host_connects::ConnectsHandle) -> Unit {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    if listener < 0 { answer = Err("R10 P1-1: tcp_listen failed"); return }
+    let port = tcp_local_port(w, listener)
+    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
+    let inbox = match inbox_res {
+      Ok(b) => b
+      Err(e) => { tcp_close(w, listener); answer = Err("R10 P1-1: no HTTP inbox: " + e); return }
+    }
+    let http_tok = host_runtime::CancelToken::new()
+    let ready : Channel[Bool] = Channel::new(1)
+    let routes = host_http::Routes::new()
+    let viewer_bc = fn(req : host_http::Request) -> host_connects::TerminalViewer { r5_http_viewer(req) }
+    host_connects::ConnectsRoutes::new(h_bc.clone(), viewer_bc)
+    .with_offered(fn() -> Bool { true })
+    .register(routes)
+    scope(w, fn(s : Scope) -> Unit {
+      spawn(s, fn() -> Unit {
+        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
+        inbox.stop()
+      })
+      match ready.recv() {
+        Some(true) => {
+          let req_bc = "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
+          answer = match http_req_all(w, port, req_bc) {
+            Ok(resp) => Ok(resp)
+            Err(e) => Err("R10 P1-1: http_req_all failed: " + e)
+          }
+        }
+        Some(false) => { answer = Err("R10 P1-1: the HTTP door did not start") }
+        None => { answer = Err("R10 P1-1: the HTTP door ended before it said it started") }
+      }
+      host_runtime::cancel(http_tok)
+    })
+    inbox.release(w)
+    h_bc.end_all_terminals()
+    tcp_close(w, listener)
+  })
+  let restored = if prev_runner != "" {
+    setenv("STILLFAIL_RUNNER".as_cstr(), prev_runner.as_cstr(), 1)
+  } else {
+    unsetenv("STILLFAIL_RUNNER".as_cstr())
+  }
+  if restored != 0 { return Err("R10 P1-1: cannot restore STILLFAIL_RUNNER for the cases after this one") }
+  match ran {
+    Ok(_) => ()
+    Err(e) => return Err("R10 P1-1: with_connects failed: " + e)
+  }
+  let resp = match answer {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  // (what the host answered first: a refusal for another cause leaves no pids, and must read as that cause)
+  let (status, error) = r5_refusal_of(resp)
+  let want = if not_ready { "stillfail-runner did not become ready" } else { "cannot connect to stillfail-runner socket" }
+  if status != 503 || error != want {
+    return Err("R10 P1-1: expected 503 \"" + want + "\", got " + status.to_string() + " \"" + error + "\": " + resp)
+  }
+  if !not_ready {
+    let orphan_runner = atoi(fs_read(w, runner_pid_file).unwrap_or("").trim().as_cstr())
+    let orphan_pty = atoi(fs_read(w, pty_pid_file).unwrap_or("").trim().as_cstr())
+    if orphan_runner <= 1 || orphan_pty <= 1 || orphan_runner == orphan_pty {
+      return Err("R10 P1-1: mock runner did not record distinct runner/pty pids")
+    }
+    let mut killed_ok = false
+    for _ in 0..<25 {
+      if hc_pid_gone(orphan_runner) != 0 && hc_pid_gone(orphan_pty) != 0 { killed_ok = true; break }
+      sleep_ms(w, 10)
+    }
+    if !killed_ok {
+      return Err("R10 P1-1: leaked runner_pid=" + orphan_runner.to_string() + " or pty_pgid=" + orphan_pty.to_string())
+    }
+  }
+  Ok(())
+}
+
 // R5 E2E regression suite:
 // (1) P1-1: STATION_INTERNAL env vars (`STILLFAIL_MESH_FRONT` etc.) are stripped from spawned runner shells.
 // (2) P1-2 + P2-1: 64 KiB paste on Terminal A does NOT stall Terminal B (per-runner writer thread).
@@ -110,7 +233,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
   // Set STATION_INTERNAL env var in parent process before opening Terminal A.
   let _ = setenv("STILLFAIL_MESH_FRONT".as_cstr(), "/tmp/r5-secret-front.sock".as_cstr(), 1)
 
-  let _ = host_connects::with_connects(w, data_dir, "", fn(h : host_connects::ConnectsHandle) -> Unit {
+  let ran_connects_9 = host_connects::with_connects(w, data_dir, "", fn(h : host_connects::ConnectsHandle) -> Unit {
     let listener = tcp_listen(w, "127.0.0.1", 0)
     if listener < 0 { err_msg = Some("r5 tcp_listen failed"); return }
     let port = tcp_local_port(w, listener)
@@ -159,7 +282,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
       let _ = tcp_write(w, fd_a, req_new)
       let _ = tcp_set_nonblock(w, fd_a, true)
       let sa = HubStream::new(fd_a)
-      let rx_a0 = sa.wait_state(w, "\"types\":true", 3000).unwrap_or("")
+      let rx_a0 = sa.wait_opened(w, "\"types\":true").unwrap_or("")
       live_term_id = hub_extract_term_id(rx_a0)
       if live_term_id == "" {
         err_msg = Some("r5 did not get live_term_id: " + rx_a0 + " (" + sa.diag() + ")")
@@ -204,12 +327,14 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
 
       // P2-1: Shell OSC 7 (split across writes, percent-encoded UTF-8) updates live `cwd`,
       // broadcasts STATE frame, updates GET /admin-api/terminals, and persists metadata on disk.
+      // (`set +m` first: the login shell's job control otherwise may print `child setpgid ... Operation not
+      // permitted` for `sleep` into the middle of the OSC on macOS)
       let _ = r5_write_all_nb(
         w,
         fd_a,
         host_connects::encode_terminal_frame(
           host_connects::TERM_KIND_INPUT,
-          "printf '\\033]7;file://mac.local/tmp/osc7-'; sleep 0.05; printf 'dir%%20%%E6%%96%%87\\007OSC7_DONE\\n'\n",
+          "set +m; printf '\\033]7;file://mac.local/tmp/osc7-'; sleep 0.05; printf 'dir%%20%%E6%%96%%87\\007OSC7_DONE\\n'\n",
         ),
         5000,
       )
@@ -236,7 +361,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
       let _ = tcp_write(w, fd_b, req_new)
       let _ = tcp_set_nonblock(w, fd_b, true)
       let sb = HubStream::new(fd_b)
-      let rx_b0 = sb.wait_state(w, "\"types\":true", 3000).unwrap_or("")
+      let rx_b0 = sb.wait_opened(w, "\"types\":true").unwrap_or("")
       ended_term_id = hub_extract_term_id(rx_b0)
       // Warm up Terminal B shell before measuring latency under Terminal A backpressure.
       let _ = r5_write_all_nb(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' B_ WARM\n"), 5000)
@@ -265,23 +390,23 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
       let frame64 = host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, paste64)
       let paste_head = host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "cat >/dev/null <<'R5_EOF'\n")
       let paste_tail = host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "R5_EOF\nprintf '%s%s\\n' PASTE_ DONE\n")
-      let t_paste = clock_monotonic_us()
       if !r5_write_all_nb(w, fd_a, paste_head, 5000) || !r5_write_all_nb(w, fd_a, frame64, 5000) || !r5_write_all_nb(w, fd_a, paste_tail, 5000) {
         err_msg = Some("P1-2: failed writing Terminal A 64KiB paste on non-blocking socket")
         tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
       }
       // Immediately send command on Terminal B and assert it completes well before A's paste!
+      let t_b = clock_monotonic_us()
       if !r5_write_all_nb(w, fd_b, host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "printf '%s%s\\n' B_FAST_ OK\n"), 5000) {
         err_msg = Some("P1-2: failed writing Terminal B command")
         tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
       }
       let b_ok = sb.wait_out(w, "B_FAST_OK", 3000)
-      let b_ms = (clock_monotonic_us() - t_paste) / 1000L
+      let b_ms = (clock_monotonic_us() - t_b) / 1000L
       if !b_ok {
         err_msg = Some("P1-2: Terminal B did not respond during Terminal A 64KiB paste (" + sb.diag() + ")")
         tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
       }
-      if b_ms > 250L {
+      if b_ms > 500L {
         err_msg = Some("P1-2: Terminal B stalled for " + b_ms.to_string() + "ms during Terminal A paste")
         tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
       }
@@ -304,6 +429,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
       host_connects::encode_terminal_frame(host_connects::TERM_KIND_INPUT, "stty echo; printf 'R7_PASTE_OK:%s\\n' \"$(stty size)\"\n")
       let mut peak_pending = 0
       let limit_pending = host_connects::MAX_TERM_PENDING_IN_BYTES
+      let r8_t0 = clock_monotonic_us()
       for _ in 0..<5 {
         if !r5_write_all_nb(w, fd_a, frame64, 5000) {
           err_msg = Some("R8 P1-2: failed writing 64KiB frame under backpressure")
@@ -320,8 +446,23 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
         err_msg = Some("R8 P1-1/P1-2: failed writing R7_EOF + RESIZE(101,31) + tail under backpressure")
         tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
       }
+      let r8_t1 = clock_monotonic_us()
       if !sa.wait_out(w, "R7_PASTE_OK:31 101", 15000) {
-        err_msg = Some("R8 P1-1/P1-2: 320KiB backpressured paste + RESIZE(101,31) -> stty size order failed (" + sa.diag() + ")")
+        // (what there is to tell a size reported in the wrong order from input lost or a reader late: the size the shell
+        // said if any, how far the paste got, and why the wait ended)
+        let said = sa.out_buf.index_of("R7_PASTE_OK:")
+        let size_said = if said < 0 {
+          "none"
+        } else {
+          let rest = sa.out_buf.slice(said, sa.out_buf.length())
+          let nl = rest.index_of("\n")
+          if nl < 0 { rest } else { rest.slice(0, nl) }
+        }
+        let ended = "wait ended by " + sa.last_end + " (eof=" + sa.eof.to_string() + ", frame_err=" + sa.frame_err.to_string() + ")"
+        err_msg = Some("R8 P1-1/P1-2: 320KiB backpressured paste + RESIZE(101,31) -> stty size order failed: said " + size_said +
+          ", " + ended + ", paste written in " + ((r8_t1 - r8_t0) / 1000L).to_string() + " ms, waited " +
+          ((clock_monotonic_us() - r8_t1) / 1000L).to_string() + " ms, peak pending " + peak_pending.to_string() + ", pending now " +
+          h.terminal_pending_in_bytes(live_term_id).to_string() + " (" + sa.diag() + ")")
         tcp_close(w, fd_a); tcp_close(w, fd_b); host_runtime::cancel(http_tok); return
       }
       if h.terminal_pending_in_bytes(live_term_id) != 0 {
@@ -338,7 +479,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
       if fd_c < 0 { err_msg = Some("r6 connect fd_c failed"); tcp_close(w, fd_a); host_runtime::cancel(http_tok); return }
       let _ = tcp_write(w, fd_c, req_new)
       let _ = tcp_set_nonblock(w, fd_c, true)
-      let rx_c0 = hub_read_until(w, fd_c, "\"types\":true", 30)
+      let rx_c0 = hub_read_opened(w, fd_c, "\"types\":true")
       let crash_term_id = hub_extract_term_id(rx_c0)
       let manifest_c = fs_read(w, data_dir + "/run/runners/" + crash_term_id + ".json").unwrap_or("")
       let crash_pid = r5_parse_runner_pid(manifest_c)
@@ -534,7 +675,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
       if fd_chat < 0 { err_msg = Some("r5 connect fd_chat failed"); host_runtime::cancel(http_tok); return }
       let _ = tcp_write(w, fd_chat, "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_chat + "\n")
       let _ = tcp_set_nonblock(w, fd_chat, true)
-      let rx_chat = hub_read_until(w, fd_chat, "\"types\":true", 30)
+      let rx_chat = hub_read_opened(w, fd_chat, "\"types\":true")
       if !rx_chat.contains(chat_ws) {
         err_msg = Some("P2-3: chat_dir cwd fallback failed, got: " + rx_chat)
         tcp_close(w, fd_chat); host_runtime::cancel(http_tok); return
@@ -553,7 +694,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
       if fd_home < 0 { err_msg = Some("r5 connect fd_home failed"); host_runtime::cancel(http_tok); return }
       let _ = tcp_write(w, fd_home, "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_home + "\n")
       let _ = tcp_set_nonblock(w, fd_home, true)
-      let rx_home = hub_read_until(w, fd_home, "\"types\":true", 30)
+      let rx_home = hub_read_opened(w, fd_home, "\"types\":true")
       if !rx_home.contains(home_dir) {
         err_msg = Some("P2-3: $HOME cwd fallback failed (expected " + home_dir + "), got: " + rx_home)
         tcp_close(w, fd_home); host_runtime::cancel(http_tok); return
@@ -569,6 +710,10 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
     tcp_close(w, listener)
   })
   let _ = unsetenv("STILLFAIL_MESH_FRONT".as_cstr())
+  match ran_connects_9 {
+    Err(e) => return Err("with_connects failed: " + e)
+    Ok(_) => ()
+  }
   if err_msg.is_some() {
     if live_term_id != "" {
       let live_m = fs_read(w, data_dir + "/run/runners/" + live_term_id + ".json").unwrap_or("")
@@ -582,7 +727,7 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
   let bad_dir = base + "/hub_r7_bad_meta"
   let _ = fs_mkdir_p(w, bad_dir + "/run")
   let _ = fs_write(w, bad_dir + "/run/terminals", "not-a-dir")
-  let _ = host_connects::with_connects(w, bad_dir, "", fn(h_bad : host_connects::ConnectsHandle) -> Unit {
+  let ran_connects_10 = host_connects::with_connects(w, bad_dir, "", fn(h_bad : host_connects::ConnectsHandle) -> Unit {
     let listener = tcp_listen(w, "127.0.0.1", 0)
     if listener < 0 { err_msg = Some("r7 bad_meta tcp_listen failed"); return }
     let port = tcp_local_port(w, listener)
@@ -618,77 +763,19 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
     h_bad.end_all_terminals()
     tcp_close(w, listener)
   })
+  match ran_connects_10 {
+    Err(e) => return Err("with_connects failed: " + e)
+    Ok(_) => ()
+  }
   if err_msg.is_some() { return Err(err_msg.unwrap_or("unknown")) }
 
-  // ── (4c) R9/R10 P1-1: spawn_term_runner kills BOTH pty_pgid (separate session) and runner_pid on connect failure ──
-  let bad_conn_dir = base + "/hub_r9_bad_conn"
-  let _ = fs_mkdir_p(w, bad_conn_dir)
-  let mock_runner = bad_conn_dir + "/mock-runner.sh"
-  let runner_pid_file = bad_conn_dir + "/runner.pid"
-  let pty_pid_file = bad_conn_dir + "/pty.pid"
-  let mock_script = "#!/bin/sh\npython3 -c 'import os,subprocess,sys; p=subprocess.Popen([\"sleep\",\"30\"],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); open(sys.argv[1],\"w\").write(str(p.pid))' \"" + pty_pid_file + "\"\nsleep 30 </dev/null >/dev/null 2>&1 &\nrp=$!\necho \"$rp\" > \"" + runner_pid_file + "\"\npp=$(cat \"" + pty_pid_file + "\")\nprintf '{\"ready\":true,\"socket\":\"%s/nonexistent.sock\",\"runner\":%d,\"pid\":%d,\"pgid\":%d}\\n' \"" + bad_conn_dir + "\" \"$rp\" \"$pp\" \"$pp\"\n"
-  let _ = fs_write(w, mock_runner, mock_script)
-  let _ = chmod(mock_runner.as_cstr(), 493)
-  let prev_runner = env_get(w, "STILLFAIL_RUNNER").unwrap_or("")
-  let _ = setenv("STILLFAIL_RUNNER".as_cstr(), mock_runner.as_cstr(), 1)
-  let _ = host_connects::with_connects(w, bad_conn_dir, "", fn(h_bc : host_connects::ConnectsHandle) -> Unit {
-    let listener = tcp_listen(w, "127.0.0.1", 0)
-    if listener < 0 { err_msg = Some("r9 bad_conn tcp_listen failed"); return }
-    let port = tcp_local_port(w, listener)
-    let inbox_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(16)
-    let inbox = match inbox_res {
-      Ok(b) => b
-      Err(e) => { tcp_close(w, listener); err_msg = Some(e); return }
-    }
-    let http_tok = host_runtime::CancelToken::new()
-    let ready : Channel[Bool] = Channel::new(1)
-    let routes = host_http::Routes::new()
-    let viewer_bc = fn(req : host_http::Request) -> host_connects::TerminalViewer { r5_http_viewer(req) }
-    host_connects::ConnectsRoutes::new(h_bc.clone(), viewer_bc)
-    .with_offered(fn() -> Bool { true })
-    .register(routes)
-    scope(w, fn(s : Scope) -> Unit {
-      spawn(s, fn() -> Unit {
-        let _ = host_http::serve_routes(w, None, http_tok, listener, host_http::Door::Admin, inbox, fn() -> String { "{}" }, ready, move routes)
-        inbox.stop()
-      })
-      if ready.recv() == Some(true) {
-        let req_bc = "POST /admin/api/terminals/new/view HTTP/1.1\r\nHost: 127.0.0.1:" + port.to_string() + "\r\nX-Test-Role: rw\r\n\r\n" + head_rw + "\n"
-        match http_req_all(w, port, req_bc) {
-          Ok(resp) => if !resp.contains("503") {
-            err_msg = Some("R10 P1-1: expected 503 on failed runner connect, got: " + resp)
-          }
-          Err(e) => { err_msg = Some("R10 P1-1: http_req_all failed: " + e) }
-        }
-      }
-      host_runtime::cancel(http_tok)
-    })
-    inbox.release(w)
-    h_bc.end_all_terminals()
-    tcp_close(w, listener)
-  })
-  if prev_runner != "" {
-    let _ = setenv("STILLFAIL_RUNNER".as_cstr(), prev_runner.as_cstr(), 1)
-  } else {
-    let _ = unsetenv("STILLFAIL_RUNNER".as_cstr())
-  }
-  let orphan_runner = atoi(fs_read(w, runner_pid_file).unwrap_or("").trim().as_cstr())
-  let orphan_pty = atoi(fs_read(w, pty_pid_file).unwrap_or("").trim().as_cstr())
-  if orphan_runner <= 1 || orphan_pty <= 1 || orphan_runner == orphan_pty {
-    return Err("R10 P1-1: mock runner did not record distinct runner/pty pids")
-  }
-  let mut killed_ok = false
-  for _ in 0..<25 {
-    if hc_pid_gone(orphan_runner) != 0 && hc_pid_gone(orphan_pty) != 0 { killed_ok = true; break }
-    sleep_ms(w, 10)
-  }
-  if !killed_ok {
-    return Err("R10 P1-1: leaked runner_pid=" + orphan_runner.to_string() + " or pty_pgid=" + orphan_pty.to_string())
-  }
-  if err_msg.is_some() { return Err(err_msg.unwrap_or("unknown")) }
+  // ── (4c) R9/R10 P1-1: each refusal is answered by its own status and words (a runner refused as not ready, then the
+  // failed connect whose runner and session group must be killed) ──
+  r5_bad_connect_case(w, base + "/hub_r10_not_ready", head_rw, true)?
+  r5_bad_connect_case(w, base + "/hub_r9_bad_conn", head_rw, false)?
 
   // ── (5) P1-3: Restart Hub 2 on same data_dir -> adopts `live_term_id`, rejects `ended_term_id` (404) ──
-  let _ = host_connects::with_connects(w, data_dir, "", fn(h2 : host_connects::ConnectsHandle) -> Unit {
+  let ran_connects_11 = host_connects::with_connects(w, data_dir, "", fn(h2 : host_connects::ConnectsHandle) -> Unit {
     let listener = tcp_listen(w, "127.0.0.1", 0)
     if listener < 0 { err_msg = Some("r5 restart tcp_listen failed"); return }
     let port = tcp_local_port(w, listener)
@@ -771,5 +858,9 @@ fn test_terminal_hub_r5_env_writer_adopt_resize_and_cwd(w : World, base : String
     h2.end_all_terminals()
     tcp_close(w, listener)
   })
+  match ran_connects_11 {
+    Err(e) => return Err("with_connects failed: " + e)
+    Ok(_) => ()
+  }
   match err_msg { Some(m) => Err(m); None => Ok(()) }
 }

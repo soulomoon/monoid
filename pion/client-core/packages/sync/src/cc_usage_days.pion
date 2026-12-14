@@ -1,0 +1,292 @@
+// The daily usage index and its immutable blocks. See client/core-ts/src/db/usage-days.ts.
+// Only a detail read opens the bodies of days already on disk.
+
+import "base_codec"
+import "crypto"
+import "present"
+import "sql"
+import "store"
+
+fn ClientCore::daily_control(self : ClientCore, st : String) -> Option[base_codec::Json] {
+  match store::get_station_doc(self.db, st, kind="usage_index") {
+    sql::SqlResult::Ok(None) => Some(base_codec::Json::Null)
+    sql::SqlResult::Ok(Some(row)) => {
+      let index = cctu_parse_or_null(row.json)
+      if j_str(index, "scope").length() != 64 || !(present::cj_at(index, "blocks") is base_codec::Json::Arr(_)) { return None }
+      Some(index)
+    }
+    _ => None
+  }
+}
+
+fn daily_name(part : base_codec::Json) -> String {
+  j_str(part, "day") + "." + j_int(part, "part", fallback=-1).to_string()
+}
+
+fn daily_hashes(index : base_codec::Json) -> Array[String] {
+  let out : Array[String] = []
+  for part in present::cj_arr(index, "blocks") { out.push(j_str(part, "sha256")) }
+  out
+}
+
+fn daily_missing(index : base_codec::Json, have : Map[String, Bool]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  let parts = present::cj_arr(index, "blocks")
+  let mut bytes = 0L
+  let mut i = parts.length()
+  while i > 0 {
+    i -= 1
+    let part = parts[i]
+    if have.contains(j_str(part, "sha256")) { continue }
+    bytes += j_int64(part, "bytes")
+    if out.length() == 16 || (out.length() > 0 && bytes > 1048576L) { break }
+    out.push(part)
+  }
+  out
+}
+
+fn daily_body(body : String, visibility : String, block : base_codec::Json) -> Option[base_codec::Json] {
+  let value = cctu_parse_or_null(body)
+  let day = j_str(block, "day")
+  let rows = present::cj_arr(value, "rows")
+  if j_str(value, "scope") != visibility || j_str(value, "day") != day || present::cj_num(value, "part") != present::cj_num(block, "part") ||
+  rows.length() == 0 || !present::cj_is_obj(present::cj_at(value, "threads")) { return None }
+  for row in rows { if j_str(row, "day") != day { return None } }
+  Some(value)
+}
+
+fn daily_details_pending() -> base_codec::Json {
+  base_codec::json_obj([("detailsPreparing", base_codec::json_bool(true))])
+}
+
+fn ClientCore::daily_details(self : ClientCore, st : String, index : base_codec::Json, offline : Bool) -> Option[base_codec::Json] {
+  if !present::cj_is_obj(index) { return None }
+  let snap = if j_bool(index, "complete") { index } else if offline { present::cj_at(index, "previous") } else { return Some(daily_details_pending()) }
+  if !present::cj_is_obj(snap) { return None }
+  let head = match store::get_station_doc(self.db, st, kind=j_str(snap, "head")) {
+    sql::SqlResult::Ok(Some(row)) => cctu_parse_or_null(row.json)
+    _ => return Some(daily_details_pending())
+  }
+  if !present::cj_is_obj(head) { return Some(daily_details_pending()) }
+  let visibility = j_str(index, "scope")
+  let parts = present::cj_arr(snap, "blocks")
+  let bodies = match store::usage_bodies(self.db, st, visibility, daily_hashes(snap)) {
+    Some(bs) => bs
+    None => return Some(daily_details_pending())
+  }
+  let rows : Array[base_codec::Json] = []
+  let threads : Array[(String, base_codec::Json)] = []
+  let seen : Map[String, Bool] = Map::new()
+  for i in 0..<bodies.length() {
+    let v = match daily_body(bodies[i], visibility, parts[i]) {
+      Some(x) => x
+      None => return Some(daily_details_pending())
+    }
+    for r in present::cj_arr(v, "rows") { rows.push(r) }
+    for kv in present::cj_fields(present::cj_at(v, "threads")) {
+      if !seen.contains(kv.0) {
+        seen.set(kv.0, true)
+        threads.push(kv)
+      }
+    }
+  }
+  Some(present::cj_with(present::cj_with(head, "rows", base_codec::json_arr(rows)), "threads", base_codec::json_obj(threads)))
+}
+
+fn daily_row_day(row : base_codec::Json) -> String {
+  match row {
+    base_codec::Json::Arr(xs) if xs.length() > 0 => match xs[0] { base_codec::Json::Str(d) => d; _ => "" }
+    _ => ""
+  }
+}
+
+// What an index read asks beyond its path: the prefix and owners held, where they were said for the same read.
+fn daily_ask(old : base_codec::Json, path : String, lang : String) -> String {
+  if j_str(old, "path") != path || j_str(old, "lang") != lang { return "" }
+  let prefix = j_str(present::cj_at(old, "prefix"), "sha")
+  let owners = j_str(old, "owners")
+  (if prefix.length() > 0 { "&prefix=" + prefix } else { "" }) + (if owners.length() > 0 { "&owners=" + owners } else { "" })
+}
+
+// The rows and owners left out of an answer, put back of what is held. None where what is held is not what was said.
+fn ClientCore::daily_kept_back(self : ClientCore, st : String, answer : base_codec::Json, old : base_codec::Json) -> Option[base_codec::Json] {
+  let mut out = answer
+  let visibility = j_str(answer, "scope")
+  if present::cj_bool(answer, "prefixKept") == Some(true) {
+    let before = j_str(answer, "prefixBefore")
+    let prefix = present::cj_at(old, "prefix")
+    if j_str(old, "scope") != visibility || before.length() == 0 || j_str(prefix, "before") != before ||
+    j_str(prefix, "sha") != j_str(answer, "prefixSha") { return None }
+    let held = match store::get_station_doc(self.db, st, kind="usage_summary") {
+      sql::SqlResult::Ok(Some(row)) => cctu_parse_or_null(row.json)
+      _ => return None
+    }
+    let rollup = present::cj_at(answer, "rollup")
+    let held_rollup = present::cj_at(held, "rollup")
+    if present::cj_num(held, "tz") != present::cj_num(old, "tz") || !present::is_usage_rollup(held_rollup) || !present::is_usage_rollup(rollup) { return None }
+    let rows : Array[base_codec::Json] = []
+    for r in present::cj_arr(held_rollup, "rows") { if daily_row_day(r) < before { rows.push(r) } }
+    // The station keeps a prefix only of rows before the last day: none held here is no prefix of its.
+    if rows.length() == 0 { return None }
+    for r in present::cj_arr(rollup, "rows") {
+      if daily_row_day(r) < before { return None }
+      rows.push(r)
+    }
+    out = present::cj_with(out, "rollup", present::cj_with(rollup, "rows", base_codec::json_arr(rows)))
+  }
+  if present::cj_bool(answer, "ownersKept") == Some(true) {
+    let sha = j_str(answer, "ownersSha")
+    if j_str(old, "scope") != visibility || sha.length() == 0 || j_str(old, "owners") != sha { return None }
+    let header = match store::get_station_doc(self.db, st, kind=j_str(old, "head")) {
+      sql::SqlResult::Ok(Some(row)) => cctu_parse_or_null(row.json)
+      _ => return None
+    }
+    let owners = present::cj_at(header, "owners")
+    if !present::cj_is_obj(owners) { return None }
+    out = present::cj_with(out, "owners", owners)
+  }
+  Some(out)
+}
+
+fn daily_header(answer : base_codec::Json, rollup : base_codec::Json) -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = []
+  for k in ["from", "since", "detailSince", "reading", "prices", "people", "profiles", "history", "historyUnavailable"] {
+    if k == "historyUnavailable" && !j_bool(rollup, k) { continue }
+    match present::cj_get(rollup, k) { Some(v) => fields.push((k, v)); None => () }
+  }
+  for k in ["to", "owners", "remoteRuns"] {
+    match present::cj_get(answer, k) { Some(v) => fields.push((k, v)); None => () }
+  }
+  base_codec::json_obj(fields)
+}
+
+fn daily_index(
+  ask : UsagePartAsk,
+  old : base_codec::Json,
+  path : String,
+  lang : String,
+  tag : Option[String],
+  answer : base_codec::Json,
+) -> Option[base_codec::Json] {
+  let visibility = j_str(answer, "scope")
+  let rollup = present::cj_at(answer, "rollup")
+  let blocks = present::cj_at(answer, "blocks")
+  let remote = present::cj_at(answer, "remoteRuns") is base_codec::Json::Arr(_)
+  if present::cj_num(answer, "daily") != Some(1.0) || !plugin_hex64(visibility) || !(blocks is base_codec::Json::Arr(_)) ||
+  !present::is_usage_rollup(rollup) || j_bool(rollup, "detailsPreparing") || present::cj_num(rollup, "from") != Some(ask.from_ms.to_double()) ||
+  present::cj_num(answer, "to").is_none() || j_bool(rollup, "hasRemoteRuns") != remote ||
+  j_bool(rollup, "hasOwners") != present::cj_is_obj(present::cj_at(answer, "owners")) { return None }
+  let (first, _) = usage_day_of(ask.from_ms, ask.offset)
+  let mut day = ""
+  let mut part = -1
+  for b in present::cj_arr_of(blocks) {
+    let d = j_str(b, "day")
+    part = if d == day { part + 1 } else { 0 }
+    let size = j_int64(b, "bytes")
+    if d.length() != 10 || d < day || d < first || present::cj_num(b, "part") != Some(part.to_double()) ||
+    size <= 0L || present::cj_num(b, "bytes") != Some(size.to_double()) || !plugin_hex64(j_str(b, "sha256")) { return None }
+    for i in 0..<10 {
+      let c = d.code_unit_at(i)
+      if i == 4 || i == 7 { if c != 45 { return None } } else if c < 48 || c > 57 { return None }
+    }
+    day = d
+  }
+  let previous = if j_str(old, "scope") != visibility { base_codec::Json::Null } else if j_bool(old, "complete") {
+    base_codec::json_obj([("head", present::cj_at(old, "head")), ("blocks", present::cj_at(old, "blocks"))])
+  } else { present::cj_at(old, "previous") }
+  let head = if j_str(previous, "head") == "usage_head0" { "usage_head1" } else { "usage_head0" }
+  let before = j_str(answer, "prefixBefore")
+  let prefix_sha = j_str(answer, "prefixSha")
+  let prefix = if before.length() > 0 && plugin_hex64(prefix_sha) {
+    base_codec::json_obj([("before", base_codec::json_str(before)), ("sha", base_codec::json_str(prefix_sha))])
+  } else { base_codec::Json::Null }
+  let owners_sha = j_str(answer, "ownersSha")
+  let owners = if present::cj_is_obj(present::cj_at(answer, "owners")) && plugin_hex64(owners_sha) { base_codec::json_str(owners_sha) } else { base_codec::Json::Null }
+  Some(base_codec::json_obj([
+    ("scope", base_codec::json_str(visibility)), ("blocks", blocks), ("head", base_codec::json_str(head)), ("previous", previous),
+    ("complete", base_codec::json_bool(false)), ("tz", base_codec::json_int(ask.offset)), ("lang", base_codec::json_str(lang)),
+    ("path", base_codec::json_str(path)), ("etag", present::cj_opt_str(tag)), ("remote", base_codec::json_bool(remote)),
+    ("prefix", prefix), ("owners", owners),
+  ]))
+}
+
+fn daily_verified(visibility : String, asked : Array[base_codec::Json], answer : base_codec::Json) -> Array[(String, String)] {
+  if present::cj_num(answer, "daily") != Some(1.0) || j_str(answer, "scope") != visibility { return [] }
+  let expected : Map[String, base_codec::Json] = Map::new()
+  for b in asked { expected.set(daily_name(b), b) }
+  let valid : Array[(String, String)] = []
+  for got in present::cj_arr(answer, "blocks") {
+    let name = daily_name(got)
+    let part = match expected.get(name) { Some(b) => b; None => return [] }
+    expected.remove(name)
+    if present::cj_num(got, "part") != present::cj_num(part, "part") { return [] }
+    let body = j_str(got, "body")
+    let bytes = body.to_bytes()
+    let hash = j_str(part, "sha256")
+    if bytes.length().to_int64() == j_int64(part, "bytes") && crypto::sha256_hex(bytes) == hash && daily_body(body, visibility, part).is_some() {
+      valid.push((hash, body))
+    }
+  }
+  valid
+}
+
+// Return whether the station still owes blocks. A refused transaction changes no memo or pending event.
+fn ClientCore::save_daily(
+  self : ClientCore,
+  st : String,
+  index : base_codec::Json,
+  answer : Option[base_codec::Json],
+  bodies : Array[(String, String)],
+) -> Option[Bool] {
+  let visibility = j_str(index, "scope")
+  let have = match store::usage_hashes(self.db, st, visibility) { Some(h) => h; None => return None }
+  for p in bodies { have.set(p.0, true) }
+  let complete = daily_missing(index, have).length() == 0
+  let docs : Array[(String, String)] = []
+  let drop : Array[String] = []
+  let keep : Array[String] = []
+  let head = j_str(index, "head")
+  match answer {
+    Some(a) => {
+      let rollup = present::cj_at(a, "rollup")
+      let summary = base_codec::json_obj([("tz", present::cj_at(index, "tz")), ("rollup", rollup)])
+      docs.push((head, base_codec::json_stringify(daily_header(a, rollup))))
+      docs.push(("usage_summary", base_codec::json_stringify(summary)))
+    }
+    None => ()
+  }
+  let publish = answer.is_some() || complete != j_bool(index, "complete")
+  if publish {
+    let previous = if complete { base_codec::Json::Null } else { present::cj_at(index, "previous") }
+    for h in daily_hashes(index) { keep.push(h) }
+    for h in daily_hashes(previous) { keep.push(h) }
+    if !present::cj_is_obj(previous) { drop.push(if head == "usage_head0" { "usage_head1" } else { "usage_head0" }) }
+    if complete {
+      drop.push("usage")
+      drop.push("usage_meta")
+    }
+    let next = present::cj_with(present::cj_with(index, "complete", base_codec::json_bool(complete)), "previous", previous)
+    docs.push(("usage_index", base_codec::json_stringify(next)))
+  }
+  if !store::write_usage_days(self.db, st, visibility, self.rt.now(), bodies, docs, keep, drop, !publish && bodies.length() == 0) { return None }
+  if publish {
+    self.usage_memo.bump_usage_rev(st)
+    self.usage_memo.remove_doc(st)
+    match answer {
+      Some(a) => {
+        self.usage_memo.remove_rollup(st)
+        let _ = self.memo_daily_summary(st, present::cj_at(a, "rollup"), j_int(index, "tz"))
+      }
+      None => ()
+    }
+    self.notify_usage_consumers(st)
+  }
+  Some(!complete)
+}
+
+fn ClientCore::memo_daily_summary(self : ClientCore, st : String, rollup : base_codec::Json, offset : Int) -> UsageDocCached {
+  self.usage_memo.next_rev += 1L
+  let entry = UsageDocCached::{ raw_json: None, raw_doc: rollup, read: present::UsageRead::Said(rollup), index: None, rev: self.usage_memo.next_rev }
+  for d in [7, 30] { self.usage_memo.put_rollup(st, present::usage_rollup_key(offset, days=d), entry) }
+  entry
+}

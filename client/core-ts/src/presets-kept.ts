@@ -1,7 +1,6 @@
 // What the device keeps of its person's presets and starred models in each workspace (views/presets.ts carries them
 // between the workspace's stations; choose.ts reads them for the new chat's page): one record a workspace in its own
-// database, `presetRecords` (by the workspace's id): the person's records, deleted ones too, by id, and which of the
-// workspace's stations are from before (they answer no GET /presets/kept: read as before, never PUT to). The starred
+// database, `presetRecords` (by the workspace's id): the person's records, deleted ones too, and sync state. The starred
 // models are the new chat's `choice` record `ws:<ws>:liked`, a map of preset-records.ts `Stars` (a list from before
 // read as each key starred). The rule both sides keep is preset-records.ts; nothing here decides otherwise. Pure.
 import {
@@ -24,15 +23,13 @@ import { isObject } from "./util.ts";
 
 export const TABLE = "presetRecords";
 
-/// What the device keeps of `ws`: its person's records by id, and the ids of its stations from before (their GET
-/// /presets/kept answered `no route`).
+/// What the device keeps of `ws`: its person's records by id and per-station sync state.
 /// `owed`: the ids of its stations owed a carry of the records (one passed by while not reached, one whose read or PUT
 /// failed), `owedStars` the same of the stars; `met`, `metStars`: those whose records, whose stars, this device has
-/// read at least once (one from before counts as met). A stream that comes back resumed is asked only where its
+/// read at least once. A stream that comes back resumed is asked only where its
 /// station is owed or not met yet (a core that updated to this coming back on the cursor its last one kept).
 export type Held = {
   records: Record<string, KeptRecord>;
-  before: string[];
   owed: string[];
   owedStars: string[];
   owedPresetProjects: string[];
@@ -44,7 +41,6 @@ export type Held = {
 const NOTHING = Object.freeze([]) as unknown as string[];
 const NONE: Held = Object.freeze({
   records: Object.freeze({}) as Record<string, KeptRecord>,
-  before: NOTHING,
   owed: NOTHING,
   owedStars: NOTHING,
   owedPresetProjects: NOTHING,
@@ -55,19 +51,34 @@ const NONE: Held = Object.freeze({
 
 const ids = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 
-/// What is kept of `ws` (none kept: nothing). A record that does not read is left out.
-export function heldOf(data: { record(table: string, key: string): unknown }, ws: string): Held {
-  const raw = data.record(TABLE, ws);
-  if (!isObject(raw)) return NONE;
+type Records = { record(table: string, key: string): unknown };
+
+/// Views can show no presets when the row cannot be read. Writers must distinguish that from a missing row.
+export function heldOf(data: Records, ws: string): Held {
+  return readHeld(data, ws) ?? NONE;
+}
+
+export function readHeld(data: Records, ws: string): Held | null {
+  let raw: unknown;
+  try {
+    raw = data.record(TABLE, ws);
+  } catch {
+    return null;
+  }
+  if (raw === undefined) return NONE;
+  if (!isObject(raw)) return null;
   const records = isObject(raw.records) ? (raw.records as Record<string, KeptRecord>) : {};
+  // Older cores counted a station in `before` as met even when its routes were missing. Recheck both on
+  // resume. The next ordinary write drops the old marker along with those false acknowledgements.
+  const before = Array.isArray(raw.before) && raw.before.length > 0 ? new Set(raw.before) : null;
+  const met = (value: unknown) => before === null ? ids(value) : ids(value).filter((id) => !before.has(id));
   return {
     records,
-    before: ids(raw.before),
     owed: ids(raw.owed),
     owedStars: ids(raw.owedStars),
     owedPresetProjects: ids(raw.owedPresetProjects),
-    met: ids(raw.met),
-    metStars: ids(raw.metStars),
+    met: met(raw.met),
+    metStars: met(raw.metStars),
     metPresetProjects: ids(raw.metPresetProjects),
   };
 }
@@ -159,10 +170,8 @@ export function turns(records: readonly KeptRecord[], most = 100, bytes = 900_00
   return out;
 }
 
-/// A preset as a station from before lists it (GET /presets: its own folders without `station`) as a record of
-/// nobody said yet, made on that station (`address`): what the device takes it as once its person changes it here.
-/// Null where it does not check.
-export function fromBefore(p: unknown, address: string): PresetRecord | null {
+/// Recover an old {id, station} pick from its cached list. Local folders lacked a station address.
+export function cachedPick(p: unknown, address: string): PresetRecord | null {
   if (!isObject(p)) return null;
   const id = address.slice(address.lastIndexOf("/") + 1);
   const dirs = Array.isArray(p.dirs)

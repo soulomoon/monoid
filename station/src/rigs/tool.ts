@@ -1,6 +1,6 @@
 // station_use: how a chat's agent asks for one of the workspace's stations that only run tasks (a rig:
 // rigs/requests.ts), and hands it back.
-import type { Timeout } from "../../../client/core-ts/src/rig-form.ts";
+import type { Timeout } from "../../../shared/rig-form.ts";
 import type { Tool } from "../tools/mcp.ts";
 
 export const RIG_USE = {

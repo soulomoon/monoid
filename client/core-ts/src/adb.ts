@@ -924,25 +924,22 @@ export class Adb {
           // (one wait for the call's reads: past it, the locks as pinned here, the reads going on behind)
           const within = this.#env.personal.asked();
           yield* Effect.forEach(this.#env.subs(), (a) => Effect.ignore(this.#env.personal.refresh(a.sub, undefined, within), { log: "Unhandled", message: "personal lock read" }), { discard: true });
-          const read = yield* this.#env.personal.refresh(sub, undefined, within);
+          yield* this.#env.personal.refresh(sub, undefined, within);
           yield* this.#env.personal.makeKey();
+          // Under `nonCasHead` downgrade, dial the Cloud active root's devices via `laterHello` so PAKE confirmation
+          // replaces the old pin cleanly instead of dialling the old pinned root. Refresh from Cloud on cold restart
+          // when `#cloudSeen` is empty; fail closed if no foreign-root approvers exist rather than falling back to Root A.
+          if (this.#env.personal.standing(sub) === "member" && this.#env.personal.nonCasHead(sub) !== null) {
+            const approvers = yield* this.#env.personal.refreshNonCasHeadApprovers(sub);
+            if (this.#env.personal.standing(sub) === "member" && this.#env.personal.nonCasHead(sub) !== null) {
+              if (approvers.length === 0) {
+                return yield* Effect.fail(new CoreError("personal_no_approvers", t("core-misc.personal.unknown")));
+              }
+              return yield* this.#env.pair.begin([sub], approvers);
+            }
+          }
           // Every account here the other device can let it in to, on the one code.
           const others = this.#env.personal.outside(this.#env.subs().map((a) => a.sub));
-          // On its person's own lock already, their stations keeping another beside it (the vaults' `elsewhereText`): it
-          // asks to join that one, for this person alone (views/pair.ts `personalBegin`'s `elsewhere`), dialling the
-          // devices of the read that decided so: this one's, or, where it ran past the call's wait, the latest.
-          // Asked from the notice, this device no longer on its own lock as the read on the press found (`replaced`,
-          // `outside`): that request ends here, and the page is to be looked at again; never an ordinary hello in its
-          // place, which says this device's name and keys before any code.
-          if (call.elsewhere === true && this.#env.personal.standing(sub) !== "member") {
-            return yield* Effect.fail(new CoreError("personal_elsewhere_changed", t("core-misc.personal.elsewhereChanged")));
-          }
-          if (this.#env.personal.standing(sub) === "member" && !others.includes(sub)) {
-            const told = this.#env.personal.elsewhereDevices(sub, read ?? undefined);
-            if (told.length > 0) return yield* this.#env.pair.begin([sub], told);
-            // (asked from the notice, none told now: said so, never its own lock's devices asked instead)
-            if (call.elsewhere === true) return yield* Effect.fail(new CoreError("personal_elsewhere_unknown", t("core-misc.personal.elsewhereUnknown")));
-          }
           return yield* this.#env.pair.begin(others.includes(sub) ? others : [sub, ...others]);
         }));
       case "personalCode":
@@ -962,12 +959,6 @@ export class Adb {
       // A failed pending change to their lock, read: dropped.
       case "personalPendingDismiss":
         return this.#of(call.sub, (sub) => Effect.sync(() => (this.#env.personal.dismissPending(sub, call.id), null)));
-      // The devices told of (the vaults' `elsewhereText`) not theirs, the person says (这不是我的): never told again.
-      case "personalNotMine":
-        return this.#of(call.sub, (sub) => Effect.as(this.#env.personal.rejectElsewhere(sub, call.roots), null));
-      // 撤销 of the last 这不是我的: those devices told of again.
-      case "personalNotMineUndo":
-        return this.#of(call.sub, (sub) => Effect.as(this.#env.personal.undoElsewhere(sub, call.batch), null));
       case "personalForget":
         return this.#of(call.sub, (sub) => this.#env.personal.forget(sub, t("core-misc.personal.reason.forget")));
       case "personalRestart":
@@ -1188,7 +1179,7 @@ export class Adb {
     if (g.status !== "granted" || this.#revoked.has(g.id)) return null;
     const sub = this.#ownerAt(g.station);
     const chain = sub === null ? null : this.#env.personal.chain(sub);
-    return sub === null || chain === null ? null : this.check(g, g.station, sub, chain.devices, Math.floor(this.#env.host.nowMs() / 1000));
+    return sub === null || chain === null || chain.retired === true ? null : this.check(g, g.station, sub, chain.devices, Math.floor(this.#env.host.nowMs() / 1000));
   }
 
   /// The lock pinned here read, and what it lets this phone lend for, as soon as it is known whose it is: a phone started

@@ -28,7 +28,8 @@ pub fn sql_project_summary() -> String {
   "SELECT c.project, count(*), sum(CASE WHEN c.state IS NOT NULL THEN c.state IS 'run' ELSE c.running = 1 END), max(c.last_active),\n" +
   "        sum(c.tone IS 'alert'),\n" +
   "        sum(c.asks = 1),\n" +
-  "        sum(c.tone IS 'done')\n" +
+  "        sum(c.tone IS 'done'),\n" +
+  "        sum(coalesce(c.waiting = 1, 0))\n" +
   "      FROM chat AS c INDEXED BY chat_group\n" +
   "      WHERE c.station = ?1 AND c.archived = 0 AND coalesce(c.hidden, 0) = 0 AND coalesce(c.led, 0) = 0\n" +
   "      GROUP BY c.project"
@@ -299,13 +300,17 @@ pub struct ProjectInfo {
 
 /// `normalizeInfoMap` of `workspace_pref(ws, "choice:projectsInfo")`.
 pub fn projects_info(db : sql::Sql, ws : String) -> Map[String, ProjectInfo] {
+  match store::get_workspace_pref(db, ws, "choice:projectsInfo") {
+    sql::SqlResult::Ok(Some(t)) => projects_info_from(t)
+    _ => Map::new()
+  }
+}
+
+pub fn projects_info_from(t : String) -> Map[String, ProjectInfo] {
   let out : Map[String, ProjectInfo] = Map::new()
-  let raw = match store::get_workspace_pref(db, ws, "choice:projectsInfo") {
-    sql::SqlResult::Ok(Some(t)) => match base_codec::json_parse(t) {
-      base_codec::JsonParseResult::Ok(j) => j
-      base_codec::JsonParseResult::Err(_) => return out
-    }
-    _ => return out
+  let raw = match base_codec::json_parse(t) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return out
   }
   match raw {
     base_codec::Json::Obj(fs) => {
@@ -356,6 +361,7 @@ pub fn projects_info(db : sql::Sql, ws : String) -> Map[String, ProjectInfo] {
 pub struct ProjectCounts {
   pub mut chat_count : Int
   pub mut running_count : Int
+  pub mut waiting_count : Int
   pub mut alert_count : Int
   pub mut asking_count : Int
   pub mut unread_count : Int
@@ -369,46 +375,100 @@ fn num_int(row : Array[base_codec::Json], i : Int) -> Int {
   }
 }
 
-/// `projectSummary` of each station: by project, and the chats of none (`unclassifiedCount`).
-pub fn project_counts(db : sql::Sql, stations : Array[String]) -> sql::SqlResult[(Map[String, ProjectCounts], Int)] {
-  let agg : Map[String, ProjectCounts] = Map::new()
-  let mut unclassified = 0
-  for s in 0..<stations.length() {
-    let rows = match db.all(sql_project_summary(), params=[base_codec::json_str(stations[s])]) {
+/// Read all requested stations in one statement when the buckets are ready. Empty arrays mean a successful read.
+pub fn project_counts_by_station(db : sql::Sql, stations : Array[String]) -> sql::SqlResult[Map[String, Array[(String, ProjectCounts)]]] {
+  let out : Map[String, Array[(String, ProjectCounts)]] = Map::new()
+  if stations.length() == 0 { return sql::SqlResult::Ok(out) }
+  let args : Array[base_codec::Json] = []
+  let unique_stations : Array[String] = []
+  for st in stations {
+    if out.contains(st) { continue }
+    unique_stations.push(st)
+    args.push(base_codec::json_str(st))
+    out.set(st, [])
+  }
+  let batch = db.verified_tables.contains("chat_counts")
+  let stmt = if batch { store::CHAT_COUNTS_PROJECTS } else { sql_project_summary() }
+  let queries = if batch { [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(args)))] } else { args }
+  for i in 0..<queries.length() {
+    let rows = match db.all(stmt, params=[queries[i]]) {
       sql::SqlResult::Ok(r) => r
       sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     }
-    for i in 0..<rows.length() {
-      let row = rows[i]
-      let proj = sql::col_text(row, 0)
-      let count = num_int(row, 1)
-      if proj.length() == 0 {
-        unclassified += count
-        continue
+    for row in rows {
+      let st = if batch { sql::col_text(row, 8) } else { unique_stations[i] }
+      let counts = ProjectCounts::{
+        chat_count: num_int(row, 1),
+        running_count: num_int(row, 2),
+        waiting_count: num_int(row, 7),
+        alert_count: num_int(row, 4),
+        asking_count: num_int(row, 5),
+        unread_count: num_int(row, 6),
+        latest_active_at: sql::col_opt_int64(row, 3).unwrap_or(0L),
       }
-      let latest = match sql::col_opt_int64(row, 3) {
-        Some(v) => v
-        None => 0L
+      match out.get(st) {
+        Some(items) => items.push((sql::col_text(row, 0), counts))
+        None => ()
+      }
+    }
+  }
+  sql::SqlResult::Ok(out)
+}
+
+/// `projectSummary` of each station: by project, and the chats of none (`unclassifiedCount`).
+pub fn project_counts(db : sql::Sql, stations : Array[String], owner : Option[(RowsMemo, Int)] = None) -> sql::SqlResult[(Map[String, ProjectCounts], Int)] {
+  let cache = begin_summaries(db, stations, owner, false)
+  // Collect just the first occurrence of each miss. Keep every answer for this
+  // read even when it would not fit in the cache for subsequent reads.
+  let by_station : Map[String, Array[(String, ProjectCounts)]] = Map::new()
+  let missing : Array[String] = []
+  for st in stations {
+    if by_station.contains(st) { continue }
+    match cache {
+      Some(c) => match c.projects.rows.get(st) {
+        Some(rows) => { by_station.set(st, rows); continue }
+        None => ()
+      }
+      None => ()
+    }
+    by_station.set(st, [])
+    missing.push(st)
+  }
+  if missing.length() > 0 {
+    let fresh = match project_counts_by_station(db, missing) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(r) => r
+    }
+    for st in missing {
+      let rows = fresh.get(st).unwrap_or([])
+      by_station.set(st, rows)
+      match cache { Some(c) => c.projects.save(st, rows); None => () }
+    }
+  }
+  let agg : Map[String, ProjectCounts] = Map::new()
+  let mut unclassified = 0
+  for st in stations {
+    for item in by_station.get(st).unwrap_or([]) {
+      let (proj, part) = item
+      if proj.length() == 0 {
+        unclassified += part.chat_count
+        continue
       }
       match agg.get(proj) {
         Some(c) => {
-          c.chat_count += count
-          c.running_count += num_int(row, 2)
-          c.alert_count += num_int(row, 4)
-          c.asking_count += num_int(row, 5)
-          c.unread_count += num_int(row, 6)
-          if latest > c.latest_active_at {
-            c.latest_active_at = latest
-          }
+          c.chat_count += part.chat_count
+          c.running_count += part.running_count
+          c.waiting_count += part.waiting_count
+          c.alert_count += part.alert_count
+          c.asking_count += part.asking_count
+          c.unread_count += part.unread_count
+          if part.latest_active_at > c.latest_active_at { c.latest_active_at = part.latest_active_at }
         }
-        None =>
-        agg.set(proj, ProjectCounts::{
-          chat_count: count,
-          running_count: num_int(row, 2),
-          alert_count: num_int(row, 4),
-          asking_count: num_int(row, 5),
-          unread_count: num_int(row, 6),
-          latest_active_at: latest,
+        // The same station can occur again. Keep the aggregate independent of its source.
+        None => agg.set(proj, ProjectCounts::{
+          chat_count: part.chat_count, running_count: part.running_count, waiting_count: part.waiting_count,
+          alert_count: part.alert_count, asking_count: part.asking_count, unread_count: part.unread_count,
+          latest_active_at: part.latest_active_at,
         })
       }
     }
@@ -425,41 +485,111 @@ pub fn project_projects(
   cursor : String = "",
   q : String = "",
   collate : Option[(Array[String]) -> Option[Array[Int]]] = None,
+  owner : Option[(RowsMemo, Int)] = None,
 ) -> sql::SqlResult[base_codec::Json] {
-  let (agg, unclassified) = match project_counts(db, stations) {
+  let (agg, unclassified) = match project_counts(db, stations, owner~) {
     sql::SqlResult::Ok(x) => x
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
   }
-  let info = projects_info(db, ws_scope)
-  let info_names = info.keys()
-  for i in 0..<info_names.length() {
-    if agg.get(info_names[i]).is_none() {
-      agg.set(info_names[i], ProjectCounts::{ chat_count: 0, running_count: 0, alert_count: 0, asking_count: 0, unread_count: 0, latest_active_at: 0L })
-    }
-  }
-  sql::SqlResult::Ok(projects_page(agg, unclassified, info, ws_scope, pages, cursor, q, collate=collate))
+  sql::SqlResult::Ok(project_list_of(agg, unclassified, projects_info(db, ws_scope), ws_scope, pages, cursor, q, collate))
 }
 
-/// One page of `agg` (`projectsView` past its reads).
-pub fn projects_page(
-  agg : Map[String, ProjectCounts],
+/// Keep the counts from the database separate from projects that have only a note or refs.
+pub fn project_list_of(
+  counts : Map[String, ProjectCounts],
   unclassified : Int,
   info : Map[String, ProjectInfo],
   ws_scope : String,
   pages : ProjectPages,
   cursor : String,
   q : String,
-  collate : Option[(Array[String]) -> Option[Array[Int]]] = None,
+  collate : Option[(Array[String]) -> Option[Array[Int]]],
 ) -> base_codec::Json {
+  ProjectRows::new(counts, unclassified, info).page(ws_scope, pages, cursor, q, collate)
+}
+
+/// Keep only edits to the confirmed rows. A missing value in edits hides the old name.
+pub struct ProjectRows {
+  counts : Map[String, ProjectCounts]
+  info : Map[String, ProjectInfo]
+  edits : Map[String, Option[ProjectInfo]]
+  totals : Map[String, Option[ProjectCounts]]
+  mut unclassified : Int
+}
+
+pub fn ProjectRows::new(counts : Map[String, ProjectCounts], unclassified : Int, info : Map[String, ProjectInfo]) -> ProjectRows {
+  ProjectRows::{ counts, info, edits: Map::new(), totals: Map::new(), unclassified }
+}
+
+pub fn ProjectRows::entry(self : ProjectRows, name : String) -> Option[ProjectInfo] {
+  match self.edits.get(name) { Some(v) => v; None => self.info.get(name) }
+}
+
+pub fn ProjectRows::put(self : ProjectRows, name : String, item : ProjectInfo) -> Unit {
+  self.edits.set(name, Some(item))
+}
+
+fn ProjectRows::stats(self : ProjectRows, name : String) -> Option[ProjectCounts] {
+  match self.totals.get(name) { Some(v) => v; None => self.counts.get(name) }
+}
+
+pub fn ProjectRows::chat_count(self : ProjectRows, name : String) -> Int {
+  match self.stats(name) { Some(c) => c.chat_count; None => 0 }
+}
+
+fn ProjectRows::exists(self : ProjectRows, name : String) -> Bool {
+  self.stats(name).is_some() || self.entry(name).is_some()
+}
+
+fn no_project_chats() -> ProjectCounts {
+  ProjectCounts::{ chat_count: 0, running_count: 0, waiting_count: 0, alert_count: 0, asking_count: 0, unread_count: 0, latest_active_at: 0L }
+}
+
+/// Move the summary once, never any individual chat. An existing destination keeps its own info.
+pub fn ProjectRows::move_name(self : ProjectRows, from : String, to : String, rename : Bool) -> Bool {
+  if !self.exists(from) || (rename && self.exists(to)) { return false }
+  let before = self.entry(from)
+  let part = self.stats(from)
+  self.edits.set(from, None)
+  self.totals.set(from, None)
+  if to == "" {
+    match part { Some(p) => self.unclassified += p.chat_count; None => () }
+    return true
+  }
+  if self.entry(to).is_none() { self.edits.set(to, before) }
+  match part {
+    Some(p) => {
+      let c = self.stats(to).unwrap_or(no_project_chats())
+      self.totals.set(to, Some(ProjectCounts::{
+        chat_count: c.chat_count + p.chat_count, running_count: c.running_count + p.running_count,
+        waiting_count: c.waiting_count + p.waiting_count, alert_count: c.alert_count + p.alert_count,
+        asking_count: c.asking_count + p.asking_count, unread_count: c.unread_count + p.unread_count,
+        latest_active_at: if c.latest_active_at > p.latest_active_at { c.latest_active_at } else { p.latest_active_at },
+      }))
+    }
+    None => ()
+  }
+  true
+}
+
+pub fn ProjectRows::page(
+  self : ProjectRows,
+  ws_scope : String,
+  pages : ProjectPages,
+  cursor : String,
+  q : String,
+  collate : Option[(Array[String]) -> Option[Array[Int]]],
+) -> base_codec::Json {
+  let unclassified = self.unclassified
   let cross = 0
   let nq = js_lower(js_trim(q))
-  let all = agg.keys()
   let matched : Array[String] = []
-  for i in 0..<all.length() {
-    if nq.length() == 0 || js_lower(all[i]).contains(nq) {
-      matched.push(all[i])
-    }
+  let take = fn(key : String) -> Unit {
+    if (nq == "" || js_lower(key).contains(nq)) && self.exists(key) { matched.push(key) }
   }
+  for key in self.counts.keys() { take(key) }
+  for key in self.info.keys() { if !self.counts.contains(key) { take(key) } }
+  for key in self.edits.keys() { if !self.counts.contains(key) && !self.info.contains(key) { take(key) } }
   let total = matched.length()
   let bucket = "projects:" + ws_scope + ":" + nq
   let head = fn(fields : Array[(String, base_codec::Json)]) -> base_codec::Json {
@@ -497,7 +627,7 @@ pub fn projects_page(
     }
   } else {
     sort_names_by(matched, fn(n : String) -> Int64 {
-      match agg.get(n) {
+      match self.stats(n) {
         Some(c) => c.latest_active_at
         None => 0L
       }
@@ -517,14 +647,15 @@ pub fn projects_page(
   let mut idx = start
   while idx < ordered.length() {
     let name = ordered[idx]
-    let stats = match agg.get(name) {
+    let stats = match self.stats(name) {
+      None if self.entry(name).is_some() => no_project_chats()
       Some(c) => c
       None => {
         idx += 1
         continue
       }
     }
-    let has_info = match info.get(name) {
+    let has_info = match self.entry(name) {
       Some(m) => m.note.is_some() || m.refs.length() > 0
       None => false
     }
@@ -534,6 +665,9 @@ pub fn projects_page(
         ("chatCount", base_codec::json_int(stats.chat_count)),
         ("runningCount", base_codec::json_int(stats.running_count)),
       ]
+      if stats.waiting_count > 0 {
+        fs.push(("waitingCount", base_codec::json_int(stats.waiting_count)))
+      }
       if stats.alert_count > 0 {
         fs.push(("alertCount", base_codec::json_int(stats.alert_count)))
       }
@@ -580,10 +714,11 @@ pub fn projects_page(
 // ── `tags` ──
 
 /// `tagSummary` of each station, summed by tag.
-pub fn tag_counts(db : sql::Sql, stations : Array[String]) -> sql::SqlResult[Map[String, Int]] {
+pub fn tag_counts(db : sql::Sql, stations : Array[String], owner : Option[(RowsMemo, Int)] = None) -> sql::SqlResult[Map[String, Int]] {
   let counts : Map[String, Int] = Map::new()
+  let cache = match begin_summaries(db, stations, owner, true) { Some(c) => Some(c.tags); None => None }
   for s in 0..<stations.length() {
-    let rows = match db.all(sql_tag_summary(), params=[base_codec::json_str(stations[s])]) {
+    let rows = match summary_rows(db, stations[s], sql_tag_summary(), cache) {
       sql::SqlResult::Ok(r) => r
       sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     }
@@ -606,8 +741,9 @@ pub fn project_tags(
   cursor : String = "",
   q : String = "",
   collate : Option[(Array[String]) -> Option[Array[Int]]] = None,
+  owner : Option[(RowsMemo, Int)] = None,
 ) -> sql::SqlResult[base_codec::Json] {
-  match tag_counts(db, stations) {
+  match tag_counts(db, stations, owner~) {
     sql::SqlResult::Ok(counts) => sql::SqlResult::Ok(tags_page(counts, stations, pages, cursor, q, collate=collate))
     sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
   }
@@ -810,17 +946,25 @@ fn slice_json_string(s : String, from : Int, max_bytes : Int) -> (String, Int) {
 /// The `project` topic's value (`projectDetailView`): its counts, and what `PROJECTS.jsonl` says of it a page at a
 /// time (the note first, in pages of DETAIL_NOTE_PAGE_BYTES, then its refs within DETAIL_PAGE_BUDGET). The note's
 /// cursor uses UTF-16 units, as the TypeScript core does.
-pub fn project_detail(db : sql::Sql, stations : Array[String], ws_scope : String, name : String, cursor : String = "") -> sql::SqlResult[base_codec::Json] {
-  let (agg, _) = match project_counts(db, stations) {
+pub fn project_detail(db : sql::Sql, stations : Array[String], ws_scope : String, name : String, cursor : String = "", owner : Option[(RowsMemo, Int)] = None) -> sql::SqlResult[base_codec::Json] {
+  let (agg, _) = match project_counts(db, stations, owner~) {
     sql::SqlResult::Ok(x) => x
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
   }
-  let (chat_count, running_count, latest) = match agg.get(name) {
-    Some(c) => (c.chat_count, c.running_count, c.latest_active_at)
-    None => (0, 0, 0L)
+  project_detail_of(agg, projects_info(db, ws_scope), name, cursor)
+}
+
+/// Compute the revision and the page from the same map, including edits still on their way.
+pub fn project_detail_of(agg : Map[String, ProjectCounts], info : Map[String, ProjectInfo], name : String, cursor : String) -> sql::SqlResult[base_codec::Json] {
+  ProjectRows::new(agg, 0, info).detail(name, cursor)
+}
+
+pub fn ProjectRows::detail(self : ProjectRows, name : String, cursor : String) -> sql::SqlResult[base_codec::Json] {
+  let (chat_count, running_count, waiting_count, latest) = match self.stats(name) {
+    Some(c) => (c.chat_count, c.running_count, c.waiting_count, c.latest_active_at)
+    None => (0, 0, 0, 0L)
   }
-  let info = projects_info(db, ws_scope)
-  let (note, refs) = match info.get(name) {
+  let (note, refs) = match self.entry(name) {
     Some(m) => (m.note, m.refs)
     None => (None, [])
   }
@@ -841,6 +985,9 @@ pub fn project_detail(db : sql::Sql, stations : Array[String], ws_scope : String
     fs.push(("refs", base_codec::json_arr(rs)))
     fs.push(("chatCount", base_codec::json_int(chat_count)))
     fs.push(("runningCount", base_codec::json_int(running_count)))
+    if waiting_count > 0 {
+      fs.push(("waitingCount", base_codec::json_int(waiting_count)))
+    }
     fs.push(("latestActiveAt", base_codec::json_int64(latest)))
     fs.push(("hasInfo", base_codec::json_bool(has_info)))
     fs.push(("infoRevision", base_codec::json_str(revision)))

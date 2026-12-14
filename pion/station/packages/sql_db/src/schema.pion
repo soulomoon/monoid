@@ -1,0 +1,250 @@
+// What `sqlite_master` holds, asked of a connection again and again (`has_schema`: is this table, index or trigger
+// there; `sqlite_master_sql`: its SQL), answered from memory kept across reads for as long as SQLite's schema cookie
+// (`PRAGMA schema_version`) stays what it was when it was read. Every change of the schema by any connection moves
+// the cookie, so nothing else need tell this. Scanning `sqlite_master` for each question (its rows hold every
+// statement's SQL: some hundred pages on a station's store) was most of what small reads touched.
+//
+// What is known is good only of committed schema: a cookie read inside a transaction that changed something itself
+// may be handed out again by an unrelated change once that transaction rolls back. So while this connection has a
+// write of its own open (`dirty`), questions go to `sqlite_master` as they come and nothing is kept.
+
+import "base_codec"
+import "sqlite_ffi"
+
+struct SchemaKnown {
+  /// The cookie what is kept was read under (-1: none).
+  mut cookie : Int64
+  /// `type:name` of every row of `sqlite_master`, read whole at once (`loaded`), with its rowid there: what its SQL is
+  /// looked up by, in a seek where a lookup by name reads the whole table (it has no index).
+  names : Map[String, Int64]
+  mut loaded : Bool
+  /// The SQL of what was asked for it, as it is asked.
+  sql : Map[String, Option[String]]
+  /// The cookie was read in the transaction open now: not read again till it ends or this connection writes.
+  mut checked : Bool
+  /// This connection wrote in the transaction open now.
+  mut dirty : Bool
+}
+
+fn SchemaKnown::new() -> SchemaKnown {
+  SchemaKnown::{ cookie: -1L, names: Map::new(), loaded: false, sql: Map::new(), checked: false, dirty: false }
+}
+
+fn SchemaKnown::forget(self : SchemaKnown) -> Unit {
+  self.cookie = -1L
+  self.names.clear()
+  self.loaded = false
+  self.sql.clear()
+  self.checked = false
+  self.dirty = false
+}
+
+/// After `exec` ran `sql`, the connection in a transaction before it or not (`was_auto`): a transaction begun or ended
+/// starts over; anything but beginning or ending one is taken as a write (a `PRAGMA`, `ROLLBACK TO` too).
+fn Db::schema_after_exec(self : Db, sql : String, was_auto : Bool) -> Unit {
+  let auto = self.raw.autocommit()
+  if auto || was_auto {
+    self.schema.checked = false
+    self.schema.dirty = false
+  }
+  if !is_tx_control_sql(sql) {
+    self.schema.checked = false
+    if !auto {
+      self.schema.dirty = true
+    }
+  }
+}
+
+/// Before a prepared statement steps: one SQLite does not call read-only is taken as a write. No read-only statement
+/// changes `main`'s schema (`ATTACH`/`DETACH` leave its `sqlite_master` as it is); transaction control, which is
+/// read-only, runs here through `exec`, and where it is prepared it has the cookie read again.
+fn Db::schema_note(self : Db, sql : String, reads_only : Bool) -> Unit {
+  if !reads_only {
+    self.schema.checked = false
+    if !self.raw.autocommit() {
+      self.schema.dirty = true
+    }
+  } else if is_tx_word(sql) {
+    self.schema.checked = false
+  }
+}
+
+/// The cookie now (`PRAGMA schema_version`: page 1's header, which every transaction reads as it begins), read as any
+/// other statement is: stepped to its end, metered and timed. The query observer alone is not told: it counts the
+/// statements a read runs against `sqlite_master` and its tables (tests hold reads to those counts), and this is
+/// asked beside them, at every question outside a transaction, not by the reads themselves.
+fn Db::schema_cookie(self : Db) -> Result[Int64, SqlError] {
+  let sql = "PRAGMA schema_version"
+  let ms0 = self.meter_start()
+  let t0 = self.timing_t0(ms0)
+  let kept = match self.prepared(sql, []) {
+    Ok(k) => k
+    Err(e) => {
+      self.meter_abort(ms0)
+      self.timing_finish("get", sql, t0, -1, Some(e.message))
+      return Err(e)
+    }
+  }
+  let mut rc = kept.stmt.step()
+  let mut got : Option[Int64] = None
+  if rc == sqlite_ffi::SQLITE_ROW {
+    got = Some(kept.stmt.column_int64(0))
+    rc = kept.stmt.step()
+  }
+  let _ = self.meter_done(kept, ms0, rc)
+  let out = if rc != sqlite_ffi::SQLITE_DONE {
+    Err(self.stmt_error(rc))
+  } else {
+    match got {
+      Some(cookie) => Ok(cookie)
+      None => Err(sql_error(rc, "PRAGMA schema_version gave no row"))
+    }
+  }
+  reset_stmt(kept.stmt)
+  match out {
+    Ok(_) => self.timing_finish("get", sql, t0, -1, None)
+    Err(e) => self.timing_finish("get", sql, t0, -1, Some(e.message))
+  }
+  out
+}
+
+/// Whether what is kept may answer now, after reading the cookie where it must be (outside a transaction, at every
+/// question; in one, once) and letting go of what was kept under another.
+fn Db::schema_usable(self : Db) -> Result[Bool, SqlError] {
+  let auto = self.raw.autocommit()
+  if !auto && self.schema.dirty {
+    return Ok(false)
+  }
+  if auto || !self.schema.checked {
+    let cookie = self.schema_cookie()?
+    if cookie != self.schema.cookie {
+      self.schema.forget()
+      self.schema.cookie = cookie
+    }
+    if !auto {
+      self.schema.checked = true
+    }
+  }
+  Ok(true)
+}
+
+fn Db::schema_row(self : Db, kind : String, name : String) -> Result[Option[String], SqlError] {
+  match self.first("SELECT sql FROM sqlite_master WHERE type=? AND name=?", [base_codec::json_str(kind), base_codec::json_str(name)]) {
+    Ok(Some(r)) => match r.get("sql") {
+      Some(base_codec::Json::Str(s)) => Ok(Some(s))
+      _ => Ok(Some(""))
+    }
+    Ok(None) => Ok(None)
+    Err(e) => Err(e)
+  }
+}
+
+/// Whether what was read of `sqlite_master` since the cookie was may be kept. Outside a transaction each statement is a
+/// snapshot of its own: another connection's change committed between the cookie's read and this one's moved the
+/// cookie, and what was read then is answered once and kept by nothing (all of it let go, the cookie too, to be read
+/// again at the next question). In a transaction the cookie and the read are of one snapshot.
+fn Db::schema_still(self : Db) -> Result[Bool, SqlError] {
+  if !self.raw.autocommit() {
+    return Ok(true)
+  }
+  let cookie = self.schema_cookie()?
+  if cookie == self.schema.cookie {
+    return Ok(true)
+  }
+  self.schema.forget()
+  Ok(false)
+}
+
+/// Whether what is kept, usable now (`schema_usable`), has `kind` `name`: `sqlite_master`'s names read whole the first
+/// time after its cookie moved.
+fn Db::schema_kept_has(self : Db, kind : String, name : String) -> Result[Bool, SqlError] {
+  if !self.schema.loaded {
+    let rows = self.all_rows("SELECT rowid, type, name FROM sqlite_master", [])?
+    let names : Map[String, Int64] = Map::new()
+    for i in 0..<rows.length() {
+      match (rows[i][0], rows[i][1], rows[i][2]) {
+        (base_codec::Json::Num(_, _), base_codec::Json::Str(t), base_codec::Json::Str(n)) =>
+        names.set(t + ":" + n, row_i64(rows[i][0]))
+        _ => ()
+      }
+    }
+    if !self.schema_still()? {
+      return Ok(names.contains(kind + ":" + name))
+    }
+    for k in names.keys() {
+      self.schema.names.set(k, names.get(k).unwrap_or(-1L))
+    }
+    self.schema.loaded = true
+  }
+  Ok(self.schema.names.contains(kind + ":" + name))
+}
+
+/// Whether `sqlite_master` has a row of `kind` (`table`, `index`, `trigger`, `view`) named `name`.
+pub fn Db::has_schema(self : Db, kind : String, name : String) -> Result[Bool, SqlError] {
+  if !self.schema_usable()? {
+    return match self.schema_row(kind, name) { Ok(r) => Ok(r is Some(_)); Err(e) => Err(e) }
+  }
+  self.schema_kept_has(kind, name)
+}
+
+/// The SQL `sqlite_master` keeps of `kind` `name` (`""` for none, as an automatic index's), or none where it has none.
+pub fn Db::sqlite_master_sql(self : Db, kind : String, name : String) -> Result[Option[String], SqlError] {
+  if !self.schema_usable()? {
+    return self.schema_row(kind, name)
+  }
+  if !self.schema_kept_has(kind, name)? {
+    return Ok(None)
+  }
+  let key = kind + ":" + name
+  match self.schema.sql.get(key) {
+    Some(known) => return Ok(known)
+    None => ()
+  }
+  let got = match self.schema.names.get(key) {
+    Some(rowid) => match self.first("SELECT type, name, sql FROM sqlite_master WHERE rowid = ?", [int64_to_json(rowid)])? {
+      Some(r) if base_codec::json_eq(row_val(r, "type"), base_codec::json_str(kind)) &&
+      base_codec::json_eq(row_val(r, "name"), base_codec::json_str(name)) => match r.get("sql") {
+        Some(base_codec::Json::Str(text)) => Some(text)
+        _ => Some("")
+      }
+      // (a row moved under a cookie read in another snapshot than this one: asked as it was)
+      _ => self.schema_row(kind, name)?
+    }
+    None => self.schema_row(kind, name)?
+  }
+  if self.schema_still()? {
+    self.schema.sql.set(key, got)
+  }
+  Ok(got)
+}
+
+/// What `sqlite_master` holds with SQL of its own (not SQLite's: no automatic index, `sqlite_sequence` or statistics), in
+/// the order it was made (rowid, the order a schema loads and triggers of one event fire in): `(type, name, sql)`.
+/// Read as it is now, never kept.
+pub fn Db::schema_statements(self : Db) -> Result[Array[(String, String, String)], SqlError] {
+  let rows = self.all_rows(
+    "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
+    [],
+  )?
+  let out : Array[(String, String, String)] = []
+  for i in 0..<rows.length() {
+    match (rows[i][0], rows[i][1], rows[i][2]) {
+      (base_codec::Json::Str(t), base_codec::Json::Str(n), base_codec::Json::Str(s)) => out.push((t, n, s))
+      _ => ()
+    }
+  }
+  Ok(out)
+}
+
+/// Whether `sqlite_master` holds zero rows (unfiltered, including `sqlite_*` internal objects). Read as it is now, never kept.
+pub fn Db::schema_is_empty(self : Db) -> Result[Bool, SqlError] {
+  let rows = self.all_rows("SELECT count(*) FROM sqlite_master", [])?
+  Ok(rows.length() > 0 && rows[0].length() > 0 && row_i64(rows[0][0]) == 0L)
+}
+
+fn row_i64(v : base_codec::Json) -> Int64 {
+  match v {
+    base_codec::Json::Num(d, repr) => parse_int64_strict(repr).unwrap_or(d.to_int64())
+    _ => -1L
+  }
+}

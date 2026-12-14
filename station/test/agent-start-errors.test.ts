@@ -222,6 +222,123 @@ test("after a non-update restart, the turn it cut off is ended as aborted and aw
   await r.close();
 });
 
+test("set to take up turns a crash cut off, a non-update restart takes the turn up again at once, once", async () => {
+  const { r, key, cut } = await cutOff();
+  r.edit((raw) => void (raw.resumeAfterCrash = true));
+  const claude = new FakeDriver("claude");
+  r.hub = r.newHub({ chats: (id) => (id === "cl" ? r.chat : undefined), drivers: [claude, new FakeDriver("codex")], internal: false });
+  await r.hub.takeUp();
+  r.hub.recover();
+  await settle();
+  assert.equal(claude.count(), 1, "taken up at once");
+  assert.ok(claude.last().prompts[0]!.includes("restarted while you were in the middle of a turn"));
+  assert.equal(r.hub.interruptedIn({ workspace: "", home: true }).count, 0, "nothing left for a person");
+  assert.deepEqual(r.store.listTurns(key).find((t) => t.id === cut.id)!.summary.detail, "other: cut off by restart");
+  const resumed = r.store.listTurns(key).at(-1)!;
+  assert.equal(resumed.summary.endedAt, null, "its resume runs");
+  // It crashes again as it goes on (a crash it may bring on itself): left for a person, not taken up again.
+  await r.hub.shutdown();
+  const again = new FakeDriver("claude");
+  r.hub = r.newHub({ chats: (id) => (id === "cl" ? r.chat : undefined), drivers: [again, new FakeDriver("codex")], internal: false });
+  await r.hub.takeUp();
+  r.hub.recover();
+  await settle();
+  assert.equal(again.count(), 0, "a turn cut off as it went on from one cut off is not taken up again by itself");
+  assert.deepEqual(r.store.listTurns(key).find((t) => t.id === resumed.id)!.summary.detail, "other: cut off by restart");
+  assert.deepEqual(r.hub.interruptedIn({ workspace: "", home: true }).items.map((i) => i.key), [key]);
+  // A person takes it up; a crash in a later turn of its own is taken up again.
+  assert.equal(r.hub.resumeInterrupted({ workspace: "", home: true }), 1);
+  await settle();
+  assert.equal(again.count(), 1);
+  await r.close();
+});
+
+/// Restarted after a crash with the station set to take such turns up: what the driver started.
+async function crashRestart(r: Rig) {
+  r.edit((raw) => void (raw.resumeAfterCrash = true));
+  const claude = new FakeDriver("claude");
+  r.hub = r.newHub({ chats: (id) => (id === "cl" ? r.chat : undefined), drivers: [claude, new FakeDriver("codex")], internal: false });
+  await r.hub.takeUp();
+  r.hub.recover();
+  await settle();
+  return claude;
+}
+
+test("set to take up turns a crash cut off, one that said all_done or asks a person is not taken up and keeps its state", async () => {
+  for (const declare of [
+    (r: Rig, key: string) => r.call(key, "chat_state", { kind: "all_done", done: "合进 main" }),
+    (r: Rig, key: string) => r.call(key, "chat_post", { to: `C1/${key.split(":")[2]}`, text: "这版可以合并吗？", kind: "need_human", need: "确认合并" }),
+  ]) {
+    const { r, key, cut } = await cutOff(declare);
+    const said = r.store.listTurns(key).find((t) => t.id === cut.id)!.summary.declared;
+    assert.ok(said === "final" || said === "need_human" || said === "block", `declared ${said}`);
+    const claude = await crashRestart(r);
+    assert.equal(claude.count(), 0, `a turn that said ${said} is not started again`);
+    const ended = r.store.listTurns(key).find((t) => t.id === cut.id)!.summary;
+    assert.deepEqual([ended.outcome, ended.declared], ["aborted", said], "its state kept");
+    await r.close();
+  }
+});
+
+test("set to take up turns a crash cut off, one that said it waits about a progress post is taken up", async () => {
+  const { r, key, cut } = await cutOff(async (r, key) => {
+    const to = `C1/${key.split(":")[2]}`;
+    await r.call(key, "chat_post", { to, text: "构建还在跑" });
+    const { ts } = r.store.db.prepare("SELECT ts FROM entries WHERE author_kind = 'agent' AND kind = 'message' ORDER BY at DESC, n DESC LIMIT 1").get() as { ts: string };
+    return r.call(key, "chat_state", { kind: "waiting", for: "构建跑完", seconds: 600, about: ts });
+  });
+  const said = r.store.db.prepare("SELECT declared, about_n FROM turns WHERE id = ?").get(cut.id) as { declared: string; about_n: number | null };
+  assert.equal(said.declared, "waiting");
+  assert.notEqual(said.about_n, null, "about its progress post");
+  const claude = await crashRestart(r);
+  assert.equal(claude.count(), 1, "a wait about a post asks nobody: taken up");
+  await r.close();
+});
+
+test("set to take up turns a crash cut off, a session marked running whose latest turn ended is let go, not started", async () => {
+  const { r, key, cut } = await cutOff();
+  r.store.db.prepare("UPDATE turns SET ended_at = started_at + 1, outcome = 'completed' WHERE id = ?").run(cut.id);
+  assert.equal(r.store.getSession(key)!.running, true);
+  const claude = await crashRestart(r);
+  assert.equal(claude.count(), 0, "no turn under way: nothing to take up");
+  assert.equal(r.store.getSession(key)!.running, false);
+  assert.equal(r.store.listTurns(key).length, 1, "no turn begun");
+  await r.close();
+});
+
+test("set to take up turns a crash cut off, a new message after a person let one cut off be is taken up at its first crash", async () => {
+  const { r, m, key } = await cutOff();
+  r.edit((raw) => void (raw.resumeAfterCrash = false));
+  const first = new FakeDriver("claude");
+  r.hub = r.newHub({ chats: (id) => (id === "cl" ? r.chat : undefined), drivers: [first, new FakeDriver("codex")], internal: false });
+  await r.hub.takeUp();
+  r.hub.recover();
+  await settle();
+  assert.equal(r.hub.dismissInterrupted({ workspace: "", home: true }), 1, "a person lets it be");
+  await r.hub.accept("cl", { ...m, ts: "1700000009.000100", text: "换个方向" });
+  await settle();
+  const fresh = r.store.listTurns(key).at(-1)!;
+  assert.equal(fresh.summary.endedAt, null, "the new message's turn runs");
+  await r.hub.shutdown();
+  const claude = await crashRestart(r);
+  assert.equal(claude.count(), 1, "its first crash is no crash loop: taken up");
+  assert.equal(r.hub.interruptedIn({ workspace: "", home: true }).count, 0);
+  await r.close();
+});
+
+test("off by default and as the setting is turned off: a non-update restart leaves the turn for a person", async () => {
+  const { r } = await cutOff();
+  r.edit((raw) => void (raw.resumeAfterCrash = false));
+  const claude = new FakeDriver("claude");
+  r.hub = r.newHub({ chats: (id) => (id === "cl" ? r.chat : undefined), drivers: [claude, new FakeDriver("codex")], internal: false });
+  await r.hub.takeUp();
+  r.hub.recover();
+  await settle();
+  assert.equal(claude.count(), 0);
+  assert.equal(r.hub.interruptedIn({ workspace: "", home: true }).count, 1);
+  await r.close();
+});
+
 test("after a non-update restart, an interrupted chat is listed under the title its agent gave it", async () => {
   const { r, key } = await cutOff();
   const thread = r.store.latestThread(key)!.thread.id;

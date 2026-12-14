@@ -14,6 +14,12 @@ const exists = (db: DatabaseSync, type: string, name: string) =>
 export const JOBS_ENDS = "SELECT id, state, ended_at FROM job_ends WHERE id IN (SELECT value FROM json_each(?1))";
 /// Until the old jobs are copied, the jobs table answers.
 export const JOBS_ENDS_BEFORE_BACKFILL = "SELECT id, state, ended_at FROM jobs WHERE id IN (SELECT value FROM json_each(?1))";
+/// Latest notices per job for batched `push_missed` startup checks (capped per job at PUSH_NOTICES_LIMIT).
+/// Reverse order on `(job_id, at)` lets SQLite stream directly from `job_notices_by_job` with no temp B-tree sort;
+/// `Store.addJobNotice` / `station_store::add_job_notice` already prune each job to at most 50 rows on insert.
+export const JOB_NOTICES_BATCH = "SELECT job_id, at, text FROM job_notices WHERE job_id IN (SELECT value FROM json_each(?1)) ORDER BY job_id DESC, at DESC, rowid DESC";
+/// Must match `sessions_remote::PUSH_NOTICES_LIMIT` (`said_k`) and `readops_core/src/jobs_ends.pion` `PUSH_NOTICES_LIMIT`.
+export const PUSH_NOTICES_LIMIT = 20;
 
 // After each write, the ids it may have changed are read again from jobs. REPLACE can remove another job by its token
 // without firing DELETE triggers, so the jobs a write may replace are staged before it; an ignored write fires no AFTER
@@ -91,18 +97,36 @@ export function jobEndsReady(db: DatabaseSync): boolean {
   return hasJobEnds(db) && jobEndsMeta(db)?.complete === 1;
 }
 
-/// A job's state and end time, as Jobs.collect and the remote tasks' expiry read them.
-export type JobEnd = { state: string; endedAt: number | null };
+/// A job's state and end time, as Jobs.collect and the remote tasks' expiry/push_missed read them.
+export type JobEnd = { state: string; endedAt: number | null; notices?: { at: number; text: string }[] };
 
 /// The state and end time of each job of `ids` the store has (a job it has not is left out): from job_ends once it holds
-/// every job (`ready`, else asked of the store), from jobs until then. The station's writer (Store.jobsEnds) and the
-/// readers' reference (test/reference-worker.ts `internalJobsEnds`) read it so; the readers' own is readops `jobs_ends`.
-export function readJobsEnds(db: DatabaseSync, ids: readonly string[], ready?: boolean): Record<string, JobEnd> {
+/// every job (`ready`, else asked of the store), from jobs until then. When `withNotices` is true, also attaches up to
+/// PUSH_NOTICES_LIMIT latest notices (`at DESC, rowid DESC`) per returned job in one indexed batch query. The station's
+/// writer (Store.jobsEnds) and the readers' reference (test/reference-worker.ts `internalJobsEnds`) read it so; the
+/// readers' own is readops `jobs_ends`.
+export function readJobsEnds(db: DatabaseSync, ids: readonly string[], ready?: boolean, withNotices = false): Record<string, JobEnd> {
   const out: Record<string, JobEnd> = {};
   if (ids.length === 0) return out;
   const rows = db.prepare(ready ?? jobEndsReady(db) ? JOBS_ENDS : JOBS_ENDS_BEFORE_BACKFILL).all(JSON.stringify(ids)) as
     { id: string; state: string; ended_at: number | null }[];
   for (const r of rows) out[r.id] = { state: r.state, endedAt: r.ended_at };
+  if (withNotices) {
+    const foundIds = Object.keys(out);
+    if (foundIds.length > 0) {
+      const grouped = new Map<string, { at: number; text: string }[]>();
+      const nrows = db.prepare(JOB_NOTICES_BATCH).all(JSON.stringify(foundIds)) as { job_id: string; at: number; text: string }[];
+      for (const nr of nrows) {
+        let list = grouped.get(nr.job_id);
+        if (list === undefined) {
+          list = [];
+          grouped.set(nr.job_id, list);
+        }
+        if (list.length < PUSH_NOTICES_LIMIT) list.push({ at: nr.at, text: nr.text });
+      }
+      for (const id of foundIds) out[id]!.notices = grouped.get(id) ?? [];
+    }
+  }
   return out;
 }
 

@@ -23,7 +23,7 @@ import { type AddressInfo, createServer as tcpServer, type Server, type Socket }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { after, test } from "node:test";
+import { after, afterEach, test } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
 import { type Entry, bodyHash, endpointBytes, entryHash, lockResetMessage, parseLockResetReceipt, signedBytes, wsTag } from "../../shared/lock.ts";
 import { loadMesh, type Connection, type Endpoint, type Stream as MeshStream } from "../src/mesh/native.ts";
@@ -52,10 +52,22 @@ const fresh = (what: string) => {
 };
 const children: ChildProcess[] = [];
 const cleanups: (() => void | Promise<void>)[] = [];
-after(async () => {
+async function drainCleanups() {
   for (const fn of cleanups.splice(0).reverse()) {
     try { await fn(); } catch {}
   }
+}
+// Each test owns a separate workspace. Take its cleanup stack before the first await
+// and let only this workspace's shutdown overlap the next test.
+let pending = Promise.resolve();
+afterEach(() => {
+  const previous = pending;
+  pending = drainCleanups();
+  return previous;
+});
+after(async () => {
+  await pending;
+  await drainCleanups();
   const left = children.filter((c) => c.exitCode === null && c.signalCode === null);
   for (const c of left) c.kill("SIGKILL");
   await Promise.all(left.map((c) => (c.exitCode === null && c.signalCode === null ? new Promise<void>((r) => c.once("exit", () => r())) : undefined)));
@@ -298,7 +310,7 @@ async function stations(ws: string, names: string[], build = "9300") {
     }, 20_000, () => s.run.err().slice(-2000));
   }
   cleanups.push(async () => {
-    for (const s of out) await s.run.stop().catch(() => {});
+    await Promise.all(out.map((s) => s.run.stop().catch(() => {})));
   });
   /// The station started again on its data, as a restart does.
   const restart = async (s: Station) => {
@@ -751,7 +763,7 @@ test("two stations of one lock: an entry one takes reaches the other through the
 });
 
 
-test("two stations of one workspace: a person's own lock a device brought to one reaches the other over the real mesh (lock.person.kept/offer/get), and an entry the other takes later comes back", { skip, timeout: 120_000 }, async () => {
+test("two stations of a workspace without safe mode on still.fail's plane: a person's own lock is kept level by the plane and the person's devices, never passed station to station (lock.person.*), each taking what the device brings it", { skip, timeout: 120_000 }, async () => {
   const WS = "01HPERSONPAIRPERSONPAIR004";
   const { grant, stations: [a, b] } = await stations(WS, ["alpha", "beta"]);
   const alice = new Log("alice");
@@ -763,16 +775,19 @@ test("two stations of one workspace: a person's own lock a device brought to one
   const [brought, said] = await ask(onA.conn, "POST", "/admin/api/lock/person", { chain: alice.entries });
   assert.equal(brought, 200, JSON.stringify(said));
   assert.equal(said.genesis, alice.genesis, JSON.stringify(said));
-  await given("beta keeps alice's lock from alpha", () => keptOn(b!).includes(alice.genesis), 30_000, () => `${a!.run.err().slice(-1500)}\n${b!.run.err().slice(-1500)}`);
-  // a laptop added on beta (its device brings the longer chain there): alpha takes it from beta
+  await given("alpha keeps alice's lock", () => keptOn(a!).includes(alice.genesis), 30_000, () => a!.run.err().slice(-1500));
+  // a laptop added (its device brings the longer chain to beta, and then to alpha: each takes it from the device)
   const laptop = dev();
   const added = alice.add("device", { key: laptop.key.id, id: laptop.base.hex, label: "laptop", sign_key: laptop.signer.id });
   const onB = await enter(b!);
   assert.equal(onB.line.ok, true, JSON.stringify(onB.line));
-  const [more, moreSaid] = await ask(onB.conn, "POST", "/admin/api/lock/person", { chain: alice.entries });
+  const [more, moreSaid] = await ask(onB.conn, "POST", "/admin/api/lock/person", { chain: alice.entries, keep: true });
   assert.equal(more, 200, JSON.stringify(moreSaid));
   assert.equal(moreSaid.length, 2, JSON.stringify(moreSaid));
-  await given("alpha takes the entry beta took", () => keptOn(a!).includes(added.sig.sig), 30_000, () => `${a!.run.err().slice(-1500)}\n${b!.run.err().slice(-1500)}`);
+  const [onAlpha, onAlphaSaid] = await ask(onA.conn, "POST", "/admin/api/lock/person", { chain: alice.entries, keep: true });
+  assert.equal(onAlpha, 200, JSON.stringify(onAlphaSaid));
+  assert.equal(onAlphaSaid.length, 2, JSON.stringify(onAlphaSaid));
+  for (const s of [a!, b!]) assert.ok(keptOn(s).includes(added.sig.sig), `${s.name} keeps the laptop's entry`);
   for (const s of [a!, b!]) assert.doesNotMatch(s.run.err(), /panic|SQLITE_BUSY|database is locked/i);
 });
 

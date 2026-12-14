@@ -1,24 +1,15 @@
-// Full differential parity test: pion/rules/js/rules-wasm.mjs vs rules/js/rules.js
-// Runs:
-//   1. Cloudflare Worker module-load constraint check (zero Math.random / crypto.getRandomValues at import)
-//   2. Export surface parity (all 36 functions)
-//   3. Direct unit/edge-case parity across form, role, fork, history, lock, vault, carried, supersedes
-//   4. Full station/test/rules-fork-check.ts random & scripted worlds (lock, person, M2/M5/M6/M7/M8/M9)
-//      comparing Pion Wasm against BOTH MoonBit JS (every call) and the TS models (0 diffs)
-//   5. Latency benchmark (Pion Wasm vs MoonBit JS) + .wasm artifact size report
+// The TS client still reads the same locks as the station and cloud. Compare every rule on
+// identical inputs, in addition to the wire vectors, TypeScript oracles and station models.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import module from "node:module";
 import { test } from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 const wasmPath = fileURLToPath(new URL("../js/rules.wasm", import.meta.url));
 const pionUrl = new URL("../js/rules-wasm.mjs", import.meta.url).href;
-const mbUrl = new URL("../../../rules/js/rules.js", import.meta.url).href;
-
 // 1. Verify zero RNG calls during module load (Cloudflare Worker constraint)
-let pionRules;
+let wasm;
 {
   const origRandom = Math.random;
   const origGetRandomValues = globalThis.crypto?.getRandomValues?.bind(globalThis.crypto);
@@ -27,7 +18,7 @@ let pionRules;
     globalThis.crypto.getRandomValues = () => { throw new Error("crypto.getRandomValues called at module load!"); };
   }
   try {
-    pionRules = await import(pionUrl);
+    wasm = await import(pionUrl);
   } finally {
     Math.random = origRandom;
     if (globalThis.crypto && origGetRandomValues) {
@@ -36,75 +27,66 @@ let pionRules;
   }
 }
 
-const mbRules = await import(mbUrl);
-
-// Helper to normalize JS values for deep comparison (ignoring opaque `rules` handle internals)
-function stripHandles(v) {
-  if (v === null || v === undefined || typeof v !== "object") return v;
-  if (Array.isArray(v)) return v.map(stripHandles);
-  const out = {};
-  for (const k of Object.keys(v)) {
-    if (k === "rules") continue;
-    out[k] = stripHandles(v[k]);
-  }
-  return out;
-}
-
-const EXPECTED_EXPORTS = [
-  "canonical_of", "entry_text_of", "lower_role",
-  "fold_js", "admit_js", "genesis_js", "apply_js", "signer_js", "admit_one_js",
-  "copied_js", "stepped_js", "fold_held_js", "person_fold_js", "admit_person_js",
-  "cert_ok_js", "vault_ok_js", "item_ok_js", "browser_listing_ok_js", "signer_of_js", "signers_of_js",
-  "vault_supersedes_js", "item_supersedes_js",
-  "tie_of_js", "fork_before_js", "lock_chain_js", "person_chain_js",
-  "roster_js", "carried_js", "roster_carried_js", "roster_moved_js",
-  "state4_js", "state4_carried_js", "state4_moved_js", "linear_js",
-  "bind_digest_js", "ws_tag_js", "body_hash_js", "body_refusal_js",
-];
+// Import after checking the Wasm wrapper's first evaluation above.
+const { EXPECTED_EXPORTS, frozen, counts, paired } = await import("./paired.mjs");
 
 test("export surface parity (all 38 functions) and Cloudflare Worker zero-RNG load", () => {
+  assert.deepEqual(Object.keys(frozen).sort(), [...EXPECTED_EXPORTS].sort());
   for (const name of EXPECTED_EXPORTS) {
-    assert.equal(typeof mbRules[name], "function", `MoonBit missing ${name}`);
-    assert.equal(typeof pionRules[name], "function", `Pion missing ${name}`);
+    assert.equal(typeof frozen[name], "function", `Frozen JS missing ${name}`);
+    assert.equal(typeof wasm[name], "function", `Pion missing ${name}`);
   }
+  // Read counters before other tests or TypeScript models use the Wasm module.
+  assert.equal(paired.copied_js(), 0);
+  assert.equal(paired.stepped_js(), 0);
   const wasmSize = fs.statSync(wasmPath).size;
   assert.ok(wasmSize > 0, "rules.wasm must exist and be non-empty");
   console.log(`rules.wasm size: ${wasmSize} bytes (${(wasmSize / 1024).toFixed(1)} KiB)`);
 });
 
 test("form, role, fork, supersedes, and edge-case parity", () => {
-  const formCases = [
-    null, true, false, 0, -0, 1, -1, 42, 9007199254740991, -9007199254740991,
-    9007199254740992, 1.5, NaN, Infinity, -Infinity,
-    "", "hello", "a\"b\\c\b\f\n\r\t\u0000\u001f",
-    "名字 😀", "\ud800", "\udfff", "\ud800x\udfff", "\ud800\udc00",
-    [], [1, "a", null, true, { z: 1, a: 2 }],
-    { b: 1, a: 2, "\ud800": 3, "😀": 4, "\uffff": 5, undef: undefined },
-    new String("x"), new Number(1), new Boolean(true), new Date(0),
-    { a: new String("x"), b: new Number(1), c: new Boolean(true), d: new Date(0) },
-    Object.assign(Object.create(null), { b: 1, a: 2 }),
-    undefined, () => {}, Symbol("s"),
-  ];
-  for (const v of formCases) {
-    const label = typeof v === "object" && v !== null && Object.getPrototypeOf(v) === null ? "[null-proto]" : String(v);
-    assert.equal(pionRules.canonical_of(v), mbRules.canonical_of(v), `canonical_of(${label})`);
-    assert.equal(pionRules.entry_text_of(v), mbRules.entry_text_of(v), `entry_text_of(${label})`);
+  const nonEntry = "!an entry is an object";
+  for (const v of [null, true, false, 0, -0, 1, -1, 42, 9007199254740991, -9007199254740991,
+    "", "hello", "a\"b\\c\b\f\n\r\t\u0000\u001f", "名字 😀", "\ud800", "\udfff", "\ud800x\udfff", "\ud800\udc00", []]) {
+    assert.equal(paired.canonical_of(v), JSON.stringify(v));
+    assert.equal(paired.entry_text_of(v), nonEntry);
   }
-
+  for (const v of [9007199254740992, 1.5, NaN, Infinity, -Infinity]) {
+    assert.equal(paired.canonical_of(v), "!lock entries hold integers only");
+    assert.equal(paired.entry_text_of(v), nonEntry);
+  }
+  for (const v of [undefined, () => {}, Symbol("s")]) {
+    assert.equal(paired.canonical_of(v), "!not a lock value");
+    assert.equal(paired.entry_text_of(v), "!not a lock value");
+  }
+  for (const [v, expected] of [
+    [[1, "a", null, true, { z: 1, a: 2 }], '[1,"a",null,true,{"a":2,"z":1}]'],
+    [{ b: 1, a: 2, "\ud800": 3, "😀": 4, "\uffff": 5, undef: undefined }, '{"a":2,"b":1,"\\ud800":3,"😀":4,"\uffff":5}'],
+    [new String("x"), '{"0":"x"}'], [new Number(1), "{}"], [new Boolean(true), "{}"], [new Date(0), "{}"],
+    [{ a: new String("x"), b: new Number(1), c: new Boolean(true), d: new Date(0) }, '{"a":{"0":"x"},"b":{},"c":{},"d":{}}'],
+    [Object.assign(Object.create(null), { b: 1, a: 2 }), '{"a":2,"b":1}'],
+  ]) {
+    assert.equal(paired.canonical_of(v), expected);
+    assert.equal(paired.entry_text_of(v), Array.isArray(v) ? nonEntry : "stillfail-lock/1\n{}");
+  }
   const entry = { v: 1, ws: "w", seq: 0, prev: null, at: 100, kind: "genesis", body: { b: 1, a: "😀\ud800" }, sig: { key: "k" }, extra: 9 };
-  assert.equal(pionRules.entry_text_of(entry), mbRules.entry_text_of(entry));
+  assert.equal(paired.entry_text_of(entry), 'stillfail-lock/1\n{"at":100,"body":{"a":"😀\\ud800","b":1},"kind":"genesis","prev":null,"seq":0,"v":1,"ws":"w"}');
 
   const roles = ["owner", "admin", "member", "viewer", "unknown", ""];
   for (const a of roles) {
     for (const b of roles) {
-      assert.equal(pionRules.lower_role(a, b), mbRules.lower_role(a, b), `lower_role(${a},${b})`);
+      assert.equal(paired.lower_role(a, b), roles[Math.min(3, Math.max(roles.indexOf(a), roles.indexOf(b)))], `lower_role(${a},${b})`);
     }
   }
 
   const c = { sha256Hex: (s) => createHash("sha256").update(s).digest("hex") };
-  assert.equal(pionRules.tie_of_js("a".repeat(64), "ed25519:" + "b".repeat(64), c), mbRules.tie_of_js("a".repeat(64), "ed25519:" + "b".repeat(64), c));
-  assert.equal(pionRules.ws_tag_js("ws1", "c".repeat(64), c), mbRules.ws_tag_js("ws1", "c".repeat(64), c));
-  assert.deepEqual(pionRules.bind_digest_js("ws1", "alice", "a".repeat(64), "b".repeat(64), c), mbRules.bind_digest_js("ws1", "alice", "a".repeat(64), "b".repeat(64), c));
+  const log = "a".repeat(64), moved = "b".repeat(64), root = "c".repeat(64);
+  assert.equal(paired.tie_of_js(log, "ed25519:" + moved, c), c.sha256Hex(log + "\0ed25519:" + moved));
+  assert.equal(paired.ws_tag_js("ws1", root, c), c.sha256Hex("stillfail/ws-tag/1\nws1\n" + root));
+  assert.deepEqual(paired.bind_digest_js("ws1", "alice", log, moved, c), {
+    tag: "stillfail-lock-bind/1",
+    digest: c.sha256Hex(JSON.stringify({ kind: "bind", log, moved, sub: "alice", ws: "ws1" })),
+  });
 
   const children = [
     { weight: 3, removal: false, tie: "b".repeat(64), hash: "b".repeat(64) },
@@ -112,11 +94,12 @@ test("form, role, fork, supersedes, and edge-case parity", () => {
     { weight: 2, removal: false, tie: "a".repeat(64), hash: "b".repeat(64) },
     { weight: 2, removal: false, tie: "a".repeat(64), hash: "a".repeat(64) },
   ];
-  for (const a of children) {
-    for (const b of children) {
-      assert.equal(pionRules.fork_before_js(a, b), mbRules.fork_before_js(a, b));
-    }
-  }
+  assert.deepEqual(children.map((a) => children.map((b) => paired.fork_before_js(a, b))), [
+    [null, "weight", "weight", "weight"],
+    [null, null, "removal", "removal"],
+    [null, null, null, null],
+    [null, null, "hash", null],
+  ]);
 
   const vs = [
     { seq: 1, epoch: 1, name: "a" },
@@ -127,7 +110,7 @@ test("form, role, fork, supersedes, and edge-case parity", () => {
   ];
   for (const a of vs) {
     for (const b of vs) {
-      assert.equal(pionRules.vault_supersedes_js(a, b), mbRules.vault_supersedes_js(a, b));
+      assert.equal(paired.vault_supersedes_js(a, b), vs.indexOf(a) > vs.indexOf(b));
     }
   }
   const items = [
@@ -138,13 +121,16 @@ test("form, role, fork, supersedes, and edge-case parity", () => {
   ];
   for (const a of items) {
     for (const b of items) {
-      assert.equal(pionRules.item_supersedes_js(a, b), mbRules.item_supersedes_js(a, b));
+      assert.equal(paired.item_supersedes_js(a, b), items.indexOf(a) > items.indexOf(b));
     }
   }
 });
 
-test("lock & vault random chains/certs/vaults/items parity against MoonBit JS", async () => {
+test("lock & vault random chains/certs/vaults/items against the TypeScript oracles", async () => {
   const { endpointBytes, endpointProof, sigValid, taggedSigValid, validKeyId } = await import("../../../shared/lock.ts");
+  const oracle = await import("../../../station/test/lock-oracle.ts");
+  const vault = await import("../../../station/test/vault-oracle.ts");
+  const { sigOver } = await import("../../../station/src/secret-run/seal.ts");
   const { signedBytes, TAG } = await import("../../../station/src/vault/crypto.ts");
   const { WS, bases, genesisOf, key, nextOf, people, rng, signers, spare } = await import("../../../station/test/lock-chains.ts");
 
@@ -156,7 +142,7 @@ test("lock & vault random chains/certs/vaults/items parity against MoonBit JS", 
     recordSigValid: (sig, tag, text) => {
       const digest = createHash("sha256").update(text).digest();
       const bytes = Buffer.concat([Buffer.from(tag), Buffer.from([0]), digest]);
-      return sigValid(sig, bytes.toString("hex"), [], "", false);
+      return sigOver(sig, bytes);
     },
   };
 
@@ -166,35 +152,27 @@ test("lock & vault random chains/certs/vaults/items parity against MoonBit JS", 
     const r = rng(seed);
     const kept = [genesisOf(r)];
     // Check genesis_js + apply_js + signer_js
-    const gMb = mbRules.genesis_js(kept[0], crypto);
-    const gPi = pionRules.genesis_js(kept[0], crypto);
-    assert.deepEqual(stripHandles(gPi), stripHandles(gMb), `genesis_js seed ${seed}`);
-    let hMb = gMb.rules;
-    let hPi = gPi.rules;
-
+    const genesis = paired.genesis_js(kept[0], crypto);
+    assert.deepEqual(genesis.state, paired.fold_js(kept, null, crypto).state);
+    let handle = genesis.rules;
     for (let i = 1; i <= 20; i++) {
       const next = nextOf(r, kept.at(-1), i);
-      const tried = [...kept, next];
-      for (const now of [null, 1000 + 20 * 60]) {
-        const fMb = mbRules.fold_js(tried, now, crypto);
-        const fPi = pionRules.fold_js(tried, now, crypto);
-        assert.deepEqual(stripHandles(fPi), stripHandles(fMb), `fold_js seed ${seed} i=${i} now=${now}`);
-        const aMb = mbRules.apply_js(hMb, next, now, crypto);
-        const aPi = pionRules.apply_js(hPi, next, now, crypto);
-        assert.deepEqual(stripHandles(aPi), stripHandles(aMb), `apply_js seed ${seed} i=${i} now=${now}`);
-        lockChecks += 2;
-      }
-      const resMb = mbRules.apply_js(hMb, next, null, crypto);
-      const resPi = pionRules.apply_js(hPi, next, null, crypto);
-      if ("state" in resMb) {
-        kept.push(next);
-        hMb = resMb.rules;
-        hPi = resPi.rules;
+      for (const now of [1000 + 20 * 60, null]) {
+        const folded = paired.fold_js([...kept, next], now, crypto);
+        const { rules, ...applied } = paired.apply_js(handle, next, now, crypto);
+        assert.deepEqual(applied, folded, `fold vs apply seed ${seed} i=${i} now=${now}`);
+        if (now === null && "state" in applied) {
+          kept.push(next);
+          handle = rules;
+        }
+        lockChecks += 2; // fold and apply each matched the frozen client independently
       }
     }
+    const state = oracle.fold(kept, null);
     for (const k of [...signers, ...spare]) {
-      assert.deepEqual(pionRules.signer_js(hPi, k.id, null), mbRules.signer_js(hMb, k.id, null));
-      assert.deepEqual(pionRules.signer_js(hPi, k.id, 1000 + 35 * 86400), mbRules.signer_js(hMb, k.id, 1000 + 35 * 86400));
+      for (const now of [null, 1000 + 35 * 86400]) {
+        assert.deepEqual(paired.signer_js(handle, k.id, now), oracle.signer(state, { key: k.id }, now));
+      }
     }
     const queries = [];
     for (const [i, who] of [...bases, ...spare].entries()) {
@@ -204,22 +182,23 @@ test("lock & vault random chains/certs/vaults/items parity against MoonBit JS", 
         queries.push({ sub, endpoint, base: who.hex, proof, now: 2000 }, { sub, endpoint: who.hex, now: 1000 + 35 * 86400 });
       }
     }
-    assert.deepEqual(pionRules.admit_js(kept, null, queries, crypto), mbRules.admit_js(kept, null, queries, crypto), `admit_js seed ${seed}`);
-    for (const q of queries.slice(0, 12)) {
-      assert.deepEqual(pionRules.admit_one_js(hPi, q, q.now, crypto), mbRules.admit_one_js(hMb, q, q.now, crypto), `admit_one_js seed ${seed}`);
+    const expected = queries.map((q) => {
+      try {
+        const { device, role } = oracle.admit(state, q, q.now);
+        return { device: device.id, role };
+      } catch (e) {
+        return { refusal: e.message };
+      }
+    });
+    assert.deepEqual(paired.admit_js(kept, null, queries, crypto), expected, `admit_js seed ${seed}`);
+    for (const [i, q] of queries.slice(0, 12).entries()) {
+      assert.deepEqual(paired.admit_one_js(handle, q, q.now, crypto), expected[i], `admit_one_js seed ${seed}`);
     }
-
-    // Build LockState Map view for vault checks
-    const st = mbRules.fold_js(kept, null, crypto).state;
-    const lockView = {
-      ws: st.ws,
-      members: new Map(st.members),
-      devices: new Map(st.devices),
-      signKeys: new Map(st.signKeys),
-    };
+    const lockView = { ...state, signKeys: new Map([...state.signKeys].map(([id, keys]) => [id, [...keys]])) };
     for (const k of [...signers, ...spare]) {
-      assert.deepEqual(pionRules.signer_of_js(lockView, k.id), mbRules.signer_of_js(lockView, k.id));
-      assert.deepEqual(pionRules.signers_of_js(lockView, k.id), mbRules.signers_of_js(lockView, k.id));
+      const signer = vault.signerOf(state, k.id);
+      assert.deepEqual(paired.signer_of_js(lockView, k.id), signer);
+      assert.deepEqual(paired.signers_of_js(lockView, k.id), signer ? [signer] : []);
     }
     // Cross-member colliding device id + sign_key via extraDevices: parity on signers_of/cert_ok/vault_ok/item_ok.
     if (people.length >= 2) {
@@ -235,8 +214,7 @@ test("lock & vault random chains/certs/vaults/items parity against MoonBit JS", 
           { device: { id: bases[0].hex, sub: people[0], kind: "app", sign_key: signers[0].id, own: true }, signKeys: [signers[0].id] },
         ],
       };
-      assert.deepEqual(pionRules.signers_of_js(collideLock, signers[0].id), mbRules.signers_of_js(collideLock, signers[0].id));
-      assert.equal(pionRules.signers_of_js(collideLock, signers[0].id).length, 2);
+      assert.equal(paired.signers_of_js(collideLock, signers[0].id).length, 2);
       const realCrypto = {
         ...crypto,
         recordSigValid: (sig, tag, text) => taggedSigValid(sig.key, sig.sig, tag, createHash("sha256").update(text).digest("hex")),
@@ -244,178 +222,92 @@ test("lock & vault random chains/certs/vaults/items parity against MoonBit JS", 
       const cBox = `x25519:${key(71).hex}`;
       const cObj = { v: 1, ws: WS, device: bases[0].hex, box: cBox, at: 1000 };
       const cSigned = { ...cObj, sig: { key: signers[0].id, alg: "Ed25519", sig: signers[0].sign(Buffer.from(signedBytes(cObj, TAG.box))) } };
-      assert.equal(pionRules.cert_ok_js(collideLock, cSigned, false, realCrypto), null);
-      assert.equal(mbRules.cert_ok_js(collideLock, cSigned, false, realCrypto), null);
+      assert.equal(paired.cert_ok_js(collideLock, cSigned, false, realCrypto), null);
       const cvObj = { v: 1, ws: WS, id: "v_01HZZZZZZZZZZZZZZZZZZZZZZY", seq: 0, owner: people[0], name: "P", members: [people[0]], epoch: 0, keys: [{ cert: cSigned, wrapped: "A".repeat(40) }], at: 1000 };
       const cv = { ...cvObj, sig: { key: signers[0].id, alg: "Ed25519", sig: signers[0].sign(Buffer.from(signedBytes(cvObj, TAG.vault))) } };
-      assert.equal(pionRules.vault_ok_js(collideLock, null, cv, false, realCrypto), null);
-      assert.equal(mbRules.vault_ok_js(collideLock, null, cv, false, realCrypto), null);
+      assert.equal(paired.vault_ok_js(collideLock, null, cv, false, realCrypto), null);
       const ciObj = { v: 1, ws: WS, vault: cv.id, id: "i_01HZZZZZZZZZZZZZZZZZZZZZZY", version: 0, epoch: 0, ct: "B".repeat(48), at: 1001 };
       const ci = { ...ciObj, sig: { key: signers[0].id, alg: "Ed25519", sig: signers[0].sign(Buffer.from(signedBytes(ciObj, TAG.item))) } };
-      assert.equal(pionRules.item_ok_js(collideLock, cv, null, ci, false, realCrypto), null);
-      assert.equal(mbRules.item_ok_js(collideLock, cv, null, ci, false, realCrypto), null);
+      assert.equal(paired.item_ok_js(collideLock, cv, null, ci, false, realCrypto), null);
       vaultChecks += 4;
     }
     const box = `x25519:${key(70).hex}`;
     const certObj = { v: 1, ws: WS, device: bases[0].hex, box, at: 1000 };
     const certSigned = { ...certObj, sig: { key: signers[0].id, alg: "Ed25519", sig: signers[0].sign(Buffer.from(signedBytes(certObj, TAG.box))) } };
     for (const ever of [false, true]) {
-      assert.equal(pionRules.cert_ok_js(lockView, certSigned, ever, crypto), mbRules.cert_ok_js(lockView, certSigned, ever, crypto));
+      assert.equal(paired.cert_ok_js(lockView, certSigned, ever, crypto), vault.certOk(lockView, certSigned, ever));
       vaultChecks++;
     }
     const vid = "v_01HZZZZZZZZZZZZZZZZZZZZZZZ";
     const v0Obj = { v: 1, ws: WS, id: vid, seq: 0, owner: people[0], name: "Work", members: [people[0]], epoch: 0, keys: [{ cert: certSigned, wrapped: "A".repeat(40) }], at: 1000 };
     const v0 = { ...v0Obj, sig: { key: signers[0].id, alg: "Ed25519", sig: signers[0].sign(Buffer.from(signedBytes(v0Obj, TAG.vault))) } };
     for (const copy of [false, true]) {
-      assert.equal(pionRules.vault_ok_js(lockView, null, v0, copy, crypto), mbRules.vault_ok_js(lockView, null, v0, copy, crypto));
+      assert.equal(paired.vault_ok_js(lockView, null, v0, copy, crypto), vault.vaultOk(lockView, null, v0, copy));
       vaultChecks++;
     }
     const i0Obj = { v: 1, ws: WS, vault: vid, id: "i_01HZZZZZZZZZZZZZZZZZZZZZZZ", version: 0, epoch: 0, ct: "B".repeat(48), at: 1001, listing: { name: "GH", kind: "browser", modes: ["browser"], hosts: ["github.com"] } };
     const i0 = { ...i0Obj, sig: { key: signers[0].id, alg: "Ed25519", sig: signers[0].sign(Buffer.from(signedBytes(i0Obj, TAG.item))) } };
-    assert.equal(pionRules.item_ok_js(lockView, v0, null, i0, false, crypto), mbRules.item_ok_js(lockView, v0, null, i0, false, crypto));
-    assert.equal(pionRules.browser_listing_ok_js(i0Obj.listing), mbRules.browser_listing_ok_js(i0Obj.listing));
+    assert.equal(paired.item_ok_js(lockView, v0, null, i0, false, crypto), vault.itemOk(lockView, v0, null, i0, false));
+    assert.equal(paired.browser_listing_ok_js(i0Obj.listing), vault.browserListingOk(i0Obj.listing));
     vaultChecks += 2;
   }
+  assert.equal(lockChecks, 800);
+  assert.equal(vaultChecks, 100);
   console.log(`lock/vault parity: ${lockChecks} lock fold/apply checks, ${vaultChecks} vault checks, 0 diffs`);
 });
 
-test("full rules-fork-check.ts worlds parity (Pion Wasm vs MoonBit JS vs TS models) + latency comparison", async () => {
-  // Dual-execution proxy: intercepts rules/js/rules.js inside rules-fork-check.ts so EVERY call runs both
-  // MoonBit JS and Pion Wasm on identical inputs, asserts 0 diffs, and times both.
-  const pairHandle = new WeakMap();
-  const stats = { calls: 0, diffs: [], mbMs: 0, pionMs: 0, byFn: {} };
-
-  function recordCall(name, fn) {
-    return (...args) => {
-      const mbArgs = args.map((a) => (a && typeof a === "object" && pairHandle.has(a) ? pairHandle.get(a).mb : a));
-      const piArgs = args.map((a) => (a && typeof a === "object" && pairHandle.has(a) ? pairHandle.get(a).pi : a));
-
-      const t0 = performance.now();
-      const mbOut = mbRules[name](...mbArgs);
-      const t1 = performance.now();
-      const piOut = pionRules[name](...piArgs);
-      const t2 = performance.now();
-
-      stats.calls++;
-      stats.mbMs += t1 - t0;
-      stats.pionMs += t2 - t1;
-      const entry = stats.byFn[name] ?? (stats.byFn[name] = { n: 0, mbMs: 0, pionMs: 0 });
-      entry.n++;
-      entry.mbMs += t1 - t0;
-      entry.pionMs += t2 - t1;
-
-      if (name === "carried_js") {
-        const proxy = {};
-        pairHandle.set(proxy, { mb: mbOut, pi: piOut });
-        return proxy;
-      }
-
-      const mbClean = stripHandles(mbOut);
-      const piClean = stripHandles(piOut);
-      try {
-        assert.deepEqual(piClean, mbClean);
-      } catch (e) {
-        if (stats.diffs.length < 10) {
-          stats.diffs.push(`${name}: ${e.message.slice(0, 300)}`);
-        }
-      }
-
-      if (piOut && typeof piOut === "object" && "rules" in piOut && mbOut && typeof mbOut === "object" && "rules" in mbOut) {
-        const proxy = {};
-        pairHandle.set(proxy, { mb: mbOut.rules, pi: piOut.rules });
-        return { ...piOut, rules: proxy };
-      }
-      return piOut;
-    };
-  }
-
-  const dualExports = {};
-  for (const name of EXPECTED_EXPORTS) {
-    dualExports[name] = recordCall(name);
-  }
-  globalThis.__PION_RULES_DUAL__ = dualExports;
-
-  const hook = module.registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if (specifier.endsWith("rules/js/rules.js") && context.parentURL && context.parentURL.includes("rules-fork-check")) {
-        return { url: "pion-dual://rules", shortCircuit: true };
-      }
-      return nextResolve(specifier, context);
-    },
-    load(url, context, nextLoad) {
-      if (url === "pion-dual://rules") {
-        const code = EXPECTED_EXPORTS.map((n) => `export const ${n} = globalThis.__PION_RULES_DUAL__.${n};`).join("\n");
-        return { format: "module", source: code, shortCircuit: true };
-      }
-      return nextLoad(url, context);
-    },
-  });
-
-  try {
-    // Load rules-fork-check.ts with a query string so Node loads a fresh instance bound to our dual hook
-    const checkMod = await import("../../../station/test/rules-fork-check.ts?dual=1");
-    const { VARIANTS } = await import("../../../station/test/lock-fork-choice-model.ts");
-    const { V3 } = await import("../../../station/test/lock-roster-model.ts");
-
-    const LOCK_V = VARIANTS.filter((v) => v.removal === "device" && v.hashfield === "as-is").map((v) => ({ ...v, tie: "signer" }));
-    const FAMILIES = ["free", "faults"];
-    const LOCK_SEEDS = Number(process.env.PARITY_LOCK_SEEDS ?? 6);
-    const PERSON_SEEDS = Number(process.env.PARITY_PERSON_SEEDS ?? 8);
-    const STEPS = Number(process.env.PARITY_STEPS ?? 80);
-    const SCRIPTED = Number(process.env.PARITY_SCRIPTED ?? 6);
-
-    let totalWorlds = 0;
-    let totalChecks = 0;
-    let totalBranched = 0;
-    let totalRefused = 0;
-    let totalStatements = 0;
-    let totalCarried = 0;
-    const modelDiffs = [];
-
-    const accum = (o) => {
-      totalWorlds += o.worlds;
-      totalChecks += o.checks;
-      totalBranched += o.branched;
-      totalRefused += o.refusedSeen;
-      totalStatements += o.statements;
-      totalCarried += o.more.carried;
-      for (const d of o.differ) modelDiffs.push(d);
-    };
-
-    for (const v of LOCK_V) {
-      for (const family of FAMILIES) {
-        accum(checkMod.lockWorlds(v, family, 1, LOCK_SEEDS, STEPS));
-      }
-    }
-    for (const v of V3) {
-      for (const family of FAMILIES) {
-        accum(checkMod.personWorlds(v, family, 1, PERSON_SEEDS, STEPS));
-      }
-    }
-    accum(checkMod.scriptedWorlds(1, SCRIPTED));
-
-    const avgMbUs = (stats.mbMs * 1000) / Math.max(1, stats.calls);
-    const avgPiUs = (stats.pionMs * 1000) / Math.max(1, stats.calls);
-    console.log(
-      `parity worlds=${totalWorlds} chains=${totalChecks} branched=${totalBranched} refused=${totalRefused} statements=${totalStatements} carried=${totalCarried} | dual_calls=${stats.calls} pion_vs_mb_diffs=${stats.diffs.length} model_diffs=${modelDiffs.length}`,
-    );
-    console.log(
-      `latency (total across ${stats.calls} calls): MoonBit JS ${stats.mbMs.toFixed(1)} ms (${avgMbUs.toFixed(1)} us/call) vs Pion Wasm ${stats.pionMs.toFixed(1)} ms (${avgPiUs.toFixed(1)} us/call)`,
-    );
-    for (const [fn, s] of Object.entries(stats.byFn).sort((a, b) => b[1].n - a[1].n)) {
-      console.log(`  ${fn}: ${s.n} calls | MB ${(s.mbMs * 1000 / s.n).toFixed(1)} us/call | Pion ${(s.pionMs * 1000 / s.n).toFixed(1)} us/call`);
-    }
-
-    assert.equal(stats.diffs.length, 0, `Pion Wasm vs MoonBit JS diffs:\n${stats.diffs.join("\n")}`);
-    assert.equal(modelDiffs.length, 0, `Pion Wasm vs TS model diffs:\n${modelDiffs.slice(0, 5).join("\n")}`);
-    assert.ok(totalWorlds > 0 && totalChecks > 0 && totalBranched > 0 && totalRefused > 0 && totalCarried > 0);
-  } finally {
-    hook.deregister();
-    delete globalThis.__PION_RULES_DUAL__;
-  }
+test("a moved workspace reads both engines’ carried handles", async () => {
+  const { handover, world } = await import("../../../station/test/lock-moved-world.ts");
+  const { walk, walkOf } = await import("../../../station/test/rules-walk.ts");
+  const w = world();
+  handover(w);
+  const data = walkOf(w);
+  const got = walk(paired, data);
+  assert.deepEqual(got.s4, got.moved4);
+  assert.equal(got.roster.members.length, 3);
+  const c = { sha256Hex: (s) => createHash("sha256").update(s).digest("hex") };
+  for (const body of data.bodies) paired.body_hash_js(body, c);
 });
 
-test("R4 (Astra P1-3) vault_ok_js parity: same-epoch cross-member colliding-device box swap rejected by both MoonBit and Pion", () => {
+test("full rules-fork-check.ts worlds agree with frozen JS and the TypeScript models", async () => {
+  const { pool, WORKERS } = await import("../../../station/test/lock-fork-pool.ts");
+  const { FAMILIES, sum } = await import("../../../station/test/rules-fork-runner.ts");
+  const { VARIANTS } = await import("../../../station/test/lock-fork-choice-model.ts");
+  const { V3 } = await import("../../../station/test/lock-roster-model.ts");
+
+  const LOCK_V = VARIANTS.filter((v) => v.removal === "device" && v.hashfield === "as-is").map((v) => ({ ...v, tie: "signer" }));
+  const LOCK_SEEDS = Number(process.env.PARITY_LOCK_SEEDS ?? 6);
+  const PERSON_SEEDS = Number(process.env.PARITY_PERSON_SEEDS ?? 8);
+  const STEPS = Number(process.env.PARITY_STEPS ?? 80);
+  const SCRIPTED = Number(process.env.PARITY_SCRIPTED ?? 6);
+
+  // The scripted worlds share one shuffle stream and run M5 only on the first seed.
+  const jobs = [{ t: "scripted", from: 1, to: SCRIPTED }];
+  for (const [t, variants, seeds] of [["lock", LOCK_V, LOCK_SEEDS], ["person", V3, PERSON_SEEDS]]) {
+    for (const v of variants) for (const family of FAMILIES) {
+      for (let seed = 1; seed <= seeds; seed++) jobs.push({ t, v, family, from: seed, to: seed, steps: STEPS });
+    }
+  }
+  const ask = pool(new URL("./parity-worker.mjs", import.meta.url), {});
+  const results = await Promise.all(jobs.map((job) => ask(job)));
+  const out = sum(results.map(({ result }) => result));
+  let calls = 0;
+  for (const { counts: delta } of results) {
+    for (const name of EXPECTED_EXPORTS) {
+      counts[name] += delta[name];
+      calls += delta[name];
+    }
+  }
+  for (const t of ["scripted", "lock", "person"]) {
+    const times = results.filter((_, i) => jobs[i].t === t).map(({ ms }) => ms);
+    console.log(`parity ${t} workers=${WORKERS} jobs=${times.length} sum_ms=${Math.round(times.reduce((a, b) => a + b, 0))} max_ms=${Math.round(Math.max(0, ...times))}`);
+  }
+  console.log(`parity worlds=${out.worlds} chains=${out.checks} branched=${out.branched} refused=${out.refusedSeen} statements=${out.statements} carried=${out.more.carried} dual_calls=${calls} model_diffs=${out.differ.length}`);
+  assert.ok(calls > 0, "fork checker did not use the paired rules");
+  assert.ok(out.worlds > 0 && out.checks > 0 && out.branched > 0 && out.refusedSeen > 0 && out.more.carried > 0);
+});
+
+test("vault_ok_js rejects a same-epoch box swap between members with the same device ID", () => {
   const ws = "ws1";
   const vid = "v_01HZZZZZZZZZZZZZZZZZZZZZZ1";
   const aliceDev = "a".repeat(64);
@@ -483,11 +375,10 @@ test("R4 (Astra P1-3) vault_ok_js parity: same-epoch cross-member colliding-devi
     ["swap colliding member box at next epoch", swapNextEpoch, true],
     ["same active member rotate own box at same epoch", selfRotateSameEpoch, true],
   ]) {
-    const mbRes = mbRules.vault_ok_js(lock, prev, nextV, false, crypto);
-    const piRes = pionRules.vault_ok_js(lock, prev, nextV, false, crypto);
-    assert.equal(piRes, mbRes, `Pion vs MoonBit mismatch on ${label}`);
-    if (expectNull) assert.equal(mbRes, null, `${label} must pass, got: ${mbRes}`);
-    else assert.notEqual(mbRes, null, `${label} must fail`);
+
+    const piRes = paired.vault_ok_js(lock, prev, nextV, false, crypto);
+    if (expectNull) assert.equal(piRes, null, `${label} must pass, got: ${piRes}`);
+    else assert.notEqual(piRes, null, `${label} must fail`);
   }
 });
 
@@ -634,24 +525,23 @@ test("person_fold_js / person_chain_js recovery_pub & recovery_succeeds parity",
     ["recovery_succeeds without active recovery_pub rejected", [gB, eB1NoPub], true],
     ["recovery_succeeds with wrong sig rejected", [gB, eB1BadSucSig], true],
   ]) {
-    const mbOut = mbRules.person_fold_js(chain, sub, realCrypto);
-    const piOut = pionRules.person_fold_js(chain, sub, realCrypto);
-    assert.deepEqual(piOut, mbOut, `Pion vs MoonBit mismatch on ${label}`);
-    if (expectError) assert.ok("error" in mbOut, `${label} must fail`);
-    else assert.ok(!("error" in mbOut), `${label} must pass, got ${JSON.stringify(mbOut)}`);
+
+    const piOut = paired.person_fold_js(chain, sub, realCrypto);
+    if (expectError) assert.ok("error" in piOut, `${label} must fail`);
+    else assert.ok(!("error" in piOut), `${label} must pass, got ${JSON.stringify(piOut)}`);
   }
-  const plainOut = mbRules.person_fold_js([gA], sub, realCrypto);
+  const plainOut = paired.person_fold_js([gA], sub, realCrypto);
   assert.equal("recovery_pubs" in plainOut, false, "plain person_fold_js omits recovery_pubs");
   assert.equal("recovery_succeeds" in plainOut, false, "plain person_fold_js omits recovery_succeeds");
-  const aOut = mbRules.person_fold_js([gA, eA1], sub, realCrypto);
+  const aOut = paired.person_fold_js([gA, eA1], sub, realCrypto);
   assert.deepEqual(aOut.recovery_pubs, { [t]: recKey.id });
-  const bOut = mbRules.person_fold_js([gB, eB1], sub, realCrypto);
+  const bOut = paired.person_fold_js([gB, eB1], sub, realCrypto);
   assert.deepEqual(bOut.recovery_pubs, { [t]: recKey.id });
   assert.deepEqual(bOut.recovery_succeeds, { [t]: [{ root: rootA, at: 2010 }] });
   // Also verify person_chain_js branching isolation (sibling fork cannot alias recovery maps).
-  const mbCh = mbRules.person_chain_js([gA, eA1, eA2SecondKey, eA2Revoke], rootA, realCrypto);
-  const piCh = pionRules.person_chain_js([gA, eA1, eA2SecondKey, eA2Revoke], rootA, realCrypto);
-  assert.deepEqual(piCh, mbCh, "person_chain_js parity on recovery_pub branching");
+
+  const piCh = paired.person_chain_js([gA, eA1, eA2SecondKey, eA2Revoke], rootA, realCrypto);
+  assert.deepEqual(piCh.at, [0, 1], "neither sibling can replace or revoke the pinned key");
   assert.ok(canonical({ v: 1 }) === '{"v":1}');
 });
 
@@ -693,18 +583,380 @@ test("linear_js (a chain that did not move read with its members' own logs) and 
   const logs = [[], [bobLog()], [bobLog(["phone"])], [bobLog(["phone", "web"])], [bobLog(["phone", "web", "web.remove"])], [bobLog(["phone", "laptop.remove"])], [bobLog(["phone", "laptop.remove"]), evilLog()], [bobLog(["phone", "web.remove"])], [bobLog(["phone"]).slice(0, 1), [{ bogus: 1 }]], [bobLogPinned(bobRec, tHere), realLog], [bobLogPinned(bobRec, tHere), thiefLog], [bobLog(["phone", "laptop.remove"]), realLog], [bobLogPinned(bobRec, tThere), thereLog], [realLog]];
   let checks = 0;
   for (const [ci, chain] of chains.entries()) {
-    const fMb = mbRules.fold_held_js(chain, null, crypto);
-    const fPi = pionRules.fold_held_js(chain, null, crypto);
-    assert.deepEqual(stripHandles(fPi), stripHandles(fMb), `fold_held_js chain ${ci}`);
-    if ("error" in fMb) continue;
+    const folded = paired.fold_held_js(chain, null, crypto);
+    const { rules, ...plain } = folded;
+    assert.deepEqual(plain, paired.fold_js(chain, null, crypto), `fold_held_js chain ${ci}`);
+    if ("error" in folded) continue;
     for (const [li, given] of logs.entries()) {
       for (const now of [AT, AT + 200, AT + 29 * 86400, AT + 31 * 86400]) {
-        const mb = mbRules.linear_js(fMb.rules, chain, given, now, crypto);
-        const pi = pionRules.linear_js(fPi.rules, chain, given, now, crypto);
-        assert.deepEqual(stripHandles(pi), stripHandles(mb), `linear_js chain ${ci} logs ${li} now ${now}`);
+        const result = paired.linear_js(rules, chain, given, now, crypto);
+        assert.equal(result.state.ws, WS, `chain ${ci} logs ${li} now ${now}`);
+        assert.equal(result.state.head, folded.state.head);
+        if (ci === 1 && li === 0) {
+          assert.ok(result.needs.includes(curRoot));
+          assert.ok(result.state.devices.every(([, device]) => device.sub !== SUB.bob));
+        }
+        if (ci === 2) assert.equal(result.state.rp_id, settings.rp_id);
         checks++;
       }
     }
   }
   assert.ok(checks > 100);
+});
+
+test("chain.retire parity: person_fold_js, person_chain_js, admit_person_js, linear_js, roster_js, state4_js", async () => {
+  const { generateKeyPairSync, sign } = await import("node:crypto");
+  const {
+    PERSON_RECOVERY_GENESIS_TAG,
+    PERSON_RECOVERY_PUB_TAG,
+    PERSON_RECOVERY_SUCCEED_TAG,
+    canonical,
+    endpointBytes,
+    endpointProof,
+    entryHash,
+    personRecoveryGenesisDigest,
+    personRecoveryPubDigest,
+    personRecoverySucceedDigest,
+    recoveryWsTag,
+    sigValid,
+    signedBytes,
+    taggedSigValid,
+    validKeyId,
+  } = await import("../../../shared/lock.ts");
+  const mkKey = () => {
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+    const hex = raw.toString("hex");
+    return {
+      hex,
+      id: `ed25519:${hex}`,
+      signEntry: (e) => {
+        const h = entryHash(e);
+        return { ...e, sig: { key: `ed25519:${hex}`, alg: "Ed25519", sig: sign(null, signedBytes(h), privateKey).toString("hex") } };
+      },
+      signTagged: (tag, digest) => sign(null, Buffer.concat([Buffer.from(`${tag}\0`), Buffer.from(digest, "hex")]), privateKey).toString("hex"),
+      signEndpoint: (ws, ep) => sign(null, endpointBytes(ws, ep), privateKey).toString("hex"),
+    };
+  };
+  const realCrypto = {
+    sha256Hex: (s) => createHash("sha256").update(s).digest("hex"),
+    sigValid,
+    validKeyId,
+    endpointProof,
+    taggedSigValid,
+  };
+  const sub = "usr-retire";
+  const ws = "person:" + sub;
+  const wsId = "01HRETIREWS000000000000001";
+  const d1 = mkKey();
+  const d2 = mkKey();
+  const d3 = mkKey();
+  const rec = mkKey();
+  const rec2 = mkKey();
+  const rogue = mkKey();
+  const succ = "a".repeat(64);
+  const tWs = recoveryWsTag(sub, wsId);
+
+  // Genesis WITH immutable genesis recovery_pub (authorized for chain.retire { by: "recovery" })
+  const gA = d1.signEntry({
+    v: 1, ws, seq: 0, prev: null, at: 1000, kind: "genesis",
+    body: {
+      sub,
+      device: { key: d1.id, id: d1.hex, label: "D1", sign_key: d1.id },
+      recovery_pub: { pub: rec.id, sig: rec.signTagged(PERSON_RECOVERY_GENESIS_TAG, personRecoveryGenesisDigest(sub, d1.id, rec.id)) },
+    },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const rootA = entryHash(gA);
+
+  // Plain genesis WITHOUT recovery_pub (cannot use chain.retire { by: "recovery" } even after per-ws recovery_pub)
+  const gPlain = d1.signEntry({
+    v: 1, ws, seq: 0, prev: null, at: 1000, kind: "genesis",
+    body: { sub, device: { key: d1.id, id: d1.hex, label: "D1", sign_key: d1.id } },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const rootPlain = entryHash(gPlain);
+
+  // Invalid genesis recovery_pub (bad sig / wrong fields / recovery_succeeds on genesis)
+  const gBadRecSig = d1.signEntry({
+    v: 1, ws, seq: 0, prev: null, at: 1000, kind: "genesis",
+    body: {
+      sub,
+      device: { key: d1.id, id: d1.hex, label: "D1", sign_key: d1.id },
+      recovery_pub: { pub: rec.id, sig: rogue.signTagged(PERSON_RECOVERY_GENESIS_TAG, personRecoveryGenesisDigest(sub, d1.id, rec.id)) },
+    },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const gBadRecSucc = d1.signEntry({
+    v: 1, ws, seq: 0, prev: null, at: 1000, kind: "genesis",
+    body: { sub, device: { key: d1.id, id: d1.hex, label: "D1", sign_key: d1.id }, recovery_succeeds: { t: tWs, roots: [] } },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+
+  // Add second device d2, then third device d3
+  const eAddD2 = d1.signEntry({
+    v: 1, ws, seq: 1, prev: rootA, at: 1010, kind: "device",
+    body: { key: d2.id, id: d2.hex, label: "D2", sign_key: d2.id },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const hAddD2 = entryHash(eAddD2);
+  const eAddD3 = d1.signEntry({
+    v: 1, ws, seq: 2, prev: hAddD2, at: 1020, kind: "device",
+    body: { key: d3.id, id: d3.hex, label: "D3", sign_key: d3.id },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const hAddD3 = entryHash(eAddD3);
+
+  // Valid single-device retire at seq 1 (only d1 on chain)
+  const eRetDevOk = d1.signEntry({
+    v: 1, ws, seq: 1, prev: rootA, at: 1015, kind: "chain.retire",
+    body: { by: "device", successor: succ, reason: "migrated 迁移" },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const hRetDevOk = entryHash(eRetDevOk);
+
+  // Multi-device retire by device (MUST FAIL: devices.length == 2)
+  const eRetDevMulti = d1.signEntry({
+    v: 1, ws, seq: 2, prev: hAddD2, at: 1025, kind: "chain.retire",
+    body: { by: "device" },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+
+  // Valid retire by genesis recovery key on multi-device chain (at seq 3 after eAddD3, AND directly at seq 1 after gA)
+  const eRetRecAt3 = rec.signEntry({
+    v: 1, ws, seq: 3, prev: hAddD3, at: 1035, kind: "chain.retire",
+    body: { by: "recovery", successor: succ, reason: "lost device" },
+    sig: { key: rec.id, alg: "Ed25519", sig: "" },
+  });
+  const eRetRecAt1 = rec.signEntry({
+    v: 1, ws, seq: 1, prev: rootA, at: 1012, kind: "chain.retire",
+    body: { by: "recovery", successor: succ },
+    sig: { key: rec.id, alg: "Ed25519", sig: "" },
+  });
+  // Even if D2 removes D1 first, immutable genesis recovery key STILL validly retires the chain!
+  const eRemD1 = d2.signEntry({
+    v: 1, ws, seq: 2, prev: hAddD2, at: 1022, kind: "device.remove",
+    body: { key: d1.id },
+    sig: { key: d2.id, alg: "Ed25519", sig: "" },
+  });
+  const eRetRecAfterRemD1 = rec.signEntry({
+    v: 1, ws, seq: 3, prev: entryHash(eRemD1), at: 1030, kind: "chain.retire",
+    body: { by: "recovery" },
+    sig: { key: rec.id, alg: "Ed25519", sig: "" },
+  });
+
+  // Remove d2 so only d1 remains, then device retire succeeds
+  const eRemD2 = d1.signEntry({
+    v: 1, ws, seq: 2, prev: hAddD2, at: 1022, kind: "device.remove",
+    body: { key: d2.id },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const eRetAfterRem = d1.signEntry({
+    v: 1, ws, seq: 3, prev: entryHash(eRemD2), at: 1030, kind: "chain.retire",
+    body: { by: "device" },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+
+  // Plain genesis + post-genesis per-workspace recovery_pub CANNOT authorize chain.retire { by: "recovery" } (Opus R1 P0 closed at root!)
+  const ePlainPinWs = d1.signEntry({
+    v: 1, ws, seq: 1, prev: rootPlain, at: 1010, kind: "device",
+    body: { key: d1.id, id: d1.hex, label: "D1", sign_key: d1.id, recovery_pub: { t: tWs, pub: rec.id, sig: rec.signTagged(PERSON_RECOVERY_PUB_TAG, personRecoveryPubDigest(sub, tWs, rootPlain, rec.id)) } },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const ePlainRetRec = rec.signEntry({
+    v: 1, ws, seq: 2, prev: entryHash(ePlainPinWs), at: 1020, kind: "chain.retire",
+    body: { by: "recovery" },
+    sig: { key: rec.id, alg: "Ed25519", sig: "" },
+  });
+  // Per-workspace recovery_pub remains strictly immutable once set (Opus R3 P2-1)
+  const ePlainChangeWs = d1.signEntry({
+    v: 1, ws, seq: 2, prev: entryHash(ePlainPinWs), at: 1015, kind: "device",
+    body: { key: d1.id, id: d1.hex, label: "D1", sign_key: d1.id, recovery_pub: { t: tWs, pub: rec2.id, sig: rec2.signTagged(PERSON_RECOVERY_PUB_TAG, personRecoveryPubDigest(sub, tWs, rootPlain, rec2.id)) } },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+
+  // Invalid cases
+  const ePostRetire = d1.signEntry({ v: 1, ws, seq: 2, prev: hRetDevOk, at: 1050, kind: "device", body: { key: d3.id, id: d3.hex, label: "D3", sign_key: d3.id }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+  const eBadUnknown = d1.signEntry({ v: 1, ws, seq: 1, prev: rootA, at: 1015, kind: "chain.retire", body: { by: "device", extra: 1 }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+  const eBadRtField = rec.signEntry({ v: 1, ws, seq: 2, prev: hAddD2, at: 1025, kind: "chain.retire", body: { by: "recovery", recovery_t: tWs }, sig: { key: rec.id, alg: "Ed25519", sig: "" } });
+  const eRecWrongKey = rogue.signEntry({ v: 1, ws, seq: 2, prev: hAddD2, at: 1025, kind: "chain.retire", body: { by: "recovery" }, sig: { key: rogue.id, alg: "Ed25519", sig: "" } });
+  const eSelfSucc = d1.signEntry({ v: 1, ws, seq: 1, prev: rootA, at: 1015, kind: "chain.retire", body: { by: "device", successor: rootA }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+  const eLongReason = d1.signEntry({ v: 1, ws, seq: 1, prev: rootA, at: 1015, kind: "chain.retire", body: { by: "device", reason: "x".repeat(121) }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+  const eEmojiReasonOk = d1.signEntry({ v: 1, ws, seq: 1, prev: rootA, at: 1015, kind: "chain.retire", body: { by: "device", reason: "😀".repeat(60) }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+  const eEmojiReasonTooLong = d1.signEntry({ v: 1, ws, seq: 1, prev: rootA, at: 1015, kind: "chain.retire", body: { by: "device", reason: "😀".repeat(61) }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+
+  for (const [label, chain, expectErr] of [
+    ["single-device retire", [gA, eRetDevOk], false],
+    ["multi-device retire by device rejected", [gA, eAddD2, eRetDevMulti], true],
+    ["multi-device retire by genesis recovery key accepted", [gA, eAddD2, eAddD3, eRetRecAt3], false],
+    ["genesis recovery key still retires after stolen D2 removes D1", [gA, eAddD2, eRemD1, eRetRecAfterRemD1], false],
+    ["plain genesis without recovery_pub rejects recovery retire", [gPlain, ePlainPinWs, ePlainRetRec], true],
+    ["per-workspace recovery_pub remains strictly immutable", [gPlain, ePlainPinWs, ePlainChangeWs], true],
+    ["genesis recovery_pub bad PoP signature rejected", [gBadRecSig], true],
+    ["genesis with recovery_succeeds rejected", [gBadRecSucc], true],
+    ["device retire after removing second device accepted", [gA, eAddD2, eRemD2, eRetAfterRem], false],
+    ["post-retire entry rejected", [gA, eRetDevOk, ePostRetire], true],
+    ["unknown body field rejected", [gA, eBadUnknown], true],
+    ["unknown recovery_t field rejected", [gA, eAddD2, eBadRtField], true],
+    ["recovery retire signed by wrong key rejected", [gA, eAddD2, eRecWrongKey], true],
+    ["self successor rejected", [gA, eSelfSucc], true],
+    ["reason > 120 UTF-16 units rejected", [gA, eLongReason], true],
+    ["60 emoji = 120 UTF-16 units accepted", [gA, eEmojiReasonOk], false],
+    ["61 emoji = 122 UTF-16 units rejected", [gA, eEmojiReasonTooLong], true],
+  ]) {
+
+    const piOut = paired.person_fold_js(chain, sub, realCrypto);
+    if (expectErr) assert.ok("error" in piOut, `${label} must fail`);
+    else assert.ok(!("error" in piOut), `${label} must pass: ${JSON.stringify(piOut)}`);
+  }
+
+  // Non-retired omits retired/retired_by/successor; genesis_recovery_pub exposed only when present
+  const plainFold = paired.person_fold_js([gPlain], sub, realCrypto);
+  assert.equal("genesis_recovery_pub" in plainFold, false);
+  const activeFold = paired.person_fold_js([gA], sub, realCrypto);
+  assert.equal(activeFold.genesis_recovery_pub, rec.id);
+  assert.equal("retired" in activeFold, false);
+  assert.equal("retired_by" in activeFold, false);
+  assert.equal("successor" in activeFold, false);
+  const retFold = paired.person_fold_js([gA, eRetDevOk], sub, realCrypto);
+  assert.equal(retFold.retired, true);
+  assert.equal(retFold.retired_by, "device");
+  assert.equal(retFold.successor, succ);
+  assert.equal(retFold.devices.length, 1);
+
+  // Fork choice & global recovery dominance:
+  // 1) At rootA: device add (weight 1) beats device retire (weight 0)
+
+  const piFork1 = paired.person_chain_js([gA, eRetDevOk, eAddD2], rootA, realCrypto);
+  assert.deepEqual(piFork1.at, [0, 2], "device add beats device retire");
+
+  // 2) Opus R3 P1: stolen D2 forks ONE LEVEL HIGHER at eAddD2 (remove D1) while recovery retires at eAddD3 ->
+  //    global recovery dominance selects [gA, eAddD2, eAddD3, eRetRecAt3] in BOTH arrival orders!
+  for (const [label, list, want] of [
+    ["retire-first", [gA, eAddD2, eAddD3, eRetRecAt3, eRemD1], [0, 1, 2, 3]],
+    ["stolen-first", [gA, eAddD2, eRemD1, eAddD3, eRetRecAt3], [0, 1, 3, 4]],
+  ]) {
+
+    const piDom = paired.person_chain_js(list, rootA, realCrypto);
+    assert.deepEqual(piDom.at, want, `recovery retire globally beats higher-level stolen removal (${label})`);
+  }
+
+  // 3) Multiple valid recovery retires converge deterministically maximizing seq then minimizing hash in BOTH orders
+  for (const [label, list, want] of [
+    ["shorter-first", [gA, eRetRecAt1, eAddD2, eAddD3, eRetRecAt3], [0, 2, 3, 4]],
+    ["longer-first", [gA, eAddD2, eAddD3, eRetRecAt3, eRetRecAt1], [0, 1, 2, 3]],
+  ]) {
+
+    const piTie = paired.person_chain_js(list, rootA, realCrypto);
+    assert.deepEqual(piTie.at, want, `longer head-attached recovery retire wins deterministically (${label})`);
+  }
+  // 3b) Opus R5 P1: a compromised device injecting a `ws` commitment (same parent OR higher fork) never blocks
+  //     genesis recovery retirement; both runtimes select the recovery-retired chain in BOTH arrival orders.
+  const eThiefWsSame = d2.signEntry({ v: 1, ws, seq: 2, prev: entryHash(eAddD2), at: 1005, kind: "ws", body: { t: "ab".repeat(32), h: "cd".repeat(32) }, sig: { key: d2.id, alg: "Ed25519", sig: "" } });
+  const eRetRecAt2 = rec.signEntry({ v: 1, ws, seq: 2, prev: entryHash(eAddD2), at: 1006, kind: "chain.retire", body: { by: "recovery" }, sig: { key: rec.id, alg: "Ed25519", sig: "" } });
+  for (const [label, list, want] of [
+    ["same-parent ws-first", [gA, eAddD2, eThiefWsSame, eRetRecAt2], [0, 1, 3]],
+    ["same-parent retire-first", [gA, eAddD2, eRetRecAt2, eThiefWsSame], [0, 1, 2]],
+    ["higher-level ws-first", [gA, eAddD2, eThiefWsSame, eAddD3, eRetRecAt3], [0, 1, 3, 4]],
+    ["higher-level retire-first", [gA, eAddD2, eAddD3, eRetRecAt3, eThiefWsSame], [0, 1, 2, 3]],
+  ]) {
+
+    const piWs = paired.person_chain_js(list, rootA, realCrypto);
+    assert.deepEqual(piWs.at, want, `recovery retire beats thief ws (${label})`);
+  }
+
+  // 4) admit_person_js refuses retired chain
+  const wsGen = d1.signEntry({
+    v: 1, ws: wsId, seq: 0, prev: null, at: 1000, kind: "genesis",
+    body: {
+      owner: sub,
+      origins: ["https://app.monoid.build"],
+      rp_id: "app.monoid.build",
+      cloud_keys: { keys: [] },
+      members: [{ sub, email: "u@example.com", role: "owner" }],
+      devices: [{ id: d1.hex, sub, kind: "app", label: "D1", sign_key: d1.id }],
+      passkeys: [],
+      stations: [],
+      gateways: [],
+    },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const wsBind = d1.signEntry({ v: 1, ws: wsId, seq: 1, prev: entryHash(wsGen), at: 1005, kind: "person", body: { sub, person: rootA }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+
+  const wsFoldPi = paired.fold_held_js([wsGen, wsBind], null, realCrypto);
+  assert.ok(!("error" in wsFoldPi), `wsFoldPi error: ${JSON.stringify(wsFoldPi)}`);
+  const proof = d1.signEndpoint(wsId, "ep1");
+
+  const admPi = paired.admit_person_js(wsFoldPi.rules, { sub, endpoint: "ep1", base: d1.hex, proof }, [gA, eRetDevOk], realCrypto);
+  assert.equal(admPi.refusal, "this personal lock has been retired");
+
+  // 5) linear_js: retired bound lock emits 0 devices & not in needs; device retire w/ successor preserves historical rebind while recovery retire blocks rebind without 24-word succeeds
+  const gB = d3.signEntry({ v: 1, ws, seq: 0, prev: null, at: 2000, kind: "genesis", body: { sub, device: { key: d3.id, id: d3.hex, label: "D3", sign_key: d3.id } }, sig: { key: d3.id, alg: "Ed25519", sig: "" } });
+  const rootB = entryHash(gB);
+  const ePinWs = d1.signEntry({
+    v: 1, ws, seq: 1, prev: rootA, at: 1010, kind: "device",
+    body: { key: d1.id, id: d1.hex, label: "D1", sign_key: d1.id, recovery_pub: { t: tWs, pub: rec.id, sig: rec.signTagged(PERSON_RECOVERY_PUB_TAG, personRecoveryPubDigest(sub, tWs, rootA, rec.id)) } },
+    sig: { key: d1.id, alg: "Ed25519", sig: "" },
+  });
+  const eRetDevNoSucc = d1.signEntry({ v: 1, ws, seq: 2, prev: entryHash(ePinWs), at: 1020, kind: "chain.retire", body: { by: "device" }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+  const eRetDevToB = d1.signEntry({ v: 1, ws, seq: 2, prev: entryHash(ePinWs), at: 1020, kind: "chain.retire", body: { by: "device", successor: rootB }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+  const eRetRecNoSucc = rec.signEntry({ v: 1, ws, seq: 2, prev: entryHash(ePinWs), at: 1020, kind: "chain.retire", body: { by: "recovery" }, sig: { key: rec.id, alg: "Ed25519", sig: "" } });
+  const eRetRecToB = rec.signEntry({ v: 1, ws, seq: 2, prev: entryHash(ePinWs), at: 1020, kind: "chain.retire", body: { by: "recovery", successor: rootB }, sig: { key: rec.id, alg: "Ed25519", sig: "" } });
+  const eBRecSucceeds = d3.signEntry({
+    v: 1, ws, seq: 1, prev: rootB, at: 2010, kind: "device",
+    body: {
+      key: d3.id, id: d3.hex, label: "D3", sign_key: d3.id,
+      recovery_pub: { t: tWs, pub: rec.id, sig: rec.signTagged(PERSON_RECOVERY_PUB_TAG, personRecoveryPubDigest(sub, tWs, rootB, rec.id)) },
+      recovery_succeeds: { t: tWs, roots: [{ root: rootA, sig: rec.signTagged(PERSON_RECOVERY_SUCCEED_TAG, personRecoverySucceedDigest(sub, tWs, rootA, rootB)) }] },
+    },
+    sig: { key: d3.id, alg: "Ed25519", sig: "" },
+  });
+  const wsRebind = d1.signEntry({ v: 1, ws: wsId, seq: 2, prev: entryHash(wsBind), at: 2020, kind: "person", body: { sub, person: rootB }, sig: { key: d1.id, alg: "Ed25519", sig: "" } });
+
+  const wsRebindPi = paired.fold_held_js([wsGen, wsBind, wsRebind], null, realCrypto);
+
+  // Retired bound lock without rebind -> 0 devices, empty needs
+  const linRetPi = paired.linear_js(wsFoldPi.rules, [wsGen, wsBind], [[gA, ePinWs, eRetDevToB]], 2050, realCrypto);
+  assert.equal(linRetPi.state.devices.length, 0);
+  assert.deepEqual(linRetPi.needs, []);
+
+  // Rebind A -> B after device retire WITHOUT successor -> preserves historical rebind (emits D3, no lockout/split)
+  const linDevNoSuccPi = paired.linear_js(wsRebindPi.rules, [wsGen, wsBind, wsRebind], [[gA, ePinWs, eRetDevNoSucc], [gB]], 2050, realCrypto);
+  assert.equal(linDevNoSuccPi.state.devices.length, 1);
+  assert.equal(linDevNoSuccPi.state.devices[0][0], d3.hex);
+
+  // Rebind A -> B after device retire with successor=B -> succeeds (emits D3)
+  const linDevSuccPi = paired.linear_js(wsRebindPi.rules, [wsGen, wsBind, wsRebind], [[gA, ePinWs, eRetDevToB], [gB]], 2050, realCrypto);
+  assert.equal(linDevSuccPi.state.devices.length, 1);
+  assert.equal(linDevSuccPi.state.devices[0][0], d3.hex);
+
+  // Rebind A -> B after recovery retire WITH successor=B -> succeeds (emits D3) even without per-ws recovery_succeeds
+  const linRecToBPi = paired.linear_js(wsRebindPi.rules, [wsGen, wsBind, wsRebind], [[gA, ePinWs, eRetRecToB], [gB]], 2050, realCrypto);
+  assert.equal(linRecToBPi.state.devices.length, 1);
+  assert.equal(linRecToBPi.state.devices[0][0], d3.hex);
+
+  // Rebind A -> B after recovery retire WITHOUT successor and WITHOUT 24-word recovery_succeeds -> blocked (stays on retired A, 0 devices)
+  const linRecNoSuccPi = paired.linear_js(wsRebindPi.rules, [wsGen, wsBind, wsRebind], [[gA, ePinWs, eRetRecNoSucc], [gB]], 2050, realCrypto);
+  assert.equal(linRecNoSuccPi.state.devices.length, 0);
+
+  // Rebind A -> B after recovery retire WITHOUT successor WITH 24-word recovery_succeeds on B -> succeeds (emits D3)
+  const linRecSuccPi = paired.linear_js(wsRebindPi.rules, [wsGen, wsBind, wsRebind], [[gA, ePinWs, eRetRecNoSucc], [gB, eBRecSucceeds]], 2050, realCrypto);
+  assert.equal(linRecSuccPi.state.devices.length, 1);
+  assert.equal(linRecSuccPi.state.devices[0][0], d3.hex);
+
+  // 6) roster_js & state4_js on retired root: rooted stays true, member keys == [], 0 devices emitted
+
+  const rosPi = paired.roster_js(wsId, rootA, [[gA, ePinWs, eRetDevToB]], [], [], realCrypto);
+  assert.equal(rosPi.rooted, true);
+  assert.deepEqual(rosPi.members[0].keys, []);
+
+  const s4Pi = paired.state4_js(wsId, rootA, [[gA, ePinWs, eRetDevToB]], [], 2050, realCrypto);
+  assert.equal(s4Pi.state.devices.length, 0);
+  assert.ok(canonical({ a: 1 }) === '{"a":1}');
+});
+
+test("every rule was compared with the frozen client", () => {
+  console.log("JS/Wasm calls by function", JSON.stringify(counts));
+  assert.equal(EXPECTED_EXPORTS.length, 38);
+  for (const name of EXPECTED_EXPORTS) assert.ok(counts[name] > 0, `missing comparison for ${name}`);
 });

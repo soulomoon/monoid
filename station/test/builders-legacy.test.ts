@@ -537,6 +537,7 @@ function seedAll20KindsDb(path: string, archiveDir: string): void {
         token: `tok-${i}`,
         createdAt: 1000 + i,
         lastActiveAt: 1000 + i,
+        toldNotes: 211, // The migration watermark in the recorded database snapshot.
         ws: i % 4 === 0 ? null : `W${i % 3}`,
       });
       if (i < 3) {

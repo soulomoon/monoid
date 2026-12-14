@@ -1,11 +1,11 @@
 // Paths as the station checks them (the Rust station's Path): absolute, worked out without following
-// links, and compared component by component, as the machine has them (platform.paths: on Windows `\` and `/` both
+// links, and compared component by component, as the machine has them (platformPaths: on Windows `\` and `/` both
 // separate, a drive or a share starts an absolute path, and case does not tell two paths apart).
 import { createHash } from "node:crypto";
-import { platform } from "../platform/index.ts";
+import { platformPaths } from "../platform/paths.ts";
 
 /// A path's components (empty ones kept: callers drop what they do not want).
-export const segments = (path: string): string[] => path.split(platform.paths.separator);
+export const segments = (path: string): string[] => path.split(platformPaths.separator);
 
 /// files.rs `clean` on Unix: the path absolute (a leading `/`), `.` and `..` worked out lexically. What a relative path
 /// from a Unix machine is made of, whatever this one is (`/` separates; where `\` does too, it as well).
@@ -20,13 +20,13 @@ export function cleanPosix(path: string): string {
 }
 
 /// A path absolute, with `.` and `..` worked out (no link followed).
-export const clean = (path: string): string => platform.paths.clean(path);
+export const clean = (path: string): string => platformPaths.clean(path);
 
 /// The same path (both cleaned, or both canonical).
-export const samePath = (a: string, b: string) => platform.paths.key(a) === platform.paths.key(b);
+export const samePath = (a: string, b: string) => platformPaths.key(a) === platformPaths.key(b);
 
 /// Path::starts_with: `path` is `dir` or under it (both cleaned, or both canonical).
-export const within = (path: string, dir: string): boolean => platform.paths.within(path, dir);
+export const within = (path: string, dir: string): boolean => platformPaths.within(path, dir);
 
 /// Under `dir`, and not `dir` itself.
 export const inside = (path: string, dir: string) => !samePath(path, dir) && within(path, dir);
@@ -37,14 +37,14 @@ export function fileName(path: string): string | null {
   const last = parts.at(-1);
   if (last === undefined || last === "..") return null;
   // A root alone (a drive, `C:`) is not a name.
-  return parts.length === 1 && platform.paths.isRootName(last) ? null : last;
+  return parts.length === 1 && platformPaths.isRootName(last) ? null : last;
 }
 
 /// The last part of a path from any machine (another station's, Unix or Windows): what follows its last `/` or `\`.
 export const anyBaseName = (path: string) => path.split(/[\\/]/).filter((p) => p !== "").at(-1) ?? "";
 
 /// Path::join as Rust has it: an absolute `given` replaces `base`; nothing is normalised.
-export const joinPath = (base: string, given: string): string => platform.paths.join(base, given);
+export const joinPath = (base: string, given: string): string => platformPaths.join(base, given);
 
 /// A name that is one file or directory on every machine a station runs on (Unix, macOS, Windows), in any script: no
 /// separator or character Windows refuses, not hidden (nor `.`, `..`), not ending in a dot or a space (Windows drops
@@ -68,7 +68,7 @@ export function portableComponent(name: string): string {
 /// A path given as relative, split into its components when it is one: not rooted (`/`, a drive, a share, a stream),
 /// none of its components `..`. `.` and empty components are the caller's to judge (they are kept).
 export function relativeParts(path: string): string[] | null {
-  if (path === "" || platform.paths.rooted(path)) return null;
+  if (path === "" || platformPaths.rooted(path)) return null;
   const parts = segments(path);
   return parts.includes("..") ? null : parts;
 }

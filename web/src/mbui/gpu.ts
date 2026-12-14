@@ -38,6 +38,15 @@ export function hasWebgl2(make: () => Probed): boolean {
   return true;
 }
 
+/** Whether this browser supports WebAssembly JSPI (required by the Pion Wasm core worker). */
+export function hasWasmJspi(
+  wasm: { Suspending?: unknown; promising?: unknown } | null = typeof WebAssembly === "object"
+    ? (WebAssembly as { Suspending?: unknown; promising?: unknown })
+    : null,
+): boolean {
+  return typeof wasm?.Suspending === "function" && typeof wasm?.promising === "function";
+}
+
 /** The browser as far as its steps differ: Chromium's ones by the scheme their settings pages are on. */
 export type Browser =
   | { kind: "chromium"; name: string; scheme: "chrome" | "edge" | "brave" | "opera" }
@@ -171,6 +180,32 @@ export function guideFor(b: Browser, lang: Lang | boolean, product: string = STI
     ...base,
     steps: [{ words: parts(`${b.kind}.update`) }, { words: parts(`${b.kind}.settings`) }, { words: parts(`${b.kind}.restart`) }],
     note: parts(`${b.kind}.note`),
+  };
+}
+
+/** What the page says when WebAssembly JSPI is unavailable, in `lang`, naming `product`. */
+export function jspiGuideFor(b: Browser, lang: Lang | boolean, product: string = STILLFAIL.name): Guide {
+  const l: Lang = lang === true ? "zh" : lang === false ? "en" : lang;
+  const gpuSay = (key: string, args?: Record<string, string>) => bootText(l, `web-boot.gpu.${key}`, args);
+  const say = (key: string, args?: Record<string, string>) => bootText(l, `web-boot.jspi.${key}`, args);
+  const parts = (key: string, args?: Record<string, string>) => splitBold(say(key, args));
+  const lead =
+    b.kind === "other"
+      ? say("leadOther", { product })
+      : say("lead", { product, browser: b.kind === "chromium" ? b.name : b.kind === "firefox" ? "Firefox" : "Safari" });
+  return {
+    title: say("title"),
+    lead,
+    retry: gpuSay("retry"),
+    copy: gpuSay("copy"),
+    copied: gpuSay("copied"),
+    copyBy: gpuSay("copyBy"),
+    steps: [
+      { words: parts("step.update") },
+      { words: parts("step.relaunch") },
+      { words: parts("step.desktop", { product }) },
+    ],
+    note: parts("note", { product }),
   };
 }
 

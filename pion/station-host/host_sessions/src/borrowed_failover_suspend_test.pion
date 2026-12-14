@@ -1,0 +1,250 @@
+import "base_codec"
+import "host_upkeep"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn borrowed_fixture(tag : String, runtime~ : String = "codex", initial~ : String = "old") -> (station_store::Store, TurnOwner, SessionEngine) {
+  let dir = fo_temp(tag)
+  let cfg = "{\"profiles\":[" +
+  "{\"id\":\"old\",\"runtime\":\"codex\",\"home\":\"homes/old\",\"access\":{\"kind\":\"subscription\"}}," +
+  "{\"id\":\"copy\",\"runtime\":\"codex\",\"home\":\"homes/copy\",\"access\":{\"kind\":\"subscription\"},\"share\":{\"borrowed\":true,\"host\":\"peer\",\"id\":\"share\",\"workspaces\":[\"ws1\"]}}," +
+  "{\"id\":\"other\",\"runtime\":\"codex\",\"home\":\"homes/other\",\"access\":{\"kind\":\"subscription\"}}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.replace("codex", runtime).to_bytes()), "write profiles")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = store.db
+  let owner = wt_test_owner(dir)
+  let engine = r2_test_engine(dir, owner.events)
+  fo_seed_session(db, "s", runtime, initial, 0, "NULL", "gpt-6.2-astra")
+  r2_seed_turn(db, "s", "t", initial, "input", 10L)
+  jno_must_run(db, "UPDATE sessions SET running=1 WHERE key='s'", [])
+  for id in ["old", "copy", "other"] {
+    borrowed_health(db, id, id != "other")
+  }
+  owner.active.set("s", r2_make_run(initial, "t", [initial]))
+  owner.borrow.slot_held.set("s", initial)
+  (store, owner, engine)
+}
+
+fn borrowed_health(db : sql_db::Db, id : String, ok : Bool) -> Unit {
+  fo_set_status(db, id, if ok { "{\"state\":\"ok\",\"models\":[\"gpt-6.2-astra\"]}" } else { "{\"state\":\"login\"}" }, "{\"state\":\"ok\",\"windows\":[{\"usedPercent\":20}]}")
+}
+
+test "borrowed_failover_suspend: rate limit keeps the turn open after the switch notice" {
+  let (st, owner, engine) = borrowed_fixture("borrowed-limit")
+  let db = st.db
+  let started : Array[String] = []
+  let handled = actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some("Rate limit reached: Codex turn failed"), owner.data, 100L, 10L, fail_kind=TurnFailKind::RateLimit,
+    on_start=Some(fn(row, turn, prompt, tried) {
+      started.push(text_column(row, "profile") + turn + prompt)
+      owner.active.set("s", r2_make_run("copy", turn, tried))
+      Ok(())
+  }))
+  debug_assert(fo_session_profile(db, "s") == "copy", "committed borrowed profile")
+  debug_assert(handled, "switch to a borrowed profile suspended the original turn")
+  let notices = fo_notices(db, "s")
+  debug_assert(notices.length() == 1 && notices[0].1.contains("runAccountChanged"), "only switch notice, no stale rate limit")
+  debug_assert(started.length() == 0 && !owner.borrow.slot_held.contains("s"), "old slot released, no premature launch")
+  debug_assert(db.first("SELECT 1 FROM turns JOIN sessions ON key=session_key WHERE turns.id='t' AND ended_at IS NULL AND running=1", []) is Ok(Some(_)), "still running")
+  let jobs = waiting_jobs(owner.data)
+  debug_assert(autoarchive_session_busy(db, jobs, owner, "s"), "autoarchive cannot take a suspended turn")
+  debug_assert(clear_session_at(db, owner, "s", false, 110L, "busy", "empty", "", fn() { Ok(()) }) is Err((409, "busy")), "clear cannot skip the turn")
+  jno_must_run(db, "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','ember',1)", [])
+  jno_must_run(db, "INSERT INTO entries(thread,n,ts,kind,author_kind,author,text,at) VALUES(1,50,'1.50','message','person','lin@example.com','next',120)", [])
+  jno_must_run(db, "INSERT INTO deliveries(thread,n,session) VALUES(1,50,'s')", [])
+  let batches = deliver_pending_prepare(db, owner, fn(_, _, _) {})
+  debug_assert(batches is Ok(bs) && bs.length() == 1, "a new message is queued")
+  let delivery = deliver_pending_with(db, owner, None, fn(_, _, _) {}, fn(_) { true }, fn(_) { None },
+    fn(_, _, _, _, _) { true }, fn(_) {}, fn(_, _, _, _, _, _, _, _) { panic("duplicate start") }, 150L)
+  debug_assert(delivery.is_ok(), "queued message stays pending")
+  owner.borrow.slot_ready.set("s", ("copy", Ok("{}")))
+  settle_borrowed_failover_waiters(None, None, engine, db, owner, 200L)
+  debug_assert(started.length() == 0 && has_suspended_turn(owner, "s"), "slot alone is not a login")
+  owner.borrow.lent.set(lend_key("copy", "ws1"), Ok(""))
+  settle_borrowed_failover_waiters(None, None, engine, db, owner, 300L)
+  settle_borrowed_failover_waiters(None, None, engine, db, owner, 400L)
+  debug_assert(started == ["copythello"] && !has_suspended_turn(owner, "s"), "relaunch once on the original turn and prompt")
+  debug_assert(owner.active["s"].thread_id == 1L && owner.active["s"].trigger_ts == "1000.001", "original live thread and trigger")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+fn borrowed_ready(owner : TurnOwner, db : sql_db::Db, engine : SessionEngine) -> Unit {
+  owner.borrow.slot_ready.set("s", ("copy", Ok("{}")))
+  owner.borrow.lent.set(lend_key("copy", "ws1"), Ok(""))
+  settle_borrowed_failover_waiters(None, None, engine, db, owner, 400L)
+}
+
+test "borrowed_failover_suspend: unsupported, auth and open failure wait for both replies" {
+  for reason in ["model_unsupported", "auth", "open"] {
+    let (st, owner, engine) = borrowed_fixture("borrowed-" + reason)
+    let db = st.db
+    let starts : Array[String] = []
+    let launch = Some(fn(row : Map[String, base_codec::Json], turn : String, prompt : String, tried : Array[String]) -> Result[Unit, String] {
+      let id = text_column(row, "profile")
+      starts.push(id)
+      debug_assert(turn == "t" && prompt == "hello" && tried.contains("old"), "resume context")
+      owner.active.set("s", r2_make_run(id, turn, tried))
+      Ok(())
+    })
+    let run = owner.active["s"]
+    run.opening = true
+    run.thread_id = 42L
+    run.trigger_ts = "2.3"
+    run.pending = Some(PendingInput::{ deliveries: [], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "1.1" })
+    let handled = if reason == "open" {
+      let _ = owner.active.remove("s")
+      let row = ma_row(db, "SELECT * FROM sessions WHERE key='s'")
+      handle_open_failure_failover(None, None, engine, db, owner, row, "s", "t", "hello", host_upkeep::NOT_LENT_EN, run.pending, 42L, "2.3", 100L, on_start=launch)
+    } else {
+      actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some(reason), owner.data, 100L, 10L,
+        fail_kind=if reason == "auth" { TurnFailKind::Auth } else { TurnFailKind::ModelUnsupported }, on_start=launch)
+    }
+    debug_assert(handled && has_suspended_turn(owner, "s") && starts.length() == 0, "suspended " + reason)
+    if reason == "model_unsupported" { debug_assert(fo_notices(db, "s").length() == 0, "no notice before ready") }
+    owner.borrow.lent.set(lend_key("copy", "ws1"), Ok(""))
+    settle_borrowed_failover_waiters(None, None, engine, db, owner, 200L)
+    debug_assert(starts.length() == 0, "login alone is not a slot")
+    borrowed_ready(owner, db, engine)
+    debug_assert(starts == ["copy"] && !has_suspended_turn(owner, "s"), "started " + reason)
+    let active = owner.active["s"]
+    debug_assert(active.pending.is_some() && active.thread_id == 42L && active.trigger_ts == "2.3", "pending and thread restored")
+    if reason == "model_unsupported" { debug_assert(fo_notices(db, "s").length() == 1, "one retry notice") }
+    engine.close()
+    st.close()
+    jno_rm_dir(owner.data)
+  }
+}
+
+test "borrowed_failover_suspend: a cap or refusal selects another profile, exhaustion ends once" {
+  for reason in ["capped", "refused", "exhausted"] {
+    let (st, owner, engine) = borrowed_fixture("borrowed-" + reason)
+    let db = st.db
+    let attempts : Array[String] = []
+    let ok = actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some("rate limit"), owner.data, 100L, 10L, fail_kind=TurnFailKind::RateLimit,
+      on_start=Some(fn(row, turn, _, tried) {
+        let id = text_column(row, "profile")
+        attempts.push(id)
+        owner.borrow.take_slot("s", id)?
+        if id == "copy" { return Err(host_upkeep::NOT_LENT_EN) }
+        owner.active.set("s", r2_make_run(id, turn, tried))
+        Ok(())
+    }))
+    debug_assert(ok && has_suspended_turn(owner, "s"), "suspended before " + reason)
+    if reason == "capped" {
+      owner.borrow.slot_capped.set("s", SlotDenial::{ profile: "copy", at: 100L, answer: base_codec::json_null() })
+      settle_borrowed_failover_waiters(None, None, engine, db, owner, 150L)
+      debug_assert(has_suspended_turn(owner, "s") && borrowed_cap_delay(owner, 150L) == SLOT_CAPPED_TTL_MS - 50L, "no alternative yet, wait with deadline")
+      debug_assert(borrowed_cap_delay(owner, 100L + SLOT_CAPPED_TTL_MS) == 0L, "cap retry due even without a push")
+    }
+    if reason != "exhausted" { borrowed_health(db, "other", true) }
+    if reason == "capped" { settle_borrowed_failover_waiters(None, None, engine, db, owner, 200L) } else { borrowed_ready(owner, db, engine) }
+    debug_assert(!has_suspended_turn(owner, "s") && !owner.borrow.slot_held.contains("s") && !owner.borrow.slot_capped.contains("s"), "no orphan slot")
+    if reason == "exhausted" {
+      debug_assert(attempts == ["copy"] && db.first("SELECT 1 FROM turns JOIN sessions ON key=session_key WHERE outcome='failed' AND running=0", []) is Ok(Some(_)), "terminal failure settled")
+    } else {
+      debug_assert(attempts == (if reason == "capped" { ["other"] } else { ["copy", "other"] }), "bounded attempts for " + reason)
+      debug_assert(owner.active["s"].turn == "t" && fo_session_profile(db, "s") == "other", "same turn on healthy profile")
+    }
+    engine.close()
+    st.close()
+    jno_rm_dir(owner.data)
+  }
+}
+
+test "borrowed_failover_suspend: stop, archive, removal and handover settle and ignore late replies" {
+  for reason in ["stop", "archive", "remove", "handover"] {
+    let (st, owner, engine) = borrowed_fixture("borrowed-" + reason)
+    let db = st.db
+    let ok = actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some("rate limit"), owner.data, 100L, 10L, fail_kind=TurnFailKind::RateLimit,
+      on_start=Some(fn(_, _, _, _) { panic("late start") }))
+    debug_assert(ok && has_suspended_turn(owner, "s"), "waiting before " + reason)
+    owner.borrow.slot_ready.set("s", ("copy", Ok("{}")))
+    match reason {
+      "stop" => debug_assert(stop_session_at(db, owner, "s", waiting_jobs(owner.data), 150L, fn() { Ok(()) }).is_ok(), "stop")
+      "archive" => abort_auth_recheck_for_session(db, owner, "s", "other: archived", 150L)
+      "remove" => fail_auth_recheck_for_profile(db, owner, "copy", "profile removed", 150L)
+      _ => {
+        owner.box.stop()
+        let _ = settle_for_handover_at(None, engine, db, owner, owner.box, fn() { 150L }, wait_ms=0L)
+      }
+    }
+    debug_assert(!has_suspended_turn(owner, "s") && !owner.borrow.slot_ready.contains("s"), "released before " + reason)
+    owner.borrow.lent.set(lend_key("copy", "ws1"), Ok(""))
+    settle_borrowed_failover_waiters(None, None, engine, db, owner, 300L)
+    let outcome = if reason == "stop" || reason == "archive" { "aborted" } else { "failed" }
+    debug_assert(db.first("SELECT 1 FROM turns JOIN sessions ON key=session_key WHERE outcome=?1 AND running=0 AND ended_at=150", [base_codec::json_str(outcome)]) is Ok(Some(_)), "closed " + reason)
+    engine.close()
+    st.close()
+    jno_rm_dir(owner.data)
+  }
+}
+
+test "borrowed_failover_suspend: transcript carry preserves the turn until the new account is ready" {
+  let (st, owner, engine) = borrowed_fixture("borrowed-carry")
+  let db = st.db
+  jno_must_run(db, "UPDATE sessions SET runtime_session_id='from-id' WHERE key='s'", [])
+  owner.failover.waits = Some(WaitPool::new(1, 4))
+  owner.failover.afresh_next_id = Some("to-id")
+  owner.failover.stopped_tasks.set("s", [BackgroundTask::{ id: "task", kind: "agent", description: "carry" }])
+  let prompts : Array[String] = []
+  let ok = actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some("rate limit"), owner.data, 100L, 10L, fail_kind=TurnFailKind::RateLimit,
+    on_start=Some(fn(_, _, prompt, _) { prompts.push(prompt); Ok(()) }))
+  debug_assert(ok && has_suspended_turn(owner, "s") && owner.failover.pending_afresh_carry.contains("s"), "carry holds the turn")
+  let done = SubagentsCarried::{ key: "s", from_id: "from-id", to_id: "to-id", resumable_json: "[]", prompt: "carried prompt" }
+  handle_subagents_carried(None, None, engine, db, owner, SubagentsCarried::{ ..done, to_id: "stale" })
+  debug_assert(owner.failover.pending_afresh_carry.contains("s"), "old job cannot take the new carry")
+  handle_subagents_carried(None, None, engine, db, owner, done)
+  debug_assert(prompts.length() == 0 && owner.failover.pending_borrowed_failover.contains("s"), "carry must still wait for slot and login")
+  borrowed_ready(owner, db, engine)
+  debug_assert(prompts == ["carried prompt"] && !has_suspended_turn(owner, "s"), "launch once with carried prompt")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+test "borrowed_failover_suspend: an expired cap clears even when the slot is already held" {
+  let (st, owner, engine) = borrowed_fixture("borrowed-expire")
+  let db = st.db
+  let starts : Array[String] = []
+  debug_assert(actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some("rate limit"), owner.data, 100L, 10L,
+    fail_kind=TurnFailKind::RateLimit, on_start=Some(fn(_, turn, _, _) { starts.push(turn); Ok(()) })), "waiting for copy")
+  owner.borrow.slot_held.set("s", "copy")
+  owner.borrow.slot_capped.set("s", SlotDenial::{ profile: "copy", at: 100L, answer: base_codec::json_null() })
+  let due = 100L + SLOT_CAPPED_TTL_MS
+  settle_borrowed_failover_waiters(None, None, engine, db, owner, due)
+  debug_assert(!owner.borrow.slot_capped.contains("s") && borrowed_cap_delay(owner, due) < 0L, "expired deadline cannot spin")
+  debug_assert(has_suspended_turn(owner, "s") && starts.length() == 0, "still needs login")
+  owner.borrow.lent.set(lend_key("copy", "ws1"), Ok(""))
+  settle_borrowed_failover_waiters(None, None, engine, db, owner, due + 1L)
+  debug_assert(starts == ["t"], "original turn resumes")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}
+
+test "borrowed_failover_suspend: pausing the borrowed profile settles the waiting turn" {
+  let (st, owner, engine) = borrowed_fixture("borrowed-pause")
+  let db = st.db
+  debug_assert(actor_handle_ended_with(None, None, engine, db, owner, "s", "t", Some("rate limit"), owner.data, 100L, 10L,
+    fail_kind=TurnFailKind::RateLimit, on_start=Some(fn(_, _, _, _) { panic("start after pause") })), "waiting for copy")
+  owner.borrow.slot_ready.set("s", ("copy", Ok("{}")))
+  let door = nac_door(owner.data)
+  let ask = ar_ask("PUT", "/profiles/copy", "{\"enabled\":false}", "owner")
+  let reply = door.edit_profile_with(config_profile_local(owner.data, "copy"), fn(f) { ar_update_config_local(owner.data, f) },
+    "copy", ask, fn() { OverviewBuild::Ready(base_codec::json_obj([])) },
+    on_updated=Some(fn(keys, profile) {
+      debug_assert(keys == ["enabled"] && prop(profile, "enabled") is Bool(false) && is_borrowed(profile), "disabled copy")
+      let id = field(profile, "id")
+      fail_auth_recheck_for_profile(db, owner, id, "Profile " + id + " was disabled", 150L)
+  }))
+  debug_assert(reply.is_none() && prop(prop(nac_read_profile(owner.data, "copy"), "share"), "paused") is Bool(true), "pause committed")
+  debug_assert(!has_suspended_turn(owner, "s") && !owner.borrow.slot_ready.contains("s"), "callback released slot")
+  owner.borrow.lent.set(lend_key("copy", "ws1"), Ok(""))
+  settle_borrowed_failover_waiters(None, None, engine, db, owner, 200L)
+  debug_assert(db.first("SELECT 1 FROM turns JOIN sessions ON key=session_key WHERE outcome='failed' AND running=0 AND ended_at=150", []) is Ok(Some(_)), "turn ended on pause")
+  engine.close()
+  st.close()
+  jno_rm_dir(owner.data)
+}

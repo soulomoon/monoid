@@ -1,12 +1,11 @@
 // Thin synchronous JS/Wasm wrapper for pion/rules (compiled to js/rules.wasm).
-// Exports the exact 36-function synchronous API of rules/js/rules.js.
 // Safe for Cloudflare Workers: module loading performs zero Math.random / crypto.getRandomValues calls;
 // Wasm instantiation and runtime binding happen lazily on first call.
 import { createPionRuntime } from "./pion_wasm_rt.mjs";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: false });
-const HAS_BUFFER = typeof Buffer !== "undefined";
+const HAS_BUFFER = typeof Buffer !== "undefined" && typeof Buffer.prototype.utf8Write === "function";
 const EMPTY_ORIGINS = Object.freeze([]);
 
 let preloadedWasm = null;
@@ -31,24 +30,58 @@ function syncMem() {
   }
 }
 
-const lockRegistry = typeof FinalizationRegistry === "function"
-  ? new FinalizationRegistry((id) => { if (inst) inst.exports.free_lock_handle(id); })
-  : null;
-const carriedRegistry = typeof FinalizationRegistry === "function"
-  ? new FinalizationRegistry((id) => { if (inst) inst.exports.free_carried_handle(id); })
-  : null;
+// A slot belongs to one instance. A finalizer may run after explicit release or initWasm,
+// when the same number already belongs to another lock. Never retain the instance here.
+let generation = 0;
+function handleTable(free) {
+  const slots = new WeakMap();
+  function release(slot) {
+    if (slot.generation !== generation || slot.released) return;
+    slot.released = true;
+    if (inst === null) return;
+    try {
+      inst.exports[free](slot.id);
+    } catch {
+      resetInstance();
+    }
+  }
+  const registry = typeof FinalizationRegistry === "function" ? new FinalizationRegistry(release) : null;
+  return {
+    wrap(id) {
+      const handle = {};
+      const slot = { generation, id, released: false };
+      slots.set(handle, slot);
+      registry?.register(handle, slot, handle);
+      return handle;
+    },
+    id(handle) {
+      const slot = slots.get(handle);
+      if (!slot || slot.generation !== generation || slot.released) throw new Error("Invalid or expired Pion rules handle");
+      return slot.id;
+    },
+    release(handle) {
+      const slot = slots.get(handle);
+      if (!slot) return;
+      registry?.unregister(handle);
+      slots.delete(handle);
+      release(slot);
+    },
+  };
+}
+const locks = handleTable("free_lock_handle");
+const carried = handleTable("free_carried_handle");
+
+export function releaseLockHandle(handle) {
+  locks.release(handle);
+}
 
 /**
  * Optional for Cloudflare Workers / browsers: supply a pre-compiled WebAssembly.Module or Uint8Array
  * before the first rules call. Does not instantiate until first use.
  */
 export function initWasm(wasmModuleOrBytes) {
+  resetInstance();
   preloadedWasm = wasmModuleOrBytes;
-  inst = null;
-  mem = null;
-  cachedBuf = null;
-  memU8 = null;
-  memBuf = null;
 }
 
 /**
@@ -88,13 +121,21 @@ function readMemStr(ptr, len) {
 function loadWasmModule() {
   if (preloadedWasm instanceof WebAssembly.Module) return preloadedWasm;
   if (preloadedWasm instanceof Uint8Array || preloadedWasm instanceof ArrayBuffer) {
-    return new WebAssembly.Module(preloadedWasm);
+    preloadedWasm = new WebAssembly.Module(preloadedWasm);
+    return preloadedWasm;
   }
-  if (typeof process !== "undefined" && typeof process.getBuiltinModule === "function") {
+  if (preloadedWasm === null && typeof process !== "undefined" && typeof process.getBuiltinModule === "function" && import.meta.url?.startsWith("file:")) {
     const fs = process.getBuiltinModule("node:fs");
     const url = process.getBuiltinModule("node:url");
-    const wasmPath = url.fileURLToPath(new URL("./rules.wasm", import.meta.url));
-    return new WebAssembly.Module(fs.readFileSync(wasmPath));
+    const paths = ["./rules.wasm", "./pion-rules/rules.wasm", "../pion/rules/js/rules.wasm"]
+      .map((path) => url.fileURLToPath(new URL(path, import.meta.url)));
+    for (const path of paths) {
+      if (fs.existsSync(path)) {
+        preloadedWasm = new WebAssembly.Module(fs.readFileSync(path));
+        return preloadedWasm;
+      }
+    }
+    throw new Error(`Cannot find the Pion rules Wasm module. Tried ${paths.join(", ")}`);
   }
   throw new Error("pion/rules/js/rules-wasm.mjs: call initWasm(moduleOrBytes) in non-Node environments");
 }
@@ -140,63 +181,112 @@ function ensureInit() {
     return -cbBytes.length - 1;
   };
   rt.imports.pion_rt.rules_sig_valid = (sp, sl, hp, hl, op, ol, rp, rl, pk) => {
-    const sig = JSON.parse(readMemStr(sp, sl));
-    const hash = readMemStr(hp, hl);
-    const origins = Number(ol) <= 0 ? EMPTY_ORIGINS : JSON.parse(readMemStr(op, ol));
-    const rpId = readMemStr(rp, rl);
-    return curCrypto.sigValid(sig, hash, origins, rpId, pk !== 0) ? 1 : 0;
+    try {
+      const sig = JSON.parse(readMemStr(sp, sl));
+      const hash = readMemStr(hp, hl);
+      const origins = Number(ol) <= 0 ? EMPTY_ORIGINS : JSON.parse(readMemStr(op, ol));
+      const rpId = readMemStr(rp, rl);
+      return curCrypto.sigValid(sig, hash, origins, rpId, pk !== 0) ? 1 : 0;
+    } catch {
+      return 0;
+    }
   };
   rt.imports.pion_rt.rules_sig_valid_ed = (kp, kl, ap, al, sp, sl, hp, hl, op, ol, rp, rl, pk) => {
-    const sig = {
-      key: readMemStr(kp, kl),
-      alg: readMemStr(ap, al),
-      sig: readMemStr(sp, sl),
-    };
-    const hash = readMemStr(hp, hl);
-    const origins = Number(ol) <= 0 ? EMPTY_ORIGINS : JSON.parse(readMemStr(op, ol));
-    const rpId = readMemStr(rp, rl);
-    return curCrypto.sigValid(sig, hash, origins, rpId, pk !== 0) ? 1 : 0;
+    try {
+      const sig = {
+        key: readMemStr(kp, kl),
+        alg: readMemStr(ap, al),
+        sig: readMemStr(sp, sl),
+      };
+      const hash = readMemStr(hp, hl);
+      const origins = Number(ol) <= 0 ? EMPTY_ORIGINS : JSON.parse(readMemStr(op, ol));
+      const rpId = readMemStr(rp, rl);
+      return curCrypto.sigValid(sig, hash, origins, rpId, pk !== 0) ? 1 : 0;
+    } catch {
+      return 0;
+    }
   };
   rt.imports.pion_rt.rules_valid_key_id = (ptr, len) => {
-    return curCrypto.validKeyId(readMemStr(ptr, len)) ? 1 : 0;
+    try {
+      return curCrypto.validKeyId(readMemStr(ptr, len)) ? 1 : 0;
+    } catch {
+      return 0;
+    }
   };
   rt.imports.pion_rt.rules_endpoint_proof = (wp, wl, bp, bl, ep, el, pp, pl) => {
-    return curCrypto.endpointProof(
-      readMemStr(wp, wl),
-      readMemStr(bp, bl),
-      readMemStr(ep, el),
-      readMemStr(pp, pl),
-    ) ? 1 : 0;
+    try {
+      return curCrypto.endpointProof(
+        readMemStr(wp, wl),
+        readMemStr(bp, bl),
+        readMemStr(ep, el),
+        readMemStr(pp, pl),
+      ) ? 1 : 0;
+    } catch {
+      return 0;
+    }
   };
   rt.imports.pion_rt.rules_tagged_sig_valid = (kp, kl, sp, sl, tp, tl, dp, dl) => {
-    if (typeof curCrypto.taggedSigValid !== "function") return 0;
-    return curCrypto.taggedSigValid(
-      readMemStr(kp, kl),
-      readMemStr(sp, sl),
-      readMemStr(tp, tl),
-      readMemStr(dp, dl),
-    ) === true ? 1 : 0;
+    try {
+      if (typeof curCrypto.taggedSigValid !== "function") return 0;
+      return curCrypto.taggedSigValid(
+        readMemStr(kp, kl),
+        readMemStr(sp, sl),
+        readMemStr(tp, tl),
+        readMemStr(dp, dl),
+      ) === true ? 1 : 0;
+    } catch {
+      return 0;
+    }
   };
   rt.imports.pion_rt.rules_record_sig_valid = (sp, sl, tp, tl, xp, xl) => {
-    const sig = JSON.parse(readMemStr(sp, sl));
-    const tag = readMemStr(tp, tl);
-    const text = readMemStr(xp, xl);
-    return curCrypto.recordSigValid(sig, tag, text) ? 1 : 0;
+    try {
+      const sig = JSON.parse(readMemStr(sp, sl));
+      const tag = readMemStr(tp, tl);
+      const text = readMemStr(xp, xl);
+      return curCrypto.recordSigValid(sig, tag, text) ? 1 : 0;
+    } catch {
+      return 0;
+    }
   };
 
   const mod = loadWasmModule();
   inst = new WebAssembly.Instance(mod, rt.imports);
   rt.bindExports(inst.exports);
   mem = inst.exports.memory;
-  inst.exports.main(0, 0n);
+  try {
+    inst.exports.main(0, 0n);
+  } catch (err) {
+    resetInstance();
+    throw err;
+  }
   return inst.exports;
 }
 
 class NotLockValue extends Error {}
 
-const OBJ_PROTO = Object.prototype;
+// Only values outside the lock format are a refusal. Propagate unexpected encoder failures.
+function invalidValue(error) {
+  if (error instanceof NotLockValue) return error.message;
+  throw error;
+}
 
-function isFastJsonSafe(v) {
+const OBJ_PROTO = Object.prototype;
+// Nesting limit of one value (an entry, a body, a record), counted from that value itself and never from
+// the transport arrays and objects that carry it to Wasm, so every export accepts the same entries.
+// `wasm_entry`'s `parse_in_json` keeps a looser 160 for the whole payload as a stack guard only.
+const MAX_JSON_DEPTH = 128;
+
+function resetInstance() {
+  generation++;
+  inst = null;
+  mem = null;
+  cachedBuf = null;
+  memU8 = null;
+  memBuf = null;
+}
+
+function isFastJsonSafe(v, depth = 0) {
+  if (depth > MAX_JSON_DEPTH) return false;
   if (v === null) return true;
   const t = typeof v;
   if (t === "string" || t === "boolean") return true;
@@ -205,7 +295,7 @@ function isFastJsonSafe(v) {
   if (Array.isArray(v)) {
     if (v.toJSON !== undefined) return false;
     for (let i = 0; i < v.length; i++) {
-      if (!isFastJsonSafe(v[i])) return false;
+      if (!isFastJsonSafe(v[i], depth + 1)) return false;
     }
     return true;
   }
@@ -214,12 +304,13 @@ function isFastJsonSafe(v) {
   if (v.toJSON !== undefined) return false;
   for (const k in v) {
     const val = v[k];
-    if (val !== undefined && !isFastJsonSafe(val)) return false;
+    if (val !== undefined && !isFastJsonSafe(val, depth + 1)) return false;
   }
   return true;
 }
 
-function encodeStrictSlow(v) {
+function encodeStrictSlow(v, depth = 0) {
+  if (depth > MAX_JSON_DEPTH) throw new NotLockValue("nesting too deep");
   if (v === null) return "null";
   const t = typeof v;
   if (t === "boolean") return v ? "true" : "false";
@@ -233,7 +324,7 @@ function encodeStrictSlow(v) {
     let out = "[";
     for (let i = 0; i < v.length; i++) {
       if (i > 0) out += ",";
-      out += encodeStrictSlow(v[i]);
+      out += encodeStrictSlow(v[i], depth + 1);
     }
     return out + "]";
   }
@@ -247,11 +338,36 @@ function encodeStrictSlow(v) {
       if (val === undefined) continue;
       if (!first) out += ",";
       first = false;
-      out += JSON.stringify(k) + ":" + encodeStrictSlow(val);
+      out += JSON.stringify(k) + ":" + encodeStrictSlow(val, depth + 1);
     }
     return out + "}";
   }
   throw new NotLockValue("not a lock value");
+}
+
+// Each item of `items` checked from depth 0, never the carrying array itself.
+function itemsFastJsonSafe(items) {
+  if (!Array.isArray(items) || items.toJSON !== undefined) return false;
+  for (let i = 0; i < items.length; i++) {
+    if (!isFastJsonSafe(items[i])) return false;
+  }
+  return true;
+}
+
+// Whether `v` nests no deeper than one value may, whatever else it holds (for payloads sent with JSON.stringify).
+function depthOk(v, depth = 0) {
+  if (depth > MAX_JSON_DEPTH) return false;
+  if (v === null || typeof v !== "object") return true;
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      if (!depthOk(v[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  for (const k in v) {
+    if (!depthOk(v[k], depth + 1)) return false;
+  }
+  return true;
 }
 
 function encodeStrict(v) {
@@ -263,13 +379,14 @@ function encodeRecord(v, nullNone = false) {
   if (v === undefined || (nullNone && v === null)) return null;
   try {
     return encodeStrict(v);
-  } catch {
+  } catch (e) {
+    invalidValue(e);
     return null;
   }
 }
 
 function encodeEntries(entries) {
-  if (Array.isArray(entries) && isFastJsonSafe(entries)) return JSON.stringify(entries);
+  if (itemsFastJsonSafe(entries)) return JSON.stringify(entries);
   let out = "[";
   for (let i = 0; i < entries.length; i++) {
     if (i > 0) out += ",";
@@ -283,7 +400,7 @@ function encodeChains(chains) {
     let fast = true;
     for (let i = 0; i < chains.length; i++) {
       const ch = chains[i];
-      if (!Array.isArray(ch) || !isFastJsonSafe(ch)) {
+      if (!itemsFastJsonSafe(ch)) {
         fast = false;
         break;
       }
@@ -299,14 +416,15 @@ function encodeChains(chains) {
 }
 
 function encodeBodies(bodies) {
-  if (Array.isArray(bodies) && isFastJsonSafe(bodies)) return JSON.stringify(bodies);
+  if (itemsFastJsonSafe(bodies)) return JSON.stringify(bodies);
   let out = "[";
   let first = true;
   for (let i = 0; i < bodies.length; i++) {
     let enc;
     try {
       enc = encodeStrict(bodies[i]);
-    } catch {
+    } catch (e) {
+      invalidValue(e);
       continue;
     }
     if (!first) out += ",";
@@ -385,6 +503,9 @@ function callStr(fnName, payloadStr, crypto = null, arg0 = undefined) {
       exp[fnName](arg0);
     }
     return outStr;
+  } catch (err) {
+    resetInstance();
+    throw err;
   } finally {
     curCrypto = prevCrypto;
   }
@@ -394,34 +515,22 @@ function callJson(fnName, payloadStr, crypto = null, arg0 = undefined) {
   return JSON.parse(callStr(fnName, payloadStr, crypto, arg0));
 }
 
-function wrapLockHandle(id) {
-  const obj = { __pion_lock_handle: id };
-  if (lockRegistry) lockRegistry.register(obj, id);
-  return obj;
-}
-
-function wrapCarriedHandle(id) {
-  const obj = { __pion_carried_handle: id };
-  if (carriedRegistry) carriedRegistry.register(obj, id);
-  return obj;
-}
-
 function unwrapHeld(res) {
   if ("error" in res) return res;
-  const out = { state: res.state, rules: wrapLockHandle(res.handle) };
+  const out = { state: res.state, rules: locks.wrap(res.handle) };
   if ("on" in res) out.on = res.on;
   if ("root_in" in res) out.root_in = res.root_in;
   return out;
 }
 
-// ── Exported API (38 functions matching rules/js/rules.js) ────────────────────────────────────────────────────────
+// ── Exported API (38 synchronous rules) ────────────────────────────────────────────────────────
 
 export function canonical_of(v) {
   let enc;
   try {
     enc = encodeStrict(v);
   } catch (e) {
-    return "!" + (e instanceof NotLockValue ? e.message : String(e));
+    return "!" + invalidValue(e);
   }
   return callStr("wasm_canonical_of", enc);
 }
@@ -431,7 +540,7 @@ export function entry_text_of(v) {
   try {
     enc = encodeStrict(v);
   } catch (e) {
-    return "!" + (e instanceof NotLockValue ? e.message : String(e));
+    return "!" + invalidValue(e);
   }
   return callStr("wasm_entry_text_of", enc);
 }
@@ -445,7 +554,7 @@ export function fold_js(entries, now, crypto) {
   try {
     enc = `{"entries":${encodeEntries(entries)},"now":${typeof now === "number" ? encodeStrict(now) : "null"}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return callJson("wasm_fold", enc, crypto);
 }
@@ -466,7 +575,7 @@ export function admit_js(entries, fold_now, queries, crypto) {
     }
     enc = `{"entries":${encodeEntries(entries)},"fold_now":${typeof fold_now === "number" ? encodeStrict(fold_now) : "null"},"queries":${JSON.stringify(qs)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return callJson("wasm_admit", enc, crypto);
 }
@@ -476,7 +585,7 @@ export function genesis_js(entry, crypto) {
   try {
     enc = encodeStrict(entry);
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return unwrapHeld(callJson("wasm_genesis", enc, crypto));
 }
@@ -486,14 +595,14 @@ export function apply_js(prev, entry, now, crypto) {
   try {
     enc = `{"entry":${encodeStrict(entry)},"now":${typeof now === "number" ? encodeStrict(now) : "null"}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
-  return unwrapHeld(callJson("wasm_apply", enc, crypto, prev.__pion_lock_handle));
+  return unwrapHeld(callJson("wasm_apply", enc, crypto, locks.id(prev)));
 }
 
 export function signer_js(s, key, now) {
   const enc = `{"key":${JSON.stringify(key)},"now":${typeof now === "number" ? encodeStrict(now) : "null"}}`;
-  return callJson("wasm_signer", enc, null, s.__pion_lock_handle);
+  return callJson("wasm_signer", enc, null, locks.id(s));
 }
 
 export function admit_one_js(s, who, now, crypto) {
@@ -506,15 +615,25 @@ export function admit_one_js(s, who, now, crypto) {
     },
     now,
   });
-  return callJson("wasm_admit_one", payload, crypto, s.__pion_lock_handle);
+  return callJson("wasm_admit_one", payload, crypto, locks.id(s));
 }
 
 export function copied_js() {
-  return Number(ensureInit().wasm_copied());
+  try {
+    return Number(ensureInit().wasm_copied());
+  } catch (err) {
+    resetInstance();
+    throw err;
+  }
 }
 
 export function stepped_js() {
-  return Number(ensureInit().wasm_stepped());
+  try {
+    return Number(ensureInit().wasm_stepped());
+  } catch (err) {
+    resetInstance();
+    throw err;
+  }
 }
 
 export function fold_held_js(entries, now, crypto) {
@@ -522,7 +641,7 @@ export function fold_held_js(entries, now, crypto) {
   try {
     enc = `{"entries":${encodeEntries(entries)},"now":${typeof now === "number" ? encodeStrict(now) : "null"}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return unwrapHeld(callJson("wasm_fold_held", enc, crypto));
 }
@@ -532,7 +651,7 @@ export function person_fold_js(entries, sub, crypto) {
   try {
     enc = `{"entries":${encodeEntries(entries)},"sub":${JSON.stringify(sub)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return callJson("wasm_person_fold", enc, crypto);
 }
@@ -547,9 +666,9 @@ export function admit_person_js(s, who, entries, crypto) {
       proof: typeof who.proof === "string" ? who.proof : null,
     })},"entries":${encodeEntries(entries)}}`;
   } catch (e) {
-    return { refusal: e instanceof NotLockValue ? e.message : String(e) };
+    return { refusal: invalidValue(e) };
   }
-  return callJson("wasm_admit_person", enc, crypto, s.__pion_lock_handle);
+  return callJson("wasm_admit_person", enc, crypto, locks.id(s));
 }
 
 export function cert_ok_js(lock, cert, ever, crypto) {
@@ -595,24 +714,36 @@ export function vault_supersedes_js(a, b) {
   let enc;
   try {
     enc = `{"a":${encodeStrict(a)},"b":${encodeStrict(b)}}`;
-  } catch {
+  } catch (e) {
+    invalidValue(e);
     return false;
   }
   const exp = ensureInit();
-  setInput(enc);
-  return exp.wasm_vault_supersedes() !== 0;
+  try {
+    setInput(enc);
+    return exp.wasm_vault_supersedes() !== 0;
+  } catch (err) {
+    resetInstance();
+    throw err;
+  }
 }
 
 export function item_supersedes_js(a, b) {
   let enc;
   try {
     enc = `{"a":${encodeStrict(a)},"b":${encodeStrict(b)}}`;
-  } catch {
+  } catch (e) {
+    invalidValue(e);
     return false;
   }
   const exp = ensureInit();
-  setInput(enc);
-  return exp.wasm_item_supersedes() !== 0;
+  try {
+    setInput(enc);
+    return exp.wasm_item_supersedes() !== 0;
+  } catch (err) {
+    resetInstance();
+    throw err;
+  }
 }
 
 export function tie_of_js(parent, key, crypto) {
@@ -631,7 +762,7 @@ export function lock_chain_js(entries, genesis, votes, now, crypto) {
   try {
     enc = `{"entries":${encodeEntries(entries)},"genesis":${JSON.stringify(genesis)},"votes":${JSON.stringify(votes)},"now":${typeof now === "number" ? encodeStrict(now) : "null"}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   const res = callJson("wasm_lock_chain", enc, crypto);
   if ("error" in res) return res;
@@ -643,7 +774,7 @@ export function person_chain_js(entries, genesis, crypto) {
   try {
     enc = `{"entries":${encodeEntries(entries)},"genesis":${JSON.stringify(genesis)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   const res = callJson("wasm_person_chain", enc, crypto);
   if ("error" in res) return res;
@@ -655,7 +786,7 @@ export function roster_js(ws, root, chains, bodies, without, crypto) {
   try {
     enc = `{"ws":${JSON.stringify(ws)},"root":${JSON.stringify(root)},"chains":${encodeChains(chains)},"bodies":${encodeBodies(bodies)},"without":${encodeTexts(without)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return callJson("wasm_roster", enc, crypto);
 }
@@ -665,7 +796,7 @@ export function carried_js(chain, crypto) {
   try {
     enc = `{"chain":${encodeEntries(chain)}}`;
   } catch (e) {
-    enc = JSON.stringify({ invalid: e instanceof NotLockValue ? e.message : String(e) });
+    enc = JSON.stringify({ invalid: invalidValue(e) });
   }
   const exp = ensureInit();
   const prevCrypto = curCrypto;
@@ -673,7 +804,10 @@ export function carried_js(chain, crypto) {
   try {
     setInput(enc);
     const id = Number(exp.wasm_carried());
-    return wrapCarriedHandle(id);
+    return carried.wrap(id);
+  } catch (err) {
+    resetInstance();
+    throw err;
   } finally {
     curCrypto = prevCrypto;
   }
@@ -684,9 +818,9 @@ export function roster_carried_js(ws, h, chains, bodies, without, crypto) {
   try {
     enc = `{"ws":${JSON.stringify(ws)},"chains":${encodeChains(chains)},"bodies":${encodeBodies(bodies)},"without":${encodeTexts(without)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
-  return callJson("wasm_roster_carried", enc, crypto, h.__pion_carried_handle);
+  return callJson("wasm_roster_carried", enc, crypto, carried.id(h));
 }
 
 export function roster_moved_js(ws, chain, chains, bodies, without, crypto) {
@@ -694,7 +828,7 @@ export function roster_moved_js(ws, chain, chains, bodies, without, crypto) {
   try {
     enc = `{"ws":${JSON.stringify(ws)},"chain":${encodeEntries(chain)},"chains":${encodeChains(chains)},"bodies":${encodeBodies(bodies)},"without":${encodeTexts(without)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return callJson("wasm_roster_moved", enc, crypto);
 }
@@ -704,7 +838,7 @@ export function state4_js(ws, root, chains, bodies, now, crypto) {
   try {
     enc = `{"ws":${JSON.stringify(ws)},"root":${JSON.stringify(root)},"chains":${encodeChains(chains)},"bodies":${encodeBodies(bodies)},"now":${encodeStrict(now)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return unwrapHeld(callJson("wasm_state4", enc, crypto));
 }
@@ -714,9 +848,9 @@ export function state4_carried_js(ws, h, chains, bodies, now, crypto) {
   try {
     enc = `{"ws":${JSON.stringify(ws)},"chains":${encodeChains(chains)},"bodies":${encodeBodies(bodies)},"now":${encodeStrict(now)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
-  return unwrapHeld(callJson("wasm_state4_carried", enc, crypto, h.__pion_carried_handle));
+  return unwrapHeld(callJson("wasm_state4_carried", enc, crypto, carried.id(h)));
 }
 
 export function linear_js(s, entries, chains, now, crypto) {
@@ -724,9 +858,9 @@ export function linear_js(s, entries, chains, now, crypto) {
   try {
     enc = `{"entries":${encodeEntries(entries)},"chains":${encodeChains(chains)},"now":${encodeStrict(now)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
-  const res = callJson("wasm_linear", enc, crypto, s.__pion_lock_handle);
+  const res = callJson("wasm_linear", enc, crypto, locks.id(s));
   if ("error" in res) return res;
   return { ...unwrapHeld(res), needs: res.needs, from: res.from, until: res.until };
 }
@@ -736,16 +870,18 @@ export function state4_moved_js(ws, chain, chains, bodies, now, crypto) {
   try {
     enc = `{"ws":${JSON.stringify(ws)},"chain":${encodeEntries(chain)},"chains":${encodeChains(chains)},"bodies":${encodeBodies(bodies)},"now":${encodeStrict(now)}}`;
   } catch (e) {
-    return { error: e instanceof NotLockValue ? e.message : String(e) };
+    return { error: invalidValue(e) };
   }
   return unwrapHeld(callJson("wasm_state4_moved", enc, crypto));
 }
 
 export function bind_digest_js(ws, sub, log, moved, crypto) {
+  if (!depthOk(ws) || !depthOk(sub) || !depthOk(log) || !depthOk(moved)) return null;
   return callJson("wasm_bind_digest", JSON.stringify({ ws, sub, log, moved }), crypto);
 }
 
 export function ws_tag_js(ws, genesis, crypto) {
+  if (!depthOk(ws) || !depthOk(genesis)) return "";
   return callStr("wasm_ws_tag", JSON.stringify({ ws, genesis }), crypto);
 }
 
@@ -754,7 +890,7 @@ export function body_hash_js(body, crypto) {
   try {
     enc = encodeStrict(body);
   } catch (e) {
-    return "!" + (e instanceof NotLockValue ? e.message : String(e));
+    return "!" + invalidValue(e);
   }
   return callStr("wasm_body_hash", enc, crypto);
 }
@@ -764,7 +900,7 @@ export function body_refusal_js(ws, body, commits, crypto) {
   try {
     bodyEnc = encodeStrict(body);
   } catch (e) {
-    return `a body is {ws, kind, …, salt}: ${e instanceof NotLockValue ? e.message : String(e)}`;
+    return `a body is {ws, kind, …, salt}: ${invalidValue(e)}`;
   }
   if (body === null || typeof body !== "object" || Array.isArray(body) || body.ws !== ws) {
     return callJson("wasm_body_refusal", `{"ws":${JSON.stringify(ws)},"body":${bodyEnc},"commits":[]}`, crypto);
@@ -775,7 +911,7 @@ export function body_refusal_js(ws, body, commits, crypto) {
     const x = commits[i];
     const ch = x.chain;
     let chainEnc;
-    if (Array.isArray(ch) && isFastJsonSafe(ch)) {
+    if (itemsFastJsonSafe(ch)) {
       let s = "[";
       for (let j = 0; j < ch.length; j++) {
         if (j > 0) s += ",";
@@ -792,7 +928,8 @@ export function body_refusal_js(ws, body, commits, crypto) {
     } else {
       try {
         chainEnc = encodeEntries(ch);
-      } catch {
+      } catch (e) {
+        invalidValue(e);
         continue;
       }
     }

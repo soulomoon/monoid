@@ -1,0 +1,613 @@
+// Phase 2 inbox projection in Pion client-core, 1:1 with `client/core-ts/src/views/inbox-marks.ts`:
+// applies cross-device `inboxState` (dismissed + snoozed) and, when `features.inbox` is ON,
+// projects the system items answered in place (`lock_pair`/`lock_pending`, `vault_ask`: each opens its sheet over the
+// inbox) into `WorkspaceMarksView`. Nothing that would lead away from the inbox (an account to sign in again, a
+// connect, a station down, an invitation, a billed fallback) is an item: those stay on their own pages.
+
+import "base_codec"
+import "i18n"
+import "present"
+import "sql"
+
+fn im_str(j : base_codec::Json, k : String) -> String {
+  cj_string(j, k).unwrap_or("")
+}
+
+/// FNV-1a 32-bit hex hash matching `shortErrHash` in `inbox-marks.ts`.
+fn inbox_short_err_hash(text : String) -> String {
+  let mut h : Int64 = 0x811c9dc5L
+  let bytes = text.to_bytes()
+  for i in 0..<bytes.length() {
+    h = (h ^ (bytes[i].to_int().to_int64() & 0xffL)) & 0xffffffffL
+    h = (h * 0x01000193L) & 0xffffffffL
+  }
+  let hex = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  let mut shift = 28
+  while shift >= 0 {
+    let nib = ((h >> shift) & 0xfL).to_int()
+    sb.write_string(hex.slice(nib, nib + 1))
+    shift -= 4
+  }
+  sb.to_string()
+}
+
+fn inbox_chat_dismiss_key(item : base_codec::Json) -> String {
+  let existing = im_str(item, "dismissKey")
+  if existing.length() > 0 {
+    return existing
+  }
+  let failure = im_str(item, "failure")
+  if failure.length() > 0 {
+    return "fail:" + failure
+  }
+  let station = im_str(item, "station")
+  let session = im_str(item, "session")
+  if session.length() > 0 {
+    return "chat:" + station + "/" + session
+  }
+  let thread = match base_codec::json_get(item, "thread") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64().to_string()
+    _ => ""
+  }
+  "chat:" + station + "/thread:" + thread
+}
+
+fn inbox_is_dismissed(state : InboxState, key : String, legacy_failure : String) -> Bool {
+  match state.dismissed.get(key) {
+    Some(e) => return !e.deleted
+    None => ()
+  }
+  if legacy_failure.length() > 0 {
+    match state.dismissed.get(legacy_failure) {
+      Some(e) => return !e.deleted
+      None => ()
+    }
+  }
+  false
+}
+
+fn inbox_active_snooze(state : InboxState, key : String, now : Int64, seq : Option[Int64]) -> Option[Int64] {
+  match state.snoozed.get(key) {
+    None => None
+    Some(e) => {
+      if e.until <= now {
+        return None
+      }
+      match (e.wake_seq, seq) {
+        (Some(ws), Some(cs)) if cs > ws => None
+        _ => Some(e.until)
+      }
+    }
+  }
+}
+
+fn inbox_item_with_fields(item : base_codec::Json, extra : Array[(String, base_codec::Json)]) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = []
+  match item {
+    base_codec::Json::Obj(fs) => {
+      for kv in fs {
+        // (a field or two put after: looked for among them, never a map made an item)
+        let mut put_after = false
+        for e in extra {
+          if e.0 == kv.0 { put_after = true }
+        }
+        if !put_after {
+          out.push(kv)
+        }
+      }
+    }
+    _ => ()
+  }
+  for kv in extra {
+    out.push(kv)
+  }
+  base_codec::json_obj(out)
+}
+
+/// `{ ...item, dismissKey }` for an item that says none (or an empty one): its fields once, `dismissKey` last.
+fn inbox_item_with_dismiss_key(item : base_codec::Json, dk : String) -> base_codec::Json {
+  let out : Array[(String, base_codec::Json)] = []
+  match item {
+    base_codec::Json::Obj(fs) => {
+      for kv in fs {
+        if kv.0 != "dismissKey" {
+          out.push(kv)
+        }
+      }
+    }
+    _ => ()
+  }
+  out.push(("dismissKey", base_codec::json_str(dk)))
+  base_codec::json_obj(out)
+}
+
+fn inbox_feature_on(prefs_opt : Option[base_codec::Json]) -> Bool {
+  match prefs_opt {
+    Some(p) => match base_codec::json_get(p, "experimental") {
+      Some(f) => match base_codec::json_get(f, "inbox") {
+        Some(base_codec::Json::Bool(true)) => true
+        _ => false
+      }
+      None => false
+    }
+    None => false
+  }
+}
+
+fn ClientCore::inbox_feature_enabled(self : ClientCore) -> Bool {
+  let prefs_opt = match self.prefs_override {
+    Some(_) => match views::project_prefs(
+      self.db,
+      default_workspace=self.workspace,
+      device_app=self.device_app,
+      device_locale=self.device_locale,
+      device_phone=self.device_phone,
+      stored_override=self.prefs_override,
+    ) {
+      sql::SqlResult::Ok(pj) => Some(pj)
+      sql::SqlResult::Err(_) => None
+    }
+    None => views::marks_prefs_cached(self.db, self.workspace_marks)
+  }
+  inbox_feature_on(prefs_opt)
+}
+
+/// Whether `ws` keeps anything dismissed or snoozed: its items are then needed even for a summary.
+fn ClientCore::inbox_state_nonempty_of(self : ClientCore, ws : String) -> Bool {
+  inbox_state_nonempty(self.inbox_state_shown(ws))
+}
+
+fn inbox_badge_counts_kind(bk : Option[base_codec::Json], kind : String) -> Bool {
+  match bk {
+    Some(j) => {
+      match base_codec::json_get(j, "on") {
+        Some(base_codec::Json::Bool(false)) => return false
+        _ => ()
+      }
+      let field = if kind == "alert" { "failed" } else if kind == "wait" { "wait" } else { "done" }
+      match base_codec::json_get(j, field) {
+        Some(base_codec::Json::Bool(false)) => false
+        _ => true
+      }
+    }
+    None => true
+  }
+}
+
+fn inbox_to_ms(j : base_codec::Json, key : String, fallback : Int64) -> Int64 {
+  match base_codec::json_get(j, key) {
+    Some(base_codec::Json::Num(v, _)) => {
+      let n = v.to_int64()
+      if n <= 0L { fallback } else if n < 1000000000000L { n * 1000L } else { n }
+    }
+    _ => fallback
+  }
+}
+
+fn inbox_prompt_targets_ws(
+  j : base_codec::Json,
+  ws : String,
+  joined : Map[String, Bool],
+  is_primary : Bool,
+) -> Bool {
+  let mut matched_any_joined = false
+  for w in present::cj_arr(j, "workspaces") {
+    let wid = match w {
+      base_codec::Json::Str(s) => s
+      _ => im_str(w, "id")
+    }
+    if wid == ws {
+      return true
+    }
+    if wid.length() > 0 && joined.contains(wid) {
+      matched_any_joined = true
+    }
+  }
+  !matched_any_joined && is_primary
+}
+
+fn inbox_urgency_of(item : base_codec::Json) -> Int {
+  if im_str(item, "login").length() > 0 {
+    return -1
+  }
+  let kind = im_str(item, "kind")
+  if kind == "alert" { 0 } else if kind == "wait" { 1 } else if kind == "done" { 2 } else { -1 }
+}
+
+/// `kept.sort((a, b) => urgencyOf(a) - urgencyOf(b) || b.at - a.at)`: each item's urgency and time read once, then
+/// `views::sort_marks_items`' stable merge sort (`O(N log N)`).
+fn inbox_sort_items(items : Array[base_codec::Json]) -> Unit {
+  let n = items.length()
+  if n <= 1 { return }
+  let keyed : Array[(Int, Int64, base_codec::Json)] = []
+  for it in items {
+    let at = match base_codec::json_get(it, "at") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => 0L }
+    keyed.push((inbox_urgency_of(it), at, it))
+  }
+  views::sort_marks_items(keyed)
+  for i in 0..<n {
+    items[i] = keyed[i].2
+  }
+}
+
+fn inbox_mk_system_item(
+  kind : String,
+  source : String,
+  ws : String,
+  station : String,
+  station_name : String,
+  title : String,
+  what : String,
+  dismiss_key : String,
+  route : String,
+  target_station : String,
+  target_id : String,
+  at : Int64,
+) -> base_codec::Json {
+  let target_fields : Array[(String, base_codec::Json)] = [("route", base_codec::json_str(route))]
+  if target_station.length() > 0 {
+    target_fields.push(("station", base_codec::json_str(target_station)))
+  }
+  if target_id.length() > 0 {
+    target_fields.push(("id", base_codec::json_str(target_id)))
+  }
+  base_codec::json_obj([
+    ("kind", base_codec::json_str(kind)),
+    ("source", base_codec::json_str(source)),
+    ("workspace", base_codec::json_str(ws)),
+    ("station", base_codec::json_str(station)),
+    ("stationName", base_codec::json_str(station_name)),
+    ("title", base_codec::json_str(title)),
+    ("what", base_codec::json_str(what)),
+    ("dismissKey", base_codec::json_str(dismiss_key)),
+    ("target", base_codec::json_obj(target_fields)),
+    ("at", base_codec::json_int64(at)),
+  ])
+}
+
+/// Collects the system items answered in place for `ws`: device pairing, pending approvals and vault key asks (no
+/// station, account or notice read).
+fn ClientCore::inbox_system_items(
+  self : ClientCore,
+  ws : String,
+  now : Int64,
+  joined : Map[String, Bool],
+  is_primary : Bool,
+) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  // 1 & 2. Device pairing (`pairing[]`), pending approvals (`pendingApprovals[]`), and vault key asks (`asks[]`)
+  // matching `LockPromptsView` in `shapes/lock.ts` and `VaultKeyAsk` in `shapes/vault.ts`.
+  let (prompts, asks) = self.own_lock_prompts()
+  if prompts.length() > 0 {
+    let lp = views::project_lock_prompts(prompts, [], now)
+    for pairing in present::cj_arr(lp, "pairing") {
+      if !inbox_prompt_targets_ws(pairing, ws, joined, is_primary) { continue }
+      let pid = {
+        let a = im_str(pairing, "device")
+        if a.length() > 0 { a } else {
+          let b = im_str(pairing, "code")
+          if b.length() > 0 { b } else { "pair" }
+        }
+      }
+      let title = {
+        let a = im_str(pairing, "deviceText")
+        if a.length() > 0 { a } else {
+          let b = im_str(pairing, "label")
+          if b.length() > 0 { b } else {
+            let c = im_str(pairing, "name")
+            if c.length() > 0 { c } else { "Device pairing" }
+          }
+        }
+      }
+      let code = {
+        let a = im_str(pairing, "code")
+        if a.length() > 0 { a } else { im_str(pairing, "deviceCode") }
+      }
+      let what = if code.length() > 0 { "Code " + code } else { im_str(pairing, "email") }
+      let at = inbox_to_ms(pairing, "created_at", now)
+      out.push(inbox_mk_system_item(
+        "wait", "lock_pair", ws, "", "", title, what,
+        "lock_pair:" + ws + ":" + pid,
+        "security", "", pid, at,
+      ))
+    }
+  }
+  for pa in self.pending_approvals_of_all() {
+    if !inbox_prompt_targets_ws(pa, ws, joined, is_primary) { continue }
+    let pid = {
+      let a = im_str(pa, "id")
+      if a.length() > 0 { a } else {
+        let b = im_str(pa, "device")
+        if b.length() > 0 { b } else { "pending" }
+      }
+    }
+    let title = {
+      let a = im_str(pa, "deviceText")
+      if a.length() > 0 { a } else {
+        let b = im_str(pa, "label")
+        if b.length() > 0 { b } else {
+          let c = im_str(pa, "name")
+          if c.length() > 0 { c } else { "Pending approval" }
+        }
+      }
+    }
+    let what = {
+      let a = im_str(pa, "email")
+      if a.length() > 0 { a } else { im_str(pa, "deviceCode") }
+    }
+    let at = inbox_to_ms(pa, "created_at", now)
+    out.push(inbox_mk_system_item(
+      "wait", "lock_pending", ws, "", "", title, what,
+      "lock_pending:" + ws + ":" + pid,
+      "security", "", pid, at,
+    ))
+  }
+  for ask in asks {
+    let aws = im_str(ask, "workspace")
+    if aws.length() > 0 && aws != ws {
+      if joined.contains(aws) || !is_primary { continue }
+    } else if aws.length() == 0 && !is_primary {
+      continue
+    }
+    let vault = im_str(ask, "vault")
+    let device = im_str(ask, "device")
+    let raw_at = match base_codec::json_get(ask, "at") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => 0L }
+    let at_ms = inbox_to_ms(ask, "at", now)
+    let title = {
+      let a = im_str(ask, "vaultName")
+      if a.length() > 0 { a } else if vault.length() > 0 { vault } else { "Vault key request" }
+    }
+    let what = {
+      let a = im_str(ask, "deviceText")
+      if a.length() > 0 { a } else {
+        let b = im_str(ask, "ownerName")
+        if b.length() > 0 { b } else { im_str(ask, "ownerEmail") }
+      }
+    }
+    out.push(inbox_mk_system_item(
+      "wait", "vault_ask", ws, "", "", title, what,
+      "vault_ask:" + ws + ":" + vault + ":" + device + ":" + raw_at.to_string(),
+      "security", "", vault + ":" + device, at_ms,
+    ))
+  }
+  out
+}
+
+/// Post-projection Phase 2 overlay on `WorkspaceMarksView` (`marks.ts` `applyInboxPhase2Mark` of each workspace): a
+/// workspace with nothing dismissed or snoozed, no system item and no items to take out of a summary goes as it came;
+/// one whose mark, state and inputs are as they were goes as it went (`cc_inbox_memo.pion`), and so does the whole.
+fn ClientCore::apply_inbox_phase2_marks(
+  self : ClientCore,
+  view_json : base_codec::Json,
+  prefs_opt : Option[base_codec::Json],
+  summary : Bool,
+) -> base_codec::Json {
+  let inbox_on = inbox_feature_on(prefs_opt)
+  let bk = base_codec::json_get(view_json, "badgeKinds")
+  let ws_obj = match base_codec::json_get(view_json, "workspaces") {
+    Some(base_codec::Json::Obj(fs)) => fs
+    _ => return view_json
+  }
+  let now = self.choose_now()
+  let joined : Map[String, Bool] = Map::new()
+  let mut primary_ws = ""
+  if inbox_on {
+    let mut first_ws = ""
+    for kv in ws_obj {
+      let (wid, m) = kv
+      joined.set(wid, true)
+      if first_ws.length() == 0 { first_ws = wid }
+      let is_muted = match base_codec::json_get(m, "muted") { Some(base_codec::Json::Bool(true)) => true; _ => false }
+      if !is_muted && primary_ws.length() == 0 {
+        primary_ws = wid
+      }
+    }
+    if primary_ws.length() == 0 { primary_ws = first_ws }
+  }
+  let mode = if summary { "\u{1}s" } else { "\u{1}f" }
+  let mut any_changed = false
+  let next_ws : Array[(String, base_codec::Json)] = []
+  let mut total_badge = 0
+  for kv in ws_obj {
+    let (ws, mark) = kv
+    let state = self.inbox_state_shown(ws)
+    let has_state = inbox_state_nonempty(state)
+    let sys_items = if inbox_on { self.inbox_system_items(ws, now, joined, ws == primary_ws) } else { [] }
+    // (a summary's items, made only for this overlay to take from: `summary_need_items`)
+    let items_to_drop = if !summary {
+      false
+    } else {
+      match base_codec::json_get(mark, "items") {
+        Some(base_codec::Json::Arr(xs)) => xs.length() > 0
+        _ => false
+      }
+    }
+    let muted = match base_codec::json_get(mark, "muted") { Some(base_codec::Json::Bool(true)) => true; _ => false }
+    if !has_state && sys_items.length() == 0 && !items_to_drop {
+      self.inbox_memo.marks.remove(ws + mode)
+      next_ws.push((ws, mark))
+      if !muted {
+        match base_codec::json_get(mark, "badge") { Some(base_codec::Json::Num(b, _)) => total_badge += b.to_int(); _ => () }
+      }
+      continue
+    }
+    any_changed = true
+    match self.inbox_memo.marks.get(ws + mode) {
+      Some(h) if physical_equal(h.in_mark, mark) && physical_equal(h.state, state) && h.lang == self.lang &&
+      now >= h.made_at && (match h.next_until { Some(u) => now < u; None => true }) &&
+      inbox_opt_json_eq(h.bk, bk) && inbox_jsons_eq(h.sys, sys_items) => {
+        next_ws.push((ws, h.out))
+        if !h.muted { total_badge += h.badge }
+        continue
+      }
+      _ => ()
+    }
+    let (out, badge) = self.inbox_overlay_mark(mark, state, sys_items, bk, now, summary)
+    if !muted {
+      total_badge += badge
+    }
+    self.inbox_memo.marks.set(ws + mode, InboxMarkHeld::{
+      in_mark: mark, state, bk, lang: self.lang, sys: sys_items, made_at: now, next_until: out.1, out: out.0, badge, muted,
+    })
+    next_ws.push((ws, out.0))
+  }
+  // (what is held of workspaces no longer here goes)
+  let gone : Array[String] = []
+  for k in self.inbox_memo.marks.keys() {
+    if k.ends_with(mode) && !joined_has(ws_obj, k.slice(0, k.length() - mode.length())) { gone.push(k) }
+  }
+  for k in gone { self.inbox_memo.marks.remove(k) }
+  self.inbox_root_held(mode, view_json, next_ws, total_badge, fn() -> base_codec::Json {
+    if !any_changed {
+      return view_json
+    }
+    let out_fields : Array[(String, base_codec::Json)] = []
+    match view_json {
+      base_codec::Json::Obj(fs) => {
+        for f in fs {
+          if f.0 == "workspaces" {
+            out_fields.push(("workspaces", base_codec::json_obj(next_ws)))
+          } else if f.0 == "badge" {
+            out_fields.push(("badge", base_codec::json_int(total_badge)))
+          } else {
+            out_fields.push(f)
+          }
+        }
+      }
+      _ => ()
+    }
+    base_codec::json_obj(out_fields)
+  })
+}
+
+fn joined_has(ws_obj : Array[(String, base_codec::Json)], ws : String) -> Bool {
+  for kv in ws_obj {
+    if kv.0 == ws { return true }
+  }
+  false
+}
+
+/// One workspace's mark with its dismissed and snoozed items taken out and its system items put in: the mark made,
+/// the soonest end of a snooze it counted as running (it is made again from then), and its badge.
+fn ClientCore::inbox_overlay_mark(
+  self : ClientCore,
+  mark : base_codec::Json,
+  state : InboxState,
+  sys_items : Array[base_codec::Json],
+  bk : Option[base_codec::Json],
+  now : Int64,
+  summary : Bool,
+) -> ((base_codec::Json, Option[Int64]), Int) {
+  let base_items = present::cj_arr(mark, "items")
+  let kept : Array[base_codec::Json] = []
+  let snoozed : Array[base_codec::Json] = []
+  let mut next_until : Option[Int64] = None
+  let mut d_alert = 0
+  let mut d_wait = 0
+  let mut d_unread = 0
+  let mut d_badge = 0
+  for it in base_items {
+    let dk = inbox_chat_dismiss_key(it)
+    let leg = im_str(it, "failure")
+    let seq = match base_codec::json_get(it, "seq") { Some(base_codec::Json::Num(v, _)) => Some(v.to_int64()); _ => None }
+    let kind = im_str(it, "kind")
+    if inbox_is_dismissed(state, dk, leg) {
+      if kind == "alert" { d_alert -= 1 } else if kind == "wait" { d_wait -= 1 } else { d_unread -= 1 }
+      if inbox_badge_counts_kind(bk, kind) { d_badge -= 1 }
+      continue
+    }
+    match inbox_active_snooze(state, dk, now, seq) {
+      Some(until) => {
+        next_until = inbox_sooner(next_until, until)
+        if kind == "alert" { d_alert -= 1 } else if kind == "wait" { d_wait -= 1 } else { d_unread -= 1 }
+        if inbox_badge_counts_kind(bk, kind) { d_badge -= 1 }
+        snoozed.push(inbox_item_with_fields(it, [("dismissKey", base_codec::json_str(dk)), ("snoozedUntil", base_codec::json_int64(until))]))
+        continue
+      }
+      None => ()
+    }
+    if !summary {
+      kept.push(if im_str(it, "dismissKey").length() == 0 { inbox_item_with_dismiss_key(it, dk) } else { it })
+    }
+  }
+  for sys in sys_items {
+    let dk = im_str(sys, "dismissKey")
+    if dk.length() > 0 && inbox_is_dismissed(state, dk, "") {
+      continue
+    }
+    match if dk.length() > 0 { inbox_active_snooze(state, dk, now, None) } else { None } {
+      Some(until) => {
+        next_until = inbox_sooner(next_until, until)
+        snoozed.push(inbox_item_with_fields(sys, [("snoozedUntil", base_codec::json_int64(until))]))
+        continue
+      }
+      None => ()
+    }
+    let kind = im_str(sys, "kind")
+    if kind == "alert" { d_alert += 1 } else if kind == "wait" { d_wait += 1 } else { d_unread += 1 }
+    if inbox_badge_counts_kind(bk, kind) { d_badge += 1 }
+    if !summary { kept.push(sys) }
+  }
+  if !summary && sys_items.length() > 0 && kept.length() > 1 {
+    inbox_sort_items(kept)
+  }
+  let old_alert = match base_codec::json_get(mark, "alert") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+  let old_wait = match base_codec::json_get(mark, "wait") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+  let old_unread = match base_codec::json_get(mark, "unread") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+  let old_badge = match base_codec::json_get(mark, "badge") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => 0 }
+  let alert = if old_alert + d_alert > 0 { old_alert + d_alert } else { 0 }
+  let wait = if old_wait + d_wait > 0 { old_wait + d_wait } else { 0 }
+  let unread = if old_unread + d_unread > 0 { old_unread + d_unread } else { 0 }
+  let tone = if alert > 0 { "alert" } else if wait > 0 { "wait" } else if unread > 0 { "done" } else { "" }
+  let badge = if old_badge + d_badge > 0 { old_badge + d_badge } else { 0 }
+  let fields : Array[(String, base_codec::Json)] = []
+  match mark {
+    base_codec::Json::Obj(fs) => {
+      for f in fs {
+        let k = f.0
+        if k == "alert" || k == "wait" || k == "unread" || k == "items" || k == "badge" || k == "tone" || k == "label" || k == "itemCount" || k == "itemTone" || k == "actionCount" || k == "snoozedCount" || k == "snoozedItems" {
+          continue
+        }
+        fields.push(f)
+      }
+    }
+    _ => ()
+  }
+  fields.push(("alert", base_codec::json_int(alert)))
+  fields.push(("unread", base_codec::json_int(unread)))
+  if wait > 0 { fields.push(("wait", base_codec::json_int(wait))) }
+  fields.push(("badge", base_codec::json_int(badge)))
+  fields.push(("items", base_codec::json_arr(if summary { [] } else { kept })))
+  if tone.length() > 0 {
+    fields.push(("tone", base_codec::json_str(tone)))
+    let parts : Array[String] = []
+    if alert > 0 { parts.push(i18n::tr(self.lang, "core-views.marks.alert", args=[("n", alert.to_string())])) }
+    if wait > 0 { parts.push(i18n::tr(self.lang, "core-views.marks.wait", args=[("n", wait.to_string())])) }
+    if unread > 0 { parts.push(i18n::tr(self.lang, "core-views.marks.unread", args=[("n", unread.to_string())])) }
+    fields.push(("label", base_codec::json_str(parts.join(" · "))))
+  }
+  if summary {
+    let old_ic = match base_codec::json_get(mark, "itemCount") { Some(base_codec::Json::Num(v, _)) => v.to_int(); _ => base_items.length() }
+    let ic = if old_ic + d_alert + d_wait + d_unread > 0 { old_ic + d_alert + d_wait + d_unread } else { 0 }
+    fields.push(("itemCount", base_codec::json_int(ic)))
+    fields.push(("actionCount", base_codec::json_int(alert + wait)))
+    if ic > 0 && tone.length() > 0 {
+      fields.push(("itemTone", base_codec::json_str(tone)))
+    }
+  }
+  if snoozed.length() > 0 {
+    fields.push(("snoozedCount", base_codec::json_int(snoozed.length())))
+    if !summary {
+      fields.push(("snoozedItems", base_codec::json_arr(snoozed)))
+    }
+  }
+  ((base_codec::json_obj(fields), next_until), badge)
+}
+
+fn inbox_sooner(cur : Option[Int64], until : Int64) -> Option[Int64] {
+  match cur {
+    Some(c) if c <= until => Some(c)
+    _ => Some(until)
+  }
+}

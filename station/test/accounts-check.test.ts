@@ -261,7 +261,62 @@ test("a Claude subscription check fails when renewal fails and the old token is 
   }
 });
 
-test("Claude subscription check forwards claudeVersion User-Agent to both token refresh and /v1/models", async () => {
+test("Claude subscription check refreshes plan from live /api/oauth/profile over stale local credentials and falls back on error", async () => {
+  const m = machine({ claude: `echo '{"loggedIn":true,"email":"lin@example.com","subscriptionType":"max"}'` });
+  const home = join(m.home, "profile");
+  mkdirSync(home);
+  const credentials = (tier?: string) => writeFileSync(join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "tok", expiresAt: Date.now() + 3_600_000, subscriptionType: "max", rateLimitTier: tier } }));
+  let profileReply: { status: number; body: any } = {
+    status: 200,
+    body: {
+      account: { has_claude_max: true, has_claude_pro: false },
+      organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_20x", plan_display_name: "Ultra" },
+    },
+  };
+  const p = await provider((asked) => {
+    if (asked.url === "/api/oauth/profile") return profileReply;
+    return { status: 200, body: { data: [{ id: "claude-opus-5-5" }] } };
+  });
+  const check = () => checkProfile({ ...base, kind: "subscription", home, env: m.env, urls: { ...URLS, anthropic: p.base } });
+  try {
+    // Upgraded from Max 5x -> Ultra server-side while local .credentials.json still says 5x.
+    credentials("default_claude_max_5x");
+    const upgraded = await check();
+    assert.deepEqual([upgraded.state, upgraded.plan, upgraded.detail], ["ok", "ultra", "已登录，lin@example.com，ultra"]);
+
+    // Downgraded from Ultra -> Max 5x server-side while local .credentials.json still says 20x.
+    credentials("default_claude_max_20x");
+    profileReply = {
+      status: 200,
+      body: {
+        account: { has_claude_max: true, has_claude_pro: false },
+        organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x", plan_display_name: null },
+      },
+    };
+    const downgradedMax = await check();
+    assert.deepEqual([downgradedMax.state, downgradedMax.plan], ["ok", "max"]);
+
+    // Downgraded from Max -> Pro server-side.
+    profileReply = {
+      status: 200,
+      body: {
+        account: { has_claude_max: false, has_claude_pro: true },
+        organization: { organization_type: "claude_pro", rate_limit_tier: "default_claude_ai", plan_display_name: null },
+      },
+    };
+    const downgradedPro = await check();
+    assert.deepEqual([downgradedPro.state, downgradedPro.plan], ["ok", "pro"]);
+
+    // Token without user:profile scope (e.g. setup-token) gets 403 -> falls back to local credentials without failing.
+    profileReply = { status: 403, body: { error: "forbidden" } };
+    const fallback = await check();
+    assert.deepEqual([fallback.state, fallback.plan], ["ok", "ultra"]);
+  } finally {
+    await p.close();
+  }
+});
+
+test("Claude subscription check forwards claudeVersion User-Agent to token refresh, /v1/models, and /api/oauth/profile", async () => {
   const ua = "claude-cli/2.1.100 (external, cli)";
   const m = machine({ claude: `echo '{"loggedIn":true,"email":"a@x.com","subscriptionType":"max"}'` });
   const home = join(m.home, "profile");
@@ -269,18 +324,24 @@ test("Claude subscription check forwards claudeVersion User-Agent to both token 
   const login = (oauth: object) => writeFileSync(join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "old", refreshToken: "ref", ...oauth } }));
   const p = await provider((asked) => {
     if (asked.method === "POST") return { status: 200, body: { access_token: "new", refresh_token: "ref2", expires_in: 3600 } };
+    if (asked.url === "/api/oauth/profile") {
+      return asked.headers.authorization === "Bearer new"
+        ? { status: 200, body: { organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_20x", plan_display_name: "Ultra" } } }
+        : { status: 401, body: {} };
+    }
     return asked.headers.authorization === "Bearer new" ? { status: 200, body: { data: [{ id: "claude-opus-5-5" }] } } : { status: 401, body: {} };
   });
   const urls = { ...URLS, anthropic: p.base, claudeToken: p.base };
   try {
-    // With claudeVersion: initial GET, POST refresh, retry GET all carry claude-cli UA.
+    // With claudeVersion: initial GET /v1/models, POST refresh, retry GET /v1/models, GET /api/oauth/profile all carry claude-cli UA and renewed token.
     login({ expiresAt: Date.now() + 3_600_000 });
     const withVersion = await checkProfile({ ...base, kind: "subscription", home, env: m.env, urls, claudeVersion: "2.1.100" });
-    assert.deepEqual([withVersion.state, withVersion.models], ["ok", ["claude-opus-5-5"]]);
-    assert.deepEqual(p.asked.map((r) => [r.method, r.headers["user-agent"]]), [
-      ["GET", ua],
-      ["POST", ua],
-      ["GET", ua],
+    assert.deepEqual([withVersion.state, withVersion.models, withVersion.plan], ["ok", ["claude-opus-5-5"], "ultra"]);
+    assert.deepEqual(p.asked.map((r) => [r.method, r.url, r.headers["user-agent"]]), [
+      ["GET", "/v1/models?limit=100", ua],
+      ["POST", "/", ua],
+      ["GET", "/v1/models?limit=100", ua],
+      ["GET", "/api/oauth/profile", ua],
     ]);
 
     // Without claudeVersion: does not fabricate claude-cli UA.
@@ -288,7 +349,7 @@ test("Claude subscription check forwards claudeVersion User-Agent to both token 
     login({ expiresAt: 1 });
     const withoutVersion = await checkProfile({ ...base, kind: "subscription", home, env: m.env, urls });
     assert.equal(withoutVersion.state, "ok");
-    assert.equal(p.asked.length, 2);
+    assert.equal(p.asked.length, 3);
     for (const req of p.asked) {
       assert.ok(!String(req.headers["user-agent"] ?? "").startsWith("claude-cli/"));
     }

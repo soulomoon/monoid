@@ -10,7 +10,7 @@ import { shaped, sharedValue } from "./util.ts";
 /// A reference as the composer holds it.
 export const REF_MARK = /@\[([^\]\n]{1,120})\]/g;
 /// A reference as sent: a link to a chat's page, or its still.fail link (…/o/<workspace>/<station>/<key>, as copied).
-export const REF_LINK = /\[([^\]\n]{1,120})\]\((\S*?(?:\/chats\/|\/o\/[^/\s)]+\/[^/\s)]+\/)[^\s)]+)\)/g;
+export const REF_LINK = /\[([^\]\n]{1,120})\]\(([^\s)]*?(?:\/chats\/|\/o\/[^/\s)]+\/[^/\s)]+\/)[^\s)]+)\)/g;
 
 /// Text split into its plain runs and the parts `pattern` finds (with its groups).
 export function splitBy(text: string, pattern: RegExp): (string | RegExpExecArray)[] {
@@ -25,11 +25,55 @@ export function splitBy(text: string, pattern: RegExp): (string | RegExpExecArra
   return parts;
 }
 
+/// still.fail / monoid cloud under all its names: the released app's, the test channel's (youdid.wtf, monoid.zone),
+/// and ember's from before the rename. All of them share the same cloud backend, so links under any of them open in-app.
+export const CLOUD_HOSTS = ["app.still.fail", "app.youdid.wtf", "ember.3720.org", "app.monoid.build", "app.monoid.zone"];
+
+export function splitOrigin(url: string): { scheme: string; host: string; port: string | null } | null {
+  const m = /^([hH][tT][tT][pP][sS]?):\/\/([^/?#]+)/.exec(url);
+  if (!m) return null;
+  const scheme = m[1]!.toLowerCase();
+  const authorityAll = m[2]!;
+  const atSign = authorityAll.lastIndexOf("@");
+  const authority = atSign >= 0 ? authorityAll.slice(atSign + 1) : authorityAll;
+  const colon = authority.lastIndexOf(":");
+  let host = authority.toLowerCase();
+  let port: string | null = null;
+  if (colon >= 0 && !authority.slice(colon).includes("]")) {
+    const p = authority.slice(colon + 1);
+    if (p !== "" && /^[0-9]+$/.test(p)) {
+      host = authority.slice(0, colon).toLowerCase();
+      port = p;
+    }
+  }
+  return { scheme, host, port };
+}
+
+export function isCloudOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  const o = splitOrigin(origin);
+  return o !== null && o.scheme === "https" && o.port === null && CLOUD_HOSTS.includes(o.host);
+}
+
+export function isSameOrCloudOrigin(href: string, origin?: string): boolean {
+  const u = splitOrigin(href);
+  if (u === null) return false;
+  const uIsCloud = u.scheme === "https" && u.port === null && CLOUD_HOSTS.includes(u.host);
+  if (!origin) return uIsCloud;
+  const o = splitOrigin(origin);
+  if (o === null) return uIsCloud;
+  const same = u.scheme === o.scheme && u.host === o.host && u.port === o.port;
+  const sameCloud = uIsCloud && CLOUD_HOSTS.includes(o.host);
+  return same || sameCloud;
+}
+
 /// A link to a chat's page (…/chats/<key>, or still.fail cloud's /o/<workspace>/<station>/<key>).
 /// Excludes web service links (…/o/<workspace>/<station>/<chat>?service=<job>), which share the /o/ path prefix.
-export function isChatLink(href: string | undefined): boolean {
+export function isChatLink(href: string | undefined, origin?: string): boolean {
   if (!href || serviceOfLink(href) !== null) return false;
-  return /\/chats\/[^/?#\s]+\/?(?:[?#]|$)/.test(href) || /^https?:\/\/[^/]+\/o\/[^/]+\/[^/]+\/[^/?#]+\/?(?:[?#]|$)/.test(href);
+  if (/\/chats\/[^/?#\s]+\/?(?:[?#]|$)/.test(href)) return true;
+  if (!/^[hH][tT][tT][pP][sS]?:\/\/[^/?#\s]+\/o\/[^/?#\s]+\/[^/?#\s]+\/[^/?#\s]+\/?(?:[?#]|$)/.test(href)) return false;
+  return isSameOrCloudOrigin(href, origin);
 }
 
 /// The link a chat is given away by: still.fail's, `…/o/<workspace>/<station>/<session>` under `at.cloud` (still.fail
@@ -61,6 +105,7 @@ export function copiedRef(title: string, link: string): { shown: string; plain: 
 /// history (`?history=<session>`, maybe `&entry=<n>`; else "") or one of its messages (`?message=<seq>`; else ""). Null
 /// otherwise.
 export function chatOfLink(href: string): { station: string; id: string; history: string; message: string } | null {
+  if (serviceOfLink(href) !== null) return null;
   const m = /\/o\/([^/?#\s]+)\/([^/?#\s]+)\/([^/?#\s]+)\/?(\?history=[^&#\s]+(?:&entry=\d+)?|\?message=[1-9]\d{0,14})?$/.exec(href)
     ?? /\/w\/([^/?#\s]+)\/s\/([^/?#\s]+)\/chats\/([^/?#\s]+)\/?(\?history=[^&#\s]+(?:&entry=\d+)?|\?message=[1-9]\d{0,14})?$/.exec(href);
   if (!m) return null;
@@ -73,13 +118,113 @@ export function chatOfLink(href: string): { station: string; id: string; history
   }
 }
 
+export type ChatLinkId = { station: string; workspace: string; id: string; history: string; message: string };
+export type MentionSpan = { start: number; end: number; link: string };
+export type ShownDraft = { text: string; mentions: MentionSpan[] };
+
+/// Single link-identity resolver (1:1 with `words::chat_link_id`): uses `linkTo` / `isChatLink` so `?service=` links
+/// are excluded, parses both `/w/<ws>/s/<st>/chats/<id>` and `/o/<ws>/<st>/<id>`, and splits `?history=` / `?message=`.
+export function chatLinkId(href: string, origin?: string): ChatLinkId | null {
+  const to = linkTo(href, origin);
+  if (!to || to.chat !== true) return null;
+  const of = chatOfLink(href);
+  if (of === null) return null;
+  const slash = of.station.indexOf("/");
+  if (slash <= 0 || slash + 1 >= of.station.length) return null;
+  return { station: of.station, workspace: of.station.slice(0, slash), id: of.id, history: of.history, message: of.message };
+}
+
+function isEscapedAt(text: string, lo: number, pos: number): boolean {
+  let k = 0;
+  for (let p = pos - 1; p >= lo && text.charCodeAt(p) === 92; p--) k++;
+  return (k & 1) === 1;
+}
+
+/// Parse serialized Markdown text into editor-form `ShownDraft` (1:1 with `words::parse_mentions`).
+/// Skips fenced code blocks, inline code spans, backslash-escaped `\[title](link)`, and bare URLs.
+export function parseMentions(serialized: string, origin?: string): ShownDraft {
+  let out = "";
+  const mentions: MentionSpan[] = [];
+  const fenceRe = /(?:^|\n)( {0,3}```[^`\n]*\n[\s\S]*?\n {0,3}```[ \t]*(?=\n|$))/g;
+  const codeRe = new RegExp(CODE.source, "g");
+  const scanPlain = (chunk: string) => {
+    let at = 0;
+    for (const m of chunk.matchAll(new RegExp(REF_LINK.source, "g"))) {
+      const idx = m.index;
+      if (isEscapedAt(chunk, 0, idx)) continue;
+      const href = m[2]!;
+      if (chatLinkId(href, origin) === null) continue;
+      if (idx > at) out += chunk.slice(at, idx);
+      const start = out.length;
+      const label = m[1]!;
+      out += `@${label}`;
+      mentions.push({ start, end: out.length, link: href });
+      at = idx + m[0].length;
+    }
+    if (at < chunk.length) out += chunk.slice(at);
+  };
+  const scanBlock = (block: string) => {
+    let at = 0;
+    for (const m of block.matchAll(codeRe)) {
+      const idx = m.index;
+      if (idx > at) scanPlain(block.slice(at, idx));
+      out += m[0];
+      at = idx + m[0].length;
+    }
+    if (at < block.length) scanPlain(block.slice(at));
+  };
+  let at = 0;
+  for (const m of serialized.matchAll(fenceRe)) {
+    const start = m.index + (m[0].startsWith("\n") ? 1 : 0);
+    if (start > at) scanBlock(serialized.slice(at, start));
+    out += serialized.slice(start, m.index + m[0].length);
+    at = m.index + m[0].length;
+  }
+  if (at < serialized.length) scanBlock(serialized.slice(at));
+  return { text: out, mentions };
+}
+
+/// Serialize editor-form `ShownDraft` back into Markdown (`[title](encoded_link)`), encoding `)` as `%29`.
+export function serializeMentions(shown: ShownDraft): string {
+  if (shown.mentions.length === 0) return shown.text;
+  let out = "";
+  let cursor = 0;
+  for (const sp of shown.mentions) {
+    if (sp.start < cursor || sp.end <= sp.start || sp.end > shown.text.length) continue;
+    if (sp.start > cursor) out += shown.text.slice(cursor, sp.start);
+    const titleStart = shown.text.charCodeAt(sp.start) === 64 && sp.start + 1 < sp.end ? sp.start + 1 : sp.start;
+    const label = shown.text.slice(titleStart, sp.end);
+    const href = sp.link.replace(/\)/g, "%29");
+    out += `[${label}](${href})`;
+    cursor = sp.end;
+  }
+  if (cursor < shown.text.length) out += shown.text.slice(cursor);
+  return out;
+}
+
+/// Deduplicated chat mentions in serialized text (1:1 with `words::mention_links_in`), deduped by `(station, id)`.
+export function mentionLinksIn(serialized: string, origin?: string): { link: string; chat: ChatLinkId }[] {
+  const { mentions } = parseMentions(serialized, origin);
+  const out: { link: string; chat: ChatLinkId }[] = [];
+  const seen = new Set<string>();
+  for (const sp of mentions) {
+    const chat = chatLinkId(sp.link, origin);
+    if (chat === null) continue;
+    const key = `${chat.station}\u0001${chat.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ link: sp.link, chat });
+  }
+  return out;
+}
+
 /// The chats what is written links to, each link once: in a reference (`[its title](link)`), then written bare
 /// (bareLinks.ts); each its link, its station and its key as chatOfLink reads them, a link with no station of its own
 /// (`…/chats/<id>`) one of `here`'s.
-export function chatsLinked(text: string, here: string): { href: string; station: string; id: string }[] {
+export function chatsLinked(text: string, here: string, origin?: string): { href: string; station: string; id: string }[] {
   const out: { href: string; station: string; id: string }[] = [];
   const add = (href: string) => {
-    if (!isChatLink(href) || out.some((c) => c.href === href)) return;
+    if (!isChatLink(href, origin) || out.some((c) => c.href === href)) return;
     const of = chatOfLink(href) ?? ownChat(href, here);
     if (of !== null) out.push({ href, station: of.station, id: of.id });
   };
@@ -143,7 +288,7 @@ export function adbOfLink(href: string): string | null {
 /// The web service a link names: a chat's item with its service, as its agent links to it
 /// (`…/o/<workspace>/<station>/<chat>?service=<job>`, after a host or alone): its station and its job. Null otherwise.
 export function serviceOfLink(href: string): { station: string; job: string } | null {
-  const m = /^(?:https?:\/\/[^/]+)?\/o\/([^/?#\s]+)\/([^/?#\s]+)\/[^/?#\s]+\/?\?([^#]*)/.exec(href);
+  const m = /^(?:[hH][tT][tT][pP][sS]?:\/\/[^/?#\s]+)?\/o\/([^/?#\s]+)\/([^/?#\s]+)\/[^/?#\s]+\/?\?([^#]*)/.exec(href);
   if (!m) return null;
   // (by hand: Hermes on Android has no URLSearchParams, hermes-safe.test.ts)
   const pair = m[3]!.split("&").find((kv) => kv.startsWith("service="));
@@ -170,10 +315,10 @@ export function githubOf(url: string): { kind: "pull" | "issue"; repository: str
 /// link. The clients take it from the core with each link (markdown.ts, personWords, things.ts), reading none of it
 /// themselves.
 export type LinkTo = { chat?: true; card?: "screen" | "terminal" | "adb" | "service"; station?: string; screen?: string; terminal?: string; job?: string; peek?: "pull" | "issue" | "run" };
-export function linkTo(href: string): LinkTo | null {
+export function linkTo(href: string, origin?: string): LinkTo | null {
   const service = serviceOfLink(href);
   if (service) return { card: "service", station: service.station, job: service.job };
-  const chat = isChatLink(href) ? { chat: true as const } : {};
+  const chat = isChatLink(href, origin) ? { chat: true as const } : {};
   const screen = screenOfLink(href);
   if (screen) return { ...chat, card: "screen", station: screen.station, screen: screen.screen };
   const terminal = terminalOfLink(href);
@@ -236,17 +381,18 @@ export type WordsRun = { text: string; link?: string; ref?: true; to?: LinkTo; b
 
 /// What a person wrote, in runs (WordsRun): references to chats, and web addresses written bare (bareLinks.ts). The one
 /// reading the clients draw a person's words by (what is not a message yet: draftWords).
-export function personWords(text: string): WordsRun[] {
-  const was = wordsKept.get(text);
+export function personWords(text: string, origin?: string): WordsRun[] {
+  const key = origin && !isCloudOrigin(origin) ? `${origin}\u0001${text}` : text;
+  const was = wordsKept.get(key);
   if (was !== undefined) {
-    wordsKept.delete(text);
-    wordsKept.set(text, was);
+    wordsKept.delete(key);
+    wordsKept.set(key, was);
     return was;
   }
-  const out = wordsOf(text);
+  const out = wordsOf(text, false, origin);
   // (made once and shared from then on: frozen, and gone out as it is, never shaped again, as markdown.ts's trees are)
   shaped.add(sharedValue(out));
-  wordsKept.set(text, out);
+  wordsKept.set(key, out);
   if (wordsKept.size > WORDS_KEPT) wordsKept.delete(wordsKept.keys().next().value!);
   return out;
 }
@@ -289,7 +435,7 @@ function cut(text: string, base: number, pattern: RegExp): { at: number; part: s
 
 /// What is written read once for both its runs and how its field sets it: `runs` as a message draws them, `set` the
 /// stretches of the text they come of (not sorted, one over another where marks are one in another).
-function read(text: string, marks: boolean): { runs: WordsRun[]; set: WordsStyle[] } {
+function read(text: string, marks: boolean, origin?: string): { runs: WordsRun[]; set: WordsStyle[] } {
   const placed: Placed[] = [];
   const set: WordsStyle[] = [];
   const plain = (part: string, base: number) => {
@@ -299,7 +445,7 @@ function read(text: string, marks: boolean): { runs: WordsRun[]; set: WordsStyle
         if (bit !== "") placed.push({ run: { text: bit }, at, len: bit.length });
         at += bit.length;
       } else {
-        const to = linkTo(bit.url);
+        const to = linkTo(bit.url, origin);
         placed.push({ run: { text: bit.url, link: bit.url, ...(to?.chat ? { ref: true as const } : {}), ...(to ? { to } : {}) }, at, len: bit.url.length });
         at += bit.url.length;
       }
@@ -308,9 +454,11 @@ function read(text: string, marks: boolean): { runs: WordsRun[]; set: WordsStyle
   const linked = (part: string, base: number) => {
     for (const { at, part: each } of cut(part, base, REF_LINK)) {
       if (typeof each === "string") plain(each, at);
+      else if (isEscapedAt(text, base, at)) placed.push({ run: { text: each[0] }, at, len: each[0].length });
       else {
-        const to = linkTo(each[2]!);
-        placed.push({ run: { text: each[1]!, link: each[2]!, ...(to?.chat ? { ref: true as const } : {}), ...(to ? { to } : {}) }, at, len: each[0].length });
+        const to = linkTo(each[2]!, origin);
+        if (!to) plain(each[0], at);
+        else placed.push({ run: { text: each[1]!, link: each[2]!, ...(to.chat ? { ref: true as const } : {}), to }, at, len: each[0].length });
       }
     }
   };
@@ -382,8 +530,8 @@ function itemsIn(runs: WordsRun[]): WordsRun[] {
   return out;
 }
 
-function wordsOf(text: string, marks = false): WordsRun[] {
-  return read(text, marks).runs;
+function wordsOf(text: string, marks = false, origin?: string): WordsRun[] {
+  return read(text, marks, origin).runs;
 }
 
 type Mark = "**" | "__" | "~~" | "*" | "_";
@@ -539,6 +687,6 @@ export function draftStyles(text: string): WordsStyle[] {
 /// What is being written, and what was sent from here before the core has it as a message (its outbox's `words`
 /// otherwise), in the runs its message will be drawn in: the composer's marks (`@[its title]`) references to their chats
 /// (their links the core's till sent: refs.ts), the rest read as personWords reads it.
-export function draftWords(text: string): WordsRun[] {
-  return wordsOf(text, true);
+export function draftWords(text: string, origin?: string): WordsRun[] {
+  return wordsOf(text, true, origin);
 }

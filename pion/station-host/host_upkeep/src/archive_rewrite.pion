@@ -1,0 +1,194 @@
+// Rebuild the shared chat before publishing the surviving conversation. The
+// checked scratch file keeps large JSONL histories out of the heap.
+import "base_codec"
+import "sql_db"
+import "station_common"
+import "station_replica"
+import "station_store"
+import "station_sys"
+
+struct ArchiveMove {
+  source : String
+  transfer : station_store::UploadTransfer
+}
+
+struct ArchiveTransfers {
+  moves : Map[String,ArchiveMove]
+  members : Map[String,Bool]
+  files : Map[String,station_replica::CloudAttachment]
+  kept : Map[String,String]
+  attachments : Array[station_replica::CloudAttachment]
+}
+
+fn transfer_id(session : String,name : String) -> String {
+  session.length().to_string()+":"+session+name
+}
+
+fn transfer_name(path : String) -> Result[String,String] {
+  let name = ca_basename(path.replace("\\","/"))
+  if name=="" || name=="." || name==".." { return Err(catalog_bad) }
+  Ok(name)
+}
+
+// Only a reference from a surviving thread can keep a deleted member's upload.
+fn ArchiveTransfers::update(self : ArchiveTransfers,data : base_codec::Json) -> Result[Unit,String] {
+  if self.moves.length()==0 { return Ok(()) }
+  let raw = station_common::json_str_field(data,"attachments").unwrap_or("")
+  if raw=="" || raw=="[]" { return Ok(()) }
+  let prefix = match base_codec::json_get(data,"thread") {
+    Some(base_codec::Json::Num(n,_)) => n.to_int64().to_string()+":"
+    _ => return Err(catalog_bad)
+  }
+  let refs = match base_codec::json_parse(raw) { Ok(v) => v; Err(e) => return Err(e) }
+  let items = match refs { base_codec::Json::Arr(xs) => xs; _ => return Err(catalog_bad) }
+  let mut changed = false
+  for item in items {
+    let path = station_common::json_str_field(item,"path").unwrap_or("")
+    let first = match self.moves.get(prefix+path) { Some(t) => t; None => continue }
+    let file_id = transfer_id(first.source,transfer_name(path)?)
+    let file = match self.files.get(file_id) { Some(f) => f; None => return Err(catalog_bad) }
+    let mut step = first.transfer
+    for _ in 0..<self.moves.length() {
+      if self.members.contains(step.owner) { break }
+      let next = match self.moves.get(prefix+step.to) { Some(t) => t; None => return Err(catalog_bad) }
+      if next.source!=step.owner { return Err(catalog_bad) }
+      step=next.transfer
+    }
+    if !self.members.contains(step.owner) { return Err(catalog_bad) }
+    let name = transfer_name(step.to)?
+    let key = transfer_id(step.owner,name)
+    match self.kept.get(key) {
+      Some(sha) => { if sha!=file.sha256 { return Err(catalog_bad) } }
+      None => {
+        self.kept.set(key,file.sha256)
+        self.attachments.push(station_replica::CloudAttachment::{ ..file,session:step.owner,name:name })
+      }
+    }
+    match item {
+      base_codec::Json::Obj(fields) => base_codec::json_obj_set(fields,"path",base_codec::json_str(step.to))
+      _ => return Err(catalog_bad)
+    }
+    changed=true
+  }
+  if changed {
+    match data {
+      base_codec::Json::Obj(fields) => base_codec::json_obj_set(fields,"attachments",base_codec::json_str(base_codec::json_stringify(refs)))
+      _ => return Err(catalog_bad)
+    }
+  }
+  Ok(())
+}
+
+fn retained_row(line : String, removed : Map[String,Bool], threads : Map[Int64,Bool], anchor : String,
+  uploads : ArchiveTransfers) -> Result[Option[Bytes],String] {
+  let row = match base_codec::json_parse(line) { Ok(v) => v; Err(e) => return Err(e) }
+  let table = station_common::json_str_field(row,"t").unwrap_or("")
+  let data = match base_codec::json_get(row,"r") { Some(r) => r; None => return Err(catalog_bad) }
+  let tid = if table=="threads" { "id" } else { "thread" }
+  match base_codec::json_get(data,tid) {
+    Some(base_codec::Json::Num(n,_)) if threads.contains(n.to_int64()) => return Ok(None)
+    _ => ()
+  }
+  let session = if table=="sessions" { "key" } else { "session_key" }
+  if removed.contains(station_common::json_str_field(data,session).unwrap_or("")) { return Ok(None) }
+  if table=="thread_sessions" && removed.contains(station_common::json_str_field(data,"session").unwrap_or("")) { return Ok(None) }
+  if table=="opened_chats" {
+    for k in ["child","parent"] { if removed.contains(station_common::json_str_field(data,k).unwrap_or("")) { return Ok(None) } }
+  }
+  if table=="entries" || table=="letters" { uploads.update(data)? }
+  if table=="threads" && removed.contains(station_common::json_str_field(data,"home").unwrap_or("")) {
+    match data {
+      base_codec::Json::Obj(fields) => base_codec::json_obj_set(fields,"home",base_codec::json_str(anchor))
+      _ => return Err(catalog_bad)
+    }
+  }
+  if table=="sessions" {
+    match data {
+      base_codec::Json::Obj(fields) => base_codec::json_obj_set(fields,"conv",base_codec::json_str(anchor))
+      _ => return Err(catalog_bad)
+    }
+  }
+  Ok(Some((base_codec::json_stringify(row)+"\n").to_bytes()))
+}
+
+// Read the authenticated chat once. A v1 archive needs two local passes
+// when the first pass identifies a member that we must remove.
+fn CloudArchive::with_archive_chat(self : CloudArchive,cat : Catalog,m : station_replica::CloudManifest,
+  use_chat : (String) -> Result[Unit,String]) -> Result[Unit,String] {
+  let dir = self.cfg.data+"/replica"
+  let _ = station_sys::mkdir_p(dir)
+  let real = match station_sys::realpath(dir) { Some(r) => r; None => return Err("Cannot create archive scratch directory") }
+  let name = "cloud-prune-"+station_sys::random_hex(16)?+".jsonl"
+  let src = CloudSource::{ client:cat.client,key:cat.key,manifest:m,origin:cat.origin,catalog:Some(cat),reopened:false,replay_owners:[] }
+  let result = match cloud_chat_to(src,cat.ctx(station_replica::cloud_chat_logical(m.archive_id)),CLOUD_RANGE_BYTES,real,name) {
+    Ok(_) => use_chat(real+"/"+name)
+    Err(e) => Err(e)
+  }
+  let _ = station_sys::unlink_under_nofollow(real,name)
+  result
+}
+
+fn CloudArchive::rewrite(self : CloudArchive,db : sql_db::Db,cat : Catalog,m : station_replica::CloudManifest,
+  jobs : Array[station_store::CloudDeleteItem],tags : Array[String],path : String,local_anchor : String) -> Result[Option[station_replica::CloudManifest],String] {
+  let removed : Map[String,Bool] = Map::new()
+  let threads : Map[Int64,Bool] = Map::new()
+  let removed_threads : Array[Int64] = []
+  for job in jobs {
+    removed.set(job.session_key,true)
+    for t in job.removed_threads { threads.set(t,true); removed_threads.push(t) }
+  }
+  let members : Array[String] = []
+  let member_set : Map[String,Bool] = Map::new()
+  let kept_tags : Array[String] = []
+  for i in 0..<m.members.length() {
+    if removed.contains(m.members[i]) { continue }
+    members.push(m.members[i])
+    member_set.set(m.members[i],true)
+    kept_tags.push(tags[i])
+  }
+  if members.length()==0 { return Ok(None) }
+  let mut anchor = ""
+  for job in jobs { if member_set.contains(job.survivor) { anchor=job.survivor; break } }
+  // An earlier deletion can run after the next anchor has also gone.
+  if anchor=="" {
+    anchor=if member_set.contains(local_anchor) { local_anchor } else if member_set.contains(m.conversation_key) { m.conversation_key } else { members[0] }
+  }
+  let keep : Array[Int64] = []
+  for tid in m.threads { if !threads.contains(tid) { keep.push(tid) } }
+  let max_n = station_store::parse_max_n(base_codec::json_stringify(m.max_entry_n_json))
+  for tid in removed_threads { let _ = max_n.remove(tid.to_string()) }
+  let attachments : Array[station_replica::CloudAttachment] = []
+  let transcripts : Array[station_replica::CloudTranscript] = []
+  let uploads = ArchiveTransfers::{ moves:Map::new(),members:member_set,files:Map::new(),kept:Map::new(),attachments:attachments }
+  for job in jobs {
+    for t in job.transfers {
+      uploads.moves.set(t.thread.to_string()+":"+t.from,ArchiveMove::{source:job.session_key,transfer:t})
+    }
+  }
+  for a in m.attachments {
+    let key = transfer_id(a.session,a.name)
+    uploads.files.set(key,a)
+    if member_set.contains(a.session) {
+      uploads.kept.set(key,a.sha256)
+      attachments.push(a)
+    }
+  }
+  for t in m.transcripts { if !removed.contains(t.session) { transcripts.push(t) } }
+  let writer = ArchiveWriter::{ db:db,cat:cat,seen:Map::new() }
+  let (key,hash,size,packed,rows) = writer.chat(anchor,m.archive_id,fn(take) {
+    let write = fn(file : String) -> Result[Unit,String] {
+      cloud_lines_of(file,fn(line) {
+        if line=="" { return Ok(()) }
+        match retained_row(line,removed,threads,anchor,uploads)? {
+          Some(bytes) => take(bytes,1L)
+          None => Ok(())
+        }
+      })
+    }
+    if path!="" { write(path) } else { self.with_archive_chat(cat,m,write) }
+  })?
+  cat.set("m:"+m.archive_id,Some(kept_tags.join(" ")))?
+  Ok(Some(station_replica::CloudManifest::{ ..m,conversation_key:anchor,members:members,threads:keep,
+    max_entry_n_json:station_store::max_n_to_json(max_n),attachments:attachments,transcripts:transcripts,
+    chat_key:key,chat_sha256:hash,chat_raw_size:size,chat_comp_size:packed,chat_rows:rows }))
+}

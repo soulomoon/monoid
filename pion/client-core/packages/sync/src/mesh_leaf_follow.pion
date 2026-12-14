@@ -40,7 +40,10 @@ pub fn LeafLinks::linked_k(
   }
   slot.active_links += 1
   let fails = [0]
-  self.attempt_k(slot, link, endpoint, fails, fn(ex : effect::Exit[Unit]) -> Unit {
+  // the network generation this link is known alive in (`LeafState.net_gen`): the current one as it came, moved on as
+  // an owner of it answers after a wake
+  let gens = [self.net_gen]
+  self.attempt_k(slot, link, endpoint, fails, gens, fn(ex : effect::Exit[Unit]) -> Unit {
     effect::uninterruptible_k(fn(uk : (effect::Exit[Unit]) -> Unit) -> Unit { self.link_left(slot, endpoint, workspace, uk) }, fn(_u : effect::Exit[Unit]) -> Unit {
       k(ex)
     })
@@ -49,24 +52,26 @@ pub fn LeafLinks::linked_k(
 
 /// One turn of `link` at the ingress, then again after `LEAF_RETRY_MS` while its connection stands and it has not
 /// failed its first config `MAX_FOLLOW_INIT_FAILURES` times in a row (it then leaves the rotation until it reconnects).
+/// A link from before a wake is not tried again: it goes, rather than hold the slot another `LEAF_RETRY_MS`.
 fn LeafLinks::attempt_k(
   self : LeafLinks,
   slot : LeafSlot,
   link : mesh::Link,
   endpoint : base_codec::Json,
   fails : Array[Int],
+  gens : Array[Int],
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
-  self.turn_k(slot, link, endpoint, fails, fn(ex : effect::Exit[Unit]) -> Unit {
+  self.turn_k(slot, link, endpoint, fails, gens, fn(ex : effect::Exit[Unit]) -> Unit {
     match ex {
       effect::Exit::Failed(e) =>
-      if link.ended().is_none() && fails[0] < MAX_FOLLOW_INIT_FAILURES {
+      if link.ended().is_none() && fails[0] < MAX_FOLLOW_INIT_FAILURES && gens[0] >= self.net_gen {
         // timer: retry the failed stream while its connection remains open and not persistently failing initial config
         effect::sleep_k(LEAF_RETRY_MS, fn(sex : effect::Exit[Unit]) -> Unit {
           match sex {
             effect::Exit::Succeeded(_) =>
-            if link.ended().is_none() && fails[0] < MAX_FOLLOW_INIT_FAILURES {
-              self.attempt_k(slot, link, endpoint, fails, k)
+            if link.ended().is_none() && fails[0] < MAX_FOLLOW_INIT_FAILURES && gens[0] >= self.net_gen {
+              self.attempt_k(slot, link, endpoint, fails, gens, k)
             } else {
               k(effect::Exit::Failed(e))
             }
@@ -89,14 +94,19 @@ fn LeafLinks::turn_k(
   link : mesh::Link,
   endpoint : base_codec::Json,
   fails : Array[Int],
+  gens : Array[Int],
   k : (effect::Exit[Unit]) -> Unit,
 ) -> Unit {
   slot.waiters += 1
+  self.uids += 1
+  let turn = self.uids
+  slot.waiter_gens.set(turn, gens[0])
   let waiting = [true]
   let release = fn() -> Unit {
     if waiting[0] {
       waiting[0] = false
       slot.waiters = if slot.waiters > 0 { slot.waiters - 1 } else { 0 }
+      slot.waiter_gens.remove(turn)
     }
   }
   let owned : Array[Option[LeafState]] = [None]
@@ -115,6 +125,14 @@ fn LeafLinks::turn_k(
               fails[0] = 0
             } else {
               fails[0] += 1
+            }
+            // (an owner from before a wake that failed since without answering (its first config missed, a POST or a
+            // successor stalling it) is dead, and its generation with it; one that ends as stations do proves nothing)
+            if o.net_gen < self.net_gen && (!had_config[0] || o.stalled) && slot.dead_gen < self.net_gen {
+              slot.dead_gen = self.net_gen
+            }
+            if o.net_gen > gens[0] {
+              gens[0] = o.net_gen
             }
             // (its POST aborted before the lock is taken, so letting go never waits behind a dead POST)
             abort_state(o)
@@ -149,7 +167,7 @@ fn LeafLinks::turn_k(
       fn(_u : effect::Exit[Unit]) -> Unit { k(ex) },
     )
   }
-  self.wait_turn_k(slot, fn(wex : effect::Exit[Unit]) -> Unit {
+  self.wait_turn_k(slot, gens[0], fn(wex : effect::Exit[Unit]) -> Unit {
     match wex {
       effect::Exit::Succeeded(_) => ()
       other => {
@@ -180,6 +198,7 @@ fn LeafLinks::turn_k(
       stalled: false,
       started_at: self.sh.rt.now(),
       gen: slot.owner_gen,
+      net_gen: gens[0],
     }
     owned[0] = Some(state)
     slot.owner = Some(state)
@@ -205,30 +224,44 @@ fn LeafLinks::turn_k(
   })
 }
 
-/// Until no removal is under way and no link owns the ingress: a stalled owner aborted at once so this one takes over.
-fn LeafLinks::wait_turn_k(self : LeafLinks, slot : LeafSlot, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+/// Until no removal is under way and no link owns the ingress: a stalled owner aborted at once so this one takes over,
+/// as is an owner from before a wake that a link of `gen`, come since, finds. A link of a generation proven dead since
+/// a wake leaves rather than take its turn, and one from before a wake gives way to one come since.
+fn LeafLinks::wait_turn_k(self : LeafLinks, slot : LeafSlot, gen : Int, k : (effect::Exit[Unit]) -> Unit) -> Unit {
   match slot.removing {
     Some(r) => {
       r.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
         match ex {
           effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-          _ => self.wait_turn_k(slot, k)
+          _ => self.wait_turn_k(slot, gen, k)
         }
       })
       return
     }
     None => ()
   }
+  if gen < slot.dead_gen {
+    k(effect::Exit::Failed(leaf_error("stale leaf link after network change")))
+    return
+  }
   match slot.owner {
-    None => k(effect::Exit::Succeeded(()))
+    None =>
+    if gen < self.net_gen && has_newer_waiter(slot, gen) {
+      k(effect::Exit::Failed(leaf_error("stale leaf link after network change")))
+    } else {
+      k(effect::Exit::Succeeded(()))
+    }
     Some(cur) => {
       if cur.stalled {
+        abort_state(cur)
+      } else if cur.net_gen < gen {
+        cur.stalled = true
         abort_state(cur)
       }
       cur.done.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
         match ex {
           effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-          _ => self.wait_turn_k(slot, k)
+          _ => self.wait_turn_k(slot, gen, k)
         }
       })
     }
@@ -274,7 +307,7 @@ fn LeafLinks::link_left(self : LeafLinks, slot : LeafSlot, endpoint : base_codec
               match m.get(workspace) {
                 Some(s) => if s.uid == slot.uid {
                   m.remove(workspace)
-                  if m.keys().length() == 0 {
+                  if m.length() == 0 {
                     self.slots.remove(ek)
                   }
                 }
@@ -547,6 +580,7 @@ fn LeafLinks::configure_step(
   let held = fn(descriptor : Option[base_codec::Json]) -> Unit {
     let initial = state.config.is_none()
     state.config = Some(config)
+    state.net_gen = self.net_gen
     if initial {
       state.stalled = false
     }

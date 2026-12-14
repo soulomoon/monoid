@@ -2,14 +2,17 @@
 // (src/views/presets.ts, src/presets-kept.ts), on the stations' own code (station/src in this
 // process via `harness-core-routes`, ./node-station.ts): two stations that never talk and devices that
 // each reach some of them come to the same records by the devices alone; a deletion is not brought back; what was
-// changed with a station away reaches it as its link opens; a station from before is read and written the old way and
-// shows nothing twice; someone else's preset is read at a press, picked, kept with its station away and copied; a chat
+// changed with a station away reaches it as its link opens; a missing route leaves the carry owed;
+// someone else's preset is read at a press, picked, kept with its station away and copied; a chat
 // opens with what the device holds; starred models' union, unstarring and the defaults of a device that never starred.
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
+import { Data } from "../src/data.ts";
+import { SqlError } from "../src/host.ts";
+import { run } from "./run.ts";
 import { Effect } from "effect";
 import { Choose } from "../src/choose.ts";
 import type { Inner } from "../src/core.ts";
@@ -18,7 +21,7 @@ import { AuthGenTracker } from "../src/auth-gen.ts";
 import { CoreError } from "../src/error.ts";
 import { GONE_KEPT, type KeptRecord, type PresetProjects, type PresetRecord, canonical, isGone, mergePresetProjects, presetProjectsOf } from "../src/preset-records.ts";
 import { TABLE, heldOf, presetProjectsHeld, starredKeys, starsHeld } from "../src/presets-kept.ts";
-import { OTHERS_WAIT_MS, PresetViews, carryAll, install, likedKey, presetProjectsKey, whoIn } from "../src/views/presets.ts";
+import { OTHERS_WAIT_MS, PresetViews, carryAll, install, likedKey, presetProjectsKey } from "../src/views/presets.ts";
 import { overview } from "./station-fixture.ts";
 import { Runner } from "../src/runtime.ts";
 import { FakeHost } from "../src/testing.ts";
@@ -322,72 +325,172 @@ test("two devices of one person meet through a station; one of theirs from befor
   assert.equal(phone.live().some((r) => r.name === "Bo's"), false);
 });
 
-test("a station from before is read and written the old way, never PUT to, and shows nothing twice", async (t) => {
+test("resuming after an upgrade rechecks only the stations previously marked as lacking presets and stars", async () => {
   const a = station("a");
-  const o = before("o");
-  const old = await o.presets.add(null, { name: "Legacy", dirs: [] }, ME.email);
-  await o.presets.add(null, { name: "Theirs", dirs: [] }, YOU.email);
-  // A legacy write is forked: the device answers before that station has written its file. Hold each write until
-  // the test lets it go, and wait for the route's real completion, not turns of the device's test clock.
-  const writes: { release: () => void; done: Promise<void> }[] = [];
-  const answer = o.answer;
-  o.answer = (viewer) => (method, path, body) => {
-    const asked = answer(viewer)(method, path, body);
-    if (path !== `/presets/${old.id}` || (method !== "PUT" && method !== "DELETE")) return asked;
-    let release = () => {};
-    let finished = () => {};
-    const gate = new Promise<void>((resolve) => (release = resolve));
-    const done = new Promise<void>((resolve) => (finished = resolve));
-    writes.push({ release, done });
-    return Effect.ensuring(Effect.andThen(Effect.promise(() => gate), asked), Effect.sync(finished));
-  };
-  const finishWrites = async () => {
-    const pending = writes.splice(0);
-    for (const w of pending) w.release();
-    await Promise.all(pending.map((w) => w.done));
-  };
-  t.after(finishWrites);
+  const b = station("b");
+  const d = device(ME, [a, b]);
+  const previous = { records: {}, before: ["a"], met: ["a", "b"], metStars: ["a", "b"], metPresetProjects: ["a", "b"] };
+  d.records.set(`${TABLE}:${WS}`, previous);
+  await d.resumed(b);
+  assert.deepEqual(d.asked, []);
+  assert.equal(d.records.get(`${TABLE}:${WS}`), previous, "reading alone writes nothing");
+  await d.resumed(a);
+  assert.deepEqual(d.asked, [`GET ${a.address} /presets/kept`, `GET ${a.address} /stars`]);
+  assert.equal(Object.hasOwn(d.records.get(`${TABLE}:${WS}`) as object, "before"), false);
+  const count = d.asked.length;
+  await d.resumed(a);
+  await d.resumed(b);
+  assert.equal(d.asked.length, count, "both stations met, including their project preferences");
+});
+
+for (const raw of ["[]", "null", '{"records":', '{"records":{}}']) {
+  const busy = raw === '{"records":{}}';
+  test(`presetRecords: ${busy ? "failed SQL read" : raw} survives resume and a refused edit`, async (t) => {
+    const a = station("a");
+    const phone = device(ME, [a]);
+    phone.records.set(`choice:${likedKey(WS)}`, ["gpt-6-astra"]);
+    await phone.open(a);
+    ok(await phone.call("add", a.address, { name: "Remote", dirs: [] }));
+
+    const d = device(ME, [a]);
+    const data = await withDatabase(d, t);
+    const sql = data.db(ME.sub)!.sql;
+    sql.run("INSERT INTO workspace_pref (workspace, key, json) VALUES (?, ?, ?)", [WS, TABLE, raw]);
+    const all = sql.all.bind(sql);
+    if (busy) sql.all = (q, params) => {
+      if (q.startsWith("SELECT json FROM workspace_pref") && params?.[1] === TABLE) throw new SqlError("database is locked", "busy");
+      return all(q, params);
+    };
+    const saved = () => all("SELECT json FROM workspace_pref WHERE workspace = ? AND key = ?", [WS, TABLE])[0]?.[0];
+    assert.deepEqual(d.live(), []);
+    assert.deepEqual(d.live(), [], "a cached null must not turn into a missing row");
+    assert.equal(saved(), raw);
+    await d.resumed(a);
+    assert.deepEqual(d.asked, [`GET ${a.address} /presets/kept`, `GET ${a.address} /stars`, `GET ${a.address} /preset-projects`]);
+    assert.equal(saved(), raw);
+    assert.deepEqual([d.held().met, d.held().metStars], [[], []]);
+    assert.deepEqual(starredKeys(starsHeld(data.record("choice", likedKey(WS)))!), ["gpt-6-astra"]);
+    const refused = await d.call("add", a.address, { name: "Local", dirs: [] });
+    assert.equal(refused._tag, "Failure");
+    assert.equal(refused.failure.code, "sql_error");
+    assert.equal(saved(), raw);
+    assert.equal(d.asked.length, 3);
+  });
+}
+
+// Use the real account's preference cache and SQL writer behind the same station and resume fixture.
+async function withDatabase(d: ReturnType<typeof device>, t: TestContext) {
+  const runner = new Runner(d.host.time.clock);
+  t.after(() => runner.shutdown());
+  const data = new Data(d.host, runner, { owner: () => ME.sub });
+  await run(data.open([ME.sub]));
+  Object.assign(d.inner.data, { record: data.record.bind(data), put: data.put.bind(data) });
+  return data;
+}
+
+test("presetRecords: the write transaction accepts the same object and refuses damage behind the cache", async (t) => {
+  const d = device(ME, []);
+  const data = await withDatabase(d, t);
+  const sql = data.db(ME.sub)!.sql;
+  const held = { records: {} };
+  data.put(TABLE, WS, held);
+  data.put(TABLE, WS, held);
+  assert.deepEqual(data.record(TABLE, WS), held);
+  for (const raw of ['{"records":', "null", "[]", "false", "1", '"text"']) {
+    sql.run("UPDATE workspace_pref SET json = ? WHERE workspace = ? AND key = ?", [raw, WS, TABLE]);
+    assert.throws(() => data.put(TABLE, WS, held), /presetRecords/);
+    assert.equal(sql.all("SELECT json FROM workspace_pref WHERE workspace = ? AND key = ?", [WS, TABLE])[0]?.[0], raw);
+  }
+});
+
+test("presetRecords: put and delete refuse a row damaged after a successful read", async (t) => {
+  const a = station("a");
+  const d = device(ME, [a]);
+  const data = await withDatabase(d, t);
+  const local = ok(await d.call("add", a.address, { name: "Local", dirs: [] })) as PresetRecord;
+  assert.deepEqual(d.live(), [local], "a missing row can be created");
+  const sql = data.db(ME.sub)!.sql;
+  sql.run("UPDATE workspace_pref SET json = ? WHERE workspace = ? AND key = ?", ["[]", WS, TABLE]);
+  const count = d.asked.length;
+  const update = await d.call("put", a.address, { id: local.id, name: "Changed", dirs: [] });
+  assert.equal(update._tag, "Failure");
+  assert.equal(update.failure.code, "sql_error");
+  const refused = await d.call("delete", a.address, { id: local.id });
+  assert.equal(refused._tag, "Failure");
+  assert.equal(refused.failure.code, "sql_error");
+  assert.equal(sql.all("SELECT json FROM workspace_pref WHERE workspace = ? AND key = ?", [WS, TABLE])[0]?.[0], "[]");
+  assert.equal(d.asked.length, count);
+});
+
+test("malformed preset and star replies leave both carries owed until a valid retry", async () => {
+  const a = station("old");
+  const d = device(ME, [a]);
+  d.away(a);
+  ok(await d.call("add", a.address, { name: "Local", dirs: [] }));
+  d.records.set(`choice:${likedKey(WS)}`, ["gpt-6"]);
+  const answer = a.answer;
+  a.answer = () => () => Effect.succeed({ records: {}, stars: [] });
+  await d.resumed(a);
+  assert.deepEqual(d.asked, [`GET ${a.address} /presets/kept`, `GET ${a.address} /stars`]);
+  assert.deepEqual([d.held().met, d.held().metStars], [[], []]);
+  assert.deepEqual([d.held().owed, d.held().owedStars], [[a.id], [a.id]]);
+
+  a.answer = (viewer) => (method, path, body) => method === "PUT" ? Effect.succeed({}) : answer(viewer)(method, path, body);
+  const retry = [`GET ${a.address} /presets/kept`, `PUT ${a.address} /presets/kept`, `GET ${a.address} /stars`, `PUT ${a.address} /stars`];
+  await d.resumed(a);
+  assert.deepEqual(d.asked.slice(2), retry);
+  assert.deepEqual([d.held().met, d.held().metStars], [[a.id], [a.id]]);
+  assert.deepEqual([d.held().owed, d.held().owedStars], [[a.id], [a.id]]);
+
+  a.answer = answer;
+  await d.resumed(a);
+  assert.deepEqual(d.asked.slice(2 + retry.length), retry);
+  assert.deepEqual([d.held().owed, d.held().owedStars], [[], []]);
+  assert.equal(canon(await stationRecords(a)), canon(d.live()));
+});
+
+test("no route keeps presets and stars owed without falling back to a station's list or writes", async () => {
+  const a = station("a");
+  const o = before("old");
   const d = device(ME, [a, o]);
-  await d.open(a);
+  d.away(o);
+  const old = await o.presets.add(null, { name: "Legacy", dirs: [] }, ME.email);
+  const theirs = await o.presets.add(null, { name: "Theirs", dirs: [] }, YOU.email);
+  d.inner.stations.presetsShown(o.address);
+  await d.settle();
+  o.told.length = 0;
+  const record = { id: old.id, name: "Local", dirs: [], instructions: "", createdBy: ME.email, createdAt: 1, updatedAt: 1, owner: ME.sub, rev: 1, home: o.id };
+  d.records.set(`${TABLE}:${WS}`, { records: { [old.id]: record } });
+  d.records.set(`choice:${likedKey(WS)}`, ["gpt-6"]);
   await d.open(o);
-  // (its list read as the new chat's page shows it)
-  const shown = async () => {
-    d.inner.stations.presetsShown(o.address);
-    await d.settle();
-  };
-  await shown();
-  assert.deepEqual(d.held().before, ["o"], "said to be from before");
-  assert.ok(!o.told.some((x) => x.startsWith("PUT /presets/kept")), "never PUT to");
-  assert.deepEqual(d.live(), [], "nothing taken in before it is changed here");
-
-  // The new chat's page lists it once, as theirs; someone else's on it only at a press.
-  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null, who: (s) => whoIn(d.inner, s) });
-  const listed = () => (choose as unknown as { compute(t: unknown): { ok: { presets: { id: string; name: string; station: string }[] } } }).compute({ topic: "newChat", scope: WS }).ok.presets;
-  assert.deepEqual(listed().map((p) => [p.name, p.station]), [["Legacy", o.address]]);
-
-  // Changed here: taken into the device's records (theirs, one change more), carried to a, and written to o the old way.
+  assert.deepEqual(o.told, ["GET /presets/kept", "GET /stars"]);
+  assert.deepEqual([d.held().met, d.held().metStars], [[], []]);
+  assert.deepEqual([d.held().owed, d.held().owedStars], [[o.id], [o.id]]);
+  d.views.start({ topic: "otherPresets", scope: WS });
+  await d.settle();
+  assert.deepEqual(o.told.slice(2), ["GET /presets/others"]);
+  assert.equal(d.views.othersFound(WS, theirs.id), undefined);
+  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null });
+  const listed = () => (choose as unknown as { compute(t: unknown): { ok: { presets: { name: string }[] } } }).compute({ topic: "newChat", scope: WS }).ok.presets;
+  assert.deepEqual(listed().map((p) => p.name), ["Local"]);
   ok(await d.call("put", o.address, { id: old.id, name: "Legacy 2", dirs: [] }));
   assert.deepEqual([d.held().records[old.id]!.rev, d.held().records[old.id]!.owner], [2, ME.sub]);
-  assert.equal((await stationRecords(a)).find((r) => r.id === old.id)?.rev, 2, "carried to the station of today");
-  assert.ok(o.told.includes(`PUT /presets/${old.id}`), "written to the one from before as before");
-  assert.equal(d.live().find((r) => r.id === old.id)?.name, "Legacy 2", "changed here while the old station's write waits");
-  assert.equal((await o.presets.get(null, old.id))?.name, "Legacy", "the old station has not written yet");
-  await finishWrites();
-  assert.equal((await o.presets.get(null, old.id))?.name, "Legacy 2");
-  await d.open(o);
-  await shown();
-  assert.deepEqual(listed().map((p) => p.name), ["Legacy 2"], "shown once: the device's");
-  assert.ok(!o.told.some((x) => x.startsWith("PUT /presets/kept")));
-
-  // Deleted here: gone on the device and on the old one; not listed again.
+  assert.equal((await stationRecords(a)).find((r) => r.id === old.id)?.rev, 2);
+  assert.deepEqual(listed().map((p) => p.name), ["Legacy 2"]);
   ok(await d.call("delete", o.address, { id: old.id }));
-  assert.ok(o.told.includes(`DELETE /presets/${old.id}`));
-  assert.ok(isGone(d.held().records[old.id]!), "gone here while the old station's deletion waits");
-  await finishWrites();
-  assert.equal(await o.presets.get(null, old.id), null, "deleted on the old station before it is read again");
-  await d.open(o);
-  await shown();
+  assert.ok(isGone(d.held().records[old.id]!));
   assert.deepEqual(listed(), []);
+  assert.equal((await o.presets.get(null, old.id))?.name, "Legacy");
+  const made = ok(await d.call("add", o.address, { name: "New", dirs: [] })) as PresetRecord;
+  assert.equal(d.held().records[made.id]?.owner, ME.sub);
+  assert.ok(o.told.every((x) => x.startsWith("GET ")), o.told.join(", "));
+  const current = station(o.id);
+  o.answer = current.answer;
+  const at = d.asked.length;
+  await d.resumed(o);
+  assert.deepEqual(d.asked.slice(at), [`GET ${o.address} /presets/kept`, `PUT ${o.address} /presets/kept`, `GET ${o.address} /stars`, `PUT ${o.address} /stars`]);
+  assert.equal(canon(await stationRecords(current)), canon(Object.values(d.held().records)));
+  assert.deepEqual([d.held().owed, d.held().owedStars], [[], []]);
 });
 
 test("others' presets are read at a press; someone else's picked survives its station going away, is copied as one's own, and is not changed from here", async () => {
@@ -407,7 +510,7 @@ test("others' presets are read at a press; someone else's picked survives its st
   assert.deepEqual(others(), { reading: false, presets: [{ id: theirs.id, name: "Bo's review", whose: "Bo", station: a.address, stationName: "A", summary: "app · 含指令", dirName: "app" }] });
 
   // Picked for the new chat's page: kept with its content, so that it and what opens a chat hold with a away.
-  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null, who: (s) => whoIn(d.inner, s), othersFound: (s, id) => d.views.othersFound(s, id) });
+  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null, othersFound: (s, id) => d.views.othersFound(s, id) });
   choose.pickNew(WS, { preset: theirs.id, presetStation: a.address });
   d.away(a);
   const fresh = new PresetViews(d.inner);
@@ -433,7 +536,7 @@ test("a chat is opened with the preset as the device holds it, whether or not it
   const made = ok(await d.call("add", a.address, { name: "Both", dirs: ["/src/app", { path: "/src/web", repo: "github.com/acme/web", station: b.address }], instructions: "hi" })) as { id: string };
   const profile = { id: "p1", name: "p1", runtime: "claude", runtimes: ["claude"], access: { kind: "subscription", key: "" }, home: "/h", homeExists: true, model: null, models: ["claude-opus-5-5"], env: [], usedBy: [], loginCommand: "", check: { state: "ok", detail: "", checkedAt: 1 }, quota: { state: "ok", windows: [], detail: null, checkedAt: 1 } };
   const store = { ...(d.inner.store as object), get: (t: { topic: string; station?: string }) => (t.topic === "overview" ? { ...overview, profiles: [profile] } : (d.inner.store as unknown as { get: (t: unknown) => unknown }).get(t)) };
-  const choose = new Choose({ store: store as never, data: d.inner.data, now: () => clock.now, agent: () => null, who: (s) => whoIn(d.inner, s) });
+  const choose = new Choose({ store: store as never, data: d.inner.data, now: () => clock.now, agent: () => null });
   choose.pickNew(WS, { preset: made.id, presetStation: a.address });
   const ask = choose.create(b.address);
   assert.equal((await stationRecords(b)).length, 0, "b was never brought it");
@@ -442,6 +545,12 @@ test("a chat is opened with the preset as the device holds it, whether or not it
   // A picked one from before (`{id, station}` of before this core) keeps picking the same.
   d.records.set(`choice:ws:${WS}:preset`, { id: made.id, station: "ws/a" });
   assert.equal(choose.create(a.address).presetCopy.id, made.id);
+  // An old pick with no record on this device still resolves from its own station's cached list.
+  d.records.set(`${TABLE}:${WS}`, { records: {}, before: [a.id] });
+  d.lists.set(a.address, { presets: [{ id: made.id, name: "Saved", dirs: [{ path: "/app" }], instructions: "first" }] });
+  const saved = choose.create(a.address);
+  assert.equal(saved.preset, undefined);
+  assert.deepEqual(saved.presetCopy, { id: made.id, name: "Saved", dirs: [{ path: "/app", repo: null }], instructions: "first" });
 });
 
 test("starred models: two devices' stars from before meet as their union, an unstarring is carried, and a device that never starred shows the defaults until it stars", async () => {
@@ -659,7 +768,7 @@ test("a core updated to this, its stream restored from the cursor its last one k
   const at = d.asked.length;
   await d.resumed(a);
   assert.deepEqual(d.asked.slice(at), [`GET ${a.address} /presets/kept`, `GET ${a.address} /stars`, `GET ${a.address} /preset-projects`], "each read once, nothing brought");
-  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null, who: (s) => whoIn(d.inner, s) });
+  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null });
   const listed = (choose as unknown as { compute(t: unknown): { ok: { presets: { id: string }[] } } }).compute({ topic: "newChat", scope: WS }).ok.presets;
   assert.deepEqual(listed.map((p) => p.id), [made.id], "listed on the new chat's page");
   assert.deepEqual(starredKeys(starsHeld(d.records.get(`choice:${likedKey(WS)}`))!), ["gpt-6"], "the star taken");
@@ -694,7 +803,7 @@ test("preset.setProject carries per-user /preset-projects between stations witho
   // Exposed on preset view and newChat presets
   const one = (d.views.compute({ topic: "preset", scope: WS, id: made.id }) as { ok: { id: string; project?: string | null } }).ok;
   assert.equal(one.project, "monoid");
-  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null, who: (s) => whoIn(d.inner, s) });
+  const choose = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null });
   const newChatPresets = (choose as unknown as { compute(t: unknown): { ok: { presets: { id: string; project?: string | null }[] } } }).compute({ topic: "newChat", scope: WS }).ok.presets;
   assert.equal(newChatPresets.find((p) => p.id === made.id)?.project, "monoid");
 
@@ -911,4 +1020,27 @@ test("otherPresets_and_othersFound_filter_removed_station_immediately_without_re
   }) as typeof d.inner.data.shared;
   assert.deepEqual(others().presets.map((p) => p.id), [onA.id], "removed station's presets must disappear immediately without readOthers");
   assert.equal(d.views.othersFound(WS, onB.id), undefined, "othersFound must ignore removed station's cached presets");
+});
+
+test("unstarring an early at=0 model with 500 existing tombstones uses current time so it never self-evicts or resurrects", async () => {
+  const clock = { now: 10_000 };
+  const a = station("a");
+  const d = device(ME, [a]);
+  const initial: Record<string, { on: boolean; rev: number; at: number }> = {
+    "claude-opus-5-5": { on: true, rev: 1, at: 0 },
+  };
+  for (let i = 0; i < 500; i++) initial[`old-gone-${i}`] = { on: false, rev: 2, at: 100 + i };
+  d.records.set(`choice:${likedKey(WS)}`, initial);
+  const c = new Choose({ store: d.inner.store, data: d.inner.data, now: () => clock.now, agent: () => null });
+  c.like(a.address, "claude-opus-5-5", false);
+  const after = starsHeld(d.records.get(`choice:${likedKey(WS)}`))!;
+  assert.deepEqual(after["claude-opus-5-5"], { on: false, rev: 2, at: 10_000 }, "unstarring stamps current clock so it survives tombstone trim");
+  assert.equal(after["old-gone-0"], undefined, "oldest existing tombstone evicted instead");
+  // Another device puts the old active star rev=1, at=0 on station a; carrying must not resurrect it.
+  const other = device(ME, [a]);
+  other.records.set(`choice:${likedKey(WS)}`, ["claude-opus-5-5"]);
+  await other.open(a);
+  await d.open(a);
+  const finalStars = starsHeld(d.records.get(`choice:${likedKey(WS)}`))!;
+  assert.equal(finalStars["claude-opus-5-5"]?.on, false, "unstarred model stays unstarred after carry");
 });

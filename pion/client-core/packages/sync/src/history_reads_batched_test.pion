@@ -1,0 +1,551 @@
+// Deterministic tests for indexed `history_thread_ids`, batched `history_entries_batch` / `history_entries_read_summary`,
+// `entry_spans` incremental cache across consecutive pages, cooperative sliced `history_start` cancellation,
+// `Preempt`-aware `history_idle_on` lane release, and fail-closed SQL error handling.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn hrb_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("history reads batched: " + msg)
+  }
+}
+
+fn hrb_path(opt : Option[HistoryRead]) -> String {
+  match opt {
+    Some(r) => r.path()
+    None => ""
+  }
+}
+
+fn hrb_count_entry_numbers(ran : Array[String]) -> Int {
+  let mut n = 0
+  for s in ran {
+    if s == "SELECT n FROM entry WHERE station = ? AND thread = ? ORDER BY n" {
+      n += 1
+    }
+  }
+  n
+}
+
+fn hrb_count_batch_queries(ran : Array[String]) -> Int {
+  let mut n = 0
+  for s in ran {
+    if s == store::sql_history_entries_batch() {
+      n += 1
+    }
+  }
+  n
+}
+
+/// Open a real SQLite `ClientCore` with an optional SQL interceptor hook `(op, stmt) -> Option[shell::AskResult]`.
+fn hrb_open_with_hook(
+  rt : effect::Runtime,
+  hook : (String, String) -> Option[shell::AskResult],
+) -> (ClientCore, sqlite_shell::SqliteShell) {
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let wrapped = shell::Shell::stood_in(
+    rt,
+    fn(_ : Int64, _ : String, _ : base_codec::Json, _ : Option[Bytes]) -> Unit {},
+    fn(op : String, args : base_codec::Json) -> shell::AskResult {
+      let stmt = match base_codec::json_get(args, "sql") {
+        Some(base_codec::Json::Str(s)) => s
+        _ => ""
+      }
+      match hook(op, stmt) {
+        Some(res) => res
+        None => sh.answer(op, args)
+      }
+    },
+    fn(n : Int) -> Bytes { Bytes::new(n) },
+  )
+  let db = match store::open_account_db(wrapped, "hrb") {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(_) => panic("hrb_open_with_hook: open_account_db failed")
+  }
+  let st = FileStation::new()
+  let core = ClientCore::new(OPS_WS, DL_ST, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-hrb")
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS)
+  core.note_station_link(DL_ST, ConnectionState::Connected)
+  (core, sh)
+}
+
+test "history_thread_ids FIRST_FOUND matches FIRST 1:1 on 1,050 threads" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let st = FileStation::new()
+  let core = dk_open(rt, sh, st)
+  let _ = core.db.exec(store::THREAD_UNREAD)
+  let station = DL_ST
+  let _ = core.db.exec("BEGIN")
+  for id in 1..=1050 {
+    let listed = if id % 37 == 0 { 0 } else { 1 }
+    let unread = if id == 10 || id == 250 || id == 700 { 3 } else { 0 }
+    let sort_at = (id / 3).to_int64() * 1000L
+    let created_at = (id / 2).to_int64() * 500L
+    let _ = core.db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      params=[
+        base_codec::json_str(station),
+        base_codec::json_int(id),
+        base_codec::json_int(listed),
+        base_codec::json_int(5),
+        base_codec::json_int(0),
+        base_codec::json_int(unread),
+        base_codec::json_int64(sort_at),
+        base_codec::json_int64(created_at),
+        base_codec::json_str("chat"),
+        base_codec::json_str("s1"),
+        base_codec::json_str("{}"),
+      ],
+    )
+    let pinned : base_codec::Json = if id == 5 || id == 420 {
+      base_codec::json_int64(9000000L + id.to_int64())
+    } else {
+      base_codec::json_null()
+    }
+    let archived = if id == 12 { 1 } else { 0 }
+    let _ = core.db.run(
+      "INSERT INTO chat (station, archived, id, ord, pinned_at, last_active, thread, session, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      params=[
+        base_codec::json_str(station),
+        base_codec::json_int(archived),
+        base_codec::json_str("c-" + id.to_string()),
+        base_codec::json_int(id),
+        pinned,
+        base_codec::json_int64(sort_at),
+        base_codec::json_int(id),
+        base_codec::json_str("s1"),
+        base_codec::json_str("{}"),
+      ],
+    )
+  }
+  let _ = core.db.exec("COMMIT")
+
+  core.db.verified_tables.remove(store::THREAD_UNREAD_SEEN)
+  let base_first = store::history_thread_ids(core.db, station, 20, false)
+  let base_older = store::history_thread_ids(core.db, station, 20, true)
+
+  store::thread_unread_seen(core.db)
+  core.db.indexes_later.remove("chat_recent")
+  let fast_first = store::history_thread_ids(core.db, station, 20, false)
+  let fast_older = store::history_thread_ids(core.db, station, 20, true)
+
+  hrb_must(fast_first == base_first, "older=false mismatch")
+  hrb_must(fast_older == base_older, "older=true mismatch")
+  hrb_must(fast_first.contains(10) && fast_first.contains(250) && fast_first.contains(700), "unread included")
+  hrb_must(fast_first.contains(5) && fast_first.contains(420), "pinned included")
+  hrb_must(!fast_first.contains(37) && !fast_older.contains(37), "unlisted excluded")
+}
+
+test "history_entries_batch covers all 6 cases, preserves unordered ids, and avoids N+1 on contiguous threads" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let st = FileStation::new()
+  let core = dk_open(rt, sh, st)
+  let station = DL_ST
+
+  let put_thread = fn(id : Int, last : Int) -> Unit {
+    let _ = core.db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, 1, ?, 0, 0, ?, ?, 'chat', 's1', '{}')",
+      params=[
+        base_codec::json_str(station),
+        base_codec::json_int(id),
+        base_codec::json_int(last),
+        base_codec::json_int64(id.to_int64()),
+        base_codec::json_int64(id.to_int64()),
+      ],
+    )
+  }
+  let put_entry = fn(id : Int, n : Int) -> Unit {
+    let _ = core.db.run(
+      "INSERT INTO entry (station, thread, n, json) VALUES (?, ?, ?, '{}')",
+      params=[base_codec::json_str(station), base_codec::json_int(id), base_codec::json_int(n)],
+    )
+  }
+
+  put_thread(1, 5)
+  put_thread(2, 10)
+  for n in 1..=3 { put_entry(2, n) }
+  put_thread(3, 5)
+  for n in 1..=5 { put_entry(3, n) }
+  put_thread(4, 100)
+  for n in 51..=100 { put_entry(4, n) }
+  put_thread(5, 5)
+  put_entry(5, 1)
+  put_entry(5, 2)
+  put_entry(5, 5)
+  put_thread(6, 0)
+  put_thread(7, 0)
+  put_entry(7, 1)
+  put_entry(7, 2)
+  for extra in [12, 50, 99] { put_thread(extra, extra) }
+
+  sh.ran.clear()
+  let sums = match store::history_entries_batch(core.db, station, [1, 2, 3, 4, 6, 7]) {
+    sql::SqlResult::Ok(xs) => xs
+    sql::SqlResult::Err(_) => panic("batch failed")
+  }
+  hrb_must(sums.length() == 6, "expected 6 summaries")
+  hrb_must(hrb_path(core.history_entries_read_summary(station, sums[0], HoleProbes::new(), [false])) == "/threads/1/entries?limit=50", "case 1 empty")
+  hrb_must(hrb_path(core.history_entries_read_summary(station, sums[1], HoleProbes::new(), [false])) == "/threads/2/entries?after=3&limit=50", "case 2 behind")
+  hrb_must(core.history_entries_read_summary(station, sums[2], HoleProbes::new(), [false]).is_none(), "case 3 complete")
+  hrb_must(hrb_path(core.history_entries_read_summary(station, sums[3], HoleProbes::new(), [false])) == "/threads/4/entries?from=1&to=50", "case 4 contiguous suffix")
+  hrb_must(hrb_path(core.history_entries_read_summary(station, sums[4], HoleProbes::new(), [false])) == "/threads/6/entries?limit=50", "case 6a last=0 empty")
+  hrb_must(core.history_entries_read_summary(station, sums[5], HoleProbes::new(), [false]).is_none(), "case 6b last=0 contiguous")
+  hrb_must(hrb_count_entry_numbers(sh.ran) == 0, "zero entry_numbers scans for cases 1-4 and 6")
+
+  let hole_sums = match store::history_entries_batch(core.db, station, [5]) {
+    sql::SqlResult::Ok(xs) => xs
+    sql::SqlResult::Err(_) => panic("hole batch failed")
+  }
+  hrb_must(hrb_path(core.history_entries_read_summary(station, hole_sums[0], HoleProbes::new(), [false])) == "/threads/5/entries?from=3&to=4", "case 5 internal hole")
+  hrb_must(hrb_count_entry_numbers(sh.ran) == 1, "exactly 1 entry_numbers scan for internal hole")
+
+  // Unordered ids strictly preserve input order via `ORDER BY k.rowid`.
+  let unordered = match store::history_entries_batch(core.db, station, [50, 3, 99, 12]) {
+    sql::SqlResult::Ok(xs) => xs
+    sql::SqlResult::Err(_) => panic("unordered batch failed")
+  }
+  let got_ids : Array[Int] = []
+  for u in unordered { got_ids.push(u.id) }
+  hrb_must(got_ids == [50, 3, 99, 12], "unordered ids order preserved")
+}
+
+test "history_start deterministic barrier cancels stale sweep after slice 1 with exact total batch count" {
+  let rt = effect::Runtime::new()
+  let core_box : Array[Option[ClientCore]] = [None]
+  let total_batches : Array[Int] = [0]
+  let warm_batches = [0]
+  let thread_ids_calls : Array[Int] = [0]
+  let batches_before_sweep2_ids : Array[Int] = [-1]
+  let triggered : Array[Bool] = [false]
+  let (core, sh) = hrb_open_with_hook(rt, fn(_op : String, stmt : String) -> Option[shell::AskResult] {
+    if stmt.starts_with("SELECT t.id, t.sort_at, t.created_at FROM thread AS t INDEXED BY sqlite_autoindex_thread_1") {
+      thread_ids_calls[0] = thread_ids_calls[0] + 1
+      if thread_ids_calls[0] == 2 {
+        batches_before_sweep2_ids[0] = total_batches[0]
+      }
+    }
+    if stmt.starts_with("SELECT k.value, COALESCE(t.last, 0) FROM json_each") { warm_batches[0] = warm_batches[0] + 1 }
+    if stmt == store::sql_history_entries_batch() {
+      total_batches[0] = total_batches[0] + 1
+      match core_box[0] {
+        Some(c) if !triggered[0] => {
+          triggered[0] = true
+          // Deterministically supersede sweep 1 inside its 1st slice callback before slice 2 runs.
+          c.history_start(DL_ST)
+        }
+        _ => ()
+      }
+    }
+    None
+  })
+  core_box[0] = Some(core)
+  let _ = core.db.exec(store::THREAD_UNREAD)
+  store::thread_unread_seen(core.db)
+  core.db.indexes_later.remove("chat_recent")
+
+  let _ = core.db.exec("BEGIN")
+  for id in 1..=130 {
+    let _ = core.db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, 1, 2, 0, 1, ?, ?, 'chat', 's1', '{}')",
+      params=[
+        base_codec::json_str(DL_ST),
+        base_codec::json_int(id),
+        base_codec::json_int64((1000 + id).to_int64()),
+        base_codec::json_int64((1000 + id).to_int64()),
+      ],
+    )
+    for n in 1..=2 {
+      let _ = core.db.run(
+        "INSERT INTO entry (station, thread, n, json) VALUES (?, ?, ?, '{}')",
+        params=[base_codec::json_str(DL_ST), base_codec::json_int(id), base_codec::json_int(n)],
+      )
+    }
+  }
+  let _ = core.db.exec("COMMIT")
+
+  sh.ran.clear()
+  core.history_start(DL_ST)
+  rt.advance(0)
+  hrb_must(triggered[0], "barrier fired on slice 1")
+  // Sweep 1 seeds 20. Sweep 2 reuses those 20, fills 44 + 64 + 2 and reuses all four slices at idle.
+  hrb_must(batches_before_sweep2_ids[0] == 1, "expected exactly 1 batch before sweep 2 started, got " + batches_before_sweep2_ids[0].to_string())
+  hrb_must(total_batches[0] == 4, "expected four cold batches, got " + total_batches[0].to_string())
+  // Positions read with the cold slices are held: the warm slices read none.
+  hrb_must(warm_batches[0] == 0, "expected no warm batches, got " + warm_batches[0].to_string())
+  hrb_must(core.history_link(DL_ST).sweep == 2, "sweep 2 active")
+  hrb_must(core.history_link(DL_ST).first_done == 2, "sweep 2 completed")
+  hrb_must(hrb_count_entry_numbers(sh.ran) == 0, "zero entry_numbers scans")
+}
+
+test "history_idle_on releases station lane on Preempt so focused task runs before idle slice 2" {
+  let rt = effect::Runtime::new()
+  let core_box : Array[Option[ClientCore]] = [None]
+  let order : Array[String] = []
+  let idle_slices : Array[Int] = [0]
+  let (core, _sh) = hrb_open_with_hook(rt, fn(_op : String, stmt : String) -> Option[shell::AskResult] {
+    if stmt.starts_with("SELECT k.value, COALESCE(t.last, 0) FROM json_each") || stmt == store::sql_history_entries_batch() {
+      match core_box[0] {
+        Some(c) if c.history_link(DL_ST).first_done == 1 => {
+          idle_slices[0] = idle_slices[0] + 1
+          order.push("idle-" + idle_slices[0].to_string())
+          if idle_slices[0] == 1 {
+            // Queue a foreground `priority_focused` task on the same station lane right after idle slice 1.
+            match c.station_sync(DL_ST) {
+              Some(sy) => {
+                let _ = rt.fork_quiet_named("focused-preempt-probe", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                  sy.lane.run_k("focused-probe", effect::priority_focused(), fn(_p : effect::Preempt, tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                    order.push("focused")
+                    tk(effect::Exit::Succeeded(()))
+                  }, fn(_ex : effect::Exit[Unit]) -> Unit {
+                    fk(effect::Exit::Succeeded(()))
+                  })
+                })
+              }
+              None => ()
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    None
+  })
+  core_box[0] = Some(core)
+  let _ = core.db.exec(store::THREAD_UNREAD)
+  store::thread_unread_seen(core.db)
+  core.db.indexes_later.remove("chat_recent")
+
+  // 150 listed read threads: 20 in `first`, 130 in `older` (3 slices of 64).
+  let _ = core.db.exec("BEGIN")
+  for id in 1..=150 {
+    let _ = core.db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, 1, 2, 0, 0, ?, ?, 'chat', 's1', '{}')",
+      params=[
+        base_codec::json_str(DL_ST),
+        base_codec::json_int(id),
+        base_codec::json_int64(id.to_int64()),
+        base_codec::json_int64(id.to_int64()),
+      ],
+    )
+    for n in 1..=2 {
+      let _ = core.db.run(
+        "INSERT INTO entry (station, thread, n, json) VALUES (?, ?, ?, '{}')",
+        params=[base_codec::json_str(DL_ST), base_codec::json_int(id), base_codec::json_int(n)],
+      )
+    }
+  }
+  let _ = core.db.exec("COMMIT")
+
+  core.history_start(DL_ST)
+  rt.advance(0)
+  hrb_must(!core.history_link(DL_ST).rest_owed, "idle prepare resumed and finished after preemption")
+  hrb_must(order.length() >= 3, "expected idle-1, focused, idle-2..., got " + order.join(","))
+  hrb_must(order[0] == "idle-1" && order[1] == "focused" && order[2] == "idle-2", "focused must preempt before idle slice 2: " + order.join(","))
+}
+
+test "consecutive 5-page backfill uses incremental entry_spans cache with zero repeated COUNT(e.n) scans" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let st = FileStation::new()
+  let core = dk_open(rt, sh, st)
+  let station = DL_ST
+
+  let _ = core.db.run(
+    "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, 42, 1, 250, 0, 0, 1000, 1000, 'chat', 's1', '{}')",
+    params=[base_codec::json_str(station)],
+  )
+  // Seed `entry_spans` via one initial `history_entries_read` (empty -> Latest).
+  let r0 = core.history_entries_read(station, 42)
+  hrb_must(hrb_path(r0) == "/threads/42/entries?limit=50", "initial page is Latest")
+
+  sh.ran.clear()
+  // Apply 5 consecutive 50-entry pages from newest (201..250) down to oldest (1..50).
+  let pages = [(201, 250), (151, 200), (101, 150), (51, 100), (1, 50)]
+  let expected_next = [
+    "/threads/42/entries?from=151&to=200",
+    "/threads/42/entries?from=101&to=150",
+    "/threads/42/entries?from=51&to=100",
+    "/threads/42/entries?from=1&to=50",
+    "",
+  ]
+  for pi in 0..<pages.length() {
+    let (from_n, to_n) = pages[pi]
+    let es : Array[base_codec::Json] = []
+    for n in from_n..=to_n {
+      es.push(base_codec::json_obj([("thread", base_codec::json_int(42)), ("n", base_codec::json_int(n)), ("text", base_codec::json_str("m"))]))
+    }
+    let body = base_codec::json_obj([("last", base_codec::json_int(250)), ("entries", base_codec::json_arr(es))])
+    let nexts = core.history_apply_entries_group(station, [(42, if pi == 0 { TRead::Latest } else { TRead::Range(from_n, to_n, false) }, body)], false)
+    let got_next = if nexts.length() > 0 { nexts[0].path() } else { "" }
+    hrb_must(got_next == expected_next[pi], "page " + pi.to_string() + " next=" + got_next + " expected=" + expected_next[pi])
+  }
+  hrb_must(hrb_count_batch_queries(sh.ran) == 0, "zero repeated COUNT(e.n) scans across 5 consecutive pages, got " + hrb_count_batch_queries(sh.ran).to_string())
+  hrb_must(hrb_count_entry_numbers(sh.ran) == 0, "zero entry_numbers scans across 5 consecutive pages")
+}
+
+test "history_threads_last_batch SQL error during history_idle_on fails closed and keeps rest_owed true" {
+  let rt = effect::Runtime::new()
+  let core_box : Array[Option[ClientCore]] = [None]
+  let fail_idle_batch : Array[Bool] = [true]
+  let (core, _sh) = hrb_open_with_hook(rt, fn(_op : String, stmt : String) -> Option[shell::AskResult] {
+    if fail_idle_batch[0] && stmt.starts_with("SELECT k.value, COALESCE(t.last, 0) FROM json_each") {
+      match core_box[0] {
+        Some(c) if c.history_link(DL_ST).first_done == 1 => {
+          return Some(shell::AskResult::Err(shell::ShellError::{ message: "database is locked" }))
+        }
+        _ => ()
+      }
+    }
+    // Positions let go of as the first layer ends, so the idle slices read them.
+    if fail_idle_batch[0] {
+      match core_box[0] {
+        Some(c) if c.history_link(DL_ST).first_done == 1 => c.history.thread_lasts.clear()
+        _ => ()
+      }
+    }
+    None
+  })
+  core_box[0] = Some(core)
+  let _ = core.db.exec(store::THREAD_UNREAD)
+  store::thread_unread_seen(core.db)
+  core.db.indexes_later.remove("chat_recent")
+
+  let _ = core.db.exec("BEGIN")
+  for id in 1..=30 {
+    let _ = core.db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, 1, 2, 0, 0, ?, ?, 'chat', 's1', '{}')",
+      params=[
+        base_codec::json_str(DL_ST),
+        base_codec::json_int(id),
+        base_codec::json_int64(id.to_int64()),
+        base_codec::json_int64(id.to_int64()),
+      ],
+    )
+    for n in 1..=2 {
+      let _ = core.db.run(
+        "INSERT INTO entry (station, thread, n, json) VALUES (?, ?, ?, '{}')",
+        params=[base_codec::json_str(DL_ST), base_codec::json_int(id), base_codec::json_int(n)],
+      )
+    }
+  }
+  let _ = core.db.exec("COMMIT")
+
+  core.history_start(DL_ST)
+  rt.advance(0)
+  hrb_must(core.history_link(DL_ST).first_done == 1, "first layer completed")
+  let link = core.history_link(DL_ST)
+  hrb_must(link.rest_owed && !link.probing, "SQL error must release the wake and preserve the cursor")
+  fail_idle_batch[0] = false
+  core.history_idle_on(DL_ST)
+  rt.advance(0)
+  hrb_must(!link.probing && !link.rest_owed, "resumed after the error")
+}
+
+test "entry_span_committed does not advance cached span when database is read-only" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let st = FileStation::new()
+  let core = dk_open(rt, sh, st)
+  let station = DL_ST
+
+  let _ = core.db.run(
+    "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, 77, 1, 5, 0, 0, 1000, 1000, 'chat', 's1', '{}')",
+    params=[base_codec::json_str(station)],
+  )
+  // Switch to read-only mode before seeding so `set_read_only` does not invalidate `table_generation` mid-test.
+  core.db.set_read_only(true)
+  let _ = core.history_entries_read(station, 77)
+  let seeded_empty = match core.entry_span_cached(station, 77) {
+    Some(None) => true
+    _ => false
+  }
+  hrb_must(seeded_empty, "seeded empty span")
+
+  let before_gen = core.db.table_generation("entry")
+  let fake_entry = base_codec::json_obj([("thread", base_codec::json_int(77)), ("n", base_codec::json_int(1)), ("text", base_codec::json_str("x"))])
+  core.entry_span_committed(station, before_gen, before_gen + 1L, [(77, [fake_entry])])
+
+  let still_empty = match core.entry_span_cached(station, 77) {
+    Some(None) => true
+    _ => false
+  }
+  hrb_must(still_empty, "read-only DB must leave cached empty span untouched")
+  match core.history.entry_spans.get(entry_span_key(station, 77)) {
+    Some(span) => hrb_must(core.history.entry_span_gen == before_gen && span.is_none(), "entry_gen and span unchanged on read-only DB")
+    None => hrb_must(false, "cached slot must remain present")
+  }
+}
+
+test "legacy pre-batch history_each resumes rest via per-GET when workspace leaves view and returns" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let db = match store::open_account_db(sh.sh, "hrb-each") {
+    sql::SqlResult::Ok(h) => h.db
+    sql::SqlResult::Err(_) => panic("open_account_db failed")
+  }
+  let tr = StationTransport::{
+    request_k: fn(_m : String, p : String, _h : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      if p == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if p.starts_with("/threads/") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{\"last\":1,\"entries\":[{\"n\":1,\"text\":\"ok\"}]}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p : String, _h : Array[(String, String)], _c : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      k(effect::Exit::Succeeded(()))
+    },
+  }
+  let core = ClientCore::new(OPS_WS, DL_ST, rt, db, core_offline_transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-each")
+  core.attach_station_transport(DL_ST, tr, workspace=OPS_WS)
+  core.note_station_link(DL_ST, ConnectionState::Connected)
+  let _ = core.db.exec(store::THREAD_UNREAD)
+  store::thread_unread_seen(core.db)
+  core.db.indexes_later.remove("chat_recent")
+
+  // 25 listed read threads: 20 in `first` (6..25), 5 in `older` (1..5).
+  let _ = core.db.exec("BEGIN")
+  for id in 1..=25 {
+    let _ = core.db.run(
+      "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, 1, 1, 0, 0, ?, ?, 'chat', 's1', '{}')",
+      params=[
+        base_codec::json_str(DL_ST),
+        base_codec::json_int(id),
+        base_codec::json_int64(id.to_int64()),
+        base_codec::json_int64(id.to_int64()),
+      ],
+    )
+  }
+  let _ = core.db.exec("COMMIT")
+
+  // Focus another workspace so `OPS_WS` is out of view when `POST /batch` returns 404 no route -> `history_each`.
+  core.history_focus(base_codec::json_obj([("workspace", base_codec::json_str("other-ws"))]))
+  core.history_start(DL_ST)
+  rt.advance(0)
+  let link = core.history_link(DL_ST)
+  hrb_must(link.each_sweep == 1 && link.first_done == 1, "legacy history_each recorded each_sweep and first_done")
+  hrb_must(link.rest_owed, "rest remains owed while workspace is out of view")
+  let before_log = core.history_asked_log()
+  hrb_must(!before_log.contains("get:/threads/1/entries?limit=50"), "older thread 1 not fetched while out of view")
+
+  // Switch focus back to `OPS_WS`: `history_idle_on` must resume in `each_mode = true` and fetch older threads via GET.
+  core.history_focus(base_codec::json_obj([("workspace", base_codec::json_str(OPS_WS))]))
+  rt.advance(0)
+  hrb_must(!link.rest_owed, "rest_owed cleared after legacy each_mode idle prepare completed")
+  let after_log = core.history_asked_log()
+  for oid in 1..=5 {
+    hrb_must(after_log.contains("get:/threads/" + oid.to_string() + "/entries?limit=50"), "older thread " + oid.to_string() + " fetched via single GET")
+  }
+}

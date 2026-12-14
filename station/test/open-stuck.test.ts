@@ -1,14 +1,17 @@
 // A session's runtime whose process never opens (FB-34: switched back from another account, its start stuck in a call
 // that never returned): its start is given up after its deadline, saying so, its conversation kept; a stop (the app's,
 // `-stop` in its thread) gives it up at once, said stopped once; what its queue holds runs after either; and the
-// process that comes of the stuck start later is ended, never the session's.
+// process that comes of the stuck start later is ended, never the session's. A start given up is tried again by itself
+// after a while, a few times, before it is left for a person.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sessionKey } from "../src/sessions/hub.ts";
 import { type FakeDriver, Rig, message, reply, say, settle, testClock } from "./hub-fakes.ts";
 
 const STOPPED = "已停止当前任务";
-const TIMED_OUT = "⚠️ 无法启动 agent：启动超时，回复即可重试";
+const TIMED_OUT = "⚠️ 无法启动 agent：启动超时，稍后自动重试";
+/// Its tries again spent (actor_run_transient.pion `OPEN_RETRY_MOST`): left for a person.
+const TIMED_OUT_LAST = "⚠️ 无法启动 agent：启动超时，回复即可重试";
 
 /// `driver`'s opens held while `on` (each counted in `started` as it is asked, the signal it was given in `signals`), all
 /// let go at once by `release`.
@@ -104,6 +107,50 @@ test("a runtime that never opens is given up after its deadline, said so; its co
     assert.ok(!now.disposed);
     assert.equal(now.sessionId, first.sessionId);
     assert.ok(now.prompts.at(-1)!.includes("world"), now.prompts.at(-1));
+  } finally {
+    stuck.release();
+    await r.close();
+  }
+});
+
+test("a start given up is tried again by itself after 30 s, 60 s, 120 s, what waited on it handed once; then left for a reply", async () => {
+  const { time, r, stuck, m, key } = await idleSession();
+  try {
+    stuck.hold();
+    await r.accept(reply(m, "9999.1", "again"));
+    await stuck.started;
+    await time.adjust(120_000);
+    await settle();
+    assert.equal(r.chat.lastText(), TIMED_OUT);
+    const asked = stuck.asked;
+    // Tried again by itself after 30 s, 60 s and 120 s, each start given up in turn; its chat told once.
+    for (const [i, wait] of [30_000, 60_000, 120_000].entries()) {
+      await time.adjust(wait - 1);
+      await settle();
+      assert.equal(stuck.asked, asked + i, `not before ${wait} ms`);
+      // (its start held again: waited on by what it asked, never by settle, which waits on the start)
+      stuck.hold();
+      await time.adjust(1);
+      await stuck.started;
+      assert.equal(stuck.asked, asked + i + 1, `tried again after ${wait} ms`);
+      await time.adjust(120_000);
+      await settle();
+    }
+    assert.equal(r.chat.texts().filter((t) => t === TIMED_OUT).length, 1, r.chat.texts().join("\n"));
+    assert.equal(r.chat.lastText(), TIMED_OUT_LAST, "its tries spent, left for a reply");
+    await time.adjust(3_600_000);
+    await settle();
+    assert.equal(stuck.asked, asked + 3, "no more tries by itself");
+    assert.equal(r.session(key).running, false);
+    // A reply runs it, what waited handed with it once.
+    stuck.release();
+    await settle();
+    await r.accept(reply(m, "9999.2", "world"));
+    await settle();
+    const prompt = r.claude.last().prompts.at(-1)!;
+    assert.ok(prompt.includes("world") && prompt.includes("again"), prompt);
+    const handed = r.claude.sessions.flatMap((s) => [...s.prompts, ...s.steers]).filter((p) => p.includes("again")).length;
+    assert.equal(handed, 1, "handed once");
   } finally {
     stuck.release();
     await r.close();

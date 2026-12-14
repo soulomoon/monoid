@@ -11,13 +11,20 @@ fn Mesh::dial_main_way_k(
   k : (effect::Exit[Link]) -> Unit,
 ) -> Unit {
   self.dialling_main += 1
+  let start_net_gen = self.network_generation
+  let ep = self.endpoint
   self.open_k(place, credentials, false, fn(ex : effect::Exit[Link]) -> Unit {
     self.dialling_main -= 1
     self.eased()
     match ex {
       effect::Exit::Failed(e) =>
-      match opening_timeout_of(e) {
-        Some(_) => k(effect::Exit::Failed(failed("no_answer")))
+      match opening_timeout_info(e) {
+        Some((connected, frozen)) => {
+          if !connected && !frozen {
+            self.note_main_fail(ep, start_net_gen)
+          }
+          k(effect::Exit::Failed(failed("no_answer")))
+        }
         None => k(effect::Exit::Failed(e))
       }
       other => k(other)
@@ -35,6 +42,9 @@ fn Mesh::dial_main_raced_k(
   round : Option[DialRound] = None,
 ) -> Unit {
   self.dialling_main += 1
+  let dial_wake_gen = self.woke.gen
+  let start_net_gen = self.network_generation
+  let ep = self.endpoint
   self.open_k(
     place,
     credentials,
@@ -49,12 +59,18 @@ fn Mesh::dial_main_raced_k(
           k(effect::Exit::Succeeded(link))
         }
         effect::Exit::Failed(e) => {
-          match opening_timeout_of(e) {
-            Some(connected) => {
-              if !connected {
-                self.stuck = true
+          match opening_timeout_info(e) {
+            // (frozen with the process or across a wake: says nothing of the main endpoint nor the addresses)
+            Some((connected, frozen)) => {
+              if !connected && !frozen {
+                self.note_main_fail(ep, start_net_gen)
               }
-              self.note_dial(place, true)
+              if !frozen && self.woke.gen == dial_wake_gen {
+                if !connected {
+                  self.mark_stuck(ep, dial_wake_gen)
+                }
+                self.note_dial(place, true)
+              }
             }
             None => ()
           }
@@ -65,6 +81,49 @@ fn Mesh::dial_main_raced_k(
     },
     traceparent=traceparent, round=round,
   )
+}
+
+/// A main dial of `endpoint` timed out before connecting while it was on some relay (so the device is online): each of
+/// its relays it is not on counts a timeout, passed over at the second (`mesh.ts` `#dialMain`'s `noteMainFail`). On a
+/// network since, or on no relay at all, it says nothing of them.
+fn Mesh::note_main_fail(self : Mesh, endpoint : base_codec::Json, start_net_gen : Int) -> Unit {
+  if self.network_generation != start_net_gen {
+    return
+  }
+  let status = match self.sh.ask("iroh.relayStatus", base_codec::json_obj([("id", endpoint)])) {
+    shell::AskResult::Ok(base_codec::Json::Arr(a)) => a
+    _ => return
+  }
+  let mut any_up = false
+  for s in status {
+    match json_get_bool(s, "connected") {
+      Some(true) => {
+        any_up = true
+        break
+      }
+      _ => ()
+    }
+  }
+  if !any_up {
+    return
+  }
+  for s in status {
+    match json_get_bool(s, "connected") {
+      Some(true) => continue
+      _ => ()
+    }
+    match json_get_str(s, "url") {
+      Some(u) => {
+        let k = relay_key(u)
+        let fails = self.relay_timeouts.get(k).unwrap_or(0) + 1
+        if fails >= 2 {
+          self.dead_relays.set(k, self.now_ms() + dead_relay_ms.to_int64())
+          self.relay_timeouts.remove(k)
+        } else { self.relay_timeouts.set(k, fails) }
+      }
+      None => ()
+    }
+  }
 }
 
 /// How long a relay that timed out before connecting is passed over, unless a new network comes first (`mesh.ts`
@@ -97,6 +156,9 @@ fn Mesh::dial_pinned_k(
   k : (effect::Exit[Link]) -> Unit,
   traceparent : () -> Option[String] = fn() -> Option[String] { None },
   round : Option[DialRound] = None,
+  on_relay_ready : Option[() -> Unit] = None,
+  count_online_fail : Bool = true,
+  keep_timeout : Bool = false,
 ) -> Unit {
   let generation = self.network_generation
   let key = relay_key(way)
@@ -112,9 +174,11 @@ fn Mesh::dial_pinned_k(
       }
       effect::Exit::Failed(e) => {
         self.release_pinned()
+        // (`dial_all_k` keeps a timeout as it is, to tell a live way's from a frozen or dead one, and says it as
+        // `no_answer` itself: `dial_all_said`)
         match opening_timeout_of(e) {
-          Some(_) => k(effect::Exit::Failed(failed("no_answer")))
-          None => k(effect::Exit::Failed(e))
+          Some(_) if !keep_timeout => k(effect::Exit::Failed(failed("no_answer")))
+          _ => k(effect::Exit::Failed(e))
         }
       }
     }
@@ -136,10 +200,16 @@ fn Mesh::dial_pinned_k(
                 self.dead_relays.remove(key)
                 self.relay_timeouts.remove(key)
               }
-              effect::Exit::Failed(e) => match opening_timeout_of(e) {
-                Some(false) => {
+              // (connected, frozen with the process, or on a network since: says nothing of the relay; never come
+              // onto it: passed over at once; on it, twice, a retry beside a dead one's wait never counted)
+              effect::Exit::Failed(e) => match opening_timeout_info(e) {
+                Some((false, false)) =>
+                if !self.on_a_relay(endpoint) {
+                  self.dead_relays.set(key, self.now_ms() + dead_relay_ms.to_int64())
+                  self.relay_timeouts.remove(key)
+                } else if count_online_fail {
                   let failures = self.relay_timeouts.get(key).unwrap_or(0) + 1
-                  if failures >= 2 || !self.on_a_relay(endpoint) {
+                  if failures >= 2 {
                     self.dead_relays.set(key, self.now_ms() + dead_relay_ms.to_int64())
                     self.relay_timeouts.remove(key)
                   } else { self.relay_timeouts.set(key, failures) }
@@ -150,7 +220,7 @@ fn Mesh::dial_pinned_k(
             }
           }
           finish(ex)
-        }, on=Some((way, endpoint)), traceparent=traceparent, round=round)
+        }, on=Some((way, endpoint)), traceparent=traceparent, round=round, on_relay_ready=on_relay_ready)
       }
     }
   })
@@ -168,7 +238,7 @@ fn Mesh::pinned_endpoint_k(self : Mesh, way : String, k : (effect::Exit[Option[b
   let one = Pinned::{ uid: uid, ready: effect::Deferred::new(), endpoint: None }
   self.pinned.set(way, one)
   let at_address = way == lan_name || way == tailnet_name
-  let key = if at_address { self.sh.random(32) } else { pinned_key(self.pinned_prefix, self.secret, way) }
+  let key = pinned_key(self.pinned_prefix, self.secret, way)
   // (the LAN's, the tailnet's: on no relay, dialling addresses alone; a fence's: at home on its relays alone, with IP
   // transports, paths punched through them; a relay's own: on it alone, relays only)
   let fence = self.fences.get(way)
@@ -182,6 +252,7 @@ fn Mesh::pinned_endpoint_k(self : Mesh, way : String, k : (effect::Exit[Option[b
   }
   let relay_only = !at_address && fence.is_none()
   // (the relay token handed on to it as it is bound; one come meanwhile given it once it is: `relay_token.pion`)
+  let handed_token = if at_address { "" } else { self.relay_token_now() }
   let handed = if at_address { "" } else { self.relay_token_for(key) }
   effect::uninterruptible_k(
     fn(uk : (effect::Exit[Option[base_codec::Json]]) -> Unit) -> Unit {
@@ -194,7 +265,9 @@ fn Mesh::pinned_endpoint_k(self : Mesh, way : String, k : (effect::Exit[Option[b
           effect::Exit::Succeeded(endpoint) =>
           if ours {
             one.endpoint = Some(endpoint)
-            if !at_address {
+            // (signed again only where the token moved meanwhile: the same token over the same key and context signs
+            // the same, Ed25519 being deterministic, and a key turned over makes this bind no longer `ours`)
+            if !at_address && self.relay_token_now() != handed_token {
               let now = self.relay_token_for(key)
               if now != handed {
                 self.give_pinned_relay_token(way, endpoint, now)
@@ -416,6 +489,314 @@ struct DialAllState {
   mut taken : Bool
   mut left : Int
   mut main_failure : Option[effect::EffectError]
+  mut last_failure : Option[effect::EffectError]
+}
+
+// One of `dial_all_k`'s ways ended: the first through wins, one after it kept beside (`adopt`), one after the race
+// failed let go of (`reject`: no way kept for a dial that failed); the last to end with none through fails it, with
+// the main way's failure where it had one. A way interrupted counts as ended too, so the rest failing never leaves the
+// race waiting on it.
+fn DialAllState::settle(
+  self : DialAllState,
+  won : effect::Deferred[Link],
+  is_main : Bool,
+  ex : effect::Exit[Link],
+  adopt : (Link) -> Unit,
+  reject : (Link) -> Unit = fn(link : Link) -> Unit { link.close() },
+) -> Unit {
+  match ex {
+    effect::Exit::Succeeded(link) =>
+    if self.winner.is_none() && won.is_done() {
+      reject(link)
+    } else if self.taken || self.winner.is_some() {
+      adopt(link)
+    } else {
+      self.winner = Some(link)
+      let _ = won.succeed(link)
+    }
+    effect::Exit::Failed(e) => {
+      if is_main {
+        self.main_failure = Some(e)
+      }
+      self.last_failure = Some(e)
+      self.left -= 1
+      if self.left == 0 && self.winner.is_none() {
+        let err = match self.main_failure {
+          Some(mf) => mf
+          None => e
+        }
+        let _ = won.fail(err)
+      }
+    }
+    effect::Exit::Interrupted => {
+      self.left -= 1
+      if self.left == 0 && self.winner.is_none() {
+        let err = match (self.main_failure, self.last_failure) {
+          (Some(mf), _) => mf
+          (None, Some(lf)) => lf
+          (None, None) => failed("closed")
+        }
+        let _ = won.fail(err)
+      }
+    }
+  }
+}
+
+/// What a way of `dial_all_k` is: the main endpoint's, a relay's own (or a fence's), or at an address the station said.
+enum DialKind {
+  Main
+  Pinned
+  At
+}
+
+fn DialKind::is_main(self : DialKind) -> Bool {
+  match self {
+    DialKind::Main => true
+    _ => false
+  }
+}
+
+/// One way of a `dial_all_k` round (`mesh.ts` `#dialAll`'s `AttemptEntry`): its kind, the relay it goes through, whether
+/// it came onto that relay (a way that may still answer, not one waiting on a dead relay), and whether it ended.
+struct DialEntry {
+  kind : DialKind
+  relay : Option[String]
+  mut on_relay : Bool
+  mut done : Bool
+}
+
+/// The retries a round adds beside the ways it began with at most (`mesh.ts` `maxExtraRetries`).
+let dial_all_max_extra_retries : Int = 2
+
+/// A `dial_all_k` round's state shared by its ways (`mesh.ts` `#dialAll`).
+struct DialAllRun {
+  place : Place
+  credentials : (String, Bool, (effect::Exit[Presented]) -> Unit) -> Unit
+  fresh : Bool
+  traceparent : () -> Option[String]
+  round : Option[DialRound]
+  won : effect::Deferred[Link]
+  st : DialAllState
+  releases : Int
+  // the ways in it, those it began with first, then each retry
+  entries : Array[DialEntry]
+  // the relays its first pinned ways came onto, in the order they did
+  live_order : Array[String]
+  // dialled for its straight addresses going unanswered (every way pinned, our own relay too)
+  is_unanswered : Bool
+  started : Int64
+  network_gen : Int
+  // its first ways' own end (`onto_max_ms` + `connect_timeout_ms` on): no retry outlives it
+  deadline : Int64
+  // put once every way it began with ended: what retries are left are ended
+  extra_abort : effect::Deferred[Unit]
+  mut extra_retries : Int
+}
+
+/// Every way of the round left is a relay's own it never came onto (`mesh.ts` `onlyUnconnectedSingleRelaysLeft`): the
+/// ways that may still answer all ended.
+fn DialAllRun::only_unconnected_single_relays_left(self : DialAllRun) -> Bool {
+  for e in self.entries {
+    if e.done {
+      continue
+    }
+    let single = match (e.kind, e.relay) {
+      (DialKind::Pinned, Some(r)) => is_single_relay(r)
+      _ => false
+    }
+    if !single || e.on_relay {
+      return false
+    }
+  }
+  true
+}
+
+/// How a way's end is said beyond the round: a relay's own timing out as `no_answer` (`dial_pinned_k`'s own words), the
+/// main endpoint's timeout as it is, for `dialled` to tell stuck.
+fn dial_all_said(entry : DialEntry, ex : effect::Exit[Link]) -> effect::Exit[Link] {
+  match (entry.kind, ex) {
+    (DialKind::Pinned, effect::Exit::Failed(e)) =>
+    match opening_timeout_of(e) {
+      Some(_) => effect::Exit::Failed(failed("no_answer"))
+      None => ex
+    }
+    _ => ex
+  }
+}
+
+/// A retry raced against the round's own end and its first ways all ending (`mesh.ts` `capExtra`): never outliving the
+/// round, failed as a timeout when cut.
+fn Mesh::dial_all_cap_k(
+  self : Mesh,
+  run : DialAllRun,
+  dial : ((effect::Exit[Link]) -> Unit) -> Unit,
+  k : (effect::Exit[Link]) -> Unit,
+) -> Unit {
+  let left = run.deadline - self.now_ms()
+  let cap = if left > 0L { left.to_int() } else { 0 }
+  effect::race_first_k(
+    dial,
+    fn(rk : (effect::Exit[Link]) -> Unit) -> Unit {
+      effect::race_first_k(
+        fn(ak : (effect::Exit[Unit]) -> Unit) -> Unit { run.extra_abort.wait_k(ak) },
+        // timer: caps a retry to the round's own deadline
+        fn(sk : (effect::Exit[Unit]) -> Unit) -> Unit { effect::sleep_k(cap, sk) },
+        fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+            _ => rk(effect::Exit::Failed(opening_timeout_err(false)))
+          }
+        },
+      )
+    },
+    k,
+  )
+}
+
+/// A way of the round set going beside the rest; one it began with, or a retry (capped: `dial_all_cap_k`).
+fn Mesh::dial_all_launch(
+  self : Mesh,
+  run : DialAllRun,
+  entry : DialEntry,
+  dial : ((effect::Exit[Link]) -> Unit) -> Unit,
+  is_initial : Bool,
+  is_main : Bool,
+) -> Unit {
+  let _ = self.fork_place_dial(run.place, "mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let ended = fn(ex : effect::Exit[Link]) -> Unit {
+      entry.done = true
+      self.dial_all_ended(run, entry, is_initial, is_main, ex)
+      match ex {
+        effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+        _ => fk(effect::Exit::Succeeded(()))
+      }
+    }
+    if is_initial {
+      dial(ended)
+    } else {
+      self.dial_all_cap_k(run, dial, ended)
+    }
+  })
+}
+
+/// One of the round's ways ended: settled (a retry only as it comes through), and the round's ways that may answer
+/// dialled again while only dead relays' waits are left (`mesh.ts` `#dialAll`'s `launch`).
+fn Mesh::dial_all_ended(
+  self : Mesh,
+  run : DialAllRun,
+  entry : DialEntry,
+  is_initial : Bool,
+  is_main : Bool,
+  ex : effect::Exit[Link],
+) -> Unit {
+  let said = dial_all_said(entry, ex)
+  let adopt = fn(link : Link) -> Unit { self.adopt_way(run.place, link, run.releases) }
+  let reject = fn(link : Link) -> Unit {
+    link.close()
+    self.release_pinned()
+  }
+  if is_initial {
+    run.st.settle(run.won, is_main, said, adopt, reject=reject)
+    if run.st.left == 0 {
+      let _ = run.extra_abort.succeed(())
+      return
+    }
+  } else {
+    match said {
+      effect::Exit::Succeeded(_) => run.st.settle(run.won, false, said, adopt, reject=reject)
+      _ => ()
+    }
+  }
+  match ex {
+    effect::Exit::Failed(e) => self.dial_all_retry(run, entry, e)
+    _ => ()
+  }
+}
+
+/// A way that may still answer timed out while the round waits only on relays it never came onto (dead or slow ones,
+/// `wait_onto_relay_k` up to `onto_max_ms`, then `connect_timeout_ms`): those left waiting, in case they come through,
+/// and the ways that may answer dialled again beside them, at most `dial_all_max_extra_retries` times and never past
+/// the round's own end, so a dead relay never holds a reconnect for 40 s (`mesh.ts` `#dialAll`).
+fn Mesh::dial_all_retry(self : Mesh, run : DialAllRun, entry : DialEntry, e : effect::EffectError) -> Unit {
+  let live_timeout = match opening_timeout_info(e) {
+    Some((_, false)) =>
+    match entry.kind {
+      DialKind::Main => true
+      DialKind::Pinned => entry.on_relay
+      DialKind::At => false
+    }
+    _ => false
+  }
+  if !live_timeout || run.won.is_done() || self.closed || self.network_generation != run.network_gen ||
+  run.extra_retries >= dial_all_max_extra_retries || self.now_ms() - run.started >= onto_max_ms.to_int64() ||
+  !run.only_unconnected_single_relays_left() {
+    return
+  }
+  run.extra_retries += 1
+  let place = run.place
+  let pinned_retry = fn(relay : String) -> Unit {
+    let retry = DialEntry::{ kind: DialKind::Pinned, relay: Some(relay), on_relay: false, done: false }
+    run.entries.push(retry)
+    self.dial_all_launch(
+      run,
+      retry,
+      fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+        self.dial_pinned_k(
+          place,
+          relay,
+          run.credentials,
+          run.fresh,
+          tk,
+          traceparent=run.traceparent,
+          round=run.round,
+          on_relay_ready=Some(fn() -> Unit { retry.on_relay = true }),
+          count_online_fail=false,
+          keep_timeout=true,
+        )
+      },
+      false,
+      false,
+    )
+  }
+  if self.main_on(place) {
+    let retry = DialEntry::{ kind: DialKind::Main, relay: None, on_relay: true, done: false }
+    run.entries.push(retry)
+    self.dial_all_launch(
+      run,
+      retry,
+      fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+        self.dial_main_raced_k(place, run.credentials, run.fresh, tk, traceparent=run.traceparent, round=run.round)
+      },
+      false,
+      false,
+    )
+    if run.is_unanswered {
+      // (and the relay first come onto that is still one of its ways)
+      let allowed = self.ways_for(place)
+      for r in run.live_order {
+        if str_array_contains(allowed, r) {
+          pinned_retry(r)
+          break
+        }
+      }
+    }
+  } else {
+    // (off the main endpoint: each relay a way came onto, still pinnable, once)
+    let allowed = self.pinnable(place)
+    let live : Array[String] = []
+    for one in run.entries {
+      match (one.kind, one.relay) {
+        (DialKind::Pinned, Some(r)) =>
+        if one.done && one.on_relay && str_array_contains(allowed, r) && !str_array_contains(live, r) {
+          live.push(r)
+        }
+        _ => ()
+      }
+    }
+    for r in live {
+      pinned_retry(r)
+    }
+  }
 }
 
 fn Mesh::dial_all_k(
@@ -436,7 +817,31 @@ fn Mesh::dial_all_k(
   let ws = self.ways_at(place)
   let now = self.now_ms()
   ws.explored_at = Some(now)
-  let attempts : Array[(Bool, ((effect::Exit[Link]) -> Unit) -> Unit)] = []
+  let attempts : Array[(DialEntry, ((effect::Exit[Link]) -> Unit) -> Unit)] = []
+  let live_order : Array[String] = []
+  let mut is_unanswered = false
+  // (a relay's own way, told as it comes onto its relay)
+  let pinned = fn(r : String) -> Unit {
+    let entry = DialEntry::{ kind: DialKind::Pinned, relay: Some(r), on_relay: false, done: false }
+    attempts.push((entry, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+      self.dial_pinned_k(
+        place,
+        r,
+        credentials,
+        fresh,
+        tk,
+        traceparent=traceparent,
+        round=round,
+        on_relay_ready=Some(fn() -> Unit {
+          entry.on_relay = true
+          if !str_array_contains(live_order, r) {
+            live_order.push(r)
+          }
+        }),
+        keep_timeout=true,
+      )
+    }))
+  }
   if self.main_on(place) {
     ws.main_dialled_at = Some(now)
     let unanswered = self.unanswered_straight(place)
@@ -455,31 +860,32 @@ fn Mesh::dial_all_k(
       self.open_k(place, credentials, fresh, k, traceparent=traceparent, round=round)
       return
     }
-    attempts.push((true, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
+    is_unanswered = unanswered
+    attempts.push((DialEntry::{ kind: DialKind::Main, relay: None, on_relay: true, done: false }, fn(
+      tk : (effect::Exit[Link]) -> Unit,
+    ) -> Unit {
       self.dial_main_raced_k(place, credentials, fresh, tk, traceparent=traceparent, round=round)
     }))
     let candidates = if unanswered { self.ways_for(place) } else { self.pinnable(place) }
     let relays = self.live_relays(candidates, true)
     for i in 0..<relays.length() {
-      let r = relays[i]
-      attempts.push((false, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
-        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent, round=round)
-      }))
+      pinned(relays[i])
     }
   } else {
+    let at : Array[(DialEntry, ((effect::Exit[Link]) -> Unit) -> Unit)] = []
     let kinds = [lan_name, tailnet_name]
     for i in 0..<kinds.length() {
       match self.dial_at(place, kinds[i], credentials, fresh, traceparent=traceparent, round=round) {
-        Some(dial) => attempts.push((false, dial))
+        Some(dial) => at.push((DialEntry::{ kind: DialKind::At, relay: Some(kinds[i]), on_relay: true, done: false }, dial))
         None => ()
       }
     }
-    let pins = self.live_relays(self.pinnable(place), attempts.length() > 0)
+    for one in at {
+      attempts.push(one)
+    }
+    let pins = self.live_relays(self.pinnable(place), at.length() > 0)
     for i in 0..<pins.length() {
-      let r = pins[i]
-      attempts.push((false, fn(tk : (effect::Exit[Link]) -> Unit) -> Unit {
-        self.dial_pinned_k(place, r, credentials, fresh, tk, traceparent=traceparent, round=round)
-      }))
+      pinned(pins[i])
     }
   }
   if attempts.length() == 0 {
@@ -487,45 +893,38 @@ fn Mesh::dial_all_k(
     return
   }
   if attempts.length() == 1 {
-    let (_, f) = attempts[0]
-    f(k)
+    let (entry, f) = attempts[0]
+    f(fn(ex : effect::Exit[Link]) -> Unit { k(dial_all_said(entry, ex)) })
     return
   }
   let won : effect::Deferred[Link] = effect::Deferred::new()
   let releases = self.releases(place.peer, link_scope=place.link_scope)
-  let st = DialAllState::{ winner: None, taken: false, left: attempts.length(), main_failure: None }
+  let st = DialAllState::{ winner: None, taken: false, left: attempts.length(), main_failure: None, last_failure: None }
+  let started = self.now_ms()
+  let run = DialAllRun::{
+    place,
+    credentials,
+    fresh,
+    traceparent,
+    round,
+    won,
+    st,
+    releases,
+    entries: [],
+    live_order,
+    is_unanswered,
+    started,
+    network_gen: self.network_generation,
+    deadline: started + (onto_max_ms + connect_timeout_ms).to_int64(),
+    extra_abort: effect::Deferred::new(),
+    extra_retries: 0,
+  }
+  for one in attempts {
+    run.entries.push(one.0)
+  }
   for i in 0..<attempts.length() {
-    let (is_main, dial) = attempts[i]
-    let _ = self.fork_place_dial(place, "mesh way dial", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-      dial(fn(ex : effect::Exit[Link]) -> Unit {
-        match ex {
-          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
-          effect::Exit::Succeeded(link) => {
-            if st.taken || st.winner.is_some() {
-              self.adopt_way(place, link, releases)
-            } else {
-              st.winner = Some(link)
-              let _ = won.succeed(link)
-            }
-            fk(effect::Exit::Succeeded(()))
-          }
-          effect::Exit::Failed(e) => {
-            if is_main {
-              st.main_failure = Some(e)
-            }
-            st.left -= 1
-            if st.left == 0 {
-              let err = match st.main_failure {
-                Some(mf) => mf
-                None => e
-              }
-              let _ = won.fail(err)
-            }
-            fk(effect::Exit::Succeeded(()))
-          }
-        }
-      })
-    })
+    let (entry, dial) = attempts[i]
+    self.dial_all_launch(run, entry, dial, true, entry.kind.is_main())
   }
   won.wait_k(fn(ex : effect::Exit[Link]) -> Unit {
     match ex {

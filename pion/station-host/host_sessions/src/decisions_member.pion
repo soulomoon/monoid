@@ -135,9 +135,21 @@ fn dec_policy_to_opts_json(opts : ImmArray[DecisionPolicyOpt]) -> Array[base_cod
   arr
 }
 
+fn dec_latest_policy(db : sql_db::Db, key : Option[String]) -> Result[Option[Map[String, base_codec::Json]], String] {
+  let ws_param = match key { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
+  let policy_sql = match station_store::has_legacy_archive_policy(db) {
+    Ok(true) => station_store::LEGACY_ARCHIVE_POLICY_SQL
+    Ok(false) => station_store::ARCHIVE_POLICY_SQL
+    Err(e) => return Err("failed to check legacy archive_policy: " + e.message)
+  }
+  match db.first(policy_sql, [ws_param]) {
+    Ok(row) => Ok(row)
+    Err(e) => Err("failed to read archive_policy: " + e.message)
+  }
+}
+
 fn dec_read_policy_for_key(db : sql_db::Db, key : Option[String]) -> Result[(Int64, DecisionPolicy, Option[(Int64, String, base_codec::Json)]), String] {
   ensure_archive_policy_table(db)
-  let ws_param = match key { Some(s) => base_codec::json_str(s); None => base_codec::json_null() }
   let (def_text, def_opts_json) = default_policy_json()
   let parse_opts = fn(xs : Array[base_codec::Json]) -> ImmArray[DecisionPolicyOpt] {
     let out : Array[DecisionPolicyOpt] = []
@@ -150,13 +162,8 @@ fn dec_read_policy_for_key(db : sql_db::Db, key : Option[String]) -> Result[(Int
     }
     out.to_imm()
   }
-  let policy_sql = match station_store::has_legacy_archive_policy(db) {
-    Ok(true) => station_store::LEGACY_ARCHIVE_POLICY_SQL
-    Ok(false) => station_store::ARCHIVE_POLICY_SQL
-    Err(e) => return Err("failed to check legacy archive_policy: " + e.message)
-  }
-  match db.first(policy_sql, [ws_param]) {
-    Ok(Some(row)) => {
+  match dec_latest_policy(db, key)? {
+    Some(row) => {
       let id = match sql_db::row_val(row, "id") { Num(v, _) => v.to_int64(); _ => 0L }
       let at = match sql_db::row_val(row, "at") { Num(v, _) => v.to_int64(); _ => 0L }
       let summary = text_column(row, "summary")
@@ -170,8 +177,7 @@ fn dec_read_policy_for_key(db : sql_db::Db, key : Option[String]) -> Result[(Int
         Err(_) => ()
       }
     }
-    Ok(None) => ()
-    Err(e) => return Err("failed to read archive_policy: " + e.message)
+    None => ()
   }
   Ok((0L, DecisionPolicy::{ policy: def_text, options: parse_opts(def_opts_json) }, None))
 }
@@ -204,11 +210,15 @@ fn dec_recommends(r : ChoiceResult, p : DecisionPolicy, threshold : Double) -> B
 /// Whether profile `p` may decide for chats of workspace `ws` (`Some(None)`: the home one's): allowed there
 /// (config.ts `allowedIn`) and usable now (pool.ts `usable`: not asking for a sign-in, failed or over its allowance;
 /// an endpoint with no allowance told is usable). `None` asks for none of it (every profile, as before).
-fn dec_profile_usable_with(db : sql_db::Db, prof : station_drivers::Profile, at : Option[String], home : Option[String], now_ms : Int64) -> Bool {
+fn dec_profile_usable_health(prof : station_drivers::Profile, health : station_drivers::ProfileHealth, at : Option[String], home : Option[String], now_ms : Int64) -> Bool {
   if !station_drivers::allowed_in(prof, at, home) { return false }
-  let health = candidate_health(db, prof.id)
   match health.check { Some(c) if c.state == "login" || c.state == "failed" => return false; _ => () }
   !station_drivers::quota_unavailable(health) && station_drivers::quota_used_max(health.quota, now_ms) < 100
+}
+
+fn dec_profile_usable_with(db : sql_db::Db, prof : station_drivers::Profile, at : Option[String], home : Option[String], now_ms : Int64) -> Bool {
+  if !station_drivers::allowed_in(prof, at, home) { return false }
+  dec_profile_usable_health(prof, candidate_health(db, prof.id), at, home, now_ms)
 }
 
 fn dec_profile_usable_in(
@@ -219,16 +229,42 @@ fn dec_profile_usable_in(
   p : base_codec::Json,
   ws : Option[Option[String]],
   now : Int64,
+  positions~ : Option[Map[String, Int]] = None,
 ) -> Bool {
   let at = match ws { Some(a) => a; None => return true }
   let id = field(p, "id")
-  let prof = match parse_profile_config(cfg, data, id, field(p, "runtime")) { Ok(x) => x; Err(_) => return false }
+  let prof = match parse_profile_config(cfg, data, id, field(p, "runtime"), positions~) { Ok(x) => x; Err(_) => return false }
   dec_profile_usable_with(db, prof, at, home, now)
 }
 
-fn dec_profile_usable(w : World, db : sql_db::Db, data : String, p : base_codec::Json, ws : Option[Option[String]]) -> Bool {
-  let cfg = disk_json(w, data + "/config.json").unwrap_or(base_codec::json_null())
-  dec_profile_usable_in(cfg, home_workspace(w, data), db, data, p, ws, clock_now_ms(w))
+// Keep the config, its index, and the preloaded status snapshot local to one enumeration.
+fn each_decision_profile(
+  db : sql_db::Db,
+  data : String,
+  cfg : base_codec::Json,
+  ws : Option[Option[String]],
+  home : Option[String],
+  now : () -> Int64,
+  visit : (String, base_codec::Json, base_codec::Json) -> Unit,
+  statuses~ : Option[Map[String, (base_codec::Json, base_codec::Json)]] = None,
+) -> Unit {
+  let profiles = match prop(cfg, "profiles") { Arr(xs) => xs; _ => return }
+  let statuses = match statuses { Some(s) => s; None => statuses_kept(db) }
+  let positions = if ws.is_some() { Some(first_profile_positions(profiles)) } else { None }
+  for p in profiles {
+    let id = field(p, "id")
+    if id == "" || prop(p, "enabled") is Bool(false) { continue }
+    let (check, quota) = statuses.get(id).unwrap_or((base_codec::json_null(), base_codec::json_null()))
+    match ws {
+      Some(at) => {
+        let now_ms = now()
+        let prof = match parse_profile_config(cfg, data, id, field(p, "runtime"), positions~) { Ok(x) => x; Err(_) => continue }
+        if !dec_profile_usable_health(prof, profile_health_from_kept(check, quota), at, home, now_ms) { continue }
+      }
+      None => ()
+    }
+    visit(id, p, check)
+  }
 }
 
 fn format_dec_models(by_model : Map[String, Array[String]], cfg : base_codec::Json) -> Array[base_codec::Json] {
@@ -248,16 +284,17 @@ fn format_dec_models(by_model : Map[String, Array[String]], cfg : base_codec::Js
 
 fn dec_models_list(w : World, db : sql_db::Db, data : String, ws : Option[Option[String]] = None) -> Array[base_codec::Json] {
   let cfg = base_codec::json_obj(read_config_obj(w, data))
-  let profiles = match prop(cfg, "profiles") { Arr(xs) => xs; _ => return [] }
-  let statuses = statuses_kept(db)
+  let home = if ws.is_some() { home_workspace(w, data) } else { None }
+  dec_models_in(db, data, cfg, ws, home, fn() -> Int64 { clock_now_ms(w) })
+}
+
+fn dec_models_in(db : sql_db::Db, data : String, cfg : base_codec::Json, ws : Option[Option[String]], home : Option[String], now : () -> Int64, statuses~ : Option[Map[String, (base_codec::Json, base_codec::Json)]] = None) -> Array[base_codec::Json] {
   let by_model : Map[String, Array[String]] = Map::new()
-  for p in profiles {
-    let id = field(p, "id")
-    if id == "" || prop(p, "enabled") is Bool(false) || !dec_profile_usable(w, db, data, p, ws) { continue }
-    let (check, _) = statuses.get(id).unwrap_or((base_codec::json_null(), base_codec::json_null()))
+  let seen : Map[String, Map[String, Bool]] = Map::new()
+  each_decision_profile(db, data, cfg, ws, home, now, fn(id : String, p : base_codec::Json, check : base_codec::Json) -> Unit {
     let cap = prop(check, "decision")
-    if field(cap, "state") != "ready" { continue }
-    if field(cap, "fingerprint") != decision_fingerprint(w, data, p) { continue }
+    if field(cap, "state") != "ready" { return }
+    if field(cap, "fingerprint") != decision_fingerprint_fs(data, p) { return }
     let models = string_items(prop(cap, "models"))
     if models.length() == 0 {
       let one = field(cap, "model")
@@ -265,28 +302,38 @@ fn dec_models_list(w : World, db : sql_db::Db, data : String, ws : Option[Option
     }
     for m in models {
       if dec_model_disabled(p, m) { continue }
-      let list = by_model.get(m).unwrap_or([])
-      if !list.contains(id) { list.push(id) }
-      by_model.set(m, list)
+      let members = match seen.get(m) {
+        Some(ids) => ids
+        None => {
+          let ids : Map[String, Bool] = Map::new()
+          seen.set(m, ids)
+          by_model.set(m, [])
+          ids
+        }
+      }
+      if !members.contains(id) {
+        members.set(id, true)
+        by_model[m].push(id)
+      }
     }
-  }
+  }, statuses~)
   format_dec_models(by_model, cfg)
 }
 
 fn dec_candidates(w : World, db : sql_db::Db, data : String, chosen_model : String, ws : Option[Option[String]] = None) -> Array[(String, DecisionConfig)] {
   let cfg = base_codec::json_obj(read_config_obj(w, data))
-  let profiles = match prop(cfg, "profiles") { Arr(xs) => xs; _ => return [] }
-  let statuses = statuses_kept(db)
+  let home = if ws.is_some() { home_workspace(w, data) } else { None }
+  dec_candidates_in(db, data, cfg, chosen_model, ws, home, fn() -> Int64 { clock_now_ms(w) })
+}
+
+fn dec_candidates_in(db : sql_db::Db, data : String, cfg : base_codec::Json, chosen_model : String, ws : Option[Option[String]], home : Option[String], now : () -> Int64, statuses~ : Option[Map[String, (base_codec::Json, base_codec::Json)]] = None) -> Array[(String, DecisionConfig)] {
   let out : Array[(String, DecisionConfig)] = []
-  for p in profiles {
-    let id = field(p, "id")
-    if id == "" || prop(p, "enabled") is Bool(false) || !dec_profile_usable(w, db, data, p, ws) { continue }
-    let (check, _) = statuses.get(id).unwrap_or((base_codec::json_null(), base_codec::json_null()))
-    match resolved_decision_model(w, data, p, check, chosen_model) {
+  each_decision_profile(db, data, cfg, ws, home, now, fn(id : String, p : base_codec::Json, check : base_codec::Json) -> Unit {
+    match resolved_decision_model_fs(data, p, check, chosen_model) {
       Some(dc) => out.push((id, dc))
       None => ()
     }
-  }
+  }, statuses~)
   out
 }
 
@@ -479,26 +526,22 @@ fn dec_query_recent_and_summary(db : sql_db::Db, sight : Option[OverviewScope], 
   (recent, by_opt, checked, failed)
 }
 
-fn automatic_decisions_view(w : World, db : sql_db::Db, data : String, viewer : Option[host_mesh::Viewer]) -> base_codec::Json {
-  let manages = match viewer { Some(v) => v.manages(); None => true }
-  if !manages {
-    return base_codec::json_obj([
-      ("canEdit", base_codec::json_bool(false)),
-      ("settings", base_codec::json_obj([])),
-      ("models", base_codec::json_arr([])),
-      ("recent", base_codec::json_arr([])),
-    ])
-  }
-  let sight = scope_of(viewer)
-  let ws = match viewer { Some(v) if !v.home => Some(v.workspace); _ => None }
-  let cfg = base_codec::json_obj(read_config_obj(w, data))
+fn automatic_decisions_view(
+  db : sql_db::Db,
+  sight : Option[OverviewScope],
+  policy_key : Option[String],
+  cfg : base_codec::Json,
+  now : Int64,
+  models : () -> Array[base_codec::Json],
+  report : (String) -> Unit,
+) -> base_codec::Json {
   let comp = prop(prop(cfg, "automaticDecisions"), "completion")
   let enabled = prop(comp, "enabled") is Bool(true)
   let model = str_or_null(field(comp, "model"))
-  let (_, pol, change_opt) = match dec_read_policy_row(w, db, data, ws) {
+  let (_, pol, change_opt) = match dec_read_policy_for_key(db, policy_key) {
     Ok(row) => row
     Err(err) => {
-      io_eprintln(w, "automaticDecisions overview policy read error: " + err)
+      report("automaticDecisions overview policy read error: " + err)
       let (def_text, def_opts_json) = default_policy_json()
       let def_opts : Array[DecisionPolicyOpt] = []
       for item in def_opts_json {
@@ -511,7 +554,7 @@ fn automatic_decisions_view(w : World, db : sql_db::Db, data : String, viewer : 
       (0L, DecisionPolicy::{ policy: def_text, options: def_opts.to_imm() }, None)
     }
   }
-  let since = clock_now_ms(w) - DEC_POLICY_DAYS.to_int64() * 86400000L
+  let since = now - DEC_POLICY_DAYS.to_int64() * 86400000L
   let (recent, by_opt, checked_count, failed) = dec_query_recent_and_summary(db, sight, since)
   let pol_opts : Array[base_codec::Json] = []
   for o in pol.options {
@@ -543,7 +586,7 @@ fn automatic_decisions_view(w : World, db : sql_db::Db, data : String, viewer : 
     ("settings", base_codec::json_obj([
       ("completion", base_codec::json_obj([("enabled", base_codec::json_bool(enabled)), ("model", model)])),
     ])),
-    ("models", base_codec::json_arr(dec_models_list(w, db, data))),
+    ("models", base_codec::json_arr(models())),
     ("recent", base_codec::json_arr(recent)),
     ("policy", base_codec::json_obj([
       ("text", base_codec::json_str(pol.policy)),

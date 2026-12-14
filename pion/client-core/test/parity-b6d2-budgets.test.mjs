@@ -4,9 +4,11 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { gunzipSync } from "node:zlib";
 import os from "node:os";
+import { backup } from "node:sqlite";
 import path from "node:path";
 import { after, before, test } from "node:test";
 import { assertCorpusShape, buildPion, coldRuntime, nodeSql } from "./parity-b6d2-budgets-support.mjs";
+import { PENDING_UNLISTED } from "../../../client/core-ts/src/db/schema.ts";
 
 const workspace = "ws";
 const station = "ws/maple";
@@ -92,13 +94,13 @@ test("outline search returns the newest fifty and counts every omitted hit", asy
 });
 
 // Empty database made by open_account_db at 12f2dbd4ce4e, plus one synthetic account_doc.
-test("a parent-revision account upgrades all six indexes and the next cold open writes nothing", async () => {
+test("a parent-revision account upgrades all five indexes and the next cold open writes nothing", async () => {
   const fixture = new URL("./parity-b6d2-budgets-parent.sqlite.gz", import.meta.url);
   const file = path.join(dir, "parent.sqlite");
   fs.writeFileSync(file, gunzipSync(fs.readFileSync(fixture)));
-  const indexes = ["chat_session_order", "log_use_evicted", "said_at", "said_station_at", "session_active_list", "station_kind_address"];
+  const indexes = ["log_use_evicted", "said_at", "said_station_at", "session_active_list", "station_kind_address"];
   const found = sql => sql.all("SELECT name FROM sqlite_master WHERE type='index' ORDER BY name")
-    .flat().filter(name => indexes.includes(name));
+    .flat().filter(name => indexes.includes(name) || name === "chat_session_order");
   const open = sql => pion.call(sql, "l5real.initPionDb", {});
   let sql = nodeSql(file);
   try {
@@ -119,6 +121,14 @@ test("a parent-revision account upgrades all six indexes and the next cold open 
     assert.equal(warm.count.writes, 0);
     assert.equal(warm.count.transactions, 0);
     assert.deepEqual(sql.all("SELECT json FROM account_doc WHERE name='migration-test'"), [['{"kept":true}']]);
+    // (`chat_session_order`, of `chat_session`'s keys, as an earlier open made it: dropped once, then nothing written)
+    sql.exec("CREATE INDEX chat_session_order ON chat(station, session, archived, ord, id)");
+    const dropped = await open(sql);
+    assert.ok(dropped.count.writes > 0);
+    assert.deepEqual(found(sql), indexes);
+    const after = await open(sql);
+    assert.equal(after.count.writes, 0);
+    assert.equal(after.count.transactions, 0);
     sql.exec("DROP INDEX said_at; PRAGMA user_version=1000; PRAGMA query_only=ON");
     const future = await open(sql);
     assert.equal(future.ok.readOnly, true);
@@ -278,10 +288,10 @@ test("real-size first frames, subscribed changes, and kept subscriptions fit the
   assert.deepEqual([...new Set([...registry.matchAll(/name == "([^"]+)"/g)].map(m => m[1]))].sort(), [...corpus.topics].sort());
   const changing = new Set(["live", ...changed.map(c => c.name)]);
   assert.deepEqual(Object.keys(corpus.still).sort(), Object.keys(asked).filter(n => !changing.has(n)).sort());
-  assert.equal(Object.keys(asked).length, 92);
+  assert.equal(Object.keys(asked).length, 94);
   assert.deepEqual(Object.keys(first).sort(), Object.keys(asked).sort());
-  assert.equal(causes.length, 44);
-  assert.equal(changed.length, 146);
+  assert.equal(causes.length, 45);
+  assert.equal(changed.length, 148);
   const replay = (name, base, next = [], keep = false) =>
     rpc("budget.replay", { topic: asked[name], first: values[base], next: next.map(i => values[i]), keep });
   for (const [name, base] of Object.entries(first)) {
@@ -529,6 +539,9 @@ test("load.cold_start_multi_account opens only the active database and serves it
     const storageKey = (key) => path.join(dir, "key-" + Buffer.from(JSON.stringify({ key })).toString("hex"));
     fs.writeFileSync(storageKey("device/prefs"), JSON.stringify({ device: { workspace: "ws2" } }));
     await coldRuntime(dir, accounts, files, request);
+    // (the chats were put after the database was made: the first run left their indexes to after its first views, as
+    // `schema.ts` `ensureChatColumns` does; made now, as that run's background would, so the run counted is a steady one)
+    await pion.call(active, "l5real.runDeferredUpgrades", {});
     // The TS budget ends after data.chat(c0) and data.chat(c49). Count both native
     // keyed lookups on the file the runtime actually mounted. The wire page below
     // also exercises authorization, dispatch, and the full fifty-row window.
@@ -820,11 +833,13 @@ test("the first settings subscriptions answer before cache.usage on a device hol
     }
     assert.deepEqual([...answered.keys()].sort(), [20, 21, 22, 23, 24, 25]);
     assert.equal([...answered.keys()].at(-1), 20, JSON.stringify([...answered.keys()]));
-    assert.ok(answered.get(20).ok.chats.length >= 40);
+    // (all of them counted, the first few alone answered with their titles: `cache.usage` with no `first`)
+    assert.ok(answered.get(20).ok.count >= 40, JSON.stringify(answered.get(20).ok.count));
+    assert.equal(answered.get(20).ok.chats.length, 8);
     const target = { station, thread: 100 };
     const changes = [
       { id: 31, subscribe: { topic: "chat", ...target } },
-      { id: 32, call: "prefs.set", params: { workspace: "w2", offlineFiles: true } },
+      { id: 32, call: "prefs.set", params: { workspace: "w2", appearance: "dark" } },
       { id: 33, call: "client.focus", params: { visible: true, focused: true, workspace } },
       { id: 34, subscribe: { topic: "chatJobs", station, session: "s100", summary: true, compact: true } },
       { id: 35, call: "chat.place", params: target },
@@ -833,6 +848,9 @@ test("the first settings subscriptions answer before cache.usage on a device hol
       "wake",
     ];
     const switched = await coldRuntime(dir, accounts, files, changes);
+    const saved = switched.frames.find((f) => f.id === 32);
+    assert.ok(saved && !("error" in saved), JSON.stringify(saved));
+    assert.equal(saved.ok, null);
     const chatFrames = switched.frames.filter((f) => f.id === 31);
     assert.equal(chatFrames[0].value.messages.length, 10);
     const recordReads = (a, b) =>
@@ -1372,33 +1390,41 @@ test("a cold list rebuilds its rows when an older writer removed the table or it
 test("opening after legacy writes derives only their rows and keeps the next open read-only", async () => {
   const sql = nodeSql(path.join(dir, "old-writer.sqlite"));
   const open = () => pion.call(sql, "l5real.initPionDb", {});
-  const unmade = "made IS NULL OR made NOT IN (4, -4)";
+  const unmade = "made IS NULL OR made NOT IN (5, -5)";
   try {
     await open();
     const put = (id, archived, made, record) => sql.run(
       "INSERT INTO chat(station,id,archived,ord,last_active,mine,made,json) VALUES('ws/st',?,?,1,5,1,?,?)",
       [id, archived, made, JSON.stringify(record)]);
-    put("unaffected", 0, -4, { title: "Current" });
-    sql.run("UPDATE chat SET title='Current',hidden=0,archived_mark=0,watched=0 WHERE id='unaffected'");
+    put("unaffected", 0, -5, { title: "Current" });
+    sql.run("UPDATE chat SET title='Current',hidden=0,archived_mark=0,watched=0,waiting=0 WHERE id='unaffected'");
     put("new", 0, null, { title: "New", tags: ["current"], agents: [{ key: "agent", process: "running", watch: { names: ["CI"] } }] });
     put("hidden", 0, 1, { title: "Hidden", hidden: true });
     put("archived", 1, null, { title: "Old", archived: { at: 9, by: "manual" } });
+    // An older `made = 1` core opening the database recreates `chat_unmade` with its version-bound predicate;
+    // reopening with the current core drops it, clears `meta['chat_made']` (P1-2), and converges all 3 rows.
+    sql.exec("DROP INDEX chat_unmade; CREATE INDEX chat_unmade ON chat (made) WHERE made IS NULL OR made NOT IN (1, -1)");
     assert.equal(sql.all("SELECT count(*) FROM chat WHERE " + unmade)[0][0], 3);
     const repaired = [];
     const observed = { ...sql, all(q, params) {
       const rows = sql.all(q, params);
-      if (/SELECT rowid, json_extract\(json, '\$\.agents'\)/.test(q)) repaired.push(...rows);
+      if (/SELECT rowid,.*json_extract\(json, '\$\.agents'\)/.test(q)) {
+        for (const r of rows) {
+          if (r.length === 2 || (r[4] !== 5 && r[4] !== -5)) repaired.push(r);
+        }
+      }
       return rows;
     } };
     await pion.call(observed, "l5real.initPionDb", {});
     assert.equal(repaired.length, 3);
-    assert.deepEqual(sql.all("SELECT id,made,title,hidden,archived_mark,state,watched FROM chat ORDER BY id"), [
-      ["archived",4,"Old",0,1,null,0], ["hidden",4,"Hidden",1,0,null,0],
-      ["new",4,"New",0,0,"run",1], ["unaffected",-4,"Current",0,0,null,0],
+    assert.deepEqual(sql.all("SELECT id,made,title,hidden,archived_mark,state,watched,waiting FROM chat ORDER BY id"), [
+      ["archived",5,"Old",0,1,null,0,0], ["hidden",5,"Hidden",1,0,null,0,0],
+      ["new",5,"New",0,0,"run",1,0], ["unaffected",-5,"Current",0,0,null,0,0],
     ]);
     assert.deepEqual(sql.all("SELECT session,id FROM chat_agent"), [["agent","new"]]);
     assert.deepEqual(sql.all("SELECT tag,state,watched FROM chat_tag"), [["current","run",1]]);
-    assert.match(sql.all("EXPLAIN QUERY PLAN SELECT 1 FROM chat WHERE " + unmade + " LIMIT 1")[0][3], /COVERING INDEX chat_unmade/);
+    await pion.call(sql, "l5real.maint", {});
+    assert.match(sql.all("EXPLAIN QUERY PLAN SELECT 1 FROM chat WHERE made IS NULL LIMIT 1")[0][3], /COVERING INDEX chat_unmade/);
     const next = await open();
     assert.equal(next.count.writes, 0);
     assert.equal(next.count.transactions, 0);
@@ -1425,6 +1451,8 @@ test("ten arriving messages read only their entries at 1000 or 2000 held and 50 
         { id: 200, call: "station.connect", params: { workspace, station } },
         { stationEvent: { station } },
         { id: 201, subscribe: { topic: "chat", ...target, compact: true }, keyed: true },
+        // (what the subscription left to the wake after it done before the window, at every size alike)
+        "wake",
       ];
       for (let i = 0; i < back; i++) requests.push({ id: 220 + i, call: "chat.older", params: target }, "wake");
       const start = requests.length;
@@ -1641,51 +1669,75 @@ test("a cold SQLite chat keeps future runtime data and shows the application upd
   } finally { sql.close(); }
 });
 
+// Station pages, the recent prefix and filtered windows return the same six columns.
+const listWindow = q => /^SELECT station, *archived, *id, *pinned_at, *last_active, *ord\b/.test(q.replaceAll("c.", ""));
+// Match both chat_counts and the per-station aggregates inside a CROSS JOIN.
+const listCount = q => /FROM chat_counts\b|sum\(c\.state IS 'run'\)/.test(q);
+
 test("one chat changes only its own row text, indexed window and station counts", async () => {
-  const { sql, row, call } = await listFixture("changed-list", ["maple","b","c","d","e","f"], 60, 30);
+  const { sql, row } = await listFixture("changed-list", ["maple","b","c","d","e","f"], 60, 30);
   try {
-    const first = (await call("budget.listTick", { topic: listTopic, now, first: true })).ok.value;
     const ids = value => listItems(value).map(item => item.id);
-    assert.equal(ids(first).length, 30);
-    const change = async (r) => {
+    const tick = async (r) => {
       const texts = [], windows = [], counts = [];
       const observed = { ...sql, all(q, args) {
         const found = sql.all(q, args);
-        if (/^SELECT c.station, c.archived, c.id, c.pinned_at/.test(q)) windows.push(q);
-        if (/^SELECT count\(\*\),sum\(c.state/.test(q)) counts.push(JSON.parse(args[0]));
+        if (listWindow(q)) windows.push(q);
+        if (listCount(q)) counts.push(q);
         if (/\bchat(?:_row)?\b/.test(q)) for (const x of found.flat()) {
           if (typeof x === "string" && x.length > 120) texts.push([q, x]);
         }
         return found;
       } };
-      await pion.call(observed, "budget.snapshot", { chats: [r] });
-      const result = (await pion.call(observed, "budget.listTick", { topic: listTopic, now })).ok;
-      assert.equal(result.keys, 1);
+      if (r) await pion.call(observed, "budget.snapshot", { chats: [r] });
+      const result = (await pion.call(observed, "budget.listTick", { topic: listTopic, now, first: !r })).ok;
+      if (r) assert.equal(result.keys, 1);
       return { ...result, texts, counts, windows };
     };
+    const { value: first, windows, counts } = await tick();
+    assert.equal(windows.length, 1);
+    assert.equal(counts.length, 1);
+    assert.equal(ids(first).length, 30);
+    assert.equal(first.glyph.working, 0);
     const visible = { ...row(1), title: "A new title" };
     const far = { ...row(59), title: "Changed off screen" };
     for (const [r, made] of [[visible,1],[far,0]]) {
-      const out = await change(r);
+      const out = await tick(r);
       assert.deepEqual(ids(out.value), ids(first));
       if (made) assert.equal(listItems(out.value).find(item => item.id === r.id).title, r.title);
       assert.equal(out.made, made);
       assert.deepEqual(out.texts.map(([, raw]) => JSON.parse(raw).id), [r.id]);
-      assert.match(out.texts[0][0], /FROM chat c LEFT JOIN chat_row r .* WHERE c\.station=\? AND c\.archived=\? AND c\.id=\?$/);
+      // (the rows an answer writes over, read at once for all of them: `chat_rows_known_in_burst`)
+      assert.match(out.texts[0][0], /FROM chat c LEFT JOIN chat_row r .* WHERE c\.station=\?1 AND c\.archived IN \(0, 1\) AND c\.id IN \(SELECT value FROM json_each\(\?2\)\)$/);
       assert.equal(out.windows.length, 0);
     }
     const running = { ...far, agents: [{ ...far.agents[0], process: "running" }] };
-    const busy = await change(running);
-    assert.deepEqual(busy.counts, [[station]]);
+    const busy = await tick(running);
+    assert.deepEqual(busy.counts, []);
+    assert.equal(busy.value.glyph.working, 1);
+    assert.equal(busy.value.more, 330);
+    assert.deepEqual(sql.all("SELECT count(*), sum(state IS 'run') FROM chat WHERE archived=0"), [[360, 1]]);
+    assert.deepEqual(sql.all("SELECT station, id FROM chat WHERE archived=0 AND state IS 'run'"), [[station, far.id]]);
+    // Keep the exact state for a cold answer after the remaining warm updates.
+    const file = path.join(dir, "busy.sqlite");
+    await backup(sql.raw, file);
     assert.equal(busy.windows.length, 0);
     assert.deepEqual(ids(busy.value), ids(first));
     const firstRow = row(0);
-    const top = await change({ ...firstRow, lastActiveAt: now + 1000 });
+    const top = await tick({ ...firstRow, lastActiveAt: now + 1000 });
     assert.equal(top.windows.length, 0);
     assert.deepEqual(ids(top.value), ids(first));
-    const promoted = await change({ ...running, lastActiveAt: now + 2000 });
-    assert.ok(promoted.windows.length > 0);
+    const promoted = await tick({ ...running, lastActiveAt: now + 2000 });
+    assert.equal(promoted.windows.length, 1);
     assert.deepEqual(ids(promoted.value), [far.id, ...ids(first).slice(0,-1)]);
+
+    const copy = nodeSql(file);
+    try {
+      await pion.call(copy, "budget.open", { workspace, station, sub: "s1", email, openAccount: true });
+      await pion.call(copy, "core.wire", { msg: { id: 1, call: "chats.window", params: { scope: workspace, rows: 30 } } });
+      const cold = await pion.call(copy, "budget.listTick", { topic: listTopic, now, first: true });
+      assert.deepEqual(cold.ok.value, busy.value);
+    } finally { copy.close(); }
   } finally { sql.close(); }
 });
 
@@ -2434,12 +2486,13 @@ test("station writes keep the rowid, derive state and watch, and alternate the c
       const write = async agents => {
         const result = await call("budget.snapshot", { chats: [{ ...r, agents }] });
         assert.ok(Object.hasOwn(result, "ok"));
-        return sql.all("SELECT rowid, made, state, watched FROM chat WHERE station=? AND archived=? AND id=?", [station, +archived, r.id])[0];
+        return sql.all("SELECT rowid, made, state, watched, waiting FROM chat WHERE station=? AND archived=? AND id=?", [station, +archived, r.id])[0];
       };
       const [id, ...first] = await write([{ key: r.id, process: "running", watch: { names: ["CI"] } }]);
-      assert.deepEqual(first, [4, "run", 1]);
-      assert.deepEqual(await write([]), [id, -4, null, 0]);
-      assert.deepEqual(await write([{ key: r.id, process: "running" }]), [id, 4, "run", 0]);
+      assert.deepEqual(first, [5, "run", 1, 0]);
+      assert.deepEqual(await write([]), [id, -5, null, 0, 0]);
+      assert.deepEqual(await write([{ key: r.id, process: "cold", lastTurn: { endedAt: now, outcome: "ok", ending: "waiting", waitFor: "CI" } }]), [id, 5, "run", 0, 1]);
+      assert.deepEqual(await write([{ key: r.id, process: "running" }]), [id, -5, "run", 0, 0]);
     }
   } finally { sql.close(); }
 });
@@ -2498,6 +2551,44 @@ test("a failed chat by a colleague counts in no project or tag group, nor throug
     const overlaid = await group();
     assert.equal(overlaid.items.find(item => item.id === failed.id).pinned, true);
     assert.deepEqual(counts(overlaid), [1, 0, 1]);
+  } finally {
+    sql.close();
+  }
+});
+
+test("projects and project detail derive waitingCount matching TS core on real SQLite", async () => {
+  const { sql, call, row } = await listFixture("project-waiting", ["maple"], 0, 30);
+  try {
+    const waitAgent = key => ({ key, runtime: "claude", process: "cold", lastTurn: { endedAt: now, outcome: "ok", ending: "waiting", waitFor: "CI" } });
+    const watchAgent = key => ({ key, runtime: "claude", process: "cold", watch: { names: ["ci"] }, lastTurn: { endedAt: now, outcome: "ok", ending: "waiting", waitFor: "watch" } });
+    const runAgent = key => ({ key, runtime: "claude", process: "running" });
+    const queuedAgent = key => ({ key, runtime: "claude", process: "cold", pending: 1 });
+    const chats = [
+      { ...row(0), project: "wait-only", mine: true, agents: [waitAgent("w1")] },
+      { ...row(1), project: "mixed", mine: true, agents: [waitAgent("w2")] },
+      { ...row(2), project: "mixed", mine: true, agents: [runAgent("r1")] },
+      { ...row(3), project: "active", mine: true, agents: [queuedAgent("q1")] },
+      { ...row(4), project: "watching", mine: true, agents: [watchAgent("wa1")] },
+    ];
+    assert.equal((await call("budget.snapshot", { chats })).ok, 5);
+    let id = 940;
+    const subscribe = async sub => (await call("core.wire", { msg: { id: id++, subscribe: { scope: workspace, ...sub } } })).ok.value;
+    const projects = await subscribe({ topic: "projects" });
+    const byName = new Map(projects.items.map(item => [item.name, item]));
+    assert.equal(byName.get("wait-only").runningCount, 1);
+    assert.equal(byName.get("wait-only").waitingCount, 1);
+    assert.equal(byName.get("mixed").runningCount, 2);
+    assert.equal(byName.get("mixed").waitingCount, 1);
+    assert.equal(byName.get("active").runningCount, 1);
+    assert.equal(byName.get("active").waitingCount, undefined);
+    assert.equal(byName.get("watching").runningCount, 0);
+    assert.equal(byName.get("watching").waitingCount, undefined);
+    const detail = await subscribe({ topic: "project", name: "wait-only" });
+    assert.equal(detail.runningCount, 1);
+    assert.equal(detail.waitingCount, 1);
+    const activeDetail = await subscribe({ topic: "project", name: "active" });
+    assert.equal(activeDetail.runningCount, 1);
+    assert.equal(activeDetail.waitingCount, undefined);
   } finally {
     sql.close();
   }
@@ -2612,13 +2703,80 @@ test("the chat list distinguishes Comma Tasks and sorts pinned chats by pin time
   } finally { sql.close(); }
 });
 
-test("first views answer in order without loading the full lists of five stations", async () => {
-  const { sql } = await listFixture("five-station-first-views", ["maple", "b", "c", "d", "e"], 84, 50);
+// The chats asked for here stay in `pending` once listed, one for each: the list reads those not listed yet alone
+// (`pending_unlisted`), and those it shows no row of (listed, an empty `chat.create` not sent) keep no change of one
+// chat from being taken in alone, however many there are.
+test("chats asked for here and listed long since are not read, and keep a change of one chat taken in alone", async () => {
+  const { sql, row } = await listFixture("pending-listed", ["maple", "b"], 40, 20);
   try {
-    const fullChatReads = [];
+    assert.equal(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'pending_unlisted'")[0]?.[0]), PENDING_UNLISTED.replace(" IF NOT EXISTS", ""), "made as the TypeScript core makes it");
+    const ids = value => listItems(value).map(item => item.id);
+    const put = sql.raw.prepare("INSERT INTO pending(key, station, json) VALUES (?, ?, ?)");
+    sql.exec("BEGIN");
+    for (let i = 0; i < 200; i++) put.run("listed-" + i, i % 2 ? station : workspace + "/b", JSON.stringify({ title: "Asked " + i, at: now - i, listed: true }));
+    put.run("draft", station, JSON.stringify({ ask: { project: null }, queue: [], at: now }));
+    sql.exec("COMMIT");
+    const tick = async (r) => {
+      const windows = [], pendings = [];
+      const observed = { ...sql, all(q, args) {
+        const found = sql.all(q, args);
+        if (/^SELECT station, *archived, *id, *pinned_at/.test(q.replaceAll("c.", ""))) windows.push(q);
+        if (/FROM pending\b/.test(q)) pendings.push([q, args ?? [], found.map(f => f[0])]);
+        return found;
+      } };
+      if (r) await pion.call(observed, "budget.snapshot", { chats: [r] });
+      const result = (await pion.call(observed, "budget.listTick", { topic: listTopic, now, first: !r })).ok;
+      return { ...result, windows, pendings };
+    };
+    const first = await tick();
+    assert.equal(ids(first.value).length, 20);
+    const [[q, args, keys]] = first.pendings;
+    assert.deepEqual(keys, ["draft"], "the 200 listed are not read");
+    const plan = sql.all("EXPLAIN QUERY PLAN " + q, args).map(r => String(r[3]));
+    assert.deepEqual(plan, ["SEARCH pending USING INDEX pending_unlisted (station>?)"], plan.join(" | "));
+    // A chat changed off the window: taken in alone, no window read again.
+    const far = await tick({ ...row(39), title: "Changed off screen" });
+    assert.equal(far.windows.length, 0, "the window not read again");
+    assert.deepEqual(ids(far.value), ids(first.value));
+    // What is not listed is read: one that is not JSON, one listed `1` (not JSON's true), one asked for.
+    sql.exec("BEGIN");
+    put.run("broken", station, "{");
+    put.run("one", station, JSON.stringify({ title: "Listed as one", at: now, listed: 1 }));
+    put.run("asked", workspace + "/b", JSON.stringify({ title: "Asked now", at: now, listed: false }));
+    sql.exec("COMMIT");
+    assert.deepEqual(sql.all(q, args).map(r => r[0]).sort(), ["asked", "broken", "draft", "one"]);
+    const shown = await tick({ ...row(38), title: "Changed again" });
+    assert.ok(shown.pendings[0][2].includes("asked"));
+    const next = await tick({ ...row(37), title: "And again" });
+    assert.deepEqual(listItems(next.value).filter(i => i.pending).map(i => i.id).sort(), ["asked", "broken", "one"], "those not listed shown, the empty draft and the listed not");
+    assert.ok(listItems(next.value).some(i => i.id === row(0).id));
+  } finally { sql.close(); }
+});
+
+test("first views answer in order without loading the full lists of five stations", async () => {
+  const places = ["maple", "b", "c", "d", "e"];
+  const { sql } = await listFixture("five-station-first-views", places, 84, 50);
+  try {
+    const stations = places.map(id => workspace + "/" + id);
+    // Order the fixture independently. The last key proves that the page ends outside a tie.
+    const keys = sql.all(`SELECT c.station, c.archived, c.id, c.pinned_at, c.last_active, c.ord
+      FROM json_each(?) s JOIN chat c ON c.station=s.value WHERE c.archived=0
+      ORDER BY c.pinned_at DESC, c.last_active DESC, s.key, c.ord, c.id LIMIT 51`, [JSON.stringify(stations)]);
+    assert.equal(keys.length, 51);
+    assert.ok(keys[49][4] > keys[50][4]);
+    const page = keys.slice(0, 50).map(([st, , id]) => [st, id]);
+    const fullChatReads = [], prefixes = [], payloads = [], lateReads = [];
+    let step;
     const observed = { ...sql, all(query, params) {
       const rows = sql.all(query, params);
-      if (/FROM (?:chat|thread)(?:\s|$)/i.test(query) && rows.length > 50) fullChatReads.push([query, rows.length]);
+      // No second fetch at the drain, including point reads of chat JSON or cached rows.
+      if (step === "advance" && /\b(?:FROM|JOIN)\s+chat(?:_row)?\b/i.test(query) &&
+          /\b(?:json|whole|sent)\b|(?:SELECT |\.)\*/i.test(query)) lateReads.push(query);
+      if (listWindow(query)) prefixes.push({ step, query, params, rows });
+      else if (/\b(?:FROM|JOIN)\s+(?:chat|thread)\b/i.test(query)) {
+        if (rows.length > 50) fullChatReads.push([query, rows.length]);
+        if (/\bJOIN chat c LEFT JOIN chat_row\b/.test(query)) payloads.push({ step, params, rows });
+      }
       return rows;
     } };
     const topics = [
@@ -2630,6 +2788,7 @@ test("first views answer in order without loading the full lists of five station
     ];
     const frames = [];
     for (const [i, subscribe] of topics.entries()) {
+      step = subscribe.topic;
       const { ok } = await pion.call(observed, "core.wire", { msg: { id: i + 10, subscribe } });
       assert.ok(ok && Object.hasOwn(ok, "value"), JSON.stringify(ok));
       frames.push(ok);
@@ -2637,9 +2796,22 @@ test("first views answer in order without loading the full lists of five station
     assert.deepEqual(frames.map(f => f.id), [10, 11, 12, 13, 14]);
     assert.equal(listItems(frames[0].value).length, 50);
     assert.equal(frames[0].value.more, 370);
+    assert.deepEqual(listItems(frames[0].value).map(r => [r.station, r.id]), page);
+    step = "advance";
     const { ok: later } = await pion.call(observed, "budget.advance", {});
     assert.equal(later.filter(f => f.id === 10).length, 0);
     assert.deepEqual(fullChatReads, []);
+    const [prefix] = prefixes;
+    assert.match(prefix.query, /FROM \(SELECT .* FROM chat INDEXED BY chat_recent .* LIMIT \?2\)/);
+    assert.deepEqual(prefix.params, ["\x01" + stations.join("\x01") + "\x01", 51]);
+    // The outer SELECT has no ORDER BY. Compare every key without sorting the core's rows.
+    assert.equal(prefix.rows.length, keys.length);
+    assert.deepEqual(new Set(prefix.rows), new Set(keys));
+    const [payload] = payloads;
+    assert.deepEqual(JSON.parse(payload.params[0]), keys.slice(0, 50).map(r => r.slice(0, 3)));
+    assert.equal(payload.rows.length, 50);
+    assert.deepEqual(lateReads, []);
+    assert.deepEqual([prefixes.map(r => r.step), payloads.map(r => r.step)], [["chats"], ["chats"]]);
   } finally { sql.close(); }
 });
 
@@ -2789,6 +2961,8 @@ test("stations reuse fit verdicts and recover when an older writer leaves the pr
 
     sql.run("DELETE FROM station_fit WHERE address=?", [address[0]]);
     sql.run("INSERT INTO station_fit(address,shapes,readable) VALUES (?,'other/fixture',0)", [address[0]]);
+    // An older writer mutates the database only while this core is closed under `.core.lock` (matching restart above and L3700).
+    await restart();
     assert.deepEqual(await list(212), first);
     assert.deepEqual(readVerdicts(), expected);
     assert.equal(sql.all("SELECT readable FROM station_fit WHERE shapes='other/fixture'")[0][0], 0);
@@ -2803,11 +2977,13 @@ test("stations reuse fit verdicts and recover when an older writer leaves the pr
 
     sql.run("UPDATE station SET json=? WHERE address=? AND kind='overview'", [JSON.stringify(raw(6)), address[1]]);
     assert.equal(readVerdicts().some(r => r[0] === address[1]), false, "an older writer invalidates the changed verdict");
+    await restart();
     assert.equal((await list(214)).find(row => row.station === address[1])?.counts?.running, 6);
     assert.deepEqual(readVerdicts(), expected);
 
     // The malformed field belongs to the full overview outside the row's small projection.
     sql.run("UPDATE station SET json=? WHERE address=? AND kind='overview'", [JSON.stringify({ ...raw(3), processes: "invalid" }), address[2]]);
+    await restart();
     const read = async (id, subscribe) => (await call("core.wire", { msg: { id, subscribe } })).ok.value;
     const page = { topic: "station", scope: workspace, station: address[2] };
     const row = (await read(215, topic)).find(s => s.station === address[2]);
@@ -2817,6 +2993,7 @@ test("stations reuse fit verdicts and recover when an older writer leaves the pr
     assert.equal(row.overview, undefined, "an unreadable overview is withheld from the station list");
     assert.equal(detail.line, undefined);
     sql.run("UPDATE station SET json=? WHERE address=? AND kind='overview'", [JSON.stringify(raw(3)), address[2]]);
+    await restart();
     const fixed = (await read(217, topic)).find(s => s.station === address[2]);
     assert.deepEqual(fixed.problems, []);
     assert.equal(fixed.overview.counts.running, 3);
@@ -2879,7 +3056,7 @@ test("archive hints only reproject the chat list when the hint itself changes", 
     await call("budget.open", { workspace, station, email, sub: "s1", startMs: now, openAccount: true });
     const reads = [];
     const observed = { ...sql, all(query, params) {
-      if (/SELECT c.station, c.archived, c.id, c.pinned_at/.test(query)) reads.push(query);
+      if (listWindow(query)) reads.push(query);
       return sql.all(query, params);
     } };
     const send = async msg => (await pion.call(observed, "core.wire", { msg })).ok;
@@ -2887,7 +3064,8 @@ test("archive hints only reproject the chat list when the hint itself changes", 
     const fresh = async () => (await send({ id: id++, subscribe: listTopic })).value;
     const first = await fresh();
     assert.deepEqual(listItems(first).map(r => [r.id, r.settled]), [[done.id, true], [row(1).id, undefined]], "a completed recent chat is offered by default");
-    assert.ok(reads.length > 0, "the observer counted the indexed list read");
+    assert.equal(reads.length, 1, "the observer counted the indexed list read");
+    assert.match(reads[0], /INDEXED BY chat_visible/);
 
     reads.length = 0;
     assert.equal((await send({ id: id++, call: "prefs.set", params: { workspace } })).ok, null);
@@ -3226,7 +3404,8 @@ test("a working agent's text card stays on the chat row without its whole decisi
     const working = row(0);
     const card = { type: "text", placeholder: "Project name", assignee: email };
     working.agents[0].process = "running";
-    working.card = { seq: 5, card, message: { seq: 5, authorKind: "agent", author: working.session, text: "Name the project", card }, before: [] };
+    const text = "\r\n## Name the [**project**](https://example.com/o/a/b/c) today\r\nDetails";
+    working.card = { seq: 5, card, message: { seq: 5, authorKind: "agent", author: working.session, text, card }, before: [] };
     const needs = row(1);
     needs.agents[0].lastTurn = {
       kind: "message", declared: "block", ending: "need_help", need: "Choose a folder",
@@ -3237,13 +3416,15 @@ test("a working agent's text card stays on the chat row without its whole decisi
     }
     const list = (await call("core.wire", { msg: { id: 321, subscribe: listTopic } })).ok.value;
     const [open, plain] = [working, needs].map(chat => listItems(list).find(x => x.id === chat.id));
-    assert.deepEqual([open.stateText, open.stateAbout, open.tone], ["待处理 · Name the project", undefined, "wait"], "the working agent's text card wins the row summary");
+    assert.deepEqual([open.stateText, open.stateAbout, open.tone], ["待处理 · Name the project today", undefined, "wait"], "the working agent's text card wins the row summary");
+    assert.equal(open.stateRest, " · Name the project today");
     assert.deepEqual([open.decision, open.card], [undefined, undefined]);
     // (its agent asks, but its row names nothing to answer (no `need`, as a station gives it): not running and nothing
     // the viewer could find to clear, so neither wait nor busy: decisions.ts attention, views.test.ts likewise)
     assert.deepEqual([plain.stateText, plain.stateAbout, plain.tone], ["需要你处理：Choose a folder", undefined, undefined]);
     const whole = (await call("core.wire", { msg: { id: 322, subscribe: { topic: "chatRow", station, session: working.session } } })).ok.value;
     assert.equal(whole.decision?.card?.type, "text");
+    assert.equal(whole.decision.text, open.stateText);
   } finally { sql.close(); }
 });
 
@@ -3857,7 +4038,7 @@ test("opened chats order failures, needs, running, ended and archived, then newe
   } finally { sql.close(); }
 });
 
-test("workspace attention keeps hidden decisions and filters failed and unread rows with the badge", async () => {
+test("workspace attention keeps hidden decisions, failures and unread rows whatever the badge counts", async () => {
   const { sql, row, call } = await listFixture("attention-badge", ["maple"], 0, 20);
   try {
     const make = (id, i, fields = {}) => {
@@ -3918,16 +4099,17 @@ test("workspace attention keeps hidden decisions and filters failed and unread r
       state = await read();
     };
     await prefs(497, { failsGone: { [workspace]: [old] }, badgeKinds: { done: false } });
-    assert.deepEqual(attention(state).map(i => i[1]), ["login", "new", "hidden", "person"]);
+    assert.deepEqual(attention(state).map(i => i[1]), ["login", "new", "hidden", "person", "agent"]);
     assert.equal(state.badge, 4);
     await update([first, failure("old", 0, 2, false), ...base]);
     state = await read();
-    assert.deepEqual(attention(state).map(i => i[1]), ["login", "old", "new", "hidden", "person"]);
+    assert.deepEqual(attention(state).map(i => i[1]), ["login", "old", "new", "hidden", "person", "agent"]);
     await update([first, make("old", 0, { mine: true }), ...base]);
     state = await read();
-    assert.deepEqual(attention(state).map(i => i[1]), ["login", "new", "hidden", "person"]);
+    assert.deepEqual(attention(state).map(i => i[1]), ["login", "new", "hidden", "person", "agent"]);
+    // (the badge not counting what went wrong or unread: the app icon's number alone; the inbox still lists them, marks.ts)
     await prefs(498, { badgeKinds: { on: true, wait: true, failed: false, done: false, message: false, services: true } });
-    assert.deepEqual(attention(state).map(i => i[1]), ["login", "hidden"]);
+    assert.deepEqual(attention(state).map(i => i[1]), ["login", "new", "hidden", "person", "agent"]);
     assert.equal(state.badge, 2);
 
     const blocked = { ...decision("blocked", 0, "options"), mine: true, unread: true };
@@ -4824,8 +5006,10 @@ test("pre-bot slack_said and missing large indexes defer off cold open and backf
   try {
     const firstOpen = await pion.call(upgraded, "l5real.initPionDb", {});
     const transcriptReads = Object.entries(firstOpen.count.by).filter(([sql]) => /\bFROM\s+transcript\b/i.test(sql));
+    if (process.env.CORE_PERF_PRINT) console.log(JSON.stringify({ label: "pre-bot cold open", bytes: firstOpen.count.bytes, transcriptReads }));
     assert.deepEqual(transcriptReads, [], `cold open must not read transcript rows: ${JSON.stringify(transcriptReads)}`);
-    assert.ok(firstOpen.count.bytes < 60_000, `cold open must not scan 64 KB transcript blobs, read ${firstOpen.count.bytes} B: ${JSON.stringify(firstOpen.count.by)}`);
+    // `sqlite_master` metadata baseline is ~70 KB (including `session_detail` + triggers); scanning 64 KB transcript blobs still exceeds 130 KB.
+    assert.ok(firstOpen.count.bytes < 80_000, `cold open must not scan 64 KB transcript blobs, read ${firstOpen.count.bytes} B: ${JSON.stringify(firstOpen.count.by)}`);
     const missingIdx = upgraded.all("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('said_station_at', 'said_at', 'slack_said_at')");
     assert.equal(missingIdx.length, 0, `large-table indexes must be deferred off cold open, got ${JSON.stringify(missingIdx)}`);
     const epBefore = String(upgraded.all("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'entry_person'")[0][0]);
@@ -4868,4 +5052,175 @@ test("pre-bot slack_said and missing large indexes defer off cold open and backf
     assert.deepEqual(upgraded.all("SELECT value FROM meta WHERE key = 'slack_said_bot_backfill'"), [["done"]]);
     assert.deepEqual(upgraded.all("SELECT session, i, dest, user, bot FROM slack_said ORDER BY session, i"), rows);
   } finally { upgraded.close(); }
+});
+
+// One station's job moving says again every page of the jobs (`job_topic_names`), and the long jobs' page names the
+// chat of every job of every station up (`cc_job_chats.pion`): those are read together, of the columns of `chat_named_id`,
+// `chat_session` and `chat_agent` alone, two statements however many jobs there are and no record read whole. A job told
+// again as it is held (a stream opened again, a station saying it twice) tells nothing: no page made again.
+test("a job moving names twelve stations' jobs' chats from what was read as no chat moved, at 1x, 3x and 10x the jobs, and one told again as held makes nothing", async () => {
+  const ids = Array.from({ length: 12 }, (_, i) => `jc-${i}`);
+  const addrs = ids.map((id) => `${workspace}/${id}`);
+  const startedAt = now - 3 * 3600000;
+  // (each job's session one of the ways a chat is found: its id listed, its own session, a sub-agent's, an archived
+  // chat's id, a remote job owned by another station's chat/sub-agent so `fleet` reads them too, or none)
+  const kinds = (st, j) => {
+    const c = `c-${st}-${j}`;
+    const other = (st + 1) % ids.length;
+    switch (j % 6) {
+      case 0: {
+        // Half match both arms of the lookup, half match only by listed id.
+        const session = j % 12 === 0 ? c : `k-${st}-${j}`;
+        return { session: c, chat: { id: c, archived: 0, session, agents: [session] } };
+      }
+      case 1: return { session: `k-${st}-${j}`, chat: { id: c, archived: 0, session: `k-${st}-${j}`, agents: [`k-${st}-${j}`] } };
+      case 2: return { session: `sub-${st}-${j}`, chat: { id: c, archived: 0, session: `k-${st}-${j}`, agents: [`k-${st}-${j}`, `sub-${st}-${j}`] } };
+      case 3: return { session: c, chat: { id: c, archived: 1, session: `k-${st}-${j}`, agents: [`k-${st}-${j}`] } };
+      case 4: return { session: `remote:${workspace}:${ids[other]}:${j % 12 === 4 ? `c-${other}-0` : `sub-${other}-2`}`, chat: null };
+      default: return { session: `gone-${st}-${j}`, chat: null };
+    }
+  };
+  const jobOf = (st, j, session, name = `job ${j}`) => ({ id: `j-${st}-${j}`, session, name, command: `run ${j}`, state: "running", port: null, startedAt, notices: [] });
+  const chatJson = (station, c, i) => JSON.stringify({ id: c.id, session: c.session, title: `Chat ${c.id}`, lastActiveAt: i, mine: i % 2 === 0, agents: c.agents.map((key) => ({ key, process: "cold" })) });
+  const chatRead = (q) => /^\s*SELECT\b/i.test(q) && /\bFROM chat\b(?!_)/i.test(q) && /(^|[\s,(.])json\s*(,|FROM)/i.test(q.replace(/json_\w+\([^)]*\)/g, ""));
+  const named = (q) => q.includes("AS req_id, c.ord, c.title, c.mine FROM json_each(?1)");
+  const agent = (q) => q.startsWith("SELECT a.station, a.session, c.id, c.ord, c.title, c.mine FROM json_each(?1)");
+  async function moving(perStation) {
+    const sql = nodeSql(path.join(dir, `jobs-chats-${perStation}.sqlite`));
+    try {
+      await pion.call(sql, "budget.open", { workspace, station: addrs[0], email, sub: "s1", openAccount: true, live: true, startMs: now, online: addrs }, false);
+      sql.run("INSERT OR REPLACE INTO workspace(id,json) VALUES (?,?)", [workspace, JSON.stringify({
+        id: workspace, name: "Example", role: "owner",
+        stations: ids.map((id, i) => ({ id, name: `Station ${i}`, online: true })),
+        members: [{ id: "s1", email, name: "Lin", role: "owner" }, { id: "s2", email: "kai@example.com", name: "Kai", role: "member" }],
+      })]);
+      sql.run("INSERT OR REPLACE INTO account_doc(name,json) VALUES ('me',?)", [JSON.stringify({ user: { sub: "s1", email }, workspaces: [{ id: workspace, name: "Example", role: "owner" }] })]);
+      const put = sql.raw.prepare("INSERT INTO chat (station, id, archived, ord, session, mine, title, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      const jobsBy = new Map();
+      sql.exec("BEGIN");
+      for (let s = 0; s < addrs.length; s++) {
+        const list = [];
+        for (let j = 0; j < perStation; j++) {
+          const k = kinds(s, j);
+          if (k.chat) put.run(addrs[s], k.chat.id, k.chat.archived, -j, k.chat.session, j % 2 === 0 ? 1 : 0, `Chat ${k.chat.id}`, chatJson(addrs[s], k.chat, j));
+          list.push(jobOf(s, j, k.session));
+        }
+        jobsBy.set(addrs[s], list);
+      }
+      sql.exec("COMMIT");
+      for (let s = 0; s < addrs.length; s++) {
+        if (s > 0) await pion.call(sql, "budget.stationReplies", { workspace, station: addrs[s], replies: [] }, false);
+        await pion.call(sql, "budget.stationJobs", { station: addrs[s], body: jobsBy.get(addrs[s]) }, false);
+      }
+      const first = await pion.call(sql, "core.wire", { msg: { id: 900, subscribe: { topic: "longJobs", scope: workspace, every: true } } });
+      const shown = JSON.stringify(first.ok.value);
+      assert.ok(shown.includes(`Chat c-3-0`) && shown.includes(`Chat c-3-3`), `the jobs' chats named: ${shown.slice(0, 400)}`);
+      const fleetFirst = await pion.call(sql, "core.wire", { msg: { id: 901, subscribe: { topic: "fleet", scope: workspace } } });
+      assert.equal(fleetFirst.ok?.value?.devices, addrs.length, `fleet opened: ${JSON.stringify(fleetFirst.ok).slice(0, 300)}`);
+      assert.equal(fleetFirst.ok?.value?.chats, addrs.length * 2, `fleet resolved remote owner chats: ${JSON.stringify(fleetFirst.ok).slice(0, 300)}`);
+      await pion.call(sql, "budget.advance", { ms: 60 }, false);
+      const asked = (round) => {
+        // Replay the statement with its actual bindings. Only missing keys go to the next lookup.
+        let missing = [];
+        for (const r of round) {
+          if (named(r.sql)) {
+            assert.deepEqual(missing, []);
+            const found = sql.all(r.sql, r.params);
+            const hits = new Set();
+            const rows = new Set();
+            for (const row of found) {
+              assert.equal(row.length, 7);
+              const [station, archived, id, req] = row;
+              const key = JSON.stringify([station, archived, id, req]);
+              assert.ok(!rows.has(key), "an id matching its own session is returned once");
+              rows.add(key);
+              hits.add(JSON.stringify([station, req]));
+            }
+            missing = JSON.parse(r.params[0]).filter((pair) => !hits.has(JSON.stringify(pair)));
+          } else if (agent(r.sql)) {
+            assert.ok(missing.length > 0);
+            assert.deepEqual(JSON.parse(r.params[0]), missing);
+            missing = [];
+          }
+        }
+        assert.deepEqual(missing, []);
+        const qs = round.map((r) => r.sql);
+        return { statements: qs.length, named: qs.filter(named).length, agent: qs.filter(agent).length, chatWhole: qs.filter(chatRead).length };
+      };
+      const moved = jobOf(3, 2, kinds(3, 2).session, "job 2 moved");
+      pion.log = [];
+      const told = await pion.call(sql, "budget.stationEvent", { station: addrs[3], event: "job", body: moved });
+      // (`fleet` is `lazy_when_idle` and coalesces behind `VIEW_COALESCE_MS = 50`; advance past it so its remote-owner batch runs too)
+      const toldHeavy = await pion.call(sql, "budget.advance", { ms: 60 });
+      const movedRound = asked(pion.log);
+      pion.log = [];
+      const again = await pion.call(sql, "budget.stationEvent", { station: addrs[3], event: "job", body: moved });
+      const againHeavy = await pion.call(sql, "budget.advance", { ms: 60 });
+      const againRound = asked(pion.log);
+      pion.log = [];
+      const snapSame = await pion.call(sql, "budget.stationJobs", { station: addrs[2], body: jobsBy.get(addrs[2]) });
+      const snapHeavy = await pion.call(sql, "budget.advance", { ms: 60 });
+      const snapRound = asked(pion.log);
+      pion.log = null;
+      assert.ok(told.ok.some((f) => f.id === 900), `the long jobs said the job moved: ${JSON.stringify(told.ok).slice(0, 300)}`);
+      assert.equal([...again.ok, ...againHeavy.ok].filter((f) => f.id === 900 || f.id === 901).length, 0, "a job told again as held says nothing");
+      assert.equal([...snapSame.ok, ...snapHeavy.ok].filter((f) => f.id === 900 || f.id === 901).length, 0, "a station's jobs snapshot told again as held says nothing");
+      return { moved: movedRound, again: againRound, snapSame: snapRound };
+    } finally {
+      sql.close();
+    }
+  }
+  const once = await moving(12);
+  const triple = await moving(36);
+  const tenfold = await moving(120);
+  if (process.env.CORE_PERF_PRINT) console.log(JSON.stringify({ once, triple, tenfold }));
+  assert.deepEqual(triple, once, "the same statements at 3x the jobs");
+  assert.deepEqual(tenfold, once, "the same statements at 10x the jobs");
+  // (`longJobs` + coalesced `fleet` remote-owner lookup: what their first views read of the chats named and the
+  // sub-agents' chats is kept while no chat or agent row moves (`JobChatsMemo`), so a job moving reads none again;
+  // never a chat's record whole)
+  assert.deepEqual([once.moved.named, once.moved.agent, once.moved.chatWhole], [0, 0, 0], JSON.stringify(once));
+  assert.deepEqual([once.again.named, once.again.agent, once.again.chatWhole], [0, 0, 0], JSON.stringify(once));
+  assert.deepEqual([once.snapSame.named, once.snapSame.agent, once.snapSame.chatWhole], [0, 0, 0], JSON.stringify(once));
+});
+
+test("budget.sqlRun direct external writes invalidate warm hot-table row_caches and list_caches", async () => {
+  const dbPath = path.join(dir, "direct-sqlrun-cache.sqlite");
+  await pion.call(null, "budget.open", { workspace, station, email, sub: "s1", openAccount: true, dbPath });
+  const ws1 = JSON.stringify({ id: workspace, name: "W-V1", role: "owner", stations: [{ id: "maple", name: "Maple-V1", online: true }] });
+  await pion.call(null, "budget.sqlRun", { sql: "INSERT OR REPLACE INTO workspace(id,json) VALUES (?,?)", params: [workspace, ws1] });
+  const first = (await pion.call(null, "core.wire", { msg: { id: 910, subscribe: { topic: "stations", scope: workspace } } })).ok.value;
+  assert.equal(first.find((r) => r.id === "maple")?.name, "Maple-V1");
+  const list1 = (await pion.call(null, "core.wire", { msg: { id: 912, call: "workspaces.list", params: {} } })).ok.ok.workspaces;
+  assert.equal(list1.find((w) => w.id === workspace)?.doc?.name, "W-V1");
+
+  const ws2 = JSON.stringify({ id: workspace, name: "W-V2", role: "owner", stations: [{ id: "maple", name: "Maple-V2", online: true }] });
+  await pion.call(null, "budget.sqlRun", { sql: "UPDATE workspace SET json=? WHERE id=?", params: [ws2, workspace] });
+  const second = (await pion.call(null, "core.wire", { msg: { id: 911, subscribe: { topic: "stations", scope: workspace } } })).ok.value;
+  assert.equal(second.find((r) => r.id === "maple")?.name, "Maple-V2");
+  const list2 = (await pion.call(null, "core.wire", { msg: { id: 913, call: "workspaces.list", params: {} } })).ok.ok.workspaces;
+  assert.equal(list2.find((w) => w.id === workspace)?.doc?.name, "W-V2");
+});
+
+test("shallow-cloned nodeSql wrapper shares extState dirty flag across external writes", async () => {
+  const sql = nodeSql(path.join(dir, "shallow-clone-extstate.sqlite"));
+  const wrapped = { ...sql, all: (q, p) => sql.all(q, p) };
+  try {
+    await pion.call(wrapped, "budget.open", { workspace, station, email, sub: "s1", openAccount: true });
+    sql.run("INSERT OR REPLACE INTO workspace(id,json) VALUES (?,?)", [
+      workspace, JSON.stringify({ id: workspace, name: "Clone-V1", role: "owner", stations: [{ id: "maple", name: "Maple-V1", online: true }] }),
+    ]);
+    const list1 = (await pion.call(wrapped, "core.wire", { msg: { id: 914, call: "workspaces.list", params: {} } })).ok.ok.workspaces;
+    assert.equal(list1.find((w) => w.id === workspace)?.doc?.name, "Clone-V1");
+
+    // Mutate via original `sql` handle while reading through shallow-cloned `wrapped` handle.
+    sql.run("UPDATE workspace SET json=? WHERE id=?", [
+      JSON.stringify({ id: workspace, name: "Clone-V2", role: "owner", stations: [{ id: "maple", name: "Maple-V2", online: true }] }),
+      workspace,
+    ]);
+    const list2 = (await pion.call(wrapped, "core.wire", { msg: { id: 915, call: "workspaces.list", params: {} } })).ok.ok.workspaces;
+    assert.equal(list2.find((w) => w.id === workspace)?.doc?.name, "Clone-V2");
+  } finally {
+    sql.close();
+  }
 });

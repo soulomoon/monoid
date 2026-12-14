@@ -1,0 +1,138 @@
+// Whether a control-plane-named rig is vouched in a locked workspace (`station_rig::RigAdds::holds`), as rosters ask
+// it many times a second: the workspace's adds read in one look at the store, and each answer kept on the store under
+// everything it reads (the lock's word, the rig's person's chain head, the add's text) for the times no device's
+// expiry falls between, so an unchanged rig is neither read nor verified again.
+
+import "base_codec"
+import "form"
+import "lock"
+import "sql_db"
+import "station_cloud"
+import "station_rig"
+
+// The adds kept for `ws` in the store, by rig; `Err` while the store cannot be read (no rig is held on it).
+fn read_persisted_rig_adds_for_ws(store : station_cloud::CloudStore, ws : String) -> Result[Map[String, String], String] {
+  let out : Map[String, String] = Map::new()
+  let db_path = store.data + store.sep + "stillfail.db"
+  if !(store.fs.exists)(db_path) { return Ok(out) }
+  let db = match sql_db::Db::attach(db_path, 250) {
+    Ok(d) => d
+    Err(e) => return Err(e.message)
+  }
+  let _ = db.exec("PRAGMA query_only = ON")
+  let res = match db.all("SELECT rig, body FROM rig_adds WHERE ws = ?1", [base_codec::json_str(ws)]) {
+    Ok(rows) => {
+      for row in rows {
+        match (sql_db::row_val(row, "rig"), sql_db::row_val(row, "body")) {
+          (Str(rig), Str(body)) if body != "" => out.set(rig, body)
+          _ => ()
+        }
+      }
+      Ok(out)
+    }
+    Err(e) => if e.message.contains("no such table") { Ok(out) } else { Err(e.message) }
+  }
+  let _ = db.close()
+  res
+}
+
+// The lock `RigAdds::holds` reads for `ws` (`make_mesh_rig_adds`' `lock_for`): its state and word, none unlocked.
+fn rig_lock_of(store : station_cloud::CloudStore, ws : String, secs : Int64) -> Option[(lock::LockState, Option[String])] {
+  let ws_opt : Option[String] = if store.is_home(Some(ws)) { None } else { Some(ws) }
+  match store.locked(secs.to_double(), ws=ws_opt) {
+    Some(eff) => match eff.state {
+      Some(ls) => Some((ls, eff.word))
+      None => None
+    }
+    None => None
+  }
+}
+
+// The times about `now` between which none of `exps` (the lock's devices' expiries) falls: whether a signer is live
+// reads the same throughout.
+fn rig_device_window(exps : Array[Option[Double]], now : Double) -> (Double, Double) {
+  let mut from = -1.0e30
+  let mut until = 1.0e30
+  for e_opt in exps {
+    match e_opt {
+      Some(e) => if e <= now { if e > from { from = e } } else if e < until { until = e }
+      None => ()
+    }
+  }
+  (from, until)
+}
+
+fn rig_device_exps(ls : lock::LockState) -> Array[Option[Double]] {
+  let exps : Array[Option[Double]] = []
+  for d in ls.devices.values() { exps.push(d.exp) }
+  for x in ls.extra_devices { exps.push(x.0.exp) }
+  exps
+}
+
+// What a rig's answer is kept under: everything `RigAdds::holds` reads but the time (the lock by its word, the rig's
+// person's chain by its length and last entry, the add's text); none for a lock with no word, which is never kept.
+fn rig_hold_key(store : station_cloud::CloudStore, ws : String, rig_id : String, rig_owner : String, ls : lock::LockState, word : Option[String], body : String) -> Option[String] {
+  match word {
+    Some(sw) if sw.length() > 0 => {
+      let person_head = match ls.persons.get(rig_owner) {
+        Some(gen) => match store.person_chain_by_genesis(gen) {
+          Some(xs) if xs.length() > 0 => xs.length().to_string() + ":" + station_cloud::hash_of_entry(xs[xs.length() - 1])
+          _ => ""
+        }
+        None => ""
+      }
+      Some(ws + "\u{0000}" + rig_id + "\u{0000}" + rig_owner + "\u{0000}" + sw + "\u{0000}" + person_head + "\u{0000}" + body)
+    }
+    _ => None
+  }
+}
+
+// `RigAdds::holds` for one rig whose add reads `raw` in the store (none: no add), kept on the store when its lock has
+// a word. No add is never kept, so rig ids a control plane names cannot fill the cache.
+fn rig_holds_cached(
+  store : station_cloud::CloudStore,
+  ws : String,
+  rig_id : String,
+  rig_owner : String,
+  ls : lock::LockState,
+  word : Option[String],
+  secs : Int64,
+  raw : Option[String],
+) -> Bool {
+  if ls.stations.contains(rig_id) { return true }
+  let body = match raw {
+    Some(b) => b
+    None => return false
+  }
+  let now = secs.to_double()
+  let key = rig_hold_key(store, ws, rig_id, rig_owner, ls, word, body)
+  match key {
+    Some(k) => match store.rig_hold_cache.get(k) {
+      Some((from, until, held)) if now >= from && now < until => return held
+      _ => ()
+    }
+    None => ()
+  }
+  let parsed = match form::parse_json(body) {
+    Ok(v) => v
+    Err(_) => return false
+  }
+  let adds = station_rig::RigAdds::new(station_rig::RigAddsDeps::{
+    lock_for: fn(_w : String) -> Option[(lock::LockState, Option[String])] { Some((ls, word)) },
+    person_chain: fn(genesis : String) -> Option[Array[form::Json]] { store.person_chain_by_genesis(genesis) },
+    now_secs: fn() -> Int64 { secs },
+    on_changed: fn() -> Unit {},
+    crypto: station_rig::default_rig_crypto(),
+    get_persisted: Some(fn(_w : String, _r : String) -> Result[Option[form::Json], String] { Ok(Some(parsed)) }),
+    put_persisted: None,
+  })
+  let holds = adds.holds(ws, rig_id, rig_owner, lock_override=Some((ls, word)))
+  match key {
+    Some(k) => {
+      let (from, until) = rig_device_window(rig_device_exps(ls), now)
+      ignore(store.rig_hold_cache.put(k, (from, until, holds)))
+    }
+    None => ()
+  }
+  holds
+}

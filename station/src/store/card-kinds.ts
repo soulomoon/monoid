@@ -90,4 +90,5 @@ export const ASKER_BEFORE = `SELECT author FROM entries INDEXED BY entries_peopl
 export const WAITS_ON_JOB = "SELECT 1 AS x FROM jobs INDEXED BY jobs_state WHERE state = 'running' AND session_key = ?1 AND watch = 0 LIMIT 1";
 export const WAITS_ON_LED = `SELECT 1 AS x FROM opened_chats o LEFT JOIN sessions c ON o.child_station = '' AND c.key = o.child
   WHERE o.parent_station = '' AND o.parent = ?1 AND o.led = 1 AND c.archived_at IS NULL
+  AND (o.child_station <> '' OR c.key IS NOT NULL)
   AND (o.state IS NULL OR o.state NOT IN ('all_done', 'stopped')) LIMIT 1`;

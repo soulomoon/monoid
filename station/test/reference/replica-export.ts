@@ -23,10 +23,13 @@ import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opend
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { zstdCompressSync } from "node:zlib";
+import { within } from "../../src/ops/paths.ts";
+import { sessionRoomOfPath } from "../../src/replica/carry-paths.ts";
+import { sessionUploadsDir } from "../../src/sessions/uploads-dir.ts";
 import { runtimeKind } from "../../src/agents/runtime.ts";
 import { type Places, type Passed, type Told, nothingTold } from "../../src/replica/export.ts";
 import { MANIFEST_GC_GRACE_MS, encodeTranscriptManifest } from "../../src/replica/manifest.ts";
-import { type Head, type Rec, type Row, BATCH, BATCH_BYTES, Folded, TABLES, VERSION, attachedPaths, batchName, batchSpan, decodeBatch, encodeBatch, genName, keyOf, runsOf } from "./replica-format.ts";
+import { type Head, type Rec, type Row, BATCH, BATCH_BYTES, Folded, TABLES, VERSION, attachedPaths, batchName, batchSpan, decodeBatch, encodeBatch, genMade, genName, keyOf, runsOf } from "./replica-format.ts";
 import { type Look, type Looking, storage, transcriptSourcesLooking } from "./transcript-paths.ts";
 export * from "../../src/replica/export.ts";
 
@@ -35,6 +38,8 @@ export const TRANSCRIPT_PASS_FILES = 512;
 export const TRANSCRIPT_PASS_BYTES = 32 * 1024 * 1024;
 export const TRANSCRIPT_PASS_DELETES = 2000;
 export const CHUNK_GC_GRACE_MS = 10 * 60_000;
+/** How long export.db's connection waits for its lock: longer than the process before holds it at a handover (copies.ts `#close`'s 10 s budget + runner.ts `closeGraceMs` 2 s). */
+export const EXPORT_STATE_WAIT_MS = 15_000;
 
 const ONE_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9_.@+-]*$/;
 
@@ -110,6 +115,32 @@ export const ownDir = (replica: string) => join(replica, "own");
 export const genDir = (root: string, ws: string, gen: string) => join(root, ws, gen);
 export const headFile = (dir: string) => join(dir, "head.json");
 
+/// Fsync `path`'s parent directory on Unix so a preceding rename survives power loss (Btrfs/XFS/ext4).
+function syncParentDir(path: string): void {
+  if (process.platform === "win32") return;
+  let dfd: number | null = null;
+  try {
+    dfd = openSync(dirname(path), "r"); // sync: in the export's own thread (worker.ts)
+    fsyncSync(dfd); // sync: in the export's own thread (worker.ts)
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException)?.code;
+    if (
+      code !== "EINVAL" &&
+      code !== "EROFS" &&
+      code !== "EBADF" &&
+      code !== "ENOTSUP" &&
+      code !== "EOPNOTSUPP" &&
+      code !== "ENOSYS" &&
+      code !== "EPERM" &&
+      code !== "EACCES"
+    ) {
+      throw e;
+    }
+  } finally {
+    if (dfd !== null) closeSync(dfd); // sync: in the export's own thread (worker.ts)
+  }
+}
+
 /// Written beside and renamed into place, synced unless `sync === false`: a reader sees it whole or not at all.
 export function writeWhole(path: string, bytes: Uint8Array | string, sync = true): void {
   mkdirSync(dirname(path), { recursive: true }); // sync: in the export's own thread (worker.ts)
@@ -122,6 +153,7 @@ export function writeWhole(path: string, bytes: Uint8Array | string, sync = true
     closeSync(fd); // sync: in the export's own thread (worker.ts)
   }
   renameSync(tmp, path); // sync: in the export's own thread (worker.ts)
+  if (sync) syncParentDir(path);
 }
 
 export function readHead(dir: string): Head | null {
@@ -232,6 +264,17 @@ export function readHeadChecked(
     if (h.to === committed.to && (batchNames.length !== committed.batches.length || batchNames.some((b, i) => b !== committed.batches[i]))) {
       throw new Error(`mismatched ${path} for generation ${gen ?? ""}`);
     }
+    let onDisk: string[] | null = null;
+    try {
+      onDisk = readdirSync(logDir);
+    } catch (re) {
+      if (!isMissingError(re)) throw new Error(`cannot read ${logDir}`);
+    }
+    if (onDisk === null) return { kind: "rebuildLegacy" };
+    const diskBatches = new Set(onDisk);
+    for (const b of batchNames) {
+      if (!diskBatches.has(b)) return { kind: "rebuildLegacy" };
+    }
     return { kind: "use", head: parsed as Head, needSaveState: false };
   }
   const named = new Set(batchNames);
@@ -265,6 +308,7 @@ CREATE TABLE IF NOT EXISTS threads (ws TEXT NOT NULL, thread INTEGER NOT NULL, P
 CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS files_hash ON files (hash);
 CREATE TABLE IF NOT EXISTS sent (ws TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (ws, path)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS replaying (ws TEXT NOT NULL, thread INTEGER NOT NULL, PRIMARY KEY (ws, thread)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS entering (ws TEXT NOT NULL, thread INTEGER NOT NULL, tbl TEXT NOT NULL, after INTEGER NOT NULL, upto INTEGER NOT NULL, PRIMARY KEY (ws, thread, tbl)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS transcript_files (ws TEXT NOT NULL, path TEXT NOT NULL, room TEXT, size INTEGER NOT NULL, mtime INTEGER NOT NULL, mode INTEGER NOT NULL, chunks_json TEXT NOT NULL, PRIMARY KEY (ws, path)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS transcript_chunks (plain_hash TEXT PRIMARY KEY, chunk_hash TEXT NOT NULL, comp_size INTEGER NOT NULL) WITHOUT ROWID;
@@ -280,6 +324,7 @@ export const READS = {
   letters: "SELECT rowid AS _rowid, * FROM letters WHERE rowid > ? ORDER BY rowid LIMIT ?",
   turns: "SELECT rowid AS _rowid, * FROM turns WHERE rowid > ? ORDER BY rowid LIMIT ?",
   ended: "SELECT rowid AS _rowid, * FROM turns INDEXED BY turns_ended WHERE ended_at > ?1 OR (ended_at = ?1 AND rowid > ?2) ORDER BY ended_at, rowid LIMIT ?3",
+  attachmentSessions: "SELECT s.key, s.workspace FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ? AND s.cloud_evicted_at IS NULL",
   threadWs: "SELECT s.ws AS ws FROM thread_sessions ts JOIN sessions s ON s.key = ts.session WHERE ts.thread = ?",
   sessionWs: "SELECT ws FROM sessions WHERE key = ?",
   session: "SELECT * FROM sessions WHERE key = ?",
@@ -416,13 +461,18 @@ export class Exporter {
     this.#o = o;
     this.#db = o.open ? o.open(o.db) : new DatabaseSync(o.db, { readOnly: true, timeout: 5000 });
     mkdirSync(o.replica, { recursive: true }); // sync: in the export's own thread (worker.ts)
-    this.#state = new DatabaseSync(join(o.replica, "export.db"), { timeout: 5000 });
+    this.#state = new DatabaseSync(join(o.replica, "export.db"), { timeout: EXPORT_STATE_WAIT_MS });
     this.#state.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;");
     this.#state.exec(STATE);
     // A database rolled back under its exporter (a backup put back): what it says now was never exported as it is.
     const at = this.#meta("entries");
     const max = num((this.#q(READS.maxEntry).get() as Row | undefined)?.m);
     if (at !== null && Number(at) > max) this.#forget();
+  }
+
+  /** The busy timeout of the export.db connection, as SQLite says it. */
+  stateBusyTimeoutMs(): number {
+    return Number((this.#state.prepare("PRAGMA busy_timeout").get() as { timeout: number }).timeout);
   }
 
   close(): void {
@@ -447,7 +497,7 @@ export class Exporter {
 
   /// Everything exported is forgotten: the next pass writes it all again, in new generations.
   #forget(): void {
-    this.#state.exec("DELETE FROM meta WHERE k <> 'after'; DELETE FROM digests; DELETE FROM threads; DELETE FROM sent; DELETE FROM entering; DELETE FROM transcript_files; DELETE FROM transcript_chunk_gc;");
+    this.#state.exec("DELETE FROM meta WHERE k <> 'after'; DELETE FROM digests; DELETE FROM threads; DELETE FROM sent; DELETE FROM entering; DELETE FROM replaying; DELETE FROM transcript_files; DELETE FROM transcript_chunk_gc;");
     this.#known = false;
     this.#transcriptsPending = false;
     this.#forgetSweep();
@@ -494,7 +544,10 @@ export class Exporter {
   #genOf(ws: string): string {
     const known = this.#meta(`gen:${ws}`);
     if (known !== null && existsSync(genDir(this.#root(), ws, known))) return known; // sync: in the export's own thread (worker.ts)
-    const gen = genName(Math.max(this.#o.now(), Number(this.#meta("after") ?? 0) + 1), randomBytes(4).toString("hex"));
+    const after = Number(this.#meta("after") ?? 0);
+    const knownMade = known !== null ? genMade(known) : 0;
+    const floor = Math.max(Number.isFinite(after) ? after : 0, Number.isFinite(knownMade) ? knownMade : 0);
+    const gen = genName(Math.max(this.#o.now(), floor + 1), randomBytes(4).toString("hex"));
     this.#setMeta(`gen:${ws}`, gen);
     this.#state.prepare("DELETE FROM meta WHERE k = ?").run(`head_state:${ws}`);
     // (what was written of this workspace before belongs to another generation)
@@ -502,6 +555,7 @@ export class Exporter {
     this.#state.prepare("DELETE FROM threads WHERE ws = ?").run(ws);
     this.#state.prepare("DELETE FROM sent WHERE ws = ?").run(ws);
     this.#state.prepare("DELETE FROM entering WHERE ws = ?").run(ws);
+    this.#state.prepare("DELETE FROM replaying WHERE ws = ?").run(ws);
     const dropped = Number(this.#state.prepare("DELETE FROM transcript_files WHERE ws = ?").run(ws).changes);
     this.#tfCache.delete(ws);
     this.#manifestCache.delete(ws);
@@ -559,7 +613,7 @@ export class Exporter {
   }
 
   #hasWsProgress(ws: string): boolean {
-    for (const t of ["digests", "threads", "sent", "entering", "transcript_files"]) {
+    for (const t of ["digests", "threads", "sent", "entering", "replaying", "transcript_files"]) {
       if (this.#state.prepare(`SELECT 1 FROM ${t} WHERE ws = ? LIMIT 1`).get(ws) !== undefined) return true;
     }
     return false;
@@ -619,7 +673,14 @@ export class Exporter {
     }
     if (rebuildLegacy) {
       const oldAfter = Number(this.#meta("after") ?? 0);
-      const nextAfter = Math.max(Number.isFinite(oldAfter) ? oldAfter : 0, this.#o.now());
+      let nextAfter = Math.max(Number.isFinite(oldAfter) ? oldAfter : 0, this.#o.now());
+      for (const ws of names.keys()) {
+        const g = this.#meta(`gen:${ws}`);
+        if (g !== null) {
+          const gm = genMade(g);
+          if (Number.isFinite(gm) && gm > nextAfter) nextAfter = gm;
+        }
+      }
       this.#forget();
       this.#setMeta("after", String(nextAfter));
       outs.clear();
@@ -641,7 +702,7 @@ export class Exporter {
       const line = Buffer.from(JSON.stringify(rec) + "\n", "utf8");
       out.lines.push(line);
       out.bytes += line.length;
-      if ("gone" in rec) out.gone = true;
+      if ("gone" in rec || "tr_del" in rec) out.gone = true;
       if ("file" in rec) out.files[rec.file] = rec.size;
     };
     /// Whether this pass has as much as a batch holds, or read as much as a pass reads: the rest is the next pass's.
@@ -651,21 +712,56 @@ export class Exporter {
     const dropDigest = this.#state.prepare("DELETE FROM digests WHERE ws = ? AND k = ?");
     const hasThread = this.#state.prepare("SELECT 1 FROM threads WHERE ws = ? AND thread = ?");
     const addThread = this.#state.prepare("INSERT OR IGNORE INTO threads (ws, thread) VALUES (?, ?)");
-    const dropThread = this.#state.prepare("DELETE FROM threads WHERE ws = ? AND thread = ?");
+    const dropThread = (ws: string, thread: number) => {
+      for (const table of ["threads", "entering", "replaying"]) this.#state.prepare(`DELETE FROM ${table} WHERE ws = ? AND thread = ?`).run(ws, thread);
+    };
     this.#read = 0;
     const all = (sql: string, ...args: (string | number | null)[]) => {
       const rows = this.#q(sql).all(...args) as Row[];
       this.#read += rows.length;
       return rows;
     };
-    /// A row of a table that changes in place, written where it differs from what was written of it.
-    const changed = (ws: string, table: string, row: Row) => {
+    const replaying = new Set<string>();
+    const replayKey = (ws: string, thread: number) => `${ws}\0${thread}`;
+    for (const r of this.#state.prepare("SELECT ws, thread FROM replaying").all() as { ws: string; thread: number }[]) replaying.add(replayKey(r.ws, r.thread));
+    const replay = (ws: string, thread: number) => {
+      replaying.add(replayKey(ws, thread));
+      this.#state.prepare("INSERT OR IGNORE INTO replaying (ws, thread) VALUES (?, ?)").run(ws, thread);
+      for (const table of ["entries", "letters"] as const) {
+        if (cursor[table] > 0) this.#state.prepare("INSERT OR REPLACE INTO entering (ws, thread, tbl, after, upto) VALUES (?, ?, ?, 0, ?)").run(ws, thread, table, cursor[table]);
+      }
+    };
+    // (each row said once a pass, however often it is asked to be said again)
+    const emittedThisPass = new Set<string>();
+    /// A row of a table that changes in place, written where it differs from what was written of it; with `republish`,
+    /// said again where it does not (a thread entered again: its retirement removed its rows from the copy).
+    const changed = (ws: string, table: string, row: Row, republish = false) => {
       const clean = strip(row);
       const k = `${table}|${keyOf(table, clean)}`;
-      const d = digest(clean);
-      if ((getDigest.get(ws, k) as { d: string } | undefined)?.d === d) return;
+      const emitted = `${ws}\0${k}`;
+      const again = () => {
+        if (republish && !emittedThisPass.has(emitted)) {
+          say(ws, { r: table, row: clean });
+          emittedThisPass.add(emitted);
+        }
+      };
+      const hash = digest(clean);
+      const tracked = table === "threads" || table === "sessions";
+      const cold = typeof clean.cloud_evicted_at === "number";
+      const d = tracked ? (cold ? "cold:" : "live:") + hash : hash;
+      const old = (getDigest.get(ws, k) as { d: string } | undefined)?.d;
+      if (old === d) return again();
       putDigest.run(ws, k, d);
+      if (tracked && old !== undefined) {
+        if (!cold && old === hash) return again();
+        if (cold && !old.startsWith("cold:")) outs.get(ws)!.gone = true;
+        else if (!cold && !old.startsWith("live:")) {
+          if (table === "threads") replay(ws, num(clean.id));
+          else for (const link of all(READS.sessionThreads, String(clean.key))) replay(ws, num(link.thread));
+        }
+      }
       say(ws, { r: table, row: clean });
+      emittedThisPass.add(emitted);
     };
     // The workspaces a thread is in (those of its sessions; one with none is the home one's), as of this pass.
     const threadWs = new Map<number, string[]>();
@@ -680,8 +776,24 @@ export class Exporter {
       return ws;
     };
     const filesSaid = new Map<string, Set<string>>();
+    const resend = new Set<string>();
+    const roots = new Map<number, string[]>();
     const attached = (ws: string, row: Row) => {
+      const thread = num(row.thread);
+      const again = replaying.size > 0 && replaying.has(replayKey(ws, thread));
+      if (again) outs.get(ws)!.gone = true;
       for (const path of attachedPaths(row)) {
+        if (again) {
+          if (!roots.has(thread)) {
+            const data = this.#o.dataDir;
+            const sessions = this.#q(READS.attachmentSessions).all(thread) as { key: string; workspace: string }[];
+            roots.set(thread, sessions.filter((s) => s.workspace).flatMap((s) => [
+              sessionRoomOfPath(data, s.workspace) ?? s.workspace, sessionUploadsDir(data, s.key, s.workspace),
+            ]));
+          }
+          if (!roots.get(thread)!.some((root) => within(path, root))) continue;
+          resend.add(`${ws}\0${path}`);
+        }
         let s = filesSaid.get(ws);
         if (s === undefined) filesSaid.set(ws, (s = new Set()));
         s.add(path);
@@ -690,6 +802,11 @@ export class Exporter {
     // What of a thread a workspace is told of all at once, as the thread is first of it (a chat whose session came
     // into it, or every chat of a generation begun): its rows as they are, and its logs up to where this pass began.
     const cursor = { entries: Number(this.#meta("entries")), letters: Number(this.#meta("letters")) };
+    for (const { tails } of told.removedSessions) {
+      if (!tails) continue;
+      cursor.entries = Math.min(cursor.entries, tails.entries);
+      cursor.letters = Math.min(cursor.letters, tails.letters);
+    }
     // A session's own rows, but for its threads (which `sessionRows` enters).
     const sessionOwn = (ws: string, key: string) => {
       for (const r of all(READS.sessionRuns, key)) changed(ws, "runtime_sessions", r);
@@ -697,11 +814,24 @@ export class Exporter {
       for (const r of all(READS.sessionOpened, key)) changed(ws, "opened_chats", r);
       for (const r of all(marksOf("pins", "session"), key)) changed(ws, "pins", r);
     };
-    const threadRows = (ws: string, thread: number) => {
+    const threadRows = (ws: string, thread: number, republish: boolean) => {
       const t = all(READS.thread, thread)[0];
-      if (t !== undefined) changed(ws, "threads", t);
-      for (const r of all(READS.threadSessions, thread)) {
-        changed(ws, "thread_sessions", r);
+      if (t !== undefined) changed(ws, "threads", t, republish);
+      const members = all(READS.threadSessions, thread);
+      if (members.length) {
+        const prefix = "thread_sessions|[" + thread + ",";
+        const keys = new Set(members.map((r) => "thread_sessions|" + keyOf("thread_sessions", r)));
+        let left = false;
+        for (const { k } of this.#state.prepare("SELECT k FROM digests WHERE ws = ? AND k >= ? AND k < ?").all(ws, prefix, prefix + "￿") as { k: string }[]) {
+          if (!keys.has(k)) {
+            dropDigest.run(ws, k);
+            left = true;
+          }
+        }
+        if (left) replay(ws, thread);
+      }
+      for (const r of members) {
+        changed(ws, "thread_sessions", r, republish);
         // Its session too: a chat whose entries come before the session is told of (a pass between its commit and
         // the told note) is otherwise copied without its `sessions` row.
         const key = typeof r.session === "string" ? r.session : "";
@@ -711,17 +841,17 @@ export class Exporter {
           sessionOwn(ws, key);
         }
       }
-      for (const r of all(READS.threadCards, thread)) changed(ws, "closed_cards", r);
+      for (const r of all(READS.threadCards, thread)) changed(ws, "closed_cards", r, republish);
       if (this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entry_proposals'").get() !== undefined) {
-        for (const r of all(READS.threadEntryProposals, thread)) changed(ws, "entry_proposals", r);
+        for (const r of all(READS.threadEntryProposals, thread)) changed(ws, "entry_proposals", r, republish);
       }
       if (this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proposal_outcomes'").get() !== undefined) {
-        for (const r of all(READS.threadProposals, thread)) changed(ws, "proposal_outcomes", r);
+        for (const r of all(READS.threadProposals, thread)) changed(ws, "proposal_outcomes", r, republish);
       }
       if (this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'deferred_files'").get() !== undefined) {
-        for (const r of all(READS.threadDeferredFiles, thread)) changed(ws, "deferred_files", r);
+        for (const r of all(READS.threadDeferredFiles, thread)) changed(ws, "deferred_files", r, republish);
       }
-      for (const table of THREAD_MARKS) for (const r of all(marksOf(table, "thread"), thread)) changed(ws, table, r);
+      for (const table of THREAD_MARKS) for (const r of all(marksOf(table, "thread"), thread)) changed(ws, table, r, republish);
     };
     // (its logs up to there a page at a time, in this pass and those after it, as a batch has room: `entering`)
     const entering = this.#state.prepare("INSERT OR IGNORE INTO entering (ws, thread, tbl, after, upto) VALUES (?, ?, ?, 0, ?)");
@@ -729,7 +859,8 @@ export class Exporter {
       for (const ws of wsOfThread(thread)) {
         if (hasThread.get(ws, thread) !== undefined) continue;
         addThread.run(ws, thread);
-        threadRows(ws, thread);
+        // (a previous retirement removed these rows, even if their digests still match)
+        threadRows(ws, thread, true);
         if (cursor.entries > 0) entering.run(ws, thread, "entries", cursor.entries);
         if (cursor.letters > 0) entering.run(ws, thread, "letters", cursor.letters);
       }
@@ -794,7 +925,7 @@ export class Exporter {
         for (const w of ws === null || ws === undefined ? [...outs.keys()] : [wsOfSession(ws)]) {
           if (hasThread.get(w, id) === undefined) continue;
           say(w, { gone: "thread", id });
-          dropThread.run(w, id);
+          dropThread(w, id);
         }
       }
       // The small tables whole, once a run: what changed while no exporter ran, and what went.
@@ -803,6 +934,12 @@ export class Exporter {
         const hasProposalOutcomes = this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'proposal_outcomes'").get() !== undefined;
         const hasDeferredFiles = this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'deferred_files'").get() !== undefined;
         const seen = new Map<string, Set<string>>();
+        // A thread new to a workspace is entered where the scan meets it, its rows said again as the scan reaches each
+        // of its tables, not asked again one by one. With turns read before, its sessions' last turns are sent after.
+        const turnsCursor = Number(this.#meta("turns") ?? 0);
+        const enteredInScan = new Set<string>();
+        const enteredSessions = new Map<string, [string, string]>();
+        const sessionWsOf = new Map<string, string>();
         for (const table of SMALL) {
           if ((table === "entry_proposals" && !hasEntryProposals) || (table === "proposal_outcomes" && !hasProposalOutcomes) || (table === "deferred_files" && !hasDeferredFiles)) continue;
           for (let after = 0; ; ) {
@@ -814,13 +951,23 @@ export class Exporter {
                 if (xs === undefined) runRows.set(r.session_key, (xs = []));
                 xs.push(r);
               }
-              const wss = table === "sessions" || table === "runtime_sessions" || table === "pins" || table === "opened_chats"
-                ? this.#sessionWs(table, r, wsOfSession)
-                : wsOfThread(num(table === "threads" ? r.id : r.thread));
+              const bySession = table === "sessions" || table === "runtime_sessions" || table === "pins" || table === "opened_chats";
+              const thread = bySession ? 0 : num(table === "threads" ? r.id : r.thread);
+              const wss = bySession ? this.#sessionWs(table, r, wsOfSession) : wsOfThread(thread);
+              if (table === "sessions" && typeof r.key === "string") sessionWsOf.set(r.key, wsOfSession(r.ws));
               for (const ws of wss) {
                 if (!outs.has(ws)) continue;
-                if (table === "threads") enter(num(r.id));
-                changed(ws, table, r);
+                if (table === "threads" && hasThread.get(ws, thread) === undefined) {
+                  addThread.run(ws, thread);
+                  enteredInScan.add(`${ws}\0${thread}`);
+                  if (cursor.entries > 0) entering.run(ws, thread, "entries", cursor.entries);
+                  if (cursor.letters > 0) entering.run(ws, thread, "letters", cursor.letters);
+                }
+                const republish = !bySession && enteredInScan.has(`${ws}\0${thread}`);
+                if (republish && table === "thread_sessions" && turnsCursor > 0 && typeof r.session === "string" && sessionWsOf.get(r.session) === ws) {
+                  enteredSessions.set(`${ws}\0${r.session}`, [ws, r.session]);
+                }
+                changed(ws, table, r, republish);
                 let s = seen.get(ws);
                 if (s === undefined) seen.set(ws, (s = new Set()));
                 s.add(`${table}|${keyOf(table, strip(r))}`);
@@ -830,7 +977,8 @@ export class Exporter {
             after = num(rows[rows.length - 1]!._rowid);
           }
         }
-        // What was written of before and is not there now: gone.
+        for (const [ws, key] of enteredSessions.values()) for (const r of all(READS.sessionTurns, key)) changed(ws, "turns", r);
+        // What was written of before and is not there now: gone (a member gone from a thread entered here too).
         for (const ws of outs.keys()) {
           const s = seen.get(ws) ?? new Set();
           for (const { k } of this.#state.prepare("SELECT k FROM digests WHERE ws = ?").all(ws) as { k: string }[]) {
@@ -842,8 +990,9 @@ export class Exporter {
             if (table === "sessions") say(ws, { gone: "session", key: String(key[0]) });
             else if (table === "threads") {
               say(ws, { gone: "thread", id: num(key[0]) });
-              dropThread.run(ws, num(key[0]));
+              dropThread(ws, num(key[0]));
             } else {
+              if (table === "thread_sessions" && s.has("threads|[" + num(key[0]) + "]")) replay(ws, num(key[0]));
               const named: Row = {};
               keyColumns(table).forEach((c, i) => (named[c] = key[i] ?? null));
               say(ws, { del: table, key: named });
@@ -857,7 +1006,7 @@ export class Exporter {
       for (const key of told.sessions) sessionRows(key);
       for (const thread of told.threads) {
         enter(thread);
-        for (const ws of wsOfThread(thread)) threadRows(ws, thread);
+        for (const ws of wsOfThread(thread)) threadRows(ws, thread, false);
       }
       for (const { table, key } of told.marks) {
         const cols = keyColumns(table);
@@ -897,6 +1046,7 @@ export class Exporter {
         }
         this.#setMeta(table, String(at));
       }
+      if (!more && replaying.size > 0) this.#state.exec("DELETE FROM replaying");
       for (const [k, sql] of [["turns", READS.turns], ["ended", READS.ended]] as const) {
         let at: [number, number] = k === "turns" ? [Number(this.#meta("turns")), 0] : (JSON.parse(this.#meta("ended")!) as [number, number]);
         for (;;) {
@@ -917,12 +1067,13 @@ export class Exporter {
     } finally {
       this.#db.exec("COMMIT");
     }
-    // The files the rows name, each once in a generation: by the hash of what it holds.
+    // A fold can drop a file that this generation sent before the chat left.
     for (const [ws, paths] of filesSaid) {
       const sent = this.#state.prepare("SELECT 1 FROM sent WHERE ws = ? AND path = ?");
       for (const path of paths) {
-        if (sent.get(ws, path) !== undefined) continue;
-        const f = this.#hashed(path);
+        const again = resend.has(`${ws}\0${path}`);
+        if (!again && sent.get(ws, path) !== undefined) continue;
+        const f = this.#hashed(path, again);
         if (f === null) continue;
         this.#state.prepare("INSERT OR IGNORE INTO sent (ws, path) VALUES (?, ?)").run(ws, path);
         say(ws, { file: f.hash, size: f.size, path });
@@ -1011,7 +1162,7 @@ export class Exporter {
   }
 
   /// The hash and size of the file at `path`, read once while it is as it was; null where it is not there.
-  #hashed(path: string): { hash: string; size: number } | null {
+  #hashed(path: string, again: boolean): { hash: string; size: number } | null {
     let st;
     try {
       st = statSync(path, { bigint: true }); // sync: in the export's own thread (worker.ts)
@@ -1022,7 +1173,7 @@ export class Exporter {
     const known = this.#state.prepare("SELECT size, mtime, hash FROM files WHERE path = ?").get(path) as { size: number; mtime: number; hash: string } | undefined;
     const size = Number(st.size);
     const mtime = Number(st.mtimeNs / 1_000_000n);
-    if (known !== undefined && known.size === size && known.mtime === mtime) return { hash: known.hash, size: known.size };
+    if (!again && known !== undefined && known.size === size && known.mtime === mtime) return { hash: known.hash, size: known.size };
     const h = createHash("sha256");
     const fd = openSync(path, "r"); // sync: in the export's own thread (worker.ts)
     try {
@@ -1536,17 +1687,19 @@ export class Exporter {
               break;
             }
             const plain = buf.subarray(0, n);
+            const alreadyZst = path.endsWith(".zst");
             const plainHash = createHash("sha256").update(plain).digest("hex");
-            const known = this.#state.prepare("SELECT chunk_hash FROM transcript_chunks WHERE plain_hash = ?").get(plainHash) as { chunk_hash: string } | undefined;
+            const cacheKey = alreadyZst ? `raw:${plainHash}` : plainHash;
+            const known = this.#state.prepare("SELECT chunk_hash FROM transcript_chunks WHERE plain_hash = ?").get(cacheKey) as { chunk_hash: string } | undefined;
             let ch: string;
             if (known !== undefined && existsSync(join(chunksDir, known.chunk_hash))) { // sync: in the export's own thread (worker.ts)
               ch = known.chunk_hash;
             } else {
-              const zst = zstdCompressSync(plain); // sync: in the export's own thread (worker.ts)
-              ch = createHash("sha256").update(zst).digest("hex");
+              const stored = alreadyZst ? Buffer.from(plain) : zstdCompressSync(plain); // sync: in the export's own thread (worker.ts)
+              ch = alreadyZst ? plainHash : createHash("sha256").update(stored).digest("hex");
               const chunkPath = join(chunksDir, ch);
-              if (!existsSync(chunkPath)) writeWhole(chunkPath, zst, false); // sync: in the export's own thread (worker.ts)
-              this.#state.prepare("INSERT OR REPLACE INTO transcript_chunks (plain_hash, chunk_hash, comp_size) VALUES (?, ?, ?)").run(plainHash, ch, zst.length);
+              if (!existsSync(chunkPath)) writeWhole(chunkPath, stored, false); // sync: in the export's own thread (worker.ts)
+              this.#state.prepare("INSERT OR REPLACE INTO transcript_chunks (plain_hash, chunk_hash, comp_size) VALUES (?, ?, ?)").run(cacheKey, ch, stored.length);
             }
             chunks.push(ch);
             offset += n;
@@ -1565,7 +1718,7 @@ export class Exporter {
         this.#state.prepare("INSERT OR REPLACE INTO transcript_files (ws, path, room, size, mtime, mode, chunks_json) VALUES (?, ?, ?, ?, ?, ?, ?)").run(ws, path, room, size, mtime, mode, JSON.stringify(chunks));
         this.#tfCache.delete(ws);
         this.#manifestCache.delete(ws);
-        say(ws, { tr: path, room, size, mtime, mode, chunks });
+        say(ws, path.endsWith(".zst") ? { tr: path, room, size, mtime, mode, chunks, raw: true } : { tr: path, room, size, mtime, mode, chunks });
         doneFiles++;
         doneBytes += readBytes;
       }

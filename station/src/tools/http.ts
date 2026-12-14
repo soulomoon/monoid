@@ -12,7 +12,7 @@ import { log } from "../ops/log.ts";
 import { ownPorts } from "../ops/own.ts";
 import { platform } from "../platform/index.ts";
 import type { Tunnels } from "../mesh/peer-forward.ts";
-import type { McpEndpoint } from "./mcp.ts";
+import type { McpEndpoint, McpScope } from "./mcp.ts";
 import type { DoorRoute } from "../parts.ts";
 import { wall } from "../ops/fibers.ts";
 
@@ -51,7 +51,63 @@ export type PeerRoute = Tunnels & {
 };
 
 /// Where programs reach the other stations' web services (`STILLFAIL_PEER_HTTP`), from the door's MCP URL.
-export const peerHttpBase = (mcpUrl: string) => mcpUrl.replace(/\/mcp$/, "/peer");
+export const peerHttpBase = (mcpUrl: string) => mcpUrl.replace(/\/mcp(?:\/core)?$/, "/peer");
+
+/// The scope `X-Stillfail-Mcp-Scope` names (acp.ts `MCP_SCOPE_HEADER`): `core`, or `x:<encoded server>` as `/mcp/x/`
+/// takes it; null for any other value, never read as all of them.
+function headerScope(value: string): McpScope | null {
+  if (value === "core") return { kind: "core" };
+  if (!value.startsWith("x:")) return null;
+  const raw = value.slice(2);
+  // (`encodeURIComponent` leaves no `,`: one is two headers Node joined)
+  if (!raw || raw.includes("/") || raw.includes(",")) return null;
+  try {
+    const server = decodeURIComponent(raw);
+    return server && !server.includes("/") ? { kind: "server", server } : null;
+  } catch {
+    return null;
+  }
+}
+
+const sameScope = (a: McpScope, b: McpScope) => a.kind === b.kind && (a.kind !== "server" || (b.kind === "server" && a.server === b.server));
+
+/// Parses `/mcp`, `/mcp/core`, or `/mcp/x/<server>` into an `McpScope`; `null` for any other path. A process that
+/// reaches the station over `unix://` always asks `/mcp`, so it names its mount in `X-Stillfail-Mcp-Scope` (`header`):
+/// one it does not name stays `/mcp`'s whole list; one it names wrong, or one a scoped path contradicts, is `"bad"`
+/// (answered 400), never the whole list.
+export function parseMcpScope(path: string, header?: string | string[]): McpScope | "bad" | null {
+  let scope: McpScope | null;
+  if (path === "/mcp") scope = { kind: "all" };
+  else if (path === "/mcp/core") scope = { kind: "core" };
+  else if (!path.startsWith("/mcp/x/")) return null;
+  else {
+    const raw = path.slice("/mcp/x/".length);
+    if (!raw || raw.includes("/")) return null;
+    try {
+      const server = decodeURIComponent(raw);
+      scope = server && !server.includes("/") ? { kind: "server", server } : null;
+    } catch {
+      scope = null;
+    }
+    if (scope === null) return null;
+  }
+  if (header === undefined) return scope;
+  const named = typeof header === "string" ? headerScope(header) : null;
+  if (named === null) return "bad";
+  if (scope.kind === "all") return named;
+  return sameScope(scope, named) ? scope : "bad";
+}
+
+/// Each `X-Stillfail-Mcp-Scope` a request carries, as sent: Node joins repeated ones with `, ` in `headers`, which could
+/// read as one server's name; two are refused as Pion's door refuses them.
+function scopeHeaderOf(req: IncomingMessage): string | string[] | undefined {
+  const values: string[] = [];
+  for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) if (req.rawHeaders[i]!.toLowerCase() === "x-stillfail-mcp-scope") values.push(req.rawHeaders[i + 1]!);
+  return values.length === 0 ? undefined : values.length === 1 ? values[0] : values;
+}
+
+/// What a request naming a scope wrong is answered.
+const BAD_SCOPE = { error: "X-Stillfail-Mcp-Scope must be core or x:<server>, and agree with the path" };
 /// Where the station serves `/mcp` on a private `0o600` Unix domain socket beside `status.sock` (`<data>/run/mcp.sock`).
 export const mcpSocket = (data: string) => join(data, "run", "mcp.sock");
 /// The `unix://` MCP URL for `mcpSocket(data)`, computed from the station's data directory alone.
@@ -133,6 +189,7 @@ export function openAgentsDoor(
     res: ServerResponse,
     entry: { res: ServerResponse; controller?: AbortController },
     send: (status: number, body: unknown) => void,
+    scope: McpScope,
   ) => {
     const stop = new AbortController();
     entry.controller = stop;
@@ -140,7 +197,7 @@ export function openAgentsDoor(
     res.once("close", disconnected);
     try {
       const body = (await bodyOf(req, Number.MAX_SAFE_INTEGER))!;
-      const reply = await mcp.handle(req.method ?? "GET", req.headers.authorization, body, stop.signal);
+      const reply = await mcp.handle(req.method ?? "GET", req.headers.authorization, body, stop.signal, scope);
       send(reply.status, reply.body);
     } finally {
       res.off("close", disconnected);
@@ -163,8 +220,10 @@ export function openAgentsDoor(
       };
       try {
         const path = new URL(req.url ?? "/", "http://agents").pathname;
-        if (path === "/mcp") {
-          await handleMcp(req, res, entry, send);
+        const mcpScope = parseMcpScope(path, scopeHeaderOf(req));
+        if (mcpScope === "bad") send(400, BAD_SCOPE);
+        else if (mcpScope !== null) {
+          await handleMcp(req, res, entry, send, mcpScope);
         } else if (!res.headersSent && !res.destroyed) {
           res.writeHead(404, { "content-type": "text/plain", ...(closing ? { connection: "close" } : {}) }).end();
         }
@@ -287,10 +346,14 @@ export function openAgentsDoor(
         const body = await bodyOf(req, SCREEN_LIMIT);
         const answer = body === null ? { status: 400, body: { error: "length limit exceeded" } } : await screened(req.headers.authorization, body);
         send(answer.status, answer.body);
-      } else if (path === "/mcp") {
-        await handleMcp(req, res, entry, send);
-      } else if (!res.headersSent && !res.destroyed) {
-        res.writeHead(404, { "content-type": "text/plain", ...(closing ? { connection: "close" } : {}) }).end();
+      } else {
+        const mcpScope = parseMcpScope(path, scopeHeaderOf(req));
+        if (mcpScope === "bad") send(400, BAD_SCOPE);
+        else if (mcpScope !== null) {
+          await handleMcp(req, res, entry, send, mcpScope);
+        } else if (!res.headersSent && !res.destroyed) {
+          res.writeHead(404, { "content-type": "text/plain", ...(closing ? { connection: "close" } : {}) }).end();
+        }
       }
     } catch (error) {
       log.warn("mcp", "a request to the agents' door failed", { error: (error as Error).message });

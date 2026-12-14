@@ -59,6 +59,7 @@ use crate::data::{self, Config};
 use crate::lifecycle::{Lifecycle, Os, Process, Times, UnbiasedClock, detect_system_wake};
 use crate::proxy::Entrance;
 pub use crate::lifecycle::Options;
+use crate::line_buffer::LineBuffer;
 use crate::log;
 
 enum Event {
@@ -738,19 +739,16 @@ fn take_asks(security: &Security, tx: Sender<Event>) -> io::Result<()> {
     std::thread::spawn(move || {
         loop {
             if pipe.connect().is_ok() {
-                let mut pending = Vec::new();
+                let mut pending = LineBuffer::new();
                 let mut buf = [0u8; 1024];
                 while let Ok(got) = pipe.read(&mut buf).and_then(|n| if n == 0 { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(n) }) {
-                    pending.extend_from_slice(&buf[..got]);
-                    while let Some(at) = pending.iter().position(|&b| b == b'\n') {
-                        let line: Vec<u8> = pending.drain(..=at).collect();
-                        match serde_json::from_slice::<Value>(&line).ok().and_then(|v| v["op"].as_str().map(str::to_string)) {
-                            Some(op) => {
-                                let _ = tx.send(Event::Ask(op));
-                            }
-                            None => log::warn(&format!("asked what the launcher does not read: {}", String::from_utf8_lossy(&line).trim())),
+                    pending.push(&buf[..got]);
+                    pending.drain_lines(|line| match serde_json::from_slice::<Value>(line).ok().and_then(|v| v["op"].as_str().map(str::to_string)) {
+                        Some(op) => {
+                            let _ = tx.send(Event::Ask(op));
                         }
-                    }
+                        None => log::warn(&format!("asked what the launcher does not read: {}", String::from_utf8_lossy(line).trim())),
+                    });
                 }
             }
             // The asker gone (or never there): the next one.
@@ -870,30 +868,28 @@ fn exit_code(process: &OwnedHandle) -> Option<i32> {
 /// Lines from Node on the pipe, once it has connected (`connected`: it is already, a Node handed on, `pending` what
 /// was read of a line before); until it closes, or until `stop` (a renew), which gives back what was read of a line
 /// not ended yet.
-fn read_lines(pid: u32, pipe: Pipe, tx: Sender<Event>, stop: Arc<AtomicBool>, connected: bool, mut pending: Vec<u8>) -> Vec<u8> {
+fn read_lines(pid: u32, pipe: Pipe, tx: Sender<Event>, stop: Arc<AtomicBool>, connected: bool, pending: Vec<u8>) -> Vec<u8> {
+    let mut pending = LineBuffer::from_pending(pending);
     if !connected && pipe.connect().is_err() {
-        return pending;
+        return pending.into_inner();
     }
     let mut buf = [0u8; 4096];
     loop {
         if stop.load(Ordering::SeqCst) {
-            return pending;
+            return pending.into_inner();
         }
         let got = match pipe.read(&mut buf) {
-            Ok(0) => return pending,
-            Err(_) => return pending,
+            Ok(0) => return pending.into_inner(),
+            Err(_) => return pending.into_inner(),
             Ok(got) => got,
         };
-        pending.extend_from_slice(&buf[..got]);
-        while let Some(at) = pending.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = pending.drain(..=at).collect();
-            match serde_json::from_slice::<Value>(&line) {
-                Ok(message) => {
-                    let _ = tx.send(Event::Said(pid, message));
-                }
-                Err(_) => log::warn(&format!("an unreadable line from Node: {}", String::from_utf8_lossy(&line).trim())),
+        pending.push(&buf[..got]);
+        pending.drain_lines(|line| match serde_json::from_slice::<Value>(line) {
+            Ok(message) => {
+                let _ = tx.send(Event::Said(pid, message));
             }
-        }
+            Err(_) => log::warn(&format!("an unreadable line from Node: {}", String::from_utf8_lossy(line).trim())),
+        });
     }
 }
 

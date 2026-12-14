@@ -5,6 +5,18 @@
 //! ways and their streams. Which relays, when to add iroh's public ones, who may connect and what is said: the
 //! TypeScript's. And the image codecs of the thumbnails (thumbs.rs).
 
+// On Windows GNU/gnullvm (`zigbuild` for win32-x64 and win32-arm64), `aws-lc-sys`'s `jitterentropy`
+// marks 9 `jent_*` functions `__declspec(dllexport)`, which causes `lld` to disable auto-export and
+// drop `napi_register_module_v1` from `mesh.node`'s PE export table (`ERR_DLOPEN_FAILED`). Emitting
+// an explicit COFF `.drectve` export directive guarantees `napi_register_module_v1` is exported on
+// both x86_64 and aarch64 Windows GNU targets without exporting all internal symbols.
+#[cfg(all(target_os = "windows", target_env = "gnu", not(test)))]
+core::arch::global_asm!(
+    ".pushsection .drectve,\"yn\"",
+    ".ascii \" -export:napi_register_module_v1 \"",
+    ".popsection",
+);
+
 #[path = "../../../../client/shell/src/mesh.rs"]
 mod mesh;
 #[path = "../../../../client/shell/src/screen_dgram.rs"]
@@ -22,7 +34,9 @@ use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use iroh::address_lookup::{AddressLookup, AddressLookupBuilder, AddressLookupBuilderError, EndpointData, Error as AddressLookupError, Item as AddressLookupItem};
-use iroh::endpoint::{Connection as IrohConnection, QuicTransportConfig, RecvStream, SendStream, presets::Minimal};
+use iroh::endpoint::{Connection as IrohConnection, QuicTransportConfig, RecvStream, SendStream};
+#[cfg(test)]
+use iroh::endpoint::presets::Minimal;
 use iroh::{Endpoint as IrohEndpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 use n0_future::boxed::BoxStream;
 use napi::bindgen_prelude::{Buffer, Promise};
@@ -156,6 +170,8 @@ pub struct Endpoint {
     entries: Arc<StdMutex<Vec<(RelayUrl, RelayUrl)>>>,
     /// Relay URLs permitted in DHT/mDNS address lookup responses for `lookup: true` client endpoints.
     lookup_relays: Option<Arc<StdRwLock<BTreeSet<RelayUrl>>>>,
+    /// Whether relays configured on this endpoint enable QUIC address discovery (`true` for stations, `false` for `lookup: true` clients).
+    qad: bool,
 }
 
 /// The connections' transport: the congestion controller named (BBR is opt-in; noq-proto includes fixes for
@@ -288,12 +304,28 @@ pub async fn bind(options: Options) -> napi::Result<Endpoint> {
 }
 
 /// `insecure`: relays whose certificates are not checked (the tests' own, self-signed, on this machine).
-/// A relay's config: its forwarding entrances and, when there is one, the endpoint's relay token.
-fn relay_config(url: &RelayUrl, entries: impl IntoIterator<Item = RelayUrl>, token: Option<&str>) -> iroh::RelayConfig {
-    let config = iroh::RelayConfig::from(url.clone()).with_entries(entries);
+/// A relay's config: its forwarding entrances, QAD setting, and, when there is one, the endpoint's relay token.
+fn relay_config(url: &RelayUrl, entries: impl IntoIterator<Item = RelayUrl>, token: Option<&str>, qad: bool) -> iroh::RelayConfig {
+    let base = if qad {
+        iroh::RelayConfig::from(url.clone())
+    } else {
+        iroh::RelayConfig::new(url.clone(), None)
+    };
+    let config = base.with_entries(entries);
     match token {
         Some(token) => config.with_auth_token(token),
         None => config,
+    }
+}
+
+/// A default public relay's config, stripping QAD on `lookup: true` client endpoints (`qad == false`).
+fn public_relay_config(config: Arc<iroh::RelayConfig>, qad: bool) -> Arc<iroh::RelayConfig> {
+    if qad {
+        config
+    } else {
+        let mut stripped = (*config).clone();
+        stripped.quic = None;
+        Arc::new(stripped)
     }
 }
 
@@ -310,6 +342,7 @@ async fn bind_with(options: Options, #[allow(unused_variables)] insecure: bool) 
         .transpose()?;
     let allow_public = options.allow_public_relays.unwrap_or(false);
     let lookup = options.lookup.unwrap_or(false);
+    let qad = !lookup;
     let lookup_active = lookup && !relays.is_empty();
     let allowlist = build_relay_allowlist(explicit_allowlist, lookup, allow_public, &relays, &entries);
     let lookup_relays = if lookup_active {
@@ -319,14 +352,14 @@ async fn bind_with(options: Options, #[allow(unused_variables)] insecure: bool) 
     };
     let relay_token = options.relay_token.clone().filter(|t| !t.is_empty());
     let relay_map = iroh::RelayMap::from_iter(relays.iter().map(|relay| {
-        relay_config(relay, entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()), relay_token.as_deref())
+        relay_config(relay, entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()), relay_token.as_deref(), qad)
     }));
     let transport = transport(options.congestion.as_deref().unwrap_or("bbr"))?;
     let backup_timing = mesh_transport::backup_timing::backup_timing(options.backup_keep_alive_ms, options.backup_idle_ms).map_err(failed)?;
     let mesh = mesh::Scopes::default();
     // (its mesh scopes' endpoints carry its relay token too, handed on to their own keys)
     mesh.set_relay_token(&key, relay_token.clone()).await;
-    let mut builder = IrohEndpoint::builder(Minimal)
+    let mut builder = mesh_transport::pq_endpoint_builder()
         .add_custom_transport(mesh.hub.clone())
         .path_selector(Arc::new(mesh_transport::selection::Selector::new(mesh.hub.clone())))
         .secret_key(key.clone())
@@ -367,7 +400,7 @@ async fn bind_with(options: Options, #[allow(unused_variables)] insecure: bool) 
             builder = builder.address_lookup(Optional("the DHT", FilteredLookup(None, iroh_mainline_address_lookup::DhtAddressLookup::builder().dht_builder(dht()).secret_key(key))));
         }
     }
-    Ok(Endpoint { inner: builder.bind().await.map_err(failed)?, mesh, keepers: Arc::default(), homes: StdMutex::new(relays.clone()), bound: relays, held: Arc::default(), accepted: Arc::default(), lookup_relays, relay_token: Arc::new(StdMutex::new(relay_token)), entries: Arc::new(StdMutex::new(entries)) })
+    Ok(Endpoint { inner: builder.bind().await.map_err(failed)?, mesh, keepers: Arc::default(), homes: StdMutex::new(relays.clone()), bound: relays, held: Arc::default(), accepted: Arc::default(), lookup_relays, relay_token: Arc::new(StdMutex::new(relay_token)), entries: Arc::new(StdMutex::new(entries)), qad })
 }
 
 #[napi(object)]
@@ -474,7 +507,7 @@ impl Endpoint {
             kept.clone()
         };
         let matching: Vec<RelayUrl> = self.entries.lock().unwrap().iter().filter(|(_, target)| target == &url).map(|(entry, _)| entry.clone()).collect();
-        self.inner.insert_relay(url.clone(), Arc::new(relay_config(&url, matching, token.as_deref()))).await;
+        self.inner.insert_relay(url.clone(), Arc::new(relay_config(&url, matching, token.as_deref(), self.qad))).await;
         self.mesh.set_relay_token(self.inner.secret_key(), token).await;
         // (one it was bound with is home again: iroh's relay transport bound for it takes it back)
         let mut homes = self.homes.lock().unwrap();
@@ -522,7 +555,7 @@ impl Endpoint {
         let public: Vec<Arc<iroh::RelayConfig>> = iroh::defaults::prod::default_relay_map().relays();
         for config in public {
             if on {
-                self.inner.insert_relay(config.url.clone(), config.clone()).await;
+                self.inner.insert_relay(config.url.clone(), public_relay_config(config, self.qad)).await;
             } else {
                 self.inner.remove_relay(&config.url).await;
             }
@@ -1807,6 +1840,68 @@ mod tests {
         assert_eq!(bare.inner.remove_relay(&r1).await.unwrap().auth_token, None);
         assert_eq!(bare.inner.remove_relay(&r3).await.unwrap().auth_token, None);
         bare.close().await;
+    }
+
+    #[test]
+    fn relay_config_and_public_relay_config_respect_qad_flag() {
+        let url = relay_url("https://relay-a.example.test/").unwrap();
+        let without_qad = relay_config(&url, std::iter::empty(), Some("tok"), false);
+        assert!(without_qad.quic.is_none());
+        assert_eq!(without_qad.auth_token.as_deref(), Some("tok"));
+
+        let with_qad = relay_config(&url, std::iter::empty(), Some("tok"), true);
+        assert!(with_qad.quic.is_some());
+        assert_eq!(with_qad.auth_token.as_deref(), Some("tok"));
+
+        let prod: Vec<Arc<iroh::RelayConfig>> = iroh::defaults::prod::default_relay_map().relays();
+        assert!(!prod.is_empty());
+        for config in prod {
+            let kept = public_relay_config(config.clone(), true);
+            assert_eq!(kept.quic, config.quic);
+            let stripped = public_relay_config(config, false);
+            assert!(stripped.quic.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_client_disables_qad_while_station_keeps_qad() {
+        let r1 = relay_url("https://relay-a.example.test/").unwrap();
+        let r2 = relay_url("https://relay-b.example.test/").unwrap();
+        let prod = iroh::defaults::prod::default_relay_map().relays::<Vec<_>>().into_iter().next().unwrap().url.clone();
+        let make_opts = |key: u8, lookup: bool| Options {
+            secret_key: vec![key; 32].into(),
+            alpns: vec![],
+            relay_urls: vec![r1.to_string()],
+            relay_entries: None,
+            relay_allowlist: None,
+            allow_public_relays: None,
+            discovery: Some(false),
+            dht: Some(false),
+            bind_addr: Some("127.0.0.1:0".into()),
+            lookup: Some(lookup),
+            relay_only: Some(true),
+            congestion: None,
+            dscp: None,
+            relay_token: None,
+            backup_keep_alive_ms: None,
+            backup_idle_ms: None,
+        };
+
+        let client = bind_with(make_opts(25, true), true).await.unwrap();
+        assert!(client.inner.remove_relay(&r1).await.unwrap().quic.is_none());
+        client.insert_relay(r2.to_string(), None).await.unwrap();
+        assert!(client.inner.remove_relay(&r2).await.unwrap().quic.is_none());
+        client.public_relays(true).await;
+        assert!(client.inner.remove_relay(&prod).await.unwrap().quic.is_none());
+        client.close().await;
+
+        let station = bind_with(make_opts(26, false), true).await.unwrap();
+        assert!(station.inner.remove_relay(&r1).await.unwrap().quic.is_some());
+        station.insert_relay(r2.to_string(), None).await.unwrap();
+        assert!(station.inner.remove_relay(&r2).await.unwrap().quic.is_some());
+        station.public_relays(true).await;
+        assert!(station.inner.remove_relay(&prod).await.unwrap().quic.is_some());
+        station.close().await;
     }
 
     #[tokio::test]

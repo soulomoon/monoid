@@ -1,5 +1,4 @@
-// The workspace lock's rules as rules/ (MoonBit) has them, as station/src/cloud/lock.ts calls them, against the
-// TypeScript they replaced (lock-oracle.ts): on
+// Compare Pion lock rules and the station API with the TypeScript oracle on
 // seeded random chains (each entry of a random kind, its body well formed or not, signed by a key in the lock or not,
 // following the head or not), every prefix folds to the same state or is refused with the same words, and each device
 // is let in or turned away the same. The cryptography is the stations' own on both sides.
@@ -16,7 +15,7 @@ const crypto = {
   sigValid, validKeyId, endpointProof,
 };
 
-/// The TypeScript's state as the MoonBit's is written (maps as [key, value] pairs in their order).
+/// The TypeScript state in the Pion wire format (maps as [key, value] pairs in their order).
 function plain(s: LockState): unknown {
   const pairs = <V>(m: Map<string, V>) => [...m].map(([k, v]) => [k, v]);
   return JSON.parse(JSON.stringify({
@@ -36,9 +35,9 @@ const tsFold = (entries: Entry[], now: number | null, f = fold) => {
 
 const SEEDS = Number(process.env.RULES_SEEDS ?? 50);
 
-test("the MoonBit lock rules fold every prefix of random chains as the TypeScript did, and admit the same devices", () => {
+test("the Pion lock rules fold every prefix of random chains as the TypeScript did, and admit the same devices", () => {
   let folded = 0, refused = 0;
-  const t0 = performance.now(); let tsMs = 0, mbMs = 0;
+  const t0 = performance.now(); let tsMs = 0, pionMs = 0;
   const reasons = new Map<string, number>();
   for (let seed = 1; seed <= SEEDS; seed++) {
     const r = rng(seed);
@@ -52,9 +51,9 @@ test("the MoonBit lock rules fold every prefix of random chains as the TypeScrip
         const ts = tsFold(tried, now);
         tsMs += performance.now() - t;
         t = performance.now();
-        const mb = JSON.parse(JSON.stringify(rules.fold_js(tried, now, crypto)));
-        mbMs += performance.now() - t;
-        assert.deepEqual(mb, ts, `seed ${seed}, entry ${i} (${next.kind}), now ${now}`);
+        const pion = JSON.parse(JSON.stringify(rules.fold_js(tried, now, crypto)));
+        pionMs += performance.now() - t;
+        assert.deepEqual(pion, ts, `seed ${seed}, entry ${i} (${next.kind}), now ${now}`);
         assert.deepEqual(tsFold(tried, now, stationFold), ts, `station: seed ${seed}, entry ${i} (${next.kind}), now ${now}`);
       }
       const got = tsFold(tried, null);
@@ -88,7 +87,7 @@ test("the MoonBit lock rules fold every prefix of random chains as the TypeScrip
     assert.deepEqual(JSON.parse(JSON.stringify(rules.admit_js(kept, null, queries, crypto))), ts, `seed ${seed}: admitted otherwise`);
     assert.deepEqual(answers(stationFold(kept, null), stationAdmit), ts, `station: seed ${seed}: admitted otherwise`);
   }
-  if (process.env.RULES_TRACE) console.error(`${Math.round(performance.now() - t0)} ms: TypeScript folds ${Math.round(tsMs)} ms, MoonBit ${Math.round(mbMs)} ms; ${folded} taken, ${refused} refused`, [...reasons].sort((a, b) => b[1] - a[1]));
+  if (process.env.RULES_TRACE) console.error(`${Math.round(performance.now() - t0)} ms: TypeScript folds ${Math.round(tsMs)} ms, Pion ${Math.round(pionMs)} ms; ${folded} taken, ${refused} refused`, [...reasons].sort((a, b) => b[1] - a[1]));
   // (the chains try both: most entries refused would test little)
   assert.ok(folded > SEEDS * 5 && refused > SEEDS * 5, `${folded} taken, ${refused} refused`);
 });

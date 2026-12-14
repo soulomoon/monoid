@@ -20,12 +20,13 @@
 // started and signed in, how it is given the station's instructions, a message for the running turn, what it says of
 // its usage) is its driver's, by the hooks below; and so is a transcript kept by the station (KeptTranscript), for a
 // runtime whose own the station cannot read.
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
-import { appendFile } from "node:fs/promises";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { appendFile, open } from "node:fs/promises";
 import { join } from "node:path";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { chars } from "./live.ts";
+import { mcpMounts, normalizeMcpUrl } from "./claude.ts";
 import type { Heard } from "./mb-agents.ts";
 import { type Events, type Hosting, type ProcessSnapshot, type Replayed, OwnProcessDriver, OwnProcessSession, parseLine } from "./own-process.ts";
 import { profileModel } from "./profiles.ts";
@@ -56,6 +57,33 @@ export const rpc = (id: string, method: string, params: Json) => JSON.stringify(
 
 /// The station's tools as ACP gives an MCP server.
 export const mcpServers = (url: string, token: string) => [{ type: "http", name: "stillfail", url, headers: [{ name: "Authorization", value: `Bearer ${token}` }] }];
+
+/// The header naming which of the station's MCP scopes a request on `/mcp` asks for (`core`, `x:<encoded server>`,
+/// `plugins`): a `unix://` server is always reached at `POST /mcp`, so its mounts are told apart by it (tools/http.ts
+/// `parseMcpScope`, Pion `routes.pion` `register_mcp`).
+export const MCP_SCOPE_HEADER = "X-Stillfail-Mcp-Scope";
+
+/// The station's tools as ACP gives them apart, as Claude Code mounts them (claude.ts): `stillfail` its own (`/mcp/core`)
+/// and each third-party server the session is given (`servers`, `[<display>=]<server>[@<station>]`) as `sf-<display>`
+/// (`/mcp/x/<server>`), so no one budget pushes a server's tools behind `station_tool`. Over `unix://` (Antigravity's
+/// proxied processes, which always `POST /mcp`) each keeps the socket's URL and names its scope in `MCP_SCOPE_HEADER`.
+export function splitMcpServers(url: string, token: string, servers: readonly string[]): Json[] {
+  const auth = { name: "Authorization", value: `Bearer ${token}` };
+  const unix = url.startsWith("unix://");
+  const base = unix ? url : normalizeMcpUrl(url);
+  const mount = (name: string, path: string, scope: string) => ({
+    type: "http",
+    name,
+    url: unix ? url : `${base}${path}`,
+    headers: unix ? [auth, { name: MCP_SCOPE_HEADER, value: scope }] : [auth],
+  });
+  const out: Json[] = [mount("stillfail", "/core", "core")];
+  for (const { display, server } of mcpMounts(base, servers)) {
+    const encoded = encodeURIComponent(server);
+    out.push(mount(`sf-${display}`, `/x/${encoded}`, `x:${encoded}`));
+  }
+  return out;
+}
 
 /// What an error answer says: its message, and its data's.
 export function errorText(error: Json): string {
@@ -99,7 +127,14 @@ export type AcpSnapshot = ProcessSnapshot & {
   calls?: [string, Call][];
   /// What the model said last in the running turn, and Grok Build's subagents' steps (stillfail-pion `Session::state`).
   saidLast?: string;
+  /// fx's: the message `saidLast` is of (its `messageId`; stillfail-pion `Session::state` says it only where there is one).
+  saidMsg?: string;
   children?: [string, Json][];
+  /// Clock timestamp (ms) when the running turn's current silent stretch began, persisted across handovers so station
+  /// updates subtract elapsed silence instead of resetting the stall watchdog back to zero.
+  silentSince?: number | null;
+  /// Proxy fast-reset watchdog re-arms already spent in the current silent stretch (bounded by `ACP_PROXY_MAX_REARMS`).
+  proxyRearms?: number;
 };
 
 /// The transcript the station keeps of a session whose runtime keeps none it can read (Devin keeps its sessions in a
@@ -111,26 +146,45 @@ export type AcpSnapshot = ProcessSnapshot & {
 /// How much of a kept transcript's end is read for its running turn (lastOfTurn).
 const TAIL = 1 << 20;
 
+export class AcpRpcError extends Error {
+  readonly rpcError: Json;
+
+  constructor(kind: RuntimeKind, method: string, rpcError: Json) {
+    super(`${kind} ${method}: ${errorText(rpcError)}`);
+    this.rpcError = rpcError;
+  }
+}
+
 export class KeptTranscript {
   private readonly kind: RuntimeKind;
   private readonly dir: string;
+  private readonly fileId: (id: string) => string;
   /// Read again after a crash: what was written then is not written twice.
   private quiet = false;
   /// What is being written, in order.
   #writing: Promise<void> | null = null;
 
-  constructor(kind: RuntimeKind, dir: string) {
+  constructor(kind: RuntimeKind, dir: string, fileId: (id: string) => string = (id) => id) {
     this.kind = kind;
     this.dir = dir;
+    this.fileId = fileId;
   }
 
   keep(id: string, line: Json) {
     if (id === "" || this.quiet) return;
     const text = `${JSON.stringify({ time: wall.now(), ...line })}\n`;
-    const path = join(this.dir, `${id}.jsonl`);
+    const path = join(this.dir, `${this.fileId(id)}.jsonl`);
     const write = async () => {
       try {
-        await appendFile(path, text);
+        if (this.kind === "acp") {
+          const file = await open(path, constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+          try {
+            if (!(await file.stat()).isFile()) throw new Error("not a regular transcript");
+            await file.writeFile(text);
+          } finally {
+            await file.close();
+          }
+        } else await appendFile(path, text);
       } catch (e) {
         log.warn(`agents::${this.kind}`, "a transcript line was not kept", { session: id, error: (e as Error).message });
       }
@@ -149,12 +203,14 @@ export class KeptTranscript {
     if (id === "") return null;
     let fd: number;
     try {
-      fd = openSync(join(this.dir, `${id}.jsonl`), "r"); // sync: once, as a crashed session is taken up, before it is told anything
+      fd = openSync(join(this.dir, `${this.fileId(id)}.jsonl`), this.kind === "acp" ? constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK : "r"); // sync: once, as a crashed session is taken up, before it is told anything
     } catch {
       return null;
     }
     try {
-      const size = fstatSync(fd).size; // sync: as above
+      const stats = fstatSync(fd); // sync: as above
+      if (!stats.isFile()) return null;
+      const size = stats.size;
       const from = Math.max(0, size - TAIL);
       const buf = Buffer.alloc(size - from);
       readSync(fd, buf, 0, buf.length, from); // sync: as above, its last TAIL bytes at most
@@ -231,6 +287,16 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
   protected stallMs(): number {
     return ACP_STALL_MS;
   }
+  /// Optional shorter stall deadline (ms) when the running turn has already streamed a terminal runtime error notice
+  /// (`agy` `noticeFailure`) and gone silent without returning `session/prompt`, or null to use `stallMs()`.
+  protected terminalNoticeGraceMs(): number | null {
+    return null;
+  }
+  /// Accumulated assistant text since the last non-text turn step in this turn (synced from live text deltas and
+  /// `snapshot.saidLast`), so subclasses can inspect terminal runtime error notices on stall or mid-turn exit.
+  protected saidLast(): string {
+    return this.#saidLast;
+  }
   /// Whether a silent stall sets `stalled: true` so `sessions_actors` automatically reopens and continues it.
   /// Only `agy` with `agyFastReset` enabled opts in; runtimes at the 15-minute ceiling surface the failure notice right away instead of waiting 45 minutes.
   protected autoReopenOnStall(): boolean {
@@ -277,6 +343,10 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
   #stalledMs: number | null = null;
   /// Whether `#stalled` fired at the 15-minute ceiling while passively waiting on a backgrounded call.
   #stalledPassiveWait = false;
+  /// Accumulated assistant text since the last non-text turn step (capped to keep tail lines bounded).
+  #saidLast = "";
+  /// Driver clock timestamp (ms) when the current armed silent stretch began (null when disarmed or idle).
+  #silentSince: number | null = null;
 
   /// Open: session/new's or session/load's answer (`result`) says what it runs on besides. What it says of its past
   /// before is no turn's (the program is told).
@@ -311,7 +381,7 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
 
   /// A request whose answer is waited for: an error answer rejects.
   request(id: string, method: string, params: Json, timeoutMs?: number): Promise<Json> {
-    const answer = this.waiting.wait(id, (m) => (m?.error !== undefined ? new Error(`${this.kind} ${method}: ${errorText(m.error)}`) : null), undefined, timeoutMs);
+    const answer = this.waiting.wait(id, (m) => (m?.error !== undefined ? this.kind === "acp" ? new AcpRpcError(this.kind, method, m.error) : new Error(`${this.kind} ${method}: ${errorText(m.error)}`) : null), undefined, timeoutMs);
     this.proc.write(rpc(id, method, params));
     return answer;
   }
@@ -326,7 +396,7 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
     const message = parseLine(this.kind, line);
     if (message === undefined) return;
     const id = message.id;
-    if (message.method === "session/request_permission" && id !== undefined) return this.permit(id, message.params?.options);
+    if (message.method === "session/request_permission" && id !== undefined) return this.permit(id, message.params);
     // A request of its own the station has no answer for (asking the person a question, a plan to approve): what it
     // asks is answered in the chat, not here.
     if (message.method !== undefined) {
@@ -413,6 +483,8 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
       this.#stalledMs = null;
       this.#stalledPassiveWait = false;
       this.#proxyRearms = 0;
+      this.#saidLast = "";
+      this.#silentSince = null;
       this.#calls.clear();
       this.#bgCalls.clear();
       this.#awaitingBgAfterText = false;
@@ -421,6 +493,8 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
     }
     if (e?.type === "turnEnded") {
       this.#proxyRearms = 0;
+      this.#saidLast = "";
+      this.#silentSince = null;
       this.#calls.clear();
       this.#bgCalls.clear();
       this.#awaitingBgAfterText = false;
@@ -441,7 +515,10 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
     if (live?.kind === "start" && live.step === "tool" && typeof live.id === "string") {
       this.#calls.add(live.id);
       this.#bgCalls.delete(live.id);
-      if (!live.id.startsWith("sub:")) this.#awaitingBgAfterText = false;
+      if (!live.id.startsWith("sub:")) {
+        this.#awaitingBgAfterText = false;
+        this.#saidLast = "";
+      }
     } else if (live?.kind === "end" && typeof live.id === "string") {
       this.#calls.delete(live.id);
       const wasBg = this.#bgCalls.delete(live.id);
@@ -456,9 +533,14 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
         this.#backgroundOpenCalls("call:");
         const isAssistantText = (live.kind === "start" && live.step === "text") || (live.kind === "delta" && live.field === "text" && live.id.endsWith("/text"));
         if (isAssistantText) {
+          if (live.kind === "delta" && typeof live.text === "string") {
+            this.#saidLast += live.text;
+            if (this.#saidLast.length > 16384) this.#saidLast = `\n${this.#saidLast.slice(-8192)}`;
+          }
           if (this.backgroundCallsRearmStall() && this.#hasMainBgCall()) this.#awaitingBgAfterText = true;
         } else {
           this.#awaitingBgAfterText = false;
+          this.#saidLast = "";
         }
       } else {
         const saidAt = live.id.indexOf(":said:");
@@ -467,27 +549,43 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
     }
   }
 
-  /// Its running turn's deadline for hearing something, from now: only while it runs, is not being stopped (that has
-  /// its own deadline, own-process.ts `abort`), and has no foreground call open and nothing in the background.
-  /// When passively waiting after assistant text on a main-session backgrounded call, the deadline steps up to the
-  /// 15-minute `ACP_STALL_MS` ceiling so legitimate waits are not killed at 4 min while hung calls still terminate.
-  #armStall() {
+  /// Its running turn's deadline for hearing something, from now (or subtracting elapsed silence after a handover when
+  /// `preserveElapsed` is true): only while it runs, is not being stopped (that has its own deadline, own-process.ts
+  /// `abort`), and has no foreground call open and nothing in the background. When passively waiting after assistant
+  /// text on a main-session backgrounded call, the deadline steps up to the 15-minute `ACP_STALL_MS` ceiling so
+  /// legitimate waits are not killed at 4 min while hung calls still terminate. When `terminalNoticeGraceMs()` returns
+  /// a shorter grace window (e.g. `agy` already streamed a fatal `⚠ agent executor error:` banner without returning
+  /// `session/prompt`), use that shorter grace window so dead turns recover quickly.
+  #armStall(preserveElapsed = false) {
     this.#stopStall();
     const proc = this.proc as typeof this.proc | undefined;
-    if (proc === undefined || this.turn.closed || !this.turn.busy || this.stopAsked() || this.#calls.size > 0 || this.#background > 0) return;
+    if (proc === undefined || this.turn.closed || !this.turn.busy || this.stopAsked() || this.#calls.size > 0 || this.#background > 0) {
+      this.#silentSince = null;
+      return;
+    }
     const passiveBgWait = this.#isPassiveBgWait();
-    const ms = passiveBgWait ? Math.max(this.stallMs(), ACP_STALL_MS) : this.stallMs();
+    const baseMs = passiveBgWait ? Math.max(this.stallMs(), ACP_STALL_MS) : this.stallMs();
+    const noticeGrace = this.terminalNoticeGraceMs();
+    const terminalNotice = noticeGrace !== null && noticeGrace < baseMs;
+    const ms = terminalNotice ? noticeGrace : baseMs;
+    const now = this.driver.fibers.now();
+    const since = preserveElapsed && this.#silentSince !== null ? this.#silentSince : now;
+    this.#silentSince = since;
+    const elapsed = preserveElapsed ? Math.max(0, now - since) : 0;
+    const waitMs = Math.max(0, ms - elapsed);
     // timer: a timeout or deadline (a running ACP turn that hears nothing for ms has its process ended)
-    this.#stallDeadline = this.driver.fibers.after(ms, () => {
+    this.#stallDeadline = this.driver.fibers.after(waitMs, () => {
       this.#stallDeadline = null;
       if (this.turn.closed || !this.turn.busy || this.stopAsked() || this.#calls.size > 0 || this.#background > 0) return;
       this.#stalled = true;
       this.#stalledMs = ms;
       this.#stalledPassiveWait = passiveBgWait;
       this.endProcess(
-        passiveBgWait
-          ? `its turn heard nothing for ${ms / 60_000} min while waiting on a backgrounded call`
-          : `its turn heard nothing for ${ms / 60_000} min with no call open`,
+        terminalNotice
+          ? `its turn emitted a terminal error notice and heard nothing for ${ms / 1000} s`
+          : passiveBgWait
+            ? `its turn heard nothing for ${ms / 60_000} min while waiting on a backgrounded call`
+            : `its turn heard nothing for ${ms / 60_000} min with no call open`,
       );
     });
   }
@@ -555,9 +653,8 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
   }
 
   async adopted() {
-    this.#proxyRearms = 0;
     await super.adopted();
-    this.#armStall();
+    this.#armStall(true);
   }
 
   /// A turn its process went away during, ended for it heard nothing: failed as such (its notice offers 重试).
@@ -570,7 +667,7 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
       : `${runtimeLabel(this.kind)} heard nothing from its model for ${mins} minutes with no tool running: its process was ended`;
     return this.autoReopenOnStall() && !this.#stalledPassiveWait
       ? { kind: "failed", reason: "network", message, stalled: true }
-      : { kind: "failed", reason: "network", message };
+      : { kind: "failed", reason: "network", message, silent: true };
   }
 
   protected override exited(said: string, stderr: string): void | Promise<void> {
@@ -605,13 +702,13 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
 
   /// A permission it asks: granted for this call, as the other runtimes run without approvals here, and only for it
   /// (nothing of it is kept in the runtime's settings); refused when it offers no way to allow just this call.
-  private permit(id: Json, options: Json) {
-    if (this.textOnly) {
+  private permit(id: Json, params: Json) {
+    if (this.textOnly || (this.kind === "acp" && (!this.turn.busy || this.turn.closed || this.turn.aborting || params?.sessionId !== this.sessionId))) {
       this.proc.write(JSON.stringify({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } }));
       return;
     }
-    const offered: Json[] = Array.isArray(options) ? options : [];
-    const chosen = offered.find((o) => o?.kind === "allow_once");
+    const offered: Json[] = Array.isArray(params?.options) ? params.options : [];
+    const chosen = offered.find((o) => o?.kind === "allow_once" && (this.kind !== "acp" || (typeof o.optionId === "string" && o.optionId.trim() !== "")));
     const result = chosen ? { outcome: { outcome: "selected", optionId: chosen.optionId } } : { outcome: { outcome: "cancelled" } };
     this.proc.write(JSON.stringify({ jsonrpc: "2.0", id, result }));
   }
@@ -637,6 +734,9 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
     this.#stalled = false;
     this.#stalledMs = null;
     this.#stalledPassiveWait = false;
+    this.#proxyRearms = 0;
+    this.#saidLast = "";
+    this.#silentSince = null;
     this.#calls.clear();
     this.#bgCalls.clear();
     this.#awaitingBgAfterText = false;
@@ -662,6 +762,8 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
     this.turn.steering = [...steering];
     this.proc.say("acpInject", { id, takeOver, ...(this.transcript !== null ? { text } : {}) });
     this.proc.write(rpc(id, "session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text: this.promptText(text) }] }));
+    this.#saidLast = "";
+    this.#silentSince = null;
     this.#awaitingBgAfterText = false;
     this.#armStall();
     return true;
@@ -689,9 +791,15 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
   handed(snapshot: AcpSnapshot) {
     this.sessionId = snapshot.id;
     this.turn = { busy: snapshot.turn.busy, aborting: snapshot.turn.aborting, closed: false, owner: snapshot.owner ?? null, steering: snapshot.steering ?? [] };
-    this.liveState = { live: snapshot.live, said: snapshot.said ?? null, calls: snapshot.calls ?? [], saidLast: snapshot.saidLast ?? "", children: snapshot.children ?? [], loading: false, session: snapshot.id };
+    this.liveState = { live: snapshot.live, said: snapshot.said ?? null, calls: snapshot.calls ?? [], saidLast: snapshot.saidLast ?? "", ...(snapshot.saidMsg ? { saidMsg: snapshot.saidMsg } : {}), children: snapshot.children ?? [], loading: false, session: snapshot.id };
     this.toolsUrl = snapshot.tools;
     this.model = snapshot.model ?? this.model;
+    this.#saidLast = typeof snapshot.saidLast === "string" ? snapshot.saidLast : "";
+    this.#silentSince = snapshot.turn.busy && typeof snapshot.silentSince === "number" && Number.isFinite(snapshot.silentSince) && snapshot.silentSince >= 0 ? snapshot.silentSince : null;
+    this.#proxyRearms =
+      snapshot.turn.busy && typeof snapshot.proxyRearms === "number" && Number.isInteger(snapshot.proxyRearms) && snapshot.proxyRearms > 0
+        ? Math.min(snapshot.proxyRearms, ACP_PROXY_MAX_REARMS)
+        : 0;
     this.#open = true;
     this.taken(snapshot);
     this.#seed(this.liveState);
@@ -705,6 +813,9 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
     const t = replayed.turn ?? {};
     this.turn = { busy: t.busy === true, aborting: false, closed: false, owner: null, steering: [] };
     this.liveState = replayed.live ?? null;
+    this.#saidLast = typeof replayed.live?.saidLast === "string" ? replayed.live.saidLast : "";
+    this.#silentSince = null;
+    this.#proxyRearms = 0;
     this.#seed(this.liveState);
     this.#open = true;
     const configured = this.model;
@@ -718,15 +829,18 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
   }
 
   snapshot(): AcpSnapshot {
+    const silentSince = this.#silentSince;
+    const proxyRearms = this.#proxyRearms;
     this.#stopStall();
     const frozen = this.handOver();
     const turn = frozen?.turn ?? this.turnNow();
     const state = frozen?.live ?? this.liveState ?? {};
+    const busy = turn.busy === true;
     return {
       runtime: this.kind,
       id: this.sessionId,
       runner: this.proc.info.id,
-      turn: { busy: turn.busy === true, aborting: turn.aborting === true },
+      turn: { busy, aborting: turn.aborting === true },
       tools: this.toolsUrl,
       live: state.live ?? { open: [], said: null, n: 0, phase: null },
       model: this.model,
@@ -734,8 +848,11 @@ export abstract class AcpSession extends OwnProcessSession<AcpTurn> {
       steering: turn.steering ?? [],
       said: state.said ?? null,
       calls: state.calls ?? [],
-      saidLast: state.saidLast ?? "",
+      saidLast: (typeof state.saidLast === "string" && state.saidLast !== "" ? state.saidLast : this.#saidLast),
+      ...(state.saidMsg ? { saidMsg: state.saidMsg } : {}),
       children: state.children ?? [],
+      ...(busy && silentSince !== null ? { silentSince } : {}),
+      ...(busy && proxyRearms > 0 ? { proxyRearms } : {}),
       ...this.kept(),
     };
   }
@@ -754,6 +871,9 @@ export type AcpStart = {
   opening?: Json;
   /// Alternate MCP server URL sent in `session/new` and `session/load` (e.g., `unix://<data>/run/mcp.sock`).
   mcpUrl?: string;
+  /// How a session it keeps is taken up: `session/load` (its history said again, no turn's), or `session/resume` where
+  /// the runtime goes on without saying it (fx).
+  resumeMethod?: "session/load" | "session/resume";
 };
 
 /// An opening given up (`OpenOptions.signal`): failed here, so that nothing more of it is started.
@@ -811,20 +931,7 @@ export abstract class AcpDriver<S extends AcpSession> extends OwnProcessDriver<S
       const meta = start.meta === undefined ? {} : { _meta: start.meta };
       const answer = await session.request(INIT, "initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: CLIENT, ...meta }, start.initializeTimeoutMs);
       await this.initialized(session, answer, options);
-      const mcpUrl = probe || options.textOnly || options.mcpUrl === "" ? "" : (start.mcpUrl ?? options.mcpUrl);
-      const opening = { cwd: options.cwd, mcpServers: mcpUrl === "" ? [] : mcpServers(mcpUrl, options.mcpToken), ...start.opening, ...meta };
-      let opened: Json;
-      if (options.resume !== undefined) {
-        session.named(options.resume);
-        opened = await session.request(OPEN, "session/load", { sessionId: options.resume, ...opening });
-      } else {
-        opened = await session.request(OPEN, "session/new", opening);
-        const id = opened?.result?.sessionId;
-        if (typeof id !== "string" || id === "") throw new Error(`${runtimeLabel(this.runtime())} named no session`);
-        session.named(id);
-        if (!probe) session.began(options.cwd);
-      }
-      session.opened(opened?.result, options.resume !== undefined);
+      await this.openSession(session, options, start, probe, meta);
       await this.ready(session, options, probe);
       // (what it keeps of its opening written before it is anyone's)
       await session.adopted();
@@ -837,6 +944,29 @@ export abstract class AcpDriver<S extends AcpSession> extends OwnProcessDriver<S
       signal?.removeEventListener("abort", onAbort);
     }
     return session;
+  }
+
+  /// The MCP servers session/new and session/load are given for the station's tools at `url`: `stillfail` alone, but
+  /// where a runtime mounts them apart (agy.ts).
+  protected toolServers(url: string, options: OpenOptions): Json[] {
+    return mcpServers(url, options.mcpToken);
+  }
+
+  protected async openSession(session: S, options: OpenOptions, start: AcpStart, probe: boolean, meta: Json) {
+    const mcpUrl = probe || options.textOnly || options.mcpUrl === "" ? "" : (start.mcpUrl ?? options.mcpUrl);
+    const opening = { cwd: options.cwd, mcpServers: mcpUrl === "" ? [] : this.toolServers(mcpUrl, options), ...start.opening, ...meta };
+    let opened: Json;
+    if (options.resume !== undefined) {
+      session.named(options.resume);
+      opened = await session.request(OPEN, start.resumeMethod ?? "session/load", { sessionId: options.resume, ...opening });
+    } else {
+      opened = await session.request(OPEN, "session/new", opening);
+      const id = opened?.result?.sessionId;
+      if (typeof id !== "string" || id === "") throw new Error(`${runtimeLabel(this.runtime())} named no session`);
+      session.named(id);
+      if (!probe) session.began(options.cwd);
+    }
+    session.opened(opened?.result, options.resume !== undefined);
   }
 
   protected handedOver(options: OpenOptions, snapshot: Json, _info: RunnerInfo, events: Events): S {

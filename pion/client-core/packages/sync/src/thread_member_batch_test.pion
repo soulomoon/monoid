@@ -1,0 +1,229 @@
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn tmb_row(id : Int, members : Array[String]) -> base_codec::Json {
+  let sessions : Array[base_codec::Json] = []
+  for name in members { sessions.push(base_codec::json_obj([("session", base_codec::json_str(name))])) }
+  base_codec::json_obj([("id", base_codec::json_int(id)), ("sessions", base_codec::json_arr(sessions))])
+}
+
+fn tmb_sql(sh : sqlite_shell::SqliteShell) -> Array[String] {
+  let statements : Array[String] = []
+  for q in sh.ran {
+    if q.starts_with("DELETE FROM thread_member ") || q.starts_with("INSERT OR IGNORE INTO thread_member ") {
+      statements.push(q)
+    }
+  }
+  statements
+}
+
+fn tmb_insert(n : Int) -> String {
+  let groups : Array[String] = []
+  for _ in 0..<n { groups.push("(?, ?, ?)") }
+  "INSERT OR IGNORE INTO thread_member (station, session, thread) VALUES " + groups.join(", ")
+}
+
+fn tmb_upsert(n : Int) -> String {
+  if n == 1 { return sql_thread_upsert() }
+  let groups : Array[String] = []
+  for _ in 0..<n { groups.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)") }
+  "INSERT OR REPLACE INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES " + groups.join(", ")
+}
+
+fn tmb_delete(n : Int) -> String {
+  if n == 1 { return "DELETE FROM thread_member WHERE station = ? AND thread = ?" }
+  "DELETE FROM thread_member WHERE station = ? AND thread IN (" + sql::placeholders(n) + ")"
+}
+
+test "member batch replaces two listed threads in two statements" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let rows = [tmb_row(7, ["shared", "shared"]), tmb_row(8, ["shared"])]
+  sh.ran.clear()
+  hrb_must(core.events.put_threads_listed(rows), "two rows")
+  let statements = tmb_sql(sh)
+  cw_say("member SQL " + statements.join(" | "))
+  let readback = pcb_ok(core.db.all("SELECT thread, session FROM thread_member WHERE station=? ORDER BY thread", params=[base_codec::json_str(DL_ST)]))
+  hrb_must(readback.length() == 2 && sql::col_int(readback[0], 0) == 7 && sql::col_int(readback[1], 0) == 8, "two keys")
+  for row in readback { hrb_must(sql::col_text(row, 1) == "shared", "same session in both") }
+  hrb_must(statements == [tmb_delete(2), tmb_insert(2)], "two member statements")
+  core.stop()
+  sh.dispose()
+}
+
+fn tmb_list(max_id : Int) -> Array[base_codec::Json] {
+  let many = ["", "shared", "shared"]
+  for i in 1..<130 { many.push("s" + i.to_string()) }
+  many.push("shared")
+  let rows = [tmb_row(1, many), tmb_row(2, [])]
+  for i in 3..=max_id { rows.push(tmb_row(i, ["shared", "", "shared"])) }
+  rows.push(tmb_row(2, ["ignored"]))
+  rows
+}
+
+fn tmb_large() -> Array[base_codec::Json] {
+  tmb_list(33)
+}
+
+fn tmb_plan(db : sql::Sql, q : String) -> Unit {
+  let binds : Array[base_codec::Json] = []
+  let count = q.split("?").length() - 1
+  for i in 0..<count { binds.push(base_codec::json_int(i)) }
+  let plan = pcb_ok(db.all("EXPLAIN QUERY PLAN " + q, params=binds))
+  let detail : Array[String] = []
+  for row in plan { detail.push(sql::col_text(row, 3)) }
+  cw_say("member plan " + count.to_string() + " binds " + q + " => " + detail.join(" | "))
+  if q.starts_with("DELETE") {
+    hrb_must(detail.join(" ").contains("SEARCH thread_member USING INDEX thread_member_thread"), "delete by station and thread")
+  }
+}
+
+test "member batch bounds both dimensions and keeps the same watches" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let db = core.db
+  let station = base_codec::json_str(DL_ST)
+  for i in [1, 2, 33] { hrb_must(core.events.put_thread_one(tmb_row(i, ["old"]), listed=Some(0)), "seed unlisted") }
+  let _ = pcb_ok(db.run("INSERT INTO thread_member (station, session, thread) VALUES ('other', 'shared', 2)"))
+  let _ = pcb_ok(db.flush_soon())
+  let watch = tl_watch(db)
+  let before = db.table_generation("thread")
+  sh.ran.clear()
+  hrb_must(core.events.put_threads_listed(tmb_large()), "large member list")
+  let _ = pcb_ok(db.flush_soon())
+  let statements = tmb_sql(sh)
+  hrb_must(statements == [tmb_delete(32), tmb_insert(64), tmb_insert(64), tmb_insert(32), tmb_delete(1), tmb_insert(1)], "32 plus one, 64 plus 64 plus 32")
+  let tx : Array[String] = []
+  let mut upserts = 0
+  for q in sh.ran {
+    if q == sql_thread_upsert() || q == tmb_upsert(32) { upserts += 1 }
+    if q == "BEGIN IMMEDIATE" || q == "COMMIT" || q == "ROLLBACK" { tx.push(q) }
+    hrb_must(!q.starts_with("SELECT") || !q.contains("thread_member"), "no member preflight")
+  }
+  // 32 rows a statement, the 33rd alone.
+  hrb_must(upserts == 2 && sh.ran.contains(tmb_upsert(32)) && tx == ["BEGIN IMMEDIATE", "COMMIT"], "one burst")
+  let writes = match store::thread_since(db, DL_ST, before) { Some(w) => w; None => panic("lost member watch") }
+  hrb_must(db.table_generation("thread") == before + 2L && writes.rows.length() == 33 && writes.absent.length() == 0 && writes.water.length() == 0, "exact generation and records")
+  for i in 1..=33 { hrb_must(writes.rows.get(i) == Some("row"), "one write per thread") }
+  hrb_must(watch.finish() && watch.held_for_reuse(), "finished watch")
+  watch.release()
+  for q in statements { tmb_plan(db, q) }
+  let actual = pcb_ok(db.all("SELECT thread, session FROM thread_member WHERE station=? ORDER BY rowid", params=[station]))
+  hrb_must(actual.length() == 161, "no stale member")
+  for i in 0..<161 {
+    let id = if i < 130 { 1 } else { i - 127 }
+    let name = if i == 0 || i >= 130 { "shared" } else { "s" + i.to_string() }
+    hrb_must(sql::col_int(actual[i], 0) == id && sql::col_text(actual[i], 1) == name, "ordered unique pair")
+  }
+  let foreign = pcb_ok(db.all("SELECT thread, session FROM thread_member WHERE station='other'"))
+  hrb_must(foreign.length() == 1 && sql::col_int(foreign[0], 0) == 2 && sql::col_text(foreign[0], 1) == "shared", "other station")
+  let threads = pcb_ok(db.all("SELECT id, listed, first_member FROM thread WHERE station=? ORDER BY id", params=[station]))
+  hrb_must(threads.length() == 33, "listed count")
+  for i in 1..=33 {
+    let row = threads[i - 1]
+    let first = if i == 2 { None } else { Some("shared") }
+    hrb_must(sql::col_int(row, 0) == i && sql::col_int(row, 1) == 1 && sql::col_opt_text(row, 2) == first, "listed first")
+  }
+  cw_say("member 33 upserts 33 watched 161 ordered members 1 foreign 1 commit " + tl_hash(core))
+  core.stop()
+  sh.dispose()
+}
+
+test "member batch leaves single writes and unverified handles alone" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = dk_open(rt, sh, FileStation::new())
+  let a = tmb_row(1, ["a", "", "a", "b"])
+  let b = tmb_row(2, ["c"])
+  sh.ran.clear()
+  // (one thread written alone puts the members it did not hold, reading those it holds first)
+  hrb_must(core.events.put_thread_one(a) && tmb_sql(sh) == [tmb_insert(1), tmb_insert(1)], "single event")
+  sh.ran.clear()
+  // (listed now, its members as they were: none written)
+  hrb_must(core.events.put_threads_listed([a]) && tmb_sql(sh).length() == 0, "single list")
+  sh.ran.clear()
+  hrb_must(core.events.put_threads_listed([a, b]) && tmb_sql(sh) == [tmb_delete(1), tmb_insert(1)], "only one changed")
+  let before = tl_hash(core)
+  core.db.verified_tables.remove("station_fit")
+  sh.ran.clear()
+  hrb_must(core.events.put_threads_listed([a, b]), "unverified unchanged")
+  hrb_must(tmb_sql(sh).length() == 0 && !sh.ran.contains(sql_thread_upsert()) && tl_hash(core) == before, "skip unchanged rows")
+  sh.ran.clear()
+  hrb_must(core.events.put_threads_listed([tmb_row(1, ["d", "e"]), tmb_row(2, ["f"])]), "unverified changed")
+  // (each member gone deleted alone, each come put: `put_thread_members_moved`)
+  let gone = "DELETE FROM thread_member WHERE station = ? AND session = ? AND thread = ?"
+  hrb_must(tmb_sql(sh) == [gone, gone, tmb_insert(1), tmb_insert(1), gone, tmb_insert(1)] && tl_hash(core) != before, "write changed rows individually " + tmb_sql(sh).join(" | "))
+  core.stop()
+  sh.dispose()
+}
+
+test "member batch rolls back on the second insert without publishing" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let fs = FileStation::new()
+  let core = dk_open(rt, sh, fs)
+  let db = core.db
+  hrb_must(core.events.put_thread_one(tmb_row(2, ["old"]), listed=Some(0)), "old member")
+  let _ = pcb_ok(db.exec("CREATE TEMP TRIGGER member_fail BEFORE INSERT ON thread_member WHEN new.session = 's70' BEGIN SELECT RAISE(ABORT, 'injected'); END"))
+  let body = base_codec::json_stringify(base_codec::json_arr(tmb_list(32))).to_bytes()
+  let before = tl_hash(core)
+  core.chat_sub_targets.set(1L, (DL_ST, None))
+  let _ = core.events.heard_reading()
+  let answers = tl_ask(core, rt, fs)
+  let link = core.history_link(DL_ST)
+  let _ = pcb_ok(db.flush_soon())
+  let gen = db.table_generation("thread")
+  let rolled_back = fn(phase : String) -> Unit {
+    hrb_must(pcb_ok(db.in_transaction()), "contact soon transaction stays open after savepoint rollback " + phase)
+    hrb_must(answers == [false] && !tl_told(core) && link.thread_held.is_none() && !store::thread_covered(db, DL_ST, gen), "no phantom publication " + phase)
+    hrb_must(tl_hash(core) == before, "old membership and all thread rows intact " + phase)
+    let contact = pcb_ok(db.all("SELECT json FROM station WHERE address = ? AND kind = ?", params=[base_codec::json_str(DL_ST), base_codec::json_str(CONTACT_DOC)]))
+    hrb_must(contact.length() == 1 && sql::col_text(contact[0], 0) == "0", "contact saved " + phase)
+    cw_say("member closed " + phase + " lastSeen=0 no publication " + before)
+  }
+  sh.ran.clear()
+  sh.ran_steps.clear()
+  fs.reply(200, [], body)
+  // Contact starts a deferred write. The list burst joins it via SAVEPOINT so a list failure
+  // rolls back only the list burst while preserving the pending contact write.
+  let actual_sp = {
+    let mut sp = "burst_1"
+    for q in sh.ran {
+      if q.starts_with("SAVEPOINT ") {
+        sp = q.slice(10, q.length())
+        break
+      }
+    }
+    sp
+  }
+  let expected = [
+    "BEGIN IMMEDIATE",
+    store::sql_station_doc_put(),
+    SQL_THREAD_LIST_SLICE,
+    "SELECT id FROM thread WHERE station = ? AND listed = 1",
+    "SAVEPOINT " + actual_sp,
+  ]
+  expected.push(tmb_upsert(32))
+  for q in [tmb_delete(32), tmb_insert(64), tmb_insert(64), "ROLLBACK TO SAVEPOINT " + actual_sp, "RELEASE SAVEPOINT " + actual_sp] { expected.push(q) }
+  hrb_must(tmb_sql(sh) == [tmb_delete(32), tmb_insert(64), tmb_insert(64)], "failed in second insert")
+  hrb_must(sh.ran == expected, "list burst rolled back via savepoint while contact stays open")
+  rolled_back("reply")
+  let mark = sh.ran.length()
+  let _ = rt.run_ready()
+  for i in mark..<sh.ran.length() { hrb_must(sh.ran[i].starts_with("SELECT "), "no later write or commit") }
+  rolled_back("drain")
+  cw_say("member rollback at s70, no publication " + before)
+  let _ = pcb_ok(db.exec("DROP TRIGGER member_fail"))
+  let retry = tl_ask(core, rt, fs)
+  fs.reply(200, [], body)
+  let _ = rt.run_ready()
+  hrb_must(retry == [true] && tl_told(core) && link.thread_held.is_some(), "publish after success")
+  cw_say("member paid " + tl_hash(core))
+  core.stop()
+  sh.dispose()
+}

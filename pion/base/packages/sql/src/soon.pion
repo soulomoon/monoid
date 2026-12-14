@@ -1,46 +1,85 @@
 // Writes that take effect now on this connection and can commit in a later turn.
 
 import "base_codec"
+import "shell"
 
 /// Run inside the caller's current transaction, or start a batch with one scheduled commit.
 pub fn Sql::run_soon(
   self : Sql, stmt : String, params : Array[base_codec::Json], schedule : (() -> Unit) -> (() -> Unit),
+  deadline_ms : Option[Int64] = None,
 ) -> SqlResult[Int] {
   if self.read_only || self.closed {
     return SqlResult::Ok(0)
+  }
+  self.in_soon_tx(schedule, fn(b : Burst) -> SqlResult[Int] {
+    b.run(stmt, params=params)
+  }, deadline_ms=deadline_ms)
+}
+
+/// Borrow the caller's transaction or share a deferred commit on this connection.
+/// The earliest absolute deadline wins. The callback writes only through the borrowed burst.
+pub fn Sql::in_soon_tx[T](
+  self : Sql,
+  schedule : (() -> Unit) -> (() -> Unit),
+  f : (Burst) -> SqlResult[T],
+  deadline_ms : Option[Int64] = None,
+) -> SqlResult[T] {
+  if self.read_only || self.closed {
+    return f(Burst::in_step(self))
   }
   let mut opened = false
   if !self.soon_open {
     match self.in_transaction() {
       SqlResult::Err(e) => return SqlResult::Err(e)
-      SqlResult::Ok(true) => return self.run_now(stmt, params)
+      SqlResult::Ok(true) => return f(Burst::in_step(self))
       SqlResult::Ok(false) =>
       match self.exec_now("BEGIN IMMEDIATE") {
         SqlResult::Err(e) => return SqlResult::Err(e)
         SqlResult::Ok(_) => {
           self.soon_open = true
+          self.soon_batches += 1L
           opened = true
         }
       }
     }
   }
-  match self.run_now(stmt, params) {
+  self.in_soon_depth += 1
+  let res = f(Burst::in_step(self))
+  self.in_soon_depth -= 1
+  match res {
     SqlResult::Ok(n) => {
-      if opened {
-        let ready = [false]
-        self.soon_ready = Some(ready)
-        self.cancel_soon = Some(schedule(fn() -> Unit { ready[0] = true }))
-      }
+      self.arm_soon_timer(schedule, deadline_ms, opened)
       SqlResult::Ok(n)
     }
     SqlResult::Err(e) => {
-      self.rollback_soon()
+      if self.soon_open { self.rollback_soon() }
       SqlResult::Err(e)
     }
   }
 }
 
+fn Sql::arm_soon_timer(
+  self : Sql,
+  schedule : (() -> Unit) -> (() -> Unit),
+  deadline_ms : Option[Int64],
+  opened : Bool,
+) -> Unit {
+  let earlier = match (deadline_ms, self.soon_deadline_ms) {
+    (Some(d), Some(old)) => d < old
+    (Some(_), None) => true
+    _ => false
+  }
+  if opened || earlier {
+    if !opened { self.stop_soon_timer() }
+    self.soon_deadline_ms = deadline_ms
+    let ready = [false]
+    self.soon_ready = Some(ready)
+    self.cancel_soon = Some(schedule(fn() -> Unit { ready[0] = true }))
+  }
+}
+
 fn Sql::stop_soon_timer(self : Sql) -> Unit {
+  self.soon_deadline_ms = None
   self.soon_ready = None
   let stop = self.cancel_soon
   self.cancel_soon = None
@@ -49,9 +88,82 @@ fn Sql::stop_soon_timer(self : Sql) -> Unit {
 
 fn Sql::rollback_soon(self : Sql) -> Unit {
   self.soon_open = false
+  self.soon_before_commit.clear()
   self.stop_soon_timer()
   self.soon_losses += 1L
   let _ = self.exec_now("ROLLBACK")
+}
+
+/// Whether a deferred batch is open on this connection (its writes not committed yet).
+pub fn Sql::has_soon_open(self : Sql) -> Bool {
+  self.soon_open
+}
+
+/// Which deferred batch is open (or was last): a number that moves as each opens, so what a caller held for one is
+/// never taken for the next.
+pub fn Sql::soon_batch(self : Sql) -> Int64 {
+  self.soon_batches
+}
+
+/// Whether a burst's savepoint is open on this connection: what is written now goes back with it if it rolls back.
+pub fn Sql::in_savepoint(self : Sql) -> Bool {
+  self.savepoint_depth > 0
+}
+
+/// Have the pending deferred batch run `cb` just before it commits, in the same transaction: writes a caller held in
+/// memory meanwhile (only the last of each matters) go once. Registering `key` again replaces its callback and keeps
+/// its place. A callback that fails rolls the whole batch back; one rolled back otherwise, or the handle closed, drops
+/// them all unrun.
+pub fn Sql::on_soon_before_commit(self : Sql, key : String, cb : (Burst) -> SqlResult[Unit]) -> Unit {
+  for i in 0..<self.soon_before_commit.length() {
+    if self.soon_before_commit[i].0 == key {
+      self.soon_before_commit[i] = (key, cb)
+      return
+    }
+  }
+  self.soon_before_commit.push((key, cb))
+}
+
+/// Drop the callback `on_soon_before_commit` registered under `key`, if any.
+pub fn Sql::clear_soon_before_commit(self : Sql, key : String) -> Unit {
+  for i in 0..<self.soon_before_commit.length() {
+    if self.soon_before_commit[i].0 == key {
+      self.soon_before_commit_drop(i)
+      return
+    }
+  }
+}
+
+// The callback at `at` taken out, the rest kept in order (rebuilt: the station's older toolchain has no
+// `Array::remove`).
+fn Sql::soon_before_commit_drop(self : Sql, at : Int) -> Unit {
+  let rest : Array[(String, (Burst) -> SqlResult[Unit])] = []
+  for i in 0..<self.soon_before_commit.length() {
+    if i != at { rest.push(self.soon_before_commit[i]) }
+  }
+  self.soon_before_commit.clear()
+  for item in rest { self.soon_before_commit.push(item) }
+}
+
+// Each runs once, in the order registered, as a nested step of the batch (so its writes never settle the batch
+// themselves); one a callback registers runs after it.
+fn Sql::run_soon_before_commit(self : Sql) -> SqlResult[Unit] {
+  while self.soon_before_commit.length() > 0 && self.soon_open {
+    let cb = self.soon_before_commit[0].1
+    self.soon_before_commit_drop(0)
+    self.in_soon_depth += 1
+    let res = cb(Burst::in_step(self))
+    self.in_soon_depth -= 1
+    match res {
+      SqlResult::Err(e) => return SqlResult::Err(e)
+      SqlResult::Ok(_) => ()
+    }
+  }
+  if self.soon_open {
+    SqlResult::Ok(())
+  } else {
+    SqlResult::Err(shell::ShellError::{ message: "deferred batch rolled back before it committed" })
+  }
 }
 
 /// Commit a pending batch synchronously. A timer for this batch cannot commit a later one.
@@ -59,15 +171,32 @@ pub fn Sql::flush_soon(self : Sql) -> SqlResult[Unit] {
   if !self.soon_open {
     return SqlResult::Ok(())
   }
+  match self.run_soon_before_commit() {
+    SqlResult::Err(e) => {
+      if self.soon_open { self.rollback_soon() }
+      return SqlResult::Err(e)
+    }
+    SqlResult::Ok(_) => ()
+  }
   self.soon_open = false
   self.stop_soon_timer()
-  match self.exec_now("COMMIT") {
-    SqlResult::Ok(_) => SqlResult::Ok(())
+  // (each write of the batch advanced the generation as it was written; its commit shows nothing new on this handle,
+  // so what was read and shared since, a page's first value among it, stands)
+  match self.exec_now("COMMIT", seen=false) {
+    SqlResult::Ok(_) => {
+      self.soon_commits += 1L
+      SqlResult::Ok(())
+    }
     SqlResult::Err(e) => {
       self.rollback_soon()
       SqlResult::Err(e)
     }
   }
+}
+
+/// Number of deferred batches that have committed on this connection.
+pub fn Sql::soon_commit_count(self : Sql) -> Int64 {
+  self.soon_commits
 }
 
 /// A caller that cached a write can recheck it after a rollback.

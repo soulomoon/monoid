@@ -8,6 +8,15 @@
 import "crypto"
 
 let seal_info : String = "stillfail-vault-seal/1"
+let hybrid_seal_info : String = "stillfail-vault-seal/1/x25519-mlkem768"
+
+/// Host-provided FIPS 203 ML-KEM-768 primitives (wired from `libstillfail_shell` in native hosts).
+/// Pure `vault_core` stays wasm32-compilable and zero-IO; hybrid operations fail closed when `None`.
+pub struct HostKem {
+  public_of : (Bytes) -> Option[Bytes]
+  encapsulate : (Bytes, Option[Bytes]) -> Option[(Bytes, Bytes)]
+  decapsulate : (Bytes, Bytes) -> Option[Bytes]
+}
 
 /// The context a vault's key is sealed under (`stillfail-vault-key/1\0<ws>\0<vault>\0<epoch>`).
 pub fn key_context(ws : String, vault_id : String, epoch : Int64) -> Bytes {
@@ -40,12 +49,88 @@ pub fn box_bytes(pub_text : String) -> Result[Bytes, String] {
   }
 }
 
-/// The public half of a raw X25519 private key, as `x25519:<hex>` (`boxPublic`).
-pub fn box_public(priv_key : Bytes) -> Result[String, String] {
-  match crypto::x25519_public_key(priv_key) {
-    Ok(p) => Ok("x25519:" + hex_of(p))
-    Err(_) => Err("vault_invalid: invalid x25519 private key")
+/// FIPS 203 Section 7.2 encapsulation key input-validation check:
+/// exact 1184-byte length and every 12-bit coefficient in `ek[0..1152]` is `< 3329`.
+pub fn is_valid_mlkem768_ek_encoding(ek : Bytes) -> Bool {
+  if ek.length() != 1184 {
+    return false
   }
+  let mut i = 0
+  while i < 1152 {
+    let b0 = ek[i].to_int() & 0xFF
+    let b1 = ek[i + 1].to_int() & 0xFF
+    let b2 = ek[i + 2].to_int() & 0xFF
+    let d0 = b0 | ((b1 & 0x0F) << 8)
+    let d1 = (b1 >> 4) | (b2 << 4)
+    if d0 >= 3329 || d1 >= 3329 {
+      return false
+    }
+    i = i + 3
+  }
+  true
+}
+
+/// Parse a classical (`x25519:<64 hex>`) or hybrid (`x25519-mlkem768:<1622 strict b64url>`) box public key.
+pub fn parse_box_key(pub_text : String) -> Option[(Bytes, Option[Bytes])] {
+  if pub_text.starts_with("x25519:") && is_lower_hex(pub_text.slice(7, pub_text.length()), 64) {
+    return match unhex(pub_text.slice(7, pub_text.length())) {
+      Some(b) if b.length() == 32 => Some((b, None))
+      _ => None
+    }
+  }
+  if pub_text.starts_with("x25519-mlkem768:") && pub_text.length() == 1638 {
+    let payload = pub_text.slice(16, pub_text.length())
+    let last = payload.code_unit_at(1621)
+    if !(last == 65 || last == 81 || last == 103 || last == 119) {
+      return None
+    }
+    return match from_b64url(payload) {
+      Some(raw) if raw.length() == 1216 => Some((slice_of(raw, 0, 32), Some(slice_of(raw, 32, 1216))))
+      _ => None
+    }
+  }
+  None
+}
+
+/// The public half of a box private key: 32-byte X25519 (`x25519:<hex>`) or
+/// 96-byte hybrid X25519 || ML-KEM-768 seed (`x25519-mlkem768:<base64url>`).
+pub fn box_public(priv_key : Bytes, kem : Option[HostKem] = None) -> Result[String, String] {
+  if priv_key.length() == 32 {
+    return match crypto::x25519_public_key(priv_key) {
+      Ok(p) => Ok("x25519:" + hex_of(p))
+      Err(_) => Err("vault_invalid: invalid x25519 private key")
+    }
+  }
+  if priv_key.length() == 96 {
+    let h = match kem {
+      Some(k) => k
+      None => return Err("vault_invalid: ml-kem-768 requires host crypto")
+    }
+    let x_priv = slice_of(priv_key, 0, 32)
+    let x_pub = match crypto::x25519_public_key(x_priv) {
+      Ok(p) => {
+        zero_bytes(x_priv)
+        p
+      }
+      Err(_) => {
+        zero_bytes(x_priv)
+        return Err("vault_invalid: invalid x25519 private key")
+      }
+    }
+    let kem_seed = slice_of(priv_key, 32, 96)
+    let kem_ek = match (h.public_of)(kem_seed) {
+      Some(ek) if ek.length() == 1184 => {
+        zero_bytes(kem_seed)
+        ek
+      }
+      _ => {
+        zero_bytes(kem_seed)
+        return Err("vault_invalid: ml-kem-768 public key failed")
+      }
+    }
+    return Ok("x25519-mlkem768:" + b64url(concat_all([x_pub, kem_ek])))
+  }
+  Err("vault_invalid: invalid box private key length")
 }
 
 /// Whether a 32-byte little-endian X25519 u-coordinate is in canonical range `[0, 2^255 - 19)`.
@@ -71,15 +156,33 @@ pub fn is_canonical_x25519(raw : Bytes) -> Bool {
   true
 }
 
-/// Whether `pub_text` is a box key a seal may go to (`usableBoxKey`): `x25519:<64 hex>`, canonical, and not of low
-/// order (its shared point with a fixed scalar not all zero).
+fn non_zero_shared(b : Bytes) -> Bool {
+  let mut nz = false
+  for i in 0..<b.length() {
+    if (b[i].to_int() & 0xFF) != 0 {
+      nz = true
+    }
+  }
+  nz
+}
+
+/// Whether `pub_text` is a box key a seal may go to (`usableBoxKey`): classical `x25519:<64 hex>` or
+/// hybrid `x25519-mlkem768:<1622 b64url>`, canonical X25519 (non-low-order), and valid FIPS 203 ML-KEM-768 EK.
 pub fn usable_box_key(pub_text : String) -> Bool {
-  let raw = match box_bytes(pub_text) {
-    Ok(b) => b
-    Err(_) => return false
+  let (raw, kem_ek) = match parse_box_key(pub_text) {
+    Some(pair) => pair
+    None => return false
   }
   if !is_canonical_x25519(raw) {
     return false
+  }
+  match kem_ek {
+    Some(ek) => {
+      if !is_valid_mlkem768_ek_encoding(ek) {
+        return false
+      }
+    }
+    None => ()
   }
   let nine = Bytes::new(32)
   for i in 0..<32 {
@@ -87,8 +190,9 @@ pub fn usable_box_key(pub_text : String) -> Bool {
   }
   match crypto::x25519(nine, raw) {
     Ok(shared) => {
+      let ok = non_zero_shared(shared)
       zero_bytes(shared)
-      true
+      ok
     }
     Err(_) => false
   }
@@ -104,11 +208,42 @@ fn seal_key(shared : Bytes, eph_pub : Bytes, to_pub : Bytes) -> Result[Bytes, St
   }
 }
 
-/// `plain` sealed to the box key `pub_text` under `context`, with this ephemeral private key (`sealWith`).
-pub fn seal_with(pub_text : String, plain : Bytes, context : Bytes, eph : Bytes) -> Result[String, String] {
-  let to_pub = match box_bytes(pub_text) {
-    Ok(b) => b
-    Err(e) => return Err(e)
+/// Transcript-bound hybrid seal key: `ikm = kem_ss || x_shared`, `salt = eph || to_x || kem_ct || to_ek`.
+/// Wipes `kem_ss`, `x_shared`, and `ikm` before returning.
+fn hybrid_seal_key(
+  kem_ss : Bytes,
+  x_shared : Bytes,
+  eph_pub : Bytes,
+  to_x : Bytes,
+  kem_ct : Bytes,
+  to_ek : Bytes,
+  info : String,
+) -> Result[Bytes, String] {
+  let ikm = concat_all([kem_ss, x_shared])
+  zero_bytes(kem_ss)
+  zero_bytes(x_shared)
+  let salt = concat_all([eph_pub, to_x, kem_ct, to_ek])
+  let k = crypto::hkdf_sha256(salt, ikm, info.to_bytes(), 32)
+  zero_bytes(ikm)
+  match k {
+    Ok(key) => Ok(key)
+    Err(_) => Err("vault_invalid: hkdf failed")
+  }
+}
+
+/// `plain` sealed to the box key `pub_text` (`x25519:` or `x25519-mlkem768:`) under `context`,
+/// with this ephemeral X25519 private key (`sealWith`).
+pub fn seal_with(
+  pub_text : String,
+  plain : Bytes,
+  context : Bytes,
+  eph : Bytes,
+  kem : Option[HostKem] = None,
+  kem_coins : Option[Bytes] = None,
+) -> Result[String, String] {
+  let (to_pub, kem_ek_opt) = match parse_box_key(pub_text) {
+    Some(pair) => pair
+    None => return Err("vault_invalid: not an x25519 key")
   }
   let eph_pub = match crypto::x25519_public_key(eph) {
     Ok(b) => b
@@ -118,58 +253,180 @@ pub fn seal_with(pub_text : String, plain : Bytes, context : Bytes, eph : Bytes)
     Ok(b) => b
     Err(_) => return Err("vault_invalid: x25519 key exchange failed")
   }
-  let key = match seal_key(shared, eph_pub, to_pub) {
-    Ok(k) => k
-    Err(e) => return Err(e)
+  if !non_zero_shared(shared) {
+    zero_bytes(shared)
+    return Err("vault_invalid: x25519 key exchange failed")
   }
-  let ct = crypto::chacha20_poly1305_seal(key, Bytes::new(12), context, plain)
-  zero_bytes(key)
-  match ct {
-    Ok(c) => Ok(b64url(concat_all([eph_pub, c])))
-    Err(_) => Err("vault_invalid: aead seal failed")
+  match kem_ek_opt {
+    None => {
+      let key = match seal_key(shared, eph_pub, to_pub) {
+        Ok(k) => k
+        Err(e) => return Err(e)
+      }
+      let ct = crypto::chacha20_poly1305_seal(key, Bytes::new(12), context, plain)
+      zero_bytes(key)
+      match ct {
+        Ok(c) => Ok(b64url(concat_all([eph_pub, c])))
+        Err(_) => Err("vault_invalid: aead seal failed")
+      }
+    }
+    Some(to_ek) => {
+      if !is_valid_mlkem768_ek_encoding(to_ek) {
+        zero_bytes(shared)
+        return Err("vault_invalid: invalid ml-kem-768 box key")
+      }
+      let h = match kem {
+        Some(k) => k
+        None => {
+          zero_bytes(shared)
+          return Err("vault_invalid: ml-kem-768 requires host crypto")
+        }
+      }
+      let (kem_ct, kem_ss) = match (h.encapsulate)(to_ek, kem_coins) {
+        Some((c, s)) if c.length() == 1088 && s.length() == 32 => (c, s)
+        _ => {
+          zero_bytes(shared)
+          return Err("vault_invalid: ml-kem-768 encapsulate failed")
+        }
+      }
+      let key = match hybrid_seal_key(kem_ss, shared, eph_pub, to_pub, kem_ct, to_ek, hybrid_seal_info) {
+        Ok(k) => k
+        Err(e) => return Err(e)
+      }
+      let ct = crypto::chacha20_poly1305_seal(key, Bytes::new(12), context, plain)
+      zero_bytes(key)
+      match ct {
+        Ok(c) => Ok(b64url(concat_all([eph_pub, kem_ct, c])))
+        Err(_) => Err("vault_invalid: aead seal failed")
+      }
+    }
   }
 }
 
 /// `seal_with` for one box key among several (`trySealWith`): none for a key not usable or a seal that fails, so one
 /// bad certificate holds no other device's back.
-pub fn try_seal_with(pub_text : String, plain : Bytes, context : Bytes, eph : Bytes) -> Option[String] {
+pub fn try_seal_with(
+  pub_text : String,
+  plain : Bytes,
+  context : Bytes,
+  eph : Bytes,
+  kem : Option[HostKem] = None,
+  kem_coins : Option[Bytes] = None,
+) -> Option[String] {
   if !usable_box_key(pub_text) {
     return None
   }
-  match seal_with(pub_text, plain, context, eph) {
+  match seal_with(pub_text, plain, context, eph, kem=kem, kem_coins=kem_coins) {
     Ok(s) => Some(s)
     Err(_) => None
   }
 }
 
-/// What `seal_with` sealed to `priv_key`'s public half under `context` (`openSeal`).
-pub fn open_seal(priv_key : Bytes, sealed : String, context : Bytes) -> Result[Bytes, String] {
+/// What `seal_with` sealed to `priv_key`'s public half (32B classical or 96B hybrid) under `context` (`openSeal`).
+pub fn open_seal(
+  priv_key : Bytes,
+  sealed : String,
+  context : Bytes,
+  kem : Option[HostKem] = None,
+) -> Result[Bytes, String] {
   let b = match from_b64url(sealed) {
     Some(x) => x
     None => return Err("vault_invalid: a seal is not base64url")
   }
-  if b.length() < 48 {
-    return Err("vault_invalid: not a seal")
+  if priv_key.length() == 32 {
+    if b.length() < 48 {
+      return Err("vault_invalid: not a seal")
+    }
+    let eph_pub = slice_of(b, 0, 32)
+    let my_pub = match crypto::x25519_public_key(priv_key) {
+      Ok(p) => p
+      Err(_) => return Err("vault_invalid: invalid x25519 private key")
+    }
+    let shared = match crypto::x25519(priv_key, eph_pub) {
+      Ok(s) => s
+      Err(_) => return Err("vault_unsealed: this key does not open it")
+    }
+    if !non_zero_shared(shared) {
+      zero_bytes(shared)
+      return Err("vault_unsealed: this key does not open it")
+    }
+    let key = match seal_key(shared, eph_pub, my_pub) {
+      Ok(k) => k
+      Err(_) => return Err("vault_unsealed: this key does not open it")
+    }
+    let plain = crypto::chacha20_poly1305_open(key, Bytes::new(12), context, slice_of(b, 32, b.length()))
+    zero_bytes(key)
+    return match plain {
+      Ok(p) => Ok(p)
+      Err(_) => Err("vault_unsealed: this key does not open it")
+    }
   }
-  let eph_pub = slice_of(b, 0, 32)
-  let my_pub = match crypto::x25519_public_key(priv_key) {
-    Ok(p) => p
-    Err(_) => return Err("vault_invalid: invalid x25519 private key")
+  if priv_key.length() == 96 {
+    if b.length() < 1136 {
+      return Err("vault_invalid: not a seal")
+    }
+    let h = match kem {
+      Some(k) => k
+      None => return Err("vault_invalid: ml-kem-768 requires host crypto")
+    }
+    let eph_pub = slice_of(b, 0, 32)
+    let kem_ct = slice_of(b, 32, 1120)
+    let ct_tag = slice_of(b, 1120, b.length())
+    let x_priv = slice_of(priv_key, 0, 32)
+    let kem_seed = slice_of(priv_key, 32, 96)
+    let my_x_pub = match crypto::x25519_public_key(x_priv) {
+      Ok(p) => p
+      Err(_) => {
+        zero_bytes(x_priv)
+        zero_bytes(kem_seed)
+        return Err("vault_invalid: invalid x25519 private key")
+      }
+    }
+    let my_ek = match (h.public_of)(kem_seed) {
+      Some(ek) if ek.length() == 1184 => ek
+      _ => {
+        zero_bytes(x_priv)
+        zero_bytes(kem_seed)
+        return Err("vault_unsealed: this key does not open it")
+      }
+    }
+    let shared = match crypto::x25519(x_priv, eph_pub) {
+      Ok(s) => s
+      Err(_) => {
+        zero_bytes(x_priv)
+        zero_bytes(kem_seed)
+        return Err("vault_unsealed: this key does not open it")
+      }
+    }
+    zero_bytes(x_priv)
+    if !non_zero_shared(shared) {
+      zero_bytes(shared)
+      zero_bytes(kem_seed)
+      return Err("vault_unsealed: this key does not open it")
+    }
+    let kem_ss = match (h.decapsulate)(kem_seed, kem_ct) {
+      Some(s) if s.length() == 32 => {
+        zero_bytes(kem_seed)
+        s
+      }
+      _ => {
+        zero_bytes(kem_seed)
+        zero_bytes(shared)
+        return Err("vault_unsealed: this key does not open it")
+      }
+    }
+    let key = match hybrid_seal_key(kem_ss, shared, eph_pub, my_x_pub, kem_ct, my_ek, hybrid_seal_info) {
+      Ok(k) => k
+      Err(_) => return Err("vault_unsealed: this key does not open it")
+    }
+    let plain = crypto::chacha20_poly1305_open(key, Bytes::new(12), context, ct_tag)
+    zero_bytes(key)
+    return match plain {
+      Ok(p) => Ok(p)
+      Err(_) => Err("vault_unsealed: this key does not open it")
+    }
   }
-  let shared = match crypto::x25519(priv_key, eph_pub) {
-    Ok(s) => s
-    Err(_) => return Err("vault_unsealed: this key does not open it")
-  }
-  let key = match seal_key(shared, eph_pub, my_pub) {
-    Ok(k) => k
-    Err(_) => return Err("vault_unsealed: this key does not open it")
-  }
-  let plain = crypto::chacha20_poly1305_open(key, Bytes::new(12), context, slice_of(b, 32, b.length()))
-  zero_bytes(key)
-  match plain {
-    Ok(p) => Ok(p)
-    Err(_) => Err("vault_unsealed: this key does not open it")
-  }
+  Err("vault_invalid: invalid box private key length")
 }
 
 /// An item's ciphertext (`encryptWith`): the 12-byte nonce, then ChaCha20-Poly1305 under `key` with `context`.

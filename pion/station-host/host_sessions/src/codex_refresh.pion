@@ -1,0 +1,276 @@
+import "base_codec"
+import "host_runtime"
+import "host_upkeep"
+import "proc"
+import "sql_db"
+import "station_common"
+import "station_sys"
+
+// A Codex subscription's allowance as ChatGPT's usage endpoint says it, read with the login in its auth.json (quota.ts
+// `codexUsage`), and that login renewed by Codex itself where the endpoint refused it: the app-server Node leases for
+// the profile (codex.ts `Host.start`, `codex_reset_launch` here) asked `account/read` with `refreshToken`, as a running
+// one is asked on `account.renew` (codex.pion), so the renewal is Codex's own under its own lock, then read again once.
+// Only a renewal refused, or a renewed login refused again, says the login is over (quota.ts `codexFailed`'s `login`);
+// one that could not be run says nothing of it.
+
+/// How a call to a profile's app-server went where it gave no result.
+pub enum CodexCallErr {
+  // Not started (no `codex`, its home not made).
+  NotStarted(String)
+  // Gone, or its answer not read, before it answered.
+  Gone(String)
+  // Not answered by the deadline.
+  TimedOut
+  // Answered with an error: its message.
+  Refused(String)
+}
+
+/// One request to a Codex app-server started for it: `initialize`, `initialized`, then `method` with `params`, its
+/// result once answered; what the app-server asks meanwhile is refused as unsupported.
+pub fn codex_app_server_call(w : World, stop : host_runtime::CancelToken, argv : Array[String], env_set : Map[String, String], cwd : String, method : String, params : base_codec::Json) -> Result[base_codec::Json, CodexCallErr] {
+  let rpc = fn(id : Int, m : String, p : base_codec::Json) -> String {
+    base_codec::json_stringify(base_codec::json_obj([("jsonrpc", base_codec::json_str("2.0")), ("id", base_codec::json_int(id)), ("method", base_codec::json_str(m)), ("params", p)])) + "\n"
+  }
+  let mut answer : Result[base_codec::Json, CodexCallErr] = Err(CodexCallErr::TimedOut)
+  let run : Result[Unit, String] = host_runtime::with_child(
+    w,
+    argv,
+    proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd, env_set: env_set, clear_env: true },
+    fn(child : proc::Child) -> Result[Unit, String] {
+      write_line(w, child, rpc(1, "initialize", base_codec::json_obj([("clientInfo", base_codec::json_obj([("name", base_codec::json_str("stillfail")), ("version", base_codec::json_str("1"))]))])))?
+      let scanner = BoundedLineScanner::new(AGENT_FRAME_MAX_BYTES,drop_prefixes=CODEX_DROP_PREFIXES)
+      let deadline = clock_monotonic_us() + 25000000L
+      while !host_runtime::cancelled(stop) && clock_monotonic_us() < deadline {
+        let _ = proc::child_read_stderr_timeout(w, child, 65536, 0)
+        match proc::child_read_stdout_timeout(w, child, 16384, 50)? {
+          Data(bytes) => {
+            let (lines,_) = scanner.push(bytes)
+            for item in lines {
+              let (frame,oversized) = match item.rpc_frame() { Some(pair) => pair; None => continue }
+              let fid = rpc_int_id(frame).unwrap_or(-1)
+              if field(frame, "method") != "" && fid >= 0 {
+                write_line(w, child, unsupported_rpc(prop(frame,"id")))?
+              } else if fid == 1 || fid == 2 {
+                if oversized {
+                  answer = Err(CodexCallErr::Gone("oversized Codex reply"))
+                  return Ok(())
+                }
+                if !matches_null(prop(frame, "error")) {
+                  answer = Err(CodexCallErr::Refused(field(prop(frame, "error"), "message")))
+                  return Ok(())
+                }
+                if fid == 2 {
+                  answer = Ok(prop(frame, "result"))
+                  return Ok(())
+                }
+                write_line(w, child, base_codec::json_stringify(base_codec::json_obj([("jsonrpc", base_codec::json_str("2.0")), ("method", base_codec::json_str("initialized")), ("params", base_codec::json_obj([]))])) + "\n")?
+                write_line(w, child, rpc(2, method, params))?
+              }
+            }
+          }
+          Eof => {
+            answer = Err(CodexCallErr::Gone("codex app-server disconnected"))
+            return Ok(())
+          }
+          Timeout => ()
+        }
+      }
+      Ok(())
+    },
+  )
+  match run {
+    Err(e) if e.contains("No such file") || e.contains("not found") || e.contains("spawn") => Err(CodexCallErr::NotStarted(e))
+    Err(e) => Err(CodexCallErr::Gone(e))
+    Ok(_) => answer
+  }
+}
+
+/// A machine profile's home shares the machine's own login (`codex_reset_launch` links it, machine-logins.ts
+/// `linkCodexAuthSoon`): whether its `auth.json` is that link now. Codex renews a login through the link, writing the
+/// machine's own file (codex-rs login/src/auth/storage_file.rs: "Symlinks retain their target; hard links and read-only
+/// files fail rather than split identity"), so the station never writes the machine's own. Nor does it touch anything
+/// already at the home's `auth.json` (`codex_login_settled`): what is there is used as it is.
+pub fn codex_machine_login_kept(w : World, home : String) -> Bool {
+  let codex = match env_get(w, "CODEX_HOME") { Some(h) if h != "" => h; _ => env_get(w, "HOME").unwrap_or("") + "/.codex" }
+  let _ = station_sys::mkdir_p(home)
+  let dst = home + "/auth.json"
+  let linked = codex_login_settled(codex + "/auth.json", dst)
+  if !linked { io_eprintln(w, "codex: " + home + "/auth.json is not the machine's login and was left as it is: " + codex_home_login_refusal(dst).1) }
+  linked
+}
+
+/// `codex_machine_login_kept` for the machine's own login `src` and the home's `dst`: a link to `src` made where nothing
+/// is at `dst` (a symlink failing on anything there, never made over it); true where `dst` is that link already;
+/// anything else at `dst` (a file of the home's own, a symlink elsewhere or to nothing, a directory) left byte for byte
+/// as it is, false. Nothing is ever removed: between seeing what is there and removing it, another program may put a
+/// login there, which would then be what is lost. Node's `shareFile` (platform/unix.ts:809-818, machine-logins.ts:86-91
+/// "Made again when something replaced it") removes whatever is there and links again; this host does not: a plain
+/// file there is a login something else wrote, lost for good if removed, and kept it is at worst used instead of the
+/// machine's. It also no longer mends a symlink pointing elsewhere (after `CODEX_HOME` moved), as Node does: the person
+/// is told to move it away (`codex_home_login_refusal`). Handed back to Node, Node replaces it by its own rule.
+/// Only what lstat says is not there (ENOENT) is nothing there: one that cannot be looked at (EACCES, ...) may hold a
+/// login of its own, and is left as anything else is.
+fn codex_login_settled(src : String, dst : String) -> Bool {
+  codex_login_settled_with(src, dst, station_sys::lstat_raw_err)
+}
+
+// `codex_login_settled`, `dst` looked at by `look` (station_sys `lstat_raw_err`).
+fn codex_login_settled_with(src : String, dst : String, look : (String) -> Result[String, Int]) -> Bool {
+  if dst == src || station_sys::readlink(dst) == Some(src) { return true }
+  match look(dst) {
+    Err(e) if e == STS_NOT_FOUND => station_sys::symlink(src, dst)
+    _ => false
+  }
+}
+
+// station_sys' code for a path not there (ENOENT, ENOTDIR).
+let STS_NOT_FOUND : Int = -2
+
+/// Why a machine profile's home is not on the machine's Codex login (`codex_login_settled` returning false), with what
+/// to do, and the status a request is refused with: a login of its own (409), a symlink elsewhere or to nothing, or
+/// something not a file (409: move it away), or nothing there, the link not made (500).
+fn codex_home_login_refusal(dst : String) -> (Int, String) {
+  codex_home_login_refusal_with(dst, station_sys::lstat_raw_err)
+}
+
+// `codex_home_login_refusal`, `dst` looked at by `look`: one that cannot be looked at is refused as such (500), never
+// taken for nothing there.
+fn codex_home_login_refusal_with(dst : String, look : (String) -> Result[String, Int]) -> (Int, String) {
+  match look(dst) {
+    Ok(r) if r.starts_with("file|") => (409, "the home already holds a Codex login of its own, not the machine's")
+    Ok(r) if r.starts_with("link|") => (409, "the home's auth.json is a link to " + station_sys::readlink(dst).unwrap_or("nothing") + ", not the machine's login: move it away and try again")
+    Ok(_) => (409, "the home's auth.json is not a file: move it away and try again")
+    Err(e) if e == STS_NOT_FOUND => (500, "cannot link Codex auth.json")
+    Err(_) => (500, "cannot look at the home's auth.json (" + dst + "): let the station read its home and try again")
+  }
+}
+
+// The profiles whose app-server runs here now (`TurnOwner.accounts`, by station and key), told as each starts and ends
+// (codex.pion, codex_runner.pion): an allowance read on a pool's thread knows by it not to start another beside it.
+let CODEX_SERVING : Mutex[Map[String, Int]] = Mutex::new(Map::new())
+
+fn codex_account_profile(key : String) -> String {
+  // (a draining one's key is its profile's, `codex_drain_key`)
+  let at = key.index_of("\u{0}")
+  if at >= 0 { key.slice(0, at) } else { key }
+}
+
+fn codex_serving_key(data : String, key : String) -> String {
+  data + "\u{0}" + codex_account_profile(key)
+}
+
+fn codex_serving_told(data : String, key : String, running : Bool) -> Unit {
+  let k = codex_serving_key(data, key)
+  let m = CODEX_SERVING.lock()
+  let n = m.get(k).unwrap_or(0) + (if running { 1 } else { -1 })
+  if n > 0 { m.set(k, n) } else { let _ = m.remove(k) }
+  CODEX_SERVING.unlock()
+}
+
+fn codex_serving(data : String, profile : String) -> Bool {
+  let m = CODEX_SERVING.lock()
+  let on = m.contains(codex_serving_key(data, profile))
+  CODEX_SERVING.unlock()
+  on
+}
+
+/// A quota read that found the login of a profile whose app-server runs refused: that app-server is asked to renew it
+/// (`account.renew`, codex.pion), so the next read finds it renewed; never another started beside it, whose renewal
+/// would spend the refresh token the running one holds.
+fn codex_renew_running(owner : TurnOwner, id : String, quota_text : String) -> Unit {
+  match base_codec::json_parse(quota_text) {
+    Ok(q) if prop(q, "codexRenew") is Bool(true) => {
+      for key in owner.accounts.keys() {
+        // (one renewal asked at a time: `renew` never filled, the actor never waiting on it)
+        let a = owner.accounts[key]
+        if (key == id || key.starts_with(id + "\u{0}")) && a.renew_asked.fetch_add(1) == 0 { let _ = a.renew.send(1) }
+      }
+    }
+    _ => ()
+  }
+}
+
+/// A profile's ChatGPT allowance, its login renewed once where ChatGPT refused it (`auth_file`: the login read first).
+fn codex_quota_renewing(w : World, stop : host_runtime::CancelToken, data : String, profile : base_codec::Json, auth_file : String, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let first = codex_usage_read(w, stop, data, auth_file, words, now)
+  if !(prop(first, "signedOut") is Bool(true)) || is_borrowed(profile) { return first }
+  if codex_serving(data, field(profile, "id")) {
+    let fs = make_quota("unavailable", [], Some(words.tr("station.quota.codexFailed", [])), now)
+    fs.push(("codexRenew", base_codec::json_bool(true)))
+    return base_codec::json_obj(fs)
+  }
+  let launch = match codex_reset_launch(w, data, profile, station_environment()) {
+    Ok(l) => l
+    Err(_) => return codex_failed_said("", words, now)
+  }
+  let (argv, env_set, codex_home) = launch
+  let renewed = codex_app_server_call(w, stop, argv, env_set, codex_home, "account/read", base_codec::json_obj([("refreshToken", base_codec::json_bool(true))]))
+  if prop(profile, "machine") is Bool(true) { let _ = codex_machine_login_kept(w, codex_home) }
+  let read_again = fn() -> base_codec::Json {
+    let again = codex_usage_read(w, stop, data, codex_home + "/auth.json", words, now)
+    if prop(again, "signedOut") is Bool(true) { codex_login_over(words, now) } else { again }
+  }
+  match renewed {
+    Ok(result) => if matches_null(prop(result, "account")) && prop(result, "requiresOpenaiAuth") is Bool(true) { codex_login_over(words, now) } else { read_again() }
+    Err(Refused(said)) => codex_renewal_refused(said, words, now)
+    Err(TimedOut) => codex_failed_said("codex app-server timed out", words, now)
+    Err(NotStarted(_)) | Err(Gone(_)) => codex_failed_said("", words, now)
+  }
+}
+
+/// A renewal Codex was refused: the login over only where the refusal says so of its refresh token; anything else
+/// classed as Node's `codexFailed` classes what its app-server says (unreached, blocked, a status, or not read), never
+/// taken for a login over, which would take the account out of use until a person signed in again.
+fn codex_renewal_refused(said : String, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let low = station_common::ascii_lower(said)
+  for over in ["401", "invalid_grant", "refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated", "token_revoked", "invalidated oauth token"] {
+    if low.contains(over) { return codex_login_over(words, now) }
+  }
+  codex_failed_said(said, words, now)
+}
+
+fn codex_login_over(words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let fs = make_quota("unavailable", [], Some(words.tr("station.quota.codexLogin", [])), now)
+  fs.push(("signedOut", base_codec::json_bool(true)))
+  base_codec::json_obj(fs)
+}
+
+/// ChatGPT's usage endpoint read with the login in `auth_file` (quota.ts `codexUsage`): one it refused 401 `signedOut`.
+fn codex_usage_read(w : World, stop : host_runtime::CancelToken, data : String, auth_file : String, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let auth = match disk_json(w, auth_file) { Ok(j) => j; Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.codexLogin", [])), now)) }
+  let toks = prop(auth, "tokens")
+  let access_tok = field(toks, "access_token")
+  if access_tok == "" { return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.codexLogin", [])), now)) }
+  let hdrs : Array[(String, String)] = [("authorization", "Bearer " + access_tok), ("user-agent", "codex_cli_rs")]
+  let aid = field(toks, "account_id")
+  if aid != "" { hdrs.push(("chatgpt-account-id", aid)) }
+  let base = env_get(w, "STILLFAIL_CHATGPT_API").unwrap_or("https://chatgpt.com")
+  match profile_http_request(w, stop, data, "GET", base + "/backend-api/wham/usage", hdrs, "", 15000) {
+    Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+      Ok(j) => {
+        let q = codex_usage_of(j, words, now)
+        let wants = match (prop(q, "resetCount"), prop(q, "resetExpiries")) {
+          (Num(n, _), Arr(xs)) => n.to_int() > xs.length()
+          (Num(n, _), _) => n.to_int() > 0
+          _ => false
+        }
+        if !wants { return q }
+        let detail = match profile_http_request(w, stop, data, "GET", base + "/backend-api/wham/rate-limit-reset-credits", hdrs, "", 15000) {
+          Ok((dst, dbody, _)) if dst >= 200 && dst < 300 => match base_codec::json_parse(dbody) { Ok(d) => Some(d); Err(_) => None }
+          _ => None
+        }
+        codex_reset_details(q, detail)
+      }
+      Err(_) => base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.chatgptNoWindows", [])), now))
+    }
+    Ok((st, text, _)) => {
+      // (its login refused: renewed, else its profile checked again to say so, quota.ts `codexUsage`)
+      let refused = quota_refused_saying("ChatGPT ", st, text, words, now)
+      if st != 401 { return refused }
+      let rfs : Array[(String, base_codec::Json)] = match refused { Obj(f) => f.copy(); _ => [] }
+      rfs.push(("signedOut", base_codec::json_bool(true)))
+      base_codec::json_obj(rfs)
+    }
+    Err(_) => quota_unanswered(words.tr("station.quota.unreachable", []), now)
+  }
+}

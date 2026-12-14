@@ -260,6 +260,28 @@ test("blackbox HTTP: progress-prefs (GET/PUT /progress rev resolution, isolation
     const plan = (db.prepare("EXPLAIN QUERY PLAN SELECT json FROM progress_prefs WHERE ws = ?1 AND email = ?2 LIMIT 2").all("w1", "lin@example.com") as any[]).map((x) => x.detail).join("\n");
     assert.ok(plan.includes("progress_prefs_by_email"), plan);
     db.close();
+
+    // Inbox state (GET/PUT /inbox-state): LWW merge, 400/413 validation, member & workspace isolation.
+    assert.deepEqual((await s.ask(s.owner, "GET", "/inbox-state")).json, { state: null });
+    assert.equal((await s.ask(s.owner, "PUT", "/inbox-state", { state: { v: 2, dismissed: {}, snoozed: {} } })).status, 400);
+    assert.equal((await s.ask(s.owner, "PUT", "/inbox-state", "x".repeat(65_537))).status, 413);
+    const future = Date.now() + 3_600_000;
+    const is1 = await s.ask(s.owner, "PUT", "/inbox-state", {
+      state: { v: 1, dismissed: { "connect:st/1@e1": { at: 100 } }, snoozed: { "chat:st/1": { until: future, at: 100, wakeSeq: 2 } } },
+    });
+    assert.equal(is1.status, 200, is1.text);
+    assert.equal(is1.json.state.dismissed["connect:st/1@e1"].at, 100);
+    assert.equal(is1.json.state.snoozed["chat:st/1"].until, future);
+    // Isolation across member and workspace.
+    assert.deepEqual((await s.ask(s.member, "GET", "/inbox-state")).json, { state: null });
+    assert.deepEqual((await s.ask(s.joined, "GET", "/inbox-state")).json, { state: null });
+    // LWW merge: newer deleted tombstone wins over older dismiss while preserving existing snooze.
+    const is2 = await s.ask(s.owner, "PUT", "/inbox-state", {
+      state: { v: 1, dismissed: { "connect:st/1@e1": { at: 200, deleted: true } }, snoozed: {} },
+    });
+    assert.equal(is2.status, 200, is2.text);
+    assert.deepEqual(is2.json.state.dismissed["connect:st/1@e1"], { at: 200, deleted: true });
+    assert.equal(is2.json.state.snoozed["chat:st/1"].until, future);
   } finally {
     await s.close();
   }

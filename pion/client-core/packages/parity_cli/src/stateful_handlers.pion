@@ -1,0 +1,183 @@
+// A station the test's own station answers (`test/parity-stateful.test.mjs`): the session's core is attached to a
+// station whose every request is asked of the test as it is made (`stationReq`, answered as the TypeScript core's
+// station fixture answers the same request), and whose `/events` stream the test tells as it tells the TypeScript
+// core's (`stateful.tell`). Both cores are then fed one station, request for request, event for event.
+
+import "base_codec"
+import "effect"
+import "sync"
+
+/// What the test's station answered a request: its status, headers and bytes; `None` where it could not be reached.
+fn stateful_ask(world : World, method : String, path : String, headers : Array[(String, String)], body : Bytes) -> Option[sync::HttpReply] {
+  let hs : Array[base_codec::Json] = []
+  for h in headers {
+    hs.push(base_codec::json_arr([base_codec::json_str(h.0), base_codec::json_str(h.1)]))
+  }
+  io_println(world, base_codec::json_stringify(base_codec::json_obj([
+    ("stationReq", base_codec::json_obj([
+      ("method", base_codec::json_str(method)),
+      ("path", base_codec::json_str(path)),
+      ("headers", base_codec::json_arr(hs)),
+      ("body", base_codec::json_str(base_codec::base64_encode(body))),
+    ])),
+  ])))
+  let line = match io_read_line(world) { Some(l) => l; None => return None }
+  let j = match base_codec::json_parse(line) { base_codec::JsonParseResult::Ok(j) => j; _ => return None }
+  if j_b(j, "unreached") { return None }
+  let out : Array[(String, String)] = []
+  for h in get_arr(j, "headers") {
+    match h {
+      base_codec::Json::Arr(kv) if kv.length() == 2 => out.push((match kv[0] { base_codec::Json::Str(s) => s; _ => "" }, match kv[1] { base_codec::Json::Str(s) => s; _ => "" }))
+      _ => ()
+    }
+  }
+  Some(sync::HttpReply::{ status: j_i(j, "status"), headers: out, body: base_codec::base64_decode(j_s(j, "body")).unwrap_or(Bytes::new(0)) })
+}
+
+/// The `/events` stream of each station, open now (what `stateful.tell` tells on), and whether it is up.
+struct StatefulStation {
+  mut chunk : Option[(Bytes) -> Unit]
+  mut end : Option[(effect::Exit[Unit]) -> Unit]
+  mut up : Bool
+  mut opened : Int
+  // (each `/events` path the core opened, in order)
+  paths : Array[String]
+  // (as the TypeScript core's fixture's `gate`: a stream asked `since=` is resumed, and one not resumed is told where
+  // the log is, `id: abcdef.<n>`)
+  mut resumes : Bool
+  mut marks : Bool
+  mut marked : Int
+}
+
+let STATEFUL_STATIONS : Map[String, StatefulStation] = Map::new()
+
+fn handle_stateful_op(op : String, args : base_codec::Json, sess : ParityCoreSession, world : World) -> Option[String] {
+  if op == "stateful.attach" {
+    let station = j_s(args, "station")
+    // (the host as the TypeScript core's test host is: its cloud's origin and the app it says it is)
+    sess.core.cloud_origin = j_s(args, "cloudOrigin")
+    sess.core.device_app = j_s(args, "deviceApp")
+    let st = StatefulStation::{ chunk: None, end: None, up: true, opened: 0, paths: [], resumes: j_b(args, "resumes"), marks: j_b(args, "marks"), marked: 0 }
+    STATEFUL_STATIONS.set(station, st)
+    // (its stream says nothing while nothing happens, as the TypeScript core's fixture's does: no pings)
+    let transport = sync::StationTransport::{
+      request_k: fn(method : String, path : String, headers : Array[(String, String)], body : Bytes, k : (effect::Exit[sync::HttpReply]) -> Unit) -> Unit {
+        if !st.up {
+          k(effect::Exit::Failed(effect::EffectError::Custom(BUDGET_UNREACHABLE)))
+          return
+        }
+        match stateful_ask(world, method, path, headers, body) {
+          Some(r) => k(effect::Exit::Succeeded(r))
+          None => k(effect::Exit::Failed(effect::EffectError::Custom(BUDGET_UNREACHABLE)))
+        }
+      },
+      stream_k: fn(path : String, headers : Array[(String, String)], chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        // (a stream other than the events: what the station answers it, whole)
+        match stateful_ask(world, "GET", path, headers, Bytes::new(0)) {
+          Some(r) => { chunk(r.body); k(effect::Exit::Succeeded(())) }
+          None => k(effect::Exit::Failed(effect::EffectError::Custom(BUDGET_UNREACHABLE)))
+        }
+      },
+    }
+    let first = j_s(args, "first")
+    let said : Array[(String, String)] = []
+    for h in get_arr(args, "headers") {
+      said.push((j_s(h, "name"), j_s(h, "value")))
+    }
+    let events = sync::StationEventStream::{
+      open_live_k: None,
+      open_k: fn(path : String, _headers : Array[(String, String)], on_headers : (Array[(String, String)]) -> Unit, on_chunk : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        if !st.up {
+          k(effect::Exit::Failed(effect::EffectError::Custom(BUDGET_UNREACHABLE)))
+          return
+        }
+        st.paths.push(path)
+        st.opened += 1
+        st.chunk = Some(on_chunk)
+        st.end = Some(k)
+        let resumed = st.resumes && path.contains("since=")
+        let hs = said.copy()
+        if resumed { hs.push(("stillfail-resumed", "1")) }
+        on_headers(hs)
+        if first.length() > 0 { on_chunk(first.to_bytes()) }
+        if st.marks && !resumed {
+          st.marked += 1
+          on_chunk(("id: abcdef." + st.marked.to_string() + "\n\n").to_bytes())
+        }
+      },
+    }
+    sess.core.attach_station_transport(station, transport, workspace=j_s(args, "workspace"), event_stream=Some(events))
+    return Some(budget_pending_wire(sess))
+  }
+  if op == "stateful.tell" {
+    // (events on the station's open stream, as its chunk says them)
+    match STATEFUL_STATIONS.get(j_s(args, "station")) {
+      Some(st) => match st.chunk {
+        Some(c) => c(j_s(args, "chunk").to_bytes())
+        None => return Some(err_resp("no stream open"))
+      }
+      None => return Some(err_resp("no such station"))
+    }
+    return Some(budget_pending_wire(sess))
+  }
+  if op == "stateful.end" {
+    // (the station ends its open stream, as a stream's end comes: the core opens it again)
+    match STATEFUL_STATIONS.get(j_s(args, "station")) {
+      Some(st) => {
+        let end = st.end
+        st.chunk = None
+        st.end = None
+        match end {
+          Some(k) => k(effect::Exit::Succeeded(()))
+          None => return Some(err_resp("no stream open"))
+        }
+      }
+      None => return Some(err_resp("no such station"))
+    }
+    return Some(budget_pending_wire(sess))
+  }
+  if op == "stateful.paths" {
+    return match STATEFUL_STATIONS.get(j_s(args, "station")) {
+      Some(st) => {
+        let out : Array[base_codec::Json] = []
+        for p in st.paths { out.push(base_codec::json_str(p)) }
+        Some(ok_resp(base_codec::json_arr(out)))
+      }
+      None => Some(err_resp("no such station"))
+    }
+  }
+  if op == "stateful.sends" {
+    // (how each send said since ended, as its `chat.send.e2e` span says it: its outcome, where it failed, failed or not)
+    let out : Array[base_codec::Json] = []
+    for span in sess.core.take_client_spans() {
+      if j_s(span, "name") != "chat.send.e2e" { continue }
+      let attrs = match base_codec::json_get(span, "attrs") { Some(a) => a; None => base_codec::Json::Null }
+      out.push(base_codec::json_obj([
+        ("outcome", base_codec::json_str(j_s(attrs, "stillfail.outcome"))),
+        ("why", match base_codec::json_get(attrs, "error.type") { Some(w) => w; None => base_codec::json_null() }),
+        ("failed", base_codec::json_bool(j_i(span, "status_code") == 2)),
+      ]))
+    }
+    return Some(ok_resp(base_codec::json_arr(out)))
+  }
+  if op == "stateful.down" {
+    // (the station gone, its stream ended; or back: reached again)
+    match STATEFUL_STATIONS.get(j_s(args, "station")) {
+      Some(st) => {
+        st.up = !j_b(args, "down")
+        if !st.up {
+          let end = st.end
+          st.chunk = None
+          st.end = None
+          match end {
+            Some(k) => k(effect::Exit::Failed(effect::EffectError::Custom(BUDGET_UNREACHABLE)))
+            None => ()
+          }
+        }
+      }
+      None => return Some(err_resp("no such station"))
+    }
+    return Some(budget_pending_wire(sess))
+  }
+  None
+}

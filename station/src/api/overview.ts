@@ -4,9 +4,11 @@
 import { statfs } from "node:fs/promises";
 import { homedir } from "node:os";
 import type { Accounts } from "../accounts/index.ts";
+import { ULTRA } from "../accounts/ultra.ts";
 import { facts } from "../accounts/catalog.ts";
 import { RUNTIME_KINDS, runtimeKind, type RuntimeKind } from "../agents/runtime.ts";
 import type { Cloud } from "../cloud/state.ts";
+import { isHomeManager } from "../accounts/index.ts";
 import { type Viewer, managesStation, readOnly } from "../mesh/credential.ts";
 import { platform } from "../platform/index.ts";
 import type { Lang } from "../ops/i18n.ts";
@@ -238,8 +240,12 @@ export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, roun
   const processes = await processesPromise;
   // (what each profile's home says read off the thread first: accounts/index.ts `homeSays`)
   await roundCached(round, "st:homes", () => d.accounts?.homesReadSoon?.());
-  const profileBundle = roundCached(round, `ws:profiles:${wsScope}`, () => {
-    const profiles = d.accounts?.profilesView(viewer) ?? [];
+  // (and which chats' tasks hold its Colab profiles' machines, each told only to a viewer of that chat's workspace)
+  await roundCached(round, "st:colabHeld", () => d.accounts?.colabHeldSoon?.());
+  const profileBundle = roundCached(round, `ws:profiles:${wsScope}\0${mgrScope}`, () => {
+    const visible = d.accounts?.profilesView(viewer) ?? [];
+    const profiles = d.updates?.marVersion ? visible : visible.map((p) =>
+      Array.isArray(p.runtimes) && p.runtimes.includes("mar") ? { ...p, runtimes: p.runtimes.filter((r: unknown) => r !== "mar") } : p);
     return {
       profiles,
       // Who made each model its profiles run, and its series, as the model catalog says (accounts/catalog.ts): the
@@ -277,6 +283,7 @@ export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, roun
     modelSpeeds: true,
     claudeTui: true,
     continueFailed: true,
+    cancelRefill: true,
     modelMakers: profileBundle.modelMakers,
     contextCaps: profileBundle.contextCaps,
     processes,
@@ -286,21 +293,34 @@ export async function overview(d: OverviewDeps, viewer: Viewer, lang: Lang, roun
     logins: roundCached(round, `ws:logins:${wsScope}`, () => d.accounts?.loginsView(viewer) ?? []),
     apiProviders: roundCached(round, "st:apiProviders", () => d.accounts?.apiProviders() ?? []),
     profileServices: roundCached(round, "st:profileServices", () => d.accounts?.profileServices?.() ?? []),
+    // The runtimes this station can sign in to the Google AI Ultra plan (`accounts/ultra.ts`): a station from before
+    // says none, so clients do not send `login.new` with `plan` to a station that ignores it.
+    ultraRuntimes: roundCached(round, "st:ultraRuntimes", () => (d.accounts !== undefined ? Object.keys(ULTRA) : [])),
     machineLogins: roundCached(round, "st:machineLogins", () => d.accounts?.machineLogins() ?? []),
     // An OpenCode Go profile can be signed in to the OpenCode Console (accounts/console.ts) rather than given a key.
     consoleSignIn: d.accounts !== undefined,
     // A Claude subscription can be given a token `claude setup-token` made rather than signed in (accounts/claude-token.ts:
     // POST /profiles/claude-token, POST /profiles/:id/login-token).
     claudeTokenSignIn: d.accounts !== undefined,
+    canManageAcp: isHomeManager(viewer, d.cloud.state?.workspace ?? null),
     // It shares profiles and skills with its workspaces' other stations (share/index.ts).
     sharing: d.accounts !== undefined,
     // A profile's stations can follow the workspace's whitelist (share/index.ts `allowAuto`).
     shareAllowAuto: d.accounts !== undefined,
     // A profile's models can be enabled or disabled per profile (`PUT /profiles/:id` `disabledModels`).
     profileDisabledModels: d.accounts !== undefined,
+    profileModelDelta: d.accounts !== undefined,
+    profileModelPolicy: d.accounts !== undefined,
     // An owned profile can be disabled per workspace (`PUT /profiles/:id` `withheld`), including the home workspace.
     profileWithheld: d.accounts !== undefined,
-    updates: roundCached(round, `lang:updates:${lang}`, () => d.updates?.get(lang) ?? []),
+    updates: roundCached(round, `lang:updates:${lang}`, () => {
+      const native = { installed: true, latest: null, newer: false, updatable: false, uninstallable: false, state: "idle" } as const;
+      return [
+        ...(d.updates?.get(lang) ?? []),
+        { ...native, id: "acp", name: "ACP", version: null },
+        ...(d.updates?.marVersion ? [{ ...native, id: "mar", name: "Monoid Agent Runtime", version: d.updates.marVersion }] : []),
+      ];
+    }),
     // The folders pinned in its drive (drive/drive.ts), each with whether it can be browsed now; a member who may write
     // browses every folder from the home (`anywhere`).
     // Those of a joined workspace browse only its pinned folders, never the whole machine.

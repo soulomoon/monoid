@@ -240,7 +240,11 @@ final class AdbCore {
         return error instanceof JSONObject ? ((JSONObject) error).optString("code", "") : "";
     }
 
-    /** One of the core's delta ops (client/core-ts delta.ts: set, append, remove at a path) applied to `value`. */
+    /**
+     * One of the core's delta ops (client/core-ts delta.ts: set, append, remove at a path) applied to `value`. An append
+     * adds an array's items to an array, or a string's end to a string (written back to its holder: a string is not
+     * changed in place); anything else is skipped.
+     */
     static Object apply(Object value, JSONObject op) {
         if (op == null) return value;
         JSONArray path = op.optJSONArray("path");
@@ -251,6 +255,7 @@ final class AdbCore {
                 JSONArray more = op.optJSONArray("append");
                 for (int i = 0; more != null && i < more.length(); i++) ((JSONArray) value).put(more.opt(i));
             }
+            if (value instanceof String && op.opt("append") instanceof String) return (String) value + (String) op.opt("append");
             return op.has("remove") ? null : value;
         }
         // down to the parent of the path's last step
@@ -267,8 +272,15 @@ final class AdbCore {
                 }
             } else if (op.has("append")) {
                 Object arr = step(at, last);
-                JSONArray more = op.optJSONArray("append");
-                if (arr instanceof JSONArray) for (int i = 0; more != null && i < more.length(); i++) ((JSONArray) arr).put(more.opt(i));
+                Object more = op.opt("append");
+                if (arr instanceof JSONArray && more instanceof JSONArray) {
+                    JSONArray items = (JSONArray) more;
+                    for (int i = 0; i < items.length(); i++) ((JSONArray) arr).put(items.opt(i));
+                } else if (arr instanceof String && more instanceof String) {
+                    String grown = (String) arr + (String) more;
+                    if (at instanceof JSONObject) ((JSONObject) at).put(String.valueOf(last), grown);
+                    else if (at instanceof JSONArray && last instanceof Number) ((JSONArray) at).put(((Number) last).intValue(), grown);
+                }
             } else if (op.has("remove")) {
                 if (at instanceof JSONObject) ((JSONObject) at).remove(String.valueOf(last));
                 else if (at instanceof JSONArray && last instanceof Number) {

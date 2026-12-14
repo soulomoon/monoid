@@ -1,0 +1,389 @@
+// A chat's entries as its pages of all of it read them, 1:1 with `client/core-ts/src/station/topics.ts` `#letters`
+// (`entries`, `#wholes`) and `client/core-ts/src/views/views.ts` `#things` / `#thingsMade` / `#thingsKept`: how far it
+// goes and whether all is held (one window per turn), all of them for its letters,
+// and for what it said besides words only those that may say it (`store::entry_things_rows`, then the messages their
+// edits change, `store::entry_rows_at`), merged and kept for a few chats till its entries, how far it goes, its people
+// or the language change. Its letters' table is never read for them.
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+/// How many chats' things are kept (`views.ts` `#thingsKept`: those open, and the last ones left).
+let THINGS_KEPT : Int = 6
+
+/// One chat's things merged (`things_merged`), as of what they were made of.
+pub struct ThingsKept {
+  // Keep only the identity. An evicted run releases its people and letters.
+  run : Int64
+  mut latest : Int
+  mut drawn : Option[ThingsDrawn]
+  lang : String
+  keys : String
+  some : Array[base_codec::Json]
+  mut used : Int
+}
+
+/// Reuse the history cursor. Only numbers down to 1 prove the page complete.
+fn ClientCore::page_entry_step(self : ClientCore, st : String, th : Int, high : Int) -> HoleStep {
+  let suffix = self.history_suffix(st, th, high)
+  let step = self.history_hole_window(st, th, suffix)
+  self.history_keep_suffix(entry_span_key(st, th), suffix, step is HoleStep::Below)
+  step
+}
+
+/// Pause before each subsequent window. Recheck the endpoint even if a raw write skipped the hooks.
+fn ClientCore::page_probe(
+  self : ClientCore,
+  st : String,
+  th : Int,
+  key : String,
+  token : Int,
+  current : () -> Bool,
+) -> Unit {
+  self.fork_after_message("things:" + key, fn(done : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let probes = self.chat_page_reads.things_probes
+    if probes.get(key) == Some(token) {
+      if current() {
+        match store::log_max_n(self.db, "entry", st, th) {
+          sql::SqlResult::Ok(n) if n > 0 => {
+            if self.page_entry_step(st, th, n) is HoleStep::Below {
+              self.page_probe(st, th, key, token, current)
+              done(effect::Exit::Succeeded(()))
+              return
+            }
+          }
+          _ => ()
+        }
+        probes.remove(key)
+        self.page_thread_changed(st, th)
+      } else {
+        probes.remove(key)
+      }
+    }
+    done(effect::Exit::Succeeded(()))
+  })
+}
+
+/// A pending probe renders the indexed candidates immediately, without asking for the entire log.
+fn ClientCore::page_entries_ask(self : ClientCore, st : String, th : Int) -> Option[(base_codec::Json, Int, Bool, Int)] {
+  let (summary, last) = match self.page_summary(st, th) {
+    Some(s) => s
+    None => return None
+  }
+  let held_last = match store::log_max_n(self.db, "entry", st, th) {
+    sql::SqlResult::Ok(n) => n
+    sql::SqlResult::Err(_) => return None
+  }
+  let listed_last = last.unwrap_or(0)
+  let latest = if listed_last > held_last { listed_last } else { held_last }
+  if latest <= 0 { return Some((summary, latest, true, held_last)) }
+  let tk = st + "\u{1}" + th.to_string()
+  let pages = self.chat_page_reads
+  if held_last >= latest {
+    if pages.things_probes.contains(tk) { return Some((summary, latest, false, held_last)) }
+    match self.page_entry_step(st, th, latest) {
+      HoleStep::Found(None) => return Some((summary, latest, true, held_last))
+      HoleStep::Found(Some(_)) => ()
+      HoleStep::Error => return None
+      HoleStep::Below => {
+        pages.things_tick += 1
+        let token = pages.things_tick
+        pages.things_probes.set(tk, token)
+        let epoch = self.account_epoch
+        let run = self.run_epoch
+        let db_id = self.db.id
+        let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+        let gen = self.auth.workspace_auth_gen(ws)
+        self.page_probe(st, th, tk, token, fn() -> Bool {
+          self.run_epoch == run && self.account_epoch == epoch && self.db.id == db_id && self.auth.workspace_auth_gen(ws) == gen
+        })
+        return Some((summary, latest, false, held_last))
+      }
+    }
+  }
+  if (match self.chat_page_reads.wholes.get(tk) { Some(w) => w; None => 0 }) < latest {
+    self.chat_page_reads.wholes.set(tk, latest)
+    let _ = self.read_entries_page_k(st, th, "/threads/" + th.to_string() + "/entries?from=1&to=" + latest.to_string(), fn(r : Result[Unit, protocol::CoreError]) -> Unit {
+      match r {
+        Ok(_) => self.page_thread_changed(st, th)
+        // (not read: asked again as it is shown again or goes further)
+        Err(_) => self.page_whole_failed(tk, latest)
+      }
+    })
+  }
+  Some((summary, latest, false, held_last))
+}
+
+/// Parse the old log only once. Count every parsed entry for whole, even a
+/// non-message, but keep only possible letters and the edits of those messages.
+/// A heading in an edit can make a previously discarded message a letter.
+fn ClientCore::page_entries_held(self : ClientCore, st : String, th : Int) -> Option[(base_codec::Json, Array[(Int, base_codec::Json)], Bool)] {
+  let (summary, latest, _, held_last) = match self.page_entries_ask(st, th) {
+    Some(h) => h
+    None => return None
+  }
+  if latest <= 0 { return Some((summary, [], true)) }
+  let run = self.page_entry_run(st, th, held_last)
+  let kept = match run.legacy {
+    Some(c) => c
+    None => LegacyLetters::{ latest: 0, parsed: 0, entries: [], candidates: Map::new() }
+  }
+  if kept.latest < held_last {
+    let entries : Array[(Int, base_codec::Json)] = []
+    match store::log_range(self.db, "entry", st, th, kept.latest + 1, held_last) {
+      sql::SqlResult::Ok(rows) => {
+        self.chat_page_reads.count_history("entry", rows.length())
+        things_parsed(rows, entries)
+      }
+      sql::SqlResult::Err(_) => return Some((summary, [], false))
+    }
+    for e in entries {
+      match present::cj_text(e.1, "kind") {
+        Some("message") => if present::is_letter(e.1, []) { kept.candidates.set(e.0, true) }
+        Some("edit") => match (cj_num_opt(e.1, "target"), present::sent_head(present::cj_text(e.1, "text").unwrap_or(""))) {
+          (Some(target), Some((_, _, _, false))) if target > 0 && target < e.0 => {
+            if target <= kept.latest && !kept.candidates.contains(target) {
+              run.legacy = None
+              return self.page_entries_held(st, th)
+            }
+            kept.candidates.set(target, true)
+          }
+          _ => ()
+        }
+        _ => ()
+      }
+    }
+    for e in entries {
+      let target = match present::cj_text(e.1, "kind") {
+        Some("message") => e.0
+        Some("edit") => cj_num_opt(e.1, "target").unwrap_or(0)
+        _ => continue
+      }
+      if kept.candidates.contains(target) { kept.entries.push(e) }
+    }
+    kept.latest = held_last
+    kept.parsed += entries.length()
+    run.legacy = Some(kept)
+  }
+  Some((summary, kept.entries, kept.parsed >= latest))
+}
+
+fn things_parsed(rows : Array[(Int, String)], out : Array[(Int, base_codec::Json)]) -> Unit {
+  for r in rows {
+    let (n, json) = r
+    match base_codec::json_parse(json) {
+      base_codec::JsonParseResult::Ok(v) => out.push((n, v))
+      _ => ()
+    }
+  }
+}
+
+/// Of a chat's entries `1..latest` held, its messages that say something besides words, merged with their edits
+/// (`present::things_merged`): kept for a few chats (`#thingsKept`), read again only as its entries, how far it goes, who
+/// takes part in it or the language change; read of only the entries that may say it and the messages their edits
+/// change.
+fn ClientCore::page_things_merged(self : ClientCore, st : String, th : Int, summary : base_codec::Json, latest : Int) -> Option[Array[base_codec::Json]] {
+  match self.page_things_read(st, th, summary, latest) {
+    Some(c) => Some(c.some)
+    None => None
+  }
+}
+
+fn ClientCore::page_things_read(self : ClientCore, st : String, th : Int, summary : base_codec::Json, latest : Int) -> Option[ThingsKept] {
+  let pages = self.chat_page_reads
+  let k = st + "\u{1}" + th.to_string()
+  let run = self.page_entry_run(st, th, latest)
+  let keys = present::thread_members(summary).join("\u{1}")
+  pages.things_tick += 1
+  let prefix = match pages.things_kept.get(k) {
+    Some(c) if c.run == run.started && c.lang == self.lang && c.keys == keys => {
+      c.used = pages.things_tick
+      if c.latest == latest { return Some(c) }
+      Some(c)
+    }
+    _ => None
+  }
+  pages.things_kept.remove(k)
+  let low = match prefix { Some(c) => c.latest + 1; None => 1 }
+  let entries : Array[(Int, base_codec::Json)] = []
+  if latest > 0 {
+    pages.things_sql_reads += 1
+    match store::entry_things_rows(self.db, st, th, latest, low=low) {
+      sql::SqlResult::Ok(rows) => {
+        pages.count_history("entry", rows.length())
+        pages.count_work("candidates", rows.length())
+        things_parsed(rows, entries)
+        if prefix.is_some() && entries.length() != rows.length() { return self.page_things_read(st, th, summary, latest) }
+      }
+      sql::SqlResult::Err(_) => return None
+    }
+  }
+  // An edit can change a message anywhere in the prefix, including a plain
+  // message we never read. Retry both passes without that prefix.
+  if prefix.is_some() {
+    for e in entries {
+      if present::cj_text(e.1, "kind") != Some("message") { return self.page_things_read(st, th, summary, latest) }
+    }
+  }
+  // (the messages an edit of them changes that said nothing besides words before it: read too, so it comes out as all
+  // of them merged would)
+  let have : Map[Int, Bool] = Map::new()
+  for e in entries {
+    have.set(e.0, true)
+  }
+  let missing : Array[Int] = []
+  for e in entries {
+    if present::cj_text(e.1, "kind") != Some("edit") {
+      continue
+    }
+    match base_codec::json_get(e.1, "target") {
+      Some(base_codec::Json::Num(t, _)) => {
+        let n = t.to_int()
+        if n >= 1 && n <= latest && have.get(n).is_none() {
+          have.set(n, true)
+          missing.push(n)
+        }
+      }
+      _ => ()
+    }
+  }
+  let all = if missing.length() == 0 {
+    entries
+  } else {
+    let more : Array[(Int, base_codec::Json)] = []
+    match store::entry_rows_at(self.db, st, th, missing) {
+      sql::SqlResult::Ok(rows) => {
+        pages.count_history("entry", rows.length())
+        things_parsed(rows, more)
+      }
+      sql::SqlResult::Err(_) => return None
+    }
+    things_in_order(entries, more)
+  }
+  pages.count_work("thingsMerged", all.length())
+  let some = present::things_merged(summary, all, self.lang)
+  let result = match prefix {
+    Some(c) => {
+      // This buffer is private. The page emits only projections of its items.
+      for m in some { c.some.push(m) }
+      c.latest = latest
+      c
+    }
+    None => ThingsKept::{ run: run.started, latest, lang: self.lang, keys, some, used: pages.things_tick, drawn: None }
+  }
+  if self.db.table_generation("entry") == run.entry_gen {
+    if pages.things_kept.get(k).is_none() && pages.things_kept.length() >= THINGS_KEPT {
+      let mut oldest_key = ""
+      let mut oldest = 2147483647
+      for ok in pages.things_kept.keys() {
+        match pages.things_kept.get(ok) {
+          Some(o) if o.used < oldest => {
+            oldest = o.used
+            oldest_key = ok
+          }
+          _ => ()
+        }
+      }
+      pages.things_kept.remove(oldest_key)
+    }
+    pages.things_kept.set(k, result)
+  }
+  Some(result)
+}
+
+/// Two runs of entries each in order, as one in order.
+fn things_in_order(a : Array[(Int, base_codec::Json)], b : Array[(Int, base_codec::Json)]) -> Array[(Int, base_codec::Json)] {
+  let out : Array[(Int, base_codec::Json)] = []
+  let mut i = 0
+  let mut j = 0
+  while i < a.length() || j < b.length() {
+    if j >= b.length() || (i < a.length() && a[i].0 < b[j].0) {
+      out.push(a[i])
+      i += 1
+    } else {
+      out.push(b[j])
+      j += 1
+    }
+  }
+  out
+}
+
+/// Keep the order separate from the full things page. An image-only read
+/// needs names, placement and ownership but no Markdown trees or cards.
+struct ThingsDrawn {
+  key : String
+  mut things : Option[present::Things]
+  mut parsed : Int
+  mut provisional : Bool
+  order : present::ImageOrder
+  mut indexed : Int
+}
+
+fn ClientCore::things_drawn(self : ClientCore, c : ThingsKept, st : String, th : Int, summary : base_codec::Json, agents : Array[base_codec::Json], images : Bool) -> ThingsDrawn {
+  let people = self.page_people(st, agents, summary)
+  let parts = [people.members.key(), self.cloud_origin, self.viewer_marks.me, base_codec::json_stringify(present::cj_at(summary, "creator"))]
+  for a in agents {
+    let session = present::cj_at(a, "session")
+    for field in ["key", "workspace", "agentText", "runtime", "maker"] {
+      parts.push(base_codec::json_stringify(present::cj_at(session, field)))
+    }
+  }
+  let encoded : Array[base_codec::Json] = []
+  for part in parts { encoded.push(base_codec::json_str(part)) }
+  let key = base_codec::json_stringify(base_codec::json_arr(encoded))
+  let drawn = match c.drawn {
+    Some(d) if d.key == key => d
+    _ => ThingsDrawn::{ key, things: None, parsed: 0, provisional: false, order: present::ImageOrder::new(), indexed: 0 }
+  }
+  c.drawn = Some(drawn)
+  let start = if images { drawn.indexed } else { drawn.parsed }
+  if start == c.some.length() && (images || drawn.things.is_some()) { return drawn }
+  let more : Array[base_codec::Json] = []
+  for i in start..<c.some.length() {
+    let m = c.some[i]
+    if !images || present::cj_arr(m, "attachments").length() > 0 { more.push(m) }
+  }
+  if images {
+    let shown = present::things_shown(more, agents, people, fn(_ : String) -> base_codec::Json { base_codec::json_null() }, self.lang, self.cloud_origin)
+    for m in shown { drawn.order.append(m) }
+    drawn.indexed = c.some.length()
+    self.chat_page_reads.count_work("imageVisits", shown.length())
+    return drawn
+  }
+  let store = self.md_store_for(st)
+  let now = self.choose_now()
+  let md = fn(text : String) -> base_codec::Json {
+    let (tree, old) = views::md_of_kept(store, text, th, now)
+    if old { drawn.provisional = true }
+    views::md_for_origin(tree, self.cloud_origin)
+  }
+  let shown = present::things_shown(more, agents, people, md, self.lang, self.cloud_origin)
+  let things = match drawn.things { Some(t) => t; None => present::Things::new() }
+  things.append(shown)
+  self.chat_page_reads.count_work("thingsVisited", shown.length())
+  drawn.things = Some(things)
+  drawn.parsed = c.some.length()
+  drawn
+}
+
+/// The waiting list owns the lifetime of an older reading. Completion
+/// or cancellation retires only that aggregate, never its image order.
+fn ClientCore::forget_older_things(self : ClientCore, key : String) -> Unit {
+  match self.chat_page_reads.things_kept.get(key) {
+    Some(c) =>
+    match c.drawn {
+      Some(d) if d.provisional => {
+        d.things = None
+        d.parsed = 0
+        d.provisional = false
+      }
+      _ => ()
+    }
+    None => ()
+  }
+}

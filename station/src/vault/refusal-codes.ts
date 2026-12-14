@@ -85,6 +85,13 @@ const VAULT_TEXTS: [string[], string][] = [
   ],
   [
     [
+      "a grant is signed by a vault member's device in the lock",
+      "a cross-workspace grant is signed by its owner's device in the lock",
+    ],
+    "station.refused.vault.deviceNotAdmitted",
+  ],
+  [
+    [
       "secrets now go into the encrypted vault",
       "the item is in the encrypted vault, changed by the app",
       "plain-library secrets are moved into the encrypted vault, not given out",
@@ -100,14 +107,28 @@ const INVALID_TEXTS = new Map<string, string>([
   ["a vault is signed by one of its owner's devices in the lock", "station.refused.vault.signerGone"],
   ["the key ask's device is not an app device in the lock", "station.refused.vault.deviceNotAdmitted"],
   ["the join ask's device is not an app device of that member in the lock", "station.refused.vault.deviceNotAdmitted"],
+  ["an item is signed by a vault member's device in the lock", "station.refused.vault.deviceNotAdmitted"],
   ["only a managing member of the vault may dismiss join requests", "station.refused.vault.notAdmin"],
   ["only a workspace owner or admin may dismiss join requests", "station.refused.workspace.managersOnly"],
 ]);
+/// The same words outside security mode (its `genesis` ""), where the lock a station goes by is each member's own:
+/// their device not on the one this station keeps their vault by is told so, never sent to approve it in security mode.
+const PERSONAL_INVALID_TEXTS = new Map<string, string>([
+  ["the box certificate's device is not an app device in the lock", "station.refused.vault.personalKeyDeviceGone"],
+  ["a vault is signed by one of its owner's devices in the lock", "station.refused.vault.personalSignerGone"],
+  ["the key ask's device is not an app device in the lock", "station.refused.vault.personalDeviceNotAdmitted"],
+  ["the join ask's device is not an app device of that member in the lock", "station.refused.vault.personalDeviceNotAdmitted"],
+  ["an item is signed by a vault member's device in the lock", "station.refused.vault.personalDeviceNotAdmitted"],
+  ["lock is retired", "station.refused.vault.personalLockRetired"],
+  ["this personal lock has been retired", "station.refused.vault.personalLockRetired"],
+]);
 const NEEDS_LOCK_TEXT = "the vault needs the workspace's security mode (its lock) pinned on this station";
+const HANDING_OVER_TEXT = "the previous station has not finished handing over";
 const MEMBER_NOT_IN_LOCK = /^member .+ is not in the lock$/;
 
-/// The code of a vault route's refusal: its legacy `code` and its words (both must be the main line's).
-export function vaultRefusalCode(legacyCode: string, text: string): NoticeCode | undefined {
+/// The code of a vault route's refusal: its legacy `code` and its words (both must be the main line's). `personal`: the
+/// lock the refusal went by is the members' own (no security mode, `genesis` "").
+export function vaultRefusalCode(legacyCode: string, text: string, opts?: { personal?: boolean }): NoticeCode | undefined {
   switch (legacyCode) {
     case "vault_needs_lock":
       return text === NEEDS_LOCK_TEXT ? K("station.refused.vault.needsLock") : undefined;
@@ -118,18 +139,22 @@ export function vaultRefusalCode(legacyCode: string, text: string): NoticeCode |
     case "lock_changed":
       return text === "the workspace's security mode changed while the requests were prepared; try again" ? K("station.refused.vault.lockChanged") : undefined;
     case "lock_unconfirmed":
-      return text === "this device is no longer admitted to the workspace" ? K("station.refused.vault.deviceNotAdmitted") : undefined;
+      return text === "this device is no longer admitted to the workspace" ? K(opts?.personal === true ? "station.refused.vault.personalDeviceNotAdmitted" : "station.refused.vault.deviceNotAdmitted") : undefined;
+    case "vault_handover":
+      return text === HANDING_OVER_TEXT ? K("station.refused.station.stopping") : undefined;
     case "vault_not_admin":
       return text === "only an existing managing admin of this workspace vault may update it" ? K("station.refused.vault.notAdmin") : undefined;
     case "vault_locked":
       return text === "secrets now go into the encrypted vault" ? K("station.refused.vault.nowEncrypted") : undefined;
     case "vault_invalid": {
       if (MEMBER_NOT_IN_LOCK.test(text)) return K("station.refused.vault.memberNotInLock");
-      const key = INVALID_TEXTS.get(text);
+      const key = (opts?.personal === true ? PERSONAL_INVALID_TEXTS.get(text) : undefined) ?? INVALID_TEXTS.get(text);
       return key === undefined ? undefined : K(key);
     }
     case "vault_refused": {
       const key = VAULT_BY_TEXT.get(text);
+      // (a grant signed by no device of the member's own lock: no security mode to approve it in)
+      if (opts?.personal === true && key === "station.refused.vault.deviceNotAdmitted") return K("station.refused.vault.personalDeviceNotAdmitted");
       return key !== undefined ? K(key) : requestRefusalCode(text);
     }
     default:
@@ -171,6 +196,7 @@ export const CLASSIFIED_TEXTS: string[] = [
   ...INVALID_TEXTS.keys(),
   ...SIGNIN_TEXTS.keys(),
   NEEDS_LOCK_TEXT,
+  HANDING_OVER_TEXT,
   PASSWORD_NEEDS_LOCK_TEXT,
   "publish this device's box certificate before requesting to join",
   "that join request was cancelled or superseded before approval",

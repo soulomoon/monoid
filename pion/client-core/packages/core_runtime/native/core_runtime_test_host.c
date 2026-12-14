@@ -14,10 +14,22 @@
 
 #include "core_former_file.h"
 #include "core_worker_slot.h"
+#include "core_runtime_test_queue.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+// ── multi-threaded mode ──
+
+extern void pion_enter_mt(void);
+
+// The runtime's switch to multi-threaded mode, for tests that enter it as an app's host does
+// (`worker_root_ownership_test.pion`): Pion code may not bind `pion_enter_mt` itself.
+void core_runtime_test_enter_mt(void) {
+    pion_enter_mt();
+}
 
 // ── frames the core emitted ──
 
@@ -36,6 +48,7 @@ static void put_bytes(char **buf, size_t *len, const char *p, size_t n) {
 }
 
 int32_t mb_core_emit(const char *json, int64_t len, const uint8_t *bytes, int64_t blen) {
+    measure_reply(json, len);
     if (len > 0) {
         put_bytes(&g_emitted, &g_emitted_len, json, (size_t)len);
     }
@@ -104,6 +117,62 @@ void pion_core_perf_note(const char *line, int64_t len) {
 
 int64_t pion_core_wall_now_ms(void) {
     return g_now_ms;
+}
+
+// The monotonic clock the core times its own work by: moved by the test (`pion_rt_test_set_mono_us`), else still.
+static int64_t g_mono_us = 0;
+
+// A replay times the thread by the CPU time it took (`pion_rt_test_set_mono_real`), so what other processes of a busy
+// machine take meanwhile is not counted; every other test sets the clock. POSIX only (`CLOCK_THREAD_CPUTIME_ID`): the
+// core_runtime tests run on Linux and macOS, and a Windows build of them would read `GetThreadTimes` here.
+static int g_mono_real = 0;
+
+int64_t pion_core_mono_us(void) {
+    if (g_mono_real) {
+        struct timespec ts;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+    }
+    return g_mono_us;
+}
+
+void pion_rt_test_set_mono_real(int32_t on) {
+    g_mono_real = on ? 1 : 0;
+}
+
+void pion_rt_test_set_mono_us(int64_t us) {
+    g_mono_us = us;
+}
+
+// The core thread's CPU time, as the test says (`pion_rt_test_set_cpu_us`), else still.
+static int64_t g_cpu_us = 0;
+
+int64_t pion_core_thread_cpu_us(void) {
+    return g_cpu_us;
+}
+
+void pion_rt_test_set_cpu_us(int64_t us) {
+    g_cpu_us = us;
+}
+
+// The app's messages waiting on the core thread (`core_pion.c` `mb_core_queued`), as the test says; and how long the
+// one being handled waited (`mb_core_taken_wait_ms`).
+void pion_rt_test_set_queued(int64_t n, int64_t taken_wait_ms) {
+    __atomic_store_n(&g_queued, n, __ATOMIC_RELEASE);
+    g_taken_wait_ms = taken_wait_ms;
+}
+
+// What a replay measured, on stderr (`runtime_step_replay_test.pion`).
+void pion_rt_test_say(const char *text, int64_t len) {
+    fwrite(text, 1, (size_t)len, stderr);
+    fputc('\n', stderr);
+}
+
+// The budget a step of the core's thread is held to in a replay, in microseconds (`CORE_STEP_BUDGET_MS`); 0 none.
+int64_t pion_rt_test_step_budget_us(void) {
+    const char *ms = getenv("CORE_STEP_BUDGET_MS");
+    if (ms == NULL || *ms == '\0') return 0;
+    return (int64_t)(strtod(ms, NULL) * 1000.0);
 }
 
 static int32_t g_dscp_supported = 1;
@@ -608,6 +677,10 @@ int32_t pion_core_e2e_handover_auto(void) { return 0; }
 int32_t pion_core_e2e_handover_by_tests(void) { return 0; }
 int32_t pion_core_e2e_trace_requests(void) { return 0; }
 int32_t pion_core_e2e_use_mesh(void) { return 0; }
+int32_t pion_core_e2e_hub_timeout_ms(int32_t which) {
+    (void)which;
+    return 0;
+}
 void pion_core_e2e_emit_trace_line(const char *line, int64_t len) {
     (void)line;
     (void)len;

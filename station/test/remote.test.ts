@@ -1050,6 +1050,51 @@ describe("remote", { concurrency: true }, () => {
     await until("the record goes", () => !existsSync(a.remote.usedPath("s1")));
   });
 
+  test("station_file sends a wake describe first as best effort and still transfers when describe fails", async () => {
+    const { a, b, home, use } = pair();
+    let describeFail: Error | null = null;
+    let fileFail: Error | null = null;
+    const describes: Json[] = [];
+    a.remote.attach(async (target, workspace, request) => {
+      if (target === "" && request.method === "peers") return { workspace: "ws", stations: [{ id: "A" }, { id: "B" }], current: true };
+      if (target !== "B") throw new Error("peer is not another station in this workspace");
+      if (request.method === "describe") {
+        describes.push(request);
+        if (describeFail !== null) throw describeFail;
+      }
+      if ((request.method === "file.put" || request.method === "file.get") && fileFail !== null) throw fileFail;
+      const answer = await answerPeer(b.remote, workspace ?? "ws", "A", overWire(request));
+      if ("error" in answer) throw new Refused(answer.error);
+      return answer.result;
+    });
+    assert.deepEqual(await use("station_task", { station: "B", key: "kf", action: "prepare", command: "cp input.txt out.txt", name: "copy" }), { key: "kf", prepared: true });
+    writeFileSync(join(home, "input.txt"), "hello wake\n");
+    // Wake describe succeeds -> transfer succeeds.
+    describes.length = 0;
+    const up = await use("station_file", { station: "B", key: "kf", direction: "upload", path: "input.txt", local: "input.txt" });
+    assert.deepEqual(up, { uploaded: join(home, "input.txt"), bytes: 11 });
+    assert.equal(describes.length, 1);
+    assert.equal(describes[0].wake, true);
+    // Wake describe fails (e.g. Hub disconnected with hub.fallback=false) -> direct transfer still runs and succeeds.
+    describes.length = 0;
+    describeFail = new NoLink("the hub is not connected");
+    const down = await use("station_file", { station: "B", key: "kf", direction: "download", path: "input.txt", local: "copy.txt" });
+    assert.deepEqual(down, { downloaded: join(home, "copy.txt"), bytes: 11 });
+    assert.equal(readFileSync(join(home, "copy.txt"), "utf8"), "hello wake\n");
+    assert.equal(describes.length, 1);
+    assert.equal(describes[0].wake, true);
+    // Both wake describe and transfer fail -> error reports transfer failure with wake failure beside it.
+    describes.length = 0;
+    describeFail = new Error("wake_failed: sandbox refused");
+    fileFail = new NoLink("peer unreachable");
+    await assert.rejects(
+      use("station_file", { station: "B", key: "kf", direction: "download", path: "input.txt", local: "copy2.txt" }),
+      (e: Error) => e.message.includes("peer unreachable") && e.message.includes("wake_failed: sandbox refused"),
+    );
+    assert.equal(describes.length, 1);
+    assert.equal(describes[0].wake, true);
+  });
+
   /// A station's load as one that measures it says it.
   const loadOf = (busy: number, turns: number): Load => ({
     os: "macOS 15.6", arch: "arm64", cpus: 10, cpuModel: "Apple M1 Pro", cpuBusy: { share: busy, seconds: 60 }, loadAvg: [1.5, 2, 2.5],

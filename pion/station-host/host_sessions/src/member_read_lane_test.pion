@@ -1,0 +1,404 @@
+import "host_runtime"
+import "host_http"
+import "host_mesh"
+import "readops_local"
+import "sql_db"
+import "station_store"
+import "station_sys"
+import "base_codec"
+import "host_shim"
+import "host_native"
+
+// The members' read lane in tests: a lane with no threads of its own, its queues taken by the test (`capture_lane`),
+// and the lane's own cases.
+
+fn capture_lane(data : String) -> MemberReadLane {
+  let lane = MemberReadLane::{
+    path: canonical_db_path(data + "/stillfail.db"),
+    fast: LaneQueue::new(0, LANE_FAST_MOST),
+    slow: LaneQueue::new(0, LANE_SLOW_MOST),
+    stopped: AtomicInt::new(0),
+    stop_word: sql_db::stop_word(),
+    gate: Mutex::new(()),
+    held_next: Mutex::new([]),
+    held_in_sql: Mutex::new([]),
+    closed_tell: Mutex::new([]),
+    waited: Mutex::new([]),
+    ends_taken: AtomicInt::new(0),
+    actor: ActorTurns::new(),
+  }
+  register_lane(lane)
+  lane
+}
+
+/// The next job queued on either of `lane`'s queues, the fast first.
+fn MemberReadLane::take(self : MemberReadLane) -> Option[LaneJob] {
+  for q in [self.fast, self.slow] {
+    match q.queue.try_recv() {
+      Ok(Some(j)) => {
+        let _ = q.held.fetch_add(-1)
+        return Some(j)
+      }
+      _ => ()
+    }
+  }
+  None
+}
+
+fn attach_test_lane(ev : MemberEvents, pool : WaitPool, box : host_runtime::Mailbox[Request]) -> Unit {
+  ev.attach_pool(pool, box)
+  let _ = capture_lane(ev.data)
+}
+
+fn lane_take(ev : MemberEvents) -> Option[LaneJob] {
+  match member_read_lane_for(ev.data) {
+    Some(l) => l.take()
+    None => None
+  }
+}
+
+// A batch's reads run at once on `db` (a store in memory) in the lane's stead: what the lane would answer.
+fn inline_hand(db : sql_db::Db, now_ms : Int64, moved : () -> String, wholes : Array[host_http::Reply] = []) -> (LaneJob) -> Unit {
+  fn(job : LaneJob) -> Unit {
+    match job {
+      Line(l) => l.run_with(ReadConn::of(db), now_ms, moved, None)
+      Whole(b) => wholes.push(b.read(ReadConn::of(db), now_ms, moved, None))
+      _ => panic("not a batch's read")
+    }
+  }
+}
+
+// `batch_open_at` with its reads run at once: a whole batch's answer as it was read (None: a stream opened).
+fn batch_open_now(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : String, names : Map[String, String], ask : host_mesh::MemberAsk, now_ms : Int64, moved : () -> String) -> Option[host_http::Reply] {
+  let wholes : Array[host_http::Reply] = []
+  match batch_open_at(batches, data, names, ask, inline_hand(db, now_ms, moved, wholes=wholes)) {
+    Some(r) => Some(r)
+    None => if wholes.length() > 0 { Some(wholes[0]) } else { None }
+  }
+}
+
+fn batch_next_now(batches : Map[Int64, MemberBatch], db : sql_db::Db, data : String, names : Map[String, String], token : Int64, now_ms : Int64, moved : () -> String) -> Unit {
+  batch_next_at(batches, data, names, token, inline_hand(db, now_ms, moved))
+}
+
+// A store in memory (or at `file`) with 600 sessions whose list index is not built yet: `session_list_step` takes
+// three steps.
+fn mrl_unlisted_db(file~ : String = ":memory:") -> sql_db::Db {
+  let db = match sql_db::Db::create(file) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  debug_assert(db.exec("DROP TABLE IF EXISTS session_list_rows; DROP TABLE IF EXISTS session_list_replaced; DROP TABLE IF EXISTS session_list_meta;").is_ok(), "drop session list")
+  let seeded = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<600 {
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'chat','thread','claude','p','/w',?1,1,?2,'w1')", [base_codec::json_str("s" + i.to_string()), base_codec::json_int(i + 1)])?
+    }
+    Ok(())
+  })
+  debug_assert(seeded.is_ok(), "seed 600 sessions")
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "install_session_list_index")
+  db
+}
+
+fn mrl_list_complete(db : sql_db::Db) -> Bool {
+  match db.first("SELECT complete FROM session_list_meta WHERE id=1", []) {
+    Ok(Some(r)) => sql_db::row_int(r, "complete") == 1
+    _ => false
+  }
+}
+
+test "read lane: bring_on takes at most its steps and its clock's 200 ms inline, then leaves the rest to the builder" {
+  let missing = "session list index is still being prepared"
+  // (no budget: as a wait pool's read, every step it needs)
+  let db0 = mrl_unlisted_db()
+  debug_assert(bring_on(ReadConn::of(db0), missing, host_runtime::CancelToken::new(), None) == Ok(true), "unbounded read brings it all on")
+  debug_assert(mrl_list_complete(db0), "list complete after an unbounded bring")
+  db0.close()
+  // (two steps allowed: the third is not taken, the read says not ready, the list is the builder's)
+  let db1 = mrl_unlisted_db()
+  let path = "/tmp/read-lane-bring-" + host_shim::pid().to_string() + "/stillfail.db"
+  let b = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=false)
+  set_active_read_index_builder(Some(b))
+  let conn1 = ReadConn::{ ..ReadConn::of(db1), path: path }
+  let two = BringBudget::{ ..BringBudget::with_clock(fn() -> Int64 { 0L }, false), steps: 2 }
+  debug_assert(bring_on(conn1, missing, host_runtime::CancelToken::new(), Some(two)) == Err(BRING_OVER), "past its steps the read is not ready")
+  debug_assert(!mrl_list_complete(db1), "the list is not complete after 2 of 3 steps")
+  let p = b.pending.lock()
+  let left = p.contains(KEY_SESSION_LIST)
+  b.pending.unlock()
+  debug_assert(left, "what is left is the builder's (KEY_SESSION_LIST pending)")
+  set_active_read_index_builder(None)
+  db1.close()
+  // (the clock past 200 ms after the first step: one step, then not ready)
+  let db2 = mrl_unlisted_db()
+  let ticks : Array[Int64] = [0L]
+  let clock = fn() -> Int64 { let t = ticks[0]; ticks[0] = t + 150L; t }
+  let timed = BringBudget::with_clock(clock, false)
+  debug_assert(bring_on(ReadConn::of(db2), missing, host_runtime::CancelToken::new(), Some(timed)) == Err(BRING_OVER), "past 200 ms the read is not ready")
+  debug_assert(!mrl_list_complete(db2), "not complete after the clock ran out")
+  // (within both: 32 steps and a still clock bring the whole list on)
+  debug_assert(bring_on(ReadConn::of(db2), missing, host_runtime::CancelToken::new(), Some(BringBudget::with_clock(fn() -> Int64 { 0L }, false))) == Ok(true), "within the budget it is brought on")
+  debug_assert(mrl_list_complete(db2), "complete within the budget")
+  db2.close()
+}
+
+test "read lane: bring_on held off by another writer leaves the rest to the builder, the read not ready" {
+  let dir = "/tmp/read-lane-held-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let file = dir + "/stillfail.db"
+  let seeded = mrl_unlisted_db(file=file)
+  let b = ReadIndexBuilder::new(file, host_runtime::CancelToken::new(), handover_open=false)
+  set_active_read_index_builder(Some(b))
+  let rdb = match sql_db::Db::attach(file) { Ok(d) => d; Err(e) => panic(e.message) }
+  // (the lane's connection: its writer opened at need, with its short wait)
+  let conn = ReadConn::{ db: rdb, path: file, writer: None, same: false, stop: None, memory_cache: readops_local::MemoryCache::new() }
+  let got : Array[Result[Bool, String]] = []
+  // (another writer holds the store all through the read's bringing on)
+  let held = seeded.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("UPDATE sessions SET title='held' WHERE key='s0'", [])?
+    got.push(bring_on(conn, "session list index is still being prepared", host_runtime::CancelToken::new(), Some(BringBudget::with_clock(fn() -> Int64 { 0L }, true))))
+    Ok(())
+  })
+  debug_assert(held.is_ok(), "the holder's write")
+  debug_assert(got.length() == 1 && got[0] == Err(BRING_OVER), "held off, the read is not ready (503), never failed: " + got.length().to_string())
+  debug_assert(!mrl_list_complete(seeded), "nothing brought on while held")
+  let p = b.pending.lock()
+  let left = p.contains(KEY_SESSION_LIST)
+  b.pending.unlock()
+  debug_assert(left, "the list is the builder's (KEY_SESSION_LIST pending)")
+  // (let go of, the same read brings it on)
+  debug_assert(bring_on(conn, "session list index is still being prepared", host_runtime::CancelToken::new(), Some(BringBudget::with_clock(fn() -> Int64 { 0L }, true))) == Ok(true), "brought on once let go")
+  set_active_read_index_builder(None)
+  conn.close()
+  seeded.close()
+}
+
+test "read lane: only a shown read's writes go before the builder's background ones" {
+  let path = "/tmp/read-lane-fg-" + host_shim::pid().to_string() + "/stillfail.db"
+  for shown in [true, false] {
+    let db = mrl_unlisted_db()
+    let b = ReadIndexBuilder::new(path, host_runtime::CancelToken::new(), handover_open=true)
+    set_active_read_index_builder(Some(b))
+    let seen : Array[Int] = []
+    db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, _st : Int) -> Unit {
+      if seen.length() == 0 && sql.contains("session_list") { seen.push(b.fg_writes.load()) }
+    }))
+    let conn = ReadConn::{ ..ReadConn::of(db), path: path }
+    let _ = bring_on(conn, "session list index is still being prepared", host_runtime::CancelToken::new(), Some(BringBudget::with_clock(fn() -> Int64 { 0L }, shown)))
+    db.set_query_observer(None)
+    debug_assert(seen.length() == 1, "the step wrote")
+    debug_assert(seen[0] == (if shown { 1 } else { 0 }), "foreground write marked only for a shown read, shown=" + shown.to_string() + " got " + seen[0].to_string())
+    debug_assert(b.fg_writes.load() == 0, "foreground mark let go after the step")
+    set_active_read_index_builder(None)
+    db.close()
+  }
+}
+
+test "read lane: a store in memory is refused, never read some other way" {
+  debug_assert(ReadConn::attach(":memory:").is_err(), ":memory: refused")
+  debug_assert(ReadConn::attach("").is_err(), "no file refused")
+}
+
+test "read lane: an actor's read is kept till its ask is answered, handed to the queue its wait says, refused busy when full" {
+  let dir = "/tmp/read-lane-kept-" + host_shim::pid().to_string()
+  let _ = station_sys::mkdir_p(dir)
+  let owner = wt_test_owner(dir)
+  let inbox = host_mesh::PlaneInbox::new()
+  let v = host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "owner", workspace: "w1", device: "d1", home: true, lock_base: None, lock_proof: None }
+  let ask1 = host_mesh::MemberAsk::new(v, "GET", "/threads/1/entries?after=3", "{}", "", 1L, inbox)
+  let r1 = read_later(owner, ask1, LaneAsked::Route("/threads/1/entries", "after=3", None), wait=read_wait_of("/threads/1/entries", "after=3"))
+  debug_assert(is_later(r1) && r1.body == dir, "a kept read's reply is no answer")
+  let ask2 = host_mesh::MemberAsk::new(v, "GET", "/sessions/s1/transcript", "{}", "", 2L, inbox)
+  let _ = op_later(owner, ask2, "en", "transcriptFile", [("key", base_codec::json_str("s1"))])
+  let lane = capture_lane(dir)
+  hand_reads(dir)
+  debug_assert(take_kept_reads(dir).length() == 0, "handed on, none kept")
+  match lane.fast.queue.try_recv() {
+    Ok(Some(LaneJob::Read(r))) => debug_assert(r.wait is ReadWait::WaitSync, "a page past what is shown is sync")
+    _ => panic("first read on the fast queue")
+  }
+  match lane.fast.queue.try_recv() {
+    Ok(Some(LaneJob::Read(r))) => match r.what {
+      Op(op, fields, _) => debug_assert(op == "transcriptFile" && fields.contains("\"s1\""), "the op and its fields kept: " + fields)
+      _ => panic("an op read")
+    }
+    _ => panic("second read on the fast queue")
+  }
+  // (a full queue refuses at once, its asker told busy with its code)
+  let full = MemberReadLane::{ ..lane, fast: LaneQueue::new(0, 0) }
+  let ask3 = host_mesh::MemberAsk::new(v, "GET", "/chats", "{}", "", 3L, inbox)
+  debug_assert(!full.submit(LaneJob::Read(LaneRead::{ what: LaneAsked::Route("/chats", "", None), to: LaneTo::Member(ask3, LaneAfter::Answer), data: dir, names: names_copy(Map::new()), wait: ReadWait::WaitShown, cancel: host_runtime::CancelToken::new() })), "full queue refuses")
+  let mut busy = false
+  while true {
+    match inbox.input.try_recv() {
+      Ok(Some(host_mesh::PlaneMessage::Told(t, st, _, body))) if t == 3L && st == 503 => busy = body.contains("\"key\":\"station.refused.busy\"")
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  debug_assert(busy, "the asker is told 503 station.refused.busy")
+  debug_assert(full.fast.refused.load() == 1, "counted refused")
+}
+
+test "read lane: what the actor's connection ran serving a read is told by the meter: the gate, other reads, the rest" {
+  let db = match sql_db::Db::create(":memory:") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(db.exec("CREATE TABLE sessions(key TEXT PRIMARY KEY, ws TEXT); CREATE TABLE thread_sessions(thread INTEGER, session TEXT); CREATE TABLE kept(n INTEGER)").is_ok(), "schema")
+  let before = db.meter_mark()
+  debug_assert(db.first("SELECT 1 AS n", []).is_ok(), "a statement just before the mark")
+  let turns = ActorTurns::new()
+  let mark = db.meter_mark()
+  let _ = db.first(SEEN_SESSION_SQL, [base_codec::json_str("chat:a")])
+  let _ = db.all(SEEN_THREAD_SQL, [sql_db::int64_to_json(7L)])
+  let _ = db.all(SEEN_THREAD_SQL, [sql_db::int64_to_json(8L)])
+  let _ = db.all("SELECT n FROM kept WHERE n > ?1", [sql_db::int64_to_json(0L)])
+  let _ = db.run("INSERT INTO kept(n) VALUES (?1)", [sql_db::int64_to_json(1L)])
+  let (ran, whole) = db.ran_since(mark)
+  debug_assert(whole, "all told")
+  turns.note(ran, whole)
+  debug_assert(turns.gate.load() == 3 && turns.gate_most.load() == 3, "the gate's three: " + turns.gate.load().to_string())
+  debug_assert(turns.reads.load() == 1 && turns.writes.load() == 1 && turns.lost.load() == 0, "one other read, one write")
+  let prints = turns.read_prints.lock()
+  let named = prints.get(sql_db::fingerprint_of("SELECT n FROM kept WHERE n > ?1"))
+  turns.read_prints.unlock()
+  debug_assert(named is Some(_), "the other read named by its fingerprint")
+  // (the statement just before the mark is not this read's, however close in time)
+  let (all, _) = db.ran_since(before)
+  debug_assert(all.length() == ran.length() + 1, "what ran before the mark is left out")
+  for p in ran { debug_assert(p.text != "SELECT ? AS n", "not the one before") }
+  // More than the meter keeps of a connection's last statements: the read is told as lost, never as having run less.
+  let again = db.meter_mark()
+  for _ in 0..<1025 { let _ = db.first(SEEN_SESSION_SQL, [base_codec::json_str("chat:b")]) }
+  let (ran2, whole2) = db.ran_since(again)
+  debug_assert(!whole2, "past what is kept: not whole")
+  turns.note(ran2, whole2)
+  debug_assert(turns.lost.load() == 1, "counted lost")
+  db.close()
+}
+
+test "read lane: once its stop word is said a lane's connections start nothing, the writer bring_on opens too" {
+  let dir = "/tmp/read-lane-stop-" + host_shim::pid().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let file = dir + "/stillfail.db"
+  let seeded = mrl_unlisted_db(file=file)
+  let b = ReadIndexBuilder::new(file, host_runtime::CancelToken::new(), handover_open=false)
+  set_active_read_index_builder(Some(b))
+  let word = sql_db::stop_word()
+  let conn = match ReadConn::attach(file, stop=Some(word)) { Ok(c) => c; Err(e) => panic(e) }
+  debug_assert(!conn.stopped() && conn.db.all("SELECT 1", []).is_ok(), "not said: the lane's connection reads")
+  sql_db::stop_word_say(word)
+  debug_assert(conn.stopped(), "said: the connection knows its lane stopped")
+  debug_assert(conn.db.all("SELECT 1", []).is_err(), "said: no statement starts on the reads' connection")
+  // (the writer opened after the word was said, as `bring_on` opens it at its first need: stopped on it too)
+  let missing = "session list index is still being prepared"
+  debug_assert(bring_on(conn, missing, host_runtime::CancelToken::new(), Some(BringBudget::with_clock(fn() -> Int64 { 0L }, true))) != Ok(true), "said: bring_on brings nothing on")
+  match conn.writer {
+    Some(d) => debug_assert(d.all("SELECT 1", []).is_err(), "said: no statement starts on the writer")
+    None => ()
+  }
+  debug_assert(!mrl_list_complete(seeded), "nothing written once said")
+  set_active_read_index_builder(None)
+  conn.close()
+  seeded.close()
+}
+
+test "read lane: SharedOf and SessionsOf use BringBudget::whole() so multi-step bring_on never fails with BRING_OVER 503" {
+  // 1) Verify the exact budget MemberReadLane::run passes to SharedOf/SessionsOf allows >BRING_STEPS and completes
+  //    multi-step bring_on without hitting BRING_OVER (whereas a 200ms / 32-step lane budget would reject).
+  let b = lane_events_bring_budget()
+  if !b.waits || b.steps <= BRING_STEPS {
+    panic("lane_events_bring_budget must be unbounded whole() budget")
+  }
+  for _ in 0..<(BRING_STEPS + 5) {
+    if !b.take() {
+      panic("lane_events_bring_budget exhausted before BRING_STEPS + 5")
+    }
+  }
+  debug_assert(host_native::acquire_shell(scratch("mrl-events-whole-shell")), "acquire_shell")
+  let dir = scratch("mrl-events-whole")
+  let st = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  debug_assert(db.exec("DROP TABLE IF EXISTS session_list_rows; DROP TABLE IF EXISTS session_list_replaced; DROP TABLE IF EXISTS session_list_meta;").is_ok(), "drop session list")
+  let seeded = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<600 {
+      let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES(?1,'chat','thread','claude','p','/w',?1,1,?2,'w1')", [base_codec::json_str("s" + i.to_string()), base_codec::json_int(i + 1)])?
+    }
+    Ok(())
+  })
+  debug_assert(seeded.is_ok(), "seed 600 sessions")
+  debug_assert(station_store::install_session_list_index(db).is_ok(), "install_session_list_index")
+  let missing = "session list index is still being prepared"
+  let res = bring_on(ReadConn::of(db), missing, host_runtime::CancelToken::new(), Some(lane_events_bring_budget()))
+  if res != Ok(true) || !mrl_list_complete(db) {
+    panic("lane_events_bring_budget must complete multi-step bring_on without BRING_OVER")
+  }
+  debug_assert(read_indexes(db).is_ok(), "read indexes")
+
+  // 2) Execute SharedOfJob and SessionsOfJob with lane_events_bring_budget() and confirm both succeed (no 503 / fail_shared).
+  let box_r : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match box_r { Ok(m) => m; Err(e) => panic(e) }
+  let shared_reply : Channel[SharedOfDone] = Channel::new(1)
+  let sjob = SharedOfJob::{
+    data: dir,
+    db_path: dir + "/stillfail.db",
+    names: [].to_imm(),
+    sessions: ["s0"].to_imm(),
+    threads: [].to_imm(),
+    whole: false,
+    seq: 1L,
+    is_baseline: false,
+    box: box,
+    reply: shared_reply,
+    cancel: host_runtime::CancelToken::new(),
+  }
+  sjob.execute(ReadConn::of(db), 1000L, bring=Some(lane_events_bring_budget()))
+  match shared_reply.try_recv() {
+    Ok(Some(done)) if done.ok && done.seq == 1L => ()
+    Ok(Some(done)) => panic("SharedOfJob failed: ok=" + done.ok.to_string() + " body=" + done.body)
+    _ => panic("SharedOfJob with lane_events_bring_budget did not deliver reply")
+  }
+
+  let sessions_reply : Channel[SessionsOfDone] = Channel::new(1)
+  let kjob = SessionsOfJob::{
+    data: dir,
+    db_path: dir + "/stillfail.db",
+    names: [].to_imm(),
+    keys: ["s0"].to_imm(),
+    seq: 2L,
+    box: box,
+    reply: sessions_reply,
+    cancel: host_runtime::CancelToken::new(),
+  }
+  kjob.execute(ReadConn::of(db), 1000L, bring=Some(lane_events_bring_budget()))
+  match sessions_reply.try_recv() {
+    Ok(Some(done)) if done.ok && done.seq == 2L && done.told.contains("\"s0\"") => ()
+    Ok(Some(done)) => {
+      host_native::release_shell()
+      db.close()
+      panic("SessionsOfJob reply failed: ok=" + done.ok.to_string() + " seq=" + done.seq.to_string() + " told=" + done.told)
+    }
+    _ => {
+      host_native::release_shell()
+      db.close()
+      panic("SessionsOfJob with lane_events_bring_budget did not deliver reply")
+    }
+  }
+  let mut saw_session = false
+  let mut last_told = ""
+  while true {
+    match box.try_recv() {
+      Ok(Some(Request::SessionsOfRead(done))) => {
+        last_told = done.told
+        if done.ok && done.seq == 2L && done.told.contains("\"s0\"") {
+          saw_session = true
+        }
+      }
+      Ok(Some(_)) => ()
+      _ => break
+    }
+  }
+  if !saw_session {
+    host_native::release_shell()
+    db.close()
+    panic("SessionsOfJob with lane_events_bring_budget must deliver summary for s0; got=" + last_told)
+  }
+  host_native::release_shell()
+  db.close()
+}

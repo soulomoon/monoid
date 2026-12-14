@@ -1,0 +1,227 @@
+// The changing table as workspaceMarks reads it. A transaction names the old and new keys of each operation.
+// Only operations on that key can affect its archive or its settled cards.
+
+import "sql"
+import "store"
+
+struct MarksChangeKeys {
+  ids : Map[String, Bool]
+  threads : Map[Int, Bool]
+  mut full_reloaded : Bool
+}
+
+fn MarksChangeKeys::new() -> MarksChangeKeys {
+  MarksChangeKeys::{ ids: Map::new(), threads: Map::new(), full_reloaded: false }
+}
+
+fn MarksChangeKeys::clear(self : MarksChangeKeys) -> Unit {
+  self.ids.clear()
+  self.threads.clear()
+  self.full_reloaded = false
+}
+
+// A reload can remove keys. Keep the old keys and any outstanding removals until this reader catches up.
+fn MarksChangeKeys::include_all(self : MarksChangeKeys, c : MarksChanging) -> Unit {
+  for k in c.by_id.keys() { self.ids.set(k, true) }
+  for th in c.by_thread.keys() { self.threads.set(th, true) }
+}
+
+struct MarksChanging {
+  rows_by_op : Map[Int, store::ChangingRow]
+  id_ops : Map[String, Map[Int, ChatChangeOverlay]]
+  thread_ops : Map[Int, Map[Int, ChatChangeOverlay]]
+  by_id : Map[String, ChatChangeOverlay]
+  by_thread : Map[Int, ChatChangeOverlay]
+  mut rev : Int
+  overlay : MarksChangeKeys
+  outbox : MarksChangeKeys
+  unsent : MarksChangeKeys
+}
+
+fn marks_changing_none() -> MarksChanging {
+  MarksChanging::{
+    rows_by_op: Map::new(),
+    id_ops: Map::new(),
+    thread_ops: Map::new(),
+    by_id: Map::new(),
+    by_thread: Map::new(),
+    rev: 0,
+    overlay: MarksChangeKeys::new(),
+    outbox: MarksChangeKeys::new(),
+    unsent: MarksChangeKeys::new(),
+  }
+}
+
+fn MarksChanging::readers(self : MarksChanging) -> Array[MarksChangeKeys] {
+  [self.overlay, self.outbox, self.unsent]
+}
+
+// The last archive by operation id wins. Card membership is independent of order.
+fn marks_merge_ops(ops : Map[Int, ChatChangeOverlay]) -> ChatChangeOverlay {
+  let mut archive : Option[Bool] = None
+  let mut last = 0
+  let merged = empty_change_overlay()
+  for id in ops.keys() {
+    match ops.get(id) {
+      Some(ov) => {
+        if ov.archive_override.is_some() && (archive.is_none() || id > last) {
+          last = id
+          archive = ov.archive_override
+        }
+        for n in ov.dismissed { merged.dismissed.push(n) }
+        for n in ov.closed_cards { merged.closed_cards.push(n) }
+      }
+      None => ()
+    }
+  }
+  ChatChangeOverlay::{ ..merged, archive_override: archive }
+}
+
+fn marks_change_op[K](
+  index : Map[K, Map[Int, ChatChangeOverlay]],
+  merged : Map[K, ChatChangeOverlay],
+  key : K,
+  id : Int,
+  ov : ChatChangeOverlay,
+  add : Bool,
+) -> Unit {
+  let ops = match index.get(key) {
+    Some(m) => m
+    None => {
+      let m : Map[Int, ChatChangeOverlay] = Map::new()
+      index.set(key, m)
+      m
+    }
+  }
+  if add { ops.set(id, ov) } else { ops.remove(id) }
+  if ops.length() == 0 {
+    index.remove(key)
+    merged.remove(key)
+  } else {
+    merged.set(key, marks_merge_ops(ops))
+  }
+}
+
+fn marks_relevant(ov : ChatChangeOverlay) -> Bool {
+  ov.archive_override.is_some() || ov.dismissed.length() > 0 || ov.closed_cards.length() > 0
+}
+
+fn MarksChanging::index_row(self : MarksChanging, row : store::ChangingRow, add : Bool, notify : Bool) -> Bool {
+  if j_bool(parse_json_or_null(row.json), "restoreGuard") { return false }
+  let (ids, threads) = collect_changing_overlays([row])
+  let mut relevant = false
+  for k in ids.keys() {
+    match ids.get(k) {
+      Some(ov) if marks_relevant(ov) => {
+        relevant = true
+        marks_change_op(self.id_ops, self.by_id, k, row.id, ov, add)
+        if notify { for reader in self.readers() { reader.ids.set(k, true) } }
+      }
+      _ => ()
+    }
+  }
+  for th in threads.keys() {
+    match threads.get(th) {
+      Some(ov) if marks_relevant(ov) => {
+        relevant = true
+        marks_change_op(self.thread_ops, self.by_thread, th, row.id, ov, add)
+        if notify { for reader in self.readers() { reader.threads.set(th, true) } }
+      }
+      _ => ()
+    }
+  }
+  if relevant && add { self.rows_by_op.set(row.id, row) }
+  relevant
+}
+
+fn MarksMemo::changing_station(self : MarksMemo, st : String) -> MarksChanging {
+  match self.changing_by_station.get(st) {
+    Some(c) => c
+    None => {
+      let c = marks_changing_none()
+      self.changing_by_station.set(st, c)
+      c
+    }
+  }
+}
+
+/// Only a complete chain of committed changes can advance the generation. A gap forces the next read to reload.
+pub fn MarksMemo::changing_changed(
+  self : MarksMemo,
+  db_id : Int,
+  writes : Array[(String, Int, Option[store::ChangingRow])],
+  before_gen : Int64,
+  after_gen : Int64,
+) -> Unit {
+  if !self.changing_loaded || self.changing_gen != before_gen || self.db_id != db_id { return }
+  for write in writes {
+    let (st, id, next) = write
+    let c = self.changing_station(st)
+    let mut changed = false
+    match c.rows_by_op.get(id) {
+      Some(old) => {
+        let _ = c.index_row(old, false, true)
+        c.rows_by_op.remove(id)
+        changed = true
+      }
+      None => ()
+    }
+    match next {
+      Some(row) => if c.index_row(row, true, true) { changed = true }
+      None => ()
+    }
+    if changed {
+      self.next_rev += 1
+      c.rev = self.next_rev
+    }
+  }
+  self.changing_gen = after_gen
+}
+
+fn MarksMemo::changing_map(self : MarksMemo, db : sql::Sql) -> sql::SqlResult[Map[String, MarksChanging]] {
+  let gen = db.table_generation("changing")
+  if self.changing_loaded && self.changing_gen == gen && self.db_id == db.id {
+    return sql::SqlResult::Ok(self.changing_by_station)
+  }
+  let rows = match store::list_all_changing(db) {
+    sql::SqlResult::Err(e) => {
+      self.clear_projection()
+      return sql::SqlResult::Err(e)
+    }
+    sql::SqlResult::Ok(rs) => rs
+  }
+  for st in self.changing_by_station.keys() {
+    match self.changing_by_station.get(st) {
+      Some(c) => {
+        for reader in c.readers() {
+          reader.include_all(c)
+          reader.full_reloaded = true
+        }
+        c.rows_by_op.clear()
+        c.id_ops.clear()
+        c.thread_ops.clear()
+        c.by_id.clear()
+        c.by_thread.clear()
+      }
+      None => ()
+    }
+  }
+  for row in rows {
+    let c = self.changing_station(row.station)
+    let _ = c.index_row(row, true, false)
+  }
+  for st in self.changing_by_station.keys() {
+    match self.changing_by_station.get(st) {
+      Some(c) => {
+        self.next_rev += 1
+        c.rev = self.next_rev
+        for reader in c.readers() { reader.full_reloaded = true }
+      }
+      None => ()
+    }
+  }
+  self.db_id = db.id
+  self.changing_gen = gen
+  self.changing_loaded = true
+  sql::SqlResult::Ok(self.changing_by_station)
+}

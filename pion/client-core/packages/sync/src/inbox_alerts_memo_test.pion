@@ -1,0 +1,225 @@
+// Deterministic unit & regression tests for batched, generation-memoized `station_part.alerts` reads.
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+fn ia_count_station_sql(ran : Array[String], from : Int) -> Int {
+  let mut n = 0
+  for i in from..<ran.length() {
+    let q = ran[i]
+    if q.contains("station_part") || q.contains("FROM station") {
+      n += 1
+    }
+  }
+  n
+}
+
+fn ia_count_per_station_alerts_sql(ran : Array[String], from : Int) -> Int {
+  let mut n = 0
+  for i in from..<ran.length() {
+    let q = ran[i]
+    if q.contains("FROM station_part WHERE address = ?1") {
+      n += 1
+    }
+  }
+  n
+}
+
+fn ia_seed_workspace_stations(core : ClientCore, ws : String, count : Int) -> Unit {
+  let stations : Array[base_codec::Json] = []
+  for i in 0..<count {
+    let sid = "st-" + i.to_string()
+    stations.push(base_codec::json_obj([
+      ("id", base_codec::json_str(sid)),
+      ("name", base_codec::json_str("Station " + i.to_string())),
+      ("online", base_codec::json_bool(true)),
+    ]))
+  }
+  let wdoc = base_codec::json_stringify(base_codec::json_obj([
+    ("id", base_codec::json_str(ws)),
+    ("name", base_codec::json_str("Home")),
+    ("stations", base_codec::json_arr(stations)),
+  ]))
+  ts_must(core.db.run(sql_workspace_put(), params=[base_codec::json_str(ws), base_codec::json_str(wdoc), base_codec::json_int64(1000L)]) is sql::SqlResult::Ok(_), "seed workspace doc")
+}
+
+test "station_part_alerts_for_ws matches station_part_source across projected, fallback, orphaned, invalid, and multi-ws rows" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cf_core(rt, s, "alerts-store")
+  let ws = CF_WS
+  let st_proj = ws + "/proj"
+  let st_fall = ws + "/fall"
+  let st_orphan = ws + "/orphan"
+  let st_bad = ws + "/bad"
+  let st_empty = ws + "/empty"
+  let st_other = ws + "2/other"
+  let st_dash = ws + "-extra/other"
+
+  let doc_proj = "{\"connects\":[{\"id\":\"c1\",\"name\":\"Slack\",\"kind\":\"slack\",\"enabled\":true,\"connection\":{\"state\":\"error\",\"error\":\"invalid_auth\"}}],\"profiles\":[{\"id\":\"p1\",\"name\":\"Work\",\"runtime\":\"claude\",\"check\":{\"state\":\"login\",\"at\":1000}}]}"
+  let doc_fall = "{\"connects\":[{\"id\":\"c2\",\"name\":\"Feishu\",\"kind\":\"feishu\",\"enabled\":true,\"connection\":{\"state\":\"reconnecting\",\"lastError\":\"timeout\"}}],\"profiles\":[{\"id\":\"p2\",\"name\":\"Lab\",\"runtime\":\"codex\",\"check\":{\"state\":\"ok\",\"at\":2000,\"reauthAt\":3000}}]}"
+  let doc_empty = "{\"connects\":[],\"profiles\":[]}"
+  let doc_other = "{\"connects\":[{\"id\":\"cx\",\"name\":\"Other\",\"kind\":\"slack\",\"enabled\":true,\"connection\":{\"state\":\"error\",\"error\":\"boom\"}}]}"
+
+  ts_must(store::upsert_station_doc(core.db, st_proj, "overview", doc_proj, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "upsert proj")
+  ts_must(store::upsert_station_doc(core.db, st_fall, "overview", doc_fall, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "upsert fall")
+  ts_must(store::upsert_station_doc(core.db, st_empty, "overview", doc_empty, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "upsert empty")
+  ts_must(store::upsert_station_doc(core.db, st_other, "overview", doc_other, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "upsert other ws")
+  ts_must(store::upsert_station_doc(core.db, st_dash, "overview", doc_other, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "upsert dash ws")
+  // Unprojected station row (no station_part row)
+  mt_run(core.db, "DELETE FROM station_part WHERE address = ?", params=[base_codec::json_str(st_fall)])
+  // Orphaned station_part row (no station overview row)
+  let orphan_alerts = "{\"connects\":[{\"id\":\"co\",\"name\":\"Orphan\",\"kind\":\"slack\",\"state\":\"error\",\"error\":\"orphaned\"}],\"profiles\":[]}"
+  mt_run(core.db, "INSERT INTO station_part(address, part, alerts, alerts_rev) VALUES (?, '{}', ?, 1)", params=[base_codec::json_str(st_orphan), base_codec::json_str(orphan_alerts)])
+  // Invalid overview JSON (unprojected)
+  mt_run(core.db, "INSERT INTO station(address, kind, json, confirmed) VALUES (?, 'overview', '{bad-json', 1)", params=[base_codec::json_str(st_bad)])
+
+  // Empty ws returns empty map with 0 SQL
+  let before_empty = s.ran.length()
+  let empty_map = match store::station_part_alerts_for_ws(core.db, "") {
+    sql::SqlResult::Ok(m) => m
+    sql::SqlResult::Err(e) => panic("empty ws err: " + e.message)
+  }
+  ts_must(empty_map.length() == 0 && s.ran.length() == before_empty, "empty ws does 0 SQL")
+
+  // Batch read matches per-station station_part_source 1:1
+  let batch = match store::station_part_alerts_for_ws(core.db, ws) {
+    sql::SqlResult::Ok(m) => m
+    sql::SqlResult::Err(e) => panic("batch err: " + e.message)
+  }
+  ts_must(!batch.contains(st_other) && !batch.contains(st_dash), "prefix boundary isolates ws2 and ws-extra")
+  ts_must(!batch.contains(st_bad), "invalid station.json skipped")
+  for addr in [st_proj, st_fall, st_orphan, st_empty, st_bad] {
+    let single = match store::station_part_source(core.db, addr, "alerts") {
+      sql::SqlResult::Ok((v, _)) => v
+      sql::SqlResult::Err(e) => panic("single err: " + e.message)
+    }
+    ts_must(batch.get(addr) == single, "batch == single for " + addr)
+  }
+
+  // Fallback path when station_part is not in verified_tables
+  core.db.verified_tables.remove("station_part")
+  let fallback = match store::station_part_alerts_for_ws(core.db, ws) {
+    sql::SqlResult::Ok(m) => m
+    sql::SqlResult::Err(e) => panic("fallback err: " + e.message)
+  }
+  ts_must(fallback.get(st_proj) == batch.get(st_proj), "fallback matches proj")
+  ts_must(fallback.get(st_fall) == batch.get(st_fall), "fallback matches fall")
+  ts_must(!fallback.contains(st_orphan), "fallback only reads station table")
+
+  s.dispose()
+}
+
+test "inbox_system_items reads no station alerts of 40 stations and lists none of them, workspace_station_alerts batches them into 1 SQL" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cf_core(rt, s, "alerts-40")
+  let ws = CF_WS
+  let n_stations = 40
+  ia_seed_workspace_stations(core, ws, n_stations)
+  for i in 0..<n_stations {
+    let addr = ws + "/st-" + i.to_string()
+    let doc = if i == 3 {
+      "{\"connects\":[{\"id\":\"c1\",\"name\":\"Slack\",\"kind\":\"slack\",\"enabled\":true,\"connection\":{\"state\":\"error\",\"error\":\"invalid_auth\"}}],\"profiles\":[]}"
+    } else if i == 17 {
+      "{\"connects\":[],\"profiles\":[{\"id\":\"p1\",\"name\":\"Work\",\"runtime\":\"claude\",\"check\":{\"state\":\"login\",\"at\":5000}}]}"
+    } else if i == 29 {
+      "{\"connects\":[],\"profiles\":[{\"id\":\"p2\",\"name\":\"Codex\",\"runtime\":\"codex\",\"check\":{\"state\":\"ok\",\"at\":5000,\"reauthAt\":9000}}]}"
+    } else {
+      "{\"connects\":[],\"profiles\":[]}"
+    }
+    ts_must(store::upsert_station_doc(core.db, addr, "overview", doc, confirmed=Some(1L)) is sql::SqlResult::Ok(_), "seed st " + i.to_string())
+  }
+  let now = 8000L
+  let joined : Map[String, Bool] = Map::new()
+  joined.set(ws, true)
+  // Warm notices hydration once so SQL counts isolate alerts queries cleanly
+  let _ = core.notices_hydrate_ws(ws)
+
+  let start1 = s.ran.length()
+  let items1 = core.inbox_system_items(ws, now, joined, false)
+  ts_must(items1.length() == 0, "no account, connect or station down is an inbox item, got " + items1.length().to_string())
+  ts_must(ia_count_station_sql(s.ran, start1) == 0, "the inbox reads no station/station_part rows")
+
+  let start2 = s.ran.length()
+  let alerts1 = core.workspace_station_alerts(ws)
+  ts_must(ia_count_per_station_alerts_sql(s.ran, start2) == 0, "0 per-station station_part queries")
+  ts_must(ia_count_station_sql(s.ran, start2) == 1, "first read issues exactly 1 batch SQL, got " + ia_count_station_sql(s.ran, start2).to_string())
+  ts_must(alerts1.length() == 3, "3 stations with alerts, got " + alerts1.length().to_string())
+
+  let start_warm = s.ran.length()
+  for _ in 0..<9 {
+    ts_must(core.workspace_station_alerts(ws).length() == 3, "warm read keeps all 3")
+  }
+  let sql_warm = ia_count_station_sql(s.ran, start_warm)
+  ts_must(sql_warm == 0, "steady-state 9 reads issue 0 station/station_part SQL, got " + sql_warm.to_string())
+
+  s.dispose()
+}
+
+test "workspace_station_alerts invalidates on overview write, direct station_part write, delete, db swap, untrusted db, and retries after error" {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let core = cf_core(rt, s, "alerts-inv")
+  let ws = CF_WS
+  let st = ws + "/st-0"
+  ia_seed_workspace_stations(core, ws, 1)
+
+  // Initial empty alerts
+  ts_must(store::upsert_station_doc(core.db, st, "overview", "{\"connects\":[],\"profiles\":[]}", confirmed=Some(1L)) is sql::SqlResult::Ok(_), "seed empty")
+  ts_must(ia_alerts_of(core, ws, st) == "", "initially 0 alerts")
+
+  // Non-overview station write preserves cache (0 SQL)
+  ts_must(store::upsert_station_doc(core.db, st, "usage", "{\"tokens\":1}", confirmed=Some(1L)) is sql::SqlResult::Ok(_), "write usage")
+  let before_usage_read = s.ran.length()
+  ts_must(ia_alerts_of(core, ws, st) == "", "still 0 after usage write")
+  ts_must(ia_count_station_sql(s.ran, before_usage_read) == 0, "usage write keeps alerts memo warm")
+
+  // 1. Overview update triggers station_part update -> immediately visible
+  ts_must(store::upsert_station_doc(core.db, st, "overview", "{\"connects\":[{\"id\":\"c1\",\"name\":\"Slack\",\"kind\":\"slack\",\"enabled\":true,\"connection\":{\"state\":\"error\",\"error\":\"revoked\"}}],\"profiles\":[]}", confirmed=Some(1L)) is sql::SqlResult::Ok(_), "write connect alert")
+  ts_must(ia_alerts_of(core, ws, st).contains("revoked"), "overview update invalidates cache")
+
+  // 2. Direct station_part write -> table_generation("station_part") invalidates cache
+  mt_run(core.db, "UPDATE station_part SET alerts = '{\"connects\":[],\"profiles\":[{\"id\":\"p9\",\"name\":\"Direct\",\"runtime\":\"claude\",\"state\":\"login\",\"at\":4000}]}' WHERE address = ?", params=[base_codec::json_str(st)])
+  ts_must(ia_alerts_of(core, ws, st).contains("Direct"), "direct station_part write invalidates cache")
+
+  // 3. Clearing alert removes item
+  ts_must(store::upsert_station_doc(core.db, st, "overview", "{\"connects\":[],\"profiles\":[]}", confirmed=Some(1L)) is sql::SqlResult::Ok(_), "clear alert")
+  ts_must(ia_alerts_of(core, ws, st) == "", "cleared alert disappears")
+
+  // 4. SQL error does not poison cache
+  ts_must(store::upsert_station_doc(core.db, st, "overview", "{\"connects\":[{\"id\":\"c2\",\"name\":\"Slack\",\"kind\":\"slack\",\"enabled\":true,\"connection\":{\"state\":\"error\",\"error\":\"retry_me\"}}],\"profiles\":[]}", confirmed=Some(1L)) is sql::SqlResult::Ok(_), "seed retry alert")
+  s.refuse.set("sql.all", "refused")
+  ts_must(core.workspace_station_alerts(ws).length() == 0, "refused read returns empty")
+  s.refuse.remove("sql.all")
+  let after_retry = core.workspace_station_alerts(ws)
+  ts_must(after_retry.contains(st), "recovers after transient SQL error without poisoning cache")
+
+  // 5. Untrusted / read-only DB bypasses cache
+  core.db.set_read_only(true)
+  let ro_start = s.ran.length()
+  let ro_map = core.workspace_station_alerts(ws)
+  ts_must(ro_map.contains(st) && ia_count_station_sql(s.ran, ro_start) >= 1, "read-only DB bypasses cache")
+  core.db.set_read_only(false)
+
+  // 6. Database swap does not reuse previous db's cached alerts
+  let other = cf_core(rt, s, "alerts-other")
+  core.db = other.db
+  ts_must(core.workspace_station_alerts(ws).length() == 0, "new db does not reuse old cached alerts")
+
+  s.dispose()
+}
+
+/// What `workspace_station_alerts` holds of `st` that would ask something (a connect or an account), as text: "" when
+/// it holds nothing or only empty lists.
+fn ia_alerts_of(core : ClientCore, ws : String, st : String) -> String {
+  match core.workspace_station_alerts(ws).get(st) {
+    Some(a) => {
+      if present::cj_arr(a, "connects").length() == 0 && present::cj_arr(a, "profiles").length() == 0 { "" } else { base_codec::json_stringify(a) }
+    }
+    None => ""
+  }
+}

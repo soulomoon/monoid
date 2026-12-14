@@ -2,9 +2,10 @@
 // (corresponds to station/test/terminals.test.ts: GET /terminals, POST /terminals/:id/end
 // RBAC viewer 403, unknown terminal 404 & cross-workspace scoping) against `stillfail-station-pion`.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { loadAddon } from "../../../../station/src/mesh/endpoint.ts";
 import { adminRaw, LineReader, makeGrantKeysAndSigner, openAdminConn, writeLine } from "./member-door.ts";
@@ -112,12 +113,16 @@ test("blackbox HTTP: GET /terminals & POST /terminals/:id/end enforce RBAC, 404 
       }
     }
 
-    // 3a. Read-only viewer cannot open a new terminal (403).
+    // 3a. Read-only viewer cannot open a new terminal (403, uncoded body).
     const vNew = await homeViewer.conn.openBi();
     await writeLine(vNew, { method: "POST", path: "/admin/api/terminals/new/view", headers: { "stillfail-lang": "en" }, terminal: { cols: 80, rows: 24 } });
     await vNew.finish();
-    const vNewHead = await new LineReader(vNew).line();
+    const vNewReader = new LineReader(vNew);
+    const vNewHead = await vNewReader.line();
     assert.equal(vNewHead.status, 403, JSON.stringify(vNewHead));
+    // The exact bytes, as station/test/terminals.test.ts says them (`refusal()`: what follows the head line, no code).
+    const vNewText = (await vNewReader.rest()).toString("utf8");
+    assert.equal(vNewText, '{"error":"a read-only member does not open a terminal"}');
 
     // 3b. Owner opens a real PTY terminal.
     const s1 = await homeOwner.conn.openBi();
@@ -244,8 +249,11 @@ test("blackbox HTTP: GET /terminals & POST /terminals/:id/end enforce RBAC, 404 
       const s17 = await homeOwner.conn.openBi();
       await writeLine(s17, { method: "POST", path: "/admin/api/terminals/new/view", headers: { "stillfail-lang": "en" }, terminal: { cols: 80, rows: 24 } });
       await s17.finish();
-      const h17 = await new LineReader(s17).line();
+      const h17Reader = new LineReader(s17);
+      const h17 = await h17Reader.line();
       assert.equal(h17.status, 429, `17th terminal must be rejected 429, got ${JSON.stringify(h17)}`);
+      const h17Text = (await h17Reader.rest()).toString("utf8");
+      assert.equal(h17Text, '{"error":"a station keeps 16 terminals at most: end one first","errorCode":{"key":"station.refused.terminal.limit","args":{"limit":16}}}');
     } finally {
       for (const eid of extraIds) {
         await ask(homeOwner, "POST", `/terminals/${eid}/end`, {});
@@ -255,16 +263,217 @@ test("blackbox HTTP: GET /terminals & POST /terminals/:id/end enforce RBAC, 404 
       }
     }
 
-    // 3i. POST /terminals/:id/end kills the PTY and removes it from GET /terminals.
+    // 3i. POST /terminals/:id/end kills the PTY and removes it from GET /terminals once its views went (an ended
+    //     terminal stays listed while a view is on it, as terminals.ts says: the next case looks at that).
     const ended = await ask(homeOwner, "POST", `/terminals/${termId}/end`, {});
     assert.equal(ended.status, 200, ended.text);
+    await s1.finish();
+    await s2.finish();
     await given("ended terminal removed from list", async () => {
       const g = await ask(homeOwner, "GET", "/terminals");
       return g.status === 200 && !g.json.terminals.some((x: any) => x.id === termId);
     }, station.err);
-    await s1.finish();
-    await s2.finish();
   } finally {
+    await Promise.all(eps.map((e) => e.close()));
+    await station.stop();
+  }
+});
+
+/// A member credential of its own name (each view says who types and who looks by name).
+function namedSigner() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const x = (publicKey.export({ format: "jwk" }) as { x: string }).x;
+  const grantKeys = { keys: [{ kty: "OKP", crv: "Ed25519", x, kid: "k1" }] };
+  const sign = (ws: string, device: string, role: string, name: string) => {
+    const now = Math.floor(Date.now() / 1000);
+    const head = Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "stillfail-member+jwt", kid: "k1" })).toString("base64url");
+    const body = Buffer.from(JSON.stringify({ iss: "stillfail-cloud", ws, device, sub: `u-${name}`, email: `${name}@example.com`, name, role, iat: now - 10, exp: now + 3600, sid: `sid-${name}` })).toString("base64url");
+    return `${head}.${body}.${cryptoSign(null, Buffer.from(`${head}.${body}`), privateKey).toString("base64url")}`;
+  };
+  return { grantKeys, sign };
+}
+
+const TK = { screen: 1, out: 2, state: 3, input: 16, resize: 17, control: 18 } as const;
+const tframe = (kind: number, payload: Buffer | string) => {
+  const body = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+  const out = Buffer.allocUnsafe(5 + body.length);
+  out[0] = kind;
+  out.writeUInt32BE(body.length, 1);
+  body.copy(out, 5);
+  return out;
+};
+
+/// One view of a terminal: its head, then every frame it is sent, kept as they come.
+class TermView {
+  head: any = null;
+  readonly frames: { kind: number; payload: Buffer }[] = [];
+  ended = false;
+  private buf = Buffer.alloc(0);
+  readonly stream: any;
+  private constructor(stream: any) { this.stream = stream; }
+  static async open(conn: any, id: string, terminal: Record<string, unknown>): Promise<TermView> {
+    const stream = await conn.openBi();
+    await writeLine(stream, { method: "POST", path: `/admin/api/terminals/${id}/view`, headers: { "stillfail-lang": "en" }, terminal });
+    const v = new TermView(stream);
+    const reader = new LineReader(stream);
+    v.head = await reader.line();
+    if (v.head.status !== 200) {
+      await stream.finish().catch(() => {});
+      return v;
+    }
+    void (async () => {
+      try {
+        for (;;) {
+          const chunk = await reader.chunk();
+          if (chunk === null) break;
+          v.buf = Buffer.concat([v.buf, chunk]);
+          while (v.buf.length >= 5 && v.buf.length >= 5 + v.buf.readUInt32BE(1)) {
+            const n = v.buf.readUInt32BE(1);
+            v.frames.push({ kind: v.buf[0]!, payload: Buffer.from(v.buf.subarray(5, 5 + n)) });
+            v.buf = v.buf.subarray(5 + n);
+          }
+        }
+      } catch {}
+      v.ended = true;
+    })();
+    return v;
+  }
+  states(): any[] { return this.frames.filter((f) => f.kind === TK.state).map((f) => JSON.parse(f.payload.toString("utf8"))); }
+  state(): any { return this.states().at(-1); }
+  text(from = 0): string { return this.frames.slice(from).filter((f) => f.kind === TK.out || f.kind === TK.screen).map((f) => f.payload.toString("utf8")).join(""); }
+  screens(from = 0): number { return this.frames.slice(from).filter((f) => f.kind === TK.screen).length; }
+  send(kind: number, payload: Buffer | string) { return this.stream.write(tframe(kind, payload)); }
+  close() { return this.stream.finish().catch(() => {}); }
+}
+
+test("blackbox HTTP: a terminal opened in its chat's folder; one view types, the others look; 接管 and in-band control; resizes only from the typing view; what a view asks checked; OSC 7 and 9;9 folders; ending one", { skip, timeout: 60000 }, async () => {
+  const { grantKeys, sign } = namedSigner();
+  const a = stationDir({
+    language: "en",
+    profiles: [{ id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] }],
+  });
+  const membership = { workspace: "w1", workspace_name: "Home", name: "a", peers: [{ id: a.id, name: "a", ips: [] as string[] }], grant_keys: grantKeys, joined: [] };
+  const p = await plane(() => ({ ...membership, workspaces: [] }));
+  mkdirSync(join(a.data, "mesh"), { recursive: true });
+  writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin: p.origin, revocations: [] }));
+  const station = await launch(a.data, a.app, { PATH: `${binOf("a-reply")}:/usr/bin:/bin`, FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
+  const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
+  const eps = await Promise.all([0, 1, 2, 3].map(() => addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" })));
+  const views: TermView[] = [];
+  try {
+    const port = await given("mesh listening", () => station.meshPort(), station.err);
+    await given("online", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
+    const at = `127.0.0.1:${port}`;
+    const [ann, bob, carol, vic] = await Promise.all([["owner", "ann"], ["member", "bob"], ["member", "carol"], ["viewer", "vic"]].map(async ([role, name], i) => {
+      const c = await openAdminConn(eps[i]!, a.id, at, sign("w1", eps[i]!.id(), role!, name!));
+      assert.ok(c.helloReply.ok, JSON.stringify(c.helloReply));
+      return c;
+    }));
+    const ask = async (c: typeof ann, method: string, path: string, body?: unknown) => {
+      const bytes = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
+      const r = await adminRaw(c!.conn, method, path, { "content-type": "application/json", "stillfail-lang": "en", ...(bytes ? { "content-length": String(bytes.length) } : {}) }, bytes);
+      const text = r.body.toString("utf8");
+      let json: any = null;
+      try { json = JSON.parse(text); } catch {}
+      return { status: r.status, text, json };
+    };
+    const open = async (c: typeof ann, id: string, terminal: Record<string, unknown>) => {
+      const v = await TermView.open(c!.conn, id, terminal);
+      views.push(v);
+      return v;
+    };
+    const listed = async () => (await ask(ann, "GET", "/terminals")).json.terminals as any[];
+    const until = (what: string, check: () => boolean | Promise<boolean>) => given(what, check, station.err, 10000);
+
+    // What a view asks is checked: a size out of bounds is refused.
+    for (const bad of [{ cols: 0, rows: 24 }, { cols: 80, rows: 9999 }]) assert.equal((await open(ann, "new", bad)).head.status, 400, JSON.stringify(bad));
+
+    // 1. Opened in its chat's folder, at its size, typed into by the one who opened it.
+    const chat = await ask(ann, "POST", "/sessions", { runtime: "claude", profile: "cc", model: "claude-opus-5-5", title: "terminals" });
+    assert.equal(chat.status, 200, chat.text);
+    const av = await open(ann, "new", { cols: 80, rows: 24, chat: chat.json.key });
+    assert.equal(av.head.status, 200, JSON.stringify(av.head));
+    await until("ann types", () => av.state()?.types === true);
+    const id = av.state().id as string;
+    const row = (await listed()).find((t) => t.id === id);
+    const db = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+    const folder = (() => { try { const r = db.prepare("SELECT cwd, workspace FROM sessions WHERE key = ?").get(chat.json.key) as any; return r.cwd ?? r.workspace; } finally { db.close(); } })();
+    assert.ok(typeof folder === "string" && folder !== "");
+    assert.deepEqual([row.cwd, row.chat, row.by, row.typing], [folder, chat.json.key, "ann", "ann"]);
+    let mark = 0;
+    /// What `stty size` says as `who` asks it (only a typing view's input reaches the program).
+    const size = async (who: TermView) => {
+      const tag = `SZ${++mark}`;
+      const from = who.frames.length;
+      await who.send(TK.input, `echo ${tag}'' $(stty size)\r`);
+      await until(`${tag} said`, () => new RegExp(`${tag} \\d+ \\d+`).test(av.text(0)) || new RegExp(`${tag} \\d+ \\d+`).test(who.text(from)));
+      const m = new RegExp(`${tag} (\\d+) (\\d+)`).exec(av.text(0)) ?? new RegExp(`${tag} (\\d+) (\\d+)`).exec(who.text(from))!;
+      return `${m[2]}x${m[1]}`;
+    };
+    assert.equal(await size(av), "80x24");
+
+    // 2. Bob asks to type but does not take it: he looks, his size changes nothing, his typing reaches nothing.
+    const bv = await open(bob, id, { cols: 60, rows: 20 });
+    await until("bob looks", () => bv.state()?.types === false && bv.state()?.typing === "ann");
+    await bv.send(TK.input, "echo BOB''_TYPED\r");
+    assert.equal(await size(av), "80x24");
+    // A read-only member taking it only looks, and what it types reaches nothing either.
+    const vv = await open(vic, id, { cols: 80, rows: 24, taken: true });
+    await until("vic looks", () => vv.state()?.types === false && vv.state()?.typing === "ann");
+    await vv.send(TK.input, "echo VIC''_TYPED\r");
+
+    // 3. 接管: Carol takes it; Ann is told she looks and who types now, and her typing reaches nothing; its size is Carol's.
+    const cv = await open(carol, id, { cols: 70, rows: 22, taken: true });
+    await until("carol types", () => cv.state()?.types === true);
+    await until("ann told", () => av.state()?.types === false && av.state()?.typing === "carol");
+    await av.send(TK.input, "echo ANN''_TYPED\r");
+    assert.equal(await size(cv), "70x22");
+    assert.deepEqual((await listed()).find((t) => t.id === id).looking.sort(), ["ann", "bob", "vic"]);
+    for (const not of ["BOB_TYPED", "VIC_TYPED", "ANN_TYPED"]) assert.ok(!cv.text(0).includes(not) && !av.text(0).includes(not), `${not} reached the program`);
+
+    // 4. Resizes only from the typing view: the watchers are given the screen again at its size, the typing view not;
+    //    a size or control that is no size or control is let be.
+    const [annScreens, carolScreens] = [av.screens(), cv.screens()];
+    await cv.send(TK.resize, JSON.stringify({ cols: 100, rows: 30 }));
+    await until("carol's state at 100x30", () => cv.state()?.cols === 100 && cv.state()?.rows === 30);
+    await until("ann given the screen again", () => av.screens() > annScreens);
+    assert.equal(await size(cv), "100x30");
+    assert.equal(cv.screens(), carolScreens, "the typing view is not given its own resize's screen");
+    await av.send(TK.resize, JSON.stringify({ cols: 50, rows: 10 }));
+    await cv.send(TK.resize, "nope");
+    await cv.send(TK.control, "nope");
+    assert.equal(await size(cv), "100x30");
+    assert.equal(cv.state().types, true);
+
+    // 5. In-band: Bob takes it on his stream at his size; Carol is told and given the screen at it.
+    const carolBefore = cv.screens();
+    await bv.send(TK.control, JSON.stringify({ control: true, taken: true, cols: 90, rows: 28 }));
+    await until("bob types", () => bv.state()?.types === true && bv.state()?.cols === 90 && bv.state()?.rows === 28);
+    await until("carol told", () => cv.state()?.types === false && cv.state()?.typing === "bob" && cv.screens() > carolBefore);
+    assert.equal(await size(bv), "90x28");
+
+    // 6. The shell's folder (OSC 7, a sequence split across what it writes; OSC 9;9) kept live in the list and states.
+    await bv.send(TK.input, "printf '\\033]7;file://host/tmp/osc'; sleep 0.3; printf '/split\\007'\r");
+    await until("OSC 7 folder", async () => (await listed()).find((t) => t.id === id)?.cwd === "/tmp/osc/split" && av.state()?.cwd === "/tmp/osc/split");
+    await bv.send(TK.input, "printf '\\033]7;file://mac.local/tmp/%%E6%%96%%87%%E6%%A1%%A3\\007'\r");
+    await until("OSC 7 folder, percent-encoded", async () => (await listed()).find((t) => t.id === id)?.cwd === "/tmp/文档");
+    await bv.send(TK.input, "printf '\\033]9;9;\"/tmp/nine\"\\033\\\\'\r");
+    await until("OSC 9;9 folder", async () => (await listed()).find((t) => t.id === id)?.cwd === "/tmp/nine" && bv.state()?.cwd === "/tmp/nine");
+
+    // 7. Ending one kills its program: the views still on it are told how it ended, and it stays listed (ended) until
+    //    none is left on it.
+    assert.equal((await ask(bob, "POST", `/terminals/${id}/end`, {})).status, 200);
+    // (how: `{code, signal}` as its runner said the exit, or null where the runner, told it is done, went first)
+    const told = (e: unknown) => e === null || (JSON.stringify(e) === JSON.stringify({ code: null, signal: "KILL" }));
+    for (const v of [av, bv, cv, vv]) await until("told it ended", () => v.state() !== undefined && "ended" in v.state() && told(v.state().ended));
+    for (const v of [av, bv, cv, vv]) assert.equal(v.ended, false, "a view stays on an ended terminal until it goes");
+    const kept = (await listed()).find((t) => t.id === id);
+    assert.ok(kept !== undefined && "ended" in kept && told(kept.ended), JSON.stringify(kept));
+    assert.deepEqual(kept.ended, av.state().ended);
+    for (const v of [av, bv, cv, vv]) await v.close();
+    await until("gone from the list", async () => !(await listed()).some((t) => t.id === id));
+  } finally {
+    for (const v of views) await v.close();
     await Promise.all(eps.map((e) => e.close()));
     await station.stop();
   }

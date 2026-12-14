@@ -1,0 +1,103 @@
+// health.json written off the supervising thread, as Node's main.ts does (`healthWritten = healthWritten.then(...)`
+// over station/src/ops/health.ts `writeHealth`, no fsync): the launcher's heartbeat and the control channel never
+// wait on the disk, where a filesystem's commit (btrfs `wait_for_commit`) can hold a write past the launcher's 90 s.
+// One slot holds the latest body not yet written: a newer one takes its place, so a slow disk keeps one, never a queue.
+
+import "host_http"
+import "host_runtime"
+import "host_upkeep"
+
+val struct HealthPending {
+  body : String
+  seq : Int
+  has : Bool
+  stopped : Bool
+}
+
+struct HealthWrites {
+  pending : Mutex[HealthPending]
+  // (one wake at most: one already waiting takes a newer body too)
+  wake : host_runtime::BoundedChan[Int]
+}
+
+fn HealthWrites::new() -> HealthWrites {
+  HealthWrites::{
+    pending: Mutex::new(HealthPending::{ body: "", seq: 0, has: false, stopped: false }),
+    wake: host_runtime::BoundedChan::new(1),
+  }
+}
+
+/// Keeps `body` to write in place of any not yet written, never waiting; false once stopped.
+fn HealthWrites::offer(self : HealthWrites, body : String, seq : Int) -> Bool {
+  let cur = self.pending.lock()
+  if cur.stopped {
+    self.pending.unlock()
+    return false
+  }
+  self.pending.unlock(HealthPending::{ body: body, seq: seq, has: true, stopped: false })
+  let _ = self.wake.try_send(0)
+  true
+}
+
+fn HealthWrites::take(self : HealthWrites) -> Option[(String, Int)] {
+  let cur = self.pending.lock()
+  if cur.stopped || !cur.has {
+    self.pending.unlock()
+    return None
+  }
+  self.pending.unlock(HealthPending::{ body: "", seq: 0, has: false, stopped: false })
+  Some((cur.body, cur.seq))
+}
+
+/// Drops what is not written yet and ends the writer. A write already under way is not waited for here: it ends
+/// as its rename does, and the station's next owner's next write puts its own in place, as after Node's.
+fn HealthWrites::stop(self : HealthWrites) -> Unit {
+  let _ = self.pending.lock()
+  self.pending.unlock(HealthPending::{ body: "", seq: 0, has: false, stopped: true })
+  self.wake.close()
+}
+
+/// Waits for a body and writes the latest one; false once stopped.
+fn HealthWrites::write_next(
+  self : HealthWrites,
+  write_fn : (String, Int) -> Result[Unit, String],
+  on_err : (String) -> Unit,
+) -> Bool {
+  if self.wake.recv().is_none() { return false }
+  match self.take() {
+    Some((body, seq)) => match write_fn(body, seq) {
+      Ok(_) => ()
+      Err(e) => on_err("health write failed: " + e)
+    }
+    None => ()
+  }
+  true
+}
+
+/// The writer thread: `path` written 0600 without fsync, until `writes` stops.
+fn run_health_writer(w : World, writes : HealthWrites, path : String, pid : Int) -> Unit {
+  let write_fn = fn(body : String, seq : Int) -> Result[Unit, String] {
+    host_upkeep::write_private_retrying(w, path, body, pid, seq, durable=false)
+  }
+  let on_err = fn(msg : String) -> Unit { io_eprintln(w, msg) }
+  while writes.write_next(write_fn, on_err) { () }
+}
+
+/// A heartbeat: the launcher's ping first (a write to its channel, nothing waiting on the disk), then the health
+/// body (`make`) offered to the writer and published as the `"health"` event. Ok(false) when the launcher is gone.
+fn heartbeat_health_with(
+  ping : () -> Bool,
+  make : () -> String,
+  seq : Int,
+  writes : HealthWrites,
+  events : host_runtime::Mailbox[host_http::Publication],
+  token : host_runtime::CancelToken,
+) -> Result[Bool, String] {
+  if !ping() { return Ok(false) }
+  let update = make()
+  let _ = writes.offer(update, seq)
+  if !events.send(host_http::Publication::{ name: "health", data: update }) && !host_runtime::cancelled(token) {
+    return Err("events actor exited")
+  }
+  Ok(true)
+}

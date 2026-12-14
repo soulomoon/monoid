@@ -64,7 +64,7 @@ export interface Creator {
 	id: string;
 	name: string;
 	email?: string;
-	/** local | cloud | slack | feishu | weixin */
+	/** local | cloud | slack | feishu | weixin | telegram */
 	via: string;
 	/** A Slack person's picture, as their Slack shows it; absent for others and from a station that does not say. */
 	picture?: string;
@@ -305,7 +305,7 @@ export interface Job {
 }
 
 /** An action keys do (keymap.ts ACTIONS). */
-export type KeyActionName = "chat.switch" | "chat.new" | "chat.prev" | "chat.next" | "sidebar.toggle" | "nav.back" | "nav.forward" | "settings" | "shortcuts" | "zoom.in" | "zoom.out" | "zoom.reset" | "composer.focus" | "composer.file" | "chat.stop" | "chat.history" | "chat.jobs" | "chat.screen" | "chat.latest" | "chat.find" | "chat.outline" | "chat.said.prev" | "chat.said.next" | "composer.recall.older" | "composer.recall.newer" | "chat.archive" | "panel.close" | "panel.tab.close" | "panel.tab.reopen" | "panel.tab.prev" | "panel.tab.next" | "files.preview";
+export type KeyActionName = "chat.switch" | "chat.new" | "chat.prev" | "chat.next" | "attention.open" | "sidebar.toggle" | "nav.back" | "nav.forward" | "settings" | "shortcuts" | "zoom.in" | "zoom.out" | "zoom.reset" | "composer.focus" | "composer.file" | "chat.stop" | "chat.history" | "chat.jobs" | "chat.screen" | "chat.latest" | "chat.find" | "chat.outline" | "chat.said.prev" | "chat.said.next" | "composer.recall.older" | "composer.recall.newer" | "chat.archive" | "attention.read" | "panel.close" | "panel.tab.close" | "panel.tab.reopen" | "panel.tab.prev" | "panel.tab.next" | "files.preview";
 
 /** Where an action works: anywhere in the app, in a chat, or in a folder of the files. */
 export type KeyGroupName = "global" | "chat" | "files";
@@ -385,8 +385,8 @@ export interface KeymapView {
 	send?: SendKeys;
 }
 
-/** A runtime: Claude Code, Codex, DeepSeek Harness, Grok Build, Cursor, Devin, Hermes Agent, Antigravity CLI, Pi, GitHub Copilot, Kiro or CodeBuddy Code. */
-export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro" | "codebuddy";
+/** A runtime: Claude Code, Codex, DeepSeek Harness, Grok Build, Cursor, Devin, Hermes Agent, Antigravity CLI, Pi, GitHub Copilot, Kiro, fx, ACP, Monoid Agent Runtime or CodeBuddy Code. */
+export type RuntimeKind = "claude" | "codex" | "dsh" | "grok" | "cursor" | "devin" | "hermes" | "agy" | "pi" | "copilot" | "kiro" | "fx" | "acp" | "mar" | "codebuddy";
 
 export interface LoginJob {
 	profile: string;
@@ -602,6 +602,31 @@ export interface WeixinConnect {
 	hasToken?: boolean;
 }
 
+/** A Telegram account paired with a bot connect. */
+export interface TelegramUser {
+	/** The Telegram user id. */
+	id: string;
+	name: string;
+	/** The member who paired them, as the station names them. */
+	by?: string;
+}
+
+/** A Telegram bot connect (a bot made in @BotFather). */
+export interface TelegramConnect {
+	/** The bot's Telegram id. */
+	botId: string;
+	/** The bot's @username, without the @. */
+	username: string;
+	/** The bot's display name. */
+	botName?: string;
+	/** Whether a bot token is saved (never exposed to clients). */
+	hasToken?: boolean;
+	/** https://t.me/<username>: opens the bot in Telegram. */
+	link: string;
+	/** The Telegram accounts paired with the bot: the only ones it answers. */
+	users: TelegramUser[];
+}
+
 /** A group connect: the IM server of AFK-surf/group it is a member of. */
 export interface GroupConnect {
 	/** The IM server's endpoint id (64 hex). */
@@ -691,6 +716,8 @@ export interface Connect {
 	feishu?: FeishuApp;
 	/** A personal WeChat (ClawBot / iLink) connect; absent for another kind. */
 	weixin?: WeixinConnect;
+	/** A Telegram bot connect; absent for another kind. */
+	telegram?: TelegramConnect;
 	/** A group connect's server and who it is there; absent for another kind. */
 	group?: GroupConnect;
 	connection: ConnectState;
@@ -745,6 +772,12 @@ export interface Access {
 	login?: boolean;
 }
 
+/** Custom ACP harness command and arguments. */
+export interface AcpSpec {
+	command: string;
+	args: string[];
+}
+
 export interface EnvVar {
 	key: string;
 	secret: boolean;
@@ -771,6 +804,8 @@ export interface ProfileCheck {
 	state: string;
 	detail: string;
 	models?: string[];
+	/** When a time-limited subscription grant (such as Google AI Ultra's 7-day OAuth) must be signed in again, in epoch ms. */
+	reauthAt?: number;
 	checkedAt: number;
 	/** Its times in words, by field (`createdAt`, `lastActiveAt`, …). */
 	time?: Record<string, Stamp>;
@@ -806,6 +841,43 @@ export interface QuotaReset {
 	refills?: string;
 }
 
+/** A chat a Colab pool's machine is held for, as its station tells a viewer of that chat's workspace. */
+export interface QuotaMachineChat {
+	/** The chat's session key on its station. */
+	session: string;
+	/** The station it is on, by its id, where that is not the station telling the quota. */
+	station?: string;
+}
+
+export interface QuotaMachinePool {
+	/** When the pool started it (ms). */
+	startedAt?: number;
+	/**
+	 * The chat whose task holds it now: told only to a viewer of that chat's workspace (a station from before tells
+	 * none).
+	 */
+	chat?: QuotaMachineChat;
+}
+
+/** A machine a Google Colab account runs now, as its station tells it, with its words. */
+export interface QuotaMachine {
+	/** Colab's endpoint name for the VM: its key. */
+	id: string;
+	/** Its accelerator as Colab names it (T4, L4, G4, A100, H100, V5E1, V6E1); none: CPU only. */
+	gpu?: string;
+	highRam?: boolean;
+	/** Compute units an hour of this machine; absent where its station cannot tell (machines of different types on the account). */
+	rateHourly?: number;
+	/** Present only where the station's own Colab pool holds it (that station started it). */
+	pool?: QuotaMachinePool;
+	/** What it runs on: its GPU's model (NVIDIA L4), a TPU (v5e-1 TPU), CPU. */
+	title?: string;
+	/** The rest of it in words: Colab's key of a GPU its title names, its memory, more memory of the machine's own, and that this station did not start it (empty: nothing to say). */
+	note?: string;
+	/** What it has cost, in words: how long it ran until the quota was read, about how much that used, its rate (empty: none can be told). */
+	usage?: string;
+}
+
 /** How full something is. */
 export type Level = "ok" | "amber" | "red";
 
@@ -837,6 +909,8 @@ export interface Quota {
 	resetText?: string;
 	/** Each kind of reset it holds, as offered (all of them together, as one, where the provider has one kind or its station tells no kinds); present with `resetCount`. */
 	resets?: QuotaReset[];
+	/** A Google Colab account's machines running now; absent from a station of before, on other providers and where the list could not be read. */
+	machines?: QuotaMachine[];
 	/** ok | unsupported | unavailable | blocked (the provider refuses the account) */
 	state: string;
 	windows: QuotaWindow[];
@@ -885,6 +959,14 @@ export interface ProfileShare {
 	role: string;
 	/** The station that has it. */
 	host: string;
+	/** For a copy: `pool` when lent by an account pool of another workspace; absent for normal workspace sharing. */
+	origin?: string;
+	/** For a pool copy: true when the viewer may edit its local runtime settings. */
+	poolSettings?: boolean;
+	/** For a pool copy: positive token ceiling set by the pool for default context; absent when the pool sets no ceiling. */
+	poolContextMax?: number;
+	/** For a pool copy: positive concurrency ceiling set by the pool for maxConcurrentSessions; absent when the pool sets no ceiling. */
+	poolSessionMax?: number;
 	/** The stations that may use it; absent: every station of the workspace. */
 	allow?: string[];
 	/**
@@ -914,6 +996,8 @@ export interface Profile {
 	service?: string;
 	runtimes: RuntimeKind[];
 	access: Access;
+	/** Custom ACP harness command and arguments (when runtime is `acp`). */
+	acp?: AcpSpec;
 	home: string;
 	homeExists: boolean;
 	model?: string;
@@ -1056,6 +1140,12 @@ export interface Profile {
 	signInKind?: string;
 	/** Its last check in a line: its detail (without the 可用 a working one starts with), or that it has none yet. */
 	checkLine?: string;
+	/** When a time-limited subscription sign-in must be renewed, in epoch ms; absent when not applicable or not signed in. */
+	reauthAt?: number;
+	/** When the sign-in must be renewed, in words. */
+	reauthText?: string;
+	/** When the sign-in must be renewed, said short for a narrow row. */
+	reauthShort?: string;
 }
 
 export interface AgentProcess {
@@ -1154,6 +1244,16 @@ export interface WeixinRegistration {
 	rebindConnectId?: string;
 }
 
+/** A pairing code made for a member to bind a Telegram account: only its starter sees it. */
+export interface TelegramPairing {
+	connect: string;
+	/** The one-time code to send the bot in a private chat. */
+	code: string;
+	/** https://t.me/<username>?start=<code>: opens the bot with the code. */
+	link: string;
+	expiresAt: number;
+}
+
 export interface DiskRoom {
 	freeBytes: number;
 	totalBytes: number;
@@ -1181,6 +1281,31 @@ export interface PickQuotaWindow {
 	refillShort?: string;
 }
 
+/** The chat a machine's task is of, as its row names it and opens it. */
+export interface ProfileMachineChat {
+	/** Its station's address. */
+	station: string;
+	session: string;
+	/** What it is called, as the device's lists have it. */
+	title: string;
+}
+
+/** A machine of an allowance as its page's row says it. */
+export interface ProfileMachine {
+	id: string;
+	/** As QuotaMachine's. */
+	title: string;
+	/** As QuotaMachine's. */
+	note: string;
+	/** As QuotaMachine's. */
+	usage: string;
+	/**
+	 * The chat whose task holds it now, on an account's page (`profileDetail`) alone: where its station told it
+	 * (to a viewer of that chat's workspace) and this device's lists have that chat.
+	 */
+	chat?: ProfileMachineChat;
+}
+
 /** A moment as a page says it: 3 分钟前. (A Stamp's other parts no page of a profile reads.) */
 export interface Ago {
 	ago: string;
@@ -1188,8 +1313,9 @@ export interface Ago {
 
 /**
  * An allowance as a profile's row, chips and page read it (quota_chip.mbt, profiles.mbt quota_section, accounts.mbt):
- * each window's chip, why it cannot be read, its credits, its resets, when it was read. The rest of a Quota (its plan,
- * its credits' figures, its windows' percentages and times) is the core's.
+ * each window's chip, why it cannot be read, its credits, its resets, its machines, when it was read. The rest of a
+ * Quota (its plan, its credits' figures, its windows' percentages and times, what its machines' words are made of) is the
+ * core's.
  */
 export interface ProfileQuota {
 	/** As Quota's: chips only where ok. */
@@ -1200,6 +1326,8 @@ export interface ProfileQuota {
 	resetCount?: number;
 	/** As Quota's. */
 	resets?: QuotaReset[];
+	/** As Quota's: a row each in a section of their own on its page. */
+	machines?: ProfileMachine[];
 	/** When it was read (`checkedAt`), in words. */
 	time?: Record<string, Ago>;
 }
@@ -1327,6 +1455,8 @@ export interface McpServer {
 	status: string;
 	toolCount: number;
 	tools?: string[];
+	/** Whether the server's tool list was truncated at the per-server limit (false from older stations). */
+	toolsTruncated?: boolean;
 	error?: string;
 }
 
@@ -1402,6 +1532,8 @@ export interface StationContext {
 	 * nothing of it); off (the default, and absent on an older station), it is never taken to be over (`context.setAfresh`).
 	 */
 	agyColdAfterHour?: boolean;
+	/** Automatically start afresh (clear context with readBack) on the next idle turn once compactions reach this count; 0 or absent disables it (context.setAfresh). */
+	afreshAfterCompactions?: number;
 }
 
 /** What a station sends still.fail to find its problems by (`Overview.diagnostics`). */
@@ -1601,6 +1733,10 @@ export interface CopyBackup {
 	uploadMbps?: number;
 	/** Days an archived chat stays on disk once its cloud archive holds it, then let go (0: kept). Absent from stations before the cloud archive. */
 	evictArchivedAfterDays?: number;
+	/** Whether this viewer can request early cleanup of deleted cloud backup content in this workspace. */
+	canCompact?: boolean;
+	/** Snapshot version of the station's S3 backup targets, sent back as expectedS3Version on S3 updates. Absent from older stations. */
+	s3Version?: string;
 	/** Other stations in the workspace available as backup targets. */
 	peers: CopyPeerChoice[];
 	/** Configured external R2/S3 backup targets and their sync status. */
@@ -1665,6 +1801,8 @@ export interface Overview {
 	group?: boolean;
 	/** The station has the WeChat connect: WeChat is offered as a platform. Absent from one without it. */
 	weixin?: boolean;
+	/** The station has the Telegram connect: Telegram is offered as a platform. Absent from one without it. */
+	telegram?: boolean;
 	/**
 	 * The Feishu bots the viewer is making by scanning. Absent from a station without the Feishu
 	 * connect, which is then not offered.
@@ -1672,6 +1810,8 @@ export interface Overview {
 	feishuRegistrations?: FeishuRegistration[];
 	/** The WeChat bindings the viewer is scanning. Absent from a station without the WeChat connect. */
 	weixinRegistrations?: WeixinRegistration[];
+	/** The pairing codes the viewer made for Telegram bots. Absent from a station without the Telegram connect. */
+	telegramPairings?: TelegramPairing[];
 	disk?: DiskRoom;
 	logins: PendingLogin[];
 	/** This machine's own logins (none from a station older than them). */
@@ -1693,6 +1833,8 @@ export interface Overview {
 	 * than it: not offered.
 	 */
 	claudeTokenSignIn?: boolean;
+	/** Whether the viewer is a home workspace owner/admin and may register or edit custom ACP harnesses. */
+	canManageAcp?: boolean;
 	/**
 	 * A profile can enable or disable individual models (`profile.put` `disabledModels`). Absent from a station older
 	 * than it: checkboxes stay read-only with an update note.
@@ -1771,6 +1913,8 @@ export interface BoardDraft {
 	station: string;
 	stationName: string;
 	files?: BoardFile[];
+	/** Draft encoding version (`1`: serialized Markdown links; absent: legacy). */
+	encoding?: number;
 }
 
 /** What a workspace's chat list shows: all, the viewer's (我参与的), the watching ones (监控中), the viewer's hidden chats (已隐藏), or archived chats (已归档). */
@@ -2023,7 +2167,7 @@ export interface RailView {
 
 /** One experimental feature shown in 设置 › 实验性功能. */
 export interface ExperimentalItem {
-	/** The feature's id in `FEATURES` (`board`, `selectionIntent`, …). */
+	/** The feature's id in `FEATURES` (`board`, `cmdQuote`, …). */
 	id: string;
 	/** Whether this feature is currently turned on on this device. */
 	enabled: boolean;
@@ -2074,6 +2218,10 @@ export interface PrefsView {
 	 * grounds in the colour theme's hue.
 	 */
 	groundTint?: string;
+	/** On this device, open a new chat window when a desktop chat notification is clicked unless set to `off`. */
+	noticeWindow?: string;
+	/** On this device, keep new chat windows opened from desktop notifications on top by default unless set to `off`. */
+	noticeWindowOnTop?: string;
 	/** The window's content size on this device, as a percentage; none means 100%. */
 	windowZoom?: string;
 	/** The remote terminal's font zoom on this device, as a percentage; none means 100%. */
@@ -2180,6 +2328,8 @@ export interface PrefsView {
 	driveFavorites?: Record<string, string>;
 	/** Workspace IDs in the order chosen on this device. New memberships follow them. */
 	workspaceOrder?: string[];
+	/** Workspace IDs kept on the rail on this device, each pressed to switch to it at once; the rest are chosen from the list. */
+	workspacePinned?: string[];
 	/**
 	 * Workspace IDs shown each in a window of its own on this desktop (Open in New Window on the rail), opened
 	 * again as the app starts; one no longer a membership is left out.
@@ -2200,27 +2350,14 @@ export interface PrefsView {
 	 * of it is used; or (none) how much is idle.
 	 */
 	cpuDial?: string;
-	/** Live rate overlay layout on this device (`<mini|compact|expanded>,<tl|tr|bl|br>`); none defaults to `mini,br`. */
-	rateOverlay?: string;
 	/** How files dragged into a chat go unless the chat says otherwise (`dropFiles`): file, or (none) path. */
 	dropAs?: string;
-	/** Where external http(s) links open on this device when an in-app browser is available: `system` for the system browser, or `app` / (none) for the built-in browser. */
-	openLinks?: string;
-	/**
-	 * The model Poke (the selection-intent helper) asks on this device: `<runtime> <model>` as the `pick` view names them (runtime `claude`,
-	 * `codex`, `agy` or `dsh`, one space, the model's id), or (none) a small one the station chooses.
-	 */
-	pokeModel?: string;
 	/**
 	 * How the composer sends on this device (快捷键): `mod`, ⌘Enter (Ctrl+Enter elsewhere), Enter and ⇧Enter a new
 	 * line; or (none) Enter, ⇧Enter a new line. A screen's keyboard's Enter is a new line whatever this says.
 	 */
 	sendKey?: string;
-	/**
-	 * Whether what people use is counted and sent from this device, and its traces, where its host keeps no
-	 * switch of its own (设置 → 关于 → 发送使用统计和错误报告: macOS, Windows, Linux, the web; use-counts.ts, trace.ts): `off`,
-	 * or none for on.
-	 */
+	/** Device trace preference: `off`, or absent for on. */
 	reports?: string;
 	/**
 	 * When a done chat is offered to archive (drawn faded): `off`, never;
@@ -2294,10 +2431,9 @@ export interface PrefsView {
 	 */
 	previewSizes?: Record<string, string>;
 	/**
-	 * Each sidebar of the wide frame as it was left on this device, by its group
-	 * (`<chats|settings|files|profiles|stations|tabs>`): its width, the person's in every workspace, by `\n<group>`; folded, each
-	 * workspace's own, `closed` by `<workspace>\n<group>` (a width kept there before, `<width>` or `<width>,closed`, is read where
-	 * none is kept by the group alone).
+	 * The wide frame's sidebar as it was left on this device, one for every place and workspace: `\nside` (`\ntabs` beside
+	 * the system's tabs), `<width>` or `<width>,closed`. Kept before by its group (`<chats|settings|files|profiles|stations|tabs>`):
+	 * its width by `\n<group>`, folded by `<workspace>\n<group>`, the chats' read where none is kept.
 	 */
 	sidebars?: Record<string, string>;
 	/**
@@ -2337,11 +2473,6 @@ export interface PrefsView {
 	fillMax?: number;
 	device?: DeviceView;
 	/**
-	 * Whether this device's core sends what people use (use-counts.ts: a build given still.fail's project, on
-	 * its own cloud); none: it sends nothing, and the app tells it nothing of it.
-	 */
-	counted?: boolean;
-	/**
 	 * Whether this device's core sends its traces (trace.ts), on any cloud; none: it sends none, and the app
 	 * tells it nothing of it (`client.reports`).
 	 */
@@ -2350,6 +2481,8 @@ export interface PrefsView {
 	staleBuild?: boolean;
 	/** Dismissed the workspace-migrated monoid suggestion card on this still.fail device (does not suppress active cross-brand mixing warnings). */
 	monoidHintDismissed?: boolean;
+	/** Dismissed the warning against mixing still.fail and monoid clients on this still.fail device (security still says it). */
+	monoidMixedDismissed?: boolean;
 	/** The product's name on this app's channel: still.fail or youdid.wtf (monoid or monoid.zone on monoid's cloud). */
 	productName?: string;
 	/**
@@ -2394,6 +2527,48 @@ export interface PrefsView {
 	features?: Record<string, boolean>;
 	/** Experimental features visible in 设置 › 实验性功能 on this channel, in registry order. */
 	experimentalItems?: ExperimentalItem[];
+}
+
+export interface ChatAttachment {
+	name: string;
+	path: string;
+	size: number;
+	width?: number;
+	height?: number;
+	/** An image's ThumbHash (base64): a blurred likeness of it, shown until it loads. */
+	thumbhash?: string;
+	/** A film's length in ms, as the station read it from its header: said before the film is read. */
+	duration?: number;
+	/** How many frames a film's picture has, as the station read them from its header. */
+	frames?: number;
+	/**
+	 * In a chat's page: the session whose workspace keeps it (its agent's, else the chat's first agent's), which
+	 * its preview and download go through. Absent elsewhere.
+	 */
+	owner?: string;
+	/**
+	 * In a chat's page: the id of this device's upload it is (`composer.add`), while this device still has its
+	 * picture; absent for every other file.
+	 */
+	upload?: string;
+	/** Whose: the account of its workspace. */
+	sub?: string;
+	/** Granted before signatures: nothing lends on it until it is signed. */
+	unsigned?: boolean;
+	/**
+	 * Waiting, and this device is off that account's own lock (outside it, or the lock begun again elsewhere):
+	 * it is approved before it allows. Absent with no lock yet: allowing begins it.
+	 */
+	join?: boolean;
+	/** Its station is from before signatures: nothing allowed there lends. */
+	oldStation?: boolean;
+	/**
+	 * In a chat's page: its picture (an image's thumbnail, a video's still) is kept on this device, a decode away
+	 * (the app's first page waits for it); absent for every other file.
+	 */
+	held?: boolean;
+	/** On the chat page only, a placed preview's first eight SHA-256 bytes in unpadded base64, even if its text did not fit. For cache equality only. */
+	pv?: string;
 }
 
 /**
@@ -2469,8 +2644,8 @@ export interface NoticeShown {
 	/** The session waiting to retry at capacity, while this exact notice can cancel its retry. */
 	retrySession?: string;
 	/**
-	 * The session whose turn failed where its allowance, asked again, showed a limit, while this exact notice can move it
-	 * to another account (重新分配账号: `session.reassign`).
+	 * The session this notice can move to another account (`session.reassign`). When `againSession` names the same
+	 * session, it is queued at its account’s concurrency cap and can retry there or switch. Otherwise its allowance ran out.
 	 */
 	reassignSession?: string;
 	/**
@@ -2533,6 +2708,8 @@ export interface NoticeShown {
 	 * `session.reassign`, `chat.report`) and read up to.
 	 */
 	lastSeq?: number;
+	/** still.fail's notice that an agent opened another chat (`station.session.opened` / `station.session.openedForPerson`): kept standalone when consecutive notices fold. Absent otherwise. */
+	openedChat?: boolean;
 }
 
 /** Who said a message, as its line shows them: an agent by its label and mark, a person by name and picture. */
@@ -2771,6 +2948,15 @@ export interface VaultAsk {
 	answer?: string;
 	/** With answer approve, a use: the longest it may be given for (once | hour | chat). */
 	lasts?: string;
+	/**
+	 * The station offers sharing the grant with the chats its owner starts on that station (its card's `mine`, or
+	 * `mineAsk` where the item is not shared so yet): one more choice, `vault.approve` with scope `chat`, a timeout the person
+	 * chooses (idle or fixed, at most 30 days) and `mine: true`, which shares the item first where it is not yet (its listing
+	 * written with `mine`). Absent otherwise.
+	 */
+	mine?: boolean;
+	/** With `mine`: its item is not shared so yet (the card's `mineAsk`), so the choice starts off. Absent otherwise. */
+	mineAsk?: boolean;
 	/** With answer approve, a save when more than one keyed vault exists: personal vaults first, workspace vaults after. */
 	saveTargets?: VaultTarget[];
 	/** With a secret_save card: true when the request is against a legacy plaintext vault without typed user input (client cannot unseal it for an external password manager). */
@@ -2872,6 +3058,8 @@ export interface MessageCard {
 	/** options | text | login */
 	type: string;
 	options?: DecisionOption[];
+	/** For an options card: true when the viewer may pick more than one option. Absent for single-select. */
+	multiple?: boolean;
 	/** A text card: the hint its field shows while nothing is written in it, as the agent said it. */
 	placeholder?: string;
 	/**
@@ -2918,6 +3106,8 @@ export interface MessageDecision {
 	dismissed?: boolean;
 	/** The option they picked (their message quoted it with an option's label), its label. */
 	chosen?: string;
+	/** For a multi-select options card: the chosen option labels in card order. Absent for single-select. */
+	chosenOptions?: string[];
 	/** Resolved, in words: 林晓 选了「先不改」, 林晓 回复了, 已换成新的问题. */
 	text?: string;
 }
@@ -3002,7 +3192,7 @@ export interface ChatMessage {
 	 * `ref`, the few of Markdown's marks they wrote read as how a run is set: `b`, `i`, `s`, `code`, `pre`): what the clients draw. Absent for others' and from a core from before.
 	 */
 	words?: unknown;
-	attachments: Attachment[];
+	attachments: ChatAttachment[];
 	quotes: Quote[];
 	/** all_done, need_decision, need_help: how the post ended its agent's turn. A station yet to update says nothing. */
 	ending?: string;

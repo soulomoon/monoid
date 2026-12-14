@@ -11,7 +11,7 @@ import { PeerBus } from "../src/mesh/bus.ts";
 import { HubClient } from "../src/mesh/hub-client.ts";
 import { effectiveHubSettings, followHub, hubCursorPath, hubIdle, hubWorkspaces, startHub } from "../src/mesh/hub-sync.ts";
 import { SLEEP_EXIT, sleepAction } from "../src/ops/launcher.ts";
-import { HUB_PROTOCOL } from "../src/mesh/hub-protocol.ts";
+import { HUB_CONNECTORS, HUB_PROTOCOL } from "../src/mesh/hub-protocol.ts";
 import { followMarks, StationMarks } from "../src/mesh/station-marks.ts";
 import { MeshSide } from "../src/services.ts";
 import { MockHub, manualTimers, settle } from "./mock-hub.ts";
@@ -74,6 +74,133 @@ test("HubClient: dynamic tokenProvider fetches, caches, and refreshes station ML
   assert.equal(calls, 3);
 
   station.stop();
+});
+
+test("HubClient: a workspace notice repeating what the socket will say leaves it be, before and after its hello", async () => {
+  // Each dial is held by the test: it says when the hub's challenge comes, and when each token answer comes.
+  type Held = { on: { open: () => void; message: (t: string) => void; close: (c: number, r: string) => void }; hellos: any[]; closed: boolean };
+  const socks: Held[] = [];
+  const dial = (_url: string, on: Held["on"]) => {
+    const held: Held = { on, hellos: [], closed: false };
+    socks.push(held);
+    return {
+      send(text: string | Uint8Array) {
+        const frame = JSON.parse(String(text));
+        if (frame.type === "hello") held.hellos.push(frame);
+      },
+      close() {
+        held.closed = true;
+      },
+    };
+  };
+  const challenge = (i: number) => {
+    socks[i]!.on.open();
+    socks[i]!.on.message(JSON.stringify({ type: "challenge", nonce: `n-${i}` }));
+  };
+  const welcome = (i: number) =>
+    socks[i]!.on.message(JSON.stringify({ type: "welcome", protocol: HUB_PROTOCOL, hubId: "h1", station: "st-dup", epoch: socks[i]!.hellos[0].epoch, caps: [HUB_CONNECTORS] }));
+  const answers: Array<(allowed: string[]) => void> = [];
+  const timers = manualTimers();
+  const nowMs = 1_700_000_000_000;
+  let workspaces = ["ws-b", "ws-a"];
+  const client = new HubClient({
+    url: "ws://127.0.0.1/v1/hub/ws",
+    station: "st-dup",
+    workspaces: () => workspaces,
+    cursorPath: null,
+    dial,
+    after: timers.after,
+    now: () => nowMs,
+    tokenProvider: () =>
+      new Promise((resolve) => {
+        answers.push((allowed) => resolve({ token: `jwt-${answers.length}`, expiresAt: Math.floor(nowMs / 1000) + 7200, workspaces: allowed }));
+      }),
+  });
+  const turn = async () => {
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+  };
+
+  client.start();
+  assert.equal(socks.length, 1);
+  // Before the challenge: the notice that comes with every dial (the same set, reordered, repeated) is not a change.
+  assert.equal(client.workspacesChanged(), false);
+  workspaces = ["ws-a", "ws-b", "ws-a"];
+  assert.equal(client.workspacesChanged(), false);
+  assert.equal(client.counts.dials, 1);
+  assert.equal(socks[0]!.closed, false);
+
+  // A real change closes it and dials again at once; the same notice right after leaves the new socket be.
+  workspaces = ["ws-a", "ws-c"];
+  assert.equal(client.workspacesChanged(), true);
+  assert.equal(socks[0]!.closed, true);
+  assert.equal(client.counts.dials, 2);
+  assert.equal(client.workspacesChanged(), false);
+  assert.equal(client.counts.dials, 2);
+
+  // Two changes while hellos wait on their tokens: each closes its socket at once, and neither old answer, coming
+  // before or after the newest socket's hello, sends a hello or alters what is compared.
+  challenge(1);
+  await turn();
+  assert.equal(answers.length, 1);
+  assert.equal(client.workspacesChanged(), false);
+  workspaces = ["ws-c"];
+  assert.equal(client.workspacesChanged(), true);
+  assert.equal(socks[1]!.closed, true);
+  challenge(2);
+  await turn();
+  assert.equal(answers.length, 2);
+  assert.equal(client.workspacesChanged(), false);
+  workspaces = ["ws-c", "ws-g"];
+  assert.equal(client.workspacesChanged(), true);
+  assert.equal(socks[2]!.closed, true);
+  assert.equal(client.counts.dials, 4);
+  answers[0]!(["ws-a", "ws-c"]);
+  await turn();
+  assert.deepEqual(socks[1]!.hellos, []);
+  assert.equal(client.workspacesChanged(), false);
+  challenge(3);
+  await turn();
+  answers[2]!(["ws-c", "ws-g"]);
+  await turn();
+  assert.deepEqual(socks[3]!.hellos.map((h) => h.workspaces), [["ws-c", "ws-g"]]);
+  welcome(3);
+  assert.equal(client.connected(), true);
+  answers[1]!(["ws-c"]);
+  await turn();
+  assert.deepEqual(socks[2]!.hellos, []);
+  assert.equal(client.workspacesChanged(), false);
+  assert.equal(client.carriesConnectors("ws-g"), true);
+  assert.equal(socks[3]!.closed, false);
+  assert.equal(client.counts.dials, 4);
+
+  // Leaving every workspace is a change, said at once; the empty set said is then the set compared.
+  workspaces = [];
+  assert.equal(client.workspacesChanged(), true);
+  assert.equal(client.counts.dials, 5);
+  assert.equal(client.workspacesChanged(), false);
+  challenge(4);
+  await turn();
+  answers[3]!([]);
+  await turn();
+  assert.deepEqual(socks[4]!.hellos.map((h) => h.workspaces), [[]]);
+  welcome(4);
+  assert.equal(client.workspacesChanged(), false);
+  assert.equal(client.counts.dials, 5);
+
+  // After a hello, what it really said decides: a token that allows less leaves the rest to be said again.
+  workspaces = ["ws-d", "ws-e"];
+  assert.equal(client.workspacesChanged(), true);
+  assert.equal(client.counts.dials, 6);
+  challenge(5);
+  await turn();
+  answers[4]!(["ws-d"]);
+  await turn();
+  assert.deepEqual(socks[5]!.hellos.map((h) => h.workspaces), [["ws-d"]]);
+  welcome(5);
+  assert.equal(client.connected(), true);
+  assert.equal(client.workspacesChanged(), true);
+  assert.equal(client.counts.dials, 7);
+  client.stop();
 });
 
 test("hubWorkspaces excludes locked (safe-mode) and non-allowlisted workspaces; effectiveHubSettings and hubCursorPath", () => {

@@ -54,3 +54,34 @@ test("a relay of the workspace's own says who added it, as its stations keep it;
   assert.deepEqual(view.ways.filter((w) => w.kind === "relay" && !w.own).map((w) => [w.id, w.on]), [["https://cf.test", false], ["https://bj.test", false]]);
   assert.equal(view.off, 2);
 });
+
+test("a /v1/me naming no relay of still.fail's still tells the workspace's ways: its own relays and the kinds, waiting only until /v1/me is read", async () => {
+  const host = new FakeHost();
+  host.store(STORAGE_KEY, [account("s1", "a@x.com", "阿一", "tok", "r0", host.nowMs() / 1000 + 3600)]);
+  // deno-lint-ignore no-explicit-any
+  let answer: (r: any) => void = () => {};
+  host.onFetch((req) => {
+    const path = req.url.replace("https://stillfail.test", "");
+    if (path === "/v1/me") return new Promise<J>((done) => (answer = done));
+    if (path === "/v1/workspaces/ws") return new Promise(() => {});
+    return jsonResponse(404, { error: "not_found" });
+  });
+  const core = await Core.create(host, { clock: host.time.clock });
+  const ui = core.connect();
+  subscribe(core, ui, 1, { topic: "workspaceWays", workspace: "ws" });
+  await host.settle();
+  const values = new Map();
+  apply(host, values);
+  assert.equal(values.has(1), false, "nothing said before /v1/me is read");
+  answer(jsonResponse(200, { workspaces: [{ id: "ws", name: "W", role: "owner", relays: ["https://own.test"], ways_off: ["tailnet"] }], invitations: [], relay_urls: [] }));
+  await host.settle();
+  apply(host, values);
+  const view = v(values, 1) as J;
+  assert.deepEqual(view.ways.map((w: J) => [w.id, w.kind, w.own, w.on]), [
+    ["https://own.test", "relay", true, true],
+    ["lan", "lan", false, true],
+    ["tailnet", "tailnet", false, false],
+    ["direct", "direct", false, true],
+  ]);
+  assert.equal(view.off, 1);
+});

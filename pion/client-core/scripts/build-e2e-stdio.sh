@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the native Pion Core E2E stdio driver (`core_runtime_e2e_stdio`) linking:
 # - Pion `packages/core_runtime` (real `ClientCore` + `shell_native::open`)
-# - `packages/core_abi/native/core_pion.c` (`client/hermes-host/core_api.h` C ABI)
+# - `packages/core_abi/native/core_pion.c` (`pion/client-core/packages/core_abi/native/core_api.h` C ABI)
 # - `pion/base/packages/shell/native/shell_pion.c` + real Rust `libstillfail_shell`
 # - `packages/core_runtime/native/core_secure_e2e.c` (file-backed sealer + `asked.log`, no OS Keychain/libsecret)
 # - `packages/core_runtime/native/core_runtime_stdio.c` (JSONL stdin/stdout host driver)
@@ -94,7 +94,7 @@ trap 'rm -rf "$BUILD_DIR"' EXIT
   --emit-staticlib "$BUILD_DIR/libpion_core_runtime.a" \
   "$ROOT/pion/client-core/packages/core_runtime"
 
-HOST_INC="-I$ROOT/client/hermes-host -I$ROOT/pion/app/native"
+HOST_INC="-I$ROOT/pion/client-core/packages/core_abi/native -I$ROOT/pion/app/native"
 STRICT="-Wall -Wextra -Werror"
 
 # shellcheck disable=SC2086

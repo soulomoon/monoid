@@ -18,9 +18,9 @@ pub struct SharedOfDone {
 struct SharedOfJob {
   data : String
   db_path : String
-  names : Array[(String, String)]
-  sessions : Array[String]
-  threads : Array[Int64]
+  names : ImmArray[(String, String)]
+  sessions : ImmArray[String]
+  threads : ImmArray[Int64]
   whole : Bool
   seq : Int64
   is_baseline : Bool
@@ -42,18 +42,8 @@ fn SharedOfJob::deliver(self : SharedOfJob, done : SharedOfDone) -> Unit {
   wake()
 }
 
-fn SharedOfJob::run(self : SharedOfJob, w : World) -> Unit {
-  self.execute(clock_now_ms(w))
-}
-
-fn SharedOfJob::execute(self : SharedOfJob, now_ms : Int64) -> Unit {
-  let db = match sql_db::Db::attach(self.db_path, wait_ms=5000) {
-    Ok(d) => d
-    Err(e) => {
-      self.deliver(SharedOfDone::{ seq: self.seq, is_baseline: self.is_baseline, ok: false, body: e.message })
-      return
-    }
-  }
+// On the members' read lane's connection (`LaneJob::SharedOf`).
+fn SharedOfJob::execute(self : SharedOfJob, conn : ReadConn, now_ms : Int64, bring : Option[BringBudget] = Some(BringBudget::whole())) -> Unit {
   let names_map : Map[String, String] = Map::new()
   for pair in self.names {
     names_map.set(pair.0, pair.1)
@@ -71,8 +61,7 @@ fn SharedOfJob::execute(self : SharedOfJob, now_ms : Int64) -> Unit {
     }
     [("sessions", base_codec::json_arr(sj)), ("threads", base_codec::json_arr(tj))]
   }
-  let rep = answer_read_at(db, self.data, names_map, "zh", "sharedOf", fields, now_ms, cancel=Some(self.cancel))
-  db.close()
+  let rep = answer_read_at_with_cancel(conn, self.data, names_map, "zh", "sharedOf", fields, now_ms, self.cancel, bring=bring)
   let ok = rep.status == 200
   self.deliver(SharedOfDone::{ seq: self.seq, is_baseline: self.is_baseline, ok, body: rep.body })
 }
@@ -93,8 +82,11 @@ struct SharedEventsState {
   mut reading : Bool
   mut seq : Int64
   mut pending_whole : Bool
+  // What changed since the last read, in order, each once (`pending_session_set`, `pending_thread_set`).
   pending_sessions : Array[String]
+  pending_session_set : Map[String, Bool]
   pending_threads : Array[Int64]
+  pending_thread_set : Map[Int64, Bool]
   pending_opens : Array[host_mesh::MemberAsk]
   pending_local_opens : Array[PendingLocalOpen]
   mut pool : Option[WaitPool]
@@ -102,6 +94,8 @@ struct SharedEventsState {
   mut inflight_done : Option[Channel[SharedOfDone]]
   mut inflight_cancel : Option[host_runtime::CancelToken]
   names : Map[String, String]
+  // The changed sessions whose summaries are told as `session` (member_events_sessions.pion): one read at a time.
+  sessions : SessionEventsState
 }
 
 fn SharedEventsState::new() -> SharedEventsState {
@@ -111,7 +105,9 @@ fn SharedEventsState::new() -> SharedEventsState {
     seq: 0L,
     pending_whole: false,
     pending_sessions: [],
+    pending_session_set: Map::new(),
     pending_threads: [],
+    pending_thread_set: Map::new(),
     pending_opens: [],
     pending_local_opens: [],
     pool: None,
@@ -119,6 +115,7 @@ fn SharedEventsState::new() -> SharedEventsState {
     inflight_done: None,
     inflight_cancel: None,
     names: Map::new(),
+    sessions: SessionEventsState::new(),
   }
 }
 
@@ -141,7 +138,10 @@ fn shared_event_key(id : String, ws : base_codec::Json) -> String {
   "chat-shared\u{0}" + id + "\u{0}" + base_codec::json_stringify(ws)
 }
 
-fn load_handed_shared(handed : base_codec::Json, now : Int64) -> Option[Map[String, String]] {
+// Match station/src/api/events.ts. A different reader can change rows without a store write.
+let SHARED_ROW_VERSION : Int = 2
+
+fn load_handed_shared(handed : base_codec::Json, now : Int64) -> Option[(Map[String, String], Bool)] {
   let sh = match base_codec::json_get(handed, "shared") {
     Some(base_codec::Json::Obj(f)) => base_codec::json_obj(f)
     _ => return None
@@ -171,7 +171,11 @@ fn load_handed_shared(handed : base_codec::Json, now : Int64) -> Option[Map[Stri
       _ => ()
     }
   }
-  Some(map)
+  let current = match base_codec::json_get(sh, "rowVersion") {
+    Some(base_codec::Json::Num(v, _)) => v == SHARED_ROW_VERSION.to_double()
+    _ => false
+  }
+  Some((map, current))
 }
 
 fn load_handed_names(handed : base_codec::Json, names : Map[String, String]) -> Unit {
@@ -221,6 +225,7 @@ fn encode_handed_shared(shared_told : Map[String, String], until : Int64) -> bas
     }
   }
   base_codec::json_obj([
+    ("rowVersion", base_codec::json_int(SHARED_ROW_VERSION)),
     ("rows", base_codec::json_arr(rows)),
     ("until", base_codec::json_int64(until)),
   ])
@@ -229,7 +234,9 @@ fn encode_handed_shared(shared_told : Map[String, String], until : Int64) -> bas
 fn MemberEvents::clear_shared_pending(self : MemberEvents) -> Unit {
   self.shared.pending_whole = false
   self.shared.pending_sessions.clear()
+  self.shared.pending_session_set.clear()
   self.shared.pending_threads.clear()
+  self.shared.pending_thread_set.clear()
 }
 
 fn MemberEvents::shared_has_pending(self : MemberEvents) -> Bool {
@@ -249,12 +256,14 @@ fn MemberEvents::queue_shared_dirty(self : MemberEvents, sessions : Array[String
     self.shared.pending_whole = true
   }
   for s in sessions {
-    if !self.shared.pending_sessions.contains(s) {
+    if !self.shared.pending_session_set.contains(s) {
+      self.shared.pending_session_set.set(s, true)
       self.shared.pending_sessions.push(s)
     }
   }
   for t in threads {
-    if !self.shared.pending_threads.contains(t) {
+    if !self.shared.pending_thread_set.contains(t) {
+      self.shared.pending_thread_set.set(t, true)
       self.shared.pending_threads.push(t)
     }
   }
@@ -304,6 +313,40 @@ fn MemberEvents::drain_shared_for_handover(
       }
     }
   }
+  // Drain pending and in-flight `SessionsOfJob` completions under the same handover deadline
+  // so `hand_over()` does not discard `run/events.json` because of an in-flight session summary read.
+  while true {
+    if !self.shared.sessions.reading {
+      if self.shared.sessions.pending.length() > 0 {
+        self.flush_sessions()
+      }
+      if !self.shared.sessions.reading {
+        break
+      }
+    }
+    let ch = match self.shared.sessions.inflight_done {
+      Some(c) => c
+      None => break
+    }
+    let rem = deadline - events_now()
+    if rem <= 0L {
+      match self.shared.sessions.inflight_cancel {
+        Some(c) => host_runtime::cancel(c)
+        None => ()
+      }
+      break
+    }
+    match ch.recv_timeout(rem) {
+      Ok(Some(done)) => self.sessions_read_done(done)
+      Ok(None) | Err(_) => {
+        match self.shared.sessions.inflight_cancel {
+          Some(c) => host_runtime::cancel(c)
+          None => ()
+        }
+        break
+      }
+    }
+  }
 }
 
 fn MemberEvents::drain_pending_opens_503(self : MemberEvents) -> Unit {
@@ -325,6 +368,7 @@ fn MemberEvents::reset_shared(self : MemberEvents) -> Unit {
   self.shared.inflight_done = None
   self.shared.seq += 1L
   self.clear_shared_pending()
+  self.reset_sessions()
   self.drain_pending_opens_503()
 }
 
@@ -349,16 +393,24 @@ fn MemberEvents::open_local_async(
 }
 
 fn MemberEvents::fail_shared(self : MemberEvents) -> Unit {
+  let _ = host_shim::write_stderr_line(
+    "events: fail_shared resetting event log shared_reading=" + self.shared.reading.to_string() +
+    " shared_pending=" + self.shared_has_work().to_string() +
+    " sessions_reading=" + self.shared.sessions.reading.to_string() +
+    " sessions_pending=" + self.shared.sessions.pending.length().to_string() +
+    " clients=" + self.clients.length().to_string() +
+    " local_clients=" + self.local_clients.length().to_string() +
+    " listened=" + self.listened.to_string(),
+  )
   self.reset_shared()
   self.log.clear()
   for token in self.clients.keys() {
     let _ = self.clients[token].ask.more("", true)
   }
-  self.clients.clear()
   for token in self.local_clients.keys() {
     self.local_clients[token].out.stop()
   }
-  self.local_clients.clear()
+  self.clear_streams()
   self.listened = 0L
 }
 
@@ -369,7 +421,7 @@ fn MemberEvents::submit_shared_job(
   whole : Bool,
   is_baseline : Bool,
 ) -> Bool {
-  let (pool, box) = match (self.shared.pool, self.shared.box) {
+  let (_, box) = match (self.shared.pool, self.shared.box) {
     (Some(p), Some(b)) => (p, b)
     _ => return false
   }
@@ -392,20 +444,22 @@ fn MemberEvents::submit_shared_job(
   }
   let reply : Channel[SharedOfDone] = Channel::new(1)
   let cancel = host_runtime::CancelToken::new()
-  let job = Job::SharedOf(SharedOfJob::{
+  let job = SharedOfJob::{
     data: own_str(self.data),
     db_path: own_str(self.data + "/stillfail.db"),
-    names: names_copy,
-    sessions: s_copy,
-    threads: t_copy,
+    names: names_copy.to_imm(),
+    sessions: s_copy.to_imm(),
+    threads: t_copy.to_imm(),
     whole,
     seq,
     is_baseline,
     box,
     reply,
     cancel,
-  })
-  if pool.submit(job) {
+  }
+
+  let taken = match member_read_lane_for(self.data) { Some(l) => l.submit(LaneJob::SharedOf(job), quiet=true); None => false }
+  if taken {
     self.shared.reading = true
     self.shared.inflight_done = Some(reply)
     self.shared.inflight_cancel = Some(cancel)
@@ -511,11 +565,12 @@ fn MemberEvents::apply_shared_diff(self : MemberEvents, read_json : base_codec::
     }
   }
   let gone : Array[String] = []
+  let gone_set : Map[String, Bool] = Map::new()
   match base_codec::json_get(read_json, "scope") {
     Some(base_codec::Json::Arr(ids)) => {
       for item in ids {
         match item {
-          base_codec::Json::Str(id) if !now_map.contains(id) && told.contains(id) && !gone.contains(id) => gone.push(id)
+          base_codec::Json::Str(id) if !now_map.contains(id) && told.contains(id) && !gone_set.contains(id) => { gone_set.set(id, true); gone.push(id) }
           _ => ()
         }
       }
@@ -601,11 +656,18 @@ fn MemberEvents::shared_read_done(
 fn MemberEvents::changed(self : MemberEvents, rows : Array[base_codec::Json]) -> Unit {
   if rows.length() > 0 {
     self.notify_status()
+    match self.on_rows { Some(f) => f(rows); None => () }
   }
   let str = fn(j : base_codec::Json, k : String) -> base_codec::Json { base_codec::json_get(j, k).unwrap_or(base_codec::json_null()) }
   let sees = fn(k : String, v : base_codec::Json) -> base_codec::Json { base_codec::json_obj([("sees", base_codec::json_obj([(k, v)]))]) }
   let sessions : Array[String] = []
+  let session_set : Map[String, Bool] = Map::new()
+  // (the sessions whose summaries are told: changed, not removed; a key counts at its place in `told` alone, so one
+  // removed and changed again is told where it changed last)
+  let told : Array[String] = []
+  let told_at : Map[String, Int] = Map::new()
   let threads : Array[Int64] = []
+  let thread_set : Map[Int64, Bool] = Map::new()
   let mut whole = false
   for c in rows {
     match base_codec::json_get(c, "type") {
@@ -619,9 +681,10 @@ fn MemberEvents::changed(self : MemberEvents, rows : Array[base_codec::Json]) ->
           if let Some(sp) = self.status_procs {
             sp.note_session(k)
           }
-          if !sessions.contains(k) {
-            sessions.push(k)
-          }
+          if !session_set.contains(k) { session_set.set(k, true); sessions.push(k) }
+          if !told_at.contains(k) { told_at.set(k, told.length()); told.push(k) }
+          // (its state, which the overview counts, may have changed: events.ts `sessionState`)
+          self.overview_soon()
         }
         match base_codec::json_get(c, "pending") {
           Some(p) => self.tell("session-pending", base_codec::json_obj([("key", str(c, "key")), ("pending", p)]), sees("session", str(c, "key")), None)
@@ -639,9 +702,10 @@ fn MemberEvents::changed(self : MemberEvents, rows : Array[base_codec::Json]) ->
           if let Some(sp) = self.status_procs {
             sp.note_session_removed(k)
           }
-          if !sessions.contains(k) {
-            sessions.push(k)
-          }
+          if !session_set.contains(k) { session_set.set(k, true); sessions.push(k) }
+          let _ = told_at.remove(k)
+          self.session_removed(k)
+          self.overview_soon()
         }
         self.tell("session-removed", base_codec::json_obj([("key", str(c, "key"))]), sees("ws", str(c, "ws")), Some("session\u{0}" + field(c, "key")))
       }
@@ -649,13 +713,16 @@ fn MemberEvents::changed(self : MemberEvents, rows : Array[base_codec::Json]) ->
         match base_codec::json_get(c, "id") {
           Some(base_codec::Json::Num(n, _)) => {
             let tid = n.to_int64()
-            if !threads.contains(tid) {
-              threads.push(tid)
-            }
+            if !thread_set.contains(tid) { thread_set.set(tid, true); threads.push(tid) }
           }
           _ => ()
         }
-        self.tell("chat-changed", base_codec::json_obj([("thread", str(c, "id"))]), sees("thread", str(c, "id")), None)
+        // What was said is told (`thread`, its entries as written); a change saying none is told so (`chat-changed`),
+        // and its devices read their rows (events.ts `thread`).
+        match base_codec::json_get(c, "entries") {
+          Some(base_codec::Json::Arr(es)) if es.length() > 0 => self.tell("thread", base_codec::json_obj([("id", str(c, "id")), ("entries", base_codec::json_arr(es))]), sees("thread", str(c, "id")), None)
+          _ => self.tell("chat-changed", base_codec::json_obj([("thread", str(c, "id"))]), sees("thread", str(c, "id")), None)
+        }
       }
       Some(base_codec::Json::Str("threadRemoved")) => {
         whole = true
@@ -705,6 +772,7 @@ fn MemberEvents::changed(self : MemberEvents, rows : Array[base_codec::Json]) ->
       _ => ()
     }
   }
+  self.tell_sessions(keys_at_places(told, told_at))
   if (whole || sessions.length() > 0 || threads.length() > 0) && (self.shared.told.is_some() || self.shared.reading) {
     self.queue_shared_dirty(sessions, threads, whole)
   }

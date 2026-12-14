@@ -1,3 +1,4 @@
+import "host_native"
 import "base_codec"
 import "host_mesh"
 import "host_upkeep"
@@ -9,6 +10,12 @@ import "host_upkeep"
 
 let LENT_KEPT_MS : Int64 = 60000L
 
+struct SlotDenial {
+  profile : String
+  at : Int64
+  answer : base_codec::Json
+}
+
 struct Borrowing {
   share : Option[host_upkeep::ShareHandle]
   replies : host_mesh::ReplyQueue
@@ -18,6 +25,7 @@ struct Borrowing {
   // What came of each: a Claude token ("" for a Codex login, written into its home) or why it was not lent.
   lent : Map[String,Result[String,String]]
   // When each came: one not taken within LENT_KEPT_MS is asked again (its chat went another way meanwhile).
+  lent_expiry : Map[String,Int64]
   lent_at : Map[String,Int64]
   // Codex logins of this station's the share actor asked to have renewed by the Codex running on each.
   renewals : Channel[String]
@@ -33,14 +41,26 @@ struct Borrowing {
   slot_asking : Map[String,(String,Channel[Result[String,String]])]
   slot_ready : Map[String,(String,Result[String,String])]
   slot_held : Map[String,String]
-  slot_capped : Map[String,(String,Int64)]
+  slot_capped : Map[String,SlotDenial]
+  // Local Claude logins being read on the wait pool, by profile, under which login generation (claude_handed.pion).
+  handing : Map[String,Int64]
+  // What the wait pool last read of each local Claude login, by profile (claude_handed.pion).
+  logins : Map[String,HandedLogin]
+  // The profiles' logical login generations, the profile door's own (TokenQuotas `login_gens`): a sign-in, a token
+  // given or an access changed bumps one, letting go of what was read of the login before.
+  mut login_gens : Map[String,Int64]
+  // What waits for a local read by profile, or for a loan by lend_key(profile, ws)
+  // (claude_handed.pion `Parked`).
+  parked : Array[(String,Parked)]
+  // Local Claude logins whose read the wait pool, full, did not take: asked again each round (`read_unread`).
+  unread : Map[String,(String,Bool)]
 }
 
 // Fallback timeout for a capped session waiting on `share.slots` so a missed delta never wedges a turn forever.
 let SLOT_CAPPED_TTL_MS : Int64 = 30000L
 
 fn Borrowing::new(share : Option[host_upkeep::ShareHandle]) -> Borrowing {
-  let b = Borrowing::{share:share,replies:host_mesh::ReplyQueue::new(64),asked:Map::new(),next:0L,lent:Map::new(),lent_at:Map::new(),renewals:Channel::new(16),homes:Channel::new(64),statuses:Channel::new(64),share_events:host_upkeep::ShareEventQueue::new(),copilot_asking:Map::new(),slot_asking:Map::new(),slot_ready:Map::new(),slot_held:Map::new(),slot_capped:Map::new()}
+  let b = Borrowing::{share:share,replies:host_mesh::ReplyQueue::new(64),asked:Map::new(),next:0L,lent:Map::new(),lent_expiry:Map::new(),lent_at:Map::new(),renewals:Channel::new(16),homes:Channel::new(64),statuses:Channel::new(64),share_events:host_upkeep::ShareEventQueue::new(),copilot_asking:Map::new(),slot_asking:Map::new(),slot_ready:Map::new(),slot_held:Map::new(),slot_capped:Map::new(),handing:Map::new(),logins:Map::new(),login_gens:Map::new(),parked:[],unread:Map::new()}
   match share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Sessions(b.renewals,b.homes,MESH_WAKE)); let _ = sh.send(host_upkeep::ShareMsg::Statuses(b.statuses)); let _ = sh.send(host_upkeep::ShareMsg::Events(b.share_events)) }; None => () }
   b
 }
@@ -52,13 +72,11 @@ fn Borrowing::drain_events(self : Borrowing) -> Array[host_upkeep::ShareEvent] {
 // Whether profile `id` is a copy of another station's subscription, whose login its host lends each process (a copy
 // of a profile with a key runs on that key).
 fn borrowed_profile(w : World, data : String, id : String) -> Bool {
-  match disk_json(w,data + "/config.json") {
-    Ok(cfg) => match prop(cfg,"profiles") {
-      Arr(entries) => { for j in entries { if field(j,"id") == id { return prop(prop(j,"share"),"borrowed") is Bool(true) && field(prop(j,"access"),"kind") == "subscription" } }; false }
-      _ => false
-    }
-    Err(_) => false
-  }
+  borrows_login(profile_entry_json(w,data,id))
+}
+
+fn borrows_login(entry : base_codec::Json, for_slot~ : Bool = false) -> Bool {
+  is_borrowed(entry) && (field(prop(entry,"access"),"kind") == "subscription" || (for_slot && field(entry,"modelPolicy") == "allowlist"))
 }
 
 // A lend is for a profile in a session's workspace ("": the home one).
@@ -71,11 +89,20 @@ fn Borrowing::asking(self : Borrowing, key : String) -> Bool {
 
 // Whether a turn on `profile` waits for its login to be lent: asked of its host when not asked yet.
 // Borrowed Copilot subscriptions lease an API token via `share.copilotLease` (never `share.lend`).
-fn Borrowing::waits(self : Borrowing, w : World, owner : TurnOwner, profile : String, runtime : String, ws : String) -> Bool {
+// `local`: false where a local Claude login being read is waited for by the start itself, its place held
+// (claude_handed.pion `wait_login_start`), so only a lent login is waited for here.
+fn Borrowing::waits(self : Borrowing, w : World, owner : TurnOwner, profile : String, runtime : String, ws : String, local~ : Bool = true) -> Bool {
   if runtime == "codex" && owner.accounts.contains(profile) { return false }
   let key = lend_key(profile,ws)
-  match self.lent_at.get(key) { Some(at) if clock_now_ms(w) - at > LENT_KEPT_MS => { let _ = self.lent.remove(key); let _ = self.lent_at.remove(key) }; _ => () }
-  if self.lent.contains(key) || !borrowed_profile(w,owner.data,profile) { return false }
+  match self.lent_at.get(key) { Some(at) if clock_now_ms(w) - at > LENT_KEPT_MS => { let _ = self.lent.remove(key); let _ = self.lent_expiry.remove(key); let _ = self.lent_at.remove(key) }; _ => () }
+  if self.lent.contains(key) { return false }
+  let entry = profile_entry_json(w,owner.data,profile)
+  let borrowed = borrows_login(entry)
+  let local_mar = runtime == "mar" && !borrowed && host_upkeep::mar_codex_needs_renewal(w,owner.data,entry)
+  if !local_mar && !borrowed {
+    if runtime != "claude" || !local { return false }
+    return match local_claude_login(w,owner.data,profile) { Some((dir,machine)) => self.claude_login(w,owner,profile,dir,machine) is LoginWaiting; None => false }
+  }
   if runtime == "copilot" {
     if self.copilot_asking.contains(key) { return true }
     let share = match self.share { Some(sh) => sh; None => { self.lent.set(key,Err("this station borrows no logins")); return false } }
@@ -92,7 +119,8 @@ fn Borrowing::waits(self : Borrowing, w : World, owner : TurnOwner, profile : St
   let share = match self.share { Some(sh) => sh; None => { self.lent.set(key,Err("this station borrows no logins")); return false } }
   self.next += 1L
   self.asked.set(self.next,key)
-  if !share.send(host_upkeep::ShareMsg::Lend(profile,ws,"",host_mesh::Reply::{queue:self.replies,token:self.next,wake:MESH_WAKE})) {
+  let reply = host_mesh::Reply::{queue:self.replies,token:self.next,wake:MESH_WAKE}
+  if !share.send(if local_mar { host_upkeep::ShareMsg::MarCodex(profile,reply) } else { host_upkeep::ShareMsg::Lend(profile,ws,"",reply) }) {
     let _ = self.asked.remove(self.next)
     self.lent.set(key,Err("station stopping"))
     return false
@@ -102,13 +130,19 @@ fn Borrowing::waits(self : Borrowing, w : World, owner : TurnOwner, profile : St
 
 // Claims a cross-station concurrency slot for a borrowed subscription before starting a turn.
 // Returns true while the claim is in flight or the account is capped (waits until slot_freed or SLOT_CAPPED_TTL_MS).
-fn Borrowing::waits_slot(self : Borrowing, w : World, owner : TurnOwner, session : String, profile : String, force : Bool) -> Bool {
-  if !borrowed_profile(w,owner.data,profile) { return false }
+fn Borrowing::waits_slot(self : Borrowing, w : World, owner : TurnOwner, session : String, profile : String, force : Bool, ws~ : String = "") -> Bool {
+  let entry = profile_entry_json(w,owner.data,profile)
+  if !borrows_login(entry,for_slot=true) { return false }
+  self.waits_slot_at(session, profile, force, clock_now_ms(w), ws=ws)
+}
+
+fn Borrowing::waits_slot_at(self : Borrowing, session : String, profile : String, force : Bool, now : Int64, ws~ : String = "") -> Bool {
   if self.slot_held.get(session) == Some(profile) { return false }
-  let now = clock_now_ms(w)
-  if !force {
+  if force {
+    let _ = self.slot_capped.remove(session)
+  } else {
     match self.slot_capped.get(session) {
-      Some((p, at)) if p == profile && now - at < SLOT_CAPPED_TTL_MS => return true
+      Some(d) if d.profile == profile && now - d.at < SLOT_CAPPED_TTL_MS => return true
       Some(_) => { let _ = self.slot_capped.remove(session) }
       None => ()
     }
@@ -121,24 +155,52 @@ fn Borrowing::waits_slot(self : Borrowing, w : World, owner : TurnOwner, session
   let share = match self.share { Some(sh) => sh; None => return false }
   let ch : Channel[Result[String,String]] = Channel::new(1)
   self.slot_asking.set(session,(profile,ch))
-  if !share.send(host_upkeep::ShareMsg::SlotClaim(profile,session,force,ch)) {
+  if !share.send(host_upkeep::ShareMsg::SlotClaim(profile,session,ws,force,ch)) {
     let _ = self.slot_asking.remove(session)
     return false
   }
   true
 }
 
-fn Borrowing::is_slot_capped(self : Borrowing, w : World, session : String, profile : String) -> Bool {
+fn Borrowing::is_slot_capped(self : Borrowing, now : Int64, session : String, profile : String) -> Bool {
   match self.slot_capped.get(session) {
-    Some((p, at)) => p == profile && clock_now_ms(w) - at < SLOT_CAPPED_TTL_MS
+    Some(d) => d.profile == profile && now - d.at < SLOT_CAPPED_TTL_MS
     None => false
   }
 }
 
-fn Borrowing::adopt_slot(self : Borrowing, w : World, data : String, session : String, profile : String) -> Unit {
-  if !borrowed_profile(w,data,profile) { return }
+enum CapSlot {
+  SlotWaiting
+  SlotGranted
+  SlotRefused
+}
+
+// A queued chat or a choice needs a grant unless the owner explicitly lacks slot RPCs. The ordinary
+// borrow path may fall back locally on timeout or when talking to an older station.
+fn Borrowing::cap_slot(self : Borrowing, now : Int64, key : String, profile : String, ws~ : String = "") -> CapSlot {
+  if self.is_slot_capped(now, key, profile) { return SlotRefused }
+  if self.waits_slot_at(key, profile, false, now, ws=ws) { return SlotWaiting }
+  if self.confirmed_slot(key, profile) { return SlotGranted }
+  self.release_slot(key)
+  self.slot_capped.set(key, SlotDenial::{ profile, at: now, answer: base_codec::json_null() })
+  SlotRefused
+}
+
+fn Borrowing::confirmed_slot(self : Borrowing, key : String, profile : String) -> Bool {
+  match self.slot_ready.get(key) {
+    Some((id, Ok(raw))) if id == profile => match base_codec::json_parse(raw) {
+      Ok(j) => prop(j, "ok") is Bool(true) && (!(prop(j, "fallback") is Bool(true)) || prop(j, "unsupported") is Bool(true))
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn Borrowing::adopt_slot(self : Borrowing, w : World, data : String, session : String, profile : String, ws~ : String = "") -> Unit {
+  let entry = profile_entry_json(w,data,profile)
+  if !borrows_login(entry) { return }
   self.slot_held.set(session,profile)
-  match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::SlotAdopt(profile,session)) }; None => () }
+  match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::SlotAdopt(profile,session,ws)) }; None => () }
 }
 
 fn Borrowing::take_slot(self : Borrowing, session : String, profile : String) -> Result[Unit,String] {
@@ -156,10 +218,11 @@ fn Borrowing::take_slot(self : Borrowing, session : String, profile : String) ->
 }
 
 fn Borrowing::release_slot(self : Borrowing, session : String) -> Unit {
+  let claimed = self.slot_asking.contains(session) || self.slot_ready.contains(session) || self.slot_held.contains(session)
   let _ = self.slot_asking.remove(session)
   let _ = self.slot_ready.remove(session)
   let _ = self.slot_capped.remove(session)
-  if self.slot_held.contains(session) {
+  if claimed {
     let _ = self.slot_held.remove(session)
     match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::SlotRelease(session)) }; None => () }
   }
@@ -214,16 +277,41 @@ fn Borrowing::is_host_unreachable(self : Borrowing, host : String) -> Bool {
 
 // The lent login a process on `profile` starts with (a Claude token; None for a Codex login, in its home, and for a
 // profile of this station's own), taken once.
-fn Borrowing::take(self : Borrowing, w : World, owner : TurnOwner, profile : String, runtime : String, ws : String) -> Result[Option[String],String] {
+// The login a process on `profile` starts with and whether it is renewed as it runs: a lent one taken (once), a local
+// Claude subscription's as `claude_login` has it (`tui`: the process a TUI's), else none.
+fn Borrowing::take_login(self : Borrowing, w : World, owner : TurnOwner, profile : String, runtime : String, ws : String, tui~ : Bool = false) -> Result[(Option[String],Bool),String] {
+  let entry = profile_entry_json(w,owner.data,profile)
+  let borrowed = borrows_login(entry)
+  if runtime == "claude" && !borrowed {
+    match local_claude_login(w,owner.data,profile) {
+      Some((dir,machine)) => return match self.claude_login(w,owner,profile,dir,machine,tui=tui) {
+        LoginReady(t,renews) => Ok((t,renews))
+        LoginRefused(e) => Err(e)
+        LoginWaiting => Err(CLAUDE_LOGIN_WAITING)
+      }
+      None => ()
+    }
+  }
+  let grant = self.take(owner,profile,runtime,ws,borrowed)?
+  if runtime == "mar" {
+    if field(prop(entry,"access"),"kind") == "subscription" {
+      if field(entry,"runtime") == "codex" { return Ok((Some(host_upkeep::codex_execution_grant(w,owner.data,entry)?),true)) }
+      return Err("MAR requires a Codex subscription")
+    }
+  }
+  Ok((grant,true))
+}
+
+fn Borrowing::take(self : Borrowing, owner : TurnOwner, profile : String, runtime : String, ws : String, borrowed : Bool) -> Result[Option[String],String] {
   if runtime == "codex" && owner.accounts.contains(profile) { return Ok(None) }
   let key = lend_key(profile,ws)
   match self.lent.get(key) {
     Some(said) => {
       let _ = self.lent.remove(key)
-      let _ = self.lent_at.remove(key)
+      let _ = self.lent_expiry.remove(key); let _ = self.lent_at.remove(key)
       match said { Ok(token) => Ok(if token == "" { None } else { Some(token) }); Err(e) => Err(e) }
     }
-    None => if borrowed_profile(w,owner.data,profile) { Err("borrowed session needs an account lease") } else { Ok(None) }
+    None => if borrowed { Err("borrowed session needs an account lease") } else { Ok(None) }
   }
 }
 
@@ -236,7 +324,10 @@ fn Borrowing::drain(self : Borrowing, w : World) -> Bool {
       Ok(Some(r)) => match self.asked.get(r.token) {
         Some(key) => {
           let _ = self.asked.remove(r.token)
-          self.lent.set(key,match r.result { Ok(a) => Ok(field(a.json(),"token")); Err(e) => Err(e) })
+          self.lent.set(key,match r.result {
+            Ok(a) => { self.lent_expiry.set(key,json_int64_field(a.json(),"expiresAt")); Ok(field(a.json(),"token")) }
+            Err(e) => Err(e)
+          })
           self.lent_at.set(key,now)
           any = true
         }
@@ -264,6 +355,11 @@ fn Borrowing::drain(self : Borrowing, w : World) -> Bool {
     }
   }
   for k in done_copilot { let _ = self.copilot_asking.remove(k) }
+  self.drain_slots(now) || any
+}
+
+fn Borrowing::drain_slots(self : Borrowing, now : Int64) -> Bool {
+  let mut any = false
   let done_slots : Array[String] = []
   for sess in self.slot_asking.keys() {
     let (prof, ch) = self.slot_asking[sess]
@@ -272,12 +368,9 @@ fn Borrowing::drain(self : Borrowing, w : World) -> Bool {
         done_slots.push(sess)
         match res {
           Ok(raw) => {
-            let capped = match base_codec::json_parse(raw) {
-              Ok(j) => (prop(j, "ok") is Bool(false)) && (prop(j, "capped") is Bool(true))
-              _ => false
-            }
-            if capped {
-              self.slot_capped.set(sess, (prof, now))
+            let j = match base_codec::json_parse(raw) { Ok(v) => v; _ => base_codec::json_null() }
+            if prop(j, "ok") is Bool(false) && prop(j, "capped") is Bool(true) {
+              self.slot_capped.set(sess, SlotDenial::{ profile: prof, at: now, answer: j })
               any = true
             } else {
               let _ = self.slot_capped.remove(sess)
@@ -312,7 +405,7 @@ fn Borrowing::drain(self : Borrowing, w : World) -> Bool {
 
 // Renewals the share actor asked of this station's logins (Codex via its running account, Claude via OAuth refresh off-actor).
 fn claude_lend_profile_dir_from_cfg(data : String, machine_dir : String, profile : String) -> Option[(String, Bool)] {
-  let raw = match station_sys::read_file_strict(data + "/config.json") { Ok(b) => b.to_string(); Err(_) => return None }
+  let raw = match host_native::config_snapshot(data) { Ok(b) => b.raw; Err(_) => return None }
   let cfg = match base_codec::json_parse(raw) { Ok(c) => c; Err(_) => return None }
   let entries = match prop(cfg, "profiles") { Arr(e) => e; _ => return None }
   for p in entries {
@@ -369,8 +462,23 @@ fn Borrowing::renew(self : Borrowing, w : World, s : Scope, data : String, owner
         match claude_lend_profile_dir(w, data, profile) {
           Some((cred_dir, is_machine)) => spawn_claude_lend_renewal(w, s, data, owner.stop, url, profile, rejected, cred_dir, is_machine, Some(share), None)
           None => {
-            let why = match owner.accounts.get(profile) { Some(a) => if a.renew.send(1) { "" } else { "Codex is stopping" }; None => "no Codex runs on it here" }
-            if why != "" { let _ = share.send(host_upkeep::ShareMsg::Renewed(profile, why)) }
+            let mut serving = false
+            for key in owner.accounts.keys() {
+              if key != profile && !key.starts_with(profile+"\u{0}") { continue }
+              let a = owner.accounts[key]
+              serving = true
+              if a.renew_asked.fetch_add(1) == 0 && !a.renew.send(1) {
+                let _ = share.send(host_upkeep::ShareMsg::Renewed(profile,"Codex is stopping"))
+              }
+              break
+            }
+            if !serving {
+              let stop = owner.stop
+              spawn(s,fn() -> Unit {
+                let why = renew_unhosted_codex(w,stop,data,profile)
+                let _ = share.send(host_upkeep::ShareMsg::Renewed(profile,why))
+              })
+            }
           }
         }
       }
@@ -384,7 +492,7 @@ fn Borrowing::renew(self : Borrowing, w : World, s : Scope, data : String, owner
 fn Borrowing::homes_made(self : Borrowing, w : World, data : String) -> Unit {
   let mut any = false
   while true { match self.homes.try_recv() { Ok(Some(_)) => any = true; _ => break } }
-  if any { link_transcripts(data,fs_read(w,data + "/config.json").unwrap_or(""),fn(said : String) -> Unit { io_eprintln(w,said) }) }
+  if any { link_transcripts(data,host_native::station_text(w, data + "/config.json").unwrap_or(""),fn(said : String) -> Unit { io_eprintln(w,said) }) }
 }
 
 // The copies placed anew since asked, each once.
@@ -398,8 +506,8 @@ fn Borrowing::renewed(self : Borrowing, profile : String, why : String) -> Unit 
   match self.share { Some(sh) => { let _ = sh.send(host_upkeep::ShareMsg::Renewed(profile,why)) }; None => () }
 }
 
-// Whether a borrowed copy serves workspace `ws`: only those its host named (sessions/config.ts `allowedIn`); one
-// whose host named none serves none here. A profile config.json no longer has (or that cannot be read) serves none.
+// Whether a borrowed copy serves workspace `ws`: those its host named, every one where it named none
+// (sessions/config.ts `allowedIn`). A profile config.json no longer has (or that cannot be read) serves none.
 fn borrowed_serves(w : World, data : String, id : String, ws : Option[String], home : Option[String]) -> Bool {
   let cfg = match disk_json(w,data + "/config.json") { Ok(c) => c; Err(_) => return false }
   let entries = match prop(cfg,"profiles") { Arr(e) => e; _ => return id == "default" }
@@ -412,11 +520,24 @@ fn borrowed_serves(w : World, data : String, id : String, ws : Option[String], h
 fn copy_serves(p : base_codec::Json, ws : Option[String], home : Option[String]) -> Bool {
   let share = prop(p,"share")
   if !(prop(share,"borrowed") is Bool(true)) { return true }
+  let at = match ws { Some(v) => v; None => home.unwrap_or("") }
   match prop(share,"workspaces") {
-    Arr(_) => {
-      let at = match ws { Some(v) => v; None => home.unwrap_or("") }
-      at != "" && has_name(string_items(prop(share,"workspaces")),at)
-    }
-    _ => false
+    Arr(_) => at == "" || has_name(string_items(prop(share,"workspaces")),at)
+    _ => true
   }
+}
+
+// Sharing serializes this with the other lends of the same profile. As
+// for a quota read, only start an app-server when none owns the login.
+fn renew_unhosted_codex(w : World, stop : host_runtime::CancelToken, data : String, id : String) -> String {
+  let profile = profile_entry_json(w,data,id)
+  if field(profile,"runtime") != "codex" || field(prop(profile,"access"),"kind") != "subscription" ||
+  is_borrowed(profile) || codex_serving(data,id) { return "Codex login unavailable" }
+  let (argv,env_set,home) = match codex_reset_launch(w,data,profile,station_environment()) {
+    Ok(v) => v
+    Err(_) => return "Codex login unavailable"
+  }
+  let renewed = codex_app_server_call(w,stop,argv,env_set,home,"account/read",base_codec::json_obj([("refreshToken",base_codec::json_bool(true))]))
+  if prop(profile,"machine") is Bool(true) { let _ = codex_machine_login_kept(w,home) }
+  if renewed.is_ok() { "" } else { "Codex login renewal failed" }
 }

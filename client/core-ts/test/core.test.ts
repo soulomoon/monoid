@@ -139,6 +139,11 @@ test("parses_each_call", () => {
   assert.throws(() => parseCall("drive.read", { station: "w/s", root: "/r", path: "/r/a", offset: 0, length: 4, keep: "all", mtime: 9, size: 40 }));
   assert.deepEqual(parseCall("chat.send", { station: "w/s", thread: 7, text: "hi" }), { kind: "chatSend", station: "w/s", thread: 7, text: "hi", attachments: [], quotes: [], client: null });
   assert.deepEqual(parseCall("chat.send", { station: "w/s", thread: 7, text: "hi", client: "android 0.1.1123" }), { kind: "chatSend", station: "w/s", thread: 7, text: "hi", attachments: [], quotes: [], client: "android 0.1.1123" });
+  assert.equal(code(() => parseCall("chat.send", { station: "w/s", thread: 7, text: "  \n\t " })), "invalid_params");
+  assert.equal(code(() => parseCall("chat.send", { station: "w/s", session: "new:1-1", text: "" })), "invalid_params");
+  assert.equal(parseCall("chat.send", { station: "w/s", thread: 7, text: "", attachments: [{ name: "a.txt" }] }).kind, "chatSend");
+  assert.equal(parseCall("chat.send", { station: "w/s", session: "new:1-1", text: "", quotes: [{ text: "q" }] }).kind, "chatSendTo");
+  assert.equal(parseCall("chat.send", { station: "w/s", thread: 7, text: "", uploads: [{ id: "u1", name: "a.png", size: 4 }] }).kind, "chatSend");
   assert.deepEqual(parseCall("chat.retry", { station: "w/s", thread: 7, id: "out-1" }), { kind: "chatRetry", station: "w/s", thread: 7, id: "out-1" });
   assert.deepEqual(parseCall("chat.discard", { station: "w/s", thread: 7, id: "out-1" }), { kind: "chatDiscard", station: "w/s", thread: 7, id: "out-1" });
   assert.deepEqual(parseCall("chat.older", { station: "w/s", thread: 7 }), { kind: "chatOlder", station: "w/s", thread: 7, rows: null });
@@ -478,37 +483,6 @@ test("a_write_answers_once_the_reads_after_it_have_had_their_while_and_they_go_o
   core.close();
 });
 
-test("an_operators_lists_that_failed_to_come_are_asked_again_while_the_socket_stays_open", async () => {
-  for (const [said, comes] of [[502, true], [404, false]] as const) {
-    const host = new FakeHost();
-    signIn(host);
-    let probes = 0;
-    host.onFetch((req) => {
-      const path = req.url.replace("https://stillfail.test", "");
-      if (path === "/v1/me") return jsonResponse(200, { workspaces: [], invitations: [], relay_url: "https://relay.test" });
-      if (path === "/v1/admin/me") return ++probes <= 2 ? jsonResponse(said, { error: "x" }) : jsonResponse(200, { email: "a@x.com" });
-      if (path.startsWith("/v1/admin/")) return jsonResponse(200, {});
-      return jsonResponse(404, { error: "not_found" });
-    });
-    const core = await Core.create(host, { clock: host.time.clock });
-    const ui = core.connect();
-    const values = new Map();
-    subscribe(core, ui, 1, { topic: "adminOverview", account: "s1" });
-    await host.settle();
-    // The socket heard all along: it never opens again, so it reads nothing again.
-    for (let i = 0; i < 3; i++) {
-      await host.time.pass(SOCKET_RETRY_MS * 3, 50);
-      host.socketSend("/v1/events", "pong");
-      await host.settle();
-    }
-    assert.equal(host.sockets.length, 1);
-    apply(host, values);
-    assert.equal(v(values, 1) !== undefined, comes, `${said}`);
-    assert.equal(count(host, "/v1/admin/me"), comes ? 3 : 1, `${said}`);
-    core.close();
-  }
-});
-
 test("what_a_person_does_is_under_way_until_it_answers_and_reads_are_not", async () => {
   const { host, core } = await cloudCore();
   const ui = core.connect();
@@ -518,7 +492,7 @@ test("what_a_person_does_is_under_way_until_it_answers_and_reads_are_not", async
   apply(host, values);
   assert.deepEqual(values.get(1), { doing: [] });
   call(core, ui, 2, "loginSession.revoke", { account: "s1", id: "d2" });
-  call(core, ui, 3, "admin.me", { account: "s1" });
+  call(core, ui, 3, "account.referral", { account: "s1" });
   const doing = core.inner.doing.value(() => false) as { doing: Record<string, unknown>[] };
   assert.equal(doing.doing.length, 1);
   assert.equal(doing.doing[0].call, "loginSession.revoke");
@@ -658,6 +632,26 @@ test("UI fault spans never include an arbitrary fault message", async () => {
     call(core, ui, 8, "client.error", { source: "ui_fault", message: "panel cannot be presented" });
     call(core, ui, 9, "client.error", { source: "ui_fault", message: "chat sent unseen: listed=1 row=0 staged=1 held=0 sending=0" });
     call(core, ui, 10, "client.error", { source: "ui_fault", message: "chat sent unseen" });
+    // (the app's own and invar's, as categories; their words as a fault says them, or a category with more after it, are
+    // no category: told as the first "UI fault" was, once a minute)
+    const added = ["first page read undeclared", "parked source raw read", "effect in watch", "effect in computed", "native view reused", "stream reused", "native grab in progress", "recursive room layout", "raised node nested", "binding left without frame", "shared key conflict"];
+    added.forEach((message, i) => call(core, ui, 11 + i, "client.error", { source: "ui_fault", message }));
+    const unsorted = [
+      "first_page_node (stillfail/src/sfapp/app.mbt): the first page reads sentinel-topic {\"station\":\"sentinel-station\"}, which the shell's function it opens by (sfapp's home_opens, sfdesk's frame_opens) does not say",
+      "parked-source-raw-read: sentinel-topic",
+      "[EFFECT_IN_WATCH] An effect made as a frame is read (a build, an after_build, a Ctx::tell) is let go as the next frame is read. Effect made at /sentinel-private-folder/view.pion:12. Fix: make it in a handler, or in @signals.untracked with its owner set (@signals.set_owner).",
+      "NativeView::grab_frame: view 4242 grabs a frame already: one at a time, its `grabbed` taken first",
+      "shared: sentinel-shared made while another of it lives",
+      "shared key conflict sentinel-shared",
+      "effect in watch\n/sentinel-private-folder",
+      " stream reused",
+      "",
+      // (a place no entry sorts, its words with a place and a line: UI fault still)
+      "style_node at /sentinel-private-folder/view.pion:4242: radius=Around is laid on no node",
+    ];
+    unsorted.forEach((message, i) => call(core, ui, 30 + i, "client.error", { source: "ui_fault", message }));
+    // (another source's words are its own, as before: only a UI fault's are sorted)
+    call(core, ui, 40, "client.error", { source: "ui_hang", message: "parked-source-raw-read: hang-topic" });
     await host.time.pass(0);
     core.inner.tracer.flush();
     await host.time.pass(0);
@@ -671,8 +665,16 @@ test("UI fault spans never include an arbitrary fault message", async () => {
       ["ui_fault", "panel cannot be presented"],
       ["ui_fault", "chat sent unseen: listed=1 row=0 staged=1 held=0 sending=0"],
       ["ui_fault", "chat sent unseen"],
+      ...added.map((message) => ["ui_fault", message]),
+      ["ui_hang", "parked-source-raw-read: hang-topic"],
     ]);
-    assert.ok([...core.inner.reported.keys()].every((key) => !key.includes("sentinel-private-folder") && !key.includes("another-secret")));
+    // (what is said as stillfail.message is what exception.message says, a category or another source's words alone)
+    assert.ok(spans.filter((s) => s.name === "client.error").every((s) => s.at["stillfail.message"] === s.at["exception.message"]));
+    assert.deepEqual([...core.inner.reported.keys()].filter((key) => key.startsWith("ui_fault\u0000")).map((key) => key.slice("ui_fault\u0000".length)).sort(), [
+      "UI fault", "editor field reused", "editor field already in tree", "tree field reused", "scene layer conflict", "panel cannot be presented",
+      "chat sent unseen: listed=1 row=0 staged=1 held=0 sending=0", "chat sent unseen", ...added,
+    ].sort());
+    assert.ok([...core.inner.reported.keys()].every((key) => !key.includes("sentinel") && !key.includes("another-secret") && !key.includes("4242")));
   } finally { core.close(); }
 });
 
@@ -731,15 +733,18 @@ async function stationCore() {
   return { host, core };
 }
 
-test("workspace order survives a restart and a malformed patch leaves it intact", async () => {
+test("workspace order and those kept on the rail survive a restart and a malformed patch leaves them intact", async () => {
   const { host, core } = await stationCore();
   const ui = core.connect();
   const order = ["w2", "w1"];
-  call(core, ui, 1, "prefs.set", { workspaceOrder: order });
+  const pinned = ["w1"];
+  call(core, ui, 1, "prefs.set", { workspaceOrder: order, workspacePinned: pinned });
   await host.settle();
   call(core, ui, 2, "prefs.set", { workspaceOrder: ["w1", 1] });
+  call(core, ui, 4, "prefs.set", { workspacePinned: ["w2", 1] });
   await host.settle();
   assert.ok(host.emitted.some(([, m]) => "id" in m && m.id === 2 && "error" in m));
+  assert.ok(host.emitted.some(([, m]) => "id" in m && m.id === 4 && "error" in m));
   await run(core.inner.data.written);
   core.close();
   const reopened = await Core.create(host, { clock: host.time.clock, sample: 0 });
@@ -749,6 +754,7 @@ test("workspace order survives a restart and a malformed patch leaves it intact"
   const values = new Map();
   apply(host, values);
   assert.deepEqual(v(values, 3).workspaceOrder, order);
+  assert.deepEqual(v(values, 3).workspacePinned, pinned);
   reopened.close();
 });
 
@@ -926,6 +932,23 @@ test("prefs_are_kept_on_the_device_and_moved_in_once_without_writing_over", asyn
   await host.settle();
   apply(host, values);
   assert.equal(v(values, 1).groundTint, undefined);
+  // Separate notification windows and keeping them on top are independent, both on by default.
+  const notices = () => [v(values, 1).noticeWindow, v(values, 1).noticeWindowOnTop];
+  assert.deepEqual(notices(), [undefined, undefined]);
+  set(42, { noticeWindow: "off" });
+  await host.settle();
+  apply(host, values);
+  assert.deepEqual(notices(), ["off", undefined]);
+  set(43, { noticeWindowOnTop: "off" });
+  await host.settle();
+  apply(host, values);
+  assert.deepEqual(notices(), ["off", "off"]);
+  set(44, { noticeWindow: null, noticeWindowOnTop: "on" });
+  set(45, { noticeWindowOnTop: null, noticeWindow: false });
+  await host.settle();
+  for (const n of [44, 45]) assert.ok(host.emitted.some(([, m]) => "error" in m && m.id === n));
+  apply(host, values);
+  assert.deepEqual(notices(), ["off", "off"]);
   set(7,{ invite: "ABCD-EFGH" });
   await host.settle();
   apply(host, values);
@@ -949,6 +972,15 @@ test("prefs_are_kept_on_the_device_and_moved_in_once_without_writing_over", asyn
   assert.deepEqual([v(values2, 1).onlyMine, v(values2, 1).appearance, v(values2, 1).lastChat.w1], [true, "dark", "/w/w1/s/st/chats/k1"]);
   assert.equal(v(values2, 1).stationUpdatesDismissed["ws/st"], "stable:2");
   assert.equal(v(values2, 1).stationUpdatesDismissed["other/st"], undefined);
+  assert.deepEqual([v(values2, 1).noticeWindow, v(values2, 1).noticeWindowOnTop], ["off", "off"]);
+  call(again, ui2, 2, "prefs.set", { noticeWindow: null });
+  await host.settle();
+  apply(host, values2);
+  assert.deepEqual([v(values2, 1).noticeWindow, v(values2, 1).noticeWindowOnTop], [undefined, "off"]);
+  call(again, ui2, 3, "prefs.set", { noticeWindowOnTop: null });
+  await host.settle();
+  apply(host, values2);
+  assert.deepEqual([v(values2, 1).noticeWindow, v(values2, 1).noticeWindowOnTop], [undefined, undefined]);
   for (let i = 0; i < 205; i++) {
     call(again, ui2, 10 + i, "prefs.set", { chatTabs: { [`ws/st:${i}`]: { tabs: [], active: null } } });
     await host.settle();
@@ -1099,27 +1131,10 @@ test("a_screen_s_picture_size_is_kept_on_the_device", async () => {
   await host.settle();
   apply(host, values);
   assert.equal(v(values, 1).screenCodec, undefined);
-  // The model Poke asks: `<runtime> <model>`, a runtime of four, one space, a model of 1 to 200 ASCII characters that
-  // begins with a letter or digit; or none (the station chooses).
-  const goodPoke = ["claude claude-opus-5-5[1m]", "codex openai/gpt-6-astra", "dsh gpt-6:latest", `agy a${"m".repeat(199)}`];
-  for (const [i, pokeModel] of goodPoke.entries()) {
-    call(core, ui, 9101 + i, "prefs.set", { pokeModel });
-    await host.settle();
-    apply(host, values);
-    assert.equal(v(values, 1).pokeModel, pokeModel);
-  }
-  const badPoke = ["claude --foo", "claude -x", "claude a b", "claude \u6a21\u578bx", "claude a&b", 'claude a"b', `claude ${"m".repeat(201)}`, "claude ", "devin x", "claude  x", "claude", 7, true, {}];
-  for (const [i, pokeModel] of badPoke.entries()) {
-    call(core, ui, 9110 + i, "prefs.set", { pokeModel });
-    await host.settle();
-    assert.equal(host.takeEmitted().filter(([, m]) => "error" in m && m.id === 9110 + i).length, 1, JSON.stringify(pokeModel));
-  }
-  apply(host, values);
-  assert.equal(v(values, 1).pokeModel, goodPoke[3]);
-  call(core, ui, 9130, "prefs.set", { pokeModel: null });
+  // `pokeModel`, the model the retired 戳一下 asked, is no field any more.
+  call(core, ui, 9101, "prefs.set", { pokeModel: "claude claude-haiku-5" });
   await host.settle();
-  apply(host, values);
-  assert.equal(v(values, 1).pokeModel, undefined);
+  assert.equal(host.takeEmitted().filter(([, m]) => "error" in m && m.id === 9101).length, 1);
   // The mouse's buttons over it: off, or none (shown); nothing else.
   call(core, ui, 8, "prefs.set", { screenMouse: "off" });
   await host.settle();

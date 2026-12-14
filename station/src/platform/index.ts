@@ -16,6 +16,9 @@ export type Found = { onPath: string; real: string };
 /// A program and its arguments, as runtimes are installed and updated.
 export type How = { program: string; args: string[] };
 
+/// Which process a pid is (platform `processIdentity`): its boot, its start in clock ticks since boot and on the
+/// machine's clock, its thread group (the pid itself for a process, not a thread) and whether it is a zombie.
+export type ProcessIdentity = { bootId: string; startTicks: number; startedAt: number | null; tgid: number; zombie: boolean };
 /// A process as the memory watch sees it (jobs/memory.ts).
 export type ProcessInfo = { pid: number; ppid: number; pgid: number; bytes: number; command: string };
 
@@ -91,6 +94,8 @@ export type Platform = {
   runnable(command: string, args: string[], env: NodeJS.ProcessEnv): { file: string; args: string[]; windowsVerbatimArguments?: true };
   /// `runnable` off the station's thread (on Windows, PATH looked in and a shim read).
   runnableSoon(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<{ file: string; args: string[]; windowsVerbatimArguments?: true }>;
+  /// Command and arguments that print a file's contents to stdout (used by Codex's command-backed bearer auth).
+  readFileCommand(path: string): { command: string; args: string[] };
   /// The shell jobs, device commands and the vault's runs go under (/bin/sh; Git for Windows' sh, found by `env`: an
   /// error that says how to get it where there is none). On Windows it looks on disk on the station's thread: only for
   /// what runs before the station serves (`makeCommand`); what runs after asks `posixShellSoon`
@@ -145,6 +150,12 @@ export type Platform = {
   groupAlive(pgid: number): boolean;
   /// When `pid` started (ms), none when it is not running or cannot be read.
   startTimeOf(pid: number): Promise<number | null>;
+  /// Which process `pid` is where the system says it with no clock read (Linux: text.ts `procIdentityOf`), none elsewhere
+  /// (macOS, Windows: `startTimeOf` alone says it) or when it cannot be read. Read synchronously: only before the station
+  /// serves (ops/previous.ts, ops/held.ts).
+  processIdentity(pid: number): ProcessIdentity | null;
+  /// The same, read off the station's thread: what is asked again while it waits for a process.
+  processIdentitySoon(pid: number): Promise<ProcessIdentity | null>;
   /// Whether a group lives on without its leader (a Unix group while any member does; a Windows job dies with it).
   groupOutlivesLeader: boolean;
   /// Memory of each group (kB).
@@ -224,12 +235,20 @@ export type Platform = {
   agyInstall: How;
   /// How the Kiro CLI is installed where it is not (its own installer on macOS and Linux; null where unsupported).
   kiroInstall: How | null;
+  /// How fx is installed where it is not (its own installer into ~/.local/bin on macOS and Linux; null where it has no
+  /// build).
+  fxInstall: How | null;
   /// Which of the Antigravity CLI's builds that installer downloads here, as its manifests name it (darwin_arm64,
   /// linux_amd64, windows_amd64…); null for one not measured here (a musl Linux's, Termux's, another architecture's).
   agyBuild: () => Promise<string | null>;
   /// Where that installer downloads build `url` before it checks it: ~/.cache/antigravity/staging (agy.tar.gz, or agy
   /// where it is not a tarball), %LOCALAPPDATA%\antigravity\staging\agy.exe on Windows.
   agyStaging: (env: Env, url: string) => string | null;
+  /// Whether this machine's libc is musl, as npm and the runtimes' installers tell it (by its loader's file).
+  muslSoon: () => Promise<boolean>;
+  /// Where Claude Code's own installer downloads build `build` (`linux-x64`, `linux-x64-musl`…) of `version`:
+  /// ~/.claude/downloads/claude-<version>-<build>, on Windows %USERPROFILE%\.claude\downloads\…-<build>.exe.
+  claudeDownload: (env: Env, version: string, build: string) => string | null;
   /// The kind of the installer a release carries for this machine: bin/install.<lang>.<this> (scripts/installers.ts).
   installerExt: "sh" | "ps1";
   /// Starts `script` (the installer the running release carries, scripts/release-sign.ts) apart from the station, run

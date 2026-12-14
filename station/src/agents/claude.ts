@@ -60,10 +60,13 @@ const flagOf = (args: string[], flag: string) => {
 /// as the session is set, else as its profile is. Fixed for the process, as its effort is.
 const fastFor = (options: OpenOptions): boolean | undefined => (takesFast(options.profile) ? (options.fast ?? profileFast(options.profile)) : undefined);
 
-/// Whether Claude Code Artifacts is enabled for this session (absent for terminal-continued sessions with empty
-/// instructions, whose tools stay as they began; otherwise follows the profile's `claudeArtifacts`, on by default).
-const artifactsFor = (options: OpenOptions): boolean | undefined =>
-  options.instructions === "" ? undefined : options.profile.claudeArtifacts !== false;
+/// Pool copies always run with Artifacts off. Other profiles keep their terminal-started tools on continuation
+/// and follow `claudeArtifacts` in station-started sessions.
+const artifactsFor = (options: OpenOptions): boolean | undefined => {
+  const share = options.profile.share as Json;
+  if (share?.borrowed === true && share.origin === "pool") return false;
+  return options.instructions === "" ? undefined : options.profile.claudeArtifacts !== false;
+};
 
 /// The Fast a process was started with (its --settings' `fastMode`).
 function fastOf(args: string[]): boolean | undefined {
@@ -75,15 +78,32 @@ function fastOf(args: string[]): boolean | undefined {
   }
 }
 
-/// The Claude Code Artifacts setting a process was started with (undefined for terminal-continued sessions without
-/// `--append-system-prompt-file`; otherwise false if `--settings` sets `enableArtifact: false`, else true).
+/// Read an explicit Artifacts disable even for terminal continuations. Otherwise the system prompt flag identifies
+/// processes started with the station's default setting.
 function artifactsOf(args: string[]): boolean | undefined {
-  if (!args.includes("--append-system-prompt-file")) return undefined;
   try {
-    return JSON.parse(flagOf(args, "--settings") ?? "")?.enableArtifact === false ? false : true;
-  } catch {
-    return true;
+    if (JSON.parse(flagOf(args, "--settings") ?? "{}")?.enableArtifact === false) return false;
+  } catch { /* A process without valid inline settings still has the default for its launch path. */ }
+  return args.includes("--append-system-prompt-file") ? true : undefined;
+}
+
+/// Normalizes a Claude Code station MCP URL (`/mcp/core` -> `/mcp`) so handover comparisons treat split and legacy
+/// processes on the same agents' door as identical.
+export const normalizeMcpUrl = (url: string): string => url.replace(/\/mcp\/core$/, "/mcp");
+
+/// The third-party MCP servers a process mounts apart from `stillfail` (`/mcp/core`), one a display, from the session's
+/// `[<display>=]<server>[@<station>]` (another station's server, its route pinned to that station for this process's
+/// life): Claude Code names each `sf-<display>`, Pi `piMountName(display)`.
+export function mcpMounts(baseMcpUrl: string, servers: readonly string[]): { display: string; url: string; server: string }[] {
+  const out: { display: string; url: string; server: string }[] = [];
+  const seen = new Set<string>();
+  for (const srv of servers) {
+    const display = srv.split("@")[0]!.split("=")[0]!;
+    if (!display || display === "stillfail" || seen.has(display)) continue;
+    seen.add(display);
+    out.push({ display, url: `${baseMcpUrl}/x/${encodeURIComponent(srv)}`, server: srv });
   }
+  return out;
 }
 
 /// The address of the station's tools a process was started with (its --mcp-config); null when it does not say.
@@ -91,7 +111,7 @@ export function mcpUrlOf(args: string[]): string | null {
   try {
     const servers = JSON.parse(flagOf(args, "--mcp-config") ?? "")?.mcpServers ?? {};
     const url = TOOL_SERVERS.map((name) => servers[name]?.url).find((u) => typeof u === "string");
-    return url ?? null;
+    return url === undefined ? null : normalizeMcpUrl(url);
   } catch {
     return null;
   }
@@ -345,6 +365,7 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
   }
 
   async open(options: OpenOptions, events: Events): Promise<ClaudeSession> {
+    this.checkRunning();
     const home = options.profile.home;
     await mkdir(home, { recursive: true });
     if (options.resume !== undefined) {
@@ -354,7 +375,17 @@ export class ClaudeDriver extends OwnProcessDriver<ClaudeSession> {
       await bringTranscript(home, options.resume, options.cwd, found);
     }
     const sessionId = options.resume ?? uuid();
-    const mcpConfig = options.textOnly ? { mcpServers: {} } : { mcpServers: { stillfail: { type: "http", url: options.mcpUrl, headers: { Authorization: `Bearer \${${MCP_TOKEN_VAR}}` } } } };
+    const mcpServersConfig: Record<string, { type: "http"; url: string; headers: { Authorization: string } }> = {};
+    if (!options.textOnly) {
+      const authHeader = { Authorization: `Bearer \${${MCP_TOKEN_VAR}}` };
+      const baseMcpUrl = normalizeMcpUrl(options.mcpUrl);
+      mcpServersConfig.stillfail = { type: "http", url: `${baseMcpUrl}/core`, headers: authHeader };
+      // (shown as `sf-<display>`)
+      for (const { display, url } of mcpMounts(baseMcpUrl, options.mcpServers ?? [])) {
+        mcpServersConfig[`sf-${display}`] = { type: "http", url, headers: authHeader };
+      }
+    }
+    const mcpConfig = { mcpServers: mcpServersConfig };
     const model = options.model ?? profileModel(options.profile);
     const env = keepLocal({ ...cleanEnv(SCRUBBED), ...expandRoute(profileEnv(options.profile, "claude"), options.route) });
     const tui = !options.textOnly && options.tui === true;

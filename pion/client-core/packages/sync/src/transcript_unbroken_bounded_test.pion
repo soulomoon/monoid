@@ -1,0 +1,161 @@
+// Real-SQLite scale & correctness tests for bounded O(1)-per-turn `transcript_unbroken_low_step` and `transcript_bring`.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+
+let TUB_WS : String = "ws-tub"
+let TUB_ST : String = "s:tub"
+
+fn tub_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("transcript_unbroken_bounded_test: " + msg)
+  }
+}
+
+fn tub_open(
+  rt : effect::Runtime,
+  s : sqlite_shell::SqliteShell,
+  name : String,
+  asked : Array[String],
+) -> ClientCore {
+  let h = match store::open_account_db(s.sh, name) {
+    sql::SqlResult::Ok(h) => h
+    sql::SqlResult::Err(e) => panic("open: " + e.message)
+  }
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _hs, _b, k) -> Unit {
+      asked.push(path)
+      k(effect::Exit::Succeeded(HttpReply::{
+        status: 200,
+        headers: [("content-type", "application/json")],
+        body: "{\"start\":0,\"end\":0,\"entries\":[]}".to_bytes(),
+      }))
+    },
+    stream_k: fn(_p, _h, _c, k) -> Unit { k(effect::Exit::Succeeded(())) },
+  }
+  let core = ClientCore::new(TUB_WS, TUB_ST, rt, h.db, tr, fn() -> Unit {})
+  core.membership.set_unauthenticated(false)
+  let _ = core.membership.bind_station(TUB_WS, TUB_ST)
+  core
+}
+
+fn tub_seed_rows(db : sql::Sql, st : String, key : String, start : Int, count : Int, skip : Int) -> Unit {
+  let _ = db.run("BEGIN")
+  for i in start..<(start + count) {
+    if i == skip {
+      continue
+    }
+    let _ = db.run(
+      "INSERT OR REPLACE INTO transcript (station, session, i, json) VALUES (?, ?, ?, ?)",
+      params=[
+        base_codec::json_str(st),
+        base_codec::json_str(key),
+        base_codec::json_int(i),
+        base_codec::json_str("{\"kind\":\"user\",\"text\":\"m\"}"),
+      ],
+    )
+  }
+  let _ = db.run("COMMIT")
+}
+
+fn tub_run_cold_bring(name : String, start : Int, count : Int, skip : Int) -> (Int64, Int, Array[String]) {
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let asked : Array[String] = []
+  let core = tub_open(rt, s, name, asked)
+  tub_seed_rows(core.db, TUB_ST, "sess-1", start, count, skip)
+  // Mark session as watched with `slack_said_read` so `transcript_whole(st, key)` is true.
+  core.transcripts.chat_reads.set("chat-1", [(TUB_ST, "sess-1")])
+  core.transcripts.unbroken.clear()
+  core.transcripts.spans.clear()
+  let start_ran = s.ran.length()
+  let mut max_turn_steps = 0L
+  let mut span_sql_count = 0
+  // Initial bring turn (at most 1 probe window).
+  let mut before_idx = s.ran.length()
+  core.transcript_bring(TUB_ST, "sess-1", true)
+  let mut turn_steps = 0L
+  for i in before_idx..<s.ran.length() {
+    turn_steps += s.ran_steps[i]
+  }
+  if turn_steps > max_turn_steps {
+    max_turn_steps = turn_steps
+  }
+  // Step one ready task at a time to measure max per-turn VM steps across all yielded probe turns.
+  let mut turns = 0
+  let mut drained = false
+  while !drained {
+    tub_must(turns < 200, "ready queue did not drain")
+    before_idx = s.ran.length()
+    drained = rt.tick_while(fn() -> Bool { false })
+    let mut step_sum = 0L
+    for i in before_idx..<s.ran.length() {
+      step_sum += s.ran_steps[i]
+    }
+    if step_sum > max_turn_steps {
+      max_turn_steps = step_sum
+    }
+    turns += 1
+  }
+  let expected = if skip < 0 { (count + 511) / 512 } else { (start + count - skip + 511) / 512 }
+  tub_must(core.transcripts.unbroken_probe_reads == expected, "probe windows: " + core.transcripts.unbroken_probe_reads.to_string())
+  tub_must(max_turn_steps > 0L, "VM steps recorded")
+  for i in start_ran..<s.ran.length() {
+    if s.ran[i].contains("SELECT min(i), max(i), count(*) FROM transcript") {
+      span_sql_count += 1
+    }
+  }
+  core.stop()
+  (max_turn_steps, span_sql_count, asked)
+}
+
+test "transcript_unbroken_low: 20,000-row cold bring runs 0 span SQL and O(1) VM steps per turn vs 500-row" {
+  let (steps_500, span_500, asked_500) = tub_run_cold_bring("tub-500", 10, 500, -1)
+  let (steps_20k, span_20k, asked_20k) = tub_run_cold_bring("tub-20k", 10, 20000, -1)
+  tub_must(span_500 == 0, "500-row cold bring must run 0 span SQL, got " + span_500.to_string())
+  tub_must(span_20k == 0, "20,000-row cold bring must run 0 span SQL, got " + span_20k.to_string())
+  tub_must(asked_500.length() == 1 && asked_500[0].contains("before=10"), "500-row requests before=10")
+  tub_must(asked_20k.length() == 1 && asked_20k[0].contains("before=10"), "20k-row requests before=10")
+  tub_must(
+    steps_20k <= 4000L && steps_20k * 100L <= steps_500 * 115L,
+    "20k per-turn max VM steps must be O(1) vs 500: 500=" + steps_500.to_string() + " 20k=" + steps_20k.to_string(),
+  )
+}
+
+test "transcript_unbroken_low: hole, cut_after, read-only DB guard, and active probes separate from completed LRU" {
+  // 1) Hole at i=15000 in 20,000 rows resolves exact Before(15001)
+  let (steps_hole, span_hole, asked_hole) = tub_run_cold_bring("tub-hole", 0, 20000, 15000)
+  tub_must(span_hole == 0, "hole cold bring runs 0 span SQL")
+  tub_must(steps_hole <= 6000L, "hole per-turn max VM steps bounded: " + steps_hole.to_string())
+  tub_must(asked_hole.length() == 1 && asked_hole[0].contains("before=15001"), "hole at 15000 requests before=15001")
+
+  // A probe stays live while watched sessions fill the completed LRU.
+  let rt = effect::Runtime::new()
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let asked : Array[String] = []
+  let core = tub_open(rt, s, "tub-lru-ro", asked)
+  tub_seed_rows(core.db, TUB_ST, "watched-1", 5, 600, -1)
+  tub_must(core.transcript_unbroken_low_step(TUB_ST, "watched-1") is TranscriptUnbrokenStep::Yield, "probe started")
+  for i in 0..<265 {
+    let key = "bg-" + i.to_string()
+    core.transcripts.chat_reads.set(key, [(TUB_ST, key)])
+    let _ = core.transcript_unbroken_low(TUB_ST, key)
+  }
+  tub_must(core.transcripts.unbroken.length() == 256, "completed cache bounded")
+  tub_must(core.transcript_unbroken_low_step(TUB_ST, "watched-1") is TranscriptUnbrokenStep::Done(5), "probe resumed")
+  tub_must(core.transcripts.probing.length() == 0, "completed probe retired")
+
+  // Read-only DB guard: transcript_unbroken_committed must not mutate cache when DB is read-only
+  let gen_before = core.station_searches.transcript_table_gen.gen
+  core.db.set_read_only(true)
+  core.transcript_unbroken_committed(TUB_ST, "watched-1", gen_before, gen_before + 1L, [25], None)
+  match core.transcripts.unbroken.get(tk(TUB_ST, "watched-1")) {
+    Some(c) => tub_must(c.tr_gen == gen_before, "read-only DB must not advance unbroken cache tr_gen")
+    None => panic("watched-1 should remain in cache")
+  }
+  core.db.set_read_only(false)
+  core.stop()
+}

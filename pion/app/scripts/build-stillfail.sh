@@ -8,24 +8,18 @@
 #
 # `web` writes a directory (default out/web) ready for a browser or still.fail's web (/mbui/).
 #
-# The core the native UI runs on (`STILLFAIL_CORE`, `pion/app/packages/core/native/pion_core_engine.h`):
-#   pion (default)  `packages/stillfail_host`: `pion/client-core` (`core_runtime`) and the Rust shell linked in, zero
-#                   Hermes; macOS and Linux build an executable.
-#   ts              `packages/stillfail_host_ts`: the UI alone as a static library on every platform (default
-#                   out/libstillfail_ui_ts_<platform>.a), for an app that links its own `client/hermes-host/core_api.h`
-#                   core (`client/core-ts` in Hermes: apple_core.mm, linux_core.c, win_core.c, android_core.c). It
-#                   leaves only `core_api.h`'s names (and `mb_core_data_dir` off Apple) undefined, and defines no
-#                   `mb_core_*`, `pion_core_runtime_*` or `sf_shell_*`. The web always uses the page's core.
-#   dual            Android alone: `packages/stillfail_host_dual`, the Pion core's library (as `pion`) with its host
-#                   compiled `-DSTILLFAIL_CORE_DUAL`, for `android-pion.sh` to link beside the Hermes core
-#                   (`client/hermes-host/android_core.c` built `-DSTILLFAIL_CORE_DUAL`): each process runs one of them.
+# The core the native UI runs on (`STILLFAIL_CORE`, `pion/app/packages/core/native/pion_core_engine.h`): pion alone,
+# `packages/stillfail_host`: `pion/client-core` (`core_runtime`) and the Rust shell linked in, zero Hermes; macOS and
+# Linux build an executable. The web runs the page's core.
 #
 # Environment overrides:
 #   PIONC              Path to pionc binary (default: pionc on PATH or ~/.pion/bin/pionc)
 #   STILLFAIL_SHELL_DIR Directory containing prebuilt libstillfail_shell.{a,so,lib}
 #   BUILD_MODE         --release (default) or --dev
+#   STILLFAIL_RERECORD 1 on Linux: `packages/stillfail_host_rerecord` (the Pion core's app with scripted runs opted
+#                      into, for `scripts/rerecord.sh` alone; no release builds it)
 #   PIONC_JOBS         pionc --jobs (default: pionc's own)
-#   STILLFAIL_CORE     pion (default), ts or dual (Android alone) (above)
+#   STILLFAIL_CORE     pion (the default and the only one)
 #   STILLFAIL_STATICLIB 1: macOS and Linux build the Pion core's app as a static library too (link-stillfail.sh)
 #   PION_WASM_OPT      web: the wasm-opt pionc runs on the release wasm (else `wasm-opt`/`moon-wasm-opt` on PATH or
 #                      ~/.moon/bin). A release web build without one fails: unoptimized it is ~6 MB larger raw.
@@ -69,20 +63,16 @@ PIONC_BIN="$(find_pionc)"
 OUT_ROOT="${OUT_ROOT:-$APP_DIR/out}"
 STILLFAIL_CORE="${STILLFAIL_CORE:-pion}"
 case "$STILLFAIL_CORE" in
-  pion) HOST_PKG="$APP_DIR/packages/stillfail_host"; LIB_TAG=""; CORE_LINK="" ;;
-  ts)   HOST_PKG="$APP_DIR/packages/stillfail_host_ts"; LIB_TAG="_ui_ts"; CORE_LINK="the app's core_api.h core (STILLFAIL_CORE=ts)" ;;
-  dual) HOST_PKG="$APP_DIR/packages/stillfail_host_dual"; LIB_TAG="_ui_dual"; CORE_LINK="libstillfail_shell.so and the Hermes core (STILLFAIL_CORE=dual)" ;;
-  *) echo "build-stillfail.sh: STILLFAIL_CORE must be pion, ts or dual, not $STILLFAIL_CORE" >&2; exit 2 ;;
+  pion) HOST_PKG="$APP_DIR/packages/stillfail_host"; LIB_TAG=""; CORE_LINK=""
+        # (STILLFAIL_RERECORD=1: the same with scripted runs opted into, packages/stillfail_host_rerecord: rerecord.sh's)
+        [ "${STILLFAIL_RERECORD:-}" != 1 ] || { HOST_PKG="$APP_DIR/packages/stillfail_host_rerecord"; LIB_TAG="_ui_rerecord"; } ;;
+  *) echo "build-stillfail.sh: STILLFAIL_CORE must be pion, not $STILLFAIL_CORE" >&2; exit 2 ;;
 esac
-[ "$STILLFAIL_CORE" != dual ] || [ "$PLATFORM" = android ] || {
-  echo "build-stillfail.sh: STILLFAIL_CORE=dual is Android's alone, not $PLATFORM's" >&2
-  exit 2
-}
 
-# STILLFAIL_CORE=ts on macOS and Linux: the UI's static library, for the app to link with its own core; and with
-# STILLFAIL_STATICLIB=1 (link-stillfail.sh's) the Pion core's app as one (STILLFAIL_CORE=pion), which the platform's
-# script links with the shell as the app's own way of linking says (mac-app.sh, linux.sh), never pionc's executable.
-build_ts_staticlib() {
+# With STILLFAIL_STATICLIB=1 (link-stillfail.sh's) on macOS and Linux, the Pion core's app as a static library, which
+# the platform's script links with the shell as the app's own way of linking says (mac-app.sh, linux.sh), never
+# pionc's executable.
+build_staticlib() {
   out="${OUT_ARG:-$OUT_ROOT/libstillfail${LIB_TAG}_$1.a}"
   mkdir -p "$(dirname "$out")"
   "$PIONC_BIN" build $BUILD_MODE --emit-staticlib "$out" "$HOST_PKG"
@@ -101,8 +91,8 @@ resolve_shell_dir() {
 
 case "$PLATFORM" in
   macos)
-    if [ "$STILLFAIL_CORE" = ts ] || [ "${STILLFAIL_STATICLIB:-}" = 1 ]; then
-      build_ts_staticlib macos
+    if [ "${STILLFAIL_STATICLIB:-}" = 1 ]; then
+      build_staticlib macos
       exit 0
     fi
     ARCH="$(uname -m)"
@@ -143,8 +133,8 @@ case "$PLATFORM" in
     ;;
 
   linux)
-    if [ "$STILLFAIL_CORE" = ts ] || [ "${STILLFAIL_STATICLIB:-}" = 1 ]; then
-      build_ts_staticlib linux
+    if [ "${STILLFAIL_STATICLIB:-}" = 1 ]; then
+      build_staticlib linux
       exit 0
     fi
     ARCH="$(uname -m)"
@@ -192,11 +182,10 @@ case "$PLATFORM" in
       SYSROOT_ARGS="--sysroot $ANDROID_NDK_SYSROOT"
     fi
     # shellcheck disable=SC2086
-    # invar's android_host.c starts the app through `invar_main` (`Java_dev_invar_Native_start`). Over the Pion core,
+    # invar's android_host.c starts the app through `invar_main` (`Java_dev_invar_Native_start`):
     # `stillfail_host_android.c`'s `invar_main` sets the core's package constants under the lock `CoreHost.startAlone`
     # takes too (a push's process, or the core started ahead, may start it first) before pionc's entry sets the rest.
-    ENTRY=invar_main
-    [ "$STILLFAIL_CORE" = ts ] || ENTRY=stillfail_pion_main
+    ENTRY=stillfail_pion_main
     "$PIONC_BIN" build $BUILD_MODE \
       --target android_arm64 \
       --entry-symbol "$ENTRY" \
@@ -249,6 +238,13 @@ case "$PLATFORM" in
       --target wasm32 \
       "$APP_DIR/packages/stillfail_web" \
       -o "$OUT/stillfail_web.wasm"
+    if [ "${STILLFAIL_NO_CORE_WASM:-0}" != "1" ]; then
+      "$PIONC_BIN" build $BUILD_MODE \
+        --target wasm32 \
+        "$REPO_ROOT/pion/client-core/packages/core_runtime" \
+        -o "$OUT/core.wasm"
+      chmod u+w "$OUT/core.wasm"
+    fi
     if [ -z "${INVAR_WEB_DIR:-}" ]; then
       INVAR_REV="$(awk '/^name = "host_web"$/ {f=1} f && /^rev = / {gsub(/"/, "", $3); print $3; exit}' "$APP_DIR/pion.lock")"
       INVAR_WEB_DIR="${PION_CACHE_DIR:-$HOME/.cache/pion}/git/checkouts/$INVAR_REV/web"
@@ -263,6 +259,28 @@ case "$PLATFORM" in
       fi
       chmod u+w "$2"
     }
+    if [ "${STILLFAIL_NO_CORE_WASM:-0}" != "1" ]; then
+      CORE_WASM_RT="${PION_WASM_RT:-}"
+      if [ -z "$CORE_WASM_RT" ]; then
+        PIONC_REAL="$(readlink -f "$PIONC_BIN" 2>/dev/null || printf '%s\n' "$PIONC_BIN")"
+        PIONC_DIR="$(CDPATH= cd -- "$(dirname "$PIONC_REAL")" && pwd)"
+        for cand in \
+          "$PIONC_DIR/../share/pion/pion_wasm_rt.mjs" \
+          "$PIONC_DIR/pion_wasm_rt.mjs" \
+          "$PIONC_DIR/../runtime/pion_wasm_rt.mjs"
+        do
+          if [ -f "$cand" ]; then
+            CORE_WASM_RT="$cand"
+            break
+          fi
+        done
+      fi
+      if [ -z "$CORE_WASM_RT" ] || [ ! -f "$CORE_WASM_RT" ]; then
+        echo "build-stillfail.sh: pion_wasm_rt.mjs not found beside $PIONC_BIN (set PION_WASM_RT or STILLFAIL_NO_CORE_WASM=1)" >&2
+        exit 1
+      fi
+      put_js "$CORE_WASM_RT" "$OUT/pion_wasm_rt.mjs"
+    fi
     for f in host.js pion_host_bridge.mjs pion_wasm_rt_web.mjs; do
       if [ ! -f "$INVAR_WEB_DIR/$f" ]; then
         echo "build-stillfail.sh: $INVAR_WEB_DIR/$f not found (set INVAR_WEB_DIR to the pinned invar checkout's web/)" >&2
@@ -273,34 +291,69 @@ case "$PLATFORM" in
     for f in pion_mbcore_bridge.mjs stillfail_web.mjs pdf_provider.mjs pdf_worker.mjs app.js; do
       put_js "$APP_DIR/web/$f" "$OUT/$f"
     done
-    PDF_WASM_SRC=""
     if [ -n "${PDF_WASM_DIR:-}" ] && [ -f "$PDF_WASM_DIR/pdf-worker.wasm" ]; then
-      PDF_WASM_SRC="$PDF_WASM_DIR/pdf-worker.wasm"
-    elif [ "${STILLFAIL_NO_PDF_WASM:-0}" != "1" ] && command -v node >/dev/null 2>&1; then
-      if PDF_FETCHED="$(node "$REPO_ROOT/scripts/native.ts" fetch pdf-wasm wasm32)" && [ -f "$PDF_FETCHED/pdf-worker.wasm" ]; then
-        PDF_WASM_SRC="$PDF_FETCHED/pdf-worker.wasm"
-      fi
-    fi
-    if [ -z "$PDF_WASM_SRC" ] && [ -f "$REPO_ROOT/out/pdf-wasm/pdf-worker.wasm" ]; then
-      PDF_WASM_SRC="$REPO_ROOT/out/pdf-wasm/pdf-worker.wasm"
-    fi
-    if [ -n "$PDF_WASM_SRC" ]; then
-      cp -f "$PDF_WASM_SRC" "$OUT/pdf-worker.wasm"
+      cp -f "$PDF_WASM_DIR/pdf-worker.wasm" "$OUT/pdf-worker.wasm"
       chmod u+w "$OUT/pdf-worker.wasm"
+    elif [ "${STILLFAIL_NO_PDF_WASM:-0}" != "1" ]; then
+      FOLIO_WORKER_REV="$(awk '/^name = "folio_worker"$/ {f=1} f && /^rev = / {gsub(/"/, "", $3); print $3; exit}' "$APP_DIR/pion.lock")"
+      if [ -z "$FOLIO_WORKER_REV" ]; then
+        FOLIO_WORKER_REV="$(awk '/^name = "folio_text"$/ {f=1} f && /^rev = / {gsub(/"/, "", $3); print $3; exit}' "$APP_DIR/pion.lock")"
+      fi
+      if [ -z "$FOLIO_WORKER_REV" ]; then
+        echo "build-stillfail.sh: folio_worker revision not found in $APP_DIR/pion.lock" >&2
+        exit 1
+      fi
+      PION_GIT_CACHE="${PION_CACHE_DIR:-$HOME/.cache/pion}/git"
+      FOLIO_WORKER_DIR="$PION_GIT_CACHE/checkouts/$FOLIO_WORKER_REV/packages/folio/worker"
+      if [ ! -f "$FOLIO_WORKER_DIR/build.sh" ] && [ -f "$PION_GIT_CACHE/sparse/$FOLIO_WORKER_REV/packages/folio/worker/build.sh" ]; then
+        FOLIO_WORKER_DIR="$PION_GIT_CACHE/sparse/$FOLIO_WORKER_REV/packages/folio/worker"
+      fi
+      if [ ! -f "$FOLIO_WORKER_DIR/build.sh" ]; then
+        "$PIONC_BIN" fetch "$APP_DIR" > /dev/null
+        if [ ! -f "$FOLIO_WORKER_DIR/build.sh" ] && [ -f "$PION_GIT_CACHE/sparse/$FOLIO_WORKER_REV/packages/folio/worker/build.sh" ]; then
+          FOLIO_WORKER_DIR="$PION_GIT_CACHE/sparse/$FOLIO_WORKER_REV/packages/folio/worker"
+        fi
+      fi
+      if [ ! -f "$FOLIO_WORKER_DIR/build.sh" ]; then
+        echo "build-stillfail.sh: $FOLIO_WORKER_DIR/build.sh not found (set PDF_WASM_DIR or STILLFAIL_NO_PDF_WASM=1)" >&2
+        exit 1
+      fi
+      PDF_WASM_OPT="${PION_WASM_OPT:-}"
+      if [ -z "$PDF_WASM_OPT" ]; then
+        if command -v wasm-opt >/dev/null 2>&1; then
+          PDF_WASM_OPT="$(command -v wasm-opt)"
+        elif command -v moon-wasm-opt >/dev/null 2>&1; then
+          PDF_WASM_OPT="$(command -v moon-wasm-opt)"
+        elif [ -x "$HOME/.moon/bin/moon-wasm-opt" ]; then
+          PDF_WASM_OPT="$HOME/.moon/bin/moon-wasm-opt"
+        fi
+      fi
+      if [ "${PION_NO_WASM_OPT:-0}" = "1" ] || [ -z "$PDF_WASM_OPT" ]; then
+        PION_NO_WASM_OPT=1 "$PIONC_BIN" build --release --target wasm32 --wasm-plugin -o "$OUT/pdf-worker.wasm" "$FOLIO_WORKER_DIR"
+      else
+        PIONC="$PIONC_BIN" PION_WASM_OPT="$PDF_WASM_OPT" sh "$FOLIO_WORKER_DIR/build.sh" "$OUT"
+      fi
+      chmod u+w "$OUT/pdf-worker.wasm"
+    fi
+    # The page's terminals: invar's host.js fetches ghostty-vt.wasm beside itself as a terminal first opens, and
+    # without it opens one that closes at once (scripts/native.ts's ghostty-vt wasm32; GHOSTTY_VT_WASM another one).
+    GVT_WASM="${GHOSTTY_VT_WASM:-}"
+    if [ -z "$GVT_WASM" ] && GVT_DIR="$(node "$REPO_ROOT/scripts/native.ts" fetch ghostty-vt wasm32)"; then
+      GVT_WASM="$GVT_DIR/bin/ghostty-vt.wasm"
+    fi
+    if [ -n "$GVT_WASM" ] && [ -f "$GVT_WASM" ]; then
+      cp -f "$GVT_WASM" "$OUT/ghostty-vt.wasm"
+      chmod u+w "$OUT/ghostty-vt.wasm"
     else
-      case " $BUILD_MODE " in
-        *" --release "*)
-          if [ "${STILLFAIL_NO_PDF_WASM:-0}" != "1" ]; then
-            echo "build-stillfail.sh: pdf-worker.wasm not found for release web build (run client/pdf-wasm/build.sh or set PDF_WASM_DIR; STILLFAIL_NO_PDF_WASM=1 skips it)" >&2
-            exit 1
-          fi
-          ;;
-      esac
+      echo "build-stillfail.sh: no ghostty-vt.wasm (scripts/native.ts fetch ghostty-vt wasm32, or GHOSTTY_VT_WASM): the page opens no terminal" >&2
+      case " $BUILD_MODE " in *" --release "*) exit 1 ;; esac
     fi
     cp -f "$APP_DIR/web/index.html" "$OUT/index.html"
     JS_HOW="as is"
     [ -z "$ESBUILD_BIN" ] || JS_HOW="minified"
-    echo "Built pure-Pion web bundle: $OUT (stillfail_web.wasm + Invar host.js/pion_host_bridge.mjs/pion_wasm_rt_web.mjs + pion_mbcore_bridge.mjs/stillfail_web.mjs/pdf_provider.mjs/pdf_worker.mjs/app.js/index.html; JS $JS_HOW)"
+    CORE_WASM_MSG=""
+    [ "${STILLFAIL_NO_CORE_WASM:-0}" = "1" ] || CORE_WASM_MSG="core.wasm + pion_wasm_rt.mjs + "
+    echo "Built pure-Pion web bundle: $OUT (stillfail_web.wasm + ${CORE_WASM_MSG}ghostty-vt.wasm + Invar host.js/pion_host_bridge.mjs/pion_wasm_rt_web.mjs + pion_mbcore_bridge.mjs/stillfail_web.mjs/pdf_provider.mjs/pdf_worker.mjs/app.js/index.html; JS $JS_HOW)"
     ;;
 
   *)

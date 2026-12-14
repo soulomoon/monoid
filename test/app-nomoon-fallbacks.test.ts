@@ -13,7 +13,7 @@ function envWithoutMoon(): NodeJS.ProcessEnv {
   const pathDirs = (process.env.PATH ?? "")
     .split(":")
     .filter((d) => d && !existsSync(join(d, "moon")) && !existsSync(join(d, "moon.exe")));
-  const env: NodeJS.ProcessEnv = { ...process.env, PATH: pathDirs.join(":"), MBUI_TOOLS: "/nonexistent" };
+  const env: NodeJS.ProcessEnv = { ...process.env, PATH: pathDirs.join(":") };
   delete env.MBUI_REAL_MOON;
   delete env.MOON_HOME;
   return env;

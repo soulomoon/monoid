@@ -6,6 +6,7 @@
 
 import "base_codec"
 import "effect"
+import "prop"
 import "sql"
 import "store"
 
@@ -65,17 +66,80 @@ fn chaos_slot_mount_again(core : ClientCore, db : sql::Sql, rt : effect::Runtime
   core.start()
 }
 
-fn chaos_slot_run(seed : Int) -> Option[String] {
+let RT_ONCE : String = "landed_once"
+let RT_ORDER : String = "order"
+let RT_FIFO : String = "single_flight"
+let RT_OUTBOX : String = "outbox_settled"
+let RT_SETUP : String = "setup"
+
+/// One step of a run, each choice in it.
+enum RtCmd {
+  /// The runtime's seed: a run's first step.
+  Seed(Int)
+  /// A second message is sent before the round trip.
+  Early(Bool)
+  /// How many messages are sent after it.
+  Late(Int)
+  /// The station answers the `i`-th POST still held (modulo how many; nothing where none is): acknowledged (`ok`), or
+  /// written with its answer lost; then `ms` of the clock.
+  Answer(Int, Bool, Int)
+}
+
+fn rt_cmd_show(c : RtCmd) -> String {
+  match c {
+    RtCmd::Seed(n) => "RtCmd::Seed(" + n.to_string() + ")"
+    RtCmd::Early(b) => "RtCmd::Early(" + b.to_string() + ")"
+    RtCmd::Late(n) => "RtCmd::Late(" + n.to_string() + ")"
+    RtCmd::Answer(i, ok, ms) => "RtCmd::Answer(" + i.to_string() + ", " + ok.to_string() + ", " + ms.to_string() + ")"
+  }
+}
+
+fn rt_cmd_simpler(c : RtCmd) -> Array[RtCmd] {
+  match c {
+    RtCmd::Early(true) => [RtCmd::Early(false)]
+    RtCmd::Late(n) if n > 0 => [RtCmd::Late(n - 1)]
+    RtCmd::Answer(i, ok, ms) => {
+      let out : Array[RtCmd] = []
+      if !ok { out.push(RtCmd::Answer(i, true, ms)) }
+      if i > 0 { out.push(RtCmd::Answer(0, ok, ms)) }
+      if ms > 50 { out.push(RtCmd::Answer(i, ok, 50)) }
+      out
+    }
+    RtCmd::Seed(n) if n > 1 => [RtCmd::Seed(1)]
+    _ => []
+  }
+}
+
+/// A run's steps drawn as the seeded runs drew them: a second message before the round trip half the time, up to two
+/// after it, then the held POSTs answered in a drawn order, a quarter of the answers lost, 50–350 ms apart.
+fn rt_cmds(rng : prop::Rng) -> Array[RtCmd] {
+  let out : Array[RtCmd] = [RtCmd::Seed(1 + rng.below(1000)), RtCmd::Early(rng.below(2) == 0), RtCmd::Late(rng.below(3))]
+  for _ in 0..<16 {
+    out.push(RtCmd::Answer(rng.below(8), rng.below(4) != 0, 50 + rng.below(300)))
+  }
+  out
+}
+
+fn rt_replay(cmds : Array[RtCmd]) -> Option[prop::PropFailure] {
+  let seed = if cmds.length() > 0 { match cmds[0] { RtCmd::Seed(n) => n; _ => 1 } } else { 1 }
+  let mut early = false
+  let mut late = 0
+  for c in cmds {
+    match c {
+      RtCmd::Early(b) => early = b
+      RtCmd::Late(n) => late = n
+      _ => ()
+    }
+  }
   // (the held POSTs answered already, by index)
   let done : Map[Int, Bool] = Map::new()
   let rt = effect::Runtime::new_seeded(seed)
-  let st = chaos_new(rt, seed * 31 + 5)
+  let st = chaos_new(rt)
   st.ws = "ws"
-  st.max_reply_ms = 40
+  st.lag = 40
   let held = ChaosHeldPosts::{ posts: [], answered: 0 }
-  let rng = effect::Rng::new(seed * 13 + 1)
   let tr = chaos_slot_transport(st, held)
-  let es = chaos_pages_stream(st, 0)
+  let es = chaos_pages_stream(st)
   let core = chaos_new_setup_core(rt, seed, "chaos-slot-" + seed.to_string(), "ws/s1", tr, es)
   let db = core.db
   core.start()
@@ -89,30 +153,29 @@ fn chaos_slot_run(seed : Int) -> Option[String] {
   send(0)
   chaos_pages_pump(core, rt, 50)
   if held.posts.length() != 1 {
-    return Some("first POST not in flight: " + held.posts.length().to_string())
+    return Some(prop::failure(RT_SETUP, "first POST not in flight: " + held.posts.length().to_string()))
   }
   // the account round trip while it is in flight; some messages queued before and after
-  if rng.below(2) == 0 { send(1) }
+  if early { send(1) }
   chaos_drop_stream(st)
   let before_switch = held.posts.length()
   chaos_slot_mount_again(core, db, rt, seed, tr, es)
   chaos_pages_pump(core, rt, 3000)
-  for i in 2..<(2 + rng.below(3)) { send(i) }
+  for i in 2..<(2 + late) { send(i) }
   chaos_pages_pump(core, rt, 200)
-  // answer what is held in a seeded order, the old POST among them, new ones as they come, until none is left
-  let mut rounds = 0
-  while held.answered < held.posts.length() && rounds < 200 {
-    rounds += 1
+  // answer what is held in the steps' order, the old POST among them, new ones as they come
+  for step in 0..<cmds.length() {
+    let (pick, ok, ms) = match cmds[step] { RtCmd::Answer(i, ok, ms) => (i, ok, ms); _ => continue }
     // pick any unanswered POST (each is answered at most once)
     let pending : Array[Int] = []
     for i in 0..<held.posts.length() {
       if done.get(i).is_none() { pending.push(i) }
     }
-    if pending.length() == 0 { break }
-    let i = pending[rng.below(pending.length())]
+    if pending.length() == 0 { continue }
+    let i = pending[pick % pending.length()]
     done.set(i, true)
-    chaos_slot_answer(st, held, i, rng.below(4) != 0)
-    chaos_pages_pump(core, rt, 50 + rng.below(300))
+    chaos_slot_answer(st, held, i, ok)
+    chaos_pages_pump(core, rt, ms)
     // a message's POST in flight while one sent before it is not yet the station's: the FIFO single flight broken
     for j in before_switch..<held.posts.length() {
       if done.get(j).is_none() {
@@ -121,16 +184,16 @@ fn chaos_slot_run(seed : Int) -> Option[String] {
         while at < sent.length() && sent[at] != ck { at += 1 }
         for e in 0..<at {
           if st.keys.get(sent[e]).is_none() {
-            return Some(ck + " POSTed while " + sent[e] + " (sent before it) is not on the station")
+            return Some(prop::failure(RT_FIFO, ck + " POSTed while " + sent[e] + " (sent before it) is not on the station", step_index=step))
           }
         }
       }
     }
   }
-  // heal: the person retries what shows failed
+  // heal: the person retries what shows failed, the station answers whatever is still held
   for _ in 0..<4 {
     chaos_pages_pump(core, rt, 3000)
-    for m in core.local_outbox.queued_messages {
+    for m in core.local_outbox.queued_messages.values() {
       if m.state == "failed" && !m.final_failed {
         let _ = core.handle_wire("{\"id\":900,\"call\":\"chat.retry\",\"params\":{\"station\":\"ws/s1\",\"thread\":7,\"id\":\"" + m.client_key + "\"}}")
       }
@@ -149,38 +212,38 @@ fn chaos_slot_run(seed : Int) -> Option[String] {
   for k in 0..<sent.length() {
     let mut c = 0
     for e in server { if e.1 == sent[k] { c += 1 } }
-    if c != 1 { return Some(sent[k] + " on the station " + c.to_string() + " times") }
+    if c != 1 { return Some(prop::failure(RT_ONCE, sent[k] + " on the station " + c.to_string() + " times")) }
   }
   let got : Array[String] = []
   for e in server { if e.1.length() > 0 { got.push(e.1) } }
   if got.join(",") != sent.join(",") {
-    return Some("order: sent " + sent.join(",") + " station has " + got.join(","))
+    return Some(prop::failure(RT_ORDER, "order: sent " + sent.join(",") + " station has " + got.join(",")))
   }
-  for m in core.local_outbox.queued_messages {
-    return Some("outbox still holds " + m.client_key + " " + m.state)
+  for m in core.local_outbox.queued_messages.values() {
+    return Some(prop::failure(RT_OUTBOX, "outbox still holds " + m.client_key + " " + m.state))
   }
   match store::get_outbox(db, "ws/s1", 7) {
-    sql::SqlResult::Ok(Some(row)) => return Some("kept outbox row: " + row.json)
+    sql::SqlResult::Ok(Some(row)) => return Some(prop::failure(RT_OUTBOX, "kept outbox row: " + row.json))
     _ => ()
   }
   core.stop()
   None
 }
 
-test "outbox account round trip: an old POST answering after an account round trip re-sent the same message (60 seeds)" {
-  effect::for_seeds(60, fn(seed : Int) -> Option[String] { chaos_slot_run(seed) })
+test "outbox account round trip: an old POST answering after an account round trip re-sent the same message (60 cases)" {
+  prop::check_commands("outbox account round trip", prop::config(60, max_shrink_steps=150), rt_cmds, rt_replay, rt_cmd_show, simplify=Some(rt_cmd_simpler))
 }
 
 /// The worst order, written out: the old POST fails unwritten after the same message went again, and the new POST
 /// fails too. The message is then neither in flight nor failed.
 test "outbox account round trip: old POST fails after the re-send, the re-send fails: what the message is left as" {
   let rt = effect::Runtime::new_seeded(1)
-  let st = chaos_new(rt, 77)
+  let st = chaos_new(rt)
   st.ws = "ws"
-  st.max_reply_ms = 40
+  st.lag = 40
   let held = ChaosHeldPosts::{ posts: [], answered: 0 }
   let tr = chaos_slot_transport(st, held)
-  let es = chaos_pages_stream(st, 0)
+  let es = chaos_pages_stream(st)
   let core = chaos_new_setup_core(rt, 1, "chaos-slot-worst", "ws/s1", tr, es)
   let db = core.db
   core.start()
@@ -199,12 +262,12 @@ test "outbox account round trip: old POST fails after the re-send, the re-send f
   k1(effect::Exit::Failed(effect::EffectError::Custom("timeout")))
   chaos_pages_pump(core, rt, 60000)
   let mut state = "gone"
-  for m in core.local_outbox.queued_messages { if m.client_key == "ck-a" { state = m.state + " unreached=" + m.unreached.to_string() } }
+  for m in core.local_outbox.queued_messages.values() { if m.client_key == "ck-a" { state = m.state + " unreached=" + m.unreached.to_string() } }
   let in_flight = core.local_outbox.in_flight_thread_count()
   for i in 2..<held.posts.length() { chaos_slot_answer(st, held, i, true); chaos_pages_pump(core, rt, 200) }
   chaos_pages_pump(core, rt, 3000)
   let mut left = 0
-  for m in core.local_outbox.queued_messages { if m.client_key == "ck-a" { left += 1 } }
+  for m in core.local_outbox.queued_messages.values() { if m.client_key == "ck-a" { left += 1 } }
   let mut on_station = 0
   for e in st.entries.get(7).unwrap_or([]) { if e.1 == "ck-a" { on_station += 1 } }
   if left != 0 || on_station != 1 { panic("REPORT: after both failures (stream up 60 s, no other send): ck-a state=" + state + ", threads in flight=" + in_flight.to_string() + ", POSTs made=" + held.posts.length().to_string() + ", kept row=" + (match store::get_outbox(db, "ws/s1", 7) { sql::SqlResult::Ok(Some(r)) => r.json; _ => "none" })) }
@@ -215,12 +278,12 @@ test "outbox account round trip: old POST fails after the re-send, the re-send f
 /// try, nothing sent twice at once.
 test "outbox account round trip: an old POST's answer leaves the re-send's lane held" {
   let rt = effect::Runtime::new_seeded(2)
-  let st = chaos_new(rt, 78)
+  let st = chaos_new(rt)
   st.ws = "ws"
-  st.max_reply_ms = 40
+  st.lag = 40
   let held = ChaosHeldPosts::{ posts: [], answered: 0 }
   let tr = chaos_slot_transport(st, held)
-  let es = chaos_pages_stream(st, 0)
+  let es = chaos_pages_stream(st)
   let core = chaos_new_setup_core(rt, 2, "chaos-slot-held", "ws/s1", tr, es)
   let db = core.db
   core.start()

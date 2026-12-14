@@ -35,6 +35,7 @@ const fitKey = createHash("sha256").update(JSON.stringify([...reached])).digest(
 for (const r of ROOTS) reach(r);
 for (const ty of Object.values(TOPIC_SHAPES)) reach(ty);
 reach("UsagePricesView");
+reach("HubModelCandidates");
 
 const lit = (s) => {
   if (/[\\"\n\r{}]/.test(s)) throw new Error(`a name the generator does not quote: ${JSON.stringify(s)}`);

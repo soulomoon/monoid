@@ -4,6 +4,9 @@ import "builders_vault"
 import "host_runtime"
 import "net"
 import "sql_db"
+import "station_common"
+import "station_store"
+import "station_vault"
 
 pub struct VaultHandover {
   held_order : Mutex[Map[String, Int64]]
@@ -11,23 +14,38 @@ pub struct VaultHandover {
   by_session : Mutex[Map[String, Array[String]]]
   carried_saves : Mutex[Array[String]]
   unscoped_saves : Mutex[Map[String, Bool]]
+  legacy_copied : AtomicInt
+  legacy_retired : AtomicInt
   previous_gone : AtomicInt
   previous_gone_ch : Channel[Bool]
+  // Whether what the process before handed over has been taken in (or is known never to come): the browser takes up
+  // an inherited Chrome's vault sign-ins only after it, as Node's `reconcileBrowsers` waits for its `carry`.
+  settled : AtomicInt
+  settled_ch : Channel[Bool]
   frozen : AtomicInt
+  // The station's shared grants (mine_pool.pion), one an item, owner and mode; taken only under `VaultActor.held`.
+  pool : Mutex[Map[String, Pooled]]
 }
 
-fn VaultHandover::new(previous_gone : Bool = true) -> VaultHandover {
+fn VaultHandover::new(previous_gone : Bool = true, settled : Bool = true) -> VaultHandover {
   let ch : Channel[Bool] = Channel::new(1)
   if previous_gone { ch.close() }
+  let settled_ch : Channel[Bool] = Channel::new(1)
+  if settled { settled_ch.close() }
   VaultHandover::{
     held_order: Mutex::new(Map::new()),
     next_order: AtomicInt::new(0),
     by_session: Mutex::new(Map::new()),
     carried_saves: Mutex::new([]),
     unscoped_saves: Mutex::new(Map::new()),
+    legacy_copied: AtomicInt::new(0),
+    legacy_retired: AtomicInt::new(0),
     previous_gone: AtomicInt::new(if previous_gone { 1 } else { 0 }),
     previous_gone_ch: ch,
+    settled: AtomicInt::new(if settled { 1 } else { 0 }),
+    settled_ch: settled_ch,
     frozen: AtomicInt::new(0),
+    pool: Mutex::new(Map::new()),
   }
 }
 
@@ -113,7 +131,19 @@ fn parse_pending_prep_key(raw : String) -> Option[(String, Bool)] {
   }
 }
 
-fn write_indexes(path : String, queue : Channel[String], done_box : host_runtime::Mailbox[PrepareDone], ready : Channel[Bool]) -> Unit {
+// Neither the index worker nor a member read should wait for the old station's writer.
+// A busy attempt leaves the flags clear so the next preparation or read can try again.
+fn VaultHandover::try_legacy_copy(self : VaultHandover, db : sql_db::Db, retire : Bool) -> Result[Unit, sql_db::SqlError] {
+  if self.legacy_retired.load() != 0 || (!retire && self.legacy_copied.load() != 0) { return Ok(()) }
+  station_store::try_now_db(db, fn() -> Result[Unit, sql_db::SqlError] {
+    if retire { station_vault::retire_legacy_vault_tables(db) } else { station_vault::migrate_legacy_vault_tables(db, false) }
+  })?
+  self.legacy_copied.store(1)
+  if retire { self.legacy_retired.store(1) }
+  Ok(())
+}
+
+fn write_indexes(path : String, handover : VaultHandover, previous_gone : Bool, queue : Channel[String], done_box : host_runtime::Mailbox[PrepareDone], ready : Channel[Bool]) -> Unit {
   let db = match sql_db::Db::create(path, wait_ms=2000) {
     Ok(db) => db
     Err(_) => {
@@ -126,6 +156,7 @@ fn write_indexes(path : String, queue : Channel[String], done_box : host_runtime
   if installed {
     // Hot startup may overlap the previous host's WAL writer. Probe after
     // readiness and retry a busy upgrade on the next preparation request.
+    let _ = handover.try_legacy_copy(db, previous_gone)
     let mut checked_triggers = match has_legacy_lookup_triggers(db) {
       Ok(false) => true
       Ok(true) => db.tx(upgrade_lookup_triggers).is_ok()
@@ -136,6 +167,7 @@ fn write_indexes(path : String, queue : Channel[String], done_box : host_runtime
         None => break
         Some(ws) => ws
       }
+      if handover.legacy_copied.load() == 0 { let _ = handover.try_legacy_copy(db, previous_gone) }
       if !checked_triggers {
         match db.tx(upgrade_lookup_triggers) {
           Ok(_) => checked_triggers = true
@@ -171,23 +203,27 @@ fn write_indexes(path : String, queue : Channel[String], done_box : host_runtime
 
 struct VaultReader {
   waiting : Map[String, Array[Read]]
-  pending_ws : Array[String]
+  // What waits to be prepared, in order, each once (`pending_set`).
+  pending_ws : station_common::FifoQueue[String]
+  pending_set : Map[String, Bool]
   mut active_ws : String
 }
 
 fn VaultReader::new() -> VaultReader {
-  VaultReader::{ waiting: Map::new(), pending_ws: [], active_ws: "" }
+  VaultReader::{ waiting: Map::new(), pending_ws: station_common::FifoQueue::new(), pending_set: Map::new(), active_ws: "" }
+}
+
+/// Queue `ws` to be prepared unless it is already queued.
+fn VaultReader::queue_ws(self : VaultReader, ws : String) -> Unit {
+  if self.pending_set.contains(ws) { return }
+  self.pending_set.set(ws, true)
+  self.pending_ws.push(ws)
 }
 
 fn VaultReader::next_to_prepare(self : VaultReader) -> Option[String] {
-  if self.active_ws != "" || self.pending_ws.length() == 0 {
-    return None
-  }
-  let next_ws = self.pending_ws[0]
-  let rest : Array[String] = []
-  for i in 1..<self.pending_ws.length() { rest.push(self.pending_ws[i]) }
-  self.pending_ws.clear()
-  for x in rest { self.pending_ws.push(x) }
+  if self.active_ws != "" { return None }
+  let next_ws = match self.pending_ws.pop() { Some(ws) => ws; None => return None }
+  let _ = self.pending_set.remove(next_ws)
   self.active_ws = next_ws
   Some(next_ws)
 }
@@ -220,8 +256,8 @@ fn VaultReader::on_read(self : VaultReader, db : sql_db::Db, job : Read, stop : 
           Some(jobs) => jobs.push(job)
           None => self.waiting.set(key, [job])
         }
-        if key != self.active_ws && !self.pending_ws.contains(key) {
-          self.pending_ws.push(key)
+        if key != self.active_ws {
+          self.queue_ws(key)
         }
         return self.next_to_prepare()
       }
@@ -242,8 +278,8 @@ fn VaultReader::on_read(self : VaultReader, db : sql_db::Db, job : Read, stop : 
         Some(jobs) => jobs.push(job)
         None => self.waiting.set(ws, [job])
       }
-      if ws != self.active_ws && !self.pending_ws.contains(ws) {
-        self.pending_ws.push(ws)
+      if ws != self.active_ws {
+        self.queue_ws(ws)
       }
       self.next_to_prepare()
     }
@@ -253,8 +289,8 @@ fn VaultReader::on_read(self : VaultReader, db : sql_db::Db, job : Read, stop : 
         Some(jobs) => jobs.push(job)
         None => self.waiting.set(key, [job])
       }
-      if key != self.active_ws && !self.pending_ws.contains(key) {
-        self.pending_ws.push(key)
+      if key != self.active_ws {
+        self.queue_ws(key)
       }
       self.next_to_prepare()
     }
@@ -301,9 +337,7 @@ fn VaultReader::on_prepare_done(self : VaultReader, db : sql_db::Db, done : Prep
           }
           None => ()
         }
-        if !self.pending_ws.contains(done.ws) {
-          self.pending_ws.push(done.ws)
-        }
+        self.queue_ws(done.ws)
       }
       return self.next_to_prepare()
     }
@@ -342,6 +376,7 @@ fn VaultReader::drain_stopped(self : VaultReader) -> Unit {
   }
   self.waiting.clear()
   self.pending_ws.clear()
+  self.pending_set.clear()
   self.active_ws = ""
 }
 
@@ -428,7 +463,7 @@ fn reader(w : World, path : String, box : host_runtime::Mailbox[Read], done_box 
 
 // The workers open their own SQLite connections. Closing the scope joins them
 // before the mailbox descriptor is released.
-pub fn with_vault(w : World, path : String, run : (VaultActor) -> Unit, previous_gone : Bool = true) -> Result[Unit, String] {
+pub fn with_vault(w : World, path : String, run : (VaultActor) -> Unit, previous_gone : Bool = true, settled : Bool = true) -> Result[Unit, String] {
   let opened : Result[host_runtime::Mailbox[Read], String] = host_runtime::Mailbox::new(32)
   let box = opened?
   let done_opened : Result[host_runtime::Mailbox[PrepareDone], String] = host_runtime::Mailbox::new(32)
@@ -443,8 +478,9 @@ pub fn with_vault(w : World, path : String, run : (VaultActor) -> Unit, previous
   let ready : Channel[Bool] = Channel::new(1)
   let stop = host_runtime::CancelToken::new()
   let started = AtomicInt::new(0)
+  let handover = VaultHandover::new(previous_gone=previous_gone, settled=settled)
   scope(w, fn(s : Scope) -> Unit {
-    spawn(s, fn() -> Unit { write_indexes(path, writer, done_box, ready) })
+    spawn(s, fn() -> Unit { write_indexes(path, handover, previous_gone, writer, done_box, ready) })
     if ready.recv() == Some(true) {
       scope(w, fn(rs : Scope) -> Unit {
         spawn(rs, fn() -> Unit { reader(w, path, box, done_box, writer, stop, ready) })
@@ -456,7 +492,7 @@ pub fn with_vault(w : World, path : String, run : (VaultActor) -> Unit, previous
             held: Mutex::new(Map::new()),
             unsaved: Mutex::new(Map::new()),
             browser_changes: Mutex::new(Map::new()),
-            handover: VaultHandover::new(previous_gone=previous_gone),
+            handover,
           }
           spawn(rs, fn() -> Unit { recover_grants(w, actor, stop) })
           started.store(1)

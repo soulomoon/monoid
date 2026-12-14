@@ -15,15 +15,19 @@ import { routes } from "../src/api/routes/accounts.ts";
 import { overview } from "../src/api/overview.ts";
 import type { Request } from "../src/api/request.ts";
 import { ConfigFile } from "../src/ops/config.ts";
-import { tr } from "../src/ops/i18n.ts";
+import { liveClock } from "../src/ops/fibers.ts";
+import { stationLang, tr } from "../src/ops/i18n.ts";
 import { profileEnv } from "../src/agents/profiles.ts";
+import { Accounts as Pool, CREDIT_COOLDOWN_MS, SPENT_FOR_MS } from "../src/sessions/accounts.ts";
 import { fingerprint } from "../src/sessions/decision.ts";
+import type { ProfileHealth } from "../src/sessions/pool.ts";
+import { allowedIn } from "../src/sessions/config.ts";
 import { defaultPolicy } from "../src/sessions/archive-policy.ts";
 import { Store } from "../src/store/store.ts";
 import { SessionChatPreparation, sessionChatReady } from "./reference/backfill/session-chat-index.ts";
 import { approval, exe, fakeBrowser, fakeLogin, machine as fakeMachine, provider, script, temp, until, upon } from "./accounts-fakes.ts";
 import { URLS } from "../src/accounts/profiles.ts";
-import { settle, testClock } from "./hub-fakes.ts";
+import { Rig as HubRig, settle, testClock } from "./hub-fakes.ts";
 
 const viewer = (email: string, role: string) => ({ sub: `sub-${email}`, email, name: "", role, workspace: "ws", device: "d" });
 const owner = viewer("owner@example.com", "owner");
@@ -31,7 +35,7 @@ const member = viewer("dev@example.com", "member");
 
 type Rig = Awaited<ReturnType<typeof rig>>;
 
-async function rig(o: { approval?: string; data?: string; store?: Store; quota?: { n: number }; readQuota?: AccountsDeps["quota"]; resetQuota?: AccountsDeps["resetQuota"]; codex?: AccountsDeps["codex"]; hub?: AccountsDeps["hub"]; hermes?: AccountsDeps["hermes"]; codebuddy?: AccountsDeps["codebuddy"]; machine?: MachineLogins; check?: AccountsDeps["check"]; checkOnStart?: boolean; discover?: AccountsDeps["discover"]; review?: AccountsDeps["reviewUndecided"]; clock?: Clock.Clock; workspaces?: string[]; shared?: AccountsDeps["shared"]; urls?: AccountsDeps["urls"]; claudeVersion?: string; ownReset?: boolean; loginBack?: AccountsDeps["loginBack"] } = {}) {
+async function rig(o: { approval?: string; data?: string; store?: Store; quota?: { n: number }; readQuota?: AccountsDeps["quota"]; resetQuota?: AccountsDeps["resetQuota"]; codex?: AccountsDeps["codex"]; hub?: AccountsDeps["hub"]; hermes?: AccountsDeps["hermes"]; codebuddy?: AccountsDeps["codebuddy"]; machine?: MachineLogins; check?: AccountsDeps["check"]; checkOnStart?: boolean; discover?: AccountsDeps["discover"]; review?: AccountsDeps["reviewUndecided"]; clock?: Clock.Clock; workspaces?: string[]; shared?: AccountsDeps["shared"]; urls?: AccountsDeps["urls"]; claudeVersion?: string; ownReset?: boolean; acp?: AccountsDeps["acp"]; loginBack?: AccountsDeps["loginBack"] } = {}) {
   const data = o.data ?? temp("routes");
   const path = join(data, "config.json");
   if (!existsSync(path)) {
@@ -71,6 +75,7 @@ async function rig(o: { approval?: string; data?: string; store?: Store; quota?:
     // (ownReset: the station's own way of resetting, a Claude subscription's here)
     ...(o.ownReset ? {} : { resetQuota: o.resetQuota ?? null }),
     codex: o.codex,
+    acp: o.acp,
     hub: o.hub,
     reviewUndecided: o.review,
     hermes: o.hermes,
@@ -316,6 +321,32 @@ describe("the accounts routes", { concurrency: true }, () => {
     } finally { await t.close(); }
   });
 
+  test("DELETE /profiles/:id of a copy of another station's profile says it cannot be deleted here, its words as they were", async () => {
+    const data = temp("routes");
+    writeFileSync(join(data, "config.json"), JSON.stringify({
+      profiles: [{ id: "sh-cue", runtime: "claude", access: { kind: "subscription" }, home: "homes/sh-cue", share: { id: "sh-cue", borrowed: true, host: "6".repeat(64), email: "cue@example.com", workspaces: ["W1"] } }],
+      connects: [],
+    }));
+    const t = await rig({ data, workspaces: ["W1"] });
+    try {
+      const [status, body] = await t.call("DELETE", "/profiles/sh-cue");
+      assert.equal(status, 409);
+      assert.deepEqual(body, { error: tr(stationLang(), "station.share.borrowedEdit"), errorCode: { key: "station.refused.profile.borrowedDelete" } });
+      // (an edit of it keeps the same words and says no key: it is edited on its host)
+      const edit = await t.call("PUT", "/profiles/sh-cue", { name: "x" });
+      assert.equal(edit[0], 409);
+      assert.deepEqual(edit[1], { error: tr(stationLang(), "station.share.borrowedEdit") });
+    } finally { await t.close(); }
+  });
+
+  test("PUT /profiles/:id with a bad environment variable name says which, by its code", async () => {
+    const t = await rig();
+    try {
+      const refused = await t.call("PUT", "/profiles/cc", { env: { "A-B": "x" } });
+      assert.deepEqual(refused, [400, { error: "invalid environment variable name A-B", errorCode: { key: "station.refused.env.badName", args: { name: "A-B" } } }]);
+    } finally { await t.close(); }
+  });
+
   test("PUT /profiles/:id enabled is the managers' alone, so a member cannot clear a manager's withheld by turning it off and on", async () => {
     const data = temp("routes");
     writeFileSync(join(data, "config.json"), JSON.stringify({
@@ -325,7 +356,9 @@ describe("the accounts routes", { concurrency: true }, () => {
     const t = await rig({ data, workspaces: ["W1", "W2"] });
     try {
       const joinedMember = { ...viewer("mem@example.com", "member"), workspace: "W2", home: false };
-      assert.equal((await t.call("PUT", "/profiles/cc", { enabled: false }, joinedMember))[0], 403);
+      const refused = await t.call("PUT", "/profiles/cc", { enabled: false }, joinedMember);
+      assert.equal(refused[0], 403);
+      assert.deepEqual(refused[1], { error: tr(stationLang(), "station.context.managersOnly"), errorCode: { key: "station.refused.profile.managersOnly" } });
       assert.equal((await t.call("PUT", "/profiles/cc", { enabled: true }, joinedMember))[0], 403);
       assert.equal(t.profile("cc")?.enabled, true);
       assert.deepEqual(t.profile("cc")?.withheld, ["W2"]);
@@ -416,13 +449,13 @@ describe("the accounts routes", { concurrency: true }, () => {
     assert.equal(status, 200, JSON.stringify(body));
     assert.equal(body.id, "groq");
     const groq = t.profile("groq")!;
-    assert.deepEqual([(groq.access as any).kind, (groq.access as any).provider, groq.runtimes, groq.name], ["api-provider", "groq", ["dsh", "pi"], "Groq"]);
+    assert.deepEqual([(groq.access as any).kind, (groq.access as any).provider, groq.runtimes, groq.name], ["api-provider", "groq", ["dsh", "pi", "mar"], "Groq"]);
     assert.equal(profileEnv(groq, "dsh").STILLFAIL_DSH_KEY, "gsk-123456");
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "jev", key: "jev-key-1" } }))[0], 200);
     assert.deepEqual(t.profile("jev")!.runtimes, []);
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "opencode", key: "oc-key-1" } }))[0], 200);
     const zen = t.profile("opencode")!;
-    assert.deepEqual(zen.runtimes, ["claude", "codex", "dsh", "pi"]);
+    assert.deepEqual(zen.runtimes, ["claude", "codex", "dsh", "pi", "mar"]);
     assert.equal(profileEnv(zen, "claude").ANTHROPIC_BASE_URL, "https://opencode.ai/zen");
     assert.equal(profileEnv(zen, "claude").ANTHROPIC_CUSTOM_HEADERS, "x-opencode-session: {route}");
     assert.equal(profileEnv(zen, "codex").STILLFAIL_API_KEY, "oc-key-1");
@@ -433,7 +466,7 @@ describe("the accounts routes", { concurrency: true }, () => {
       const [made, said] = await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: id, key: `${id}-key-1` } });
       assert.equal(made, 200, JSON.stringify(said));
       const gateway = t.profile(id)!;
-      assert.deepEqual([(gateway.access as any).provider, gateway.runtimes, gateway.name], [id, ["claude", "codex", "dsh", "pi"], name]);
+      assert.deepEqual([(gateway.access as any).provider, gateway.runtimes, gateway.name], [id, ["claude", "codex", "dsh", "pi", "mar"], name]);
       assert.equal(profileEnv(gateway, "claude").ANTHROPIC_BASE_URL, root);
       assert.equal(profileEnv(gateway, "claude").ANTHROPIC_AUTH_TOKEN, `${id}-key-1`);
       assert.equal(profileEnv(gateway, "claude").ANTHROPIC_CUSTOM_HEADERS, undefined);
@@ -446,7 +479,7 @@ describe("the accounts routes", { concurrency: true }, () => {
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "azure-openai", key: "k" } }))[0], 400);
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "custom", endpoint: "http://127.0.0.1:4000/v1", protocol: "anthropic" } }))[0], 200);
     const custom = t.profile("custom")!;
-    assert.deepEqual([(custom.access as any).key, (custom.access as any).endpoint, custom.runtimes], [undefined, "http://127.0.0.1:4000/v1", ["claude", "dsh", "pi"]]);
+    assert.deepEqual([(custom.access as any).key, (custom.access as any).endpoint, custom.runtimes], [undefined, "http://127.0.0.1:4000/v1", ["claude", "dsh", "pi", "mar"]]);
     // Claude Code adds /v1/messages itself: the address is taken at the root above the /v1 given.
     assert.equal(profileEnv(custom, "claude").ANTHROPIC_BASE_URL, "http://127.0.0.1:4000");
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "groq" } }))[0], 400, "a key is needed");
@@ -887,6 +920,8 @@ describe("the accounts routes", { concurrency: true }, () => {
     assert.equal((await s.call("PUT", "/profiles/machine-claude", { name: "renamed", models: ["claude-x"], access: { kind: "opencode-go", key: "k" } }))[0], 200);
     assert.deepEqual([profile().name, profile().models, (profile().access as any).kind, profile().machine], ["b@x.com", ["claude-x"], "subscription", true]);
     assert.equal(s.view("machine-claude")!.machine, true);
+    // It is not paused here: the refusal says so by its code, its words as they were.
+    assert.deepEqual((await s.call("PUT", "/profiles/machine-claude", { enabled: false })), [400, { error: "a machine login cannot be paused here", errorCode: { key: "station.refused.account.machineNoPause" } }]);
     await s.call("POST", "/profiles/machine-claude/check");
     assert.equal(s.view("machine-claude")!.check.plan, "pro", "the machine's login supplies a tier missing from the check");
     // Its account, as the same one signed in on another station is: the workspace's list makes them one row.
@@ -1654,24 +1689,24 @@ describe("the accounts routes", { concurrency: true }, () => {
     assert.deepEqual(await t.call("PUT", "/runtimes", { runtime: "nope", enabled: false }), [400, { error: "runtime 开关参数不正确" }]);
     assert.deepEqual(await t.call("PUT", "/runtimes", { runtime: "codex", enabled: "no" }), [400, { error: "runtime 开关参数不正确" }]);
 
-    // Add a multi-runtime API provider (groq -> dsh + pi)
+    // Add a multi-runtime API provider (groq -> dsh + pi + mar)
     assert.equal((await t.call("POST", "/profiles", { access: { kind: "api-provider", provider: "groq", key: "gsk-123456" } }))[0], 200);
-    assert.deepEqual(t.profile("groq")!.runtimes, ["dsh", "pi"]);
+    assert.deepEqual(t.profile("groq")!.runtimes, ["dsh", "pi", "mar"]);
 
     // Disable dsh and codex
     assert.equal((await t.call("PUT", "/runtimes", { runtime: "dsh", enabled: false }))[0], 200);
     assert.equal((await t.call("PUT", "/runtimes", { runtime: "codex", enabled: false }))[0], 200);
     assert.deepEqual(t.config.raw().disabledRuntimes, ["codex", "dsh"]);
-    // Multi-runtime profile keeps remaining enabled runtime; single-runtime keeps runtime metadata but empty runtimes
-    assert.deepEqual(t.profile("groq")!.runtimes, ["pi"]);
-    assert.deepEqual(t.view("groq")!.runtimes, ["pi"]);
+    // Only the API profile keeps MAR. The legacy env profile retains its runtime metadata.
+    assert.deepEqual(t.profile("groq")!.runtimes, ["pi", "mar"]);
+    assert.deepEqual(t.view("groq")!.runtimes, ["pi", "mar"]);
     assert.deepEqual(t.profile("cx")!.runtimes, []);
     assert.equal(t.profile("cx")!.runtime, "codex");
 
     // Re-enable both removes disabledRuntimes from config.json
     assert.equal((await t.call("PUT", "/runtimes", { runtime: "dsh", enabled: true }))[0], 200);
     assert.deepEqual(t.config.raw().disabledRuntimes, ["codex"]);
-    assert.deepEqual(t.profile("groq")!.runtimes, ["dsh", "pi"]);
+    assert.deepEqual(t.profile("groq")!.runtimes, ["dsh", "pi", "mar"]);
     assert.equal((await t.call("PUT", "/runtimes", { runtime: "codex", enabled: true }))[0], 200);
     assert.equal(t.config.raw().disabledRuntimes, undefined);
     assert.deepEqual(t.profile("cx")!.runtimes, ["codex"]);
@@ -1835,7 +1870,13 @@ test("an overview names only the visible chats once when it makes the archive po
         for (const session of sessions) while (!work.step(t.store.db, session).done) {}
       } };
     const cloud: any = { state: null };
-    const of = async (as: typeof joined) => (await overview({ store: t.store, hub, cloud, config: () => t.config.raw(), accounts: t.accounts }, as, "en") as any).automaticDecisions;
+    const of = async (as: typeof joined) => {
+      const result = await overview({ store: t.store, hub, cloud, config: () => t.config.raw(), accounts: t.accounts }, as, "en") as Record<string, any>;
+      for (const flag of ["shareAllowAuto", "profileDisabledModels", "profileWithheld", "profileModelDelta"]) {
+        assert.equal(result[flag], true, flag);
+      }
+      return result.automaticDecisions;
+    };
     const joined = { ...owner, workspace: "B", home: false };
     const view = await of(joined);
     assert.deepEqual(view.recent.map((r: any) => [r.session, r.title]), [["b2", "title-b2"]], "the global latest 30 checks are filtered to this workspace");
@@ -2601,6 +2642,11 @@ test("borrowed subscription keeps previous ok check during transient host outage
     assert.deepEqual(failed?.models, ["gemini-4-neon", "gemini-4-pro"], "preserves models when marked failed");
     assert.deepEqual(failed?.modelEfforts, hostCheck.modelEfforts);
     assert.deepEqual(failed?.modelEffortDefaults, hostCheck.modelEffortDefaults);
+    // Its host answered that its login runs out soon and could not be renewed for now (FB-146): said as that, not offline.
+    t.accounts.markBorrowUnavailable("ba", true);
+    assert.equal(t.accounts.health("ba").check?.detail, tr(stationLang(), "station.share.notRenewed"));
+    assert.equal(t.accounts.health("ba").check?.state, "failed");
+    assert.deepEqual(t.accounts.health("ba").check?.models, ["gemini-4-neon", "gemini-4-pro"]);
 
     // Recover back to ok, then go offline and trigger explicit manual POST /profiles/ba/check: fails immediately.
     hostUp = true;
@@ -2988,6 +3034,244 @@ test("PUT /profiles/:id disabledModels re-probes decision capability when a prof
       () => discoveries === 4 && t.accounts.decisionModels().map((m) => m.id).sort().join(",") === "deepseek-v4,deepseek-v4-flash",
       "decision capability re-probed after re-enabling models",
     );
+  } finally {
+    await t.close();
+  }
+});
+
+test("a synchronous health reader agrees with single reads, including ties, bad dates and cooldown changes", async () => {
+  const r = new HubRig();
+  try {
+    const rows = new Map<string, ProfileHealth>();
+    for (const [id, checkedAt] of Object.entries({ bad: "?", older: 2, first: "12", tied: 12, missing: null })) {
+      rows.set(id, { account: "shared", quota: { state: "ok", checkedAt, id, windows: [] }, check: { state: id === "older" ? "login" : "ok" } });
+    }
+    rows.set("blocked", { account: "shared", quota: { state: "blocked" } });
+    rows.set("failed", { account: "shared", quota: { state: "unavailable" }, hostUnreachable: true });
+    rows.set("empty", { account: "" });
+    rows.set("unknown", {});
+    r.edit((raw) => {
+      raw.profiles = [...rows.keys(), "first"].map((id) => ({ id, runtime: "claude", home: id }));
+    });
+    const make = () => {
+      const reads: string[] = [];
+      let ticks = 0;
+      const clock = { ...liveClock, currentTimeMillisUnsafe: () => CREDIT_COOLDOWN_MS + ticks++ };
+      const pool = new Pool({ config: () => r.config, store: r.store, clock, running: () => [] });
+      pool.setHealth((id) => { reads.push(id); return rows.get(id)!; });
+      pool["creditSpent"].set("shared", { at: 3, untilAt: 3 + CREDIT_COOLDOWN_MS, strikes: 1 });
+      pool["spent"].set("shared", { at: 1, untilAt: 1 + SPENT_FOR_MS, strikes: 1 });
+      return { pool, reads, ticks: () => ticks };
+    };
+    const single = make();
+    const batch = make();
+    const read = batch.pool.healthReader();
+    const compare = (id: string) => assert.deepEqual(read(id), single.pool.healthOf(id), id);
+    for (const id of ["empty", "unknown", "blocked"]) compare(id);
+    assert.deepEqual(batch.reads, ["empty", "unknown", "blocked"]);
+    for (const id of ["tied", "failed", "tied", ...rows.keys()]) compare(id);
+    assert.equal(batch.reads.length, rows.size);
+    assert.equal(batch.ticks(), single.ticks());
+    assert.deepEqual(batch.pool["spent"], single.pool["spent"]);
+    assert.deepEqual(batch.pool["creditSpent"], single.pool["creditSpent"]);
+    rows.delete("bad");
+    r.edit((raw) => { raw.profiles = raw.profiles.slice(1); });
+    assert.equal(batch.pool.healthReader()("failed").quota.id, "first");
+    batch.pool.setHealth(() => ({ account: "new" }));
+    assert.deepEqual(batch.pool.healthReader()("first"), { account: "new" });
+  } finally {
+    await r.close();
+  }
+});
+
+test("decision enumerations read each id once, taking quota but no names from other workspaces", async () => {
+  const r = new HubRig();
+  const config = new ConfigFile(r.dir);
+  const accounts = new Accounts({ data: r.dir, store: r.store, config, machine: null, hub: r.hub });
+  try {
+    for (const n of [8, 64]) {
+      r.edit((raw) => {
+        raw.profiles = Array.from({ length: n }, (_, i) => ({
+          id: "p" + i, name: i < 2 ? "hidden" + i : "name" + (i % 3), runtime: "codex", home: "homes/p" + i,
+          access: { kind: "env" }, env: { JEV_API_KEY: "fake" }, withheld: i === 0 ? ["ws"] : [], enabled: i !== 1,
+        }));
+        raw.profiles.push({ ...raw.profiles[2], home: "duplicate" });
+      });
+      config.update((raw) => Object.assign(raw, r.raw));
+      const profiles = accounts.profiles();
+      assert.equal(accounts["profile"]("p2"), profiles[2]);
+      accounts["keepCheck"]("p2", { state: "ok", detail: "", checkedAt: 1, models: ["model" + n] });
+      assert.notEqual(accounts.profiles(), profiles);
+      assert.equal(accounts["profile"]("p2"), accounts.profiles()[2]);
+      const decisions = new Map(r.config.profiles.map((p) => [p.id, { state: "ready", model: "jev-latest", models: ["jev-latest"], provider: "jev", fingerprint: fingerprint(p) }]));
+      decisions.get("p2")!.fingerprint = fingerprint(r.config.profiles[2]!);
+      let reads = 0;
+      let used = 100;
+      r.hub.accounts.setHealth((id) => {
+        reads++;
+        return { account: "same", check: { decision: decisions.get(id) }, quota: { state: "ok", checkedAt: id === "p0" ? 2 : 1, windows: [{ usedPercent: id === "p0" ? used : 0 }] } };
+      });
+      assert.deepEqual(accounts.decisionModels("ws"), []);
+      assert.equal(reads, n);
+      used = 0;
+      assert.deepEqual(accounts.decisionModels("ws").map((m) => m.profiles), [["name2", "name0", "name1"]]);
+      assert.equal(reads, 2 * n);
+      assert.equal(r.hub.firstDecisionModel("ws"), "jev-latest");
+      assert.equal(reads, 3 * n);
+      assert.equal(r.hub.decisionTransport("jev-latest", "ws")?.model, "jev-latest");
+      assert.equal(reads, 4 * n);
+    }
+  } finally {
+    await accounts.close();
+    await r.close();
+  }
+});
+
+test("profile model edits keep large lists and merge separate devices' intents", async () => {
+  const data = temp("profile-model-delta");
+  const catalog = Array.from({ length: 4097 }, (_, i) => "example/model-" + i);
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [
+      { id: "p1", runtime: "claude", enabled: false, home: "homes/p1", access: { kind: "subscription" } },
+      { id: "p2", runtime: "claude", enabled: false, home: "homes/p2", access: { kind: "subscription" } },
+    ],
+    connects: [],
+  }));
+  const t = await rig({ data });
+  const raw = () => t.config.raw().profiles.find((p: { id: string }) => p.id === "p1");
+  try {
+    for (const n of [199, 200, 201, 334, 4096]) {
+      const models = catalog.slice(0, n);
+      assert.equal((await t.call("PUT", "/profiles/p1", { models, disabledModels: models }))[0], 200);
+      assert.deepEqual(raw().models, models);
+      assert.deepEqual(raw().disabledModels, models);
+    }
+    const before = JSON.stringify(raw());
+    for (const patch of [
+      ...["models", "disabledModels", "enableModels", "disableModels", "addModels", "removeModels"].map((field) => ({ [field]: catalog })),
+      { addModel: "x".repeat(201) }, { enableModels: ["  "] }, { models: [123] },
+      { disableModels: ["anthropic/Claude-Opus-5.5"], enableModels: ["us.claude-opus-5-5-20261210"] },
+      { disableModels: ["eu.anthropic.claude-sonnet-4-5-v1:0"], enableModels: ["anthropic/claude-sonnet-4.5@latest"] },
+      { disableModels: ["provider/Ünicode"], enableModels: ["ünicode"] },
+    ]) {
+      assert.equal((await t.call("PUT", "/profiles/p1", { name: "must not be saved", ...patch }))[0], 400);
+      assert.equal(JSON.stringify(raw()), before, "invalid model patch is atomic");
+    }
+    assert.equal((await t.call("PUT", "/profiles/p1", { models: [], disabledModels: [] }))[0], 200);
+    assert.equal(raw().models, undefined);
+    assert.equal(raw().disabledModels, undefined);
+    assert.equal((await t.call("PUT", "/profiles/p1", { enableModels: ["claude-opus-5-5"], disableModels: ["claude-opus-5-5[1m]"] }))[0], 200);
+    assert.equal((await t.call("PUT", "/profiles/p1", { enableModels: ["claude-opus-5-5[1m]"] }))[0], 200);
+
+    const writes = await Promise.all([
+      t.call("PUT", "/profiles/p1", { disableModels: [" OpenRouter/Model-A "] }, { ...owner, device: "device-a" }),
+      t.call("PUT", "/profiles/p1", { disableModels: [" model-b "] }, { ...owner, device: "device-b" }),
+    ]);
+    assert.deepEqual(writes.map(([status]) => status), [200, 200]);
+    assert.deepEqual([...raw().disabledModels].sort(), ["OpenRouter/Model-A", "model-b"]);
+    assert.equal((await t.call("PUT", "/profiles/p1", { addModels: ["Custom/Model-X"], disableModels: ["model-x"], enableModels: ["MODEL-A"] }))[0], 200);
+    assert.deepEqual(raw().models, ["Custom/Model-X"]);
+    assert.deepEqual(raw().disabledModels, ["model-b", "model-x"]);
+    assert.equal((await t.call("PUT", "/profiles/p1", { removeModels: [" MODEL-X "] }))[0], 200);
+    assert.equal(raw().models, undefined);
+    assert.deepEqual(raw().disabledModels, ["model-b"]);
+    assert.equal(t.config.raw().profiles.find((p: { id: string }) => p.id === "p2").disabledModels, undefined);
+  } finally {
+    await t.close();
+  }
+});
+
+test("model policy uses precise IDs and preserves an empty allowlist", async () => {
+  const data = temp("account-model-policy");
+  const models = ["openai/gpt-oss-120b", "groq/gpt-oss-120b", "openai/gpt-oss-120b-20261210"];
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "p1", runtime: "dsh", enabled: false, home: "homes/p1", models, disabledModels: ["openai/gpt-oss-120b"] }],
+    connects: [],
+  }));
+  const t = await rig({ data });
+  const edit = async (body: object) => (await t.call("PUT", "/profiles/p1", body))[0];
+  const kept = () => t.config.raw().profiles.find((p: { id: string }) => p.id === "p1");
+  try {
+    assert.equal(await edit({ modelPolicy: "allowlist", expectedPolicy: "blocklist" }), 200);
+    assert.deepEqual(kept().allowedModels, []);
+    assert.equal(kept().disabledModels, undefined);
+    assert.equal(await edit({ disabledModels: [] }), 409);
+    assert.equal(await edit({ expectedPolicy: "blocklist", enableModels: [models[1]] }), 409);
+    assert.equal(await edit({ expectedPolicy: "allowlist", enableModels: [" OpenAI/GPT-OSS-120B "], disableModels: [models[1]] }), 200);
+    assert.deepEqual(t.accounts.profiles().find((p) => p.id === "p1")?.models, [models[0]]);
+    assert.equal(await edit({ modelPolicy: "blocklist" }), 409);
+    assert.equal(await edit({ allowedModels: ["x".repeat(201)] }), 400);
+    assert.equal(await edit({ disableModels: [models[0]] }), 200);
+    assert.deepEqual(kept().allowedModels, []);
+    assert.equal(await edit({ modelPolicy: "blocklist", expectedPolicy: "allowlist" }), 200);
+    assert.equal(kept().modelPolicy, undefined);
+    assert.equal(kept().allowedModels, undefined);
+  } finally {
+    await t.close();
+  }
+});
+
+test("ACP profile routes keep mutations, probes and metadata in the home workspace", async () => {
+  const probes: unknown[] = [];
+  const t = await rig({
+    workspaces: ["W1", "W2"],
+    acp: (() => ({ probe: async (p: { env: unknown }) => {
+      probes.push(p.env);
+      return { name: "fixture ACP", models: [], efforts: {}, current: null };
+    } })) as unknown as AccountsDeps["acp"],
+  });
+  try {
+    const home = { ...owner, workspace: "W1", home: true };
+    const joined = { ...home, workspace: "W2", home: false };
+    const env = { ACP_TEST_INITIAL: "passed to first probe" };
+    const created = await t.call("POST", "/profiles", { runtime: "acp", acp: { command: "fixture" }, access: { kind: "env" }, env }, home);
+    assert.equal(created[0], 200, JSON.stringify(created));
+    const profile = t.accounts.profiles().find((p) => p.runtime === "acp")!;
+    assert.ok(profile);
+    assert.deepEqual(probes[0], env);
+    assert.equal(allowedIn(profile, null, "W1"), true);
+    assert.equal(allowedIn(profile, "W1", "W1"), true);
+    assert.equal(allowedIn(profile, "W2", "W1"), false);
+    assert.equal(allowedIn(profile, "W2", null), false);
+    assert.equal(allowedIn({ ...profile, withheld: ["W1"] }, null, "W1"), false);
+    assert.equal(t.accounts.profilesView(joined).some((p) => p.id === profile.id), false);
+    assert.ok(t.accounts.profilesView(home).some((p) => p.id === profile.id));
+    const path = "/profiles/" + profile.id;
+    for (const payload of [{ enabled: false }, { withheld: ["W1"] }, { name: "renamed" }, { model: "try" }]) {
+      const [status, body] = await t.call("PUT", path, payload, joined);
+      assert.equal(status, 403, JSON.stringify(body));
+      assert.equal(body.errorCode?.key, "station.profile.acpManagersOnly");
+    }
+    for (const byPerson of [false, true]) {
+      const [status, body] = await t.call("POST", path + "/check", { byPerson }, joined);
+      assert.equal(status, 403, JSON.stringify(body));
+      assert.equal(body.errorCode?.key, "station.profile.acpManagersOnly");
+    }
+    assert.equal(probes.length, 1);
+    assert.equal((await t.call("POST", path + "/check", { byPerson: true }, home))[0], 200);
+  } finally { await t.close(); }
+});
+
+test("allowlist policy snapshots the selections of discovered Devin Fusion pairs", async () => {
+  const data = temp("fusion-model-policy");
+  const off = "fusion-claude-opus-5-5-sidekick-gpt-6-sol";
+  const on = "fusion-claude-opus-5-5-sidekick-gpt-6-astra";
+  writeFileSync(join(data, "config.json"), JSON.stringify({
+    profiles: [{ id: "p1", runtime: "devin", enabled: false, home: "homes/p1", access: { kind: "subscription" }, disabledModels: [off] }],
+  }));
+  const store = Store.open(":memory:", null);
+  store.setProfileStatuses([{ profile: "p1", check: {
+    state: "ok", models: ["claude-opus-5-5"], checkedAt: 1,
+    fusion: { leads: { "claude-opus-5-5": [0, 1] }, sides: ["gpt-6-sol", "gpt-6-astra"] },
+  } }]);
+  const t = await rig({ data, store });
+  try {
+    assert.ok(t.accounts.allowedModels("p1")?.includes(on));
+    assert.equal((await t.call("PUT", "/profiles/p1", { modelPolicy: "allowlist" }))[0], 200);
+    const kept = () => t.config.raw().profiles.find((p: { id: string }) => p.id === "p1");
+    assert.deepEqual(kept().allowedModels, ["claude-opus-5-5", on]);
+    assert.equal((await t.call("PUT", "/profiles/p1", { modelPolicy: "blocklist" }))[0], 200);
+    assert.deepEqual(kept().disabledModels, [off]);
   } finally {
     await t.close();
   }

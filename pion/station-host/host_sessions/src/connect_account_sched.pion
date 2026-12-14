@@ -4,6 +4,7 @@ import "host_mesh"
 import "host_runtime"
 import "host_upkeep"
 import "sql_db"
+import "station_store"
 
 // The account a connect's new chat runs on where the workspace's scheduling policy is in force (`mode` "enforce"),
 // whichever station its message came through (its own connect's, or another station's `connect.event` handed here by
@@ -24,6 +25,19 @@ let SCHED_REFUSED : String = "the workspace's scheduling policy lets no account"
 // How a `connect.event` not taken for the policy is answered: words connect_peer_routing.pion
 // `may_have_taken_connect_error` reads as a chat never begun here.
 let CONNECT_REFUSED : String = "connect.event refused: "
+
+// What an ACP connect's new chat is refused with where the connect binds no one enabled profile that serves its model
+// (Node's `PermanentSessionError` for it): a refusal for good, as `CONNECT_REFUSED` is.
+let ACP_REFUSED : String = "The ACP connect must bind one enabled profile that serves its model in the home workspace"
+
+// Whether a new chat's error is one only the connect's account could put right (the policy lets no account of this
+// station run it, an ACP connect binding no one), never a store's or a directory's, nor one that passes (the station's
+// sessions all taken, every circuit open: they say "try again later"): Node's `PermanentSessionError`. A durable-cursor
+// transport (Telegram) acks such a message, so its offset moves on, and tells its thread; any other error is not
+// acked, so the update comes again. `connect_run`'s answers all carry `CONNECT_REFUSED`, so the cause is read after it.
+fn inbound_refused_for_good(error : String) -> Bool {
+  error.starts_with(CONNECT_REFUSED + SCHED_REFUSED) || error.contains(ACP_REFUSED)
+}
 
 // What a refusal says where the chat would be picked an account but for the sessions under way: the station is full
 // for it, not unfit (connect_peer_sched.pion keeps it in the placement as full, so a rule's spillover on capacity
@@ -50,6 +64,35 @@ fn listed_of(profiles : base_codec::Json) -> Array[String] {
   }
 }
 
+// The sessions here given a message (a delivery or a letter not yet delivered) whose turn has not started: all of them,
+// and by profile. A chat admitted a moment ago waits so (its starter's email asked, its files, a login, a hold) before
+// it is under way, and a second chat admitted meanwhile must find its place taken, or both start past the station's
+// cap or an account's. Counted as `deliver_pending_with` would start them: none already under way (counted there),
+// of a runtime it does not run, queued for an account's session, whose input failed, moving here or with a turn held
+// for its account. A table that cannot be read counts none: admission is never held back by it.
+fn connect_pending_starts(db : sql_db::Db, owner : TurnOwner) -> (Int, Map[String, Int]) {
+  let by_prof : Map[String, Int] = Map::new()
+  match station_store::has_any_pending_db(db) { Ok(false) => return (0, by_prof); _ => () }
+  let joins = " d JOIN sessions s ON s.key=d.session AND " + INBOX_SESSION_LIVE + " JOIN threads t ON t.id=d.thread AND COALESCE(t.hidden_by,'')!='manual' JOIN thread_sessions ts ON ts.thread=d.thread AND ts.session=d.session AND ts.left_at IS NULL WHERE d.delivered_at IS NULL"
+  let seen : Map[String, Bool] = Map::new()
+  let mut total = 0
+  for table in ["deliveries", "letter_deliveries"] {
+    let rows = match db.all("SELECT DISTINCT s.key AS key,COALESCE(s.runtime,'') AS runtime,COALESCE(s.profile,'') AS profile FROM " + table + joins, []) { Ok(r) => r; Err(_) => continue }
+    for row in rows {
+      let key = text_column(row, "key")
+      if key == "" || seen.contains(key) { continue }
+      seen.set(key, true)
+      if owner.active.contains(key) || owner.failover.cap_queue.is_queued(key) || owner.failed_input.contains(key) || moving_here(owner, key) || has_suspended_turn(owner, key) { continue }
+      let rt = text_column(row, "runtime")
+      if rt != "claude" && rt != "codex" && !is_acp_runtime(rt) && !is_bridge_wire_runtime(rt) { continue }
+      total += 1
+      let prof = text_column(row, "profile")
+      if prof != "" { by_prof.set(prof, by_prof.get(prof).unwrap_or(0) + 1) }
+    }
+  }
+  (total, by_prof)
+}
+
 // `run` on the account the policy picks for a new chat of workspace `ws` (as it is with none in force), or why the
 // chat is not made here. `bound`: the accounts its connect binds, which a run that keeps to none is kept to.
 // `new_chat`: false for a session already here that takes another run (its tier, model_tiers.pion), which the
@@ -62,10 +105,11 @@ fn connect_account(w : Option[World], db : sql_db::Db, owner : TurnOwner, ws : O
   let among = if listed.length() > 0 { listed } else { bound }
   let cfg = failover_disk_json(w, owner.data + "/config.json")?
   let home = failover_home_ws(w, owner.data)
+  let (pending_total, pending_by_prof) = if new_chat { connect_pending_starts(db, owner) } else { (0, Map::new()) }
   let pick = fn(uncapped : Bool, unopened : Bool) -> Result[station_drivers::Profile, String] {
-    select_profile_with_config(w, db, owner, cfg, home, now_ms, kept.runtime, kept.model, ws, among, [], false, uncapped=uncapped, unopened=unopened)
+    select_profile_with_config(w, db, owner, cfg, home, now_ms, kept.runtime, kept.model, ws, among, [], false, new_chat=new_chat && !kept.pinned, uncapped=uncapped, unopened=unopened, pending_active=if new_chat && !uncapped { Some(pending_by_prof) } else { None })
   }
-  let station_full = if new_chat { station_sessions_full(cfg, owner.active.length()) } else { None }
+  let station_full = if new_chat { station_sessions_full(cfg, owner.active.length() + pending_total) } else { None }
   let why = match station_full {
     Some(full) => full
     None => match pick(false, false) {
@@ -115,13 +159,36 @@ struct ConnectRefusedJob {
   thread_ts : String
   groups : Option[host_connects::GroupBridge]
   hub : Option[HubThread]
+  // Why the chat was refused where that is Node's "Couldn't create session: …" (an ACP connect with no account), else ""
+  // for the station-away words.
+  error : String
+  // A Telegram message's own ack (the worker holds its offset until it is answered): true once the notice went or
+  // Telegram can never take it, false where it failed for now or the job was never run (the update comes again).
+  ack : Option[Channel[Bool]]
+  // The thread's mark of a notice told (`away_key_of`), undone with a false ack so the update's next delivery tells it.
+  away : String
+}
+
+// The job did not run (the station is stopping): its update is not acked and its thread told on the next delivery.
+fn ConnectRefusedJob::refuse(self : ConnectRefusedJob) -> Unit {
+  match self.ack {
+    Some(ch) => {
+      if self.away != "" { away_told_clear(self.away) }
+      let _ = ch.send(false)
+    }
+    None => ()
+  }
 }
 
 fn ConnectRefusedJob::run(self : ConnectRefusedJob, w : World) -> Unit {
   let (here, _) = sched_here(self.data)
   let cloud = disk_json(w, self.data + "/mesh/cloud.json").unwrap_or(base_codec::json_null())
   let words = host_upkeep::config_lang(w, self.data)
-  let notice = "⚠️ " + words.tr("station.connect.stationAway", [("station", local_device_station_name(cloud, here))])
+  let notice = if self.error != "" {
+    "⚠️ " + words.tr("station.slack.sessionFailed", [("error", self.error)])
+  } else {
+    "⚠️ " + words.tr("station.connect.stationAway", [("station", local_device_station_name(cloud, here))])
+  }
   match self.hub {
     Some(hub) => {
       let ask = fn(kind : String, request : base_codec::Json) -> Result[base_codec::Json, String] { hub.plane.connector_ask(hub.stop, self.ws, kind, request) }
@@ -130,7 +197,28 @@ fn ConnectRefusedJob::run(self : ConnectRefusedJob, w : World) -> Unit {
         Err(e) => io_eprintln(w, "connect inbound: a chat refused here could not be told in its Hub thread: " + e)
       }
     }
-    None => post_connect_route_notice(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.channel, self.thread_ts, notice, self.groups)
+    None => {
+      let told = post_connect_route_notice_told(w, self.data, self.home_ws, self.ws, self.connect_id, self.kind, self.channel, self.thread_ts, notice, self.groups)
+      match told {
+        Err(f) => io_eprintln(w, "connect inbound: a chat refused here could not be told in its Telegram thread" + (if f.never { " (it never will: its update is passed)" } else { "" }) + ": " + f.text)
+        Ok(_) => ()
+      }
+      self.told_done(told)
+    }
+  }
+}
+
+// What the notice's end does to its update (a Telegram message's `ack`): acked once it went, or where Telegram can never
+// take it (a dead chat holds none of the bot's other chats back); not acked where it failed for now, its thread's mark
+// undone so the update, which comes again, tells it again.
+fn ConnectRefusedJob::told_done(self : ConnectRefusedJob, told : Result[Unit, RouteNoticeFail]) -> Unit {
+  match self.ack {
+    Some(ch) => {
+      let ok = match told { Ok(_) => true; Err(f) => f.never }
+      if !ok && self.away != "" { away_told_clear(self.away) }
+      let _ = ch.send(ok)
+    }
+    None => ()
   }
 }
 
@@ -162,7 +250,7 @@ fn hub_refused_job(owner : TurnOwner, plane : Option[host_mesh::PlaneInbox], hom
   if !away_told_should_post(away, prop(message, "addressed") is Bool(true)) { return None }
   Some(ConnectRefusedJob::{
     data: owner.data, home_ws: home.unwrap_or(""), ws, connect_id: hub.connect, kind: field(prop(request, "described"), "kind"),
-    channel, thread_ts, groups: None, hub: Some(hub),
+    channel, thread_ts, groups: None, hub: Some(hub), error: "", ack: None, away: "",
   })
 }
 
@@ -180,15 +268,53 @@ fn hub_refused_told(owner : TurnOwner, plane : Option[host_mesh::PlaneInbox], ho
 
 // Tells the thread of `ev` that its chat was not begun here (`error`: connects_live.pion's, of a refused new chat).
 fn connect_refused_told(owner : TurnOwner, home : Option[String], ev : host_connects::ConnectInboundEvent, error : String) -> Unit {
-  if !error.starts_with(CONNECT_REFUSED) || (ev.kind != "slack" && ev.kind != "feishu" && ev.kind != "group") { return }
+  connect_refused_told_ack(owner, home, ev, error, None)
+}
+
+// The same, for a message whose update waits for it (`ack`, a Telegram message's): the update is acked only once its
+// notice went, as Node acks only after its post (hub.ts `PermanentSessionError`); one Telegram can never take is passed.
+// Acked at once where nothing is to be told, or its thread was told before and that notice went. The pool not taking the
+// job undoes the thread's mark and does not ack, so the update comes again and is told on that delivery.
+fn connect_refused_told_ack(owner : TurnOwner, home : Option[String], ev : host_connects::ConnectInboundEvent, error : String, ack : Option[Channel[Bool]]) -> Unit {
+  let said = fn(ok : Bool) -> Unit { match ack { Some(ch) => { let _ = ch.send(ok) }; None => () } }
+  // (a Telegram connect's ACP refusal is said as Node says a `PermanentSessionError`; the others by the station away)
+  let acp = ev.kind == "telegram" && error.contains(ACP_REFUSED)
+  if (!error.starts_with(CONNECT_REFUSED) && !acp) || (ev.kind != "slack" && ev.kind != "feishu" && ev.kind != "group" && ev.kind != "telegram") { return said(true) }
   let home_ws = home.unwrap_or("")
   let ws = if ev.workspace != "" { ev.workspace } else { home_ws }
-  if !away_told_should_post(away_key_of(ws, ev.connect_id, ev.channel, ev.thread_ts), ev.is_mention) { return }
+  let away = away_key_of(ws, ev.connect_id, ev.channel, ev.thread_ts)
+  if !away_told_should_post(away, ev.is_mention) { return said(true) }
   let job = ConnectRefusedJob::{
     data: owner.data, home_ws, ws, connect_id: ev.connect_id, kind: ev.kind,
-    channel: ev.channel, thread_ts: ev.thread_ts, groups: Some(owner.group_bridge), hub: None,
+    channel: ev.channel, thread_ts: ev.thread_ts, groups: Some(owner.group_bridge), hub: None, error: if acp { ACP_REFUSED } else { "" },
+    ack, away,
   }
-  match owner.cmft.pool { Some(pool) => { let _ = pool.submit(Job::ConnectRefused(job)) }; None => () }
+  let given = match owner.cmft.pool { Some(pool) => pool.submit(Job::ConnectRefused(job)); None => false }
+  if !given {
+    away_told_clear(away)
+    said(false)
+  }
+}
+
+// A refused new chat no station places again, settled: a Telegram message refused for good is told and acked once its
+// notice went; a Telegram message refused for now is acked false and nothing is said of it, so its update comes again;
+// any other kind's thread is told by the station away. `error`: the refusal, `ev.ack`: its update's.
+fn connect_refused_settled(owner : TurnOwner, home : Option[String], ev : host_connects::ConnectInboundEvent, error : String) -> Unit {
+  if ev.kind == "telegram" && inbound_refused_for_good(error) {
+    connect_refused_told_ack(owner, home, ev, error, ev.ack)
+    return
+  }
+  match ev.ack { Some(ch) => { let _ = ch.send(false) }; None => () }
+  if ev.kind != "telegram" { connect_refused_told(owner, home, ev, error) }
+}
+
+// A new chat the scheduling policy placed here that this station refused (`why`), as its settlement takes it: placed
+// again (`again`: a fresh placement, which holds the thread's turn and acks the update once it is handled, false on a
+// forward that failed), or settled here as `connect_refused_settled` says. True: placed again.
+fn connect_route_refused(owner : TurnOwner, home : Option[String], ev : host_connects::ConnectInboundEvent, why : String, again : (String) -> Bool) -> Bool {
+  if again(why) { return true }
+  connect_refused_settled(owner, home, ev, why)
+  false
 }
 
 // A group connect's new chat as its connect binds it (`bind`: config.json's, null for none), with the runtime and
@@ -207,6 +333,13 @@ fn group_run(bind : base_codec::Json, runtime : String, profile : String, model 
 // `group_run` as it is.
 fn group_account(w : Option[World], db : sql_db::Db, owner : TurnOwner, cfg : base_codec::Json, connect_id : String, ws : Option[String], runtime : String, profile : String, model : Option[String], now_ms : Int64) -> Result[InboundRun, String] {
   let bind = local_connect_bind(cfg, connect_id).unwrap_or(base_codec::json_null())
+  if runtime == "acp" {
+    let chosen = match local_bind_pick(w,db,owner,cfg,ws,failover_home_ws(w,owner.data),bind,"acp") {
+      Some(r) if r.runtime == "acp" => r
+      _ => return Err(ACP_REFUSED)
+    }
+    return connect_account(w,db,owner,ws,chosen,now_ms,bound=[chosen.profile])
+  }
   connect_account(w, db, owner, ws, group_run(bind, runtime, profile, model), now_ms, bound=bound_of(bind))
 }
 
@@ -221,12 +354,15 @@ fn group_refused_told(owner : TurnOwner, home : Option[String], gl : GroupLocalI
   let (channel, thread_ts) = host_connects::group_thread_of(gl.space, gl.topic)
   let home_ws = home.unwrap_or("")
   let ws = if gl.cws != "" { gl.cws } else { home_ws }
-  if !error.starts_with(CONNECT_REFUSED) || !away_told_should_post(away_key_of(ws, gl.connect_id, channel, thread_ts), gl.addressed) { return }
+  let away = away_key_of(ws, gl.connect_id, channel, thread_ts)
+  if !error.starts_with(CONNECT_REFUSED) || !away_told_should_post(away, gl.addressed) { return }
   let job = ConnectRefusedJob::{
     data: owner.data, home_ws, ws, connect_id: gl.connect_id, kind: "group",
-    channel, thread_ts, groups: Some(owner.group_bridge), hub: None,
+    channel, thread_ts, groups: Some(owner.group_bridge), hub: None, error: "", ack: None, away,
   }
-  match owner.cmft.pool { Some(pool) => { let _ = pool.submit(Job::ConnectRefused(job)) }; None => () }
+  // (a job the pool could not take undoes its thread's mark, so the thread is told on its next message)
+  let given = match owner.cmft.pool { Some(pool) => pool.submit(Job::ConnectRefused(job)); None => false }
+  if !given { away_told_clear(away) }
 }
 
 // `connect_bound` for a message of this station's own connect: an automatic run keeps to its tier's accounts, not the

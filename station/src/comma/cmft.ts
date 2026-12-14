@@ -5,6 +5,7 @@
 // validation, in-place Bearer token refresh, global server shadowing, and `_meta.source_message_ids`
 // provenance), inject persisted `system_instructions`, and emit `cmft.usage` / `cmft.draft`
 // JSON-RPC notifications over the owning Comma `/v1/connect` socket.
+import { CMFT_REGISTER, CMFT_RETENTION } from "../store/cmft-retention.ts";
 import { createHash } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -17,7 +18,7 @@ import {
   parseProviderMessageHeader,
   sanitizeCmftSenderLabel,
   stripLeadingSystemReminders,
-} from "../../../client/core-ts/src/cmft-display.ts";
+} from "../../../shared/cmft-display.ts";
 import { latest as latestNote } from "../agents/migrations.ts";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
@@ -37,6 +38,9 @@ import {
   type RemoteMcpServerConfig,
   checkServerName,
   exportedToolNames,
+  localToolNames,
+  mountDisplayName,
+  piMountName,
 } from "../tools/managed-mcp-config.ts";
 import { HOST_CHAT_TOOL_SET, type SessionToolsSnapshot, type Tool, type ToolReply } from "../tools/mcp.ts";
 
@@ -764,12 +768,32 @@ export function buildCmftDraftPayload(d: CmftDraftUpdate): Record<string, unknow
   };
 }
 
-/// Whether runtime tool `tool` (`mcp__stillfail__cft__reply`, `stillfail.cft__reply`, `cft__reply`) is one of the
-/// session's own MCP servers' (`exportedToolNames`: `<server>__<tool>`).
+/// Whether runtime tool `tool` (`mcp__stillfail__cft__reply`, `mcp__sf-cft__reply`, Pi's `mcp__sf_cft__reply`,
+/// `stillfail.cft__reply`, `cft__reply`) is one of the session's own MCP servers' (`exportedToolNames`:
+/// `<server>__<tool>` or split `sf-<server>`).
 export function isSessionServerTool(tool: string, servers: Iterable<string>): boolean {
+  // (a Pi mount's tool, `mcp__sf_<…>` or `mcp__sfx_<…>`: its mount segment alone, exactly `piMountName` of the server
+  // or of its shortened display, so a server named `sf_cft` is never another's `mcp__sf_cft__…`)
+  const pi = tool.startsWith("mcp__sf_") || tool.startsWith("mcp__sfx_");
+  const end = pi ? tool.indexOf("__", 5) : -1;
+  if (pi && end < 0) return false;
+  const mount = pi ? tool.slice(5, end) : "";
   for (const server of servers) {
+    if (pi) {
+      if (mount === piMountName(server) || mount === piMountName(mountDisplayName(server))) return true;
+      continue;
+    }
     const exported = `${server}__`;
-    if (tool.startsWith(exported) || tool.includes(`__${exported}`) || tool.includes(`.${exported}`)) return true;
+    if (
+      tool.startsWith(exported) ||
+      tool.includes(`__${exported}`) ||
+      tool.includes(`__sf-${exported}`) ||
+      // (its Claude mount's name, `sf-<display>`, a long name's display shortened)
+      tool.includes(`__sf-${mountDisplayName(server)}__`) ||
+      tool.includes(`.${exported}`)
+    ) {
+      return true;
+    }
   }
   return false;
 }
@@ -1302,10 +1326,16 @@ export class CmftConnectRuntime {
     return snapshot;
   }
 
+  /// The station's own tools a session is withheld, at once and with no session server's handshake waited on (what
+  /// `/mcp/core` reads): `HOST_CHAT_TOOLS` for a host-isolated one.
+  withheldFor(sessionKey: string): ReadonlySet<string> | undefined {
+    return this.hostIsolated(sessionKey) ? HOST_CHAT_TOOL_SET : undefined;
+  }
+
   /// Per-session isolated MCP tools (synchronous in-memory snapshot); a host-isolated session's withholds
   /// `HOST_CHAT_TOOLS`.
   sessionToolsFor(sessionKey: string): SessionToolsSnapshot {
-    const withheld = this.hostIsolated(sessionKey) ? HOST_CHAT_TOOL_SET : undefined;
+    const withheld = this.withheldFor(sessionKey);
     const servers = this.sessionServers.get(sessionKey);
     if (!servers || servers.size === 0) return withheld === undefined ? { tools: [] } : { tools: [], withheld };
     const shadowedServers = new Set<string>();
@@ -1313,16 +1343,19 @@ export class CmftConnectRuntime {
     for (const [srvName, entry] of servers) {
       shadowedServers.add(srvName);
       if (!entry.client || entry.tools.length === 0) continue;
-      const exported = exportedToolNames(
-        srvName,
-        entry.tools.map((t) => t.name),
-      );
+      const rawToolNames = entry.tools.map((t) => t.name);
+      const exported = exportedToolNames(srvName, rawToolNames);
+      // (named for its mount, `sf-<display>`: a long server name's display is shortened, mcp.ts `externalServersFor`)
+      const localNames = localToolNames(mountDisplayName(srvName), rawToolNames);
       for (const upstream of entry.tools) {
         const expName = exported.get(upstream.name);
-        if (!expName || expName.length > MAX_TOOL_NAME_LEN) continue;
+        const localName = localNames.get(upstream.name);
+        if (!expName || !localName || expName.length > MAX_TOOL_NAME_LEN) continue;
         const origName = upstream.name;
         tools.push({
           name: expName,
+          mcpServer: srvName,
+          mcpTool: localName,
           description: upstream.description ? `[${srvName}] ${upstream.description}` : `[${srvName}] ${origName}`,
           inputSchema: upstream.inputSchema,
           outward: true,
@@ -1597,7 +1630,7 @@ export class CmftConnectRuntime {
     for (const p of enabled) {
       if (!serves(p, model)) continue;
       const rt = p.runtimes[0];
-      if (rt !== undefined) return rt;
+      if (rt !== undefined && rt !== "acp") return rt;
     }
     return preferredRuntime;
   }
@@ -1619,7 +1652,7 @@ export class CmftConnectRuntime {
     const enabled = config.profiles.filter(
       (p) => p.enabled !== false && allowedIn(p, targetWs, home),
     );
-    const pickFrom = (pool: typeof enabled, model: string | null) => {
+    const pickFrom = (pool: typeof enabled, model: string | null, runtime: NonNullable<ReturnType<typeof runtimeNamed>>) => {
       const boundFits =
         boundProfileIds !== null && boundProfileIds.length > 0
           ? pool.filter((p) => boundProfileIds.includes(p.id))
@@ -1627,7 +1660,7 @@ export class CmftConnectRuntime {
       const picked =
         boundFits.length === 1
           ? boundFits[0]!
-          : this.deps.hub.accounts.pick(boundFits.length > 0 ? boundFits : pool, model, false);
+          : this.deps.hub.accounts.pick(boundFits.length > 0 ? boundFits : pool, model, false, { newChat: runtime });
       // The session keeps the whole pool it is bound to, not the part running now, so one back later is rotated onto;
       // it is pinned only to a pool of one it is on (Pion keeps `sessions.profiles` the same).
       const bound = boundProfileIds !== null && boundProfileIds.length > 0 ? [...boundProfileIds] : null;
@@ -1638,23 +1671,29 @@ export class CmftConnectRuntime {
       };
     };
     const wantedRt = wantRuntime !== "" ? runtimeNamed(wantRuntime) : null;
+    if (wantedRt === "acp") {
+      const id = boundProfileIds?.length === 1 ? boundProfileIds[0] : undefined;
+      const profile = enabled.find((p) => p.id === id && p.runtime === "acp" && serves(p, wantModel));
+      if (profile === undefined) throw new Error("The ACP connect must bind one enabled profile that serves its model in the home workspace");
+      return { runtime: wantedRt, profileId: profile.id, model: wantModel, profilePinned: true, profiles: [profile.id] };
+    }
     if (wantedRt !== null) {
       const fitsModel = enabled.filter((p) => p.runtimes.includes(wantedRt) && serves(p, wantModel));
       if (fitsModel.length > 0) {
-        const chosen = pickFrom(fitsModel, wantModel);
+        const chosen = pickFrom(fitsModel, wantModel, wantedRt);
         return { runtime: wantedRt, model: wantModel, ...chosen };
       }
       const fitsRt = enabled.filter((p) => p.runtimes.includes(wantedRt));
       if (fitsRt.length > 0) {
-        const chosen = pickFrom(fitsRt, null);
+        const chosen = pickFrom(fitsRt, null, wantedRt);
         return { runtime: wantedRt, model: null, ...chosen };
       }
     }
     for (const p of enabled) {
       const rt = p.runtimes[0];
-      if (rt !== undefined) {
+      if (rt !== undefined && rt !== "acp") {
         const fits = enabled.filter((cand) => cand.runtimes.includes(rt));
-        const chosen = pickFrom(fits, null);
+        const chosen = pickFrom(fits, null, rt);
         return { runtime: rt, model: null, ...chosen };
       }
     }
@@ -2111,6 +2150,10 @@ export class CmftConnectRuntime {
           lastActiveAt: now,
           ws: targetWs !== "" ? targetWs : null,
           toldNotes: latestNote({ projectsOn: this.deps.hub.projectsOn() }),
+        }, () => {
+          if (!worker || msg.outboundMode !== "mcp_only" || msg.attachments.length !== 0) return;
+          db.exec(CMFT_RETENTION);
+          db.prepare(CMFT_REGISTER).run(chatKey, msg.id, JSON.stringify(msg.metadata), msg.threadKey);
         });
       }
       const homeThread = this.deps.store.openThreadOf(STILLFAIL_SURFACE, "CHAT", chatKey, title, author, chatKey);

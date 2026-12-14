@@ -1,0 +1,196 @@
+// A replacement link can use the same account, authorization and even transport epoch as its predecessor.
+import "base_codec"
+import "effect"
+import "present"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "views"
+
+fn usage_link_body(core : ClientCore, st : String) -> String {
+  match store::get_station_doc(core.db, st, kind="usage") {
+    sql::SqlResult::Ok(Some(row)) => row.json
+    _ => ""
+  }
+}
+
+fn usage_link_swap(secondary : Bool, resumed : Bool, late_status : Int) -> Unit {
+  let rt = effect::Runtime::new()
+  rt.advance(1793640600)
+  let old = CarryStation::new()
+  let fresh = CarryStation::new()
+  let core = bp_core(rt, if secondary { CarryStation::new() } else { old })
+  let st = if secondary { OPS_WS + "/st2" } else { OPS_WS + "/st1" }
+  if secondary {
+    core.register_station_transport(st, old.transport(), workspace=OPS_WS)
+  }
+  let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + OPS_WS + "\",\"days\":7}}")
+  let _ = rt.run_ready()
+  let prior = bp_usage_requests(old)
+  bp_must(prior.length() == 1 && core.has_current_usage_http_inflight(st), "first usage GET held")
+  let before = core.usage_slot(st).inflight_link_id
+  let auth = core.station_gen(st)
+  if secondary {
+    core.unregister_station_transport(st)
+    let slot = core.usage_slot(st)
+    bp_must(slot.inflight_req_id == 0L && !slot.current && !core.station_usage_http_inflight.contains(st), "detach revoked usage")
+  }
+  core.register_station_transport(st, fresh.transport(), workspace=OPS_WS)
+  let after = match core.station_link_id(st) {
+    Some(id) => id
+    None => panic("missing replacement link")
+  }
+  bp_must(core.station_gen(st) == auth, "same authorization")
+  if secondary {
+    bp_must(before.1 == 1L && after.1 == 1L && before.0 != after.0, "new scheduler reused transport epoch")
+  } else {
+    bp_must(before.0 == after.0 && before.1 != after.1, "same scheduler changed transport")
+  }
+  core.station_stream_opened(st, resumed=resumed)
+  let _ = rt.run_ready()
+  let reads = bp_usage_requests(fresh)
+  bp_must(reads.length() == 1 && core.has_current_usage_http_inflight(st), "replacement GET before old answer")
+  fresh.answer(reads[0], 200, "{\"rows\":[],\"source\":\"fresh\"}")
+  let _ = rt.run_ready()
+  let kept = usage_link_body(core, st)
+  bp_must(kept.contains("fresh"), "replacement answer persisted")
+  if late_status != 0 {
+    old.answer(prior[0], late_status, "{\"rows\":[],\"source\":\"obsolete\"}")
+    let _ = rt.run_ready()
+    bp_must(usage_link_body(core, st) == kept && core.usage_error_now(st).is_none(), "late reply changed usage or error")
+  }
+  core.station_stream_opened(st, resumed=true)
+  let _ = rt.run_ready()
+  bp_must(bp_usage_requests(fresh).length() == 1 && bp_usage_requests(old).length() == 1, "healthy resume sends no GET")
+}
+
+test "usage on a replacement transport ignores a missing answer and late 200 or 404 replies" {
+  for resumed in [false, true] {
+    for status in [0, 200, 404] {
+      usage_link_swap(false, resumed, status)
+    }
+  }
+}
+
+test "usage on a registered secondary station ignores the previous scheduler at the same transport epoch" {
+  for resumed in [false, true] {
+    for status in [0, 200, 404] {
+      usage_link_swap(true, resumed, status)
+    }
+  }
+}
+
+test "usage from an obsolete transport before stream open cannot change the held document" {
+  for status in [200, 404] {
+    let rt = effect::Runtime::new()
+    let old = CarryStation::new()
+    let fresh = CarryStation::new()
+    let core = bp_core(rt, old)
+    let st = OPS_WS + "/st1"
+    let _ = store::upsert_station_doc(core.db, st, "usage", "{\"rows\":[],\"source\":\"kept\"}", confirmed=Some(rt.now()))
+    let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + OPS_WS + "\",\"days\":7}}")
+    let _ = rt.run_ready()
+    let prior = bp_usage_requests(old)
+    bp_must(prior.length() == 1 && usage_link_body(core, st).contains("kept"), "old GET with a held document")
+    core.register_station_transport(st, fresh.transport(), workspace=OPS_WS)
+    old.answer(prior[0], status, "{\"rows\":[],\"source\":\"obsolete\"}")
+    let _ = rt.run_ready()
+    bp_must(usage_link_body(core, st).contains("kept") && core.usage_error_now(st).is_none(), "old reply rejected before stream open")
+    bp_must(bp_usage_requests(fresh).length() == 1, "stale reply starts a replacement read")
+  }
+}
+
+test "usage resume covers yesterday even when today's event followed the old incremental GET" {
+  for late in [false, true] {
+    let now = 1796990400000L
+    let rt = effect::Runtime::new_at(None, now)
+    let sh = sqlite_shell::SqliteShell::new(rt)
+    let h = match store::open_account_db(sh.sh, "usage-resume") {
+      sql::SqlResult::Ok(h) => h
+      sql::SqlResult::Err(e) => panic(e.message)
+    }
+    let old = ChStation::new()
+    let fresh = ChStation::new()
+    let st = OPS_WS + "/st1"
+    let core = ClientCore::new(OPS_WS, st, rt, h.db, old.transport(), fn() -> Unit {})
+    let _ = core.set_db_account_sub("u-alice")
+    core.set_choose_host(fn(_a : String) -> Bool { true }, fn() -> Int64 { now })
+    let _ = store::upsert_workspace(core.db, OPS_WS, "{\"id\":\"" + OPS_WS + "\",\"stations\":[{\"id\":\"st1\",\"name\":\"A\",\"online\":true}]}")
+    let _ = store::upsert_station_doc(core.db, st, "overview", "{\"id\":\"st1\",\"name\":\"A\",\"online\":true,\"profiles\":[]}", confirmed=Some(now))
+    let (_, today) = usage_day_of(now, core.utc_offset_min)
+    let (day, yesterday) = usage_day_of(now - USAGE_DAY_MS, core.utc_offset_min)
+    let from_ms = today - 59L * USAGE_DAY_MS
+    // (a part says the `from` it was asked: one that says another is not stitched)
+    let doc = fn(cost : Double, at : Int64) -> String {
+      let whole = present::cj_with(umc_usage_doc(day, cost, 1), "from", base_codec::json_int64(at))
+      base_codec::json_stringify(present::cj_with(whole, "history", base_codec::json_obj([("days", base_codec::json_arr([]))])))
+    }
+    let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + OPS_WS + "\",\"days\":7}}")
+    let _ = rt.run_ready()
+    let (full, _) = fc_held(old, "GET", "/usage?")
+    bp_must(full.starts_with("/usage?from=" + from_ms.to_string() + "&") && full.contains("&history=1"), "60-day baseline")
+    sa_answer(old, "GET", full, 200, [("etag", "\"baseline\"")], doc(1.0, from_ms).to_bytes())
+    let _ = rt.run_ready()
+    core.usage_event_told(st, base_codec::json_obj([("from", base_codec::json_int64(yesterday))]))
+    let _ = rt.run_ready()
+    let (part, _) = fc_held(old, "GET", "/usage?")
+    bp_must(part.starts_with("/usage?from=" + yesterday.to_string() + "&"), "old GET consumed yesterday")
+    core.usage_event_told(st, base_codec::json_obj([("from", base_codec::json_int64(today))]))
+    bp_must(core.usage_slot(st).from_state == today, "today waits behind yesterday")
+    core.register_station_transport(st, fresh.transport(), workspace=OPS_WS)
+    core.station_stream_opened(st, resumed=true)
+    let _ = rt.run_ready()
+    // (the event's day its lost part was asked for is still pending: the replacement reads from it, never from today)
+    let (again, _) = fc_held(fresh, "GET", "/usage?")
+    bp_must(fc_count(fresh, "GET", "/usage?") == 1 && again.starts_with("/usage?from=" + yesterday.to_string() + "&"), "replacement covers yesterday: " + again)
+    fresh.answer("GET", again, 200, doc(3.0, yesterday))
+    let _ = rt.run_ready()
+    let saved = usage_link_body(core, st)
+    let rows = match base_codec::json_parse(saved) {
+      base_codec::JsonParseResult::Ok(j) => present::cj_arr(j, "rows")
+      _ => panic("missing persisted usage")
+    }
+    bp_must(rows.length() == 1 && present::cj_string(rows[0], "day") == Some(day) && present::cj_num(rows[0], "cost") == Some(3.0), "yesterday's new cost persisted")
+    if late {
+      old.answer("GET", part, 200, doc(1.0, yesterday))
+      let _ = rt.run_ready()
+    }
+    core.station_stream_opened(st, resumed=true)
+    let _ = rt.run_ready()
+    bp_must(usage_link_body(core, st) == saved && fc_count(fresh, "GET", "/usage?") == 1 && fc_count(old, "GET", "/usage?") == 2, "late answer and healthy resume leave usage alone")
+    core.db.close()
+  }
+}
+
+test "usage before stream open keeps a saved workload waiting for the replacement GET" {
+  for status in [200, 404] {
+    let rt = effect::Runtime::new()
+    rt.advance(1800000000)
+    let sim = SimAccountDb::new(rt)
+    let old = ChStation::new()
+    let fresh = ChStation::new()
+    let core = ch_core(rt, old, backing=Some(sim))
+    let st = ch_st("st1")
+    let win = views::workload_window(7, None, rt.now(), core.utc_offset_min, offset_at=core.utc_offset_at)
+    let kind = memory_doc_kind(workload_mem_key_cc(win.from_ms, win.to_ms, win.step_ms))
+    let snap = uwp_workload_json(win.from_ms, win.to_ms, win.step_ms, 1000)
+    let _ = store::upsert_station_doc(core.db, st, kind, snap, confirmed=Some(rt.now() - 60000L))
+    core.live = true
+    let _ = core.handle_wire("{\"id\":1,\"subscribe\":{\"topic\":\"usage\",\"scope\":\"" + CH_WS + "\",\"days\":7}}")
+    let _ = rt.run_ready()
+    let _ = core.handle_wire("{\"id\":2,\"subscribe\":{\"topic\":\"usageWorkload\",\"scope\":\"" + CH_WS + "\",\"days\":7}}")
+    let _ = rt.run_ready()
+    bp_must(fc_count(old, "GET", "/usage?") == 1 && fc_count(old, "GET", "/usage/workload?") == 0, "saved curve waits")
+    core.register_station_transport(st, fresh.transport(), workspace=CH_WS)
+    fc_answer(old, "GET", "/usage?", status, "{\"rows\":[]}")
+    let _ = rt.run_ready()
+    bp_must(fc_count(fresh, "GET", "/usage?") == 1 && fc_count(fresh, "GET", "/usage/workload?") == 0, "only replacement usage before its reply")
+    fc_answer(fresh, "GET", "/usage?", 200, "{\"rows\":[]}")
+    let _ = rt.run_ready()
+    // (its windows go in the turn after the answer's: a follow-up it asks keeps them waiting)
+    rt.advance(1)
+    let _ = rt.run_ready()
+    bp_must(fc_count(fresh, "GET", "/usage/workload?") == 1, "replacement releases the curve once")
+    sim.dispose()
+  }
+}

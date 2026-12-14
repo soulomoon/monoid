@@ -5,7 +5,229 @@
 // next stream going on from it (`since=`). When a stream opens with `stillfail-resumed: 1` (and no reading is open or
 // owed), the core skips re-reading the station's lists afresh and preserves the cursor.
 
+import "effect"
+import "sql"
 import "store"
+
+// data.ts HEARD_FLUSH_MS. A shorter account deadline takes precedence.
+let HEARD_FLUSH_MS : Int = 5000
+// A station's mirror writes share one commit at most this late: as `TRANSCRIPT_FLUSH_MS`, under `HEARD_FLUSH_MS` and the
+// shell's `DB_WAIT`. A local outbox entry reconciled, `Burst::in_tx`, a stop and the app hidden commit at once.
+let MIRROR_FLUSH_MS : Int = 2000
+
+struct MirrorSoon {
+  mut commit_timer : Option[(() -> Unit) -> (() -> Unit)]
+  mut flush_ms : Int
+  mut soon_commits : Int64
+  mut soon_losses : Int64
+  mut pending_commit : Bool
+  mut should_flush_soon : () -> Bool
+  mut on_stream_sql_fail : Option[() -> Unit]
+}
+
+fn MirrorSoon::new(db : sql::Sql) -> MirrorSoon {
+  MirrorSoon::{
+    commit_timer: None,
+    flush_ms: MIRROR_FLUSH_MS,
+    soon_commits: db.soon_commit_count(),
+    soon_losses: db.soon_rollback_count(),
+    pending_commit: false,
+    should_flush_soon: fn() -> Bool { false },
+    on_stream_sql_fail: None,
+  }
+}
+
+pub fn mirror_commit_timer(rt : effect::Runtime) -> ((() -> Unit) -> (() -> Unit)) {
+  fn(mark_due : () -> Unit) -> (() -> Unit) {
+    let timer = rt.fork_quiet_named("mirror:commit", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: coalesce station mirror bursts into one deferred SQLite commit
+      effect::sleep_k(MIRROR_FLUSH_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex { effect::Exit::Succeeded(_) => mark_due(); _ => () }
+        k(ex)
+      })
+    })
+    fn() -> Unit { timer.interrupt() }
+  }
+}
+
+pub fn StationEvents::set_mirror_commit_timer(
+  self : StationEvents,
+  timer : (() -> Unit) -> (() -> Unit),
+  flush_ms : Int = MIRROR_FLUSH_MS,
+) -> Unit {
+  self.mirror.commit_timer = Some(timer)
+  self.mirror.flush_ms = flush_ms
+}
+
+pub fn StationEvents::clear_mirror_commit_timer(self : StationEvents) -> Unit {
+  self.mirror.commit_timer = None
+}
+
+pub fn StationEvents::set_should_flush_soon(self : StationEvents, cb : () -> Bool) -> Unit {
+  self.mirror.should_flush_soon = cb
+}
+
+fn StationEvents::mirror_sync_soon_losses(self : StationEvents) -> Unit {
+  if !self.mirror.pending_commit {
+    return
+  }
+  if self.db.soon_commit_count() != self.mirror.soon_commits {
+    self.mirror.pending_commit = false
+    self.mirror.soon_commits = self.db.soon_commit_count()
+    self.mirror.soon_losses = self.db.soon_rollback_count()
+    return
+  }
+  if self.db.soon_rollback_count() != self.mirror.soon_losses {
+    self.mirror.pending_commit = false
+    self.mirror.soon_losses = self.db.soon_rollback_count()
+    self.clear_overview_baselines(clear_disk=false)
+    self.rd.prepared = None
+    self.rd.kept = None
+    self.replay_reset_from_sqlite()
+    (self.on_rows_untracked)(self.station, None)
+  }
+}
+
+fn StationEvents::arm_stream_sql_fail(
+  self : StationEvents,
+  aborted : Array[Bool],
+  my_epoch : Int64,
+  done_sig : effect::Deferred[Bool],
+) -> Unit {
+  self.mirror.on_stream_sql_fail = Some(fn() -> Unit {
+    if !aborted[0] && !self.stopped && self.stream_epoch == my_epoch {
+      self.woke.sql_failed_in_stream = true
+      aborted[0] = true
+      self.cancel_active_stream()
+      let _ = done_sig.succeed(true)
+    }
+  })
+}
+
+fn StationEvents::handle_deferred_commit_loss(self : StationEvents) -> Unit {
+  if !self.mirror.pending_commit || self.db.soon_rollback_count() == self.mirror.soon_losses {
+    return
+  }
+  self.mirror_sync_soon_losses()
+  match self.mirror.on_stream_sql_fail {
+    Some(cb) => cb()
+    None => if self.stream_fiber.is_some() {
+      self.woke.sql_failed_in_stream = true
+      self.cancel_active_stream()
+    }
+  }
+}
+
+fn StationEvents::note_sse_burst_written(self : StationEvents, wrote : Bool) -> Unit {
+  if wrote {
+    if self.mirror.pending_commit {
+      self.heard_soon_losses = self.db.soon_rollback_count()
+      self.heard_pending_commit = true
+    } else {
+      self.heard_pending_commit = false
+    }
+  }
+}
+
+/// `released`: run once a deferred burst's savepoint is released and before its batch may be committed at once
+/// (`should_flush_soon`), so what it holds for that batch's commit goes in it.
+fn StationEvents::mirror_in_tx[T](
+  self : StationEvents,
+  f : (sql::Burst) -> sql::SqlResult[T],
+  released : Option[() -> sql::SqlResult[Unit]] = None,
+) -> sql::SqlResult[T] {
+  self.mirror_sync_soon_losses()
+  let burst = sql::Burst::new(self.db)
+  match self.mirror.commit_timer {
+    None => burst.in_tx(f)
+    Some(timer) => {
+      let deadline = Some(self.db.shell.rt.now() + self.mirror.flush_ms.to_int64())
+      match burst.in_soon_tx(timer, f, deadline_ms=deadline) {
+        sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(v) => {
+          match released {
+            Some(cb) => match cb() {
+              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+              sql::SqlResult::Ok(_) => ()
+            }
+            None => ()
+          }
+          if burst.committed() > 0 {
+            self.mirror.soon_commits = self.db.soon_commit_count()
+            self.mirror.soon_losses = self.db.soon_rollback_count()
+            self.mirror.pending_commit = true
+            if (self.mirror.should_flush_soon)() {
+              match self.db.flush_soon() {
+                sql::SqlResult::Err(e) => {
+                  self.mirror_sync_soon_losses()
+                  return sql::SqlResult::Err(e)
+                }
+                sql::SqlResult::Ok(_) => self.mirror.pending_commit = false
+              }
+            }
+          }
+          sql::SqlResult::Ok(v)
+        }
+      }
+    }
+  }
+}
+
+/// Where the device is, as a deferred burst moved it: written into the account's batch with the burst's writes, but
+/// held for that batch's commit (`store::heard_stage_in_soon`) once the burst's savepoint is released, never written
+/// by each burst. A burst nested in another's savepoint writes it in that one.
+struct HeardStaged {
+  nested : Bool
+  mut id : Option[String]
+}
+
+fn HeardStaged::new(db : sql::Sql) -> HeardStaged {
+  HeardStaged::{ nested: db.in_savepoint(), id: None }
+}
+
+/// The position a burst writes down with what its events changed: held (`staged`) where it can be, else written in
+/// the burst.
+fn StationEvents::heard_keep_in_burst(self : StationEvents, b : sql::Burst, staged : HeardStaged, id : String) -> sql::SqlResult[Unit] {
+  if self.mirror.commit_timer.is_some() && !staged.nested && b.is_open() && self.db.has_soon_open() && store::heard_can_hold_after_burst(self.db) {
+    staged.id = Some(id)
+    return sql::SqlResult::Ok(())
+  }
+  store::heard_put_in_burst(b, self.workspace, self.heard_address(), id)
+}
+
+/// What `mirror_in_tx` runs once the burst's savepoint is released: the position it held, held for the batch.
+fn StationEvents::heard_released(self : StationEvents, staged : HeardStaged) -> () -> sql::SqlResult[Unit] {
+  fn() -> sql::SqlResult[Unit] {
+    match staged.id {
+      Some(id) => store::heard_stage_in_soon(self.db, self.workspace, self.heard_address(), id)
+      None => sql::SqlResult::Ok(())
+    }
+  }
+}
+
+pub fn heard_commit_timer(rt : effect::Runtime) -> ((() -> Unit) -> (() -> Unit)) {
+  fn(mark_due : () -> Unit) -> (() -> Unit) {
+    let timer = rt.fork_quiet_named("heard:commit", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: commit positions from memory-only events together on the owner turn
+      effect::sleep_k(HEARD_FLUSH_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex { effect::Exit::Succeeded(_) => mark_due(); _ => () }
+        k(ex)
+      })
+    })
+    fn() -> Unit { timer.interrupt() }
+  }
+}
+
+pub fn StationEvents::set_heard_commit_timer(self : StationEvents, timer : (() -> Unit) -> (() -> Unit)) -> Unit {
+  self.heard_commit_timer = Some(timer)
+}
+
+fn StationEvents::heard_sync_soon_losses(self : StationEvents) -> Unit {
+  if self.heard_pending_commit && self.db.soon_rollback_count() != self.heard_soon_losses {
+    self.cursor.forget_kept()
+    self.heard_pending_commit = false
+  }
+}
 
 /// The lists a reading afresh reads before where the device is may be written down again: the chats, then the
 /// threads and sessions (`snapshot`'s, of those this core reads as a stream opens).
@@ -51,6 +273,21 @@ pub fn StationEvents::heard_needs_refresh(self : StationEvents) -> Bool {
   self.cursor.busy() || self.cursor.has_owed()
 }
 
+/// Why a stream come back resumed reads the viewer's marks again, as the stream-opened hook decides it
+/// (`cc_station_hooks.pion`): the first of its cursor taken up from a core before (`restored`), no viewer the marks
+/// written down are known for (`no_viewer`), a whole read of them owed (`pending`); none where it reads none.
+pub fn StationEvents::marks_read_cause(self : StationEvents) -> Option[String] {
+  if self.cursor.restored {
+    Some("restored")
+  } else if self.shared_viewer.is_none() {
+    Some("no_viewer")
+  } else if self.marks_pending {
+    Some("pending")
+  } else {
+    None
+  }
+}
+
 /// Take and clear `cursor.restored` when a resumed stream opens (`link.ts` `restored = false`).
 pub fn StationEvents::take_restored(self : StationEvents) -> Bool {
   let was = self.cursor.restored
@@ -69,6 +306,7 @@ pub fn StationEvents::heard_reading(self : StationEvents) -> Int {
     let _ = self.cursor.read()
   }
   self.heard_readings.clear()
+  self.heard_pending_commit = false
   self.cursor.reading()
   self.cursor.restored = false
   let _ = store::heard_forget(self.db, self.workspace, self.heard_address())
@@ -100,6 +338,7 @@ fn StationEvents::heard_shared_snapshot(self : StationEvents, epoch : Int, ok : 
 }
 
 pub fn StationEvents::heard_list_read(self : StationEvents, list : String, epoch : Int, ok : Bool) -> Unit {
+  self.heard_sync_soon_losses()
   match self.heard_readings.get(epoch) {
     Some(left) => if left.get(list).is_some() {
       left.remove(list)
@@ -125,9 +364,24 @@ pub fn StationEvents::heard_list_read(self : StationEvents, list : String, epoch
 
 fn StationEvents::heard_write(self : StationEvents, keep : Option[String]) -> Unit {
   match keep {
-    Some(id) => {
-      let _ = store::heard_put(self.db, self.workspace, self.heard_address(), id)
+    Some(id) => match self.heard_store(id) {
+      sql::SqlResult::Err(_) => self.cursor.forget_kept()
+      sql::SqlResult::Ok(_) => ()
     }
     None => ()
+  }
+}
+
+fn StationEvents::heard_store(self : StationEvents, id : String) -> sql::SqlResult[Unit] {
+  match self.heard_commit_timer {
+    None => store::heard_put(self.db, self.workspace, self.heard_address(), id)
+    Some(timer) => match store::heard_put_soon(self.db, self.workspace, self.heard_address(), id, timer, deadline_ms=Some(self.db.shell.rt.now() + HEARD_FLUSH_MS.to_int64())) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => {
+        self.heard_soon_losses = self.db.soon_rollback_count()
+        self.heard_pending_commit = true
+        sql::SqlResult::Ok(())
+      }
+    }
   }
 }

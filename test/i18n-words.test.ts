@@ -225,6 +225,7 @@ test("each target reads its own files to its own list: --init, an empty list, --
     mkdirSync(join(dir, "scripts"));
     write("station/src/s.ts", 'export const s = "乙";\n');
     write("client/core-ts/src/c.ts", 'export const c = "甲";\nexport const d = "丙";\n');
+    write("shared/sh.ts", 'export const sh = "己";\n');
     write("web/src/ok.tsx", 'export const ok = <b title={t("k")}>{t("words")}</b>;\n// non-ui: input matcher\nexport const m = /[，；]/;\n');
     // (built code, a test and a declaration are not read)
     write("web/src/core/iroh-pkg/built.js", 'export const built = "构建";\n');
@@ -238,11 +239,13 @@ test("each target reads its own files to its own list: --init, an empty list, --
     assert.equal(run(["--all", "--init"], dir).code, 1);
     assert.equal(run(["--target", "station", "--init"], dir).code, 0);
     assert.equal(run(["--target", "core", "--init"], dir).code, 0);
+    assert.equal(run(["--target", "shared", "--init"], dir).code, 0);
     assert.equal(run(["--target", "web", "--init"], dir).code, 0);
     assert.equal(run(["--target", "web", "--init"], dir).code, 1, "the list is there: it only falls");
     assert.equal(run(["--target", "pion-core", "--init"], dir).code, 0);
     assert.equal(run(["--target", "pion-station", "--init"], dir).code, 0);
     assert.deepEqual(listOf(read("scripts/core-words.allow")), ['client/core-ts/src/c.ts: "丙"', 'client/core-ts/src/c.ts: "甲"']);
+    assert.deepEqual(listOf(read("scripts/shared-words.allow")), ['shared/sh.ts: "己"']);
     assert.deepEqual(listOf(read("scripts/station-words.allow")), ['station/src/s.ts: "乙"']);
     // An empty list is its header alone: no line after it.
     assert.equal(read("scripts/web-words.allow"), TARGETS.web!.header);

@@ -1,0 +1,554 @@
+// What a station's stream is opened for as pages come and go, and a stream taken over without a gap (`link.ts`
+// `openEvents`, `covers`, `#wants`):
+// - the sessions a stream carries live events of (`spare=1&open=…`) are what it needs at least: one let go of is left on
+//   it, and the few asked last (`OPEN_KEPT`) are asked again with a new one, so going back to a chat just left opens
+//   nothing;
+// - a stream that is to carry more is taken over from one open and heard by a new one opened first (`StreamProbe`): the
+//   one open goes on telling everything until the new one has opened (its head come, or its first bytes), then goes.
+//   The new one was asked `since` the one open's last event as it was asked for (or, with none, joined the station's
+//   stream then), so what the one open told meanwhile it tells again: an event with an `id:` up to the one open's last
+//   as it went (`skip_through`) is not told twice, and none is between the two. One not opened within
+//   `STREAM_IDLE_MS` is let go of, its opening said failed, and tried again later.
+
+import "base_codec"
+import "effect"
+import "store"
+import "wire"
+
+/// The sessions asked for before, beyond those shown, a stream asks again as it opens for one more (`link.ts`
+/// `OPEN_KEPT`). A session at rest is told nothing; one at work, its live events, a few hundred bytes a second.
+pub let OPEN_KEPT : Int = 4
+
+/// The most `open=` a station takes (`station/src/api/routes/events.ts`: `.slice(0, 16)`).
+pub let OPEN_MOST : Int = 16
+
+/// What a stream is opened for kept apart from the stream itself, and a new one opening in its place.
+struct StreamHandoff {
+  // sessions shown, the latest first, at most `OPEN_MOST`
+  recent : Array[String]
+  mut probe : Option[StreamProbe]
+  // a new one that could not open, tried again after a while
+  mut retry : Option[effect::Fiber[Unit]]
+  mut tries : Int
+  // the stream about to open is a stream of its own (`link.ts`: a new `#follow`, `station.connect`), not one opened again
+  mut first : Bool
+  // how the stream before ended, as the next one opened again says it (`link.ts` `previous`): why, how long it lasted
+  mut previous : Option[(String, Int64)]
+  // the last event the one taken over from told: what the new one tells again up to it is not told twice
+  mut skip_through : Option[String]
+  // what the stream opening or open asks for (`events_path` without its `since`): a change back to it is none
+  mut wants_said : String
+  // this try of the stream did its first round (it opened and `on_connected` ran, or it took over from one open, or
+  // it went on from where it was): only then may it be taken over for a change of what it is wanted for; set false as
+  // each try begins (`stream_loop_k`, a quick reopen too, whose outward state stays `Connected`)
+  mut first_done : Bool
+  // where a host takes turns, the stations whose wants changed this turn (`ClientCore`'s, shared): each looked at once
+  // at the end of it (`ClientCore::settle_station_wants`); none: looked at at once
+  mut wants_queue : Option[Array[String]]
+  mut wants_queued : Bool
+}
+
+fn StreamHandoff::new() -> StreamHandoff {
+  StreamHandoff::{
+    recent: [],
+    probe: None,
+    retry: None,
+    tries: 0,
+    first: false,
+    previous: None,
+    skip_through: None,
+    wants_said: "",
+    first_done: false,
+    wants_queue: None,
+    wants_queued: false,
+  }
+}
+
+/// What a stream's path asks for, its `since` left out (it is the last of its query, `events_path`).
+fn wants_of_path(path : String) -> String {
+  let i = path.index_of("&since=")
+  if i >= 0 { path.slice(0, i) } else { path }
+}
+
+/// What a stream opened now would ask for.
+fn StationEvents::wants_now(self : StationEvents) -> String {
+  events_path(self.wants_host, self.wants_open, None, logins=self.wants_logins, logs=self.wants_logs)
+}
+
+/// A new stream opening in the place of one open: what came of it until the stream loop takes it. Each reference it
+/// holds (its fiber, its deadline, the loop it is said to, its span) is let go of as it is taken, fails or is let go of.
+struct StreamProbe {
+  path : String
+  since : Option[String]
+  mut fiber : Option[effect::Fiber[Unit]]
+  mut deadline : Option[effect::Fiber[Unit]]
+  mut opened : Bool
+  mut cancelled : Bool
+  // (what came on it before the loop took it, said to the loop in the same order)
+  mut head : Option[Array[(String, String)]]
+  mut hub : Bool
+  chunks : Array[Bytes]
+  mut ended : Option[effect::Exit[Unit]]
+  mut sink : Option[ProbeSink]
+  // the stream it is to take over, the one open's `stream_epoch`; then the loop's that takes it
+  mut epoch : Int64
+  // its opening's span (`station.connect`), begun as it is asked for: the loop that takes it ends it as it opens
+  mut trace : Option[(ClientReports, ClientSpan)]
+}
+
+/// What failed a stream's opening, said as its span's `error.type` (`station.connect`, `station.reconnect`): one of these
+/// words alone, never what a station or an error said. An opening let go of says none.
+enum OpenFailure {
+  // not opened within `STREAM_IDLE_MS` (or the grace after a freeze)
+  Timeout
+  // its transport ended before its head or a first chunk came
+  Eof
+  // its head said a station older than `OLDEST_STATION`
+  StationTooOld
+  // its transport failed it
+  StreamOpenFailed
+  // its transport let it go unasked (a new one opening in the place of one open)
+  Interrupted
+  // its transport failed it with one of `client_allowed_error_type`'s codes (`link.ts`: `error.type` is its code)
+  Coded(String)
+}
+
+fn OpenFailure::put(self : OpenFailure, t : ClientSpan) -> Unit {
+  let code = match self {
+    OpenFailure::Timeout => "timeout"
+    OpenFailure::Eof => "eof"
+    OpenFailure::StationTooOld => "station_too_old"
+    OpenFailure::StreamOpenFailed => "stream_open_failed"
+    OpenFailure::Interrupted => "interrupted"
+    OpenFailure::Coded(code) => code
+  }
+  t.put("error.type", base_codec::json_str(code))
+}
+
+/// What failed an opening its transport failed: a station too old as the transports themselves say it, before any head
+/// is told (`link_426_old`); its code where it is one of the codes a span may say (`client_error_type_of`: the mesh's,
+/// the Hub's, `station_sleeping`, …, as `link.ts` says `error.code`); or anything else (an app too old among it).
+fn open_failed_of(e : effect::EffectError) -> OpenFailure {
+  if link_426_old(e) == Some("station") {
+    return OpenFailure::StationTooOld
+  }
+  match client_error_type_of(e) {
+    Some(code) => OpenFailure::Coded(code)
+    None => OpenFailure::StreamOpenFailed
+  }
+}
+
+struct ProbeSink {
+  on_headers : (Array[(String, String)]) -> Unit
+  on_chunk : (Bytes) -> Unit
+  on_hub : () -> Unit
+  on_done : (effect::Exit[Unit]) -> Unit
+}
+
+/// Notes the sessions shown now, the latest first.
+fn StreamHandoff::note_shown(self : StreamHandoff, shown : Array[String]) -> Unit {
+  let next : Array[String] = []
+  for k in shown {
+    if !next.contains(k) && next.length() < OPEN_MOST { next.push(k) }
+  }
+  for k in self.recent {
+    if !next.contains(k) && next.length() < OPEN_MOST { next.push(k) }
+  }
+  self.recent.clear()
+  for k in next { self.recent.push(k) }
+}
+
+/// What a stream opened now asks live events of: those shown, and of those asked last the latest `OPEN_KEPT` (never
+/// past `OPEN_MOST` with those shown), sorted as JavaScript sorts them.
+pub fn open_with_kept(shown : Array[String], recent : Array[String]) -> Array[String] {
+  let seen : Map[String, Bool] = Map::new()
+  for k in shown { seen.set(k, true) }
+  let most = seen.length() + OPEN_KEPT
+  for k in recent {
+    if seen.length() >= most || seen.length() >= OPEN_MOST { break }
+    seen.set(k, true)
+  }
+  let out = seen.keys()
+  out.sort()
+  out
+}
+
+/// Whether a stream asking `open` carries the live events of each of `shown` (`link.ts` `covers`' `spare`): every
+/// session's (none), or each of them asked.
+pub fn open_covers(open : Option[Array[String]], shown : Option[Array[String]]) -> Bool {
+  match (open, shown) {
+    (None, None) => true
+    (Some(o), Some(s)) => {
+      if s.length() == 0 { return true }
+      if o.length() <= OPEN_MOST {
+        for k in s { if !o.contains(k) { return false } }
+      } else {
+        let carried : Map[String, Bool] = Map::new()
+        for k in o { carried.set(k, true) }
+        for k in s { if !carried.contains(k) { return false } }
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+/// A new stream opened in the place of the one open, which tells on meanwhile (`link.ts` `openEvents`: the new one
+/// opens first, the old one goes once it has). One already opening is let go of.
+fn StationEvents::probe_open(self : StationEvents, rt : effect::Runtime) -> Unit {
+  match self.handoff.probe {
+    Some(p) => self.probe_cancel(p)
+    None => ()
+  }
+  self.stop_probe_retry()
+  let path = events_path(self.wants_host, self.wants_open, self.last_event_id, logins=self.wants_logins, logs=self.wants_logs)
+  let headers : Array[(String, String)] = [("accept", "text/event-stream")]
+  // (a stream of its own: `station.connect`, from as it is asked for to as it opens, its `GET /events` under it)
+  let trace = match self.woke.reports {
+    Some(r) if r.enabled => {
+      r.fresh.on_try(self.station)
+      let t = r.begin_station_trace(self.station, false)
+      headers.push(t.header())
+      Some((r, t))
+    }
+    _ => None
+  }
+  let p = StreamProbe::{
+    path, since: self.last_event_id, fiber: None, deadline: None, opened: false, cancelled: false, head: None,
+    hub: false, chunks: [], ended: None, sink: None, epoch: self.stream_epoch, trace,
+  }
+  self.handoff.probe = Some(p)
+  let ev_stream = self.event_stream
+  let stream_fn = self.transport.stream_k
+  let opened = fn() -> Unit {
+    if p.opened || p.cancelled { return }
+    p.opened = true
+    self.probe_opened(rt, p)
+  }
+  let on_headers = fn(h : Array[(String, String)]) -> Unit {
+    match p.sink {
+      Some(s) => (s.on_headers)(h)
+      None => if !p.cancelled {
+        p.head = Some(h)
+        opened()
+      }
+    }
+  }
+  let on_chunk = fn(c : Bytes) -> Unit {
+    match p.sink {
+      Some(s) => (s.on_chunk)(c)
+      None => if !p.cancelled {
+        p.chunks.push(c)
+        opened()
+      }
+    }
+  }
+  let on_hub = fn() -> Unit {
+    match p.sink {
+      Some(s) => (s.on_hub)()
+      None => p.hub = true
+    }
+  }
+  let on_done = fn(ex : effect::Exit[Unit]) -> Unit {
+    match p.sink {
+      Some(s) => {
+        p.sink = None
+        p.fiber = None
+        (s.on_done)(ex)
+      }
+      None => {
+        p.ended = Some(ex)
+        p.fiber = None
+        if !p.opened && !p.cancelled {
+          self.probe_failed(rt, p, match ex {
+            effect::Exit::Succeeded(_) => OpenFailure::Eof
+            effect::Exit::Failed(e) => open_failed_of(e)
+            effect::Exit::Interrupted => OpenFailure::Interrupted
+          })
+        }
+      }
+    }
+  }
+  p.fiber = Some(rt.fork_quiet_named("sse-handoff:" + self.station, fn(pk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let done = fn(ex : effect::Exit[Unit]) -> Unit {
+      on_done(ex)
+      pk(match ex { effect::Exit::Interrupted => effect::Exit::Interrupted; _ => effect::Exit::Succeeded(()) })
+    }
+    match ev_stream {
+      Some(es) => match es.open_live_k {
+        Some(open) => open(path, headers, on_headers, on_chunk, on_hub, done)
+        None => (es.open_k)(path, headers, on_headers, on_chunk, done)
+      }
+      None => stream_fn(path, headers, on_chunk, done)
+    }
+  }))
+  // timer: a timeout (`link.ts` races an opening with `STREAM_IDLE_MS`)
+  p.deadline = Some(rt.fork_quiet_named("sse-handoff-deadline:" + self.station, fn(dk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    effect::sleep_k(STREAM_IDLE_MS, fn(sex : effect::Exit[Unit]) -> Unit {
+      p.deadline = None
+      match sex {
+        effect::Exit::Interrupted => dk(effect::Exit::Interrupted)
+        _ => {
+          if !p.opened && !p.cancelled { self.probe_failed(rt, p, OpenFailure::Timeout) }
+          dk(effect::Exit::Succeeded(()))
+        }
+      }
+    })
+  }))
+}
+
+/// The new one opened: the one open goes, and the stream loop goes on on the new one (`wants_moved`'s handover).
+fn StationEvents::probe_opened(self : StationEvents, rt : effect::Runtime, p : StreamProbe) -> Unit {
+  stop_fiber(p.deadline)
+  p.deadline = None
+  if self.stopped || self.stream_fiber.is_none() || p.epoch != self.stream_epoch {
+    self.probe_cancel(p)
+    return
+  }
+  self.handoff.tries = 0
+  // (what the one open told up to now the new one tells again where it went on from it)
+  self.handoff.skip_through = self.last_event_id
+  self.stream_epoch += 1L
+  p.epoch = self.stream_epoch
+  self.cancel_active_stream()
+  match self.stream_fiber {
+    Some(f) => {
+      self.stream_fiber = None
+      f.interrupt()
+    }
+    None => ()
+  }
+  self.attempts = 0
+  self.handing_over = true
+  self.reopening = false
+  self.handoff.first = true
+  self.start(rt)
+}
+
+/// The new one could not open (or not within `STREAM_IDLE_MS`): its opening said failed, the one open goes on as it
+/// was, and the new one is tried again after a while, as a stream that could not open is
+/// (`reconnect_backoff_1based_ms`), while it is still wanted.
+fn StationEvents::probe_failed(self : StationEvents, rt : effect::Runtime, p : StreamProbe, why : OpenFailure) -> Unit {
+  let mine = match self.handoff.probe { Some(q) => physical_equal(q, p); None => false }
+  if why is OpenFailure::Timeout {
+    p.cancelled = true
+    stop_fiber(p.fiber)
+    p.fiber = None
+    // (not opened on its P2P link in time: that way taken for gone, never one a Hub carried it on, `link.ts` `reset`)
+    self.way_gone_silent(p.hub)
+  }
+  stop_fiber(p.deadline)
+  p.deadline = None
+  match p.trace {
+    Some((r, t)) => {
+      p.trace = None
+      t.failed = true
+      why.put(t)
+      r.end_span(t)
+    }
+    None => ()
+  }
+  if !mine {
+    return
+  }
+  self.handoff.probe = None
+  if self.stopped || self.stream_fiber.is_none() {
+    return
+  }
+  self.handoff.tries += 1
+  let wait = reconnect_backoff_1based_ms(self.handoff.tries)
+  let epoch = self.stream_epoch
+  // timer: a new stream that could not open is tried again with backoff (`link.ts` `backoff`).
+  self.handoff.retry = Some(rt.fork_quiet_named("sse-handoff-retry:" + self.station, fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    effect::sleep_k(wait, fn(sex : effect::Exit[Unit]) -> Unit {
+      match sex {
+        effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+        _ => {
+          self.handoff.retry = None
+          if !self.stopped && self.stream_epoch == epoch && self.handoff.probe.is_none() {
+            self.wants_moved(rt)
+          }
+          rk(effect::Exit::Succeeded(()))
+        }
+      }
+    })
+  }))
+}
+
+fn stop_fiber(f : Option[effect::Fiber[Unit]]) -> Unit {
+  match f {
+    Some(fiber) => fiber.interrupt()
+    None => ()
+  }
+}
+
+/// A new one opening let go of: its connection, its deadline and the loop it was said to let go of, its opening's span
+/// ended as cancelled.
+fn StationEvents::probe_cancel(self : StationEvents, p : StreamProbe) -> Unit {
+  match self.handoff.probe {
+    Some(q) if physical_equal(q, p) => self.handoff.probe = None
+    _ => ()
+  }
+  p.cancelled = true
+  p.sink = None
+  p.chunks.clear()
+  stop_fiber(p.deadline)
+  p.deadline = None
+  let f = p.fiber
+  p.fiber = None
+  stop_fiber(f)
+  match p.trace {
+    Some((r, t)) => {
+      p.trace = None
+      t.failed = true
+      t.put("stillfail.cancelled", base_codec::json_bool(true))
+      r.end_span(t)
+    }
+    None => ()
+  }
+}
+
+fn StationEvents::stop_probe_retry(self : StationEvents) -> Unit {
+  match self.handoff.retry {
+    Some(f) => {
+      self.handoff.retry = None
+      f.interrupt()
+    }
+    None => ()
+  }
+}
+
+/// A new one opening, or tried again, let go of: the stream is stopped, reset or opened anew.
+fn StationEvents::handoff_drop(self : StationEvents) -> Unit {
+  match self.handoff.probe {
+    Some(p) => self.probe_cancel(p)
+    None => ()
+  }
+  self.stop_probe_retry()
+  self.handoff.tries = 0
+}
+
+/// What a stream taken over tells: what it tells again up to the last event the one before told is not told twice
+/// (once past it, everything is told).
+fn StationEvents::handoff_skip(self : StationEvents, evs : Array[wire::Event]) -> Array[wire::Event] {
+  let through = match self.handoff.skip_through {
+    Some(t) => t
+    None => return evs
+  }
+  let out : Array[wire::Event] = []
+  for ev in evs {
+    match ev.id {
+      Some(id) => if store::cursor_up_to(id, through) {
+        continue
+      } else {
+        self.handoff.skip_through = None
+        out.push(ev)
+      }
+      None => out.push(ev)
+    }
+  }
+  out
+}
+
+/// The new one the stream loop of `epoch` goes on on, taken: what came of it said to the loop, and the rest as it comes.
+fn StationEvents::take_probe(self : StationEvents, epoch : Int64) -> Option[StreamProbe] {
+  match self.handoff.probe {
+    Some(p) if p.opened && p.epoch == epoch => {
+      self.handoff.probe = None
+      Some(p)
+    }
+    Some(p) => {
+      self.probe_cancel(p)
+      None
+    }
+    None => None
+  }
+}
+
+fn StreamProbe::attach(self : StreamProbe, sink : ProbeSink) -> Unit {
+  if self.hub { (sink.on_hub)() }
+  match self.head {
+    Some(h) => (sink.on_headers)(h)
+    None => ()
+  }
+  for c in self.chunks { (sink.on_chunk)(c) }
+  self.chunks.clear()
+  match self.ended {
+    Some(ex) => {
+      self.ended = None
+      (sink.on_done)(ex)
+    }
+    None => self.sink = Some(sink)
+  }
+}
+
+/// How the stream before ended, said as `station.reconnect`'s `stillfail.previous.end` (`link.ts`'s `why`, a code:
+/// never what a station or an error said).
+pub fn ended_code(ended : Int, failed : Bool) -> String {
+  if ended == ENDED_REPLACED {
+    "replaced"
+  } else if ended == ENDED_AUTH_ROTATED {
+    "auth_gen_changed"
+  } else if ended == ENDED_IDLE || ended == ENDED_IDLE_FROZEN {
+    "idle"
+  } else if failed {
+    "failed"
+  } else {
+    "ended"
+  }
+}
+
+/// A stream silent past its deadline on its P2P link (`hub`: the Hub carried it): the way it came on taken for gone,
+/// never asked again on the same (`link.ts` `lost`, `reset`: `Mesh::drop_way`); a stream the Hub carried touches none.
+fn StationEvents::way_gone_silent(self : StationEvents, hub : Bool) -> Unit {
+  if hub {
+    return
+  }
+  match self.woke.way_idle_reset {
+    Some(reset) => reset()
+    None => ()
+  }
+}
+
+/// A stream open on its P2P link watched for that link being replaced (`link.ts` `wire.replaced`): let go of then and
+/// opened again on the new one at once (`ENDED_REPLACED`), never waiting out `STREAM_IDLE_MS` on a link with nothing
+/// more to say. The watch is the stream's own, interrupted as it ends or the Hub takes it.
+fn StationEvents::watch_replaced(
+  self : StationEvents,
+  rt : effect::Runtime,
+  my_epoch : Int64,
+  hub_watched : Array[Bool],
+  aborted : Array[Bool],
+  ended : Array[Int],
+  done_sig : effect::Deferred[Bool],
+) -> Option[effect::Fiber[Unit]] {
+  let watch = match self.woke.mesh_replaced_k {
+    Some(w) => w
+    None => return None
+  }
+  Some(rt.fork_quiet_named("sse-replaced:" + self.station, fn(wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    watch(fn(ex : effect::Exit[Unit]) -> Unit {
+      match ex {
+        effect::Exit::Interrupted => wk(effect::Exit::Interrupted)
+        _ => {
+          if ex is effect::Exit::Succeeded(_) && !aborted[0] && !hub_watched[0] && !self.stopped && self.stream_epoch == my_epoch {
+            ended[0] = ENDED_REPLACED
+            aborted[0] = true
+            self.cancel_active_stream()
+            let _ = done_sig.succeed(true)
+          }
+          wk(effect::Exit::Succeeded(()))
+        }
+      }
+    })
+  }))
+}
+
+/// A loop is told it was let go of only as it next runs (an interrupt wakes it in a later turn): by then a stream started
+/// in its place may say the link, and this one says nothing over it (`link.ts`: a follow its successor took over from
+/// touches nothing of the link).
+fn StationEvents::mark_stopped_if_not_paused(self : StationEvents) -> Unit {
+  if !self.paused_for_admission && self.stopped && self.stream_fiber.is_none() {
+    self.set_state(ConnectionState::Disconnected("stopped"))
+  }
+}

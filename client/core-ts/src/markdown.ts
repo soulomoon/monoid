@@ -26,7 +26,7 @@ import { ink } from "./highlight.ts";
 import { mathDrawing } from "./math.ts";
 import { type MdWords, wordsOf } from "./mdWords.ts";
 import { pathAttrs } from "./paths.ts";
-import { linkTo } from "./refLinks.ts";
+import { isCloudOrigin, linkTo } from "./refLinks.ts";
 import { type Node, read } from "./mdRead.ts";
 import { shaped, sharedValue } from "./util.ts";
 
@@ -40,7 +40,7 @@ export type MdStore = { has(key: string): boolean; hasMany?(keys: readonly strin
 
 /// How the trees kept are read: another number whenever what `parse` makes of a text changes (a test holds it to the
 /// trees of a set of texts: markdown.test.ts). A drawable older tree can be shown while it is read again in the background.
-export const MD_READING = 15;
+export const MD_READING = 17;
 
 /// Earlier readings whose tree format this core can still draw while they are read again. Raise this independently of
 /// MD_READING if a future change makes an old tree impossible to draw; a change in interpretation alone need not.
@@ -178,12 +178,62 @@ const KEPT_CHARS = 2_000_000;
 const kept = new Map<string, { md: Md; cost: number }>();
 let keptChars = 0;
 
+/// The trees kept here let go of (every chat kept on the device let go of: `cache.clearAll`), read again as they are
+/// next shown, and kept on the device then as any read anew.
+export function forgetMarkdown(): void {
+  kept.clear();
+  keptChars = 0;
+}
+
 /// Parsed afresh (`markdown` keeps it).
 export function parse(text: string): Md {
   const root = read(text);
   const defs = new Map<string, Node>();
   collect(root, defs);
   return blocks(root.children ?? [], { defs, inLink: false, source: text });
+}
+
+function projectMdNode(node: MdNode, origin: string): MdNode {
+  if (!Array.isArray(node) || typeof node[0] === "number") return node;
+  const kind = node[0];
+  if (kind === "a") {
+    const hasKids = Array.isArray(node[1]);
+    const attrs = (hasKids ? node[2] : node[1]) as Record<string, unknown> | undefined;
+    if (!attrs || typeof attrs.href !== "string") return node;
+    const nextTo = linkTo(attrs.href, origin);
+    const oldTo = attrs.to as { chat?: true } | undefined;
+    if (Boolean(oldTo?.chat) === Boolean(nextTo?.chat)) return node;
+    const nextAttrs: Record<string, unknown> = { ...attrs };
+    if (nextTo !== null) nextAttrs.to = nextTo;
+    else delete nextAttrs.to;
+    return hasKids ? [kind, node[1] as MdNode[], nextAttrs] : [kind, nextAttrs];
+  }
+  if (!Array.isArray(node[1])) return node;
+  const kids = node[1] as MdNode[];
+  let changed = false;
+  const nextKids = kids.map((k) => {
+    const p = projectMdNode(k, origin);
+    if (p !== k) changed = true;
+    return p;
+  });
+  if (!changed) return node;
+  return node.length === 3 ? [kind, nextKids, node[2] as Record<string, unknown>] : [kind, nextKids];
+}
+
+/// Project a pure-text `Md` tree for `origin`, returning the cached tree unchanged on cloud/empty origins and
+/// shallow-copying only changed `"a"` nodes and their ancestors on custom origins (never mutating `md_kept`).
+export function mdForOrigin(md: Md, origin?: string): Md {
+  if (!origin || isCloudOrigin(origin)) return md;
+  let changed = false;
+  const out = md.map((n) => {
+    const p = projectMdNode(n, origin);
+    if (p !== n) changed = true;
+    return p;
+  });
+  if (!changed) return md;
+  if (isProvisionalMarkdown(md)) provisionalMd.add(out);
+  shaped.add(sharedValue(out));
+  return out;
 }
 
 type Cx = { defs: Map<string, Node>; inLink: boolean; source: string };
@@ -283,6 +333,10 @@ function block(n: Node, cx: Cx): MdNode[] {
       // Existing code nodes keep TeX readable on clients without a formula renderer.
       if (n.type !== "code") return [["pre", { code, math: true, drawing: mathDrawing(value, true) }]];
       if (!n.lang) return [["pre", { code }]];
+      if (n.lang.toLowerCase() === "math" && value.trim().length > 0) {
+        const drawing = mathDrawing(value, true);
+        if (drawing !== null) return [["pre", { code, math: true, drawing }]];
+      }
       const colours = ink(value, n.lang);
       return [["pre", colours === null ? { code, lang: n.lang } : { code, lang: n.lang, ink: colours }]];
     }

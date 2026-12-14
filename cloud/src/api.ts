@@ -4,9 +4,10 @@
 // traces and notices). `api` returns null for paths it does not own. The
 // admin's console has its own, `adminApi`, which only the console's host
 // routes to (index.ts).
-import { ADMIN_KEY_FORMAT, accessConfigState, adminRouteScope, consoleAdmin, consoleAdminResult, isAdmin, isAllowedAdminAccount, logAdminDenied, parseAdminKeyScopes, redactAuditTarget, redactInviteCode, safeKeyPrefix, scopeSatisfies } from "./admin";
+import { CURSOR_MOST, PAGE_MOST, type PageAsk } from "./directory/admin-pages";
+import { ADMIN_KEY_FORMAT, RE_USER_ITEM, RE_WS_ITEM, accessConfigState, adminRouteScope, consoleAdmin, consoleAdminResult, isAdmin, isAllowedAdminAccount, logAdminDenied, parseAdminKeyScopes, redactAuditTarget, redactInviteCode, safeKeyPrefix, scopeSatisfies } from "./admin";
 import { revokeAppleToken, unsealAppleToken } from "./apple";
-import { bearerToken, clock, denied, digest, limited, readJson, readText, reply, verifyToken, type Claims } from "./auth";
+import { bearerToken, clock, denied, digest, limited, minuteLeft, readJson, readText, reply, verifyToken, type Claims } from "./auth";
 import { checkApiKeyRate, recordApiKeyFailure } from "./login";
 import { adminOrigins, betaOrigin, header, publicOrigins, shownVersion, signedMessages } from "./compat";
 import { guestOf, guests } from "./guests";
@@ -20,14 +21,16 @@ import { isLang, requestLang, tr, type Lang } from "./i18n.ts";
 import { mailConfigured, sendAdded } from "./mail";
 import type { AdminFeedback, AdminKeyScope, AdminKeyView, FeedbackStatus } from "./types";
 import { grantKeys, signCredential, signHubJwtWithSeed, signRelayToken, validKeyHex, verifyAnySignature, verifyKeySignature } from "./grants";
-import { changelog, changelogCacheSeconds, changelogFixesOf, serveChangelog, serveFixed } from "./changelog";
+import { serveChangelog, serveFixed } from "./changelog";
+import { changelogFixesNow } from "./admin-isolate";
+import { noteOperatorOnce } from "./admin-noted";
 import { serveModels } from "./models";
 import { FEEDBACK_LIMITS, receiveFeedback, receiveReply } from "./feedback";
-import { pushKey, registration, stationNotify } from "./push";
+import { lockRequestPush, pushKey, registration, stationNotify } from "./push";
 import { relays } from "./relays";
 import { unavailable, Unavailable } from "./releases";
 import { receiveHubLoad } from "./hub-load";
-import { receiveHubWake, verifyWorkspaceL4es } from "./l4es";
+import { beginL4esConnect, createServerlessStation, deleteServerlessStation, disconnectL4es, finishL4esConnect, l4esCallback, receiveHubWake, revokeRetired } from "./l4es";
 import { receiveLoad, relaysLoad } from "./relay-load";
 import { receiveIncidents, receiveReleased, serveStatus } from "./status";
 import { noted, onceMore, receiveLogs, receiveTraces, stationSender, telemetryUnreached, type SpanNotes } from "./tracing";
@@ -36,7 +39,7 @@ import { servePicture } from "./pictures";
 
 /** Directory errors travel over RPC as their code; this gives each its status. */
 const STATUS: Record<string, number> = {
-  workspace_not_found: 404, member_not_found: 404, user_not_found: 404, station_not_found: 404, invitation_not_found: 404, enrollment_not_found: 404,
+  workspace_not_found: 404, member_not_found: 404, request_not_found: 404, user_not_found: 404, station_not_found: 404, invitation_not_found: 404, enrollment_not_found: 404,
   forbidden: 403, invitation_for_other_email: 403, handover_disabled: 403,
   already_member: 409, invalid_name: 400, invalid_emoji: 400, invalid_icon: 400, invalid_role: 400, invalid_email: 400, invalid_relay: 400, invalid_relays: 400, invalid_way: 400, last_relay: 409,
   last_owner: 409, sole_owner: 409, locked_workspace: 409, not_before_owner: 409, rig_enrollment: 409, station_enrollment: 409, station_in_others: 409, last_station: 409,
@@ -44,11 +47,11 @@ const STATUS: Record<string, number> = {
   invite_code_required: 403, invite_code_invalid: 404, invite_code_used: 409, invite_code_expired: 410, owner_invitation_needs_email: 400,
   referral_invalid: 404, referral_self: 409, referral_already_claimed: 409, referral_cycle: 409, referral_ineligible: 403,
   invalid_note: 400, invalid_expiry: 400, invalid_limits: 400, invalid_days: 400, invalid_scopes: 400, too_many_keys: 409, key_not_found: 404,
-  feedback_not_found: 404, unauthorized: 401,
+  feedback_not_found: 404, unauthorized: 401, invalid_cursor: 400,
   invalid_signature: 401, wrong_relay_kind: 403, too_many_mesh_relays: 409, mesh_registry_capacity: 409, mesh_generation_exhausted: 409, mesh_relay_not_registered: 403, stale_mesh_address: 409, invalid_node: 400, mesh_relay_not_found: 404,
-  invalid_target: 400, too_many_relays: 429, relay_not_found: 404, invalid_token: 403, wrong_relay: 403, unknown_relay: 400, invalid_secret: 403, not_from_relay: 403, invalid_request: 400,
-  hub_not_configured: 404, hub_not_enabled: 403, invalid_hub_url: 400, invalid_hub_mode: 400, rotation_in_progress: 409,
-  invalid_lock_entries: 400, lock_exists: 409, lock_conflict: 409, lock_fork: 409, lock_does_not_follow: 409, lock_refused: 409, invalid_device: 400, invalid_kind: 400,
+  invalid_target: 400, invalid_move_to: 400, too_many_relays: 429, relay_not_found: 404, invalid_token: 403, wrong_relay: 403, unknown_relay: 400, invalid_secret: 403, not_from_relay: 403, relay_move_forbidden: 403, relay_not_movable: 409, relay_now_required: 409, relay_taken: 409, relay_elsewhere: 409, relay_move_conflict: 409, invalid_request: 400,
+  hub_not_configured: 404, l4es_in_use: 409, l4es_not_connected: 409, l4es_unreachable: 409, l4es_not_configured: 503, l4es_misconfigured: 503, l4es_expired: 409, managed_not_found: 404, hub_not_enabled: 403, invalid_hub_url: 400, invalid_hub_mode: 400, rotation_in_progress: 409,
+  invalid_lock_entries: 400, lock_exists: 409, lock_conflict: 409, lock_fork: 409, lock_does_not_follow: 409, lock_refused: 409, lock_role_required: 409, lock_member_required: 409, lock_station_required: 409, invalid_device: 400, invalid_kind: 400,
 };
 
 /** A provisioning key as directory/stations.ts makes it: `sfpk_` and 32 bytes, base64url. */
@@ -165,7 +168,7 @@ async function account(token: string | null, env: Env, request: Request): Promis
   const claims = token ? await verifyToken(env, token, "access") : null;
   if (!claims) return denied();
   const live = await liveOf(request, env, claims);
-  return live === true ? claims : live === "limited" ? limited() : live === "not_beta" ? notBetaReply(env, request) : denied();
+  return live === true ? claims : live === "limited" ? limited(minuteLeft()) : live === "not_beta" ? notBetaReply(env, request) : denied();
 }
 
 const isUpgrade = (request: Request) => request.headers.get("upgrade")?.toLowerCase() === "websocket";
@@ -176,7 +179,7 @@ const EVENTS_REFUSED: Record<number, string> = { 401: "session_denied", 429: "ra
 /** An events socket on the Directory (`DIRECTORY_SOCKETS=primary`): its session checked here, as any call's. */
 async function primaryEvents(request: Request, env: Env, claims: Claims, protocol: string): Promise<Response> {
   const live = await liveOf(request, env, claims);
-  if (live !== true) return live === "limited" ? limited() : live === "not_beta" ? notBetaReply(env, request) : denied();
+  if (live !== true) return live === "limited" ? limited(minuteLeft()) : live === "not_beta" ? notBetaReply(env, request) : denied();
   return onceMore(() => env.DIRECTORY.getByName("primary").fetch(new Request("https://directory/events", { headers: { upgrade: "websocket", "x-stillfail-sub": claims.sub, "x-stillfail-sid": claims.sid, "x-stillfail-protocol": protocol } })));
 }
 
@@ -216,6 +219,9 @@ async function jsonBody(request: Request, maximum?: number): Promise<Record<stri
 const MARK_BODY = ICON_URL_CHARS + 8192;
 /** Maximum JSON body size for lock chain writes (POST /v1/me/personal-lock and POST /v1/workspaces/:id/lock). */
 const LOCK_BODY = 256 * 1024;
+/** A person's own lock written whole in one write, its `MAX_ENTRIES` of entries at most (a `reconcile` of a long branch
+ * never in parts: personal-lock.ts `tryReconcile`), within what the Account DO keeps under one key. */
+const PERSONAL_LOCK_BODY = 2 * 1024 * 1024;
 const LOCK_WRITE_ROUTE = /^\/v1\/(me\/personal-lock|workspaces\/[^/]+\/lock)$/;
 
 export async function api(request: Request, env: Env, url: URL, ctx?: Pick<ExecutionContext, "waitUntil">): Promise<Response | null> {
@@ -228,6 +234,8 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
 
   if (path === "/v1/hub/load" && method === "POST") return receiveHubLoad(request, env);
   if (path === "/v1/hub/wake" && method === "POST") return receiveHubWake(request, env);
+  // L4ES sending a manager's browser back from authorizing still.fail (l4es.ts): the state names who began it.
+  if (path === "/v1/l4es/callback" && method === "GET") return l4esCallback(url, env);
 
   // ── the relays on machines of their own: their counters, a minute apart (relay-load.ts) ──
   if (path === "/v1/relays/load" && method === "POST") return receiveLoad(request, env);
@@ -465,9 +473,11 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
     const maxBody =
       (method === "PATCH" && path.startsWith("/v1/workspaces/")) || path === "/v1/me/picture"
         ? MARK_BODY
-        : method === "POST" && LOCK_WRITE_ROUTE.test(path)
+        : method === "POST" && path === "/v1/me/personal-lock"
+          ? PERSONAL_LOCK_BODY
+          : method === "POST" && LOCK_WRITE_ROUTE.test(path)
           ? LOCK_BODY
-          : method === "PUT" && path.endsWith("/l4es") ? 8192 : undefined;
+          : undefined;
     input = await body(request, maxBody);
   } catch {
     return reply({ error: "invalid_request" }, 400);
@@ -485,7 +495,7 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
     const onConsole = adminOrigins(env).includes(new URL(request.url).origin);
     const operator = onConsole && (await consoleAdmin(request, env, claims.email, sub));
     return directory(async () => {
-      const note = operator ? readDirectory(env, (d) => d.noteOperator(sub, claims.email)) : undefined;
+      const note = operator ? noteOperatorOnce(sub, claims.email, () => readDirectory(env, (d) => d.noteOperator(sub, claims.email)), () => clock.now()) : undefined;
       const [me, invitations] = await Promise.all([
         readDirectory(env, (d) => d.me(sub)),
         readDirectory(env, (d) => d.invitationsFor(claims.email)),
@@ -518,20 +528,21 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
   if (path === "/v1/me/personal-lock") {
     if (method === "GET") {
       const root = url.searchParams.get("root") ?? undefined;
-      return reply(await onceMore(() => env.ACCOUNTS.getByName(sub).personalLockState(root)));
+      const state = await onceMore(() => env.ACCOUNTS.getByName(sub).personalLockState(root));
+      return reply({ ...state, serves: ["person-retire"] });
     }
     if (method === "POST") {
       const lock = env.ACCOUNTS.getByName(sub);
       const replace = typeof input.replace === "string" ? input.replace : undefined;
       const root = typeof input.root === "string" ? input.root : undefined;
-      const said = await lock.appendPersonalLock(sub, input.entries, { cas: input.cas === true, replace, root });
+      const said = await lock.appendPersonalLock(sub, input.entries, { replace, root, reconcile: input.reconcile === true });
       if ("refused" in said) {
         return said.current
           ? reply({ error: said.refused, head: said.current.head, entries: said.current.entries }, said.status)
           : reply({ error: said.refused }, said.status);
       }
-      // Wake member stations on state change, or on idempotent `cas: true` retries (to self-heal a dropped wakeup)
-      // without amplifying routine non-CAS mirrors (`#bringPinned` / `#pin`).
+      // Both locks always enforce linear CAS. Only foreground personal writes set cas: true to heal a
+      // missed station wakeup on an idempotent retry. Routine mirrors wake stations only on change.
       if (said.head !== null && (said.changed || input.cas === true)) {
         await dir.personalLockChanged(sub, said.head, said.changed);
       }
@@ -557,6 +568,8 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
   if (path === "/v1/me" && method === "DELETE") {
     return directory(async () => {
       const { appleTokens } = await dir.deleteAccount(sub);
+      // (the workspaces it was alone in went with it, and their L4ES tokens to give back)
+      await revokeRetired(env);
       await env.ACCOUNTS.getByName(sub).erase();
       for (const sealed of appleTokens) {
         const token = await unsealAppleToken(env, sealed);
@@ -598,18 +611,20 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
   if (!kind) {
     if (method === "GET") return directory(() => readDirectory(env, (d) => d.workspace(sub, ws)));
     if (method === "PATCH") return directory(async () => dir.updateWorkspace(sub, ws, { name: input.name, emoji: input.emoji, icon: await icon() }));
-    if (method === "DELETE") return directory(() => dir.deleteWorkspace(sub, ws));
-  }
-  if (kind === "l4es" && parts.length === 2) {
-    if (method === "GET") return directory(() => readDirectory(env, (d) => d.workspaceL4es(sub, ws)));
-    if (method === "DELETE") return directory(() => dir.deleteWorkspaceL4es(sub, ws));
-    if (method === "PUT") return directory(async () => {
-      await dir.manages(sub, ws);
-      const verified = await verifyWorkspaceL4es(input, env);
-      if (verified instanceof Response) return verified;
-      return dir.setWorkspaceL4es(sub, ws, verified);
+    if (method === "DELETE") return directory(async () => {
+      await dir.deleteWorkspace(sub, ws);
+      await revokeRetired(env);
     });
   }
+  // The workspace's L4ES compute (l4es.ts): its binding, connected by OAuth and disconnected, and its serverless stations.
+  if (kind === "l4es" && parts.length === 2) {
+    if (method === "GET") return directory(() => readDirectory(env, (d) => d.workspaceL4es(sub, ws)));
+    if (method === "DELETE") return directory(() => disconnectL4es(dir, sub, ws, env));
+  }
+  if (kind === "l4es" && target === "connect" && parts.length === 3 && method === "POST") return directory(() => beginL4esConnect(dir, sub, ws, env));
+  if (kind === "l4es" && target === "finish" && parts.length === 3 && method === "POST") return directory(() => finishL4esConnect(dir, sub, ws, input, env));
+  if (kind === "serverless-stations" && !target && method === "POST") return directory(() => createServerlessStation(dir, sub, ws, input, env));
+  if (kind === "serverless-stations" && target && !action && method === "DELETE") return directory(() => deleteServerlessStation(dir, sub, ws, target, url.searchParams.get("force") === "1"));
   if (kind === "invitations" && !target && method === "POST") {
     const email = text("email").trim().toLowerCase() || null;
     const origin = (onTestChannel.has(request) || header(request, "channel") === "beta" ? betaOrigin(env) : null) ?? env.PUBLIC_ORIGIN;
@@ -686,7 +701,7 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
     if (method === "GET") return directory(() => readDirectory(env, (d) => d.lock(sub, ws, Number.isSafeInteger(after) ? after : -1)));
     if (method === "POST") {
       return directory(async () => {
-        const said = await dir.appendLock(sub, ws, input.entries, input.keep === true, input.cas === true);
+        const said = await dir.appendLock(sub, ws, input.entries);
         if ("refused" in said) {
           return reply({ error: said.refused, head: said.head, entries: said.entries }, said.status);
         }
@@ -713,8 +728,28 @@ export async function api(request: Request, env: Env, url: URL, ctx?: Pick<Execu
   }
   if (kind === "lock" && target === "requests") {
     if (!action && method === "GET") return directory(() => readDirectory(env, (d) => d.lockRequests(sub, ws)));
-    if (!action && method === "POST") return directory(() => dir.requestLock(sub, ws, input));
-    if (action && method === "DELETE") return directory(() => dir.dropLockRequest(sub, ws, action));
+    // (its owners and admins pushed to as it is asked, the newcomer told when one of them says they are there: whom to
+    // push to is asked of a call of its own, never in an answer a Worker from before would send on; `notified`: how many
+    // of their devices it reached, 0 within the wait, with nobody to tell or the Directory from before)
+    if (!action && method === "POST") return directory(async () => {
+      const made = await dir.requestLock(sub, ws, input);
+      let notified = 0;
+      let cooled = false;
+      try {
+        const said = await dir.lockRequestNotify(sub, ws, made.base);
+        cooled = said.cooled === true;
+        if (said.notify) notified = await lockRequestPush(env, said.notify.devices, ws, said.notify.title, "cloud.notice.approveAsk", said.notify.name, said.notify.tag);
+      } catch (error) {
+        console.warn(`lock request push: ${error}`);
+      }
+      return { ...made, notified, ...(cooled ? { cooled: true } : {}) };
+    });
+    if (action && parts[4] === "ready" && parts.length === 5 && method === "POST") return directory(async () => {
+      // (`noted`: its page told, whatever was pushed; none where the workspace is not in safe mode)
+      const { notify, cooled, off } = await dir.readyLockRequest(sub, ws, action);
+      return { sent: notify ? await lockRequestPush(env, notify.devices, ws, notify.title, "cloud.notice.approveReady", notify.name, notify.tag) : 0, noted: off !== true, ...(cooled ? { cooled: true } : {}) };
+    });
+    if (action && parts.length === 4 && method === "DELETE") return directory(() => dir.dropLockRequest(sub, ws, action));
   }
   if (kind === "devices" && !target && method === "GET") return directory(() => readDirectory(env, (d) => d.devices(sub, ws)));
   if (kind === "stations" && target && validKeyHex(target)) {
@@ -764,28 +799,14 @@ export async function blockAccount(env: Env, sub: string, on: boolean): Promise<
   return answer;
 }
 
-/** The changelog's fixes marked on the reports (changelog.ts): the Directory does nothing when it is as last time. Admin reads may lag by up to CHANGELOG_CACHE_SECONDS unless invalidated by /v1/releases/out. */
-async function markFixed(env: Env): Promise<void> {
-  const ttl = changelogCacheSeconds(env);
-  const fixes =
-    ttl > 0 && env.SERVICE_STATUS
-      ? await env.SERVICE_STATUS.getByName("primary")
-          .changelogFixes(ttl)
-          .catch(async (error) => {
-            console.error("changelog cache unavailable:", error);
-            return changelogFixesOf(await changelog(env.RELEASES));
-          })
-      : changelogFixesOf(await changelog(env.RELEASES));
-  await env.DIRECTORY.getByName("primary").markFixed(fixes);
-}
-
 /**
- * The console's bug reports (feedback.ts), those the changelog fixes marked first. `slim`: the console's list, each
- * without its logs (`has_logs` says whether it has any); the feedback monitor's has them whole.
+ * The console's bug reports (feedback.ts), those the changelog fixes marked first, in the same Directory call (the
+ * Directory marks nothing when they are as last time). `slim`: the console's list, each without its logs (`has_logs`
+ * says whether it has any); the feedback monitor's has them whole. The fixes are held by this isolate a while
+ * (admin-isolate.ts): admin reads may lag by up to CHANGELOG_CACHE_SECONDS unless invalidated by /v1/releases/out.
  */
 export async function feedbackList(env: Env, slim = false): Promise<AdminFeedback[]> {
-  await markFixed(env);
-  return env.DIRECTORY.getByName("primary").adminFeedback(slim);
+  return env.DIRECTORY.getByName("primary").adminFeedback(slim, await changelogFixesNow(env));
 }
 
 /** Where a report's status is marked: the console's admin's, and the feedback monitor's with its token (index.ts). */
@@ -837,7 +858,10 @@ export async function relayAdmin(env: Env, by: string, path: string, method: str
     const [relays, mesh] = await Promise.all([dir.relayList(), dir.meshRelays()]);
     return { ...relays, mesh };
   });
-  if (call === "put") return audited(env, by, "relay.put", said(input.name) || said(input.url), said(input.url), () => directory(() => dir.relayPut(by, input)));
+  if (call === "put") {
+    const moveToDetail = input.move_to === undefined ? "" : ` move_to=${input.move_to === null ? "null" : Array.isArray(input.move_to) ? input.move_to.join(",") : said(input.move_to)}`;
+    return audited(env, by, "relay.put", said(input.name) || said(input.url), `${said(input.url)}${moveToDetail}`, () => directory(() => dir.relayPut(by, input)));
+  }
   if (call === "remove") return audited(env, by, "relay.remove", said(input.url), "", () => directory(async () => (await dir.relayRemove(input.url), { removed: true })));
   if (call === "mesh-remove") return audited(env, by, "relay.remove", said(input.node), "", () => directory(async () => (await dir.meshRelayRemove(input.node), { removed: true })));
   if (call === "mesh-token") {
@@ -859,6 +883,26 @@ export async function relayAdmin(env: Env, by: string, path: string, method: str
   // A token not used yet taken back: { id } (relayList's).
   if (call === "token/revoke") return audited(env, by, "relay.token_revoke", said(input.id), "", () => directory(() => dir.relayTokenRevoke(input.id)));
   return null;
+}
+
+/**
+ * A page of a console's list asked for (`?limit=` 1..PAGE_MOST, with `cursor`, `q`, `filter`, `sort`: directory/admin-pages.ts);
+ * null where none is (the whole list, as before and for the scripts), or the refusal of one asked wrong.
+ */
+function adminPage(request: Request): PageAsk | Response | null {
+  const p = new URL(request.url).searchParams;
+  const limit = p.get("limit");
+  if (limit === null) return null;
+  if (!/^[0-9]{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > PAGE_MOST) return reply({ error: "invalid_limit" }, 400);
+  const q = p.get("q") ?? "";
+  const cursor = p.get("cursor") || null;
+  const filter = p.get("filter") || null;
+  const sort = p.get("sort") || null;
+  // (a whole email may be looked for: 64@190, and some space about it)
+  if (q.length > 320) return reply({ error: "invalid_query" }, 400);
+  if (cursor !== null && cursor.length > CURSOR_MOST) return reply({ error: "invalid_cursor" }, 400);
+  if ((filter?.length ?? 0) > 64 || (sort?.length ?? 0) > 64) return reply({ error: "invalid_request" }, 400);
+  return { limit: Number(limit), cursor, q, filter, sort };
 }
 
 type AdminActor = {
@@ -895,7 +939,7 @@ export async function adminApi(request: Request, env: Env, path: string): Promis
       ? `${claims.email} [access:${authz.accessEmail}]`
       : claims.email;
   const dir = env.DIRECTORY.getByName("primary");
-  await dir.noteOperator(claims.sub, claims.email);
+  await noteOperatorOnce(claims.sub, claims.email, () => dir.noteOperator(claims.sub, claims.email), () => clock.now());
   if (path === "/v1/admin/keys" && method === "GET") {
     return directory(async () => ({ keys: await dir.adminKeys() }));
   }
@@ -1038,12 +1082,25 @@ async function handleAdmin(request: Request, env: Env, path: string, actor: Admi
     return reply({ error: "invalid_request" }, 400);
   }
   const dir = env.DIRECTORY.getByName("primary");
-  if (path === "/v1/admin/me" && method === "GET") return reply({ email: actor.email, ...(actor.key ? { key: actor.key } : {}) });
+  // (`pages`: this cloud serves the console a page at a time, so a 404 of one of them is no cloud from before: web/src/admin/store.ts)
+  if (path === "/v1/admin/me" && method === "GET") return reply({ email: actor.email, pages: true, ...(actor.key ? { key: actor.key } : {}) });
   // With the emails given rights before anyone signed in with them (`pending`; a console from before reads no such list).
-  if (path === "/v1/admin/users" && method === "GET") return directory(async () => {
-    const [users, pending] = await Promise.all([dir.adminUsers(), dir.adminPending()]);
-    return { users, pending };
-  });
+  // A page of it where one is asked for (`?limit=`: adminPage), in the console's order (directory/admin-pages.ts).
+  if (path === "/v1/admin/users" && method === "GET") {
+    const ask = adminPage(request);
+    if (ask instanceof Response) return ask;
+    if (ask) return directory(() => dir.adminUsersPage(ask));
+    return directory(async () => {
+      const [users, pending] = await Promise.all([dir.adminUsers(), dir.adminPending()]);
+      return { users, pending };
+    });
+  }
+  // The console's first page: what it counts of the lists, counted by the Directory (the reports marked fixed first,
+  // as their list is: feedbackList).
+  if (path === "/v1/admin/overview" && method === "GET") {
+    const fixes = await changelogFixesNow(env).catch(() => undefined);
+    return directory(() => dir.adminOverview(fixes));
+  }
   // Gives an email the test channel or the standard plan, signed in with or not: { email, beta?: boolean, may_create?: boolean }.
   const by = actor.auditBy;
   const text = (v: unknown) => (typeof v === "string" ? v : "");
@@ -1101,7 +1158,31 @@ async function handleAdmin(request: Request, env: Env, path: string, actor: Admi
     }
     return audited(env, by, "user.block", `user:${block[1]!}`, onOff(input.on), () => blockAccount(env, block[1]!, input.on as boolean));
   }
-  if (path === "/v1/admin/workspaces" && method === "GET") return directory(async () => ({ workspaces: await dir.adminWorkspaces() }));
+  if (path === "/v1/admin/workspaces" && method === "GET") {
+    const ask = adminPage(request);
+    if (ask instanceof Response) return ask;
+    if (ask) return directory(() => dir.adminWorkspacesPage(ask));
+    return directory(async () => ({ workspaces: await dir.adminWorkspaces() }));
+  }
+  // One user's page, read alone: its sub, or `email:<address>` (an email given rights), URL-encoded.
+  const userItem = RE_USER_ITEM.exec(path);
+  if (userItem && method === "GET") {
+    let id: string;
+    try {
+      id = decodeURIComponent(userItem[1]!);
+    } catch {
+      return reply({ error: "invalid_request" }, 400);
+    }
+    // (an account's id, at most 128; an email given rights, `email:` and at most 64@190: directory/admin.ts setPending)
+    if (id.length > "email:".length + 255) return reply({ error: "invalid_request" }, 400);
+    return directory(async () => {
+      const found = await dir.adminUser(id);
+      return "user" in found && !canSeeInviteCodes ? { ...found, codes: found.codes.map((c) => ({ ...c, code: redactInviteCode(c.code) })) } : found;
+    });
+  }
+  // One workspace's page, read alone.
+  const wsItem = RE_WS_ITEM.exec(path);
+  if (wsItem && method === "GET") return directory(() => dir.adminWorkspace(wsItem[1]!));
   // A workspace made for a company (「企业 workspace」): { name, owners: [email], members, stations }.
   if (path === "/v1/admin/workspaces" && method === "POST") {
     const owners = Array.isArray(input.owners) ? input.owners.map(String).join(", ") : "";
@@ -1151,7 +1232,10 @@ async function handleAdmin(request: Request, env: Env, path: string, actor: Admi
   }
   // Deletes a workspace as its owner would: its stations are let go, its people told.
   const remove = /^\/v1\/admin\/workspaces\/([A-Za-z0-9_-]{1,64})\/delete$/.exec(path);
-  if (remove && method === "POST") return audited(env, by, "workspace.delete", `workspace:${remove[1]!}`, "", () => directory(() => dir.adminDeleteWorkspace(remove[1]!)));
+  if (remove && method === "POST") return audited(env, by, "workspace.delete", `workspace:${remove[1]!}`, "", () => directory(async () => {
+    await dir.adminDeleteWorkspace(remove[1]!);
+    await revokeRetired(env);
+  }));
   // Enables or disables Monoid Hub for a workspace (allowlist): { enabled: boolean }.
   const wsHub = /^\/v1\/admin\/workspaces\/([A-Za-z0-9_-]{1,64})\/hub$/.exec(path);
   if (wsHub && method === "POST") {
@@ -1177,6 +1261,14 @@ async function handleAdmin(request: Request, env: Env, path: string, actor: Admi
   // Each with its sign-up link: that is the web app's, on the other origin (each product's, `links`, where it is two).
   // Read-only API keys (without `users` or `*`) receive redacted codes without redeemable links.
   if (path === "/v1/admin/invite-codes" && method === "GET") {
+    const ask = adminPage(request);
+    if (ask instanceof Response) return ask;
+    if (ask) {
+      return directory(async () => {
+        const page = await dir.adminInviteCodesPage(ask, !canSeeInviteCodes);
+        return { ...page, codes: canSeeInviteCodes ? page.codes.map((c) => ({ ...c, ...inviteLinks(env, c.code) })) : page.codes };
+      });
+    }
     return directory(async () => ({
       codes: (await dir.inviteCodes()).map((c) =>
         canSeeInviteCodes ? { ...c, ...inviteLinks(env, c.code) } : { ...c, code: redactInviteCode(c.code) },
@@ -1209,8 +1301,8 @@ async function handleAdmin(request: Request, env: Env, path: string, actor: Admi
   // One report whole, its logs too, by its id or its number (FB-12): any of them, not only those the list holds.
   const item = /^\/v1\/admin\/feedback\/([A-Za-z0-9_-]{1,32})$/.exec(path);
   if (item && method === "GET") {
-    await markFixed(env);
-    return directory(async () => ({ item: await dir.adminFeedbackItem(item[1]!) }));
+    const fixes = await changelogFixesNow(env);
+    return directory(async () => ({ item: await dir.adminFeedbackItem(item[1]!, fixes) }));
   }
   // How loaded the relays are (relay-load.ts).
   if (path === "/v1/admin/relays" && method === "GET") return reply(await relaysLoad(env));

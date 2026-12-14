@@ -80,10 +80,13 @@ test("blackbox HTTP: /mcp-servers CRUD, masking, validation, RBAC, single reload
     for (const [label, conn] of [["member", member], ["viewer", viewer]] as const) {
       const putR = await ask(conn, "PUT", "/mcp-servers", { servers: {} });
       assert.equal(putR.status, 403, `${label} PUT /mcp-servers: ${putR.text}`);
+      assert.deepEqual(putR.json.errorCode, { key: label === "viewer" ? "station.refused.readOnly" : "station.refused.mcp.managersOnly" }, label);
       const relAll = await ask(conn, "POST", "/mcp-servers/reload");
       assert.equal(relAll.status, 403, `${label} POST /mcp-servers/reload: ${relAll.text}`);
+      assert.deepEqual(relAll.json.errorCode, { key: label === "viewer" ? "station.refused.readOnly" : "station.refused.mcp.managersOnly" }, label);
       const relOne = await ask(conn, "POST", "/mcp-servers/alpha/reload");
       assert.equal(relOne.status, 403, `${label} POST /mcp-servers/alpha/reload: ${relOne.text}`);
+      assert.deepEqual(relOne.json.errorCode, { key: label === "viewer" ? "station.refused.readOnly" : "station.refused.mcp.managersOnly" }, label);
     }
 
     // 3. Validation errors -> 400 (bad JSON, missing servers map, malformed/reserved name, unsupported transport).

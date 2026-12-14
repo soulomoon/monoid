@@ -1,0 +1,189 @@
+// A watch covers consecutive writes accounted for by the caller. Its records are
+// facts about writes, independent of the derived reads discarded on rollback.
+struct TableWatch {
+  mut reusable : Int
+  mut through : Int64
+  mut before_step : Option[Int64]
+  scopes : Map[String, WriteScope]
+}
+
+/// Readers can inspect this scope without gaining access to the mutable map.
+pub struct WriteScope {
+  id : Int64
+  mut start : Int64
+  pub once : Bool
+  mut held : Bool
+  records : Map[String, (Int64, String)]
+}
+
+pub fn WriteScope::keys(self : WriteScope) -> Array[String] {
+  self.records.keys()
+}
+
+pub fn WriteScope::get(self : WriteScope, key : String) -> Option[(Int64, String)] {
+  self.records.get(key)
+}
+
+/// A callback can outlive its scope. Keep only the directory and the registration
+/// number, never a reference to the handle or the records of a replaced scope.
+pub struct WatchLease {
+  watches : Map[String, TableWatch]
+  table : String
+  key : String
+  id : Int64
+}
+
+pub fn Sql::has_table_watch(self : Sql, table : String) -> Bool {
+  self.watches.contains(table)
+}
+
+// Count eligible scopes as they change so a step never has to walk them.
+fn TableWatch::forget(self : TableWatch, key : String, s : WriteScope) -> Unit {
+  self.before_step = None
+  if !s.once { self.reusable -= 1 }
+  self.scopes.remove(key)
+}
+
+pub fn Sql::watch_table(self : Sql, table : String, key : String, once : Bool) -> WatchLease {
+  let gen = self.table_generation(table)
+  let w = match self.watches.get(table) {
+    Some(old) if old.through == gen => old
+    _ => {
+      let fresh = TableWatch::{ reusable: 0, through: gen, before_step: None, scopes: Map::new() }
+      self.watches.set(table, fresh)
+      fresh
+    }
+  }
+  w.before_step = None
+  self.next_scope += 1L
+  let id = self.next_scope
+  match w.scopes.get(key) { Some(s) => w.forget(key, s); None => () }
+  if !once { w.reusable += 1 }
+  w.scopes.set(key, WriteScope::{ id, start: gen, once, held: false, records: Map::new() })
+  WatchLease::{ watches: self.watches, table, key, id }
+}
+
+pub fn WatchLease::finish(self : WatchLease) -> Bool {
+  let w = match self.watches.get(self.table) { Some(w) => w; None => return false }
+  match w.scopes.get(self.key) {
+    Some(s) if s.id == self.id && !s.held => {
+      w.before_step = None
+      s.start = w.through
+      s.held = true
+      s.records.clear()
+      true
+    }
+    _ => false
+  }
+}
+
+/// Check that this lease is still held for reuse. Tracked writes stay available to the reader.
+/// The caller must still check continuous generation coverage.
+pub fn WatchLease::held_for_reuse(self : WatchLease) -> Bool {
+  let w = match self.watches.get(self.table) { Some(w) => w; None => return false }
+  match w.scopes.get(self.key) {
+    Some(s) => s.id == self.id && s.held && !s.once
+    None => false
+  }
+}
+
+pub fn WatchLease::release(self : WatchLease) -> Unit {
+  let w = match self.watches.get(self.table) { Some(w) => w; None => return }
+  match w.scopes.get(self.key) {
+    Some(s) if s.id == self.id => {
+      w.forget(self.key, s)
+      if w.scopes.length() == 0 { self.watches.remove(self.table) }
+    }
+    _ => ()
+  }
+}
+
+pub fn Sql::watched_since(self : Sql, table : String, key : String, since : Int64) -> Option[WriteScope] {
+  let w = match self.watches.get(table) { Some(w) => w; None => return None }
+  if w.through != self.table_generation(table) || since > w.through { return None }
+  match w.scopes.get(key) {
+    Some(s) if s.start <= since && (!s.once || s.start == w.through) => Some(s)
+    _ => None
+  }
+}
+
+/// A record made without a statement belongs only to the current request.
+/// The caller may edit the returned map in this call only.
+pub fn Sql::edit_watch(self : Sql, table : String, key : String) -> Option[Map[String, (Int64, String)]] {
+  let w = match self.watches.get(table) { Some(w) => w; None => return None }
+  if w.through != self.table_generation(table) { return None }
+  match w.scopes.get(key) {
+    Some(s) if !s.held => {
+      w.before_step = None
+      Some(s.records)
+    }
+    _ => None
+  }
+}
+
+pub fn Sql::discard_watch(self : Sql, table : String, key : String) -> Unit {
+  let w = match self.watches.get(table) { Some(w) => w; None => return }
+  let s = match w.scopes.get(key) { Some(s) => s; None => return }
+  w.forget(key, s)
+  if w.scopes.length() == 0 { self.watches.remove(table) }
+}
+
+/// Extend coverage by one accounted-for statement. Only its caller may
+/// record the change, before returning control to the next writer.
+pub fn Sql::watch_written(self : Sql, table : String, key : String, before : Int64, known : Bool) -> Option[Map[String, (Int64, String)]] {
+  let w = match self.watches.get(table) { Some(w) => w; None => return None }
+  let after = self.table_generation(table)
+  if !known || w.through != before || after != before + 1L {
+    self.watches.remove(table)
+    return None
+  }
+  w.before_step = None
+  w.through = after
+  match w.scopes.get(key) { Some(s) => Some(s.records); None => None }
+}
+
+/// An index changes the schema generation but no ordinary row. Advance only
+/// continuous coverage, preserving any earlier disqualification in this step.
+fn Sql::index_watches(self : Sql) -> Unit {
+  if self.watches.length() == 0 { return }
+  for table in self.watches.keys() {
+    let w = match self.watches.get(table) { Some(w) => w; None => continue }
+    if w.reusable == 0 || w.through + 1L != self.table_generation(table) { continue }
+    if table == "" || sql_plain_name_end(table, 0) != table.length() || sql_ascii_lower(table).starts_with("sqlite_") { continue }
+    if w.before_step == Some(w.through) { w.before_step = Some(w.through + 1L) }
+    w.through += 1L
+  }
+}
+
+fn Sql::begin_watched_step(self : Sql) -> Unit {
+  if self.watches.length() == 0 { return }
+  for table in self.watches.keys() {
+    match self.watches.get(table) {
+      Some(w) => w.before_step = Some(self.table_generation(table))
+      None => ()
+    }
+  }
+}
+
+/// A preemption report alone does not prove that the host rolled back.
+/// Check once, only if the rollback was the sole change to a reusable watch.
+fn Sql::end_preempted_step(self : Sql) -> Unit {
+  if self.watches.length() == 0 { return }
+  let mut confirmed = false
+  for table in self.watches.keys() {
+    let w = match self.watches.get(table) { Some(w) => w; None => continue }
+    if w.reusable == 0 || w.before_step != Some(w.through) || self.table_generation(table) != w.through + 1L {
+      self.watches.remove(table)
+      continue
+    }
+    if !confirmed {
+      if !self.confirmed_autocommit() {
+        self.watches.clear()
+        return
+      }
+      confirmed = true
+    }
+    w.through += 1L
+    w.before_step = None
+  }
+}

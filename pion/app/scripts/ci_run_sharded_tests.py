@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sharded Pion package test runner with strict `pionc` `-2` batch-token protocol,
-compiler `testmeta` index verification, and exact ordered-line known-upstream-red matching.
+compiler test-list verification, and exact ordered-line known-upstream-red matching.
 
 Protocol (mirrors `AFK-surf/pion` `compiler/src/cli/main.pion` `drv_exec_test_batch`):
   - Invokes `<testbin> -2 <tok> <idx_0> ... <idx_{K-1}>` with a unique per-batch
@@ -16,7 +16,8 @@ Protocol (mirrors `AFK-surf/pion` `compiler/src/cli/main.pion` `drv_exec_test_ba
 Hardening guarantees:
   - Parses `[targets]` in `pion.toml` to exclude non-native `.pion` files during
     discovery, AND cross-checks the discovered ordered test list against the
-    compiled `testmeta` file produced by `pionc` (exiting 2 on any mismatch).
+    one `pionc test --no-run --json` reports for the linked testbin (exiting 2 on
+    any mismatch).
   - Fails loudly (exit 2) if `pkg_dir` or `pion.toml` is missing, the package has
     0 tests, filters match 0 tests, the requested shard has 0 tests, or any entry
     in `--known-fail-file` does not exist in the unsharded filtered test set.
@@ -95,32 +96,6 @@ def discover_tests(pkg_dir: str) -> list[tuple[int, str, str]]:
     return out
 
 
-def unescape_testmeta_line(s: str) -> str:
-    """Exact port of `drv_testmeta_unescape` from `AFK-surf/pion` `main.pion`."""
-    out: list[str] = []
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if ch == "\\" and i + 1 < n:
-            nxt = s[i + 1]
-            if nxt == "\\":
-                out.append("\\")
-            elif nxt == "n":
-                out.append("\n")
-            elif nxt == "r":
-                out.append("\r")
-            elif nxt == "t":
-                out.append("\t")
-            else:
-                out.append(ch + nxt)
-            i += 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
-
-
 def parse_batch_tokens(out: str, tok: str) -> tuple[int, bool, str]:
     """Exact port of `drv_parse_batch_tokens` from `AFK-surf/pion` `main.pion`."""
     tlen = len(tok)
@@ -193,142 +168,74 @@ def match_known_fail(spec: dict, returncode: int, full_detail: str) -> tuple[boo
     return True, ""
 
 
-def resolve_shard_tmp_parent(cas_dir: str) -> str | None:
-    """Return a writable directory on the same filesystem as `cas_dir` (or `None` to use system temp).
-
-    `pionc` stages compiled objects under `$PION_CACHE_DIR` (`ws_stage/`, `ssa_tmp/`) and atomically
-    `rename()`s them into `$PION_CACHE_DIR/obj/` (which is symlinked to `cas_dir/obj`). When `/tmp`
-    is a separate filesystem (e.g. `tmpfs`), placing `iso_cas` under `/tmp` fails `rename()` with
-    `EXDEV` (`failed to publish CAS object`). Placing the temp dir beside `cas_dir` avoids `EXDEV`
-    without polluting `cas_dir` itself.
-    """
-    abs_cas = os.path.abspath(cas_dir)
-    os.makedirs(abs_cas, exist_ok=True)
-    cas_dev = os.stat(abs_cas).st_dev
-    default_tmp = tempfile.gettempdir()
-    try:
-        if os.stat(default_tmp).st_dev == cas_dev:
-            return None
-    except OSError:
-        pass
-    parent = os.path.dirname(abs_cas)
-    for cand in (parent, abs_cas):
-        try:
-            if (
-                cand
-                and os.path.isdir(cand)
-                and os.stat(cand).st_dev == cas_dev
-                and os.access(cand, os.W_OK | os.X_OK)
-            ):
-                return cand
-        except OSError:
-            continue
-    return None
-
-
-def prepare_isolated_cas(cas_dir: str, tmp_dir: str) -> tuple[str, str, str]:
-    """Create an isolated `testbin/`+`testmeta/` CAS view sharing cached build artifacts and git checkouts.
-
-    CRITICAL invariants matching `AFK-surf/pion` `compiler/src/cli/main.pion`:
-    - `pins/` (and per-process staging dirs like `priv_obj/`, `testbin/`, `testmeta/`) MUST be real
-      directories (`lstat_kind == 2`), NEVER symlinks: `drv_cas_pin_open` refuses a symlinked `pins/`
-      and returns `lock_handle = -1`, which disables CAS object publication (`can_publish = false`) AND
-      triggers an infinite `chunk_evicted` retry loop in `reap_one_worker` whenever a worker compiles
-      a split package (`sfpages`, `sffixture`, etc.) that reuses any cached chunk `.o` from `obj/`.
-    - When `PION_CACHE_DIR` is set, `pionc` resolves git checkouts at `$PION_CACHE_DIR/git` (and
-      canonicalizes it via `drv_git_cache_root`), so symlinking `git` to `$CAS/git` or sibling
-      `~/.cache/pion/git` avoids re-cloning git deps while preserving a real `<git>/pins/` directory.
-    """
-    abs_cas = os.path.abspath(cas_dir)
-    os.makedirs(abs_cas, exist_ok=True)
-    iso_cas = os.path.join(tmp_dir, "cas")
-    tb_dir = os.path.join(iso_cas, "testbin")
-    tm_dir = os.path.join(iso_cas, "testmeta")
-    os.makedirs(tb_dir, exist_ok=True)
-    os.makedirs(tm_dir, exist_ok=True)
-    for local_sub in ("pins", "priv_obj"):
-        os.makedirs(os.path.join(iso_cas, local_sub), exist_ok=True)
-    for sub in ("obj", "sig", "ccver", "ssa", "bin", "rt", "usig", "hstat"):
-        real_sub = os.path.join(abs_cas, sub)
-        os.makedirs(real_sub, exist_ok=True)
-        os.symlink(real_sub, os.path.join(iso_cas, sub))
-    git_in_cas = os.path.join(abs_cas, "git")
-    sibling_git = os.path.join(os.path.dirname(abs_cas), "git")
-    if os.path.isdir(git_in_cas):
-        real_git = git_in_cas
-    elif os.path.isdir(sibling_git):
-        real_git = sibling_git
-    else:
-        os.makedirs(git_in_cas, exist_ok=True)
-        real_git = git_in_cas
-    os.symlink(real_git, os.path.join(iso_cas, "git"))
-    return iso_cas, tb_dir, tm_dir
-
-
 def build_and_find_testbin(
     pionc: str,
     pkg_dir: str,
     tmp_dir: str,
     all_tests: list[tuple[int, str, str]],
-) -> str:
-    """Link `<pkg_dir>`'s testbin into an isolated `testbin/`+`testmeta/` dir while sharing CAS `obj`/`sig`/`ccver`/`git`,
-    and cross-check the compiler's `testmeta` ordered test list against `all_tests`."""
-    cas_dir = os.environ.get("PION_CACHE_DIR") or os.path.expanduser("~/.cache/pion/cas")
-    iso_cas, tb_dir, tm_dir = prepare_isolated_cas(cas_dir, tmp_dir)
+) -> tuple[str, dict[str, str]]:
+    """Link `<pkg_dir>`'s testbin with `pionc test --release --no-run --json -o <tmp_dir>/testbin` (pionc's own
+    build-only contract, on the real CAS) and cross-check the compiler's ordered test list against `all_tests`."""
+    out_bin = os.path.join(tmp_dir, "testbin")
     env = os.environ.copy()
-    env["PION_CACHE_DIR"] = iso_cas
-    # Linking only needs the compiled testbin + testmeta; never run motion judge or FPS sweeps on the probe test.
+    # Linking runs no test; keep motion judge and FPS sweeps out of the build's environment.
     env.pop("MBUI_TEST_MOTION", None)
     env.pop("MBUI_TEST_FPS", None)
-    filter_arg = all_tests[0][2] if all_tests else "__pion_ci_build_only_no_match__"
-    r_link = subprocess.run(
-        [pionc, "test", "--release", "--filter", filter_arg, pkg_dir],
+    r = subprocess.run(
+        [pionc, "test", "--release", "--no-run", "--json", "-o", out_bin, pkg_dir],
         capture_output=True,
         text=True,
         env=env,
     )
-    bins = [
-        p
-        for p in glob.glob(os.path.join(tb_dir, "*"))
-        if os.path.isfile(p) and os.access(p, os.X_OK)
-    ]
-    if not bins:
+    if r.returncode != 0:
         sys.stderr.write(
-            f"FAIL: pionc test build failed for {pkg_dir} (rc={r_link.returncode}):\n{r_link.stdout}\n{r_link.stderr}\n"
+            f"FAIL: pionc test --no-run failed for {pkg_dir} (rc={r.returncode}):\n{r.stdout}\n{r.stderr}\n"
         )
         sys.exit(2)
-    if len(bins) != 1:
-        sys.stderr.write(f"FAIL: expected 1 compiled testbin in {tb_dir}, found {len(bins)}: {bins}\n")
+    try:
+        payload = json.loads(r.stdout)
+    except json.JSONDecodeError as e:
+        sys.stderr.write(f"FAIL: pionc test --no-run --json printed no JSON for {pkg_dir} ({e}):\n{r.stdout}\n{r.stderr}\n")
+        sys.exit(2)
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        sys.stderr.write(f"FAIL: pionc test --no-run --json did not report ok for {pkg_dir}:\n{r.stdout}\n{r.stderr}\n")
+        sys.exit(2)
+    bins = payload.get("binaries")
+    if not isinstance(bins, list) or len(bins) != 1 or not isinstance(bins[0], dict):
+        n = len(bins) if isinstance(bins, list) else -1
+        sys.stderr.write(f"FAIL: expected 1 compiled testbin for {pkg_dir}, pionc reported {n}:\n{r.stdout}\n")
+        sys.exit(2)
+    binary = bins[0].get("binary")
+    if not isinstance(binary, str) or not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        sys.stderr.write(f"FAIL: pionc's testbin for {pkg_dir} is missing or not executable: {binary!r}\n")
+        sys.exit(2)
+    if os.path.realpath(binary) != os.path.realpath(out_bin):
+        sys.stderr.write(f"FAIL: pionc linked {pkg_dir}'s testbin at {binary!r}, not the asked {out_bin!r}\n")
+        sys.exit(2)
+    bin_env = bins[0].get("env", {})
+    if not isinstance(bin_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in bin_env.items()):
+        sys.stderr.write(f"FAIL: pionc reported a malformed env for {pkg_dir}'s testbin: {bin_env!r}\n")
+        sys.exit(2)
+    compiled_names = bins[0].get("tests")
+    if not isinstance(compiled_names, list) or not all(isinstance(x, str) for x in compiled_names):
+        sys.stderr.write(f"FAIL: pionc reported no test list for {pkg_dir}: {compiled_names!r}\n")
         sys.exit(2)
 
-    # Cross-check compiler `testmeta` ordered test list against source-discovered `all_tests`.
-    bin_base = os.path.basename(bins[0])
-    meta_files = [p for p in glob.glob(os.path.join(tm_dir, "*")) if os.path.isfile(p)]
-    matched_meta: list[str] | None = None
-    for mp in meta_files:
-        raw_lines = open(mp, encoding="utf-8").read().splitlines()
-        if raw_lines and raw_lines[0].strip() == bin_base:
-            matched_meta = [unescape_testmeta_line(ln) for ln in raw_lines[1:]]
-            break
-    if matched_meta is None:
-        sys.stderr.write(
-            f"FAIL: compiler testmeta for testbin {bin_base!r} not found in {tm_dir} (files={meta_files})\n"
-        )
-        sys.exit(2)
+    # Cross-check the compiler's ordered test list against source-discovered `all_tests`.
     discovered_names = [name for _, _, name in all_tests]
-    if discovered_names != matched_meta:
+    if discovered_names != compiled_names:
         sys.stderr.write(
             f"FAIL: test index order mismatch between discover_tests ({len(discovered_names)}) "
-            f"and compiler testmeta ({len(matched_meta)}) for {pkg_dir}\n"
+            f"and pionc's test list ({len(compiled_names)}) for {pkg_dir}\n"
         )
-        for i in range(max(len(discovered_names), len(matched_meta))):
+        for i in range(max(len(discovered_names), len(compiled_names))):
             d = discovered_names[i] if i < len(discovered_names) else "<EOF>"
-            m = matched_meta[i] if i < len(matched_meta) else "<EOF>"
+            m = compiled_names[i] if i < len(compiled_names) else "<EOF>"
             if d != m:
-                sys.stderr.write(f"  first diff at idx {i}: discovered={d!r} vs testmeta={m!r}\n")
+                sys.stderr.write(f"  first diff at idx {i}: discovered={d!r} vs pionc={m!r}\n")
                 break
         sys.exit(2)
-    return bins[0]
+    return binary, bin_env
 
 
 def parse_fps_list(raw: str | None) -> list[int | None]:
@@ -469,6 +376,7 @@ def save_testbin(
     dst_bin: str,
     pkg_dir: str,
     all_tests: list[tuple[int, str, str]],
+    bin_env: dict[str, str],
 ) -> None:
     """Save a compiled testbin + companion metadata for same-job reuse across steps."""
     os.makedirs(os.path.dirname(os.path.abspath(dst_bin)), exist_ok=True)
@@ -480,6 +388,7 @@ def save_testbin(
         "pkg_dir": os.path.abspath(pkg_dir),
         "binary_sha256": sha256_file(dst_bin),
         "tests": [name for _, _, name in all_tests],
+        "env": bin_env,
     }
     tmp_meta = f"{testbin_meta_path(dst_bin)}.tmp.{os.getpid()}"
     with open(tmp_meta, "w", encoding="utf-8") as f:
@@ -491,7 +400,7 @@ def verify_reused_testbin(
     bin_path: str,
     pkg_dir: str,
     all_tests: list[tuple[int, str, str]],
-) -> str:
+) -> tuple[str, dict[str, str]]:
     """Verify a same-job saved testbin matches `pkg_dir`, `binary_sha256`, and discovered `tests`."""
     if not (os.path.isfile(bin_path) and os.access(bin_path, os.X_OK)):
         sys.stderr.write(f"FAIL: --reuse-testbin binary not found or not executable: {bin_path}\n")
@@ -521,7 +430,11 @@ def verify_reused_testbin(
             f"vs discovered={len(discovered_names)}\n"
         )
         sys.exit(2)
-    return bin_path
+    saved_env = meta.get("env")
+    if not isinstance(saved_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in saved_env.items()):
+        sys.stderr.write(f"FAIL: --reuse-testbin companion metadata has no testbin env: {mp}\n")
+        sys.exit(2)
+    return bin_path, saved_env
 
 
 def build_chunks(
@@ -563,6 +476,12 @@ def main() -> int:
     ap.add_argument("--include-file", action="append", default=[])
     ap.add_argument("--include-file-substr", action="append", default=[])
     ap.add_argument("--exclude-file-substr", action="append", default=[])
+    ap.add_argument(
+        "--include-name-substr",
+        action="append",
+        default=[],
+        help="Also select tests whose name contains this (union with the file selectors), so a few single tests ride on the same linked testbin",
+    )
     ap.add_argument("--known-fail-file", default=None)
     ap.add_argument("--weights-file", default=None)
     ap.add_argument("--save-testbin", default=None)
@@ -633,12 +552,25 @@ def main() -> int:
             )
             return 2
 
-    has_include = bool(args.include_file or args.include_file_substr)
+    if args.include_name_substr:
+        unmatched_names = [
+            s for s in args.include_name_substr if not any(s in name for _, _, name in eligible)
+        ]
+        if unmatched_names:
+            sys.stderr.write(
+                f"FAIL: --include-name-substr selector(s) matched 0 tests in {args.pkg_dir}: {unmatched_names} "
+                f"(exclude={args.exclude_file_substr}, total={len(all_tests)})\n"
+            )
+            return 2
+
+    has_include = bool(args.include_file or args.include_file_substr or args.include_name_substr)
     exact_files = set(args.include_file)
     selected: list[tuple[int, str, str]] = []
     for idx, fn, name in eligible:
         if has_include and not (
-            fn in exact_files or any(s in fn for s in args.include_file_substr)
+            fn in exact_files
+            or any(s in fn for s in args.include_file_substr)
+            or any(s in name for s in args.include_name_substr)
         ):
             continue
         selected.append((idx, fn, name))
@@ -646,7 +578,7 @@ def main() -> int:
     if not selected:
         sys.stderr.write(
             f"FAIL: 0 tests matched filters in {args.pkg_dir} "
-            f"(include_file={args.include_file}, include={args.include_file_substr}, exclude={args.exclude_file_substr}, total={len(all_tests)})\n"
+            f"(include_file={args.include_file}, include={args.include_file_substr}, include_name={args.include_name_substr}, exclude={args.exclude_file_substr}, total={len(all_tests)})\n"
         )
         return 2
 
@@ -674,15 +606,13 @@ def main() -> int:
 
     any_failed = False
     t_all = time.monotonic()
-    cas_dir = os.environ.get("PION_CACHE_DIR") or os.path.expanduser("~/.cache/pion/cas")
-    tmp_parent = None if args.reuse_testbin else resolve_shard_tmp_parent(cas_dir)
-    with tempfile.TemporaryDirectory(prefix="pion-shard-", dir=tmp_parent) as tmp_dir:
+    with tempfile.TemporaryDirectory(prefix="pion-shard-") as tmp_dir:
         if args.reuse_testbin:
-            testbin = verify_reused_testbin(args.reuse_testbin, args.pkg_dir, all_tests)
+            testbin, bin_env = verify_reused_testbin(args.reuse_testbin, args.pkg_dir, all_tests)
         else:
-            testbin = build_and_find_testbin(pionc, args.pkg_dir, tmp_dir, all_tests)
+            testbin, bin_env = build_and_find_testbin(pionc, args.pkg_dir, tmp_dir, all_tests)
             if args.save_testbin:
-                save_testbin(testbin, args.save_testbin, args.pkg_dir, all_tests)
+                save_testbin(testbin, args.save_testbin, args.pkg_dir, all_tests, bin_env)
         weighted_chunks = build_chunks(
             shard_tests,
             args.chunk_size,
@@ -695,14 +625,14 @@ def main() -> int:
         # Schedule all (fps, chunk) work items through ONE shared ThreadPoolExecutor,
         # ordering higher-FPS and heavier chunks first so heavy tests never sit behind
         # a cross-FPS barrier idling worker cores.
+        # Each pass runs the testbin under the env pionc gives it (`PION_TEST_PKG_DIR`), as `pionc test` does.
         pass_envs: dict[int | None, dict[str, str] | None] = {}
         for fps in fps_passes:
-            if fps is None:
-                pass_envs[fps] = None
-            else:
-                e = os.environ.copy()
+            e = os.environ.copy()
+            e.update(bin_env)
+            if fps is not None:
                 e["MBUI_TEST_FPS"] = str(fps)
-                pass_envs[fps] = e
+            pass_envs[fps] = e
 
         work_items: list[tuple[float, int, int, int | None, list[tuple[int, str]]]] = []
         for pass_idx, fps in enumerate(fps_passes):

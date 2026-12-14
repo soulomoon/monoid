@@ -1,4 +1,5 @@
 import "base_codec"
+import "crypto"
 import "sql"
 import "store"
 
@@ -44,6 +45,9 @@ fn prepare_profile(address : String, p : base_codec::Json, lang : String, served
   ]
   match share { Some(sh) => if j_str(sh, "host") != "" { push_opt_str(fields, "host", j_opt_str(sh, "host")) }; None => () }
   push_opt_bool(fields, "serves", j_opt_bool(p, "serves"))
+  if j_opt_bool(p, "machine").unwrap_or(false) {
+    fields.push(("machine", base_codec::json_bool(true)))
+  }
   // (the row the accounts' list merges, `views.ts` `profileRowsOf`, where its decoration made one: `present`'s
   // `profile_kept`)
   match base_codec::json_get(p, "listed") {
@@ -55,58 +59,388 @@ fn prepare_profile(address : String, p : base_codec::Json, lang : String, served
   base_codec::json_obj(fields)
 }
 
+/// What the accounts' rows were made of when last read (`profile_station_parts` given it): each station's rows as
+/// prepared, by the revision of its part and the length of the rows kept of it (`rows`); each station's part as read,
+/// by its text (`docs`); and, by what was read of every station (`said`), what was returned (`parts`). A read that
+/// finds a station's rows as they were parses none of them again (SQLite is not even asked for their text), and one that
+/// finds every station's as it was returns the same values, so what is made of them can be kept by reference.
+pub struct ProfilePartsMemo {
+  mut key : String
+  rows : Map[String, (String, Array[base_codec::Json])]
+  docs : Map[String, (String, base_codec::Json)]
+  mut said : String
+  mut parts : Array[(String, base_codec::Json, Array[base_codec::Json])]
+  /// How many stations' rows or parts were parsed (each a `json_parse`) since it was made: what is held to none
+  /// where nothing of them moved.
+  mut parsed : Int
+}
+
+pub fn ProfilePartsMemo::new() -> ProfilePartsMemo {
+  ProfilePartsMemo::{ key: "", rows: Map::new(), docs: Map::new(), said: "", parts: [], parsed: 0 }
+}
+
+pub fn ProfilePartsMemo::clear(self : ProfilePartsMemo) -> Unit {
+  self.key = ""
+  self.rows.clear()
+  self.docs.clear()
+  self.said = ""
+  self.parts = []
+}
+
+/// Drops a workspace's (and its stations') memoized rows and docs, forcing a fresh read.
+pub fn ProfilePartsMemo::forget_workspace(self : ProfilePartsMemo, ws : String, stations : Array[String] = []) -> Unit {
+  let prefix = if ws.length() > 0 { ws + "/" } else { "" }
+  for address in self.rows.keys() {
+    if stations.contains(address) || (prefix.length() > 0 && address.starts_with(prefix)) {
+      self.rows.remove(address)
+    }
+  }
+  for address in self.docs.keys() {
+    if stations.contains(address) || (prefix.length() > 0 && address.starts_with(prefix)) {
+      self.docs.remove(address)
+    }
+  }
+  self.said = ""
+  self.parts = []
+}
+
+/// Drops a single station's memoized rows and doc, forcing a fresh read.
+pub fn ProfilePartsMemo::forget_station(self : ProfilePartsMemo, address : String) -> Unit {
+  self.rows.remove(address)
+  self.docs.remove(address)
+  self.said = ""
+  self.parts = []
+}
+
+/// How many stations' rows or parts it parsed.
+pub fn ProfilePartsMemo::parsed(self : ProfilePartsMemo) -> Int {
+  self.parsed
+}
+
+/// A station's rows as kept, as the memo knows them: by its part's revision and the content digest kept beside
+/// `profile_row.rows` (none where either is missing, e.g. a row an older core put in, never taken as known).
+fn ppm_rows_key(rev : base_codec::Json, digest : Option[String]) -> Option[String] {
+  match (rev, digest) {
+    (base_codec::Json::Num(_, _), Some(d)) if d.length() > 0 => Some(base_codec::json_stringify(rev) + "\u{2}" + d)
+    _ => None
+  }
+}
+
+/// The stations whose rows the memo holds, as the statement matches them (`\u{1}address\u{2}rev\u{2}digest\u{1}`).
+fn ppm_known(memo : Option[ProfilePartsMemo], ws : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_char('\u{1}')
+  match memo {
+    Some(m) => {
+      let prefix = if ws.length() > 0 { ws + "/" } else { "" }
+      for address in m.rows.keys() {
+        if prefix.length() > 0 && !address.starts_with(prefix) { continue }
+        match m.rows.get(address) {
+          Some((k, _)) => {
+            sb.write_string(address)
+            sb.write_char('\u{2}')
+            sb.write_string(k)
+            sb.write_char('\u{1}')
+          }
+          None => ()
+        }
+      }
+    }
+    None => ()
+  }
+  sb.to_string()
+}
+
+let SQL_UPSERT_PROFILE_ROW : String = "INSERT OR REPLACE INTO profile_row(address,key,rows,profiled) SELECT address,?,?,? FROM station_part_profiles WHERE address=? AND profiled_rev=?"
+
 fn kept_stations_for_profiles(
   db : sql::Sql, ws : String, lang : String, served : (String) -> Bool,
   decorate : (base_codec::Json) -> base_codec::Json, allowed : Option[(String) -> Bool],
   prepared : Map[String, Array[base_codec::Json]],
   read : Map[String, Bool] = Map::new(),
+  memo : Option[ProfilePartsMemo] = None,
+  said : Option[StringBuilder] = None,
 ) -> sql::SqlResult[Array[store::StationDocRow]] {
   if !db.is_read_only() { store::kept_for_language(db, lang) }
   let key = profile_rows_key(lang)
+  match memo {
+    Some(m) => {
+      let mk = key + "\u{1}" + db.id.to_string()
+      if m.key != mk {
+        m.clear()
+        m.key = mk
+      }
+    }
+    None => ()
+  }
   // A source without projected profiles can get its profiles from the cloud roster or
   // a nested legacy overview. Preserve that merge on its normal path.
-  let bindings = "CASE WHEN json_array_length(p.profiled,'$.machineLogins') > 0 THEN " +
-  "(SELECT json_group_array(json_object('runtime',value->'$.runtime','email',value->'$.email','machine',value->'$.machine','access',json_object('kind',value->'$.access.kind'))) " +
-  "FROM json_each(p.profiled,'$.profiles') WHERE type='object') END"
-  let stmt = "SELECT s.address,s.confirmed,CASE WHEN r.rows IS NULL AND coalesce(json_array_length(p.profiled,'$.profiles'),0)=0 THEN s.json ELSE " +
-  "json_object('id',s.json->'$.id','name',s.json->'$.name','online',s.json->'$.online','sharing',s.json->'$.sharing'," +
-  "'shareAllowAuto',s.json->'$.shareAllowAuto','autoChats',s.json->'$.autoChats','mesh',s.json->'$.mesh'," +
-  "'machineLogins',p.profiled->'$.machineLogins','machineProfileBindings',json(" + bindings + ")) END," +
-  "r.rows,CASE WHEN r.rows IS NULL THEN p.profiled END,p.profiled_rev FROM station AS s LEFT JOIN station_part_profiles p ON p.address=s.address " +
+  let stmt_head = "SELECT s.address,s.confirmed,CASE WHEN r.rows IS NULL AND coalesce(json_array_length(p.profiled,'$.profiles'),0)=0 THEN s.json ELSE " +
+  "json_object('id',s.json->'$.id','name',s.json->'$.name','online',s.json->'$.online','sharing',p.profiled->'$.sharing'," +
+  "'shareAllowAuto',p.profiled->'$.shareAllowAuto','autoChats',p.profiled->'$.autoChats','mesh',p.profiled->'$.mesh'," +
+  "'machineLogins',p.profiled->'$.machineLogins') END,"
+  let stmt_tail = " FROM station AS s LEFT JOIN station_part_profiles p ON p.address=s.address " +
   "LEFT JOIN profile_row r ON r.address=s.address AND r.key=?1 WHERE s.kind='overview' AND (?2='' OR substr(s.address,1,length(?2)+1)=?2||'/') ORDER BY s.address"
-  let rows = match db.all(stmt, params=[base_codec::json_str(key),base_codec::json_str(ws)]) {
+  // (the rows of a station the memo holds as they are kept now are not asked for: `?3`, what it holds; unmemoized callers keep the lean query)
+  let rows_res = match memo {
+    Some(_) =>
+    db.all(
+      stmt_head +
+      "CASE WHEN instr(?3,char(1)||s.address||char(2)||p.profiled_rev||char(2)||r.profiled||char(1))>0 THEN NULL ELSE r.rows END," +
+      "CASE WHEN r.rows IS NULL THEN p.profiled END,p.profiled_rev,r.profiled" + stmt_tail,
+      params=[base_codec::json_str(key), base_codec::json_str(ws), base_codec::json_str(ppm_known(memo, ws))],
+    )
+    None =>
+    db.all(
+      stmt_head + "r.rows,CASE WHEN r.rows IS NULL THEN p.profiled END,p.profiled_rev" + stmt_tail,
+      params=[base_codec::json_str(key), base_codec::json_str(ws)],
+    )
+  }
+  let rows = match rows_res {
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     sql::SqlResult::Ok(rs) => rs
   }
   let overviews : Array[store::StationDocRow] = []
+  let seen : Map[String, Bool] = Map::new()
+  let pending_digests : Array[(String, String, base_codec::Json, Array[base_codec::Json])] = []
+  let pending_inserts : Array[(String, String, String, base_codec::Json)] = []
   for r in rows {
     let address = sql::col_text(r,0)
-    match allowed { Some(f) => if !f(address) { continue }; _ => () }
+    let rows_key = if memo.is_some() { ppm_rows_key(r[5], sql::col_opt_text(r,6)) } else { None }
+    let ok = match allowed { Some(f) => f(address); _ => true }
+    // (what was read of the station, as the memo tells a read like the last: whether it may be read, its part, its
+    // rows' revision)
+    match said {
+      Some(sb) => {
+        sb.write_string(address)
+        sb.write_char('\u{2}')
+        sb.write_string(if ok { "1" } else { "0" })
+        sb.write_string(sql::col_text(r,2))
+        sb.write_char('\u{2}')
+        // (rows of no revision known: their text, and what they would be made of, said whole)
+        match rows_key {
+          Some(k) => sb.write_string(k)
+          None => {
+            sb.write_char('\u{3}')
+            sb.write_string(sql::col_text(r,3))
+            sb.write_char('\u{3}')
+            sb.write_string(sql::col_text(r,4))
+          }
+        }
+        sb.write_char('\u{1}')
+      }
+      None => ()
+    }
+    if !ok { continue }
     overviews.push(store::StationDocRow::{address, kind: "overview", json: sql::col_text(r,2), confirmed: sql::col_opt_int64(r,1)})
     read.set(address, true)
-    match base_codec::json_parse(sql::col_text(r,3)) {
-      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(items)) => { prepared.set(address,items); continue }
+    seen.set(address, true)
+    let rows_text = sql::col_opt_text(r,3)
+    // (its rows as the memo holds them: not asked for, as kept at the same revision)
+    match (memo, rows_text, rows_key) {
+      (Some(m), None, Some(k)) =>
+      match m.rows.get(address) {
+        Some((was, items)) if was == k => { prepared.set(address, items); continue }
+        _ => ()
+      }
       _ => ()
+    }
+    match rows_text {
+      Some(text) => {
+        match memo { Some(m) => m.parsed += 1; None => () }
+        match base_codec::json_parse(text) {
+          base_codec::JsonParseResult::Ok(base_codec::Json::Arr(items)) => {
+            match rows_key {
+              Some(k) => match memo {
+                Some(m) => m.rows.set(address, (k, items))
+                None => ()
+              }
+              None => match (memo, r[5]) {
+                (Some(_), base_codec::Json::Num(_, _)) if !db.is_read_only() => {
+                  let digest = crypto::sha256_hex(text.to_bytes())
+                  pending_digests.push((address, digest, r[5], items))
+                }
+                _ => ()
+              }
+            }
+            prepared.set(address, items)
+            continue
+          }
+          _ => ()
+        }
+      }
+      None => match memo { Some(m) => m.rows.remove(address); None => () }
     }
     let profs = j_arr(parse_json_or_null(sql::col_text(r,4)), "profiles")
     if profs.length() == 0 { continue }
-    let (items, _) = keep_prepared_profiles(db,address,profs,lang,key,r[5],served,decorate)
+    let items = prepare_profile_items(db.id, address, profs, lang, key, served, decorate, None)
+    if !db.is_read_only() {
+      let rows_json = base_codec::json_stringify(base_codec::json_arr(items))
+      let digest = crypto::sha256_hex(rows_json.to_bytes())
+      pending_inserts.push((address, rows_json, digest, r[5]))
+    }
     prepared.set(address, items)
+  }
+  if !db.is_read_only() && (pending_digests.length() > 0 || pending_inserts.length() > 0) {
+    let committed_digests : Array[(String, String, Array[base_codec::Json])] = []
+    let run_writes = fn(run : (String, Array[base_codec::Json]) -> sql::SqlResult[Int]) -> sql::SqlResult[Unit] {
+      for i in 0..<pending_digests.length() {
+        let (address, digest, rev, items) = pending_digests[i]
+        match run(
+          "UPDATE profile_row SET profiled = ? WHERE address = ? AND key = ? AND (profiled IS NULL OR profiled = '') AND EXISTS (SELECT 1 FROM station_part_profiles WHERE address = ? AND profiled_rev = ?)",
+          [base_codec::json_str(digest), base_codec::json_str(address), base_codec::json_str(key), base_codec::json_str(address), rev],
+        ) {
+          sql::SqlResult::Ok(n) if n > 0 => match ppm_rows_key(rev, Some(digest)) {
+            Some(k) => committed_digests.push((address, k, items))
+            None => ()
+          }
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          _ => ()
+        }
+      }
+      for i in 0..<pending_inserts.length() {
+        let (address, rows_json, digest, rev) = pending_inserts[i]
+        match run(
+          SQL_UPSERT_PROFILE_ROW,
+          [base_codec::json_str(key), base_codec::json_str(rows_json), base_codec::json_str(digest), base_codec::json_str(address), rev],
+        ) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          _ => ()
+        }
+      }
+      sql::SqlResult::Ok(())
+    }
+    let flushed = match db.in_transaction() {
+      sql::SqlResult::Ok(true) => run_writes(fn(s, p) { db.run(s, params=p) })
+      _ => sql::Burst::new(db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+        run_writes(fn(s, p) { b.run(s, params=p) })
+      })
+    }
+    match (flushed, memo) {
+      (sql::SqlResult::Ok(_), Some(m)) => {
+        for i in 0..<committed_digests.length() {
+          let (address, k, items) = committed_digests[i]
+          m.rows.set(address, (k, items))
+        }
+      }
+      _ => ()
+    }
+  }
+  // (a station gone, or no longer read, let go of)
+  match memo {
+    Some(m) => {
+      let prefix = if ws.length() > 0 { ws + "/" } else { "" }
+      for address in m.rows.keys() {
+        if (prefix.length() == 0 || address.starts_with(prefix)) && seen.get(address).is_none() { m.rows.remove(address) }
+      }
+    }
+    None => ()
   }
   store::list_workspace_station_documents(db, ws, overviews=Some(overviews), prefer_roster_name=true)
 }
 
 /// The list and its consumers use the same station row, with the internal window fields kept beside the list's.
+/// Rebuild v4 rows from the station part, since v5 keeps the `machine` flag needed to derive `machineProfileBindings`.
 fn profile_rows_key(lang : String) -> String {
-  "pion/1/" + lang + "/accounts-v3"
+  "pion/1/" + lang + "/accounts-v5"
 }
 
-fn keep_prepared_profiles(db : sql::Sql,address : String,profs : Array[base_codec::Json],lang : String,key : String,revision : base_codec::Json,served : (String) -> Bool,decorate : (base_codec::Json) -> base_codec::Json) -> (Array[base_codec::Json], sql::SqlResult[Int]) {
+fn machine_profile_bindings_of(items : Array[base_codec::Json]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for item in items {
+    let row = base_codec::json_get(item, "row").unwrap_or(base_codec::json_null())
+    let fields : Array[(String, base_codec::Json)] = []
+    match base_codec::json_get(row, "runtime") {
+      Some(v) => fields.push(("runtime", v))
+      None => ()
+    }
+    match base_codec::json_get(item, "email") {
+      Some(v) => fields.push(("email", v))
+      None => ()
+    }
+    match base_codec::json_get(item, "machine") {
+      Some(v) => fields.push(("machine", v))
+      None => ()
+    }
+    let access_kind = match base_codec::json_get(row, "access") {
+      Some(a) => base_codec::json_get(a, "kind").unwrap_or(base_codec::json_null())
+      None => base_codec::json_null()
+    }
+    fields.push(("access", base_codec::json_obj([("kind", access_kind)])))
+    out.push(base_codec::json_obj(fields))
+  }
+  out
+}
+
+fn attach_machine_profile_bindings(doc : base_codec::Json, items : Array[base_codec::Json]) -> base_codec::Json {
+  let has_logins = match base_codec::json_get(doc, "machineLogins") {
+    Some(base_codec::Json::Arr(xs)) => xs.length() > 0
+    _ => false
+  }
+  if !has_logins {
+    return doc
+  }
+  match base_codec::json_get(doc, "machineProfileBindings") {
+    Some(base_codec::Json::Arr(_)) => return doc
+    _ => ()
+  }
+  match doc {
+    base_codec::Json::Obj(fs) => {
+      let next : Array[(String, base_codec::Json)] = []
+      for pair in fs {
+        if pair.0 != "machineProfileBindings" {
+          next.push(pair)
+        }
+      }
+      next.push(("machineProfileBindings", base_codec::json_arr(machine_profile_bindings_of(items))))
+      base_codec::json_obj(next)
+    }
+    _ => doc
+  }
+}
+
+/// Only immutable input objects from the same station and language can share a prepared row.
+pub struct PreparedProfiles {
+  db_id : Int
+  address : String
+  key : String
+  profiles : Array[base_codec::Json]
+  items : Array[base_codec::Json]
+}
+
+pub fn rewrite_kept_profiles_parsed(
+  db : sql::Sql, address : String, key : String, lang : String,
+  profiles : Array[base_codec::Json], revision : Int64, previous : Option[PreparedProfiles],
+  served : (String) -> Bool, decorate : (base_codec::Json) -> base_codec::Json,
+) -> sql::SqlResult[Option[PreparedProfiles]] {
+  if key != profile_rows_key(lang) || profiles.length() == 0 { return sql::SqlResult::Ok(None) }
+  let (items, written) = keep_prepared_profiles(db,address,profiles,lang,key,base_codec::json_int64(revision),served,decorate,previous=previous)
+  match written {
+    sql::SqlResult::Ok(n) if n > 0 => sql::SqlResult::Ok(Some(PreparedProfiles::{ db_id: db.id,address,key,profiles,items }))
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(None)
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+  }
+}
+
+fn prepare_profile_items(db_id : Int, address : String, profs : Array[base_codec::Json], lang : String, key : String, served : (String) -> Bool, decorate : (base_codec::Json) -> base_codec::Json, previous : Option[PreparedProfiles]) -> Array[base_codec::Json] {
   let items : Array[base_codec::Json] = []
-  for p in profs { items.push(prepare_profile(address,decorate(p),lang,served)) }
+  for i in 0..<profs.length() {
+    let p = profs[i]
+    match previous {
+      Some(old) if old.db_id == db_id && old.address == address && old.key == key && i < old.profiles.length() && physical_equal(old.profiles[i], p) => items.push(old.items[i])
+      _ => items.push(prepare_profile(address, decorate(p), lang, served))
+    }
+  }
+  items
+}
+
+fn keep_prepared_profiles(db : sql::Sql,address : String,profs : Array[base_codec::Json],lang : String,key : String,revision : base_codec::Json,served : (String) -> Bool,decorate : (base_codec::Json) -> base_codec::Json,previous : Option[PreparedProfiles] = None) -> (Array[base_codec::Json], sql::SqlResult[Int]) {
+  let items = prepare_profile_items(db.id, address, profs, lang, key, served, decorate, previous)
   if db.is_read_only() { return (items, sql::SqlResult::Ok(0)) }
-  let result = db.run("INSERT OR REPLACE INTO profile_row(address,key,rows) SELECT address,?,? FROM station_part_profiles WHERE address=? AND profiled_rev=?",
-    params=[base_codec::json_str(key),base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(items))),base_codec::json_str(address),revision])
+  let rows_json = base_codec::json_stringify(base_codec::json_arr(items))
+  let digest = crypto::sha256_hex(rows_json.to_bytes())
+  let result = db.run(SQL_UPSERT_PROFILE_ROW,
+    params=[base_codec::json_str(key),base_codec::json_str(rows_json),base_codec::json_str(digest),base_codec::json_str(address),revision])
   (items, result)
 }
 
@@ -135,13 +469,26 @@ pub fn profile_station_parts(
   decorate : Option[(base_codec::Json) -> base_codec::Json] = None,
   shown : Option[(String, base_codec::Json) -> base_codec::Json] = None,
   keep_rows : Bool = false,
+  memo : Option[ProfilePartsMemo] = None,
 ) -> sql::SqlResult[Array[(String, base_codec::Json, Array[base_codec::Json])]] {
   let prepared : Map[String, Array[base_codec::Json]] = Map::new()
   // (the stations whose overview is read: the roster names others too, none of whose part is held)
   let read : Map[String, Bool] = Map::new()
+  // (what is read of every station, where a memo is kept: the same as last time, the same parts returned)
+  let said : Option[StringBuilder] = match memo {
+    Some(_) if keep_rows && decorate.is_some() && db.verified_tables.contains("profile_row") => {
+      let sb = StringBuilder::new()
+      sb.write_string(ws_scope)
+      sb.write_char('\u{1}')
+      sb.write_string(db.table_generation("workspace").to_string())
+      sb.write_char('\u{1}')
+      Some(sb)
+    }
+    _ => None
+  }
   let source = match decorate {
     Some(d) if keep_rows && db.verified_tables.contains("profile_row") =>
-    kept_stations_for_profiles(db, ws_scope, lang, served, d, allow_station, prepared, read=read)
+    kept_stations_for_profiles(db, ws_scope, lang, served, d, allow_station, prepared, read=read, memo=if said.is_some() { memo } else { None }, said=said)
     _ =>
     match store::station_page_documents(db, ws_scope, "profiles") {
       sql::SqlResult::Ok(overviews) => {
@@ -157,8 +504,20 @@ pub fn profile_station_parts(
     sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
     sql::SqlResult::Ok(rs) => rs
   }
+  let kept = match (memo, said) {
+    (Some(m), Some(sb)) => {
+      let now = sb.to_string()
+      if now == m.said {
+        return sql::SqlResult::Ok(m.parts)
+      }
+      m.said = now
+      Some(m)
+    }
+    _ => None
+  }
   let prefix = if ws_scope.length() > 0 { ws_scope + "/" } else { "" }
   let out : Array[(String, base_codec::Json, Array[base_codec::Json])] = []
+  let seen : Map[String, Bool] = Map::new()
   for r in rows {
     if (prefix.length() > 0 && !r.address.starts_with(prefix)) || read.get(r.address).is_none() {
       continue
@@ -167,8 +526,37 @@ pub fn profile_station_parts(
       Some(pred) => if !pred(r.address) { continue }
       None => ()
     }
-    let doc = parse_json_or_null(r.json)
-    out.push((r.address, doc, prepared_items_of(prepared, r.address, doc, lang, served, decorate, shown)))
+    // (its part as the memo holds it where its text is the same)
+    let base_doc = match kept {
+      Some(m) => {
+        seen.set(r.address, true)
+        match m.docs.get(r.address) {
+          Some((text, j)) if text == r.json => j
+          _ => {
+            m.parsed += 1
+            let j = parse_json_or_null(r.json)
+            m.docs.set(r.address, (r.json, j))
+            j
+          }
+        }
+      }
+      None => parse_json_or_null(r.json)
+    }
+    let items = prepared_items_of(prepared, r.address, base_doc, lang, served, decorate, shown)
+    let doc = match prepared.get(r.address) {
+      Some(prep_items) => attach_machine_profile_bindings(base_doc, prep_items)
+      None => base_doc
+    }
+    out.push((r.address, doc, items))
+  }
+  match kept {
+    Some(m) => {
+      for address in m.docs.keys() {
+        if (prefix.length() == 0 || address.starts_with(prefix)) && seen.get(address).is_none() { m.docs.remove(address) }
+      }
+      m.parts = out
+    }
+    None => ()
   }
   sql::SqlResult::Ok(out)
 }

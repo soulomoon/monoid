@@ -1,13 +1,21 @@
 // Personal-lock sync over the control-plane presence socket (stateless `person_lock` wakeup hints, reconnect catch-up,
 // and `person_lock.get` replies). The cloud is untrusted coordination only: this station verifies every entry's
-// signature locally (`PersonChains.takeDurable` -> `personChain`), extends only from the active head (`fork = false`, no
-// rollbacks or fork/aside injection), writes durably BEFORE publishing in-memory state/SSE/TOFU updates, and updates
+// signature locally (`PersonChains.takeDurable` -> `personChain`) and keeps what the cloud's CAS ordered as another
+// keeper's (`fork = true`): the chain is the rules' fork choice among all it keeps and what came, so what is kept is
+// never lost and a branch every keeper prefers is taken even where this station sat on the other one (a fork from
+// before the cloud's CAS, which a head-only take left two stations and the cloud apart on for good), never one that
+// brings back a device or web page the kept chain took off (shared/revocations.ts). Where the cloud's
+// head is on no entry kept here after its answer (`entries: []`, or a delta whose parents this station lacks), the
+// whole chain is asked once more (`after: -1`), at most once for each `(genesis, cloud head, local head)` and a few times a root
+// (`PersonLockRetries.wholeOnce`), so a cloud that lies about its head costs one ask a reply. It writes durably BEFORE
+// publishing in-memory state/SSE/TOFU updates, and updates
 // ONLY personal chains whose genesis is already kept on this station (never importing an unseen genesis from untrusted
 // cloud presence or from another workspace's roster), with one exception: a log a pinned workspace chain that did not
 // move binds a member by (`Cloud.boundNeeded`). That chain's own device-signed entry names the genesis, so the plane
 // chooses nothing, and since stations no longer pass such a workspace's logs to each other (mesh/person-sync.ts,
-// `Cloud.cloudLevel`), nothing else brings a station the log of a member whose devices never reach it.
+// `Cloud.personCloudLevel`), nothing else brings a station the log of a member whose devices never reach it.
 import { type Entry, LockRefusal, asEntry, entryHash } from "../../../shared/lock.ts";
+import { hashOf } from "../../../shared/log-keep.ts";
 import { CHAIN_MOST, subOf } from "../mesh/person-chains.ts";
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
@@ -20,6 +28,11 @@ const BATCH_MAX = 64;
 export const PERSON_LOCK_RETRY_BASE_MS = 1_000;
 export const PERSON_LOCK_RETRY_MAX_MS = 60_000;
 export const PERSON_LOCK_RETRY_MAX_ATTEMPTS = 8;
+/// At most this many roots remembered as asked whole (`PersonLockRetries.wholeOnce`), the oldest let go past it.
+const WHOLE_ASKED_MOST = 1024;
+/// At most this many whole reads of one root for one head of it here, then none for PERSON_WHOLE_COOLDOWN_MS.
+export const PERSON_WHOLE_PER_ROOT_MAX = 4;
+export const PERSON_WHOLE_COOLDOWN_MS = 60_000;
 
 export type PersonLockAsk = { sub: string; root: string; genesis?: string; after: number };
 
@@ -44,10 +57,15 @@ type RetrySlot = {
 export class PersonLockRetries {
   readonly #after: (ms: number, f: () => void) => () => void;
   readonly #entries = new Map<string, RetrySlot>();
+  /// Per kept root, the cloud head and local head a whole read (`after: -1`) was last asked for, and how many were
+  /// asked since this station's head of it last moved.
+  readonly #whole = new Map<string, { head: string; local: string; count: number; spent: number }>();
+  readonly #now: () => number;
   #nextGen = 1;
 
-  constructor(after: (ms: number, f: () => void) => () => void = wall.after) {
+  constructor(after: (ms: number, f: () => void) => () => void = wall.after, now: () => number = wall.now) {
     this.#after = after;
+    this.#now = now;
   }
 
   /// Snapshot the active retry slot's generation token for `(sub, root)` before an async persistence step so a
@@ -61,6 +79,9 @@ export class PersonLockRetries {
     if (s.provider() !== "stillfail" || sub.length === 0 || sub.length > SUB_MAX || !HEX64.test(root) || s.memberships().length === 0) return false;
     const kept = personChainsOf(s).kept(root);
     if (kept === null || kept.length === 0 || subOf(kept) !== sub) return false;
+    // (what was asked whole may have failed with it: asked again once the cloud reads it, within the root's budget)
+    const whole = this.#whole.get(root);
+    if (whole !== undefined) whole.head = "";
     const prev = this.#entries.get(root);
     if (prev?.armed) return false;
     const attempts = (prev?.attempts ?? 0) + 1;
@@ -113,7 +134,27 @@ export class PersonLockRetries {
     }
   }
 
+  /// Whether a whole read of kept root `root` may be asked for the cloud's head `head` while this station's is `local`:
+  /// once for each such pair until the socket closes (`clear`) or the cloud says it failed to read the root
+  /// (`schedule`), so a cloud saying the same head again (or a delta that still leaves it apart) is never asked whole
+  /// twice; and at most PERSON_WHOLE_PER_ROOT_MAX times for one head of it here, then not for
+  /// PERSON_WHOLE_COOLDOWN_MS, so a cloud making up a new head each time costs a few asks a minute, never one a reply.
+  wholeOnce(root: string, head: string, local: string): boolean {
+    const was = this.#whole.get(root);
+    const now = this.#now();
+    // (the budget spent: none again for PERSON_WHOLE_COOLDOWN_MS, then a new one, so a head the cloud really moved to
+    // is still taken on a socket that stays open)
+    const rested = was !== undefined && was.count >= PERSON_WHOLE_PER_ROOT_MAX && now - was.spent >= PERSON_WHOLE_COOLDOWN_MS;
+    const count = was === undefined || was.local !== local || rested ? 0 : was.count;
+    if (!rested && was !== undefined && was.head === head && was.local === local) return false;
+    if (count >= PERSON_WHOLE_PER_ROOT_MAX) return false;
+    if (was === undefined && this.#whole.size >= WHOLE_ASKED_MOST) this.#whole.delete(this.#whole.keys().next().value!);
+    this.#whole.set(root, { head, local, count: count + 1, spent: now });
+    return true;
+  }
+
   clear(): void {
+    this.#whole.clear();
     for (const slot of this.#entries.values()) {
       slot.armed = false;
       slot.cancel?.();
@@ -223,9 +264,12 @@ export async function applyPersonLockFrame(
   }
   const raw = body.entries as unknown[];
   const headGenesis = typeof body.head?.genesis === "string" && HEX64.test(body.head.genesis) ? (body.head.genesis as string) : null;
+  const headHash = typeof body.head?.hash === "string" && HEX64.test(body.head.hash) ? (body.head.hash as string) : null;
   if (raw.length === 0) {
     const replyRoot = headGenesis ?? (typeof body.root === "string" && HEX64.test(body.root) ? (body.root as string) : null);
     if (replyRoot !== null) options?.retries?.cancelRoot(sub, replyRoot);
+    // (nothing after this station's head, yet the cloud's head is none of its entries: the two parted before it)
+    if (headGenesis !== null && headHash !== null) askWholeIfApart(s, sub, headGenesis, headHash, send, options?.retries);
     return false;
   }
   if (raw.length > CHAIN_MOST) return false;
@@ -264,8 +308,11 @@ export async function applyPersonLockFrame(
   if (kept === null ? bound === undefined : subOf(kept) !== sub) return false;
   const retryToken = options?.retries?.tokenOf(sub, genesis) ?? null;
   try {
-    const res = await chains.takeDurable(genesis, sub, valid, bound?.workspace ?? null, options?.write);
+    // (another branch only where it brings back nothing the kept chain took off: PersonChains `keepRevoked`)
+    const res = await chains.takeDurable(genesis, sub, valid, bound?.workspace ?? null, options?.write, true);
     if (res.took.on && retryToken !== null) options?.retries?.cancelRoot(sub, genesis, retryToken);
+    // (a delta whose parents this station lacks: the cloud and it parted before the head it asked from)
+    if (valid[0]!.seq !== 0 && headHash !== null) askWholeIfApart(s, sub, genesis, headHash, send, options?.retries);
     return res.took.taken > 0;
   } catch (e) {
     if (e instanceof LockRefusal) {
@@ -276,4 +323,19 @@ export async function applyPersonLockFrame(
     options?.onPersistError?.();
     return false;
   }
+}
+
+/// Asks the whole of kept log `genesis` (`after: -1`) where the cloud's head `head` is none of the entries this station
+/// keeps of it (its chain and those aside): the cloud's chain parted from this station's before the head it was asked
+/// from, so a delta can never join them. Once for each `(genesis, head, local head)` (`PersonLockRetries.wholeOnce`),
+/// only for a log kept here of that very person, never without the retries that remember it.
+function askWholeIfApart(s: CloudState, sub: string, genesis: string, head: string, send: (frame: unknown) => unknown, retries: PersonLockRetries | undefined): boolean {
+  if (retries === undefined) return false;
+  const chains = personChainsOf(s);
+  const kept = chains.kept(genesis) as Entry[] | null;
+  if (kept === null || kept.length === 0 || subOf(kept) !== sub) return false;
+  if (chains.all(genesis).some((e) => hashOf(e) === head)) return false;
+  if (!retries.wholeOnce(genesis, head, hashOf(kept.at(-1)!))) return false;
+  sendPersonLockAsks([{ sub, root: genesis, genesis, after: -1 }], send);
+  return true;
 }

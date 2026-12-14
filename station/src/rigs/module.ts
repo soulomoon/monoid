@@ -11,11 +11,13 @@
 import { Effect, Layer } from "effect";
 import type { Route } from "../api/admin.ts";
 import { type Answer, type Request, error, json } from "../api/request.ts";
-import type { Device, GrantBody, Signed, Timeout } from "../../../client/core-ts/src/rig-form.ts";
-import { wellFormed } from "../../../client/core-ts/src/rig-form.ts";
+import { code, errorCodeOf } from "../ops/notice-code.ts";
+import { rigRefusalCode } from "./refusal-codes.ts";
+import type { Device, GrantBody, Signed, Timeout } from "../../../shared/rig-form.ts";
+import { wellFormed } from "../../../shared/rig-form.ts";
 import { grantChatTitle } from "../adb/title.ts";
 import { threadAddress } from "../agents/instructions.ts";
-import { personFold, shortCode } from "../../../shared/lock.ts";
+import { activePersonKeys, shortCode } from "../../../shared/lock.ts";
 import { RIG_ADD_NEEDS_PIN } from "../rig/grants.ts";
 import { type Cloud, NOT_GIVEN, type Rig } from "../cloud/state.ts";
 import { Refused as PeerRefused } from "../mesh/bus.ts";
@@ -64,14 +66,7 @@ export function verifyDelegateParent(
 /// Find the owner's personal lock chain kept on this station that actually contains `sigKey`, preferring the
 /// workspace-bound genesis when it matches and falling back across all of `owner`'s kept personal logs.
 export function chainForRigAdd(chains: PersonChains, owner: string, sigKey: string, boundGenesis?: string): unknown[] | null {
-  const matches = (chain: unknown[] | null): boolean => {
-    if (chain === null || chain.length === 0) return false;
-    try {
-      return personFold(chain, owner).devices.some((d) => d.key === sigKey);
-    } catch {
-      return false;
-    }
-  };
+  const matches = (chain: unknown[] | null): boolean => activePersonKeys(chain, owner).has(sigKey);
   if (boundGenesis !== undefined) {
     const bound = chains.kept(boundGenesis);
     if (matches(bound)) return bound;
@@ -551,7 +546,11 @@ export const RigsLive = Layer.effectDiscard(
       const same = found.length > 0 ? found : rigs.filter((r) => r.name.toLowerCase() === lower);
       if (same.length > 1) throw new Refused(`${same.length} tasks-only stations are named ${given}: give the id station_list shows for the one meant`);
       if (same.length === 0) throw new Refused(`no tasks-only station ${given} in this workspace${rigs.length > 0 ? `; those it has: ${rigs.map((r) => r.name || r.id).join(", ")}` : " (it has none; a whole station needs no grant)"}`);
-      if (cloud.rigOf(same[0]!.id, ws) === null) throw new Refused(`the station ${given} is not taken into this workspace yet: its owner ${same[0]!.owner_email || same[0]!.owner} has to check its security code in still.fail first`);
+      if (cloud.rigOf(same[0]!.id, ws) === null) {
+        const owner = same[0]!.owner_email || same[0]!.owner_name || "";
+        // (coded only where there is someone to name: no email and no name, no code)
+        throw new Refused(`the station ${given} is not taken into this workspace yet: its owner ${same[0]!.owner_email || same[0]!.owner} has to check its security code in still.fail first`, owner === "" ? {} : { errorCode: code("station.refused.rig.notTaken", { owner }) });
+      }
       return same[0]!;
     };
     const workspaceOf = (session: string): string => {
@@ -817,11 +816,13 @@ export const RigsLive = Layer.effectDiscard(
       }
     };
     const answered = (value: unknown): Answer => json(200, JSON.stringify(value));
+    /// A refusal's answer: its words as they were, with the code of those words (rigs/refusal-codes.ts), none for any other.
+    const rigError = (status: number, text: string) => error(status, text, rigRefusalCode(text));
     const refusing = async (run: () => Promise<Answer>): Promise<Answer> => {
       try {
         return await run();
       } catch (e) {
-        if (e instanceof Refused) return error(422, e.message);
+        if (e instanceof Refused) return error(422, e.message, errorCodeOf(e) ?? rigRefusalCode(e.message));
         throw e;
       }
     };
@@ -838,7 +839,7 @@ export const RigsLive = Layer.effectDiscard(
           try {
             got = await wall.within(ASK_MS, ask(rig.id, { method: "rig.log", workspace: ws, limit: Number.isSafeInteger(limit) ? limit : 50 }), "the rig did not answer");
           } catch (e) {
-            return error(504, (e as Error).message);
+            return rigError(504, (e as Error).message);
           }
           return answered({ commands: (Array.isArray(got?.commands) ? got.commands : []).map((c: Json) => ({ ...c, stationName: nameOf(cloud, String(c?.station ?? "")) })) });
         }),
@@ -851,7 +852,7 @@ export const RigsLive = Layer.effectDiscard(
           const op = body(r);
           if (r.body.length > SIGNED_MAX) return error(413, "too large");
           const why = await requests.decide(r.viewer.sub, id!, r.viewer.workspace, op.allow === true ? op.signed : null, op.chain);
-          return why === null ? answered({ request: publicOf(requests.get(id!)) }) : error(422, why);
+          return why === null ? answered({ request: publicOf(requests.get(id!)) }) : rigError(422, why);
         }),
       },
       {
@@ -865,10 +866,10 @@ export const RigsLive = Layer.effectDiscard(
           const local = requests.get(id!);
           if (local !== null && local.ws === ws) {
             const why = requests.revoke(r.viewer.sub, id!, ws, op.signed, op.chain);
-            return why === null ? answered({ request: publicOf(requests.get(id!)) }) : error(422, why);
+            return why === null ? answered({ request: publicOf(requests.get(id!)) }) : rigError(422, why);
           }
           const rig = named(ws, String(op.rig ?? ""));
-          if (rig.owner !== r.viewer.sub) return error(403, "only the rig's owner takes a grant of it back");
+          if (rig.owner !== r.viewer.sub) return rigError(403, "only the rig's owner takes a grant of it back");
           if (!wellFormed("revoke", op.signed) || op.signed.body.rig !== rig.id || op.signed.body.ws !== ws || op.signed.body.request !== id) return error(422, "not this grant's revoke");
           queue(ws, rig.id, "revoke", { signed: op.signed, chain: op.chain ?? null });
           return answered({ delivered: await flush(ws, rig.id) });
@@ -882,7 +883,7 @@ export const RigsLive = Layer.effectDiscard(
           const ws = r.viewer.workspace;
           if (r.body.length > SIGNED_MAX) return error(413, "too large");
           const rig = named(ws, id!);
-          if (rig.owner !== r.viewer.sub) return error(403, "only the rig's owner changes its settings");
+          if (rig.owner !== r.viewer.sub) return rigError(403, "only the rig's owner changes its settings");
           if (!wellFormed("settings", op.signed) || op.signed.body.rig !== rig.id || op.signed.body.ws !== ws || op.signed.body.sub !== r.viewer.sub) return error(422, "not this rig's settings");
           queue(ws, rig.id, "settings", { signed: op.signed, chain: op.chain ?? null });
           return answered({ delivered: await flush(ws, rig.id) });
@@ -897,7 +898,7 @@ export const RigsLive = Layer.effectDiscard(
           const ws = r.viewer.workspace;
           if (r.body.length > SIGNED_MAX) return error(413, "too large");
           const rig = named(ws, id!);
-          if (rig.owner !== r.viewer.sub) return error(403, "only the station's owner attaches devices to it");
+          if (rig.owner !== r.viewer.sub) return rigError(403, "only the station's owner attaches devices to it");
           if (!wellFormed("device", op.signed) || op.signed.body.rig !== rig.id || op.signed.body.ws !== ws || op.signed.body.sub !== r.viewer.sub) return error(422, "not this station's device");
           queue(ws, rig.id, "device", { signed: op.signed, chain: op.chain ?? null });
           return answered({ delivered: await flush(ws, rig.id) });
@@ -913,10 +914,10 @@ export const RigsLive = Layer.effectDiscard(
           const ws = r.viewer.workspace;
           if (r.body.length > SIGNED_MAX) return error(413, "too large");
           const rig = cloud.rigsNamed(ws).find((x) => x.id === id);
-          if (rig === undefined) return error(404, "no such rig in this workspace");
-          if (rig.owner !== r.viewer.sub) return error(403, "only the rig's owner takes it into the workspace");
+          if (rig === undefined) return rigError(404, "no such rig in this workspace");
+          if (rig.owner !== r.viewer.sub) return rigError(403, "only the rig's owner takes it into the workspace");
           const why = adds.take(ws, rig, op.signed, op.pin ?? null);
-          if (why !== null) return error(422, why);
+          if (why !== null) return rigError(422, why);
           queue(ws, rig.id, "added", { signed: op.signed, ...(op.pin != null ? { pin: op.pin } : {}), ...(op.chain != null ? { chain: op.chain } : {}) });
           vouchedElsewhere(ws, rig.id, op.signed);
           meetLoop.forget(ws, rig.id);
@@ -935,14 +936,14 @@ export const RigsLive = Layer.effectDiscard(
           const ws = r.viewer.workspace;
           if (r.body.length > SIGNED_MAX) return error(413, "too large");
           const rig = named(ws, id!);
-          if (rig.owner !== r.viewer.sub) return error(403, "only its owner makes it a whole station");
-          if (!managesStation(r.viewer)) return error(403, "only the workspace's owners and admins add a whole station");
+          if (rig.owner !== r.viewer.sub) return rigError(403, "only its owner makes it a whole station");
+          if (!managesStation(r.viewer)) return rigError(403, "only the workspace's owners and admins add a whole station");
           if (!wellFormed("full", op.signed) || op.signed.body.rig !== rig.id || op.signed.body.ws !== ws || op.signed.body.sub !== r.viewer.sub) return error(422, "not signed for this station");
           try {
             await wall.within(ASK_MS, ask(rig.id, { method: "rig.full", workspace: ws, signed: op.signed, chain: op.chain ?? null }), "it did not answer");
           } catch (e) {
             if (e instanceof PeerRefused) throw new Refused(e.message);
-            return error(504, (e as Error).message);
+            return rigError(504, (e as Error).message);
           }
           return answered({ ok: true });
         }),
@@ -955,14 +956,14 @@ export const RigsLive = Layer.effectDiscard(
           const ws = r.viewer.workspace;
           if (r.body.length > SIGNED_MAX) return error(413, "too large");
           const rig = named(ws, id!);
-          if (rig.owner !== r.viewer.sub) return error(403, "only its owner adds it to another workspace");
+          if (rig.owner !== r.viewer.sub) return rigError(403, "only its owner adds it to another workspace");
           if (!wellFormed("join", op.signed) || op.signed.body.rig !== rig.id || op.signed.body.sub !== r.viewer.sub || op.signed.body.ws === ws) return error(422, "not signed for this station");
           try {
             const got = await wall.within(ASK_MS, ask(rig.id, { method: "rig.join", workspace: ws, signed: op.signed, chain: op.chain ?? null }), "it did not answer");
             return answered(got ?? { ok: true });
           } catch (e) {
             if (e instanceof PeerRefused) throw new Refused(e.message);
-            return error(504, (e as Error).message);
+            return rigError(504, (e as Error).message);
           }
         }),
       },
@@ -974,7 +975,7 @@ export const RigsLive = Layer.effectDiscard(
           const op = body(r);
           if (op.mode !== "tasks" || typeof op.person !== "string" || !/^[0-9a-f]{64}$/.test(op.person)) return error(400, "mode tasks, with its person's own lock");
           const ws = r.viewer.workspace;
-          if (cloud.membership(ws) === null || cloud.rigIn(ws) !== null) return error(409, "this station is not a whole station in this workspace");
+          if (cloud.membership(ws) === null || cloud.rigIn(ws) !== null) return rigError(409, "this station is not a whole station in this workspace");
           const sub = r.viewer.sub;
           cloud.update((st) => {
             st.rig_pending = { ...(st.rig_pending ?? {}), [ws]: { owner: sub, owner_email: r.viewer.email, owner_name: r.viewer.name ?? "", person: op.person, at: Math.floor(wall.now() / 1000) } };

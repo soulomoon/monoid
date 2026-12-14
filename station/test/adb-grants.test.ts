@@ -675,7 +675,7 @@ test("a CMFT session joined under connect=channel uses internal chat to post pho
   };
   let extEnabled = false;
   const hub = new Hub({
-    config: () => ({ connects: extEnabled ? [{ id: "channel", kind: "slack" }] : [], agents: [], workspaces: [] } as any),
+    config: () => ({ dataDir: dir, connects: extEnabled ? [{ id: "channel", kind: "slack" }] : [], agents: [], workspaces: [] } as any),
     store,
     chats: (c) => (extEnabled && c === "channel" ? externalChannel as any : undefined),
     drivers: [],
@@ -733,6 +733,8 @@ test("a CMFT session joined under connect=channel uses internal chat to post pho
     assert.equal((pendingCard![1] as any).assignee, "pat@example.com");
     assert.equal((pendingCard![1] as any).adb.request, "p_cmft_1");
   } finally {
+    // (the hub's actors program, started by the phone card's post, ends with it: left running, it fails the file)
+    await hub.shutdown();
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }

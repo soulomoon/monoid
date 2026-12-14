@@ -1,25 +1,8 @@
 import "host_runtime"
 import "sql_db"
 import "base_codec"
-import "station_common"
-import "station_ops"
 import "station_jobs"
-
-pub struct WorkspaceUse { pub key : String; pub workspace : String }
-
-pub struct Patrol {
-  pub orphan_lease : (String,() -> Result[Unit,String]) -> Result[Bool,String]
-  pub sessions : SessionMaintenance
-  pub archive_ttl_ms : Int64
-  pub active : () -> Array[WorkspaceUse]
-  pub working : (String) -> Bool
-  pub warn_quota : (String,String,Int64,Int64,Bool) -> Result[Unit,String]
-  pub colab_profiles : () -> base_codec::Json
-  pub node : String
-  pub colab_script : String
-  pub relay_conflict : () -> Bool
-  pub error : (String) -> Unit
-}
+import "station_ops"
 
 pub struct ColabPatrol {
   pub colab_profiles : () -> Result[base_codec::Json, String]
@@ -33,7 +16,6 @@ pub struct UpkeepConfig {
   pub data : String
   pub database : String
   pub routes : Option[UpkeepRoutes]
-  pub patrol : Option[Patrol]
 }
 
 pub enum UpkeepMessage {
@@ -50,6 +32,7 @@ pub struct UpkeepHandle {
   pub limits : WorkspaceWatch
   pub memory : MemoryWatch
   pub state_lock : Mutex[Int]
+  pub pass : PassGate
   pub started_ms : Int64
   pub archive_cursor : Mutex[(Int64, String, String, String)]
   pub pack_control : ColdPackControl
@@ -95,6 +78,8 @@ fn dispatch_upkeep_route(
   }
 }
 
+extern "C" fn pion_rt_trim_thread() -> Unit
+
 fn UpkeepHandle::serve(self : UpkeepHandle,w : World,cfg : UpkeepConfig,ready : Channel[Result[Unit,String]]) -> Unit {
   let db = match open_journal(cfg.database) {
     Ok(d) => d
@@ -103,7 +88,14 @@ fn UpkeepHandle::serve(self : UpkeepHandle,w : World,cfg : UpkeepConfig,ready : 
   let tracker = BorrowedProfileTracker::new(cfg.data)
   let _ = ready.send(Ok(()))
   while true {
-    let msg = match self.input.recv() { Some(m) => m; None => break }
+    let msg = match self.input.recv_timeout(30000L) {
+      Ok(Some(m)) => m
+      Ok(None) => break
+      Err(_) => {
+        pion_rt_trim_thread()
+        continue
+      }
+    }
     let stopped = host_runtime::cancelled(self.token)
     match msg {
       Route(req,reply) => { let result = if stopped { Err("upkeep stopped") } else {
@@ -121,99 +113,20 @@ fn UpkeepHandle::serve(self : UpkeepHandle,w : World,cfg : UpkeepConfig,ready : 
       Confirm(key,id,reply) => { let _ = reply.send(if stopped { Err("upkeep stopped") } else { sql_result(confirm_handed(db,key,id)) }) }
       Borrowed(profiles,reply) => { let _ = reply.send(if stopped { Err("upkeep stopped") } else { match cfg.routes { Some(r) => tracker.changed(w,db,profiles.to_array(),r.unused); None => Err("move owner unavailable") } }) }
     }
+    pion_rt_trim_thread()
   }
   db.close()
 }
 
-// Periodic upkeep patrol loop; `step_ms` sets the poll interval (default 60s, configurable for tests).
-fn patrol(w : World,t : host_runtime::CancelToken,config : UpkeepConfig,p : Patrol,quota : WorkspaceWatch,state_lock : Mutex[Int],pack_control : ColdPackControl,ready : Channel[Result[Unit,String]],step_ms : Int = 60000) -> Unit {
-  let db = match sql_db::Db::attach(config.database, wait_ms=UPKEEP_STARTUP_BUSY_TIMEOUT_MS) { Ok(db) => db; Err(e) => { let _ = ready.send(Err("upkeep patrol: " + e.message)); return } }
-  let _ = db.exec("PRAGMA busy_timeout = " + UPKEEP_RUNTIME_BUSY_TIMEOUT_MS.to_string())
-  let opened : Result[host_runtime::Reactor[Int],String] = host_runtime::Reactor::open(w,t)
-  let poll = match opened {
-    Ok(r) => r; Err(e) => { db.close(); let _ = ready.send(Err(e)); return }
-  }
-  let cadence = ArchiveCadence::new(clock_now_ms(w), pack_control=Some(pack_control))
-  let forewarn = Forewarn::new()
-  let repo_packs = RepoPackState::new()
-  let _ = ready.send(Ok(()))
-  while !host_runtime::cancelled(t) {
-    match poll.wait(w,step_ms) { Err(e) => { (p.error)(e); break }; Ok(_) => () }
-    if host_runtime::cancelled(t) { break }
-    let now = clock_now_ms(w)
-    let _ = forewarn_patrol_tick(forewarn, config.data, p.relay_conflict, now, fn(warn : ForewarnWarning) -> Unit {
-      (p.error)(forewarn_format_warning(warn))
-    })
-    for use in (p.active)() {
-      if host_runtime::cancelled(t) { break }
-      match quota.consider(w,use.key,use.workspace,now,p.working,p.warn_quota) { Err(e) => (p.error)(e); Ok(_) => () }
-    }
-    match reap_colab(w,t,config.data,(p.colab_profiles)(),p.node,p.colab_script) { Err(e) => (p.error)(e); Ok(_) => () }
-    let _ = patrol_runner_sweep(config.data,now,t)
-    match cadence.run_archive_upkeep_if_due(w,t,db,config.data,now,p.archive_ttl_ms,p.sessions) { Err(e) => (p.error)(e); Ok(_) => () }
-    match daily_upkeep(w,t,db,config.data,now,p,state_lock,repo_packs) { Err(e) => (p.error)(e); Ok(_) => () }
-    let (free_disk, total_disk) = disk_space(config.data).unwrap_or((0L, 0L))
-    if total_disk > 0L {
-      let low = station_ops::disk_low(total_disk)
-      if free_disk < low {
-        match relieve_low_disk_full(
-          w,
-          t,
-          db,
-          config.data,
-          now,
-          fn() -> Option[Int64] { match disk_space(config.data) { Some((f,_)) => Some(f); None => None } },
-          low,
-          p.sessions,
-          state_lock,
-          on_error=p.error,
-          now_end=Some(fn() -> Int64 { clock_now_ms(w) }),
-        ) {
-          Err(e) => (p.error)(e)
-          Ok(_) => ()
-        }
-      }
-    }
-  }
-  poll.close(w)
-  db.close()
-}
-
-fn daily_upkeep(w : World,t : host_runtime::CancelToken,db : sql_db::Db,data : String,now : Int64,p : Patrol,state_lock : Mutex[Int],repo_packs : RepoPackState) -> Result[Unit,String] {
-  let _ = state_lock.lock()
-  let fields_res = state_fields(w,data)
-  state_lock.unlock()
-  let state = base_codec::json_obj(fields_res?)
-  if now - station_common::json_int64_field(state,"lastOrphanRoomsAt").unwrap_or(0L) >= 86400000L {
-    let _ = reclaim_orphans(w,t,db,data,now,p.orphan_lease)?
-    let _ = prune_orphan_rooms_now(w,t,db,data,now,p.orphan_lease)?
-    let _ = state_lock.lock()
-    let saved = save_field(w,data,"lastOrphanRoomsAt",base_codec::json_int64(now))
-    state_lock.unlock()
-    saved?
-  }
-  let _ = run_repo_packs_upkeep(w,t,repo_packs,data,now,state_lock,p.error)
-  Ok(())
-}
-
-// Start inside the host scope. Return only after recovery and patrol startup.
+// Start inside the host scope. Return only after recovery.
 // stop closes bounded inputs, interrupts OS waits and lets the scope join.
-// `patrol_step_ms` sets the patrol poll interval (default 60s, configurable for tests).
-pub fn UpkeepHandle::start(w : World,s : Scope,cfg : UpkeepConfig,patrol_step_ms : Int = 60000) -> Result[UpkeepHandle,String] {
+pub fn UpkeepHandle::start(w : World,s : Scope,cfg : UpkeepConfig) -> Result[UpkeepHandle,String] {
   let started_ms = clock_now_ms(w)
-  let h = UpkeepHandle::{database:cfg.database,input:Channel::new(32),token:host_runtime::CancelToken::new(),memory:MemoryWatch::new(),limits:WorkspaceWatch::new(cfg.data),state_lock:Mutex::new(0),started_ms,archive_cursor:Mutex::new((0L,"","","")),pack_control:ColdPackControl::new()}
+  let h = UpkeepHandle::{database:cfg.database,input:Channel::new(32),token:host_runtime::CancelToken::new(),memory:MemoryWatch::new(),limits:WorkspaceWatch::new(cfg.data),state_lock:Mutex::new(0),pass:PassGate::new(),started_ms,archive_cursor:Mutex::new((0L,"","","")),pack_control:ColdPackControl::new()}
   let ready : Channel[Result[Unit,String]] = Channel::new(1)
-  let service = UpkeepConfig::{database:cfg.database,data:cfg.data,routes:cfg.routes,patrol:None}
-  let inspection = UpkeepConfig::{database:cfg.database,data:cfg.data,routes:None,patrol:None}
+  let service = UpkeepConfig::{database:cfg.database,data:cfg.data,routes:cfg.routes}
   spawn(s,fn() -> Unit { h.serve(w,move service,ready) })
   ready.recv().unwrap_or(Err("upkeep failed to start"))?
-  match cfg.patrol {
-    Some(p) => {
-      spawn(s,fn() -> Unit { patrol(w,h.token,move inspection,move p,h.limits,h.state_lock,h.pack_control,ready,step_ms=patrol_step_ms) })
-      match ready.recv().unwrap_or(Err("patrol failed to start")) { Ok(_) => (); Err(e) => { h.stop(); return Err(e) } }
-    }
-    None => ()
-  }
   spawn(s,fn() -> Unit {
     match h.memory.run(w,h.token) { Err(e) => io_eprintln(w,e); Ok(_) => () }
   })
@@ -222,6 +135,72 @@ pub fn UpkeepHandle::start(w : World,s : Scope,cfg : UpkeepConfig,patrol_step_ms
 
 pub fn UpkeepHandle::cancel_pack(self : UpkeepHandle, key : String) -> Bool {
   self.pack_control.cancel_pack(key)
+}
+
+// Start only after the sessions actor can grant room leases.
+pub fn UpkeepHandle::start_patrol(self : UpkeepHandle, w : World, s : Scope, data : String, make : () -> Patrol, stop : Option[host_runtime::CancelToken] = None) -> Result[Unit, String] {
+  start_patrol(w, s, data, self.database, self.state_lock, match stop { Some(t) => t; None => self.token }, make, pass=self.pass)
+}
+
+// The same patrol where no `UpkeepHandle` runs (a task-only rig), `lock` guarding `upkeep-state.json` there.
+pub fn start_patrol(
+  w : World, s : Scope, data : String, database : String, lock : Mutex[Int],
+  stop : host_runtime::CancelToken, make : () -> Patrol,
+  pass : PassGate = PassGate::new(),
+  machine : (World, String) -> PatrolWorld = PatrolWorld::system,
+) -> Result[Unit, String] {
+  // Each worker owns its callbacks, database connection and reactor. A partial startup
+  // cancels the sibling without cancelling the station.
+  let token = host_runtime::CancelToken::any(stop, host_runtime::CancelToken::new())
+  let dedicated = DedicatedCacheState::new()
+  for disk in [false, true] {
+    let ready : Channel[Result[Unit, String]] = Channel::new(1)
+    let p = make()
+    let world = machine(w, data)
+    spawn(s, fn() -> Unit {
+      let p = move p
+      let world = move world
+      let db = match sql_db::Db::attach(database, wait_ms=UPKEEP_STARTUP_BUSY_TIMEOUT_MS) {
+        Ok(db) => db
+        Err(e) => { let _ = ready.send(Err("upkeep patrol: " + e.message)); return }
+      }
+      let _ = db.exec("PRAGMA busy_timeout = " + UPKEEP_RUNTIME_BUSY_TIMEOUT_MS.to_string())
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token)
+      let poll = match opened {
+        Ok(r) => r
+        Err(e) => { db.close(); let _ = ready.send(Err(e)); return }
+      }
+      let started = (world.mono_now)()
+      let st = PatrolState::new(started, pass, dedicated=Some(dedicated))
+      let mut next = if disk { started + station_ops::DISK_EVERY_MS } else { st.next }
+      let _ = ready.send(Ok(()))
+      while !host_runtime::cancelled(token) {
+        let left = next - (world.mono_now)()
+        if left > 0L {
+          // timer: local disk sampling or the storage.ts round deadline
+          let step = if left > 30000L { 30000 } else { left.to_int() }
+          match poll.wait(w, step) { Err(e) => { (p.error)(e); break }; Ok(_) => () }
+          pion_rt_trim_thread()
+          continue
+        }
+        if disk {
+          let delay = relieve_if_low(w, token, db, data, p, lock, world, clones_active=fn() -> Bool { pass.clones.load() > 0 }, dedicated=Some(dedicated))
+          next = (world.mono_now)() + delay
+        } else {
+          patrol_tick(w, token, db, data, p, lock, st, world)
+          next = st.next
+        }
+        pion_rt_trim_thread()
+      }
+      poll.close(w)
+      db.close()
+    })
+    match ready.recv().unwrap_or(Err("upkeep patrol failed to start")) {
+      Err(e) => { host_runtime::cancel(token); return Err(e) }
+      Ok(_) => ()
+    }
+  }
+  Ok(())
 }
 
 pub fn UpkeepHandle::start_colab_patrol(self : UpkeepHandle, w : World, s : Scope, data : String, cp : ColabPatrol) -> Result[Unit, String] {
@@ -246,6 +225,7 @@ pub fn UpkeepHandle::start_colab_patrol(self : UpkeepHandle, w : World, s : Scop
         }
         Err(e) => (cp.error)(e)
       }
+      pion_rt_trim_thread()
     }
     poll.close(w)
   })
@@ -287,6 +267,7 @@ pub fn UpkeepHandle::start_forewarn_patrol(
       let _ = wal_checkpoint_patrol_step(database, data, wal_cap, on_warn)
       let _ = forewarn_patrol_tick(forewarn, data, relay_conflict, now, on_warn)
       let _ = patrol_runner_sweep(data, now, token, end_live_orphan=end_live_orphan)
+      pion_rt_trim_thread()
     }
     poll.close(w)
   })
@@ -313,12 +294,6 @@ pub fn UpkeepHandle::mark(self : UpkeepHandle,key : String,id : String,at : Int6
 pub fn UpkeepHandle::confirm(self : UpkeepHandle,key : String,id : String) -> Result[Int,String] {
   let reply : Channel[Result[Int,String]] = Channel::new(1)
   if !self.input.send(Confirm(key,id,reply)) { return Err("upkeep stopped") }
-  reply.recv().unwrap_or(Err("upkeep stopped"))
-}
-
-pub fn UpkeepHandle::profiles_changed(self : UpkeepHandle,profiles : Array[BorrowedProfile]) -> Result[Unit,String] {
-  let reply : Channel[Result[Unit,String]] = Channel::new(1)
-  if !self.input.send(Borrowed(profiles.to_imm(),reply)) { return Err("upkeep stopped") }
   reply.recv().unwrap_or(Err("upkeep stopped"))
 }
 

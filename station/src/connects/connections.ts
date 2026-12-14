@@ -23,7 +23,8 @@ export type BotIdentity = {
 export const shownIdentity = (i: BotIdentity) => ({ team: i.team, teamId: i.teamId, url: i.url, botUserId: i.botUserId, botName: i.botName, botImage: i.botImage });
 
 /// Whether the platform's socket is up, and the last connection error.
-export type SocketStatus = { connected: boolean; lastError: string | null };
+/// `halted`: it stopped for a reason a person puts right (a refused token, another reader of the same bot), and does not try again by itself.
+export type SocketStatus = { connected: boolean; lastError: string | null; halted?: boolean };
 
 type Json = any;
 
@@ -130,6 +131,7 @@ export class Connections<C extends { id: string; enabled: boolean }> {
     if (!chat) return { state: "starting" };
     const botUserId = chat.botUserId();
     const socket = chat.socket();
+    if (socket.halted === true) return { state: "error", error: socket.lastError ?? "" };
     // Not known yet who its bot is: the platform not reached (asked again meanwhile), or it refused once reached.
     if (botUserId === "") return socket.lastError === null ? { state: "starting" } : { state: "error", error: socket.lastError };
     const identity = chat.identity();

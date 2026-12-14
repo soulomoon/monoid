@@ -5,17 +5,9 @@
 // stopped or started, the plane holding back or forging, a device that was removed signing all the same. What goes over
 // a line is held, reordered (each socket keeps its order) and lost with the line, as the seed says.
 //
-// The protocol is the one since 2026-11-09 (the root AGENTS.md, The cloud is the account system; client/core-ts
-// src/views/lock.ts `Lock.append`): the locks are the stations'. Each device holds a chain of its own, brought up to date
-// only as it reads a station (GET /lock, as the stations tell it their lock moved on, or as its line to one opens),
-// keeping what each showed it and going by the rules' fork choice among it (since 2026-11-12, client/core-ts
-// src/lock-keep.ts; before, it took only a chain that went on from the one it held). It signs after that chain, one
-// entry at a time (since step 3b, views/lock.ts `Lock.append`'s turn), brings the whole chain to every station of the
-// lock at once, each on its own line, and sends the entry to the plane beside it, waited on only where no station took
-// it; taken is by hash. Nothing orders the entries: two devices signing after the same chain may each be taken first by
-// another station. An entry of its own that lost its place (refused as not on a station's head, or left aside as it
-// reads) it signs again after the head, by the core's rule and limits (`againOf`, AGAIN_MOST); and what it keeps that a
-// station it reads lacks, each entry a station showed or took, it carries there with `keep` (views/lock.ts `carry`).
+// Devices write one entry at a time to the plane. Only a successful CAS lets them pin it and forward the chain.
+// On conflict they check the returned chain and use againOf to decide whether to sign again. Stations still
+// exercise their local fork choice over the mesh, including what a removed device brings to a stale station.
 //
 // After every step what must always hold is checked: every chain a station, the plane or a device holds checks out,
 // nothing a forger made is in any of them or lets anyone in, nobody is let in whom the station's own chain does not
@@ -28,15 +20,7 @@
 // 1); every failing seed is counted and named with the properties it broke. There are two workspaces, each its own
 // lock: every station's home one, and one two of them joined.
 //
-// Until 2026-11-12 two stations that took different entries at the same place never came back to one chain (E1, E2,
-// E5, E6 failed on many seeds). Since the stations keep every entry another keeper took and go by the fork choice
-// (cloud/log-keep.ts), E1, E2 and E6 hold on every seed; and since the devices keep what they are shown and go by the
-// same fork choice (step 3's reading, 2026-11-12), E3 holds but where a device holds an entry it signed that no station
-// kept (it goes with signing again, the rest of step 3). The plane keeps what a station gives it of another branch by
-// the same fork choice, as the cloud does (cloud/src/lock.ts `keepLockAt`, the station's presence.ts `planeParted`), so
-// where it took the entry that lost first it comes to the stations' chain (2026-11-12). E4, the plane keeping an entry
-// no station took, and E3 with it, went once the cloud's taking one no longer counted: what no station took is pending
-// on the device that signed it, sent to the plane only once a station took it (step 3b, 2026-11-12). What still fails
+// What still fails
 // is in `KNOWN_SEEDS` and `KNOWN_TOLD` (`WHY`), and the tests pass when exactly that fails: anything else that fails
 // fails them, and so does a known failure that holds now (take it out). The checks of every step stay hard: a wrong chain, a forger's entry or
 // someone let in whom the chain does not name fails at once.
@@ -46,7 +30,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { keepLockAt, LockAppendRefused } from "../../cloud/src/lock.ts";
+import { extendLock, LockAppendRefused } from "../../cloud/src/lock.ts";
 import { type Entry, type Verify, apply, endpointBytes, entryHash, fold, lockChain, signedBytes, verifyWith } from "../../shared/lock.ts";
 import { keep } from "../../shared/log-keep.ts";
 import { applyState, planeTeller } from "../src/cloud/presence.ts";
@@ -96,9 +80,6 @@ const WB = "01HWORLDWORLDWORLDWORLDWOB";
 const ORIGIN = "https://app.still.fail";
 /// When a world starts (unix ms); its clock moves only as its steps say.
 const START = Date.UTC(2026, 10, 4, 9, 0, 0);
-/// How long a device's call waits for a station to take what it brought before it waits on the plane instead
-/// (client/core-ts/src/views/lock.ts TAKEN_MS).
-const TAKEN_MS = 15_000;
 /// How much of a station's chain its refusal of a device tells (station/src/mesh/serve.ts REFUSAL_ENTRIES_BYTES).
 const REFUSAL_ENTRIES_BYTES = 16 * 1024;
 
@@ -182,11 +163,11 @@ const genesisOf = (ws: string, members: number[]) => signed({
 /// off and on again, a new one starts). What the world knows of it beside the plane: the geneses the owner signed that a
 /// station took, in order (`opened`); those of a lock turned off, as a station or the plane took its `disable` (`off`);
 /// what a removed device signed after a chain from before its removal (`stale`).
-type Space = { ws: string; name: string; members: number[]; plane: Entry[]; planeAside: Entry[]; epochs: Entry[][]; opened: string[]; off: Set<string>; stale: Set<string> };
+type Space = { ws: string; name: string; members: number[]; plane: Entry[]; epochs: Entry[][]; opened: string[]; off: Set<string>; stale: Set<string> };
 const spaces = (): Space[] =>
   ([[WS, "Team", [0, 1, 2]], [WB, "B", [0, 1]]] as const).map(([ws, name, members]) => {
     const g = genesisOf(ws, [...members]);
-    return { ws, name, members: [...members], plane: [g], planeAside: [], epochs: [[g]], opened: [entryHash(g)], off: new Set<string>(), stale: new Set<string>() };
+    return { ws, name, members: [...members], plane: [g], epochs: [[g]], opened: [entryHash(g)], off: new Set<string>(), stale: new Set<string>() };
   });
 /// A station's own name for a workspace: null for its home one.
 const keyOf = (sp: Space) => (sp.ws === WS ? null : sp.ws);
@@ -223,16 +204,11 @@ type StationSim = {
 /// `held`: the chain each lock is gone by on the device; `aside`, the entries of it a station showed that are off it.
 /// `turn`: of each lock, whether it is signing (one entry at a time, views/lock.ts `Lock.append`) and what waits for it;
 /// `handled` its entries that lost their place, signed again or let be; `tries` how many signings again each is;
-/// `shown` the entries a station showed it or took from it; `carried` what it carried to which station (`carry`).
 type Dev = {
   n: number; name: string; sub: string; base: Key; signer: Key; held: Map<string, Entry[]>; aside: Map<string, Entry[]>;
-  turn: Map<string, { busy: boolean; next: (() => void)[] }>; handled: Set<string>; tries: Map<string, number>; again: Map<string, string>; shown: Set<string>; carried: Set<string>;
-  /// `pending`: of each lock, what it signed that no station took nor refused (client/core-ts/src/lock-pending.ts),
-  /// never on its chain, brought as it next reads a station (views/lock.ts `deliver`); `delivering`, the locks whose
-  /// pending entries are being brought (one run at a time, as the core's `delivering`: a read meanwhile adds none).
-  pending: Map<string, Entry[]>; delivering: Set<string>;
+  turn: Map<string, { busy: boolean; next: (() => void)[] }>; handled: Set<string>; tries: Map<string, number>; again: Map<string, string>; carried: Set<string>;
 };
-const devParts = () => ({ turn: new Map(), handled: new Set<string>(), tries: new Map<string, number>(), again: new Map<string, string>(), shown: new Set<string>(), carried: new Set<string>(), pending: new Map<string, Entry[]>(), delivering: new Set<string>() });
+const devParts = () => ({ turn: new Map(), handled: new Set<string>(), tries: new Map<string, number>(), again: new Map<string, string>(), carried: new Set<string>() });
 
 /// The same JSON whatever the order of its keys (an entry's body, compared by what it says).
 const sameJson = (v: unknown): string => JSON.stringify(v, (_k, x) => (x !== null && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
@@ -522,24 +498,24 @@ class World {
       const entries = (off ?? sp.plane).filter((e) => e.seq > (frame.after ?? -1));
       const text = JSON.stringify({ type: "lock", entries, ...(sp.ws === WS ? {} : { workspace: sp.ws }) });
       this.send(`p${s.i}`, down, () => s.cloud && applyState(s.cloud, text, (f) => s.presence?.toPlane(f)));
-    } else if (frame?.type === "lock.put") this.append(sp, frame.entries, frame.keep === true);
+    } else if (frame?.type === "lock.put") this.append(sp, frame.entries);
   }
 
-  /// Entries brought to the plane: taken as the cloud takes them (`fork`: a station's, with `keep`, by the fork choice;
-  /// cloud/src/lock.ts keepLockAt), every station on a socket told of the new head.
-  append(sp: Space, entries: Entry[], fork = false): boolean {
+  /// The plane accepts only a linear extension and tells connected stations about each new head.
+  append(sp: Space, entries: Entry[]): boolean {
     let plan;
     try {
-      plan = keepLockAt({ entries: sp.plane as never, aside: sp.planeAside as never }, entries as never, Math.floor(this.t / 1000), fork);
+      plan = extendLock(sp.plane as never, entries as never, Math.floor(this.t / 1000));
     } catch (e) {
       if (e instanceof LockAppendRefused) return false;
       throw e;
     }
-    if (!plan.changed) return true;
-    sp.plane = plan.kept.entries as unknown as Entry[];
-    sp.planeAside = plan.kept.aside as unknown as Entry[];
-    if (plan.restart) sp.epochs.push(sp.plane);
-    else sp.epochs[sp.epochs.length - 1] = sp.plane;
+    if (!plan.adding.length) return true;
+    sp.plane = [...(plan.restart ? [] : sp.plane), ...plan.adding.map(({ e }) => e as Entry)];
+    if (plan.restart) {
+      sp.epochs.push(sp.plane);
+      sp.opened.push(entryHash(sp.plane[0]!));
+    } else sp.epochs[sp.epochs.length - 1] = sp.plane;
     if (sp.plane.at(-1)!.kind === "disable") sp.off.add(entryHash(sp.plane[0]!));
     for (const s of this.stations) {
       if (s.presence) this.sendState(s, `${s.presence.chan}↓`, s.presence.toPlane);
@@ -573,18 +549,10 @@ class World {
   /// (`lock_unconfirmed`), telling the last entries of its chain (mesh/serve.ts `refusalOf`), which the device keeps
   /// as a read's where they go on from an entry it holds (views/lock.ts heardTail). A station whose lock does not name the device refuses it
   /// (`lock_unconfirmed`).
-  /// `then`: what the device does once the read landed or was lost (a signing turn waiting on it, `lost`). What it
-  /// read, it carries to the station where that lacks some of what the device keeps (`carry`).
-  read(dev: Dev, s: StationSim, sp: Space, then?: () => void) {
+  read(dev: Dev, s: StationSim, sp: Space) {
     const chan = `d${s.i}#${this.chanSeq++}`;
-    let after = then;
-    const done = () => {
-      const f = after;
-      after = undefined;
-      f?.();
-    };
     this.send(`d${s.i}`, chan, () => {
-      if (s.cloud === null) return done();
+      if (s.cloud === null) return;
       const state = s.cloud.locked(keyOf(sp))?.state;
       if (state && !state.devices.has(dev.base.hex)) {
         const tail: Entry[] = [];
@@ -594,74 +562,26 @@ class World {
           if (bytes > REFUSAL_ENTRIES_BYTES) break;
           tail.unshift(entry);
         }
-        if (tail.length > 0) this.send(`d${s.i}`, chan, () => (this.heardTail(dev, sp, tail), done()), done);
-        else done();
+        if (tail.length > 0) this.send(`d${s.i}`, chan, () => this.heardTail(dev, sp, tail));
         return;
       }
       const [, answer] = lockRoute(s.cloud, "GET", [], Buffer.alloc(0), viewer(dev.base, dev.sub, "member", sp.ws)) as [number, { head: { genesis: string } | null; entries: Entry[] }];
-      const chain = answer.entries;
-      const genesis = answer.head?.genesis ?? null;
       this.send(`d${s.i}`, chan, () => {
-        for (const e of chain) dev.shown.add(entryHash(e));
-        this.take(dev, sp, chain);
-        this.carry(dev, s, sp, chain, genesis);
-        this.deliverPending(dev, sp);
-        done();
-      }, done);
-    }, done);
-  }
-
-  /// What `dev` keeps of `sp`'s lock (its chain, then what is aside), each entry a station showed or took, brought with
-  /// `keep` to station `s` it just read, where `s` keeps this lock (`genesis`) and lacks some of it: once each
-  /// (views/lock.ts `carry`).
-  carry(dev: Dev, s: StationSim, sp: Space, theirs: Entry[], genesis: string | null) {
-    const held = dev.held.get(sp.ws) ?? [];
-    if (held.length === 0 || genesis !== entryHash(held[0]!) || fold(held, null).disabled) return;
-    const kept = [...held, ...(dev.aside.get(sp.ws) ?? [])].filter((e) => dev.shown.has(entryHash(e)));
-    const has = new Set(theirs.map(entryHash));
-    if (kept.length === 0 || kept.every((e) => has.has(entryHash(e)))) return;
-    const what = `${s.i}|${sp.ws}|${kept.map(entryHash).join(",")}`;
-    if (dev.carried.has(what)) return;
-    dev.carried.add(what);
-    this.log.push(`  ${dev.name} carries ${kept.length} entries of ${sp.name} to s${s.i}`);
-    this.send(`d${s.i}`, `d${s.i}#${this.chanSeq++}`, () => {
-      if (s.cloud === null) return;
-      lockRoute(s.cloud, "POST", [], Buffer.from(JSON.stringify({ entries: kept, keep: true })), viewer(dev.base, dev.sub, dev.sub === "alice" ? "owner" : "member", sp.ws));
-    });
-  }
-
-  /// What `dev` has pending in `sp` brought to its stations, it having read one (views/lock.ts `deliver`), oldest first,
-  /// each in its turn: on the chain held, dropped; its parent the head held, brought as it is; else by `againOf`: done,
-  /// dropped; sign, signed again after the head (AGAIN_MOST times at most) and brought; else let be (failed, said so).
-  deliverPending(dev: Dev, sp: Space) {
-    const waiting = dev.pending.get(sp.ws) ?? [];
-    if (waiting.length === 0 || dev.delivering.has(sp.ws)) return;
-    dev.delivering.add(sp.ws);
-    for (const e of [...waiting].sort((x, y) => x.seq - y.seq)) {
-      this.turn(dev, sp, () => {
-        const left = dev.pending.get(sp.ws) ?? [];
-        if (!left.some((x) => entryHash(x) === entryHash(e))) return;
-        const drop = () => dev.pending.set(sp.ws, (dev.pending.get(sp.ws) ?? []).filter((x) => entryHash(x) !== entryHash(e)));
+        this.take(dev, sp, answer.entries);
+        // views/lock.ts carry: reconnect also brings a confirmed extension to a lagging station.
+        // A station that has reset or changed roots must never be pinned by this path.
         const held = dev.held.get(sp.ws) ?? [];
-        if (held.some((x) => entryHash(x) === entryHash(e))) {
-          // (a station took it by another's carrying: the plane sent it now, as what a station took is)
-          drop();
-          return this.send("dc", `dc#${this.chanSeq++}`, () => this.log.push(`  the plane ${this.append(sp, [e]) ? "takes" : "refuses"} ${dev.name}'s ${said(e)}`));
-        }
-        if (held.length === 0 || fold(held, null).disabled) return drop();
-        if (e.seq === held.length && e.prev === entryHash(held.at(-1)!)) {
-          this.log.push(`  ${dev.name} brings its pending ${said(e)} in ${sp.name}`);
-          return this.bring(dev, sp, held, e, held, dev.tries.get(entryHash(e)) ?? 0);
-        }
-        const how = againOf(held, dev.aside.get(sp.ws) ?? [], e);
-        const tries = dev.tries.get(entryHash(e)) ?? 0;
-        drop();
-        if (how === "sign" && tries < AGAIN_MOST && this.signAgain(dev, sp, e, tries + 1)) return;
-        this.log.push(`  ${dev.name}'s pending ${said(e)} fails (${how})`);
+        const n = answer.entries.length;
+        if (!n || n >= held.length || entryHash(answer.entries[n - 1]!) !== entryHash(held[n - 1]!) || fold(held, null).disabled) return;
+        const at = `${s.i}|${sp.ws}|${entryHash(held.at(-1)!)}`;
+        if (dev.carried.has(at)) return;
+        dev.carried.add(at);
+        this.send(`d${s.i}`, chan, () => {
+          if (!s.cloud) return;
+          lockRoute(s.cloud, "POST", [], Buffer.from(JSON.stringify({ entries: held.slice(n) })), viewer(dev.base, dev.sub, dev.sub === "alice" ? "owner" : "member", sp.ws));
+        });
       });
-    }
-    // (the run over once each was brought and answered, or let be: the turn after the last)
-    this.turn(dev, sp, () => void dev.delivering.delete(sp.ws));
+    });
   }
 
   /// `dev`'s turn to sign in `sp` (views/lock.ts `Lock.append`): `f` once no entry of its is being brought there.
@@ -684,18 +604,6 @@ class World {
     this.nextTurn(dev, sp);
   }
 
-  /// `lost`, refused by station `s` that keeps the lock and taken by none, in the turn (views/lock.ts `#lost`): `s`
-  /// read, then done, let be, or signed again after the head (AGAIN_MOST times at most).
-  lost(dev: Dev, sp: Space, lost: Entry, tries: number, s: StationSim) {
-    dev.handled.add(entryHash(lost));
-    this.read(dev, s, sp, () => {
-      const how = againOf(dev.held.get(sp.ws) ?? [], dev.aside.get(sp.ws) ?? [], lost);
-      if (how === "sign" && tries < AGAIN_MOST && this.signAgain(dev, sp, lost, tries + 1)) return;
-      this.log.push(`  ${dev.name}'s ${said(lost)} is refused (${how})`);
-      this.giveUp(dev, sp);
-    });
-  }
-
   /// `lost` signed again after the head held, in the turn: whether it was (the rules taking it there).
   signAgain(dev: Dev, sp: Space, lost: Entry, tries: number): boolean {
     const chain = dev.held.get(sp.ws) ?? [];
@@ -712,7 +620,7 @@ class World {
     dev.tries.set(entryHash(entry), tries);
     dev.again.set(entryHash(entry), entryHash(lost));
     this.log.push(`  ${dev.name} signs ${said(entry)} again in ${sp.name}, after ${said(chain.at(-1)!)}`);
-    this.bring(dev, sp, chain, entry, chain, tries);
+    this.bring(dev, sp, chain, entry, tries);
     return true;
   }
 
@@ -727,7 +635,6 @@ class World {
       if (tail[i]!.seq !== first + i || (prev !== undefined && tail[i]!.prev !== entryHash(prev))) return;
     }
     const chain = [...was.slice(0, first), ...tail];
-    for (const e of tail) dev.shown.add(entryHash(e));
     if (entryHash(chain[0]!) === entryHash(was[0]!)) this.take(dev, sp, chain);
   }
 
@@ -837,101 +744,40 @@ class World {
       return;
     }
     this.log.push(`  ${dev.name} signs ${said(entry)} in ${sp.name}, after ${chain.length > 1 ? said(chain.at(-1)!) : "the genesis"} as it holds it`);
-    this.bring(dev, sp, chain, entry, chain);
+    this.bring(dev, sp, chain, entry);
   }
 
-  /// The whole chain (`prefix` and `entry`) brought by `dev` to every station of the lock it makes, each on its own line
-  /// (views/lock.ts `#firstTaken`): once one took it, the entry goes to the plane too, nothing waiting on it, and the
-  /// device holds the chain (where what it holds is still `was`: a call a person waits on, `within`); refused by a
-  /// station that keeps this lock and taken by none, nothing more; none answering (all lost, or TAKEN_MS over), it is
-  /// pending (client/core-ts/src/lock-pending.ts): not held, not sent to the plane, brought again as the device next
-  /// reads a station (`deliverPending`), and held as a station's answer that comes later says it took it. Only a lock that names
-  /// no station is the plane's, sent there and waited on, the device holding it as the plane took it (until
-  /// 2026-11-12 every entry no station took was).
-  bring(dev: Dev, sp: Space, prefix: Entry[], entry: Entry, was: Entry[], tries = 0) {
+  /// The request and its answer can each be lost. Only a confirmed write reaches the stations from the device.
+  bring(dev: Dev, sp: Space, prefix: Entry[], entry: Entry, tries = 0) {
     this.turnOf(dev, sp).busy = true;
     const whole = [...prefix, entry];
-    const genesis = entryHash(whole[0]!);
-    const to = this.stations.filter((s) => sp.members.includes(s.i) && fold(whole, null).stations.has(s.key.hex));
-    const call = { done: false, left: to.length, refused: null as StationSim | null };
-    const hold = () => {
-      const h = dev.held.get(sp.ws) ?? [];
-      if (h.length === was.length && (h.length === 0 || entryHash(h.at(-1)!) === entryHash(was.at(-1)!))) {
-        if (h.length === 0 || entryHash(h[0]!) !== genesis) dev.aside.set(sp.ws, []);
-        dev.held.set(sp.ws, whole);
-      }
-    };
-    const toPlane = (waited: boolean) => {
-      const chan = `dc#${this.chanSeq++}`;
+    const chan = `dc#${this.chanSeq++}`;
+    const done = () => this.giveUp(dev, sp);
+    this.send("dc", chan, () => {
+      const took = this.append(sp, [entry]);
+      const current = sp.plane;
+      this.log.push(`  the plane ${took ? "takes" : "refuses"} ${dev.name}'s ${said(entry)}`);
       this.send("dc", chan, () => {
-        const took = this.append(sp, [entry]);
-        this.log.push(`  the plane ${took ? "takes" : "refuses"} ${dev.name}'s ${said(entry)}${waited ? " (waited on)" : ""}`);
-        if (waited && took) this.send("dc", chan, hold);
-      });
-    };
-    let cancel = () => {};
-    const unpend = () => dev.pending.set(sp.ws, (dev.pending.get(sp.ws) ?? []).filter((x) => entryHash(x) !== entryHash(entry)));
-    const taken = () => {
-      // (held as a station took it, kept with what is held by the rules where that moved on: views/lock.ts `#taken`)
-      for (const e of whole) dev.shown.add(entryHash(e));
-      this.take(dev, sp, whole);
-      unpend();
-      toPlane(false);
-    };
-    const finish = (took: boolean) => {
-      if (call.done) {
-        // (a station's answer past the wait: one that took it, held as it comes, views/lock.ts `#tookLate`)
-        if (took && (dev.pending.get(sp.ws) ?? []).some((x) => entryHash(x) === entryHash(entry))) taken();
-        return;
-      }
-      call.done = true;
-      cancel();
-      if (took) {
-        taken();
-        this.giveUp(dev, sp);
-      } else if (call.refused === null && (to.length === 0 || entry.kind === "genesis")) {
-        // (a lock that names no station, or one turned on (views/lock.ts `open`, which this piece leaves as it was):
-        // left to the plane, the turn given up)
-        toPlane(true);
-        this.giveUp(dev, sp);
-      } else if (call.refused === null) {
-        // (pending, the turn given up)
-        const left = dev.pending.get(sp.ws) ?? [];
-        if (!left.some((x) => entryHash(x) === entryHash(entry))) dev.pending.set(sp.ws, [...left, entry]);
-        this.log.push(`  ${dev.name}'s ${said(entry)} is pending in ${sp.name}`);
-        this.giveUp(dev, sp);
-      } else {
-        unpend();
-        this.lost(dev, sp, entry, tries, call.refused);
-      }
-    };
-    const gone = () => {
-      if (--call.left === 0) finish(false);
-    };
-    for (const s of to) {
-      const chan = `d${s.i}#${this.chanSeq++}`;
-      this.send(`d${s.i}`, chan, () => {
-        if (s.cloud === null) return gone();
-        const [status, answer] = lockRoute(s.cloud, "POST", [], Buffer.from(JSON.stringify({ entries: whole })), viewer(dev.base, dev.sub, dev.sub === "alice" ? "owner" : "member", sp.ws)) as [number, any];
-        // (taken by hash: the entry on its chain, views/lock.ts `#takenBy`)
-        // (a `disable` taken lets the lock go: none kept after it to show it by hash, its answer's `taken` says it,
-        // views/lock.ts `letGo`)
-        const took = status === 200 && (s.cloud.lockAfter(-1, keyOf(sp)).some((e) => entryHash(e) === entryHash(entry)) || (entry.kind === "disable" && (answer?.taken ?? 0) > 0 && !s.cloud.locked(keyOf(sp))));
-        const refused = status === 409 && answer?.head?.genesis === genesis;
-        if (took && entry.kind === "disable") sp.off.add(genesis);
-        if (took && entry.kind === "genesis" && !sp.opened.includes(genesis)) sp.opened.push(genesis);
-        this.log.push(`  s${s.i} ${took ? "takes" : "does not take"} ${dev.name}'s ${said(entry)}${took ? "" : `: ${answer?.error ?? status}`}`);
-        this.send(`d${s.i}`, chan, () => {
-          if (took) return finish(true);
-          // (what becomes of it then is `lost`'s: that station read, in the turn)
-          if (refused) call.refused ??= s;
-          gone();
-        }, gone);
-      }, gone, `${dev.name}→s${s.i}`);
-    }
-    if (to.length === 0) return finish(false);
-    // timer: a deadline (TAKEN_MS)
-    if (!call.done) cancel = this.after(TAKEN_MS, () => finish(false));
+        if (!took) {
+          fold(current, null);
+          this.take(dev, sp, current);
+          const how = againOf(dev.held.get(sp.ws) ?? [], dev.aside.get(sp.ws) ?? [], entry);
+          if (how === "sign" && tries < AGAIN_MOST && this.signAgain(dev, sp, entry, tries + 1)) return;
+          return done();
+        }
+        this.take(dev, sp, whole);
+        const state = fold(whole, null);
+        for (const s of this.stations) {
+          if (!sp.members.includes(s.i) || !state.stations.has(s.key.hex)) continue;
+          this.send(`d${s.i}`, `d${s.i}#${this.chanSeq++}`, () => {
+            if (!s.cloud) return;
+            const [status] = lockRoute(s.cloud, "POST", [], Buffer.from(JSON.stringify({ entries: whole })), viewer(dev.base, dev.sub, dev.sub === "alice" ? "owner" : "member", sp.ws));
+            this.log.push(`  s${s.i} answers ${status} for ${dev.name}'s ${said(entry)}`);
+          });
+        }
+        done();
+      }, done, `plane→${dev.name}`);
+    }, done, `${dev.name}→plane`);
   }
 
   /// The owner turns the lock on again (views/lock.ts `open`): a new genesis with the people and devices of the one
@@ -952,7 +798,7 @@ class World {
       },
     }, signers[0]!.signer);
     this.log.push(`  alice turns ${sp.name}'s lock on again with ${reached.map((s) => `s${s.i}`).join(", ")}`);
-    this.bring(dev, sp, [], g, was);
+    this.bring(dev, sp, [], g);
   }
 
   /// A spare device its own person approved and someone took out again (in the chain of a station now) signs all the
@@ -1265,10 +1111,6 @@ async function fails(steps: Step[], held: boolean[], seed: number): Promise<{ er
 /// (seeds 3, 4, 26 and both told worlds checked from their traces, 2026-11-12). Only shrinks: a world that holds one of these now
 /// fails its test until it is taken out.
 const WHY: Record<string, string> = {};
-// (16 added on 2026-11-12, the one seed ever added, as the model's device changed to read as the core does, and gone
-// with 5, 18, 20, 24, 28 and 30 once the plane kept what a station gives it by the fork choice, as the cloud does: in
-// those the plane only held the entry that lost. 11 and 26, where it held one no station took, gone with the device
-// holding such an entry pending, 2026-11-12. Nothing is to be added.)
 const KNOWN_SEEDS: Record<number, (keyof typeof WHY)[]> = {};
 const KNOWN_TOLD: Record<string, (keyof typeof WHY)[]> = {};
 /// The seeds `KNOWN_SEEDS` says all of (past them, what a world breaks at the end is told, not failed on).
@@ -1342,15 +1184,17 @@ export function namedWorlds(): void {
   });
 
   // The stations come to one chain (E1, E2 hold), the devices and the plane to it (E3, E4).
-  test("two devices that sign after the same chain at once, each taken first by another station, leave the stations with one chain in the end", async () => {
+  test("two concurrent signatures after the same head leave one chain after a CAS conflict", async () => {
     const w = new World(3);
     try {
       // alice approves her phone, bob his laptop, both after the genesis as they hold it.
       w.sign(0, 0, 0);
       w.sign(1, 0, 3);
-      // alice's chain reaches s0 first, bob's s1; the rest lands as it will.
-      await w.deliverWhat("alice's app→s0");
-      await w.deliverWhat("bob's app→s1");
+      await w.deliverWhat("alice's app→plane");
+      await w.deliverWhat("bob's app→plane");
+      await w.deliverWhat("plane→bob's app");
+      await w.deliverWhat("plane→alice's app");
+      assert.equal(w.sp[0]!.plane.length, 2, "only one first append");
       onlyKnown("two at once", await w.end([false, false, false]), w.log);
     } finally {
       w.close();

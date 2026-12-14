@@ -6,6 +6,7 @@ import { Admin, readOnlyMay } from "../src/api/admin.ts";
 import type { Request } from "../src/api/request.ts";
 import { Store, newMessage } from "../src/store/store.ts";
 import { StationParts } from "../src/parts.ts";
+import { CodedRefusal, code } from "../src/ops/notice-code.ts";
 import { choiceConfirms, matchCloseCardOption } from "../src/store/card-choice.ts";
 
 const viewer = { sub: "u", email: "a@x", name: "A", role: "member", workspace: "w", device: "d" };
@@ -31,7 +32,8 @@ test("read positions, names, keeping and dismissing", async () => {
   const { store, chat, slack, ask } = rig();
   assert.deepEqual(await ask("PUT", `/threads/${chat.id}/read`, { n: 1 }), [200, { viewer: "a@x", thread: chat.id, n: 1 }]);
   assert.deepEqual(await ask("PUT", `/threads/${chat.id}/read`, { n: 0 }), [200, { viewer: "a@x", thread: chat.id, n: 1 }]);
-  assert.equal((await ask("PUT", `/threads/${chat.id}/read`, { n: 1.5 }))[0], 400);
+  assert.deepEqual(await ask("PUT", `/threads/${chat.id}/read`, { n: 1.5 }), [400, { error: "n must be an integer", errorCode: { key: "station.admin.badN" } }]);
+  assert.deepEqual(await ask("PUT", `/threads/${chat.id}/read`, { n: "x" }), [400, { error: "n must be an integer", errorCode: { key: "station.admin.badN" } }]);
   assert.equal((await ask("PUT", `/threads/${chat.id}/read`, "{")).join(), [400, { error: "invalid JSON" }].join());
   assert.deepEqual(await ask("PUT", `/threads/999/read`, { n: 1 }), [404, { error: "unknown thread 999", errorCode: { key: "station.refused.chat.gone" } }]);
   assert.deepEqual(await ask("PUT", `/threads/${chat.id}/title`, { title: "  named  " }), [200, { op: "thread", id: String(chat.id) }]);
@@ -44,7 +46,8 @@ test("read positions, names, keeping and dismissing", async () => {
   assert.equal((await ask("PUT", `/threads/${chat.id}/dismissed`, { n: 1 }))[0], 404);
   assert.deepEqual(await ask("PUT", `/threads/${chat.id}/dismissed`, { n: 2 }), [200, { dismissed: { thread: chat.id, n: 2 } }]);
   const [n] = store.insertMessage({ ...newMessage(chat.id, "1.4", "agent", "s1", "deploy?"), card: { type: "options", options: [{ label: "no", action: "close" }] } });
-  assert.equal((await ask("PUT", `/threads/${chat.id}/closed-card`, { n }))[0], 400);
+  assert.deepEqual(await ask("PUT", `/threads/${chat.id}/closed-card`, { n }), [400, { error: "option must be one the agent offered", errorCode: { key: "station.admin.badOption" } }]);
+  for (const bad of [0, "x", 1.5]) assert.deepEqual(await ask("PUT", `/threads/${chat.id}/closed-card`, { n: bad, option: "no" }), [400, { error: "n must be an integer", errorCode: { key: "station.admin.badN" } }]);
   assert.deepEqual(await ask("PUT", `/threads/${chat.id}/closed-card`, { n, option: " no " }), [200, { closedCard: { thread: chat.id, n } }]);
   assert.equal(store.readPosition("a@x", chat.id), n);
 });
@@ -86,7 +89,7 @@ test("a card is closed by its option's id when it gives ids, keeping its own lab
   const chat = store.openThread("ember", "CHAT", "1.1", null, "a@x");
   store.insertMessage(newMessage(chat.id, "1.2", "person", "a@x", "hi"));
   const told: [string, string | undefined][] = [];
-  let refused: string | null = null;
+  let refused: string | CodedRefusal | null = null;
   const parts = new StationParts();
   parts.cardChoice("mcpServer", { may: () => refused, chosen: (_v, _c, option, _at, optionId) => void told.push([option, optionId]) });
   const admin = new Admin(readers, { store, parts });
@@ -116,6 +119,10 @@ test("a card is closed by its option's id when it gives ids, keeping its own lab
   // Who may choose is asked first: refused, the card stays.
   refused = "Only workspace owners or admins can approve MCP server changes.";
   assert.deepEqual(await ask({ n, option: "Approve and apply", optionId: "confirm" }), [403, { error: refused }]);
+  assert.equal(closed(n), false);
+  // A coded refusal of the part says its code beside the same words.
+  refused = new CodedRefusal(refused, { errorCode: code("station.refused.mcp.askGone") });
+  assert.deepEqual(await ask({ n, option: "Approve and apply", optionId: "confirm" }), [403, { error: refused.message, errorCode: { key: "station.refused.mcp.askGone" } }]);
   assert.equal(closed(n), false);
   refused = null;
   // A wrong id closes nothing, even with a label of the card's beside it.

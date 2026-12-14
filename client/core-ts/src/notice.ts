@@ -439,6 +439,23 @@ function accountCapNoticeOf(words: string): { words: string; short: string; line
   return null;
 }
 
+const OPENED_CHAT_PREFIXES = [
+  "已创建对话：", // non-ui: legacy station input prefix
+  "已为你创建对话：", // non-ui: legacy station input prefix
+  "已建立對話：", // non-ui: legacy station input prefix
+  "已為你建立對話：", // non-ui: legacy station input prefix
+  "Opened a chat: ",
+  "Opened a chat for you: ",
+  "チャットを作成しました: ", // non-ui: legacy station input prefix
+  "あなた向けにチャットを作成しました: ", // non-ui: legacy station input prefix
+  "대화를 열었습니다: ", // non-ui: legacy station input prefix
+  "대화를 열어 드렸습니다: ", // non-ui: legacy station input prefix
+];
+
+function isOpenedChatNotice(words: string): boolean {
+  return OPENED_CHAT_PREFIXES.some((p) => words.startsWith(p));
+}
+
 /** still.fail's notice as a chat shows it: a line of the UI, not prose. The station begins its failures with ⚠️ (Slack
  * shows it so): `failed`, the mark left out of `words`; no 。 at its end (stations before 2026-09-30 wrote them as
  * sentences). One about a profile (`profiled`): one the station says what to do of (PROFILE_ACTIONS) says what went
@@ -446,12 +463,12 @@ function accountCapNoticeOf(words: string): { words: string; short: string; line
  * page; another, where what went wrong begins in `words`, after its ： (or ": "), which links to that page. A failure
  * the station says what failed said of under it (a code block after its first paragraph, 2026-11-03): that apart, as
  * `detail`, shown when the notice is opened. */
-export function noticeOf(text: string, profiled: boolean, profileName?: string | null): { failed: boolean; words: string; short?: string; lines?: string[]; linkAt?: number; profileAction?: string; detail?: string } {
+export function noticeOf(text: string, profiled: boolean, profileName?: string | null): { failed: boolean; words: string; short?: string; lines?: string[]; linkAt?: number; profileAction?: string; detail?: string; openedChat?: boolean } {
   const mark = /^⚠️\s*/u.exec(text);
   const all = mark ? text.slice(mark[0].length) : text;
   const block = /\n\n```\n([\s\S]*?)\n?```\s*$/u.exec(all);
   const words = (block ? all.slice(0, block.index) : all).replace(/。\s*$/u, "");
-  const out: { failed: boolean; words: string; short?: string; lines?: string[]; linkAt?: number; profileAction?: string; detail?: string } = { failed: mark !== null, words };
+  const out: { failed: boolean; words: string; short?: string; lines?: string[]; linkAt?: number; profileAction?: string; detail?: string; openedChat?: boolean } = { failed: mark !== null, words };
   const compact = !out.failed ? (overageNoticeOf(words) ?? accountCapNoticeOf(words)) : null;
   const known = profiled && compact === null ? PROFILE_ACTIONS.find((a) => a.said.includes(words)) : undefined;
   if (compact !== null) {
@@ -471,5 +488,6 @@ export function noticeOf(text: string, profiled: boolean, profileName?: string |
     if (sw !== null) out.words = sw.words;
   }
   if (block && block[1]!.trim() !== "") out.detail = block[1]!.trim();
+  if (!out.failed && isOpenedChatNotice(out.words)) out.openedChat = true;
   return out;
 }

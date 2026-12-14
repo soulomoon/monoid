@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { copyFile, mkdir, rename, stat } from "node:fs/promises";
 import { basename, isAbsolute, join } from "node:path";
+import { sessionUploadsDir } from "../sessions/uploads-dir.ts";
 import { wall } from "../ops/fibers.ts";
 import type { Connection, Stream } from "../mesh/native.ts";
 import { Reader, writeLine } from "../mesh/serve.ts";
@@ -15,7 +16,7 @@ import { Reader, writeLine } from "../mesh/serve.ts";
 const FETCH_OPEN = 10_000;
 
 /// `given` (absolute, or in the session's `workspace`) in its uploads as `<sha256 prefix>-<name>`: its name there and size.
-export async function staged(workspace: string, given: string): Promise<{ name: string; size: number }> {
+export async function staged(workspace: string, given: string, dataDir?: string, sessionKey?: string): Promise<{ name: string; size: number }> {
   const path = isAbsolute(given) ? given : join(workspace, given);
   const meta = await stat(path).catch(() => null);
   if (meta === null) throw new Error(`no such file: ${given}`);
@@ -24,7 +25,9 @@ export async function staged(workspace: string, given: string): Promise<{ name: 
   for await (const piece of createReadStream(path)) hash.update(piece as Buffer);
   const safe = Array.from(basename(path)).map((c) => (c === "\\" || c === "/" || c.codePointAt(0)! < 0x20 ? "_" : c)).join("");
   const name = `${hash.digest("hex").slice(0, 16)}-${safe}`;
-  const dir = join(workspace, "uploads");
+  const dir = dataDir !== undefined && sessionKey !== undefined
+    ? sessionUploadsDir(dataDir, sessionKey, workspace)
+    : join(workspace, "uploads");
   const at = join(dir, name);
   if ((await stat(at).catch(() => null))?.size !== meta.size) {
     await mkdir(dir, { recursive: true });

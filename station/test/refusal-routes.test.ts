@@ -10,9 +10,17 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { Admin } from "../src/api/admin.ts";
+import { routes as copiesRoutes } from "../src/api/routes/copies.ts";
+import { routes as diagnosticsRoutes } from "../src/api/routes/diagnostics.ts";
+import { routes as driveRoutes } from "../src/api/routes/drive.ts";
+import { Drive } from "../src/drive/drive.ts";
+import { Refused } from "../src/mesh/bus.ts";
 import type { Route } from "../src/api/admin.ts";
 import type { Request } from "../src/api/request.ts";
 import { routes as accountRoutes } from "../src/api/routes/accounts.ts";
+import { routes as agentEnvRoutes } from "../src/api/routes/agent-env.ts";
+import { routes as mcpServersRoutes } from "../src/api/routes/mcp-servers.ts";
+import { routes as toolsRoutes } from "../src/api/routes/tools.ts";
 import { routes as passwordRoutes } from "../src/api/routes/passwords.ts";
 import { routes as signinRoutes } from "../src/api/routes/signins.ts";
 import { routes as vaultRequestRoutes } from "../src/api/routes/vault-requests.ts";
@@ -39,7 +47,7 @@ const scenario = (name: string): Scenario => scenarios.find((s) => s.name === na
 const member = { sub: "u", email: "a@x", name: "A", role: "member", workspace: "w", device: "d" };
 const viewer = { ...member, role: "viewer" };
 
-function rig() {
+function rig(parts?: { allRoutes: () => Route[] }) {
   const data = mkdtempSync(join(tmpdir(), "rr-"));
   const raw = { profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", models: ["opus"] }] };
   const config = hubConfig(raw, data);
@@ -49,7 +57,8 @@ function rig() {
   hub.setJobs(jobs);
   const readers = new Readers(data, 1);
   readers.processes = () => hub.readProcesses();
-  const admin = new Admin(readers, { store, agents: { hub, jobs } as any });
+  // (`parts`: the routes of a Layer's part, copies and drive here, which Admin walks after its own as the station's parts)
+  const admin = new Admin(readers, { store, agents: { hub, jobs } as any, ...(parts === undefined ? {} : { parts: { allRoutes: parts.allRoutes, mayView: () => false, cardChoiceOf: () => undefined } as any }) });
   /// The answer as it is: its status and its body's bytes.
   const ask = async (method: string, path: string, query: [string, string][] = [], body: Buffer = Buffer.alloc(0), who = member) => {
     const r: Request = { method, path, query, headers: {}, body, viewer: who, lang: "en" };
@@ -217,8 +226,27 @@ test("no route, a read-only member, a body that is not JSON and one too large (S
   }
 });
 
-test("the fixture holds every scenario once, S1 to S17 and S2b, S18 to S34, each body with its code right after its error", () => {
-  assert.deepEqual(scenarios.map((s) => s.id), [...Array.from({ length: 17 }, (_, i) => `S${i + 1}`), "S2b", ...Array.from({ length: 17 }, (_, i) => `S${i + 18}`)]);
+test("a project's refusals say their codes: a rename to itself, a name too long, too many tags (S49 to S51)", async () => {
+  const r = rig();
+  try {
+    const json = (o: unknown) => Buffer.from(JSON.stringify(o));
+    same(await r.ask("POST", "/projects/rename", [], json({ from: "a", to: "a" })), scenario("project.sameName"));
+    same(await r.ask("PUT", "/threads/1/classification", [], json({ project: "x".repeat(81) })), scenario("project.nameTooLong"));
+    same(await r.ask("PUT", "/threads/1/classification", [], json({ tags: ["a", "b", "c", "d"] })), scenario("project.tooManyTags"));
+  } finally {
+    await r.close();
+  }
+});
+
+test("an agent's variables, the MCP servers and the device tools' access refused to who may not say their codes (S52 to S54)", async () => {
+  const config = { raw: () => ({}), updateSoon: async () => {} } as any;
+  same(await drive(agentEnvRoutes({ config }), "PUT", "/agent-env", { env: { "A-B": "x" } }, owner), scenario("env.badName"));
+  same(await drive(mcpServersRoutes({ config, managedMcp: {} as any }), "PUT", "/mcp-servers", { servers: {} }), scenario("mcp.managersOnly"));
+  same(await drive(toolsRoutes({ config }), "PUT", "/tools/access", { access: "off" }), scenario("tool.managersOnly"));
+});
+
+test("the fixture holds every scenario once, S1 to S17 and S2b, S18 to S62, each body with its code right after its error", () => {
+  assert.deepEqual(scenarios.map((s) => s.id), [...Array.from({ length: 17 }, (_, i) => `S${i + 1}`), "S2b", ...Array.from({ length: 45 }, (_, i) => `S${i + 18}`)]);
   for (const s of scenarios) {
     const body = JSON.parse(s.body) as Record<string, unknown>;
     assert.equal(JSON.stringify(body), s.body, `${s.name}: body is compact JSON`);
@@ -227,6 +255,11 @@ test("the fixture holds every scenario once, S1 to S17 and S2b, S18 to S34, each
     assert.equal(s.same || typeof s.pionBody === "string" || s.pionBody === null, true, `${s.name}: a difference names Pion's body`);
     assert.ok(!("errorCode" in (JSON.parse(s.before) as object)), `${s.name}: main had no code`);
   }
+});
+
+test("the diagnostics switch refused to a member says its code in the asker's words (S62)", async () => {
+  const config = { raw: () => ({}), updateSoon: async () => {} } as any;
+  same(await drive(diagnosticsRoutes({ config }), "PUT", "/diagnostics/settings", { logs: false }), scenario("diagnostics.managersOnly"));
 });
 
 test("a git place that cannot be read is no vanished file: a missing git binary stays uncoded (N1)", async () => {
@@ -311,7 +344,7 @@ test("a chat shared that no chat goes by says it with a code; an error that is n
   }
 });
 
-test("a git identity refusal says its code: nothing to set, a bad email, another member's (S29 to S31)", async () => {
+test("a git identity refusal says its code: nothing to set, a bad email, another member's, an email too long (S29 to S31, S61)", async () => {
   const data = mkdtempSync(join(tmpdir(), "rr-git-"));
   try {
     const routes = gitIdentityRoutes(data, () => {}, () => "w");
@@ -319,6 +352,9 @@ test("a git identity refusal says its code: nothing to set, a bad email, another
     same(await drive(routes, "PUT", "/git-identities", {}, me), scenario("git.nothing"));
     same(await drive(routes, "PUT", "/git-identities", { gitEmail: "nope" }, me), scenario("git.badEmail"));
     same(await drive(routes, "PUT", "/git-identities", { email: "b@example.com", gitName: "x" }, me), scenario("git.managersOnly"));
+    same(await drive(routes, "PUT", "/git-identities", { gitEmail: `${"a".repeat(253)}@b.c` }, me), scenario("git.emailLine"));
+    // (a line break is the same refusal; a short one in a bad shape is badEmail, as Pion tells them apart too)
+    assert.deepEqual(JSON.parse((await drive(routes, "PUT", "/git-identities", { gitEmail: "a@b.c\nd" }, me)).body).errorCode, { key: "station.refused.git.emailLine", args: { limit: 256 } });
     // (the other words of the same route keep none: a line too long carries its own, a read-only member's has none)
     const long = await drive(routes, "PUT", "/git-identities", { gitName: "n".repeat(300) }, me);
     assert.deepEqual(JSON.parse(long.body).errorCode, { key: "station.refused.git.nameLine", args: { limit: 256 } });
@@ -334,19 +370,21 @@ test("a workspace's settings and joining refused to a member say their codes (S3
   same(await drive(workspaceRoutes({ cloud: {} as any, data: "" } as any), "POST", "/workspaces/join", { token: "t" }), scenario("workspace.joinManagersOnly"));
 });
 
-test("a skill's share says its code only where the error brought one; any other error keeps text alone, and a profile's refusal none (S34, R2, P-9)", async () => {
-  const sharing = (fail: Error) => ({ shareSkill: async () => { throw fail; } }) as any;
+test("a skill's share says its code only where the error brought one; any other error keeps text alone, and a profile's share passes the code its refusal carries too (S34, R2)", async () => {
+  const sharing = (fail: Error) => ({ shareSkill: async () => { throw fail; }, shareProfile: async () => { throw fail; } }) as any;
   const routes = (fail: Error) => accountRoutes({ accounts: {} as any, sharing: sharing(fail), overview: () => ({}) });
   const skill = "/skills/deploy/share";
   same(await drive(routes(new CodedRefusal("no SKILL.md in that skill", { errorCode: code("station.refused.share.noSkillMd") })), "POST", skill, {}, owner), scenario("share.noSkillMd"));
   const enoent = await drive(routes(Object.assign(new Error("ENOENT: no such file or directory, lstat 'x'"), { code: "ENOENT" })), "POST", skill, {}, owner);
   assert.deepEqual([enoent.status, enoent.body], [409, JSON.stringify({ error: "ENOENT: no such file or directory, lstat 'x'" })]);
-  // (a profile's share and move are PR 3's: a `CodedRefusal` thrown under them is still text alone)
-  const profile = await drive(routes(new CodedRefusal("this profile is served", { errorCode: code("station.refused.share.noSkillMd") })), "POST", "/profiles/p/share", {}, owner);
-  assert.equal((JSON.parse(profile.body) as { errorCode?: unknown }).errorCode, undefined, profile.body);
+  // (a profile's share passes the code a refusal carries, as a skill's does)
+  const profile = await drive(routes(new CodedRefusal("a model server this station runs serves this station's sessions alone", { errorCode: code("station.refused.share.servedStays") })), "POST", "/profiles/p/share", {}, owner);
+  assert.deepEqual([profile.status, JSON.parse(profile.body).errorCode], [409, { key: "station.refused.share.servedStays" }], profile.body);
+  const plain = await drive(routes(new Error("this profile is another station's")), "POST", "/profiles/p/share", {}, owner);
+  assert.equal((JSON.parse(plain.body) as { errorCode?: unknown }).errorCode, undefined, plain.body);
 });
 
-test("a skill's share and a profile's share, the words the station itself throws: the skill's two carry their codes, the profile's none (share.skillBorrowed, share.noSkillMd, P-9)", async () => {
+test("a skill's share and a profile's share, the words the station itself throws: the skill's two carry their codes, the profile's words no key names stay text alone (share.skillBorrowed, share.noSkillMd)", async () => {
   const data = mkdtempSync(join(tmpdir(), "rr-skill-"));
   try {
     mkdirSync(join(data, "bare"));
@@ -364,10 +402,59 @@ test("a skill's share and a profile's share, the words the station itself throws
     assert.deepEqual([borrowed.status, borrowed.body], [409, body("this skill is another station's", "skillBorrowed")]);
     const bare = await drive(routes, "POST", "/skills/bare/share", {}, owner);
     assert.deepEqual([bare.status, bare.body], [409, body("no SKILL.md in that skill", "noSkillMd")]);
-    // (the same kind of words of a profile's share, PR 3's: text alone)
+    // (the same kind of words of a profile's share, which no key names: text alone)
     const profile = await drive(routes, "POST", "/profiles/p/share", {}, owner);
     assert.deepEqual([profile.status, profile.body], [409, body("this profile is another station's")]);
   } finally {
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+const admin = { ...member, role: "admin" };
+
+test("a copies setting, a restore and a retire refused say their codes through the admin door (S35 to S40, R2)", async () => {
+  const notEmpty = "this station has chats of its own: a copy is taken back only into a new one";
+  const notUnderway = "this station is not being retired from this workspace";
+  let refuse: (() => never) | null = null;
+  const copies = { restore: () => { throw new Error(notEmpty); } } as any;
+  const retire = { again: async () => { if (refuse !== null) refuse(); } } as any;
+  const config = { raw: () => ({}), updateSoon: async (fn: (raw: Record<string, unknown>) => void) => { fn({}); } } as any;
+  const r = rig({ allRoutes: () => copiesRoutes({ copies, retire, starts: true, config }) });
+  const json = (o: unknown) => Buffer.from(JSON.stringify(o));
+  const target = { id: "a", name: "a", bucket: "bkt", accessKeyId: "k", secretAccessKey: "s", encryptionKey: "ab".repeat(32) };
+  try {
+    same(await r.ask("PUT", "/copies/settings", [], json({}), member), scenario("copies.settingsManagersOnly"));
+    same(await r.ask("PUT", "/copies/settings", [], json({ s3: [target] }), owner), scenario("copies.endpointRequired"));
+    same(await r.ask("POST", "/copies/restore", [], json({}), member), scenario("copies.restoreManagersOnly"));
+    same(await r.ask("POST", "/copies/restore", [], json({ station: "st", gen: "g", from: { station: "st" } }), owner), scenario("copies.notEmpty"));
+    same(await r.ask("POST", "/retire/again", [], json({}), member), scenario("retire.managersOnly"));
+    refuse = () => { throw new Refused(notUnderway); };
+    same(await r.ask("POST", "/retire/again", [], json({}), owner), scenario("retire.notUnderway"));
+    // (R2: the words the tables do not know say text alone, the status as before)
+    refuse = () => { throw new Refused("a hand-over is under way"); };
+    const other = await r.ask("POST", "/retire/again", [], json({}), owner);
+    assert.deepEqual([other.status, other.body], [409, JSON.stringify({ error: "a hand-over is under way" })]);
+    const mode = await r.ask("PUT", "/copies/settings", [], json({ mode: "sometimes" }), owner);
+    assert.equal(mode.status, 400);
+    assert.equal((JSON.parse(mode.body) as { errorCode?: unknown }).errorCode, undefined, mode.body);
+  } finally {
+    await r.close();
+  }
+});
+
+test("pinned folders refused say their codes through the admin door: a path that is not absolute, too many of them (S46, S47, R2)", async () => {
+  const data = mkdtempSync(join(tmpdir(), "rr-drive-"));
+  const config = { raw: () => ({}), updateSoon: async () => {} } as any;
+  const drive = new Drive({ config: () => ({}), protect: () => [data] });
+  const r = rig({ allRoutes: () => driveRoutes({ drive, config, home: data }) });
+  try {
+    const put = (roots: unknown[]) => r.ask("PUT", "/drive/roots", [], Buffer.from(JSON.stringify({ roots })), admin);
+    same(await put(["relative"]), scenario("drive.rootNotAbsolute"));
+    same(await put(Array.from({ length: 33 }, (_, i) => join(data, `r${i}`))), scenario("drive.tooManyRoots"));
+    // (a list that holds no paths says no code)
+    assert.equal((JSON.parse((await put([1])).body) as { errorCode?: unknown }).errorCode, undefined);
+  } finally {
+    await r.close();
     rmSync(data, { recursive: true, force: true });
   }
 });

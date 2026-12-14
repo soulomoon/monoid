@@ -31,6 +31,7 @@ type ListItem = {
 const MAX_SPLIT_BLOCKS = 40;
 const MAX_SLACK_INDENT = 8;
 const ZWSP = "\u200B";
+const NOTICE_MARK = "\u2063";
 
 const isAsciiWs = (ch: string) => ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
 const isAsciiAlnum = (ch: string) => {
@@ -678,10 +679,45 @@ function startsOwnBlock(line: string): boolean {
   return false;
 }
 
+/// Moves `NOTICE_MARK` (`\u2063`) off a closing code fence line onto its own line so Slack's CommonMark parser
+/// closes the code block instead of rendering literal ```` ```\u2063 ```` inside it.
+function separateNoticeFromClosingFence(text: string): string {
+  if (!text.includes(NOTICE_MARK)) return text;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let fence: { ch: string; len: number } | null = null;
+  let changed = false;
+  const out: string[] = [];
+  for (const line of lines) {
+    const f = parseFence(line);
+    if (fence === null) {
+      if (f !== null && !(f.ch === "`" && f.rest.includes("`"))) {
+        fence = { ch: f.ch, len: f.len };
+      }
+      out.push(line);
+    } else if (f !== null && f.ch === fence.ch && f.len >= fence.len) {
+      if (f.rest.trim() === "") {
+        fence = null;
+        out.push(line);
+      } else if (f.rest.includes(NOTICE_MARK) && f.rest.replaceAll(NOTICE_MARK, "").replace(/[ \t]+/g, "") === "") {
+        fence = null;
+        out.push(line.replaceAll(NOTICE_MARK, ""));
+        out.push(f.rest.replace(/[ \t]+/g, ""));
+        changed = true;
+      } else {
+        out.push(line);
+      }
+    } else {
+      out.push(line);
+    }
+  }
+  return changed ? out.join("\n") : text;
+}
+
 /// Converts Markdown into Slack Block Kit blocks: native `rich_text` blocks (with accurate `indent` and `offset`) for
 /// ordered list groups that Slack's `markdown` block misnumbers, and `{ type: "markdown", text }` for everything else.
 export function markdownBlocks(text: string): Json[] {
-  const normalized = text.replace(/\r\n/g, "\n");
+  const input = separateNoticeFromClosingFence(text);
+  const normalized = input.replace(/\r\n/g, "\n");
   const lines = normalized.split("\n");
   const blocks: Json[] = [];
   let mdLines: string[] = [];
@@ -772,11 +808,11 @@ export function markdownBlocks(text: string): Json[] {
   }
 
   if (!hasRichText) {
-    return [{ type: "markdown", text: fixMarkdownEmphasis(text) }];
+    return [{ type: "markdown", text: fixMarkdownEmphasis(input) }];
   }
   flushMd();
   if (blocks.length === 0 || blocks.length > MAX_SPLIT_BLOCKS) {
-    return [{ type: "markdown", text: fixMarkdownEmphasis(text) }];
+    return [{ type: "markdown", text: fixMarkdownEmphasis(input) }];
   }
   return blocks;
 }

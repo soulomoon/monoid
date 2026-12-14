@@ -36,11 +36,25 @@ test("a UI saying no window is one window, as before", async () => {
   const attend = await run(Attend.load(new FakeHost()));
   attend.focus(1, focus({ visible: true, focused: true, chat: X, workspace: "ws1" }));
   attend.focus(1, focus({ chat: Y }));
-  // (the same window: its chat moved, not a second one beside it)
-  assert.deepEqual(sorted(attend.currentWorkspaces()), ["ws1"]);
+  // (the same window: its chat moved, not a second one beside it; the chat it shows now is ws2's, looked at too)
+  assert.deepEqual(sorted(attend.currentWorkspaces()), ["ws1", "ws2"]);
   assert.deepEqual([...attend.focusedStations()], ["ws2/st"]);
   assert.deepEqual(attend.chat("ws1/st", null, chat(7, 0, 3)).due, []);
   assert.deepEqual(attend.chat("ws2/st", null, chat(9, 0, 2)).due, [{ read: { thread: 9, seq: 2 } }]);
+});
+
+test("a chat of another workspace shown keeps that workspace in view beside the one the window says", async () => {
+  const attend = await run(Attend.load(new FakeHost()));
+  // (a chat opened from a link or a search of every workspace: the window still says the workspace it was on)
+  attend.focus(1, focus({ visible: true, focused: true, chat: Y, workspace: "ws1" }));
+  assert.deepEqual(sorted(attend.currentWorkspaces()), ["ws1", "ws2"]);
+  assert.equal(attend.titled("ws2", "t", () => "Two"), "t");
+  attend.focus(1, focus({ left: Y }));
+  assert.deepEqual(sorted(attend.currentWorkspaces()), ["ws1"]);
+  attend.focus(1, focus({ chat: Y }));
+  attend.focus(1, focus({ visible: false }));
+  // (none in view: every window's, its chat's too)
+  assert.deepEqual(sorted(attend.currentWorkspaces()), ["ws1", "ws2"]);
 });
 
 test("two windows of one UI each keep their chat, workspace, reads and quiet notices", async () => {

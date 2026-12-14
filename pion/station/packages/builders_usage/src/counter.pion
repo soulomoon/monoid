@@ -7,6 +7,7 @@ import "builders_core"
 import "host_shim"
 import "locate"
 import "nodepath"
+import "transcript_io"
 import "sql_db"
 
 let SKEW_MS : Double = 5000.0
@@ -61,6 +62,12 @@ pub struct Counter {
   mut counted : Array[String]
   mut from : Double
   mut time_from : Option[Double]
+  // This pass's sessions' runtime sources (`load_sources`), and the paths it found no saved position for.
+  mut sources_cache : Map[String, Array[Source]]
+  mut missed : Map[String, Bool]
+  // The saved positions this pass read ahead (`preload_known`), and the sessions read so since `files` was made.
+  mut preload : Map[String, Counted]
+  mut preloaded : Map[String, Bool]
 }
 
 pub fn Counter::new(client : builders_core::ShellClient, db : sql_db::Db, sep : String) -> Counter {
@@ -77,6 +84,10 @@ pub fn Counter::new(client : builders_core::ShellClient, db : sql_db::Db, sep : 
     counted: [],
     from: pos_inf(),
     time_from: None,
+    sources_cache: Map::new(),
+    missed: Map::new(),
+    preload: Map::new(),
+    preloaded: Map::new(),
   }
 }
 
@@ -109,28 +120,34 @@ fn session_of(r : Map[String, base_codec::Json]) -> Session {
 }
 
 fn Counter::sources(self : Counter, s : Session) -> Result[Array[Source], String] {
-  let rows = match self.db.all(
-    "SELECT r.id, COALESCE(r.runtime, s.original_runtime, s.runtime) AS runtime, r.profile FROM sessions s CROSS JOIN runtime_sessions r ON r.session_key = s.key WHERE s.key = ? ORDER BY r.at, r.rowid",
-    [base_codec::json_str(s.key)],
-  ) {
-    Ok(rs) => rs
-    Err(e) => return Err(e.message)
-  }
-  let sources : Array[Source] = []
-  for i in 0..<rows.length() {
-    let r = rows[i]
-    sources.push(
-      Source::{
-        id: match text_of(row_field(r, "id")) {
-          Some(v) => v
-          None => ""
-        },
-        runtime: match text_of(row_field(r, "runtime")) {
-          Some(v) => v
-          None => ""
-        },
-      },
-    )
+  let sources : Array[Source] = match self.sources_cache.get(s.key) {
+    Some(cached) => cached
+    None => {
+      let rows = match self.db.all(
+        "SELECT r.id, COALESCE(r.runtime, s.original_runtime, s.runtime) AS runtime, r.profile FROM sessions s CROSS JOIN runtime_sessions r ON r.session_key = s.key WHERE s.key = ? ORDER BY r.at, r.rowid",
+        [base_codec::json_str(s.key)],
+      ) {
+        Ok(rs) => rs
+        Err(e) => return Err(e.message)
+      }
+      let out : Array[Source] = []
+      for i in 0..<rows.length() {
+        let r = rows[i]
+        out.push(
+          Source::{
+            id: match text_of(row_field(r, "id")) {
+              Some(v) => v
+              None => ""
+            },
+            runtime: match text_of(row_field(r, "runtime")) {
+              Some(v) => v
+              None => ""
+            },
+          },
+        )
+      }
+      out
+    }
   }
   let current = match s.runtime_session_id {
     Some(c) => c
@@ -166,39 +183,26 @@ fn Counter::position(self : Counter, known : Map[String, Counted], name : String
     Some(c) => return Ok(Some(c))
     None => ()
   }
-  let file = match usage_file(self.db, name) {
-    Ok(v) => v
-    Err(e) => return Err(e)
+  if self.missed.contains(name) {
+    return Ok(None)
   }
-  let counter = match counter_file(self.db, name) {
-    Ok(v) => v
-    Err(e) => return Err(e)
+  match self.preload.get(name) {
+    Some(c) => {
+      known.set(name, c)
+      return Ok(Some(c))
+    }
+    None => ()
   }
-  match (file, counter) {
-    (None, None) => return Ok(None)
-    _ => ()
+  match counted_row(self.db, name)? {
+    Some(saved) => {
+      known.set(name, saved)
+      Ok(Some(saved))
+    }
+    None => {
+      self.missed.set(name, true)
+      Ok(None)
+    }
   }
-  let f = match file {
-    Some(v) => v
-    None => File::{ session: None, offset: 0.0, model: None, speed: None }
-  }
-  let saved = Counted::{
-    session: f.session,
-    offset: f.offset,
-    model: f.model,
-    speed: f.speed,
-    cutoff: match counter {
-      Some(c) => Some(c.cutoff)
-      None => None
-    },
-    anchor: match counter {
-      Some(c) => c.anchor
-      None => None
-    },
-    path: name,
-  }
-  known.set(name, saved)
-  Ok(Some(saved))
 }
 
 fn Counter::read_before(
@@ -227,6 +231,10 @@ fn Counter::read_before(
   }
   let rest = host_shim::str_slice_bytes(path, roots[matched_idx].to_bytes().length(), path.to_bytes().length())
   for i in 0..<roots.length() {
+    // `roots[matched_idx] + rest` is `path`, looked up above.
+    if i == matched_idx {
+      continue
+    }
     match self.position(known, roots[i] + rest) {
       Ok(Some(was)) => return Ok(Some(was))
       Ok(None) => ()
@@ -244,6 +252,7 @@ fn Counter::flush(self : Counter) -> Result[Int, String] {
   let pending = self.pending
   self.pending = []
   self.pending_calls = 0
+  self.missed = Map::new()
   let writes : Array[Write] = []
   for i in 0..<pending.length() {
     let (w, _, _) = pending[i]
@@ -525,8 +534,16 @@ fn Counter::read_file(
   since : Double,
 ) -> Result[Int, String] {
   let client = self.client
-  let archived = put_away(client, path)
-  let size : Int64 = if archived {
+  let previous = match was { Some(w) if w.path == path => w.offset.to_int64(); _ => 0L }
+  let marker = match was { Some(w) if w.path == path => w.anchor.unwrap_or(""); _ => "" }
+  let mar = if runtime == "mar" {
+    match transcript_io::mar_delta(client,path,previous,marker)? {
+      None => return Ok(0)
+      Some(delta) => Some(delta)
+    }
+  } else { None }
+  let archived = mar.is_none() && put_away(client, path)
+  let size : Int64 = if mar is Some(delta) { delta.from+delta.bytes.length().to_int64() } else if archived {
     match written_length(client, packed(path)) {
       Ok(Some(n)) => n
       _ => {
@@ -554,7 +571,12 @@ fn Counter::read_file(
   if !shortened {
     match was {
       Some(w) => {
-        match anchor_at(client, path, w.offset.to_int64(), archived) {
+        let prev = if mar is Some(delta) {
+          let bytes = delta.bytes
+          let end = w.offset.to_int()-delta.from.to_int()
+          Some(bytes.slice(if end > ANCHOR_BYTES { end-ANCHOR_BYTES } else { 0 },end))
+        } else { anchor_at(client, path, w.offset.to_int64(), archived) }
+        match prev {
           Some(found) => anchor = found
           None => return Ok(0)
         }
@@ -566,7 +588,7 @@ fn Counter::read_file(
     Some(w) => {
       shortened ||
       match w.anchor {
-        Some(a) => hex_of(anchor) != a
+        Some(a) => !(runtime == "mar" && a.starts_with("mar:")) && hex_of(anchor) != a
         None => false
       }
     }
@@ -762,7 +784,7 @@ fn Counter::read_file(
     Some(_) => true
     None => false
   }
-  match read_from(client, path, before.offset.to_int64(), fn(part : Part) -> Result[Bool, String] {
+  let take_part = fn(part : Part) -> Result[Bool, String] {
     let secs = sections_of(part, cut)
     for si in 0..<secs.length() {
       let (bytes, from, offset, followed) = secs[si]
@@ -829,7 +851,10 @@ fn Counter::read_file(
             batch.push(with_for[k])
           }
         }
-        let saved_anchor = if complete { next_anchor_hex } else { saved_anchor_hex }
+        let saved_anchor = match mar {
+          Some(delta) if complete && offset == size => delta.stamp
+          _ => if complete { next_anchor_hex } else { saved_anchor_hex }
+        }
         let write = Write::{
           path: path,
           file: file,
@@ -867,7 +892,22 @@ fn Counter::read_file(
       anchor = next_anchor
     }
     Ok(true)
-  }) {
+  }
+  if mar is Some(delta) {
+    if sized == before.offset && marker != delta.stamp && was.is_some() {
+      // Compression can seal an already counted segment without adding a row.
+      match self.db.run("UPDATE usage_files SET counter_anchor=?1 WHERE path=?2 AND offset=?3",
+        [base_codec::json_str(delta.stamp),base_codec::json_str(path),base_codec::json_num(sized)]) {
+        Err(e) => return Err(e.message)
+        Ok(_) => ()
+      }
+      if self.files is Some(files) && was is Some(w) { files.set(path,Counted::{ ..w,anchor:Some(delta.stamp) }) }
+    }
+    let bytes = delta.bytes
+    let _ = parts_of(bytes.slice(before.offset.to_int()-delta.from.to_int(),bytes.length()),before.offset.to_int64(),take_part)?
+    return Ok(added)
+  }
+  match read_from(client,path,before.offset.to_int64(),take_part) {
     Ok(_) => Ok(added)
     Err(e) => Err(e)
   }
@@ -971,29 +1011,39 @@ pub fn Counter::read(self : Counter, ask : base_codec::Json) -> Result[base_code
     }
   }
   let agy_only_wanted : Array[String] = []
+  let indexed = usage_files_session_complete(self.db)?
   match (only, self.time_from) {
     (None, Some(tf)) => {
-      let untimed_rows = match self.db.all(UNTIMED_SESSIONS_SQL, [base_codec::json_num(tf)]) {
-        Ok(rs) => rs
-        Err(e) => return Err(e.message)
-      }
-      for i in 0..<untimed_rows.length() {
-        match text_of(row_field(untimed_rows[i], "session_key")) {
-          Some(k) => {
-            match seen_keys.get(k) {
-              Some(_) => ()
-              None => {
-                seen_keys.set(k, true)
-                wanted.push(k)
-              }
-            }
-          }
-          None => ()
-        }
-      }
       let recent_cands = match recent_timing_candidates(self.db, tf) {
         Ok(cs) => cs
         Err(e) => return Err(e)
+      }
+      // The untimed sessions are those of `recent_cands` with an untimed position: looked up by session where
+      // `usage_files_by_session` is whole, over all of `usage_files` before that.
+      let untimed : Array[String] = if indexed {
+        untimed_among(self.db, recent_cands)?
+      } else {
+        let untimed_rows = match self.db.all(UNTIMED_SESSIONS_SQL, [base_codec::json_num(tf)]) {
+          Ok(rs) => rs
+          Err(e) => return Err(e.message)
+        }
+        let out : Array[String] = []
+        for i in 0..<untimed_rows.length() {
+          match text_of(row_field(untimed_rows[i], "session_key")) {
+            Some(k) => out.push(k)
+            None => ()
+          }
+        }
+        out
+      }
+      for k in untimed {
+        match seen_keys.get(k) {
+          Some(_) => ()
+          None => {
+            seen_keys.set(k, true)
+            wanted.push(k)
+          }
+        }
       }
       for i in 0..<recent_cands.length() {
         let k = recent_cands[i]
@@ -1012,17 +1062,29 @@ pub fn Counter::read(self : Counter, ask : base_codec::Json) -> Result[base_code
     Ok(ss) => ss
     Err(e) => return Err(e)
   }
-  let agy_only_sessions = match load_sessions(self.db, agy_only_wanted) {
-    Ok(ss) => ss
-    Err(e) => return Err(e)
+  // Only Antigravity's sources are backfilled for the sessions `timeFrom` alone brings.
+  let agy_only_sessions = load_agy_sessions(self.db, agy_only_wanted)?
+  let all_sessions : Array[Session] = []
+  for s in sessions {
+    all_sessions.push(s)
   }
+  for s in agy_only_sessions {
+    all_sessions.push(s)
+  }
+  self.sources_cache = load_sources(self.db, all_sessions)?
+  self.missed = Map::new()
+  self.preload = Map::new()
   let known = match self.files {
     Some(f) => f
     None => {
       let f : Map[String, Counted] = Map::new()
       self.files = Some(f)
+      self.preloaded = Map::new()
       f
     }
+  }
+  if indexed {
+    self.preload_known(known, all_sessions)?
   }
   let mut added = 0
   self.counted = []
@@ -1073,6 +1135,8 @@ pub fn Counter::read(self : Counter, ask : base_codec::Json) -> Result[base_code
     Ok(n) => added = added + n
     Err(e) => return Err(e)
   }
+  self.sources_cache = Map::new()
+  self.preload = Map::new()
 
   let only_none = match only {
     None => true

@@ -2,25 +2,59 @@
 import type { SqlRow, SqlValue } from "../host.ts";
 import { equal, isObject } from "../util.ts";
 import { type DbEnv, type J, K, OWN_IN, frozen, get, membersOf, num, parse, placesFor, str, u64 } from "./collection.ts";
-import { type SchemaSnapshot, ensureSessionDetail } from "./schema.ts";
+import { type SchemaSnapshot, asBuilt, ensureSessionDetail } from "./schema.ts";
 
 /// A thread the sync brings first (`threadIds`; `?`: the station, then how many): one of the station's latest listed
 /// threads, one with something unread, or one pinned to the top of the list (its chat's `pinned_at`). Every other is
 /// brought while its station's lane is idle (station/sync.ts `#history`).
 const FIRST = "(COALESCE(unread, 0) > 0 OR id IN (SELECT id FROM thread WHERE station = ? AND listed = 1 ORDER BY sort_at DESC, created_at DESC, id DESC LIMIT ?) OR EXISTS (SELECT 1 FROM chat c WHERE c.station = thread.station AND c.thread = thread.id AND c.archived = 0 AND c.pinned_at IS NOT NULL))";
+/// The three small indexed sets FIRST names (`?1`: the station, `?2`: how many): those with something unread
+/// (`thread_unread`), its `?2` latest (`thread_listed`, as FIRST), and those pinned (from `chat` by `chat_recent`,
+/// named: without it SQLite 3.53 walks `chat_thread`, every chat of the station). Every branch produces a non-NULL
+/// thread id (`thread.id` is NOT NULL, `chat.thread IS NOT NULL`), so `IN` and `NOT IN` have no SQL NULL trap.
+const FIRST_FOUND_IDS = "SELECT id FROM thread INDEXED BY thread_unread WHERE station = ?1 AND listed = 1 AND unread > 0 UNION ALL SELECT id FROM (SELECT id FROM thread WHERE station = ?1 AND listed = 1 ORDER BY sort_at DESC, created_at DESC, id DESC LIMIT ?2) UNION ALL SELECT thread FROM chat INDEXED BY chat_recent WHERE archived = 0 AND pinned_at IS NOT NULL AND station = ?1 AND thread IS NOT NULL";
+/// The same threads found from `FIRST_FOUND_IDS`, each looked up by the thread's key (named: without it SQLite walks
+/// `thread_listed`, every listed thread, testing each against them). `IN` makes them one set, so nothing is sorted to
+/// put them together. Used once `thread_unread` was seen made (`firstFound`, schema.ts `THREAD_UNREAD`) and
+/// `chat_recent` is (not left to later); FIRST till then, its answer the same.
+const FIRST_FOUND = `SELECT t.id FROM thread AS t INDEXED BY sqlite_autoindex_thread_1 WHERE t.station = ?1 AND t.listed = 1 AND t.id IN (${FIRST_FOUND_IDS})`;
 
 export type SessionsThreadsHooks = {
   summaryCame(station: string, key: string, summary: J): void;
   readRows(station: string, thread: number, n: number): void;
   tellLog(table: string, station: string, id: string, put?: number[] | null): void;
   forgetEntries(station: string, thread: number): void;
+  forgetRevisions(station: string, thread: number): void;
 };
+
+/// The most entries a thread may hold, numbered from 0 up, for `entriesFillBatch` to count them (Pion
+/// `HISTORY_COUNTED_MOST`): past it, or below 0, counting would walk all of a long chat's numbers.
+export const COUNTED_MOST = 512;
+
+/// The columns of a thread's row a put may set, in `threadPut`'s order (Pion `station_events_burst.pion` `THREAD_SET`).
+const THREAD_SET: readonly string[] = ["listed", "last", "read", "unread", "sort_at", "created_at", "surface", "first_member", "json"];
+
+/// A thread's row put in place: where it is held, the columns `set` names alone updated (`ON CONFLICT … DO UPDATE`,
+/// never `INSERT OR REPLACE`, which deletes the row and writes every index of it again), so an index of columns that
+/// did not move is not written (Pion `sync::sql_thread_put`, the same statement).
+export const threadPut = (set: readonly string[]): string =>
+  "INSERT INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (station, id) DO UPDATE SET " +
+  set.map((c) => `${c} = excluded.${c}`).join(", ");
+
+/// A thread's sessions as `thread_member` holds them.
+const THREAD_MEMBERS = "SELECT session FROM thread_member WHERE station = ? AND thread = ? ORDER BY session";
+const LOWEST = "(SELECT n FROM entry WHERE station = ?2 AND thread = k.value ORDER BY n LIMIT 1)";
+const HIGHEST = "(SELECT n FROM entry WHERE station = ?2 AND thread = k.value ORDER BY n DESC LIMIT 1)";
+/// `entriesFillBatch`'s statement (Pion `sql_history_entries_batch`, byte for byte).
+export const ENTRIES_FILL_BATCH = `SELECT k.value, COALESCE(t.last, 0), CASE WHEN COALESCE(${LOWEST}, 0) >= 0 AND COALESCE(${HIGHEST}, 0) <= ${COUNTED_MOST} THEN (SELECT COUNT(n) FROM entry WHERE station = ?2 AND thread = k.value) ELSE -1 END, COALESCE(${LOWEST}, 0), COALESCE(${HIGHEST}, 0) FROM json_each(?1) AS k LEFT JOIN thread AS t INDEXED BY sqlite_autoindex_thread_1 ON t.station = ?2 AND t.id = k.value ORDER BY k.rowid`;
 
 export class SessionsThreadsStore {
   readonly #env: DbEnv;
   readonly #hooks: SessionsThreadsHooks;
   /// Whether `session_detail` is kept apart from `session` so summary updates never rewrite large detail overflow pages.
   #detailTable = false;
+  /// Whether `thread_unread` was seen made (`firstFound`): FIRST_FOUND reads by it.
+  #firstFoundReady = false;
 
   constructor(env: DbEnv, hooks: SessionsThreadsHooks) {
     this.#env = env;
@@ -335,7 +369,12 @@ export class SessionsThreadsStore {
   /// Only the last turn matters; earlier turns and the rest of each detail stay in the database.
   sessionsToRead(station: string, keys?: readonly string[]): [string, boolean][] {
     if (keys?.length === 0) return [];
+    // With keys, `+listed` keeps the planner off `session_listed` (walking every listed session of the station in
+    // `ord`, chosen to save a sort) and on the primary key's seek for each key; `rowid` orders ties in `ord` as that
+    // index does, so the keys come in the whole list's order.
     const only = keys === undefined ? "" : ` AND s.key IN (${keys.map(() => "?").join(", ")})`;
+    const listed = keys === undefined ? "s.listed = 1" : "+s.listed = 1";
+    const order = keys === undefined ? "s.ord" : "s.ord, s.rowid";
     const join = this.#detailTable ? " LEFT JOIN session_detail d ON d.station = s.station AND d.key = s.key" : "";
     const detailExpr = this.#detailTable ? "coalesce(s.detail, d.detail)" : "s.detail";
     return this.#env.sql.all(
@@ -343,7 +382,7 @@ export class SessionsThreadsStore {
          CASE WHEN json_type(${detailExpr}, '$.turns') = 'array' THEN json_array_length(${detailExpr}, '$.turns') ELSE 0 END,
          CASE WHEN json_type(${detailExpr}, '$.turns') = 'array' AND json_array_length(${detailExpr}, '$.turns') > 0
               THEN json_quote(json_extract(${detailExpr}, '$.turns[#-1]')) END
-       FROM session s${join} WHERE s.station = ? AND s.listed = 1${only} ORDER BY s.ord`,
+       FROM session s${join} WHERE s.station = ? AND ${listed}${only} ORDER BY ${order}`,
       [station, ...(keys ?? [])],
     ).map((r) => {
       const summary = parse(r[1]);
@@ -387,31 +426,138 @@ export class SessionsThreadsStore {
 
   /// A thread's summary if its station lists it.
   listedThread(station: string, id: number): J {
+    const key = K("lthread", station, id);
+    if (this.#env.cache.has(key)) return this.#env.cache.get(key) ?? undefined;
     const r = this.#env.sql.all("SELECT json, last, read, unread FROM thread WHERE station = ? AND id = ? AND listed = 1", [station, id])[0];
-    return r ? this.#threadRow(station, id, r[0], r[1], r[2], r[3]) : undefined;
+    const row = r ? this.#threadRow(station, id, r[0], r[1], r[2], r[3]) : undefined;
+    this.#env.cache.set(key, row ?? null);
+    return row;
+  }
+
+  /// The newest listed thread containing this session when its chat row is not held yet.
+  /// Drive the join from the session's own index entries, even on a station with a long history.
+  listedThreadForSession(station: string, session: string): number | null {
+    const rows = this.#env.sql.all(
+      "SELECT t.id, t.sort_at, t.created_at FROM thread_member AS m CROSS JOIN thread AS t " +
+      "WHERE m.station = ? AND m.session = ? AND t.station = m.station AND t.id = m.thread AND t.listed = 1",
+      [station, session],
+    );
+    let best = rows[0];
+    for (const row of rows) {
+      if (!best || Number(row[1]) > Number(best[1]) || (row[1] === best[1] &&
+        (Number(row[2]) > Number(best[2]) || (row[2] === best[2] && Number(row[0]) > Number(best[0]))))) best = row;
+    }
+    return best ? (best[0] as number) : null;
   }
 
   /// The station's chat bound to an agent: the still.fail thread it started.
   threadOf(station: string, session: string): number | null {
-    const r = this.#env.sql.all(`SELECT id FROM thread WHERE station = ? AND listed = 1 AND first_member = ? AND surface IN (${OWN_IN}) ORDER BY sort_at DESC, created_at DESC, id DESC LIMIT 1`, [station, session])[0];
+    // Filter +listed after seeking the first member. Otherwise SQLite can walk thread_listed in order to the very end.
+    const r = this.#env.sql.all(`SELECT id FROM thread WHERE station = ? AND +listed = 1 AND first_member = ? AND surface IN (${OWN_IN}) ORDER BY sort_at DESC, created_at DESC, id DESC LIMIT 1`, [station, session])[0];
     return r ? (r[0] as number) : null;
   }
 
+  /// Read the latest and pinned threads first. Page unread ids separately in thread_unread order.
+  priorityThreads(station: string, first: number): number[] {
+    const q = "SELECT t.id, t.sort_at, t.created_at FROM thread AS t INDEXED BY sqlite_autoindex_thread_1 WHERE t.station = ?1 AND t.listed = 1 AND t.id IN (SELECT id FROM (SELECT id FROM thread WHERE station = ?1 AND listed = 1 ORDER BY sort_at DESC, created_at DESC, id DESC LIMIT ?2) UNION ALL SELECT thread FROM chat INDEXED BY chat_recent WHERE archived = 0 AND pinned_at IS NOT NULL AND station = ?1 AND thread IS NOT NULL)";
+    return this.#rankedThreads(q, station, first);
+  }
+
+  #rankedThreads(q: string, station: string, first: number): number[] {
+    const rows = this.#env.sql.all(asBuilt(q, this.#env.unbuilt), [station, first]);
+    rows.sort((a, b) => (b[1] as number) - (a[1] as number) || (b[2] as number) - (a[2] as number) || (b[0] as number) - (a[0] as number));
+    return rows.map((r) => r[0] as number);
+  }
+
+  unreadPage(station: string, before: number, most: number): number[] {
+    return this.#env.sql.all("SELECT id FROM thread WHERE station = ? AND listed = 1 AND unread > 0 AND id < ? ORDER BY id DESC LIMIT ?", [station, before, most]).map((r) => Number(r[0]));
+  }
+
   /// A station's listed threads the sync brings first (FIRST: its `first` latest, and those with something unread;
-  /// `older`: every other), the latest first.
+  /// `older`: every other), the latest first. When `thread_unread` and `chat_recent` are built, uses `FIRST_FOUND_IDS`
+  /// so `older=false` touches only O(first) rows (sorted in memory to avoid a SQL temp B-tree) and `older=true` scans
+  /// `thread_listed` with a bloom-filtered `NOT IN` instead of per-row correlated `EXISTS`.
   threadIds(station: string, first: number, older = false): number[] {
+    if (this.#firstFoundReady && !this.#env.unbuilt?.has("chat_recent")) {
+      if (older) {
+        return this.#env.sql
+          .all(
+            asBuilt(
+              `SELECT t.id FROM thread AS t INDEXED BY thread_listed WHERE t.station = ?1 AND t.listed = 1 AND t.id NOT IN (${FIRST_FOUND_IDS}) ORDER BY t.sort_at DESC, t.created_at DESC, t.id DESC`,
+              this.#env.unbuilt,
+            ),
+            [station, first],
+          )
+          .map((r) => r[0] as number);
+      }
+      return this.#rankedThreads(`SELECT t.id, t.sort_at, t.created_at FROM thread AS t INDEXED BY sqlite_autoindex_thread_1 WHERE t.station = ?1 AND t.listed = 1 AND t.id IN (${FIRST_FOUND_IDS})`, station, first);
+    }
     return this.#env.sql.all(`SELECT id FROM thread WHERE station = ? AND listed = 1 AND ${older ? "NOT " : ""}${FIRST} ORDER BY sort_at DESC, created_at DESC, id DESC`, [station, station, first]).map((r) => r[0] as number);
+  }
+
+  threadsBehindBatch(station: string, ids: readonly number[]): number[] {
+    if (!ids.length) return [];
+    return this.#env.sql.all("SELECT t.id FROM json_each(?1) AS k CROSS JOIN thread AS t INDEXED BY sqlite_autoindex_thread_1 ON t.station = ?2 AND t.id = k.value WHERE t.listed = 1 AND t.last > COALESCE((SELECT max(n) FROM entry WHERE entry.station = t.station AND entry.thread = t.id), 0)", [JSON.stringify(ids), station]).map(row => Number(row[0]));
   }
 
   /// Of those, the ones whose summary goes further than the entries held of them (none held, or fewer at the end): what
   /// the device has yet to bring of each one's latest.
   threadsBehind(station: string, first: number): number[] {
+    // (and `chat_recent` made: without it the pinned are found by `chat_thread`, every chat of the station walked)
+    if (this.#firstFoundReady && !this.#env.unbuilt?.has("chat_recent")) return this.#env.sql.all(asBuilt(`${FIRST_FOUND} AND t.last > COALESCE((SELECT max(n) FROM entry WHERE entry.station = t.station AND entry.thread = t.id), 0)`, this.#env.unbuilt), [station, first]).map((r) => r[0] as number);
     return this.#env.sql.all(`SELECT id FROM thread WHERE station = ? AND listed = 1 AND ${FIRST} AND last > COALESCE((SELECT max(n) FROM entry WHERE entry.station = thread.station AND entry.thread = thread.id), 0)`, [station, station, first]).map((r) => r[0] as number);
   }
 
+  /// `thread_unread` seen made (as the database opened, or once the register made it: account.ts `#indexStep`): the
+  /// first threads found by FIRST_FOUND from now on. Never said of one not seen: `INDEXED BY` an index not there fails.
+  firstFound(): void {
+    this.#firstFoundReady = true;
+  }
+
   /// Whether a listed thread is one the sync brings first (`threadIds`).
+  /// Keep the single-row PK lookup with `FIRST` so checking one thread never materializes every unread thread of the station.
   threadFirst(station: string, id: number, first: number): boolean {
     return this.#env.sql.all(`SELECT 1 FROM thread WHERE station = ? AND id = ? AND listed = 1 AND ${FIRST}`, [station, id, station, first]).length > 0;
+  }
+
+  /// Batch summary of `ids`'s `thread.last` and held `entry` span (`count`, `min`, `max`), preserving input order
+  /// (1:1 with Pion `history_reads.pion` `history_entries_batch`, `ENTRIES_FILL_BATCH`). `count` is -1 for a thread
+  /// past `COUNTED_MOST` (`max > 512` or `min < 0`): its holes are looked for a window at a time (`numbersBelow`), so a
+  /// 60,000-entry chat costs a few steps, not a walk of its numbers.
+  entriesFillBatch(station: string, ids: readonly number[]): { id: number; last: number; count: number; min: number; max: number }[] {
+    if (ids.length === 0) return [];
+    return this.#env.sql
+      .all(ENTRIES_FILL_BATCH, [JSON.stringify(ids), station])
+      .map((r) => ({
+        id: r[0] as number,
+        last: r[1] as number,
+        count: r[2] as number,
+        min: r[3] as number,
+        max: r[4] as number,
+      }));
+  }
+
+  /// Of a thread's entries held at or below `top`, the highest `most` numbers, highest first (Pion
+  /// `history_entry_numbers_window_desc`): one window of a long chat looked through for a hole, by `entry_n`.
+  numbersBelow(station: string, id: number, top: number, most: number): number[] {
+    return this.#env.sql.all("SELECT n FROM entry WHERE station = ? AND thread = ? AND n <= ? ORDER BY n DESC LIMIT ?", [station, id, top, most]).map((r) => r[0] as number);
+  }
+
+  /// A page of a station's threads by their key (Pion `history_thread_page`): `[id, listed]` below `before`, the highest
+  /// first. The key never moves, so a thread whose `sort_at` changes meanwhile is neither missed nor read twice.
+  threadPage(station: string, before: number | null, most: number): [number, number][] {
+    const rows = before === null
+      ? this.#env.sql.all("SELECT id, listed FROM thread WHERE station = ? ORDER BY id DESC LIMIT ?", [station, most])
+      : this.#env.sql.all("SELECT id, listed FROM thread WHERE station = ? AND id < ? ORDER BY id DESC LIMIT ?", [station, before, most]);
+    return rows.map((r) => [r[0] as number, r[1] as number]);
+  }
+
+  /// A page of a station's sessions by their key (Pion `history_session_page`): `[key, listed]` after `after`.
+  sessionPage(station: string, after: string | null, most: number): [string, number][] {
+    const rows = after === null
+      ? this.#env.sql.all("SELECT key, listed FROM session WHERE station = ? ORDER BY key ASC LIMIT ?", [station, most])
+      : this.#env.sql.all("SELECT key, listed FROM session WHERE station = ? AND key > ? ORDER BY key ASC LIMIT ?", [station, after, most]);
+    return rows.map((r) => [String(r[0]), r[1] as number]);
   }
 
   /// How far a thread goes as its summary says (0 when none is held).
@@ -440,24 +586,41 @@ export class SessionsThreadsStore {
   /// Writes a thread's row (`listed` null: as it was), its membership and what shows it.
   #putThreadRow(station: string, view: J, listed: number | null, preloaded?: SqlRow | null): void {
     const id = u64(view.id)!;
-    const c = this.#threadCols(view);
+    let c = this.#threadCols(view);
     const r = preloaded !== undefined
       ? (preloaded ?? undefined)
       : this.#env.sql.all("SELECT listed, json, last, read, unread FROM thread WHERE station = ? AND id = ?", [station, id])[0];
     const isListed = listed ?? ((r?.[0] as number | undefined) ?? 0);
     if (r && r[0] === isListed && r[1] === c.json && r[2] === c.last && r[3] === c.read && r[4] === c.unread) return;
     const before = r ? (this.#env.cache.get(K("thread", station, id)) ?? parse(r[1])) : undefined;
-    this.#env.run(
-      "INSERT OR REPLACE INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      [station, id, isListed, c.last, c.read, c.unread, c.sortAt, c.createdAt, c.surface, c.first, c.json],
-    );
+    // A session detail, list or summary asked before an attachment correction can arrive after it.
+    // Keep the newer metadata even when the thread has not grown.
+    if (before && ((before.entryRevision ?? 0) > (view.entryRevision ?? 0) || (before.letterRevision ?? 0) > (view.letterRevision ?? 0))) {
+      view = { ...view };
+      if (before.entryRevision > (view.entryRevision ?? 0)) {
+        view.entryRevision = before.entryRevision;
+        if (view.last <= Number(r?.[2])) view.lastMessage = before.lastMessage;
+      }
+      if (before.letterRevision > (view.letterRevision ?? 0)) view.letterRevision = before.letterRevision;
+      c = this.#threadCols(view);
+    }
+    const values: SqlValue[] = [isListed, c.last, c.read, c.unread, c.sortAt, c.createdAt, c.surface, c.first, c.json];
+    // Only the columns that moved are set where the row is held, so an index none of them is in is not written (the
+    // ones made of its JSON as it was: those columns are made of nothing else).
+    let set: readonly string[] = THREAD_SET;
+    if (r) {
+      const p = this.#threadCols(before!);
+      const held: SqlValue[] = [r[0] ?? null, r[2] ?? null, r[3] ?? null, r[4] ?? null, p.sortAt, p.createdAt, p.surface, p.first, r[1] ?? null];
+      set = THREAD_SET.filter((_, i) => values[i] !== held[i]);
+    }
+    if (set.length > 0) this.#env.run(threadPut(set), [station, id, ...values]);
     this.#env.cache.delete(K("thread", station, id));
+    this.#env.cache.delete(K("lthread", station, id));
     const row = this.#threadRow(station, id, c.json, c.last, c.read, c.unread, false);
     const members = membersOf(view);
     const was = before ? membersOf(before) : [];
     if (members.join("\u0001") !== was.join("\u0001")) {
-      this.#env.run("DELETE FROM thread_member WHERE station = ? AND thread = ?", [station, id]);
-      for (const m of new Set(members)) this.#env.run("INSERT OR IGNORE INTO thread_member (station, session, thread) VALUES (?, ?, ?)", [station, m, id]);
+      this.#putMembers(station, id, members);
       for (const m of was) if (!members.includes(m)) this.#leftThread(station, m, id);
     }
     const list = this.#env.loadedList(station, "threads");
@@ -468,18 +631,29 @@ export class SessionsThreadsStore {
     this.#env.tell({ topic: "thread", station, thread: id });
   }
 
+  /// A thread's members made what `members` says (Pion `put_thread_members`): of those held, the ones gone deleted and
+  /// the ones new put, never the rest written again.
+  #putMembers(station: string, id: number, members: readonly string[]): void {
+    const held = new Set(this.#env.sql.all(THREAD_MEMBERS, [station, id]).map((r) => r[0] as string));
+    const want = new Set(members);
+    for (const m of held) if (!want.has(m)) this.#env.run("DELETE FROM thread_member WHERE station = ? AND session = ? AND thread = ?", [station, m, id]);
+    for (const m of want) if (!held.has(m)) this.#env.run("INSERT OR IGNORE INTO thread_member (station, session, thread) VALUES (?, ?, ?)", [station, m, id]);
+  }
+
   #upsertThread(station: string, view: J, list: boolean): void {
     if (u64(get(view, "id")) === null) return;
     this.#putThreadRow(station, view, list ? 1 : null);
   }
 
   #deleteThread(station: string, id: number): void {
+    this.#hooks.forgetRevisions(station, id);
     const before = this.thread(station, id);
     const r = this.#env.sql.all("SELECT listed FROM thread WHERE station = ? AND id = ?", [station, id])[0];
     if (!r) return;
     this.#env.run("DELETE FROM thread WHERE station = ? AND id = ?", [station, id]);
     this.#env.run("DELETE FROM thread_member WHERE station = ? AND thread = ?", [station, id]);
     this.#env.cache.delete(K("thread", station, id));
+    this.#env.cache.delete(K("lthread", station, id));
     this.#env.loadedList(station, "threads")?.delete(String(id));
     if (r[0] === 1) this.#env.tell({ topic: "threads", station });
     for (const m of new Set(membersOf(before))) this.#tellSession(station, m);
@@ -551,6 +725,7 @@ export class SessionsThreadsStore {
           const cached = this.#env.cache.get(K("thread", station, id));
           const before = cached ?? (unlistedJson.has(id) ? parse(unlistedJson.get(id)!) : undefined);
           this.#env.run("UPDATE thread SET listed = 0 WHERE station = ? AND id = ?", [station, id]);
+          this.#env.cache.delete(K("lthread", station, id));
           this.#env.loadedList(station, "threads")?.delete(String(id));
           this.#env.tell({ topic: "threads", station });
           this.#env.tell({ topic: "thread", station, thread: id });
@@ -586,6 +761,7 @@ export class SessionsThreadsStore {
 
   #threadChanged(station: string, id: number): void {
     this.#env.cache.delete(K("thread", station, id));
+    this.#env.cache.delete(K("lthread", station, id));
     const row = this.thread(station, id);
     if (!row) return;
     const r = this.#env.sql.all("SELECT listed, sort_at, created_at FROM thread WHERE station = ? AND id = ?", [station, id])[0];
@@ -625,7 +801,7 @@ export class SessionsThreadsStore {
 
   /// The sessions of a chat (a thread), in order: by its key alone.
   threadSessions(station: string, thread: number): string[] {
-    return this.#env.sql.all("SELECT session FROM thread_member WHERE station = ? AND thread = ? ORDER BY session", [station, thread]).map((r) => r[0] as string);
+    return this.#env.sql.all(THREAD_MEMBERS, [station, thread]).map((r) => r[0] as string);
   }
 }
 

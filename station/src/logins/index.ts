@@ -17,6 +17,7 @@ import { type Lang, stationLang, tr } from "../ops/i18n.ts";
 import { log } from "../ops/log.ts";
 import { platform } from "../platform/index.ts";
 import { commandWords, devicePage, domainOf, programOf, webPage } from "../ops/command-output.ts";
+import { codedRefusal } from "../api/request.ts";
 import { type Answered, type Callback, Refused, relay } from "./relay.ts";
 import type { LoginPages } from "./pages.ts";
 import { type Key, KEYS, LoginRun, type Screen } from "./run.ts";
@@ -428,7 +429,7 @@ export class Logins {
       if (then) return then;
     }
     if (!e.run.active) throw new Refused(409, tr(lang, "station.machineLogin.ended"));
-    if (!e.byCode || e.run.state === "verifying") throw new Refused(409, "this login has no code-pasting login to switch to");
+    if (!e.byCode || e.run.state === "verifying") throw codedRefusal(409, "this login has no code-pasting login to switch to", "station.refused.login.noCodeLogin");
     const started = await this.start(e.byCode, e.starter, { pasteOnOpen: true });
     e.again = started.id;
     const next = this.#entries.get(started.id);
@@ -473,10 +474,10 @@ export class Logins {
   answer(id: string, text: unknown, by?: Person): Login {
     const e = this.#entry(id);
     if (!e.run.active) throw new Refused(409, tr(this.#lang(), "station.machineLogin.ended"));
-    if (!e.run.paste) throw new Refused(409, "this login does not wait for a code from its page");
-    if (e.run.state === "verifying") throw new Refused(409, "its code was entered: it is being checked");
+    if (!e.run.paste) throw codedRefusal(409, "this login does not wait for a code from its page", "station.refused.login.noCodeWait");
+    if (e.run.state === "verifying") throw codedRefusal(409, "its code was entered: it is being checked", "station.refused.login.codeChecking");
     if (typeof text !== "string" || text.trim() === "") throw new Refused(400, "text");
-    if (text.length > 10_000 || /[\r\n]/.test(text.trim())) throw new Refused(400, "one line of text");
+    if (text.length > 10_000 || /[\r\n]/.test(text.trim())) throw codedRefusal(400, "one line of text", "station.refused.login.oneLine");
     e.run.input({ text: text.trim() });
     e.run.input({ key: "Enter" });
     e.run.answeredNow();

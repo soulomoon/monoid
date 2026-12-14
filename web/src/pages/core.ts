@@ -27,7 +27,7 @@ addWords({
 /** The accounts signed in on the sign-in page since, taken into the core (left for the next page until it keeps them). */
 export async function takeSignedIn(): Promise<void> {
   const accounts = handedOn();
-  if (accounts.length === 0) return;
+  if (!accounts?.length) return;
   await core().call("migrate", { accounts }).then(() => kept(accounts), () => undefined);
 }
 

@@ -1172,49 +1172,6 @@ int upkeep_rename_status(const char *from, const char *to) {
     return -1;
 }
 
-// Nanosecond-resolution regular-file fingerprint (dev:ino:size:mtimeNs:ctimeNs).
-// Returns: >0 (written length) for a regular file, 0 ONLY for ENOENT/ERROR_FILE_NOT_FOUND, -2 for non-regular file, -1 on other errors.
-int upkeep_file_fingerprint(const char *path, char *buf, int cap) {
-    if (!path || !buf || cap < 64) return -1;
-    wchar_t *wp = wf_utf8_to_wide(path);
-    if (!wp) return -1;
-    DWORD attrs = GetFileAttributesW(wp);
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
-        DWORD err = GetLastError();
-        free(wp);
-        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
-    }
-    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        free(wp);
-        return -2;
-    }
-    HANDLE h = CreateFileW(wp, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
-    free(wp);
-    if (h == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
-        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? 0 : -1;
-    }
-    BY_HANDLE_FILE_INFORMATION info;
-    if (!GetFileInformationByHandle(h, &info)) {
-        CloseHandle(h);
-        return -1;
-    }
-    FILE_BASIC_INFO basic;
-    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, (DWORD)sizeof(basic))) {
-        CloseHandle(h);
-        return -1;
-    }
-    CloseHandle(h);
-    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) return -2;
-    uint64_t ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
-    uint64_t sz = ((uint64_t)info.nFileSizeHigh << 32) | (uint64_t)info.nFileSizeLow;
-    uint64_t mtime = ((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)info.ftLastWriteTime.dwLowDateTime;
-    uint64_t ctime = (uint64_t)basic.ChangeTime.QuadPart;
-    int n = snprintf(buf, (size_t)cap, "%lu:%llu:%llu:%llu:%llu",
-        (unsigned long)info.dwVolumeSerialNumber, (unsigned long long)ino,
-        (unsigned long long)sz, (unsigned long long)mtime, (unsigned long long)ctime);
-    return (n > 0 && n < cap) ? n : -1;
-}
 #else
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -2032,23 +1989,4 @@ int upkeep_rename_status(const char *from, const char *to) {
     return -1;
 }
 
-// Nanosecond-resolution regular-file fingerprint (dev:ino:size:mtimeSec.mtimeNsec:ctimeSec.ctimeNsec).
-// Returns: >0 (written length) for a regular file, 0 ONLY for ENOENT, -2 for non-regular file (e.g. symlink/dir), -1 on other errors.
-int upkeep_file_fingerprint(const char *path, char *buf, int cap) {
-    if (!path || !buf || cap < 64) return -1;
-    struct stat st;
-    if (lstat(path, &st) != 0) return errno == ENOENT ? 0 : -1;
-    if (!S_ISREG(st.st_mode)) return -2;
-#ifdef __APPLE__
-    long long m_sec = (long long)st.st_mtimespec.tv_sec, m_ns = (long long)st.st_mtimespec.tv_nsec;
-    long long c_sec = (long long)st.st_ctimespec.tv_sec, c_ns = (long long)st.st_ctimespec.tv_nsec;
-#else
-    long long m_sec = (long long)st.st_mtim.tv_sec, m_ns = (long long)st.st_mtim.tv_nsec;
-    long long c_sec = (long long)st.st_ctim.tv_sec, c_ns = (long long)st.st_ctim.tv_nsec;
-#endif
-    int n = snprintf(buf, (size_t)cap, "%llu:%llu:%lld:%lld.%09lld:%lld.%09lld",
-        (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, (long long)st.st_size,
-        m_sec, m_ns, c_sec, c_ns);
-    return (n > 0 && n < cap) ? n : -1;
-}
 #endif

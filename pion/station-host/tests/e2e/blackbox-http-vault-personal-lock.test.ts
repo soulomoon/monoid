@@ -1,7 +1,9 @@
 // Black-box HTTP member-door parity tests (Batch 9D): unlocked plain vault CRUD & isolation
 // (corresponds to station/test/vault-personal-lock.test.ts: GET/PUT /vault/plain,
 // GET /vault/plain/item, PUT /vault/plain/lasts, viewer 403 RBAC on writes, secret round-trip
-// + deletion, and strict workspace isolation between w1 and w2) against `stillfail-station-pion`.
+// + deletion, and strict workspace isolation between w1 and w2) against `stillfail-station-pion`; and, without security
+// mode, the members' roles GET /vault/boxes says (vault-personal-lock.test.ts "non-security mode personalVaultLock
+// preserves member roles"), each admitted hello kept.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -128,6 +130,52 @@ test("blackbox HTTP: /vault/plain CRUD, /plain/item, /plain/lasts, RBAC & cross-
     assert.equal(list2.status, 200, list2.text);
     assert.equal(list2.json.items.length, 1);
     assert.equal(list2.json.items[0].deleted, true);
+  } finally {
+    await Promise.all(eps.map((e) => e.close()));
+    await station.stop();
+  }
+});
+
+test("blackbox HTTP: a workspace not in security mode: GET /vault/boxes says its members' roles as they came, a later hello's role over an older one, each workspace its own", { skip, timeout: 60000 }, async () => {
+  const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
+  const a = stationDir({ language: "en" });
+  const peers = [{ id: a.id, name: "a", ips: [] as string[] }];
+  const membership = { workspace: "w1", workspace_name: "Home", name: "a", peers, grant_keys: grantKeys, joined: [{ workspace: "w2", workspace_name: "Joined", name: "a", peers, revocations: [] }] };
+  const p = await plane(() => ({ ...membership, workspaces: membership.joined }));
+  mkdirSync(join(a.data, "mesh"), { recursive: true });
+  writeFileSync(join(a.data, "mesh", "cloud.json"), JSON.stringify({ ...membership, station: a.id, origin: p.origin, revocations: [] }));
+  const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
+  const station = await launch(a.data, a.app, { PATH: binOf("a-reply"), FAKE_OUT: fresh("out"), FAKE_STATION: "a", STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
+  const eps: any[] = [];
+  try {
+    const port = await given("mesh listening", () => station.meshPort(), station.err);
+    await given("online", () => readJson(join(a.data, "run", "presence.json"))?.online === true, station.err);
+    const connect = async (ws: string, role: string, sub: string) => {
+      const ep = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
+      eps.push(ep);
+      const c = await openAdminConn(ep, a.id, `127.0.0.1:${port}`, signMemberJwt(ws, ep.id(), role, { sub, email: `${sub}@x.com` }));
+      assert.ok(c.helloReply.ok, JSON.stringify(c.helloReply));
+      return c;
+    };
+    const boxes = async (c: Awaited<ReturnType<typeof connect>>) => {
+      const r = await adminRaw(c.conn, "GET", "/vault/boxes", { "stillfail-lang": "en" });
+      const text = r.body.toString("utf8");
+      assert.equal(r.status, 200, text);
+      return JSON.parse(text);
+    };
+    const alice = await connect("w1", "owner", "alice");
+    const bob = await connect("w1", "admin", "bob");
+    const carol = await connect("w2", "owner", "carol");
+    // (each hello kept before it is answered, as serve.ts `seenDevicesOf(cloud).saw` keeps it)
+    const seen = await boxes(alice);
+    assert.deepEqual(seen.boxes, []);
+    assert.deepEqual(seen.roles, { alice: "owner", bob: "admin" });
+    assert.deepEqual((await boxes(bob)).roles, { alice: "owner", bob: "admin" }, "bob reads the same members");
+    assert.deepEqual(seen.chains ?? {}, {}, "no person's own log heard: none");
+    assert.deepEqual((await boxes(carol)).roles, { carol: "owner" }, "another workspace's members are its own");
+    // Bob comes again as a member: his newer role stands.
+    await connect("w1", "member", "bob");
+    assert.deepEqual((await boxes(alice)).roles, { alice: "owner", bob: "member" });
   } finally {
     await Promise.all(eps.map((e) => e.close()));
     await station.stop();

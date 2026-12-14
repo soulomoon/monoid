@@ -1,0 +1,210 @@
+// Multi-slot runtime regression tests for unified CloudSync auth, secondary-slot proactive refresh,
+// multi-slot token broadcast (`on_adopt_or_update` & `dev_migrate_one_k`), and low-cardinality
+// `MeshError` classification in `runtime_station_get_cred_k`.
+
+import "base_codec"
+import "effect"
+import "mesh"
+import "sync"
+import "views"
+
+fn caur_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("cloud_auth_unify_runtime_test failed: " + msg)
+  }
+}
+
+test "cloud auth unify runtime: secondary slot expired token proactively refreshes before fetching member credential without mutating primary" {
+  let h = Harness::new()
+  let a = sl_account("a")
+  let b_raw = sl_account("b")
+  let b = AccountInfo::{
+    sub: b_raw.sub,
+    email: b_raw.email,
+    name: b_raw.name,
+    picture: b_raw.picture,
+    access: b_raw.access,
+    refresh: b_raw.refresh,
+    access_expires: 1L,
+    session: b_raw.session,
+  }
+  let sess_a = sl_session(h, a, [a, b])
+  let slot_b = sl_open(h, sess_a, b.sub)
+  let cs_a = match sess_a.cloud { Some(c) => c; None => panic("primary cloud missing") }
+  let cs_b = match slot_b.cloud { Some(c) => c; None => panic("secondary cloud missing") }
+  let gen_a_before = sess_a.bearer_gen
+  let gen_b_before = slot_b.bearer_gen
+
+  // Ask member credential on secondary slot B while B's access_expires is expired
+  let got : Array[String] = []
+  let _ = h.rt.fork_quiet_named("sec-cred", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    cs_b.fetch_member_credential_k(SL_WC, "dev-sec-1", 1000L, fn(ex : effect::Exit[sync::MemberCredential]) -> Unit {
+      got.push(match ex {
+        effect::Exit::Succeeded(mc) => mc.credential
+        effect::Exit::Failed(e) => effect_err_msg(e)
+        effect::Exit::Interrupted => "interrupted"
+      })
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = h.rt.run_ready()
+
+  // Must proactively hit POST /v1/auth/refresh for B BEFORE hitting /credential
+  caur_must(h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + SL_WC + "/credential").is_none(), "credential must wait for proactive refresh")
+  match h.take_fetch(IT_ORIGIN + "/v1/auth/refresh") {
+    Some(req) => {
+      caur_must(call_header(req, "authorization") == "Bearer ref-b", "refresh uses secondary refresh token, got " + call_header(req, "authorization"))
+      h.reply(req, 200, "{\"access\":\"acc-b-fresh\",\"refresh\":\"ref-b-fresh\",\"access_expires\":4102444800}")
+    }
+    None => panic("expected proactive POST /v1/auth/refresh for secondary slot")
+  }
+  let _ = h.rt.run_ready()
+
+  // Now /credential goes out with the refreshed token for B
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + SL_WC + "/credential") {
+    Some(req) => {
+      caur_must(call_header(req, "authorization") == "Bearer acc-b-fresh", "credential request must use refreshed secondary token, got " + call_header(req, "authorization"))
+      h.reply(req, 200, "{\"credential\":\"cred-sec-ok\",\"issued_at\":1000,\"expires_at\":300000,\"relay_url\":\"https://r1.example\"}")
+    }
+    None => panic("expected POST /v1/workspaces/:ws/credential after refresh")
+  }
+  let _ = h.rt.run_ready()
+
+  caur_must(got == ["cred-sec-ok"], "secondary slot received credential: " + got.join(","))
+  caur_must(cs_b.token() == "acc-b-fresh", "secondary CloudSync token updated")
+  caur_must(slot_b.bearer_gen == gen_b_before + 1L, "secondary bearer_gen incremented")
+  caur_must(cs_a.token() == "acc-a", "primary CloudSync token untouched, got " + cs_a.token())
+  caur_must(sess_a.bearer_gen == gen_a_before, "primary bearer_gen untouched")
+  stop_runtime_session(sess_a)
+}
+
+test "cloud auth unify runtime: multi-slot token broadcast updates secondary slot on refresh and dev_migrate without polluting primary" {
+  let h = Harness::new()
+  let a = sl_account("a")
+  let b = sl_account("b")
+  let sess_a = sl_session(h, a, [a, b])
+  let slot_b = sl_open(h, sess_a, b.sub)
+  let cs_a = match sess_a.cloud { Some(c) => c; None => panic("primary cloud missing") }
+  let cs_b = match slot_b.cloud { Some(c) => c; None => panic("secondary cloud missing") }
+  let gen_a0 = sess_a.bearer_gen
+  let gen_b0 = slot_b.bearer_gen
+
+  // Part 1: refresh B triggered from primary session context (on_adopt_or_update)
+  let refreshed : Array[String] = []
+  runtime_refresh_account_token(sess_a, b.sub, fn(r : Result[String, String]) -> Unit {
+    refreshed.push(match r { Ok(t) => t; Err(e) => "err:" + e })
+  })
+  let _ = h.rt.run_ready()
+  match h.take_fetch(IT_ORIGIN + "/v1/auth/refresh") {
+    Some(req) => {
+      caur_must(call_header(req, "authorization") == "Bearer ref-b", "refresh bearer is ref-b")
+      h.reply(req, 200, "{\"access\":\"acc-b-rot\",\"refresh\":\"ref-b-rot\",\"access_expires\":4102444800}")
+    }
+    None => panic("expected refresh request for B")
+  }
+  let _ = h.rt.run_ready()
+  caur_must(refreshed == ["acc-b-rot"], "refresh succeeded: " + refreshed.join(","))
+  caur_must(cs_b.token() == "acc-b-rot", "secondary CloudSync received rotated token")
+  caur_must(slot_b.bearer_gen == gen_b0 + 1L, "secondary bearer_gen incremented on refresh")
+  caur_must(cs_a.token() == "acc-a" && sess_a.bearer_gen == gen_a0, "primary slot completely untouched by secondary refresh")
+
+  // Part 2: dev_migrate_one_k for B triggered from primary session context
+  let mig_done = [false]
+  let migrated_b = views::StoredAccount::{
+    sub: b.sub,
+    email: b.email,
+    name: b.name,
+    picture: b.picture,
+    access: "acc-b-mig",
+    refresh: "ref-b-mig",
+    access_expires: 4102444900L,
+  }
+  dev_migrate_one_k(sess_a, sess_a.login_gen, migrated_b, fn(r : Result[Unit, (String, String)]) -> Unit {
+    match r {
+      Ok(_) => mig_done[0] = true
+      Err((c, m)) => panic("dev_migrate failed: " + c + ": " + m)
+    }
+  })
+  let _ = h.rt.run_ready()
+  caur_must(mig_done[0], "dev_migrate_one_k succeeded")
+  caur_must(cs_b.token() == "acc-b-mig", "secondary CloudSync updated by dev_migrate_one_k, got " + cs_b.token())
+  caur_must(slot_b.bearer_gen == gen_b0 + 2L, "secondary bearer_gen incremented by dev_migrate_one_k")
+  caur_must(cs_a.token() == "acc-a" && sess_a.bearer_gen == gen_a0, "primary slot untouched by secondary dev_migrate")
+  stop_runtime_session(sess_a)
+}
+
+test "cloud auth unify runtime: runtime_station_get_cred_k classifies credential failures into bounded MeshError codes" {
+  let h = Harness::new()
+  let a = sl_account("a")
+  let sess = sl_session(h, a, [a])
+  sl_me_came(h, sess, a, [SL_WP], [SL_STP])
+  let claim = sync::EndpointClaim::{ device: "dev-1", proof: "sig" }
+
+  // 1) HTTP 403 -> forbidden
+  let err_403 : Array[String] = []
+  let _ = h.rt.fork_quiet_named("cred-403", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    runtime_station_get_cred_k(sess, SL_WP, sess.core.account_epoch, "dev-1", false, claim, fn(ex : effect::Exit[String]) -> Unit {
+      match ex {
+        effect::Exit::Failed(e) => err_403.push(mesh::code_of(e))
+        _ => err_403.push("unexpected")
+      }
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = h.rt.run_ready()
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + SL_WP + "/credential") {
+    Some(req) => h.reply(req, 403, "{\"error\":\"forbidden\"}")
+    None => panic("expected 403 credential fetch")
+  }
+  let _ = h.rt.run_ready()
+  caur_must(err_403 == ["forbidden"], "403 maps to forbidden, got " + err_403.join(","))
+
+  // 2) HTTP 401 -> refreshes once, second 401 maps to unauthorized
+  let err_401 : Array[String] = []
+  let _ = h.rt.fork_quiet_named("cred-401", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    runtime_station_get_cred_k(sess, SL_WP, sess.core.account_epoch, "dev-2", false, claim, fn(ex : effect::Exit[String]) -> Unit {
+      match ex {
+        effect::Exit::Failed(e) => err_401.push(mesh::code_of(e))
+        _ => err_401.push("unexpected")
+      }
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = h.rt.run_ready()
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + SL_WP + "/credential") {
+    Some(req) => h.reply(req, 401, "{\"error\":\"unauthorized\"}")
+    None => panic("expected 401 credential fetch")
+  }
+  let _ = h.rt.run_ready()
+  match h.take_fetch(IT_ORIGIN + "/v1/auth/refresh") {
+    Some(req) => h.reply(req, 200, "{\"access\":\"acc-a-r2\",\"refresh\":\"ref-a-r2\",\"access_expires\":4102444800}")
+    None => panic("expected 401 refresh")
+  }
+  let _ = h.rt.run_ready()
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + SL_WP + "/credential") {
+    Some(req) => h.reply(req, 401, "{\"error\":\"unauthorized\"}")
+    None => panic("expected retry credential fetch")
+  }
+  let _ = h.rt.run_ready()
+  caur_must(err_401 == ["unauthorized"], "repeated 401 maps to unauthorized, got " + err_401.join(","))
+
+  // 3) HTTP 429 -> rate_limited
+  let err_429 : Array[String] = []
+  let _ = h.rt.fork_quiet_named("cred-429", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    runtime_station_get_cred_k(sess, SL_WP, sess.core.account_epoch, "dev-3", false, claim, fn(ex : effect::Exit[String]) -> Unit {
+      match ex {
+        effect::Exit::Failed(e) => err_429.push(mesh::code_of(e))
+        _ => err_429.push("unexpected")
+      }
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  let _ = h.rt.run_ready()
+  match h.take_fetch(IT_ORIGIN + "/v1/workspaces/" + SL_WP + "/credential") {
+    Some(req) => h.reply(req, 429, "{\"error\":\"rate_limited\"}")
+    None => panic("expected 429 credential fetch")
+  }
+  let _ = h.rt.run_ready()
+  caur_must(err_429 == ["rate_limited"], "429 maps to rate_limited, got " + err_429.join(","))
+  stop_runtime_session(sess)
+}

@@ -42,7 +42,7 @@ test("the_card_says_what_it_did_cost_and_used", () => {
     jobs: [{ name: "web", state: "running", port: 5173 }],
   };
   const live = { usage: { modelCalls: 40, inputTokens: 1_200_000, cachedTokens: 1_080_000, outputTokens: 34_000, contextTokens: 190_000, contextWindow: 200_000, cost: 4.2, unpricedCalls: 0 } };
-  const c = card(agent, live);
+  const c = card(agent, live, undefined, 0);
   assert.equal(c.work, "共工作 12 分钟");
   assert.equal(c.cost, "$4.20");
   assert.equal(c.tokens, "输入 1.2M · 输出 34K");
@@ -52,21 +52,24 @@ test("the_card_says_what_it_did_cost_and_used", () => {
   // A quota running out is its account's windows' to say.
   assert.deepEqual(c.attention, [{ text: "磁盘剩 8 GB", level: "amber" }, { text: "「lin」需要重新登录", level: "red" }]);
   // Kept to less context than its model's window: that is the window it fills.
-  const kept = card({ ...agent, session: { context: 500_000 } }, { usage: { ...live.usage, contextTokens: 450_000, contextWindow: 1_000_000 } });
+  const kept = card({ ...agent, session: { context: 500_000 } }, { usage: { ...live.usage, contextTokens: 450_000, contextWindow: 1_000_000 } }, undefined, 0);
   assert.deepEqual(kept.context, { percent: 90, text: "450K / 500K", level: "amber" });
   // Lowered under what it holds: the most it ran with till now, and said what comes, until it is compacted.
-  const lowered = card({ ...agent, attention: [], session: { context: 300_000, contextBefore: 500_000 } }, { usage: { ...live.usage, contextTokens: 450_000, contextWindow: 1_000_000 } });
+  const lowered = card({ ...agent, attention: [], session: { context: 300_000, contextBefore: 500_000 } }, { usage: { ...live.usage, contextTokens: 450_000, contextWindow: 1_000_000 } }, undefined, 0);
   assert.deepEqual(lowered.context, { percent: 90, text: "450K / 500K", level: "amber" });
   assert.deepEqual(lowered.attention, [{ text: "本轮结束后压缩到 300K", level: "amber" }]);
-  const whole = card({ ...agent, attention: [], session: { context: 300_000, contextBefore: 0 } }, { usage: { ...live.usage, contextTokens: 627_800, contextWindow: 1_000_000 } });
+  const whole = card({ ...agent, attention: [], session: { context: 300_000, contextBefore: 0 } }, { usage: { ...live.usage, contextTokens: 627_800, contextWindow: 1_000_000 } }, undefined, 0);
   assert.equal(whole.context.text, "627.8K / 1M");
   // Compacted by its runtime session: how often, beside how full it is now; never yet, not said.
-  const compacted = card({ ...agent, session: { compactions: 3 } }, live);
-  assert.deepEqual(compacted.context, { percent: 95, text: "190K / 200K", level: "red", compacted: "当前会话已压缩 3 次" });
-  assert.equal(card({ ...agent, session: { compactions: 1 } }, live).context.compacted, "当前会话已压缩 1 次");
-  assert.equal(card({ ...agent, session: { compactions: 0 } }, live).context.compacted, undefined);
+  const compacted = card({ ...agent, session: { compactions: 3 } }, live, undefined, 0);
+  assert.deepEqual(compacted.context, { percent: 95, text: "190K / 200K", level: "red", compacted: "当前会话已压缩 3 次", compactions: 3, compactionText: "压缩 3 次", compactionTip: "累计压缩 3 次" });
+  assert.equal(card({ ...agent, session: { compactions: 1 } }, live, undefined, 0).context.compacted, "当前会话已压缩 1 次");
+  assert.equal(card({ ...agent, session: { compactions: 0 } }, live, undefined, 0).context.compacted, undefined);
+  // Unpriced calls: a short dash when none are priced (so the tile never truncates); ≥$... when some are.
+  assert.equal(card(agent, { usage: { ...live.usage, modelCalls: 3, cost: 0, unpricedCalls: 3 } }, undefined, 0).cost, "—");
+  assert.equal(card(agent, { usage: { ...live.usage, modelCalls: 3, cost: 1, unpricedCalls: 1 } }, undefined, 0).cost, "≥$1.00");
   // Before its first turn and its usage is read: nothing.
-  const none = card({ turns: [], attention: [], jobs: [] }, null);
+  const none = card({ turns: [], attention: [], jobs: [] }, null, undefined, 0);
   assert.deepEqual([none.work, none.cost, none.cache, none.context, none.jobs, none.latest, none.attention], [null, undefined, undefined, undefined, null, [], []]);
 });
 
@@ -81,7 +84,7 @@ test("what_it_used_is_its_streams_while_it_works_else_its_summarys", () => {
   assert.equal(usageNow({ ...rested, usage: undefined }, { usage: told }), told, "a station from before says it on its stream alone");
   assert.equal(usageNow({ ...rested, usage: undefined }, null), null);
   // At rest, followed by no stream: its card says what it used all the same.
-  const c = card({ turns: [turn(0, 5)], attention: [], jobs: [], session: rested }, { timeline: [] });
+  const c = card({ turns: [turn(0, 5)], attention: [], jobs: [], session: rested }, { timeline: [] }, undefined, 0);
   assert.equal(c.cost, "$0.30");
   assert.deepEqual(c.cache, { percent: 50, text: "50%", level: "ok" });
   assert.deepEqual(c.context, { percent: 0, text: "40", level: "ok", unknown: true });
@@ -195,7 +198,7 @@ test("the_latest_three_things_it_did_oldest_first", () => {
   // A key is its entry's place in the whole transcript: the same as older entries are left out of what is read.
   assert.deepEqual(lines({ first: 100, timeline: timeline.slice(4) }), ["100 跑登录测试", "103 测试过了。", "104 改好了"]);
   assert.deepEqual(recentOf(null), []);
-  assert.equal(card({ turns: [], attention: [], jobs: [] }, { timeline }).latest.length, 3);
+  assert.equal(card({ turns: [], attention: [], jobs: [] }, { timeline }, undefined, 0).latest.length, 3);
 });
 
 test("its_latest_lines_end_with_what_it_does_now_while_it_works", () => {

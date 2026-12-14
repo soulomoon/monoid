@@ -1,0 +1,323 @@
+import "base_codec"
+import "host_runtime"
+
+// What the terminals hub sends its views (terminal_hub.pion is the actor): frames, the bound a view holds, falling
+// behind and catching up, the end of a terminal, and screens asked of the runner for them.
+
+// Trim a runner output chunk against the byte offset already covered by a VT screen snapshot
+// (1:1 with station/src/terminals/link.ts `pastScreen`).
+fn past_screen(at : Int64, data : String, shown_at : Int64) -> Option[String] {
+  let len = data.length().to_int64()
+  let end = at + len
+  if end <= shown_at { return None }
+  if at < shown_at {
+    let skip = (shown_at - at).to_int()
+    if skip >= data.length() { return None }
+    return Some(data.slice(skip, data.length()))
+  }
+  Some(data)
+}
+
+fn view_names_of(t : ManagedTerminal) -> (base_codec::Json, Array[base_codec::Json]) {
+  let mut typing_name : Option[String] = None
+  let looking_json : Array[base_codec::Json] = []
+  for v in t.views {
+    if t.typing_view != 0 && v.id == t.typing_view {
+      typing_name = Some(v.name)
+    } else {
+      looking_json.push(base_codec::json_str(v.name))
+    }
+  }
+  let typing_val = match typing_name {
+    Some(n) => base_codec::json_str(n)
+    None => base_codec::json_null()
+  }
+  (typing_val, looking_json)
+}
+
+fn state_frame_for(t : ManagedTerminal, view_id : Int) -> String {
+  let types = t.typing_view != 0 && t.typing_view == view_id
+  let (typing_val, looking_json) = view_names_of(t)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(t.id)),
+    ("types", base_codec::json_bool(types)),
+    ("typing", typing_val),
+    ("looking", base_codec::json_arr(looking_json)),
+    ("cols", base_codec::json_int(t.cols)),
+    ("rows", base_codec::json_int(t.rows)),
+    ("cwd", base_codec::json_str(t.cwd)),
+    ("inband", base_codec::json_bool(true)),
+  ]
+  if t.ended { fields.push(("ended", ended_json(t))) }
+  encode_terminal_frame(TERM_KIND_STATE, base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+/// How its program ended, as link.ts `#end` says it: `{code, signal}` (each null when not said) once its runner said
+/// its exit, `null` when the runner went without saying.
+fn ended_json(t : ManagedTerminal) -> base_codec::Json {
+  if !t.ended_exit { return base_codec::json_null() }
+  let code = match t.ended_code { Some(c) => base_codec::json_int(c); None => base_codec::json_null() }
+  let signal = match t.ended_signal { Some(x) => base_codec::json_str(x); None => base_codec::json_null() }
+  base_codec::json_obj([("code", code), ("signal", signal)])
+}
+
+// Single source of truth for GET /admin/api/terminals and SSE `terminals` events
+// (1:1 with `station/src/terminals/terminals.ts:105-109` & `client/core-ts/src/terminals.ts:221-225`).
+fn terminal_shown_json(t : ManagedTerminal) -> base_codec::Json {
+  let (typing_val, looking_json) = view_names_of(t)
+  let fields : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(t.id)), ("by", base_codec::json_str(t.by)), ("at", base_codec::json_int64(t.at)),
+    ("cwd", base_codec::json_str(t.cwd)), ("cols", base_codec::json_int(t.cols)), ("rows", base_codec::json_int(t.rows)),
+    ("typing", typing_val), ("looking", base_codec::json_arr(looking_json)), ("active", base_codec::json_bool(!t.ended && !t.detached)),
+  ]
+  if t.by_email != "" { fields.push(("byEmail", base_codec::json_str(t.by_email))) }
+  match t.chat { Some(c) if c != "" => fields.push(("chat", base_codec::json_str(c))), _ => () }
+  if t.ended { fields.push(("ended", ended_json(t))) }
+  base_codec::json_obj(fields)
+}
+
+fn terminals_list_json_for_ws(terms : Map[String, ManagedTerminal], workspace : String) -> String {
+  let arr : Array[base_codec::Json] = []
+  for k in terms.keys() {
+    match terms.get(k) { Some(t) if !t.detached && t.workspace == workspace => arr.push(terminal_shown_json(t)), _ => () }
+  }
+  base_codec::json_stringify(base_codec::json_obj([("terminals", base_codec::json_arr(arr))]))
+}
+
+fn notify_terminals_changed(terms : Map[String, ManagedTerminal], events_sink : Option[TerminalEventsQueue], workspace : String) -> Unit {
+  match events_sink {
+    Some(q) if workspace != "" => q.push(workspace, terminals_list_json_for_ws(terms, workspace))
+    _ => ()
+  }
+}
+
+// Non-blocking delivery: if a slow viewer's bounded mailbox is full, immediately cancel its
+// dedicated eviction token and stop its mailbox so it wakes and detaches even if client_overflow
+// has paused OutMail read interest.
+fn evict_view(v : TermView) -> Unit {
+  host_runtime::cancel(v.evict_tok)
+  v.out_box.stop()
+}
+
+// The typing view is never let go for falling behind (a slow link, or its program printing faster than the link
+// carries): what it is behind by is dropped, it is sent nothing more, and once its thread has given its client what
+// it holds (`HubCmd::ViewCaughtUp`) it gets the state and the screen as they are then, as a view opened anew does.
+// Ending its stream instead would end the typing it holds, and what it types meanwhile, for output it was too slow
+// to want. A view only looking is let go (`evict_view`): its client opens it again and is given the screen.
+fn lag_view(v : TermView) -> Unit {
+  if v.lagging { return }
+  v.lagging = true
+  v.want_screen_gen = -1
+  v.pending.clear()
+  v.lag.store(1)
+  let _ = v.out_box.try_send(TERM_VIEW_LAG_WAKE)
+}
+
+fn fall_behind(t : ManagedTerminal, v : TermView) -> Unit {
+  if t.typing_view != 0 && v.id == t.typing_view { lag_view(v) } else { evict_view(v) }
+}
+
+// A view the hub still serves: on the terminal and not let go (whose thread is leaving, its commands still in flight).
+fn view_still_on(t : ManagedTerminal, view_id : Int) -> Bool {
+  for v in t.views {
+    if v.id == view_id { return !host_runtime::cancelled(v.evict_tok) }
+  }
+  false
+}
+
+// Once typing passed to another view (taken, or given up), one left behind only looks now: it is let go as such.
+fn let_go_behind_lookers(t : ManagedTerminal) -> Unit {
+  for v in t.views {
+    if v.lagging && v.id != t.typing_view { evict_view(v) }
+  }
+}
+
+// Whether a view holding `queued` bytes is behind: past the bound by what it holds apart from the last screen given
+// it, as much of that screen as it has not taken yet (it takes in order: what it has taken is `sent_total - queued`).
+// A screen larger than the bound alone, on a terminal printing on, would otherwise put the view behind at once.
+fn view_behind(queued : Int, sent_total : Int64, screen_end : Int64, screen_len : Int) -> Bool {
+  let taken = sent_total - queued.to_int64()
+  let screen_start = screen_end - screen_len.to_int64()
+  let screen_left = if taken >= screen_end {
+    0L
+  } else if taken <= screen_start {
+    screen_len.to_int64()
+  } else {
+    screen_end - taken
+  }
+  queued.to_int64() - screen_left > TERM_VIEW_MAX_BYTES.to_int64()
+}
+
+// Counts a frame given a view (its mailbox took it).
+fn count_given(v : TermView, frame : String) -> Unit {
+  let n = frame.length()
+  if n == 0 { return }
+  let _ = v.queued_bytes.fetch_add(n)
+  v.sent_total = v.sent_total + n.to_int64()
+  if frame.code_unit_at(0) == TERM_KIND_SCREEN {
+    v.screen_end = v.sent_total
+    v.screen_len = n
+  }
+}
+
+fn send_view_nb(t : ManagedTerminal, v : TermView, frame : String) -> Unit {
+  if v.lagging { return }
+  if frame.length() > 0 && view_behind(v.queued_bytes.load(), v.sent_total, v.screen_end, v.screen_len) {
+    fall_behind(t, v)
+    return
+  }
+  if !v.out_box.try_send(frame) {
+    fall_behind(t, v)
+    return
+  }
+  count_given(v, frame)
+}
+
+// The terminal is over (ended, or its runner let go): every view is told now, past its bound and whether behind or
+// not. One with no room in its mailbox falls behind as any other (`fall_behind`): a typing view is told at its catching
+// up, which is always answered (`HubCmd::ViewCaughtUp`), a looking one is let go. `close` ends each view's stream (its
+// runner let go); an ended terminal's views stay until they go (terminals.ts `#add`), so one behind is told how it
+// ended at its catching up, as it is given the state then.
+fn tell_over(t : ManagedTerminal, with_state : Bool, close : Bool = true) -> Unit {
+  for v in t.views {
+    if v.lagging {
+      if !close { continue }
+      v.lagging = false
+      v.lag.store(0)
+    }
+    let frames = if with_state { [state_frame_for(t, v.id)] } else { [] }
+    if close { frames.push("") }
+    for f in frames {
+      if !v.lagging {
+        if v.out_box.try_send(f) {
+          count_given(v, f)
+        } else {
+          fall_behind(t, v)
+        }
+      }
+    }
+  }
+}
+
+fn broadcast_state(t : ManagedTerminal, skip_view : Int = -1) -> Unit {
+  for v in t.views {
+    if v.id != skip_view {
+      send_view_nb(t, v, state_frame_for(t, v.id))
+    }
+  }
+}
+
+// Zero-blocking Hub -> runner enqueue: if the runner mailbox is full or closed, immediately
+// abort the wedged runner so the Hub actor never stalls on a single misbehaving terminal.
+fn send_runner_tx(t : ManagedTerminal, msg : RunnerTx) -> Bool {
+  if t.ended || t.detached { return false }
+  if t.tx_box.try_send(move msg) { return true }
+  t.abort_flag.store(1)
+  host_runtime::cancel(t.reader_stop)
+  t.tx_box.stop()
+  false
+}
+
+fn bump_screen_gen_and_resize(t : ManagedTerminal, cols : Int, rows : Int, credit_items : Int) -> Bool {
+  t.cols = cols
+  t.rows = rows
+  t.screen_gen += 1
+  send_runner_tx(t, RunnerTx::Resize(cols, rows, credit_items))
+}
+
+// Epoch-tracked screen refresh: preserves `v.pending` across back-to-back RESIZEs while a
+// `screen` request is already in flight, and re-requests once the stale snapshot returns.
+fn request_screen_for(t : ManagedTerminal, v : TermView) -> Unit {
+  if t.ended || t.detached || v.lagging { return }
+  if v.want_screen_gen < 0 {
+    v.pending.clear()
+  }
+  v.want_screen_gen = t.screen_gen
+  if !t.screen_inflight {
+    t.screen_inflight = true
+    t.screen_req_gen = t.screen_gen
+    if !send_runner_tx(t, RunnerTx::Screen) {
+      t.screen_inflight = false
+      v.want_screen_gen = -1
+    }
+  }
+}
+
+// Asks the runner once more for a screen where a view waits for one newer than the answer just come (a resize while
+// it was asked), never again for the one answered.
+fn ask_newer_screen(t : ManagedTerminal, resp_gen : Int) -> Unit {
+  let mut newer = false
+  for v in t.views {
+    if v.want_screen_gen > resp_gen { newer = true }
+  }
+  if newer && !t.ended && !t.detached {
+    t.screen_inflight = true
+    t.screen_req_gen = t.screen_gen
+    if !send_runner_tx(t, RunnerTx::Screen) {
+      t.screen_inflight = false
+    }
+  }
+}
+
+// The runner's screen came: each view waiting for this generation or an older one is given it and what came since;
+// one waiting for a newer is asked for again. Says whether the terminal's size changed (from the screen's own, as
+// `station/src/terminals/terminals.ts:269-272`, e.g. after a station restart).
+fn screen_given(t : ManagedTerminal, at : Int64, data : String, cols : Int, rows : Int) -> Bool {
+  t.screen_inflight = false
+  let resp_gen = t.screen_req_gen
+  let mut resized = false
+  if resp_gen == t.screen_gen && valid_terminal_size(cols, rows) && (cols != t.cols || rows != t.rows) {
+    t.cols = cols
+    t.rows = rows
+    broadcast_state(t)
+    resized = true
+  }
+  for v in t.views {
+    if v.want_screen_gen >= 0 && v.want_screen_gen <= resp_gen {
+      v.want_screen_gen = -1
+      v.shown_at = at
+      send_view_nb(t, v, encode_terminal_frame(TERM_KIND_SCREEN, data))
+      for item in v.pending {
+        let (p_at, p_data) = item
+        match past_screen(p_at, p_data, at) {
+          Some(chunk) if chunk.length() > 0 => {
+            send_view_nb(t, v, encode_terminal_frame(TERM_KIND_OUT, chunk))
+          }
+          _ => ()
+        }
+      }
+      v.pending.clear()
+    }
+  }
+  ask_newer_screen(t, resp_gen)
+  resized
+}
+
+// The runner could not give the screen asked (an error, or a line past `TERM_RUNNER_LINE_MAX`): each view waiting for
+// that generation or an older one is given what came meanwhile instead, never asked again for it; one waiting for a
+// newer (a resize while it was asked) is asked for once more, as a screen given would.
+fn screen_refused(t : ManagedTerminal) -> Unit {
+  t.screen_inflight = false
+  let resp_gen = t.screen_req_gen
+  for v in t.views {
+    if v.want_screen_gen >= 0 && v.want_screen_gen <= resp_gen {
+      v.want_screen_gen = -1
+      for item in v.pending {
+        let (_, p_data) = item
+        if p_data.length() > 0 {
+          send_view_nb(t, v, encode_terminal_frame(TERM_KIND_OUT, p_data))
+        }
+      }
+      v.pending.clear()
+    }
+  }
+  ask_newer_screen(t, resp_gen)
+}
+
+fn refresh_other_screens(t : ManagedTerminal, skip_view : Int) -> Unit {
+  for v in t.views {
+    if v.id != skip_view {
+      request_screen_for(t, v)
+    }
+  }
+}

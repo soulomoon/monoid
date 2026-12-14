@@ -1,9 +1,8 @@
 // Real-binary QUIC Peer Connection Pool E2E tests:
-// 1. Node <-> Pion QUIC interop: single-connection reuse (`conns.length === 1`), concurrent multiplexing,
+// 1. Node <-> Pion QUIC interop: single-connection reuse, concurrent multiplexing,
 //    and mid-request handover `STOPPING` close detection + immediate redial recovery.
 // 2. Real mesh front proxy (`stillfail-pion --builder mesh --socket ...`) dual-station pooling & handover.
-// 3. Long (>60 s) continuous streaming upload proving active streams are never killed by the 60 s idle timer
-//    (enabled via `STILLFAIL_PEER_POOL_LONG_E2E=1` outside short 3 m CI shards).
+// 3. Streaming upload over the pooled connection, with byte count and SHA-256 checks.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -18,7 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Cloud } from "../../../../station/src/cloud/state.ts";
-import { loadMesh } from "../../../../station/src/mesh/native.ts";
+import { type Connection, loadMesh } from "../../../../station/src/mesh/native.ts";
 import { PEER_ALPN, PEER_BYTES_ALPN, STOPPING, peerCall, servePeer } from "../../../../station/src/mesh/peer.ts";
 
 const { WebSocketServer } = createRequire(new URL("../../../../station/package.json", import.meta.url))("ws");
@@ -62,7 +61,7 @@ interface PeerProc {
   ended?: Promise<unknown[]>;
 }
 
-async function bootHarness(tag: string, names: [string, string][], withFront = false, extraPeers: { id: string; name: string; ips: string[] }[] = [], extraEnv: Record<string, string> = {}) {
+async function bootHarness(tag: string, names: [string, string][], withFront = false, extraPeers: { id: string; name: string; ips: string[]; online?: boolean }[] = [], extraEnv: Record<string, string> = {}) {
   const root = await mkdtemp(join("/tmp", `pp-${tag.replace(/[^a-z0-9]/gi, "").slice(0, 6)}-`));
   const server = createHttpServer((_req, res) => { res.statusCode = 404; res.end(); });
   const sockets = new WebSocketServer({ server });
@@ -232,34 +231,63 @@ test("peer-pool E2E: Node <-> Pion QUIC interop, single-connection reuse, and mi
   });
   const nodeSock = nodeEp.sockets().find((s) => s.startsWith("127.0.0.1:"))!;
   assert.ok(nodeSock, "node endpoint bound loopback");
-  const nodePeer = { id: nodeEp.id(), name: "nodepeer", ips: [nodeSock] };
+  // Exclude this peer from health probes. They send the same describe as station_list and could trigger the close.
+  // The explicit loopback address still lets station_list dial the peer directly.
+  const nodePeer = { id: nodeEp.id(), name: "nodepeer", ips: [nodeSock], online: false };
   const s = await bootHarness("interop", [["alpha", "41"]], false, [nodePeer]);
 
-  const nodeConns: any[] = [];
-  let holdNextDescribe = false;
-  let heldReached: (() => void) | null = null;
+  const describeConns: Connection[] = [];
+  let holdDescribes = false;
+  const { promise: reachedP, resolve: heldReached } = Promise.withResolvers<Connection>();
   const nodeCloud = cloudOf(nodeEp.id(), [s.alpha.id]);
-  const nodeRemote: any = {
+  const nodeRemote = (conn: Connection) => ({
     handle: async (_ws: string, _peer: string, req: any) => {
       if (req.method === "describe") {
-        if (holdNextDescribe) {
-          holdNextDescribe = false;
-          heldReached?.();
+        describeConns.push(conn);
+        if (holdDescribes) {
+          heldReached(conn);
           return new Promise(() => {});
         }
         return { protocol: 1, version: "0.1.99", tasks: true, peerPool: true };
       }
       return { ok: req.method };
     },
-  };
+  });
   void (async () => {
     for (;;) {
       const conn = await nodeEp.accept();
       if (!conn) return;
-      nodeConns.push(conn);
-      void servePeer(conn, nodeCloud, nodeRemote).catch(() => {});
+      void servePeer(conn, nodeCloud, nodeRemote(conn) as any).catch(() => {});
     }
   })();
+
+  const listPeer = async () => {
+    const r = await s.mcp("station_list", { station: "nodepeer" });
+    assert.equal(Boolean(r.isError), false, r.content[0].text);
+    assert.equal(JSON.parse(r.content[0].text).version, "0.1.99");
+  };
+  const describeOnce = async () => {
+    const start = describeConns.length;
+    await listPeer();
+    assert.ok(describeConns.length >= start + 1, "station_list must send a describe");
+    return describeConns.slice(start);
+  };
+  const primePool = async () => {
+    const conns = await describeOnce();
+    const conn = conns[0]!;
+    assert.ok(conn.alpn().equals(PEER_BYTES_ALPN), "the pool must use stillfail/station/2");
+    for (const used of conns) assert.equal(used, conn, "all describes must use the same connection");
+    return conn;
+  };
+  const checkReuse = async (conn: Connection, serial: number, concurrent: number) => {
+    const start = describeConns.length;
+    for (let i = 0; i < serial; i++) await listPeer();
+    await Promise.all(Array.from({ length: concurrent }, listPeer));
+    assert.ok(describeConns.length - start >= serial + concurrent, "each station_list must send a describe");
+    for (const used of describeConns.slice(start)) {
+      assert.equal(used, conn, "each describe must reuse the pooled connection");
+    }
+  };
 
   const nodeCall = peerCall(
     nodeEp,
@@ -267,50 +295,32 @@ test("peer-pool E2E: Node <-> Pion QUIC interop, single-connection reuse, and mi
     (id) => ({ id, ips: id === s.alpha.id ? s.alpha.ips : [] }),
   );
   try {
-    // 1. Pion -> Node: initial capability discovery learns `peerPool: true`, next call ensures the pooled
-    //    connection is open, then 5 sequential + 3 concurrent RPCs MUST open 0 new connections!
-    await until(async () => {
-      const r = await s.mcp("station_list", { station: "nodepeer" });
-      assert.equal(Boolean(r.isError), false, r.content[0].text);
-      assert.equal(JSON.parse(r.content[0].text).version, "0.1.99");
-    });
-    const prime = await s.mcp("station_list", { station: "nodepeer" });
-    assert.equal(Boolean(prime.isError), false, prime.content[0].text);
-    const pooledConnCount = nodeConns.length;
-    for (let i = 0; i < 5; i++) {
-      const r = await s.mcp("station_list", { station: "nodepeer" });
-      assert.equal(Boolean(r.isError), false, r.content[0].text);
-      assert.equal(JSON.parse(r.content[0].text).version, "0.1.99");
-    }
-    const conc = await Promise.all(Array.from({ length: 3 }, () => s.mcp("station_list", { station: "nodepeer" })));
-    for (const r of conc) {
-      assert.equal(Boolean(r.isError), false, r.content[0].text);
-      assert.equal(JSON.parse(r.content[0].text).version, "0.1.99");
-    }
-    assert.equal(
-      nodeConns.length,
-      pooledConnCount,
-      `Pion MUST reuse the single pooled QUIC connection across all 8 RPCs (before=${pooledConnCount}, after=${nodeConns.length})`,
-    );
+    // 1. Learn peerPool, then open the pooled connection with the next describe.
+    await until(listPeer);
+    const pooledConn1 = await primePool();
+    await checkReuse(pooledConn1, 5, 3);
 
-    // 2. Mid-request handover (STOPPING): Node holds an in-flight describe and closes the pooled conn with STOPPING ->
-    //    Pion detects STOPPING promptly (<5s), evicts conn, and next RPC dials anew and succeeds!
-    const reachedP = new Promise<void>((r) => { heldReached = r; });
-    holdNextDescribe = true;
+    // 2. Close the connection that carries the in-flight describe.
+    holdDescribes = true;
     const t0 = Date.now();
     const inFlightP = s.mcp("station_list", { station: "nodepeer" });
-    await reachedP;
-    nodeConns[nodeConns.length - 1].close(0, STOPPING);
+    const heldConn = await reachedP;
+    assert.equal(heldConn, pooledConn1);
+    heldConn.close(0, STOPPING);
+    holdDescribes = false;
     const stoppedRes = await inFlightP;
     const elapsed = Date.now() - t0;
     assert.equal(Boolean(stoppedRes.isError), true, "mid-request handover must fail in-flight ask");
     assert.ok(elapsed < 5000, `STOPPING must fail promptly, took ${elapsed} ms`);
     assert.match(stoppedRes.content[0].text, /stopping/i, `expected STOPPING wording, got: ${stoppedRes.content[0].text}`);
 
-    const afterHandover = await s.mcp("station_list", { station: "nodepeer" });
-    assert.equal(Boolean(afterHandover.isError), false, afterHandover.content[0].text);
-    assert.equal(JSON.parse(afterHandover.content[0].text).version, "0.1.99");
-    assert.equal(nodeConns.length, pooledConnCount + 1, "Pion redialed cleanly after STOPPING");
+    // STOPPING clears peerPool. Background sync can open short-lived /2 connections until Pion learns it again.
+    // Check which connection carries each describe, since those other dials can finish after the pool reopens.
+    const afterHandover = await describeOnce();
+    for (const used of afterHandover) assert.notEqual(used, heldConn, "Pion must redial after STOPPING");
+    const pooledConn2 = await primePool();
+    assert.notEqual(pooledConn2, heldConn);
+    await checkReuse(pooledConn2, 3, 2);
 
     // 3. Node -> Pion: 5 sequential + 3 concurrent RPCs over Node's pooled connection to Pion.
     for (let i = 0; i < 5; i++) {
@@ -370,18 +380,20 @@ test("peer-pool E2E: stillfail/station/2 streaming upload verifies SHA-256 and r
   });
   const nodeSock = nodeEp.sockets().find((s) => s.startsWith("127.0.0.1:"))!;
   assert.ok(nodeSock, "node endpoint bound loopback");
-  const nodePeer = { id: nodeEp.id(), name: "nodepeer", ips: [nodeSock] };
+  const nodePeer = { id: nodeEp.id(), name: "nodepeer", ips: [nodeSock], online: false };
   const s = await bootHarness("idleup", [["alpha", "41"]], false, [nodePeer]);
 
-  const nodeConns: any[] = [];
+  const nodeConns: Connection[] = [];
+  const describeConns: Connection[] = [];
+  const prepareConns: Connection[] = [];
+  const uploadConns: Connection[] = [];
   let uploadedBytes = 0;
   let uploadedSha = "";
   let stopped = false;
 
   const serveV2 = (async () => {
     while (!stopped) {
-      let conn: any;
-      try { conn = await nodeEp.accept(); } catch { break; }
+      const conn = await nodeEp.accept().catch(() => null);
       if (!conn) break;
       assert.equal(conn.alpn().toString("utf8"), PEER_BYTES_ALPN.toString("utf8"));
       nodeConns.push(conn);
@@ -409,12 +421,15 @@ test("peer-pool E2E: stillfail/station/2 streaming upload verifies SHA-256 and r
             const head = JSON.parse(Buffer.concat(headChunks).toString("utf8"));
             const req = head.request ?? {};
             if (req.method === "describe") {
+              describeConns.push(conn);
               await st.write(Buffer.from(JSON.stringify({ result: { protocol: 1, version: "0.1.99", tasks: true, files: true, peerPool: true, fileChunkBytes: 262144, maxFileBytes: 64 * 1024 * 1024 } }) + "\n"));
               await st.finish();
             } else if (req.method === "task.prepare") {
+              prepareConns.push(conn);
               await st.write(Buffer.from(JSON.stringify({ result: { ok: true, key: req.key } }) + "\n"));
               await st.finish();
             } else if (req.method === "file.put") {
+              uploadConns.push(conn);
               const h = createHash("sha256");
               let got = 0;
               if (rest.length > 0) { h.update(rest); got += rest.length; }
@@ -445,10 +460,16 @@ test("peer-pool E2E: stillfail/station/2 streaming upload verifies SHA-256 and r
       const r = await s.mcp("station_list", { station: "nodepeer" });
       assert.equal(Boolean(r.isError), false, r.content[0].text);
     });
+    const primeStart = describeConns.length;
     const prime = await s.mcp("station_list", { station: "nodepeer" });
     assert.equal(Boolean(prime.isError), false, prime.content[0].text);
-    const pooledConnCount = nodeConns.length;
-    assert.ok(pooledConnCount >= 1, "pooled connection established");
+    const pooledConn = describeConns[primeStart];
+    assert.ok(pooledConn, "the second station_list must send a describe");
+    const assertReuse = (method: string, conns: Connection[]) => {
+      assert.ok(conns.length >= 1, `expected at least one ${method} request`);
+      for (const used of conns) assert.equal(used, pooledConn, `${method} must reuse the pooled connection`);
+    };
+    assertReuse("describe", describeConns.slice(primeStart));
 
     // 2. Stream a real `stillfail/station/2` `file.put` upload over the pooled connection.
     const db = new DatabaseSync(join(s.alpha.dir, "stillfail.db"), { readOnly: true, timeout: 5000 });
@@ -466,12 +487,14 @@ test("peer-pool E2E: stillfail/station/2 streaming upload verifies SHA-256 and r
     assert.equal(Boolean(up.isError), false, `station/2 upload failed: ${up.content[0].text}`);
     assert.equal(uploadedBytes, payload.length, "exact streamed byte count");
     assert.equal(uploadedSha, expectedSha, "exact SHA-256 over stillfail/station/2");
-    assert.equal(nodeConns.length, pooledConnCount, "upload MUST reuse the single pooled stillfail/station/2 connection");
+    assertReuse("task.prepare", prepareConns);
+    assertReuse("file.put", uploadConns);
 
     // 3. Follow-up RPC immediately after upload STILL reuses the exact same pooled connection.
+    const followUpStart = describeConns.length;
     const after = await s.mcp("station_list", { station: "nodepeer" });
     assert.equal(Boolean(after.isError), false, after.content[0].text);
-    assert.equal(nodeConns.length, pooledConnCount, "follow-up RPC MUST still reuse the same pooled connection");
+    assertReuse("follow-up describe", describeConns.slice(followUpStart));
   } finally {
     stopped = true;
     for (const c of nodeConns) { try { c.close(0, "test done"); } catch {} }

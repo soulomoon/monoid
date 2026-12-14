@@ -4,6 +4,9 @@ import { spec } from "node:test/reporters";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { testPreload } from "../../../scripts/share-stripped-tests.mjs";
+
+const preload = testPreload("core");
 
 for (const key of ["SSL_CERT_FILE", "SSL_CERT_DIR", "CODEX_CA_CERTIFICATE"]) delete process.env[key];
 if (!process.env.STILLFAIL_TEST_TMP) {
@@ -30,7 +33,7 @@ const stream = run({
   // No forceExit: in Node 24 (< fix in nodejs/node#66171 / #67596), process.exit() joins V8 platform workers without
   // disposing the isolate and can deadlock against a concurrent Sparkplug/Maglev GC barrier after allocation-heavy tests.
   timeout: 600000,
-  execArgv: ["--import", "./test/setup-env.mjs"],
+  execArgv: [...preload, "--import", "./test/setup-env.mjs"],
 });
 stream.on("test:pass", recordFile);
 stream.on("test:fail", (event) => {

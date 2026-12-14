@@ -18,7 +18,7 @@ import { ConfigFile } from "../src/ops/config.ts";
 import { Fibers } from "../src/ops/fibers.ts";
 import { type Line, hearLines } from "../src/ops/log.ts";
 import { Sharing, type SharingDeps } from "../src/share/index.ts";
-import { ProfileLoginOver, RenewRefused } from "../src/accounts/console.ts";
+import { ProfileLoginOver, RenewRefused, ShareNotLent } from "../src/accounts/console.ts";
 import { agyToken } from "../src/agents/agy.ts";
 import { given, settle, testClock } from "./hub-fakes.ts";
 
@@ -265,7 +265,8 @@ test("a Codex login lent with less than an hour left waits for its renewal, and 
     await s.time.adjust(LEND_BOUND_MS);
     assert.equal(await answered(lent), false, "no bound for it: waits for the renewal");
     s.renewal.reject(new Error("refused"));
-    await assert.rejects(lent, /未能借出/);
+    // (its host answered: told it could not be renewed for now, not that the host may be offline, FB-146)
+    await assert.rejects(lent, (e: Error) => e instanceof ShareNotLent && (e as ShareNotLent).code?.key === "station.share.notRenewed");
   } finally { await s.a.sharing.close(); await s.b.sharing.close(); }
 });
 
@@ -371,7 +372,7 @@ test("an Antigravity login below AGY_MIN_MS waits for renewal and is refused whe
     await fail30.time.adjust(LEND_BOUND_MS);
     assert.equal(await answered(lent), false, "no bound below AGY_MIN_MS: waits for renewal");
     fail30.renewal.reject(new Error("Command failed: agy models"));
-    await assert.rejects(lent, /未能借出/);
+    await assert.rejects(lent, (e: Error) => e instanceof ShareNotLent && (e as ShareNotLent).code?.key === "station.share.notRenewed");
   } finally { await fail30.a.sharing.close(); await fail30.b.sharing.close(); }
 
   // 30m left + permanent LOGIN_OVER -> refused as expired.

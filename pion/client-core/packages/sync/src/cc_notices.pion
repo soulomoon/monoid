@@ -11,6 +11,8 @@ import "base_codec"
 import "i18n"
 import "present"
 import "protocol"
+import "sql"
+import "store"
 import "views"
 
 /// A notice no page took this long is not shown any more (`attend.ts` `SHOW_FOR_MS`).
@@ -28,10 +30,168 @@ pub struct NoticesRun {
   heard : present::NoticesHeard
   pub show : Array[NotifyShown]
   windows : Map[Int64, FocusWindow]
+  hydrated : Map[String, Bool]
+  mut hydrated_all : Bool
+  seen_system : Map[String, Bool]
+  dirty_ws : Map[String, Bool]
+  mut save_gen : Int64
+  mut save_armed : Bool
 }
 
 pub fn NoticesRun::new() -> NoticesRun {
-  NoticesRun::{ heard: present::NoticesHeard::new(), show: [], windows: Map::new() }
+  NoticesRun::{ heard: present::NoticesHeard::new(), show: [], windows: Map::new(), hydrated: Map::new(), hydrated_all: false, seen_system: Map::new(), dirty_ws: Map::new(), save_gen: 0L, save_armed: false }
+}
+
+fn nc_item_to_json(n : views::NoticeItemInput) -> base_codec::Json {
+  let fs : Array[(String, base_codec::Json)] = [
+    ("id", base_codec::json_str(n.id)),
+    ("kind", base_codec::json_str(n.kind)),
+    ("station", base_codec::json_str(n.station)),
+    ("workspace", base_codec::json_str(n.workspace)),
+    ("stationId", base_codec::json_str(n.station_id)),
+    ("session", base_codec::json_str(n.session)),
+    ("thread", match n.thread { Some(v) => base_codec::json_int(v); None => base_codec::json_null() }),
+    ("seq", match n.seq { Some(v) => base_codec::json_int(v); None => base_codec::json_null() }),
+    ("title", base_codec::json_str(n.title)),
+    ("body", base_codec::json_str(n.body)),
+    ("tag", base_codec::json_str(n.tag)),
+    ("url", base_codec::json_str(n.url)),
+    ("at", base_codec::json_int64(n.at)),
+  ]
+  match n.station_name {
+    Some(sn) if sn.length() > 0 => fs.push(("stationName", base_codec::json_str(sn)))
+    _ => ()
+  }
+  match n.target {
+    Some(tg) => fs.push(("target", tg))
+    None => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+fn nc_str(j : base_codec::Json, k : String) -> String {
+  cj_string(j, k).unwrap_or("")
+}
+
+fn nc_item_from_json(j : base_codec::Json) -> Option[views::NoticeItemInput] {
+  let id = nc_str(j, "id")
+  let kind = nc_str(j, "kind")
+  if id.length() == 0 || kind.length() == 0 {
+    return None
+  }
+  let thread = match base_codec::json_get(j, "thread") {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int())
+    _ => None
+  }
+  let seq = match base_codec::json_get(j, "seq") {
+    Some(base_codec::Json::Num(n, _)) => Some(n.to_int())
+    _ => None
+  }
+  let at = match base_codec::json_get(j, "at") {
+    Some(base_codec::Json::Num(n, _)) => n.to_int64()
+    _ => 0L
+  }
+  let station_name = {
+    let sn = nc_str(j, "stationName")
+    if sn.length() > 0 { Some(sn) } else { None }
+  }
+  let target = match base_codec::json_get(j, "target") {
+    Some(base_codec::Json::Obj(fs)) => Some(base_codec::Json::Obj(fs))
+    _ => None
+  }
+  Some(views::NoticeItemInput::{
+    id,
+    kind,
+    station: nc_str(j, "station"),
+    workspace: nc_str(j, "workspace"),
+    station_id: nc_str(j, "stationId"),
+    session: nc_str(j, "session"),
+    thread,
+    seq,
+    title: nc_str(j, "title"),
+    body: nc_str(j, "body"),
+    tag: nc_str(j, "tag"),
+    url: nc_str(j, "url"),
+    at,
+    station_name,
+    target,
+  })
+}
+
+fn ClientCore::notices_hydrate_ws(self : ClientCore, ws : String) -> Unit {
+  if ws.length() == 0 || self.notices.hydrated.contains(ws) {
+    return
+  }
+  self.notices.hydrated.set(ws, true)
+  match store::get_workspace_pref(self.db, ws, "noticesHistory") {
+    sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => {
+        let out : Array[views::NoticeItemInput] = []
+        for x in xs {
+          match nc_item_from_json(x) {
+            Some(it) => out.push(it)
+            None => ()
+          }
+        }
+        self.notices.heard.hydrate(ws, out)
+      }
+      _ => ()
+    }
+    _ => ()
+  }
+}
+
+fn ClientCore::notices_save_ws(self : ClientCore, ws : String) -> Unit {
+  if ws.length() == 0 || self.db.is_closed() || !self.choose_ws_held(ws) {
+    return
+  }
+  self.notices_hydrate_ws(ws)
+  self.notices.dirty_ws.remove(ws)
+  let items = self.notices.heard.value(Some(ws), fn(_w : String) -> Bool { true })
+  let arr : Array[base_codec::Json] = []
+  for n in items {
+    arr.push(nc_item_to_json(n))
+  }
+  let _ = store::put_workspace_pref(self.db, ws, "noticesHistory", base_codec::json_stringify(base_codec::json_arr(arr)))
+}
+
+fn ClientCore::notices_save_ws_soon(self : ClientCore, ws : String) -> Unit {
+  if ws.length() == 0 {
+    return
+  }
+  self.notices.dirty_ws.set(ws, true)
+  if self.notices.save_armed {
+    return
+  }
+  self.notices.save_armed = true
+  self.notices.save_gen += 1L
+  let gen = self.notices.save_gen
+  let _ = self.rt.fork_quiet_named("notices:save", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    // timer: coalesce high-frequency chat notice history persistence into one deferred write
+    effect::sleep_k(5000, fn(ex : effect::Exit[Unit]) -> Unit {
+      if self.notices.save_gen == gen {
+        self.notices.save_armed = false
+        self.flush_notices_saves()
+      }
+      k(ex)
+    })
+  })
+}
+
+pub fn ClientCore::flush_notices_saves(self : ClientCore) -> Unit {
+  self.notices.save_gen += 1L
+  self.notices.save_armed = false
+  if self.notices.dirty_ws.length() == 0 {
+    return
+  }
+  let pending : Array[String] = []
+  for ws in self.notices.dirty_ws.keys() {
+    pending.push(ws)
+  }
+  self.notices.dirty_ws.clear()
+  for ws in pending {
+    self.notices_save_ws(ws)
+  }
 }
 
 fn nc_chat_of(v : base_codec::Json) -> Option[present::AttendChat] {
@@ -108,6 +268,9 @@ pub fn ClientCore::notices_keep(self : ClientCore) -> Unit {
 /// shown of it.
 pub fn ClientCore::notices_drop_workspace(self : ClientCore, ws : String) -> Unit {
   self.notices.heard.drop_workspace(ws)
+  self.notices.hydrated.remove(ws)
+  self.notices.hydrated_all = false
+  self.notices.dirty_ws.remove(ws)
   let kept : Array[NotifyShown] = []
   for s in self.notices.show {
     if nc_ws_of(s.notice) != ws {
@@ -124,6 +287,11 @@ pub fn ClientCore::notices_drop_workspace(self : ClientCore, ws : String) -> Uni
 pub fn ClientCore::notices_clear_account(self : ClientCore) -> Unit {
   self.notices.heard.clear()
   self.notices.show.clear()
+  self.notices.hydrated.clear()
+  self.notices.hydrated_all = false
+  self.notices.dirty_ws.clear()
+  self.notices.save_gen += 1L
+  self.notices.save_armed = false
 }
 
 /// Whether a page takes what is shown now (`store.liveTopics()`' `notify`).
@@ -149,7 +317,7 @@ pub fn ClientCore::notices_rows_changed(self : ClientCore, station : String, row
     changes.push(present::NoticeRow::{ id: r.id, before: r.before, after: r.after })
   }
   let slack_users : Array[String] = []
-  for u in present::cj_arr(self.choose_overview_or_null(station), "slackUsers") {
+  for u in present::cj_arr(self.chat_overview_warm(station).unwrap_or(base_codec::Json::Null), "slackUsers") {
     match u {
       base_codec::Json::Str(s) => slack_users.push(s)
       _ => ()
@@ -157,7 +325,7 @@ pub fn ClientCore::notices_rows_changed(self : ClientCore, station : String, row
   }
   let look = present::NoticesLook::{
     email: if self.viewer_marks.me.length() > 0 { Some(self.viewer_marks.me) } else { None },
-    members: self.live_members(ws),
+    members: self.live_members_index(ws),
     slack_users,
     now: self.choose_now(),
     lang: self.lang,
@@ -167,9 +335,25 @@ pub fn ClientCore::notices_rows_changed(self : ClientCore, station : String, row
   if added.length() == 0 {
     return
   }
+  let sid = match station.index_of("/") {
+    i if i >= 0 => station.slice(i + 1, station.length())
+    _ => station
+  }
+  let sname = if ws.length() > 0 && !self.db.is_closed() {
+    match self.workspace_kept(ws) {
+      sql::SqlResult::Ok(record) => record.display_name(ws, sid)
+      sql::SqlResult::Err(_) => sid
+    }
+  } else {
+    sid
+  }
+  if sname.length() > 0 {
+    self.notices.heard.set_station_name(ws, station, sname)
+  }
+  self.notices_save_ws_soon(ws)
   self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "notices" })
   if self.notice_noticed(added, self.notify_listened()) {
-    self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "notify" })
+    self.push_topic_changes("notify")
   }
 }
 
@@ -265,6 +449,8 @@ pub fn ClientCore::notify_shown(self : ClientCore) -> Array[views::NoticeItemInp
       tag: n.tag,
       url: n.url,
       at: n.at,
+      station_name: n.station_name,
+      target: n.target,
     })
   }
   out
@@ -272,6 +458,13 @@ pub fn ClientCore::notify_shown(self : ClientCore) -> Array[views::NoticeItemInp
 
 /// The `notices` topic's items (`notices.ts` `value`), of the workspaces the account may read.
 pub fn ClientCore::notices_items(self : ClientCore, workspace : Option[String]) -> Array[views::NoticeItemInput] {
+  match workspace {
+    Some(w) => self.notices_hydrate_ws(w)
+    None => if !self.notices.hydrated_all {
+      self.notices.hydrated_all = true
+      for w in self.progress_workspaces() { self.notices_hydrate_ws(w) }
+    }
+  }
   self.notices.heard.value(workspace, fn(w : String) -> Bool { self.can_read_workspace(w) })
 }
 
@@ -318,8 +511,103 @@ fn ClientCore::notice_billed(self : ClientCore, station : String, data : base_co
     tag: workspace + "/" + station_id + "/billed:" + runtime,
     url: "/w/" + workspace + "/s/" + station_id + "/profiles",
     at: when,
+    station_name: Some(station_name),
+    target: Some(base_codec::json_obj([
+      ("route", base_codec::json_str("profile")),
+      ("station", base_codec::json_str(station)),
+    ])),
+  }
+  self.notices_hydrate_ws(workspace)
+  self.notices.heard.push_system(workspace, n)
+  self.notices_save_ws(workspace)
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "notices" })
+  if self.inbox_feature_enabled() {
+    self.device_touch("workspaceMarks")
+    self.push_topic_changes("workspaceMarks")
   }
   if self.notice_noticed([n], self.notify_listened()) {
-    self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "notify" })
+    self.push_topic_changes("notify")
+  }
+}
+
+/// Edge-triggered recording of new `connect_error` / `profile_login` alerts into the persistent 50-item `notices` ring
+/// buffer (deduped by tag in `seen_system`, only called on live `OverviewChanged("alerts")`, zero cold-open writes).
+fn ClientCore::record_alert_edge_notices(self : ClientCore, station : String) -> Unit {
+  let at = station.index_of("/")
+  if at <= 0 { return }
+  let ws = station.slice(0, at)
+  let sid = station.slice(at + 1, station.length())
+  if !self.can_read_workspace(ws) { return }
+  let raw_alerts = match store::station_part_source(self.db, station, "alerts") {
+    sql::SqlResult::Ok((Some(s), _)) => s
+    _ => return
+  }
+  let alerts = store::station_part_parsed(raw_alerts)
+  let sname = self.station_display_name(station)
+  let now = self.choose_now()
+  let mut pushed = false
+  for c in present::cj_arr(alerts, "connects") {
+    let cid = im_str(c, "id")
+    if cid.length() == 0 { continue }
+    let err = {
+      let e = im_str(c, "error")
+      if e.length() > 0 { e } else { im_str(c, "state") }
+    }
+    let tag = "connect:" + station + ":" + cid + "@" + inbox_short_err_hash(err)
+    if self.notices.seen_system.contains(tag) { continue }
+    self.notices.seen_system.set(tag, true)
+    self.notices_hydrate_ws(ws)
+    let cname = { let n = im_str(c, "name"); if n.length() > 0 { n } else { cid } }
+    self.notices.heard.push_system(ws, views::NoticeItemInput::{
+      id: self.notice_id_made(),
+      kind: "connect_error",
+      station,
+      workspace: ws,
+      station_id: sid,
+      session: "",
+      thread: None,
+      seq: None,
+      title: cname,
+      body: err,
+      tag,
+      url: "/w/" + ws + "/s/" + sid + "/connects",
+      at: now,
+      station_name: Some(sname),
+      target: Some(base_codec::json_obj([("route", base_codec::json_str("connect")), ("station", base_codec::json_str(station)), ("id", base_codec::json_str(cid))])),
+    })
+    pushed = true
+  }
+  for p in present::cj_arr(alerts, "profiles") {
+    let pid = im_str(p, "id")
+    if pid.length() == 0 || im_str(p, "state") != "login" { continue }
+    let checked_at = match base_codec::json_get(p, "at") { Some(base_codec::Json::Num(v, _)) => v.to_int64(); _ => 0L }
+    let tag = "profile:" + station + ":" + pid + "@" + checked_at.to_string()
+    if self.notices.seen_system.contains(tag) { continue }
+    self.notices.seen_system.set(tag, true)
+    self.notices_hydrate_ws(ws)
+    let pname = { let n = im_str(p, "name"); if n.length() > 0 { n } else { pid } }
+    let rt = im_str(p, "runtime")
+    self.notices.heard.push_system(ws, views::NoticeItemInput::{
+      id: self.notice_id_made(),
+      kind: "profile_login",
+      station,
+      workspace: ws,
+      station_id: sid,
+      session: "",
+      thread: None,
+      seq: None,
+      title: pname,
+      body: if rt.length() > 0 { rt } else { "login" },
+      tag,
+      url: "/w/" + ws + "/s/" + sid + "/profiles",
+      at: if checked_at > 0L { checked_at } else { now },
+      station_name: Some(sname),
+      target: Some(base_codec::json_obj([("route", base_codec::json_str("profile")), ("station", base_codec::json_str(station)), ("id", base_codec::json_str(pid))])),
+    })
+    pushed = true
+  }
+  if pushed {
+    self.notices_save_ws_soon(ws)
+    self.push_subs_where(fn(t : protocol::Topic) -> Bool { t.name == "notices" })
   }
 }

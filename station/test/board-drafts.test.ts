@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { type KeptDraft, DRAFTS_MOST, draftOf, isGoneDraft, mergeDrafts, newerDraft } from "../../client/core-ts/src/board-drafts.ts";
+import { type KeptDraft, DRAFTS_MOST, DraftRefusal, GONE_DRAFTS_MOST, draftOf, draftTurns, isGoneDraft, mergeDrafts, newerDraft } from "../../shared/board-drafts.ts";
 import { BoardDrafts, GONE_FILES_MS } from "../src/sessions/board-drafts.ts";
 import { routes } from "../src/api/routes/board.ts";
 
@@ -56,13 +56,64 @@ test("of the same drafts the newer is one, whatever order they are folded in; a 
   assert.equal(new Set(merged).size, 1);
 });
 
-test("past the most kept, the oldest drafts are deleted, the same on every keeper", () => {
-  const many = Array.from({ length: DRAFTS_MOST + 3 }, (_, i) => draft(i + 1));
-  const kept = mergeDrafts({}, many);
+test("active drafts (2000) and gone tombstones (500) use separate pools; exceeding active cap refuses instead of marking live drafts gone", async () => {
+  assert.equal(DRAFTS_MOST, 2000);
+  assert.equal(GONE_DRAFTS_MOST, 500);
+  const fullLive = Array.from({ length: DRAFTS_MOST }, (_, i) => draft(i + 1));
+  const fullGone: KeptDraft[] = Array.from({ length: GONE_DRAFTS_MOST }, (_, i) => ({
+    id: `new:board-g-${i + 1}`,
+    owner: ME.sub,
+    rev: 2,
+    gone: true,
+    updatedAt: 1000 + i,
+  }));
+  const kept = mergeDrafts({}, [...fullLive, ...fullGone]);
   const live = Object.values(kept).filter((r) => !isGoneDraft(r));
+  const gone = Object.values(kept).filter((r) => isGoneDraft(r));
   assert.equal(live.length, DRAFTS_MOST);
-  assert.deepEqual(["new:board-1", "new:board-2", "new:board-3"].map((id) => isGoneDraft(kept[id]!)), [true, true, true]);
-  assert.deepEqual(mergeDrafts(kept, many), kept);
+  assert.equal(gone.length, GONE_DRAFTS_MOST);
+  assert.deepEqual(mergeDrafts(kept, [...fullLive, ...fullGone]), kept);
+
+  // Exceeding active cap refuses explicitly and never silently marks live drafts gone: true.
+  const extraLive = draft(DRAFTS_MOST + 1);
+  assert.throws(() => mergeDrafts(kept, [extraLive]), DraftRefusal);
+  assert.equal(isGoneDraft(kept["new:board-1"]!), false);
+
+  // Exceeding tombstone cap evicts only the oldest tombstones while preserving all active drafts.
+  const moreGone: KeptDraft[] = Array.from({ length: 3 }, (_, i) => ({
+    id: `new:board-g-new-${i}`,
+    owner: ME.sub,
+    rev: 2,
+    gone: true,
+    updatedAt: 9000 + i,
+  }));
+  const trimmed = mergeDrafts(kept, moreGone);
+  assert.equal(Object.values(trimmed).filter((r) => !isGoneDraft(r)).length, DRAFTS_MOST);
+  assert.equal(Object.values(trimmed).filter((r) => isGoneDraft(r)).length, GONE_DRAFTS_MOST);
+  assert.equal(trimmed["new:board-g-1"], undefined);
+  assert.equal(trimmed["new:board-g-2"], undefined);
+  assert.equal(trimmed["new:board-g-3"], undefined);
+  assert.ok(trimmed["new:board-g-new-2"] && isGoneDraft(trimmed["new:board-g-new-2"]!));
+
+  // An incoming older tombstone evicted immediately by a full tombstone pool must return the original kept reference (changed = false).
+  const olderGone: KeptDraft = { id: "new:board-g-ancient", owner: ME.sub, rev: 1, gone: true, updatedAt: 1 };
+  assert.equal(mergeDrafts(trimmed, [olderGone]), trimmed);
+
+  // draftTurns splits large lists into bounded PUT batches (<= 200 items and <= 3.5 MB UTF-8).
+  const batches = draftTurns(fullLive);
+  assert.equal(batches.length, 10);
+  assert.equal(batches.reduce((n, b) => n + b.length, 0), DRAFTS_MOST);
+  assert.ok(batches.every((b) => b.length <= 200));
+
+  // Station PUT /board/drafts returns HTTP 400 when active cap is exceeded.
+  const s = station({ now: 1_800_000_000_000 });
+  const ok = await s.ask("PUT", "/board/drafts", ME, { drafts: fullLive });
+  assert.equal(ok.status, 200);
+  const refused = await s.ask("PUT", "/board/drafts", ME, { drafts: [extraLive] });
+  assert.equal(refused.status, 400);
+  const after = (await s.ask("GET", "/board/drafts", ME)).body.drafts as KeptDraft[];
+  assert.equal(after.filter((d) => !isGoneDraft(d)).length, DRAFTS_MOST);
+  assert.equal(after.filter((d) => isGoneDraft(d)).length, 0);
 });
 
 test("a device's drafts kept and given back to that person alone, told to them as they change; another's refused", async () => {

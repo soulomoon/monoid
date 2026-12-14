@@ -1,5 +1,10 @@
+import "host_native"
 // Station OTLP traces (station/src/mesh/traces.ts): W3C traceparent parsing, route ID redaction,
-// tail-sampling (failed / slowMs / alwaysKeep), batched OTLP JSON export with 1-retry / 4xx-drop / 10-min warn rate limit.
+// tail-sampling (failed / slowMs / alwaysKeep), batched OTLP JSON export with bounded exponential backoff retries
+// (transient/5xx/429), immediate drop on permanent 4xx, and 10-min warn rate limit.
+// Note: Pion's `post_cloud_traces_with` reports HTTP status codes without response headers, so HTTP 429 uses the fixed
+// 60 s `TRACE_RATE_LIMIT_NS` backoff (matching cloud's `Retry-After: 60`), and non-HTTP local/network errors (`status == 0`)
+// are treated as transient and bounded to `TRACE_MAX_RETRIES` attempts.
 import "base_codec"
 import "station_cloud"
 import "station_common"
@@ -8,10 +13,43 @@ import "station_sys"
 extern "C" fn hn_http_full(method : Ptr, url : Ptr, headers : Ptr, body : Ptr, body_len : Int, wake : Int, timeout_ms : Int, most : Int, status : Ptr, head_len : Ptr, body_out_len : Ptr) -> Ptr
 
 let TRACE_EXPORT_NS : Int64 = 3000000000L
+let TRACE_MAX_RETRIES : Int = 4
+let TRACE_RATE_LIMIT_NS : Int64 = 60000000000L
 let TRACE_MAX_BUFFER : Int = 2000
 let TRACE_MAX_BATCH : Int = 500
 let TRACE_DROP_WARN_NS : Int64 = 600000000000L
 let g_trace_id_seq : AtomicInt = AtomicInt::new(1)
+
+fn trace_http_status(message : String) -> Int {
+  let needle = "answered "
+  let idx = message.index_of(needle)
+  if idx < 0 { return 0 }
+  let start = idx + needle.length()
+  if start + 3 > message.length() { return 0 }
+  let d0 = message[start]
+  let d1 = message[start + 1]
+  let d2 = message[start + 2]
+  if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 { return 0 }
+  if start + 3 < message.length() {
+    let next = message[start + 3]
+    if next >= 48 && next <= 57 { return 0 }
+  }
+  (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)
+}
+
+fn trace_is_permanent_refusal(status : Int) -> Bool {
+  status >= 400 && status < 500 && status != 429
+}
+
+fn trace_retry_delay_ns(retry_index : Int, status : Int) -> Int64 {
+  let base = match retry_index {
+    0 => 3000000000L
+    1 => 6000000000L
+    2 => 12000000000L
+    _ => 24000000000L
+  }
+  if status == 429 && base < TRACE_RATE_LIMIT_NS { TRACE_RATE_LIMIT_NS } else { base }
+}
 
 struct TraceParent {
   trace : String
@@ -203,7 +241,8 @@ pub struct Traces {
   pub slow_ms : Int
   pub spans : Array[base_codec::Json]
   mut armed_at_ns : Option[Int64]
-  mut retrying : Bool
+  mut retries : Int
+  mut overflowed : Int
   mut dropped_at_ns : Option[Int64]
   mut closed : Bool
   mut sink : Option[(Array[base_codec::Json]) -> Result[Unit, String]]
@@ -226,7 +265,8 @@ pub fn Traces::new(
     slow_ms,
     spans: [],
     armed_at_ns: None,
-    retrying: false,
+    retries: 0,
+    overflowed: 0,
     dropped_at_ns: None,
     closed: false,
     sink: None,
@@ -272,16 +312,27 @@ fn trace_parent_header(span : TraceSpan) -> String {
   "00-" + span.parent.trace + "-" + span.id + "-01"
 }
 
-fn Traces::arm(self : Traces) -> Unit {
+/// Whether the head batch is currently backing off after a transient export failure.
+pub fn Traces::is_backing_off(self : Traces) -> Bool {
+  self.retries > 0
+}
+
+fn Traces::arm_after(self : Traces, delay_ns : Int64) -> Unit {
   if self.armed_at_ns.is_none() && !self.closed {
-    self.armed_at_ns = Some((self.mono_ns)() + TRACE_EXPORT_NS)
+    self.armed_at_ns = Some((self.mono_ns)() + delay_ns)
   }
+}
+
+fn Traces::arm(self : Traces) -> Unit {
+  self.arm_after(TRACE_EXPORT_NS)
 }
 
 pub fn Traces::push_span(self : Traces, span : base_codec::Json) -> Unit {
   if !self.enabled { return }
   if self.spans.length() < TRACE_MAX_BUFFER {
     self.spans.push(span)
+  } else {
+    self.overflowed = self.overflowed + 1
   }
   self.arm()
 }
@@ -396,10 +447,25 @@ pub fn Traces::flush_if_due(self : Traces) -> Bool {
   }
 }
 
-/// Flushes queued spans to the configured sink with 1 retry on transient error, immediate drop on 4xx, and 10-min drop-warn rate limit.
+fn Traces::warn_dropped(self : Traces, error : String, count : Int) -> Unit {
+  let now = (self.mono_ns)()
+  let should_warn = match self.dropped_at_ns {
+    None => true
+    Some(prev) => now - prev >= TRACE_DROP_WARN_NS
+  }
+  if should_warn {
+    self.dropped_at_ns = Some(now)
+    (self.on_drop)(TraceDropLog::{ error, count })
+  }
+}
+
+/// Flushes queued spans to the configured sink with bounded exponential backoff on transient/5xx/429 errors,
+/// immediate drop on permanent 4xx, and a 10-min drop-warn rate limit.
 pub fn Traces::flush(self : Traces) -> Unit {
+  if self.closed { return }
   self.armed_at_ns = None
-  while self.spans.length() > 0 {
+  let mut next_delay_ns = TRACE_EXPORT_NS
+  while self.spans.length() > 0 && !self.closed {
     let take = if self.spans.length() < TRACE_MAX_BATCH { self.spans.length() } else { TRACE_MAX_BATCH }
     let batch : Array[base_codec::Json] = []
     for i in 0..<take { batch.push(self.spans[i]) }
@@ -412,37 +478,42 @@ pub fn Traces::flush(self : Traces) -> Unit {
       None => continue
     }
     match sink(batch) {
-      Ok(_) => self.retrying = false
+      Ok(_) => {
+        self.retries = 0
+        if self.overflowed > 0 {
+          let ov = self.overflowed
+          self.overflowed = 0
+          self.warn_dropped("trace buffer full", ov)
+        }
+      }
       Err(message) => {
-        if !self.retrying && !message.contains("answered 4") {
+        let status = trace_http_status(message)
+        if !trace_is_permanent_refusal(status) && self.retries < TRACE_MAX_RETRIES {
           let kept : Array[base_codec::Json] = []
+          let mut extra_dropped = 0
           for b in batch {
-            if kept.length() < TRACE_MAX_BUFFER { kept.push(b) }
+            if kept.length() < TRACE_MAX_BUFFER { kept.push(b) } else { extra_dropped += 1 }
           }
           for r in self.spans {
-            if kept.length() < TRACE_MAX_BUFFER { kept.push(r) }
+            if kept.length() < TRACE_MAX_BUFFER { kept.push(r) } else { extra_dropped += 1 }
           }
+          if extra_dropped > 0 { self.overflowed = self.overflowed + extra_dropped }
           self.spans.clear()
           for k in kept { self.spans.push(k) }
-          self.retrying = true
+          next_delay_ns = trace_retry_delay_ns(self.retries, status)
+          self.retries = self.retries + 1
           break
         }
-        self.retrying = false
-        let now = (self.mono_ns)()
-        let should_warn = match self.dropped_at_ns {
-          None => true
-          Some(prev) => now - prev >= TRACE_DROP_WARN_NS
-        }
-        if should_warn {
-          self.dropped_at_ns = Some(now)
-          (self.on_drop)(TraceDropLog::{ error: message, count: batch.length() })
-        }
+        self.retries = 0
+        let total_dropped = batch.length() + self.overflowed
+        self.overflowed = 0
+        self.warn_dropped(message, total_dropped)
         break
       }
     }
   }
-  if self.spans.length() > 0 {
-    self.arm()
+  if self.spans.length() > 0 && !self.closed {
+    self.arm_after(next_delay_ns)
   }
 }
 
@@ -453,8 +524,8 @@ fn post_cloud_traces_with(
   now_ms : Int64,
   send : (String, String, String) -> Result[Int, String],
 ) -> Result[Unit, String] {
-  let cloud_raw = match station_sys::read_file_strict(data + "/mesh/cloud.json") {
-    Ok(b) => b.to_string()
+  let cloud_raw = match host_native::cloud_snapshot(data) {
+    Ok(b) => b.raw
     Err(_) => return Ok(())
   }
   let cloud_doc = match base_codec::json_parse(cloud_raw) {
@@ -540,14 +611,46 @@ pub fn post_cloud_traces_json(data : String, spans_json : String, version : Stri
   })
 }
 
-/// Records an internal span payload emitted by `--sessions` (`told("trace", [payload])`), omitting null attributes.
-fn record_trace_payload(traces : Option[Traces], payload : base_codec::Json) -> Unit {
+// Read only fixed, typed counters. Never stringify payload values or copy arbitrary keys.
+fn sync_trace_attrs(fields : base_codec::Json, failed : Bool) -> Array[(String, TraceAttr)] {
+  let attrs : Array[(String, TraceAttr)] = []
+  let keys = ["stillfail.sync.put.bytes_count", "stillfail.sync.put.inline_count"]
+  for phase in ["begin", "manifest", "base", "put", "commit", "abort"] {
+    keys.push("stillfail.sync." + phase + ".count")
+    keys.push("stillfail.sync." + phase + ".max_ms")
+  }
+  for key in keys {
+    match base_codec::json_get(fields, key) {
+      Some(Num(n, _)) if n >= 0.0 && n <= 9007199254740991.0 && n.to_int64().to_double() == n => {
+        attrs.push((key, IntAttr(n.to_int64())))
+      }
+      _ => ()
+    }
+  }
+  if failed {
+    let phases = ["begin", "manifest", "base", "put", "commit", "local", "unknown"]
+    let errors = ["connection_timeout", "peer_timeout", "ambiguous_timeout", "timeout", "other"]
+    match base_codec::json_get(fields, "stillfail.sync.failure_stage") {
+      Some(Str(s)) if phases.contains(s) => attrs.push(("stillfail.sync.failure_stage", StrAttr(s)))
+      _ => ()
+    }
+    match base_codec::json_get(fields, "stillfail.sync.error") {
+      Some(Str(s)) if errors.contains(s) => attrs.push(("stillfail.sync.error", StrAttr(s)))
+      _ => ()
+    }
+  }
+  attrs
+}
+
+/// #remote's terminal tasks and directory syncs have separate attribute and sampling policies.
+pub fn record_trace_payload(traces : Option[Traces], payload : base_codec::Json) -> Unit {
   let tr = match traces {
-    Some(t) if t.enabled => t
+    Some(t) if t.enabled && !t.closed => t
     _ => return
   }
-  let name = match base_codec::json_get(payload, "name") {
-    Some(Str(s)) if s != "" => s
+  let sync = match base_codec::json_get(payload, "name") {
+    Some(Str("station.task")) => false
+    Some(Str("station.task.sync")) => true
     _ => return
   }
   let start_ms = match base_codec::json_get(payload, "startMs") {
@@ -559,34 +662,34 @@ fn record_trace_payload(traces : Option[Traces], payload : base_codec::Json) -> 
     _ => start_ms
   }
   let end_ms = if raw_end_ms < start_ms { start_ms } else { raw_end_ms }
+  let failed = base_codec::json_get(payload, "failed") is Some(Bool(true))
+  if sync {
+    let fields = base_codec::json_get(payload, "attributes").unwrap_or(base_codec::json_null())
+    tr.record_internal(start_ms * 1000000L, end_ms * 1000000L, "station.task.sync", sync_trace_attrs(fields, failed), failed)
+    return
+  }
   let attrs : Array[(String, TraceAttr)] = []
   match base_codec::json_get(payload, "attributes") {
-    Some(Obj(fs)) => {
-      for kv in fs {
-        match kv.1 {
-          Null => ()
-          Bool(b) => attrs.push((kv.0, BoolAttr(b)))
-          Str(s) => attrs.push((kv.0, StrAttr(s)))
-          Num(n, raw) => {
-            if raw.contains(".") || raw.contains("e") || raw.contains("E") {
-              attrs.push((kv.0, DoubleAttr(n)))
-            } else {
-              attrs.push((kv.0, IntAttr(n.to_int64())))
-            }
-          }
-          other => attrs.push((kv.0, StrAttr(base_codec::json_stringify(other))))
+    Some(fields) => {
+      for key in ["stillfail.task.small", "stillfail.task.screen", "stillfail.task.sync"] {
+        match base_codec::json_get(fields, key) {
+          Some(Bool(b)) => attrs.push((key, BoolAttr(b)))
+          _ => ()
         }
       }
+      match base_codec::json_get(fields, "stillfail.task.exit_code") {
+        Some(Num(n, _)) if n.is_finite() => attrs.push(("stillfail.task.exit_code", IntAttr(n.to_int64())))
+        _ => ()
+      }
     }
-    _ => ()
+    None => ()
   }
-  let failed = base_codec::json_get(payload, "failed") is Some(Bool(true))
   let always_keep = base_codec::json_get(payload, "alwaysKeep") is Some(Bool(true))
   let slow_ms = match base_codec::json_get(payload, "slowMs") {
     Some(Num(n, _)) if n.is_finite() => n.to_int()
     _ => -1
   }
-  tr.record_internal(start_ms * 1000000L, end_ms * 1000000L, name, attrs, failed, always_keep=always_keep, slow_ms=slow_ms)
+  tr.record_internal(start_ms * 1000000L, end_ms * 1000000L, "station.task", attrs, failed, always_keep=always_keep, slow_ms=slow_ms)
 }
 
 /// Records an `mcp.tool` span from explicit timing metadata (used for map-less async observer completions).

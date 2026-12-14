@@ -20,6 +20,12 @@ pub let SLACK_SAID_AT_DDL : String = "CREATE INDEX IF NOT EXISTS slack_said_at O
 /// missing or `""` starts from the first `(station, session)`, JSON `[station, session]` resumes, `"done"` finishes.
 pub let SLACK_SAID_BOT_BACKFILL_KEY : String = "slack_said_bot_backfill"
 pub let SLACK_SAID_BOT_BACKFILL_DONE : String = "done"
+/// Durable resumable cursors in `meta` for `slack.fill`, `slack.who`, and `slack.identity` (E3 ②③); absent when done.
+pub let SLACK_FILL_KEY : String = "slack_fill"
+pub let SLACK_WHO_FILL_KEY : String = "slack_who_fill"
+pub let SLACK_IDENTITY_FILL_KEY : String = "slack_identity_fill"
+pub let SLACK_SAID_USER_DDL : String = "CREATE INDEX IF NOT EXISTS slack_said_user ON slack_said (station, user)"
+pub let SLACK_WHO_TABLE_DDL : String = "CREATE TABLE IF NOT EXISTS slack_who (\n    station TEXT NOT NULL, user TEXT NOT NULL, first INTEGER NOT NULL, who TEXT NOT NULL, at INTEGER NOT NULL,\n    PRIMARY KEY (station, user)\n  ) WITHOUT ROWID"
 
 /// `ensureSlackWho`'s table and the index finding a person's rows in `slack_said`, as written.
 pub let SLACK_WHO_DDL : String = "CREATE TABLE IF NOT EXISTS slack_who (\n    station TEXT NOT NULL, user TEXT NOT NULL, first INTEGER NOT NULL, who TEXT NOT NULL, at INTEGER NOT NULL,\n    PRIMARY KEY (station, user)\n  ) WITHOUT ROWID; CREATE INDEX IF NOT EXISTS slack_said_user ON slack_said (station, user)"
@@ -103,10 +109,26 @@ pub fn slack_id(user : String) -> String {
   }
 }
 
-fn ss_has_table(db : sql::Sql, name : String) -> Bool {
+fn ss_probe_table(db : sql::Sql, name : String) -> Option[Bool] {
   match db.all("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", params=[ss_str(name)]) {
-    sql::SqlResult::Ok(rows) => rows.length() > 0
-    sql::SqlResult::Err(_) => false
+    sql::SqlResult::Ok(rows) => Some(rows.length() > 0)
+    sql::SqlResult::Err(_) => None
+  }
+}
+
+// `"slack_said"` and `"slack_who"` may be cached as `false` in `db.verified_tables`;
+// callers must read `.get(...)` rather than `.contains(...)`.
+fn ss_has_table(db : sql::Sql, name : String) -> Bool {
+  match db.verified_tables.get(name) {
+    Some(v) => return v
+    None => ()
+  }
+  match ss_probe_table(db, name) {
+    Some(exists) => {
+      db.verified_tables.set(name, exists)
+      exists
+    }
+    None => false
   }
 }
 
@@ -197,8 +219,18 @@ fn ss_mark_bot_backfill_done(b : sql::Burst, has_meta : Bool) -> sql::SqlResult[
 /// made (or pre-`refused` upgraded) now, to be filled from the transcripts held. Upgrading a table that lacks `bot`
 /// atomically adds `bot` and records a resumable background backfill cursor in `meta` (returning `false`), so cold open
 /// never scans or parses the full `transcript` table.
-pub fn ensure_slack_said(db : sql::Sql) -> sql::SqlResult[Bool] {
-  let had = has_slack_said(db)
+pub fn ensure_slack_said(db : sql::Sql, defer_non_empty~ : Bool = false) -> sql::SqlResult[Bool] {
+  match ensure_slack_said_inner(db, defer_non_empty) {
+    sql::SqlResult::Ok(v) => {
+      db.verified_tables.set("slack_said", true)
+      sql::SqlResult::Ok(v)
+    }
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+  }
+}
+
+fn ensure_slack_said_inner(db : sql::Sql, defer_non_empty : Bool) -> sql::SqlResult[Bool] {
+  let had = ss_probe_table(db, "slack_said").unwrap_or(false)
   let (has_refused, has_identity, has_bot) = if had { ss_slack_said_cols(db) } else { (false, false, false) }
   if had && has_refused && has_identity && has_bot {
     ss_ensure_at_index(db)
@@ -239,9 +271,26 @@ pub fn ensure_slack_said(db : sql::Sql) -> sql::SqlResult[Bool] {
           sql::SqlResult::Ok(_) => ()
         }
       }
-      b.exec(
-        "UPDATE slack_said SET agent_identity = (SELECT CASE WHEN json_valid(t.json) THEN CASE WHEN json_type(t.json, '$.agentIdentity') = 'object' THEN json_extract(t.json, '$.agentIdentity') END END FROM transcript AS t WHERE t.station = slack_said.station AND t.session = slack_said.session AND t.i = slack_said.i) WHERE rowid > 0 AND out = 1 AND agent_identity IS NULL"
-      )
+      if !defer_non_empty {
+        b.exec(
+          "UPDATE slack_said SET agent_identity = (SELECT CASE WHEN json_valid(t.json) THEN CASE WHEN json_type(t.json, '$.agentIdentity') = 'object' THEN json_extract(t.json, '$.agentIdentity') END END FROM transcript AS t WHERE t.station = slack_said.station AND t.session = slack_said.session AND t.i = slack_said.i) WHERE rowid > 0 AND out = 1 AND agent_identity IS NULL"
+        )
+      } else if has_meta {
+        let non_empty = match b.all("SELECT 1 FROM slack_said WHERE station >= '' LIMIT 1") {
+          sql::SqlResult::Ok(rows) => rows.length() > 0
+          _ => false
+        }
+        if non_empty {
+          match b.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", params=[ss_str(SLACK_IDENTITY_FILL_KEY)]) {
+            sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+          }
+        } else {
+          sql::SqlResult::Ok(())
+        }
+      } else {
+        sql::SqlResult::Ok(())
+      }
     }) {
       sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
       sql::SqlResult::Ok(_) => {
@@ -280,27 +329,81 @@ pub fn ensure_slack_said(db : sql::Sql) -> sql::SqlResult[Bool] {
 }
 
 /// `ensureSlackWho`: made where missing (with `slack_said_user`); whether it was made now, to be filled of `slack_said`.
-pub fn ensure_slack_who(db : sql::Sql) -> sql::SqlResult[Bool] {
-  let had = has_slack_who(db)
-  if had && ss_has_index(db, "slack_said_user") {
+pub fn ensure_slack_who(db : sql::Sql, defer_non_empty~ : Bool = false) -> sql::SqlResult[Bool] {
+  let had = ss_probe_table(db, "slack_who").unwrap_or(false)
+  let has_idx = ss_has_index(db, "slack_said_user")
+  if had && has_idx {
+    db.verified_tables.set("slack_who", true)
     return sql::SqlResult::Ok(false)
   }
-  match db.exec(SLACK_WHO_DDL) {
-    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(!had)
+  if !had {
+    match db.exec(SLACK_WHO_TABLE_DDL) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
   }
+  if !has_idx {
+    let non_empty = defer_non_empty && (match db.all("SELECT 1 FROM slack_said WHERE station >= '' LIMIT 1") {
+      sql::SqlResult::Ok(rows) => rows.length() > 0
+      _ => false
+    })
+    if !non_empty {
+      match db.exec(SLACK_SAID_USER_DDL) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => ()
+      }
+    }
+  }
+  db.verified_tables.set("slack_who", true)
+  sql::SqlResult::Ok(!had)
 }
 
 /// `SlackSaidStore.open`: the tables made where missing, then filled where made now (`slack_said` of the transcripts
-/// held, read by `read`; `slack_who` of `slack_said`). A table there is no room to make leaves what it keeps unshown.
-pub fn open_slack(db : sql::Sql, read : Option[(Int, base_codec::Json) -> SlackRead]) -> SlackTables {
-  let said = match ensure_slack_said(db) {
+/// held, read by `read`; `slack_who` of `slack_said`). With `defer_non_empty=true` (cold open), queues `slack.fill`
+/// and `slack.who` via `meta` instead of scanning `transcript` / `slack_said` before first views.
+pub fn open_slack(db : sql::Sql, read : Option[(Int, base_codec::Json) -> SlackRead], defer_non_empty~ : Bool = false) -> SlackTables {
+  let said = match ensure_slack_said(db, defer_non_empty=defer_non_empty) {
     sql::SqlResult::Ok(v) => v
-    sql::SqlResult::Err(_) => return SlackTables::{ said: false, who: false }
+    sql::SqlResult::Err(_) => {
+      db.verified_tables.set("slack_said", false)
+      db.verified_tables.set("slack_who", false)
+      return SlackTables::{ said: false, who: false }
+    }
   }
-  let (who_made, who) = match ensure_slack_who(db) {
+  let (who_made, who) = match ensure_slack_who(db, defer_non_empty=defer_non_empty) {
     sql::SqlResult::Ok(v) => (true, v)
-    sql::SqlResult::Err(_) => (false, false)
+    sql::SqlResult::Err(_) => {
+      db.verified_tables.set("slack_who", false)
+      (false, false)
+    }
+  }
+  if defer_non_empty {
+    let mut fill_said = false
+    if said {
+      let t_non_empty = match db.all("SELECT 1 FROM transcript WHERE station >= '' LIMIT 1") {
+        sql::SqlResult::Ok(rows) => rows.length() > 0
+        _ => false
+      }
+      if t_non_empty {
+        let _ = db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", params=[ss_str(SLACK_FILL_KEY)])
+        fill_said = true
+      } else if ss_has_meta(db) {
+        let _ = db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY), ss_str(SLACK_SAID_BOT_BACKFILL_DONE)])
+      }
+    }
+    if who_made && (said || who) {
+      let s_non_empty = fill_said || (match db.all("SELECT 1 FROM slack_said WHERE station >= '' LIMIT 1") {
+        sql::SqlResult::Ok(rows) => rows.length() > 0
+        _ => false
+      }) || (said && !who && (match db.all("SELECT 1 FROM slack_who WHERE station >= '' LIMIT 1") {
+        sql::SqlResult::Ok(rows) => rows.length() > 0
+        _ => false
+      }))
+      if s_non_empty {
+        let _ = db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", params=[ss_str(SLACK_WHO_FILL_KEY)])
+      }
+    }
+    return SlackTables::{ said: true, who: who_made }
   }
   if said {
     match read {
@@ -316,20 +419,254 @@ pub fn open_slack(db : sql::Sql, read : Option[(Int, base_codec::Json) -> SlackR
   SlackTables::{ said: true, who: who_made }
 }
 
+fn parse_slack_t_cursor(raw : String) -> Option[(String, String, Int)] {
+  if !raw.starts_with("[") { return None }
+  match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Arr(items)) if items.length() == 3 =>
+    match (items[0], items[1], items[2]) {
+      (base_codec::Json::Str(st), base_codec::Json::Str(sess), base_codec::Json::Num(i, _)) => Some((st, sess, i.to_int()))
+      _ => None
+    }
+    _ => None
+  }
+}
+
+fn parse_slack_s_cursor(raw : String) -> Option[(String, String, Int, Int)] {
+  if !raw.starts_with("[") { return None }
+  match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Arr(items)) if items.length() == 4 =>
+    match (items[0], items[1], items[2], items[3]) {
+      (base_codec::Json::Str(st), base_codec::Json::Str(sess), base_codec::Json::Num(i, _), base_codec::Json::Num(k, _)) => Some((st, sess, i.to_int(), k.to_int()))
+      _ => None
+    }
+    _ => None
+  }
+}
+
+/// One paginated step of `slack.fill` (E3 ②, 1:1 with `slack-said.ts` `fillSaidStep`).
+pub fn slack_fill_step_in(db : sql::Sql, limit : Int, read : (Int, base_codec::Json) -> SlackRead) -> sql::SqlResult[(Bool, Array[(String, String)])] {
+  if !has_slack_said(db) { return sql::SqlResult::Ok((false, [])) }
+  let n = if limit < 1 { 1 } else { limit }
+  let raw = match db.all("SELECT value FROM meta WHERE key = ? LIMIT 1", params=[ss_str(SLACK_FILL_KEY)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_text(rows[0], 0)
+    sql::SqlResult::Ok(_) => return sql::SqlResult::Ok((false, []))
+  }
+  let cursor = if raw == "1" { None } else { parse_slack_t_cursor(raw) }
+  let page = match cursor {
+    None =>
+    match db.all("SELECT station, session, i, json FROM transcript WHERE station >= '' ORDER BY station, session, i LIMIT ?", params=[base_codec::json_int(n)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows
+    }
+    Some((cs, csess, ci)) =>
+    match db.all("SELECT station, session, i, json FROM transcript WHERE (station, session, i) > (?, ?, ?) ORDER BY station, session, i LIMIT ?", params=[ss_str(cs), ss_str(csess), base_codec::json_int(ci), base_codec::json_int(n)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows
+    }
+  }
+  let b = sql::Burst::in_step(db)
+  if page.length() == 0 {
+    let _ = b.run("DELETE FROM meta WHERE key = ?", params=[ss_str(SLACK_FILL_KEY)])
+    let _ = ss_mark_bot_backfill_done(b, ss_has_meta(db))
+    return sql::SqlResult::Ok((false, []))
+  }
+  let changed : Array[(String, String)] = []
+  let mut cur_st = sql::col_text(page[0], 0)
+  let mut cur_sess = sql::col_text(page[0], 1)
+  let mut batch : Array[(Int, SlackRead)] = []
+  let flush_batch = fn(st : String, sess : String, items : Array[(Int, SlackRead)]) -> sql::SqlResult[Unit] {
+    if items.length() == 0 { return sql::SqlResult::Ok(()) }
+    match read_slack_said(b, st, sess, items, false) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(c) => {
+        if c { changed.push((st, sess)) }
+        sql::SqlResult::Ok(())
+      }
+    }
+  }
+  for r in page {
+    let st = sql::col_text(r, 0)
+    let sess = sql::col_text(r, 1)
+    if st != cur_st || sess != cur_sess {
+      match flush_batch(cur_st, cur_sess, batch) {
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+        _ => ()
+      }
+      cur_st = st
+      cur_sess = sess
+      batch = []
+    }
+    let idx = sql::col_int(r, 2)
+    let v = match base_codec::json_parse(sql::col_text(r, 3)) {
+      base_codec::JsonParseResult::Ok(j) => j
+      base_codec::JsonParseResult::Err(_) => base_codec::Json::Null
+    }
+    batch.push((idx, read(idx, v)))
+  }
+  match flush_batch(cur_st, cur_sess, batch) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  if page.length() < n {
+    match b.run("DELETE FROM meta WHERE key = ?", params=[ss_str(SLACK_FILL_KEY)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    let _ = ss_mark_bot_backfill_done(b, ss_has_meta(db))
+    return sql::SqlResult::Ok((false, changed))
+  }
+  let last = page[page.length() - 1]
+  let cur_json = base_codec::json_stringify(base_codec::json_arr([ss_str(sql::col_text(last, 0)), ss_str(sql::col_text(last, 1)), base_codec::json_int(sql::col_int(last, 2))]))
+  match b.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_FILL_KEY), ss_str(cur_json)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  sql::SqlResult::Ok((true, changed))
+}
+
+/// One paginated step of `slack.who` (E3 ②, 1:1 with `slack-said.ts` `fillWhoStep`).
+pub fn slack_who_fill_step_in(db : sql::Sql, limit : Int) -> sql::SqlResult[Bool] {
+  if !has_slack_who(db) { return sql::SqlResult::Ok(false) }
+  let n = if limit < 1 { 1 } else { limit }
+  let raw = match db.all("SELECT value FROM meta WHERE key = ? LIMIT 1", params=[ss_str(SLACK_WHO_FILL_KEY)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_text(rows[0], 0)
+    sql::SqlResult::Ok(_) => return sql::SqlResult::Ok(false)
+  }
+  let cursor = if raw == "1" { None } else { parse_slack_s_cursor(raw) }
+  if raw == "1" {
+    match db.run("DELETE FROM slack_who", params=[]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+  }
+  let page = match cursor {
+    None =>
+    match db.all("SELECT station, session, i, k, out, user, who, at FROM slack_said WHERE station >= '' ORDER BY station, session, i, k LIMIT ?", params=[base_codec::json_int(n)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows
+    }
+    Some((cs, csess, ci, ck)) =>
+    match db.all("SELECT station, session, i, k, out, user, who, at FROM slack_said WHERE (station, session, i, k) > (?, ?, ?, ?) ORDER BY station, session, i, k LIMIT ?", params=[ss_str(cs), ss_str(csess), base_codec::json_int(ci), base_codec::json_int(ck), base_codec::json_int(n)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows
+    }
+  }
+  if page.length() == 0 {
+    match db.run("DELETE FROM meta WHERE key = ?", params=[ss_str(SLACK_WHO_FILL_KEY)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    return sql::SqlResult::Ok(false)
+  }
+  for r in page {
+    if sql::col_int(r, 4) != 0 { continue }
+    let user_raw = match r[5] { base_codec::Json::Str(u) => u; _ => continue }
+    let who = match r[6] { base_codec::Json::Str(w) if w != "" => w; _ => continue }
+    let st = sql::col_text(r, 0)
+    let user = slack_id(user_raw)
+    let at = r[7]
+    match db.run(
+      "INSERT INTO slack_who (station, user, first, who, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (station, user) DO UPDATE SET first = min(slack_who.first, excluded.first), who = CASE WHEN excluded.at >= slack_who.at THEN excluded.who ELSE slack_who.who END, at = max(slack_who.at, excluded.at)",
+      params=[ss_str(st), ss_str(user), at, ss_str(who), at],
+    ) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+  }
+  if page.length() < n {
+    match db.run("DELETE FROM meta WHERE key = ?", params=[ss_str(SLACK_WHO_FILL_KEY)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    return sql::SqlResult::Ok(false)
+  }
+  let last = page[page.length() - 1]
+  let cur_json = base_codec::json_stringify(base_codec::json_arr([ss_str(sql::col_text(last, 0)), ss_str(sql::col_text(last, 1)), base_codec::json_int(sql::col_int(last, 2)), base_codec::json_int(sql::col_int(last, 3))]))
+  match db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_WHO_FILL_KEY), ss_str(cur_json)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  sql::SqlResult::Ok(true)
+}
+
+/// One paginated step of `slack.identity` (E3 ③, 1:1 with `schema.ts` `slackIdentityFillStep`).
+pub fn slack_identity_fill_step_in(db : sql::Sql, limit : Int) -> sql::SqlResult[Bool] {
+  if !has_slack_said(db) { return sql::SqlResult::Ok(false) }
+  let n = if limit < 1 { 1 } else { limit }
+  let raw = match db.all("SELECT value FROM meta WHERE key = ? LIMIT 1", params=[ss_str(SLACK_IDENTITY_FILL_KEY)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_text(rows[0], 0)
+    sql::SqlResult::Ok(_) => return sql::SqlResult::Ok(false)
+  }
+  let cursor = if raw == "1" { None } else { parse_slack_s_cursor(raw) }
+  let page = match cursor {
+    None =>
+    match db.all("SELECT station, session, i, k FROM slack_said WHERE station >= '' ORDER BY station, session, i, k LIMIT ?", params=[base_codec::json_int(n)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows
+    }
+    Some((cs, csess, ci, ck)) =>
+    match db.all("SELECT station, session, i, k FROM slack_said WHERE (station, session, i, k) > (?, ?, ?, ?) ORDER BY station, session, i, k LIMIT ?", params=[ss_str(cs), ss_str(csess), base_codec::json_int(ci), base_codec::json_int(ck), base_codec::json_int(n)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => rows
+    }
+  }
+  if page.length() == 0 {
+    match db.run("DELETE FROM meta WHERE key = ?", params=[ss_str(SLACK_IDENTITY_FILL_KEY)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    return sql::SqlResult::Ok(false)
+  }
+  let last = page[page.length() - 1]
+  let es = sql::col_text(last, 0)
+  let esess = sql::col_text(last, 1)
+  let ei = sql::col_int(last, 2)
+  let ek = sql::col_int(last, 3)
+  let expr = "(SELECT CASE WHEN json_valid(t.json) THEN CASE WHEN json_type(t.json, '$.agentIdentity') = 'object' THEN json_extract(t.json, '$.agentIdentity') END END FROM transcript AS t WHERE t.station = slack_said.station AND t.session = slack_said.session AND t.i = slack_said.i)"
+  match cursor {
+    None =>
+    match db.run("UPDATE slack_said SET agent_identity = " + expr + " WHERE (station, session, i, k) <= (?, ?, ?, ?) AND out = 1 AND agent_identity IS NULL", params=[ss_str(es), ss_str(esess), base_codec::json_int(ei), base_codec::json_int(ek)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    Some((cs, csess, ci, ck)) =>
+    match db.run("UPDATE slack_said SET agent_identity = " + expr + " WHERE (station, session, i, k) > (?, ?, ?, ?) AND (station, session, i, k) <= (?, ?, ?, ?) AND out = 1 AND agent_identity IS NULL", params=[ss_str(cs), ss_str(csess), base_codec::json_int(ci), base_codec::json_int(ck), ss_str(es), ss_str(esess), base_codec::json_int(ei), base_codec::json_int(ek)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+  }
+  if page.length() < n {
+    match db.run("DELETE FROM meta WHERE key = ?", params=[ss_str(SLACK_IDENTITY_FILL_KEY)]) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      _ => ()
+    }
+    return sql::SqlResult::Ok(false)
+  }
+  let cur_json = base_codec::json_stringify(base_codec::json_arr([ss_str(es), ss_str(esess), base_codec::json_int(ei), base_codec::json_int(ek)]))
+  match db.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_IDENTITY_FILL_KEY), ss_str(cur_json)]) {
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+    _ => ()
+  }
+  sql::SqlResult::Ok(true)
+}
+
 /// Processes one `(station, session)` of the resumable background `slack_said` `bot`/`group`/`comma` backfill
 /// tracked by `meta['slack_said_bot_backfill']`. Returns `Some((station, session, changed))` while more sessions may
 /// remain, or `None` once finished (deleting the marker) or when no backfill is pending.
-pub fn slack_said_backfill_step(db : sql::Sql, read : (Int, base_codec::Json) -> SlackRead) -> Option[(String, String, Bool)] {
+pub fn slack_said_backfill_part(db : sql::Sql, read : (Int, base_codec::Json) -> SlackRead) -> sql::SqlResult[Option[(String, String, Bool)]] {
   if !has_slack_said(db) || !ss_has_meta(db) {
-    return None
+    return sql::SqlResult::Ok(None)
   }
   let raw_cursor = match db.all("SELECT value FROM meta WHERE key = ? LIMIT 1", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY)]) {
     sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_text(rows[0], 0)
     sql::SqlResult::Ok(_) => ""
-    sql::SqlResult::Err(_) => return None
+    sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
   }
   if raw_cursor == SLACK_SAID_BOT_BACKFILL_DONE {
-    return None
+    return sql::SqlResult::Ok(None)
   }
   let next_row : Option[Array[base_codec::Json]] = if raw_cursor == "" {
     match db.all("SELECT station, session FROM transcript WHERE station >= '' ORDER BY station, session LIMIT 1") {
@@ -362,51 +699,54 @@ pub fn slack_said_backfill_step(db : sql::Sql, read : (Int, base_codec::Json) ->
       }
     }
   }
+  // (in a step of the caller's own: its writes in that step's transaction)
+  let b = sql::Burst::in_step(db)
   match next_row {
-    None => {
-      let b = sql::Burst::new(db)
-      let _ = b.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
-        ss_mark_bot_backfill_done(b, true)
-      })
-      None
+    None =>
+    match ss_mark_bot_backfill_done(b, true) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(None)
     }
     Some(r) => {
       let st = sql::col_text(r, 0)
       let key = sql::col_text(r, 1)
       let keep_who = has_slack_who(db)
-      let b = sql::Burst::new(db)
       let cursor_json = base_codec::json_stringify(base_codec::json_arr([ss_str(st), ss_str(key)]))
-      match b.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
-        let rows = match b.all("SELECT i, json FROM transcript WHERE station = ? AND session = ? AND instr(json, '<message ') > 0 AND json_valid(json) AND json_extract(json, '$.kind') = 'user' ORDER BY i", params=[ss_str(st), ss_str(key)]) {
-          sql::SqlResult::Ok(rows) => rows
+      let rows = match b.all("SELECT i, json FROM transcript WHERE station = ? AND session = ? AND instr(json, '<message ') > 0 AND json_valid(json) AND json_extract(json, '$.kind') = 'user' ORDER BY i", params=[ss_str(st), ss_str(key)]) {
+        sql::SqlResult::Ok(rows) => rows
+        sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      }
+      let changed = if rows.length() > 0 {
+        let items : Array[(Int, SlackRead)] = []
+        for row in rows {
+          let v = match base_codec::json_parse(sql::col_text(row, 1)) {
+            base_codec::JsonParseResult::Ok(j) => j
+            base_codec::JsonParseResult::Err(_) => base_codec::Json::Null
+          }
+          let n = sql::col_int(row, 0)
+          items.push((n, read(n, v)))
+        }
+        match read_slack_said(b, st, key, items, keep_who) {
+          sql::SqlResult::Ok(c) => c
           sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
         }
-        let changed = if rows.length() > 0 {
-          let items : Array[(Int, SlackRead)] = []
-          for row in rows {
-            let v = match base_codec::json_parse(sql::col_text(row, 1)) {
-              base_codec::JsonParseResult::Ok(j) => j
-              base_codec::JsonParseResult::Err(_) => base_codec::Json::Null
-            }
-            let n = sql::col_int(row, 0)
-            items.push((n, read(n, v)))
-          }
-          match read_slack_said(b, st, key, items, keep_who) {
-            sql::SqlResult::Ok(c) => c
-            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-          }
-        } else {
-          false
-        }
-        match b.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY), ss_str(cursor_json)]) {
-          sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
-          sql::SqlResult::Ok(_) => sql::SqlResult::Ok(changed)
-        }
-      }) {
-        sql::SqlResult::Ok(changed) => Some((st, key, changed))
-        sql::SqlResult::Err(_) => None
+      } else {
+        false
+      }
+      match b.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY), ss_str(cursor_json)]) {
+        sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+        sql::SqlResult::Ok(_) => sql::SqlResult::Ok(Some((st, key, changed)))
       }
     }
+  }
+}
+
+/// `slack_said_backfill_part` in a transaction of its own (what a test or the parity driver steps by hand): the
+/// session processed, none once done or where it could not be written.
+pub fn slack_said_backfill_step(db : sql::Sql, read : (Int, base_codec::Json) -> SlackRead) -> Option[(String, String, Bool)] {
+  match maint_within(db, None, fn(d : sql::Sql) -> sql::SqlResult[Option[(String, String, Bool)]] { slack_said_backfill_part(d, read) }) {
+    sql::Within::Done(v) => v
+    _ => None
   }
 }
 
@@ -790,41 +1130,84 @@ pub fn slack_said_range(
   max_at : Option[Double],
 ) -> sql::SqlResult[Array[SlackSaid]] {
   let out : Array[SlackSaid] = []
-  let mut suffix = " FROM slack_said WHERE station = ? AND session = ?"
+  let mut where_main = ""
   let params : Array[base_codec::Json] = [ss_str(st), ss_str(session)]
   let mut filtered = false
+  let mut need_neg_tail = false
+  let mut need_high_tail = false
   match min_at {
     Some(lo) => {
-      suffix = suffix + " AND at >= ?"
+      where_main = where_main + " AND at >= ?"
       params.push(ss_at(lo))
       filtered = true
+      if lo > 0.0 {
+        need_neg_tail = true
+      }
     }
     None => ()
   }
   match max_at {
     Some(hi) => {
-      suffix = suffix + " AND at < ?"
+      where_main = where_main + " AND at < ?"
       params.push(ss_at(hi))
       filtered = true
+      if hi < 10000000000000.0 {
+        need_high_tail = true
+      }
     }
     None => ()
   }
   match own {
     Some(o) => {
-      suffix = suffix + " AND dest != ?"
+      where_main = where_main + " AND dest != ?"
       params.push(ss_str(o))
       filtered = true
     }
     None => ()
   }
-  if !filtered {
-    suffix = suffix + " ORDER BY i, k"
+  let build_query = fn(base : String) -> String {
+    let mut q = base + where_main
+    if need_neg_tail {
+      q = q + " UNION ALL " + base + " AND at < 0"
+      if own is Some(_) {
+        q = q + " AND dest != ?"
+      }
+    }
+    if need_high_tail {
+      q = q + " UNION ALL " + base + " AND at >= ?"
+      if own is Some(_) {
+        q = q + " AND dest != ?"
+      }
+    }
+    if !filtered {
+      q = q + " ORDER BY i, k"
+    }
+    q
   }
-  let (rows, has_bot) = match db.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity, bot" + suffix, params=params) {
+  if need_neg_tail {
+    params.push(ss_str(st))
+    params.push(ss_str(session))
+    match own {
+      Some(o) => params.push(ss_str(o))
+      None => ()
+    }
+  }
+  if need_high_tail {
+    params.push(ss_str(st))
+    params.push(ss_str(session))
+    params.push(ss_at(10000000000000.0))
+    match own {
+      Some(o) => params.push(ss_str(o))
+      None => ()
+    }
+  }
+  let with_bot = "SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity, bot FROM slack_said WHERE station = ? AND session = ?"
+  let without_bot = "SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity FROM slack_said WHERE station = ? AND session = ?"
+  let (rows, has_bot) = match db.all(build_query(with_bot), params=params) {
     sql::SqlResult::Ok(rows) => (rows, true)
     sql::SqlResult::Err(e) =>
     if e.message.contains("no such column") {
-      match db.all("SELECT i, k, out, call, user, who, at, dest, text, failed, refused, agent_identity" + suffix, params=params) {
+      match db.all(build_query(without_bot), params=params) {
         sql::SqlResult::Ok(rows) => (rows, false)
         sql::SqlResult::Err(e2) => return sql::SqlResult::Err(e2)
       }
@@ -990,4 +1373,15 @@ pub fn forget_station_slack(b : sql::Burst, st : String, who_made : Bool) -> sql
     }
   }
   sql::SqlResult::Ok(sessions)
+}
+
+/// Whether the `slack_said` `bot` backfill is left to do (`meta`'s cursor not `done`): `slack.bot` registered at open.
+pub fn slack_said_backfill_pending(db : sql::Sql) -> Bool {
+  if !has_slack_said(db) || !ss_has_meta(db) {
+    return false
+  }
+  match db.all("SELECT value FROM meta WHERE key = ? LIMIT 1", params=[ss_str(SLACK_SAID_BOT_BACKFILL_KEY)]) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => sql::col_text(rows[0], 0) != SLACK_SAID_BOT_BACKFILL_DONE
+    _ => false
+  }
 }

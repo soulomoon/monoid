@@ -3,7 +3,7 @@
 // src/store/chat-share-index.ts's.
 import type { DatabaseSync } from "node:sqlite";
 import { type Json } from "../../../src/store/rows.ts";
-import { VERSION, presence, dirty, conflicts, SHARE_DIRTY, refreshChatShareIndex, shareValues } from "../../../src/store/chat-share-index.ts";
+import { VERSION, presence, dirty, conflicts, SHARE_DIRTY, refreshChatShareIndex, shareValues, effectiveShareUsed } from "../../../src/store/chat-share-index.ts";
 
 export * from "../../../src/store/chat-share-index.ts";
 
@@ -74,7 +74,9 @@ export function chatShareIndexStep(db: DatabaseSync, limit = 64): { done: boolea
           if (values === null) uncertain.run(session);
           else for (let i = 0; i < values.length; i++) {
             const target = values[i]!;
-            add.run(session, i, target.workspace, target.used);
+            const eff = effectiveShareUsed(target);
+            if (eff === null) { remove.run(session); uncertain.run(session); break; }
+            add.run(session, i, target.workspace, eff);
           }
         }
         clear.run(session);

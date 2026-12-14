@@ -275,9 +275,17 @@ export const WAKE_METHODS: ReadonlySet<string> = new Set([
   "session.read", "session.start", "session.configure", "session.archive", "session.close", "session.size",
   "task.prepare", "task.start", "task.stop", "task.clean",
   "vault.run", "vault.capture", "vault.revoke",
-  "share.borrow", "share.lend", "share.quotaReset",
+  "share.borrow", "share.borrowModelPolicy", "share.lend", "share.quotaReset",
   "comma.task", "comma.task_back", "connect.call", "mcp.list", "mcp.call",
 ]);
+
+/// Whether an ask of `request` wakes a sleeping station: a method of `WAKE_METHODS`, or any request its asker marked
+/// `wake` (work asked of that station by name: station_task, station_file, sessions_remote `work_k`), whose first step
+/// may be one that alone would not wake it (a `describe` before `task.prepare`). Pion: station_mesh `hub_ask_wakes`.
+export function askWakes(request: any): boolean {
+  const method = typeof request?.method === "string" ? request.method : "";
+  return WAKE_METHODS.has(method) || request?.wake === true;
+}
 
 /// Requests whose answers or bodies are streams of bytes: never through the hub, whatever they carry.
 export const STREAM_ONLY_METHODS: ReadonlySet<string> = new Set([

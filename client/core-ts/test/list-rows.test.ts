@@ -13,6 +13,7 @@ import { dbName, holds } from "../src/data.ts";
 import { holdLanguage, setCurrent, t as words } from "../src/i18n.ts";
 import type { Topic } from "../src/protocol.ts";
 import type { FakeHost } from "../src/testing.ts";
+import { listCounts } from "../src/db/chat-counts.ts";
 import { CHAT_READS } from "../src/db/chat-reads.ts";
 import { KEPT } from "../src/db/kept.ts";
 import { work, workSince, type Work } from "../src/work.ts";
@@ -31,7 +32,7 @@ const WINDOW = 30;
 
 /// The rows of every station of the workspace made as a list makes them (#listRow) in each language, and their
 /// digest (conform.ts textKey): another whenever a row is made otherwise, when KEPT.listRow.making is to be raised with it.
-const MADE: Record<number, string> = { 1: "1594267.1cilsvl.1jt1vru", 2: "1601311.26vf3x.ccu5lq", 3: "1601171.1d74hgx.1mv6m0q", 4: "1603579.1c7r411.csx3oa", 5: "1608903.18md7hs.y82e3j", 6: "1608847.1hnaefe.1vfmtjn", 7: "1608847.1hnaefe.1vfmtjn" };
+const MADE: Record<number, string> = { 1: "1594267.1cilsvl.1jt1vru", 2: "1601311.26vf3x.ccu5lq", 3: "1601171.1d74hgx.1mv6m0q", 4: "1603579.1c7r411.csx3oa", 5: "1608903.18md7hs.y82e3j", 6: "1608847.1hnaefe.1vfmtjn", 7: "1612303.vqu7xa.jnk443" };
 
 /// Records whose marks the rules of a row's mark (decisions.ts attention) decide, made beside the real-size workspace's
 /// in the digest: unread of a chat someone else started that the viewer takes no part in, an agent asking with no card
@@ -371,6 +372,7 @@ test("a_change_of_one_chat_with_the_list_shown_reads_no_rows_text_but_that_chats
 function statementsOf(host: FakeHost): { kinds: () => Record<string, number>; done: () => void } {
   const sql = sqlOf(host) as J;
   const names = new Map(Object.entries(CHAT_READS).map(([name, read]) => [read.sql, name]));
+  names.set(listCounts(false, false, false), "counts");
   let kinds: Record<string, number> = {};
   const count = (q: string) => {
     const kind = names.get(q) ?? q.replace(/\s+/g, " ").slice(0, 60);
@@ -415,14 +417,14 @@ const CHANGES: Record<string, Record<string, number>> = {
     "COMMIT": 1
   },
   "a new message on a chat outside the window": {
-    "BEGIN IMMEDIATE": 1,
+    "BEGIN IMMEDIATE": 2,
     "SELECT ord, json, unread FROM chat WHERE station = ? AND arc": 1,
     "SELECT id FROM chat_row WHERE station = ?": 1,
     "INSERT INTO chat (station, id, archived, ord, thread, sessio": 1,
-    "INSERT OR REPLACE INTO chat_row (station, id, key, state, wh": 1,
     "INSERT INTO list (station, list, confirmed, rev) VALUES (?, ": 1,
-    "COMMIT": 1,
-    "window": 1
+    "COMMIT": 2,
+    "SELECT k.state, k.whole, k.sent FROM chat_row AS k WHERE k.s": 1,
+    "INSERT OR REPLACE INTO chat_row (station, id, key, state, wh": 1
   }
 };
 
@@ -457,8 +459,10 @@ test("one_chat_changing_with_the_list_shown_runs_the_window_only_where_what_it_r
     await change("a new message on a chat outside the window", UP[1], last, (r) => ({ ...r, lastActiveAt: t.host.nowMs() + 2000, last: { ...r.last, text: "新来的" } }));
     assert.equal(rowsOf(u.value)[at].id, last, "it came in first of those not pinned");
     assert.equal(rowsOf(u.value).length, ids.length, "and the last of the window went");
+    assert.deepEqual(rowsOf(u.value).map((r: J) => r.id), [...ids.slice(0, at), last, ...ids.slice(at, -1)]);
     if (process.env.LIST_ROWS_PRINT) console.log(`const CHANGES: Record<string, Record<string, number>> = ${JSON.stringify(seen, null, 2)};`);
     assert.equal(seen["an agent's state"].window ?? 0, 0, "an agent's state changing ran no window");
+    assert.equal(seen["a new message on a chat outside the window"].window ?? 0, 0, "bringing a chat into the window ran no window query");
     assert.deepEqual(seen, CHANGES);
   } finally {
     counted.done();
@@ -506,10 +510,9 @@ test("rows_an_older_core_put_are_derived_again_at_the_next_open_and_every_read_o
     const every = rowsOf(u.value).map((r: J) => r.id);
     assert.ok(!every.includes(hidden.id) && !every.includes(gone.id));
     const windowed = t.store.value(LIST) as J;
-    // (the list whole, its stations' rows loaded behind its first screen: views.ts #head)
-    t.views.chatsWhole("ws");
-    await t.host.time.pass(100);
-    const whole = t.views.chatsWhole("ws") as J;
+    t.window(LIST, 1000);
+    await t.read(u, 1);
+    const whole = t.store.value(LIST) as J;
     const { days: d1, ...rest1 } = JSON.parse(JSON.stringify(windowed.ok));
     const { days: d2, ...rest2 } = JSON.parse(JSON.stringify(firstOf(whole.ok, WINDOW)));
     assert.deepEqual(rest1, rest2);

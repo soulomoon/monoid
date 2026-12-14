@@ -9,24 +9,24 @@ import type { AccountSessions } from "./account-provider.ts";
 import type { Ask } from "./asks-parse.ts";
 import * as brand from "./brand.ts";
 import { conform } from "./conform.ts";
-import { CoreError } from "./error.ts";
+import { CoreError, HostError } from "./error.ts";
 import { header, type Host } from "./host.ts";
 import { t } from "./i18n.ts";
 import { Beside } from "./protocol.ts";
+import { CLOUD_HOSTS } from "./refLinks.ts";
 import { fromUtf8, hex, isObject, parseJson, sha256, toJsonBytes, utf8 } from "./util.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
 
-/// still.fail / monoid cloud under all its names: the released app's, the test channel's (youdid.wtf, monoid.zone),
-/// and ember's from before the rename. All of them share the same cloud backend, so links under any of them open in-app.
-const CLOUD_HOSTS = ["app.still.fail", "app.youdid.wtf", "ember.3720.org", "app.monoid.build", "app.monoid.zone"];
 const PICTURES = 256;
 /// In-memory byte cap for `#pictures` so decoded image caches stay bounded without thrashing on clear-all.
 const PICTURES_MEM_BYTES = 16 * 1024 * 1024;
 /// A picture that could not be fetched is not asked for again for this long: a Google account's, where Google cannot be
 /// reached, waited 15 s each time it was drawn, about half of a phone's.
 export const PICTURE_RETRY_MS = 10 * 60_000;
+/// Bounded deadline for an explicit interactive `app.update (now: true)` cloud check.
+export const UPDATE_NOW_TIMEOUT_MS = 4_000;
 /// Pictures kept on the device past the app's life, so a face is there before (or without) the network: each under
 /// `picture-<sha256 of its address>` (its kind, a newline, its bytes); `pictures` lists them, the least lately had
 /// first, with what stands in for an address not had yet (an account's picture changed: its last one). An address
@@ -134,7 +134,15 @@ export class Asks {
       if (kept && !now && (kept[3] === null || time <= kept[3])) return newer(kept);
       this.#releases.set(feed, [time, kept?.[1] ?? null, kept?.[2] ?? null, kept?.[3] ?? null]);
       const url = `${this.#host.cloudOrigin()}/releases/${feed}/latest.json`;
-      const response = yield* Effect.result(this.#host.fetch({ method: "GET", url, headers: [["cache-control", "no-cache"]], body: null }));
+      const req = this.#host.fetch({ method: "GET", url, headers: [["cache-control", "no-cache"]], body: null });
+      const response = yield* Effect.result(
+        now
+          ? Effect.flatMap(
+              Effect.timeoutOption(req, UPDATE_NOW_TIMEOUT_MS), // timer: bound interactive app.update check deadline
+              (o) => (o._tag === "Some" ? Effect.succeed(o.value) : Effect.fail(new HostError("timed out"))),
+            )
+          : req,
+      );
       if (response._tag === "Failure") {
         // Not read: asked again the next time it is asked for.
         if (kept) this.#releases.set(feed, kept);
@@ -569,6 +577,8 @@ export function linkTarget(url: string, origin: string): J {
   if (s.length === 6 && s[0] === "w" && s[2] === "s" && s[4] === "chats") return { opens: "chat", workspace: s[1], station: s[3], chat: s[5], ...historyOf(u.query), ...messageOf(u.query) };
   if (s.length === 5 && s[0] === "w" && s[2] === "s" && s[4] === "adb") return { opens: "adbShare", workspace: s[1], station: s[3] };
   if (s.length === 5 && s[0] === "w" && s[2] === "s" && s[4] === "profiles") return { opens: "profiles", workspace: s[1], station: s[3] };
+  // A workspace's 设置 › 安全 (`/w/<workspace>/security`), as the cloud's push of a newcomer waiting to be let in opens it.
+  if (s.length === 3 && s[0] === "w" && s[2] === "security" && s[1] !== "") return { opens: "security", workspace: s[1] };
   // A station's web service on a page of its own (its "open on its own"): the service over the app.
   if (s.length === 6 && s[0] === "w" && s[2] === "s" && s[4] === "services" && s[5] !== "") return { opens: "service", workspace: s[1], station: s[3], service: s[5] };
   // One of a station's screens, as its agents' `screen` tool links it.

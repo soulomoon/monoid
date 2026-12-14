@@ -11,6 +11,15 @@ export class Refused extends Error {}
 /// not there now. A request that went and got no answer in time says nothing of it (it may be slow, or starting).
 export class NoLink extends Error {}
 
+/// A request that may go only on a path of the local network (`LAN_ONLY`) whose connection goes another way (a relay,
+/// or an address the internet routes): not sent, as one no link would carry (mesh/lan.ts).
+export class NotLan extends NoLink {}
+/// Set on a request that may go only direct on the local network (a backup's, replica/copies.ts): the transport asks
+/// its connection's chosen path as its stream opens, and sends nothing (`NotLan`) where that is not one.
+export const LAN_ONLY = Symbol("lan-only");
+/// A final backup may use an open connection, but never start or wait for a dial.
+export const REUSE_ONLY = Symbol("reuse-only");
+
 /// Bytes that follow a request's or an answer's head on its stream (`stillfail/station/2`, mesh/peer.ts): a file as it
 /// is read, at the pace the other end takes it. A request or an answer carries them under this symbol, so they go
 /// along with it through every part that hands it on, and never into its JSON. A request's are read by the part that
@@ -23,6 +32,16 @@ export const CHECK_BYTES = Symbol("check-bytes");
 /// Marks an inbound request admitted via unverified safe-mode bootstrap (mesh/peer.ts), never settable over JSON.
 export const BOOTSTRAP_PEER = Symbol("bootstrap-peer");
 export type Bytes = AsyncIterable<Buffer> & { [CHECK_BYTES]?: () => void };
+/// The path a connection to another station goes on: through a relay, direct, or not known.
+export type PathKind = "direct" | "relay" | "unknown";
+/// What one request carried, counted for its asker as it went (replica/sent.ts; Pion host_mesh `AskMeter`): the bytes
+/// its stream took (its head and the bytes after it, each write once taken, so a failed one counts what went before),
+/// those that came back on it (its answer's head and bytes, one cut short's so far), and the path of the connection it
+/// went on, asked of that connection as its stream opened ("unknown" until that answers). Set on a request under
+/// `METER`; the transport fills it in.
+export const METER = Symbol("meter");
+export type Meter = { sent: number; recv: number; path: PathKind };
+export const meterOf = (json: Json): Meter | null => (json !== null && typeof json === "object" && (json[METER] as Meter | undefined)) || null;
 /// One connection's round trip now (its chosen path's), by the station it goes to.
 export type Rtt = { key: string; ms: number };
 

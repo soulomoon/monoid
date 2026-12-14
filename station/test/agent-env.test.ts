@@ -231,8 +231,25 @@ test("PUT /agent-env: owners and admins change the variables, a secret's value m
   assert.deepEqual(wrong, { status: 400, body: { error: "Line 2 isn't in the form NAME=value" } });
   assert.deepEqual(config.raw().agentEnv, { API_TOKEN: "tok-1234567890", NO_PROXY: "x" });
   await ask(owner, { text: "" });
-  assert.equal((await ask(owner, { env: { "BAD NAME": "x" } })).status, 400);
-  assert.equal((await ask(owner, { env: { A: 1 } })).status, 400);
-  assert.equal((await ask(owner, { env: { A: "a\nb" } })).status, 400);
+  assert.deepEqual(await ask(owner, { env: { "BAD NAME": "x" } }), {
+    status: 400,
+    body: { error: "invalid environment variable name BAD NAME", errorCode: { key: "station.refused.env.badName", args: { name: "BAD NAME" } } },
+  });
+  const hugeName = "BAD-" + "x".repeat(4500);
+  assert.deepEqual(await ask(owner, { env: { [hugeName]: "x" } }), {
+    status: 400,
+    body: { error: `invalid environment variable name ${hugeName}`, errorCode: { key: "station.refused.env.badName", args: { name: hugeName.slice(0, 4000) } } },
+  });
+  // (a value that is no string, and no name or text at all, have no code of their own)
+  assert.deepEqual(await ask(owner, { env: { A: 1 } }), { status: 400, body: { error: "env.A: a string, or null to remove it" } });
+  assert.deepEqual(await ask(owner, { env: { A: "a\nb" } }), {
+    status: 400,
+    body: { error: "agentEnv.A: one line of at most 4096 characters", errorCode: { key: "station.refused.env.valueTooLong", args: { name: "A", limit: 4096 } } },
+  });
+  const many = Object.fromEntries(Array.from({ length: 65 }, (_, i) => [`V${i}`, "x"]));
+  assert.deepEqual(await ask(owner, { env: many }), {
+    status: 400,
+    body: { error: "agentEnv: at most 64 variables", errorCode: { key: "station.refused.env.tooMany", args: { limit: 64 } } },
+  });
   assert.equal("agentEnv" in config.raw(), false);
 });

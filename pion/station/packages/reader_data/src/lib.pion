@@ -11,6 +11,7 @@ import "readops_local"
 import "readops_usage"
 import "readops_views"
 import "sql_db"
+import "sqlite_ffi"
 
 /// Result of a single read operation inside a snapshot: either a `base_codec::Json` value
 /// or a lossless pre-serialized JSON string (used by `policyChecks` and `usage` to preserve
@@ -38,12 +39,14 @@ pub struct Reader {
   pub data : String
   pub sep : String
   pub state : readops_core::ReaderState
+  pub memory_cache : readops_local::MemoryCache
 }
 
 pub fn Reader::new(
   client : builders_core::ShellClient,
   data : String,
   sep : String,
+  memory_cache : Option[readops_local::MemoryCache] = None,
 ) -> Reader {
   Reader::{
     client: client,
@@ -53,6 +56,10 @@ pub fn Reader::new(
     data: data,
     sep: sep,
     state: readops_core::ReaderState::new(client, sep),
+    memory_cache: match memory_cache {
+      Some(c) => c
+      None => readops_local::MemoryCache::new()
+    },
   }
 }
 
@@ -121,11 +128,32 @@ pub fn Reader::db_now(self : Reader) -> Result[sql_db::Db, readops_core::ReadErr
     None => {
       match sql_db::Db::attach(self.db_path, wait_ms=5000) {
         Ok(d) => {
+          // (a page cache and temporary b-trees for reads, within their budget: `sql_db::READ_CONN_PRAGMAS`)
+          match d.exec(sql_db::READ_CONN_PRAGMAS) {
+            Ok(_) => ()
+            Err(e) => {
+              d.close()
+              return Err(readops_core::ReadError::Sql(e))
+            }
+          }
           self.reading = Some(d)
           Ok(d)
         }
         Err(e) => Err(readops_core::ReadError::Sql(e))
       }
+    }
+  }
+}
+
+fn Reader::writer_now(self : Reader) -> Result[sql_db::Db, readops_core::ReadError] {
+  match self.writer {
+    Some(d) => Ok(d)
+    None => match sql_db::Db::attach(self.db_path, wait_ms=0) {
+      Ok(d) => {
+        self.writer = Some(d)
+        Ok(d)
+      }
+      Err(e) => Err(readops_core::ReadError::Sql(e))
     }
   }
 }
@@ -138,17 +166,9 @@ pub fn Reader::checkpoint(
   self : Reader,
   hard : Bool = false,
 ) -> Result[base_codec::Json, readops_core::ReadError] {
-  let db = match self.writer {
-    Some(d) => d
-    None => {
-      match sql_db::Db::attach(self.db_path, wait_ms=0) {
-        Ok(d) => {
-          self.writer = Some(d)
-          d
-        }
-        Err(e) => return Err(readops_core::ReadError::Sql(e))
-      }
-    }
+  let db = match self.writer_now() {
+    Ok(d) => d
+    Err(e) => return Err(e)
   }
   let rows_res = if hard {
     match db.exec("PRAGMA busy_timeout = 1000") {
@@ -252,7 +272,7 @@ fn Reader::answer_in(
     "openedChatSaid" => readops_core::opened_chat_said(db, args)
     "widgetState" => readops_core::widget_state(db, args)
     "transcriptFile" => readops_core::transcript_file(db, self.state, self.data, args)
-    "memory" => readops_local::memory(self.client, self.data, self.sep, args)
+    "memory" => readops_local::memory_cached(self.memory_cache, self.client, self.data, self.sep, args)
     "machineSessions" => readops_local::machine_sessions(db, self.client, self.sep, args)
     "machineSession" => readops_local::machine_session(db, self.client, self.sep, args)
     "sessionsAtWork" => readops_core::sessions_at_work(db, args)
@@ -343,7 +363,8 @@ fn Reader::answer_in(
   }
 }
 
-/// Ensure the lazy read connection is attached (`wait_ms=5000`), apply `ask.catalog` if present
+/// Learn the maps of Node's an ask gives (`ReaderState::learn_known`), ensure the lazy read connection is attached
+/// (`wait_ms=5000`), apply `ask.catalog` if present
 /// BEFORE `BEGIN` (retaining it even if the read errors), then execute `answer_in_result` inside
 /// `sql_db::Db::read_snapshot_err`.
 pub fn Reader::read_result(
@@ -352,6 +373,9 @@ pub fn Reader::read_result(
   ask : base_codec::Json,
   signals : readops_core::ReadSignals,
 ) -> Result[ReadResult, readops_core::ReadError] {
+  // What Node keeps of the station (names, processes, client keys), learned first, before anything can fail: Node
+  // gives each only as it changes (station/src/read/pool.ts `give`), so a read leaving one out reads it as held.
+  let ask = self.state.learn_known(ask)
   let db = match self.db_now() {
     Ok(d) => d
     Err(e) => return Err(e)
@@ -397,6 +421,11 @@ pub fn Reader::read_text_for_serve(
 /// Pure parsed/classified ask line (testable without native SQLite/shell linking).
 pub enum AskKind {
   Checkpoint(base_codec::Json, Bool)
+  /// The statement kernel's sums of this process (`take`: and begun again), for a test's scale gate alone: asked only by
+  /// Node on its stdin (station/src/read/pool.ts `meterAll`), never by a device (`--serve` reads by route, not this).
+  /// `cold`: each connection's page cache let go first (`PRAGMA shrink_memory`), held large enough (`cache_size`) that a
+  /// read lets none go, so a read's misses are the pages it touched.
+  Meter(base_codec::Json, Bool, Bool)
   Moved(base_codec::Json, String, base_codec::Json)
   ErrStatus(base_codec::Json, Int, String)
 }
@@ -426,6 +455,16 @@ pub fn classify_ask(line : String) -> AskKind {
       }
       AskKind::Checkpoint(id, hard)
     }
+    Some(base_codec::Json::Str("meter")) => {
+      let args = readops_core::json_val_or_null(ask, "args")
+      let flag = fn(k : String) -> Bool {
+        match builders_core::json_get_last(args, k) {
+          Some(base_codec::Json::Bool(true)) => true
+          _ => false
+        }
+      }
+      AskKind::Meter(id, flag("take"), flag("cold"))
+    }
     Some(base_codec::Json::Str(op)) => {
       if moved(op) {
         AskKind::Moved(id, op, ask)
@@ -439,14 +478,37 @@ pub fn classify_ask(line : String) -> AskKind {
 
 /// Parse one JSON ask line strictly (rejecting lone-surrogate escapes, last-wins on duplicate keys)
 /// and dispatch `checkpoint` or any of the 54 `moved` ops.
+/// `db`'s page cache let go, held at 1 GiB (`AskKind::Meter`'s `cold`).
+fn cold_connection(db : Option[sql_db::Db]) -> Unit {
+  match db {
+    Some(d) => {
+      let _ = d.exec("PRAGMA cache_size = -1048576")
+      let _ = d.exec("PRAGMA shrink_memory")
+    }
+    None => ()
+  }
+}
+
 pub fn Reader::answer(self : Reader, line : String) -> Answer {
-  match classify_ask(line) {
+  self.answer_kind(classify_ask(line))
+}
+
+fn Reader::answer_kind(self : Reader, kind : AskKind) -> Answer {
+  match kind {
     AskKind::ErrStatus(id, status, err) => Answer::ErrStatus(id, status, err)
     AskKind::Checkpoint(id, hard) => {
       match self.checkpoint(hard=hard) {
         Ok(res) => Answer::OkText(id, sql_db::stringify_json(res), None, false, None)
         Err(e) => Answer::ErrStatus(id, 500, readops_core::read_error_message(e))
       }
+    }
+    AskKind::Meter(id, take, cold) => {
+      if cold {
+        // (both of its connections, where open: 1 GiB of cache so a read lets no page go, then every page it holds let go)
+        cold_connection(self.reading)
+        cold_connection(self.writer)
+      }
+      Answer::OkText(id, sqlite_ffi::take_meter_json(take=take), None, false, None)
     }
     AskKind::Moved(id, op, ask) => {
       let signals = readops_core::ReadSignals::new()
@@ -460,13 +522,53 @@ pub fn Reader::answer(self : Reader, line : String) -> Answer {
   }
 }
 
+// Only the stdio loop measures a lazy open. A failed attach is the answer to this request.
+fn Reader::data_answer(self : Reader, kind : AskKind, attach_us : Array[Int64]) -> Answer {
+  attach_us[0] = -1L
+  match kind {
+    AskKind::Moved(id, _, _) if self.reading.is_none() => {
+      let began = clock_monotonic_us()
+      let db = self.db_now()
+      attach_us[0] = clock_monotonic_us() - began
+      if db is Err(e) { return Answer::ErrStatus(id, 500, readops_core::read_error_message(e)) }
+    }
+    AskKind::Checkpoint(id, _) if self.writer.is_none() => {
+      let began = clock_monotonic_us()
+      let db = self.writer_now()
+      attach_us[0] = clock_monotonic_us() - began
+      if db is Err(e) { return Answer::ErrStatus(id, 500, readops_core::read_error_message(e)) }
+    }
+    _ => ()
+  }
+  self.answer_kind(kind)
+}
+
 /// Write an `Answer` to stdout using `sql_db::stringify_json` + `host_shim::write_stdout_frame_header_json`
 /// for text responses (`bytes` last, MB-aligned numeric `id` formatting, header U+2028/U+2029 escaped,
 /// raw UTF-8 body bytes untouched) and `client.say_line` for error responses (`main.mbt:106-116`).
-pub fn say_answer(client : builders_core::ShellClient, ans : Answer) -> Bool {
+/// A read that took this long says the statements of the most steps in it (`sql`, logged with it: station/src/read/pool.ts).
+pub let READ_SLOW_US : Int64 = 200000L
+
+pub fn say_answer(client : builders_core::ShellClient, ans : Answer, sql : String = "") -> Bool {
+  say_data_answer(client, ans, sql, -1L, -1L, -1L)
+}
+
+// Build the same header for stdout on success and for the refusal line on failure.
+// A success carries its UTF-8 byte count last, including for an empty body.
+fn data_header(
+  ans : Answer, bytes : Int, sql : String,
+  took_us : Int64, cpu_us : Int64, attach_us : Int64,
+) -> base_codec::Json {
+  let add_details = fn(fields : Array[(String, base_codec::Json)]) -> Unit {
+    if sql != "" { fields.push(("sql", base_codec::json_str(sql))) }
+    if took_us >= READ_SLOW_US {
+      fields.push(("readerUs", base_codec::json_int64(took_us)))
+      if cpu_us >= 0L { fields.push(("readerCpuUs", base_codec::json_int64(cpu_us))) }
+      if attach_us >= 0L { fields.push(("attachUs", base_codec::json_int64(attach_us))) }
+    }
+  }
   match ans {
-    Answer::OkText(id, text, prep_up, prep_ws, shared_etag) => {
-      let body = text.to_bytes()
+    Answer::OkText(id, _, prep_up, prep_ws, shared_etag) => {
       let head : Array[(String, base_codec::Json)] = [("id", id)]
       match prep_up {
         Some(session) => head.push(("prepareUpJobs", base_codec::json_str(session)))
@@ -479,17 +581,14 @@ pub fn say_answer(client : builders_core::ShellClient, ans : Answer) -> Bool {
         Some(tag) => head.push(("etag", base_codec::json_str(tag)))
         None => ()
       }
-      head.push(("bytes", base_codec::json_int(body.length())))
-      let header_json = sql_db::stringify_json(base_codec::json_obj(head))
-      host_shim::write_stdout_frame_header_json(header_json, body)
+      add_details(head)
+      head.push(("bytes", base_codec::json_int(bytes)))
+      base_codec::json_obj(head)
     }
     Answer::ErrStatus(id, status, err) => {
-      let obj = base_codec::json_obj([
-        ("id", id),
-        ("status", base_codec::json_int(status)),
-        ("error", base_codec::json_str(err)),
-      ])
-      client.say_line(sql_db::stringify_json(obj))
+      let fields = [("id", id), ("status", base_codec::json_int(status)), ("error", base_codec::json_str(err))]
+      add_details(fields)
+      base_codec::json_obj(fields)
     }
     // (Node passes the code on as `errorCode`: station/src/read/pool.ts)
     Answer::ErrCoded(id, status, err, code) => {
@@ -499,10 +598,47 @@ pub fn say_answer(client : builders_core::ShellClient, ans : Answer) -> Bool {
         base_codec::Json::Obj(_) => fields.push(("errorCode", code))
         _ => ()
       }
-      let obj = base_codec::json_obj(fields)
-      client.say_line(sql_db::stringify_json(obj))
+      add_details(fields)
+      base_codec::json_obj(fields)
     }
   }
+}
+
+fn say_data_answer(
+  client : builders_core::ShellClient, ans : Answer, sql : String,
+  took_us : Int64, cpu_us : Int64, attach_us : Int64,
+) -> Bool {
+  match ans {
+    Answer::OkText(_, text, _, _, _) => {
+      let body = text.to_bytes()
+      let head = data_header(ans, body.length(), sql, took_us, cpu_us, attach_us)
+      host_shim::write_stdout_frame_header_json(sql_db::stringify_json(head), body)
+    }
+    _ => client.say_line(sql_db::stringify_json(data_header(ans, 0, sql, took_us, cpu_us, attach_us)))
+  }
+}
+
+// A hard checkpoint can close its writer while restoring the timeout. Read these
+// slots after the answer so a closed writer cannot be attributed to the read connection.
+fn data_connection[T](kind : AskKind, reading : Option[T], writer : Option[T]) -> Option[T] {
+  match kind {
+    AskKind::Moved(_, _, _) => reading
+    AskKind::Checkpoint(_, _) => writer
+    _ => None
+  }
+}
+
+fn data_ready() -> base_codec::Json {
+  base_codec::json_obj([
+    (
+      "ready",
+      base_codec::json_obj([
+        ("loadedMs", base_codec::json_int(0)),
+        ("openedMs", base_codec::json_int(0)),
+        ("slowUs", base_codec::json_int64(READ_SLOW_US)),
+      ]),
+    ),
+  ])
 }
 
 /// Main entrypoint for `stillfail-pion --data <dir> [--sep <sep>]` (`main.mbt:1260-1271`).
@@ -513,26 +649,31 @@ pub fn run_data(data : String, sep : String) -> Int {
   }
   let client = builders_core::ShellClient::new()
   let reader = Reader::new(client, data, sep)
-  let ready = base_codec::json_obj([
-    (
-      "ready",
-      base_codec::json_obj([
-        ("loadedMs", base_codec::json_int(0)),
-        ("openedMs", base_codec::json_int(0)),
-      ]),
-    ),
-  ])
-  if !client.say_line(sql_db::stringify_json(ready)) {
+  if !client.say_line(sql_db::stringify_json(data_ready())) {
     reader.close()
     return 1
   }
+  let attach_us = [-1L]
   let mut write_failed = false
   while true {
     match client.next_line() {
       None => break
       Some(line) => {
         if line != "" {
-          if !say_answer(client, reader.answer(line)) {
+          let t0 = clock_monotonic_us()
+          let cpu0 = sql_db::thread_cpu_ns()
+          let kind = classify_ask(line)
+          let ans = reader.data_answer(kind, attach_us)
+          let took = clock_monotonic_us() - t0
+          let mut sql = ""
+          let mut cpu_us = -1L
+          if took >= READ_SLOW_US {
+            let cpu1 = sql_db::thread_cpu_ns()
+            if cpu0 > 0L && cpu1 >= cpu0 { cpu_us = (cpu1 - cpu0) / 1000L }
+            let db = data_connection(kind, reader.reading, reader.writer)
+            if db is Some(d) { sql = d.turn_line(took) }
+          }
+          if !say_data_answer(client, ans, sql, took, cpu_us, attach_us[0]) {
             write_failed = true
             break
           }

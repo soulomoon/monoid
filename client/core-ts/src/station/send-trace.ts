@@ -11,6 +11,34 @@ export const SEND_TRACE_TIMEOUT_MS = 30_000;
 
 export type SendTraceOutcome = "live" | "failed" | "superseded" | "timeout";
 
+/// Where a send ended failed, said as its span's `error.type`: the place in this core that ended it, one fixed word
+/// each, never what a station, a transport or a person said, nor a key, path or address. The Pion core says the same
+/// word where it ends a send at the same step (`pion/client-core/packages/sync/src/cc_send_trace.pion` `SendFailure`).
+export const SEND_FAILURES = [
+  /// Its station down and not known to be asleep (`#deliver`, `makeChat`).
+  "waiting_station",
+  /// One of its files (its words' own too) could not go up.
+  "upload_failed",
+  /// Its station's address could not be read.
+  "invalid_station",
+  /// Its archived chat could not be brought back first.
+  "restore_failed",
+  /// The station answered its POST with neither a success nor a move it follows.
+  "post_refused",
+  /// Its POST had no answer (the transport failed, the Hub could not wake the station, an answer not of its shape).
+  "post_failed",
+  /// It was no longer in its chat's outbox as it was to go.
+  "outbox_missing",
+  /// Its chat, asked for here, was not made.
+  "pending_failed",
+  /// Its chat's first messages could not be sent.
+  "first_send_failed",
+  /// The person dropped it.
+  "discarded",
+] as const;
+export type SendFailure = (typeof SEND_FAILURES)[number];
+const SEND_FAILURE_WORDS: ReadonlySet<string> = new Set(SEND_FAILURES);
+
 export interface SendTraceHandle {
   /** Rebinds the trace to a new station after a cross-station chat move (`MOVED`). */
   bindStation(station: string): void;
@@ -20,8 +48,8 @@ export interface SendTraceHandle {
   bindThread(thread: number): void;
   /** Records the station POST acknowledgement duration. */
   acked(session?: string | null): void;
-  /** Ends the trace as failed when the station POST fails. */
-  failed(): void;
+  /** Ends the trace as failed, saying where it failed (`error.type`). */
+  failed(why: SendFailure): void;
 }
 
 type Entry = {
@@ -77,7 +105,7 @@ export class SendTrace {
     }
   }
 
-  #finish(entry: Entry, outcome: SendTraceOutcome, error = false): void {
+  #finish(entry: Entry, outcome: SendTraceOutcome, why: SendFailure | null = null): void {
     if (entry.ended) return;
     entry.ended = true;
     this.#detach(entry);
@@ -85,7 +113,12 @@ export class SendTrace {
       entry.span.set("stillfail.first_live_ms", Math.max(0, Math.round(this.#now() - entry.startedMs)));
     }
     entry.span.set("stillfail.outcome", outcome);
-    if (error) entry.span.fail();
+    if (outcome === "failed") {
+      // (where it failed, only a word of the list: none, or one not of it (say a cast's), is never sent, the cloud
+      // saying `_OTHER` for it; failed all the same)
+      if (why !== null && SEND_FAILURE_WORDS.has(why)) entry.span.set("error.type", why);
+      entry.span.fail();
+    }
     entry.span.end();
     entry.onEnd?.();
   }
@@ -190,8 +223,8 @@ export class SendTrace {
         if (typeof s === "string" && s !== "") this.bindSession(s);
         entry.span.set("stillfail.ack_ms", Math.max(0, Math.round(self.#now() - entry.startedMs)));
       },
-      failed() {
-        self.#finish(entry, "failed", true);
+      failed(why: SendFailure) {
+        self.#finish(entry, "failed", why);
       },
     };
   }

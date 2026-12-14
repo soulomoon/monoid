@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { constants, DatabaseSync } from "node:sqlite";
+import { withoutSidebarProjection } from "./legacy-message-fixture.ts";
 import { test } from "node:test";
 import { makeStore, saidOf } from "./reference/store.ts";
-import { installSaidState, saidBoundary, saidScanStep, SAID_LATEST, SAID_STATE, type SaidScan } from "./reference/backfill/said-state.ts";
+import { installSaidState, SAID_INFORMATIONAL, saidBoundary, saidScanStep, SAID_LATEST, SAID_STATE, type SaidScan } from "./reference/backfill/said-state.ts";
 import { Store } from "../src/store/store.ts";
 
 test("installing sidebar state does not read old messages", () => {
@@ -168,5 +169,35 @@ for (const recursive of [false, true]) test(`sidebar state follows appends and i
     db.prepare("DELETE FROM entries WHERE thread=? AND n=8").run(thread);
     check();
     put(9, "message", "person", "b");
+  } finally { store.close(); }
+});
+
+test("installing the sparse notice lookup on an old store neither reads entries nor writes twice", () => {
+  const store = Store.open(":memory:"), db = store.db;
+  try {
+    const id = store.openThread("ember", "CHAT", "upgrade", null, null).id;
+    db.prepare("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES (?,1,'message','station','station','failed',1)").run(id);
+    withoutSidebarProjection(db);
+    const install = () => {
+      db.setAuthorizer((action, table, column) => action === constants.SQLITE_READ && table === "entries" && column
+        ? constants.SQLITE_DENY : constants.SQLITE_OK);
+      try { installSaidState(db); } finally { db.setAuthorizer(null); }
+    };
+    install();
+    const append = () => String(db.prepare("SELECT sql FROM sqlite_master WHERE name='sidebar_said_append'").get()?.sql);
+    const prior = append().replace("'station.session.openedForPerson', ", "");
+    assert.ok(!prior.includes(SAID_INFORMATIONAL));
+    db.prepare("INSERT INTO said_state_guard(thread,token,ready) VALUES(?,'raw',1)").run(id);
+    for (const trigger of [prior, ""]) {
+      db.exec("DROP TRIGGER sidebar_said_append;" + trigger);
+      db.prepare("INSERT INTO sidebar_said(thread,head_n,n,other_n) VALUES(?,1,1,1)").run(id);
+      install();
+      assert.ok(append().includes(SAID_INFORMATIONAL));
+      assert.equal(db.prepare("SELECT count(*) AS n FROM sidebar_said").get()?.n, 0);
+      assert.equal(db.prepare("SELECT token FROM said_state_guard WHERE thread=?").get(id)?.token, "raw");
+      db.exec("PRAGMA query_only=ON");
+      install();
+      db.exec("PRAGMA query_only=OFF");
+    }
   } finally { store.close(); }
 });

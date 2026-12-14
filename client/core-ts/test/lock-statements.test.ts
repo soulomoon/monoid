@@ -19,6 +19,7 @@ import { Core } from "../src/core.ts";
 import { CoreError } from "../src/error.ts";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { type Entry, type Head, type LockResetReceipt, type Signer, entryHash, lockResetMessage, next } from "../src/lock.ts";
+import { FAILED_MOST } from "../src/lock-pending.ts";
 import { bodyHash, wsTag } from "../src/lock-moved.ts";
 import { held, inForceOf, movedHere, movedWorks, read, roster, safeMode } from "../src/views/lock.ts";
 import { joinable } from "../src/views/memberships.ts";
@@ -599,6 +600,27 @@ test("the lock's topic: a statement lost with no seed in hand a failed row; let 
   assert.notEqual(let_[0]!.text, lost[0]!.text, "the words of one changed after it");
   await w.r.ask("lock.pendingDismiss", { workspace: "ws", id: let_[0]!.id });
   assert.deepEqual(rowsOf(await lock()), [], "dismissed");
+});
+
+test("lost statements share the personal failure limit without discarding earlier actions", async () => {
+  const w = await setUp({ devices: true });
+  const lock = await w.r.watch({ topic: "lock", workspace: "ws" });
+  await w.run(roster(w.inner, "s1", "ws", { member: "r2", role: "member" }));
+  await w.lostOff((lost) => [{ ...meaning(lost[2]!), role: "admin" }]);
+  const lost = ((await lock()).pending as Row[])[0]!.id;
+  assert.ok(lost.startsWith("own:"));
+  const personal = w.inner.adb.personal();
+  const ids: string[] = [];
+  for (let i = 0; i < FAILED_MOST; i++) {
+    const e = onOwn(w.me.chain, D2, "device.remove", { key: key(7300 + i).id });
+    ids.push(`own:${stationHash(e)}`);
+    personal.notInEffect("s1", e as unknown as Entry, { act: "removeDevice", name: String(i) });
+  }
+  assert.equal(personal.pending("s1").length, FAILED_MOST);
+  const shown = async () => ((await lock()).pending as Row[]).map((row) => row.id);
+  assert.deepEqual(await shown(), [...ids.slice(1), lost]);
+  await w.r.ask("lock.pendingDismiss", { workspace: "ws", id: lost });
+  assert.deepEqual(await shown(), ids);
 });
 
 test("a role lowered, then the app closed and s1's log moved off its statements meanwhile: as it starts and finds them lost, told as not in effect", async () => {

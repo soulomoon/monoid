@@ -1,7 +1,7 @@
 // What the station read of a picture or a film on its main thread before it read it off it (fs/promises,
 // src/sessions/image-size.ts shownFactsSoon): the tests hold the two to the same facts.
 import { closeSync, openSync, readSync as readFile } from "node:fs";
-import { type Facts, facts, readSync } from "../../../client/core-ts/src/mediaFacts.ts";
+import { type Facts, facts, readSync } from "../../../shared/mediaFacts.ts";
 
 export * from "../../src/sessions/image-size.ts";
 

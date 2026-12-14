@@ -1,0 +1,299 @@
+// A station's `/events` stream waiting to be tried again (`wait_or_wake_k`'s `back_waiting`) tries at once as the Hub
+// serves the station again (`HubWrappedStation::sync_on_demand`'s edge, its `serves_again` to
+// `ClientCore::hub_serves_again`, as `core_runtime`'s `wrap_hub_station` wires it): a station updating or cut off for a
+// moment is back on the Hub about a second after its stream ended with `station_offline`, while the stream waited out
+// its backoff. 1:1 with `client/core-ts/test/hub-serves-again.test.ts`.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "store"
+
+fn hs_must(ok : Bool, message : String) -> Unit {
+  if !ok { panic("hub serves again: " + message) }
+}
+
+/// A core on `a/station`, reached through a `HubWrappedStation` on a FakeHub whose socket is up and answers each probe:
+/// every request but `/events` the Hub resets as unsupported (`rst:6`), so it goes on the P2P link, which answers each
+/// list empty; `/events` on the Hub waits for the test's answer (`answer`), and on the P2P link fails (the station not
+/// reached that way).
+struct HsRig {
+  h : FakeHub
+  core : ClientCore
+  station : HubWrappedStation
+  // every `/events` OPEN the Hub was sent (its stream id), and how many were answered
+  hub_events : Array[Int64]
+  // every `/events` stream asked of the P2P link (its path)
+  p2p_events : Array[String]
+  // how many times the wrapping told the core the Hub serves the station again
+  fired : Array[Int]
+  mut scanned : Int
+  mut pinged : Int
+}
+
+fn HsRig::new(eligible : Bool = true, resumed : Bool = true) -> HsRig {
+  let h = FakeHub::new()
+  let rt = h.rt
+  let sim_db = SimAccountDb::new(rt)
+  let db = match sql::Sql::open(sim_db.sh, "hub-serves-again") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(_) => panic("sql open failed")
+  }
+  let st = "a/station"
+  let _ = store::upsert_workspace(db, "a", "{\"id\":\"a\",\"name\":\"A\",\"rev\":1,\"members\":[{\"id\":\"u-alice\",\"email\":\"alice@example.com\",\"role\":\"owner\"}],\"stations\":[{\"id\":\"station\",\"name\":\"studio\",\"online\":true}]}", confirmed=Some(1000L))
+  if resumed {
+    let _ = store::heard_put(db, "a", st, "abcdef.1")
+  }
+  let p2p_events : Array[String] = []
+  let mesh = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path.starts_with("/chats?marks=1") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"reads\":{},\"selves\":[],\"hidden\":[],\"muted\":[]}".to_bytes() }))
+        return
+      }
+      if path.starts_with("/overview") {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{}".to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, _c, k) -> Unit { k(effect::Exit::Succeeded(())) },
+  }
+  let fired = [0]
+  let core = ClientCore::new("a", st, rt, db, core_offline_transport(), fn() -> Unit {})
+  let station = HubWrappedStation::new(h.pool, "a", "station", fn() -> Bool { eligible },
+    fn(_fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit { k(effect::Exit::Succeeded("credential")) },
+    mesh, streams_over(mesh), StationEventStream::{
+      open_live_k: None,
+      open_k: fn(path : String, _hs : Array[(String, String)], _head : (Array[(String, String)]) -> Unit, _piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        p2p_events.push(path)
+        k(effect::Exit::Failed(effect::EffectError::Custom("unreached")))
+      },
+    },
+    // (as `core_runtime`'s `wrap_hub_station` wires it)
+    serves_again=Some(fn() -> Unit {
+      fired[0] += 1
+      core.hub_serves_again(st)
+  }))
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  let _ = core.set_db_account_sub("u-alice")
+  let _ = core.commit_cloud_me(mt_make_me("u-alice", "alice@example.com", [("a", "A", "owner")]), req_seq=1L)
+  core.set_viewer("alice@example.com", sub="u-alice", role="owner", device_id="dev-1")
+  core.attach_station_transport(st, station.transport(), workspace="a", event_stream=Some(station.event_stream()),
+    streams=Some(station.streams()),
+    hub_alive=Some(fn() -> Bool { station.hub_alive() }),
+    hub_established=Some(fn() -> Unit { station.note_events_established() }))
+  HsRig::{ h, core, station, hub_events: [], p2p_events, fired, scanned: h.sent.length(), pinged: 0 }
+}
+
+/// What the Hub was sent since: each `/events` OPEN noted, every other OPEN reset as unsupported; each probe answered.
+fn HsRig::serve(self : HsRig) -> Unit {
+  let mut again = true
+  while again {
+    again = false
+    self.h.drain()
+    while self.scanned < self.h.sent.length() {
+      let i = self.scanned
+      self.scanned += 1
+      let f = self.h.sent[i]
+      if f.kind != HUB_OPEN { continue }
+      if j_str(self.h.meta(i), "path").contains("/events") {
+        self.hub_events.push(f.sid)
+      } else {
+        self.h.frame(hub_test_frame(HUB_RST, f.sid, 0, hub_number(6L, 2)))
+        again = true
+      }
+    }
+    while self.pinged < self.h.text.length() {
+      let m = self.h.text[self.pinged]
+      self.pinged += 1
+      if j_str(m, "type") == "ping" && self.h.receive != 0L {
+        self.h.control("{\"type\":\"pong\",\"id\":\"" + j_str(m, "id") + "\"}")
+        again = true
+      }
+    }
+  }
+}
+
+/// The clock moved on `ms` in steps of 50 ms, the Hub served at each.
+fn HsRig::pass(self : HsRig, ms : Int) -> Unit {
+  self.serve()
+  let mut left = ms
+  while left > 0 {
+    let step = if left > 50 { 50 } else { left }
+    self.h.rt.advance(step)
+    self.serve()
+    left -= step
+  }
+}
+
+/// The last `/events` stream on the Hub answered: its head (resumed) and a first event, which establishes it.
+fn HsRig::answer(self : HsRig) -> Unit {
+  let sid = self.hub_events[self.hub_events.length() - 1]
+  self.h.frame(hub_test_res(sid, HUB_SSE_PRIO, "{\"status\":200,\"headers\":[[\"stillfail-resumed\",\"1\"]]}", Bytes::new(0)))
+  self.h.frame(hub_test_frame(HUB_DATA, sid, HUB_SSE_PRIO, "id: abcdef.2\nevent: tick\ndata: {}\n\n".to_bytes()))
+  self.serve()
+}
+
+fn HsRig::life(self : HsRig, status : String, at : Int) -> Unit {
+  self.h.control("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"station\",\"status\":\"" + status + "\",\"at\":" + at.to_string() + "}")
+  self.serve()
+}
+
+/// The last `/events` stream on the Hub reset by it with `code` (1: the station offline).
+fn HsRig::reset_last(self : HsRig, code : Int64) -> Unit {
+  let sid = self.hub_events[self.hub_events.length() - 1]
+  self.h.frame(hub_test_frame(HUB_RST, sid, HUB_SSE_PRIO, hub_number(code, 2)))
+  self.serve()
+}
+
+/// The last `/events` stream on the Hub ended by the station (its FIN).
+fn HsRig::end_last(self : HsRig) -> Unit {
+  let sid = self.hub_events[self.hub_events.length() - 1]
+  self.h.frame(hub_test_frame(HUB_DATA, sid, HUB_SSE_PRIO | HUB_FIN, Bytes::new(0)))
+  self.serve()
+}
+
+fn HsRig::events(self : HsRig) -> StationEvents {
+  match self.core.station_events("a/station") {
+    Some(ev) => ev
+    None => panic("no events for a/station")
+  }
+}
+
+fn HsRig::waiting(self : HsRig) -> Bool {
+  self.events().woke.back_waiting.is_some()
+}
+
+fn HsRig::stop(self : HsRig) -> Unit {
+  self.core.stop()
+  self.h.stop()
+}
+
+/// The stream opened on the Hub and held a while, then the station gone from it: its life offline, the stream reset
+/// `station_offline`, the stream let go of and waiting to be tried again.
+fn hs_offline_waiting(r : HsRig) -> Unit {
+  r.core.start()
+  r.pass(300)
+  hs_must(r.hub_events.length() == 1, "the stream opens on the Hub, opened " + r.hub_events.length().to_string())
+  r.answer()
+  r.pass(30000)
+  hs_must(r.hub_events.length() == 1 && r.p2p_events.length() == 0, "the stream held on the Hub")
+  r.life("offline", 10)
+  r.reset_last(HUB_STATION_OFFLINE.to_int64())
+  r.pass(500)
+  hs_must(r.waiting(), "the stream ended station_offline waits to be tried again")
+}
+
+test "hub serves again 1: the stream waiting after station_offline opens on the Hub as the station's life comes back online, at that instant and once" {
+  let r = HsRig::new()
+  hs_offline_waiting(r)
+  let hub = r.hub_events.length()
+  let p2p = r.p2p_events.length()
+  let at = r.h.rt.now()
+  let fired = r.fired[0]
+  r.life("online", 11)
+  hs_must(r.h.rt.now() == at, "no time passed")
+  hs_must(r.fired[0] == fired + 1, "the Hub serving it again told once")
+  hs_must(r.hub_events.length() == hub + 1, "opened on the Hub at once: " + (r.hub_events.length() - hub).to_string() + " opened at the edge")
+  hs_must(r.p2p_events.length() == p2p, "not on the P2P link")
+  hs_must(!r.waiting(), "no longer waiting")
+  r.answer()
+  r.pass(60000)
+  hs_must(r.hub_events.length() == hub + 1, "opened once: " + (r.hub_events.length() - hub).to_string())
+  r.stop()
+}
+
+test "hub serves again 2: a life told while the Hub serves the station all along opens nothing" {
+  let r = HsRig::new()
+  r.core.start()
+  r.pass(300)
+  r.answer()
+  r.pass(500)
+  // (the station ends its stream at once: brief, it waits RECONNECT_MS before the next)
+  r.end_last()
+  r.pass(10)
+  hs_must(r.waiting(), "the brief stream waits to be tried again")
+  let hub = r.hub_events.length()
+  let fired = r.fired[0]
+  r.life("online", 10)
+  r.life("online", 11)
+  hs_must(r.fired[0] == fired, "no edge told")
+  hs_must(r.hub_events.length() == hub && r.waiting(), "no edge: still waiting, nothing opened")
+  let at = r.h.rt.now()
+  let mut opened_at = -1L
+  while r.h.rt.now() - at < 10000L {
+    r.pass(50)
+    if r.hub_events.length() > hub && opened_at < 0L { opened_at = r.h.rt.now() - at }
+  }
+  hs_must(opened_at >= 1500L, "opened by its time, not the life told: " + opened_at.to_string() + " ms")
+  hs_must(r.hub_events.length() == hub + 1, "opened once: " + (r.hub_events.length() - hub).to_string())
+  r.stop()
+}
+
+test "hub serves again 3: a stream whose opens each read the station whole and do not hold (costly > 1) is not woken by the edge" {
+  let r = HsRig::new(resumed=false)
+  r.core.start()
+  r.pass(300)
+  // (twice: opened afresh, ended at once with nothing heard to go on from)
+  for _ in 0..<2 {
+    hs_must(r.hub_events.length() >= 1, "opened on the Hub")
+    let n = r.hub_events.length()
+    let sid = r.hub_events[n - 1]
+    r.h.frame(hub_test_res(sid, HUB_SSE_PRIO, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+    r.h.frame(hub_test_frame(HUB_DATA, sid, HUB_SSE_PRIO, ": ok\n\n".to_bytes()))
+    r.pass(200)
+    r.end_last()
+    let at = r.h.rt.now()
+    while r.hub_events.length() == n && r.h.rt.now() - at < 30000L {
+      r.pass(50)
+    }
+  }
+  // (the third ended as the others: costly 3 now)
+  let n = r.hub_events.length()
+  let sid = r.hub_events[n - 1]
+  r.h.frame(hub_test_res(sid, HUB_SSE_PRIO, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  r.h.frame(hub_test_frame(HUB_DATA, sid, HUB_SSE_PRIO, ": ok\n\n".to_bytes()))
+  r.pass(200)
+  r.end_last()
+  r.pass(10)
+  hs_must(r.events().woke.costly_streak > 1, "costly " + r.events().woke.costly_streak.to_string())
+  hs_must(r.waiting(), "waiting to be tried again")
+  let hub = r.hub_events.length()
+  r.life("offline", 10)
+  r.life("online", 11)
+  hs_must(r.hub_events.length() == hub && r.waiting(), "not woken by the edge")
+  r.stop()
+}
+
+test "hub serves again 4: a stream open and well is left as it is by the edge" {
+  let r = HsRig::new()
+  r.core.start()
+  r.pass(300)
+  r.answer()
+  r.pass(30000)
+  let hub = r.hub_events.length()
+  // (the Hub's word of the station moves while its stream goes on: off its roster a moment and back)
+  r.life("offline", 10)
+  r.life("online", 11)
+  r.pass(60000)
+  hs_must(r.hub_events.length() == hub && r.p2p_events.length() == 0, "nothing opened again: " + (r.hub_events.length() - hub).to_string())
+  r.stop()
+}
+
+test "hub serves again 5: a station the Hub does not carry (P2P alone) is tried again by its backoff alone, whatever the Hub tells" {
+  let r = HsRig::new(eligible=false)
+  r.core.start()
+  r.pass(300)
+  hs_must(r.hub_events.length() == 0 && r.p2p_events.length() >= 1, "its stream goes on the P2P link")
+  r.pass(10)
+  hs_must(r.waiting(), "not reached, it waits to be tried again")
+  let p2p = r.p2p_events.length()
+  r.life("offline", 10)
+  r.life("online", 11)
+  hs_must(r.p2p_events.length() == p2p && r.waiting(), "no edge for a station the Hub does not carry")
+  r.stop()
+}

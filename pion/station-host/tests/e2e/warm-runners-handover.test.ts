@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { recordUsage } from "../../../../station/src/store/usage.ts";
 import { Station, Twins, alive, mcp, script, settled, skip, until, type Made } from "./cross-engine-harness.ts";
 
@@ -42,6 +42,7 @@ const released = (name) => new Promise((resolve) => {
   const look = setInterval(() => { if (fs.existsSync(out + "/release-" + name)) { clearInterval(look); resolve(); } }, 50);
 });
 let lastTo = "";
+let titled = false;
 // (\`live\`: whether the prompt still owns its turn once let go; one another took over says nothing)
 async function act(runtime, url, token, text, live = () => true) {
   const name = named(text);
@@ -50,8 +51,9 @@ async function act(runtime, url, token, text, live = () => true) {
   if (!live()) return false;
   const to = thread(text) || lastTo;
   lastTo = to;
-  // (the chat named by its first post, so no turn of the station's asks for a title)
-  await call(url, token, "chat_post", { to, text: runtime + " " + name + " pid=" + process.pid, ...(name === "first" ? { title: "Warm " + runtime } : {}) });
+  // (every chat in this file is named on its first post, so no async nameUntitled turn runs between settled() and lastTurn())
+  await call(url, token, "chat_post", { to, text: runtime + " " + name + " pid=" + process.pid, ...(titled ? {} : { title: "Warm " + runtime }) });
+  titled = true;
   await call(url, token, "chat_state", { kind: "all_done", done: "the turn of " + name + " ran and its answer was posted in the thread, as the test asked" });
   log(runtime, "done " + name + " pid=" + process.pid);
   return true;
@@ -166,7 +168,9 @@ async function warmStation(twins: Twins, kind: "node" | "pion" = "node", cold = 
   say '{"type":"system","subtype":"status","status":"requesting"}'
   if [ "$what" = cache-steer ]; then continue; fi`));
   }
-  config.profiles.push({ id: "pa", runtime: "agy", home: "homes/pa", models: ["gemini-4-neon"] }, { id: "pd", runtime: "dsh", home: "homes/pd" });
+  // (each login says the models these chats ask by name, as one is begun or moved only where a login runs it: pool.ts)
+  config.profiles.find((profile: { id: string }) => profile.id === "cc").models = ["claude-opus-5-5"];
+  config.profiles.push({ id: "pa", runtime: "agy", home: "homes/pa", models: ["gemini-4-neon"] }, { id: "pd", runtime: "dsh", home: "homes/pd", models: ["deepseek-v4-pro", "deepseek-v4-flash"] });
   writeFileSync(join(s.data, "config.json"), JSON.stringify(config));
   twins.stations.push(s);
   await twins.launch(s);
@@ -239,431 +243,434 @@ function setEffort(s: Station, key: string, effort: string) {
   try { db.prepare("UPDATE sessions SET effort = ? WHERE key = ?").run(effort, key); } finally { db.close(); }
 }
 
-test("an idle Antigravity CLI process handed Node → Pion → Pion → Node answers each next turn with no process started again, on the thinking level asked since", { skip, timeout: 240_000 }, async () => {
-  const twins = new Twins();
-  let at = "start";
-  try {
-    await twins.start([]);
-    const s = await warmStation(twins);
-    const made = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
-    at = "the first turn";
-    await asked(s, made, "agy", "first");
-    assert.equal(starts(s, "agy").length, 1, `one process: ${lines(s, "agy").join("\n")}`);
-    const pid = living(s, "agy")[0]!;
-    const levels = ["high", "low"];
-    for (const [i, h] of hops.entries()) {
-      at = h.name;
-      await hop(twins, s, h.to, h.name);
-      // (another thinking level asked of a process this host took up: set in it before the prompt, agy.ts `retune`)
-      const level = h.to === "pion" ? levels[i] : undefined;
-      if (level !== undefined) setEffort(s, made.key, level);
-      await asked(s, made, "agy", `after-${i}`);
-      assert.equal(starts(s, "agy").length, 1, `${h.name}: no process started again:\n${lines(s, "agy").join("\n")}`);
-      const said = between(s, "agy", pid, i === 0 ? "first" : `after-${i - 1}`, `after-${i}`);
-      // (no conversation opened again on it either: only its prompt came, with the model set where another was asked)
-      assert.deepEqual(said.filter((l) => /^in (initialize|session\/new|session\/load)/.test(l)), [], `${h.name}: prompted on the session open on it:\n${said.join("\n")}`);
-      if (level !== undefined) assert.ok(said.some((l) => l.startsWith(`set_model gemini-4-neon-${level} `)), `${h.name}: its model set to ${level}:\n${said.join("\n")}`);
-      assert.deepEqual(living(s, "agy"), [pid], `${h.name}: one process alive`);
+// Each case has its own stations, control plane, ports and directories.
+describe("warm runners handover", { concurrency: 2 }, () => {
+  test("an idle Antigravity CLI process handed Node → Pion → Pion → Node answers each next turn with no process started again, on the thinking level asked since", { skip, timeout: 240_000 }, async () => {
+    const twins = new Twins();
+    let at = "start";
+    try {
+      await twins.start([]);
+      const s = await warmStation(twins);
+      const made = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
+      at = "the first turn";
+      await asked(s, made, "agy", "first");
+      assert.equal(starts(s, "agy").length, 1, `one process: ${lines(s, "agy").join("\n")}`);
+      const pid = living(s, "agy")[0]!;
+      const levels = ["high", "low"];
+      for (const [i, h] of hops.entries()) {
+        at = h.name;
+        await hop(twins, s, h.to, h.name);
+        // (another thinking level asked of a process this host took up: set in it before the prompt, agy.ts `retune`)
+        const level = h.to === "pion" ? levels[i] : undefined;
+        if (level !== undefined) setEffort(s, made.key, level);
+        await asked(s, made, "agy", `after-${i}`);
+        assert.equal(starts(s, "agy").length, 1, `${h.name}: no process started again:\n${lines(s, "agy").join("\n")}`);
+        const said = between(s, "agy", pid, i === 0 ? "first" : `after-${i - 1}`, `after-${i}`);
+        // (no conversation opened again on it either: only its prompt came, with the model set where another was asked)
+        assert.deepEqual(said.filter((l) => /^in (initialize|session\/new|session\/load)/.test(l)), [], `${h.name}: prompted on the session open on it:\n${said.join("\n")}`);
+        if (level !== undefined) assert.ok(said.some((l) => l.startsWith(`set_model gemini-4-neon-${level} `)), `${h.name}: its model set to ${level}:\n${said.join("\n")}`);
+        assert.deepEqual(living(s, "agy"), [pid], `${h.name}: one process alive`);
+      }
+      at = "stop";
+      s.child.kill("SIGTERM");
+      assert.equal(await s.ended, 0, s.tail());
+    } catch (e) {
+      const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- agy ---\n${lines(x, "agy").join("\n")}`).join("");
+      throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
+    } finally {
+      await twins.stop();
     }
-    at = "stop";
-    s.child.kill("SIGTERM");
-    assert.equal(await s.ended, 0, s.tail());
-  } catch (e) {
-    const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- agy ---\n${lines(x, "agy").join("\n")}`).join("");
-    throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
-  } finally {
-    await twins.stop();
-  }
-});
+  });
 
-test("an Antigravity CLI turn Node handed over after a message took it over (steer) ends here on the prompt that owns it, its first prompt's answer ending nothing", { skip, timeout: 240_000 }, async () => {
-  const twins = new Twins();
-  let at = "start";
-  try {
-    await twins.start([]);
-    const s = await warmStation(twins);
-    const made = await opened(s, "agy", "pa");
-    at = "the first turn";
-    await asked(s, made, "agy", "first");
-    at = "a turn taken over";
-    for (const name of ["held-a", "held-b"]) {
-      const sent = await s.ask("POST", `/threads/${made.thread}/messages`, { text: `do: ${name}` });
-      assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
-      await until(`${name} given`, () => lines(s, "agy").some((l) => l.startsWith(`prompt ${name} `)), s.tail, 30_000, s.exited);
-    }
-    const held = lastTurn(s, made.key);
-    assert.equal(held.ended_at, null, `under way: ${JSON.stringify(held)}`);
-    at = "Node → Pion";
-    await hop(twins, s, "pion", "Node → Pion");
-    assert.equal(lastTurn(s, made.key).ended_at, null, "still under way under this host");
-    writeFileSync(join(s.out, "release-held-a"), "");
-    writeFileSync(join(s.out, "release-held-b"), "");
-    await until("the turn ended with its state", () => settled(s, made.key), s.tail, 60_000, s.exited);
-    const t = lastTurn(s, made.key);
-    assert.equal(t.id, held.id, "the turn handed over, no other after it");
-    assert.deepEqual({ outcome: t.outcome, declared: t.declared }, { outcome: "completed", declared: "all_done" }, JSON.stringify(t));
-    assert.ok(lines(s, "agy").some((l) => l.startsWith("done held-b ")) && !lines(s, "agy").some((l) => l.startsWith("done held-a ")), `the prompt that took it over answered it:\n${lines(s, "agy").join("\n")}`);
-    assert.equal(starts(s, "agy").length, 1, "one process throughout");
-    at = "stop";
-    s.child.kill("SIGTERM");
-    assert.equal(await s.ended, 0, s.tail());
-  } catch (e) {
-    const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- agy ---\n${lines(x, "agy").join("\n")}`).join("");
-    throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
-  } finally {
-    await twins.stop();
-  }
-});
-
-test("a DeepSeek Harness turn under way handed Node → Pion → Pion → Node goes on on its runner: ended once, its message given once, Node's process started again once for its next turn", { skip, timeout: 240_000 }, async () => {
-  const twins = new Twins();
-  let at = "start";
-  try {
-    await twins.start([]);
-    const s = await warmStation(twins);
-    const made = await opened(s, "dsh", "pd");
-    at = "the first turn";
-    await asked(s, made, "dsh", "first");
-    for (const [i, h] of hops.entries()) {
-      const name = `held-${i}`;
-      at = `${h.name}: the turn under way`;
-      const sent = await s.ask("POST", `/threads/${made.thread}/messages`, { text: `do: ${name}` });
-      assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
-      await until(`${h.name}: the agent holding its turn`, () => lines(s, "dsh").some((l) => l.startsWith(`prompt ${name} `)), s.tail, 30_000, s.exited);
+  test("an Antigravity CLI turn Node handed over after a message took it over (steer) ends here on the prompt that owns it, its first prompt's answer ending nothing", { skip, timeout: 240_000 }, async () => {
+    const twins = new Twins();
+    let at = "start";
+    try {
+      await twins.start([]);
+      const s = await warmStation(twins);
+      const made = await opened(s, "agy", "pa");
+      at = "the first turn";
+      await asked(s, made, "agy", "first");
+      at = "a turn taken over";
+      for (const name of ["held-a", "held-b"]) {
+        const sent = await s.ask("POST", `/threads/${made.thread}/messages`, { text: `do: ${name}` });
+        assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
+        await until(`${name} given`, () => lines(s, "agy").some((l) => l.startsWith(`prompt ${name} `)), s.tail, 30_000, s.exited);
+      }
       const held = lastTurn(s, made.key);
-      assert.equal(held.ended_at, null, `${h.name}: under way: ${JSON.stringify(held)}`);
-      at = `${h.name}: handover`;
-      await hop(twins, s, h.to, h.name);
-      assert.equal(lastTurn(s, made.key).ended_at, null, `${h.name}: still under way under the next process`);
-      at = `${h.name}: its end`;
-      writeFileSync(join(s.out, `release-${name}`), "");
-      await until(`${h.name}: the turn ended with its state`, () => settled(s, made.key), s.tail, 60_000, s.exited);
-      const db = s.db();
+      assert.equal(held.ended_at, null, `under way: ${JSON.stringify(held)}`);
+      at = "Node → Pion";
+      await hop(twins, s, "pion", "Node → Pion");
+      assert.equal(lastTurn(s, made.key).ended_at, null, "still under way under this host");
+      writeFileSync(join(s.out, "release-held-a"), "");
+      writeFileSync(join(s.out, "release-held-b"), "");
+      await until("the turn ended with its state", () => settled(s, made.key), s.tail, 60_000, s.exited);
+      const t = lastTurn(s, made.key);
+      assert.equal(t.id, held.id, "the turn handed over, no other after it");
+      assert.deepEqual({ outcome: t.outcome, declared: t.declared }, { outcome: "completed", declared: "all_done" }, JSON.stringify(t));
+      assert.ok(lines(s, "agy").some((l) => l.startsWith("done held-b ")) && !lines(s, "agy").some((l) => l.startsWith("done held-a ")), `the prompt that took it over answered it:\n${lines(s, "agy").join("\n")}`);
+      assert.equal(starts(s, "agy").length, 1, "one process throughout");
+      at = "stop";
+      s.child.kill("SIGTERM");
+      assert.equal(await s.ended, 0, s.tail());
+    } catch (e) {
+      const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- agy ---\n${lines(x, "agy").join("\n")}`).join("");
+      throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
+    } finally {
+      await twins.stop();
+    }
+  });
+
+  test("a DeepSeek Harness turn under way handed Node → Pion → Pion → Node goes on on its runner: ended once, its message given once, Node's process started again once for its next turn", { skip, timeout: 240_000 }, async () => {
+    const twins = new Twins();
+    let at = "start";
+    try {
+      await twins.start([]);
+      const s = await warmStation(twins);
+      const made = await opened(s, "dsh", "pd");
+      at = "the first turn";
+      await asked(s, made, "dsh", "first");
+      for (const [i, h] of hops.entries()) {
+        const name = `held-${i}`;
+        at = `${h.name}: the turn under way`;
+        const sent = await s.ask("POST", `/threads/${made.thread}/messages`, { text: `do: ${name}` });
+        assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
+        await until(`${h.name}: the agent holding its turn`, () => lines(s, "dsh").some((l) => l.startsWith(`prompt ${name} `)), s.tail, 30_000, s.exited);
+        const held = lastTurn(s, made.key);
+        assert.equal(held.ended_at, null, `${h.name}: under way: ${JSON.stringify(held)}`);
+        at = `${h.name}: handover`;
+        await hop(twins, s, h.to, h.name);
+        assert.equal(lastTurn(s, made.key).ended_at, null, `${h.name}: still under way under the next process`);
+        at = `${h.name}: its end`;
+        writeFileSync(join(s.out, `release-${name}`), "");
+        await until(`${h.name}: the turn ended with its state`, () => settled(s, made.key), s.tail, 60_000, s.exited);
+        const db = s.db();
+        try {
+          const t = db.prepare("SELECT outcome, declared FROM turns WHERE id = ?").get(held.id) as { outcome: string | null; declared: string | null };
+          assert.deepEqual({ ...t }, { outcome: "completed", declared: "all_done" }, `${h.name}: ${JSON.stringify(t)}`);
+          const after = db.prepare("SELECT id, kind FROM turns WHERE session_key = ? AND started_at > (SELECT started_at FROM turns WHERE id = ?)").all(made.key, held.id);
+          assert.deepEqual(after, [], `${h.name}: no turn after it (no message given again, no nudge)`);
+        } finally {
+          db.close();
+        }
+        assert.equal(lines(s, "dsh").filter((l) => l.startsWith(`prompt ${name} `)).length, 1, `${h.name}: its message given once`);
+        // (Node's process goes on to its turn's end, then, its settings told in its open and said nowhere Pion can check,
+        // is started again for the next turn: from then on one process, kept by its digest, runner_identity.pion `runs_as`)
+        assert.equal(starts(s, "dsh").length, i === 0 ? 1 : 2, `${h.name}: no process started again but Node's, once:\n${lines(s, "dsh").join("\n")}`);
+        assert.equal(living(s, "dsh").length, 1, `${h.name}: one process alive`);
+      }
+      at = "stop";
+      s.child.kill("SIGTERM");
+      assert.equal(await s.ended, 0, s.tail());
+    } catch (e) {
+      const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- dsh ---\n${lines(x, "dsh").join("\n")}`).join("");
+      throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
+    } finally {
+      await twins.stop();
+    }
+  });
+
+  test("a DeepSeek Harness process still opening its session as Pion hands over to Pion is ended, never taken up open: its message given once to the next", { skip, timeout: 240_000 }, async () => {
+    const twins = new Twins();
+    let at = "start";
+    try {
+      await twins.start([]);
+      const s = await warmStation(twins);
+      at = "Node → Pion";
+      await hop(twins, s, "pion", "Node → Pion");
+      const made = await opened(s, "dsh", "pd");
+      at = "its opening held";
+      writeFileSync(join(s.out, "hold-open"), "");
+      const sent = await s.ask("POST", `/threads/${made.thread}/messages`, { text: "do: opened-late" });
+      assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
+      await until("its open asked", () => lines(s, "dsh").some((l) => l.startsWith("open ")), s.tail, 30_000, s.exited);
+      const first = Number(/pid=(\d+)/.exec(lines(s, "dsh").find((l) => l.startsWith("open "))!)![1]);
+      at = "Pion → Pion";
+      await hop(twins, s, "pion", "Pion → Pion");
+      rmSync(join(s.out, "hold-open"), { force: true });
+      await until("the message answered by the next", () => lines(s, "dsh").some((l) => l.startsWith("done opened-late ")), s.tail, 60_000, s.exited);
+      await until("its turns over with a state", () => settled(s, made.key), s.tail, 60_000, s.exited);
+      const t = lastTurn(s, made.key);
+      assert.deepEqual({ outcome: t.outcome, declared: t.declared }, { outcome: "completed", declared: "all_done" }, JSON.stringify(t));
+      assert.equal(lines(s, "dsh").filter((l) => l.startsWith("prompt opened-late ")).length, 1, `given once:\n${lines(s, "dsh").join("\n")}`);
+      assert.equal(alive(first), false, "the process left opening ended with the station that started it");
+      assert.equal(living(s, "dsh").length, 1, "one process alive");
+      at = "stop";
+      s.child.kill("SIGTERM");
+      assert.equal(await s.ended, 0, s.tail());
+    } catch (e) {
+      const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- dsh ---\n${lines(x, "dsh").join("\n")}`).join("");
+      throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
+    } finally {
+      await twins.stop();
+    }
+  });
+
+  test("a DeepSeek Harness process's settings changed: a new process for its next turn, with a handover between or none", { skip, timeout: 240_000 }, async () => {
+    const twins = new Twins();
+    let at = "start";
+    try {
+      await twins.start([]);
+      const s = await warmStation(twins);
+      const made = await opened(s, "dsh", "pd");
+      at = "the first turn, on Node";
+      await asked(s, made, "dsh", "first");
+      const settle = async (settings: { model?: string; effort?: string }) => {
+        const said = await s.ask("POST", `/sessions/${made.key}/settings`, settings);
+        assert.equal(said.status, 200, said.text);
+      };
+      const opens = () => lines(s, "dsh").filter((l) => l.startsWith("open "));
+      // (Node's idle process, its model told in its open and said nowhere Pion can check: started again on the one asked)
+      at = "Node → Pion, then changed";
+      await hop(twins, s, "pion", "Node → Pion");
+      await settle({ model: "deepseek-v4-pro" });
+      await asked(s, made, "dsh", "node-left");
+      assert.equal(starts(s, "dsh").length, 2, `a new process for Node's:\n${lines(s, "dsh").join("\n")}`);
+      assert.match(opens().at(-1)!, / model=deepseek-v4-pro /, `opened on the model asked:\n${opens().join("\n")}`);
+      // (no handover: the same station starts it again for the settings asked now)
+      at = "settings changed here";
+      await settle({ effort: "high" });
+      await asked(s, made, "dsh", "here");
+      assert.equal(starts(s, "dsh").length, 3, `a new process here:\n${lines(s, "dsh").join("\n")}`);
+      // (a handover between, nothing changed: the same process)
+      at = "Pion → Pion, unchanged";
+      await hop(twins, s, "pion", "Pion → Pion");
+      await asked(s, made, "dsh", "kept");
+      assert.equal(starts(s, "dsh").length, 3, `the same process after the handover:\n${lines(s, "dsh").join("\n")}`);
+      // (a handover between, then the settings changed: a new process, as with none)
+      at = "Pion → Pion, then changed";
+      await hop(twins, s, "pion", "Pion → Pion again");
+      await settle({ model: "deepseek-v4-flash", effort: "low" });
+      await asked(s, made, "dsh", "there");
+      assert.equal(starts(s, "dsh").length, 4, `a new process after the handover too:\n${lines(s, "dsh").join("\n")}`);
+      // (the level goes in its open with a DeepSeek route alone, dsh.ts; this profile has none, so the model alone is said)
+      assert.match(opens().at(-1)!, / model=deepseek-v4-flash /, `opened on the model asked:\n${opens().join("\n")}`);
+      assert.equal(living(s, "dsh").length, 1, "the one before ended");
+      at = "stop";
+      s.child.kill("SIGTERM");
+      assert.equal(await s.ended, 0, s.tail());
+    } catch (e) {
+      const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- dsh ---\n${lines(x, "dsh").join("\n")}`).join("");
+      throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
+    } finally {
+      await twins.stop();
+    }
+  });
+
+  test("the Pion idle input and job delivery paths clear cold contexts, record one notice, and tell the next driver to read back", { skip, timeout: 120_000 }, async () => {
+    const twins = new Twins();
+    try {
+      await twins.start([]);
+      const coldAt = Date.now() - 3_600_000;
+      const s = await warmStation(twins, "pion", true);
+      writeFileSync(join(twins.scripts, "cache-job.sh"), script([
+        ["done", mcp(1, "chat_state", { kind: "all_done", done: "job notice was read and handled" })],
+      ]));
+      writeFileSync(join(twins.scripts, "cache-turn.sh"), script([
+        ["done", mcp(1, "chat_post", { to: "$TO", text: "regular turn", title: "Cache turn", kind: "all_done", done: "the prompt was handled" })],
+      ]));
+      const db = s.db(false);
+      const sendClaude = async (chat: Made) => {
+        const before = lastTurn(s, chat.key)?.id;
+        const sent = await s.ask("POST", `/threads/${chat.thread}/messages`, { text: "do: cache-turn" });
+        assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
+        await until("Claude handled the input", () => {
+          const turn = db.prepare("SELECT id, outcome, detail FROM turns WHERE session_key=? ORDER BY started_at DESC, rowid DESC LIMIT 1").get(chat.key);
+          if (turn?.id !== before) assert.notEqual(turn?.outcome, "failed", JSON.stringify(turn));
+          return turn?.id !== before && settled(s, chat.key);
+        }, s.tail);
+      };
       try {
-        const t = db.prepare("SELECT outcome, declared FROM turns WHERE id = ?").get(held.id) as { outcome: string | null; declared: string | null };
-        assert.deepEqual({ ...t }, { outcome: "completed", declared: "all_done" }, `${h.name}: ${JSON.stringify(t)}`);
-        const after = db.prepare("SELECT id, kind FROM turns WHERE session_key = ? AND started_at > (SELECT started_at FROM turns WHERE id = ?)").all(made.key, held.id);
-        assert.deepEqual(after, [], `${h.name}: no turn after it (no message given again, no nudge)`);
+        const runtimeId = (made: Made) => (db.prepare("SELECT runtime_session_id FROM sessions WHERE key=?").get(made.key) as { runtime_session_id: string | null }).runtime_session_id;
+        const notices = (made: Made) => (db.prepare("SELECT COUNT(*) AS n FROM entries WHERE thread=? AND json_extract(notice,'$.key')='station.notice.afreshCold'").get(made.thread) as { n: number }).n;
+        const seed = (made: Made, runtime: string, model: string, at: number, context: number) => {
+          const old = runtimeId(made);
+          assert.ok(old, "the first turn opened a runtime session");
+          db.exec("BEGIN IMMEDIATE");
+          try {
+            db.prepare("UPDATE runtime_sessions SET at=0 WHERE session_key=? AND id=?").run(made.key, old);
+            recordUsage(db, `/synthetic-cache/${made.key}`, { session: made.key, offset: 1, model }, runtime, [[
+              { id: `${runtime === "agy" ? "agy:" : ""}cache-${made.key}`, at, model, subagent: false, fast: false, input: 1, cacheRead: 0, cacheWrite: runtime === "claude" ? context - 1 : 0, cacheWriteLong: 0, output: 0, calls: 1, context, window: null },
+              { turn: null, person: null, thread: null, profile: runtime === "agy" ? "pa" : "cc" },
+            ]]);
+            db.exec("COMMIT");
+          } catch (error) {
+            db.exec("ROLLBACK");
+            throw error;
+          }
+          return old;
+        };
+        const assertFresh = (made: Made, old: string, prompt: string) => {
+          const current = runtimeId(made);
+          assert.ok(current && current !== old, "the driver opened a new runtime conversation");
+          assert.ok(db.prepare("SELECT 1 FROM runtime_sessions WHERE session_key=? AND id=?").get(made.key, old));
+          assert.match(prompt, /This is a new conversation.*read back.*session_history/s);
+          assert.equal(notices(made), 1);
+        };
+        const agy = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
+        const warmed = await s.ask("POST", `/sessions/${agy.key}/warm`);
+        assert.equal(warmed.status, 202, warmed.text);
+        const sessionStarts = () => starts(s, "agy").filter((line) => line.includes(`cwd=${join(s.data, "sessions")}/`));
+        await until("the new chat's runner warmed up", () => sessionStarts().length === 1, s.tail);
+        const warmPid = /pid=(\d+)/.exec(sessionStarts()[0])?.[1];
+        assert.ok(warmPid);
+        assert.equal(runtimeId(agy), null, "warming alone leaves the runtime ID empty");
+        await asked(s, agy, "agy", "first");
+        assert.equal(runtimeId(agy), `agy-${warmPid}`, "the first input reused the prewarmed runner");
+        const oldAgy = seed(agy, "agy", "gemini-4-neon", Date.now() - 7_200_000, 1_000);
+        db.prepare("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session=?").run(agy.key);
+        setEffort(s,agy.key,"high");
+        writeFileSync(join(s.out, "fail-open"), "");
+        const failed = await s.ask("POST", `/threads/${agy.thread}/messages`, { text: "do: cache-input" });
+        assert.ok(failed.status >= 200 && failed.status < 300, failed.text);
+        await until("fresh driver failed before sending the prompt", () => existsSync(join(s.out, "failed-open")) && lastTurn(s, agy.key).outcome === "failed", s.tail);
+        assert.equal(notices(agy), 1);
+        assert.equal(runtimeId(agy), null, "session/new did not publish an ID before the failed model setup");
+        await asked(s, agy, "agy", "cache-input");
+        assert.equal(lines(s, "agy").filter((line) => line.startsWith("prompt ") && line.endsWith(`pid=${oldAgy.slice(4)}`)).length, 1);
+        assertFresh(agy, oldAgy, readFileSync(join(s.out, "agy-cache-input-prompt.txt"), "utf8"));
+        const freshPid = runtimeId(agy)!.replace("agy-", "");
+        assert.ok(lines(s, "agy").includes(`in session/new pid=${freshPid}`));
+        assert.ok(!lines(s, "agy").includes(`in session/load pid=${freshPid}`));
+
+        for (const [name, age, afresh] of [["hot", 1_000, null], ["disabled", 7_200_000, 0]] as const) {
+          const chat = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
+          await asked(s, chat, "agy", `seed-${name}`);
+          const old = seed(chat, "agy", "gemini-4-neon", Date.now() - age, 1_000);
+          db.prepare("UPDATE sessions SET afresh=? WHERE key=?").run(afresh, chat.key);
+          await asked(s, chat, "agy", name);
+          assert.equal(runtimeId(chat), old, name);
+          assert.equal(notices(chat), 0, name);
+        }
+
+        for (const chosen of [null, 1]) {
+          const chat = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+          await sendClaude(chat);
+          const old = seed(chat, "claude", "claude-opus-5-5", coldAt, 100_000);
+          db.prepare("UPDATE sessions SET afresh=? WHERE key=?").run(chosen, chat.key);
+          await sendClaude(chat);
+          if (chosen === null) {
+            assert.equal(runtimeId(chat), old, "cold reread below the station's USD threshold");
+            assert.equal(notices(chat), 0);
+          } else {
+            const freshPrompt = join(s.out, `${runtimeId(chat)}-1-prompt.json`);
+            assertFresh(chat, old, readFileSync(freshPrompt, "utf8"));
+          }
+        }
+
+        const manual = await opened(s, "claude", "cc");
+        await sendClaude(manual);
+        const cleared = await s.ask("POST", `/sessions/${encodeURIComponent(manual.key)}/clear`, { readBack: true });
+        assert.equal(cleared.status, 200, cleared.text);
+        assert.equal(runtimeId(manual), null);
+        assert.equal(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE thread=? AND json_extract(notice,'$.key')='station.notice.afresh'").get(manual.thread)?.n, 1);
+
+        const compact = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+        await sendClaude(compact);
+        const compactId = seed(compact, "claude", "claude-opus-5-5", coldAt, 500_000);
+        const compacted = await s.ask("POST", `/sessions/${encodeURIComponent(compact.key)}/compact`);
+        assert.equal(compacted.status, 200, compacted.text);
+        await until("the compaction finished on the existing conversation", () => db.prepare(
+          "SELECT 1 FROM turns WHERE session_key=? AND kind='compact' AND outcome='completed' AND ended_at IS NOT NULL",
+        ).get(compact.key), s.tail);
+        assert.equal(runtimeId(compact), compactId);
+        assert.equal(notices(compact), 0);
+
+        const nudge = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+        const held = join(s.out, "nudge-held");
+        const release = join(s.out, "nudge-release");
+        writeFileSync(join(twins.scripts, "cache-nudge.sh"),
+          script([["list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })]]) +
+          `/bin/echo ready > "${held}"\nwhile [ ! -f "${release}" ]; do /bin/sleep 0.1; done\n`);
+        const sentNudge = await s.ask("POST", `/threads/${nudge.thread}/messages`, { text: "do: cache-nudge" });
+        assert.ok(sentNudge.status >= 200 && sentNudge.status < 300, sentNudge.text);
+        await until("the driver holds a turn without a declaration", () => existsSync(held) && runtimeId(nudge), s.tail);
+        const nudgedId = seed(nudge, "claude", "claude-opus-5-5", coldAt, 500_000);
+        writeFileSync(release, "");
+        await until("the nudge answered on the existing conversation", () => db.prepare(
+          "SELECT 1 FROM turns WHERE session_key=? AND kind='nudge' AND declared='all_done' AND ended_at IS NOT NULL",
+        ).get(nudge.key), s.tail);
+        assert.equal(runtimeId(nudge), nudgedId);
+        assert.equal(notices(nudge), 0);
+
+        const busy = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
+        const busyHeld = join(s.out, "busy-held");
+        const busyRelease = join(s.out, "busy-release");
+        writeFileSync(join(twins.scripts, "cache-busy.sh"),
+          `/bin/echo ready > "${busyHeld}"\nwhile [ ! -f "${busyRelease}" ]; do /bin/sleep 0.1; done\n` +
+          script([["end", mcp(1, "chat_state", { kind: "all_done", done: "the busy turn was released" })]]));
+        const started = await s.ask("POST", `/threads/${busy.thread}/messages`, { text: "do: cache-busy" });
+        assert.ok(started.status >= 200 && started.status < 300, started.text);
+        await until("the original turn is busy", () => existsSync(busyHeld) && runtimeId(busy), s.tail);
+        const busyTurn = lastTurn(s, busy.key).id;
+        const busyId = seed(busy, "claude", "claude-opus-5-5", coldAt, 500_000);
+        const steer = await s.ask("POST", `/threads/${busy.thread}/messages`, { text: "do: cache-steer" });
+        assert.ok(steer.status >= 200 && steer.status < 300, steer.text);
+        await until("both inputs were delivered to the busy turn", () => (db.prepare(
+          "SELECT COUNT(*) AS n FROM deliveries WHERE session=? AND delivered_at IS NOT NULL",
+        ).get(busy.key) as { n: number }).n === 2, s.tail);
+        assert.equal(lastTurn(s, busy.key).id, busyTurn);
+        assert.equal(runtimeId(busy), busyId);
+        assert.equal(notices(busy), 0);
+        writeFileSync(busyRelease, "");
+        await until("the busy turn settled", () => settled(s, busy.key), s.tail);
+
+        const fallback = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
+        await asked(s, fallback, "agy", "seed-failover");
+        db.prepare("UPDATE sessions SET profile_pinned=0, profiles=? WHERE key=?").run(JSON.stringify(["pa", "pa-backup"]), fallback.key);
+        setEffort(s, fallback.key, "high");
+        writeFileSync(join(s.out, "failover-armed"), "");
+        const retry = await s.ask("POST", `/threads/${fallback.thread}/messages`, { text: "do: cache-failover" });
+        assert.ok(retry.status >= 200 && retry.status < 300, retry.text);
+        await until("the primary driver is ready to report the unsupported model", () => existsSync(join(s.out, "failover-held")), s.tail);
+        const retriedTurn = lastTurn(s, fallback.key).id;
+        const failedId = seed(fallback, "agy", "gemini-4-neon", Date.now() - 7_200_000, 100_000);
+        writeFileSync(join(s.out, "failover-release"), "");
+        await until("the backup account took the same turn", () => db.prepare(
+          "SELECT 1 FROM sessions WHERE key=? AND profile='pa-backup' AND runtime_session_id<>?",
+        ).get(fallback.key, failedId) && settled(s, fallback.key), s.tail);
+        assert.equal(lastTurn(s, fallback.key).id, retriedTurn);
+        assert.equal(notices(fallback), 0);
+
+        const mcpUrl = [...s.logs().matchAll(/agents' door open url=(http:[^\s]+)/g)].at(-1)?.[1];
+        assert.ok(mcpUrl, s.tail());
+        for (const [runtime, profile, model, context] of [
+          ["claude", "cc", "claude-opus-5-5", 500_000], ["agy", "pa", "gemini-4-neon", 1_000],
+        ] as const) {
+          const chat = await opened(s, runtime, profile, { model });
+          if (runtime === "claude") await sendClaude(chat);
+          else await asked(s, chat, runtime, "seed-agy-job");
+          const { token } = db.prepare("SELECT token FROM sessions WHERE key=?").get(chat.key) as { token: string };
+          const tool = async (name: string, args: Record<string, unknown>) => {
+            const response = await fetch(mcpUrl, { method: "POST", headers: {
+              authorization: `Bearer ${token}`, "content-type": "application/json",
+            }, body: mcp(1, name, args) });
+            assert.equal(response.status, 200, await response.clone().text());
+            const answer = await response.json();
+            assert.ok(answer.result && !answer.result.isError, JSON.stringify(answer));
+          };
+          await tool("job_start", { name: "cold cache wake", command: "sleep 600", watch: true });
+          const job = db.prepare("SELECT id, token FROM jobs WHERE session_key=?").get(chat.key) as { id: string; token: string };
+          const old = seed(chat, runtime, model, Date.now() - 7_200_000, context);
+          if (runtime === "agy") {
+            db.prepare("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session=?").run(chat.key);
+          }
+          const notify = await fetch(new URL("/jobs/notify", mcpUrl), { method: "POST", headers: { authorization: `Bearer ${job.token}` }, body: "do: cache-job" });
+          assert.equal(notify.status, 200, await notify.text());
+          await until(`cold job notice opened another ${runtime} conversation`, () => notices(chat) === 1 && runtimeId(chat) && runtimeId(chat) !== old && settled(s, chat.key), s.tail);
+          const prompt = runtime === "agy" ? "agy-cache-job-prompt.txt" : `${runtimeId(chat)}-1-prompt.json`;
+          assertFresh(chat, old, readFileSync(join(s.out, prompt), "utf8"));
+          await tool("job_stop", { id: job.id });
+        }
+      } catch (error) {
+        const evidence = readdirSync(s.out).filter((name) => name.endsWith(".json") || name.endsWith(".out"));
+        const last = evidence.slice(-12).map((name) => `${name} ${readFileSync(join(s.out, name), "utf8").slice(0, 600)}`);
+        throw new Error(`${(error as Error).message}\n${last.join("\n")}`, { cause: error });
       } finally {
         db.close();
       }
-      assert.equal(lines(s, "dsh").filter((l) => l.startsWith(`prompt ${name} `)).length, 1, `${h.name}: its message given once`);
-      // (Node's process goes on to its turn's end, then, its settings told in its open and said nowhere Pion can check,
-      // is started again for the next turn: from then on one process, kept by its digest, runner_identity.pion `runs_as`)
-      assert.equal(starts(s, "dsh").length, i === 0 ? 1 : 2, `${h.name}: no process started again but Node's, once:\n${lines(s, "dsh").join("\n")}`);
-      assert.equal(living(s, "dsh").length, 1, `${h.name}: one process alive`);
-    }
-    at = "stop";
-    s.child.kill("SIGTERM");
-    assert.equal(await s.ended, 0, s.tail());
-  } catch (e) {
-    const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- dsh ---\n${lines(x, "dsh").join("\n")}`).join("");
-    throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
-  } finally {
-    await twins.stop();
-  }
-});
-
-test("a DeepSeek Harness process still opening its session as Pion hands over to Pion is ended, never taken up open: its message given once to the next", { skip, timeout: 240_000 }, async () => {
-  const twins = new Twins();
-  let at = "start";
-  try {
-    await twins.start([]);
-    const s = await warmStation(twins);
-    at = "Node → Pion";
-    await hop(twins, s, "pion", "Node → Pion");
-    const made = await opened(s, "dsh", "pd");
-    at = "its opening held";
-    writeFileSync(join(s.out, "hold-open"), "");
-    const sent = await s.ask("POST", `/threads/${made.thread}/messages`, { text: "do: opened-late" });
-    assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
-    await until("its open asked", () => lines(s, "dsh").some((l) => l.startsWith("open ")), s.tail, 30_000, s.exited);
-    const first = Number(/pid=(\d+)/.exec(lines(s, "dsh").find((l) => l.startsWith("open "))!)![1]);
-    at = "Pion → Pion";
-    await hop(twins, s, "pion", "Pion → Pion");
-    rmSync(join(s.out, "hold-open"), { force: true });
-    await until("the message answered by the next", () => lines(s, "dsh").some((l) => l.startsWith("done opened-late ")), s.tail, 60_000, s.exited);
-    await until("its turns over with a state", () => settled(s, made.key), s.tail, 60_000, s.exited);
-    const t = lastTurn(s, made.key);
-    assert.deepEqual({ outcome: t.outcome, declared: t.declared }, { outcome: "completed", declared: "all_done" }, JSON.stringify(t));
-    assert.equal(lines(s, "dsh").filter((l) => l.startsWith("prompt opened-late ")).length, 1, `given once:\n${lines(s, "dsh").join("\n")}`);
-    assert.equal(alive(first), false, "the process left opening ended with the station that started it");
-    assert.equal(living(s, "dsh").length, 1, "one process alive");
-    at = "stop";
-    s.child.kill("SIGTERM");
-    assert.equal(await s.ended, 0, s.tail());
-  } catch (e) {
-    const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- dsh ---\n${lines(x, "dsh").join("\n")}`).join("");
-    throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
-  } finally {
-    await twins.stop();
-  }
-});
-
-test("a DeepSeek Harness process's settings changed: a new process for its next turn, with a handover between or none", { skip, timeout: 240_000 }, async () => {
-  const twins = new Twins();
-  let at = "start";
-  try {
-    await twins.start([]);
-    const s = await warmStation(twins);
-    const made = await opened(s, "dsh", "pd");
-    at = "the first turn, on Node";
-    await asked(s, made, "dsh", "first");
-    const settle = async (settings: { model?: string; effort?: string }) => {
-      const said = await s.ask("POST", `/sessions/${made.key}/settings`, settings);
-      assert.equal(said.status, 200, said.text);
-    };
-    const opens = () => lines(s, "dsh").filter((l) => l.startsWith("open "));
-    // (Node's idle process, its model told in its open and said nowhere Pion can check: started again on the one asked)
-    at = "Node → Pion, then changed";
-    await hop(twins, s, "pion", "Node → Pion");
-    await settle({ model: "deepseek-v4-pro" });
-    await asked(s, made, "dsh", "node-left");
-    assert.equal(starts(s, "dsh").length, 2, `a new process for Node's:\n${lines(s, "dsh").join("\n")}`);
-    assert.match(opens().at(-1)!, / model=deepseek-v4-pro /, `opened on the model asked:\n${opens().join("\n")}`);
-    // (no handover: the same station starts it again for the settings asked now)
-    at = "settings changed here";
-    await settle({ effort: "high" });
-    await asked(s, made, "dsh", "here");
-    assert.equal(starts(s, "dsh").length, 3, `a new process here:\n${lines(s, "dsh").join("\n")}`);
-    // (a handover between, nothing changed: the same process)
-    at = "Pion → Pion, unchanged";
-    await hop(twins, s, "pion", "Pion → Pion");
-    await asked(s, made, "dsh", "kept");
-    assert.equal(starts(s, "dsh").length, 3, `the same process after the handover:\n${lines(s, "dsh").join("\n")}`);
-    // (a handover between, then the settings changed: a new process, as with none)
-    at = "Pion → Pion, then changed";
-    await hop(twins, s, "pion", "Pion → Pion again");
-    await settle({ model: "deepseek-v4-flash", effort: "low" });
-    await asked(s, made, "dsh", "there");
-    assert.equal(starts(s, "dsh").length, 4, `a new process after the handover too:\n${lines(s, "dsh").join("\n")}`);
-    // (the level goes in its open with a DeepSeek route alone, dsh.ts; this profile has none, so the model alone is said)
-    assert.match(opens().at(-1)!, / model=deepseek-v4-flash /, `opened on the model asked:\n${opens().join("\n")}`);
-    assert.equal(living(s, "dsh").length, 1, "the one before ended");
-    at = "stop";
-    s.child.kill("SIGTERM");
-    assert.equal(await s.ended, 0, s.tail());
-  } catch (e) {
-    const said = twins.stations.map((x) => `\n--- ${x.kind} ---\n${x.said.slice(-3000)}\n--- dsh ---\n${lines(x, "dsh").join("\n")}`).join("");
-    throw new Error(`[at ${at}] ${(e as Error).message}${said}`, { cause: e });
-  } finally {
-    await twins.stop();
-  }
-});
-
-test("the Pion idle input and job delivery paths clear cold contexts, record one notice, and tell the next driver to read back", { skip, timeout: 120_000 }, async () => {
-  const twins = new Twins();
-  try {
-    await twins.start([]);
-    const coldAt = Date.now() - 3_600_000;
-    const s = await warmStation(twins, "pion", true);
-    writeFileSync(join(twins.scripts, "cache-job.sh"), script([
-      ["done", mcp(1, "chat_state", { kind: "all_done", done: "job notice was read and handled" })],
-    ]));
-    writeFileSync(join(twins.scripts, "cache-turn.sh"), script([
-      ["done", mcp(1, "chat_post", { to: "$TO", text: "regular turn", title: "Cache turn", kind: "all_done", done: "the prompt was handled" })],
-    ]));
-    const db = s.db(false);
-    const sendClaude = async (chat: Made) => {
-      const before = lastTurn(s, chat.key)?.id;
-      const sent = await s.ask("POST", `/threads/${chat.thread}/messages`, { text: "do: cache-turn" });
-      assert.ok(sent.status >= 200 && sent.status < 300, sent.text);
-      await until("Claude handled the input", () => {
-        const turn = db.prepare("SELECT id, outcome, detail FROM turns WHERE session_key=? ORDER BY started_at DESC, rowid DESC LIMIT 1").get(chat.key);
-        if (turn?.id !== before) assert.notEqual(turn?.outcome, "failed", JSON.stringify(turn));
-        return turn?.id !== before && settled(s, chat.key);
-      }, s.tail);
-    };
-    try {
-      const runtimeId = (made: Made) => (db.prepare("SELECT runtime_session_id FROM sessions WHERE key=?").get(made.key) as { runtime_session_id: string | null }).runtime_session_id;
-      const notices = (made: Made) => (db.prepare("SELECT COUNT(*) AS n FROM entries WHERE thread=? AND json_extract(notice,'$.key')='station.notice.afreshCold'").get(made.thread) as { n: number }).n;
-      const seed = (made: Made, runtime: string, model: string, at: number, context: number) => {
-        const old = runtimeId(made);
-        assert.ok(old, "the first turn opened a runtime session");
-        db.exec("BEGIN IMMEDIATE");
-        try {
-          db.prepare("UPDATE runtime_sessions SET at=0 WHERE session_key=? AND id=?").run(made.key, old);
-          recordUsage(db, `/synthetic-cache/${made.key}`, { session: made.key, offset: 1, model }, runtime, [[
-            { id: `${runtime === "agy" ? "agy:" : ""}cache-${made.key}`, at, model, subagent: false, fast: false, input: 1, cacheRead: 0, cacheWrite: runtime === "claude" ? context - 1 : 0, cacheWriteLong: 0, output: 0, calls: 1, context, window: null },
-            { turn: null, person: null, thread: null, profile: runtime === "agy" ? "pa" : "cc" },
-          ]]);
-          db.exec("COMMIT");
-        } catch (error) {
-          db.exec("ROLLBACK");
-          throw error;
-        }
-        return old;
-      };
-      const assertFresh = (made: Made, old: string, prompt: string) => {
-        const current = runtimeId(made);
-        assert.ok(current && current !== old, "the driver opened a new runtime conversation");
-        assert.ok(db.prepare("SELECT 1 FROM runtime_sessions WHERE session_key=? AND id=?").get(made.key, old));
-        assert.match(prompt, /This is a new conversation.*read back.*session_history/s);
-        assert.equal(notices(made), 1);
-      };
-      const agy = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
-      const warmed = await s.ask("POST", `/sessions/${agy.key}/warm`);
-      assert.equal(warmed.status, 202, warmed.text);
-      const sessionStarts = () => starts(s, "agy").filter((line) => line.includes(`cwd=${join(s.data, "sessions")}/`));
-      await until("the new chat's runner warmed up", () => sessionStarts().length === 1, s.tail);
-      const warmPid = /pid=(\d+)/.exec(sessionStarts()[0])?.[1];
-      assert.ok(warmPid);
-      assert.equal(runtimeId(agy), null, "warming alone leaves the runtime ID empty");
-      await asked(s, agy, "agy", "first");
-      assert.equal(runtimeId(agy), `agy-${warmPid}`, "the first input reused the prewarmed runner");
-      const oldAgy = seed(agy, "agy", "gemini-4-neon", Date.now() - 7_200_000, 1_000);
-      db.prepare("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session=?").run(agy.key);
-      setEffort(s,agy.key,"high");
-      writeFileSync(join(s.out, "fail-open"), "");
-      const failed = await s.ask("POST", `/threads/${agy.thread}/messages`, { text: "do: cache-input" });
-      assert.ok(failed.status >= 200 && failed.status < 300, failed.text);
-      await until("fresh driver failed before sending the prompt", () => existsSync(join(s.out, "failed-open")) && lastTurn(s, agy.key).outcome === "failed", s.tail);
-      assert.equal(notices(agy), 1);
-      assert.equal(runtimeId(agy), null, "session/new did not publish an ID before the failed model setup");
-      await asked(s, agy, "agy", "cache-input");
-      assert.equal(lines(s, "agy").filter((line) => line.startsWith("prompt ") && line.endsWith(`pid=${oldAgy.slice(4)}`)).length, 1);
-      assertFresh(agy, oldAgy, readFileSync(join(s.out, "agy-cache-input-prompt.txt"), "utf8"));
-      const freshPid = runtimeId(agy)!.replace("agy-", "");
-      assert.ok(lines(s, "agy").includes(`in session/new pid=${freshPid}`));
-      assert.ok(!lines(s, "agy").includes(`in session/load pid=${freshPid}`));
-
-      for (const [name, age, afresh] of [["hot", 1_000, null], ["disabled", 7_200_000, 0]] as const) {
-        const chat = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
-        await asked(s, chat, "agy", `seed-${name}`);
-        const old = seed(chat, "agy", "gemini-4-neon", Date.now() - age, 1_000);
-        db.prepare("UPDATE sessions SET afresh=? WHERE key=?").run(afresh, chat.key);
-        await asked(s, chat, "agy", name);
-        assert.equal(runtimeId(chat), old, name);
-        assert.equal(notices(chat), 0, name);
-      }
-
-      for (const chosen of [null, 1]) {
-        const chat = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
-        await sendClaude(chat);
-        const old = seed(chat, "claude", "claude-opus-5-5", coldAt, 100_000);
-        db.prepare("UPDATE sessions SET afresh=? WHERE key=?").run(chosen, chat.key);
-        await sendClaude(chat);
-        if (chosen === null) {
-          assert.equal(runtimeId(chat), old, "cold reread below the station's USD threshold");
-          assert.equal(notices(chat), 0);
-        } else {
-          const freshPrompt = join(s.out, `${runtimeId(chat)}-1-prompt.json`);
-          assertFresh(chat, old, readFileSync(freshPrompt, "utf8"));
-        }
-      }
-
-      const manual = await opened(s, "claude", "cc");
-      await sendClaude(manual);
-      const cleared = await s.ask("POST", `/sessions/${encodeURIComponent(manual.key)}/clear`, { readBack: true });
-      assert.equal(cleared.status, 200, cleared.text);
-      assert.equal(runtimeId(manual), null);
-      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE thread=? AND json_extract(notice,'$.key')='station.notice.afresh'").get(manual.thread)?.n, 1);
-
-      const compact = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
-      await sendClaude(compact);
-      const compactId = seed(compact, "claude", "claude-opus-5-5", coldAt, 500_000);
-      const compacted = await s.ask("POST", `/sessions/${encodeURIComponent(compact.key)}/compact`);
-      assert.equal(compacted.status, 200, compacted.text);
-      await until("the compaction finished on the existing conversation", () => db.prepare(
-        "SELECT 1 FROM turns WHERE session_key=? AND kind='compact' AND outcome='completed' AND ended_at IS NOT NULL",
-      ).get(compact.key), s.tail);
-      assert.equal(runtimeId(compact), compactId);
-      assert.equal(notices(compact), 0);
-
-      const nudge = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
-      const held = join(s.out, "nudge-held");
-      const release = join(s.out, "nudge-release");
-      writeFileSync(join(twins.scripts, "cache-nudge.sh"),
-        script([["list", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })]]) +
-        `/bin/echo ready > "${held}"\nwhile [ ! -f "${release}" ]; do /bin/sleep 0.1; done\n`);
-      const sentNudge = await s.ask("POST", `/threads/${nudge.thread}/messages`, { text: "do: cache-nudge" });
-      assert.ok(sentNudge.status >= 200 && sentNudge.status < 300, sentNudge.text);
-      await until("the driver holds a turn without a declaration", () => existsSync(held) && runtimeId(nudge), s.tail);
-      const nudgedId = seed(nudge, "claude", "claude-opus-5-5", coldAt, 500_000);
-      writeFileSync(release, "");
-      await until("the nudge answered on the existing conversation", () => db.prepare(
-        "SELECT 1 FROM turns WHERE session_key=? AND kind='nudge' AND declared='all_done' AND ended_at IS NOT NULL",
-      ).get(nudge.key), s.tail);
-      assert.equal(runtimeId(nudge), nudgedId);
-      assert.equal(notices(nudge), 0);
-
-      const busy = await opened(s, "claude", "cc", { model: "claude-opus-5-5" });
-      const busyHeld = join(s.out, "busy-held");
-      const busyRelease = join(s.out, "busy-release");
-      writeFileSync(join(twins.scripts, "cache-busy.sh"),
-        `/bin/echo ready > "${busyHeld}"\nwhile [ ! -f "${busyRelease}" ]; do /bin/sleep 0.1; done\n` +
-        script([["end", mcp(1, "chat_state", { kind: "all_done", done: "the busy turn was released" })]]));
-      const started = await s.ask("POST", `/threads/${busy.thread}/messages`, { text: "do: cache-busy" });
-      assert.ok(started.status >= 200 && started.status < 300, started.text);
-      await until("the original turn is busy", () => existsSync(busyHeld) && runtimeId(busy), s.tail);
-      const busyTurn = lastTurn(s, busy.key).id;
-      const busyId = seed(busy, "claude", "claude-opus-5-5", coldAt, 500_000);
-      const steer = await s.ask("POST", `/threads/${busy.thread}/messages`, { text: "do: cache-steer" });
-      assert.ok(steer.status >= 200 && steer.status < 300, steer.text);
-      await until("both inputs were delivered to the busy turn", () => (db.prepare(
-        "SELECT COUNT(*) AS n FROM deliveries WHERE session=? AND delivered_at IS NOT NULL",
-      ).get(busy.key) as { n: number }).n === 2, s.tail);
-      assert.equal(lastTurn(s, busy.key).id, busyTurn);
-      assert.equal(runtimeId(busy), busyId);
-      assert.equal(notices(busy), 0);
-      writeFileSync(busyRelease, "");
-      await until("the busy turn settled", () => settled(s, busy.key), s.tail);
-
-      const fallback = await opened(s, "agy", "pa", { model: "gemini-4-neon" });
-      await asked(s, fallback, "agy", "seed-failover");
-      db.prepare("UPDATE sessions SET profile_pinned=0, profiles=? WHERE key=?").run(JSON.stringify(["pa", "pa-backup"]), fallback.key);
-      setEffort(s, fallback.key, "high");
-      writeFileSync(join(s.out, "failover-armed"), "");
-      const retry = await s.ask("POST", `/threads/${fallback.thread}/messages`, { text: "do: cache-failover" });
-      assert.ok(retry.status >= 200 && retry.status < 300, retry.text);
-      await until("the primary driver is ready to report the unsupported model", () => existsSync(join(s.out, "failover-held")), s.tail);
-      const retriedTurn = lastTurn(s, fallback.key).id;
-      const failedId = seed(fallback, "agy", "gemini-4-neon", Date.now() - 7_200_000, 100_000);
-      writeFileSync(join(s.out, "failover-release"), "");
-      await until("the backup account took the same turn", () => db.prepare(
-        "SELECT 1 FROM sessions WHERE key=? AND profile='pa-backup' AND runtime_session_id<>?",
-      ).get(fallback.key, failedId) && settled(s, fallback.key), s.tail);
-      assert.equal(lastTurn(s, fallback.key).id, retriedTurn);
-      assert.equal(notices(fallback), 0);
-
-      const mcpUrl = [...s.logs().matchAll(/agents' door open url=(http:[^\s]+)/g)].at(-1)?.[1];
-      assert.ok(mcpUrl, s.tail());
-      for (const [runtime, profile, model, context] of [
-        ["claude", "cc", "claude-opus-5-5", 500_000], ["agy", "pa", "gemini-4-neon", 1_000],
-      ] as const) {
-        const chat = await opened(s, runtime, profile, { model });
-        if (runtime === "claude") await sendClaude(chat);
-        else await asked(s, chat, runtime, "seed-agy-job");
-        const { token } = db.prepare("SELECT token FROM sessions WHERE key=?").get(chat.key) as { token: string };
-        const tool = async (name: string, args: Record<string, unknown>) => {
-          const response = await fetch(mcpUrl, { method: "POST", headers: {
-            authorization: `Bearer ${token}`, "content-type": "application/json",
-          }, body: mcp(1, name, args) });
-          assert.equal(response.status, 200, await response.clone().text());
-          const answer = await response.json();
-          assert.ok(answer.result && !answer.result.isError, JSON.stringify(answer));
-        };
-        await tool("job_start", { name: "cold cache wake", command: "sleep 600", watch: true });
-        const job = db.prepare("SELECT id, token FROM jobs WHERE session_key=?").get(chat.key) as { id: string; token: string };
-        const old = seed(chat, runtime, model, Date.now() - 7_200_000, context);
-        if (runtime === "agy") {
-          db.prepare("UPDATE usage_totals SET compact_context=json_remove(compact_context,'$.calls[0].runtime') WHERE session=?").run(chat.key);
-        }
-        const notify = await fetch(new URL("/jobs/notify", mcpUrl), { method: "POST", headers: { authorization: `Bearer ${job.token}` }, body: "do: cache-job" });
-        assert.equal(notify.status, 200, await notify.text());
-        await until(`cold job notice opened another ${runtime} conversation`, () => notices(chat) === 1 && runtimeId(chat) && runtimeId(chat) !== old && settled(s, chat.key), s.tail);
-        const prompt = runtime === "agy" ? "agy-cache-job-prompt.txt" : `${runtimeId(chat)}-1-prompt.json`;
-        assertFresh(chat, old, readFileSync(join(s.out, prompt), "utf8"));
-        await tool("job_stop", { id: job.id });
-      }
-    } catch (error) {
-      const evidence = readdirSync(s.out).filter((name) => name.endsWith(".json") || name.endsWith(".out"));
-      const last = evidence.slice(-12).map((name) => `${name} ${readFileSync(join(s.out, name), "utf8").slice(0, 600)}`);
-      throw new Error(`${(error as Error).message}\n${last.join("\n")}`, { cause: error });
     } finally {
-      db.close();
+      await twins.stop();
     }
-  } finally {
-    await twins.stop();
-  }
+  });
 });

@@ -23,7 +23,6 @@ test("the staged Mac release builds without website packages and hands over only
   command("python3", `
 [ "$1" = .github/mac_signing.py ] && [ "$2" = run ] && [ "$3" = -- ]
 [ -z "\${UNSIGNED:-}" ]
-[ "$(cat "$STILLFAIL_POSTHOG")" = '{"project":"test"}' ]
 if [ "\${FAIL_SIGN:-}" = 1 ]; then exit 7; fi
 shift 3
 export MAC_SIGN_IDENTITY='Developer ID Application: test'
@@ -43,7 +42,7 @@ printf feed > "$RELEASE_DIR/mac/\${channel}latest.json"
 `);
   const run = (out: string, args: string[] = [], extra: Record<string, string> = {}) => spawnSync("sh", [".github/release-desktop.sh", ...args, "--out", out], {
     cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`,
-      RUNNER_TEMP: join(dir, "tmp"), POSTHOG_JSON: '{"project":"test"}', UNSIGNED: "1", CLOUDFLARE_API_TOKEN: "", ...extra },
+      RUNNER_TEMP: join(dir, "tmp"), UNSIGNED: "1", CLOUDFLARE_API_TOKEN: "", ...extra },
   });
   for (const stable of [false, true]) {
     const out = join(dir, stable ? "stable" : "beta");

@@ -6,6 +6,7 @@
 // relays) never do, so a wrong proxy does not shut its pages out of the place it is fixed from.
 import https from "node:https";
 import { Readable } from "node:stream";
+import { CodedRefusal, code, quote } from "./notice-code.ts";
 
 /// What a variable may be called (as a shell takes it).
 export const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -39,11 +40,11 @@ export function checkAgentEnv(set: unknown) {
   if (set === undefined || set === null) return;
   if (!isObject(set)) throw new Error("agentEnv: a map of variables to their values");
   const entries = Object.entries(set);
-  if (entries.length > MOST_VARS) throw new Error(`agentEnv: at most ${MOST_VARS} variables`);
+  if (entries.length > MOST_VARS) throw new CodedRefusal(`agentEnv: at most ${MOST_VARS} variables`, { errorCode: code("station.refused.env.tooMany", { limit: MOST_VARS }) });
   for (const [key, value] of entries) {
     if (!ENV_NAME.test(key)) throw new Error(`agentEnv: invalid environment variable name ${key}`);
     if (typeof value !== "string") throw new Error(`agentEnv.${key}: a string`);
-    if (value.length > MOST_VALUE || /[\0\n\r]/.test(value)) throw new Error(`agentEnv.${key}: one line of at most ${MOST_VALUE} characters`);
+    if (value.length > MOST_VALUE || /[\0\n\r]/.test(value)) throw new CodedRefusal(`agentEnv.${key}: one line of at most ${MOST_VALUE} characters`, { errorCode: code("station.refused.env.valueTooLong", { name: quote(key), limit: MOST_VALUE }) });
   }
 }
 

@@ -611,6 +611,8 @@ export class TabView implements ScreenView {
   #viewport = { width: 0, height: 0 };
   #buttons = 0;
   #at: { x: number; y: number } | null = null;
+  #cursorPending = false;
+  #cursorAfter = 0;
   #click = { count: 0, at: -Infinity, x: 0, y: 0, button: "none" };
   /// The controllers' hook put in its pages (GAMEPAD_HOOK), once a controller first came.
   #padHook: Promise<void> | null = null;
@@ -660,7 +662,7 @@ export class TabView implements ScreenView {
   /// Starts casting; `viewport`: the page's size before the first frame says it. Laid out for the viewer's phone
   /// (`fit`): its size and scale, and a phone's ways (Chrome's device emulation on the view's own session, which goes
   /// with it), and cast as large as that.
-  async start(options: ViewOptions, viewport?: { width: number; height: number }) {
+  async start(options: ViewOptions, viewport?: { width: number; height: number }, cast?: { mobile: boolean; quality: number }) {
     if (viewport) this.#viewport = viewport;
     this.#peek = options.peek === true;
     this.#quality = options.quality;
@@ -671,7 +673,7 @@ export class TabView implements ScreenView {
     if (fit) {
       const scale = Math.min(fit.scale, FIT_SCALE_MOST);
       this.#fitToken = this.#p.fitSlot ? this.#p.fitSlot.claim() : 1;
-      await cdp.send("Emulation.setDeviceMetricsOverride", { width: fit.width, height: fit.height, deviceScaleFactor: scale, mobile: true }, session);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: fit.width, height: fit.height, deviceScaleFactor: scale, mobile: cast?.mobile ?? true }, session);
       this.#viewport = { width: fit.width, height: fit.height };
       this.#fitted = true;
     } else {
@@ -706,14 +708,14 @@ export class TabView implements ScreenView {
     }
     const base = screencastBase(options, this.#encoder !== null);
     this.#baseBounds = base.bounds;
-    this.#baseQuality = base.quality;
+    this.#baseQuality = cast?.quality ?? base.quality;
     this.#tier = 0;
     this.#congestedSince = null;
     this.#jpegMinIntervalMs = 0;
     this.#lastJpegDeliveredAt = -Infinity;
     await cdp.send(
       "Page.startScreencast",
-      { format: "jpeg", quality: base.quality, maxWidth: Math.max(1, Math.round(base.bounds.maxWidth)), maxHeight: Math.max(1, Math.round(base.bounds.maxHeight)), everyNthFrame: 1 },
+      { format: "jpeg", quality: this.#baseQuality, maxWidth: Math.max(1, Math.round(base.bounds.maxWidth)), maxHeight: Math.max(1, Math.round(base.bounds.maxHeight)), everyNthFrame: 1 },
       session,
     );
     this.#started = true;
@@ -881,6 +883,32 @@ export class TabView implements ScreenView {
       case "gamepadMode":
         return;
     }
+  }
+
+  async cursorShape(): Promise<string | null> {
+    const now = wall.mono();
+    if (this.#ended || this.#at === null || this.#cursorPending || now < this.#cursorAfter) return null;
+    this.#cursorAfter = now + 100;
+    this.#cursorPending = true;
+    const { x, y } = this.#at;
+    const pending = this.#p.cdp.send("Runtime.evaluate", {
+      expression: `(() => { const el = document.elementFromPoint(${x}, ${y}); return el ? getComputedStyle(el).cursor : "default"; })()`,
+      returnByValue: true,
+      timeout: 75,
+    }, this.#p.session).finally(() => { this.#cursorPending = false; });
+    const result = await wall.within(100, pending, "the browser did not report the cursor").catch(() => null);
+    if (!result || result.exceptionDetails) return null;
+    const shape = result?.result?.value;
+    return typeof shape === "string" && /^[a-z-]{1,24}$/.test(shape) && shape !== "auto" ? shape : "default";
+  }
+
+  reduceFrameSize(): void {
+    if (this.#ended || this.#baseQuality <= 30) return;
+    this.#baseQuality = Math.max(30, this.#baseQuality - 12);
+    this.#baseBounds = { maxWidth: Math.max(360, Math.floor(this.#baseBounds.maxWidth * 0.8)), maxHeight: Math.max(300, Math.floor(this.#baseBounds.maxHeight * 0.8)) };
+    void this.#p.cdp.send("Page.startScreencast", {
+      format: "jpeg", quality: this.#baseQuality, ...this.#baseBounds, everyNthFrame: 1,
+    }, this.#p.session).catch(() => {});
   }
 
   /// A paste: the text inserted where the tab's focus is (Chrome's own clipboard is the machine's, left as it is).

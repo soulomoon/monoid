@@ -70,6 +70,11 @@ class FakeStream implements Stream {
       w(b);
     } else this.#in.push(b);
   }
+  /// The body of a refusal: what follows the head line.
+  refusal(): string {
+    const all = Buffer.concat(this.written);
+    return all.subarray(all.indexOf(10) + 1).toString();
+  }
   /// The head line answered, then the frames.
   answered(): { head: any; frames: { kind: number; payload: Buffer }[] } {
     const all = Buffer.concat(this.written);
@@ -269,6 +274,7 @@ test("a workspace's terminals are its own", async () => {
   const other = new FakeStream();
   await terminals.answer(other, Buffer.alloc(0), head("term-1", { cols: 80, rows: 24 }), viewer("eve", { workspace: "w2" }));
   assert.equal(other.answered().head.status, 404);
+  assert.equal(other.refusal(), '{"error":"no such terminal: it ended, or the station was set up anew","errorCode":{"key":"station.refused.terminal.gone"}}');
   assert.equal(terminals.end("term-1", "eve", "w2"), false);
 });
 
@@ -302,6 +308,28 @@ test("a station keeps so many terminals at most", async () => {
   const s = new FakeStream();
   await terminals.answer(s, Buffer.alloc(0), head("new", { cols: 80, rows: 24 }), viewer("ann"));
   assert.equal(s.answered().head.status, 429);
+  assert.equal(s.refusal(), `{"error":"a station keeps ${MOST} terminals at most: end one first","errorCode":{"key":"station.refused.terminal.limit","args":{"limit":${MOST}}}}`);
+});
+
+test("a terminal that could not start says its words alone, and other refusals of the stream keep their bytes", async () => {
+  const terminals = new Terminals({
+    home: "/home/a",
+    chatDir: () => undefined,
+    newId: () => "term-1",
+    changed: () => {},
+    gone: () => {},
+    async start() {
+      throw new Error("no runner");
+    },
+  });
+  const failed = new FakeStream();
+  await terminals.answer(failed, Buffer.alloc(0), head("new", { cols: 80, rows: 24 }), viewer("ann"));
+  assert.equal(failed.answered().head.status, 503);
+  assert.equal(failed.refusal(), '{"error":"no runner"}');
+  const readOnly = new FakeStream();
+  await terminals.answer(readOnly, Buffer.alloc(0), head("new", { cols: 80, rows: 24 }), viewer("rae", { role: "viewer" }));
+  assert.equal(readOnly.answered().head.status, 403);
+  assert.equal(readOnly.refusal(), '{"error":"a read-only member does not open a terminal"}');
 });
 
 test("what a view asks is checked", () => {

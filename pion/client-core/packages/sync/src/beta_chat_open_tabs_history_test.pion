@@ -1,0 +1,318 @@
+// Regression tests for Beta client-core fixes:
+// 1. Unread-jump open range completion widens `page.first` backward across the newly contiguous prefix.
+// 2. Live entry arrival beyond `page.last` / across a gap does not prematurely drop the matching outbox item.
+// 3. `chat.tabs.*` resolves archived and moved chats and notifies direct subscribers.
+// 4. `history.older` initializes `transcripts.firsts` when absent (after unsubscribe/resubscribe) to stay consistent with `more`.
+
+import "base_codec"
+import "effect"
+import "present"
+import "protocol"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "views"
+
+fn bco_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("beta_chat_open_tabs_history_test failed: " + msg)
+  }
+}
+
+fn bco_entry_json(n : Int, text : String, thread : Int = 7, client_key : String = "") -> base_codec::Json {
+  let fields : Array[(String, base_codec::Json)] = [
+    ("thread", base_codec::json_int(thread)),
+    ("n", base_codec::json_int(n)),
+    ("kind", base_codec::json_str("message")),
+    ("authorKind", base_codec::json_str("person")),
+    ("author", base_codec::json_str("lin@example.com")),
+    ("text", base_codec::json_str(text)),
+    ("ts", base_codec::json_str("1790000000." + n.to_string())),
+  ]
+  if client_key.length() > 0 {
+    fields.push(("clientKey", base_codec::json_str(client_key)))
+  }
+  base_codec::json_obj(fields)
+}
+
+fn bco_core(rt : effect::Runtime, st : HeldStation) -> (ClientCore, String) {
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let handle = match store::open_account_db(sh.sh, ":memory:") {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open_account_db failed: " + e.to_string())
+  }
+  let station = OPS_WS + "/st1"
+  let core = ClientCore::new(OPS_WS, station, rt, handle.db, st.transport(), fn() -> Unit {})
+  let _ = core.set_db_account_sub("u-alice")
+  core.auth_store.register_account(views::StoredAccount::{
+    sub: "u-alice",
+    email: "lin@example.com",
+    name: "Lin",
+    picture: "",
+    access: "acc-1",
+    refresh: "ref-1",
+    access_expires: 0L,
+  })
+  match core.commit_cloud_me(mt_make_me("u-alice", "lin@example.com", [(OPS_WS, "Ops", "owner")]), req_seq=1L) {
+    Ok(true) => ()
+    _ => panic("commit_cloud_me failed")
+  }
+  core.set_viewer("lin@example.com", sub="u-alice", role="owner")
+  core.membership.bind_station(OPS_WS, "st1")
+  core.set_online(true)
+  (core, station)
+}
+
+fn bco_put_entries(core : ClientCore, station : String, th : Int, from : Int, to : Int) -> Unit {
+  for n in from..<(to + 1) {
+    let raw = base_codec::json_stringify(bco_entry_json(n, "msg-" + n.to_string(), thread=th))
+    let _ = core.db.run(
+      "INSERT OR REPLACE INTO entry (station, thread, n, json) VALUES (?, ?, ?, ?)",
+      params=[base_codec::json_str(station), base_codec::json_int(th), base_codec::json_int(n), base_codec::json_str(raw)],
+    )
+  }
+}
+
+test "beta: unread jump range reply widens p.first backward across newly contiguous prefix" {
+  let rt = effect::Runtime::new_at(None, 1700000200000L)
+  let st = "ws/s1"
+  let ranges : Array[String] = []
+  let held_req : Array[Option[(effect::Exit[HttpReply]) -> Unit]] = [None]
+  let summary = b6c2a_cor_thread_summary_json(7, 40, 39, 1)
+  let tr = StationTransport::{
+    request_k: fn(_m, path, _h, _b, k) -> Unit {
+      if path.starts_with("/threads/7/entries") && path.contains("from=") {
+        ranges.push(path)
+        if path == "/threads/7/entries?from=1&to=40" {
+          held_req[0] = Some(k)
+          return
+        }
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "{\"entries\":[],\"last\":40}".to_bytes() }))
+        return
+      }
+      if path == "/changed/shared" || path == "/batch" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 404, headers: [], body: "{\"error\":\"no route POST\"}".to_bytes() }))
+        return
+      }
+      if path == "/threads?archived=0" {
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: base_codec::json_stringify(base_codec::json_arr([summary])).to_bytes() }))
+        return
+      }
+      if path.starts_with("/chats?marks=1") {
+        let marks = "{\"reads\":{\"7\":39},\"pins\":{},\"kept\":[],\"hidden\":[],\"muted\":[],\"dismissed\":[],\"selves\":[]}"
+        k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: marks.to_bytes() }))
+        return
+      }
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: "[]".to_bytes() }))
+    },
+    stream_k: fn(_p, _h, _c, k) -> Unit { k(effect::Exit::Failed(effect::EffectError::Custom("unused"))) },
+  }
+  let es = StationEventStream::{
+    open_live_k: None,
+    open_k: fn(path, _h, on_headers, on_chunk, _k) -> Unit {
+      on_headers(if path.contains("since=") { [("stillfail-resumed", "1")] } else { [] })
+      on_chunk(": ok\n\n".to_bytes())
+    },
+  }
+  let (core, db, emitted) = b6c2a_cor_setup_core(rt, "bco-unread-widen", st, tr, es=Some(es))
+  // Only entry 40 is held locally (e.g. pushed via SSE); 1..39 are missing.
+  b6c2a_cor_seed_entries(db, st, 7, 40, 40)
+  let _ = core.events.put_threads_listed([summary])
+  core.start()
+  cgl_pump(core, rt, 100)
+  emitted.push(b6c2a_cor_sub_chat(core, 1, st, 7))
+  cgl_pump(core, rt, 50)
+  let page = match core.chat_pages.get(chat_page_key(st, 7)) {
+    Some(p) => p
+    None => panic("expected ChatPage created on unread jump")
+  }
+  bco_must(page.first == Some(40), "initial page.first should be 40, got " + page.first.unwrap_or(-1).to_string())
+  bco_must(page.at == Some(40), "initial page.at should be 40")
+  bco_must(ranges.contains("/threads/7/entries?from=1&to=40") && held_req[0].is_some(), "expected open range 1..40, got " + ranges.join(","))
+  let view = ChaosPagesView::{ cur: None, upto: 0 }
+  let (before_seqs, _) = cgl_shown(view, emitted)
+  bco_must(before_seqs.length() == 1 && before_seqs[0] == 40, "initially only seq 40 is shown")
+  // Station answers with entries 1..40.
+  let rows : Array[base_codec::Json] = []
+  for n in 1..<41 {
+    rows.push(b6c2a_cor_entry_json(7, n, "msg-" + n.to_string()))
+  }
+  let body = base_codec::json_stringify(base_codec::json_obj([("entries", base_codec::json_arr(rows)), ("last", base_codec::json_int(40))]))
+  match held_req[0] {
+    Some(k) => {
+      held_req[0] = None
+      k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [("content-type", "application/json")], body: body.to_bytes() }))
+    }
+    None => panic("missing held range request")
+  }
+  cgl_pump(core, rt, 50)
+  bco_must(page.first == Some(1), "page.first must widen backward to 1 after range reply, got " + page.first.unwrap_or(-1).to_string())
+  let (after_seqs, _) = cgl_shown(view, emitted)
+  bco_must(after_seqs.length() == 40 && after_seqs[0] == 1 && after_seqs[39] == 40, "expected full 1..40 entries after range reply, got len=" + after_seqs.length().to_string())
+  core.stop()
+}
+
+test "beta: live entry past page.last or across a gap does not prematurely drop outbox item" {
+  let rt = effect::Runtime::new()
+  let st = HeldStation::new()
+  let (core, station) = bco_core(rt, st)
+  bco_put_entries(core, station, 7, 1, 50)
+  let _ = core.db.run(
+    "INSERT OR REPLACE INTO thread (station, id, listed, last, read, unread, sort_at, created_at, surface, first_member, json) VALUES (?, 7, 1, 119, 50, 69, 1000, 1, 'chat', 'lin@example.com', ?)",
+    params=[base_codec::json_str(station), base_codec::json_str("{\"id\":7,\"title\":\"Bounded\"}")],
+  )
+  // Open bounded page [1..50] with page.last = Some(50).
+  core.chat_page_moved(station, 7, 1, Some(50))
+  let page = core.open_chat_page(station, 7, false)
+  let _ = core.page_entries(page, station, 7, 50, rt.now())
+  bco_must(page.last == Some(50) && page.shown_last() == 50, "bounded window 1..50")
+  // Queue an outgoing message while viewing bounded history.
+  core.local_outbox.set_online(false)
+  let ck1 = "ck-bounded-send"
+  match core.local_outbox.send_message(rt, 7, ck1, "lin@example.com", "hello bounded", 10L, station=Some(station)) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("send_message failed: " + e.to_string())
+  }
+  // Station pushes entry 120 with clientKey=ck1 via live stream.
+  let ev = match core.station_events(station) { Some(e) => e; None => panic("missing station_events") }
+  let body1 = base_codec::json_obj([("entries", base_codec::json_arr([bco_entry_json(120, "hello bounded", client_key=ck1)])), ("last", base_codec::json_int(120))])
+  match ev.apply_thread_entries(7, body1) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("apply_thread_entries failed: " + e.to_string())
+  }
+  // Because page.last is Some(50) < 120, outbox item must remain visible until the window reaches 120.
+  bco_must(core.local_outbox.outbox_entry(station, 7, ck1).is_some(), "outbox item must not be dropped while hidden past page.last")
+
+  // Now test gap case: unbounded page at [1..38], entry 40 arrives skipping 39.
+  bco_put_entries(core, station, 8, 1, 38)
+  core.chat_page_moved(station, 8, 1, None)
+  let page8 = core.open_chat_page(station, 8, false)
+  let _ = core.page_entries(page8, station, 8, 50, rt.now())
+  bco_must(page8.last.is_none() && page8.shown_last() == 38, "unbounded window at 38")
+  let ck2 = "ck-gapped-send"
+  match core.local_outbox.send_message(rt, 8, ck2, "lin@example.com", "hello gapped", 20L, station=Some(station)) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("send_message failed: " + e.to_string())
+  }
+  let body2 = base_codec::json_obj([("entries", base_codec::json_arr([bco_entry_json(40, "hello gapped", thread=8, client_key=ck2)])), ("last", base_codec::json_int(40))])
+  match ev.apply_thread_entries(8, body2) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("apply_thread_entries failed: " + e.to_string())
+  }
+  bco_must(core.local_outbox.outbox_entry(station, 8, ck2).is_some(), "outbox item must not be dropped across a gap (39 missing)")
+  core.stop()
+}
+
+test "beta: chat.tabs.open resolves archived and moved chats and notifies direct subscribers" {
+  let rt = effect::Runtime::new()
+  let st = HeldStation::new()
+  let (core, station) = bco_core(rt, st)
+  let station2 = OPS_WS + "/st2"
+  core.membership.bind_station(OPS_WS, "st2")
+  // Archived chat with agent session "s-arch".
+  match core.db.run(
+    "INSERT OR REPLACE INTO chat (station, archived, id, ord, thread, session, unread, json) VALUES (?, 1, 'c-arch', 1.0, 77, 's-arch', 0, ?)",
+    params=[base_codec::json_str(station), base_codec::json_str("{\"id\":\"c-arch\",\"thread\":77,\"title\":\"Archived Chat\",\"agents\":[{\"key\":\"s-arch\",\"jobs\":[]}]}")],
+  ) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("insert archived chat failed: " + e.to_string())
+  }
+  // Subscribe directly to prefs and chat topics.
+  let _ = core.handle_wire("{\"id\":10,\"subscribe\":{\"topic\":\"prefs\"}}")
+  let _ = core.handle_wire("{\"id\":11,\"subscribe\":{\"topic\":\"chat\",\"station\":\"" + station + "\",\"session\":\"s-arch\"}}")
+  let _ = ops_frames(core)
+  let _ = core.take_device_touched()
+  // Open "jobs" then "s-arch": because archived chat's agents are resolved, history tab "s-arch" sorts ahead of "jobs".
+  let arch_key = station + ":s-arch"
+  match core.call_chat_tabs("open", base_codec::json_obj([("chat", base_codec::json_str(arch_key)), ("tab", base_codec::json_str("jobs"))])) {
+    Ok(_) => ()
+    Err(e) => panic("chat.tabs.open jobs failed: " + e.message)
+  }
+  match core.call_chat_tabs("open", base_codec::json_obj([("chat", base_codec::json_str(arch_key)), ("tab", base_codec::json_str("s-arch"))])) {
+    Ok(_) => ()
+    Err(e) => panic("chat.tabs.open s-arch failed: " + e.message)
+  }
+  let touched = core.take_device_touched()
+  bco_must(touched.contains("prefs") && touched.contains("chat"), "device_touch must include prefs and chat")
+  let frames = ops_frames(core)
+  let mut saw_prefs = false
+  let mut saw_chat = false
+  for f in frames {
+    let fid = match base_codec::json_get(f, "id") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => -1 }
+    if fid == 10 { saw_prefs = true }
+    if fid == 11 { saw_chat = true }
+  }
+  bco_must(saw_prefs && saw_chat, "direct subscribers for prefs and chat must be pushed on chat.tabs.open")
+  let prefs = match core.current_prefs_doc() { sql::SqlResult::Ok(j) => j; sql::SqlResult::Err(e) => panic(e.to_string()) }
+  let kept_arch = match base_codec::json_get(prefs, "chatTabs") { Some(m) => base_codec::json_get(m, arch_key); None => None }
+  let tabs_arch = match kept_arch { Some(k) => present::hw_arr(k, "tabs"); None => [] }
+  bco_must(tabs_arch.length() == 2 && base_codec::json_stringify(tabs_arch[0]) == "\"s-arch\"" && base_codec::json_stringify(tabs_arch[1]) == "\"jobs\"", "archived chat agent history tab must sort before jobs: " + base_codec::json_stringify(base_codec::json_arr(tabs_arch)))
+
+  // Moved chat: originally station:s-moved, now lives on station2.
+  let _ = store::put_moved(core.db, station, "s-moved", Some(store::MovedTo::{
+    station: station2,
+    thread: Some(12),
+    there: Some(88),
+    at: Some(200L),
+    came: true,
+  }))
+  match core.db.run(
+    "INSERT OR REPLACE INTO chat (station, archived, id, ord, thread, session, unread, json) VALUES (?, 0, 'c-moved', 1.0, 88, 's-moved', 0, ?)",
+    params=[base_codec::json_str(station2), base_codec::json_str("{\"id\":\"c-moved\",\"thread\":88,\"title\":\"Moved Chat\",\"agents\":[{\"key\":\"s-moved\",\"jobs\":[]}]}")],
+  ) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("insert moved chat failed: " + e.to_string())
+  }
+  let moved_key = station + ":s-moved"
+  let (moved_agents, moved_sess, moved_no_chat) = core.tabs_chat_of(moved_key)
+  bco_must(moved_agents.length() == 1 && moved_sess == Some("s-moved") && !moved_no_chat, "moved chat agents must be resolved from destination station")
+  match core.call_chat_tabs("open", base_codec::json_obj([("chat", base_codec::json_str(moved_key)), ("tab", base_codec::json_str("jobs"))])) {
+    Ok(_) => ()
+    Err(e) => panic("moved chat.tabs.open jobs failed: " + e.message)
+  }
+  match core.call_chat_tabs("open", base_codec::json_obj([("chat", base_codec::json_str(moved_key)), ("tab", base_codec::json_str("s-moved"))])) {
+    Ok(_) => ()
+    Err(e) => panic("moved chat.tabs.open s-moved failed: " + e.message)
+  }
+  let prefs2 = match core.current_prefs_doc() { sql::SqlResult::Ok(j) => j; sql::SqlResult::Err(e) => panic(e.to_string()) }
+  let kept_moved = match base_codec::json_get(prefs2, "chatTabs") { Some(m) => base_codec::json_get(m, moved_key); None => None }
+  let tabs_moved = match kept_moved { Some(k) => present::hw_arr(k, "tabs"); None => [] }
+  bco_must(tabs_moved.length() == 2 && base_codec::json_stringify(tabs_moved[0]) == "\"s-moved\"" && base_codec::json_stringify(tabs_moved[1]) == "\"jobs\"", "moved chat agent history tab must sort before jobs under original key")
+  core.stop()
+}
+
+test "beta: history.older initializes transcripts.firsts when cleared after resubscribe" {
+  let rt = effect::Runtime::new()
+  let (core, _) = tr_core(rt, TrStation::new())
+  let st = tr_st()
+  let key = "hist-resub"
+  let items : Array[(Int, base_codec::Json)] = []
+  for i in 0..<450 {
+    items.push((i, base_codec::json_obj([("kind", base_codec::json_str("assistant")), ("text", base_codec::json_str("step-" + i.to_string()))])))
+  }
+  core.transcript_put_db(st, key, items, None)
+  let tkey = tk(st, key)
+  // Simulate unsubscribe clearing `firsts` before resubscribed UI calls `history.older`.
+  core.transcripts.firsts.remove(tkey)
+  core.transcripts.timelines.remove(tkey)
+  bco_must(core.transcripts.firsts.get(tkey).is_none(), "firsts must start absent")
+  let mut got : Option[Result[Bool, protocol::CoreError]] = None
+  core.transcript_older_k(st, key, fn(r) -> Unit { got = Some(r) })
+  let _ = rt.run_ready()
+  match got {
+    Some(Ok(more)) => bco_must(more, "history.older must return true when entries remain before the paged window")
+    Some(Err(e)) => panic("history.older failed unexpectedly: " + e.message)
+    None => panic("history.older did not complete")
+  }
+  let new_first = core.transcripts.firsts.get(tkey).unwrap_or(-1)
+  bco_must(new_first == 50, "firsts must advance from 250 to 50, got " + new_first.to_string())
+  // Empty transcript with absent `firsts` still completes cleanly with Ok(false).
+  let mut empty_got : Option[Result[Bool, protocol::CoreError]] = None
+  core.transcript_older_k(st, "no-such-transcript", fn(r) -> Unit { empty_got = Some(r) })
+  let _ = rt.run_ready()
+  match empty_got {
+    Some(Ok(more)) => bco_must(!more, "empty transcript must return Ok(false)")
+    _ => panic("empty transcript history.older failed")
+  }
+  core.stop()
+}

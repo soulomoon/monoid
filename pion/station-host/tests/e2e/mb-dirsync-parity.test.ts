@@ -76,7 +76,10 @@ async function syncedAlike(p: Pair, q: Pair, key: string, dir: string): Promise<
   const ran = await p.run(key, dir, "true");
   await q.a.remote.ask(q.B, { workspace: "ws", session: "s1", key, method: "task.prepare", spec: { command: "true", dir } });
   q.state.sent = [];
-  const ts = await syncDir((method, more) => q.a.remote.ask(q.B, { workspace: "ws", session: "s1", key, method, ...more }), dir, () => 0, new Bulk());
+  // (as a start's sync asks: marked `wake` (sessions_remote `work_host`), but its `sync.put`, whose bytes go by iroh
+  // alone, through the bulk queue)
+  const ask = (method: string, more: Json) => q.a.remote.ask(q.B, { workspace: "ws", session: "s1", key, method, ...more, ...(method === "sync.put" ? {} : { wake: true }) });
+  const ts = await syncDir(ask, dir, () => 0, new Bulk());
   assert.deepEqual(requests(p), requests(q));
   assert.deepEqual(synced(ran.sync), synced(ts));
   return ran.sync;

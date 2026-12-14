@@ -15,7 +15,7 @@ import { pendingLock } from "../cloud/presence.ts";
 import { writePrivateSoon } from "../ops/files.ts";
 import { BOOTSTRAP_PEER, Refused, type PeerBus } from "../mesh/bus.ts";
 import { personChainsOf } from "../mesh/serve.ts";
-import { personFold } from "../../../shared/lock.ts";
+import { activePersonKeys } from "../../../shared/lock.ts";
 import { addRefusal } from "../rigs/adds.ts";
 import { Fibers } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
@@ -72,6 +72,7 @@ export class Rig {
   /// The stations not told the last change yet, keyed by `${ws}\0${station}`.
   readonly #untold = new Map<string, { wait: number; until: number; stop: () => void }>();
   #unlisten: (() => void) | null = null;
+  #unlistenChains: (() => void) | null = null;
   #known = new Set<string>();
   /// The chats' connections to this rig's devices open now.
   readonly #wired = new Set<{ workspace: string; device: string; station: string; session: string; socket: Duplex }>();
@@ -106,30 +107,28 @@ export class Rig {
         const lock = deps.cloud.locked(w)?.state ?? null;
         if (lock === null) return null;
         const chains = personChainsOf(deps.cloud);
-        const personKeys = (genesis: string, sub: string): Set<string> => {
-          const chain = chains.kept(genesis);
-          if (chain === null) return new Set();
-          try {
-            return new Set(personFold(chain, sub).devices.map((d) => d.key));
-          } catch {
-            return new Set();
-          }
-        };
+        const personKeys = (genesis: string, sub: string): Set<string> => activePersonKeys(chains.kept(genesis), sub);
         const rigInfo = { id: self.id, name: "", owner: self.owner, owner_email: "", owner_name: "" };
         return addRefusal(signed, workspace, rigInfo, lock, personKeys, Math.floor(this.#fibers.now() / 1000)) === null;
       },
       ...(deps.beforeServe !== undefined ? { held: true } : {}),
       fibers: this.#fibers,
     });
+    this.#unlistenChains = personChainsOf(cloud).listen((genesis) => this.#syncPersonChain(genesis));
     if (deps.beforeServe !== undefined) {
       const ready = Promise.race([deps.beforeServe, this.#closing.promise])
         .catch((error) => log.warn("rig", "the process before this one was not waited for", { error: (error as Error).message }))
         .then(() => (this.#closed ? undefined : this.grants.reload()))
+        .then(() => {
+          if (!this.#closed) this.#syncPersonChain();
+        })
         .catch((error) => log.warn("rig", "the rig's grants were not read again", { error: (error as Error).message }))
         .finally(() => {
           if (this.#ready === ready) this.#ready = null;
         });
       this.#ready = ready;
+    } else {
+      this.#syncPersonChain();
     }
     bus.guarded((workspace, peer, request) => {
       // (a full workspace's request is not the rig's to hold)
@@ -149,9 +148,31 @@ export class Rig {
     });
   }
 
+  /// Align `RigGrants`' persisted personal-lock chains with the station's `PersonChains` (mesh/cloud sync, startup,
+  /// handover reload, and workspace changes) so a synced retirement or device removal revokes live rig grants at once.
+  #syncPersonChain(genesis?: string): void {
+    if (this.#closed || this.grants.held()) return;
+    const chains = personChainsOf(this.#d.cloud);
+    for (const w of this.workspaces()) {
+      if (genesis !== undefined && w.person !== genesis) continue;
+      const kept = chains.kept(w.person);
+      if (kept === null || kept.length === 0) continue;
+      try {
+        this.grants.takeChain(w.workspace, kept);
+      } catch (error) {
+        log.warn("rig", "the station's personal lock chain did not reconcile into rig grants", {
+          workspace: w.workspace,
+          person: w.person.slice(0, 12),
+          error: (error as Error).message,
+        });
+      }
+    }
+  }
+
   /// Once grants hold (`ready`): every station told how this rig is, and told again as the workspaces change.
   #attached(): void {
     const cloud = this.#d.cloud;
+    this.#syncPersonChain();
     this.#tellAll(null, true);
     let prevRigWs = new Set(cloud.rigMemberships().map((m) => m.workspace));
     const waitedByWs = new Map<string, boolean>();
@@ -187,6 +208,7 @@ export class Rig {
         const becameReady = (wasWaiting && !nowWaiting) || (!wasPinned && nowPinned && !nowWaiting);
         this.#tellAll(ws, true, !becameReady);
       }
+      this.#syncPersonChain();
       // Clean up any #untold / #known entries for workspaces no longer rig.
       this.#pruneUntold();
       prevRigWs = nowRigWs;
@@ -440,6 +462,7 @@ export class Rig {
     this.#closed = true;
     this.#closing.resolve();
     this.#unlisten?.();
+    this.#unlistenChains?.();
     for (const waiting of this.#untold.values()) waiting.stop();
     for (const w of this.#wired) w.socket.destroy();
     this.#wired.clear();

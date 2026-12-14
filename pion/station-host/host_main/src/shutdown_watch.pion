@@ -1,0 +1,230 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "station_sys"
+
+// The station's stop watched past the sessions actor: its `ActorWatch` (host_sessions actor_watch.pion) ends with the
+// actor, and every other part `serve_doors` joins in its `owners` scope may still hold the stop after it, silent until
+// the launcher kills the process 30 s after it handed over (2026-12-13, a canary stopped 19.5 s after its sessions
+// were handed over and closed, with nothing said). Each thread `serve_doors` starts there itself is named as it runs; one
+// still running half a second after the stop began is said as it ends, and the scope not joined `OWNERS_STOP_MOST_MS`
+// after the stop began is said with what still runs and where the process's threads wait, then the process ends failed,
+// so the next station takes over before the launcher's kill.
+
+// Ahead of the launcher's 30 s kill, after the sessions actor's own 20 s (`STOP_MOST_MS`), so that one speaks first.
+let OWNERS_STOP_MOST_MS : Int64 = 22000L
+// How often the watch looks whether the stop began, as the sessions actor's watch looks at it (`WATCH_LOOK_MS`).
+let OWNERS_LOOK_MS : Int64 = 1000L
+// A part ending this long after the stop began is said.
+let OWNER_SLOW_MS : Int64 = 500L
+// What a scope with none of the named threads still running holds: a handle another package started in it.
+let OWNERS_UNNAMED : String = "external_handle_in_owners"
+// The most waits of threads said.
+let THREAD_WAITS_MOST : Int = 16
+
+// What a thread waits in when it waits on its event loop or a timer (`/proc/<pid>/task/<tid>/wchan`): counted, never
+// named. A lock's or channel's wait (futex), a pipe's or a socket's read stay named: a part stuck there is what to find.
+let IDLE_WAITS : Array[String] = [
+  "ep_poll", "do_epoll_wait", "poll_schedule_timeout", "do_select", "do_sys_poll", "hrtimer_nanosleep", "do_nanosleep",
+  "wait_woken", "inotify_read", "inet_csk_accept",
+]
+
+struct ShutdownTracker {
+  running : Mutex[Map[String, Bool]]
+  // When the stop began (`clock_monotonic_us`; 0: not yet).
+  shutdown_us : Mutex[Int64]
+}
+
+fn ShutdownTracker::new() -> ShutdownTracker {
+  ShutdownTracker::{ running: Mutex::new(Map::new()), shutdown_us: Mutex::new(0L) }
+}
+
+fn ShutdownTracker::enter(self : ShutdownTracker, name : String) -> Unit {
+  let running = self.running.lock()
+  running.set(name, true)
+  self.running.unlock()
+}
+
+// The stop begun at `at_us`, unless it was said to have begun before.
+fn ShutdownTracker::mark_shutdown(self : ShutdownTracker, at_us : Int64) -> Unit {
+  let was = self.shutdown_us.lock()
+  if was == 0L { self.shutdown_us.set(at_us) }
+  self.shutdown_us.unlock()
+}
+
+fn ShutdownTracker::shutdown_at(self : ShutdownTracker) -> Int64 {
+  let at = self.shutdown_us.lock()
+  self.shutdown_us.unlock()
+  at
+}
+
+// `name` ended at `now_us`: how long after the stop began, in milliseconds, where that is `OWNER_SLOW_MS` or more.
+fn ShutdownTracker::left(self : ShutdownTracker, name : String, now_us : Int64) -> Option[Int64] {
+  let running = self.running.lock()
+  let _ = running.remove(name)
+  self.running.unlock()
+  let at = self.shutdown_at()
+  if at <= 0L { return None }
+  let ms = (now_us - at) / 1000L
+  if ms >= OWNER_SLOW_MS { Some(ms) } else { None }
+}
+
+fn ShutdownTracker::leave(self : ShutdownTracker, w : World, name : String) -> Unit {
+  match self.left(name, clock_monotonic_us()) {
+    Some(_) => { let _ = host_upkeep::stop_step(w, "owner:" + name, self.shutdown_at()) }
+    None => ()
+  }
+}
+
+fn ShutdownTracker::still_running(self : ShutdownTracker) -> Array[String] {
+  let running = self.running.lock()
+  let out : Array[String] = []
+  for k in running.keys() { out.push(k) }
+  self.running.unlock()
+  out.sort()
+  out
+}
+
+enum OwnersWatch {
+  Done
+  // Not joined this long after the stop began (ms).
+  Overdue(Int64)
+}
+
+// Until `owners_done` closes (or is sent): looked at each `look_ms` whether the stop `started`; once it did (`on_start`
+// told when), waited at most `most_ms` from then.
+fn watch_owners(started : () -> Bool, on_start : (Int64) -> Unit, owners_done : Channel[Unit], most_ms : Int64, look_ms : Int64) -> OwnersWatch {
+  while !started() {
+    match owners_done.recv_timeout(look_ms) {
+      Err(_) => ()
+      _ => return OwnersWatch::Done
+    }
+  }
+  let began = clock_monotonic_us()
+  on_start(began)
+  while true {
+    let gone = (clock_monotonic_us() - began) / 1000L
+    if gone >= most_ms { return OwnersWatch::Overdue(gone) }
+    match owners_done.recv_timeout(most_ms - gone) {
+      Err(_) => ()
+      _ => return OwnersWatch::Done
+    }
+  }
+  OwnersWatch::Done
+}
+
+fn is_idle_wait(wchan : String) -> Bool {
+  for x in IDLE_WAITS { if x == wchan { return true } }
+  false
+}
+
+// The threads' waits that are not a wait for work, as `comm:wchan=n` (most first, then by name, `most` at most), and how
+// many threads wait for work.
+fn thread_waits(threads : Array[(String, String)], most : Int = THREAD_WAITS_MOST) -> (Array[String], Int) {
+  let counts : Map[String, Int] = Map::new()
+  let mut idle = 0
+  for t in threads {
+    let (comm, wchan) = t
+    if wchan == "" || wchan == "0" { continue }
+    if is_idle_wait(wchan) { idle = idle + 1; continue }
+    let key = comm + ":" + wchan
+    counts.set(key, counts.get(key).unwrap_or(0) + 1)
+  }
+  let keys : Array[String] = []
+  for k in counts.keys() { keys.push(k) }
+  keys.sort()
+  let ns : Array[Int] = []
+  for k in keys { ns.push(counts.get(k).unwrap_or(0)) }
+  // (an insertion sort, stable: equal counts keep their names' order)
+  let mut i = 1
+  while i < keys.length() {
+    let (k, n) = (keys[i], ns[i])
+    let mut j = i
+    while j > 0 && ns[j - 1] < n {
+      keys[j] = keys[j - 1]
+      ns[j] = ns[j - 1]
+      j = j - 1
+    }
+    keys[j] = k
+    ns[j] = n
+    i = i + 1
+  }
+  let out : Array[String] = []
+  for x in 0..<keys.length() {
+    if out.length() >= most { break }
+    out.push(keys[x] + "=" + ns[x].to_string())
+  }
+  (out, idle)
+}
+
+// Each thread of this process as `(comm, wchan)`, read from /proc (Linux alone: elsewhere none).
+fn linux_threads(w : World) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  if station_sys::os_name() != "linux" { return out }
+  let tids = station_sys::read_dir("/proc/self/task").unwrap_or([])
+  for tid in tids {
+    if tid == "." || tid == ".." { continue }
+    let dir = "/proc/self/task/" + tid
+    let comm = fs_read(w, dir + "/comm").unwrap_or("").trim()
+    let wchan = fs_read(w, dir + "/wchan").unwrap_or("").trim()
+    out.push((comm, wchan))
+  }
+  out
+}
+
+// What the overdue stop says: how long since it began, what still runs, where the threads wait.
+fn overdue_fields(gone_ms : Int64, still : Array[String], waits : Array[String], idle : Int) -> Array[(String, base_codec::Json)] {
+  let names : Array[base_codec::Json] = []
+  for s in still { names.push(base_codec::json_str(s)) }
+  if names.length() == 0 { names.push(base_codec::json_str(OWNERS_UNNAMED)) }
+  let said : Array[base_codec::Json] = []
+  for t in waits { said.push(base_codec::json_str(t)) }
+  [
+    ("elapsedMs", base_codec::json_int(gone_ms.to_int())),
+    ("stillRunning", base_codec::json_arr(names)),
+    ("threadWaits", base_codec::json_arr(said)),
+    ("idleThreads", base_codec::json_int(idle)),
+  ]
+}
+
+// Until the scope is joined (`owners_done` closed), the stop's beginning awaited; once it began, a scope not joined in
+// `most_ms` is said (`say`, with what still runs and where the threads wait) and `on_overdue` called.
+fn watch_shutdown(started : () -> Bool, owners_done : Channel[Unit], tracker : ShutdownTracker, threads : () -> Array[(String, String)], say : (Array[(String, base_codec::Json)]) -> Unit, on_overdue : () -> Unit, most_ms : Int64, look_ms : Int64) -> Unit {
+  let on_start = fn(at : Int64) -> Unit { tracker.mark_shutdown(at) }
+  match watch_owners(started, on_start, owners_done, most_ms, look_ms) {
+    OwnersWatch::Done => ()
+    OwnersWatch::Overdue(gone) => {
+      let (waits, idle) = thread_waits(threads())
+      say(overdue_fields(gone, tracker.still_running(), waits, idle))
+      on_overdue()
+    }
+  }
+}
+
+// The watch's thread, beside the `owners` scope: the stop begun as `shutdown_started` is cancelled; overdue, the process
+// ends failed (`host_shim::exit_process(1)`).
+fn run_shutdown_watch(w : World, shutdown_started : host_runtime::CancelToken, owners_done : Channel[Unit], tracker : ShutdownTracker) -> Unit {
+  watch_shutdown(
+    fn() -> Bool { host_runtime::cancelled(shutdown_started) },
+    owners_done,
+    tracker,
+    fn() -> Array[(String, String)] { linux_threads(w) },
+    fn(fields : Array[(String, base_codec::Json)]) -> Unit {
+      host_upkeep::station_log_error(w, "station", "parts not stopped in time; the process ends without them, the next station taking over", fields)
+    },
+    fn() -> Unit { host_shim::exit_process(1) },
+    OWNERS_STOP_MOST_MS,
+    OWNERS_LOOK_MS,
+  )
+}
+
+// `body` run in a scope of its own, watched by `run_shutdown_watch` from beside it until that scope is joined.
+fn watched_scope(w : World, shutdown_started : host_runtime::CancelToken, tracker : ShutdownTracker, body : (Scope) -> Unit) -> Unit {
+  let owners_done : Channel[Unit] = Channel::new(1)
+  scope(w, fn(outer : Scope) -> Unit {
+    spawn(outer, fn() -> Unit { run_shutdown_watch(w, shutdown_started, owners_done, tracker) })
+    scope(w, body)
+    owners_done.close()
+  })
+}

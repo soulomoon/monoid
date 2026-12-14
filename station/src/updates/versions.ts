@@ -154,11 +154,11 @@ export const sameWords = (a: Words | null | undefined, b: Words | null | undefin
 
 export const INSTALLING: Words = { key: "station.updates.installing" };
 
-/// The step a line of an installer's output says it is at: Homebrew's, and Claude Code's installer's.
+/// The step a line of an installer's output says it is at: Homebrew's, Claude Code's installer's, and Antigravity CLI's updater's.
 export function stepOf(line: string): Words | null {
   const l = line.trim();
-  if (["==> Fetching", "==> Downloading"].some((s) => l.startsWith(s))) return { key: "station.updates.downloading" };
-  if (["==> Installing", "==> Pouring", "==> Upgrading", "==> Moving", "==> Linking", "Setting up Claude Code"].some((s) => l.startsWith(s))) return INSTALLING;
+  if (["==> Fetching", "==> Downloading", "⟳ Downloading update", "Downloading update"].some((s) => l.startsWith(s))) return { key: "station.updates.downloading" };
+  if (["==> Installing", "==> Pouring", "==> Upgrading", "==> Moving", "==> Linking", "Setting up Claude Code", "⟳ Extracting files", "Extracting files", "⟳ Installing update", "Installing update"].some((s) => l.startsWith(s))) return INSTALLING;
   return null;
 }
 

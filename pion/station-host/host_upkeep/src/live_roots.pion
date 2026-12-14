@@ -1,0 +1,282 @@
+// One immutable catalog view per restore or publication. See live-roots.ts.
+import "base_codec"
+import "builders_replica"
+import "crypto"
+import "station_replica"
+
+struct LiveView {
+  client : station_replica::S3Client
+  ws : String
+  origin : String
+  cat : Catalog
+  key : Bytes
+  base : String
+  tag : String
+}
+
+struct LiveHead {
+  head : station_replica::Head
+  meta : Map[String,station_replica::FileMeta]
+  key : String
+  legacy : Bool
+  digest : String
+  logs : Map[String,String]
+  chunks : Map[String,Bool]
+  manifests : Map[String,Bool]
+}
+
+fn LiveView::new(client : station_replica::S3Client, ws : String, origin : String, cat : Catalog) -> Result[LiveView,String] {
+  if !station_replica::is_workspace(ws) || !station_replica::is_station(origin) { return Err("Invalid S3 copy scope") }
+  let key = base_codec::hex_decode(client.target.encryption_key).unwrap_or(Bytes::new(0))
+  if key.length() != 32 { return Err("Invalid S3 copy key") }
+  Ok(LiveView::{client:client,ws:ws,origin:origin,cat:cat,key:key,base:station_replica::s3_known_base(client.target.prefix,key,ws,origin),tag:station_replica::s3_origin_tag(key,origin)})
+}
+
+fn live_key(cat : Catalog, kind : String, key : String) -> Result[String,String] {
+  let prefix = cat.base + "/objects/" + kind + "/"
+  if key.length() != prefix.length()+68 || !key.starts_with(prefix) || !key.ends_with(".enc") || !station_replica::is_hash(key.slice(prefix.length(),key.length()-4)) {
+    return Err("Invalid S3 copy key")
+  }
+  Ok(key)
+}
+
+fn live_log_path(cat : Catalog, suffix : String) -> String {
+  cat.base+"/objects/log/"+suffix+".enc"
+}
+
+fn live_log_index(cat : Catalog, head : station_replica::Head, json : base_codec::Json,
+  legacy : Bool) -> Result[Map[String,String],String] {
+  let logs : Map[String,String] = Map::new()
+  let field = base_codec::json_get(json,"s3Logs")
+  if legacy {
+    if field.is_some() { return Err("Invalid v1 S3 log index") }
+    return Ok(logs)
+  }
+  let suffixes = match field {
+    Some(base_codec::Json::Arr(a)) if a.length() == head.batches.length() => a
+    _ => return Err("Incomplete S3 log index")
+  }
+  let seen : Map[String,Bool] = Map::new()
+  for i in 0..<suffixes.length() {
+    let suffix = match suffixes[i] {
+      base_codec::Json::Str(s) if station_replica::is_hash(s) => s
+      _ => return Err("Invalid S3 log key")
+    }
+    let batch = head.batches[i]
+    if logs.contains(batch) || seen.contains(suffix) { return Err("Duplicate S3 log key or batch") }
+    seen.set(suffix,true)
+    logs.set(batch,live_log_path(cat,suffix))
+  }
+  Ok(logs)
+}
+
+fn live_head_json(cat : Catalog, head : station_replica::Head, meta : Map[String,station_replica::FileMeta],
+  logs : Map[String,String]) -> Result[base_codec::Json,String] {
+  if logs.length() != head.batches.length() { return Err("Incomplete S3 log index") }
+  let spans : Array[base_codec::Json] = []
+  let start = (cat.base+"/objects/log/").length()
+  for batch in head.batches {
+    let path = live_key(cat,"log",logs.get(batch).unwrap_or(""))?
+    spans.push(base_codec::json_str(path.slice(start,path.length()-4)))
+  }
+  let fields = match station_replica::head_with_file_meta(head,meta) {
+    base_codec::Json::Obj(fields) => fields
+    _ => return Err("Invalid S3 copy head")
+  }
+  fields.push(("s3Logs",base_codec::json_arr(spans)))
+  Ok(base_codec::json_obj(fields))
+}
+
+// Native log keys are exclusive to a generation. Legacy paths already include the generation.
+fn live_head_objects(heads : Map[String,LiveHead]) -> Result[Map[String,Bool],String] {
+  let objects : Map[String,Bool] = Map::new()
+  for gen in heads.keys() {
+    let h = heads[gen]
+    if h.legacy { continue }
+    if objects.contains(h.key) { return Err("Duplicate S3 copy head") }
+    objects.set(h.key,true)
+    for batch in h.logs.keys() {
+      let key = h.logs[batch]
+      if objects.contains(key) { return Err("Duplicate S3 log key") }
+      objects.set(key,true)
+    }
+  }
+  Ok(objects)
+}
+
+fn LiveView::old_file(self : LiveView, hash : String) -> String {
+  self.base + "files/" + station_replica::s3_file_tag(self.key,hash) + ".enc"
+}
+
+fn LiveView::old_cas(self : LiveView, hash : String) -> String {
+  station_replica::cas_key(self.client.target.prefix,self.key,self.ws,self.origin,hash)
+}
+
+fn live_list(client : station_replica::S3Client, prefix : String) -> Result[Array[String],String] {
+  let keys : Array[String] = []
+  match station_replica::s3_list_prefix_pages(client,prefix,fn(page : Array[String]) -> Bool {
+    for key in page { keys.push(key) }
+    true
+  }) {
+    Ok(true) => Ok(keys)
+    _ => Err("Incomplete S3 copy listing")
+  }
+}
+
+fn LiveView::generations(self : LiveView) -> Result[Map[String,String],String] {
+  let heads : Map[String,String] = Map::new()
+  let prefix = self.base + "head/"
+  for key in live_list(self.client,prefix)? {
+    if !key.starts_with(prefix) || !key.ends_with(".enc") || key.length() <= prefix.length()+4 { return Err("Unknown S3 copy head") }
+    let gen = key.slice(prefix.length(),key.length()-4)
+    if !station_replica::is_gen(gen) { return Err("Unknown S3 copy head") }
+    heads.set(gen,key)
+  }
+  for pair in self.cat.entries("h:")? {
+    let (id,key) = pair
+    let gen = id.slice(2,id.length())
+    if !station_replica::is_gen(gen) { return Err("Unknown S3 copy generation") }
+    if key == "-" { let _ = heads.remove(gen) }
+    else { heads.set(gen,live_key(self.cat,"head",key)?) }
+  }
+  Ok(heads)
+}
+
+fn LiveView::get(self : LiveView, key : String, logical : String, head : Bool = false) -> Result[Option[Bytes],String] {
+  let sealed = match self.client.object_request("GET",key,Map::new(),Bytes::new(0)) {
+    Ok(bytes) => bytes
+    Err(NotFound) => return Ok(None)
+    Err(Offline) => return Err("S3 request failed or timed out")
+    Err(_) => return Err("Cannot read the S3 copy. Check bucket permissions.")
+  }
+  let ctx = station_replica::Sfb1Context::{ws:self.ws,origin:if head { self.tag } else { self.origin },logical_path:logical}
+  Ok(Some(station_replica::sfb1_open(self.key,ctx,sealed)?))
+}
+
+fn LiveView::read_head(self : LiveView, gen : String, key : String) -> Result[LiveHead,String] {
+  let raw = match self.get(key,"head/"+gen,head=true)? { Some(b) => b; None => return Err("Missing S3 copy head") }
+  let json = match base_codec::json_parse(raw.to_string()) { Ok(j) => j; Err(_) => return Err("Invalid S3 copy head") }
+  let head = match station_replica::as_head(json) {
+    Some(h) if h.v == 1 && h.gen == gen && h.workspace == self.ws && h.origin == self.origin => h
+    _ => return Err("Invalid S3 copy head")
+  }
+  let meta = station_replica::head_file_meta(json)?
+  for hash in meta.keys() {
+    if head.files.get(hash) != Some(meta[hash].orig_size) { return Err("Invalid S3 attachment index") }
+  }
+  let legacy = key == self.base + "head/" + gen + ".enc"
+  let logs = live_log_index(self.cat,head,json,legacy)?
+  let chunks : Map[String,Bool] = Map::new()
+  let manifests : Map[String,Bool] = Map::new()
+  match head.transcript_files { Some(tf) => { for hash in tf.keys() { chunks.set(hash,true) } }; None => () }
+  match head.transcript_manifest {
+    Some(root) => {
+      let resolved = station_replica::load_transcript_manifest(root,fn(hash : String, most : Int) -> Result[Option[Bytes],String] {
+        manifests.set(hash,true)
+        let bytes = self.get(self.old_file(hash),"files/"+hash)?
+        match bytes { Some(b) if b.length() > most => Err("S3 manifest exceeds the limit"); _ => Ok(bytes) }
+      })?
+      for hash in resolved.files.keys() { chunks.set(hash,true) }
+    }
+    None => ()
+  }
+  Ok(LiveHead::{head:head,meta:meta,key:key,legacy:legacy,digest:crypto::sha256_hex(raw),logs:logs,chunks:chunks,manifests:manifests})
+}
+
+fn LiveView::all_heads(self : LiveView, verified : Option[LiveHead] = None) -> Result[Map[String,LiveHead],String] {
+  let heads : Map[String,LiveHead] = Map::new()
+  let gens = self.generations()?
+  for gen in gens.keys() {
+    match verified {
+      Some(h) if h.key == gens[gen] && h.head.gen == gen => heads.set(gen,h)
+      _ => heads.set(gen,self.read_head(gen,gens[gen])?)
+    }
+  }
+  let _ = live_head_objects(heads)?
+  Ok(heads)
+}
+
+fn LiveView::stored(self : LiveView, hash : String) -> Result[Option[Bytes],String] {
+  let key = self.cat.get("c:"+hash)?.unwrap_or("")
+  if key == "" || self.cat.get("f:"+hash)? is None { return Err("Missing S3 copy reference") }
+  if key == "b:s:"+hash { return Ok(Some(self.cat.read_small(key)?)) }
+  self.get(live_key(self.cat,"cas",key)?,"cas/"+hash)
+}
+
+fn LiveView::read(self : LiveView, h : LiveHead, gen : String, name : String) -> Result[Option[Bytes],String] {
+  if gen != "" {
+    if gen != h.head.gen || !station_replica::is_batch(name) { return Err("Invalid S3 copy batch") }
+    let id = gen + "/" + name
+    let path = "log/" + id
+    let key = if h.legacy { self.base + path + ".enc" } else {
+      match h.logs.get(name) { Some(key) => key; None => return Err("Missing S3 copy batch") }
+    }
+    return self.get(key,path)
+  }
+  if !station_replica::is_hash(name) { return Err("Invalid S3 copy hash") }
+  match h.meta.get(name) {
+    Some(meta) => {
+      let hash = meta.stored_sha256
+      let stored = if h.legacy { self.get(self.old_cas(hash),"cas/"+hash)? } else { self.stored(hash)? }
+      let bytes = match stored { Some(b) => b; None => return Ok(None) }
+      if bytes.length().to_int64() != meta.stored_size || meta.orig_sha256 != name { return Err("Invalid S3 attachment") }
+      return Ok(Some(builders_replica::unpack_attachment(bytes,meta.codec,hash,meta.orig_size.to_int(),name,replica_zstd_decompress_bounded)?))
+    }
+    None => ()
+  }
+  if !h.legacy && !h.chunks.contains(name) { return Ok(None) }
+  if !h.manifests.contains(name) && h.chunks.contains(name) {
+    if !h.legacy { return self.stored(name) }
+    // Released v1 stations used files/. Only a 404 permits the alternate path.
+    match self.get(self.old_file(name),"files/"+name)? {
+      Some(b) => return Ok(Some(b))
+      None => return self.get(self.old_cas(name),"cas/"+name)
+    }
+  }
+  self.get(self.old_file(name),"files/"+name)
+}
+
+struct LiveRefs {
+  legacy : Map[String,Bool]
+  stored : Map[String,Bool]
+}
+
+fn LiveView::refs(self : LiveView, heads : Map[String,LiveHead]) -> LiveRefs {
+  let legacy : Map[String,Bool] = Map::new()
+  let stored : Map[String,Bool] = Map::new()
+  for gen in heads.keys() {
+    let h = heads[gen]
+    for hash in h.manifests.keys() { legacy.set(self.old_file(hash),true) }
+    for hash in h.head.files.keys() {
+      match h.meta.get(hash) {
+        Some(meta) if h.legacy => legacy.set(self.old_cas(meta.stored_sha256),true)
+        Some(meta) => stored.set(meta.stored_sha256,true)
+        None if h.legacy => legacy.set(self.old_file(hash),true)
+        None => ()
+      }
+    }
+    for hash in h.chunks.keys() {
+      if h.legacy {
+        legacy.set(self.old_cas(hash),true)
+        legacy.set(self.old_file(hash),true)
+      } else if !h.meta.contains(hash) { stored.set(hash,true) }
+    }
+    if h.legacy {
+      legacy.set(h.key,true)
+      for batch in h.head.batches { legacy.set(self.base+"log/"+gen+"/"+batch+".enc",true) }
+    }
+  }
+  LiveRefs::{legacy:legacy,stored:stored}
+}
+
+fn live_roots(client : station_replica::S3Client, ws : String, origin : String, cat : Catalog,
+  visit : (LiveHead) -> Result[Unit,String] = fn(_) { Ok(()) }) -> Result[Map[String,Bool],String] {
+  let view = LiveView::new(client,ws,origin,cat)?
+  let heads = view.all_heads()?
+  let refs = view.refs(heads)
+  for hash in refs.stored.keys() {
+    if cat.get("f:"+hash)? is None || cat.get("c:"+hash)? is None { return Err("Incomplete S3 copy index") }
+  }
+  for gen in heads.keys() { if !heads[gen].legacy { visit(heads[gen])? } }
+  Ok(refs.legacy)
+}

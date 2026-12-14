@@ -5,7 +5,7 @@ using the real pinned `pionc`.
 Verifies:
 1. Premature `_Exit(0)` + `panic` batch counterexample (Round-2 repro):
    batch [pass, _Exit(0), panic] MUST exit 1 with passed=1, unexpected_failed=2.
-2. Zero-match `--include-file-substr` MUST exit 2 (never silent 0/0 green).
+2. Zero-match `--include-file-substr` / `--include-name-substr` MUST exit 2 (never silent 0/0 green).
 3. Missing package dir MUST exit 2.
 4. Allowlist signature mismatch (wrong expected assertion line) MUST exit 1.
 5. Exact allowlist signature match on [pass, panic] exits 0 with expected_upstream_red=1.
@@ -18,6 +18,11 @@ Verifies:
 9. Allowlisted known-fail tests run in 1-test chunks, never splitting normal batches.
 10. `--fps 60,120` parses positive ints, rejects invalid values (exit 2), and passes
     `MBUI_TEST_FPS` per pass into `run_chunk` (both batch and isolated fallback).
+11. `--weights-file` LPT sharding, heavy-singleton isolation, invalid weight rejection.
+12. `--save-testbin` / `--reuse-testbin` round-trip and fail-closed metadata checks.
+13. The testbin comes from `pionc test --release --no-run --json -o <tmp>/testbin` (a stand-in
+    `pionc`): its env reaches the testbin, and a failed build, non-JSON output, `ok` not true,
+    zero or two binaries, a binary elsewhere or not executable, or a test list out of order exits 2.
 """
 from __future__ import annotations
 import json
@@ -151,6 +156,20 @@ def main() -> int:
             return 1
         print("PASS 2c: --include-file exact basename matching, validation, and union with --include-file-substr")
 
+        # 2d) --include-name-substr selects single tests by name (union with file selectors) and an unmatched one exits 2.
+        r2d_union = run_runner(
+            [exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion", "--include-name-substr", "exact_beta"],
+            env,
+        )
+        if r2d_union.returncode != 0 or "2/2 tests (total pkg tests=3" not in r2d_union.stdout:
+            sys.stderr.write(f"CASE 2d-union FAILED (rc={r2d_union.returncode}):\n{r2d_union.stdout}\n{r2d_union.stderr}\n")
+            return 1
+        r2d_bad = run_runner([exact_pkg, "--shard", "1/1", "--include-name-substr", "no_such_test"], env)
+        if r2d_bad.returncode != 2 or "no_such_test" not in r2d_bad.stderr:
+            sys.stderr.write(f"CASE 2d-bad FAILED (rc={r2d_bad.returncode}):\n{r2d_bad.stdout}\n{r2d_bad.stderr}\n")
+            return 1
+        print("PASS 2d: --include-name-substr selects by test name, unions with file selectors, rejects 0 matches")
+
         # 3) Missing package -> exit 2
         r3 = run_runner([os.path.join(tmp, "missing_pkg"), "--shard", "1/1"], env)
         if r3.returncode != 2:
@@ -269,7 +288,7 @@ def main() -> int:
         if r8.returncode != 1 or "passed=0, expected_upstream_red=0, unexpected_failed=1" not in r8.stdout:
             sys.stderr.write(f"CASE 8 FAILED (rc={r8.returncode}):\n{r8.stdout}\n{r8.stderr}\n")
             return 1
-        print("PASS 8/10: wasm32-only file before native test preserves exact index via [targets]+testmeta (exit 1)")
+        print("PASS 8/10: wasm32-only file before native test preserves exact index via [targets]+pionc's test list (exit 1)")
 
         # 9) Known-fail and heavy tests are isolated into 1-test chunks so normal passing batches never re-run
         sys.path.insert(0, SCRIPT_DIR)
@@ -423,63 +442,81 @@ def main() -> int:
             return 1
         print("PASS 12/12: --save-testbin / --reuse-testbin reuse and fail-closed metadata checks")
 
-        # 13) prepare_isolated_cas shares sibling git cache and obj/sig/rt/usig/hstat while keeping pins/priv_obj/testbin/testmeta real dirs
-        pion_root = os.path.join(tmp, "pion_home")
-        sibling_git = os.path.join(pion_root, "git")
-        cas_root = os.path.join(pion_root, "cas")
-        os.makedirs(sibling_git)
-        os.makedirs(cas_root)
-        iso_tmp_a = os.path.join(tmp, "iso_a")
-        os.makedirs(iso_tmp_a)
-        iso_a, tb_a, tm_a = runner_mod.prepare_isolated_cas(cas_root, iso_tmp_a)
-        if os.path.realpath(os.path.join(iso_a, "git")) != os.path.realpath(sibling_git):
-            sys.stderr.write(f"CASE 13-sibling-git FAILED: {os.path.realpath(os.path.join(iso_a, 'git'))} != {os.path.realpath(sibling_git)}\n")
+        # 13) pionc's build-only JSON contract, through a stand-in `pionc` (PIONC) whose answer MODE picks
+        stub_pionc = os.path.join(tmp, "stub_pionc.py")
+        open(stub_pionc, "w").write("\n".join([
+            "#!/usr/bin/env python3",
+            "import json, os, sys",
+            "args = sys.argv[1:]",
+            "mode = os.environ['STUB_MODE']",
+            "if args[:5] != ['test', '--release', '--no-run', '--json', '-o'] or len(args) != 7:",
+            "    print(f'unexpected pionc args {args}', file=sys.stderr); sys.exit(9)",
+            "if 'MBUI_TEST_MOTION' in os.environ or 'MBUI_TEST_FPS' in os.environ:",
+            "    print('motion/fps env leaked into the build', file=sys.stderr); sys.exit(9)",
+            "out = args[5]",
+            "if mode == 'rc':",
+            "    print('error: link failed', file=sys.stderr); sys.exit(1)",
+            "if mode == 'notjson':",
+            "    print('built pkg_exact (3 test(s))'); sys.exit(0)",
+            "open(out, 'w').write('\\n'.join([",
+            "    '#!/usr/bin/env python3',",
+            "    'import os, sys',",
+            "    'if os.environ.get(\\'PION_TEST_PKG_DIR\\') != \\'/stub/pkg\\': sys.exit(3)',",
+            "    'tok = sys.argv[2]',",
+            "    'print(tok)',",
+            "    'for _ in sys.argv[3:]: print(tok)',",
+            "]) + '\\n')",
+            "os.chmod(out, 0o644 if mode == 'noexec' else 0o755)",
+            "names = ['exact_alpha', 'exact_beta', 'extra_alpha_must_not_run']",
+            "if mode == 'order':",
+            "    names = ['exact_beta', 'exact_alpha', 'extra_alpha_must_not_run']",
+            "entry = {'package': 'pkg_exact', 'binary': out, 'env': {'PION_TEST_PKG_DIR': '/stub/pkg'}, 'tests': names, 'selected': [0, 1, 2]}",
+            "if mode == 'elsewhere':",
+            "    other = out + '.other'",
+            "    os.rename(out, other)",
+            "    entry['binary'] = other",
+            "bins = {'zero': [], 'two': [entry, entry]}.get(mode, [entry])",
+            "print(json.dumps({'ok': mode != 'notok', 'no_run': True, 'binaries': bins}))",
+        ]) + "\n")
+        os.chmod(stub_pionc, 0o755)
+        stub_env = dict(env, PIONC=stub_pionc, MBUI_TEST_MOTION="judge")
+        r13_ok = run_runner(
+            [exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion", "--fps", "60,120"],
+            dict(stub_env, STUB_MODE="ok"),
+        )
+        if r13_ok.returncode != 0 or r13_ok.stdout.count("passed=1, expected_upstream_red=0, unexpected_failed=0") != 2:
+            sys.stderr.write(f"CASE 13-ok FAILED (rc={r13_ok.returncode}):\n{r13_ok.stdout}\n{r13_ok.stderr}\n")
             return 1
-        for sub in ("obj", "sig", "ccver", "ssa", "bin", "rt", "usig", "hstat"):
-            if os.path.realpath(os.path.join(iso_a, sub)) != os.path.realpath(os.path.join(cas_root, sub)):
-                sys.stderr.write(f"CASE 13-sub FAILED for {sub}\n")
+        saved13 = os.path.join(tmp, "saved13", "stub.testbin")
+        r13_save = run_runner(
+            [exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion", "--save-testbin", saved13],
+            dict(stub_env, STUB_MODE="ok"),
+        )
+        r13_reuse = run_runner(
+            [exact_pkg, "--shard", "1/1", "--include-file", "beta_test.pion", "--reuse-testbin", saved13],
+            dict(stub_env, STUB_MODE="rc"),
+        )
+        if r13_save.returncode != 0 or r13_reuse.returncode != 0 or "passed=1" not in r13_reuse.stdout:
+            sys.stderr.write(
+                f"CASE 13-reuse-env FAILED (save rc={r13_save.returncode}, reuse rc={r13_reuse.returncode}):\n"
+                f"{r13_save.stdout}\n{r13_save.stderr}\n{r13_reuse.stdout}\n{r13_reuse.stderr}\n"
+            )
+            return 1
+        for mode, needle in (
+            ("rc", "pionc test --no-run failed"),
+            ("notjson", "printed no JSON"),
+            ("notok", "did not report ok"),
+            ("zero", "pionc reported 0"),
+            ("two", "pionc reported 2"),
+            ("noexec", "missing or not executable"),
+            ("elsewhere", "not the asked"),
+            ("order", "first diff at idx 0"),
+        ):
+            r13 = run_runner([exact_pkg, "--shard", "1/1", "--include-file", "alpha_test.pion"], dict(stub_env, STUB_MODE=mode))
+            if r13.returncode != 2 or needle not in r13.stderr:
+                sys.stderr.write(f"CASE 13-{mode} FAILED (expected rc=2 with {needle!r}, got {r13.returncode}):\n{r13.stdout}\n{r13.stderr}\n")
                 return 1
-        for real_sub in ("pins", "priv_obj", "testbin", "testmeta"):
-            p = os.path.join(iso_a, real_sub)
-            if not os.path.isdir(p) or os.path.islink(p):
-                sys.stderr.write(f"CASE 13-real-dir FAILED: {real_sub} must be a real directory, not a symlink\n")
-                return 1
-        if os.path.islink(tb_a) or os.path.islink(tm_a):
-            sys.stderr.write("CASE 13-isolated FAILED: testbin/testmeta must not be symlinks\n")
-            return 1
-        # When cas_dir itself has a git/ subdir, prefer it over sibling
-        cas_with_git = os.path.join(pion_root, "custom_cas")
-        os.makedirs(os.path.join(cas_with_git, "git"))
-        iso_tmp_b = os.path.join(tmp, "iso_b")
-        os.makedirs(iso_tmp_b)
-        iso_b, _, _ = runner_mod.prepare_isolated_cas(cas_with_git, iso_tmp_b)
-        if os.path.realpath(os.path.join(iso_b, "git")) != os.path.realpath(os.path.join(cas_with_git, "git")):
-            sys.stderr.write("CASE 13-cas-git FAILED: did not prefer cas_dir/git when present\n")
-            return 1
-        # resolve_shard_tmp_parent always returns a dir on the same st_dev as cas_dir (or None when system temp shares st_dev)
-        parent_a = runner_mod.resolve_shard_tmp_parent(cas_root)
-        eff_tmp_a = parent_a if parent_a is not None else tempfile.gettempdir()
-        if os.stat(eff_tmp_a).st_dev != os.stat(cas_root).st_dev:
-            sys.stderr.write(f"CASE 13-same-dev FAILED: {eff_tmp_a} st_dev != {cas_root} st_dev\n")
-            return 1
-        # Simulate cross-filesystem /tmp (st_dev mismatch) -> must return cas_root's parent dir
-        orig_stat = runner_mod.os.stat
-        fake_tmp = os.path.realpath(tempfile.gettempdir())
-        class _DiffDev:
-            st_dev = orig_stat(cas_root).st_dev + 999999
-        def _fake_stat(path, *a, **kw):
-            if os.path.realpath(path) == fake_tmp:
-                return _DiffDev()
-            return orig_stat(path, *a, **kw)
-        runner_mod.os.stat = _fake_stat
-        try:
-            parent_xdev = runner_mod.resolve_shard_tmp_parent(cas_root)
-        finally:
-            runner_mod.os.stat = orig_stat
-        if parent_xdev != os.path.abspath(pion_root):
-            sys.stderr.write(f"CASE 13-xdev FAILED: expected {os.path.abspath(pion_root)!r}, got {parent_xdev!r}\n")
-            return 1
-        print("PASS 13/13: prepare_isolated_cas & resolve_shard_tmp_parent (same-dev, xdev, real pins/priv_obj, symlinked git+buckets)")
+        print("PASS 13/13: pionc test --no-run --json testbin contract (env carried through save/reuse, 8 fail-closed answers exit 2)")
 
     print("OK: all 13 ci_run_sharded_tests.py self-tests passed")
     return 0

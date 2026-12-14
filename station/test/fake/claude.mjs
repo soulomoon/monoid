@@ -157,6 +157,7 @@ async function turn(text) {
     const all = await message(Array.from({ length: k }, (_, i) => `d${i} `), 0, async (i) => {
       while (i === k && !interrupted && steers.length === 0) await pause();
     });
+    if (interrupted && dump && fs.existsSync(dump + ".interrupt")) await gate(dump + ".interrupt");
     if (interrupted) result({ subtype: "error_during_execution", is_error: true, result: "" });
     else result({ result: all });
   } else if (text.startsWith("gate:")) {

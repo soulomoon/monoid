@@ -1,0 +1,227 @@
+// Regression tests for DuplexWriter (`write_k`) and screen `tap_k` running inside live `effect` tasks:
+// real mesh `istream.write` / `istream.tap` suspend via `Deferred::wait_k`, which panics
+// `effect: not inside a task` if invoked directly from `ClientCore::handle`, `rt.after_with`, or an
+// ended open fiber. Every check panics on its own, kept in `--release`.
+
+import "effect"
+import "mesh"
+
+test "duplex task: screen DuplexWriter runs suspending write_k in an effect task for wire calls, look timer, open writes, and interrupts on close" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = dl_core(rt, st, KeptSim::new(rt))
+  let wrote : Array[Bytes] = []
+  let pending : Array[effect::Deferred[Unit]] = []
+  let interrupted : Array[Int] = [0]
+  let closed : Array[Bool] = [false]
+  let open_ks : Array[(effect::Exit[StationDuplex]) -> Unit] = []
+  let streams = StationStreams::{
+    bulk_lanes: fn() -> Int { 1 },
+    read_k: fn(_m, _p, _h, _b, _oh, _op, _k) -> Unit { () },
+    duplex_k: Some(fn(_m, _p, _h, _more, k) -> Unit { open_ks.push(k) }),
+    screen_k: None,
+  }
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS, streams=Some(streams))
+  sv_screens(core, "[{\"id\":\"s1\",\"title\":\"Browser\",\"kind\":\"browser\",\"clipboard\":[\"text\"]}]")
+  sv_open(core, 110, ",\"maxWidth\":1280,\"maxHeight\":720,\"control\":true,\"sound\":false")
+  let _ = rt.run_ready()
+  sx_must(open_ks.length() == 1, "screen stream open asked")
+  (open_ks[0])(effect::Exit::Succeeded(StationDuplex::{
+    status: 200,
+    headers: [],
+    take_k: fn(tk : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+      let hold : effect::Deferred[Option[Bytes]] = effect::Deferred::new()
+      hold.wait_k(tk)
+    },
+    write_k: fn(bytes : Bytes, wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      wrote.push(bytes)
+      let done : effect::Deferred[Unit] = effect::Deferred::new()
+      pending.push(done)
+      done.wait_k(fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => interrupted[0] = interrupted[0] + 1
+          _ => ()
+        }
+        wk(ex)
+      })
+    },
+    close: fn() -> Unit { closed[0] = true },
+  }))
+  let _ = rt.run_ready()
+  // Opening with sound=false queues a sound frame immediately; write_k must run inside a live effect task.
+  sx_must(wrote.length() == 1 && wrote[0][0].to_int() == SCREEN_SOUND && pending.length() == 1, "open sound write suspended in task")
+  // Queue multiple writes from handle_wire (outside any effect task) while the first write is still in flight.
+  let _ = sv_call(core, 111, "screen.ack", "{\"view\":\"v110\",\"ts\":1000}")
+  let _ = sv_call(core, 112, "screen.input", "{\"view\":\"v110\",\"input\":{\"t\":\"text\",\"text\":\"hi\"}}")
+  let _ = sv_call(core, 113, "screen.keyframe", "{\"view\":\"v110\"}")
+  let _ = sv_call(core, 114, "screen.clipboard", "{\"view\":\"v110\",\"text\":\"cp\"}")
+  let _ = rt.run_ready()
+  sx_must(wrote.length() == 1, "only one write in flight at a time")
+  for i in 0..<4 {
+    let _ = pending[i].succeed(())
+    let _ = rt.run_ready()
+    sx_must(wrote.length() == i + 2, "next queued frame pumped in order: " + i.to_string())
+  }
+  sx_must(wrote[1][0].to_int() == SCREEN_ACK && wrote[2][0].to_int() == SCREEN_INPUT && wrote[3][0].to_int() == SCREEN_KEYFRAME && wrote[4][0].to_int() == SCREEN_SET_CLIPBOARD, "all wire frames ordered")
+  let _ = pending[4].succeed(())
+  let _ = rt.run_ready()
+  // screen.look fires from rt.after_with (outside a task); its write_k must also run inside a task.
+  let _ = sv_call(core, 115, "screen.look", "{\"view\":\"v110\",\"region\":{\"x\":0,\"y\":0,\"w\":0.5,\"h\":0.5},\"width\":640,\"height\":480}")
+  rt.advance(200)
+  let _ = rt.run_ready()
+  sx_must(wrote.length() == 6 && wrote[5][0].to_int() == SCREEN_LOOK && pending.length() == 6, "look timer write suspended in task")
+  // Queue one more frame behind the suspended look write, then cancel the view: in-flight write is interrupted and queued write dropped.
+  let _ = sv_call(core, 116, "screen.ack", "{\"view\":\"v110\",\"ts\":2000}")
+  let _ = core.handle_wire("{\"id\":110,\"cancel\":true}")
+  let _ = rt.run_ready()
+  sx_must(closed[0] && interrupted[0] == 1 && wrote.length() == 6, "cancel interrupts active write fiber and drops queued writes")
+  core.stop()
+}
+
+test "duplex task: suspending screen tap_k runs inside an effect task on open and reopen, and interrupts on stream close" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = dl_core(rt, st, KeptSim::new(rt))
+  let open_ks : Array[(effect::Exit[ScreenSocket]) -> Unit] = []
+  let tap_defs : Array[effect::Deferred[mesh::Tapped]] = []
+  let tap_interrupted : Array[Int] = [0]
+  let reads_started : Array[Int] = [0]
+  let streams = StationStreams::{
+    bulk_lanes: fn() -> Int { 1 },
+    read_k: fn(_m, _p, _h, _b, _oh, _op, _k) -> Unit { () },
+    duplex_k: None,
+    screen_k: Some(fn(_path, _headers, _peek, _ask_of, k) -> Unit { open_ks.push(k) }),
+  }
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS, streams=Some(streams))
+  sv_screens(core, "[{\"id\":\"s1\",\"title\":\"Browser\",\"kind\":\"browser\"}]")
+  let make_sock = fn(idx : Int) -> ScreenSocket {
+    ScreenSocket::{
+      d: StationDuplex::{
+        status: 200,
+        headers: [],
+        take_k: fn(tk : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+          reads_started[0] = reads_started[0] + 1
+          let hold : effect::Deferred[Option[Bytes]] = effect::Deferred::new()
+          hold.wait_k(tk)
+        },
+        write_k: fn(_b : Bytes, wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          let done : effect::Deferred[Unit] = effect::Deferred::new()
+          let _ = done.succeed(())
+          done.wait_k(wk)
+        },
+        close: fn() -> Unit { () },
+      },
+      tap_k: Some(fn(_call : Int64, _cursor : Bool, tk : (mesh::Tapped) -> Unit) -> Unit {
+        let _ = idx
+        let d : effect::Deferred[mesh::Tapped] = effect::Deferred::new()
+        tap_defs.push(d)
+        d.wait_k(fn(ex : effect::Exit[mesh::Tapped]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(t) => tk(t)
+            effect::Exit::Interrupted => {
+              tap_interrupted[0] = tap_interrupted[0] + 1
+              tk(mesh::Tapped::NotTapped)
+            }
+            effect::Exit::Failed(_) => tk(mesh::Tapped::NotTapped)
+          }
+        })
+      }),
+      datagrams: false,
+      replaced_k: None,
+      link: None,
+    }
+  }
+  sv_open(core, 78, ",\"maxWidth\":1280,\"maxHeight\":720,\"control\":true,\"cursorUpdates\":true")
+  let _ = rt.run_ready()
+  sx_must(open_ks.length() == 1, "first open")
+  (open_ks[0])(effect::Exit::Succeeded(make_sock(0)))
+  let _ = rt.run_ready()
+  sx_must(tap_defs.length() == 1 && reads_started[0] == 0, "initial tap_k parked in task before reading")
+  let _ = tap_defs[0].succeed(mesh::Tapped::TappedCursor)
+  let _ = rt.run_ready()
+  sx_must(reads_started[0] == 1, "read began after tap resolved")
+  // Reopen via screen.bounds (takes the r.ready path in screen_attempt): tap_k must still run in a live task.
+  let _ = sv_call(core, 79, "screen.bounds", "{\"view\":\"v78\",\"maxWidth\":800,\"maxHeight\":600,\"quality\":\"qhd\"}")
+  let _ = rt.run_ready()
+  sx_must(open_ks.length() == 2, "reopen asked")
+  (open_ks[1])(effect::Exit::Succeeded(make_sock(1)))
+  let _ = rt.run_ready()
+  sx_must(tap_defs.length() == 2 && reads_started[0] == 1, "reopen tap_k parked in task before reading")
+  // Auth moves while tap_k is still suspended: tap fiber is interrupted and no read begins on the closed stream.
+  let _ = core.auth.bump_workspace(OPS_WS)
+  let _ = rt.run_ready()
+  sx_must(tap_interrupted[0] == 1 && reads_started[0] == 1, "closing stream mid-tap interrupts tap_k fiber without starting reads")
+  core.stop()
+}
+
+test "duplex task: farview.send, terminal.input, and preview.socket.send run suspending write_k inside an effect task" {
+  let rt = effect::Runtime::new()
+  let st = FileStation::new()
+  let core = dl_core(rt, st, KeptSim::new(rt))
+  let open_ks : Array[(String, (effect::Exit[StationDuplex]) -> Unit)] = []
+  let wrote : Array[(String, Bytes)] = []
+  let pending : Array[effect::Deferred[Unit]] = []
+  let streams = StationStreams::{
+    bulk_lanes: fn() -> Int { 1 },
+    read_k: fn(_m, _p, _h, _b, _oh, _op, _k) -> Unit { () },
+    duplex_k: Some(fn(_m, path, _h, _more, k) -> Unit { open_ks.push((path, k)) }),
+    screen_k: None,
+  }
+  core.attach_station_transport(DL_ST, st.transport(), workspace=OPS_WS, streams=Some(streams))
+  sx_terminals(core, "[{\"id\":\"t1\",\"by\":\"lin\",\"cwd\":\"/w\"}]")
+  let make_duplex = fn(tag : String, status : Int, first : Option[Bytes]) -> StationDuplex {
+    let first_buf : Array[Bytes] = match first { Some(b) => [b]; None => [] }
+    StationDuplex::{
+      status,
+      headers: [],
+      take_k: fn(tk : (effect::Exit[Option[Bytes]]) -> Unit) -> Unit {
+        if first_buf.length() > 0 {
+          let b = first_buf[0]
+          first_buf.clear()
+          tk(effect::Exit::Succeeded(Some(b)))
+        } else {
+          let hold : effect::Deferred[Option[Bytes]] = effect::Deferred::new()
+          hold.wait_k(tk)
+        }
+      },
+      write_k: fn(bytes : Bytes, wk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        wrote.push((tag, bytes))
+        let done : effect::Deferred[Unit] = effect::Deferred::new()
+        pending.push(done)
+        done.wait_k(wk)
+      },
+      close: fn() -> Unit { () },
+    }
+  }
+  // 1. Farview
+  sx_farview(core, 201)
+  let _ = rt.run_ready()
+  (open_ks[0].1)(effect::Exit::Succeeded(make_duplex("fv", 200, None)))
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":202,\"call\":\"farview.send\",\"params\":{\"view\":\"v1\"}}", bytes=Some("fv-hi".to_bytes()))
+  let _ = rt.run_ready()
+  sx_must(wrote.length() == 1 && wrote[0].0 == "fv" && bytes_to_str(wrote[0].1) == "fv-hi", "farview write_k ran in task")
+  let _ = pending[0].succeed(())
+  let _ = rt.run_ready()
+  // 2. Terminal
+  let _ = dl_call(core, 203, "terminal.view", "{\"station\":\"" + DL_ST + "\",\"terminal\":\"t1\",\"view\":\"tv\",\"cols\":80,\"rows\":24}")
+  let _ = rt.run_ready()
+  (open_ks[1].1)(effect::Exit::Succeeded(make_duplex("term", 200, Some(sx_frame(3, "{\"id\":\"t1\",\"types\":true,\"inband\":true}")))))
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":204,\"call\":\"terminal.input\",\"params\":{\"view\":\"tv\",\"text\":\"ls\"}}")
+  let _ = rt.run_ready()
+  sx_must(wrote.length() == 2 && wrote[1].0 == "term" && wrote[1].1[0].to_int() == 16, "terminal write_k ran in task")
+  let _ = pending[1].succeed(())
+  let _ = rt.run_ready()
+  // 3. Preview socket
+  let _ = dl_call(core, 205, "preview.socket", "{\"station\":\"" + DL_ST + "\",\"port\":5180,\"path\":\"/ws\",\"socket\":\"ps1\"}")
+  let _ = rt.run_ready()
+  (open_ks[2].1)(effect::Exit::Succeeded(make_duplex("ps", 101, None)))
+  let _ = rt.run_ready()
+  let _ = core.handle_wire("{\"id\":206,\"call\":\"preview.socket.send\",\"params\":{\"socket\":\"ps1\",\"text\":\"ping\"}}")
+  let _ = rt.run_ready()
+  sx_must(wrote.length() == 3 && wrote[2].0 == "ps", "preview socket write_k ran in task")
+  let _ = pending[2].succeed(())
+  let _ = rt.run_ready()
+  core.stop()
+}

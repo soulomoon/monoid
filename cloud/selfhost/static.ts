@@ -3,7 +3,7 @@
 // its _headers says, and what is not there as its wrangler file's not_found_handling says (HANDLING). The web app's
 // answers go through src/web.ts as stillfail-web's do, and its pages say where this cloud's preview host is
 // (<meta name="stillfail-preview">, web/src/previewOrigin.ts), which a build made for any cloud cannot know.
-import { serveWeb } from "../src/web.ts";
+import { serveAdmin, serveWeb } from "../src/web.ts";
 
 export type StaticEnv = {
   FILES: Fetcher;
@@ -82,6 +82,8 @@ function withPreview(answer: Response, preview: string): Response {
 
 export default {
   async fetch(request: Request, env: StaticEnv): Promise<Response> {
+    // (the console's as stillfail-admin's: its hashed files kept for good, nothing else)
+    if (env.SITE === "admin") return serveAdmin(request, (r) => serveFiles(r, env));
     if (env.SITE !== "web") return serveFiles(request, env);
     const answer = await serveWeb(request, { PUBLIC_ORIGIN: env.PUBLIC_ORIGIN, PUBLIC_ORIGIN_ALIASES: env.PUBLIC_ORIGIN_ALIASES ?? undefined, BETA_ORIGIN: env.BETA_ORIGIN ?? undefined }, (r) => serveFiles(r, env));
     return env.PREVIEW_ORIGIN ? withPreview(answer, env.PREVIEW_ORIGIN) : answer;

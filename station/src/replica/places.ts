@@ -13,6 +13,8 @@ import { type Fs, type Stat, direct } from "../drive/fs.ts";
 import { BATCH, GEN, HASH, STATION, WORKSPACE, type Head, asHead, genMade, isHex64 } from "./format.ts";
 import { MANIFEST_MAX_BYTES, type ResolvedManifest, loadTranscriptManifest, manifestAllRefs, readStreamBounded } from "./manifest.ts";
 import { isSkippableSendFileError, openVerifiedFile } from "./verified-file.ts";
+import { HEAD_PATCH_MOST, applyPatch } from "./patch.ts";
+import { HeadMoved } from "./head-moved.ts";
 import { log } from "../ops/log.ts";
 
 /// What a place holds of one station's copies in a workspace: each generation (its head, its batches) and the files.
@@ -22,15 +24,25 @@ export const nothingHeld = (): Held => ({ gens: [], files: [] });
 
 export const DROP_FILES_PAGE = 2000;
 
+/// The head a place last answered it holds of a generation: its digest, and its bytes where small enough to patch.
+export type HeadBase = { digest: string; bytes?: Buffer };
+
 export interface Place {
   held(ws: string, origin: string): Promise<Held>;
   /// A batch or the head of a generation (`head` optional parsed object avoids redundant JSON.parse in places like S3Place).
   put(ws: string, origin: string, gen: string, kind: "batch" | "head", name: string, bytes: Buffer, head?: Head): Promise<void>;
   /// A file, by its hash, read from `source` (a path on this station) or given whole.
-  putFile(ws: string, origin: string, hash: string, source: string | Buffer): Promise<void>;
+  withPublication?<T>(ws: string, origin: string, run: () => Promise<T>): Promise<T>;
+  putFile(ws: string, origin: string, hash: string, source: string | Buffer, role?: "attachment" | "chunk", size?: number): Promise<void>;
   drop(ws: string, origin: string, gen: string, batches: string[], files: string[], opts?: { allowCurrentGenTranscripts?: boolean }): Promise<void>;
+  /// A head put that answers the digest of the head the place holds after it (undefined: it says none), sent as a patch of
+  /// `base` (the head it last answered it holds) where the place takes patches (peers.ts `PeerPlace.putHead`).
+  putHead?(ws: string, origin: string, gen: string, bytes: Buffer, base: HeadBase | undefined): Promise<string | undefined>;
   /// Optional post-head orphan file cleanup (e.g. S3Place after crash recovery when all heads are verified).
   pruneOrphans?(ws: string, origin: string, liveHead?: Head): Promise<void>;
+  /// Optional retirement of older generations' heads/batches once `currentGen` is fully synced (e.g. S3Place),
+  /// releasing `k.others` protection on deleted sessions' attachments.
+  retireOldGens?(ws: string, origin: string, currentGen: string): Promise<string[]>;
 }
 
 function check(ws: string, origin: string, gen?: string): void {
@@ -38,6 +50,8 @@ function check(ws: string, origin: string, gen?: string): void {
 }
 
 const PIECE = 1 << 20;
+/// The most of a held head read back to hash it (peers.ts `MOST`).
+const MOST_HEAD_READ = 256 * 1024 * 1024;
 
 async function* oneOf(bytes: Buffer): AsyncIterable<Buffer> {
   yield bytes;
@@ -47,7 +61,7 @@ const MAX_META_ENTRIES = 512;
 const MAX_FILES_ENTRIES = 8;
 const MAX_CACHED_FILE_HASHES = 500_000;
 
-type HeadMeta = { mtimeMs: number; size: number; to: number; partial: boolean; batches: string[]; manifestRoot?: string };
+type HeadMeta = { mtimeMs: number; size: number; to: number; partial: boolean; batches: string[]; manifestRoot?: string; lastRun?: { run: string; from: number } };
 type HeadFilesEntry = {
   mtimeMs: number;
   size: number;
@@ -154,6 +168,7 @@ export class FolderPlace implements Place {
       partial: head.partial === true,
       batches: [...head.batches],
       ...(head.transcriptManifest !== undefined ? { manifestRoot: head.transcriptManifest } : {}),
+      ...(head.runs.length > 0 ? { lastRun: { ...head.runs[head.runs.length - 1]! } } : {}),
     };
     this.#setMeta(key, meta);
     if (!cacheFiles) {
@@ -476,71 +491,118 @@ export class FolderPlace implements Place {
       if (await this.#exists(join(dir, "log", name))) return;
       await this.#whole(join(dir, "log", name), oneOf(bytes));
     } else {
-      const head = asHead(JSON.parse(bytes.toString("utf8")));
-      if (head === null || head.gen !== gen || head.origin !== origin || head.workspace !== ws) throw new Error("not a head of this copy");
-      if (head.partial === true && head.transcriptManifest !== undefined) {
-        throw new Error("partial head must not reference transcriptManifest");
-      }
-      await this.#withLock(ws, origin, async () => {
-        // A head never goes back: one strictly older than what is held is ignored; same-to heads are checked
-        // symmetrically below after validating incoming batches/manifest so conflicts throw explicitly.
-        // Strict mode: only ENOENT returns null; stat/readAll I/O errors, corrupted JSON, or corrupt manifests abort.
-        const wasInfo = await this.#headMetaStrict(ws, origin, gen);
-        const was = wasInfo?.meta ?? null;
-        if (was !== null && was.to > head.to) return;
-        for (const b of head.batches) if (!(await this.#exists(join(dir, "log", b)))) throw new Error(`batch ${b} is not here yet`);
-        let resolvedIncoming: ResolvedManifest | undefined;
-        let manifestRefs: Set<string> | undefined;
-        if (head.transcriptManifest !== undefined) {
-          const resolved = await this.#resolveHeadManifest(ws, origin, head);
-          if (resolved === null) throw new Error("transcript manifest could not be resolved");
-          const filesDir = join(this.dir(ws, origin), "files");
-          for (const chunkHash in resolved.files) {
-            if (Object.hasOwn(resolved.files, chunkHash) && !(await this.#exists(join(filesDir, chunkHash)))) {
-              throw new Error(`transcript chunk ${chunkHash} is not here yet`);
-            }
-          }
-          resolvedIncoming = resolved;
-          manifestRefs = manifestAllRefs(resolved);
-        }
-        if (was !== null && was.to === head.to) {
-          // Under #withLock, reuse the head already read on cache miss (avoiding redundant readAll) or read strictly.
-          const existing = wasInfo?.head ?? await this.#readHeadStrict(join(dir, "head.json"), ws, origin, gen);
-          let existingTf: Record<string, number>;
-          if (existing.transcriptManifest !== undefined) {
-            let resolvedExisting: ResolvedManifest | null;
-            try {
-              resolvedExisting = await this.#resolveHeadManifest(ws, origin, existing);
-            } catch {
-              throw new Error("head conflict: existing same-to head manifest unreadable");
-            }
-            if (resolvedExisting === null) {
-              throw new Error("head conflict: existing same-to head manifest unreadable");
-            }
-            existingTf = { ...(existing.transcriptFiles ?? {}), ...resolvedExisting.files };
-          } else {
-            existingTf = existing.transcriptFiles ?? {};
-          }
-          const incomingTf = resolvedIncoming !== undefined
-            ? { ...(head.transcriptFiles ?? {}), ...resolvedIncoming.files }
-            : (head.transcriptFiles ?? {});
-          const sameCore = sameBatches(head.batches, existing.batches) && sameFileMap(head.files, existing.files);
-          if (!was.partial) {
-            // Existing full head at same `to`: never overwrite disk. Succeed idempotently ONLY if existing
-            // already covers incoming (replay, made-only bump, or subset partial); throw on conflict.
-            if (sameCore && isSubsetFileMap(incomingTf, existingTf)) return;
-            throw new Error("head conflict: existing same-to full head does not cover incoming head");
-          }
-          // Existing partial head at same `to`: only allow upgrade/replacement when incoming strictly covers
-          // existing (`incomingTf ⊇ existingTf`); throw explicit conflict otherwise.
-          if (!sameCore || !isSubsetFileMap(existingTf, incomingTf)) {
-            throw new Error("head conflict: incoming head does not cover existing same-to partial head");
-          }
-        }
-        const st = await this.#whole(join(dir, "head.json"), oneOf(bytes));
-        this.#cacheHead(`${ws}\n${origin}\n${gen}`, st, head, manifestRefs);
-      });
+      await this.putWholeHead(ws, origin, gen, bytes);
     }
+  }
+
+  /// A whole head put: checked against what is held (never back, same-`to` rules), written verbatim; given `base`, only
+  /// onto the head held that hashes to it (`head base mismatch` else: its sender's levelling starts again from what is
+  /// held, where another run's head is found `behind`). Answers the SHA-256 of the `head.json` bytes held after it (that
+  /// of `bytes` where they were written, of the head kept where not).
+  async putWholeHead(ws: string, origin: string, gen: string, bytes: Buffer, base?: string): Promise<string> {
+    check(ws, origin, gen);
+    return this.#withLock(ws, origin, async () => {
+      if (base !== undefined) await this.#heldIs(ws, origin, gen, base, MOST_HEAD_READ);
+      return this.#putHeadLocked(ws, origin, gen, bytes);
+    });
+  }
+
+  async #heldIs(ws: string, origin: string, gen: string, base: string, most: number): Promise<Buffer> {
+    const held = await this.#readBoundedPath(join(this.dir(ws, origin), gen, "head.json"), most).catch(() => null);
+    if (held === null || createHash("sha256").update(held).digest("hex") !== base) throw new Error("head base mismatch");
+    return held;
+  }
+
+  /// A head sent as a patch of the head held (patch.ts): applied to the `head.json` bytes held now, which must hash to
+  /// `base`, giving bytes that must hash to `target`, then put as a whole head, all under the copy's lock.
+  async putHeadPatch(ws: string, origin: string, gen: string, base: string, target: string, size: number, patch: Buffer): Promise<string> {
+    check(ws, origin, gen);
+    return this.#withLock(ws, origin, async () => {
+      const bytes = applyPatch(await this.#heldIs(ws, origin, gen, base, HEAD_PATCH_MOST), patch, size);
+      if (createHash("sha256").update(bytes).digest("hex") !== target) throw new Error("head patch does not apply: target");
+      return this.#putHeadLocked(ws, origin, gen, bytes);
+    });
+  }
+
+  async #digestOf(dir: string): Promise<string> {
+    const held = await this.#readBoundedPath(join(dir, "head.json"), MOST_HEAD_READ);
+    return createHash("sha256").update(held ?? Buffer.alloc(0)).digest("hex");
+  }
+
+  async #putHeadLocked(ws: string, origin: string, gen: string, bytes: Buffer): Promise<string> {
+    const dir = join(this.dir(ws, origin), gen);
+    const head = asHead(JSON.parse(bytes.toString("utf8")));
+    if (head === null || head.gen !== gen || head.origin !== origin || head.workspace !== ws) throw new Error("not a head of this copy");
+    if (head.partial === true && head.transcriptManifest !== undefined) {
+      throw new Error("partial head must not reference transcriptManifest");
+    }
+    // A head never goes back: one strictly older than what is held is ignored; same-to heads are checked
+    // symmetrically below after validating incoming batches/manifest so conflicts throw explicitly.
+    // Strict mode: only ENOENT returns null; stat/readAll I/O errors, corrupted JSON, or corrupt manifests abort.
+    const wasInfo = await this.#headMetaStrict(ws, origin, gen);
+    const was = wasInfo?.meta ?? null;
+    if (was !== null && was.to > head.to) return await this.#digestOf(dir);
+    // (a head goes on only from one of its own runs: one held of a run it does not know, handed here by another keeper,
+    // is never written over; its sender, told so, finds itself `behind` from what is held and begins a generation)
+    if (was !== null && was.to < head.to) {
+      // (`behind` reads only the held head's `to` and last run, which its cached meta keeps)
+      const existing = wasInfo?.head ?? (was.lastRun !== undefined
+        ? ({ origin, gen, to: was.to, runs: [was.lastRun] } as Head)
+        : await this.#readHeadStrict(join(dir, "head.json"), ws, origin, gen));
+      if (behind(head, { gens: [{ gen, head: existing, batches: [] }], files: [] })) throw new Error("head base mismatch: the head held is of another run");
+    }
+    for (const b of head.batches) if (!(await this.#exists(join(dir, "log", b)))) throw new Error(`batch ${b} is not here yet`);
+    let resolvedIncoming: ResolvedManifest | undefined;
+    let manifestRefs: Set<string> | undefined;
+    if (head.transcriptManifest !== undefined) {
+      const resolved = await this.#resolveHeadManifest(ws, origin, head);
+      if (resolved === null) throw new Error("transcript manifest could not be resolved");
+      const filesDir = join(this.dir(ws, origin), "files");
+      for (const chunkHash in resolved.files) {
+        if (Object.hasOwn(resolved.files, chunkHash) && !(await this.#exists(join(filesDir, chunkHash)))) {
+          throw new Error(`transcript chunk ${chunkHash} is not here yet`);
+        }
+      }
+      resolvedIncoming = resolved;
+      manifestRefs = manifestAllRefs(resolved);
+    }
+    if (was !== null && was.to === head.to) {
+      // Under #withLock, reuse the head already read on cache miss (avoiding redundant readAll) or read strictly.
+      const existing = wasInfo?.head ?? await this.#readHeadStrict(join(dir, "head.json"), ws, origin, gen);
+      let existingTf: Record<string, number>;
+      if (existing.transcriptManifest !== undefined) {
+        let resolvedExisting: ResolvedManifest | null;
+        try {
+          resolvedExisting = await this.#resolveHeadManifest(ws, origin, existing);
+        } catch {
+          throw new Error("head conflict: existing same-to head manifest unreadable");
+        }
+        if (resolvedExisting === null) {
+          throw new Error("head conflict: existing same-to head manifest unreadable");
+        }
+        existingTf = { ...(existing.transcriptFiles ?? {}), ...resolvedExisting.files };
+      } else {
+        existingTf = existing.transcriptFiles ?? {};
+      }
+      const incomingTf = resolvedIncoming !== undefined
+        ? { ...(head.transcriptFiles ?? {}), ...resolvedIncoming.files }
+        : (head.transcriptFiles ?? {});
+      const sameCore = sameBatches(head.batches, existing.batches) && sameFileMap(head.files, existing.files);
+      if (!was.partial) {
+        // Existing full head at same `to`: never overwrite disk. Succeed idempotently ONLY if existing
+        // already covers incoming (replay, made-only bump, or subset partial); throw on conflict.
+        if (sameCore && isSubsetFileMap(incomingTf, existingTf)) return await this.#digestOf(dir);
+        throw new Error("head conflict: existing same-to full head does not cover incoming head");
+      }
+      // Existing partial head at same `to`: only allow upgrade/replacement when incoming strictly covers
+      // existing (`incomingTf ⊇ existingTf`); throw explicit conflict otherwise.
+      if (!sameCore || !isSubsetFileMap(existingTf, incomingTf)) {
+        throw new Error("head conflict: incoming head does not cover existing same-to partial head");
+      }
+    }
+    const st = await this.#whole(join(dir, "head.json"), oneOf(bytes));
+    this.#cacheHead(`${ws}\n${origin}\n${gen}`, st, head, manifestRefs);
+    return createHash("sha256").update(bytes).digest("hex");
   }
 
   async putFile(ws: string, origin: string, hash: string, source: string | Buffer): Promise<void> {
@@ -717,6 +779,8 @@ export type Known = {
   batches: Set<string>;
   files: Set<string>;
   others: Set<string>;
+  /// True when the target holds at least one generation other than `gen` (including text-only gens with no files).
+  hasOlderGens?: boolean;
   hasUnverifiedHead?: boolean;
   unverifiedGens?: Set<string>;
   to: number;
@@ -727,6 +791,9 @@ export type Known = {
   /// The preserved same-to superset full head on the target, passed to `pruneOrphans` so orphan reconciliation matches
   /// the live remote head.
   keptTargetHead?: Head;
+  /// The head the place last answered it holds of this generation (its digest, and its bytes where small enough to
+  /// patch): the next head is put only onto it. Gone with the rest of `Known` on any failure.
+  head?: HeadBase;
   /// Confirmed manifest cache keyed by `(gen, strategy, rootHash)` to avoid re-expanding unchanged manifests.
   manifest?: {
     gen: string;
@@ -781,6 +848,23 @@ function partialHead(head: Head, held: Set<string>, resolvedTf?: Record<string, 
   return { ...rest, transcriptFiles, partial: true };
 }
 
+/// Puts a head to `place` and keeps what it answers it holds: as a patch of what it last held where it can (`Known.head`).
+/// A place answering it holds other bytes than these is not where this station thought: thrown as `HeadMoved` before
+/// anything moves on or is dropped, so the next levelling starts from what it holds.
+async function putHeadTo(place: Place, ws: string, origin: string, gen: string, head: Head, k: Known): Promise<void> {
+  const bytes = Buffer.from(JSON.stringify(head));
+  if (place.putHead === undefined) {
+    await place.put(ws, origin, gen, "head", "head.json", bytes, head);
+    return;
+  }
+  const base = k.head;
+  k.head = undefined;
+  const digest = await place.putHead(ws, origin, gen, bytes, base);
+  if (digest === undefined) return;
+  if (digest !== createHash("sha256").update(bytes).digest("hex")) throw new HeadMoved("the place holds another head than the one put");
+  k.head = bytes.length <= HEAD_PATCH_MOST ? { digest, bytes } : { digest };
+}
+
 /// Brings `place` level with this station's own copy of `ws`: its batches and the chats' files first, a partial head
 /// while transcripts are lacking (`partialHead`), the transcripts, its head, then what is not named any more goes.
 /// `known`: what the place held after it was levelled last (null: asked of it now). `onPartial`: told as the partial
@@ -794,13 +878,21 @@ export async function level(
   known: Known | null = null,
   opts: {
     includeTranscripts?: boolean;
+    /// Explicitly retire older generations on S3 once current gen is fully synced (set after privacy deletion).
+    retireOlderGens?: boolean;
     onPartial?: (to: number, lacking: number) => void;
     onProgress?: (known: Known, uploaded: number) => void;
     dropFilesPage?: number;
     onPruneError?: (err: unknown) => void;
   } = {},
 ): Promise<Levelled> {
+  const run = () => publish(place,ws,own,known,opts);
+  return place.withPublication ? place.withPublication(ws,own.head.origin,run) : run();
+}
+
+async function publish(place: Place, ws: string, own: Own, known: Known | null, opts: NonNullable<Parameters<typeof level>[4]>): Promise<Levelled> {
   const includeTranscripts = opts.includeTranscripts !== false;
+  const retireOlderGens = opts.retireOlderGens === true;
   const strategy = includeTranscripts ? "with-transcripts" : "no-transcripts";
   const origin = own.head.origin;
   let k = known;
@@ -844,11 +936,13 @@ export async function level(
         }
       }
     }
+    const hasOlderGens = held.gens.some((g) => g.gen !== own.head.gen);
     k = {
       gen: own.head.gen,
       batches: new Set(holding?.batches ?? []),
       files: new Set(held.files),
       others,
+      ...(hasOlderGens ? { hasOlderGens: true } : {}),
       ...(hasUnverifiedHead ? { hasUnverifiedHead: true } : {}),
       ...(unverifiedGens.size > 0 ? { unverifiedGens } : {}),
       to: holding?.head?.to ?? -1,
@@ -934,7 +1028,7 @@ export async function level(
       return;
     }
     try {
-      await place.putFile(ws, origin, hash, source);
+      await place.putFile(ws, origin, hash, source, Object.hasOwn(ownFiles, hash) ? "attachment" : "chunk", ownFiles[hash] ?? ownTf?.[hash]);
     } catch (e) {
       const enoent = (e as { code?: unknown } | null)?.code === "ENOENT" || (e instanceof Error && e.message.startsWith("ENOENT:"));
       if (isSkippableSendFileError(e) && !(enoent && isTranscript)) {
@@ -955,7 +1049,7 @@ export async function level(
   // transcripts the place holds, and says it is partial, so that the whole one is put after them.
   if (sendableTranscripts > 0 && k.to !== own.head.to) {
     const partial = partialHead(own.head, k.files, resolvedTf);
-    await place.put(ws, origin, own.head.gen, "head", "head.json", Buffer.from(JSON.stringify(partial)), partial);
+    await putHeadTo(place, ws, origin, own.head.gen, partial, k);
     k.to = own.head.to;
     k.made = -1;
     k.keptTargetFiles = undefined;
@@ -970,6 +1064,12 @@ export async function level(
   if (own.head.transcriptManifest !== undefined) {
     const { transcriptManifest: _, ...rest } = own.head;
     wireHead = resolvedTf !== undefined && tfCount > 0 ? { ...rest, transcriptFiles: resolvedTf } : rest;
+  }
+  if (!includeTranscripts && place.withPublication) {
+    // An S3 generation must only name chunks this target keeps. An existing same-to
+    // superset is preserved below, including its references.
+    const { transcriptFiles: _, ...chatOnly } = wireHead;
+    wireHead = chatOnly;
   }
   const selfUnverified = k.unverifiedGens?.has(own.head.gen) === true;
   let preserveTargetHead = false;
@@ -1019,7 +1119,7 @@ export async function level(
     }
   }
   if (!preserveTargetHead && (k.to !== own.head.to || k.made !== own.head.made || selfUnverified)) {
-    await place.put(ws, origin, own.head.gen, "head", "head.json", Buffer.from(JSON.stringify(wireHead)), wireHead);
+    await putHeadTo(place, ws, origin, own.head.gen, wireHead, k);
     k.to = own.head.to;
     k.made = own.head.made;
     k.keptTargetFiles = undefined;
@@ -1043,6 +1143,13 @@ export async function level(
     };
   } else {
     k.manifest = undefined;
+  }
+  if (!k.hasUnverifiedHead && missing === 0 && retireOlderGens && place.retireOldGens !== undefined && (k.hasOlderGens === true || k.others.size > 0)) {
+    const retired = await place.retireOldGens(ws, origin, own.head.gen);
+    if (retired.length > 0) {
+      k.others.clear();
+      k.hasOlderGens = false;
+    }
   }
   const oldBatches = [...k.batches].filter((b) => !own.head.batches.includes(b));
   const oldFiles: string[] = [];
@@ -1301,6 +1408,19 @@ export async function handOver(from: FolderPlace, to: Place, ws: string, origin:
 }
 
 /// Synchronous check whether `theirs` holds as much as `mine` for inline heads (strictly refuses `partial` for full).
+/// Whether head `t`, further on, is known to go on from head `g`: `t` names `g`'s last run, begun where `g` says it
+/// began, and that run goes on in `t` at least as far as `g`. Positive evidence only (a copy is let go by it): a run
+/// history cut short, or a run of that name begun elsewhere, is not (the senders' `behind` reads a history cut short the
+/// other way, as nothing against), nor a head naming no run at all.
+export function goesOnFrom(t: Head, g: Head): boolean {
+  const last = g.runs[g.runs.length - 1];
+  if (last === undefined) return false;
+  const i = t.runs.findIndex((r) => r.run === last.run);
+  if (i < 0 || t.runs[i]!.from !== last.from) return false;
+  const end = i + 1 < t.runs.length ? t.runs[i + 1]!.from - 1 : t.to;
+  return last.from <= g.to && g.to <= end;
+}
+
 export function holdsAll(mine: Held, theirs: Held): boolean {
   if (mine.files.length > 0) {
     const files = new Set(theirs.files);
@@ -1313,7 +1433,7 @@ export function holdsAll(mine: Held, theirs: Held): boolean {
     if (!hasAllBatches(t.batches, g.head.batches) || !hasAllBatches(t.batches, t.head.batches)) return false;
     if (g.head.partial !== true && t.head.partial === true) return false;
     if (t.head.to < g.head.to) return false;
-    if (t.head.to > g.head.to) return true;
+    if (t.head.to > g.head.to) return goesOnFrom(t.head, g.head);
     if (!sameBatches(g.head.batches, t.head.batches) || !sameFileMap(g.head.files, t.head.files)) return false;
     if (g.head.transcriptManifest !== undefined || t.head.transcriptManifest !== undefined) {
       return (
@@ -1363,6 +1483,7 @@ export async function holdsAllLogical(
       mineTf = g.head.transcriptFiles ?? {};
     }
     if (t.head.to > g.head.to) {
+      if (!goesOnFrom(t.head, g.head)) return false;
       if (t.head.transcriptManifest !== undefined && opts.readTheirs !== undefined) {
         try {
           await loadTranscriptManifest(t.head.transcriptManifest, opts.readTheirs);

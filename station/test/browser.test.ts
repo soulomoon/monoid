@@ -715,6 +715,15 @@ test("profile sign-in tabs use isolated browser contexts, persist cookies and pa
   const ctxB = created[1]!.browserContextId as string;
   assert.ok(ctxA && ctxB && ctxA !== ctxB);
 
+  // A page of this machine the tab asks for (a command's callback) is noted, then let go on.
+  assert.deepEqual(cdp.of("Fetch.enable").map((x) => x.sessionId), [`S-${tabA}`, `S-${tabB}`]);
+  assert.equal(b.askedUrl(tabA), null);
+  const callback = "http://localhost:54545/callback?error=access_denied";
+  cdp.emit("Fetch.requestPaused", { requestId: "r1", request: { url: callback } }, `S-${tabA}`);
+  assert.equal(b.askedUrl(tabA), callback);
+  assert.equal(b.askedUrl(tabB), null);
+  assert.deepEqual(cdp.of("Fetch.continueRequest").map((x) => [x.params.requestId, x.sessionId]), [["r1", `S-${tabA}`]]);
+
   // Set different cookies in each context, and emit a WebAuthn passkey in ctxA.
   await cdp.send("Storage.setCookies", {
     browserContextId: ctxA,

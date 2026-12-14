@@ -1,0 +1,224 @@
+// Deterministic zero-sleep unit tests for `Plane::wait_for_close` and `Plane::front_take_ready`.
+// Covers mesh-front shutdown completion (disconnected control socket, queued ControlWrite flush +
+// ControlRead reply, ControlRead EOF / ControlWrite error -> front_lost), direct iroh completion,
+// concurrent inbox refusal via `refuse_left`, and bounded virtual-clock timeout.
+
+import "mesh_door"
+
+fn psf_front_plane(control : Int64) -> (Plane, FrontLink) {
+  let front = FrontLink::new("/tmp/plane-stop-front-test.sock", 4321)
+  front.control = control
+  let p = wr_plane(wr_cloud(""), front=Some(front))
+  p.net.endpoint = 1L
+  (p, front)
+}
+
+test "plane-stop-front: front with disconnected control socket returns immediately without waiting" {
+  let (p, front) = psf_front_plane(-1L)
+  let inbox = PlaneInbox::new()
+  let closing = p.issue(mesh_door::direct_iroh_close(p.net.endpoint))
+  debug_assert(closing < 0L, "iroh.close issues a negative serial")
+  debug_assert(front.ready.length() == 1 && front.ready[0].id == closing, "disconnected front immediately delivers closing into ready")
+
+  let mut now_calls = 0
+  let t0 = clock_monotonic_us() / 1000L
+  let closed = p.wait_for_close(inbox, closing, fn() -> Int64 {
+    now_calls += 1
+    1000L
+  })
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  debug_assert(closed, "wait_for_close must return true immediately when closing is already in front.ready")
+  debug_assert(now_calls == 0, "must not enter recv_timeout loop when closing is already ready")
+  debug_assert(front.ready.length() == 0, "front_take_ready clears front.ready")
+  debug_assert(elapsed < 200L, "must not block for STOP_MS: " + elapsed.to_string() + " ms")
+
+  // Also verify closing == 0L returns immediately without calling now_ms.
+  let mut zero_calls = 0
+  debug_assert(p.wait_for_close(inbox, 0L, fn() -> Int64 {
+    zero_calls += 1
+    1000L
+  }), "closing == 0L returns true immediately")
+  debug_assert(zero_calls == 0, "closing == 0L must not enter wait loop")
+}
+
+test "plane-stop-front: queued close flushes on prior ControlWrite completion and finishes on ControlRead ok" {
+  let (p, front) = psf_front_plane(77L)
+  let inbox = PlaneInbox::new()
+
+  // Simulate an in-flight ControlWrite and an armed ControlRead on the active front control socket.
+  let prior_write_id = -500L
+  let read_id = -501L
+  front.writing = true
+  front.calls.set(prior_write_id, ControlWrite)
+  front.calls.set(read_id, ControlRead)
+
+  let closing = p.issue(mesh_door::direct_iroh_close(p.net.endpoint))
+  debug_assert(closing < 0L, "iroh.close issues a negative serial")
+  debug_assert(front.ready.length() == 0, "active front waits for control socket reply")
+  debug_assert(front.queue.length() == 1, "close frame queued behind in-flight ControlWrite")
+  let queued_close = front.queue[0]
+  debug_assert(queued_close == "{\"id\":1,\"op\":\"close\"}\n", "exact close JSON frame queued: " + queued_close)
+  debug_assert(front.asks.contains(1L) && front.asks[1L].serial == closing && front.asks[1L].op == "close", "close ask registered")
+
+  // Feed completions in order:
+  // 1) unrelated shell completion (not in front.calls) -> ignored cleanly
+  // 2) prior ControlWrite completes -> front_flush() drains front.queue and writes the close JSON line
+  // 3) ControlRead returns {"id":1,"ok":null}\n -> front_line delivers closing -> wait_for_close returns true
+  debug_assert(inbox.input.send(PlaneMessage::Completion(-999L, "", "{}", None)), "enqueue unrelated completion")
+  debug_assert(inbox.input.send(PlaneMessage::Completion(prior_write_id, "", "{}", None)), "enqueue prior ControlWrite completion")
+  debug_assert(inbox.input.send(PlaneMessage::Completion(read_id, "", "{}", Some("{\"id\":1,\"ok\":null}\n"))), "enqueue ControlRead close ok")
+
+  let mut tick = 1000L
+  let t0 = clock_monotonic_us() / 1000L
+  let closed = p.wait_for_close(inbox, closing, fn() -> Int64 {
+    tick += 1L
+    tick
+  })
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  debug_assert(closed, "wait_for_close must return true once close reply arrives on ControlRead")
+  debug_assert(elapsed < 200L, "must not block for STOP_MS: " + elapsed.to_string() + " ms")
+  debug_assert(front.queue.length() == 0, "prior ControlWrite completion must flush the queued close JSON frame")
+  debug_assert(!front.calls.contains(prior_write_id), "prior ControlWrite call consumed")
+  debug_assert(!front.calls.contains(read_id), "initial ControlRead call consumed")
+  debug_assert(front.writing, "front_flush must have issued a new ControlWrite for the close JSON frame")
+  let mut has_new_write = false
+  let mut has_new_read = false
+  for cid in front.calls.keys() {
+    match front.calls[cid] {
+      ControlWrite => if cid != prior_write_id { has_new_write = true }
+      ControlRead => if cid != read_id { has_new_read = true }
+      _ => ()
+    }
+  }
+  debug_assert(has_new_write, "front_flush issued new ControlWrite for queued close frame")
+  debug_assert(has_new_read, "ControlRead re-armed after receiving close reply")
+  debug_assert(!front.asks.contains(1L), "close ask settled and removed")
+  debug_assert(front.ready.length() == 0, "front_take_ready drained ready queue")
+}
+
+test "plane-stop-front: ControlRead EOF and ControlWrite error trigger front_lost and return immediately" {
+  // Case A: ControlRead receives EOF (None bytes) -> front_lost -> delivers closing -> returns true.
+  let (p_eof, front_eof) = psf_front_plane(88L)
+  let inbox_eof = PlaneInbox::new()
+  let read_id = -600L
+  front_eof.writing = true
+  front_eof.calls.set(read_id, ControlRead)
+  let closing_eof = p_eof.issue(mesh_door::direct_iroh_close(p_eof.net.endpoint))
+  debug_assert(front_eof.asks.contains(1L), "close ask pending before EOF")
+  debug_assert(inbox_eof.input.send(PlaneMessage::Completion(read_id, "", "{}", None)), "enqueue ControlRead EOF")
+
+  let t0 = clock_monotonic_us() / 1000L
+  let closed_eof = p_eof.wait_for_close(inbox_eof, closing_eof, fn() -> Int64 { 2000L })
+  let elapsed_eof = clock_monotonic_us() / 1000L - t0
+  debug_assert(closed_eof, "ControlRead EOF must resolve wait_for_close via front_lost")
+  debug_assert(front_eof.control == -1L, "front_lost clears control socket")
+  debug_assert(front_eof.asks.length() == 0 && front_eof.ready.length() == 0, "front_lost clears asks and ready drained")
+  debug_assert(elapsed_eof < 200L, "EOF path must not stall: " + elapsed_eof.to_string() + " ms")
+
+  // Case B: ControlWrite fails with error -> front_lost -> delivers closing -> returns true.
+  let (p_err, front_err) = psf_front_plane(89L)
+  let inbox_err = PlaneInbox::new()
+  let write_id = -601L
+  front_err.writing = true
+  front_err.calls.set(write_id, ControlWrite)
+  let closing_err = p_err.issue(mesh_door::direct_iroh_close(p_err.net.endpoint))
+  debug_assert(front_err.asks.contains(1L), "close ask pending before write error")
+  debug_assert(inbox_err.input.send(PlaneMessage::Completion(write_id, "broken pipe", "{}", None)), "enqueue ControlWrite error")
+
+  let t1 = clock_monotonic_us() / 1000L
+  let closed_err = p_err.wait_for_close(inbox_err, closing_err, fn() -> Int64 { 3000L })
+  let elapsed_err = clock_monotonic_us() / 1000L - t1
+  debug_assert(closed_err, "ControlWrite error must resolve wait_for_close via front_lost")
+  debug_assert(front_err.control == -1L, "front_lost clears control socket on write error")
+  debug_assert(front_err.asks.length() == 0 && front_err.ready.length() == 0, "write-error front_lost clears asks and ready drained")
+  debug_assert(elapsed_err < 200L, "write error path must not stall: " + elapsed_err.to_string() + " ms")
+}
+
+test "plane-stop-front: direct iroh path without front finishes on matching Completion id" {
+  let p = wr_plane(wr_cloud(""), front=None)
+  let inbox = PlaneInbox::new()
+  let closing = -700L
+  debug_assert(inbox.input.send(PlaneMessage::Completion(-701L, "", "{}", None)), "enqueue unrelated direct completion")
+  debug_assert(inbox.input.send(PlaneMessage::Completion(closing, "", "{}", None)), "enqueue matching close completion")
+
+  let mut tick = 4000L
+  let t0 = clock_monotonic_us() / 1000L
+  let closed = p.wait_for_close(inbox, closing, fn() -> Int64 {
+    tick += 1L
+    tick
+  })
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  debug_assert(closed, "direct iroh path returns true on Completion(id == closing)")
+  debug_assert(tick == 4003L, "processed unrelated completion then stopped on matching closing id")
+  debug_assert(elapsed < 200L, "direct path must not stall: " + elapsed.to_string() + " ms")
+}
+
+test "plane-stop-front: non-Completion inbox requests during wait are refused immediately via refuse_left" {
+  let (p, front) = psf_front_plane(90L)
+  let inbox = PlaneInbox::new()
+  let read_id = -800L
+  front.writing = true
+  front.calls.set(read_id, ControlRead)
+  let closing = p.issue(mesh_door::direct_iroh_close(p.net.endpoint))
+
+  let rq_list = ReplyQueue::new(4)
+  let rq_ask = ReplyQueue::new(4)
+  let reply_list = Reply::{ queue: rq_list, token: 11L, wake: 0L }
+  let reply_ask = Reply::{ queue: rq_ask, token: 22L, wake: 0L }
+
+  debug_assert(inbox.input.send(PlaneMessage::List(Some("w1"), "", reply_list)), "enqueue List while stopping")
+  debug_assert(inbox.input.send(PlaneMessage::Ask(Some("w1"), "st-b", "{\"method\":\"ping\"}", None, false, reply_ask)), "enqueue Ask while stopping")
+  debug_assert(inbox.input.send(PlaneMessage::Completion(read_id, "", "{}", Some("{\"id\":1,\"ok\":null}\n"))), "enqueue close reply")
+
+  let t0 = clock_monotonic_us() / 1000L
+  let closed = p.wait_for_close(inbox, closing, fn() -> Int64 { 5000L })
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  debug_assert(closed, "wait_for_close finishes after refusing queued List/Ask and receiving close reply")
+  debug_assert(elapsed < 200L, "refusal path must not stall: " + elapsed.to_string() + " ms")
+
+  match rq_list.try_recv() {
+    Ok(Some(r)) => debug_assert(r.token == 11L && (r.result is Err("station mesh stopped")), "List refused with station mesh stopped")
+    _ => panic("List waiter was not refused during wait_for_close")
+  }
+  match rq_ask.try_recv() {
+    Ok(Some(r)) => debug_assert(r.token == 22L && (r.result is Err("station mesh stopped")), "Ask refused with station mesh stopped")
+    _ => panic("Ask waiter was not refused during wait_for_close")
+  }
+}
+
+test "plane-stop-front: virtual clock passing STOP_MS without close receipt returns false boundedly without sleeping" {
+  let (p, front) = psf_front_plane(91L)
+  let inbox = PlaneInbox::new()
+  front.writing = true
+  let closing = p.issue(mesh_door::direct_iroh_close(p.net.endpoint))
+
+  // Enqueue one unrelated ProbeWake so the first iteration exercises recv_timeout without blocking,
+  // then advance the virtual clock past until = 10000L + STOP_MS on the second iteration.
+  debug_assert(inbox.input.send(PlaneMessage::ProbeWake), "enqueue ProbeWake before deadline")
+  let times = [10000L, 10000L + STOP_MS - 1L, 10000L + STOP_MS]
+  let mut idx = 0
+  let t0 = clock_monotonic_us() / 1000L
+  let closed = p.wait_for_close(inbox, closing, fn() -> Int64 {
+    let v = if idx < times.length() { times[idx] } else { times[times.length() - 1] }
+    idx += 1
+    v
+  })
+  let elapsed = clock_monotonic_us() / 1000L - t0
+  debug_assert(!closed, "wait_for_close must return false once virtual clock reaches STOP_MS without close receipt")
+  debug_assert(idx == 3, "expected 3 virtual clock reads (until + 1 iteration + expired check), got " + idx.to_string())
+  debug_assert(elapsed < 200L, "virtual-clock timeout must not sleep STOP_MS: " + elapsed.to_string() + " ms")
+
+  // Also verify immediate expiry when the first post-until clock read is already past STOP_MS.
+  let times2 = [20000L, 20000L + STOP_MS + 5L]
+  let mut idx2 = 0
+  let t1 = clock_monotonic_us() / 1000L
+  let closed2 = p.wait_for_close(inbox, closing, fn() -> Int64 {
+    let v = if idx2 < times2.length() { times2[idx2] } else { times2[times2.length() - 1] }
+    idx2 += 1
+    v
+  })
+  let elapsed2 = clock_monotonic_us() / 1000L - t1
+  debug_assert(!closed2, "immediate virtual-clock expiry returns false")
+  debug_assert(idx2 == 2, "expected 2 virtual clock reads")
+  debug_assert(elapsed2 < 200L, "immediate expiry must not sleep: " + elapsed2.to_string() + " ms")
+}

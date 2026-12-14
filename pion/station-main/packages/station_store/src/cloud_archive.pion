@@ -8,13 +8,30 @@
 import "base_codec"
 import "sql_db"
 
-pub let CLOUD_ARCHIVE_DDL : String = "CREATE TABLE IF NOT EXISTS cloud_archives (" +
+pub let UNVERIFIED_BACKUP : String = "Cannot verify the source of an older backup. Keep the original target and check the original station."
+let VALID_DELETE_ORIGIN : String = "(length(origin)=64 AND origin NOT GLOB '*[^0-9a-f]*')"
+let READY_DELETE : String = "attempts=0 OR " + VALID_DELETE_ORIGIN
+
+let CLOUD_DELETE_DDL : String = "CREATE TABLE IF NOT EXISTS cloud_delete_queue (" +
+"  id INTEGER PRIMARY KEY AUTOINCREMENT, target_id TEXT NOT NULL, ws TEXT NOT NULL," +
+"  origin TEXT NOT NULL DEFAULT '', conversation_key TEXT NOT NULL, archive_id TEXT NOT NULL," +
+"  manifest_key TEXT NOT NULL, manifest_sha256 TEXT NOT NULL DEFAULT ''," +
+"  chat_key TEXT NOT NULL DEFAULT ''," +
+"  candidates_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL," +
+"  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT ''," +
+"  target_scope TEXT NOT NULL DEFAULT '', session_key TEXT NOT NULL DEFAULT '', session_created_at INTEGER NOT NULL DEFAULT 0," +
+"  survivor TEXT NOT NULL DEFAULT '', removed_threads TEXT NOT NULL DEFAULT '[]', upload_transfers TEXT NOT NULL DEFAULT '[]'" +
+");" +
+"CREATE INDEX IF NOT EXISTS cloud_delete_queue_target ON cloud_delete_queue (target_id, id);" +
+"CREATE INDEX IF NOT EXISTS cloud_delete_priority ON cloud_delete_queue(attempts,id) WHERE " + READY_DELETE + ";"
+
+pub let CLOUD_ARCHIVE_DDL : String = EVICTED_ATTACHMENTS_DDL + "CREATE TABLE IF NOT EXISTS cloud_archives (" +
 "  conversation_key TEXT NOT NULL, target_id TEXT NOT NULL, ws TEXT NOT NULL, archive_id TEXT NOT NULL," +
 "  manifest_key TEXT NOT NULL, manifest_sha256 TEXT NOT NULL, max_archived_at INTEGER NOT NULL," +
 "  max_entry_n_json TEXT NOT NULL, has_chat INTEGER NOT NULL, has_transcripts INTEGER NOT NULL," +
 "  uploaded_at INTEGER NOT NULL, evicted_at INTEGER, touched_at INTEGER," +
 "  bytes_chat INTEGER NOT NULL DEFAULT 0, bytes_transcripts INTEGER NOT NULL DEFAULT 0," +
-"  bytes_uploads INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT ''," +
+"  bytes_uploads INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '', target_scope TEXT NOT NULL DEFAULT ''," +
 "  PRIMARY KEY (conversation_key, target_id)" +
 ");" +
 "CREATE INDEX IF NOT EXISTS cloud_archives_ws_evicted ON cloud_archives (ws, evicted_at);" +
@@ -24,13 +41,45 @@ pub let CLOUD_ARCHIVE_DDL : String = "CREATE TABLE IF NOT EXISTS cloud_archives 
 "  uploaded_at INTEGER NOT NULL, PRIMARY KEY (target_id, key)" +
 ") WITHOUT ROWID;" +
 "CREATE INDEX IF NOT EXISTS threads_cloud_evicted ON threads (id) WHERE cloud_evicted_at IS NOT NULL;" +
-"CREATE INDEX IF NOT EXISTS sessions_cloud_evicted ON sessions (key) WHERE cloud_evicted_at IS NOT NULL;"
+"CREATE INDEX IF NOT EXISTS sessions_cloud_evicted ON sessions (key) WHERE cloud_evicted_at IS NOT NULL;" +
+CLOUD_DELETE_DDL +
+"CREATE TABLE IF NOT EXISTS cloud_fence_pins (" +
+" scope TEXT PRIMARY KEY, owner TEXT NOT NULL, epoch INTEGER NOT NULL, revision INTEGER NOT NULL," +
+" hash TEXT NOT NULL, ledger TEXT, target_scope TEXT NOT NULL, ws TEXT NOT NULL, origin TEXT NOT NULL, target_id TEXT NOT NULL);" +
+"CREATE INDEX IF NOT EXISTS cloud_pin_targets ON cloud_fence_pins(target_scope,ws,origin);" +
+"CREATE TABLE IF NOT EXISTS cloud_catalog_upkeep (" +
+"  target_scope TEXT NOT NULL, ws TEXT NOT NULL, origin TEXT NOT NULL, target_id TEXT NOT NULL," +
+"  pending_legacy INTEGER NOT NULL DEFAULT 0, swept_at INTEGER, pending_compaction INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(target_scope,ws,origin));" +
+"CREATE TABLE IF NOT EXISTS cloud_compactions (" +
+"  ws TEXT NOT NULL, target_id TEXT NOT NULL, target_scope TEXT NOT NULL," +
+"  through_id INTEGER NOT NULL, retire_at INTEGER NOT NULL," +
+"  PRIMARY KEY (ws,target_scope)" +
+");" +
+"CREATE INDEX IF NOT EXISTS cloud_pin_ws ON cloud_fence_pins(ws,origin);" +
+"CREATE TABLE IF NOT EXISTS replica_retire_old_gens (" +
+"  ws TEXT NOT NULL, target_id TEXT NOT NULL, requested_at INTEGER NOT NULL," +
+"  PRIMARY KEY (ws, target_id)" +
+");"
 
 /// The cloud archive's columns and tables, made as the store opens (forward only).
 pub fn add_cloud_archive(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
   add_column_if_missing(db, "threads", "cloud_evicted_at", "INTEGER")?
   add_column_if_missing(db, "sessions", "cloud_evicted_at", "INTEGER")?
   db.exec(CLOUD_ARCHIVE_DDL)?
+  let _ = add_column_if_missing(db,"cloud_catalog_upkeep","pending_compaction","INTEGER NOT NULL DEFAULT 0")?
+  add_column_if_missing(db, "cloud_archive_objects", "orig_sha256", "TEXT")?
+  add_column_if_missing(db, "cloud_archive_objects", "orig_size", "INTEGER")?
+  add_column_if_missing(db, "cloud_archive_objects", "stored_sha256", "TEXT")?
+  add_column_if_missing(db, "cloud_archive_objects", "stored_size", "INTEGER")?
+  add_column_if_missing(db, "cloud_archive_objects", "codec", "TEXT")?
+  let _ = add_column_if_missing(db, "cloud_archives", "target_scope", "TEXT NOT NULL DEFAULT ''")?
+  for col in ["chat_key", "session_key", "target_scope", "survivor"] {
+    let _ = add_column_if_missing(db, "cloud_delete_queue", col, "TEXT NOT NULL DEFAULT ''")?
+  }
+  let _ = add_column_if_missing(db, "cloud_delete_queue", "session_created_at", "INTEGER NOT NULL DEFAULT 0")?
+  let _ = add_column_if_missing(db, "cloud_delete_queue", "upload_transfers", "TEXT NOT NULL DEFAULT '[]'")?
+  let _ = add_column_if_missing(db, "cloud_delete_queue", "removed_threads", "TEXT NOT NULL DEFAULT '[]'")?
+  db.exec("CREATE INDEX IF NOT EXISTS cloud_delete_domain ON cloud_delete_queue(ws,target_scope,id)")?
   add_column_if_missing(db, "cloud_archives", "origin", "TEXT NOT NULL DEFAULT ''")?
   Ok(())
 }
@@ -119,7 +168,7 @@ pub let CLOUD_RESTORED_TABLES : Array[String] = ["entries", "letters", "turns"]
 
 /// Rows of a cloud archive put back where they were (`INSERT OR IGNORE`), in one transaction, the cards waiting in
 /// `threads` left as they were (store/cloud-archive.ts `cloudRestoreInTx`).
-pub fn cloud_restore_rows(db : sql_db::Db, threads : Array[Int64], rows : Array[(String, base_codec::Json)]) -> Result[Int, sql_db::SqlError] {
+pub fn cloud_restore_rows(db : sql_db::Db, threads : Array[Int64], rows : Array[(String, base_codec::Json)], uploads : Map[String,String] = Map::new()) -> Result[Int, sql_db::SqlError] {
   let ids : Array[base_codec::Json] = []
   for t in threads { ids.push(sql_db::int64_to_json(t)) }
   let list = base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(ids)))
@@ -156,7 +205,11 @@ pub fn cloud_restore_rows(db : sql_db::Db, threads : Array[Int64], rows : Array[
       if names.length() == 0 { continue }
       let marks : Array[String] = []
       for _ in names { marks.push("?") }
-      put = put + t.run("INSERT OR IGNORE INTO " + table + " (" + names.join(", ") + ") VALUES (" + marks.join(", ") + ")", values)?
+      let inserted = t.run("INSERT OR IGNORE INTO " + table + " (" + names.join(", ") + ") VALUES (" + marks.join(", ") + ")", values)?
+      if inserted == 0 && uploads.length() > 0 && (table == "entries" || table == "letters") {
+        restore_shared_paths(t,table,r,uploads)?
+      }
+      put = put + inserted
     }
     let _ = t.run("DELETE FROM pending_cards WHERE thread IN (SELECT value FROM json_each(?1))", [list])?
     let _ = t.run("DELETE FROM pending_system_cards WHERE thread IN (SELECT value FROM json_each(?1))", [list])?
@@ -210,21 +263,448 @@ pub fn cloud_touched(db : sql_db::Db, anchor : String, at : Int64, wholly : Bool
   Ok(())
 }
 
-/// How many conversations let go to the cloud would have no archive left to read them back from without the targets
-/// `gone` (store.ts `cloudStranded`).
-pub fn cloud_stranded(db : sql_db::Db, gone : Array[String]) -> Result[Int, sql_db::SqlError] {
-  if gone.length() == 0 { return Ok(0) }
-  let list : Array[base_codec::Json] = []
-  for g in gone { list.push(base_codec::json_str(g)) }
+fn archive_bindings(targets : Array[(String,String)]) -> base_codec::Json {
+  let rows : Array[base_codec::Json] = []
+  for t in targets { rows.push(base_codec::json_arr([base_codec::json_str(t.0),base_codec::json_str(t.1)])) }
+  base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(rows)))
+}
+
+/// Count cold conversations that lose their last readable target. An older receipt needs the same ID and binding.
+pub fn cloud_stranded(db : sql_db::Db, before : Array[(String,String)], after : Array[(String,String)]) -> Result[Int, sql_db::SqlError] {
+  if before.length()==0 { return Ok(0) }
   let row = db.first(
+    "WITH prior AS (SELECT json_extract(value,'$[0]') id,json_extract(value,'$[1]') scope FROM json_each(?1)), " +
+    "kept AS (SELECT json_extract(value,'$[0]') id,json_extract(value,'$[1]') scope FROM json_each(?2)) " +
     "SELECT COUNT(DISTINCT c.conversation_key) AS n FROM cloud_archives c INDEXED BY cloud_archives_evicted " +
-    "WHERE c.evicted_at IS NOT NULL AND c.target_id IN (SELECT value FROM json_each(?1)) " +
-    "AND NOT EXISTS (SELECT 1 FROM cloud_archives o WHERE o.conversation_key = c.conversation_key AND o.evicted_at IS NOT NULL " +
-    "AND o.target_id NOT IN (SELECT value FROM json_each(?1)))",
-    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list)))],
+    "WHERE c.evicted_at IS NOT NULL AND EXISTS (SELECT 1 FROM prior p WHERE " +
+    "c.target_scope=p.scope OR (c.target_scope='' AND c.target_id=p.id)) " +
+    "AND NOT EXISTS (SELECT 1 FROM cloud_archives o JOIN kept k ON " +
+    "o.target_scope=k.scope OR (o.target_scope='' AND o.target_id=k.id AND EXISTS (" +
+    "SELECT 1 FROM prior p WHERE p.id=k.id AND p.scope=k.scope)) " +
+    "WHERE o.conversation_key=c.conversation_key AND o.evicted_at IS NOT NULL)",
+    [archive_bindings(before),archive_bindings(after)],
   )?
   match row {
     Some(r) => match r.get("n") { Some(base_codec::Json::Num(n, _)) => Ok(n.to_int()); _ => Ok(0) }
     None => Ok(0)
   }
+}
+
+/// Persistent outbox item for deleting a conversation's remote cloud archive objects on S3/R2.
+pub struct CloudDeleteItem {
+  // Opaque queue key. Workers use the same tuple for claims and failed prefixes.
+  pub chain : String
+  pub session_key : String
+  pub session_created_at : Int64
+  pub target_scope : String
+  pub survivor : String
+  pub removed_threads : Array[Int64]
+  pub transfers : Array[UploadTransfer]
+  pub id : Int64
+  pub target_id : String
+  pub ws : String
+  pub origin : String
+  pub conversation_key : String
+  pub archive_id : String
+  pub manifest_key : String
+  pub manifest_sha256 : String
+  pub chat_key : String
+  pub candidates : Option[Array[String]]
+  pub created_at : Int64
+  pub attempts : Int
+  pub last_error : String
+}
+
+fn ensure_cloud_delete_queue_in_tx(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if !t.has_schema("table", "cloud_delete_queue")? {
+    t.exec(CLOUD_DELETE_DDL)?
+  } else {
+    add_column_if_missing(t, "cloud_delete_queue", "chat_key", "TEXT NOT NULL DEFAULT ''")?
+  }
+  Ok(())
+}
+
+/// A deletion goes to every receipt and every live destination, including former stations.
+/// The store needs no S3 credentials. The caller gives it only target IDs and digests.
+pub struct DeleteRoutes {
+  pub home : String
+  pub owner : String
+  pub destinations : String
+}
+
+// A replay excludes only the physical destination that supplied the tombstone.
+pub struct CloudReplay {
+  pub group : String
+  pub key : String
+  pub created : Int64
+  pub ws : String
+  pub home : Bool
+  pub target_scope : String
+  pub origin : String
+  pub target_id : String
+  pub base : String
+  pub routes : DeleteRoutes
+  pub database : String
+}
+
+// Match the Node station's local queue. Never put these paths in the deletion ledger.
+fn encode_upload_transfers(transfers : Array[UploadTransfer]) -> String {
+  let rows : Array[base_codec::Json] = []
+  for t in transfers {
+    rows.push(base_codec::json_arr([sql_db::int64_to_json(t.thread), base_codec::json_str(t.from),
+      base_codec::json_str(t.to), base_codec::json_str(t.owner)]))
+  }
+  base_codec::json_stringify(base_codec::json_arr(rows))
+}
+
+fn read_upload_transfers(raw : String) -> Result[Array[UploadTransfer], sql_db::SqlError] {
+  if raw=="" { return Ok([]) }
+  let invalid = sql_db::sql_error(1, "Invalid attachment transfer in a cloud deletion.")
+  let rows = match base_codec::json_parse(raw) { Ok(Arr(xs)) => xs; _ => return Err(invalid) }
+  let out : Array[UploadTransfer] = []
+  for row in rows {
+    match row {
+      Arr(xs) if xs.length() == 4 => {
+        match (xs[0], xs[1], xs[2], xs[3]) {
+          (Num(n, _), Str(src), Str(dst), Str(owner)) if n > 0.0 && n <= 9007199254740991.0 &&
+          n.to_int64().to_double() == n && src != "" && dst != "" && owner != "" =>
+          out.push(UploadTransfer::{ thread: n.to_int64(), from: src, to: dst, owner: owner })
+          _ => return Err(invalid)
+        }
+      }
+      _ => return Err(invalid)
+    }
+  }
+  Ok(out)
+}
+
+fn enqueue_cloud_deletes_on_delete_in_tx(
+  t : sql_db::Db,
+  anchor : String,
+  all_deleted : Bool,
+  new_anchor : Option[String],
+  now : Int64,
+  key : String,
+  routes : Option[DeleteRoutes],
+  replay : Option[CloudReplay],
+  transfers : Array[UploadTransfer] = [],
+) -> Result[Unit, sql_db::SqlError] {
+  if !t.has_schema("table", "cloud_archives")? { return Ok(()) }
+  let anchor_j = base_codec::json_str(anchor)
+  let (from_origin, from_ws, binding, from_id, from_base) = match replay {
+    Some(r) => (r.origin, r.ws, r.target_scope, r.target_id, r.base)
+    None => ("", "", "-", "", "")
+  }
+  let dest = routes.unwrap_or(DeleteRoutes::{ home: "", owner: "", destinations: "[]" })
+  // A restored chat can still depend on the archive until the next live backup.
+  // Only the receipt for a chat that never left this station can clear the survivor.
+  let sql = "WITH configured AS ( " +
+  "SELECT min(json_extract(value,'$[0]')) AS target_id,json_extract(value,'$[1]') AS scope,json_extract(value,'$[2]') AS origin " +
+  "FROM json_each(?1) GROUP BY scope,origin " +
+  "), routes AS ( " +
+  "SELECT target_id,scope,origin FROM configured " +
+  "UNION ALL " +
+  "SELECT p.target_id,p.target_scope,p.origin FROM cloud_fence_pins p " +
+  "WHERE p.ws=(SELECT COALESCE(ws,?3) FROM sessions WHERE key=?6) " +
+  "AND NOT EXISTS (SELECT 1 FROM configured c WHERE c.scope=p.target_scope AND c.origin=p.origin) " +
+  "), receipts AS ( " +
+  "SELECT target_id,ws,origin,archive_id,manifest_key,manifest_sha256,target_scope,evicted_at IS NULL AND touched_at IS NULL AS withdraw " +
+  "FROM cloud_archives WHERE conversation_key=?2 " +
+  "), destinations AS ( " +
+  "SELECT r.target_id,r.ws,r.origin,r.archive_id,r.manifest_key,r.manifest_sha256,r.target_scope AS scope,r.withdraw FROM receipts r " +
+  "UNION ALL " +
+  "SELECT d.target_id,NULL,d.origin,'','','',d.scope,0 FROM routes d " +
+  "WHERE NOT EXISTS (SELECT 1 FROM receipts r WHERE r.origin=d.origin AND " +
+  "(r.target_scope=d.scope OR (r.target_scope='' AND r.target_id=d.target_id))) " +
+  ") " +
+  "INSERT INTO cloud_delete_queue (target_id,ws,origin,archive_id,manifest_key,manifest_sha256,target_scope," +
+  "conversation_key,created_at,session_key,session_created_at,survivor,removed_threads,upload_transfers) " +
+  "SELECT d.target_id,COALESCE(d.ws,s.ws,?3),d.origin,d.archive_id,d.manifest_key,d.manifest_sha256,CASE WHEN d.ws<>COALESCE(s.ws,NULLIF(?3,''),d.ws) THEN 'wrong workspace' ELSE d.scope END," +
+  "?2,?4,s.key,s.created_at,CASE WHEN d.withdraw THEN '' ELSE ?5 END," +
+  "(SELECT json_group_array(thread) FROM thread_sessions t WHERE session=?6 " +
+  "AND NOT EXISTS (SELECT 1 FROM thread_sessions u WHERE u.thread=t.thread AND u.session<>?6)),?12 " +
+  "FROM sessions s CROSS JOIN destinations d WHERE s.key=?6 " +
+  "AND NOT (d.origin=?7 AND COALESCE(d.ws,s.ws,?3)=?8 AND " +
+  "(d.scope=?9 OR (d.scope='' AND d.target_id=?10 AND length(d.archive_id)=32 " +
+  "AND d.archive_id NOT GLOB '*[^0-9a-f]*' AND d.manifest_key=?11 || '/conv/' || d.archive_id || '/manifest.json.enc')))"
+  let _ = t.run(sql, [
+    base_codec::json_str(dest.destinations), anchor_j,
+    base_codec::json_str(dest.home), sql_db::int64_to_json(now),
+    base_codec::json_str(if all_deleted { "" } else { new_anchor.unwrap_or(anchor) }), base_codec::json_str(key),
+    base_codec::json_str(from_origin), base_codec::json_str(from_ws), base_codec::json_str(binding),
+    base_codec::json_str(from_id), base_codec::json_str(from_base),
+    base_codec::json_str(encode_upload_transfers(transfers)),
+  ])?
+  if all_deleted {
+    let _ = t.run("DELETE FROM cloud_archives WHERE conversation_key = ?1", [anchor_j])?
+  } else {
+    let _ = t.run("DELETE FROM cloud_archives WHERE conversation_key = ?1 AND evicted_at IS NULL AND touched_at IS NULL", [anchor_j])?
+    match new_anchor {
+      Some(na) if na != "" && na != anchor => {
+        let _ = t.run(
+          "UPDATE cloud_archives SET conversation_key = ?1 WHERE conversation_key = ?2 AND (evicted_at IS NOT NULL OR touched_at IS NOT NULL)",
+          [base_codec::json_str(na), anchor_j],
+        )?
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+pub fn cloud_delete_unverified(db : sql_db::Db, gone : Array[String]) -> Result[Bool, sql_db::SqlError] {
+  if gone.length() == 0 || !db.has_schema("table", "cloud_delete_queue")? { return Ok(false) }
+  let list : Array[base_codec::Json] = []
+  for g in gone { list.push(base_codec::json_str(g)) }
+  let row = db.first("SELECT 1 FROM cloud_delete_queue WHERE target_id IN (SELECT value FROM json_each(?1)) AND NOT " +
+    VALID_DELETE_ORIGIN + " LIMIT 1", [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list)))])?
+  Ok(row.is_some())
+}
+
+/// Number of pending remote cloud-archive deletions queued for any of `gone`.
+pub fn cloud_delete_pending(db : sql_db::Db, gone : Array[String], domains : Array[base_codec::Json] = []) -> Result[Int, sql_db::SqlError] {
+  if gone.length() == 0 || !db.has_schema("table", "cloud_delete_queue")? { return Ok(0) }
+  let list : Array[base_codec::Json] = []
+  for g in gone { list.push(base_codec::json_str(g)) }
+  let row = db.first(
+    "SELECT COUNT(*) AS n FROM cloud_delete_queue WHERE (target_id IN (SELECT value FROM json_each(?1)) " +
+    "AND (?2 IS NULL OR target_scope='')) OR target_scope IN (SELECT value FROM json_each(?2))",
+    [base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(list))),
+      if domains.length() == 0 { base_codec::json_null() } else { base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(domains))) }],
+  )?
+  match row {
+    Some(r) => match r.get("n") { Some(base_codec::Json::Num(n, _)) => Ok(n.to_int()); _ => Ok(0) }
+    None => Ok(0)
+  }
+}
+
+// A later transfer can use the path its predecessor creates. Only the head
+// determines when the chain runs. Exclude busy chains before the page limit.
+pub fn cloud_delete_queue_list(db : sql_db::Db, limit : Int = 64, ready_only : Bool = false,
+  busy : Array[String] = []) -> Result[Array[CloudDeleteItem], sql_db::SqlError] {
+  if !db.has_schema("table", "cloud_delete_queue")? { return Ok([]) }
+  let skip : Array[base_codec::Json] = []
+  for chain in busy { skip.push(base_codec::json_str(chain)) }
+  let filter = if ready_only { "WHERE " + READY_DELETE } else { "" }
+  let rows = db.all(
+    "WITH queue AS (SELECT id,json_array(CASE WHEN target_scope<>'' THEN target_scope ELSE 'id:'||target_id END," +
+    "ws,origin,CASE WHEN archive_id<>'' THEN 'a:'||archive_id " +
+    "WHEN upload_transfers<>'[]' AND upload_transfers<>'' THEN 't:' ELSE 'r:'||id END) AS chain FROM cloud_delete_queue), " +
+    "ranked AS (SELECT id,chain,min(id) OVER (PARTITION BY chain) AS head_id FROM queue " +
+    "WHERE chain NOT IN (SELECT value FROM json_each(?2))), " +
+    "heads AS (SELECT id,attempts FROM cloud_delete_queue " + filter + ") " +
+    "SELECT q.*,r.chain FROM ranked r JOIN heads h ON h.id=r.head_id JOIN cloud_delete_queue q ON q.id=r.id " +
+    "ORDER BY h.attempts,h.id,q.id LIMIT ?1",
+    [sql_db::int64_to_json(limit.to_int64()),base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(skip)))])?
+  let out : Array[CloudDeleteItem] = []
+  for r in rows {
+    let raw_cand = text_of(r, "candidates_json")
+    let candidates : Option[Array[String]] = if raw_cand == "" {
+      None
+    } else {
+      match base_codec::json_parse(raw_cand) {
+        Ok(base_codec::Json::Arr(xs)) => {
+          let arr : Array[String] = []
+          for x in xs {
+            match x { base_codec::Json::Str(s) => arr.push(s); _ => () }
+          }
+          Some(arr)
+        }
+        _ => None
+      }
+    }
+    let id_v = match r.get("id") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => 0L }
+    let created_v = match r.get("created_at") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => 0L }
+    let attempts_v = match r.get("attempts") { Some(base_codec::Json::Num(n, _)) => n.to_int(); _ => 0 }
+    let removed : Array[Int64] = []
+    match base_codec::json_parse(row_str(r, "removed_threads", "[]")) {
+      Ok(Arr(xs)) => { for x in xs {
+        match x {
+          Num(n, _) if n > 0.0 && n.to_int64().to_double() == n => removed.push(n.to_int64())
+          _ => return Err(sql_db::sql_error(1, "Invalid thread in a cloud deletion."))
+        }
+      } }
+      _ => return Err(sql_db::sql_error(1, "Invalid thread list in a cloud deletion."))
+    }
+    out.push(CloudDeleteItem::{
+      chain: text_of(r, "chain"),
+      session_key: text_of(r, "session_key"),
+      session_created_at: caw_i64(r, "session_created_at"),
+      target_scope: text_of(r, "target_scope"),
+      survivor: text_of(r, "survivor"),
+      removed_threads: removed,
+      transfers: read_upload_transfers(row_str(r, "upload_transfers", "[]"))?,
+      id: id_v,
+      target_id: text_of(r, "target_id"),
+      ws: text_of(r, "ws"),
+      origin: text_of(r, "origin"),
+      conversation_key: text_of(r, "conversation_key"),
+      archive_id: text_of(r, "archive_id"),
+      manifest_key: text_of(r, "manifest_key"),
+      manifest_sha256: text_of(r, "manifest_sha256"),
+      chat_key: text_of(r, "chat_key"),
+      candidates: candidates,
+      created_at: created_v,
+      attempts: attempts_v,
+      last_error: text_of(r, "last_error"),
+    })
+  }
+  Ok(out)
+}
+
+pub fn cloud_delete_queue_enqueue_one(
+  db : sql_db::Db,
+  target_id : String,
+  ws : String,
+  origin : String,
+  conversation_key : String,
+  archive_id : String,
+  manifest_key : String,
+  manifest_sha256 : String,
+  chat_key : String,
+  candidates_json : String,
+  now : Int64,
+  target_scope : String = "",
+) -> Result[Unit, sql_db::SqlError] {
+  ensure_cloud_delete_queue_in_tx(db)?
+  let _ = db.run(
+    "INSERT INTO cloud_delete_queue (target_id, ws, origin, conversation_key, archive_id, manifest_key, manifest_sha256, chat_key, candidates_json, created_at, attempts, last_error, target_scope) " +
+    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, '', ?11)",
+    [
+      base_codec::json_str(target_id),
+      base_codec::json_str(ws),
+      base_codec::json_str(origin),
+      base_codec::json_str(conversation_key),
+      base_codec::json_str(archive_id),
+      base_codec::json_str(manifest_key),
+      base_codec::json_str(manifest_sha256),
+      base_codec::json_str(chat_key),
+      base_codec::json_str(candidates_json),
+      sql_db::int64_to_json(now), base_codec::json_str(target_scope),
+    ],
+  )?
+  Ok(())
+}
+
+pub fn cloud_delete_queue_set_candidates(db : sql_db::Db, id : Int64, candidates : Array[String], chat_key : String = "", bump_attempts : Bool = false) -> Result[Unit, sql_db::SqlError] {
+  let arr : Array[base_codec::Json] = []
+  for c in candidates { arr.push(base_codec::json_str(c)) }
+  let json_s = base_codec::json_str(base_codec::json_stringify(base_codec::json_arr(arr)))
+  if bump_attempts {
+    if chat_key != "" {
+      let _ = db.run(
+        "UPDATE cloud_delete_queue SET candidates_json = ?2, chat_key = ?3, attempts = attempts + 1 WHERE id = ?1",
+        [sql_db::int64_to_json(id), json_s, base_codec::json_str(chat_key)],
+      )?
+    } else {
+      let _ = db.run(
+        "UPDATE cloud_delete_queue SET candidates_json = ?2, attempts = attempts + 1 WHERE id = ?1",
+        [sql_db::int64_to_json(id), json_s],
+      )?
+    }
+    return Ok(())
+  }
+  if chat_key != "" {
+    let _ = db.run(
+      "UPDATE cloud_delete_queue SET candidates_json = ?2, chat_key = ?3 WHERE id = ?1",
+      [sql_db::int64_to_json(id), json_s, base_codec::json_str(chat_key)],
+    )?
+  } else {
+    let _ = db.run(
+      "UPDATE cloud_delete_queue SET candidates_json = ?2 WHERE id = ?1",
+      [sql_db::int64_to_json(id), json_s],
+    )?
+  }
+  Ok(())
+}
+
+pub fn cloud_delete_queue_fail(db : sql_db::Db, id : Int64, err : String) -> Result[Unit, sql_db::SqlError] {
+  let msg = if err.length() > 500 { err.slice(0, 500) } else { err }
+  let _ = db.run(
+    "UPDATE cloud_delete_queue SET attempts=attempts+1, last_error=CASE WHEN " + VALID_DELETE_ORIGIN + " THEN ?2 ELSE ?3 END WHERE id=?1",
+    [sql_db::int64_to_json(id), base_codec::json_str(msg), base_codec::json_str(UNVERIFIED_BACKUP)],
+  )?
+  Ok(())
+}
+
+pub fn cloud_delete_queue_done(db : sql_db::Db, id : Int64) -> Result[Unit, sql_db::SqlError] {
+  let _ = db.run("DELETE FROM cloud_delete_queue WHERE id = ?1", [sql_db::int64_to_json(id)])?
+  Ok(())
+}
+
+/// Paginated undeleted `cloud_archives` receipts on `target_id`.
+pub fn cloud_archives_for_target(db : sql_db::Db, target_id : String, after_rowid : Int64 = 0L, limit : Int = 500) -> Result[(Array[CloudReceipt], Int64), sql_db::SqlError] {
+  if !db.has_schema("table", "cloud_archives")? { return Ok(([], after_rowid)) }
+  let rows = db.all(
+    "SELECT rowid AS _rowid, * FROM cloud_archives WHERE target_id = ?1 AND rowid > ?2 ORDER BY rowid ASC LIMIT ?3",
+    [base_codec::json_str(target_id), sql_db::int64_to_json(after_rowid), sql_db::int64_to_json(limit.to_int64())],
+  )?
+  let out : Array[CloudReceipt] = []
+  let mut last = after_rowid
+  for r in rows {
+    match r.get("_rowid") { Some(base_codec::Json::Num(n, _)) => last = n.to_int64(); _ => () }
+    out.push(CloudReceipt::{
+      conversation_key: text_of(r, "conversation_key"),
+      target_id: text_of(r, "target_id"),
+      ws: text_of(r, "ws"),
+      archive_id: text_of(r, "archive_id"),
+      manifest_key: text_of(r, "manifest_key"),
+      manifest_sha256: text_of(r, "manifest_sha256"),
+      max_archived_at: caw_i64(r, "max_archived_at"),
+      max_n: parse_max_n(text_of(r, "max_entry_n_json")),
+      has_chat: caw_i64(r, "has_chat") != 0L,
+      has_transcripts: caw_i64(r, "has_transcripts") != 0L,
+      uploaded_at: caw_i64(r, "uploaded_at"),
+      evicted_at: caw_opt_i64(r, "evicted_at"),
+      touched_at: caw_opt_i64(r, "touched_at"),
+      bytes_chat: caw_i64(r, "bytes_chat"),
+      bytes_transcripts: caw_i64(r, "bytes_transcripts"),
+      bytes_uploads: caw_i64(r, "bytes_uploads"),
+      origin: text_of(r, "origin"),
+    })
+  }
+  Ok((out, last))
+}
+
+fn ensure_retire_old_gens_table(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if !db.has_schema("table", "replica_retire_old_gens")? {
+    db.exec("CREATE TABLE IF NOT EXISTS replica_retire_old_gens (ws TEXT NOT NULL, target_id TEXT NOT NULL, requested_at INTEGER NOT NULL, PRIMARY KEY (ws, target_id))")?
+  }
+  Ok(())
+}
+
+pub fn mark_retire_old_gens_in_tx(db : sql_db::Db, ws : String, now : Int64, invalidate_only : Bool = false) -> Result[Unit, sql_db::SqlError] {
+  ensure_retire_old_gens_table(db)?
+  let at = if now > 0L { now } else { 1L }
+  let _ = db.run(
+    "INSERT INTO replica_retire_old_gens (ws, target_id, requested_at) VALUES (?1, ?3, MAX(?2, COALESCE((SELECT MAX(requested_at) FROM replica_retire_old_gens),0)+1)) ON CONFLICT(ws, target_id) DO UPDATE SET requested_at = MAX(requested_at, excluded.requested_at)",
+    [base_codec::json_str(ws), sql_db::int64_to_json(at), base_codec::json_str(if invalidate_only { "!" } else { "*" })],
+  )?
+  Ok(())
+}
+
+pub fn retire_old_gens_needed(db : sql_db::Db, ws : String, target_id : String) -> Result[Int64, sql_db::SqlError] {
+  if !db.has_schema("table", "replica_retire_old_gens")? { return Ok(0L) }
+  let req_row = db.first(
+    "SELECT MAX(requested_at) AS at FROM replica_retire_old_gens WHERE target_id = '*' AND (ws = ?1 OR ws = '')",
+    [base_codec::json_str(ws)],
+  )?
+  let requested_at = match req_row { Some(r) => caw_i64(r, "at"); None => 0L }
+  if requested_at <= 0L { return Ok(0L) }
+  let done_row = db.first(
+    "SELECT requested_at AS at FROM replica_retire_old_gens WHERE ws = ?1 AND target_id = ?2",
+    [base_codec::json_str(ws), base_codec::json_str(target_id)],
+  )?
+  let retired_at = match done_row { Some(r) => caw_i64(r, "at"); None => 0L }
+  Ok(if requested_at > retired_at { requested_at } else { 0L })
+}
+
+pub fn clear_retire_old_gens(db : sql_db::Db, ws : String, target_id : String, retired_at : Int64) -> Result[Unit, sql_db::SqlError] {
+  ensure_retire_old_gens_table(db)?
+  let at = if retired_at > 0L { retired_at } else { 1L }
+  let _ = db.run(
+    "INSERT INTO replica_retire_old_gens (ws, target_id, requested_at) VALUES (?1, ?2, ?3) ON CONFLICT(ws, target_id) DO UPDATE SET requested_at = MAX(requested_at, excluded.requested_at)",
+    [base_codec::json_str(ws), base_codec::json_str(target_id), sql_db::int64_to_json(at)],
+  )?
+  Ok(())
 }

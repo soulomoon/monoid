@@ -267,6 +267,8 @@ struct MeshClient {
   mut front : base_codec::Json
   mut routes : base_codec::Json
   mut alpn : base_codec::Json
+  mut ack : Bool
+  mut route_set : Bool
   lines : builders_core::RawLines
   mut coming : Array[base_codec::Json]
   mut coming_head : Int
@@ -287,6 +289,8 @@ fn MeshClient::new(id : Int, sock_id : base_codec::Json) -> MeshClient {
     front: base_codec::json_arr([]),
     routes: base_codec::json_arr([]),
     alpn: base_codec::json_null(),
+    ack: false,
+    route_set: false,
     lines: builders_core::RawLines::new(),
     coming: [],
     coming_head: 0,
@@ -421,7 +425,10 @@ pub struct MeshRunner {
   mut bound_congestion : String
   mut bound_alpns : String
   mut said : base_codec::Json
-  mut waiting : Array[base_codec::Json]
+  // Connections come before any client bound, oldest first from `waiting_head`: a slot taken is emptied at once and
+  // the live ones moved back to the start once half are taken, so taking the oldest stays O(1).
+  waiting : Array[Option[base_codec::Json]]
+  mut waiting_head : Int
   clients : Map[Int, MeshClient]
   mut next_client_id : Int
   mut binds : Int
@@ -467,6 +474,7 @@ pub fn MeshRunner::new(
     bound_alpns: "",
     said: base_codec::json_null(),
     waiting: [],
+    waiting_head: 0,
     clients: Map::new(),
     next_client_id: 0,
     binds: 0,
@@ -505,7 +513,41 @@ pub fn MeshRunner::exit_code(self : MeshRunner) -> Int {
 }
 
 pub fn MeshRunner::waiting_len(self : MeshRunner) -> Int {
-  self.waiting.length()
+  self.waiting.length() - self.waiting_head
+}
+
+/// Take the oldest waiting connection.
+fn MeshRunner::waiting_pop(self : MeshRunner) -> Option[base_codec::Json] {
+  if self.waiting_head >= self.waiting.length() { return None }
+  let conn = self.waiting[self.waiting_head]
+  self.waiting[self.waiting_head] = None
+  self.waiting_head = self.waiting_head + 1
+  let n = self.waiting.length() - self.waiting_head
+  if n == 0 {
+    self.waiting.truncate(0)
+    self.waiting_head = 0
+  } else if self.waiting_head >= 16 && self.waiting_head * 2 >= self.waiting.length() {
+    for i in 0..<n {
+      self.waiting[i] = self.waiting[self.waiting_head + i]
+    }
+    self.waiting.truncate(n)
+    self.waiting_head = 0
+  }
+  conn
+}
+
+/// Take every waiting connection, oldest first, leaving none.
+fn MeshRunner::waiting_take_all(self : MeshRunner) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for i in self.waiting_head..<self.waiting.length() {
+    match self.waiting[i] {
+      Some(conn) => out.push(conn)
+      None => ()
+    }
+  }
+  self.waiting.truncate(0)
+  self.waiting_head = 0
+  out
 }
 
 pub fn MeshRunner::client_count(self : MeshRunner) -> Int {
@@ -731,6 +773,22 @@ fn MeshRunner::seen(
   )
 }
 
+fn MeshRunner::sync_routes(self : MeshRunner, client : MeshClient) -> Unit {
+  if client.streams == "" {
+    return
+  }
+  let _ = self.call_sync(
+    "conn.routes",
+    base_codec::json_obj([
+      ("path", base_codec::json_str(client.streams)),
+      ("alpn", client.alpn),
+      ("front", client.front),
+      ("routes", client.routes),
+      ("ack", base_codec::json_bool(client.ack)),
+    ]),
+  )
+}
+
 fn MeshRunner::taking(
   self : MeshRunner,
   client : MeshClient,
@@ -743,6 +801,7 @@ fn MeshRunner::taking(
     ("path", base_codec::json_str(client.streams)),
     ("front", if routed { client.front } else { base_codec::json_arr([]) }),
     ("routes", if routed { client.routes } else { base_codec::json_arr([]) }),
+    ("ack", base_codec::json_bool(if routed { client.ack } else { false })),
   ])
   let seq = self.alloc_req_seq()
   self.handing.set(seq, (client.id, (self.stringify)(conn)))
@@ -816,19 +875,18 @@ fn MeshRunner::give(self : MeshRunner, conn : base_codec::Json) -> Unit {
       }
     }
     None => {
-      if self.waiting.length() >= MESH_WAITING_MOST {
-        let dropped = self.waiting[0]
-        let next : Array[base_codec::Json] = []
-        for i in 1..<self.waiting.length() {
-          next.push(self.waiting[i])
-        }
-        self.waiting = next
-        let drop_id = mesh_field(dropped, "conn")
-        if !mesh_is_null(drop_id) {
-          self.forget(drop_id, "station starting")
+      if self.waiting_len() >= MESH_WAITING_MOST {
+        match self.waiting_pop() {
+          Some(dropped) => {
+            let drop_id = mesh_field(dropped, "conn")
+            if !mesh_is_null(drop_id) {
+              self.forget(drop_id, "station starting")
+            }
+          }
+          None => ()
         }
       }
-      self.waiting.push(conn)
+      self.waiting.push(Some(conn))
     }
   }
 }
@@ -851,6 +909,15 @@ fn MeshRunner::part(
   }
   client.gone = true
   client.bound = 0
+  if client.route_set && client.streams != "" {
+    let _ = self.call_sync(
+      "conn.routes",
+      base_codec::json_obj([
+        ("path", base_codec::json_str(client.streams)),
+        ("remove", base_codec::json_bool(true)),
+      ]),
+    )
+  }
 
   let left : Array[base_codec::Json] = []
   while true {
@@ -1316,10 +1383,12 @@ fn MeshRunner::finalize_bind_success(self : MeshRunner) -> Unit {
   match self.clients.get(st.client_id) {
     Some(client) => {
       client.streams = st.streams
+      if client.route_set {
+        self.sync_routes(client)
+      }
       self.binds = self.binds + 1
       client.bound = self.binds
-      let waited = self.waiting
-      self.waiting = []
+      let waited = self.waiting_take_all()
       for i in 0..<waited.length() {
         self.give(waited[i])
       }
@@ -1546,10 +1615,13 @@ fn MeshRunner::dispatch_ask(self : MeshRunner, client_id : Int, asked : base_cod
       let key_bytes = mesh_unhex(key)
       self.enqueue_bind_lock(BindLockItem::Bind(client_id, ask_id, streams, key_bytes, options))
     }
-    front_wire::FrontAsk::Route(alpn, front, routes) => {
+    front_wire::FrontAsk::Route(alpn, front, routes, ack_opt) => {
       client.front = front
       client.routes = routes
       client.alpn = alpn
+      client.ack = ack_opt == Some(true)
+      client.route_set = true
+      self.sync_routes(client)
       self.reply(client_id, ask_id, op, Ok(base_codec::json_null()))
     }
     front_wire::FrontAsk::Accept => {

@@ -123,10 +123,14 @@ pub fn RemoteCtx::resume_k(self : RemoteCtx, k : (effect::Exit[Unit]) -> Unit) -
 }
 
 /// Re-push any incoming tasks whose last state wasn't pushed yet (`remote_source.mbt:56-67`).
+/// Batches job state + notices lookups off-actor via `store.jobsEnds(..., withNotices=true)` in 500-item
+/// chunks instead of firing 2N synchronous `getJob` + `jobNotices` RPCs across thousands of historical dirs.
 pub fn RemoteCtx::push_missed_k(self : RemoteCtx, k : (effect::Exit[Unit]) -> Unit) -> Unit {
   let incoming = self.rjoin([self.state.root, "incoming"])
   self.readdir_names_k(incoming, fn(rex : effect::Exit[Array[String]]) -> Unit {
     bind_k(rex, k, fn(names) {
+      let candidates : Array[(String, base_codec::Json)] = []
+      let job_ids : Array[String] = []
       for_each_k(
         names,
         fn(_i : Int, name : String, nk : (effect::Exit[Unit]) -> Unit) -> Unit {
@@ -140,27 +144,86 @@ pub fn RemoteCtx::push_missed_k(self : RemoteCtx, k : (effect::Exit[Unit]) -> Un
               effect::Exit::Interrupted => nk(effect::Exit::Interrupted)
               effect::Exit::Failed(_) => nk(effect::Exit::Succeeded(()))
               effect::Exit::Succeeded(meta) => {
-                if sessions_core::text_of(meta, "push") == "" {
-                  nk(effect::Exit::Succeeded(()))
-                  return
+                if sessions_core::text_of(meta, "push") != "" {
+                  candidates.push((name, sessions_core::field_of(meta, "pushed")))
+                  job_ids.push("remote_" + name)
                 }
-                self.said_k(name, fn(sex : effect::Exit[base_codec::Json]) -> Unit {
-                  match sex {
-                    effect::Exit::Interrupted => nk(effect::Exit::Interrupted)
-                    effect::Exit::Failed(e) => nk(effect::Exit::Failed(e))
-                    effect::Exit::Succeeded(said) => {
-                      if !json_equal(sessions_core::field_of(meta, "pushed"), said) {
-                        self.push_out(name)
-                      }
-                      nk(effect::Exit::Succeeded(()))
-                    }
-                  }
-                })
+                nk(effect::Exit::Succeeded(()))
               }
             }
           })
         },
-        k,
+        fn(fex : effect::Exit[Unit]) -> Unit {
+          bind_k(fex, k, fn(_) {
+            if self.state.stopped || candidates.length() == 0 {
+              k(effect::Exit::Succeeded(()))
+              return
+            }
+            self.jobs_ends_map_k(
+              job_ids,
+              false,
+              fn(eex : effect::Exit[Map[String, base_codec::Json]]) -> Unit {
+                bind_k(eex, k, fn(ends) {
+                  if self.state.stopped {
+                    k(effect::Exit::Succeeded(()))
+                    return
+                  }
+                  let fallback : Array[(String, base_codec::Json)] = []
+                  for i in 0..<candidates.length() {
+                    if self.state.stopped {
+                      break
+                    }
+                    let (name, pushed) = candidates[i]
+                    match ends.get("remote_" + name) {
+                      None => ()
+                      Some(end) => match sessions_core::jget(end, "notices") {
+                        Some(base_codec::Json::Arr(items)) => {
+                          let h = self.rhash(base_codec::json_arr([
+                            sessions_core::field_of(end, "state"),
+                            sessions_core::field_of(end, "endedAt"),
+                            base_codec::json_arr(items),
+                          ]))
+                          if !json_equal(pushed, sessions_core::jstr(h)) {
+                            self.push_out(name)
+                          }
+                        }
+                        _ => fallback.push((name, pushed))
+                      }
+                    }
+                  }
+                  if fallback.length() == 0 {
+                    k(effect::Exit::Succeeded(()))
+                    return
+                  }
+                  for_each_k(
+                    fallback,
+                    fn(_i : Int, pair : (String, base_codec::Json), nk : (effect::Exit[Unit]) -> Unit) -> Unit {
+                      if self.state.stopped {
+                        nk(effect::Exit::Succeeded(()))
+                        return
+                      }
+                      let (name, pushed) = pair
+                      self.said_k(name, fn(sex : effect::Exit[base_codec::Json]) -> Unit {
+                        match sex {
+                          effect::Exit::Interrupted => nk(effect::Exit::Interrupted)
+                          effect::Exit::Failed(e) => nk(effect::Exit::Failed(e))
+                          effect::Exit::Succeeded(said) => {
+                            if !json_equal(pushed, said) {
+                              self.push_out(name)
+                            }
+                            nk(effect::Exit::Succeeded(()))
+                          }
+                        }
+                      })
+                    },
+                    k,
+                  )
+                })
+              },
+              with_notices=true,
+            )
+          })
+        },
       )
     })
   })
@@ -1072,14 +1135,18 @@ pub fn RemoteCtx::sync_of_k(
       self.state.syncs.set(id, run)
       self.spawn_work(fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
         let start_sync = fn() -> Unit {
+          let trace = SyncTrace::new(self.host.transport.wall_ms)
+          let work = trace.wrap(self.work_host())
+          let start = (self.host.transport.wall_ms)()
           (self.dirsync.sync_dir_k)(
-            self.remote_host(),
+            work,
             station,
             workspace,
             session,
             key,
             dir,
             fn(sex : effect::Exit[base_codec::Json]) -> Unit {
+              trace.finish(self, start, sex)
               match sex {
                 effect::Exit::Interrupted => {
                   let _ = run.result.succeed(base_codec::json_obj([
@@ -1426,32 +1493,52 @@ pub fn RemoteCtx::tool_k(
                 ])
                 if tool != "station_task" {
                   let root = sessions_core::field_of(row, "workspace")
-                  self.rnode_k(
-                    "stationFile",
-                    [sessions_core::jstr(station), req_obj, args, root],
-                    fn(fex : effect::Exit[base_codec::Json]) -> Unit {
-                      match fex {
-                        effect::Exit::Failed(e) => {
-                          let root_text = match root {
-                            base_codec::Json::Str(r) => r
-                            _ => ""
+                  // (its bytes go by iroh, which wakes nobody: try a marked `describe` first as best effort so a
+                  // sleeping station wakes before the transfer; whatever it answers except Interrupted, still try
+                  // `stationFile`, and if the transfer itself fails, add the wake's failure beside it)
+                  let req_obj = req_obj
+                  let wake = base_codec::json_obj([("method", sessions_core::jstr("describe")), ("workspace", sessions_core::jstr(workspace))])
+                  self.work_k(station, wake, fn(woke : effect::Exit[base_codec::Json]) -> Unit {
+                    let wake_err = match woke {
+                      effect::Exit::Interrupted => { k(effect::Exit::Interrupted); return }
+                      effect::Exit::Failed(e) => Some(sessions_core::error_message(e))
+                      effect::Exit::Succeeded(_) => None
+                    }
+                    self.rnode_k(
+                      "stationFile",
+                      [sessions_core::jstr(station), req_obj, args, root],
+                      fn(fex : effect::Exit[base_codec::Json]) -> Unit {
+                        match fex {
+                          effect::Exit::Failed(e) => {
+                            let root_text = match root {
+                              base_codec::Json::Str(r) => r
+                              _ => ""
+                            }
+                            let msg = sessions_core::error_message(e)
+                            let said = file_advice(
+                              msg,
+                              sessions_core::text_of(args, "station"),
+                              key,
+                              sessions_core::text_of(args, "direction"),
+                              root_text,
+                            )
+                            let base = match said {
+                              Some(m) => m
+                              None => msg
+                            }
+                            match wake_err {
+                              Some(we) if we != "" => k(effect::Exit::Failed(with_message(e, base + " (wake: " + we + ")")))
+                              _ => match said {
+                                Some(m) => k(effect::Exit::Failed(with_message(e, m)))
+                                None => k(fex)
+                              }
+                            }
                           }
-                          let said = file_advice(
-                            sessions_core::error_message(e),
-                            sessions_core::text_of(args, "station"),
-                            key,
-                            sessions_core::text_of(args, "direction"),
-                            root_text,
-                          )
-                          match said {
-                            Some(m) => k(effect::Exit::Failed(with_message(e, m)))
-                            None => k(fex)
-                          }
+                          _ => k(fex)
                         }
-                        _ => k(fex)
-                      }
-                    },
-                  )
+                      },
+                    )
+                  })
                   return
                 }
                 let valid_action = action == "prepare" ||
@@ -1472,7 +1559,7 @@ pub fn RemoteCtx::tool_k(
                   if action == "clean" {
                     req_obj = with_field(req_obj, "mirror", sessions_core::field_of(args, "mirror"))
                   }
-                  self.ask_k(station, req_obj, k)
+                  self.work_k(station, req_obj, k)
                   return
                 }
                 req_obj = with_field(req_obj, "lines", sessions_core::field_of(args, "lines"))
@@ -1506,7 +1593,7 @@ pub fn RemoteCtx::tool_k(
                   self.tool_start_k(workspace, session, station, key, req_obj, prepared, prepared_name, k)
                   return
                 }
-                self.ask_k(station, req_obj, k)
+                self.work_k(station, req_obj, k)
               }
               if !session_action {
                 self.record_use_k(workspace, session, station, fn(uex : effect::Exit[base_codec::Json]) -> Unit {
@@ -1581,7 +1668,7 @@ fn RemoteCtx::tool_prepare_k(
                     }
                     None => ()
                   }
-                  self.ask_k(station, req_obj, fn(aex) {
+                  self.work_k(station, req_obj, fn(aex) {
                     bind_k(aex, k, fn(answer) {
                       self.read_json_k(prepared, fn(rex) {
                         bind_k(rex, k, fn(cur) {
@@ -1643,7 +1730,7 @@ fn RemoteCtx::tool_prepare_k(
               }
               if has_dir || small {
                 let dreq = base_codec::json_obj([("method", sessions_core::jstr("describe")), ("workspace", sessions_core::jstr(workspace))])
-                self.ask_k(station, dreq, fn(dex) { bind_k(dex, k, after_describe) })
+                self.work_k(station, dreq, fn(dex) { bind_k(dex, k, after_describe) })
               } else { after_describe(base_codec::json_null()) }
             })
           })
@@ -1720,7 +1807,7 @@ fn RemoteCtx::tool_start_k(
                 let base = self.rbasename(path)
                 let push_ref = if base.length() >= 5 { base.slice(0, base.length() - 5) } else { base }
                 let start_req = with_field(req_obj, "push", sessions_core::jstr(push_ref))
-                self.ask_k(station, start_req, fn(aex : effect::Exit[base_codec::Json]) -> Unit {
+                self.work_k(station, start_req, fn(aex : effect::Exit[base_codec::Json]) -> Unit {
                   match aex {
                     effect::Exit::Interrupted => k(effect::Exit::Interrupted)
                     effect::Exit::Succeeded(answer) => {

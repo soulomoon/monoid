@@ -44,6 +44,11 @@ int64_t up_file_size(const char *path);
 int32_t up_mkdir_p(const char *path);
 int32_t up_rm_rf(const char *path);
 int32_t up_rename(const char *src, const char *dst);
+int32_t up_rename_retry(const char *src, const char *dst, int64_t timeout_ms);
+int32_t up_link_or_copy(const char *src, const char *dst);
+
+// Return 1 if `exe_path` is currently executing/mapped by a live process, 0 if free/absent, -1 on error.
+int32_t up_exe_in_use(const char *exe_path);
 
 // Read entire file into heap buffer (caller frees via up_free). Returns NULL on error.
 char *up_read_file(const char *path, int64_t *out_len);

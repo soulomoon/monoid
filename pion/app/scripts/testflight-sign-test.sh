@@ -26,7 +26,6 @@ codesign() {
   for arg in "$@"; do last=$arg; done
   [ "$1" = --force ] || return 0
   case "$last" in
-    "$APPDIR/Frameworks/hermes.framework") expected= ;;
     "$SHARE") expected="$T/share.entitlements" ;;
     "$APPDIR") expected="$T/app.entitlements" ;;
     *) echo 'unexpected signing target' >&2; exit 1 ;;
@@ -39,7 +38,7 @@ codesign() {
   printf '%s\n' "$last" >> "$ROOT/signed"
 }
 testflight_sign_bundles
-printf '%s\n' "$APPDIR/Frameworks/hermes.framework" "$SHARE" "$APPDIR" > "$ROOT/expected"
+printf '%s\n' "$SHARE" "$APPDIR" > "$ROOT/expected"
 cmp "$ROOT/expected" "$ROOT/signed"
 for mode in cleanup-early cleanup-nounset; do
   if "$BASH" "$0" "$mode" >/dev/null 2>&1; then

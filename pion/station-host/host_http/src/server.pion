@@ -15,7 +15,11 @@ struct Client {
   mut stream_close : Option[() -> Unit]
   out : host_runtime::Stream
   mut cursor : Int64
-  deadline : Int64
+  // When the connection is dropped: its request not whole by then, or its answer having sent nothing since. Not
+  // counted while a `Later` handler holds the request or a stream is open.
+  mut deadline : Int64
+  // What of the answer was still to be sent when the deadline was last set, -1 before one was staged.
+  mut unsent : Int
   mut streaming : Bool
   mut status_watch : Bool
   mut next_status : String
@@ -33,6 +37,9 @@ struct Client {
 }
 
 let max_hijacks : Int = 64
+// How long a client has to send its request, and an answer to send anything more (Node keeps no limit on a reply's
+// writes, only on a request's headers: an answer given late by a `Later` handler is sent whole however late it came).
+let client_idle_us : Int64 = 15000000L
 let status_settle_us : Int64 = 500000L
 
 fn reply(c : Client, status : String, body : String) -> Unit {
@@ -79,6 +86,10 @@ struct Server {
   // request is held cancels `Pending::cancel_token()`. Admin/LocalStatus keep TCP half-open
   // (`SHUT_WR`) alive for `Handler::Later` per `tests/streams/src/http.pion`.
   close_on_eof : Bool
+  // The monotonic clock in µs (`clock_monotonic_us`; a test's own clock).
+  now : () -> Int64
+  // How long an answer may send nothing before its client is dropped; 0: the client's one deadline holds throughout.
+  write_idle_us : Int64
 }
 
 fn Server::detach_client(self : Server, w : World, fd : Int) -> Unit {
@@ -255,8 +266,20 @@ fn Server::update(self : Server, w : World, fd : Int, c : Client) -> Unit {
       }
     }
   }
-  if !c.out.drain(w) || (c.answered && !c.streaming && !has_suffix && c.out.pending() == 0) ||
+  let drained = c.out.drain(w)
+  if c.answered && !c.streaming {
+    let unsent = c.response.length() - c.offset + c.out.pending()
+    c.deadline = answer_deadline(c.deadline, c.unsent, unsent, (self.now)(), self.write_idle_us)
+    c.unsent = unsent
+  }
+  if !drained || (c.answered && !c.streaming && !has_suffix && c.out.pending() == 0) ||
   !self.reactor.interest(w, fd, !c.read_eof && ((!c.answered && !has_suffix && c.out.pending() == 0) || c.streaming), has_suffix || c.out.pending() > 0 || (c.streaming && !c.status_watch && c.cursor != self.history.last) || (c.status_watch && c.next_status != "")) { self.drop_client(w, fd) }
+}
+
+// A client's deadline as its answer is sent: from `now` again each time more of it went (`unsent` fell, or it was just
+// staged), as it stood while nothing did; `idle_us` 0 keeps it as it stood.
+fn answer_deadline(deadline : Int64, unsent_before : Int, unsent : Int, now : Int64, idle_us : Int64) -> Int64 {
+  if idle_us <= 0L || unsent == unsent_before { deadline } else { now + idle_us }
 }
 
 fn Server::client_ready(self : Server, w : World, workers : Scope, fd : Int, mask : Int, status : () -> String) -> Unit {
@@ -298,13 +321,13 @@ fn Server::accept(self : Server, w : World, listener : Int) -> Unit {
     let fd = tcp_accept_nb(w, listener)
     if fd < 0 { break }
     let _ = host_runtime::keep_from_children(fd)
-    if self.clients.length() >= 128 || !self.watch_client(w, fd, 15000000L) { tcp_close(w, fd) }
+    if self.clients.length() >= 128 || !self.watch_client(w, fd, client_idle_us) { tcp_close(w, fd) }
   }
 }
 
 fn Server::watch_client(self : Server, w : World, fd : Int, until_us : Int64) -> Bool {
   if !self.reactor.add(w, fd, Client(fd), net::EV_READ) { return false }
-  self.clients.set(fd, Client::{live:None, body: None, stream_close: None, buf: StringBuilder(), out: host_runtime::Stream::new(fd), cursor: 0L, deadline: clock_monotonic_us() + until_us, answered: false, json_reply: false, streaming: false, status_watch: false, next_status: "", response: "", offset: 0, read_eof: false, held: 0L, gone: None, cancel: None})
+  self.clients.set(fd, Client::{live:None, body: None, stream_close: None, buf: StringBuilder(), out: host_runtime::Stream::new(fd), cursor: 0L, deadline: (self.now)() + until_us, unsent: -1, answered: false, json_reply: false, streaming: false, status_watch: false, next_status: "", response: "", offset: 0, read_eof: false, held: 0L, gone: None, cancel: None})
   true
 }
 
@@ -331,6 +354,8 @@ fn Server::answered(self : Server, w : World) -> Unit {
   }
 }
 
+extern "C" fn pion_rt_trim_thread() -> Unit
+
 fn Server::run(self : Server, w : World, workers : Scope, listener : Int, inbox : host_runtime::Mailbox[Publication], status : () -> String, ready : Channel[Bool]) -> Result[Unit, String] {
   if !tcp_set_nonblock(w, listener, true) || !self.reactor.add(w, listener, Listen, net::EV_READ) || !self.reactor.add(w, inbox.fd, Inbox, net::EV_READ) || !self.reactor.add(w, self.answers.fd, Answers, net::EV_READ) { let _ = ready.send(false); return Err("cannot start HTTP actor") }
   let _ = ready.send(true)
@@ -347,11 +372,12 @@ fn Server::run(self : Server, w : World, workers : Scope, listener : Int, inbox 
     for fd in self.clients.keys() {
       let c = self.clients[fd]
       if !c.streaming && c.stream_close.is_none() && c.held == 0L {
-        let left = ((c.deadline - clock_monotonic_us()) / 1000L).to_int()
+        let left = ((c.deadline - (self.now)()) / 1000L).to_int()
         if left <= 0 { self.drop_client(w, fd) } else if timeout < 0 || left < timeout { timeout = left }
       }
     }
-    for event in self.reactor.wait(w, timeout)? {
+    let wait_ms = if timeout < 0 || timeout > 30000 { 30000 } else { timeout }
+    for event in self.reactor.wait(w, wait_ms)? {
       match event {
         Cancelled => return Ok(())
         Timeout => if self.status_dirty && clock_monotonic_us() >= self.status_due_us { self.flush_status_watch(w, status) }
@@ -381,6 +407,7 @@ fn Server::run(self : Server, w : World, workers : Scope, listener : Int, inbox 
         }
       }
     }
+    pion_rt_trim_thread()
   }
   Ok(())
 }
@@ -519,7 +546,7 @@ pub fn serve(w : World, carry : Option[String], token : host_runtime::CancelToke
 // connections here), taken as this door's authority too.
 // `unix_socket`: when true, `listener` is a station-owned `0600` AF_UNIX socket (such as `<data>/run/mcp.sock`) so
 // TCP loopback port checks are skipped and only the caller's explicitly registered routes are served.
-pub fn serve_routes(w : World, carry : Option[String], token : host_runtime::CancelToken, listener : Int, door : Door, inbox : host_runtime::Mailbox[Publication], status : () -> String, ready : Channel[Bool], routes : Routes, shown : Int = -1, unix_socket : Bool = false, drain_ms : Int64 = 0L) -> Result[Unit, String] {
+pub fn serve_routes(w : World, carry : Option[String], token : host_runtime::CancelToken, listener : Int, door : Door, inbox : host_runtime::Mailbox[Publication], status : () -> String, ready : Channel[Bool], routes : Routes, shown : Int = -1, unix_socket : Bool = false, drain_ms : Int64 = 0L, clock : () -> Int64 = fn() -> Int64 { clock_monotonic_us() }) -> Result[Unit, String] {
   let history = match carry {
     Some(path) => if fs_exists(w,path) {
       let loaded = match fs_read(w,path) { Ok(text) => from_snapshot(text); Err(_) => Err("cannot read event snapshot") }
@@ -557,7 +584,7 @@ pub fn serve_routes(w : World, carry : Option[String], token : host_runtime::Can
   let answers = match opened_answers { Ok(b) => b; Err(e) => { reactor.close(w); let _ = ready.send(false); return Err(e) } }
   let mut result : Result[Unit, String] = Ok(())
   scope(w, fn(workers : Scope) -> Unit {
-    let s = Server::{ reactor: reactor, answers: answers, serial: 0L, clients: Map::new(), routes: routes, history: history, port: port, shown: shown, token: token, active_hijacks: AtomicInt::new(0), last_overview: None, status_dirty: false, status_due_us: 0L, last_status_sent: "", closing: false, close_on_eof: door is Agents }
+    let s = Server::{ reactor: reactor, answers: answers, serial: 0L, clients: Map::new(), routes: routes, history: history, port: port, shown: shown, token: token, active_hijacks: AtomicInt::new(0), last_overview: None, status_dirty: false, status_due_us: 0L, last_status_sent: "", closing: false, close_on_eof: door is Agents, now: clock, write_idle_us: client_idle_us }
     result = s.run(w, workers, listener, inbox, status, ready)
     if drain_ms > 0L { s.drain(w, workers, status, drain_ms) }
     for fd in s.clients.keys() { s.drop_client(w, fd) }

@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{QuicTransportConfig, presets::Minimal};
+use iroh::endpoint::QuicTransportConfig;
+#[cfg(test)]
+use iroh::endpoint::presets::Minimal;
 use iroh::{Endpoint, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
@@ -220,9 +222,9 @@ pub struct RelayState {
     pub token: Option<String>,
 }
 
-/// A custom relay's config, with the relay token when there is one.
+/// A custom relay's config, with QAD disabled and the relay token when there is one.
 fn relay_config(url: &RelayUrl, token: Option<&str>) -> RelayConfig {
-    let config = RelayConfig::from(url.clone());
+    let config = RelayConfig::new(url.clone(), None);
     match token {
         Some(token) => config.with_auth_token(token),
         None => config,
@@ -365,7 +367,9 @@ pub async fn bind_endpoint(
 ) -> Result<(Endpoint, RelayState), String> {
     apply_dscp(cfg.dscp)?;
     let (relay_mode, relay_state) = build_relay_mode(trust, cfg.disable_relays, cfg.relay_token);
-    let mut builder = Endpoint::builder(Minimal)
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut builder = Endpoint::builder(iroh::endpoint::presets::Empty)
+        .crypto_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .secret_key(cfg.secret_key)
         .alpns(vec![RESCUE_ALPN.to_vec()])
         .relay_mode(relay_mode)
@@ -1239,5 +1243,26 @@ mod tests {
         } else {
             assert!(validate_dscp(43).is_err());
         }
+    }
+
+    #[test]
+    fn relay_config_disables_qad_and_preserves_auth_token() {
+        let url: RelayUrl = "https://relay.example.test/".parse().unwrap();
+        let bare = relay_config(&url, None);
+        assert!(bare.quic.is_none());
+        assert_eq!(bare.auth_token, None);
+
+        let authed = relay_config(&url, Some("h.p.s~sig"));
+        assert!(authed.quic.is_none());
+        assert_eq!(authed.auth_token.as_deref(), Some("h.p.s~sig"));
+    }
+
+    #[test]
+    fn rescue_tls_provider_prefers_x25519mlkem768_with_x25519_fallback() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let names: Vec<rustls::NamedGroup> =
+            provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names.first().copied(), Some(rustls::NamedGroup::X25519MLKEM768));
+        assert_eq!(names.get(1).copied(), Some(rustls::NamedGroup::X25519));
     }
 }

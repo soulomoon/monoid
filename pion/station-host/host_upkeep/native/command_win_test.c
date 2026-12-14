@@ -58,8 +58,63 @@ static int run_inheriting(const wchar_t *path) {
     return (int)code;
 }
 
+static int query_child(int argc, const char *mode) {
+    /* The C main's argv may be narrow. Check the UTF-16 argument the OS received. */
+    if (argc != 3 || !wcsstr(GetCommandLineW(), L"\\\u5f20\u4e09 bin\"")) return 2;
+    if (strcmp(mode, "query-empty") == 0) return 0;
+    if (strcmp(mode, "query-stdout") == 0) {
+        fputs("query stdout", stdout);
+        return 0;
+    }
+    if (strcmp(mode, "query-stderr") == 0) {
+        fputs("query stderr", stderr);
+        return 128;
+    }
+    return 2;
+}
+
+static void check_queries(const char *unicode_path) {
+    wchar_t self[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        expect(0, "get the query test executable's absolute path");
+        return;
+    }
+    char *program = utf8(self);
+    static const struct {
+        const char *mode;
+        const char *output;
+        int code;
+        const char *check;
+    } cases[] = {
+        { "query-empty", "", 0, "a query without a cancellation socket can exit 0 with empty output" },
+        { "query-stdout", "query stdout", 0, "a query receives the quoted Unicode path and captures stdout" },
+        { "query-stderr", "query stderr", 128, "a query captures stderr and the nonzero exit code" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        char packed[8 * MAX_PATH];
+        int len = snprintf(packed, sizeof packed, "%s%c%s%c%s", program, 0, cases[i].mode, 0, unicode_path);
+        if (len < 0 || (size_t)len >= sizeof packed) {
+            expect(0, "pack the test arguments");
+            break;
+        }
+        int size = 0, code = -1;
+        char *out = upkeep_git_query(packed, len + 1, 3, 5000, &size, &code);
+        expect(out && code == cases[i].code && size == (int)strlen(cases[i].output) &&
+               memcmp(out, cases[i].output, size) == 0, cases[i].check);
+        free(out);
+        if (i == 0) {
+            out = upkeep_command_stdin(packed, len + 1, 3, NULL, -1, 5000, &size);
+            expect(!out && size == 0, "an ordinary command still requires a cancellation socket");
+            free(out);
+        }
+    }
+    free(program);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "inherited") == 0) return inherited();
+    if (argc > 1 && strncmp(argv[1], "query-", 6) == 0) return query_child(argc, argv[1]);
     wchar_t tmp[MAX_PATH], dir[MAX_PATH], bin[MAX_PATH], exe[MAX_PATH], shim_dir[MAX_PATH], shim[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     swprintf(dir, MAX_PATH, L"%ls\u7ad9\u70b9-%lu", tmp, (unsigned long)GetCurrentProcessId());
@@ -108,6 +163,7 @@ int main(int argc, char **argv) {
         swprintf(own, 2 * MAX_PATH, L"C:\\nowhere;%ls", bin);
         expect(run_inheriting(own) == 0, "a process inheriting that PATH reads and finds as the station does");
     }
+    check_queries(bin8);
     DeleteFileW(exe);
     DeleteFileW(shim);
     RemoveDirectoryW(bin);

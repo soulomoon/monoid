@@ -21,6 +21,9 @@ import "views"
 
 let MD_AHEAD_PAGE : Int = 50
 let MD_AHEAD_STEP : Int = 8
+/// What one step reads afresh at most, in UTF-16 units: the step ends before an item that would pass it (its first item
+/// read whole however long), so a step of long replies holds the core's thread no longer than a few short ones.
+pub let MD_STEP_CHARS : Int = 2000
 
 struct MdAheadItem {
   station : String
@@ -82,9 +85,19 @@ pub fn ClientCore::md_store_for(self : ClientCore, station : String) -> store::M
   self.md_stores.for_station(station)
 }
 
+/// Markdown read afresh so far by this account's stores, in characters (`markdown.ts` `readAfresh.chars`).
+pub fn ClientCore::md_fresh_chars(self : ClientCore) -> Int64 {
+  self.md_stores.default_store.fresh_chars()
+}
+
 /// Flush all pending `md_kept` and `log_use` writes across every station's `MdStore`.
-pub fn ClientCore::flush_all_md_stores(self : ClientCore) -> Unit {
-  self.md_stores.flush_all()
+pub fn ClientCore::flush_all_md_stores(self : ClientCore, allow_evict : Bool = true) -> Unit {
+  self.md_stores.flush_all(allow_evict=allow_evict)
+}
+
+/// Whether `md_kept` still has cooperative eviction pages left to run in subsequent turns.
+pub fn ClientCore::md_evicting(self : ClientCore) -> Bool {
+  self.md_stores.evicting()
 }
 
 /// Whether `MdAhead` has queued Markdown items waiting to be pre-parsed.
@@ -98,6 +111,7 @@ fn ClientCore::md_ahead_reset(self : ClientCore) -> Unit {
   self.md_ahead.queue_head = 0
   self.md_ahead.queued.clear()
   self.md_ahead.replaced.clear()
+  for key in self.chat_page_reads.things_kept.keys() { self.forget_older_things(key) }
   self.md_ahead.waiting.clear()
   self.md_ahead.counts.clear()
 }
@@ -136,6 +150,7 @@ fn ClientCore::md_ahead_cancel_chat(self : ClientCore, station : String, thread 
       }
     }
   }
+  self.forget_older_things(chat_page_key(station, thread))
   self.md_ahead.counts.remove(chat_page_key(station, thread))
   if removed {
     self.md_ahead.queue.clear()
@@ -365,9 +380,10 @@ pub fn ClientCore::md_ahead_thread(
   }
 }
 
-/// Synchronously pre-parse and flush at most one batch (`MD_AHEAD_STEP = 8`) of queued Markdown
-/// items. Returns `true` if more items remain in the queue for a subsequent host turn.
-pub fn ClientCore::md_ahead_step(self : ClientCore) -> Bool {
+/// Synchronously pre-parse and flush at most one batch (`MD_AHEAD_STEP = 8`, `MD_STEP_CHARS` read afresh) of queued
+/// Markdown items, giving way before each while `yield_now` says the app's messages wait (none read then). Returns
+/// `true` if more items remain in the queue for a subsequent host turn.
+pub fn ClientCore::md_ahead_step(self : ClientCore, yield_now : () -> Bool = fn() { false }, allow_evict : Bool = true) -> Bool {
   let rem = self.md_ahead.remaining()
   if rem == 0 {
     if self.md_ahead.queue.length() > 0 {
@@ -376,19 +392,38 @@ pub fn ClientCore::md_ahead_step(self : ClientCore) -> Bool {
     }
     return false
   }
-  let batch_n = if rem < MD_AHEAD_STEP { rem } else { MD_AHEAD_STEP }
+  let most = if rem < MD_AHEAD_STEP { rem } else { MD_AHEAD_STEP }
   let now = self.choose_now()
   let touched_stations : Map[String, Bool] = Map::new()
   let ready : Array[(String, Int)] = []
   let start = self.md_ahead.queue_head
-  for i in 0..<batch_n {
-    let item = self.md_ahead.queue[start + i]
+  let mut batch_n = 0
+  let mut read = 0
+  while batch_n < most {
+    if yield_now() { break }
+    let item = self.md_ahead.queue[start + batch_n]
+    let md = self.md_store_for(item.station)
+    let kept = md.has(item.key)
+    let trees = md.trees()
+    // (what it would read afresh: nothing where its tree is kept, on the device or in this run's memory)
+    let units = if kept || trees.has(item.text) { 0 } else { store::utf16_len(item.text) }
+    if batch_n > 0 && read + units > MD_STEP_CHARS { break }
+    read += units
+    batch_n += 1
     let qid = item.station + "\u{01}" + item.key
     self.md_ahead.queued.remove(qid)
-    let md = self.md_store_for(item.station)
-    if !md.has(item.key) {
-      let parsed = views::parse_md_ast(item.text)
-      md.put_prepared(item.key, base_codec::json_stringify(parsed), item.of_, now, replaces=self.md_ahead.replaced.get(qid))
+    if !kept {
+      // (its tree read this run taken as it is, else read afresh and kept with the others: `refreshMarkdown`)
+      let parsed = match trees.peek(item.text) {
+        Some(tree) => tree
+        None => {
+          md.read_afresh(store::utf16_len(item.text))
+          views::parse_md_ast(item.text)
+        }
+      }
+      let json = base_codec::json_stringify(parsed)
+      md.put_prepared(item.key, json, item.of_, now, replaces=self.md_ahead.replaced.get(qid))
+      trees.put(item.text, parsed, store::utf16_len(json))
       touched_stations.set(item.station, true)
     }
     self.md_ahead.replaced.remove(qid)
@@ -411,12 +446,13 @@ pub fn ClientCore::md_ahead_step(self : ClientCore) -> Bool {
   }
   let st_keys = touched_stations.keys()
   if st_keys.length() > 0 {
-    match self.md_stores.flush_stations(st_keys) {
+    match self.md_stores.flush_stations(st_keys, allow_evict=allow_evict) {
       sql::SqlResult::Err(_) => self.md_ahead.upgrade = None
       _ => ()
     }
   }
   for owner in ready {
+    self.forget_older_things(chat_page_key(owner.0, owner.1))
     self.outbox.tell(CoreEvent::OverlayApplied(owner.0, owner.1.to_string(), "chat_window"))
   }
   self.md_ahead.remaining() > 0

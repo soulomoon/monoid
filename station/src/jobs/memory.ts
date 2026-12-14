@@ -93,8 +93,15 @@ export type Remembered = { session: string | null; command: string; label: strin
 export type WatchedJob = { id: string; session: string; pgid: number; label: string };
 export type WatchedAgent = { pid: number; runner?: number; session: string | null };
 
-/// Linux cgroup v2 memory accounting for the station's own cgroup: anonymous bytes and member PIDs.
-export type CgroupMemory = { anonBytes: number; pids: ReadonlySet<number> };
+/// Linux cgroup v2 memory accounting for the station's own cgroup: anonymous bytes and member PIDs; and, where the
+/// agents' processes start in cgroup scopes of their own (agent-scope.ts), their slice's memory.current.
+export type CgroupMemory = { anonBytes: number; pids: ReadonlySet<number>; agentsBytes?: number };
+
+/// The agents' slice's memory.current beside a station's cgroup `rel` (in its user manager), where there is one.
+export function agentsSliceOf(rel: string): string | null {
+  const manager = /^(.*\/user@\d+\.service)(?:\/|$)/.exec(rel)?.[1];
+  return manager === undefined ? null : `/sys/fs/cgroup${manager}/stillfail.slice/stillfail-agents.slice/memory.current`;
+}
 
 function normalizeRoot(root: string): string | null {
   const trimmed = root.replace(/[\\/]+$/, "");
@@ -143,14 +150,17 @@ export async function readSelfCgroupMemory(): Promise<CgroupMemory | null> {
   const rel = await readFile("/proc/self/cgroup", "utf8").then(cgroupV2Path, () => null);
   if (rel === null) return null;
   const base = `/sys/fs/cgroup${rel}`;
-  const [statText, procsText] = await Promise.all([
+  const agents = agentsSliceOf(rel);
+  const [statText, procsText, agentsText] = await Promise.all([
     readFile(`${base}/memory.stat`, "utf8").catch(() => null),
     readFile(`${base}/cgroup.procs`, "utf8").catch(() => null),
+    agents === null ? null : readFile(agents, "utf8").catch(() => null),
   ]);
   if (statText === null) return null;
   const anonBytes = parseCgroupAnon(statText);
   if (anonBytes === null) return null;
-  return { anonBytes, pids: procsText === null ? new Set() : parseCgroupPids(procsText) };
+  const agentsBytes = agentsText === null ? NaN : Number(agentsText.trim());
+  return { anonBytes, pids: procsText === null ? new Set() : parseCgroupPids(procsText), ...(Number.isSafeInteger(agentsBytes) ? { agentsBytes } : {}) };
 }
 
 /// Unclaimed, non-station, non-agent process subtrees over `minBytes` whose working directories should be inspected for
@@ -618,12 +628,15 @@ export class MemoryWatch {
             .sort((a, b) => b.bytes - a.bytes || a.pid - b.pid);
           // Sum RSS of non-unit processes in the station cgroup so `unattributedBytes` uses the same RSS basis as
           // `unitsBytes` and `largestUnattributed` (falling back to `cgroupAnonBytes - unitsBytes` if `cgroup.procs`
-          // was unavailable). `cgroupAnonBytes` is logged beside them for kernel-level anonymous accounting.
+          // was unavailable). `cgroupAnonBytes` is logged beside them for kernel-level anonymous accounting: the station's
+          // cgroup's alone, which holds no agent's processes started in a scope of their own (agent-scope.ts); those are
+          // `agentsSliceBytes` (their slice's memory.current, all memory, not anonymous alone).
           const unattributedBytes =
             cg.pids.size > 0
               ? unattributedProcs.reduce((sum, p) => sum + p.bytes, 0)
               : Math.max(0, cg.anonBytes - unitsBytes);
           fields.cgroupAnonBytes = cg.anonBytes;
+          if (cg.agentsBytes !== undefined) fields.agentsSliceBytes = cg.agentsBytes;
           fields.unitsBytes = unitsBytes;
           fields.unattributedBytes = unattributedBytes;
           if (unattributedBytes >= TOLD_MIN && unattributedProcs.length > 0) {

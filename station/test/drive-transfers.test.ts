@@ -2,14 +2,14 @@
 // what it granted, a name already there replaced, kept beside or skipped, a move letting the originals go, a transfer
 // that failed taken up where it was, and a grant read only as it was given.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Drive, DriveError } from "../src/drive/drive.ts";
 import { covers, sign, verify, type Granted } from "../src/drive/grants.ts";
 import { driveForPeer, peerSource } from "../src/drive/module.ts";
-import { free, type Source, type Transfer, Transfers } from "../src/drive/transfers.ts";
+import { free, shown, type Source, type Transfer, Transfers } from "../src/drive/transfers.ts";
 import { Refused, bytesOf, withBytes } from "../src/mesh/bus.ts";
 import { routes as transferRoutes } from "../src/api/routes/transfers.ts";
 import type { Request } from "../src/api/request.ts";
@@ -83,6 +83,12 @@ test("within a station: files and folders copied, what is there already kept bes
   await transfers.idle();
   assert.equal(transfers.get(asked.id)!.state, "failed");
   assert.match(transfers.get(asked.id)!.error!, /already/);
+  assert.deepEqual(transfers.get(asked.id)!.errorCode, { key: "station.refused.drive.nameTaken", args: { name: "a.txt" } });
+  // Kept with the transfer on disk, and cleared once it is taken up again.
+  assert.deepEqual(JSON.parse(readFileSync(join(s.data, "drive-transfers", `${asked.id}.json`), "utf8")).errorCode, { key: "station.refused.drive.nameTaken", args: { name: "a.txt" } });
+  transfers.retry("a@x", asked.id);
+  assert.equal("errorCode" in transfers.get(asked.id)!, false);
+  assert.equal("error" in transfers.get(asked.id)!, false);
 });
 
 for (const alias of [false, true]) test(`replacing a local source through ${alias ? "an aliased" : "the same"} root keeps the source`, async () => {
@@ -95,6 +101,7 @@ for (const alias of [false, true]) test(`replacing a local source through ${alia
   await transfers.idle();
   assert.equal(t.state, "failed");
   assert.equal(readFileSync(join(s.root, "note.txt"), "utf8"), "the only copy");
+  assert.deepEqual(t.errorCode, { key: "station.refused.drive.wouldRemoveSource" });
 });
 
 for (const move of [false, true]) test(`a local ${move ? "move" : "copy"} into the source's child is refused before writing`, async () => {
@@ -107,6 +114,7 @@ for (const move of [false, true]) test(`a local ${move ? "move" : "copy"} into t
   assert.equal(t.state, "failed");
   assert.equal(readFileSync(join(s.root, "project", "note.txt"), "utf8"), "original");
   assert.equal(existsSync(join(s.root, "project", "child", "project")), false);
+  assert.deepEqual(t.errorCode, { key: "station.refused.drive.intoItself" });
 });
 
 test("a replacement containing a later source is refused before replacing any destination", async () => {
@@ -122,6 +130,7 @@ test("a replacement containing a later source is refused before replacing any de
   assert.equal(readFileSync(join(s.root, "note.txt"), "utf8"), "old note", "an earlier destination was not trashed");
   assert.equal(readFileSync(join(s.root, "folder", "note.txt"), "utf8"), "new note");
   assert.equal(readFileSync(join(s.root, "folder", "folder", "only.txt"), "utf8"), "only copy");
+  assert.deepEqual(t.errorCode, { key: "station.refused.drive.wouldRemoveSource" });
 });
 
 test("keeping both can still duplicate a local file in its own folder", async () => {
@@ -185,10 +194,12 @@ for (const remote of [false, true]) for (const move of [false, true]) test(`a ${
     }, { state: "failed", sourceShown: true, sourceUnseen: true, destinationOld: true, destinationShown: false });
     assert.match(transfers.get(t.id)!.error!, /project\/deep.*too many entries/);
     assert.deepEqual(transfers.get(t.id)!.items, [], "a partial walk is not kept for retry");
+    assert.deepEqual(transfers.get(t.id)!.errorCode, remote ? undefined : { key: "station.refused.drive.tooManyEntries", args: { path: "project/deep" } }, "another station's words lose their code on the way");
     a.drive.list = list;
     transfers.retry("a@x", t.id);
     await transfers.idle();
     assert.equal(transfers.get(t.id)!.state, "done", transfers.get(t.id)!.error);
+    assert.equal("errorCode" in transfers.get(t.id)!, false);
     assert.equal(readFileSync(join(b.root, "dst", "project", "deep", "shown.txt"), "utf8"), "shown");
     assert.equal(readFileSync(join(b.root, "dst", "project", "deep", "unseen.txt"), "utf8"), "unseen");
     assert.equal(existsSync(join(a.root, "project")), !move);
@@ -429,4 +440,157 @@ test("a transfer waits on no file on the station's thread, and what it kept is r
   // On disk once idle: a station started again has it as it ended.
   await transfers.close();
   assert.deepEqual(transfersInto(s).get(t.id), done);
+});
+
+test("a transfer cancelled in changed stays out, a failure retried in changed keeps its original turn", async () => {
+  const s = station("queue");
+  let tick = 0;
+  const order: string[] = [];
+  let retry = true;
+  const transfers = new Transfers({
+    dir: join(s.data, "drive-transfers"), driveFor: () => s.drive, now: () => tick,
+    remote: (t) => {
+      order.push(t.id);
+      return {
+        station: "A", part: 1,
+        walk: async () => {
+          if (retry) throw new Error("away");
+          return { items: [] };
+        },
+        read: async () => assert.fail("empty walk"), release: async () => {},
+      };
+    },
+    changed: (t) => {
+      if (t.state === "failed") {
+        retry = false;
+        assert.throws(() => transfers.retry("other", t.id), /no such transfer/);
+        transfers.retry(t.by, t.id);
+        transfers.retry(t.by, t.id);
+      } else if (t.state === "queued" && t.from.names[0] === "cancel") {
+        assert.throws(() => transfers.cancel("other", t.id), /no such transfer/);
+        transfers.cancel(t.by, t.id);
+        transfers.cancel(t.by, t.id);
+      }
+    },
+  });
+  const asks: Transfer[] = [];
+  for (let i = 0; i < 48; i++) {
+    tick = i === 0 ? -1 : i < 20 ? 7 : (i * 13) % 11;
+    asks.push(transfers.start(spec({
+      by: i % 3 ? "a" : "b", from: { station: "A", root: "/", path: "", names: [i % 4 === 1 ? "cancel" : "f"] },
+      to: { root: s.root, path: "" },
+    })));
+  }
+  assert.deepEqual(order, [asks[0]!.id], "one worker");
+  for (const by of ["a", "b", "other"]) {
+    const expected = asks.filter((t) => t.by === by).sort((a, b) => b.createdAt - a.createdAt);
+    assert.deepEqual(transfers.list(by), expected);
+    transfers.list(by).reverse();
+    assert.deepEqual(transfers.list(by), expected);
+  }
+  const pending = asks.filter((_, i) => i % 4 !== 1).sort((a, b) => a.createdAt - b.createdAt);
+  await transfers.idle();
+  assert.deepEqual(order, [asks[0]!.id, ...pending.map((t) => t.id)]);
+  assert.ok(pending.every((t) => t.state === "done"));
+  await transfers.close();
+});
+
+test("transfer recovery uses the last valid value in the first id's place, excluding damaged and expired records", async () => {
+  const s = station("restore");
+  const dir = join(s.data, "drive-transfers");
+  mkdirSync(dir);
+  const rows = [
+    { id: "first", by: "old", createdAt: 1, state: "queued" },
+    { id: "second", by: "a", createdAt: 2, state: "done" },
+    { id: "first", by: "a", createdAt: 2, state: "failed" },
+    { id: "third", by: "a", createdAt: 3, state: "done" },
+    { id: "expired", by: "a", endedAt: now() - 86400001 },
+    {},
+  ];
+  for (let i = 0; i <= rows.length; i++) writeFileSync(join(dir, i + ".json"), "{");
+  const names = readdirSync(dir);
+  rows.forEach((row, i) => writeFileSync(join(dir, names[i]!), JSON.stringify(row)));
+  const again = transfersInto(s);
+  await again.idle();
+  assert.deepEqual(again.list("a"), [rows[3], rows[2], rows[1]]);
+  assert.deepEqual(again.list("old"), []);
+  assert.equal(again.get("expired"), undefined);
+  assert.equal(existsSync(join(dir, names[4]!)), false);
+  await again.close();
+});
+
+test("transfer progress counts a walked and restored list without adding fields to the record", async () => {
+  const s = station("count");
+  const dir = join(s.data, "drive-transfers");
+  const views: Record<string, unknown>[] = [];
+  const source: Source = {
+    station: "A", part: 8,
+    walk: async () => ({ items: [{ path: "folder", dir: true, size: 0 }, { path: "folder/f", dir: false, size: 1 }] }),
+    read: async () => { throw new Error("away"); },
+    release: async () => {},
+  };
+  const open = () => new Transfers({ dir, driveFor: () => s.drive, remote: () => source, now, changed: (t) => {
+    views.push(shown(t));
+  } });
+  const q = open();
+  const t = q.start(spec({ from: { station: "A", root: "/", path: "", names: ["folder"] }, to: { root: s.root, path: "" } }));
+  assert.equal(shown(t).files, 0);
+  await q.idle();
+  await q.close();
+  const path = join(dir, t.id + ".json");
+  assert.equal(t.state, "failed");
+  assert.deepEqual(views.map((v) => v.files), [0, 0, 1, 1, 1]);
+  assert.equal(views[3]!.current, "folder/f");
+  assert.equal(readFileSync(path, "utf8"), JSON.stringify(t));
+  assert.equal("files" in t, false);
+  const again = open();
+  assert.deepEqual(shown(again.get(t.id)!), views.at(-1));
+  assert.deepEqual(shown(again.list(t.by)[0]!), views.at(-1));
+  source.read = async () => ({ bytes: Buffer.from("abc"), size: 3, mtime: 1 });
+  const retry = again.retry(t.by, t.id);
+  assert.deepEqual(shown(retry), views[3]);
+  await again.idle();
+  assert.equal(retry.state, "done");
+  assert.equal(retry.total, 3);
+  const { items, placed, ...rest } = retry;
+  assert.deepEqual(shown(retry), { ...rest, count: 2, files: 1 });
+  assert.equal(readFileSync(path, "utf8"), JSON.stringify({ ...retry, items, placed }));
+  await again.close();
+
+  // A caller's own mutable list can change even when its length does not.
+  const external = [{ path: "a", dir: false, size: 0 }];
+  const foreign = { ...retry, items: external };
+  assert.equal(shown(foreign).files, 1);
+  external[0]!.dir = true;
+  assert.equal(shown(foreign).files, 0);
+  external.push({ path: "b", dir: false, size: 0 });
+  assert.deepEqual(shown(foreign), { ...rest, count: 2, files: 1 });
+  external.length = 0;
+  assert.deepEqual(shown(foreign), { ...rest, count: 0, files: 0 });
+});
+
+test("a transfer retried and cancelled in the failure callback is never claimed again", async () => {
+  const s = station("retry-cancel");
+  let runs = 0;
+  const q = new Transfers({
+    dir: join(s.data, "drive-transfers"), driveFor: () => s.drive, now,
+    remote: () => {
+      runs++;
+      return { station: "A", part: 1, walk: async () => { throw new Error("away"); }, read: async () => assert.fail(), release: async () => {} };
+    },
+    changed: (t) => {
+      if (t.state === "failed" && runs === 1) {
+        q.retry(t.by, t.id);
+        q.cancel(t.by, t.id);
+      }
+    },
+  });
+  const t = q.start(spec({ from: { station: "A", root: "/", path: "", names: ["f"] }, to: { root: s.root, path: "" } }));
+  await q.idle();
+  assert.equal(runs, 1);
+  assert.equal(t.state, "cancelled");
+  await q.close();
+  const again = transfersInto(s);
+  assert.equal(again.get(t.id)!.state, "cancelled");
+  await again.close();
 });

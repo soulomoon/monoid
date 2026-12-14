@@ -427,4 +427,33 @@ theorem same_choice (ws : Pion.Array Std.I32) (rs : Pion.Array Bool)
   rw [hcb] at hcontra
   cases hcontra
 
+/-- A keeper that still has the winner picks it in any subset, in any order. -/
+theorem chosen_in_any_part (ws : Pion.Array Std.I32) (rs : Pion.Array Bool)
+    (ts hs : Pion.Array Std.I32) {n : Nat} (part : Fin n → Std.I32) (k : Fin n)
+    (inside : ∀ j, (part j).val.toNat < ws.val.length)
+    (distinct : Function.Injective (fun j => (part j).val.toNat))
+    (winner : Chosen ws rs ts hs (part k)) :
+    ∀ j, j ≠ k → BeforeAt ws rs ts hs (part k).val.toNat (part j).val.toNat := by
+  intro j h
+  apply winner.2.2 _ (inside j)
+  exact fun e => h (distinct e)
+
+/-- A child beaten by one in the same set cannot be the winner. -/
+theorem beaten_never_chosen (ws : Pion.Array Std.I32) (rs : Pion.Array Bool)
+    (ts hs : Pion.Array Std.I32) (c x : Std.I32)
+    (inside : c.val.toNat < ws.val.length)
+    (beats : BeforeAt ws rs ts hs c.val.toNat x.val.toNat) :
+    ¬ Chosen ws rs ts hs x := by
+  intro winner
+  unfold BeforeAt at beats
+  have loses := aheadBool_asym beats
+  by_cases h : c.val.toNat = x.val.toNat
+  · rw [h] at beats loses
+    rw [beats] at loses
+    cases loses
+  · have wins := winner.2.2 _ inside h
+    unfold BeforeAt at wins
+    rw [wins] at loses
+    cases loses
+
 end RulesProofs.ForkP

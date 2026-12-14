@@ -1,12 +1,14 @@
 // The readers: processes of the reader (read/mb-reader.ts, `--data`), each with its own read-only connection,
 // in lines that share none of them: the store's log written into the database (`log`), the pages of sessions'
 // histories (`pages`), and every other read (`moved`), what devices ask and what the station tells alike. Among them,
-// bulk reads leave room for chat reads. None of these reads holds up writes. They are started when reads come and let
+// three-tier isolation leaves room for interactive reads (`bulk` capped at `size - 2` and `bulk + bounded` at
+// `size - 1` when `size >= 3`; `bulk` capped at 1 when `size === 2`). None of these reads holds up writes. They are
+// started when reads come and let
 // go once none has come for a while, but for the first of `moved`. One that dies fails what it held and is replaced by
 // the next read. There is no reader thread in TypeScript to fall back to: how one answered the reads before the
 // program took them is the tests' (test/reference-worker.ts, given a test's Readers by test/reference.ts as
 // `reference`, which answers on the lines of before: `told` for what the station tells, `asked` for what devices ask).
-import { availableParallelism, homedir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { catalog } from "../accounts/catalog.ts";
@@ -71,22 +73,77 @@ export type CloudBack = {
 const SLOW_MS = 2_000;
 
 /// `held`: the read it is answering, if any.
-type Slot = { worker: ReaderLike; held: Asked | null; idle?: () => void; retiring?: boolean; catalogVersion: number; engine?: TelemetryEngine; spawnedAt?: number };
+/// `known`: Node's maps (`Readers.names`, `processes`, `clientKeys`) as this reader holds them, none before it is first
+/// given them (or after a read of it failed, when what it holds is not known): `give` sends each whole then, and after
+/// only what changed.
+type Slot = { worker: ReaderLike; held: Asked | null; idle?: () => void; retiring?: boolean; catalogVersion: number; known?: Known; engine?: TelemetryEngine; spawnedAt?: number; ready?: boolean; slowUs?: number };
+type Known = { names: Map<string, string>; processes: Map<string, string>; clientKeys: Map<string, string> };
+const KNOWN_FIELDS = ["names", "processes", "clientKeys"] as const;
+
+/// What changed of `held` to make it `now` (`[key, null]`: gone), `held` made `now` with it; `null` where giving `now`
+/// whole is no longer.
+function changesTo(held: Map<string, string>, now: ReadonlyMap<string, string>): [string, string | null][] | null {
+  const out: [string, string | null][] = [];
+  for (const [k, v] of now) if (held.get(k) !== v) out.push([k, v]);
+  for (const k of held.keys()) if (!now.has(k)) out.push([k, null]);
+  if (out.length >= now.size && out.length > 0) return null;
+  for (const [k, v] of out) {
+    if (v === null) held.delete(k);
+    else held.set(k, v);
+  }
+  return out;
+}
 
 /// A read in line or being answered: when it was asked and when a reader took it, and the reader it is best read in (a
 /// session's history, where its reading stands in memory).
 type Asked = {
   ask: Ask;
+  priority: "interactive" | "bounded" | "bulk";
   session: string | null;
   home: Slot | null;
   /// After every other read waiting, one at a time (`read`).
   background: boolean;
   at: number;
   took: number;
+  givenMono?: number;
+  giveToPostMs?: number;
+  giveToReadyMs?: number;
   onTag?: (tag: string) => void;
   resolve: (text: Text) => void;
   reject: (error: Error) => void;
 };
+
+// Durations are nested intervals on two different clocks. Only the --data handshake declares
+// that a well-formed answer with no timing ended below the threshold.
+const DATA_SLOW_US = 200_000;
+function wholeDuration(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+const answerFields = new Set(["id", "body", "status", "error", "errorCode", "etag", "prepareUpJobs",
+  "prepareWorkspaceUpJobs", "sql", "readerUs", "readerCpuUs", "attachUs"]);
+function readerTimes(answer: Answer, slowUs: number | undefined, elapsedMs: number) {
+  if (slowUs !== DATA_SLOW_US) return {};
+  const success = Buffer.isBuffer(answer.body) && answer.text === undefined && answer.error === undefined &&
+    answer.status === undefined && answer.errorCode === undefined &&
+    (answer.etag === undefined || typeof answer.etag === "string") &&
+    (answer.prepareUpJobs === undefined || typeof answer.prepareUpJobs === "string") &&
+    (answer.prepareWorkspaceUpJobs === undefined || answer.prepareWorkspaceUpJobs === true);
+  const failure = answer.body === undefined && answer.text === undefined && typeof answer.error === "string" &&
+    typeof answer.status === "number" && Number.isInteger(answer.status) && answer.status >= 400 && answer.status <= 599 &&
+    answer.etag === undefined && answer.prepareUpJobs === undefined && answer.prepareWorkspaceUpJobs === undefined &&
+    (answer.errorCode === undefined || validCode(answer.errorCode));
+  if ((!success && !failure) || Object.keys(answer).some(key => !answerFields.has(key)) ||
+      (answer.sql !== undefined && typeof answer.sql !== "string")) return {};
+  if (!("readerUs" in answer) && !("readerCpuUs" in answer) && !("attachUs" in answer)) {
+    return answer.sql === undefined ? { readerUnderUs: slowUs } : {};
+  }
+  const { readerUs, readerCpuUs, attachUs } = answer;
+  // Allow one millisecond for differences in the clocks' resolution.
+  if (!wholeDuration(readerUs) || readerUs < slowUs || readerUs > elapsedMs * 1000 + 1000 ||
+      ("attachUs" in answer && (!wholeDuration(attachUs) || attachUs > readerUs))) return {};
+  return { readerUs, ...(wholeDuration(readerCpuUs) && readerCpuUs <= readerUs + 1000 ? { readerCpuUs } : {}), ...(attachUs !== undefined ? { attachUs } : {}) };
+}
 
 /// A read's answer: its text, or its bytes as the reader gave them (never decoded where they are only passed on:
 /// `readBytes`).
@@ -137,16 +194,46 @@ const stopping = () => new HttpError(502, "station stopping", { errorCode: code(
 /// and `memory` walks always leave one slot for them.
 const INTERACTIVE = new Set(["thread", "chats", "sharedChats", "sharedOf", "chatMarks", "session", "summary", "latestMessages", "openedChatSaid", "chatHistoryMessages", "historyPendingCard", "stateQuestion", "statePendingCard", "deliveryCardState", "pendingDeliveries", "turnNotices", "saidNotices", "recentChatList", "searchChatList", "job", "internalMeshControl", "sessionPlace", "machineSession"]);
 
-/// One thread's current or older page is interactive. An `after` or explicit range can ask for an unbounded amount on
-/// older clients, so it remains in the background until that request is paged end to end.
-function interactive(a: Asked): boolean {
-  if (INTERACTIVE.has(a.ask.op)) return true;
-  if (a.ask.op === "changed") return (a.ask.args as { op?: unknown } | undefined)?.op === "sharedChats";
-  if (a.ask.op === "openJobs") return a.ask.args?.chats === false;
-  if (a.ask.op !== "entries" && a.ask.op !== "letters") return false;
-  const params = a.ask.args?.params;
-  const keys = Array.isArray(params) ? params.map((p: unknown) => Array.isArray(p) ? p[0] : null) : Object.keys(params ?? {});
-  return !keys.includes("after") && !keys.includes("from") && !keys.includes("to");
+/// Match readops_views/entries.pion. Only a string limit bounds an after query.
+/// A range uses both ends of the (thread, n) key and ignores the limit.
+function pagePriority(op: "entries" | "letters", params: unknown): Asked["priority"] {
+  if (params == null) return "interactive";
+  if (typeof params !== "object") return "bulk";
+  const pairs = Array.isArray(params) ? params : Object.entries(params);
+  // Keep the existing treatment of latest and before pages.
+  if (!pairs.some((p) => Array.isArray(p) && (p[0] === "after" || p[0] === "from" || p[0] === "to"))) return "interactive";
+  if (pairs.length < 2 || pairs.length > 3) return "bulk";
+  const page = new Map<string, number>();
+  let around = false;
+  for (const pair of pairs) {
+    if (!Array.isArray(pair) || pair.length !== 2) return "bulk";
+    const [key, value] = pair;
+    // The timestamp selects one entries window. Older readers still need a bounded page without it.
+    if (key === "aroundTs") {
+      if (op !== "entries" || around || typeof value !== "string" || value === "") return "bulk";
+      around = true;
+      continue;
+    }
+    if (key !== "after" && key !== "limit" && key !== "from" && key !== "to") return "bulk";
+    if (page.has(key) || typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value)) return "bulk";
+    const n = Number(value);
+    if (!Number.isSafeInteger(n)) return "bulk";
+    page.set(key, n);
+  }
+  const limit = page.get("limit");
+  if (limit !== undefined && (limit < 1 || limit > 500)) return "bulk";
+  if (page.has("after")) return limit !== undefined && page.size === 2 ? "bounded" : "bulk";
+  const from = page.get("from"), to = page.get("to");
+  return from !== undefined && to !== undefined && from <= to && to - from < 500 ? "bounded" : "bulk";
+}
+
+function priority(ask: Ask): Asked["priority"] {
+  if (INTERACTIVE.has(ask.op) || ask.op === CHECKPOINT) return "interactive";
+  if (ask.op === "changed" && (ask.args as { op?: unknown } | null)?.op === "sharedChats") return "interactive";
+  if (ask.op === "openJobs" && ask.args?.chats === false) return "interactive";
+  if (ask.op === "sessions" || ask.op === "threads") return "bounded";
+  if (ask.op === "entries" || ask.op === "letters") return pagePriority(ask.op, ask.args?.params);
+  return "bulk";
 }
 
 /// A stretch of a session's history in brief (`from` and `to`): what a client fills in of it in the background, where its
@@ -166,9 +253,25 @@ const PAGES = new Set(["timeline"]);
 /// start), so that each reads on from what the reader it was read in last keeps (`homes`). Live tail reads (`tailRead`)
 /// run on their own `tail` line so they are never queued behind slow history scans.
 const HISTORY = new Set(["timeline", "transcriptState"]);
+/// Reader::answer_in_result and answer_in (reader_data/src/lib.pion) pass only args from the request to these reads.
+/// Keep new reads in MOVED with the full ask until we know they need none of its maps.
+const MOVED_ARGS_ONLY = [
+  "job", "jobLog", "historyPendingCard", "statePendingCard", "deliveryCardState", "reviewPendingCard", "stateQuestion",
+  "pendingDeliveries", "latestMessages", "chatHistoryMessages", "openedChatSaid", "widgetState", "transcriptFile",
+  "sessionsAtWork", "policyChecks", "recentConnectPeople", "usageTurns", "usageCalls", "usageWorkload", "outflowMessages",
+  "archiveLook", "recentChatList", "searchChatList", "threadList", "internalCardEditPage", "internalCardMessagePage",
+  "internalMeshControl", "internalJobsEnds", "internalProfileHours",
+];
+export const ARGS_ONLY: ReadonlySet<string> = new Set([...MOVED_ARGS_ONLY, "memory", "machineSessions", "machineSession", "transcriptState", TAIL_READ]);
 /// The reads the reader answers itself (stillfail-pion) on the shared DB line (`moved`): with
 /// `HISTORY`, `PLACE_OPS`, `TAIL_READ`, and the checkpoint, every read there is.
-const MOVED = new Set(["job", "jobLog", "historyPendingCard", "statePendingCard", "deliveryCardState", "reviewPendingCard", "stateQuestion", "pendingDeliveries", "latestMessages", "chatHistoryMessages", "openedChatSaid", "widgetState", "transcriptFile", "sessionsAtWork", "policyChecks", "recentConnectPeople", "usageTurns", "usageCalls", "outflowMessages", "archiveLook", "recentChatList", "searchChatList", "threadList", "sharedOf", "sharedChats", "chatMarks", "entries", "letters", "summary", "sessions", "session", "threads", "thread", "turnNotices", "saidNotices", "chats", "chatRows", "outflowChats", "openJobs", "resourceChats", "usage", "usageWorkload", "outflowUsage", "changed", "internalCardEditPage", "internalCardMessagePage", "internalMeshControl", "internalJobsEnds", "internalProfileHours"]);
+const MOVED = new Set([
+  ...MOVED_ARGS_ONLY, "sharedOf", "sharedChats", "chatMarks", "entries", "letters", "summary", "sessions", "session", "threads",
+  "thread", "turnNotices", "saidNotices", "chats", "chatRows", "outflowChats", "openJobs", "resourceChats", "usage",
+  "outflowUsage", "changed",
+]);
+/// Every read the reader answers, by its name: what the scale gate's coverage is counted of (test/scale-reads.test.ts).
+export const READ_OPS: readonly string[] = [...MOVED, ...HISTORY, ...PLACE_OPS, TAIL_READ];
 /// The reads of this machine's own Claude Code and Codex sessions: the reader is told where they are kept, from
 /// this process's environment (read/machine.ts `roots`).
 const MACHINE = new Set(["machineSessions", "machineSession"]);
@@ -221,6 +324,8 @@ export class Readers {
   /// The reader each session's history was last read in (`timeline`).
   private homes = new Map<string, Slot>();
   private next = 0;
+  /// Waiters for `waitWarm` on the kept `moved` slots (`0..<warmMovedTarget()`) becoming ready (or exiting/trimming/closing).
+  private warmWaiters: (() => void)[] = [];
   private closed = false;
   private minutes: MinuteReader | null = null;
   /// What else lets go of what answers nothing when the station is short of memory (`onTrim`, `trimIdle`).
@@ -254,6 +359,7 @@ export class Readers {
   /// Concurrent `openJobs` reads for the same `(workspace, home, chats, lang)` share one reader execution; cleared on
   /// every store write (`checkpointSoon`) so reads after a write never join an earlier snapshot.
   private inFlightOpenJobs = new Map<string, InFlightRead>();
+  private inFlightThreads = new Map<string, InFlightRead>();
   /// Concurrent `timeline` reads for the same `(background, key, before, limit, from, to, after, brief, lang)` share
   /// one reader execution; not cleared on `checkpointSoon()` because transcripts live on disk and entries are removed
   /// once settled.
@@ -268,7 +374,7 @@ export class Readers {
   /// What answers in a program's place: a test's reference (test/reference.ts).
   private readonly reference: ((data: string) => ReaderLike) | undefined;
   private readonly backfill: BackfillOptions;
-  /// People's names as their credentials say them (the admin API's `deps.names`), given to every read.
+  /// People's names as their credentials say them (the admin API's `deps.names`), given to reads that use them.
   readonly names = new Map<string, string>();
   /// Explicit `mbReader` binary override set by tests (`Object.assign(new Readers(...), { mbReader: mb })`).
   /// When set, `start()` ALWAYS spawns `#explicitBinary` and never auto-selects.
@@ -295,16 +401,20 @@ export class Readers {
   /// connection, waiting for no lock (services.ts); one found busy is tried again after a pause. None given: on a
   /// connection of its own, made for it.
   repairEdits: (() => void) | null = null;
-  /// What only the hub knows, given to every read: sessions' process states and client keys (the hub sets these).
+  /// What only the hub knows: sessions' process states and client keys (the hub sets these).
   processes: () => Map<string, string> = () => new Map();
   clientKeys: () => Map<string, string> = () => new Map();
 
-  /// For what devices ask, at most two by default (STILLFAIL_READERS says otherwise); for what is told, `tellers`.
-  constructor(data: string, size = Number(process.env.STILLFAIL_READERS) || Math.min(2, Math.max(1, availableParallelism() - 1)), reference?: (data: string) => ReaderLike, tellers = 1, backfill: BackfillOptions = {}) {
+  /// For what devices ask, at most three by default in production (`STILLFAIL_READERS` says otherwise; reference test
+  /// mode defaults to two): bulk, bounded, and a third slot strictly reserved for interactive reads (`mbReader` pre-warms
+  /// and keeps `Math.min(2, size)` `moved` slots warm; `slots[2]` is lazy-started and idle-reclaimed after `IDLE_MS`,
+  /// while `trimIdle()` still reclaims all idle slots under memory pressure). For what is told, `tellers`.
+  constructor(data: string, size?: number, reference?: (data: string) => ReaderLike, tellers = 1, backfill: BackfillOptions = {}) {
+    const resolvedSize = size ?? (Number(process.env.STILLFAIL_READERS) || (reference !== undefined ? 2 : 3));
     this.data = data;
     this.reference = reference;
     this.backfill = backfill;
-    this.asked = { told: false, size, room: true, slots: [], waiting: [] };
+    this.asked = { told: false, size: resolvedSize, room: true, slots: [], waiting: [] };
     // Two: one a background page (a history brought on, a stretch filled) may hold, one left for a page someone waits on.
     this.pages = { told: false, size: 2, room: false, slots: [], waiting: [] };
     // Two lazy, idle-reclaimed slots: an occasional slow tailRead must not stall other active live streams.
@@ -314,7 +424,26 @@ export class Readers {
     this.places = { told: false, size: 2, room: true, slots: [], waiting: [] };
     this.told = { told: true, size: tellers, room: false, slots: [], waiting: [] };
     this.log = { told: true, size: 1, room: false, slots: [], waiting: [] };
-    this.moved = { told: false, size, room: true, slots: [], waiting: [] };
+    this.moved = { told: false, size: resolvedSize, room: true, slots: [], waiting: [] };
+  }
+
+  /// The statement kernel's sums of every reader running now, each its own (stillfail-pion `meter`: a process's
+  /// connections summed by fingerprint), for a test's scale gate alone (station/test/scale-reads.test.ts): asked of each
+  /// reader as it is free, on its own stdin, never a device's (`--serve` reads by route). `take`: each begun again;
+  /// `cold`: each reader's page cache let go first, held large enough that a read lets none go.
+  async meterAll(o: { take?: boolean; cold?: boolean } = {}): Promise<unknown[]> {
+    const out: unknown[] = [];
+    for (const line of [this.asked, this.pages, this.tail, this.places, this.told, this.log, this.moved]) {
+      for (const slot of line.slots) {
+        if (slot.held !== null) throw new Error("meterAll: a reader is reading");
+        const text = await new Promise<Text>((resolve, reject) => {
+          const ask: Ask = { id: this.next++, op: "meter", args: { take: o.take === true, cold: o.cold === true }, lang: "en" };
+          this.give(slot, { ask, priority: "bulk", session: null, home: null, background: false, at: wall.now(), took: 0, resolve, reject });
+        });
+        out.push(JSON.parse(typeof text === "string" ? text : String(text)));
+      }
+    }
+    return out;
   }
 
   /// Check statistical coverage without occupying a device reader or writing old history.
@@ -362,14 +491,26 @@ export class Readers {
         const ms = wall.now() - (slot.spawnedAt ?? begun);
         const engine = slotEngine();
         const ready = answer.ready !== null && typeof answer.ready === "object" ? (answer.ready as Record<string, unknown>) : null;
-        if (ms >= 1_000) log.warn("readers", "a reader started slowly", { ...(engine !== null ? { engine } : {}), mode: "data", ms, line: line === this.asked ? "asked" : line === this.pages ? "pages" : line === this.tail ? "tail" : line === this.places ? "places" : line === this.log ? "log" : line === this.moved ? "moved" : "told", ...(ready ?? {}) });
+        const loadedMs = ready?.loadedMs, openedMs = ready?.openedMs;
+        if (slot.ready) slot.slowUs = undefined;
+        if (!slot.retiring && !slot.ready) {
+          slot.ready = true;
+          if (Object.keys(answer).length === 1 && !Array.isArray(ready) && wholeDuration(loadedMs) &&
+              wholeDuration(openedMs) && ready?.slowUs === DATA_SLOW_US) slot.slowUs = DATA_SLOW_US;
+          if (slot.held?.givenMono !== undefined) slot.held.giveToReadyMs = wall.mono() - slot.held.givenMono;
+          if (line === this.moved && this.warmSlotsReady()) this.settleWarmWaiters();
+        }
+        if (ms >= 1_000) log.warn("readers", "a reader started slowly", { ...(engine !== null ? { engine } : {}), mode: "data", ms, line: line === this.asked ? "asked" : line === this.pages ? "pages" : line === this.tail ? "tail" : line === this.places ? "places" : line === this.log ? "log" : line === this.moved ? "moved" : "told", ...(wholeDuration(loadedMs) ? { loadedMs } : {}), ...(wholeDuration(openedMs) ? { openedMs } : {}) });
         return;
       }
       // An abandoned read may finish while its reader is being stopped. Do not give that reader another read until it exits.
       if (slot.retiring) return;
       const asked = slot.held;
       slot.held = null;
+      // (a read refused may not have reached where the program learns what it is given: all of it given whole again)
+      if (asked === null || asked.ask.id !== answer.id || (answer.body === undefined && answer.text === undefined)) slot.known = undefined;
       if (asked !== null && asked.ask.id === answer.id) {
+        const callbackMono = wall.mono();
         const now = wall.now();
         const execMs = now - asked.took;
         const engine = slotEngine();
@@ -380,7 +521,16 @@ export class Readers {
         // tag `background: true` so telemetry tells sweeps apart from foreground reads.
         const slow = asked.background ? execMs > SLOW_MS : now - asked.at > SLOW_MS;
         const changedList = asked.ask.op === "changed" && asked.ask.args !== null && typeof asked.ask.args === "object" && typeof (asked.ask.args as { op?: unknown }).op === "string" ? (asked.ask.args as { op: string }).op : null;
-        if (slow) log.warn("readers", "a read went slowly", { ...(engine !== null ? { engine } : {}), mode: "data", op: asked.ask.op, ...(changedList !== null ? { list: changedList } : {}), ...(asked.session !== null ? { session: asked.session, home: asked.home === slot } : {}), ...(asked.background ? { background: true } : {}), told: line.told, waitedMs: asked.took - asked.at, ms: execMs });
+        if (slow) {
+          const giveToAnswerMs = callbackMono - asked.givenMono!;
+          log.warn("readers", "a read went slowly", { ...(engine !== null ? { engine } : {}), mode: "data", op: asked.ask.op, ...(changedList !== null ? { list: changedList } : {}), ...(asked.session !== null ? { session: asked.session, home: asked.home === slot } : {}), ...(asked.background ? { background: true } : {}), told: line.told,
+            waitedMs: asked.took - asked.at, ms: execMs,
+            giveToAnswerMs, ...(asked.giveToPostMs !== undefined ? { giveToPostMs: asked.giveToPostMs } : {}),
+            ...(asked.giveToReadyMs !== undefined ? { giveToReadyMs: asked.giveToReadyMs } : {}),
+            ...readerTimes(answer, slot.slowUs, giveToAnswerMs),
+            ...(typeof answer.sql === "string" && answer.sql !== "" ? { sql: answer.sql } : {}),
+          });
+        }
         // A background read rests its line as long as it took before the next: one after another, a history brought on
         // read 40 MB of a transcript in 10 s on a station short of memory (2026-11-03), every write and read waiting on the
         // disk meanwhile.
@@ -414,6 +564,8 @@ export class Readers {
     });
     worker.on("exit", (code) => {
       slot.idle?.();
+      const idx = line.slots.indexOf(slot);
+      const wasWarmSlot = line === this.moved && idx >= 0 && idx < this.warmMovedTarget();
       line.slots = line.slots.filter((s) => s !== slot);
       if (slot.held !== null) {
         if (!slot.retiring && !this.closed) {
@@ -423,6 +575,7 @@ export class Readers {
         slot.held.reject(new HttpError(500, `the reader stopped (exit ${code})`));
         slot.held = null;
       }
+      if (wasWarmSlot) this.settleWarmWaiters();
       this.pump(line);
     });
     line.slots.push(slot);
@@ -443,23 +596,44 @@ export class Readers {
     });
   }
 
-  /// Whether an idle reader stays: only the first of its readers (`moved`), a process of a few MB started again in
-  /// milliseconds (a test's reference: those of what devices ask and what streams tell, threads each a V8 of its own).
-  /// `trimIdle` lets it go when the station is short of memory.
+  private warmMovedTarget(): number {
+    return Math.min(2, this.moved.size);
+  }
+
+  private warmSlotsReady(): boolean {
+    if (this.moved.slots.length === 0) return true;
+    const limit = Math.min(this.warmMovedTarget(), this.moved.slots.length);
+    for (let i = 0; i < limit; i++) {
+      if (this.moved.slots[i]!.ready !== true) return false;
+    }
+    return true;
+  }
+
+  /// Whether an idle reader stays: `mbReader` keeps `Math.min(2, size)` `moved` readers warm (~11 MB RSS each) so two
+  /// concurrent steady-state reads never block the Node event loop on synchronous `spawn()`, while `slots[2]` stays lazy
+  /// and idle-reclaimed after `IDLE_MS` (a test's reference: those of what devices ask and what streams tell, threads
+  /// each a V8 of its own). `trimIdle` still lets all idle slots go when the station is short of memory.
   private kept(slot: Slot, line: Line): boolean {
-    if (this.mbReader !== null) return line === this.moved && line.slots[0] === slot;
+    if (this.mbReader !== null) {
+      const idx = line.slots.indexOf(slot);
+      return line === this.moved && idx >= 0 && idx < this.warmMovedTarget();
+    }
     return line === this.asked || line === this.told;
   }
 
-  /// The readers kept (`kept`), started before anything is asked: the first reads after the station starts (an
-  /// update), and one beside a slow one, need not wait on them. One of the program's readers: three threads were kept
-  /// before (2026-11-15, ~150–200 MB of the station's 412–570 MB), one of which was never asked anything.
+  /// The readers kept (`kept`), started before anything is asked: `mbReader` pre-warms `Math.min(2, size)` `moved` slots
+  /// so the first reads after start and two concurrent steady-state reads never wait on synchronous `spawn()` (while
+  /// `slots[2]` stays lazy and `trimIdle()` still reclaims all idle slots under memory pressure).
   warm() {
     if (this.closed) return;
     if (this.mbReader !== null) {
-      if (this.moved.slots.length === 0) {
+      const target = this.warmMovedTarget();
+      while (!this.closed && this.moved.slots.length < target) {
         const started = this.start(this.moved);
-        if ("error" in started) log.warn("readers", "warm reader start failed", { mode: "data", error: started.error.message });
+        if ("error" in started) {
+          log.warn("readers", "warm reader start failed", { mode: "data", error: started.error.message });
+          break;
+        }
       }
       return;
     }
@@ -472,6 +646,40 @@ export class Readers {
         }
       }
     }
+  }
+
+  /// Wait until all kept `moved` readers (`Math.min(2, size)`) complete their startup `ready` handshake (or any exits,
+  /// is trimmed by `trimIdle`, closes, or times out). Fail-open: never rejects and always clears its deadline timer.
+  waitWarm(timeoutMs = 2_000): Promise<void> {
+    if (this.closed || this.mbReader === null) return Promise.resolve();
+    if (this.moved.slots.length < this.warmMovedTarget()) {
+      try {
+        this.warm();
+      } catch {
+        return Promise.resolve();
+      }
+    }
+    if (this.moved.slots.length === 0 || this.warmSlotsReady()) return Promise.resolve();
+    if (timeoutMs <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      let cancel: (() => void) | undefined;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        const idx = this.warmWaiters.indexOf(finish);
+        if (idx >= 0) this.warmWaiters.splice(idx, 1);
+        cancel?.();
+        cancel = undefined;
+        resolve();
+      };
+      this.warmWaiters.push(finish);
+      cancel = wall.after(timeoutMs, finish); // timer: warm-start deadline before handover
+    });
+  }
+
+  private settleWarmWaiters() {
+    for (const finish of this.warmWaiters.splice(0)) finish();
   }
 
   /// `trim` called by `trimIdle` too: what it let go of that answers nothing, a count.
@@ -499,6 +707,7 @@ export class Readers {
     if (op === "outflowChats") return this.outflowChatsRead(args, lang, told, background, signal);
     if (op === "recentChatList") return this.recentChatRead(args, lang, told, signal);
     if (op === "sessions") return this.sessionListRead(args, lang, told, background, signal);
+    if (op === "threads" && !told && !background && onTag === undefined) return this.threadsRead(args, lang, signal);
     if (op === "openJobs" && !told && !background) return this.openJobsRead(args, lang, signal);
     const bg = background || filling(op, args);
     if (op === "timeline" && !told) return this.timelineRead(args, lang, bg, signal);
@@ -579,6 +788,93 @@ export class Readers {
     const home = viewer.home !== false;
     const key = `${chats ? "1" : "0"}\0${home ? "1" : "0"}\0${chats ? installerLang(lang) : ""}\0${wsKey}`;
     return this.coalesce(this.inFlightOpenJobs, key, (sharedSignal) => this.saidRead("openJobs", args, lang, false, false, sharedSignal), signal);
+  }
+
+  private threadsRead(args: unknown, lang: Ask["lang"], signal?: AbortSignal): Promise<Text> {
+    if (this.closed) return Promise.reject(stopping());
+    if (signal?.aborted) return Promise.reject(cancelled());
+    if (args === null || typeof args !== "object" || Array.isArray(args)) {
+      return this.saidRead("threads", args, lang, false, false, signal);
+    }
+    for (const k of Object.keys(args)) {
+      if (k !== "viewer" && k !== "session" && k !== "lang" && k !== "archived") {
+        return this.saidRead("threads", args, lang, false, false, signal);
+      }
+    }
+    const a = args as { viewer?: unknown; session?: unknown; lang?: unknown; archived?: unknown };
+    const rawViewer = a.viewer;
+    if (rawViewer === null || rawViewer === undefined || typeof rawViewer !== "object" || Array.isArray(rawViewer)) {
+      return this.saidRead("threads", args, lang, false, false, signal);
+    }
+    for (const k of Object.keys(rawViewer)) {
+      if (
+        k !== "sub" &&
+        k !== "email" &&
+        k !== "name" &&
+        k !== "role" &&
+        k !== "workspace" &&
+        k !== "device" &&
+        k !== "lockDevice" &&
+        k !== "home" &&
+        k !== "lockId"
+      ) {
+        return this.saidRead("threads", args, lang, false, false, signal);
+      }
+    }
+    const viewer = rawViewer as {
+      sub?: unknown;
+      email?: unknown;
+      name?: unknown;
+      role?: unknown;
+      workspace?: unknown;
+      device?: unknown;
+      lockDevice?: unknown;
+      home?: unknown;
+      lockId?: unknown;
+    };
+    const isOptStr = (v: unknown): v is string | null | undefined => v === undefined || v === null || typeof v === "string";
+    const isValidLockDevice = (v: unknown): boolean => {
+      if (v === undefined) return true;
+      if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
+      for (const k of Object.keys(v)) {
+        if (k !== "base" && k !== "proof") return false;
+      }
+      const ld = v as { base?: unknown; proof?: unknown };
+      return typeof ld.base === "string" && typeof ld.proof === "string";
+    };
+    if (
+      !isOptStr(viewer.sub) ||
+      !isOptStr(viewer.email) ||
+      !isOptStr(viewer.name) ||
+      !isOptStr(viewer.role) ||
+      !isOptStr(viewer.workspace) ||
+      !isOptStr(viewer.device) ||
+      !isOptStr(viewer.lockId) ||
+      !isValidLockDevice(viewer.lockDevice) ||
+      (viewer.home !== undefined && typeof viewer.home !== "boolean") ||
+      !isOptStr(a.session) ||
+      (a.archived !== undefined && typeof a.archived !== "boolean") ||
+      (a.lang !== undefined && typeof a.lang !== "string")
+    ) {
+      return this.saidRead("threads", args, lang, false, false, signal);
+    }
+    const resolvedLang = typeof a.lang === "string" ? installerLang(langOf(a.lang)) : installerLang(lang);
+    const optStr = (v: string | null | undefined) => (typeof v === "string" ? `s:${v}` : v === null ? "n" : "u");
+    // Coalesce key matches `Viewer` (`credential.ts`) and `viewer_scope_of` (`s1a_etag.pion`), excluding device-only
+    // fields (`device`, `lockId`, `lockDevice`) so the same user on multiple devices still coalesces while different
+    // users never share a response.
+    const key = JSON.stringify([
+      optStr(viewer.workspace),
+      viewer.home !== false ? "1" : "0",
+      optStr(viewer.sub),
+      optStr(viewer.email),
+      optStr(viewer.name),
+      optStr(viewer.role),
+      optStr(a.session),
+      resolvedLang,
+      a.archived === false ? "0" : "a",
+    ]);
+    return this.coalesce(this.inFlightThreads, key, (sharedSignal) => this.saidRead("threads", args, lang, false, false, sharedSignal), signal);
   }
 
   private timelineRead(args: unknown, lang: Ask["lang"], background: boolean, signal?: AbortSignal): Promise<Text> {
@@ -681,9 +977,10 @@ export class Readers {
   /// The state and end time of each of `ids` the store has (store/job-ends.ts `readJobsEnds`): background maintenance
   /// (`background: true`, default) yields to interactive work, while interactive task prepare/slot checks pass
   /// `background: false` so foreground room lanes are not delayed behind reader rest or background throttling.
-  async jobsEnds(ids: readonly string[], signal?: AbortSignal, opts?: { background?: boolean }): Promise<Record<string, JobEnd>> {
+  async jobsEnds(ids: readonly string[], signal?: AbortSignal, opts?: { background?: boolean; withNotices?: boolean }): Promise<Record<string, JobEnd>> {
     if (ids.length === 0) return {};
-    return JSON.parse(await this.read("internalJobsEnds", { ids }, "zh", { background: opts?.background ?? true, signal })) as Record<string, JobEnd>;
+    const args = opts?.withNotices ? { ids, withNotices: true } : { ids };
+    return JSON.parse(await this.read("internalJobsEnds", args, "zh", { background: opts?.background ?? true, signal })) as Record<string, JobEnd>;
   }
 
   /// Profile quota hours, 15m spend rollups, and generation speed quarters for `GET /profiles/pace`
@@ -1016,12 +1313,12 @@ export class Readers {
       : op === "changed" && WORDED.has((args as { op?: string }).op ?? "") ? changedOf(args, lang)
       : WORDED.has(op) ? { ...(args as object), words: wordsIn(op, lang), now: wall.now() }
       : args;
-    const ask: Ask = { id: this.next++, op, args: given, lang: this.mbReader !== null ? installerLang(lang) : lang, names: [], processes: [], clientKeys: [] };
+    const ask: Ask = { id: this.next++, op, args: given, lang: this.mbReader !== null ? installerLang(lang) : lang };
     return new Promise((resolve, reject) => {
       let finished = false;
       const done = () => { finished = true; signal?.removeEventListener("abort", abort); };
       const asked: Asked = {
-        ask, session, home: home !== undefined && line.slots.includes(home) ? home : null, background, at: wall.now(), took: 0,
+        ask, priority: background ? "bulk" : priority(ask), session, home: home !== undefined && line.slots.includes(home) ? home : null, background, at: wall.now(), took: 0,
         ...(onTag ? { onTag } : {}),
         resolve: (text) => { if (!finished) { done(); resolve(text); } },
         reject: (error) => { if (!finished) { done(); reject(error); } },
@@ -1045,21 +1342,33 @@ export class Readers {
   }
 
   /// Reads in line go to its readers free, the first first (a session's history to its home reader when that one is
-  /// free). Where bulk reads leave room (`room`, two readers or more), they hold one less than all: a later interactive
-  /// read passes a waiting bulk read to the one left.
+  /// free). Where room is reserved (`room`): with three readers or more, three-tier isolation caps `bulk` at `size - 2`
+  /// and `bulk + bounded` at `size - 1`, leaving one slot strictly for `interactive` reads; with two readers, `bulk` is
+  /// capped at 1 while `bounded` may borrow the second slot and `interactive` always preempts queued reads.
   private pump(line: Line) {
     if (this.closed) return;
     while (line.waiting.length > 0) {
-      const bulkHeld = line.slots.filter((s) => s.held !== null && !interactive(s.held) && !s.held.background).length;
-      const limited = line.room && line.size > 1 && bulkHeld >= line.size - 1;
+      const bulkHeld = line.slots.filter((s) => s.held?.priority === "bulk" && !s.held.background).length;
+      const nonInteractiveHeld = line.slots.filter((s) => s.held !== null && s.held.priority !== "interactive").length;
+      const bulkCap = !line.room || line.size <= 1 ? line.size : line.size >= 3 ? line.size - 2 : line.size - 1;
+      const boundedCap = !line.room || line.size <= 2 ? line.size : line.size - 1;
+      const allowBulk = bulkHeld < bulkCap && nonInteractiveHeld < boundedCap;
+      const allowBounded = nonInteractiveHeld < boundedCap;
       // A background read only when no other waits, none of its kind is being read, and a reader is left beside it.
-      const foreground = line.waiting.findIndex((a) => !a.background);
+      const anyForeground = line.waiting.some((a) => !a.background);
       const free = line.slots.filter((s) => s.held === null).length + (line.size - line.slots.length);
       const resting = line.rested !== undefined && wall.now() < line.rested;
-      const behind = resting || line.slots.some((s) => s.held?.background === true) || (free < 2 && line.size > 1) ? -1 : line.waiting.findIndex((a) => a.background);
+      const behind = anyForeground || resting || line.slots.some((s) => s.held?.background === true) || (free < 2 && line.size > 1) ? -1 : line.waiting.findIndex((a) => a.background);
       // (a background read of a kind someone waits on, a batch's chat, is a background read: one at a time, after a rest)
-      const first = line.waiting.findIndex((a) => !a.background && (interactive(a) || a.ask.op === CHECKPOINT));
-      const at = limited || first >= 0 ? first : foreground >= 0 ? foreground : behind;
+      const first = line.waiting.findIndex((a) => !a.background && a.priority === "interactive");
+      // When size >= 3, bulk is capped at size - 2 and bulk+bounded at size - 1, keeping one slot strictly for
+      // interactive reads. When size === 2, bulk is capped at 1 while bounded may still borrow the second slot.
+      const foreground = line.waiting.findIndex((a) => !a.background && (
+        a.priority === "interactive"
+        || (a.priority === "bounded" && allowBounded)
+        || (a.priority === "bulk" && allowBulk)
+      ));
+      const at = first >= 0 ? first : foreground >= 0 ? foreground : behind;
       if (at < 0) {
         // A background read waiting while the line rests: looked at again once it has, however early a timer fires
         // (one armed for as long as the read took woke a moment before it was over, the read left waiting for good).
@@ -1100,23 +1409,49 @@ export class Readers {
     slot.idle = undefined;
     slot.held = asked;
     asked.took = wall.now();
+    asked.givenMono = wall.mono();
     if (asked.session !== null) {
       // Where its reading will stand.
       this.homes.delete(asked.session);
       this.homes.set(asked.session, slot);
       while (this.homes.size > HOMES) this.homes.delete(this.homes.keys().next().value!);
     }
-    asked.ask.names = [...this.names];
-    asked.ask.processes = [...this.processes()];
-    asked.ask.clientKeys = [...this.clientKeys()];
+    if (!(slot.worker instanceof MbReader)) {
+      asked.ask.names = [...this.names];
+      asked.ask.processes = [...this.processes()];
+      asked.ask.clientKeys = [...this.clientKeys()];
+    } else if (!ARGS_ONLY.has(asked.ask.op) && asked.ask.op !== CHECKPOINT && asked.ask.op !== "meter") {
+      // (the program keeps what it was given: each map whole the first time, then only what changed, none if nothing did)
+      const now: Known = { names: this.names, processes: this.processes(), clientKeys: this.clientKeys() };
+      const held = slot.known;
+      if (held === undefined) {
+        slot.known = { names: new Map(now.names), processes: new Map(now.processes), clientKeys: new Map(now.clientKeys) };
+        for (const k of KNOWN_FIELDS) asked.ask[k] = [...now[k]];
+      } else {
+        for (const k of KNOWN_FIELDS) {
+          const delta = changesTo(held[k], now[k]);
+          if (delta === null) {
+            held[k] = new Map(now[k]);
+            asked.ask[k] = [...now[k]];
+          } else if (delta.length > 0) asked.ask[`${k}Delta`] = delta;
+        }
+      }
+    }
     // (the reader's prices are the catalog's as well: read/usage.ts `price`)
     const current = catalog();
     if (slot.catalogVersion !== current.version) {
       asked.ask.catalog = current.models;
       slot.catalogVersion = current.version;
     }
+    this.onGive?.(asked.ask);
     slot.worker.postMessage(asked.ask);
+    // A synchronous reference reader may already have answered and been given the next ask.
+    if (slot.held === asked) asked.giveToPostMs = wall.mono() - asked.givenMono;
   }
+
+  /// Told each ask as it goes to a reader, for a test's scale gate alone (test/scale-reads.test.ts: what crosses to the
+  /// reader for one read, which grows with the station where it carries what Node keeps of every session).
+  onGive?: (ask: Ask) => void;
 
   /// The store changed: what its log (the WAL) holds is written into the database shortly, by a reader (stillfail-pion
   /// `checkpoint`), one at a time, at most once a CHECKPOINT_MS. The main thread does not (store.ts): there it held
@@ -1124,6 +1459,7 @@ export class Readers {
   checkpointSoon() {
     if (this.closed) return;
     this.inFlightOpenJobs.clear();
+    this.inFlightThreads.clear();
     if (this.checkpointing) return void (this.again = true);
     this.checkpointing = true;
     this.again = false;
@@ -1146,6 +1482,7 @@ export class Readers {
   trimIdle(): number {
     if (this.closed) return 0;
     let trimmed = 0;
+    let trimmedMoved = false;
     for (const line of this.mbReader !== null ? [this.asked, this.told, this.pages, this.tail, this.places, this.log, this.moved] : [this.pages, this.tail, this.places, this.log, this.moved]) {
       if (line.waiting.length > 0) continue;
       for (const slot of line.slots.filter((s) => s.held === null && !s.retiring)) {
@@ -1156,8 +1493,10 @@ export class Readers {
         line.slots = line.slots.filter((s) => s !== slot);
         void slot.worker.terminate();
         trimmed++;
+        if (line === this.moved) trimmedMoved = true;
       }
     }
+    if (trimmedMoved) this.settleWarmWaiters();
     const builders = [this.said, this.archiveLast, this.legacyEdits, this.legacySaid, this.jobEndedTime, this.pageLetters, this.turns, this.recentChats, this.sessionList,
       this.sessionBindings, this.archiveMarks, this.sessionUpJobs, this.workspaceUpJobs, this.jobNameFirst, this.widgetSources, this.cardPosts,
       this.closedCards, this.peopleSince, this.ccIndex];
@@ -1183,7 +1522,9 @@ export class Readers {
 
   close() {
     this.closed = true;
+    this.settleWarmWaiters();
     this.inFlightOpenJobs.clear();
+    this.inFlightThreads.clear();
     this.inFlightTimeline.clear();
     this.inFlightSessionPlace.clear();
     if (this.minutes !== null) void this.minutes.close();

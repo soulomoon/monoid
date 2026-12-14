@@ -21,7 +21,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { SHAPES } from "../../../../client/core-ts/src/shapes/schema.ts";
+import { SHAPES } from "../../../../shared/shapes/schema.ts";
 import {
   SCHEMA,
   SCHEMA_VERSION,
@@ -702,7 +702,7 @@ test("subprocess(builders-usage): live --builder usage-counter JSONL counting, i
   try {
     const ws = join(dir, "work");
     mkdirSync(ws, { recursive: true });
-    db.exec("CREATE TABLE IF NOT EXISTS usage_counter (id INTEGER PRIMARY KEY CHECK (id = 1), since INTEGER NOT NULL, through INTEGER NOT NULL); INSERT OR IGNORE INTO usage_counter (id, since, through) VALUES (1, 0, 0); ALTER TABLE usage_files ADD COLUMN counter_cutoff INTEGER; ALTER TABLE usage_files ADD COLUMN counter_anchor TEXT; ALTER TABLE usage_files ADD COLUMN speed TEXT; ALTER TABLE usage ADD COLUMN gen_ms INTEGER NOT NULL DEFAULT 0; ALTER TABLE usage ADD COLUMN gen_output INTEGER NOT NULL DEFAULT 0; ALTER TABLE usage ADD COLUMN rollup_counted INTEGER NOT NULL DEFAULT 0; ALTER TABLE usage ADD COLUMN compact_counted INTEGER NOT NULL DEFAULT 0;");
+    db.exec("CREATE TABLE IF NOT EXISTS usage_counter (id INTEGER PRIMARY KEY CHECK (id = 1), since INTEGER NOT NULL, through INTEGER NOT NULL); INSERT OR IGNORE INTO usage_counter (id, since, through) VALUES (1, 0, 0); ALTER TABLE usage ADD COLUMN compact_counted INTEGER NOT NULL DEFAULT 0;");
     db.prepare("INSERT INTO sessions(key,ws,connect,scope,runtime,profile,workspace,token,runtime_session_id,created_at,last_active_at) VALUES('u1','w','ember','thread','claude','cc',?,'u1','sid-1',1,10)").run(ws);
     db.exec("INSERT INTO turns(id,session_key,kind,started_at) VALUES('t1','u1','input',10);");
     const trDir = join(dir, "transcripts", "claude", ws.replace(/[^a-zA-Z0-9]/g, "-"));

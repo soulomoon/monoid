@@ -1,5 +1,5 @@
 import { useState } from "preact/hooks";
-import type { Account } from "../cloud/accounts.ts";
+import type { Account } from "./auth.ts";
 import { t } from "../i18n.ts";
 import * as pagesCss from "../styles/pages.css.ts";
 import { MobileBack, Segmented, Waiting } from "../ui.tsx";

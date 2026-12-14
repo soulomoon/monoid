@@ -247,7 +247,8 @@ export class RemoteSurface implements ChatSurface {
     return this.d.platform ?? this.d.kind;
   }
   mention(user: string): string {
-    return `${this.d.mention[0]}${user}${this.d.mention[1]}`;
+    // (a Telegram mention says the person twice: `[<name>](tg://user?id=<id>)`, so `\u0001` may stand in the suffix too)
+    return `${this.d.mention[0]}${user}${this.d.mention[1].replaceAll("\u0001", user)}`;
   }
   workspace(): string | null {
     return this.d.team;

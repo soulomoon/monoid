@@ -3,7 +3,10 @@ import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
 import { Data, dbName } from "../src/data.ts";
-import { SLACK_SAID_BOT_BACKFILL_DONE, SLACK_SAID_BOT_BACKFILL_KEY } from "../src/db/schema.ts";
+import { CHAT_COUNTS_REMAKE, countsBeforeDerive } from "../src/db/chat-counts.ts";
+import { ENTRY_THING_PRED } from "../src/db/entry-things.ts";
+import { CHAT_READS } from "../src/db/chat-reads.ts";
+import { CHAT_REMAKE, SLACK_SAID_BOT_BACKFILL_DONE, SLACK_SAID_BOT_BACKFILL_KEY } from "../src/db/schema.ts";
 import { Bridge, BridgeHost, type Native } from "../src/hosts/bridge.ts";
 import { NodeSql } from "../src/hosts/node-sql.ts";
 import type { SqlValue } from "../src/host.ts";
@@ -44,6 +47,123 @@ async function openData(sql: NodeSql) {
   await run(data.open(["u1"]));
   return { data, runner, host };
 }
+
+test("an optional entry_thing install rolls back on FULL, reads through entry and retries on reopen", async () => {
+  const raw = new DatabaseSync(":memory:");
+  const sql = new NodeSql(raw, true);
+  const seed = await openData(sql);
+  seed.data.putItems("entry", ST, "7", [[1, { kind: "edit" }]]);
+  await run(seed.data.written);
+  seed.runner.shutdown();
+  sql.exec("DROP TRIGGER entry_thing_put; DROP TABLE entry_thing");
+  const exec = sql.exec.bind(sql);
+  let failed = false;
+  sql.exec = q => {
+    if (q.startsWith("CREATE TRIGGER entry_thing_put")) { failed = true; throw Error("SQLITE_FULL"); }
+    exec(q);
+  };
+  const unavailable = await openData(sql);
+  assert.ok(failed);
+  assert.equal(unavailable.data.logThings(ST, "7", 1).size, 1);
+  await run(unavailable.data.logNumbersEnsured);
+  assert.deepEqual(sql.all("SELECT name FROM sqlite_master WHERE name='entry_thing'"), []);
+  unavailable.runner.shutdown();
+  sql.exec = exec;
+  const resumed = await openData(sql);
+  await run(resumed.data.logNumbersEnsured);
+  assert.deepEqual(sql.all("SELECT n FROM entry_thing WHERE station=? AND thread=7", [ST]), [[1]]);
+  resumed.runner.shutdown();
+  // An older writer recreated the partial index on this ready database.
+  sql.exec(`CREATE INDEX entry_things ON entry(station,thread,n) WHERE ${ENTRY_THING_PRED}`);
+  const reopened = await openData(sql);
+  assert.equal(sql.all("SELECT name FROM sqlite_master WHERE name='entry_things'").length, 1);
+  assert.deepEqual(sql.all("SELECT value FROM meta WHERE key='entry_thing_fill'"), []);
+  await run(reopened.data.logNumbersEnsured);
+  assert.equal(sql.all("SELECT name FROM sqlite_master WHERE name='entry_things'").length, 0);
+  reopened.runner.shutdown();
+  raw.close();
+});
+
+test("entry_thing backfill is deferred on nonempty databases and optional on a future read-only schema", async () => {
+  const raw = new DatabaseSync(":memory:");
+  const sql = new NodeSql(raw, true);
+  const first = await openData(sql);
+  first.data.putItems("entry", ST, "7", [[1, { thread: 7, n: 1, kind: "message", text: "https://example.com" }]]);
+  await run(first.data.written);
+  await run(first.data.logNumbersEnsured);
+  first.runner.shutdown();
+  sql.exec("DROP TABLE entry_thing");
+  const queries: string[] = [];
+  const all = sql.all.bind(sql);
+  sql.all = (q, params) => {
+    queries.push(q);
+    return all(q, params);
+  };
+  const changes = () => JSON.stringify(all("SELECT total_changes(), (SELECT schema_version FROM pragma_schema_version)"));
+  const old = await openData(sql);
+  assert.equal(all("SELECT n FROM entry_thing").length, 0, "no entries copied on open");
+  assert.equal(old.data.logThings(ST, "7", 1).size, 1);
+  assert.doesNotMatch(queries.find(q => q.includes("json_array_length"))!, /INDEXED BY entry_things/);
+  await run(old.data.logNumbersEnsured);
+  assert.deepEqual(all("SELECT n FROM entry_thing"), [[1]]);
+  queries.length = 0;
+  old.data.logThings(ST, "7", 2);
+  assert.match(queries.find(q => q.includes("json_array_length"))!, /FROM entry_thing AS t/);
+  old.runner.shutdown();
+  sql.exec("DROP TRIGGER entry_thing_put; PRAGMA user_version = 99");
+  const newer = changes();
+  queries.length = 0;
+  const ro = await openData(sql);
+  assert.equal(ro.data.logThings(ST, "7", 1).size, 1);
+  assert.doesNotMatch(queries.find(q => q.includes("json_array_length"))!, /INDEXED BY entry_things/);
+  assert.equal(changes(), newer);
+  ro.runner.shutdown();
+  sql.exec(`CREATE INDEX entry_things ON entry (station, thread, n) WHERE ${ENTRY_THING_PRED}`);
+  const indexed = changes();
+  queries.length = 0;
+  const oldIndex = await openData(sql);
+  assert.equal(oldIndex.data.logThings(ST, "7", 1).size, 1);
+  assert.match(queries.find(q => q.startsWith("SELECT n, json FROM entry"))!, /INDEXED BY entry_things/);
+  assert.equal(changes(), indexed);
+  oldIndex.runner.shutdown();
+  raw.close();
+});
+
+test("a newer schema reads Things through entry when its metadata cannot confirm the backfill", async () => {
+  for (const [meta, indexed] of [
+    ["DROP TABLE meta", false],
+    ["ALTER TABLE meta RENAME COLUMN key TO newer_key", true],
+    ["INSERT INTO meta (key, value) VALUES ('entry_thing_fill', '1')", true],
+  ] as const) {
+    const raw = new DatabaseSync(":memory:");
+    const sql = new NodeSql(raw, true);
+    const seed = await openData(sql);
+    seed.data.putItems("entry", ST, "7", [[1, { kind: "message", text: "https://example.com" }]]);
+    await run(seed.data.written);
+    seed.runner.shutdown();
+    sql.exec("DELETE FROM entry_thing");
+    if (indexed) sql.exec(`CREATE INDEX entry_things ON entry(station, thread, n) WHERE ${ENTRY_THING_PRED}`);
+    sql.exec(meta);
+    sql.exec("PRAGMA user_version = 99; PRAGMA query_only = ON");
+    const all = sql.all.bind(sql);
+    const changes = () => all("SELECT total_changes(), (SELECT schema_version FROM pragma_schema_version)");
+    const before = changes();
+    const queries: string[] = [];
+    sql.all = (q, params) => { queries.push(q); return all(q, params); };
+    const ro = await openData(sql);
+    try {
+      assert.equal(ro.data.logThings(ST, "7", 1).size, 1, meta);
+      const read = queries.find(q => q.startsWith("SELECT n, json FROM entry"));
+      assert.ok(read, meta);
+      assert.equal(read.includes("INDEXED BY entry_things"), indexed);
+      if (meta === "DROP TABLE meta") assert.ok(queries.every(q => !q.includes("FROM meta")));
+      assert.deepEqual(changes(), before);
+    } finally {
+      ro.runner.shutdown();
+      raw.close();
+    }
+  }
+});
 
 test("pre-#11144/#11187 non-empty DB upgrade defers large indexes and slack_said bot backfill off cold open, resumes across restart, and writes 0 on reopen", async () => {
   const raw = new DatabaseSync(":memory:");
@@ -230,6 +350,94 @@ test("pre-#11144/#11187 non-empty DB upgrade defers large indexes and slack_said
   assert.deepEqual(writesOnSteadyOpen, [], "steady-state reopen performs 0 DDL writes");
 });
 
+test("a chat index and trigger of an older schema are made again after the first views, never on cold open; a remake cut short is done at the next open", async () => {
+  const raw = new DatabaseSync(":memory:");
+  const sql = new NodeSql(raw, true);
+  const first = await openData(sql);
+  await run(first.data.written);
+  first.runner.shutdown();
+  const put = raw.prepare("INSERT INTO chat (station, id, archived, ord, last_active, mine, json) VALUES (?, ?, 0, ?, ?, 1, ?)");
+  for (let i = 0; i < 30; i++) put.run(ST, `c${i}`, i, 1000 + i, JSON.stringify({ id: `c${i}`, title: `c${i}`, project: i % 2 === 0 ? "P" : "Q", tags: i % 3 === 0 ? ["red"] : [], agents: [] }));
+  // (their columns derived, as this core's writer puts them)
+  const derived = await openData(sql);
+  await run(derived.data.logNumbersEnsured);
+  derived.runner.shutdown();
+  const tagsNow = () => sql.all("SELECT tag, count(*) FROM chat_tag WHERE station = ? AND archived = 0 GROUP BY tag", [ST]);
+  assert.deepEqual(tagsNow(), [["red", 10]]);
+
+  // The schema of a core from before: `chat_group` without `waiting` (#11326), a trigger not this core's, and
+  // `chat_tag` behind what `chat` says.
+  sql.exec(`
+    DROP INDEX chat_visible;
+    DROP INDEX chat_group;
+    CREATE INDEX chat_group ON chat (station, archived, project, last_active DESC, mine, hidden, watched, state, running, tone, asks, unread, thread, session, led) WHERE archived = 0 AND coalesce(led, 0) = 0;
+    DROP TRIGGER chat_tag_drop;
+    CREATE TRIGGER chat_tag_drop AFTER DELETE ON chat BEGIN DELETE FROM chat_tag WHERE station = old.station AND id = old.id; END;
+    DELETE FROM chat_tag;
+  `);
+
+  // Cold open: no index of `chat` made, `chat_tag` and `chat_agent` not made again; the remake marked in `meta`.
+  const openExecs: string[] = [];
+  const origExec = sql.exec.bind(sql);
+  sql.exec = (q: string) => {
+    openExecs.push(q);
+    origExec(q);
+  };
+  const reopened = await openData(sql);
+  sql.exec = origExec;
+  assert.equal(openExecs.some((q) => /CREATE INDEX/.test(q)), false, `no index made on cold open: ${openExecs.join(" | ")}`);
+  assert.equal(openExecs.some((q) => /^\s*INSERT OR (IGNORE|REPLACE) INTO chat_(agent|tag)/.test(q)), false, "chat_agent and chat_tag not made again on cold open");
+  assert.deepEqual(sql.all("SELECT value FROM meta WHERE key = ?", [CHAT_REMAKE]), [["1"]], "the remake marked with the trigger made again");
+  assert.deepEqual(sql.all("SELECT name FROM sqlite_master WHERE name = 'chat_group'"), [["chat_group"]], "the old chat_group stays on disk until atomic swap");
+  assert.doesNotMatch(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'chat_group'")[0]?.[0]), /\bwaiting\b/, "old chat_group not upgraded yet on cold open");
+  // Read meanwhile: `chat_group` named by INDEXED BY read without it, the same answer.
+  const projects = () => reopened.data.chatCounted(CHAT_READS.projectSummary, { station: ST }).map((r) => [r[0], r[1]]);
+  assert.deepEqual(projects(), [["P", 15], ["Q", 15]]);
+  assert.deepEqual(tagsNow(), [], "chat_tag as it was until made again");
+
+  const p = { stations: [ST], mine: false, hidden: 0 as const, watching: false, threads: [], sessions: [], limit: 3 };
+  const window = () => reopened.data.chatWindow(CHAT_READS.window, p, { ...p, unread: false, projectMode: 0 }).map((r) => r.id);
+  const db = reopened.data.of(ST)!;
+  assert.equal(db.chatIndexReady("chat_visible"), false);
+  assert.deepEqual(window(), ["c29", "c28", "c27"]);
+  await run(reopened.data.logNumbersEnsured);
+  assert.equal(db.chatIndexReady("chat_visible"), true);
+  assert.deepEqual(window(), ["c29", "c28", "c27"]);
+  reopened.runner.shutdown();
+  assert.match(String(sql.all("SELECT sql FROM sqlite_master WHERE name = 'chat_group'")[0]?.[0]), /\bwaiting\b/, "chat_group made after the first views");
+  assert.deepEqual(tagsNow(), [["red", 10]], "chat_tag made again after the first views");
+  assert.deepEqual(sql.all("SELECT value FROM meta WHERE key = ?", [CHAT_REMAKE]), [], "the mark deleted with it");
+  assert.deepEqual(projects(), [["P", 15], ["Q", 15]]);
+
+  // An app stopped after the triggers were made again and before `chat_tag` was: its next open makes it, after the
+  // first views, of the mark alone.
+  sql.exec(`DELETE FROM chat_tag; INSERT INTO meta (key, value) VALUES ('${CHAT_REMAKE}', '1');`);
+  const execs: string[] = [];
+  sql.exec = (q: string) => {
+    execs.push(q);
+    origExec(q);
+  };
+  const resumed = await openData(sql);
+  assert.equal(execs.some((q) => /^\s*INSERT OR (IGNORE|REPLACE) INTO chat_(agent|tag)/.test(q)), false, "not on cold open");
+  await run(resumed.data.logNumbersEnsured);
+  sql.exec = origExec;
+  resumed.runner.shutdown();
+  assert.deepEqual(tagsNow(), [["red", 10]]);
+  assert.deepEqual(sql.all("SELECT value FROM meta WHERE key = ?", [CHAT_REMAKE]), []);
+
+  // Then steady: an open writes no DDL.
+  const steadyExecs: string[] = [];
+  sql.exec = (q: string) => {
+    if (!/^\s*PRAGMA\b/i.test(q)) steadyExecs.push(q);
+    origExec(q);
+  };
+  const steady = await openData(sql);
+  await run(steady.data.logNumbersEnsured);
+  sql.exec = origExec;
+  steady.runner.shutdown();
+  assert.deepEqual(steadyExecs, []);
+});
+
 test("pre-agent_identity + pre-bot upgrade backfills agent_identity without transcript scan and schedules bot backfill", async () => {
   const sql = new NodeSql(new DatabaseSync(":memory:"), true);
   const first = await openData(sql);
@@ -367,4 +575,76 @@ test("ML-DSA-87 keygen matches Rust/OpenSSL test vector for 0x42*32 seed", () =>
   const pq = makeClientHubPqKey(seed42);
   // Pinned against client/shell/src/tests.rs::mldsa87_matches_openssl_and_rejects_invalid_inputs (OpenSSL 3.5 + Rust ml-dsa).
   assert.equal(pq.pkSha256, "45a9a541defc3959ee916f5fa0a692dd5fb2141256e8ae59d700cf1fea16aafa");
+});
+
+test("chat_counts waits for maintenance across restarts, including read-only opens", async () => {
+  const sql = new NodeSql(new DatabaseSync(":memory:"), true);
+  const first = await openData(sql);
+  await run(first.data.logNumbersEnsured);
+  first.runner.shutdown();
+  const marker = () => sql.all("SELECT value FROM meta WHERE key = ?", [CHAT_COUNTS_REMAKE]);
+  assert.deepEqual(marker(), []);
+  sql.run("INSERT INTO chat(station,id,archived,ord,project,state,json,made) VALUES (?,'c',0,1,'A','run','{}',5)", [ST]);
+  assert.deepEqual(sql.all("SELECT n,run FROM chat_counts"), [[1, 1]]);
+  const old = String(sql.all("SELECT sql FROM sqlite_master WHERE name='chat_made_set'")[0]![0])
+    .replace(countsBeforeDerive, "").replace(" AND old.json IS NOT new.json", "");
+  sql.exec("DROP TRIGGER chat_counts_put; DROP TRIGGER chat_counts_drop; DROP TRIGGER chat_counts_set; DROP TRIGGER chat_made_set; DROP TABLE chat_counts");
+  sql.exec(old);
+  const version = Number(sql.all("PRAGMA user_version")[0]![0]);
+  const all = sql.all.bind(sql);
+  const queries: string[] = [];
+  sql.all = (q, params) => {
+    queries.push(q);
+    return all(q, params);
+  };
+  const check = (data: Data, ready: boolean) => {
+    queries.length = 0;
+    assert.deepEqual(data.chatCounted(CHAT_READS.projectSummary, { station: ST }), [["A", 1, 1, 0, 0, 0, 0, 0]]);
+    assert.ok(queries.some((q) => ready ? /FROM chat_counts/.test(q) : /FROM chat AS c INDEXED BY chat_group/.test(q)));
+  };
+  const readOnly = async (ready: boolean) => {
+    sql.exec("PRAGMA user_version = 99");
+    const changes = () => all("SELECT total_changes(), (SELECT schema_version FROM pragma_schema_version)");
+    const before = changes();
+    const ro = await openData(sql);
+    check(ro.data, ready);
+    ro.runner.shutdown();
+    assert.deepEqual(changes(), before);
+    sql.exec("PRAGMA user_version = " + version);
+  };
+  await readOnly(false);
+  queries.length = 0;
+  const upgrade = await openData(sql);
+  assert.deepEqual(queries.filter((q) => /\bFROM chat\b/i.test(q) && !/LIMIT 1\b/i.test(q)), []);
+  assert.deepEqual(marker(), [["1"]]);
+  assert.deepEqual(all("SELECT key FROM meta WHERE key = ?", [CHAT_REMAKE]), []);
+  assert.deepEqual(all("SELECT n FROM chat_counts"), []);
+  check(upgrade.data, false);
+  upgrade.runner.shutdown();
+  await readOnly(false);
+  const restart = await openData(sql);
+  check(restart.data, false);
+  await run(restart.data.logNumbersEnsured);
+  assert.deepEqual(marker(), []);
+  assert.deepEqual(all("SELECT n,run FROM chat_counts"), [[1, 1]]);
+  check(restart.data, true);
+  restart.runner.shutdown();
+  await readOnly(true);
+  const drop = String(all("SELECT sql FROM sqlite_master WHERE name='chat_counts_drop'")[0]![0]);
+  sql.exec("DROP TRIGGER chat_counts_drop; CREATE TRIGGER chat_counts_drop AFTER DELETE ON chat BEGIN SELECT 1; END");
+  await readOnly(false);
+  sql.exec("DROP TRIGGER chat_counts_drop");
+  sql.exec(drop);
+
+  // Old cores omit made and may REPLACE an existing row without firing its DELETE trigger.
+  sql.exec("PRAGMA recursive_triggers = OFF");
+  sql.run("INSERT OR REPLACE INTO chat(station,id,archived,ord,project,state,json) VALUES (?,'c',0,1,'A','run','{}')", [ST]);
+  assert.deepEqual(all("SELECT sum(n) FROM chat_counts"), [[2]]);
+  await readOnly(false);
+  const legacy = await openData(sql);
+  assert.deepEqual(marker(), [["1"]]);
+  await run(legacy.data.logNumbersEnsured);
+  assert.deepEqual(marker(), []);
+  assert.deepEqual(all("SELECT sum(n) FROM chat_counts"), [[1]]);
+  legacy.runner.shutdown();
 });

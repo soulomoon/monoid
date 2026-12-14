@@ -215,7 +215,7 @@ export const LoginsLive = Layer.effectDiscard(
           const starter = starterOf(session);
           const { station: _, ...rest } = args;
           try {
-            const answer = await bus.ask(id, { method: "login.call", workspace: starter.workspace, session, by: starter.by, chatTitle: starter.chatTitle ?? null, args: rest });
+            const answer = await bus.ask(id, { method: "login.call", workspace: starter.workspace, session, by: starter.by, chatTitle: starter.chatTitle ?? null, args: rest, wake: true });
             if (typeof answer?.text !== "string") throw new Error(`${nameOf(cloud, id)} gave no answer`);
             return answer.text;
           } catch (error) {

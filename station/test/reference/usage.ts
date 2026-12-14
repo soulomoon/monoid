@@ -18,7 +18,7 @@ import { HISTORY_AFTER, HISTORY_DAYS, HISTORY_SCOPES, HISTORY_TOTAL, hasUsage15m
 import { shownTitleOf } from "./views.ts";
 import { profileRuntimes } from "../../src/agents/profiles.ts";
 import { log } from "../../src/ops/log.ts";
-import { key as modelKey, splitAgyTier } from "../../../client/core-ts/src/shapes/model-key.ts";
+import { key as modelKey, splitAgyTier } from "../../../shared/shapes/model-key.ts";
 import { STILLFAIL_CONNECT } from "../../src/store/rows.ts";
 import { PRICES, price, cost } from "../../src/read/usage.ts";
 

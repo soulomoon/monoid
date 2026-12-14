@@ -1,15 +1,46 @@
 // Documents, station overview parts, workspace preferences, drafts, and unconfirmed local tables (account.ts).
 import type { SqlValue } from "../host.ts";
 import type { Topic } from "../protocol.ts";
-import { isObject } from "../util.ts";
+import { hex, isObject, sha256, utf8 } from "../util.ts";
 import { work } from "../work.ts";
 import { type DbEnv, type Doc, type J, K, frozen, parse } from "./collection.ts";
 import { type SchemaSnapshot, ensureOverviewParts, ensureSyncTag, HOT_PART_COLUMNS, OVERVIEW_PROFILED, overviewProfilesOf, PART_COLUMNS, partRev, PROFILE_PART_COLUMNS, PROFILE_PART_SET } from "./schema.ts";
 
 export type SyncTagRecord = { etag: string; scope: string };
 
+export type TagConfirmResult = "matched" | "mismatch" | "error";
+
+export type UsageDocMeta = {
+  from: number | null;
+  detailsPreparing: boolean;
+  historyPending: boolean;
+  hasHistory: boolean;
+  historyUnavailable: boolean;
+  hasRemoteRuns: boolean;
+  confirmed: number | null;
+  /// The station was still reading what was spent as it answered (its counter catching up on transcripts): a call it
+  /// records later may be stamped long before, so what is held is read whole, never by its last days.
+  reading: boolean;
+  /// When it was last read whole, and in what zone (its `usage_meta` row, which `sync.ts` writes beside a whole read).
+  wholeAt: number | null;
+  tz: number | null;
+};
+
+/// Whether a station's `usage_meta` (when it was last read whole, its `from` then) still speaks of what is held, its
+/// `from` now: the 60 days rolled on a whole number of days since, a week at most. One of another zone (a part of a day
+/// off), or left by a core from before over a whole read of its own since, does not.
+export function usageWholeHolds(heldFrom: number | null, metaFrom: number | null): boolean {
+  if (heldFrom === null || metaFrom === null) return false;
+  const d = heldFrom - metaFrom;
+  return d >= 0 && d <= 7 * 86_400_000 && d % 86_400_000 === 0;
+}
+
 export class DocsStore {
   readonly #env: DbEnv;
+  /// Each preloaded window holds every match, so an absent address stays a miss even after chat reads fill the LRU.
+  readonly #loadedByKind = new Map<string, Map<string, J>>();
+  /// Monotonic per-station write counter bumped on every `station(kind='usage')` put/drop (for in-flight SSE baseline checks).
+  readonly #usageRev = new Map<string, number>();
   /// Whether each overview's part the chat list reads is kept (`station_part`; it could not be made without room).
   #parts = false;
   /// Whether cold profile columns live in `station_part_profiles` (vs legacy `station_part` on an older read-only DB).
@@ -57,10 +88,17 @@ export class DocsStore {
     return typeof r?.[0] === "string" && typeof r?.[1] === "string" ? { etag: r[0], scope: r[1] } : null;
   }
 
-  #writeOverviewTagInTx(station: string, tag: SyncTagRecord | null | undefined): void {
+  clearSyncTag(station: string, kind: string): void {
     if (!this.#syncTag) return;
-    if (tag === undefined || tag === null) this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = 'overview'", [station]);
-    else this.#env.run("INSERT OR REPLACE INTO sync_tag (station, kind, etag, scope) VALUES (?, 'overview', ?, ?)", [station, tag.etag, tag.scope]);
+    this.#env.write(() => {
+      this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = ?", [station, kind]);
+    });
+  }
+
+  #writeStationTagInTx(station: string, kind: "overview" | "usage", tag: SyncTagRecord | null | undefined): void {
+    if (!this.#syncTag) return;
+    if (tag === undefined || tag === null) this.#env.run("DELETE FROM sync_tag WHERE station = ? AND kind = ?", [station, kind]);
+    else this.#env.run("INSERT OR REPLACE INTO sync_tag (station, kind, etag, scope) VALUES (?, ?, ?, ?)", [station, kind, tag.etag, tag.scope]);
   }
 
   /// The account's own documents (`me`, `login_sessions`, `admin/<list>`).
@@ -107,6 +145,9 @@ export class DocsStore {
     const topic: Topic = { topic: "workspace", workspace: id };
     this.#env.write(() => {
       if (this.#workspacePref) this.putWorkspacePref(id, "station_memberships", undefined, null);
+      for (const key of this.#loadedByKind.keys()) {
+        if (key.startsWith(`${id}\0`) || key.startsWith("\0")) this.#loadedByKind.delete(key);
+      }
       this.#dropDoc(K("ws", id), "DELETE FROM workspace WHERE id = ?", [id], topic);
     });
   }
@@ -115,8 +156,24 @@ export class DocsStore {
     return this.#env.sql.all("SELECT id FROM workspace").map((r) => String(r[0]));
   }
 
-  /// A station's overview or usage.
+  clearPreloaded(): void {
+    this.#loadedByKind.clear();
+  }
+
+  forgetStation(station: string): void {
+    for (const rows of this.#loadedByKind.values()) rows.delete(station);
+  }
+
+  #stationWindow(station: string, kind: string): Map<string, J> | undefined {
+    const slash = station.indexOf("/");
+    return slash > 0 ? this.#loadedByKind.get(`${station.slice(0, slash)}\0${kind}`) : undefined;
+  }
+
   stationDoc(station: string, kind: string): J {
+    if (this.#loadedByKind.size > 0) {
+      const rows = this.#stationWindow(station, kind) ?? this.#loadedByKind.get(`\0${kind}`);
+      if (rows) return rows.get(station);
+    }
     const key = K("st", station, kind);
     const read = kind === "overview" && !this.#env.cache.has(key);
     const v = this.#doc(key, "SELECT json FROM station WHERE address = ? AND kind = ?", [station, kind]);
@@ -124,29 +181,264 @@ export class DocsStore {
     return v;
   }
 
-  putStationDoc(station: string, kind: string, value: J, confirmed: number | null, topic: Topic | null, cache = true, tag?: SyncTagRecord | null): void {
-    const doc = { table: "station", keys: ["address", "kind"], of: [station, kind], confirmed };
-    const write = () => this.#putDoc(K("st", station, kind), value, doc, topic, kind === "overview" ? (put) => this.#overviewWritten(station, put) : undefined, cache);
-    if (kind === "overview") {
+  /// Under BINARY collation the prefix "workspace/" ends just before "workspace0".
+  preloadWorkspaceStationDocs(workspace: string, kind: string, addresses: readonly string[]): void {
+    const usageDays = kind === "usage_index" || kind === "usage_summary";
+    if (!usageDays && (kind < "memory" || kind >= "memorz")) {
+      // Other kinds have only the primary key. Read just the missing addresses and keep them in the LRU.
+      const missing = addresses.filter((address) => !this.#env.cache.has(K("st", address, kind)));
+      if (missing.length === 0) return;
+      const rows = this.#env.sql.all(
+        "SELECT s.address, s.json FROM json_each(?) AS k CROSS JOIN station AS s WHERE s.address = k.value AND s.kind = ?",
+        [JSON.stringify(missing), kind],
+      );
+      for (const [address, json] of rows) this.#env.cache.set(K("st", String(address), kind), frozen(readable(json)) ?? null);
+      for (const address of missing) {
+        const key = K("st", address, kind);
+        if (!this.#env.cache.has(key)) this.#env.cache.set(key, null);
+      }
+      return;
+    }
+    const window = `${workspace}\0${kind}`;
+    if (this.#loadedByKind.has(window)) return;
+    const prefix = `${workspace}/`;
+    const rows = usageDays
+      ? workspace
+        ? this.#env.sql.all("SELECT address, json FROM station WHERE kind = ? AND kind IN ('usage_index', 'usage_summary') AND address >= ? AND address < ?", [kind, prefix, `${workspace}0`])
+        : this.#env.sql.all("SELECT address, json FROM station WHERE kind = ? AND kind IN ('usage_index', 'usage_summary')", [kind])
+      : workspace
+        ? this.#env.sql.all("SELECT address, json FROM station WHERE kind = ? AND kind >= 'memory' AND kind < 'memorz' AND address >= ? AND address < ?", [kind, prefix, `${workspace}0`])
+        : this.#env.sql.all("SELECT address, json FROM station WHERE kind = ? AND kind >= 'memory' AND kind < 'memorz'", [kind]);
+    const byAddr = new Map<string, J>();
+    for (const [address, json] of rows) {
+      const station = String(address);
+      const value = frozen(readable(json));
+      if (value != null) byAddr.set(station, value);
+      this.#env.cache.set(K("st", station, kind), value ?? null);
+    }
+    for (const station of addresses) {
+      if ((!workspace || station.startsWith(prefix)) && !byAddr.has(station)) this.#env.cache.set(K("st", station, kind), null);
+    }
+    this.#loadedByKind.set(window, byAddr);
+    if (this.#loadedByKind.size > 64) this.#loadedByKind.delete(this.#loadedByKind.keys().next().value!);
+  }
+
+  /// Of each station's documents of kind `prefix` + `<from>\n<to>\n<step>` (a workload window kept: station/link.ts
+  /// `workloadKey`), the one of `stepMs` overlapping `[from, to)` that ends last, as its kind and value: what a window
+  /// just moved on (a step boundary crossed) shows while it is read. Two statements whatever the stations: their kinds,
+  /// then the documents chosen.
+  nearestWindowDocs(addresses: readonly string[], prefix: string, from: number, to: number, stepMs: number): Map<string, J> {
+    const out = new Map<string, J>();
+    if (addresses.length === 0) return out;
+    const upper = prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    const kinds = this.#env.sql.all(
+      "SELECT s.address, s.kind FROM json_each(?) AS k CROSS JOIN station AS s WHERE s.address = k.value AND s.kind >= ? AND s.kind < ?",
+      [JSON.stringify(addresses), prefix, upper],
+    );
+    const best = new Map<string, { kind: string; to: number }>();
+    for (const [address, kind] of kinds) {
+      const parts = String(kind).slice(prefix.length).split("\n");
+      if (parts.length !== 3) continue;
+      const wFrom = Number(parts[0]), wTo = Number(parts[1]), wStep = Number(parts[2]);
+      if (!Number.isFinite(wFrom) || !Number.isFinite(wTo) || wStep !== stepMs || wTo <= from || wFrom >= to || (wFrom - from) % stepMs !== 0) continue;
+      if (wFrom === from && wTo === to) continue;
+      const at = String(address);
+      const had = best.get(at);
+      if (had === undefined || wTo > had.to) best.set(at, { kind: String(kind), to: wTo });
+    }
+    if (best.size === 0) return out;
+    const pairs = [...best].map(([address, b]) => [address, b.kind]);
+    const rows = this.#env.sql.all(
+      "SELECT s.address, s.json FROM json_each(?) AS k CROSS JOIN station AS s WHERE s.address = json_extract(k.value, '$[0]') AND s.kind = json_extract(k.value, '$[1]')",
+      [JSON.stringify(pairs)],
+    );
+    for (const [address, json] of rows) {
+      const value = frozen(readable(json));
+      if (value !== null && value !== undefined) out.set(String(address), value);
+    }
+    return out;
+  }
+
+  stationConfirmed(station: string, kind: string): number | null {
+    const r = this.#env.sql.all("SELECT confirmed FROM station WHERE address = ? AND kind = ?", [station, kind])[0];
+    return typeof r?.[0] === "number" ? r[0] : null;
+  }
+
+  /// Lightweight scalar metadata read of a station's usage doc without loading/parsing the 60-day JSON blob.
+  stationUsageMeta(station: string): UsageDocMeta | null {
+    const cached = this.#env.cache.get(K("st", station, "usage"));
+    if (cached !== undefined && cached !== null && typeof cached === "object") {
+      return {
+        from: typeof cached.from === "number" ? cached.from : null,
+        detailsPreparing: cached.detailsPreparing === true,
+        historyPending: cached.historyPending === true,
+        hasHistory: cached.history !== null && typeof cached.history === "object" && !Array.isArray(cached.history),
+        historyUnavailable: cached.historyUnavailable === true,
+        hasRemoteRuns: Array.isArray(cached.remoteRuns),
+        reading: cached.reading === true,
+        ...this.usageConfirmedWhole(station, typeof cached.from === "number" ? cached.from : null),
+      };
+    }
+    const r = this.#env.sql.all(
+      "SELECT json_extract(s.json, '$.from'), json_extract(s.json, '$.detailsPreparing'), json_extract(s.json, '$.historyPending'), json_type(s.json, '$.history'), json_extract(s.json, '$.historyUnavailable'), json_type(s.json, '$.remoteRuns'), s.confirmed, json_extract(s.json, '$.reading'), json_extract(m.json, '$.wholeAt'), json_extract(m.json, '$.tz'), json_extract(m.json, '$.from') FROM station s LEFT JOIN station m ON m.address = s.address AND m.kind = 'usage_meta' WHERE s.address = ? AND s.kind = 'usage'",
+      [station],
+    )[0];
+    if (r === undefined) return null;
+    return {
+      from: typeof r[0] === "number" ? r[0] : null,
+      detailsPreparing: r[1] === 1 || r[1] === "true",
+      historyPending: r[2] === 1 || r[2] === "true",
+      hasHistory: r[3] === "object",
+      historyUnavailable: r[4] === 1 || r[4] === "true",
+      hasRemoteRuns: r[5] === "array",
+      confirmed: typeof r[6] === "number" ? r[6] : null,
+      reading: r[7] === 1 || r[7] === "true",
+      // (said of these days' read whole alone: one of another zone's, or another core's whole read since, says none)
+      ...(usageWholeHolds(typeof r[0] === "number" ? r[0] : null, typeof r[10] === "number" ? r[10] : null)
+        ? { wholeAt: typeof r[8] === "number" ? r[8] : null, tz: typeof r[9] === "number" ? r[9] : null }
+        : { wholeAt: null, tz: null }),
+    };
+  }
+
+  /// When a station's usage was confirmed, and when what is held (`heldFrom` its `from`) was last read whole and in what
+  /// zone: its `usage_meta` row, where it still speaks of what is held (`usageWholeHolds`). One statement, at the
+  /// moment a read is decided; the 60 days' text is never parsed, and nothing made of them (their rollups) says it.
+  usageConfirmedWhole(station: string, heldFrom: number | null): { confirmed: number | null; wholeAt: number | null; tz: number | null } {
+    const r = this.#env.sql.all(
+      "SELECT s.confirmed, m.json FROM station s LEFT JOIN station m ON m.address = s.address AND m.kind = 'usage_meta' WHERE s.address = ? AND s.kind = 'usage'",
+      [station],
+    )[0];
+    const confirmed = typeof r?.[0] === "number" ? r[0] : null;
+    let m: J;
+    try {
+      m = typeof r?.[1] === "string" ? JSON.parse(r[1]) : undefined;
+    } catch {
+      m = undefined;
+    }
+    return isObject(m) && typeof m.wholeAt === "number" && typeof m.tz === "number" && typeof m.from === "number" && usageWholeHolds(heldFrom, m.from)
+      ? { confirmed, wholeAt: m.wholeAt, tz: m.tz }
+      : { confirmed, wholeAt: null, tz: null };
+  }
+
+  usageDocRev(station: string): number {
+    return this.#usageRev.get(station) ?? 0;
+  }
+
+  /// Update only `confirmed` (and optional `sync_tag`) for an unchanged station doc (e.g. 304 Not Modified),
+  /// avoiding rewriting `json` or invalidating `usage_rollup`.
+  touchStationConfirmed(station: string, kind: "overview" | "usage", confirmed: number, tag?: SyncTagRecord | null): void {
+    this.#env.write(() => {
+      this.#env.run("UPDATE station SET confirmed = ? WHERE address = ? AND kind = ?", [confirmed, station, kind]);
+      if (tag !== undefined) this.#writeStationTagInTx(station, kind, tag);
+    });
+  }
+
+  /// Atomically update `confirmed` on a `304 Not Modified` ONLY if `sync_tag` still matches `(sentEtag, sentScope)`
+  /// in the same SQLite write transaction (zero access to `station.json`).
+  /// Returns `"matched"` (including read-only DBs where tag still matches), `"mismatch"` (local doc replaced), or `"error"` (SQL failure).
+  touchStationConfirmedIfTagMatches(
+    station: string,
+    kind: "overview" | "usage",
+    confirmed: number,
+    sentEtag: string,
+    sentScope: string,
+    readOnly: boolean,
+  ): TagConfirmResult {
+    if (!this.#syncTag) return "mismatch";
+    let rows: SqlValue[][];
+    try {
+      rows = this.#env.sql.all("SELECT etag, scope FROM sync_tag WHERE station = ? AND kind = ?", [station, kind]);
+    } catch {
+      return "error";
+    }
+    if (rows.length === 0 || String(rows[0]![0]) !== sentEtag || String(rows[0]![1]) !== sentScope) {
+      return "mismatch";
+    }
+    if (readOnly) {
+      return "matched";
+    }
+    let result: TagConfirmResult = "error";
+    try {
       this.#env.write(() => {
+        const cur = this.#env.sql.all("SELECT etag, scope FROM sync_tag WHERE station = ? AND kind = ?", [station, kind]);
+        if (cur.length === 0 || String(cur[0]![0]) !== sentEtag || String(cur[0]![1]) !== sentScope) {
+          result = "mismatch";
+          return;
+        }
+        this.#env.run("UPDATE station SET confirmed = ? WHERE address = ? AND kind = ?", [confirmed, station, kind]);
+        result = "matched";
+      });
+    } catch {
+      return "error";
+    }
+    return result;
+  }
+
+  putStationDoc(station: string, kind: string, value: J, confirmed: number | null, topic: Topic | null, cache = true, tag?: SyncTagRecord | null, reuseFrozen = false): void {
+    if (value === undefined) return this.dropStationDoc(station, kind, topic);
+    if (kind === "usage") this.#usageRev.set(station, (this.#usageRev.get(station) ?? 0) + 1);
+    const doc = { table: "station", keys: ["address", "kind"], of: [station, kind], confirmed };
+    const around = kind === "overview"
+      ? (put: () => void) => this.#overviewWritten(station, put)
+      : kind === "usage"
+        ? (put: () => void) => this.#usageWritten(station, put)
+        : undefined;
+    // Station memory skips the shared LRU on write. Update any loaded windows in the same transaction.
+    const scoped = this.#stationWindow(station, kind);
+    const all = this.#loadedByKind.get(`\0${kind}`);
+    const keep = scoped || all ? (held: J) => {
+      scoped?.set(station, held);
+      all?.set(station, held);
+    } : undefined;
+    const write = () => this.#putDoc(K("st", station, kind), value, doc, topic, around, cache, reuseFrozen, keep);
+    if (kind === "overview" || kind === "usage") {
+      this.#env.write(() => {
+        if (kind === "usage") this.dropStationDoc(station, "usage_index", null);
         write();
-        this.#writeOverviewTagInTx(station, tag);
+        this.#writeStationTagInTx(station, kind, tag);
       });
       return;
     }
     write();
   }
 
+  #forgetDays(station: string): void {
+    for (const kind of ["usage_summary", "usage_index", "usage_head0", "usage_head1"]) this.#env.cache.delete(K("st", station, kind));
+  }
+
   dropStationDoc(station: string, kind: string, topic: Topic | null): void {
+    if (kind === "usage") this.#usageRev.set(station, (this.#usageRev.get(station) ?? 0) + 1);
+
     const drop = () => {
-      this.#dropDoc(K("st", station, kind), "DELETE FROM station WHERE address = ? AND kind = ?", [station, kind], topic);
-      if (kind === "overview") this.#writeOverviewTagInTx(station, null);
+      if (kind === "usage_index") {
+        this.#forgetDays(station);
+        for (const k of ["usage_summary", "usage_head0", "usage_head1"]) this.dropStationDoc(station, k, null);
+      }
+      if (this.#env.run("DELETE FROM station WHERE address = ? AND kind = ?", [station, kind]) > 0 && topic) this.#env.tell(topic);
+      this.#env.cache.set(K("st", station, kind), null);
+      this.#stationWindow(station, kind)?.delete(station);
+      this.#loadedByKind.get(`\0${kind}`)?.delete(station);
+      if (kind === "overview" || kind === "usage") this.#writeStationTagInTx(station, kind, null);
+      // (what was said of its whole read goes with it)
+      if (kind === "usage") this.#env.run("DELETE FROM station WHERE address = ? AND kind = 'usage_meta'", [station]);
     };
     if (kind === "overview") {
       this.#env.write(() => this.#overviewWritten(station, drop));
+    } else if (kind === "usage") {
+      this.#env.write(() => this.#usageWritten(station, drop));
     } else {
-      drop();
+      this.#env.write(drop);
     }
+  }
+
+  /// A cold list and its overview part in one point read. No list gives no row. A missing part
+  /// leaves overviewPart free to derive it from the station JSON as usual.
+  chatListWithPart(station: string): boolean | undefined {
+    const key = K("part", station);
+    if (this.#tableOf.get("part") !== "station_part" || this.#env.cache.has(key)) return undefined;
+    const row = this.#env.sql.all("SELECT p.part FROM list AS l LEFT JOIN station_part AS p ON p.address = l.station WHERE l.station = ?1 AND l.list = 'chats'", [station])[0];
+    if (typeof row?.[0] === "string") this.#keepOverviewColumn(key, row[0]);
+    return row !== undefined;
   }
 
   /// What the chat list reads of a station's overview (schema.ts overviewPartOf), undefined while none is held: kept
@@ -217,6 +509,11 @@ export class DocsStore {
     return this.#overviewColumn(station, "origin");
   }
 
+  /// Lightweight summary of station-level connect/profile alerts (`station_part.alerts`, schema.ts overviewAlertsOf).
+  overviewAlerts(station: string): J {
+    return this.#overviewColumn(station, "alerts");
+  }
+
   /// The profile `id` of a station's overview, whole, undefined where it has none such (schema.ts overviewProfilesOf):
   /// that one alone read out of the column of its profiles by SQLite, not the overview, nor its other profiles.
   overviewProfile(station: string, id: string): J {
@@ -245,7 +542,10 @@ export class DocsStore {
   #overviewColumn(station: string, column: string): J {
     const key = K(column, station);
     if (this.#env.cache.has(key)) return this.#env.cache.get(key) ?? undefined;
-    const text = this.#columnText(station, column);
+    return this.#keepOverviewColumn(key, this.#columnText(station, column));
+  }
+
+  #keepOverviewColumn(key: string, text: string | undefined): J {
     if (text !== undefined) {
       work.overviewParts++;
       work.overviewPartChars += text.length;
@@ -272,6 +572,29 @@ export class DocsStore {
     const held = this.#env.cache.get(K("st", station, "overview"));
     if (held !== undefined) return held !== null;
     return this.#env.sql.all("SELECT 1 FROM station WHERE address = ? AND kind = 'overview'", [station]).length > 0;
+  }
+
+  /// Station capabilities and maker names used by a model catalog page.
+  overviewModelFields(station: string): J {
+    const cached = this.#env.cache.get(K("st", station, "overview"));
+    if (cached !== undefined) {
+      if (!isObject(cached)) return cached;
+      const { profileModelPolicy, profileModelDelta, profileDisabledModels, modelMakers } = cached;
+      return { profileModelPolicy, profileModelDelta, profileDisabledModels, modelMakers };
+    }
+    const row = this.#env.sql.all(
+      `SELECT json_type(json), json_type(json, '$.profileModelDelta'), json_type(json, '$.profileDisabledModels'),
+              json -> '$.modelMakers', json_type(json, '$.profileModelPolicy') FROM station WHERE address = ? AND kind = 'overview'`,
+      [station],
+    )[0];
+    if (row === undefined) return undefined;
+    if (row[0] !== "object") return null;
+    return {
+      profileModelDelta: row[1] === "true",
+      profileDisabledModels: row[2] === "true",
+      modelMakers: parse(row[3]),
+      profileModelPolicy: row[4] === "true",
+    };
   }
 
   /// What each column of a station's part is now, as its revision says it (schema.ts partRev): -1 where it holds no text
@@ -303,7 +626,7 @@ export class DocsStore {
       const before = this.#partRevs(station);
       const key = K("st", station, "overview");
       const was = this.#env.cache.get(key);
-      const overview = this.#env.kept.writing("station", [station]);
+      const overview = this.#env.kept.writing("station", [station], "overview");
       const profiled = this.#env.kept.writing("station_part_profiles", [station]);
       write();
       const after = this.#partRevs(station);
@@ -312,13 +635,23 @@ export class DocsStore {
         // (its profiles read one by one, not parsed whole: each read again of them)
         if (column === "profiles") for (const id of this.#profilesRead.get(station) ?? []) this.#env.cache.delete(K("profile", station, id));
         else this.#env.cache.delete(K(column, station));
-        if (column === "profiled") this.#env.kept.wrote(profiled, () => this.#overviewColumn(station, column));
+        if (column === "profiled") this.#env.kept.wrote(profiled, () => this.overviewProfiled(station));
         this.#env.tell({ topic: `$overview-${column}`, station });
       }
       const now = this.#env.cache.get(key);
       if (now === was && now !== undefined) return;
       this.#env.tell({ topic: "$overview-fit", station });
       this.#env.kept.wrote(overview, () => (isObject(now) ? now : undefined));
+    });
+  }
+
+  #usageWritten(station: string, write: () => void): void {
+    this.#env.write(() => {
+      const key = K("st", station, "usage");
+      const usage = this.#env.kept.writing("station", [station], "usage");
+      write();
+      const now = this.#env.cache.get(key);
+      this.#env.kept.wrote(usage, () => (isObject(now) ? now : undefined));
     });
   }
 
@@ -367,23 +700,38 @@ export class DocsStore {
 
   putWorkspacePref(workspace: string, key: string, value: J | undefined, topic: Topic | null = null): void {
     if (value === undefined) this.#dropDoc(K("wpref", workspace, key), "DELETE FROM workspace_pref WHERE workspace = ? AND key = ?", [workspace, key], topic);
-    else this.#putDoc(K("wpref", workspace, key), value, { table: "workspace_pref", keys: ["workspace", "key"], of: [workspace, key] }, topic);
+    else {
+      const applied = this.#putDoc(K("wpref", workspace, key), value, { table: "workspace_pref", keys: ["workspace", "key"], of: [workspace, key] }, topic);
+      if (!applied && key === "presetRecords") throw new Error("presetRecords: not written");
+    }
   }
 
   /// What this device did and its station has not confirmed (views/local.ts): every row of one of its tables.
+  /// A row that cannot be read (broken JSON) is not of it: undefined, never what is written over it (`outboxAside`).
   locals(table: "outbox" | "pending" | "first" | "changing"): [string, string, J][] {
     const key = table === "outbox" ? "thread" : table === "pending" ? "key" : table === "first" ? "session" : "id";
-    return this.#env.sql.all(`SELECT station, ${key}, json FROM ${table} ORDER BY station, ${key}`).map((r) => [String(r[0]), String(r[1]), parse(r[2])]);
+    return this.#env.sql.all(`SELECT station, ${key}, json FROM ${table} ORDER BY station, ${key}`).map((r) => [String(r[0]), String(r[1]), readable(r[2])]);
   }
 
   putLocal(table: "outbox" | "pending" | "first" | "changing", station: string, key: string, value: J | undefined): void {
     this.#env.write(() => {
       const column = table === "outbox" ? "thread" : table === "pending" ? "key" : table === "first" ? "session" : "id";
       const k: SqlValue = table === "outbox" || table === "changing" ? Number(key) : key;
+      if (table === "outbox") this.#outboxAside(station, k);
       if (value === undefined) this.#env.run(`DELETE FROM ${table} WHERE station = ? AND ${column} = ?`, [station, k]);
       else if (table === "pending") this.#env.run("INSERT OR REPLACE INTO pending (key, station, json) VALUES (?, ?, ?)", [key, station, JSON.stringify(value)]);
       else this.#env.run(`INSERT OR REPLACE INTO ${table} (station, ${column}, json) VALUES (?, ?, ?)`, [station, k, JSON.stringify(value)]);
     });
+  }
+
+  /// Before a thread's outbox row is written (put or deleted), it is read again: where it cannot be read as the list the
+  /// cores write (broken JSON, or another shape, a lone object too, which no core writes), its text is set aside whole in
+  /// `meta` (`outboxAsideKey`), where nothing sends it and nothing writes over it, so a message sent after it is kept
+  /// beside it, not in its place (`outbox_kept.pion`).
+  #outboxAside(station: string, thread: SqlValue): void {
+    const row = this.#env.sql.all("SELECT station, thread, json FROM outbox WHERE station = ? AND thread = ?", [station, thread])[0];
+    if (row === undefined || typeof row[2] !== "string" || Array.isArray(readable(row[2]))) return;
+    this.#env.run("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", [outboxAsideKey(station, Number(thread), row[2]), row[2]]);
   }
 
   #doc(key: string, select: string, params: SqlValue[]): J {
@@ -399,14 +747,19 @@ export class DocsStore {
   /// beside it: #overviewWritten). Whether it is the same as the one held is SQLite's to say, by a number: no document's
   /// text comes back to be compared. The same: only when it was confirmed changes. Another, or none held: it is put,
   /// kept in the cache as it is, and told.
-  #putDoc(key: string, value: J, doc: Doc, topic: Topic | null, around?: (put: () => void) => void, cache = true): boolean {
+  #putDoc(key: string, value: J, doc: Doc, topic: Topic | null, around?: (put: () => void) => void, cache = true, reuseFrozen = false, keep?: (held: J) => void): boolean {
     let applied = false;
     this.#env.write(() => {
       const json = JSON.stringify(value);
       const where = doc.keys.map((c) => `${c} = ?`).join(" AND ");
+      // A cached miss can also mean JSON null. Check the stored shape in the existing comparison,
+      // inside the write transaction, even if the cached object predates damage to the row.
+      const presets = doc.table === "workspace_pref" && doc.of[1] === "presetRecords";
+      const shape = presets ? ", CASE WHEN json_valid(json) THEN json_type(json) END" : "";
       const same = doc.confirmed === undefined
-        ? this.#env.sql.all(`SELECT json = ? FROM ${doc.table} WHERE ${where}`, [json, ...doc.of])[0]
+        ? this.#env.sql.all(`SELECT json = ?${shape} FROM ${doc.table} WHERE ${where}`, [json, ...doc.of])[0]
         : this.#env.sql.all(`SELECT json = ?, confirmed FROM ${doc.table} WHERE ${where}`, [json, ...doc.of])[0];
+      if (presets && same && same[1] !== "object") return;
       if (same?.[0] === 1) {
         if (doc.confirmed !== undefined && doc.confirmed !== null && same[1] !== doc.confirmed) this.#env.run(`UPDATE ${doc.table} SET confirmed = ? WHERE ${where}`, [doc.confirmed, ...doc.of]);
         if (!cache) this.#env.cache.delete(key);
@@ -426,7 +779,9 @@ export class DocsStore {
             : `INSERT INTO ${doc.table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")}) ON CONFLICT (${doc.keys.join(", ")}) DO UPDATE SET json = excluded.json, confirmed = coalesce(excluded.confirmed, confirmed)`,
           values,
         );
-        if (cache) this.#env.cache.set(key, frozen(JSON.parse(json)));
+        const held = cache || keep ? frozen(reuseFrozen ? value : JSON.parse(json)) : undefined;
+        keep?.(held);
+        if (cache) this.#env.cache.set(key, held);
         else this.#env.cache.delete(key);
         if (topic) this.#env.tell(topic);
         applied = true;
@@ -443,4 +798,20 @@ export class DocsStore {
       this.#env.cache.set(key, null);
     });
   }
+}
+
+/// A kept document, or undefined where it is not JSON.
+function readable(text: SqlValue): J {
+  try {
+    return parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/// Where the text of an outbox row that could not be read is kept (`outbox_kept.pion` `outbox_aside_key`): by its
+/// station, its thread and its text's SHA-256, so the same text set aside twice is kept once and another never takes its
+/// place.
+export function outboxAsideKey(station: string, thread: number, raw: string): string {
+  return `outbox-aside:${station}:${thread}:${hex(sha256(utf8(raw))).slice(0, 16)}`;
 }

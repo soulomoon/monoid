@@ -9,7 +9,8 @@
 // with each one's stations, asked in it.
 // Only a chain that moved is kept level so now, with its people's logs and bodies (and one a station has yet to pin):
 // a chain that did not move is the control plane's to keep level (`Cloud.cloudLevel`), so its stations ask each other
-// nothing of it (`followLock`, person-sync.ts `followPersons`) and take nothing of it from one another (`answerLock`).
+// nothing of it (`followLock`, person-sync.ts `followPersons`) and take nothing of it from one another (`answerLock`);
+// the persons' logs of every workspace whose chain did not move, safe mode on or not, likewise (`Cloud.personCloudLevel`).
 import { wall } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
 import { CLOUD_LEVEL, type Cloud, NOT_GIVEN } from "../cloud/state.ts";
@@ -35,9 +36,13 @@ const entriesOf = (raw: unknown): Entry[] => {
 /// A lock request of another station of the workspace (the transport checked it is in the roster, so in the lock), of
 /// the lock of the workspace it was asked in (`workspace`).
 export function answerLock(cloud: Cloud, request: any, workspace: string | null = null, peer: string | null = null): unknown {
-  // (a person's log or a body: only where the chain is pinned, Cloud `cloudLevel`)
-  const ofPersons = typeof request?.method === "string" && (request.method.startsWith("lock.person.") || request.method.startsWith("lock.bodies."));
-  if (cloud.cloudLevel?.(workspace && workspace !== cloud.home() ? workspace : null, !ofPersons) === true) return answerCloudLevel(request);
+  // (a person's log: wherever the chain did not move, Cloud `personCloudLevel`; a body: only where the chain is pinned,
+  // Cloud `cloudLevel`)
+  const method = typeof request?.method === "string" ? (request.method as string) : "";
+  const isPerson = method.startsWith("lock.person.");
+  const isBodies = method.startsWith("lock.bodies.");
+  const w = workspace && workspace !== cloud.home() ? workspace : null;
+  if (isPerson ? cloud.personCloudLevel?.(w) === true : cloud.cloudLevel?.(w, !isBodies) === true) return answerCloudLevel(request);
   // A person's own lock, as heard in the workspace (person-sync.ts); the workspace's statements' bodies, to the station
   // asking (`peer`: none said, none given).
   if (typeof request?.method === "string" && request.method.startsWith("lock.person.")) return answerPerson(personChainsOf(cloud), request, workspace ?? cloud.home() ?? "");
@@ -346,6 +351,8 @@ export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: 
     // stations are told the `disable` all the same.
     const offJoined = (st.joined ?? []).filter((j) => j.workspace !== st.workspace && !listed.some((m) => m.workspace === j.workspace) && cloud.lockOff(j.workspace) !== null);
     for (const m of [...listed, ...offJoined.map((j) => ({ ...j, home: false }))]) {
+      // (a workspace this station is a rig of: it asks none of its stations, rig/AGENTS.md; they bring it the lock)
+      if (m.rig !== undefined) continue;
       const ws = m.home ? null : m.workspace;
       // (a chain that did not move, on or off: the control plane's to keep level, no station or rig of it asked)
       if (cloud.cloudLevel?.(ws) === true) continue;
@@ -370,14 +377,20 @@ export function followLock(cloud: Cloud, call: PeerCall, after: (ms: number, f: 
     }
     // A joined workspace this station pins no lock of, whose chain the plane brought moved: pinned once a station of it
     // gives what makes a state naming this one (mesh/moved-pin.ts), tried again as a failure is, till it does.
-    for (const j of st.joined ?? []) if (cloud.movedOffered?.has(j.workspace)) pin(j.workspace, (j.peers ?? []).map((p: any) => p?.id).filter((id: unknown): id is string => typeof id === "string"));
+    // (a rig is given what pins it by the workspace's stations, mesh/peer.ts `answerLockBootstrap`: it asks none)
+    for (const j of st.joined ?? []) if (j.rig === undefined && cloud.movedOffered?.has(j.workspace)) pin(j.workspace, (j.peers ?? []).map((p: any) => p?.id).filter((id: unknown): id is string => typeof id === "string"));
   };
   const pin = (workspace: string, peers: string[]) => {
     const key = `${workspace}|moved`;
     const retry = retries.get(key);
     if (going.has(key) || (retry !== undefined && !retry.due) || cloud.leftOut(workspace) !== "unpinned") return;
     going.add(key);
-    void pinMoved(cloud, call, workspace, peers, cloud.state?.station ?? "").then((done) => {
+    // (one that threw, a lock or body a full disk refused to write, tried again as one not done: never left unhandled,
+    // which ended the process)
+    void pinMoved(cloud, call, workspace, peers, cloud.state?.station ?? "").catch((error: unknown) => {
+      log.error("lock", "a moved workspace's lock was not pinned; tried again", { workspace, error: error instanceof Error ? error.message : String(error), ...(typeof (error as NodeJS.ErrnoException)?.code === "string" ? { code: (error as NodeJS.ErrnoException).code } : {}) });
+      return false;
+    }).then((done) => {
       going.delete(key);
       if (done) {
         retries.delete(key);

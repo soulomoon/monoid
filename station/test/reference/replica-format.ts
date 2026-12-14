@@ -13,7 +13,7 @@ export type Rec =
   | { gone: "session"; key: string }
   | { gone: "thread"; id: number }
   | { file: string; size: number; path: string }
-  | { tr: string; room: string | null; size: number; mtime: number; mode: number; chunks: string[] }
+  | { tr: string; room: string | null; size: number; mtime: number; mode: number; chunks: string[]; raw?: true }
   | { tr_del: string };
 
 export type Header = { v: number; gen: string; from: number; to: number; made: number };
@@ -169,6 +169,7 @@ CREATE INDEX IF NOT EXISTS transcripts_order ON transcripts (seq);
 CREATE TABLE IF NOT EXISTS tr_dels (path TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS dels (tk TEXT PRIMARY KEY, seq INTEGER NOT NULL, line TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS gone (line TEXT PRIMARY KEY, seq INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS evicted_threads (thread INTEGER PRIMARY KEY) WITHOUT ROWID;
 `;
 
 /// Records folded into what they say now: each key's last row, nothing of what was deleted, and the files the rows left
@@ -214,6 +215,11 @@ export class Folded {
       this.#s("INSERT INTO rows (tbl, k, seq, line, thread, session, message) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tbl, k) DO UPDATE SET seq = excluded.seq, line = excluded.line, thread = excluded.thread, session = excluded.session, message = excluded.message")
         .run(tbl, key, seq, text, thread, session, rec.r === "entries" && rec.row.kind === "message" ? 1 : 0);
       this.#s("DELETE FROM attached WHERE tbl = ? AND k = ?").run(tbl, key);
+      if (rec.r === "threads") {
+        const tid = Number(rec.row.id);
+        if (rec.row.cloud_evicted_at != null) this.#s("INSERT OR IGNORE INTO evicted_threads (thread) VALUES (?)").run(tid);
+        else this.#s("DELETE FROM evicted_threads WHERE thread = ?").run(tid);
+      }
       if (rec.r === "entries" || rec.r === "letters") for (const path of attachedPaths(rec.row)) this.#s("INSERT OR IGNORE INTO attached (tbl, k, path) VALUES (?, ?, ?)").run(tbl, key, path);
       this.#s("DELETE FROM dels WHERE tk = ?").run(`${rec.r}|${key}`);
     } else if ("del" in rec) {
@@ -258,9 +264,9 @@ export class Folded {
     return (this.#s("SELECT COUNT(*) AS n FROM rows WHERE tbl = ?").get(RESTORE_ORDER.indexOf(table)) as { n: number }).n;
   }
 
-  /// The files the rows still name, by where they were.
+  /// The files the rows still name (excluding cloud-evicted threads), by where they were.
   *namedFiles(): Iterable<{ path: string; hash: string; size: number }> {
-    yield* this.#s("SELECT f.path, f.hash, f.size FROM files f WHERE EXISTS (SELECT 1 FROM attached a WHERE a.path = f.path) ORDER BY f.seq").iterate() as Iterable<{ path: string; hash: string; size: number }>;
+    yield* this.#s("SELECT f.path, f.hash, f.size FROM files f WHERE EXISTS (SELECT 1 FROM attached a JOIN rows r ON r.tbl = a.tbl AND r.k = a.k WHERE a.path = f.path AND (r.thread IS NULL OR NOT EXISTS (SELECT 1 FROM evicted_threads e WHERE e.thread = r.thread))) ORDER BY f.seq").iterate() as Iterable<{ path: string; hash: string; size: number }>;
   }
 
   named(): Map<string, { hash: string; size: number }> {

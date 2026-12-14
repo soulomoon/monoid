@@ -27,19 +27,29 @@ const displacedThread = `(SELECT id FROM threads WHERE surface=NEW.surface AND c
 export const CC_SESSION_ORDER = `CREATE INDEX cc_session_order ON cc_session_rows(session,last_at DESC,created_at DESC,thread DESC)
         WHERE surface != '${STILLFAIL_SURFACE}';`;
 
+export function hasCcIndex(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cc_index_meta'").get() !== undefined;
+}
+
 export function installCcIndex(db: DatabaseSync): void {
-  const installed = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='cc_index_meta'").get() !== undefined;
-  if (installed()) { checkCcIndex(db); return; }
+  if (hasCcIndex(db)) { checkCcIndex(db); return; }
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (!installed()) db.exec(`
+    if (hasCcIndex(db)) checkCcIndex(db);
+    else db.exec(ccIndexSql([]));
+    db.exec("COMMIT");
+  } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+}
+
+export function ccIndexSql(nameColumns: readonly string[]): string {
+  return `
       CREATE TABLE cc_index_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;
       INSERT INTO cc_index_meta VALUES(1, ${VERSION});
       CREATE TABLE cc_sessions (session TEXT PRIMARY KEY, scan_after INTEGER, scan_end INTEGER,
         complete INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
       -- Keep memberships whose thread is missing or currently internal too: a later thread write may expose them.
       CREATE TABLE cc_session_rows (session TEXT NOT NULL, thread INTEGER NOT NULL, surface TEXT,
-        created_at INTEGER, last_at INTEGER, PRIMARY KEY(session,thread)) WITHOUT ROWID;
+        created_at INTEGER, last_at INTEGER, ${nameColumns.map(column => column + ", ").join("")}PRIMARY KEY(session,thread)) WITHOUT ROWID;
       ${CC_SESSION_ORDER}
       CREATE INDEX cc_rows_thread ON cc_session_rows(thread,session);
       CREATE TABLE cc_session_dirty (session TEXT NOT NULL, thread INTEGER NOT NULL,
@@ -108,10 +118,7 @@ export function installCcIndex(db: DatabaseSync): void {
         ${orderChange("OLD.thread")} ${orderChange("NEW.thread")}
       END;
       CREATE TRIGGER cc_entry_drop AFTER DELETE ON entries BEGIN ${orderChange("OLD.thread")} END;
-    `);
-    else checkCcIndex(db);
-    db.exec("COMMIT");
-  } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+    `;
 }
 
 export function checkCcIndex(db: DatabaseSync): void {

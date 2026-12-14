@@ -1,0 +1,63 @@
+// station/test/catalog-access.test.ts. Run the second pass inside the first
+// request so the first row stays in flight for the entire interleaving.
+import "host_runtime"
+import "sql_db"
+import "station_replica"
+import "station_store"
+
+test "backup removal: a wake advances another deletion while the first request waits" {
+  let rig = CaRig::new()
+  let stop = host_runtime::CancelToken::new()
+  let worker = rig.cloud(is_stopping=fn() { host_runtime::cancelled(stop) })
+  let store = station_store::Store::{db:rig.db,path:rig.root+"/stillfail.db",schema_version:0,tracker:station_store::TimedTracker::new(),efforts_index:false}
+  let routes = delete_routes(CA_ORIGIN,"ws",[],(worker.cfg.backup)())
+  let remove = fn(key : String) {
+    cb_run(rig.db,"INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) "+
+      "VALUES('"+key+"','ember','thread','claude','cc','/w','"+key+"',11,11,'ws')")
+    debug_assert(store.delete_session(key,routes=Some(routes),now=25L) is Ok(true),"delete "+key)
+    wake_cloud_deletes()
+  }
+  let ledger = fn() {
+    let t = worker.targets(false)[0]
+    let fence = live_ok(catalog_s3(station_replica::S3Fence::new(worker.client_of(t),"ws",CA_ORIGIN,ca_nonce)))
+    let tags : Array[String] = []
+    let _ = live_ok(catalog_s3(fence.read(None,fn(events) {
+      for event in events { tags.push(event.session_tag) }
+      Ok(())
+    })))
+    tags
+  }
+  let fence = live_ok(local_fence(worker.targets(false)[0],"ws",CA_ORIGIN))
+  let a = live_ok(catalog_s3(fence.session_tag("first",11L)))
+  let b = live_ok(catalog_s3(fence.session_tag("second",11L)))
+  debug_assert(DELETE_WAKE.try_recv().is_err(),"no earlier wake")
+  remove("first")
+  debug_assert(DELETE_WAKE.try_recv() is Ok(Some(true)),"first wake")
+  let first = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))[0]
+  let stalled = CloudArchive::new(CloudArchiveConfig::{..worker.cfg,
+    send:fn(method,url,_,_) {
+      debug_assert(method == "GET" && url.ends_with("/fence.enc"),"first request held at the fence")
+      remove("second")
+      debug_assert(DELETE_WAKE.try_recv() is Ok(Some(true)),"second wake")
+      let _ = live_ok(drain_cloud_deletes(rig.root,worker,1000L))
+      let pending = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))
+      debug_assert(pending.length() == 1 && pending[0].id == first.id && pending[0].attempts == 0,"only the first request is still in flight")
+      debug_assert(ledger() == [b],"only the second deletion reached the fence")
+      Err("offline")
+    },
+  })
+  debug_assert(live_ok(drain_cloud_deletes(rig.root,stalled,1000L)) == 1000L,"failed request has a retry")
+  let failed = live_ok(catalog_sql(station_store::cloud_delete_queue_list(rig.db)))
+  debug_assert(failed.length() == 1 && failed[0].id == first.id && failed[0].attempts == 1 && failed[0].last_error != "","failed deletion stays queued")
+  host_runtime::cancel(stop)
+  debug_assert(live_ok(drain_cloud_deletes(rig.root,worker,1000L)) == 1000L,"cancelled pass cannot finish")
+  rig.db.close()
+  let db = live_ok(catalog_sql(sql_db::Db::attach(store.path,5000)))
+  let saved = live_ok(catalog_sql(station_store::cloud_delete_queue_list(db)))
+  debug_assert(saved.length() == 1 && saved[0].id == first.id && saved[0].last_error == "Archive cancelled","handover keeps the same row")
+  debug_assert(live_ok(drain_cloud_deletes(rig.root,rig.cloud(),1000L)) == -1L,"new worker drained the queue")
+  debug_assert(live_ok(catalog_sql(station_store::cloud_delete_queue_list(db))).length() == 0,"empty after restart")
+  debug_assert(ledger() == [a,b],"both deletions committed once")
+  db.close()
+  ca_cleanup(rig.root)
+}

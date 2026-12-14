@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { applyKeyed } from "../../../client/core-ts/src/collections.ts";
 import { formerAccountCases } from "./former-account-cases.mjs";
 
-export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle, untilFile, WS, STATION_ID, BUILD }) {
+export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle, viewOf, untilFile, WS, STATION_ID, BUILD }) {
   test("offline restart shows the kept workspace list and station roster", { timeout: 30_000 }, async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pion-offline-workspaces-"));
     const cloud = await new Loopback().listen();
@@ -26,12 +26,11 @@ export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle
       return core;
     };
     const first = await start();
+    first.send({ id: 4, subscribe: { topic: "workspaces" } });
+    await first.waitFor(m => m.id === 4 && Array.isArray(viewOf(first, 4)) && viewOf(first, 4).find(group => group.account?.sub === "u-live")?.loaded === true);
     await settle(first, cloud);
     const synced = await first.call(1, "cloud.sync", { workspace: WS });
     assert.equal(synced.ok?.stations, 1, JSON.stringify(synced));
-    first.send({ id: 4, subscribe: { topic: "workspaces" } });
-    const online = (await first.waitFor(m => m.id === 4 && m.value)).value;
-    assert.equal(online.find(group => group.account.sub === "u-live")?.loaded, true);
     first.proc.stdin.end();
     await first.exited;
     cloud.cloudDown = true;
@@ -104,7 +103,11 @@ export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle
       return core;
     };
     const first = await start();
-    await untilFile(keysPath, text => JSON.parse(text).box === box, first);
+    // At startup, the core writes the box and signer separately, in either order.
+    await untilFile(keysPath, text => {
+      const keys = JSON.parse(text);
+      return keys.box === box && keys.signer === null;
+    }, first);
     first.proc.stdin.end();
     await first.exited;
     assert.deepEqual(JSON.parse(fs.readFileSync(keysPath, "utf8")), { extraField: true, box, signer: null });
@@ -125,6 +128,8 @@ export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle
     const core = new Core(dir,cloud.origin);
     t.after(async () => { await core.stop(); await cloud.close(); fs.rmSync(dir,{recursive:true,force:true}); });
     assert.ok((await core.waitFor(m => m.auth || m.fatal)).auth);
+    core.send({ id: 4, subscribe: { topic: "workspaces" } });
+    await core.waitFor(m => m.id === 4 && Array.isArray(viewOf(core, 4)) && viewOf(core, 4).find(group => group.account?.sub === "u-live")?.loaded === true);
     await settle(core, cloud);
     assert.equal((await core.call(1, "cloud.sync")).ok?.email, "lin@example.com");
     const name = encodeURIComponent("credential/u-live/" + WS);
@@ -151,6 +156,7 @@ export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle
       await core.call(9, "client.device", { app: "desktop", build: BUILD });
       assert.equal((await core.call(1, "station.connect", { station: STATION_ID })).ok?.connecting, true);
       await station.heard(e => e.path === "/events");
+      station.threadPage = { last: 0, entries: [] };
       const seqs = last => Array.from({ length: last }, (_, i) => i + 1);
       core.send({ id: 10, subscribe: { topic: "chat", station: STATION_ID, thread: 1 } });
       const initial = await core.waitFor(m => m.id === 10 && m.value, "open chat");
@@ -203,10 +209,7 @@ export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle
       await station.heard(e => e.path === "/events");
       let callId = 100;
       const seqs = (lo, hi) => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
-      const commit = async (ns, held) => {
-        state.step = "commit " + ns[0] + " through " + ns.at(-1);
-        station.threadPage = { last: 400, entries: ns.map(n => ({ thread: 1, n, kind: "message", text: "Line " + n })) };
-        station.pushSse("chat-changed", { thread: 1 }, "abc." + held);
+      const waitHeld = async (held) => {
         // Wait until the core itself sees this batch in SQLite before replacing the station reply.
         for (;;) {
           const reply = await core.call(callId++, "chat.find", { ...target, query: "" });
@@ -214,7 +217,15 @@ export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle
           if (reply.ok.held === held) break;
         }
       };
-      await commit(seqs(50, 110), 61);
+      const commit = async (ns, held) => {
+        state.step = "commit " + ns[0] + " through " + ns.at(-1);
+        station.threadPage = { last: 400, entries: ns.map(n => ({ thread: 1, n, kind: "message", text: "Line " + n })) };
+        station.pushSse("chat-changed", { thread: 1 }, "abc." + held);
+        await waitHeld(held);
+      };
+      state.step = "commit 50 through 110";
+      station.pushSse("thread", { id: 1, entries: seqs(50, 110).map(n => ({ thread: 1, n, kind: "message", text: "Line " + n })) }, "abc.61");
+      await waitHeld(61);
       assert.equal((await core.call(3, "chat.place", { ...target, seq: 100, offset: 2 })).ok, null);
       const subscribe = id => core.send({ id, subscribe: { topic: "chat", ...target } });
       subscribe(10);
@@ -226,16 +237,93 @@ export function registerRestartTests({ Loopback, Core, signedIn, onAbort, settle
       check(opening.value, 110);
       await commit(seqs(112, 149), 99);
       await commit([111], 100);
-      // A round trip lets the runtime drain the commit before we inspect the active subscription.
-      await core.call(callId++, "prefs.get");
-      const active = core.messages.slice(core.messages.indexOf(opening) + 1).filter(m => m.id === 10)
-        .reduce((value, frame) => frame.value ?? applyKeyed(value, frame.delta), opening.value);
+      // Wait for the active subscription itself to receive the gap-closing update (since #11600,
+      // an unrelated call runs only its own work and does not drain a wake's queued refreshes).
+      let active = opening.value;
+      let cursor = core.messages.indexOf(opening) + 1;
+      while (active.messages.at(-1)?.seq !== 149) {
+        const frame = await core.waitFor(m => m.id === 10 && core.messages.indexOf(m) >= cursor, "active subscription fills gap");
+        cursor = core.messages.indexOf(frame) + 1;
+        active = frame.value ?? applyKeyed(active, frame.delta);
+      }
       check(active, 149);
       subscribe(11);
       check((await core.waitFor(m => m.id === 11 && m.value)).value, 149);
     } finally {
       state.ended = true;
       await core.stop();
+      await station.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("live contract: chat.around resolves a quoted time in one entries request", { timeout: 60_000 }, async t => {
+    const station = await new Loopback().listen();
+    station.cloudDown = true;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pion-live-around-"));
+    signedIn(dir, station);
+    let core = new Core(dir, "");
+    const state = { step: "seed the latest page" };
+    try {
+      await core.waitFor(m => m.id === 0 && m.auth);
+      core.proc.stdin.end();
+      await core.exited;
+      const file = path.join(dir, "databases", "account-u-live.db");
+      const target = { station: WS + "/" + STATION_ID, thread: 1 };
+      const ts = "001.0200 +&/#?%中";
+      const page = (lo, hi) => Array.from({ length: hi - lo + 1 }, (_, i) => {
+        const n = lo + i;
+        return { thread: 1, n, kind: "message", ts: n === 27 ? ts : "t" + n, text: "Line " + n };
+      });
+      const tail = page(151, 200);
+      const db = new DatabaseSync(file);
+      try {
+        db.prepare("INSERT INTO workspace(id,json) VALUES (?,?)").run(WS, JSON.stringify({ id: WS, stations: [{ id: STATION_ID }] }));
+        db.prepare("INSERT INTO thread(station,id,listed,last,json) VALUES (?,1,1,200,?)")
+          .run(target.station, JSON.stringify({ id: 1, last: 200 }));
+        const put = db.prepare("INSERT INTO entry(station,thread,n,json) VALUES (?,1,?,?)");
+        for (const row of tail) put.run(target.station, row.n, JSON.stringify(row));
+      } finally { db.close(); }
+
+      core = new Core(dir, station.origin);
+      onAbort(t, core, station, state);
+      await core.waitFor(m => m.id === 0 && m.auth);
+      await core.call(1, "client.device", { app: "desktop", build: BUILD });
+      assert.equal((await core.call(2, "station.connect", { station: STATION_ID })).ok?.station, target.station);
+      await station.heard(e => e.path === "/events");
+      // Subscribe only after the jump so opening the chat cannot fetch the first gap.
+      const entries = e => e.path === "/threads/1/entries";
+      assert.equal(station.seen.filter(entries).length, 0);
+      station.threadPage = { seq: 27, last: 200, entries: page(1, 76) };
+      state.step = "resolve the quoted time";
+      core.send({ id: 3, call: "chat.around", params: { ...target, ts } });
+      const first = await station.heard(entries);
+      assert.equal(first.method, "GET");
+      assert.deepEqual([...first.url.searchParams], [["from", "101"], ["to", "150"], ["aroundTs", ts]]);
+      assert.equal(first.url.search, "?from=101&to=150&aroundTs=" + encodeURIComponent(ts));
+      assert.deepEqual((await core.reply(3)).ok, { seq: 27 });
+
+      state.step = "read the committed window";
+      core.send({ id: 10, subscribe: { topic: "chat", ...target } });
+      const { value } = await core.waitFor(m => m.id === 10 && m.value);
+      assert.deepEqual([value.firstEntry, value.lastEntry], [1, 76]);
+      assert.deepEqual(value.messages.map(m => m.seq), station.threadPage.entries.map(row => row.n));
+      assert.equal(station.seen.filter(entries).length, 1);
+
+      // The shell holds the account database exclusively until the core exits.
+      state.step = "close the core before reading the stored entries";
+      core.proc.stdin.end();
+      await core.exited;
+      assert.equal(core.proc.exitCode, 0);
+      const saved = new DatabaseSync(file, { readOnly: true });
+      try {
+        const held = saved.prepare("SELECT n,json FROM entry WHERE station=? AND thread=1 ORDER BY n").all(target.station);
+        assert.deepEqual(held.map(row => [row.n, JSON.parse(row.json)]), [...station.threadPage.entries, ...tail].map(row => [row.n, row]));
+      } finally { saved.close(); }
+      assert.equal(station.seen.filter(entries).length, 1);
+    } finally {
+      state.ended = true;
+      if (core.proc.exitCode === null && core.proc.signalCode === null) await core.stop();
       await station.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }

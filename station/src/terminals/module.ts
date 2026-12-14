@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { Effect, Layer } from "effect";
 import { TERMINAL_RUNNER, isTerminalRunner, liveRunners, listeningSoon, startRunner } from "../agents/runner.ts";
 import { readOnly } from "../mesh/credential.ts";
-import { error, json } from "../api/request.ts";
+import { codedError, error, json } from "../api/request.ts";
 import type { Request } from "../api/request.ts";
 import { STATION_INTERNAL } from "../ops/agent-env.ts";
 import { log } from "../ops/log.ts";
@@ -70,6 +70,8 @@ export const TerminalsLive = Layer.effectDiscard(
         await mkdir(metaDir, { recursive: true, mode: 0o700 });
         await writeFile(metaFile(id), JSON.stringify(meta), { mode: 0o600 });
         const { program, args } = shell();
+        // (always wanted: an opening has no way to be called off, and its meta is written first, so a station stopping
+        // meanwhile leaves the runner to the next one, which takes it up)
         const info = await startRunner(data, id, program, args, shellEnv(), o.cwd, { cols: o.cols, rows: o.rows });
         return new TerminalLink(runnerWire(info));
       },
@@ -103,9 +105,9 @@ export const TerminalsLive = Layer.effectDiscard(
           try {
             id = decodeURIComponent(raw!);
           } catch {
-            return error(404, "no such terminal");
+            return codedError(404, "no such terminal", "station.refused.terminal.gone");
           }
-          return kept.end(id, r.viewer.name || r.viewer.email, r.viewer.workspace) ? json(200, "{}") : error(404, "no such terminal");
+          return kept.end(id, r.viewer.name || r.viewer.email, r.viewer.workspace) ? json(200, "{}") : codedError(404, "no such terminal", "station.refused.terminal.gone");
         },
       },
     ]);

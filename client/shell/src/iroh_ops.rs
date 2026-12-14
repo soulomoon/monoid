@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use iroh::endpoint::{Connection, QuicTransportConfig, presets::Minimal};
+use iroh::endpoint::{Connection, QuicTransportConfig};
+#[cfg(test)]
+use iroh::endpoint::presets::Minimal;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, Watcher};
 use serde_json::{Value, json};
 
@@ -53,6 +55,8 @@ pub(crate) struct Kept {
     pub(crate) held: Mutex<(u32, Vec<iroh::endpoint::Incoming>)>,
     /// Relay URLs permitted in DHT/mDNS address lookup responses for `lookup: true` client endpoints.
     pub(crate) lookup_relays: Option<Arc<RwLock<BTreeSet<RelayUrl>>>>,
+    /// Whether relays configured on this endpoint enable QUIC address discovery (`true` for stations, `false` for `lookup: true` clients).
+    pub(crate) qad: bool,
     /// Closed (`iroh.close`, set as its close starts): no accepting, keeper, connection or other operation is started
     /// on it any more.
     pub(crate) closed: AtomicBool,
@@ -456,12 +460,28 @@ fn mark_with_dscp(dscp: Option<&Value>) -> Result<(), String> {
     Ok(())
 }
 
-/// A relay's config as still.fail inserts it: its forwarding entrances and, when there is one, the endpoint's relay token.
-pub(crate) fn relay_config(url: &RelayUrl, entries: impl IntoIterator<Item = RelayUrl>, token: Option<&str>) -> iroh::RelayConfig {
-    let config = iroh::RelayConfig::from(url.clone()).with_entries(entries);
+/// A relay's config as still.fail inserts it: its forwarding entrances, QAD setting, and, when there is one, the endpoint's relay token.
+pub(crate) fn relay_config(url: &RelayUrl, entries: impl IntoIterator<Item = RelayUrl>, token: Option<&str>, qad: bool) -> iroh::RelayConfig {
+    let base = if qad {
+        iroh::RelayConfig::from(url.clone())
+    } else {
+        iroh::RelayConfig::new(url.clone(), None)
+    };
+    let config = base.with_entries(entries);
     match token {
         Some(token) => config.with_auth_token(token),
         None => config,
+    }
+}
+
+/// A default public relay's config, stripping QAD on `lookup: true` client endpoints (`qad == false`).
+pub(crate) fn public_relay_config(config: Arc<iroh::RelayConfig>, qad: bool) -> Arc<iroh::RelayConfig> {
+    if qad {
+        config
+    } else {
+        let mut stripped = (*config).clone();
+        stripped.quic = None;
+        Arc::new(stripped)
     }
 }
 
@@ -661,17 +681,7 @@ impl Inner {
             _ => return,
         };
         handles.insert(id, gone);
-        Self::release_streams(&mut handles, id);
-    }
-
-    /// Lets go of the streams of connection `id`, each reset for whoever still reads or writes it.
-    fn release_streams(handles: &mut HashMap<u64, Handle>, id: u64) {
-        let streams: Vec<u64> = handles.iter().filter_map(|(k, h)| matches!(h, Handle::IStream(halves) if halves.conn == id).then_some(*k)).collect();
-        for k in streams {
-            if let Some(Handle::IStream(halves)) = handles.remove(&k) {
-                halves.reset.send_replace(Some(0));
-            }
-        }
+        handles.release_streams(id);
     }
 
     async fn bind(self: &Arc<Self>, a: &Value, key: Vec<u8>) -> Done {
@@ -686,6 +696,7 @@ impl Inner {
             .transpose()?;
         let allow_public = a.get("allowPublicRelays").and_then(Value::as_bool).unwrap_or(false);
         let lookup = a.get("lookup").and_then(Value::as_bool).unwrap_or(false);
+        let qad = !lookup;
         let lookup_active = lookup && !relays.is_empty();
         let allowlist = build_relay_allowlist(explicit_allowlist, lookup, allow_public, &relays, &entries);
         let lookup_relays = if lookup_active {
@@ -695,12 +706,12 @@ impl Inner {
         };
         let relay_token = token_of(a, "relayToken");
         let relay_map = iroh::RelayMap::from_iter(relays.iter().map(|relay| {
-            relay_config(relay, entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()), relay_token.as_deref())
+            relay_config(relay, entries.iter().filter(|(_, target)| target == relay).map(|(entry, _)| entry.clone()), relay_token.as_deref(), qad)
         }));
         let alpns: Vec<Vec<u8>> = a.get("alpns").and_then(Value::as_array).into_iter().flatten().map(|x| hex::decode(x.as_str().unwrap_or_default()).map_err(err)).collect::<Result<_, _>>()?;
         mark_with_dscp(a.get("dscp"))?;
         let bind_addr = a.get("bindAddr").and_then(Value::as_str).map(|addr| addr.parse::<std::net::SocketAddr>().map_err(err)).transpose()?;
-        let kept = Arc::new(Kept { homes: Mutex::new(relays.clone()), bound: relays.clone(), entries: tokio::sync::Mutex::new(entries.clone()), relay_token: Mutex::new(relay_token.clone()), lookup_relays: lookup_relays.clone(), ..Kept::default() });
+        let kept = Arc::new(Kept { homes: Mutex::new(relays.clone()), bound: relays.clone(), entries: tokio::sync::Mutex::new(entries.clone()), relay_token: Mutex::new(relay_token.clone()), lookup_relays: lookup_relays.clone(), qad, ..Kept::default() });
         // (its mesh scopes' endpoints carry it too, handed on to their own keys)
         kept.mesh.set_relay_token(&key, relay_token.clone()).await;
         let congestion = a.get("congestion").and_then(Value::as_str).unwrap_or("bbr");
@@ -711,7 +722,7 @@ impl Inner {
             let key = key.clone();
             let key_again = key.clone();
             let lookup_relays = lookup_relays.clone();
-            let mut builder = Endpoint::builder(Minimal)
+            let mut builder = mesh_transport::pq_endpoint_builder()
                 .add_custom_transport(kept.mesh.hub.clone())
                 .path_selector(Arc::new(mesh_transport::selection::Selector::new(kept.mesh.hub.clone())))
                 .secret_key(key)
@@ -1017,12 +1028,12 @@ impl Inner {
                         None => return Err(format!("no handle {id}")),
                         Some(Handle::Conn(_)) => {
                             let Some(Handle::Conn(conn)) = handles.remove(&id) else { unreachable!() };
-                            Self::release_streams(&mut handles, id);
+                            handles.release_streams(id);
                             conn
                         }
                         Some(Handle::Gone { .. }) => {
                             handles.remove(&id);
-                            Self::release_streams(&mut handles, id);
+                            handles.release_streams(id);
                             return Ok(Answer::json(json!({})));
                         }
                         Some(_) => return Err("not a connection".into()),
@@ -1104,7 +1115,7 @@ impl Inner {
                                 }
                                 kept_token.clone()
                             };
-                            let config = relay_config(&url, matching, token.as_deref());
+                            let config = relay_config(&url, matching, token.as_deref(), kept.qad);
                             endpoint.insert_relay(url.clone(), Arc::new(config)).await;
                             token
                         };
@@ -1132,7 +1143,7 @@ impl Inner {
                         let on = a.get("on").and_then(Value::as_bool).unwrap_or(false);
                         for config in iroh::defaults::prod::default_relay_map().relays::<Vec<_>>() {
                             if on {
-                                endpoint.insert_relay(config.url.clone(), config.clone()).await;
+                                endpoint.insert_relay(config.url.clone(), public_relay_config(config, kept.qad)).await;
                             } else {
                                 endpoint.remove_relay(&config.url).await;
                             }
@@ -1629,5 +1640,85 @@ mod tests {
             .await
             .unwrap();
         ep.close().await;
+    }
+
+    #[tokio::test]
+    async fn pq_iroh_endpoints_connect_to_pq_and_classical_peers() {
+        const ALPN: &[u8] = b"stillfail/pq-kex-test/1";
+        let local: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let pq_server = mesh_transport::pq_endpoint_builder()
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr(local)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let pq_client = mesh_transport::pq_endpoint_builder()
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr(local)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+
+        let server_addr = pq_server.addr();
+        let accept = tokio::spawn({
+            let s = pq_server.clone();
+            async move {
+                let conn = s.accept().await.unwrap().accept().unwrap().await.unwrap();
+                let mut recv = conn.accept_uni().await.unwrap();
+                let data = recv.read_to_end(64).await.unwrap();
+                assert_eq!(data, b"pq-ok");
+                conn
+            }
+        });
+        let client_conn = pq_client.connect(server_addr, ALPN).await.unwrap();
+        let mut send = client_conn.open_uni().await.unwrap();
+        send.write_all(b"pq-ok").await.unwrap();
+        send.finish().unwrap();
+        let server_conn = accept.await.unwrap();
+        client_conn.close(0u32.into(), b"done");
+        server_conn.close(0u32.into(), b"done");
+
+        // Backwards compatibility: PQ client connecting to a classical-only legacy server ([X25519, SECP256R1, SECP384R1]).
+        let mut legacy_provider = rustls::crypto::aws_lc_rs::default_provider();
+        legacy_provider.kx_groups = vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+            rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+        ];
+        let legacy_server = Endpoint::builder(iroh::endpoint::presets::Empty)
+            .crypto_provider(Arc::new(legacy_provider))
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .bind_addr(local)
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let legacy_addr = legacy_server.addr();
+        let legacy_accept = tokio::spawn({
+            let s = legacy_server.clone();
+            async move {
+                let conn = s.accept().await.unwrap().accept().unwrap().await.unwrap();
+                let mut recv = conn.accept_uni().await.unwrap();
+                let data = recv.read_to_end(64).await.unwrap();
+                assert_eq!(data, b"fallback-ok");
+                conn
+            }
+        });
+        let fallback_conn = pq_client.connect(legacy_addr, ALPN).await.unwrap();
+        let mut send = fallback_conn.open_uni().await.unwrap();
+        send.write_all(b"fallback-ok").await.unwrap();
+        send.finish().unwrap();
+        let legacy_conn = legacy_accept.await.unwrap();
+        fallback_conn.close(0u32.into(), b"done");
+        legacy_conn.close(0u32.into(), b"done");
+
+        pq_client.close().await;
+        pq_server.close().await;
+        legacy_server.close().await;
     }
 }

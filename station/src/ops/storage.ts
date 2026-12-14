@@ -26,6 +26,7 @@ import { Fibers, wall } from "./fibers.ts";
 import { clean, inside, within } from "./paths.ts";
 import { walkBounded, yieldLoop } from "./walk.ts";
 import { log } from "./log.ts";
+import { AGY_DB_SUFFIXES, AGY_ID, agyCli, agyKept, agyLastWritten, agyLetGo, withAgyLock } from "../agents/agy-kept.ts";
 import {
   BRANCH_MIN_AGE_MS,
   MAX_REPO_DISCOVERY_DEPTH,
@@ -39,8 +40,11 @@ import {
   REPO_GIT_TIMEOUT_MS,
   SHARED_REPO_CLONE_CONFIG_ARGS,
   STALE_BRANCH_MS,
+  REPACK_MEMORY_ARGS,
+  REPO_GC_FAILURES_TOLD,
   type DiscoveredClone,
   type RepoBranchCleanupSummary,
+  type RepoGcFailure,
   type RepoGitRun,
   isProcessFile,
   keepAllSharedClonePacks,
@@ -96,12 +100,15 @@ export {
   type FlockAttempt,
   type NoGainState,
   type RepoBranchCleanupSummary,
+  type RepoGcFailure,
   type RepoGitRun,
   type TryFlockFn,
   cleanDedicatedCaches,
   isProcessFile,
   keepAllSharedClonePacks,
   keepSharedClonePacks,
+  REPACK_MEMORY_ARGS,
+  REPO_GC_FAILURES_TOLD,
   listSharedClones,
   pruneAllRepoBranches,
   pruneExpiredRepoBundles,
@@ -134,7 +141,7 @@ export type StorageEntry = {
 export const STATION_LOG_CAP = 64 * MiB;
 /// What the installer of an update says (run/update.log).
 export const UPDATE_LOG_CAP = 16 * MiB;
-/// A job's log, while it runs and after (jobs/jobs.ts `capLogs`).
+/// A job's log, while it runs and after (jobs/jobs.ts `capLog`).
 export const JOB_LOG_CAP = 64 * MiB;
 /// The database's log (the WAL) past which it is written into the database waiting for the readers (`walCheckpoint`).
 export const WAL_CAP = 128 * MiB;
@@ -158,6 +165,9 @@ export const ORPHAN_WALK_MAX_MS = 10_000;
 /// An orphaned Claude or Codex UUID transcript under `<data>` unreferenced by any session row (including archived)
 /// older than 7 days may be reclaimed when disk is below `diskLow`.
 export const ORPHAN_TRANSCRIPT_MS = 7 * DAY;
+/// How long nothing of an Antigravity conversation no session names was written before it is an orphan: a text-only run
+/// lasts minutes, and a chat's first runtime session is named as it opens.
+export const AGY_ORPHAN_MS = DAY;
 /// Minimum interval between full low-disk reclamation passes (30 minutes).
 export const RELIEVE_FULL_EVERY_MS = 30 * 60_000;
 export const ORPHAN_TRANSCRIPT_MAX_PER_ROUND = 64;
@@ -177,9 +187,11 @@ export const STORAGE_MANIFEST: readonly StorageEntry[] = [
   { name: "stillfail.log.1", class: "bounded-ephemeral", what: "the station's log before its last cut", maxBytes: STATION_LOG_CAP, reclaim: "Upkeep rotateInPlace" },
   { name: "stillfail.log.1.tmp", class: "bounded-ephemeral", what: "a cut of the log being written", maxBytes: STATION_LOG_CAP, reclaim: "Upkeep rotateInPlace" },
   { name: "config.json", class: "authoritative", what: "the station's settings" },
+  { name: "bootstrap.json", class: "authoritative", what: "one-shot local station bootstrap state (updates/bootstrap.ts)" },
   { name: "config.json.bak-*", class: "bounded-ephemeral", what: "settings as they were before a change", reclaim: `Upkeep: the newest ${CONFIG_BACKUPS_KEPT} kept` },
   { name: "presence.json", class: "bounded-ephemeral", what: "whether the station is online (older stations)", maxBytes: MiB },
   { name: "model-catalog.json", class: "bounded-ephemeral", what: "the models' catalog as last read", maxBytes: 16 * MiB },
+  { name: "mcp-catalog.json", class: "bounded-ephemeral", what: "cached local and peer-shared managed MCP tool catalogs (tools/managed-mcp.ts)", maxBytes: 16 * MiB, reclaim: "rewritten in place by ManagedMcp" },
   { name: "repo-index.json", class: "bounded-ephemeral", what: "the repositories found on the machine", maxBytes: 64 * MiB },
   { name: UPKEEP_STATE_FILE, class: "bounded-ephemeral", what: "persistent timestamps and idle-rebuildable memo for periodic upkeep", maxBytes: MiB, reclaim: "Upkeep / Hub: rewritten in place, idleMeasured capped at 4096" },
   { name: "remote-connects.json", class: "authoritative", what: "connects of other stations (connects/keys.ts)" },
@@ -192,6 +204,8 @@ export const STORAGE_MANIFEST: readonly StorageEntry[] = [
   { name: "feishu-registrations.json", class: "authoritative", what: "Feishu's registrations" },
   { name: "group-threads.json", class: "authoritative", what: "what the group connects heard of their IM servers" },
   { name: "weixin-state.json", class: "authoritative", what: "WeChat connects' sync cursors and context tokens" },
+  { name: "telegram-state.json", class: "authoritative", what: "Telegram connects' update offsets and pairing codes" },
+  { name: "telegram-names.json", class: "authoritative", what: "what Telegram calls people and chats" },
   { name: "weixin-registrations.json", class: "authoritative", what: "WeChat's QR registrations" },
   { name: "windows.json", class: "authoritative", what: "Windows' install settings" },
   { name: "uninstalled", class: "authoritative", what: "taken away here, its data kept (stillfail uninstall, the app's 卸载本机 Station; an install removes it)" },
@@ -214,10 +228,12 @@ export const STORAGE_MANIFEST: readonly StorageEntry[] = [
   { name: "transcripts", class: "authoritative", what: "the agents' transcripts", reclaim: "sessions/lifecycle.ts deleteSession (exclusive), ops/storage.ts relieveOrphanTranscripts (low disk only)" },
   { name: "transcripts-segmented", class: "authoritative", what: "transcripts put away in segments (sessions/cold.ts)" },
   { name: "sessions", class: "session-bound", what: "each chat's workspace", reclaim: "sessions/lifecycle.ts expireArchived, packUnfinishedArchived, cleanIdleRebuildable, relieveIdleRebuildable, relieveArchived; Upkeep pruneOrphanRooms" },
+  { name: "session-uploads", class: "session-bound", what: "attachments for sessions whose workspace lies outside <data>/sessions", reclaim: "sessions/lifecycle.ts deleteSession" },
   { name: "archive", class: "authoritative", what: "chats put away (store/archive.ts)" },
   { name: "uploads", class: "authoritative", what: "files sent in chats" },
   { name: "board-files", class: "authoritative", what: "the files of people's drafts of 待派发 (sessions/board-drafts.ts; those of a draft started or deleted, .gone, a day more, held by Upkeep)", maxAgeMs: BOARD_FILES_GONE_MS, reclaim: "Upkeep goneBoardFiles" },
-  { name: "homes", class: "authoritative", what: "the runtimes' homes (accounts' sign-ins, their settings)", reclaim: "sessions/lifecycle.ts deleteSession (exclusive transcripts), ops/storage.ts relieveOrphanTranscripts (low disk only)" },
+  // (what an Antigravity CLI keeps of a conversation in one goes with its session: agents/agy-kept.ts)
+  { name: "homes", class: "authoritative", what: "the runtimes' homes (accounts' sign-ins, their settings; the Antigravity CLI's conversations, each its session's)", reclaim: "sessions/lifecycle.ts deleteSession (exclusive transcripts, an Antigravity conversation whole), sessions/cold.ts dropLeftAgy (an Antigravity conversation a session went on from), replica/cloud-archive.ts dropDerivedCaches (what Antigravity makes again of an archived one), agents/agy.ts agyBringIn (a copy brought into another home), ops/storage.ts relieveAgyOrphans (an Antigravity conversation no session names, each round of archive upkeep), ops/storage.ts relieveOrphanTranscripts (low disk only)" },
   { name: "colab", class: "bounded-ephemeral", what: "the Colab sandboxes' CLI venv, synced CLI homes, SSH key and VM records (agents/sandbox.ts colabPool; no authoritative credentials)", reclaim: "agents/sandbox.ts reapColab" },
   { name: "repos", class: "session-bound", what: "the repositories' shared clones", reclaim: "Upkeep pruneAllRepoBranches (daily), sessions/lifecycle.ts relieveRepos (low disk only)" },
   { name: "repo-bundles", class: "bounded-ephemeral", what: "git bundles of stale unpushed branches pruned from shared clones", maxAgeMs: REPO_BUNDLE_MS, reclaim: "Upkeep pruneExpiredRepoBundles" },
@@ -239,10 +255,11 @@ export const STORAGE_MANIFEST: readonly StorageEntry[] = [
   { name: "Trash", class: "authoritative", what: "files the drive put in the trash" },
   // Process state and logs.
   { name: "run", class: "bounded-ephemeral", what: "what runs (runners, pids, sockets, the update's log, macOS Kiro per-profile HOME symlink shims under run/kiro-home, ephemeral Copilot model-discovery homes under run/copilot-models-*)", reclaim: "Upkeep: runner sweep, update.log cut, stale run/copilot-models-* removeStale; accounts/index.ts deleteProfile removes run/kiro-home/<hash>" },
-  { name: "jobs", class: "bounded-ephemeral", what: "jobs' logs and exit files", maxAgeMs: 14 * DAY, reclaim: "jobs/jobs.ts capLogs, collect" },
+  { name: "jobs", class: "bounded-ephemeral", what: "jobs' logs and exit files", maxAgeMs: 14 * DAY, reclaim: "jobs/jobs.ts capLog, collect" },
   { name: "remote", class: "session-bound", what: "other stations' tasks here and tasks started from here", reclaim: "jobs/remote.ts sweep, relieve, budget, expire" },
   { name: "thumbs", class: "bounded-ephemeral", what: "thumbnails of images", maxBytes: THUMBS_CAP, reclaim: "Upkeep capByAge" },
   { name: "transcript-marks", class: "bounded-ephemeral", what: "where transcripts' entries are (read/transcripts.ts)", reclaim: "Upkeep orphanMarks" },
+  { name: ".retiring", class: "bounded-ephemeral", what: "session directories atomically renamed aside when cascade delete exceeds its inline cleanup budget", reclaim: "sessions/lifecycle.ts runBatchFsCleanup, ops/storage.ts cleanRetiring" },
 ];
 
 /// The manifest's entry for a top-level name, if it has one.
@@ -333,6 +350,23 @@ export async function removeStale(dir: string, prefix: string, maxAgeMs: number,
     gone.push(n);
   }
   return gone;
+}
+
+/// Removes leftover entries under `<data>/.retiring/*` from prior cascade deletes (called on startup / upkeep).
+export async function cleanRetiring(dir: string): Promise<string[]> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return [];
+  }
+  const removed: string[] = [];
+  for (const name of names) {
+    const p = join(dir, name);
+    await rm(p, { recursive: true, force: true }).catch(() => undefined);
+    removed.push(name);
+  }
+  return removed;
 }
 
 /// The files of drafts of 待派发 started or deleted (`dir` is board-files: <person>/.gone/<draft>/<file>,
@@ -631,7 +665,8 @@ async function boundedDirAgeAndBytes(dir: string, maxDurationMs: number): Promis
 
 /// Low-disk reclamation of orphaned Claude (`<uuid>.jsonl(.zst)` + companion `<uuid>/`, or standalone `<uuid>/`
 /// with no sibling `.jsonl(.zst)`) and Codex (`-<uuid>.jsonl(.zst)`) transcripts under `<data>` (`<data>/transcripts`
-/// and `<data>/homes/*`), unreferenced by any session row (including archived) and older than `minAgeMs` (7 days).
+/// and `<data>/homes/*`), unreferenced by any session row (including archived) and older than `minAgeMs` (7 days), and
+/// the Antigravity CLI's conversations no session names (`relieveAgyOrphans`).
 /// When `full` is true, reclaims all eligible items across all project/date directories without count or entry caps
 /// and without stopping early when `free() >= low`, bounded only by `ORPHAN_TRANSCRIPT_FULL_MAX_MS` (2 minutes; logs
 /// `log.info` if the budget expires before finishing); non-full keeps `ORPHAN_TRANSCRIPT_MAX_PER_ROUND`,
@@ -835,8 +870,88 @@ export async function relieveOrphanTranscripts(
     }
   }
 
+  // 3. Antigravity conversations no session names (`relieveAgyOrphans`).
+  if (!(await doneNow()) && !hitEntries()) {
+    gone.push(...(await relieveAgyOrphans(data, now, store, { most: limit - gone.length, stop: async () => (await doneNow()) || hitEntries() })));
+  }
+
   if (full && timedOut) {
     log.info("hub", "orphan transcript full scan reached time budget before finishing", { reclaimed: gone.length, budgetMs: maxDurationMs });
+  }
+  return gone;
+}
+
+/// How many Antigravity conversations no session names one round of archive upkeep lets go at most
+/// (`relieveAgyOrphans`, sessions/lifecycle.ts `runArchiveUpkeepIfDue`).
+export const AGY_ORPHANS_PER_ROUND = 64;
+
+/// Antigravity conversations (agents/agy-kept.ts) in every home under `<data>/homes` that no session names, the station
+/// keeps no transcript of (`transcripts/agy/<id>.jsonl[.zst]`) and nothing of which was written for `AGY_ORPHAN_MS`, let
+/// go whole: a text-only run's (a title's, an intent's: agy.ts `#cleanupTextOnly`) whose process ended before it let go,
+/// or what a session deleted while the station's lock of its conversations was held left. Each round of archive upkeep
+/// (`AGY_ORPHANS_PER_ROUND`) and on a low disk (`relieveOrphanTranscripts`); asked again under that lock. At most `most`
+/// let go, stopping before the next once `stop` says so; the paths let go (each conversation's brain), relative to
+/// `<data>`.
+export async function relieveAgyOrphans(
+  data: string,
+  now: number,
+  store: OrphanTranscriptStore,
+  opts: { most?: number; stop?: () => boolean | Promise<boolean> } = {},
+): Promise<string[]> {
+  const most = opts.most ?? AGY_ORPHANS_PER_ROUND;
+  const stop = opts.stop ?? (() => false);
+  const gone: string[] = [];
+  const realData = await realpath(data).catch(() => null);
+  if (realData === null || most <= 0) return gone;
+  const homesDir = join(realData, "homes");
+  const transcripts = join(realData, "transcripts", "agy");
+  const there = (p: string) => lstat(p).then(() => true, () => false);
+  for (const homeName of (await readdir(homesDir).catch(() => [] as string[])).sort()) {
+    if (gone.length >= most || (await stop())) break;
+    if (homeName.startsWith(".")) continue;
+    const home = join(homesDir, homeName);
+    const cli = agyCli(home);
+    const st = await lstat(cli).catch(() => null);
+    const real = st !== null && st.isDirectory() && !st.isSymbolicLink() ? await realpath(cli).catch(() => null) : null;
+    if (real === null || !inside(real, realData)) continue;
+    // (by whatever is left of one: its database or only what SQLite keeps beside it, its annotations, its brain)
+    const ids = new Set<string>();
+    const named = async (dir: string, of: (name: string) => string | null) => {
+      for (const name of await readdir(join(cli, dir)).catch(() => [] as string[])) {
+        const id = of(name);
+        if (id !== null && AGY_ID.test(id)) ids.add(id);
+      }
+    };
+    await named("conversations", (name) => {
+      const suffix = AGY_DB_SUFFIXES.find((s) => name.endsWith(`.db${s}`) && AGY_ID.test(name.slice(0, -`.db${s}`.length)));
+      return suffix === undefined ? null : name.slice(0, -`.db${suffix}`.length);
+    });
+    await named("annotations", (name) => (name.endsWith(".pbtxt") ? name.slice(0, -".pbtxt".length) : null));
+    await named("brain", (name) => name);
+    for (const id of [...ids].sort()) {
+      if (gone.length >= most || (await stop())) break;
+      const kept = agyKept(home, id)!;
+      // (what costs nothing first, so that one a session names is never walked through each round; all of it asked again
+      // under the lock before it goes)
+      const orphan = async () => !store.transcriptReferenced("agy", id, "") && !(await there(join(transcripts, `${id}.jsonl`))) && !(await there(join(transcripts, `${id}.jsonl.zst`)));
+      const old = async () => {
+        const written = await agyLastWritten(kept);
+        return written !== null && now - written >= AGY_ORPHAN_MS;
+      };
+      try {
+        if (!(await orphan())) continue;
+      } catch {
+        return gone;
+      }
+      if (!(await old())) continue;
+      const bytes = await withAgyLock(data, async () => ((await orphan()) && (await old()) ? await agyLetGo(kept, realData) : 0)).catch(() => 0);
+      if (bytes > 0) {
+        const relPath = relative(realData, kept.brain);
+        log.info("hub", "reclaimed orphan transcript", { path: relPath, runtime: "agy", bytes });
+        gone.push(relPath);
+      }
+    }
+    await yieldLoop();
   }
   return gone;
 }
@@ -849,6 +964,8 @@ export type UpkeepParts = {
   runners?: (now: number) => Promise<unknown>;
   /// Jobs' logs held to their cap, and those of jobs long over or gone collected (jobs/jobs.ts).
   jobs?: (now: number) => Promise<unknown>;
+  /// Bounded background TTL pruning of ended ordinary `jobs` rows (`store/job-ttl-prune.ts`).
+  pruneJobs?: (now: number) => number | Promise<number>;
   /// Other stations' tasks: their rooms held to their budget, their records long over removed (jobs/remote.ts).
   remote?: (now: number, disk: { free: number; total: number } | null) => Promise<unknown>;
   /// The database's log written into it waiting for the readers (read/pool.ts `checkpointHard`).
@@ -886,8 +1003,9 @@ export class Upkeep {
   #currentRole: MachineRole = "personal";
   readonly #dailySeedPending = { value: false };
   readonly #pendingDailyRepos = new Set<string>();
-  /// The shared clones whose last gc failed or was stopped (keepAllSharedClonePacks `failed`).
-  readonly #gcFailed = new Set<string>();
+  /// The shared clones whose maintenance keeps failing (keepAllSharedClonePacks `failures`), kept in upkeep-state.json
+  /// so a restart does not run again what failed: loaded with the rest of it.
+  readonly #gcFailures = new Map<string, RepoGcFailure>();
 
   constructor(parts: UpkeepParts) {
     this.#parts = parts;
@@ -900,6 +1018,7 @@ export class Upkeep {
     if (this.#lastRepoBranchesAt === null) this.#lastRepoBranchesAt = saved.lastRepoBranchesAt;
     if (this.#lastOrphanRoomsAt === null) this.#lastOrphanRoomsAt = saved.lastOrphanRoomsAt;
     if (this.#lastExternalCachesAt === null) this.#lastExternalCachesAt = saved.lastExternalCachesAt;
+    for (const [path, failure] of Object.entries(saved.repoGcFailures)) this.#gcFailures.set(path, failure);
     this.#stateLoaded = true;
   }
 
@@ -960,13 +1079,14 @@ export class Upkeep {
   }
 
   async #round(): Promise<void> {
-    const { data, runners, jobs, remote, checkpoint } = this.#parts;
+    const { data, runners, jobs, pruneJobs, remote, checkpoint } = this.#parts;
     const now = this.#time.now();
     await this.#ensureLoaded();
     await this.#step("station log", () => rotateInPlace(join(data, "stillfail.log"), STATION_LOG_CAP));
     await this.#step("update log", () => rotateInPlace(join(data, "run", "update.log"), UPDATE_LOG_CAP));
     if (runners) await this.#step("runners", () => runners(now));
     if (jobs) await this.#step("jobs", () => jobs(now));
+    if (pruneJobs) await this.#step("expired jobs", async () => pruneJobs(now));
     if (remote) {
       const disk = await diskOf(data).catch(() => null);
       await this.#step("remote", () => remote(now, disk));
@@ -978,6 +1098,7 @@ export class Upkeep {
     await this.#step("config backups", () => keepNewest(data, "config.json.bak-", CONFIG_BACKUPS_KEPT));
     await this.#step("transcript marks", () => orphanMarks(join(data, "transcript-marks")));
     await this.#step("board files", () => goneBoardFiles(join(data, "board-files"), BOARD_FILES_GONE_MS, now));
+    await this.#step("retiring", () => cleanRetiring(join(data, ".retiring")));
     await this.#step("repo worktrees", () => pruneRepoWorktrees(data));
     await this.#step("repo bundles", () => pruneExpiredRepoBundles(data, now));
     let stateChanged = false;
@@ -1001,18 +1122,22 @@ export class Upkeep {
       const store = this.#parts.orphans;
       await this.#step("orphan session rooms", () => pruneOrphanRooms(data, now, store));
     }
+    const failuresBefore = JSON.stringify([...this.#gcFailures]);
     await this.#step("repo packs", () =>
       keepAllSharedClonePacks(data, {
         daily,
         dailySeedPending: this.#dailySeedPending,
         dailyPending: this.#pendingDailyRepos,
         now,
-        failed: this.#gcFailed,
+        failures: this.#gcFailures,
         clonesActive: this.#parts.clonesActive,
         git: this.#parts.repoGit,
         cursor: this.#gcCursor,
       }),
     );
+    if (JSON.stringify([...this.#gcFailures]) !== failuresBefore) {
+      await patchUpkeepState(data, { repoGcFailures: Object.fromEntries(this.#gcFailures) });
+    }
     const liveRole = await this.#resolveRole();
     if (liveRole === "dedicated" && (this.#lastExternalCachesAt === null || now - this.#lastExternalCachesAt >= EXTERNAL_CACHES_EVERY_MS)) {
       this.#lastExternalCachesAt = now;

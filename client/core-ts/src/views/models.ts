@@ -48,9 +48,10 @@ export function find(list: J, id: J): J {
 export function runtimes(overview: J): J[] {
   const profiles = profilesOf(overview);
   return RUNTIMES.flatMap((runtime) => {
+    const matching = profiles.filter((p) => runs(p, runtime));
     const models = new Set<string>();
-    for (const p of profiles.filter((p) => runs(p, runtime))) for (const m of arr(get(p, "models"))) if (typeof m === "string") models.add(m);
-    return models.size === 0 ? [] : [{ runtime, models: sortedSet(models) }];
+    for (const p of matching) for (const m of arr(get(p, "models"))) if (typeof m === "string") models.add(m);
+    return models.size === 0 && !(runtime === "acp" && matching.length > 0) ? [] : [{ runtime, models: sortedSet(models) }];
   });
 }
 
@@ -112,16 +113,38 @@ function spellings(key: string, ids: Set<string>): [string, string[]] {
   return [sorted[0], sorted];
 }
 
+/// A profile-level default option for an enabled custom ACP profile whose model catalog is empty.
+function acpDefaultOption(p: J, now: number, includeAccounts: boolean, current: string | null = null): J {
+  const id = str(get(p, "id")) ?? "";
+  return {
+    model: "",
+    acpDefault: true,
+    acpProfile: id,
+    name: present.profileName(p),
+    ids: [],
+    family: null,
+    maker: { id: "acp", name: "ACP" },
+    runtimes: ["acp"],
+    efforts: { acp: [] },
+    contexts: { acp: [] },
+    accounts: { acp: includeAccounts ? profileLines([p], "acp", null, current, now) : [] },
+    spent: null,
+  };
+}
+
 /// The models a session can move to, as a model control offers them.
 export function choices(overview: J, session: J, now: number): J[] {
   const runtime = str(get(session, "runtime")) ?? "";
   const current = str(get(session, "profile"));
   const byKey = new Map<string, { ids: Set<string>; profiles: J[] }>();
+  const acpDefaults: J[] = [];
   for (const p of profilesOf(overview).filter((p) => runs(p, runtime))) {
     const seen = new Set<string>();
+    let hasModel = false;
     for (const m of arr(get(p, "models"))) {
       if (typeof m !== "string") continue;
-      const k = model.key(m);
+      hasModel = true;
+      const k = runtime === "acp" ? m : model.key(m);
       let offered = byKey.get(k);
       if (!offered) {
         offered = { ids: new Set(), profiles: [] };
@@ -133,26 +156,31 @@ export function choices(overview: J, session: J, now: number): J[] {
         offered.profiles.push(p);
       }
     }
+    if (runtime === "acp" && !hasModel) acpDefaults.push(acpDefaultOption(p, now, true, current));
   }
   const keys = sortedSet(new Set(byKey.keys())).sort(model.compareOrder);
-  return keys.map((key) => {
-    const offered = byKey.get(key)!;
-    const [m, ids] = spellings(key, offered.ids);
-    const short = model.shortIfShorter(m);
-    return {
-      model: m,
-      name: model.name(m),
-      ...(short !== null ? { shortName: short } : {}),
-      ids,
-      ...makerFamily(m, madeBy(overview, ids)),
-      runtimes: [runtime],
-      efforts: { [runtime]: commonEfforts(offered.profiles, runtime, m) },
-      contexts: { [runtime]: contextSteps(overview, runtime, ids, offered.profiles) },
-      ...windowOf(overview, ids),
-      ...defaultsOf(overview, ids, [[runtime, offered.profiles]]),
-      accounts: { [runtime]: profileLines(offered.profiles, runtime, m, current, now) },
-    };
-  });
+  return [
+    ...keys.map((key) => {
+      const offered = byKey.get(key)!;
+      const [m, ids] = spellings(key, offered.ids);
+      const isAcp = runtime === "acp";
+      const short = isAcp ? null : model.shortIfShorter(m);
+      return {
+        model: m,
+        name: isAcp ? m : model.name(m),
+        ...(short !== null ? { shortName: short } : {}),
+        ids,
+        ...makerFamily(m, madeBy(overview, ids)),
+        runtimes: [runtime],
+        efforts: { [runtime]: commonEfforts(offered.profiles, runtime, m) },
+        contexts: { [runtime]: contextSteps(overview, runtime, ids, offered.profiles) },
+        ...windowOf(overview, ids),
+        ...defaultsOf(overview, ids, [[runtime, offered.profiles]]),
+        accounts: { [runtime]: profileLines(offered.profiles, runtime, m, current, now) },
+      };
+    }),
+    ...acpDefaults,
+  ];
 }
 
 /// The most context a chat can be kept to under a model's whole window, the most first (a station's sessions/context-cap.ts).
@@ -266,7 +294,7 @@ function profilesRunning(overview: J, runtime: string, m: string | null, current
         : m;
   const profiles = profilesOf(overview)
     .filter((p) => runs(p, runtime))
-    .filter((p) => m === null || arr(get(p, "models")).some((x) => typeof x === "string" && (model.same(x, m) || (base !== null && base !== m && model.same(x, base)))));
+    .filter((p) => m === null || arr(get(p, "models")).some((x) => typeof x === "string" && (runtime === "acp" ? x === m : (model.same(x, m) || (base !== null && base !== m && model.same(x, base))))));
   return profileLines(profiles, runtime, m, current, now);
 }
 
@@ -317,13 +345,16 @@ export function servingIn(overview: J, workspace: string, joined: boolean): J {
 export function models(overview: J, now: number, includeAccounts = true): J[] {
   work.models++;
   const on = new Map<string, { runtimes: Set<string>; backs: (number | null)[]; ids: Set<string>; profiles: Map<string, J[]> }>();
+  const acpDefaults: J[] = [];
   for (const p of profilesOf(overview)) {
     const rts = [...new Set(arr(get(p, "runtimes")).filter((r): r is string => typeof r === "string"))];
     if (rts.length === 0) continue;
     const keys = new Set<string>();
+    let hasModel = false;
     for (const m of arr(get(p, "models"))) {
       if (typeof m !== "string") continue;
-      const k = model.key(m);
+      hasModel = true;
+      const k = rts.length === 1 && rts[0] === "acp" ? `acp\u0000${m}` : model.key(m);
       let entry = on.get(k);
       if (!entry) {
         entry = { runtimes: new Set(), backs: [], ids: new Set(), profiles: new Map() };
@@ -344,6 +375,7 @@ export function models(overview: J, now: number, includeAccounts = true): J[] {
         }
       }
     }
+    if (!hasModel && rts.includes("acp")) acpDefaults.push(acpDefaultOption(p, now, includeAccounts));
   }
   const order = (r: string) => {
     const i = RUNTIMES.indexOf(r);
@@ -405,9 +437,10 @@ export function models(overview: J, now: number, includeAccounts = true): J[] {
       contexts[r] = contextSteps(overview, r, spelled, offered);
       accounts[r] = includeAccounts ? profileLines(offered, r, m, null, now) : [];
     }
-    const short = model.shortIfShorter(m);
-    return { model: m, name: model.name(m), ...(short !== null ? { shortName: short } : {}), ids: spelled, runtimes: rts, ...makerFamily(m, madeBy(overview, spelled)), efforts, contexts, ...windowOf(overview, spelled), ...defaultsOf(overview, spelled, rts.map((r): [string, J[]] => [r, profiles.get(r) ?? []])), accounts, spent: spent !== null ? spentView(spent, now) : null };
-  });
+    const isAcpOnly = rts.length === 1 && rts[0] === "acp";
+    const short = isAcpOnly ? null : model.shortIfShorter(m);
+    return { model: m, name: isAcpOnly ? m : model.name(m), ...(short !== null ? { shortName: short } : {}), ids: spelled, runtimes: rts, ...makerFamily(m, madeBy(overview, spelled)), efforts, contexts, ...windowOf(overview, spelled), ...defaultsOf(overview, spelled, rts.map((r): [string, J[]] => [r, profiles.get(r) ?? []])), accounts, spent: spent !== null ? spentView(spent, now) : null };
+  }).concat(acpDefaults);
 }
 
 /// Used up until a time (or for no one knows how long).
@@ -717,6 +750,7 @@ export function stationModels(overview: J, now: number): readonly J[] {
 /// Whether profile `p` (an enabled one) of another station would be lent to one with copies `ownHere`: its own, not a
 /// copy it borrows itself, and not shared with that one already (its copy on its way, or there and its models with it).
 const lent = (p: J, ownHere: Set<string>): boolean => {
+  if (get(p, "runtime") === "acp") return false;
   const share = get(p, "share");
   return get(share, "role") !== "user" && !(typeof get(share, "id") === "string" && ownHere.has(share.id));
 };

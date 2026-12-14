@@ -10,7 +10,7 @@
 import type { Data } from "./data.ts";
 import { t } from "./i18n.ts";
 import { encode } from "./ops.ts";
-import { REF_MARK } from "./refLinks.ts";
+import { REF_MARK, chatLinkId } from "./refLinks.ts";
 import { ofAddress } from "./workspace.ts";
 import { arr as arrU, get as getU } from "./util.ts";
 import { work } from "./work.ts";
@@ -31,7 +31,7 @@ const MARK_MAX = 120;
 
 /// A chat's title, as a reference shows it: its start, on one line.
 export function title(full: string): string {
-  const plain = full.replace(/[[\]\n]/g, " ");
+  const plain = full.replace(/[[\]\n`\\]/g, " ");
   const words = plain.split(/\s+/).filter((w) => w !== "").join(" ");
   const chars = Array.from(words);
   const shown = chars.length > TITLE ? `${chars.slice(0, TITLE).join("").trimEnd()}…` : words;
@@ -42,10 +42,12 @@ export function title(full: string): string {
 export function link(base: string, station: string, id: string): string {
   const at = station.indexOf("/");
   const under = at >= 0 ? `/w/${station.slice(0, at)}/s/${station.slice(at + 1)}` : "";
-  return `${base.replace(/\/+$/, "")}${under}/chats/${encode(id)}`;
+  return `${base.replace(/\/+$/, "")}${under}/chats/${encode(id).replace(/\)/g, "%29")}`;
 }
 
-function workspaceOf(l: string): string | null {
+function workspaceOf(l: string, origin?: string): string | null {
+  const cid = chatLinkId(l, origin);
+  if (cid !== null) return cid.workspace;
   const parts = l.split("/");
   for (let i = 0; i + 2 < parts.length; i++) if (parts[i] === "w" && parts[i + 2] === "s") return parts[i + 1];
   return null;
@@ -55,16 +57,16 @@ function record(data: Data, key: string): [string, string][] {
   return arr(data.record(TABLE, key)).flatMap((pair) => (Array.isArray(pair) && typeof pair[0] === "string" && typeof pair[1] === "string" ? [[pair[0], pair[1]] as [string, string]] : []));
 }
 
-function links(data: Data, workspace: string): [string, string][] {
-  return [...record(data, KEY).filter(([, l]) => workspaceOf(l) === workspace), ...record(data, `${KEY}:${workspace}`)];
+function links(data: Data, workspace: string, origin?: string): [string, string][] {
+  return [...record(data, KEY).filter(([, l]) => workspaceOf(l, origin) === workspace), ...record(data, `${KEY}:${workspace}`)];
 }
 
 /// Keeps these links (title, link), each with its workspace's (or, `into`, with that workspace's: a chat of another
 /// workspace referred to from one of its chats), the latest, the oldest going past 200.
-export function keep(data: Data, added: Iterable<[string, string]>, into?: string | null): void {
+export function keep(data: Data, added: Iterable<[string, string]>, into?: string | null, origin?: string): void {
   const by = new Map<string, [string, string][]>();
   for (const [ti, l] of added) {
-    const workspace = into ?? workspaceOf(l);
+    const workspace = into ?? workspaceOf(l, origin);
     if (workspace === null || ti === "") continue;
     let all = by.get(workspace);
     if (!all) {
@@ -85,8 +87,8 @@ export function keep(data: Data, added: Iterable<[string, string]>, into?: strin
 export function mark(data: Data, base: string, station: string, id: string, fullTitle: string, into?: string | null): string {
   const ti = title(fullTitle);
   const l = link(base, station, id);
-  keep(data, [[ti, l]]);
-  if (into != null && into !== workspaceOf(l)) keep(data, [[ti, l]], into);
+  keep(data, [[ti, l]], undefined, base);
+  if (into != null && into !== workspaceOf(l, base)) keep(data, [[ti, l]], into, base);
   return `@[${ti}]`;
 }
 
@@ -107,8 +109,8 @@ function linksIndex(all: [string, string][]): (name: string) => string | undefin
 }
 
 /// The chats a text written on `station` refers to by its marks, as links (each once, in order).
-export function marked(data: Data, station: string, text: string): string[] {
-  const find = linksIndex(links(data, ofAddress(station)));
+export function marked(data: Data, station: string, text: string, origin?: string): string[] {
+  const find = linksIndex(links(data, ofAddress(station), origin));
   const out: string[] = [];
   for (const m of text.matchAll(REF_MARK)) {
     const hit = find(m[1]!);
@@ -129,9 +131,9 @@ export function linkedChat(l: string): { station: string; id: string } | null {
 }
 
 /// What is written in a chat on `station`, its marks made links to chats of its workspace.
-export function expand(data: Data, station: string, text: string): string {
+export function expand(data: Data, station: string, text: string, origin?: string): string {
   if (!text.includes("@[")) return text;
-  const find = linksIndex(links(data, ofAddress(station)));
+  const find = linksIndex(links(data, ofAddress(station), origin));
   let out = "";
   let rest = text;
   for (;;) {

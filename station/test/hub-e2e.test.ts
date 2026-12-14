@@ -11,7 +11,8 @@ import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { ClaudeDriver } from "../src/agents/claude.ts";
-import { CodexDriver } from "../src/agents/codex.ts";
+import { CodexDriver, type CodexDriverOptions } from "../src/agents/codex.ts";
+import { GO_ON_AFTER_SWITCH, NUDGE } from "../src/agents/instructions.ts";
 import { CursorDriver } from "../src/agents/cursor.ts";
 import { DshDriver } from "../src/agents/dsh.ts";
 import { GrokDriver } from "../src/agents/grok.ts";
@@ -21,7 +22,7 @@ import { outFile, runnerId } from "../src/agents/process.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { Hub, handoverFile } from "../src/sessions/hub.ts";
 import { InternalChat } from "../src/sessions/internal.ts";
-import { newSession, say } from "../src/sessions/lifecycle.ts";
+import { configure, newSession, say } from "../src/sessions/lifecycle.ts";
 import { chatTools } from "../src/tools/chat.ts";
 import { McpEndpoint } from "../src/tools/mcp.ts";
 import { openAgentsDoor } from "../src/tools/http.ts";
@@ -110,12 +111,12 @@ test("a message to a Codex session: its turns' events go to its actor in the pro
 });
 
 /// A station of Codex sessions on one profile (one app-server), in `data`: its hub, its store, its MCP door.
-async function codexStation(data: string, env: Record<string, string> = {}) {
+async function codexStation(data: string, env: Record<string, string> = {}, models?: string[]) {
   const skills = join(data, "skills");
   mkdirSync(skills, { recursive: true });
   const bundle = join(data, "cert.pem");
   writeFileSync(bundle, "");
-  const config = hubConfig({ profiles: [{ id: "cx", runtime: "codex", home: "homes/cx", access: { kind: "opencode-go", key: "k" }, env }], maxNudges: 1 }, data);
+  const config = hubConfig({ profiles: [{ id: "cx", runtime: "codex", home: "homes/cx", access: { kind: "opencode-go", key: "k" }, env, models }], maxNudges: 1 }, data);
   const store = Store.open(join(data, "stillfail.db"));
   const driver = new CodexDriver({ data, hostSkills: skills, caBundle: bundle });
   let url = "";
@@ -123,7 +124,7 @@ async function codexStation(data: string, env: Record<string, string> = {}) {
   const mcp = new McpEndpoint((token) => store.sessionByToken(token)?.key, chatTools(hub));
   const served = await openAgentsDoor({ port: 0 }, mcp, () => ({ status: 400, body: { error: "no jobs" } }));
   url = served.url;
-  return { hub, store, served };
+  return { hub, store, served, driver };
 }
 
 /// Real processes: looked at every 25 ms, failing past `limitMs` saying what never came (what was lost would hang the
@@ -163,6 +164,246 @@ test("two Codex sessions on one app-server at once: each one's events go to its 
     rmSync(data, { recursive: true, force: true });
   }
 });
+
+// A thread closing goes through Node. Its turn events should reach the actor directly.
+function recordTurnEvents(hub: Hub) {
+  const program = hub.program()!;
+  const post = program.post.bind(program);
+  const events: string[] = [];
+  program.post = (message) => {
+    const type = message.event?.type;
+    if (type === "turnEnded" || type === "live") events.push(type);
+    return post(message);
+  };
+  return events;
+}
+
+// Only the original app-server should exceed the limit. The next one handles both nudges.
+function exceedLimitOnce(driver: CodexDriver) {
+  const { options } = driver as unknown as { options: CodexDriverOptions };
+  Object.defineProperty(options, "outputLimit", {
+    configurable: true,
+    get() {
+      delete options.outputLimit;
+      return 1;
+    },
+  });
+}
+
+test("a Codex app-server being replaced delivers the turn end before closing the thread", { skip: process.platform === "win32" ? "fifos" : false }, async () => {
+  const data = mkdtempSync("/tmp/hd-");
+  const dump = join(data, "dump");
+  const { hub, store, served, driver } = await codexStation(data, { FAKE_DUMP: dump });
+  try {
+    const events = recordTurnEvents(hub);
+    const gate = `${dump}.drained`;
+    for (const part of ["a", "b"]) execFileSync("/usr/bin/mkfifo", [`${gate}.${part}`]);
+    const [long, longThread] = await newSession(hub, { runtime: "codex", createdBy: "ada@x.com" });
+    const [, otherThread] = await newSession(hub, { runtime: "codex", createdBy: "ada@x.com" });
+    say(hub, longThread.id, "ada@x.com", "gate:6:3:drained");
+    await until(() => store.getSession(long)?.running === true && store.lastTurn(long) !== undefined, "its turn begun");
+    const out = outFile(data, runnerId("codex", "cx"));
+    await until(() => existsSync(out) && readFileSync(out, "utf8").includes('"delta":"d2 "'), "three of its deltas written");
+    exceedLimitOnce(driver);
+    say(hub, otherThread.id, "ada@x.com", "say:x");
+    // (being replaced, it lets go of the other's thread, which has no turn: `drain`)
+    await until(() => existsSync(`${dump}.stdin`) && readFileSync(`${dump}.stdin`, "utf8").includes("thread/unsubscribe"), "the other's thread let go of");
+    await writeFile(`${gate}.a`, "go");
+    await until(() => existsSync(`${gate}.said`), "the rest of its deltas written");
+    await writeFile(`${gate}.b`, "go");
+    await until(() => store.listTurns(long).length >= 2 && store.lastTurn(long)?.endedAt != null && !store.getSession(long)!.running, "its turn, and the one that nudges it, ended");
+    assert.deepEqual(store.listTurns(long).map((t) => t.summary.outcome), ["completed", "completed"], "its turn ended as it did, at its actor");
+    // (its thread closed goes through Node, `closed`: what its turns said never does)
+    const posted = hub.program()!.posted;
+    assert.deepEqual(events, []);
+    assert.ok((posted.get("routed") ?? 0) > 0, JSON.stringify([...posted]));
+  } finally {
+    await hub.shutdown();
+    await served.close(1000);
+    store.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+// The thread/read reply acknowledges a later batch while the actor still holds the end of the turn.
+test("a Codex app-server being replaced preserves a turn end queued during adoption", { skip: process.platform === "win32" ? "fifos" : false }, async () => {
+  const data = mkdtempSync("/tmp/hw-");
+  const dump = join(data, "dump");
+  const first = await codexStation(data, { FAKE_DUMP: dump });
+  let next: Awaited<ReturnType<typeof codexStation>> | null = null;
+  try {
+    const gate = `${dump}.window`;
+    for (const part of ["a", "b"]) execFileSync("/usr/bin/mkfifo", [`${gate}.${part}`]);
+    const [key, thread] = await newSession(first.hub, { runtime: "codex", createdBy: "ada@x.com" });
+    const [, otherThread] = await newSession(first.hub, { runtime: "codex", createdBy: "ada@x.com" });
+    say(first.hub, thread.id, "ada@x.com", "gate:6:3:window");
+    await until(() => first.store.getSession(key)?.running === true && first.store.lastTurn(key) !== undefined, "its turn begun");
+    const out = outFile(data, runnerId("codex", "cx"));
+    await until(() => existsSync(out) && readFileSync(out, "utf8").includes('"delta":"d2 "'), "three of its deltas written");
+    exceedLimitOnce(first.driver);
+    say(first.hub, otherThread.id, "ada@x.com", "say:x");
+    await until(() => existsSync(`${dump}.stdin`) && readFileSync(`${dump}.stdin`, "utf8").includes("thread/unsubscribe"), "its app-server being replaced");
+    await first.hub.handOver();
+    await first.served.close(1000);
+    // The next station's thread/read held: its session is being taken up till it is answered.
+    execFileSync("/usr/bin/mkfifo", [`${dump}.read.a`]);
+    const reads = () => readFileSync(`${dump}.stdin`, "utf8").split("thread/read").length;
+    const readBefore = reads();
+    next = await codexStation(data, { FAKE_DUMP: dump });
+    const events = recordTurnEvents(next.hub);
+    const taking = next.hub.takeUp();
+    await until(() => reads() > readBefore, "its transcript asked of the app-server as it is taken up");
+    const completions = () => readFileSync(out, "utf8").split("turn/completed").length;
+    const ended = completions();
+    await writeFile(`${gate}.a`, "go");
+    await until(() => existsSync(`${gate}.said`), "the rest of its deltas written");
+    await writeFile(`${gate}.b`, "go");
+    await until(() => completions() > ended, "its turn's end written");
+    await writeFile(`${dump}.read.a`, "go");
+    await taking;
+    const store = next.store;
+    await until(() => store.listTurns(key).length >= 2 && store.lastTurn(key)?.endedAt != null && !store.getSession(key)!.running, "its turn, and the one that nudges it, ended on the next station");
+    assert.deepEqual(store.listTurns(key).map((t) => t.summary.outcome), ["completed", "completed"]);
+    const posted = next.hub.program()!.posted;
+    assert.deepEqual(events, []);
+    assert.ok((posted.get("routed") ?? 0) > 0, JSON.stringify([...posted]));
+  } finally {
+    await first.hub.shutdown();
+    await next?.hub.shutdown();
+    await next?.served.close(1000);
+    next?.store.close();
+    first.store.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test("a Claude switch waits for the old turn across handover and keeps its watch", { skip: process.platform === "win32" ? "fifos" : false }, async () => {
+  const data = mkdtempSync("/tmp/hc-");
+  const dump = join(data, "dump");
+  const gate = dump + ".interrupt";
+  execFileSync("/usr/bin/mkfifo", [gate]);
+  const home = join(data, "homes", "cc");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, ".credentials.json"), "{}");
+  const config = hubConfig({ profiles: [{ id: "cc", runtime: "claude", home: "homes/cc", models: ["opus", "sonnet"], env: { FAKE_DUMP: dump } }], maxNudges: 1 }, data);
+  const store = Store.open(join(data, "stillfail.db"));
+  const stopped: string[] = [];
+  const station = () => {
+    const hub = new Hub({ config: () => config, store, chats: () => undefined, drivers: [new ClaudeDriver({ data })], mcpUrl: () => "http://127.0.0.1:1/mcp", internal: new InternalChat() });
+    hub.setJobs({ stop: async (id) => {
+      stopped.push(id);
+      store.jobEnded(id, "stopped", null);
+      return store.getJob(id)!;
+    } });
+    return hub;
+  };
+  const first = station();
+  let next: Hub | undefined;
+  try {
+    const [key, thread] = await newSession(first, { runtime: "claude", model: "opus", effort: "high", createdBy: "ada@example.com" });
+    say(first, thread.id, "ada@example.com", "test-hold:1");
+    const out = outFile(data, runnerId("claude", key));
+    await until(() => existsSync(out) && readFileSync(out, "utf8").includes("d0 "), "Claude started");
+    store.insertJob({ id: "watch", sessionKey: key, name: "CI", command: "watch", cwd: "/", port: null, token: "w", state: "running", pgid: null, exitCode: null, startedAt: Date.now(), endedAt: null, restarts: 0, log: "/dev/null", watch: true });
+    await configure(first, key, { model: "sonnet", effort: "low" }, undefined, true);
+    const snap = (await first.handOver()).sessions.find((s) => s.key === key)!;
+    assert.ok(snap.agent && snap.turn && snap.switchAfter === snap.turn.id && !snap.stopRequested);
+    next = station();
+    await next.takeUp();
+    next.recover();
+    assert.equal(store.listTurns(key).length, 1);
+    assert.equal(store.lastTurn(key)?.endedAt, null);
+    await writeFile(gate, "end");
+    await until(() => store.listTurns(key).length > 1 && store.lastTurn(key)?.endedAt != null && !store.getSession(key)!.running, "Claude resumed and finished");
+    const requests = readFileSync(dump + ".stdin", "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    assert.equal(requests.filter((m) => m.request?.subtype === "interrupt").length, 1);
+    assert.equal(requests.filter((m) => m.type === "user" && m.message.content[0].text.endsWith(GO_ON_AFTER_SWITCH)).length, 1);
+    const argv: string[] = JSON.parse(readFileSync(dump, "utf8").trim().split("\n").at(-1)!).argv;
+    assert.deepEqual([argv[argv.indexOf("--model") + 1], argv[argv.indexOf("--effort") + 1]], ["sonnet", "low"]);
+    assert.deepEqual(stopped, []);
+    assert.equal(store.getJob("watch")!.state, "running");
+  } finally {
+    await next?.shutdown();
+    await first.shutdown();
+    store.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+// Pion can hand over a switch on either side of turn/interrupt.
+for (const [pending, stop] of [[true, false], [true, true], [false, false]] as const) {
+  test(`a Pion switch survives a second handover ${pending ? "before" : "after"} the interrupt${stop ? " with a user stop" : ""}`, { skip: process.platform === "win32" ? "fifos" : false }, async () => {
+    const data = mkdtempSync("/tmp/hp-");
+    const dump = join(data, "dump");
+    const first = await codexStation(data, { FAKE_DUMP: dump }, ["gpt-old", "gpt-5"]);
+    let middle: typeof first | undefined;
+    let last: typeof first | undefined;
+    try {
+      const gate = `${dump}.started.a`;
+      execFileSync("/usr/bin/mkfifo", [gate]);
+      const [key, thread] = await newSession(first.hub, { runtime: "codex", model: "gpt-old", createdBy: "ada@example.com" });
+      const prompt = pending ? "hold-before-start" : "gate:6:3:started";
+      say(first.hub, thread.id, "ada@example.com", prompt);
+      const requests = (method: string) => readFileSync(`${dump}.stdin`, "utf8").split(`"method":"${method}"`).length - 1;
+      await until(() => existsSync(`${dump}.stdin`) && requests("turn/start") === 1, "the prompt sent");
+      if (pending) {
+        first.store.setSessionModel(key, "gpt-5", "low");
+      } else {
+        const out = outFile(data, runnerId("codex", "cx"));
+        await until(() => existsSync(out) && readFileSync(out, "utf8").includes('"delta":"d2 "'), "the turn started");
+        await configure(first.hub, key, { model: "gpt-5", effort: "low" }, undefined, true);
+        await until(() => requests("turn/interrupt") === 1, "the first station interrupted the turn");
+      }
+      const handed = await first.hub.handOver();
+      await first.served.close(1000);
+      // Encode the first handover as Pion does, without a Node snapshot or stale flag.
+      const snap = handed.sessions.find((s) => s.key === key)!;
+      const turn = snap.turn!.id;
+      snap.agent = null;
+      snap.codexRunner = runnerId("codex", "cx");
+      snap.switchAfter = turn;
+      if (pending) snap.codexInterruptPending = true;
+      delete snap.stale;
+      writeFileSync(handoverFile(data), JSON.stringify(handed));
+      middle = await codexStation(data, { FAKE_DUMP: dump }, ["gpt-old", "gpt-5"]);
+      await middle.hub.takeUp();
+      middle.hub.recover();
+      if (stop) await middle.hub.stop(key);
+      const second = (await middle.hub.handOver()).sessions.find((s) => s.key === key)!;
+      await middle.served.close(1000);
+      assert.equal(second.turn?.id, turn);
+      assert.equal(second.stopRequested, stop);
+      assert.equal(second.switchAfter, stop ? undefined : turn);
+      assert.equal(second.codexInterruptPending, pending ? true : undefined);
+      assert.equal(requests("turn/interrupt"), pending ? 0 : 1);
+      last = await codexStation(data, { FAKE_DUMP: dump }, ["gpt-old", "gpt-5"]);
+      await last.hub.takeUp();
+      last.hub.recover();
+      await writeFile(gate, "go");
+      const { store, hub } = last;
+      // The actor clears running before it writes the stop notice.
+      await until(() => store.lastTurn(key)?.endedAt != null && !store.getSession(key)!.running &&
+        (stop || store.listTurns(key).length > 1) && (hub.actors.get(key)?.settled() ?? true), "the interrupted turn and any resumption settled");
+      assert.equal(requests("turn/interrupt"), 1);
+      const turns = readFileSync(`${dump}.stdin`, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+        .filter((m) => m.method === "turn/start").map((m) => m.params);
+      if (!stop) assert.deepEqual([turns[1].model, turns[1].effort], ["gpt-5", "low"]);
+      const texts = turns.map((t) => t.input[0].text as string);
+      assert.ok(texts[0]!.includes(prompt));
+      assert.deepEqual(texts.slice(1).map((t) => t.replace(/^\[Delivered at [^\n]+\]\n/, "")), stop ? [] : [GO_ON_AFTER_SWITCH, NUDGE]);
+      const notices = store.db.prepare("SELECT notice FROM entries WHERE thread = ? AND notice IS NOT NULL").all(thread.id) as Array<{ notice: string }>;
+      assert.equal(notices.filter((e) => e.notice.includes('"station.notice.stopped"')).length, stop ? 1 : 0);
+    } finally {
+      for (const station of [last, middle, first]) {
+        if (!station) continue;
+        await station.hub.shutdown();
+        await station.served.close(1000);
+        station.store.close();
+      }
+      rmSync(data, { recursive: true, force: true });
+    }
+  });
+}
 
 // Handed over while its turn writes: what the program held of it is told before the sessions are, nothing read after
 // it, and the next station takes the turn up where it was, to its end.

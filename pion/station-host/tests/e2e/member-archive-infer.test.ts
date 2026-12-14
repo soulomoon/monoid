@@ -241,7 +241,7 @@ test("a chat archived and packed comes back whole as a member shows it again: it
     write(data, "UPDATE threads SET hidden_at = ?, hidden_by = 'auto' WHERE id = ?", Date.now(), thread);
     pack(data, key, workspace, []);
     writeFileSync(join(room, "workspace.tar.zst"), "not an archive");
-    const failures = () => rows<{ n: number }>(data, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ? AND outcome = 'failed' AND detail LIKE 'restoring the archived workspace:%'", key)[0]!.n;
+    const failures = () => rows<{ n: number }>(data, "SELECT COUNT(*) AS n FROM turns WHERE session_key = ? AND outcome = 'failed' AND detail LIKE 'other: restoring the archived workspace:%'", key)[0]!.n;
     const tried = () => (host.err().match(/an archived session's files not restored/g) ?? []).length;
     assert.equal((await ask(conn, "POST", `/threads/${thread}/messages`, { text: "broken archive" })).status, 200);
     await given("the turn failed with why", () => failures() === 1, host.err, 30000);

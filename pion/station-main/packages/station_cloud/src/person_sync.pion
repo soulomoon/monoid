@@ -1,8 +1,11 @@
 // Personal-lock sync over the control-plane presence socket (1:1 with `station/src/cloud/person-sync.ts`).
-// Untrusted cloud coordination only: verifies every entry locally via `station_rules_bridge::person_chain`, extends
-// only from the active head (`fork = false`), persists atomically with rollback on write failure, and updates ONLY
-// personal chains whose genesis is already kept on this station (never importing unseen geneses from cloud presence
-// or from another workspace's roster).
+// Untrusted cloud coordination only: verifies every entry locally via `station_rules_bridge::person_chain` and keeps
+// what the cloud's CAS ordered as another keeper's (`fork = true`: the rules' fork choice among all kept and what came,
+// so nothing kept is lost and a branch every keeper prefers is taken even where this station sat on the other one),
+// asks the whole chain once (`after: -1`) where the cloud's head is none of its entries after its answer
+// (`PersonLockRetries::whole_once`), persists atomically with rollback on write failure, and updates ONLY personal
+// chains whose genesis is already kept on this station (never importing unseen geneses from cloud presence or from
+// another workspace's roster).
 
 import "base_codec"
 import "form"
@@ -17,6 +20,11 @@ let PERSON_SYNC_BATCH_MAX : Int = 64
 pub let PERSON_LOCK_RETRY_BASE_MS : Int64 = 1000L
 pub let PERSON_LOCK_RETRY_MAX_MS : Int64 = 60000L
 pub let PERSON_LOCK_RETRY_MAX_ATTEMPTS : Int = 8
+/// At most this many roots remembered as asked whole (`PersonLockRetries::whole_once`), the oldest let go past it.
+let PERSON_WHOLE_ASKED_MOST : Int = 1024
+/// At most this many whole reads of one root for one head of it here, then none for PERSON_WHOLE_COOLDOWN_MS.
+pub let PERSON_WHOLE_PER_ROOT_MAX : Int = 4
+pub let PERSON_WHOLE_COOLDOWN_MS : Int64 = 60000L
 
 pub struct PersonLockRetrySlot {
   pub sub : String
@@ -30,10 +38,48 @@ pub struct PersonLockRetrySlot {
 pub struct PersonLockRetries {
   pub mut entries : Map[String, PersonLockRetrySlot]
   pub mut armed_count : Int
+  /// Per kept root, the cloud head and local head a whole read (`after: -1`) was last asked for, how many were asked
+  /// for that local head, and when the last was (ms).
+  pub mut whole : Map[String, (String, String, Int, Int64)]
 }
 
 pub fn PersonLockRetries::new() -> PersonLockRetries {
-  PersonLockRetries::{ entries: Map::new(), armed_count: 0 }
+  PersonLockRetries::{ entries: Map::new(), armed_count: 0, whole: Map::new() }
+}
+
+/// person-sync.ts `PersonLockRetries.wholeOnce`: whether a whole read of kept root `root` may be asked for the cloud's
+/// head `head` while this station's is `local`: once for each such pair until the socket closes (`clear`) or the cloud
+/// says it failed to read the root (`schedule`), and at most PERSON_WHOLE_PER_ROOT_MAX times for one head of it here,
+/// then not for PERSON_WHOLE_COOLDOWN_MS.
+pub fn PersonLockRetries::whole_once(self : PersonLockRetries, root : String, head : String, local : String, now_ms : Int64) -> Bool {
+  let (count, same) = match self.whole.get(root) {
+    Some((h, l, n, spent)) => {
+      // (the budget spent: none again for PERSON_WHOLE_COOLDOWN_MS, then a new one)
+      let rested = n >= PERSON_WHOLE_PER_ROOT_MAX && now_ms - spent >= PERSON_WHOLE_COOLDOWN_MS
+      if l != local || rested { (0, false) } else { (n, h == head) }
+    }
+    None => (0, false)
+  }
+  if same || count >= PERSON_WHOLE_PER_ROOT_MAX {
+    return false
+  }
+  if !self.whole.contains(root) && self.whole.length() >= PERSON_WHOLE_ASKED_MOST {
+    let ks = self.whole.keys()
+    if ks.length() > 0 {
+      let _ = self.whole.remove(ks[0])
+    }
+  }
+  self.whole.set(root, (head, local, count + 1, now_ms))
+  true
+}
+
+/// The whole read (`after: -1`) of `genesis` a `person_lock` reply asks for (`PersonLockFrameOutcome.whole`), sent
+/// only where `whole_once` lets it: the frame to queue, or None.
+pub fn PersonLockRetries::whole_ask(self : PersonLockRetries, whole : Option[(String, String, String, String)], now_ms : Int64) -> Option[base_codec::Json] {
+  match whole {
+    Some((sub, genesis, head, local)) if self.whole_once(genesis, head, local, now_ms) => Some(make_person_lock_get_frame(sub, genesis, Some(genesis), -1))
+    _ => None
+  }
 }
 
 pub fn PersonLockRetries::is_empty(self : PersonLockRetries) -> Bool {
@@ -47,6 +93,7 @@ pub fn PersonLockRetries::has_armed(self : PersonLockRetries) -> Bool {
 pub fn PersonLockRetries::clear(self : PersonLockRetries) -> Unit {
   self.entries = Map::new()
   self.armed_count = 0
+  self.whole = Map::new()
 }
 
 pub fn PersonLockRetries::cancel_root(self : PersonLockRetries, sub : String, root : String) -> Unit {
@@ -109,6 +156,11 @@ pub fn PersonLockRetries::schedule(
   match person_sync_find_kept(store.person_chains, root) {
     Some(kept) if kept.length() > 0 && person_sync_sub_of(kept) == Some(sub) => ()
     _ => return false
+  }
+  // (what was asked whole may have failed with it: asked again once the cloud reads it, within the root's budget)
+  match self.whole.get(root) {
+    Some((_, l, n, spent)) => self.whole.set(root, ("", l, n, spent))
+    None => ()
   }
   let prev_attempts = match self.entries.get(root) {
     Some(slot) => {
@@ -197,6 +249,9 @@ pub struct PersonLockFrameOutcome {
   pub persist_failed : Bool
   pub wakeup_sub : Option[String]
   pub reply_root : Option[(String, String)]
+  /// `(sub, genesis, cloud head, local head)` where the cloud's head is none of the entries kept here of that log
+  /// after its answer: the whole of it to ask once (`PersonLockRetries::whole_ask`).
+  pub whole : Option[(String, String, String, String)]
 }
 
 fn empty_person_lock_outcome() -> PersonLockFrameOutcome {
@@ -206,7 +261,32 @@ fn empty_person_lock_outcome() -> PersonLockFrameOutcome {
     persist_failed: false,
     wakeup_sub: None,
     reply_root: None,
+    whole: None,
   }
+}
+
+/// person-sync.ts `askWholeIfApart`: `(sub, genesis, head, local head)` where the cloud's head `head` is none of
+/// `kept`'s and `aside`'s entries (a log kept here of that very person): the cloud's chain parted from this station's
+/// before the head it was asked from, so a delta can never join them.
+fn person_whole_if_apart(sub : String, genesis : String, head : Option[String], kept : Array[form::Json], aside : Array[form::Json]) -> Option[(String, String, String, String)] {
+  let h = match head {
+    Some(h) => h
+    None => return None
+  }
+  if kept.length() == 0 || person_sync_sub_of(kept) != Some(sub) {
+    return None
+  }
+  for e in kept {
+    if hash_of_entry(e) == h {
+      return None
+    }
+  }
+  for e in aside {
+    if hash_of_entry(e) == h {
+      return None
+    }
+  }
+  Some((sub, genesis, h, hash_of_entry(kept[kept.length() - 1])))
 }
 
 pub fn parse_person_lock_retry_form(store : CloudStore, body : form::Json) -> Option[(String, String)] {
@@ -307,15 +387,22 @@ pub fn persist_person_chain_update(
   let next_chains : Array[(String, Array[form::Json])] = []
   let kept_geneses : Map[String, Bool] = Map::new()
   if changed {
+    let mut replaced = false
     for i in 0..<prev_chains.length() {
       let (g, es) = prev_chains[i]
-      if g != genesis {
+      if g == genesis {
+        next_chains.push((genesis, kept_entries))
+        kept_geneses.set(genesis, true)
+        replaced = true
+      } else {
         next_chains.push((g, es))
         kept_geneses.set(g, true)
       }
     }
-    next_chains.push((genesis, kept_entries))
-    kept_geneses.set(genesis, true)
+    if !replaced {
+      next_chains.push((genesis, kept_entries))
+      kept_geneses.set(genesis, true)
+    }
   } else {
     for i in 0..<prev_chains.length() {
       let (g, es) = prev_chains[i]
@@ -458,8 +545,8 @@ pub fn pack_person_lock_asks(items : Array[(String, String, Option[String], Int)
 /// stations: a chain kept here, pinned or turned off, that did not move, on still.fail's own plane (whose CAS orders
 /// every entry and whose presence socket brings them and the logs the chain binds its members by). Not where its chain
 /// moved, where the plane offered a moved chain this station has yet to pin, where none is kept (or what is kept
-/// cannot be read now), nor on another control plane. `off` false (the persons' logs and the bodies): only where the
-/// chain is pinned, as a workspace whose lock was turned off is one without safe mode again.
+/// cannot be read now), nor on another control plane. `off` false (the bodies): only where the chain is pinned. The
+/// persons' logs go by `person_cloud_level`.
 pub fn CloudStore::cloud_level(self : CloudStore, ws : String, off : Bool = true) -> Bool {
   if !provider_eq(self.provider(), Provider::Stillfail) {
     return false
@@ -483,6 +570,35 @@ pub fn CloudStore::cloud_level(self : CloudStore, ws : String, off : Bool = true
   }
   if entries.length() == 0 {
     return false
+  }
+  for i in 0..<entries.length() {
+    if entry_kind(entries[i]) == "moved" {
+      return false
+    }
+  }
+  true
+}
+
+/// state.ts `Cloud.personCloudLevel`: whether the persons' own logs heard in `ws` are kept level through the control
+/// plane alone, never between the stations (`lock.person.*`): on still.fail's own plane, whose CAS orders every entry
+/// of a person's log and whose presence socket brings it, in every workspace whose chain did not move, safe mode on,
+/// off or never turned on. Not where the chain moved, where the plane offered a moved chain this station has yet to
+/// pin, nor on another control plane. The workspace lock itself and the bodies still go by `cloud_level`.
+pub fn CloudStore::person_cloud_level(self : CloudStore, ws : String) -> Bool {
+  if !provider_eq(self.provider(), Provider::Stillfail) {
+    return false
+  }
+  let home = self.is_home(Some(ws))
+  if !home && self.moved_offered.contains(ws) {
+    return false
+  }
+  let ws_opt : Option[String] = if home { None } else { Some(ws) }
+  let entries = match self.chain(ws=ws_opt) {
+    Some(kl) => kl.entries
+    None => match self.lock_off_checked(ws=ws_opt) {
+      Ok(Some(o)) => o.entries
+      _ => return true
+    }
   }
   for i in 0..<entries.length() {
     if entry_kind(entries[i]) == "moved" {
@@ -653,41 +769,6 @@ pub fn person_lock_asks_for_sub(store : CloudStore, sub : String, now_secs : Dou
   pack_person_lock_asks(items)
 }
 
-pub fn person_on_head(kept : Array[form::Json], aside : Array[form::Json], entries : Array[form::Json]) -> Array[form::Json] {
-  let known : Map[String, Bool] = Map::new()
-  for i in 0..<kept.length() {
-    known.set(hash_of_entry(kept[i]), true)
-  }
-  for i in 0..<aside.length() {
-    known.set(hash_of_entry(aside[i]), true)
-  }
-  let mut head : Option[String] = if kept.length() == 0 {
-    None
-  } else {
-    Some(hash_of_entry(kept[kept.length() - 1]))
-  }
-  let line : Array[form::Json] = []
-  for i in 0..<entries.length() {
-    let e = entries[i]
-    let h = hash_of_entry(e)
-    if known.contains(h) {
-      line.push(e)
-      continue
-    }
-    let prev : Option[String] = match form::json_field(Some(e), "prev") {
-      Some(form::Json::Str(p)) => Some(p)
-      _ => None
-    }
-    if prev != head {
-      break
-    }
-    known.set(h, true)
-    line.push(e)
-    head = Some(h)
-  }
-  line
-}
-
 fn moved_workspace_snapshot(store : CloudStore, now_secs : Double) -> Array[(String, String)] {
   let out : Array[(String, String)] = []
   let mems = store.full_memberships(now_secs)
@@ -751,6 +832,10 @@ pub fn handle_person_lock_frame(
     Some(form::Json::Str(g)) if station_common::is_lower_hex_len(g, 64) => Some(g)
     _ => None
   }
+  let head_hash : Option[String] = match form::json_field(form::json_field(Some(body), "head"), "hash") {
+    Some(form::Json::Str(h)) if station_common::is_lower_hex_len(h, 64) => Some(h)
+    _ => None
+  }
   if raw_entries.length() == 0 {
     let reply_root : Option[(String, String)] = match head_genesis {
       Some(g) => Some((sub, g))
@@ -759,7 +844,18 @@ pub fn handle_person_lock_frame(
         _ => None
       }
     }
-    return PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), reply_root }
+    // (nothing after this station's head, yet the cloud's head is none of its entries: the two parted before it)
+    let whole = match head_genesis {
+      Some(g) => match person_sync_find_kept(store.person_chains, g) {
+        Some(kept) => {
+          let aside = match form::json_field(store.person_chains_aside, g) { Some(form::Json::Arr(xs)) => xs; _ => [] }
+          person_whole_if_apart(sub, g, head_hash, kept, aside)
+        }
+        None => None
+      }
+      None => None
+    }
+    return PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), reply_root, whole }
   }
   if raw_entries.length() > PERSON_SYNC_CHAIN_MOST {
     return empty_person_lock_outcome()
@@ -821,14 +917,12 @@ pub fn handle_person_lock_frame(
     Some(form::Json::Arr(xs)) => xs
     _ => []
   }
-  let line = person_on_head(had_entries, had_aside, raw_entries)
-  if line.length() == 0 {
-    return empty_person_lock_outcome()
-  }
+  // (what the cloud's CAS ordered is another keeper's: every entry the rules take after a parent kept, also off the
+  // chain gone by, the chain the rules' fork choice among all of it)
   let kept_before = Kept::{ entries: had_entries, aside: had_aside }
   let took = match keep_entries(
     kept_before,
-    line,
+    raw_entries,
     fn(all : Array[form::Json]) -> Result[lock::Chain, lock::LockError] {
       station_rules_bridge::person_chain(all, genesis, verify_fn=store.verify_fn)
     },
@@ -845,6 +939,14 @@ pub fn handle_person_lock_frame(
   if took.kept.entries.length() == 0 {
     return empty_person_lock_outcome()
   }
+  // (another branch only where it brings back nothing the kept chain took off: shared/revocations.ts; else nothing
+  // taken, the chain, its aside and the file as they were)
+  if had_entries.length() > 0 && !preserves_revocations(had_entries, took.kept.entries) {
+    let whole = if first_seq != 0 { person_whole_if_apart(sub, genesis, head_hash, had_entries, had_aside) } else { None }
+    return PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), whole }
+  }
+  // (a delta whose parents this station lacks: the cloud and it parted before the head it asked from)
+  let whole = if first_seq != 0 { person_whole_if_apart(sub, genesis, head_hash, took.kept.entries, took.kept.aside) } else { None }
   let last_raw_hash = hash_of_entry(raw_entries[raw_entries.length() - 1])
   let mut last_on_chain = false
   for ci in 0..<took.kept.entries.length() {
@@ -859,7 +961,7 @@ pub fn handle_person_lock_frame(
     None
   }
   if took.taken == 0 {
-    return PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), reply_root }
+    return PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), reply_root, whole }
   }
 
   let before_moved = moved_workspace_snapshot(store, now_secs)
@@ -881,9 +983,10 @@ pub fn handle_person_lock_frame(
           persist_failed: false,
           wakeup_sub: None,
           reply_root,
+          whole,
         }
       } else {
-        PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), reply_root }
+        PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), reply_root, whole }
       }
     }
     Err(_) => PersonLockFrameOutcome::{ ..empty_person_lock_outcome(), persist_failed: true }
@@ -923,6 +1026,7 @@ pub fn apply_text_frame(store : CloudStore, text : String, now_secs : Int64) -> 
             person_persist_failed: o.persist_failed,
             person_wakeup_sub: o.wakeup_sub,
             person_reply_root: o.reply_root,
+            person_whole: o.whole,
           }
         }
         return plain_frame_res(out)
@@ -940,5 +1044,147 @@ pub fn apply_text_frame(store : CloudStore, text : String, now_secs : Int64) -> 
   match base_codec::json_parse(text) {
     base_codec::JsonParseResult::Ok(body) => apply_frame(store, body, now_secs)
     base_codec::JsonParseResult::Err(_) => plain_frame_res([])
+  }
+}
+
+/// The devices (by `key`, with every `sign_key` each said, as `rules/src/lock/person.mbt` keeps them: a device said
+/// again with the same `id` keeps those it said before) and web pages (by `id`) a chain leaves on, and every device key,
+/// `sign_key` and web id it took off, as its entries say in order (shared/revocations.ts `standing`).
+struct PersonStanding {
+  devices : Map[String, (String, Map[String, Bool])]
+  webs : Map[String, Bool]
+  removed_keys : Map[String, Bool]
+  removed_sign_keys : Map[String, Bool]
+  removed_webs : Map[String, Bool]
+  mut retired_recovery : Bool
+}
+
+fn person_standing(chain : Array[form::Json]) -> PersonStanding {
+  let st = PersonStanding::{ devices: Map::new(), webs: Map::new(), removed_keys: Map::new(), removed_sign_keys: Map::new(), removed_webs: Map::new(), retired_recovery: false }
+  for e in chain {
+    let kind = entry_kind(e)
+    let body = form::json_field(Some(e), "body")
+    if kind == "genesis" || kind == "device" {
+      let d = if kind == "genesis" { form::json_field(body, "device") } else { body }
+      match form::json_field(d, "key") {
+        Some(form::Json::Str(key)) => {
+          let id = match form::json_field(d, "id") { Some(form::Json::Str(x)) => x; _ => "" }
+          let sks : Map[String, Bool] = Map::new()
+          match st.devices.get(key) {
+            Some((was, had)) if was == id => { for k in had.keys() { sks.set(k, true) } }
+            _ => ()
+          }
+          match form::json_field(d, "sign_key") {
+            Some(form::Json::Str(sk)) => sks.set(sk, true)
+            _ => ()
+          }
+          st.devices.set(key, (id, sks))
+        }
+        _ => ()
+      }
+    } else if kind == "device.remove" {
+      match form::json_field(body, "key") {
+        Some(form::Json::Str(key)) => {
+          st.removed_keys.set(key, true)
+          match st.devices.get(key) {
+            Some((_, sks)) => { for sk in sks.keys() { st.removed_sign_keys.set(sk, true) } }
+            None => ()
+          }
+          let _ = st.devices.remove(key)
+        }
+        _ => ()
+      }
+    } else if kind == "web" {
+      match form::json_field(body, "id") {
+        Some(form::Json::Str(id)) => {
+          // (as `rules/src/lock/person.mbt` keeps `removed_webs`: put on again, it is no longer said taken off)
+          st.webs.set(id, true)
+          let _ = st.removed_webs.remove(id)
+        }
+        _ => ()
+      }
+    } else if kind == "web.remove" {
+      match form::json_field(body, "id") {
+        Some(form::Json::Str(id)) => {
+          st.removed_webs.set(id, true)
+          let _ = st.webs.remove(id)
+        }
+        _ => ()
+      }
+    } else if kind == "chain.retire" {
+      match form::json_field(body, "by") {
+        Some(form::Json::Str("recovery")) => st.retired_recovery = true
+        _ => ()
+      }
+    }
+  }
+  st
+}
+
+/// shared/revocations.ts `preservesRevocations`: true where `next` goes on from `kept`, or, branching off it, brings
+/// back no device key or `sign_key` `kept` took off and is not on again, still says taken off every web page `kept`
+/// says so, and holds no entry after the fork signed by a device taken off. Every keeper checks it before it changes branch, beside the rules' fork choice.
+pub fn preserves_revocations(kept : Array[form::Json], next : Array[form::Json]) -> Bool {
+  let mut fork = 0
+  while fork < kept.length() && fork < next.length() && hash_of_entry(kept[fork]) == hash_of_entry(next[fork]) {
+    fork = fork + 1
+  }
+  if fork >= kept.length() {
+    return true
+  }
+  let was = person_standing(kept)
+  let now = person_standing(next)
+  if was.retired_recovery && !now.retired_recovery {
+    return false
+  }
+  if now.retired_recovery {
+    return true
+  }
+  let revoked = fn(key : String) -> Bool { was.removed_keys.contains(key) && !was.devices.contains(key) }
+  let live_sign : Map[String, Bool] = Map::new()
+  for key in was.devices.keys() {
+    match was.devices.get(key) {
+      Some((_, sks)) => { for sk in sks.keys() { live_sign.set(sk, true) } }
+      None => ()
+    }
+  }
+  for key in now.devices.keys() {
+    if revoked(key) {
+      return false
+    }
+    match now.devices.get(key) {
+      Some((_, sks)) => {
+        for sk in sks.keys() {
+          if was.removed_sign_keys.contains(sk) && !live_sign.contains(sk) {
+            return false
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  // (a workspace binding the person goes by the pages taken off, `linear.mbt`)
+  for id in was.removed_webs.keys() {
+    if !now.removed_webs.contains(id) {
+      return false
+    }
+  }
+  for i in fork..<next.length() {
+    match form::json_field(form::json_field(Some(next[i]), "sig"), "key") {
+      Some(form::Json::Str(by)) if revoked(by) => return false
+      _ => ()
+    }
+  }
+  true
+}
+
+/// person-chains.ts `keepRevoked`: what `keep_entries` took of a person's log, where it keeps every revocation `had`
+/// made; else no take at all, the chain and its aside as they were, whoever brought it (the cloud, a device with
+/// `keep`, another station).
+pub fn person_took_keeping(had : Kept, took : Took) -> Took {
+  if !took.changed || had.entries.length() == 0 || preserves_revocations(had.entries, took.kept.entries) {
+    took
+  } else {
+    Took::{ kept: had, taken: 0, off: took.off, moved: false, changed: false }
   }
 }

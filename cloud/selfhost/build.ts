@@ -5,6 +5,7 @@
 //   node selfhost/build.ts [--out DIR] [--sites-built | --no-sites]       (default DIR: ../dist/selfhost)
 // (--no-sites: the sites' directories empty, a cloud of the API alone: side/selfhost.test.ts's)
 import { build } from "esbuild";
+import { rulesWasm } from "./rules-wasm.ts";
 import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -46,6 +47,7 @@ for (const [file, entry] of Object.entries(WORKERS)) {
     entryPoints: [join(CLOUD, entry)],
     outfile: join(out, "workers", file),
     bundle: true,
+    plugins: [rulesWasm],
     format: "esm",
     platform: "node",
     target: "es2024",
@@ -60,6 +62,7 @@ for (const site of Object.keys(SITES)) {
   if (values["no-sites"]) mkdirSync(join(out, "sites", site), { recursive: true });
   else cpSync(join(REPO, "dist", `cloud-${site}`), join(out, "sites", site), { recursive: true });
 }
+cpSync(join(REPO, "pion/rules/js/rules.wasm"), join(out, "workers/rules.wasm"));
 cpSync(workerdBinary(), join(out, "bin", "workerd"));
 chmodSync(join(out, "bin", "workerd"), 0o755);
 writeFileSync(join(out, "config.capnp"), workerdConfig());

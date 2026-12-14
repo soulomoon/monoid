@@ -232,6 +232,7 @@ export class DirectoryStations {
       if (!known) this.#db.run("INSERT INTO enrolled_stations (station, at) VALUES (?, ?)", station, nowSeconds());
       if (!rig) this.#db.run("UPDATE users SET first_station_at = COALESCE(first_station_at, ?) WHERE sub = ?", nowSeconds(), row!.created_by);
       this.#db.run("DELETE FROM enrollments WHERE token_hash = ?", hash);
+      if (!rig) this.#host.managedEnrolled(hash, station);
       this.#db.run("INSERT INTO stations (id, last_seen, version) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET last_seen = excluded.last_seen, version = excluded.version", station, nowSeconds(), version);
       for (const other of left) this.#db.run("DELETE FROM station_members WHERE workspace = ? AND station = ?", other, station);
       if (join && member) this.#db.run("UPDATE station_members SET name = ? WHERE workspace = ? AND station = ?", row!.name, workspace, station);
@@ -354,14 +355,21 @@ export class DirectoryStations {
     return this.#host.view(sub, workspace);
   }
 
-  /** Takes a station out of this workspace only; it stays in the others it is in. A rig: its person may too. */
-  async removeStation(sub: string, workspace: string, station: string): Promise<void> {
+  /**
+   * Takes a station out of this workspace only; it stays in the others it is in. A rig: its person may too. `gone`: a
+   * managed station whose sandbox its provider already deleted (directory/l4es.ts `deleted`), let go whatever the lock
+   * says (it can never come back to say otherwise).
+   */
+  async removeStation(sub: string, workspace: string, station: string, gone = false): Promise<void> {
     const mine = this.#db.role(sub, workspace);
     const row = this.#db.one("SELECT rig, enrolled_by FROM station_members WHERE station = ? AND workspace = ?", station, workspace);
     if (!MANAGERS.includes(mine) && !(row?.rig === 1 && row.enrolled_by === sub)) fail(403, "forbidden");
     const was = this.#db.memberships(station);
     const home = was[0];
     if (!row) return;
+    // (a whole station a linear lock on holds is taken out of it first, by a manager's device there: else the cloud's
+    // list would part from the lock's; a rig is no station of the lock)
+    if (!gone && row.rig !== 1 && this.#host.lockStations(workspace)?.has(station)) fail(409, "lock_station_required");
     const shared = was.length > 1;
     this.#db.run("DELETE FROM station_members WHERE station = ? AND workspace = ?", station, workspace);
     const now = this.#db.memberships(station);
@@ -539,20 +547,13 @@ export class DirectoryStations {
     const memberships = this.#db.memberships(station);
     const workspace = wanted ?? memberships[0];
     if (!workspace || !memberships.includes(workspace)) return null;
-    const registration = (r: Record<string, unknown>): PushRegistration => {
-      const lang = langOf(r.lang as string | null);
-      const shows = typeof r.shows === "string" ? showsOf(JSON.parse(r.shows) as Record<string, unknown>) : null;
-      const id = r.id as string;
-      if (r.kind === "web") return { id, lang, shows, kind: "web", endpoint: r.endpoint as string, p256dh: r.p256dh as string, auth: r.auth as string };
-      const app = typeof r.app === "string" ? { app: r.app } : {};
-      if (r.kind === "apns") return { id, lang, shows, kind: "apns", token: r.token as string, sandbox: r.sandbox === 1, ...app };
-      return { id, lang, shows, kind: "fcm", token: r.token as string, ...app };
-    };
+    const registration = pushRegistration;
     const devices: Record<string, PushRegistration[]> = {};
+    if (emails.length > 0) this.#db.lowerEmails();
     for (const email of new Set(emails.map((e) => e.toLowerCase()))) {
       devices[email] = this.#db.rows(
         `SELECT p.id, p.kind, p.endpoint, p.p256dh, p.auth, p.token, p.sandbox, p.lang, p.shows, p.app FROM push p JOIN users u ON u.sub = p.sub JOIN members m ON m.sub = p.sub AND m.workspace = ?
-         WHERE lower(u.email) = ? ORDER BY p.id LIMIT ?`,
+         WHERE u.email_lower = ? ORDER BY p.id LIMIT ?`,
         workspace, email, LIMITS.pushPerUser,
       ).map(registration);
     }
@@ -566,6 +567,20 @@ export class DirectoryStations {
     return { workspace, devices, ...(includeManagers ? { managers } : {}) };
   }
 }
+
+/** A row of `push` (its columns as `PUSH_COLUMNS` reads them) as a registration to push to. */
+export function pushRegistration(r: Record<string, unknown>): PushRegistration {
+  const lang = langOf(r.lang as string | null);
+  const shows = typeof r.shows === "string" ? showsOf(JSON.parse(r.shows) as Record<string, unknown>) : null;
+  const id = r.id as string;
+  if (r.kind === "web") return { id, lang, shows, kind: "web", endpoint: r.endpoint as string, p256dh: r.p256dh as string, auth: r.auth as string };
+  const app = typeof r.app === "string" ? { app: r.app } : {};
+  if (r.kind === "apns") return { id, lang, shows, kind: "apns", token: r.token as string, sandbox: r.sandbox === 1, ...app };
+  return { id, lang, shows, kind: "fcm", token: r.token as string, ...app };
+}
+
+/** The columns of `push` a registration is made of (`pushRegistration`), as `p`. */
+export const PUSH_COLUMNS = "p.id, p.kind, p.endpoint, p.p256dh, p.auth, p.token, p.sandbox, p.lang, p.shows, p.app";
 
 function provisionView(r: Row): ProvisionKeyView {
   return {

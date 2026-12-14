@@ -4,7 +4,7 @@
 import { StringDecoder } from "node:string_decoder";
 import { runtimeView, OMIT } from "../read/runtime-view.ts";
 export { runtimeView } from "../read/runtime-view.ts";
-import type { Ty } from "../../../client/core-ts/src/shapes/dsl.ts";
+import type { Ty } from "../../../shared/shapes/dsl.ts";
 import { RUNTIME_KINDS } from "../agents/runtime.ts";
 import { error, type Answer, type Request } from "./request.ts";
 import { tr } from "../ops/i18n.ts";
@@ -249,7 +249,7 @@ export function runtimeCompatible(r: Request, answer: Answer): Answer {
   // Account writes return an overview, sometimes wrapped with the newly created id. Read-only old clients must
   // not be broken by an unrelated account edit either. Files/preview/module replies never enter this branch.
   const entries = /^\/threads\/[^/]+\/entries$/.test(path);
-  const account = /^\/(profiles|logins|automatic-decisions|archiving|auto-chats|connects|slack|feishu|group|weixin|me\/slack)(\/|$)/.test(path);
+  const account = /^\/(profiles|logins|automatic-decisions|archiving|auto-chats|connects|slack|feishu|group|weixin|telegram|me\/slack)(\/|$)/.test(path);
   const text = answer.body.toString("utf8");
   const named = text.includes(IDENTITY);
   if (!type && !account && !entries && !named) return answer;

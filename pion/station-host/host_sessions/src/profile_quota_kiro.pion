@@ -1,0 +1,348 @@
+// Kiro (`kiro-quota.ts`): its login read from its isolated SQLite store, renewed by `kiro-cli`, its allowance asked at
+// Kiro's `getUsageLimits`.
+
+let KIRO_DEFAULT_REGION : String = "us-east-1"
+let KIRO_DEFAULT_SOCIAL_ARN : String = "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK"
+
+fn region_ok(r : String) -> Bool {
+  if r == "" { return false }
+  let b = r.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false }
+  }
+  true
+}
+
+pub fn region_from_arn(arn : String) -> Option[String] {
+  let parts = arn.split(":")
+  if parts.length() < 4 { return None }
+  let r = parts[3].trim()
+  if region_ok(r) { Some(r) } else { None }
+}
+
+pub struct KiroAuth {
+  pub access_token : String
+  pub expires_at : Option[Int64]
+  pub region : String
+  pub profile_arn : Option[String]
+}
+
+pub fn kiro_auth_from_kv(rows : Array[(String, String)], state_profile_json : String) -> Option[KiroAuth] {
+  let map : Map[String, String] = Map::new()
+  for kv in rows { map.set(kv.0, kv.1) }
+  let mut chosen_key = ""
+  let mut parsed : Option[base_codec::Json] = None
+  for k in ["kirocli:social:token", "kirocli:odic:token", "codewhisperer:social:token", "codewhisperer:odic:token"] {
+    match map.get(k) {
+      Some(raw) if raw.trim() != "" => match base_codec::json_parse(raw) {
+        Ok(j) if field(j, "access_token").trim() != "" => { chosen_key = k; parsed = Some(j); break }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  let p = match parsed { Some(j) => j; None => return None }
+  let state_arn = match base_codec::json_parse(state_profile_json) {
+    Ok(sp) => { let a = field(sp, "arn").trim(); if a != "" { Some(a) } else { None } }
+    Err(_) => None
+  }
+  let reg_region = {
+    let raw = match map.get("kirocli:odic:device-registration") { Some(v) => v; None => map.get("codewhisperer:odic:device-registration").unwrap_or("") }
+    match base_codec::json_parse(raw) {
+      Ok(j) => { let r = field(j, "region").trim(); if region_ok(r) { Some(r) } else { None } }
+      Err(_) => None
+    }
+  }
+  let is_social = chosen_key.contains(":social:")
+  let raw_arn = field(p, "profile_arn").trim()
+  let profile_arn = if raw_arn != "" { Some(raw_arn) } else if state_arn.is_some() { state_arn } else if is_social { Some(KIRO_DEFAULT_SOCIAL_ARN) } else { None }
+  let tok_region = { let r = field(p, "region").trim(); if region_ok(r) { Some(r) } else { None } }
+  let region = match profile_arn {
+    Some(a) => match region_from_arn(a) { Some(r) => r; None => tok_region.unwrap_or(reg_region.unwrap_or(KIRO_DEFAULT_REGION)) }
+    None => tok_region.unwrap_or(reg_region.unwrap_or(KIRO_DEFAULT_REGION))
+  }
+  Some(KiroAuth::{ access_token: field(p, "access_token").trim(), expires_at: quota_at(prop(p, "expires_at")), region: region, profile_arn: profile_arn })
+}
+
+pub fn format_kiro_credit(value : Double) -> String {
+  let clamped = if value < 0.0 { 0.0 } else { value }
+  let hundredths = quota_round_half_away(clamped * 100.0)
+  let whole = hundredths / 100
+  let frac = hundredths % 100
+  if frac == 0 { return whole.to_string() }
+  if frac % 10 == 0 { return whole.to_string() + "." + (frac / 10).to_string() }
+  let f = if frac < 10 { "0" + frac.to_string() } else { frac.to_string() }
+  whole.to_string() + "." + f
+}
+
+pub fn kiro_plan_title(raw : String) -> Option[String] {
+  let trimmed = raw.trim()
+  if trimmed == "" { return None }
+  let mut has_upper = false
+  let mut has_lower = false
+  let b = trimmed.to_bytes()
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 { has_upper = true }
+    if c >= 97 && c <= 122 { has_lower = true }
+  }
+  if !has_upper || has_lower { return Some(trimmed) }
+  let sb = StringBuilder()
+  let mut cap = true
+  for i in 0..<b.length() {
+    let c = b[i].to_int()
+    if c >= 65 && c <= 90 {
+      sb.write_char((if cap { c } else { c + 32 }).unsafe_to_char())
+      cap = false
+    } else {
+      sb.write_char(c.unsafe_to_char())
+      cap = c == 32 || c == 45 || c == 95 || c == 47
+    }
+  }
+  Some(sb.to_string())
+}
+
+pub fn kiro_quota_url(region : String, profile_arn : Option[String], base_override : String) -> String {
+  let safe = if region_ok(region) { region } else { KIRO_DEFAULT_REGION }
+  let raw_base = if base_override != "" { base_override } else { "https://q." + safe + ".amazonaws.com" }
+  let base = if raw_base.ends_with("/") { raw_base.slice(0, raw_base.length() - 1) } else { raw_base }
+  let mut q = "origin=AI_EDITOR&resourceType=CREDIT&isEmailRequired=true"
+  match profile_arn {
+    Some(a) if a != "" => q = q + "&profileArn=" + a.replace(":", "%3A").replace("/", "%2F")
+    _ => ()
+  }
+  base + "/getUsageLimits?" + q
+}
+
+pub fn parse_kiro_quota(body : base_codec::Json, words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let unavail = fn() -> base_codec::Json { base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now)) }
+  if !(body is Obj(_)) { return unavail() }
+  let item = match prop(body, "usageBreakdownList") {
+    Arr(items) if items.length() > 0 => {
+      let mut found = items[0]
+      for it in items { if station_common::ascii_lower(field(it, "resourceType")) == "credit" { found = it; break } }
+      found
+    }
+    _ => match prop(body, "usageBreakdown") { Obj(bf) => base_codec::json_obj(bf); _ => return unavail() }
+  }
+  let num_of = fn(v : base_codec::Json) -> Option[Double] {
+    match v { Num(n, _) => Some(n); Str(s) if s.trim() != "" => parse_double_str(s); _ => None }
+  }
+  let base_limit = match num_of(prop(item, "usageLimitWithPrecision")) { Some(n) => Some(n); None => num_of(prop(item, "usageLimit")) }
+  let base_used = match num_of(prop(item, "currentUsageWithPrecision")) { Some(n) => n; None => num_of(prop(item, "currentUsage")).unwrap_or(0.0) }
+  let resets_at = match quota_at(prop(item, "nextDateReset")) { Some(t) => Some(t); None => quota_at(prop(body, "nextDateReset")) }
+  let trial = prop(item, "freeTrialInfo")
+  let trial_active = station_common::ascii_lower(field(trial, "freeTrialStatus")) == "active"
+  let trial_limit = if trial_active { match num_of(prop(trial, "usageLimitWithPrecision")) { Some(n) => n; None => num_of(prop(trial, "usageLimit")).unwrap_or(0.0) } } else { 0.0 }
+  let trial_used = if trial_active { match num_of(prop(trial, "currentUsageWithPrecision")) { Some(n) => n; None => num_of(prop(trial, "currentUsage")).unwrap_or(0.0) } } else { 0.0 }
+  let trial_reset = if trial_active { quota_at(prop(trial, "freeTrialExpiry")) } else { None }
+  let mut bonus_limit = 0.0
+  let mut bonus_used = 0.0
+  let mut bonus_reset : Option[Int64] = None
+  match prop(item, "bonuses") {
+    Arr(bs) => {
+      for b in bs {
+        if station_common::ascii_lower(field(b, "status")) != "active" { continue }
+        let bl_one = num_of(prop(b, "usageLimit")).unwrap_or(0.0)
+        let bu_one = num_of(prop(b, "currentUsage")).unwrap_or(0.0)
+        if bl_one > 0.0 {
+          bonus_limit = bonus_limit + bl_one
+          bonus_used = bonus_used + (if bu_one > 0.0 { bu_one } else { 0.0 })
+          match quota_at(prop(b, "expiresAt")) {
+            Some(exp) => match bonus_reset {
+              None => bonus_reset = Some(exp)
+              Some(cur) if exp < cur => bonus_reset = Some(exp)
+              _ => ()
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    _ => ()
+  }
+  let windows : Array[base_codec::Json] = []
+  let bl = match base_limit { Some(l) if l > 0.0 => l; _ => 0.0 }
+  if bl > 0.0 {
+    windows.push(make_window("每月", "monthly", "", quota_percent(base_codec::json_num(base_used / bl * 100.0)), resets_at, Some(MONTH_MINUTES), "")) // non-ui: wire quota window label
+  }
+  if trial_limit > 0.0 {
+    windows.push(make_window("试用", "trial", "", quota_percent(base_codec::json_num(trial_used / trial_limit * 100.0)), trial_reset, None, "")) // non-ui: wire quota window label
+  }
+  if windows.length() == 0 && bonus_limit > 0.0 {
+    let br = match bonus_reset { Some(t) => Some(t); None => resets_at }
+    windows.push(make_window("赠送", "bonus", "", quota_percent(base_codec::json_num(bonus_used / bonus_limit * 100.0)), br, None, "")) // non-ui: wire quota window label
+  }
+  if windows.length() == 0 { return unavail() }
+  let total_limit = bl + trial_limit + bonus_limit
+  let total_used = (if bl > 0.0 { base_used } else { 0.0 }) + trial_used + bonus_used
+  let remaining = if total_limit > total_used { total_limit - total_used } else { 0.0 }
+  let overage = station_common::ascii_lower(field(prop(body, "overageConfiguration"), "overageStatus")) == "enabled"
+  let fs = make_quota("ok", windows, None, now)
+  fs.push(("credits", base_codec::json_obj([
+    ("hasCredits", base_codec::json_bool(remaining > 0.0 || overage)),
+    ("unlimited", base_codec::json_bool(false)),
+    ("balance", base_codec::json_str(format_kiro_credit(remaining) + " / " + format_kiro_credit(total_limit))),
+  ])))
+  match kiro_plan_title(field(prop(body, "subscriptionInfo"), "subscriptionTitle")) {
+    Some(p) => fs.push(("plan", base_codec::json_str(p)))
+    None => ()
+  }
+  base_codec::json_obj(fs)
+}
+
+pub fn is_kiro_token_rejected(status : Int, text : String) -> Bool {
+  if quota_blocked(text) { return false }
+  if status == 401 { return true }
+  if status == 403 {
+    let l = station_common::ascii_lower(text)
+    return l.contains("expired") || l.contains("unauthorized") || l.contains("unauthenticated") || l.contains("bearer") || (l.contains("invalid") && l.contains("token"))
+  }
+  false
+}
+
+let KIRO_REFRESH_LEAD_MS : Int64 = 60000L
+
+enum KiroAuthRead {
+  KiroAuthOk(KiroAuth)
+  KiroAuthSignedOut
+  KiroAuthError
+}
+
+fn read_kiro_auth_from_db(w : World, db_path : String) -> KiroAuthRead {
+  if !fs_exists(w, db_path) { return KiroAuthSignedOut }
+  let db = match sql_db::Db::attach(db_path, wait_ms=1000) {
+    Ok(d) => d
+    Err(_) => return KiroAuthError
+  }
+  let kv_rows : Array[(String, String)] = []
+  match db.all("SELECT key, value FROM auth_kv WHERE key IN ('kirocli:social:token','kirocli:odic:token','codewhisperer:social:token','codewhisperer:odic:token','kirocli:odic:device-registration','codewhisperer:odic:device-registration')", []) {
+    Ok(rs) => {
+      for r in rs {
+        let k = text_column(r, "key")
+        let v = text_column(r, "value")
+        if k != "" { kv_rows.push((k, v)) }
+      }
+    }
+    Err(_) => ()
+  }
+  // (Kiro keeps it as a BLOB of UTF-8 JSON: read as its text, as kiro-quota.ts decodes a Uint8Array)
+  let state_prof = match db.first("SELECT CAST(value AS TEXT) AS value FROM state WHERE key = 'api.codewhisperer.profile' LIMIT 1", []) {
+    Ok(Some(r)) => text_column(r, "value")
+    _ => ""
+  }
+  db.close()
+  match kiro_auth_from_kv(kv_rows, state_prof) {
+    Some(a) => KiroAuthOk(a)
+    None => KiroAuthSignedOut
+  }
+}
+
+// Runs `kiro-cli whoami --format json` once so `kiro-cli` refreshes an expired token under its own lock
+// (`station/src/accounts/kiro-quota.ts:290-309` `refreshViaKiroCli`). Only overrides `HOME` on macOS when
+// `<home>/kiro/mac-home` already exists (never creates `mac-home` during quota refresh). Returns `(ok, signed_out)`.
+fn refresh_via_kiro_cli(w : World, stop : host_runtime::CancelToken, home : String, deadline_ms~ : Int64 = 20000L, cmd~ : String = "kiro-cli", os_name~ : String = station_sys::os_name()) -> (Bool, Bool) {
+  let env_set : Map[String, String] = Map::new()
+  if station_drivers::is_macos_os(os_name) {
+    let mac_home = station_drivers::kiro_mac_auth_home(home, "/")
+    if station_sys::lstat_raw(mac_home).is_some() {
+      env_set.set("HOME", mac_home)
+    }
+  }
+  env_set.set("KIRO_HOME", home + "/kiro")
+  env_set.set("XDG_DATA_HOME", home + "/kiro/data")
+  env_set.set("KIRO_DATA_DIR", home + "/kiro/data/kiro-cli")
+  env_set.set("KIRO_NO_AUTO_UPDATE", "1")
+  env_set.set("KIRO_DISABLE_TELEMETRY", "1")
+  match run_status_cmd(w, stop, [cmd, "whoami", "--format", "json"], env_set, [], home, deadline_ms=deadline_ms) {
+    None => (false, false)
+    Some((code, stdout, stderr)) => {
+      let says_signed_out = status_signed_out("kiro", stdout, stderr)
+      if code == 0 {
+        let (logged, email) = kiro_whoami_in(stdout)
+        if !logged && (says_signed_out || stdout.contains("\"account\":null") || stdout.contains("\"account\": null")) {
+          return (false, true)
+        }
+        if logged && email != "" { kiro_note_account(home, email, "") }
+        return (true, false)
+      }
+      if says_signed_out { (false, true) } else { (false, false) }
+    }
+  }
+}
+
+fn kiro_quota_signed_out(words : host_upkeep::Words, now : Int64) -> base_codec::Json {
+  let fs = make_quota("unavailable", [], Some(words.tr("station.quota.signInExpired", [])), now)
+  fs.push(("signedOut", base_codec::json_bool(true)))
+  base_codec::json_obj(fs)
+}
+
+fn kiro_quota_probe(w : World, stop : host_runtime::CancelToken, data : String, home : String, profile : base_codec::Json, words : host_upkeep::Words, now : Int64, kiro_api_override~ : String = "", kiro_cmd~ : String = "kiro-cli") -> base_codec::Json {
+  let _ = profile
+  let _ = kiro_restore_if_idle(home)
+  let db_path = home + "/kiro/data/kiro-cli/data.sqlite3"
+  let mut auth = match read_kiro_auth_from_db(w, db_path) {
+    KiroAuthOk(a) => a
+    KiroAuthSignedOut => return kiro_quota_signed_out(words, now)
+    KiroAuthError => return quota_unanswered(words.tr("station.quota.unreachable", []), now)
+  }
+  let mut refreshed = false
+  let mut refresh_failed = false
+  match auth.expires_at {
+    Some(exp) if exp <= now + KIRO_REFRESH_LEAD_MS => {
+      let (ok, so) = refresh_via_kiro_cli(w, stop, home, cmd=kiro_cmd)
+      refreshed = true
+      match read_kiro_auth_from_db(w, db_path) {
+        KiroAuthOk(next) if next.access_token != auth.access_token => auth = next
+        KiroAuthError => return quota_unanswered(words.tr("station.quota.unreachable", []), now)
+        KiroAuthSignedOut => return kiro_quota_signed_out(words, now)
+        KiroAuthOk(_) => if !ok {
+          if so { return kiro_quota_signed_out(words, now) }
+          refresh_failed = true
+          if exp <= now { return quota_unanswered(words.tr("station.quota.unreachable", []), now) }
+        }
+      }
+    }
+    _ => ()
+  }
+  let api_base = if kiro_api_override != "" { kiro_api_override } else { env_get(w, "STILLFAIL_KIRO_API").unwrap_or("") }
+  let ask = fn(cur : KiroAuth) -> Result[(Int, String, String), String] {
+    let url = kiro_quota_url(cur.region, cur.profile_arn, api_base)
+    profile_http_request(w, stop, data, "GET", url, [("authorization", "Bearer " + cur.access_token), ("accept", "application/json")], "", 15000)
+  }
+  match ask(auth) {
+    Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+      Ok(j) => parse_kiro_quota(j, words, now)
+      Err(_) => base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now))
+    }
+    Ok((st, text, _)) => {
+      if is_kiro_token_rejected(st, text) {
+        if refreshed {
+          return if refresh_failed { quota_unanswered(words.tr("station.quota.unreachable", []), now) } else { kiro_quota_signed_out(words, now) }
+        }
+        let (ok, so) = refresh_via_kiro_cli(w, stop, home, cmd=kiro_cmd)
+        match read_kiro_auth_from_db(w, db_path) {
+          KiroAuthOk(next) if next.access_token != auth.access_token => match ask(next) {
+            Ok((st2, body2, _)) if st2 >= 200 && st2 < 300 => match base_codec::json_parse(body2) {
+              Ok(j) => return parse_kiro_quota(j, words, now)
+              Err(_) => return base_codec::json_obj(make_quota("unavailable", [], Some(words.tr("station.quota.planUnavailable", [])), now))
+            }
+            Ok((st2, text2, _)) => {
+              if is_kiro_token_rejected(st2, text2) { return kiro_quota_signed_out(words, now) }
+              return quota_refused_saying("Kiro ", st2, text2, words, now)
+            }
+            Err(_) => return quota_unanswered(words.tr("station.quota.unreachable", []), now)
+          }
+          KiroAuthError => return quota_unanswered(words.tr("station.quota.unreachable", []), now)
+          _ => {
+            if !ok && !so { return quota_unanswered(words.tr("station.quota.unreachable", []), now) }
+            return kiro_quota_signed_out(words, now)
+          }
+        }
+      }
+      quota_refused_saying("Kiro ", st, text, words, now)
+    }
+    Err(_) => quota_unanswered(words.tr("station.quota.unreachable", []), now)
+  }
+}

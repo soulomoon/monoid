@@ -6,6 +6,7 @@ import "settings"
 import "sf"
 import "signals"
 import "utf16"
+import "words"
 
 // The chats as a board (看板), a way of showing Home's chats beside the list (列表): the workspace's chats in columns
 // by where each stands (待派发, 等你处理, 进行中, 待收口, 监控中), by the station it runs on, by who is in it, or by project. What a
@@ -69,6 +70,7 @@ pub struct BoardDraft {
   pub station : String
   pub station_name : String
   pub files : Array[BoardFile]
+  pub encoding : Int
 }
 
 ///|
@@ -143,6 +145,8 @@ pub fn board_reset() -> Unit {
   board_drafts_here.clear()
   board_writing_here.clear()
   board_writing_failed.clear()
+  board_edit_pending.clear()
+  board_edit_failed.clear()
   board_titles_here.clear()
   board_seen_here.clear()
   board_written.v = 0
@@ -206,7 +210,7 @@ pub fn board_lane_of(i : ChatItem) -> String {
 /// failed or stopped), and started by the viewer, since archiving takes a chat off the whole workspace's lists; while its
 /// station is there to archive it.
 pub fn board_archivable_settled(items : Array[ChatItem]) -> Array[ChatItem] {
-  collections::arr_filter(items, fn(i) { board_lane_of(i) == "done" && i.archive_read && !i.pending && i.swipe_archive })
+  collections::arr_filter(items, fn(i) { board_lane_of(i) == "done" && i.archive_read && !i.pending && i.swipe_archive && i.moving is None && !chat_move_asked(i.station, i.session) })
 }
 
 ///|
@@ -334,12 +338,17 @@ fn board_drafts_kept(src : Source, ws : String) -> Array[BoardDraft] {
 
     collections::arr_filter(collections::arr_map(a, fn(d) -> BoardDraft {
       let one = Some(d)
+      let enc = match settings::field(one, "encoding") {
+        Some(codec::Json::Number(n, _)) if n >= 1.0 => 1
+        _ => 0
+      }
       BoardDraft::{
         id: settings::text(one, "id"),
         title: settings::text(one, "title"),
         station: settings::text(one, "station"),
         station_name: settings::text(one, "stationName"),
         files: collections::arr_map(settings::items(one, "files"), fn(f) { BoardFile::{ id: settings::text(Some(f), "id"), name: settings::text(Some(f), "name") } }),
+        encoding: enc,
       }
     }), fn(d) { d.id != "" && (d.title != "" || !d.files.is_empty()) })
 
@@ -368,6 +377,9 @@ fn board_drafts_put(
     if !d.files.is_empty() {
       one.set("files", codec::Json::Array(collections::arr_map(d.files, fn(f) { codec::Json::Object(collections::ordered_map_from_array([("id", codec::Json::String(f.id)), ("name", codec::Json::String(f.name))])) })))
     }
+    if d.encoding >= 1 {
+      one.set("encoding", codec::Json::Number(1.0, Option::None))
+    }
     codec::Json::Object(one)
   }))
   let params : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([
@@ -395,7 +407,10 @@ fn board_drafts_put(
           board_drafts_here.remove(ws)
         }
         match on_failed {
-          Some(f) => f(settings::text(Some(e), "message"))
+          Some(f) => {
+            let why = settings::text(Some(e), "message")
+            f(if why == "" { sf::t("web-main.projects.save_failed") } else { why })
+          }
           None => ()
         }
       }
@@ -504,7 +519,7 @@ pub fn board_writing_kept(src : Source, ws : String) -> Bool {
   guard collections::ordered_map_get_mapkey(board_writing_here, ws) is Some(id) else { return false }
   signals::untracked(fn() {
     let w = writing(src, board_file_key(ws, id))
-    utf16::trim(w.field.composed_said(), chars=" \n\r\t") != "" || !w.files.get().is_empty()
+    words::js_space_trim(w.field.composed_said()) != "" || !w.files.get().is_empty()
   })
 }
 
@@ -520,34 +535,121 @@ pub fn board_draft_add(src : Source, ws : String, title : String, station : Stri
   let id = match id { Some(v) => v, None => "" }
   let files = match files { Some(v) => v, None => [] }
 
-  let words = utf16::trim(title, chars=" \n\r\t")
+  let words = words::js_space_trim(title)
   guard (words != "" || !files.is_empty()) && station != "" else { return Option::None }
   let id = if id == "" { board_next_id() } else { id }
   // (newest first, as the board's chats are: where it was written, at 待派发's top)
   let was = signals::untracked(fn() { board_drafts_kept(src, ws) })
-  let added = BoardDraft::{ id: id, title: words, station: station, station_name: station_name, files: files }
-  board_drafts_put(src, ws, collections::arr_concat([added], was), changed=[added], on_saved?=on_saved, on_failed?=on_failed)
+  let added = BoardDraft::{ id: id, title: words, station: station, station_name: station_name, files: files, encoding: 1 }
+  board_save(src, ws, added, collections::arr_concat([added], was), None, on_saved, on_failed)
   Some(id)
+}
+
+///|
+pub fn board_draft_display_title(title : String, encoding : Int) -> String {
+  if encoding >= 1 { words::parse_mentions(title, origin=cloud_origin()).text } else { title }
+}
+
+///|
+/// Serialized title and station left behind by a panel whose save was refused.
+pub fn board_unsaved_edit(ws : String, id : String) -> Option[(String, String)] {
+  collections::ordered_map_get_mapkey(board_edit_failed, board_file_key(ws, id))
+}
+
+// A panel can start another save from the first reply. Wait for both and use the newest result.
+struct BoardSave {
+  mut pending : Int
+  mut latest : Int
+  mut ok : Bool
+  mut waiter : Option[(Bool) -> Unit]
+}
+
+pub fn board_saving(ws : String, id : String) -> Bool {
+  collections::ordered_map_contains_mapkey(board_edit_pending, board_file_key(ws, id))
+}
+
+pub fn board_wait_save(ws : String, id : String, done : (Bool) -> Unit) -> Bool {
+  guard collections::ordered_map_get_mapkey(board_edit_pending, board_file_key(ws, id)) is Some(save) else { return false }
+  save.waiter = Some(done)
+  true
+}
+
+fn board_save(src : Source, ws : String, draft : BoardDraft, shown : Array[BoardDraft], edit : Option[(String, String)], on_saved : Option[() -> Unit], on_failed : Option[(String) -> Unit]) -> Unit {
+  let key = board_file_key(ws, draft.id)
+  let save = match collections::ordered_map_get_mapkey(board_edit_pending, key) {
+    Some(s) => s
+    None => {
+      let s = BoardSave::{ pending: 0, latest: 0, ok: false, waiter: None }
+      board_edit_pending.set(key, s)
+      s
+    }
+  }
+  save.pending += 1
+  save.latest += 1
+  let seq = save.latest
+  let current = fn() {
+    match collections::ordered_map_get_mapkey(board_edit_pending, key) {
+      Some(s) => physical_equal(s, save)
+      None => false
+    }
+  }
+  let finish = fn(failure : Option[String]) {
+    if !current() { return }
+    if seq == save.latest {
+      save.ok = failure.is_none()
+      if failure is Some(err) {
+        if edit is Some(value) { board_edit_failed.set(key, value) }
+        if on_failed is Some(failed) { failed(err) }
+      } else {
+        board_edit_failed.remove(key)
+        if on_saved is Some(done) { done() }
+      }
+    }
+    save.pending -= 1
+    if save.pending == 0 && current() {
+      board_edit_pending.remove(key)
+      if save.waiter is Some(done) { done(save.ok) }
+    }
+  }
+  board_drafts_put(src, ws, shown, changed=[draft], on_saved=fn() { finish(None) }, on_failed=fn(err) { finish(Some(err)) })
 }
 
 ///|
 /// Draft `id` changed in place (its panel's): its words and the station it goes to (`station`, named `station_name`),
 /// keeping its key, order and files. Words left empty keep the words it had where it carries no file.
-pub fn board_draft_set(src : Source, ws : String, id : String, title : String, station : String, station_name : String) -> Unit {
-  let words = utf16::trim(title, chars=" \n\r\t")
+pub fn board_draft_set(src : Source, ws : String, id : String, title : String, station : String, station_name : String, on_saved? : () -> Unit, on_failed? : (String) -> Unit) -> Unit {
+  let key = board_file_key(ws, id)
+  let edit_title = title
+  let words = words::js_space_trim(title)
   let was = signals::untracked(fn() { board_drafts_kept(src, ws) })
-  guard collections::arr_iter(was).find_first(fn(d) { d.id == id }) is Some(d) else { return }
+  guard collections::arr_iter(was).find_first(fn(d) { d.id == id }) is Some(d) else {
+    if on_failed is Some(failed) { failed(sf::t("web-main.projects.save_failed")) }
+    return
+  }
   let title = if words == "" && d.files.is_empty() { d.title } else { words }
   let station_name = if station == "" { d.station_name } else { station_name }
   let station = if station == "" { d.station } else { station }
-  guard d.title != title || d.station != station || d.station_name != station_name else { return }
-  let updated = BoardDraft::{ ..d, title, station, station_name }
-  board_drafts_put(src, ws, collections::arr_map(was, fn(x : BoardDraft) { if x.id == id { updated } else { x } }), changed=[updated])
+  guard d.title != title || d.station != station || d.station_name != station_name else {
+    board_edit_failed.remove(key)
+    // A failed save can call back here after the user restored the original text.
+    if collections::ordered_map_get_mapkey(board_edit_pending, key) is Some(s) { s.ok = true }
+    if on_saved is Some(done) { done() }
+    return
+  }
+  // Keep the old encoding only when the title stays the same. An edit serializes
+  // explicit links and must never expand typed @[...] through the legacy table.
+  let encoding = if title == d.title { d.encoding } else { 1 }
+  let updated = BoardDraft::{ ..d, title, station, station_name, encoding }
+  let shown = collections::arr_map(was, fn(x : BoardDraft) { if x.id == id { updated } else { x } })
+  board_save(src, ws, updated, shown, Some((edit_title, station)), on_saved, on_failed)
 }
 
 ///|
 /// Draft `id` of workspace `ws` let go of (deleted, or its chat made).
 pub fn board_draft_remove(src : Source, ws : String, id : String, discard_files? : Bool) -> Unit {
+  let key = board_file_key(ws, id)
+  board_edit_pending.remove(key)
+  board_edit_failed.remove(key)
   let discard_files = match discard_files { Some(v) => v, None => true }
 
   let was = signals::untracked(fn() { board_drafts_kept(src, ws) })
@@ -595,7 +697,7 @@ pub fn board_start(src : Source, ws : String, d : BoardDraft) -> Unit {
   }
   let key = board_key_of(d)
   let name = d.station + "/" + key
-  board_titles_here.set(name, d.title)
+  board_titles_here.set(name, board_draft_display_title(d.title, d.encoding))
   board_started.set(collections::arr_concat(board_started.untracked(), [BoardStarted::{ ws: ws, draft: d, key: key }]))
   let w = if d.files.is_empty() { None } else { Some(writing(src, board_file_key(ws, d.id))) }
   let failed = fn(why : String) {
@@ -612,6 +714,9 @@ pub fn board_start(src : Source, ws : String, d : BoardDraft) -> Unit {
         Ok(_) => {
           board_draft_remove(src, ws, d.id, discard_files=false)
           let p : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([("station", codec::Json::String(d.station)), ("session", codec::Json::String(key)), ("text", codec::Json::String(d.title)), ("attachments", codec::Json::Array(settings::items(taken, "attachments"))), ("quotes", codec::Json::Array(settings::items(taken, "quotes")))])
+          if d.encoding >= 1 {
+            p.set("serialized", codec::Json::True)
+          }
           let uploads = settings::items(taken, "uploads")
           if !uploads.is_empty() { p.set("uploads", codec::Json::Array(uploads)) }
           (src.call)("chat.send", codec::Json::Object(p), fn(sent) {
@@ -794,7 +899,7 @@ pub fn board_items(src : Source, ws : String) -> Array[ChatItem] {
       if listed {
         board_seen_here.set(name, true)
       } else {
-        coming.push(board_coming(s))
+        coming.push(board_coming(s, collections::ordered_map_get_mapkey(board_titles_here, name).unwrap_or("")))
       }
     }
   }
@@ -803,9 +908,9 @@ pub fn board_items(src : Source, ws : String) -> Array[ChatItem] {
 
 ///|
 /// The card of draft started `s` while the core lists no chat of it: at work on its station, its words its title.
-fn board_coming(s : BoardStarted) -> ChatItem {
+fn board_coming(s : BoardStarted, title : String) -> ChatItem {
   let starting = sf::t("web-main.board.starting")
-  chat_item(codec::Json::Object(collections::ordered_map_from_array([("id", codec::Json::String(s.key)), ("session", codec::Json::String(s.key)), ("clientKey", codec::Json::String(s.key)), ("station", codec::Json::String(s.draft.station)), ("stationName", codec::Json::String(s.draft.station_name)), ("title", codec::Json::String(s.draft.title)), ("state", codec::Json::String("run")), ("stage", codec::Json::String("run")), ("pending", codec::Json::True), ("stateLead", codec::Json::String("wait")), ("stateText", codec::Json::String(starting)), ("stateRest", codec::Json::String(starting))])))
+  chat_item(codec::Json::Object(collections::ordered_map_from_array([("id", codec::Json::String(s.key)), ("session", codec::Json::String(s.key)), ("clientKey", codec::Json::String(s.key)), ("station", codec::Json::String(s.draft.station)), ("stationName", codec::Json::String(s.draft.station_name)), ("title", codec::Json::String(title)), ("state", codec::Json::String("run")), ("stage", codec::Json::String("run")), ("pending", codec::Json::True), ("stateLead", codec::Json::String("wait")), ("stateText", codec::Json::String(starting)), ("stateRest", codec::Json::String(starting))])))
 }
 
 ///|

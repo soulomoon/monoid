@@ -46,7 +46,9 @@ export type SchedulerDeps = {
   data: string;
   modules: Module[];
   changed?: () => void;
-  /// Push only the `move` overview part (no `move` SSE) when a chat's stale failure card clears before a turn starts.
+  /// Show a single chat while its turn prepares the hand-over. Release it if the turn ends before that.
+  preparing?: (ws: string, to: string, id: string) => () => void;
+  /// Push only the `move` overview part while no item is moving yet.
   overviewChanged?: () => void;
   /// Progress of the item moving now.
   progress?: (item: Need, p: Progress) => void;
@@ -141,6 +143,8 @@ export class Scheduler {
     if (this.#stopping === null) this.#stopping = { by };
     for (const m of this.#modules.values()) m.abandon?.(by);
     this.#d.changed?.();
+    // (the chats said moving say it stops)
+    this.#d.overviewChanged?.();
     return true;
   }
   #stopping: { by: string | null } | null = null;
@@ -396,6 +400,8 @@ export class Scheduler {
   /// One turn after the others, its outcome kept as `ws`'s last.
   #queue(ws: string, how: Last["how"], station: string, by: string | null, asked: Need | undefined, f: () => Promise<Outcome>): Promise<Outcome> {
     this.#asked++;
+    // (one chat asked to move: said moving from its acceptance, while what it needs goes first, till its turn ends)
+    const prepared = how === "move" && asked?.module === "chats" ? this.#d.preparing?.(ws, station, asked.id) : undefined;
     let letGo: (() => void) | null = null;
     const run = this.#turn.then(async () => {
       // Clear any previous failure card for this chat as soon as a retry turn starts (before refusal/plan/withNeeds).
@@ -442,6 +448,7 @@ export class Scheduler {
       this.#d.turn?.(false, station);
       (letGo as (() => void) | null)?.();
       this.#asked--;
+      prepared?.();
       this.#stopping = null;
       this.#current = null;
       this.#bringing = new Set();

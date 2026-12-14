@@ -17,7 +17,7 @@ import { MEMBERS_MS } from "../src/connects/surface.ts";
 import { FeishuSurface } from "../src/feishu/surface.ts";
 import { FeishuThreads } from "../src/feishu/threads.ts";
 import { FeishuClient } from "../src/feishu/web.ts";
-import type { ChatEvent } from "../src/sessions/chat.ts";
+import { type ChatEvent, markNotice } from "../src/sessions/chat.ts";
 import { hubConfig } from "../src/sessions/config.ts";
 import { FakeFeishu } from "./feishu-fake.ts";
 import { Rig, message, settle } from "./hub-fakes.ts";
@@ -48,9 +48,29 @@ test("messages: mentions as names and whether the bot was among them, rich text 
   const ev = (message: Json, sender: Json = { sender_type: "user", sender_id: { open_id: "ou_ada" } }) => ({ sender, message: { message_id: "om_1", chat_id: "oc_g", chat_type: "group", ...message } });
   const mention = [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" }];
   const m = messageOf(ev({ message_type: "text", content: JSON.stringify({ text: "@_user_1 看下这个" }), mentions: mention }), "ou_bot")!;
-  assert.deepEqual([m.text, m.addressed, m.fresh, m.topic], ["@Bot 看下这个", true, false, null]);
+  assert.deepEqual([m.text, m.addressed, m.fresh, m.topic, m.fromBot], ["@Bot 看下这个", true, false, null, false]);
+  const bothMentions = [
+    { key: "@_user_1", id: { open_id: "ou_bot" }, name: "Bot" },
+    { key: "@_user_2", id: { open_id: "ou_peer" }, name: "PeerBot" },
+  ];
+  const withPeer = messageOf(ev({ message_type: "text", content: JSON.stringify({ text: "@_user_1 找 @_user_2 看看" }), mentions: bothMentions }), "ou_bot")!;
+  assert.deepEqual([withPeer.text, withPeer.addressed], ["@Bot 找 @PeerBot (<at id=ou_peer></at>) 看看", true]);
   assert.equal(messageOf(ev({ message_type: "text", content: JSON.stringify({ text: "随便聊" }) }), "ou_bot")!.addressed, false);
-  assert.equal(messageOf(ev({ message_type: "text", content: "{}" }, { sender_type: "app", sender_id: { open_id: "ou_bot" } }), "ou_bot"), null, "an app's own");
+  assert.equal(messageOf(ev({ message_type: "text", content: "{}" }, { sender_type: "app", sender_id: { open_id: "ou_bot" } }), "ou_bot", "cli_mine"), null, "an app's own by open_id");
+  assert.equal(messageOf(ev({ message_type: "text", content: "{}" }, { sender_type: "app", sender_id: { app_id: "cli_mine" } }), "ou_bot", "cli_mine"), null, "an app's own by app_id");
+  assert.equal(messageOf(ev({ message_type: "text", content: "{}" }, { sender_type: "app", sender_id: { open_id: "ou_peer" } }), "", ""), null, "fail closed when own identity unknown");
+  const fromPeer = messageOf(
+    ev({ message_type: "text", content: JSON.stringify({ text: "@_user_1 /new" }), mentions: mention }, { sender_type: "app", sender_id: { open_id: "ou_peer", app_id: "cli_peer" } }),
+    "ou_bot",
+    "cli_mine",
+  )!;
+  assert.deepEqual([fromPeer.user, fromPeer.text, fromPeer.addressed, fromPeer.fresh, fromPeer.fromBot], ["ou_peer", "@Bot /new", true, false, true]);
+  const fromPeerAppOnly = messageOf(
+    ev({ message_type: "text", content: JSON.stringify({ text: "@_user_1 hi" }), mentions: mention }, { sender_type: "app", sender_id: { app_id: "cli_peer" } }),
+    "ou_bot",
+    "cli_mine",
+  )!;
+  assert.deepEqual([fromPeerAppOnly.user, fromPeerAppOnly.addressed, fromPeerAppOnly.fromBot], ["cli_peer", true, true]);
   const post = messageOf(
     ev({ message_type: "post", content: JSON.stringify({ title: "标题", content: [[{ tag: "text", text: "粗", style: ["bold"] }, { tag: "a", text: "链接", href: "https://x.test" }], [{ tag: "img", image_key: "img_k" }], [{ tag: "code_block", language: "TS", text: "let a = 1\n" }]] }) }),
     "ou_bot",
@@ -62,6 +82,46 @@ test("messages: mentions as names and whether the bot was among them, rich text 
   const dm = messageOf(ev({ message_type: "text", chat_type: "p2p", content: JSON.stringify({ text: "新会话" }) }), "ou_bot")!;
   assert.deepEqual([dm.addressed, dm.fresh, dm.p2p], [true, true, true]);
   assert.equal(messageOf(ev({ message_type: "sticker", content: "{}" }), "ou_bot")!.text, "[sticker]");
+});
+
+test("messages: a peer bot's live event says sender_type \"bot\" (open_id only); a rich text's @ placeholders resolve through mentions; its own echo is dropped", () => {
+  // As `im.message.receive_v1` carries a bot's message: `sender_type: "bot"`, no app_id; a post's `at` elements name
+  // the `@_user_N` placeholder, the open_id only in the outer `mentions`.
+  const live = (sender_id: Json, mentions: Json[], content: Json) => ({
+    sender: { sender_type: "bot", sender_id, tenant_key: "tk1" },
+    message: { message_id: "om_live", chat_id: "oc_g", chat_type: "group", message_type: "post", content: JSON.stringify(content), mentions },
+  });
+  const mentions = [
+    { key: "@_user_1", id: { open_id: "ou_bot", union_id: "on_bot" }, name: "Bot" },
+    { key: "@_user_2", id: { open_id: "ou_other", union_id: "on_other" }, name: "Other" },
+  ];
+  const content = { title: "", content: [[{ tag: "at", user_id: "@_user_1", user_name: "Bot" }, { tag: "text", text: " 请和 " }, { tag: "at", user_id: "@_user_2", user_name: "" }, { tag: "text", text: " 一起看 /new" }]] };
+  const peer = messageOf(live({ open_id: "ou_peer", union_id: "on_peer" }, mentions, content), "ou_bot", "cli_mine")!;
+  assert.deepEqual([peer.user, peer.text, peer.addressed, peer.fresh, peer.fromBot], ["ou_peer", "@Bot 请和 @Other (<at id=ou_other></at>) 一起看 /new", true, false, true]);
+  // Only the other bot named: not addressed, the other still shown with its tag.
+  const elsewhere = messageOf(live({ open_id: "ou_peer" }, [{ ...mentions[1]!, key: "@_user_1" }], { title: "", content: [[{ tag: "at", user_id: "@_user_1", user_name: "Other" }, { tag: "text", text: " 你看" }]] }), "ou_bot", "cli_mine")!;
+  assert.deepEqual([elsewhere.text, elsewhere.addressed, elsewhere.fromBot], ["@Other (<at id=ou_other></at>) 你看", false, true]);
+  // A text event from a bot is taken as well.
+  const said = messageOf(
+    { sender: { sender_type: "bot", sender_id: { open_id: "ou_peer", union_id: "on_peer" } }, message: { message_id: "om_t", chat_id: "oc_g", chat_type: "group", message_type: "text", content: JSON.stringify({ text: "@_user_1 hi" }), mentions } },
+    "ou_bot",
+    "cli_mine",
+  )!;
+  assert.deepEqual([said.user, said.text, said.addressed, said.fromBot], ["ou_peer", "@Bot hi", true, true]);
+  assert.equal(messageOf(live({ open_id: "ou_bot", union_id: "on_bot" }, mentions, content), "ou_bot", "cli_mine"), null, "its own echo");
+  assert.equal(messageOf(live({ open_id: "ou_peer" }, mentions, content), "", ""), null, "fail closed when own identity unknown");
+  // Only this app's app_id known: a sender named by open_id alone cannot be told from this bot's own echo.
+  assert.equal(messageOf(live({ open_id: "ou_bot", union_id: "on_bot" }, mentions, content), "", "cli_mine"), null, "own echo, own open_id unknown");
+  assert.equal(messageOf(live({ open_id: "ou_peer", union_id: "on_peer" }, mentions, content), "", "cli_mine"), null, "peer by open_id, own open_id unknown");
+  // Only this bot's open_id known: a sender named by app_id alone cannot be told either.
+  const appOnly = (app_id: string) => ({ ...live({}, mentions, content), sender: { sender_type: "app", sender_id: { app_id } } });
+  assert.equal(messageOf(appOnly("cli_mine"), "ou_bot", ""), null, "own app_id, own app_id unknown");
+  assert.equal(messageOf(appOnly("cli_peer"), "ou_bot", ""), null, "peer app_id, own app_id unknown");
+  assert.equal(messageOf(appOnly("cli_peer"), "ou_bot", "cli_mine")!.user, "cli_peer", "peer app_id with own app_id known");
+  assert.equal(messageOf({ ...live({ open_id: "ou_peer" }, mentions, content), sender: { sender_type: "system", sender_id: { open_id: "ou_peer" } } }, "ou_bot", "cli_mine"), null, "other sender types");
+  // A person's post with the same placeholders resolves the same way.
+  const person = messageOf({ ...live({}, mentions, content), sender: { sender_type: "user", sender_id: { open_id: "ou_ada" } } }, "ou_bot")!;
+  assert.deepEqual([person.text, person.addressed, person.fresh, person.fromBot], ["@Bot 请和 @Other (<at id=ou_other></at>) 一起看 /new", true, false, false]);
 });
 
 test("cards: long text in several rich-text messages, mentions as md writes them; a question's buttons with the recommended one last and filled, a text card's field", () => {
@@ -107,6 +167,8 @@ test("registration: the link carries what the app is to get; asked until its id 
     assert.equal(url.searchParams.get("user_code"), "AB");
     assert.equal(url.searchParams.get("name"), "Codex 机器人");
     assert.deepEqual(JSON.parse(gunzipSync(Buffer.from(url.searchParams.get("addons")!, "base64url")).toString()), ADDONS);
+    assert.ok(ADDONS.scopes.tenant.includes("im:message.group_at_msg.include_bot:readonly"));
+    assert.ok(ADDONS.scopes.tenant.includes("im:message.group_msg.include_bot:read"));
     assert.equal((await encodeAddons({ a: 1 })).includes("="), false);
     await t.adjust(5000);
     await settle();
@@ -214,6 +276,50 @@ test("surface: the first @ begins the chat's conversation, the rest of the chat 
     r.fake.message({ id: "om_x", chat: "oc_other", text: "闲聊" });
     await r.fake.until("heard", () => r.events.length === 5);
     assert.equal(r.threads.current("fs", "oc_other"), null);
+    // Peer bot @mention is accepted with fromBot: true; own app echo is still dropped.
+    r.fake.event("im.message.receive_v1", {
+      sender: { sender_id: { open_id: "ou_peer", app_id: "cli_peer" }, sender_type: "app", tenant_key: "tk1" },
+      message: {
+        message_id: "om_peer_bot",
+        chat_id: "oc_g",
+        chat_type: "group",
+        message_type: "text",
+        content: JSON.stringify({ text: "@_user_1 你好" }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" }, name: "Codex 机器人" }],
+      },
+    });
+    r.fake.event("im.message.receive_v1", {
+      sender: { sender_id: { app_id: "cli_test" }, sender_type: "app", tenant_key: "tk1" },
+      message: { message_id: "om_own_echo", chat_id: "oc_g", chat_type: "group", message_type: "text", content: JSON.stringify({ text: "own" }) },
+    });
+    await r.fake.until("peer bot heard", () => r.events.length === 6);
+    const peerEv = r.events[5]!;
+    assert.equal(peerEv.type, "message");
+    if (peerEv.type === "message") {
+      assert.deepEqual([peerEv.message.ts, peerEv.message.user, peerEv.message.addressed, peerEv.message.fromBot], ["om_peer_bot", "ou_peer", true, true]);
+    }
+    // A live bot event says sender_type "bot" with only its open_id: taken; this bot's own such echo is dropped.
+    r.fake.event("im.message.receive_v1", {
+      sender: { sender_id: { open_id: "ou_bot", union_id: "on_bot" }, sender_type: "bot", tenant_key: "tk1" },
+      message: { message_id: "om_own_live", chat_id: "oc_g", chat_type: "group", message_type: "text", content: JSON.stringify({ text: "own" }) },
+    });
+    r.fake.event("im.message.receive_v1", {
+      sender: { sender_id: { open_id: "ou_peer", union_id: "on_peer" }, sender_type: "bot", tenant_key: "tk1" },
+      message: {
+        message_id: "om_peer_live",
+        chat_id: "oc_g",
+        chat_type: "group",
+        message_type: "post",
+        content: JSON.stringify({ title: "", content: [[{ tag: "at", user_id: "@_user_1", user_name: "Codex 机器人" }, { tag: "text", text: " 帮看下" }]] }),
+        mentions: [{ key: "@_user_1", id: { open_id: "ou_bot", union_id: "on_bot" }, name: "Codex 机器人" }],
+      },
+    });
+    await r.fake.until("live peer bot heard", () => r.events.length === 7);
+    const liveEv = r.events[6]!;
+    assert.equal(liveEv.type, "message");
+    if (liveEv.type === "message") {
+      assert.deepEqual([liveEv.message.ts, liveEv.message.user, liveEv.message.addressed, liveEv.message.fromBot], ["om_peer_live", "ou_peer", true, true]);
+    }
   } finally {
     await r.close();
   }
@@ -444,10 +550,12 @@ test("surface: outside thread mode a group's thread is the group's conversation,
   }
 });
 
-test("surface: a turn for a message that called nobody shows no card until the agent does something, and one that says nothing takes its card back", async () => {
+test("surface: a turn for a message that called nobody shows no card until the agent does something, and a card is never taken back: it ends saying the turn is done (FB-145)", async () => {
   const r = await surfaceRig();
   try {
     const cards = () => r.fake.calls("POST", "/open-apis/im/v1/messages").length;
+    const recalls = () => r.fake.calls("DELETE", /^\/open-apis\/im\/v1\/messages\//).length;
+    const done = () => r.fake.calls("PUT", /^\/open-apis\/cardkit\/v1\/cards\//).length;
     const here = { channel: "oc_g", threadTs: "om_a" };
     r.fake.message({ id: "om_a", text: "看看", at: true });
     r.fake.message({ id: "om_b", text: "闲聊" });
@@ -462,14 +570,16 @@ test("surface: a turn for a message that called nobody shows no card until the a
     r.surface.working(here, "om_b", "", null);
     await settle();
     assert.equal(cards(), 0);
-    // It went to work, then said nothing: the card went up, and comes down.
+    // It went to work, then said nothing: the card went up, and stays, saying the turn is over (Feishu leaves
+    // 「撤回了一条消息」 in the chat for each one taken back).
     await r.t.adjust(1000);
     r.surface.working(here, "om_b", "正在运行命令…", null);
     await r.fake.until("card made", () => cards() === 1);
     await r.t.adjust(1000);
     r.surface.working(here, "om_b", "", null);
-    await r.fake.until("recalled", () => r.fake.calls("DELETE", /^\/open-apis\/im\/v1\/messages\//).length === 1);
-    assert.equal(r.fake.calls("PUT", /^\/open-apis\/cardkit\/v1\/cards\//).length, 0);
+    await r.fake.until("said done", () => done() === 1);
+    assert.equal(recalls(), 0, "never taken back");
+    assert.equal(JSON.stringify(r.fake.calls("PUT", /^\/open-apis\/cardkit\/v1\/cards\//)[0]!.body).includes("完成"), true, "the card says the turn is done");
     // It said something: no card for thinking, and none left to change.
     await r.t.adjust(1000);
     r.surface.working(here, "om_b", "正在思考…", null);
@@ -478,17 +588,17 @@ test("surface: a turn for a message that called nobody shows no card until the a
     await r.t.adjust(1000);
     r.surface.working(here, "om_b", "", null);
     await settle();
-    assert.equal(r.fake.calls("DELETE", /^\/open-apis\/im\/v1\/messages\//).length, 1);
+    assert.equal(done(), 1);
     assert.equal(cards(), 2, "the card before, and what it said");
-    // Called by an @: the card at once; kept saying the turn is over when Feishu will not recall it.
+    // Called by an @: the card at once; it ends saying the turn is over, though the agent said nothing.
     await r.t.adjust(1000);
     r.fake.answer("POST /open-apis/im/v1/messages", { code: 0, data: { message_id: "om_at" } });
     r.surface.working(here, "om_a", "正在思考…", null);
     await r.fake.until("card at once", () => cards() === 3);
-    r.fake.answer("DELETE /open-apis/im/v1/messages/om_at", { code: 230_000, msg: "too old" });
     await r.t.adjust(1000);
     r.surface.working(here, "om_a", "", null);
-    await r.fake.until("kept as done", () => r.fake.calls("PUT", /^\/open-apis\/cardkit\/v1\/cards\//).length === 1);
+    await r.fake.until("said done again", () => done() === 2);
+    assert.equal(recalls(), 0, "never taken back");
   } finally {
     await r.close();
   }
@@ -553,6 +663,40 @@ test("surface: turns woken by no one's message here (a letter, a notice), after 
     await r.t.adjust(1000);
     r.surface.working(here, "om_c", "正在思考…", null);
     await r.fake.until("card at once again", () => cards() === 3);
+  } finally {
+    await r.close();
+  }
+});
+
+test("surface: a card whose turn got only a station notice ends saying done too, never taken back (FB-145)", async () => {
+  const r = await surfaceRig();
+  try {
+    const cards = () => r.fake.calls("POST", "/open-apis/im/v1/messages").length;
+    const recalls = () => r.fake.calls("DELETE", /^\/open-apis\/im\/v1\/messages\//).length;
+    const done = () => r.fake.calls("PUT", /^\/open-apis\/cardkit\/v1\/cards\//).length;
+    const here = { channel: "oc_g", threadTs: "om_a" };
+    r.fake.message({ id: "om_a", text: "看看", at: true });
+    await r.fake.until("heard", () => r.events.length === 1);
+    // Called by an @: its card at once; the station posts a notice of its own (a failure, a switch) and the turn ends.
+    // (A start its account's cap queues says nothing of working, so it opens no card at all: sessions_actors `say`.)
+    r.fake.answer("POST /open-apis/im/v1/messages", { code: 0, data: { message_id: "om_card" } });
+    r.surface.working(here, "om_a", "正在思考…", null);
+    await r.fake.until("card at once", () => cards() === 1);
+    await r.surface.post(here, markNotice("⚠️ 已切换账号"), []);
+    await r.t.adjust(1000);
+    r.surface.working(here, "om_a", "", null);
+    await r.fake.until("its end shown", () => done() === 1);
+    assert.equal(recalls(), 0, "never taken back");
+    // The next turn's card, the agent answering, ends the same.
+    await r.t.adjust(1000);
+    r.fake.answer("POST /open-apis/im/v1/messages", { code: 0, data: { message_id: "om_card2" } });
+    r.surface.working(here, "om_a", "正在思考…", null);
+    await r.fake.until("card again", () => cards() === 3);
+    await r.surface.post(here, "好了", []);
+    await r.t.adjust(1000);
+    r.surface.working(here, "om_a", "", null);
+    await r.fake.until("done", () => done() === 2);
+    assert.equal(recalls(), 0);
   } finally {
     await r.close();
   }

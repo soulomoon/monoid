@@ -13,8 +13,9 @@ import { readFile } from "node:fs/promises";
 import {
   type AddBody, type DeviceBody, type Device, type GrantBody, type JoinBody, type RevokeBody, type SettingsBody, type Signed, type Kind, TIMEOUT_MAX, signedBytes, wellFormed,
   FULL_FOR, type FullBody,
-} from "../../../client/core-ts/src/rig-form.ts";
-import { type Entry, entryHash, personFold, signatureOk } from "../../../shared/lock.ts";
+} from "../../../shared/rig-form.ts";
+import { type Entry, activePersonKeys, entryHash, personChain, personFold, signatureOk } from "../../../shared/lock.ts";
+import { preservesRevocations } from "../../../shared/revocations.ts";
 import { PrivateFile } from "../ops/files.ts";
 import { Fibers } from "../ops/fibers.ts";
 import { log } from "../ops/log.ts";
@@ -161,6 +162,8 @@ export class RigGrants {
   #closed = false;
   /// Monotonic state revision for this process; stations ignore older snapshots that arrive out of order.
   #rev = 0;
+  /// Memoized active personal-lock keys by `(person, owner)` validated against `(chain.length, tipHash)`.
+  readonly #keysCache = new Map<string, { len: number; tip: string; keys: Set<string> }>();
 
   constructor(deps: GrantsDeps) {
     this.#d = deps;
@@ -180,6 +183,7 @@ export class RigGrants {
   /// The record as `text` says (none: nothing kept).
   #take(text: string | null): void {
     this.#kept = emptyKept();
+    this.#keysCache.clear();
     if (text === null) return;
     try {
       this.#kept = parseKept(JSON.parse(text));
@@ -250,7 +254,8 @@ export class RigGrants {
   }
 
   /// The person's own lock as brought (`chain`, the longest a station has): taken when it is the lock pinned for
-  /// `workspace` and goes on from the one kept.
+  /// `workspace` and goes on from the one kept, or reconciles via `personChain` + `preservesRevocations` (e.g. a
+  /// valid recovery-signed `chain.retire` fork).
   takeChain(workspace: string, chain: unknown): void {
     if (!Array.isArray(chain) || chain.length === 0) return;
     const self = this.#selfFor(workspace);
@@ -263,28 +268,138 @@ export class RigGrants {
       throw new Refusal("the lock brought is malformed");
     }
     if (genesis !== self.person) throw new Refusal("the lock brought is not the one this rig's person pinned on it");
-    if (brought.length <= kept.length) {
-      if (!brought.every((e, i) => same(e, kept[i]))) throw new Refusal("the lock brought is at odds with the one this rig has of its person");
+    const common = Math.min(brought.length, kept.length);
+    let diverges = false;
+    for (let i = 0; i < common; i++) {
+      if (!same(brought[i], kept[i])) {
+        diverges = true;
+        break;
+      }
+    }
+    if (!diverges) {
+      if (brought.length <= kept.length) return;
+      try {
+        personFold(brought, self.owner);
+      } catch (error) {
+        throw new Refusal(`the lock brought does not hold: ${(error as Error).message}`);
+      }
+      this.#kept.chains[self.person] = [...brought];
+      this.#keysCache.clear();
+      this.#purgeStalePersonState(workspace, self.person);
       return;
     }
-    if (!kept.every((e, i) => same(e, brought[i]))) throw new Refusal("the lock brought is at odds with the one this rig has of its person");
     try {
       personFold(brought, self.owner);
     } catch (error) {
       throw new Refusal(`the lock brought does not hold: ${(error as Error).message}`);
     }
-    this.#kept.chains[self.person] = brought;
+    let chosen: Entry[];
+    try {
+      const combined = [...kept, ...brought];
+      chosen = personChain(combined, self.person).at.map((i) => combined[i]!);
+      personFold(chosen, self.owner);
+    } catch (error) {
+      throw new Refusal(`the lock brought does not hold: ${(error as Error).message}`);
+    }
+    const sameAsKept = chosen.length === kept.length && chosen.every((e, i) => same(e, kept[i]));
+    if (sameAsKept || !preservesRevocations(kept, chosen, entryHash)) {
+      throw new Refusal("the lock brought is at odds with the one this rig has of its person");
+    }
+    this.#kept.chains[self.person] = [...chosen];
+    this.#keysCache.clear();
+    this.#purgeStalePersonState(workspace, self.person);
+  }
+
+  /// Purge grants, open settings, and devices signed by keys no longer active on `person` (including after
+  /// `chain.retire`), stopping running tasks and cutting device connections across all workspaces sharing `person`.
+  #purgeStalePersonState(workspace: string, person: string): void {
+    const targets = new Set<string>([workspace]);
+    for (const w of this.#d.workspaces()) {
+      if (w.person === person) targets.add(w.workspace);
+    }
+    for (const [w, bound] of Object.entries(this.#kept.wsPersons)) {
+      if (bound === person) targets.add(w);
+    }
+    const purged: { ws: string; removedDevs: string[] }[] = [];
+    for (const tw of targets) {
+      const sw = this.#d.selfFor(tw);
+      if (sw === null || sw.person !== person) continue;
+      const keys = this.#keys(sw);
+      let wsChanged = false;
+      const removedDevs: string[] = [];
+      const s = this.#kept.settings[tw];
+      if (s !== undefined && !keys.has(s.sig.key)) {
+        if (s.body.sub === sw.owner) recordSettingsFloor(this.#kept, tw, sw.person, s.body.seq);
+        delete this.#kept.settings[tw];
+        wsChanged = true;
+      }
+      const wsGrants = this.#kept.scopedGrants[tw];
+      if (wsGrants !== undefined) {
+        for (const [req, live] of Object.entries(wsGrants)) {
+          if (!keys.has(live.signed.sig.key)) {
+            delete wsGrants[req];
+            wsChanged = true;
+          }
+        }
+        if (Object.keys(wsGrants).length === 0) delete this.#kept.scopedGrants[tw];
+      }
+      const wsDevs = this.#kept.devices[tw];
+      if (wsDevs !== undefined) {
+        for (const [devId, dev] of Object.entries(wsDevs)) {
+          if (!keys.has(dev.sig.key)) {
+            delete wsDevs[devId];
+            removedDevs.push(devId);
+            wsChanged = true;
+          }
+        }
+        if (Object.keys(wsDevs).length === 0) delete this.#kept.devices[tw];
+      }
+      const wsDevSettings = this.#kept.deviceSettings[tw];
+      if (wsDevSettings !== undefined) {
+        for (const [devId, ds] of Object.entries(wsDevSettings)) {
+          if (!keys.has(ds.sig.key)) {
+            if (ds.body.sub === sw.owner) recordDeviceSettingsFloor(this.#kept, tw, sw.person, devId, ds.body.seq);
+            delete wsDevSettings[devId];
+            wsChanged = true;
+          }
+        }
+        if (Object.keys(wsDevSettings).length === 0) delete this.#kept.deviceSettings[tw];
+      }
+      if (wsChanged) purged.push({ ws: tw, removedDevs });
+    }
     this.#save();
+    if (purged.length > 0) {
+      for (const { ws: tw, removedDevs } of purged) {
+        if (!this.open(tw)) {
+          for (const r of this.#d.running()) {
+            if (r.workspace === tw && this.#grantOf(tw, r.station, r.session) === null) void this.#d.stop(tw, r.station, r.session);
+          }
+        }
+        for (const devId of removedDevs) this.#d.cut?.(tw, devId, null, null);
+        for (const devId of Object.keys(this.#kept.devices[tw] ?? {})) {
+          if (!this.open(tw) && !this.#deviceOpen(tw, devId)) this.#d.cut?.(tw, devId, null, null);
+        }
+        this.#d.changed(tw);
+      }
+      this.#look();
+    }
   }
 
   #keys(self: RigWs): Set<string> {
     const chain = this.#kept.chains[self.person];
     if (chain === undefined || chain.length === 0) return new Set();
+    let tip: string;
     try {
-      return new Set(personFold(chain, self.owner).devices.map((d) => d.key));
+      tip = entryHash(chain[chain.length - 1]!);
     } catch {
       return new Set();
     }
+    const ck = `${self.person}\0${self.owner}`;
+    const hit = this.#keysCache.get(ck);
+    if (hit !== undefined && hit.len === chain.length && hit.tip === tip) return hit.keys;
+    const keys = activePersonKeys(chain, self.owner);
+    this.#keysCache.set(ck, { len: chain.length, tip, keys });
+    return keys;
   }
 
   #checked<B extends { sub: string; ws: string; rig: string }>(workspace: string, kind: Kind, signed: unknown): Signed<B> {
@@ -444,15 +559,17 @@ export class RigGrants {
   }
 
   #deviceOpen(workspace: string, id: string): boolean {
+    const self = this.#d.selfFor(workspace);
     const s = this.#kept.deviceSettings[workspace]?.[id];
-    return s !== undefined && s.body.open;
+    return self !== null && s !== undefined && s.body.open && this.#keys(self).has(s.sig.key);
   }
 
   /// Why a chat may not reach device `id` here now, or null.
   deviceRefusal(workspace: string, station: string, session: string, id: string, use = true): string | null {
     const self = this.#d.selfFor(workspace);
     if (self === null) return "this rig is of another workspace";
-    if (!(id in (this.#kept.devices[workspace] ?? {}))) return "no such device on this rig";
+    const dev = this.#kept.devices[workspace]?.[id];
+    if (dev === undefined || !this.#keys(self).has(dev.sig.key)) return "no such device on this rig";
     if (this.open(workspace) || this.#deviceOpen(workspace, id)) return null;
     if (use) this.#look();
     const live = this.#grantOf(workspace, station, session) ?? this.#deviceGrantOf(workspace, station, session, id);
@@ -462,9 +579,12 @@ export class RigGrants {
   }
 
   #deviceGrantOf(workspace: string, station: string, session: string, id: string): Live | null {
+    const self = this.#d.selfFor(workspace);
+    if (self === null) return null;
+    const keys = this.#keys(self);
     for (const live of Object.values(this.#kept.scopedGrants[workspace] ?? {})) {
       const b = live.signed.body;
-      if (b.ws === workspace && b.station === station && b.session === session && b.device === id) return live;
+      if (b.ws === workspace && b.station === station && b.session === session && b.device === id && keys.has(live.signed.sig.key)) return live;
     }
     return null;
   }
@@ -637,13 +757,24 @@ export class RigGrants {
   open(workspace: string): boolean {
     const self = this.#d.selfFor(workspace);
     const s = this.#kept.settings[workspace];
-    return self !== null && s !== undefined && s.body.device === undefined && s.body.open && s.body.rig === self.id && s.body.ws === self.workspace;
+    return (
+      self !== null &&
+      s !== undefined &&
+      s.body.device === undefined &&
+      s.body.open &&
+      s.body.rig === self.id &&
+      s.body.ws === self.workspace &&
+      this.#keys(self).has(s.sig.key)
+    );
   }
 
   #grantOf(workspace: string, station: string, session: string): Live | null {
+    const self = this.#d.selfFor(workspace);
+    if (self === null) return null;
+    const keys = this.#keys(self);
     for (const live of Object.values(this.#kept.scopedGrants[workspace] ?? {})) {
       const b = live.signed.body;
-      if (b.ws === workspace && b.station === station && b.session === session && b.device === undefined) return live;
+      if (b.ws === workspace && b.station === station && b.session === session && b.device === undefined && keys.has(live.signed.sig.key)) return live;
     }
     return null;
   }
@@ -676,7 +807,10 @@ export class RigGrants {
     if (self === null) return "this rig is of another workspace";
     if (this.open(workspace)) return null;
     this.#look();
-    const lives = Object.values(this.#kept.scopedGrants[workspace] ?? {}).filter((g) => g.signed.body.ws === workspace && g.signed.body.station === station && g.signed.body.device === undefined);
+    const keys = this.#keys(self);
+    const lives = Object.values(this.#kept.scopedGrants[workspace] ?? {}).filter(
+      (g) => g.signed.body.ws === workspace && g.signed.body.station === station && g.signed.body.device === undefined && keys.has(g.signed.sig.key),
+    );
     if (lives.length === 0) return "no chat of that station has a grant of this one";
     for (const live of lives) this.#used(live);
     return null;
@@ -691,20 +825,23 @@ export class RigGrants {
     const self = this.#d.selfFor(workspace);
     if (self === null) return null;
     this.#look();
+    const keys = this.#keys(self);
     const wsDevices = this.#kept.devices[workspace] ?? {};
     const wsDevSettings = this.#kept.deviceSettings[workspace] ?? {};
     return {
       owner: self.owner,
       person: self.person,
       open: this.open(workspace),
-      settings: this.#kept.settings[workspace]?.body.seq ?? 0,
+      settings: this.#kept.settings[workspace] && keys.has(this.#kept.settings[workspace]!.sig.key) ? this.#kept.settings[workspace]!.body.seq : 0,
       grants: Object.values(this.#kept.scopedGrants[workspace] ?? {})
-        .filter((g) => g.signed.body.ws === workspace)
+        .filter((g) => g.signed.body.ws === workspace && keys.has(g.signed.sig.key))
         .map((g) => {
           const b = g.signed.body;
           return { request: b.request, station: b.station, session: b.session, chat: b.chat, title: b.title, by: b.by, timeout: b.timeout, exp: b.exp, until: this.#until(g), ...(b.device !== undefined ? { device: b.device } : {}) };
         }),
-      devices: Object.values(wsDevices).map((d) => ({ ...d.body.device, open: this.#deviceOpen(workspace, d.body.device.id), settings: wsDevSettings[d.body.device.id]?.body.seq ?? 0 })),
+      devices: Object.values(wsDevices)
+        .filter((d) => keys.has(d.sig.key))
+        .map((d) => ({ ...d.body.device, open: this.#deviceOpen(workspace, d.body.device.id), settings: wsDevSettings[d.body.device.id] && keys.has(wsDevSettings[d.body.device.id]!.sig.key) ? wsDevSettings[d.body.device.id]!.body.seq : 0 })),
     };
   }
 

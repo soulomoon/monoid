@@ -96,10 +96,10 @@ import type { SpanContext } from "../trace.ts";
 import { equal, fromUtf8, get, hex, isObject, sha256, utf8 } from "../util.ts";
 import {
   type BoxCert, type BrowseAnswer, type CrossListing, type Deny, type DiscoverableVault, type Grant, type Item, type JoinAsk, type JoinDismiss, type KeyAsk, type Listing, type Plain, type Request, type Save, type Scope, type Vault,
-  SCOPES, TAG, allows, askOk, askOwners, boxPublic, decrypt, encryptWith, fromWords, grantContext, itemContext, joinAskOk, joinDismissOk, keyContext, openSeal, readWords, recoveryNextKey, recoveryPair, recoverySignPair, recoveryWsTag, saveContext, rulesCrypto, sealWith, sign, signPersonRecoveryPub, signPersonSucceed, signedOk, toWords, trySealWith, usableBoxKey,
+  SCOPES, TAG, allows, askOk, askOwners, boxPublic, decrypt, encryptWith, fromWords, grantContext, itemContext, joinAskOk, joinDismissOk, keyContext, openSeal, readWords, recoveryNextKey, recoveryPair, recoverySignPair, recoveryWsTag, saveContext, rulesCrypto, sealWith, sign, signPersonRecoveryGenesis, signPersonRecoveryPub, signPersonSucceed, signedOk, toWords, trySealWith, usableBoxKey,
 } from "../vault/crypto.ts";
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../../rules/js/rules.js";
+import * as rules from "../rules-frozen.js";
 import { type Checked, type Device as LockDevice, type ExtraDevice, checkLock } from "../vault/lock-check.ts";
 import * as oauth from "../vault/oauth.ts";
 import { ofAddress } from "../workspace.ts";
@@ -445,9 +445,6 @@ function queueAndFlushPersonRecovery(
       }
     }
     if (pushed) {
-      if (typeof personal.deliverNow === "function") {
-        yield* Effect.ignore(personal.deliverNow(sub), { log: "Unhandled", message: "personal lock recovery_pub deliver" });
-      }
       if (typeof personal.pushPinnedNow === "function") {
         yield* Effect.ignore(personal.pushPinnedNow(sub), { log: "Unhandled", message: "personal lock recovery_pub push" });
       }
@@ -756,6 +753,9 @@ type Held = {
   /// Non-safe-mode teammates' personal chains returned by `GET /vault/boxes` (folded & verified locally in
   /// `personalLockOf`; never replaces this person's own pinned personal lock).
   memberChains?: Record<string, Entry[]>;
+  /// Historical/alternate teammate personal chains returned by `GET /vault/boxes` (`chainPaths`), used to verify
+  /// legitimate cross-root `recovery_succeeds` / `chain.retire { successor }` transitions in shared vaults (Astra #2).
+  memberChainPaths?: Record<string, Entry[][]>;
   /// Non-safe-mode own historical/alternate personal chains returned by `GET /vault/boxes` (`ownChains` +
   /// `chains[ownerSub]`), keyed by 64-hex genesis hash. Never alters `personalLockOf`; used strictly by `vault.recover`
   /// to verify prior roots carrying `recovery_pubs[wsTag]` on fresh devices after `replace`.
@@ -866,6 +866,33 @@ type Mem = {
   preRegOld: Set<string>;
   /// Immutable snapshots created by `vault.setupPreview` and consumed by `vault.setup` (bounded, 10-min TTL).
   setupSnapshots: Map<string, SetupSnapshot>;
+  /// Per-workspace memo for `askAnswers`, verified by live object references on every call (fail-open).
+  askMemo: Map<string, AskWsMemo>;
+};
+type AskWsMemo = {
+  lock: Checked | CoreError;
+  hRaw: unknown;
+  h: Held;
+  known: string;
+  unread: boolean;
+  signer: string | null;
+  memBox: string | null | undefined;
+  keptBox: unknown;
+  self: { device: string; sub: string } | null;
+  untrusted: boolean;
+  mineLoaded: boolean;
+  mineCert: BoxCert | undefined;
+  setUp: boolean | undefined;
+  activeVaults: Vault[] | undefined;
+  saveTargetsLoaded: boolean;
+  saveTargets: readonly { id: string; name: string; workspace?: boolean }[] | undefined;
+  answers: Map<string, { itemsRaw: unknown; answer: AskAnswer }>;
+  browseMemo?: {
+    ownerSub: string | null;
+    myBox: string | null | undefined;
+    others: { ws: string; owner: string; unread: boolean; lock: Checked | CoreError | null; hRaw: unknown; tookRaw: unknown; lockHeldRaw: unknown; pinned: unknown; wsName: string; itemsRaws: unknown[] }[];
+    answer: AskAnswer;
+  };
 };
 type SetupSnapshotEntry = {
   record: PreRegDeviceKey;
@@ -889,7 +916,7 @@ const SETUP_SNAPSHOT_MAX = 16;
 const mems = new WeakMap<Inner, Mem>();
 const mem = (inner: Inner): Mem => {
   let m = mems.get(inner);
-  if (!m) mems.set(inner, (m = { keys: new Map(), checked: new Map(), box: undefined, giving: new Map(), refused: new Map(), certLocks: new Map(), askGen: new Map(), askFallback: new Set(), out: new Map(), boxInit: Semaphore.makeUnsafe(1), autoBoxing: new Set(), cameRead: new Set(), browseRead: new Set(), settledRequests: new Set(), dismissCursors: new Map(), cancelledCursors: new Map(), preRegging: new Set(), preRegBlocked: new Set(), preRegInFlight: new Map(), preRegGen: new Map(), preRegLastAt: new Map(), setupTurns: new Map(), recoveryStateLocks: new Map(), recoveryStateGen: new Map(), lastSignedBoxAt: new Map(), boxAtLocks: new Map(), preRegSentLocks: new Map(), preRegOld: new Set(), setupSnapshots: new Map() }));
+  if (!m) mems.set(inner, (m = { keys: new Map(), checked: new Map(), box: undefined, giving: new Map(), refused: new Map(), certLocks: new Map(), askGen: new Map(), askFallback: new Set(), out: new Map(), boxInit: Semaphore.makeUnsafe(1), autoBoxing: new Set(), cameRead: new Set(), browseRead: new Set(), settledRequests: new Set(), dismissCursors: new Map(), cancelledCursors: new Map(), preRegging: new Set(), preRegBlocked: new Set(), preRegInFlight: new Map(), preRegGen: new Map(), preRegLastAt: new Map(), setupTurns: new Map(), recoveryStateLocks: new Map(), recoveryStateGen: new Map(), lastSignedBoxAt: new Map(), boxAtLocks: new Map(), preRegSentLocks: new Map(), preRegOld: new Set(), setupSnapshots: new Map(), askMemo: new Map() }));
   return m;
 };
 const setupTurn = (inner: Inner, sub: string): ReturnType<typeof Semaphore.makeUnsafe> => {
@@ -919,8 +946,8 @@ export const memberNotInLock = (e: CoreError): boolean =>
 /// The station refused a vault's key because the device it names, or the signer, is not in the lock.
 export const rootMissingRefusal = (e: CoreError): boolean =>
   e.code === "vault_invalid" && (e.coded !== undefined
-    ? (e.coded.key === "station.refused.vault.keyDeviceGone" || e.coded.key === "station.refused.vault.signerGone")
-    : (e.message.includes("not an app device in the lock") || e.message.includes("signed by one of its owner's devices in the lock")));
+    ? ["station.refused.vault.keyDeviceGone", "station.refused.vault.signerGone", "station.refused.vault.personalKeyDeviceGone", "station.refused.vault.personalSignerGone", "station.refused.vault.personalLockRetired"].includes(e.coded.key)
+    : (e.message.includes("not an app device in the lock") || e.message.includes("signed by one of its owner's devices in the lock") || e.message.includes("lock is retired") || e.message.includes("this personal lock has been retired")));
 
 const EMPTY: Held = { vaults: {}, at: {}, boxes: {}, requests: {}, asked: {}, refused: {}, on: {}, keeps: [], plain: {}, plainOn: [], uses: {}, hidden: {} };
 const arr = (v: unknown): J[] => (Array.isArray(v) ? v : []);
@@ -935,6 +962,49 @@ const isLockTrustRefusal = (e: CoreError): boolean =>
 /// (`vault_invalid`, `vault_not_owner`, etc.): the device keeps what it signed locally and spreads it once a station can.
 const localFallback = (e: CoreError) =>
   e.status === undefined || e.status >= 500 || e.status === 408 || e.status === 429 || e.status === 404 || e.code === "vault_needs_lock" || e.code === "vault_handover";
+
+/// A station's definite refusal of what this device signed, by its rules or lock: said again however often it is sent,
+/// never one that failed on the way, a station busy or one from before (`localFallback`). What every station asked
+/// refused so is not kept here to bring later (FB-147: a box certificate kept that every station refused showed this
+/// device set up, and its 保存 refused as a device not on the lock). Not a receipt of another certificate
+/// (`vault_box_unconfirmed`: the station took one; kept here to bring again). By its code alone, as the Pion core reads
+/// it (`vault_rule_refused`).
+const RULE_REFUSED = ["vault_invalid", "lock_unconfirmed", "vault_not_device", "vault_not_admin"];
+export const ruleRefused = (e: CoreError): boolean => RULE_REFUSED.includes(e.code);
+
+/// Definite non-connectivity refusals from a targeted `mine` item write that pass through as-is instead of mapping
+/// to `vault_mine_untaken`.
+const MINE_DEFINITE_CODES = new Set([
+  "auth_stale",
+  "vault_conflict",
+  "vault_invalid",
+  "vault_unknown",
+  "vault_unwritten",
+  "vault_mine_shared",
+  "vault_not_admin",
+  "vault_not_owner",
+  "vault_not_device",
+  "vault_locked",
+  "vault_read_only",
+  "lock_unconfirmed",
+  "pending_auth_confirm",
+  "invalid_params",
+  "signed_out",
+  "forbidden",
+  "unauthorized",
+  "unsupported",
+]);
+
+/// Whether a targeted `mine` item write failure means the requesting station could not take it right now
+/// (connectivity, hub/mesh/sleep/timeout, handover, lock pending, 5xx/408/429, or no-status transport error), as
+/// opposed to a deterministic refusal (`vault_invalid`, `vault_conflict`, `vault_unknown`, `auth_stale`, other 4xx)
+/// that passes through as-is.
+const mineUntaken = (e: CoreError): boolean => {
+  if (e.code === "vault_needs_lock" || e.code === "vault_handover") return true;
+  if (MINE_DEFINITE_CODES.has(e.code)) return false;
+  if (e.status !== undefined && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) return false;
+  return true;
+};
 
 function held(inner: Inner, ws: string): Held {
   const h = inner.data.record("vault", ws);
@@ -1100,7 +1170,17 @@ function personalExtras(inner: Inner, ws: string, sub: string): { memberChains: 
 /// The same object while the lock pinned, teammates' chains and member roles do not move. Their lock begun nowhere
 /// yet (`none`): one naming none of their devices, so a secret to keep is shown and 开启 begins it (`Vaults.setup`);
 /// this device outside it or replaced: an error, the page offering to be approved there.
-const personalLocks = new WeakMap<Inner, Map<string, { at: string; lock: Checked | CoreError }>>();
+type PersonalLockKept = {
+  at: string;
+  lock: Checked | CoreError;
+  sub: string;
+  standing: string;
+  entries: readonly Entry[];
+  vaultRec: unknown;
+  wsView: J;
+  mySigner: string | null;
+};
+const personalLocks = new WeakMap<Inner, Map<string, PersonalLockKept>>();
 
 /// Whether the lock a workspace's vault goes by is not read from the device yet at start: the person's own, where it is
 /// not in safe mode (`PersonalLock.loaded`). Till then that lock names none of their devices, and what is shown would say
@@ -1139,6 +1219,23 @@ function personalLockOf(inner: Inner, ws: string): Checked | CoreError {
   const standing = personal.standing(sub);
   if (standing === "outside" || standing === "replaced") return new CoreError("vault_personal_outside", t("core-misc.vault.notTrusted"));
   const entries = personal.pinnedOf(sub);
+  const vaultRec = inner.data.record("vault", ws);
+  const wsView = view(inner, ws);
+  const mySigner = signerShown(inner);
+  let of = personalLocks.get(inner);
+  if (of === undefined) personalLocks.set(inner, (of = new Map()));
+  const had = of.get(ws);
+  if (
+    had !== undefined
+    && had.sub === sub
+    && had.standing === standing
+    && had.entries === entries
+    && had.vaultRec === vaultRec
+    && had.wsView === wsView
+    && had.mySigner === mySigner
+  ) {
+    return had.lock;
+  }
   const last = entries[entries.length - 1];
   const { memberChains, memberRoles } = personalExtras(inner, ws, sub);
   const chainSig = Object.keys(memberChains).sort().map((k) => {
@@ -1154,15 +1251,19 @@ function personalLockOf(inner: Inner, ws: string): Checked | CoreError {
     }
     return `${k}:${ch.length}:${h}`;
   }).join(",");
-  const mySigner = signerShown(inner);
   const roleSig = Object.keys(memberRoles).sort().map((k) => `${k}:${memberRoles[k]!}`).join(",");
   const at = `${standing}/${sub}/${entries.length}/${last === undefined ? "" : entryHash(last)}|${chainSig}|${roleSig}|${mySigner ?? ""}`;
-  let of = personalLocks.get(inner);
-  if (of === undefined) personalLocks.set(inner, (of = new Map()));
-  const had = of.get(ws);
-  if (had?.at === at) return had.lock;
+  if (had?.at === at) {
+    had.sub = sub;
+    had.standing = standing;
+    had.entries = entries;
+    had.vaultRec = vaultRec;
+    had.wsView = wsView;
+    had.mySigner = mySigner;
+    return had.lock;
+  }
   const lock = personalChecked(ws, sub, entries, memberChains, memberRoles, mySigner);
-  of.set(ws, { at, lock });
+  of.set(ws, { at, lock, sub, standing, entries, vaultRec, wsView, mySigner });
   return lock;
 }
 
@@ -1344,13 +1445,14 @@ function mergeMemberChain(
 
 /// `sub`'s own lock of `entries` (none: one naming no device) merged with verified teammates' personal chains and
 /// workspace roles as a vault's lock of workspace `ws` (`personalLockOf`).
-function personalChecked(
+export function personalChecked(
   ws: string,
   sub: string,
   entries: readonly Entry[],
   memberChains?: Record<string, readonly Entry[]>,
   memberRoles?: Record<string, string>,
   mySigner: string | null = null,
+  allowRetiredHistorical = false,
 ): Checked | CoreError {
   const ownRole = memberRoles?.[sub] ?? "owner";
   const members = new Map<string, string>([[sub, ownRole]]);
@@ -1368,7 +1470,9 @@ function personalChecked(
     const out = timed("vault.personal", () => rules.person_fold_js(entries, sub, personCrypto)) as J;
     if ("error" in out) return new CoreError("vault_lock_invalid", `the person's own lock does not check out: ${out.error}`);
     head = String(out.head);
-    const ds = out.devices as { id: string; sign_key?: string; sign_keys?: string[] }[];
+    // `allowRetiredHistorical` is strictly for historical pre-replace vault re-anchoring verification (`buildVerifiedRoots`),
+    // NEVER for live signing or device admission.
+    const ds = out.retired === true && !allowRetiredHistorical ? [] : (out.devices as { id: string; sign_key?: string; sign_keys?: string[] }[]);
     for (const d of ds) {
       const had = devices.get(d.id);
       const prev = signKeys.get(d.id) ?? [];
@@ -1390,7 +1494,7 @@ function personalChecked(
       if (mSub === sub || !Array.isArray(mChain) || mChain.length === 0) continue;
       try {
         const mout = timed("vault.personal", () => rules.person_fold_js(mChain, mSub, personCrypto)) as J;
-        if (!("error" in mout) && Array.isArray(mout.devices)) {
+        if (!("error" in mout) && mout.retired !== true && Array.isArray(mout.devices)) {
           for (const d of mout.devices as { id: string; sign_key?: string; sign_keys?: string[] }[]) {
             if (typeof d?.id !== "string") continue;
             const nextKeys = Array.isArray(d.sign_keys) ? d.sign_keys : [];
@@ -2422,7 +2526,44 @@ function readStationChecked(inner: Inner, address: string, opts?: { force?: bool
               const chosen = mergeMemberChain(nextChains[mSub], mChain, mSub, ws, h.vaults, mergedBoxes, incomingChainPaths[mSub]);
               if (chosen !== null) nextChains[mSub] = chosen;
             }
+            const nextPaths: Record<string, Entry[][]> = { ...(h.memberChainPaths ?? {}) };
+            const prevMemberChains = h.memberChains ?? {};
+            for (const [mSub, prevC] of Object.entries(prevMemberChains)) {
+              const curC = nextChains[mSub];
+              if (Array.isArray(prevC) && prevC.length > 0 && Array.isArray(curC) && curC.length > 0) {
+                try {
+                  if (entryHash(prevC[0]!) !== entryHash(curC[0]!)) {
+                    const existing = nextPaths[mSub] ?? [];
+                    if (!existing.some((p) => p.length > 0 && entryHash(p[0]!) === entryHash(prevC[0]!))) {
+                      nextPaths[mSub] = [...existing, [...prevC]];
+                    }
+                  }
+                } catch {
+                  // ignore malformed
+                }
+              }
+            }
             h.memberChains = nextChains;
+            if (Object.keys(nextPaths).length > 0) h.memberChainPaths = nextPaths;
+          }
+          if (Object.keys(incomingChainPaths).length > 0) {
+            const nextPaths: Record<string, Entry[][]> = { ...(h.memberChainPaths ?? {}) };
+            for (const [mSub, paths] of Object.entries(incomingChainPaths)) {
+              if (!allowed(mSub)) continue;
+              const byRoot = new Map<string, Entry[]>();
+              for (const p of [...(nextPaths[mSub] ?? []), ...paths]) {
+                if (!Array.isArray(p) || p.length === 0) continue;
+                try {
+                  const r = entryHash(p[0]!);
+                  const prev = byRoot.get(r);
+                  if (!prev || p.length > prev.length) byRoot.set(r, p);
+                } catch {
+                  // ignore malformed
+                }
+              }
+              if (byRoot.size > 0) nextPaths[mSub] = [...byRoot.values()];
+            }
+            h.memberChainPaths = nextPaths;
           }
           if (ownerSubNow !== null && incomingOwnChains.length > 0) {
             const mergedOwn = mergeOwnStationChains(
@@ -3722,89 +3863,204 @@ function vaultNoKey(
   return personalVaults.length > 0 && !personalVaults.some(keyed);
 }
 
+const ASK_ANSWER_ELSEWHERE: AskAnswer = Object.freeze({ answer: "elsewhere" });
+const ASK_ANSWER_NOKEY_BROWSE: AskAnswer = Object.freeze({ answer: "noKey", browseWorkspaces: 0, browseItems: 0 });
+const ASK_ANSWERS_MOST = 256;
+
 export function askAnswers(inner: Inner, ws: string, asks: { request: string; save: boolean; browse?: boolean; crossWs?: string }[]): AskAnswer[] {
   const lock = lockOf(inner, ws);
   const plain = plainMode(inner, ws);
-  if (!able(inner) && !plain) return asks.map(() => ({ answer: "elsewhere" }));
-  const h = held(inner, ws);
-  const lastsOf = (r: Request | undefined): Scope =>
-    r === undefined
-      ? "chat"
-      : r.vault === PLAIN
-        ? (h.plain[r.item]?.listing?.lasts ?? h.plainLasts?.lasts ?? "chat")
-        : (items(inner, ws, r.vault)[r.item]?.listing?.lasts ?? h.vaults[r.vault]?.lasts ?? "chat");
+  if (!able(inner) && !plain) return asks.map(() => ASK_ANSWER_ELSEWHERE);
+  const hRaw = inner.data.record("vault", ws);
   // (the lock not read from the device yet: answered as keyed here, its press waiting for it, `lockUnread`; one about
   // another workspace's secrets by that one's. Likewise one the cloud said is begun that no station was read for yet,
   // `unverified`: its press reads them, `lockRead`, never 开启 asked of a lock that may be begun elsewhere)
   const known = personalKnown(inner, ws);
   const unread = lockUnread(inner, ws) || known === "unverified";
-  const self = lock instanceof CoreError ? null : me(lock, signerShown(inner));
+  const signer = signerShown(inner);
+  const m = mem(inner);
+  const memBox = m.box;
+  const keptBox = memBox !== undefined ? undefined : inner.data.record(KEYS_SHOWN, "box");
+  let wsMemo = m.askMemo.get(ws);
+  if (
+    wsMemo === undefined
+    || wsMemo.lock !== lock
+    || wsMemo.hRaw !== hRaw
+    || wsMemo.known !== known
+    || wsMemo.unread !== unread
+    || wsMemo.signer !== signer
+    || wsMemo.memBox !== memBox
+    || wsMemo.keptBox !== keptBox
+  ) {
+    const h: Held = isObject(hRaw) ? { ...EMPTY, ...(hRaw as Partial<Held>) } : EMPTY;
+    const self = lock instanceof CoreError ? null : me(lock, signer);
+    wsMemo = {
+      lock,
+      hRaw,
+      h,
+      known,
+      unread,
+      signer,
+      memBox,
+      keptBox,
+      self,
+      untrusted: lock instanceof CoreError || (self === null && known === "known"),
+      mineLoaded: false,
+      mineCert: undefined,
+      setUp: undefined,
+      activeVaults: undefined,
+      saveTargetsLoaded: false,
+      saveTargets: undefined,
+      answers: new Map(),
+      browseMemo: undefined,
+    };
+    if (m.askMemo.size >= 32 && !m.askMemo.has(ws)) m.askMemo.clear();
+    m.askMemo.set(ws, wsMemo);
+  }
+  const h = wsMemo.h;
+  const self = wsMemo.self;
+  const untrusted = wsMemo.untrusted;
+  const boxForMine = (mine: BoxCert | undefined): string | null | undefined => {
+    if (memBox !== undefined) return memBox;
+    return keptBox === null || typeof keptBox === "string" ? keptBox : mine?.box;
+  };
   // (this device's box certificate the lock vouches for, its key the one kept here: as the `vaults` topic's setUp)
-  let mineLoaded = false;
-  let mineCert: BoxCert | undefined;
   const mineOf = (): BoxCert | undefined => {
-    if (mineLoaded) return mineCert;
-    mineLoaded = true;
+    if (wsMemo!.mineLoaded) return wsMemo!.mineCert;
+    wsMemo!.mineLoaded = true;
     if (lock instanceof CoreError || self === null) return undefined;
-    return (mineCert = boxFor(h, lock, self.device, self.sub));
+    return (wsMemo!.mineCert = boxFor(h, lock, self.device, self.sub));
   };
-  let setUp: boolean | undefined;
   const isSetUp = (): boolean => {
-    if (setUp !== undefined) return setUp;
+    if (wsMemo!.setUp !== undefined) return wsMemo!.setUp;
     const mine = mineOf();
-    return (setUp = mine !== undefined && mine.box === boxShown(inner, mine));
+    return (wsMemo!.setUp = mine !== undefined && mine.box === boxForMine(mine));
   };
-  let activeVaults: Vault[] | undefined;
   const activeMemberVaults = (): Vault[] => {
-    if (activeVaults !== undefined) return activeVaults;
-    if (lock instanceof CoreError || self === null) return (activeVaults = []);
-    return (activeVaults = Object.values(h.vaults).filter((v) => !v.deleted && trusted(lock, v) && v.members.includes(self.sub)));
+    if (wsMemo!.activeVaults !== undefined) return wsMemo!.activeVaults;
+    if (lock instanceof CoreError || self === null) return (wsMemo!.activeVaults = []);
+    return (wsMemo!.activeVaults = Object.values(h.vaults).filter((v) => !v.deleted && trusted(lock, v) && v.members.includes(self.sub)));
   };
-  let saveTargetsCache: { id: string; name: string; workspace?: boolean }[] | null | undefined;
   const keyedTargets = (): { id: string; name: string; workspace?: boolean }[] | undefined => {
-    if (saveTargetsCache !== undefined) return saveTargetsCache ?? undefined;
-    if (plain || lock instanceof CoreError || self === null) return (saveTargetsCache = null), undefined;
+    if (wsMemo!.saveTargetsLoaded) return wsMemo!.saveTargets as { id: string; name: string; workspace?: boolean }[] | undefined;
+    wsMemo!.saveTargetsLoaded = true;
+    if (plain || lock instanceof CoreError || self === null) return (wsMemo!.saveTargets = undefined);
     const mine = mineOf();
-    if (mine === undefined || mine.box !== boxShown(inner, mine)) return (saveTargetsCache = null), undefined;
+    if (mine === undefined || mine.box !== boxForMine(mine)) return (wsMemo!.saveTargets = undefined);
     const keyed = activeMemberVaults().filter((v) => v.keys.some((k) => k.cert.device === self.device && k.cert.box === mine.box));
-    if (keyed.length <= 1) return (saveTargetsCache = null), undefined;
+    if (keyed.length <= 1) return (wsMemo!.saveTargets = undefined);
     const cmp = (a: Vault, b: Vault) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id < b.id ? -1 : 1);
     const personal = keyed.filter((v) => v.scope !== "workspace").sort(cmp);
     const workspace = keyed.filter((v) => v.scope === "workspace").sort(cmp);
-    saveTargetsCache = [...personal, ...workspace].map((v) => ({ id: v.id, name: v.name, ...(v.scope === "workspace" ? { workspace: true } : {}) }));
-    return saveTargetsCache;
+    const targets = [...personal, ...workspace].map((v) => Object.freeze({ id: v.id, name: v.name, ...(v.scope === "workspace" ? { workspace: true } : {}) }));
+    return (wsMemo!.saveTargets = Object.freeze(targets)) as { id: string; name: string; workspace?: boolean }[];
   };
-  let browseCache: BrowseCandidates | undefined;
-  const candidatesOf = (): BrowseCandidates => (browseCache ??= browseCandidates(inner, ws));
-  const untrusted = lock instanceof CoreError || (self === null && known === "known");
+  const browseAnswerOf = (): AskAnswer => {
+    if (!able(inner)) return ASK_ANSWER_ELSEWHERE;
+    if (!unread && untrusted) return ASK_ANSWER_NOKEY_BROWSE;
+    const ownerSub = inner.workspaces?.owner(ws) ?? null;
+    const myBox = m.box;
+    const prev = wsMemo!.browseMemo;
+    if (prev !== undefined && prev.ownerSub === ownerSub && prev.myBox === myBox && inner.workspaces !== undefined) {
+      const owned: [string, string][] = [];
+      for (const pair of inner.workspaces.owned()) if (pair[0] !== ws) owned.push(pair);
+      let same = owned.length === prev.others.length;
+      if (same) {
+        for (let i = 0; i < owned.length; i++) {
+          const [otherWs, otherOwner] = owned[i]!;
+          const p = prev.others[i]!;
+          if (otherWs !== p.ws || otherOwner !== p.owner) { same = false; break; }
+          if (inner.scheduler && !m.browseRead.has(otherWs)) { same = false; break; }
+          const hARaw = inner.data.record("vault", otherWs);
+          const otherUnread = lockUnread(inner, otherWs);
+          if (hARaw !== p.hRaw || otherUnread !== p.unread) { same = false; break; }
+          if (!otherUnread) {
+            const lockA = lockOf(inner, otherWs);
+            if (
+              lockA !== p.lock
+              || inner.data.record("vaultTook", otherWs) !== p.tookRaw
+              || lockHeld(inner, otherWs) !== p.lockHeldRaw
+              || inner.adb?.personal().pinnedOf(otherOwner) !== p.pinned
+              || workspaceName(inner, otherWs) !== p.wsName
+            ) { same = false; break; }
+            if (p.itemsRaws.length > 0 && isObject(hARaw) && isObject((hARaw as Partial<Held>).vaults)) {
+              let k = 0;
+              for (const v of Object.values((hARaw as Partial<Held>).vaults!)) {
+                if (v.deleted || v.scope === "workspace" || v.owner !== otherOwner) continue;
+                if (k >= p.itemsRaws.length || inner.data.record("vaultItems", `${otherWs}/${v.id}`) !== p.itemsRaws[k++]) { same = false; break; }
+              }
+              if (!same || k !== p.itemsRaws.length) { same = false; break; }
+            }
+          }
+        }
+      }
+      if (same) return prev.answer;
+    }
+    const cands = browseCandidates(inner, ws);
+    const browseWorkspaces = cands.workspaces.length;
+    const browseItems = cands.workspaces.reduce((n, w) => n + w.items.length, 0);
+    let ans: AskAnswer;
+    if (browseItems === 0) {
+      // (some not read yet: none said to be had or not)
+      if (cands.unreadWorkspaces > 0) ans = Object.freeze({ answer: "approve", browseWorkspaces: 0, browseItems: 0 });
+      else ans = Object.freeze(cands.unkeyedWorkspaces > 0
+        ? { answer: "noKey", browseWorkspaces: 0, browseItems: 0 }
+        : { answer: "empty", browseWorkspaces: 0, browseItems: 0 });
+    } else {
+      ans = Object.freeze({ answer: "approve", browseWorkspaces, browseItems });
+    }
+    if (inner.workspaces !== undefined) {
+      const others: NonNullable<AskWsMemo["browseMemo"]>["others"] = [];
+      for (const [otherWs, otherOwner] of inner.workspaces.owned()) {
+        if (otherWs === ws) continue;
+        const hARaw = inner.data.record("vault", otherWs);
+        const otherUnread = lockUnread(inner, otherWs);
+        if (otherUnread) {
+          others.push({ ws: otherWs, owner: otherOwner, unread: true, lock: null, hRaw: hARaw, tookRaw: undefined, lockHeldRaw: undefined, pinned: undefined, wsName: "", itemsRaws: [] });
+        } else {
+          const lockA = lockOf(inner, otherWs);
+          const itemsRaws: unknown[] = [];
+          if (isObject(hARaw) && isObject((hARaw as Partial<Held>).vaults)) {
+            for (const v of Object.values((hARaw as Partial<Held>).vaults!)) {
+              if (v.deleted || v.scope === "workspace" || v.owner !== otherOwner) continue;
+              itemsRaws.push(inner.data.record("vaultItems", `${otherWs}/${v.id}`));
+            }
+          }
+          others.push({
+            ws: otherWs,
+            owner: otherOwner,
+            unread: false,
+            lock: lockA,
+            hRaw: hARaw,
+            tookRaw: inner.data.record("vaultTook", otherWs),
+            lockHeldRaw: lockHeld(inner, otherWs),
+            pinned: inner.adb?.personal().pinnedOf(otherOwner),
+            wsName: workspaceName(inner, otherWs),
+            itemsRaws,
+          });
+        }
+      }
+      wsMemo!.browseMemo = { ownerSub, myBox, others, answer: ans };
+    }
+    return ans;
+  };
+  let batchBrowse: AskAnswer | undefined;
   return asks.map(({ request, save, browse, crossWs }): AskAnswer => {
     const r = h.requests[request];
     if (browse || r?.browse !== undefined) {
-      if (!able(inner)) return { answer: "elsewhere" };
-      if (!unread && untrusted) return { answer: "noKey", browseWorkspaces: 0, browseItems: 0 };
-      const cands = candidatesOf();
-      const browseWorkspaces = cands.workspaces.length;
-      const browseItems = cands.workspaces.reduce((n, w) => n + w.items.length, 0);
-      if (browseItems === 0) {
-        // (some not read yet: none said to be had or not)
-        if (cands.unreadWorkspaces > 0) return { answer: "approve", browseWorkspaces: 0, browseItems: 0 };
-        return cands.unkeyedWorkspaces > 0
-          ? { answer: "noKey", browseWorkspaces: 0, browseItems: 0 }
-          : { answer: "empty", browseWorkspaces: 0, browseItems: 0 };
-      }
-      return { answer: "approve", browseWorkspaces, browseItems };
+      return (batchBrowse ??= browseAnswerOf());
     }
     const sourceWs = r?.cross?.workspace ?? crossWs;
     if (sourceWs !== undefined) {
-      if (!able(inner)) return { answer: "elsewhere" };
+      if (!able(inner)) return ASK_ANSWER_ELSEWHERE;
       const lastsA = (): Scope => (r === undefined ? "chat" : (items(inner, sourceWs, r.vault)[r.item]?.listing?.lasts ?? held(inner, sourceWs).vaults[r.vault]?.lasts ?? "chat"));
-      if (lockUnread(inner, sourceWs)) return { answer: "approve", lasts: lastsA() };
-      if (!unread && untrusted) return { answer: "noKey", lasts: lastsA() };
+      if (lockUnread(inner, sourceWs)) return Object.freeze({ answer: "approve", lasts: lastsA() });
+      if (!unread && untrusted) return Object.freeze({ answer: "noKey", lasts: lastsA() });
       const otherOwner = inner.workspaces.owner(sourceWs);
       const lockA = lockOf(inner, sourceWs);
-      const selfA = lockA instanceof CoreError ? null : me(lockA, signerShown(inner));
+      const selfA = lockA instanceof CoreError ? null : me(lockA, signer);
       const hA = held(inner, sourceWs);
-      const myBox = lockA instanceof CoreError || selfA === null ? undefined : boxShown(inner, certHere(lockA, hA, selfA.device, selfA.sub));
+      const myBox = lockA instanceof CoreError || selfA === null ? undefined : boxForMine(certHere(lockA, hA, selfA.device, selfA.sub));
       let sourceNoKey = otherOwner === null || lockA instanceof CoreError || selfA === null || selfA.sub !== otherOwner || myBox === null || myBox === undefined;
       if (!sourceNoKey && !(lockA instanceof CoreError) && r !== undefined) {
         const vA = hA.vaults[r.vault];
@@ -3816,40 +4072,62 @@ export function askAnswers(inner: Inner, ws: string, asks: { request: string; sa
           readAs(inner, sourceWs, lockA, vA, selfA) === null ||
           !vA.keys.some((k) => k.cert.device === selfA!.device && k.cert.box === myBox);
       }
-      return { answer: sourceNoKey ? "noKey" : "approve", lasts: lastsA() };
+      return Object.freeze({ answer: sourceNoKey ? "noKey" : "approve", lasts: lastsA() });
     }
+    const needsItems = !save && r !== undefined && r.vault !== PLAIN;
+    const itemsRaw = needsItems ? inner.data.record("vaultItems", `${ws}/${r!.vault}`) : undefined;
+    const cacheKey = `${request}\u0000${save ? "1" : "0"}`;
+    const cached = wsMemo!.answers.get(cacheKey);
+    if (cached !== undefined && cached.itemsRaw === itemsRaw) {
+      return cached.answer;
+    }
+    const lastsOf = (): Scope =>
+      r === undefined
+        ? "chat"
+        : r.vault === PLAIN
+          ? (h.plain[r.item]?.listing?.lasts ?? h.plainLasts?.lasts ?? "chat")
+          : ((isObject(itemsRaw) ? (itemsRaw as Record<string, Item>)[r.item]?.listing?.lasts : undefined) ?? h.vaults[r.vault]?.lasts ?? "chat");
     const savePlain =
       save &&
       r?.describe === undefined &&
       r?.remove === undefined &&
       (plain || r?.vault === PLAIN) &&
       !r?.save?.typed;
-    if (unread) return save ? { answer: "approve", ...(savePlain ? { savePlain: true } : {}) } : { answer: "approve", lasts: lastsOf(r) };
-    if (!plain && r?.vault !== PLAIN && untrusted) {
-      return save ? { answer: "noKey" } : { answer: "noKey", lasts: lastsOf(r) };
-    }
-    const noKey = (): boolean =>
-      !plain && !(lock instanceof CoreError) && vaultNoKey(lock, h, self, mineOf(), boxShown(inner, mineOf()), r, save, activeMemberVaults);
-    if (save) {
-      if (r?.describe !== undefined || r?.remove !== undefined) {
-        return { answer: noKey() ? "noKey" : !plain && !isSetUp() ? "setUp" : "approve" };
+    let ans: AskAnswer;
+    if (unread) {
+      ans = save ? { answer: "approve", ...(savePlain ? { savePlain: true } : {}) } : { answer: "approve", lasts: lastsOf() };
+    } else if (!plain && r?.vault !== PLAIN && untrusted) {
+      ans = save ? { answer: "noKey" } : { answer: "noKey", lasts: lastsOf() };
+    } else {
+      const noKey = (): boolean =>
+        !plain && !(lock instanceof CoreError) && vaultNoKey(lock, h, self, mineOf(), boxForMine(mineOf()), r, save, activeMemberVaults);
+      if (save) {
+        if (r?.describe !== undefined || r?.remove !== undefined) {
+          ans = { answer: noKey() ? "noKey" : !plain && !isSetUp() ? "setUp" : "approve" };
+        } else {
+          const answer =
+            noKey()
+              ? "noKey"
+              : !plain && !isSetUp()
+                ? "setUp"
+                : notHere(r, self?.device ?? null, boxForMine(mineOf()) ?? null)
+                  ? "notHere"
+                  : "approve";
+          const saveTargets = answer === "approve" ? keyedTargets() : undefined;
+          ans = {
+            answer,
+            ...(saveTargets !== undefined ? { saveTargets } : {}),
+            ...(savePlain ? { savePlain: true } : {}),
+          };
+        }
+      } else {
+        ans = { answer: noKey() ? "noKey" : "approve", lasts: lastsOf() };
       }
-      const answer =
-        noKey()
-          ? "noKey"
-          : !plain && !isSetUp()
-            ? "setUp"
-            : notHere(r, self?.device ?? null, boxShown(inner, mineOf()) ?? null)
-              ? "notHere"
-              : "approve";
-      const saveTargets = answer === "approve" ? keyedTargets() : undefined;
-      return {
-        answer,
-        ...(saveTargets !== undefined ? { saveTargets } : {}),
-        ...(savePlain ? { savePlain: true } : {}),
-      };
     }
-    return { answer: noKey() ? "noKey" : "approve", lasts: lastsOf(r) };
+    const frozenAns = Object.freeze(ans);
+    if (wsMemo!.answers.size >= ASK_ANSWERS_MOST) wsMemo!.answers.delete(wsMemo!.answers.keys().next().value!);
+    wsMemo!.answers.set(cacheKey, { itemsRaw, answer: frozenAns });
+    return frozenAns;
   });
 }
 
@@ -3871,11 +4149,17 @@ export function vaultCome(inner: Inner, ws: string): void {
   if (able(inner)) inner.runner.fork(Effect.ignore(new Vaults(inner, ws, null).rekeyGone(), { log: "Unhandled", message: "vaults keyed anew" }));
   lockSeen(inner).touch("prompts");
   // This device just let in (approved on another of the person's): set up by itself where their vault is on already;
-  // nothing of the vaults held yet, the stations read now for it (once a run), as a page shown would.
+  // the stations read now for it (once a run), as a page shown would, where nothing of the vaults is held yet, or a
+  // vault of its person's held has no key of this device's: let in after what was held was read (the approval signed
+  // after its try ended, views/pair.ts `signLater`, its key sealed to it then and brought to the stations by
+  // `Vaults.handover`, never over a line long gone), across a restart too.
   const h = held(inner, ws);
-  if (able(inner) && Object.keys(h.vaults).length === 0 && Object.keys(h.boxes).length === 0 && !mem(inner).cameRead.has(ws)) {
+  if (able(inner) && !mem(inner).cameRead.has(ws)) {
     const lock = lockOf(inner, ws);
-    if (!(lock instanceof CoreError) && me(lock, signerOf(inner)) !== null) {
+    const self = lock instanceof CoreError ? null : me(lock, signerOf(inner));
+    const none = Object.keys(h.vaults).length === 0 && Object.keys(h.boxes).length === 0;
+    const unkeyed = self !== null && Object.values(h.vaults).some((v) => !v.deleted && v.members.includes(self.sub) && !v.keys.some((k) => k.cert.device === self.device));
+    if (self !== null && (none || unkeyed)) {
       mem(inner).cameRead.add(ws);
       for (const s of stationsOf(inner, ws)) {
         const address = `${ws}/${s.id}`;
@@ -4703,13 +4987,11 @@ export function vaultsView(inner: Inner, ws: string): J {
   const thisLockCode = !safe && sub !== null && typeof personalLock.lockRootCode === "function" && personalLock.standing(sub) === "member"
     ? personalLock.lockRootCode(sub)
     : null;
-  // (on its person's own lock, their stations keeping another beside it: told, nothing changed, personal-lock.ts
-  // `elsewhere`; joined by `adb.personalJoin` and the code a device on it shows)
-  // (the geneses it tells of, by hash, at most CANDIDATE_ROOTS_MAX: what 这不是我的 on the card turns down, `adb.personalNotMine`)
-  const elsewhereRoots = !safe && sub !== null && typeof personalLock.elsewhereRoots === "function" && personalLock.standing(sub) === "member" ? personalLock.elsewhereRoots(sub) : [];
-  // (the last 这不是我的 to be undone here, by the press its card shows)
-  const undoBatch = !safe && sub !== null && typeof personalLock.elsewhereUndoable === "function" ? personalLock.elsewhereUndoable(sub) : null;
-  const elsewhereText = elsewhereRoots.length > 0 ? t("core-misc.personal.elsewhere") : null;
+  // Deterministic non-CAS-head downgrade (Opus P0-1 / Astra #5): when Cloud's verified active CAS head differs from
+  // this device's pinned root with no verified `recovery_succeeds` or `chain.retire { by: "recovery" }`, downgrade
+  // deterministically to Locked (keeping local vaults readable read-only) with a passive account-security notice.
+  const nonCas = !safe && sub !== null && typeof personalLock.nonCasHead === "function" ? personalLock.nonCasHead(sub) : null;
+  const securityNoticeText = nonCas !== null ? t("core-misc.vault.securityNoticeUnapproved") : null;
   const preMeta = !safe && sub !== null && typeof personalLock.preRegMeta === "function" && personalLock.standing(sub) === "none"
     ? personalLock.preRegMeta(sub)
     : null;
@@ -4744,18 +5026,13 @@ export function vaultsView(inner: Inner, ws: string): J {
   const refusedRows = Object.entries(h.refused).filter(([id]) => stationName.has(id)).map(([id, code]) => ({ station: id, name: stationName.get(id) ?? "", code: !safe && code === "vault_needs_lock" ? "station_old" : code }));
   // (`locked`: whether the workspace is in safe mode, as the `lock` topic says it; the vault is encrypted either way)
   const base = {
+    ...(sub !== null && personalLock.standing?.(sub) === "member" ? { ownDeviceCount: personalLock.chain?.(sub)?.devices.size } : {}),
     available: able(inner), locked: safe && !(lock instanceof CoreError), canSign: false, setUp: false, vaults: [] as J[], requests: [] as J[], refused: refusedRows,
     ...(baseCode ? { thisDeviceCode: baseCode } : {}),
     thisDeviceText,
     ...(thisDeviceTofuCode ? { thisDeviceTofuCode } : {}),
     ...(thisLockCode ? { thisLockCode } : {}),
-    ...(elsewhereText !== null ? { elsewhereText, elsewhereNoteText: t("core-misc.personal.elsewhereNotMineNote"), elsewhereRoots } : {}),
-    // (told of more after some were said not to be theirs: 开启 offered beside the notice, never held back by a station
-    // saying ever new geneses of its own)
-    // (the last 这不是我的 to be undone here, where it was a mistake)
-    // (on whatever page the vault shows, `replaced` too: the way back is never hidden where it may be needed most)
-    ...(undoBatch !== null ? { elsewhereUndoText: t("core-misc.personal.elsewhereUndoText"), elsewhereUndoBatch: undoBatch } : {}),
-    ...(elsewhereText !== null && typeof personalLock.dismissedElsewhere === "function" && personalLock.dismissedElsewhere(sub!) ? { elsewhereSetup: true } : {}),
+    ...(securityNoticeText !== null ? { securityNoticeText, lockedReason: "unverified_new_root" } : {}),
     ...(setupPending !== undefined ? { setupPending } : {}),
     ...(tofuCand !== null ? {
       tofuCandidate: {
@@ -4783,6 +5060,8 @@ export function vaultsView(inner: Inner, ws: string): J {
     ...(r.remove ? { remove: true } : {}),
     ...(r.browse !== undefined ? { browse: r.browse } : {}),
     ...(r.cross !== undefined ? { cross: r.cross } : {}),
+    // The station offers sharing its grant with the owner's other chats there (`vault.approve` with `mine`).
+    ...(mineOffered(r) ? { mine: true, ...(r.mine !== true ? { mineAsk: true } : {}) } : {}),
   });
   const personal = t("core-misc.vault.personal");
   // Security mode on and its lock not checking out here: no plain library and nothing signed (a lock that does not
@@ -5079,7 +5358,7 @@ export function vaultsView(inner: Inner, ws: string): J {
   return {
     ...base,
     ...(thisDeviceCode ? { thisDeviceCode } : {}),
-    canSign: self !== null || begins, ...(why !== null ? { stateText: why.text, ...(why.confirm ? { confirmText: t("core-misc.vault.confirm") } : {}) } : {}), setUp, canCreateWorkspace, ...(hasRecovery ? { hasRecovery: true } : {}), ...(recoveryLost ? { recoveryLost: true } : {}), ...(canRecoverReplaced ? { canRecoverReplaced: true } : {}), ...(availableWorkspaceVaults.length > 0 ? { availableWorkspaceVaults } : {}), vaults, requests, ...statusWords(vaults, requests), ...(plainItems.length > 0 ? { plainLeft: plainItems.length } : {}),
+    canSign: nonCas === null && (self !== null || begins), ...(why !== null ? { stateText: why.text, ...(why.confirm ? { confirmText: t("core-misc.vault.confirm") } : {}) } : {}), setUp, canCreateWorkspace, ...(hasRecovery ? { hasRecovery: true } : {}), ...(recoveryLost ? { recoveryLost: true } : {}), ...(canRecoverReplaced ? { canRecoverReplaced: true } : {}), ...(availableWorkspaceVaults.length > 0 ? { availableWorkspaceVaults } : {}), vaults, requests, ...statusWords(vaults, requests), ...(plainItems.length > 0 ? { plainLeft: plainItems.length } : {}),
   };
 }
 
@@ -5188,6 +5467,7 @@ export function itemsView(inner: Inner, ws: string, id: string): J {
         name: str(plain?.name) ?? i.listing?.name ?? null, kind: str(plain?.kind) ?? i.listing?.kind ?? null,
         ...((str(plain?.notes) || i.listing?.about) ? { about: str(plain?.notes) || i.listing?.about } : {}),
         listed: i.listing !== undefined, modes: i.listing?.modes ?? [], hosts: i.listing?.hosts ?? [], env: i.listing?.env ?? null, lasts: i.listing?.lasts ?? null,
+        ...(i.listing?.mine === true ? { mine: true } : {}),
         ...(last.has(i.id) ? { lastUse: last.get(i.id) } : {}),
       };
     })
@@ -5212,6 +5492,17 @@ export function dependentVaultWorkspaces(inner: Inner, ws: string): string[] {
   return deps;
 }
 
+export function forgetWorkspace(inner: Inner, ws: string): void {
+  const m = mems.get(inner);
+  if (!m) return;
+  m.askMemo.delete(ws);
+  for (const entry of m.askMemo.values()) entry.browseMemo = undefined;
+}
+
+export function forgetAccount(inner: Inner): void {
+  mems.get(inner)?.askMemo.clear();
+}
+
 function run(inner: Inner, c: Of, ctx: SpanContext | null): Effect.Effect<unknown, CoreError> {
   const v = new Vaults(inner, c.workspace, ctx);
   const p = (k: string) => str(c.params[k]) ?? "";
@@ -5220,7 +5511,9 @@ function run(inner: Inner, c: Of, ctx: SpanContext | null): Effect.Effect<unknow
       return Effect.succeed(vaultsView(inner, c.workspace));
     case "lock":
       return Effect.sync(() => {
-        mem(inner).keys.clear();
+        const m = mem(inner);
+        m.keys.clear();
+        m.askMemo.clear();
         inner.store.authGen.bumpAllVaults();
         changed(inner, c.workspace);
         return null;
@@ -5337,7 +5630,8 @@ function run(inner: Inner, c: Of, ctx: SpanContext | null): Effect.Effect<unknow
               isObject(x) && typeof x.workspace === "string" && typeof x.vault === "string" && typeof x.item === "string",
           )
         : undefined;
-      return v.approve(p("request"), (str(c.params.scope) ?? "once") as Scope, c.params.typed, c.params.timeout, str(c.params.vault) ?? undefined, selected);
+      if (c.params.mine !== undefined && typeof c.params.mine !== "boolean") return Effect.fail(CoreError.invalid("mine: a boolean"));
+      return v.approve(p("request"), (str(c.params.scope) ?? "once") as Scope, c.params.typed, c.params.timeout, str(c.params.vault) ?? undefined, selected, c.params.mine === true);
     }
     case "deny":
       return v.deny(p("request"));
@@ -5383,7 +5677,16 @@ function listingOf(v: unknown): Listing | undefined {
   const lasts = SCOPES.find((s) => s === v.lasts);
   const about = typeof v.about === "string" ? v.about.trim() : "";
   if (about.length > ABOUT_MOST) throw new CoreError("vault_about_long", t("core-misc.vault.aboutTooLong", { most: String(ABOUT_MOST) }));
-  return { name: v.name, kind: v.kind as Listing["kind"], modes, hosts: arr(v.hosts).filter((x) => typeof x === "string"), ...(typeof v.env === "string" ? { env: v.env } : {}), ...(lasts ? { lasts } : {}), ...(about ? { about } : {}) };
+  // `mine`: exactly true, or left out (false or absent: cleared).
+  if (v.mine !== undefined && v.mine !== null && typeof v.mine !== "boolean") throw CoreError.invalid("listing: mine is true or absent");
+  return { name: v.name, kind: v.kind as Listing["kind"], modes, hosts: arr(v.hosts).filter((x) => typeof x === "string"), ...(typeof v.env === "string" ? { env: v.env } : {}), ...(lasts ? { lasts } : {}), ...(about ? { about } : {}), ...(v.mine === true ? { mine: true as const } : {}) };
+}
+
+/// Whether the station offers sharing a request's grant with its owner's other chats (Request `mine`, or `mineAsk`: its
+/// item not shared so yet, `approve` sharing it first): a use of an item of an encrypted vault of this workspace, never
+/// the plain library's, another workspace's, or one to keep, rename, delete or browse.
+function mineOffered(r: Request): boolean {
+  return (r.mine === true || r.mineAsk === true) && r.vault !== PLAIN && r.cross === undefined && r.browse === undefined && !r.save && !r.describe && !r.remove && r.mode !== "browse";
 }
 
 /// What the person typed in for a secret an agent asked to keep (`typed: {secret, username?}`; a file picked, `{secret:
@@ -5606,6 +5909,127 @@ export class Vaults {
   /// `device` whose `box` still matches a current valid member cert, keep it (never oscillate between two colliding
   /// members' boxes on the same device ID); when an existing `device`'s `box` rotated, only update it for a cert
   /// sharing a vault-member owner with the existing key.
+  /// Returns true when `c.sub` on a shared workspace vault has an existing key in `v.keys` that no longer validates
+  /// under `c.sub`'s current root in `lock`, and no verified `recovery_succeeds` / `chain.retire { successor }` path
+  /// links that prior root to `c.sub`'s current root (Astra #2). Automatic `giveKept -> #give` (`device === null`)
+  /// refuses to auto-seal across an unverified root change; an admin must explicitly confirm `(member, device, box, vault)`.
+  #isUnverifiedCrossRootMember(lock: Checked, v: Vault, memberSub: string): boolean {
+    if (safeMode(this.#inner, this.ws)) return false;
+    if (v.scope !== "workspace") return false;
+    const mySub = this.#inner.workspaces.owner(this.ws);
+    if (memberSub === mySub) return false;
+    // 1. If `memberSub` ALREADY has at least one active or same-root-revoked key on `curRoot` in `v.keys`,
+    // `curRoot` is already authorized on this vault — never block them (prevents cross-member DoS and allows
+    // same-root device revocation + adding a new device).
+    for (const k of v.keys) {
+      if (rules.cert_ok_js(lock, k.cert, false, rulesCrypto) === null && certOwners(lock, k.cert, false).includes(memberSub)) {
+        return false;
+      }
+      if (rules.cert_ok_js(lock, k.cert, true, rulesCrypto) === null && certOwners(lock, k.cert, true).includes(memberSub)) {
+        return false;
+      }
+    }
+    // 2. Collect keys in `v.keys` that fail BOTH active and same-root-revoked validation under `lock`.
+    const crossRootKeys = v.keys.filter((k) => {
+      if (rules.cert_ok_js(lock, k.cert, false, rulesCrypto) === null) return false;
+      if (rules.cert_ok_js(lock, k.cert, true, rulesCrypto) === null) return false;
+      return true;
+    });
+    if (crossRootKeys.length === 0) return false;
+    const h = held(this.#inner, this.ws);
+    const curChain = h.memberChains?.[memberSub];
+    const curFolded = Array.isArray(curChain) && curChain.length > 0 ? checkChain(curChain, memberSub) : null;
+    if (curFolded === null || !curChain || curChain.length === 0) return true;
+    // Also recognize same-root revoked devices on `curChain` (since `personalChecked` only places active devices
+    // into `lock.devices`): if `memberSub` already had a device on `curChain` in `v.keys`, `curRoot` is already
+    // authorized on this vault (allows same-root device revoke + add with zero cross-member DoS).
+    const chainEverHadSigner = (entries: readonly Entry[], signerKey: string): boolean =>
+      entries.some((e) => {
+        const b = e.body as J;
+        const dev = e.kind === "genesis" ? (b?.device as J) : e.kind === "device" ? b : null;
+        if (!isObject(dev)) return false;
+        return dev.sign_key === signerKey || dev.key === signerKey;
+      });
+    for (const k of crossRootKeys) {
+      const sk = k.cert.sig?.key;
+      if (typeof sk === "string" && chainEverHadSigner(curChain, sk)) return false;
+    }
+    const curRoot = entryHash(curChain[0]!);
+    const wsTag = recoveryWsTag(memberSub, this.ws);
+    const curPub = curFolded.recoveryPubs?.[wsTag];
+    const curGenPub = curFolded.genesisRecoveryPub;
+    const curSucceeds = new Set((curFolded.recoverySucceeds?.[wsTag] ?? []).map((s) => s.root));
+    const allPaths = h.memberChainPaths ?? {};
+    const myPaths = allPaths[memberSub] ?? [];
+    const chainHasSigner = (folded: ReturnType<typeof checkChain>, signerKey: string): boolean =>
+      folded !== null
+      && [...folded.devices.values()].some(
+        (d) => d.sign_key === signerKey || (Array.isArray(d.sign_keys) && d.sign_keys.includes(signerKey)),
+      );
+    for (const k of crossRootKeys) {
+      const signerKey = k.cert.sig?.key;
+      if (typeof signerKey !== "string") return true;
+      // Check if `k.cert` matches `memberSub`'s prior chains in `memberChainPaths[memberSub]`.
+      let attributedToMe = false;
+      let verified = false;
+      for (const pChain of myPaths) {
+        if (!Array.isArray(pChain) || pChain.length === 0) continue;
+        const pFolded = checkChain(pChain, memberSub);
+        if (!chainHasSigner(pFolded, signerKey)) continue;
+        const pRoot = entryHash(pChain[0]!);
+        attributedToMe = true;
+        if (pRoot === curRoot) {
+          verified = true;
+          break;
+        }
+        if (pFolded!.retired === true && pFolded!.retiredBy === "recovery" && pFolded!.successor === curRoot) {
+          verified = true;
+          break;
+        }
+        if (
+          curSucceeds.has(pRoot)
+          && (
+            (typeof curPub === "string" && pFolded!.recoveryPubs?.[wsTag] === curPub)
+            || (typeof curGenPub === "string" && pFolded!.genesisRecoveryPub === curGenPub)
+          )
+        ) {
+          verified = true;
+          break;
+        }
+      }
+      if (attributedToMe) {
+        if (!verified) return true;
+        continue;
+      }
+      // Not matched in `memberChainPaths[memberSub]`: only exempt if positively attributed to ANOTHER member's
+      // `memberChains[otherSub]` (e.g. same-root revoked device) or `memberChainPaths[otherSub]`; otherwise fail closed
+      // (even when `memberChainPaths` is empty on a new admin device).
+      let attributedToOther = false;
+      for (const [otherSub, oChain] of Object.entries(h.memberChains ?? {})) {
+        if (otherSub === memberSub || !Array.isArray(oChain) || oChain.length === 0) continue;
+        if (checkChain(oChain, otherSub) !== null && chainEverHadSigner(oChain, signerKey)) {
+          attributedToOther = true;
+          break;
+        }
+      }
+      if (!attributedToOther) {
+        for (const [otherSub, oPaths] of Object.entries(allPaths)) {
+          if (otherSub === memberSub || !Array.isArray(oPaths)) continue;
+          for (const oChain of oPaths) {
+            if (!Array.isArray(oChain) || oChain.length === 0) continue;
+            if (chainHasSigner(checkChain(oChain, otherSub), signerKey)) {
+              attributedToOther = true;
+              break;
+            }
+          }
+          if (attributedToOther) break;
+        }
+      }
+      if (!attributedToOther) return true;
+    }
+    return false;
+  }
+
   #missing(lock: Checked, v: Vault, device: string | null, target?: { sub?: string; box?: string }): Vouched[] {
     const memberCerts = certs(this.#inner, this.ws, lock).filter((c) => v.members.includes(c.sub));
     const existingByDev = new Map(v.keys.map((k) => [k.cert.device, k.cert]));
@@ -5614,6 +6038,9 @@ export class Vaults {
       if (device !== null && c.device !== device) continue;
       if (target?.sub !== undefined && c.sub !== target.sub) continue;
       if (target?.box !== undefined && c.box !== target.box) continue;
+      // Astra #2: automatic `giveKept -> #give` (`device === null`) NEVER auto-seals shared workspace vault keys across
+      // an unverified personal-lock root change; require explicit admin confirmation via `vault.addDevice`.
+      if (device === null && this.#isUnverifiedCrossRootMember(lock, v, c.sub)) continue;
       const existing = existingByDev.get(c.device);
       if (existing === undefined) {
         candidates.push(c);
@@ -6585,6 +7012,7 @@ export class Vaults {
           }
         });
 
+      let preGenesisEntropy: Uint8Array | null = null;
       if (able(inner) && (resumingSameWsWal || hasCrossWsWal || (requested.length > 0 && personalNone(inner, self.ws)))) {
         if (sub === null) return yield* fail("vault_personal_outside", t("core-misc.vault.notTrusted"));
         let batchDevices: { id: string; key: string; label: string; sign_key: string }[] = [];
@@ -6640,29 +7068,56 @@ export class Vaults {
         }
         const signer = yield* Signer.make(inner.host);
         signerKnown(inner, signer.id);
-        const batch = yield* personal.beginBatch(sub, {
-          ws: self.ws,
-          devices: batchDevices,
-          certs: certsByBase,
-          selected: chosenTargets,
-          reason: t("core-misc.vault.reason.turnOn"),
-          isCapValid: () => wsCap.isValid(),
-          beforeSign: () =>
-            Effect.gen(function* () {
-              yield* wsCap.assertValid();
-              // Re-verify live station records & tombstones AFTER biometric confirmation and BEFORE signing genesis
-              // so a device that signed out while the biometric prompt was on screen is never signed into the lock.
-              if (chosenTargets.length > 0) yield* verifySelectedLive(chosenTargets, sub);
-              if (snapIdToConsume !== null) mem(inner).setupSnapshots.delete(snapIdToConsume);
-            }),
-          beforeResumePublish: (selected) =>
-            Effect.gen(function* () {
-              yield* wsCap.assertValid();
-              if (selected.length > 0) yield* verifySelectedLive(selected, sub);
-            }),
-        });
+        // Generate account-level 24-word recovery entropy upfront (only when starting a fresh TOFU batch, not resuming
+        // an existing WAL whose genesis & recovery slot are already persisted) so TOFU `seq = 0` genesis pins its
+        // immutable `genesis_recovery_pub` and the exact same entropy is sealed into the TOFU WAL & shown to the user.
+        let recSign: { pub: string; seed: Uint8Array } | null = null;
+        if (personal.tofuWal(sub) === null) {
+          const ent = new Uint8Array(32);
+          inner.host.randomBytes(ent);
+          preGenesisEntropy = ent;
+          recSign = recoverySignPair(ent);
+        }
+        let batch: { chain: Entry[]; root: string; chainStations: string[]; walWs: string; certs: Record<string, unknown> };
+        try {
+          batch = yield* personal.beginBatch(sub, {
+            ws: self.ws,
+            devices: batchDevices,
+            certs: certsByBase,
+            selected: chosenTargets,
+            reason: t("core-misc.vault.reason.turnOn"),
+            isCapValid: () => wsCap.isValid(),
+            ...(recSign !== null
+              ? {
+                  signGenesisRecovery: (deviceKey: string) => ({
+                    pub: recSign!.pub,
+                    sig: signPersonRecoveryGenesis(recSign!.seed, sub, deviceKey, recSign!.pub),
+                  }),
+                }
+              : {}),
+            beforeSign: () =>
+              Effect.gen(function* () {
+                yield* wsCap.assertValid();
+                // Re-verify live station records & tombstones AFTER biometric confirmation and BEFORE signing genesis
+                // so a device that signed out while the biometric prompt was on screen is never signed into the lock.
+                if (chosenTargets.length > 0) yield* verifySelectedLive(chosenTargets, sub);
+                if (snapIdToConsume !== null) mem(inner).setupSnapshots.delete(snapIdToConsume);
+              }),
+            beforeResumePublish: (selected) =>
+              Effect.gen(function* () {
+                yield* wsCap.assertValid();
+                if (selected.length > 0) yield* verifySelectedLive(selected, sub);
+              }),
+          });
+        } finally {
+          recSign?.seed.fill(0);
+        }
         chainStations = batch.chainStations;
-        if (personal.standing(sub) !== "member") return yield* fail("vault_personal_outside", t("core-misc.vault.notTrusted"));
+        if (personal.standing(sub) !== "member") {
+          preGenesisEntropy?.fill(0);
+          preGenesisEntropy = null;
+          return yield* fail("vault_personal_outside", t("core-misc.vault.notTrusted"));
+        }
         // Strictly scope WAL recipients & lifecycle to `batch.walWs`: if another workspace W2 runs setup while W1's WAL
         // is unfinished, W2 propagates the committed personal chain without touching W1's WAL, certs, or recovery key.
         if (batch.walWs === self.ws) {
@@ -6675,8 +7130,25 @@ export class Vaults {
         // device after all, nothing is begun: the page then offers to be approved there.
         const signer = yield* Signer.make(inner.host);
         signerKnown(inner, signer.id);
-        yield* personal.open(sub!, t("core-misc.vault.reason.turnOn"));
-        if (personal.standing(sub!) !== "member") return yield* fail("vault_personal_outside", t("core-misc.vault.notTrusted"));
+        // Generate account-level 24-word recovery entropy upfront so `seq = 0` genesis pins its immutable
+        // `genesis_recovery_pub` when `serves: "person-retire"` is active, and reuse the exact same words for the vault.
+        const ent = new Uint8Array(32);
+        inner.host.randomBytes(ent);
+        preGenesisEntropy = ent;
+        const recSign = recoverySignPair(ent);
+        try {
+          yield* personal.open(sub!, t("core-misc.vault.reason.turnOn"), (deviceKey) => ({
+            pub: recSign.pub,
+            sig: signPersonRecoveryGenesis(recSign.seed, sub!, deviceKey, recSign.pub),
+          }));
+        } finally {
+          recSign.seed.fill(0);
+        }
+        if (personal.standing(sub!) !== "member") {
+          preGenesisEntropy.fill(0);
+          preGenesisEntropy = null;
+          return yield* fail("vault_personal_outside", t("core-misc.vault.notTrusted"));
+        }
       }
       const { lock, signer, self: who } = yield* self.#ready();
       // The box key made once (its public half kept beside, read without asking the person).
@@ -6871,8 +7343,11 @@ export class Vaults {
             generatedRecoveryPub = localRecoveryPub;
           }
           if (recovery === null) {
-            const entropy = new Uint8Array(32);
-            inner.host.randomBytes(entropy);
+            // Reuse `preGenesisEntropy` (already bound into TOFU `seq = 0` `genesis_recovery_pub`) so the 24 words
+            // shown to the user, sealed in `recoverySlot`, and recorded in `recovery_pubs[wsTag]` match genesis 1:1.
+            const entropy = preGenesisEntropy ?? new Uint8Array(32);
+            if (preGenesisEntropy === null) inner.host.randomBytes(entropy);
+            preGenesisEntropy = null;
             localWords = toWords(entropy);
             recovery = recoveryPair(entropy).pub;
             setRecoverySignFromEntropy(entropy);
@@ -6892,8 +7367,9 @@ export class Vaults {
             yield* personal.setTofuWalStage(sub, sameWsWal.stage, { plannedVaultId });
           }
         } else if (recovery === null) {
-          const entropy = new Uint8Array(32);
-          inner.host.randomBytes(entropy);
+          const entropy = preGenesisEntropy ?? new Uint8Array(32);
+          if (preGenesisEntropy === null) inner.host.randomBytes(entropy);
+          preGenesisEntropy = null;
           try {
             words = toWords(entropy);
             recovery = recoveryPair(entropy).pub;
@@ -6928,7 +7404,16 @@ export class Vaults {
           TAG.box,
           signer,
         );
-        stations = yield* self.#publish(myCert);
+        const published = yield* Effect.result(self.#publish(myCert));
+        if (published._tag === "Failure") {
+          // (refused by the stations' rules or lock: no vault made, so words made for one now are let go of; a TOFU
+          // WAL's are kept for its retry)
+          if (sameWsWal === null && generatedRecoveryPub !== null && localRecoverySlot !== undefined && inner.host.secureDelete) {
+            yield* Effect.ignore(inner.host.secureDelete(localRecoverySlot));
+          }
+          return yield* Effect.fail(published.failure);
+        }
+        stations = published.success;
         const walRoot = sameWsWal?.root;
         if (sameWsWal !== null && sub !== null) {
           // Guard against concurrent `forget()` / root replacement retiring this WAL during `#publish(myCert)`.
@@ -7012,7 +7497,9 @@ export class Vaults {
               && localRecoverySlot !== undefined
               && !safeMode(inner, self.ws)
               && sub !== null;
-            made = yield* Effect.orElseSucceed(
+            // (not made where the stations are not reached or the person's vault is there already: what follows sees
+            // to it; refused by their rules or lock, that refusal, never a setup said done with no vault)
+            made = yield* Effect.catch(
               Effect.map(
                 self.create(
                   t("core-misc.vault.personal"),
@@ -7041,7 +7528,13 @@ export class Vaults {
                 ),
                 (m) => (m as { id: string }).id,
               ),
-              () => null,
+              (e) => Effect.gen(function* () {
+                if (!ruleRefused(e)) return null;
+                if (!nonTofuStagedKeep && localRecoverySlot !== undefined && inner.host.secureDelete) {
+                  yield* Effect.ignore(inner.host.secureDelete(localRecoverySlot));
+                }
+                return yield* Effect.fail(e);
+              }),
             );
           }
         }
@@ -7191,6 +7684,8 @@ export class Vaults {
         }
       }
       } finally {
+        preGenesisEntropy?.fill(0);
+        preGenesisEntropy = null;
         recoverySignSeedRef.seed?.fill(0);
         recoverySignSeedRef.seed = null;
       }
@@ -7626,18 +8121,23 @@ export class Vaults {
     });
   }
 
-  /// This device's certificate kept here, then published to the workspace's stations (each told: the members' devices
-  /// hear of it); the stations that took it. None did (none online, none in the workspace): it is brought to each as it
-  /// is next read (`readStation`).
+  /// This device's certificate published to the workspace's stations (each told: the members' devices hear of it) and
+  /// kept here as one takes it; the stations that took it. None did (none online, none in the workspace): kept here and
+  /// brought to each as it is next read (`readStation`). None took it and one refused it by its rules or lock
+  /// (`ruleRefused`, its lock not the one this device is on): that refusal, nothing kept, so this device is never shown
+  /// set up by a certificate no station takes.
   #publish(cert: BoxCert): Effect.Effect<string[], CoreError> {
     const self = this;
     return Effect.gen(function* () {
       const inner = self.#inner;
-      change(inner, self.ws, (h) => {
+      const keepHere = () => change(inner, self.ws, (h) => {
         mergeBox(h, cert, fits(inner, self.ws));
       });
       const stations = stationsOf(inner, self.ws);
-      if (stations.length === 0) return [];
+      if (stations.length === 0) {
+        keepHere();
+        return [];
+      }
       // (done once one took it: a station gone silent is not waited on, the others still told it; lock.ts answersOf. Each
       // that takes it keeps vaults, a later one than the first too: one refused before, since updated, is no more.)
       // Verify the returned receipt when present so a legacy single-slot station that kept another member's higher-at
@@ -7655,11 +8155,18 @@ export class Vaults {
             ret.v === 1 && ret.ws === cert.ws && ret.device === cert.device && retKey === cert.sig.key
             && retAt > cert.at && ret.box === cert.box && sameRecovery && signedOk(ret as BoxCert, TAG.box);
           if (!exactEcho && !newerValid) return Effect.fail(new CoreError("vault_box_unconfirmed", "station kept a different certificate"));
+          // (kept as each takes it: one answering after the others were given up on keeps it here too)
+          keepHere();
           kept(inner, self.ws, s.id);
           return Effect.succeed(s.id);
         }),
       )), tookOrRefused);
-      return published.flatMap((r) => (r._tag === "Success" ? [r.success] : []));
+      const took = published.flatMap((r) => (r._tag === "Success" ? [r.success] : []));
+      if (took.length > 0) return took;
+      const refused = published.flatMap((r) => (r._tag === "Failure" && ruleRefused(r.failure) ? [r.failure] : []));
+      if (refused.length > 0) return yield* Effect.fail(refused[0]!);
+      keepHere();
+      return [];
     });
   }
 
@@ -8854,6 +9361,8 @@ export class Vaults {
       const { lock, signer, self: who } = yield* self.#ready();
       const v = yield* self.#writable(lock, vault, who, vaultCap);
       if (!v.members.includes(who.sub)) return yield* fail("vault_unknown", t("core-misc.vault.unknown"));
+      // (one approval shared by its owner's chats: a personal vault's item alone)
+      if (body.listing?.mine && (v.scope === "workspace" || v.owner !== who.sub)) return yield* fail("vault_mine_shared", t("core-misc.vault.mineShared"));
       const key = yield* self.#key(v, who, false, t("core-misc.vault.reason.unlock", { name: v.name }), false, undefined, vaultCap);
       yield* vaultCap.assertValid();
       const item = id ?? `i_${ulid(inner.host)}`;
@@ -8890,16 +9399,16 @@ export class Vaults {
   /// items read again before it fails. Where no station can take it now (the vault on none, or `localFallback`), held
   /// here alone, no station said to hold it, so each is brought it as it can be (`spreadAll`).
   /// Where another station holds the vault too, each is waited on `WRITE_TRY_MS` before the next is tried, as
-  /// `#putVault`.
+  /// `#putVault`. `at`: written on that station alone, taken only by its own receipt (strict, never held here alone).
   #putItem(
     next: Item,
     v: Vault,
     cap: VaultCapability,
-    opts?: { allowLocalFallback?: boolean; copy?: boolean },
+    opts?: { allowLocalFallback?: boolean; copy?: boolean; at?: string; onReceipt?: (raw: Item) => void },
   ): Effect.Effect<unknown, CoreError> {
     const self = this;
-    const targets = writeHosts(this.#inner, this.ws, v.id);
-    const allowLocalFallback = opts?.allowLocalFallback !== false;
+    const targets = opts?.at !== undefined ? [opts.at] : writeHosts(this.#inner, this.ws, v.id);
+    const allowLocalFallback = opts?.at === undefined && opts?.allowLocalFallback !== false;
     const path = opts?.copy ? "/vault/items?copy=1" : "/vault/items";
     return Effect.gen(function* () {
       const inner = self.#inner;
@@ -8967,6 +9476,7 @@ export class Vaults {
           });
           spreadAll(inner, self.ws);
         });
+        opts?.onReceipt?.(item);
       }
       return { id: item.id, version: item.version };
     });
@@ -9057,14 +9567,118 @@ export class Vaults {
       const recSign = recoverySignPair(entropy);
       const recoveryPubNow = boxPublic(priv);
       try {
+        const subOwner = inner.workspaces.owner(self.ws);
+        const personalEarly = inner.adb.personal();
+        // State 2 (Locked) 24-word recovery unlock outside safe mode (Opus P0-3, P1-1/2/3 & Astra #3/#4):
+        // When this device is NOT yet an authorized member on the active personal lock (or downgraded via `nonCasHead`),
+        // verify the old root locally BEFORE any Cloud `replace` (never blindly replacing a pre-Wave-6C-2 lock that lacks
+        // a pinned recovery key, never reporting wrong words when stations are offline), commit `[genesis, seq1]` in ONE
+        // atomic Cloud CAS batch with crash-safe WAL, and sign Phase 2 `chain.retire { by: "recovery", successor }` if
+        // the old root pinned a genesis recovery key.
+        if (
+          !safeMode(inner, self.ws)
+          && subOwner !== null
+          && (personalEarly.standing(subOwner) !== "member" || personalEarly.nonCasHead(subOwner) !== null)
+        ) {
+          const wsTagEarly = recoveryWsTag(subOwner, self.ws);
+          // Refresh all reachable stations (`GET /vault/boxes` gives `ownChains` even from `outside` outside safe mode).
+          const wsStations = stationsOf(inner, self.ws);
+          let stationsReached = 0;
+          for (const s of wsStations) {
+            const r = yield* Effect.result(readStationChecked(inner, `${self.ws}/${s.id}`, { force: true }));
+            if (r._tag === "Success") stationsReached++;
+          }
+          const stationsUnanswered = wsStations.length - stationsReached;
+          yield* Effect.ignore(personalEarly.refresh(subOwner, undefined, personalEarly.asked(), false, true), { log: "Unhandled", message: "personal lock refresh before recovery unlock" });
+          const ownChainsMap = held(inner, self.ws).ownStationChains ?? {};
+          const candidateChains: Entry[][] = [];
+          const seenRoots = new Set<string>();
+          const pushCand = (c: readonly Entry[] | undefined) => {
+            if (!Array.isArray(c) || c.length === 0) return;
+            const r = entryHash(c[0]!);
+            if (seenRoots.has(r)) return;
+            seenRoots.add(r);
+            candidateChains.push([...c]);
+          };
+          for (const c of Object.values(ownChainsMap)) pushCand(c);
+          const pinnedEarly = personalEarly.pinnedOf(subOwner);
+          if (pinnedEarly.length > 0) pushCand(pinnedEarly);
+          const seenEarly = personalEarly.seenOf(subOwner);
+          if (seenEarly.length > 0) pushCand(seenEarly);
+          const cloudSeenEarly = personalEarly.cloudSeenOf(subOwner);
+          if (cloudSeenEarly.length > 0) pushCand(cloudSeenEarly);
+          if (candidateChains.length === 0 && wsStations.length > 0 && stationsReached === 0) {
+            return yield* fail("vault_recovery_stations_offline", t("core-misc.vault.recoveryStationsOffline"));
+          }
+          let verifiedOldChain: Entry[] | null = null;
+          let verifiedOldRoot: string | null = null;
+          let verifiedByGenesis = false;
+          let anyHadPinnedPub = false;
+          // Skip `folded.retired === true` when picking the primary Cloud `replace` target (still kept in `succeedsRoots`).
+          for (const c of candidateChains) {
+            const folded = checkChain(c, subOwner);
+            if (folded === null) continue;
+            const r = entryHash(c[0]!);
+            const hasGenPub = typeof folded.genesisRecoveryPub === "string";
+            const hasWsPub = typeof folded.recoveryPubs?.[wsTagEarly] === "string";
+            if (hasGenPub || hasWsPub) anyHadPinnedPub = true;
+            if (folded.retired === true) continue;
+            if (folded.genesisRecoveryPub === recSign.pub) {
+              verifiedOldChain = c;
+              verifiedOldRoot = r;
+              verifiedByGenesis = true;
+              break;
+            }
+            if (folded.recoveryPubs?.[wsTagEarly] === recSign.pub) {
+              verifiedOldChain = c;
+              verifiedOldRoot = r;
+            }
+          }
+          if (verifiedOldRoot === null) {
+            // Fail closed when any workspace station did not answer and no verified recovery root matched
+            // (never misreport `vault_recovery_pin_missing` or `vault_recovery_wrong_words` on partial station outage).
+            if (candidateChains.length === 0 || stationsUnanswered > 0) {
+              return yield* fail("vault_recovery_stations_offline", t("core-misc.vault.recoveryStationsOffline"));
+            }
+            if (!anyHadPinnedPub) {
+              // Pre-Wave-6C-2 gate (Opus P0-3): old root lacks any pinned recovery key; refuse words-only replace!
+              return yield* fail("vault_recovery_pin_missing", t("core-misc.vault.recoveryPinMissing"));
+            }
+            return yield* fail("vault_recovery_wrong_words", t("core-misc.vault.recoveryWrongWords"));
+          }
+          const succeedsRoots = [...seenRoots].filter((r) => {
+            const c = candidateChains.find((x) => entryHash(x[0]!) === r);
+            if (!c) return false;
+            const f = checkChain(c, subOwner);
+            return f !== null && (f.genesisRecoveryPub === recSign.pub || f.recoveryPubs?.[wsTagEarly] === recSign.pub);
+          });
+          // Separate Cloud `replace` target (`nonCasHead?.cloudRoot ?? verifiedOldRoot`) from the cryptographically verified
+          // predecessor root (`verifiedOldRoot`) so an unapproved foreign Cloud head can be overwritten by the real owner.
+          // `replaceWithRecoveryBatch` pre-signs and delivers `retiredChain` (or persists `stage: "retire_pending"` for auto-drain).
+          const cloudReplaceTarget = personalEarly.nonCasHead(subOwner)?.cloudRoot ?? verifiedOldRoot;
+          yield* personalEarly.replaceWithRecoveryBatch(subOwner, t("core-misc.vault.reason.recover"), {
+            ws: self.ws,
+            oldRoot: verifiedOldRoot,
+            cloudReplaceTarget,
+            wsTag: wsTagEarly,
+            recoveryPub: recSign.pub,
+            recoverySeed: recSign.seed,
+            succeedsRoots,
+            oldChain: verifiedByGenesis && verifiedOldChain !== null ? verifiedOldChain : undefined,
+            retireReason: "recovery",
+            signGenesis: (deviceKey) => ({ pub: recSign.pub, sig: signPersonRecoveryGenesis(recSign.seed, subOwner, deviceKey, recSign.pub) }),
+            signPub: (newGenesis) => signPersonRecoveryPub(recSign.seed, subOwner, wsTagEarly, newGenesis),
+            signSucceed: (prevRoot, newGenesis) => signPersonSucceed(recSign.seed, subOwner, wsTagEarly, prevRoot, newGenesis),
+          });
+        }
         const { lock, signer, self: who } = yield* self.#ready();
         const here = yield* self.#current(lock, signer, who);
         const myRoot = currentPersonalRoot(inner, self.ws, who.sub);
         const wsTag = recoveryWsTag(who.sub, self.ws);
         const personal = inner.adb.personal();
         // Build the set of prior personal-lock roots (`root !== myRoot`) in `ownStationChains` whose folded
-        // `recovery_pubs[wsTag]` matches `recSign.pub` (cryptographically attested by these 24 recovery words and not
-        // revoked). Never trusts station-supplied chains that fail `person_fold_js` or lack `recSign.pub`.
+        // `genesis_recovery_pub` or `recovery_pubs[wsTag]` matches `recSign.pub` (cryptographically attested by these
+        // 24 recovery words and not revoked). Allows retired historical chains strictly for pre-replace vault re-anchoring.
         const buildVerifiedRoots = (): Map<string, Checked> => {
           const out = new Map<string, Checked>();
           if (safeMode(inner, self.ws) || myRoot === null) return out;
@@ -9078,9 +9692,10 @@ export class Vaults {
               if (entryHash(chain[0]!) !== root) continue;
               const folded = timed("vault.personal", () => rules.person_fold_js(chain, who.sub, personCrypto)) as J;
               if (!isObject(folded) || "error" in folded) continue;
+              const gpub = typeof folded.genesis_recovery_pub === "string" ? folded.genesis_recovery_pub : undefined;
               const rpub = isObject(folded.recovery_pubs) ? folded.recovery_pubs[wsTag] : undefined;
-              if (rpub !== recSign.pub) continue;
-              const anchorLock = personalChecked(self.ws, who.sub, chain, extras.memberChains, extras.memberRoles);
+              if (gpub !== recSign.pub && rpub !== recSign.pub) continue;
+              const anchorLock = personalChecked(self.ws, who.sub, chain, extras.memberChains, extras.memberRoles, null, true);
               if (!(anchorLock instanceof CoreError)) out.set(root, anchorLock);
             } catch {
               // Malformed chain ignored.
@@ -9475,9 +10090,6 @@ export class Vaults {
                   return yield* Effect.fail(recRes.failure);
                 }
               }
-              if (typeof personal.deliverNow === "function") {
-                yield* Effect.ignore(personal.deliverNow(who.sub), { log: "Unhandled", message: "personal lock delivered before replace recovery" });
-              }
               if (typeof personal.pushPinnedNow === "function") {
                 yield* Effect.ignore(personal.pushPinnedNow(who.sub), { log: "Unhandled", message: "personal lock pushed before replace recovery" });
               }
@@ -9776,7 +10388,12 @@ export class Vaults {
   /// An agent's request granted: the item's plaintext sealed to the keeper's key for this request, signed by this
   /// device (the person asked each time, whether the vault is unlocked or not). One to keep a secret: kept, with what
   /// the person `typed` where it is theirs to type in.
-  approve(id: string, scope: Scope, typed?: unknown, timeoutValue?: unknown, targetVault?: string, selectedItems?: { workspace: string; vault: string; item: string }[]): Effect.Effect<unknown, CoreError> {
+  /// `mine`: the grant shared by the chats its owner starts on that station (Grant `mine`): only where the station
+  /// offers it (`mineOffered`), for the chat, with a timeout, of a personal vault of the approver's own; refused
+  /// otherwise, never dropped. An item whose own listing (as this device verified it) does not say `mine` yet is shared
+  /// first: written as its next version with `listing.mine` (as `putItem`, the same plaintext), taken by the
+  /// request's own station before the grant is signed, so that station's check that its item is shared holds.
+  approve(id: string, scope: Scope, typed?: unknown, timeoutValue?: unknown, targetVault?: string, selectedItems?: { workspace: string; vault: string; item: string }[], mine = false): Effect.Effect<unknown, CoreError> {
     const self = this;
     return Effect.gen(function* () {
       const inner = self.#inner;
@@ -9784,6 +10401,7 @@ export class Vaults {
       const wsCap = startCap.workspace(self.ws, { trackVaultGlobal: true });
       const asked = yield* self.#request(id);
       yield* wsCap.assertValid();
+      if (mine && (!mineOffered(asked.r) || scope !== "chat" || timeoutValue === undefined)) return yield* Effect.fail(CoreError.invalid("mine: only where its request offers it, for the chat, with a timeout"));
       if (asked.r.browse !== undefined) return yield* self.#approveBrowse(asked.r, asked.station, selectedItems, startCap);
       if (!["once", "hour", "chat"].includes(scope)) return yield* Effect.fail(CoreError.invalid("scope: once, hour or chat"));
       const timeout = timeoutValue as { kind?: unknown; seconds?: unknown } | undefined;
@@ -9809,6 +10427,7 @@ export class Vaults {
       // lock that took the vault; the sign-in's newer cookies are not written into it meanwhile, below)
       const { v, as } = yield* self.#readable(lock, r.vault, who);
       if (!v.members.includes(who.sub)) return yield* fail("vault_unknown", t("core-misc.vault.unknown"));
+      if (mine && (v.scope === "workspace" || v.owner !== who.sub || !mineOffered(r))) return yield* Effect.fail(CoreError.invalid("mine: a personal vault of the approver's own"));
       const found = items(inner, self.ws, v.id)[r.item];
       if (!found || found.deleted) return yield* fail("vault_unknown", t("core-misc.vault.unknownItem"));
       let item: Item = found;
@@ -9824,7 +10443,55 @@ export class Vaults {
         yield* Effect.ignore(self.carryOn(v.id, null, new Map([[keyOf(self.ws, v), key]]), unsealed.priv ? { priv: unsealed.priv } : {}, cap), { log: "Unhandled", message: "vault items carried on" });
         item = items(inner, self.ws, v.id)[r.item] ?? item;
       }
+      // (the item as it is signed now, carried on or not: what it lists is checked again on it, never only on the version
+      // first read)
+      if (item.deleted) return yield* fail("vault_unknown", t("core-misc.vault.unknownItem"));
+      if (!allows(item.listing?.lasts ?? v.lasts, scope)) return yield* fail("vault_scope", t("core-misc.vault.scopeTooLong"));
       let bytes = yield* self.#plain(as, v, item, key);
+      const sameItem = (a: Item, b: Item): boolean =>
+        a.epoch === b.epoch && a.version === b.version && a.sig?.sig === b.sig?.sig;
+      const checkItemCurrent = (expected: Item): Effect.Effect<Item, CoreError> => {
+        const cur = items(inner, self.ws, v.id)[r.item];
+        if (!cur || cur.deleted) return fail("vault_unknown", t("core-misc.vault.unknownItem"));
+        if (mine && cur.listing?.mine !== true) return fail("vault_mine_shared", t("core-misc.vault.mineShared"));
+        if (!sameItem(cur, expected)) return fail("vault_conflict", t("core-misc.vault.itemChanged"));
+        return Effect.succeed(cur);
+      };
+      // Shared with its owner's chats only where the item's own listing, as this device verified it, says so (never on
+      // the station's word alone): one that does not yet is shared first, its next version written with `listing.mine`
+      // (the same plaintext; a personal vault of the approver's own, checked above) and that version granted. It is
+      // written on the request's own station alone, taken only by that station's receipt: its keeper refuses a `mine`
+      // grant unless its own copy of the item is shared, so another station taking it first, or it held here alone,
+      // is not enough. If the request asked to share (`mineAsk`) and this device already holds a shared version (turned
+      // on elsewhere meanwhile), that signed version is pushed as a copy without bumping version. Not taken there
+      // (connectivity/timeout), nothing is signed (`vault_mine_untaken`: approve again once it is connected);
+      // deterministic errors pass through. If a newer or different item superseded the confirmed version while writing,
+      // refuse with `vault_conflict` so the earlier `bytes` is never sealed.
+      if (mine && (item.listing?.mine !== true || r.mineAsk === true)) {
+        const already = item.listing?.mine === true;
+        if (!already && (item.listing === undefined || as !== lock)) return yield* fail("vault_mine_shared", t("core-misc.vault.mineShared"));
+        yield* cap.assertValid();
+        let target: Item = item;
+        if (!already) {
+          const version = item.version + 1;
+          const nonce = new Uint8Array(12);
+          inner.host.randomBytes(nonce);
+          const ct = encryptWith(key, bytes, itemContext(self.ws, v.id, item.id, version, v.epoch), nonce);
+          target = sign({ v: 1 as const, ws: self.ws, vault: v.id, id: item.id, version, epoch: v.epoch, ct, listing: { ...item.listing!, mine: true as const }, at: nowS(inner) }, TAG.item, signer);
+        }
+        let received: Item | undefined;
+        const put = yield* Effect.result(self.#putItem(target, v, cap, { at: station, ...(already ? { copy: true } : {}), onReceipt: (raw) => { received = raw; } }));
+        if (put._tag === "Failure") {
+          if (!mineUntaken(put.failure)) return yield* Effect.fail(put.failure);
+          return yield* fail("vault_mine_untaken", t("core-misc.vault.mineUntaken"));
+        }
+        if (received !== undefined) {
+          if (received.deleted) return yield* fail("vault_unknown", t("core-misc.vault.unknownItem"));
+          if (received.listing?.mine !== true) return yield* fail("vault_mine_shared", t("core-misc.vault.mineShared"));
+          if (!sameItem(received, target)) return yield* fail("vault_conflict", t("core-misc.vault.itemChanged"));
+        }
+        item = yield* checkItemCurrent(target);
+      }
       // A sign-in's newer cookies ( 登录态 写回): written as its next version, and granted (not into a vault waiting
       // to be keyed anew: the cookies it holds granted).
       const renewal = r.mode === "browser" && as === lock ? r.renewal?.sealed.find((x) => x.device === who.device) : undefined;
@@ -9848,22 +10515,27 @@ export class Vaults {
           const ct = encryptWith(key, utf8(JSON.stringify(plain)), itemContext(self.ws, v.id, item.id, version, v.epoch), nonce);
           const next = sign({ v: 1 as const, ws: self.ws, vault: v.id, id: item.id, version, epoch: v.epoch, ct, ...(item.listing ? { listing: item.listing } : {}), at: nowS(inner) }, TAG.item, signer);
           const put = yield* Effect.result(self.#putItem(next, v, cap));
-          if (put._tag === "Success") bytes = utf8(JSON.stringify(plain));
+          if (put._tag === "Success") {
+            bytes = utf8(JSON.stringify(plain));
+            item = next;
+          }
         }
       }
       yield* cap.assertValid();
       const mode = r.mode === "browse" ? "proxy" : r.mode;
-      const grantTo = (box: string): Grant => {
-        const eph = new Uint8Array(32);
-        inner.host.randomBytes(eph);
-        const now = nowS(inner);
-        return sign(
-          { v: 1 as const, ws: self.ws, request: r.id, vault: v.id, item: item.id, mode, hosts: r.hosts ?? item.listing?.hosts ?? [], scope, exp: now + (timeout ? timeout.seconds as number : GRANT_SECS[scope]), ...(timeout ? { timeout: timeout as { kind: "idle" | "fixed"; seconds: number } } : {}), secret: sealWith(box, bytes, grantContext(self.ws, r.id), eph), at: now },
-          TAG.grant,
-          signer,
-        );
-      };
-      let grant = grantTo(r.box);
+      const sealGrant = (box: string): Effect.Effect<Grant, CoreError> =>
+        Effect.gen(function* () {
+          yield* checkItemCurrent(item);
+          const eph = new Uint8Array(32);
+          inner.host.randomBytes(eph);
+          const now = nowS(inner);
+          return sign(
+            { v: 1 as const, ws: self.ws, request: r.id, vault: v.id, item: item.id, mode, hosts: r.hosts ?? item.listing?.hosts ?? [], scope, exp: now + (timeout ? timeout.seconds as number : GRANT_SECS[scope]), ...(timeout ? { timeout: timeout as { kind: "idle" | "fixed"; seconds: number } } : {}), ...(mine ? { mine: true as const } : {}), secret: sealWith(box, bytes, grantContext(self.ws, r.id), eph), at: now },
+            TAG.grant,
+            signer,
+          );
+        });
+      let grant = yield* sealGrant(r.box);
       // The station restarted since this request was read: it waits on with a new box (told, maybe not heard yet), so
       // it is read again and sealed to that one.
       const sent = yield* Effect.result(self.#stationGuarded(cap, station, "POST", "/vault/grants", grant));
@@ -9874,7 +10546,7 @@ export class Vaults {
         yield* cap.assertValid();
         const again = held(inner, self.ws).requests[r.id];
         if (again?.status !== "pending" || !again.box || again.box === r.box) return yield* Effect.fail(sent.failure);
-        grant = grantTo(again.box);
+        grant = yield* sealGrant(again.box);
         yield* self.#postDecisionGuarded(cap, station, "/vault/grants", grant, r.id);
       }
       cap.commit(() => self.#settled(r.id, { status: "granted", scope, ...(timeout ? { timeout: timeout as { kind: "idle" | "fixed"; seconds: number } } : {}) }));

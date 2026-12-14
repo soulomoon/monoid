@@ -9,7 +9,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Station, Twins, addon, closers, commandOf, controlPlane, fresh, mcp, skip, turn, until } from "./cross-engine-harness.ts";
+import { Station, Twins, addon, closers, commandOf, controlPlane, fresh, mcp, script, skip, turn, until } from "./cross-engine-harness.ts";
 
 const git = (dir: string, ...args: string[]) =>
   execFileSync("git", ["-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", GIT_TERMINAL_PROMPT: "0" }, stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -24,6 +24,7 @@ test("a Node station's repository, setting and a chat's job moved to a Pion one 
     twins.client = await addon!.bind({ secretKey: randomBytes(32), alpns: [Buffer.from("client/1")], relayUrls: [], discovery: false, bindAddr: "127.0.0.1:0" });
     closers.push(() => void twins.client.close().catch(() => undefined));
     twins.scripts = fresh("scripts-items");
+    writeFileSync(join(twins.scripts, "nudge.sh"), script([["nudge", mcp(1, "chat_post", { to: "$TO", text: "named it", title: "Items chat", kind: "all_done", done: "named the chat" })]]));
     twins.stations = [await twins.station("node", { peer: true, later: true }), await twins.station("pion", { peer: true, later: true })];
     const [node, pion] = twins.stations as [Station, Station];
     setConfig(node, { agentEnv: { FOO: "from node", BAR: "only node has it" } });

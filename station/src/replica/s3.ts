@@ -1,6 +1,9 @@
 // Zero-dependency AWS SigV4 S3/R2 client and end-to-end encrypted `S3Place` implementing `Place` + restore.
 // Compatible with Cloudflare R2, AWS S3, MinIO, Backblaze B2 (path-style and virtual-hosted URLs).
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { casKey, casPrefix, withCas } from "./cas.ts";
+import { packAttachment, unpackAttachment, digest } from "./attachment.ts";
+import type { FileMeta } from "./format.ts";
 import { wall } from "../ops/fibers.ts";
 import { openVerifiedFile } from "./verified-file.ts";
 import { oneBytes } from "../mesh/files.ts";
@@ -100,6 +103,8 @@ export function extractAllXmlTags(xml: string, tag: string): string[] {
 }
 
 export type S3ClientOptions = {
+  signal?: AbortSignal;
+  collectCas?: (target: NormalizedS3Target, ws: string, origin: string, candidates: string[]) => Promise<void>;
   now?: () => number;
   multipartThreshold?: number;
   multipartPartSize?: number;
@@ -112,6 +117,26 @@ export type SignedS3Request = {
   headers: Record<string, string>;
 };
 
+export class S3ConnectionError extends Error {}
+
+export async function verifyS3Conditions(client: S3Client, key: string, body: Buffer, changed: Buffer, etag: string) {
+  // Only 412 proves the target checked the precondition. A race (409) proves nothing.
+  const refused = async (tag: string | null) => {
+    try {
+      await client.putConditional(key, body, tag);
+      return false;
+    } catch (e) {
+      if (e instanceof S3HttpError && e.status === 412) return true;
+      throw e;
+    }
+  };
+  if (!(await refused(null))) throw new Error("S3 ignored If-None-Match");
+  // Replace the marker and try the old tag. A constant ETag cannot fence a stale writer.
+  const current = await client.putConditional(key, changed, etag);
+  if (current === etag || !(await refused(etag))) throw new Error("S3 ignored If-Match");
+  return current;
+}
+
 export class S3HttpError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -120,8 +145,68 @@ export class S3HttpError extends Error {
   }
 }
 
+export type S3Version = { size: number; etag: string | null };
+export type S3Write = S3Version & { sha256: string };
+
+/// Only a valid conditional range without a response tag permits a full digest check.
+export class S3MissingETag extends Error {}
+
+export const S3_RANGE_MAX = 16 * 1024 * 1024;
+
+function checkS3Limit(n: number) {
+  if (!Number.isSafeInteger(n) || n <= 0 || n > S3_RANGE_MAX) throw new Error("Invalid S3 read limit");
+}
+
+function writeTag(tag: string | null): string | null {
+  return tag && /^"[!#-~]+"$/.test(tag) ? tag : null;
+}
+
+// Fetch combines repeated field lines. A comma inside one opaque quoted tag is data.
+function checkVersionHeaders(headers: Headers) {
+  const tag = headers.get("etag");
+  if (tag?.includes(",") && !writeTag(tag) ||
+      headers.get("content-length")?.includes(",") || headers.get("content-range")?.includes(",")) {
+    throw new Error("Ambiguous S3 response headers");
+  }
+}
+
+function strongTag(tag: string | null): string {
+  if (!tag || !writeTag(tag)) throw new Error("S3 requires a strong ETag");
+  return tag;
+}
+
+// Complete can start with 200 and whitespace, then finish with an error. Accept only the
+// flat result document, including the empty result used by stores without version tags.
+function completedTag(xml: string, key: string, bucket: string): string | null {
+  const invalid = new Error("Invalid S3 CompleteMultipartUpload response");
+  const doc = xml.trim().replace(/^<\?xml\s+[^<>?]*\?>\s*/, "");
+  const root = /^<((?:[a-zA-Z_][\w.-]*:)?CompleteMultipartUploadResult)(?:\s+xmlns(?::[\w.-]+)?\s*=\s*(?:"[^"<>]*"|'[^'<>]*'))*\s*(\/?)>/.exec(doc);
+  if (!root) throw invalid;
+  let rest = doc.slice(root[0].length).trimStart();
+  if (root[2]) {
+    if (rest) throw invalid;
+    return null;
+  }
+  const fields = new Map<string, string>();
+  while (rest !== "</" + root[1] + ">") {
+    const field = /^<((?:[a-zA-Z_][\w.-]*:)?([a-zA-Z_][\w.-]*))\s*>([^<]*)<\/\1>\s*/.exec(rest);
+    if (!field) throw invalid;
+    const name = field[2]!, value = field[3]!;
+    if (name === "Error" || name === "Code" || name === "Message" || fields.has(name) || /&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[\da-fA-F]+);)/.test(value)) throw invalid;
+    fields.set(name, unescapeXml(value));
+    rest = rest.slice(field[0].length);
+  }
+  if ((fields.has("Key") && fields.get("Key") !== key) || (fields.has("Bucket") && fields.get("Bucket") !== bucket)) throw invalid;
+  return writeTag(fields.get("ETag") ?? null);
+}
+
+export function isS3Conflict(error: unknown): boolean {
+  return error instanceof S3HttpError && (error.status === 409 || error.status === 412);
+}
+
 export class S3Client {
   readonly target: NormalizedS3Target;
+  readonly #signal: AbortSignal | undefined;
   readonly #now: () => number;
   readonly #multipartThreshold: number;
   readonly #multipartPartSize: number;
@@ -129,6 +214,7 @@ export class S3Client {
 
   constructor(target: NormalizedS3Target, opts: S3ClientOptions = {}) {
     this.target = target;
+    this.#signal = opts.signal;
     this.#now = opts.now ?? (() => wall.now());
     this.#multipartThreshold = opts.multipartThreshold ?? MULTIPART_THRESHOLD;
     this.#multipartPartSize = opts.multipartPartSize ?? MULTIPART_PART_SIZE;
@@ -211,18 +297,20 @@ export class S3Client {
     body: Buffer,
     extraHeaders: Record<string, string> = {},
   ): Promise<Response> {
+    this.#signal?.throwIfAborted();
     const { url, headers } = this.signRequest(method, key, query, body, extraHeaders);
     const sends = method !== "GET" && method !== "HEAD" && method !== "DELETE";
     const pace = this.#pace;
     if (!sends || pace === null || !pace.on || body.length === 0) {
-      return await fetch(url, { method, headers, body: sends ? new Uint8Array(body) : undefined });
+      return await fetch(url, { method, headers, signal: this.#signal ?? null, body: sends ? new Uint8Array(body) : undefined });
     }
     if (body.length <= SLICE) {
       await pace.take(body.length);
-      return await fetch(url, { method, headers, body: new Uint8Array(body) });
+      return await fetch(url, { method, headers, signal: this.#signal ?? null, body: new Uint8Array(body) });
     }
     // Streamed at the pace, its length said so the request is not chunked (S3 refuses a chunked PUT unsigned so).
     return await fetch(url, {
+      signal: this.#signal ?? null,
       method,
       headers: { ...headers, "content-length": String(body.length) },
       // (Node's fetch takes an async iterable as a body)
@@ -242,24 +330,76 @@ export class S3Client {
       const msg = extractXmlTag(text, "Message");
       throw new S3HttpError(res.status, code || msg ? `S3 ${res.status}: ${code ?? ""} ${msg ?? ""}`.trim() : `S3 ${res.status}`);
     }
+    try {
+      await this.#testWrites(prefix + ".stillfail-test/" + randomBytes(16).toString("hex") + ".probe");
+    } catch (e) {
+      if (e instanceof S3ConnectionError) throw e;
+      throw new S3ConnectionError("Check read, write and delete permissions. Inspect .stillfail-test/ for leftover objects. Use a bucket that supports conditional writes and strong ETags.");
+    }
+  }
+
+  async #testMarker(key: string) {
+    try {
+      return await this.getVersioned(key, 4096);
+    } catch (e) {
+      if (e instanceof S3HttpError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  async #testWrites(key: string) {
+    if (await this.#testMarker(key)) throw new Error("Existing S3 test object");
+    const body = randomBytes(32), changed = randomBytes(32);
+    // Only a confirmed creation permits cleanup, even if its response lacks a usable tag.
+    const tag = await this.#putConditionalTag(key, body, null);
+    let current, found;
+    try {
+      current = await verifyS3Conditions(this, key, body, changed, strongTag(tag));
+    } finally {
+      try {
+        found = await this.#testMarker(key);
+        if (!found || (!found.body.equals(body) && !found.body.equals(changed))) throw new Error("S3 test object changed");
+        const result = await this.deleteObjects([key]);
+        if (result.errors.length || result.deleted.length !== 1 || result.deleted[0] !== key || await this.#testMarker(key)) {
+          throw new Error("Unconfirmed S3 test deletion");
+        }
+      } catch {
+        throw new S3ConnectionError("Check read and delete permissions and inspect the .stillfail-test/ folder before trying again.");
+      }
+    }
+    if (!found.body.equals(changed) || found.etag !== current) throw new Error("S3 test write did not persist");
   }
 
   async listPrefix(prefix: string): Promise<string[]> {
     const keys: string[] = [];
+    const complete = await this.listPrefixPages(prefix, (page) => {
+      keys.push(...page);
+      return true;
+    });
+    if (!complete) throw new Error("incomplete S3 listing");
+    return keys;
+  }
+
+  async listPrefixPages(prefix: string, take: (keys: string[]) => boolean | Promise<boolean>, startAfter?: string): Promise<boolean> {
     let token: string | null = null;
-    for (;;) {
+    const seen = new Set<string>();
+    for (let n = 0; n < 1000; n++) {
       const query: Record<string, string> = { "list-type": "2", prefix };
       if (token !== null) query["continuation-token"] = token;
+      else if (startAfter) query["start-after"] = startAfter;
       const res = await this.#fetch("GET", "", query, Buffer.alloc(0));
       const xml = await res.text();
       if (!res.ok) throw new S3HttpError(res.status, `S3 ListObjectsV2 failed (${res.status}): ${extractXmlTag(xml, "Message") ?? xml.slice(0, 200)}`);
-      for (const k of extractAllXmlTags(xml, "Key")) keys.push(k);
       const truncated = extractXmlTag(xml, "IsTruncated");
+      if (truncated !== "true" && truncated !== "false") throw new Error("invalid S3 listing");
+      const more = await take(extractAllXmlTags(xml, "Key"));
+      if (truncated === "false") return true;
       const next = extractXmlTag(xml, "NextContinuationToken");
-      if (truncated === "true" && next !== null && next !== "") token = next;
-      else break;
+      if (!next || seen.has(next) || !more) return false;
+      seen.add(next);
+      token = next;
     }
-    return keys;
+    return false;
   }
 
   async getObject(key: string, maxBytes?: number): Promise<Buffer> {
@@ -271,12 +411,16 @@ export class S3Client {
     if (maxBytes === undefined) {
       return Buffer.from(await res.arrayBuffer());
     }
+    return this.#bounded(res, maxBytes, `transcript manifest exceeds max bytes (${MANIFEST_MAX_BYTES})`);
+  }
+
+  async #bounded(res: Response, maxBytes: number, message: string): Promise<Buffer> {
     const cl = res.headers.get("content-length");
     if (cl !== null && cl !== "") {
       const n = Number(cl);
       if (Number.isFinite(n) && n > maxBytes) {
         await res.body?.cancel().catch(() => {});
-        throw new Error(`transcript manifest exceeds max bytes (${MANIFEST_MAX_BYTES})`);
+        throw new Error(message);
       }
     }
     if (res.body !== null) {
@@ -291,7 +435,7 @@ export class S3Client {
           total += value.byteLength;
           if (total > maxBytes) {
             await reader.cancel().catch(() => {});
-            throw new Error(`transcript manifest exceeds max bytes (${MANIFEST_MAX_BYTES})`);
+            throw new Error(message);
           }
           chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
         }
@@ -302,20 +446,102 @@ export class S3Client {
     }
     const buf = Buffer.from(await res.arrayBuffer());
     if (buf.length > maxBytes) {
-      throw new Error(`transcript manifest exceeds max bytes (${MANIFEST_MAX_BYTES})`);
+      throw new Error(message);
     }
     return buf;
   }
 
-  /// Whether `key` is there, and its size (`HEAD`): `null` for 404; any other failure (403, a credential refused, the
-  /// network) throws, so a caller deciding on it fails closed.
-  async headObject(key: string): Promise<{ size: number } | null> {
-    const res = await this.#fetch("HEAD", key, {}, Buffer.alloc(0));
+  /// A suffix longer than the object returns the whole object. An absolute range must fit in full.
+  async getRange(key: string, offset: number | null, length: number, etag?: string) {
+    checkS3Limit(length);
+    if (offset !== null && (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(offset + length))) {
+      throw new Error("Invalid S3 range");
+    }
+    const range = offset === null ? `bytes=-${length}` : `bytes=${offset}-${offset + length - 1}`;
+    // Node appends Accept-Encoding: identity for Range. Signing a second copy breaks SigV4.
+    const headers: Record<string, string> = { range };
+    if (etag !== undefined) headers["if-match"] = strongTag(etag);
+    const res = await this.#fetch("GET", key, {}, Buffer.alloc(0), headers);
+    try {
+      if (res.status !== 206) throw new S3HttpError(res.status, `S3 range failed (${res.status})`);
+      const match = /^bytes ([0-9]{1,16})-([0-9]{1,16})\/([0-9]{1,16})$/.exec(res.headers.get("content-range") ?? "");
+      const total = Number(match?.[3]);
+      const start = offset ?? Math.max(0, total - length);
+      const end = offset === null ? total - 1 : start + length - 1;
+      if (!Number.isSafeInteger(total) || total <= 0 || end >= total || Number(match?.[1]) !== start || Number(match?.[2]) !== end) {
+        throw new Error("Invalid S3 Content-Range");
+      }
+      const answer = await this.#version(res, end - start + 1);
+      if (answer.body.length !== end - start + 1) throw new Error("S3 range length changed");
+      if (etag !== undefined && answer.etag === null) throw new S3MissingETag("Missing S3 range ETag");
+      if (etag !== undefined && etag !== answer.etag) throw new Error("S3 range ETag changed");
+      return { ...answer, total };
+    } finally {
+      await res.body?.cancel().catch(() => {});
+    }
+  }
+
+  async getVersioned(key: string, maxBytes: number) {
+    checkS3Limit(maxBytes);
+    const res = await this.#fetch("GET", key, {}, Buffer.alloc(0), { "accept-encoding": "identity" });
+    try {
+      if (res.status !== 200) throw new S3HttpError(res.status, `S3 GET failed (${res.status})`);
+      return await this.#version(res, maxBytes);
+    } finally {
+      await res.body?.cancel().catch(() => {});
+    }
+  }
+
+  async #version(res: Response, limit: number) {
+    checkVersionHeaders(res.headers);
+    const size = res.headers.get("content-length");
+    if ((res.headers.get("content-encoding") ?? "identity") !== "identity" ||
+        (size !== null && (!/^[0-9]{1,16}$/.test(size) || Number(size) > limit))) {
+      throw new Error("Invalid S3 encoding or length");
+    }
+    const body = await this.#bounded(res, limit, "S3 response exceeds the byte limit");
+    if (size !== null && Number(size) !== body.length) throw new Error("S3 response length changed");
+    return { body, etag: res.headers.get("etag") };
+  }
+
+  /// One PUT only. A multipart completion must never bypass the precondition.
+  async putConditional(key: string, body: Buffer, etag: string | null): Promise<string> {
+    return strongTag(await this.#putConditionalTag(key, body, etag));
+  }
+
+  async #putConditionalTag(key: string, body: Buffer, etag: string | null) {
+    if (body.length > S3_RANGE_MAX) throw new Error("S3 conditional PUT exceeds the byte limit");
+    const headers: Record<string, string> = { "content-type": "application/octet-stream" };
+    if (etag === null) headers["if-none-match"] = "*";
+    else headers["if-match"] = strongTag(etag);
+    const res = await this.#fetch("PUT", key, {}, body, headers);
+    await res.body?.cancel().catch(() => {});
+    if (res.status !== 200) throw new S3HttpError(res.status, `S3 conditional PUT failed (${res.status})`);
+    return res.headers.get("etag");
+  }
+
+  async headVersion(key: string, etag: string): Promise<S3Version | null> {
+    const answer = await this.headObject(key, strongTag(etag));
+    if (answer === null) return null;
+    if (!Number.isSafeInteger(answer.size) || answer.size < 0) throw new Error("Invalid S3 HEAD length");
+    if (answer.etag != null && answer.etag !== etag) throw new Error("S3 HEAD ETag changed");
+    return { size: answer.size, etag: answer.etag ?? null };
+  }
+
+  /// Only a 404 means absence. Conditional reads also require a full, unencoded object length.
+  async headObject(key: string, etag?: string): Promise<{ size: number; etag?: string | null } | null> {
+    const headers: Record<string, string> = etag === undefined ? {} : { "if-match": strongTag(etag), "accept-encoding": "identity" };
+    const res = await this.#fetch("HEAD", key, {}, Buffer.alloc(0), headers);
     await res.body?.cancel().catch(() => {});
     if (res.status === 404) return null;
-    if (!res.ok) throw new S3HttpError(res.status, `S3 HEAD ${key} failed (${res.status})`);
-    const size = Number(res.headers.get("content-length") ?? "");
-    return { size: Number.isFinite(size) ? size : -1 };
+    if (etag === undefined ? !res.ok : res.status !== 200) throw new S3HttpError(res.status, "S3 HEAD failed (" + res.status + ")");
+    checkVersionHeaders(res.headers);
+    const length = res.headers.get("content-length") ?? "";
+    const size = Number(length);
+    if (etag === undefined) return { size: Number.isFinite(size) ? size : -1 };
+    if (res.body !== null || res.headers.has("content-range") || (res.headers.get("content-encoding") ?? "identity") !== "identity" ||
+        !/^[0-9]{1,16}$/.test(length)) throw new Error("Invalid S3 HEAD response");
+    return { size, etag: res.headers.get("etag") };
   }
 
   async getObjectStream(key: string): Promise<AsyncIterable<Buffer>> {
@@ -341,17 +567,51 @@ export class S3Client {
     })();
   }
 
-  async putObject(key: string, bytes: Buffer): Promise<void> {
-    const res = await this.#fetch("PUT", key, {}, bytes, { "content-type": "application/octet-stream" });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new S3HttpError(res.status, `S3 PUT ${key} failed (${res.status}): ${extractXmlTag(text, "Message") ?? text.slice(0, 200)}`);
+  async putObject(key: string, bytes: Buffer, onTag?: (tag: string | null) => void): Promise<void> {
+    const res = await this.#fetch("PUT", key, {}, bytes, { "content-type": "application/octet-stream", "accept-encoding": "identity" });
+    const { etag } = await this.#uploadResponse(res, "PUT", 0);
+    onTag?.(writeTag(etag));
+  }
+
+  async putTracked(key: string, bytes: Buffer): Promise<S3Write> {
+    const write: S3Write = { size: bytes.length, sha256: sha256Hex(bytes), etag: null };
+    await this.putObject(key, bytes, tag => { write.etag = tag; });
+    return write;
+  }
+
+  // fetch asks for gzip unless told otherwise and keeps content-encoding after decoding, which #version refuses:
+  // every request read through it asks for identity (R2 compresses its XML answers).
+  async #uploadResponse(res: Response, operation: string, limit: number) {
+    try {
+      if (res.status !== 200) throw new S3HttpError(res.status, "S3 " + operation + " failed (" + res.status + ")");
+      if (res.headers.has("content-range")) throw new Error("Unexpected S3 upload range");
+      return await this.#version(res, limit);
+    } finally {
+      await res.body?.cancel().catch(() => {});
     }
   }
 
-  /// Streams an async iterable to S3: buffers up to `multipartThreshold` for a single PUT, and switches automatically to
-  /// S3 Multipart Upload (uploading `multipartPartSize` chunks, aborting on any failure) when larger.
-  async putStream(key: string, stream: AsyncIterable<Buffer>): Promise<void> {
+  // Count the original stream once, outside the request and its transport retries.
+  async putStreamTracked(key: string, stream: AsyncIterable<Buffer>): Promise<S3Write> {
+    const hash = createHash("sha256");
+    let size = 0, complete = false;
+    let etag: string | null = null;
+    async function* tracked() {
+      for await (const bytes of stream) {
+        hash.update(bytes);
+        size += bytes.length;
+        // A producer may reuse its buffer while the multipart uploader still holds this piece.
+        yield Buffer.from(bytes);
+      }
+      complete = true;
+    }
+    await this.putStream(key, tracked(), tag => { etag = tag; });
+    if (!complete) throw new Error("Incomplete S3 upload");
+    return { size, sha256: hash.digest("hex"), etag };
+  }
+
+  /// Buffer up to the single PUT threshold, then upload parts and abort on any failure.
+  async putStream(key: string, stream: AsyncIterable<Buffer>, onTag?: (tag: string | null) => void): Promise<void> {
     const threshold = this.#multipartThreshold;
     const partSize = this.#multipartPartSize;
 
@@ -362,19 +622,15 @@ export class S3Client {
 
     const flushPart = async (data: Buffer): Promise<void> => {
       const partNumber = parts.length + 1;
-      const res = await this.#fetch("PUT", key, { partNumber: String(partNumber), uploadId: uploadId! }, data);
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new S3HttpError(res.status, `S3 UploadPart ${partNumber} failed (${res.status}): ${extractXmlTag(text, "Message") ?? text.slice(0, 200)}`);
-      }
-      const etag = res.headers.get("etag") ?? "";
-      parts.push({ partNumber, etag });
+      const res = await this.#fetch("PUT", key, { partNumber: String(partNumber), uploadId: uploadId! }, data, { "accept-encoding": "identity" });
+      const { etag } = await this.#uploadResponse(res, "UploadPart", 0);
+      if (!etag) throw new Error("Missing S3 part ETag");
+      parts.push({ partNumber, etag: /[<&>]/.test(etag) ? escapeXml(etag) : etag });
     };
 
     const startMultipart = async (): Promise<void> => {
-      const res = await this.#fetch("POST", key, { uploads: "" }, Buffer.alloc(0), { "content-type": "application/octet-stream" });
-      const xml = await res.text();
-      if (!res.ok) throw new S3HttpError(res.status, `S3 CreateMultipartUpload failed (${res.status}): ${extractXmlTag(xml, "Message") ?? xml.slice(0, 200)}`);
+      const res = await this.#fetch("POST", key, { uploads: "" }, Buffer.alloc(0), { "content-type": "application/octet-stream", "accept-encoding": "identity" });
+      const xml = (await this.#uploadResponse(res, "CreateMultipartUpload", 65536)).body.toString("utf8");
       const id = extractXmlTag(xml, "UploadId");
       if (id === null || id === "") throw new Error("S3 CreateMultipartUpload returned no UploadId");
       uploadId = id;
@@ -404,18 +660,19 @@ export class S3Client {
         }
       }
       if (uploadId === null) {
-        await this.putObject(key, bufLen === 0 ? Buffer.alloc(0) : Buffer.concat(buf, bufLen));
+        const body = Buffer.concat(buf, bufLen);
+        await this.putObject(key, body, onTag);
         return;
       }
       if (bufLen > 0) {
         await flushPart(Buffer.concat(buf, bufLen));
       }
       const completeXml = `<CompleteMultipartUpload>${parts.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${p.etag}</ETag></Part>`).join("")}</CompleteMultipartUpload>`;
-      const res = await this.#fetch("POST", key, { uploadId }, Buffer.from(completeXml, "utf8"), { "content-type": "application/xml" });
-      if (!res.ok) {
-        const text = await res.text().catch(() => "");
-        throw new S3HttpError(res.status, `S3 CompleteMultipartUpload failed (${res.status}): ${extractXmlTag(text, "Message") ?? text.slice(0, 200)}`);
-      }
+      const res = await this.#fetch("POST", key, { uploadId }, Buffer.from(completeXml, "utf8"), { "content-type": "application/xml", "accept-encoding": "identity" });
+      const { body, etag: header } = await this.#uploadResponse(res, "CompleteMultipartUpload", 65536);
+      const tag = completedTag(new TextDecoder("utf-8", { fatal: true }).decode(body), key, this.target.bucket);
+      if (tag && header !== null && tag !== header) throw new Error("Conflicting S3 CompleteMultipartUpload ETags");
+      onTag?.(tag);
     } catch (e) {
       if (uploadId !== null) {
         await this.#fetch("DELETE", key, { uploadId }, Buffer.alloc(0)).catch(() => {});
@@ -502,10 +759,46 @@ export class S3Place implements Place {
   >();
   /// Last head reconciled against `#orphanFileTags` per `${ws}\n${origin}` (present ONLY while orphans are non-empty, for O(delta) incremental checks).
   readonly #lastOrphanHead = new Map<string, Head>();
+  /// Per `${ws}\n${origin}` -> `gen` -> listed batch names (so `retireOldGens` can delete old gens' batches too).
+  readonly #genBatches = new Map<string, Map<string, string[]>>();
 
-  constructor(target: NormalizedS3Target, opts: S3ClientOptions = {}) {
+  readonly #meta = new Map<string, FileMeta>();
+  readonly #casFiles = new Set<string>();
+  readonly #candidates = new Map<string, Set<string>>();
+  readonly #collect: S3ClientOptions["collectCas"];
+
+  withPublication<T>(ws: string, origin: string, run: () => Promise<T>): Promise<T> {
+    return withCas(casPrefix(this.target.prefix,this.#key,ws,origin),run);
+  }
+
+  #cas(ws: string, origin: string, hash: string): string {
+    return casKey(this.target.prefix,this.#key,ws,origin,hash);
+  }
+
+  #remember(head: Head): void {
+    for (const [hash,meta] of Object.entries(head.fileMeta ?? {})) this.#meta.set(this.#cas(head.workspace,head.origin,hash),meta);
+    for (const hash of Object.keys(head.transcriptFiles ?? {})) this.#casFiles.add(this.#cas(head.workspace,head.origin,hash));
+  }
+
+  async liveRoots(ws: string, origin: string): Promise<Set<string>> {
+    const held = await this.held(ws,origin);
+    if (held.hasUnverifiedHead || held.unverifiedGens?.length) throw new Error("cannot verify every S3 generation");
+    const roots = new Set<string>();
+    for (const {head} of held.gens) {
+      if (!head) continue;
+      for (const m of Object.values(head.fileMeta ?? {})) roots.add(this.#cas(ws,origin,m.storedSha256));
+      for (const hash of Object.keys(head.transcriptFiles ?? {})) roots.add(this.#cas(ws,origin,hash));
+    }
+    for (const refs of this.#genRefHashes.get(ws+"\n"+origin)?.values() ?? []) {
+      for (const hash of refs.manifestRefs ?? []) if (!refs.manifestMeta?.has(hash)) roots.add(this.#cas(ws,origin,hash));
+    }
+    return roots;
+  }
+
+  constructor(target: NormalizedS3Target, opts: S3ClientOptions = {}, client?: S3Client) {
     this.target = target;
-    this.client = new S3Client(target, opts);
+    this.#collect = opts.collectCas;
+    this.client = client ?? new S3Client(target, opts);
     this.#key = parseEncryptionKey(target.encryptionKey);
   }
 
@@ -560,6 +853,7 @@ export class S3Place implements Place {
     const base = this.#prefixed(`${wt}/${ot}/`);
     const keys = await this.client.listPrefix(base);
 
+    const cas = new Set(await this.client.listPrefix(casPrefix(this.target.prefix,this.#key,ws,origin)));
     const headGens: string[] = [];
     const batchesByGen = new Map<string, string[]>();
     const fileTags = new Set<string>();
@@ -599,6 +893,7 @@ export class S3Place implements Place {
           const plain = sfb1Open(this.#key, { ws, origin: ot, logicalPath: `head/${gen}` }, enc);
           const parsed = asHead(JSON.parse(plain.toString("utf8")));
           if (parsed !== null && parsed.origin === origin && parsed.workspace === ws && parsed.gen === gen) {
+            this.#remember(parsed);
             headMap.set(gen, parsed);
           } else {
             headMap.set(gen, null);
@@ -651,18 +946,19 @@ export class S3Place implements Place {
         for (const h of Object.keys(head.files)) {
           const tag = this.fileTag(h);
           referencedTags.add(tag);
-          if (fileTags.has(tag)) presentHashes.add(h);
+          const meta = head.fileMeta?.[h];
+          if (meta ? cas.has(this.#cas(ws,origin,meta.storedSha256)) : fileTags.has(tag)) presentHashes.add(h);
         }
         for (const h of Object.keys(head.transcriptFiles ?? {})) {
           const tag = this.fileTag(h);
           referencedTags.add(tag);
-          if (fileTags.has(tag)) presentHashes.add(h);
+          if (fileTags.has(tag) || cas.has(this.#cas(ws,origin,h))) presentHashes.add(h);
         }
         if (manifestRefs !== undefined) {
           for (const h of manifestRefs) {
             const tag = this.fileTag(h);
             referencedTags.add(tag);
-            if (fileTags.has(tag)) presentHashes.add(h);
+            if (fileTags.has(tag) || cas.has(this.#cas(ws,origin,h))) presentHashes.add(h);
           }
         }
         byGen.set(gen, {
@@ -677,6 +973,18 @@ export class S3Place implements Place {
     if (unverified.size > 0) this.#unverifiedGens.set(scopeKey, unverified);
     else this.#unverifiedGens.delete(scopeKey);
     this.#genRefHashes.set(scopeKey, byGen);
+    if (allHeadsVerified) {
+      for (const head of headMap.values()) if (head) {
+        for (const m of Object.values(head.fileMeta ?? {})) cas.delete(this.#cas(ws,origin,m.storedSha256));
+        for (const h of Object.keys(head.transcriptFiles ?? {})) cas.delete(this.#cas(ws,origin,h));
+      }
+      for (const refs of manifestRefsByGen.values()) for (const h of refs) {
+        const path = this.#cas(ws,origin,h);
+        if (cas.delete(path)) this.#casFiles.add(path);
+      }
+      this.#candidates.set(scopeKey,cas);
+    } else this.#candidates.delete(scopeKey);
+    this.#genBatches.set(scopeKey, batchesByGen);
     if (allHeadsVerified) {
       const orphans = new Set<string>();
       for (const tag of fileTags) {
@@ -773,6 +1081,14 @@ export class S3Place implements Place {
           }
         }
       }
+      if (parsed) {
+        const fileMeta: Record<string, FileMeta> = {};
+        for (const h of Object.keys(parsed.files)) {
+          const m = this.#meta.get(this.#cas(ws,origin,h));
+          if (m) fileMeta[h] = m;
+        }
+        if (Object.keys(fileMeta).length) bytes = Buffer.from(JSON.stringify({ ...parsed,fileMeta }));
+      }
       const ot = this.originTag(origin);
       const enc = sfb1Seal(this.#key, { ws, origin: ot, logicalPath: `head/${gen}` }, bytes);
       await this.client.putObject(this.#headKey(ws, origin, gen), enc);
@@ -828,8 +1144,43 @@ export class S3Place implements Place {
     }
   }
 
-  async putFile(ws: string, origin: string, hash: string, source: string | Buffer): Promise<void> {
+  async putFile(ws: string, origin: string, hash: string, source: string | Buffer, role?: "attachment" | "chunk", size?: number): Promise<void> {
     if (!WORKSPACE.test(ws) || !STATION.test(origin) || !HASH.test(hash)) throw new Error("not a file's hash");
+    if (role) {
+      const vf = typeof source === "string" ? await openVerifiedFile(source, hash) : null;
+      try {
+        let stream = vf ? vf.stream() : oneChunk(source as Buffer);
+        let stored = hash;
+        const original = this.#cas(ws,origin,hash);
+        let meta: FileMeta | undefined;
+        if (role === "attachment") {
+          if (size === undefined || !Number.isSafeInteger(size) || size < 0) throw new Error("invalid attachment size");
+          meta = { origSha256:hash, origSize:size, storedSha256:hash, storedSize:size, codec:"raw" };
+          if (size >= 16384 && size <= 16777216) {
+            const parts: Buffer[] = [];
+            let total = 0;
+            for await (const b of stream) {
+              total += b.length;
+              if (total > size) throw new Error("attachment grew during export");
+              parts.push(b);
+            }
+            const packed = await packAttachment(Buffer.concat(parts));
+            if (packed.meta.origSha256 !== hash || total !== size) throw new Error("attachment changed during export");
+            meta = packed.meta;
+            stored = meta.storedSha256;
+            stream = oneChunk(packed.bytes);
+          }
+        }
+        const path = this.#cas(ws,origin,stored);
+        if (Buffer.isBuffer(source) && digest(source) !== hash) throw new Error("wrong CAS source");
+        if (await this.client.headObject(path) === null) {
+          await this.client.putStream(path,sfb1SealStream(this.#key,{ ws,origin,logicalPath:"cas/"+stored },stream));
+        }
+        if (meta) this.#meta.set(original,meta);
+        this.#casFiles.add(path);
+        return;
+      } finally { await vf?.close(); }
+    }
     if (Buffer.isBuffer(source)) {
       const encStream = sfb1SealStream(this.#key, { ws, origin, logicalPath: `files/${hash}` }, oneChunk(source));
       await this.client.putStream(this.#fileKey(ws, origin, hash), encStream);
@@ -885,6 +1236,13 @@ export class S3Place implements Place {
       for (const f of files) {
         if (!HASH.test(f)) continue;
         if (isProtectedHash(f)) continue;
+        const meta = this.#meta.get(this.#cas(ws,origin,f));
+        const path = this.#cas(ws,origin,meta?.storedSha256 ?? f);
+        if (meta || this.#casFiles.has(path)) {
+          let pending = this.#candidates.get(scopeKey);
+          if (!pending) this.#candidates.set(scopeKey,pending = new Set());
+          pending.add(path);
+        }
         const tag = this.fileTag(f);
         const k = this.#fileKey(ws, origin, f);
         keys.push(k);
@@ -942,6 +1300,11 @@ export class S3Place implements Place {
       }
       this.#reconcileOrphans(scopeKey, liveHead, manifestRefs);
     }
+    const pending = this.#candidates.get(scopeKey);
+    if (pending?.size && this.#collect) {
+      await this.#collect(this.target,ws,origin,[...pending]);
+      pending.clear();
+    }
     const orphans = this.#orphanFileTags.get(scopeKey);
     if (orphans === undefined || orphans.size === 0) {
       this.#lastOrphanHead.delete(scopeKey);
@@ -987,6 +1350,65 @@ export class S3Place implements Place {
     }
   }
 
+  /// Retires older generations' `head/<oldGen>.enc` and `log/<oldGen>/<batch>.enc` once `currentGen` is fully
+  /// synced, releasing `k.others` / `#genRefHashes` protection on deleted sessions' attachments.
+  async retireOldGens(ws: string, origin: string, currentGen: string): Promise<string[]> {
+    if (!WORKSPACE.test(ws) || !STATION.test(origin) || !GEN.test(currentGen)) throw new Error("not a copy's name");
+    const scopeKey = `${ws}\n${origin}`;
+    const unverified = this.#unverifiedGens.get(scopeKey);
+    if (unverified !== undefined && unverified.size > 0) return [];
+    const byGen = this.#genRefHashes.get(scopeKey);
+    const batchesByGen = this.#genBatches.get(scopeKey);
+    const curMade = genMade(currentGen);
+    const oldGens = new Set<string>();
+    if (byGen !== undefined) {
+      for (const g of byGen.keys()) if (g !== currentGen && genMade(g) <= curMade) oldGens.add(g);
+    }
+    if (batchesByGen !== undefined) {
+      for (const g of batchesByGen.keys()) if (g !== currentGen && genMade(g) <= curMade) oldGens.add(g);
+    }
+    if (oldGens.size === 0) return [];
+    const keys: string[] = [];
+    for (const g of oldGens) {
+      keys.push(this.#headKey(ws, origin, g));
+      for (const b of batchesByGen?.get(g) ?? []) {
+        if (BATCH.test(b)) keys.push(this.#batchKey(ws, origin, g, b));
+      }
+    }
+    if (keys.length > 0) {
+      const { errors } = await this.client.deleteObjects(keys);
+      const realErrors = errors.filter((e) => e.code !== "NoSuchKey");
+      if (realErrors.length > 0) {
+        const sample = realErrors[0]!;
+        throw new Error(`S3 retireOldGens failed for ${realErrors.length} key(s): ${sample.key} (${sample.code}: ${sample.message})`);
+      }
+    }
+    for (const g of oldGens) {
+      byGen?.delete(g);
+      batchesByGen?.delete(g);
+    }
+    // Recompute orphan file tags now that old generations no longer protect their exclusive files.
+    const present = this.#presentFileTags.get(scopeKey);
+    if (present !== undefined && present.size > 0 && byGen !== undefined) {
+      const referenced = new Set<string>();
+      for (const refs of byGen.values()) {
+        for (const h in refs.files) if (Object.hasOwn(refs.files, h)) referenced.add(this.fileTag(h));
+        if (refs.transcriptFiles !== undefined) {
+          for (const h in refs.transcriptFiles) if (Object.hasOwn(refs.transcriptFiles, h)) referenced.add(this.fileTag(h));
+        }
+        if (refs.manifestRefs !== undefined) {
+          for (const h of refs.manifestRefs) referenced.add(this.fileTag(h));
+        }
+      }
+      const orphans = new Set<string>();
+      for (const tag of present) if (!referenced.has(tag)) orphans.add(tag);
+      if (orphans.size > 0) this.#orphanFileTags.set(scopeKey, orphans);
+      else this.#orphanFileTags.delete(scopeKey);
+      this.#lastOrphanHead.delete(scopeKey);
+    }
+    return [...oldGens];
+  }
+
   /// Discovers all backed-up stations for `ws` in this S3 bucket using only `ws` and `encryptionKey`.
   async origins(ws: string): Promise<{ origin: string; heads: Head[] }[]> {
     if (!WORKSPACE.test(ws)) return [];
@@ -1015,6 +1437,7 @@ export class S3Place implements Place {
           const head = asHead(JSON.parse(plain.toString("utf8")));
           if (head === null || head.workspace !== ws || head.gen !== gen) return;
           if (this.originTag(head.origin) !== originTag) return;
+          this.#remember(head);
           let list = byOrigin.get(head.origin);
           if (list === undefined) byOrigin.set(head.origin, (list = []));
           list.push(head);
@@ -1037,6 +1460,22 @@ export class S3Place implements Place {
     }
     if (gen === null) {
       if (!HASH.test(name)) throw new Error("not a file's hash");
+      const original = this.#cas(ws,origin,name);
+      const m = this.#meta.get(original);
+      const hash = m?.storedSha256 ?? name;
+      const path = this.#cas(ws,origin,hash);
+      const ctx = { ws, origin, logicalPath:"cas/"+hash };
+      if (m && m.codec !== "raw") {
+        const stored = sfb1Open(this.#key,ctx,await this.client.getObject(path,18*1024*1024));
+        return oneChunk((await unpackAttachment(stored,m)).bytes);
+      }
+      if (m || this.#casFiles.has(path) || await this.client.headObject(path) !== null) {
+        try {
+          return sfb1OpenStream(this.#key,ctx,await this.client.getObjectStream(path));
+        } catch (e) {
+          if (m || !(e instanceof S3HttpError && e.status === 404)) throw e;
+        }
+      }
       const encStream = await this.client.getObjectStream(this.#fileKey(ws, origin, name));
       return sfb1OpenStream(this.#key, { ws, origin, logicalPath: `files/${name}` }, encStream);
     }

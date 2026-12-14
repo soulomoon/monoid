@@ -1,0 +1,262 @@
+// The station's host of the statement budget and meter (`sql_db` meter.pion, `sqlite_ffi`), on real SQLite: the cases
+// client/shell's sql_tests.rs and pion/client-core sqlite_shell's tests hold the other hosts to (invoked from
+// `station-readops-harness --smoke-sql-db`).
+
+import "base_codec"
+import "sql_db"
+import "sqlite_ffi"
+
+let K_ENDLESS : String = "WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT count(*) FROM r"
+let K_ENDLESS_WRITE : String = "INSERT INTO t (k) WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r) SELECT 'w' || x FROM r"
+
+fn k_by[T](w : sql_db::Within[T]) -> String {
+  match w {
+    sql_db::Within::Done(_) => "done"
+    sql_db::Within::Out(p) => p.by
+    sql_db::Within::Refused(why) => "refused:" + why
+    sql_db::Within::Failed(e) => "failed:" + e.message
+  }
+}
+
+fn k_count(db : sql_db::Db) -> Int {
+  match db.all_rows("SELECT count(*) FROM t", []) {
+    Ok(rows) =>
+    match rows[0][0] {
+      base_codec::Json::Num(n, _) => n.to_int()
+      _ => -1
+    }
+    Err(_) => -1
+  }
+}
+
+fn run_sql_kernel_selftest(file : String) -> Result[Unit, String] {
+  let db = match sql_db::Db::create(":memory:", wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("create: " + e.message)
+  }
+  let _ = db.exec("CREATE TABLE t (k TEXT PRIMARY KEY, n INTEGER)")
+  let b = sql_db::budget(steps=30000L)
+  // 1. an endless read, by steps, time and giving way
+  check_cond(k_by(db.all_within(b, K_ENDLESS, [])) == "steps", "steps")?
+  check_cond(k_by(db.all_within(sql_db::budget(ms=0L), K_ENDLESS, [])) == "ms", "ms")?
+  let word = sqlite_ffi::alloc_len_buf()
+  sqlite_ffi::set_waiting(word)
+  check_cond(k_by(db.all_within(sql_db::budget(steps=20000L, give_way=true), K_ENDLESS, [])) == "steps", "nothing waits")?
+  ptr_write_i64(word, 0L, 1L)
+  check_cond(k_by(db.all_within(sql_db::budget(give_way=true), K_ENDLESS, [])) == "yield", "gives way")?
+  ptr_write_i64(word, 0L, 0L)
+  check_cond(!db.preempted(), "nothing stuck after a call ended")?
+  // 2. an interrupted write rolls back; a step out of its budget rolls back whole and holds till it ends
+  let _ = db.run("INSERT INTO t (k) VALUES ('a')", [])
+  check_cond(k_by(db.run_within(b, K_ENDLESS_WRITE, [])) == "steps", "write out")?
+  check_cond(k_count(db) == 1, "write rolled back")?
+  let seen : Array[String] = []
+  let w = db.tx_within(b, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO t (k) VALUES ('in-step')", [])
+    match t.run(K_ENDLESS_WRITE, []) { Ok(_) => (); Err(e) => seen.push(e.message) }
+    // (a read that swallowed the error: what it asks after fails too)
+    match t.all_rows("SELECT k FROM t", []) { Ok(_) => seen.push("read after"); Err(e) => seen.push(e.message) }
+    seen.push(if t.preempted() { "stuck" } else { "not stuck" })
+    Ok(())
+  })
+  check_cond(k_by(w) == "steps", "step out: " + k_by(w))?
+  check_cond(seen.length() == 3 && seen[1] == sql_db::preempted_error().message && seen[2] == "stuck", "held: " + seen.join(" | "))?
+  check_cond(k_count(db) == 1 && db.autocommit() && !db.preempted(), "step rolled back whole, nothing left open")?
+  // 3. a read snapshot out of its budget: closed, the answer out whatever the read made of it
+  let snap = db.read_snapshot_within(b, fn() -> Int {
+    match db.all_rows(K_ENDLESS, []) { Ok(_) => 1; Err(_) => 0 }
+  })
+  check_cond(k_by(snap) == "steps", "snapshot out: " + k_by(snap))?
+  check_cond(db.autocommit() && k_count(db) == 1, "snapshot closed, the next read as ever")?
+  // 4. never another's transaction; one statement alone
+  let inside : Array[String] = []
+  let held = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.run("INSERT INTO t (k) VALUES ('pending')", [])
+    inside.push(k_by(t.run_within(b, "INSERT INTO t (k) VALUES ('x')", [])))
+    inside.push(k_by(t.all_within(b, "PRAGMA user_version", [])))
+    inside.push(k_by(t.tx_within(b, fn(_u : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) })))
+    inside.push(k_by(t.all_within(b, K_ENDLESS, [])))
+    inside.push(if !t.autocommit() && !t.preempted() { "kept" } else { "lost" })
+    Ok(())
+  })
+  check_cond(held.is_ok(), "the outer transaction committed")?
+  check_cond(inside.join(",") == "refused:in_transaction,refused:in_transaction,refused:in_transaction,steps,kept", inside.join(","))?
+  check_cond(k_count(db) == 2, "what it wrote committed")?
+  check_cond(k_by(db.all_within(b, "SELECT 1; DELETE FROM t", [])) == "refused:multiple_statements", "multi")?
+  // 5. measured as SQLite counts it, no value told
+  let _ = sqlite_ffi::take_meter_json()
+  let q = "SELECT k FROM t WHERE k >= ? OR k = 'secret-text' ORDER BY n"
+  let _ = db.all_rows(q, [base_codec::json_str("secret-param")])
+  let told = sqlite_ffi::take_meter_json()
+  if told.contains("secret") { return Err("a value was told: " + told) }
+  let want = "\"text\":\"SELECT k FROM t WHERE k >= ? OR k = ? ORDER BY n\",\"calls\":1,"
+  let found = told.contains(want) && told.contains("\"sorts\":1,")
+  // (taken: zeroed, its entry kept, the next statement counted to it again)
+  let _ = db.all_rows(q, [base_codec::json_str("x")])
+  check_cond(sqlite_ffi::take_meter_json().contains(want), "counted again after a take")?
+  // (a slow read's own connection's statements, none of another's)
+  let own = match sql_db::Db::create(":memory:", wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("create: " + e.message)
+  }
+  let _ = own.exec("CREATE TABLE t (k TEXT PRIMARY KEY, n INTEGER)")
+  let _ = own.all_rows(q, [base_codec::json_str("x")])
+  let line = own.turn_line(60000000L)
+  check_cond(line.contains("SELECT k FROM t WHERE k >= ? OR k = ? ORDER BY n") && !line.contains("RECURSIVE"), line)?
+  own.close()
+  check_cond(found, "measured: " + told)?
+  // 6. a test's ceiling
+  sqlite_ffi::set_meter_strict(10000L)
+  let over = match db.all_rows(K_ENDLESS, []) { Ok(_) => "ran"; Err(e) => e.message }
+  sqlite_ffi::set_meter_strict(0L)
+  check_cond(over.starts_with("over the test budget of 10000 steps"), over)?
+  // (an `exec` too, as every host's)
+  sqlite_ffi::set_meter_strict(10000L)
+  let over_exec = match db.exec(K_ENDLESS) { Ok(_) => "ran"; Err(e) => e.message }
+  sqlite_ffi::set_meter_strict(0L)
+  check_cond(over_exec.starts_with("over the test budget of 10000 steps"), "exec: " + over_exec)?
+  check_cond(db.autocommit() && !db.preempted(), "nothing left of the ceiling")?
+  // 6b. a step whose `exec` write is interrupted: the step rolled back whole, every write after it refused
+  let before = k_count(db)
+  let ex : Array[String] = []
+  let we = db.tx_within(b, fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.exec(K_ENDLESS_WRITE) { Ok(_) => ex.push("ran"); Err(_) => ex.push("out") }
+    match t.run("INSERT INTO t (k) VALUES ('after-exec')", []) { Ok(_) => ex.push("wrote after"); Err(e) => ex.push(e.message) }
+    Ok(())
+  })
+  check_cond(k_by(we) == "steps" && ex.length() == 2 && ex[0] == "out" && ex[1] == sql_db::preempted_error().message, "exec out: " + k_by(we) + " " + ex.join(" | "))?
+  check_cond(k_count(db) == before && db.autocommit(), "nothing of the step kept")?
+  // 6c. a step or a snapshot whose budget is spent as it begins (no steps, no time, giving way with the app's
+  // messages waiting) runs no BEGIN and is out, nothing written
+  let spent_before = k_count(db)
+  let spent_write = fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    match t.run("INSERT INTO t (k) VALUES ('spent')", []) { Ok(_) => Ok(()); Err(e) => Err(e) }
+  }
+  check_cond(k_by(db.tx_within(sql_db::budget(steps=0L), spent_write)) == "steps", "step, steps 0")?
+  check_cond(k_by(db.tx_within(sql_db::budget(ms=0L), spent_write)) == "ms", "step, ms 0")?
+  check_cond(k_by(db.read_snapshot_within(sql_db::budget(steps=0L), fn() -> Int { 1 })) == "steps", "snapshot, steps 0")?
+  check_cond(k_by(db.read_snapshot_within(sql_db::budget(ms=0L), fn() -> Int { 1 })) == "ms", "snapshot, ms 0")?
+  ptr_write_i64(word, 0L, 1L)
+  let gw_step = k_by(db.tx_within(sql_db::budget(give_way=true), spent_write))
+  let gw_snap = k_by(db.read_snapshot_within(sql_db::budget(give_way=true), fn() -> Int { 1 }))
+  ptr_write_i64(word, 0L, 0L)
+  check_cond(gw_step == "yield" && gw_snap == "yield", "giving way, waiting: " + gw_step + " " + gw_snap)?
+  check_cond(k_count(db) == spent_before && db.autocommit() && !db.preempted(), "nothing written, nothing open")?
+  // 7. the shared fingerprint vectors (client/shell/tests/sql_fingerprints.json)
+  for v in [
+    ("SELECT * FROM chat WHERE id = 'abc''d' AND n > 42 LIMIT 50", "SELECT * FROM chat WHERE id = ? AND n > ? LIMIT ?"),
+    ("INSERT INTO t (a, b) VALUES (?, ?), (?, ?), (?, ?)", "INSERT INTO t (a, b) VALUES (?+)+"),
+    ("SELECT a FROM t WHERE b IN (1, 2, 3) AND c IN ((?), (?))", "SELECT a FROM t WHERE b IN (?+) AND c IN ((?)+)"),
+    ("SELECT * FROM log_7 INDEXED BY log_7_by_k WHERE k >= ? ORDER BY k LIMIT 200", "SELECT * FROM log_7 INDEXED BY log_7_by_k WHERE k >= ? ORDER BY k LIMIT ?"),
+  ] {
+    let got = sqlite_ffi::normalize_sql(v.0)
+    check_cond(got == v.1, "normalize " + v.0 + " -> " + got)?
+  }
+  check_cond(sqlite_ffi::fnv1a_hex("SELECT ?") == sqlite_ffi::print_of("SELECT 1").fp, "fp")?
+  db.close()
+  // 8. a connection's cache misses counted from its open: its first read of a file's table has its own
+  let w = match sql_db::Db::create(file, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("create " + file + ": " + e.message)
+  }
+  let _ = w.exec("DROP TABLE IF EXISTS big")
+  let _ = w.exec("CREATE TABLE big (k INTEGER PRIMARY KEY, v TEXT)")
+  let long = StringBuilder::new()
+  for _ in 0..<200 { long.write_string("v") }
+  let v = long.to_string()
+  let _ = w.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    for i in 0..<2000 {
+      let _ = t.run("INSERT INTO big VALUES (?, ?)", [base_codec::json_int(i), base_codec::json_str(v)])
+    }
+    Ok(())
+  })
+  w.close()
+  let r = match sql_db::Db::create(file, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("open " + file + ": " + e.message)
+  }
+  let _ = sqlite_ffi::take_meter_json()
+  let _ = r.all_rows("SELECT count(*), sum(length(v)) FROM big", [])
+  let first = sqlite_ffi::take_meter_json()
+  r.close()
+  check_cond(k_misses(first, "SELECT count(*), sum(length(v)) FROM big") > 0L, "the first read's misses: " + first)?
+  // 8b. a budget of time bounds waiting on another's write lock: out by ms at once, the connection's own busy timeout
+  // back after (a plain write then fails busy as before, not out)
+  let holder = match sql_db::Db::create(file, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("open " + file + ": " + e.message)
+  }
+  let waiter = match sql_db::Db::create(file, wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("open " + file + ": " + e.message)
+  }
+  let waits : Array[String] = []
+  let _ = holder.tx(fn(_h : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = holder.run("INSERT INTO big VALUES (?, ?)", [base_codec::json_int(100000), base_codec::json_str("held")])
+    waits.push(k_by(waiter.tx_within(sql_db::budget(ms=0L), fn(_t : sql_db::Db) -> Result[Unit, sql_db::SqlError] { Ok(()) })))
+    waits.push(match waiter.run("INSERT INTO big VALUES (?, ?)", [base_codec::json_int(100001), base_codec::json_str("w")]) {
+      Ok(_) => "wrote"
+      Err(e) => if e.code == sqlite_ffi::SQLITE_BUSY && e.message != sql_db::preempted_error().message { "busy" } else { e.message }
+    })
+    Ok(())
+  })
+  holder.close()
+  waiter.close()
+  check_cond(waits.join(",") == "ms,busy", "waiting on a lock: " + waits.join(","))?
+  // 9. a take begins each connection's table again: past its 512 fingerprints, a new one has its own entry after, and
+  // one prepared before (its entry of the table before) is counted to its own again
+  let full = match sql_db::Db::create(":memory:", wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("create: " + e.message)
+  }
+  let _ = sqlite_ffi::take_meter_json()
+  for i in 0..<520 {
+    let _ = full.all_rows("SELECT 1 AS c_" + i.to_string(), [])
+  }
+  let _ = sqlite_ffi::take_meter_json()
+  check_cond(full.turn_line(60000000L) == "", "the last statements let go of with the take: " + full.turn_line(60000000L))?
+  let _ = full.all_rows("SELECT 2 AS fresh", [])
+  let _ = full.all_rows("SELECT 1 AS c_519", [])
+  let after = sqlite_ffi::take_meter_json()
+  full.close()
+  check_cond(k_misses(after, "SELECT ? AS fresh") >= 0L && k_misses(after, "SELECT ? AS c_519") >= 0L && after.contains("\"other\":{\"calls\":0,"), "after a take: " + after)?
+  // 10. a table full and never taken (a reader asks only for its last statements) spills: a new fingerprint's own
+  // entry at once, the last statements keeping their own fingerprints and texts
+  let never = match sql_db::Db::create(":memory:", wait_ms=0) {
+    Ok(d) => d
+    Err(e) => return Err("create: " + e.message)
+  }
+  for i in 0..<600 {
+    let _ = never.all_rows("SELECT 1 AS c_" + i.to_string(), [])
+  }
+  let _ = never.all_rows("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 2000) SELECT count(*) AS spilled FROM r", [])
+  let spilled = never.turn_line(60000000L)
+  never.close()
+  check_cond(spilled.contains("SELECT count(*) AS spilled FROM r") && spilled.contains("SELECT ? AS c_"), "spilled: " + spilled)?
+  Ok(())
+}
+
+/// The misses of the entry of text `text` in a meter's JSON (`take_meter_json`), -1 where it has none.
+fn k_misses(json : String, text : String) -> Int64 {
+  let list = match base_codec::json_parse(json) {
+    base_codec::JsonParseResult::Ok(j) =>
+    match base_codec::json_get(j, "entries") {
+      Some(base_codec::Json::Arr(a)) => a
+      _ => []
+    }
+    base_codec::JsonParseResult::Err(_) => []
+  }
+  for e in list {
+    match base_codec::json_get(e, "text") {
+      Some(base_codec::Json::Str(t)) =>
+      if t == text {
+        match base_codec::json_get(e, "misses") {
+          Some(base_codec::Json::Num(n, _)) => return n.to_int64()
+          _ => return -1L
+        }
+      }
+      _ => ()
+    }
+  }
+  -1L
+}

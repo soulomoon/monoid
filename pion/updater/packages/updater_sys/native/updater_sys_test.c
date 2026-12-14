@@ -14,6 +14,35 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef struct {
+  const char *lock_path;
+  int64_t result;
+} WinTryLockArg;
+
+static DWORD WINAPI win_try_lock_thread(LPVOID p) {
+  WinTryLockArg *a = (WinTryLockArg *)p;
+  a->result = up_lock_try(a->lock_path);
+  if (a->result > 0) up_lock_release(a->result);
+  return 0;
+}
+
+typedef struct {
+  wchar_t dir[MAX_PATH];
+  HANDLE ready;
+} WinHoldDirArg;
+
+static DWORD WINAPI win_hold_dir_thread(LPVOID p) {
+  WinHoldDirArg *a = (WinHoldDirArg *)p;
+  HANDLE h = CreateFileW(a->dir, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  SetEvent(a->ready);
+  Sleep(150);
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+  return 0;
+}
 #endif
 
 static void check(int cond, const char *msg) {
@@ -32,9 +61,26 @@ static void check_err(int cond, const char *msg, const char *err) {
 }
 #endif
 
-int main(void) {
+int main(int argc, char **argv) {
+#ifdef _WIN32
+  if (argc == 3 && strcmp(argv[1], "--win-sleep-event") == 0) {
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, argv[2]);
+    if (ev) {
+      WaitForSingleObject(ev, 20000);
+      CloseHandle(ev);
+    }
+    return 0;
+  }
+  char tmp_base[MAX_PATH];
+  GetTempPathA(MAX_PATH, tmp_base);
+  char root[512];
+  snprintf(root, sizeof root, "%supdater-sys-test-%lld", tmp_base, (long long)up_pid());
+#else
+  (void)argc;
+  (void)argv;
   char root[512];
   snprintf(root, sizeof root, "/tmp/updater-sys-test-%lld", (long long)up_pid());
+#endif
   check(up_rm_rf(root) == 0, "clean initial root");
   check(up_mkdir_p(root) == 0, "mkdir_p root");
   check(up_is_dir(root) == 1, "root is dir");
@@ -65,8 +111,18 @@ int main(void) {
   snprintf(lpath, sizeof lpath, "%s/updater.lock", root);
   int64_t lk1 = up_lock_try(lpath);
   check(lk1 > 0, "first lock acquired");
+#ifdef _WIN32
+  // Win32 named mutexes are reentrant on the owning thread; test contention from a second thread.
+  WinTryLockArg la = { lpath, -1 };
+  HANDLE lth = CreateThread(NULL, 0, win_try_lock_thread, &la, 0, NULL);
+  check(lth != NULL, "spawn lock contention thread");
+  WaitForSingleObject(lth, 5000);
+  CloseHandle(lth);
+  check(la.result == 0, "second concurrent lock reports busy");
+#else
   int64_t lk2 = up_lock_try(lpath);
   check(lk2 == 0, "second concurrent lock reports busy");
+#endif
   check(up_lock_release(lk1) == 0, "first lock released");
   int64_t lk3 = up_lock_try(lpath);
   check(lk3 > 0, "lock re-acquired after release");
@@ -89,6 +145,7 @@ int main(void) {
   check(osv != NULL && vlen > 0, "os_version non-empty");
   up_free(osv);
 
+#ifndef _WIN32
   // 5. Spawn + wait + exec-failure reporting + zombie reap + terminate_pid + setenv
   const char av[] = "/bin/sh\0-c\0exit 0\0";
   int32_t ec = -1;
@@ -145,6 +202,102 @@ int main(void) {
   check(afterB && strcmp(afterB, "OLD") == 0, "dirB now contains OLD");
   up_free(afterA);
   up_free(afterB);
+#endif
+
+  // 6b. Hardlink-or-copy, rename_retry, and exe_in_use primitives
+  char link_src[650], link_dst[650], ren_src[650], ren_dst[650];
+  snprintf(link_src, sizeof link_src, "%s/link_src.bin", root);
+  snprintf(link_dst, sizeof link_dst, "%s/link_dst.bin", root);
+  check(up_write_file_atomic(link_src, "hello-link", 10) == 0, "write link_src");
+  check(up_link_or_copy(link_src, link_dst) == 0, "up_link_or_copy succeeds");
+  char *lread = up_read_file(link_dst, &rlen);
+  check(lread != NULL && rlen == 10 && strcmp(lread, "hello-link") == 0, "linked file matches contents");
+  up_free(lread);
+#ifndef _WIN32
+  {
+    struct stat st_s, st_d;
+    check(stat(link_src, &st_s) == 0 && stat(link_dst, &st_d) == 0 && st_s.st_ino == st_d.st_ino,
+          "up_link_or_copy creates same-inode hardlink on POSIX");
+  }
+#endif
+  snprintf(ren_src, sizeof ren_src, "%s/ren_dir_a", root);
+  snprintf(ren_dst, sizeof ren_dst, "%s/ren_dir_b", root);
+  check(up_mkdir_p(ren_src) == 0, "mkdir ren_dir_a");
+  check(up_rename_retry(ren_src, ren_dst, 500) == 0, "up_rename_retry moves directory");
+  check(!up_exists(ren_src) && up_is_dir(ren_dst), "ren_dir_b exists after rename_retry");
+  check(up_exe_in_use(link_dst) == 0, "idle file reports exe_in_use == 0");
+#ifndef _WIN32
+  check(up_setenv("STILLFAIL_UPDATER_TEST_IN_USE_PATH", link_dst) == 0, "setenv test busy path");
+  check(up_exe_in_use(link_dst) == 1, "test busy path reports exe_in_use == 1");
+  check(up_setenv("STILLFAIL_UPDATER_TEST_IN_USE_PATH", "") == 0, "clear test busy path");
+  check(up_exe_in_use(link_dst) == 0, "cleared test busy path reports exe_in_use == 0");
+#else
+  {
+    // Verify real NTFS hardlink (same file index, link count == 2)
+    HANDLE h1 = CreateFileA(link_src, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE h2 = CreateFileA(link_dst, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, 0, NULL);
+    check(h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE, "open hardlinked files");
+    BY_HANDLE_FILE_INFORMATION i1, i2;
+    check(GetFileInformationByHandle(h1, &i1) && GetFileInformationByHandle(h2, &i2), "GetFileInformationByHandle");
+    CloseHandle(h1);
+    CloseHandle(h2);
+    check(i1.dwVolumeSerialNumber == i2.dwVolumeSerialNumber &&
+              i1.nFileIndexHigh == i2.nFileIndexHigh &&
+              i1.nFileIndexLow == i2.nFileIndexLow &&
+              i1.nNumberOfLinks == 2,
+          "up_link_or_copy creates real NTFS hardlink (links=2)");
+
+    // Verify up_rename_retry succeeds across a transient 150ms directory handle lock
+    char lock_src[650], lock_dst[650];
+    snprintf(lock_src, sizeof lock_src, "%s\\lock_dir_a", root);
+    snprintf(lock_dst, sizeof lock_dst, "%s\\lock_dir_b", root);
+    check(up_mkdir_p(lock_src) == 0, "mkdir lock_dir_a");
+    WinHoldDirArg ha;
+    MultiByteToWideChar(CP_UTF8, 0, lock_src, -1, ha.dir, MAX_PATH);
+    ha.ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE th = CreateThread(NULL, 0, win_hold_dir_thread, &ha, 0, NULL);
+    WaitForSingleObject(ha.ready, 2000);
+    check(up_rename_retry(lock_src, lock_dst, 1500) == 0, "up_rename_retry waits out transient dir lock");
+    WaitForSingleObject(th, 2000);
+    CloseHandle(th);
+    CloseHandle(ha.ready);
+    check(!up_exists(lock_src) && up_is_dir(lock_dst), "lock_dir_b exists after retry rename");
+
+    // Verify up_exe_in_use: missing=0, idle=0, running=1, readonly+running=1 (Toolhelp32), exited=0
+    char missing[650], exe_copy[650], self[MAX_PATH];
+    snprintf(missing, sizeof missing, "%s\\does_not_exist.exe", root);
+    snprintf(exe_copy, sizeof exe_copy, "%s\\probe_in_use.exe", root);
+    check(up_exe_in_use(missing) == 0, "missing exe reports 0");
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    check(CopyFileA(self, exe_copy, FALSE), "copy self as probe_in_use.exe");
+    check(up_exe_in_use(exe_copy) == 0, "idle exe reports 0");
+    char evname[128], cmdline[MAX_PATH * 2];
+    snprintf(evname, sizeof evname, "Local\\updater-sys-test-ev-%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, evname);
+    snprintf(cmdline, sizeof cmdline, "\"%s\" --win-sleep-event %s", exe_copy, evname);
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof pi);
+    check(CreateProcessA(exe_copy, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, root, &si, &pi),
+          "spawn running probe_in_use.exe");
+    Sleep(100);
+    check(up_exe_in_use(exe_copy) == 1, "running exe reports 1");
+    check(SetFileAttributesA(exe_copy, FILE_ATTRIBUTE_READONLY), "mark running exe read-only");
+    check(up_exe_in_use(exe_copy) == 1, "read-only running exe reports 1 via Toolhelp32");
+    SetEvent(ev);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(ev);
+    check(up_exe_in_use(exe_copy) == 0, "exited read-only exe reports 0 via Toolhelp32");
+    SetFileAttributesA(exe_copy, FILE_ATTRIBUTE_NORMAL);
+    check(up_exe_in_use(exe_copy) == 0, "exited normal exe reports 0");
+  }
+#endif
 
 #ifdef __APPLE__
   // 7. macOS bundle verification tests (LSMinimumSystemVersion, missing exec, valid unsigned bundle)

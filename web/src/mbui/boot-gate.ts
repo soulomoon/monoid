@@ -48,6 +48,7 @@ export interface BootPorts {
   readonly navType: string | undefined;
   readonly now: number;
   probeAuth(): Promise<AuthProbeState>;
+  hasWasmJspi(): boolean;
   hasWebgl2(): boolean;
 }
 
@@ -58,6 +59,8 @@ export type BootAction =
   | { readonly kind: "offer-signed-out"; readonly offerUrl: string; readonly routeKey: string; readonly where: Where }
   /** Signed out: the sign-in page, which comes back to this address whole. */
   | { readonly kind: "login"; readonly loginUrl: string }
+  /** No WebAssembly JSPI: how to update the browser or use the desktop app. */
+  | { readonly kind: "jspi-guide" }
   /** No WebGL 2: how to turn it on. */
   | { readonly kind: "gpu-guide" }
   | { readonly kind: "boot-app" };
@@ -176,13 +179,14 @@ export function forgetStaleTabWorkspace(session: KeptIn | null): void {
 
 /** Step 2 (see the file's head), at `where`: `offerUrl` the desktop app's address where it may be offered. */
 export async function webStep(p: BootPorts, where: Where, offerUrl: string | null): Promise<BootAction> {
-  const app = (): BootAction => (p.hasWebgl2() ? { kind: "boot-app" } : { kind: "gpu-guide" });
+  const unsupported = (): BootAction | null => (!p.hasWasmJspi() ? { kind: "jspi-guide" } : !p.hasWebgl2() ? { kind: "gpu-guide" } : null);
+  const app = (): BootAction => unsupported() ?? { kind: "boot-app" };
   if (p.webdriver || isSharePopup(where.pathname, where.search)) return app();
   const auth = await p.probeAuth();
   if (auth !== "signed-out") return app();
   forgetStaleTabWorkspace(p.session);
   if (offerUrl !== null) return { kind: "offer-signed-out", offerUrl, routeKey: routeOf(where), where };
-  return p.hasWebgl2() ? { kind: "login", loginUrl: signInFrom(where) } : { kind: "gpu-guide" };
+  return unsupported() ?? { kind: "login", loginUrl: signInFrom(where) };
 }
 
 /** What the page does as it loads (see the file's head). */

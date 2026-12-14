@@ -5,6 +5,8 @@ import "host_mesh"
 import "host_upkeep"
 import "http"
 import "sql_db"
+import "station_ops"
+import "station_sessions"
 
 // Remaining `/profiles/*` member routes (station/src/api/routes/accounts.ts):
 // - `POST /profiles` (new keyed profile with validation + credential probe, P1-3)
@@ -29,7 +31,11 @@ fn is_hex64_lower(s : String) -> Bool {
 
 fn known_runtime_name(rt : String) -> Bool {
   rt == "claude" || rt == "codex" || rt == "dsh" || rt == "grok" || rt == "cursor"
-  || rt == "devin" || rt == "hermes" || rt == "agy" || rt == "pi" || rt == "copilot" || rt == "kiro"
+  || rt == "devin" || rt == "hermes" || rt == "agy" || rt == "pi" || rt == "copilot" || rt == "kiro" || rt == "fx" || rt == "acp"
+}
+
+fn acp_profile_refusal(words : host_upkeep::Words, status : Int, key : String) -> host_http::Reply {
+  reply(status, station_ops::refusal_body(words.tr(key, []), Some(station_ops::notice_code(key))))
 }
 
 fn valid_ws_id(s : String) -> Bool {
@@ -110,7 +116,7 @@ fn validate_profile_manager_fields(body_j : base_codec::Json, viewer : host_mesh
     return Some(said_json(403, "only the workspace's owners and admins can change profile workspaces"))
   }
   if has_enabled && !viewer.manages() {
-    return Some(said_json(403, "only the workspace's owners and admins can enable or disable a profile"))
+    return Some(coded(403, "only the workspace's owners and admins can enable or disable a profile", "station.refused.profile.managersOnly"))
   }
   if has_workspaces && !valid_ws_list_or_null(prop(body_j, "workspaces")) {
     return Some(said_json(400, "workspaces must be workspace ids"))
@@ -122,12 +128,15 @@ fn validate_profile_manager_fields(body_j : base_codec::Json, viewer : host_mesh
 }
 
 fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, id : String, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
+  let existing = config_profile(w, self.data, id)
+  let was_enabled = match existing { Some(p) => !(prop(p, "enabled") is Bool(false)); None => true }
   self.edit_profile_with(
-    config_profile(w, self.data, id),
+    existing,
     fn(f : (Array[(String, base_codec::Json)]) -> Result[Bool, String]) -> Result[Unit, String] { host_upkeep::update_config(w, self.data, f) },
     id,
     ask,
     overview,
+    catalog=station_sessions::check_allowed_models(stored_check_json(db, id)),
     on_agy_fast_reset_changed=Some(fn() -> Unit {
       match db.all("SELECT key FROM sessions WHERE profile=?1 AND runtime='agy' AND archived_at IS NULL", [base_codec::json_str(id)]) {
         Ok(rows) => {
@@ -140,7 +149,27 @@ fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, db : sql_db::Db, own
       }
     }),
     on_updated=Some(fn(body_keys : Array[String], next_prof : base_codec::Json) -> Unit {
+      if prop(next_prof, "enabled") is Bool(false) {
+        fail_auth_recheck_for_profile(db, owner, id, "Profile " + id + " was disabled", owner.wall_ms(w))
+        if is_borrowed(next_prof) { return }
+      }
+      // (accounts/index.ts `putProfile`: one turned on again is back from its login's cooldown, its allowance read anew)
+      if !was_enabled && !(prop(next_prof, "enabled") is Bool(false)) {
+        self.login_cooldown.clear(id)
+        if is_local_claude_setup_token(w, self.data, next_prof) {
+          let _ = self.token_quota(w, db, owner, id, false, None)
+        } else {
+          let _ = self.submit_quota(id, next_prof, None)
+        }
+      }
+      if field(next_prof,"runtime") == "acp" && (body_keys.contains("acp") || body_keys.contains("env") || body_keys.contains("home")) {
+        match db.all("SELECT key FROM sessions WHERE profile=?1 AND runtime='acp' AND archived_at IS NULL", [base_codec::json_str(id)]) {
+          Ok(rows) => { for row in rows { evict_idle_runner(owner,text_column(row,"key")) } }
+          Err(_) => ()
+        }
+      }
       self.maybe_recheck_after_edit(db, id, body_keys, next_prof)
+      retire_withdrawn_profiles_from_disk(w, db, owner)
     }),
   )
 }
@@ -148,10 +177,7 @@ fn ProfileDoor::edit_profile(self : ProfileDoor, w : World, db : sql_db::Db, own
 fn ProfileDoor::maybe_recheck_after_edit(self : ProfileDoor, db : sql_db::Db, id : String, body_keys : Array[String], next_prof : base_codec::Json) -> Unit {
   let (prev_check, _) = status_of(db, id)
   if put_profile_should_recheck(body_keys, self.data, next_prof, prev_check) {
-    let (ticket, before) = self.tokens.begin_check(id)
-    if !self.submit(CheckAny(id, base_codec::json_stringify(next_prof), false, ticket, "", prev_check_opt_json(prev_check)), None) {
-      self.tokens.undo_check(id, before)
-    }
+    let _ = self.submit_check_any(id, base_codec::json_stringify(next_prof), false, "", prev_check_opt_json(prev_check), from="profiles_crud:159")
   }
 }
 
@@ -162,16 +188,30 @@ fn ProfileDoor::edit_profile_with(
   id : String,
   ask : host_mesh::MemberAsk,
   overview : () -> OverviewBuild,
+  catalog~ : Array[String] = [],
   on_agy_fast_reset_changed~ : Option[() -> Unit] = None,
   on_updated~ : Option[(Array[String], base_codec::Json) -> Unit] = None,
 ) -> Option[host_http::Reply] {
-  let existing = match existing_opt { Some(p) => p; None => return Some(said_json(404, "unknown profile " + id)) }
+  // (accounts/index.ts `putProfile`: one config.json does not have yet is made, its home `homes/<id>` unless given)
+  let creating = existing_opt is None
+  if creating && !new_profile_id_ok(id) { return Some(said_json(400, "invalid profile id " + id)) }
+  let existing = match existing_opt { Some(p) => p; None => base_codec::json_obj([("id", base_codec::json_str(id))]) }
   let body = match base_codec::json_parse(ask.body) { Ok(Obj(fs)) => fs; _ => return Some(said_json(400, "invalid JSON")) }
   let body_j = base_codec::json_obj(body)
+  let words = failover_words_for(None,self.data)
+  let acp = field(existing,"runtime") == "acp" || field(body_j,"runtime") == "acp"
+  let home_manager = ask.viewer.manages() && ask.viewer.home
+  if (base_codec::json_get(body_j,"acp").is_some() || acp) && !home_manager {
+    return Some(acp_profile_refusal(words,403,"station.profile.acpManagersOnly"))
+  }
+  match base_codec::json_get(body_j,"env") {
+    Some(v) if acp && !station_drivers::acp_env_valid(v,allow_removal=true) => return Some(acp_profile_refusal(words,400,"station.profile.acpInvalidEnv"))
+    _ => ()
+  }
   match validate_profile_manager_fields(body_j, ask.viewer) { Some(r) => return Some(r); None => () }
   let has_enabled = base_codec::json_get(body_j, "enabled").is_some()
   if has_enabled && prop(existing, "machine") is Bool(true) {
-    return Some(said_json(400, "a machine login cannot be paused here"))
+    return Some(coded(400, "a machine login cannot be paused here", "station.refused.account.machineNoPause"))
   }
   // P1-2: Borrowed copies can only be paused/unpaused locally (`enabled` only), never edited.
   let pausing_only = has_enabled && body.length() == 1
@@ -180,13 +220,19 @@ fn ProfileDoor::edit_profile_with(
       return Some(said_json(409, "a shared copy can only be edited on its host station"))
     }
     let en = match base_codec::json_get(body_j, "enabled") { Some(Bool(b)) => b; _ => true }
+    let mut denied = false
     return match updater(fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
       let next_ps : Array[base_codec::Json] = []
       let mut found = false
       match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
         Some(Arr(ps)) => {
           for p in ps {
-            if field(p, "id") == id { found = true; next_ps.push(apply_borrowed_pause(p, en)) } else { next_ps.push(p) }
+            if field(p,"id") == id {
+              if field(p,"runtime") == "acp" && !home_manager { denied = true; return Err("ACP profile edit refused") }
+              if !is_borrowed(p) { return Err("The shared profile changed. Retry the edit") }
+              found = true
+              next_ps.push(apply_borrowed_pause(p,en))
+            } else { next_ps.push(p) }
           }
         }
         _ => ()
@@ -195,34 +241,49 @@ fn ProfileDoor::edit_profile_with(
       base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(next_ps))
       Ok(true)
     }) {
-      Ok(_) => { self.logins.dirty = true; if en { let _ = self.submit_ask_host(id, true, None) }; self.answer_overview(ask, Direct, overview()); None }
+      Ok(_) => {
+        self.logins.dirty = true
+        if en { let _ = self.submit_ask_host(id, true, None) } else {
+          match on_updated { Some(cb) => cb(["enabled"], apply_borrowed_pause(existing, false)); None => () }
+        }
+        self.answer_overview(ask, Direct, overview())
+        None
+      }
+      Err(_) if denied => Some(acp_profile_refusal(words,403,"station.profile.acpManagersOnly"))
       Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
     }
   }
-  let allowed = ["name", "enabled", "priority", "workspaces", "withheld", "disabledModels", "models", "addModel", "maxConcurrentSessions", "newAccountProtection", "access", "contextDefault", "agyFastReset", "env"]
+  let allowed = ["name", "enabled", "priority", "workspaces", "withheld", "disabledModels", "allowedModels", "modelPolicy", "expectedPolicy", "models", "addModel", "addModels", "removeModels", "enableModels", "disableModels", "maxConcurrentSessions", "newAccountProtection", "access", "contextDefault", "agyFastReset", "directQuota", "fast", "backgroundOnMessage", "claudeArtifacts", "env", "runtime", "home", "model", "acp"]
   let patch : Map[String, base_codec::Json] = Map::new()
   let body_keys : Array[String] = []
+  // (accounts/index.ts `putProfile`: one on the machine's login is the machine's: only which of its models are used,
+  // and how it runs, are chosen here)
+  let machine_own = ["model", "models", "modelPolicy", "expectedPolicy", "allowedModels", "addModel", "disabledModels", "addModels", "removeModels", "enableModels", "disableModels", "backgroundOnMessage", "claudeArtifacts", "fast", "maxConcurrentSessions", "newAccountProtection", "directQuota", "agyFastReset", "contextDefault", "withheld", "workspaces"]
+  let on_machine = prop(existing, "machine") is Bool(true)
   for kv in body {
     body_keys.push(kv.0)
-    if allowed.contains(kv.0) { patch.set(kv.0, kv.1) }
+    if allowed.contains(kv.0) && (!on_machine || machine_own.contains(kv.0)) { patch.set(kv.0, kv.1) }
   }
-  let disabled_patch : Option[Option[Array[String]]] = match patch.get("disabledModels") {
-    None => None
-    Some(v) => match parse_disabled_models_patch(v) {
-      Ok(norm) => Some(norm)
-      Err(e) => return Some(said_json(400, e))
+  let model_patch = match parse_profile_model_patch(patch) {
+    Ok(v) => v
+    Err(e) => return Some(said_json(400, e))
+  }
+  match patch.get("runtime") {
+    None | Some(Null) => ()
+    Some(Str(rt)) if known_runtime_name(rt.trim()) => patch.set("runtime", base_codec::json_str(rt.trim()))
+    Some(Str(rt)) => return Some(said_json(400, "unknown runtime " + rt))
+    Some(_) => return Some(said_json(400, "runtime must be a string"))
+  }
+  // (accounts/index.ts `putProfile`: each switch a boolean, only the default's opposite written; Fast written only on)
+  for flag in ["agyFastReset", "directQuota", "fast", "claudeArtifacts"] {
+    match patch.get(flag) {
+      None | Some(Bool(_)) => ()
+      Some(_) => return Some(said_json(400, flag + " must be a boolean"))
     }
   }
-  let add_model_one : String = match patch.get("addModel") {
-    Some(Str(s)) => {
-      let t = s.trim()
-      if t.length() > 200 { t.slice(0, 200) } else { t }
-    }
-    _ => ""
-  }
-  match patch.get("agyFastReset") {
+  match patch.get("backgroundOnMessage") {
     None | Some(Bool(_)) => ()
-    Some(_) => return Some(said_json(400, "agyFastReset must be a boolean"))
+    Some(_) => { patch.remove("backgroundOnMessage"); () }
   }
   match patch.get("newAccountProtection") {
     None | Some(Bool(_)) | Some(Null) => ()
@@ -248,7 +309,7 @@ fn ProfileDoor::edit_profile_with(
     None => None
     Some(Obj(evs)) => {
       for ekv in evs {
-        if !env_name_ok(ekv.0) { return Some(said_json(400, "invalid environment variable name " + ekv.0)) }
+        if !env_name_ok(ekv.0) { return Some(coded(400, "invalid environment variable name " + ekv.0, "station.refused.env.badName", args=[("name", base_codec::json_str(station_ops::notice_quote(ekv.0)))])) }
         match ekv.1 {
           Str(_) | Null => ()
           _ => return Some(said_json(400, "env." + ekv.0 + ": must be a string or null"))
@@ -275,15 +336,27 @@ fn ProfileDoor::edit_profile_with(
     }
     Some(_) => return Some(said_json(400, "access must be an object"))
   }
+  let all_ws = station_workspaces_of(self.data)
   let mut access_changed = false
   let mut updated_profile : Option[base_codec::Json] = None
+  let mut launch_denied = false
   match updater(fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
     let mut found = false
     let next_ps : Array[base_codec::Json] = []
-    match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
+    let listed = match base_codec::json_get(base_codec::json_obj(fs), "profiles") { Some(Arr(ps)) => ps; _ => [] }
+    let mut there = false
+    for p in listed { if field(p, "id") == id { there = true } }
+    // (made now: edited as one config.json had with nothing but its id; one made meanwhile is edited as it is)
+    let ps = if there || !creating { listed } else { let more = listed.copy(); more.push(existing); more }
+    match Some(base_codec::json_arr(ps)) {
       Some(Arr(ps)) => {
         for p in ps {
           if field(p, "id") == id {
+            if !home_manager && field(p,"runtime") == "acp" {
+              launch_denied = true
+              return Err("ACP profile edit refused")
+            }
+            if is_borrowed(p) { return Err("conflict:The shared profile changed. Retry the edit") }
             found = true
             // Explicit maxConcurrentSessions edit ALWAYS exits new-account protection (accounts/index.ts:964-974).
             let explicit_cap_edit = patch.contains("maxConcurrentSessions")
@@ -298,14 +371,24 @@ fn ProfileDoor::edit_profile_with(
               Obj(pfs) => {
                 for pkv in pfs {
                   if pkv.0 == "newAccountProtection" && (explicit_cap_edit || !next_has_cap) { continue }
-                  if !patch.contains(pkv.0) { merged.push(pkv) }
+                  if !patch.contains(pkv.0) && !(pkv.0 == "acp" && patch.contains("runtime") && field(body_j,"runtime") != "acp") { merged.push(pkv) }
                 }
               }
               _ => ()
             }
             for pk in patch.keys() {
-              if pk == "env" || pk == "access" || pk == "disabledModels" || pk == "addModel" { continue }
+              if pk == "env" || pk == "access" || pk == "modelPolicy" || pk == "expectedPolicy" || PROFILE_MODEL_FIELDS.contains(pk) { continue }
               let v = patch[pk]
+              // (a model or home given blank or not as a string is none: the existing one's for a home)
+              if pk == "model" || pk == "home" || pk == "runtime" {
+                match v {
+                  Str(t) if t.trim() != "" => { merged.push((pk, base_codec::json_str(t.trim()))); continue }
+                  _ => {
+                    if pk != "model" { match prop(p, pk) { Str(h) if h != "" => merged.push((pk, base_codec::json_str(h))); _ => () } }
+                    continue
+                  }
+                }
+              }
               if (pk == "workspaces" || pk == "withheld" || pk == "contextDefault") && v is Null { continue }
               if pk == "maxConcurrentSessions" {
                 match v {
@@ -317,33 +400,13 @@ fn ProfileDoor::edit_profile_with(
               if pk == "newAccountProtection" {
                 if explicit_cap_edit || !next_has_cap || !(v is Bool(true)) { continue }
               }
-              if pk == "agyFastReset" && v is Bool(false) { continue }
+              if (pk == "agyFastReset" || pk == "directQuota" || pk == "fast") && v is Bool(false) { continue }
+              if (pk == "backgroundOnMessage" || pk == "claudeArtifacts") && v is Bool(true) { continue }
               merged.push((pk, v))
             }
-            if add_model_one != "" {
-              let ms = match base_codec::json_obj_get(merged, "models") { Some(Arr(xs)) => string_items(base_codec::json_arr(xs)); _ => [] }
-              if !model_in_list(ms, add_model_one) { ms.push(add_model_one) }
-              let arr : Array[base_codec::Json] = []
-              for m in ms { arr.push(base_codec::json_str(m)) }
-              base_codec::json_obj_set(merged, "models", base_codec::json_arr(arr))
-            }
-            let cur_disabled : Array[String] = match disabled_patch {
-              Some(Some(ds)) => ds.copy()
-              Some(None) => []
-              None => string_items(prop(p, "disabledModels"))
-            }
-            let final_disabled : Array[base_codec::Json] = []
-            for d in cur_disabled {
-              if add_model_one != "" && station_common::ascii_lower(d) == station_common::ascii_lower(add_model_one) { continue }
-              final_disabled.push(base_codec::json_str(d))
-            }
-            if final_disabled.length() > 0 {
-              base_codec::json_obj_set(merged, "disabledModels", base_codec::json_arr(final_disabled))
-            } else {
-              let kept_m : Array[(String, base_codec::Json)] = []
-              for kv in merged { if kv.0 != "disabledModels" { kept_m.push(kv) } }
-              merged.truncate(0)
-              for kv in kept_m { merged.push(kv) }
+            match apply_profile_model_patch(merged, p, model_patch, patch, catalog) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
             }
             match env_patch {
               Some(evs) => {
@@ -413,7 +476,7 @@ fn ProfileDoor::edit_profile_with(
                 let raw_svc = field(next_acc, "service").trim()
                 let resolved_svc = if raw_svc != "" { raw_svc } else if same_kind { field(prev_acc, "service").trim() } else { "" }
                 if resolved_svc != "" { base_codec::json_obj_set(out_acc, "service", base_codec::json_str(resolved_svc)) }
-                let signs_in = kind == "opencode-go" || (kind == "api-provider" && resolved_provider == "kimi-code")
+                let signs_in = kind == "opencode-go" || (kind == "api-provider" && (resolved_provider == "kimi-code" || resolved_provider == "kimi-code-global"))
                 if same_kind && signs_in && given_key == "" && (prop(prev_acc, "login") is Bool(true)) {
                   base_codec::json_obj_set(out_acc, "login", base_codec::json_bool(true))
                 }
@@ -425,9 +488,26 @@ fn ProfileDoor::edit_profile_with(
               }
               None => ()
             }
+            settle_profile_workspaces(merged, p, patch, all_ws, machine=prop(p, "machine") is Bool(true))
+            if base_codec::json_obj_get(merged, "home") is None { merged.push(("home", base_codec::json_str("homes/" + id))) }
+            let runtime = field(base_codec::json_obj(merged),"runtime")
             let final_p = base_codec::json_obj(merged)
-            updated_profile = Some(final_p)
-            next_ps.push(final_p)
+            if runtime == "acp" || patch.contains("acp") {
+              match station_drivers::acp_profile_problem(final_p) {
+                Some(key) => return Err("bad:" + words.tr(key,[]))
+                None => ()
+              }
+              match station_drivers::acp_spec(prop(final_p,"acp")) {
+                Some(spec) => base_codec::json_obj_set(merged,"acp",station_drivers::acp_spec_json(spec))
+                None => ()
+              }
+            }
+            // (accounts/index.ts `save`: one made here that config.json's check refuses is refused, in its words; one
+            // already there is as config.json was read, kinds from before included)
+            if creating { match station_drivers::check_config(base_codec::json_obj([("profiles", base_codec::json_arr([final_p]))])) { Err(e) => return Err("bad:" + e); Ok(_) => () } }
+            let normalized = base_codec::json_obj(merged)
+            updated_profile = Some(normalized)
+            next_ps.push(normalized)
           } else {
             next_ps.push(p)
           }
@@ -463,7 +543,11 @@ fn ProfileDoor::edit_profile_with(
       None
     }
     Err(e) => {
-      if e.starts_with("bad:") {
+      if launch_denied {
+        Some(acp_profile_refusal(words,403,"station.profile.acpManagersOnly"))
+      } else if e.starts_with("conflict:") {
+        Some(said_json(409, e.slice(9, e.length())))
+      } else if e.starts_with("bad:") {
         Some(said_json(400, e.slice(4, e.length())))
       } else {
         Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
@@ -474,17 +558,32 @@ fn ProfileDoor::edit_profile_with(
 
 // P1-2: Delete owned profile only, clearing profile_status + profile_quota_hours and evicting/stopping warm/active sessions on it.
 fn ProfileDoor::delete_profile(self : ProfileDoor, w : World, db : sql_db::Db, owner : TurnOwner, id : String, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
-  let existing = match config_profile(w, self.data, id) { Some(p) => p; None => return Some(said_json(404, "unknown profile " + id)) }
-  if is_borrowed(existing) {
-    return Some(said_json(409, "a shared copy cannot be deleted here"))
+  // (accounts/index.ts `deleteProfile`: an unknown one throws in its config edit, which `save` refuses 400)
+  let existing = match config_profile(w, self.data, id) { Some(p) => p; None => return Some(said_json(400, "unknown profile " + id)) }
+  let home_manager = ask.viewer.manages() && ask.viewer.home
+  let words = words_in(w,self.data,machine_lang(ask))
+  if field(existing,"runtime") == "acp" && !home_manager {
+    return Some(acp_profile_refusal(words,403,"station.profile.acpManagersOnly"))
   }
+  if is_borrowed(existing) {
+    return Some(coded(409, "a shared copy cannot be deleted here", "station.refused.profile.borrowedDelete"))
+  }
+  // (the account its limits were marked by, read while its check and entry are still there)
+  let gone_account = circuit_account(Some(w), db, owner, id, "")
+  let mut launch_denied = false
   match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
     let mut removed = false
     let next_ps : Array[base_codec::Json] = []
     match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
       Some(Arr(ps)) => {
         for p in ps {
-          if field(p, "id") == id { removed = true } else { next_ps.push(p) }
+          if field(p, "id") == id {
+            if !home_manager && field(p,"runtime") == "acp" {
+              launch_denied = true
+              return Err("ACP profile deletion refused")
+            }
+            removed = true
+          } else { next_ps.push(p) }
         }
       }
       _ => ()
@@ -497,93 +596,29 @@ fn ProfileDoor::delete_profile(self : ProfileDoor, w : World, db : sql_db::Db, o
       let _ = db.run("DELETE FROM profile_status WHERE profile=?1", [base_codec::json_str(id)])
       let _ = db.run("DELETE FROM profile_quota_hours WHERE profile=?1", [base_codec::json_str(id)])
       let _ = self.tokens.bump_login_generation(id)
+      // (its account's marks go with it where no profile left is of that account: `accounts.ts` `forgetProfileSpent`)
+      if gone_account != id {
+        let cfg = match disk_json(w, self.data + "/config.json") { Ok(c) => c; Err(_) => base_codec::json_obj([]) }
+        let mut sibling = false
+        match prop(cfg, "profiles") {
+          Arr(ps) => {
+            for p in ps {
+              let other = field(p, "id")
+              if other != "" && other != id && circuit_account(Some(w), db, owner, other, "") == gone_account { sibling = true; break }
+            }
+          }
+          _ => ()
+        }
+        if !sibling { owner.failover.reset_allowance(db, gone_account) }
+      }
       fail_auth_recheck_for_profile(db, owner, id, "Profile " + id + " was removed", owner.wall_ms(w))
-      // Detach warm runners and notify sessions pinned to the deleted profile.
-      match db.all("SELECT key FROM sessions WHERE profile=?1 AND archived_at IS NULL", [base_codec::json_str(id)]) {
-        Ok(rows) => {
-          for r in rows {
-            let skey = text_column(r, "key")
-            if skey != "" {
-              evict_idle(owner, skey)
-              let _ = owner.notices.push(db, skey, "Profile " + id + " was removed; subsequent turns will use another available profile.", clock_now_ms(w))
-              owner.inbox_changed = true
-            }
-          }
-        }
-        Err(_) => ()
-      }
+      retire_withdrawn_profiles_from_disk(w, db, owner)
       self.logins.dirty = true
       self.answer_overview(ask, Direct, overview())
       None
     }
-    Err(e) => Some(said_json(if e.starts_with("unknown profile") { 404 } else { 500 }, e))
-  }
-}
-
-// P1-2 & P2-2: Validate priorities (non-negative integer or null to clear) and reject borrowed profiles.
-fn parse_priority_updates(w : World, data : String, body : base_codec::Json) -> Result[Map[String, Option[Int64]], (Int, String)] {
-  let prios : Map[String, Option[Int64]] = Map::new()
-  match base_codec::json_get(body, "priorities") {
-    Some(Obj(fs)) => {
-      for kv in fs {
-        let pid = kv.0
-        match kv.1 {
-          Null => prios.set(pid, None)
-          Num(d, _) => {
-            let n = d.to_int64()
-            if d < 0.0 || n.to_double() != d {
-              return Err((400, "priority for " + pid + " must be a non-negative integer or null"))
-            }
-            prios.set(pid, Some(n))
-          }
-          _ => return Err((400, "priority for " + pid + " must be a non-negative integer or null"))
-        }
-        match config_profile(w, data, pid) {
-          Some(p) if is_borrowed(p) => return Err((409, "a shared copy's priority cannot be changed here"))
-          Some(_) => ()
-          None => return Err((404, "unknown profile " + pid))
-        }
-      }
-      Ok(prios)
-    }
-    _ => Err((400, "priorities object is required"))
-  }
-}
-
-fn ProfileDoor::put_priorities(self : ProfileDoor, w : World, ask : host_mesh::MemberAsk, overview : () -> OverviewBuild) -> Option[host_http::Reply] {
-  let body = match base_codec::json_parse(ask.body) { Ok(v) => v; Err(_) => return Some(said_json(400, "invalid JSON")) }
-  let prios = match parse_priority_updates(w, self.data, body) {
-    Ok(m) => m
-    Err((st, msg)) => return Some(said_json(st, msg))
-  }
-  match host_upkeep::update_config(w, self.data, fn(fs : Array[(String, base_codec::Json)]) -> Result[Bool, String] {
-    let next_ps : Array[base_codec::Json] = []
-    match base_codec::json_get(base_codec::json_obj(fs), "profiles") {
-      Some(Arr(ps)) => {
-        for p in ps {
-          let pid = field(p, "id")
-          match prios.get(pid) {
-            Some(opt_n) => {
-              let merged : Array[(String, base_codec::Json)] = []
-              match p { Obj(pfs) => { for pkv in pfs { if pkv.0 != "priority" { merged.push(pkv) } } }; _ => () }
-              match opt_n { Some(n) => merged.push(("priority", sql_db::int64_to_json(n))); None => () }
-              next_ps.push(base_codec::json_obj(merged))
-            }
-            None => next_ps.push(p)
-          }
-        }
-      }
-      _ => ()
-    }
-    base_codec::json_obj_set(fs, "profiles", base_codec::json_arr(next_ps))
-    Ok(true)
-  }) {
-    Ok(_) => {
-      self.logins.dirty = true
-      self.answer_overview(ask, Direct, overview())
-      None
-    }
-    Err(e) => Some(said_json(500, e))
+    Err(_) if launch_denied => Some(acp_profile_refusal(words,403,"station.profile.acpManagersOnly"))
+    Err(e) => Some(said_json(if e.starts_with("unknown profile") { 400 } else { 500 }, e))
   }
 }
 
@@ -604,8 +639,14 @@ fn ProfileDoor::crud_route(
   let parts = path.split("/")
   match (ask.method, parts.length()) {
     ("POST", 2) if parts[1] == "profiles" => {
-      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
       let body = match base_codec::json_parse(ask.body) { Ok(Obj(fs)) => base_codec::json_obj(fs); _ => return Some(Some(said_json(400, "invalid JSON"))) }
+      let is_acp = field(body,"runtime") == "acp" || base_codec::json_get(body,"acp").is_some()
+      if is_acp {
+        let words = words_in(w,self.data,machine_lang(ask))
+        if !(ask.viewer.manages() && ask.viewer.home) { return Some(Some(acp_profile_refusal(words,403,"station.profile.acpManagersOnly"))) }
+        match station_drivers::acp_profile_problem(body) { Some(key) => return Some(Some(acp_profile_refusal(words,400,key))); None => () }
+      }
+      if ask.viewer.read_only() { return Some(Some(said_json(403, "read-only members cannot change this station"))) }
       // P1-4: Enforce manager-only check on enabled/workspaces/withheld at creation time too.
       match validate_profile_manager_fields(body, ask.viewer) { Some(r) => return Some(Some(r)); None => () }
       let (rt, kind, label, _) = match validate_keyed_profile_input(body) {
@@ -620,7 +661,40 @@ fn ProfileDoor::crud_route(
       return Some(Some(said_json(503, "the station is busy; try again shortly")))
     }
     ("GET", 3) if parts[1] == "profiles" && parts[2] == "pace" => {
-      let job = MemberPaceJob::{ stop: self.stop, data: self.data, viewer: ask.viewer, query: query, ask: ask }
+      let heads = match base_codec::json_parse(ask.headers) { Ok(h) => h; Err(_) => base_codec::json_obj([]) }
+      let inm = header_ci_opt(heads, "if-none-match")
+      let now_ms = clock_now_ms(w)
+      let from_hour = now_ms / PACE_HOUR_MS - PACE_HOURS_WINDOW
+      let cache_key = pace_kept_key(self.data, ask.viewer)
+      let cache_sig = match workload_db_sig(db) {
+        Some(ds) => pace_kept_sig(self.data, ds, from_hour)
+        None => ""
+      }
+      let mut kept_logical : Option[(String, String)] = None
+      if cache_sig != "" {
+        match pace_kept_get(cache_key, cache_sig, from_hour) {
+          Some((etag, logical_json)) => {
+            if readops_core::if_none_match_hit(inm, etag) {
+              ask.answer_headers(304, [("etag", etag), (PACE_NOW_AT_HEADER, now_ms.to_string())], "")
+              return Some(None)
+            }
+            kept_logical = Some((etag, logical_json))
+          }
+          None => ()
+        }
+      }
+      let job = MemberPaceJob::{
+        stop: self.stop,
+        data: self.data,
+        viewer: ask.viewer,
+        query: query,
+        cache_key: cache_key,
+        cache_sig: cache_sig,
+        from_hour: from_hour,
+        if_none_match: inm,
+        kept_logical: kept_logical,
+        ask: ask,
+      }
       return if self.pool.submit(Job::MemberPace(job)) { Some(None) } else { Some(Some(said_json(503, "the station is busy; try again shortly"))) }
     }
     ("PUT", 3) if parts[1] == "profiles" && parts[2] == "priorities" => {
@@ -638,7 +712,7 @@ fn ProfileDoor::crud_route(
           match validate_profile_manager_fields(bj, ask.viewer) { Some(r) => return Some(Some(r)); None => () }
           // P2 R5: Machine profile creation enforces the exact same `enabled` rule as PUT /profiles/:id.
           if base_codec::json_get(bj, "enabled").is_some() {
-            return Some(Some(said_json(400, "a machine login cannot be paused here")))
+            return Some(Some(coded(400, "a machine login cannot be paused here", "station.refused.account.machineNoPause")))
           }
         }
         _ => ()
@@ -700,7 +774,11 @@ fn ProfileDoor::crud_route(
     }
     ("POST", 4) if parts[1] == "profiles" && parts[2] != "" && parts[3] == "move" => {
       let id = http::url_decode(parts[2].replace("+", "%2B"))
-      return Some(self.move_profile_route(id, config_profile(w, self.data, id).is_some(), ask))
+      let current = config_profile(w,self.data,id)
+      if field(current.unwrap_or(base_codec::json_null()),"runtime") == "acp" {
+        return Some(Some(acp_profile_refusal(words_in(w,self.data,machine_lang(ask)),400,"station.share.acpLocalOnly")))
+      }
+      return Some(self.move_profile_route(id, current.is_some(), ask))
     }
     _ => None
   }
@@ -741,11 +819,20 @@ fn ProfileDoor::delete_profile_login_route(
 ) -> host_http::Reply {
   if read_only { return said_json(403, "read-only members cannot change this station") }
   if !has_profile { return said_json(404, "unknown profile " + id) }
+  // (login.ts `cancel`: one under way ends cancelled and is said so; a finished one's record is dropped, none said)
+  let cancelled = match self.logins.pending.get(id) {
+    Some(p) if p.state != "done" && p.state != "failed" && p.state != "cancelled" => {
+      let fs : Array[(String, base_codec::Json)] = match profile_login_job_json(p) { Obj(f) => f; _ => [] }
+      base_codec::json_obj_set(fs, "state", base_codec::json_str("cancelled"))
+      base_codec::json_obj(fs)
+    }
+    _ => base_codec::json_null()
+  }
   let r = self.logins.drop_login(id, workspace=Some(workspace))
   if r.status == 403 || r.status == 409 { return r }
   if r.status == 200 {
     self.logins.dirty = true
     publish()
   }
-  reply(200, "{\"job\":null}")
+  reply(200, base_codec::json_stringify(base_codec::json_obj([("job", if r.status == 200 { cancelled } else { base_codec::json_null() })])))
 }

@@ -6,6 +6,7 @@ import { extname, join } from "node:path";
 import { iso } from "../read/transcript.ts";
 import { jsString } from "../sessions/args.ts";
 import { target } from "../sessions/conversations.ts";
+import { sessionUploadsDir } from "../sessions/uploads-dir.ts";
 import type { Hub } from "../sessions/hub.ts";
 import type { Tool } from "../tools/mcp.ts";
 import { FeishuFile } from "./web.ts";
@@ -89,7 +90,7 @@ export function feishuTools(hub: () => Hub | undefined, isFeishu: (connect: stri
         if (result instanceof FeishuFile) {
           const row = h.store.getSession(key);
           if (!row) throw new Error("this session no longer exists");
-          const dir = join(row.workspace, "uploads");
+          const dir = sessionUploadsDir(h.config().dataDir, key, row.workspace);
           await mkdir(dir, { recursive: true });
           const stamp = iso(h.now()).slice(0, 19).replace(/[:.]/g, "-");
           const path = join(dir, `${stamp}-${randomUUID()}-${fileName(result)}`);

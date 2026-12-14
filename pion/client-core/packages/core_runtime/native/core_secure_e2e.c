@@ -387,6 +387,13 @@ int32_t pion_core_e2e_use_mesh(void) {
   return (v != NULL && strcmp(v, "1") == 0) ? 1 : 0;
 }
 
+int32_t pion_core_e2e_hub_timeout_ms(int32_t which) {
+  static const char *const names[] = {"STILLFAIL_E2E_HUB_REQ_MS", "STILLFAIL_E2E_HUB_PING_MS", "STILLFAIL_E2E_HUB_GRACE_MS"};
+  if (which < 0 || which > 2) return 0;
+  const char *v = getenv(names[which]);
+  return v != NULL ? atoi(v) : 0;
+}
+
 static pthread_mutex_t g_e2e_trace_mu = PTHREAD_MUTEX_INITIALIZER;
 
 void pion_core_e2e_emit_trace_line(const char *line, int64_t len) {

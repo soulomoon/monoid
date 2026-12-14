@@ -228,9 +228,8 @@ struct Activity<T, S> {
 /// only yields when a non-stale measured alternative exists, and any new inbound
 /// authenticated frame clears staleness at once.
 #[derive(Clone, Debug)]
-struct PathLiveness<T, S> {
+struct PathLiveness<S> {
     connection: S,
-    path: T,
     generation: u64,
     rx_frames: u64,
     last_rx_at: u64,
@@ -238,11 +237,10 @@ struct PathLiveness<T, S> {
     last_tx: u64,
     touched: u64,
 }
-impl<T, S> PathLiveness<T, S> {
-    fn new(connection: S, path: T, generation: u64, traffic: Traffic, now: u64) -> Self {
+impl<S> PathLiveness<S> {
+    fn new(connection: S, generation: u64, traffic: Traffic, now: u64) -> Self {
         Self {
             connection,
-            path,
             generation,
             rx_frames: traffic.rx_frames,
             last_rx_at: now,
@@ -281,9 +279,8 @@ impl<T, S> PathLiveness<T, S> {
 /// Used to penalize lossy low-RTT paths so pure RTT never traps a connection on a relay
 /// or cross-border route that is dropping packets.
 #[derive(Clone, Debug)]
-struct PathQuality<T, S> {
+struct PathQuality<S> {
     connection: S,
-    path: T,
     generation: u64,
     last_tx: u64,
     last_lost: u64,
@@ -297,11 +294,10 @@ struct PathQuality<T, S> {
     prev_congestion: u64,
     touched: u64,
 }
-impl<T, S> PathQuality<T, S> {
-    fn new(connection: S, path: T, generation: u64, traffic: Traffic, now: u64) -> Self {
+impl<S> PathQuality<S> {
+    fn new(connection: S, generation: u64, traffic: Traffic, now: u64) -> Self {
         Self {
             connection,
-            path,
             generation,
             last_tx: traffic.tx_datagrams,
             last_lost: traffic.lost_packets,
@@ -652,12 +648,163 @@ impl<T: Eq + Clone, S: Eq + Clone> Recovery<T, S> {
     }
 }
 
+/// An entry kept per (connection, path) in a `PathTable`.
+trait Tracked<S> {
+    fn connection(&self) -> &S;
+    fn touched(&self) -> u64;
+}
+impl<S> Tracked<S> for PathLiveness<S> {
+    fn connection(&self) -> &S {
+        &self.connection
+    }
+    fn touched(&self) -> u64 {
+        self.touched
+    }
+}
+impl<S> Tracked<S> for PathQuality<S> {
+    fn connection(&self) -> &S {
+        &self.connection
+    }
+    fn touched(&self) -> u64 {
+        self.touched
+    }
+}
+
+/// Per-(connection, path) entries bucketed by path: connections carry no hash, but each path has only a few of them,
+/// so a lookup costs one hash and a short scan rather than a scan of every tracked path. `seq` keeps insertion order,
+/// so capacity eviction breaks `touched` ties as a list in insertion order would.
+#[derive(Debug)]
+struct PathTable<T, E> {
+    by_path: HashMap<T, Vec<(u64, E)>>,
+    len: usize,
+    seq: u64,
+}
+impl<T: Eq + Hash + Clone, E> PathTable<T, E> {
+    fn new() -> Self {
+        Self {
+            by_path: HashMap::new(),
+            len: 0,
+            seq: 0,
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn get<S: Eq>(&self, connection: &S, path: &T) -> Option<&E>
+    where
+        E: Tracked<S>,
+    {
+        self.by_path
+            .get(path)?
+            .iter()
+            .find(|(_, e)| e.connection() == connection)
+            .map(|(_, e)| e)
+    }
+    fn get_mut<S: Eq>(&mut self, connection: &S, path: &T) -> Option<&mut E>
+    where
+        E: Tracked<S>,
+    {
+        self.by_path
+            .get_mut(path)?
+            .iter_mut()
+            .find(|(_, e)| e.connection() == connection)
+            .map(|(_, e)| e)
+    }
+    /// Drops this peer's paths absent from `activities` and other peers' entries idle for `LIVENESS_IDLE_MS`, refreshes
+    /// the active ones, then adds the new ones; at `cap`, the least recently touched entry of another peer makes room,
+    /// and with none a new entry is not kept.
+    fn update<S: Eq>(
+        &mut self,
+        activities: &[Activity<T, S>],
+        connections: &[S],
+        now: u64,
+        cap: usize,
+        observe: impl Fn(&mut E, &Activity<T, S>),
+        create: impl Fn(&Activity<T, S>) -> E,
+    ) where
+        E: Tracked<S>,
+    {
+        let mut active: HashMap<&T, Vec<&S>> = HashMap::new();
+        for act in activities
+            .iter()
+            .filter(|a| connections.contains(&a.connection))
+        {
+            active.entry(&act.path).or_default().push(&act.connection);
+        }
+        let mut len = 0;
+        self.by_path.retain(|path, entries| {
+            let here = active.get(path);
+            entries.retain(|(_, e)| {
+                if connections.contains(e.connection()) {
+                    here.is_some_and(|c| c.contains(&e.connection()))
+                } else {
+                    now.saturating_sub(e.touched()) < LIVENESS_IDLE_MS
+                }
+            });
+            len += entries.len();
+            !entries.is_empty()
+        });
+        self.len = len;
+        // Refresh existing active entries before capacity eviction inspects `touched`.
+        for act in activities
+            .iter()
+            .filter(|a| connections.contains(&a.connection))
+        {
+            if let Some(entry) = self.get_mut(&act.connection, &act.path) {
+                observe(entry, act);
+            }
+        }
+        for act in activities
+            .iter()
+            .filter(|a| connections.contains(&a.connection))
+        {
+            if self.get(&act.connection, &act.path).is_some() {
+                continue;
+            }
+            if self.len >= cap && !self.evict_oldest_absent(connections) {
+                continue;
+            }
+            self.seq += 1;
+            self.by_path
+                .entry(act.path.clone())
+                .or_default()
+                .push((self.seq, create(act)));
+            self.len += 1;
+        }
+    }
+    /// Removes the least recently touched entry not on `connections` (only when full, so its scan is not per select).
+    fn evict_oldest_absent<S: Eq>(&mut self, connections: &[S]) -> bool
+    where
+        E: Tracked<S>,
+    {
+        let Some((path, seq)) = self
+            .by_path
+            .iter()
+            .flat_map(|(path, entries)| entries.iter().map(move |(seq, e)| (path, *seq, e)))
+            .filter(|(_, _, e)| !connections.contains(e.connection()))
+            .min_by_key(|(_, seq, e)| (e.touched(), *seq))
+            .map(|(path, seq, _)| (path.clone(), seq))
+        else {
+            return false;
+        };
+        if let Some(entries) = self.by_path.get_mut(&path) {
+            entries.retain(|(s, _)| *s != seq);
+            if entries.is_empty() {
+                self.by_path.remove(&path);
+            }
+        }
+        self.len -= 1;
+        true
+    }
+}
+
 #[derive(Debug)]
 struct Policy<T, S> {
     gates: HashMap<T, Gate<T, S>>,
     recovery: Vec<Recovery<T, S>>,
-    liveness: Vec<PathLiveness<T, S>>,
-    quality: Vec<PathQuality<T, S>>,
+    liveness: PathTable<T, PathLiveness<S>>,
+    quality: PathTable<T, PathQuality<S>>,
     probes: Vec<ProbeState<T, S>>,
 }
 impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
@@ -665,8 +812,8 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
         Self {
             gates: HashMap::new(),
             recovery: Vec::new(),
-            liveness: Vec::new(),
-            quality: Vec::new(),
+            liveness: PathTable::new(),
+            quality: PathTable::new(),
             probes: Vec::new(),
         }
     }
@@ -681,58 +828,14 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
         // `Selector` is shared across remote peers while `connections` only names the peer
         // in this `select` call. Drop absent paths for this peer immediately, and expire
         // other peers or closed connections by idle age.
-        self.liveness.retain(|entry| {
-            if connections.contains(&entry.connection) {
-                activities
-                    .iter()
-                    .any(|a| a.connection == entry.connection && a.path == entry.path)
-            } else {
-                now.saturating_sub(entry.touched) < LIVENESS_IDLE_MS
-            }
-        });
-        // Refresh existing active entries before capacity eviction inspects `touched`.
-        for act in activities {
-            if !connections.contains(&act.connection) {
-                continue;
-            }
-            if let Some(entry) = self
-                .liveness
-                .iter_mut()
-                .find(|e| e.connection == act.connection && e.path == act.path)
-            {
-                entry.observe(act.generation, act.traffic, now);
-            }
-        }
-        for act in activities {
-            if !connections.contains(&act.connection)
-                || self
-                    .liveness
-                    .iter()
-                    .any(|e| e.connection == act.connection && e.path == act.path)
-            {
-                continue;
-            }
-            if self.liveness.len() >= MAX_LIVENESS {
-                if let Some((oldest, _)) = self
-                    .liveness
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| !connections.contains(&e.connection))
-                    .min_by_key(|(_, e)| e.touched)
-                {
-                    self.liveness.remove(oldest);
-                } else {
-                    continue;
-                }
-            }
-            self.liveness.push(PathLiveness::new(
-                act.connection.clone(),
-                act.path.clone(),
-                act.generation,
-                act.traffic,
-                now,
-            ));
-        }
+        self.liveness.update(
+            activities,
+            connections,
+            now,
+            MAX_LIVENESS,
+            |entry, act| entry.observe(act.generation, act.traffic, now),
+            |act| PathLiveness::new(act.connection.clone(), act.generation, act.traffic, now),
+        );
     }
     /// Selected paths are shared per remote peer. A tuple is stale only when at least
     /// one active connection observes it and every active connection on it is tracked
@@ -750,11 +853,7 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
             .filter(|a| &a.path == path && connections.contains(&a.connection))
         {
             any = true;
-            let Some(entry) = self
-                .liveness
-                .iter()
-                .find(|e| e.connection == act.connection && e.path == act.path)
-            else {
+            let Some(entry) = self.liveness.get(&act.connection, &act.path) else {
                 return false;
             };
             if !entry.is_stale(now) {
@@ -764,62 +863,18 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
         any
     }
     fn update_quality(&mut self, activities: &[Activity<T, S>], connections: &[S], now: u64) {
-        self.quality.retain(|entry| {
-            if connections.contains(&entry.connection) {
-                activities
-                    .iter()
-                    .any(|a| a.connection == entry.connection && a.path == entry.path)
-            } else {
-                now.saturating_sub(entry.touched) < LIVENESS_IDLE_MS
-            }
-        });
-        for act in activities {
-            if !connections.contains(&act.connection) {
-                continue;
-            }
-            if let Some(entry) = self
-                .quality
-                .iter_mut()
-                .find(|e| e.connection == act.connection && e.path == act.path)
-            {
-                entry.observe(act.generation, act.traffic, now);
-            }
-        }
-        for act in activities {
-            if !connections.contains(&act.connection)
-                || self
-                    .quality
-                    .iter()
-                    .any(|e| e.connection == act.connection && e.path == act.path)
-            {
-                continue;
-            }
-            if self.quality.len() >= MAX_QUALITY {
-                if let Some((oldest, _)) = self
-                    .quality
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| !connections.contains(&e.connection))
-                    .min_by_key(|(_, e)| e.touched)
-                {
-                    self.quality.remove(oldest);
-                } else {
-                    continue;
-                }
-            }
-            self.quality.push(PathQuality::new(
-                act.connection.clone(),
-                act.path.clone(),
-                act.generation,
-                act.traffic,
-                now,
-            ));
-        }
+        self.quality.update(
+            activities,
+            connections,
+            now,
+            MAX_QUALITY,
+            |entry, act| entry.observe(act.generation, act.traffic, now),
+            |act| PathQuality::new(act.connection.clone(), act.generation, act.traffic, now),
+        );
     }
     fn quality_penalty_us(&self, connection: &S, path: &T, now: u64) -> u64 {
         self.quality
-            .iter()
-            .find(|e| &e.connection == connection && &e.path == path)
+            .get(connection, path)
             .map_or(0, |e| e.penalty_us(now))
     }
     fn effective_us(&self, candidate: &Candidate<T, S>, now: u64) -> u64 {
@@ -830,14 +885,12 @@ impl<T: Eq + Hash + Clone, S: Eq + Clone> Policy<T, S> {
     }
     fn is_path_severely_degraded(&self, connection: &S, path: &T, now: u64) -> bool {
         self.quality
-            .iter()
-            .find(|e| &e.connection == connection && &e.path == path)
+            .get(connection, path)
             .is_some_and(|e| e.is_severely_degraded(now))
     }
     fn is_path_clean(&self, connection: &S, path: &T, now: u64) -> bool {
         self.quality
-            .iter()
-            .find(|e| &e.connection == connection && &e.path == path)
+            .get(connection, path)
             .is_none_or(|e| e.is_clean(now))
     }
     /// Pure decision step. The adapter supplies a monotonic elapsed time and selectable paths.
@@ -3031,7 +3084,7 @@ mod stale_path_tests {
         let kept = [observed(1, 1, 1, Transit, 10_000, 2, 2, 2)];
         let _ = step(&mut policy, Some((1, Transit)), &kept, &[1], 500);
         assert_eq!(policy.liveness.len(), 1);
-        assert_eq!(policy.liveness[0].path, 1);
+        assert!(policy.liveness.get(&1, &1).is_some());
 
         // Other peers stay within LIVENESS_IDLE_MS, are LRU-evicted at MAX_LIVENESS, and expire once idle.
         for peer in 2..=(MAX_LIVENESS as u64 + 40) {
@@ -3049,8 +3102,84 @@ mod stale_path_tests {
             1_000 + (MAX_LIVENESS as u64 + 40) + LIVENESS_IDLE_MS,
         );
         assert_eq!(policy.liveness.len(), 1);
-        assert_eq!(policy.liveness[0].connection, 1);
-        assert_eq!(policy.liveness[0].path, 1);
+        assert!(policy.liveness.get(&1, &1).is_some());
+    }
+
+    #[test]
+    fn full_liveness_table_refreshes_evicts_and_judges_stale_by_lookup() {
+        fn act(
+            connection: u64,
+            path: u64,
+            rx_frames: u64,
+            tx_datagrams: u64,
+        ) -> Activity<u64, u64> {
+            Activity {
+                path,
+                connection,
+                generation: 1,
+                traffic: Traffic {
+                    rx_frames,
+                    tx_datagrams,
+                    lost_packets: 0,
+                    congestion_events: 0,
+                },
+            }
+        }
+        // Several connections share each path, so lookups scan a path's bucket, not the whole table.
+        let path_of = |connection: u64| connection % 7;
+        let mut policy: Policy<u64, u64> = Policy::new();
+        for c in 1..=MAX_LIVENESS as u64 {
+            policy.update_liveness(&[act(c, path_of(c), 1, 1)], &[c], c);
+        }
+        assert_eq!(policy.liveness.len(), MAX_LIVENESS);
+
+        // A refresh moves connection 1 off the eviction front; the next insert evicts connection 2, then 3.
+        policy.update_liveness(&[act(1, path_of(1), 1, 1)], &[1], 1_000);
+        policy.update_liveness(&[act(600, path_of(600), 1, 1)], &[600], 1_001);
+        assert_eq!(policy.liveness.len(), MAX_LIVENESS);
+        assert!(policy.liveness.get(&1, &path_of(1)).is_some());
+        assert!(policy.liveness.get(&2, &path_of(2)).is_none());
+        assert!(policy.liveness.get(&600, &path_of(600)).is_some());
+        policy.update_liveness(&[act(601, path_of(601), 1, 1)], &[601], 1_002);
+        assert!(policy.liveness.get(&3, &path_of(3)).is_none());
+        assert_eq!(policy.liveness.len(), MAX_LIVENESS);
+
+        // Stale once no frame came for STALE_PATH_MS while STALE_TX_MIN datagrams went out; an untracked one is not.
+        let quiet = act(10, path_of(10), 1, 1 + STALE_TX_MIN);
+        policy.update_liveness(std::slice::from_ref(&quiet), &[10], 10 + STALE_PATH_MS);
+        assert!(policy.is_tuple_stale(
+            &path_of(10),
+            std::slice::from_ref(&quiet),
+            &[10],
+            10 + STALE_PATH_MS
+        ));
+        let fresh = act(11, path_of(11), 2, 1 + STALE_TX_MIN);
+        policy.update_liveness(std::slice::from_ref(&fresh), &[11], 11 + STALE_PATH_MS);
+        assert!(!policy.is_tuple_stale(
+            &path_of(11),
+            std::slice::from_ref(&fresh),
+            &[11],
+            11 + STALE_PATH_MS
+        ));
+        let gone = act(2, path_of(2), 1, 1 + STALE_TX_MIN);
+        assert!(!policy.is_tuple_stale(&path_of(2), &[gone], &[2], 2 + STALE_PATH_MS));
+        assert_eq!(policy.liveness.len(), MAX_LIVENESS);
+
+        // Full of one peer's own paths: nothing of another peer to evict, so a new path is not kept.
+        let mut own: Policy<u64, u64> = Policy::new();
+        let all: Vec<_> = (0..MAX_LIVENESS as u64).map(|p| act(1, p, 1, 1)).collect();
+        own.update_liveness(&all, &[1], 0);
+        assert_eq!(own.liveness.len(), MAX_LIVENESS);
+        let mut more = all.clone();
+        more.push(act(1, MAX_LIVENESS as u64, 1, 1));
+        own.update_liveness(&more, &[1], 1);
+        assert_eq!(own.liveness.len(), MAX_LIVENESS);
+        assert!(own.liveness.get(&1, &(MAX_LIVENESS as u64)).is_none());
+        // Dropping one of its paths makes room at the next select.
+        own.update_liveness(&more[1..], &[1], 2);
+        assert_eq!(own.liveness.len(), MAX_LIVENESS);
+        assert!(own.liveness.get(&1, &0).is_none());
+        assert!(own.liveness.get(&1, &(MAX_LIVENESS as u64)).is_some());
     }
 
     #[test]

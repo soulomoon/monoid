@@ -10,6 +10,9 @@ pub let DAY_MS : Int64 = 86400000L
 pub let CROWDED_PERCENT : Int = 80
 pub let NEAR_EXHAUSTED_PERCENT : Int = 96
 pub let MIN_WEIGHT : Double = 0.01
+/// What a session moved off its account must find left of another's tightest window, shared with the sessions already
+/// there (it among them): less, and it stays to wait for its own refill (`pool.ts` `MOVE_LEAST_LEFT_PERCENT`).
+pub let MOVE_LEAST_LEFT_PERCENT : Int = 5
 pub let CAPPED_ACCOUNT_MAX_PACE : Double = 1.0
 pub let DEFAULT_NEW_SUBSCRIPTION_MAX_CONCURRENT_SESSIONS : Int = 8
 
@@ -42,62 +45,6 @@ pub struct ModelCatalogStore {
 
 pub fn ModelCatalogStore::new() -> ModelCatalogStore {
   ModelCatalogStore::{ version: 0, entries: [] }
-}
-
-pub fn normalize_model_key(model : String) -> String {
-  let mut s = station_common::ascii_lower(station_common::trim_ascii(model))
-  let slash = last_index_of_byte(s, 47)
-  if slash >= 0 {
-    s = str_slice_bytes(s, slash + 1, s.to_bytes().length())
-  }
-  let bracket = str_index_of(s, "[", 0)
-  if bracket >= 0 {
-    s = str_slice_bytes(s, 0, bracket)
-  }
-  s
-}
-
-fn last_index_of_byte(s : String, target : Int) -> Int {
-  let raw = s.to_bytes()
-  let mut i = raw.length() - 1
-  while i >= 0 {
-    if (raw[i].to_int() & 0xFF) == target {
-      return i
-    }
-    i = i - 1
-  }
-  -1
-}
-
-pub fn ModelCatalogStore::upsert(self : ModelCatalogStore, id : String, facts : ModelFacts) -> Unit {
-  let key = normalize_model_key(id)
-  for i in 0..<self.entries.length() {
-    if self.entries[i].0 == key {
-      self.entries[i] = (key, facts)
-      self.version = self.version + 1
-      return
-    }
-  }
-  self.entries.push((key, facts))
-  self.version = self.version + 1
-}
-
-pub fn ModelCatalogStore::facts(self : ModelCatalogStore, model : String) -> Option[ModelFacts] {
-  let bare = normalize_model_key(model)
-  for i in 0..<self.entries.length() {
-    if self.entries[i].0 == bare {
-      return Some(self.entries[i].1)
-    }
-  }
-  let (base, eff) = agy_base_model(bare)
-  if opt_str_is_some(eff) {
-    for i in 0..<self.entries.length() {
-      if self.entries[i].0 == base {
-        return Some(self.entries[i].1)
-      }
-    }
-  }
-  None
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +257,21 @@ pub fn quota_used_max(quota : Option[ProfileQuota], now_ms : Int64) -> Int {
   m
 }
 
+/// Whether a session moved off its account has room on one whose allowance reads `quota`, `load` other sessions running
+/// there: what is left of its tightest window over them and it is at least MOVE_LEAST_LEFT_PERCENT. One with usable
+/// overage credits, or no window known (an API key, an allowance not read), has (`pool.ts` `roomToMove`).
+pub fn room_to_move(quota : Option[ProfileQuota], load : Int, now_ms : Int64) -> Bool {
+  if quota_overage_credits(quota) || fresh_windows(quota, now_ms).length() == 0 { return true }
+  let sharing = (if load > 0 { load } else { 0 }) + 1
+  (100 - quota_used_max(quota, now_ms)).to_double() / sharing.to_double() >= MOVE_LEAST_LEFT_PERCENT.to_double()
+}
+
+// An optional move for concurrency alone must not push work to a crowded short
+// window or a subscription near exhaustion, even if it has overage credits.
+pub fn room_for_cap_move(quota : Option[ProfileQuota], load : Int, now_ms : Int64) -> Bool {
+  quota_has_headroom(quota, now_ms) && room_to_move(quota, load, now_ms) && !urgency(quota, now_ms).crowded
+}
+
 pub fn urgency(quota : Option[ProfileQuota], now_ms : Int64) -> Urgency {
   let ws = fresh_windows(quota, now_ms)
   let long_w : Array[QuotaWindow] = []
@@ -458,12 +420,8 @@ pub fn profile_usable(h : ProfileHealth, now_ms : Int64) -> Bool {
   !h.spent && signs_in(h) && (quota_within_windows(h.quota, now_ms) || quota_overage_credits(h.quota))
 }
 
-/// Parses a persisted `profile_status.quota_json` string into `ProfileQuota`.
-pub fn parse_stored_profile_quota(raw : String) -> Option[ProfileQuota] {
-  let obj = match base_codec::json_parse(raw) {
-    base_codec::JsonParseResult::Ok(j) => j
-    base_codec::JsonParseResult::Err(_) => return None
-  }
+/// Parses a decoded `profile_status.quota_json` object into `ProfileQuota`.
+pub fn parse_profile_quota_json(obj : base_codec::Json) -> Option[ProfileQuota] {
   let state = match station_common::json_str_field(obj, "state") {
     Some(s) => s
     None => return None
@@ -508,6 +466,15 @@ pub fn parse_stored_profile_quota(raw : String) -> Option[ProfileQuota] {
   })
 }
 
+/// Parses a persisted `profile_status.quota_json` string into `ProfileQuota`.
+pub fn parse_stored_profile_quota(raw : String) -> Option[ProfileQuota] {
+  let obj = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(j) => j
+    base_codec::JsonParseResult::Err(_) => return None
+  }
+  parse_profile_quota_json(obj)
+}
+
 /// Pick the best profile matching `station/src/sessions/pool.ts` `pickProfile`,
 /// respecting paid-first tiers, healthy quota preference, local+cross-station
 /// `maxConcurrentSessions` caps, urgency weights, and least-recently-picked tie-breaking.
@@ -516,6 +483,7 @@ pub fn pick_profile(
   model : Option[String],
   signals : PoolSignals,
   strict : Bool,
+  new_chat~ : Bool = false,
 ) -> Result[Profile, String] {
   if candidates.length() == 0 {
     return Err("no profile to run on")
@@ -540,7 +508,7 @@ pub fn pick_profile(
       return Err(missing())
     }
     for i in 0..<candidates.length() {
-      if !profile_refuses_model(candidates[i], model) {
+      if (candidates[i].allowed_models is None) && !profile_refuses_model(candidates[i], model) {
         serving.push(i)
       }
     }
@@ -644,6 +612,27 @@ pub fn pick_profile(
     let idx = pool[k]
     if rank_better(candidates, healths, signals, idx, best_idx) {
       best_idx = idx
+    }
+  }
+  // A new chat need not take the last place a returning chat may need. Keep the ordinary
+  // winner unless another healthy subscription has both concurrency and allowance to spare.
+  if new_chat && paid_healthy_uncapped.length() > 1 && profile_serves_model(candidates[best_idx], model) {
+    let last_place = fn(i : Int) -> Bool {
+      let p = candidates[i]
+      let cap = match (signals.max_sessions_fn)(p.id) { Some(n) => Some(n); None => p.max_concurrent_sessions }
+      let active = (signals.local_active_fn)(p.id) + (signals.remote_active_fn)(p.id)
+      active > 0 && is_session_capped(p, cap, active + 1)
+    }
+    if last_place(best_idx) {
+      let mut spare = -1
+      for i in paid_healthy_uncapped {
+        if last_place(i) || !profile_serves_model(candidates[i], model) { continue }
+        if model.unwrap_or("") == "" && !keeps_default_model(candidates[i], candidates[best_idx].model) { continue }
+        let q = healths[i].quota
+        if !room_for_cap_move(q, (signals.load_fn)(candidates[i].id), now) { continue }
+        if spare < 0 || rank_better(candidates, healths, signals, i, spare) { spare = i }
+      }
+      if spare >= 0 { best_idx = spare }
     }
   }
   Ok(candidates[best_idx])
@@ -772,6 +761,67 @@ pub fn pick_profile_for_workspace_checked(
 /// (`station/src/sessions/pool.ts` `hasHeadroom` 1:1).
 fn quota_has_headroom(quota : Option[ProfileQuota], now_ms : Int64) -> Bool {
   quota_used_max(quota, now_ms) < NEAR_EXHAUSTED_PERCENT
+}
+
+/// Base cooldown when a subscription without a quota API hits a rate limit (`accounts.ts` `SPENT_FOR_MS`).
+pub let UNSUPPORTED_QUOTA_SPENT_BASE_MS : Int64 = 3600000L
+/// Base cooldown when a subscription without a quota API reports a monthly allowance/limit exhaustion.
+pub let MONTHLY_LIMIT_SPENT_BASE_MS : Int64 = 21600000L
+/// Maximum cooldown for repeated rate limits on an account without a quota API.
+pub let SPENT_BACKOFF_MAX_MS : Int64 = 86400000L
+/// How long past cooldown expiry consecutive rate-limit strikes stay remembered for backoff.
+pub let SPENT_STRIKE_DECAY_MS : Int64 = 86400000L
+
+/// Whether a provider's rate-limit error text says a monthly allowance or limit is used up (`accounts.ts`
+/// `isMonthlyLimitMessage` 1:1): an exhaustion word (`reached`, `exceeded`, `exhausted`, `depleted`, `used up`, `out of`,
+/// `hit`) up to six words before `monthly`, or up to four after its noun (`allowance`, `limit`, `quota`, `cap`,
+/// `budget`, at most four words after `monthly`); a phrase saying what is left (`monthly quota remaining`) is not.
+pub fn is_monthly_limit_message(message : String) -> Bool {
+  let t = split_word_tokens(station_common::ascii_lower(message))
+  let n = t.length()
+  let at = fn(k : Int) -> String { if k >= 0 && k < n { t[k] } else { "" } }
+  let exhausted = fn(k : Int) -> Bool {
+    let w = at(k)
+    w == "reached" || w == "exceeded" || w == "exhausted" || w == "depleted" || w == "hit" ||
+    (w == "used" && at(k + 1) == "up") || (w == "out" && at(k + 1) == "of")
+  }
+  for i in 0..<n {
+    if t[i] != "monthly" { continue }
+    let mut j = -1
+    for k in (i + 1)..<(i + 5) {
+      let w = at(k)
+      if w == "allowance" || w == "limit" || w == "quota" || w == "cap" || w == "budget" { j = k; break }
+    }
+    if j < 0 { continue }
+    let mut left = false
+    for k in (i + 1)..<(j + 3) {
+      let w = at(k)
+      if w == "remaining" || w == "left" || w == "available" { left = true }
+    }
+    if left { continue }
+    let from = if i - 6 < 0 { 0 } else { i - 6 }
+    for k in from..<i { if exhausted(k) { return true } }
+    for k in (j + 1)..<(j + 5) { if exhausted(k) { return true } }
+  }
+  false
+}
+
+/// Cooldown duration after a subscription rate limit (`accounts.ts` `spentCooldownMs`): accounts with a working quota
+/// API keep `default_ms` (cleared early by quota polls); accounts without a quota API back off exponentially on
+/// repeated hits, starting higher for explicit monthly limits.
+pub fn spent_cooldown_ms(has_ok_quota : Bool, default_ms : Int64, message : String, strikes : Int) -> Int64 {
+  if has_ok_quota {
+    return default_ms
+  }
+  let base = if is_monthly_limit_message(message) { MONTHLY_LIMIT_SPENT_BASE_MS } else { UNSUPPORTED_QUOTA_SPENT_BASE_MS }
+  let raw_shift = strikes - 1
+  let shift = if raw_shift < 0 { 0 } else if raw_shift > 5 { 5 } else { raw_shift }
+  let mut mult = 1L
+  for _ in 0..<shift {
+    mult = mult * 2L
+  }
+  let dur = base * mult
+  if dur > SPENT_BACKOFF_MAX_MS { SPENT_BACKOFF_MAX_MS } else { dur }
 }
 
 /// Whether a post-rate-limit cooldown recorded at `spent_at_ms` is cleared by `quota`

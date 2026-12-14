@@ -2,9 +2,12 @@
 // Deterministic black-box HTTP/member-door runner against a compiled `stillfail-station-pion` binary.
 // Resolves STILLFAIL_MB_STATION_BIN, STILLFAIL_MESH_NATIVE and STILLFAIL_RUNNER, runs the black-box
 // HTTP suites under `pion/station-host/tests/e2e/blackbox-http-*.test.ts` with optional sharding and
-// bounded concurrency, and prints a PASS/FAIL summary.
+// bounded concurrency, and prints a PASS/FAIL summary. `--json` is the evidence `parity_audit.py
+// --blackbox-results` reads: the tree (`git_sha`, `git_dirty`), the binary's and the manifest's SHA-256, and each
+// passed case named with the Node test file (and cases) the manifest says it stands for.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { createReadStream, existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -15,50 +18,99 @@ const defaultManifestPath = join(repoRoot, "pion/station-host/e2e/blackbox-suite
 const SUITE_TIMEOUT_MS = 90_000;
 const FAILURE_TAP_MAX_LINES = 120;
 
-// Measured Linux x64 CI durations (ms, main pion-station-main #48141358992) for heavy suites (>= 6s).
-// Used by selectBlackboxShard() for deterministic LPT bin-packing across shards and descending
-// execution order inside each shard so heavy suites start first and never sit at the tail.
+// Linux x64 suite times in ms, mean of pion-station-main runs 49108459095 and 49110386955 (three shards, eight workers each).
+// LPT assigns the longest suites first and balances the total time across shards.
 export const BLACKBOX_DEFAULT_WEIGHT_MS = 3800;
 export const BLACKBOX_HEAVY_WEIGHTS_MS = Object.freeze({
-  "blackbox-http-preview-ops.test.ts": 30981,
-  "blackbox-http-selection-intent.test.ts": 20455,
-  "blackbox-http-log-export.test.ts": 16381,
-  "blackbox-http-core.test.ts": 14625,
-  "blackbox-http-settings.test.ts": 13784,
-  "blackbox-http-door.test.ts": 12198,
-  "blackbox-http-drive-vault.test.ts": 11850,
-  "blackbox-http-marks-drafts.test.ts": 11058,
-  "blackbox-http-memory-report-ws.test.ts": 10993,
-  "blackbox-http-terminals.test.ts": 9946,
-  "blackbox-http-cold-files.test.ts": 9905,
-  "blackbox-http-usage-retire.test.ts": 9773,
-  "blackbox-http-local-status.test.ts": 9314,
-  "blackbox-http-features.test.ts": 9106,
-  "blackbox-http-adb.test.ts": 9086,
-  "blackbox-http-devices.test.ts": 8876,
-  "blackbox-http-resources-watch.test.ts": 8727,
-  "blackbox-http-accounts-routes.test.ts": 8632,
-  "blackbox-http-override-replace.test.ts": 8601,
-  "blackbox-http-slack-routes.test.ts": 8554,
-  "blackbox-http-connect-directory.test.ts": 8502,
-  "blackbox-http-copies-move-retire.test.ts": 8402,
-  "blackbox-http-events.test.ts": 8367,
-  "blackbox-http-presets-clones.test.ts": 8241,
-  "blackbox-http-accounts-login.test.ts": 7617,
-  "blackbox-http-connects-slack.test.ts": 7547,
-  "blackbox-http-android-tv.test.ts": 7279,
-  "blackbox-http-search.test.ts": 6872,
-  "blackbox-http-memory-lock.test.ts": 6791,
-  "blackbox-http-agent-env.test.ts": 6742,
-  "blackbox-http-regenerate-title.test.ts": 6672,
-  "blackbox-http-accounts-check.test.ts": 6624,
-  "blackbox-http-vault-elsewhere.test.ts": 6526,
-  "blackbox-http-runtime-uninstall.test.ts": 6486,
-  "blackbox-http-projects-classification.test.ts": 6442,
-  "blackbox-http-accounts-quota.test.ts": 6430,
-  "blackbox-http-sessions-jobs.test.ts": 6319,
-  "blackbox-http-default-visibility.test.ts": 6177,
-  "blackbox-http-updates-routes.test.ts": 6086,
+  "blackbox-http-load.test.ts": 54639,
+  "blackbox-http-rig-requests.test.ts": 45224,
+  "blackbox-http-selection-intent.test.ts": 44222,
+  "blackbox-http-conversation-archive.test.ts": 42160,
+  "blackbox-http-slack-routes.test.ts": 40490,
+  "blackbox-http-accounts-quota.test.ts": 38402,
+  "blackbox-http-agent-env.test.ts": 38304,
+  "blackbox-http-managed-mcp.test.ts": 36958,
+  "blackbox-http-events.test.ts": 36361,
+  "blackbox-http-log-export.test.ts": 34390,
+  "blackbox-http-chat-create-opener.test.ts": 32862,
+  "blackbox-http-legacy-decision-session-dropped.test.ts": 31218,
+  "blackbox-http-core.test.ts": 29524,
+  "blackbox-http-chat-list-index.test.ts": 29432,
+  "blackbox-http-preview-ops.test.ts": 28956,
+  "blackbox-http-search-scope-lifecycle.test.ts": 28684,
+  "blackbox-http-vault-joins-bounded.test.ts": 27936,
+  "blackbox-http-accounts-routes.test.ts": 26059,
+  "blackbox-http-projects-classification.test.ts": 24924,
+  "blackbox-http-settings.test.ts": 24852,
+  "blackbox-http-vault-elsewhere.test.ts": 24670,
+  "blackbox-http-card-outcomes-no-history.test.ts": 23968,
+  "blackbox-http-vault-asks-bounded.test.ts": 23313,
+  "blackbox-http-local-status.test.ts": 22638,
+  "blackbox-http-host-info.test.ts": 21362,
+  "blackbox-http-vault-cross-workspace.test.ts": 20712,
+  "blackbox-http-model-tiers.test.ts": 20556,
+  "blackbox-http-vault-elsewhere-back.test.ts": 20337,
+  "blackbox-http-vault-save.test.ts": 17397,
+  "blackbox-http-accounts-check.test.ts": 16888,
+  "blackbox-http-updates-routes.test.ts": 16780,
+  "blackbox-http-codex-renew.test.ts": 16244,
+  "blackbox-http-door.test.ts": 15479,
+  "blackbox-http-model-catalog.test.ts": 15150,
+  "blackbox-http-devices.test.ts": 14402,
+  "blackbox-http-lock-routes.test.ts": 13949,
+  "blackbox-http-usage-retire.test.ts": 13652,
+  "blackbox-http-jobs-logs.test.ts": 13414,
+  "blackbox-http-android-tv.test.ts": 13310,
+  "blackbox-http-event-log.test.ts": 12308,
+  "blackbox-http-memory-report-ws.test.ts": 11777,
+  "blackbox-http-terminals.test.ts": 11776,
+  "blackbox-http-accounts-login.test.ts": 11242,
+  "blackbox-http-slack-apps.test.ts": 11132,
+  "blackbox-http-resources-watch.test.ts": 11095,
+  "blackbox-http-drive-vault.test.ts": 10736,
+  "blackbox-http-egress.test.ts": 10512,
+  "blackbox-http-marks-drafts.test.ts": 10492,
+  "blackbox-http-vault-uses-title-bounded.test.ts": 10418,
+  "blackbox-http-signed.test.ts": 10060,
+  "blackbox-http-search.test.ts": 9762,
+  "blackbox-http-vault-elsewhere-peers.test.ts": 9700,
+  "blackbox-http-connect-directory.test.ts": 9378,
+  "blackbox-http-workspace-connects.test.ts": 9116,
+  "blackbox-http-connects-slack.test.ts": 8862,
+  "blackbox-http-session-chat-index.test.ts": 8787,
+  "blackbox-http-adb.test.ts": 8692,
+  "blackbox-http-cold-files.test.ts": 8578,
+  "blackbox-http-vault-elsewhere-isolation.test.ts": 8438,
+  "blackbox-http-override-replace.test.ts": 8424,
+  "blackbox-http-regenerate-title.test.ts": 8368,
+  "blackbox-http-move-reads-bounded.test.ts": 8190,
+  "blackbox-http-chat-history-pending-card.test.ts": 8104,
+  "blackbox-http-presets-clones.test.ts": 7705,
+  "blackbox-http-copies-move-retire.test.ts": 7596,
+  "blackbox-http-machine-sessions.test.ts": 7548,
+  "blackbox-http-sessions-jobs.test.ts": 7332,
+  "blackbox-http-accounts-config.test.ts": 7288,
+  "blackbox-http-vault-personal-lock.test.ts": 7213,
+  "blackbox-http-features.test.ts": 7170,
+  "blackbox-http-multi-workspace.test.ts": 7151,
+  "blackbox-http-memory-lock.test.ts": 7070,
+  "blackbox-http-runtime-compat.test.ts": 6870,
+  "blackbox-http-android-screen.test.ts": 6848,
+  "blackbox-http-refusals.test.ts": 6804,
+  "blackbox-http-runtime-uninstall.test.ts": 6742,
+  "blackbox-http-workspace-settings-tools.test.ts": 6714,
+  "blackbox-http-default-visibility.test.ts": 6688,
+  "blackbox-http-hub.test.ts": 6572,
+  "blackbox-http-ways.test.ts": 6511,
+  "blackbox-http-drive-transfers.test.ts": 5878,
+  "blackbox-http-mcp-servers.test.ts": 5604,
+  "blackbox-http-host-resources.test.ts": 5596,
+  "blackbox-http-parts.test.ts": 5509,
+  "blackbox-http-hub-routes.test.ts": 5433,
+  "blackbox-http-search-bounded.test.ts": 5252,
+  "blackbox-http-handover-kept-sends.test.ts": 5209,
+  "blackbox-http-agents-door.test.ts": 5180,
+  "blackbox-http-weixin.test.ts": 5078,
 });
 
 function suiteWeightMs(suitePath, weights) {
@@ -190,6 +242,68 @@ export function verifyBlackboxManifestResults(results, opts = {}) {
   };
 }
 
+export const BLACKBOX_RESULTS_SCHEMA = "stillfail-blackbox-results/1";
+
+function sha256File(path) {
+  return new Promise((resolveHash, rejectHash) => {
+    const h = createHash("sha256");
+    createReadStream(path)
+      .on("data", (chunk) => h.update(chunk))
+      .on("error", rejectHash)
+      .on("end", () => resolveHash(h.digest("hex")));
+  });
+}
+
+function gitOf(args) {
+  try {
+    return execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  }
+}
+
+function manifestEntriesOf(manifestPath) {
+  try {
+    const data = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const raw = Array.isArray(data) ? data : (data?.suites ?? data?.entries);
+    return Array.isArray(raw) ? raw.filter((e) => e && typeof e === "object" && !Array.isArray(e)) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Each passed case of a suite, with the Node test files (and Node cases, where the manifest's `node_cases` names
+// them) the manifest says it stands for: a case no entry cites stands for none.
+export function casesOf(result, manifestEntries) {
+  const suite = posix.normalize(String(result.suite || "").replace(/\\/g, "/"));
+  return (result.passed || []).map((name) => {
+    const nodeTests = [];
+    for (const e of manifestEntries) {
+      const sf = typeof e.suite_file === "string" ? posix.normalize(e.suite_file.trim().replace(/\\/g, "/")) : "";
+      if (sf !== suite) continue;
+      const cited = [];
+      if (typeof e.suite_name === "string") cited.push(e.suite_name.trim());
+      if (Array.isArray(e.test_names)) for (const n of e.test_names) if (typeof n === "string") cited.push(n.trim());
+      if (!cited.includes(name)) continue;
+      const nodeCases = e.node_cases && typeof e.node_cases === "object" && Array.isArray(e.node_cases[name]) ? e.node_cases[name] : [];
+      nodeTests.push({ ts_file: String(e.ts_file || ""), status: String(e.status || ""), node_cases: nodeCases });
+    }
+    return { test: name, node_tests: nodeTests };
+  });
+}
+
+export async function evidenceOf(stationBin, manifestPath) {
+  const sha = gitOf(["rev-parse", "HEAD"]);
+  const status = gitOf(["status", "--porcelain", "--untracked-files=normal"]);
+  return {
+    schema: BLACKBOX_RESULTS_SCHEMA,
+    git_sha: sha ? sha.trim() : null,
+    git_dirty: status === null ? null : status.trim() !== "",
+    station_binary_sha256: await sha256File(stationBin),
+    manifest_sha256: existsSync(manifestPath) ? await sha256File(manifestPath) : null,
+  };
+}
+
 function usage() {
   return [
     "Usage: node pion/station-host/tests/run-node-http-blackbox.mjs [options]",
@@ -197,7 +311,7 @@ function usage() {
     "  --filter <substr>     Only run suites whose filename contains <substr>",
     "  --shard <i>/<n>       Deterministic 0-indexed shard slice (0 <= i < n)",
     "  --concurrency <k>     Max suites to run concurrently (default: 4)",
-    "  --json                Emit machine-readable JSON summary",
+    "  --json [<path>]       Emit the machine-readable JSON summary (to <path>, keeping the human summary, else to stdout)",
   ].join("\n");
 }
 
@@ -229,12 +343,13 @@ function parseConcurrency(raw) {
   return n;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   let bin = process.env.STILLFAIL_MB_STATION_BIN || "";
   let filter = "";
   let shard = null;
   let concurrency = 4;
   let jsonOut = false;
+  let jsonPath = "";
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -246,6 +361,8 @@ function parseArgs(argv) {
     else if (a.startsWith("--shard=")) shard = parseShard(a.slice("--shard=".length));
     else if (a === "--concurrency" && i + 1 < argv.length) concurrency = parseConcurrency(argv[++i]);
     else if (a.startsWith("--concurrency=")) concurrency = parseConcurrency(a.slice("--concurrency=".length));
+    else if (a === "--json" && i + 1 < argv.length && !argv[i + 1].startsWith("-")) jsonPath = argv[++i];
+    else if (a.startsWith("--json=") && a.length > "--json=".length) jsonPath = a.slice("--json=".length);
     else if (a === "--json") jsonOut = true;
     else if (a === "-h" || a === "--help") {
       console.log(usage());
@@ -255,7 +372,7 @@ function parseArgs(argv) {
       process.exit(2);
     }
   }
-  return { bin, filter, shard, concurrency, jsonOut };
+  return { bin, filter, shard, concurrency, jsonOut, jsonPath };
 }
 
 function resolveNativePath(part, file) {
@@ -373,6 +490,7 @@ function runSuite(suite, childEnv, activeChildren) {
         passed,
         failed,
         skipped,
+        skippedNames,
         cancelled: reportedCancelled,
         output: ok ? "" : tap,
       });
@@ -410,7 +528,7 @@ export function buildBlackboxChildEnv(baseEnv, { stationBin, meshNative, runnerB
 }
 
 async function main() {
-  const { bin, filter, shard, concurrency, jsonOut } = parseArgs(process.argv.slice(2));
+  const { bin, filter, shard, concurrency, jsonOut, jsonPath } = parseArgs(process.argv.slice(2));
   const stationBin = resolve(bin || join(repoRoot, "../stillfail-station-pion"));
   if (!existsSync(stationBin)) {
     console.error(`stillfail-station-pion binary not found at ${stationBin} (pass --bin <path> or set STILLFAIL_MB_STATION_BIN)`);
@@ -479,7 +597,9 @@ async function main() {
   let anyFail = false;
   for (const r of results) {
     totalPass += r.passed.length;
-    totalFail += r.failed.length;
+    // A suite cut at its deadline, ended by a signal or exiting non-zero with no `not ok` line failed whole: the
+    // summary counts it, never "0 failed" beside a suite that did not pass.
+    totalFail += r.failed.length || (!r.ok && (r.timedOut || r.signal || r.exitCode !== 0) ? 1 : 0);
     totalSkip += r.skipped;
     if (!r.ok) anyFail = true;
   }
@@ -494,28 +614,41 @@ async function main() {
     manifestCheck.ok;
   const shardLabel = shard ? `shard ${shard.index}/${shard.total} of ${allSuites.length}` : `all ${allSuites.length}`;
 
-  if (jsonOut) {
-    console.log(
-      JSON.stringify(
-        {
-          binary: stationBin,
-          shard: shard ? `${shard.index}/${shard.total}` : null,
-          concurrency,
-          totalDiscovered: allSuites.length,
-          suites: results.length,
-          passed: totalPass,
-          failed: totalFail,
-          skipped: totalSkip,
-          elapsedMs: wallMs,
-          manifestCheck,
-          ok,
-          results,
-        },
-        null,
-        2,
-      ),
+  if (jsonOut || jsonPath) {
+    const entries = manifestEntriesOf(defaultManifestPath);
+    for (const r of results) r.cases = casesOf(r, entries);
+    const evidence = await evidenceOf(stationBin, defaultManifestPath);
+    const text = JSON.stringify(
+      {
+        ...evidence,
+        binary: stationBin,
+        shard: shard ? `${shard.index}/${shard.total}` : null,
+        filter: filter || null,
+        concurrency,
+        totalDiscovered: allSuites.length,
+        // Every suite the shards split among them: `parity_audit.py --gate` checks each ported_new entry's suite is
+        // one of them, so a shard proving all of its own share proves its part of the whole.
+        discovered: allSuites.map((f) => f.slice(repoRoot.length + 1)),
+        suites: results.length,
+        passed: totalPass,
+        failed: totalFail,
+        skipped: totalSkip,
+        elapsedMs: wallMs,
+        manifestCheck,
+        ok,
+        results,
+      },
+      null,
+      2,
     );
-  } else {
+    if (jsonPath) {
+      writeFileSync(`${jsonPath}.part`, `${text}\n`);
+      renameSync(`${jsonPath}.part`, jsonPath);
+    } else {
+      console.log(text);
+    }
+  }
+  if (!jsonOut) {
     for (const err of manifestCheck.errors) {
       console.error(`MANIFEST FAIL: ${err}`);
     }

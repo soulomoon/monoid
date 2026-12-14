@@ -4,6 +4,7 @@
 // Made by the station, the summary was read again for every viewer after every message (a phone's few languages and
 // workspaces each), from the disk while its machine was short of memory: seconds for each on a station (2026-11-02).
 import { get, isObject } from "../util.ts";
+import { messageFiles } from "../inline-previews.ts";
 import { isOwnSurface } from "../titles.ts";
 
 type J = Record<string, any>;
@@ -15,7 +16,7 @@ const n = (v: unknown): number | null => (typeof v === "number" && Number.isInte
 function messageOf(e: J): J {
   const m: J = {
     agentIdentity: e.agentIdentity ?? null, seq: e.n, thread: e.thread, ts: e.ts ?? null, authorKind: e.authorKind, author: e.author,
-    authorName: e.authorName ?? null, text: e.text ?? null, attachments: e.attachments ?? [], quotes: e.quotes ?? [], declared: e.declared ?? null,
+    authorName: e.authorName ?? null, text: e.text ?? null, attachments: messageFiles(e.attachments) ?? [], quotes: e.quotes ?? [], declared: e.declared ?? null,
     createdAt: e.at, editedAt: null,
   };
   if (e.authorPicture !== undefined) m.authorPicture = e.authorPicture;
@@ -71,7 +72,7 @@ export function threadAfter(held: unknown, entries: readonly unknown[], me: stri
         lastMessage = {
           ...lastMessage,
           text: nextText,
-          attachments: e.attachments ?? [],
+          attachments: messageFiles(e.attachments) ?? [],
           quotes: e.quotes ?? [],
           editedAt: textChanged ? e.at : lastMessage.editedAt,
         };

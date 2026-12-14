@@ -129,6 +129,36 @@ test("Pion serves real member streams after cloud token and ML-DSA-87 proof", { 
   control({ type: "ask.in", id: "describe", workspace: "w1", from: peer, request: { method: "describe" } });
   const described = await given("S2S describe", () => controls.find((f) => f.type === "reply" && f.id === "describe"), detail);
   assert.equal(described.result?.protocol, 1, JSON.stringify(described));
+
+  // A command may end a line halfway through a character. A malformed text frame
+  // would lose this reply and tear down the socket for every other request.
+  const task = { session: "chat:tail", key: "tail" };
+  const askTask = async (method: string, args: object) => {
+    control({ type: "ask.in", id: method, workspace: "w1", from: peer, request: { method, ...args } });
+    const answer = await given<Record<string, any>>(method, () => controls.find((f) => f.type === "reply" && f.id === method)
+      ?? (ws.readyState === ws.OPEN ? null : { error: "Hub socket closed during " + method }), detail);
+    assert.equal(answer.error, undefined, detail());
+    return answer.result;
+  };
+  assert.equal((await askTask("task.prepare", { ...task, spec: { command: "true" } })).prepared, true);
+  const job = "remote_" + createHash("sha256").update(JSON.stringify(["w1", peer, task.session, task.key])).digest("hex");
+  const raw = Buffer.concat([Buffer.alloc(757, 97), Buffer.from([0xe7, 10]), Buffer.from("中文🌱\n")]);
+  const log = join(station.data, "jobs", "logs", job + ".log");
+  mkdirSync(join(station.data, "jobs", "logs"), { recursive: true });
+  writeFileSync(log, raw);
+  const jobs = new DatabaseSync(join(station.data, "stillfail.db"), { timeout: 5000 });
+  try {
+    jobs.prepare("INSERT INTO jobs(id,session_key,name,command,cwd,token,state,exit_code,started_at,ended_at,log) VALUES(?,?,'tail','true',?,'job-tail','exited',0,1,2,?)")
+      .run(job, "remote:w1:" + peer + ":" + task.session, station.data, log);
+  } finally { jobs.close(); }
+  const expected = raw.toString("utf8").slice(0, -1);
+  assert.equal((await askTask("task.get", task)).log, expected);
+  assert.equal((await askTask("task.gets", { tasks: [task] })).tasks[0].result.log, expected);
+  assert.equal((await askTask("task.log", { ...task, lines: 1 })).log, "中文🌱");
+  assert.deepEqual(readFileSync(log), raw);
+  assert.equal(conn, ws);
+  assert.doesNotMatch(running.err(), /missing id/);
+
   control({ type: "inbox.msg", workspace: "w1", seq: 1, msgId: "test-mailbox", from: peer, request: { method: "describe" } });
   await given("durable mailbox acknowledgement", () => controls.some((f) => f.type === "inbox.ack" && f.seq === 1), detail);
   assert.equal(described.result?.connectors, true);
@@ -180,6 +210,7 @@ test("Pion serves real member streams after cloud token and ML-DSA-87 proof", { 
   const h1 = await head(1);
   assert.ok(h1.kind === "RES" && h1.meta.status === 200 && h1.flags & FLAG_SSE_PRIO);
   assert.equal(Object.fromEntries(h1.meta.headers)["stillfail-follows"], "running");
+  assert.equal(Object.fromEntries(h1.meta.headers)["stillfail-live-rates"], "1");
   const cursor = await given("real made and cursor", () => text(1).includes("event: made") && /^id: (.+)$/m.exec(text(1))?.[1], detail);
   const cam = signMemberJwt("w1", peer, "viewer", { sub: "user-cam", email: "cam@example.com" });
   open(2, "/admin/api/events?noping=1&since=" + cursor, true, cam);

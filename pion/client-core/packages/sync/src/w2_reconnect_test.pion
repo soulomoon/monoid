@@ -1,0 +1,316 @@
+// Wave 2 Client Core (Pion) 1:1 tests:
+// 1. Shown-only `slackApp` (0 requests on stream open when unsubscribed; immediate read on subscribe; 304 on re-show).
+// 2. Bounded in-memory conditional GET ETag/304 LRU cache (304 hit, 200 update, no-ETag clear, 4xx clear, entry/byte caps, authGen isolation).
+// 3. Cross-station background reconnect concurrency cap (`MAX_CONCURRENT_RECONNECT_BG = 3`), detach/disconnect leak safety, foreground non-blocking.
+
+import "base_codec"
+import "effect"
+import "protocol"
+
+fn w2_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("w2_reconnect_test failed: " + msg)
+  }
+}
+
+fn w2_answer_headers(
+  st : ChStation,
+  method : String,
+  path : String,
+  status : Int,
+  headers : Array[(String, String)],
+  body : String,
+) -> Unit {
+  for i in 0..<st.asked.length() {
+    let (m, p, _, k) = st.asked[i]
+    if !st.answered[i] && m == method && p == path {
+      st.answered[i] = true
+      k(effect::Exit::Succeeded(HttpReply::{ status, headers, body: body.to_bytes() }))
+      return
+    }
+  }
+  w2_must(false, "nothing asked as " + method + " " + path)
+}
+
+fn w2_find_header(headers : Array[(String, String)], name : String) -> Option[String] {
+  for h in headers {
+    if present::mn_lower(h.0) == name {
+      return Some(h.1)
+    }
+  }
+  None
+}
+
+fn w2_last_inm(st : ChStation, method : String, path : String) -> Option[String] {
+  let mut idx = -1
+  for i in 0..<st.asked.length() {
+    let (m, p, _, _) = st.asked[i]
+    if m == method && p == path {
+      idx = i
+    }
+  }
+  if idx < 0 {
+    return None
+  }
+  w2_find_header(st.heads[idx], "if-none-match")
+}
+
+test "W2 GetEtagCache LRU, entry/byte caps, oversized entry and scope invalidation" {
+  w2_must(ETAG_CACHE_MAX_ENTRIES == 512, "max entries 512")
+  w2_must(ETAG_CACHE_MAX_BYTES == 8 * 1024 * 1024, "max bytes 8 MiB")
+  w2_must(ETAG_CACHE_MAX_ENTRY_BYTES == 1024 * 1024, "max entry 1 MiB")
+
+  let small = GetEtagCache::new(max_entries=2, max_bytes=1024, max_entry_bytes=512)
+  w2_must(small.put("k1", EtagCacheEntry::{ etag: "\"e1\"", raw: "{}", json: base_codec::json_obj([]), bytes: 10 }), "put k1")
+  w2_must(small.put("k2", EtagCacheEntry::{ etag: "\"e2\"", raw: "{}", json: base_codec::json_obj([]), bytes: 10 }), "put k2")
+  w2_must(small.touch("k1"), "touch k1")
+  w2_must(small.put("k3", EtagCacheEntry::{ etag: "\"e3\"", raw: "{}", json: base_codec::json_obj([]), bytes: 10 }), "put k3")
+  w2_must(small.size() == 2, "capped at 2")
+  w2_must(small.peek("k2").is_none(), "LRU k2 evicted")
+  w2_must(small.peek("k1").is_some() && small.peek("k3").is_some(), "k1 and k3 kept")
+
+  let by_bytes = GetEtagCache::new(max_entries=10, max_bytes=100, max_entry_bytes=60)
+  let _ = by_bytes.put("a", EtagCacheEntry::{ etag: "\"ea\"", raw: "{}", json: base_codec::json_obj([]), bytes: 45 })
+  let _ = by_bytes.put("b", EtagCacheEntry::{ etag: "\"eb\"", raw: "{}", json: base_codec::json_obj([]), bytes: 45 })
+  w2_must(by_bytes.total_bytes() == 90, "90 bytes")
+  let _ = by_bytes.put("c", EtagCacheEntry::{ etag: "\"ec\"", raw: "{}", json: base_codec::json_obj([]), bytes: 45 })
+  w2_must(by_bytes.peek("a").is_none() && by_bytes.total_bytes() == 90, "evicted by bytes")
+
+  w2_must(!by_bytes.put("b", EtagCacheEntry::{ etag: "\"big\"", raw: "{}", json: base_codec::json_obj([]), bytes: 61 }), "oversized rejected")
+  w2_must(by_bytes.peek("b").is_none() && by_bytes.total_bytes() == 45, "oversized clears old entry")
+
+  let scoped = GetEtagCache::new()
+  let _ = scoped.put(etag_cache_key("ws1/s1", 1L, "/presets"), EtagCacheEntry::{ etag: "\"t1\"", raw: "{}", json: base_codec::json_obj([]), bytes: 20 })
+  let _ = scoped.put(etag_cache_key("ws1/s2", 1L, "/presets"), EtagCacheEntry::{ etag: "\"t2\"", raw: "{}", json: base_codec::json_obj([]), bytes: 20 })
+  let _ = scoped.put(etag_cache_key("ws2/s1", 1L, "/presets"), EtagCacheEntry::{ etag: "\"t3\"", raw: "{}", json: base_codec::json_obj([]), bytes: 20 })
+  scoped.forget_station("ws1/s1")
+  w2_must(scoped.size() == 2, "forget_station")
+  scoped.forget_workspace("ws1")
+  w2_must(scoped.size() == 1, "forget_workspace")
+  scoped.clear()
+  w2_must(scoped.size() == 0 && scoped.total_bytes() == 0, "clear")
+}
+
+test "W2 station_read_k conditional GET ETag 304, 200 update, no-ETag clear, 4xx clear and authGen isolation" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1)
+  let st = ch_st("st1")
+
+  let got_vals : Array[String] = []
+  let got_tags : Array[Option[String]] = []
+  let got_raws : Array[String] = []
+  let ask = fn() -> Unit {
+    let _ = core.station_get_k(
+      st,
+      "/w2-probe",
+      "w2Probe",
+      fn(got : StationGot) -> Unit {
+        match got {
+          StationGot::Answered(status, j) => got_vals.push(status.to_string() + ":" + base_codec::json_stringify(j))
+          StationGot::NotAnswered(e) => got_vals.push("err:" + e)
+        }
+      },
+      on_etag=Some(fn(tag : Option[String]) -> Unit { got_tags.push(tag) }),
+      on_raw=Some(fn(raw : String) -> Unit { got_raws.push(raw) }),
+    )
+    let _ = rt.run_ready()
+  }
+
+  // 1. Cold 200 with ETag
+  ask()
+  w2_must(w2_last_inm(st1, "GET", "/w2-probe").is_none(), "cold has no if-none-match")
+  w2_answer_headers(st1, "GET", "/w2-probe", 200, [("etag", "\"v1\"")], "{\"v\":1}")
+  let _ = rt.run_ready()
+  w2_must(got_vals[0] == "200:{\"v\":1}", "first answer")
+  w2_must(got_tags[0] == Some("\"v1\""), "first tag")
+
+  // 2. Second GET sends If-None-Match and 304 returns cached 200 + callbacks
+  ask()
+  w2_must(w2_last_inm(st1, "GET", "/w2-probe") == Some("\"v1\""), "sends cached etag")
+  w2_answer_headers(st1, "GET", "/w2-probe", 304, [("etag", "\"v1\"")], "")
+  let _ = rt.run_ready()
+  w2_must(got_vals[1] == "200:{\"v\":1}", "304 delivers cached 200 json")
+  w2_must(got_tags[1] == Some("\"v1\""), "304 delivers tag")
+  w2_must(got_raws[1] == "{\"v\":1}", "304 delivers raw")
+
+  // 3. Server changes -> 200 with new ETag updates cache
+  ask()
+  w2_answer_headers(st1, "GET", "/w2-probe", 200, [("etag", "\"v2\"")], "{\"v\":2}")
+  let _ = rt.run_ready()
+  w2_must(got_vals[2] == "200:{\"v\":2}", "updated 200")
+
+  // 4. authGen change isolates cache
+  let _ = core.auth.bump_workspace(CH_WS)
+  ask()
+  w2_must(w2_last_inm(st1, "GET", "/w2-probe").is_none(), "authGen bump must not send old ETag")
+  w2_answer_headers(st1, "GET", "/w2-probe", 200, [("etag", "\"v2\"")], "{\"v\":2}")
+  let _ = rt.run_ready()
+
+  // 5. Older station (200 without ETag) clears cache
+  ask()
+  w2_must(w2_last_inm(st1, "GET", "/w2-probe") == Some("\"v2\""), "cached after re-read")
+  w2_answer_headers(st1, "GET", "/w2-probe", 200, [], "{\"v\":3}")
+  let _ = rt.run_ready()
+  ask()
+  w2_must(w2_last_inm(st1, "GET", "/w2-probe").is_none(), "200 without ETag clears cache")
+  w2_answer_headers(st1, "GET", "/w2-probe", 200, [("etag", "\"v3\"")], "{\"v\":3}")
+  let _ = rt.run_ready()
+
+  // 6. 4xx clears cache
+  ask()
+  w2_must(w2_last_inm(st1, "GET", "/w2-probe") == Some("\"v3\""), "cached v3")
+  w2_answer_headers(st1, "GET", "/w2-probe", 404, [], "{\"error\":\"gone\"}")
+  let _ = rt.run_ready()
+  ask()
+  w2_must(w2_last_inm(st1, "GET", "/w2-probe").is_none(), "4xx clears cache")
+  w2_answer_headers(st1, "GET", "/w2-probe", 200, [("etag", "\"v4\"")], "{\"v\":4}")
+  let _ = rt.run_ready()
+}
+
+test "W2 slackApp shown-only on stream open, immediate read on subscribe, 304 on re-show" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1)
+  let st = ch_st("st1")
+  ch_overview(core, "st1", "{\"connects\":[{\"id\":\"c1\",\"kind\":\"slack\"}]}")
+
+  // Stream open without `slackApp` subscribed -> 0 requests to `/connects/c1/slack-app`
+  core.station_stream_opened(st, resumed=false)
+  let _ = rt.run_ready()
+  w2_must(st1.count("GET", "/connects/c1/slack-app") == 0, "unsubscribed slackApp must make 0 requests on reconnect")
+
+  // Subscribe -> immediate GET, cached with ETag
+  let t = "{\"topic\":\"slackApp\",\"station\":\"" + st + "\",\"connect\":\"c1\"}"
+  let _ = ch_topic(core, 1, t)
+  let _ = rt.run_ready()
+  w2_must(st1.count("GET", "/connects/c1/slack-app") == 1, "subscribed slackApp fetches immediately")
+  w2_must(w2_last_inm(st1, "GET", "/connects/c1/slack-app").is_none(), "first fetch has no if-none-match")
+  w2_answer_headers(st1, "GET", "/connects/c1/slack-app", 200, [("etag", "\"sa1\"")], "{\"appId\":\"A1\",\"groups\":[\"base\"]}")
+  let _ = rt.run_ready()
+
+  // Re-show -> displays kept immediately AND sends conditional If-None-Match -> 304
+  let ev2 = ch_topic(core, 2, t)
+  w2_must(bc_s(ev2).contains("\"appId\":\"A1\""), "kept displays immediately")
+  let _ = rt.run_ready()
+  w2_must(st1.count("GET", "/connects/c1/slack-app") == 2, "conditional refresh sent")
+  w2_must(w2_last_inm(st1, "GET", "/connects/c1/slack-app") == Some("\"sa1\""), "re-show sends cached ETag")
+  w2_answer_headers(st1, "GET", "/connects/c1/slack-app", 304, [("etag", "\"sa1\"")], "")
+  let _ = rt.run_ready()
+}
+
+test "W2 12-station concurrent stream_opened caps reconnect_bg_slots at 3, detach releases cleanly, foreground unblocked" {
+  w2_must(MAX_CONCURRENT_RECONNECT_BG == 3, "MAX_CONCURRENT_RECONNECT_BG == 3")
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1)
+
+  // Mount 12 stations in CH_WS with independent mock transports.
+  let mocks : Array[(String, ChStation)] = []
+  for i in 1..<13 {
+    let sid = "w2s" + i.to_string()
+    let addr = ch_st(sid)
+    let m = ChStation::new()
+    let _ = core.membership.bind_station(CH_WS, addr)
+    core.attach_station_transport(addr, m.transport())
+    mocks.push((addr, m))
+  }
+
+  // Open streams on all 12 stations concurrently.
+  for pair in mocks {
+    core.station_stream_opened(pair.0, resumed=false)
+  }
+  let _ = rt.run_ready()
+
+  w2_must(core.reconnect_bg_slots.peak <= 3, "peak <= 3: " + core.reconnect_bg_slots.peak.to_string())
+  w2_must(core.reconnect_bg_slots.out_count() <= 3, "out_count <= 3: " + core.reconnect_bg_slots.out_count().to_string())
+
+  // Foreground `station_get_k` on a 12th station must fire immediately without waiting for `reconnect_bg_slots`.
+  let fg_addr = mocks[11].0
+  let fg_mock = mocks[11].1
+  let fg_done : Array[Bool] = [false]
+  let _ = core.station_get_k(fg_addr, "/w2-fg-check", "w2Fg", fn(got : StationGot) -> Unit {
+    match got {
+      StationGot::Answered(200, _) => fg_done[0] = true
+      _ => ()
+    }
+  })
+  let _ = rt.run_ready()
+  w2_must(fg_mock.count("GET", "/w2-fg-check") == 1, "foreground read must not wait on reconnect_bg_slots")
+  fg_mock.answer("GET", "/w2-fg-check", 200, "{\"ok\":true}")
+  let _ = rt.run_ready()
+  w2_must(fg_done[0], "foreground read completed while bg slots full")
+
+  // Detach first active station mid-flight -> slot must release cleanly without leaking.
+  core.detach_station_transport(mocks[0].0)
+  let _ = rt.run_ready()
+  w2_must(!core.reconnect_bg_slots.holds(mocks[0].0), "detached station does not hold slot")
+
+  // Answer all remaining background requests across waves until drained.
+  for _wave in 0..<20 {
+    let mut answered_any = false
+    for pair in mocks {
+      let m = pair.1
+      for i in 0..<m.asked.length() {
+        if !m.answered[i] {
+          let (_, _, _, k) = m.asked[i]
+          m.answered[i] = true
+          k(effect::Exit::Succeeded(HttpReply::{ status: 200, headers: [], body: "{}".to_bytes() }))
+          answered_any = true
+        }
+      }
+    }
+    let _ = rt.run_ready()
+    if !answered_any {
+      break
+    }
+  }
+
+  w2_must(core.reconnect_bg_slots.peak <= 3, "final peak <= 3: " + core.reconnect_bg_slots.peak.to_string())
+  w2_must(core.reconnect_bg_slots.out_count() == 0, "no leaked bg slots: " + core.reconnect_bg_slots.out_count().to_string())
+}
+
+test "W2 SyncScheduler fetch_jobs_k conditional GET ETag 304 and 4xx cache clear" {
+  let rt = effect::Runtime::new()
+  let st1 = ChStation::new()
+  let core = ch_core(rt, st1)
+  let results : Array[String] = []
+  let fetch_once = fn() -> Unit {
+    let _ = rt.fork_quiet_named("w2-jobs", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+      core.sync.fetch_jobs_k(effect::priority_shown(), fn(ex : effect::Exit[Int]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(n) => results.push("ok:" + n.to_string())
+          effect::Exit::Failed(e) => results.push("err:" + effect_error_text(e))
+          effect::Exit::Interrupted => results.push("interrupted")
+        }
+        fk(effect::Exit::Succeeded(()))
+      })
+    })
+    let _ = rt.run_ready()
+  }
+
+  // 1. Cold 200 with ETag
+  fetch_once()
+  w2_must(w2_last_inm(st1, "GET", "/jobs?chats=0").is_none(), "cold jobs GET has no if-none-match")
+  w2_answer_headers(st1, "GET", "/jobs?chats=0", 200, [("etag", "\"jobs-1\"")], "[{\"id\":\"j1\",\"name\":\"build\",\"state\":\"running\"}]")
+  let _ = rt.run_ready()
+  w2_must(results[0] == "ok:1", "first jobs fetch applied: " + results[0])
+
+  // 2. Second fetch sends If-None-Match and 304 succeeds from cache (0 DB row changes)
+  fetch_once()
+  w2_must(w2_last_inm(st1, "GET", "/jobs?chats=0") == Some("\"jobs-1\""), "second jobs GET sends cached ETag")
+  w2_answer_headers(st1, "GET", "/jobs?chats=0", 304, [("etag", "\"jobs-1\"")], "")
+  let _ = rt.run_ready()
+  w2_must(results[1] == "ok:0", "304 jobs fetch succeeded with 0 changed rows: " + results[1])
+
+  // 3. 4xx clears cache so next fetch has no If-None-Match
+  fetch_once()
+  w2_answer_headers(st1, "GET", "/jobs?chats=0", 403, [], "{\"error\":\"denied\"}")
+  let _ = rt.run_ready()
+  w2_must(results[2].starts_with("err:"), "403 fails fetch")
+  fetch_once()
+  w2_must(w2_last_inm(st1, "GET", "/jobs?chats=0").is_none(), "4xx cleared jobs ETag cache")
+  w2_answer_headers(st1, "GET", "/jobs?chats=0", 200, [("etag", "\"jobs-2\"")], "[]")
+  let _ = rt.run_ready()
+  w2_must(results[3] == "ok:0", "fresh jobs fetch succeeded: " + results[3])
+}

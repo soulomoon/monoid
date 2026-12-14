@@ -4,8 +4,13 @@ import assert from "node:assert/strict";
 import { createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { test } from "node:test";
 import { Deferred, Effect } from "effect";
+import { ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+// @ts-ignore: MoonBit JS rules build
+import * as rules from "../src/rules-frozen.js";
+import { MLDSA87_ALG, encodeBase64Url, formatMlDsa87KeyId } from "../../../shared/pq-sig.ts";
 import { HostError } from "../src/error.ts";
 import { Signer, endpointBytes, entryHash, lockClaim, next, shortCode, signedBytes } from "../src/lock.ts";
+import { crypto as personalLockCrypto } from "../src/personal-lock.ts";
 import { FakeHost } from "../src/testing.ts";
 
 const PKCS8_ED25519 = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -139,4 +144,43 @@ test("a host that seals keeps the signing key sealed, read without asking; one i
   assert.equal(delayed.stored("lock-signer"), undefined, "leftover plain file deleted once background cleanup finishes");
   assert.equal((await Effect.runPromise(Signer.load(delayed)))?.id, old.id);
   assert.equal(deleteCalls, 1, "subsequent loads on the same host skip redundant storageDelete");
+});
+
+test("personal-lock crypto verifies valid ML-DSA-87 genesis & tagged signatures and rejects tampered ones", () => {
+  const seed = new Uint8Array(32).fill(0x42);
+  const kp = ml_dsa87.keygen(seed);
+  try {
+    const pqKeyId = formatMlDsa87KeyId(kp.publicKey);
+    assert.equal(personalLockCrypto.validKeyId(pqKeyId), true);
+    const sub = "u_lin";
+    const base = {
+      v: 1 as const,
+      ws: `person:${sub}`,
+      seq: 0,
+      prev: null,
+      at: 1700000000,
+      kind: "genesis" as const,
+      body: { sub, device: { key: pqKeyId, id: "ef".repeat(32), label: "PQ Phone" } },
+    };
+    const hash = entryHash(base);
+    const sig = encodeBase64Url(ml_dsa87.sign(signedBytes(hash), kp.secretKey));
+    const good = { ...base, sig: { key: pqKeyId, alg: MLDSA87_ALG, sig } };
+    const tampered = { ...base, sig: { key: pqKeyId, alg: MLDSA87_ALG, sig: (sig.startsWith("A") ? "B" : "A") + sig.slice(1) } };
+
+    const folded = rules.person_fold_js([good], sub, personalLockCrypto) as { error?: string; head?: string };
+    assert.equal(folded.error, undefined);
+    assert.equal(folded.head, hash);
+
+    const refused = rules.person_fold_js([tampered], sub, personalLockCrypto) as { error?: string };
+    assert.ok(typeof refused.error === "string" && refused.error.length > 0);
+
+    const digestHex = "ab".repeat(32);
+    const tag = "stillfail-person-test/1";
+    const taggedMsg = Buffer.concat([Buffer.from(`${tag}\0`), Buffer.from(digestHex, "hex")]);
+    const taggedSig = encodeBase64Url(ml_dsa87.sign(taggedMsg, kp.secretKey));
+    assert.equal(personalLockCrypto.taggedSigValid(pqKeyId, taggedSig, tag, digestHex), true);
+    assert.equal(personalLockCrypto.taggedSigValid(pqKeyId, (taggedSig.startsWith("A") ? "B" : "A") + taggedSig.slice(1), tag, digestHex), false);
+  } finally {
+    kp.secretKey.fill(0);
+  }
 });

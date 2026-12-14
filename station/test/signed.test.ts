@@ -340,4 +340,81 @@ describe("signed releases", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("hybrid Ed25519 + ML-DSA-87 dual-signing via release-sign.ts verifies and blocks signature stripping", () => {
+    const dir = temp();
+    try {
+      const pqKeyFile = join(dir, "pq.pem");
+      const gen = spawnSync(process.execPath, [join(root, "scripts", "release-sign.ts"), "keygen-pq", pqKeyFile], {
+        env: { PATH: process.env.PATH }, encoding: "utf8",
+      });
+      assert.equal(gen.status, 0, gen.stderr);
+      const pqEntry = gen.stdout.trim().split(/\s+/)[0]!;
+      assert.ok(pqEntry.startsWith("ml-dsa-87:"), pqEntry);
+      const pqPem = readFileSync(pqKeyFile, "utf8");
+
+      mkdirSync(join(dir, "r", "stillfail", "station"), { recursive: true });
+      writeFileSync(join(dir, "r", "stillfail", "station", "stillfail-reader"), "pq-release");
+      execFileSync("tar", ["-czf", join(dir, "mac.tar.gz"), "-C", join(dir, "r"), "stillfail"]);
+
+      const signedOut = spawnSync(process.execPath, [
+        join(root, "scripts", "release-sign.ts"), "station", join(dir, "station.json"),
+        "--build", "1400", "--commit", "d".repeat(40),
+        `darwin-arm64=${join(dir, "mac.tar.gz")}`,
+      ], {
+        env: { PATH: process.env.PATH, RELEASE_SIGNING_KEY: KEY.pem, RELEASE_SIGNING_KEY_PQ: pqPem },
+        encoding: "utf8",
+      });
+      assert.equal(signedOut.status, 0, signedOut.stderr);
+      const dualFeed = JSON.parse(readFileSync(join(dir, "station.json"), "utf8"));
+      assert.equal(dualFeed.key, keyId(KEY.raw));
+      assert.equal(Array.isArray(dualFeed.signatures), true);
+      assert.deepEqual(dualFeed.signatures.map((s: { alg: string }) => s.alg), ["ed25519", "ml-dsa-87"]);
+
+      const hybridTrusted = new Map<string, string>([
+        [keyId(KEY.raw), KEY.raw],
+        [keyId(pqEntry), pqEntry],
+      ]);
+      // 1. Dual-signed feed verifies under hybrid trust set AND legacy Ed25519-only trust set.
+      assert.equal(verifyFeed(dualFeed, hybridTrusted).build, 1400);
+      assert.equal(verifyFeed(dualFeed, trusted).build, 1400);
+
+      // 2. Stripping `signatures` (Ed25519-only downgrade) MUST fail when an ML-DSA-87 key is trusted.
+      const { signatures: _stripped, ...edOnlyFeed } = dualFeed;
+      unverified(() => verifyFeed(edOnlyFeed, hybridTrusted), /missing a required ML-DSA-87 signature/);
+
+      // 3. Tampering with the ML-DSA-87 signature MUST fail even while Ed25519 remains valid.
+      const tamperedSig = Buffer.from(dualFeed.signatures[1].sig, "base64");
+      tamperedSig[0] = (tamperedSig[0]! ^ 0xff) & 0xff;
+      const badPqFeed = {
+        ...dualFeed,
+        signatures: [dualFeed.signatures[0], { ...dualFeed.signatures[1], sig: tamperedSig.toString("base64") }],
+      };
+      unverified(() => verifyFeed(badPqFeed, hybridTrusted), /does not verify/);
+
+      // 4. Pure ML-DSA-87 signing & verification works when trust set has only ML-DSA-87 keys.
+      const pqOnlyOut = spawnSync(process.execPath, [
+        join(root, "scripts", "release-sign.ts"), "station", join(dir, "station-pq.json"),
+        "--build", "1401", "--commit", "e".repeat(40),
+        `darwin-arm64=${join(dir, "mac.tar.gz")}`,
+      ], {
+        env: { PATH: process.env.PATH, RELEASE_SIGNING_KEY_PQ: pqPem },
+        encoding: "utf8",
+      });
+      assert.equal(pqOnlyOut.status, 0, pqOnlyOut.stderr);
+      const pqOnlyFeed = JSON.parse(readFileSync(join(dir, "station-pq.json"), "utf8"));
+      assert.equal(pqOnlyFeed.signature, undefined);
+      const pqOnlyTrusted = new Map<string, string>([[keyId(pqEntry), pqEntry]]);
+      assert.equal(verifyFeed(pqOnlyFeed, pqOnlyTrusted).build, 1401);
+      // And pure ML-DSA-87 feed is rejected by hybrid trust set requiring Ed25519 too.
+      unverified(() => verifyFeed(pqOnlyFeed, hybridTrusted), /missing a required Ed25519 signature/);
+
+      // 5. STILLFAIL_RELEASE_KEYS env parses ml-dsa-87: keys cleanly.
+      const envTrusted = trustedKeys({ STILLFAIL_RELEASE_KEYS: `${KEY.raw}, ${pqEntry}` });
+      assert.equal(envTrusted.get(keyId(pqEntry)), pqEntry);
+      assert.equal(verifyFeed(dualFeed, envTrusted).build, 1400);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

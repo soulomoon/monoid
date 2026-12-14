@@ -23,10 +23,14 @@ function taken(raw: string | null): Handed[] {
 /**
  * The accounts signed in here that no core has said it keeps yet: for its `migrate`, left here until it does
  * (`kept`), so a core that fails before it answers leaves them for the next one (`migrate` again with an account it
- * already has changes nothing).
+ * already has changes nothing). Null if the browser refuses access to these records.
  */
-export function handedOn(): Handed[] {
-  return taken(localStorage.getItem(HANDED));
+export function handedOn(): Handed[] | null {
+  try {
+    return taken(localStorage.getItem(HANDED));
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -34,9 +38,14 @@ export function handedOn(): Handed[] {
  * stays for the next core.
  */
 export function kept(list: Handed[]): void {
-  const now = taken(localStorage.getItem(HANDED));
+  const now = handedOn();
+  if (now === null) return;
   const left = now.filter((a) => !list.some((k) => k.sub === a.sub && k.refresh === a.refresh));
   if (left.length === now.length) return;
-  if (left.length === 0) localStorage.removeItem(HANDED);
-  else localStorage.setItem(HANDED, JSON.stringify(left));
+  try {
+    if (left.length === 0) localStorage.removeItem(HANDED);
+    else localStorage.setItem(HANDED, JSON.stringify(left));
+  } catch {
+    // The core already took these accounts. The same records can be handed over again.
+  }
 }

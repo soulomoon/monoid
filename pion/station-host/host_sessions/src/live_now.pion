@@ -2,53 +2,297 @@ import "base_codec"
 import "sessions_jobs_live"
 
 // What a session at work is doing as a stream following it opens (sessions/live.ts `subscribe`, `#live`'s
-// `steps_now`): its steps in flight and its phase, told first so a stream opened mid-step never hears an `end` alone.
+// `steps_now` and `rate_now`): its steps in flight, its phase and how fast its model writes, told first so a stream
+// opened mid-step never hears an `end` alone and one opened mid-turn shows the speed at once.
 struct LiveNow {
   mut steps : Array[base_codec::Json]
+  step_index : Map[String, Int]
+  mut main_model_count : Int
   mut phase : Option[(String, Int64)]
+  mut rate : Option[LiveRate]
 }
 
-fn live_now_new() -> LiveNow { LiveNow::{ steps: [], phase: None } }
+// How fast a session's model writes, as `#live` counts it (sessions_jobs_live `LRate`, `counted`, `tell_rate`):
+// output tokens in quarter-second buckets over the last `RATE_WINDOW_MS`, told at most once a `RATE_EVERY_MS`, the
+// first once `RATE_FIRST_MS` of writing were seen. Quiet for `RATE_WINDOW_MS` (`quiet`), it is told 0.
+struct LiveRate {
+  mut buckets : Array[RateBucket]
+  mut told_at : Double
+  mut told : Int
+  last : Map[String, Double]
+  mut last_delta : Double
+  // Whether the quiet deadline (`last_delta + RATE_WINDOW_MS`) is armed (`LRate.quiet_timer_id`).
+  mut quiet : Bool
+}
+
+struct RateBucket {
+  at : Double
+  step : String
+  mut tokens : Double
+  since : Option[Double]
+}
+
+// (sessions_jobs_live live.pion's, which it keeps to itself)
+let RATE_EVERY_MS : Double = 1000.0
+let RATE_WINDOW_MS : Double = 2000.0
+let RATE_FIRST_MS : Double = 500.0
+
+fn live_now_new() -> LiveNow { LiveNow::{ steps: [], step_index: Map::new(), main_model_count: 0, phase: None, rate: None } }
+
+fn live_is_main_model_step(step : base_codec::Json) -> Bool {
+  let kind = live_text(step, "step")
+  !(base_codec::json_get(step, "subagent") is Some(Bool(true))) && (kind == "thinking" || kind == "text")
+}
+
+fn LiveNow::rebuild_step_index(self : LiveNow) -> Unit {
+  self.step_index.clear()
+  let mut main_count = 0
+  for i in 0..<self.steps.length() {
+    let s = self.steps[i]
+    self.step_index.set(live_text(s, "id"), i)
+    if live_is_main_model_step(s) { main_count += 1 }
+  }
+  self.main_model_count = main_count
+}
+
+fn rate_floor(x : Double) -> Double {
+  let d = x.to_int64().to_double()
+  if x < d { d - 1.0 } else { d }
+}
+
+// JS `Math.round` for what is never negative here.
+fn rate_round(x : Double) -> Double { rate_floor(x + 0.5) }
+
+// The `rate` message of `key` (`#live`'s `{type:"rate",tokensPerSecond}`, its `key` beside it as a stream is told it).
+fn live_rate_message(key : String, tokens_per_second : Int) -> String {
+  base_codec::json_stringify(base_codec::json_obj([
+    ("type", base_codec::json_str("rate")),
+    ("tokensPerSecond", base_codec::json_int(tokens_per_second)),
+    ("key", base_codec::json_str(key)),
+  ]))
+}
+
+// What it writes now (`rate_now`): 0 with nothing counted.
+fn LiveNow::rate_now(self : LiveNow) -> Int { match self.rate { Some(r) => r.told; None => 0 } }
+
+// The rate told now of what was counted (`tell_rate`).
+fn LiveRate::tell(self : LiveRate, now : Double) -> Int {
+  let mut written : Option[Double] = None
+  let mut counts : Option[Double] = None
+  let mut total = 0.0
+  for b in self.buckets {
+    match b.since {
+      None => match written { Some(w) if w <= b.at => (); _ => written = Some(b.at) }
+      Some(s) => match counts { Some(c) if c <= s => (); _ => counts = Some(s) }
+    }
+    total = total + b.tokens
+  }
+  let w = match written { Some(at) => { let d = now - at + 250.0; if d < RATE_WINDOW_MS { d } else { RATE_WINDOW_MS } }; None => 0.0 }
+  let c = match counts { Some(s) => now - s; None => 0.0 }
+  let mut span = if w > c { w } else { c }
+  if span < 1.0 { span = 1.0 }
+  let per = rate_round(total * 1000.0 / span)
+  let tps = if per < 1.0 { 1 } else { per.to_int() }
+  self.told_at = now
+  self.told = tps
+  tps
+}
+
+// Output of step `id` written (`counted`): `tokens` the runtime said (`counted`) or as many as its text is about.
+// Gives the rate to tell, if it is time to.
+fn LiveNow::counted(self : LiveNow, id : String, tokens : Double, counted : Bool, now : Double) -> Option[Int] {
+  if tokens <= 0.0 { return None }
+  let rate = match self.rate {
+    Some(r) => r
+    None => {
+      let r = LiveRate::{ buckets: [], told_at: 0.0, told: 0, last: Map::new(), last_delta: now, quiet: false }
+      self.rate = Some(r)
+      r
+    }
+  }
+  rate.last_delta = now
+  rate.quiet = true
+  let at = rate_floor(now / 250.0) * 250.0
+  if counted {
+    let since = match rate.last.get(id) {
+      Some(t) => t
+      None => {
+        let mut found = now
+        match self.step_index.get(id) {
+          Some(idx) if idx >= 0 && idx < self.steps.length() => {
+            match base_codec::json_get(self.steps[idx], "startedAt") { Some(Num(n, _)) => found = n; _ => () }
+          }
+          _ => ()
+        }
+        found
+      }
+    }
+    rate.last.set(id, now)
+    rate.buckets.push(RateBucket::{ at, step: id, tokens, since: Some(if since < now { since } else { now }) })
+  } else {
+    let mut found = false
+    for b in rate.buckets {
+      if b.at == at && b.step == id && b.since.is_none() {
+        b.tokens = b.tokens + tokens
+        found = true
+        break
+      }
+    }
+    if !found { rate.buckets.push(RateBucket::{ at, step: id, tokens, since: None }) }
+  }
+  let kept : Array[RateBucket] = []
+  for b in rate.buckets { if b.at > now - RATE_WINDOW_MS { kept.push(b) } }
+  rate.buckets = kept
+  if now - rate.told_at < RATE_EVERY_MS { return None }
+  let mut first : Option[Double] = None
+  for b in rate.buckets {
+    let s = b.since.unwrap_or(b.at)
+    match first { Some(f) if f <= s => (); _ => first = Some(s) }
+  }
+  match first { Some(f) if rate.told_at == 0.0 && now - f < RATE_FIRST_MS => return None; _ => () }
+  Some(rate.tell(now))
+}
+
+// When its quiet deadline is due (-1: none armed).
+fn LiveNow::rate_due(self : LiveNow) -> Int64 {
+  match self.rate { Some(r) if r.quiet => (r.last_delta + RATE_WINDOW_MS).to_int64(); _ => -1L }
+}
+
+// Its quiet deadline reached (`run_rate_deadline`): nothing written for `RATE_WINDOW_MS`, so it writes at 0, told
+// where it was told more.
+fn LiveNow::rate_quiet(self : LiveNow, now : Int64) -> Option[Int] {
+  let rate = match self.rate { Some(r) if r.quiet => r; _ => return None }
+  if now.to_double() < rate.last_delta + RATE_WINDOW_MS { return None }
+  rate.quiet = false
+  rate.buckets = []
+  rate.told_at = 0.0
+  if rate.told <= 0 { return None }
+  rate.told = 0
+  Some(0)
+}
+
+// Step `id` ended (`live_event` `end`): its output no longer counts; with nothing left counted the rate goes, told 0
+// where it was told more, else told again of what is left.
+fn LiveNow::rate_step_ended(self : LiveNow, id : String, now : Double) -> Option[Int] {
+  let rate = match self.rate { Some(r) => r; None => return None }
+  let left : Array[RateBucket] = []
+  for b in rate.buckets { if b.step != id && b.at > now - RATE_WINDOW_MS { left.push(b) } }
+  rate.buckets = left
+  let _ = rate.last.remove(id)
+  if left.length() == 0 {
+    self.rate = None
+    return if rate.told > 0 { Some(0) } else { None }
+  }
+  if rate.told > 0 { Some(rate.tell(now)) } else { None }
+}
 
 fn live_text(j : base_codec::Json, k : String) -> String {
   match base_codec::json_get(j, k) { Some(Str(s)) => s; _ => "" }
 }
 
-// A step told (its `event`) taken in as `#live` takes it; `false` once the turn is over (nothing in flight).
-fn LiveNow::take(self : LiveNow, event : base_codec::Json, now : Int64) -> Bool {
+// A step told (its `event`) taken in as `#live` takes it: `false` once the turn is over (nothing in flight), and the
+// rate to tell where what it says changed it.
+fn LiveNow::take(self : LiveNow, event : base_codec::Json, now : Int64) -> (Bool, Option[Int]) {
   let kind = live_text(event, "kind")
-  if kind == "completed" || kind == "failed" || kind == "aborted" { return false }
-  if kind == "phase" {
-    self.phase = Some((live_text(event, "phase"), now))
-  } else if kind == "start" {
+  if kind == "completed" || kind == "failed" || kind == "aborted" { return (false, None) }
+  if kind == "delta" {
+    // (a tool's output is no model writing)
+    if live_text(event, "field") == "output" { return (true, None) }
     let id = live_text(event, "id")
-    let mut started = base_codec::json_int64(now)
-    let kept : Array[base_codec::Json] = []
-    for s in self.steps {
-      if live_text(s, "id") == id {
-        match base_codec::json_get(s, "startedAt") { Some(at) => started = at; None => () }
-      } else {
-        kept.push(s)
+    let told = match base_codec::json_get(event, "tokens") {
+      Some(Num(n, _)) => self.counted(id, n, true, now.to_double())
+      _ => self.counted(id, sessions_jobs_live::tokens_of(live_text(event, "text")), false, now.to_double())
+    }
+    return (true, told)
+  }
+  if kind == "phase" {
+    let phase = live_text(event, "phase")
+    if !(phase == "requesting" || phase == "working") || self.main_model_count == 0 {
+      self.phase = Some((phase, now))
+      return (true, None)
+    }
+    let (kept, _, retired) = sessions_jobs_live::advance_steps(self.steps, event)
+    let mut rate : Option[Int] = None
+    for old in retired {
+      match self.rate_step_ended(old, now.to_double()) {
+        Some(r) => rate = Some(r)
+        None => ()
       }
     }
+    self.steps = kept
+    self.rebuild_step_index()
+    self.phase = Some((phase, now))
+    return (true, rate)
+  } else if kind == "start" {
+    let id = live_text(event, "id")
+    let subagent = base_codec::json_get(event, "subagent") is Some(Bool(true))
+    if !self.step_index.contains(id) && (subagent || self.main_model_count == 0) {
+      let step : Array[(String, base_codec::Json)] = [
+        ("id", base_codec::json_str(id)),
+        ("step", base_codec::json_get(event, "step").unwrap_or(base_codec::json_str("text"))),
+      ]
+      match base_codec::json_get(event, "tool") { Some(t) => step.push(("tool", t)); None => () }
+      if subagent { step.push(("subagent", base_codec::json_bool(true))) }
+      match base_codec::json_get(event, "parent") { Some(p) => step.push(("parent", p)); None => () }
+      step.push(("input", base_codec::json_str(sessions_jobs_live::brief_input(live_text(event, "input")))))
+      step.push(("startedAt", base_codec::json_int64(now)))
+      let obj = base_codec::json_obj(step)
+      let idx = self.steps.length()
+      self.steps.push(obj)
+      self.step_index.set(id, idx)
+      if live_is_main_model_step(obj) { self.main_model_count += 1 }
+      return (true, None)
+    }
+    let (kept, previous, retired) = sessions_jobs_live::advance_steps(self.steps, event)
+    let mut rate : Option[Int] = None
+    for old in retired {
+      match self.rate_step_ended(old, now.to_double()) {
+        Some(r) => rate = Some(r)
+        None => ()
+      }
+    }
+    let started = previous.unwrap_or(base_codec::json_int64(now))
     let step : Array[(String, base_codec::Json)] = [
       ("id", base_codec::json_str(id)),
       ("step", base_codec::json_get(event, "step").unwrap_or(base_codec::json_str("text"))),
     ]
     match base_codec::json_get(event, "tool") { Some(t) => step.push(("tool", t)); None => () }
-    match base_codec::json_get(event, "subagent") { Some(Bool(true)) => step.push(("subagent", base_codec::json_bool(true))); _ => () }
+    if subagent { step.push(("subagent", base_codec::json_bool(true))) }
     match base_codec::json_get(event, "parent") { Some(p) => step.push(("parent", p)); None => () }
     step.push(("input", base_codec::json_str(sessions_jobs_live::brief_input(live_text(event, "input")))))
     step.push(("startedAt", started))
     kept.push(base_codec::json_obj(step))
     self.steps = kept
+    self.rebuild_step_index()
+    return (true, rate)
   } else if kind == "end" {
     let id = live_text(event, "id")
-    let kept : Array[base_codec::Json] = []
-    for s in self.steps { if live_text(s, "id") != id { kept.push(s) } }
-    self.steps = kept
+    let idx = match self.step_index.get(id) {
+      Some(i) if i >= 0 && i < self.steps.length() => i
+      _ => return (true, None)
+    }
+    let removed = self.steps[idx]
+    if live_is_main_model_step(removed) && self.main_model_count > 0 {
+      self.main_model_count -= 1
+    }
+    let last_idx = self.steps.length() - 1
+    if idx == last_idx {
+      let _ = self.steps.pop()
+      let _ = self.step_index.remove(id)
+    } else {
+      let kept : Array[base_codec::Json] = []
+      for i in 0..<self.steps.length() {
+        if i != idx { kept.push(self.steps[i]) }
+      }
+      self.steps = kept
+      let _ = self.step_index.remove(id)
+      for i in idx..<self.steps.length() {
+        self.step_index.set(live_text(self.steps[i], "id"), i)
+      }
+    }
+    return (true, self.rate_step_ended(id, now.to_double()))
   }
-  true
+  (true, None)
 }
 
 // The `steps` message of `key` (sessions/live.ts `LiveMessage`), its `key` beside it as a stream is told it.
@@ -63,4 +307,113 @@ fn LiveNow::message(self : LiveNow, key : String, now : Int64) -> String {
     ("phase", phase),
     ("key", base_codec::json_str(key)),
   ]))
+}
+
+// What of session `key` in flight a stream that comes to follow it is told first: its steps, then how fast it writes
+// (`#live`'s `now`).
+fn live_now_told(key : String, now : LiveNow, at : Int64) -> String {
+  "event: live\ndata: " + now.message(key,at) + "\n\nevent: live\ndata: " + live_rate_message(key,now.rate_now()) + "\n\n"
+}
+
+fn rate_heap_less(a : (Int64, String), b : (Int64, String)) -> Bool {
+  a.0 < b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
+fn rate_heap_push(heap : Array[(Int64, String)], item : (Int64, String)) -> Unit {
+  heap.push(item)
+  let mut i = heap.length() - 1
+  while i > 0 {
+    let p = (i - 1) / 2
+    if rate_heap_less(heap[i], heap[p]) {
+      let tmp = heap[p]
+      heap[p] = heap[i]
+      heap[i] = tmp
+      i = p
+    } else {
+      break
+    }
+  }
+}
+
+fn rate_heap_pop(heap : Array[(Int64, String)]) -> Option[(Int64, String)] {
+  let n = heap.length()
+  if n == 0 { return None }
+  let top = heap[0]
+  match heap.pop() {
+    Some(last) if n > 1 => {
+      heap[0] = last
+      let len = heap.length()
+      let mut i = 0
+      while true {
+        let l = i * 2 + 1
+        let r = l + 1
+        let mut smallest = i
+        if l < len && rate_heap_less(heap[l], heap[smallest]) { smallest = l }
+        if r < len && rate_heap_less(heap[r], heap[smallest]) { smallest = r }
+        if smallest == i { break }
+        let tmp = heap[i]
+        heap[i] = heap[smallest]
+        heap[smallest] = tmp
+        i = smallest
+      }
+    }
+    _ => ()
+  }
+  Some(top)
+}
+
+fn MemberEvents::rebuild_rate_heap(self : MemberEvents) -> Unit {
+  self.samples.rate_heap.clear()
+  for key in self.live_now.keys() {
+    let due = self.live_now[key].rate_due()
+    if due >= 0L {
+      rate_heap_push(self.samples.rate_heap, (due, key))
+    }
+  }
+}
+
+fn MemberEvents::push_rate_due(self : MemberEvents, session : String, due : Int64) -> Unit {
+  rate_heap_push(self.samples.rate_heap, (due, session))
+  if self.samples.rate_heap.length() > 64 && self.samples.rate_heap.length() > self.live_now.length() * 4 {
+    self.rebuild_rate_heap()
+  }
+}
+
+fn MemberEvents::prune_stale_rate_top(self : MemberEvents) -> Option[(Int64, String)] {
+  while self.samples.rate_heap.length() > 0 {
+    let top = self.samples.rate_heap[0]
+    match self.live_now.get(top.1) {
+      Some(n) if n.rate_due() == top.0 => return Some(top)
+      _ => { let _ = rate_heap_pop(self.samples.rate_heap) }
+    }
+  }
+  None
+}
+
+// Each session whose output went quiet told it writes at 0 (`#live`'s `run_rate_deadline`).
+fn MemberEvents::rates_quiet(self : MemberEvents, now : Int64) -> Unit {
+  let fired : Array[(String, Int)] = []
+  while true {
+    match self.prune_stale_rate_top() {
+      Some((due, key)) if due <= now => {
+        let _ = rate_heap_pop(self.samples.rate_heap)
+        match self.live_now.get(key) {
+          Some(n) => match n.rate_quiet(now) { Some(r) => fired.push((key, r)); None => () }
+          None => ()
+        }
+      }
+      _ => break
+    }
+  }
+  for item in fired {
+    self.to_followers(item.0, "event: live\ndata: " + live_rate_message(item.0, item.1) + "\n\n")
+  }
+}
+
+// How long until a session's output is due to be told quiet (-1: none is writing).
+fn MemberEvents::rates_delay(self : MemberEvents, now : Int64) -> Int64 {
+  match self.prune_stale_rate_top() {
+    Some((due, _)) => if due <= now { 0L } else { due - now }
+    None => -1L
+  }
 }

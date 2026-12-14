@@ -640,12 +640,14 @@ export function registerCoreTests(openDb, getPion, putChat, writes) {
       assert.ok(profile, "the key sent by profiles opens the account page");
       assert.equal(profile.key, key);
       assert.ok(profile.members.some(member => member.station === station));
-      for (const [id, topic] of [[5, "usage"], [6, "fleet"]]) {
+      // `usage` reuses the warm `profile_rows_memo` populated by `profiles` above (0 SQLite reads);
+      // `fleet` reads `profile_row` once without rewriting rows.
+      for (const [id, topic, expectedProfileReads] of [[5, "usage", 0], [6, "fleet", 1]]) {
         reads.length = 0;
         const value = await ask(observed, id, topic, topic === "usage" ? { days: 7 } : {});
         if (topic === "usage") assert.ok(Array.isArray(value.lists));
         else assert.ok(value && typeof value === "object");
-        assert.equal(reads.filter(sql => /CASE WHEN r\.rows IS NULL THEN p\.profiled END/.test(sql)).length, 1);
+        assert.equal(reads.filter(sql => /CASE WHEN r\.rows IS NULL THEN p\.profiled END/.test(sql)).length, expectedProfileReads);
       }
       assert.deepEqual(snapshot(), rows);
 
@@ -709,7 +711,16 @@ export function registerCoreTests(openDb, getPion, putChat, writes) {
         const changed = await wire({ id: 12, call: "prefs.set", params: { language: lang } });
         assert.ok("ok" in changed, JSON.stringify(changed));
         const id = 21 + index;
-        const before = (await wire({ id, subscribe })).value;
+        // (the list made whole as before, of the rows each station's part keeps: what is kept of the accounts apart let
+        // go of first, so it is read so in each language)
+        sql.run("DELETE FROM pc_view_gen");
+        const made = (await wire({ id, subscribe })).value;
+        // (then read of what is kept apart, once that is made whole in the turns after: the same list)
+        let before = made;
+        for (const frame of (await pion.call(sql, "budget.advance", { ms: 0 })).filter(frame => frame.id === id)) {
+          before = frame.value ?? await pion.call(sql, "collections.applyKeyed", { value: before, ops: frame.delta });
+        }
+        assert.deepEqual(before, made, "the list of what is kept apart is the list made whole");
         const window = v => v.items[0].profile.quota.windows[0];
         assert.equal(typeof window(before).refills, "string");
         assert.equal(window(before).left, 20);
@@ -718,7 +729,7 @@ export function registerCoreTests(openDb, getPion, putChat, writes) {
         assert.equal(window(before).minutes, undefined);
         assert.equal(window(before).resetsAt, 300_000);
         const stored = sql.all("SELECT key,rows FROM profile_row WHERE address=?", [station]);
-        assert.deepEqual(stored.map(r => r[0]), [`pion/1/${lang}/accounts-v3`]);
+        assert.deepEqual(stored.map(r => r[0]), [`pion/1/${lang}/accounts-v5`]);
         const raw = JSON.parse(stored[0][1])[0].row.quota.windows[0];
         assert.deepEqual([raw.kind, raw.minutes, raw.resetsAt], ["rolling", 300, 300_000]);
         pion.ran = [];
@@ -793,7 +804,7 @@ export function registerCoreTests(openDb, getPion, putChat, writes) {
             assert.equal("minutes" in window, false);
           }
           const [[key, rows]] = sql.all("SELECT key, rows FROM profile_row WHERE address=?", [station]);
-          assert.equal(key, `pion/1/${language}/accounts-v3`);
+          assert.equal(key, `pion/1/${language}/accounts-v5`);
           manufacturing.update(JSON.stringify([key, mode, rows]) + "\n");
           const kept = JSON.parse(rows)[0].row.quota.windows;
           assert.deepEqual(kept.map(w => [w.kind, w.minutes ?? null]), windows.map(w => [w.kind, w.minutes]));
@@ -812,7 +823,7 @@ export function registerCoreTests(openDb, getPion, putChat, writes) {
       assert.deepEqual(answers.get(`${language}/kind`), answers.get(`${language}/minutes`), language);
       assert.notDeepEqual(answers.get(`${language}/kind`), answers.get(`${language}/neither`), language);
     }
-    assert.equal(manufacturing.digest("hex"), "31771983b6e7a4a47317130d8e33c78a39ca253a728b0986b3c27de25d0b1904",
+    assert.equal(manufacturing.digest("hex"), "6d5563faaf29074d5c9cc8b96f362bf5896fbbd1a7f0efa79d07b185bbf4b17f",
       "when prepared profile rows change, bump their making version and update this digest");
   });
 
@@ -1145,7 +1156,7 @@ export function registerCoreTests(openDb, getPion, putChat, writes) {
       ...(archived ? { archived: true, archivedAt: now - i * 1000 } : {}),
     });
     const isMovedSql = (q) => q.includes("WITH RECURSIVE opened_path(");
-    const isNamedManySql = (q) => q.includes("AS req_id, c.ord, c.title, c.thread, c.archived_mark FROM json_each(?1)");
+    const isNamedManySql = (q) => q.includes("AS req_id, c.ord, c.title, c.thread, c.archived_mark, c.mine FROM json_each(?1)");
     const isRecordsManySql = (q) => q.includes("SELECT c.station, c.archived, c.id, c.json FROM json_each(?1)");
     const isOpenedSql = (q) => isMovedSql(q) || isNamedManySql(q) || isRecordsManySql(q);
     try {

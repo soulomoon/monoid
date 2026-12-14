@@ -6,7 +6,7 @@ import type { Head, Row } from "./format.ts";
 export type Told = {
   sessions: string[];
   threads: number[];
-  removedSessions: { key: string; ws: string | null }[];
+  removedSessions: { key: string; ws: string | null; tails?: { entries: number; letters: number } }[];
   removedThreads: { id: number; ws: string | null }[];
   marks: { table: string; key: Row }[];
   transcripts?: boolean;

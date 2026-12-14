@@ -1,6 +1,6 @@
 // Shared types for AirPlay / Apple TV / HomePod devices attached to a station.
-import type { AirPlayProtocol } from "../../../../client/core-ts/src/rig-form.ts";
-export { AIRPLAY_PROTOCOLS, type AirPlayProtocol } from "../../../../client/core-ts/src/rig-form.ts";
+import type { AirPlayProtocol } from "../../../../shared/rig-form.ts";
+export { AIRPLAY_PROTOCOLS, type AirPlayProtocol } from "../../../../shared/rig-form.ts";
 
 export type AirPlayPairingRequirement = "mandatory" | "optional" | "notNeeded" | "unsupported" | "disabled";
 

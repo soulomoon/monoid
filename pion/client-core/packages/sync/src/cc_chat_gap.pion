@@ -1,0 +1,468 @@
+// An opened chat's window that follows its end with a gap in it (an entry missed, a later one held: a stream's
+// handover, a range read that failed), mended by itself, 1:1 with `client/core-ts/src/station/topics.ts` `#thread`
+// (`end` false while what is held runs past the gap) and `newer`: the entries after what it shows read
+// (`[shown + 1 .. shown + CHAT_PAGE]`, `schedule_chat_open_range`), again after a backoff where that fails
+// (`schedule_chat_open_retry`) and as the station's stream opens again; a station that answers without any of them
+// is not asked the same again till the window or the chat's latest moves (`ChatOpenSlot.gap_tried`). And the catch-up
+// read after what is held (`schedule_chat_open_after`), asked again till it had the chat's latest.
+
+import "base_codec"
+import "present"
+import "sql"
+import "store"
+
+/// Whether `(st, th)`'s window follows the chat's end with a gap in it.
+fn ClientCore::chat_page_gapped(self : ClientCore, st : String, th : Int) -> Bool {
+  match self.chat_pages.get(chat_page_key(st, th)) {
+    Some(p) => p.last.is_none() && p.has_gap
+    None => false
+  }
+}
+
+/// After a non-jump open range `[from..to]` writes entries to SQLite, widen an already-open
+/// page's `first` backward across any newly contiguous held prefix `[new_first..cur_first]`
+/// (for example an unread jump that opened on `[n]` while `[from..n-1]` was still in flight);
+/// otherwise keep the incremental tail-only refresh.
+fn ClientCore::chat_page_range_applied(self : ClientCore, st : String, th : Int, from : Int, to : Int) -> Unit {
+  match self.chat_pages.get(chat_page_key(st, th)) {
+    Some(p) => {
+      let mut widened = false
+      match p.first {
+        Some(cur_first) if cur_first > from && cur_first <= to => {
+          let held = self.entry_window_numbers(st, th, from, cur_first, false)
+          if held.length() > 0 && held[held.length() - 1] == cur_first {
+            let mut idx = held.length() - 1
+            while idx > 0 && held[idx - 1] == held[idx] - 1 {
+              idx -= 1
+            }
+            if held[idx] < cur_first {
+              p.first = Some(held[idx])
+              p.entries = None
+              p.tail_changed = false
+              widened = true
+            }
+          }
+        }
+        _ => ()
+      }
+      if !widened {
+        match p.entries {
+          Some(raw) if raw.length() > 0 => p.tail_changed = true
+          _ => p.entries = None
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+/// After the `chat` topic read `page` (its `has_gap` as it now is): its gap asked for where the chat is open, its
+/// station up and nothing for it already on its way or waiting out a backoff.
+fn ClientCore::chat_gap_mend(self : ClientCore, st : String, th : Int, page : ChatPage, online : Bool) -> Unit {
+  if !online || !page.has_gap || page.last.is_some() || self.station_down(st) || !self.has_live_chat_sync(st) {
+    return
+  }
+  let slot = match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+    Some(s) if s.opened && !s.capped_offline => s
+    _ => return
+  }
+  if slot.retry_fiber.is_some() || slot.range_in_flight.is_some() {
+    return
+  }
+  let latest = self.chat_latest(st, th)
+  let from = page.shown_last() + 1
+  if from > latest {
+    return
+  }
+  let to = if latest - from >= CHAT_PAGE { from + CHAT_PAGE - 1 } else { latest }
+  if slot.gap_tried == Some((from, to, latest, self.station_stream_no(st))) {
+    return
+  }
+  self.schedule_chat_open_range(st, th, from, to, page.weighted, None, None, false)
+}
+
+/// A silent backfill (`start_silent_older_backfill`) wrote `body`'s entries: where any of them is at or past the
+/// window's first (in it, its gap, after its end), it is read on from what it shows and said (`chat_window`); history
+/// all before its first stays silent.
+fn ClientCore::backfill_reached_window(self : ClientCore, st : String, th : Int, body : base_codec::Json) -> Unit {
+  let p = match self.chat_pages.get(chat_page_key(st, th)) {
+    Some(p) => p
+    None => return
+  }
+  let mut top = 0
+  for e in present::hw_arr(body, "entries") {
+    match base_codec::json_get(e, "n") {
+      Some(base_codec::Json::Num(n, _)) => if n.to_int() > top { top = n.to_int() }
+      _ => ()
+    }
+  }
+  if top < p.first.unwrap_or(1) {
+    return
+  }
+  match p.entries {
+    Some(raw) if raw.length() > 0 && top > p.shown_last() => p.tail_changed = true
+    _ => p.entries = None
+  }
+  self.outbox.tell(CoreEvent::OverlayApplied(st, "thread:" + th.to_string(), "chat_window"))
+}
+
+/// The furthest entry of `th` its view `j0` says it has, of what is already in hand (no read, nothing made): its
+/// summary's last (`thread.last`, `thread.lastMessage.seq`), each of its `asks`, its `stateAsk`, and its chat's `row`
+/// (its last message, the card or need it waits on). A row of another thread (a chat moved) says nothing of this one;
+/// the view's own fields still do.
+fn chat_view_frontier(th : Int, j0 : base_codec::Json, row : Option[base_codec::Json]) -> Int {
+  let mut top = 0
+  match row {
+    Some(r) => {
+      let own = match present::cj_num(r, "thread") {
+        Some(t) => t.to_int() == th
+        None => true
+      }
+      if own {
+        top = cvf_max(top, cvf_seq(base_codec::json_get(r, "last"), "seq"))
+        top = cvf_max(top, cvf_seq(base_codec::json_get(r, "card"), "seq"))
+        top = cvf_max(top, cvf_seq(base_codec::json_get(r, "decision"), "seq"))
+        top = cvf_max(top, cvf_seq(base_codec::json_get(r, "need"), "seq"))
+      }
+    }
+    None => ()
+  }
+  let thread = base_codec::json_get(j0, "thread")
+  top = cvf_max(top, cvf_seq(thread, "last"))
+  match thread {
+    Some(t) => top = cvf_max(top, cvf_seq(base_codec::json_get(t, "lastMessage"), "seq"))
+    None => ()
+  }
+  match base_codec::json_get(j0, "asks") {
+    Some(base_codec::Json::Arr(xs)) => {
+      for a in xs { top = cvf_max(top, cvf_seq(Some(a), "seq")) }
+    }
+    _ => ()
+  }
+  cvf_max(top, cvf_seq(Some(j0), "stateAsk"))
+}
+
+/// A positive whole number at `v[k]`; 0 where none.
+fn cvf_seq(v : Option[base_codec::Json], k : String) -> Int {
+  match v {
+    Some(o) => match present::cj_num(o, k) {
+      Some(n) if n > 0.0 => n.to_int()
+      _ => 0
+    }
+    None => 0
+  }
+}
+
+fn cvf_max(a : Int, b : Int) -> Int { if b > a { b } else { a } }
+
+/// After the `chat` topic read `page` at its end (no gap): where its view names an entry past what it shows
+/// (`known_end`, `chat_view_frontier`) the tail it misses is mended: what is held past it shown (read again once for
+/// what is held), else read after what is held up to it (`schedule_chat_open_after`), not asked again where the station
+/// answered that same ask without it (`gap_tried`). Where it shows that far it costs nothing more: no read, no statement;
+/// short of it, one look a known end, window's end and stream (`mend_seen`), not one each time it is shown.
+fn ClientCore::chat_tail_mend(self : ClientCore, st : String, th : Int, page : ChatPage, known_end : Int, online : Bool) -> Unit {
+  page.known_end = known_end
+  if known_end <= page.shown_last() || page.last.is_some() || page.has_gap {
+    return
+  }
+  if !online || self.station_down(st) || !self.has_live_chat_sync(st) {
+    return
+  }
+  match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+    Some(s) if s.opened && !s.capped_offline && s.after_in_flight.is_none() && s.range_in_flight.is_none() && s.retry_fiber.is_none() => {
+      let seen = (known_end, page.shown_last(), self.station_stream_no(st))
+      if page.mend_seen == seen {
+        return
+      }
+      page.mend_seen = seen
+      let held_max = self.held_entry_max_n(st, th)
+      if held_max > page.shown_last() {
+        match page.entries {
+          Some(raw) if raw.length() > 0 => page.tail_changed = true
+          _ => page.entries = None
+        }
+        self.outbox.tell(CoreEvent::OverlayApplied(st, "thread:" + th.to_string(), "chat_window"))
+        return
+      }
+      if held_max >= known_end {
+        return
+      }
+      let latest = self.chat_latest(st, th)
+      let target = if latest > known_end { latest } else { known_end }
+      if s.gap_tried == Some((held_max + 1, target, target, self.station_stream_no(st))) {
+        return
+      }
+      self.schedule_chat_open_after(st, th, held_max, min_target=known_end)
+    }
+    _ => ()
+  }
+}
+
+/// `< 1` page behind catch-up read (`GET /threads/<th>/entries?after=<span_max>&limit=50`, `visited-chat-open.test.ts` `[2]`).
+/// `min_target`: the furthest entry it is known to have though its summary says less (`chat_tail_mend`), wanted too;
+/// `probe`: asked whatever the summary says, till the station answers (`pending_after_probe`). Both kept on the slot
+/// till had, so a read asked again after a failure asks for as much.
+fn ClientCore::schedule_chat_open_after(self : ClientCore, st : String, th : Int, after_seq : Int, min_target : Int = 0, probe : Bool = false) -> Unit {
+  let slot = self.chat_open_slot_for(st, th)
+  if min_target > slot.pending_after_target { slot.pending_after_target = min_target }
+  if probe { slot.pending_after_probe = true }
+  match slot.after_in_flight {
+    Some((a_seq, _)) if a_seq == after_seq => return
+    _ => ()
+  }
+  let my_slot_id = slot.slot_id
+  let my_req = self.alloc_chat_open_req_gen()
+  slot.after_in_flight = Some((after_seq, my_req))
+  let req_stream = self.station_stream_no(st)
+  // (wanted till it is had, whatever becomes of this read: let go of as the stream opens again, asked again)
+  slot.pending_after = true
+  let acct = self.account_epoch
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let gen = self.auth.workspace_auth_gen(ws)
+  let path = entries_path(th, TRead::After(after_seq))
+  let mine = fn() -> Option[ChatOpenSlot] {
+    if self.account_epoch != acct {
+      return None
+    }
+    match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+      Some(s) if s.slot_id == my_slot_id => match s.after_in_flight {
+        Some((_, rg)) if rg == my_req => Some(s)
+        _ => None
+      }
+      _ => None
+    }
+  }
+  let cut = self.revision_cut(st)
+  let sent = self.station_get_k(st, path, "chat-open-after", fn(got : StationGot) -> Unit {
+    let cur = match mine() {
+      Some(s) => s
+      None => return
+    }
+    cur.after_in_flight = None
+    cur.after_cancel = None
+    if self.auth.workspace_auth_gen(ws) != gen || !self.station_read_open(st) {
+      if self.station_read_open(st) && !self.station_down(st) {
+        self.schedule_chat_open_retry(st, th, my_slot_id)
+      }
+      return
+    }
+    match got {
+      StationGot::Answered(sc, body) if sc >= 200 && sc < 300 => {
+        if self.station_events(st) is Some(ev) && ev.revisions.stale(th, cut) {
+          self.schedule_chat_open_after(st, th, after_seq, min_target~, probe~)
+          return
+        }
+        let came = present::hw_arr(body, "entries").length()
+        let ok = match self.station_events(st) {
+          Some(ev) => match ev.apply_thread_entries(th, body, quiet=true, cut=cut) {
+            sql::SqlResult::Ok(_) => true
+            sql::SqlResult::Err(_) => false
+          }
+          None => false
+        }
+        if !ok {
+          cur.pending_after = true
+          if !self.station_down(st) {
+            self.schedule_chat_open_retry(st, th, my_slot_id)
+          }
+        }
+        if ok {
+          match base_codec::json_get(body, "last") {
+            Some(base_codec::Json::Num(n, _)) => store::history_raise_last(self.db, st, th, n.to_int())
+            _ => ()
+          }
+          // (had all of it: caught up; a part: the rest asked now; none: not asked again till the stream opens again or
+          // the chat goes further, `gap_tried`)
+          // (the station's own word had: its latest as it says it, `history_raise_last`)
+          cur.pending_after_probe = false
+          let held_after = self.held_entry_max_n(st, th)
+          let latest = self.chat_latest(st, th)
+          let wanted = if min_target > cur.pending_after_target { min_target } else { cur.pending_after_target }
+          let target = if latest > wanted { latest } else { wanted }
+          if held_after >= target {
+            cur.pending_after = false
+            cur.pending_after_target = 0
+            cur.gap_tried = None
+            self.history_caught_up(st, th, false)
+          } else if held_after > after_seq {
+            cur.pending_after = true
+          } else {
+            cur.pending_after = true
+            if req_stream == self.station_stream_no(st) {
+              cur.gap_tried = Some((after_seq + 1, target, target, req_stream))
+            }
+          }
+          if came > 0 {
+            match self.chat_pages.get(chat_page_key(st, th)) {
+              Some(p) => if p.last.is_none() {
+                match p.entries {
+                  Some(raw) if raw.length() > 0 => p.tail_changed = true
+                  _ => p.entries = None
+                }
+              }
+              None => ()
+            }
+            self.refresh_open_chat_subs(st, th)
+          }
+        }
+      }
+      // (refused for good, a 4xx but a timeout's or a limit's: wanted no more till the stream opens again or it is asked)
+      _ if station_refused_for_good(got) => {
+        cur.pending_after = false
+        cur.pending_after_target = 0
+        cur.pending_after_probe = false
+      }
+      _ => {
+        // (not answered, or refused for now: asked again after its backoff, and as the stream opens again)
+        cur.pending_after = true
+        if !self.station_down(st) {
+          self.schedule_chat_open_retry(st, th, my_slot_id)
+        }
+      }
+    }
+  }, on_drop=fn() -> Unit {
+    match mine() {
+      Some(cur) => {
+        cur.after_in_flight = None
+        cur.after_cancel = None
+        cur.pending_after = true
+        if !self.station_down(st) && self.station_read_open(st) {
+          self.schedule_chat_open_retry(st, th, my_slot_id)
+        }
+      }
+      None => ()
+    }
+  }, may=fn() -> Bool { mine().is_some() }, bounded=true, on_request=Some(fn(h : RequestHandle) -> Unit {
+    match mine() {
+      Some(cur) if !h.is_over() => cur.after_cancel = Some(fn() -> Unit { h.cancel() })
+      _ => h.cancel()
+    }
+  }))
+  if !sent {
+    match slot.after_in_flight {
+      Some((_, rg)) if rg == my_req => {
+        slot.after_in_flight = None
+        slot.after_cancel = None
+        slot.pending_after = true
+        if !self.station_down(st) && self.station_read_open(st) {
+          self.schedule_chat_open_retry(st, th, my_slot_id)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// A stream of `st` connected again (`sync.ts` `#catchUpShown`): an opened chat whose window follows its end is asked
+/// what came after what is held, whatever its summary says (as old as the stream that went away): the tail missed while
+/// away read after it (`schedule_chat_open_after`, a page at a time till it has the chat's latest). One none of which is
+/// held is left to its station's reads of it (its resource confirmed, the history's first layer, its row's asks:
+/// `chat_tail_mend`), never read from its first entry on. A window moved back to an older place is read on as it is
+/// moved (`chat.newer`, `chat.latest`).
+/// Only one opened before the stream connected (`retry_open_chats_on_stream_open`), after what the stream's opening asked
+/// again (`chat_gaps_stream_opened`): one with a read of it on its way, waiting out its backoff, wanting a range or a
+/// read after what is held, or a gap, is read by that.
+fn ClientCore::chat_tail_catch_up(self : ClientCore, st : String, th : Int, slot_id : Int64) -> Unit {
+  let slot = match self.chat_open_sync.slots.get(cos_slot_key(st, th)) {
+    Some(s) if s.slot_id == slot_id && s.opened && !s.capped_offline => s
+    _ => return
+  }
+  if slot.cold_req != 0L || slot.retry_fiber.is_some() || slot.range_in_flight.is_some() || slot.after_in_flight.is_some() {
+    return
+  }
+  if slot.pending_range.is_some() || slot.pending_after || self.chat_page_gapped(st, th) {
+    return
+  }
+  if !self.has_live_chat_sync(st) || self.station_down(st) {
+    return
+  }
+  match self.chat_pages.get(chat_page_key(st, th)) {
+    Some(p) if p.last.is_some() => return
+    _ => ()
+  }
+  let held_max = self.held_entry_max_n(st, th)
+  if held_max > 0 {
+    self.schedule_chat_open_after(st, th, held_max, probe=true)
+  }
+}
+
+/// An opened chat's read after what is held wanted (`pending_after`), nothing of it on its way or waiting out its
+/// backoff: asked again up to the furthest it was asked for or the chat's latest (`pending_after_target`), and once
+/// whatever its summary says where the station's own word is wanted (`pending_after_probe`: a stream that came back, an
+/// F2a read that fell short: the summary as old as what failed); let go of once had, and not asked again where the
+/// station answered the same without it (`gap_tried`). One none of which is held, asked for nothing past its latest,
+/// is its first read's (never read from its first entry on).
+fn ClientCore::chat_after_again(self : ClientCore, st : String, th : Int, slot : ChatOpenSlot) -> Unit {
+  if !slot.pending_after || slot.after_in_flight.is_some() || slot.retry_fiber.is_some() {
+    return
+  }
+  let held_max = self.held_entry_max_n(st, th)
+  let latest = self.chat_latest(st, th)
+  let target = if slot.pending_after_target > latest { slot.pending_after_target } else { latest }
+  if (held_max <= 0 && slot.pending_after_target <= 0) || (!slot.pending_after_probe && held_max >= target) {
+    slot.pending_after = false
+    slot.pending_after_target = 0
+    slot.pending_after_probe = false
+    return
+  }
+  if !slot.pending_after_probe && slot.gap_tried == Some((held_max + 1, target, target, self.station_stream_no(st))) {
+    return
+  }
+  self.schedule_chat_open_after(st, th, held_max, min_target=slot.pending_after_target, probe=slot.pending_after_probe)
+}
+
+/// Whether a station answered a read with a refusal asking it again would not change (a 4xx but 408 and 429): not
+/// asked again after a backoff, only as the stream opens again or a person asks.
+fn station_refused_for_good(got : StationGot) -> Bool {
+  match got {
+    StationGot::Answered(sc, _) => sc >= 400 && sc < 500 && sc != 408 && sc != 429
+    _ => false
+  }
+}
+
+/// The number of `st`'s latest stream (`StationEvents::stream_no`, a seamless handover too); 0 where none.
+fn ClientCore::station_stream_no(self : ClientCore, st : String) -> Int {
+  match self.station_events(st) {
+    Some(ev) => ev.stream_no()
+    None => 0
+  }
+}
+
+/// A stream of `st` opened, a seamless handover too (`live-rates-opened`), once a stream: each open chat's reads of the
+/// stream before let go of and what it misses asked again on this one (its range, its catch-up read, its gap); what
+/// the stream before answered without forgotten. Nothing else of a connect is done again here (no read said again).
+/// `connected`: from the stream's connect (`retry_open_chats_on_stream_open`), done whatever was done on its number.
+fn ClientCore::chat_gaps_stream_opened(self : ClientCore, st : String, connected : Bool = false) -> Unit {
+  let no = self.station_stream_no(st)
+  let pref = st + "\u{01}"
+  let ks = self.chat_open_sync.slots.keys()
+  for i in 0..<ks.length() {
+    if !ks[i].starts_with(pref) {
+      continue
+    }
+    match self.chat_open_sync.slots.get(ks[i]) {
+      Some(slot) => {
+        if slot.gap_stream == no && !connected {
+          continue
+        }
+        let had = slot.gap_tried.is_some() || slot.range_in_flight.is_some()
+        slot.gap_stream = no
+        slot.gap_tried = None
+        if slot.opened && !slot.capped_offline {
+          if self.chat_page_gapped(st, slot.thread) || slot.pending_range.is_some() || slot.pending_after || slot.range_in_flight.is_some() || slot.after_in_flight.is_some() {
+            slot.drop_range()
+            slot.drop_after()
+            self.refresh_open_chat_subs(st, slot.thread)
+          }
+        } else if !slot.opened {
+          // (not open yet: its range of the stream before, or answered without on it, asked again on this one)
+          slot.drop_range()
+          if slot.cold_req == 0L && had {
+            self.refresh_open_chat_subs(st, slot.thread)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+}

@@ -3,23 +3,22 @@
 
 Verifies on Linux/macOS (with zero MoonBit, zero Gradle, and zero DEX/R8/APK packing)
 that the pure-Pion Android app's Java layer compiles cleanly against `pion/app`'s pinned
-`AFK-surf/invar` checkout and `pion/app/android/apk.lock`, in `STILLFAIL_CORE=ts`
-(Hermes), `STILLFAIL_CORE=pion` (zero-Hermes) and `STILLFAIL_CORE=dual` (both cores, the Android release) modes:
+`AFK-surf/invar` checkout and `pion/app/android/apk.lock`, on the Pion core alone (`STILLFAIL_CORE=pion`), and that
+nothing of Hermes's Java (`com.facebook.*`, `NativeLoader`, fbjni) is staged into it:
 
 1. Resolves the pinned `invar` checkout from `pion/app/pion.lock` in `PION_CACHE_DIR`
    (falling back to `$PIONC fetch pion/app`).
 2. Runs `pion/app/scripts/android-pion.sh` with `ANDROID_PION_STAGE_ONLY=1` so the PR
    gate executes the exact same single-source Java, `Delta.java` parity, `CoreHost.java`
-   pion stripping, `proguard-rules.pro`, `AndroidManifest.xml`, `apk.json`, and `apk.lock`
+   natives, `proguard-rules.pro`, `AndroidManifest.xml`, `apk.json`, and `apk.lock`
    staging logic as production Android APK builds.
 3. Fetches and SHA-256-verifies every `jar`/`aar` dependency from the staged `apk.lock`
    into a pruned content-addressed cache (`classes.jar`, `libs/*.jar`, `AndroidManifest.xml`,
    and `res/` only — omitting `jni/*.so` so the CI cache stays ~15-20 MB).
 4. Fills manifest placeholders, validates AAR manifests against `apk.json["merged"]`,
    runs `aapt2 compile` + `aapt2 link --java` (default `beta` variant, exercising
-   `app/src/beta/res`), and runs `javac -source 17 -target 17` for `ts` and `pion`; `dual` stages the very Java,
-   rules, manifest and dependencies `ts` does (the app's Hermes side kept whole beside the Pion core), which is held
-   to `ts`'s staging byte for byte instead of compiled again.
+   `app/src/beta/res`), and runs `javac -source 17 -target 17` over the staged Java.
+5. Refuses any staged Java source, R8 rule or `apk.lock` line naming Hermes's Java (`check_zero_facebook`).
 """
 from __future__ import annotations
 
@@ -50,6 +49,18 @@ HTTP_RETRIES = 3
 
 class GateError(RuntimeError):
     """Fail-closed gate error with a clear user-facing diagnostic."""
+
+
+def find_javac() -> Path:
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        cand = Path(java_home) / "bin/javac"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("javac")
+    if found:
+        return Path(found)
+    raise GateError("javac not found (set JAVA_HOME or install JDK 17+)")
 
 
 def artifact_path(coord: str, ext: str) -> str:
@@ -376,19 +387,7 @@ def find_sdk_tools(sdk_override: Path | None, compile_sdk: str) -> tuple[Path, P
     bts.sort(key=lambda item: item[0])
     aapt2_bin = bts[-1][1]
 
-    javac_bin: Path | None = None
-    java_home = os.environ.get("JAVA_HOME")
-    if java_home:
-        cand = Path(java_home) / "bin/javac"
-        if cand.is_file() and os.access(cand, os.X_OK):
-            javac_bin = cand
-    if javac_bin is None:
-        found = shutil.which("javac")
-        if found:
-            javac_bin = Path(found)
-    if javac_bin is None:
-        raise GateError("javac not found (set JAVA_HOME or install JDK 17+)")
-    return android_jar, aapt2_bin, javac_bin
+    return android_jar, aapt2_bin, find_javac()
 
 
 def finalize_manifest(
@@ -533,7 +532,7 @@ def stage_via_android_pion(
     app_dir: Path,
     invar_dir: Path,
     out_dir: Path,
-    core_mode: str,
+    stillfail_core: str,
     variant: str,
 ) -> dict:
     """Run `android-pion.sh` in `ANDROID_PION_STAGE_ONLY=1` mode and return its staged `apk.json`."""
@@ -542,36 +541,43 @@ def stage_via_android_pion(
     env["ANDROID_PION_APP_DIR"] = str(app_dir)
     env["ANDROID_PION_INVAR"] = str(invar_dir)
     env["ANDROID_PION_OUT"] = str(out_dir)
-    env["STILLFAIL_CORE"] = core_mode
+    env["STILLFAIL_CORE"] = stillfail_core
     env["VARIANT"] = variant
-    run_checked(["bash", str(stage_script)], f"android-pion.sh stage (STILLFAIL_CORE={core_mode})", env=env)
+    run_checked(["bash", str(stage_script)], f"android-pion.sh stage (STILLFAIL_CORE={stillfail_core})", env=env)
     apk_json = out_dir / "apk.json"
     if not apk_json.is_file():
         raise GateError(f"android-pion.sh did not write {apk_json}")
     return json.loads(apk_json.read_text(encoding="utf-8"))
 
 
-def check_dual_like_ts(ts_dir: Path, ts_cfg: dict, dual_dir: Path, dual_cfg: dict) -> None:
-    """`STILLFAIL_CORE=dual` stages what `ts` does (Java, R8 rules, manifest, apk.json but its note, apk.lock)."""
-    strip = lambda c: {k: v for k, v in c.items() if k != "//"}
-    if strip(ts_cfg) != strip(dual_cfg):
-        raise GateError("STILLFAIL_CORE=dual's staged apk.json is not ts's")
-    for name in ("proguard-rules.pro", "AndroidManifest.xml"):
-        if (ts_dir / name).read_bytes() != (dual_dir / name).read_bytes():
-            raise GateError(f"STILLFAIL_CORE=dual's staged {name} is not ts's")
-    ts_lock = (ts_dir / ts_cfg["lock"]).resolve()
-    dual_lock = (dual_dir / dual_cfg["lock"]).resolve()
-    if ts_lock.read_bytes() != dual_lock.read_bytes():
-        raise GateError("STILLFAIL_CORE=dual's apk.lock is not ts's")
-    for jdir in ts_cfg.get("java") or ():
-        a, b = (ts_dir / jdir).resolve(), (dual_dir / jdir).resolve()
-        fa = sorted(p.relative_to(a) for p in a.rglob("*.java"))
-        fb = sorted(p.relative_to(b) for p in b.rglob("*.java"))
-        if fa != fb:
-            raise GateError(f"STILLFAIL_CORE=dual stages other Java files than ts in {jdir}")
-        for rel in fa:
-            if (a / rel).read_bytes() != (b / rel).read_bytes():
-                raise GateError(f"STILLFAIL_CORE=dual's staged {jdir}/{rel} is not ts's")
+# What Hermes's Java is named by: its packages, its loader and fbjni.
+FACEBOOK_JAVA = re.compile(r"com\.facebook\.|\bNativeLoader\b|loadLibrary\(\s*\"fbjni\"\s*\)")
+
+
+def check_zero_facebook(stage_dir: Path, cfg: dict) -> None:
+    """The staged app names nothing of Hermes's Java: no dependency, locked artifact, R8 rule or Java source."""
+    bad: list[str] = []
+    for dep in cfg.get("deps") or ():
+        if str(dep).startswith("com.facebook."):
+            bad.append(f"apk.json deps: {dep}")
+    lock = (stage_dir / cfg["lock"]).resolve()
+    for n, line in enumerate(lock.read_text(encoding="utf-8").splitlines(), 1):
+        if line.strip().startswith("com.facebook."):
+            bad.append(f"{lock.name}:{n}: {line.strip()}")
+    rules = stage_dir / "proguard-rules.pro"
+    if rules.is_file():
+        for n, line in enumerate(rules.read_text(encoding="utf-8").splitlines(), 1):
+            if not line.lstrip().startswith("#") and FACEBOOK_JAVA.search(line):
+                bad.append(f"proguard-rules.pro:{n}: {line.strip()}")
+    for jdir in cfg.get("java") or ():
+        root = (stage_dir / jdir).resolve()
+        for src in sorted(root.rglob("*.java")):
+            for n, line in enumerate(src.read_text(encoding="utf-8").splitlines(), 1):
+                code = line.split("//", 1)[0]
+                if FACEBOOK_JAVA.search(code):
+                    bad.append(f"{src.relative_to(root)}:{n}: {line.strip()}")
+    if bad:
+        raise GateError("the staged app carries Hermes's Java:\n  " + "\n  ".join(bad))
 
 
 def run_gate(args: argparse.Namespace) -> None:
@@ -584,10 +590,10 @@ def run_gate(args: argparse.Namespace) -> None:
     invar_dir = resolve_invar_dir(app_dir, Path(args.invar_dir) if args.invar_dir else None)
     cache_dir = Path(args.cache_dir).expanduser().resolve()
     repos = tuple(args.repo_url) if args.repo_url else DEFAULT_REPOS
-    modes = {"all": ["ts", "pion", "dual"], "both": ["ts", "pion"]}.get(args.core, [args.core])
+    modes = ["pion"]
 
     work_ctx = tempfile.TemporaryDirectory(prefix="android-java-gate-") if not args.work_dir else None
-    work = Path(args.work_dir).resolve() if args.work_dir else Path(work_ctx.name)
+    work = Path(args.work_dir if args.work_dir else work_ctx.name).resolve()
     try:
         work.mkdir(parents=True, exist_ok=True)
         # Stage all requested core modes through the single-source `android-pion.sh`.
@@ -599,10 +605,10 @@ def run_gate(args: argparse.Namespace) -> None:
             lock_path = (stage_dir / cfg["lock"]).resolve()
             staged[mode] = (stage_dir, cfg, read_lock(lock_path))
         t_stage = time.monotonic() - t_stage0
-        if "dual" in staged and "ts" in staged:
-            check_dual_like_ts(staged["ts"][0], staged["ts"][1], staged["dual"][0], staged["dual"][1])
+        for mode in modes:
+            check_zero_facebook(staged[mode][0], staged[mode][1])
 
-        # Primary config (ts when running both, else the requested mode) supplies compileSdk/variants/res.
+        # Primary config supplies compileSdk/variants/res.
         primary_mode = modes[0]
         primary_dir, primary_cfg, primary_lock_deps = staged[primary_mode]
         variants = primary_cfg.get("variants") or {}
@@ -719,10 +725,6 @@ def run_gate(args: argparse.Namespace) -> None:
         mode_times: list[str] = []
         total_srcs = 0
         for mode in modes:
-            if mode == "dual" and "ts" in staged:
-                # (held to ts's staging above: the same sources compile the same)
-                mode_times.append("dual:=ts")
-                continue
             t_m0 = time.monotonic()
             stage_dir, cfg, lock_deps = staged[mode]
             mode_resolved = [dep_map[(c, e)] for c, e, _s in lock_deps if e and e != "none"]
@@ -783,7 +785,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--work-dir", default=None, help="Optional scratch directory (default: temp dir)")
     ap.add_argument("--sdk-dir", default=None, help="Android SDK root (default: ANDROID_HOME)")
-    ap.add_argument("--core", choices=("all", "both", "ts", "pion", "dual"), default="all")
+    ap.add_argument("--core", choices=("pion",), default="pion", help="the core staged: the Pion core's alone")
     ap.add_argument("--variant", default="beta")
     ap.add_argument("--offline", action="store_true", help="Fail instead of downloading missing deps")
     ap.add_argument("--prune-cache", action="store_true", help="Remove cache entries not in current apk.lock")

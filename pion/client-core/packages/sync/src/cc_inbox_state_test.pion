@@ -1,0 +1,125 @@
+// Pion ClientCore tests for `inbox.dismiss`, `inbox.snooze`, carry to `/inbox-state`, and 404 local fallback.
+import "effect"
+
+test "inbox.dismiss and inbox.snooze: kept at once, carried to /inbox-state, and 404 silently stays local" {
+  let rt = effect::Runtime::new()
+  let st = CarryStation::new()
+  let core = bp_core(rt, st)
+  // Invalid params refused
+  bp_must(bp_call(core, 1, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"\"}").contains("invalid_params"), "empty key refused")
+  bp_must(bp_call(core, 2, "inbox.snooze", "{\"workspace\":\"other-ws\",\"key\":\"k1\",\"until\":5000}").contains("invalid_params"), "unowned ws refused")
+
+  // Dismiss succeeds at once and carries GET -> PUT /inbox-state
+  let r1 = bp_call(core, 3, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"connect:w1/st1:c1@abc\"}")
+  bp_must(r1.contains("\"ok\":true"), "dismiss ok: " + r1)
+  let _ = rt.run_ready()
+  bp_must(st.seen == ["GET /inbox-state"], "reads /inbox-state first: " + st.seen.join(" | "))
+  st.answer("GET /inbox-state", 200, "{\"state\":null}")
+  let _ = rt.run_ready()
+  bp_must(st.seen.length() == 2 && st.seen[1] == "PUT /inbox-state" && st.body_of("PUT /inbox-state").contains("connect:w1/st1:c1@abc"), "carries dismissed key: " + st.body_of("PUT /inbox-state"))
+  st.answer("PUT /inbox-state", 200, st.body_of("PUT /inbox-state"))
+  let _ = rt.run_ready()
+
+  // Snooze and unsnooze
+  let r2 = bp_call(core, 4, "inbox.snooze", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"chat:w1/st1/s1\",\"until\":9999999999999,\"wakeSeq\":3}")
+  bp_must(r2.contains("\"ok\":true"), "snooze ok: " + r2)
+  let shown = core.inbox_state_shown(OPS_WS)
+  bp_must(shown.snoozed.contains("chat:w1/st1/s1"), "snoozed entry kept locally")
+
+  // Unsnooze with until=0
+  let r3 = bp_call(core, 5, "inbox.snooze", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"chat:w1/st1/s1\",\"until\":0}")
+  bp_must(r3.contains("\"ok\":true"), "unsnooze ok: " + r3)
+  let after = core.inbox_state_shown(OPS_WS)
+  match after.snoozed.get("chat:w1/st1/s1") {
+    Some(entry) => bp_must(entry.until == 0L, "unsnooze sets until=0")
+    None => bp_must(false, "unsnooze tombstone missing")
+  }
+}
+
+test "inboxState 404 on older station silently degrades to local-only without staying owed" {
+  let rt = effect::Runtime::new()
+  let st = CarryStation::new()
+  let core = bp_core(rt, st)
+  let _ = bp_call(core, 1, "inbox.dismiss", "{\"workspace\":\"" + OPS_WS + "\",\"key\":\"trouble:w1/st1@100\"}")
+  let _ = rt.run_ready()
+  st.answer("GET /inbox-state", 404, "{\"error\":\"no route GET /inbox-state\"}")
+  let _ = rt.run_ready()
+  bp_must(!core.inbox_owed_to(OPS_WS + "/st1"), "404 marks station met and not owed")
+  bp_must(core.inbox_state_shown(OPS_WS).dismissed.contains("trouble:w1/st1@100"), "local dismissal preserved")
+}
+
+test "own_workspace_marks projects only the items answered in place iff prefs.experimental.inbox is true, and wakes expired snooze on set_output_in_view" {
+  let rt = effect::Runtime::new()
+  let (core, _) = pcs_open(rt, 1)
+  // Seed workspace doc (offline station), overview doc (triggers real SQLite `station_part.alerts`), an account
+  // invitation in `me` and a new device's pairing prompt: only the pairing is answered in place.
+  let _ = core.db.run(sql_workspace_put(), params=[base_codec::json_str(CH_WS), base_codec::json_str("{\"id\":\"" + CH_WS + "\",\"name\":\"Home\",\"stations\":[{\"id\":\"st1\",\"name\":\"Willow\",\"online\":false}]}"), base_codec::json_int64(1000L)])
+  let _ = store::put_account_doc(core.db, "me", "{\"user\":{\"sub\":\"s1\",\"email\":\"lin@example.com\",\"name\":\"Lin\",\"picture\":\"\"},\"workspaces\":[{\"id\":\"" + CH_WS + "\",\"name\":\"Home\",\"stations\":[{\"id\":\"st1\",\"name\":\"Willow\",\"online\":false}]}],\"invitations\":[{\"id\":\"inv-42\",\"workspace\":\"w-other\",\"name\":\"Design Team\",\"inviter\":\"kai@example.com\",\"created_at\":1700000000}]}")
+  let _ = store::upsert_station_doc(core.db, CH_WS + "/st1", "overview", "{\"connects\":[{\"id\":\"c1\",\"name\":\"Slack\",\"kind\":\"slack\",\"enabled\":true,\"connection\":{\"state\":\"error\",\"error\":\"invalid_auth\"}}],\"profiles\":[{\"id\":\"p1\",\"name\":\"Work\",\"runtime\":\"claude\",\"check\":{\"state\":\"login\",\"at\":1000}}]}")
+  core.lock_pairing_prompts.push(views::LockPairingPromptInput::{
+    device: "dev-1", name: "", email: "", kind: "app", label: "", code: "123456", device_text: "MacBook Pro", device_code: None,
+    build: None, will_sign: None, own_request: None, handover_vaults: [], role_text: None, workspaces: [], created_at: 1700000000L,
+    until: 9999999999999L, until_text: "",
+  })
+
+  // 1. Default prefs (experimental.inbox absent/false): zero system items projected.
+  let off_res = match core.own_workspace_marks(summary=false) { Ok(j) => base_codec::json_stringify(j); Err(e) => e }
+  bp_must(!off_res.contains("\"source\":\"lock_pair\"") && !off_res.contains("\"source\":\"connect\""), "inbox=OFF must emit 0 system items: " + off_res)
+
+  // 2. Enable prefs.experimental.inbox = true via real prefs.set RPC: projects the pairing alone; what leads to another
+  // page (an invite, an account, a connect, a station down) is never an item.
+  let _ = bp_call(core, 9, "prefs.set", "{\"experimental\":{\"inbox\":true}}")
+  let on_res = match core.own_workspace_marks(summary=false) { Ok(j) => base_codec::json_stringify(j); Err(e) => e }
+  bp_must(on_res.contains("\"source\":\"lock_pair\"") && on_res.contains("MacBook Pro"), "inbox=ON projects the pairing: " + on_res)
+  for src in ["invite", "connect", "profile", "station_trouble", "billed"] {
+    bp_must(!on_res.contains("\"source\":\"" + src + "\""), "inbox=ON never projects " + src + ": " + on_res)
+  }
+  let pair_key = "lock_pair:" + CH_WS + ":dev-1"
+
+  // 3. Foreground wake: set_output_in_view(true) invokes inbox_check_moments without error.
+  let _ = bp_call(core, 10, "inbox.snooze", "{\"workspace\":\"" + CH_WS + "\",\"key\":\"" + pair_key + "\",\"until\":1}")
+  core.set_output_in_view(true)
+  let woke_res = match core.own_workspace_marks(summary=false) { Ok(j) => base_codec::json_stringify(j); Err(e) => e }
+  bp_must(woke_res.contains("\"source\":\"lock_pair\""), "expired snooze wakes cleanly on foreground: " + woke_res)
+
+  // 4. Notice persistence round-trip preserves stationName and target.
+  let n = views::NoticeItemInput::{
+    id: "n-sys-1",
+    kind: "billed",
+    station: CH_WS + "/st1",
+    workspace: CH_WS,
+    station_id: "st1",
+    session: "",
+    thread: None,
+    seq: None,
+    title: "Willow",
+    body: "Switched to pay-as-you-go",
+    tag: CH_WS + "/st1/billed:claude",
+    url: "/w/" + CH_WS + "/s/st1/profiles",
+    at: 5000L,
+    station_name: Some("Willow"),
+    target: Some(base_codec::json_obj([("route", base_codec::json_str("profile")), ("station", base_codec::json_str(CH_WS + "/st1"))])),
+  }
+  let rt_json = nc_item_to_json(n)
+  match nc_item_from_json(rt_json) {
+    Some(got) => {
+      bp_must(got.station_name == Some("Willow"), "stationName preserved across JSON round-trip")
+      bp_must(got.target.is_some(), "target preserved across JSON round-trip")
+    }
+    None => bp_must(false, "nc_item_from_json failed")
+  }
+
+  // 5. P0-1: summary=true deducts snoozed/dismissed items from actionCount/alert/wait and returns items=[] + snoozedCount.
+  let _ = bp_call(core, 11, "inbox.snooze", "{\"workspace\":\"" + CH_WS + "\",\"key\":\"" + pair_key + "\",\"until\":9999999999999}")
+  let sum_res = match core.own_workspace_marks(summary=true) { Ok(j) => base_codec::json_stringify(j); Err(e) => e }
+  bp_must(sum_res.contains("\"items\":[]"), "summary=true returns empty items: " + sum_res)
+  bp_must(sum_res.contains("\"snoozedCount\":1"), "summary=true reports snoozedCount=1: " + sum_res)
+  bp_must(!sum_res.contains("\"snoozedItems\""), "summary=true omits snoozedItems: " + sum_res)
+
+  // 6. A billed notice is kept as a notice (`notices`), never an item: it leads to the accounts page.
+  core.notice_billed(CH_WS + "/st1", base_codec::json_obj([("runtime", base_codec::json_str("claude")), ("profile", base_codec::json_str("Work")), ("stationName", base_codec::json_str("Willow"))]))
+  core.notices.hydrated.clear()
+  let billed_res = match core.own_workspace_marks(summary=false) { Ok(j) => base_codec::json_stringify(j); Err(e) => e }
+  bp_must(!billed_res.contains("\"source\":\"billed\""), "billed notice stays out of workspaceMarks: " + billed_res)
+  bp_must(core.notices_items(Some(CH_WS)).length() > 0, "billed notice still kept as a notice")
+}

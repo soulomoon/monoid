@@ -53,6 +53,9 @@ fn handle_reload_rig_grants(
   ws_opt : Option[String],
   rig_id : String,
   reply : Channel[Result[Unit, String]],
+  person_chains_dir : Option[String] = None,
+  event_subs : Option[Array[DeviceEventsQueue]] = None,
+  now_ms : Int64 = 0L,
 ) -> Unit {
   let keys = resolve_rig_keys(rigs, ws_opt, rig_id)
   if keys.length() == 0 {
@@ -65,7 +68,7 @@ fn handle_reload_rig_grants(
       Some(primary) => primary.rig_id == rig.rig_id
       None => true
     }
-    match reload_one_rig(cfg, store, rig, rig_tunnels, now_secs, is_primary_rig=is_primary_rig) {
+    match reload_one_rig(cfg, store, rig, rig_tunnels, now_secs, is_primary_rig=is_primary_rig, person_chains_dir=person_chains_dir, event_subs=event_subs, now_ms=now_ms) {
       Ok(_) => ()
       Err(e) => { let _ = reply.send(Err(e)); return }
     }
@@ -80,19 +83,33 @@ fn reload_one_rig(
   rig_tunnels : Map[Int64, ActiveRigTunnel],
   now_secs : Int64,
   is_primary_rig : Bool = true,
+  person_chains_dir : Option[String] = None,
+  event_subs : Option[Array[DeviceEventsQueue]] = None,
+  now_ms : Int64 = 0L,
 ) -> Result[Unit, String] {
   let rig_id = rig.rig_id
-  // Pass 1 (UNFILTERED): Import legacy `<db_dir>/rig/grants.json` (if present), load `rig_person_chains`,
-  // and scan ALL `rig_requests` rows regardless of workspace, rig_id, status, or exp to determine the
-  // final authoritative chain for `rig.person` BEFORE verifying a single grant.
+  let was_open = rig.open
+  let was_owner_retired = rig.owner_retired
+  let was_held = rig.held
+  let was_grant_keys = rig.verified_grants.keys()
+  let was_dev_keys = rig.devices.keys()
+  // Pass 1 (UNFILTERED): Import legacy `<db_dir>/rig/grants.json` (if present), import `<data>/mesh/person-chains.json`
+  // (synced via mesh/cloud), load `rig_person_chains`, and scan ALL `rig_requests` rows regardless of workspace,
+  // rig_id, status, or exp to determine the final authoritative chain for `rig.person` BEFORE verifying a single grant.
   let legacy_path = parent_dir_of(cfg.db_path) + "/rig/grants.json"
   match store.import_legacy_rig_grants_json(legacy_path, rig.person, rig.owner, now_secs) {
     Err(e) => { rig.held = true; cut_rig_tunnels_all(rig_tunnels, rig.workspace, rig_id); return Err(e) }
     Ok(_) => ()
   }
+  let mesh_chains_path = person_chains_dir.unwrap_or(parent_dir_of(cfg.db_path)) + "/mesh/person-chains.json"
+  match store.import_mesh_person_chains_json(mesh_chains_path, rig.person, rig.owner, now_secs) {
+    Err(e) => { rig.held = true; cut_rig_tunnels_all(rig_tunnels, rig.workspace, rig_id); return Err(e) }
+    Ok(_) => ()
+  }
+  let mut has_verified_chain = false
   let mut auth_keys : Array[String] = match store.load_verified_person_chain(rig.person, rig.owner) {
     Err(e) => { rig.held = true; cut_rig_tunnels_all(rig_tunnels, rig.workspace, rig_id); return Err("persisted personal lock chain failed verification: " + e) }
-    Ok(Some(vc)) => vc.keys
+    Ok(Some(vc)) => { has_verified_chain = true; vc.keys }
     Ok(None) => []
   }
   let all_chains = match store.load_all_rig_request_chains() {
@@ -104,8 +121,8 @@ fn reload_one_rig(
     let (row_id, cj) = pair
     match chain_matches_genesis(cj, rig.person) {
       Ok(true) => {
-        match store.advance_person_chain(rig.person, rig.owner, cj, now_secs) {
-          Ok(vc) => auth_keys = vc.keys
+        match store.advance_person_chain(rig.person, rig.owner, cj, now_secs, allow_losing=true) {
+          Ok(vc) => { has_verified_chain = true; auth_keys = vc.keys }
           Err(e) => { if verify_err.length() == 0 { verify_err = "stored chain verify failed for " + row_id + ": " + e } }
         }
       }
@@ -132,11 +149,12 @@ fn reload_one_rig(
   for did in rig.runtime_devices.keys() {
     match rig.runtime_devices.get(did) { Some(d) => rebuilt.devices.set(did, d); None => () }
   }
-  match apply_rig_grants_json_for_rig(store, legacy_path, rebuilt, auth_keys, now_secs) {
+  match apply_rig_grants_json_for_rig(store, legacy_path, rebuilt, auth_keys, now_secs, has_verified_chain=has_verified_chain) {
     Ok(_) => ()
     Err(e) => { rig.held = true; rig.rev = rig.rev + 1L; cut_rig_tunnels_all(rig_tunnels, rig.workspace, rig_id); return Err(e) }
   }
   for r in rows {
+    if auth_keys.length() == 0 && has_verified_chain { break }
     if r.rig != rig.rig_id { continue }
     if is_primary_rig && r.delivered != Some(true) { continue }
     let s_json = match r.signed {
@@ -185,6 +203,7 @@ fn reload_one_rig(
     }
   }
   rig.open = rebuilt.open
+  rig.owner_retired = has_verified_chain && auth_keys.length() == 0
   rig.settings_seq = rebuilt.settings_seq
   for rid in rig.revoked_grants.keys() { let _ = rig.revoked_grants.remove(rid) }
   for rid in rebuilt.revoked_grants.keys() {
@@ -216,6 +235,26 @@ fn reload_one_rig(
   }
   for tid in dead_ids { let _ = rig_tunnels.remove(tid) }
   for tid in cut_ids { let _ = rig_tunnels.remove(tid) }
+  let mut state_changed = was_open != rig.open || was_owner_retired != rig.owner_retired || was_held != rig.held || cut_ids.length() > 0 ||
+  was_grant_keys.length() != rig.verified_grants.length() ||
+  was_dev_keys.length() != rig.devices.length() ||
+  changed_targets.length() > 0
+  if !state_changed {
+    for gk in was_grant_keys {
+      if !rig.verified_grants.contains(gk) { state_changed = true; break }
+    }
+  }
+  if !state_changed {
+    for dk in was_dev_keys {
+      if !rig.devices.contains(dk) { state_changed = true; break }
+    }
+  }
+  if state_changed {
+    match event_subs {
+      Some(subs) => push_rig_device_event(subs, rig.workspace, "rig.changed", now_ms)
+      None => ()
+    }
+  }
   Ok(())
 }
 

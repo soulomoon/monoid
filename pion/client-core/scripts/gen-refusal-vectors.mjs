@@ -1,5 +1,5 @@
 // Writes pion/client-core/packages/sync/src/refusal_vectors_test.pion: every refusal body of the shared cases
-// (`client/core-ts/test/refusal-fixtures.ts`, which reads station/test/fixtures/refusal-routes.json: each scenario's `body`
+// (`station/test/refusal-fixtures.ts`, which reads station/test/fixtures/refusal-routes.json: each scenario's `body`
 // and `before`, Node's and Pion's, the codes that are not valid) and the
 // nested ones of `refusal-codes.test.ts`, each with the status and the words the TypeScript core's `httpError` says of
 // it in each of the five languages, so `pionc test` checks `station_http_error` against them (invariant 10 of the
@@ -14,7 +14,7 @@ const { httpError } = await import(path.join(root, "client/core-ts/src/station/r
 const { noRoute } = await import(path.join(root, "client/core-ts/src/notice-code.ts"));
 const { t, tr } = await import(path.join(root, "client/core-ts/src/lang.ts"));
 const { setCurrent } = await import(path.join(root, "client/core-ts/src/lang.ts"));
-const { SCENARIOS, ROUTES, INVALID_CODES } = await import(path.join(root, "client/core-ts/test/refusal-fixtures.ts"));
+const { SCENARIOS, ROUTES, INVALID_CODES } = await import(path.join(root, "station/test/refusal-fixtures.ts"));
 const lit = (s) => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + '"';
 const LANGS = ["zh", "zh-TW", "en", "ja", "ko"];
 

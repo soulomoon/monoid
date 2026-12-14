@@ -19,7 +19,7 @@
 // and any text in it that is a key of still.fail's catalog: a base file says its words with nothing else loaded);
 // a word asked for as a base file is loaded (outside any function: a program's own are given after that);
 // still.fail's name in a base file but where NAMED lets it be, each as often as it says and no more, which only
-// falls; in the rest of src/ and in what else is built into the apps with it (CARRIED: the mbui app's core entry, the
+// falls; in the rest of src/ and in what else is built into the apps with it (CARRIED: the
 // web's sources), an import of src/lang.ts by any file but src/i18n.ts, however the import spells it (what says a
 // word of the catalog imports src/i18n.ts, so the catalog and the product's name are given before it asks); in every
 // code file of the repository that git tracks, outside the base (TypeScript's and JavaScript's), loading a base file
@@ -47,6 +47,8 @@ const BASE = [
   "src/iroh-access.ts",
   "src/hosts/node-addon.ts",
   "src/host-of.ts",
+  "src/host-sql.ts",
+  "../host-sql.ts",
   "src/runtime.ts",
   "src/error.ts",
   "src/lang.ts",
@@ -55,11 +57,15 @@ const BASE = [
   "src/wake.ts",
   "src/wake-words.ts",
   "src/util.ts",
+  "../base64.ts",
+  "../calendar.ts",
+  "../json.ts",
   "src/work.ts",
   "src/clock.ts",
   "src/reactive.ts",
   "src/sync/scheduler.ts",
   "src/sse.ts",
+  "../../shared/sse.ts",
 ];
 
 /// The base's own words, a file a language, beside src/lang.ts, which imports them and no other JSON: every key a
@@ -92,8 +98,8 @@ const LANG = "src/lang.ts";
 const SAYS = "src/i18n.ts";
 
 /// Where the files are that are built into an app with the core's (from the package's root), each held to importing
-/// LANG through SAYS: the core's own, the apps' entry of it (client/hermes-host/core), the web's sources.
-const CARRIED = ["src", "../hermes-host/core", "../../web/src"];
+/// LANG through SAYS: the core's own and the web's sources.
+const CARRIED = ["src", "../../web/src"];
 
 /// The repository, from the package's root: every code file of it that git tracks, outside the base, that loads a
 /// base file which says a word is held to loading SAYS too (`unsaid`).

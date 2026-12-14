@@ -204,6 +204,28 @@ test("secureGetMany_unpacks_sizes_and_bytes_and_falls_back_on_unsupported", asyn
   }
 });
 
+test("securePast_answers_none_where_the_host_says_unsupported_and_passes_any_other_failure_on", async () => {
+  const { dir, native, bridge, host } = shell();
+  const a = new Uint8Array(32).fill(0x11);
+  const c = new Uint8Array(32).fill(0x33);
+  const both = new Uint8Array(64);
+  both.set(a, 0);
+  both.set(c, 32);
+  let answer: (id: number) => void = () => {};
+  native.call = (id, op) => (op === "secure.past" ? answer(id) : bridge.complete(id, null, "unexpected", null));
+  try {
+    answer = (id) => bridge.complete(id, JSON.stringify({ sizes: [32, 32] }), null, both);
+    assert.deepEqual(await run(host.securePast("k")), [a, c]);
+    answer = (id) => bridge.complete(id, null, "unsupported", null);
+    assert.deepEqual(await run(host.securePast("k")), []);
+    answer = (id) => bridge.complete(id, null, "secure.past: Keychain -25308", null);
+    await assert.rejects(run(host.securePast("k")), /Keychain -25308/);
+  } finally {
+    native.host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("storage_and_the_database_go_through_the_bridge", async () => {
   const { dir, host, native } = shell();
   assert.equal(await run(host.storageGet("accounts")), null);

@@ -4,7 +4,7 @@
 // What is a kind's own (its platform's part of a connect: Slack's tokens, Feishu's app) is said by that kind's part
 // (connects/connections.ts `ConnectKind`). Config edits go through config.json (ConfigFile.update); what answers with
 // the overview is given it (`overview`).
-import { type Answer, type Request, error, Refused, input, ok, segment } from "../request.ts";
+import { type Answer, type Request, codedRefusal, error, Refused, input, ok, refusedAnswer, segment, thrownRefusal } from "../request.ts";
 import type { Route } from "../admin.ts";
 import type { Viewer } from "../../mesh/credential.ts";
 import type { ConfigFile } from "../../ops/config.ts";
@@ -89,8 +89,7 @@ export function connectEdits(deps: ConnectEditDeps) {
     try {
       await config.updateSoon(f);
     } catch (e) {
-      if (e instanceof Refused) throw e;
-      throw new Refused(400, (e as Error).message);
+      throw thrownRefusal(e, 400);
     }
     log.info("admin", "config changed from the admin page", { what, by: idOf(r.viewer) });
   };
@@ -115,6 +114,17 @@ export function connectEdits(deps: ConnectEditDeps) {
     if (!Array.isArray(v)) return null;
     const out = [...new Set(v.filter((x): x is string => typeof x === "string" && x.trim() !== "").map((x) => x.trim()))];
     return out.length > 0 ? out : null;
+  };
+  const validateAcpBinding = (bind: Json) => {
+    const tiers = bind?.auto?.tiers;
+    for (const run of [bind, tiers?.low, tiers?.medium, tiers?.high]) {
+      if (run?.runtime !== "acp") continue;
+      const single = typeof run.profile === "string" && run.profile.trim() !== "" ? run.profile : null;
+      const ids = run.profiles === undefined ? (single === null ? [] : [single]) : run.profiles;
+      if (!Array.isArray(ids) || ids.length !== 1 || typeof ids[0] !== "string" || ids[0].trim() === "" || (single !== null && single !== ids[0])) {
+        throw new Refused(400, "An ACP connect must bind exactly one profile");
+      }
+    }
   };
   type Made = { bind: Json; runtime: RuntimeKind; moved: boolean; model: string | null; effort: string | null; profiles: string[] | null; oldProfiles: string[] | null; oldBind: Json };
   /// A connect's `bind` (or a Comma connect's `workerBind`) from what was given (`bind`) and what it had (`oldBind`; none:
@@ -160,11 +170,17 @@ export function connectEdits(deps: ConnectEditDeps) {
         : !moved
           ? oldProfiles
           : null;
+    if (runtime === "acp" && (profiles?.length !== 1 ||
+        (Array.isArray(rawBindProfiles) && rawBindProfiles.length !== 1) ||
+        (profileValue !== null && profileValue !== profiles[0]))) {
+      throw new Refused(400, "An ACP connect must bind exactly one profile");
+    }
     if (moved) {
       const available = (deps.hub()?.config() ?? hubConfig(raw, deps.data)).profiles.filter((p) => p.enabled !== false && p.runtimes.includes(runtime));
       if (available.length === 0) throw new Error(tr(lang, "station.session.noProfileHere", { runtime: runtimeTitle(runtime) }));
       if (!available.some((p) => serves(p, model))) {
-        throw new Error(model !== null ? tr(lang, "station.session.noProfileForModel", { model, runtime: runtimeTitle(runtime) }) : `no profile has any model enabled for ${runtimeTitle(runtime)}`);
+        if (model === null) throw codedRefusal(400, `no profile has any model enabled for ${runtimeTitle(runtime)}`, "station.refused.profile.noModelEnabled", { runtime: runtimeTitle(runtime) });
+        throw new Error(tr(lang, "station.session.noProfileForModel", { model, runtime: runtimeTitle(runtime) }));
       }
     }
     // The profile(s) its sessions keep to (null: the pool's pick), each running its runtime and model. Only a bind this
@@ -240,7 +256,9 @@ export function connectEdits(deps: ConnectEditDeps) {
   /// A connect added or edited: its kind's part as `deps.entry` makes it. Another runtime, model,
   /// effort or profile is what its new sessions start on, and reaches a single-session connect's session too, from its
   /// next turn on, as a chat's own change does (lifecycle.ts `configure`).
-  const putConnect = async (r: Request, id: string, i: Input) => {
+  /// `guard` runs on the config as it is where the connect is written (after any wait), to refuse what a check made
+  /// earlier could no longer see.
+  const putConnect = async (r: Request, id: string, i: Input, guard?: (raw: Json) => void) => {
     const hub = deps.hub();
     // A connect runs on one station of its workspace: one added here that runs on another already is refused.
     const current = (Array.isArray(raw().connects) ? raw().connects : []).find((c: Json) => c?.id === id);
@@ -261,10 +279,17 @@ export function connectEdits(deps: ConnectEditDeps) {
     const follow: { session?: string; run?: SessionChange } = {};
     await change(r, `connect ${id}`, (raw) => {
       const lang = r.lang;
+      guard?.(raw);
       const connects = connectsRaw(raw);
       const existing = connects.find((c) => c?.id === id);
       if (existing !== undefined && !ofViewer(r, existing)) throw new Refused(404, `unknown connect ${id}`);
       if (existing?.hubTransfer !== undefined) throw new Refused(409, "Finish or cancel this connector's Hub move first");
+      // (what was looked at before the waits above is looked at again where it is written: another station may have claimed
+      // the id, or a move may have begun, meanwhile)
+      if (existing === undefined) {
+        const there = deps.claimedElsewhere?.(r.viewer.workspace || home(), id) ?? null;
+        if (there !== null) throw new Refused(409, tr(lang, "station.connect.heldElsewhere", { station: there }));
+      } else if (deps.busy?.(id) === true) throw new Refused(409, `connect ${id} is moving to another station: edit it once it is there`);
       // (the workspace whose profiles its automatic run may ask: its own, else the one it is added in)
       const autoWs: string | null = typeof existing?.workspace === "string" && existing.workspace !== "" ? existing.workspace : existing === undefined && home() !== null && r.viewer.workspace !== home() ? r.viewer.workspace : null;
       const made = bindOf(raw, lang, i.bind, existing && isObject(existing.bind) ? existing.bind : null, null, false, null, autoWs);
@@ -362,6 +387,8 @@ export function connectEdits(deps: ConnectEditDeps) {
         if (next.kind !== "comma") throw new Refused(400, "workerBind is for a Comma connect");
         next.workerBind = bindOf(raw, lang, i.workerBind, oldWorker, oldWorker === null ? runtime : null, false, b, autoWs).bind;
       } else if (oldWorker !== null && next.kind === "comma") next.workerBind = oldWorker;
+      validateAcpBinding(next.bind);
+      validateAcpBinding(next.workerBind);
       // (checked before it is saved: a model its session cannot run is refused for both)
       const bound = hub !== undefined && oldBind !== null && next.mode === "single-session" ? hub.store.binding(id) : null;
       if (hub !== undefined && bound !== null) {
@@ -412,7 +439,7 @@ export const connectRoutes = (deps: ConnectRoutesDeps): Route[] => {
     try {
       return await f(r, args);
     } catch (e) {
-      if (e instanceof Refused) return error(e.status, e.message);
+      if (e instanceof Refused) return refusedAnswer(e);
       log.error("admin", "admin request failed", { path: r.path, error: (e as Error).message });
       return error(500, (e as Error).message);
     }

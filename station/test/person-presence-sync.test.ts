@@ -4,7 +4,7 @@
 // - kept-roots-only admission boundary (never importing unseen geneses from untrusted cloud presence or workspace rosters)
 // - no-vault/no-box fallback orders roots by (nonRemovalAt, genesisAt, genesis) descending so a late device.remove on a retired root cannot outrank a newer replacement root
 // - single serialized commit queue (N+1 never overwrites N+2; unrelated-root contention drains without dropping; disk error triggers reconnect)
-// - malicious cloud adversarial defenses (unpinned genesis refused, forged sig, rollback, fork/aside, cross-person)
+// - malicious cloud adversarial defenses (unpinned genesis refused, forged sig, rollback, a losing fork kept aside only, cross-person)
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Clock, Effect, Exit, Fiber, Scope, Stream, SubscriptionRef } from "effect";
 import { TestClock } from "effect/testing";
-import { type Entry, bodyHash, entryHash, personFold, signedBytes, wsTag } from "../../shared/lock.ts";
+import { type Entry, bodyHash, entryHash, personChain, personFold, signedBytes, wsTag } from "../../shared/lock.ts";
 import { enroll } from "../src/cli.ts";
 import { loadKey } from "../src/cloud/key.ts";
 import { makeControlPlane } from "../src/cloud/plane.ts";
@@ -655,11 +655,16 @@ test("malicious cloud cannot inject unpinned genesis, exhaust CHAINS_A_PERSON, f
     type: "person_lock", sub: "alice", head: { seq: 0, hash: g0.genesis, genesis: g0.genesis }, entries: [g0.chain[0]!],
   }));
 
-  // 2d. Fork / aside injection at seq=1.
-  const forkEntry = signed({
-    v: 1, ws: "person:alice", seq: 1, prev: g0.genesis, at: 1700000099, kind: "device",
-    body: { key: ed().id, id: ed().hex, label: "forked-dev" },
-  }, g0.first.key);
+  // 2d. A fork at seq=1 the rules' fork choice puts below the kept entry (one device's two children of one parent
+  // settle by their hashes): taken as another keeper's, kept aside, the chain as it was.
+  let forkEntry: Entry;
+  for (let at = 1700000099; ; at++) {
+    forkEntry = signed({
+      v: 1, ws: "person:alice", seq: 1, prev: g0.genesis, at, kind: "device",
+      body: { key: ed().id, id: ed().hex, label: "forked-dev" },
+    }, g0.first.key);
+    if (personChain([g0.chain[0]!, g0.chain[1]!, forkEntry], g0.genesis).hashes.at(-1) === entryHash(g0.chain[1]!)) break;
+  }
   applyState(s.state, JSON.stringify({
     type: "person_lock", sub: "alice", head: { seq: 1, hash: entryHash(forkEntry), genesis: g0.genesis }, entries: [g0.chain[0]!, forkEntry],
   }));
@@ -675,7 +680,8 @@ test("malicious cloud cannot inject unpinned genesis, exhaust CHAINS_A_PERSON, f
   await chains.durableWritten();
 
   assert.equal(chains.kept(g0.genesis)?.length, 2, "forged/rollback/fork/mismatch all rejected");
-  assert.equal(chains.asideOf(g0.genesis), 0, "no aside entries injected by cloud");
+  assert.equal(chains.asideOf(g0.genesis), 1, "the losing fork alone kept aside, by the rules' fork choice");
+  assert.equal(entryHash(chains.all(g0.genesis).at(-1)!), entryHash(forkEntry), "the losing fork is what is aside");
   assert.equal(entryHash(chains.kept(g0.genesis)![1] as Entry), entryHash(g0.chain[1]!), "head unchanged");
   assert.equal(chains.of("charlie").length, 0, "cross-person frame refused");
 });
@@ -893,9 +899,13 @@ test("person_lock_retry race: delayed older takeDurable NEVER cancels a newer re
   await applyPersonLockFrame(s.state, { type: "person_lock", sub: "mallory", head: null, root: alice.genesis, entries: [] }, send, { retries });
   assert.equal(liveTimers().length, 1, "mismatched sub empty reply does not cancel alice retry");
 
-  // Off-chain / non-following reply (`on: false`) MUST NOT cancel alice's retry timer.
+  // Off-chain reply (a fork the rules' fork choice puts below e1, so `on: false`) MUST NOT cancel alice's retry timer.
   const dev3 = { key: ed(), base: ed() };
-  const forkEntry = signed({ v: 1, ws: "person:alice", seq: 1, prev: alice.genesis, at: 1700000015, kind: "device", body: { key: dev3.key.id, id: dev3.base.hex, label: "fork" } }, alice.first.key);
+  let forkEntry: Entry;
+  for (let at = 1700000015; ; at++) {
+    forkEntry = signed({ v: 1, ws: "person:alice", seq: 1, prev: alice.genesis, at, kind: "device", body: { key: dev3.key.id, id: dev3.base.hex, label: "fork" } }, alice.first.key);
+    if (personChain([alice.chain[0]!, e1, forkEntry], alice.genesis).hashes.at(-1) === entryHash(e1)) break;
+  }
   await applyPersonLockFrame(
     s.state,
     { type: "person_lock", sub: "alice", head: { seq: 1, hash: entryHash(forkEntry), genesis: alice.genesis }, entries: [forkEntry] },

@@ -24,6 +24,7 @@ type Entry = {
   pill?: string;
   short?: string;
   mark?: string;
+  openedChat?: true;
 };
 const TABLE = CLASSES as Record<string, Entry>;
 
@@ -237,6 +238,7 @@ export function noticeFromCode(code: unknown, text: string, profiled: boolean, p
     out.words = of === code ? pillSaid(entry.pill, code, lang) : said(of, lang, true);
   }
   if (block && block[1]!.trim() !== "") out.detail = block[1]!.trim();
+  if (!out.failed && entry.openedChat === true) out.openedChat = true;
   return out;
 }
 

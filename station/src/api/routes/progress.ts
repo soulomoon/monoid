@@ -6,8 +6,8 @@
 import { type Answer, type Request, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { log } from "../../ops/log.ts";
-import { RecordRefusal, canonical } from "../../../../client/core-ts/src/preset-records.ts";
-import { type ProgressPrefs, newerProgress, progressOf } from "../../../../client/core-ts/src/progress-prefs.ts";
+import { RecordRefusal, canonical } from "../../../../shared/preset-records.ts";
+import { type ProgressPrefs, newerProgress, progressOf } from "../../../../shared/progress-prefs.ts";
 
 export type ProgressKept = { progressPrefs(ws: string, sub: string): string | null; putProgressPrefs(ws: string, sub: string, email: string, json: string): void };
 

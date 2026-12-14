@@ -296,6 +296,72 @@ fn utf16_units_map_key(units : Array[Int]) -> String {
   sb.to_string()
 }
 
+/// Whether the station-wide chat order (builders_recent `global`) holds every chat as it stands: made, filled and
+/// nothing changed since (`recent_chat_dirty` empty), so its rows are what `RECENT_CONNECT_THREADS_SQL` computes.
+let RECENT_ORDER_READY_SQL : String = "SELECT (SELECT version FROM recent_chat_versions WHERE part = 'global') = 1\n  AND (SELECT complete FROM recent_chat_meta WHERE id = 1) = 1 AND NOT EXISTS (SELECT 1 FROM recent_chat_dirty) AS ready"
+
+/// The chats said in (`said_at` > 0), the first `?1` of them as `RECENT_CONNECT_THREADS_SQL` orders every chat, off
+/// the station-wide chat order (`recent_chat_order`: `at`, `said_at`, `created_at`, `thread`, each descending): a chat
+/// said in has `at` = `said_at`, so there the chats said in come in `(said_at, created_at, id)` order, and each before
+/// every chat not said in. Where there are `?1` of them they are the first `?1` of every chat; else every chat is read.
+/// (`at > 0` holds of each, so the order is sought from where it says, never read through as a whole.)
+pub let RECENT_SAID_ORDER_SQL : String = "SELECT thread FROM recent_chat_rows INDEXED BY recent_chat_order\n  WHERE at > 0 AND said_at > 0 ORDER BY at DESC, said_at DESC, created_at DESC, thread DESC LIMIT ?1"
+
+/// Of the chats `?1` (a JSON array of ids, in order), those of connect `?2`, in that order.
+pub let RECENT_CONNECT_OF_SQL : String = "SELECT t.id, t.surface FROM json_each(?1) j CROSS JOIN threads t ON t.id = j.value\n  WHERE EXISTS (SELECT 1 FROM thread_sessions m WHERE m.thread = t.id AND m.connect = ?2) ORDER BY j.key"
+
+/// The first connect each of the chats `?1` (a JSON array of ids) has.
+pub let RECENT_CONNECT_FIRSTS_SQL : String = "SELECT j.value AS thread, (SELECT MIN(connect) FROM thread_sessions WHERE thread = j.value) AS c FROM json_each(?1) j"
+
+/// Who spoke in each of the chats `?1` (a JSON array of ids), each chat's in the order they first spoke.
+pub let RECENT_CONNECT_AUTHORS_SQL : String = "SELECT p.thread, p.author FROM json_each(?1) j CROSS JOIN thread_people p ON p.thread = j.value ORDER BY j.key, p.first_n"
+
+/// A whole number of chats to read off the order, else `None` (as `LIMIT` would not take it alike: read as before).
+fn recent_connect_limit(limit : base_codec::Json) -> Option[Int] {
+  match limit {
+    base_codec::Json::Num(n, _) => if n >= 1.0 && n <= 1000000.0 && n.to_int().to_double() == n { Some(n.to_int()) } else { None }
+    _ => None
+  }
+}
+
+/// The chats of `RECENT_CONNECT_THREADS_SQL` (`id`, `surface`): off the station-wide chat order where it is ready and
+/// enough chats were said in, else by reading every chat.
+fn recent_connect_threads(
+  db : sql_db::Db,
+  limit : base_codec::Json,
+  connect : base_codec::Json,
+) -> Result[Array[Map[String, base_codec::Json]], ReadError] {
+  match recent_connect_limit(limit) {
+    Some(want) => {
+      let ready = match db.all(RECENT_ORDER_READY_SQL, []) {
+        Ok(rs) => rs.length() > 0 && base_codec::json_eq(field(rs[0], "ready"), base_codec::json_num(1.0))
+        Err(e) => if e.message.contains("no such table") { false } else { return Err(ReadError::Sql(e)) }
+      }
+      if ready {
+        let said = match db.all(RECENT_SAID_ORDER_SQL, [base_codec::json_num(want.to_double())]) {
+          Ok(rs) => rs
+          Err(e) => return Err(ReadError::Sql(e))
+        }
+        if said.length() == want {
+          let ids : Array[base_codec::Json] = []
+          for i in 0..<said.length() {
+            ids.push(field(said[i], "thread"))
+          }
+          return match db.all(RECENT_CONNECT_OF_SQL, [base_codec::json_str(sql_db::stringify_json(base_codec::json_arr(ids))), connect]) {
+            Ok(rs) => Ok(rs)
+            Err(e) => Err(ReadError::Sql(e))
+          }
+        }
+      }
+    }
+    None => ()
+  }
+  match db.all(RECENT_CONNECT_THREADS_SQL, [limit, connect]) {
+    Ok(rs) => Ok(rs)
+    Err(e) => Err(ReadError::Sql(e))
+  }
+}
+
 pub fn recent_connect_people(
   db : sql_db::Db,
   args : base_codec::Json,
@@ -307,29 +373,58 @@ pub fn recent_connect_people(
   }
   let prefix = "slack:" + connect_str + ":"
   let prefix_len = prefix.to_bytes().length()
-  let rows = match db.all(RECENT_CONNECT_THREADS_SQL, [json_val_or_null(args, "limit"), connect]) {
+  let rows = match recent_connect_threads(db, json_val_or_null(args, "limit"), connect) {
     Ok(rs) => rs
-    Err(e) => return Err(ReadError::Sql(e))
+    Err(e) => return Err(e)
   }
   let out : Array[base_codec::Json] = []
+  if rows.length() == 0 {
+    return Ok(base_codec::json_arr(out))
+  }
+  // (each chat's first connect and its people, two statements for all of them)
+  let ids : Array[base_codec::Json] = []
+  for i in 0..<rows.length() {
+    ids.push(field(rows[i], "id"))
+  }
+  let ids_json = base_codec::json_str(sql_db::stringify_json(base_codec::json_arr(ids)))
+  let firsts : Map[String, base_codec::Json] = Map::new()
+  match db.all(RECENT_CONNECT_FIRSTS_SQL, [ids_json]) {
+    Ok(rs) => {
+      for i in 0..<rs.length() {
+        firsts.set(sql_db::stringify_json(field(rs[i], "thread")), field(rs[i], "c"))
+      }
+    }
+    Err(e) => return Err(ReadError::Sql(e))
+  }
+  let authors_of : Map[String, Array[String]] = Map::new()
+  match db.all(RECENT_CONNECT_AUTHORS_SQL, [ids_json]) {
+    Ok(rs) => {
+      for i in 0..<rs.length() {
+        match field(rs[i], "author") {
+          base_codec::Json::Str(a) => {
+            let key = sql_db::stringify_json(field(rs[i], "thread"))
+            match authors_of.get(key) {
+              Some(list) => list.push(a)
+              None => authors_of.set(key, [a])
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    Err(e) => return Err(ReadError::Sql(e))
+  }
   for i in 0..<rows.length() {
     let r = rows[i]
     let thread = field(r, "id")
-    let first = match one(db, "SELECT MIN(connect) AS c FROM thread_sessions WHERE thread = ?", [thread]) {
-      Ok(Some(row)) => field(row, "c")
-      Ok(None) => base_codec::json_null()
-      Err(e) => return Err(e)
+    let key = sql_db::stringify_json(thread)
+    let first = match firsts.get(key) {
+      Some(c) => c
+      None => base_codec::json_null()
     }
-    let author_rows = match db.all("SELECT author FROM thread_people WHERE thread = ? ORDER BY first_n", [thread]) {
-      Ok(rs) => rs
-      Err(e) => return Err(ReadError::Sql(e))
-    }
-    let authors : Array[String] = []
-    for j in 0..<author_rows.length() {
-      match field(author_rows[j], "author") {
-        base_codec::Json::Str(s) => authors.push(s)
-        _ => ()
-      }
+    let authors : Array[String] = match authors_of.get(key) {
+      Some(list) => list
+      None => []
     }
     let people : Array[String] = if base_codec::json_eq(field(r, "surface"), base_codec::json_str("chat")) {
       authors

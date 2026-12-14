@@ -17,6 +17,14 @@ enum StationGot {
   NotAnswered(String)
 }
 
+/// Tracks one station's background reconnect read batch under `reconnect_bg_slots`.
+struct ReconnectBgScope {
+  st : String
+  token : Int64
+  mut pending : Int
+  mut released : Bool
+}
+
 /// The transport of station `st` as mounted here (by its canonical address, else as named).
 fn ClientCore::station_transport_of(self : ClientCore, st : String) -> Option[StationTransport] {
   let canon = self.membership.canonicalize(st, fallback_ws=self.workspace)
@@ -40,7 +48,10 @@ fn ClientCore::station_upload_writer_of(
 
 /// What station `st`'s transport carries beside whole answers: as attached, else its whole answers handed on as
 /// they come (a transport attached without them); none where no transport is mounted.
-fn ClientCore::station_streams_of(self : ClientCore, st : String, on_wire_bytes : (Int) -> Unit = fn(_ : Int) -> Unit { () }) -> Option[StationStreams] {
+fn ClientCore::station_streams_of(
+  self : ClientCore, st : String, on_wire_bytes : (Int) -> Unit = fn(_ : Int) -> Unit { () },
+  read_parent : Option[ChatOpenReadParent] = None, may : () -> Bool = fn() -> Bool { true },
+) -> Option[StationStreams] {
   let canon = self.membership.canonicalize(st, fallback_ws=self.workspace)
   let raw = match self.station_streams.get(canon) {
     Some(x) => Some((canon, x))
@@ -49,11 +60,43 @@ fn ClientCore::station_streams_of(self : ClientCore, st : String, on_wire_bytes 
   match raw {
     Some((address, x)) => {
       let reports = self.client_reports
-      Some(x.with_decoded_streams(self.db.shell, on_wire_bytes, fn(path : String, body : Bytes, bytes : Int64) -> Unit { reports.back_reply(address, path, body, bytes) }))
+      let traced = match read_parent {
+        Some(p) => StationStreams::{ ..x, read_k: fn(method, path, headers, body, head, piece, done) {
+          (x.read_k)(method, path, p.headers_at_send(self, st, address, headers, fn() -> Bool {
+            self.station_streams.get(address) is Some(bound) && physical_equal(bound, x) && may()
+          }), body, head, piece, done)
+        } }
+        None => x
+      }
+      Some(traced.with_decoded_streams(self.db.shell, on_wire_bytes, fn(path : String, body : Bytes, bytes : Int64) -> Unit { reports.back_reply(address, path, body, bytes) }))
     }
-    None => match self.station_transport_of(st) {
-      Some(t) => Some(streams_over(t, on_wire_bytes=on_wire_bytes))
-      None => None
+    None => match read_parent {
+      None => match self.station_transport_of(st) {
+        Some(t) => Some(streams_over(t, on_wire_bytes=on_wire_bytes))
+        None => None
+      }
+      Some(p) => {
+        let mounted = match self.local_outbox.transport_entry(canon) {
+          Some(entry) => Some((canon, entry))
+          None => match self.local_outbox.transport_entry(st) {
+            Some(entry) => Some((st, entry))
+            None => None
+          }
+        }
+        match mounted {
+          Some((address, (t, true))) => {
+            let bound = fn() -> Bool {
+              self.local_outbox.transport_entry(address) is Some((current, true)) && physical_equal(current, t) && may()
+            }
+            let transport = StationTransport::{ ..t, request_k: fn(method, path, headers, body, done) {
+              (t.request_k)(method, path, p.headers_at_send(self, st, address, headers, bound), body, done)
+            } }
+            Some(streams_over(transport, on_wire_bytes=on_wire_bytes))
+          }
+          Some((_, (t, false))) => Some(streams_over(t, on_wire_bytes=on_wire_bytes))
+          None => None
+        }
+      }
     }
   }
 }
@@ -85,6 +128,39 @@ fn ClientCore::station_get_k(
   on_request : Option[(RequestHandle) -> Unit] = None,
   wake : Bool = false,
   dial : Bool = false,
+  if_none_match : Option[String] = None,
+  on_etag : Option[(Option[String]) -> Unit] = None,
+  on_headers : Option[(Array[(String, String)]) -> Unit] = None,
+  on_raw : Option[(String) -> Unit] = None,
+  read_parent : Option[ChatOpenReadParent] = None,
+) -> Bool {
+  self.station_read_k(st, path, label, k, on_drop=on_drop, may=may, require_json=require_json,
+    bounded=bounded, on_request=on_request, wake=wake, dial=dial, if_none_match=if_none_match,
+    on_etag=on_etag, on_headers=on_headers, on_raw=on_raw, read_parent=read_parent)
+}
+
+/// A changed-list request is a read. Use the same transport, trace and authorization checks as a GET.
+fn ClientCore::station_read_k(
+  self : ClientCore,
+  st : String,
+  path : String,
+  label : String,
+  k : (StationGot) -> Unit,
+  held : Option[Bytes] = None,
+  on_lost_post : Option[() -> Unit] = None,
+  on_drop : () -> Unit = fn() -> Unit { () },
+  may : () -> Bool = fn() -> Bool { true },
+  require_json : Bool = false,
+  bounded : Bool = false,
+  on_request : Option[(RequestHandle) -> Unit] = None,
+  wake : Bool = false,
+  dial : Bool = false,
+  if_none_match : Option[String] = None,
+  on_etag : Option[(Option[String]) -> Unit] = None,
+  on_headers : Option[(Array[(String, String)]) -> Unit] = None,
+  on_raw : Option[(String) -> Unit] = None,
+  read_parent : Option[ChatOpenReadParent] = None,
+  parse_reply : (Int) -> Bool = fn(_status : Int) -> Bool { true },
 ) -> Bool {
   if !self.station_read_open(st) {
     return false
@@ -94,19 +170,60 @@ fn ClientCore::station_get_k(
     None => return false
   }
   let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let canon_st = self.membership.canonicalize(st, fallback_ws=self.workspace)
   let gen = self.auth.workspace_auth_gen(ws)
   let epoch = self.account_epoch
+  let use_etag_cache = held.is_none() && if_none_match.is_none()
+  let etag_key = etag_cache_key(canon_st, gen.to_int64(), path)
+  let cached_etag = if use_etag_cache { self.etag_cache.peek(etag_key) } else { None }
+  let bg_scope : Option[ReconnectBgScope] = match self.active_reconnect_bg {
+    Some(bg) => {
+      if bg.st == st || bg.st == canon_st {
+        bg.pending += 1
+        Some(bg)
+      } else {
+        None
+      }
+    }
+    None => None
+  }
+  let bg_done_box : Array[Bool] = [false]
+  let finish_bg = fn() -> Unit {
+    if !bg_done_box[0] {
+      bg_done_box[0] = true
+      match bg_scope {
+        Some(bg) => self.reconnect_bg_step_done(bg)
+        None => ()
+      }
+    }
+  }
   // (waited on until it is answered: what is brought after everything else yields to it)
-  let waiting = self.status_begin(st, "GET", path)
+  let method = if held.is_some() { "POST" } else { "GET" }
+  let payload = match held { Some(body) => body; None => Bytes::new(0) }
+  let waiting = self.status_begin(st, method, path)
   let base_headers = [("accept", "application/json")]
+  if held.is_some() {
+    base_headers.push(("content-type", "application/json"))
+    base_headers.push(("stillfail-reads", "1"))
+  }
   if wake { base_headers.push((WAKE_HEADER, "1")) }
   if dial { base_headers.push((P2P_DIAL_HEADER, "1")) }
+  match if_none_match {
+    Some(tag) => base_headers.push(("if-none-match", tag))
+    None => {
+      match cached_etag {
+        Some(entry) => base_headers.push(("if-none-match", entry.etag))
+        None => ()
+      }
+    }
+  }
   let headers = self.trace_call_headers(base_headers)
   let _ = self.rt.fork_quiet_named(label + ":" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
     // (looked at again as its task runs: what moved on before it went asks nothing, `on_drop` told)
     if !may() {
       self.status_end(waiting, 0L)
       on_drop()
+      finish_bg()
       fk(effect::Exit::Succeeded(()))
       return
     }
@@ -119,38 +236,100 @@ fn ClientCore::station_get_k(
       if stands {
         match station_http_outcome(ex) {
           effect::Exit::Succeeded(reply) => {
-            let raw = bytes_to_str(reply.body)
-            match base_codec::json_parse(raw) {
-              base_codec::JsonParseResult::Ok(body) => k(StationGot::Answered(reply.status, body))
-              base_codec::JsonParseResult::Err(_) =>
-              if reply.status >= 200 && reply.status < 300 && require_json {
-                k(StationGot::NotAnswered("bad_response"))
-              } else {
-                let body = if raw.length() == 0 || (reply.status >= 200 && reply.status < 300) {
-                  base_codec::json_obj([])
-                } else {
-                  base_codec::json_obj([("error", base_codec::json_str(raw))])
+            let resp_etag = etag_header_of(reply.headers)
+            if reply.status == 304 && use_etag_cache {
+              match cached_etag {
+                Some(entry) => {
+                  let _ = self.etag_cache.touch(etag_key)
+                  let eff_tag = match resp_etag { Some(t) => t; None => entry.etag }
+                  match on_etag { Some(cb) => cb(Some(eff_tag)); None => () }
+                  match on_headers { Some(cb) => cb(reply.headers); None => () }
+                  match on_raw { Some(take) => take(entry.raw); None => () }
+                  k(StationGot::Answered(200, entry.json))
                 }
-                k(StationGot::Answered(reply.status, body))
+                None => {
+                  match on_etag { Some(cb) => cb(resp_etag); None => () }
+                  match on_headers { Some(cb) => cb(reply.headers); None => () }
+                  k(StationGot::Answered(304, base_codec::json_null()))
+                }
+              }
+            } else {
+              match on_etag { Some(cb) => cb(resp_etag); None => () }
+              match on_headers { Some(cb) => cb(reply.headers); None => () }
+              if reply.status == 304 {
+                k(StationGot::Answered(304, base_codec::json_null()))
+              } else if !parse_reply(reply.status) {
+                k(StationGot::Answered(reply.status, base_codec::json_null()))
+              } else {
+                let raw = bytes_to_str(reply.body)
+                match base_codec::json_parse(raw) {
+                  base_codec::JsonParseResult::Ok(body) => {
+                    if use_etag_cache {
+                      if reply.status >= 200 && reply.status < 300 {
+                        match resp_etag {
+                          Some(tag) => {
+                            let _ = self.etag_cache.put(etag_key, EtagCacheEntry::{ etag: tag, raw: raw, json: body, bytes: reply.body.length() })
+                          }
+                          None => {
+                            let _ = self.etag_cache.delete(etag_key)
+                          }
+                        }
+                      } else if reply.status >= 400 && reply.status < 500 {
+                        let _ = self.etag_cache.delete(etag_key)
+                      }
+                    }
+                    match on_raw { Some(take) => take(raw); None => () }
+                    k(StationGot::Answered(reply.status, body))
+                  }
+                  base_codec::JsonParseResult::Err(_) => {
+                    if use_etag_cache && reply.status >= 400 && reply.status < 500 {
+                      let _ = self.etag_cache.delete(etag_key)
+                    }
+                    if reply.status >= 200 && reply.status < 300 && require_json {
+                      k(StationGot::NotAnswered("bad_response"))
+                    } else {
+                      let body = if raw.length() == 0 || (reply.status >= 200 && reply.status < 300) {
+                        base_codec::json_obj([])
+                      } else {
+                        base_codec::json_obj([("error", base_codec::json_str(raw))])
+                      }
+                      k(StationGot::Answered(reply.status, body))
+                    }
+                  }
+                }
               }
             }
           }
-          effect::Exit::Failed(e) => k(StationGot::NotAnswered(effect_error_text(e)))
+          effect::Exit::Failed(e) => {
+            match (handshake_refusal_core_error(e, self.lang, self.cloud_origin), on_lost_post) {
+              (Some(ce), _) => k(StationGot::NotAnswered(ce.message))
+              (None, Some(lost)) if held.is_some() && is_transient_station_transport_error(e) => lost()
+              _ => k(StationGot::NotAnswered(effect_error_text(e)))
+            }
+          }
           effect::Exit::Interrupted => k(StationGot::NotAnswered("interrupted"))
         }
       } else {
         on_drop()
       }
+      finish_bg()
       fk(effect::Exit::Succeeded(()))
     }
     if bounded {
-      let on_wire_bytes = fn(n : Int) -> Unit { self.status_receive(waiting, n.to_int64()) }
-      let streams = self.station_streams_of(st, on_wire_bytes=on_wire_bytes).unwrap_or(streams_over(tr, on_wire_bytes=on_wire_bytes))
-      read_json_reply_k(streams, "GET", path, headers, Bytes::new(0), answer, may)
+      let cap = ReadCap::json()
+      let on_wire_bytes = fn(n : Int) -> Unit {
+        cap.wire(n)
+        self.status_receive(waiting, n.to_int64())
+      }
+      let streams = self.station_streams_of(st, on_wire_bytes=on_wire_bytes, read_parent=read_parent, may=may).unwrap_or(streams_over(tr, on_wire_bytes=on_wire_bytes))
+      match on_request {
+        Some(started) => started(read_json_cancelable_k(self.rt, label + ":http", streams, method, path, headers, payload, answer, may, cap=cap))
+        None => read_json_reply_k(streams, method, path, headers, payload, answer, may, cap=cap)
+      }
     } else {
       match on_request {
-        Some(started) => started(tr.request_cancelable_k(self.rt, label + ":http", "GET", path, headers, Bytes::new(0), answer, before=may))
-        None => (tr.request_k)("GET", path, headers, Bytes::new(0), answer)
+        Some(started) => started(tr.request_cancelable_k(self.rt, label + ":http", method, path, headers, payload, answer, before=may))
+        None => (tr.request_k)(method, path, headers, payload, answer)
       }
     }
   })
@@ -163,32 +342,35 @@ fn ClientCore::station_refusal(self : ClientCore, status : Int, said : base_code
 }
 
 /// Each subscription whose topic `pick` takes, worked out again and sent where it changed.
-fn ClientCore::push_subs_where(self : ClientCore, pick : (protocol::Topic) -> Bool) -> Unit {
-  let subs = self.router.active_subs_snapshot()
-  for i in 0..<subs.length() {
-    let (sid, topic) = subs[i]
-    if !pick(topic) || !self.router.stage_refresh(sid) {
-      continue
-    }
-    self.router.invalidate_sub_cache_by_id(sid)
-    match self.router.refresh_sub_force(sid) {
-      Some((t, ev)) => {
-        let (j, b) = self.encode_sub_event(t, ev)
-        self.emit_wire_out(j, bytes=b)
-      }
-      None => ()
-    }
-  }
+fn ClientCore::push_subs_where(
+  self : ClientCore,
+  pick : (protocol::Topic) -> Bool,
+  names : Option[Array[String]] = None,
+) -> Unit {
+  self.router.force_matching(names, pick, fn(t, ev) {
+    let (j, b) = self.encode_sub_event(t, ev)
+    self.emit_wire_out(j, bytes=b)
+  })
+}
+
+/// As `push_subs_where`, but the accounts' list whole (`profiles` with no window) that holds a value sent under the
+/// generations now is told only what changed of it, or nothing (`Slice1Router::refresh_or_force_matching`); with
+/// `hold`, passed over. Every other topic picked goes whole as `push_subs_where` sends it.
+fn ClientCore::push_subs_changed_where(
+  self : ClientCore,
+  pick : (protocol::Topic) -> Bool,
+  names : Option[Array[String]] = None,
+  hold : Bool = false,
+) -> Unit {
+  self.router.refresh_or_force_matching(names, pick, fn(t) { t.name == "profiles" && t.param("rows").is_none() }, hold, fn(t, ev) {
+    let (j, b) = self.encode_sub_event(t, ev)
+    self.emit_wire_out(j, bytes=b)
+  })
 }
 
 /// Whether a subscription to `key` (`protocol::topic_key`) is held now: the topic is shown.
 fn ClientCore::topic_held_now(self : ClientCore, key : String) -> Bool {
-  let subs = self.router.active_subs_snapshot()
-  for i in 0..<subs.length() {
-    if protocol::topic_key(subs[i].1) == key {
-      return true
-    }
-  }
+  if self.router.has_active_key(key) { return true }
   // (a search a chat's sub-chats shown read for their words: `views.ts` `sources`' `stationSearch`)
   self.station_searches.readers.get(key).is_some() || (key.contains("\"stationSearch\"") && self.scope_search_holds(key))
 }
@@ -220,7 +402,7 @@ fn ClientCore::shown_again_on_confirm(self : ClientCore, topic : protocol::Topic
     let sc = topic_text(topic, "scope")
     return (if sc.length() > 0 { sc } else { self.workspace }) == ws
   }
-  (is_station_read_topic(topic.name) || transcript_topic_names().contains(topic.name)) && resource_key == "chats:" + topic_text(topic, "station")
+  (is_station_read_topic(topic.name) || transcript_topic_names().contains(topic.name) || pick_session_key(topic).is_some()) && resource_key == "chats:" + topic_text(topic, "station")
 }
 
 /// A topic subscribed to (`topics.ts` `resume`): what its station is asked as it is shown.
@@ -269,10 +451,10 @@ fn ClientCore::topic_shown(self : ClientCore, topic : protocol::Topic) -> Unit {
     // (read each time its card shows it: `linkPreviewShown`, `filePeekShown`, `messagePeekShown`)
     self.card_shown(topic)
   } else if topic.name == "slackApp" {
-    // (none kept: read now, as after an authorization boundary)
+    // (read whenever shown: kept value displays immediately while conditional GET refreshes)
     let st = topic_text(topic, "station")
     let connect = topic_text(topic, "connect")
-    if st.length() > 0 && self.slack_app_kept(st, connect).is_none() {
+    if st.length() > 0 && connect.length() > 0 {
       self.slack_app_read(st, connect)
     }
   } else if topic.name == "resources" || topic.name == "stationResources" {
@@ -305,7 +487,10 @@ fn ClientCore::topic_shown(self : ClientCore, topic : protocol::Topic) -> Unit {
     let w = topic_text(topic, "workspace")
     let ws = if w.length() > 0 { w } else { self.workspace }
     if !self.lock_quiet(ws) {
+      self.read_personal_shown(ws)
       self.read_seen_k(ws, fn(_ : Option[Array[base_codec::Json]]) -> Unit { () })
+      // (and the asks to be let in, of an owner or admin, as `readShown` reads them: `cc_lock_newcomers.pion`)
+      self.newcomers_read(ws)
     }
   } else if topic.name == "job" {
     // (a job's card none of which is held: read now, `jobUnheld`)
@@ -337,6 +522,8 @@ fn ClientCore::station_stream_opened(
   self.downloads_station_back(st)
   if resumed { self.archive_tune(st) } else { self.archive_changed(st) }
   self.fill_station_back(st)
+  // (and what a station from before answered of where a new chat goes asked of it again: cc_choose_place.pion)
+  self.choose_place_station_back(st)
   self.read_profile_pace_if_shown(st)
   if !resumed {
     self.read_chat_moves(st)
@@ -344,26 +531,181 @@ fn ClientCore::station_stream_opened(
   }
   // (a chat's sub-chats searched on it: asked as it is reached, `views.ts` `#chatSubchats`' `link` source)
   self.subchats_link_moved()
-  self.drive_transfers_stream_opened(st)
+  // (a stream come back resumed reads only what `sync.ts` `#goesOn` reads: what its events kept current is not read
+  // again; screens/terminals/logins/rigs/devices/slackApp stay shown-only)
   self.drive_watch_station_back(st)
-  self.projects_info_station_back(st)
   // (its screens and terminals only where something shows them, else owed till something does: `#readOrOwe`)
   self.station_memory_read_or_owe("screens", st)
-  self.station_memory_read_or_owe("terminals", st)
+  // (its terminals once a run: a stream come back is told the list it missed, `#goesOn`)
+  if !resumed || self.screens.confirms.get(screens_key("terminals", st)).unwrap_or(0L) == 0L {
+    self.station_memory_read_or_owe("terminals", st)
+  }
   // (its logins likewise, once read on its link; its rigs and devices only while its workspace's are shown)
   self.machine_logins_stream_opened(st)
-  self.rigs_devices_stream_opened(st)
-  self.plugins_stream_opened(st)
-  self.station_choices_opened(st)
-  // (each Slack connect's app, behind everything else: `#slackConnects`)
-  self.slack_apps_again(st)
+  if !resumed { self.rigs_devices_stream_opened(st) }
+  // (only currently subscribed `slackApp` topics on `st`)
+  if !resumed { self.slack_apps_shown_again(st) }
   // (its use followed again where shown, and what moves to another read again where shown: `#linkChange`)
   self.resources_tune()
   self.moves_again(st)
+  // (foreground & shown-only stream reads NEVER wait on `reconnect_bg_slots`)
+  self.usage_stream_opened(st, resumed)
+  self.workloads_stream_opened(st, resumed)
+  self.jobs_stream_opened(st, resumed)
+  // (the logs shown read again as its stream opens: `sync.ts`' reconnect `readLog`)
+  self.job_logs_opened(st)
+  // (the transcripts shown read up to date: a first read may have failed while it was away, `#catchUpShown`)
+  self.transcript_stream_opened(st)
+  self.retry_open_chats_on_stream_open(st)
+  // (its threads and sessions listed, then its history brought in the background: `snapshot`, `#historyStart`;
+  // skipped when resumed with `stillfail-resumed: 1`)
+  if resumed {
+    self.history_stream_resumed(st, restored=restored)
+  } else {
+    self.history_stream_opened(st)
+  }
+  // (background reconnect fan-out held to `RECONNECT_BG_BUDGET` bytes across stations, three cold at once)
+  self.start_reconnect_bg(st, resumed)
+}
+
+fn ClientCore::start_reconnect_bg(self : ClientCore, st : String, resumed : Bool) -> Unit {
+  if !self.reconnect_bg_slots.take(st, front=self.focus_shows_station(st)) {
+    let next_resumed = match self.reconnect_bg_queued.get(st) {
+      Some(prev) => prev && resumed
+      None => resumed
+    }
+    self.reconnect_bg_queued.set(st, next_resumed)
+    return
+  }
+  self.reconnect_bg_queued.remove(st)
+  self.reconnect_bg_seq += 1L
+  let bg = ReconnectBgScope::{ st: st, token: self.reconnect_bg_seq, pending: 1, released: false }
+  self.reconnect_bg_scopes.set(st, bg)
+  let prev_active = self.active_reconnect_bg
+  self.active_reconnect_bg = Some(bg)
+  self.run_reconnect_bg_block(st, resumed)
+  self.active_reconnect_bg = prev_active
+  self.reconnect_bg_step_done(bg)
+}
+
+fn ClientCore::reconnect_bg_step_done(self : ClientCore, bg : ReconnectBgScope) -> Unit {
+  if bg.released {
+    return
+  }
+  bg.pending -= 1
+  if bg.pending > 0 {
+    return
+  }
+  bg.released = true
+  match self.reconnect_bg_scopes.get(bg.st) {
+    Some(cur) if cur.token == bg.token => {
+      self.reconnect_bg_scopes.remove(bg.st)
+      self.reconnect_bg_slots.release(bg.st)
+      self.reconnect_bg_pump()
+    }
+    _ => ()
+  }
+}
+
+fn ClientCore::reconnect_bg_pump(self : ClientCore) -> Unit {
+  let mut turn = self.reconnect_bg_slots.turns()
+  while turn.length() > 0 {
+    for st in turn {
+      let resumed = self.reconnect_bg_queued.get(st).unwrap_or(false)
+      self.reconnect_bg_queued.remove(st)
+      if self.station_read_open(st) && self.station_transport_of(st).is_some() {
+        self.start_reconnect_bg(st, resumed)
+      }
+      self.reconnect_bg_slots.settle(st)
+    }
+    turn = self.reconnect_bg_slots.turns()
+  }
+}
+
+/// What an answer brought weighs its kind's next read of the same key (`read_slots.pion` `heard`, `sync.ts`
+/// `#slotsHeard`): a station's `/usage` (all its parts while one read is out), its `/profiles/pace`, an archived-chat
+/// page, a window's `/usage/workload` (by its read out: `workload_out`), and whatever comes while its background
+/// reconnect reads are out (weighed as one batch). Told of the body as it came over the link, before it is decoded
+/// (`with_reported_replies`), as `requests.ts` counts it.
+fn ClientCore::slots_heard(self : ClientCore, st : String, path : String, bytes : Int) -> Unit {
+  if path.starts_with("/usage/workload?") {
+    match self.workload_out.get(st + "\n" + path) {
+      Some(k) => self.workload_places.heard(k, bytes)
+      None => ()
+    }
+  } else if path.starts_with("/usage?") {
+    self.station_usage.places.heard(st, bytes)
+  } else if path.starts_with("/profiles/pace?") {
+    self.pace_slots.heard(st, bytes)
+  } else if path.starts_with("/chats?archived=1&page=") {
+    self.archive_slots.heard(st, bytes)
+  }
+  if self.reconnect_bg_slots.holds(st) {
+    self.reconnect_bg_slots.heard(st, bytes)
+  }
+}
+
+fn ClientCore::reconnect_bg_forget(self : ClientCore, st : String) -> Unit {
+  match self.reconnect_bg_scopes.get(st) {
+    Some(bg) => {
+      bg.released = true
+      self.reconnect_bg_scopes.remove(st)
+    }
+    None => ()
+  }
+  self.reconnect_bg_queued.remove(st)
+  self.reconnect_bg_slots.forget(st)
+  self.reconnect_bg_pump()
+}
+
+fn ClientCore::reconnect_bg_forget_workspace(self : ClientCore, ws : String) -> Unit {
+  let prefix = ws + "/"
+  let gone : Array[String] = []
+  for st in self.reconnect_bg_scopes.keys() {
+    if st.starts_with(prefix) { gone.push(st) }
+  }
+  for st in gone {
+    match self.reconnect_bg_scopes.get(st) {
+      Some(bg) => bg.released = true
+      None => ()
+    }
+    self.reconnect_bg_scopes.remove(st)
+  }
+  let qgone : Array[String] = []
+  for st in self.reconnect_bg_queued.keys() {
+    if st.starts_with(prefix) { qgone.push(st) }
+  }
+  for st in qgone {
+    self.reconnect_bg_queued.remove(st)
+  }
+  self.reconnect_bg_slots.forget_where(fn(st : String) -> Bool { st.starts_with(prefix) })
+  self.reconnect_bg_pump()
+}
+
+fn ClientCore::reconnect_bg_clear(self : ClientCore) -> Unit {
+  for st in self.reconnect_bg_scopes.keys() {
+    match self.reconnect_bg_scopes.get(st) {
+      Some(bg) => bg.released = true
+      None => ()
+    }
+  }
+  self.reconnect_bg_scopes.clear()
+  self.reconnect_bg_queued.clear()
+  self.reconnect_bg_slots.clear()
+}
+
+fn ClientCore::run_reconnect_bg_block(self : ClientCore, st : String, resumed : Bool) -> Unit {
+  if !resumed { self.drive_transfers_stream_opened(st) }
+  self.projects_info_station_back(st)
+  self.plugins_stream_opened(st)
+  self.station_choices_opened(st)
   // (the person's progress choice and drafts of 待派发 carried to it; a stream come back resumed is told again what it
   // missed, so only what it is owed: `progress.ts` / `board-drafts.ts` `install`'s `read` and `resumed`)
   if !resumed || self.progress_owed_to(st) {
     self.progress_carry(st)
+  }
+  if !resumed || self.inbox_owed_to(st) {
+    self.inbox_carry(st)
   }
   if !resumed || self.board_owed_to(st) {
     self.board_carry(st)
@@ -437,20 +779,6 @@ fn ClientCore::station_stream_opened(
     }
   }
   self.memberships_station_back(st)
-  self.usage_stream_opened(st, resumed)
-  self.jobs_stream_opened(st, resumed)
-  // (the logs shown read again as its stream opens: `sync.ts`' reconnect `readLog`)
-  self.job_logs_opened(st)
-  // (the transcripts shown read up to date: a first read may have failed while it was away, `#catchUpShown`)
-  self.transcript_stream_opened(st)
-  self.retry_open_chats_on_stream_open(st)
-  // (its threads and sessions listed, then its history brought in the background: `snapshot`, `#historyStart`;
-  // skipped when resumed with `stillfail-resumed: 1`)
-  if resumed {
-    self.history_stream_resumed(st, restored=restored)
-  } else {
-    self.history_stream_opened(st)
-  }
   // (this person's chats' grants of their phone, read whole as the station is reached: `adb.ts` `readGrants`)
   if self.adb_owner_at(st).is_some() {
     self.adb_read_grants_k(st, fn() -> Unit { () })
@@ -461,10 +789,12 @@ fn ClientCore::station_stream_opened(
 pub fn ClientCore::station_memory_told(self : ClientCore, st : String, name : String, data : base_codec::Json) -> Unit {
   if name == "stationMarks" && j_str(data, "workspace") == choose_scope_of(st) {
     self.read_station_marks(st)
+  } else if name == "moves-current" {
+    self.moves_current(st)
   } else if name == "overview-pace" {
-    self.read_profile_pace_if_shown(st)
+    self.read_profile_pace_if_shown(st, force=present::cj_true(data, "force"))
   } else if name == "usage" {
-    self.read_profile_pace_if_shown(st)
+    self.read_profile_pace_if_shown(st, force=false)
     self.usage_event_told(st, data)
   } else if name == "chat-moved" {
     self.chat_move_told(st, data)
@@ -487,6 +817,9 @@ pub fn ClientCore::station_memory_told(self : ClientCore, st : String, name : St
     self.rigs_devices_heard(name, st, data)
   } else if name == "machine-logins" || name == "login-screen" {
     self.machine_logins_told(st, name, data)
+  } else if name == "stt.transcript" || name == "stt.ended" {
+    // (what a speech-to-text session begun here heard: `plugin-stt.ts` `installStt`'s `event`)
+    self.stt_told(st, name, data)
   } else if name == "job-log" {
     // (a job's log as it grew: `#event`'s `job-log`)
     self.job_log_told(st, data)
@@ -535,6 +868,8 @@ pub fn ClientCore::station_memory_told(self : ClientCore, st : String, name : St
     self.transcript_live_told(st, data)
   } else if name == "live-rates-opened" {
     self.push_station_rates(st)
+    // (a stream opened, a seamless handover too: what open chats miss asked again on it)
+    self.chat_gaps_stream_opened(st)
   } else if name == "host" {
     // (its machine's reading: kept in its link's memory, `sync.ts` `#event`)
     self.host_told(st, data)
@@ -547,6 +882,10 @@ pub fn ClientCore::station_memory_told(self : ClientCore, st : String, name : St
     // (its person's progress choice changed: `views/progress.ts` takes it only where it names the workspace)
     if cj_string(data, "workspace") == Some(choose_scope_of(st)) {
       self.progress_carry(st)
+    }
+  } else if name == "inboxState" {
+    if cj_string(data, "workspace") == Some(choose_scope_of(st)) {
+      self.inbox_carry(st)
     }
   } else if name == "boardDrafts" {
     // (its person's drafts of 待派发 changed: `views/board-drafts.ts` likewise)
@@ -568,9 +907,11 @@ pub fn ClientCore::topic_hidden(self : ClientCore, topic : protocol::Topic) -> U
   if !self.topic_held_now(key) {
     self.choose.records_by_topic.remove(key)
     self.made.topic_gone(key)
+    if topic.name == "project" || topic.name == "projects" || topic.name == "tags" { self.rows_memo.forget_projects() }
   }
   if topic.name == "profilesOverview" { self.profiles_overview_hidden(topic) }
   if topic.name == "profiles" && !self.topic_held_now(key) { self.profile_rows_memo.remove(self.profiles_scope(topic)) }
+  if topic.name == "usage" || topic.name == "fleet" { self.usage_topic_hidden(topic) }
   self.host_topics_moved(topic)
   self.transcripts_hidden(topic)
   self.rates_topic_moved(topic)

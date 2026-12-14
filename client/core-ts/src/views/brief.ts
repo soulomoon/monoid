@@ -8,7 +8,7 @@ import * as format from "../format.ts";
 import { usageOf } from "../history.ts";
 import { t } from "../i18n.ts";
 import * as jobs from "../jobs.ts";
-import { shownStatus } from "../present.ts";
+import { compactionMetrics, minutesWords, shownStatus } from "../present.ts";
 import { arr as arrU, get as getU } from "../util.ts";
 import { money } from "./usage.ts";
 
@@ -43,10 +43,7 @@ export function workText(turns: unknown, session?: unknown): string | null {
   if (n === 0 || ms <= 0) return null;
   const minutes = Math.round(ms / MINUTE);
   if (minutes < 1) return t("core-views.agent.workUnderMinute");
-  const time = minutes < 60
-    ? t("core-views.agent.minutes", { m: minutes })
-    : t("core-views.agent.hours", { h: Math.trunc(minutes / 60), m: minutes % 60 });
-  return t("core-views.agent.work", { time });
+  return t("core-views.agent.work", { time: minutesWords(minutes) });
 }
 
 /// Its jobs at work now, by what they are: 服务在线：web、api · 在盯着：CI · 1 个任务在跑. None when none is.
@@ -230,13 +227,15 @@ export function workOf(live: unknown): J {
 
 /// The card of `agent` (a chat's agent, ViewsInner `agent`), with its live view (none before it is read): each part
 /// only when it has one. Its account and what is left of it the card takes from the agent as it is.
-export function card(agent: J, live: J, stations?: ReadonlyMap<string, string>): J {
-  const out: J = { work: workText(get(agent, "turns"), get(agent, "session")), jobs: jobsText(get(agent, "jobs")), latest: latestOf(agent, live, stations), attention: [], ...workOf(live) };
-  const u = usageNow(get(agent, "session"), live);
+export function card(agent: J, live: J, stations: ReadonlyMap<string, string> | undefined, now: number): J {
+  const session = get(agent, "session");
+  const cm = compactionMetrics(session, now);
+  const out: J = { work: workText(get(agent, "turns"), session), jobs: jobsText(get(agent, "jobs")), latest: latestOf(agent, live, stations), attention: [], ...workOf(live) };
+  const u = usageNow(session, live);
   const n = (k: string): number => (typeof get(u, k) === "number" ? u[k] : 0);
   if (n("modelCalls") > 0) {
     const { contextPercent, cost } = usageOf(u);
-    out.cost = cost;
+    out.cost = cost !== null && n("unpricedCalls") >= n("modelCalls") ? "—" : cost;
     out.tokens = t("core-views.agent.tokens", { input: format.compactNumber(n("inputTokens")), output: format.compactNumber(n("outputTokens")) });
     if (n("inputTokens") > 0) {
       const percent = format.round((n("cachedTokens") / n("inputTokens")) * 100);
@@ -249,15 +248,38 @@ export function card(agent: J, live: J, stations?: ReadonlyMap<string, string>):
         : { percent: 0, text: used, level: "ok" } satisfies Meter;
       if (contextPercent === null) out.context.unknown = true;
       // How often its runtime session compacted it (what is left of what came early is a summary): said in what its
-      // tile opens.
-      const compactions = get(get(agent, "session"), "compactions");
-      if (typeof compactions === "number" && compactions > 0) out.context.compacted = compactions === 1 ? t("core-views.agent.compacted_one") : t("core-views.agent.compacted", { n: compactions });
+      // tile opens, and as subtitle/tooltip on the tile itself.
+      if (cm.total > 0) {
+        out.context.compacted = cm.total === 1 ? t("core-views.agent.compacted_one") : t("core-views.agent.compacted", { n: cm.total });
+        out.context.compactions = cm.total;
+        if (cm.recent > 0) out.context.compactionsRecent = cm.recent;
+        if (cm.level !== null) out.context.compactionLevel = cm.level;
+        out.context.compactionText = t("core-views.agent.compactionShort", { n: cm.total });
+        out.context.compactionTip = cm.recent > 0 && cm.avgMinutes !== null
+          ? t("core-views.agent.compactionTipFull", { n: cm.total, recent: cm.recent, interval: minutesWords(cm.avgMinutes) })
+          : cm.recent > 0
+            ? t("core-views.agent.compactionTipRecent", { n: cm.total, recent: cm.recent })
+            : cm.avgMinutes !== null
+              ? t("core-views.agent.compactionTipInterval", { n: cm.total, interval: minutesWords(cm.avgMinutes) })
+              : t("core-views.agent.compactionTipTotal", { n: cm.total });
+      }
     }
   }
   // Over a most lowered meanwhile: it comes down once this turn is over.
-  const lowered = get(get(agent, "session"), "context");
-  if (typeof get(get(agent, "session"), "contextBefore") === "number" && typeof lowered === "number") {
+  const lowered = get(session, "context");
+  if (typeof get(session, "contextBefore") === "number" && typeof lowered === "number") {
     out.attention.push({ text: t("core-views.agent.contextCompacts", { window: format.compactNumber(lowered) }), level: "amber" });
+  }
+  // Compaction tension handoff reminder when frequent or high.
+  if (cm.level !== null) {
+    const shownCount = cm.total > 0 ? cm.total : cm.recent;
+    out.attention.push({
+      text: cm.recent > 0
+        ? t("core-views.agent.compactionHandoffRecent", { n: shownCount, recent: cm.recent })
+        : t("core-views.agent.compactionHandoff", { n: shownCount }),
+      level: cm.level,
+      kind: "compaction",
+    });
   }
   // What is wrong, but a quota running out: its account's windows say that.
   for (const a of arr(get(agent, "attention"))) {

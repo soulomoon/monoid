@@ -1,0 +1,238 @@
+import "base_codec"
+import "host_http"
+import "host_mesh"
+import "host_runtime"
+import "host_sessions"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+// The members' read lane on the real sessions actor (host_sessions member_read_lane.pion), a store on disk, real
+// threads: a read held on the lane while the actor answers writes and other asks; a read sees the writes before it
+// (its own too); each read result told back to the actor wakes it once; every member read route answers as the
+// actor's own read of it did; none of those read on the actor's connection; the statement table well under its 4096
+// slots.
+
+fn mrl_viewer() -> host_mesh::Viewer {
+  host_mesh::Viewer::{ sub: "u1", email: "lin@example.com", name: "Lin", role: "owner", workspace: "ws1", device: "d1", home: true, lock_base: None, lock_proof: None }
+}
+
+fn mrl_seed(data : String, now_ms : Int64) -> Result[Unit, String] {
+  if !station_sys::mkdir_p(data + "/mesh") { return Err("mkdir mesh") }
+  let _ = station_sys::write_file_atomic(data + "/mesh/cloud.json", "{\"station\":\"st-rl\",\"workspace\":\"ws1\"}".to_bytes())
+  let _ = station_sys::write_file_atomic(data + "/config.json", "{\"lang\":\"en\",\"profiles\":[],\"connects\":[]}".to_bytes())
+  let st = match station_store::Store::open(data + "/stillfail.db") { Ok(x) => x; Err(e) => return Err(e.message) }
+  let at = sql_db::int64_to_json(now_ms - 5000L)
+  let run = fn(sql : String, args : Array[base_codec::Json]) -> Result[Unit, String] {
+    match st.db.run(sql, args) { Ok(_) => Ok(()); Err(e) => Err(sql + ": " + e.message) }
+  }
+  for k in ["s1", "s2"] {
+    run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,ws,created_at,last_active_at,title) VALUES(?1,'chat','thread','claude','cc',?2,?3,'ws1',?4,?4,?5)", [base_codec::json_str(k), base_codec::json_str(data + "/w-" + k), base_codec::json_str("tok-" + k), at, base_codec::json_str("chat " + k)])?
+  }
+  // (chat 1 has no session: a member's message there is an entry and nothing to deliver; chat 2 is s1's)
+  run("INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at) VALUES(1,'chat','CHAT','ts-1','one','lin@example.com',?1)", [at])?
+  run("INSERT INTO threads(id,surface,channel,thread_ts,title,home,created_by,created_at) VALUES(2,'chat','CHAT','ts-2','two','s1','lin@example.com',?1)", [at])?
+  run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(2,'s1','chat',?1)", [at])?
+  for n in 1..<4 {
+    run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(1,?1,'message','person','lin@example.com',?2,?3,?4)", [base_codec::json_int(n), base_codec::json_str("hello " + n.to_string()), base_codec::json_str("m" + n.to_string()), at])?
+  }
+  run("INSERT INTO entries(thread,n,kind,author_kind,author,text,ts,at) VALUES(2,1,'message','agent','s1','from s1','a1',?1)", [at])?
+  st.close()
+  Ok(())
+}
+
+fn test_member_read_lane_e2e(w : World, base : String) -> Result[Unit, String] {
+  let data = base + "/read-lane"
+  let now_ms = clock_now_ms(w)
+  mrl_seed(data, now_ms)?
+  let db_path = data + "/stillfail.db"
+  let admin_box = w7b_pub_box()?
+  let events_box = w7b_pub_box()?
+  let req_box = w7b_req_box()?
+  let ready : Channel[Bool] = Channel::new(1)
+  let stop_actor = host_runtime::CancelToken::new()
+  let plane = host_mesh::PlaneInbox::new()
+  let outcome : Channel[Result[Unit, String]] = Channel::new(1)
+  // (the held read's gate: let go on every way out, or its lane thread would hold the actor's stop)
+  let entered : Channel[Bool] = Channel::new(1)
+  let release : Channel[Bool] = Channel::new(1)
+  let released = AtomicInt::new(0)
+  scope(w, fn(s : Scope) -> Unit {
+    let data_c = data
+    let admin_c = admin_box
+    let events_c = events_box
+    let req_c = req_box
+    let ready_c = ready
+    let stop_c = stop_actor
+    let plane_c = plane
+    spawn(s, fn() -> Unit {
+      let _ = host_sessions::run(w, data_c, "", 0, admin_c, events_c, req_c, ready_c, stop_c, plane=Some(plane_c))
+    })
+    let res : Result[Unit, String] = (fn() -> Result[Unit, String] {
+      if ready.recv() != Some(true) { return Err("host_sessions::run not ready") }
+      let _ = req_box.send(host_sessions::Request::Serving)
+      host_sessions::wake()
+      let (mq_opt, _) = w7b_drain_plane_queues(w, plane)
+      let (mq, mq_wid) = match mq_opt { Some(pair) => pair; None => return Err("missing MemberQueue") }
+      let viewer = mrl_viewer()
+      let hdrs = "{\"stillfail-lang\":\"en\"}"
+      let mut tok = 7000L
+      let put = fn(method : String, path : String, body : String) -> Int64 {
+        let t = tok
+        tok += 1L
+        let _ = mq.put(host_mesh::MemberNote::Asked(host_mesh::MemberAsk::new(viewer, method, path, hdrs, body, t, plane)))
+        w7b_wake_mesh(mq_wid)
+        t
+      }
+      let told = fn(t : Int64, what : String) -> Result[(Int, String), String] {
+        match ssr_await_member_told(plane, t) { Some(x) => Ok(x); None => Err(what + ": no answer") }
+      }
+      let ask = fn(method : String, path : String, body : String) -> Result[(Int, String), String] { told(put(method, path, body), method + " " + path) }
+      // (an ask answered: the actor is past its start, where it started the lane)
+      let (st_first, _) = ask("GET", "/status", "")?
+      if st_first != 200 { return Err("GET /status first: " + st_first.to_string()) }
+      let lane = match host_sessions::member_read_lane_for(data) { Some(l) => l; None => return Err("no read lane started for the store") }
+
+      // 1. A read held on the lane (a thread of it taken, its snapshot not begun) while the actor answers two writes and
+      //    a read of its own memory: each answered; once let go the held read answers 200 with both writes in it.
+      lane.hold_next(entered, release)
+      let held = put("GET", "/threads/2/entries", "")
+      match entered.recv_timeout(5000L) { Ok(Some(true)) => (); _ => return Err("the held read never reached the lane") }
+      let (st_msg, b_msg) = ask("POST", "/threads/2/messages", "{\"text\":\"written while held\"}")?
+      if st_msg != 200 { return Err("POST message while a read is held: " + st_msg.to_string() + " " + b_msg) }
+      let (st_keep, b_keep) = ask("PUT", "/threads/1/keep", "{}")?
+      if st_keep != 200 || !b_keep.contains("\"kept\":true") { return Err("PUT keep while a read is held: " + st_keep.to_string() + " " + b_keep) }
+      let (st_status, _) = ask("GET", "/status", "")?
+      if st_status != 200 { return Err("GET /status while a read is held: " + st_status.to_string()) }
+      released.store(1)
+      let _ = release.send(true)
+      let (st_held, b_held) = told(held, "the held read")?
+      if st_held != 200 || !b_held.contains("written while held") || !b_held.contains("from s1") {
+        return Err("the held read, let go, must see what was written meanwhile: " + st_held.to_string() + " " + b_held)
+      }
+      // (what the actor's own connection read serving members' reads, as the lane's meter account says it once the
+      // actor answered an ask after them that reads nothing there (`GET /devices`, held to that by the equivalence
+      // case): only routes the actor answers itself (`/status`, a chat's unknown action) add to it, none sent on)
+      let actor_reads = fn() -> Result[Int, String] {
+        let (_, _) = ask("GET", "/devices", "")?
+        match base_codec::json_get(lane.status_json(), "actorReads") { Some(Num(n, _)) => Ok(n.to_int()); _ => Err("no actorReads: " + base_codec::json_stringify(lane.status_json())) }
+      }
+      let reads_before = actor_reads()?
+      // (a member's own write read straight after it)
+      let (_, _) = ask("POST", "/threads/2/messages", "{\"text\":\"mine then read\"}")?
+      let (st_own, b_own) = ask("GET", "/threads/2/entries", "")?
+      if st_own != 200 || !b_own.contains("mine then read") { return Err("read your own write: " + st_own.to_string() + " " + b_own) }
+
+      // 2. One send, one wake: two timelines' ends told back to the actor (`TimelineEnd`); without any extra ask to
+      //    wake the actor, the two `wake()`s alone deliver both ends.
+      // (counted as the actor takes each, not by the rows it writes: a store another writer holds puts those off)
+      let ends_before = lane.timeline_ends_taken()
+      let (st_t1, _) = ask("GET", "/sessions/s1/timeline", "")?
+      let (st_t2, _) = ask("GET", "/sessions/s2/timeline", "")?
+      if st_t1 != 200 || st_t2 != 200 { return Err("timelines: " + st_t1.to_string() + " " + st_t2.to_string()) }
+      let ends_deadline = clock_monotonic_us() + 5000000L
+      while lane.timeline_ends_taken() - ends_before < 2 && clock_monotonic_us() < ends_deadline {
+        sleep_ms(w, 10)
+      }
+      let taken = lane.timeline_ends_taken() - ends_before
+      if taken != 2 { return Err("both timelines' ends taken by the actor without another ask, got " + taken.to_string()) }
+      let (_, _) = ask("PUT", "/threads/2/keep", "{}")?
+      let chk = match sql_db::Db::attach(db_path, wait_ms=5000) { Ok(d) => d; Err(e) => return Err(e.message) }
+
+      // (the names the actor keeps of who spoke, which it hands every read: the asker's, as it took them in)
+      let names : Array[(String, String)] = [(viewer.email, viewer.name)]
+      // 3. Every member read route answers as the actor's own read of it did (same reader route, readops, store).
+      let routes : Array[(String, String, String)] = [
+        ("GET", "/chats", ""), ("GET", "/chats?archived=1", ""), ("GET", "/chats?marks=1&own=1", ""), ("GET", "/chats?shared=1", ""),
+        ("GET", "/sessions", ""), ("GET", "/sessions/s1", ""), ("GET", "/sessions/s2/timeline", ""), ("GET", "/threads", ""),
+        ("GET", "/threads/1", ""), ("GET", "/threads/2", ""), ("GET", "/threads/1/entries", ""), ("GET", "/threads/1/entries?after=1", ""),
+        ("GET", "/threads/1/letters", ""), ("GET", "/jobs", ""),
+        ("POST", "/changed/chats", "{}"), ("POST", "/changed/threads", "{}"), ("POST", "/changed/sessions", "{}"), ("POST", "/changed/shared", "{}"),
+      ]
+      for r in routes {
+        let (method, path, body) = r
+        let (st_lane, b_lane) = ask(method, path, body)?
+        let before = host_sessions::read_as_actor_did(chk, data, names, viewer, method, path, hdrs, body, clock_now_ms(w))
+        if st_lane != before.status || b_lane != before.body {
+          chk.close()
+          return Err(method + " " + path + " on the lane: " + st_lane.to_string() + " " + b_lane + "\n  as the actor read it: " + before.status.to_string() + " " + before.body)
+        }
+      }
+      // (reads a route of the actor's own makes by its op: a transcript, a widget's state, an unknown action of a chat)
+      let (st_tr, b_tr) = ask("GET", "/sessions/s1/transcript", "")?
+      let tr = host_sessions::read_op_as_actor_did(chk, data, names, "en", "transcriptFile", [("key", base_codec::json_str("s1")), ("lang", base_codec::json_str("en"))], clock_now_ms(w))
+      if st_tr != tr.status || b_tr != tr.body { chk.close(); return Err("transcript on the lane: " + st_tr.to_string() + " " + b_tr + " / " + tr.status.to_string() + " " + tr.body) }
+      let (st_ws, b_ws) = ask("GET", "/sessions/s1/widget-state?path=w.json", "")?
+      let ws = host_sessions::read_op_as_actor_did(chk, data, names, "en", "widgetState", [("key", base_codec::json_str("s1")), ("lang", base_codec::json_str("en")), ("path", base_codec::json_str("w.json"))], clock_now_ms(w))
+      if st_ws != ws.status || b_ws != ws.body { chk.close(); return Err("widget state on the lane: " + st_ws.to_string() + " " + b_ws + " / " + ws.status.to_string() + " " + ws.body) }
+      // (a chat or session the asker does not see: answered by the actor's own check before any read, `unseen`)
+      for p in ["/threads/9", "/sessions/nope", "/threads/9/entries"] {
+        let (st_un, b_un) = ask("GET", p, "")?
+        if st_un != 404 || !b_un.contains("station.refused.chat.gone") { chk.close(); return Err("GET " + p + " unseen: " + st_un.to_string() + " " + b_un) }
+      }
+      // (the usage pages and a write answered with its view: the actor's fields for each op, built here as it built them)
+      let vj = base_codec::json_obj([
+        ("sub", base_codec::json_str(viewer.sub)), ("email", base_codec::json_str(viewer.email)), ("name", base_codec::json_str(viewer.name)),
+        ("role", base_codec::json_str(viewer.role)), ("workspace", base_codec::json_str(viewer.workspace)), ("home", base_codec::json_bool(viewer.home)),
+        ("device", base_codec::json_str(viewer.device)),
+      ])
+      let i64_max = base_codec::json_str("9223372036854775807")
+      let quarter = 900000L
+      let wl_to = (now_ms / quarter) * quarter - quarter
+      let wl_from = wl_to - 4L * quarter
+      let ops : Array[(String, String, String, String, Array[(String, base_codec::Json)])] = [
+        ("GET", "/usage/calls/s1", "", "usageCalls", [
+          ("session", base_codec::json_str("s1")), ("from", base_codec::json_str("-9223372036854775808")), ("to", i64_max), ("beforeAt", i64_max),
+          ("beforeSeq", i64_max), ("limit", base_codec::json_int(100)), ("viewer", vj),
+        ]),
+        ("GET", "/usage", "", "usage", [
+          ("lang", base_codec::json_str("en")), ("from", base_codec::json_str("0")), ("to", i64_max), ("tz", base_codec::json_str("0")),
+          ("reading", base_codec::json_bool(false)), ("viewer", vj), ("history", base_codec::json_bool(false)),
+        ]),
+        ("GET", "/usage/workload?from=" + wl_from.to_string() + "&to=" + wl_to.to_string() + "&stepMs=900000", "", "usageWorkload", [
+          ("from", base_codec::json_str(wl_from.to_string())), ("to", base_codec::json_str(wl_to.to_string())), ("stepMs", base_codec::json_str("900000")),
+          ("asOf", base_codec::json_str(wl_to.to_string())), ("viewer", vj),
+        ]),
+        ("POST", "/sessions/s2/archive", "{}", "summary", [("key", base_codec::json_str("s2")), ("lang", base_codec::json_str("en"))]),
+      ]
+      for o in ops {
+        let (method, path, body, op, fields) = o
+        let (st_lane, b_lane) = ask(method, path, body)?
+        let before = host_sessions::read_op_as_actor_did(chk, data, names, "en", op, fields, clock_now_ms(w))
+        if st_lane != before.status || b_lane != before.body {
+          chk.close()
+          return Err(method + " " + path + " on the lane: " + st_lane.to_string() + " " + b_lane + "\n  as the actor read it (" + op + "): " + before.status.to_string() + " " + before.body)
+        }
+      }
+      // 4. Nothing read on the actor's connection for the reads above, all sent on to the lane.
+      let reads_after = actor_reads()?
+      if reads_after != reads_before { chk.close(); return Err("reads on the actor's connection: " + (reads_after - reads_before).to_string() + " " + base_codec::json_stringify(lane.status_json())) }
+      let (st_probe, b_probe) = ask("GET", "/threads/1/nothing", "")?
+      if st_probe != 404 || !b_probe.contains("no route GET /threads/1/nothing") { chk.close(); return Err("an unknown action of a chat there: " + st_probe.to_string() + " " + b_probe) }
+      let (st_gone, _) = ask("GET", "/threads/77/nothing", "")?
+      if st_gone != 404 { chk.close(); return Err("an unknown action of a chat not there: " + st_gone.to_string()) }
+      chk.close()
+
+      // 5. The statement table well under its 4096 slots.
+      let (st_s, b_s) = ask("GET", "/status", "")?
+      if st_s != 200 { return Err("GET /status " + st_s.to_string()) }
+      let lane_st = match base_codec::json_parse(b_s) {
+        Ok(j) => match base_codec::json_get(j, "edge") { Some(e) => match base_codec::json_get(e, "readLane") { Some(x) => x; None => return Err("no readLane in /status: " + b_s) }; None => return Err("no edge in /status") }
+        Err(e) => return Err("status json: " + e)
+      }
+      match base_codec::json_get(lane_st, "actorReads") { Some(Num(_, _)) => (); _ => return Err("no actorReads in /status: " + base_codec::json_stringify(lane_st)) }
+      let (_, _, _, stmts_most) = sql_db::table_use()
+      if stmts_most > 2048L { return Err("statement table at most " + stmts_most.to_string() + " of 4096 slots") }
+      Ok(())
+    })()
+    if released.load() == 0 { let _ = release.send(true) }
+    host_runtime::cancel(stop_actor)
+    req_box.stop()
+    host_sessions::wake()
+    let _ = outcome.send(res)
+  })
+  match outcome.try_recv() {
+    Ok(Some(r)) => r
+    _ => Err("read lane scope produced no outcome")
+  }
+}

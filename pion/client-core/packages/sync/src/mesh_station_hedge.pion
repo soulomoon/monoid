@@ -1,0 +1,512 @@
+// A station's requests that may be asked again, and its `/events` stream, raced up to their heads (`mesh-wire.ts`
+// `request`'s `repeats`): asked on their link; on another way as well where not answered within what that way is
+// expected to take (`Mesh::hedge_after`, `Mesh::standby`), or on the link put in its place where it is replaced
+// meanwhile (`Mesh::replaced_k`), the first head taken and every other let go of at once; one lost with its link asked
+// again on the next, `STATION_LOST_TRIES` times while each it goes on is found closed. A write with no key of its own
+// is asked once, as ever. The way an `/events` stream came on, taken for gone when it goes silent (`drop_events_way`).
+
+import "base_codec"
+import "effect"
+import "mesh"
+
+/// Whether a request may be asked more than once (`mesh-wire.ts` `mayRepeat`): a `GET`, one that only reads
+/// (`stillfail-reads`), or a write with its key of its own to a station that said it keeps a write to once.
+fn MeshStationTransport::repeats(self : MeshStationTransport, method_name : String, headers : Array[(String, String)]) -> Bool {
+  se_ascii_lower(method_name) == "get" ||
+  header_said(headers, "stillfail-reads").is_some() ||
+  (self.idempotent && header_said(headers, "idempotency-key").is_some())
+}
+
+/// `k`, the station noted as one that keeps a write to once as a reply of it says so (`mesh-wire.ts` `IDEMPOTENT`).
+fn MeshStationTransport::idempotent_noted(self : MeshStationTransport, k : (effect::Exit[HttpReply]) -> Unit) -> (effect::Exit[HttpReply]) -> Unit {
+  fn(ex : effect::Exit[HttpReply]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded(r) => if header_said(r.headers, "stillfail-idempotent").is_some() { self.idempotent = true }
+      _ => ()
+    }
+    k(ex)
+  }
+}
+
+/// An `/adb` ask's body saying this device as the phone it is asked for.
+fn MeshStationTransport::adb_payload(self : MeshStationTransport, method_name : String, path : String, body : Bytes) -> Bytes {
+  if path != "/adb" || method_name != "POST" {
+    return body
+  }
+  match (base_codec::json_parse(body.to_string()), self.device_id()) {
+    (base_codec::JsonParseResult::Ok(j), Some(phone)) =>
+    match base_codec::json_get(j, "adb") {
+      Some(ask) => base_codec::json_stringify(base_codec::json_obj([("adb", j_set_field(ask, "phone", base_codec::json_str(phone)))])).to_bytes()
+      None => body
+    }
+    _ => body
+  }
+}
+
+/// The head of what `ask` asks on `link`, raced as `mesh-wire.ts` races it: on `link`; on the link `pick` gives in its
+/// place where it is replaced meanwhile; on a standby way after `hedge_after` where `hedge`; the first head taken and
+/// the rest let go of (`Reply::cancel`), so none is left open on the station. One failed as its link was (`mesh_lost`)
+/// is asked again on the link `pick` gives, at most `STATION_LOST_TRIES` times, again only while each it was asked on
+/// is closed; anything else (a refusal, a station too old, any status) is told as it came.
+fn MeshStationTransport::head_race_k(
+  self : MeshStationTransport,
+  link : mesh::Link,
+  ask : (mesh::Link, (effect::Exit[mesh::Reply]) -> Unit) -> Unit,
+  pick : ((effect::Exit[mesh::Link]) -> Unit) -> Unit,
+  hedge : Bool,
+  tries : Int,
+  k : (effect::Exit[(mesh::Link, mesh::Reply)]) -> Unit,
+) -> Unit {
+  let on = fn(l : mesh::Link, out : effect::Exit[mesh::Reply]) -> effect::Exit[(mesh::Link, mesh::Reply)] {
+    match out {
+      effect::Exit::Succeeded(r) => effect::Exit::Succeeded((l, r))
+      effect::Exit::Failed(e) => effect::Exit::Failed(e)
+      effect::Exit::Interrupted => effect::Exit::Interrupted
+    }
+  }
+  let m = match self.mesh_inst {
+    Some(m) => m
+    None => {
+      ask(link, fn(out : effect::Exit[mesh::Reply]) -> Unit { k(on(link, out)) })
+      return
+    }
+  }
+  // (`lost_on`: the link it was lost on; `spent`: the tries it took, one more where it was asked on another way as well)
+  let lost = fn(e : effect::EffectError, lost_on : mesh::Link, spent : Int) -> Unit {
+    let tried = tries + spent
+    if !mesh_lost(e) || tried >= STATION_LOST_TRIES || (tried > 0 && lost_on.ended().is_none()) || effect::is_interrupted() {
+      k(effect::Exit::Failed(e))
+      return
+    }
+    // (a link gone let go of here too: the next is the mesh's own)
+    match self.active_link {
+      Some(a) if a.uid == lost_on.uid && !a.usable() => {
+        self.active_link = None
+        self.live_link_admitted_epoch = 0L
+      }
+      _ => ()
+    }
+    pick(fn(pex : effect::Exit[mesh::Link]) -> Unit {
+      match pex {
+        effect::Exit::Succeeded(next) => self.head_race_k(next, ask, pick, hedge, tried + 1, k)
+        effect::Exit::Failed(e2) => k(effect::Exit::Failed(e2))
+        effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      }
+    })
+  }
+  if tries > 0 {
+    // (asked again on the next link: as it is, `mesh-wire.ts`)
+    ask(link, fn(out : effect::Exit[mesh::Reply]) -> Unit {
+      match out {
+        effect::Exit::Failed(e) => lost(e, link, 0)
+        other => k(on(link, other))
+      }
+    })
+    return
+  }
+  let started = self.sh.rt.now()
+  let rt = self.sh.rt
+  let race = HeadRace::{ replies: [None, None], alternate: None, by_standby: false, primary_error: None, alt_error: None, alt_done: false, decided: effect::Deferred::new() }
+  let primary_failed : effect::Deferred[effect::EffectError] = effect::Deferred::new()
+  // (its own fibers, each interrupted as the race is decided, never waited for: a dial under way on the other way
+  // never holds back the head taken, nor an interruption)
+  let primary = rt.fork_quiet_named("station head", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    ask(link, fn(out : effect::Exit[mesh::Reply]) -> Unit {
+      match out {
+        effect::Exit::Succeeded(r) => race.took(0, r)
+        effect::Exit::Failed(e) => {
+          race.primary_error = Some(e)
+          let _ = primary_failed.succeed(e)
+          if race.alt_done { race.settle(HEAD_FAILED) }
+        }
+        effect::Exit::Interrupted => {
+          let _ = primary_failed.fail(effect::EffectError::Interrupt)
+          race.settle(HEAD_INTERRUPTED)
+        }
+      }
+      fk(effect::Exit::Succeeded(()))
+    })
+  })
+  let again = rt.fork_quiet_named("station head again", fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    let ended = fn(e : Option[effect::EffectError]) -> Unit {
+      race.alt_error = e
+      race.alt_done = true
+      if race.primary_error.is_some() { race.settle(HEAD_FAILED) }
+      fk(effect::Exit::Succeeded(()))
+    }
+    let go = fn(other : mesh::Link) -> Unit {
+      if other.uid == link.uid {
+        ended(None)
+        return
+      }
+      race.alternate = Some(other)
+      ask(other, fn(out : effect::Exit[mesh::Reply]) -> Unit {
+        match out {
+          effect::Exit::Succeeded(r) => {
+            race.took(1, r)
+            fk(effect::Exit::Succeeded(()))
+          }
+          effect::Exit::Failed(e) => ended(Some(e))
+          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+        }
+      })
+    }
+    effect::race_first_k(
+      // (its link replaced: asked on the one in its place)
+      fn(rk : (effect::Exit[Option[mesh::Link]]) -> Unit) -> Unit {
+        m.replaced_k(link, fn(ex : effect::Exit[Unit]) -> Unit {
+          match ex {
+            effect::Exit::Succeeded(_) => rk(effect::Exit::Succeeded(None))
+            effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+            effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+          }
+        })
+      },
+      // (slow on its way: asked on a standby as well; with none, or no hedging, it ends as the primary fails)
+      fn(rk : (effect::Exit[Option[mesh::Link]]) -> Unit) -> Unit {
+        if hedge {
+          let standby_of = fn(l : mesh::Link) -> Option[mesh::Link] { m.standby(l) }
+          wait_standby_k(link, primary_failed, m.hedge_after(link), standby_of, fn(ex : effect::Exit[mesh::Link]) -> Unit {
+            match ex {
+              effect::Exit::Succeeded(l) => rk(effect::Exit::Succeeded(Some(l)))
+              effect::Exit::Failed(e) => rk(effect::Exit::Failed(e))
+              effect::Exit::Interrupted => rk(effect::Exit::Interrupted)
+            }
+          })
+        } else {
+          primary_failed.wait_k(fn(ex : effect::Exit[effect::EffectError]) -> Unit {
+            match ex {
+              effect::Exit::Succeeded(e) => rk(effect::Exit::Failed(e))
+              _ => rk(effect::Exit::Interrupted)
+            }
+          })
+        }
+      },
+      fn(ex : effect::Exit[Option[mesh::Link]]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded(Some(standby)) => {
+            race.by_standby = true
+            go(standby)
+          }
+          effect::Exit::Succeeded(None) =>
+          pick(fn(pex : effect::Exit[mesh::Link]) -> Unit {
+            match pex {
+              effect::Exit::Succeeded(other) => go(other)
+              effect::Exit::Failed(e) => ended(Some(e))
+              effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+            }
+          })
+          effect::Exit::Failed(e) => ended(Some(e))
+          effect::Exit::Interrupted => fk(effect::Exit::Interrupted)
+        }
+      },
+    )
+  })
+  race.decided.wait_k(fn(dex : effect::Exit[Int]) -> Unit {
+    let code = match dex {
+      effect::Exit::Succeeded(c) => c
+      _ => HEAD_INTERRUPTED
+    }
+    let _ = race.decided.succeed(code)
+    primary.interrupt()
+    again.interrupt()
+    // (every head but the one taken let go of: no stream left open on the station that no one reads)
+    for i in 0..<race.replies.length() {
+      if i != code {
+        match race.replies[i] {
+          Some(reply) => {
+            race.replies[i] = None
+            reply.cancel()
+          }
+          None => ()
+        }
+      }
+    }
+    if code == HEAD_INTERRUPTED {
+      k(effect::Exit::Interrupted)
+    } else if code == HEAD_FAILED {
+      // (asked on another link as well and lost there too: that try counted, its link the one looked at)
+      let (at, spent) = match race.alternate {
+        Some(other) => (other, 1)
+        None => (link, 0)
+      }
+      match (race.primary_error, race.alt_error) {
+        (Some(e), _) => lost(e, at, spent)
+        (None, Some(e)) => lost(e, at, spent)
+        (None, None) => k(effect::Exit::Interrupted)
+      }
+    } else {
+      match race.replies[code] {
+        Some(reply) => {
+          race.replies[code] = None
+          if code == 1 && race.by_standby && race.primary_error.is_none() {
+            m.outran(link, (self.sh.rt.now() - started).to_int())
+          }
+          let on = if code == 0 { link } else { race.alternate.unwrap_or(link) }
+          k(effect::Exit::Succeeded((on, reply)))
+        }
+        None => k(effect::Exit::Interrupted)
+      }
+    }
+  })
+}
+
+let HEAD_FAILED : Int = -1
+let HEAD_INTERRUPTED : Int = -2
+
+/// What a raced head came to (`head_race_k`): the heads come (0 the primary's, 1 the other's), each way's failure, and
+/// how it was decided (`HEAD_FAILED`, `HEAD_INTERRUPTED`, or the head taken), once.
+struct HeadRace {
+  replies : Array[Option[mesh::Reply]]
+  mut alternate : Option[mesh::Link]
+  mut by_standby : Bool
+  mut primary_error : Option[effect::EffectError]
+  mut alt_error : Option[effect::EffectError]
+  mut alt_done : Bool
+  decided : effect::Deferred[Int]
+}
+
+fn HeadRace::settle(self : HeadRace, code : Int) -> Unit {
+  let _ = self.decided.succeed(code)
+}
+
+/// A head come on way `at`: taken where the race is not decided yet, else let go of at once.
+fn HeadRace::took(self : HeadRace, at : Int, reply : mesh::Reply) -> Unit {
+  if self.decided.is_done() {
+    reply.cancel()
+    return
+  }
+  self.replies[at] = Some(reply)
+  self.settle(at)
+}
+
+/// A request that may be asked again (`repeats`), raced up to its head (`head_race_k`) and read whole on the link it
+/// came on; one whose body is timed tells that way how fast it took it (`Mesh::note_speed`).
+fn MeshStationTransport::request_hedged_k(
+  self : MeshStationTransport,
+  link : mesh::Link,
+  method_name : String,
+  path : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+  trace : Option[(String) -> String],
+  may : () -> Bool,
+  told : Option[(Int) -> Unit],
+  k : (effect::Exit[HttpReply]) -> Unit,
+) -> Unit {
+  let sent = wire_only_stripped(headers)
+  let payload = self.adb_payload(method_name, path, body)
+  let times_body = payload.length() >= mesh::speed_min_bytes
+  let asked_at = [self.sh.rt.now()]
+  let ask = fn(l : mesh::Link, done : (effect::Exit[mesh::Reply]) -> Unit) -> Unit {
+    if !may() {
+      done(effect::Exit::Interrupted)
+      return
+    }
+    link_request_head_k(l, method_name, path, sent, payload, trace, may, told, done)
+  }
+  let pick = fn(pk : (effect::Exit[mesh::Link]) -> Unit) -> Unit {
+    self.connect_k(pk, traceparent=header_said(headers, "traceparent").unwrap_or(""), trace_fence=trace, said=hub_fallback_said(headers))
+  }
+  let hedge = header_said(headers, NO_HEDGE_HEADER).is_none()
+  self.head_race_k(link, ask, pick, hedge, 0, fn(ex : effect::Exit[(mesh::Link, mesh::Reply)]) -> Unit {
+    match ex {
+      effect::Exit::Succeeded((on, reply)) =>
+      reply_whole_k(reply, fn(rex : effect::Exit[HttpReply]) -> Unit {
+        match (rex, self.mesh_inst, if times_body { on.speed_key() } else { None }) {
+          (effect::Exit::Succeeded(_), Some(m), Some(wk)) => {
+            let ms = (self.sh.rt.now() - asked_at[0]).to_int()
+            m.note_speed(self.config.peer_id, wk, payload.length(), if ms < 1 { 1 } else { ms })
+          }
+          _ => ()
+        }
+        k(rex)
+      })
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+    }
+  })
+}
+
+/// The station's `/events` stream opened on its link: its head raced (`head_race_k`), then read on the link it came
+/// on, which is the way taken for gone should the stream go silent (`drop_events_way`).
+fn MeshStationTransport::open_events_k(
+  self : MeshStationTransport,
+  path : String,
+  headers : Array[(String, String)],
+  on_headers : (Array[(String, String)]) -> Unit,
+  on_chunk : (Bytes) -> Unit,
+  k0 : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  let trace = self.trace_fence(headers)
+  self.events_asked += 1
+  let asked = self.events_asked
+  self.events_on = Some((asked, None))
+  // (let go of however it ends, unless another was asked since)
+  let k = fn(ex : effect::Exit[Unit]) -> Unit {
+    match self.events_on {
+      Some((n, _)) if n == asked => self.events_on = None
+      _ => ()
+    }
+    k0(ex)
+  }
+  let pick = fn(pk : (effect::Exit[mesh::Link]) -> Unit) -> Unit {
+    self.events_link_k(pk, header_said(headers, "traceparent").unwrap_or(""), trace, said=hub_fallback_said(headers))
+  }
+  let sent = hub_fallback_stripped(headers)
+  let ask = fn(l : mesh::Link, done : (effect::Exit[mesh::Reply]) -> Unit) -> Unit {
+    l.request_k("GET", admin_api_path(path), done, headers=sent, headers_at_send=station_headers_at_send(sent, trace))
+  }
+  pick(fn(cex : effect::Exit[mesh::Link]) -> Unit {
+    match cex {
+      effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+      effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+      effect::Exit::Succeeded(link) =>
+      self.head_race_k(link, ask, pick, header_said(headers, NO_HEDGE_HEADER).is_none(), 0, fn(ex : effect::Exit[(mesh::Link, mesh::Reply)]) -> Unit {
+        match ex {
+          effect::Exit::Succeeded((on, reply)) => {
+            match self.events_on {
+              Some((n, _)) if n == asked => self.events_on = Some((asked, Some(on)))
+              _ => ()
+            }
+            event_reply_k(reply, path, on_headers, on_chunk, k)
+          }
+          effect::Exit::Failed(e) => k(effect::Exit::Failed(e))
+          effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+        }
+      })
+    }
+  })
+}
+
+/// Takes one way to the station for gone (`mesh-wire.ts` `reset`, `WireReply.drop`: `Mesh::drop_way`): `link`, or the
+/// link requests go on where none is named. The link held here let go of where it is that one, so the next request
+/// goes on the way the mesh moved to (or dials anew).
+pub fn MeshStationTransport::drop_way(self : MeshStationTransport, link : Option[mesh::Link] = None) -> Unit {
+  let held = match (link, self.active_link) {
+    (None, _) => true
+    (Some(l), Some(a)) => l.uid == a.uid
+    _ => false
+  }
+  if held {
+    match self.active_link {
+      Some(a) => self.link_admitted_epochs.remove(a.uid)
+      None => ()
+    }
+    self.active_link = None
+    self.live_link_admitted_epoch = 0L
+  }
+  match self.mesh_inst {
+    Some(m) => m.drop_way(self.config.peer_id, link=link, link_scope=self.config.link_scope)
+    None => ()
+  }
+}
+
+/// The `/events` stream on this link gone silent (`link.ts` `lost`): the way its head came on taken for gone, or the
+/// link it was asked on where none came yet (`reset`). A stream not asked here (the Hub carries it) touches no way.
+pub fn MeshStationTransport::drop_events_way(self : MeshStationTransport) -> Unit {
+  match self.events_on {
+    Some((_, on)) => self.drop_way(link=on)
+    None => ()
+  }
+}
+
+/// Told as the station's link is replaced while an `/events` stream is open on it (`mesh-wire.ts` `replaced`: the
+/// mesh's current link as it is asked); never where no stream is asked here or there is no link.
+pub fn MeshStationTransport::events_replaced_k(self : MeshStationTransport, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  match (self.events_on, self.mesh_inst) {
+    (Some(_), Some(m)) =>
+    match m.current(self.config.peer_id, link_scope=self.config.link_scope) {
+      Some(l) => m.replaced_k(l, k)
+      None => effect::never_k(k)
+    }
+    _ => effect::never_k(k)
+  }
+}
+
+/// An `/events` stream's head come: refused as a station too old, an app too old (426) or any other status but 2xx,
+/// its stream let go of then; else its headers told and its body read on.
+fn event_reply_k(
+  reply : mesh::Reply,
+  path : String,
+  on_headers : (Array[(String, String)]) -> Unit,
+  on_chunk : (Bytes) -> Unit,
+  k : (effect::Exit[Unit]) -> Unit,
+) -> Unit {
+  if station_too_old(reply.headers, path) {
+    reply.cancel()
+    k(effect::Exit::Failed(effect::EffectError::Custom("events stream status 426: station_too_old")))
+    return
+  }
+  let status = reply.status
+  if status == 426 {
+    reply.rest_k(fn(bex : effect::Exit[Bytes]) -> Unit {
+      reply.cancel()
+      let body = match bex {
+        effect::Exit::Succeeded(bs) => bs
+        _ => "".to_bytes()
+      }
+      k(effect::Exit::Failed(stream_426_error(body)))
+    })
+    return
+  }
+  if status < 200 || status >= 300 {
+    reply.cancel()
+    k(effect::Exit::Failed(effect::EffectError::Custom("events stream status " + status.to_string())))
+    return
+  }
+  on_headers(reply.headers)
+  read_reply_chunks_k(reply, on_chunk, k)
+}
+
+/// A request asked on `link` under `/admin/api` (`admin_api_path`), up to its head: an `/adb` ask said as the head's own
+/// field (`adb`), never in its body.
+fn link_request_head_k(
+  link : mesh::Link,
+  method_name : String,
+  path : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+  trace : Option[(String) -> String],
+  may : () -> Bool,
+  wrote : Option[(Int) -> Unit],
+  k : (effect::Exit[mesh::Reply]) -> Unit,
+) -> Unit {
+  let adb = if path == "/adb" && method_name == "POST" {
+    match base_codec::json_parse(bytes_to_str(body)) {
+      base_codec::JsonParseResult::Ok(j) => base_codec::json_get(j, "adb")
+      _ => None
+    }
+  } else { None }
+  link.request_k(
+    method_name,
+    admin_api_path(path),
+    k,
+    headers=headers,
+    headers_at_send=station_headers_at_send(headers, trace),
+    may_send=may,
+    wrote=wrote,
+    body=if adb.is_some() { Bytes::new(0) } else { body },
+    more=match adb { Some(ask) => [("adb", ask)]; None => [] },
+  )
+}
+
+/// A reply read whole after its head: its stream let go of however the read ends short.
+fn reply_whole_k(reply : mesh::Reply, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+  let status = reply.status
+  let resp_headers = reply.headers
+  reply.rest_k(fn(bex : effect::Exit[Bytes]) -> Unit {
+    match bex {
+      // (let go of as its task is: the stream under it reset, never left open till the station ends it)
+      effect::Exit::Interrupted => {
+        reply.cancel()
+        k(effect::Exit::Interrupted)
+      }
+      effect::Exit::Failed(e) => {
+        reply.cancel()
+        k(effect::Exit::Failed(e))
+      }
+      effect::Exit::Succeeded(bytes) => k(effect::Exit::Succeeded(HttpReply::{ status: status, headers: resp_headers, body: bytes }))
+    }
+  })
+}

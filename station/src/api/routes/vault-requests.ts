@@ -39,8 +39,8 @@ export type VaultRequestsDeps = {
   events?: Events;
 };
 
-const refuse = (status: number, code: string, error: string, more: Record<string, unknown> = {}): Answer =>
-  json(status, JSON.stringify(refusalFields(error, vaultRefusalCode(code, error), { code, ...more })));
+const refuse = (status: number, code: string, error: string, more: Record<string, unknown> = {}, personal = false): Answer =>
+  json(status, JSON.stringify(refusalFields(error, vaultRefusalCode(code, error, { personal }), { code, ...more })));
 
 /// Preparation is shared; a caller that disconnects stops waiting without cancelling the other callers' work.
 async function preparedBeforeCancel(preparing: Promise<void>, signal?: AbortSignal): Promise<boolean> {
@@ -67,12 +67,12 @@ function body(r: Request): unknown {
 export const routes = ({ secrets, plain, lock, events }: VaultRequestsDeps): Route[] => {
   const locked = (r: Request) => lock(r.viewer.workspace, r.viewer);
   const NEEDS_LOCK = () => refuse(409, "vault_needs_lock", "the vault needs the workspace's security mode (its lock) pinned on this station");
-  /// A decision: taken, or why not.
-  const decide = (r: Request, f: (o: any) => string | null): Answer => {
+  /// A decision: taken, or why not. `personal`: the lock is its members' own (no security mode), told apart in the code.
+  const decide = (r: Request, f: (o: any) => string | null, personal = false): Answer => {
     const o = body(r);
     if (o === null || typeof o !== "object") return refuse(400, "vault_invalid", "a decision, as JSON");
     const why = f(o);
-    return why === null ? json(200, JSON.stringify({ ok: true })) : refuse(409, "vault_refused", why);
+    return why === null ? json(200, JSON.stringify({ ok: true })) : refuse(409, "vault_refused", why, {}, personal);
   };
   const owner = (r: Request) => r.viewer.email.toLowerCase();
   return [
@@ -105,7 +105,7 @@ export const routes = ({ secrets, plain, lock, events }: VaultRequestsDeps): Rou
       pattern: /^\/vault\/grants$/,
       handle: async (r) => {
         const l = locked(r);
-        return l === null ? NEEDS_LOCK() : decide(r, (o) => secrets.grant(l, r.viewer.sub, o as Grant));
+        return l === null ? NEEDS_LOCK() : decide(r, (o) => secrets.grant(l, r.viewer.sub, o as Grant), l.genesis === "");
       },
     },
     {
@@ -149,7 +149,7 @@ export const routes = ({ secrets, plain, lock, events }: VaultRequestsDeps): Rou
       pattern: /^\/vault\/browses$/,
       handle: async (r) => {
         const l = locked(r);
-        return l === null ? NEEDS_LOCK() : decide(r, (o) => secrets.browsed(l, r.viewer.sub, o as BrowseAnswer));
+        return l === null ? NEEDS_LOCK() : decide(r, (o) => secrets.browsed(l, r.viewer.sub, o as BrowseAnswer), l.genesis === "");
       },
     },
     {

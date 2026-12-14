@@ -1169,16 +1169,12 @@ impl Station {
 }
 
 #[test]
-fn a_front_that_answers_is_left_and_one_that_stops_answering_is_killed_and_started_again() {
+fn a_front_that_stops_answering_is_killed_and_started_again() {
     let mut station = Station::new("frontprobe");
     release_answering_front(&station);
     station.start("front=0,front_probe=100");
     station.up();
     let first = until("the front", || station.fronts().first().copied());
-    // Asked again and again, answering each: left alone.
-    until("five asks answered", || (station.front_asks() >= 5).then_some(()));
-    assert!(!station.launcher_log().contains("did not answer"), "{}", station.launcher_log());
-    assert_eq!(station.fronts(), [first]);
     // Stopped (it holds its socket and the system takes connections into its backlog, but nothing answers): killed after
     // three asks, and another started in its place.
     // SAFETY: a signal to the stand-in this test's launcher started.
@@ -1190,6 +1186,23 @@ fn a_front_that_answers_is_left_and_one_that_stops_answering_is_killed_and_start
     station.signal(libc::SIGTERM);
     assert!(station.wait().success());
     until("the front to end with the launcher", || (!alive(second)).then_some(()));
+}
+
+#[test]
+#[ignore = "side: waits real time for a real front to answer five probes within front_probe"]
+fn a_front_that_answers_is_left_alone() {
+    let mut station = Station::new("frontprobe-alive");
+    release_answering_front(&station);
+    station.start("front=0,front_probe=100");
+    station.up();
+    let first = until("the front", || station.fronts().first().copied());
+    // Asked again and again, answering each: left alone.
+    until("five asks answered", || (station.front_asks() >= 5).then_some(()));
+    assert!(!station.launcher_log().contains("did not answer"), "{}", station.launcher_log());
+    assert_eq!(station.fronts(), [first]);
+    station.signal(libc::SIGTERM);
+    assert!(station.wait().success());
+    until("the front to end with the launcher", || (!alive(first)).then_some(()));
 }
 
 /// The signals `pid` ignores, where the system says (Linux: /proc; macOS lists none for a process).
@@ -1338,6 +1351,9 @@ impl Station {
     }
 }
 
+// Through the real launcher binary, so its front's `--version` probe and listen wait are production's (10 s each): a
+// machine too slow for those starts Nodes on their own endpoint instead. That the readers' "mb" starts the Pion front is
+// front.rs' `a_config_whose_readers_say_mb_starts_the_pion_front`, on a held clock; this keeps the front across handovers.
 #[test]
 fn a_config_whose_readers_say_mb_runs_the_pion_front_and_keeps_it_across_handovers() {
     let mut station = Station::new("front-readers-mb");

@@ -14,6 +14,7 @@ import { MachineLogins } from "../src/accounts/machine.ts";
 import { linkCodexAuthSoon } from "../src/agents/machine-logins.ts";
 import { approval, exe, fakeBrowser, fakeKiro, fakeLogin, idToken, machine, sameAs, script, temp, upon } from "./accounts-fakes.ts";
 import { platform, WINDOWS } from "../src/platform/index.ts";
+import { callbackError } from "../src/ops/command-output.ts";
 import { tr } from "../src/ops/i18n.ts";
 import { testClock } from "./hub-fakes.ts";
 
@@ -195,6 +196,43 @@ test("a sign-in's page opens in the station's browser: Claude's loopback page (n
   } finally {
     await logins.close();
   }
+});
+
+test("a sign-in refused on its page in the station's browser says why, without the callback's code or state", async () => {
+  const dir = temp("login");
+  const fake = join(dir, "fake-login");
+  script(fake, fakeLogin(approval(dir).path));
+  const b = fakeBrowser();
+  const logins = new LoginManager(dir, { claude: exe(fake), codex: exe(fake) });
+  logins.attach(b.pages);
+  const wait = (state: LoginState) =>
+    upon((wake) => logins.changes(wake), () => (logins.get("sub")?.state === state ? logins.get("sub") : undefined), `sub ${state}`);
+  try {
+    await logins.start({ id: "sub", runtime: "claude" as const, home: join(dir, "homes", "sub") }, "zh");
+    await wait("needs_code");
+    await logins.openPage("sub", "zh");
+    // Asked for but not moved to: the command can be over before the tab is heard to have moved.
+    b.asks("T1", "http://localhost:54545/callback?error=access_denied&error_description=The+user%0Adenied+it&code=secretcode&state=secretstate");
+    await logins.submitCode("sub", "wrong#y", "zh");
+    const error = (await wait("failed"))!.error!;
+    const [first, ...rest] = error.split("\n");
+    assert.equal(first, tr("zh", "station.login.callbackError", { reason: "access_denied: The user denied it" }));
+    assert.ok(rest.join("\n").includes("invalid code"), "what the command said stays");
+    assert.ok(!error.includes("secretcode") && !error.includes("secretstate"), error);
+    assert.equal(b.tabs.size, 0);
+  } finally {
+    await logins.close();
+  }
+});
+
+test("only a loopback callback's error is read", () => {
+  assert.equal(callbackError("http://127.0.0.1:5000/callback?error=access_denied&state=s"), "access_denied");
+  assert.equal(callbackError("http://[::1]:5000/cb?error_description=on+hold"), "on hold");
+  assert.equal(callbackError("http://localhost:5000/callback?code=c&state=s"), null);
+  assert.equal(callbackError("https://claude.ai/oauth/authorize?error=access_denied"), null);
+  assert.equal(callbackError("about:blank"), null);
+  assert.equal(callbackError(null), null);
+  assert.equal(callbackError(`http://localhost:5000/callback?error=${"x".repeat(400)}`)!.length, 300);
 });
 
 test("device codes and escapes are read", () => {

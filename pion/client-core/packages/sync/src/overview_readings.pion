@@ -1,0 +1,304 @@
+// A station's readings of its machine (`machine`, `disk`, `processes`, `copies`), told raw with every `overview-patch`
+// (`station/src/api/events.ts` `OVERVIEW_REFRESH_KEYS`), some every ten seconds: held in memory over the overview kept,
+// never written, 1:1 with `client/core-ts/src/data.ts` `patchOverview`'s readings and `#readings`. A patch that moves
+// nothing but them writes nothing, makes nothing of the overview again and reads no row: the overview kept keeps the
+// readings of its last write, which every other change writes over with the latest. What is made of the overview kept
+// (`station_part`'s `row` and `chat` of `disk`, `formerly` of `copies.formerly`) moves as the station's own telling
+// does: a disk's free space across its step (`disk_tier`, the station's `normalizeDiskComparable`), or the stations
+// a copy took the place of, is a change of the overview, written whole.
+
+import "base_codec"
+import "protocol"
+import "views"
+
+/// The keys a station tells raw with every patch (`OVERVIEW_REFRESH_KEYS`).
+let READING_KEYS : Array[String] = ["machine", "disk", "processes", "copies"]
+
+/// Free space at most this is low, told in steps of `LOW_DISK_STEP` (`events.ts` `LOW_DISK_BYTES`).
+let LOW_DISK_BYTES : Double = 10737418240.0
+
+let LOW_DISK_STEP : Double = 536870912.0
+
+let PCT_DISK_MIN_STEP : Double = 2147483648.0
+
+let PCT_DISK_MAX_STEP : Double = 4294967296.0
+
+let DISK_HYSTERESIS_DIVISOR : Double = 4.0
+
+/// Each station's readings held over its overview kept, of one database (`db_id`): what each says unlike its overview
+/// kept, by key. Shared by the core and each station's events.
+pub struct OverviewReadings {
+  mut db_id : Int
+  by : Map[String, Array[(String, base_codec::Json)]]
+}
+
+pub fn OverviewReadings::new() -> OverviewReadings {
+  OverviewReadings::{ db_id: -1, by: Map::new() }
+}
+
+/// A station's events' part of it: its readings held (the core's once hooked), whether a batch moved them, told after
+/// it as `on_changed`, as they were before a batch (`before`), and the overview kept as
+/// last written or read here (`kept`: its database, the `station` table's generation then, its fields).
+pub struct StationReadings {
+  mut held : OverviewReadings
+  mut told : Bool
+  mut on_changed : (String) -> Unit
+  mut before : Option[Array[(String, base_codec::Json)]]
+  mut prepared : Option[views::PreparedProfiles]
+  // An unrelated patch over a reloaded row must not absorb an earlier dirty mark.
+  mut pc_reloaded : Bool
+  mut kept : Option[(Int, Int64, Array[(String, base_codec::Json)])]
+  // The overview's text as last written here, field by field (`overview_write_fast.pion`).
+  mut kept_json : Option[OverviewJsonKept]
+}
+
+pub fn StationReadings::new() -> StationReadings {
+  StationReadings::{ held: OverviewReadings::new(), told: false, on_changed: fn(_st : String) -> Unit {}, before: None, prepared: None, pc_reloaded: false, kept: None, kept_json: None }
+}
+
+/// `station`'s readings held for database `db_id` (none: nothing over its overview kept).
+pub fn OverviewReadings::of(self : OverviewReadings, db_id : Int, station : String) -> Array[(String, base_codec::Json)] {
+  if self.db_id != db_id {
+    self.by.clear()
+    self.db_id = db_id
+  }
+  match self.by.get(station) {
+    Some(fs) => fs
+    None => []
+  }
+}
+
+fn OverviewReadings::put(self : OverviewReadings, db_id : Int, station : String, fields : Array[(String, base_codec::Json)]) -> Unit {
+  if self.db_id != db_id {
+    self.by.clear()
+    self.db_id = db_id
+  }
+  if fields.length() == 0 {
+    self.by.remove(station)
+  } else {
+    self.by.set(station, fields)
+  }
+}
+
+/// What is held of the stations `owns` says let go of (a workspace let go of, a station gone).
+pub fn OverviewReadings::drop_stations(self : OverviewReadings, owns : (String) -> Bool) -> Unit {
+  for st in self.by.keys() {
+    if owns(st) { self.by.remove(st) }
+  }
+}
+
+/// `fields` with `readings` over them (each in its place, one it lacks after), as `{ ...overview, ...readings }`.
+pub fn overview_with_readings(fields : Array[(String, base_codec::Json)], readings : Array[(String, base_codec::Json)]) -> Array[(String, base_codec::Json)] {
+  if readings.length() == 0 {
+    return fields
+  }
+  let edits : Map[String, Option[base_codec::Json]] = Map::new()
+  for r in readings {
+    edits.set(r.0, Some(r.1))
+  }
+  overview_with_edits(fields, edits)
+}
+
+fn reading_kind(v : base_codec::Json) -> Int {
+  match v {
+    base_codec::Json::Obj(_) => 0
+    base_codec::Json::Arr(_) => 1
+    base_codec::Json::Num(_, _) => 2
+    base_codec::Json::Str(_) => 3
+    base_codec::Json::Bool(_) => 4
+    _ => 5
+  }
+}
+
+fn reading_num(v : Option[base_codec::Json]) -> Option[Double] {
+  match v {
+    Some(base_codec::Json::Num(n, _)) => Some(n)
+    _ => None
+  }
+}
+
+fn pct_disk_step(total : Double) -> Double {
+  let s = (total / 100.0).floor()
+  if s < PCT_DISK_MIN_STEP { PCT_DISK_MIN_STEP } else if s > PCT_DISK_MAX_STEP { PCT_DISK_MAX_STEP } else { s }
+}
+
+/// A disk's free space as the station tells it apart (`events.ts` `normalizeDiskComparable`'s `freeBytes`): `ok`, or
+/// `low:<n>` / `pct:<n>`, its step held while within a quarter step of `prev` (`diskStepBucket`).
+fn disk_step_label(disk : base_codec::Json, prev : Option[(String, Int, Double)]) -> Option[(String, Int, Double)] {
+  let free = match reading_num(base_codec::json_get(disk, "freeBytes")) {
+    Some(f) => f
+    None => return None
+  }
+  let total = match reading_num(base_codec::json_get(disk, "totalBytes")) {
+    Some(t) => t
+    None => 0.0
+  }
+  let (regime, step) = if free <= LOW_DISK_BYTES {
+    ("low", LOW_DISK_STEP)
+  } else if total > 0.0 && free * 10.0 <= total {
+    ("pct", pct_disk_step(total))
+  } else {
+    return Some(("ok", 0, total))
+  }
+  match prev {
+    Some((r, index, prev_total)) if r == regime => {
+      let prev_step = if regime == "low" { LOW_DISK_STEP } else if prev_total > 0.0 { pct_disk_step(prev_total) } else { 0.0 }
+      if prev_step == step {
+        let margin = (step / DISK_HYSTERESIS_DIVISOR).floor()
+        if free > index.to_double() * step - margin && free < (index.to_double() + 1.0) * step + margin {
+          return Some((regime, index, total))
+        }
+      }
+    }
+    _ => ()
+  }
+  Some((regime, (free / step).floor().to_int(), total))
+}
+
+/// Whether `next` says of a disk what `kept` says, as the station tells them apart: its free space in the same step
+/// (held by the step `kept` is in), all else the same.
+fn disk_tier_same(kept : Option[base_codec::Json], next : base_codec::Json) -> Bool {
+  let k = match kept {
+    Some(base_codec::Json::Obj(fs)) => fs
+    _ => return false
+  }
+  let n = match next {
+    base_codec::Json::Obj(fs) => fs
+    _ => return false
+  }
+  if k.length() != n.length() {
+    return false
+  }
+  for f in n {
+    if f.0 == "freeBytes" {
+      continue
+    }
+    match base_codec::json_obj_get(k, f.0) {
+      Some(v) => if !protocol::json_equal(v, f.1) { return false }
+      None => return false
+    }
+  }
+  let kept_label = disk_step_label(base_codec::Json::Obj(k), None)
+  match (kept_label, disk_step_label(next, kept_label)) {
+    (Some((kr, ki, _)), Some((nr, ni, _))) => kr == nr && (kr == "ok" || ki == ni)
+    (None, None) => protocol::json_equal(base_codec::json_obj_get(k, "freeBytes").unwrap_or(base_codec::Json::Null), base_codec::json_obj_get(n, "freeBytes").unwrap_or(base_codec::Json::Null))
+    _ => false
+  }
+}
+
+/// The readings `edits` leave over `kept` (the overview kept), where they move nothing else: what each reading key says
+/// unlike `kept`. None where they move anything more (another key, a key taken off, a disk across its step, the
+/// stations a copy took the place of): the overview is then written whole.
+fn overview_readings_of(kept : Array[(String, base_codec::Json)], edits : Map[String, Option[base_codec::Json]]) -> Option[Array[(String, base_codec::Json)]] {
+  let out : Array[(String, base_codec::Json)] = []
+  for k in edits.keys() {
+    let v = match edits.get(k) {
+      Some(Some(v)) => v
+      _ => {
+        // (a key taken off: the overview is written whole, unless it holds none)
+        if base_codec::json_obj_get(kept, k).is_some() { return None }
+        continue
+      }
+    }
+    let was = base_codec::json_obj_get(kept, k)
+    let same = match was {
+      Some(w) => protocol::json_equal(w, v)
+      None => false
+    }
+    if same {
+      continue
+    }
+    if !READING_KEYS.contains(k) {
+      return None
+    }
+    // (a value of another kind than the one kept, a newer station's shape: written whole, its fit read again)
+    match was {
+      Some(w) => if reading_kind(w) != reading_kind(v) { return None }
+      None => ()
+    }
+    if k == "disk" && !disk_tier_same(was, v) {
+      return None
+    }
+    if k == "copies" {
+      let formerly = fn(c : Option[base_codec::Json]) -> base_codec::Json {
+        match c {
+          Some(o) => base_codec::json_get(o, "formerly").unwrap_or(base_codec::Json::Null)
+          None => base_codec::Json::Null
+        }
+      }
+      if !protocol::json_equal(formerly(was), formerly(Some(v))) {
+        return None
+      }
+    }
+    out.push((k, v))
+  }
+  Some(out)
+}
+
+/// A transaction of its overview begins (a batch of its stream, a read of it whole): its readings held as they are,
+/// put back where it is rolled back (what held them is never changed in place: kept as it is).
+fn StationEvents::readings_batch_begun(self : StationEvents) -> Unit {
+  self.rd.before = Some(self.rd.held.of(self.db.id, self.station))
+}
+
+/// Its readings let go of by a write of the overview whole.
+fn StationEvents::readings_let_go(self : StationEvents) -> Unit {
+  if self.rd.held.of(self.db.id, self.station).length() == 0 {
+    return
+  }
+  self.rd.held.put(self.db.id, self.station, [])
+  self.rd.told = true
+}
+
+/// That transaction ends: rolled back (`committed` false), its readings as they were before it, whatever it moved of
+/// them (what its events said is said again as they are read again).
+fn StationEvents::readings_batch_ended(self : StationEvents, committed : Bool) -> Unit {
+  if !committed {
+    self.rd.prepared = None
+    self.rd.kept = None
+    self.rd.kept_json = None
+    match self.rd.before {
+      // (said after it where it moved them: `told`)
+      Some(held) => self.rd.held.put(self.db.id, self.station, held)
+      None => ()
+    }
+  }
+  self.rd.before = None
+}
+
+/// After a batch: where it moved the readings held, `on_overview_readings` (`ClientCore::overview_readings_changed`),
+/// but where its overview was written too, which says all of it again.
+fn StationEvents::tell_readings(self : StationEvents, written : Bool) -> Unit {
+  if !self.rd.told {
+    return
+  }
+  self.rd.told = false
+  if !written {
+    (self.rd.on_changed)(self.station)
+  }
+}
+
+/// A station's readings moved, nothing else of its overview (`data.ts` `#overviewReadingsWritten`): the pages showing
+/// its overview whole say it again (its `overview` and `station`, the parts made of the overview whole, the cards of
+/// its agents, which say its disk), and nothing kept is made again: `invalidate_overview_cache` alone says the overview
+/// changed.
+pub fn ClientCore::overview_readings_changed(self : ClientCore, st : String) -> Unit {
+  self.overview_cache.full.remove(st)
+  self.overview_cache.agent.remove(st)
+  let include = fn(t : protocol::Topic) -> Bool {
+    if t.name != "overview" && t.name != "station" && t.name != "stationPart" && t.name != "agentCard" {
+      return false
+    }
+    let tst = topic_text(t, "station")
+    if (if tst.length() > 0 { tst } else { self.station }) != st {
+      return false
+    }
+    if t.name == "stationPart" {
+      let part = topic_text(t, "part")
+      return part != "profiles" && part != "machineLogins" && part != "archiving" && part != "automaticDecisions" && part != "connects"
+    }
+    true
+  }
+  self.queue_view_refresh(include)
+  self.push_subs_where(fn(t : protocol::Topic) -> Bool { !protocol::evaluate_topic_policy(t).lazy_when_idle && include(t) })
+}

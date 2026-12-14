@@ -16,11 +16,13 @@
 // - a push's core that said `fatal` after it started: the next push stops it, starts one anew and brings;
 // - a push begun after the last one ended but before that one's stop ran: the stop sees it counted, the core stays.
 // cc -Wall -Wextra -Werror -fobjc-arc -DSTILLFAIL_HOST_PUSHED_TEST -DSTILLFAIL_PUSH_BRING_NS=NSEC_PER_SEC \
-//   stillfail_host_pushed_apple_test.m -framework Foundation [-fsanitize=address,undefined | -fsanitize=thread]
+//   stillfail_host_pushed_apple_test.m -framework Foundation \
+//   [-fsanitize=address,undefined | -fsanitize=thread]
 #include "stillfail_host_pushed_apple.m"
 
 #include <stdio.h>
 #include <sys/stat.h>
+
 
 static int bad;
 #define CHECK(c, ...)                                         \

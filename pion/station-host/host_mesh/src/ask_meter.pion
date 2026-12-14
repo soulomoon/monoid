@@ -1,0 +1,156 @@
+import "base_codec"
+import "host_shim"
+import "mesh_door"
+import "station_common"
+
+// What one ask carried, counted for its asker (host_upkeep copies_sent.pion; Node peer.ts `METER`): the bytes its
+// stream took of it (its head and the bytes after it, each write counted once the stream took it, so one that failed
+// counts what went before), the bytes that came back on it (its answer's head and bytes, those of an answer cut short
+// too), and the path of the connection it went on, asked of that connection as its stream opened (`conn.paths`: the
+// endpoint's or the front's own now, never a kept one); not known by the time the answer came, it stays unknown.
+pub struct AskMeter {
+  pub sent : AtomicInt
+  pub recv : AtomicInt
+  // 0: not known; 1: direct; 2: through a relay.
+  pub path : AtomicInt
+  // The ask goes only direct on the local network (Node bus.ts `LAN_ONLY`): its stream's connection's chosen path is
+  // asked before anything is written (`Step::Path`), and where that is not one, nothing goes (`NOT_LAN_WHY`).
+  pub lan_only : Bool
+  closing : Option[(Int64,AtomicInt,Int)]
+}
+
+pub fn AskMeter::new(lan_only~ : Bool = false) -> AskMeter { AskMeter::{ sent: AtomicInt::new(0), recv: AtomicInt::new(0), path: AtomicInt::new(0), lan_only: lan_only, closing: None } }
+
+// A shutdown ask may use an existing LAN connection while the caller is still draining.
+pub fn AskMeter::during_close(self : AskMeter, until_us : Int64, stop : AtomicInt, draining : Int) -> AskMeter {
+  AskMeter::{ ..self, lan_only: true, closing: Some((until_us/1000L,stop,draining)) }
+}
+
+fn AskMeter::close_stopped(self : AskMeter, now : Int64) -> Bool {
+  match self.closing {
+    Some((until_ms,stop,draining)) => now >= until_ms || stop.load() != draining
+    None => false
+  }
+}
+
+fn Exchange::close_ask(self : Exchange) -> Bool {
+  match self.meter { Some(m) => m.closing.is_some(); None => false }
+}
+
+fn Exchange::close_stopped(self : Exchange, now : Int64) -> Bool {
+  match self.meter { Some(m) => m.close_stopped(now); None => false }
+}
+
+let CLOSE_ASK_STOPPED : String = "peer shutdown request stopped or expired"
+
+// What an ask kept off a path not of the local network is told (Node bus.ts `NotLan`), as one not reached.
+pub let NOT_LAN_WHY : String = "that station is not reached directly on this station's local network"
+
+// How long an ask that goes only on the local network waits for its connection's path to turn direct, and how often it
+// is asked meanwhile (Node peer.ts `LAN_WAIT_MS`, `LAN_ASK_MS`).
+let LAN_WAIT_MS : Int64 = 3000L
+let LAN_ASK_MS : Int64 = 250L
+
+// Whether `q` goes only direct on the local network.
+fn Exchange::lan_only(self : Exchange) -> Bool {
+  match self.meter { Some(m) => m.lan_only; None => false }
+}
+
+pub fn AskMeter::sent(self : AskMeter) -> Int64 { self.sent.load().to_int64() }
+
+pub fn AskMeter::recv(self : AskMeter) -> Int64 { self.recv.load().to_int64() }
+
+// "direct", "relay", or "unknown".
+pub fn AskMeter::path(self : AskMeter) -> String {
+  match self.path.load() { 1 => "direct"; 2 => "relay"; _ => "unknown" }
+}
+
+// `ask_to`, its bytes and path counted in `meter` as they go (never through the hub: `replica.*` goes by iroh alone).
+pub fn PlaneInbox::ask_metered(self : PlaneInbox, ws : Option[String], peer : String, request : base_codec::Json, bytes : Option[Bytes], to : Reply, meter : AskMeter) -> Bool {
+  let raw = match bytes { Some(b) => Some(b.to_string()); None => None }
+  let head = base_codec::json_stringify(request)
+  if meter.closing.is_some() {
+    if meter.close_stopped(clock_monotonic_us()/1000L) { to.tell_unreached(CLOSE_ASK_STOPPED); return false }
+    if self.input.try_send(move PlaneMessage::AskMetered(ws,peer,head,raw,to,meter)) { return true }
+    to.tell_unreached(PEER_TRANSPORT_BUSY)
+    return false
+  }
+  if self.input.send(move PlaneMessage::AskMetered(ws,peer,head,raw,to,meter)) { return true }
+  to.tell(Err("station mesh stopped"))
+  false
+}
+
+// The bytes a stream write carries (0: not a write).
+fn written_by(op : mesh_door::ShellEnvelope) -> Int {
+  if op.op != "istream.write" { return 0 }
+  match op.bytes { Some(b) => b.length(); None => 0 }
+}
+
+// A write of `n` bytes the stream took.
+fn Exchange::metered_write(self : Exchange, n : Int) -> Unit {
+  if n <= 0 { return }
+  match self.meter { Some(m) => { let _ = m.sent.fetch_add(n) }; None => () }
+}
+
+// The path of the connection an ask's stream opened on, asked of it now.
+fn Plane::meter_path(self : Plane, q : Exchange) -> Unit {
+  let m = match q.meter { Some(m) => m; None => return }
+  if q.connection < 0L { return }
+  if self.front.is_none() {
+    let (json, error) = conn_paths_now(q.connection)
+    if error == "" { m.path_said(json) }
+    return
+  }
+  let serial = self.issue(mesh_door::ShellEnvelope::{ op: "conn.paths", args: base_codec::json_obj([("id", base_codec::json_int64(q.connection))]), bytes: None })
+  let ms = self.inbox.peer_rtts.meters.lock()
+  ms.set(serial, m)
+  self.inbox.peer_rtts.meters.unlock()
+}
+
+// The selected path's kind of a `conn.paths` answer kept.
+fn AskMeter::path_said(self : AskMeter, json : String) -> Unit {
+  match selected_path_kind(decoded(json)) {
+    "direct" => self.path.store(1)
+    "relay" => self.path.store(2)
+    _ => ()
+  }
+}
+
+// An answer to `meter_path`; false if `d` is none.
+fn Plane::meter_path_completed(self : Plane, d : host_shim::ShellDone) -> Bool {
+  let ms = self.inbox.peer_rtts.meters.lock()
+  let m = ms.get(d.id)
+  if m.is_some() { let _ = ms.remove(d.id) }
+  self.inbox.peer_rtts.meters.unlock()
+  match m {
+    Some(m) => {
+      if d.error == "" { m.path_said(d.json) }
+      true
+    }
+    None => false
+  }
+}
+
+// The selected path's kind in a `conn.paths` answer (Node peer.ts `pathKind`): "relay" where it names a relay,
+// "direct" where an address, "" where neither or none is selected. Shell (`{"value":[...]}`), front (`{"paths":[...]}`)
+// or a bare array.
+pub fn selected_path_kind(raw : base_codec::Json) -> String {
+  let paths = match raw {
+    Arr(xs) => xs
+    Obj(_) => match base_codec::json_get(raw, "paths") {
+      Some(Arr(xs)) => xs
+      _ => match base_codec::json_get(raw, "value") {
+        Some(Arr(xs)) => xs
+        _ => return ""
+      }
+    }
+    _ => return ""
+  }
+  for p in paths {
+    if !station_common::json_bool_field(p, "selected").unwrap_or(false) { continue }
+    match base_codec::json_get(p, "relay") { Some(Str(r)) if r != "" => return "relay"; _ => () }
+    match base_codec::json_get(p, "ip") { Some(Str(a)) if a != "" => return "direct"; _ => () }
+    return ""
+  }
+  ""
+}

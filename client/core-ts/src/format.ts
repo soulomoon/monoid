@@ -6,8 +6,11 @@ import * as model from "./shapes/model.ts";
 import * as reasoning from "./shapes/reasoning.ts";
 import * as plain from "./plain.ts";
 import * as titles from "./titles.ts";
-import { get, local, localDay, remEuclid, str } from "./util.ts";
+import { get, local, localDay, str } from "./util.ts";
 
+import * as format from "../../format.ts";
+import { clock, fixed1, round } from "../../format.ts";
+export { absoluteTime, bytes, clock, fixed1, round } from "../../format.ts";
 export { local, localDay };
 export { dateClockSeconds } from "./error.ts";
 
@@ -19,23 +22,9 @@ export function said(key: string): string {
   return tr(current(), key);
 }
 
-/// Rust's `{:.1}`: one decimal, rounded half to even on the binary value as Rust's formatting does.
-export function fixed1(v: number): string {
-  return v.toFixed(1);
-}
-
-/// Rust's `as i64` of a rounded f64: `f64::round` rounds half away from zero.
-export function round(v: number): number {
-  return v < 0 ? -Math.round(-v) : Math.round(v);
-}
-
-function monthDay(lang: Lang, month: number, day: number): string {
-  return tr(lang, `core-logic.format.date.${month}`, { day });
-}
-
 /// A day (YYYY-MM-DD) as people read a date: 11月2日, Nov 2.
 export function monthDayOf(day: string): string {
-  return monthDay(current(), Number(day.slice(5, 7)), Number(day.slice(8, 10)));
+  return format.monthDay(tr.bind(null, current()), Number(day.slice(5, 7)), Number(day.slice(8, 10)));
 }
 
 /// 950, 1.2K, 3.4M, 2.4B.
@@ -67,26 +56,13 @@ export function duration(ms: number): string {
 }
 
 export function durationIn(lang: Lang, ms: number): string {
-  if (ms < 1000) return `${round(ms)}ms`;
-  const s = round(ms / 1000);
-  if (s < 60) return tr(lang, "core-logic.format.duration.s", { s });
-  const m = Math.trunc(s / 60);
-  if (m < 60) return tr(lang, "core-logic.format.duration.ms", { m, s: s % 60 });
-  return tr(lang, "core-logic.format.duration.hm", { h: Math.trunc(m / 60), m: m % 60 });
-}
-
-const two = (n: number) => String(n).padStart(2, "0");
-
-/// 14:05, local.
-export function clock(ms: number, offsetMin: number): string {
-  const [, , , , h, m] = local(ms, offsetMin);
-  return `${two(h)}:${two(m)}`;
+  return format.durationIn(tr.bind(null, lang), ms);
 }
 
 /// 10月26日 04:12, local: a moment said whole, for what is shared of it.
 export function dateClock(ms: number, offsetMin: number): string {
   const [, month, day] = local(ms, offsetMin);
-  return tr(current(), "core-logic.format.date_time", { date: monthDay(current(), month, day), time: clock(ms, offsetMin) });
+  return tr(current(), "core-logic.format.date_time", { date: format.monthDay(tr.bind(null, current()), month, day), time: clock(ms, offsetMin) });
 }
 
 /// 14:05 today, 9/27 14:05 before.
@@ -102,24 +78,7 @@ export function relativeTime(ms: number, now: number, offsetMin: number): string
 }
 
 export function relativeTimeIn(lang: Lang, ms: number, now: number, offsetMin: number): string {
-  const seconds = round((now - ms) / 1000);
-  if (seconds < 45) return tr(lang, "core-logic.format.ago.now");
-  const minutes = round(seconds / 60);
-  if (minutes < 60) return tr(lang, "core-logic.format.ago.minutes", { n: minutes });
-  const hours = round(minutes / 60);
-  if (hours < 24) return tr(lang, "core-logic.format.ago.hours", { n: hours });
-  const [, month, day] = local(ms, offsetMin);
-  const time = clock(ms, offsetMin);
-  // Yesterday is the calendar day before today, not 24 to 48 hours ago: 11/3 18:12 seen on 11/5 at noon is two days back.
-  if (localDay(now, offsetMin) - localDay(ms, offsetMin) === 1) return tr(lang, "core-logic.format.ago.yesterday", { time });
-  return tr(lang, "core-logic.format.date_time", { date: monthDay(lang, month, day), time });
-}
-
-/// 9/20 14:05:09, local: a time in full, for a tip.
-export function absoluteTime(ms: number, offsetMin: number): string {
-  const [, month, day, , h, m] = local(ms, offsetMin);
-  const s = remEuclid(Math.floor(ms / 1000), 60);
-  return `${month}/${day} ${two(h)}:${two(m)}:${two(s)}`;
+  return format.relativeTimeIn(tr.bind(null, lang), ms, now, offsetMin);
 }
 
 /// 1 分钟内, 40 分钟后, 3 小时后, 2 天后.
@@ -128,11 +87,7 @@ export function timeUntil(ms: number, now: number): string {
 }
 
 export function timeUntilIn(lang: Lang, ms: number, now: number): string {
-  const minutes = Math.max(round((ms - now) / MINUTE), 0);
-  if (minutes < 60) return minutes <= 1 ? tr(lang, "core-logic.format.until.minute") : tr(lang, "core-logic.format.until.minutes", { n: minutes });
-  const hours = round(minutes / 60);
-  if (hours < 48) return tr(lang, "core-logic.format.until.hours", { n: hours });
-  return tr(lang, "core-logic.format.until.days", { n: round(hours / 24) });
+  return format.timeUntilIn(tr.bind(null, lang), ms, now);
 }
 
 /// A deadline's remaining time, to the minute, without a unit that is zero: 3 天 5 小时后, 3 天后, 6 小时 35 分钟后,
@@ -366,18 +321,6 @@ export function gb1(bytes: number): string {
   return bytes >= 100 * 1024 ** 3 ? `${round(g)} GB` : `${fixed1(g)} GB`;
 }
 
-/// Bytes in the unit that suits them, one decimal below 10.
-export function bytes(value: number): string {
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let n = Math.max(value, 0);
-  let unit = 0;
-  while (n >= 1000 && unit < units.length - 1) {
-    n /= 1024;
-    unit++;
-  }
-  return unit === 0 || n >= 10 ? `${round(n)} ${units[unit]}` : `${fixed1(n)} ${units[unit]}`;
-}
-
 /// Bytes as whole gigabytes.
 export function gb(value: number): string {
   return `${round(value / 1024 ** 3)} GB`;
@@ -389,12 +332,7 @@ export function dayLabel(ms: number, now: number, offsetMin: number): string {
 }
 
 export function dayLabelIn(lang: Lang, ms: number, now: number, offsetMin: number): string {
-  const diff = localDay(now, offsetMin) - localDay(ms, offsetMin);
-  if (diff === 0) return tr(lang, "core-logic.format.day.today");
-  if (diff === 1) return tr(lang, "core-logic.format.day.yesterday");
-  const [, month, day, weekday] = local(ms, offsetMin);
-  if (diff < 7) return tr(lang, `core-logic.format.weekday.${weekday}`);
-  return monthDay(lang, month, day);
+  return format.dayLabelIn(tr.bind(null, lang), ms, now, offsetMin);
 }
 
 /// Slack mentions and spacing out, for a title.
@@ -413,20 +351,22 @@ export function plainText(text: string): string {
 export const splitWhitespace = titles.splitWhitespace;
 
 
-/// Where a Slack, Feishu, WeChat, Comma or group thread is, in words (titles.ts placeName); null for a still.fail chat.
+/// Where a Slack, Feishu, WeChat, Telegram, Comma or group thread is, in words (titles.ts placeName); null for a still.fail chat.
 export function placeName(surface: string, channel: string, channelName: string): string | null {
   return titles.placeName(surface, channel, channelName, {
     directMessage: tr(current(), "core-views.direct_message"),
     feishu: tr(current(), "core-logic.format.thread.feishu"),
     weixin: tr(current(), "core-logic.format.thread.weixin"),
+    telegram: tr(current(), "core-logic.format.thread.telegram"),
   });
 }
 
-/// The platform of a thread that is not a still.fail chat, by its surface (`feishu:…`, `weixin:…`, `comma:…`, `group:…`, else
-/// Slack's) or a Feishu/WeChat chat's id: a Place's `surface`, the mark the app draws it with.
-export function placeKind(surface: string, channel: string): "feishu" | "weixin" | "comma" | "group" | "slack" {
+/// The platform of a thread that is not a still.fail chat, by its surface (`feishu:…`, `weixin:…`, `telegram:…`, `comma:…`, `group:…`,
+/// else Slack's) or a Feishu/WeChat/Telegram chat's id: a Place's `surface`, the mark the app draws it with.
+export function placeKind(surface: string, channel: string): "feishu" | "weixin" | "telegram" | "comma" | "group" | "slack" {
   if (surface.startsWith("feishu:") || isFeishuChat(channel)) return "feishu";
   if (surface.startsWith("weixin:") || isWeixinChat(channel)) return "weixin";
+  if (surface.startsWith("telegram:") || isTelegramChat(channel)) return "telegram";
   if (surface.startsWith("comma:")) return "comma";
   if (surface.startsWith("group:")) return "group";
   return "slack";
@@ -440,20 +380,27 @@ export function chatTitle(thread: unknown): string {
   return titles.chatTitle(thread as titles.Titled, str(get(thread, "firstText")) ?? null, str(get(thread, "channelName")) ?? null, words);
 }
 
+function findThread(threads: unknown[], channel: string, ts: string): unknown {
+  return threads.find((t) => str(get(t, "channel")) === channel && str(get(t, "threadTs")) === ts);
+}
+
 /// A thread named for people: where (a still.fail chat by its title, chatTitle; a Slack or Feishu thread by its place,
 /// placeName) and when it began.
 export function threadName(threads: unknown[], channel: string, threadTs: string, offsetMin: number): [string, string] {
-  const thread = threads.find((t) => str(get(t, "channel")) === channel && str(get(t, "threadTs")) === threadTs);
+  const thread = findThread(threads, channel, threadTs);
   const parsed = Number(threadTs);
   // A Feishu thread's ts is a message's id: it began when its thread was made.
   const made = get(thread, "createdAt");
   const started = Number.isFinite(parsed) && threadTs.trim() !== "" ? parsed * 1000 : typeof made === "number" ? made : 0;
   const [, month, day] = local(started, offsetMin);
-  const when = tr(current(), "core-logic.format.date_time", { date: monthDay(current(), month, day), time: clock(started, offsetMin) });
+  const when = tr(current(), "core-logic.format.date_time", { date: format.monthDay(tr.bind(null, current()), month, day), time: clock(started, offsetMin) });
+  return [threadWhere(thread, channel), when];
+}
+
+function threadWhere(thread: unknown, channel: string): string {
   const own = titles.isOwnChannel(channel);
   // (a thread its station has not told of is a Slack one by its channel)
-  const where = own ? chatTitle({ ...(thread as object), surface: "chat" }) : placeName(str(get(thread, "surface")) || "slack", channel, str(get(thread, "channelName")) ?? "") ?? `#${channel}`;
-  return [where, when];
+  return own ? chatTitle({ ...(thread as object), surface: "chat" }) : placeName(str(get(thread, "surface")) || "slack", channel, str(get(thread, "channelName")) ?? "") ?? `#${channel}`;
 }
 
 /// A Feishu chat's id (`oc_…`).
@@ -462,13 +409,18 @@ export const isFeishuChat = titles.isFeishuChat;
 /// A WeChat chat's id (`…@im.wechat` or `wxid_…`).
 export const isWeixinChat = titles.isWeixinChat;
 
-/// "C0OPS/1727.0001" → its channel and thread; a Feishu chat's "oc_…/om_…" or a WeChat chat's "…@im.wechat/…" too.
+/// A Telegram chat's id (`tg_<chat id>`, negative for a group).
+export const isTelegramChat = titles.isTelegramChat;
+
+/// "C0OPS/1727.0001" → its channel and thread; a Feishu chat's "oc_…/om_…", a WeChat chat's "…@im.wechat/…" or a Telegram
+/// chat's "tg_<id>/tg_<id>" (a forum topic's "tg_<id>/tg_<id>.t<topic>") too.
 export function splitThread(address: string): [string, string] | null {
   const slash = address.indexOf("/");
   if (slash < 0) return null;
   const channel = address.slice(0, slash);
   const ts = address.slice(slash + 1);
   if (isFeishuChat(channel)) return /^[A-Za-z0-9_-]+$/.test(ts) ? [channel, ts] : null;
+  if (isTelegramChat(channel)) return ts === channel || (ts.startsWith(`${channel}.t`) && /^[0-9]{1,12}$/.test(ts.slice(channel.length + 2))) ? [channel, ts] : null;
   if (isWeixinChat(channel)) {
     if (ts === channel) return [channel, ts];
     if (ts.startsWith(`${channel}.`)) {
@@ -517,14 +469,64 @@ export function commaLinks(raw: unknown): { url: string | null; app: string | nu
   return { url, app };
 }
 
+/// A page's thread lookups stop at the first match. Keep the prefix already passed for the next
+/// address, including the first string name (even "") per channel only for messages sent elsewhere.
+export class ThreadPlaces {
+  readonly #threads: unknown[];
+  readonly #exact = new Map<string, unknown>();
+  #named: Map<string, unknown> | undefined;
+  #next = 0;
+
+  constructor(threads: unknown[], withNames = false) {
+    this.#threads = threads;
+    if (withNames) this.#named = new Map();
+  }
+
+  #rememberName(channel: string, thread: unknown): boolean {
+    if (!this.#named || typeof get(thread, "channelName") !== "string") return false;
+    if (!this.#named.has(channel)) this.#named.set(channel, thread);
+    return true;
+  }
+
+  find(channel: string, ts?: string): unknown {
+    // Exact lookups need no names. A later channel lookup must also see the prefix they passed.
+    if (ts === undefined && !this.#named) {
+      this.#named = new Map();
+      for (let i = 0; i < this.#next; i++) {
+        const thread = this.#threads[i];
+        const ch = str(get(thread, "channel"));
+        if (ch !== undefined) this.#rememberName(ch, thread);
+      }
+    }
+    const known = ts === undefined ? this.#named?.get(channel) : this.#exact.get(threadKey(channel, ts));
+    if (known !== undefined) return known;
+    while (this.#next < this.#threads.length) {
+      const thread = this.#threads[this.#next++];
+      const ch = str(get(thread, "channel"));
+      if (ch === undefined) continue;
+      const at = str(get(thread, "threadTs"));
+      if (at !== undefined) {
+        const key = threadKey(ch, at);
+        if (!this.#exact.has(key)) this.#exact.set(key, thread);
+      }
+      const named = this.#rememberName(ch, thread);
+      if (ch === channel && (ts === undefined ? named : at === ts)) return thread;
+    }
+    return undefined;
+  }
+}
+
+// A raw row can have slashes in either field.
+const threadKey = (channel: string, ts: string) => `${channel.length}:${channel}${ts}`;
+
 /// A thread a history entry came from or went to: its name, where it is, and the way there (`app`: into Slack's app,
 /// at `message` when it is one of the thread's, else at its root).
-export function place(threads: unknown[], address: string, offsetMin: number, workspaces: Map<string, SlackWorkspace>, message: string | null = null): unknown {
+export function place(threads: unknown[] | ThreadPlaces, address: string, _offsetMin: number, workspaces: Map<string, SlackWorkspace>, message: string | null = null): unknown {
   const split = splitThread(address);
   if (!split) return null;
   const [channel, ts] = split;
-  const [n] = threadName(threads, channel, ts, offsetMin);
-  const thread = threads.find((t) => str(get(t, "channel")) === channel && str(get(t, "threadTs")) === ts);
+  const thread = threads instanceof ThreadPlaces ? threads.find(channel, ts) : findThread(threads, channel, ts);
+  const n = threadWhere(thread, channel);
   const first = (get(thread, "sessions") as unknown[] | undefined)?.[0];
   const session = str(get(first, "session")) ?? null;
   if (titles.isOwnChannel(channel)) return { name: n, surface: "chat", session };
@@ -535,6 +537,9 @@ export function place(threads: unknown[], address: string, offsetMin: number, wo
   }
   if (isWeixinChat(channel) || surface?.startsWith("weixin:")) {
     return { name: str(get(thread, "channelName")) || tr(current(), "core-logic.format.thread.weixin"), surface: "weixin", session };
+  }
+  if (isTelegramChat(channel) || surface?.startsWith("telegram:")) {
+    return { name: str(get(thread, "channelName")) || tr(current(), "core-logic.format.thread.telegram"), surface: "telegram", session };
   }
   // A Comma Task is in no channel (`TASK`) and opens in no Slack: Comma by name (placeName's) and mark (originOf's rule),
   // with validated web/app links when Comma gave them.
@@ -603,6 +608,7 @@ function makerName(id: string): string | null {
     case "stepfun": return said("core-logic.format.maker.stepfun");
     case "tencent": return said("core-logic.format.maker.tencent");
     case "meituan": return said("core-logic.format.maker.meituan");
+    case "acp": return "ACP";
     default: return null;
   }
 }
@@ -635,10 +641,10 @@ export function efforts(runtime: string): string[] {
 }
 
 /// The runtimes a chat can run on, in the order they are offered.
-export const RUNTIMES = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"];
+export const RUNTIMES = ["claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "fx", "acp", "mar", "codebuddy"];
 
 /// The runtimes by name, the same in every language.
-const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", dsh: "DeepSeek Harness", grok: "Grok Build", cursor: "Cursor", devin: "Devin", hermes: "Hermes Agent", agy: "Antigravity CLI", pi: "Pi", copilot: "GitHub Copilot", kiro: "Kiro", codebuddy: "CodeBuddy Code" };
+const RUNTIME_NAMES: Record<string, string> = { claude: "Claude Code", codex: "Codex", dsh: "DeepSeek Harness", grok: "Grok Build", cursor: "Cursor", devin: "Devin", hermes: "Hermes Agent", agy: "Antigravity CLI", pi: "Pi", copilot: "GitHub Copilot", kiro: "Kiro", fx: "fx", acp: "ACP", mar: "Monoid Agent Runtime", codebuddy: "CodeBuddy Code" };
 
 export function runtimeLabel(runtime: string): string {
   return RUNTIME_NAMES[runtime] ?? "Claude Code";
@@ -647,7 +653,7 @@ export function runtimeLabel(runtime: string): string {
 /// The runtimes by their short names (the app's accounts page's tags): said where how a model runs follows its name in
 /// a model control's panel, and only there; everywhere else, its control and its menu among them, the full name, where
 /// the short one is learned from (the user, 2026-11-10: 「agent runtime 可以用缩写，比如 CC，DSH」).
-const RUNTIME_SHORT: Record<string, string> = { claude: "CC", codex: "Codex", dsh: "DSH", grok: "GROK", cursor: "Cursor", devin: "Devin", hermes: "Hermes", agy: "AGY", pi: "Pi", copilot: "Copilot", kiro: "Kiro", codebuddy: "CodeBuddy" };
+const RUNTIME_SHORT: Record<string, string> = { claude: "CC", codex: "Codex", dsh: "DSH", grok: "GROK", cursor: "Cursor", devin: "Devin", hermes: "Hermes", agy: "AGY", pi: "Pi", copilot: "Copilot", kiro: "Kiro", fx: "fx", acp: "ACP", mar: "MAR", codebuddy: "CodeBuddy" };
 
 export function runtimeShort(runtime: string): string {
   return RUNTIME_SHORT[runtime] ?? "CC";
@@ -667,7 +673,7 @@ export function connection(state: unknown, kind?: string | null): [string, strin
     case "disabled":
       return [said("core-logic.format.connection.disabled"), "offline"];
     default:
-      return [said(kind === "feishu" ? "core-logic.format.connection.no_feishu" : kind === "weixin" ? "core-logic.format.connection.no_weixin" : kind === "comma" ? "core-logic.format.connection.no_comma" : kind === "group" ? "core-logic.format.connection.no_group" : "core-logic.format.connection.no_slack"), "offline"];
+      return [said(kind === "feishu" ? "core-logic.format.connection.no_feishu" : kind === "weixin" ? "core-logic.format.connection.no_weixin" : kind === "telegram" ? "core-logic.format.connection.no_telegram" : kind === "comma" ? "core-logic.format.connection.no_comma" : kind === "group" ? "core-logic.format.connection.no_group" : "core-logic.format.connection.no_slack"), "offline"];
   }
 }
 

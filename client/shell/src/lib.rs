@@ -24,6 +24,7 @@ mod crypto;
 mod dedup;
 mod ffi;
 mod fs_ops;
+mod handles;
 #[cfg(feature = "station")]
 mod image_thumb;
 #[cfg(feature = "station")]
@@ -41,6 +42,9 @@ mod net;
 mod screen_dgram;
 mod screen_tap;
 mod sql;
+mod sql_meter;
+#[cfg(test)]
+mod sql_tests;
 mod tar;
 mod tls;
 mod zstd_ops;
@@ -48,6 +52,7 @@ mod zstd_ops;
 #[cfg(test)]
 mod tests;
 
+pub use crypto::{sf_mlkem768_decapsulate, sf_mlkem768_encapsulate, sf_mlkem768_public, sf_mlkem768_validate_public};
 pub use ffi::{
     Complete, Media, Say, sf_free, sf_shell_call, sf_shell_call_sync, sf_shell_screen_ack, sf_shell_screen_ack_wait, sf_shell_screen_input, sf_shell_set_media, sf_shell_set_say, sf_shell_start,
     sf_shell_stats, sf_shell_stop, sf_utc_offset_min,
@@ -183,10 +188,17 @@ pub(crate) struct Inner {
     /// Fetch calls still owned by the core. Their exchange is dropped when its caller stops waiting, even between
     /// response headers and the body. Registered before spawning, so an immediate cancellation cannot miss it.
     pub(crate) fetches: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
-    pub(crate) handles: Mutex<HashMap<u64, Handle>>,
+    pub(crate) handles: Mutex<handles::Handles>,
     pub(crate) next: AtomicU64,
-    /// The accounts' databases open, by id, with their files.
-    pub(crate) sqls: Mutex<HashMap<u64, (Option<PathBuf>, rusqlite::Connection)>>,
+    /// The accounts' databases open, by id, with their files: each with a lock of its own (sql.rs `Sqls`).
+    pub(crate) sqls: sql::Sqls,
+    /// What the statements of the connections closed since the last take cost, by fingerprint (`sql.meter`): each
+    /// open connection keeps its own (sql.rs `Conn`), merged in as it closes.
+    pub(crate) closed: Mutex<sql_meter::Sums>,
+    /// Whether the core's app has messages waiting (`sf_shell_set_waiting`), for a budget that gives way to them.
+    pub(crate) waiting: Arc<sql_meter::Waiting>,
+    /// A test's ceiling on every statement's steps outside a step (`sql.meter {strict}`); 0 none.
+    pub(crate) strict: AtomicU64,
     /// Open SQLite connection count (`sqls.len()`), read lock-free by `stats_json` so stats never wait on SQLite I/O.
     pub(crate) sqls_count: AtomicUsize,
     /// Files being read a part at a time (`text.open`), by id.
@@ -200,8 +212,9 @@ pub(crate) struct Inner {
     pub(crate) adb: adb::Adb,
     /// Each connection's datagrams' reader, by its handle, while a view takes them (screen_dgram.rs `route`).
     pub(crate) demuxes: Mutex<HashMap<u64, Arc<Mutex<std::sync::Weak<screen_dgram::Demux>>>>>,
-    /// What the app sends each tapped view straight (`sf_shell_screen_input`), by the view's call, in order.
-    pub(crate) inputs: Mutex<HashMap<u64, Arc<istream::InputLine>>>,
+    /// Live routed-worker tables for `conn.hand`, keyed by the client's `streams` Unix socket path so
+    /// route updates (`conn.routes`) take effect immediately on already-open QUIC connections.
+    pub(crate) routed: Mutex<HashMap<String, Arc<istream::RoutedTable>>>,
 }
 
 pub struct Shell {
@@ -410,6 +423,7 @@ impl Inner {
             | "tcp.write"
             | "tcp.end"
             | "unix.open"
+            | "dns.resolve"
             | "reset" => self.run_net(op, &a, bytes).await,
             "zstd.compress"
             | "zstd.unpack"
@@ -472,6 +486,7 @@ impl Inner {
             | "conn.close"
             | "conn.answers" => self.run_iroh(op, &a, bytes).await,
             "conn.hand"
+            | "conn.routes"
             | "istream.tap"
             | "istream.mediaDatagrams"
             | "istream.receiveMediaDatagrams"
@@ -503,6 +518,9 @@ impl Inner {
         // no such op (client/core-ts hosts/bridge.ts `mediaDatagrams`).
         if op == "istream.datagrams" {
             return Ok(json!(true));
+        }
+        if op == "conn.routes" {
+            return self.update_routes(a);
         }
         if op == "fetch.cancel" {
             let pending = self.fetches.lock().unwrap().remove(&id_of(a)?);
@@ -541,25 +559,63 @@ impl Shell {
                 job();
             }
         })?;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let tls = Arc::new(tls_config());
         let tls_h1 = Arc::new(tls::tls_config_with_ca(None, Some(&["http/1.1".to_string()])));
         let http = Mutex::new(http_client(&tls, false));
         let http_follow = Mutex::new(http_client(&tls, true));
         let db = Arc::new(Mutex::new(DbHandle { path: dir.join("core.db"), conn: None }));
         let adb = adb::Adb::new(dir.clone());
-        let inner = Arc::new(Inner { complete, ctx: Ctx(ctx), dir, disk: Mutex::new(jobs), db, tls, tls_h1, http, http_follow, entries: Mutex::default(), fetches: Mutex::default(), handles: Mutex::default(), next: AtomicU64::new(1), sqls: Mutex::default(), sqls_count: AtomicUsize::new(0), texts: Mutex::default(), open_wait, say: Mutex::default(), media: Mutex::default(), adb, demuxes: Mutex::default(), inputs: Mutex::default() });
+        let inner = Arc::new(Inner {
+            complete,
+            ctx: Ctx(ctx),
+            dir,
+            disk: Mutex::new(jobs),
+            db,
+            tls,
+            tls_h1,
+            http,
+            http_follow,
+            entries: Mutex::default(),
+            fetches: Mutex::default(),
+            handles: Mutex::default(),
+            next: AtomicU64::new(1),
+            sqls: Mutex::default(),
+            closed: Mutex::default(),
+            waiting: Arc::default(),
+            strict: AtomicU64::new(0),
+            sqls_count: AtomicUsize::new(0),
+            texts: Mutex::default(),
+            open_wait,
+            say: Mutex::default(),
+            media: Mutex::default(),
+            adb,
+            demuxes: Mutex::default(),
+            routed: Mutex::default(),
+        });
         STATS.lock().unwrap().shells.push(Arc::downgrade(&inner));
         Ok(Shell { runtime, inner })
     }
 
     pub fn call(&self, id: u64, op: String, json: &[u8], bytes: Option<Vec<u8>>) {
         let inner = self.inner.clone();
-        let args: Value = serde_json::from_slice(json).unwrap_or(Value::Null);
+        let args = match parse_args_json(json) {
+            Ok(args) => args,
+            // Refused before any registration (fetch cancel, dedup), answered on a runtime thread like any other call.
+            Err(error) => {
+                self.runtime.spawn(async move {
+                    let error = error.into_bytes();
+                    (inner.complete)(inner.ctx.0, id, std::ptr::null(), 0, error.as_ptr(), error.len(), std::ptr::null(), 0, 0);
+                });
+                return;
+            }
+        };
         // A fetch, a dial's handshake (iroh.connect), a WebSocket's opening (ws.open) and a stream's head or next piece
         // (stream.open, stream.read): given up when the core cancels the call, its connection dropped, which closes it (a
         // dial left going retransmitted its Initial for the connection's whole idle timeout: the station addon's `dial`,
-        // station/native/mesh/src/lib.rs; a WebSocket's handshake left going held its socket until the other side spoke).
-        let cancelled = if matches!(op.as_str(), "fetch" | "iroh.connect" | "ws.open" | "stream.open" | "stream.read" | "tcp.dial" | "tls.connect" | "tls.upgrade_server") {
+        // station/native/mesh/src/lib.rs; a WebSocket's handshake left going held its socket until the other side spoke), and
+        // an Android TV's TLS connection (atv.tls), whose only deadline is the station's.
+        let cancelled = if matches!(op.as_str(), "fetch" | "iroh.connect" | "ws.open" | "stream.open" | "stream.read" | "tcp.dial" | "tls.connect" | "tls.upgrade_server" | "atv.tls") {
             let (cancel, cancelled) = tokio::sync::oneshot::channel();
             inner.fetches.lock().unwrap().insert(id, cancel);
             Some(cancelled)
@@ -612,14 +668,36 @@ impl Shell {
     /// `crypto.mldsa87Sign` {seed, message} returns {signature}. The signature is 4627 bytes, with an empty FIPS 204 context.
     /// `crypto.mldsa87Verify` {publicKey, message, signature} returns {ok}. The public key is 2592 bytes.
     pub fn call_sync(&self, op: &str, json: &[u8]) -> Vec<u8> {
-        let args: Value = serde_json::from_slice(json).unwrap_or(Value::Null);
+        let args = match parse_args_json(json) {
+            Ok(args) => args,
+            Err(error) => return serde_json::to_vec(&json!({ "error": error })).unwrap_or_default(),
+        };
         counted(op, true);
         counted(op, false);
-        let done = if op.starts_with("sql.") { self.inner.sql(op, &args) } else { self.inner.run_sync(op, &args) };
+        // `preempted` and `refused` only for a call that gave a budget or opened a step (sql.rs `SqlFail`).
+        let done = match op {
+            "sql.all.bin" => match self.inner.sql_all_bin(&args) {
+                Ok(frame) => return frame,
+                Err(e) => Err(e),
+            },
+            _ if op.starts_with("sql.") => self.inner.sql(op, &args),
+            _ => self.inner.run_sync(op, &args).map_err(sql::SqlFail::Error),
+        };
         let out = match done {
             Ok(value) => json!({ "value": value }),
-            Err(error) => json!({ "error": error }),
+            Err(sql::SqlFail::Error(error)) => json!({ "error": error }),
+            Err(sql::SqlFail::Preempted(p)) => json!({ "preempted": p }),
+            Err(sql::SqlFail::Refused(why)) => json!({ "refused": why }),
         };
         serde_json::to_vec(&out).unwrap_or_default()
     }
+}
+
+/// A call's arguments: none (an empty slice) are `null`; anything else must be JSON, refused with the parser's reason
+/// rather than run as `null`.
+pub(crate) fn parse_args_json(json: &[u8]) -> Result<Value, String> {
+    if json.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(json).map_err(|e| format!("invalid args json: {e}"))
 }

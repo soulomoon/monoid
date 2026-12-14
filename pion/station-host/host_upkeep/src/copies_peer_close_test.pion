@@ -1,0 +1,190 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_mesh"
+import "host_native"
+import "js_json"
+import "station_replica"
+import "station_store"
+import "host_runtime"
+
+test "Peer deletion shutdown publishes the same generation with survivors or after the last deletion" {
+  peer_close_case("survivor")
+  peer_close_case("last")
+}
+
+test "Peer deletion shutdown leaves offline, refused, old and non-LAN keepers and absent targets alone" {
+  for scenario in ["offline", "refused", "old", "non-lan", "no-target"] { peer_close_case(scenario) }
+}
+
+test "Peer deletion shutdown does not replace an ahead head or retry an unanswered request" {
+  peer_close_case("ahead")
+  peer_close_case("silent")
+}
+
+test "Peer deletion shutdown skips an expired budget, ordinary exports and an already delivered deletion" {
+  for scenario in ["expired", "no-delete", "delivered"] { peer_close_case(scenario) }
+}
+
+test "Peer deletion shutdown offers S3 first and still brings an online keeper level" {
+  peer_close_case("s3")
+}
+
+fn peer_close_case(scenario : String) -> Unit {
+  let rig = CaRig::new()
+  rig.now_ref[0] = 1700000000000L
+  let db = rig.db
+  let ws = "ws"
+  let survivor = scenario != "last"
+  let deleted = rw3_insert_chat(db,rig.root,"chat:peer-deleted",Some(ws),3)
+  let saved = if survivor { rw3_insert_chat(db,rig.root,"chat:peer-survives",Some(ws),2) } else { 0L }
+  debug_assert(host_native::acquire_shell(rig.root), "acquire the exporter's local shell")
+  let store = station_store::Store::{
+    db: db, path: rig.root+"/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false,
+  }
+  let client = builders_core::ShellClient::new()
+  let exp = live_ok(builders_replica::Exporter::new(client,"/",store.path,rig.root+"/replica",rig.root,ORIGIN,fn() { rig.now_ref[0].to_double() }))
+  rw7_ask_places(exp,js_json::jval_from_json(json_of("{\"home\":\"ws\",\"workspaces\":[{\"workspace\":\"ws\",\"name\":\"Home\"}]}")))
+  let answer = fn(ask : base_codec::Json) -> Result[base_codec::Json,String] {
+    Ok(json_of(js_json::stringify(exp.pass(js_json::jval_from_json(jget(ask,"told")))?)))
+  }
+  let seed = json_of(js_json::stringify(rw3_drain(exp,rw3_nothing_told())))
+  let initial = station_replica::as_head(jget(jget(seed,"heads"),ws)).unwrap_or(test_head(-1L,[],Map::new()))
+  debug_assert(initial.messages == (if survivor { 5 } else { 3 }) && initial.batches.length() == 1, "seed an old keeper with one batch")
+  let peer = OTHER
+  let c = rsc_make_copies(rig.root,ORIGIN,ws,[ORIGIN,peer])
+  c.placed = ws
+  let manual = if scenario == "no-target" { "" } else { "\""+peer+"\"" }
+  c.backup = station_replica::read_backup_config(json_of("{\"backup\":{\"stations\":["+manual+"]}}"))
+  if scenario == "s3" { c.backup.s3.push(test_s3_target()) }
+  c.heads.set(ws, initial)
+  if scenario != "offline" { c.online.set(peer, true) }
+  c.accepts.set(peer, scenario != "refused")
+  if scenario == "old" { c.old.set(peer,true) }
+  if scenario == "non-lan" { c.not_lan.set(peer,100000L) }
+
+  let root = kept_root(rig.root + "/keeper")
+  let roots : Map[String,String] = Map::new()
+  roots.set(peer, root)
+  let online : Map[String,Bool] = Map::new()
+  online.set(peer, true)
+  let count = [0]
+  let live_ask = rsc_mesh_ask(roots, online, count)
+  let sources = fn(hashes : Array[String]) -> Result[Map[String,String],String] {
+    let files : Map[String,String] = Map::new()
+    let raw = json_of(js_json::stringify(live_ok(exp.sources(hashes))))
+    if let Obj(items) = raw {
+      for item in items { if let Str(path) = item.1 { files.set(item.0,path) } }
+    }
+    Ok(files)
+  }
+  debug_assert(level_place_with(rig.root,ws,initial,None,sources,fn(_,_) { () },
+    fn(r,b) { live_ask(ws,peer,r,b) },fn(h) { own_transcripts(rig.root,h) },include_transcripts=false) is Ok(Level(_,0,_)), "seed real keeper storage")
+  if scenario == "ahead" {
+    let ahead = station_replica::Head::{ ..initial, to:initial.to+100L, made:initial.made+100L }
+    debug_assert(kept_put(root,ws,ORIGIN,initial.gen,"head","head.json",station_replica::head_to_bytes(ahead)).is_ok(), "seed newer keeper watermark")
+  }
+  count[0] = 0
+
+  let stamp = if scenario == "s3" { json_of("{\"ws\\ntest\":\"2:\"}") } else { base_codec::json_null() }
+  let local_pass = fn() -> Bool {
+    c.pass_export_with(fn() { rig.now_ref[0] },answer,fn(e) { panic(e) },stamps=stamp).is_some()
+  }
+  if scenario != "no-delete" {
+    let tails : Array[base_codec::Json] = []
+    rig.now_ref[0] += 1L
+    debug_assert(c.handle.begin_deletion(), "admit deletion")
+    debug_assert(store.delete_session("chat:peer-deleted",tails=Some(tails),now=rig.now_ref[0]) is Ok(true), "commit the real Store deletion")
+    c.handle.removed("chat:peer-deleted",ws,[deleted],tails[0])
+    c.handle.end_deletion()
+    for notice in c.handle.take_said() { c.removal_notice(notice.slice(1,notice.length()),rig.now_ref[0]) }
+  }
+  if scenario == "delivered" {
+    debug_assert(local_pass(), "finish the ordinary export")
+    c.level_on(ws,peer,true,true,live_ask,sources,fn() { rig.now_ref[0] },fn(e) { panic(e) },
+      fn(_,_) { "keeper" },fn() { None },rsc_probe_peer(c))
+    debug_assert(count[0] > 0, "ordinary sync sent the deletion")
+    count[0] = 0
+  }
+
+  let deadline = 2000100L
+  let clock = [if scenario == "expired" { deadline } else { 100L }]
+  debug_assert(c.handle.begin_deletion_drain(until_us=deadline).is_some(), "seal deletion admission")
+  let methods : Array[String] = []
+  let drained = c.drain_removals_with(local_pass,fn(_,_) { panic("unexpected S3 re-export") },
+    fn(e) { panic(e) },fn() { () },fn(_,_) { panic("unexpected S3 wait") },fn() { clock[0] },
+    fn(_,closing) {
+      let jobs = c.close_peer_jobs(closing)
+      for target in jobs.keys() {
+        close_peer_heads(c.real,target,jobs[target],closing,fn(w,p,r,b) {
+          let method = jstr(r,"method")
+          methods.push(method)
+          if scenario == "s3" { debug_assert(s3_close_pending(c).length() == 2, "the urgent S3 head was offered first") }
+          if scenario == "silent" {
+            clock[0] = deadline
+            return Err(Failed::{ why:"peer request timed out", unreached:false })
+          }
+          live_ask(w,p,r,b)
+        }, sources)
+      }
+    },
+  )
+  debug_assert(drained is Ok(()) && !c.removals_pending(), "local deletion drain completed")
+  let h = c.heads[ws]
+  let held = kept_held(root,ws,ORIGIN)
+  debug_assert(held.gens.length() == 1 && held.gens[0].gen == initial.gen, "never create a new generation")
+  let kept = held.gens[0].head.unwrap_or(initial)
+  if ["survivor","last","s3","delivered"].contains(scenario) {
+    let asked = if scenario == "delivered" { methods.length() == 0 } else { methods.length() >= 2 && methods[0] == "replica.held" }
+    debug_assert(asked && h.to > initial.to && kept.to == h.to && kept.messages == (if survivor { 2 } else { 0 }), "keeper has the complete deletion head")
+    debug_assert(!held.gens[0].batches.contains(initial.batches[0]), "old batch retired from the keeper")
+    let gen_dir = root+"/"+ws+"/"+ORIGIN+"/"+initial.gen
+    let work = rig.root+"/fold.db"
+    let gone = live_ok(builders_replica::read_chat(client,"/",gen_dir,work,deleted.to_double(),20,2000,10000))
+    debug_assert(rw3_jarr(gone,"entries").length() == 0, "recovering the deleted chat yields no messages")
+    if survivor {
+      let alive = live_ok(builders_replica::read_chat(client,"/",gen_dir,work,saved.to_double(),20,2000,10000))
+      debug_assert(rw3_jarr(alive,"entries").length() == 2, "the kept head still restores surviving messages")
+    }
+  } else if scenario == "ahead" || scenario == "silent" {
+    debug_assert(methods.length() == 1 && methods[0] == "replica.held", "stop the attempt without a write or retry")
+    debug_assert(kept.to == (if scenario == "ahead" { initial.to+100L } else { initial.to }), "keep the former head")
+  } else {
+    debug_assert(methods.length() == 0 && kept.to == initial.to, "an ineligible close sends no requests")
+  }
+  exp.close()
+  db.close()
+  host_native::release_shell()
+  ca_cleanup(rig.root)
+}
+
+test "Peer deletion shutdown never enqueues ordinary stopped, forced stopped or expired asks and sources" {
+  let plane = host_mesh::PlaneInbox::new()
+  let stop = AtomicInt::new(COPIES_DRAINING)
+  let ask = req("replica.held","ws",ORIGIN,[])
+  let deadline = clock_monotonic_us()+2000000L
+  let meter = host_mesh::AskMeter::new(lan_only=true).during_close(deadline,stop,COPIES_DRAINING)
+  debug_assert(ask_place(plane,stop,"ws",OTHER,ask,None).is_err(), "ordinary peer ask stops as soon as drain starts")
+  debug_assert(ask_place_closing(plane,stop,"ws",OTHER,ask,None,meter,1L).is_err(), "expired shutdown ask")
+  stop.store(COPIES_STOPPED)
+  debug_assert(ask_place_closing(plane,stop,"ws",OTHER,ask,None,meter,deadline).is_err(), "forced stop blocks a shutdown ask")
+  debug_assert(plane.input.try_recv() is Err(()), "no request was enqueued")
+
+  let exports : host_runtime::BoundedChan[ExportAsk] = host_runtime::BoundedChan::new(1)
+  debug_assert(export_sources(exports,fn() { true },["unused"]).is_err(), "ordinary sources stop at drain")
+  debug_assert(export_sources(exports,fn() { false },["unused"],until_us=1L).is_err(), "expired drain does not enqueue sources")
+  debug_assert(exports.try_recv() is Err(()), "no source request was enqueued")
+
+  let reply : Channel[Result[String,String]] = Channel::new(1)
+  debug_assert(exports.send(ExportAsk::{line:"ordinary",reply:reply}), "ordinary exporter request fills the mailbox")
+  debug_assert(ask_export(exports,fn() { false },ask,until_us=deadline) is Err("replica export queue is not available"),
+    "a full shutdown mailbox refuses the request immediately")
+  match exports.try_recv() {
+    Ok(Some(msg)) => {
+      debug_assert(msg.line == "ordinary", "the ordinary request was not replaced")
+      debug_assert(msg.reply.send(Ok("answer")) && reply.recv() is Some(Ok("answer")), "the normal reply is forwarded intact")
+    }
+    _ => panic("ordinary exporter request was lost")
+  }
+  debug_assert(exports.try_recv() is Err(()), "the rejected request is not queued for later")
+}

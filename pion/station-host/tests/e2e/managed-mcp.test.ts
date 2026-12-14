@@ -6,7 +6,7 @@
 // given up once it keeps dying (`failed`). Under scripts/native.ts run (mesh runner), as ways-told.test.ts.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -78,7 +78,8 @@ test("managed MCP servers: a shared stdio server's tools reach both stations' ch
     writeFileSync(join(s.data, "mesh", "cloud.json"), JSON.stringify({ origin: p.origin, station: s.id, relay_url: "", relay_urls: [], revocations: [], ...placeOf(s.id) }));
   }
   const env = (name: string) => ({ PATH: binOf(`${name}-reply`), FAKE_OUT: fresh("out"), FAKE_STATION: name, STILLFAIL_MESH_BIND_ADDR: "127.0.0.1:0" });
-  const [sa, sb] = [await launch(a.data, a.app, env("a")), await launch(b.data, b.app, env("b"))];
+  const [ea, eb] = [env("a"), env("b")];
+  const [sa, sb] = [await launch(a.data, a.app, ea), await launch(b.data, b.app, eb)];
   const detail = () => `A ${sa.err()}\nB ${sb.err()}`;
   const addon = loadAddon([process.env.STILLFAIL_MESH_NATIVE!]);
   const owner = await addon.bind({ secretKey: randomBytes(32), relayUrls: [], alpns: [], discovery: false, dht: false, bindAddr: "127.0.0.1:0" });
@@ -103,11 +104,31 @@ test("managed MCP servers: a shared stdio server's tools reach both stations' ch
       return JSON.parse(r.body).servers as any[];
     };
     const ready = (list: any[], name: string) => list.find((s) => s.name === name)?.status === "ready";
-    const viewA = await given("A's servers ready", async () => { const l = await servers(ownerA); return ready(l, "tools") && ready(l, "mine") ? l : null; }, detail);
+    let lastServersA: any[] = [];
+    let lastServersB: any[] = [];
+    const viewA = await given(
+      "A's servers ready",
+      async () => {
+        const l = await servers(ownerA);
+        lastServersA = l;
+        return ready(l, "tools") && ready(l, "mine") ? l : null;
+      },
+      () => `${detail()}\nlast A servers: ${JSON.stringify(lastServersA)}`,
+    );
     const shown = viewA.find((s) => s.name === "tools");
     assert.deepEqual([shown.transport, shown.shared, shown.tools, shown.toolCount, shown.error], ["stdio", true, ["ping", "grow"], 2, null]);
     assert.ok(!JSON.stringify(viewA).includes("supersecretvalue"), "its secrets masked");
-    await given("B's server ready", async () => ready(await servers(ownerB), "tools"), detail);
+    await given(
+      "B's server ready and A's ping in B's catalog",
+      async () => {
+        const l = await servers(ownerB);
+        lastServersB = l;
+        // A reports ready before it sends its tools to B.
+        const tools = readJson(join(b.data, "mcp-catalog.json"))?.peers?.w1?.[a.id]?.servers?.tools?.tools;
+        return ready(l, "tools") && Array.isArray(tools) && tools.some((tool) => tool.name === "ping");
+      },
+      () => `${detail()}\nlast B servers: ${JSON.stringify(lastServersB)}`,
+    );
 
     // (a member who is not an owner or admin reads, and changes nothing)
     const refused = await adminCall(memberA.conn, "PUT", "/mcp-servers", { "content-type": "application/json" }, json({ servers: { x: null } }));
@@ -173,13 +194,14 @@ test("managed MCP servers: a shared stdio server's tools reach both stations' ch
     const byOwner = await adminCall(ownerA, "PUT", `/threads/${card.thread}/closed-card`, { "content-type": "application/json" }, json({ n: card.n, option: confirm }));
     assert.equal(byOwner.status, 200, byOwner.body);
     await given("the proposed server runs", async () => ready(await servers(ownerA), "extra"), detail);
-    const told = () => {
-      const db = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true });
-      const row = db.prepare("SELECT text FROM entries WHERE author_kind = 'station' AND text LIKE '%approved MCP server change%' LIMIT 1").get() as { text: string } | undefined;
-      db.close();
-      return row?.text;
-    };
-    assert.match(await given("its chat told", told, detail), /lin@example.com approved MCP server change \(upsert "extra"\): applied\./);
+    // Its agent told as a station notice (managed-mcp-tool.ts `#d.notify`: hub.notify), in its next prompt, never an
+    // entry of its chat.
+    const said = 'lin@example.com approved MCP server change (upsert \\"extra\\"): applied.';
+    const told = () => readdirSync(ea.FAKE_OUT).filter((f) => f.startsWith("prompt-")).map((f) => readFileSync(join(ea.FAKE_OUT, f), "utf8")).find((p) => p.includes(said) && p.includes("via=\\\"station\\\"")) ?? null;
+    assert.ok(await given("its agent told", told, detail));
+    const kept = new DatabaseSync(join(a.data, "stillfail.db"), { readOnly: true });
+    assert.equal((kept.prepare("SELECT COUNT(*) AS n FROM entries WHERE author_kind = 'station' AND text LIKE '%approved MCP server change%'").get() as { n: number }).n, 0, "nothing in its chat");
+    kept.close();
 
     // A real legacy HTTP+SSE MCP server on loopback for end-to-end verification alongside unreachable SSE & dead stdio.
     let sseStream: ServerResponse | null = null;

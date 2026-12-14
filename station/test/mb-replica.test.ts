@@ -5,17 +5,23 @@
 // is compressed by and the zstd frame's bytes aside); a copy taken back by it makes the same database, files and
 // outcome as one taken back by reference/replica-restore.ts, from either's copy.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { join, sep } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { DatabaseSync } from "node:sqlite";
 import { after, test } from "node:test";
 import { MbProcess, pionBinary } from "../src/read/mb-reader.ts";
+import { claudeProject } from "../src/read/transcript.ts";
+import { PeerPlace, serve } from "../src/replica/peers.ts";
+import { FolderPlace, type Known, level } from "../src/replica/places.ts";
+import { cloudRows } from "../src/store/cloud-archive.ts";
 import { tell } from "../src/replica/copies.ts";
 import { Exporter, type Told, genDir, nothingTold, ownDir } from "./reference/replica-export.ts";
 import { type Head, decodeBatch } from "./reference/replica-format.ts";
-import { takeBack, takeBackSoon } from "./reference/replica-restore.ts";
+import { readCopy, takeBack, takeBackSoon } from "./reference/replica-restore.ts";
 import { ProgramRunner, exportThread } from "../src/replica/runner.ts";
+import { sessionUploadsDir } from "../src/sessions/uploads-dir.ts";
 import { Store } from "../src/store/store.ts";
 import { HOME, ORIGIN, OTHER, attach, chat, dataDir, station } from "./replica-fakes.ts";
 import { testClock } from "./hub-fakes.ts";
@@ -163,7 +169,7 @@ function headStateOf(v: string): string {
 function state(replica: string): Json {
   const d = new DatabaseSync(join(replica, "export.db"), { readOnly: true });
   const out: Json = {};
-  for (const t of ["meta", "digests", "threads", "files", "sent", "entering"]) {
+  for (const t of ["meta", "digests", "threads", "files", "sent", "entering", "replaying"]) {
     out[t] = d.prepare(`SELECT * FROM ${t} ORDER BY 1, 2`).all().map((r: Json) => {
       if (t === "meta" && String(r.k).startsWith("gen:")) return { ...r, v: genOf(r.v) };
       if (t === "meta" && String(r.k).startsWith("head_state:")) return { ...r, v: headStateOf(r.v) };
@@ -371,7 +377,7 @@ function filesUnder(dir: string, at = ""): Record<string, string> {
 }
 
 /// A new station with the copy of `ws` in `replica` brought to it as a restore brings it, ready to be put in.
-function brought(made: ReturnType<typeof station>, replica: string, ws: string, clock: ReturnType<typeof testClock>, ready: Json = {}) {
+function brought(made: { db: string; data: string }, replica: string, ws: string, clock: ReturnType<typeof testClock>, ready: Json = {}) {
   const head = JSON.parse(readFileSync(join(genDir(ownDir(replica), ws, readdirSync(join(ownDir(replica), ws))[0]!), "head.json"), "utf8")) as Head;
   const dir = genDir(ownDir(replica), ws, head.gen);
   const to = dataDir("new");
@@ -386,6 +392,50 @@ function brought(made: ReturnType<typeof station>, replica: string, ws: string, 
   return { to, head };
 }
 
+test("an external workspace's managed uploads survive export and restore to an empty station", { skip }, async () => {
+  const data = dataDir("upload-source");
+  const db = join(data, "stillfail.db");
+  const store = Store.open(db);
+  const workspace = dataDir("external-repo");
+  const key = "chat:external";
+  const thread = store.openThread("ember", "C", "upload-thread", "Uploads", "lin@example.com").id;
+  store.insertSession({ key, connect: "chat", runtime: "claude", profile: "cc", workspace, token: "upload-token", createdAt: 1, lastActiveAt: 1, ws: null });
+  store.joinThread(thread, key, "chat");
+  const uploads = sessionUploadsDir(data, key, workspace);
+  const names = ["direct.txt", join("0123456789ab", "forwarded.txt")];
+  const attachments = names.map((name) => {
+    const path = join(uploads, name);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, name);
+    return { name, size: Buffer.byteLength(name), path };
+  });
+  store.insertMessage({ thread, ts: "upload-entry", authorKind: "person", author: "lin@example.com", text: "Direct upload", attachments: [attachments[0]!] });
+  store.insertLetter({ thread, ts: "upload-letter", authorKind: "agent", author: key, text: "Forwarded upload", attachments: [attachments[1]!], letter: { way: "out", title: "Letter", link: null } });
+  store.close();
+
+  const replica = join(data, "replica-test");
+  const exporter = new MbExport(db, replica, data, {});
+  await exporter.ask({ type: "places", places });
+  for (let pass = await exporter.ask({ type: "pass", told: nothingTold() }); pass.more; ) {
+    pass = await exporter.ask({ type: "pass", told: nothingTold() });
+  }
+  await exporter.ask({ type: "close" });
+
+  for (const restore of [takeBackSoon, takeBack]) {
+    const { to, head } = brought({ db, data }, replica, HOME, testClock());
+    assert.equal(Object.keys(head.files).length, 2, "the export names both attachment blobs");
+    await restore(to, join(to, "stillfail.db"), 5, binary!);
+    const result = leftBy(to);
+    assert.deepEqual({ error: result.restored.error, files: result.restored.files, missing: result.restored.missing }, { error: null, files: 2, missing: 0 });
+    const dest = sessionUploadsDir(to, key, workspace);
+    for (const name of names) assert.equal(readFileSync(join(dest, name), "utf8"), name);
+    const relativeDest = relative(to, dest);
+    assert.equal(JSON.parse(result.db.entries[0].attachments)[0].path, join("<to>", relativeDest, names[0]!));
+    assert.equal(JSON.parse(result.db.letters[0].attachments)[0].path, join("<to>", relativeDest, names[1]!));
+  }
+  assert.deepEqual(readdirSync(workspace), []);
+});
+
 /// What a restore left: its database, the files it placed, what it said of itself, and whether what it brought stayed.
 function leftBy(to: string): Json {
   // (each station's own directory said as one, what its rows' paths were moved to)
@@ -397,6 +447,176 @@ function leftBy(to: string): Json {
     kept: filesUnder(join(to, "restore")),
   }).replaceAll(to, "<to>"));
 }
+
+/// Send successive heads to the same keeper. It drops batches and files that the new head no longer needs.
+function keeper(both: Both) {
+  const folder = new FolderPlace(join(both.made.data, "keeper"));
+  const serveCopy = serve({ place: folder, inWorkspace: () => true, hello: () => [] });
+  const peer = new PeerPlace("b".repeat(64), async (_, req) => serveCopy(ORIGIN, req, HOME));
+  const replica = both.replica("mb");
+  let known: Known | null = null;
+  return async () => {
+    const dir = genDir(ownDir(replica), HOME, readdirSync(join(ownDir(replica), HOME))[0]!);
+    const head = JSON.parse(readFileSync(join(dir, "head.json"), "utf8")) as Head;
+    const result = await level(peer, HOME, {
+      head,
+      batch: async (name) => readFileSync(join(dir, "log", name)),
+      sources: async (hashes) => new Map(Object.entries(await both.mb.ask({ type: "sources", hashes }))),
+    }, known, { includeTranscripts: false });
+    assert.equal(result.behind, false);
+    assert.equal(result.missing, 0);
+    known = result.known;
+    const held = await folder.held(HOME, ORIGIN);
+    const gen = held.gens.find((g) => g.gen === head.gen)!;
+    assert.deepEqual(gen.batches, [...head.batches].sort());
+    return { dir: join(folder.dir(HOME, ORIGIN), head.gen), head: gen.head!, files: held.files };
+  };
+}
+
+test("a cloud archive returns its files to the next copy and counts each message once", { skip }, async () => {
+  for (const separate of [true, false]) {
+    const made = station();
+    const s = made.store;
+    const key = "chat:a";
+    const thread = s.sessionThreads(key)[0]!.thread.id;
+    const pic = Object.keys(made.files)[0]!;
+    const last = attach(made.data, key, "last.png", "last picture");
+    s.insertMessage({ thread, ts: "last", authorKind: "person", author: "p@x", text: "last", attachments: [last] });
+    s.setArchived(key, true, "p@x");
+    const conv = s.cloudConversation(key);
+    assert.equal(conv.blocked, null);
+    const archive = [...cloudRows(s.db, conv)].flat();
+    const both = new Both(made);
+    await both.start();
+    const sync = keeper(both);
+    const first = await both.drain();
+    const before = await sync();
+    assert.equal(before.files.length, 2);
+    // The changed session line crosses the spool boundary.
+    s.db.prepare("UPDATE sessions SET title = ? WHERE key = ?").run("x".repeat(270000), key);
+    assert.ok(s.cloudEvict({ ...conv, members: [key], targets: [] }));
+    rmSync(pic);
+    rmSync(last.path);
+    const cold = await both.pass();
+    assert.deepEqual(cold.heads[HOME].files, {});
+    assert.deepEqual((await sync()).files, []);
+    s.cloudRestoreRows(conv.threads, archive);
+    s.cloudChatBack(conv.threads);
+    if (separate) {
+      const chatOnly = await both.pass();
+      assert.equal(chatOnly.heads[HOME].messages, before.head.messages);
+      assert.deepEqual(chatOnly.heads[HOME].files, {});
+    }
+    writeFileSync(pic, made.files[pic]!);
+    writeFileSync(last.path, "last picture");
+    s.cloudTranscriptsBack([key]);
+    const live = await both.pass();
+    assert.equal(live.more, false);
+    assert.deepEqual(live.heads[OTHER], first.heads[OTHER]);
+    assert.equal(live.heads[HOME].messages, before.head.messages);
+    assert.deepEqual(live.heads[HOME].files, before.head.files);
+    const back = await sync();
+    assert.equal(back.head.gen, before.head.gen);
+    assert.deepEqual(back.files.sort(), before.files.sort());
+    const to = dataDir("revived");
+    const db = join(to, "stillfail.db");
+    Store.open(db, join(to, "archive"), testClock().clock).close();
+    cpSync(back.dir, join(to, "restore", "copy", back.head.gen), { recursive: true });
+    cpSync(join(back.dir, "..", "files"), join(to, "restore", "copy", "files"), { recursive: true });
+    writeFileSync(join(to, "restore", "ready.json"), JSON.stringify({ origin: ORIGIN, workspace: HOME, gen: back.head.gen, name: "laptop", from: "x" }));
+    assert.equal((await takeBackSoon(to, db, 5, binary!))?.gen, back.head.gen);
+    const restored = new DatabaseSync(db, { readOnly: true });
+    for (const [ts, path] of [["a.pic", pic], ["last", last.path]] as const) {
+      const entry = restored.prepare("SELECT attachments FROM entries WHERE ts = ?").get(ts);
+      const target = JSON.parse(String(entry?.attachments))[0].path;
+      assert.equal(target, path.replace(made.data, to));
+      const bytes = readFileSync(target);
+      assert.deepEqual(bytes, readFileSync(path));
+      assert.equal(back.head.files[createHash("sha256").update(bytes).digest("hex")], bytes.length);
+    }
+    restored.close();
+    assert.equal((await both.pass()).wrote, 0);
+    await both.close();
+    s.close();
+  }
+});
+
+test("an old export resumes below its cursor after a restart and checks the current session", { skip }, async () => {
+  const made = station();
+  const s = made.store;
+  const key = "chat:a";
+  const thread = s.sessionThreads(key)[0]!.thread.id;
+  const pic = Object.keys(made.files)[0]!;
+  const alien = attach(made.data, "chat:b", "other.png", "another chat");
+  s.insertMessage({ thread, ts: "foreign", authorKind: "person", author: "p@x", text: "foreign", attachments: [alien] });
+  s.insertMessage({ thread, ts: "end", authorKind: "person", author: "p@x", text: "end" });
+  s.setArchived(key, true, "p@x");
+  const conv = s.cloudConversation(key);
+  const saved = [...cloudRows(s.db, conv)].flat();
+  const rows = s.db.prepare("SELECT rowid, n FROM entries WHERE thread = ?").all(thread) as { rowid: number; n: number }[];
+  assert.ok(s.cloudEvict({ ...conv, members: [key], targets: [] }));
+  const both = new Both(made, { batchBytes: 2048 });
+  await both.start();
+  const cold = await both.drain();
+  await both.close();
+  // Simulate an exporter that knew the path, without the state tags or replay table.
+  for (const which of ["ts", "mb"] as const) {
+    const db = new DatabaseSync(join(both.replica(which), "export.db"));
+    db.exec("DROP TABLE replaying; UPDATE digests SET d = substr(d, 6) WHERE d LIKE 'cold:%' OR d LIKE 'live:%'");
+    db.prepare("INSERT INTO sent (ws, path) VALUES (?, ?)").run(HOME, pic);
+    db.close();
+  }
+  s.cloudRestoreRows(conv.threads, saved);
+  const move = s.db.prepare("UPDATE entries SET rowid = ? WHERE thread = ? AND n = ?");
+  for (const row of rows) move.run(row.rowid, thread, row.n);
+  s.cloudChatBack(conv.threads);
+  s.cloudTranscriptsBack([key]);
+  both.take();
+  await both.reopen();
+  assert.ok((await both.pass()).more);
+  await both.close();
+  await both.reopen();
+  const live = await both.drain();
+  assert.equal(live.heads[HOME].gen, cold.heads[HOME].gen);
+  const messages = saved.filter(({ t, r }) => t === "entries" && r.kind === "message").length;
+  assert.equal(live.heads[HOME].messages, cold.heads[HOME].messages + messages - 1);
+  const bytes = readFileSync(pic);
+  assert.deepEqual(live.heads[HOME].files, { [createHash("sha256").update(bytes).digest("hex")]: bytes.length });
+  await both.close();
+  s.close();
+});
+
+test("a transcript sweep removes the old path and chunk from the keeper's batches", { skip }, async () => {
+  const made = station();
+  const key = "chat:a";
+  const id = "gone-transcript";
+  made.store.setRuntimeSessionId(key, id);
+  const project = claudeProject(made.store.getSession(key)!.workspace)!;
+  const dir = join(made.data, "transcripts", "claude", project);
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, id + ".jsonl");
+  writeFileSync(path, '{"text":"first"}\n');
+  const both = new Both(made);
+  await both.start();
+  const sync = keeper(both);
+  const first = await both.drain();
+  const [chunk] = Object.keys(first.heads[HOME].transcriptFiles);
+  assert.ok(chunk);
+  await sync();
+  const sweep = () => both.pass({ ...nothingTold(), transcripts: true });
+  assert.equal((await sweep()).wrote, 0);
+  rmSync(path);
+  const end = await sweep();
+  assert.equal(end.heads[HOME].transcriptFiles, undefined);
+  const kept = await sync();
+  for (const name of kept.head.batches) {
+    const lines = [...decodeBatch(readFileSync(join(kept.dir, "log", name))).lines].join("\n");
+    assert.ok(!lines.includes(path), "no old path or tombstone");
+    assert.ok(!lines.includes(chunk), "no old chunk hash");
+  }
+  await both.close();
+  made.store.close();
+});
 
 test("a copy taken back by the reader makes what restore.ts makes, from either's copy; refused and half placed alike", { skip }, async () => {
   const made = station();
@@ -600,4 +820,227 @@ test("the reader's export says where 50,000 files are, as the TypeScript did, in
   assert.deepEqual(await mb.ask({ type: "sources", hashes: few }), Object.fromEntries(few.flatMap((h) => (expected[h] === undefined ? [] : [[h, expected[h]]]))));
   await mb.ask({ type: "close" });
   store.close();
+});
+
+test("reader export, Live and Archive share the full transcript chunk and restore the short tail", { skip }, async (t) => {
+  const { zstdDecompressSync } = await import("node:zlib");
+  const { CloudArchive } = await import("../src/replica/cloud-archive.ts");
+  const { Catalog } = await import("../src/replica/catalog.ts");
+  const { catalogAccess, deleteRoutes } = await import("../src/replica/catalog-access.ts");
+  const { levelLive } = await import("../src/replica/live-publish.ts");
+  const { readBackupConfig } = await import("../src/replica/backup-config.ts");
+  const { archiveCatalog, archivedObject, published } = await import("./cloud-archive-catalog.ts");
+  const { Bucket, targetConfig } = await import("./cloud-archive-fakes.ts");
+  const data = dataDir("shared-transcript");
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  const db = join(data, "stillfail.db");
+  const store = Store.open(db, join(data, "archive"));
+  const replica = join(data, "replica-live");
+  let mb: MbExport | null = null;
+  try {
+    const key = "chat:a";
+    const id = "shared-transcript";
+    chat(store, data, key, null, 2);
+    store.setRuntimeSessionId(key, id);
+    const workspace = store.getSession(key)!.workspace;
+    mkdirSync(workspace, { recursive: true });
+    const dir = join(data, "transcripts", "claude", claudeProject(workspace)!);
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, id + ".jsonl");
+    const fullSize = 4 << 20;
+    const size = fullSize + 572;
+    const original = Buffer.from('{"text":"' + "0123456789abcdef".repeat(Math.ceil(size / 16)).slice(0, size - 12) + '"}\n');
+    assert.equal(original.length, size);
+    writeFileSync(path, original);
+    store.setArchived(key, true, "p@x");
+
+    const bucket = new Bucket();
+    const backup = () => readBackupConfig(targetConfig());
+    const target = backup().s3[0]!;
+    const client = bucket.s3Client(target);
+    const domain = { ws: HOME, origin: ORIGIN };
+    const open = () => Catalog.open(client, HOME, ORIGIN, catalogAccess(store, target, HOME, ORIGIN, ORIGIN, [], backup));
+    store.cloudDeleteRoutes = () => deleteRoutes(backup(), ORIGIN, [], HOME);
+    const cloud = new CloudArchive({
+      store, config: () => ({ dataDir: data, profiles: [] }), home: () => HOME, origin: () => ORIGIN, now: () => NOW,
+      backup, client: () => client, transcriptCopy: () => path,
+    });
+
+    const exporter = new MbExport(db, replica, data, {});
+    mb = exporter;
+    await exporter.ask({ type: "places", places });
+    let result = await exporter.ask({ type: "pass", told: { ...nothingTold(), transcripts: true } });
+    while (result.more) result = await exporter.ask({ type: "pass", told: nothingTold() });
+    const gen = genDir(ownDir(replica), HOME, readdirSync(join(ownDir(replica), HOME))[0]!);
+    const head = JSON.parse(readFileSync(join(gen, "head.json"), "utf8")) as Head;
+    const hashes = Object.keys(head.transcriptFiles ?? {});
+    assert.equal(hashes.length, 2);
+    const sources = async (wanted: string[]) => new Map<string, string>(Object.entries(await exporter.ask({ type: "sources", hashes: wanted })));
+    const files = await sources(hashes);
+    assert.equal((await levelLive(client, {
+      head, batch: async (name) => readFileSync(join(gen, "log", name)), sources,
+      loadTranscriptFiles: async () => head.transcriptFiles!,
+    }, open, false, () => {})).behind, false);
+
+    const live = await archiveCatalog(bucket, domain, target);
+    const exported = await Promise.all(hashes.map(async (hash) => {
+      const item = "b:s:" + hash;
+      assert.equal(await live.get("c:" + hash), item);
+      const physical = await archivedObject(live, item);
+      const stored = await live.readSmall(item);
+      assert.deepEqual(stored, readFileSync(files.get(hash)!), "the Live object matches the reader's stored chunk");
+      assert.equal(bucket.writes.get(physical), 1);
+      return { hash, physical, stored, raw: zstdDecompressSync(stored) };
+    }));
+    const full = exported.find((part) => part.raw.length === fullSize);
+    const tail = exported.find((part) => part.raw.length === 572);
+    assert.ok(full && tail, "the reader exports a full chunk and the short tail");
+    assert.equal(full.physical, tail.physical, "Live packs both compressed chunks together");
+    assert.deepEqual(full.raw, original.subarray(0, fullSize));
+    assert.deepEqual(tail.raw, original.subarray(fullSize));
+
+    const receipt = await cloud.seal(key, "r2");
+    const { catalog, manifest } = await published(bucket, receipt, target);
+    const transcript = manifest.transcripts.find((tr) => tr.path.endsWith(id + ".jsonl"));
+    assert.ok(transcript);
+    assert.equal(transcript.size, original.length);
+    assert.equal(transcript.sha256, createHash("sha256").update(original).digest("hex"));
+    assert.deepEqual(transcript.chunks.map((c) => c.rawSize), [fullSize, 572]);
+    const [archivedFull, archivedTail] = transcript.chunks;
+    assert.equal(archivedFull!.key, "c:" + full.hash);
+    assert.equal(archivedFull!.storedSha256, full.hash);
+    assert.equal(await archivedObject(catalog, archivedFull!.key), full.physical, "Archive reuses the Live full chunk");
+    const tailHash = createHash("sha256").update(tail.raw).digest("hex");
+    assert.equal(archivedTail!.key, "b:r:" + tailHash);
+    assert.equal(archivedTail!.storedSha256, tailHash);
+    assert.equal(archivedTail!.raw, true);
+    assert.deepEqual(await catalog.readSmall(archivedTail!.key), tail.raw, "Archive's solid tail matches Live's decoded tail");
+    const bundle = await archivedObject(catalog, archivedTail!.key);
+    assert.equal(await archivedObject(catalog, manifest.chatBlob.key), bundle, "the short tail and chat share one bundle");
+    const keys = (kind: string) => [...bucket.objects.keys()].filter((k) => k.startsWith(catalog.base + "/objects/" + kind + "/"));
+    assert.notEqual(bundle, full.physical);
+    assert.deepEqual(keys("cas"), []);
+    assert.deepEqual(keys("bundle").sort(), [full.physical, bundle].sort());
+    assert.deepEqual(keys("chat"), []);
+    assert.equal(keys("head").length, 1);
+    assert.equal(keys("log").length, head.batches.length);
+    for (const path of [full.physical, bundle]) assert.equal(bucket.writes.get(path), 1);
+    t.diagnostic(`Live stores ${full.stored.length} and ${tail.stored.length} bytes in one PUT`);
+    t.diagnostic(`Archive reuses the full chunk and stores the ${tail.raw.length}-byte tail with the chat in one PUT`);
+
+    assert.equal(await cloud.evictNow(key), true);
+    assert.equal(existsSync(path), false);
+    await cloud.bringBack(key);
+    assert.deepEqual(readFileSync(path), original, "Archive restores the whole transcript");
+  } finally {
+    try {
+      await mb?.ask({ type: "close" });
+    } finally {
+      store.close();
+    }
+  }
+});
+
+test("shared uploads follow the surviving session to a peer, including a missed deletion notice", { skip }, async () => {
+  const made = station();
+  const s = made.store;
+  const thread = s.sessionThreads("chat:a")[0]!.thread.id;
+  chat(s, made.data, "chat:c", null, 0);
+  for (const k of ["chat:b", "chat:c"]) s.joinThread(thread, k, "chat");
+  const path = Object.keys(made.files)[0]!;
+  s.insertLetter({ thread, ts: "shared", authorKind: "agent", author: "chat:a", text: "shared",
+    attachments: [{ path, name: "pic.png", size: 9 }], letter: { way: "out", title: "Picture", link: null } });
+  const both = new Both(made);
+  const sync = keeper(both);
+  await both.start();
+  try {
+    await both.drain();
+    const before = await sync();
+    let old = path;
+    for (const [key, next] of [["chat:a", "chat:b"], ["chat:b", "chat:c"]] as const) {
+      const restart = key === "chat:b";
+      if (restart) await both.close();
+      const { withPreparedUploads } = await import("../src/sessions/shared-uploads.ts");
+      const transfer = await withPreparedUploads(s, made.data, key, HOME, (transfers, apply) => {
+        assert.equal(transfers.length, 1);
+        const transfer = transfers[0]!;
+        assert.equal(transfer.owner, next);
+        assert.equal(transfer.from, old);
+        s.deleteSession(key, true, undefined, undefined, transfers, apply);
+        return transfer;
+      });
+      rmSync(old);
+      old = transfer.to;
+      if (restart) {
+        await both.reopen();
+        both.take();
+      }
+      await both.drain();
+      const back = await sync();
+      assert.equal(back.head.gen, before.head.gen);
+      assert.deepEqual(back.files, before.files);
+      const to = dataDir("shared");
+      const db = join(to, "stillfail.db");
+      Store.open(db, join(to, "archive"), testClock().clock).close();
+      cpSync(back.dir, join(to, "restore", "copy", back.head.gen), { recursive: true });
+      cpSync(join(back.dir, "..", "files"), join(to, "restore", "copy", "files"), { recursive: true });
+      writeFileSync(join(to, "restore", "ready.json"), JSON.stringify({ origin: ORIGIN, workspace: HOME, gen: back.head.gen, name: "laptop", from: "x" }));
+      assert.equal((await takeBackSoon(to, db, 5, binary!))?.gen, back.head.gen);
+      const restored = new DatabaseSync(db, { readOnly: true });
+      try {
+        for (const [table, ts] of [["entries", "a.pic"], ["letters", "shared"]] as const) {
+          const row = restored.prepare("SELECT author, attachments FROM " + table + " WHERE ts = ?").get(ts);
+          if (table === "letters") assert.equal(row?.author, "chat:a");
+          const target = JSON.parse(String(row?.attachments))[0].path;
+          assert.equal(target, old.replace(made.data, to));
+          assert.equal(readFileSync(target, "utf8"), "a picture");
+        }
+      } finally { restored.close(); }
+      assert.equal((await both.pass()).wrote, 0);
+    }
+  } finally {
+    await both.close();
+    s.close();
+  }
+});
+
+test("a deletion keeps its generation when a surviving thread reuses log rowids before export", { skip }, async () => {
+  const made = station();
+  const s = made.store;
+  const kept = s.sessionThreads("chat:a")[0]!.thread.id;
+  const gone = chat(s, made.data, "chat:tail", null, 3);
+  const letter = (thread: number, author: string, ts: string) =>
+    s.insertLetter({ thread, ts, authorKind: "agent", author, text: ts, letter: { way: "out", title: "Mail", link: null } });
+  letter(gone, "chat:tail", "gone.letter");
+  const both = new Both(made);
+  const sync = keeper(both);
+  await both.start();
+  try {
+    await both.drain();
+    const before = await sync();
+    const max = () => s.db.prepare("SELECT (SELECT MAX(rowid) FROM entries) AS e, (SELECT MAX(rowid) FROM letters) AS l").get()!;
+    const old = max();
+    s.deleteSession("chat:tail");
+    s.insertMessage({ thread: kept, ts: "new.message", authorKind: "person", author: "lin@example.com", text: "new message" });
+    letter(kept, "chat:a", "new.letter");
+    // A later deletion reports higher tails. The first deletion still bounds the scan.
+    s.deleteSession("chat:b");
+    assert.ok(Number(max().e) < Number(old.e));
+    assert.equal(max().l, old.l);
+    await both.drain();
+    await both.close();
+    both.now += 60_000;
+    await both.reopen();
+    await both.drain();
+    assert.deepEqual(readdirSync(join(ownDir(both.replica("mb")), HOME)), [before.head.gen]);
+    const after = await keeper(both)();
+    const { folded } = readCopy(after.dir);
+    assert.equal(folded.table("entries").filter((r) => r.ts === "new.message").length, 1);
+    assert.equal(folded.table("letters").filter((r) => r.ts === "new.letter").length, 1);
+    assert.ok(!folded.table("entries").some((r) => r.thread === gone));
+    assert.ok(!folded.table("letters").some((r) => r.thread === gone));
+  } finally {
+    await both.close();
+    s.close();
+  }
 });

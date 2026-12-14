@@ -8,6 +8,7 @@
 // sight changes: a request writes nothing else, and most write nothing.
 import type { Cloud } from "../cloud/state.ts";
 import { nowSecs } from "../ops/files.ts";
+import { log } from "../ops/log.ts";
 
 /// What a device was last seen running: its highest build (-1: none said) and when (unix seconds).
 export type Seen = { build: number; at: number };
@@ -39,7 +40,15 @@ export class DeviceBuilds {
     if (was !== undefined && b <= was.build && Math.floor(at / DAY) === Math.floor(was.at / DAY)) return;
     const next = { build: Math.max(b, was?.build ?? -1), at: Math.max(at, was?.at ?? 0) };
     this.#rows.set(id, next);
-    this.#kept?.putDeviceBuild(id, next.build, next.at);
+    try {
+      this.#kept?.putDeviceBuild(id, next.build, next.at);
+    } catch (error) {
+      // A write refused (the database locked, the disk full) is said and gone without: thrown, it ended the station from
+      // the event that asked (station/AGENTS.md). Memory goes back to what is kept, so the next sight writes it again.
+      if (was === undefined) this.#rows.delete(id);
+      else this.#rows.set(id, was);
+      log.warn("mesh", "a device's build was not kept; written again as it is next seen", { device: id.slice(0, 12), error: (error as Error).message });
+    }
   }
 
   /// What is kept of the devices `ids`, by id (those never seen left out), with `since`.

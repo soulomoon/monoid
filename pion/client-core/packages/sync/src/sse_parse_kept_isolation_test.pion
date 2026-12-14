@@ -1,0 +1,198 @@
+// Regression tests for:
+// 1. Per-station `station_overview_row_gen_sync` isolation of `StationEvents.rd.kept`
+//    across N-station writes and fail-closed invalidation on untracked SQL, rollback,
+//    and workspace-wide `delete_workspace_station_docs(..., "overview")`.
+// 2. Single-parse SSE pipeline (`prepare_sse_chunk_parsed` -> `coalesce_sse_burst_parsed` ->
+//    `process_sse_chunk_with_cap_parsed` -> `apply_sse_batch_parsed`) matching wire path 1:1
+//    while parsing each non-workload/non-empty frame at most once.
+// 3. `client_trace_route` scrubbing of `/asks/:id`.
+
+import "base_codec"
+import "effect"
+import "outbox"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+fn spki_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("sse_parse_kept_isolation: " + msg)
+  }
+}
+
+fn spki_open_real_db(rt : effect::Runtime, name : String) -> (sqlite_shell::SqliteShell, sql::Sql) {
+  let s = sqlite_shell::SqliteShell::new(rt)
+  let db = match sql::Sql::open(s.sh, name) {
+    sql::SqlResult::Ok(d) => d
+    sql::SqlResult::Err(e) => panic("open db: " + e.message)
+  }
+  match store::migrate(db) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("store::migrate: " + e.message)
+  }
+  (s, db)
+}
+
+fn spki_count_station_doc_reads(ran : Array[String], from_idx : Int) -> Int {
+  let needle = store::sql_station_doc_one()
+  let mut count = 0
+  for i in from_idx..<ran.length() {
+    if ran[i] == needle {
+      count += 1
+    }
+  }
+  count
+}
+
+test "overview_kept_fields isolates stations across cross-station writes and fails closed on raw SQL, rollback, and workspace delete" {
+  let rt = effect::Runtime::new()
+  let (s, db) = spki_open_real_db(rt, "acct-spki-kept")
+  let frame_outbox : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let sim_a = SimStation::new(rt)
+  let sim_b = SimStation::new(rt)
+  let ev_a = StationEvents::new("ws1", "ws1/st-a", db, frame_outbox, sim_a.transport())
+  let ev_b = StationEvents::new("ws1", "ws1/st-b", db, frame_outbox, sim_b.transport())
+
+  // Seed both stations with initial overview docs.
+  spki_must(ev_a.apply_sse_batch([wire::Event::{ id: Some("a-1"), name: "overview", data: "{\"name\":\"A\",\"online\":true,\"v\":1}" }]) is sql::SqlResult::Ok(_), "seed A")
+  spki_must(ev_b.apply_sse_batch([wire::Event::{ id: Some("b-1"), name: "overview", data: "{\"name\":\"B\",\"online\":true,\"v\":1}" }]) is sql::SqlResult::Ok(_), "seed B")
+
+  // The full overview already warmed `ev_a.rd.kept` before the first patch.
+  let r0 = s.ran.length()
+  spki_must(ev_a.apply_sse_batch([wire::Event::{ id: Some("a-2"), name: "overview-patch", data: "{\"set\":{\"v\":2}}" }]) is sql::SqlResult::Ok(_), "patch A warm")
+  spki_must(spki_count_station_doc_reads(s.ran, r0) == 0, "first patch on A reuses the full overview")
+  let gen_a = store::station_overview_row_gen_sync(db, "ws1/st-a")
+
+  // Interleave writes to B (overview-patch, whole overview, usage doc) and A's non-overview usage doc.
+  spki_must(ev_b.apply_sse_batch([wire::Event::{ id: Some("b-2"), name: "overview-patch", data: "{\"set\":{\"v\":2}}" }]) is sql::SqlResult::Ok(_), "patch B")
+  spki_must(ev_b.apply_sse_batch([wire::Event::{ id: Some("b-3"), name: "overview", data: "{\"name\":\"B2\",\"online\":true,\"v\":3}" }]) is sql::SqlResult::Ok(_), "whole overview B")
+  spki_must(store::upsert_station_doc(db, "ws1/st-b", "usage", "{\"tokens\":1}") is sql::SqlResult::Ok(_), "usage B")
+  spki_must(store::upsert_station_doc(db, "ws1/st-a", "usage", "{\"tokens\":2}") is sql::SqlResult::Ok(_), "usage A")
+
+  // A's logical overview row gen must be unchanged and next patch on A must do 0 station-doc SELECTs.
+  spki_must(store::station_overview_row_gen_sync(db, "ws1/st-a") == gen_a, "cross-station and non-overview writes preserve A gen")
+  let r1 = s.ran.length()
+  spki_must(ev_a.apply_sse_batch([wire::Event::{ id: Some("a-3"), name: "overview-patch", data: "{\"set\":{\"v\":3}}" }]) is sql::SqlResult::Ok(_), "patch A hit")
+  spki_must(spki_count_station_doc_reads(s.ran, r1) == 0, "patch A after B writes performs 0 station-doc SELECTs")
+
+  // Verify A's persisted doc has v=3.
+  let doc_a = match store::get_station_doc(db, "ws1/st-a", kind="overview") {
+    sql::SqlResult::Ok(Some(row)) => row.json
+    _ => panic("missing A overview doc")
+  }
+  spki_must(doc_a.contains("\"v\":3"), "A doc updated to v=3")
+
+  // Fail-closed 1: untracked raw SQL UPDATE invalidates A's `rd.kept`.
+  let gen_before_raw = store::station_overview_row_gen_sync(db, "ws1/st-a")
+  spki_must(db.run("UPDATE station SET json = ?1 WHERE address = 'ws1/st-a' AND kind = 'overview'", params=[base_codec::json_str("{\"name\":\"A-raw\",\"online\":true,\"v\":99}")]) is sql::SqlResult::Ok(_), "raw UPDATE")
+  spki_must(store::station_overview_row_gen_sync(db, "ws1/st-a") != gen_before_raw, "raw SQL UPDATE invalidates A gen")
+  let r2 = s.ran.length()
+  spki_must(ev_a.apply_sse_batch([wire::Event::{ id: Some("a-4"), name: "overview-patch", data: "{\"set\":{\"extra\":1}}" }]) is sql::SqlResult::Ok(_), "patch A after raw UPDATE")
+  spki_must(spki_count_station_doc_reads(s.ran, r2) == 1, "patch A reloads from DB after raw UPDATE")
+  let doc_a2 = match store::get_station_doc(db, "ws1/st-a", kind="overview") {
+    sql::SqlResult::Ok(Some(row)) => row.json
+    _ => panic("missing A overview doc after raw UPDATE")
+  }
+  spki_must(doc_a2.contains("\"v\":99") && doc_a2.contains("\"extra\":1"), "patch A merged over raw UPDATE row")
+
+  // Fail-closed 2: rolled-back transaction invalidates A's `rd.kept`.
+  let gen_before_rb = store::station_overview_row_gen_sync(db, "ws1/st-a")
+  s.fail_commits = 1
+  let rb_res = ev_a.apply_sse_batch([wire::Event::{ id: Some("a-5"), name: "overview-patch", data: "{\"set\":{\"v\":555}}" }])
+  spki_must(rb_res is sql::SqlResult::Err(_), "simulated commit failure returns Err")
+  spki_must(store::station_overview_row_gen_sync(db, "ws1/st-a") != gen_before_rb, "rollback invalidates A gen")
+  let r3 = s.ran.length()
+  spki_must(ev_a.apply_sse_batch([wire::Event::{ id: Some("a-6"), name: "overview-patch", data: "{\"set\":{\"afterRb\":true}}" }]) is sql::SqlResult::Ok(_), "patch A after rollback")
+  spki_must(spki_count_station_doc_reads(s.ran, r3) == 1, "patch A reloads from DB after rollback")
+  let doc_a3 = match store::get_station_doc(db, "ws1/st-a", kind="overview") {
+    sql::SqlResult::Ok(Some(row)) => row.json
+    _ => panic("missing A overview doc after rollback")
+  }
+  spki_must(doc_a3.contains("\"v\":99") && !doc_a3.contains("555") && doc_a3.contains("\"afterRb\":true"), "rolled-back v=555 was not kept in rd.kept")
+
+  // Fail-closed 3: workspace-wide `delete_workspace_station_docs(..., "overview")` invalidates both A and B.
+  let gen_a_pre_del = store::station_overview_row_gen_sync(db, "ws1/st-a")
+  let gen_b_pre_del = store::station_overview_row_gen_sync(db, "ws1/st-b")
+  spki_must(store::delete_workspace_station_docs(db, Some("ws1"), "overview") is sql::SqlResult::Ok(_), "delete workspace overviews")
+  spki_must(store::station_overview_row_gen_sync(db, "ws1/st-a") != gen_a_pre_del, "workspace overview delete invalidates A")
+  spki_must(store::station_overview_row_gen_sync(db, "ws1/st-b") != gen_b_pre_del, "workspace overview delete invalidates B")
+  s.dispose()
+}
+
+test "SSE prepare_sse_chunk_parsed parses each frame once and matches wire path 1:1 across coalesce, invalid JSON, cross-ws, workload, and lock" {
+  let rt = effect::Runtime::new()
+  let (s1, db1) = spki_open_real_db(rt, "acct-spki-sse-1")
+  let (s2, db2) = spki_open_real_db(rt, "acct-spki-sse-2")
+  let out1 : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let out2 : outbox::FrameOutbox[CoreEvent] = outbox::FrameOutbox::new(fn() -> Unit {})
+  let sim1 = SimStation::new(rt)
+  let sim2 = SimStation::new(rt)
+  let ev1 = StationEvents::new("ws1", "ws1/st1", db1, out1, sim1.transport())
+  let ev2 = StationEvents::new("ws1", "ws1/st1", db2, out2, sim2.transport())
+  let workload1 : Array[Int] = [0]
+  let workload2 : Array[Int] = [0]
+  ev1.on_workload_changed = fn() -> Unit { workload1[0] += 1 }
+  ev2.on_workload_changed = fn() -> Unit { workload2[0] += 1 }
+
+  // 8 raw frames:
+  // 1) overview (parsed: 1)
+  // 2) overview-patch #1 set+del (parsed: 2)
+  // 3) overview-patch #2 profilesPatch + set (parsed: 3)
+  // 4) overview-patch #3 del+re-set (parsed: 4)
+  // 5) workload (parsed: 0)
+  // 6) invalid JSON (parsed: 5, rejected)
+  // 7) cross-workspace session-like event with workspace="ws2" (parsed: 6, rejected)
+  // 8) lock frame splitting segments (dispatched directly, not parsed in prepare)
+  // 9) post-lock overview-patch (parsed: 7)
+  let raw : Array[wire::Event] = [
+    wire::Event::{ id: Some("e-1"), name: "overview", data: "{\"name\":\"S1\",\"online\":true,\"stale\":\"old\",\"profiles\":[{\"id\":\"p1\",\"enabled\":true},{\"id\":\"p2\",\"enabled\":false}]}" },
+    wire::Event::{ id: Some("e-2"), name: "overview-patch", data: "{\"set\":{\"a\":1,\"b\":2},\"del\":[\"stale\"]}" },
+    wire::Event::{ id: Some("e-3"), name: "overview-patch", data: "{\"set\":{\"b\":20},\"profilesPatch\":{\"set\":[{\"id\":\"p2\",\"enabled\":true}]}}" },
+    wire::Event::{ id: Some("e-4"), name: "overview-patch", data: "{\"set\":{\"c\":3},\"del\":[\"a\"]}" },
+    wire::Event::{ id: Some("e-5"), name: "workload", data: "" },
+    wire::Event::{ id: Some("e-6"), name: "overview-patch", data: "{not-json" },
+    wire::Event::{ id: Some("e-7"), name: "overview-patch", data: "{\"workspace\":\"ws2\",\"set\":{\"rogue\":true}}" },
+    wire::Event::{ id: Some("e-8"), name: "lock", data: "{\"workspace\":\"ws1\",\"head\":\"h1\"}" },
+    wire::Event::{ id: Some("e-9"), name: "overview-patch", data: "{\"set\":{\"afterLock\":true}}" },
+  ]
+
+  // New single-parse path: prepare_sse_chunk_parsed -> process_sse_chunk_with_cap_parsed(already_coalesced=true)
+  let prepared_parsed = ev1.prepare_sse_chunk_parsed(raw)
+  let parses_after_prepare = ev1.woke.sse_json_parses
+  spki_must(parses_after_prepare == 7, "prepare_sse_chunk_parsed parses each non-workload/non-lock frame once (got " + parses_after_prepare.to_string() + ")")
+  match ev1.process_sse_chunk_with_cap_parsed(prepared_parsed, None, already_coalesced=true) {
+    Ok(true) => ()
+    _ => panic("process_sse_chunk_with_cap_parsed failed")
+  }
+  spki_must(ev1.woke.sse_json_parses == 7, "apply_sse_batch_parsed(already_coalesced=true) performs 0 extra json_parse calls (got " + ev1.woke.sse_json_parses.to_string() + ")")
+
+  // Legacy wire path: prepare_sse_chunk -> process_sse_chunk_with_cap(already_coalesced=true)
+  let prepared_wire = ev2.prepare_sse_chunk(raw)
+  match ev2.process_sse_chunk_with_cap(prepared_wire, None, already_coalesced=true) {
+    Ok(true) => ()
+    _ => panic("process_sse_chunk_with_cap failed")
+  }
+
+  let doc1 = match store::get_station_doc(db1, "ws1/st1", kind="overview") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => panic("missing doc1")
+  }
+  let doc2 = match store::get_station_doc(db2, "ws1/st1", kind="overview") {
+    sql::SqlResult::Ok(Some(r)) => r.json
+    _ => panic("missing doc2")
+  }
+  spki_must(doc1 == doc2, "single-parse path and wire path produce 1:1 identical overview JSON")
+  spki_must(doc1.contains("\"b\":20") && doc1.contains("\"c\":3") && doc1.contains("\"afterLock\":true"), "merged patches applied")
+  spki_must(!doc1.contains("\"stale\"") && !doc1.contains("\"a\":") && !doc1.contains("rogue"), "del and cross-ws filter respected")
+  spki_must(doc1.contains("\"id\":\"p2\",\"enabled\":true"), "profilesPatch applied")
+  spki_must(ev1.last_event_id == Some("e-9") && ev2.last_event_id == Some("e-9"), "last_event_id advanced to e-9")
+  spki_must(workload1[0] == 1 && workload2[0] == 1, "workload callback fired once")
+  s1.dispose()
+  s2.dispose()
+}
+
+test "client_trace_route scrubs asks collection id segment" {
+  spki_must(client_trace_route("/asks/abc-123") == "/asks/:id", "/asks/abc-123 -> /asks/:id")
+  spki_must(client_trace_route("/asks/abc-123/reply") == "/asks/:id/reply", "/asks/abc-123/reply -> /asks/:id/reply")
+}

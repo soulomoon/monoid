@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
-import { LogExport, record, scrubText } from "../src/ops/log-export.ts";
+import { LogExport, describeError, record, scrubText } from "../src/ops/log-export.ts";
 import { type Line, type LogWriteStream, writeStderr } from "../src/ops/log.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import { diagnosticsView, routes } from "../src/api/routes/diagnostics.ts";
@@ -22,6 +22,7 @@ test("what leaves has no home, email, key or quoted text", () => {
   assert.equal(scrubText("profile alice-example-com crashed", HOME), "profile <email> crashed");
   assert.equal(scrubText("token sk-ant-api03-abcdefghijklmnopqrstuv refused", HOME), "token <secret> refused");
   assert.equal(scrubText("bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJhbGljZSJ9.c2ln", HOME), "bearer <secret>");
+  assert.equal(scrubText("proxy http://alice:s3cret@proxy.example:8080 failed", HOME), "proxy http://<secret>@proxy.example:8080 failed");
   assert.equal(scrubText(`Unexpected token, "my secret plan" is not valid JSON`, HOME), `Unexpected token, "…" is not valid JSON`);
   // What a station is said by stays: its id, the error's own words, numbers.
   assert.equal(scrubText("workspace peer roster is not current; waiting for the control plane", HOME), "workspace peer roster is not current; waiting for the control plane");
@@ -41,7 +42,7 @@ test("the station's managers turn it off and on from a client; the rest of telem
   const dir = mkdtempSync(join(tmpdir(), "diagnostics-"));
   try {
     const config = new ConfigFile(dir);
-    config.update((raw) => { raw.telemetry = { errors: true }; });
+    config.update((raw) => { raw.telemetry = { traces: true }; });
     assert.deepEqual(diagnosticsView(config.raw()), { logs: true });
     let changed = 0;
     const route = routes({ config, changed: () => changed++ })[0]!;
@@ -50,13 +51,14 @@ test("the station's managers turn it off and on from a client; the rest of telem
       body: Buffer.from(JSON.stringify({ logs })),
       viewer: { sub: "a", email: "a@x", name: "A", role, workspace: "w", device: "d" },
     });
-    assert.equal((await route.handle(request("member", false), [])).status, 403);
+    const refused = await route.handle(request("member", false), []);
+    assert.deepEqual([refused.status, String(refused.body)], [403, JSON.stringify({ error: "只有 workspace 管理员能修改此设置", errorCode: { key: "station.context.managersOnly" } })]);
     assert.equal((await route.handle(request("owner", "no"), [])).status, 400);
     assert.equal((await route.handle(request("admin", false), [])).status, 200);
-    assert.deepEqual(new ConfigFile(dir).raw().telemetry, { errors: true, logs: false });
+    assert.deepEqual(new ConfigFile(dir).raw().telemetry, { traces: true, logs: false });
     assert.deepEqual(diagnosticsView(config.raw()), { logs: false });
     assert.equal((await route.handle(request("owner", true), [])).status, 200);
-    assert.deepEqual(new ConfigFile(dir).raw().telemetry, { errors: true });
+    assert.deepEqual(new ConfigFile(dir).raw().telemetry, { traces: true });
     assert.equal(changed, 2);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -219,4 +221,58 @@ test("writeStderr swallows async EIO and sync EPIPE without uncaughtException an
   writeStderr("second\n", enospcStream);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(transientWrites, 2, "transient ENOSPC does not permanently silence stderr");
+});
+
+test("describeError preserves plain messages and unpacks fetch cause chains and AggregateErrors safely", () => {
+  assert.equal(describeError(new Error("still.fail cloud answered 503")), "still.fail cloud answered 503");
+  const timeoutCause = Object.assign(new Error("Connect Timeout Error"), { code: "UND_ERR_CONNECT_TIMEOUT" });
+  assert.equal(describeError(new TypeError("fetch failed", { cause: timeoutCause })), "fetch failed: UND_ERR_CONNECT_TIMEOUT Connect Timeout Error");
+  const econn = Object.assign(new Error("connect ETIMEDOUT 104.21.0.1:443"), { code: "ETIMEDOUT" });
+  assert.equal(describeError(new TypeError("fetch failed", { cause: econn })), "fetch failed: connect ETIMEDOUT 104.21.0.1:443");
+  const agg = new AggregateError([
+    Object.assign(new Error("connect ETIMEDOUT 104.21.0.1:443"), { code: "ETIMEDOUT" }),
+    Object.assign(new Error("connect EHOSTUNREACH 2606:4700::1:443"), { code: "EHOSTUNREACH" }),
+  ], "cloud TLS connections failed");
+  assert.equal(
+    describeError(new TypeError("fetch failed", { cause: agg })),
+    "fetch failed: cloud TLS connections failed (connect ETIMEDOUT 104.21.0.1:443; connect EHOSTUNREACH 2606:4700::1:443)",
+  );
+  // Cycle-safe and bounded.
+  const cyclic: any = new Error("outer");
+  cyclic.cause = cyclic;
+  assert.equal(describeError(cyclic), "outer");
+  const long = new Error("x".repeat(400));
+  assert.equal(describeError(long).length, 301);
+});
+
+test("flushAndDetach delivers shutdown logs before transport close without closing the exporter for other owners", async () => {
+  const out = new LogExport();
+  out.configure({ enabled: () => true, station: () => "st1", version: () => "0.1.9", home: HOME });
+  const ownerA = {};
+  const ownerB = {};
+  let transportClosed = false;
+  let closedCalls = 0;
+  const sent: string[] = [];
+  out.sendWith(async (body) => {
+    if (transportClosed) {
+      closedCalls++;
+      throw new Error("cloud transport closed");
+    }
+    const parsed = JSON.parse(body);
+    sent.push(...parsed.resourceLogs[0].scopeLogs[0].logRecords.map((r: any) => r.body.stringValue));
+  }, ownerA);
+
+  out.add(line("station stopping"));
+  // Detaching a non-owner does nothing.
+  await out.flushAndDetach(ownerB);
+  assert.equal(sent.length, 0);
+
+  // Detaching the active owner flushes while the transport is still open, then detaches before transport closes.
+  await out.flushAndDetach(ownerA);
+  transportClosed = true;
+  assert.deepEqual(sent, ["station stopping"]);
+
+  // A subsequent shutdown() after transport close must not hit the closed transport.
+  await out.shutdown();
+  assert.equal(closedCalls, 0);
 });

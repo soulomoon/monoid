@@ -3,7 +3,7 @@
 // Cloud.resetLock) on one station of two and on both: whom a refusal tells her new app to ask (serve.ts `leftOf`), what
 // another owner's statements still do, what pins a station's lock again (the plane's frame, another station's sync, an
 // owner's device's POST /lock) and what a new genesis meets at a station and at the cloud's copy (cloud/src/lock.ts
-// `keepLockAt`). What is so on 2026-11-14, held as found: nothing here is a design, and a test whose name says "held as
+// `extendLock`). What is so on 2026-11-14, held as found: nothing here is a design, and a test whose name says "held as
 // found" asserts a fault as it stands (lock-root-gone.test.ts holds three more). Those A1 found are mended since
 // (lock-root-out.test.ts, `~root`: another owner takes the root's person out and admits them again) and say what is so.
 import assert from "node:assert/strict";
@@ -14,7 +14,7 @@ import { Cloud } from "../src/cloud/state.ts";
 import { wall } from "../src/ops/fibers.ts";
 import { answerLock, syncWith } from "../src/mesh/lock-sync.ts";
 import { inLock, lockRoute, refusalOf } from "../src/mesh/serve.ts";
-import { keepLockAt } from "../../cloud/src/lock.ts";
+import { extendLock } from "../../cloud/src/lock.ts";
 import { type Dev, Log, WS, bring, dev, ed, handover, signed, station, viewerOf, world } from "./lock-moved-world.ts";
 
 const NOW = 2_000_000;
@@ -306,12 +306,11 @@ test("B2: a new genesis by a member who is no owner is refused at a reset statio
 for (const kind of ["moved", "unmoved"] as const) {
   test(`B2 ${kind}, the cloud's copy: a new genesis over the kept chain is refused lock_exists; after the owner's clearLock (none kept) it is taken`, () => {
     const t = kind === "moved" ? moved() : unmoved();
-    const kept = { entries: (kind === "moved" ? [t.w.first, t.w.moved] : (t as ReturnType<typeof unmoved>).chain) as any[], aside: [] };
+    const kept = (kind === "moved" ? [t.w.first, t.w.moved] : (t as ReturnType<typeof unmoved>).chain) as any[];
     const g = anew(t.w, t.w.bob, ["alice", "bob", "carol"]) as any;
-    assert.throws(() => keepLockAt(kept, [g], NOW, false), (e: any) => e?.code === "lock_exists");
-    assert.throws(() => keepLockAt(kept, [g], NOW, true), (e: any) => e?.code === "lock_exists", "as another keeper's too");
-    const took = keepLockAt({ entries: [], aside: [] }, [g], NOW, false);
-    assert.equal(took.changed, true);
-    assert.equal(took.kept.entries.length, 1);
+    assert.throws(() => extendLock(kept, [g], NOW), (e: any) => e?.code === "lock_exists");
+    const took = extendLock([], [g], NOW);
+    assert.equal(took.restart, true);
+    assert.deepEqual(took.adding.map(({ e }) => e), [g]);
   });
 }

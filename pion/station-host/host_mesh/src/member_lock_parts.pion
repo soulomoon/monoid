@@ -1,6 +1,7 @@
 import "base_codec"
 import "form"
 import "station_cloud"
+import "station_common"
 import "station_rules_bridge"
 import "station_sys"
 import "station_vault"
@@ -86,14 +87,15 @@ fn seen_from_json(v : base_codec::Json) -> Option[SeenDevice] {
 
 struct SeenDevices {
   mut loaded_data : Option[String]
-  rows : Map[String, SeenDevice]
-  order : Array[String]
+  // By key, least lately seen first (seen-devices.ts' insertion-ordered Map): each set moves its key to the tail. None
+  // is dropped but by `saw`'s sweep, as seen-devices.ts keeps a file read whole and trims only as a device is seen.
+  rows : station_common::BoundedFifoMap[SeenDevice]
   mut dirty : Bool
   mut last_flush_at : Int64
 }
 
 fn SeenDevices::new() -> SeenDevices {
-  SeenDevices::{ loaded_data: None, rows: Map::new(), order: [], dirty: false, last_flush_at: 0L }
+  SeenDevices::{ loaded_data: None, rows: station_common::BoundedFifoMap::unbounded(), dirty: false, last_flush_at: 0L }
 }
 
 fn SeenDevices::path_of(data : String) -> String {
@@ -101,20 +103,11 @@ fn SeenDevices::path_of(data : String) -> String {
 }
 
 fn SeenDevices::set_row(self : SeenDevices, k : String, r : SeenDevice) -> Unit {
-  self.rows.set(k, r)
-  let next : Array[String] = []
-  for x in self.order { if x != k { next.push(x) } }
-  next.push(k)
-  self.order.clear()
-  for x in next { self.order.push(x) }
+  let _ = self.rows.put_last(k, r)
 }
 
 fn SeenDevices::remove_row(self : SeenDevices, k : String) -> Unit {
   let _ = self.rows.remove(k)
-  let next : Array[String] = []
-  for x in self.order { if x != k { next.push(x) } }
-  self.order.clear()
-  for x in next { self.order.push(x) }
 }
 
 fn SeenDevices::persist(self : SeenDevices, data : String) -> Bool {
@@ -122,9 +115,7 @@ fn SeenDevices::persist(self : SeenDevices, data : String) -> Bool {
   if path == "" { return false }
   let _ = station_sys::mkdir_mode(data + "/mesh", mode=448)
   let items : Array[form::Json] = []
-  for k in self.order {
-    match self.rows.get(k) { Some(r) => items.push(seen_to_form(r)); None => () }
-  }
+  self.rows.each(fn(_k : String, r : SeenDevice) -> Unit { items.push(seen_to_form(r)) })
   let text = base_codec::json_stringify(station_rules_bridge::form_to_base(form::Json::Arr(items)))
   station_sys::write_file_atomic(path, text.to_bytes(), mode=384)
 }
@@ -210,15 +201,12 @@ fn SeenDevices::saw(
       None => ()
     }
     None => if was.is_none() {
-      for k in self.order {
-        match self.rows.get(k) {
-          Some(r) if r.workspace == viewer.workspace && r.sub == viewer.sub && r.device == viewer.device && r.base.is_some() => {
-            was_key = k
-            was = Some(r)
-          }
-          _ => ()
+      self.rows.each(fn(k : String, r : SeenDevice) -> Unit {
+        if r.workspace == viewer.workspace && r.sub == viewer.sub && r.device == viewer.device && r.base.is_some() {
+          was_key = k
+          was = Some(r)
         }
-      }
+      })
     }
   }
   let next = SeenDevice::{
@@ -237,22 +225,28 @@ fn SeenDevices::saw(
     Some(w) if !absorbed && at - w.last_seen < SEEN_DEVICES_AGAIN_SECS && w.device == next.device && w.base == next.base && w.kind == next.kind && w.label == next.label && w.email == next.email && w.role == next.role => return
     _ => ()
   }
+  // (what others read of it from the file, the vault's members and roles among them, written at once; only a device
+  // seen again, nothing of it changed but when, waits for the next flush)
+  let changed = match was {
+    Some(w) => absorbed || w.base != next.base || w.kind != next.kind || w.label != next.label || w.email != next.email || w.role != next.role
+    None => true
+  }
   let nk = seen_key(next.workspace, next.sub, next.device, next.base)
   if was_key != nk { self.remove_row(was_key) }
   self.set_row(nk, next)
+  // (one pass over the rows, then the least lately seen past SEEN_DEVICES_MOST, each taken from the head at once)
   let cutoff = at - SEEN_DEVICES_TTL_SECS
-  let drop_keys : Array[String] = []
-  for k in self.order {
-    match self.rows.get(k) { Some(r) if r.last_seen < cutoff => drop_keys.push(k); _ => () }
-  }
-  for k in drop_keys { self.remove_row(k) }
-  while self.order.length() > SEEN_DEVICES_MOST {
-    let oldest = self.order[0]
-    self.remove_row(oldest)
+  let rows = self.rows
+  rows.retain(fn(k : String) -> Bool {
+    match rows.get(k) { Some(r) => r.last_seen >= cutoff; None => false }
+  })
+  while rows.length() > SEEN_DEVICES_MOST {
+    let _ = rows.pop_oldest()
   }
   self.dirty = true
-  // P2-2: Bounded persistence — sync_persist flushes immediately; handshake path flushes on first seen and at most once per 60s thereafter.
-  if sync_persist || self.last_flush_at == 0L || at - self.last_flush_at >= 60L {
+  // P2-2: Bounded persistence — sync_persist or a change of who, which device or what role flushes immediately; a
+  // device only seen again flushes at most once per 60s.
+  if sync_persist || changed || self.last_flush_at == 0L || at - self.last_flush_at >= 60L {
     let _ = self.flush(data, at=at)
   }
 }
@@ -262,12 +256,9 @@ fn SeenDevices::of_json(self : SeenDevices, data : String, ws : String, at : Int
   let _ = self.flush(data, at=at)
   let cutoff = at - SEEN_DEVICES_TTL_SECS
   let matched : Array[SeenDevice] = []
-  for k in self.order {
-    match self.rows.get(k) {
-      Some(r) if r.workspace == ws && r.last_seen >= cutoff && (manages || r.sub == sub) => matched.push(r)
-      _ => ()
-    }
-  }
+  self.rows.each(fn(_k : String, r : SeenDevice) -> Unit {
+    if r.workspace == ws && r.last_seen >= cutoff && (manages || r.sub == sub) { matched.push(r) }
+  })
   // Sort by sub asc, last_seen desc (1:1 with seen-devices.ts `of`).
   for i in 1..<matched.length() {
     let cur = matched[i]
@@ -346,7 +337,7 @@ fn DeviceKeysHolder::clear_sub(self : DeviceKeysHolder, data : String, sub : Str
 
 fn has_personal_chain_for(store : station_cloud::CloudStore, sub : String) -> Bool {
   for kv in store.person_chains {
-    if kv.1.length() > 0 && person_sub_of(kv.1) == Some(sub) { return true }
+    if kv.1.length() > 0 && !is_retired_person_chain(kv.1) && person_sub_of(kv.1) == Some(sub) { return true }
   }
   false
 }

@@ -1,0 +1,156 @@
+import "base_codec"
+import "sql_db"
+import "station_rules_bridge"
+
+// Synthetic connections only. The real fingerprint and resolver read these values from the profile.
+fn decision_test_entry(id : String, key : String, extra : String) -> String {
+  wire_profile(id, "env", ",\"name\":\"same name\",\"env\":{\"JEV_API_KEY\":\"" + key + "\",\"TYPESAFE_BASE_URL\":\"https://example.invalid/v1/\"}" + extra)
+}
+
+fn decision_test_status(db : sql_db::Db, dir : String, p : base_codec::Json, state : String, models : Array[String], reset : Int64) -> Unit {
+  let cap = capability_json("ready", "", "", Some("jev-latest"), Some("jev"), models, decision_fingerprint_fs(dir, p))
+  let check = base_codec::json_obj([("state", base_codec::json_str(state)), ("account", base_codec::json_str("shared")), ("decision", cap)])
+  let quota = "{\"state\":\"ok\",\"windows\":[{\"label\":\"5h\",\"usedPercent\":100,\"resetsAt\":" + reset.to_string() + "}]}"
+  jno_must_run(db, "INSERT OR REPLACE INTO profile_status(profile,check_json,quota_json) VALUES(?,?,?)", [
+    prop(p, "id"), base_codec::json_str(base_codec::json_stringify(check)), base_codec::json_str(quota),
+  ])
+}
+
+test "parity(decision-profiles): workspace models, priority and transport use fresh per-profile health" {
+  for n in [8, 64] {
+    let db = sched_db()
+    let dir = sched_scratch("decision-models")
+    let entries : Array[String] = []
+    let expected : Array[String] = []
+    for i in 0..<n {
+      let id = "p" + i.to_string()
+      let extra = match i {
+        0 => ",\"withheld\":[\"w1\"]"
+        1 => ",\"enabled\":false"
+        5 => ",\"disabledModels\":[\"jev-latest\",\"a-flash\"]"
+        _ => ""
+      }
+      let entry = decision_test_entry(id, "fake-" + id, extra)
+      entries.push(entry)
+      let state = match i { 3 => "login"; 4 => "failed"; _ => "ok" }
+      decision_test_status(db, dir, sched_j(entry), state, ["jev-latest", "a-flash", "jev-latest"], if i == 0 { 1800000004000L } else { 1800000002000L })
+      if i == 2 || i >= 6 { expected.push(id) }
+    }
+    // The first entry governs workspace eligibility. Both occurrences are candidate transports.
+    entries.push(decision_test_entry("p2", "fake-p2", ",\"withheld\":[\"w1\"]"))
+    entries.push("{}")
+    let cfg = wire_cfg(entries.join(","), "")
+    let mut ticks = 0
+    let mut per_profile_reads = 0
+    let mut batch_reads = 0
+    let mut at = 1800000001999L
+    let now = fn() -> Int64 { ticks += 1; at }
+    db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+      if sql.contains("FROM profile_status WHERE") { per_profile_reads += 1 }
+      if sql.contains("FROM profile_status LIMIT") { batch_reads += 1 }
+    }))
+    let list = fn() -> Array[base_codec::Json] { dec_models_in(db, dir, cfg, Some(None), Some("w1"), now) }
+    sched_must(list().length() == 0, "all eligible logins spent")
+    sched_must(ticks == n && per_profile_reads == 0 && batch_reads == 1, "single batch status load and zero per-profile SQL")
+    at = 1800000002000L
+    let models = list()
+    sched_must(models.length() == 2 && field(models[0], "id") == "a-flash" && field(models[1], "id") == "jev-latest", "model order")
+    for m in models {
+      sched_must(string_items(prop(m, "profiles")).join(",") == expected.join(","), "profile ids once in configuration order")
+    }
+    let chosen = first_decision_model(list())
+    sched_must(chosen == "jev-latest", "priority before alphabetical order")
+    let transports = dec_candidates_in(db, dir, cfg, chosen, Some(Some("w1")), None, now)
+    sched_must(transports.length() == expected.length() + 1 && transports[expected.length()].0 == "p2", "keep candidate duplicates")
+    for i in 0..<expected.length() { sched_must(transports[i].0 == expected[i], "transport order") }
+    let (id, dc) = transports[0]
+    sched_must(id == "p2" && dc.model == chosen && dc.provider == "jev" && dc.api_key == "fake-p2" && dc.endpoint == "https://example.invalid/v1/systemone", "first usable transport")
+    sched_must(ticks == 4 * n && per_profile_reads == 0 && batch_reads == 4, "zero per-profile SQL across all four enumerations")
+    // Reusing preloaded statuses performs zero profile_status SQL queries.
+    let preloaded = statuses_kept(db)
+    batch_reads = 0
+    per_profile_reads = 0
+    let reused = dec_models_in(db, dir, cfg, Some(None), Some("w1"), now, statuses=Some(preloaded))
+    sched_must(reused.length() == 2 && per_profile_reads == 0 && batch_reads == 0, "preloaded statuses skip profile_status SQL")
+    db.set_query_observer(None)
+    // A withheld login's local window is still spent. It becomes visible in its own workspace on reset.
+    at = 1800000004000L
+    let other = dec_models_in(db, dir, cfg, Some(Some("w2")), None, now)
+    sched_must(string_items(prop(other[0], "profiles"))[0] == "p0", "other workspace")
+    decision_test_status(db, dir, sched_j(entries[2]), "login", [], 0L)
+    let next = dec_candidates_in(db, dir, cfg, chosen, Some(Some("w1")), None, now)
+    sched_must(next[0].0 == "p6", "a new call sees the changed login")
+    db.close()
+  }
+}
+
+test "parity(decision-profiles): a changed connection needs a fresh fingerprint before selection" {
+  let db = sched_db()
+  let dir = sched_scratch("decision-fingerprint")
+  let old = decision_test_entry("one", "fake-old", "")
+  let next = decision_test_entry("one", "fake-new", "")
+  let cfg = wire_cfg(next, "")
+  let now = fn() -> Int64 { 100L }
+  decision_test_status(db, dir, sched_j(old), "ok", [], 0L)
+  sched_must(first_decision_model(dec_models_in(db, dir, cfg, None, None, now)) == "", "stale listing")
+  sched_must(dec_candidates_in(db, dir, cfg, "jev-latest", None, None, now).length() == 0, "stale transport")
+  decision_test_status(db, dir, sched_j(next), "ok", [], 0L)
+  let first = first_decision_model(dec_models_in(db, dir, cfg, None, None, now))
+  sched_must(first == "jev-latest", "single model fallback")
+  let candidates = dec_candidates_in(db, dir, cfg, first, None, None, now)
+  sched_must(candidates.length() == 1 && candidates[0].1.api_key == "fake-new", "new connection")
+  db.close()
+}
+
+test "parity(decision-profiles): first raw lookup preserves duplicates, absent ids and policy marks" {
+  let db = sched_db()
+  let dir = sched_scratch("decision-raw")
+  let a = wire_profile("a", "subscription", "")
+  let b = wire_profile("b", "subscription", "")
+  let later = wire_profile("a", "subscription", ",\"egressGroup\":\"east\"")
+  let raw = [sched_j(a), sched_j(b), sched_j(later)]
+  let cfg = wire_cfg(a + "," + b + "," + wire_profile("missing", "subscription", ""), "")
+  let candidates = wire_candidates(cfg, dir, ["b", "missing", "a", "b"])
+  sched_must(sched_candidates_marked(raw, candidates), "a later entry still marks a candidate")
+  let (serving, world) = sched_route_world(sched_route_station(cfg, "here"), "here", raw, candidates, "claude", None, false, wire_signals(db, Map::new()), Map::new())
+  let accounts = values(prop(station_rules_bridge::form_to_base(world), "accounts"))
+  sched_must(serving.length() == 4 && accounts.length() == 3, "missing raw entry omitted only from accounts")
+  sched_must(field(accounts[0], "id") == "b" && field(accounts[1], "id") == "a" && field(accounts[2], "id") == "b", "serving order and duplicates")
+  sched_must(field(accounts[1], "egressGroup") == "", "first raw entry")
+  let positions = Some(first_profile_positions(values(prop(cfg, "profiles"))))
+  sched_must(parse_profile_config(cfg, dir, "absent", "claude", positions~) is Err("unknown session profile"), "absent")
+  sched_must(parse_profile_config(cfg, dir, "a", "codex", positions~) is Err("session profile has a different runtime"), "mismatched runtime")
+  sched_must(parse_profile_config(sched_j("{}"), dir, "default", "claude", positions=Some(Map::new())) is Ok(p) && p.home == dir + "/profiles/default", "implicit default")
+  db.close()
+}
+
+test "parity(decision-profiles): candidate_health and candidate_health_at run a single profile_status SQL query" {
+  let (db, owner, _) = cb_station("candidate-health-sql")
+  let mut total_queries = 0
+  let mut secondary_queries = 0
+  db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+    if sql.contains("FROM profile_status") {
+      total_queries += 1
+      if !sql.contains("quota_json") { secondary_queries += 1 }
+    }
+  }))
+  let h0 = candidate_health(db, "acct-a")
+  sched_must(total_queries == 1 && secondary_queries == 0, "candidate_health runs 1 query and 0 secondary SQL")
+  sched_must(!h0.spent && h0.check is Some(c) && c.state == "ok", "candidate_health decoded check")
+  db.set_query_observer(None)
+  // Open the circuit on acct-a; acct-twin shares the same account key in check_json.
+  cb_fail(db, owner, 3, CB_T0)
+  total_queries = 0
+  secondary_queries = 0
+  db.set_query_observer(Some(fn(sql : String, _args : Array[base_codec::Json], _rows : Int, _steps : Int) -> Unit {
+    if sql.contains("FROM profile_status") {
+      total_queries += 1
+      if !sql.contains("quota_json") { secondary_queries += 1 }
+    }
+  }))
+  let h1 = candidate_health_at(db, "acct-twin", Some(owner), CB_T0)
+  sched_must(total_queries == 1 && secondary_queries == 0, "candidate_health_at with owner runs 1 query and 0 secondary SQL")
+  sched_must(h1.spent, "candidate_health_at resolved account from check_json and saw open circuit")
+  db.set_query_observer(None)
+  db.close()
+}

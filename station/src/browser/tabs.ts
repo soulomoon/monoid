@@ -574,7 +574,8 @@ export class Tabs {
   }
 
   /// A tab's title changed: the screens' watchers hear of it.
-  #retitled(known: { tab: Tab; remove: () => void }) {
+  #retitled(known: { tab: Tab; remove: () => void; attached: boolean }) {
+    if (!known.attached) return;
     const screens = this.#p.screens;
     if (screens === undefined) return;
     if (screens.changed) screens.changed();

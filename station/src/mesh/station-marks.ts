@@ -23,6 +23,7 @@ import { meshDir } from "../cloud/state.ts";
 import { wall } from "../ops/fibers.ts";
 import { writePrivateSoon } from "../ops/files.ts";
 import { log } from "../ops/log.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import type { PeerCall } from "./bus.ts";
 
 /// How long a station waits before it tries a peer again that it could not bring level, at first; each failure after
@@ -75,7 +76,7 @@ export function markOf(raw: any): MarkRecord | null {
 }
 
 /// Why a change of a station's mark is refused: what was wrong, said to the one who asked.
-export class MarkRefusal extends Error {}
+export class MarkRefusal extends CodedRefusal {}
 
 export class StationMarks {
   readonly cloud: Cloud;
@@ -144,11 +145,11 @@ export class StationMarks {
     const now = this.#kept.get(me);
     const base = now ?? { name: was.name, emoji: was.emoji, icon: was.icon, at: 0 };
     const name = said.name === undefined ? base.name : markName(said.name);
-    if (name === null) throw new MarkRefusal("name: 1 to 80 characters");
+    if (name === null) throw new MarkRefusal("name: 1 to 80 characters", { errorCode: code("station.refused.mark.badName") });
     const emoji = said.emoji === undefined ? base.emoji : markEmoji(said.emoji);
-    if (emoji === null) throw new MarkRefusal("emoji: one emoji, or empty for none");
+    if (emoji === null) throw new MarkRefusal("emoji: one emoji, or empty for none", { errorCode: code("station.refused.mark.badEmoji") });
     const icon = said.icon === undefined ? base.icon : markIcon(said.icon);
-    if (icon === null) throw new MarkRefusal("icon: glyph:<name>[:<colour>], a picture's address in still.fail cloud (/v1/icons/…), or empty for none");
+    if (icon === null) throw new MarkRefusal("icon: glyph:<name>[:<colour>], a picture's address in still.fail cloud (/v1/icons/…), or empty for none", { errorCode: code("station.refused.mark.badIcon") });
     const record: MarkRecord = { name, emoji, icon, at: Math.max(wall.now(), base.at + 1) };
     this.#keep(me, record);
     return record;

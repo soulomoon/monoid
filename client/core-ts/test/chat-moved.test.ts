@@ -10,9 +10,10 @@ import { CoreError } from "../src/error.ts";
 import type { HttpRequest } from "../src/host.ts";
 import type { StationAddr } from "../src/station/addr.ts";
 import { HostWire, type RequestHead, type StationWire } from "../src/station/wire.ts";
-import type { FakeHost } from "../src/testing.ts";
+import { t } from "../src/i18n.ts";
+import { jsonResponse, type FakeHost } from "../src/testing.ts";
 import { answers, apply, call, subscribe, v } from "./helpers.ts";
-import { base, chatsOf, entry, session, started, stationReplies, status } from "./station-fixture.ts";
+import { base, chatsOf, entry, session, started, stationLater, stationReplies, status } from "./station-fixture.ts";
 import type { Topic } from "../src/protocol.ts";
 import { Queue } from "effect";
 
@@ -85,7 +86,8 @@ async function rig(w: World, host?: FakeHost, gate?: (g: { resumes: boolean; mar
       if (req.method === "GET" && path.startsWith("/chats?marks=1&")) return of["GET /chats?marks=1"];
       const one = /^\/threads\/(\d+)$/.exec(path);
       if (req.method === "GET" && one) return ((of["GET /threads"] as J[]) ?? []).find((t: J) => t.id === Number(one[1])) ?? status(404, { error: "没有这个会话" });
-      const asked = `${req.method} ${path}`;
+      // (the live chats' threads, `archived=0`: these chats are all live)
+      const asked = `${req.method} ${path === "/threads?archived=0" ? "/threads" : path}`;
       return asked in of ? of[asked] : undefined;
     });
   };
@@ -385,6 +387,72 @@ test("a_chat_open_when_it_moves_keeps_its_draft_where_it_is", async () => {
   s.core.close();
 });
 
+
+for (const when of ["before", "after", "sent", "removed"]) {
+  const outcome = when === "sent" || when === "removed"
+    ? `leaves a message already ${when} alone`
+    : `${when} chat-moved waits for a manual retry with the same key`;
+  test(`a moving refusal ${outcome}`, async () => {
+    const moveFirst = when !== "before";
+    const w = world();
+    w.rows.st = [{ id: "k1", thread: 7, title: "studio", at: 5000 }];
+    w.rows.st2 = [{ id: "k1", thread: 21, title: "mini", at: 3000 }];
+    const s = await rig(w);
+    try {
+      await settle(s.host);
+      const local = s.core.inner.views.local;
+      const posts: [string, string | undefined][] = [];
+      const reply = Promise.withResolvers<ReturnType<typeof jsonResponse>>();
+      stationLater(s.host, (req) => {
+        if (req.method !== "POST" || !req.url.endsWith("/messages")) return undefined;
+        posts.push([stationOf(req), req.headers.find(([k]) => k.toLowerCase() === "idempotency-key")?.[1]]);
+        return stationOf(req) === "st" ? reply.promise : Promise.resolve(jsonResponse(200, { n: 4 }));
+      });
+      call(s.core, s.ui, 2, "chat.send", { station: A, thread: 7, text: "keep me" });
+      await settle(s.host);
+      const original = local.outbox(A, 7)[0]!;
+      assert.equal(typeof original.idem, "string");
+      assert.deepEqual(posts, [["st", original.idem]]);
+      const move = async () => {
+        s.pushOn([AT, "st"], "chat-moved", movedTo("k1", "st2", 7, 21));
+        await settle(s.host);
+      };
+      if (moveFirst) {
+        await move();
+        assert.equal(local.outbox(B, 21)[0]?.state, "sending");
+      }
+      if (when === "sent") local.outboxSent(B, 21, original.id, 4, true);
+      if (when === "removed") local.outboxRemove(B, 21, original.id);
+      const key = "station.refused.chat.moving";
+      reply.resolve(jsonResponse(409, { error: "moving", errorCode: { key } }));
+      await settle(s.host);
+      if (!moveFirst) await move();
+      s.core.inner.viewCalls.stationBack(B);
+      await settle(s.host);
+      assert.deepEqual(posts, [["st", original.idem]], "a refusal is not a redirect");
+      assert.deepEqual(local.outbox(A, 7), []);
+      if (when === "removed") return assert.deepEqual(local.outbox(B, 21), []);
+      if (when === "sent") {
+        assert.equal(local.outboxGet(B, 21, original.id)?.state, "sent");
+        assert.equal(local.outboxGet(B, 21, original.id)?.seq, 4);
+        return;
+      }
+      const [failed] = local.outbox(B, 21);
+      assert.equal(failed?.state, "failed");
+      assert.equal(failed?.id, original.id);
+      assert.equal(failed?.text, "keep me");
+      assert.equal(failed?.error, t(key));
+      assert.deepEqual(failed?.errorCode, { key });
+      assert.ok(!failed?.final && !failed?.unreached);
+      call(s.core, s.ui, 3, "chat.retry", { station: B, thread: 21, id: original.id });
+      await settle(s.host);
+      assert.deepEqual(posts, [["st", original.idem], ["st2", original.idem]]);
+      assert.ok(local.outbox(B, 21).every((m) => m.state === "sent"));
+    } finally {
+      s.core.close();
+    }
+  });
+}
 
 test("a_message_its_station_says_went_elsewhere_is_sent_there_once_and_never_failed", async () => {
   const w = world();
@@ -788,4 +856,33 @@ test("a_not_there_read_before_the_station_it_left_said_so_goes_as_it_says_the_ch
   const now = s.core.inner.store.value(page) as J;
   assert.ok(now !== undefined && "ok" in now && JSON.stringify(now).includes("m1"), JSON.stringify(now));
   s.core.close();
+});
+
+test("a moved chat reads inline previews from the resolved station and thread by either selector", async () => {
+  const w = world();
+  w.rows.st = [{ id: "k1", thread: 7, title: "studio", at: 5000 }];
+  w.rows.st2 = [{ id: "k1", thread: 21, title: "mini", at: 3000 }];
+  w.reply = (who, method, path) => {
+    const m = /^\/threads\/(\d+)\/entries\?/.exec(path);
+    if (method !== "GET" || !m) return;
+    const file = { name: "a.html", path: "/w/a.html", size: 3, inlinePreview: who === "st2" ? "new" : "old" };
+    return { last: 1, entries: [{ ...entry(1, "[page](a.html)"), thread: Number(m[1]), author: "k1", authorKind: "agent", attachments: [file] }] };
+  };
+  const s = await rig(w);
+  try {
+    const byThread = { topic: "chat", station: A, thread: 7, session: null };
+    const bySession = { topic: "chat", station: A, thread: null, session: "k1" };
+    subscribe(s.core, s.ui, 1, byThread);
+    subscribe(s.core, s.ui, 2, bySession);
+    await settle(s.host);
+    const check = (text: string) => {
+      for (const topic of [byThread, bySession]) assert.deepEqual((s.core.inner.store.value(topic) as J)?.ok?.inlinePreviews, { "/w/a.html": text });
+    };
+    check("old");
+    s.pushOn([AT, "st"], "chat-moved", movedTo("k1", "st2", 7, 21));
+    await settle(s.host);
+    check("new");
+  } finally {
+    s.core.close();
+  }
 });

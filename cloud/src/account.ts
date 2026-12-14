@@ -3,15 +3,17 @@ import { header } from "./compat";
 import { EVENTS_PROTOCOLS, sockets, type Delivery } from "./directory";
 import type { Env } from "./env";
 import { noted, type SpanNotes } from "./tracing";
-import { coordinatePersonal, extendReplacedRevoke, personalHead, PersonalLockRefused, type PersonalEntry, type PersonalState } from "./personal-lock";
+import { coordinatePersonal, extendReplacedRevoke, personalHead, PersonalLockRefused, validateExternalRetired, type PersonalEntry } from "./personal-lock";
 import type { LockHead } from "./types";
-import { ACCESS_TTL_SEC, REFRESH_RETRY_SEC, SESSION_IDLE_SEC, SESSION_TTL_SEC, bearerToken, denied, digest, limited, nowSeconds, randomSecret, readJson, reply, seal, signToken, unseal, validId, verifyToken, type Claims, type Identity, type Tokens } from "./auth";
+import { ACCESS_TTL_SEC, REFRESH_RETRY_SEC, SESSION_IDLE_SEC, SESSION_TTL_SEC, bearerToken, denied, digest, limited, minuteLeft, nowSeconds, randomSecret, readJson, reply, seal, signToken, unseal, validId, verifyToken, type Claims, type Identity, type Tokens } from "./auth";
 
 const LIMITS = { sessions: 16, requestsPerMinute: 120, credentialsPerMinute: 360 };
 /** What of an account moves into another cloud (moveExport). */
-const MOVED_KEYS = ["account", "personal-lock", "personal-lock-strict", "beta"];
+const MOVED_KEYS = ["account", "personal-lock", "personal-lock-external-retired", "beta"];
 /** Per-root KV key prefix for retired personal-lock chains (monotonic, never FIFO-evicted). */
 const REPLACED_ROOT_PREFIX = "personal-lock-root:";
+/** Cap on external (never-active-in-Cloud) retired roots stored per account to bound KV growth without evicting existing tombstones. */
+const MAX_EXTERNAL_RETIRED_ROOTS = 32;
 /** The minutes requests are counted in (`charge`). */
 type Quota = "quota" | "quota-lock" | "quota-credential";
 type Retry = { hash: string; request: string; until: number; response: string };
@@ -145,6 +147,7 @@ export class Account extends DurableObject<Env> {
       this.ctx.storage.kv.delete(key);
     }
     this.ctx.storage.kv.delete("personal-lock-replaced");
+    this.#clearLegacyLockKeys();
     for (const key of MOVED_KEYS) {
       if (key in kept) this.ctx.storage.kv.put(key, kept[key]);
       else this.ctx.storage.kv.delete(key);
@@ -206,17 +209,15 @@ export class Account extends DurableObject<Env> {
     return Array.isArray(legacy) && legacy.length > 0 ? legacy : null;
   }
 
-  #putReplacedPersonalLock(root: string, entries: PersonalEntry[]): void {
+  #putReplacedPersonalLock(root: string, entries: PersonalEntry[], force = false): void {
     const prev = this.#getReplacedPersonalLock(root);
-    if (prev !== null && prev.length > entries.length) return;
+    if (!force && prev !== null && prev.length > entries.length) return;
     this.ctx.storage.kv.put(`${REPLACED_ROOT_PREFIX}${root}`, entries);
   }
 
-  #personalState(): PersonalState {
-    return {
-      entries: this.personalLock(),
-      strict: this.ctx.storage.kv.get<boolean>("personal-lock-strict") === true,
-    };
+  #clearLegacyLockKeys(): void {
+    this.ctx.storage.kv.delete("personal-lock-strict");
+    this.ctx.storage.kv.delete("personal-lock-aside");
   }
 
   /**
@@ -229,26 +230,59 @@ export class Account extends DurableObject<Env> {
   appendPersonalLock(
     sub: string,
     entries: unknown,
-    opts?: { cas?: boolean; replace?: string; root?: string },
+    opts?: { replace?: string; root?: string; reconcile?: boolean },
   ):
     | { head: LockHead | null; entries: PersonalEntry[]; changed: boolean; replacedRoot?: true }
     | { refused: string; status: number; current?: { head: LockHead | null; entries: PersonalEntry[] } } {
-    const state = this.#personalState();
+    const state = { entries: this.personalLock() };
     const activeHead = personalHead(state.entries);
     if (typeof opts?.root === "string" && opts.root.length > 0 && activeHead?.genesis !== opts.root) {
       const archived = this.#getReplacedPersonalLock(opts.root);
       if (archived === null) {
-        return {
-          refused: "lock_conflict",
-          status: 409,
-          current: { head: activeHead, entries: state.entries },
-        };
+        const rawArr = Array.isArray(entries) ? entries : [];
+        const looksExternalRetired =
+          rawArr.length > 0
+          && (rawArr[0] as { seq?: unknown } | undefined)?.seq === 0
+          && (rawArr[rawArr.length - 1] as { kind?: unknown } | undefined)?.kind === "chain.retire";
+        if (!looksExternalRetired) {
+          return {
+            refused: "lock_conflict",
+            status: 409,
+            current: { head: activeHead, entries: state.entries },
+          };
+        }
+        const external = this.ctx.storage.kv.get<string[]>("personal-lock-external-retired") ?? [];
+        if (external.length >= MAX_EXTERNAL_RETIRED_ROOTS) {
+          return {
+            refused: "lock_refused",
+            status: 409,
+          };
+        }
+        try {
+          const validated = validateExternalRetired(sub, opts.root, entries);
+          const head = personalHead(validated);
+          this.#clearLegacyLockKeys();
+          this.#putReplacedPersonalLock(opts.root, validated);
+          this.ctx.storage.kv.put("personal-lock-external-retired", [...external, opts.root]);
+          this.#broadcastEvent({ type: "personal_lock", head });
+          return { head, entries: validated, changed: true, replacedRoot: true };
+        } catch (error) {
+          if (error instanceof PersonalLockRefused) {
+            return {
+              refused: error.code,
+              status: error.status,
+              ...(error.conflict ? { current: { head: activeHead, entries: state.entries } } : {}),
+            };
+          }
+          return { refused: (error as Error).message, status: 409 };
+        }
       }
       try {
-        const next = extendReplacedRevoke(sub, archived, entries);
+        const next = extendReplacedRevoke(sub, archived, entries, { reconcile: opts.reconcile });
         const head = personalHead(next.entries);
         if (next.changed) {
-          this.#putReplacedPersonalLock(opts.root, next.entries);
+          this.#clearLegacyLockKeys();
+          this.#putReplacedPersonalLock(opts.root, next.entries, next.reconciled === true);
           this.#broadcastEvent({ type: "personal_lock", head });
         }
         return { head, entries: next.entries, changed: next.changed, replacedRoot: true };
@@ -274,16 +308,14 @@ export class Account extends DurableObject<Env> {
           current: { head: activeHead, entries: state.entries },
         };
       }
-      if (next.changed || next.strict !== state.strict) {
+      if (next.changed) {
         if (next.replaced && activeHead !== null && state.entries.length > 0) {
           this.#putReplacedPersonalLock(activeHead.genesis, state.entries);
         }
         this.ctx.storage.kv.put("personal-lock", next.entries);
-        if (next.strict) this.ctx.storage.kv.put("personal-lock-strict", true);
-        // Clean up any legacy off-chain aside once coordinated linearly.
-        this.ctx.storage.kv.delete("personal-lock-aside");
+        this.#clearLegacyLockKeys();
+        this.#broadcastEvent({ type: "personal_lock", head: nextHead });
       }
-      if (next.changed) this.#broadcastEvent({ type: "personal_lock", head: nextHead });
       return { head: nextHead, entries: next.entries, changed: next.changed };
     } catch (error) {
       if (error instanceof PersonalLockRefused) {
@@ -388,7 +420,7 @@ export class Account extends DurableObject<Env> {
       const data = this.data();
       const session = this.session(data, claims);
       if (!session || !data) return outcome(denied(), "no_session", this.gone(data, claims));
-      if (!this.charge()) return outcome(limited(), "limited");
+      if (!this.charge()) return outcome(limited(minuteLeft()), "limited");
       const now = nowSeconds();
       const rotated: SpanNotes = session.rotated === undefined ? {} : { "stillfail.auth.rotated_ago": now - session.rotated };
       // The credential that just rotated, while what it rotated to has not been used (that would have rotated again and
@@ -584,7 +616,7 @@ export class Account extends DurableObject<Env> {
     const claims = { sub: header(request, "sub") ?? "", sid: header(request, "sid") ?? "" };
     if (!this.session(this.data(), claims)) return denied();
     if (header(request, "channel") === "beta" && !(await this.beta(claims.sub))) return reply({ error: "not_beta" }, 403);
-    if (!this.charge("quota", header(request, "request-id") ?? undefined)) return limited();
+    if (!this.charge("quota", header(request, "request-id") ?? undefined)) return limited(minuteLeft());
     const now = nowSeconds();
     // Another socket while one is open and was noted within the window: the Directory tells this object already, and
     // nothing is awaited, so nothing can come between.
@@ -669,7 +701,7 @@ export class Account extends DurableObject<Env> {
     const claims = token ? await verifyToken(this.env, token, "access") : null;
     const data = this.data();
     if (!claims || !this.session(data, claims)) return denied();
-    if (!this.charge()) return limited();
+    if (!this.charge()) return limited(minuteLeft());
     const path = new URL(request.url).pathname;
     if (path === "/v1/auth/session" && request.method === "GET")
       return reply({

@@ -4,7 +4,7 @@
 // against `stillfail-station-pion`.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -130,6 +130,9 @@ test("blackbox HTTP: POST /batch dispatches sub-requests, enforces RBAC, validat
     assert.equal(new Set(topKeys).size, topKeys.length, `GET /overview must not emit duplicate top-level keys: ${JSON.stringify(topKeys)}`);
     assert.ok(topKeys.includes("profiles"), `GET /overview missing profiles key: ${JSON.stringify(topKeys)}`);
     assert.ok(topKeys.includes("connects"), `GET /overview missing connects key: ${JSON.stringify(topKeys)}`);
+    for (const flag of ["shareAllowAuto", "profileDisabledModels", "profileWithheld", "profileModelDelta"]) {
+      assert.equal(ov.json?.[flag], true, flag);
+    }
     assert.ok(Array.isArray(ov.json?.profiles), ov.text);
     assert.equal((await ask(homeViewer, "POST", "/sessions", { runtime: "claude", profile: "cc" })).status, 403);
     assert.equal((await ask(homeOwner, "GET", "/no-such-part-route")).status, 404);
@@ -156,6 +159,42 @@ test("blackbox HTTP: POST /batch dispatches sub-requests, enforces RBAC, validat
     }
     const badCall = await mcpCall(2, "tools/call", { name: "no_such_part_tool", arguments: {} });
     assert.ok(badCall.error || badCall.result?.isError, JSON.stringify(badCall));
+
+    // 6. A part's own write a read-only member is allowed (its own read mark), the rest of its writes refused; the
+    //    platform's answer to a path no part has stays 404 for a writer too.
+    const tid = created.json.thread.id as number;
+    const marked = await ask(homeViewer, "PUT", `/threads/${tid}/read`, { n: 0 });
+    assert.equal(marked.status, 200, marked.text);
+    assert.equal((await ask(homeViewer, "PUT", `/threads/${tid}/title`, { title: "No" })).status, 403);
+    assert.equal((await ask(homeOwner, "POST", "/no-such-part-route", {})).status, 404);
+
+    // 7. A part's tool, listed, is called through the agents' door and answers as that part (the vault's list).
+    const listedSecrets = await mcpCall(3, "tools/call", { name: "secret_list", arguments: {} });
+    assert.ok(!listedSecrets.error && listedSecrets.result?.isError !== true, JSON.stringify(listedSecrets));
+    assert.equal(typeof listedSecrets.result?.content?.[0]?.text, "string", JSON.stringify(listedSecrets));
+
+    // 8. A tool offered only while its part says so (feedback, a stable station's): listed and known here...
+    assert.ok(names.includes("feedback_send") && names.includes("feedback_reply"), `stable station offers feedback: ${JSON.stringify(names)}`);
+    // ...and on the same station turned beta, neither listed nor called.
+    await station.stop();
+    const cfg = JSON.parse(readFileSync(join(a.data, "config.json"), "utf8"));
+    writeFileSync(join(a.data, "config.json"), JSON.stringify({ ...cfg, updateChannel: "beta" }));
+    const beta = await launch(a.data, a.app, env);
+    try {
+      const betaCall = (id: number, method: string, params: Record<string, unknown> = {}) =>
+        fetch(`http://127.0.0.1:${beta.door}/mcp`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${tok}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+        }).then((r) => r.json() as Promise<any>);
+      const betaNames = ((await betaCall(4, "tools/list")).result?.tools ?? []).map((t: any) => t.name as string);
+      assert.ok(betaNames.includes("chat_post"), JSON.stringify(betaNames));
+      assert.ok(!betaNames.includes("feedback_send") && !betaNames.includes("feedback_reply"), `beta station offers no feedback: ${JSON.stringify(betaNames)}`);
+      const refusedTool = await betaCall(5, "tools/call", { name: "feedback_send", arguments: {} });
+      assert.match(String(refusedTool.error?.message ?? ""), /unknown tool/, JSON.stringify(refusedTool));
+    } finally {
+      await beta.stop();
+    }
   } finally {
     await Promise.all(eps.map((e) => e.close()));
     await station.stop();

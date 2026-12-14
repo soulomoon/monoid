@@ -1,0 +1,537 @@
+// One copy-on-write directory per S3 fence. See station/src/replica/catalog.ts.
+import "base_codec"
+import "crypto"
+import "station_common"
+import "station_replica"
+
+let catalog_bad : String = "Invalid backup catalog"
+let catalog_max : Int = 75497472
+
+struct Catalog {
+  client : station_replica::S3Client
+  ws : String
+  origin : String
+  key : Bytes
+  base : String
+  fence : station_replica::S3Fence
+  state : Option[station_replica::FenceState]
+  access : Option[CatalogAccess]
+  sync_pending : (station_replica::FencePin,CatalogPending,Bool) -> Result[Unit,String]
+  stage_pending : (CatalogPending) -> Unit
+  read : Option[CatalogRead]
+  owner : String
+  present : Bool
+  replayed : Bool
+  root_rows : Map[String,String]
+  mut root_dirty : Bool
+  pages : Map[String,String]
+  loaded : Map[String,Map[String,String]]
+  dirty : Map[String,Bool]
+  previous : Array[String]
+  retired : Map[String,Bool]
+  released : Map[String,Bool]
+  allocated : Map[String,Bool]
+  mut unpublished : Option[Array[String]]
+  seed : String
+  mut seq : Int
+  mut committed_hash : String
+  mut closed : Bool
+  mut attachment_budget : Int
+  pending : Map[String,station_replica::BundleItem]
+  opened : Map[String,CatalogPack]
+  mut frame : String
+  mut plain : Bytes
+}
+
+fn catalog_s3[T](r : Result[T,station_replica::S3ErrorKind]) -> Result[T,String] {
+  match r { Ok(v) => Ok(v); Err(e) => Err(s3_error_text(e)) }
+}
+
+fn catalog_encode(magic : String, rows : Map[String,String]) -> Bytes {
+  let sb = StringBuilder::new()
+  sb.write_string(magic)
+  for k in rows.keys() {
+    sb.write_string("\n")
+    sb.write_string(base_codec::json_stringify(base_codec::json_arr([base_codec::json_str(k),base_codec::json_str(rows.get(k).unwrap_or(""))])))
+  }
+  sb.to_string().to_bytes()
+}
+
+fn Catalog::ctx(self : Catalog, path : String) -> station_replica::Sfb1Context {
+  station_replica::Sfb1Context::{ ws:self.ws, origin:self.origin, logical_path:path }
+}
+
+fn Catalog::path(self : Catalog, id : String) -> String { self.base + "/idx/" + id + ".enc" }
+
+fn Catalog::load(self : Catalog, magic : String, id : String) -> Result[Map[String,String],String] {
+  let blob = s3_get_capped(self.client,self.path(id),catalog_max+1024)?
+  if crypto::sha256_hex(blob) != id { return Err(catalog_bad) }
+  let wire = station_replica::sfb1_open(self.key,self.ctx("catalog/"+magic),blob)?
+  let data = catalog_unpack_page(magic,wire)?
+  let lines = data.to_string().split("\n")
+  if lines.length() == 0 || lines[0] != magic { return Err(catalog_bad) }
+  let rows : Map[String,String] = Map::new()
+  for i in 1..<lines.length() {
+    match base_codec::json_parse(lines[i]) {
+      Ok(base_codec::Json::Arr(pair)) if pair.length() == 2 => match (pair[0],pair[1]) {
+        (base_codec::Json::Str(k),base_codec::Json::Str(v)) if !rows.contains(k) => rows.set(k,v)
+        _ => return Err(catalog_bad)
+      }
+      _ => return Err(catalog_bad)
+    }
+  }
+  Ok(rows)
+}
+
+fn Catalog::write_page(self : Catalog, magic : String, data : Bytes) -> Result[String,String] {
+  let wire = if magic == "P1" { data } else { catalog_pack_page(data)? }
+  let body = station_replica::sfb1_seal(self.key,self.ctx("catalog/"+magic),wire,ca_nonce()?)?
+  let hash = crypto::sha256_hex(body)
+  let path = self.path(hash)
+  if let Some(keys) = self.unpublished { keys.push(path) }
+  ca_s3_put(self.client,path,body)?
+  Ok(hash)
+}
+
+fn Catalog::check_read(self : Catalog) -> Result[Unit,String] {
+  match self.read { Some(r) => (r.check)(); None => Ok(()) }
+}
+
+fn Catalog::check_members(self : Catalog, members : Array[String]) -> Result[Unit,String] {
+  self.check_read()?
+  if let Some(r) = self.read {
+    if !r.allowed(members) { return Err("This archive includes a deleted session.") }
+  }
+  Ok(())
+}
+
+fn Catalog::open(client : station_replica::S3Client, ws : String, origin : String, access : Option[CatalogAccess], read : Option[CatalogRead] = None) -> Result[Catalog,String] {
+  if access.is_some() && read.is_some() { return Err(catalog_bad) }
+  let fence = catalog_s3(station_replica::S3Fence::new(client,ws,origin,ca_nonce))?
+  let pin = match access { Some(a) => a.pin; None => match read { Some(r) => r.pin; None => None } }
+  let mut batch_sync : (station_replica::FencePin,CatalogPending,Bool) -> Result[Unit,String] = fn(_,_,_){ Ok(()) }
+  let mut stage_pending : (CatalogPending) -> Unit = fn(_){ () }
+  let mut state = match access {
+    Some(a) => {
+      let batch = (a.replay)(client.target,ws,origin)
+      batch_sync = batch.sync
+      stage_pending = batch.stage
+      let verified = catalog_s3(fence.read(pin,batch.observe))?
+      (a.check)()?
+      if let Some(s) = verified {
+        if s.pin.owner != a.owner && (!a.formerly || s.pin.owner != origin) { return Err("Backup owner changed") }
+      }
+      // Only a complete chain to the local pin can authorize a deletion.
+      (batch.submit)()?
+      verified
+    }
+    None => match read {
+      None => catalog_s3(fence.read(None,fn(_) { Ok(()) }))?
+      Some(r) => match fence.read(pin,(r.observer)(client.target,ws,origin)?) {
+        Ok(s) => s
+        Err(station_replica::S3ErrorKind::NotFound) => return Err("Missing backup fence or deletion log")
+        Err(e) => return Err(s3_error_text(e))
+      }
+    }
+  }
+  let old = match pin { Some(p) => p.hash; None => "" }
+  let replayed = match state { Some(s) => s.pin.hash != old; None => false }
+  match access {
+    Some(a) => {
+      let next = match state {
+        Some(s) if s.pin.owner == a.owner => s
+        // Only an explicit restore can authorize takeover. Never infer it from a listing.
+        _ if a.owner != origin && a.formerly => catalog_s3(fence.claim_formerly(state,a.owner,origin))?
+        _ => catalog_s3(fence.claim(a.owner))?
+      }
+      if next.pin.hash != old { (a.save)(next.pin,true)? }
+      state = Some(next)
+    }
+    None => ()
+  }
+  let cat = Catalog::{
+    client:client, ws:ws, origin:origin, key:ca_key_bytes(client.target)?, base:fence.base, fence:fence, state:state, access:access, read:read, stage_pending:stage_pending, sync_pending:batch_sync,
+    owner:match state { Some(s) => s.pin.owner; None => "" }, present:state.is_some(), replayed:replayed,
+    committed_hash:"",root_rows:Map::new(), root_dirty:false, pages:Map::new(), loaded:Map::new(), dirty:Map::new(), previous:[], retired:Map::new(), released:Map::new(),
+    allocated:Map::new(), unpublished:None, seed:crypto::bytes_to_hex(ca_nonce()?), seq:0, closed:false, attachment_budget:8388608,
+    pending:Map::new(), opened:Map::new(),
+    frame:"", plain:Bytes::new(0),
+  }
+  let root = match state { Some(s) => s.root; None => None }
+  match root {
+    Some(id) => {
+      let rows = cat.load("C1",id)?
+      for k in rows.keys() {
+        let v = rows.get(k).unwrap_or("")
+        if k.starts_with("-") {
+          let path = k.slice(1,k.length())
+          if v != "" || (!cat.valid_object(path) && !cat.valid_legacy(path)) { return Err(catalog_bad) }
+          cat.previous.push(path)
+        } else if catalog_root_key(k) {
+          cat.check_root_row(k,Some(v))?
+          cat.root_rows.set(k,v)
+        } else {
+          if !catalog_prefix(k) || !station_replica::is_hash(v) { return Err(catalog_bad) }
+          cat.pages.set(k,v)
+        }
+      }
+      for p in cat.pages.keys() {
+        for i in 0..<p.length() { if cat.pages.contains(p.slice(0,i)) { return Err(catalog_bad) } }
+      }
+    }
+    None => ()
+  }
+  cat.check_read()?
+  if let Some(s) = state { batch_sync(s.pin,cat.pending_work(),false)? }
+  Ok(cat)
+}
+
+fn Catalog::pending_work(self : Catalog) -> CatalogPending {
+  let mut compact = false
+  for key in self.root_rows.keys() { if key.starts_with("d:") { compact=true; break } }
+  CatalogPending::{legacy:self.root_rows.contains("v:pending"),compaction:compact}
+}
+
+fn catalog_root_key(k : String) -> Bool {
+  k=="v:pending" || k.starts_with("d:") || k.starts_with("h:") || k.starts_with("g:")
+}
+
+fn Catalog::check_root_row(self : Catalog, k : String, value : Option[String]) -> Result[Unit,String] {
+  if k=="v:pending" {
+    if value.is_some() && value!=Some("1") { return Err(catalog_bad) }
+    return Ok(())
+  }
+  let id = k.slice(2,k.length())
+  if !k.starts_with("d:") {
+    if !station_replica::is_gen(id) { return Err(catalog_bad) }
+    let v = match value { None => return Ok(()); Some(s) => s }
+    if k.starts_with("g:") {
+      if !station_replica::is_hash(v) { return Err(catalog_bad) }
+    } else if v != "-" && (!v.starts_with(self.base+"/objects/head/") || !self.valid_object(v)) { return Err(catalog_bad) }
+    return Ok(())
+  }
+  if !station_replica::is_hash(id) { return Err(catalog_bad) }
+  let v = match value { None => return Ok(()); Some(s) => s }
+  let fields = v.split(" ")
+  if fields.length() != 6 || (fields[1] != "0" && fields[1] != "1") ||
+  !station_replica::is_hash(fields[2]) || fields[3] != id { return Err(catalog_bad) }
+  let at = base_codec::parse_int64_str(fields[0]).unwrap_or(-1L)
+  let size = base_codec::parse_int64_str(fields[4]).unwrap_or(-1L)
+  let toc = base_codec::parse_int64_str(fields[5]).unwrap_or(-1L)
+  if at < 0L || at > 9007199254740991L || size <= 0L || size >= 16777216L || toc <= 0L || toc >= size ||
+  !station_replica::bundle_valid_tail(size.to_int(),toc.to_int()) ||
+  at.to_string() != fields[0] || size.to_string() != fields[4] || toc.to_string() != fields[5] { return Err(catalog_bad) }
+  Ok(())
+}
+
+fn catalog_prefix(k : String) -> Bool {
+  if k == "" { return true }
+  let n = k.length()
+  if k.starts_with("A") {
+    if n > 66 || (n > 9 && k.code_unit_at(9) != 48 && k.code_unit_at(9) != 49) { return false }
+  } else if !k.starts_with("B") || n > 65 { return false }
+  n == 1 || station_common::is_lower_hex_len(k.slice(1,n),n-1)
+}
+
+fn catalog_family(k : String) -> String {
+  if k.starts_with("a:") || k.starts_with("m:") { "A" } else { "B" }
+}
+
+// Manifests and tags share eight hash digits before a split can separate them.
+fn catalog_route(k : String) -> String {
+  let group = catalog_family(k)
+  // The live reference and stored bundle entry share the chunk's first eight digits.
+  let n = k.length()
+  if (n == 66 && k.starts_with("f:")) || (n == 68 && k.starts_with("b:s:")) {
+    let h = k.slice(n-64,n)
+    if station_replica::is_hash(h) {
+      return group+crypto::sha256_hex(("c:"+h).to_bytes()).slice(0,8)+crypto::sha256_hex(k.to_bytes()).slice(8,64)
+    }
+  }
+  if group != "A" { return group + crypto::sha256_hex(k.to_bytes()) }
+  let hash = crypto::sha256_hex(("a:"+k.slice(2,k.length())).to_bytes())
+  "A"+hash.slice(0,8)+(if k.starts_with("a:") { "0" } else { "1" })+hash.slice(8,64)
+}
+
+fn Catalog::bucket(self : Catalog, key : String) -> String {
+  if self.pages.length() == 0 || self.pages.contains("") { return "" }
+  let hash = catalog_route(key)
+  for i in 1..<(hash.length()+1) {
+    let p = hash.slice(0,i)
+    if self.pages.contains(p) { return p }
+    let mut child = false
+    for s in self.pages.keys() { if s.starts_with(p) { child = true; break } }
+    if !child { return p }
+  }
+  hash
+}
+
+fn Catalog::page(self : Catalog, prefix : String) -> Result[Map[String,String],String] {
+  match self.loaded.get(prefix) { Some(m) => return Ok(m); None => () }
+  let page = match self.pages.get(prefix) { Some(id) => self.load("P1",id)?; None => Map::new() }
+  for k in page.keys() {
+    if catalog_root_key(k) || !catalog_route(k).starts_with(prefix) { return Err(catalog_bad) }
+    self.check_legacy_row(k,page.get(k))?
+  }
+  if self.loaded.length() >= 8 {
+    for p in self.loaded.keys() {
+      if !self.dirty.contains(p) { let _ = self.loaded.remove(p); break }
+    }
+  }
+  self.loaded.set(prefix,page)
+  Ok(page)
+}
+
+fn Catalog::get(self : Catalog, k : String) -> Result[Option[String],String] {
+  if catalog_root_key(k) { return Ok(self.root_rows.get(k)) }
+  let page = self.page(self.bucket(k))?
+  Ok(page.get(k))
+}
+
+fn Catalog::set(self : Catalog, k : String, v : Option[String]) -> Result[Unit,String] {
+  if self.closed || self.access is None { return Err(catalog_bad) }
+  let root = catalog_root_key(k)
+  if root { self.check_root_row(k,v)? } else { self.check_legacy_row(k,v)? }
+  let p = if root { "" } else { self.bucket(k) }
+  let page = if root { self.root_rows } else { self.page(p)? }
+  match v {
+    Some(value) => {
+      match page.get(k) { Some(old) if old == value => return Ok(()); _ => () }
+      page.set(k,value)
+    }
+    None => { if !page.contains(k) { return Ok(()) }; let _ = page.remove(k) }
+  }
+  if root { self.root_dirty = true } else { self.dirty.set(p,true) }
+  Ok(())
+}
+
+// A change to any archive leaf invalidates a partial pass. The unsplit page can contain every family.
+fn Catalog::archive_pages_hash(self : Catalog) -> String {
+  let prefixes = self.pages.keys()
+  prefixes.sort()
+  let rows : Array[base_codec::Json] = []
+  for p in prefixes {
+    if p=="" || p.starts_with("A") {
+      rows.push(base_codec::json_arr([base_codec::json_str(p),base_codec::json_str(self.pages[p])]))
+    }
+  }
+  crypto::sha256_hex(base_codec::json_stringify(base_codec::json_arr(rows)).to_bytes())
+}
+
+fn Catalog::scan(self : Catalog, prefix : String, take : (String,String) -> Result[Unit,String],
+  after : Option[String] = None, stop : () -> Bool = fn(){ false }) -> Result[Unit,String] {
+  if prefix.length() < 2 || catalog_root_key(prefix) {
+    for k in self.root_rows.keys() {
+      if k.starts_with(prefix) { take(k,self.root_rows.get(k).unwrap_or(""))? }
+    }
+    if catalog_root_key(prefix) { return Ok(()) }
+  }
+  let prefixes = self.pages.keys()
+  for p in self.dirty.keys() { if !self.pages.contains(p) { prefixes.push(p) } }
+  let last = after.unwrap_or("")
+  let start = if last=="" { "" } else { self.bucket(last) }
+  if after.is_some() { prefixes.sort() }
+  for p in prefixes {
+    if p<start { continue }
+    if p != "" && prefix.length() >= 2 && !p.starts_with(catalog_family(prefix)) { continue }
+    let rows = self.page(p)?
+    let keys = rows.keys()
+    if after.is_some() { keys.sort() }
+    for k in keys {
+      if !k.starts_with(prefix) || (after.is_some() && p==start && k<=last) { continue }
+      if stop() { return Ok(()) }
+      take(k,rows.get(k).unwrap_or(""))?
+    }
+  }
+  Ok(())
+}
+
+fn Catalog::entries(self : Catalog, prefix : String) -> Result[Array[(String,String)],String] {
+  let out : Array[(String,String)] = []
+  self.scan(prefix,fn(k,v) { out.push((k,v)); Ok(()) })?
+  Ok(out)
+}
+
+fn Catalog::allocate(self : Catalog, kind : String) -> String {
+  self.seq += 1
+  let path = self.base + "/objects/" + kind + "/" + crypto::sha256_hex((self.seed + ":" + self.seq.to_string()).to_bytes()) + ".enc"
+  self.allocated.set(path,true)
+  if let Some(keys) = self.unpublished { keys.push(path) }
+  path
+}
+
+fn Catalog::valid_object(self : Catalog, path : String) -> Bool {
+  if !path.starts_with(self.base+"/") || !path.ends_with(".enc") || path.length() < self.base.length()+69 { return false }
+  let parts = path.slice(self.base.length()+1,path.length()-4).split("/")
+  if parts.length() == 2 { return parts[0] == "idx" && station_replica::is_hash(parts[1]) }
+  parts.length() == 3 && parts[0] == "objects" && ["head","log","cas","bundle","chat"].contains(parts[1]) && station_replica::is_hash(parts[2])
+}
+
+fn archive_legacy_path(base : String,path : String) -> Bool {
+  if !path.starts_with(base+"/") || !path.ends_with(".enc") || path.length() < base.length()+5 { return false }
+  let parts = path.slice(base.length()+1,path.length()-4).split("/")
+  if parts.length()==2 { return ["chunks","blobs"].contains(parts[0]) && station_replica::is_hash(parts[1]) }
+  parts.length()==3 && parts[0]=="conv" && station_common::is_lower_hex_len(parts[1],32) && ["manifest.json","chat.jsonl.zst"].contains(parts[2])
+}
+
+fn Catalog::valid_legacy(self : Catalog, path : String) -> Bool {
+  if archive_legacy_path(self.base,path) { return true }
+  let base = station_replica::s3_known_base(self.client.target.prefix,self.key,self.ws,self.origin)
+  if !path.starts_with(base) || !path.ends_with(".enc") || path.length() < base.length()+4 { return false }
+  let parts = path.slice(base.length(),path.length()-4).split("/")
+  if parts.length() == 2 {
+    return (parts[0] == "head" && station_replica::is_gen(parts[1])) || (parts[0] == "files" && station_replica::is_hash(parts[1]))
+  }
+  parts.length() == 3 && parts[0] == "log" && station_replica::is_gen(parts[1]) && station_replica::is_batch(parts[2])
+}
+
+// The authenticated head index owns these physical objects.
+fn Catalog::live_object(self : Catalog, key : String) -> Bool {
+  key.starts_with(self.base+"/objects/head/") || key.starts_with(self.base+"/objects/log/")
+}
+
+fn Catalog::retire(self : Catalog, key : String) -> Result[Unit,String] {
+  if !self.valid_object(key) || !key.starts_with(self.base+"/objects/") { return Err(catalog_bad) }
+  let _ = self.allocated.remove(key)
+  if !self.live_object(key) { self.set("p:"+key,None)? }
+  self.retired.set(key,true)
+  Ok(())
+}
+
+fn Catalog::retire_legacy(self : Catalog, key : String) -> Result[Unit,String] {
+  if !self.valid_legacy(key) { return Err(catalog_bad) }
+  self.retired.set(key,true)
+  Ok(())
+}
+
+fn Catalog::release_cas(self : Catalog, hash : String) -> Result[Unit,String] {
+  if !station_replica::is_hash(hash) { return Err(catalog_bad) }
+  self.released.set("c:"+hash,true)
+  Ok(())
+}
+
+fn Catalog::split_page(self : Catalog, prefix : String, rows : Map[String,String], oversized : Bool = false) -> Result[Unit,String] {
+  let _ = self.loaded.remove(prefix)
+  if rows.length() == 0 { return Ok(()) }
+  if !oversized && catalog_leaf_fits(rows) {
+    let wire = catalog_pack_page(catalog_encode("P1",rows))?
+    if wire.length() <= catalog_leaf_wire || rows.length() == 1 {
+      self.pages.set(prefix,self.write_page("P1",wire)?)
+      return Ok(())
+    }
+  }
+  if rows.length() == 1 || prefix.length() >= (if prefix.starts_with("A") { 66 } else { 65 }) { return Err(catalog_bad) }
+  let children : Map[String,Map[String,String]] = Map::new()
+  for k in rows.keys() {
+    let child = if prefix == "" { catalog_family(k) } else { catalog_route(k).slice(0,prefix.length()+1) }
+    let m = children.get(child).unwrap_or(Map::new())
+    m.set(k,rows.get(k).unwrap_or(""))
+    children.set(child,m)
+  }
+  rows.clear()
+  let unchanged = children.length() == 1
+  for p in children.keys() {
+    let child = children.get(p).unwrap_or(Map::new())
+    let _ = children.remove(p)
+    self.split_page(p,child,unchanged)?
+  }
+  Ok(())
+}
+
+fn Catalog::sweep(self : Catalog, now : Int64) -> Result[Map[String,Bool],String] {
+  let held : Map[String,Bool] = Map::new()
+  for p in self.pages.keys() { held.set(self.path(self.pages.get(p).unwrap_or("")),true) }
+  match self.state { Some(s) => match s.root { Some(id) => held.set(self.path(id),true); None => () }; None => () }
+  let live : Map[String,Bool] = Map::new()
+  let legacy = live_roots(self.client,self.ws,self.origin,self,fn(h : LiveHead) -> Result[Unit,String] {
+    live.set(h.key,true)
+    for batch in h.logs.keys() { live.set(h.logs[batch],true) }
+    Ok(())
+  })?
+  for k in live.keys() { held.set(k,true) }
+  self.scan("p:",fn(k,v) {
+    let path = k.slice(2,k.length())
+    let _ = decode_proof(v)?
+    if !self.valid_object(path) || !path.starts_with(self.base+"/objects/") || self.live_object(path) { return Err(catalog_bad) }
+    held.set(path,true)
+    Ok(())
+  })?
+  for k in self.previous { if held.contains(k) { return Err(catalog_bad) } }
+  for k in self.retired.keys() { if live.contains(k) { return Err(catalog_bad) } }
+  let seen : Map[String,Bool] = Map::new()
+  for dir in ["idx","objects"] {
+    let mut failure = ""
+    let complete = catalog_s3(station_replica::s3_list_prefix_pages(self.client,self.base+"/"+dir+"/",fn(keys) {
+      for k in keys {
+        if !self.valid_object(k) { failure = catalog_bad; return false }
+        let _ = live.remove(k)
+        if held.contains(k) { continue }
+        let mark = "z:"+k
+        seen.set(mark,true)
+        let res = match self.get(mark) {
+          Err(e) => Err(e)
+          Ok(None) => self.set(mark,Some(now.to_string()))
+          Ok(Some(v)) => if now - base_codec::parse_int64_str(v).unwrap_or(now) >= 86400000L {
+            self.retired.set(k,true)
+            self.set(mark,None)
+          } else { Ok(()) }
+        }
+        match res { Err(e) => { failure = e; return false }; Ok(_) => () }
+      }
+      true
+    }))?
+    if failure != "" { return Err(failure) }
+    if !complete { return Err("Incomplete S3 copy listing") }
+  }
+  if live.length() != 0 { return Err(catalog_bad) }
+  let old = self.entries("z:")?
+  for pair in old { if !seen.contains(pair.0) { self.set(pair.0,None)? } }
+  Ok(legacy)
+}
+
+fn Catalog::changed(self : Catalog) -> Bool {
+  self.root_dirty || self.dirty.length() + self.released.length() + self.retired.length() + self.allocated.length() > 0
+}
+
+fn Catalog::discard_unpublished(self : Catalog) -> Result[Unit,String] {
+  let keys = self.unpublished
+  self.unpublished = None
+  match keys { Some(paths) => ca_delete_objects_strict(self.client,paths); None => Ok(()) }
+}
+
+fn Catalog::commit(self : Catalog, events : Array[station_replica::S3Tombstone], now : Int64 = -1L, before_publish : Option[() -> Result[Unit,String]] = None) -> Result[Unit,String] {
+  let a = match self.access { Some(v) => v; None => return Err(catalog_bad) }
+  let state = match self.state { Some(v) => v; None => return Err(catalog_bad) }
+  if self.closed { return Err(catalog_bad) }
+  (a.check)()?
+  self.flush_bundles(if now >= 0L { now } else if events.length() > 0 { events[0].deleted_at } else { self.client.catalog_time() })?
+  for k in self.allocated.keys() { if !self.live_object(k) { return Err(catalog_bad) } }
+  self.closed = true
+  ca_delete_objects_strict(self.client,self.previous)?
+  let mut root = state.root
+  if self.root_dirty || self.dirty.length() > 0 || self.retired.length() > 0 {
+    for p in self.dirty.keys() {
+      match self.pages.get(p) { Some(id) => self.retired.set(self.path(id),true); None => () }
+      let _ = self.pages.remove(p)
+      match self.loaded.get(p) { Some(rows) => self.split_page(p,rows)?; None => return Err(catalog_bad) }
+    }
+    match root { Some(id) => self.retired.set(self.path(id),true); None => () }
+    let rows : Map[String,String] = Map::new()
+    for k in self.pages.keys() { rows.set(k,self.pages.get(k).unwrap_or("")) }
+    for k in self.root_rows.keys() { rows.set(k,self.root_rows.get(k).unwrap_or("")) }
+    for k in self.retired.keys() { rows.set("-"+k,"") }
+    root = Some(self.write_page("C1",catalog_encode("C1",rows))?)
+  }
+  (a.check)()?
+  match before_publish { Some(check) => check()?; None => () }
+  let pending = self.pending_work()
+  if pending.legacy || pending.compaction { (self.sync_pending)(state.pin,pending,true)? }
+  // A failed fence request can have published these keys.
+  self.unpublished = None
+  let next = catalog_s3(self.fence.commit(state,a.owner,root,events))?
+  (self.stage_pending)(pending)
+  (a.save)(next.pin,false)?
+  ca_delete_objects_strict(self.client,self.retired.keys())?
+  self.committed_hash = next.pin.hash
+  Ok(())
+}

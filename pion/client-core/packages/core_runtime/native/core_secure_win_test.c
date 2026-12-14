@@ -1,5 +1,5 @@
 // core_secure_win.c's own test on Windows (MSVC ABI: `clang --target=x86_64-pc-windows-msvc`, run in pion-ui.yml's
-// pion-app-host-windows), the file included whole:
+// pion-app-host-windows-arm64), the file included whole:
 //   1. secure.set → get (the same bytes, DPAPI-sealed in <data>\secure) → getMany ({sizes:[n,-1]}) → delete → get
 //      ({none}); no data directory, keys with line breaks, and a call made before a close all refused or dropped;
 //   2. still.fail's desktop app's sealed file beside the data directory (Electron's safeStorage on Windows: "SFS1",

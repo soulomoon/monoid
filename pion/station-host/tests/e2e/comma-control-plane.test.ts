@@ -313,6 +313,7 @@ test("Comma control-plane E2E: enroll --provider comma, comma-member+jwt isolati
 
   let host: ChildProcess | null = null;
   let stderr = "";
+  let ended = "";
   try {
     // 1. Real CLI `enroll --provider comma` against FakeCommaPlane (async spawn so event loop serves HTTP).
     const enrolled = await new Promise<{ status: number | null; out: string }>((resolve) => {
@@ -505,6 +506,10 @@ test("Comma control-plane E2E: enroll --provider comma, comma-member+jwt isolati
       host.kill("SIGTERM");
       await new Promise((r) => host!.once("exit", r));
     }
+    // (a station that ended otherwise than by its stop said why on stderr, the one place it is kept)
+    if (host && (host.exitCode !== 0 || host.signalCode !== null)) {
+      ended = `the station ended ${host.signalCode ?? `with ${host.exitCode}`}, not by its stop; its stderr's end:\n${stderr.slice(-6000)}`;
+    }
     const runners = join(data, "run", "runners");
     for (const f of existsSync(runners) ? readdirSync(runners).filter((n) => n.endsWith(".json")) : []) {
       try {
@@ -518,4 +523,5 @@ test("Comma control-plane E2E: enroll --provider comma, comma-member+jwt isolati
     rmSync(root, { recursive: true, force: true });
     if (stderr && process.env.DEBUG_COMMA_E2E) console.error(stderr);
   }
+  assert.equal(ended, "");
 });

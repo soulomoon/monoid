@@ -1,0 +1,94 @@
+import "base_codec"
+import "reader_serve"
+import "readops_core"
+import "sql_db"
+
+test "attachment changes: v13 fast open installs an empty index, update and deletion follow the writer transaction" {
+  let db = si_open_store()
+  debug_assert(db.has_schema("table", "attachment_changes") is Ok(true), "fresh schema")
+  debug_assert(db.exec(
+    "DROP TRIGGER attachment_changes_entries; DROP TRIGGER attachment_changes_letters; DROP TRIGGER attachment_changes_thread; DROP TABLE attachment_changes;" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,created_at) VALUES(1,'chat','CHAT','1',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,attachments,at) VALUES(1,1,'message','agent','s','body','[]',1);"
+  ).is_ok(), "store before upgrade")
+  debug_assert(read_indexes(db).is_ok() && read_indexes(db).is_ok(), "existing v13 store")
+  let revisions = fn() -> Int {
+    match db.all_rows("SELECT rev FROM attachment_changes", []) {
+      Ok(rows) => rows.length()
+      Err(e) => panic(e.message)
+    }
+  }
+  debug_assert(revisions() == 0, "no backfill")
+  let rolled = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec("UPDATE entries SET attachments = NULL WHERE thread=1 AND n=1")?
+    debug_assert(revisions() == 1, "visible to writer")
+    Err(sql_db::sql_error(1, "undo"))
+  })
+  debug_assert(rolled is Err(_) && revisions() == 0, "rollback")
+  debug_assert(db.exec("UPDATE entries SET attachments = NULL WHERE thread=1 AND n=1").is_ok() && revisions() == 1, "committed")
+  debug_assert(db.exec("DELETE FROM entries WHERE thread=1").is_ok() && revisions() == 1, "eviction keeps the revision")
+  debug_assert(db.exec("DELETE FROM threads WHERE id=1").is_ok() && revisions() == 0, "thread deleted")
+  db.close()
+}
+
+test "attachment changes: member reads and held thread digests follow both logs at the original n" {
+  let db = mb_views_db()
+  let ask = fn(op : String, args : base_codec::Json) -> base_codec::Json {
+    match base_codec::json_parse(mb_views_ok(db, op, args)) {
+      Ok(v) => v
+      Err(e) => panic(e)
+    }
+  }
+  debug_assert(db.exec(
+    "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,ws) VALUES('s','chat','thread','claude','cc','/w','t',1,1,'w');" +
+    "INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(1,'chat','CHAT','1','s',1);" +
+    "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(1,'s','chat',1);" +
+    "INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES(1,1,'message','agent','s','one',1),(1,2,'message','agent','s','two',2);" +
+    "INSERT INTO letters(thread,n,ts,author_kind,author,text,at,letter) VALUES(1,1,'1','agent','s','out',3,'{}');"
+  ).is_ok(), "seed logs")
+  rbp_cc_mark_ready(db, "s")
+  let viewer = base_codec::json_obj([("workspace", base_codec::json_str("w")), ("email", base_codec::json_str("lin@example.com"))])
+  let get = fn(path : String, query : String) -> base_codec::Json {
+    match reader_serve::route_read("/admin/api" + path, reader_serve::query_pairs(query), viewer, "en") {
+      Read(op, args) => ask(op, args)
+      _ => panic(path)
+    }
+  }
+  let runtimes = ["claude"]
+  let listed = fn() -> base_codec::Json {
+    values(readops_core::runtime_list("threads", get("/threads", ""), Some(runtimes)))[0]
+  }
+  let changes = fn(row : base_codec::Json, supported : Array[String]) -> base_codec::Json {
+    let body = "{\"held\":{\"1\":\"" + readops_core::digest(row) + "\"}}"
+    match reader_serve::changed_read("/admin/api/changed/threads", [], viewer, "en", body.to_bytes(), supported) {
+      Read(op, args) => ask(op, args)
+      _ => panic("changed")
+    }
+  }
+  let held = listed()
+  debug_assert(db.exec(
+    "UPDATE entries SET attachments='[]' WHERE thread=1 AND n=1;" +
+    "UPDATE letters SET attachments='[]' WHERE thread=1 AND n=1;" +
+    "UPDATE OR IGNORE entries SET attachments=NULL WHERE thread=1 AND n=1;"
+  ).is_ok(), "same n twice, both logs")
+  let thread = get("/threads/1", "")
+  let current = listed()
+  let delta = changes(held, runtimes)
+  let fresh = changes(current, runtimes)
+  let entries = get("/threads/1/entries", "revisedAfter=0&limit=8")
+  let letters = get("/threads/1/letters", "revisedAfter=0&limit=8")
+  debug_assert(json_int64_field(thread, "entryRevision") == 3L && json_int64_field(thread, "letterRevision") == 2L, "thread revisions")
+  debug_assert(base_codec::json_eq(current, thread), "list")
+  let order = base_codec::json_arr([base_codec::json_int(1)])
+  debug_assert(base_codec::json_eq(prop(delta, "order"), order) && base_codec::json_eq(prop(fresh, "order"), order), "stable order")
+  let changed = values(prop(delta, "rows"))
+  debug_assert(changed.length() == 1 && base_codec::json_eq(changed[0], thread), "delta by old digest")
+  debug_assert(json_int64_field(changed[0], "entryRevision") == 3L && json_int64_field(changed[0], "letterRevision") == 2L, "delta revisions")
+  debug_assert(base_codec::json_eq(prop(fresh, "rows"), base_codec::json_arr([])), "no rows by current digest")
+  debug_assert(json_int64_field(entries, "last") == 2L && json_int64_field(entries, "revisedThrough") == 3L, "entry cursor")
+  debug_assert(json_int64_field(letters, "last") == 1L && json_int64_field(letters, "revisedThrough") == 2L, "letter cursor")
+  let rows = values(prop(entries, "entries"))
+  debug_assert(rows.length() == 1 && field(rows[0], "text") == "one", "only corrected message")
+  debug_assert(field(values(prop(letters, "letters"))[0], "text") == "out", "only corrected letter")
+  db.close()
+}

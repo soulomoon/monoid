@@ -12,6 +12,11 @@
 // `OP_CONNECT_STOP` ends a connect: once it is served the host cancels the plugin's timers and
 // delivers no timer or frame until the next `OP_CONNECT_START`.
 //
+// A `provider.stt` session (`OP_STT_*`) holds no memory between ops either: the host keeps the
+// session's sockets (`wsConns`) and the `state` the plugin's last `done` answered (`data.state`),
+// and hands both to every op of the session. `OP_STT_AUDIO` reaches only a `stream` provider; a
+// `batch` provider is woken once, at `OP_STT_END` (`commit`), with the whole recording.
+//
 // Wire form:
 //   {"status":"done","data":<json>}
 //   {"status":"pending","effects":[<effect>...],"state":"<continuation>"}
@@ -32,6 +37,11 @@ pub let OP_CONNECT_WS_FRAME : Int = 0x0405
 pub let OP_CONNECT_TIMER : Int = 0x0406
 pub let OP_HOOK_EVENT : Int = 0x0501
 pub let OP_CRED_REQUEST : Int = 0x0601
+pub let OP_STT_START : Int = 0x0701
+pub let OP_STT_AUDIO : Int = 0x0702
+pub let OP_STT_WS_FRAME : Int = 0x0703
+pub let OP_STT_END : Int = 0x0704
+pub let OP_STT_TIMER : Int = 0x0705
 
 pub let MAX_EFFECTS_PER_STEP : Int = 64
 pub let MAX_RESULT_BYTES : Int = 1048576
@@ -44,6 +54,7 @@ pub enum OpClass {
   Connect
   Hook
   Cred
+  Stt
   Unknown
 }
 
@@ -64,6 +75,8 @@ pub fn op_class(op : Int) -> OpClass {
     OpClass::Hook
   } else if op == OP_CRED_REQUEST {
     OpClass::Cred
+  } else if hi == 7 && op >= OP_STT_START && op <= OP_STT_TIMER {
+    OpClass::Stt
   } else {
     OpClass::Unknown
   }
@@ -78,6 +91,7 @@ pub fn op_class_name(c : OpClass) -> String {
     OpClass::Connect => "connect"
     OpClass::Hook => "hook"
     OpClass::Cred => "cred"
+    OpClass::Stt => "stt"
     OpClass::Unknown => "unknown"
   }
 }
@@ -87,10 +101,15 @@ pub struct Header {
   pub value : String
 }
 
+/// How an HTTP request's `body` is spelled on the wire: `utf8` (the default, the text itself) or `base64` (bytes, such
+/// as a `multipart/form-data` upload, the host decoding them before the request goes).
+pub let BODY_UTF8 : String = "utf8"
+pub let BODY_BASE64 : String = "base64"
+
 pub enum Effect {
-  HttpRequest(Int64, String, String, Array[Header], String, String) // id, method, url, headers, body, secret_ref
+  HttpRequest(Int64, String, String, Array[Header], String, String, String) // id, method, url, headers, body, secret_ref, body_encoding
   WsConnect(Int64, String, String) // id, url, secret_ref
-  WsSend(Int64, Int64, String) // id, conn_id, payload
+  WsSend(Int64, Int64, String, Bool) // id, conn_id, payload, binary (payload base64, sent as a binary frame)
   WsClose(Int64, Int64) // id, conn_id
   SetTimer(Int64, Int64) // id, delay_ms
   KvGet(Int64, String)
@@ -102,6 +121,7 @@ pub enum Effect {
   UiPatchState(Json)
   UiDraftFollowup(String)
   UiStationRpc(Int64, String, Json) // id, op, payload
+  EmitTranscript(Int64, Int64, String, Bool) // id, segment, text, final
 }
 
 pub enum InvokeResult {
@@ -122,9 +142,9 @@ pub enum AsyncResult {
 
 pub fn effect_id(e : Effect) -> Int64 {
   match e {
-    Effect::HttpRequest(id, _, _, _, _, _) => id
+    Effect::HttpRequest(id, _, _, _, _, _, _) => id
     Effect::WsConnect(id, _, _) => id
-    Effect::WsSend(id, _, _) => id
+    Effect::WsSend(id, _, _, _) => id
     Effect::WsClose(id, _) => id
     Effect::SetTimer(id, _) => id
     Effect::KvGet(id, _) => id
@@ -136,14 +156,15 @@ pub fn effect_id(e : Effect) -> Int64 {
     Effect::UiPatchState(_) => 0L
     Effect::UiDraftFollowup(_) => 0L
     Effect::UiStationRpc(id, _, _) => id
+    Effect::EmitTranscript(id, _, _, _) => id
   }
 }
 
 pub fn effect_kind(e : Effect) -> String {
   match e {
-    Effect::HttpRequest(_, _, _, _, _, _) => "http"
+    Effect::HttpRequest(_, _, _, _, _, _, _) => "http"
     Effect::WsConnect(_, _, _) => "ws_connect"
-    Effect::WsSend(_, _, _) => "ws_send"
+    Effect::WsSend(_, _, _, _) => "ws_send"
     Effect::WsClose(_, _) => "ws_close"
     Effect::SetTimer(_, _) => "timer"
     Effect::KvGet(_, _) => "kv_get"
@@ -155,13 +176,14 @@ pub fn effect_kind(e : Effect) -> String {
     Effect::UiPatchState(_) => "ui_patch"
     Effect::UiDraftFollowup(_) => "ui_draft"
     Effect::UiStationRpc(_, _, _) => "ui_rpc"
+    Effect::EmitTranscript(_, _, _, _) => "emit_transcript"
   }
 }
 
 /// Whether the effect's result is something the plugin waits for (it needs a continuation).
 pub fn effect_awaits(e : Effect) -> Bool {
   match e {
-    Effect::HttpRequest(_, _, _, _, _, _) => true
+    Effect::HttpRequest(_, _, _, _, _, _, _) => true
     Effect::WsConnect(_, _, _) => true
     Effect::KvGet(_, _) => true
     Effect::UiStationRpc(_, _, _) => true
@@ -170,11 +192,26 @@ pub fn effect_awaits(e : Effect) -> Bool {
 }
 
 /// Which effects an operation class may ask for. Schedule hooks are pure (none at all); views
-/// only touch their own UI and their station half; the rest may do I/O within the manifest.
+/// only touch their own UI and their station half; a speech-to-text session reaches out (HTTP, its
+/// own sockets, timers) and says what it heard, never touching KV, chats, schedules or UI; the
+/// rest may do I/O within the manifest. A transcript is a speech-to-text session's alone.
 pub fn effect_allowed_in(c : OpClass, e : Effect) -> Bool {
+  match e {
+    Effect::EmitTranscript(_, _, _, _) => return c == OpClass::Stt
+    _ => ()
+  }
   match c {
     OpClass::Sched => false
     OpClass::Unknown => false
+    OpClass::Stt =>
+    match e {
+      Effect::HttpRequest(_, _, _, _, _, _, _) => true
+      Effect::WsConnect(_, _, _) => true
+      Effect::WsSend(_, _, _, _) => true
+      Effect::WsClose(_, _) => true
+      Effect::SetTimer(_, _) => true
+      _ => false
+    }
     OpClass::Ui =>
     match e {
       Effect::UiSetTree(_) => true
@@ -193,7 +230,7 @@ pub fn effect_allowed_in(c : OpClass, e : Effect) -> Bool {
     }
     _ =>
     match e {
-      Effect::HttpRequest(_, _, _, _, _, _) => true
+      Effect::HttpRequest(_, _, _, _, _, _, _) => true
       Effect::KvGet(_, _) => true
       Effect::KvPut(_, _, _) => true
       Effect::KvDel(_, _) => true
@@ -241,18 +278,29 @@ pub fn effect_json(e : Effect) -> Json {
   let id = effect_id(e)
   let kind = js(effect_kind(e))
   match e {
-    Effect::HttpRequest(_, method, url, hs, body, secret) =>
-    obj([
-      ("id", ji(id)),
-      ("kind", kind),
-      ("method", js(method)),
-      ("url", js(url)),
-      ("headers", headers_json(hs)),
-      ("body", js(body)),
-      ("secretRef", js(secret)),
-    ])
+    Effect::HttpRequest(_, method, url, hs, body, secret, enc) => {
+      let fs = [
+        ("id", ji(id)),
+        ("kind", kind),
+        ("method", js(method)),
+        ("url", js(url)),
+        ("headers", headers_json(hs)),
+        ("body", js(body)),
+        ("secretRef", js(secret)),
+      ]
+      // (said only where it is not the default, so a text request's wire is what it always was)
+      if enc != BODY_UTF8 && enc.length() > 0 {
+        fs.push(("bodyEncoding", js(enc)))
+      }
+      obj(fs)
+    }
     Effect::WsConnect(_, url, secret) => obj([("id", ji(id)), ("kind", kind), ("url", js(url)), ("secretRef", js(secret))])
-    Effect::WsSend(_, conn, payload) => obj([("id", ji(id)), ("kind", kind), ("conn", ji(conn)), ("payload", js(payload))])
+    Effect::WsSend(_, conn, payload, binary) =>
+    if binary {
+      obj([("id", ji(id)), ("kind", kind), ("conn", ji(conn)), ("payload", js(payload)), ("binary", Json::Bool(true))])
+    } else {
+      obj([("id", ji(id)), ("kind", kind), ("conn", ji(conn)), ("payload", js(payload))])
+    }
     Effect::WsClose(_, conn) => obj([("id", ji(id)), ("kind", kind), ("conn", ji(conn))])
     Effect::SetTimer(_, ms) => obj([("id", ji(id)), ("kind", kind), ("delayMs", ji(ms))])
     Effect::KvGet(_, k) => obj([("id", ji(id)), ("kind", kind), ("key", js(k))])
@@ -266,6 +314,8 @@ pub fn effect_json(e : Effect) -> Json {
     Effect::UiPatchState(p) => obj([("kind", kind), ("patch", p)])
     Effect::UiDraftFollowup(t) => obj([("kind", kind), ("text", js(t))])
     Effect::UiStationRpc(_, op, payload) => obj([("id", ji(id)), ("kind", kind), ("op", js(op)), ("payload", payload)])
+    Effect::EmitTranscript(_, segment, text, fin) =>
+    obj([("id", ji(id)), ("kind", kind), ("segment", ji(segment)), ("text", js(text)), ("final", Json::Bool(fin))])
   }
 }
 
@@ -303,15 +353,25 @@ pub fn effect_of_json(j : Json) -> Result[Effect, String] {
       Some(h) => h
       None => return Err("effect field `headers` must be [[name, value]...]")
     }
+    let enc = match jget(j, "bodyEncoding") {
+      None => BODY_UTF8
+      Some(Json::Str(e)) if e == BODY_UTF8 || e == BODY_BASE64 => e
+      Some(_) => return Err("effect field `bodyEncoding` is `utf8` or `base64`")
+    }
     return Ok(
-      Effect::HttpRequest(id, need_s(j, "method")?, need_s(j, "url")?, hs, jstr_or(j, "body", ""), jstr_or(j, "secretRef", "")),
+      Effect::HttpRequest(id, need_s(j, "method")?, need_s(j, "url")?, hs, jstr_or(j, "body", ""), jstr_or(j, "secretRef", ""), enc),
     )
   }
   if kind == "ws_connect" {
     return Ok(Effect::WsConnect(id, need_s(j, "url")?, jstr_or(j, "secretRef", "")))
   }
   if kind == "ws_send" {
-    return Ok(Effect::WsSend(id, need_i(j, "conn")?, need_s(j, "payload")?))
+    let binary = match jget(j, "binary") {
+      None => false
+      Some(Json::Bool(b)) => b
+      Some(_) => return Err("effect field `binary` must be a boolean")
+    }
+    return Ok(Effect::WsSend(id, need_i(j, "conn")?, need_s(j, "payload")?, binary))
   }
   if kind == "ws_close" {
     return Ok(Effect::WsClose(id, need_i(j, "conn")?))
@@ -333,6 +393,13 @@ pub fn effect_of_json(j : Json) -> Result[Effect, String] {
   }
   if kind == "sched_signal" {
     return Ok(Effect::EmitSchedSignal(id, need_s(j, "target")?, need_s(j, "key")?, need_s(j, "value")?, need_i(j, "ttlMs")?))
+  }
+  if kind == "emit_transcript" {
+    let fin = match jget(j, "final") {
+      Some(Json::Bool(b)) => b
+      _ => return Err("effect field `final` must be a boolean")
+    }
+    return Ok(Effect::EmitTranscript(id, need_i(j, "segment")?, need_s(j, "text")?, fin))
   }
   if kind == "ui_rpc" {
     return Ok(Effect::UiStationRpc(id, need_s(j, "op")?, jget(j, "payload").unwrap_or(Json::Null)))

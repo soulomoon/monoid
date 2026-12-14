@@ -1,0 +1,496 @@
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_native"
+import "host_runtime"
+import "js_json"
+import "sql_db"
+import "station_replica"
+import "station_store"
+
+test "S3 deletion shutdown hands the completed deletion head to the backup worker" {
+  s3_close_completed(false)
+  s3_close_completed(true)
+}
+
+fn s3_close_completed(in_flight : Bool) -> Unit {
+  let (parent, data) = rw3_tmp("s3-close")
+  let c = rsc_make_copies(data, ORIGIN, "w1", [ORIGIN])
+  c.backup.s3.push(test_s3_target())
+  if !in_flight { debug_assert(c.handle.begin_deletion_drain().is_some(), "begin shutdown drain") }
+  c.told("[{\"type\":\"sessionRemoved\",\"key\":\"chat:deleted\"}]", 100L)
+
+  let stamp = json_of("{\"w1\\ntest\":\"2:\",\"retire\\nw1\\ntest\":true}")
+  let head = station_replica::Head::{ ..test_head(2L, [], Map::new()), chats: 0, messages: 0 }
+  let heads = base_codec::json_obj([("w1", station_replica::head_to_json(head))])
+  let answer = base_codec::json_obj([("heads", heads), ("more", base_codec::json_bool(false))])
+  let result = c.pass_export_with(
+    fn() -> Int64 { 100L },
+    fn(ask : base_codec::Json) -> Result[base_codec::Json, String] {
+      debug_assert(base_codec::json_stringify(ask).contains("chat:deleted"), "export received the deletion")
+      if in_flight { debug_assert(c.handle.begin_deletion_drain().is_some(), "start shutdown during an ordinary export") }
+      Ok(answer)
+    },
+    fn(_ : String) -> Unit { () },
+    stamps=stamp,
+  )
+  debug_assert(result.is_some(), "local deletion export completed")
+  let pending = c.handle.s3.pending.lock().copy()
+  c.handle.s3.pending.unlock()
+  let _ = remove_tree_under_root(parent, data)
+  debug_assert(pending.length() == 2 && pending[0] == "urgent", "completed deletion head was not handed to S3")
+  let offered = json_of(pending[1])
+  debug_assert(base_codec::json_stringify(jget(offered, "heads")) == base_codec::json_stringify(heads) && base_codec::json_stringify(jget(offered, "stamps")) == base_codec::json_stringify(stamp), "S3 got the empty head and its stamps")
+}
+
+fn s3_close_pending(c : Copies) -> Array[String] {
+  let pending = c.handle.s3.pending.lock().copy()
+  c.handle.s3.pending.unlock()
+  pending
+}
+
+fn s3_close_answer(to : Int64, more : Bool) -> base_codec::Json {
+  let head = station_replica::Head::{ ..test_head(to, [], Map::new()), chats: 0, messages: 0 }
+  let heads = base_codec::json_obj([("w1", station_replica::head_to_json(head))])
+  base_codec::json_obj([("heads", heads), ("more", base_codec::json_bool(more))])
+}
+
+fn s3_close_finish(c : Copies, to : Int64, more : Bool, stamps : base_codec::Json) -> Bool {
+  c.pass_export_with(
+    fn() -> Int64 { 100L },
+    fn(_ : base_codec::Json) -> Result[base_codec::Json, String] { Ok(s3_close_answer(to, more)) },
+    fn(_ : String) -> Unit { () },
+    stamps=stamps,
+  ).is_some()
+}
+
+test "S3 deletion shutdown preserves urgency across an in-flight pass and a second deletion" {
+  let (parent, data) = rw3_tmp("s3-close-pages")
+  let c = rsc_make_copies(data, ORIGIN, "w1", [ORIGIN])
+  c.backup.s3.push(test_s3_target())
+  c.told("[{\"type\":\"sessionRemoved\",\"key\":\"chat:first\"}]", 100L)
+  let first = c.pass_export_with(
+    fn() -> Int64 { 100L },
+    fn(ask : base_codec::Json) -> Result[base_codec::Json, String] {
+      debug_assert(base_codec::json_stringify(ask).contains("chat:first"), "first delete entered a normal pass")
+      debug_assert(c.handle.begin_deletion_drain().is_some(), "begin drain with the normal pass in flight")
+      Ok(s3_close_answer(1L, true))
+    },
+    fn(_ : String) -> Unit { () },
+    stamps=json_of("{\"w1\\ntest\":\"1:\"}"),
+  )
+  debug_assert(first.is_some() && s3_close_pending(c).length() == 0, "do not publish a partial in-flight pass")
+  debug_assert(c.removal_more, "carry deletion urgency into the next pass")
+  c.told("[{\"type\":\"threadRemoved\",\"id\":2}]", 101L)
+  let stamps = json_of("{\"w1\\ntest\":\"2:\",\"retire\\nw1\\ntest\":true}")
+  debug_assert(s3_close_finish(c, 2L, true, stamps), "process the second deletion")
+  debug_assert(c.removed_threads.length() == 0 && s3_close_pending(c).length() == 0, "second deletion still needs a page")
+  debug_assert(s3_close_finish(c, 3L, false, stamps), "complete the final page")
+  let offered = s3_close_pending(c)
+  debug_assert(offered.length() == 2 && offered[0] == "urgent", "last page offered urgently without a new delete")
+  let actual = json_of(offered[1])
+  debug_assert(jstr(jget(actual, "stamps"), "w1\ntest") == "2:", "offer the final verified watermark")
+  let to = jget(jget(jget(actual, "heads"), "w1"), "to")
+  debug_assert(match to { Num(n, _) => n.to_int64() == 3L; _ => false }, "offer the final head alone")
+  let _ = remove_tree_under_root(parent, data)
+}
+
+// Only the config source and object transport come from the rig.
+fn s3_close_publish_ledger_head(
+  rig : CaRig, archive : CloudArchive, head : station_replica::Head, stamp : String,
+) -> Result[Int, S3Failure] {
+  let target = (archive.cfg.backup)().s3[0]
+  let key = base_codec::hex_decode(target.encryption_key).unwrap_or(Bytes::new(0))
+  let level = S3Level::{
+    client: archive.client_of(target), key: key,
+    base: station_replica::s3_known_base(target.prefix, key, head.workspace, head.origin),
+    stop: host_runtime::CancelToken::new(),
+  }
+  live_sync_with(rig.db, rig.root, level, head, stamp, archive.cfg.backup, fn(_) { Ok(Map::new()) },
+    fn(_) { () }, fn(_) { () }, None, fn(_) { () })
+}
+
+fn s3_close_publish_ok(r : Result[Int,S3Failure]) -> Int {
+  match r { Ok(v) => v; Err(e) => panic(e.why) }
+}
+
+fn s3_close_local_ledger_queue(db : sql_db::Db, limit : Int = 1) -> Array[station_store::CloudDeleteItem] {
+  live_ok(catalog_sql(station_store::cloud_delete_queue_list(db, limit=limit, ready_only=true)))
+}
+
+fn s3_close_ledger_case(order : String, finish : String) -> Unit {
+  let rig = CaRig::new()
+  rig.now_ref[0] = 1700000000000L
+  let db = rig.db
+  let archive = rig.cloud(include_transcripts=false)
+  let backup = (archive.cfg.backup)()
+  let target = backup.s3[0]
+  let store = station_store::Store::{
+    db: db, path: rig.root+"/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false,
+  }
+  let chats = ["chat:close-ledger"]
+  if ["pair","registered","multi-batch","batch-failed","row-write"].contains(finish) {
+    chats.push("chat:close-sibling")
+  }
+  let threads : Array[Int64] = []
+  for chat in chats { threads.push(rw3_insert_chat(db,rig.root,chat,Some("ws"),3)) }
+  debug_assert(host_native::acquire_shell(rig.root), "acquire in-process exporter filesystem")
+  let exp = live_ok(builders_replica::Exporter::new(
+    builders_core::ShellClient::new(), "/", store.path, rig.root+"/replica", rig.root, CA_ORIGIN,
+    fn() -> Double { rig.now_ref[0].to_double() },
+  ))
+  rw7_ask_places(exp, js_json::jval_from_json(json_of("{\"home\":\"ws\",\"workspaces\":[{\"workspace\":\"ws\",\"name\":\"Home\"}]}")))
+  let first = json_of(js_json::stringify(live_ok(exp.pass(rw3_nothing_told()))))
+  let seed = station_replica::as_head(jget(jget(first, "heads"), "ws")).unwrap_or(test_head(-1L, [], Map::new()))
+  debug_assert(!jtrue(first, "more") && seed.messages == 3*chats.length() && seed.batches.length() > 0, "seed the original messages")
+  let _ = live_ok(archive.catalog(db, target, "ws", CA_ORIGIN))
+  let initial = live_ok(live_stamp(db, "ws", target, CA_ORIGIN, archive.cfg.backup))
+  debug_assert(s3_close_publish_ok(s3_close_publish_ledger_head(rig, archive, seed, initial)) == 0, "publish the original live copy")
+  let old = live_ok(archive.catalog(db, target, "ws", CA_ORIGIN))
+  let old_head = live_ok(old.get("h:"+seed.gen)).unwrap_or("")
+  let old_batch = live_ok(live_ok(LiveView::new(old.client,"ws",CA_ORIGIN,old)).read_head(seed.gen,old_head)).logs[seed.batches[0]]
+  let objects = rig.bucket.objects_in(target.bucket)
+  debug_assert(objects.contains(old_head) && objects.contains(old_batch), "the original head and log exist in the bucket")
+  debug_assert(s3_close_local_ledger_queue(db).length() == 0, "no queued deletion before the request")
+
+  let c = rsc_make_copies(rig.root, CA_ORIGIN, "ws", [CA_ORIGIN])
+  debug_assert(c.live_stamps(0) is Ok(Null), "without S3 there is no stamp to wait for")
+  c.backup = backup
+  let binding = delete_target_scope(target)
+  let group = cloud_delete_group(binding,"ws",CA_ORIGIN)
+  if finish == "other-first" || finish == "failed-sibling" {
+    let other = station_replica::NormalizedS3Target::{ ..target, id:"other", prefix:"other-bucket" }
+    if finish == "failed-sibling" { c.backup.s3.push(other) }
+    let _ = live_ok(catalog_sql(db.run(
+      "INSERT INTO cloud_delete_queue(target_id,ws,origin,target_scope,conversation_key,archive_id,manifest_key,created_at,session_key) "+
+      "VALUES('other','ws',?1,?2,'chat:other-binding','','',?3,'chat:other-binding')",
+      [base_codec::json_str(CA_ORIGIN),base_codec::json_str(delete_target_scope(other)),sql_db::int64_to_json(rig.now_ref[0]+1L)],
+    )))
+  }
+  let routes = delete_routes(CA_ORIGIN, "ws", [], (archive.cfg.backup)())
+  for i in 0..<chats.length() {
+    let tails : Array[base_codec::Json] = []
+    rig.now_ref[0] += 10L
+    debug_assert(c.handle.begin_deletion(), "admit deletion")
+    debug_assert(store.delete_session(chats[i],routes=Some(routes),tails=Some(tails),now=rig.now_ref[0]) is Ok(true), "commit local deletion")
+    debug_assert(store.get_session(chats[i]) is Ok(None) && store.get_thread(threads[i]) is Ok(None) && tails.length() == 1, "delete chat and thread and capture tails")
+    c.handle.removed(chats[i],"ws",[threads[i]],tails[0])
+    c.handle.end_deletion()
+  }
+  c.placed = "ws"
+  let mut close_clock = 100L
+  let deadline = close_clock + 2000000L
+  let begin_close = fn() -> Unit {
+    debug_assert(c.handle.begin_deletion_drain(until_us=deadline).is_some(), "begin the bounded drain")
+  }
+  if order == "queued" { begin_close() }
+  let mailbox = c.handle.take_said()
+  debug_assert(mailbox.length() == chats.length(), "the mailbox holds the Store removals")
+  for notice in mailbox {
+    debug_assert(notice.starts_with("r"), "removal mailbox entry")
+    c.removal_notice(notice.slice(1,notice.length()),rig.now_ref[0])
+  }
+
+  let slot = "ws\n"+target.id
+  let mut after_export = false
+  let mut stale_checked = false
+  let mut waited = 0
+  let mut pages = 0
+  let advance_ledger = fn(batch : Int) -> Unit {
+    let offered = s3_close_pending(c)
+    debug_assert(offered.length() == 2 && offered[0] == "urgent", "the S3 worker received the offered empty head")
+    let offer = json_of(offered[1])
+    let deleted = station_replica::as_head(jget(jget(offer, "heads"), "ws")).unwrap_or(seed)
+    debug_assert(deleted.messages == 0 && deleted.to > seed.to, "the real exporter removed all local messages")
+    debug_assert(live_ok(archive.drain_delete_queue(db,limit=batch)) == batch, "the worker committed a ledger batch and dequeued its rows")
+    let old_stamp = jstr(jget(offer, "stamps"), slot)
+    let after = live_ok(live_stamp(db, "ws", target, CA_ORIGIN, archive.cfg.backup))
+    debug_assert(old_stamp.ends_with(":") && !after.ends_with(":") && old_stamp.split(":")[0] == after.split(":")[0], "only the ledger changed after the export")
+    match s3_close_publish_ledger_head(rig, archive, deleted, old_stamp) {
+      Err(e) => debug_assert(e.reason == "refresh" && e.why == live_stale, "expected stale stamp refusal, got: "+e.why)
+      Ok(_) => panic("the publisher accepted an old stamp")
+    }
+    stale_checked = true
+    let waiting = live_ok(catalog_sql(station_store::retire_old_gens_needed(db, "ws", target.id)))
+    debug_assert(waiting > 0L && objects.contains(old_head) && objects.contains(old_batch), "rejection leaves the old objects and retirement watermark")
+  }
+  let pass = fn() -> Bool {
+    let stamp = live_ok(c.live_stamps(0))
+    let result = c.pass_export_with(fn() { rig.now_ref[0] }, fn(ask) {
+      if order == "in-flight" { begin_close() }
+      let fresh = s3_close_local_ledger_queue(db,limit=3)
+      let other_first = finish == "other-first" || finish == "failed-sibling"
+      let start = if other_first { 1 } else { 0 }
+      if other_first { debug_assert(fresh[0].target_scope != binding, "unrelated target is the durable queue head") }
+      debug_assert(fresh.length() == chats.length()+start, "all local deletions are durably queued at export")
+      for i in 0..<chats.length() {
+        let job = fresh[i+start]
+        debug_assert(job.attempts == 0 && job.session_key == chats[i] && job.target_scope == binding, "fresh local deletion in the watched domain")
+      }
+      let done = exp.pass(js_json::jval_from_json(jget(ask, "told")))?
+      Ok(json_of(js_json::stringify(done)))
+    }, fn(why) { panic(why) }, stamps=stamp)
+    after_export = result.is_some()
+    if finish == "retry" {
+      let offline = rig.cloud(include_transcripts=false, is_stopping=fn() -> Bool { true })
+      debug_assert(live_ok(offline.drain_delete_queue(db, limit=1)) == 0, "a failed attempt was recorded before shutdown checks the queue")
+    }
+    if finish == "empty" {
+      let row = s3_close_local_ledger_queue(db)[0]
+      live_ok(catalog_sql(station_store::cloud_delete_queue_done(db,row.id)))
+    }
+    after_export
+  }
+  if order != "queued" {
+    debug_assert(pass(), "ordinary deletion export")
+    if order == "completed" { begin_close() }
+  }
+  if finish == "early" { advance_ledger(1) }
+  if finish == "registered" {
+    let before = live_ok(c.live_stamps(0))
+    let wake = match watch_cloud_delete(c.data,c.close_ledger_groups(before)) {
+      Some(v) => v
+      None => panic("register the scope")
+    }
+    advance_ledger(1)
+    debug_assert(s3_close_local_ledger_queue(db)[0].session_key == chats[1], "the selected head row vanished before the first close snapshot")
+    let mut waits = 0
+    let recovered = c.await_close_ledger(before,deadline,wake,fn(channel,_) {
+      waits += 1
+      if waits == 2 { advance_ledger(1) }
+      channel.try_recv()
+    },fn() { close_clock },fn() {},Map::new(),fn(why) { panic(why) })
+    debug_assert(recovered.is_some() && waits == 2 && s3_close_local_ledger_queue(db).length() == 0,
+      "a buffered completion cannot hide the second pending row after registration")
+    unwatch_cloud_delete(c.data,wake)
+  }
+  let draining = c.drain_removals_with(pass, fn(ask, until_us) {
+    debug_assert(until_us == deadline && after_export && stale_checked, "fresh pass uses the original deadline and starts after local completion")
+    pages += 1
+    if pages == 2 {
+      let pending = json_of(s3_close_pending(c)[1])
+      debug_assert(jstr(jget(pending,"stamps"), slot).ends_with(":"), "a partial page did not replace the stale offer")
+    }
+    let result = exp.pass(js_json::jval_from_json(jget(ask, "told")))?
+    let wire = json_of(js_json::stringify(result))
+    if pages == 2 && finish == "export-watermark" {
+      live_ok(catalog_sql(station_store::mark_retire_old_gens_in_tx(db,"ws",rig.now_ref[0]+1L,invalidate_only=true)))
+    }
+    if pages != 1 { return Ok(wire) }
+    Ok(base_codec::json_obj([("heads", jget(wire,"heads")), ("more", base_codec::json_bool(true))]))
+  }, fn(why) { panic(why) }, fn() {
+    if finish == "no-target" { c.backup = (rig.cloud(s3_on=false).cfg.backup)() }
+  }, fn(wake, ms) {
+    waited += 1
+    debug_assert(after_export && ms == (deadline-close_clock)/1000L, "each wait uses the remaining original budget")
+    cloud_delete_group_settled(rig.root+"/another-station",group)
+    cloud_delete_group_settled(rig.root,cloud_delete_group(binding,"ws",CA_NEXT))
+    cloud_delete_group_settled(rig.root,cloud_delete_group(binding,"another-workspace",CA_ORIGIN))
+    debug_assert(wake.try_recv() is Err(_), "notifications for another data path, origin or workspace are ignored")
+    if finish == "timeout" {
+      close_clock = deadline
+      return Err(())
+    }
+    if finish == "failed" || (finish == "batch-failed" && waited == 2) ||
+    (finish == "failed-sibling" && waited == 1) {
+      let offline = rig.cloud(include_transcripts=false, is_stopping=fn() -> Bool { true })
+      debug_assert(live_ok(offline.drain_delete_queue(db, limit=1)) == 0, "failure persists without committing")
+      return wake.try_recv()
+    }
+    if finish == "other-first" {
+      let offline = rig.cloud(include_transcripts=false, is_stopping=fn() -> Bool { true })
+      debug_assert(live_ok(offline.drain_delete_queue(db,limit=1)) == 0, "leave the unrelated queue head deferred")
+      debug_assert(wake.try_recv() is Err(_), "unrelated physical target completion does not wake close")
+    }
+    if finish == "row-write" && waited == 1 {
+      let second = s3_close_local_ledger_queue(db,limit=2)[1].id
+      let original = live_ok(c.live_stamps(0))
+      cb_run(db,"CREATE TRIGGER close_test_write_error BEFORE DELETE ON cloud_delete_queue WHEN OLD.id="+second.to_string()+
+        " BEGIN SELECT RAISE(ABORT,'second row write failed'); END")
+      let mut between_rows = false
+      let fault = CloudArchive::new(CloudArchiveConfig::{ ..archive.cfg, log_warn:fn(why) {
+        debug_assert(why.contains("second row write failed") && s3_close_local_ledger_queue(db)[0].id == second,
+          "observe actual first-row dequeue at the second row write")
+        debug_assert(wake.try_recv() is Err(_), "worker cannot wake close partway through row settlement")
+        let snapshot = c.probe_close_ledger(original,ms,Map::new(),fn(why) { panic(why) })
+        debug_assert(match snapshot { Some(v) => v.pending && !v.newly_ready(Map::new()); None => false },
+          "the second fresh row blocks an already advanced ledger")
+        between_rows = true
+      } })
+      debug_assert(live_ok(fault.drain_delete_queue(db,limit=2)) == 1 && between_rows, "one successful group and one SQLite failure")
+      cb_run(db,"DROP TRIGGER close_test_write_error")
+      stale_checked = true
+      close_clock += 600000L
+      return wake.try_recv()
+    }
+    advance_ledger(if finish == "pair" { 2 } else { 1 })
+    if ["multi-batch","batch-failed"].contains(finish) && waited == 1 {
+      debug_assert(s3_close_local_ledger_queue(db)[0].session_key == chats[1], "the next batch remains durable")
+      close_clock += 600000L
+    }
+    if finish == "raced-stop" { c.stop.store(COPIES_STOPPED) }
+    if finish == "watermark" {
+      live_ok(catalog_sql(station_store::mark_retire_old_gens_in_tx(db,"ws",rig.now_ref[0]+1L,invalidate_only=true)))
+    }
+    wake.try_recv()
+  }, fn() -> Int64 { close_clock })
+  debug_assert(draining.is_ok(), "drain local deletion successfully")
+  let no_wait = ["early","retry","empty","no-target","registered"].contains(finish)
+  let two_waits = ["multi-batch","batch-failed","row-write","failed-sibling"].contains(finish)
+  debug_assert(waited == (if no_wait { 0 } else if two_waits { 2 } else { 1 }), "wait only for fresh associated groups")
+  let detached = match watch_cloud_delete(c.data,Map::new()) { Some(v) => v; None => panic("the close watch leaked") }
+  unwatch_cloud_delete(c.data, detached)
+  if ["wait","early","pair","registered","multi-batch","row-write","other-first","failed-sibling"].contains(finish) {
+    let final = json_of(s3_close_pending(c)[1])
+    let next = station_replica::as_head(jget(jget(final,"heads"),"ws")).unwrap_or(seed)
+    let stamp = jstr(jget(final,"stamps"),slot)
+    debug_assert(pages == 2 && next.messages == 0 && next.gen == seed.gen && !stamp.ends_with(":"), "actual close offered the complete same-generation export under a new stamp")
+    if finish == "failed-sibling" {
+      debug_assert(jstr(jget(final,"stamps"),"ws\nother") == "", "the failed scope cannot consume the healthy publish budget")
+    }
+    debug_assert(s3_close_publish_ok(s3_close_publish_ledger_head(rig, archive, next, stamp)) == 0, "publish the actual close offer")
+    let current = live_ok(archive.catalog(db, target, "ws", CA_ORIGIN))
+    debug_assert(live_ok(current.get("h:"+next.gen)).is_some() && live_ok(current.get("h:"+next.gen)) != Some(old_head), "the bucket has a new head")
+    debug_assert(!objects.contains(old_head) && !objects.contains(old_batch), "publication reclaims the original head and log")
+    debug_assert(live_ok(catalog_sql(station_store::retire_old_gens_needed(db, "ws", target.id))) == 0L, "successful publication clears retirement")
+  } else {
+    let offer = json_of(s3_close_pending(c)[1])
+    debug_assert(pages == (if finish == "export-watermark" { 2 } else { 0 }) &&
+      jstr(jget(offer,"stamps"),slot).ends_with(":") && objects.contains(old_head) && objects.contains(old_batch),
+      "incomplete or invalidated handoff preserves the original offer")
+    debug_assert(live_ok(catalog_sql(station_store::retire_old_gens_needed(db,"ws",target.id))) > 0L, "preserve retirement when the handoff cannot complete")
+    if ["failed","retry","batch-failed"].contains(finish) {
+      debug_assert(s3_close_local_ledger_queue(db)[0].attempts == 1, "the failed attempt remains durable")
+    }
+  }
+  exp.close()
+  host_native::release_shell()
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "S3 deletion shutdown finishes a late ledger and publishes under the new fence" {
+  s3_close_ledger_case("queued", "wait")
+  s3_close_ledger_case("in-flight", "wait")
+  s3_close_ledger_case("completed", "early")
+}
+
+test "S3 deletion shutdown leaves retirement pending on a failed handoff or a changed watermark" {
+  for finish in ["failed","timeout","raced-stop","watermark","export-watermark"] { s3_close_ledger_case("queued", finish) }
+}
+
+test "S3 deletion shutdown skips a failed retry, an empty queue and a disabled target" {
+  for finish in ["retry","empty","no-target"] { s3_close_ledger_case("queued", finish) }
+}
+
+test "S3 deletion shutdown wakes only after both same-group row writes and waits through a failed write" {
+  s3_close_ledger_case("queued","pair")
+  s3_close_ledger_case("queued","row-write")
+}
+
+test "S3 deletion shutdown follows the scoped queue when the first row vanishes after registration" {
+  s3_close_ledger_case("completed","registered")
+}
+
+test "S3 deletion shutdown follows multiple same-scope batches and stops on a durable failure" {
+  s3_close_ledger_case("queued","multi-batch")
+  s3_close_ledger_case("queued","batch-failed")
+}
+
+test "S3 deletion shutdown does not let an independent queue head or its failure stall a healthy scope" {
+  s3_close_ledger_case("queued","other-first")
+  s3_close_ledger_case("queued","failed-sibling")
+}
+
+test "S3 deletion shutdown keeps an unchanged sibling target and excludes a changed target binding" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let archive = rig.cloud(include_transcripts=false)
+  let backup = (archive.cfg.backup)()
+  let first = backup.s3[0]
+  let other = station_replica::NormalizedS3Target::{ ..first, id: "other", prefix: "other-copy" }
+  backup.s3.push(other)
+  let c = rsc_make_copies(rig.root, CA_ORIGIN, "ws", [CA_ORIGIN])
+  c.backup = backup
+  c.heads.set("ws",test_head(1L,[],Map::new()))
+  let _ = live_ok(archive.catalog(db, first, "ws", CA_ORIGIN))
+  let chat = "chat:siblings"
+  let _ = rw3_insert_chat(db, rig.root, chat, Some("ws"), 1)
+  let store = station_store::Store::{
+    db: db, path: rig.root+"/stillfail.db", schema_version: 0, tracker: station_store::TimedTracker::new(), efforts_index: false,
+  }
+  let routes = delete_routes(CA_ORIGIN, "ws", [], (archive.cfg.backup)())
+  debug_assert(store.delete_session(chat, routes=Some(routes), now=10L) is Ok(true), "queue the first target's local deletion")
+  let before = live_ok(c.live_stamps(0))
+  debug_assert(live_ok(archive.drain_delete_queue(db)) == 1, "commit the first target's ledger")
+  let after = live_ok(c.live_stamps(0))
+  let advanced = live_ok(c.close_ledger_progress(db,before,after,Map::new())).slots
+  let slot = "ws\n"+first.id
+  debug_assert(advanced[slot].stamp == jstr(after,slot) && advanced[slot].advanced, "advance the completed target")
+  debug_assert(advanced["ws\nother"].stamp == jstr(before,"ws\nother") && advanced["ws\nother"].retiring, "retain the sibling's own verified stamp")
+  c.backup.s3[1] = station_replica::NormalizedS3Target::{ ..other, prefix: "replacement" }
+  let replaced = live_ok(c.close_ledger_progress(db,before,live_ok(c.live_stamps(0)),Map::new())).slots
+  debug_assert(replaced.contains(slot) && !replaced.contains("ws\nother"), "a new target cannot inherit its predecessor's offer")
+  db.close()
+  ca_cleanup(rig.root)
+}
+
+test "S3 deletion shutdown builds locally without a target or usable stamps and never offers after STOPPED" {
+  let (parent, data) = rw3_tmp("s3-close-busy")
+  let c = rsc_make_copies(data, ORIGIN, "w1", [ORIGIN])
+  debug_assert(c.live_stamps(0) is Ok(Null), "skip SQLite when there are no targets")
+  let stamps = json_of("{\"w1\\ntest\":\"1:\"}")
+  debug_assert(s3_close_finish(c, 1L, false, stamps) && s3_close_pending(c).length() == 0, "no target means no offer")
+
+  c.backup.s3.push(test_s3_target())
+  let db = rw3_open_db(data + "/stillfail.db")
+  debug_assert(station_store::mark_retire_old_gens_in_tx(db, "w1", 2L).is_ok(), "seed the retirement request")
+  match c.live_stamps(0) {
+    Ok(current) => debug_assert(jstr(current, "w1\ntest") == "2:" && jtrue(current, "retire\nw1\ntest"), "capture the durable stamp before export")
+    Err(e) => panic(e)
+  }
+  debug_assert(s3_close_finish(c, 1L, false, stamps), "previous verified offer")
+  let before = s3_close_pending(c)
+  debug_assert(before.length() == 1, "keep the previous offer available")
+  debug_assert(db.exec("PRAGMA locking_mode = EXCLUSIVE").is_ok(), "hold the test SQLite lock")
+  debug_assert(station_store::mark_retire_old_gens_in_tx(db, "w1", 3L).is_ok(), "write a newer retirement request")
+  debug_assert(c.handle.begin_deletion_drain().is_some(), "begin shutdown drain")
+  c.told("[{\"type\":\"sessionRemoved\",\"key\":\"chat:busy\"}]", 100L)
+  debug_assert(c.live_stamps(0) is Err(_), "an exclusive SQLite lock prevents a valid stamp")
+  debug_assert(s3_close_finish(c, 2L, false, base_codec::json_null()), "a missing stamp must not fail local export")
+  debug_assert(s3_close_pending(c) == before, "never replace the old offer with an unverified head")
+  debug_assert(station_store::retire_old_gens_needed(db, "w1", "test").unwrap_or(-1L) == 3L, "keep the retirement request pending")
+  db.close()
+
+  c.stop.store(COPIES_STOPPED)
+  debug_assert(!s3_close_finish(c, 3L, false, stamps) && s3_close_pending(c) == before, "never offer after hard stop")
+  let _ = remove_tree_under_root(parent, data)
+}
+
+test "S3 deletion shutdown clears retirement only after a complete input head with no missing files" {
+  let rig = CaRig::new()
+  let db = rig.db
+  let archive = rig.cloud(include_transcripts=false)
+  let target = (archive.cfg.backup)().s3[0]
+  let ws = "ws"
+  let head = station_replica::Head::{ ..test_head(2L,[],Map::new()), workspace:ws, origin:CA_ORIGIN, chats:0, messages:0 }
+  let pending = fn() { live_ok(catalog_sql(station_store::retire_old_gens_needed(db,ws,target.id))) }
+  let stamp = fn() { live_ok(live_stamp(db,ws,target,CA_ORIGIN,archive.cfg.backup)) }
+  let publish = fn(h : station_replica::Head) -> Int { s3_close_publish_ok(s3_close_publish_ledger_head(rig,archive,h,stamp())) }
+  let _ = live_ok(archive.catalog(db,target,ws,CA_ORIGIN))
+  debug_assert(station_store::mark_retire_old_gens_in_tx(db,ws,2L).is_ok(), "seed a durable retirement watermark")
+  let before = pending()
+  debug_assert(before > 0L, "read the store's monotonic retirement watermark")
+  let partial = station_replica::Head::{ ..head, partial:true }
+  debug_assert(publish(partial) == 0 && pending() == before, "a partial input with zero missing files leaves retirement pending")
+  debug_assert(publish(head) == 0 && pending() == 0L, "a complete retry at the same head clears retirement")
+
+  let files : Map[String,Int64] = Map::new()
+  files.set("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",1L)
+  let lacking = station_replica::Head::{ ..head, files:files, to:3L, made:3L }
+  debug_assert(station_store::mark_retire_old_gens_in_tx(db,ws,3L).is_ok(), "seed the next retirement")
+  let next = pending()
+  debug_assert(next > before && publish(lacking) == 1 && pending() == next, "the existing missing count stays visible and retirement stays pending")
+  db.close()
+  ca_cleanup(rig.root)
+}

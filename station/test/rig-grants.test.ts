@@ -7,8 +7,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type GrantBody, type Kind, type Timeout, latest, signedBytes } from "../../client/core-ts/src/rig-form.ts";
-import { type Entry, entryHash, signedBytes as entryBytes } from "../../shared/lock.ts";
+import { type GrantBody, type Kind, type Timeout, latest, signedBytes } from "../../shared/rig-form.ts";
+import { type Entry, PERSON_RECOVERY_GENESIS_TAG, activePersonKeys, entryHash, personRecoveryGenesisDigest, signedBytes as entryBytes } from "../../shared/lock.ts";
 import { applyState, replaySkippedRigFrame } from "../src/cloud/presence.ts";
 import { rigAllowed } from "../src/mesh/peer-http.ts";
 import { Cloud, MODE_PENDING_S, readState, rigGrantsPath, writeState } from "../src/cloud/state.ts";
@@ -638,5 +638,104 @@ test("r10_node_preserves_ws_persons_and_records_floor_on_clear_workspace_and_at_
     assert.throws(() => rig.device(WS2, devStmt(0, false)), /older than what this rig has of the device/);
   } finally {
     await w.close();
+  }
+});
+
+test("chain.retire Phase 1 (Astra R4/R5 P1-1 + Opus R5 P1): rig purges live grants/open/devices on retire, persists across reload, and reconciles recovery fork over thief ws", async () => {
+  const signTagged = (k: Key, tag: string, digest: string) =>
+    k.sign(Buffer.concat([Buffer.from(`${tag}\0`), Buffer.from(digest, "hex")]));
+
+  // 1) Linear device-signed retirement: purges existing live grant, closes `open`, stops running tasks, cuts devices,
+  //    refuses new grants, and stays closed/denied across persistence reload!
+  const w1 = await world([WS]);
+  try {
+    const rig = w1.make([WS]);
+    const g1 = w1.grant("req-live", "s1", { kind: "fixed", seconds: 600 });
+    rig.grant(WS, STATION, g1, w1.owner.chain);
+    const openSet = w1.owner.says("settings", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, seq: 1, open: true, at: w1.now() });
+    rig.settings(WS, openSet);
+    const cam = { id: "0123456789abcdef", name: "cam", kind: "tcp" as const, target: "192.168.1.20:554" };
+    rig.device(WS, w1.owner.says("device", { v: 1 as const, sub: "pat", ws: WS, rig: RIG, device: cam, removed: false, at: w1.now() }));
+    w1.busy.add(`${WS}/${STATION}/s1`);
+    assert.equal(rig.open(WS), true);
+    assert.equal(rig.refusal(WS, STATION, "s1"), null);
+
+    w1.owner.add("chain.retire", { by: "device" }, w1.owner.first);
+    assert.equal(activePersonKeys(w1.owner.chain, "pat").size, 0, "activePersonKeys returns empty set for retired chain");
+    const gAfter = w1.grant("req-after-retire", "s2", { kind: "fixed", seconds: 600 });
+    assert.throws(() => rig.grant(WS, STATION, gAfter, w1.owner.chain), /not on this rig's person's own lock/);
+    // Existing live grant, open setting, running task, and device MUST all be revoked/stopped/cut immediately!
+    assert.equal(rig.open(WS), false, "open setting closed immediately on retire");
+    assert.notEqual(rig.refusal(WS, STATION, "s1"), null, "existing live grant revoked on retire");
+    assert.ok(w1.stopped.includes(`${STATION}/s1`), "running task stopped on retire");
+    assert.ok(w1.cuts.some((c) => c.startsWith("0123456789abcdef:")), "device cut on retire");
+    assert.throws(() => rig.grant(WS, STATION, gAfter), /not on this rig's person's own lock/);
+    await rig.written();
+
+    // Cold reload from persisted grants.json MUST stay closed and deny old session & new grants
+    const reloaded = w1.make([WS]);
+    assert.equal(reloaded.open(WS), false, "reloaded rig stays closed");
+    assert.notEqual(reloaded.refusal(WS, STATION, "s1"), null, "reloaded rig denies pre-retire session");
+    assert.throws(() => reloaded.grant(WS, STATION, gAfter), /not on this rig's person's own lock/);
+  } finally {
+    await w1.close();
+  }
+
+  // 2) Shorter recovery-signed retirement fork on a multi-device chain (even when thief injected a `ws` entry!):
+  //    rig reconciles fork via personChain + preservesRevocations, purges live grant, and refuses new grants.
+  const dir = mkdtempSync(join(tmpdir(), "rig-grants-retire-"));
+  const time = testClock();
+  await time.adjust(START);
+  const fibers = new Fibers("rig-retire-test", time.clock);
+  const d1 = ed(), d2 = ed(), rec = ed();
+  const mkEntry = (seq: number, prev: string | null, kind: string, body: unknown, by: Key): Entry => {
+    const e = { v: 1, ws: "person:pat", seq, prev, at: 1000 + seq, kind, body } as Omit<Entry, "sig">;
+    return { ...e, sig: { key: by.id, alg: "Ed25519", sig: by.sign(entryBytes(entryHash(e as Entry))) } } as Entry;
+  };
+  const g0 = mkEntry(0, null, "genesis", {
+    sub: "pat",
+    device: { key: d1.id, id: ed().hex, label: "d1" },
+    recovery_pub: { pub: rec.id, sig: signTagged(rec, PERSON_RECOVERY_GENESIS_TAG, personRecoveryGenesisDigest("pat", d1.id, rec.id)) },
+  }, d1);
+  const root = entryHash(g0);
+  const addD2 = mkEntry(1, root, "device", { key: d2.id, id: ed().hex, label: "d2" }, d1);
+  const thiefWs = mkEntry(2, entryHash(addD2), "ws", { t: "ab".repeat(32), h: "cd".repeat(32) }, d2);
+  const retRec = mkEntry(1, root, "chain.retire", { by: "recovery" }, rec);
+  const thiefWsChain = [g0, addD2, thiefWs];
+  const shortRetireFork = [g0, retRec];
+  const stopped: string[] = [];
+  const rig = new RigGrants({
+    path: join(dir, "grants.json"),
+    selfFor: (ws) => (ws === WS ? { id: RIG, workspace: WS, owner: "pat", person: root } : null),
+    workspaces: () => [{ id: RIG, workspace: WS, owner: "pat", person: root }],
+    busy: () => true,
+    stop: (_ws, st, sess) => void stopped.push(`${st}/${sess}`),
+    running: () => [{ workspace: WS, station: STATION, session: "s1" }],
+    ended: () => {},
+    changed: () => {},
+    fibers,
+  });
+  try {
+    const now = Math.floor(fibers.now() / 1000);
+    const signGrant = (request: string, session: string, by: Key) => {
+      const timeout: Timeout = { kind: "fixed", seconds: 600 };
+      const body: GrantBody = { v: 1, sub: "pat", ws: WS, rig: RIG, station: STATION, session, chat: `CHAT/${session}`, request, title: `chat ${session}`, by: "lee@example.com", timeout, at: now, exp: latest(now, timeout) };
+      return { body, sig: { key: by.id, sig: by.sign(signedBytes("grant", body, sha256)) } };
+    };
+    rig.grant(WS, STATION, signGrant("rq-d2", "s1", d2), thiefWsChain);
+    assert.equal(rig.refusal(WS, STATION, "s1"), null);
+
+    // Shorter recovery-signed retirement fork overrides thief's `ws` branch, purges s1, stops task, and blocks new grants
+    rig.takeChain(WS, shortRetireFork);
+    assert.notEqual(rig.refusal(WS, STATION, "s1"), null, "existing s1 grant revoked by shorter recovery retire fork");
+    assert.ok(stopped.includes(`${STATION}/s1`), "running s1 task stopped on recovery retire fork");
+    assert.throws(() => rig.grant(WS, STATION, signGrant("rq-d1-after", "s2", d1)), /not on this rig's person's own lock/);
+    assert.throws(() => rig.grant(WS, STATION, signGrant("rq-d2-after", "s3", d2)), /not on this rig's person's own lock/);
+    // Re-bringing thief's longer `ws` branch is refused at odds
+    assert.throws(() => rig.takeChain(WS, thiefWsChain), /at odds/);
+  } finally {
+    await fibers.close();
+    await rig.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

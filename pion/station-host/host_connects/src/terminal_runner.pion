@@ -3,6 +3,7 @@ import "host_runtime"
 import "net"
 import "proc"
 import "station_common"
+import "host_upkeep"
 
 extern "C" fn hc_runner_start_win(argv : Ptr, argc : Int, cwd : Ptr, buf : Ptr, cap : Int, process : Ptr, pid : Ptr) -> Int
 extern "C" fn hc_runner_finish_win(process : Int64, keep : Int) -> Unit
@@ -16,6 +17,8 @@ extern "C" fn hc_mkdir_p(path : Ptr) -> Int
 extern "C" fn hc_wall_ms() -> Int64
 
 let term_max_tx_q_items : Int = 64
+// How long a new terminal's runner has to say it is ready before its view is refused (503).
+pub let TERM_RUNNER_READY_MS : Int = 10000
 
 enum RunnerTx {
   Write(String)
@@ -352,6 +355,7 @@ fn spawn_term_runner(
   cols : Int,
   rows : Int,
   pty_cmd : String,
+  still : () -> Bool,
 ) -> Result[(Int, Int, Int), String] {
   let runner_bin = match find_term_runner_binary(w) {
     Some(p) => p
@@ -372,7 +376,52 @@ fn spawn_term_runner(
     "STILLFAIL_LOCAL_ADMIN",
     "STILLFAIL_MB_READER",
   ]
-  let options = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd, env_unset: move internal_unset }
+  // (in the agents' cgroup scope where there is one, its marker beside the runner's files: host_upkeep agent_scope.pion;
+  // started again as before, once, where its scope's shell never ran)
+  let scoped = if data_dir == "" { None } else {
+    host_upkeep::agent_scoped(w, data_dir, runners_dir, id, argv, fn(name : String) -> Option[String] {
+      if internal_unset.contains(name) { None } else { env_get(w, name) }
+    })
+  }
+  let plain = proc::SpawnOptions::{ ..proc::spawn_options(), cwd: cwd, env_unset: internal_unset }
+  let (socket_path, runner_pid, pty_pgid) = match scoped {
+    None => read_term_runner_ready(w, argv, plain)?.0
+    Some(sc) => {
+      let env : Map[String, String] = Map::new()
+      for kv in sc.env_add { env.set(kv.0, kv.1) }
+      let in_scope = proc::SpawnOptions::{ ..plain, env_set: env }
+      let tried = read_term_runner_ready(w, sc.argv, in_scope)
+      let missing = host_upkeep::agent_scope_marker_missing(sc.marker)
+      host_upkeep::agent_scope_marker_drop(sc.marker)
+      // (started again only while its view still wants it: asked last, right before the spawn)
+      let again = missing && still()
+      match tried {
+        Ok(((sock, _, _), eof)) if sock == "" && eof && again => {
+          host_upkeep::agent_scope_fell_back(w, "terminal " + id, "runner closed before ready")
+          read_term_runner_ready(w, argv, plain)?.0
+        }
+        Err(e) if again => {
+          host_upkeep::agent_scope_fell_back(w, "terminal " + id, e)
+          read_term_runner_ready(w, argv, plain)?.0
+        }
+        Ok(r) => r.0
+        Err(e) => return Err(e)
+      }
+    }
+  }
+  if socket_path == "" {
+    return Err("stillfail-runner did not become ready")
+  }
+  match attach_term_runner(socket_path, runner_pid) {
+    Ok(fd) => Ok((fd, runner_pid, pty_pgid))
+    Err(e) => { kill_spawned_runner(runner_pid, pty_pgid); Err(e) }
+  }
+}
+
+// Spawns a terminal's runner and reads its ready line (its socket, its pid, its pty's group; "" where it gave none)
+// until TERM_RUNNER_READY_MS; whether its stdout ended first. The child is let go of either way: one not ready is
+// ended.
+fn read_term_runner_ready(w : World, argv : Array[String], options : proc::SpawnOptions) -> Result[((String, Int, Int), Bool), String] {
   let child = match proc::child_spawn(w, move argv, move options) {
     Ok(c) => c
     Err(e) => return Err("cannot spawn stillfail-runner: " + e)
@@ -381,7 +430,8 @@ fn spawn_term_runner(
   let mut socket_path = ""
   let mut runner_pid = 0
   let mut pty_pgid = 0
-  let deadline = clock_monotonic_us() + 10000000L
+  let mut eof = false
+  let deadline = clock_monotonic_us() + TERM_RUNNER_READY_MS.to_int64() * 1000L
   while clock_monotonic_us() < deadline && socket_path == "" {
     match proc::child_read_stdout_timeout(w, child, 8192, 100) {
       Ok(Data(bytes)) => {
@@ -404,7 +454,8 @@ fn spawn_term_runner(
         if buf.length() > 1048576 { break }
       }
       Ok(Timeout) => ()
-      Ok(Eof) | Err(_) => break
+      Ok(Eof) => { eof = true; break }
+      Err(_) => break
     }
   }
   if socket_path == "" {
@@ -412,13 +463,7 @@ fn spawn_term_runner(
   }
   let _ = proc::child_wait(w, child)
   proc::child_close(w, child)
-  if socket_path == "" {
-    return Err("stillfail-runner did not become ready")
-  }
-  match attach_term_runner(socket_path, runner_pid) {
-    Ok(fd) => Ok((fd, runner_pid, pty_pgid))
-    Err(e) => { kill_spawned_runner(runner_pid, pty_pgid); Err(e) }
-  }
+  Ok(((socket_path, runner_pid, pty_pgid), eof))
 }
 
 // Ceiling-round remaining pacing delay to `[0, 3]` ms so a 3 ms chunk interval
@@ -505,7 +550,7 @@ fn run_term_runner_io(
       tx_box.release(w)
       let ack : Channel[Unit] = Channel::new(1)
       if hc_pid_gone(runner_pid) == 1 {
-        if cmds.send(HubCmd::PtyEnded(own_str(id), Some(-1), None, ack)) { let _ = ack.recv() }
+        if cmds.send(HubCmd::PtyEnded(own_str(id), false, None, None, ack)) { let _ = ack.recv() }
       } else {
         if cmds.send(HubCmd::RunnerDetached(own_str(id), ack)) { let _ = ack.recv() }
       }
@@ -516,7 +561,7 @@ fn run_term_runner_io(
   let _ = reactor.add(w, sock_fd, 1, net::EV_READ)
   let _ = reactor.add(w, tx_box.fd, 2, net::EV_READ)
   let rlen_p = ptr_alloc(4L)
-  let mut line_buf = ""
+  let lines_in = RunnerLines::new()
   // Single ordered FIFO `tx_q` for all Hub -> runner commands (Write/Resize/Screen),
   // plus `out_q` of encoded wire records that return `pending_in` credit ONLY after
   // `hc_sock_write_nb` writes the full record to `sock_fd`.
@@ -682,14 +727,13 @@ fn run_term_runner_io(
             let n = ptr_read_i32(rlen_p, 0L)
             if !ptr_is_null(p) {
               if n > 0 {
-                line_buf = line_buf + bytes_from_ptr(p, n).to_string()
+                let (lines, dropped) = lines_in.take(bytes_from_ptr(p, n).to_string(), TERM_RUNNER_LINE_MAX)
                 ptr_free(p)
-                while true {
-                  let nl = line_buf.index_of("\n")
-                  if nl < 0 { break }
-                  let line = line_buf.slice(0, nl).trim()
-                  line_buf = line_buf.slice(nl + 1, line_buf.length())
-                  if line == "" { continue }
+                for _ in 0..<dropped {
+                  let _ = cmds.send(HubCmd::RunnerScreenErr(own_str(id), own_str("the runner's screen is too large to show")))
+                }
+                for line in lines {
+                  if saw_exit { break }
                   match base_codec::json_parse(line) {
                     Ok(v) => {
                       let op = station_common::json_str_field(v, "op").unwrap_or("")
@@ -737,10 +781,6 @@ fn run_term_runner_io(
                     Err(_) => ()
                   }
                 }
-                if line_buf.length() > 4194304 {
-                  eof = true
-                  break
-                }
               } else {
                 ptr_free(p)
                 eof = true
@@ -778,7 +818,7 @@ fn run_term_runner_io(
   let confirmed_exit = !detached && (saw_exit || pid_gone)
   let ack : Channel[Unit] = Channel::new(1)
   if confirmed_exit {
-    if cmds.send(HubCmd::PtyEnded(own_str(id), exit_code, exit_signal, ack)) { let _ = ack.recv() }
+    if cmds.send(HubCmd::PtyEnded(own_str(id), saw_exit, exit_code, exit_signal, ack)) { let _ = ack.recv() }
   } else {
     if cmds.send(HubCmd::RunnerDetached(own_str(id), ack)) { let _ = ack.recv() }
   }

@@ -6,8 +6,9 @@
 // gets one guess per try; a device that dialled someone else binds the key to that one, and it does not match.
 import { ristretto255, ristretto255_hasher } from "@noble/curves/ed25519.js";
 import { hmac } from "@noble/hashes/hmac.js";
-import { sha512 } from "@noble/hashes/sha2.js";
-import { utf8 } from "./util.ts";
+import { sha256, sha512 } from "@noble/hashes/sha2.js";
+import { canonical } from "./lock-form.ts";
+import { hex, isObject, utf8 } from "./util.ts";
 
 /// The protocol a trusted device takes a new one's connection on.
 export const PAIR_ALPN = utf8("stillfail/pair/1");
@@ -82,6 +83,95 @@ export function pakeKeys(p: Pake, theirs: Uint8Array, role: "new" | "trusted"): 
   const macNew = hmac(sha512, key, utf8("new"));
   const macTrusted = hmac(sha512, key, utf8("trusted"));
   return role === "new" ? { mine: macNew, theirs: macTrusted } : { mine: macTrusted, theirs: macNew };
+}
+
+// ── wire v2: the MACs bound to the transcript ──
+//
+// Both ends say `v: 2` (the trusted one on its `code`, the new one on its `pake` with a fresh 16-byte `nonce`); either
+// that does not is answered as v1 (`pakeKeys`). Under v2 the key is tagged `stillfail-pair/2`, the trusted device's
+// MAC binds both nonces, when its code is too old (`expiresAt`, ms) and the roots it says (`rootsCanon`), and the new
+// device's MAC binds those and what it says of itself (`joinCanon`): its id, kind, personal key, signer, label and box
+// certificates. Nothing said in the clear can be changed on the way, nor a confirmation taken from an earlier try.
+
+/// The protocol version a v2 end says.
+export const PAIR_WIRE_V2 = 2;
+
+/// A fresh nonce: 16 random bytes, as 32 lowercase hex digits.
+export function pairNonce(randomBytes: (into: Uint8Array) => void): string {
+  const b = new Uint8Array(16);
+  randomBytes(b);
+  return hex(b);
+}
+
+/// Whether `s` is a nonce as `pairNonce` makes it.
+export const isPairNonce = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{32}$/.test(s);
+
+/// The v2 key from the other's share; null when that share is no point (or the identity).
+export function pakeKeyV2(p: Pake, theirs: Uint8Array, role: "new" | "trusted"): Uint8Array | null {
+  let shared;
+  try {
+    shared = ristretto255.Point.fromBytes(theirs).multiply(p.secret);
+  } catch {
+    return null;
+  }
+  if (shared.equals(ristretto255.Point.ZERO)) return null;
+  const [ofNew, ofTrusted] = role === "new" ? [p.share, theirs] : [theirs, p.share];
+  return sha512(join(utf8("stillfail-pair/2 key\0"), p.session, ofNew, ofTrusted, shared.toBytes()));
+}
+
+/// The roots a trusted device says (`{sub: root}`), as both MACs bind them: `sub=root` sorted by `sub` (UTF-16 code
+/// units), joined by newlines; empty for none.
+export function rootsCanon(roots: Record<string, string> | null | undefined): string {
+  if (roots === null || roots === undefined) return "";
+  return Object.keys(roots).sort().map((s) => `${s}=${roots[s]}`).join("\n");
+}
+
+/// What a new device says of itself, as its v2 MAC binds it: canonical JSON (lock-form.ts `canonical`) of its id, its
+/// kind (`app` or `web`), its personal key, its signer (an app's alone), its label as sent (not cut) and the SHA-256 of
+/// the canonical JSON of its box certificates (an app's alone; empty where none or not canonical).
+export type JoinFields = { device: string; kind: string; personalKey: string; signKey: string; label: string; boxCerts: unknown };
+export function joinCanon(f: JoinFields): string {
+  const app = f.kind === "app";
+  let certs = "";
+  if (app && f.boxCerts !== null && typeof f.boxCerts === "object" && !Array.isArray(f.boxCerts)) {
+    try {
+      certs = hex(sha256(utf8(canonical(f.boxCerts))));
+    } catch {
+      certs = "";
+    }
+  }
+  return canonical({ boxCerts: certs, device: f.device, kind: app ? "app" : "web", label: f.label, personalKey: f.personalKey, signKey: app ? f.signKey : "" });
+}
+
+/// What a new device's `hello` and the `later` its confirmation carries say of it together (`later`'s word over the
+/// hello's), for `joinCanon`: the same on both ends, made of what went over the wire.
+export function joinFieldsOf(device: string, hello: unknown, later: unknown): JoinFields {
+  const o = (v: unknown): Record<string, unknown> => (v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
+  const s = (v: unknown): string | null => (typeof v === "string" ? v : null);
+  const h = o(hello), l = o(later);
+  const kind = h.kind === "app" ? "app" : "web";
+  const certs = isObject(l.boxCerts) ? l.boxCerts : h.boxCerts;
+  return {
+    device,
+    kind,
+    personalKey: s(o(l.personal).key) ?? s(o(h.personal).key) ?? "",
+    signKey: s(l.sign_key) ?? s(h.sign_key) ?? "",
+    label: s(l.label) ?? s(h.label) ?? "",
+    boxCerts: certs,
+  };
+}
+
+const v2Text = (tag: string, nonce: string, tNonce: string, expiresAt: number, roots: string) =>
+  `${tag}\0${nonce}\0${tNonce}\0${String(expiresAt)}\0${roots}`;
+
+/// The trusted device's v2 MAC.
+export function macTrustedV2(key: Uint8Array, nonce: string, tNonce: string, expiresAt: number, roots: string): Uint8Array {
+  return hmac(sha512, key, utf8(v2Text("trusted-v2", nonce, tNonce, expiresAt, roots)));
+}
+
+/// The new device's v2 MAC.
+export function macNewV2(key: Uint8Array, nonce: string, tNonce: string, expiresAt: number, roots: string, join: string): Uint8Array {
+  return hmac(sha512, key, utf8(`${v2Text("new-v2", nonce, tNonce, expiresAt, roots)}\0${join}`));
 }
 
 /// Whether two MACs are the same, in time that does not tell where they differ.

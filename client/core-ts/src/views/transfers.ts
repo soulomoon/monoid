@@ -23,6 +23,7 @@ import type { Owner } from "../core/routing.ts";
 import { CoreError } from "../error.ts";
 import { bytes } from "../format.ts";
 import { t } from "../i18n.ts";
+import { codeWords } from "../notice-code.ts";
 import type { Topic } from "../protocol.ts";
 import { StationAddr } from "../station/addr.ts";
 import type { Link } from "../station/link.ts";
@@ -43,11 +44,24 @@ const KEY = "driveTransfers";
 // have missed a change (no read answered on this link yet, or its stream opened anew since, `marks` counting those),
 // so a page shown reads it; else the stream told every change since the last read and showing it reads nothing.
 type Reads = { next: number; applied: number; pending: Set<Map<string, J>>; stale: boolean; marks: number };
+type TransferIndex = { transfers: J[]; byId: Map<string, number> };
 const reads = new WeakMap<Link, Reads>();
+const indexes = new WeakMap<Link, TransferIndex>();
 const readsOf = (link: Link): Reads => {
   let order = reads.get(link);
   if (!order) reads.set(link, (order = { next: 0, applied: 0, pending: new Set(), stale: true, marks: 0 }));
   return order;
+};
+const indexOf = (link: Link, transfers: J[]): Map<string, number> => {
+  const cur = indexes.get(link);
+  if (cur !== undefined && cur.transfers === transfers) return cur.byId;
+  const byId = new Map<string, number>();
+  for (let i = 0; i < transfers.length; i++) {
+    const id = str(get(transfers[i], "id"));
+    if (id !== null && !byId.has(id)) byId.set(id, i);
+  }
+  indexes.set(link, { transfers, byId });
+  return byId;
 };
 const heldAt = (inner: Inner, address: string) => inner.stations.link(address)?.memory.get(KEY) as Held | undefined;
 const hold = (inner: Inner, address: string, held: Held) => inner.stations.link(address)?.memory.set(KEY, held);
@@ -73,8 +87,20 @@ function put(inner: Inner, address: string, transfer: unknown, told = false): vo
   // A call's earlier result can arrive after a newer event or GET. Only the stream's updates overlay a read.
   if (told) for (const changes of reads.get(link)?.pending ?? []) changes.set(id, transfer);
   const held = heldAt(inner, address) ?? { supported: true, transfers: [] };
-  const at = held.transfers.findIndex((x) => x.id === id);
-  const transfers = at >= 0 ? held.transfers.map((x, i) => (i === at ? transfer : x)) : [transfer, ...held.transfers];
+  const byId = indexOf(link, held.transfers);
+  const at = byId.get(id);
+  let transfers: J[];
+  if (at !== undefined) {
+    transfers = held.transfers.slice();
+    transfers[at] = transfer;
+    indexes.set(link, { transfers, byId });
+  } else {
+    transfers = [transfer, ...held.transfers];
+    const nextById = new Map<string, number>();
+    nextById.set(id, 0);
+    for (const [k, v] of byId) nextById.set(k, v + 1);
+    indexes.set(link, { transfers, byId: nextById });
+  }
   hold(inner, address, { supported: true, transfers });
   invalidate(inner, ofAddress(address));
 }
@@ -108,9 +134,12 @@ function read(inner: Inner, address: string): Effect.Effect<void, CoreError> {
           else added.push(transfer);
         }
         // As with put, new rows go first; updating a row does not change its place.
-        hold(inner, address, { supported: true, transfers: [...added.reverse(), ...transfers.values()] });
+        const next = [...added.reverse(), ...transfers.values()];
+        indexes.delete(link);
+        hold(inner, address, { supported: true, transfers: next });
       } else {
         if (changes.size > 0) return; // A transfer told meanwhile proves this station supports them.
+        indexes.delete(link);
         hold(inner, address, { supported: false, transfers: [] });
       }
       invalidate(inner, ofAddress(address));
@@ -143,7 +172,7 @@ export function shown(x: J, address: string, names: Map<string, string>): J {
     : state === "copying" ? t("core-logic.transfer.copying", { copied: bytes(copied), total: bytes(total) })
     : state === "done" ? t(x.move === true ? "core-logic.transfer.moved" : "core-logic.transfer.done", { total: bytes(total) })
     : state === "cancelled" ? t("core-logic.transfer.cancelled")
-    : t("core-logic.transfer.failed", { error: str(x.error) ?? "" });
+    : t("core-logic.transfer.failed", { error: codeWords(x.errorCode) ?? str(x.error) ?? "" });
   const first = fileNames[0] ?? "";
   return {
     id: String(x.id),

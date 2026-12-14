@@ -150,3 +150,56 @@ test("the station's said builder finds what it is asked, the pool giving the per
     f.close();
   }
 });
+
+test("the said builder replaces an abandoned notice scan and rejects a stale page", async () => {
+  assert.notEqual(binary, null);
+  const f = old([2]);
+  const [thread] = f.threads, db = f.store.db;
+  const builder = new MbProcess(binary!, ["--builder", "said", "--db", f.path]);
+  const ask = asker(builder, () => true);
+  const state = () => db.prepare("SELECT head_n,n,other_n,token FROM sidebar_said WHERE thread=?").get(thread);
+  const step = async () => {
+    const result = await ask({ thread });
+    assert.equal(result.error, undefined);
+    return result.done;
+  };
+  try {
+    const notice = '{"key":"station.notice.compacted"}';
+    const put = db.prepare("INSERT INTO entries(thread,n,kind,author_kind,author,text,notice,at) VALUES (?,?,'message','station','station','compact',?,?)");
+    for (let n = 3; n <= 140; n++) put.run(thread, n, notice, n);
+    db.prepare("INSERT INTO sidebar_said(thread,head_n,token) VALUES(?,140,'abandoned')").run(thread);
+    assert.equal(await step(), false);
+    assert.ok(state()?.token && state()?.token !== "abandoned");
+    // The builder can take a page without a write permit. A change inside that page must invalidate its token.
+    assert.equal(await step(), false);
+    db.prepare("UPDATE entries SET text='⚠️ failed' WHERE thread=? AND n=90").run(thread);
+    assert.equal(state(), undefined);
+    assert.equal(await step(), false);
+    assert.equal(state(), undefined);
+    const finish = async () => {
+      for (let i = 0; i < 8; i++) if (await step()) return;
+      assert.fail("the notice scan did not converge");
+    };
+    await finish();
+    assert.deepEqual({ ...state() }, { head_n: 140, n: 90, other_n: 90, token: null });
+    db.prepare("UPDATE entries SET text='compact' WHERE thread=? AND n=90").run(thread);
+    await finish();
+    assert.deepEqual({ ...state() }, { head_n: 140, n: 2, other_n: 1, token: null });
+    put.run(thread, 141, null, 141);
+    assert.equal(state()?.n, 141);
+    db.prepare("UPDATE entries SET notice=? WHERE thread=? AND n=141").run(notice, thread);
+    assert.equal(state(), undefined, "a notice attached after the insert changes eligibility");
+    await finish();
+    assert.deepEqual({ ...state() }, { head_n: 141, n: 2, other_n: 1, token: null });
+    const person = db.prepare("INSERT INTO entries(thread,n,kind,author_kind,author,text,at) VALUES (?,?,'message','person',?,'hi',?)");
+    person.run(thread, 142, "me", 142);
+    assert.deepEqual({ ...state() }, { head_n: 142, n: 142, other_n: 1, token: null });
+    person.run(thread, 143, "peer", 143);
+    assert.deepEqual({ ...state() }, { head_n: 143, n: 143, other_n: 142, token: null });
+    db.prepare("DELETE FROM entries WHERE thread=? AND n=2").run(thread);
+    assert.equal(state(), undefined);
+  } finally {
+    await builder.terminate();
+    f.close();
+  }
+});

@@ -4,15 +4,17 @@
 // what they do shown through the topic, a refusal in its words.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Effect, Queue } from "effect";
 import type { HttpRequest } from "../src/host.ts";
+import { BRIEF_MAX_MS } from "../src/station/link.ts";
 import { HostWire, type RequestHead, type StationWire } from "../src/station/wire.ts";
 import type { StationAddr } from "../src/station/addr.ts";
-import type { FakeHost } from "../src/testing.ts";
+import { flush, jsonResponse, type FakeHost } from "../src/testing.ts";
 import { apply as applyOps } from "../src/delta.ts";
 import { Core } from "../src/core.ts";
 import { moveWhy } from "../src/move.ts";
 import { call, subscribe } from "./helpers.ts";
-import { chatsOf as chatAnswers, overview, started, stationReplies, status } from "./station-fixture.ts";
+import { chatsOf as chatAnswers, overview, started, stationLater, stationReplies, status } from "./station-fixture.ts";
 import { CoreError } from "../src/error.ts";
 
 // deno-lint-ignore no-explicit-any
@@ -464,7 +466,7 @@ test("overview.move.failed drives live chat, chats, and chatRow updates; chat.di
     const inner = new HostWire(host);
     return { request: (station: StationAddr, head: RequestHead, body: Uint8Array) => inner.request(station, { ...head, headers: [...head.headers, [AT, station.station]] }, body) } as StationWire;
   };
-  const chatData = chatAnswers([{ thread: 1, session: "k1", title: "测试迁移失败" }]);
+  const chatData = chatAnswers([{ thread: 1, session: "k1", agents: [{ key: "k1" }, { key: "alias" }], title: "测试迁移失败" }]);
   const s = await started(
     {
       ...chatData,
@@ -485,6 +487,7 @@ test("overview.move.failed drives live chat, chats, and chatRow updates; chat.di
       stationReplies(x.host, (req: HttpRequest) => {
         const station = req.headers.find(([k]) => k === AT)?.[1] ?? "st";
         const path = req.url.replace("https://stillfail.test/admin/api", "");
+        if (path === "/move" && req.method === "POST") return status(202, { started: true });
         if (path === "/overview") return { ...overview, move: station === "st" ? moveOverview : { offered: true, chats: [] } };
         return undefined;
       });
@@ -493,9 +496,13 @@ test("overview.move.failed drives live chat, chats, and chatRow updates; chat.di
   const ui = s.core.connect();
   const values = new Map<number, J>();
   const done = new Map<number, J>();
+  const frames: number[] = [];
+  let atSuccess: J[] = [];
   const take = () => {
     for (const [, m] of s.host.takeEmitted()) {
       const msg = m as Record<string, unknown>;
+      frames.push(msg.id as number);
+      if (msg.id === 101 && "ok" in msg) atSuccess = [rowIn(values.get(1))?.moving, values.get(2)?.moving, values.get(3)?.moving];
       if ("value" in msg) values.set(msg.id as number, msg.value);
       else if ("delta" in msg) values.set(msg.id as number, applyOps(values.get(msg.id as number), msg.delta as never));
       else if ("ok" in msg || "error" in msg) done.set(msg.id as number, msg);
@@ -510,6 +517,67 @@ test("overview.move.failed drives live chat, chats, and chatRow updates; chat.di
   assert.equal(values.get(2)?.moveFailed, undefined);
   assert.equal(rowIn(values.get(1))?.moveFailed, undefined);
   assert.equal(values.get(3)?.moveFailed, undefined);
+
+  let id = 100;
+  const ask = async (name: string, params: J) => {
+    call(s.core, ui, ++id, name, { station: S, ...params });
+    await s.host.time.passUntil(2000, () => (take(), done.has(id)));
+    assert.ok(done.has(id), name);
+    return done.get(id);
+  };
+  // Start on the second session with all three subscriptions open. Hold back the confirming read.
+  const held: (() => void)[] = [];
+  stationLater(s.host, (req) => {
+    if (!req.url.endsWith("/admin/api/overview") || !req.headers.some(([k, v]) => k === AT && v === "st")) return;
+    return new Promise((resolve) => held.push(() => resolve(jsonResponse(200, { ...overview, move: { offered: true } }))));
+  });
+  const start = { station: S, module: "chats", item: "alias", to: "st2" };
+  frames.length = 0;
+  call(s.core, ui, ++id, "move.start", start);
+  await flush();
+  take();
+  assert.ok("ok" in done.get(id));
+  for (const sub of [1, 2, 3]) {
+    assert.ok(frames.indexOf(sub) >= 0 && frames.lastIndexOf(sub) < frames.indexOf(id), `subscription ${sub} before success: ${frames}`);
+  }
+  assert.equal(held.length, 1);
+  assert.ok(atSuccess[1]?.detail);
+  assert.deepEqual(atSuccess, [atSuccess[1], atSuccess[1], atSuccess[1]]);
+  assert.ok(values.get(2)?.moving?.detail);
+  assert.deepEqual(values.get(3)?.moving, values.get(2).moving);
+  assert.deepEqual(rowIn(values.get(1))?.moving, values.get(2).moving);
+  for (const [name, params] of [
+    ["chat.send", { thread: 1, text: "late" }],
+    ["session.stop", { key: "k1" }],
+    ["session.settings", { key: "k1", model: "changed" }],
+    ["session.stop", { key: "alias" }],
+    ["pick.save", { of: "session:k1" }],
+    ["pick.repick", { of: "session:alias" }],
+    ["pick.borrow", { of: "session:k1" }],
+  ] as const) assert.equal((await ask(name, params)).error?.code, "chat_moving", name);
+  for (const [name, of] of [["pick.save", "new"], ["pick.repick", "session:other"], ["pick.like", "session:k1"], ["pick.forget", "session:k1"]] as const) {
+    assert.notEqual((await ask(name, { of })).error?.code, "chat_moving", name);
+  }
+  stationLater(s.host, () => undefined);
+  held[0]!();
+  await s.host.time.pass(300);
+  take();
+  for (const view of [values.get(2), values.get(3), rowIn(values.get(1))]) assert.equal(view.moving, undefined);
+  assert.equal(s.core.inner.views.local.anyMoveAsked(S), false);
+
+  const local = s.core.inner.views.local;
+  assert.equal(s.core.inner.data.of(S)?.listedThreadForSession(S, "alias"), 1);
+  local.askMove(S, ["k1", "alias"], "st2", 100);
+  local.askMove(S, ["other"], "st2", 0);
+  local.overviewHeard(S, { failed: [{ sessions: ["k1"], at: 100 }] });
+  assert.ok(local.moveAsked(S, ["alias"]));
+  local.overviewHeard(S, { failed: [{ sessions: ["k1"], at: 101 }] });
+  assert.equal(local.moveAsked(S, ["alias"]), null);
+  assert.ok(local.moveAsked(S, ["other"]));
+  local.askMove(S, ["k1", "alias"], "st2", 101);
+  local.letGoMoveAsked(S, "alias");
+  assert.equal(local.moveAsked(S, ["k1"]), null);
+  local.letGoMoveAsked(S, "other");
 
   // Push overview update with move.failed -> both chat and chats/chatRow recompute automatically.
   moveOverview = {
@@ -559,6 +627,130 @@ test("overview.move.failed drives live chat, chats, and chatRow updates; chat.di
   assert.ok(values.get(2)?.moving != null, "chat shows moving");
   assert.equal(values.get(2)?.moveFailed, undefined, "chat suppresses moveFailed while moving");
   assert.equal(rowIn(values.get(1))?.moveFailed, undefined, "chats suppresses moveFailed while moving");
+  const progress = { done: 12, total: 40, unit: "files" };
+  const moving = { sessions: ["alias", "k1"], to: "st2", held: false, stage: "put", progress };
+  const push = async (chats: J[]) => {
+    moveOverview = { offered: true, chats };
+    s.pushOn([AT, "st"], "overview", { ...overview, move: moveOverview });
+    await s.host.time.pass(500);
+    take();
+  };
+  await push([moving]);
+  const { progress: shown, ...brief } = values.get(2).moving;
+  assert.deepEqual(shown, { ...progress, text: "12 / 40 个文件" });
+  assert.equal(brief.detail, "正在同步工作区文件");
+  assert.deepEqual(rowIn(values.get(1)).moving, brief);
+  assert.deepEqual(values.get(3).moving, brief);
+  for (const [name, params] of [
+    ["chat.send", { thread: 1, text: "late" }],
+    ["chat.archive", { session: "k1", archived: true }],
+    ["chat.classify", { thread: 1, project: "p" }],
+    ["proposal.resolve", { thread: 1, entryN: 1, action: "accept" }],
+    ["session.settings", { key: "alias", model: "changed" }],
+    ["session.stop", { key: "k1" }],
+    ["decision.reply", { thread: 1, seq: 1, text: "late" }],
+    ["chat.discard", { thread: 1, id: "sent" }],
+    ["move.start", { module: "chats", item: "k1", to: "st2" }],
+    ["copies.handoff", { station: "ws/st2", origin: "st", thread: 1 }],
+  ] as const) {
+    const answer = await ask(name, params);
+    assert.equal(answer.error?.code, "chat_moving", name + JSON.stringify(answer));
+  }
+  assert.notEqual((await ask("copies.handoff", { origin: "st2", thread: 1, key: "k1" })).error?.code, "chat_moving");
+  assert.notEqual((await ask("session.settings", { key: "other", model: "x" })).error?.code, "chat_moving");
+  assert.notEqual((await ask("chat.read", { thread: 1, seq: 1 })).error?.code, "chat_moving");
+  assert.ok("ok" in await ask("draft.put", { chat: "k1", text: "unfinished", quotes: [], files: [] }));
+  assert.ok("ok" in await ask("composer.text", { key: "ws/st:k1", text: "unfinished" }));
+  await push([{ ...moving, progress: { ...progress, done: 24 } }]);
+  assert.equal(values.get(2).moving.progress.done, 24);
+  const reads: ((value: J, code?: number) => void)[] = [];
+  const tags: (string | undefined)[] = [];
+  stationLater(s.host, (req) => {
+    if (!req.url.endsWith("/admin/api/overview") || !req.headers.some(([k, v]) => k === AT && v === "st")) return;
+    tags.push(req.headers.find(([k]) => k === "if-none-match")?.[1]);
+    return new Promise((resolve) => reads.push((value, code = 200) => {
+      const reply = jsonResponse(code, value);
+      reply.headers.push(["etag", '"moving"']);
+      resolve(reply);
+    }));
+  });
+  const checking = () => {
+    for (const row of [values.get(2), rowIn(values.get(1)), values.get(3)]) {
+      assert.equal(row.moving.detail, "正在确认迁移状态");
+      assert.equal(row.moving.progress, undefined);
+    }
+  };
+  s.gate.marks = true;
+  const reconnect = async () => {
+    const current = s.streams.findLast((x) => !x.closed && x.headers?.some(([k, v]) => k === AT && v === "st"))!;
+    Queue.offerUnsafe(current.queue, null);
+    const link = s.core.inner.stations.link(S)!;
+    const before = link.stream;
+    assert.ok(await s.host.time.passUntil(BRIEF_MAX_MS, () => link.stream !== before && link.state.state === "online", 50));
+    await s.host.time.pass(100);
+    take();
+    checking();
+  };
+  const stream = s.streams.findLast((x) => !x.closed && x.headers?.some(([k, v]) => k === AT && v === "st"))!;
+  Queue.offerUnsafe(stream.queue, null);
+  await s.host.time.pass(200);
+  take();
+  for (const row of [values.get(2), rowIn(values.get(1)), values.get(3)]) {
+    assert.equal(row.moving.detail, "连不上原 station，正在确认迁移状态");
+    assert.equal(row.moving.progress, undefined);
+  }
+  assert.equal((await ask("chat.send", { thread: 1, text: "late" })).error?.code, "chat_moving");
+  await s.host.time.pass(3000, 50);
+  take();
+  checking();
+  assert.equal(reads.length, 1);
+  assert.equal((await ask("chat.send", { thread: 1, text: "late" })).error?.code, "chat_moving");
+  await reconnect();
+  assert.equal(reads.length, 1, "the next snapshot waits behind the previous read");
+  reads[0]!({ ...overview, move: { chats: [] } });
+  await s.host.time.pass(100);
+  take();
+  checking();
+  assert.equal((await ask("chat.send", { thread: 1, text: "late" })).error?.code, "chat_moving");
+  assert.equal(reads.length, 2);
+  reads[1]!({ ...overview, move: moveOverview });
+  await s.host.time.pass(100);
+  take();
+  assert.equal(values.get(2).moving.progress.done, 24);
+  s.gate.resumes = true;
+  s.gate.replayEnd = true;
+  await reconnect();
+  assert.equal(tags[2], '"moving"');
+  assert.match(s.streams.findLast((x) => !x.closed && x.headers?.some(([k, v]) => k === AT && v === "st"))!.path, /since=/);
+  s.pushOn([AT, "st"], "replay-end", {});
+  await s.host.time.pass(100);
+  take();
+  checking();
+  reads[2]!(null, 304);
+  await s.host.time.pass(100);
+  take();
+  assert.equal(values.get(2).moving.progress.done, 24);
+  await reconnect();
+  s.pushOn([AT, "st"], "overview-patch", { set: { running: 1 } });
+  await s.host.time.pass(100);
+  take();
+  checking();
+  await push([{ ...moving, progress: { ...progress, done: 33 } }]);
+  assert.equal(values.get(2).moving.progress.done, 33);
+  reads[3]!({ ...overview, move: { chats: [] } });
+  await s.host.time.pass(100);
+  take();
+  assert.equal(values.get(2).moving.progress.done, 33);
+  assert.equal(rowIn(values.get(1)).moving.detail, brief.detail);
+  assert.equal(values.get(3).moving.detail, brief.detail);
+  await push([{ ...moving, stopping: true }]);
+  for (const row of [values.get(2), rowIn(values.get(1)), values.get(3)]) {
+    assert.equal(row.moving.detail, "正在停止迁移");
+    assert.equal(row.moving.progress, undefined);
+  }
+  await push([]);
+  for (const row of [values.get(2), rowIn(values.get(1)), values.get(3)]) assert.equal(row.moving, undefined);
+  assert.notEqual((await ask("session.settings", { key: "alias", model: "x" })).error?.code, "chat_moving");
   s.core.close();
 });
 
@@ -701,7 +893,7 @@ test("stationMove targetsOnly returns local targets immediately without GET /mov
           return { ws: "ws", to: "", modules: [], moving: null, stopped: [], last: null };
         }
         if (path === "/chats") return station === "st" ? chatData["GET /chats"] : [];
-        if (path === "/threads") return station === "st" ? chatData["GET /threads"] : [];
+        if (path === "/threads?archived=0") return station === "st" ? chatData["GET /threads"] : [];
         if (path === "/sessions") return station === "st" ? chatData["GET /sessions"] : [];
         return undefined;
       });
@@ -736,5 +928,210 @@ test("stationMove targetsOnly returns local targets immediately without GET /mov
   take();
   assert.equal(values.get(2)?.station, S2, "chatRow follows moved chat to destination station");
   assert.equal(values.get(2)?.stationName, "Cedar");
+
+  // Keep the original subscription. The next move is already listed when its delayed reply arrives.
+  const accepted: (() => void)[] = [];
+  stationLater(s.host, (req) => {
+    if (req.method !== "POST" || !req.url.endsWith("/admin/api/move")) return;
+    return new Promise((resolve) => accepted.push(() => resolve(jsonResponse(202, { started: true }))));
+  });
+  call(s.core, ui, 10, "move.start", { station: S2, module: "chats", item: "k1", to: "st" });
+  await flush();
+  assert.equal(accepted.length, 1);
+  const data = s.core.inner.data;
+  const local = s.core.inner.views.local;
+  const move = { offered: true, chats: [{ sessions: ["k1"], to: "st", held: false, stage: "put" }] };
+  data.set({ topic: "overview", station: S2 }, { ...overview, move });
+  accepted[0]!();
+  await flush();
+  let sawReply = false;
+  for (const [, m] of s.host.takeEmitted()) {
+    if (m.id === 2 && "value" in m) values.set(2, m.value);
+    if (m.id === 2 && "delta" in m) values.set(2, applyOps(values.get(2), m.delta as never));
+    if (m.id === 10 && "ok" in m) {
+      assert.ok(values.get(2)?.moving?.detail, "the row opened at the original station has the new move");
+      sawReply = true;
+    }
+  }
+  assert.ok(sawReply);
+  assert.equal(local.anyMoveAsked(S2), false, "the overview owns this move");
+
+  // A handover that already finished must not flash a new local move with the late reply.
+  data.set({ topic: "overview", station: S2 }, { ...overview, move: { offered: true, chats: [] } });
+  await s.host.settle();
+  take();
+  assert.equal(values.get(2)?.moving, undefined);
+  call(s.core, ui, 11, "move.start", { station: S2, module: "chats", item: "k1", to: "st" });
+  await flush();
+  assert.equal(accepted.length, 2);
+  data.putMoved(S, "k1", null);
+  data.set({ topic: "chatRows", station: S }, movedRows);
+  data.putMoved(S2, "k1", { station: S, there: 1, thread: 1, at: 2000 });
+  const seq = local.moveSequence();
+  accepted[1]!();
+  await flush();
+  assert.equal(local.moveSequence(), seq);
+  assert.ok(s.host.takeEmitted().some(([, m]) => m.id === 11 && "ok" in m));
   s.core.close();
+});
+
+test("a handover while disconnected leaves no confirmation on the next move from the same station", async () => {
+  const r = await rig((_station, key) => key === "POST /move" ? status(202, { started: true }) : undefined);
+  const { stations, views } = r.core.inner;
+  const link = stations.link(S)!;
+  const held: (() => void)[] = [];
+  stationLater(r.host, (req) => {
+    if (req.url.endsWith("/admin/api/overview") && req.headers.some(([k, v]) => k === AT && v === "st")) {
+      return new Promise((resolve) => held.push(() => resolve(jsonResponse(200, { ...overview, move: { chats: [] } }))));
+    }
+  });
+  const start = { station: S, to: "st2", module: "chats" };
+  await r.show(1, { topic: "chatRow", session: "k1" });
+  assert.ok("ok" in await r.ask("move.start", { ...start, item: "previous" }));
+  assert.equal(held.length, 1);
+  const stream = r.streams.findLast((x) => !x.closed && x.headers?.some(([k, v]) => k === AT && v === "st"))!;
+  r.gate.resumes = true;
+  Queue.offerUnsafe(stream.queue, new TextEncoder().encode("id: abcdef.1\n\n"));
+  await flush();
+  Queue.offerUnsafe(stream.queue, null);
+  await r.host.time.pass(100);
+  assert.equal(views.local.checkingMoves(S), true);
+  const lower = link.moveReadAfter;
+  const before = link.stream;
+  stations.onEvent(S, "chat-moved", JSON.stringify({ session: "previous", station: "st2", at: 1000 }));
+  assert.equal(views.anyMoving(S), false);
+  assert.ok(await r.host.time.passUntil(BRIEF_MAX_MS, () => link.stream !== before && link.state.state === "online"));
+  assert.equal(views.local.checkingMoves(S), false);
+  assert.equal(link.moveReadAfter, lower);
+  assert.equal(held.length, 1, "no overview added for a settled move on resume");
+  assert.ok("ok" in await r.ask("move.start", { ...start, item: "k1" }));
+  assert.equal(r.view(1).moving.detail, "迁移已受理，等待开始");
+  held[0]!();
+  await r.host.time.pass(100);
+  assert.equal(r.view(1).moving.detail, "迁移已受理，等待开始");
+  held[1]!();
+  await r.host.time.pass(100);
+  assert.equal(r.view(1).moving, undefined);
+  r.core.close();
+});
+
+test("a chat move waits for a successful overview read begun after acceptance", async () => {
+  const r = await rig((_station, key) => key === "POST /move" ? status(202, { started: true }) : undefined);
+  const inner = r.core.inner;
+  const waits: ((status: number) => void)[] = [];
+  const tags: (string | undefined)[] = [];
+  stationLater(r.host, (req) => {
+    if (!req.url.endsWith("/admin/api/overview") || !req.headers.some(([k, v]) => k === AT && v === "st")) return;
+    tags.push(req.headers.find(([k]) => k === "if-none-match")?.[1]);
+    return new Promise((resolve) => waits.push((code) => {
+      const answer = jsonResponse(code, code === 200 ? { ...overview, move: { offered: true } } : { error: "no" });
+      answer.headers.push(["etag", '"held"']);
+      resolve(answer);
+    }));
+  });
+  const read = () => inner.runner.fork(Effect.ignore(inner.stations.overviewNow(S)));
+  read();
+  await r.host.settle();
+  assert.equal(waits.length, 1);
+  const start = { station: S, to: "st2", module: "chats", item: "k1" };
+  assert.ok("ok" in await r.ask("move.start", start));
+  assert.equal(waits.length, 2);
+  const blocked = async () => assert.equal((await r.ask("session.stop", { station: S, key: "k1" })).error?.code, "chat_moving");
+  await blocked();
+  waits[0]!(200);
+  await r.host.settle();
+  await blocked();
+  waits[1]!(403);
+  await r.host.settle();
+  await blocked();
+  read();
+  await r.host.settle();
+  waits[2]!(200);
+  await r.host.settle();
+  assert.equal(inner.views.local.anyMoveAsked(S), false, "a station with only offered cannot keep the chat locked");
+  assert.ok("ok" in await r.ask("move.start", start));
+  assert.equal(tags[3], '"held"');
+  waits[3]!(304);
+  await r.host.settle();
+  assert.equal(inner.views.local.anyMoveAsked(S), false, "a valid 304 confirms the held overview");
+
+  assert.ok("ok" in await r.ask("move.start", start));
+  assert.equal(tags[4], '"held"');
+  r.pushOn([AT, "st"], "overview", { ...overview, move: { offered: true }, running: 1 });
+  await r.host.time.pass(100);
+  waits[4]!(304);
+  await r.host.time.pass(100);
+  await blocked();
+  assert.equal(waits.length, 6);
+  assert.equal(tags[5], undefined, "a concurrent change requires an unconditional read");
+  waits[5]!(200);
+  await r.host.settle();
+  assert.equal(inner.views.local.anyMoveAsked(S), false);
+  r.core.close();
+});
+
+test("job.stop follows the chat that started a task, including a chat on a different station", async () => {
+  const r = await rig(() => undefined);
+  const { data, views } = r.core.inner;
+  const runner = "ws/st2";
+  const db = data.of(S)!;
+  db.setJobs(S, [
+    { id: "same", session: "k1" },
+    { id: "away", session: "k1", chat: { id: "k1", station: runner } },
+    { id: "free" },
+  ], null);
+  db.setJobs(runner, [
+    { id: "same", session: "k1" },
+    { id: "back", session: "remote:ws:st:k1" },
+    { id: "split", chat: { id: "k1", station: S } },
+  ], null);
+  views.local.askMove(S, ["k1"], "st3", 0);
+  const refused = async (station: string, id: string) => (await r.ask("job.stop", { station, id })).error?.code === "chat_moving";
+  assert.equal(await refused(S, "same"), true);
+  assert.equal(await refused(runner, "back"), true);
+  assert.equal(await refused(runner, "split"), true);
+  assert.equal(await refused(runner, "same"), false);
+  for (const id of ["away", "free", "unknown"]) assert.equal(await refused(S, id), false, id);
+  assert.deepEqual(data.job(runner, "split"), { id: "split" }, "reading the owner leaves the job as held");
+  r.core.close();
+});
+
+test("local move acceptances end with their account or workspace ownership, including late replies", async () => {
+  const r = await rig(() => undefined);
+  const { data, views, workspaces, cloudSync } = r.core.inner;
+  const sub = workspaces.owner("ws")!;
+  const local = views.local;
+  await Effect.runPromise(data.accounts([sub, "second"]));
+  workspaces.setOwners(new Map([["ws", "second"], ["other", "second"]]));
+  local.askMove(S, ["old"], "st2", 0);
+  local.checkMoves(S);
+  local.askMove("other/st", ["k1"], "st2", 0);
+  assert.ok(local.anyMoveAsked(S));
+  cloudSync.recomputeOwners();
+  assert.equal(workspaces.owner("ws"), sub);
+  assert.equal(local.anyMoveAsked(S), false, "owner changed without signing out");
+  assert.equal(local.checkingMoves(S), false);
+  workspaces.setOwners(new Map([["ws", sub], ["other", "second"]]));
+  local.askMove("other/st", ["k1"], "st2", 0);
+  local.askMove(S, ["k1"], "st2", 0);
+  local.checkMoves(S);
+  const held: (() => void)[] = [];
+  stationLater(r.host, (req) => {
+    if (req.method === "POST" && req.url.endsWith("/admin/api/move")) {
+      return new Promise((resolve) => held.push(() => resolve(jsonResponse(202, { started: true }))));
+    }
+  });
+  call(r.core, r.ui, 99, "move.start", { station: S, to: "st2", module: "chats", item: "late" });
+  await r.host.settle();
+  assert.equal(held.length, 1);
+  await Effect.runPromise(data.accounts(["second"]));
+  assert.equal(local.anyMoveAsked(S), false);
+  assert.equal(local.checkingMoves(S), false);
+  assert.ok(local.anyMoveAsked("other/st"), "another account still owns its move");
+  workspaces.setOwners(new Map([["ws", "second"], ["other", "second"]]));
+  const seq = local.moveSequence();
+  held[0]!();
+  await r.host.time.pass(100);
+  assert.equal(local.moveSequence(), seq, "late acceptance did not touch the new owner's chat");
+  r.core.close();
 });

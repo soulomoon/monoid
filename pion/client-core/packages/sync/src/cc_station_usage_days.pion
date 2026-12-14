@@ -1,0 +1,148 @@
+// The daily representation shares the usage request, link, pending event and read slots with the legacy path.
+// 1:1 with client/core-ts/src/station/sync.ts.
+
+import "base_codec"
+import "present"
+import "store"
+
+fn StationUsageSyncSlot::yield_block(self : StationUsageSyncSlot) -> Unit {
+  match self.block_read {
+    Some(h) => {
+      self.block_read = None
+      self.inflight_req_id = 0L
+      h.cancel()
+    }
+    None => ()
+  }
+}
+
+fn ClientCore::daily_asked(self : ClientCore, st : String) -> Bool {
+  match self.station_events(st) { Some(ev) => ev.usage_days_supported == Some(true); None => false }
+}
+
+// Before its stream first opened it is not known whether the station reads usage by day: a whole read then would put
+// the days kept here away. See client/core-ts/src/station/sync.ts `#usage`.
+fn ClientCore::daily_unsaid(self : ClientCore, st : String) -> Bool {
+  match self.station_events(st) {
+    Some(ev) if ev.usage_days_supported.is_none() => match self.daily_control(st) {
+      Some(base_codec::Json::Obj(_)) => true
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn ClientCore::pump_usage_blocks(self : ClientCore) -> Unit {
+  if !self.live || self.station_usage.places.waiting.length() > 0 || self.workload_places.waiting.length() > 0 ||
+  self.workload_places.out_count() > 0 || self.station_workloads_deferred.length() > 0 { return }
+  for st in self.station_usage.slots.keys() {
+    let slot = match self.station_usage.slots.get(st) { Some(x) => x; None => continue }
+    if slot.blocks && slot.current && slot.inflight_req_id == 0L && self.usage_in_use_for_station(st) && self.daily_asked(st) {
+      self.fetch_station_usage(st)
+    }
+  }
+}
+
+fn ClientCore::daily_failure(self : ClientCore, ask : UsagePartAsk, status : Option[(Int, base_codec::Json)] = None) -> Unit {
+  self.handle_station_usage_failure(ask.st, ask.req_id, ask.epoch, ask.gen, ask.link_id, status)
+}
+
+fn ClientCore::fetch_daily(self : ClientCore, ask : UsagePartAsk, path : String, blocks : Bool, force : Bool) -> Unit {
+  let st = ask.st
+  let lang = self.lang
+  let old = match self.daily_control(st) {
+    Some(v) => v
+    None => {
+      self.usage_place_back(st)
+      self.release_deferred_workloads(st)
+      self.daily_failure(ask)
+      return
+    }
+  }
+  let same = !force && j_str(old, "path") == path && j_str(old, "lang") == lang && j_int(old, "tz") == ask.offset
+  let asked : Array[base_codec::Json] = if same && blocks {
+    match store::usage_hashes(self.db, st, j_str(old, "scope")) {
+      Some(h) => daily_missing(old, h)
+      None => []
+    }
+  } else { [] }
+  let index_read = asked.length() == 0
+  let mismatch = match self.station_usage.slots.get(st) { Some(s) => s.mismatch; None => false }
+  // What is held of the rows before the last day and of the owners is asked with, never after a mismatch.
+  let query = if index_read { if force || mismatch { path } else { path + daily_ask(old, path, lang) } } else {
+    let parts : Array[String] = []
+    for b in asked { parts.push(daily_name(b)) }
+    "/usage?tz=" + ask.offset.to_string() + "&daily=blocks&parts=" + parts.join(",")
+  }
+  let tag = if same && index_read { j_opt_str(old, "etag") } else { None }
+  let response_tag : Array[Option[String]] = [None]
+  self.mark_usage_http_inflight(st, ask.req_id)
+  let keep = fn(h : RequestHandle) -> Unit {
+    match self.station_usage.slots.get(st) {
+      Some(s) if s.inflight_req_id == ask.req_id => {
+        s.block_read = Some(h)
+        for k in self.station_workloads_deferred.keys() {
+          match self.station_workloads_deferred.get(k) {
+            Some(w) if w.0 == st => { s.yield_block(); break }
+            _ => ()
+          }
+        }
+      }
+      _ => h.cancel()
+    }
+  }
+  let sent = self.station_get_k(st, query, "usage", fn(got : StationGot) -> Unit {
+    let claimed = self.claim_usage_slot_for_reply(st, ask.req_id, ask.epoch, ask.gen, ask.link_id)
+    self.usage_http_settled(st, ask.req_id)
+    let slot = match claimed { Some(s) => s; None => return }
+    slot.block_read = None
+    if !self.usage_in_use_for_station(st) { slot.revoke(); return }
+    let (_, today) = usage_day_of(self.rt.now(), self.utc_offset_min)
+    let mut refresh = self.lang != lang || self.utc_offset_min != ask.offset || today - 59L * USAGE_DAY_MS != ask.from_ms
+    let mut saved : Option[Bool] = None
+    if !refresh {
+      let current = match self.daily_control(st) { Some(c) => c; None => { self.daily_failure(ask); return } }
+      if !present::cj_eq(current, old) {
+        refresh = true
+      } else {
+        match got {
+          StationGot::Answered(304, _) if tag.is_some() => saved = self.save_daily(st, old, None, [])
+          StationGot::Answered(status, answer) => {
+            if status < 200 || status >= 300 { self.daily_failure(ask, status=Some((status, answer))); return }
+            if index_read {
+              match self.daily_kept_back(st, answer, old) {
+                Some(whole) => {
+                  match daily_index(ask, old, path, lang, response_tag[0], whole) {
+                    Some(index) => saved = self.save_daily(st, index, Some(whole), [])
+                    None => ()
+                  }
+                }
+                None => refresh = true
+              }
+            } else {
+              let valid = daily_verified(j_str(old, "scope"), asked, answer)
+              refresh = valid.length() != asked.length()
+              if valid.length() > 0 { saved = self.save_daily(st, old, None, valid) }
+            }
+          }
+          StationGot::NotAnswered(_) => ()
+        }
+      }
+    }
+    if refresh {
+      slot.current = false
+      slot.force_whole = true
+      if slot.mismatch { self.daily_failure(ask); return }
+      slot.mismatch = true
+    } else {
+      slot.blocks = match saved { Some(more) => more; None => { self.daily_failure(ask); return } }
+      if !index_read || !slot.blocks { slot.mismatch = false }
+      if index_read { slot.covered(ask.from_ms, true, ask.seq, true) }
+      self.station_usage.errors.remove(st)
+      slot.retry_attempt = 0
+    }
+    slot.inflight_req_id = 0L
+    (ask.followup)(slot)
+  }, on_request=if index_read { None } else { Some(keep) }, on_drop=ask.on_drop, may=fn() { (ask.may_send)() && self.usage_in_use_for_station(st) }, require_json=true, if_none_match=tag, on_etag=Some(fn(et) { response_tag[0] = et }))
+  if !sent { (ask.on_drop)() }
+}

@@ -88,11 +88,13 @@ export type S3TargetView = {
 };
 
 export type BackupView = {
+  canCompact?: boolean;
   mode: "auto" | "manual";
   stations: string[];
   acceptOthers: boolean;
   peers: BackupPeerView[];
   s3: S3TargetView[];
+  s3Version?: string;
   /// The most backup uploads take of the uplink, in megabits a second (0: no limit).
   uploadMbps: number;
   /// Days archived before a conversation held by a cloud archive leaves the disk (0: never).
@@ -350,6 +352,17 @@ export function applyBackupUpdate(
   return { backup, generatedKeys };
 }
 
+// Keep the order and field hashes in sync with the Pion station. Only the final hash goes to the client.
+export function s3ConfigVersion(targets: readonly NormalizedS3Target[]): string {
+  const h = (s: string) => createHash("sha256").update(s).digest("hex");
+  const scope = (t: NormalizedS3Target) => h([t.endpoint, t.bucket, t.prefix, t.encryptionKey].join("\n"));
+  const rows = targets.map(t => [
+    h(t.id), h(t.name), scope(t), h(t.region), t.forcePathStyle ? "1" : "0", t.includeTranscripts ? "1" : "0",
+    h(t.accessKeyId), h(t.secretAccessKey),
+  ].join("\t") + "\n");
+  return h("s3-version:v1\n" + rows.join(""));
+}
+
 /// Builds the sanitized view for `overview.copies.backup` and `GET /copies/settings`.
 export function buildBackupView(
   config: NormalizedBackupConfig,
@@ -363,6 +376,7 @@ export function buildBackupView(
     peers,
     uploadMbps: config.uploadMbps ?? DEFAULT_UPLOAD_MBPS,
     evictArchivedAfterDays: config.evictArchivedAfterDays ?? DEFAULT_EVICT_ARCHIVED_AFTER_DAYS,
+    s3Version: s3ConfigVersion(config.s3),
     s3: config.s3.map((t) => {
       const st = s3Status(t.id);
       return {

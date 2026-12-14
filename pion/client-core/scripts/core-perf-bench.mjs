@@ -84,7 +84,7 @@ function buildPion(dir) {
   const pc = pionc();
   const rt = path.join(path.dirname(path.dirname(pc)), "share/pion/runtime");
   const lib = shellLib();
-  const H = [`-I${path.join(repoRoot, "client/hermes-host")}`, `-I${path.join(repoRoot, "pion/app/native")}`];
+  const H = [`-I${path.join(repoRoot, "pion/client-core/packages/core_abi/native")}`, `-I${path.join(repoRoot, "pion/app/native")}`];
   const cc = (src, out, flags = []) => execFileSync("cc", ["-O2", ...flags, "-c", path.join(repoRoot, src), "-o", path.join(dir, out)], { cwd: repoRoot, stdio: "pipe" });
   execFileSync(pc, ["build", "--release", "--no-main", "--emit-staticlib", path.join(dir, "libcore_runtime.a"), "pion/client-core/packages/core_runtime"], { cwd: repoRoot, stdio: "pipe" });
   execFileSync("cc", ["-O2", `-I${rt}`, "-c", path.join(rt, "pion_rt.c"), "-o", path.join(dir, "pion_rt.o")], { stdio: "pipe" });
@@ -256,7 +256,9 @@ function checkDeltaOp(value, op) {
       throw new Error("unknown keyed delta op");
     }
   } else if ("append" in op) {
-    if (!Array.isArray(node) || !Array.isArray(op.append)) throw new Error("append target or payload is not an array");
+    const arrays = Array.isArray(node) && Array.isArray(op.append);
+    const strings = typeof node === "string" && typeof op.append === "string";
+    if (!arrays && !strings) throw new Error("append target and payload are not both arrays or both strings");
   } else if (!("set" in op)) {
     throw new Error("unknown delta op");
   }

@@ -61,6 +61,176 @@ export type PaceDeltaV2 = {
 };
 export type PaceResponseV2 = PaceViewV2 | PaceUnchangedV2 | PaceDeltaV2;
 
+export type PaceWindowTuple = [number, number | null, number | null, string | null, ...((string | null)[])];
+export type PaceQuotaTuple = [number, number, PaceWindowTuple[]];
+export type PaceSpendTuple = [number, string, number];
+export type PaceProfileTuple = [PaceQuotaTuple[], PaceSpendTuple[]];
+export type PaceSpeedTuple = [number, string, number, number];
+export type PaceCacheTuple =
+  | [number, string, string, number, number, number, number, number, number, number, number, number]
+  | [number, string, string, number, number, number, number, number, number, number, number, number, number];
+export type PaceCompactLogical = {
+  fromHour: number;
+  profiles: Record<string, PaceProfileTuple>;
+  speedHours: PaceSpeedTuple[];
+  speedQuarters: PaceSpeedTuple[];
+  cacheHours: PaceCacheTuple[];
+  cacheQuarters: PaceCacheTuple[];
+};
+export type PaceCompactFull = {
+  compact: 1;
+  rev: string;
+  nowAt: number;
+} & PaceCompactLogical;
+export type PaceCompactTail = {
+  compact: 1;
+  tail: true;
+  rev: string;
+  nowAt: number;
+  fromHour: number;
+  sinceHour: number;
+  sinceQuarter: number;
+  prefix: string;
+  profiles: Record<string, PaceProfileTuple>;
+  speedHours: PaceSpeedTuple[];
+  speedQuarters: PaceSpeedTuple[];
+  cacheHours: PaceCacheTuple[];
+  cacheQuarters: PaceCacheTuple[];
+};
+
+const cmpCodeUnit = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const round6 = (n: number) => Math.round(n * 1e6) / 1e6;
+const QUARTER_MS = 900_000;
+const HEX16_RE = /^[0-9a-f]{16}$/;
+
+export function encodePaceWindowTuple(w: PaceHourWindowV2): PaceWindowTuple {
+  const base: PaceWindowTuple = [w.usedPercent, w.resetsAt, w.minutes, w.scope];
+  if (w.group !== undefined) {
+    base.push(w.label ?? null, w.kind ?? null, w.group);
+  } else if (w.kind !== undefined) {
+    base.push(w.label ?? null, w.kind);
+  } else if (w.label !== undefined) {
+    base.push(w.label);
+  }
+  return base;
+}
+
+export function encodePaceCompact(v2: PaceViewV2): PaceCompactLogical {
+  const profiles: Record<string, PaceProfileTuple> = {};
+  const ids = Object.keys(v2.profiles).sort(cmpCodeUnit);
+  for (const id of ids) {
+    const p = v2.profiles[id]!;
+    if (p.quotas.length === 0 && p.spend.length === 0) continue;
+    const quotas = [...p.quotas]
+      .sort((a, b) => a.hour - b.hour)
+      .map((q): PaceQuotaTuple => [q.hour, q.at, q.windows.map(encodePaceWindowTuple)]);
+    const spend = [...p.spend]
+      .sort((a, b) => a.hour - b.hour || cmpCodeUnit(a.scope, b.scope))
+      .map((s): PaceSpendTuple => [s.hour, s.scope, round6(s.weight)]);
+    profiles[id] = [quotas, spend];
+  }
+  const speedHours = [...v2.speedHours]
+    .sort((a, b) => a.at - b.at || cmpCodeUnit(a.model, b.model))
+    .map((s): PaceSpeedTuple => [s.at, s.model, s.output, s.ms]);
+  const speedQuarters = [...v2.speedQuarters]
+    .sort((a, b) => a.at - b.at || cmpCodeUnit(a.model, b.model))
+    .map((s): PaceSpeedTuple => [s.at, s.model, s.output, s.ms]);
+  const encodeCache = (rows: readonly PaceCache[]): PaceCacheTuple[] =>
+    [...rows]
+      .sort((a, b) => a.at - b.at || cmpCodeUnit(a.runtime, b.runtime) || cmpCodeUnit(a.model, b.model))
+      .map((c): PaceCacheTuple =>
+        c.penaltyUsd !== undefined
+          ? [c.at, c.model, c.runtime, c.totalIn, c.cacheRead, c.cont, c.drop, c.dropHot, c.dropTtl, c.dropSwitch, c.expTok, c.lostTok, round6(c.penaltyUsd)]
+          : [c.at, c.model, c.runtime, c.totalIn, c.cacheRead, c.cont, c.drop, c.dropHot, c.dropTtl, c.dropSwitch, c.expTok, c.lostTok],
+      );
+  return {
+    fromHour: v2.fromHour,
+    profiles,
+    speedHours,
+    speedQuarters,
+    cacheHours: encodeCache(v2.cacheHours),
+    cacheQuarters: encodeCache(v2.cacheQuarters),
+  };
+}
+
+export function paceLogicalCompactJson(compact: PaceCompactLogical): string {
+  return JSON.stringify(compact);
+}
+
+export function paceCompactFull(compact: PaceCompactLogical, rev: string, nowAt: number): PaceCompactFull {
+  return {
+    compact: 1,
+    rev,
+    nowAt,
+    fromHour: compact.fromHour,
+    profiles: compact.profiles,
+    speedHours: compact.speedHours,
+    speedQuarters: compact.speedQuarters,
+    cacheHours: compact.cacheHours,
+    cacheQuarters: compact.cacheQuarters,
+  };
+}
+
+export function pacePrefixSha(compact: PaceCompactLogical, fromHour: number, sinceHour: number, sinceQuarter: number): string {
+  const currentFromQuarter = (fromHour + 184) * 4;
+  const ids = Object.keys(compact.profiles);
+  const profiles: Record<string, PaceProfileTuple> = {};
+  for (const id of ids) {
+    const [quotas, spend] = compact.profiles[id]!;
+    const qIn = quotas.filter((q) => q[0] >= fromHour && q[0] < sinceHour);
+    const sIn = spend.filter((s) => s[0] >= fromHour && s[0] < sinceHour);
+    if (qIn.length > 0 || sIn.length > 0) profiles[id] = [qIn, sIn];
+  }
+  const speedHours = compact.speedHours.filter((r) => r[0] >= fromHour && r[0] < sinceHour);
+  const speedQuarters = compact.speedQuarters.filter((r) => r[0] >= currentFromQuarter && r[0] < sinceQuarter);
+  const cacheHours = compact.cacheHours.filter((r) => r[0] >= fromHour && r[0] < sinceHour);
+  const cacheQuarters = compact.cacheQuarters.filter((r) => r[0] >= currentFromQuarter && r[0] < sinceQuarter);
+  return createHash("sha256")
+    .update(JSON.stringify({ fromHour, sinceHour, sinceQuarter, ids, profiles, speedHours, speedQuarters, cacheHours, cacheQuarters }))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export function slicePaceTail(
+  compact: PaceCompactLogical,
+  rev: string,
+  nowAt: number,
+  reqFromHour: number,
+  sinceHour: number,
+  sinceQuarter: number,
+  prefix: string,
+): PaceCompactTail | null {
+  if (reqFromHour !== compact.fromHour) return null;
+  if (!HEX16_RE.test(prefix)) return null;
+  const nowHour = Math.floor(nowAt / HOUR_MS);
+  const nowQuarter = Math.floor(nowAt / QUARTER_MS);
+  const currentFromQuarter = (compact.fromHour + 184) * 4;
+  if (sinceHour < compact.fromHour || sinceHour > nowHour) return null;
+  if (sinceQuarter < currentFromQuarter || sinceQuarter > nowQuarter) return null;
+  if (pacePrefixSha(compact, compact.fromHour, sinceHour, sinceQuarter) !== prefix) return null;
+  const profiles: Record<string, PaceProfileTuple> = {};
+  for (const [id, [quotas, spend]] of Object.entries(compact.profiles)) {
+    const qGe = quotas.filter((q) => q[0] >= sinceHour);
+    const sGe = spend.filter((s) => s[0] >= sinceHour);
+    if (qGe.length > 0 || sGe.length > 0) profiles[id] = [qGe, sGe];
+  }
+  return {
+    compact: 1,
+    tail: true,
+    rev,
+    nowAt,
+    fromHour: compact.fromHour,
+    sinceHour,
+    sinceQuarter,
+    prefix,
+    profiles,
+    speedHours: compact.speedHours.filter((r) => r[0] >= sinceHour),
+    speedQuarters: compact.speedQuarters.filter((r) => r[0] >= sinceQuarter),
+    cacheHours: compact.cacheHours.filter((r) => r[0] >= sinceHour),
+    cacheQuarters: compact.cacheQuarters.filter((r) => r[0] >= sinceQuarter),
+  };
+}
+
 export function compactWindow(w: HourWindow): PaceHourWindowV2 {
   const omitLabel =
     w.minutes !== null &&

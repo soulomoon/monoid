@@ -18,7 +18,7 @@ function fixture() {
   db.function("box_seen", (_id: unknown) => { inspected++; return 0; });
   const observed = new Proxy(db, { get(target, key) {
     if (key === "prepare") return (sql: string) => target.prepare(sql.replace(
-      "SELECT body FROM vault_boxes WHERE ws = ?", "SELECT body, box_seen(device) AS seen FROM vault_boxes WHERE ws = ?"));
+      "SELECT body FROM vault_box_signers WHERE ws = ?", "SELECT body, box_seen(device) AS seen FROM vault_box_signers WHERE ws = ?"));
     const value = Reflect.get(target, key, target);
     return typeof value === "function" ? value.bind(target) : value;
   } });
@@ -106,9 +106,9 @@ test("a lock without any devices has no current certificates", async () => {
 test("an unreadable removed certificate does not block a small lock's current certificate", async () => {
   const f = fixture();
   try {
-    f.db.prepare("UPDATE vault_boxes SET body=? WHERE ws=? AND device=?").run("{broken", f.v.ws, "0".repeat(64));
+    f.db.prepare("UPDATE vault_box_signers SET body=? WHERE ws=? AND device=?").run("{broken", f.v.ws, "0".repeat(64));
     assert.deepEqual((await f.read()).body.boxes, [f.v.cert]);
-    f.db.prepare("UPDATE vault_boxes SET body=? WHERE ws=? AND device=?").run("{broken", f.v.ws, f.v.device.id);
+    f.db.prepare("UPDATE vault_box_signers SET body=? WHERE ws=? AND device=?").run("{broken", f.v.ws, f.v.device.id);
     await assert.rejects(f.read(), SyntaxError);
     f.vaults.putBox(f.v.cert);
     while (f.state.devices.size <= 32) {

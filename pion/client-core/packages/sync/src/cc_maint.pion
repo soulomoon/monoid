@@ -1,0 +1,1070 @@
+// What the account's database keeps up after its first views, run here (1:1 with `client/core-ts/src/db/maintenance.ts`
+// `Maint` and `client/core-ts/src/data.ts` `#startMaint`, `#keepWithin`, `logsCounted`): one register of tasks
+// (`store`'s maint.pion and `maint_gen.pion`), run by `maint_turn` a step a wake of the core's thread, after the app's
+// messages and the topics a frame says again (`core_runtime`'s `pion_core_runtime_on_wake`, every account's slot taking
+// its turn), each step's burst settled first (`flush_soon`) and under a budget (`store::maint_within`). A task here is
+// an enum, never a closure kept in the core it would keep.
+
+import "base_codec"
+import "present"
+import "sql"
+import "store"
+
+/// What a task is and carries from one step to the next.
+pub enum MaintJob {
+  ChatIndex(String)
+  LogIndex(String)
+  ChatDerive
+  ChatCounts
+  Remake
+  EntryThings
+  SaidFill
+  SlackFill
+  SlackWho
+  SlackIdentity
+  SlackBot
+  MdCopy
+  MdSwap
+  LogRecount
+  LogBytes
+  Prune
+  Vacuum
+  VacuumAgain(Bool)
+  Trim
+  Keep
+  MdUpgrade
+  ChatFind
+  UsageRollup
+}
+
+/// A task registered: its name (its spec's, or a family's `index:<name>`), what it is, and what it carries: the `rowid`
+/// the jobs let go of reached (`after`), the room's keeping (`keep`), the least free pages worth trimming (`least`),
+/// and not before when it may go again (`not_before`: the Markdown read again waits for the app's first pages; one stuck
+/// at its least waits out its backoff), and how often in a row it was out of its budget at its least (`stuck_outs`).
+pub struct MaintTask {
+  name : String
+  job : MaintJob
+  mut after : Int64
+  mut begun : Bool
+  least : Int64
+  mut not_before : Int64
+  mut stuck_outs : Int
+}
+
+/// A task of steps out of its budget at its least waits this long before it is tried again (`maint_stuck_backoff_ms`),
+/// twice as long each time, at most `MAINT_STUCK_MAX_MS`: one item larger than any step's budget, or a device whose
+/// CPU is held back, would otherwise roll the same step back at once again and again, each rollback letting go of every
+/// read held of the database. The TypeScript core's executor gives way between steps alone (`Effect.yieldNow`); this
+/// core's host wakes it again as `maint_turn` says.
+pub let MAINT_STUCK_BASE_MS : Int64 = 1000L
+
+pub let MAINT_STUCK_MAX_MS : Int64 = 60000L
+
+/// Stuck this often in a row, a task is told (`core.maint`, outcome `stuck`) once.
+pub let MAINT_STUCK_TELL_AT : Int = 3
+
+/// How long a task stuck at its least `outs` times in a row waits (1 s, 2 s, 4 s, … at most `MAINT_STUCK_MAX_MS`).
+pub fn maint_stuck_backoff_ms(outs : Int) -> Int64 {
+  let mut ms = MAINT_STUCK_BASE_MS
+  let mut i = 1
+  while i < outs && ms < MAINT_STUCK_MAX_MS {
+    ms = ms * 2L
+    i += 1
+  }
+  if ms > MAINT_STUCK_MAX_MS { MAINT_STUCK_MAX_MS } else { ms }
+}
+
+/// The room kept a step at a time (`#keepWithin`'s `room.keep`): how far, what is left to let go of, those gone, the
+/// batch asked for and where in it, and how many of a transcript's items a step lets go of (halved as a step runs out
+/// of its budget, whole again for the next transcript).
+struct KeepRun {
+  epoch : Int64
+  mut begun : Bool
+  mut to : Int64
+  mut left : Option[Int64]
+  mut most : Int
+  gone : Map[String, Bool]
+  mut logs : Array[(String, String)]
+  mut at : Int
+  mut chunk : Int
+}
+
+/// The register of the database mounted (`Maint`): its tasks in order, each one's step size, what is kept of each whole
+/// task this run, when the app last asked anything (`asked`), the room's keeping under way, a whole task's ends to be
+/// told (`core.maint`).
+pub struct MaintState {
+  mut pending : Array[MaintTask]
+  sizes : Map[String, store::MaintSize]
+  kept : Map[String, (Int, Int)]
+  mut asked : Int64
+  mut last : Int64
+  mut keep : Option[KeepRun]
+  /// The first values sent (`maint_begin`): nothing runs before (`firstValues`).
+  mut begun : Bool
+  /// Since when what the frame is to take has waited untaken (`maint_first_waits`), none while nothing does.
+  mut first_since : Option[Int64]
+  /// A page subscribed had its first value (or its refusal, or was told it waits) from this core (`maint_viewed`,
+  /// store.ts `#firstViewSent`): kept across the databases mounted, as the TypeScript core's store keeps it.
+  mut viewed : Bool
+  /// Each whole task's open counted in the database (as `Maint`'s `saved`).
+  saved : Map[String, Bool]
+  /// A whole task interrupted in a quiet: that quiet's `since` and whether a page was hidden (`#cooled`).
+  cooled : Map[String, (Int64, Bool)]
+  /// What each task's steps came to this open: steps, how often out of their budget, ms in all.
+  spent : Map[String, (Int, Int, Int64)]
+  told : Array[MaintTold]
+  mut rollup_after : String
+  mut rollup_key : String
+  /// The task the last `maint_turn` took a step of (its name), "" where it took none (`maint_last_step_name`).
+  mut last_stepped_name : String
+  /// Whether the host's budget does not give way (the web's worker, `maint_turn`'s `web`): a rewrite there is in memory.
+  mut web : Bool
+}
+
+/// A task ended this open (`core.maint`, `MaintEvent`).
+pub struct MaintTold {
+  pub task : String
+  pub steps : Int
+  pub tries : Int
+  pub opens : Int
+  pub forced : Bool
+  pub ms : Int64
+  pub outcome : String
+  pub kind : String
+}
+
+pub fn MaintState::new() -> MaintState {
+  MaintState::{ pending: [], sizes: Map::new(), kept: Map::new(), asked: 0L, last: 0L, keep: None, begun: false, first_since: None, viewed: false, saved: Map::new(), cooled: Map::new(), spent: Map::new(), told: [], rollup_after: "", rollup_key: "", last_stepped_name: "", web: false }
+}
+
+fn maint_task(name : String, job : MaintJob, least : Int64 = 0L) -> MaintTask {
+  MaintTask::{ name, job, after: 0L, begun: false, least, not_before: 0L, stuck_outs: 0 }
+}
+
+/// A task registered (one of a name at a time: one pending already of it stays).
+fn ClientCore::maint_add(self : ClientCore, t : MaintTask) -> Unit {
+  for p in self.maint.pending {
+    if p.name == t.name {
+      return
+    }
+  }
+  // (one that comes again goes first as it is woken, `add`)
+  let recurring = match store::maint_spec_of(t.name) {
+    Some(spec) => spec.recurring
+    None => false
+  }
+  if recurring {
+    let next : Array[MaintTask] = [t]
+    for p in self.maint.pending {
+      next.push(p)
+    }
+    self.maint.pending = next
+  } else {
+    self.maint.pending.push(t)
+  }
+}
+
+/// Whether a task of `name` (or of its family) is pending.
+pub fn ClientCore::maint_has(self : ClientCore, name : String) -> Bool {
+  for p in self.maint.pending {
+    if p.name == name || store::maint_family(p.name) == name {
+      return true
+    }
+  }
+  false
+}
+
+/// The database just mounted (`#startMaint`): what its open left to after the first views (the chat indexes, `chat_agent`
+/// and `chat_tag` made again, the large tables' indexes, the `slack_said` backfill), the jobs over let go of, the room
+/// given back. A database only read keeps nothing up.
+pub fn ClientCore::maint_open(self : ClientCore) -> Unit {
+  self.maint.pending = []
+  self.maint.sizes.clear()
+  self.maint.kept.clear()
+  self.maint.saved.clear()
+  self.maint.cooled.clear()
+  self.maint.spent.clear()
+  self.maint.keep = None
+  self.maint.begun = false
+  let db = self.db
+  if db.is_read_only() || self.membership.is_unauthenticated() {
+    return
+  }
+  for c in store::chat_indexes() {
+    if db.indexes_later.contains(c.0) {
+      self.maint_add(maint_task("index:" + c.0, MaintJob::ChatIndex(c.0)))
+    }
+  }
+  if store::maint_chat_derive_needed(db) {
+    self.maint_add(maint_task("chat.derive", MaintJob::ChatDerive))
+  }
+  if !db.verified_tables.contains("chat_counts") {
+    self.maint_add(maint_task("chat.counts", MaintJob::ChatCounts))
+  }
+  if store::maint_remake_marked(db) {
+    self.maint_add(maint_task("chat.remake", MaintJob::Remake))
+  }
+  for name in store::maint_log_indexes_left(db) {
+    self.maint_add(maint_task("index:" + name, MaintJob::LogIndex(name)))
+  }
+  if store::maint_entry_thing_pending(db) {
+    self.maint_add(maint_task("entry.things", MaintJob::EntryThings))
+  }
+  if db.tasks_later.contains("md.copy") {
+    self.maint_add(maint_task("md.copy", MaintJob::MdCopy))
+  }
+  if db.tasks_later.contains("md.swap") {
+    self.maint_add(maint_task("md.swap", MaintJob::MdSwap))
+  }
+  if store::maint_said_fill_pending(db) {
+    self.maint_add(maint_task("said.fill", MaintJob::SaidFill))
+  }
+  if store::maint_slack_fill_pending(db) {
+    self.maint_add(maint_task("slack.fill", MaintJob::SlackFill))
+  }
+  if store::maint_slack_who_pending(db) {
+    self.maint_add(maint_task("slack.who", MaintJob::SlackWho))
+  }
+  if store::maint_slack_identity_pending(db) {
+    self.maint_add(maint_task("slack.identity", MaintJob::SlackIdentity))
+  }
+  if store::slack_said_backfill_pending(db) {
+    self.maint_add(maint_task("slack.bot", MaintJob::SlackBot))
+  }
+  self.jobs_kept.pruning = false
+  self.jobs_prune()
+  if !store::room_rewritten(db) {
+    self.maint_add(maint_task("room.vacuum", MaintJob::Vacuum))
+  }
+  if store::freelist_pages(db) >= 1L {
+    self.maint_add(maint_task("room.trim", MaintJob::Trim, least=1L))
+  }
+  match self.md_ahead.upgrade {
+    Some(_) => self.maint_md_upgrade()
+    None => ()
+  }
+  self.maint_chat_find()
+  self.maint_add(maint_task("usage.rollup", MaintJob::UsageRollup))
+}
+
+/// The jobs over past what is kept let go of (`jobs.prune`), counted again from now on (`jobs_prune` says so).
+pub fn ClientCore::maint_prune(self : ClientCore) -> Unit {
+  if self.db.is_read_only() || self.maint_has("jobs.prune") {
+    return
+  }
+  self.maint_add(maint_task("jobs.prune", MaintJob::Prune))
+}
+
+/// The logs not counted yet counted (`log.bytes`: `cache.usage`, the room), where any is left.
+pub fn ClientCore::maint_count_logs(self : ClientCore) -> Unit {
+  if store::logs_to_count(self.db) {
+    self.maint_add(maint_task("log.bytes", MaintJob::LogBytes))
+  }
+}
+
+/// The logs' counts made again once first where they may have been kept short (`log.bytes:again`, data.ts `#recount`),
+/// looked at only as they are first read (`cache.usage`, the room), never as the database opens; counted anew after
+/// (`log.bytes`, registered as its step ends), so that what waits on `log.bytes` waits on both.
+pub fn ClientCore::maint_recount_logs(self : ClientCore) -> Unit {
+  if store::logs_to_recount(self.db) {
+    self.maint_add(maint_task("log.bytes:again", MaintJob::LogRecount))
+  }
+}
+
+/// The Markdown trees read again (`md.upgrade`: `md-ahead.ts` `#upgrade`).
+pub fn ClientCore::maint_md_upgrade(self : ClientCore) -> Unit {
+  self.maint_add(maint_task("md.upgrade", MaintJob::MdUpgrade))
+}
+
+/// Something of the room's: its keeping (`#keepWithin`) after the logs are counted, its pages given back after.
+fn ClientCore::maint_keep(self : ClientCore, epoch : Int64) -> Unit {
+  // (the transcripts' counts made first where they are not yet: what the room reads)
+  self.maint_recount_logs()
+  if !store::transcripts_counted(self.db) {
+    self.maint_count_logs()
+  }
+  self.maint.keep = Some(KeepRun::{ epoch, begun: false, to: 0L, left: None, most: 50, gone: Map::new(), logs: [], at: 0, chunk: store::TRANSCRIPT_EVICT_CHUNK })
+  self.maint_add(maint_task("room.keep", MaintJob::Keep))
+}
+
+/// The app asked something now (`core_runtime`'s `pion_core_runtime_send`): a whole task waits for a quiet after it.
+pub fn ClientCore::maint_asked_now(self : ClientCore) -> Unit {
+  self.maint.asked = self.rt.now()
+}
+
+pub fn ClientCore::maint_asked(self : ClientCore) -> Int64 {
+  self.maint.asked
+}
+
+/// When this register last took a step (the slots take their turns by it).
+pub fn ClientCore::maint_last(self : ClientCore) -> Int64 {
+  self.maint.last
+}
+
+/// The task the last `maint_turn` took a step of, "" where it took none: what a wake's step of the register is named
+/// as it is noted (`core_runtime`'s `maint_wake`).
+pub fn ClientCore::maint_last_step_name(self : ClientCore) -> String {
+  self.maint.last_stepped_name
+}
+
+pub fn maint_quiet_of(since : Int64, hidden : Bool, first_pending : Bool) -> store::MaintQuiet {
+  store::MaintQuiet::{ since, hidden, first_pending }
+}
+
+/// Every step the register would take now, taken (a test's: what wakes of the core's thread would do one at a time).
+pub fn ClientCore::maint_run(self : ClientCore) -> Int {
+  self.maint.begun = true
+  let mut steps = 0
+  while steps < 100000 {
+    match self.maint_turn(self.rt.now(), None, false) {
+      Some(d) if d == 0L => steps += 1
+      _ => break
+    }
+  }
+  steps
+}
+
+/// The names of what is pending (a test's).
+pub fn ClientCore::maint_names(self : ClientCore) -> Array[String] {
+  let out : Array[String] = []
+  for p in self.maint.pending {
+    out.push(p.name)
+  }
+  out
+}
+
+/// The log index `name` registered as an open leaves it (a test's: `index:<name>`, its kept opens as the database says).
+pub fn ClientCore::maint_add_log_index(self : ClientCore, name : String) -> Unit {
+  self.maint_add(maint_task("index:" + name, MaintJob::LogIndex(name)))
+}
+
+/// The room the chats took given back after they were let go of (data.ts `#roomBack`, `cache.clear`,
+/// `cache.clearAll`): the file rewritten where most of it is free (`vacuum_again_worth`: again where it keeps its free
+/// pages at its end; a first time too where every chat was let go of, `all`), its free pages cut off a part at a time
+/// after it or instead. The first rewrite an open asks (`MaintJob::Vacuum`) is never asked here.
+pub fn ClientCore::maint_room_back(self : ClientCore, all : Bool = false) -> Unit {
+  let db = self.db
+  if db.is_read_only() {
+    return
+  }
+  if store::vacuum_again_worth(db, self.maint.web, first=all) {
+    self.maint_add(maint_task("room.vacuum", MaintJob::VacuumAgain(all)))
+  }
+  if store::freelist_pages(db) >= store::ROOM_BACK_PAGES.to_int64() {
+    self.maint_add(maint_task("room.trim", MaintJob::Trim, least=store::ROOM_BACK_PAGES.to_int64()))
+  }
+}
+
+/// Free pages trimmed where at least `least` are (a test's: `room.trim`, as a prune's end registers it).
+pub fn ClientCore::maint_add_trim(self : ClientCore, least : Int64) -> Unit {
+  self.maint_add(maint_task("room.trim", MaintJob::Trim, least=least))
+}
+
+/// Enqueue/reset `usage.rollup` recurring maintenance (e.g. upgraded DB or timezone change).
+pub fn ClientCore::maint_add_usage_rollup(self : ClientCore) -> Unit {
+  if self.db.is_read_only() || self.usage_memo.rollup_backfill_failed || self.maint_has("usage.rollup") {
+    return
+  }
+  self.maint.rollup_after = ""
+  self.maint_add(maint_task("usage.rollup", MaintJob::UsageRollup))
+}
+
+/// Every task pending let go of but `name` (a test's: one task looked at alone).
+pub fn ClientCore::maint_only(self : ClientCore, name : String) -> Unit {
+  let left : Array[MaintTask] = []
+  for p in self.maint.pending {
+    if p.name == name {
+      left.push(p)
+    }
+  }
+  self.maint.pending = left
+}
+
+/// Whether anything is pending (a test's).
+pub fn ClientCore::maint_pending(self : ClientCore) -> Int {
+  self.maint.pending.length()
+}
+
+/// A whole task's ends since last taken (`core.maint`): its name, interruptions, opens, whether forced, ms, outcome.
+pub fn ClientCore::maint_take_told(self : ClientCore) -> Array[MaintTold] {
+  let out = self.maint.told.copy()
+  self.maint.told.clear()
+  out
+}
+
+/// What the register keeps of a whole task, one open more than the database says (read only: written once a turn has
+/// the burst settled, in `maint_turn`).
+fn ClientCore::maint_kept_of(self : ClientCore, t : MaintTask, spec : store::MaintSpec) -> (Int, Int) {
+  match self.maint.kept.get(t.name) {
+    Some(k) => k
+    None => {
+      // (nothing kept of one never forced while a page is shown, which nothing of it decides)
+      let k = if spec.never {
+        self.maint.saved.set(t.name, true)
+        (0, 0)
+      } else {
+        let was = match store::get_meta(self.db, store::maint_kept_key(t.name)) {
+          sql::SqlResult::Ok(v) => store::maint_kept_of(v)
+          sql::SqlResult::Err(_) => (0, 0)
+        }
+        (was.0, was.1 + 1)
+      }
+      self.maint.kept.set(t.name, k)
+      k
+    }
+  }
+}
+
+/// Whether a whole task waits out the quiet it was interrupted in (`#cooling`).
+fn ClientCore::maint_cooling(self : ClientCore, name : String, quiet : Option[store::MaintQuiet]) -> Bool {
+  match (self.maint.cooled.get(name), quiet) {
+    (Some(c), Some(q)) => {
+      if c.0 == q.since && c.1 == q.hidden {
+        return true
+      }
+      self.maint.cooled.remove(name)
+      false
+    }
+    _ => false
+  }
+}
+
+fn ClientCore::maint_drop(self : ClientCore, t : MaintTask) -> Unit {
+  let left : Array[MaintTask] = []
+  for p in self.maint.pending {
+    if p.name != t.name {
+      left.push(p)
+    }
+  }
+  self.maint.pending = left
+  self.maint.sizes.remove(t.name)
+  match t.job {
+    // (the jobs let go of: the room they took given back after)
+    MaintJob::Prune => {
+      self.jobs_kept.pruning = false
+      if store::freelist_pages(self.db) >= store::ROOM_BACK_PAGES.to_int64() {
+        self.maint_add(maint_task("room.trim", MaintJob::Trim, least=store::ROOM_BACK_PAGES.to_int64()))
+      }
+    }
+    _ => ()
+  }
+}
+
+/// A task ended this open: what the register keeps of it let go of where it is done, and told.
+fn ClientCore::maint_ended(self : ClientCore, t : MaintTask, spec : store::MaintSpec, forced : Bool, outcome : String, kind : String = "") -> Unit {
+  // (one refused or failed keeps its interruptions and opens: the third open still forces it, `#ended`)
+  if outcome == "done" && !spec.never {
+    let _ = store::delete_meta(self.db, store::maint_kept_key(t.name))
+  }
+  if t.name == "usage.rollup" && (outcome == "failed" || outcome == "refused") {
+    self.usage_memo.rollup_backfill_failed = true
+    self.queue_view_refresh(fn(topic) { topic.name == "usage" || topic.name == "fleet" })
+  }
+  self.maint_told(t, forced, outcome, kind)
+  self.maint.spent.remove(t.name)
+}
+
+fn ClientCore::maint_told(self : ClientCore, t : MaintTask, forced : Bool, outcome : String, kind : String = "") -> Unit {
+  let k = self.maint.kept.get(t.name).unwrap_or((0, 0))
+  let s = self.maint.spent.get(t.name).unwrap_or((0, 0, 0L))
+  self.maint.told.push(MaintTold::{ task: t.name, steps: s.0, tries: if k.0 > s.1 { k.0 } else { s.1 }, opens: k.1, forced, ms: s.2, outcome, kind })
+}
+
+/// The first values sent (`firstValues`): what the database keeps up may begin.
+pub fn ClientCore::maint_begin(self : ClientCore) -> Unit {
+  self.maint.begun = true
+}
+
+pub fn ClientCore::maint_begun(self : ClientCore) -> Bool {
+  self.maint.begun
+}
+
+/// A page's subscription answered (`core_runtime`'s `deliver_request`): the first views may be out.
+pub fn ClientCore::maint_viewed(self : ClientCore) -> Unit {
+  self.maint.viewed = true
+}
+
+pub fn ClientCore::maint_was_viewed(self : ClientCore) -> Bool {
+  self.maint.viewed
+}
+
+/// Whether the upkeep still waits for what a frame is to take (`waiting`, store.ts `firstWaits`): `Some(ms)` it does, for
+/// at most so much longer; `None` it does not (nothing waits, or it has waited `MAINT_FIRST_WAIT_MOST_MS`: a frame
+/// never taken holds nothing for good).
+pub fn ClientCore::maint_first_waits(self : ClientCore, now : Int64, waiting : Bool) -> Option[Int64] {
+  if !waiting {
+    self.maint.first_since = None
+    return None
+  }
+  let since = match self.maint.first_since {
+    Some(t) => t
+    None => {
+      self.maint.first_since = Some(now)
+      now
+    }
+  }
+  let left = since + store::MAINT_FIRST_WAIT_MOST_MS - now
+  if left > 0L { Some(left) } else { None }
+}
+
+/// Every task's end since last taken told (`core.maint`), a step that failed as an error (its kind alone).
+pub fn ClientCore::maint_tell(self : ClientCore) -> Unit {
+  for t in self.maint_take_told() {
+    let attrs = [
+      ("stillfail.task", base_codec::json_str(t.task)),
+      ("stillfail.steps", base_codec::json_int(t.steps)),
+      ("stillfail.tries", base_codec::json_int(t.tries)),
+      ("stillfail.opens", base_codec::json_int(t.opens)),
+      ("stillfail.forced", base_codec::json_bool(t.forced)),
+      ("stillfail.ms", base_codec::json_int64(t.ms)),
+      ("stillfail.outcome", base_codec::json_str(t.outcome)),
+    ]
+    if t.kind != "" {
+      attrs.push(("stillfail.kind", base_codec::json_str(t.kind)))
+    }
+    // (an error only where it is not what the device is in: no room, the database busy are told alone, `failed`)
+    let error = t.outcome == "failed" && t.kind != "full" && t.kind != "busy"
+    self.client_reports.record("core.maint", attrs, status_code=if error { 2 } else { 1 })
+  }
+}
+
+/// Whether the core runs on the web (its worker's SQLite rewrites in memory: `vacuum_again_worth`'s limit; its steps'
+/// budget `MAINT_STEP_MS_WEB`), as its host says it as it is made (`core_runtime`'s `runtime_web`), before any call can
+/// register a task.
+pub fn ClientCore::set_maint_web(self : ClientCore, web : Bool) -> Unit {
+  self.maint.web = web
+}
+
+/// Whether the core runs on the web (`set_maint_web`).
+pub fn ClientCore::maint_web(self : ClientCore) -> Bool {
+  self.maint.web
+}
+
+/// One step of the register (`Maint.run`'s loop body): `None` nothing to do now (nothing pending, or the first values
+/// not sent yet), `Some(0)` a step taken (or the next may go at once: after one interrupted, the host's queued messages
+/// go first, `core_pion.c`), `Some(ms)` the next not before then (a step stuck at its least backed off, and no other
+/// task may go now). `quiet` none: nothing asks.
+pub fn ClientCore::maint_turn(self : ClientCore, now : Int64, quiet : Option[store::MaintQuiet], web : Bool) -> Option[Int64] {
+  self.maint.web = web
+  self.maint.last_stepped_name = ""
+  if self.maint.pending.length() == 0 || !self.maint.begun {
+    return None
+  }
+  if self.db.is_read_only() || self.membership.is_unauthenticated() {
+    self.maint.pending = []
+    return None
+  }
+  let names : Array[String] = []
+  for p in self.maint.pending {
+    names.push(p.name)
+  }
+  let skip : Map[String, Bool] = Map::new()
+  let mut at : Option[Int64] = None
+  let mut force = false
+  let mut pick : Option[MaintTask] = None
+  while true {
+    let i = store::maint_next_of(names, skip)
+    if i < 0 {
+      break
+    }
+    let t = self.maint.pending[i]
+    let spec = match store::maint_spec_of(t.name) {
+      Some(s) => s
+      None => {
+        skip.set(t.name, true)
+        continue
+      }
+    }
+    if t.not_before > now {
+      skip.set(t.name, true)
+      at = Some(match at { Some(a) => if a < t.not_before { a } else { t.not_before }; None => t.not_before })
+      continue
+    }
+    if !spec.whole {
+      pick = Some(t)
+      break
+    }
+    let k = self.maint_kept_of(t, spec)
+    let may = store::maint_whole_may(spec, k.0, k.1, quiet, now)
+    if may == 2 || (may == 1 && !self.maint_cooling(t.name, quiet)) {
+      force = may == 2
+      pick = Some(t)
+      break
+    }
+    skip.set(t.name, true)
+    // (waiting out the quiet it was interrupted in: looked at again as someone asks or a page shows or hides)
+    if may != 0 {
+      continue
+    }
+    match quiet {
+      Some(q) => {
+        let when = store::maint_whole_at(spec, k.0, q)
+        at = Some(match at { Some(a) => if a < when { a } else { when }; None => when })
+      }
+      None => ()
+    }
+  }
+  // (each whole task looked at this open counted in the database once, the burst settled first; where that cannot be
+  // written, nothing runs this turn)
+  let mut unsaved = false
+  for name in self.maint.kept.keys() {
+    if !self.maint.saved.contains(name) {
+      unsaved = true
+    }
+  }
+  if unsaved {
+    match self.db.flush_soon() {
+      sql::SqlResult::Err(_) => return Some(1000L)
+      sql::SqlResult::Ok(_) => ()
+    }
+    for name in self.maint.kept.keys() {
+      if self.maint.saved.contains(name) {
+        continue
+      }
+      let k = self.maint.kept.get(name).unwrap_or((0, 0))
+      match store::put_meta(self.db, store::maint_kept_key(name), store::maint_kept_json(k.0, k.1)) {
+        sql::SqlResult::Err(_) => return Some(1000L)
+        sql::SqlResult::Ok(_) => self.maint.saved.set(name, true)
+      }
+    }
+    return Some(0L)
+  }
+  let t = match pick {
+    Some(t) => t
+    None => return match at { Some(a) => Some(if a > now { a - now } else { 0L }); None => None }
+  }
+  // (the burst settled first: one whose commit failed is held, its stations' cursors with it, and no step begins)
+  match self.db.flush_soon() {
+    sql::SqlResult::Err(_) => return Some(1000L)
+    sql::SqlResult::Ok(_) => ()
+  }
+  let spec = store::maint_spec_of(t.name).unwrap_or(store::MaintSpec::{ name: t.name, whole: false, never: true, recurring: false, after: [], n: 1, least: 1 })
+  let size = match self.maint.sizes.get(t.name) {
+    Some(s) => s
+    None => {
+      let s = store::MaintSize::new(spec)
+      self.maint.sizes.set(t.name, s)
+      s
+    }
+  }
+  let b = store::maint_budget_of(web, force, spec.whole)
+  self.maint.last_stepped_name = t.name
+  // (the room's keeping halves its own part as it runs out, its size always its least: stuck only at one item a step)
+  let keep_least = match t.job {
+    MaintJob::Keep => match self.maint.keep { Some(r) => r.chunk <= 1; None => false }
+    _ => true
+  }
+  let stepped = self.maint_step(t, b, size.n)
+  self.maint.last = self.rt.now()
+  let was = self.maint.spent.get(t.name).unwrap_or((0, 0, 0L))
+  let outs = match stepped { store::MaintStepped::Out => 1; _ => 0 }
+  self.maint.spent.set(t.name, (was.0 + 1, was.1 + outs, was.2 + (self.maint.last - now)))
+  match stepped {
+    store::MaintStepped::More(more) => {
+      size.held()
+      if t.stuck_outs > 0 {
+        t.stuck_outs = 0
+        t.not_before = 0L
+      }
+      if !more {
+        self.maint_ended(t, spec, force, "done")
+        self.maint_drop(t)
+      }
+    }
+    store::MaintStepped::Out =>
+    if spec.whole {
+      // (once a quiet: not tried again in it)
+      let k = self.maint.kept.get(t.name).unwrap_or((0, 0))
+      let k2 = (k.0 + 1, k.1)
+      self.maint.kept.set(t.name, k2)
+      if !spec.never {
+        match store::put_meta(self.db, store::maint_kept_key(t.name), store::maint_kept_json(k2.0, k2.1)) {
+          sql::SqlResult::Err(_) => ()
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
+      match quiet {
+        Some(q) => self.maint.cooled.set(t.name, (q.since, q.hidden))
+        None => ()
+      }
+      self.maint_told(t, force, "preempted")
+    } else if size.ran_out() {
+      // (stuck at its least: the others go first)
+      let left : Array[MaintTask] = []
+      for p in self.maint.pending {
+        if p.name != t.name { left.push(p) }
+      }
+      left.push(t)
+      self.maint.pending = left
+      // (and it waits before it is tried again, longer each time it is, told once as it stays stuck)
+      if keep_least {
+        t.stuck_outs = t.stuck_outs + 1
+        t.not_before = self.maint.last + maint_stuck_backoff_ms(t.stuck_outs)
+        if t.stuck_outs == MAINT_STUCK_TELL_AT {
+          self.maint_told(t, force, "stuck")
+        }
+        return self.maint_due_after(self.maint.last)
+      }
+    }
+    store::MaintStepped::Refused(_) => {
+      self.maint_ended(t, spec, force, "refused")
+      self.maint_drop(t)
+    }
+    store::MaintStepped::Failed(kind) => {
+      // (let go of for this open, told as an error by its kind alone)
+      self.maint_ended(t, spec, force, "failed", kind=kind)
+      self.maint_drop(t)
+    }
+  }
+  Some(0L)
+}
+
+/// What `maint_turn` says after a task began to wait out its backoff: `Some(0)` where another task may go now (none
+/// held behind it), else when the soonest is due.
+fn ClientCore::maint_due_after(self : ClientCore, now : Int64) -> Option[Int64] {
+  let mut due : Option[Int64] = None
+  for p in self.maint.pending {
+    if p.not_before <= now {
+      return Some(0L)
+    }
+    due = Some(match due { Some(d) => if d < p.not_before { d } else { p.not_before }; None => p.not_before })
+  }
+  match due { Some(d) => Some(d - now); None => Some(0L) }
+}
+
+/// One step of task `t` under budget `b`, `n` its size.
+fn ClientCore::maint_step(self : ClientCore, t : MaintTask, b : Option[sql::Budget], n : Int) -> store::MaintStepped {
+  let db = self.db
+  match t.job {
+    MaintJob::ChatIndex(name) => store::maint_chat_index(db, b, name)
+    MaintJob::LogIndex(name) => store::maint_log_index(db, b, name)
+    MaintJob::ChatDerive => {
+      let s = store::maint_chat_derive(db, b, n)
+      match s {
+        store::MaintStepped::More(false) => self.jobs_kept.chat_remade = true
+        _ => ()
+      }
+      s
+    }
+    MaintJob::ChatCounts => store::maint_chat_counts(db, b)
+    MaintJob::Remake => {
+      let s = store::maint_remake(db, b, n)
+      match s {
+        // (every read of `chat_agent` or `chat_tag` read again: told at the drain's next turn, `touched_refresh`)
+        store::MaintStepped::More(false) => self.jobs_kept.chat_remade = true
+        _ => ()
+      }
+      s
+    }
+    MaintJob::EntryThings => store::maint_entry_things(db, b, n)
+    MaintJob::SaidFill => {
+      let s = store::maint_said_fill(db, b, n)
+      match s {
+        store::MaintStepped::More(false) => self.jobs_kept.chat_remade = true
+        _ => ()
+      }
+      s
+    }
+    MaintJob::SlackFill => {
+      let (s, changed) = store::maint_slack_fill(db, b, n, slack_read_item)
+      for item in changed {
+        let (st, sess) = item
+        self.transcripts.slack_touched.set(tk(st, sess), (st, sess))
+        self.transcripts.drop_slack_said_cache(tk(st, sess))
+      }
+      s
+    }
+    MaintJob::SlackWho => {
+      let s = store::maint_slack_who(db, b, n)
+      match s {
+        store::MaintStepped::More(false) => self.jobs_kept.chat_remade = true
+        _ => ()
+      }
+      s
+    }
+    MaintJob::SlackIdentity => {
+      let s = store::maint_slack_identity(db, b, n)
+      match s {
+        store::MaintStepped::More(false) => self.jobs_kept.chat_remade = true
+        _ => ()
+      }
+      s
+    }
+    MaintJob::SlackBot => {
+      let (s, changed) = store::maint_slack_bot(db, b, slack_read_item)
+      match changed {
+        Some((st, sess)) => {
+          self.transcripts.slack_touched.set(tk(st, sess), (st, sess))
+          self.transcripts.drop_slack_said_cache(tk(st, sess))
+        }
+        None => ()
+      }
+      s
+    }
+    MaintJob::LogRecount => {
+      let s = store::maint_log_recount(db, b)
+      // (counted anew as it ends, as `#recount`'s `ended`)
+      if !(s is store::MaintStepped::Out) {
+        self.maint_count_logs()
+      }
+      s
+    }
+    MaintJob::MdCopy => store::maint_md_copy(db, b, n)
+    MaintJob::MdSwap => {
+      let result = store::maint_md_swap(db, b)
+      if result is store::MaintStepped::More(false) { self.maint_count_logs() }
+      result
+    }
+    MaintJob::LogBytes => store::maint_log_bytes(db, b, n)
+    MaintJob::Prune => {
+      // (counted again from its first step on, as it begins: `pruneTask`)
+      if !t.begun {
+        t.begun = true
+        let _ = self.jobs_kept.count.count(true)
+      }
+      let (s, at) = store::maint_prune(db, b, t.after, n, fn(st : String, id : String) -> Bool { self.job_shown(st, id) })
+      match s {
+        store::MaintStepped::More(true) => {
+          t.after = at
+          self.jobs_kept.steps += 1
+        }
+        _ => ()
+      }
+      s
+    }
+    MaintJob::Vacuum => store::maint_vacuum(db, b)
+    MaintJob::VacuumAgain(first) => store::maint_vacuum_again(db, b, self.maint.web, first=first)
+    MaintJob::Trim => if store::freelist_pages(db) < t.least { store::MaintStepped::More(false) } else { store::maint_trim(db, b, n) }
+    MaintJob::Keep => self.transcript_keep_part(b)
+    MaintJob::ChatFind => self.chat_find_maint_step(b, n)
+    MaintJob::MdUpgrade =>
+    match self.md_upgrade_turn() {
+      None => store::MaintStepped::More(false)
+      Some(d) => {
+        if d > 0L {
+          t.not_before = self.rt.now() + d
+        }
+        store::MaintStepped::More(true)
+      }
+    }
+    MaintJob::UsageRollup => {
+      let offset = self.utc_offset_min
+      let rkeys : Array[String] = []
+      for d in present::USAGE_ROLLUP_DAYS {
+        rkeys.push(present::usage_rollup_key(offset, days=d))
+      }
+      let today = present::usage_local_day(self.rt.now(), offset)
+      let rkey = rkeys.join("\u{1}")
+      if self.maint.rollup_key != rkey {
+        self.maint.rollup_key = rkey
+        self.maint.rollup_after = ""
+      }
+      let mut corrupt_pick : Option[String] = None
+      for k in self.usage_memo.corrupt_rollups.keys() {
+        match corrupt_pick {
+          None => corrupt_pick = Some(k)
+          Some(cur) => if k < cur { corrupt_pick = Some(k) }
+        }
+      }
+      // (which of its windows' rollups a station lacks: those alone made and written, the rest left as they are)
+      let lacking : Map[String, Bool] = Map::new()
+      let (target_opt, is_corrupt) = match corrupt_pick {
+        Some(st) => {
+          // (the windows found unreadable, by table: their keys in this zone)
+          let tables = self.usage_memo.corrupt_keys.get(st)
+          for k in rkeys {
+            match tables {
+              Some(ts) => if present::ch_has(ts, store::usage_rollup_table(k)) { lacking.set(k, true) }
+              None => lacking.set(k, true)
+            }
+          }
+          (Some(st), true)
+        }
+        None => match store::first_station_lacking_usage_rollups(db, rkeys, self.maint.rollup_after) {
+          sql::SqlResult::Err(e) => return store::MaintStepped::Failed(store::maint_error_kind(e.message))
+          sql::SqlResult::Ok(Some((addr, flags))) => {
+            for f in flags { if f.1 { lacking.set(f.0, true) } }
+            (Some(addr), false)
+          }
+          sql::SqlResult::Ok(None) => (None, false)
+        }
+      }
+      match target_opt {
+        Some(st) => {
+          let fallback_station = fn() -> store::MaintStepped {
+            if is_corrupt {
+              self.usage_memo.corrupt_rollups.remove(st)
+              self.usage_memo.corrupt_keys.remove(st)
+            } else {
+              self.maint.rollup_after = st
+            }
+            self.usage_memo.mark_rollup_fallback(st, offset, today)
+            self.notify_usage_consumers(st)
+            store::MaintStepped::More(true)
+          }
+          match store::get_station_doc(db, st, kind="usage") {
+            sql::SqlResult::Err(e) => store::MaintStepped::Failed(store::maint_error_kind(e.message))
+            sql::SqlResult::Ok(Some(row)) => match base_codec::json_parse(row.json) {
+              // The windows' rollups it lacks of the one record parsed (`kept.ts` `backfillSome`), each in its own
+              // table, the one kept there of another time zone's replaced.
+              base_codec::JsonParseResult::Ok(fdoc) => {
+                // (those it lacks alone, in one pass)
+                let made : Array[(String, base_codec::Json)] = []
+                let wanted : Array[Int] = []
+                for i in 0..<rkeys.length() {
+                  if lacking.contains(rkeys[i]) {
+                    wanted.push(present::USAGE_ROLLUP_DAYS[i])
+                  }
+                }
+                for built in present::build_usage_rollups(fdoc, offset, wanted) {
+                  let (w, rollup) = built
+                  match rollup {
+                    Some(rdoc) if present::rollup_covers_today(rdoc, today) => made.push((present::usage_rollup_key(offset, days=w), rdoc))
+                    _ => return fallback_station()
+                  }
+                }
+                let can_trust_gen = db.verified_tables.contains("station_fit") && !db.is_read_only()
+                for pair in made {
+                  let rjson = base_codec::json_stringify(pair.1)
+                  match store::put_usage_rollup(db, st, pair.0, rjson) {
+                    sql::SqlResult::Err(e) => return store::MaintStepped::Failed(store::maint_error_kind(e.message))
+                    sql::SqlResult::Ok(_) => {
+                      self.usage_memo.next_rev += 1L
+                      let rentry = UsageDocCached::{
+                        raw_json: if can_trust_gen { None } else { Some(rjson) },
+                        raw_doc: pair.1,
+                        read: present::UsageRead::Said(pair.1),
+                        index: None,
+                        rev: self.usage_memo.next_rev,
+                      }
+                      self.usage_memo.put_rollup(st, pair.0, rentry)
+                    }
+                  }
+                }
+                if !is_corrupt {
+                  self.maint.rollup_after = st
+                } else {
+                  // (every window found unreadable made again: none left to make, never asked again)
+                  self.usage_memo.corrupt_rollups.remove(st)
+                  self.usage_memo.corrupt_keys.remove(st)
+                }
+                self.usage_memo.clear_rollup_fallback(st)
+                self.notify_usage_consumers(st)
+                store::MaintStepped::More(true)
+              }
+              base_codec::JsonParseResult::Err(_) => fallback_station()
+            }
+            sql::SqlResult::Ok(None) => {
+              if is_corrupt {
+                self.usage_memo.corrupt_rollups.remove(st)
+                self.usage_memo.corrupt_keys.remove(st)
+              } else {
+                self.maint.rollup_after = st
+              }
+              store::MaintStepped::More(true)
+            }
+          }
+        }
+        None => {
+          self.maint.rollup_after = ""
+          store::MaintStepped::More(false)
+        }
+      }
+    }
+  }
+}
+
+/// One step of the room's keeping (`room.keep`): first whether it is still past its room (what the transcripts take
+/// counted once), then the transcripts least recently used asked for, `most` at once, those no page shows or reads let go
+/// of one after another, at most `chunk` of a transcript's items a step; all of them shown or read, more asked for, until
+/// none is left to ask for.
+fn ClientCore::transcript_keep_part(self : ClientCore, b : Option[sql::Budget]) -> store::MaintStepped {
+  let run = match self.maint.keep {
+    Some(r) => r
+    None => return store::MaintStepped::More(false)
+  }
+  if self.transcripts.epoch != run.epoch {
+    self.maint.keep = None
+    return store::MaintStepped::More(false)
+  }
+  if !run.begun {
+    run.begun = true
+    let cap = self.transcript_room_cap()
+    if !self.transcripts_past(cap) {
+      self.transcript_keep_ended(run.epoch, false)
+      self.maint.keep = None
+      return store::MaintStepped::More(false)
+    }
+    run.to = room_kept_to(cap)
+    run.left = store::transcripts_used(self.db)
+  }
+  if run.at >= run.logs.length() {
+    let asked = store::transcripts_by_use(self.db, run.most)
+    let logs : Array[(String, String)] = []
+    for l in asked {
+      if !run.gone.contains(tk(l.0, l.1)) && !self.transcript_read_now(l.0, l.1) {
+        logs.push(l)
+      }
+    }
+    if logs.length() == 0 {
+      if asked.length() >= run.most {
+        run.most = run.most * 4
+        return store::MaintStepped::More(true)
+      }
+      self.transcript_keep_ended(run.epoch, true)
+      self.maint.keep = None
+      return store::MaintStepped::More(false)
+    }
+    run.logs = logs
+    run.at = 0
+  }
+  let (st, key) = run.logs[run.at]
+  // (a chat may have opened since the batch was read)
+  if self.transcript_read_now(st, key) {
+    run.chunk = store::TRANSCRIPT_EVICT_CHUNK
+    run.at += 1
+    return store::MaintStepped::More(true)
+  }
+  // (a part of its items deleted in a step of its own, under the budget: one out of it is tried again with half as many,
+  // so a step always ends and the transcript is let go of however long it is)
+  let bytes_before = match run.left {
+    Some(_) => store::transcript_bytes(self.db, st, key)
+    None => 0L
+  }
+  let still = match store::transcript_evict_chunk_step(self.db, b, st, key, limit=run.chunk) {
+    store::MaintStepped::More(m) => m
+    store::MaintStepped::Out => {
+      run.chunk = if run.chunk > 1 { run.chunk / 2 } else { 1 }
+      return store::MaintStepped::Out
+    }
+    other => return other
+  }
+  let k = tk(st, key)
+  // (marked let go of with its first part: what is held of it in memory goes with it)
+  self.transcripts.timelines.remove(k)
+  self.transcripts.spans.remove(k)
+  self.transcript_room_evicted_loaded()
+  self.transcripts.room.evicted.set(k, true)
+  run.left = match run.left {
+    Some(n) => Some(n - (bytes_before - store::transcript_bytes(self.db, st, key)))
+    None => None
+  }
+  if still {
+    return store::MaintStepped::More(true)
+  }
+  // (the size of a transcript's items is its own: the next is let go of a whole part a step again)
+  run.chunk = store::TRANSCRIPT_EVICT_CHUNK
+  run.at += 1
+  run.gone.set(k, true)
+  self.transcripts.room.gone.push(k)
+  let within = match run.left {
+    Some(n) => n <= run.to
+    None => !self.transcripts_past(run.to)
+  }
+  if within {
+    self.transcript_keep_ended(run.epoch, false)
+    self.maint.keep = None
+    return store::MaintStepped::More(false)
+  }
+  store::MaintStepped::More(true)
+}

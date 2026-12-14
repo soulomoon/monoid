@@ -1,9 +1,7 @@
-// Unit tests for `stillfail_reports_win.c`'s pure C logic: `apps/mbui/core/reports_test_win.c`'s JSON, UUID, timestamp,
-// reports.json, crash-file and watchdog cases (the same port, kept 1:1) plus the borrowed UTF-8 `(ptr, len)` entry's
-// slicing (`sf_utf8_dup`, `sf_utf8_is`) and the crash/hang details Cloud Trace is told (`sf_win_format_trace_detail`).
+// Windows host preferences, crash records, watchdog, UTF-8 slices and Cloud Trace details.
 // Built and run on any OS, e.g.
 // `cc -Wall -Wextra -Werror -std=c11 pion/app/packages/stillfail_host/native/stillfail_reports_win_test.c`
-// (CI: `pion-ui-check` on Linux, `pion-app-host-windows` with clang for x86_64-pc-windows-msvc).
+// (CI: `pion-ui-check` on Linux, `pion-app-host-windows-arm64` with clang for x86_64-pc-windows-msvc).
 
 #ifndef SF_REPORTS_PURE
 #define SF_REPORTS_PURE
@@ -29,16 +27,6 @@ static void check_eq(const char *what, const char *got, const char *want) {
   }
 }
 
-static void test_json_escape(void) {
-  sf_buf b;
-  sf_buf_init(&b, 16);
-  const char input[] = "a\"b\\c\bd\fe\nf\rg\th\x01\x1f中文";
-  sf_buf_put_json_str(&b, input);
-  char *out = sf_buf_take(&b);
-  check_eq("json escape", out, "\"a\\\"b\\\\c\\bd\\fe\\nf\\rg\\th\\u0001\\u001f中文\"");
-  free(out);
-}
-
 static void test_uuid_and_iso(void) {
   uint8_t z[16];
   memset(z, 0, sizeof z);
@@ -60,122 +48,34 @@ static void test_uuid_and_iso(void) {
   check_eq("iso utc", ts, "2026-11-21T05:07:09.042Z");
 }
 
-static void test_batch_exception(void) {
-  const char *here = "{\"release\":\"0.1.10925 (10925)\",\"app\":\"windows\",\"$os\":\"Windows\"}";
-  char *j = sf_win_build_batch_exception("phc_key", "acct-1", "11111111-2222-4333-8444-555555555555",
-                                         "2026-11-21T12:00:00.000Z", "CoreFailed", "boom \"line\"\n2", "core_failed", here);
-  check("exception non-null", j != NULL);
-  const char *want =
-      "{\"api_key\":\"phc_key\",\"batch\":[{\"event\":\"$exception\",\"distinct_id\":\"acct-1\","
-      "\"uuid\":\"11111111-2222-4333-8444-555555555555\",\"timestamp\":\"2026-11-21T12:00:00.000Z\","
-      "\"properties\":{\"release\":\"0.1.10925 (10925)\",\"app\":\"windows\",\"$os\":\"Windows\","
-      "\"reason\":\"core_failed\",\"$exception_level\":\"error\",\"$exception_list\":[{\"type\":\"CoreFailed\","
-      "\"value\":\"boom \\\"line\\\"\\n2\",\"mechanism\":{\"handled\":true,\"synthetic\":true,\"type\":\"stillfail\"}}]}}]}";
-  check_eq("CoreFailed batch", j, want);
-  free(j);
-
-  // Empty here_json should not produce a leading comma
-  char *j2 = sf_win_build_batch_exception("phc_key", "windows-anonymous", "00000000-0000-4000-8000-000000000000",
-                                          "2026-11-21T12:00:00.000Z", "UiFault", "layout", "ui_fault", "{}");
-  check("UiFault empty here non-null", j2 != NULL);
-  check("UiFault no stray comma", j2 && strstr(j2, "\"properties\":{\"reason\":\"ui_fault\"") != NULL);
-  free(j2);
-
-  // UTF-8 safe truncation at 1000 bytes: 998 ASCII 'a' + 3-byte Chinese "中" (0xE4 0xB8 0xAD) + 'z'
-  // Byte 998..1000 straddles 1000, so truncation must stop at 998.
-  char big[1100];
-  memset(big, 'a', 998);
-  memcpy(big + 998, "\xE4\xB8\xAD", 3);
-  big[1001] = 'z';
-  big[1002] = '\0';
-  check("utf8 trunc straddling 3-byte char", sf_utf8_trunc_len(big, 1000) == 998);
-
-  // 997 ASCII 'a' + 3-byte Chinese "中" (bytes 997,998,999) + 'z' (byte 1000) -> exact 1000 bytes kept.
-  memset(big, 'a', 997);
-  memcpy(big + 997, "\xE4\xB8\xAD", 3);
-  big[1000] = 'z';
-  big[1001] = '\0';
-  check("utf8 trunc exact 3-byte boundary", sf_utf8_trunc_len(big, 1000) == 1000);
-
-  // 998 ASCII 'a' + 4-byte emoji U+1F600 (0xF0 0x9F 0x98 0x80) -> stops at 998.
-  memset(big, 'a', 998);
-  memcpy(big + 998, "\xF0\x9F\x98\x80", 4);
-  big[1002] = '\0';
-  check("utf8 trunc straddling 4-byte char", sf_utf8_trunc_len(big, 1000) == 998);
-
-  char *j3 = sf_win_build_batch_exception("phc_key", "acct-1", "00000000-0000-4000-8000-000000000000",
-                                          "2026-11-21T12:00:00.000Z", "CoreFailed", big, "core_failed", "{}");
-  check("truncated batch non-null", j3 != NULL);
-  const char *vpos = j3 ? strstr(j3, "\"value\":\"") : NULL;
-  check("truncated value present", vpos != NULL);
-  if (vpos) {
-    vpos += 9;
-    const char *vend = strchr(vpos, '"');
-    check("truncated value length 998", vend != NULL && (size_t)(vend - vpos) == 998);
-  }
-  free(j3);
-}
-
-static void test_batch_hang(void) {
-  const char *here = "{\"app\":\"windows\",\"$os\":\"Windows\"}";
-  const char *payload = "  {\"ms\":420,\"slow_frames\":[12,34],\"unheld\":{\"chat\":[3,1024]}}  ";
-  char *j = sf_win_build_batch_hang("phc_key", "acct-1", "11111111-2222-4333-8444-555555555555",
-                                    "2026-11-21T12:00:00.000Z", "ui_hang", payload, here);
-  const char *want =
-      "{\"api_key\":\"phc_key\",\"batch\":[{\"event\":\"ui_hang\",\"distinct_id\":\"acct-1\","
-      "\"uuid\":\"11111111-2222-4333-8444-555555555555\",\"timestamp\":\"2026-11-21T12:00:00.000Z\","
-      "\"properties\":{\"app\":\"windows\",\"$os\":\"Windows\","
-      "\"ms\":420,\"slow_frames\":[12,34],\"unheld\":{\"chat\":[3,1024]}}}]}";
-  check_eq("ui_hang batch", j, want);
-  free(j);
-
-  // Empty payload `{}` should not leave a trailing comma
-  char *j_empty = sf_win_build_batch_hang("phc_key", "acct-1", "11111111-2222-4333-8444-555555555555",
-                                          "2026-11-21T12:00:00.000Z", "ui_hang_summary", " { } ", here);
-  const char *want_empty =
-      "{\"api_key\":\"phc_key\",\"batch\":[{\"event\":\"ui_hang_summary\",\"distinct_id\":\"acct-1\","
-      "\"uuid\":\"11111111-2222-4333-8444-555555555555\",\"timestamp\":\"2026-11-21T12:00:00.000Z\","
-      "\"properties\":{\"app\":\"windows\",\"$os\":\"Windows\"}}]}";
-  check_eq("ui_hang_summary empty payload", j_empty, want_empty);
-  free(j_empty);
-
-  // Invalid payloads rejected
-  check("reject NULL payload", sf_win_build_batch_hang("k", "d", "u", "t", "ui_hang", NULL, here) == NULL);
-  check("reject empty payload", sf_win_build_batch_hang("k", "d", "u", "t", "ui_hang", "", here) == NULL);
-  check("reject array payload", sf_win_build_batch_hang("k", "d", "u", "t", "ui_hang", "[1,2]", here) == NULL);
-  check("reject unclosed payload", sf_win_build_batch_hang("k", "d", "u", "t", "ui_hang", "{\"a\":1", here) == NULL);
-  check("reject scalar payload", sf_win_build_batch_hang("k", "d", "u", "t", "ui_hang", "123", here) == NULL);
-}
-
 static void test_reports_json_roundtrip(void) {
   int reporting = -1;
-  char acct[128];
+  int comma = -1;
 
-  sf_win_parse_reports_json(NULL, &reporting, acct, sizeof acct);
+  sf_win_parse_reports_json(NULL, &reporting, &comma);
   check("null defaults reporting=1", reporting == 1);
-  check_eq("null defaults account empty", acct, "");
+  check("null defaults commaLook=0", comma == 0);
 
-  sf_win_parse_reports_json("{}", &reporting, acct, sizeof acct);
+  sf_win_parse_reports_json("{}", &reporting, &comma);
   check("empty obj defaults reporting=1", reporting == 1);
-  check_eq("empty obj defaults account empty", acct, "");
 
   sf_win_parse_reports_json(" { \"sent\" : [\"id1\", \"id2\"], \"reporting\" : false , \"account\" : \"user\\\"a\\\\b\" } ",
-                            &reporting, acct, sizeof acct);
+                            &reporting, &comma);
   check("parse reporting=false", reporting == 0);
-  check_eq("parse escaped account", acct, "user\"a\\b");
+  check("no commaLook kept: off", comma == 0);
 
-  char *fmt = sf_win_format_reports_json(0, "user\"a\\b");
-  check_eq("format reports.json", fmt, "{\"reporting\":false,\"account\":\"user\\\"a\\\\b\"}");
+  const char *fmt = sf_win_format_reports_json(0, 0);
+  check_eq("only the preference persists", fmt, "{\"reporting\":false}");
   int r2 = 1;
-  char a2[128];
-  sf_win_parse_reports_json(fmt, &r2, a2, sizeof a2);
+  sf_win_parse_reports_json(fmt, &r2, NULL);
   check("roundtrip reporting=0", r2 == 0);
-  check_eq("roundtrip account", a2, "user\"a\\b");
-  free(fmt);
+  check_eq("reporting enabled", sf_win_format_reports_json(1, 0), "{\"reporting\":true}");
 
-  char *fmt2 = sf_win_format_reports_json(1, "");
-  check_eq("format reports.json without account", fmt2, "{\"reporting\":true}");
-  free(fmt2);
+  const char *both = sf_win_format_reports_json(1, 1);
+  check_eq("Comma's look kept beside it", both, "{\"reporting\":true,\"commaLook\":true}");
+  int r3 = 0, c3 = 0;
+  sf_win_parse_reports_json(both, &r3, &c3);
+  check("roundtrip commaLook=1", r3 == 1 && c3 == 1);
 }
 
 static void test_exception_names_and_crash_json(void) {
@@ -223,20 +123,6 @@ static void test_exception_names_and_crash_json(void) {
   check_eq("parsed frame 1 mod", parsed.frames[1].module, "stillfail_shell.dll");
   check("parsed frame 1 off", parsed.frames[1].offset == 0x5678);
 
-  char fp[256];
-  sf_win_build_crash_fingerprint(&parsed, fp, sizeof fp);
-  check_eq("crash fingerprint", fp, "windows:EXCEPTION_ACCESS_VIOLATION:stillfail.exe + 0x1234|stillfail_shell.dll + 0x5678");
-
-  const char *here = "{\"app\":\"windows\",\"$os\":\"Windows\"}";
-  char *batch = sf_win_build_batch_crash("phc_key", "acct-1", &parsed, here);
-  check("crash batch non-null", batch != NULL);
-  check("crash batch fatal", batch && strstr(batch, "\"$exception_level\":\"fatal\"") != NULL);
-  check("crash batch reason", batch && strstr(batch, "\"reason\":\"crash\"") != NULL);
-  check("crash batch fp", batch && strstr(batch, "\"$exception_fingerprint\":\"windows:EXCEPTION_ACCESS_VIOLATION:stillfail.exe + 0x1234|stillfail_shell.dll + 0x5678\"") != NULL);
-  check("crash batch seh mechanism", batch && strstr(batch, "\"type\":\"seh\"") != NULL);
-  free(batch);
-
-  // watchdog_hang record roundtrip & batch
   sf_win_crash_rec wd;
   memset(&wd, 0, sizeof wd);
   snprintf(wd.kind, sizeof wd.kind, "watchdog_hang");
@@ -249,19 +135,7 @@ static void test_exception_names_and_crash_json(void) {
   check("watchdog json parse ok", sf_win_parse_crash_json(json_buf, &wp) == 1);
   check_eq("wd kind", wp.kind, "watchdog_hang");
   check("wd hang_ms", wp.hang_ms == 3100);
-  sf_win_build_crash_fingerprint(&wp, fp, sizeof fp);
-  check_eq("wd fingerprint", fp, "windows:MainThreadHang:watchdog");
-  char *wbatch = sf_win_build_batch_crash("phc_key", "acct-1", &wp, here);
-  check("wd batch non-null", wbatch != NULL);
-  check("wd batch reason", wbatch && strstr(wbatch, "\"reason\":\"watchdog_hang\"") != NULL);
-  check("wd batch hang_ms", wbatch && strstr(wbatch, "\"hang_ms\":3100") != NULL);
-  check("wd batch type", wbatch && strstr(wbatch, "\"type\":\"MainThreadHang\"") != NULL);
-  check("wd batch mechanism", wbatch && strstr(wbatch, "\"type\":\"watchdog\"") != NULL);
-  check("wd batch frameless omits frames", wbatch && strstr(wbatch, "\"frames\":[") == NULL);
-  check("wd batch frameless omits trace", wbatch && strstr(wbatch, "\"trace\":") == NULL);
-  free(wbatch);
 
-  // watchdog_hang record with captured frames: roundtrip, top-4 function-level fingerprint, frames & trace in batch
   sf_win_crash_rec wdf;
   memset(&wdf, 0, sizeof wdf);
   snprintf(wdf.kind, sizeof wdf.kind, "watchdog_hang");
@@ -282,22 +156,6 @@ static void test_exception_names_and_crash_json(void) {
   check_eq("wfp frame 0 mod", wfp.frames[0].module, "ntdll.dll");
   check("wfp frame 7 off", wfp.frames[7].offset == 0x1078u);
   check("wfp frame 0 func_offset", wfp.frames[0].func_offset == 0x1000u);
-  sf_win_build_crash_fingerprint(&wfp, fp, sizeof fp);
-  check_eq("wfp top-4 function fingerprint", fp,
-           "windows:MainThreadHang:ntdll.dll + 0x1000|stillfail.exe + 0x1010|stillfail.exe + 0x1020|stillfail.exe + 0x1030");
-  // Different PC offset inside the same function (same func_offset) produces identical fingerprint
-  wfp.frames[0].offset = 0x100cu;
-  char fp2[512];
-  sf_win_build_crash_fingerprint(&wfp, fp2, sizeof fp2);
-  check_eq("wfp same-func stable fingerprint", fp2, fp);
-  wfp.frames[0].offset = 0x1008u;
-  char *wfbatch = sf_win_build_batch_crash("phc_key", "acct-1", &wfp, here);
-  check("wfp batch non-null", wfbatch != NULL);
-  check("wfp batch frames", wfbatch && strstr(wfbatch, "\"frames\":[{\"binary\":\"ntdll.dll\",\"offset\":4104}") != NULL);
-  check("wfp batch trace header", wfbatch && strstr(wfbatch, "\"trace\":\"the main thread did not respond for 2.5 s\\nMain thread:\\n0   ntdll.dll + 0x1008\\n") != NULL);
-  check("wfp batch fp", wfbatch && strstr(wfbatch, "\"$exception_fingerprint\":\"windows:MainThreadHang:ntdll.dll + 0x1000|stillfail.exe + 0x1010|stillfail.exe + 0x1020|stillfail.exe + 0x1030\"") != NULL);
-  check("wfp batch error level", wfbatch && strstr(wfbatch, "\"$exception_level\":\"error\"") != NULL);
-  free(wfbatch);
 
   // Invalid crash JSON rejected
   check("reject bad kind", sf_win_parse_crash_json("{\"kind\":\"other\",\"uuid\":\"u\",\"at\":\"t\"}", &parsed) == 0);
@@ -370,7 +228,7 @@ static void test_utf8_slices(void) {
   check("is: negative", !sf_utf8_is("x", -1, "x"));
   check("is: empty word, empty slice", sf_utf8_is("x", 0, ""));
 
-  // multi-byte UTF-8 whole: an account and a JSON payload with CJK and emoji (U+1F680, 4 bytes)
+  // Multi-byte UTF-8 with CJK and emoji.
   const char *acct = "林@example.com 🚀";
   d = sf_utf8_dup(acct, (int64_t)strlen(acct));
   check_eq("dup CJK + emoji whole", d, acct);
@@ -382,22 +240,11 @@ static void test_utf8_slices(void) {
   check("dup of a cut slice keeps len bytes", d && strlen(d) == cut && memcmp(d, acct, cut) == 0);
   free(d);
 
-  // a slice carried into a hang event's JSON exactly (the payload is the app's JSON object, its CJK kept)
-  const char payload[] = "{\"ms\":2600,\"where\":\"对话列表\"}XYZ";
-  char *json = sf_utf8_dup(payload, (int64_t)(sizeof payload - 1 - 3));
-  char *body = sf_win_build_batch_hang("phc_test", "lin@example.com", "00000000-0000-4000-8000-000000000000",
-                                       "2026-01-02T03:04:05.006Z", "ui_hang", json, "{}");
-  check("hang batch carries the slice's JSON, not what follows it",
-        body && strstr(body, "\"where\":\"对话列表\"") && !strstr(body, "XYZ"));
-  free(body);
-  free(json);
-
   // what `crash_pending` answers of each crash file's kind
   check("crash mask", sf_win_crash_mask_for_kind("crash") == 1 && sf_win_crash_mask_for_kind("watchdog_hang") == 2 &&
                           sf_win_crash_mask_for_kind("memory_runaway") == 4 && sf_win_crash_mask_for_kind("hang") == 8 &&
                           sf_win_crash_mask_for_kind("hang_summary") == 0 && sf_win_crash_mask_for_kind(NULL) == 0);
 
-  // the longest account kept (`sf_signed_in`, 256 bytes): a slice of 300 bytes is copied whole first
   char big[300];
   memset(big, 'a', sizeof big);
   d = sf_utf8_dup(big, (int64_t)sizeof big);
@@ -666,12 +513,10 @@ static void test_watchdog_live_capture(void) {
 }
 #endif
 
+// What a `host_tell` of JSON goes up as: Android's Reports.java's names, an app carrying both cores' fallback too.
 int main(void) {
   test_utf8_slices();
-  test_json_escape();
   test_uuid_and_iso();
-  test_batch_exception();
-  test_batch_hang();
   test_reports_json_roundtrip();
   test_exception_names_and_crash_json();
   test_watchdog_state();

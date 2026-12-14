@@ -51,6 +51,8 @@ export function heard(inner: Inner, address: string, session: string, to: MovedT
   const thread = to === null ? null : (to.thread ?? inner.data.moved(address, session)?.thread ?? null);
   // (back: its thread here, as the station said it went)
   const back = to === null ? (inner.data.moved(address, session)?.thread ?? null) : null;
+  // (a move of it asked here is over, whatever is kept of it: moving-gate.ts)
+  if (to !== null) inner.views?.local.letGoMoveAsked(address, session);
   if (!inner.data.putMoved(address, session, to)) return;
   // Back on it: what was kept of it here as not there while it was elsewhere goes, what is shown of it asked again.
   if (to === null) inner.stations.chatHere(address, session, back);

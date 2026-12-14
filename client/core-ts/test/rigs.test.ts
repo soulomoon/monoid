@@ -17,6 +17,7 @@ import { wellFormed } from "../src/rig-form.ts";
 import { Devices, parseDevice } from "../src/devices.ts";
 import { Runner } from "../src/runtime.ts";
 import { StationAddr } from "../src/station/addr.ts";
+import { httpError } from "../src/station/requests.ts";
 import { FakeHost } from "../src/testing.ts";
 import { sha256 } from "../src/util.ts";
 import { startHarness } from "./harness.ts";
@@ -93,7 +94,7 @@ function world(own?: ConstructorParameters<typeof PersonalLock>[0]["stations"], 
   const asked: { station: string; method: string; path: string; body: any }[] = [];
   const cloudAsked: { method: string; path: string; body: any }[] = [];
   /// How each station answers: its `GET /rigs`, and whether it is reached at all.
-  const stations = new Map<string, { up: boolean; rigs: any[] }>([[ST1, { up: true, rigs: [] }], [ST2, { up: true, rigs: [] }]]);
+  const stations = new Map<string, { up: boolean; rigs: any[]; answer?: () => Effect.Effect<unknown, CoreError> }>([[ST1, { up: true, rigs: [] }], [ST2, { up: true, rigs: [] }]]);
   const invalidated: string[] = [];
   const lock = { locked: false, as: null as "lock" | "person" | null, pin: null as string | null };
   const rigs = new Rigs({
@@ -106,6 +107,7 @@ function world(own?: ConstructorParameters<typeof PersonalLock>[0]["stations"], 
       Effect.suspend(() => {
         asked.push({ station: station.station, method, path, body });
         const s = stations.get(station.station)!;
+        if (s.answer !== undefined) return s.answer();
         if (!s.up) return Effect.fail(new CoreError("network", "not reached"));
         return Effect.succeed(method === "GET" && path === "/rigs" ? { workspace: WS, rigs: s.rigs } : { ok: true, delivered: true });
       }),
@@ -131,9 +133,13 @@ test("a rig is added by a command that names its person's own lock, begun with t
   try {
     // No lock of their own yet is no step of its own (as a phone's first grant): it is begun as the first is added.
     assert.equal(w.personal.root(SUB), null);
+    assert.equal(w.rigs.value(WS).ownDeviceCount, undefined);
+    w.rigs.touched(WS);
+    assert.ok(w.invalidated.includes(`rigs ${WS}`));
     const made: any = await w.run(w.rigs.run(call("rig.add", { workspace: WS, name: "build-box" })));
     const root = w.personal.root(SUB)!;
     assert.equal(w.personal.standing(SUB), "member");
+    assert.equal(w.rigs.value(WS).ownDeviceCount, 1);
     assert.deepEqual(w.cloudAsked, [{ method: "POST", path: `/v1/workspaces/${WS}/rigs/enrollments`, body: { name: "build-box", lang: prevLang } }]);
     assert.equal(made.install, `curl -fsSL https://x/install.sh | sh -s -- tok rig:${root}`);
     assert.equal(made.installWindows, `& (irm https://x/install.ps1) tok rig:${root}`);
@@ -161,6 +167,7 @@ test("the topic: the cloud's list, with how the stations last said each rig is a
   const w = world();
   try {
     let v = w.rigs.value(WS);
+    assert.equal(v.ownDeviceCount, undefined);
     assert.deepEqual([v.locked, v.app, v.personal], [false, true, "none"]);
     assert.deepEqual(v.rigs.map((r: any) => [r.name, r.mine, r.vouched, r.reached, r.known, r.open, r.code, r.grants, r.requests]), [
       ["build-box", true, true, null, false, false, shortCode(RIG), [], []],
@@ -557,6 +564,49 @@ test("a rig added where none of pat's lock is known: fails closed with unanswere
     cloudState.down = false;
     await w.run(w.rigs.run(call("rig.add", { workspace: WS, name: "build-box" })));
     assert.equal(w.personal.standing(SUB), "member");
+  } finally {
+    w.runner.shutdown();
+  }
+});
+
+test("a coded 504 rig.noAnswer is kept instead of rig_no_station, while 200 and 4xx still win and uncoded 504 falls back", async () => {
+  const w = world();
+  try {
+    const coded504 = () => Effect.fail(httpError(504, { error: "the rig did not answer", errorCode: { key: "station.refused.rig.noAnswer" } }));
+    // 1. Coded 504 on ST1 + offline ST2 => preserves coded 504 (rig.noAnswer) instead of rig_no_station.
+    w.stations.get(ST1)!.answer = coded504;
+    w.stations.get(ST2)!.up = false;
+    const r1 = await w.runner.run(Effect.result(w.rigs.run(call("rig.log", { workspace: WS, rig: RIG }))));
+    assert.ok(Result.isFailure(r1) && r1.failure.status === 504 && r1.failure.coded?.key === "station.refused.rig.noAnswer", JSON.stringify(r1));
+    // 2. Coded 504 on ST1 + 200 on ST2 => 200 wins.
+    w.stations.get(ST2)!.up = true;
+    const r2 = await w.runner.run(Effect.result(w.rigs.run(call("rig.log", { workspace: WS, rig: RIG }))));
+    assert.ok(Result.isSuccess(r2), JSON.stringify(r2));
+    // 3. Coded 504 on ST1 + 403 on ST2 => 4xx wins over coded 504.
+    w.stations.get(ST2)!.answer = () => Effect.fail(httpError(403, { error: "not yours" }));
+    const r3 = await w.runner.run(Effect.result(w.rigs.run(call("rig.log", { workspace: WS, rig: RIG }))));
+    assert.ok(Result.isFailure(r3) && r3.failure.status === 403, JSON.stringify(r3));
+    // 4. Uncoded 504 on ST1 + offline ST2 => falls back to rig_no_station.
+    w.stations.get(ST1)!.answer = () => Effect.fail(httpError(504, { error: "gateway timeout" }));
+    w.stations.get(ST2)!.answer = undefined;
+    w.stations.get(ST2)!.up = false;
+    const r4 = await w.runner.run(Effect.result(w.rigs.run(call("rig.log", { workspace: WS, rig: RIG }))));
+    assert.ok(Result.isFailure(r4) && r4.failure.code === "rig_no_station", JSON.stringify(r4));
+    // 5. Status-less coded handshake refusal on ST1 + coded 504 on ST2 => coded 504 wins (parity with Pion).
+    const handshakeCoded = () => {
+      const e = new CoreError("lock_unconfirmed", "lock at odds");
+      e.coded = { key: "station.refused.lock.atOdds" };
+      return Effect.fail(e);
+    };
+    w.stations.get(ST1)!.answer = handshakeCoded;
+    w.stations.get(ST2)!.answer = coded504;
+    const r5 = await w.runner.run(Effect.result(w.rigs.run(call("rig.log", { workspace: WS, rig: RIG }))));
+    assert.ok(Result.isFailure(r5) && r5.failure.status === 504 && r5.failure.coded?.key === "station.refused.rig.noAnswer", JSON.stringify(r5));
+    // 6. Status-less coded handshake refusal on ST1 + offline ST2 => falls back to rig_no_station.
+    w.stations.get(ST2)!.answer = undefined;
+    w.stations.get(ST2)!.up = false;
+    const r6 = await w.runner.run(Effect.result(w.rigs.run(call("rig.log", { workspace: WS, rig: RIG }))));
+    assert.ok(Result.isFailure(r6) && r6.failure.code === "rig_no_station", JSON.stringify(r6));
   } finally {
     w.runner.shutdown();
   }

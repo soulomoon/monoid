@@ -1,0 +1,231 @@
+// The app, core and SQLite share this process. The seeded runtime drives the inbox
+// in stack_test.pion. The core_runtime queue test covers the native worker FIFO.
+import "base_codec"
+import "effect"
+import "sfbase"
+import "sql"
+import "sqlite_ffi"
+import "sync"
+import "ui"
+
+extern "C" fn fs_mono_us() -> Int64
+extern "C" fn fs_getenv(name : Ptr) -> Ptr = "getenv"
+
+fn fs_chat_count(fs : Fs) -> Int {
+  match fs.core.db.all("SELECT count(*) FROM chat WHERE station = ? AND archived = 0", params=[base_codec::json_str(FS_ST)]) {
+    sql::SqlResult::Ok(rows) => fs_json_i64(rows[0][0]).to_int()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+}
+
+// Build the indexed corpus once per size. Each click starts with the same two
+// station chats and a fresh in-memory copy so even identical messages must appear exactly once.
+fn fs_send_setup(fs : Fs, n : Int, snapshot : sqlite_ffi::Db, first : Bool) -> Int64 {
+  let th = fs_chat_of_three(fs)
+  fs.st.chat("k-2", "标题")
+  fs.run(3000, frame_ms=100)
+  let db = fs.core.db
+  if db.flush_soon() is sql::SqlResult::Err(e) { panic(e.message) }
+  let conn = match fs.sh.open_beside("account-u-alice") {
+    Ok(c) => c
+    Err(e) => panic(e)
+  }
+  if first {
+    let stmt = sync::sql_chat_upsert()
+    if db.exec("BEGIN") is sql::SqlResult::Err(e) { panic(e.message) }
+    for i in fs_chat_count(fs)..<n {
+      let id = "find-" + i.to_string()
+      let tag = if i % 2 == 0 { "alpha" } else { "beta" }
+      let doc = "{\"id\":\"\{id}\",\"session\":\"\{id}\",\"thread\":\{i + 100},\"title\":\"\{tag} \{id}\",\"tags\":[\"\{tag}\"],\"lastActiveAt\":\{1000 + i}}"
+      let zero = base_codec::json_int(0)
+      let null = base_codec::json_null()
+      if db.run(stmt, params=[
+        base_codec::json_str(FS_ST), base_codec::json_str(id), zero, base_codec::json_int(i), base_codec::json_int(i + 100),
+        base_codec::json_str(id), null, base_codec::json_int(1000 + i), null, zero, zero, zero, null, zero, zero,
+        base_codec::json_str(doc), null, zero, zero,
+      ]) is sql::SqlResult::Err(e) { panic(e.message) }
+    }
+    if db.exec("COMMIT") is sql::SqlResult::Err(e) { panic(e.message) }
+    while fs.core.chat_find_turn() {}
+    if snapshot.backup_from(conn) is Err(e) { panic(e.message) }
+  } else {
+    if conn.backup_from(snapshot) is Err(e) { panic(e.message) }
+  }
+  conn.close()
+  fs_open(fs)
+  fs.run(1200, frame_ms=100)
+  if fs_chat_count(fs) != n { panic("unexpected corpus size: \{fs_chat_count(fs)}") }
+  th
+}
+
+struct FsClick {
+  mut take_enq : Int64
+  mut take_deq : Int64
+  mut take_ok : Int64
+  mut send_enq : Int64
+  mut send_deq : Int64
+  mut send_ok : Int64
+  mut take_req : String
+  mut send_req : String
+  mut take_reply : String
+  mut send_reply : String
+}
+
+// Keep the original wire text to check each request without decoding JSON during the click.
+fn FsClick::observe(self : FsClick, request : String, event : FsWireEvent) -> Unit {
+  let at = fs_mono_us()
+  let take = request.contains("\"call\":\"composer.take\"")
+  if !take && !request.contains("\"call\":\"chat.send\"") { return }
+  match event {
+    FsWireEvent::Enqueued => {
+      if take {
+        if self.take_enq != 0L { panic("duplicate take") }
+        self.take_req = request
+        self.take_enq = at
+      } else {
+        if self.send_enq != 0L { panic("duplicate send") }
+        self.send_req = request
+        self.send_enq = at
+      }
+    }
+    FsWireEvent::Dequeued => {
+      if take {
+        if self.take_deq != 0L || request != self.take_req { panic("unexpected take dequeue") }
+        self.take_deq = at
+      } else {
+        if self.send_deq != 0L || request != self.send_req { panic("unexpected send dequeue") }
+        self.send_deq = at
+      }
+    }
+    FsWireEvent::Replied(s) => {
+      if take {
+        if self.take_deq == 0L || self.take_ok != 0L || request != self.take_req { panic("unexpected take reply") }
+        self.take_reply = s
+        self.take_ok = at
+      } else {
+        if self.send_deq == 0L || self.send_ok != 0L || request != self.send_req { panic("unexpected send reply") }
+        self.send_reply = s
+        self.send_ok = at
+      }
+    }
+  }
+}
+
+fn fs_check_reply(request : String, reply : String) -> base_codec::Json {
+  let req = fc_json(request.to_bytes())
+  let res = fc_json(reply.to_bytes())
+  guard base_codec::json_get(req, "id") is Some(id) else { panic("missing call id") }
+  guard base_codec::json_get(res, "id") is Some(got) else { panic("missing reply id") }
+  if !base_codec::json_eq(id, got) || base_codec::json_get(res, "ok").is_none() { panic("unexpected reply: " + reply) }
+  id
+}
+
+fn fs_check_words(t : ui::Tester) -> Unit {
+  let all = fs_words_of(t).join("|")
+  if all.contains("[") || all.contains("](") || all.contains("https://") || all.split("请看").length() != 2 || !all.contains("标题") {
+    panic("expected one rendered message: " + all)
+  }
+}
+
+fn fs_send_sample(seed : Int, n : Int, mention : Bool, snapshot : sqlite_ffi::Db, first : Bool) -> Array[Int64] {
+  let times = FsClick::{ take_enq: 0L, take_deq: 0L, take_ok: 0L, send_enq: 0L, send_deq: 0L, send_ok: 0L, take_req: "", send_req: "", take_reply: "", send_reply: "" }
+  let fs = Fs::new(seed, observe=Some(fn(req, event) { times.observe(req, event) }))
+  let th = fs_send_setup(fs, n, snapshot, first)
+  let core = fs.core
+  let t = fs.t
+  t.tap_text("发消息")
+  fs.run(200)
+  let search = "{\"id\":900001,\"subscribe\":{\"topic\":\"chatSearch\",\"scope\":\"\{FS_WS}\",\"query\":\"alpha beta\",\"limit\":8}}"
+  guard core.handle_wire(search) is Some((reply, _)) else { panic("no search reply") }
+  let (active, before) = core.chat_find_progress()
+  if active == 0 || !reply.contains("\"reading\":true") { panic("no active walk: " + reply) }
+  let text = if mention { "请看 [标题](https://app.still.fail/w/\{FS_WS}/s/st1/chats/k-2)" } else { "请看 标题" }
+  t.paste(text)
+  t.frame()
+  let page = sfbase::page_source_for_chat(fs.src, sfbase::ChatRef::{ station: FS_ST, session: "k-1", title: "Release notes", station_name: "Tokyo" })
+  let field = sfbase::writing(page, FS_ST + ":k-1").field
+  let shown = if mention { "请看 @标题" } else { text }
+  // Tester.words lists a tree editor's hint. The IME receives its actual display text.
+  if field.text() != shown || t.ime().1 != shown { panic("composer: " + field.text() + " IME: " + t.ime().1) }
+  let targets = t.reachable("icon:arrow-up")
+  if targets.length() != 1 { panic("send button missing or ambiguous") }
+  let (x, y) = targets[0]
+  // A tap without Tester::tap's implicit draw. No core reply can arrive before this frame.
+  let click = fs_mono_us()
+  t.touch(0, x, y)
+  t.touch(2, x, y)
+  t.frame()
+  let frame = fs_mono_us()
+  let rows = sfbase::sending_of(FS_ST + "\u{1}k-1")
+  if rows.length() != 1 || rows[0].row.text != text || field.text() != "" { panic("missed local frame: " + fs_words_of(t).join("|")) }
+  fs_check_words(t)
+  // Let the search finish one bounded turn before the inbox runs. Only the app
+  // receiving the take reply on its next frame can enqueue the send.
+  if !core.chat_find_walk_turn() { panic("search did no work") }
+  fs.rt.advance(0)
+  fs_drain(core, fs.online)
+  t.frame()
+  fs.rt.advance(0)
+  let (left, after) = core.chat_find_progress()
+  if after <= before || after - before > 2 || left == 0 { panic("walk \{before}->\{after}, left=\{left}") }
+  if click <= 0L || frame < click || times.take_enq < click || times.take_deq < times.take_enq || times.take_ok < times.take_deq ||
+  times.send_enq < times.take_ok || times.send_deq < times.send_enq || times.send_ok < times.send_deq {
+    panic("bad order: \{click} \{frame} \{times.take_enq} \{times.take_deq} \{times.take_ok} \{times.send_enq} \{times.send_deq} \{times.send_ok}")
+  }
+  // Decode outside the timed interval. Match both OKs to the original call IDs.
+  let take_id = fs_check_reply(times.take_req, times.take_reply)
+  let send_id = fs_check_reply(times.send_req, times.send_reply)
+  if base_codec::json_eq(take_id, send_id) { panic("reused call id") }
+  fs_check_words(t)
+  core.chat_find_walk_turn()
+  core.handle_wire("{\"id\":900001,\"unsubscribe\":true}")
+  fs_drain(core, fs.online)
+  fs.run(3000, frame_ms=100)
+  fs_check_words(t)
+  if fs_entries_said(fs, th, text) != 1 { panic("station did not keep one copy: " + text) }
+  fs.close()
+  [frame - click, times.take_enq - click, times.take_deq - click, times.send_enq - times.take_ok, times.send_enq - click, times.send_deq - click, times.send_ok - click, (after - before).to_int64()]
+}
+
+fn fs_send_dist(xs : Array[Int64]) -> String {
+  xs.sort()
+  let at = fn(p : Int) { xs[(xs.length() * p + 99) / 100 - 1] }
+  "p50=\{at(50)} p90=\{at(90)} p99=\{at(99)} max=\{at(100)}"
+}
+
+test "mention_send: a real click reaches chat.send during a live chatSearch" {
+  let p = fs_getenv(str_data_ptr("CHAT_FIND_BENCH\u{0}"))
+  let bench = !ptr_is_null(p) && cstr_to_str(p) == "1"
+  let warm = if bench { 5 } else { 0 }
+  let count = if bench { 100 } else { 2 }
+  let sizes = if bench { [1000, 10000] } else { [1000] }
+  let labels = ["click_to_frame_us", "click_to_take_enq_us", "click_to_take_deq_us", "take_ok_to_send_enq_us", "click_to_send_enq_us", "click_to_send_deq_us", "click_to_send_ok_us", "walk_parts"]
+  for n in sizes {
+    let snapshot = match sqlite_ffi::Db::open(":memory:", sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_CREATE) {
+      Ok(db) => db
+      Err(e) => panic(e.message)
+    }
+    let samples : Array[Array[Array[Int64]]] = [[], []]
+    let round = [0]
+    effect::for_seeds(warm + count, fn(seed) {
+      for j in 0..<2 {
+        let slot = (round[0] + j) % 2
+        let row = fs_send_sample(seed, n, slot == 1, snapshot, round[0] == 0 && j == 0)
+        if round[0] >= warm { samples[slot].push(row) }
+      }
+      round[0] += 1
+      None
+    })
+    snapshot.close()
+    for slot in 0..<2 {
+      let parts : Array[String] = []
+      if samples[slot].length() != count { panic("missing samples") }
+      for i in 0..<labels.length() {
+        let xs : Array[Int64] = []
+        for row in samples[slot] { xs.push(row[i]) }
+        parts.push(labels[i] + " " + fs_send_dist(xs))
+      }
+      ui::log("FULLSTACK_SEND n=\{n} mention=\{slot == 1} samples=\{count} " + parts.join(" "))
+    }
+  }
+}

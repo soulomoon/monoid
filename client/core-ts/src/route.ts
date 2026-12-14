@@ -6,6 +6,27 @@ import { routeBy, type TraceNames } from "./trace.ts";
 /// it too (`stillfail.station`, `stillfail.cause`, `stillfail.cancelled`); and what its host is called where no
 /// entry said (hosts/node.ts, bridge.ts and web.ts each say theirs: a core made without one is a native app's on a
 /// Mac, as it always was).
-export const TRACES: TraceNames = { scope: "stillfail-core", own: "stillfail.", service: { name: "stillfail-native", os: "macos" } };
+export const TRACES: TraceNames = {
+  scope: "stillfail-core",
+  own: "stillfail.",
+  service: { name: "stillfail-native", os: "macos" },
+  resource: { "stillfail.core_kind": "ts" },
+};
 
 export const route = routeBy(["sessions", "threads", "connects", "profiles", "logins", "workspaces", "stations", "members", "enrollments", "accounts", "asks"]);
+
+/// The names a request path's query asks by, in order, each once (`after,limit`, `from,to`): what read it was without
+/// what it read (no value, no id), so a span tells one read of a thread's entries from another. None of a preview's:
+/// the service behind it owns its query.
+export function queryKeys(path: string): string {
+  const q = path.split("#")[0]!;
+  if (q.startsWith("/preview/") || q.startsWith("/admin/api/preview/")) return "";
+  const at = q.indexOf("?");
+  if (at < 0) return "";
+  const keys: string[] = [];
+  for (const pair of q.slice(at + 1).split("&")) {
+    const key = pair.split("=")[0]!;
+    if (key !== "" && !keys.includes(key)) keys.push(key);
+  }
+  return keys.join(",");
+}

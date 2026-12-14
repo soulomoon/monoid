@@ -6,7 +6,7 @@ import { AGY_FILE_INPUT_NAME } from "./agy-file-input.ts";
 import * as format from "./format.ts";
 import * as brand from "./brand.ts";
 import { current, t } from "./i18n.ts";
-import { isProvisionalMarkdown, lineOf, markdown, markdownHere, mdKey, type MdStore } from "./markdown.ts";
+import { isProvisionalMarkdown, lineOf, markdown, markdownHere, mdForOrigin, mdKey, type MdStore } from "./markdown.ts";
 import * as present from "./present.ts";
 import { money } from "./views/usage.ts";
 import { isStationAuthor } from "./titles.ts";
@@ -41,6 +41,8 @@ export type Context = {
   agyText?: (path: string) => string | undefined;
   /// Where the trees of its Markdown are kept on the device (markdown.ts); absent: read here only.
   md?: MdStore;
+  /// Cloud/web origin for projecting `/o/` chat links without mutating `md_kept`.
+  origin?: string;
   /// Its latest turn has not ended: a waiting state it said may still be taken back.
   turnOpen?: boolean;
 };
@@ -627,8 +629,8 @@ export function parsePrompt(text: string): [Sourced[], string] {
       ts: attr(attrs, "ts") ?? "",
       text: b[0],
       thread: attr(attrs, "thread"),
-      // A person in an external chat (Slack, Feishu, WeChat, group, Comma) is told as one in Slack is.
-      slack: attr(attrs, "via") === "slack" || attr(attrs, "via") === "feishu" || attr(attrs, "via") === "weixin" || attr(attrs, "via") === "group" || attr(attrs, "via") === "comma",
+      // A person in an external chat (Slack, Feishu, WeChat, Telegram, group, Comma) is told as one in Slack is.
+      slack: attr(attrs, "via") === "slack" || attr(attrs, "via") === "feishu" || attr(attrs, "via") === "weixin" || attr(attrs, "via") === "telegram" || attr(attrs, "via") === "group" || attr(attrs, "via") === "comma",
       station: isStationAuthor(attr(attrs, "via")),
       agent: bare(attrs, "bot"),
     });
@@ -953,6 +955,12 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
     const last = items[items.length - 1];
     if (last) last[2] = i;
   };
+  const isFailedResult = (rIdx: number | null) =>
+    rIdx !== null && (timeline[rIdx]?.ok === false || /^Failed to call [\w.-]+:/.test(s(timeline[rIdx], "text")));
+  const failedOf = (step: Step) => isFailedResult(step.result);
+  let heldAt: Map<number, string> | undefined;
+  let firstHeld = timeline.length;
+  const sends: [number, string][] = [];
   timeline.forEach((e, i) => {
     const kind = s(e, "kind");
     if (kind === "tool_result") {
@@ -966,8 +974,18 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
       const [name, a] = callOf(s(e, "tool"), s(e, "text"));
       const arg = (k: string) => (typeof a?.[k] === "string" ? (a[k] as string) : null);
       const sub = flag(e, "subagent");
+      // A send can precede the post whose result it answers, and can carry text of its own.
+      if (!sub && name === "chat_post" && typeof a?.send === "string") sends.push([i, a.send]);
       if (name === "chat_post" && arg("text") !== null && !sub) {
         items.push([{ kind: "post", step }, i, i]);
+        const r = steps[step].result;
+        if (r !== null && !isFailedResult(r)) {
+          const match = /\bNot posted: [\s\S]*?\bHeld as (held-\d+)\b/.exec(s(timeline[r], "text"));
+          if (match) {
+            (heldAt ??= new Map()).set(r, match[1]);
+            firstHeld = Math.min(firstHeld, r);
+          }
+        }
         grouping = false;
         groupSteps = 0;
         groupPhase = null;
@@ -996,10 +1014,9 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
             (exploreToAct && groupSteps >= 14) ||
             groupSteps >= 48;
           if (shouldSplit) {
-            const carriedThoughts: Row[] = [];
-            while (prevRows.length > 0 && "thought" in prevRows[prevRows.length - 1]) {
-              carriedThoughts.unshift(prevRows.pop()!);
-            }
+            let cut = prevRows.length;
+            while (cut > 0 && "thought" in prevRows[cut - 1]) cut--;
+            const carriedThoughts = prevRows.splice(cut);
             if (carriedThoughts.length > 0) {
               const firstThought = (carriedThoughts[0] as { thought: number }).thought;
               last[2] = Math.max(last[1], firstThought - 1);
@@ -1056,47 +1073,64 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
     }
   });
 
-  const isFailedResult = (rIdx: number | null) =>
-    rIdx !== null && (timeline[rIdx]?.ok === false || /^Failed to call [\w.-]+:/.test(s(timeline[rIdx], "text")));
-  const failedOf = (step: Step) => isFailedResult(step.result);
-  // A post the station held back because a message the agent had not read came first (conversations.ts `NOT_POSTED`):
-  // it went out only if a later chat_post sent it by its id. Else what the agent wrote here never reached the chat.
-  // [whether it never went out, the entries that say so]
-  const unsentOf = (step: Step): [boolean, unknown[]] => {
-    if (step.result === null || failedOf(step)) return [false, []];
-    const held = /\bNot posted: [\s\S]*?\bHeld as (held-\d+)\b/.exec(s(timeline[step.result], "text"));
-    if (held === null) return [false, []];
-    for (let j = step.result + 1; j < timeline.length; j++) {
-      const e = timeline[j];
-      if (s(e, "kind") !== "tool_call" || flag(e, "subagent")) continue;
-      const [name, a] = callOf(s(e, "tool"), s(e, "text"));
-      if (name !== "chat_post" || a?.send !== held[1]) continue;
-      const sent = stepAt.get(j);
-      const r = sent !== undefined ? steps[sent].result : null;
-      // Its answer not yet in: it is being sent.
-      if (r === null || (!isFailedResult(r) && !/\bNot posted: /.test(s(timeline[r], "text")))) return [false, [j, e, r === null ? null : timeline[r]]];
+  // A result may precede its call. Leave only results without a later successful or in-flight
+  // send in heldAt. The post depends on that answer, even when a different send supplies it.
+  function findResends() {
+    let end = sends.length;
+    if (!heldAt || end === 0 || sends[end - 1][0] <= firstHeld) return;
+    const sent = new Map<string, boolean>();
+    for (const id of heldAt.values()) sent.set(id, false);
+    for (let j = sends[end - 1][0]; j >= firstHeld; j--) {
+      if (end === 0 || sends[end - 1][0] !== j) {
+        const id = heldAt.get(j);
+        if (id !== undefined && sent.get(id)) heldAt.delete(j);
+        continue;
+      }
+      const id = sends[--end][1];
+      if (sent.get(id) !== false) continue;
+      const r = steps[stepAt.get(j)!].result;
+      if (r === null || (!isFailedResult(r) && !/\bNot posted: /.test(s(timeline[r], "text")))) sent.set(id, true);
     }
-    return [true, [timeline.length]];
-  };
-  for (let idx = items.length - 1; idx >= 0; idx--) {
+  }
+  findResends();
+  const unsentOf = (step: Step) => step.result !== null && heldAt?.has(step.result) === true;
+
+  // The retained suffix is write..<tail. The right post takes priority, including across texts already absorbed
+  // into it. The left neighbor is still in its original slot. An echo folded left before anything is kept shrinks tail.
+  let tail = items.length;
+  let write = tail;
+  for (let idx = tail - 1; idx >= 0; idx--) {
     const [cur, cFirst, cLast] = items[idx];
-    if (cur.kind !== "text" || flag(timeline[cur.i], "subagent")) continue;
-    const said = s(timeline[cur.i], "text").trim();
-    if (!said) continue;
-    const matchPost = (other: [Item, number, number] | undefined): boolean => {
-      if (!other || other[0].kind !== "post") return false;
-      const st = steps[other[0].step];
-      if (failedOf(st)) return false;
-      const [, a] = callOf(s(timeline[st.call], "tool"), s(timeline[st.call], "text"));
-      return typeof a?.text === "string" && a.text.trim() === said;
-    };
-    if (matchPost(items[idx + 1])) {
-      items[idx + 1][1] = Math.min(items[idx + 1][1], cFirst);
-      items.splice(idx, 1);
-    } else if (matchPost(items[idx - 1])) {
-      items[idx - 1][2] = Math.max(items[idx - 1][2], cLast);
-      items.splice(idx, 1);
+    const said = cur.kind === "text" && !flag(timeline[cur.i], "subagent") ? s(timeline[cur.i], "text").trim() : "";
+    if (said) {
+      const matchPost = (other: [Item, number, number] | undefined): boolean => {
+        if (!other || other[0].kind !== "post") return false;
+        const st = steps[other[0].step];
+        if (failedOf(st)) return false;
+        const [, a] = callOf(s(timeline[st.call], "tool"), s(timeline[st.call], "text"));
+        return typeof a?.text === "string" && a.text.trim() === said;
+      };
+      if (write < tail && matchPost(items[write])) {
+        items[write][1] = Math.min(items[write][1], cFirst);
+        continue;
+      }
+      if (matchPost(items[idx - 1])) {
+        items[idx - 1][2] = Math.max(items[idx - 1][2], cLast);
+        if (write === tail) {
+          tail--;
+          write--;
+        }
+        continue;
+      }
     }
+    write--;
+    if (idx !== write) items[write] = items[idx];
+  }
+  if (write > 0) {
+    for (let i = write; i < tail; i++) items[i - write] = items[i];
+    items.length = tail - write;
+  } else if (tail < items.length) {
+    items.length = tail;
   }
 
   // What an item reads of the page: its place, and each entry and step it is made of (by reference: entries are
@@ -1110,7 +1144,7 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
         break;
       case "post": {
         const st = steps[item.step];
-        deps.push(st.call, st.result, timeline[st.call], st.result !== null ? timeline[st.result] : undefined, ...unsentOf(st)[1]);
+        deps.push(st.call, st.result, timeline[st.call], st.result !== null ? timeline[st.result] : undefined, unsentOf(st));
         break;
       }
       case "mark": {
@@ -1147,15 +1181,21 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
     return true;
   };
 
-  const place = (address: string | null, message: string | null = null) => (address === null ? null : format.place(cx.threads, address, cx.offsetMin, cx.workspaces, message));
+  // A single received item may itself contain several messages.
+  let places: format.ThreadPlaces | undefined;
+  const place = (address: string | null, message: string | null = null, messages = 1) => {
+    if (address === null) return null;
+    const threads = items.length === 1 && messages === 1 ? cx.threads : (places ??= new format.ThreadPlaces(cx.threads));
+    return format.place(threads, address, cx.offsetMin, cx.workspaces, message);
+  };
   const render = (item: Item, first: number, last: number, md: [string, unknown][], names: [0 | 1 | 2 | 3, string, string | undefined][]): J => {
     // Only provisional older-reading Markdown trees can change once background refresh completes; current-reading
     // trees are pure functions of `text` and must not be re-queried through `markdown()` on every flush (which would
     // thrash markdown.ts's 2 MB LRU cache and re-read SQLite `md_kept` on long histories).
     const mdOf = (text: string) => {
-      const tree = markdown(text, cx.md);
-      if (isProvisionalMarkdown(tree)) md.push([text, tree]);
-      return tree;
+      const rawTree = markdown(text, cx.md);
+      if (isProvisionalMarkdown(rawTree)) md.push([text, rawTree]);
+      return mdForOrigin(rawTree, cx.origin);
     };
     const looked = (which: 0 | 1, map: ReadonlyMap<string, string> | undefined): ReadonlyMap<string, string> | undefined =>
       map === undefined
@@ -1212,7 +1252,7 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
             if (sent !== null) {
               const said = mentions(sent[2], cx);
               const title = withoutMentions(sent[0]).replace(/\s+/g, " ").trim() || mentions(sent[0], cx).replace(/^@/, "");
-              return [{ key: m.ts, from: { name: title, slackUser: null, bound: false }, text: said, place: place(m.thread, m.slack ? m.ts : null), md: mdOf(said) }];
+              return [{ key: m.ts, from: { name: title, slackUser: null, bound: false }, text: said, place: place(m.thread, m.slack ? m.ts : null, messages.length), md: mdOf(said) }];
             }
             let from: J;
             if (m.slack) {
@@ -1230,7 +1270,7 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
               return text;
             };
             const said = mentions(cleanReceivedMessageText(m.text, agyText), cx);
-            return [{ key: m.ts, from, text: said, place: place(m.thread, m.slack ? m.ts : null), ...(m.agent ? { md: mdOf(said) } : {}) }];
+            return [{ key: m.ts, from, text: said, place: place(m.thread, m.slack ? m.ts : null, messages.length), ...(m.agent ? { md: mdOf(said) } : {}) }];
           }),
         };
         break;
@@ -1248,7 +1288,7 @@ function itemsOf(held: J[], from: number, cx: Context, sig: Sig | null, day: num
         const kind = text("kind");
         const said = mentions(text("text") ?? "", cx);
         const isFailed = failedOf(steps[item.step]);
-        const unsent = unsentOf(steps[item.step])[0];
+        const unsent = unsentOf(steps[item.step]);
         v = { kind: "post", text: said, md: mdOf(said), place: place(text("to")), block: kind === "block" || kind === "need_help" || kind === "need_decision", failed: isFailed, unsent };
         const ends = isFailed || unsent ? null : endsOf(kind);
         if (ends !== null && ends !== "waiting") v.ends = ends;
@@ -1453,7 +1493,12 @@ function group(timeline: J[], steps: Step[], rows: Row[], base: number, known: K
     return countOf(b) - countOf(a);
   });
   const fileBrief = (files: string[]): string => {
-    const names = Array.from(new Set(files.map((f) => f.split(/[/\\]/).filter(Boolean).pop() || f))).filter(Boolean);
+    const names: string[] = [];
+    for (const f of files) {
+      const name = f.split(/[/\\]/).filter(Boolean).pop() || f;
+      if (name && !names.includes(name)) names.push(name);
+      if (names.length === 3) break;
+    }
     if (names.length === 0) return "";
     if (names.length === 1) return t("core-logic.history.brief.one", { a: names[0] });
     if (names.length === 2) return t("core-logic.history.brief.two", { a: names[0], b: names[1] });
@@ -1820,6 +1865,7 @@ function pushed(live: J, runtime: string): { liveSteps: { id: string; step: stri
   const flag = (e: J, k: string): boolean => e?.[k] === true;
   const liveSteps = (Array.isArray(live?.steps) ? live.steps : [])
     .filter((st: J) => !flag(st, "subagent") && s(st, "step") !== "tool")
+    .slice(-1) // Older stations can send several unfinished steps. Only the last one is current.
     .map((st: J) => ({ id: s(st, "id"), step: s(st, "step"), text: s(st, "step") === "text" ? t("core-logic.history.live.writing") : t("core-logic.history.live.thinking") }));
   const p = live?.phase;
   const phase =
@@ -1843,8 +1889,9 @@ function pushed(live: J, runtime: string): { liveSteps: { id: string; step: stri
 type ActivityKept = {
   lang: string;
   stations: [string, string][];
-  call: [string, string, boolean] | null;
+  call: [string, string, boolean, number | null] | null;
   replying: boolean;
+  lastAt: number | null;
 };
 const activityTimelineKept = new WeakMap<readonly J[], ActivityKept>();
 
@@ -1864,18 +1911,21 @@ function sameStations(kept: [string, string][], stations: ReadonlyMap<string, st
  * its row says it), else what is in flight (thinking, writing, a reply being written), else where the turn stands.
  * `stations`: the workspace's stations' names by id, for a call that works on one (station_task).
  */
-export function activity(live: J, stations?: ReadonlyMap<string, string>): J {
+export function activity(live: J, stations?: ReadonlyMap<string, string>, offsetMin = 0): J {
   const timeline: J[] = Array.isArray(live?.timeline) ? live.timeline : [];
   const s = (e: J, k: string): string => (typeof e?.[k] === "string" ? e[k] : "");
   const frozen = Object.isFrozen(timeline);
   const lang = current();
   const cached = frozen ? activityTimelineKept.get(timeline) : undefined;
-  let call: [string, string, boolean] | null = null;
+  let call: [string, string, boolean, number | null] | null = null;
   let replying = false;
+  let lastAt: number | null = null;
   if (cached !== undefined && (cached.call === null || (cached.lang === lang && sameStations(cached.stations, stations)))) {
     call = cached.call;
     replying = cached.replying;
+    lastAt = cached.lastAt;
   } else {
+    lastAt = timeline.length > 0 ? atOf(timeline[timeline.length - 1]) : null;
     let turn = -1;
     let hasTurnCall = false;
     for (let i = timeline.length - 1; i >= 0; i--) {
@@ -1909,7 +1959,7 @@ export function activity(live: J, stations?: ReadonlyMap<string, string>): J {
       }
       if (chosen !== null && (!replying || chosen.important)) {
         const known: Known = { stations, tasks: tasksOf(timeline), agents: agentsOf(timeline) };
-        call = [chosen.key, doing(s(chosen.entry, "tool"), s(chosen.entry, "text"), known), chosen.important];
+        call = [chosen.key, doing(s(chosen.entry, "tool"), s(chosen.entry, "text"), known), chosen.important, atOf(chosen.entry)];
       }
     }
     if (frozen) {
@@ -1918,23 +1968,69 @@ export function activity(live: J, stations?: ReadonlyMap<string, string>): J {
         stations: call !== null && stations !== undefined ? [...stations.entries()] : [],
         call,
         replying,
+        lastAt,
       });
     }
   }
   const { liveSteps, phase } = pushed(live, "");
   // A reply being written comes as a step before its call is in the transcript.
   const steps: J[] = Array.isArray(live?.steps) ? live.steps : [];
-  if (steps.some((st) => st?.subagent !== true && st?.ended !== true && s(st, "step") === "tool" && callOf(s(st, "tool"), s(st, "input"))[0] === "chat_post")) replying = true;
+  // (when a reply being written began; when the last step in flight began; what moved last: the transcript's last item,
+  // any step's start, the turn's place)
+  let replySince: number | null = null;
+  let flightSince: number | null = null;
+  let moved = lastAt;
+  for (const st of steps) {
+    const started = typeof st?.startedAt === "number" ? (st.startedAt as number) : null;
+    if (st?.subagent !== true) moved = later(moved, started);
+    if (st?.subagent !== true && st?.ended !== true && s(st, "step") === "tool") {
+      if (callOf(s(st, "tool"), s(st, "input"))[0] === "chat_post") {
+        replying = true;
+        replySince = started;
+      }
+    } else if (st?.subagent !== true && s(st, "step") !== "tool") flightSince = started;
+  }
+  const phaseSince = phase !== null && typeof phase.since === "number" ? (phase.since as number) : null;
+  moved = later(moved, phaseSince);
   const rate = Number.isInteger(live?.rate) && live.rate > 0 ? (live.rate as number) : 0;
   const said = (key: string, word: string) => ({ key, text: rate > 0 ? `${t(word)} · ≈ ${rate} token/s` : t(word) });
-  if (call && (!replying || call[2])) return { now: { key: call[0], text: call[1], mono: true, ...(call[2] ? { important: true } : {}) } };
-  if (replying) return { now: { ...said("reply", "core-logic.activity.replying"), important: true } };
+  // (`since`: when what it does now began; `lastProgressAt`: when the turn last moved on, to the minute, so a line that
+  // says the same sends nothing more than once a minute, and `lastProgressClock` that moment's time of day. A step
+  // writing as it is told (`rate`) moves on all the while: neither is said, so it is never taken as stuck)
+  const now = (fields: J, since: number | null, streaming = false): J => {
+    if (streaming) return { now: fields };
+    const last = later(moved, since);
+    return {
+      now: {
+        ...fields,
+        ...(since !== null ? { since } : {}),
+        ...(last !== null ? { lastProgressAt: minuteOf(last), lastProgressClock: format.clock(minuteOf(last), offsetMin) } : {}),
+      },
+    };
+  };
+  if (call && (!replying || call[2])) return now({ key: call[0], text: call[1], mono: true, ...(call[2] ? { important: true } : {}) }, call[3]);
+  if (replying) return now({ ...said("reply", "core-logic.activity.replying"), important: true }, replySince);
   const flight = liveSteps.at(-1);
-  if (flight) return { now: flight.step === "text" ? said("write", "core-logic.activity.writing") : said("think", "core-logic.activity.thinking") };
+  if (flight) return now(flight.step === "text" ? said("write", "core-logic.activity.writing") : said("think", "core-logic.activity.thinking"), flightSince, rate > 0);
   const at = typeof phase?.phase === "string" ? phase.phase : "";
-  if (at === "starting") return { now: said("starting", "core-logic.activity.starting") };
-  if (at === "requesting") return { now: said("requesting", "core-logic.activity.requesting") };
-  if (at === "thinking") return { now: said("think", "core-logic.activity.thinking") };
-  if (at === "responding") return { now: said("write", "core-logic.activity.writing") };
-  return { now: said("busy", "core-logic.activity.busy") };
+  if (at === "starting") return now(said("starting", "core-logic.activity.starting"), phaseSince);
+  if (at === "requesting") return now(said("requesting", "core-logic.activity.requesting"), phaseSince);
+  if (at === "thinking") return now(said("think", "core-logic.activity.thinking"), phaseSince);
+  if (at === "responding") return now(said("write", "core-logic.activity.writing"), phaseSince);
+  return now(said("busy", "core-logic.activity.busy"), phaseSince);
+}
+
+/// When a transcript item was written (`at`), unknown where it says none (history.pion `hw_epoch`).
+function atOf(e: J): number | null {
+  return typeof e?.at === "string" ? epochMs(e.at) : null;
+}
+
+/// The later of two moments, either unknown (history.pion `act_later`).
+function later(a: number | null, b: number | null): number | null {
+  return a === null ? b : b === null ? a : b > a ? b : a;
+}
+
+/// A moment to its minute (history.pion `act_minute`).
+function minuteOf(t: number): number {
+  return Math.floor(t / 60_000) * 60_000;
 }

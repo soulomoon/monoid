@@ -59,25 +59,23 @@ fn s3_source(w : World, data : String, id : String, stop : host_runtime::CancelT
   None
 }
 
-// One object of `origin`'s copy in the S3 target, opened (s3.ts `S3Place.read`): a batch of `gen`, its head, or a file
-// (`gen` empty) by its hash. None where the target keeps none; distinguishes "offline" from "error" (auth/decrypt/HTTP).
-fn s3_object(client : station_replica::S3Client, key : Bytes, prefix : String, ws : String, origin : String, gen : String, name : String) -> Result[Option[Bytes], (String, String)] {
-  let base = station_replica::s3_known_base(prefix, key, ws, origin)
-  let (logical, remote, ctx_origin) = if gen == "" { ("files/" + name, "files/" + station_replica::s3_file_tag(key, name), origin) }
-  else if name == "head.json" { ("head/" + gen, "head/" + gen, station_replica::s3_origin_tag(key, origin)) }
-  else { ("log/" + gen + "/" + name, "log/" + gen + "/" + name, origin) }
-  let sealed = match client.object_request("GET", base + remote + ".enc", Map::new(), Bytes::new(0)) {
-    Ok(b) => b
-    Err(NotFound) => return Ok(None)
-    Err(Offline) => return Err(("offline", "S3 request failed or timed out"))
-    Err(Auth) => return Err(("error", "S3 refused the credentials. Check the access keys and bucket permissions."))
-    Err(HttpError(status, _)) => return Err(("error", "S3 HTTP " + status.to_string()))
-    Err(ProtocolError(_)) => return Err(("error", "Invalid S3 response"))
+fn live_read_catalog(client : station_replica::S3Client, ws : String, origin : String, data : String) -> Result[Catalog,String] {
+  let read = if data == "" { None } else { Some(catalog_read(None,client.target,ws,origin,data=data)?) }
+  Catalog::open(client,ws,origin,None,read=read)
+}
+
+fn live_restore(client : station_replica::S3Client, ws : String, origin : String, gen : String, data : String = "") -> Result[(LiveView,LiveHead),String] {
+  let cat = live_read_catalog(client,ws,origin,data)?
+  let view = LiveView::new(client,ws,origin,cat)?
+  let key = match cat.get("h:"+gen)? {
+    Some("-") => return Err("The S3 copy has retired")
+    Some(k) => live_key(cat,"head",k)?
+    None => view.base+"head/"+gen+".enc"
   }
-  match station_replica::sfb1_open(key, station_replica::Sfb1Context::{ws:ws,origin:ctx_origin,logical_path:logical}, sealed) {
-    Ok(b) => Ok(Some(b))
-    Err(e) => Err(("error", "cannot open " + logical + " of the S3 copy: " + e))
-  }
+  if cat.get("g:"+gen)?.is_some() && live_ledger(cat) == "" { return Err("Missing S3 deletion ledger") }
+  let head = view.read_head(gen,key)?
+  cat.check_read()?
+  Ok((view,head))
 }
 
 fn write_part(path : String, bytes : Bytes) -> Result[Unit, String] {
@@ -119,26 +117,45 @@ pub fn CopiesHandle::restore_bring(self : CopiesHandle, w : World, data : String
   }
 }
 
-fn CopiesHandle::bring(self : CopiesHandle, w : World, data : String, plane : host_mesh::PlaneInbox, here : String, ws : String, origin : String, gen : String, from : String, restart : () -> Bool) -> Result[Unit, (String, String)] {
+fn CopiesHandle::bring(self : CopiesHandle, w : World, data : String, plane : host_mesh::PlaneInbox, here : String, ws : String, origin : String, gen : String, from : String, restart : () -> Bool, retry : Bool = true) -> Result[Unit, (String, String)] {
   let gone = fn(why : String) -> (String, String) { ("gone", why) }
   // (where it is read from: an S3 target's, this station's own copies, another station's)
   let s3 = if from.starts_with("s3:") { match s3_source(w, data, from.slice(3, from.length()), self.stop_token) { Some(x) => Some(x); None => return Err(gone("S3 target " + from.slice(3, from.length()) + " is not configured")) } } else { None }
+  let source = match s3 {
+    Some((client,_,_)) => match live_restore(client,ws,origin,gen,data=data) {
+      Ok(src) => Some(src)
+      Err(e) => return Err(("error",e))
+    }
+    None => None
+  }
   let get = fn(g : String, name : String) -> Result[Option[Bytes], (String, String)] {
-    match s3 {
-      Some((client, key, t)) => s3_object(client, key, t.prefix, ws, origin, g, name)
+    match source {
+      Some((view,h)) => match view.read(h,g,name) {
+        Ok(v) => Ok(v)
+        Err(e) => Err((if e == "S3 request failed or timed out" { "offline" } else { "error" },e))
+      }
       None => copy_object(data, plane, self.stop, here, ws, from, origin, g, name)
     }
   }
-  let mut head : Option[station_replica::Head] = None
-  // (every file an S3 target keeps is asked of it: what it lacks is left out as a missing one)
-  let all_files = s3.is_some()
-  let held_files : Map[String, Bool] = Map::new()
-  match s3 {
-    Some((client, key, t)) => match s3_object(client, key, t.prefix, ws, origin, gen, "head.json") {
-      Ok(Some(b)) => match base_codec::json_parse(b.to_string()) { Ok(j) => match station_replica::as_head(j) { Some(h) if h.workspace == ws && h.origin == origin && h.gen == gen => head = Some(h); _ => () }; Err(_) => () }
-      Ok(None) => ()
-      Err(e) => return Err(e)
+  let check = fn() -> Result[Unit,String] {
+    match source {
+      Some((view,h)) => {
+        let fresh = live_read_catalog(view.client,ws,origin,data)?
+        let expected = if h.legacy { None } else { Some(h.key) }
+        if live_revision(view.cat) != live_revision(fresh) || fresh.get("h:"+gen)? != expected { return Err("The S3 copy changed. Restore it again.") }
+        if h.legacy && view.read_head(gen,h.key)?.digest != h.digest { return Err("The S3 copy changed. Restore it again.") }
+        fresh.check_read()?
+        view.cat.check_read()?
+      }
+      None => ()
     }
+    Ok(())
+  }
+  let mut head : Option[station_replica::Head] = None
+  let all_files = source.is_some()
+  let held_files : Map[String, Bool] = Map::new()
+  match source {
+    Some((_,h)) => head = Some(h.head)
     None => {
       let held = if from == here { kept_held(kept_root(real_data(data)), ws, origin) } else {
         match place_held(plane, self.stop, ws, from, origin) { Ok(h) => h; Err(f) => return Err((if f.unreached { "offline" } else { "error" }, f.why)) }
@@ -148,11 +165,29 @@ fn CopiesHandle::bring(self : CopiesHandle, w : World, data : String, plane : ho
     }
   }
   let head = match head { Some(h) => h; None => return Err(gone("that copy is not kept there")) }
-  match stage_restore_copy(data, ws, origin, gen, from, head, all_files, held_files, get) {
+  let live_source = match source {
+    Some((view,h)) if !head.partial => Some(base_codec::json_obj([
+      ("origin",base_codec::json_str(origin)),("owner",base_codec::json_str(here)),("workspace",base_codec::json_str(ws)),
+      ("target",base_codec::json_str(view.client.target.id)),("scope",base_codec::json_str(delete_target_scope(view.client.target))),
+      ("gen",base_codec::json_str(gen)),("key",base_codec::json_str(h.key)),("digest",base_codec::json_str(h.digest)),
+    ]))
+    _ => None
+  }
+  match stage_restore_copy(data, ws, origin, gen, from, head, all_files, held_files, get,check=check,
+    catalog=match source { Some((view,_)) => Some(view.cat); None => None },live_source=live_source) {
     Ok(_) => ()
     Err((reason, why)) => {
       match remove_tree_under_root(data, copy_dir(data)) {
-        Ok(_) => return Err((reason, why))
+        Ok(_) => {
+          match source {
+            Some((view,_)) if retry => match live_read_catalog(view.client,ws,origin,data) {
+              Ok(fresh) if live_revision(view.cat) != live_revision(fresh) => return self.bring(w,data,plane,here,ws,origin,gen,from,restart,retry=false)
+              _ => ()
+            }
+            _ => ()
+          }
+          return Err((reason, why))
+        }
         Err(clean_err) => return Err((reason, why + "; cleanup failed: " + clean_err))
       }
     }
@@ -162,7 +197,7 @@ fn CopiesHandle::bring(self : CopiesHandle, w : World, data : String, plane : ho
   Ok(())
 }
 
-fn stage_restore_copy(data : String, ws : String, origin : String, gen : String, from : String, head : station_replica::Head, all_files : Bool, held_files : Map[String, Bool], get : (String, String) -> Result[Option[Bytes], (String, String)]) -> Result[Unit, (String, String)] {
+fn stage_restore_copy(data : String, ws : String, origin : String, gen : String, from : String, head : station_replica::Head, all_files : Bool, held_files : Map[String, Bool], get : (String, String) -> Result[Option[Bytes], (String, String)], check : () -> Result[Unit,String] = fn() { Ok(()) }, catalog : Option[Catalog] = None, live_source : Option[base_codec::Json] = None) -> Result[Unit, (String, String)] {
   let gone = fn(why : String) -> (String, String) { ("gone", why) }
   let failed = fn(why : String) -> (String, String) { ("error", why) }
   let dir = copy_dir(data)
@@ -212,7 +247,18 @@ fn stage_restore_copy(data : String, ws : String, origin : String, gen : String,
   match write_part(dir + "/" + gen + "/head.json", station_replica::head_to_bytes(head)) { Ok(_) => (); Err(e) => return Err(failed(e)) }
   // (still no chat of its own as it is about to be put in)
   if has_chats(data) { return Err(("notEmpty", "this station has chats of its own: a copy is taken back only into a new one")) }
-  let ready = base_codec::json_obj([("origin", base_codec::json_str(origin)), ("workspace", base_codec::json_str(ws)), ("gen", base_codec::json_str(gen)), ("name", base_codec::json_str(head.name)), ("from", base_codec::json_str(from))])
+  let fields = [("origin", base_codec::json_str(origin)), ("workspace", base_codec::json_str(ws)), ("gen", base_codec::json_str(gen)), ("name", base_codec::json_str(head.name)), ("from", base_codec::json_str(from))]
+  match catalog {
+    Some(cat) => match stage_live_filter(cat,dir+"/"+gen) {
+      Ok(Some(f)) => fields.push(("liveFilter",f))
+      Ok(None) => ()
+      Err(e) => return Err(failed(e))
+    }
+    None => ()
+  }
+  if let Some(info) = live_source { fields.push(("liveSource",info)) }
+  match check() { Ok(_) => (); Err(e) => return Err(failed(e)) }
+  let ready = base_codec::json_obj(fields)
   match write_part(ready_file(data), base_codec::json_stringify(ready).to_bytes()) { Ok(_) => (); Err(e) => return Err(failed(e)) }
   Ok(())
 }

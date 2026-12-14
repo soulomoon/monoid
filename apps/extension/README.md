@@ -3,8 +3,9 @@
 Sends what is in front of you to one of your still.fail chats: the toolbar button sends the page;
 right-click a page, a link, a video or selected words for the same. A small window opens on still.fail's `/share`
 (signed in as your still.fail page is, in the same browser) listing your chats (the one the same site's links went to
-last is first). Pick one, or a new chat, and it opens in your still.fail tab (a new tab if none is open) with what you
-shared already in its composer; add to it and send it there. The small window closes itself.
+last is first). Pick one, or a new chat, to open it with what you shared in its composer. The extension uses the most
+recent still.fail tab that can open the chat. If none can, it reloads the most recent discarded tab or opens a new tab.
+The small window closes itself. Add to what you shared and send it from the chat.
 
 It reads nothing of the page you share beyond its address and title and what you clicked (`activeTab`). The only pages
 it reaches into are still.fail's own (`https://app.still.fail/*`), to take your still.fail tab to the chat you picked.

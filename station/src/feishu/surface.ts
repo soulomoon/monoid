@@ -16,7 +16,7 @@ import { type ChatEvent, type ChatMessage, type Handler, type InboundFile, type 
 import { type CardEnd, endedWords } from "../connects/card-ends.ts";
 import { type Answer, answeredCard, endedCard, inline, questionCard, textPosts } from "./cards.ts";
 import { CONTROL, DATA, type Frame, Parts, decode, encode, header } from "./frame.ts";
-import { type FeishuMessage, cardAnswerOf, listedAsEvent, messageOf, resourceOf } from "./parse.ts";
+import { type FeishuMessage, cardAnswerOf, isBotSender, listedAsEvent, messageOf, resourceOf } from "./parse.ts";
 import { FeishuStatus } from "./status.ts";
 import type { FeishuThreads } from "./threads.ts";
 import { type Domain, FeishuClient } from "./web.ts";
@@ -259,7 +259,7 @@ export class FeishuSurface extends ConnectedSurface {
     const tenant = text(envelope?.header?.tenant_key);
     if (tenant !== "" && this.me !== null && this.me.teamId === "") this.me = { ...this.me, teamId: tenant };
     if (type === "im.message.receive_v1") {
-      const m = messageOf(envelope.event, this.botUserId());
+      const m = messageOf(envelope.event, this.botUserId(), this.appId);
       if (m !== null) await this.heard(m, handler);
       return null;
     }
@@ -317,7 +317,7 @@ export class FeishuSurface extends ConnectedSurface {
           let cut = false;
           for (const item of Array.isArray(d.items) ? d.items : []) {
             if (this.stopped) { cut = true; break; }
-            const m = messageOf(listedAsEvent(item), this.botUserId());
+            const m = messageOf(listedAsEvent(item), this.botUserId(), this.appId);
             if (m !== null && m.at > read.since) {
               await this.heard(m, handler);
               read.through = Math.max(read.through, m.at);
@@ -354,7 +354,7 @@ export class FeishuSurface extends ConnectedSurface {
   /// too), and so a direct chat's with its threads on (each message there calls the bot); anything else said in
   /// the chat is the chat's conversation now, begun by the first message that @s the bot (or a new one asked for).
   private async heard(m: FeishuMessage, handler: Handler) {
-    this.heardIn.set(m.user, m.chat);
+    if (!m.fromBot) this.heardIn.set(m.user, m.chat);
     this.wasSaid(m.id);
     if (m.addressed) this.wasCalled(m.id);
     const kept = this.threads.taking(this.connect, m.chat, m.id, m.at);
@@ -377,7 +377,17 @@ export class FeishuSurface extends ConnectedSurface {
     }
     const event: ChatEvent = {
       type: "message",
-      message: { channel: m.chat, threadTs, ts: m.id, user: m.user, text: m.text, addressed: m.addressed, ...(m.files.length > 0 ? { files: m.files } : {}), ...(m.parent !== null ? { quoted: m.parent } : {}) },
+      message: {
+        channel: m.chat,
+        threadTs,
+        ts: m.id,
+        user: m.user,
+        text: m.text,
+        addressed: m.addressed,
+        ...(m.files.length > 0 ? { files: m.files } : {}),
+        ...(m.parent !== null ? { quoted: m.parent } : {}),
+        ...(m.fromBot ? { fromBot: true } : {}),
+      },
     };
     await handler(event);
     kept();
@@ -455,7 +465,6 @@ export class FeishuSurface extends ConnectedSurface {
     const sends: [string, string][] = question ? [["interactive", inline(questionCard(message, question, thread.threadTs, lang))]] : textPosts(message).map((p) => ["post", p]);
     if (sends.length === 0 && files.length === 0) throw new Error("nothing to post");
     const uploaded = await this.upload(files);
-    (this.lines.get(`${thread.channel}/${thread.threadTs}`) as FeishuStatus | undefined)?.spoke();
     let first: string | null = null;
     for (const [msgType, content] of sends) {
       const id = await this.send(thread, msgType, content);
@@ -640,6 +649,7 @@ export class FeishuSurface extends ConnectedSurface {
   /// A person's name and email: from the contacts (as far as the app may read them), else their name in the chat they
   /// were heard in.
   protected async lookUp(user: string): Promise<Person | null> {
+    if (user.startsWith("cli_")) return { name: user, email: "", bot: true };
     try {
       const u = (await this.client.api("GET", `/open-apis/contact/v3/users/${encodeURIComponent(user)}`, null, { user_id_type: "open_id" }))?.data?.user ?? {};
       const name = text(u.name) || text(u.en_name);
@@ -741,7 +751,7 @@ export class FeishuSurface extends ConnectedSurface {
         }
       }
       for (const item of Array.isArray(d.items) ? d.items : []) {
-        if (text(item?.sender?.sender_type) !== "app") continue;
+        if (!isBotSender(text(item?.sender?.sender_type))) continue;
         const senderId = text(item?.sender?.id) || text(item?.sender?.sender_id?.open_id);
         const trusted = (this.appId !== "" && senderId === this.appId) || (bot !== "" && senderId === bot);
         if (!trusted) continue;
@@ -779,10 +789,11 @@ export class FeishuSurface extends ConnectedSurface {
         for (const item of Array.isArray(d.items) ? d.items : []) {
           const id = text(item?.message_id);
           if (id === before) return all.slice(Math.max(0, all.length - limit));
-          const fromBot = text(item?.sender?.sender_type) === "app";
+          const fromBot = isBotSender(text(item?.sender?.sender_type));
           const event = listedAsEvent(item);
           event.sender.sender_type = "user";
-          const m = messageOf(event, this.botUserId());
+          event.sender.sender_id = { open_id: text(item?.sender?.id) || this.botUserId() || "app" };
+          const m = messageOf(event, this.botUserId(), this.appId);
           if (m !== null) all.push({ ts: id, user: m.user, text: m.text, fromBot, ...(m.files.length > 0 ? { files: m.files } : {}) });
         }
         token = text(d.page_token);
@@ -792,14 +803,14 @@ export class FeishuSurface extends ConnectedSurface {
     })();
   }
 
-  /// The message a reply quotes (`GET /im/v1/messages/:id`), read as `history` reads one; null for an app's (the
-  /// agent's own answers it has already) and where it cannot be read (deleted, the app not in its chat).
+  /// The message a reply quotes (`GET /im/v1/messages/:id`), read as `history` reads one; null for this bot's own
+  /// messages (the agent has its answers already) and where it cannot be read (deleted, the app not in its chat).
   async quoted(_thread: ThreadRef, ts: string): Promise<ChatMessage | null> {
     try {
       const item = (await this.client.api("GET", `/open-apis/im/v1/messages/${encodeURIComponent(ts)}`))?.data?.items?.[0];
-      if (item === undefined || text(item?.sender?.sender_type) === "app") return null;
-      const m = messageOf(listedAsEvent(item), this.botUserId());
-      return m === null ? null : { ts: m.id, user: m.user, text: m.text, fromBot: false, ...(m.files.length > 0 ? { files: m.files } : {}) };
+      if (item === undefined) return null;
+      const m = messageOf(listedAsEvent(item), this.botUserId(), this.appId);
+      return m === null ? null : { ts: m.id, user: m.user, text: m.text, fromBot: m.fromBot, ...(m.files.length > 0 ? { files: m.files } : {}) };
     } catch (error) {
       log.warn("feishu", "quoted message not read", { connect: this.connect, message: ts, error: (error as Error).message });
       return null;

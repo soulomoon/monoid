@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { lockHandshakeRefusalCode, refusalOf } from "../src/mesh/serve.ts";
+import { AT_ODDS } from "../src/mesh/person-chains.ts";
+import { NOT_GIVEN } from "../src/cloud/state.ts";
+import { LockRefusal } from "../../shared/lock.ts";
 import { waysRefusalCode } from "../src/mesh/ways.ts";
 import { type NoticeCode, validCode } from "../src/ops/notice-code.ts";
 import { CLASSIFIED_TEXTS, passwordRefusalCode, requestRefusalCode, signinRefusalCode, vaultRefusalCode } from "../src/vault/refusal-codes.ts";
@@ -57,11 +61,13 @@ const VAULT: [string, string, string, NoticeCode][] = [
   ["lock_unconfirmed", "this device is no longer admitted to the workspace", "", k("vault.deviceNotAdmitted")],
   ["vault_not_admin", "only an existing managing admin of this workspace vault may update it", "", k("vault.notAdmin")],
   ["vault_locked", "secrets now go into the encrypted vault", "", k("vault.nowEncrypted")],
+  ["vault_handover", "the previous station has not finished handing over", "", k("station.stopping")],
   ["vault_invalid", "the box certificate's device is not an app device in the lock", "", k("vault.keyDeviceGone")],
   ["vault_invalid", "a vault is signed by one of its owner's devices in the lock", "", k("vault.signerGone")],
   ["vault_invalid", "member user-kai is not in the lock", "", k("vault.memberNotInLock")],
   ["vault_invalid", "the key ask's device is not an app device in the lock", "", k("vault.deviceNotAdmitted")],
   ["vault_invalid", "the join ask's device is not an app device of that member in the lock", "", k("vault.deviceNotAdmitted")],
+  ["vault_invalid", "an item is signed by a vault member's device in the lock", "", k("vault.deviceNotAdmitted")],
   ["vault_invalid", "only a managing member of the vault may dismiss join requests", "", k("vault.notAdmin")],
   ["vault_invalid", "only a workspace owner or admin may dismiss join requests", "", k("workspace.managersOnly")],
   ["vault_refused", "the item does not say so here: bring its copy first", "", k("vault.copyFirst")],
@@ -75,6 +81,8 @@ const VAULT: [string, string, string, NoticeCode][] = [
   ["vault_refused", "the item is gone already", "", k("vault.itemGone")],
   ["vault_refused", "the request's vault or item is gone", "", k("vault.itemGone")],
   ["vault_refused", "the item is not one agents may ask for", "", k("vault.itemGone")],
+  ["vault_refused", "a grant is signed by a vault member's device in the lock", "", k("vault.deviceNotAdmitted")],
+  ["vault_refused", "a cross-workspace grant is signed by its owner's device in the lock", "", k("vault.deviceNotAdmitted")],
   ["vault_refused", "secrets now go into the encrypted vault", "", k("vault.nowEncrypted")],
   ["vault_refused", "the item is in the encrypted vault, changed by the app", "", k("vault.nowEncrypted")],
   ["vault_refused", "plain-library secrets are moved into the encrypted vault, not given out", "", k("vault.nowEncrypted")],
@@ -92,12 +100,37 @@ test("every vault refusal of the main line has its code, by its legacy code and 
   assert.equal(vaultRefusalCode("vault_refused", "the request is pending"), undefined);
   assert.equal(vaultRefusalCode("lock_unconfirmed", "another sentence"), undefined);
   // (a legacy code whose words are not the main line's says text alone)
-  for (const legacy of ["vault_needs_lock", "vault_box_missing", "join_cancelled", "vault_not_member", "lock_changed"]) assert.equal(vaultRefusalCode(legacy, "another sentence"), undefined, legacy);
+  for (const legacy of ["vault_needs_lock", "vault_box_missing", "join_cancelled", "vault_not_member", "lock_changed", "vault_handover"]) assert.equal(vaultRefusalCode(legacy, "another sentence"), undefined, legacy);
   // A site no request reaches: `joinAskOk` refuses first, so the sentence stays words alone.
   assert.equal(vaultRefusalCode("vault_not_member", "only workspace members may request to join"), undefined);
   assert.equal(vaultRefusalCode("vault_refused", "only the owner's device in the lock may answer a browse request"), undefined, "one sentence for two causes: no key");
   assert.equal(vaultRefusalCode("vault_unknown", "no such vault here, or not one of yours"), undefined);
   assert.equal(vaultRefusalCode("vault_invalid", "a workspace vault is signed by a workspace owner or admin in the lock"), undefined, "the workspace vault's signer sentence has no key");
+});
+
+test("outside security mode the lock a refusal went by is the member's own: told so, never sent to approve in security mode", () => {
+  const personal: [string, string, NoticeCode][] = [
+    ["vault_invalid", "the box certificate's device is not an app device in the lock", k("vault.personalKeyDeviceGone")],
+    ["vault_invalid", "a vault is signed by one of its owner's devices in the lock", k("vault.personalSignerGone")],
+    ["vault_invalid", "the key ask's device is not an app device in the lock", k("vault.personalDeviceNotAdmitted")],
+    ["vault_invalid", "the join ask's device is not an app device of that member in the lock", k("vault.personalDeviceNotAdmitted")],
+    ["vault_invalid", "an item is signed by a vault member's device in the lock", k("vault.personalDeviceNotAdmitted")],
+    ["lock_unconfirmed", "this device is no longer admitted to the workspace", k("vault.personalDeviceNotAdmitted")],
+    ["vault_refused", "a grant is signed by a vault member's device in the lock", k("vault.personalDeviceNotAdmitted")],
+    ["vault_refused", "a cross-workspace grant is signed by its owner's device in the lock", k("vault.personalDeviceNotAdmitted")],
+  ];
+  for (const [legacy, text, want] of personal) {
+    assert.deepEqual(taken(vaultRefusalCode(legacy, text, { personal: true })), want, `personal ${legacy}: ${text}`);
+    // (in security mode, and where it is not said, as before)
+    const before = VAULT.find(([l, t]) => l === legacy && t === text)![3];
+    assert.deepEqual(vaultRefusalCode(legacy, text, { personal: false }), before, `security mode ${legacy}: ${text}`);
+    assert.deepEqual(vaultRefusalCode(legacy, text), before, `unsaid ${legacy}: ${text}`);
+  }
+  // (every other sentence the same either way)
+  for (const [legacy, text, , want] of VAULT) {
+    if (personal.some(([l, t]) => l === legacy && t === text)) continue;
+    assert.deepEqual(vaultRefusalCode(legacy, text, { personal: true }), want, `personal unchanged ${legacy}: ${text}`);
+  }
 });
 
 test("a password decision's refusal: its lock, and the request words", () => {
@@ -143,9 +176,9 @@ test("a ways refusal's four sentences; the limit is the one the words name", () 
 
 test("every sentence the classifiers take is, word for word, in the station's source", () => {
   const files = (dir: string, ext: string[]): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? files(join(dir, e.name), ext) : ext.some((x) => e.name.endsWith(x)) && e.name !== "refusal-codes.ts" ? [join(dir, e.name)] : []));
-  // (the station's own, and the lock rules' words, which the rules package says: `rules/src`, the Pion port beside it)
+  // (the station's own, and the lock rules' words, which `pion/rules/packages` defines)
   const here = (rel: string) => new URL(rel, import.meta.url).pathname;
-  const source = [...files(here("../src"), [".ts"]), ...files(here("../../rules/src"), [".mbt"]), ...files(here("../../pion/rules/packages"), [".pion"])].map((f) => readFileSync(f, "utf8")).join("\n");
+  const source = [...files(here("../src"), [".ts"]), ...files(here("../../pion/rules/packages"), [".pion"])].map((f) => readFileSync(f, "utf8")).join("\n");
   for (const text of CLASSIFIED_TEXTS) assert.ok(source.includes(text), `not in src: ${text}`);
   // (the templates: a request's and a sign-in's status, which a pattern takes)
   assert.ok(source.includes("the request is ${"), "the request status template");
@@ -155,4 +188,40 @@ test("every sentence the classifiers take is, word for word, in the station's so
     assert.ok(ways.split(text).length > 2, `thrown and classified in ways.ts: ${text}`);
   }
   assert.ok(ways.includes("`a workspace has at most ${MAX_OWN_RELAYS} relays of its own`"), "the tooMany sentence as thrown");
+});
+
+test("member-door lock handshake refusals carry their code right after error, and unknown LockRefusal text has none", () => {
+  assert.deepEqual(taken(lockHandshakeRefusalCode("this station's workspace lock is broken; run `stillfail lock reset` on it")), k("lock.broken"));
+  assert.deepEqual(taken(lockHandshakeRefusalCode("this device goes by its person's own lock in this workspace, and it brought none")), k("lock.needsPersonLock"));
+  assert.deepEqual(taken(lockHandshakeRefusalCode(AT_ODDS)), k("lock.atOdds"));
+  assert.equal(lockHandshakeRefusalCode("this device is not in the lock"), undefined);
+  assert.equal(lockHandshakeRefusalCode(""), undefined);
+
+  const cloud = {
+    home: () => "ws-home",
+    chain: () => null,
+    locked: () => null,
+    lockAfter: () => [],
+    leftOut: () => null,
+    rigIn: () => null,
+  } as any;
+
+  const waiting = refusalOf(cloud, {}, "dev1", new LockRefusal(NOT_GIVEN));
+  assert.deepEqual(waiting, { error: NOT_GIVEN, errorCode: k("lock.notGiven"), code: "lock_station", why: "waiting" });
+  assert.deepEqual(Object.keys(waiting), ["error", "errorCode", "code", "why"]);
+
+  for (const [msg, key] of [
+    ["this station's workspace lock is broken; run `stillfail lock reset` on it", "lock.broken"],
+    ["this device goes by its person's own lock in this workspace, and it brought none", "lock.needsPersonLock"],
+    [AT_ODDS, "lock.atOdds"],
+  ] as const) {
+    const line = refusalOf(cloud, {}, "dev1", new LockRefusal(msg));
+    assert.equal(line.error, msg);
+    assert.deepEqual(line.errorCode, k(key));
+    assert.deepEqual(Object.keys(line).slice(0, 3), ["error", "errorCode", "code"]);
+  }
+
+  const unknown = refusalOf(cloud, {}, "dev1", new LockRefusal("this device is not in the lock"));
+  assert.equal("errorCode" in unknown, false);
+  assert.deepEqual(Object.keys(unknown).slice(0, 2), ["error", "code"]);
 });

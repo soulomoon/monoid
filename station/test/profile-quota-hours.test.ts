@@ -10,7 +10,7 @@ import { Accounts } from "../src/accounts/index.ts";
 import { learn as learnCatalog } from "../src/accounts/catalog.ts";
 import { checkConfig } from "../src/accounts/check.ts";
 import { agyAllowance, agyScopeForModel } from "../src/accounts/agy-quota.ts";
-import { compactWindow, paceView, sameQuotaHours, spendScopes, spendWeight } from "../src/accounts/pace.ts";
+import { compactWindow, encodePaceCompact, pacePrefixSha, paceView, sameQuotaHours, spendScopes, spendWeight, type PaceCompactFull, type PaceCompactTail, type PaceHourWindowV2, type PaceProfileV2, type PaceViewV2 } from "../src/accounts/pace.ts";
 import { routes } from "../src/api/routes/accounts.ts";
 import type { Request } from "../src/api/request.ts";
 import { ConfigFile } from "../src/ops/config.ts";
@@ -759,6 +759,48 @@ describe("an account's last hours", () => {
     store.close();
   });
 
+  test("a check a person asks again is stamped as checked now though it says the same; the station's own keep the time it had", async () => {
+    const data = temp("profile-check-anew");
+    writeFileSync(join(data, "config.json"), JSON.stringify({ profiles: [{ id: "cc", runtime: "claude", home: "homes/cc" }], connects: [] }));
+    const config = new ConfigFile(data);
+    config.check = checkConfig;
+    const t0 = 833_000 * HOUR_MS;
+    const { store, time, clock } = storeAt(t0);
+    let asked = 0;
+    const accounts = new Accounts({
+      data, store, config, loginCommands: { claude: "/bin/false", codex: "/bin/false" } as never, machine: null, checkOnStart: false, clock,
+      check: async () => {
+        asked++;
+        return { state: "ok", detail: "ready", models: ["claude-sonnet-4-5"], checkedAt: 0 };
+      },
+      quota: null,
+      discover: async (profile) => ({ state: "unsupported", detail: "", model: null, provider: null, models: [], fingerprint: fingerprint(profile) }),
+    });
+    let changes = 0;
+    accounts.onChange(() => { changes++; });
+    const kept = () => (store.profileStatus().get("cc")!.check as { checkedAt: number }).checkedAt;
+    try {
+      await accounts.check("cc", "zh");
+      assert.deepEqual([accounts.health("cc").check?.checkedAt, kept()], [t0, t0]);
+      time.now += 19 * 60_000;
+      changes = 0;
+      // The station's own (a round's, a core's of an account it has not seen checked): the same answer keeps its time.
+      await accounts.check("cc", "zh", false, true);
+      await accounts.askedCheck("cc", "zh");
+      assert.equal(asked, 3, "each was asked of the provider");
+      assert.deepEqual([accounts.health("cc").check?.checkedAt, kept(), changes], [t0, t0, 0]);
+      // A person presses it again: the same answer, checked now, kept and told to the pages.
+      const pressed = await accounts.askedCheck("cc", "zh", true);
+      assert.equal(asked, 4);
+      assert.equal(pressed.checkedAt, time.now);
+      assert.deepEqual([accounts.health("cc").check?.checkedAt, kept()], [time.now, time.now]);
+      assert.ok(changes > 0, "the pages are told the new time");
+    } finally {
+      await accounts.close();
+      store.close();
+    }
+  });
+
   test("background borrowed refresh wave coalesces DB commits, skips unchanged check writes, and flushes on close", async () => {
     const data = temp("profile-status-batch");
     const ids = Array.from({ length: 8 }, (_, i) => `b${i}`);
@@ -1181,6 +1223,167 @@ describe("an account's last hours", () => {
     } finally {
       await accounts.close();
       readerDb.close();
+      store.close();
+    }
+  });
+
+  test("GET /profiles/pace compact=1 round-trip, ETag/304, nowAt invariance, tail increment & fail-open fallback, and v1/v2 compat", async () => {
+    const data = temp("pace-compact-etag");
+    const writeCfg = (profiles: Record<string, unknown>[]) =>
+      writeFileSync(join(data, "config.json"), JSON.stringify({ profiles, connects: [] }));
+    writeCfg([
+      { id: "p-b", runtime: "claude", home: "homes/p-b" },
+      { id: "p-a", runtime: "codex", home: "homes/p-a" },
+      { id: "p-empty", runtime: "claude", home: "homes/p-empty" },
+    ]);
+    const config = new ConfigFile(data);
+    config.check = checkConfig;
+    const start = 900_000 * HOUR_MS;
+    const { store, time } = storeAt(start);
+    const accounts = new Accounts({
+      data, store, config, loginCommands: { claude: "/bin/false", codex: "/bin/false" } as never, machine: null, checkOnStart: false,
+      check: async () => ({ state: "ok", detail: "", models: [], checkedAt: 0 }),
+      quota: null,
+      discover: async (profile) => ({ state: "unsupported", detail: "", model: null, provider: null, models: [], fingerprint: fingerprint(profile) }),
+      workspaces: () => ["W1"],
+    });
+    accounts.start();
+    const table = routes({ accounts, overview: () => ({}) });
+    const viewer: Request["viewer"] = { sub: "u1", email: "alice@example.com", name: "Alice", role: "owner", workspace: "W1", home: true, device: "d1" };
+    const getRaw = async (query: [string, string][], headers: Record<string, string> = {}) => {
+      const r: Request = { method: "GET", path: "/profiles/pace", query, headers, body: Buffer.from(""), viewer, lang: "en" };
+      for (const route of table) {
+        const found = route.method === "GET" ? route.pattern.exec(r.path) : null;
+        if (found) {
+          const ans = await route.handle(r, found.slice(1));
+          return { status: ans.status, headers: ans.headers, body: ans.body as Buffer };
+        }
+      }
+      throw new Error("no route");
+    };
+    const unpackWindow = (t: any[]): PaceHourWindowV2 => {
+      const w: PaceHourWindowV2 = { usedPercent: t[0], resetsAt: t[1], minutes: t[2], scope: t[3] };
+      if (typeof t[4] === "string") w.label = t[4];
+      if (typeof t[5] === "string") w.kind = t[5] as PaceHourWindowV2["kind"];
+      if (typeof t[6] === "string") w.group = t[6];
+      return w;
+    };
+    const unpackProfiles = (ps: PaceCompactFull["profiles"]): Record<string, PaceProfileV2> => {
+      const out: Record<string, PaceProfileV2> = {};
+      for (const [id, [qs, ss]] of Object.entries(ps)) {
+        out[id] = {
+          quotas: qs.map(([hour, at, ws]) => ({ hour, at, windows: ws.map(unpackWindow) })),
+          spend: ss.map(([hour, scope, weight]) => ({ hour, scope, weight })),
+        };
+      }
+      return out;
+    };
+    try {
+      // Seed 24 hours of quota + usage across p-b and p-a (p-empty stays empty).
+      for (let h = 24; h >= 1; h--) {
+        const at = start - h * HOUR_MS;
+        store.setProfileQuota("p-b", {
+          state: "ok", checkedAt: at + 1000, detail: null,
+          windows: [
+            { label: "5 小时", kind: "rolling", usedPercent: h, resetsAt: at + 5 * HOUR_MS, minutes: 300 },
+            { label: "每周 · Opus", kind: "weekly", group: "Opus", usedPercent: h * 2, resetsAt: null, minutes: 10080 },
+          ],
+          scoped: [{ label: "每周 · Fable", kind: "weekly", group: "Fable", usedPercent: 5, resetsAt: null, minutes: 10080, scope: "Fable" }],
+        });
+        call(store, at + 5000, "p-b", "claude", "claude-opus-5-5", { input: 200_000, output: 100_000 });
+        call(store, at + 7000, "p-a", "codex", "gpt-6.1-terra", { input: 100_000, output: 50_000 });
+      }
+      // 1. compact=1 full round-trip equals v2 field-by-field; profile keys sorted; p-empty excluded.
+      const v2Ans = await getRaw([["v", "2"]]);
+      const v2 = JSON.parse(String(v2Ans.body)) as PaceViewV2;
+      const cAns = await getRaw([["v", "2"], ["compact", "1"]]);
+      assert.equal(cAns.status, 200);
+      const etag1 = cAns.headers["etag"];
+      assert.ok(etag1 && /^"[0-9a-f]{32}"$/.test(etag1), `expected 32-hex quoted etag, got ${etag1}`);
+      const cf = JSON.parse(String(cAns.body)) as PaceCompactFull;
+      assert.equal(cf.compact, 1);
+      assert.equal(cf.rev, etag1.slice(1, -1));
+      assert.deepEqual(Object.keys(cf.profiles), ["p-a", "p-b"], "profile keys sorted, p-empty omitted");
+      assert.deepEqual(unpackProfiles(cf.profiles), v2.profiles);
+      assert.equal(cAns.body.length < v2Ans.body.length, true, "compact body must be smaller than v2");
+
+      // 2. If-None-Match returns 304 with empty body + ETag + X-Stillfail-Now-At; advancing nowAt within same hour keeps ETag!
+      time.now += 15_000;
+      const hit304 = await getRaw([["v", "2"], ["compact", "1"]], { "If-None-Match": etag1 });
+      assert.equal(hit304.status, 304);
+      assert.equal(hit304.body.length, 0);
+      assert.equal(hit304.headers["etag"], etag1);
+      assert.equal(hit304.headers["x-stillfail-now-at"], String(time.now));
+
+      // 3. Legacy v1 & v2&sinceRev remain 100% compatible.
+      const v1Ans = await getRaw([]);
+      assert.equal(v1Ans.status, 200);
+      assert.ok("profiles" in JSON.parse(String(v1Ans.body)));
+      const v2Unchanged = await getRaw([["v", "2"], ["sinceRev", v2.rev]]);
+      assert.deepEqual(JSON.parse(String(v2Unchanged.body)), { unchanged: true, rev: v2.rev });
+
+      // 4. Tail increment: advance 2 minutes and add new usage in current hour -> tail: true returns only >= sinceHour!
+      const sinceHour = Math.floor(time.now / HOUR_MS);
+      const sinceQuarter = Math.floor(time.now / 900_000);
+      const logical = encodePaceCompact(v2);
+      const prefix = pacePrefixSha(logical, cf.fromHour, sinceHour, sinceQuarter);
+      time.now += 120_000;
+      call(store, time.now, "p-b", "claude", "claude-opus-5-5", { input: 500_000, output: 200_000 });
+      const tailAns = await getRaw([
+        ["v", "2"], ["compact", "1"],
+        ["fromHour", String(cf.fromHour)],
+        ["sinceHour", String(sinceHour)],
+        ["sinceQuarter", String(sinceQuarter)],
+        ["prefix", prefix],
+      ], { "If-None-Match": etag1 });
+      assert.equal(tailAns.status, 200);
+      const tail = JSON.parse(String(tailAns.body)) as PaceCompactTail;
+      assert.equal(tail.compact, 1);
+      assert.equal(tail.tail, true);
+      assert.equal(tail.prefix, prefix);
+      assert.notEqual(tailAns.headers["etag"], etag1);
+      assert.deepEqual(Object.keys(tail.profiles), ["p-b"], "only mutated profile in tail");
+      assert.ok(tailAns.body.length < cAns.body.length * 0.2, `tail (${tailAns.body.length}B) should be << full (${cAns.body.length}B)`);
+
+      // 5. Fail-open fallback (0 extra RTT): historical backfill (< sinceHour) invalidates prefix -> returns full compact body in same 200!
+      store.setProfileQuota("p-a", quota(start - 10 * HOUR_MS, 99));
+      time.now += 16 * 60_000;
+      const backfillAns = await getRaw([
+        ["v", "2"], ["compact", "1"],
+        ["fromHour", String(cf.fromHour)],
+        ["sinceHour", String(sinceHour)],
+        ["sinceQuarter", String(sinceQuarter)],
+        ["prefix", prefix],
+      ]);
+      assert.equal(backfillAns.status, 200);
+      const bf = JSON.parse(String(backfillAns.body)) as PaceCompactFull & { tail?: boolean };
+      assert.equal(bf.compact, 1);
+      assert.equal(bf.tail, undefined, "historical backfill must fail-open to full compact in same 200");
+      assert.deepEqual(Object.keys(bf.profiles), ["p-a", "p-b"]);
+
+      // 6. Fail-open fallback on fromHour mismatch and profile removal.
+      const wrongFrom = await getRaw([
+        ["v", "2"], ["compact", "1"],
+        ["fromHour", String(cf.fromHour - 1)],
+        ["sinceHour", String(sinceHour)],
+        ["sinceQuarter", String(sinceQuarter)],
+        ["prefix", prefix],
+      ]);
+      assert.equal((JSON.parse(String(wrongFrom.body)) as any).tail, undefined);
+
+      config.update((raw) => { raw.profiles = [{ id: "p-b", runtime: "claude", home: "homes/p-b" }]; });
+      const afterRemove = await getRaw([
+        ["v", "2"], ["compact", "1"],
+        ["fromHour", String(cf.fromHour)],
+        ["sinceHour", String(sinceHour)],
+        ["sinceQuarter", String(sinceQuarter)],
+        ["prefix", prefix],
+      ]);
+      const arBody = JSON.parse(String(afterRemove.body)) as PaceCompactFull & { tail?: boolean };
+      assert.equal(arBody.tail, undefined, "profile removal must fail-open to full compact");
+      assert.deepEqual(Object.keys(arBody.profiles), ["p-b"]);
+    } finally {
+      await accounts.close();
       store.close();
     }
   });

@@ -152,6 +152,20 @@ function emptyMap(): CachedProjectsInfoMap {
   return Object.create(null) as CachedProjectsInfoMap;
 }
 
+/// A damaged station answer must never normalize to a deletion of the last good snapshot.
+function projectInfoReceipt(reply: unknown): CachedProjectsInfoMap | undefined {
+  const projects = get(reply, "projects");
+  if (!isObject(projects)) return undefined;
+  for (const name of Object.keys(projects)) {
+    if (name === "") continue;
+    const entry = projects[name];
+    if (!isObject(entry)) return undefined;
+    if (entry.note != null && typeof entry.note !== "string") return undefined;
+    if (entry.refs != null && (!Array.isArray(entry.refs) || entry.refs.some((ref) => typeof ref !== "string"))) return undefined;
+  }
+  return normalizeInfoMap(projects);
+}
+
 function normalizeInfoMap(raw: unknown): CachedProjectsInfoMap {
   const out = emptyMap();
   if (!isObject(raw)) return out;
@@ -299,7 +313,7 @@ function parseDetailCursor(cursor: unknown): { kind: "note" | "refs"; offset: nu
 
 type StationListed = { address: string };
 
-/// Aggregates workspace projects from SQLite `chat_listed` covering index (`CHAT_READS.projectSummary`)
+/// Aggregates workspace projects from SQLite `chat_counts` (`CHAT_READS.projectSummary`)
 /// merged with cached `PROJECTS.jsonl` metadata, paginated by bounded snapshot cursor within `PAGE_BYTE_BUDGET` (<= 32 KiB)
 /// so live reorders during pagination produce zero duplicates and zero omissions.
 export function projectsView(
@@ -312,10 +326,11 @@ export function projectsView(
 ): { items: J[]; total: number; unclassifiedCount: number; crossCount: number; nextCursor?: string; staleCursor?: boolean } {
   let unclassifiedCount = 0;
   let crossCount = 0;
-  const agg = new Map<string, { chatCount: number; runningCount: number; alertCount: number; askingCount: number; unreadCount: number; latestActiveAt: number }>();
-  for (const s of stations) {
-    if (!data.listed(s.address, "chats")) continue;
-    for (const row of data.chatCounted(CHAT_READS.projectSummary, { station: s.address })) {
+  const agg = new Map<string, { chatCount: number; runningCount: number; waitingCount: number; alertCount: number; askingCount: number; unreadCount: number; latestActiveAt: number }>();
+  const listed = stations.filter((s) => data.listed(s.address, "chats")).map((s) => s.address);
+  const summaries = data.chatCountsByStation(CHAT_READS.projectSummary, listed, (station) => ({ station }));
+  for (const station of listed) {
+    for (const row of summaries.get(station) ?? []) {
       const proj = row[0];
       const count = Number(row[1] ?? 0);
       const running = Number(row[2] ?? 0);
@@ -323,15 +338,17 @@ export function projectsView(
       const alert = Number(row[4] ?? 0);
       const asking = Number(row[5] ?? 0);
       const unread = Number(row[6] ?? 0);
+      const waiting = Number(row[7] ?? 0);
       if (proj === null || proj === undefined || proj === "") {
         unclassifiedCount += count;
       } else if (typeof proj === "string") {
         const cur = agg.get(proj);
         if (cur === undefined) {
-          agg.set(proj, { chatCount: count, runningCount: running, alertCount: alert, askingCount: asking, unreadCount: unread, latestActiveAt: latest });
+          agg.set(proj, { chatCount: count, runningCount: running, waitingCount: waiting, alertCount: alert, askingCount: asking, unreadCount: unread, latestActiveAt: latest });
         } else {
           cur.chatCount += count;
           cur.runningCount += running;
+          cur.waitingCount += waiting;
           cur.alertCount += alert;
           cur.askingCount += asking;
           cur.unreadCount += unread;
@@ -342,7 +359,7 @@ export function projectsView(
   }
   const infoMap = normalizeInfoMap(data.record("choice", projectsInfoKey(scope)));
   for (const name of Object.keys(infoMap)) {
-    if (Object.hasOwn(infoMap, name) && !agg.has(name)) agg.set(name, { chatCount: 0, runningCount: 0, alertCount: 0, askingCount: 0, unreadCount: 0, latestActiveAt: 0 });
+    if (Object.hasOwn(infoMap, name) && !agg.has(name)) agg.set(name, { chatCount: 0, runningCount: 0, waitingCount: 0, alertCount: 0, askingCount: 0, unreadCount: 0, latestActiveAt: 0 });
   }
   const nq = typeof q === "string" ? q.trim().toLowerCase() : "";
   const matchedNames = nq === "" ? [...agg.keys()] : [...agg.keys()].filter((name) => name.toLowerCase().includes(nq));
@@ -391,6 +408,7 @@ export function projectsView(
       name,
       chatCount: stats.chatCount,
       runningCount: stats.runningCount,
+      ...(stats.waitingCount > 0 ? { waitingCount: stats.waitingCount } : {}),
       ...(stats.alertCount > 0 ? { alertCount: stats.alertCount } : {}),
       ...(stats.askingCount > 0 ? { askingCount: stats.askingCount } : {}),
       ...(stats.unreadCount > 0 ? { unreadCount: stats.unreadCount } : {}),
@@ -430,17 +448,20 @@ export function projectDetailView(
   scope: string,
   name: string,
   cursor?: string,
-): { name: string; note?: string; refs: string[]; chatCount: number; runningCount: number; latestActiveAt: number; hasInfo: boolean; infoRevision: string; nextCursor?: string } {
+): { name: string; note?: string; refs: string[]; chatCount: number; runningCount: number; waitingCount?: number; latestActiveAt: number; hasInfo: boolean; infoRevision: string; nextCursor?: string } {
   let chatCount = 0;
   let runningCount = 0;
+  let waitingCount = 0;
   let latestActiveAt = 0;
-  for (const s of stations) {
-    if (!data.listed(s.address, "chats")) continue;
-    for (const row of data.chatCounted(CHAT_READS.projectSummary, { station: s.address })) {
+  const listed = stations.filter((s) => data.listed(s.address, "chats")).map((s) => s.address);
+  const summaries = data.chatCountsByStation(CHAT_READS.projectSummary, listed, (station) => ({ station }));
+  for (const station of listed) {
+    for (const row of summaries.get(station) ?? []) {
       if (row[0] !== name) continue;
       chatCount += Number(row[1] ?? 0);
       runningCount += Number(row[2] ?? 0);
       const latest = Number(row[3] ?? 0);
+      waitingCount += Number(row[7] ?? 0);
       if (latest > latestActiveAt) latestActiveAt = latest;
     }
   }
@@ -467,6 +488,7 @@ export function projectDetailView(
           refs: [],
           chatCount,
           runningCount,
+          ...(waitingCount > 0 ? { waitingCount } : {}),
           latestActiveAt,
           hasInfo,
           infoRevision,
@@ -485,6 +507,7 @@ export function projectDetailView(
     refs: [],
     chatCount,
     runningCount,
+    ...(waitingCount > 0 ? { waitingCount } : {}),
     latestActiveAt,
     hasInfo,
     infoRevision,
@@ -516,6 +539,7 @@ export function projectDetailView(
     refs,
     chatCount,
     runningCount,
+    ...(waitingCount > 0 ? { waitingCount } : {}),
     latestActiveAt,
     hasInfo,
     infoRevision,
@@ -773,7 +797,8 @@ function askWorkspace(
       if (r._tag === "Success") return { station, res: r.success };
       lastErr = r.failure;
       // Fall back to another full station when caller did not pin a station and the station lacks the route (404) or is a tasks/rig station (403).
-      const isTasksRefusal = r.failure.status === 403 && /rig|tasks/i.test(r.failure.message);
+      // By its code (the message is in the person's language); only a station from before codes by its text.
+      const isTasksRefusal = r.failure.status === 403 && (r.failure.coded !== undefined ? r.failure.coded.key === "station.refused.rig.tasksOnly" : /rig|tasks/i.test(r.failure.message));
       if (preferred === undefined && (fromBeforeRoute(r.failure) || isTasksRefusal)) continue;
       return yield* Effect.fail(r.failure);
     }
@@ -806,8 +831,9 @@ export function fetchProjectsInfo(inner: Inner, address: string): Effect.Effect<
     }
     // Discard stale GET if an authoritative write occurred or a newer GET for this same station was started while in flight.
     if (st.gen !== startGen || st.reqSeq.get(address) !== seq) return;
+    const incoming = projectInfoReceipt(res.success);
+    if (!incoming) return;
     st.loadedStations.add(address);
-    const incoming = normalizeInfoMap(get(res.success, "projects"));
     st.byStation.set(address, incoming);
     persistWorkspaceInfo(inner, ws, st);
   });
@@ -815,8 +841,7 @@ export function fetchProjectsInfo(inner: Inner, address: string): Effect.Effect<
 
 type ProjectsCall = Extract<Call, { kind: "projects" }>;
 
-/// At most this many chats a tag's rename or removal (`tag.rename`, `tag.delete`) reaches: those this device keeps
-/// listed with it, the newest first.
+/// Legacy fallback cap for pre-`POST /tags/{rename,delete}` stations (per-chat `PUT /threads/:thread/classification` loop).
 export const TAG_CHATS_MOST = 500;
 
 /// A chat's tags with `from` put as `to` (none: taken off), each once, in their order.
@@ -827,6 +852,58 @@ export function retagged(tags: readonly string[], from: string, to: string | nul
     if (next !== null && !out.includes(next)) out.push(next);
   }
   return out;
+}
+
+/// Legacy per-chat fallback for an older station that does not implement `POST /tags/rename` or `POST /tags/delete` (404).
+function legacyRetagStation(
+  core: Inner,
+  station: string,
+  from: string,
+  to: string | null,
+): Effect.Effect<{ changed: number; failed: number }, never> {
+  return Effect.gen(function* () {
+    const rows: [number, string[]][] = [];
+    const seen = new Set<number>();
+    if (core.data.listed(station, "chats")) {
+      const found = core.data.chatFound(CHAT_READS.windowTag, {
+        stations: [station],
+        mine: false,
+        hidden: 2 as const,
+        watching: false,
+        threads: [],
+        sessions: [],
+        limit: TAG_CHATS_MOST,
+        tag: from,
+        projectMode: 0 as const,
+      });
+      for (const f of found) {
+        const row = core.views.local.asChanging(f.station, f.record);
+        const thread = get(row, "thread");
+        if (typeof thread !== "number") continue;
+        seen.add(thread);
+        const was = arr(get(row, "tags")).filter((x): x is string => typeof x === "string");
+        if (was.includes(from)) rows.push([thread, was]);
+      }
+      for (const [thread, was] of core.views.local.tagsChanging(station)) {
+        if (rows.length >= TAG_CHATS_MOST) break;
+        if (seen.has(thread) || !was.includes(from)) continue;
+        seen.add(thread);
+        rows.push([thread, was]);
+      }
+    }
+    let changed = 0;
+    let failed = 0;
+    for (const [thread, was] of rows) {
+      if (!reached(core, station)) {
+        failed++;
+        continue;
+      }
+      const out = yield* Effect.result(classifyOne(core, station, thread, { tags: retagged(was, from, to) }));
+      if (out._tag === "Failure") failed++;
+      else changed++;
+    }
+    return { changed, failed };
+  });
 }
 
 /// One chat's project or tags put as a member puts them (`PUT /threads/:thread/classification`, `body` what is given):
@@ -884,46 +961,44 @@ export function install(inner: Inner): void {
         case "renameTag":
         case "deleteTag": {
           const ws = c.scope;
-          const from = str(p.from);
+          const from = typeof p.from === "string" ? p.from.trim() : "";
           const to = c.name === "renameTag" ? (typeof p.to === "string" ? p.to.trim() : "") : null;
-          if (from === null || to === "" || to === from) return yield* Effect.fail(CoreError.invalid(t("core-misc.projects.invalidParams")));
+          if (from === "" || to === "" || to === from) return yield* Effect.fail(CoreError.invalid(t("core-misc.projects.invalidParams")));
           if (viewerRoleIn(core, ws) === "viewer") return yield* Effect.fail(new CoreError("http_403", t("core-misc.projects.readOnly"), 403));
-          // (each chat this device keeps listed with it, of every full station of the workspace, newest first: its tags
-          // as they show now, a change asked from here and not yet the station's over them (local.ts asChanging), put
-          // with `from` taken off or put as `to`, one chat after another, as its row's picker puts them; a station not
-          // reached now is not asked, its chats counted as not done)
-          const stations = stationsOf(core, ws).filter((s) => !s.rig && core.data.listed(s.address, "chats")).map((s) => s.address);
-          const found = stations.length === 0 ? [] : core.data.chatFound(CHAT_READS.windowTag, { stations, mine: false, hidden: 2 as const, watching: false, threads: [], sessions: [], limit: TAG_CHATS_MOST, tag: from, projectMode: 0 as const });
-          // (and a chat whose tags a change from here put `from` on, its station's row not saying so yet: a tag renamed
-          // just before, its chats renamed again)
-          const rows: [string, number, string[]][] = [];
-          const seen = new Set<string>();
-          for (const f of found) {
-            const row = core.views.local.asChanging(f.station, f.record);
-            const thread = get(row, "thread");
-            if (typeof thread !== "number") continue;
-            seen.add(`${f.station}\u0001${thread}`);
-            const was = arr(get(row, "tags")).filter((x): x is string => typeof x === "string");
-            if (was.includes(from)) rows.push([f.station, thread, was]);
-          }
-          for (const station of stations) {
-            for (const [thread, was] of core.views.local.tagsChanging(station)) {
-              if (rows.length >= TAG_CHATS_MOST) break;
-              if (seen.has(`${station}\u0001${thread}`) || !was.includes(from)) continue;
-              seen.add(`${station}\u0001${thread}`);
-              rows.push([station, thread, was]);
-            }
-          }
+          const fullStations = stationsOf(core, ws).filter((s) => !s.rig).map((s) => s.address);
+          const online: string[] = [];
           let changed = 0;
           let failed = 0;
-          for (const [station, thread, was] of rows) {
-            if (!reached(core, station)) {
-              failed++;
-              continue;
-            }
-            const out = yield* Effect.result(classifyOne(core, station, thread, { tags: retagged(was, from, to) }));
-            if (out._tag === "Failure") failed++;
-            else changed++;
+          for (const station of fullStations) {
+            if (reached(core, station)) online.push(station);
+            else failed++;
+          }
+          if (online.length === 0) return { changed, failed };
+          const path = c.name === "renameTag" ? "/tags/rename" : "/tags/delete";
+          const body = c.name === "renameTag" ? { workspace: ws, from, to } : { workspace: ws, from };
+          const results = yield* Effect.forEach(
+            online,
+            (station) =>
+              Effect.gen(function* () {
+                const out = yield* Effect.result(ask(core, station, "POST", path, body));
+                if (out._tag === "Success") {
+                  const rawChanged = get(out.success, "changed");
+                  const rawFailed = get(out.success, "failed");
+                  return {
+                    changed: typeof rawChanged === "number" && Number.isFinite(rawChanged) ? rawChanged : 0,
+                    failed: typeof rawFailed === "number" && Number.isFinite(rawFailed) ? rawFailed : 0,
+                  };
+                }
+                if (fromBeforeRoute(out.failure)) {
+                  return yield* legacyRetagStation(core, station, from, to);
+                }
+                return { changed: 0, failed: 1 };
+              }),
+            { concurrency: "unbounded" },
+          );
+          for (const r of results) {
+            changed += r.changed;
+            failed += r.failed;
           }
           return { changed, failed };
         }
@@ -956,10 +1031,14 @@ export function install(inner: Inner): void {
           if ("refs" in p && p.refs !== undefined) body.refs = p.refs;
           if (p.delete === true) body.delete = true;
           const { station, res } = yield* askWorkspace(core, ws, str(p.station) ?? undefined, "PUT", "/projects/info", body);
+          const incoming = projectInfoReceipt(res);
+          if (!incoming) {
+            core.scheduler.enqueue(station, `projectsInfo/${station}`, Priority.background, Effect.ignore(fetchProjectsInfo(core, station)));
+            return yield* Effect.fail(new CoreError("bad_response", t("station.core.invalidReply")));
+          }
           const st = infoStateOf(core, ws);
           st.gen++;
           st.loadedStations.add(station);
-          const incoming = normalizeInfoMap(get(res, "projects"));
           st.byStation.set(station, incoming);
           for (const snap of st.byStation.values()) {
             if (body.delete === true) delete snap[name];

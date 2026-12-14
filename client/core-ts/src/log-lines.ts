@@ -32,13 +32,32 @@ export function linesOf(text: string): TermRun[][] {
 }
 
 const words = (line: TermRun[]) => line.map((r) => r.text).join("");
-const same = (a: TermRun[], b: TermRun[]) => a.length === b.length && JSON.stringify(a) === JSON.stringify(b);
-/// What the station reads of a log beginning within a line (its last 64 KB from wherever they begin) leaves of it: its
-/// words from there, a character cut through made U+FFFD by its decoding.
-const cutOf = (whole: TermRun[], cut: TermRun[]) => {
-  const w = words(cut).replace(/^�+/, "");
-  return w !== "" && words(whole).endsWith(w);
-};
+const key = (line: TermRun[]) => JSON.stringify(line);
+
+/// Only the interior must match exactly. KMP leaves the longest prefix of next[1..] ending just before the
+/// old last line. Its failure links enumerate all shorter such interiors, down to the empty one.
+function matchingInteriors(was: TermRun[][], next: TermRun[][], size: number) {
+  const pattern = new Array<string>(size);
+  const failure = new Array<number>(size);
+  const advance = (matched: number, line: TermRun[], value: string) => {
+    for (;;) {
+      if (line.length === next[matched + 1]!.length && value === pattern[matched]) return matched + 1;
+      if (matched === 0) return 0;
+      matched = failure[matched - 1]!;
+    }
+  };
+  for (let i = 0; i < size; i++) {
+    const line = next[i + 1]!;
+    pattern[i] = key(line);
+    failure[i] = i === 0 ? 0 : advance(failure[i - 1]!, line, pattern[i]!);
+  }
+  let matched = 0;
+  for (let i = was.length - 1 - size; i < was.length - 1; i++) {
+    const line = was[i]!;
+    matched = advance(matched, line, key(line));
+  }
+  return { matched, failure };
+}
 
 /// The number the first of `next`'s lines has, given the lines said before of the same log (`old`, its first line's
 /// number `from`; none: the first read). Where the old lines from some line on are the new ones' first, those keep
@@ -51,21 +70,45 @@ export function firstNumber(old: { from: number; lines: TermRun[][] } | null, ne
   if (old === null) return 0;
   const was = old.lines;
   const n = was.length;
-  for (let i = 0; i < n; i++) {
-    const k = n - i;
-    if (next.length < k) continue;
-    let ok = true;
-    for (let j = 0; j < k && ok; j++) {
-      const a = was[i + j]!;
-      const b = next[j]!;
-      if (same(a, b)) continue;
-      if (k === 1) ok = words(a) !== "" && words(b).startsWith(words(a));
-      else if (j === k - 1) continue;
-      else ok = j === 0 && cutOf(a, b);
+  let k = Math.min(n, next.length);
+  if (k === 0) return old.from + n;
+  const first = next[0]!;
+  let head: string | undefined;
+  let cut: string | undefined;
+  let tried = false;
+  let failure: number[] | undefined;
+  while (k >= 2) {
+    const i = n - k;
+    const line = was[i]!;
+    let ok = line.length === first.length && key(line) === (head ??= key(first));
+    if (!ok) {
+      cut ??= words(first).replace(/^�+/, "");
+      ok = cut !== "" && words(line).endsWith(cut);
     }
-    if (ok) return old.from + i;
+    if (ok) {
+      if (failure) return old.from + i;
+      // Only index a second plausible start with at least two interior lines.
+      if (tried && k >= 4) {
+        const size = k - 2;
+        const { matched, failure: links } = matchingInteriors(was, next, size);
+        if (matched === size) return old.from + i;
+        failure = links;
+        k = matched + 2;
+        continue;
+      }
+      let j = 1;
+      while (j < k - 1 && was[i + j]!.length === next[j]!.length && key(was[i + j]!) === key(next[j]!)) j++;
+      if (j === k - 1) return old.from + i;
+      tried = true;
+    }
+    if (k === 2) break;
+    k = failure ? failure[k - 3]! + 2 : k - 1;
   }
-  return old.from + n;
+  // One line alone may have grown, but cannot be cut at its start.
+  const last = was[n - 1]!;
+  if (last.length === first.length && key(last) === (head ?? key(first))) return old.from + (n - 1);
+  const prefix = words(last);
+  return old.from + (prefix !== "" && words(first).startsWith(prefix) ? n - 1 : n);
 }
 
 /// What the link keeps of a job's log as its station says it now (`text`, `outputAt`), after what it kept of it before

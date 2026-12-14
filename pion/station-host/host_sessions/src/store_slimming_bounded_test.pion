@@ -1,0 +1,182 @@
+// Real-SQLite tests for SW1 store slimming, index cleanup, job_ended_by_time retirement,
+// bounded SESSION_JOBS_SQL, and Store::search_chat_threads empty-query fast path & no-N+1.
+
+import "base_codec"
+import "readops_core"
+import "sql_db"
+import "station_store"
+
+fn slim_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic(msg)
+  }
+}
+
+fn slim_row_str(row : Map[String, base_codec::Json], key : String) -> String {
+  match sql_db::row_val(row, key) {
+    Str(s) => s
+    _ => ""
+  }
+}
+
+test "sw1: init_schema omits sessions_by_creator and jobs_ended, drops legacy copies, keeps jobs_state and _project_index_meta" {
+  let db = match sql_db::Db::create(":memory:", wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("open memory db: " + e.message)
+  }
+  slim_assert(station_store::init_schema(db, wait_ms=0, now_ms=1000L).is_ok(), "init_schema")
+  slim_assert(!db.has_schema("index", "sessions_by_creator").unwrap_or(true), "fresh db must not have sessions_by_creator")
+  slim_assert(!db.has_schema("index", "jobs_ended").unwrap_or(true), "fresh db must not have jobs_ended")
+  slim_assert(db.has_schema("index", "jobs_state").unwrap_or(false), "fresh db must keep jobs_state")
+  slim_assert(db.has_schema("table", "_project_index_meta").unwrap_or(false), "fresh db must keep _project_index_meta")
+  slim_assert(db.has_schema("index", "sessions_models").unwrap_or(false), "fresh db must keep sessions_models")
+
+  // Re-create legacy indexes and re-run init_schema to verify safe cleanup on upgrade.
+  slim_assert(
+    db.exec("CREATE INDEX sessions_by_creator ON sessions (created_by, created_at); CREATE INDEX jobs_ended ON jobs (ended_at);").is_ok(),
+    "seed legacy indexes",
+  )
+  slim_assert(db.has_schema("index", "sessions_by_creator").unwrap_or(false), "seeded sessions_by_creator")
+  slim_assert(db.has_schema("index", "jobs_ended").unwrap_or(false), "seeded jobs_ended")
+  slim_assert(station_store::init_schema(db, wait_ms=0, now_ms=2000L).is_ok(), "re-run init_schema")
+  slim_assert(!db.has_schema("index", "sessions_by_creator").unwrap_or(true), "sessions_by_creator dropped on upgrade")
+  slim_assert(!db.has_schema("index", "jobs_ended").unwrap_or(true), "jobs_ended dropped on upgrade")
+  slim_assert(db.has_schema("index", "jobs_state").unwrap_or(false), "jobs_state kept on upgrade")
+
+  // Verify query by (created_by, created_at) still uses sessions_models index.
+  let plan = match db.all(
+    "EXPLAIN QUERY PLAN SELECT runtime, model, MAX(created_at) AS at FROM sessions WHERE created_by = ?1 AND created_at >= ?2 AND model IS NOT NULL GROUP BY runtime, model",
+    [base_codec::json_str("lin@example.com"), sql_db::int64_to_json(0L)],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("eqp: " + e.message)
+  }
+  let mut uses_sessions_models = false
+  let mut scans_sessions = false
+  for i in 0..<plan.length() {
+    let detail = slim_row_str(plan[i], "detail")
+    if detail.contains("sessions_models") {
+      uses_sessions_models = true
+    }
+    if detail.starts_with("SCAN sessions") {
+      scans_sessions = true
+    }
+  }
+  slim_assert(uses_sessions_models, "expected sessions_models index seek")
+  slim_assert(!scans_sessions, "unexpected SCAN sessions")
+  db.close()
+}
+
+test "sw1: retire_job_ended_time preserves tables when job_workload_meta.complete=0 and drops all when complete=1" {
+  let db = match sql_db::Db::create(":memory:", wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("open memory db: " + e.message)
+  }
+  slim_assert(station_store::init_schema(db, wait_ms=0, now_ms=1000L).is_ok(), "init_schema")
+  // Fresh empty DB has job_workload_meta.complete=1, so job_ended_by_time is not installed.
+  slim_assert(!db.has_schema("table", "job_ended_by_time").unwrap_or(true), "fresh db retires job_ended_by_time")
+
+  // Simulate an older DB still backfilling job_workload_ended (complete=0) with job_ended_by_time installed.
+  slim_assert(station_store::install_job_ended_time(db).is_ok(), "install job_ended_time")
+  slim_assert(db.exec("UPDATE job_workload_meta SET complete = 0 WHERE id = 1").is_ok(), "set complete=0")
+  slim_assert(!station_store::retire_job_ended_time(db).unwrap_or(true), "must not retire while complete=0")
+  slim_assert(db.has_schema("table", "job_ended_by_time").unwrap_or(false), "job_ended_by_time preserved while complete=0")
+
+  // Once complete=1, retire_job_ended_time drops all 4 tables and 8 triggers.
+  slim_assert(db.exec("UPDATE job_workload_meta SET complete = 1 WHERE id = 1").is_ok(), "set complete=1")
+  slim_assert(station_store::retire_job_ended_time(db).unwrap_or(false), "retires when complete=1")
+  slim_assert(!db.has_schema("table", "job_ended_by_time").unwrap_or(true), "job_ended_by_time dropped")
+  slim_assert(!db.has_schema("table", "job_ended_time_by_id").unwrap_or(true), "job_ended_time_by_id dropped")
+  slim_assert(!db.has_schema("table", "job_ended_time_replaced").unwrap_or(true), "job_ended_time_replaced dropped")
+  slim_assert(!db.has_schema("table", "job_ended_time_meta").unwrap_or(true), "job_ended_time_meta dropped")
+  slim_assert(!station_store::retire_job_ended_time(db).unwrap_or(true), "second retire is a read-only no-op")
+  db.close()
+}
+
+test "sw1: SESSION_JOBS_SQL returns bounded rows ordered newest first" {
+  let db = match sql_db::Db::create(":memory:", wait_ms=0) {
+    Ok(d) => d
+    Err(e) => panic("open memory db: " + e.message)
+  }
+  slim_assert(station_store::init_schema(db, wait_ms=0, now_ms=1000L).is_ok(), "init_schema")
+  for i in 0..<130 {
+    let id = "j" + i.to_string()
+    let tok = "tok-" + i.to_string()
+    slim_assert(
+      db.run(
+        "INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log) VALUES(?1,'s1',?1,'true','/tmp',?2,'exited',?3,'/tmp/l')",
+        [base_codec::json_str(id), base_codec::json_str(tok), sql_db::int64_to_json((1000 + i).to_int64())],
+      ).is_ok(),
+      "insert job",
+    )
+  }
+  let rows = match db.all(
+    readops_core::SESSION_JOBS_SQL,
+    [base_codec::json_str("s1"), base_codec::json_int(readops_core::SESSION_JOBS_DEFAULT_LIMIT)],
+  ) {
+    Ok(rs) => rs
+    Err(e) => panic("SESSION_JOBS_SQL: " + e.message)
+  }
+  slim_assert(rows.length() == 100, "expected default limit 100, got " + rows.length().to_string())
+  slim_assert(slim_row_str(rows[0], "id") == "j129", "expected newest job j129 first")
+  slim_assert(slim_row_str(rows[99], "id") == "j30", "expected 100th job j30 last")
+  db.close()
+}
+
+test "sw1: search_chat_threads empty-query fast path and filtered path match expected pagination and filters" {
+  let st = match station_store::Store::open(":memory:", wait_ms=0, now_ms=1000L) {
+    Ok(s) => s
+    Err(e) => panic("open store: " + e.message)
+  }
+  let db = st.db
+  slim_assert(
+    db.exec(
+      "INSERT INTO sessions(key,connect,scope,title,created_by,runtime,profile,model,workspace,token,running,created_at,last_active_at,archived_at,ws) VALUES" +
+      " ('s1','chat','thread','Alpha','lin@example.com','claude','cc','claude-opus','/w/1','tok1',0,100,100,NULL,'ws1')," +
+      " ('s2','chat','thread','Beta','bob@example.com','codex','cx','gpt-5','/w/2','tok2',0,200,200,999,'ws1')," +
+      " ('s3','chat','thread','Gamma','lin@example.com','claude','cc','claude-sonnet','/w/3','tok3',0,300,300,NULL,'ws1');" +
+      "INSERT INTO threads(id,surface,channel,thread_ts,title,created_by,created_at,home,project) VALUES" +
+      " (1,'chat','c1','t1','First thread','lin@example.com',100,'s1','proj-a')," +
+      " (2,'chat','c2','t2','Second thread','bob@example.com',200,'s2','proj-a')," +
+      " (3,'chat','c3','t3','Third thread','lin@example.com',300,'s3','proj-b');" +
+      "INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES" +
+      " (1,'s1','chat',100),(2,'s2','chat',200),(3,'s3','chat',300);",
+    ).is_ok(),
+    "seed threads",
+  )
+
+  // Empty query fast path with pagination
+  let empty_filter = station_store::ChatListFilter::{ archived: None, project: None, model: None, created_by: None, offset: 1 }
+  let (page, total) = match st.search_chat_threads(Some("ws1"), Some("ws1"), "", empty_filter, 1) {
+    Ok(r) => r
+    Err(e) => panic("empty fast path: " + e.message)
+  }
+  slim_assert(total == 3, "expected total 3, got " + total.to_string())
+  slim_assert(page.length() == 1 && page[0].id == 2L, "expected thread 2 on offset=1 limit=1")
+
+  // Empty query fast path with project + archived=false
+  let proj_filter = station_store::ChatListFilter::{ archived: Some(false), project: Some("proj-a"), model: None, created_by: None, offset: 0 }
+  let (p_rows, p_total) = match st.search_chat_threads(Some("ws1"), Some("ws1"), "", proj_filter, 10) {
+    Ok(r) => r
+    Err(e) => panic("project filter: " + e.message)
+  }
+  slim_assert(p_total == 1 && p_rows.length() == 1 && p_rows[0].id == 1L, "expected only active proj-a thread 1")
+
+  // Model filter path (uses json_group_array without N+1)
+  let model_filter = station_store::ChatListFilter::{ archived: None, project: None, model: Some("gpt-5"), created_by: None, offset: 0 }
+  let (m_rows, m_total) = match st.search_chat_threads(Some("ws1"), Some("ws1"), "", model_filter, 10) {
+    Ok(r) => r
+    Err(e) => panic("model filter: " + e.message)
+  }
+  slim_assert(m_total == 1 && m_rows.length() == 1 && m_rows[0].id == 2L, "expected gpt-5 thread 2")
+
+  // Text search path
+  let text_filter = station_store::ChatListFilter::{ archived: None, project: None, model: None, created_by: None, offset: 0 }
+  let (q_rows, q_total) = match st.search_chat_threads(Some("ws1"), Some("ws1"), "gamma", text_filter, 10) {
+    Ok(r) => r
+    Err(e) => panic("text search: " + e.message)
+  }
+  slim_assert(q_total == 1 && q_rows.length() == 1 && q_rows[0].id == 3L, "expected gamma thread 3")
+
+  st.close()
+}

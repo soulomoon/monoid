@@ -1,7 +1,7 @@
 // Wave 8 Track 3 hub_rig parity suites:
 // 1. wave8-reclaim-rebuildable-orphans: clean_idle_custom per-round cap + shared/job room skip,
 //    sessions_live EXPLAIN QUERY PLAN, idleMeasured v2 memoization, cancel interruption,
-//    daily_upkeep 24h pruneOrphanRooms cadence, orphan transcript memory/fresh-child/outside-data guards,
+//    the patrol round's 24h pruneOrphanRooms cadence, orphan transcript memory/fresh-child/outside-data guards,
 //    and relieve_low_disk_full 30m cooldown + per-step error isolation.
 // 2. wave8-repo-branch-cleanup: bundle failure rollback with 0 partial artifacts,
 //    prune_expired_repo_bundles 31d/29d + run_upkeep_pass 1/day cadence,
@@ -162,71 +162,58 @@ fn suite_wave8_reclaim_rebuildable_orphans(w : World) -> Unit {
   rig_assert(int_res.is_err(), "cancelled clean_idle_custom returns Err")
   rig_assert(station_sys::lstat_raw(ws_int + "/node_modules").is_some(), "interrupted session untouched")
 
-  // (4) Real UpkeepHandle::start patrol thread: drives daily_upkeep under h.state_lock,
-  //     records lastOrphanRoomsAt and enforces 24h cadence (P1-2 / P2-13).
+  // (4) The patrol's round (host_upkeep::patrol_tick, as its thread runs it): daily orphan room pruning under the
+  //     state lock, recording lastOrphanRoomsAt and keeping its 24h cadence (P1-2 / P2-13).
   let orb1 = data + "/sessions/cl/orphan-cad-1/workspace"
   let _ = station_sys::mkdir_p(orb1)
   rig_assert(station_sys::write_file_atomic(orb1 + "/f.txt", "x".to_bytes()), "write orb1")
-  // Backdate orphan-cad-1 & workspace using POSIX `touch -t` (works on both GNU/Linux and BSD/macOS) so real clock_now_ms(w) sees it > 24h old.
+  // Backdate orphan-cad-1 & workspace using POSIX `touch -t` (works on both GNU/Linux and BSD/macOS) so the round sees it > 24h old.
   rig_assert(host_upkeep::command(w, stop, ["touch", "-t", "202001010000", orb1, data + "/sessions/cl/orphan-cad-1"], 5000).is_ok(), "backdate orphan-cad-1")
-  let patrol_ticked : Channel[Bool] = Channel::new(4)
-  let active_ticks : Channel[Bool] = Channel::new(256)
+  let leased : Array[String] = []
   let patrol = host_upkeep::Patrol::{
-    orphan_lease: fn(_p : String, f : () -> Result[Unit, String]) -> Result[Bool, String] {
-      let res = f()
-      let _ = patrol_ticked.send(true)
-      res?
-      Ok(true)
-    },
-    sessions: owner,
-    archive_ttl_ms: 0L,
-    active: fn() -> Array[host_upkeep::WorkspaceUse] {
-      let _ = active_ticks.send(true)
-      []
-    },
-    working: fn(_k : String) -> Bool { false },
-    warn_quota: fn(_a : String, _b : String, _c : Int64, _d : Int64, _e : Bool) -> Result[Unit, String] { Ok(()) },
-    colab_profiles: fn() -> base_codec::Json { base_codec::json_arr([]) },
-    node: "",
-    colab_script: "",
-    relay_conflict: fn() -> Bool { false },
+    sessions: Some(host_upkeep::PatrolSessions::{
+      orphan_lease: fn(p : String, f : () -> Result[Unit, String]) -> Result[Bool, String] {
+        leased.push(p)
+        f()?
+        Ok(true)
+      },
+      maintenance: owner,
+    }),
+    jobs: fn() -> Unit { () },
+    remote: fn(_task : host_upkeep::RemoteMaintenance) -> Unit { () },
     error: fn(_e : String) -> Unit { () },
   }
-  scope(w, fn(s : Scope) -> Unit {
-    let cfg = host_upkeep::UpkeepConfig::{ data: data, database: db_path, routes: None, patrol: Some(patrol) }
-    let h = match host_upkeep::UpkeepHandle::start(w, s, cfg, patrol_step_ms=20) {
-      Ok(v) => v
-      Err(e) => panic("UpkeepHandle::start: " + e)
+  let wall = clock_now_ms(w)
+  let clock : Array[Int64] = [wall]
+  let world = host_upkeep::PatrolWorld::{
+    now: fn() -> Int64 { clock[0] },
+    mono_now: fn() -> Int64 { clock[0] },
+    disk: fn() -> Option[(Int64, Int64)] { Some((900L * 1073741824L, 1000L * 1073741824L)) },
+  }
+  let patrol_state = host_upkeep::PatrolState::new(wall - station_jobs::UPKEEP_FIRST_MS)
+  host_upkeep::patrol_tick(w, stop, db, data, patrol, lock, patrol_state, world)
+  rig_assert(leased.length() > 0, "patrol ran daily orphan prune")
+  let raw_state = match station_sys::read_file_strict(data + "/upkeep-state.json") {
+    Ok(b) => b.to_string()
+    Err(_) => ""
+  }
+  let mut persisted_at = 0L
+  if let Ok(doc) = base_codec::json_parse(raw_state) {
+    if let Some(Num(v, _)) = base_codec::json_get(doc, "lastOrphanRoomsAt") {
+      persisted_at = v.to_int64()
     }
-    // Wait deterministically for patrol's orphan_lease + next patrol tick (proving daily_upkeep saved lastOrphanRoomsAt).
-    rig_assert(patrol_ticked.recv_timeout(5000L) is Ok(Some(true)), "patrol ran daily_upkeep orphan prune")
-    // Drain queued active_ticks then wait for 1 subsequent tick so daily_upkeep has definitely finished saving state.
-    while active_ticks.try_recv() is Ok(Some(_)) {}
-    rig_assert(active_ticks.recv_timeout(5000L) is Ok(Some(true)), "patrol completed tick after daily_upkeep")
-    let _ = h.state_lock.lock()
-    let raw_state = match station_sys::read_file_strict(data + "/upkeep-state.json") {
-      Ok(b) => b.to_string()
-      Err(_) => ""
-    }
-    h.state_lock.unlock()
-    let mut persisted_at = 0L
-    if let Ok(doc) = base_codec::json_parse(raw_state) {
-      if let Some(Num(v, _)) = base_codec::json_get(doc, "lastOrphanRoomsAt") {
-        persisted_at = v.to_int64()
-      }
-    }
-    rig_assert(persisted_at > 0L, "patrol persisted lastOrphanRoomsAt under h.state_lock")
-    rig_assert(station_sys::lstat_raw(data + "/sessions/cl/orphan-cad-1").is_none(), "patrol pruned >24h orphan-cad-1")
-    // Add a second >48h orphan room: wait deterministically for 2 subsequent patrol ticks and verify 24h cadence skips orb2.
-    let orb2 = data + "/sessions/cl/orphan-cad-2/workspace"
-    let _ = station_sys::mkdir_p(orb2)
-    rig_assert(host_upkeep::command(w, stop, ["touch", "-t", "202001010000", orb2, data + "/sessions/cl/orphan-cad-2"], 5000).is_ok(), "backdate orphan-cad-2")
-    while active_ticks.try_recv() is Ok(Some(_)) {}
-    rig_assert(active_ticks.recv_timeout(5000L) is Ok(Some(true)), "patrol tick 1 after orb2")
-    rig_assert(active_ticks.recv_timeout(5000L) is Ok(Some(true)), "patrol tick 2 after orb2")
-    rig_assert(station_sys::lstat_raw(data + "/sessions/cl/orphan-cad-2").is_some(), "patrol 24h cadence preserved orphan-cad-2")
-    h.stop()
-  })
+  }
+  rig_assert(persisted_at == wall, "patrol persisted lastOrphanRoomsAt under the state lock")
+  rig_assert(station_sys::lstat_raw(data + "/sessions/cl/orphan-cad-1").is_none(), "patrol pruned >24h orphan-cad-1")
+  // A second >48h orphan room: the next round (11 minutes on) keeps the 24h cadence and leaves orb2 alone.
+  let orb2 = data + "/sessions/cl/orphan-cad-2/workspace"
+  let _ = station_sys::mkdir_p(orb2)
+  rig_assert(host_upkeep::command(w, stop, ["touch", "-t", "202001010000", orb2, data + "/sessions/cl/orphan-cad-2"], 5000).is_ok(), "backdate orphan-cad-2")
+  let leased_before = leased.length()
+  clock[0] = wall + 11L * min
+  host_upkeep::patrol_tick(w, stop, db, data, patrol, lock, patrol_state, world)
+  rig_assert(leased.length() == leased_before, "patrol 24h cadence asked no lease")
+  rig_assert(station_sys::lstat_raw(data + "/sessions/cl/orphan-cad-2").is_some(), "patrol 24h cadence preserved orphan-cad-2")
 
   // (5) relieve_orphan_transcripts_now: preserves memory/, preserves UUID dir with fresh child, ignores outside-<data> paths.
   let proj_dir = data + "/transcripts/claude/proj-safe"
@@ -375,13 +362,18 @@ fn suite_wave8_repo_branch_cleanup(w : World) -> Unit {
   rig_assert(station_sys::write_file_atomic(d120_wt + "/local.txt", "local\n".to_bytes()), "write local.txt")
   let _ = w8_git(w, stop, d120_wt, ["add", "local.txt"])
   let _ = w8_git(w, stop, d120_wt, ["commit", "-q", "-m", "local"])
-  let real_git = fn(dir : String, args : Array[String], timeout_ms : Int64, _bg : Bool) -> (Bool, String) {
-    let argv = ["git", "-C", dir]
+  let real_git = fn(dir : String, args : Array[String], timeout_ms : Int64, _bg : Bool, input : String) -> (Bool, String) {
+    // (its standard input, the roll-up's pack list, from a file)
+    let in_file = data + "/.git-in-" + clock_monotonic_us().to_string()
+    rig_assert(station_sys::write_file_atomic(in_file, input.to_bytes()), "git input")
+    let argv = ["sh", "-c", "f=\"$1\"; shift; exec git \"$@\" <\"$f\"", "_", in_file, "-C", dir]
     for a in args { argv.push(a) }
-    match host_upkeep::command(w, stop, argv, timeout_ms.to_int()) {
+    let res = match host_upkeep::command(w, stop, argv, timeout_ms.to_int()) {
       Ok(s) => (true, s)
       Err(e) => (false, e)
     }
+    let _ = station_sys::unlink(in_file)
+    res
   }
   rig_assert(station_jobs::keep_shared_clone_packs(station_jobs::sys_fs(), "d120", d120_repo, true, real_git, now), "D120 partial clone keep_shared_clone_packs succeeds")
   rig_assert(w8_git(w, stop, d120_repo, ["config", "--local", "--get", "repack.writeBitmaps"]).trim() == "false", "D120 repack.writeBitmaps=false set")
@@ -400,6 +392,9 @@ fn suite_wave8_repo_branch_cleanup(w : World) -> Unit {
   let _ = w8_git(w, stop, nested, ["commit", "-q", "-m", "stale 15d"])
   let _ = w8_git(w, stop, nested, ["checkout", "-q", "main"])
   let head_mtime = w8_mtime(nested + "/.git/HEAD", now)
+  let deferred = host_upkeep::relieve_repos_now(w, stop, db, data, head_mtime + 20L * day, 1000000000000000L, clones_active=fn() -> Bool { true })
+  rig_assert(match deferred { Ok(items) => items.length() == 0; Err(_) => false }, "an active clone defers repo eviction")
+  rig_assert(w8_git(w, stop, nested, ["branch", "--list"]).contains("stale-15d"), "repo and stale branch untouched during clone")
   let evicted = match host_upkeep::relieve_repos_now(w, stop, db, data, head_mtime + 20L * day, 1000000000000000L) {
     Ok(xs) => xs
     Err(e) => panic("relieve_repos_now nested: " + e)

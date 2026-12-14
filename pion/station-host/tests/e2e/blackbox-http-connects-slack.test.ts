@@ -178,7 +178,8 @@ test("blackbox HTTP: connects CRUD, blank-token preservation, 0600 config, inval
     assert.equal((await s.ask(s.owner, "POST", "/connects/theirs/reconnect")).status, 404);
     assert.equal((await s.ask(s.joined, "DELETE", "/connects/theirs")).status, 200);
     assert.equal((await s.ask(s.owner, "DELETE", "/connects/ember-2")).status, 200);
-    assert.equal((await s.ask(s.owner, "DELETE", "/connects/ember-2")).status, 404);
+    // (none such: refused 400 as Node's config edit refuses it, connects.ts `save`)
+    assert.equal((await s.ask(s.owner, "DELETE", "/connects/ember-2")).status, 400);
   } finally {
     await s.close();
     await mock.close();

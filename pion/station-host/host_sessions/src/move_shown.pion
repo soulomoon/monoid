@@ -1,0 +1,335 @@
+import "base_codec"
+import "host_mesh"
+import "host_runtime"
+import "host_upkeep"
+import "sql_db"
+import "station_common"
+
+// Source of overview.move.chats (move/live.ts and handover.ts). Prepare a single chat at acceptance.
+// A whole move adds each chat only when its hand-over starts. Keep it here until the target shows it
+// or the source takes it back. A device may have any session of the chat open.
+//
+// Only mover threads send MoveShown. One pending message covers every change before the sessions
+// actor takes it. Stage and hold transitions and the end always notify. The alternating lack and put
+// batches share one progress interval, so no file triggers a full overview on its own.
+
+let SHOWN_PROGRESS_MS : Int64 = 1000L
+
+// The stages of one pass's sending: asking what is lacking there and sending it go in turns, said as one.
+fn sending_stage(stage : String) -> Bool { stage == "lacking" || stage == "put" }
+
+pub struct MovingChat {
+  sessions : Array[String]
+  ws : String
+  to : String
+  to_name : String
+  // Accepted while dependencies move, before the hand-over starts.
+  asked : Bool
+  mut held : Bool
+  mut stage : String
+  // Measured bytes. Zero total means no progress to show.
+  mut done : Int64
+  mut total : Int64
+  mut pending : Bool
+  // When a change of it was last told (monotonic ms).
+  mut told_ms : Int64
+}
+
+pub struct MovingOut {
+  // By hand-over id, or `asked:<ws>` for the one chat a turn of that workspace was asked to move.
+  chats : Mutex[Map[String,MovingChat]]
+  // Nonzero while a MoveShown is pending. Reset before the actor reads the snapshot.
+  told : AtomicInt
+  // Chats whose pending input should be reconsidered when the actor takes MoveShown.
+  released : Mutex[Map[String,Bool]]
+  // Count under the chats lock. The actor can skip the lock when no chat has a deadline.
+  pending : AtomicInt
+  actor : Option[host_runtime::Mailbox[Request]]
+}
+
+fn MovingOut::new(actor : Option[host_runtime::Mailbox[Request]] = None) -> MovingOut {
+  MovingOut::{released:Mutex::new(Map::new()),chats:Mutex::new(Map::new()),told:AtomicInt::new(0),pending:AtomicInt::new(0),actor:actor}
+}
+
+fn MovingOut::tell(self : MovingOut) -> Unit {
+  let box = match self.actor { Some(b) => b; None => return }
+  if self.told.fetch_add(1) != 0 { return }
+  if box.send(Request::MoveShown) { wake() } else { self.told.store(0) }
+}
+
+// The actor reads what stands now: what changes after this is told again.
+fn MovingOut::taken(self : MovingOut) -> Unit { self.told.store(0) }
+
+// Only with chats locked.
+fn MovingOut::clear_progress(self : MovingOut, c : MovingChat) -> Unit {
+  if c.pending {
+    c.pending = false
+    self.pending.store(self.pending.load() - 1)
+  }
+}
+
+// The actor publishes after it drops the lock. A MoveShown already in the mailbox covers the same snapshot.
+fn MovingOut::progress_delay(self : MovingOut, now : Int64) -> (Int64,Bool) {
+  if self.pending.load() == 0 { return (-1L,false) }
+  let m = self.chats.lock()
+  let mut delay = -1L
+  let mut due = false
+  for id in m.keys() {
+    match m.get(id) {
+      Some(c) if c.pending => {
+        let left = c.told_ms + SHOWN_PROGRESS_MS - now
+        if left <= 0L {
+          self.clear_progress(c)
+          c.told_ms = now
+          due = true
+        } else if delay < 0L || left < delay { delay = left }
+      }
+      _ => ()
+    }
+  }
+  self.chats.unlock()
+  (delay,due && self.told.load() == 0)
+}
+
+fn MovingOut::put(self : MovingOut, id : String, c : MovingChat) -> Unit {
+  let m = self.chats.lock()
+  match m.get(id) { Some(old) => self.clear_progress(old); None => () }
+  m.set(id,c)
+  self.chats.unlock()
+  self.tell()
+}
+
+// A turn of `ws` accepted to move one chat (`sessions`, all that go with it) to station `to`.
+fn MovingOut::asked(self : MovingOut, ws : String, to : String, to_name : String, sessions : Array[String]) -> Unit {
+  if sessions.length() == 0 { return }
+  self.put("asked:" + ws,MovingChat::{sessions:sessions,ws:ws,to:to,to_name:to_name,asked:true,held:false,stage:"begin",done:0L,total:0L,pending:false,told_ms:clock_monotonic_us() / 1000L})
+}
+
+// Hand-over `id` begun: it stands for the chat asked of its workspace where that has a session of its (never said back
+// at `begin` after it); one asked with none of its sessions stays said.
+fn MovingOut::begin(self : MovingOut, id : String, ws : String, to : String, to_name : String, sessions : Array[String]) -> Unit {
+  let m = self.chats.lock()
+  match m.get("asked:" + ws) {
+    Some(a) if a.to == to => {
+      let mut same = false
+      for k in a.sessions { if sessions.contains(k) { same = true; break } }
+      if same { self.clear_progress(a); let _ = m.remove("asked:" + ws) }
+    }
+    _ => ()
+  }
+  match m.get(id) { Some(old) => self.clear_progress(old); None => () }
+  m.set(id,MovingChat::{sessions:sessions,ws:ws,to:to,to_name:to_name,asked:false,held:false,stage:"begin",done:0L,total:0L,pending:false,told_ms:clock_monotonic_us() / 1000L})
+  self.chats.unlock()
+  self.tell()
+}
+
+// Hand-over `id` at `stage`, with what it measured of it (`total` 0: nothing).
+fn MovingOut::stage(self : MovingOut, id : String, stage : String, done : Int64, total : Int64) -> Unit {
+  self.stage_at(id,stage,done,total,clock_monotonic_us() / 1000L)
+}
+
+fn MovingOut::stage_at(self : MovingOut, id : String, stage : String, done : Int64, total : Int64, now : Int64) -> Unit {
+  let m = self.chats.lock()
+  let mut tell = false
+  let mut first = false
+  match m.get(id) {
+    Some(c) => {
+      let moved_on = c.stage != stage && !(sending_stage(c.stage) && sending_stage(stage))
+      let measured = c.done != done || c.total != total
+      if c.stage != stage || measured {
+        c.stage = stage
+        c.done = if total > 0L && done > total { total } else { done }
+        c.total = total
+        if moved_on || now - c.told_ms >= SHOWN_PROGRESS_MS {
+          self.clear_progress(c)
+          c.told_ms = now
+          tell = true
+        } else if total <= 0L || !sending_stage(stage) {
+          self.clear_progress(c)
+        } else if measured && !c.pending {
+          c.pending = true
+          first = self.pending.fetch_add(1) == 0
+        }
+      }
+    }
+    None => ()
+  }
+  self.chats.unlock()
+  if first && self.actor.is_some() { wake() }
+  if tell { self.tell() }
+}
+
+// Hand-over `id` holds its chat now: what goes from here on is what changed since the first pass.
+fn MovingOut::held(self : MovingOut, id : String) -> Unit {
+  let m = self.chats.lock()
+  let mut tell = false
+  match m.get(id) {
+    Some(c) if !c.held => {
+      self.clear_progress(c)
+      c.held = true
+      // (held is past its turn: never said paused and waiting for the turn at once)
+      if c.stage == "turn" { c.stage = "" }
+      c.done = 0L
+      c.total = 0L
+      c.told_ms = clock_monotonic_us() / 1000L
+      tell = true
+    }
+    _ => ()
+  }
+  self.chats.unlock()
+  if tell { self.tell() }
+}
+
+// Hand-over `id` went and is not shown there yet (a station started since): it is said moving till it is.
+fn MovingOut::unshown(self : MovingOut, id : String, ws : String, to : String, to_name : String, sessions : Array[String]) -> Unit {
+  self.put(id,MovingChat::{sessions:sessions,ws:ws,to:to,to_name:to_name,asked:false,held:true,stage:"show",done:0L,total:0L,pending:false,told_ms:clock_monotonic_us() / 1000L})
+}
+
+// A chat with only unfinished writes is still preparing. A different
+// hand-over keeps its own stage and measurements.
+fn MovingOut::waiting_for(self : MovingOut, key : String, turn : Bool) -> Unit {
+  let stage = if turn { "turn" } else { "begin" }
+  let m = self.chats.lock()
+  let mut tell = false
+  for k in m.keys() {
+    match m.get(k) {
+      Some(c) if !c.asked && !c.held && c.sessions.contains(key) && c.stage != stage => { self.clear_progress(c); c.stage = stage; c.done = 0L; c.total = 0L; c.told_ms = clock_monotonic_us() / 1000L; tell = true }
+      _ => ()
+    }
+  }
+  self.chats.unlock()
+  if tell { self.tell() }
+}
+
+fn MovingOut::released_chat(self : MovingOut, c : MovingChat) -> Unit {
+  let m = self.released.lock()
+  for k in c.sessions { m.set(k,true) }
+  self.released.unlock()
+}
+
+fn MovingOut::take_released(self : MovingOut) -> Array[String] {
+  let m = self.released.lock()
+  let keys = m.keys()
+  for k in keys { let _ = m.remove(k) }
+  self.released.unlock()
+  keys
+}
+
+// A failed show stays visible until settled. A settlement may already have removed it.
+fn MovingOut::end(self : MovingOut, id : String, keep_show : Bool = false) -> Unit {
+  let m = self.chats.lock()
+  let remove = match m.get(id) {
+    Some(c) if !(keep_show && c.stage == "show") => { self.clear_progress(c); self.released_chat(c); true }
+    _ => false
+  }
+  if remove { let _ = m.remove(id) }
+  self.chats.unlock()
+  if remove { self.tell() }
+}
+
+// The turn ended (of `ws`; "": whichever, a turn released without its end): a chat asked of it and never begun goes on
+// here. Not told: its turn tells once it let go of the turn, so a turn taken after never loses its own to it.
+fn MovingOut::forget_asked(self : MovingOut, ws : String) -> Unit {
+  let m = self.chats.lock()
+  let gone : Array[String] = []
+  for k in m.keys() { if k == "asked:" + ws || (ws == "" && k.starts_with("asked:")) { gone.push(k) } }
+  for k in gone { match m.get(k) { Some(c) => { self.clear_progress(c); self.released_chat(c) }; None => () }; let _ = m.remove(k) }
+  self.chats.unlock()
+}
+
+// The sessions moving from here in `ws` (for what failed: one moving again is not said failed).
+fn MovingOut::sessions_in(self : MovingOut, ws : String) -> Map[String,Bool] {
+  let m = self.chats.lock()
+  let out : Map[String,Bool] = Map::new()
+  for k in m.keys() { match m.get(k) { Some(c) if c.ws == ws => { for s in c.sessions { out.set(s,true) } }; _ => () } }
+  self.chats.unlock()
+  out
+}
+
+// `move.chats` for a viewer of `ws`: each chat once (one asked and begun says its hand-over), the turn's stop said.
+fn MovingOut::chats_json(self : MovingOut, ws : String, stopping : Bool) -> Array[base_codec::Json] {
+  let m = self.chats.lock()
+  let begun : Map[String,Bool] = Map::new()
+  for k in m.keys() { match m.get(k) { Some(c) if c.ws == ws && !c.asked => { for s in c.sessions { begun.set(s,true) } }; _ => () } }
+  let keys : Array[String] = []
+  for k in m.keys() { keys.push(k) }
+  keys.sort()
+  let out : Array[base_codec::Json] = []
+  for k in keys {
+    let c = match m.get(k) { Some(c) => c; None => continue }
+    if c.ws != ws { continue }
+    let mut seen = false
+    if c.asked { for s in c.sessions { if begun.contains(s) { seen = true } } }
+    if seen { continue }
+    let fields : Array[(String,base_codec::Json)] = [
+      ("sessions",station_common::json_str_arr(c.sessions)),("to",base_codec::json_str(c.to)),("toName",base_codec::json_str(c.to_name)),("held",base_codec::json_bool(c.held)),
+    ]
+    if c.stage != "" { fields.push(("stage",base_codec::json_str(c.stage))) }
+    if c.total > 0L && sending_stage(c.stage) {
+      fields.push(("progress",base_codec::json_obj([("done",base_codec::json_int64(c.done)),("total",base_codec::json_int64(c.total)),("unit",base_codec::json_str("bytes"))])))
+    }
+    // (asked to stop: what has not gone yet stays here; one gone is shown there whatever)
+    if stopping && c.stage != "show" { fields.push(("stopping",base_codec::json_bool(true))) }
+    out.push(base_codec::json_obj(fields))
+  }
+  self.chats.unlock()
+  out
+}
+
+// Before a turn validates its plan, the requested id is caller input. Only expand a chat visible here.
+fn visible_move_group(db : sql_db::Db, home : String, ws : String, key : String) -> Array[String] {
+  if host_upkeep::chat_movable(db,home,ws,key).is_err() { return [] }
+  let keys = host_upkeep::handover_together(db,key)
+  for k in keys { if k != key && host_upkeep::chat_movable(db,home,ws,k).is_err() { return [] } }
+  keys
+}
+
+fn MovingOut::prepare(self : MovingOut, data : String, home : String, ws : String, key : String, to : String, name : String) -> Unit {
+  let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(db) => db; Err(_) => return }
+  let keys = visible_move_group(db,home,ws,key)
+  db.close()
+  self.asked(ws,to,name,keys)
+}
+
+// Those of a single-chat move that failed or was refused lately (`<data>/move/chat-failures.json`), for those who
+// manage the station: neither moving again nor gone since, each with all the sessions of its chat (move/station.ts
+// `failedChats`), 20 at most.
+fn failed_chats_json(db : sql_db::Db, data : String, home : String, ws : String, moving : Map[String,Bool]) -> Array[base_codec::Json] {
+  let out : Array[base_codec::Json] = []
+  for f in chat_failures_of(data,ws) {
+    if out.length() >= 20 { break }
+    let id = field(f,"id")
+    let sessions = visible_move_group(db,home,ws,id)
+    if sessions.length() == 0 { continue }
+    let mut skip = false
+    for s in sessions { if moving.contains(s) { skip = true } }
+    if skip { continue }
+    let to = field(f,"to")
+    out.push(base_codec::json_obj([
+      ("sessions",station_common::json_str_arr(sessions)),("to",base_codec::json_str(to)),
+      ("toName",base_codec::json_str(if field(f,"toName") != "" { field(f,"toName") } else { to.slice(0,12) })),
+      ("error",base_codec::json_str(field(f,"error"))),("at",base_codec::json_get(f,"at").unwrap_or(base_codec::json_int(0))),
+    ]))
+  }
+  out
+}
+
+// The overview's `move` for a viewer (`None`: this station's own, of its home workspace): whether it takes moves, the
+// chats handing over from here now, and for those who manage it what failed (move/live.ts).
+fn move_overview(db : sql_db::Db, data : String, home : String, moves : Option[MoveHandle], viewer : Option[host_mesh::Viewer]) -> base_codec::Json {
+  let ws = match viewer { Some(v) => v.workspace; None => home }
+  let manages = match viewer { Some(v) => v.manages(); None => true }
+  let offered = match moves { Some(m) => m.move_is_on(); None => true }
+  let fields : Array[(String,base_codec::Json)] = [("offered",base_codec::json_bool(offered))]
+  match moves {
+    Some(m) => {
+      fields.push(("chats",base_codec::json_arr(m.shown.chats_json(ws,m.stopping()))))
+      if manages && ws != "" {
+        let failed = failed_chats_json(db,data,home,ws,m.shown.sessions_in(ws))
+        if failed.length() > 0 { fields.push(("failed",base_codec::json_arr(failed))) }
+      }
+    }
+    None => fields.push(("chats",base_codec::json_arr([])))
+  }
+  base_codec::json_obj(fields)
+}

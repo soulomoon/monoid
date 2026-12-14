@@ -1,4 +1,5 @@
 import "base_codec"
+import "sql_db"
 import "station_sys"
 
 test "parity(chat-handover-told): OnceBook kept_sends remaps threads and keep_sends replays without overwriting 2xx" {
@@ -15,7 +16,7 @@ test "parity(chat-handover-told): OnceBook kept_sends remaps threads and keep_se
 
   let threads : Map[Int64, Int64] = Map::new()
   threads.set(10L, 42L)
-  let sends = book_a.kept_sends(threads)
+  let sends = match book_a.kept_sends(threads) { Ok(s) => s; Err(e) => panic("in-memory book kept_sends: " + e) }
   debug_assert(sends.length() == 1, "only 2xx sends for mapped thread 10 exported, got " + sends.length().to_string())
   let s0 = sends[0]
   debug_assert(once_field(s0, "viewer") == "lin@example.com", "viewer preserved")
@@ -41,7 +42,7 @@ test "parity(chat-handover-told): OnceBook kept_sends remaps threads and keep_se
     ("headers", base_codec::json_obj([("content-type", base_codec::json_str("application/json"))])),
     ("body", base_codec::json_str(base_codec::base64_encode("{\"ok\":true,\"local\":999}".to_bytes()))),
   ])
-  book_b.keep_sends([s0, dup_local], ws="w1")
+  debug_assert(book_b.keep_sends([s0, dup_local], ws="w1").is_ok(), "kept (a book with no data directory keeps no store)")
 
   let m_b2 = book_b.slots.lock()
   let kept_k1 = m_b2.get(slot_b)
@@ -60,7 +61,7 @@ test "parity(chat-handover-told): OnceBook kept_sends remaps threads and keep_se
   }
 }
 
-test "parity(chat-handover-told): OnceBook take_up before kept_sends and keep_sends preserves kept-sends.json across restart" {
+test "parity(chat-handover-told): OnceBook take_up before kept_sends and keep_sends preserves kept-sends.json and the store's across restart" {
   let now = clock_now_ms_host()
   let dir_a = station_sys::tmpdir() + "/sf-once-restart-a-" + clock_monotonic_us().to_string()
   let dir_b = station_sys::tmpdir() + "/sf-once-restart-b-" + clock_monotonic_us().to_string()
@@ -79,12 +80,16 @@ test "parity(chat-handover-told): OnceBook take_up before kept_sends and keep_se
   ])]))])
   debug_assert(station_sys::write_file_atomic(kept_sends_file(dir_a), base_codec::json_stringify(prior_a).to_bytes()), "write a kept-sends.json")
 
-  // Source restart: even if kept_sends is called before explicit take_up (or after MoveHandle::start take_up),
-  // kept-sends.json is loaded once and exported non-empty; a second take_up is an idempotent no-op.
+  // Source restart: before recover succeeds, kept_sends refuses so a move never sends an empty show;
+  // once recovered, kept-sends.json is in the store and exported non-empty; a second take_up is an idempotent no-op.
   let book_a = OnceBook::new(data=dir_a)
   let tmap : Map[Int64, Int64] = Map::new()
   tmap.set(11L, 55L)
-  let exported = book_a.kept_sends(tmap)
+  debug_assert(book_a.kept_sends(tmap).is_err(), "kept_sends refuses before store recovery")
+  let db_a = match sql_db::Db::create(dir_a + "/stillfail.db") { Ok(d) => d; Err(e) => panic("create db_a: " + e.message) }
+  debug_assert(book_a.recover(db_a, now).is_none(), "recover source book")
+  db_a.close()
+  let exported = match book_a.kept_sends(tmap) { Ok(s) => s; Err(e) => panic("kept_sends after recover: " + e) }
   debug_assert(exported.length() == 1 && once_field(exported[0], "key") == "k-before-restart", "restart settle exports pre-restart keptSends")
   debug_assert(book_a.take_up().is_none(), "second take_up is idempotent no-op")
 
@@ -101,9 +106,27 @@ test "parity(chat-handover-told): OnceBook take_up before kept_sends and keep_se
   ])]))])
   debug_assert(station_sys::write_file_atomic(kept_sends_file(dir_b), base_codec::json_stringify(prior_b).to_bytes()), "write b kept-sends.json")
   let book_b = OnceBook::new(data=dir_b)
-  book_b.keep_sends(exported, ws="w1")
+  // (no store to keep them in: refused, nothing taken for kept, so the hand-over's step is asked again)
+  debug_assert(book_b.keep_sends(exported, ws="w1").is_err(), "a send the store did not keep is an error")
+  let slot_new = "lin@example.com\u{0}w1\u{0}POST\u{0}/threads/55/messages\u{0}k-before-restart"
+  let m0 = book_b.slots.lock()
+  let none_kept = !m0.contains(slot_new)
+  book_b.slots.unlock()
+  debug_assert(none_kept, "not kept in memory before the store has it")
+  let db = match sql_db::Db::create(dir_b + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(book_b.keep_sends(exported, ws="w1").is_ok(), "asked again: kept")
   let disk_b = match station_sys::read_file_strict(kept_sends_file(dir_b)) { Ok(b) => b.to_string(); Err(_) => "" }
-  debug_assert(disk_b.contains("k-b-prior") && disk_b.contains("k-before-restart"), "keep_sends preserves prior kept-sends.json entries: " + disk_b)
+  debug_assert(disk_b.contains("k-b-prior") && !disk_b.contains("k-before-restart"), "keep_sends leaves the prior kept-sends.json as it is: " + disk_b)
+  let row = match db.first("SELECT workspace, thread, body FROM kept_sends WHERE key = 'k-before-restart'", []) { Ok(Some(r)) => r; _ => panic("in the store") }
+  let ws_of = match sql_db::row_val(row, "workspace") { Str(v) => v; _ => "" }
+  let thread_of = match sql_db::row_val(row, "thread") { Num(n, _) => n.to_int64(); _ => -1L }
+  debug_assert(ws_of == "w1" && thread_of == 55L, "under its workspace and thread here")
+  debug_assert(book_b.recover(db, clock_now_ms_host()).is_none(), "recovered")
+  debug_assert(station_sys::read_file_strict(kept_sends_file(dir_b)).is_err(), "the prior file in the store, then removed")
+  book_b.stopping()
+  let handed = match station_sys::read_file_strict(kept_sends_file(dir_b)) { Ok(b) => b.to_string(); Err(_) => "" }
+  debug_assert(handed.contains("k-b-prior") && handed.contains("k-before-restart"), "both handed to the next process: " + handed)
+  db.close()
   let _ = station_sys::unlink(kept_sends_file(dir_a))
   let _ = station_sys::unlink(kept_sends_file(dir_b))
 }

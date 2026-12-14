@@ -240,3 +240,461 @@ test "hub wire fallback: another stream's RST failing after the remote end keeps
   hub_must(out.length() == 1 && out[0] is effect::Exit::Succeeded(_) && pieces.length() == 2, "queued FIN lost behind a late RST failure, received pieces=" + pieces.length().to_string())
   h.stop()
 }
+
+// ── A stream fallen back to the P2P link while the Hub still serves its station (`hub-wire.ts` `#hubReturn`) ──
+//
+// R1–R9 of the Hub's way back: a `/events` stream the Hub could not carry (its head late, its first event stalled, a
+// cold gate out of budget, `rst:4`) while its socket is healthy and the station on its roster sees no edge of the Hub's
+// presence, so a backoff hands it back: `min(HUB_RETURN_MS * 2^attempt, HUB_RETURN_MOST_MS)`, the attempt counted until
+// a stream is established on the Hub, never where the Hub said it cannot carry it (`rst:6`). The TypeScript core's
+// `hub-keepalive.test.ts` holds the same nine.
+
+/// A wrapping whose `/events` streams on the P2P link stay open until the test ends them (`p2p`), on a FakeHub whose
+/// socket is up and answers each probe while `pongs`.
+struct FbRig {
+  h : FakeHub
+  station : HubWrappedStation
+  // why the Hub handed each `/events` stream to the P2P link (`HUB_FALLBACK_HEADER`), and each one's end to give
+  codes : Array[String]
+  p2p : Array[effect::Deferred[Unit]]
+  // how each stream the test opened ended (on the Hub or on the P2P link)
+  ended : Array[effect::Exit[Unit]]
+  mut pinged : Int
+  mut pongs : Bool
+}
+
+fn FbRig::new() -> FbRig {
+  let h = FakeHub::new()
+  let codes : Array[String] = []
+  let p2p : Array[effect::Deferred[Unit]] = []
+  let station = HubWrappedStation::new(h.pool, "a", "station", fn() -> Bool { true },
+    fn(_fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit { k(effect::Exit::Succeeded("credential")) },
+    h.station.mesh_transport, h.station.mesh_streams, StationEventStream::{
+      open_live_k: None,
+      open_k: fn(_p : String, hs : Array[(String, String)], _head : (Array[(String, String)]) -> Unit, _piece : (Bytes) -> Unit, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+        codes.push(header_said(hs, HUB_FALLBACK_HEADER).unwrap_or(""))
+        let open : effect::Deferred[Unit] = effect::Deferred::new()
+        p2p.push(open)
+        open.wait_k(k)
+      },
+  })
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  hub_must(hub_test_status(warm, 0) == 200, "the socket is up and serving")
+  FbRig::{ h, station, codes, p2p, ended: [], pinged: 0, pongs: true }
+}
+
+/// An `/events` stream opened through the wrapping, as `StationEvents` opens one.
+fn FbRig::open(self : FbRig, path : String, headers : Array[(String, String)] = []) -> effect::Fiber[Unit] {
+  let es = self.station.event_stream()
+  let f = self.h.rt.fork_quiet_named("events", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (es.open_k)(path, headers, fn(_) {}, fn(_) {}, fn(ex : effect::Exit[Unit]) -> Unit {
+      self.ended.push(ex)
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  self.h.drain()
+  f
+}
+
+/// Every probe sent since the last answered (while `pongs`).
+fn FbRig::pong(self : FbRig) -> Unit {
+  if !self.pongs { return }
+  while self.pinged < self.h.text.length() {
+    let m = self.h.text[self.pinged]
+    self.pinged += 1
+    if j_str(m, "type") == "ping" && self.h.receive != 0L {
+      self.h.control("{\"type\":\"pong\",\"id\":\"" + j_str(m, "id") + "\"}")
+    }
+  }
+}
+
+fn FbRig::pass(self : FbRig, ms : Int) -> Unit {
+  let mut left = ms
+  while left > 0 {
+    let step = if left > 250 { 250 } else { left }
+    self.h.rt.advance(step)
+    self.h.drain()
+    self.pong()
+    left -= step
+  }
+}
+
+/// The clock moved on until `done` (in steps of 250 ms, the Hub answering probes), at most `most` ms: when, or -1.
+fn FbRig::until(self : FbRig, done : () -> Bool, most : Int) -> Int64 {
+  let start = self.h.rt.now()
+  while !done() {
+    if self.h.rt.now() - start >= most.to_int64() { return -1L }
+    self.pass(250)
+  }
+  self.h.rt.now()
+}
+
+/// How many `/events` streams were opened on the Hub, and the path of the last.
+fn FbRig::hub_events(self : FbRig) -> Int {
+  let mut n = 0
+  for i in 0..<self.h.sent.length() {
+    if self.h.sent[i].kind == HUB_OPEN && j_str(self.h.meta(i), "path").contains("/events") { n += 1 }
+  }
+  n
+}
+
+fn FbRig::last_hub_path(self : FbRig) -> String {
+  let mut path = ""
+  for i in 0..<self.h.sent.length() {
+    if self.h.sent[i].kind == HUB_OPEN { path = j_str(self.h.meta(i), "path") }
+  }
+  path
+}
+
+fn FbRig::last_open_sid(self : FbRig) -> Int64 {
+  let mut sid = 0L
+  for f in self.h.sent {
+    if f.kind == HUB_OPEN { sid = f.sid }
+  }
+  sid
+}
+
+/// A stream opened on the Hub whose head never comes falls back once its deadline passes: when it did.
+fn FbRig::stall_on_hub(self : FbRig, path : String) -> Int64 {
+  let codes = self.codes.length()
+  let hub = self.hub_events()
+  let _ = self.open(path)
+  hub_must(self.hub_events() == hub + 1, "the stream at " + path + " goes on the Hub")
+  let at = self.until(fn() -> Bool { self.codes.length() > codes }, HUB_REQ_TIMEOUT_MS + 1000)
+  hub_must(at >= 0L && self.codes[self.codes.length() - 1] == HUB_TIMEOUT, "its head late, it goes on the P2P link (hub_timeout)")
+  at
+}
+
+fn FbRig::life(self : FbRig, status : String, at : Int) -> Unit {
+  self.h.control("{\"type\":\"client.life\",\"workspace\":\"a\",\"station\":\"station\",\"status\":\"" + status + "\",\"at\":" + at.to_string() + "}")
+}
+
+fn fb_near(got : Int64, want : Int, what : String) -> Unit {
+  hub_must(got >= want.to_int64() && got <= want.to_int64() + 250L, what + ": " + got.to_string() + " ms, not " + want.to_string())
+}
+
+test "hub return R1: a stream fallen back for its late head while the Hub stays healthy goes back to the Hub after HUB_RETURN_MS, from its cursor" {
+  let r = FbRig::new()
+  let fell = r.stall_on_hub("/events?since=5")
+  hub_must(r.h.closed == 0 && r.station.hub_alive(), "the socket answered its probe: healthy, the station on its roster")
+  hub_must(r.ended.length() == 0, "the stream is on the P2P link")
+  let back = r.until(fn() -> Bool { r.ended.length() == 1 }, HUB_RETURN_MOST_MS)
+  hub_must(back >= 0L, "the stream fallen back while the Hub served it was never handed back to it")
+  fb_near(back - fell, HUB_RETURN_MS, "handed back to the Hub")
+  hub_must(r.ended[0] is effect::Exit::Succeeded(_), "ended as a station ends a stream, to be opened again from its cursor")
+  hub_must(r.station.hub_return_attempt == 1 && r.station.hub_return.is_none(), "one handover counted, nothing armed")
+  let _ = r.open("/events?since=9")
+  hub_must(r.hub_events() == 2 && r.codes.length() == 1 && r.last_hub_path().contains("since=9"), "opened again over the Hub from its cursor, not on P2P")
+  r.h.stop()
+}
+
+test "hub return R2: a stream fallen back for its stalled first event goes back to the Hub after HUB_RETURN_MS" {
+  let r = FbRig::new()
+  let first = r.open("/events?since=5")
+  r.h.frame(hub_test_res(r.last_open_sid(), HUB_SSE_PRIO, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  // (its head came, its first event never: `station_events_stream.pion` lets it go and opens the next one past the Hub)
+  first.interrupt()
+  r.h.drain()
+  let _ = r.open("/events?since=5", headers=[(HUB_BYPASS_HEADER, "1")])
+  hub_must(r.codes == [HUB_TIMEOUT], "the stalled stream goes on the P2P link at once")
+  let fell = r.h.rt.now()
+  hub_must(r.station.hub_alive(), "the Hub healthy")
+  let back = r.until(fn() -> Bool { r.ended.length() == 2 }, HUB_RETURN_MOST_MS)
+  hub_must(back >= 0L, "a stream fallen back for a stalled first event was never handed back to the Hub")
+  fb_near(back - fell, HUB_RETURN_MS, "handed back to the Hub")
+  let _ = r.open("/events?since=7")
+  hub_must(r.hub_events() == 2 && r.codes.length() == 1, "opened again over the Hub")
+  r.h.stop()
+}
+
+test "hub return R3: a Hub that stalls every stream handed back is retried at 30/60/120/240/480/600/600 s, at most eight times an hour" {
+  let r = FbRig::new()
+  let start = r.h.rt.now()
+  let gaps : Array[Int64] = []
+  let mut handed = 0
+  let mut handed_in_hour = 0
+  let mut since = 5
+  while gaps.length() < 8 {
+    let fell = r.stall_on_hub("/events?since=" + since.to_string())
+    let ends = r.ended.length()
+    let back = r.until(fn() -> Bool { r.ended.length() > ends }, HUB_RETURN_MOST_MS + 1000)
+    hub_must(back >= 0L, "handover " + (handed + 1).to_string() + " never came")
+    gaps.push(back - fell)
+    handed += 1
+    if back - start < 3600000L { handed_in_hour += 1 }
+    since += 1
+  }
+  let want = [30000, 60000, 120000, 240000, 480000, 600000, 600000, 600000]
+  for i in 0..<want.length() {
+    fb_near(gaps[i], want[i], "handover " + (i + 1).to_string())
+  }
+  // (each after its 30 s head: 60, 150, 300, 570, 1080, 1710, 2340, 2970 s, the next at 3600 s)
+  hub_must(handed_in_hour <= 8, "handed back to the Hub " + handed_in_hour.to_string() + " times in the first hour")
+  hub_must(r.h.closed == 0, "the healthy socket was never let go of")
+  r.h.stop()
+}
+
+test "hub return R4: a backoff run out while the Hub is under suspicion hands nothing back and waits as long again, the attempt unchanged" {
+  let r = FbRig::new()
+  let fell = r.stall_on_hub("/events?since=5")
+  r.pass(HUB_RETURN_MS - 1000)
+  // (a probe out, unanswered: the socket under suspicion as the backoff runs out)
+  r.pongs = false
+  match r.station.active_hub_link() {
+    Some(link) => link.suspect_on_timeout()
+    None => panic("the Hub serves the station")
+  }
+  hub_must(!r.station.hub_alive(), "under suspicion")
+  r.pass(1500)
+  let due = fell + HUB_RETURN_MS.to_int64()
+  hub_must(r.ended.length() == 0 && r.station.hub_return_attempt == 0, "nothing handed to a socket under suspicion, the attempt unchanged")
+  hub_must(r.station.hub_return.is_some(), "the backoff armed again")
+  r.pongs = true
+  r.pong()
+  hub_must(r.station.hub_alive() && r.h.closed == 0, "the probe answered: heard again")
+  let back = r.until(fn() -> Bool { r.ended.length() == 1 }, HUB_RETURN_MOST_MS)
+  hub_must(back >= 0L, "never handed back once heard again")
+  fb_near(back - due, HUB_RETURN_MS, "the same wait again")
+  hub_must(r.station.hub_return_attempt == 1, "one handover counted")
+  r.h.stop()
+}
+
+test "hub return R5: a stream the Hub said it cannot carry (rst:6) is never handed back by the backoff, only by an edge" {
+  let r = FbRig::new()
+  let _ = r.open("/events?since=5")
+  r.h.frame(hub_test_frame(HUB_RST, r.last_open_sid(), HUB_SSE_PRIO, hub_number(6L, 2)))
+  hub_must(r.codes == ["unsupported"], "rst:6 goes on the P2P link")
+  hub_must(r.station.hub_alive() && r.station.hub_return.is_none(), "nothing armed though the Hub is healthy")
+  r.pass(2 * HUB_RETURN_MOST_MS)
+  hub_must(r.ended.length() == 0, "never handed back by a backoff")
+  // (the station off the Hub's roster and back: the edge hands it back as ever)
+  r.life("offline", 10)
+  r.life("online", 11)
+  hub_must(r.ended.length() == 1, "the edge hands it back")
+  r.h.stop()
+}
+
+test "hub return R6: a stream established on the Hub begins the backoff anew" {
+  let r = FbRig::new()
+  let _ = r.stall_on_hub("/events?since=5")
+  let _ = r.until(fn() -> Bool { r.ended.length() == 1 }, HUB_RETURN_MOST_MS)
+  hub_must(r.station.hub_return_attempt == 1, "one handover counted")
+  let again = r.open("/events?since=6")
+  r.h.frame(hub_test_res(r.last_open_sid(), HUB_SSE_PRIO, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  hub_must(r.station.hub_return_attempt == 1, "a head alone establishes nothing")
+  r.h.frame(hub_test_frame(HUB_DATA, r.last_open_sid(), HUB_SSE_PRIO, "id: 7\nevent: chat\ndata: {}\n\n".to_bytes()))
+  // (its first event read: `station_events_stream.pion` tells the wrapping, `hub_established`)
+  r.station.note_events_established()
+  hub_must(r.station.hub_return_attempt == 0, "established on the Hub: the attempt back to none")
+  again.interrupt()
+  r.h.drain()
+  let _ = r.open("/events?since=7", headers=[(HUB_BYPASS_HEADER, "1")])
+  let fell = r.h.rt.now()
+  let back = r.until(fn() -> Bool { r.ended.length() == 3 }, HUB_RETURN_MOST_MS)
+  fb_near(back - fell, HUB_RETURN_MS, "the next fallback waits HUB_RETURN_MS again")
+  r.h.stop()
+}
+
+test "hub return R7: the socket lost and back hands the stream back once, its backoff let go of and begun anew" {
+  let r = FbRig::new()
+  let _ = r.stall_on_hub("/events?since=5")
+  let _ = r.until(fn() -> Bool { r.ended.length() == 1 }, HUB_RETURN_MOST_MS)
+  let _ = r.stall_on_hub("/events?since=6")
+  hub_must(r.station.hub_return_attempt == 1 && r.station.hub_return.is_some(), "the second fallback armed with the doubled wait")
+  // The Hub ends the socket.
+  let receive = r.h.receive
+  r.h.receive = 0L
+  r.h.sh.answer(receive, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+  r.h.drain()
+  hub_must(!r.station.hub_alive() && r.station.hub_return.is_none(), "the Hub gone: no backoff left, only its coming back hands the stream back")
+  hub_must(r.ended.length() == 1, "the stream stays on the P2P link meanwhile")
+  // It comes back (a request dials it).
+  let out : Array[effect::Exit[HttpReply]] = []
+  r.h.get("/again", out)
+  r.h.welcome()
+  hub_must(r.ended.length() == 2, "the edge hands the stream back")
+  hub_must(r.station.hub_return.is_none() && r.station.hub_return_attempt == 0, "nothing armed, the backoff begun anew")
+  r.pass(2 * HUB_RETURN_MOST_MS)
+  hub_must(r.ended.length() == 2, "handed back exactly once")
+  r.h.stop()
+}
+
+test "hub return R8: the station off the Hub's roster while fallen back is handed back by its coming online, not the backoff" {
+  let r = FbRig::new()
+  let _ = r.stall_on_hub("/events?since=5")
+  hub_must(r.station.hub_return.is_some(), "armed")
+  r.life("offline", 10)
+  hub_must(r.station.hub_return.is_none(), "the Hub no longer serving it: the backoff let go of")
+  r.pass(2 * HUB_RETURN_MOST_MS)
+  hub_must(r.ended.length() == 0, "nothing handed to a Hub that does not serve it")
+  r.life("online", 11)
+  hub_must(r.ended.length() == 1, "its coming online hands it back")
+  hub_must(r.station.hub_return_attempt == 0 && r.station.hub_return.is_none(), "nothing left armed")
+  r.h.stop()
+}
+
+test "hub return R9: the P2P stream ending by itself lets its backoff go, nothing left held" {
+  let r = FbRig::new()
+  let (tasks0, _, timers0, _, _, _) = r.h.rt.holding()
+  let _ = r.open("/events?since=5", headers=[(HUB_BYPASS_HEADER, "1")])
+  hub_must(r.codes.length() == 1 && r.station.hub_return.is_some(), "fallen back, its backoff armed")
+  let (tasks1, _, timers1, _, _, _) = r.h.rt.holding()
+  hub_must(tasks1 > tasks0 && timers1 > timers0, "the stream and its backoff held")
+  let _ = r.p2p[0].succeed(())
+  r.h.drain()
+  hub_must(r.ended.length() == 1 && r.station.hub_return.is_none() && r.station.fallen_back.length() == 0, "ended on its own, its backoff let go of")
+  let (tasks2, _, timers2, _, _, _) = r.h.rt.holding()
+  hub_must(tasks2 == tasks0 && timers2 == timers0, "fibers " + tasks2.to_string() + " (was " + tasks0.to_string() + "), timers " + timers2.to_string() + " (was " + timers0.to_string() + ")")
+  r.pass(2 * HUB_RETURN_MOST_MS)
+  hub_must(r.ended.length() == 1, "nothing more")
+  r.h.stop()
+}
+
+test "hub return: the backoff's waits" {
+  let want = [30000, 60000, 120000, 240000, 480000, 600000, 600000]
+  for i in 0..<want.length() {
+    hub_must(hub_return_delay_ms(i) == want[i], "attempt " + i.to_string() + " waits " + hub_return_delay_ms(i).to_string())
+  }
+  hub_must(hub_return_delay_ms(1000) == HUB_RETURN_MOST_MS, "capped however many")
+}
+
+// ── A read fallen back with the Hub down races its dial against the Hub coming back (`hub_race_k`) ──
+//
+// G1–G3, 1:1 with the TypeScript core's `hub-fallback-race.test.ts`: a read (a GET, a `stillfail-reads` POST) handed to
+// the P2P link while no link to the station is up goes on the Hub as it serves the station again, its hung dial let go
+// of; a write keeps its dial; a Hub that loses each read as it comes back is asked again `HUB_REGAIN_MOST` times at most.
+
+/// A wrapping whose P2P link is not up and whose every request dials and hangs until let go of (`dials`: each one's
+/// path, `ends`: how it ended), on a FakeHub whose socket served once and is gone, its next dials refused.
+struct GrRig {
+  h : FakeHub
+  station : HubWrappedStation
+  dials : Array[String]
+  ends : Array[effect::Exit[HttpReply]]
+}
+
+fn GrRig::new() -> GrRig {
+  let h = FakeHub::new()
+  let dials : Array[String] = []
+  let ends : Array[effect::Exit[HttpReply]] = []
+  let tr = StationTransport::{
+    request_k: fn(_m : String, path : String, _hs : Array[(String, String)], _b : Bytes, k : (effect::Exit[HttpReply]) -> Unit) -> Unit {
+      dials.push(path)
+      let open : effect::Deferred[HttpReply] = effect::Deferred::new()
+      open.wait_k(fn(ex : effect::Exit[HttpReply]) -> Unit {
+        ends.push(ex)
+        k(ex)
+      })
+    },
+    stream_k: h.station.mesh_transport.stream_k,
+  }
+  let station = HubWrappedStation::new(h.pool, "a", "station", fn() -> Bool { true },
+    fn(_fresh : Bool, k : (effect::Exit[String]) -> Unit) -> Unit { k(effect::Exit::Succeeded("credential")) },
+    tr, streams_over(tr), h.station.mesh_events)
+  let warm : Array[effect::Exit[HttpReply]] = []
+  h.get("/warm", warm)
+  h.welcome()
+  h.frame(hub_test_res(h.sent[0].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", Bytes::new(0)))
+  hub_must(hub_test_status(warm, 0) == 200, "the socket is up and serving")
+  h.end_socket()
+  GrRig::{ h, station, dials, ends }
+}
+
+/// The Hub ends the socket, and refuses it again for now.
+fn FakeHub::end_socket(self : FakeHub) -> Unit {
+  let receive = self.receive
+  self.receive = 0L
+  self.refuse_open = true
+  self.sh.answer(receive, base_codec::json_obj([("end", base_codec::json_bool(true))]))
+  self.drain()
+}
+
+fn GrRig::ask(self : GrRig, method : String, path : String, headers : Array[(String, String)], out : Array[effect::Exit[HttpReply]]) -> Unit {
+  let tr = self.station.transport()
+  let _ = self.h.rt.fork_quiet_named("read", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+    (tr.request_k)(method, path, headers, Bytes::new(0), fn(ex : effect::Exit[HttpReply]) -> Unit {
+      out.push(ex)
+      k(effect::Exit::Succeeded(()))
+    })
+  })
+  self.h.drain()
+}
+
+fn GrRig::opens(self : GrRig) -> Int {
+  let mut n = 0
+  for f in self.h.sent {
+    if f.kind == HUB_OPEN { n += 1 }
+  }
+  n
+}
+
+/// The Hub let back in: its probe's retry dials it (within its longest backoff), and it serves the station.
+fn GrRig::hub_back(self : GrRig) -> Unit {
+  self.h.refuse_open = false
+  let opened = self.h.opened
+  let mut waited = 0
+  while self.h.opened == opened && waited < 31000 {
+    self.h.rt.advance(500)
+    self.h.drain()
+    waited += 500
+  }
+  hub_must(self.h.opened == opened + 1, "the Hub's probe dials it again")
+  self.h.welcome()
+}
+
+test "hub regain G1: a read fallen back with the Hub down goes on the Hub as it comes back, its dial let go of" {
+  let reads : Array[(String, Array[(String, String)])] = [("GET", []), ("POST", [("stillfail-reads", "1")])]
+  for read in reads {
+    let r = GrRig::new()
+    let out : Array[effect::Exit[HttpReply]] = []
+    r.ask(read.0, "/changed/shared", read.1, out)
+    hub_must(r.dials.length() == 1 && out.length() == 0, read.0 + ": fell back to the P2P link, its dial hung")
+    let opens = r.opens()
+    r.hub_back()
+    hub_must(r.ends.length() == 1 && r.ends[0] is effect::Exit::Interrupted, read.0 + ": its dial let go of as the Hub came back")
+    hub_must(r.opens() == opens + 1 && j_str(r.h.meta(r.h.sent.length() - 1), "path") == "/admin/api/changed/shared", read.0 + ": asked of the Hub again")
+    r.h.frame(hub_test_res(r.h.sent[r.h.sent.length() - 1].sid, HUB_FIN, "{\"status\":200,\"headers\":[]}", "hub".to_bytes()))
+    hub_must(out.length() == 1 && hub_test_status(out, 0) == 200 && r.dials.length() == 1, read.0 + ": answered by the Hub, dialed once")
+    match out[0] {
+      effect::Exit::Succeeded(reply) => hub_must(reply.body == "hub".to_bytes(), read.0 + ": the Hub's answer")
+      _ => panic("answered")
+    }
+    r.h.stop()
+  }
+}
+
+test "hub regain G2: a write fallen back keeps its dial however soon the Hub comes back" {
+  let r = GrRig::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  r.ask("POST", "/threads/x/send", [("idempotency-key", "k")], out)
+  hub_must(r.dials.length() == 1, "fell back to the P2P link")
+  let opens = r.opens()
+  r.hub_back()
+  r.h.rt.advance(60000)
+  r.h.drain()
+  hub_must(r.opens() == opens && r.ends.length() == 0 && out.length() == 0, "never asked of the Hub again, its dial still waited on")
+  r.h.stop()
+}
+
+test "hub regain G3: a Hub that loses each read as it comes back is asked again HUB_REGAIN_MOST times, then the dial alone answers" {
+  let r = GrRig::new()
+  let out : Array[effect::Exit[HttpReply]] = []
+  r.ask("GET", "/overview", [], out)
+  let opens = r.opens()
+  for _ in 0..<(HUB_REGAIN_MOST + 2) {
+    let before = r.opens()
+    r.hub_back()
+    if r.opens() == before {
+      break
+    }
+    // (the Hub ends the socket as the read comes, refused again for now: the read goes on the P2P link again)
+    r.h.end_socket()
+  }
+  hub_must(r.opens() - opens == HUB_REGAIN_MOST, "asked of the Hub again " + (r.opens() - opens).to_string() + " times, not HUB_REGAIN_MOST")
+  hub_must(r.dials.length() == HUB_REGAIN_MOST + 1, "dialed " + r.dials.length().to_string() + " times")
+  hub_must(r.ends.length() == HUB_REGAIN_MOST && out.length() == 0, "each dial but the last let go of, the last waited on alone")
+  r.h.stop()
+}

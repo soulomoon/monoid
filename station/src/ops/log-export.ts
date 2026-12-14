@@ -33,11 +33,13 @@ const EMAIL = /[^\s@"'`<>()=,;:]+@[^\s@"'`<>()=,;:]+\.[A-Za-z]{2,}/g;
 const EMAIL_SLUG = /\b[\w.+]+-(?:[a-z0-9]+-)*(?:com|net|org|me|io|cn|dev|ai|co|app)\b/gi;
 /// JWTs, API keys and tokens by their usual prefixes, AWS access keys.
 const SECRET = /\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*|\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abpr]|glpat)[-_][\w-]{16,}|\bAKIA[0-9A-Z]{16}\b/g;
+/// Embedded credentials in URLs (e.g. proxy URLs in fetch error causes: `http://user:pass@host`).
+const URL_CREDS = /([a-z][a-z0-9+.-]*:\/\/)([^/\s@]+@)/gi;
 
 /// A piece of the log as it may leave the machine.
 export function scrubText(text: string, home: string): string {
   const cut = text.length > MAX_VALUE ? `${text.slice(0, MAX_VALUE)}…` : text;
-  return scrubMessage(cut.replace(SECRET, "<secret>").replace(EMAIL, "<email>").replace(EMAIL_SLUG, "<email>"), home);
+  return scrubMessage(cut.replace(URL_CREDS, "$1<secret>@").replace(SECRET, "<secret>").replace(EMAIL, "<email>").replace(EMAIL_SLUG, "<email>"), home);
 }
 
 function scrubValue(key: string, value: unknown, home: string): unknown {
@@ -82,6 +84,50 @@ function refused(error: unknown): boolean {
   return typeof status === "number" && status >= 400 && status < 500 && status !== 429;
 }
 
+const MAX_ERROR_TEXT = 300;
+const MAX_ERROR_DEPTH = 4;
+
+/// A concise, cycle-safe description of an error and its `.cause` chain (e.g. Node `fetch`'s `TypeError("fetch failed")`
+/// carries the real socket/TLS/timeout reason in `.cause`, which may itself be an `AggregateError`). Plain errors with
+/// no `.cause` keep their exact `.message`.
+export function describeError(error: unknown): string {
+  const seen = new Set<unknown>();
+  const single = (err: unknown): string => {
+    if (err === null || err === undefined) return "";
+    if (typeof err === "string") return err;
+    if (typeof err !== "object") return String(err);
+    const e = err as { code?: unknown; message?: unknown; name?: unknown };
+    const code = typeof e.code === "string" && e.code.length > 0 ? e.code : "";
+    const msg = typeof e.message === "string" ? e.message : "";
+    const base = msg.length > 0 ? (code && !msg.includes(code) ? `${code} ${msg}` : msg) : (code || (typeof e.name === "string" ? e.name : String(err)));
+    if (err instanceof AggregateError && err.errors.length > 0) {
+      const children: string[] = [];
+      for (const child of err.errors) {
+        if (children.length >= 3) break;
+        const text = single(child);
+        if (text && !children.includes(text)) children.push(text);
+      }
+      if (children.length > 0) {
+        return msg.length > 0 ? `${base} (${children.join("; ")})` : children.join("; ");
+      }
+    }
+    return base;
+  };
+  const parts: string[] = [];
+  let cur: unknown = error;
+  for (let depth = 0; depth < MAX_ERROR_DEPTH && cur !== null && cur !== undefined; depth++) {
+    if (typeof cur === "object") {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+    }
+    const text = single(cur);
+    if (text && parts[parts.length - 1] !== text) parts.push(text);
+    cur = typeof cur === "object" ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  const joined = parts.join(": ") || String(error);
+  return joined.length > MAX_ERROR_TEXT ? `${joined.slice(0, MAX_ERROR_TEXT)}…` : joined;
+}
+
 export type LogExportOptions = {
   /// Read for every batch.
   enabled: () => boolean;
@@ -104,6 +150,7 @@ export class LogExport {
   private waiting: Line[] = [];
   private dropped = 0;
   private send: ((body: string) => Promise<unknown>) | null = null;
+  private owner: object | null = null;
   private sending: Promise<void> | null = null;
   private stop: (() => void) | null = null;
   private saidFailed = 0;
@@ -115,9 +162,24 @@ export class LogExport {
     this.stop ??= wall.every(EVERY_MS, () => void this.flush());
   }
 
-  /// How a batch goes (the control plane's, once the station has one).
-  sendWith(send: (body: string) => Promise<unknown>) {
+  /// How a batch goes (the control plane's, once the station has one). `owner`, when given, lets the plane flush and
+  /// detach this sender right before its transport closes so shutdown logs are not lost to `"cloud transport closed"`.
+  sendWith(send: (body: string) => Promise<unknown>, owner?: object) {
     this.send = send;
+    this.owner = owner ?? null;
+  }
+
+  /// Flushes waiting lines while `owner`'s transport is still open, then detaches that sender without closing the
+  /// exporter globally (so a later `shutdown()` is a clean no-op and tests reusing the singleton stay unaffected).
+  /// Bounded to 2 s so handover teardown stays well within launcher budgets when the cloud is unreachable.
+  async flushAndDetach(owner: object, timeoutMs = 2_000) {
+    if (this.owner !== owner) return;
+    const sent = this.flush();
+    await Effect.runPromise(Effect.timeoutOption(Effect.promise(() => sent), `${timeoutMs} millis`));
+    if (this.owner === owner) {
+      this.send = null;
+      this.owner = null;
+    }
   }
 
   add(line: Line) {
@@ -185,7 +247,7 @@ export class LogExport {
         // Not through the log: that would send itself.
         if (wall.now() - this.saidFailed > SAY_FAILED_MS) {
           this.saidFailed = wall.now();
-          writeStderr(`${new Date(wall.now()).toISOString()}  WARN telemetry: the station's log not sent error=${(error as Error).message}\n`);
+          writeStderr(`${new Date(wall.now()).toISOString()}  WARN telemetry: the station's log not sent error=${scrubText(describeError(error), this.home)}\n`);
         }
         return;
       }

@@ -60,7 +60,7 @@ test("a_database_from_before_gets_covering_chat_session_chat_thread_and_chat_nam
   assert.equal(indexSql(inner, "chat_named_id"), undefined);
   ensureChatColumns(inner, derive);
   assert.match(indexSql(inner, "chat_thread")!, /\(station, thread, archived, ord, id\) WHERE thread IS NOT NULL/);
-  assert.match(indexSql(inner, "chat_session")!, /\(station, session, archived, id, ord, title, thread, mine, archived_mark\)/);
+  assert.match(indexSql(inner, "chat_session")!, /\(station, session, archived, ord, id, title, thread, mine, archived_mark\)/);
   assert.match(indexSql(inner, "chat_named_id")!, /\(station, archived, id, ord, title, thread, mine, archived_mark\)/);
 
   // Opened again: read only, no transaction, nothing made.
@@ -79,6 +79,19 @@ test("a_database_from_before_gets_covering_chat_session_chat_thread_and_chat_nam
   assert.match(indexSql(inner, "chat_session")!, /archived_mark\)$/);
   assert.match(indexSql(inner, "chat_thread")!, /archived, ord, id\)/);
   assert.ok(indexSql(inner, "chat_named_id") !== undefined);
+  seen.reset();
+  ensureChatColumns(seen, derive);
+  assert.deepEqual(seen.execs, []);
+  assert.deepEqual(seen.runs, []);
+
+  // Covering but as it was made before it kept a session's chats in their order (`id` before `ord`, beside which the
+  // Pion core kept `chat_session_order`): made again so ordered, once.
+  inner.exec("DROP INDEX chat_session; CREATE INDEX chat_session ON chat (station, session, archived, id, ord, title, thread, mine, archived_mark)");
+  seen.reset();
+  ensureChatColumns(seen, derive);
+  assert.ok(seen.execs.some((s) => /DROP INDEX chat_session/.test(s)), "the unordered chat_session is made again");
+  assert.match(indexSql(inner, "chat_session")!, /\(station, session, archived, ord, id, title, thread, mine, archived_mark\)$/);
+  assert.match(inner.all("EXPLAIN QUERY PLAN SELECT station, archived, id, title FROM chat WHERE station = ? AND session = ? AND archived = 0 ORDER BY ord, id LIMIT 1", ["s", "x"]).map((r) => String(r[3])).join(" | "), /^SEARCH chat USING COVERING INDEX chat_session \(station=\? AND session=\? AND archived=\?\)$/, "a chat found by its session in its order: no sort");
   seen.reset();
   ensureChatColumns(seen, derive);
   assert.deepEqual(seen.execs, []);

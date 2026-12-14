@@ -1,7 +1,7 @@
 // macOS and Linux (and another Unix as Linux): process groups and signals, /bin/sh, `/` paths, links. What the two
 // differ in (how the machine reads: sysctl and vm_stat, or /proc; the keychain and QuickLook) is said here too.
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { chmodSync, existsSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { arch, endianness, release, tmpdir, type as osType, userInfo } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { type Socket, createServer } from "node:net";
@@ -9,9 +9,10 @@ import { access, chmod, copyFile, lstat, mkdtemp, readFile, readdir, readlink, r
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { wall } from "../ops/fibers.ts";
-import type { Env, Found, Host, HostSample, Platform, ProcessInfo } from "./index.ts";
+import type { Env, Found, Host, HostSample, Platform, ProcessIdentity, ProcessInfo } from "./index.ts";
+import { unixPaths } from "./paths.ts";
 import { holder, installJobCli, jobCliFound, osCpuTicks } from "./processes.ts";
-import { cmdlineUsesProfile, elasticMemory, fieldOrNull, firstWord, idleOfIoreg, isDom0MemAnswer, isPageSize, isMonoidStationVm, parseF64, parseLsof, parseAuxvPageSize, parseMounts, parseProcStat, parsePs, parseTopMem, parseU64, pressureOfAvailable, pressureOfLevel, pressureOfMemoryPsi, pressureOfSwap, pressureOfSwaplessAnon, procStatTicks, swapoutsOf, swapUsedOf, trim, worsePressure } from "./text.ts";
+import { cmdlineUsesProfile, elasticMemory, fieldOrNull, firstWord, idleOfIoreg, isDom0MemAnswer, isPageSize, isMonoidStationVm, parseF64, parseLsof, parseAuxvPageSize, parseMounts, parseProcStat, parsePs, parseTopMem, parseU64, pressureOfAvailable, pressureOfLevel, pressureOfMemoryPsi, pressureOfSwap, pressureOfSwaplessAnon, procIdentityOf, procStatTicks, swapoutsOf, swapUsedOf, trim, worsePressure } from "./text.ts";
 
 const MACOS = process.platform === "darwin";
 /// Names in the order people read them (numbers by value, case aside), as the drive sorts them.
@@ -113,17 +114,6 @@ export function isBackgroundWrapperExecFailure(
   return false;
 }
 
-/// files.rs `clean` on Unix: the path absolute (a leading `/`), `.` and `..` worked out lexically.
-function clean(path: string): string {
-  const out: string[] = [];
-  for (const part of path.split("/")) {
-    if (part === "" || part === ".") continue;
-    if (part === "..") out.pop();
-    else out.push(part);
-  }
-  return `/${out.join("/")}`;
-}
-
 /// When `pid` started (ms): from its elapsed time as ps says it ([[dd-]hh:]mm:ss). Not waited on: under memory pressure
 /// a process takes seconds to start, and every device and agent waited on each one the main thread started.
 async function startTimeOf(pid: number): Promise<number | null> {
@@ -150,6 +140,27 @@ async function startTimeOf(pid: number): Promise<number | null> {
   else return null;
   // ps says it on the machine's time.
   return wall.now() - (seconds + days * 86_400) * 1000;
+}
+
+/// Which process `pid` is, from Linux's /proc (text.ts `procIdentityOf`); none on macOS, which has no such files.
+function processIdentity(pid: number): ProcessIdentity | null {
+  if (MACOS || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  const read = (path: string) => {
+    try {
+      return readFileSync(path, "utf8"); // sync: small /proc files, read once before the station serves (ops/previous.ts)
+    } catch {
+      return null;
+    }
+  };
+  return procIdentityOf(read("/proc/sys/kernel/random/boot_id"), read(`/proc/${pid}/stat`), read(`/proc/${pid}/status`), read("/proc/stat"));
+}
+
+/// processIdentity, read off the station's thread.
+async function processIdentitySoon(pid: number): Promise<ProcessIdentity | null> {
+  if (MACOS || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  const read = (path: string) => readFile(path, "utf8").catch(() => null);
+  const [boot, stat, status, procStat] = await Promise.all([read("/proc/sys/kernel/random/boot_id"), read(`/proc/${pid}/stat`), read(`/proc/${pid}/status`), read("/proc/stat")]);
+  return procIdentityOf(boot, stat, status, procStat);
 }
 
 /// macOS's memory (host.memory) from what sysctl and vm_stat said; `swap` asked only when the rest is known.
@@ -695,6 +706,8 @@ export const unix: Platform = {
     }
   },
   startTimeOf,
+  processIdentity,
+  processIdentitySoon,
   groupOutlivesLeader: true,
   async tcpPortPids(port) {
     try {
@@ -752,23 +765,7 @@ export const unix: Platform = {
     return rss;
   },
 
-  paths: {
-    separator: "/",
-    sep: "/",
-    clean,
-    key: (path) => path,
-    within: (path, dir) => dir === "/" || path === dir || path.startsWith(`${dir}/`),
-    isRootName: () => false,
-    rooted: (path) => path.startsWith("/"),
-    join: (base, given) => (given.startsWith("/") || base === "" ? given : base.endsWith("/") ? base + given : `${base}/${given}`),
-    relativeIn(root, path) {
-      // Path::strip_prefix: whole components of the root.
-      if (path === root) return "";
-      const prefix = root.endsWith("/") ? root : `${root}/`;
-      return path.startsWith(prefix) ? path.slice(prefix.length) : null;
-    },
-    isDrivePath: () => false,
-  },
+  paths: unixPaths,
 
   async disks(home) {
     const found: { name: string; path: string }[] = [];
@@ -821,6 +818,8 @@ export const unix: Platform = {
   agyInstall: { program: "/bin/sh", args: ["-c", "curl -fsSL https://antigravity.google/cli | bash"] },
   /// The Kiro CLI's own installer, as cli.kiro.dev/install gives it.
   kiroInstall: { program: "/bin/sh", args: ["-c", "curl -fsSL https://cli.kiro.dev/install | bash"] },
+  /// fx's own installer, as fx.sh/setup.sh gives it (into ~/.local/bin).
+  fxInstall: { program: "/bin/sh", args: ["-c", "curl -fsSL https://fx.sh/setup.sh | bash"] },
   agyBuild: async () => {
     const arch = process.arch === "arm64" ? "arm64" : process.arch === "x64" ? "amd64" : null;
     if (arch === null) return null;
@@ -832,6 +831,12 @@ export const unix: Platform = {
     return `linux_${arch}`;
   },
   agyStaging: (env, url) => (env.HOME ? join(env.HOME, ".cache", "antigravity", "staging", url.includes(".tar.gz") ? "agy.tar.gz" : "agy") : null),
+  muslSoon: async () => {
+    if (process.platform !== "linux") return false;
+    const there = (f: string) => access(f).then(() => true, () => false);
+    return (await there("/lib/libc.musl-x86_64.so.1")) || (await there("/lib/libc.musl-aarch64.so.1"));
+  },
+  claudeDownload: (env, version, build) => (env.HOME ? join(env.HOME, ".claude", "downloads", `claude-${version}-${build}`) : null),
   /// In the background of a shell that ends at once: the installer is nobody's child here, and outlives both a handover
   /// (this process is let go) and a restart (the service's processes are stopped).
   installerExt: "sh",
@@ -1045,4 +1050,5 @@ export const unix: Platform = {
   hasSpotlight: MACOS,
   hasUnixSockets: true,
   desktopScreen: MACOS ? "helper" : process.platform === "linux" ? "x11" : null,
+  readFileCommand: (path) => ({ command: "cat", args: [path] }),
 };

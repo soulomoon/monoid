@@ -5,8 +5,8 @@
 import { type Answer, type Request, codedError, error, genericError, json } from "../request.ts";
 import type { Route } from "../admin.ts";
 import { log } from "../../ops/log.ts";
-import { RecordRefusal, canonical } from "../../../../client/core-ts/src/preset-records.ts";
-import { type WorkspaceSettings, newerWorkspaceSettings, workspaceSettingsOf } from "../../../../client/core-ts/src/workspace-settings.ts";
+import { RecordRefusal, canonical } from "../../../../shared/preset-records.ts";
+import { type WorkspaceSettings, newerWorkspaceSettings, workspaceSettingsOf } from "../../../../shared/workspace-settings.ts";
 
 export type WorkspaceSettingsKept = { workspaceSettings(ws: string): string | null; putWorkspaceSettings(ws: string, json: string): void };
 

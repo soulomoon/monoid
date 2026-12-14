@@ -37,12 +37,15 @@ impl TextReader {
         if self.lines {
             // (a part ends at the last line end in its window, else at the first after it, as counter.ts `partsOf`)
             let window = self.held.len().min(TEXT_PART);
+            // (bytes before `scanned` hold no line end, so a line longer than a part is looked through once)
+            let mut scanned = window;
             let cut = match self.held[..window].iter().rposition(|&b| b == b'\n') {
                 Some(i) => i,
                 None => loop {
-                    if let Some(i) = self.held.iter().position(|&b| b == b'\n') {
-                        break i;
+                    if let Some(rel) = self.held[scanned..].iter().position(|&b| b == b'\n') {
+                        break scanned + rel;
                     }
+                    scanned = self.held.len();
                     if self.done {
                         return None;
                     }
@@ -398,6 +401,8 @@ impl Inner {
                     std::io::Write::write_all(&mut file, &value).and_then(|()| file.sync_all()).map_err(err)?;
                     drop(file);
                     std::fs::rename(&partial, &path).map_err(err)?;
+                    #[cfg(unix)]
+                    sync_parent_dir(&path).map_err(err)?;
                     Ok(Answer::json(json!({})))
                 })
                 .await
@@ -705,6 +710,7 @@ impl Inner {
             let path = PathBuf::from(str_of(a, "path")?);
             let text = str_of(a, "text")?.as_bytes();
             let mode = optional_mode(a)?;
+            let sync_dir = optional_bool(a, "syncDir", true)?;
             let bytes = if a.get("zstd").and_then(Value::as_bool).unwrap_or(false) { zstd::encode_all(text, 3).map_err(err)? } else { text.to_vec() };
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(err)?;
@@ -717,6 +723,12 @@ impl Inner {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(err(e));
             }
+            #[cfg(unix)]
+            if sync_dir {
+                sync_parent_dir(&path).map_err(err)?;
+            }
+            #[cfg(not(unix))]
+            let _ = sync_dir;
             return Ok(Some(json!({ "sha256": hex::encode(sha2::Sha256::digest(&bytes)), "size": bytes.len() })));
         }
         // A file's SHA-256 (hex), read a MiB at a time; null when it does not open.
@@ -934,7 +946,19 @@ impl Inner {
             return gone.map(|_| Some(Value::Null)).map_err(err);
         }
         if op == "fs.rename" {
-            std::fs::rename(str_of(a, "from")?, str_of(a, "to")?).map_err(err)?;
+            let from = PathBuf::from(str_of(a, "from")?);
+            let to = PathBuf::from(str_of(a, "to")?);
+            let sync_dir = optional_bool(a, "syncDir", false)?;
+            std::fs::rename(&from, &to).map_err(err)?;
+            #[cfg(unix)]
+            if sync_dir {
+                sync_parent_dir(&to).map_err(err)?;
+                if from.parent() != to.parent() {
+                    sync_parent_dir(&from).map_err(err)?;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = sync_dir;
             return Ok(Some(Value::Null));
         }
         if op == "fs.copy" {
@@ -1044,6 +1068,53 @@ pub(crate) fn optional_mode(a: &Value) -> Result<Option<u32>, String> {
     Ok(Some(m as u32))
 }
 
+/// Parse an optional boolean field, failing closed on non-boolean values before touching disk.
+pub(crate) fn optional_bool(a: &Value, key: &str, default: bool) -> Result<bool, String> {
+    let Some(v) = a.get(key) else { return Ok(default) };
+    v.as_bool().ok_or_else(|| format!("{key} must be a boolean"))
+}
+
+/// Fsync `path`'s parent directory so a preceding `rename()` entry survives power loss / hard reboot
+/// (required on Btrfs/XFS/ext4 where `fsync(file)` only persists the pre-rename dentry).
+/// Permission / unsupported-operation errors (e.g. write-only dirs, SMB/FUSE/virtual mounts) are
+/// ignored after `rename()` has already succeeded so we never fail a completed atomic publish or
+/// trigger a spurious rename retry; real storage errors (such as EIO/ENOSPC/EDQUOT) still propagate.
+#[cfg(unix)]
+pub(crate) fn sync_parent_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let is_ignorable = |e: &std::io::Error| {
+        // On Linux `ENOTSUP == EOPNOTSUPP`, whereas on macOS they are distinct errno values.
+        #[allow(unreachable_patterns)]
+        matches!(
+            e.raw_os_error(),
+            Some(
+                libc::EINVAL
+                    | libc::EROFS
+                    | libc::EBADF
+                    | libc::ENOTSUP
+                    | libc::EOPNOTSUPP
+                    | libc::ENOSYS
+                    | libc::EPERM
+                    | libc::EACCES
+            )
+        )
+    };
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY).open(dir) {
+        Ok(f) => f,
+        Err(e) if is_ignorable(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match file.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if is_ignorable(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Exclusively create `tmp`, apply optional Unix `mode`, write `bytes`, and fsync. Only removes `tmp` if creation
 /// succeeded and a subsequent step failed — never removes a pre-existing file when `open` returns `AlreadyExists`.
 pub(crate) fn write_temp_exclusive(tmp: &std::path::Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
@@ -1095,8 +1166,62 @@ pub(crate) fn system_time_to_ms(t: std::time::SystemTime) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::system_time_to_ms;
+    use super::{TEXT_PART, TextReader, system_time_to_ms};
     use std::time::{Duration, UNIX_EPOCH};
+
+    fn lines_of(bytes: Vec<u8>) -> TextReader {
+        TextReader { source: Box::new(std::io::Cursor::new(bytes)), held: Vec::new(), lines: true, done: false }
+    }
+
+    #[test]
+    fn text_lines_end_a_part_at_the_last_line_end_in_its_window() {
+        let mut r = lines_of(b"one\ntwo\nthree\nrest".to_vec());
+        assert_eq!(r.next().as_deref(), Some("one\ntwo\nthree\n"));
+        // (an unended last line is not given, as before)
+        assert_eq!(r.next(), None);
+        assert_eq!(r.next(), None);
+    }
+
+    #[test]
+    fn text_lines_give_a_line_longer_than_two_parts_whole() {
+        let long = 2 * TEXT_PART + 123;
+        let mut bytes = vec![b'x'; long];
+        bytes.extend_from_slice(b"\nshort\n");
+        let mut r = lines_of(bytes);
+        let part = r.next().expect("the long line");
+        assert_eq!(part.len(), long + 1);
+        assert!(part.ends_with("x\n") && part.bytes().filter(|&b| b == b'\n').count() == 1);
+        assert_eq!(r.next().as_deref(), Some("short\n"));
+        assert_eq!(r.next(), None);
+    }
+
+    #[test]
+    fn text_lines_cut_at_a_line_end_on_either_side_of_the_window_edge() {
+        // (the last byte of the window)
+        let mut bytes = vec![b'a'; TEXT_PART - 1];
+        bytes.extend_from_slice(b"\nb\n");
+        let mut r = lines_of(bytes);
+        assert_eq!(r.next().map(|p| p.len()), Some(TEXT_PART));
+        assert_eq!(r.next().as_deref(), Some("b\n"));
+        assert_eq!(r.next(), None);
+        // (the first byte past it)
+        let mut bytes = vec![b'a'; TEXT_PART];
+        bytes.extend_from_slice(b"\nb\n");
+        let mut r = lines_of(bytes);
+        assert_eq!(r.next().map(|p| p.len()), Some(TEXT_PART + 1));
+        assert_eq!(r.next().as_deref(), Some("b\n"));
+        assert_eq!(r.next(), None);
+    }
+
+    #[test]
+    fn text_lines_give_nothing_for_an_unended_line_longer_than_a_part() {
+        let mut bytes = b"head\n".to_vec();
+        bytes.extend(vec![b'y'; 2 * TEXT_PART + 7]);
+        let mut r = lines_of(bytes);
+        assert_eq!(r.next().as_deref(), Some("head\n"));
+        assert_eq!(r.next(), None);
+        assert_eq!(r.next(), None);
+    }
 
     #[test]
     fn system_time_to_ms_matches_node_signed_and_fractional_precision() {

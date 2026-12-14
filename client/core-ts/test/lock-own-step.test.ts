@@ -35,9 +35,18 @@ test("safe mode off: `ownStep` on an app off its person's own lock (outside, rep
     const personal = s.core.inner.adb.personal() as J;
     for (const standing of ["outside", "replaced", "member", "none"]) {
       personal.standing = () => standing;
+      personal.keyId = () => "mine";
+      personal.chain = () => ({ devices: new Map([
+        ["other", { id: "d2", key: "other", label: "iOS 27" }],
+        ["mine", { id: "d1", key: "mine", label: "Mac" }],
+      ]) });
       const v = lockView(s.core.inner, "ws") as J;
       const at = `app ${app}, ${standing}: ${JSON.stringify(v.me)}`;
       assert.equal(v.locked, false, at);
+      assert.deepEqual(v.members, []);
+      assert.equal(v.own.standing, standing);
+      assert.deepEqual(v.own.devices.map((d: J) => [d.key, d.mine, d.removable, d.machine, d.signs]),
+        standing === "member" ? [["mine", true, false, "computer", true], ["other", false, app, "phone", true]] : []);
       assert.equal(v.me.ownStep, app && (standing === "outside" || standing === "replaced") ? true : undefined, at);
     }
     delete personal.standing;

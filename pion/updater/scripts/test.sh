@@ -5,9 +5,12 @@
 # 3. Real native binary build (`stillfail-updater`)
 # 4. E2E fault-injection tests against the real `stillfail-updater` binary (4a–4k):
 #    - 4a: Atomic swap happy path (apply-mac + env nonce + ppid default + backup cleanup + lkg.json)
+#    - 4a': A trial that commits its health and quits at once is committed, not taken for a crash
 #    - 4b: Atomic swap immediate crash -> fast zombie-reap detection + rollback + quarantine + relaunch old
 #    - 4c: Real TS `release-sign.ts` (desktop + station) -> `verify-manifest` -> `stage` -> `launch-slot` -> `commit-health` + GC
 #    - 4d: Immutable slot crash (fast reap) + hung trial child termination -> rollback + quarantine
+#    - 4d': A slot that crashes once is launched again within its attempts and committed, not quarantined
+#    - 4d'': A slot that commits its health and quits at once is committed on its first start, not launched again
 #    - 4e: `recover` under unwritable target parent preserves backup & state, then recovers idempotently
 #    - 4f: `apply-mac` refuses in-flight `Trial` without destroying existing backup
 #    - 4g: Crash mid-`Swapping` after RENAME_SWAP before backup rename -> `recover` restores OLD without blacklisting candidate
@@ -113,6 +116,43 @@ grep -q '"phase":"committed"' "$T1/state/state.json"
 grep -q '"build":101' "$T1/state/lkg.json"
 [ ! -d "$T1/state/backup/100/backup.app" ]
 echo "E2E 4a PASS: atomic swap + env nonce + ppid health commit + lkg.json + backup cleaned"
+
+# Order a trial's quit before its watcher's next look, whatever the scheduler does: the trial stops its watcher
+# (`$PPID`) before it writes its receipt, and this resumes the watcher only once the trial has exited (a zombie the
+# stopped watcher has not reaped yet, or gone).
+RESUME_AFTER_EXIT="$work/resume-after-exit.sh"
+cat > "$RESUME_AFTER_EXIT" <<'EOF'
+#!/bin/sh
+app="$1" watcher="$2"
+[ "$app" -gt 1 ] && [ "$watcher" -gt 1 ] || exit 2
+while kill -0 "$app" 2>/dev/null && [ "$(ps -o stat= -p "$app" | cut -c1)" != Z ]; do :; done
+kill -CONT "$watcher"
+EOF
+chmod +x "$RESUME_AFTER_EXIT"
+
+# 4a'. A trial that commits its health and quits at once: `apply-mac` holds `updater.lock`, so the receipt in
+# `health.json` is the only evidence; seeing the process gone must not drop it as an early crash.
+T1Q="$work/e2e-swap-ok-quit"
+mkdir -p "$T1Q/target" "$T1Q/staged" "$T1Q/state"
+printf 'OLD-110' > "$T1Q/target/version.txt"
+printf 'NEW-111' > "$T1Q/staged/version.txt"
+cat > "$T1Q/fake-launch-ok-quit.sh" <<EOF
+#!/bin/sh
+echo "launch" >> "$T1Q/launched.log"
+w=\$PPID; [ "\$w" -gt 1 ] || exit 3
+kill -STOP "\$w"
+"$RESUME_AFTER_EXIT" \$\$ "\$w" &
+"$BIN" commit-health --state-dir "\$2" --build 111
+EOF
+chmod +x "$T1Q/fake-launch-ok-quit.sh"
+"$BIN" apply-mac --target "$T1Q/target" --staged "$T1Q/staged" --state-dir "$T1Q/state" \
+  --build 111 --prev-build 110 --reopen 1 --health-timeout-ms 4000 \
+  --skip-mac-bundle-check 1 --launch-cmd "$T1Q/fake-launch-ok-quit.sh"
+[ "$(cat "$T1Q/target/version.txt")" = "NEW-111" ]
+[ "$(grep -c launch "$T1Q/launched.log")" = 1 ] || { echo "FAIL: trial that committed and quit was opened again" >&2; exit 1; }
+grep -q '"phase":"committed"' "$T1Q/state/state.json"
+grep -q '"build":111' "$T1Q/state/lkg.json"
+echo "E2E 4a' PASS: a trial that committed its health and quit at once was committed"
 
 # 4b. Atomic swap crash -> fast exit detection (no zombie hang) + rollback + quarantine + relaunch old
 T2="$work/e2e-swap-rollback"
@@ -244,6 +284,60 @@ if kill -0 "$HUNG_PID" 2>/dev/null; then
 fi
 grep -q '"badBuilds":\[401,402\]' "$T4/state/state.json"
 echo "E2E 4d PASS: crashing slot reaped fast & hung trial child killed before rollback"
+
+# 4d'. A slot that dies on its first start and comes up on its second (an app that steps around its own crash on the next
+# start) is launched again within its attempts and committed, never quarantined for the one crash.
+T4B="$work/e2e-slot-crash-once"
+mkdir -p "$T4B/releases/450" "$T4B/releases/451" "$T4B/state"
+cat > "$T4B/releases/450/app" <<EOF
+#!/bin/sh
+echo "fallback-450" >> "$T4B/ran.txt"
+EOF
+cat > "$T4B/releases/451/app" <<EOF
+#!/bin/sh
+echo "start-451" >> "$T4B/ran.txt"
+[ -f "$T4B/crashed-once" ] || { : > "$T4B/crashed-once"; exit 139; }
+"$BIN" commit-health --state-dir "$T4B/state" --build 451
+EOF
+chmod +x "$T4B/releases/450/app" "$T4B/releases/451/app"
+printf 'build=451\nsha256=test\n' > "$T4B/releases/451/.updater-slot-verified"
+printf '{"schemaVersion":1,"phase":"staged","currentBuild":450,"previousBuild":0,"pendingBuild":451,"trialBuild":0,"trialNonce":"","trialPid":0,"trialAttempts":0,"maxTrialAttempts":2,"stagedPath":"%s","stagedSha256":"test","backupPath":"","targetPath":"","badBuilds":[],"lastError":"","updatedAt":1}\n' \
+  "$T4B/releases/451" > "$T4B/state/state.json"
+"$BIN" launch-slot --root "$T4B" --state-dir "$T4B/state" --exe app --health-timeout-ms 6000
+[ "$(grep -c 'start-451' "$T4B/ran.txt")" = 2 ] || { echo "FAIL: build 451 was not launched exactly twice" >&2; cat "$T4B/ran.txt" >&2; exit 1; }
+! grep -q 'fallback-450' "$T4B/ran.txt" || { echo "FAIL: rolled back to 450 after one crash" >&2; exit 1; }
+grep -q '"phase":"committed"' "$T4B/state/state.json"
+grep -q '"currentBuild":451' "$T4B/state/state.json"
+grep -q '"badBuilds":\[\]' "$T4B/state/state.json"
+grep -q 'exited before its health commit; launching it again attempt=2' "$T4B/state/updater.log"
+echo "E2E 4d' PASS: a slot that crashed once was launched again and committed, not quarantined"
+
+# 4d''. A slot that commits its health and quits at once: its `commit-health` may land while `launch-slot` still holds
+# `updater.lock` (then it only writes `health.json`), and the slot is gone before the watcher looks again.
+T4Q="$work/e2e-slot-ok-quit"
+mkdir -p "$T4Q/releases/460" "$T4Q/releases/461" "$T4Q/state"
+cat > "$T4Q/releases/460/app" <<EOF
+#!/bin/sh
+echo "fallback-460" >> "$T4Q/ran.txt"
+EOF
+cat > "$T4Q/releases/461/app" <<EOF
+#!/bin/sh
+echo "start-461" >> "$T4Q/ran.txt"
+w=\$PPID; [ "\$w" -gt 1 ] || exit 3
+kill -STOP "\$w"
+"$RESUME_AFTER_EXIT" \$\$ "\$w" &
+"$BIN" commit-health --state-dir "$T4Q/state" --build 461
+EOF
+chmod +x "$T4Q/releases/460/app" "$T4Q/releases/461/app"
+printf 'build=461\nsha256=test\n' > "$T4Q/releases/461/.updater-slot-verified"
+printf '{"schemaVersion":1,"phase":"staged","currentBuild":460,"previousBuild":0,"pendingBuild":461,"trialBuild":0,"trialNonce":"","trialPid":0,"trialAttempts":0,"maxTrialAttempts":2,"stagedPath":"%s","stagedSha256":"test","backupPath":"","targetPath":"","badBuilds":[],"lastError":"","updatedAt":1}\n' \
+  "$T4Q/releases/461" > "$T4Q/state/state.json"
+"$BIN" launch-slot --root "$T4Q" --state-dir "$T4Q/state" --exe app --health-timeout-ms 6000
+[ "$(grep -c 'start-461' "$T4Q/ran.txt")" = 1 ] || { echo "FAIL: build 461 was not launched exactly once" >&2; cat "$T4Q/ran.txt" >&2; exit 1; }
+! grep -q 'fallback-460' "$T4Q/ran.txt" || { echo "FAIL: rolled back to 460 after a healthy start" >&2; exit 1; }
+grep -q '"phase":"committed"' "$T4Q/state/state.json"
+grep -q '"currentBuild":461' "$T4Q/state/state.json"
+echo "E2E 4d'' PASS: a slot that committed its health and quit at once was committed on its first start"
 
 # 4e. (R1) recover with unwritable target parent MUST fail non-zero and preserve backup & state; then succeed idempotently
 T5="$work/e2e-recover-ro"
@@ -878,5 +972,199 @@ if [ "$(uname -s)" = "Linux" ] && [ -f "$ROOT/pion/app/linux/install.sh" ]; then
   grep -q 'ran-199-partial' "$T19C/ran.log"
   echo "E2E 4r PASS: Linux install.sh rollbackable legacy migration, autostart wrapper env, same-build repair, stale-state & partial-prev fail-closed recovery, interrupted-replace recovery (launch & stage), rollback, and quarantine verified"
 fi
+
+echo "=== [4s] E2E: launch-slot --run-dir current (fixed path, cwd=root, rollback, live-instance deferral, repair, fallbacks) ==="
+T20="$work/e2e-run-dir"
+mkdir -p "$T20/root/releases/1600" "$T20/state"
+T20_ROOT_REAL="$(cd "$T20/root" && pwd -P)"
+make_slot_app() {
+  dir="$1"; ver="$2"; mode="$3"
+  mkdir -p "$dir"
+  cat > "$dir/app" <<EOF
+#!/bin/sh
+echo "ver=$ver path=\$0 cwd=\$(pwd -P) nonce=\$STILLFAIL_UPDATER_NONCE args=\$*" >> "$T20/ran.log"
+if [ "$mode" = "crash" ]; then
+  exit 1
+fi
+if [ "$mode" = "commit" ] && [ -n "\$STILLFAIL_UPDATER_NONCE" ]; then
+  "$BIN" commit-health --state-dir "$T20/state" --build $ver
+  sleep 0.3
+fi
+EOF
+  chmod +x "$dir/app"
+  printf 'hbc-%s\n' "$ver" > "$dir/core.hbc"
+}
+make_slot_app "$T20/root/releases/1600" 1600 ok
+
+# Invalid --run-dir names rejected with exit 2
+for bad_rd in "../escape" "12345" "a/b" "a\\b" ".hidden"; do
+  set +e
+  "$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir "$bad_rd" 2>/dev/null
+  bad_rc=$?
+  set -e
+  if [ "$bad_rc" != 2 ]; then
+    echo "FAIL: invalid --run-dir '$bad_rd' expected rc=2, got $bad_rc" >&2
+    exit 1
+  fi
+done
+
+# 1. Fresh 1600 -> materializes releases/current once, runs from releases/current/app with cwd=root; second steady launch is an idempotent no-op
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1600 --exe app
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current
+wait_file_grep "$T20/ran.log" "ver=1600 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL nonce= args=" 30 0.05
+cmp -s "$T20/root/releases/1600/.updater-slot-verified" "$T20/root/releases/current/.updater-slot-verified"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current
+mat_count="$(grep -Fc 'materialized build=1600 into current' "$T20/state/updater.log")"
+[ "$mat_count" = "1" ]
+
+# 2. Upgrade 1600 -> 1601 -> 1602 with stale temp dirs: fixed path preserved, GC keeps current + 1601, deletes 1600 + stale temps
+make_slot_app "$T20/root/releases/1601" 1601 commit
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1601 --exe app
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 4000
+grep -Fq '"currentBuild":1601' "$T20/state/state.json"
+grep -Fq "ver=1601 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL" "$T20/ran.log"
+
+mkdir -p "$T20/root/releases/current.staging-999999" "$T20/root/releases/current.replaced-999998"
+make_slot_app "$T20/root/releases/1602" 1602 commit
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1602 --exe app
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 4000
+grep -Fq '"phase":"committed"' "$T20/state/state.json"
+grep -Fq '"currentBuild":1602' "$T20/state/state.json"
+grep -Fq "ver=1602 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL" "$T20/ran.log"
+[ -d "$T20/root/releases/current" ]
+[ -d "$T20/root/releases/1601" ]
+[ ! -d "$T20/root/releases/1600" ]
+[ ! -d "$T20/root/releases/current.staging-999999" ]
+[ ! -d "$T20/root/releases/current.replaced-999998" ]
+
+# 3. Crashing build 1603 -> rolls back to 1602, quarantines 1603, re-materializes current to 1602, relaunches from current
+: > "$T20/ran.log"
+make_slot_app "$T20/root/releases/1603" 1603 crash
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1603 --exe app
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 2000
+wait_file_grep "$T20/ran.log" "ver=1602 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL nonce=" 30 0.05
+grep -Fq '"currentBuild":1602' "$T20/state/state.json"
+grep -Fq '"badBuilds":[1603]' "$T20/state/state.json"
+cmp -s "$T20/root/releases/1602/.updater-slot-verified" "$T20/root/releases/current/.updater-slot-verified"
+
+# 4. Live-instance Staged deferral: while current/app is busy, launching with args forwards to 1602 without quarantining 1604
+: > "$T20/ran.log"
+make_slot_app "$T20/root/releases/1604" 1604 commit
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1604 --exe app
+STILLFAIL_UPDATER_TEST_IN_USE_PATH="$T20/root/releases/current/app" \
+  "$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 2000 -- "monoid://deep-link"
+wait_file_grep "$T20/ran.log" "ver=1602 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL nonce= args=monoid://deep-link" 30 0.05
+grep -Fq '"phase":"staged"' "$T20/state/state.json"
+grep -Fq '"pendingBuild":1604' "$T20/state/state.json"
+grep -Fq '"badBuilds":[1603]' "$T20/state/state.json"
+# Once no longer busy, next launch activates and commits 1604 from releases/current/app
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 4000
+grep -Fq '"phase":"committed"' "$T20/state/state.json"
+grep -Fq '"currentBuild":1604' "$T20/state/state.json"
+grep -Fq "ver=1604 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL" "$T20/ran.log"
+
+# 4b. Active Trial with --run-dir current: concurrent second launch forwards via releases/current without disturbing trial nonce
+mkdir -p "$T20/root/releases/1605"
+cat > "$T20/root/releases/1605/app" <<EOF
+#!/bin/sh
+echo "ver=1605 path=\$0 cwd=\$(pwd -P) nonce=\$STILLFAIL_UPDATER_NONCE args=\$*" >> "$T20/ran.log"
+if [ -n "\$STILLFAIL_UPDATER_NONCE" ]; then
+  sleep 0.6
+  "$BIN" commit-health --state-dir "$T20/state" --build 1605
+  sleep 0.2
+fi
+EOF
+chmod +x "$T20/root/releases/1605/app"
+printf 'hbc-1605\n' > "$T20/root/releases/1605/core.hbc"
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1605 --exe app
+: > "$T20/ran.log"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 5000 &
+TRIAL_BG=$!
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+  grep -Fq '"phase":"trial"' "$T20/state/state.json" 2>/dev/null && break
+  sleep 0.05
+done
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current -- "monoid://during-trial"
+wait "$TRIAL_BG"
+grep -Fq '"phase":"committed"' "$T20/state/state.json"
+grep -Fq '"currentBuild":1605' "$T20/state/state.json"
+wait_file_grep "$T20/ran.log" "ver=1605 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL nonce= args=monoid://during-trial" 30 0.05
+
+# 5. Integrity recovery & same-build EQUAL-LENGTH repair invalidation
+rm -f "$T20/root/releases/current/core.hbc"
+: > "$T20/ran.log"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current
+wait_file_grep "$T20/ran.log" "ver=1605 path=$T20/root/releases/current/app" 30 0.05
+[ -f "$T20/root/releases/current/core.hbc" ]
+
+mkdir -p "$T20/repair-1605"
+cp "$T20/root/releases/1605/app" "$T20/repair-1605/app"
+# Exact same byte length (9 bytes) as 'hbc-1605\n' with unchanged exe SHA-256!
+printf 'FIX-1605\n' > "$T20/repair-1605/core.hbc"
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1605 --exe app --promote-from "$T20/repair-1605"
+[ ! -f "$T20/root/releases/current/.updater-slot-verified" ]
+: > "$T20/ran.log"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current
+wait_file_grep "$T20/ran.log" "ver=1605 path=$T20/root/releases/current/app" 30 0.05
+grep -Fq 'FIX-1605' "$T20/root/releases/current/core.hbc"
+
+# 6. Corrupt state.json with FRESH releases/current boots from releases/current read-only
+cp "$T20/state/state.json" "$T20/state/state.json.bak"
+printf '{corrupt\n' > "$T20/state/state.json"
+: > "$T20/ran.log"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current
+wait_file_grep "$T20/ran.log" "ver=1605 path=$T20/root/releases/current/app cwd=$T20_ROOT_REAL" 30 0.05
+mv "$T20/state/state.json.bak" "$T20/state/state.json"
+
+# 7. Fallbacks: legacy-flat rollback invalidates quarantined build's current marker + subdirectory slot runs in place
+printf 'source=legacy-flat\n' >> "$T20/root/releases/1605/.updater-slot-verified"
+make_slot_app "$T20/root/releases/1606" 1606 crash
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1606 --exe app
+: > "$T20/ran.log"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 2000
+wait_file_grep "$T20/ran.log" "ver=1605 path=$T20/root/releases/1605/app cwd=$T20_ROOT_REAL" 30 0.05
+grep -Fq '"currentBuild":1605' "$T20/state/state.json"
+grep -Fq '"badBuilds":[1603,1606]' "$T20/state/state.json"
+[ ! -f "$T20/root/releases/current/.updater-slot-verified" ]
+
+mkdir -p "$T20/root/releases/1607/resources"
+make_slot_app "$T20/root/releases/1607" 1607 commit
+printf 'asar\n' > "$T20/root/releases/1607/resources/app.asar"
+"$BIN" stage-slot --root "$T20/root" --state-dir "$T20/state" --build 1607 --exe app
+: > "$T20/ran.log"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current --health-timeout-ms 4000
+grep -Fq '"currentBuild":1607' "$T20/state/state.json"
+grep -Fq "ver=1607 path=$T20/root/releases/1607/app cwd=$T20_ROOT_REAL" "$T20/ran.log"
+
+# Corrupt state.json with stale/missing current -> read-only boot from LKG slot (1607)
+printf '{corrupt\n' > "$T20/state/state.json"
+: > "$T20/ran.log"
+"$BIN" launch-slot --root "$T20/root" --state-dir "$T20/state" --exe app --run-dir current
+wait_file_grep "$T20/ran.log" "ver=1607 path=$T20/root/releases/1607/app cwd=$T20_ROOT_REAL" 30 0.05
+echo "E2E 4s PASS: launch-slot --run-dir current fixed path, cwd=root, idempotency, active-trial forward, rollback marker invalidation, live-instance deferral, equal-length repair, and fallbacks verified"
+
+# 4t. Manual installer `--clear-quarantine` unblocks a previously quarantined build while keeping other badBuilds and downgrade guard
+T21="$work/e2e-clear-quarantine"
+mkdir -p "$T21/root/releases/1700" "$T21/root/releases/1702" "$T21/root/releases/1699" "$T21/state"
+for b in 1699 1700 1702; do
+  printf '#!/bin/sh\nexit 0\n' > "$T21/root/releases/$b/app"
+  chmod +x "$T21/root/releases/$b/app"
+done
+printf '{"schemaVersion":1,"phase":"idle","currentBuild":1700,"previousBuild":0,"pendingBuild":0,"trialBuild":0,"trialNonce":"","trialPid":0,"trialAttempts":0,"maxTrialAttempts":2,"stagedPath":"","stagedSha256":"","backupPath":"","targetPath":"","badBuilds":[1701,1702],"lastError":"trial failed","updatedAt":1}\n' \
+  > "$T21/state/state.json"
+if "$BIN" stage-slot --root "$T21/root" --state-dir "$T21/state" --build 1702 --exe app 2>/dev/null; then
+  echo "FAIL: stage-slot without --clear-quarantine must refuse quarantined build 1702" >&2
+  exit 1
+fi
+if "$BIN" stage-slot --root "$T21/root" --state-dir "$T21/state" --build 1699 --exe app --clear-quarantine 2>/dev/null; then
+  echo "FAIL: stage-slot --clear-quarantine must still refuse downgrade 1699 < 1700" >&2
+  exit 1
+fi
+"$BIN" stage-slot --root "$T21/root" --state-dir "$T21/state" --build 1702 --exe app --clear-quarantine
+grep -Fq '"phase":"staged"' "$T21/state/state.json"
+grep -Fq '"pendingBuild":1702' "$T21/state/state.json"
+grep -Fq '"badBuilds":[1701]' "$T21/state/state.json"
+grep -q 'stage-slot: cleared quarantine for build=1702' "$T21/state/updater.log"
+echo "E2E 4t PASS: stage-slot --clear-quarantine unblocks target build, preserves other badBuilds and downgrade guard"
 
 echo "ALL pion/updater TESTS PASSED"

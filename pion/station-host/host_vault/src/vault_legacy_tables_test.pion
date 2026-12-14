@@ -1,0 +1,210 @@
+import "base_codec"
+import "form"
+import "host_runtime"
+import "lock"
+import "sql_db"
+import "station_vault"
+
+// These checks must also run in release builds.
+fn migration_check(ok : Bool) -> Unit {
+  if !ok { panic("vault migration check failed") }
+}
+
+fn migration_exec(db : sql_db::Db, sql : String) -> Unit {
+  match db.exec(sql) {
+    Ok(_) => ()
+    Err(e) => panic(e.message)
+  }
+}
+
+fn migration_db(path : String = ":memory:") -> sql_db::Db {
+  let db = match sql_db::Db::create(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  migration_exec(db,
+    "CREATE TABLE vaults(ws TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(ws,id));" +
+    "INSERT INTO vaults VALUES ('w','v',1,'{}');" +
+    "CREATE TABLE vault_boxes(ws TEXT, device TEXT, body TEXT, PRIMARY KEY(ws, device));" +
+    "CREATE TABLE vault_asks(ws TEXT, vault TEXT, device TEXT, box TEXT, at INTEGER, body TEXT, PRIMARY KEY(ws, vault, device)) WITHOUT ROWID;" +
+    "CREATE INDEX vault_asks_vault_at ON vault_asks(ws, vault, at DESC, device);",
+  )
+  db
+}
+
+fn migration_store(db : sql_db::Db, drop : Bool) -> station_vault::VaultStore {
+  match station_vault::VaultStore::new(db, drop_legacy=drop) { Ok(s) => s; Err(e) => panic(e) }
+}
+
+fn check_legacy_schema(db : sql_db::Db, present : Bool) -> Unit {
+  migration_check(db.has_schema("table", "vault_boxes").unwrap_or(!present) == present)
+  migration_check(db.has_schema("table", "vault_asks").unwrap_or(!present) == present)
+  migration_check(db.has_schema("index", "vault_asks_vault_at").unwrap_or(!present) == present)
+  migration_check(db.has_schema("trigger", "vault_deleted_asks_insert").unwrap_or(!present) == present)
+  migration_check(db.has_schema("trigger", "vault_deleted_asks_update").unwrap_or(!present) == present)
+}
+
+fn check_copied(store : station_vault::VaultStore, device : String, signer : Option[String], body : String) -> Unit {
+  match store.box_snapshot("w", device, signer=signer) {
+    Ok(Some(s)) => migration_check(s.body == body)
+    _ => panic("missing box")
+  }
+  match store.ask_snapshot("w", "v", device, signer=signer) {
+    Ok(Some(s)) => migration_check(s.body == body)
+    _ => panic("missing ask")
+  }
+}
+
+fn check_empty(db : sql_db::Db, sql : String) -> Unit {
+  match db.first(sql, []) {
+    Ok(None) => ()
+    _ => panic(sql)
+  }
+}
+
+test "vault migration: legacy vault preserves signed bytes, skips corrupt rows and reopens without a writer" {
+  let db = migration_db()
+  let body = "{ \"sig\": {\"key\":\"a\"}, \"at\": 3 }"
+  migration_exec(db,
+    "INSERT INTO vault_boxes VALUES ('w','d','" + body + "'),('w','bad','{broken'),('w','unsigned','{}');" +
+    "INSERT INTO vault_asks SELECT ws,'v',device,'old',3,body FROM vault_boxes;",
+  )
+  let store = migration_store(db, true)
+  check_copied(store, "d", Some("a"), body)
+  check_copied(store, "unsigned", Some(""), "{}")
+  check_empty(db, "SELECT 1 FROM vault_box_signers WHERE device='bad'")
+  check_empty(db, "SELECT 1 FROM vault_ask_signers WHERE device='bad'")
+  check_legacy_schema(db, false)
+  migration_exec(db, "PRAGMA query_only = ON")
+  let _ = migration_store(db, true)
+  migration_check(station_vault::retire_legacy_vault_tables(db).is_ok())
+  db.close()
+}
+
+test "vault migration: vault handover keeps other signers, copies late writes and retires both old triggers" {
+  let (dir, path) = p3_wal_dir("vault_migration")
+  let old = migration_db(path=path)
+  migration_exec(old, "PRAGMA journal_mode=WAL")
+  let db = match sql_db::Db::attach(path) { Ok(d) => d; Err(e) => panic(e.message) }
+  migration_exec(db, station_vault::VAULT_STORE_SCHEMA)
+  let fresh = "{\"sig\":{\"key\":\"a\"},\"at\":2}"
+  let other = "{\"sig\":{\"key\":\"b\"},\"at\":2}"
+  migration_exec(db,
+    "CREATE TRIGGER vault_deleted_asks_insert AFTER INSERT ON vaults WHEN json_extract(NEW.body,'$.deleted') BEGIN DELETE FROM vault_asks WHERE ws=NEW.ws AND vault=NEW.id; END;" +
+    "CREATE TRIGGER vault_deleted_asks_update AFTER UPDATE OF body ON vaults WHEN json_extract(NEW.body,'$.deleted') BEGIN DELETE FROM vault_asks WHERE ws=NEW.ws AND vault=NEW.id; END;" +
+    "INSERT INTO vault_boxes SELECT 'w',value,json_object('at',value,'sig',json_object('key','a'),'box','old') FROM json_each('[1,2,3]');" +
+    "INSERT INTO vault_asks SELECT ws,'v',device,'old',device,body FROM vault_boxes;" +
+    "INSERT INTO vault_box_signers SELECT ws,device,'a','" + fresh + "' FROM vault_boxes;" +
+    "INSERT INTO vault_box_signers SELECT ws,device,'b','" + other + "' FROM vault_boxes;" +
+    "INSERT INTO vault_ask_signers SELECT ws,'v',device,signer,'new',2,body FROM vault_box_signers;",
+  )
+  let store = migration_store(db, false)
+  check_legacy_schema(db, true)
+  let newest = "{\"at\":3,\"sig\":{\"key\":\"a\"},\"box\":\"old\"}"
+  check_copied(store, "3", Some("a"), newest)
+  migration_exec(old,
+    "INSERT INTO vault_boxes VALUES ('w','late','" + fresh + "');" +
+    "INSERT INTO vault_asks SELECT ws,'v',device,'old',2,body FROM vault_boxes WHERE device='late';",
+  )
+  migration_check(db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    station_vault::retire_legacy_vault_tables(t)?
+    migration_check(!t.autocommit())
+    Ok(())
+  }).is_ok())
+  check_legacy_schema(db, false)
+  check_copied(store, "late", Some("a"), fresh)
+  check_copied(store, "1", None, fresh)
+  check_copied(store, "2", None, "{\"at\":2,\"sig\":{\"key\":\"a\"},\"box\":\"old\"}")
+  check_copied(store, "3", None, newest)
+  for device in ["1", "2", "3"] {
+    check_copied(store, device, Some("b"), other)
+  }
+  check_empty(db, "SELECT 1 FROM vault_ask_signers WHERE signer='a' AND device IN ('2','3') AND (box!='old' OR at!=CAST(device AS INTEGER))")
+  migration_exec(db,
+    "INSERT INTO vault_ask_signers VALUES ('w','u','d','a','b',1,'{}');" +
+    "INSERT INTO vaults VALUES ('w','u',1,'{\"deleted\":true}');" +
+    "UPDATE vaults SET body='{\"deleted\":true}' WHERE id='v';",
+  )
+  check_empty(db, "SELECT 1 FROM vault_ask_signers")
+  migration_exec(db, "PRAGMA query_only = ON")
+  migration_check(station_vault::retire_legacy_vault_tables(db).is_ok())
+  db.close()
+  old.close()
+  p3_wal_cleanup(dir, path)
+}
+
+test "vault migration: failed ask copy rolls back the box copy and keeps both legacy tables" {
+  let db = migration_db()
+  migration_exec(db, station_vault::VAULT_STORE_SCHEMA)
+  migration_exec(db,
+    "CREATE TRIGGER reject_migration BEFORE INSERT ON vault_ask_signers BEGIN SELECT RAISE(ABORT, 'reject migration'); END;" +
+    "INSERT INTO vault_boxes VALUES ('w','d','{}'); INSERT INTO vault_asks VALUES ('w','v','d','old',1,'{}');",
+  )
+  migration_check(station_vault::retire_legacy_vault_tables(db).is_err())
+  migration_check(db.autocommit())
+  migration_check(db.has_schema("table", "vault_boxes").unwrap_or(false))
+  migration_check(db.has_schema("table", "vault_asks").unwrap_or(false))
+  check_empty(db, "SELECT 1 FROM vault_box_signers")
+  db.close()
+}
+
+test "vault migration: copy and retirement skip asks for deleted and forgotten vaults" {
+  let db = migration_db()
+  migration_exec(db,
+    "INSERT INTO vaults VALUES ('w','deleted',1,'{\"deleted\":true}'),('other','missing',1,'{}');" +
+    "INSERT INTO vault_asks VALUES ('w','deleted','d','b',1,'{}'),('w','missing','d','b',1,'{}'),('w','v','d','b',1,'{}');",
+  )
+  let store = migration_store(db, false)
+  check_empty(db, "SELECT 1 FROM vault_ask_signers WHERE vault!='v'")
+  migration_check(f6_ok(store.ask_snapshot("w", "v", "d"), "live ask").is_some())
+  migration_check(store.forget_vault("w", "v").is_ok())
+  check_empty(db, "SELECT 1 WHERE (SELECT count(*) FROM vault_asks)!=3")
+  migration_check(station_vault::retire_legacy_vault_tables(db).is_ok())
+  check_empty(db, "SELECT 1 FROM vault_ask_signers")
+  db.close()
+}
+
+test "vault migration: reads retry a busy copy and only a write retries a busy retirement" {
+  let (dir, path) = p3_wal_dir("vault_busy")
+  let old = migration_db(path=path)
+  migration_exec(old, "PRAGMA journal_mode=WAL")
+  migration_exec(old, station_vault::VAULT_STORE_SCHEMA)
+  let db = f6_ok(sql_db::Db::attach(path, wait_ms=5000), "attach")
+  let actor = f6_actor(path, previous_gone=false)
+  let door = VaultDoor::{ actor, data: dir, stop: host_runtime::CancelToken::new(), station: "s" }
+  let seed = test_seed32(105)
+  let (st, _, dev, _) = test_make_signed_genesis("w", "alice", "a@example.test", p_rep("11", 32), seed)
+  let member = Member::{ sub: "alice", email: "a@example.test", workspace: "w", role: "owner", device: dev, lock_base: None, lock_proof: None }
+  let cert = form::json_stringify(p_make_box_cert("w", dev, p_box_pub(5), 1200.0, seed))
+  let request = fn(method : String, want : Int) -> String {
+    let (status, body) = door.route_with(db, member, method, "/boxes", [], cert, 1700000000000L, "w", fn() -> Bool { false }, fn(_ws : String) -> Option[lock::LockState] { Some(st) })
+    if status != want { panic(method + " /boxes: " + status.to_string() + " " + body) }
+    migration_check(db.autocommit())
+    match db.first("PRAGMA busy_timeout", []) {
+      Ok(Some(row)) => migration_check(match sql_db::row_val(row, "timeout") { base_codec::Json::Num(n, _) => n == 5000.0; _ => false })
+      _ => panic("missing busy_timeout")
+    }
+    body
+  }
+  migration_check(old.tx(fn(tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    tx.exec("INSERT INTO vault_boxes VALUES ('w','" + dev + "','" + cert + "')")?
+    let _ = request("GET", 200)
+    migration_check(actor.handover.legacy_copied.load() == 0)
+    Ok(())
+  }).is_ok())
+  migration_check(request("GET", 200).contains(dev))
+  migration_check(actor.handover.legacy_copied.load() == 1)
+  migration_check(old.tx(fn(_tx : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    migration_check(actor.handover.try_legacy_copy(db, true).is_err())
+    actor.mark_previous_gone()
+    migration_check(request("GET", 200).contains(dev))
+    let _ = request("PUT", 503)
+    migration_check(actor.handover.legacy_retired.load() == 0)
+    Ok(())
+  }).is_ok())
+  let _ = request("GET", 200)
+  migration_check(db.has_schema("table", "vault_boxes").unwrap_or(false))
+  let _ = request("PUT", 200)
+  migration_check(actor.handover.legacy_retired.load() == 1)
+  check_legacy_schema(db, false)
+  db.close()
+  old.close()
+  p3_wal_cleanup(dir, path)
+}

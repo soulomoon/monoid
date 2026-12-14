@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { wall } from "../src/ops/fibers.ts";
+import { log } from "../src/ops/log.ts";
 import { Store } from "../src/store/store.ts";
 import { DeviceBuilds, deviceBuildsOf } from "../src/mesh/device-builds.ts";
 import { inLock, lockPartRoute, lockRoute, movedFloor, movedTooOld, sawBuild } from "../src/mesh/serve.ts";
@@ -122,4 +123,39 @@ test("a counted build under MOVED_FROM_BUILD at a workspace whose chain moved: t
   assert.equal(movedTooOld(moved, viewerOf("bob", w.bob.app, "admin", WS2) as never, MOVED_FROM_BUILD - 1), false, "another workspace of the station's");
   // the floor the reader is told of a connection in each (mesh/served.ts): the same rule
   assert.deepEqual([movedFloor(moved, w.ws), movedFloor(not, w.ws), movedFloor(moved, WS2)], [MOVED_FROM_BUILD, null, null], "the floor told: moved, not moved, another workspace");
+});
+
+// A write refused in a request's event (the database locked by another writer past its busy timeout) is said and gone
+// without: thrown, it ended the station (an uncaught exception out of the member door's callback). Memory goes back to
+// what is kept, so the device's next request writes it again.
+test("a build write refused as the database is locked: nothing thrown, said as a warning, written as the device is next seen", () => {
+  now = 1_800_000_000;
+  const w = world();
+  const c = station(w, 0, false);
+  const dir = mkdtempSync(join(tmpdir(), "device-builds-busy-"));
+  const k = kept(join(dir, "stillfail.db"));
+  let locked = 1;
+  deviceBuildsOf(c, {
+    ...k.kept,
+    putDeviceBuild: (id, build, at) => {
+      if (locked-- > 0) throw Object.assign(new Error("database is locked"), { code: "ERR_SQLITE_ERROR", errcode: 5, errstr: "database is locked" });
+      k.kept.putDeviceBuild(id, build, at);
+    },
+  });
+  const warned: [string, string][] = [];
+  const warn = mock.method(log, "warn", (at: string, message: string) => void warned.push([at, message]));
+  try {
+    const bob = letIn(c, viewerOf("bob", w.bob.app, "admin", w.ws));
+    assert.doesNotThrow(() => sawBuild(c, bob, said("0.1.9007")), "a locked database does not throw out of the request");
+    assert.equal(k.writes.length, 0, "nothing written");
+    assert.deepEqual(warned, [["mesh", "a device's build was not kept; written again as it is next seen"]], "said once");
+    assert.deepEqual(new DeviceBuilds(k.kept, now).of([w.bob.app.base.hex]).devices, {}, "nothing on disk");
+    now += 60;
+    assert.equal(sawBuild(c, bob, said("0.1.9007")), 9007);
+    assert.deepEqual(k.writes, [[w.bob.app.base.hex, 9007, now]], "the same build the same day: written now, as memory went back");
+    assert.deepEqual(new DeviceBuilds(k.kept, now).of([w.bob.app.base.hex]).devices, { [w.bob.app.base.hex]: { build: 9007, at: now } }, "kept on disk");
+  } finally {
+    warn.mock.restore();
+    k.store.close();
+  }
 });

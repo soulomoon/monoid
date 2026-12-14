@@ -1,0 +1,162 @@
+import "base_codec"
+import "station_sys"
+
+// Exercise the same transfer ordering and progress seen by station/test/drive-transfers.test.ts.
+// Run every check and its setup even when release builds omit debug assertions.
+fn transfer_expect(ok : Bool, message : String) -> Unit {
+  if !ok { panic(message) }
+}
+
+fn transfer_temp(tag : String) -> String {
+  let dir = make_temp_dir(tag)
+  transfer_expect(hc_mkdir_p(dir.as_cstr()) == 0, "create transfer directory")
+  dir
+}
+
+fn queue_spec(by : String) -> TransferSpec {
+  TransferSpec::{ by: by, workspace: "ws", home: true, anywhere: true, move_files: false, from_station: None, from_station_name: None, from_grant: None, from_root: "/r", from_path: "", from_names: ["f"], to_root: "/r", to_path: "d", conflicts: [] }
+}
+
+test "transfer index: queue follows the oldest live ask through ties, cancellations, progress and immediate retry" {
+  let dir = transfer_temp("drv-queue")
+  let ts = DriveTransfers::open(dir, 1L)
+  let asks : Array[DriveTransfer] = []
+  for i in 0..<48 {
+    let by = if i % 3 == 0 { "b" } else { "a" }
+    let time = if i < 20 { 7L } else { (i * 13 % 11).to_int64() }
+    let t = match ts.start(queue_spec(by), time) { Ok(t) => t; Err(e) => panic(e.message) }
+    asks.push(t)
+  }
+  for i in 0..<asks.length() {
+    if i % 4 == 1 {
+      let t = asks[i]
+      transfer_expect(ts.cancel("other", t.id, 10L).is_err(), "only the owner can cancel")
+      transfer_expect(ts.cancel(t.by, t.id, 11L).is_ok() && ts.cancel(t.by, t.id, 12L).is_ok(), "cancel twice")
+      t.state = "cancelled"
+    }
+  }
+  transfer_expect(ts.take_told().length() == 60, "one change per ask and cancellation")
+  transfer_expect(ts.list("other").length() == 0, "unrelated member")
+  for by in ["a", "b"] {
+    let got = ts.list(by)
+    let mut i = 0
+    for tick in 0..<11 {
+      for t in asks {
+        if t.by == by && t.created_at == (10 - tick).to_int64() {
+          transfer_expect(got[i].id == t.id && got[i].state == t.state, "newest first, stable ties")
+          i = i + 1
+        }
+      }
+    }
+    transfer_expect(i == got.length(), "each member sees just their transfers")
+  }
+  let mut retried = false
+  while true {
+    let mut best : Option[DriveTransfer] = None
+    for t in asks {
+      if t.state == "queued" {
+        match best { Some(b) if b.created_at <= t.created_at => (); _ => best = Some(t) }
+      }
+    }
+    let expected = match best { Some(t) => t; None => break }
+    let run = match ts.next() { Some(t) => t; None => panic("missing transfer") }
+    transfer_expect(run.id == expected.id && ts.next().is_none(), "oldest first, single worker")
+    if !retried {
+      run.state = "copying"
+      run.copied = 17L
+      transfer_expect(ts.keep(run, false), "progress")
+      run.state = "failed"
+      transfer_expect(ts.keep(run, false), "failure")
+      transfer_expect(ts.retry("other", run.id).is_err(), "only the owner can retry")
+      transfer_expect(ts.retry(run.by, run.id).is_ok() && ts.retry(run.by, run.id).is_ok(), "immediate retry")
+      transfer_expect(ts.next().is_none(), "wait for the previous run to leave")
+      retried = true
+    } else {
+      transfer_expect(run.copied == expected.copied, "progress on retry")
+      run.state = "done"
+      transfer_expect(ts.keep(run, false), "done")
+      expected.state = "done"
+    }
+    expected.copied = run.copied
+    ts.finished(run.id)
+  }
+  transfer_expect(ts.next().is_none(), "drained")
+  let _ = remove_path_tree_strict(dir, [])
+}
+
+test "transfer index: recovery takes the last valid value at the first id position and ignores expired and damaged files" {
+  let dir = transfer_temp("drv-restore")
+  for i in 0..<5 { transfer_expect(write_atomic_bytes(dir + "/" + i.to_string() + ".json", "x".to_bytes()), "seed") }
+  let names = read_dir_names(dir).unwrap_or([])
+  let rows = [
+    "{\"id\":\"one\",\"by\":\"old\",\"state\":\"done\"}",
+    "{\"id\":\"two\",\"by\":\"a\",\"createdAt\":2}",
+    "{\"id\":\"one\",\"by\":\"a\",\"createdAt\":2,\"state\":\"walking\"}",
+    "{\"id\":\"expired\",\"by\":\"a\",\"endedAt\":1}",
+    "{",
+  ]
+  for i in 0..<rows.length() { transfer_expect(station_sys::write_file_mode(dir + "/" + names[i], rows[i].to_bytes()), "write transfer") }
+  let ts = DriveTransfers::open(dir, TRANSFER_KEPT_MS + 2L)
+  let listed = ts.list("a")
+  transfer_expect(listed.length() == 2 && listed[0].id == "one" && listed[1].id == "two", "first id position")
+  transfer_expect(ts.list("old").length() == 0 && ts.get("expired").is_none(), "no stale record")
+  let first = match ts.next() { Some(t) => t; None => panic("missing restored transfer") }
+  transfer_expect(first.id == "one" && first.state == "walking", "last value")
+  ts.finished(first.id)
+  ts.close()
+  transfer_expect(ts.next().is_none(), "closed")
+  let _ = remove_path_tree_strict(dir, [])
+}
+
+test "transfer index: cancelling an immediate retry before the failed worker exits is final" {
+  let dir = transfer_temp("drv-stop-retry")
+  let ts = DriveTransfers::open(dir, 1L)
+  let ask = match ts.start(queue_spec("a"), 2L) { Ok(t) => t; Err(e) => panic(e.message) }
+  let run = match ts.next() { Some(t) => t; None => panic("worker did not claim") }
+  run.state = "failed"
+  transfer_expect(ts.keep(run, false), "save failure")
+  transfer_expect(ts.retry("a", ask.id).is_ok(), "retry before finished")
+  transfer_expect(ts.cancel("a", ask.id, 3L).is_ok(), "cancel before finished")
+  run.state = "copying"
+  transfer_expect(!ts.keep(run, false), "ignore stale progress")
+  ts.finished(run.id)
+  transfer_expect(ts.next().is_none() && ts.take_told().length() == 4, "no revival or extra notification")
+  let again = DriveTransfers::open(dir, 4L)
+  transfer_expect(again.next().is_none() && again.list("a")[0].state == "cancelled", "still cancelled after restart")
+  let _ = remove_path_tree_strict(dir, [])
+}
+
+test "transfer index: progress counts files through size changes, retry and restart without changing the record" {
+  let dir = transfer_temp("drv-count")
+  let ts = DriveTransfers::open(dir, 1L)
+  let ask = match ts.start(queue_spec("a"), 2L) { Ok(t) => t; Err(e) => panic(e.message) }
+  transfer_expect(ask.files == 0 && ask.items.length() == 0, "empty")
+  let run = match ts.next() { Some(t) => t; None => panic("missing transfer") }
+  run.walked([
+    TransferItem::{ path: "f", dir: true, size: 0L },
+    TransferItem::{ path: "f/a", dir: false, size: 4L },
+    TransferItem::{ path: "f/b", dir: false, size: 0L },
+  ])
+  transfer_expect(run.files == 2 && run.total == 4L, "walked two files")
+  run.state = "copying"
+  run.done = 1
+  run.items[1].size = 7L
+  run.total = 7L
+  transfer_expect(ts.keep(run, false), "size change")
+  let shown = base_codec::json_stringify(transfer_shown(run))
+  transfer_expect(shown.contains("\"count\":3,\"files\":2,\"current\":\"f/a\""), "progress")
+  let told = ts.take_told()
+  transfer_expect(told.length() == 2 && told[1].1 == shown, "progress notification")
+  let record = read_text_file(dir + "/" + run.id + ".json")
+  transfer_expect(!record.contains("\"files\":") && record == transfer_record(run), "no derived fields on disk")
+  run.state = "failed"
+  transfer_expect(ts.keep(run, false), "save failure")
+  ts.finished(run.id)
+  let again = DriveTransfers::open(dir, 3L)
+  let got = match again.get(run.id) { Some(t) => t; None => panic("not restored") }
+  transfer_expect(got.files == 2 && again.list("a")[0].files == 2, "restored file count")
+  let retry = match again.retry("a", run.id) { Ok(t) => t; Err(e) => panic(e.message) }
+  transfer_expect(base_codec::json_stringify(transfer_shown(retry)) == shown, "same view on retry")
+  transfer_expect(transfer_record(retry) == record, "same record on retry")
+  let _ = remove_path_tree_strict(dir, [])
+}

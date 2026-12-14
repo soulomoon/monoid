@@ -65,16 +65,26 @@ export function jobTools(jobs: Jobs, workspace: (session: string) => string | nu
     },
     {
       name: "job_list",
-      description: "This session's background jobs, newest first: their state (running, exited, stopped, failed), exit code, port and link.",
-      inputSchema: { type: "object", properties: {}, additionalProperties: false },
-      run: async (key) => {
-        const list = jobs.store.listJobs(key).map((j) => jobs.view(j));
+      description: "This session's jobs, newest first.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          limit: { type: "integer", minimum: 1, maximum: 500 },
+          offset: { type: "integer", minimum: 0 },
+        },
+        additionalProperties: false,
+      },
+      run: async (key, args) => {
+        const rawLimit = asU64(args.limit);
+        const limit = rawLimit === null ? 100 : Math.min(Math.max(rawLimit, 1), 500);
+        const offset = asU64(args.offset) ?? 0;
+        const list = jobs.store.listJobs(key, limit, offset).map((j) => jobs.view(j));
         return list.length === 0 ? "No jobs." : pretty(list);
       },
     },
     {
       name: "job_log",
-      description: "The last lines of a background job's output.",
+      description: "Last lines of a job's output.",
       inputSchema: {
         type: "object",
         properties: { id: { type: "string" }, lines: { type: "integer", minimum: 1, maximum: 1000, description: "Default 50." } },

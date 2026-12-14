@@ -680,7 +680,7 @@ test("multi-key same-id offline revocation queues all sibling removals persisten
     // atomically via Cloud CAS (zero pending), and when stations return online they converge cleanly!
     cluster.setOnline(false);
     const res = await a.runner.run(a.lock.removeDevice(ALICE, k1, "remove B"));
-    assert.equal(res?.pending, undefined, "cloud-coordinated removeDevice commits immediately without pending");
+    assert.equal(res, null, "cloud-coordinated removeDevice commits immediately without pending");
     assert.equal(a.lock.pending(ALICE).length, 0, "no offline pending queue created");
     assert.equal(a.lock.chain(ALICE)!.devices.has(k1), false, "k1 removed immediately upon cloud CAS commit");
     assert.equal(a.lock.chain(ALICE)!.devices.has(k2), false, "sibling k2 also removed immediately in the same batch");
@@ -1976,7 +1976,6 @@ test("R5 state-machine fault injection: WAL persist-before-publish, mid-beforeSi
   };
 
   let failWalWrites = false;
-  let failPendingWrites = false;
   const walKey = `personal-tofu-wal-${hex(new TextEncoder().encode("s1"))}`;
   const pendingKey = `personal-lock-pending-${hex(new TextEncoder().encode("s1"))}`;
 
@@ -2003,9 +2002,6 @@ test("R5 state-machine fault injection: WAL persist-before-publish, mid-beforeSi
         x.host.storageSet = (k: string, v: Uint8Array) => {
           if (failWalWrites && k === walKey) {
             return Effect.fail(new Error("simulated disk full on WAL"));
-          }
-          if (failPendingWrites && k === pendingKey) {
-            return Effect.fail(new Error("simulated disk full on pending"));
           }
           return origSet(k, v);
         };
@@ -2188,18 +2184,16 @@ test("R5 state-machine fault injection: WAL persist-before-publish, mid-beforeSi
       // Stations go offline while Cloud stays online -> removeDevice commits BOTH sibling removals atomically to Cloud CAS!
       stationsOffline = true;
       const res = await sOff.core.inner.runner.run(pOff.removeDevice("s1", k1.id, "rm-ok"));
-      assert.equal(res?.pending, undefined, "cloud-coordinated batch remove commits immediately without pending");
+      assert.equal(res, null, "cloud-coordinated batch remove commits immediately without pending");
       assert.equal(sOff.host.storage.has(pendingKey), false, "no pending file written");
       assert.equal(pOff.pending("s1").length, 0, "no pending rows");
       assert.equal([...(pOff.chain("s1")?.devices.values() ?? [])].filter((d) => d.id === multiBase).length, 0, "BOTH sibling keys atomically removed on chain");
     } finally {
       stationsOffline = false;
-      failPendingWrites = false;
       sOff.core.close();
     }
   } finally {
     failWalWrites = false;
-    failPendingWrites = false;
     stationsOffline = false;
     sA.core.close();
     sB.core.close();

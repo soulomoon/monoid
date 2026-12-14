@@ -1,0 +1,271 @@
+// The speech-to-text sessions members run on this station (`stt_driver.pion`): one table for the process, bounded
+// (`STT_MOST` at once, `STT_PER_MEMBER` a member), each session its member's alone. A member's ask is taken here in
+// memory and at once (the sessions actor answers nothing else of it, reads no disk and waits for nothing), and run by
+// one of the STT pool's fixed threads (host_sessions `plugin_stt_door.pion`), which answers the start once the
+// plugin began. A session another member names is none for them: refused as not found, never told apart.
+//
+// What sessions say (`SttEvent`) waits in `SttEvents` for the sessions actor to tell the member's own stream; it is
+// kept in memory alone, never in the event log, never on disk.
+
+import "host_mesh"
+import "plugin_proto" as proto
+import "plugin_registry" as reg
+
+/// A session waiting for a pool thread, or running on one.
+pub struct SttSlot {
+  pub id : String
+  pub ask : SttAsk
+  pub inbox : SttInbox
+  /// The member's start, answered by the pool thread once the plugin began (or could not).
+  pub reply : host_mesh::MemberAsk
+}
+
+/// What sessions said, waiting for the sessions actor.
+pub struct SttEvents {
+  items : Mutex[Array[SttEvent]]
+  pub wake : host_mesh::RosterLatch
+}
+
+let STT_EVENTS_MOST : Int = 4096
+
+pub fn SttEvents::new() -> SttEvents {
+  SttEvents::{ items: Mutex::new([]), wake: host_mesh::RosterLatch::new() }
+}
+
+/// Keeps `ev` for the actor; past `STT_EVENTS_MOST` waiting, a partial transcript is dropped (a later one of its
+/// segment says more), never a final one or an end.
+pub fn SttEvents::push(self : SttEvents, ev : SttEvent) -> Unit {
+  let q = self.items.lock()
+  let keep = q.length() < STT_EVENTS_MOST || ev.kind != "transcript" || ev.final_
+  if keep {
+    q.push(ev)
+  }
+  self.items.unlock()
+  if keep {
+    self.wake.notify()
+  }
+}
+
+pub fn SttEvents::drain(self : SttEvents) -> Array[SttEvent] {
+  let q = self.items.lock()
+  let out = q.copy()
+  q.clear()
+  self.items.unlock()
+  out
+}
+
+pub fn SttEvents::close(self : SttEvents) -> Unit {
+  self.wake.close()
+}
+
+pub struct SttHub {
+  // (every session by id, and those waiting for a pool thread in the order taken: `queue`'s lock is taken only while
+  // `state`'s is held, so the two are one lock to every reader and writer)
+  state : Mutex[Map[String, SttSlot]]
+  queue : Mutex[Array[String]]
+  // (where the queue is taken from, and whether the hub is closed: each read and written under `state`'s lock alone)
+  head : AtomicInt
+  closed : AtomicInt
+  ready : host_mesh::RosterLatch
+  pub events : SttEvents
+}
+
+pub fn SttHub::new() -> SttHub {
+  SttHub::{ state: Mutex::new(Map::new()), queue: Mutex::new([]), head: AtomicInt::new(0), closed: AtomicInt::new(0), ready: host_mesh::RosterLatch::new(), events: SttEvents::new() }
+}
+
+/// A refusal as the member is answered: its status, code and words.
+pub struct SttRefusal {
+  pub status : Int
+  pub code : String
+  pub message : String
+}
+
+fn stt_refusal(status : Int, code : String, message : String) -> SttRefusal {
+  SttRefusal::{ status, code, message }
+}
+
+/// Takes a member's ask to begin: its session id, the start answered later on `reply` by a pool thread. Taken, closed
+/// or refused under the one lock `close` takes too, so no ask is left unanswered between them.
+pub fn SttHub::begin(self : SttHub, ask : SttAsk, reply : host_mesh::MemberAsk, id~ : String = new_stt_session()) -> Result[String, SttRefusal] {
+  let slots = self.state.lock()
+  let mut theirs = 0
+  for k in slots.keys() {
+    match slots.get(k) {
+      Some(s) if s.ask.ws == ask.ws && s.ask.sub == ask.sub => theirs = theirs + 1
+      _ => ()
+    }
+  }
+  let out = if self.closed.load() != 0 {
+    Err(stt_refusal(503, "stopping", "the station is stopping; try again on another station"))
+  } else if slots.length() >= STT_MOST {
+    Err(stt_refusal(503, "busy", "this station is turning as much speech into text as it can; try again shortly"))
+  } else if theirs >= STT_PER_MEMBER {
+    Err(stt_refusal(429, "too_many", "you have " + STT_PER_MEMBER.to_string() + " speech-to-text sessions running here already: end one first"))
+  } else if slots.contains(id) {
+    Err(stt_refusal(409, "taken", "that session id is in use"))
+  } else {
+    slots.set(id, SttSlot::{ id, ask, inbox: SttInbox::new(), reply })
+    let q = self.queue.lock()
+    q.push(id)
+    self.queue.unlock()
+    Ok(id)
+  }
+  self.state.unlock()
+  if out is Ok(_) {
+    self.ready.notify()
+  }
+  out
+}
+
+// The slot `id` of member `sub` of `ws` (one of another member, or none: not found alike).
+fn SttHub::theirs(self : SttHub, ws : String, sub : String, id : String) -> Result[SttSlot, SttRefusal] {
+  let slots = self.state.lock()
+  let found = match slots.get(id) {
+    Some(s) if s.ask.ws == ws && s.ask.sub == sub => Ok(s)
+    _ => Err(stt_refusal(404, "not_found", "no such speech-to-text session: it ended, or was begun on another station"))
+  }
+  self.state.unlock()
+  found
+}
+
+/// A piece of the member's audio for session `id`.
+pub fn SttHub::audio(self : SttHub, ws : String, sub : String, id : String, seq : Int64, b64 : String, duration_ms : Int64) -> Result[Unit, SttRefusal] {
+  let s = self.theirs(ws, sub, id)?
+  if b64.length() > STT_PIECE_MOST {
+    return Err(stt_refusal(413, "too_large", "send audio in pieces of at most " + STT_PIECE_MOST.to_string() + " bytes of base64"))
+  }
+  if s.inbox.put(SttItem::Audio(seq, b64, duration_ms)) {
+    Ok(())
+  } else {
+    Err(stt_refusal(429, "behind", "the session is behind on its audio: send less at once"))
+  }
+}
+
+/// The member's end of session `id`: `commit` or `cancel`.
+pub fn SttHub::end(self : SttHub, ws : String, sub : String, id : String, reason : String, mime : String) -> Result[Unit, SttRefusal] {
+  let s = self.theirs(ws, sub, id)?
+  let _ = s.inbox.put(SttItem::End(reason, mime))
+  Ok(())
+}
+
+/// The next session for a pool thread to run, waiting until there is one; None once the hub is closed.
+pub fn SttHub::take(self : SttHub) -> Option[SttSlot] {
+  while true {
+    let slots = self.state.lock()
+    if self.closed.load() != 0 {
+      self.state.unlock()
+      return None
+    }
+    let q = self.queue.lock()
+    let mut got : Option[SttSlot] = None
+    while got.is_none() && self.head.load() < q.length() {
+      let k = q[self.head.load()]
+      self.head.store(self.head.load() + 1)
+      got = slots.get(k)
+    }
+    // (the queue let go of once all of it was taken: a FIFO by its head, never copied a take)
+    if self.head.load() >= q.length() {
+      q.clear()
+      self.head.store(0)
+    }
+    self.queue.unlock()
+    self.state.unlock()
+    match got {
+      Some(slot) => return Some(slot)
+      None => if !self.ready.wait() { return None }
+    }
+  }
+  None
+}
+
+/// Session `id` ran to its end: let go of.
+pub fn SttHub::done(self : SttHub, id : String) -> Unit {
+  let slots = self.state.lock()
+  let _ = slots.remove(id)
+  self.state.unlock()
+}
+
+/// Sessions under way or waiting.
+pub fn SttHub::count(self : SttHub) -> Int {
+  let slots = self.state.lock()
+  let n = slots.length()
+  self.state.unlock()
+  n
+}
+
+/// Stops the hub: nothing more begun, waiting sessions answered as the station stopping and let go of, every running
+/// session's driver woken to end, the pool's threads let go (one lock with `begin`: no ask slips between).
+pub fn SttHub::close(self : SttHub) -> Unit {
+  let slots = self.state.lock()
+  self.closed.store(1)
+  let q = self.queue.lock()
+  let waiting : Array[SttSlot] = []
+  for i in self.head.load()..<q.length() {
+    match slots.get(q[i]) {
+      Some(s) => waiting.push(s)
+      None => ()
+    }
+  }
+  for s in waiting {
+    let _ = slots.remove(s.id)
+  }
+  q.clear()
+  self.queue.unlock()
+  self.head.store(0)
+  let running : Array[SttSlot] = []
+  for k in slots.keys() {
+    match slots.get(k) {
+      Some(s) => running.push(s)
+      None => ()
+    }
+  }
+  self.state.unlock()
+  for s in waiting {
+    s.reply.answer(503, "application/json", "{\"error\":\"the station is stopping; try again on another station\",\"code\":\"stopping\"}")
+  }
+  for s in running {
+    s.inbox.nudge()
+  }
+  self.ready.close()
+}
+
+/// Plugin `id` of `ws` as a session runs it here: its effective manifest, its module's hash and the module, read and
+/// checked (`load_entry`). One with no speech-to-text provider granted, or of a `provider.stt` API this station does
+/// not speak (experiments off: `api_alpha_disabled`), is refused before its module is read.
+pub fn PluginTools::stt_module(self : PluginTools, ws : String, policy : reg::SafeModePolicy, id : String) -> Result[(proto::Manifest, String, Bytes), String] {
+  let rk = reckon(self.data, ws, policy, tally=Some(self.tally))?
+  let e = rk.usable(id)?
+  let m = match effective_of(e) {
+    Some(m) if m.contributes.provider == Some("stt") && m.contributes.stt is Some(_) => m
+    Some(_) => return Err("not_stt: " + id + " has no speech-to-text provider granted here")
+    None => return Err("invalid: " + id + "'s manifest cannot be read")
+  }
+  let api = api_refusal(m, "provider.stt")
+  if api != "" {
+    return Err("api: " + id + " cannot run here: " + api)
+  }
+  let (e2, wasm) = load_entry(self.data, rk, id)?
+  Ok((m, e2.wasm_sha256, wasm))
+}
+
+/// The speech-to-text providers members of `ws` may begin a session of here now (id, mode), from one reckoning, no
+/// module read.
+pub fn PluginTools::stt_providers(self : PluginTools, ws : String, policy : reg::SafeModePolicy) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  let rk = match reckon(self.data, ws, policy, tally=Some(self.tally)) {
+    Ok(rk) => rk
+    Err(_) => return out
+  }
+  for e in rk.registry.entries {
+    match effective_of(e) {
+      Some(m) if m.contributes.provider == Some("stt") && api_refusal(m, "provider.stt") == "" && rk.usable(e.id) is Ok(_) =>
+      match m.contributes.stt {
+        Some(st) => out.push((e.id, st.mode))
+        None => ()
+      }
+      _ => ()
+    }
+  }
+  out
+}

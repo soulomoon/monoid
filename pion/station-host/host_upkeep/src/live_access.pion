@@ -1,0 +1,223 @@
+// Capture deletion progress before export. Check it again before each fence commit.
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_replica"
+import "station_store"
+
+let live_stale : String = "The backup changed during export. Export it again."
+
+fn live_stamp(db : sql_db::Db, ws : String, target : station_replica::NormalizedS3Target, owner : String,
+  backup : () -> station_replica::NormalizedBackupConfig) -> Result[String,String] {
+  let ledger = live_stamp_ledger(db,ws,target,owner,backup)?
+  Ok(export_watermark(db,ws)?.to_string()+":"+ledger)
+}
+
+fn live_stamp_ledger(db : sql_db::Db, ws : String, target : station_replica::NormalizedS3Target, owner : String,
+  backup : () -> station_replica::NormalizedBackupConfig) -> Result[String,String] {
+  let access = catalog_access(db,target,ws,owner,owner,[],backup)?
+  Ok(match access.pin { Some(p) => p.ledger.unwrap_or(""); None => "" })
+}
+
+fn Copies::live_stamps(self : Copies, wait_ms : Int, refused : (String,String) -> Unit = fn(_,_) {}) -> Result[base_codec::Json,String] {
+  if self.backup.s3.length() == 0 { return Ok(base_codec::json_null()) }
+  let db = match sql_db::Db::attach(self.real+"/stillfail.db",wait_ms=wait_ms) { Ok(d) => d; Err(e) => return Err(e.message) }
+  let result = db.read_snapshot_err(fn(e) { e.message },fn() { self.live_stamps_in(db,refused) })
+  db.close()
+  result
+}
+
+fn Copies::live_stamps_in(self : Copies, db : sql_db::Db, refused : (String,String) -> Unit) -> Result[base_codec::Json,String] {
+  let rows : Array[(String,base_codec::Json)] = []
+  let errors : Array[(String,String)] = []
+  for ws in self.workspaces {
+    if self.backup.s3.length() == 0 { break }
+    let watermark = export_watermark(db,ws)?.to_string()
+    for target in self.backup.s3 {
+      let slot = ws+"\n"+target.id
+      let ledger = match live_stamp_ledger(db,ws,target,self.here,fn() { self.backup }) {
+        Ok(v) => v
+        Err(e) => { errors.push((slot,e)); continue }
+      }
+      let mark = catalog_sql(station_store::retire_old_gens_needed(db,ws,target.id))?
+      rows.push((slot,base_codec::json_str(watermark+":"+ledger)))
+      rows.push(("scope\n"+slot,base_codec::json_str(delete_target_scope(target))))
+      // Keep the retirement request and the physical target with a deletion pass.
+      if mark > 0L {
+        rows.push(("retire\n"+slot,base_codec::json_bool(true)))
+        rows.push(("retireAt\n"+slot,base_codec::json_str(mark.to_string())))
+      }
+    }
+  }
+  if rows.length() == 0 && errors.length() > 0 { return Err(errors[0].1) }
+  for row in errors { refused(row.0,row.1) }
+  Ok(base_codec::json_obj(rows))
+}
+
+fn backup_stamp_error(slot : String, why : String) -> String {
+  let parts = slot.split("\n")
+  "copies: cannot read backup progress for "+parts[0]+"/"+parts[1]+": "+why
+}
+
+fn same_close_retirement(before : base_codec::Json, after : base_codec::Json, slot : String) -> Bool {
+  let mark = jstr(before, "retireAt\n"+slot)
+  let binding = jstr(before, "scope\n"+slot)
+  mark != "" && binding != "" && mark == jstr(after, "retireAt\n"+slot) && binding == jstr(after, "scope\n"+slot)
+}
+
+// Rows outside this retirement, retries, and legacy bindings still prevent
+// declaring the scope empty. They cannot keep shutdown waiting.
+fn close_delete_queue(
+  db : sql_db::Db, ws : String, origin : String, binding : String, target_id : String, mark : Int64,
+) -> Result[(Bool, Bool), String] {
+  let row = catalog_sql(db.first(
+    "SELECT EXISTS(SELECT 1 FROM cloud_delete_queue WHERE ws=?1 AND origin=?2 AND target_scope=?3 "+
+    "AND attempts=0 AND session_key<>'' AND created_at<=?5) AS fresh, "+
+    "(EXISTS(SELECT 1 FROM cloud_delete_queue WHERE ws=?1 AND origin=?2 AND target_scope=?3 "+
+    "AND (attempts<>0 OR session_key='' OR created_at>?5)) OR "+
+    "EXISTS(SELECT 1 FROM cloud_delete_queue WHERE ws=?1 AND origin=?2 AND target_scope='' AND target_id=?4)) AS blocked",
+    [base_codec::json_str(ws),base_codec::json_str(origin),base_codec::json_str(binding),
+      base_codec::json_str(target_id),sql_db::int64_to_json(mark)],
+  ))?
+  match row {
+    Some(r) => Ok((row_i64_opt_j(r,"fresh")==Some(1L), row_i64_opt_j(r,"blocked")==Some(1L)))
+    None => Err("Cannot read the deletion queue.")
+  }
+}
+
+struct CloseLedgerSlot {
+  ws : String
+  stamp : String
+  binding : String
+  retiring : Bool
+  advanced : Bool
+}
+
+struct CloseLedger {
+  slots : Map[String,CloseLedgerSlot]
+  pending : Bool
+}
+
+fn CloseLedger::newly_ready(self : CloseLedger, attempted : Map[String,Bool]) -> Bool {
+  for slot in self.slots.keys() {
+    if self.slots[slot].advanced && !attempted.contains(slot) { return true }
+  }
+  false
+}
+
+fn Copies::close_ledger_progress(
+  self : Copies, db : sql_db::Db, before : base_codec::Json, after : base_codec::Json, rejected : Map[String,Bool],
+) -> Result[CloseLedger, String] {
+  let slots : Map[String,CloseLedgerSlot] = Map::new()
+  let mut pending = false
+  for ws in self.workspaces {
+    if !self.heads.contains(ws) { continue }
+    for target in self.backup.s3 {
+      let slot = ws+"\n"+target.id
+      if rejected.contains(slot) { continue }
+      let binding = jstr(after, "scope\n"+slot)
+      if binding == "" || binding != jstr(before, "scope\n"+slot) { continue }
+      let old = jstr(before, slot).split(":")
+      let stamp = jstr(after, slot)
+      let next = stamp.split(":")
+      if old.length() != 2 || next.length() != 2 || old[0] != next[0] { continue }
+      let changed = old[1] != next[1]
+      if same_close_retirement(before, after, slot) {
+        if changed && !station_replica::is_hash(next[1]) { continue }
+        let mark = base_codec::parse_int64_str(jstr(before,"retireAt\n"+slot)).unwrap_or(0L)
+        let (fresh, blocked) = close_delete_queue(db,ws,self.here,binding,target.id,mark)?
+        pending = pending || (fresh && !blocked)
+        // The fence can advance before all associated rows have settled.
+        if fresh || blocked { continue }
+      } else if changed {
+        continue
+      }
+      slots.set(slot,CloseLedgerSlot::{ ws,stamp,binding,retiring:jtrue(after,"retire\n"+slot),advanced:changed })
+    }
+  }
+  Ok(CloseLedger::{ slots, pending })
+}
+
+fn live_sync(
+  w : World, real : String, level : S3Level, head : station_replica::Head, stamp : String, exports : host_runtime::BoundedChan[ExportAsk],
+  published : (Int64) -> Unit, refresh : (Int64) -> Unit,
+  prior : Option[LiveReceipt], remember : (LiveReceipt) -> Unit,
+) -> Result[Int,S3Failure] {
+  let db = match sql_db::Db::attach(real+"/stillfail.db",wait_ms=5000) { Ok(d) => d; Err(e) => return Err(s3_failed(e.message)) }
+  let backup = fn() -> station_replica::NormalizedBackupConfig {
+    station_replica::read_backup_config(read_json(w,real+"/config.json").unwrap_or(base_codec::json_null()))
+  }
+  let result = live_sync_with(db,real,level,head,stamp,backup,fn(hashes) {
+    export_sources(exports,fn() -> Bool { host_runtime::cancelled(level.stop) },hashes)
+  },published,refresh,prior,remember,log_warn=fn(why) { io_eprintln(w,why) })
+  db.close()
+  result
+}
+
+fn live_sync_with(
+  db : sql_db::Db, real : String, level : S3Level, head : station_replica::Head, stamp : String,
+  backup : () -> station_replica::NormalizedBackupConfig, sources : (Array[String]) -> Result[Map[String,String],String],
+  published : (Int64) -> Unit, refresh : (Int64) -> Unit,
+  prior : Option[LiveReceipt], remember : (LiveReceipt) -> Unit, log_warn : (String) -> Unit = fn(_) {},
+) -> Result[Int,S3Failure] {
+  let ws = head.workspace
+  let target = level.client.target
+  let mut after = gen_made(head.gen)
+  let mut keep_generation = false
+  let open_catalog = fn() -> Result[Catalog,String] {
+    let access = catalog_access(db,target,ws,head.origin,head.origin,[],backup)?
+    keep_generation = stamp.ends_with(":") && (match access.pin { Some(p) => p.ledger.is_none(); None => true })
+    let mut opened = false
+    let check = fn() -> Result[Unit,String] {
+      (access.check)()?
+      if host_runtime::cancelled(level.stop) { return Err("S3 backup cancelled") }
+      if opened && live_stamp(db,ws,target,head.origin,backup)? != stamp { return Err(live_stale) }
+      Ok(())
+    }
+    let guarded = CatalogAccess::{..access,check:check}
+    let cat = Catalog::open(level.client,ws,head.origin,Some(guarded))?
+    opened = true
+    if cat.replayed { keep_generation = false; return Err(live_stale) }
+    check()?
+    Ok(cat)
+  }
+  let result = fn() -> Result[Int,String] {
+    let watermark = match station_store::retire_old_gens_needed(db,ws,target.id) { Ok(n) => n; Err(e) => return Err(e.message) }
+    let clean = watermark == 0L && stamp != "" &&
+    station_store::cloud_delete_pending(db,[target.id],domains=[base_codec::json_str(delete_target_scope(target))]).unwrap_or(-1) == 0
+    let missing = live_publish(level,real,head,open_catalog,sources,published,watermark > 0L,fn(gen : String) -> Unit { if gen_made(gen) > after { after = gen_made(gen) } },
+      if clean { prior } else { None },if clean { stamp } else { "" },remember,complete=fn() {
+        if host_runtime::cancelled(level.stop) { return }
+        match retire_former_live(db,real,level.client,ws,head.origin,backup) {
+          Ok(_) => ()
+          Err(e) => log_warn("copies: former Live backup cleanup deferred: "+e)
+        }
+    })?
+    if watermark > 0L && !head.partial && missing == 0 {
+      match station_store::clear_retire_old_gens(db,ws,target.id,watermark) { Ok(_) => wake_manual_compaction(); Err(e) => return Err(e.message) }
+    }
+    Ok(missing)
+  }()
+  match result {
+    Ok(n) => Ok(n)
+    Err(e) if e == live_stale || e == "S3 already holds a newer generation" => {
+      refresh(if e == live_stale && keep_generation { -1L } else { after })
+      Err(S3Failure::{why:e,reason:"refresh"})
+    }
+    Err(e) if e == "S3 request failed or timed out" => Err(S3Failure::{why:e,reason:"offline"})
+    Err(e) => Err(s3_failed(e))
+  }
+}
+
+// Send a new export request to the copies actor without blocking the S3 worker.
+struct LiveRefresh {
+  said : Mutex[Array[String]]
+  wake : Channel[Bool]
+  woken : AtomicInt
+}
+
+fn LiveRefresh::request(self : LiveRefresh, after : Int64) -> Unit {
+  self.said.lock().push("x"+after.to_string())
+  self.said.unlock()
+  if self.woken.fetch_add(1) == 0 { let _ = self.wake.send(true) }
+}

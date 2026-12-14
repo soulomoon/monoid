@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { harness } from "./harness.ts";
 import { LIMITS } from "../src/limits.ts";
-import { relayConns, relayLoad, type Load } from "../src/relay-metrics.ts";
+import { hasRelayCounterSample, relayConns, relayCounters, relayLoad, type Load } from "../src/relay-metrics.ts";
 import { relayLoadView, relayMinute, type Sample } from "../src/relay-load-view.ts";
 
 // A cron at a minute that is only the every-minute one's (not the hourly models' at :07, not a probe's): the real
@@ -135,6 +135,56 @@ test("relays send their load from their own address; the console shows each rela
   }
 });
 
+const drops = (n: number) => [
+  `relayserver_send_packets_dropped_no_client_total ${n}`,
+  `relayserver_send_packets_dropped_queue_full_total ${2 * n}`,
+  `relayserver_send_packets_dropped_queue_expired_total ${3 * n}`,
+  `relayserver_send_packets_dropped_write_failed_total ${4 * n}`,
+  "relayserver_send_packets_dropped_udp_no_addr_total 0",
+  `relayserver_send_packets_dropped_udp_too_large_total ${5 * n}`,
+  `relayserver_send_packets_dropped_udp_send_failed_total ${6 * n}`,
+  `relayserver_send_queue_closed_total ${7 * n}`,
+  `relayserver_send_flush_failed_total ${8 * n}`,
+].join("\n");
+
+test("a relay minute needs both samples of each counter and the full set of drop reasons", () => {
+  const sample = (extra: string) => relayLoad(`${METRICS}\n${extra}`);
+  const minute = (a: string, b: string) => relayMinute({ at: 60, load: sample(a) }, { at: 120, load: sample(b) })!;
+  const old = minute("", "");
+  assert.deepEqual(minute("", drops(2)), old);
+  assert.deepEqual(minute(drops(1), ""), old);
+  const line = "relayserver_send_packets_dropped_queue_full_total 2";
+  for (const replacement of ["", line + "\n" + line, ...["NaN", "+Inf", "-1", "1.5", "9007199254740992", "0x10"].map((v) => line.replace(" 2", " " + v))]) {
+    const bad = drops(1).replace(line, replacement);
+    const expected = { ...old, send_queue_closed: 7, send_flush_failed: 8 };
+    assert.deepEqual(minute(bad, drops(2)), expected);
+    assert.deepEqual(minute(drops(0), bad), expected);
+  }
+  const queue = "relayserver_send_queue_closed_total 7";
+  const flush = "relayserver_send_flush_failed_total 8";
+  assert.deepEqual(minute(queue, drops(2)), { ...old, send_queue_closed: 7 });
+  assert.deepEqual(minute(drops(0), flush), { ...old, send_flush_failed: 8 });
+  assert.deepEqual(minute(drops(0), [queue, queue, flush + ".5"].join("\n")), old);
+  assert.deepEqual(minute(drops(1), [queue.replace(" 7", " 0"), flush.replace(" 8", " 9")].join("\n")), { ...old, send_queue_closed: 0, send_flush_failed: 1 });
+  assert.equal(relayMinute({ at: 60, load: sample(drops(1)) }, { at: 661, load: sample(drops(2)) }), null);
+  assert.equal(hasRelayCounterSample(drops(1)), false);
+  assert.deepEqual(relayCounters(drops(1)), relayCounters(""));
+  assert.deepEqual(relayCounters(`${METRICS}\n${drops(1)}`), relayCounters(METRICS));
+});
+
+test("a drop reason that falls resets all reasons and a relay restart resets each send counter", () => {
+  const a = relayLoad(`${METRICS}\n${drops(1)}`);
+  const b = relayLoad(`${METRICS}\n${drops(2)}`);
+  const minute = (load: Load) => relayMinute({ at: 60, load: a }, { at: 120, load })!;
+  const fell = minute(relayLoad(`${METRICS}\n${drops(2).replace("no_client_total 2", "no_client_total 0")}`));
+  assert.deepEqual([fell.drop_no_client, fell.drop_queue_full, fell.dropped, fell.send_queue_closed], [0, 4, 0, 7]);
+  for (const restarted of [minute({ ...b, disconnects: 1 }), minute({ ...b, dropped: 1 })]) {
+    assert.deepEqual([restarted.drop_queue_full, restarted.send_queue_closed, restarted.send_flush_failed], [4, 14, 16]);
+  }
+  const view = (first: Load, last: Load) => relayLoadView("https://r.example", [{ at: 60, load: first }, { at: 120, load: last }], 120);
+  assert.deepEqual(view(a, b), view(relayLoad(METRICS), relayLoad(METRICS)));
+});
+
 test("what a relay did between two of its samples goes to Cloud Logging as a log line", async () => {
   const relay = "https://203.0.113.7";
   const got: any[] = [];
@@ -142,10 +192,11 @@ test("what a relay did between two of its samples goes to Cloud Logging as a log
   try {
     const push = (body: string) => h.fetch("/v1/relays/load", { method: "POST", headers: { "x-stillfail-relay": relay, "cf-connecting-ip": "203.0.113.7" }, body });
     // The first sample has none before it: nothing said.
-    assert.equal((await push(`${METRICS}\nnode_time ${h.now() - 60}\n`)).status, 200);
+    const extra = "relayserver_send_packets_dropped_unknown_total 3";
+    assert.equal((await push(`${METRICS}\n${drops(1)}\n${extra}\nnode_time ${h.now() - 60}\n`)).status, 200);
     assert.equal(got.length, 0);
     const later = METRICS.replace("bytes_sent_total 1000", "bytes_sent_total 61000").replace("dropped_total 10", "dropped_total 40").replace("accepts_total 7", "accepts_total 9");
-    assert.equal((await push(`${later}\nnode_load1 0.5\nnode_time ${h.now()}\n`)).status, 200);
+    assert.equal((await push(`${later}\n${drops(2)}\n${extra}\nnode_load1 0.5\nnode_time ${h.now()}\n`)).status, 200);
     assert.equal(got.length, 1);
     assert.equal(got[0].url, "https://telemetry.googleapis.com/v1/logs");
     const [resource] = got[0].body.resourceLogs;
@@ -156,6 +207,10 @@ test("what a relay did between two of its samples goes to Cloud Logging as a log
     assert.deepEqual(attrs(line.attributes), {
       "log.target": "relay", "log.secs": "60", "log.open": "7", "log.accepts": "2", "log.disconnects": "0",
       "log.sent": "60000", "log.recv": "0", "log.packets": "0", "log.dropped": "30", "log.load1": 0.5,
+      // The relay reads the total and its reasons at different times. Keep both even when they differ.
+      "log.drop_no_client": "1", "log.drop_queue_full": "2", "log.drop_queue_expired": "3", "log.drop_write_failed": "4",
+      "log.drop_udp_no_addr": "0", "log.drop_udp_too_large": "5", "log.drop_udp_send_failed": "6",
+      "log.send_queue_closed": "7", "log.send_flush_failed": "8",
     });
   } finally {
     await h.close();

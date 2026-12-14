@@ -58,6 +58,60 @@ static int read_mbui_env(const wchar_t *name, wchar_t *out, size_t cap) {
   return found;
 }
 
+// Read `"build":<positive-int>` from `<state_dir>\lkg.json` (used only if `stillfail-updater.exe` is missing).
+static int read_lkg_build(const wchar_t *state_dir, wchar_t *out, size_t cap) {
+  out[0] = 0;
+  wchar_t p[MAX_PATH * 4];
+  int n = _snwprintf(p, MAX_PATH * 4, L"%ls\\lkg.json", state_dir);
+  if (n <= 0 || n >= MAX_PATH * 4) return 0;
+  HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  char buf[1024];
+  DWORD rd = 0;
+  BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &rd, NULL);
+  CloseHandle(h);
+  if (!ok || rd == 0) return 0;
+  buf[rd] = 0;
+  const char *k = strstr(buf, "\"build\"");
+  if (!k) return 0;
+  k += 7;
+  while (*k == ' ' || *k == '\t' || *k == '\r' || *k == '\n') k++;
+  if (*k != ':') return 0;
+  k++;
+  while (*k == ' ' || *k == '\t' || *k == '\r' || *k == '\n') k++;
+  size_t len = 0;
+  while (k[len] >= '0' && k[len] <= '9') len++;
+  if (len == 0 || len >= cap || (len == 1 && k[0] == '0')) return 0;
+  for (size_t i = 0; i < len; i++) out[i] = (wchar_t)(unsigned char)k[i];
+  out[len] = 0;
+  return 1;
+}
+
+// Check that `<dir>\.updater-slot-verified` begins with `build=<build_s>` followed by LF/CR/EOF.
+static int marker_matches_build(const wchar_t *marker_path, const wchar_t *build_s) {
+  HANDLE h = CreateFileW(marker_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  char buf[128];
+  DWORD rd = 0;
+  BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &rd, NULL);
+  CloseHandle(h);
+  if (!ok || rd == 0) return 0;
+  buf[rd] = 0;
+  char prefix[96];
+  size_t blen = wcslen(build_s);
+  if (blen == 0 || blen > 32) return 0;
+  memcpy(prefix, "build=", 6);
+  for (size_t i = 0; i < blen; i++) {
+    if (build_s[i] < L'0' || build_s[i] > L'9') return 0;
+    prefix[6 + i] = (char)build_s[i];
+  }
+  size_t plen = 6 + blen;
+  if (rd < plen || memcmp(buf, prefix, plen) != 0) return 0;
+  return (rd == plen || buf[plen] == '\n' || buf[plen] == '\r') ? 1 : 0;
+}
+
 // Append a Win32-quoted argument to a dynamic command-line buffer.
 static int append_quoted(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *arg) {
   size_t need = (*len) + wcslen(arg) * 2 + 8;
@@ -130,32 +184,59 @@ int wmain(int argc, wchar_t **argv) {
   wchar_t direct[MAX_PATH * 4];
   lstrcpynW(work_dir, self, MAX_PATH * 4);
 
+  int cmd_ok = 1;
   if (GetFileAttributesW(updater) != INVALID_FILE_ATTRIBUTES) {
     target_app = updater;
-    append_quoted(&cmd, &clen, &ccap, updater);
-    append_quoted(&cmd, &clen, &ccap, L"launch-slot");
-    append_quoted(&cmd, &clen, &ccap, L"--root");
-    append_quoted(&cmd, &clen, &ccap, self);
-    append_quoted(&cmd, &clen, &ccap, L"--state-dir");
-    append_quoted(&cmd, &clen, &ccap, state_dir);
-    append_quoted(&cmd, &clen, &ccap, L"--exe");
-    append_quoted(&cmd, &clen, &ccap, exe_name);
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, updater);
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"launch-slot");
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"--root");
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, self);
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"--state-dir");
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, state_dir);
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"--exe");
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, exe_name);
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"--run-dir");
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"current");
     if (build_s[0]) {
-      append_quoted(&cmd, &clen, &ccap, L"--initial-build");
-      append_quoted(&cmd, &clen, &ccap, build_s);
+      cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"--initial-build");
+      cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, build_s);
     }
     if (argc > 1) {
-      append_quoted(&cmd, &clen, &ccap, L"--");
-      for (int i = 1; i < argc; i++) append_quoted(&cmd, &clen, &ccap, argv[i]);
+      cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, L"--");
+      for (int i = 1; i < argc; i++) cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, argv[i]);
     }
-  } else if (build_s[0]) {
-    // Fallback if helper was removed externally: launch our embedded slot directly.
-    _snwprintf(direct, MAX_PATH * 4, L"%ls\\releases\\%ls\\%ls", self, build_s, exe_name);
-    _snwprintf(work_dir, MAX_PATH * 4, L"%ls\\releases\\%ls", self, build_s);
-    target_app = direct;
-    append_quoted(&cmd, &clen, &ccap, direct);
-    for (int i = 1; i < argc; i++) append_quoted(&cmd, &clen, &ccap, argv[i]);
   } else {
+    // Fallback if helper was removed externally: trust `lkg.json` so we never resurrect a quarantined
+    // build left in `releases\current` or embedded in `MBUI_BUILD`. Only use `releases\current` when
+    // its verified marker matches `lkg.json`; otherwise launch `releases\<lkg>\<exe>`, falling back to
+    // embedded `MBUI_BUILD` only when `lkg.json` is unavailable.
+    wchar_t lkg_build[64] = L"";
+    wchar_t cur_marker[MAX_PATH * 4];
+    int has_lkg = read_lkg_build(state_dir, lkg_build, 64);
+    int dn = _snwprintf(direct, MAX_PATH * 4, L"%ls\\releases\\current\\%ls", self, exe_name);
+    int mn = _snwprintf(cur_marker, MAX_PATH * 4, L"%ls\\releases\\current\\.updater-slot-verified", self);
+    if (has_lkg && dn > 0 && dn < MAX_PATH * 4 && mn > 0 && mn < MAX_PATH * 4 &&
+        GetFileAttributesW(direct) != INVALID_FILE_ATTRIBUTES &&
+        marker_matches_build(cur_marker, lkg_build)) {
+      target_app = direct;
+    } else if (has_lkg) {
+      dn = _snwprintf(direct, MAX_PATH * 4, L"%ls\\releases\\%ls\\%ls", self, lkg_build, exe_name);
+      if (dn > 0 && dn < MAX_PATH * 4 && GetFileAttributesW(direct) != INVALID_FILE_ATTRIBUTES) {
+        target_app = direct;
+      }
+    }
+    if (!target_app && build_s[0]) {
+      dn = _snwprintf(direct, MAX_PATH * 4, L"%ls\\releases\\%ls\\%ls", self, build_s, exe_name);
+      if (dn > 0 && dn < MAX_PATH * 4 && GetFileAttributesW(direct) != INVALID_FILE_ATTRIBUTES) {
+        target_app = direct;
+      }
+    }
+    if (!target_app) return 1;
+    cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, target_app);
+    for (int i = 1; i < argc; i++) cmd_ok = cmd_ok && append_quoted(&cmd, &clen, &ccap, argv[i]);
+  }
+  if (!cmd_ok || !cmd) {
+    free(cmd);
     return 1;
   }
 

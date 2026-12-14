@@ -13,7 +13,7 @@ testflight_cleanup() {
 
 testflight_sign_bundles() {
   local bundle
-  for bundle in "$APPDIR/Frameworks/hermes.framework" "$SHARE" "$APPDIR"; do
+  for bundle in "$SHARE" "$APPDIR"; do
     set -- --force --sign "$IOS_SIGNING_SHA1" --keychain "$KEYCHAIN" --generate-entitlement-der
     case "$bundle" in
       "$SHARE") set -- "$@" --entitlements "$T/share.entitlements" ;;

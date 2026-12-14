@@ -1,0 +1,682 @@
+// Execution engine for bottom-up chunked cascade deletion (`POST /sessions/delete`):
+// chunked stepping (<= 4 per slice including root), usage flush wait, shared_state WaitPool
+// preparation, single-slot aggregated FS cleanup with 15s inline budget + `.retiring` fallback.
+import "base_codec"
+import "host_connects"
+import "host_devices"
+import "host_http"
+import "host_mesh"
+import "host_passwords"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "locate"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_sys"
+
+fn cascade_record_skip(state : CascadeDeleteState, key : String, reason : String) -> Unit {
+  state.skipped.push((key, reason))
+  state.skipped_keys.set(key, true)
+}
+
+fn cascade_maybe_begin_usage_wait(db : sql_db::Db, owner : TurnOwner, state : CascadeDeleteState, op_id : Int64, key : String) -> Bool {
+  if state.usage_flushed.contains(key) { return false }
+  if let Some(uc) = owner.cmft.counter {
+    if !uc.is_dead() && !owner.rooms.has_usage_wait(key) && session_has_exclusive_transcripts(db, key) {
+      let gen = uc.changed_seq(key)
+      owner.rooms.begin_usage_wait(key, gen)
+      owner.rooms.set_cascade_usage_wait(key, op_id)
+      return true
+    }
+  }
+  false
+}
+
+fn cascade_maybe_schedule_shared(
+  pool : WaitPool,
+  db : sql_db::Db,
+  owner : TurnOwner,
+  op_id : Int64,
+  key : String,
+  is_root : Bool,
+) -> Bool {
+  let home = shared_home(shared_routes(None))
+  if !(shared_state(db, owner.data, key, home, false) is Ok(true)) { return false }
+  let identity = shared_identity(db, key, home).unwrap_or("")
+  if identity == "" { return false }
+  pool.submit(Job::CascadeSharedUploads(CascadeSharedJob::{
+    op_id: op_id,
+    data: owner.data,
+    key: key,
+    is_root: is_root,
+    home: home,
+    identity: identity,
+    box: owner.box,
+  }))
+}
+
+fn handle_cascade_commit_shared(
+  w : Option[World],
+  now : Int64,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  req : CascadeSharedCommit,
+  connects : Option[host_connects::ConnectsHandle],
+  passwords : Option[host_passwords::PasswordsService],
+  copies : Option[host_upkeep::CopiesHandle],
+  devices : Option[host_devices::DevicesService] = None,
+  remoting : Option[Remoting] = None,
+) -> Unit {
+  if req.claimed.fetch_add(1) != 0 { return }
+  let job = req.job
+  let map = owner.rooms.cascades.lock()
+  let state = map.get(job.op_id)
+  owner.rooms.cascades.unlock()
+  let res : Result[Unit, String] = match state {
+    None => Err("cascade gone")
+    Some(st) => {
+      let key = job.key
+      match req.uploads {
+        None => {
+          owner.rooms.clear_cascade_closing([key])
+          cascade_record_skip(st, key, "changed")
+          if job.is_root { st.root_kept = true }
+          Err("shared prepare failed")
+        }
+        Some(mu) => {
+          let uploads = mu.lock()
+          let extra_check : Option[(sql_db::Db) -> Bool] = if job.is_root {
+            None
+          } else {
+            let mut found : Option[CascadeTarget] = None
+            for t in st.subchats { if t.key == key { found = Some(t); break } }
+            match found {
+              Some(t) => Some(fn(tx : sql_db::Db) -> Bool { verify_target_parent_chain_in(tx, t, st.root, st.skipped_keys) })
+              None => None
+            }
+          }
+          let r = match start_delete_local_session_at(w, now, db, jobs, owner, key, connects, passwords, copies, devices=devices, prepared=Some(uploads), wake_cloud=false, remoting=remoting, may_delete_extra=extra_check) {
+            Ok(cleanup) => {
+              st.deleted.push(key)
+              st.cleanups.push(cleanup)
+              if let Some(rem) = remoting { rem.close_session(key) }
+              Ok(())
+            }
+            Err(rep) => {
+              owner.rooms.clear_cascade_closing([key])
+              cascade_record_skip(st, key, "changed")
+              if job.is_root { st.root_kept = true }
+              Err(rep.body)
+            }
+          }
+          mu.unlock()
+          r
+        }
+      }
+    }
+  }
+  let _ = req.answer.send(res)
+}
+
+fn CascadeSharedJob::fail_and_continue(self : CascadeSharedJob) -> Unit {
+  let req = CascadeSharedCommit::{ job: self, uploads: None, claimed: AtomicInt::new(0), answer: Channel::new(1) }
+  if self.box.send(Request::CascadeCommitShared(req)) { wake() }
+  if self.box.send(Request::CascadeDeleteStep(self.op_id)) { wake() }
+}
+
+fn CascadeSharedJob::run(self : CascadeSharedJob, stop : host_runtime::CancelToken) -> Unit {
+  let db = match sql_db::Db::attach(self.data + "/stillfail.db") {
+    Ok(d) => d
+    Err(_) => {
+      self.fail_and_continue()
+      return
+    }
+  }
+  let prepared = prepare_shared(db, self.data, self.key, self.home, self.identity, None, stop)
+  db.close()
+  let (uploads, locks) = match prepared {
+    Ok(p) => p
+    Err(_) => {
+      self.fail_and_continue()
+      return
+    }
+  }
+  if !host_runtime::cancelled(stop) {
+    let req = CascadeSharedCommit::{ job: self, uploads: Some(Mutex::new(uploads)), claimed: AtomicInt::new(0), answer: Channel::new(1) }
+    if self.box.try_send(Request::CascadeCommitShared(req)) {
+      wake()
+      // timer: shutdown token releases the worker if the actor stops before taking the request.
+      let mut committed = false
+      while true {
+        match req.answer.recv_timeout(100L) {
+          Ok(Some(Ok(_))) => { committed = true; break }
+          Ok(Some(Err(_))) | Ok(None) => break
+          Err(_) => if host_runtime::cancelled(stop) && req.claimed.fetch_add(1) == 0 { break }
+        }
+      }
+      if !committed { rollback_shared(self.data, uploads.transfers) }
+    } else {
+      rollback_shared(self.data, uploads.transfers)
+    }
+  } else {
+    rollback_shared(self.data, uploads.transfers)
+  }
+  unlock_shared(locks)
+  if self.box.send(Request::CascadeDeleteStep(self.op_id)) { wake() }
+}
+
+fn CascadeSharedJob::refuse(self : CascadeSharedJob) -> Unit {
+  self.fail_and_continue()
+}
+
+fn cascade_delete_step_at(
+  w : Option[World],
+  now : Int64,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  op_id : Int64,
+  connects : Option[host_connects::ConnectsHandle],
+  passwords : Option[host_passwords::PasswordsService],
+  copies : Option[host_upkeep::CopiesHandle],
+  devices : Option[host_devices::DevicesService] = None,
+  waits : Option[WaitPool] = None,
+  remoting : Option[Remoting] = None,
+) -> Unit {
+  let map = owner.rooms.cascades.lock()
+  let state = match map.get(op_id) {
+    Some(s) => s
+    None => { owner.rooms.cascades.unlock(); return }
+  }
+  owner.rooms.cascades.unlock()
+
+  let eff_waits = match waits { Some(p) => Some(p); None => owner.failover.waits }
+
+  // If DB work is already done and we are retrying `pool.submit` for FS cleanup:
+  if state.fs_pending {
+    if host_runtime::cancelled(owner.stop) {
+      let m2 = owner.rooms.cascades.lock()
+      let _ = m2.remove(op_id)
+      owner.rooms.cascades.unlock()
+      owner.rooms.clear_cascade_closing(state.closing_keys)
+      state.waiter.answer(said(503, "station is stopping"))
+      return
+    }
+    let body = cascade_reply_json(state.deleted, state.skipped, state.root_kept)
+    match eff_waits {
+      Some(pool) => {
+        let job = DeleteCascadeFilesJob::{
+          op_id: op_id,
+          data: owner.data,
+          cleanups: state.cleanups,
+          reply_body: body,
+          budget_ms: state.budget_ms,
+          box: owner.box,
+          copies: copies,
+        }
+        if !pool.submit(Job::DeleteCascadeFiles(job)) {
+          if owner.box.send(Request::CascadeDeleteStep(op_id)) { wake() }
+        }
+        return
+      }
+      None => ()
+    }
+  }
+
+  let mut processed = 0
+  while state.index < state.subchats.length() && processed < CASCADE_CHUNK_SIZE {
+    let target = state.subchats[state.index]
+    let key = target.key
+    if !viewer_sees_session(db, state.viewer, key) {
+      state.index += 1
+      processed += 1
+      cascade_record_skip(state, key, "notFound")
+      continue
+    }
+    if !verify_target_parent_chain_in(db, target, state.root, state.skipped_keys) {
+      state.index += 1
+      processed += 1
+      cascade_record_skip(state, key, "changed")
+      continue
+    }
+    if is_session_moving(db, owner, key) {
+      state.index += 1
+      processed += 1
+      cascade_record_skip(state, key, "moving")
+      continue
+    }
+    if is_session_held(owner, key) {
+      state.index += 1
+      processed += 1
+      cascade_record_skip(state, key, "held")
+      continue
+    }
+    if cascade_maybe_begin_usage_wait(db, owner, state, op_id, key) {
+      return
+    }
+    state.index += 1
+    processed += 1
+    if !owner.rooms.mark_cascade_closing(key) {
+      cascade_record_skip(state, key, "held")
+      continue
+    }
+    state.closing_keys.push(key)
+    cancel_waiting(owner, key)
+    if let Some(pool) = eff_waits {
+      if cascade_maybe_schedule_shared(pool, db, owner, op_id, key, false) {
+        return
+      }
+    }
+    let check_chain = Some(fn(tx : sql_db::Db) -> Bool {
+      verify_target_parent_chain_in(tx, target, state.root, state.skipped_keys)
+    })
+    match start_delete_local_session_at(w, now, db, jobs, owner, key, connects, passwords, copies, devices=devices, wake_cloud=false, remoting=remoting, may_delete_extra=check_chain) {
+      Ok(cleanup) => {
+        state.deleted.push(key)
+        state.cleanups.push(cleanup)
+        if let Some(rem) = remoting { rem.close_session(key) }
+      }
+      Err(_) => {
+        owner.rooms.clear_cascade_closing([key])
+        cascade_record_skip(state, key, "changed")
+      }
+    }
+  }
+
+  // If more subchats remain, yield to the actor loop via self-posted `CascadeDeleteStep`.
+  if state.index < state.subchats.length() {
+    if owner.box.send(Request::CascadeDeleteStep(op_id)) {
+      wake()
+      return
+    }
+    let m2 = owner.rooms.cascades.lock()
+    let _ = m2.remove(op_id)
+    owner.rooms.cascades.unlock()
+    owner.rooms.clear_cascade_closing(state.closing_keys)
+    state.waiter.answer(said(503, "station is stopping"))
+    return
+  }
+
+  // Root also occupies 1 chunk slot: if we already processed 4 items in this chunk, yield before root!
+  if !state.root_done {
+    if processed >= CASCADE_CHUNK_SIZE {
+      if owner.box.send(Request::CascadeDeleteStep(op_id)) {
+        wake()
+        return
+      }
+      let m2 = owner.rooms.cascades.lock()
+      let _ = m2.remove(op_id)
+      owner.rooms.cascades.unlock()
+      owner.rooms.clear_cascade_closing(state.closing_keys)
+      state.waiter.answer(said(503, "station is stopping"))
+      return
+    }
+    if let Some(root) = state.root {
+      if state.keep_root || state.skipped.length() > 0 {
+        state.root_kept = true
+        state.root_done = true
+      } else if !viewer_sees_session(db, state.viewer, root) {
+        cascade_record_skip(state, root, "notFound")
+        state.root_done = true
+      } else if is_session_moving(db, owner, root) {
+        cascade_record_skip(state, root, "moving")
+        state.root_kept = true
+        state.root_done = true
+      } else if is_session_held(owner, root) {
+        cascade_record_skip(state, root, "held")
+        state.root_kept = true
+        state.root_done = true
+      } else {
+        if cascade_maybe_begin_usage_wait(db, owner, state, op_id, root) {
+          return
+        }
+        state.root_done = true
+        if !owner.rooms.mark_cascade_closing(root) {
+          cascade_record_skip(state, root, "held")
+          state.root_kept = true
+        } else {
+          state.closing_keys.push(root)
+          cancel_waiting(owner, root)
+          if let Some(pool) = eff_waits {
+            if cascade_maybe_schedule_shared(pool, db, owner, op_id, root, true) {
+              return
+            }
+          }
+          match start_delete_local_session_at(w, now, db, jobs, owner, root, connects, passwords, copies, devices=devices, wake_cloud=false, remoting=remoting) {
+            Ok(cleanup) => {
+              state.deleted.push(root)
+              state.cleanups.push(cleanup)
+              if let Some(rem) = remoting { rem.close_session(root) }
+            }
+            Err(_) => {
+              owner.rooms.clear_cascade_closing([root])
+              cascade_record_skip(state, root, "changed")
+              state.root_kept = true
+            }
+          }
+        }
+      }
+    } else {
+      state.root_done = true
+    }
+  }
+
+  // Single cloud delete wake at end of batch.
+  if state.deleted.length() > 0 && !state.cloud_woken {
+    state.cloud_woken = true
+    host_upkeep::wake_cloud_deletes()
+  }
+
+  let body = cascade_reply_json(state.deleted, state.skipped, state.root_kept)
+
+  if state.cleanups.length() == 0 {
+    let m2 = owner.rooms.cascades.lock()
+    let _ = m2.remove(op_id)
+    owner.rooms.cascades.unlock()
+    owner.rooms.clear_cascade_closing(state.closing_keys)
+    state.waiter.answer(reply(200, body))
+    return
+  }
+
+  match eff_waits {
+    Some(pool) => {
+      let job = DeleteCascadeFilesJob::{
+        op_id: op_id,
+        data: owner.data,
+        cleanups: state.cleanups,
+        reply_body: body,
+        budget_ms: state.budget_ms,
+        box: owner.box,
+        copies: copies,
+      }
+      if !pool.submit(Job::DeleteCascadeFiles(job)) {
+        // Keep state and re-post step so cleanups are never dropped on transient pool saturation.
+        state.fs_pending = true
+        if owner.box.send(Request::CascadeDeleteStep(op_id)) { wake() }
+      }
+    }
+    None => {
+      let deferred = run_cascade_fs_batch(owner.data, state.cleanups, state.budget_ms)
+      if deferred.length() > 0 {
+        let real_data = station_sys::realpath(owner.data).unwrap_or(owner.data)
+        for p in deferred {
+          let _ = host_upkeep::remove_tree_under_root(real_data, p)
+        }
+      }
+      let m2 = owner.rooms.cascades.lock()
+      let _ = m2.remove(op_id)
+      owner.rooms.cascades.unlock()
+      owner.rooms.clear_cascade_closing(state.closing_keys)
+      state.waiter.answer(reply(200, body))
+    }
+  }
+}
+
+fn finish_cascade_delete_done(owner : TurnOwner, op_id : Int64, rep : host_http::Reply) -> Unit {
+  let map = owner.rooms.cascades.lock()
+  let state = map.get(op_id)
+  let _ = map.remove(op_id)
+  owner.rooms.cascades.unlock()
+  if let Some(s) = state {
+    owner.rooms.clear_cascade_closing(s.closing_keys)
+    s.waiter.answer(rep)
+  }
+}
+
+/// Runs aggregated disk cleanup for a cascade batch on a single `WaitPool` slot:
+/// scans `codex` rollouts and `agy` homes at most once across the entire batch, and if
+/// `budget_ms` (default 15s) is exceeded, atomically renames remaining rooms to `<data>/.retiring`
+/// and returns those paths for background removal after answering HTTP 200.
+fn run_cascade_fs_batch(data : String, cleanups : Array[DeleteSessionCleanup], budget_ms : Int64) -> Array[String] {
+  let deferred : Array[String] = []
+  if cleanups.length() == 0 { return deferred }
+  let start_ms = host_shim::wall_ms()
+  let real_data = station_sys::realpath(data).unwrap_or(data)
+  let db_opt = match sql_db::Db::attach(data + "/stillfail.db") { Ok(d) => Some(d); Err(_) => None }
+
+  // 1. Collect all codex/agy/claude sources across the entire batch so directory trees are scanned once.
+  let all_codex : Array[String] = []
+  let codex_seen : Map[String, Bool] = Map::new()
+  let all_agy : Array[String] = []
+  let agy_seen : Map[String, Bool] = Map::new()
+  let all_places : Array[String] = []
+  let place_seen : Map[String, Bool] = Map::new()
+  let mut has_claude = false
+
+  for c in cleanups {
+    let _ = station_sys::unlink(c.limit_file)
+    for p in decode_string_list(c.places_json) {
+      if p != "" && !place_seen.contains(p) { place_seen.set(p, true); all_places.push(p) }
+    }
+    for entry in decode_string_list(c.exclusive_sources_json) {
+      let parts = entry.split("\n")
+      if parts.length() < 2 { continue }
+      let srt = parts[0]
+      let sid = parts[1]
+      if srt == "codex" && !codex_seen.contains(sid) {
+        codex_seen.set(sid, true)
+        all_codex.push(sid)
+      } else if srt == "agy" && station_drivers::agy_is_id(sid) && !agy_seen.contains(sid) {
+        agy_seen.set(sid, true)
+        all_agy.push(sid)
+      } else if srt == "claude" {
+        has_claude = true
+      }
+    }
+  }
+
+  // Single codex rollout directory walk for the whole batch.
+  if all_codex.length() > 0 {
+    for pair in collect_codex_exclusive_files_batch(real_data, all_codex) {
+      let (f, sid) = pair
+      let still_used = match db_opt {
+        Some(db) => transcript_used_elsewhere(db, "codex", sid, "")
+        None => false
+      }
+      if !still_used { remove_if_inside_data(None, f, real_data, false) }
+    }
+  }
+
+  // Single agy_homes scan + agy_locked acquisition for the whole batch.
+  if all_agy.length() > 0 {
+    for sid in all_agy {
+      let still_used = match db_opt {
+        Some(db) => transcript_used_elsewhere(db, "agy", sid, "")
+        None => false
+      }
+      if still_used { continue }
+      let base = real_data + "/transcripts/agy/" + sid
+      remove_if_inside_data(None, base + ".jsonl", real_data, false)
+      remove_if_inside_data(None, base + ".jsonl.zst", real_data, false)
+    }
+    let _ = host_upkeep::agy_locked(data, fn() -> Int {
+      let mut gone = 0
+      let homes = host_upkeep::agy_homes(real_data)
+      for sid in all_agy {
+        let still_used = match db_opt {
+          Some(db) => transcript_used_elsewhere(db, "agy", sid, "")
+          None => false
+        }
+        if still_used { continue }
+        for home in homes {
+          match station_drivers::agy_kept(home, sid, "/") {
+            Some(k) => gone = gone + host_upkeep::agy_let_go(k, real_data, false)
+            None => ()
+          }
+        }
+      }
+      gone
+    })
+  }
+
+  // Single claude project dirs scan for the whole batch.
+  let claude_dirs = if has_claude { claude_project_dirs(real_data, all_places) } else { [] }
+
+  let mut retiring_ready = false
+  let mut retire_seq = 0
+  let retire_dir = fn(dir : String) -> Bool {
+    let retiring_root = real_data + "/.retiring"
+    if !retiring_ready {
+      let _ = station_sys::mkdir_p(retiring_root)
+      retiring_ready = true
+    }
+    retire_seq += 1
+    let target = retiring_root + "/" + start_ms.to_string() + "-" + retire_seq.to_string()
+    if station_sys::rename(dir, target) {
+      deferred.push(target)
+      true
+    } else {
+      false
+    }
+  }
+
+  // 2. Per-session remaining transcripts, attachments, and rooms with inline budget guard.
+  for c in cleanups {
+    for entry in decode_string_list(c.exclusive_sources_json) {
+      let parts = entry.split("\n")
+      if parts.length() < 2 { continue }
+      let srt = parts[0]
+      let sid = parts[1]
+      if srt == "codex" || srt == "agy" { continue }
+      let still_used = match db_opt {
+        Some(db) => transcript_used_elsewhere(db, srt, sid, c.key)
+        None => false
+      }
+      if still_used { continue }
+      if srt == "claude" {
+        for pdir in claude_dirs {
+          let base = pdir + "/" + sid
+          remove_if_inside_data(None, base + ".jsonl", real_data, false)
+          remove_if_inside_data(None, base + ".jsonl.zst", real_data, false)
+          remove_if_inside_data(None, base, real_data, true)
+        }
+      } else if srt == "mar" && db_opt.is_some() && locate::mar_session(sid) {
+        if db_opt is Some(db) { delete_mar_files(db, real_data, sid, c.key) }
+      } else if srt == "acp" {
+        match locate::parse_acp_session_id(sid) {
+          Some(id) => {
+            let cfg = failover_disk_json(None, real_data + "/config.json").unwrap_or(base_codec::json_null())
+            let mut home = real_data + "/homes/" + id.profile
+            for p in values(prop(cfg, "profiles")) {
+              if field(p, "id") == id.profile { home = home_of_profile(real_data, p); break }
+            }
+            for dir in [generic_acp_dir(home), real_data + "/transcripts/acp"] {
+              match station_sys::realpath(dir) {
+                Some(parent) if del_within(parent, real_data) && parent != real_data => {
+                  for ext in [".jsonl", ".jsonl.zst", ".instructions"] { let _ = station_sys::unlink_under_nofollow(parent, id.local + ext) }
+                }
+                _ => ()
+              }
+            }
+          }
+          None => ()
+        }
+      } else if (srt == "cursor" || srt == "devin" || srt == "hermes" || srt == "pi" || srt == "copilot" || srt == "kiro" || srt == "fx") && kept_sid_valid(sid) {
+        let base = real_data + "/transcripts/" + srt + "/" + sid
+        remove_if_inside_data(None, base + ".jsonl", real_data, false)
+        remove_if_inside_data(None, base + ".jsonl.zst", real_data, false)
+        if srt == "fx" {
+          remove_if_inside_data(None, base + ".instructions", real_data, false)
+          for home in profile_homes_in_data(real_data) {
+            remove_if_inside_data(None, station_drivers::fx_session_store(home, sid, "/"), real_data, true)
+          }
+        }
+      }
+    }
+
+    if let Some(db) = db_opt {
+      let removed_atts = decode_string_list(c.removed_attachments_json)
+      let dirs = if c.ws == "" || removed_atts.length() == 0 { [] } else { session_upload_search_dirs(c.data, c.key, c.ws) }
+      clean_attachment_derivative_caches(real_data, removed_atts, dirs)
+      if is_external_workspace(c.data, c.ws) {
+        let managed_dir = session_uploads_dir(c.data, c.key, c.ws)
+        let over_budget = host_shim::wall_ms() - start_ms >= budget_ms
+        if over_budget && station_sys::lstat_raw(managed_dir).unwrap_or("").starts_with("dir|") && retire_dir(managed_dir) {
+          ()
+        } else {
+          remove_if_inside_data(None, managed_dir, real_data, true)
+        }
+        clean_legacy_external_uploads(db, c.data, c.key, c.ws, removed_atts)
+      }
+    }
+
+    let mut room_ok = c.room_exclusive
+    if room_ok && c.ws != "" {
+      if let Some(db) = db_opt {
+        match db.first("SELECT 1 FROM sessions WHERE key<>?1 AND (workspace=?2 OR cwd=?2) LIMIT 1", [base_codec::json_str(c.key), base_codec::json_str(c.ws)]) {
+          Ok(Some(_)) => room_ok = false
+          _ => ()
+        }
+      }
+    }
+    if room_ok && c.ws != "" {
+      let real_ws = station_sys::realpath(c.ws).unwrap_or(c.ws)
+      for jcwd in decode_string_list(c.other_job_cwds_json) {
+        if same_room(jcwd, real_ws) { room_ok = false; break }
+      }
+    }
+    if room_ok {
+      match session_room_under_data(c.data, c.ws) {
+        Some(room) => {
+          let ws_dir = room + "/workspace"
+          let canonical_ok = match station_sys::realpath(c.ws) {
+            Some(real_ws) => real_ws == ws_dir
+            None => station_sys::lstat_raw(ws_dir).is_none()
+          }
+          if canonical_ok {
+            let room_paths = [room]
+            let raw_room = del_dirname(c.ws)
+            if raw_room != room { room_paths.push(raw_room) }
+            let rm_root = if room.starts_with(real_data + "/") { real_data } else { c.data }
+            host_upkeep::remove_room_worktrees(c.data, room_paths)
+            let over_budget = host_shim::wall_ms() - start_ms >= budget_ms
+            if over_budget && retire_dir(room) {
+              ()
+            } else {
+              let _ = host_upkeep::remove_tree_under_root(rm_root, room)
+            }
+            host_upkeep::drop_legacy_claude_tmp(c.ws, cwd=c.cwd)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+
+  if let Some(db) = db_opt { db.close() }
+  deferred
+}
+
+fn DeleteCascadeFilesJob::run(self : DeleteCascadeFilesJob) -> Unit {
+  let deferred = run_cascade_fs_batch(self.data, self.cleanups, self.budget_ms)
+  if deferred.length() == 0 {
+    if self.box.send(Request::CascadeDeleteDone(self.op_id, reply(200, self.reply_body))) {
+      wake()
+    }
+    return
+  }
+  // Over inline budget: hold a shutdown deletion lease, answer HTTP 200 immediately, then
+  // finish removing the `.retiring` directories on this same WaitPool thread.
+  let leased = match self.copies {
+    Some(c) => c.begin_deletion()
+    None => false
+  }
+  if self.box.send(Request::CascadeDeleteDone(self.op_id, reply(200, self.reply_body))) {
+    wake()
+  }
+  let real_data = station_sys::realpath(self.data).unwrap_or(self.data)
+  for p in deferred {
+    let _ = host_upkeep::remove_tree_under_root(real_data, p)
+  }
+  if leased {
+    if let Some(c) = self.copies { c.end_deletion() }
+  }
+}
+
+fn DeleteCascadeFilesJob::refuse(self : DeleteCascadeFilesJob) -> Unit {
+  let _ = self.box.send(Request::CascadeDeleteDone(self.op_id, reply(200, self.reply_body)))
+  wake()
+}

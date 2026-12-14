@@ -483,6 +483,66 @@ fn ClientCore::call_feedback_dismiss(self : ClientCore, id : Int64, params : bas
   Some(protocol::CoreEvent::Ok(id, base_codec::json_null(), None))
 }
 
+fn ClientCore::me_feedback_latest(self : ClientCore) -> Option[base_codec::Json] {
+  match store::get_account_doc(self.db, "me") {
+    sql::SqlResult::Ok(Some(raw)) => match base_codec::json_parse(raw) {
+      base_codec::JsonParseResult::Ok(doc) => match base_codec::json_get(doc, "feedback_latest") {
+        Some(base_codec::Json::Obj(fs)) => Some(base_codec::json_obj(fs))
+        _ => None
+      }
+      base_codec::JsonParseResult::Err(_) => None
+    }
+    _ => None
+  }
+}
+
+/// Whether workspace `ws` needs a `GET /v1/workspaces/<ws>/feedback` read based on `/v1/me` `feedback_latest` and
+/// cached local feedback. Returns `true` for older clouds omitting `feedback_latest` or after an unlinked live event.
+/// Clears stale cached feedback locally with 0 HTTP when the cloud confirms no team-replied reports remain, while
+/// refusing to clobber a newer in-flight or completed live feedback fetch.
+fn ClientCore::feedback_needs_fetch(self : ClientCore, ws : String, allow_clear : Bool = true) -> Bool {
+  if self.feedback_dirty.get(ws) == Some(true) {
+    return true
+  }
+  let latest_map = match self.me_feedback_latest() {
+    Some(m) => m
+    None => return true
+  }
+  let expected : Option[String] = match base_codec::json_get(latest_map, ws) {
+    Some(base_codec::Json::Str(s)) => if s.length() > 0 { Some(s) } else { None }
+    _ => None
+  }
+  let cached = present::feedback_revision(self.feedback_record(ws, present::FEEDBACK_RECORD))
+  match expected {
+    None => {
+      if !allow_clear {
+        return false
+      }
+      // Only guard cache clearing against a stale /v1/me racing with an in-flight or newer live feedback fetch;
+      // a non-null mismatch still fetches so an update missed by an earlier in-flight GET is never dropped.
+      if self.feedback_inflight.get(ws).is_some() {
+        return false
+      }
+      if self.feedback_me_seq > 0L {
+        match self.feedback_live_seq.get(ws) {
+          Some(live_seq) => if live_seq > self.feedback_me_seq {
+            return false
+          }
+          None => ()
+        }
+      }
+      if cached.is_some() {
+        match store::put_workspace_pref(self.db, ws, present::FEEDBACK_RECORD, "{\"feedback\":[]}") {
+          sql::SqlResult::Ok(_) => self.feedback_touched = true
+          sql::SqlResult::Err(_) => ()
+        }
+      }
+      false
+    }
+    Some(exp) => cached != Some(exp)
+  }
+}
+
 /// The team's replies on a workspace's bug reports changed (its event, its socket opening, an answer from here): read
 /// again of still.fail cloud as the account that holds it (`feedbackChanged` / `#feedback`): kept as given, let go of
 /// where the account is no member (404, 403); an answer after the account or the workspace's access moved not kept.
@@ -493,6 +553,19 @@ pub fn ClientCore::feedback_changed(self : ClientCore, ws : String, force : Bool
   }
   if !force && !self.links_workspace_now(ws) {
     self.feedback_synced.remove(ws)
+    self.feedback_dirty.set(ws, true)
+    return
+  }
+  if self.feedback_inflight.get(ws).is_some() {
+    // Coalesce concurrent events/forced re-reads behind the active GET so no update is dropped and
+    // responses for the same workspace can never overtake each other out of order.
+    let prev = self.feedback_again.get(ws).unwrap_or(false)
+    self.feedback_again.set(ws, prev || force)
+    return
+  }
+  // (the account turned away for too many asks: waits for its gate, `cc_account_limited.pion`)
+  if !force && self.limited_closed() {
+    self.limited_later("feedback/" + ws)
     return
   }
   let exec = match self.lock_writes.cloud_exec {
@@ -501,55 +574,135 @@ pub fn ClientCore::feedback_changed(self : ClientCore, ws : String, force : Bool
   }
   let gen = self.auth.workspace_auth_gen(ws)
   let epoch = self.account_epoch
+  let req_seq = self.membership.next_cloud_seq()
   let may = fn() -> Bool { self.account_epoch == epoch && self.auth.workspace_auth_gen(ws) == gen }
   self.feedback_synced.set(ws, true)
+  self.feedback_dirty.remove(ws)
+  self.feedback_inflight.set(ws, req_seq)
   exec(sub, "GET", "/v1/workspaces/" + encode_uri_component(ws) + "/feedback", None, may, fn() -> Unit { () }, fn(r : Result[CloudReply, protocol::CoreError]) -> Unit {
+    let is_current = self.account_epoch == epoch && self.feedback_inflight.get(ws) == Some(req_seq)
+    if is_current {
+      self.feedback_inflight.remove(ws)
+    }
     if !may() || !self.can_read_workspace(ws) {
       if self.account_epoch == epoch {
         self.feedback_synced.remove(ws)
+        self.feedback_again.remove(ws)
       }
       return
     }
-    match r {
-      Ok(reply) => if reply.status >= 200 && reply.status < 300 {
-        let kept = if present::cj_is_obj(reply.body) { reply.body } else { base_codec::json_obj([("feedback", base_codec::json_arr([]))]) }
-        match store::put_workspace_pref(self.db, ws, present::FEEDBACK_RECORD, base_codec::json_stringify(kept)) {
-          sql::SqlResult::Ok(_) => self.feedback_touched = true
-          sql::SqlResult::Err(_) => ()
+    if is_current {
+      match r {
+        Ok(reply) => if reply.status >= 200 && reply.status < 300 {
+          self.feedback_dirty.remove(ws)
+          self.limited_done("feedback/" + ws)
+          self.feedback_live_seq.set(ws, self.membership.next_cloud_seq())
+          let kept = if present::cj_is_obj(reply.body) { reply.body } else { base_codec::json_obj([("feedback", base_codec::json_arr([]))]) }
+          match store::put_workspace_pref(self.db, ws, present::FEEDBACK_RECORD, base_codec::json_stringify(kept)) {
+            sql::SqlResult::Ok(_) => self.feedback_touched = true
+            sql::SqlResult::Err(_) => ()
+          }
+        } else if reply.status == 404 || reply.status == 403 {
+          self.feedback_dirty.remove(ws)
+          self.limited_done("feedback/" + ws)
+          self.feedback_live_seq.set(ws, self.membership.next_cloud_seq())
+          let _ = store::delete_workspace_pref(self.db, ws, present::FEEDBACK_RECORD)
+          let _ = store::delete_workspace_pref(self.db, ws, present::FEEDBACK_DISMISSED)
+          self.feedback_touched = true
+        } else if reply.status == 429 {
+          self.feedback_synced.remove(ws)
+          self.limited(reply.retry_after_ms)
+          self.limited_later("feedback/" + ws)
+        } else {
+          self.feedback_synced.remove(ws)
         }
-      } else if reply.status == 404 || reply.status == 403 {
-        let _ = store::delete_workspace_pref(self.db, ws, present::FEEDBACK_RECORD)
-        let _ = store::delete_workspace_pref(self.db, ws, present::FEEDBACK_DISMISSED)
-        self.feedback_touched = true
-      } else {
-        self.feedback_synced.remove(ws)
+        Err(_) => self.feedback_synced.remove(ws)
       }
-      Err(_) => self.feedback_synced.remove(ws)
+    }
+    match self.feedback_again.get(ws) {
+      Some(again_force) => {
+        self.feedback_again.remove(ws)
+        if again_force || self.links_workspace_now(ws) {
+          self.feedback_changed(ws, force=again_force)
+        } else {
+          self.feedback_synced.remove(ws)
+          self.feedback_dirty.set(ws, true)
+        }
+      }
+      None => ()
     }
   })
 }
 
-/// The account's events socket opened (`cloudSync.onOpen`): each linked workspace read again (what changed while it
-/// was closed); unlinked workspaces are left unsynced until switched to (`feedback_sync_linked`).
+/// The account's events socket opened (`cloudSync.onOpen`): when a fresh `/v1/me` has already landed in this session
+/// (or on older clouds omitting `feedback_latest`), reconcile linked workspaces now; otherwise wait for the fresh
+/// `on_me_fetched -> feedback_me_updated` so we never clear or re-fetch against a stale `/v1/me` persisted on disk.
 pub fn ClientCore::feedback_cloud_opened(self : ClientCore) -> Unit {
   if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
     return
   }
   self.feedback_cloud_ready = true
   self.feedback_synced.clear()
+  self.feedback_dirty.clear()
+  if self.me_feedback_latest().is_some() && !self.feedback_me_fresh {
+    self.feedback_awaiting_me = true
+    return
+  }
+  self.feedback_me_fresh = false
+  self.feedback_awaiting_me = false
   for ws in self.linked_workspaces() {
-    self.feedback_changed(ws)
+    if self.feedback_needs_fetch(ws) {
+      self.feedback_changed(ws)
+    } else {
+      self.feedback_synced.set(ws, true)
+      self.limited_done("feedback/" + ws)
+    }
+  }
+}
+
+/// Fresh `/v1/me` committed from the network: record its freshness/sequence and reconcile linked workspaces against
+/// `feedback_latest` once the events socket is open (falling back to `feedback_sync_linked` for older clouds).
+pub fn ClientCore::feedback_me_updated(self : ClientCore, req_seq : Int64 = 0L) -> Unit {
+  if self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
+    return
+  }
+  self.feedback_me_seq = if req_seq > 0L { req_seq } else { self.membership.next_cloud_seq() }
+  self.feedback_me_fresh = true
+  self.feedback_awaiting_me = false
+  if !self.feedback_cloud_ready {
+    return
+  }
+  self.feedback_me_fresh = false
+  if self.me_feedback_latest().is_none() {
+    self.feedback_sync_linked()
+    return
+  }
+  for ws in self.linked_workspaces() {
+    if self.feedback_needs_fetch(ws) {
+      self.feedback_changed(ws)
+    } else {
+      self.feedback_synced.set(ws, true)
+      self.limited_done("feedback/" + ws)
+    }
   }
 }
 
 /// Lazily reads feedback for any linked workspace not yet synced since the last socket open or feedback event.
+/// While awaiting a fresh `/v1/me` after reconnect, skips cache clearing on stale disk `me` so cached replies are
+/// preserved, while still fetching dirty workspaces or workspaces whose disk token mismatches cache.
 pub fn ClientCore::feedback_sync_linked(self : ClientCore) -> Unit {
   if !self.feedback_cloud_ready || self.membership.is_unauthenticated() || self.membership.is_session_invalidated() {
     return
   }
   for ws in self.linked_workspaces() {
     if self.feedback_synced.get(ws).is_none() {
-      self.feedback_changed(ws)
+      let awaiting = self.feedback_awaiting_me
+      if self.feedback_needs_fetch(ws, allow_clear=!awaiting) {
+        self.feedback_changed(ws)
+      } else if !awaiting {
+        self.feedback_synced.set(ws, true)
+        self.limited_done("feedback/" + ws)
+      }
     }
   }
 }

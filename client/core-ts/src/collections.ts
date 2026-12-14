@@ -2,7 +2,8 @@
 // stable id, and the delta that changes them item by item. A row that changed is one `patch` of that row, wherever it
 // is; a row that moved is a `move`; a new one a `put` before its neighbour; one gone a `drop`. The rest of the value
 // changes by the old ops (delta.ts). A list whose keys are not each once there (or not all there) goes the old way.
-import { type Op, type Segment, diffAt, jsonLength, largerThan } from "./delta.ts";
+import { type AnyOp, type Key, type KeyedOp, applyKeyed, keyOf } from "../../delta-apply.ts";
+import { type Op, type Segment, diffAt, grown, grownString, jsonLength, largerThan } from "./delta.ts";
 import type { Topic } from "./protocol.ts";
 import { compareKeys, equal, isObject, sharedValue } from "./util.ts";
 import { walked, work } from "./work.ts";
@@ -12,16 +13,7 @@ import { walked, work } from "./work.ts";
 /// does not name); `fields` those of an object's fields.
 export type Spec = { key?: string[]; item?: Spec; fields?: Record<string, Spec> };
 
-/// A key as it goes out: the one field's value, or the fields' values in order.
-export type Key = unknown;
-
-export type KeyedOp =
-  | { path: Segment[]; key: string[]; put: unknown; before?: Key | null }
-  | { path: Segment[]; key: string[]; patch: Key; ops: AnyOp[] }
-  | { path: Segment[]; key: string[]; drop: Key }
-  | { path: Segment[]; key: string[]; move: Key; before: Key | null };
-
-export type AnyOp = Op | KeyedOp;
+export { type AnyOp, type Key, type KeyedOp, applyKeyed, keyOf };
 
 const items = (key: string): Spec => ({ key: [key] });
 const rows: Spec = { key: ["station", "id"] };
@@ -62,6 +54,7 @@ const SPECS: Record<string, Spec> = {
   // (each account by its key: a station going down patches and moves only its rows, not the whole shifted tail)
   profiles: { fields: { items: items("key") } },
   // (a pool by its name: what one change of the accounts moves goes out as that pool's fields that moved)
+  profileModels: { fields: { items: items("id") } },
   profilesOverview: { fields: { pools: items("title") } },
   modelCache: { fields: { rows: items("key") } },
   // (each workspace's 待处理 by its chats: one coming, going or changing is that item alone, not the list again)
@@ -80,12 +73,6 @@ const MODULES = new Map<string, Spec>();
 export function addSpec(topic: string, spec: Spec): void {
   if (topic in SPECS) throw new Error(`the core's own topic: ${topic}`);
   MODULES.set(topic, spec);
-}
-
-/// An item's key: the fields' values (a field missing is null).
-export function keyOf(item: unknown, fields: string[]): Key {
-  const v = (f: string) => (isObject(item) && item[f] !== undefined ? item[f] : null);
-  return fields.length === 1 ? v(fields[0]!) : fields.map(v);
 }
 
 const text = (k: Key) => JSON.stringify(k);
@@ -123,11 +110,9 @@ function at(path: Segment[], old: unknown, next: unknown, spec: Spec | null, ops
       for (let i = 0; i < old.length; i++) at([...path, i], old[i], next[i], spec?.item ?? null, ops);
       return;
     }
-    if (old.length < next.length && old.every((v, i) => equal(v, next[i]))) {
-      ops.push({ path: [...path], append: next.slice(old.length) });
-      return;
-    }
+    if (old.length < next.length && grown(path, old, next, ops, (p, o, n, sub) => at([...p], o, n, spec?.item ?? null, sub))) return;
   }
+  if (typeof old === "string" && typeof next === "string" && grownString(path, old, next, ops)) return;
   if (equal(old, next)) return;
   ops.push({ path: [...path], set: next });
 }
@@ -384,68 +369,5 @@ function longestRun(positions: number[]): Set<number> {
   }
   const out = new Set<number>();
   for (let i = tails.length > 0 ? tails[tails.length - 1]! : -1; i >= 0; i = prev[i]!) out.add(i);
-  return out;
-}
-
-/// Applies ops, keyed or not, to a value without changing it: only what is along each op's path is copied, so items
-/// that did not change stay the same objects (as the UIs' appliers do). An op that does not fit is skipped.
-export function applyKeyed(value: unknown, ops: AnyOp[]): unknown {
-  return ops.reduce((v, op) => applyOne(v, op, 0), value);
-}
-
-function applyOne(node: unknown, op: AnyOp, depth: number): unknown {
-  if (depth === op.path.length) {
-    if ("key" in op) return Array.isArray(node) ? applyList(node, op) : node;
-    if ("set" in op) return op.set;
-    if ("append" in op) return Array.isArray(node) ? [...node, ...op.append] : node;
-    return node;
-  }
-  const key = op.path[depth];
-  if (Array.isArray(node)) {
-    if (typeof key !== "number" || key >= node.length) return node;
-    const copy = node.slice();
-    copy[key] = applyOne(node[key], op, depth + 1);
-    return copy;
-  }
-  if (!isObject(node) || typeof key !== "string") return node;
-  if ("remove" in op && depth === op.path.length - 1) {
-    const rest = { ...node };
-    delete rest[key];
-    return rest;
-  }
-  if (!(key in node) && !("set" in op && depth === op.path.length - 1)) return node;
-  return { ...node, [key]: applyOne(node[key], op, depth + 1) };
-}
-
-function applyList(list: unknown[], op: KeyedOp): unknown[] {
-  const find = (k: Key) => {
-    const want = text(k);
-    return list.findIndex((item) => text(keyOf(item, op.key)) === want);
-  };
-  const out = list.slice();
-  const place = (item: unknown, before: Key | null) => {
-    const at = before === null ? -1 : out.findIndex((x) => text(keyOf(x, op.key)) === text(before));
-    if (at < 0) out.push(item);
-    else out.splice(at, 0, item);
-  };
-  if ("drop" in op) {
-    const i = find(op.drop);
-    if (i >= 0) out.splice(i, 1);
-  } else if ("patch" in op) {
-    const i = find(op.patch);
-    if (i >= 0) out[i] = applyKeyed(out[i], op.ops);
-  } else if ("move" in op) {
-    const i = find(op.move);
-    if (i < 0) return list;
-    const [item] = out.splice(i, 1);
-    place(item, op.before);
-  } else {
-    const i = find(keyOf(op.put, op.key));
-    if (i >= 0 && op.before === undefined) out[i] = op.put;
-    else {
-      if (i >= 0) out.splice(i, 1);
-      place(op.put, op.before ?? null);
-    }
-  }
   return out;
 }

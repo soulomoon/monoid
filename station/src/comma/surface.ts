@@ -394,7 +394,7 @@ export function questionOf(card: Json | null | undefined, message: string): Json
       ...(typeof o.detail === "string" && o.detail.trim() !== "" ? { description: Array.from(o.detail.trim()).slice(0, 300).join("") } : {}),
       ...(o.recommended === true ? { recommended: true } : {}),
     })),
-    multi_select: false,
+    multi_select: card.multiple === true,
     allow_other: true,
   };
 }

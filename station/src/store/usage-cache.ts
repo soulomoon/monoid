@@ -18,7 +18,7 @@
 // noted and makes those noted in memory (profile-hours.ts `readCacheBuckets`), so what it says is what a step would have
 // made. Nothing is kept past CACHE_KEEP_MS (web/public/privacy.html).
 import type { DatabaseSync } from "node:sqlite";
-import { key as modelKey } from "../../../client/core-ts/src/shapes/model-key.ts";
+import { key as modelKey } from "../../../shared/shapes/model-key.ts";
 import { QUARTER_MS } from "./usage-15m.ts";
 
 /// How far back the sessions are made as the statistic is installed (8 days: Profile overview's 7 days and the day
@@ -40,7 +40,7 @@ export const CACHE_KEPT_PCT = 65;
 /// write one row at a turn's end (agents/agy.ts, kiro.ts `ending`), Grok Build one of its turn's model calls
 /// (grok.ts `modelCalls`); Hermes, Cursor and Copilot as Antigravity's ACP and own-process drivers do. Devin writes
 /// one a call (devin.ts) and Claude Code, Codex, DeepSeek Harness and Pi one a call: theirs are each call's own.
-export const CACHE_TURN_RUNTIMES = ["agy", "grok", "cursor", "hermes", "copilot", "kiro"] as const;
+export const CACHE_TURN_RUNTIMES = ["agy", "grok", "cursor", "hermes", "copilot", "kiro", "fx", "acp"] as const;
 export const CACHE_TURN_SLACK = 2_000;
 /// How long a cache written for five minutes or for an hour lives (ms).
 export const CACHE_TTL_SHORT_MS = 300_000;

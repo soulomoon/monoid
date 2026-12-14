@@ -115,12 +115,24 @@ test("what the installer and the uninstaller stop is every program a Windows rel
   ]);
 });
 
-test("the Windows installer checks for Git Bash and warns when missing (FB-54)", () => {
+test("the Windows installer checks for Git Bash and warns before and after install when missing (FB-54, FB-143)", () => {
   for (const lang of ["zh", "en"] as const) {
     const script = windowsInstallScript("https://ember.test", "stable", lang);
+    assert.match(script, /^function Test-GitBash \{/m);
     assert.match(script, /CLAUDE_CODE_GIT_BASH_PATH/);
     assert.match(script, /Git\\bin\\sh\.exe/);
     assert.match(script, /git-scm\.com\/download\/win/);
+    assert.match(script, /Get-Command winget/);
+    assert.match(script, /winget install --id Git\.Git -e --source winget/);
+    // Pre-install reminder runs before download, skipped on handoff and silent self-updates (STILLFAIL_RELEASE_SHA256).
+    const preIdx = script.indexOf("if (-not $env:STILLFAIL_INSTALLER_HANDED -and -not $env:STILLFAIL_RELEASE_SHA256 -and -not (Test-GitBash))");
+    const dlIdx = script.indexOf("Step 'download'");
+    const postIdx = script.indexOf("if (-not (Test-GitBash))");
+    assert.ok(preIdx > 0, "pre-install Git Bash check missing");
+    assert.ok(dlIdx > preIdx, "pre-install Git Bash check must run before download");
+    assert.ok(postIdx > dlIdx, "post-install Git Bash check must run after install");
+    const noGitCount = script.match(/git-scm\.com\/download\/win/g)?.length ?? 0;
+    assert.equal(noGitCount, 2, "expected both pre-install and post-install Git Bash reminders");
   }
 });
 

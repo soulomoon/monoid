@@ -1,0 +1,223 @@
+// A turn whose model service could not be reached, tried again by the station itself (net_retry.pion), through the
+// real `actor_handle_ended_with` and SQLite store: it waits 30 s then 60 s instead of failing, its chat is told once;
+// a failure of another kind fails as before; past NET_RETRY_MOST it is left for a person; one session of a runtime
+// tries at a time; and a turn of that runtime reaching its model wakes the others, 2 s apart.
+
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "sessions_actors"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+fn nr_setup(name : String) -> (String, sql_db::Db, TurnOwner, SessionEngine) {
+  let dir = station_sys::tmpdir() + "/net-retry-" + name + "-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let cfg = "{\"profiles\":[{\"id\":\"cc1\",\"name\":\"CC 1\",\"runtime\":\"claude\",\"access\":{\"kind\":\"subscription\"},\"home\":\"homes/cc1\",\"models\":[\"opus\"]}]}"
+  debug_assert(station_sys::write_file_atomic(dir + "/config.json", cfg.to_bytes(), 384), "write config.json")
+  let store = match station_store::Store::open(dir + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let ev_res : Result[host_runtime::Mailbox[host_http::Publication], String] = host_runtime::Mailbox::new(256)
+  let ev = match ev_res { Ok(m) => m; Err(e) => panic(e) }
+  let owner = TurnOwner::{ ..wt_test_owner(dir), events: ev }
+  let engine = r2_test_engine(dir, owner.events)
+  (dir, store.db, owner, engine)
+}
+
+fn nr_end(dir : String, db : sql_db::Db, owner : TurnOwner, engine : SessionEngine, key : String, turn : String, error : Option[String], now : Int64, mono : Int64) -> Bool {
+  r2_seed_turn(db, key, turn, "cc1", "message", now)
+  owner.active.set(key, r2_make_run("cc1", turn, ["cc1"]))
+  actor_handle_ended_with(None, None, engine, db, owner, key, turn, error, dir, now, mono)
+}
+
+fn nr_notices(db : sql_db::Db, key : String) -> Int {
+  match db.first("SELECT COUNT(*) AS n FROM entries e JOIN threads t ON t.id = e.thread WHERE t.home = ?1 AND e.notice LIKE '%station.notice.networkRetrying%'", [base_codec::json_str(key)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "n") { Num(n, _) => n.to_int(); _ => 0 }
+    _ => 0
+  }
+}
+
+test "net retry: a model not reached waits 30 s then 60 s, told once; another failure, or past the most, fails as before" {
+  let (dir, db, owner, engine) = nr_setup("wait")
+  let now : Int64 = 1_800_000_000_000L
+  let mono : Int64 = 50_000L
+  let lost = "API Error: Can't reach the API server (EAI_AGAIN)"
+  fo_seed_session(db, "s1", "claude", "cc1", 0, "NULL", "opus")
+
+  debug_assert(nr_end(dir, db, owner, engine, "s1", "t1", Some(lost), now, mono), "handled: tried again by itself")
+  let w1 = match owner.waiting.get("s1") { Some(w) => w; None => panic("no wait armed") }
+  debug_assert(w1.seconds == 30L && w1.due_mono_ms == mono + 30_000L, "30 s")
+  let r1 = ma_row(db, "SELECT outcome,declared,wait_seconds,detail FROM turns WHERE id='t1'")
+  debug_assert(text_column(r1, "outcome") == "failed" && text_column(r1, "declared") == "waiting" && text_column(r1, "detail").starts_with("network:"), "ended waiting: " + text_column(r1, "detail"))
+  debug_assert(is_retrying_wait(r1), "its waiting timer tries it again")
+  debug_assert(nr_notices(db, "s1") == 1, "its chat told")
+
+  let _ = owner.waiting.remove("s1")
+  debug_assert(nr_end(dir, db, owner, engine, "s1", "t2", Some(lost), now + 31_000L, mono + 31_000L), "handled again")
+  let w2 = match owner.waiting.get("s1") { Some(w) => w; None => panic("no second wait") }
+  debug_assert(w2.seconds == 60L, "60 s, not " + w2.seconds.to_string())
+  debug_assert(nr_notices(db, "s1") == 1, "told once for the run")
+
+  // Through at last: the count starts anew.
+  let _ = owner.waiting.remove("s1")
+  let _ = nr_end(dir, db, owner, engine, "s1", "t3", None, now + 92_000L, mono + 92_000L)
+  debug_assert(net_failures_of(owner, "s1") == 0, "count let go")
+
+  // Another failure: not tried again by this.
+  fo_seed_session(db, "s2", "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(!nr_end(dir, db, owner, engine, "s2", "t4", Some("prompt is too long for the context window"), now, mono), "a context too long is not tried again")
+  debug_assert(owner.waiting.get("s2").is_none() && net_failures_of(owner, "s2") == 0, "no wait")
+
+  // A start that failed so, its prompt never written: its message held, then handed again after 30 s, three times.
+  fo_seed_session(db, "s4", "claude", "cc1", 0, "NULL", "opus")
+  let start_fails = fn(turn : String, at : Int64, mono_at : Int64) -> Bool {
+    r2_seed_turn(db, "s4", turn, "cc1", "message", at)
+    let opening = r2_make_run("cc1", turn, ["cc1"])
+    opening.opening = true
+    opening.pending = Some(PendingInput::{ deliveries: [], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "m-1" })
+    owner.active.set("s4", opening)
+    actor_handle_ended_with(None, None, engine, db, owner, "s4", turn, Some(lost), dir, at, mono_at)
+  }
+  debug_assert(start_fails("t6", now, mono), "a start tried again by itself")
+  debug_assert(owner.failed_input.get("s4") == Some("m-1"), "its message held till then")
+  let r6 = ma_row(db, "SELECT outcome,declared,detail FROM turns WHERE id='t6'")
+  debug_assert(is_retrying_wait(r6), "its turn waits, so its notice offers 取消, not a 重试 refused meanwhile")
+  debug_assert(owner.waiting.get("s4").is_none(), "no turn waits: the start is made again")
+  debug_assert(net_redeliver_delay_ms(owner, mono) == 30_000L, "in 30 s")
+  debug_assert(net_redeliver_due(owner, mono + 29_000L).length() == 0, "not before")
+  let due = net_redeliver_due(owner, mono + 30_000L)
+  debug_assert(due.length() == 1 && due[0] == "s4" && owner.failed_input.get("s4").is_none(), "handed again after 30 s")
+  debug_assert(nr_notices(db, "s4") == 1, "its chat told")
+  debug_assert(start_fails("t7", now + 31_000L, mono + 31_000L), "a second start tried again")
+  debug_assert(net_redeliver_delay_ms(owner, mono + 31_000L) == 60_000L, "in 60 s")
+  debug_assert(nr_notices(db, "s4") == 1, "told once for the run")
+  let _ = net_redeliver_due(owner, mono + 91_000L)
+  debug_assert(start_fails("t8", now + 92_000L, mono + 92_000L), "a third")
+  let _ = net_redeliver_due(owner, mono + 300_000L)
+  debug_assert(!start_fails("t9", now + 300_000L, mono + 300_000L), "its tries spent: left for a person")
+  debug_assert(net_redeliver_delay_ms(owner, mono + 300_000L) < 0L, "nothing more to make again")
+
+  // A start whose process said it could not dial its model service (acp.pion `acp_agy_unopened`): tried again as such
+  // a turn is, past START_RETRY_MOST; NET_RETRY_MOST in a row left for a person.
+  fo_seed_session(db, "s6", "claude", "cc1", 0, "NULL", "opus")
+  let unreached_fails = fn(turn : String, at : Int64, mono_at : Int64) -> Bool {
+    r2_seed_turn(db, "s6", turn, "cc1", "message", at)
+    let opening = r2_make_run("cc1", turn, ["cc1"])
+    opening.opening = true
+    opening.pending = Some(PendingInput::{ deliveries: [], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "m-6" })
+    owner.active.set("s6", opening)
+    let said = AGY_UNREACHED_ERR + " (failed to get load code assist response: dial tcp: lookup example.invalid: i/o timeout)"
+    actor_handle_ended_with(None, None, engine, db, owner, "s6", turn, Some(said), dir, at, mono_at)
+  }
+  NET_STARTS.with_lock(fn(m : Map[String, Int]) -> Unit { m.set(carry_slot_key(owner.data, "s6"), sessions_actors::START_RETRY_MOST) })
+  debug_assert(unreached_fails("t11", now, mono), "its model service not reached: tried again past START_RETRY_MOST")
+  debug_assert(net_count_of(NET_STARTS, owner, "s6") == sessions_actors::START_RETRY_MOST + 1, "counted")
+  NET_STARTS.with_lock(fn(m : Map[String, Int]) -> Unit { m.set(carry_slot_key(owner.data, "s6"), sessions_actors::NET_RETRY_MOST) })
+  debug_assert(!unreached_fails("t12", now + 1_000L, mono + 1_000L), "NET_RETRY_MOST in a row: left for a person")
+
+  // A turn of its own holding no message (a try at its model) whose start failed so: tried again as a turn.
+  fo_seed_session(db, "s5", "claude", "cc1", 0, "NULL", "opus")
+  r2_seed_turn(db, "s5", "t10", "cc1", "resume", now)
+  let resume = r2_make_run("cc1", "t10", ["cc1"])
+  resume.opening = true
+  owner.active.set("s5", resume)
+  debug_assert(actor_handle_ended_with(None, None, engine, db, owner, "s5", "t10", Some(lost), dir, now, mono), "tried again")
+  debug_assert(owner.waiting.get("s5").is_some() && net_redeliver_delay_ms(owner, mono) < 0L, "as a turn waiting, nothing to hand")
+
+  // Cancelled or stopped: its counts let go, so the next outage is told again.
+  NET_RETRIES.with_lock(fn(m : Map[String, Int]) -> Unit { m.set(carry_slot_key(owner.data, "s1"), 3) })
+  net_forget(owner, "s1")
+  debug_assert(net_failures_of(owner, "s1") == 0, "forgotten")
+
+  // Past the most in a row: left for a person.
+  fo_seed_session(db, "s3", "claude", "cc1", 0, "NULL", "opus")
+  NET_RETRIES.with_lock(fn(m : Map[String, Int]) -> Unit { m.set(carry_slot_key(owner.data, "s3"), sessions_actors::NET_RETRY_MOST) })
+  debug_assert(!nr_end(dir, db, owner, engine, "s3", "t5", Some(lost), now, mono), "left for a person")
+  debug_assert(owner.waiting.get("s3").is_none(), "no wait past the most")
+}
+
+test "net retry: one session of a runtime tries at a time; a turn reaching its model wakes the others 2 s apart" {
+  let (dir, db, owner, engine) = nr_setup("gate")
+  let now : Int64 = 1_800_000_000_000L
+  let mono : Int64 = 50_000L
+  let lost = "fetch failed: getaddrinfo EAI_AGAIN api.anthropic.com"
+  fo_seed_session(db, "a", "claude", "cc1", 0, "NULL", "opus")
+  fo_seed_session(db, "b", "claude", "cc1", 0, "NULL", "opus")
+  fo_seed_session(db, "c", "claude", "cc1", 0, "NULL", "opus")
+  debug_assert(nr_end(dir, db, owner, engine, "a", "ta", Some(lost), now, mono), "a waits")
+  debug_assert(nr_end(dir, db, owner, engine, "b", "tb", Some(lost), now, mono), "b waits")
+
+  // a tries (its turn under way): b's wait ending then waits on it.
+  debug_assert(net_try_now(owner, "a", "claude", 30L, mono + 30_000L), "a tries")
+  owner.active.set("a", r2_make_run("cc1", "ta2", ["cc1"]))
+  debug_assert(!net_try_now(owner, "b", "claude", 30L, mono + 30_000L), "b waits on a")
+  let wb = match owner.waiting.get("b") { Some(w) => w; None => panic("b not waiting again") }
+  debug_assert(wb.due_mono_ms > mono + 30_000L, "b armed again later")
+  let _ = owner.active.remove("a")
+
+  // c reaches its model: a and b go now, 2 s apart.
+  owner.waiting.set("a", WaitingTimer::{ due_mono_ms: mono + 600_000L, seconds: 600L })
+  owner.waiting.set("b", WaitingTimer::{ due_mono_ms: mono + 600_000L, seconds: 600L })
+  let _ = nr_end(dir, db, owner, engine, "c", "tc", None, now + 40_000L, mono + 40_000L)
+  let da = match owner.waiting.get("a") { Some(w) => w.due_mono_ms; None => panic("a not waiting") }
+  let db2 = match owner.waiting.get("b") { Some(w) => w.due_mono_ms; None => panic("b not waiting") }
+  let first = if da < db2 { da } else { db2 }
+  let second = if da < db2 { db2 } else { da }
+  debug_assert(first == mono + 40_000L && second == mono + 42_000L, "woken 2 s apart: " + (first - mono).to_string() + ", " + (second - mono).to_string())
+  // Its runtime reached: none waits on another's try any more.
+  debug_assert(net_try_now(owner, "b", "claude", 600L, mono + 42_000L), "b tries")
+}
+
+test "net retry: a held start is not made again once a turn of its own began, or ended for another reason, since" {
+  let (dir, db, owner, engine) = nr_setup("drop")
+  let now : Int64 = 1_800_000_000_000L
+  let mono : Int64 = 50_000L
+  let lost = "API Error: Can't reach the API server (EAI_AGAIN)"
+  fo_seed_session(db, "s7", "claude", "cc1", 0, "NULL", "opus")
+  let start_fails = fn(turn : String, at : Int64, mono_at : Int64) -> Bool {
+    r2_seed_turn(db, "s7", turn, "cc1", "message", at)
+    let opening = r2_make_run("cc1", turn, ["cc1"])
+    opening.opening = true
+    opening.pending = Some(PendingInput::{ deliveries: [], notices_upto: 0L, choices: [], widgets: [], moved: false, newest: "m-old" })
+    owner.active.set("s7", opening)
+    actor_handle_ended_with(None, None, engine, db, owner, "s7", turn, Some(lost), dir, at, mono_at)
+  }
+
+  // A person writes within the 30 s: their turn begins and then fails otherwise. The held start is not made again.
+  debug_assert(start_fails("t11", now, mono), "a start held")
+  debug_assert(net_redeliver_delay_ms(owner, mono) == 30_000L, "to be made again in 30 s")
+  let _ = owner.waiting.remove("s7")
+  debug_assert(!nr_end(dir, db, owner, engine, "s7", "t12", Some("prompt is too long for the context window"), now + 5_000L, mono + 5_000L), "left for a person")
+  debug_assert(net_redeliver_delay_ms(owner, mono + 5_000L) < 0L, "nothing held to make again")
+  debug_assert(net_redeliver_due(owner, mono + 30_000L).length() == 0, "no try made besides at 30 s")
+
+  // Held again, then a turn of its own begins with the person's new message: that turn holds it, so nothing more.
+  debug_assert(start_fails("t13", now + 10_000L, mono + 10_000L), "a start held again")
+  debug_assert(net_redeliver_delay_ms(owner, mono + 10_000L) >= 0L, "held")
+  let _ = owner.active.remove("s7")
+  let thread = match db.first("SELECT id FROM threads WHERE home='s7'", []) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(n, _) => n.to_int64(); _ => panic("no thread id") }
+    _ => panic("no thread")
+  }
+  debug_assert(db.run("INSERT INTO entries(thread,n,ts,kind,author,author_kind,text,at) VALUES(?1,(SELECT COALESCE(MAX(n),0)+1 FROM entries WHERE thread=?1),'m-new','message','lin@example.com','person','again',?2)", [base_codec::json_num(thread.to_double()), base_codec::json_num((now + 12_000L).to_double())]).is_ok(), "a new message")
+  let _ = db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s7','ember',1)", [base_codec::json_num(thread.to_double())])
+  debug_assert(db.run("INSERT INTO deliveries(session,thread,n) VALUES('s7',?1,(SELECT MAX(n) FROM entries WHERE thread=?1))", [base_codec::json_num(thread.to_double())]).is_ok(), "its delivery")
+  let started : Array[String] = []
+  let res = deliver_pending_with(
+    db,
+    owner,
+    Some(["s7"]),
+    fn(_p : String, _s : host_runtime::CancelToken, _b : host_runtime::Mailbox[Request]) -> Unit { () },
+    fn(_k : String) -> Bool { true },
+    fn(_r : Map[String, base_codec::Json]) -> Option[String] { None },
+    fn(_r : Map[String, base_codec::Json], _k : String, _rt : String, _p : String, _pin : Bool) -> Bool { true },
+    fn(_tids : Array[Int64]) -> Unit { () },
+    fn(_batch : InputBatch, _row : Map[String, base_codec::Json], key : String, _keyarg : base_codec::Json, _thaw : Option[String], _prompt : String, _pending : PendingInput, _newest : String) -> Result[Bool, String] {
+      started.push(key)
+      Ok(true)
+    },
+    now + 12_000L,
+  )
+  debug_assert(res.is_ok() && started.length() == 1, "the person's message began a turn")
+  debug_assert(net_redeliver_delay_ms(owner, mono + 12_000L) < 0L, "the held start let go")
+}

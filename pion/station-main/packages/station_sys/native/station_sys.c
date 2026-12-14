@@ -2509,6 +2509,8 @@ void *sts_machine_stats(int64_t *out_len) {
     sb_fmt_u64(&b, (unsigned long long)mem.ullAvailPhys);
     sb_str(&b, ",\"loadavg\":[0,0,0],\"uptime\":");
     sb_fmt_u64(&b, (unsigned long long)(GetTickCount64() / 1000ULL));
+    sb_str(&b, ",\"parallelism\":");
+    sb_fmt_u64(&b, (unsigned long long)sts_available_parallelism());
     sb_str(&b, "}");
     return sb_finish(&b, out_len);
 }
@@ -4819,7 +4821,7 @@ void *sts_env_get(const char *name, int64_t *out_len) {
 int32_t sts_is_executable(const char *path) {
     if (path == NULL || path[0] == '\0') return 0;
     struct stat st;
-    return (stat(path, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) != 0) ? 1 : 0;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0) ? 1 : 0;
 }
 
 void *sts_disk_of(const char *path, int64_t *out_len) {
@@ -5014,7 +5016,9 @@ void *sts_machine_stats(int64_t *out_len) {
     sb_fmt_f64(&b, "%.6f", load[1]);
     sb_str(&b, ",");
     sb_fmt_f64(&b, "%.6f", load[2]);
-    sb_str(&b, "]}");
+    sb_str(&b, "],\"parallelism\":");
+    sb_fmt_u64(&b, (unsigned long long)sts_available_parallelism());
+    sb_str(&b, "}");
     return sb_finish(&b, out_len);
 }
 
@@ -5611,6 +5615,37 @@ int32_t sts_unlink_private_short_socket(const char *short_dir, const char *sock_
     if (lstat(sock_path, &sst) != 0) return 0;
     if (!S_ISSOCK(sst.st_mode)) return 0;
     return unlink(sock_path) == 0 ? 1 : 0;
+#endif
+}
+
+// How many CPUs this process may run on, as Node's `os.availableParallelism()` (libuv
+// `uv_available_parallelism`): on Linux the affinity mask's count (`taskset`, a cpuset or a container's
+// `--cpuset-cpus`), grown past `CPU_SETSIZE` for machines with more CPUs, else the CPUs online; Windows' active
+// processors in every group. Never below 1.
+int32_t sts_available_parallelism(void) {
+#ifdef _WIN32
+    DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    return n > 0 ? (int32_t)n : 1;
+#else
+#if defined(__linux__) && defined(CPU_ALLOC)
+    for (int cpus = CPU_SETSIZE; cpus <= (1 << 20); cpus *= 2) {
+        cpu_set_t *set = CPU_ALLOC(cpus);
+        if (set == NULL) break;
+        size_t size = CPU_ALLOC_SIZE(cpus);
+        CPU_ZERO_S(size, set);
+        if (sched_getaffinity(0, size, set) == 0) {
+            int n = CPU_COUNT_S(size, set);
+            CPU_FREE(set);
+            if (n > 0) return (int32_t)n;
+            break;
+        }
+        int err = errno;
+        CPU_FREE(set);
+        if (err != EINVAL) break;
+    }
+#endif
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int32_t)(n > INT32_MAX ? INT32_MAX : n) : 1;
 #endif
 }
 

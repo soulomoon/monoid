@@ -174,14 +174,15 @@ test("--files puts an Android release's symbols; their failure alone never fails
   mkdirSync(bucket);
   // (a key starting with $FAKE_FAIL is refused; each put's content type beside it, as <object>.type)
   writeFileSync(join(bin, "curl"), `#!/bin/sh
-out= upload= method=GET url= type=
+out= upload= method=GET url= type= status=
 while [ "$#" -gt 0 ]; do
-  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -X) shift; method=$1 ;; -H) shift; case "$1" in Content-Type:*) type=\${1#Content-Type: } ;; esac ;; https://*) url=$1 ;; esac
+  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -X) shift; method=$1 ;; -w) shift; status=$1 ;; -H) shift; case "$1" in Content-Type:*) type=\${1#Content-Type: } ;; esac ;; https://*) url=$1 ;; esac
   shift
 done
 key=\${url#*/objects/}
 object="$FAKE_BUCKET/$(printf %s "$key" | tr / _)"
-if [ -n "$upload" ]; then case "$key" in "$FAKE_FAIL"*) [ -n "$FAKE_FAIL" ] && exit 22 ;; esac; cp "$upload" "$object"; printf %s "$type" > "$object.type"
+if [ -n "$status" ]; then [ -f "$object" ] || { printf 404; exit 0; }; cp "$object" "$out"; printf 200
+elif [ -n "$upload" ]; then case "$key" in "$FAKE_FAIL"*) [ -n "$FAKE_FAIL" ] && exit 22 ;; esac; cp "$upload" "$object"; printf %s "$type" > "$object.type"
 elif [ "$method" = DELETE ]; then rm "$object"
 elif [ -n "$out" ]; then [ -f "$object" ] || exit 22; cp "$object" "$out"
 fi
@@ -222,6 +223,9 @@ fi
   assert.equal(existsSync(join(bucket, "symbols_android_stillfail-beta-8300.syms.xz")), false);
   assert.equal(existsSync(join(dir, "symbols/android/stillfail-beta-8300.syms.xz")), false, "not handed on");
 
+  // (not there yet: the same bytes there are not put again, test/release-write-once.test.ts)
+  rmSync(bucket, { recursive: true });
+  mkdirSync(bucket);
   dir = made("apk-refused");
   result = run("android/stillfail-beta", "--files", dir);
   assert.notEqual(result.status, 0, "the APK's failure is the put's");
@@ -232,12 +236,13 @@ fi
 // unanswered connection; /accounts answers the account, an upload is put in $FAKE_BUCKET by its key.
 const fakeApi = (bin: string) => {
   writeFileSync(join(bin, "curl"), `#!/bin/sh
-out= upload= method=GET url= at=dns
+out= upload= method=GET url= at=dns status=
 while [ "$#" -gt 0 ]; do
-  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -X) shift; method=$1 ;; --resolve) shift; at=\${1##*:} ;; https://*) url=$1 ;; esac
+  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -X) shift; method=$1 ;; -w) shift; status=$1 ;; --resolve) shift; at=\${1##*:} ;; https://*) url=$1 ;; esac
   shift
 done
-echo "$at $url" >> "$FAKE_LOG"
+kind=get; [ -z "$upload" ] || kind=put; [ -z "$status" ] || kind=look
+echo "$at $url $kind" >> "$FAKE_LOG"
 case " $FAKE_DOWN " in *" $at "*) exit 28 ;; esac
 case "$url" in */client/v4/accounts)
   n=$(($(cat "$FAKE_LOG.accounts" 2>/dev/null || echo 0) + 1)); echo "$n" > "$FAKE_LOG.accounts"
@@ -246,7 +251,8 @@ case "$url" in */client/v4/accounts)
 esac
 case "$url" in */accounts/0123456789abcdef0123456789abcdef/*) ;; *) exit 22 ;; esac
 object="$FAKE_BUCKET/$(printf %s "\${url#*/objects/}" | tr / _)"
-if [ -n "$upload" ]; then cp "$upload" "$object"
+if [ -n "$status" ]; then [ -f "$object" ] || { printf 404; exit 0; }; cp "$object" "$out"; printf 200
+elif [ -n "$upload" ]; then cp "$upload" "$object"
 elif [ "$method" = DELETE ]; then rm "$object"
 elif [ -n "$out" ]; then [ -f "$object" ] || exit 22; cp "$object" "$out"
 fi
@@ -286,7 +292,7 @@ test("a put goes to the second direct address, then through the machine's DNS, w
     assert.equal(readFileSync(join(bucket, "android_stillfail-beta-8300.apk"), "utf8"), "apk");
     const calls = readFileSync(log, "utf8").trim().split("\n").map((line) => line.split(" "));
     const accounts = calls.filter(([, url]) => url!.endsWith("/client/v4/accounts")).map(([at]) => at);
-    const uploads = calls.filter(([, url]) => url!.includes("/objects/")).map(([at]) => at);
+    const uploads = calls.filter(([, url, kind]) => url!.includes("/objects/") && kind === "put").map(([at]) => at);
     assert.deepEqual(accounts, ats, "the account asked at each address in turn");
     assert.deepEqual(uploads, [ats.at(-1)!], "the upload goes directly to the working route promoted by /accounts");
 
@@ -301,7 +307,7 @@ test("a put goes to the second direct address, then through the machine's DNS, w
         STILLFAIL_DIRECT_DNS: "223.5.5.5", FAKE_BUCKET: presetBucket, FAKE_LOG: presetLog, FAKE_DOWN: down },
     });
     assert.equal(presetRes.status, 0, presetRes.stderr);
-    const presetUploads = readFileSync(presetLog, "utf8").trim().split("\n").map((line) => line.split(" ")).filter(([, url]) => url!.includes("/objects/")).map(([at]) => at);
+    const presetUploads = readFileSync(presetLog, "utf8").trim().split("\n").map((line) => line.split(" ")).filter(([, url, kind]) => url!.includes("/objects/") && kind === "put").map(([at]) => at);
     assert.deepEqual(presetUploads, ats, "without /accounts probe, the upload fails over at each address in turn");
   }
 
@@ -312,18 +318,20 @@ test("a put goes to the second direct address, then through the machine's DNS, w
   mkdirSync(flipBucket);
   writeFileSync(join(flip, "made/android/stillfail-beta-8300.apk"), "apk");
   writeFileSync(join(bin, "curl"), `#!/bin/sh
-out= upload= method=GET url= at=dns
+out= upload= method=GET url= at=dns status=
 while [ "$#" -gt 0 ]; do
-  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -X) shift; method=$1 ;; --resolve) shift; at=\${1##*:} ;; https://*) url=$1 ;; esac
+  case "$1" in -o) shift; out=$1 ;; -T) shift; upload=$1 ;; -X) shift; method=$1 ;; -w) shift; status=$1 ;; --resolve) shift; at=\${1##*:} ;; https://*) url=$1 ;; esac
   shift
 done
-echo "$at $url" >> "$FAKE_LOG"
+kind=get; [ -z "$upload" ] || kind=put; [ -z "$status" ] || kind=look
+echo "$at $url $kind" >> "$FAKE_LOG"
 case "$url" in */client/v4/accounts)
   [ "$at" = dns ] || exit 28
   echo '{"result":[{"id":"0123456789abcdef0123456789abcdef"}]}'; exit 0 ;;
 esac
 [ "$at" = "104.19.193.176" ] || exit 28
 object="$FAKE_BUCKET/$(printf %s "\${url#*/objects/}" | tr / _)"
+if [ -n "$status" ]; then printf 404; exit 0; fi
 [ -n "$upload" ] && cp "$upload" "$object"
 `);
   chmodSync(join(bin, "curl"), 0o755);
@@ -341,7 +349,7 @@ object="$FAKE_BUCKET/$(printf %s "\${url#*/objects/}" | tr / _)"
     "/accounts probes direct IPs then succeeds on dns",
   );
   assert.deepEqual(
-    flipCalls.filter(([, url]) => url!.includes("/objects/")).map(([at]) => at),
+    flipCalls.filter(([, url, kind]) => url!.includes("/objects/") && kind === "put").map(([at]) => at),
     ["dns", "104.19.192.176", "104.19.193.176"],
     "upload prefers dns first, then still falls back to direct IPs and succeeds on the second direct IP",
   );
@@ -366,7 +374,8 @@ test("a put whose start could not ask the account asks it again on its next trie
       STILLFAIL_DIRECT_DNS: "", FAKE_BUCKET: bucket, FAKE_LOG: log, FAKE_ACCOUNTS_AT: "3" },
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stderr, /putting android\/stillfail-beta-8300\.apk failed \(try 1\), trying again/);
+  // (the first try's look at what the bucket holds, before its put, is what found no account)
+  assert.match(result.stderr, /could not tell what the bucket holds as android\/stillfail-beta-8300\.apk \(try 1\)/);
   assert.doesNotMatch(result.stderr, /try 2/);
   assert.match(result.stdout, /uploaded android\/stillfail-beta-8300\.apk \(.*, api\)/);
   assert.equal(readFileSync(join(bucket, "android_stillfail-beta-8300.apk"), "utf8"), "apk");

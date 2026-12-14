@@ -210,7 +210,10 @@ void *sts_env_all(int64_t *out_len);
 void *sts_env_get(const char *name, int64_t *out_len);
 int32_t sts_is_executable(const char *path);
 void *sts_disk_of(const char *path, int64_t *out_len);
+// os.cpus()/totalmem()/freemem()/loadavg()/uptime() as JSON, and `parallelism` (sts_available_parallelism).
 void *sts_machine_stats(int64_t *out_len);
+// CPUs this process may run on (Node `os.availableParallelism()`): Linux affinity mask, else online CPUs; >= 1.
+int32_t sts_available_parallelism(void);
 void *sts_psi_pressure(int64_t *out_len);
 
 // Active I/O event-publisher worker count (excludes silent child reapers; 0 when all I/O workers have exited).

@@ -1,0 +1,394 @@
+// Turns that failed for a while only, tried again by the station itself rather than left for a person's 重试:
+// - A turn whose model service could not be reached (`reason` "network", not an ACP process ended for its silence:
+//   `stalled` reopens on its own, `silent` is left to a person, runtime.ts `TurnOutcome`)
+//   ends waiting (`net_retry_of`): tried again after `retry_after` (30 s doubling to 10 min, `transient_step`, shared with the Pion station host) with GO_ON_AFTER_NETWORK
+//   in the same runtime session, as a person's 重试 goes on, so nothing it was handed is handed again and no tool call
+//   it made is made again. Up to `NET_RETRY_MOST` in a row, then it is left for a person as before.
+// - While a runtime's model is not reached, one of its sessions waiting so tries again at a time (`net_probes`); the
+//   others wait on it. A turn on that runtime reaching its model (`reached_model`) wakes those waiting on it then, one
+//   after another, with nothing more to wait on (`net_ended`): each in the very wait it was in, never a wait armed
+//   since (a try that failed after the model was reached waits its backoff) nor one whose timer is already due.
+// - A startup that timed out is tried again `START_RETRY_MOST` times after `retry_after` (`after_open_timeout`). One that
+//   did not reach its model service (its process said so, `unreached`), or timed out while a session of its runtime
+//   waits on that model now (`model_waited_on`: never by `net_probes` alone, which outlives a wait stopped or given up),
+//   waits on its model as such a turn does (`netWait`): counted in `net_failures`, one session of its runtime trying
+//   at a time (`fire_open_retry_k`), woken as a turn there reaches its model (`net_ended`).
+// Its chat is told once for a run of them (the notice is posted only when the last thing there is not that notice).
+
+import "base_codec"
+import "effect"
+import "sessions_core"
+
+/// Between the sessions woken one after another once their runtime's model is reached again.
+pub let NET_WAKE_APART_MS : Double = 2000.0
+
+/// For a turn that ended `kind` for `reason`: how many seconds until it is tried again by itself, when it is one that
+/// could not reach its model service and has tries left. Counts it, and on any other end starts the count again.
+pub fn ActorsGen::net_retry_of(
+  self : ActorsGen,
+  a : Actor,
+  had_turn : Bool,
+  kind : String,
+  reason : String,
+  outcome : base_codec::Json,
+  stop_requested : Bool,
+) -> Option[Double] {
+  let step = if had_turn && kind == "failed" {
+    transient_step(
+      reason,
+      true,
+      is_opt_json_true(sessions_core::jget(outcome, "stalled")),
+      is_opt_json_true(sessions_core::jget(outcome, "silent")),
+      stop_requested,
+      a.net_failures,
+    )
+  } else {
+    TransientStep::LeaveForPerson
+  }
+  let secs = match step {
+    TransientStep::TryTurnAgain(secs) => secs
+    _ => {
+      a.net_failures = 0
+      a.net_waiting = false
+      return None
+    }
+  }
+  a.net_failures = a.net_failures + 1
+  a.net_waiting = true
+  if !self.net_probes.contains(a.runtime) {
+    self.net_probes.set(a.runtime, "")
+  }
+  Some(secs)
+}
+
+/// Whether a session of `a`'s runtime (`a` too) waits on that runtime's model now: one stopped, closed, given up or
+/// left for a person waits no more, whatever `net_probes` still holds for the runtime.
+pub fn ActorsGen::model_waited_on(self : ActorsGen, a : Actor) -> Bool {
+  for key in self.actors.keys() {
+    match self.actors.get(key) {
+      Some(b) => {
+        if b.runtime == a.runtime && b.net_waiting && b.phase != "closed" {
+          return true
+        }
+      }
+      None => ()
+    }
+  }
+  false
+}
+
+/// Whether another session's turn on `a`'s runtime is trying its model again now, so `a` waits on it.
+pub fn ActorsGen::net_probe_busy(self : ActorsGen, a : Actor) -> Bool {
+  match self.net_probes.get(a.runtime) {
+    Some(other) => {
+      if other == "" || other == a.key {
+        return false
+      }
+      match self.actors.get(other) {
+        Some(b) => b.phase != "closed" && (is_some(b.turn) || b.starting_turn || b.net_trying)
+        None => false
+      }
+    }
+    None => false
+  }
+}
+
+/// `a` tries its model again for its runtime's sessions waiting on it, while that runtime's model is not reached:
+/// taken in the same step as `net_probe_busy` said none did, before anything is asked, so two never try at once.
+pub fn ActorsGen::net_probe_take(self : ActorsGen, a : Actor) -> Unit {
+  if self.net_probes.contains(a.runtime) {
+    self.net_probes.set(a.runtime, a.key)
+  }
+}
+
+/// `a`'s try did not start after all (its words not had): its runtime's next waiting session may try.
+pub fn ActorsGen::net_probe_let_go(self : ActorsGen, a : Actor) -> Unit {
+  match self.net_probes.get(a.runtime) {
+    Some(k) => {
+      if k == a.key {
+        self.net_probes.set(a.runtime, "")
+      }
+    }
+    None => ()
+  }
+}
+
+/// A wait for a model not reached taken up again (`take_wait_k`: a restart, a handover): it is woken as its
+/// runtime's model is reached, and its runtime counts as not reaching it until then.
+pub fn ActorsGen::net_wait_taken(self : ActorsGen, a : Actor) -> Unit {
+  a.net_waiting = true
+  if a.net_failures == 0 {
+    a.net_failures = 1
+  }
+  if !self.net_probes.contains(a.runtime) {
+    self.net_probes.set(a.runtime, "")
+  }
+}
+
+/// A turn of `a` ended `kind` for `reason`: let go of its runtime's try if it was that try, and where it reached its
+/// model wake the sessions of that runtime waiting to try again, one after another.
+pub fn ActorsGen::net_ended(self : ActorsGen, a : Actor, kind : String, reason : String) -> Unit {
+  if !reached_model(kind, reason) {
+    self.net_probe_let_go(a)
+    return
+  }
+  // (the runtime as it was reached: `a`'s, which may change after)
+  let runtime = a.runtime
+  let _ = self.net_probes.remove(runtime)
+  // (only the very wait each is in now, and the timer that ends it: one whose timer is already due, or with none armed
+  // yet as its try runs, is not woken and takes no place in the order; one whose failed try armed its next wait and
+  // still settles that step is, once the step is over)
+  let waiting : Array[(Actor, String, ActorTimerRef)] = []
+  for key in self.actors.keys() {
+    match self.actors.get(key) {
+      Some(b) => {
+        if b.key != a.key && b.runtime == runtime {
+          match net_wake_target(b, false) {
+            Some((name, was)) => waiting.push((b, name, was))
+            None => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if waiting.length() == 0 {
+    return
+  }
+  self.log(a, "info", "its model was reached again: waking those waiting to try theirs", [
+    ("runtime", sessions_core::jstr(runtime)),
+    ("waiting", sessions_core::jint(waiting.length())),
+  ])
+  for i in 0..<waiting.length() {
+    let (b, name, was) = waiting[i]
+    let ms = NET_WAKE_APART_MS * i.to_double()
+    self.spawn_work(fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      self.enqueue_k(
+        b,
+        fn(tk : (effect::Exit[Unit]) -> Unit) -> Unit {
+          // (still that wait, by its timer, on that runtime: never one armed since, after a try that failed again, nor
+          // one now due, nor one of a session moved to another runtime)
+          match net_wake_target(b, true) {
+            Some((now_name, cur)) => {
+              if b.runtime == runtime && now_name == name && cur.timer_id == was.timer_id && cur.gen == was.gen {
+                let at = self.gen.counters.now + ms
+                if name == "wait" {
+                  if b.waiting_until > at {
+                    self.wait_ms(b, b.waiting_seconds, ms)
+                  }
+                } else if b.open_retry_at > at {
+                  // (its try could not start, its startups timed out: started again now its model is reached)
+                  self.arm_open_retry(b, ms)
+                }
+              }
+            }
+            None => ()
+          }
+          tk(effect::Exit::Succeeded(()))
+        },
+        k,
+      )
+    })
+  }
+}
+
+/// The wait `b` is in on its runtime's model that a wake may bring forward, with the timer ending it: its turn's
+/// (`wait`) or its startup's retry (`open_retry`). None with a turn, or with that timer already due or not armed. Only
+/// `settled`, none either while a step of it still runs that a try or a turn's start marks (`net_trying`,
+/// `starting_turn`): a wake is gathered while the step that armed the wait settles, and acts once it is over.
+fn net_wake_target(b : Actor, settled : Bool) -> Option[(String, ActorTimerRef)] {
+  if !b.net_waiting || is_some(b.turn) || b.phase == "closed" {
+    return None
+  }
+  if settled && (b.starting_turn || b.net_trying) {
+    return None
+  }
+  let name = if is_some(b.waiting) {
+    "wait"
+  } else if (is_some(b.queued_retry) || b.open_retry_at > 0.0) && !b.paused_cap {
+    "open_retry"
+  } else {
+    ""
+  }
+  if name == "" {
+    return None
+  }
+  match b.timers.get(name) {
+    Some(r) => Some((name, r))
+    None => None
+  }
+}
+
+/// Whether `e` is a startup that failed for a while which the station tries again by itself (`openRetry`, said as
+/// the error was made: `rpc_open_k`).
+pub fn open_retried(e : effect::EffectError) -> Bool {
+  open_timed_out(e) && match asked_cause(e) {
+    Some(j) => is_opt_json_true(sessions_core::jget(j, "openRetry"))
+    None => false
+  }
+}
+
+/// Whether `e` is a startup that failed for a while: it timed out, or its process did not reach its model service
+/// (`unreached`).
+pub fn open_timed_out(e : effect::EffectError) -> Bool {
+  match asked_cause(e) {
+    Some(j) => is_opt_json_true(sessions_core::jget(j, "openTimeout")) || is_opt_json_true(sessions_core::jget(j, "unreached"))
+    None => false
+  }
+}
+
+/// Whether `e` is such a startup waiting on its runtime's model as a turn that could not reach it does (`netWait`).
+fn open_net_wait(e : effect::EffectError) -> Bool {
+  match asked_cause(e) {
+    Some(j) => is_opt_json_true(sessions_core::jget(j, "netWait"))
+    None => false
+  }
+}
+
+/// Whether `e` is a startup that timed out with its tries spent: said whatever the cannot-start notice before it said
+/// (one saying it would be tried again, which it no longer is).
+pub fn open_given_up(e : effect::EffectError) -> Bool {
+  open_timed_out(e) && !open_retried(e)
+}
+
+/// Try a startup that timed out again `ms` from now.
+pub fn ActorsGen::arm_open_retry(self : ActorsGen, a : Actor, ms : Double) -> Unit {
+  a.open_retry_at = self.gen.counters.now + ms
+  // timer: a retry after a failure, with a backoff
+  self.arm_actor_timer(a, "open_retry", ms, ActorTimerAction::FireOpenRetry)
+}
+
+/// No startup is tried again by itself any more: one started, or failed for another reason, or was stopped.
+pub fn ActorsGen::cancel_open_retry(self : ActorsGen, a : Actor) -> Unit {
+  a.open_retry_at = 0.0
+  self.cancel_actor_timer(a, "open_retry")
+}
+
+/// After a turn's start failed (`e`): a startup that timed out is tried again after a while, or, its tries spent,
+/// counted anew for the next; any other failure is left as it is said, never tried again by an older timer.
+pub fn ActorsGen::after_open_timeout(self : ActorsGen, a : Actor, e : effect::EffectError) -> Unit {
+  if !open_timed_out(e) {
+    // (left for a person: no longer waiting on its model either)
+    a.net_failures = 0
+    a.net_waiting = false
+    self.net_probe_let_go(a)
+    self.cancel_open_retry(a)
+    return
+  }
+  if !open_retried(e) {
+    a.open_retries = 0
+    if open_net_wait(e) {
+      a.net_failures = 0
+      a.net_waiting = false
+      self.net_probe_let_go(a)
+    }
+    self.cancel_open_retry(a)
+    return
+  }
+  if open_net_wait(e) {
+    let seconds = match transient_step("unreached", false, false, false, false, a.net_failures) {
+      TransientStep::TryStartAgain(secs) => secs
+      _ => {
+        a.net_failures = 0
+        a.net_waiting = false
+        self.cancel_open_retry(a)
+        return
+      }
+    }
+    a.net_failures = a.net_failures + 1
+    a.net_waiting = true
+    a.open_fails = a.open_fails + 1
+    if !self.net_probes.contains(a.runtime) {
+      self.net_probes.set(a.runtime, "")
+    }
+    self.net_probe_let_go(a)
+    self.log(a, "info", "its startup did not reach its model service; trying it again after a while", [
+      ("seconds", sessions_core::jnum(seconds)),
+      ("tries", sessions_core::jint(a.net_failures)),
+    ])
+    self.arm_open_retry(a, seconds * 1000.0)
+    return
+  }
+  let seconds = match transient_step("open_timeout", false, false, false, false, a.open_retries) {
+    TransientStep::TryStartAgain(secs) => secs
+    _ => {
+      a.open_retries = 0
+      self.cancel_open_retry(a)
+      return
+    }
+  }
+  a.open_retries = a.open_retries + 1
+  a.open_fails = a.open_fails + 1
+  self.log(a, "info", "its startup timed out; trying it again after a while", [
+    ("seconds", sessions_core::jnum(seconds)),
+    ("tries", sessions_core::jint(a.open_retries)),
+  ])
+  self.arm_open_retry(a, seconds * 1000.0)
+}
+
+/// The wait after a startup that timed out is over: what waited on it (messages, a turn of its own) is taken up again.
+pub fn ActorsGen::fire_open_retry_k(self : ActorsGen, a : Actor, k : (effect::Exit[Unit]) -> Unit) -> Unit {
+  a.open_retry_at = 0.0
+  // (one held at its account's cap waits on the cap's queue, never started past it here)
+  if is_some(a.turn) || a.starting_turn || a.phase == "closed" || a.paused_cap {
+    k(effect::Exit::Succeeded(()))
+    return
+  }
+  // (waiting on its runtime's model while another session of it tries it now: waits on that try, not beside it; or is
+  // that try, taken in the same step, before anything is asked)
+  if a.net_waiting {
+    if self.net_probe_busy(a) {
+      let again = retry_after(if a.net_failures > 0 { a.net_failures - 1 } else { 0 })
+      self.log(a, "info", "another session tries the model service again now; waiting on it", [
+        ("seconds", sessions_core::jnum(again)),
+      ])
+      self.arm_open_retry(a, again * 1000.0)
+      k(effect::Exit::Succeeded(()))
+      return
+    }
+    self.net_probe_take(a)
+    a.net_trying = true
+  }
+  let done = fn(ex : effect::Exit[Unit]) -> Unit {
+    a.net_trying = false
+    k(ex)
+  }
+  self.held_k(a, fn(ex_h : effect::Exit[Bool]) -> Unit {
+    match ex_h {
+      effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+      effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+      effect::Exit::Succeeded(true) => done(effect::Exit::Succeeded(()))
+      effect::Exit::Succeeded(false) => {
+        self.archived_k(a, fn(ex_ar : effect::Exit[Bool]) -> Unit {
+          match ex_ar {
+            effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+            effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+            effect::Exit::Succeeded(true) => done(effect::Exit::Succeeded(()))
+            effect::Exit::Succeeded(false) => {
+              self.has_pending_k(a, fn(ex_hp : effect::Exit[Bool]) -> Unit {
+                match ex_hp {
+                  effect::Exit::Interrupted => done(effect::Exit::Interrupted)
+                  effect::Exit::Failed(e) => done(effect::Exit::Failed(e))
+                  effect::Exit::Succeeded(true) => {
+                    self.log(a, "info", "trying again a startup that timed out")
+                    self.pump_k(a, -1, done)
+                  }
+                  effect::Exit::Succeeded(false) => {
+                    match a.queued_retry {
+                      Some(r) => {
+                        a.queued_retry = None
+                        self.log(a, "info", "trying again a startup that timed out", [("kind", sessions_core::jstr(r.kind))])
+                        self.start_turn_k(a, r.kind, r.text, r.by, None, r.passive, 0, r.fresh, done)
+                      }
+                      None => done(effect::Exit::Succeeded(()))
+                    }
+                  }
+                }
+              })
+            }
+          }
+        })
+      }
+    }
+  })
+}

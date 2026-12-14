@@ -78,12 +78,14 @@ fn dir_newest_mtime(w : World, dir : String, depth : Int) -> Option[Int64] {
   Some(newest)
 }
 
-fn collect_worktrees_for_room(w : World, root : String, room_paths : Array[String]) -> Array[String] {
+fn collect_worktrees_for_room(w : World, t : host_runtime::CancelToken, root : String, room_paths : Array[String]) -> Array[String] {
   let out : Array[String] = []
   for clone in discover(w, root) {
+    if host_runtime::cancelled(t) { break }
     let wts = clone.path + "/.git/worktrees"
     if stat(wts).kind != 1 { continue }
     for name in fs_list_dir(w, wts) {
+      if host_runtime::cancelled(t) { break }
       let admin = wts + "/" + name
       if stat(admin).kind != 1 || stat(admin + "/gitdir").kind != 2 { continue }
       let target = fs_read(w, admin + "/gitdir").unwrap_or("").trim()
@@ -171,6 +173,8 @@ fn confirm_orphan_unreferenced(db : sql_db::Db, room_path : String, raw_room : S
   Ok(!room_is_referenced(room_path, raw_room, refs, live))
 }
 
+let ORPHAN_WALK_MAX_MS : Int64 = 10000L
+
 pub fn prune_orphan_rooms_now(
   w : World,
   t : host_runtime::CancelToken,
@@ -178,6 +182,7 @@ pub fn prune_orphan_rooms_now(
   data : String,
   now : Int64,
   lease : (String, () -> Result[Unit, String]) -> Result[Bool, String],
+  mono_now : () -> Int64 = fn() -> Int64 { clock_monotonic_us() / 1000L },
 ) -> Result[Array[String], String] {
   let (root, real_sessions) = match validated_sessions_root(data)? {
     Some(pair) => pair
@@ -193,13 +198,15 @@ pub fn prune_orphan_rooms_now(
 
   let gone : Array[String] = []
   let min_age = 86400000L
+  let deadline = mono_now() + ORPHAN_WALK_MAX_MS
   for connect in fs_list_dir(w, real_sessions) {
-    if gone.length() >= 32 { break }
+    if gone.length() >= 32 || mono_now() >= deadline { break }
+    if host_runtime::cancelled(t) { return Err("orphan rooms cancelled") }
     if !safe_entry_name(connect) || connect.starts_with(".") { continue }
     let connect_path = real_sessions + "/" + connect
     if stat(connect_path).kind != 1 || real(connect_path) != Some(connect_path) || !within(connect_path, real_sessions) { continue }
     for room in fs_list_dir(w, connect_path) {
-      if gone.length() >= 32 { break }
+      if gone.length() >= 32 || mono_now() >= deadline { break }
       if host_runtime::cancelled(t) { return Err("orphan rooms cancelled") }
       if !safe_entry_name(room) || room.starts_with(".") { continue }
       let room_path = connect_path + "/" + room
@@ -210,11 +217,14 @@ pub fn prune_orphan_rooms_now(
       let mtime = if ws_st.kind > 0 && ws_st.mtime > room_st.mtime { ws_st.mtime } else { room_st.mtime }
       if now - mtime < min_age { continue }
       if room_is_referenced(room_path, raw_room, room_refs, live_paths) { continue }
+      if mono_now() >= deadline { break }
       match lease(room_path, fn() -> Result[Unit, String] {
-        if handover_in(w, root) { return Ok(()) }
+        if mono_now() >= deadline || handover_in(w, root) { return Ok(()) }
         if stat(room_path).kind != 1 || real(room_path) != Some(room_path) || !within(room_path, connect_path) { return Ok(()) }
         if !confirm_orphan_unreferenced(db, room_path, raw_room)? { return Ok(()) }
-        let wts = collect_worktrees_for_room(w, root, [room_path, raw_room])
+        // The walk deadline admits rooms. Once admitted, give this room and its worktree
+        // registrations their own timeouts. A partial removal would make the room look new.
+        let wts = collect_worktrees_for_room(w, t, root, [room_path, raw_room])
         match remove_tree_under_root_cancellable(w, t, root, room_path, 60000) {
           Ok(_) => {
             for admin in wts {
@@ -390,6 +400,15 @@ pub fn relieve_orphan_transcripts_now(w : World, t : host_runtime::CancelToken, 
     }
   }
 
+  // Antigravity conversations no session names (`relieve_agy_orphans`, storage.ts `relieveAgyOrphans`).
+  if gone.length() < limit && !host_runtime::cancelled(t) {
+    for p in relieve_agy_orphans(db, data, now, limit - gone.length(), fn() -> Bool {
+      host_runtime::cancelled(t) || (!full && match disk_space(data) { Some((free, _)) => free >= low_bytes; None => false })
+    }) {
+      gone.push(p)
+    }
+  }
+
   Ok(gone)
 }
 
@@ -501,31 +520,125 @@ fn clean_gone_board_files(w : World, t : host_runtime::CancelToken, data : Strin
   }
 }
 
-pub fn run_upkeep_pass(w : World, t : host_runtime::CancelToken, data : String, now : Int64, lock : Mutex[Int]) -> Result[base_codec::Json, String] {
+// The manual and scheduled pass share one result. Keep the gate separate from the state
+// file lock so a long git operation cannot stall the disk worker.
+pub struct PassGate {
+  pub clones : AtomicInt
+  active : Mutex[Option[PassRun]]
+}
+
+pub struct PassRun {
+  done : host_runtime::CancelToken
+  result : Mutex[Result[(Int64, Int64, Int), String]]
+}
+
+pub fn PassGate::new() -> PassGate {
+  PassGate::{ active: Mutex::new(None), clones: AtomicInt::new(0) }
+}
+
+fn PassGate::enter(self : PassGate) -> (PassRun, Bool) {
+  match self.active.lock() {
+    Some(run) => { self.active.unlock(); (run, false) }
+    None => {
+      let run = PassRun::{ done: host_runtime::CancelToken::new(), result: Mutex::new(Err("upkeep unfinished")) }
+      self.active.set(Some(run))
+      self.active.unlock()
+      (run, true)
+    }
+  }
+}
+
+fn PassGate::finish(self : PassGate, run : PassRun, result : Result[(Int64, Int64, Int), String]) -> Unit {
+  let _ = run.result.lock()
+  run.result.set(result)
+  run.result.unlock()
+  let _ = self.active.lock()
+  self.active.set(None)
+  self.active.unlock()
+  host_runtime::cancel(run.done)
+}
+
+pub fn run_upkeep_pass(
+  w : World,
+  t : host_runtime::CancelToken,
+  data : String,
+  now : Int64,
+  lock : Mutex[Int],
+  gate : PassGate,
+  timestamps : Option[UpkeepTimestamps] = None,
+  on_error : Option[(String) -> Unit] = None,
+) -> Result[base_codec::Json, String] {
+  let (run, first) = gate.enter()
+  if first {
+    gate.finish(run, upkeep_files(w, t, data, now, lock, gate.clones, timestamps=timestamps, on_error=on_error))
+  } else {
+    wait_for_upkeep(w, t, run.done, -1)?
+  }
+  let result = run.result.lock()
+  run.result.unlock()
+  let (free, total, count) = result?
+  Ok(base_codec::json_obj([
+    ("free", base_codec::json_int64(free)),
+    ("total", base_codec::json_int64(total)),
+    ("prunedWorktrees", base_codec::json_int(count)),
+  ]))
+}
+
+fn upkeep_files(
+  w : World,
+  t : host_runtime::CancelToken,
+  data : String,
+  now : Int64,
+  lock : Mutex[Int],
+  clones : AtomicInt,
+  timestamps : Option[UpkeepTimestamps] = None,
+  on_error : Option[(String) -> Unit] = None,
+) -> Result[(Int64, Int64, Int), String] {
   let wts = prune_repo_worktrees_all(w, t, data)?
-  let _ = lock.lock()
-  let fields = state_fields(w, data)
-  lock.unlock()
-  let state = base_codec::json_obj(fields?)
-  let last_branches = station_common::json_int64_field(state, "lastRepoBranchesAt").unwrap_or(-86400000L)
-  if now - last_branches >= 86400000L {
-    let _ = prune_repo_branches_all(w, t, data, now)?
-    let _ = lock.lock()
-    let saved = save_field(w, data, "lastRepoBranchesAt", base_codec::json_int64(now))
-    lock.unlock()
-    saved?
+  let due_branches = repo_branches_due(data, now, lock, timestamps=timestamps, on_error=on_error)?
+  if due_branches {
+    let (_, complete) = prune_repo_branches_pass(w, t, data, now, fn() -> Bool { clones.load() > 0 })?
+    if complete {
+      record_repo_branches_done(
+        data,
+        now,
+        lock,
+        fn(k : String, v : base_codec::Json) -> Result[Unit, String] { save_field(w, data, k, v) },
+        timestamps=timestamps,
+        on_error=on_error,
+      )?
+    }
   }
   let _ = prune_expired_repo_bundles(w, data, now)
   keep_newest_files(w, data, "config.json.bak-", 3)
   remove_stale_entries(w, t, data, data + "/node", ".part-", 86400000L, now)
   clean_orphan_marks(w, data + "/transcript-marks")
   clean_gone_board_files(w, t, data, data + "/board-files", 86400000L, now)
+  let _ = clean_retiring_dir(data)
   let (free, total) = disk_space(data).unwrap_or((0L, 0L))
-  Ok(base_codec::json_obj([
-    ("free", base_codec::json_int64(free)),
-    ("total", base_codec::json_int64(total)),
-    ("prunedWorktrees", base_codec::json_int(wts.length())),
-  ]))
+  Ok((free, total, wts.length()))
+}
+
+/// Removes leftover entries under `<data>/.retiring/*` from prior cascade deletes (called on startup / upkeep).
+pub fn clean_retiring_dir(data : String) -> Int {
+  let retiring = data + "/.retiring"
+  let real_data = station_sys::realpath(data).unwrap_or(data)
+  let names = match station_sys::read_dir(retiring) {
+    Some(ns) => ns
+    None => return 0
+  }
+  let mut removed = 0
+  for name in names {
+    if name == "." || name == ".." { continue }
+    let p = retiring + "/" + name
+    let raw = station_sys::lstat_raw(p).unwrap_or("")
+    if raw.starts_with("dir|") {
+      if remove_tree_under_root(real_data, p).is_ok() { removed += 1 }
+    } else if raw != "" {
+      if station_sys::unlink(p) { removed += 1 }
+    }
+  }
+  removed
 }
 
 pub let RELIEVE_FULL_EVERY_MS : Int64 = 1800000L
@@ -549,6 +662,7 @@ pub fn relieve_low_disk_full(
   step_extra : Option[() -> Result[Unit, String]] = None,
   on_error : (String) -> Unit = fn(_ : String) -> Unit { () },
   now_end : Option[() -> Int64] = None,
+  clones_active : () -> Bool = fn() -> Bool { false },
 ) -> Result[Bool, String] {
   let _ = lock.lock()
   let fields_res = state_fields(w, data)
@@ -559,8 +673,8 @@ pub fn relieve_low_disk_full(
     return Ok(false)
   }
   match free_bytes() {
-    Some(free) if free >= low_bytes => return Ok(false)
-    _ => ()
+    Some(free) if free >= 0L && free < low_bytes && !host_runtime::cancelled(t) => ()
+    _ => return Ok(false)
   }
   // Step 1: idle rebuildable caches across all eligible sessions (no early stop when free rises).
   match clean_idle_custom(w, t, db, data, now, 3600000L, 1000000, owner, lock, None) {
@@ -580,10 +694,11 @@ pub fn relieve_low_disk_full(
     Err(e) => on_error("relieve_low_disk_full(orphans): " + e)
   }
   // Step 4: idle recoverable shared repos.
-  match relieve_repos_now(w, t, db, data, now, low_bytes) {
+  match relieve_repos_now(w, t, db, data, now, low_bytes, clones_active=clones_active) {
     Ok(_) => ()
     Err(e) => on_error("relieve_low_disk_full(repos): " + e)
   }
+  if host_runtime::cancelled(t) { return Err("disk relief cancelled") }
   let finished_at = match now_end {
     Some(f) => f()
     None => now
@@ -607,4 +722,54 @@ pub fn relieve_disk_status(data : String) -> base_codec::Json {
     ("total", base_codec::json_int64(total)),
     ("tier", base_codec::json_str(tier)),
   ])
+}
+
+fn repo_branches_due(
+  data : String,
+  now : Int64,
+  lock : Mutex[Int],
+  timestamps : Option[UpkeepTimestamps] = None,
+  on_error : Option[(String) -> Unit] = None,
+) -> Result[Bool, String] {
+  let _ = lock.lock()
+  let fields_res = state_fields_at(data)
+  lock.unlock()
+  let last_branches_opt : Option[Int64] = match (fields_res, timestamps) {
+    (Ok(fs), Some(ts)) => {
+      let disk_b = station_common::json_int64_field(base_codec::json_obj(fs), "lastRepoBranchesAt")
+      ts.merge_repo_branches(disk_b)
+    }
+    (Ok(fs), None) => station_common::json_int64_field(base_codec::json_obj(fs), "lastRepoBranchesAt")
+    (Err(e), Some(ts)) => {
+      if let Some(err_fn) = on_error { err_fn("upkeep: " + e) }
+      ts.repo_branches()
+    }
+    (Err(e), None) => return Err(e)
+  }
+  Ok(match last_branches_opt {
+    Some(at) => now - at >= 86400000L
+    None => true
+  })
+}
+
+fn record_repo_branches_done(
+  _data : String,
+  now : Int64,
+  lock : Mutex[Int],
+  save : (String, base_codec::Json) -> Result[Unit, String],
+  timestamps : Option[UpkeepTimestamps] = None,
+  on_error : Option[(String) -> Unit] = None,
+) -> Result[Unit, String] {
+  if let Some(ts) = timestamps { ts.set_repo_branches(now) }
+  let _ = lock.lock()
+  let saved = save("lastRepoBranchesAt", base_codec::json_int64(now))
+  lock.unlock()
+  match (saved, timestamps) {
+    (Ok(_), _) => Ok(())
+    (Err(e), Some(_)) => {
+      if let Some(err_fn) = on_error { err_fn("upkeep: repo branches state not saved: " + e) }
+      Ok(())
+    }
+    (Err(e), None) => Err(e)
+  }
 }

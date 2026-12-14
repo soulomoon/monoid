@@ -62,6 +62,7 @@ pub struct MemberAsk {
   inbox : PlaneInbox
   // A keyed write's slot in the part's book, settled as it is answered (`OnceBook::take`).
   once : Option[(String, OnceBook)]
+  completion : Option[MemberCompletion]
   // Cancelled when the member's connection/stream closes or times out before the answer is sent.
   pub cancel : host_runtime::CancelToken
   // Shared per-request flag set once `MemberNote::Gone` has been emitted for this ask,
@@ -71,7 +72,7 @@ pub struct MemberAsk {
 
 // Who asked: the device's door the plane told a stream of theirs went with (`MemberNote::Gone`).
 pub fn MemberAsk::new(viewer : Viewer, method : String, path : String, headers : String, body : String, token : Int64, inbox : PlaneInbox) -> MemberAsk {
-  MemberAsk::{ viewer: viewer, method: method, path: path, headers: headers, body: body, token: token, inbox: inbox, once: None, cancel: host_runtime::CancelToken::new(), gone: AtomicInt::new(0) }
+  MemberAsk::{ viewer: viewer, method: method, path: path, headers: headers, body: body, token: token, inbox: inbox, completion: None, once: None, cancel: host_runtime::CancelToken::new(), gone: AtomicInt::new(0) }
 }
 
 pub fn MemberAsk::token(self : MemberAsk) -> Int64 { self.token }
@@ -90,12 +91,14 @@ pub fn MemberAsk::answer_projected(
   project : (String, String, String, Int, String, String) -> (Int, String, String),
 ) -> Unit {
   let (ps, pk, pb) = project_once_reply(Some(project), self.path, self.headers, self.body, status, content_type, body)
-  let message = PlaneMessage::Told(self.token, ps, pk, pb)
+  let (fs, fk, fb) = apply_s1a_get_tag(self.viewer, self.method, self.path, self.headers, ps, pk, pb)
+  let message = PlaneMessage::Told(self.token, fs, fk, fb)
   let _ = self.inbox.input.send(move message)
   match self.once {
     Some((slot, book)) => book.answered(slot, status, content_type, body, self.inbox, project=Some(project))
     None => ()
   }
+  self.settled()
 }
 
 // An answer with headers of its own (a drive read's `stillfail-total`, its type and disposition), as given.
@@ -107,12 +110,14 @@ pub fn MemberAsk::answer_headers(self : MemberAsk, status : Int, headers : Array
 
 // Told the door, a keyed write settled with the same `kind` (`told_headers`) its waiters and a retry are given.
 fn MemberAsk::told(self : MemberAsk, status : Int, kind : String, body : String, no_cache : Bool = false) -> Unit {
-  let message = PlaneMessage::Told(self.token, status, kind, body)
+  let (fs, fk, fb) = apply_s1a_get_tag(self.viewer, self.method, self.path, self.headers, status, kind, body)
+  let message = PlaneMessage::Told(self.token, fs, fk, fb)
   let _ = self.inbox.input.send(move message)
   match self.once {
     Some((slot, book)) => book.answered(slot, status, kind, body, self.inbox, no_cache=no_cache)
     None => ()
   }
+  self.settled()
 }
 
 // An answer's `kind` as its headers: the JSON object of them an answer with headers of its own gave, else its type.
@@ -252,6 +257,10 @@ fn MemberQueue::full(self : MemberQueue) -> Bool {
   self.queued.load() >= MEMBER_QUEUED_MOST
 }
 
+pub fn MemberQueue::len(self : MemberQueue) -> Int {
+  self.queued.load()
+}
+
 // Members' requests go to `queue`, each followed by the system event `wake` (0: none).
 pub fn PlaneInbox::members(self : PlaneInbox, queue : MemberQueue, wake : Int64) -> Bool {
   let message = PlaneMessage::Members(queue,wake)
@@ -273,7 +282,7 @@ struct Door {
   state : mesh_door::DoorConn
   mut control : Int64
   mut writing : Bool
-  mut queue : Array[mesh_door::ShellEnvelope]
+  queue : station_common::FifoQueue[mesh_door::ShellEnvelope]
   mut viewer : Option[Viewer]
   mut lock_id : Option[String]
   // The role the credential named, the lock's may only lower it.
@@ -345,9 +354,11 @@ struct Members {
   refusal_watching : Map[Int64,Bool]
   refusal_stopped : Map[Int64,Bool]
   door_meta : Map[Int64,(String,Int64)]
+  // Doors whose device closed its connection, while why is asked: until when, and what the accept said (member_reply.pion).
+  closing_why : Map[Int64,(Int64,String)]
 }
 
-fn Members::new() -> Members { Members::{allow_moved:false,doors:Map::new(),calls:Map::new(),frames:Map::new(),frame_conns:Map::new(),discarding:Map::new(),buffered:0,asked:Map::new(),tool_asks:Map::new(),joins:Map::new(),streams:Map::new(),duplex:Map::new(),duplex_sink:None,reverse_reqs:Channel::new(64),reverse_pending:Map::new(),sink:None,recheck:false,authority:[],quarantined:Map::new(),builds:DeviceBuilds::new(),once:MemberOnce::new(),seen:SeenDevices::new(),device_keys:DeviceKeysHolder::new(),leaves:MemberLeaves::new(),lock_events:LockEvents::new(),refusal_watching:Map::new(),refusal_stopped:Map::new(),door_meta:Map::new()} }
+fn Members::new() -> Members { Members::{allow_moved:false,doors:Map::new(),calls:Map::new(),frames:Map::new(),frame_conns:Map::new(),discarding:Map::new(),buffered:0,asked:Map::new(),tool_asks:Map::new(),joins:Map::new(),streams:Map::new(),duplex:Map::new(),duplex_sink:None,reverse_reqs:Channel::new(64),reverse_pending:Map::new(),sink:None,recheck:false,authority:[],quarantined:Map::new(),builds:DeviceBuilds::new(),once:MemberOnce::new(),seen:SeenDevices::new(),device_keys:DeviceKeysHolder::new(),leaves:MemberLeaves::new(),lock_events:LockEvents::new(),refusal_watching:Map::new(),refusal_stopped:Map::new(),door_meta:Map::new(),closing_why:Map::new()} }
 
 fn Plane::conn_via(self : Plane, conn : Int64) -> String {
   let raw = self.conn_value(conn,"via")
@@ -371,7 +382,7 @@ fn Plane::member_accepted(self : Plane, handle : Int64, device : String) -> Unit
     self.release_accepted_conn(handle); let _ = self.issue(mesh_door::direct_conn_close(handle,2,"station_removed"))
     return
   }
-  let door = Door::{conn:handle,device:device,state:mesh_door::DoorConn::new(handle),control:-1L,writing:false,queue:[],viewer:None,lock_id:None,named:"",exp:0L,iat:0L,sid:""}
+  let door = Door::{conn:handle,device:device,state:mesh_door::DoorConn::new(handle),control:-1L,writing:false,queue:station_common::FifoQueue::new(),viewer:None,lock_id:None,named:"",exp:0L,iat:0L,sid:""}
   self.members.doors.set(handle,door)
   self.member_issue(handle,Credentials,mesh_door::direct_conn_accept_bi(handle))
 }
@@ -445,7 +456,8 @@ fn credential_member(line : base_codec::Json, accepted : station_cloud::Accepted
   if parts.length() != 3 { return Err(("malformed credential","credential_refused")) }
   let head = match base_codec::base64url_decode(parts[0]) { Some(b) => decoded(b.to_string()); None => return Err(("malformed credential","credential_refused")) }
   let claims = match base_codec::base64url_decode(parts[1]) { Some(b) => decoded(b.to_string()); None => return Err(("malformed credential","credential_refused")) }
-  if station_common::json_str_field(head,"alg") != Some("EdDSA") || !accepted.types.contains(station_common::json_str_field(head,"typ").unwrap_or("")) {
+  let alg = station_common::json_str_field(head,"alg").unwrap_or("")
+  if (alg != "EdDSA" && alg != "ML-DSA-87") || !accepted.types.contains(station_common::json_str_field(head,"typ").unwrap_or("")) {
     return Err(("not a member's credential","credential_refused"))
   }
   let ws = station_common::json_str_field(claims,"ws").unwrap_or("")
@@ -455,17 +467,38 @@ fn credential_member(line : base_codec::Json, accepted : station_cloud::Accepted
   let home = home_ws == Some(ws)
   let keys = keys_of(ws,home)
   let kid = station_common::json_str_field(head,"kid")
-  let mut x = ""
   let jwks = match base_codec::json_get(keys,"keys") { Some(Arr(a)) => a; _ => [] }
-  for jwk in jwks {
-    match kid { Some(k) if station_common::json_str_field(jwk,"kid") != Some(k) => continue; _ => () }
-    x = station_common::json_str_field(jwk,"x").unwrap_or("")
-    break
+  let signing_input = (parts[0] + "." + parts[1]).to_bytes()
+  if alg == "ML-DSA-87" {
+    let mut pub_b64 = ""
+    for jwk in jwks {
+      if station_common::json_str_field(jwk,"kty") != Some("AKP") || station_common::json_str_field(jwk,"alg") != Some("ML-DSA-87") { continue }
+      match kid { Some(k) if station_common::json_str_field(jwk,"kid") != Some(k) => continue; _ => () }
+      pub_b64 = station_common::json_str_field(jwk,"pub").unwrap_or("")
+      break
+    }
+    if pub_b64.length() != 3456 { return Err(("unknown credential key","credential_refused")) }
+    let key = match base_codec::base64url_decode(pub_b64) { Some(b) if b.length() == 2592 => b; _ => return Err(("unknown credential key","credential_refused")) }
+    let sig_s = parts[2]
+    if sig_s.length() != 6170 { return Err(("credential signature invalid","credential_refused")) }
+    let last = sig_s.code_unit_at(6169)
+    if !(last == 65 || last == 81 || last == 103 || last == 119) { return Err(("credential signature invalid","credential_refused")) }
+    let sig = match base_codec::base64url_decode(sig_s) { Some(b) if b.length() == 4627 => b; _ => return Err(("credential signature invalid","credential_refused")) }
+    if !verify_release_signature("ML-DSA-87",key,sig,signing_input) { return Err(("credential signature invalid","credential_refused")) }
+  } else {
+    let mut x = ""
+    for jwk in jwks {
+      let kty = station_common::json_str_field(jwk,"kty")
+      if kty.is_some() && kty != Some("OKP") { continue }
+      match kid { Some(k) if station_common::json_str_field(jwk,"kid") != Some(k) => continue; _ => () }
+      x = station_common::json_str_field(jwk,"x").unwrap_or("")
+      if x != "" { break }
+    }
+    if x == "" { return Err(("unknown credential key","credential_refused")) }
+    let key = match base_codec::base64url_decode(x) { Some(b) if b.length() == 32 => b; _ => return Err(("unknown credential key","credential_refused")) }
+    let sig = match base_codec::base64url_decode(parts[2]) { Some(b) if b.length() == 64 => b; _ => return Err(("credential signature invalid","credential_refused")) }
+    if !crypto::ed25519_verify(key,signing_input,sig) { return Err(("credential signature invalid","credential_refused")) }
   }
-  if x == "" { return Err(("unknown credential key","credential_refused")) }
-  let key = match base_codec::base64url_decode(x) { Some(b) if b.length() == 32 => b; _ => return Err(("unknown credential key","credential_refused")) }
-  let sig = match base_codec::base64url_decode(parts[2]) { Some(b) if b.length() == 64 => b; _ => return Err(("credential signature invalid","credential_refused")) }
-  if !crypto::ed25519_verify(key,(parts[0] + "." + parts[1]).to_bytes(),sig) { return Err(("credential signature invalid","credential_refused")) }
   let text = fn(k : String) -> String { station_common::json_str_field(claims,k).unwrap_or("") }
   if !accepted.issuers.contains(text("iss")) { return Err(("credential not issued by still.fail cloud","credential_refused")) }
   if device == "" || text("device") != device { return Err(("credential is for another device","credential_refused")) }
@@ -607,11 +640,8 @@ fn Plane::member_actions(self : Plane, door : Door, actions : Array[mesh_door::D
 }
 
 fn Plane::member_flush(self : Plane, door : Door) -> Unit {
-  if door.writing || door.queue.length() == 0 { return }
-  let next = door.queue[0]
-  let rest : Array[mesh_door::ShellEnvelope] = []
-  for i in 1..<door.queue.length() { rest.push(door.queue[i]) }
-  door.queue = rest
+  if door.writing { return }
+  let next = match door.queue.pop() { Some(e) => e; None => return }
   door.writing = true
   self.member_issue(door.conn,CredentialWrite,next)
 }
@@ -621,6 +651,7 @@ fn Plane::member_close(self : Plane, door : Door, code : Int, reason : String) -
   let _ = self.members.doors.remove(door.conn)
   let _ = self.members.refusal_watching.remove(door.conn)
   let _ = self.members.refusal_stopped.remove(door.conn)
+  let _ = self.members.closing_why.remove(door.conn)
   let meta = self.members.door_meta.get(door.conn)
   let _ = self.members.door_meta.remove(door.conn)
   if door.viewer.is_some() {
@@ -717,6 +748,7 @@ fn Plane::member_completed(self : Plane, w : Option[World], d : host_shim::Shell
   let handle = read_handle(decoded(d.json))
   match call.step {
     Closing => ()
+    ClosedWhy => { self.member_closed_why(door,d); return true }
     Credentials => {
       if d.error != "" || handle < 0L { self.member_close(door,0,"no credential"); return true }
       door.control = handle
@@ -724,12 +756,8 @@ fn Plane::member_completed(self : Plane, w : Option[World], d : host_shim::Shell
     }
     CredentialRead | CredentialWrite | CredentialStopped => self.member_control_done(door,call.step,d,secs)
     NextAsk => {
-      // The device closed its connection: preserve the transport close error instead of hardcoding "served".
-      if d.error != "" || handle < 0L {
-        let why = if d.error != "" { d.error } else { "closed" }
-        self.member_close(door,0,why)
-        return true
-      }
+      // The device closed its connection: its end is said with why it closed it (serve.ts `conn.closed()`).
+      if d.error != "" || handle < 0L { self.member_ask_why(door,d.error); return true }
       let actions = door.state.accept_request_stream(handle,fn() -> mesh_door::StreamGuardVerdict { self.member_gone(door,secs) })
       let allowed = actions.length() == 0
       self.member_actions(door,actions)
@@ -932,39 +960,44 @@ fn Plane::member_ask(self : Plane, door : Door, sid : Int64, frame : Frame, now 
   // (a keyed write answered once, whatever answers it: member_once.pion)
   let slot = self.member_once(door,sid,viewer,method,headers,api,now)
   if slot == "\u{0}" { return }
+  let reply_s1a = fn(status : Int, answer : String, zstd : Bool) -> Unit {
+    let (fs, fk, fb) = apply_s1a_get_tag(viewer, method, api, headers, status, "application/json", answer)
+    self.member_reply(door, sid, fs, fk, fb, zstd=zstd)
+  }
   if api == "/lock" || api.starts_with("/lock?") || api == "/lock/entries" {
     let at = api.index_of("?")
     let (status,answer) = self.lock_route(viewer,method,if at >= 0 { api.slice(at+1,api.length()) } else { "" },frame.body().to_string(),now,secs)
-    self.member_reply(door,sid,status,"application/json",answer,zstd=want_zstd)
+    reply_s1a(status, answer, want_zstd)
     return
   }
   if api == "/lock/person" {
     let (status,answer) = self.lock_person_route(viewer,method,frame.body().to_string(),secs)
-    self.member_reply(door,sid,status,"application/json",answer,zstd=want_zstd)
+    let (fs, fk, fb) = if method == "GET" { apply_body_tagged(headers, status, "application/json", answer) } else { (status, "application/json", answer) }
+    self.member_reply(door,sid,fs,fk,fb,zstd=want_zstd)
     return
   }
   if api == "/lock/bodies" {
     let (status,answer) = self.lock_bodies_route(viewer,method,frame.body().to_string(),secs)
-    self.member_reply(door,sid,status,"application/json",answer,zstd=want_zstd)
+    reply_s1a(status, answer, want_zstd)
     return
   }
-  if api == "/lock/devices" { let (st,ans) = self.lock_devices_route(viewer,method,secs); self.member_reply(door,sid,st,"application/json",ans,zstd=want_zstd); return }
-  if api == "/lock/logs" { let (st,ans) = self.lock_logs_route(viewer,method,secs); self.member_reply(door,sid,st,"application/json",ans,zstd=want_zstd); return }
-  if api == "/lock/heads" { let (st,ans) = self.lock_heads_route(viewer,method,secs); self.member_reply(door,sid,st,"application/json",ans,zstd=want_zstd); return }
-  if api == "/lock/given" { let (st,ans) = self.lock_given_route(viewer,method,frame.body().to_string(),secs); self.member_reply(door,sid,st,"application/json",ans,zstd=want_zstd); return }
-  if api == "/lock/device-keys" { let (st,ans) = self.lock_device_keys_route(viewer,method,frame.body().to_string(),secs); self.member_reply(door,sid,st,"application/json",ans,zstd=want_zstd); return }
+  if api == "/lock/devices" { let (st,ans) = self.lock_devices_route(viewer,method,secs); reply_s1a(st, ans, want_zstd); return }
+  if api == "/lock/logs" { let (st,ans) = self.lock_logs_route(viewer,method,secs); reply_s1a(st, ans, want_zstd); return }
+  if api == "/lock/heads" { let (st,ans) = self.lock_heads_route(viewer,method,secs); reply_s1a(st, ans, want_zstd); return }
+  if api == "/lock/given" { let (st,ans) = self.lock_given_route(viewer,method,frame.body().to_string(),secs); reply_s1a(st, ans, want_zstd); return }
+  if api == "/lock/device-keys" { let (st,ans) = self.lock_device_keys_route(viewer,method,frame.body().to_string(),secs); reply_s1a(st, ans, want_zstd); return }
   if api == "/workspaces" || api.starts_with("/workspaces/") {
-    match self.workspaces_route(door,sid,viewer,method,api,frame.body().to_string(),secs) { Some((status,answer)) => self.member_reply(door,sid,status,"application/json",answer,zstd=want_zstd); None => () }
+    match self.workspaces_route(door,sid,viewer,method,api,frame.body().to_string(),secs) { Some((status,answer)) => reply_s1a(status, answer, want_zstd); None => () }
     return
   }
   if api == "/station-marks" || api == "/station-mark" {
     let (status,answer) = self.hub_marks_route(viewer,method,api,frame.body().to_string())
-    self.member_reply(door,sid,status,"application/json",answer)
+    reply_s1a(status, answer, false)
     return
   }
   if api == "/ways" {
     let (status,answer) = self.ways_route(viewer,method,frame.body().to_string(),now,secs,clock_now_ms_host())
-    self.member_reply(door,sid,status,"application/json",answer,zstd=want_zstd)
+    reply_s1a(status, answer, want_zstd)
     return
   }
   if api == "/mesh/leaf/events" && method == "GET" {

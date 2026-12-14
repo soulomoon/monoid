@@ -1,0 +1,288 @@
+// A read asked here shown read on its chat's rows at once (`client/core-ts/src/station/sync.ts` `read` → `putRead` →
+// `client/core-ts/src/db/chats.ts` `readRows`): their `chat.unread` written as it is asked, so the list, the
+// workspace's mark and the kept rows all show it read however long the `PUT` takes. Only that: the thread's position
+// (`thread.read`) and the viewer's mark (`shared_mark`), which say how far the station took the read, are written as
+// it answers (`read_thread_reconciled`). The rows cleared are kept in the account's `meta` until the station takes the
+// read; where it never does (the `PUT` failed, the core stopped before it went, the process ended), they are put back
+// unread as the station last took the read.
+
+import "base_codec"
+import "sql"
+import "store"
+
+let READ_ASKED_KEY : String = "read-asked"
+
+/// A read asked here not yet taken by its station: the rows it cleared, with the tone each had.
+struct ReadAsked {
+  station : String
+  thread : Int
+  rows : Array[(String, Option[String])]
+}
+
+fn read_asked_parse(raw : String) -> Array[ReadAsked] {
+  let out : Array[ReadAsked] = []
+  let items = match base_codec::json_parse(raw) {
+    base_codec::JsonParseResult::Ok(base_codec::Json::Arr(xs)) => xs
+    _ => return out
+  }
+  for item in items {
+    let parts = match item { base_codec::Json::Arr(ps) if ps.length() == 3 => ps; _ => continue }
+    let st = match parts[0] { base_codec::Json::Str(v) => v; _ => continue }
+    let th = match parts[1] { base_codec::Json::Num(n, _) => n.to_int(); _ => continue }
+    let rs = match parts[2] { base_codec::Json::Arr(v) => v; _ => continue }
+    let rows : Array[(String, Option[String])] = []
+    for r in rs {
+      let pair = match r { base_codec::Json::Arr(ps) if ps.length() == 2 => ps; _ => continue }
+      let id = match pair[0] { base_codec::Json::Str(v) => v; _ => continue }
+      let tone = match pair[1] { base_codec::Json::Str(v) => Some(v); _ => None }
+      rows.push((id, tone))
+    }
+    out.push(ReadAsked::{ station: st, thread: th, rows })
+  }
+  out
+}
+
+fn read_asked_text(all : Array[ReadAsked]) -> String {
+  let items : Array[base_codec::Json] = []
+  for a in all {
+    let rs : Array[base_codec::Json] = []
+    for r in a.rows {
+      rs.push(base_codec::json_arr([base_codec::json_str(r.0), match r.1 { Some(t) => base_codec::json_str(t); None => base_codec::json_null() }]))
+    }
+    items.push(base_codec::json_arr([base_codec::json_str(a.station), base_codec::json_int(a.thread), base_codec::json_arr(rs)]))
+  }
+  base_codec::json_stringify(base_codec::json_arr(items))
+}
+
+fn read_asked_in(b : sql::Burst) -> sql::SqlResult[Array[ReadAsked]] {
+  match b.all(store::sql_meta_get(), params=[base_codec::json_str(READ_ASKED_KEY)]) {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(rows) => sql::SqlResult::Ok(if rows.length() > 0 { read_asked_parse(sql::col_text(rows[0], 0)) } else { [] })
+  }
+}
+
+fn read_asked_write(b : sql::Burst, all : Array[ReadAsked]) -> sql::SqlResult[Unit] {
+  let res = if all.length() == 0 {
+    b.run(store::sql_meta_delete(), params=[base_codec::json_str(READ_ASKED_KEY)])
+  } else {
+    b.run(store::sql_meta_put(), params=[base_codec::json_str(READ_ASKED_KEY), base_codec::json_str(read_asked_text(all))])
+  }
+  match res {
+    sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+    sql::SqlResult::Ok(_) => sql::SqlResult::Ok(())
+  }
+}
+
+/// How far station `st` took the viewer's read of `thread`, as written down here: its summary's position and the
+/// viewer's mark, whichever is further (both written only as the station says them).
+fn read_taken_in(b : sql::Burst, st : String, thread : Int) -> Int {
+  let summary = match b.all(store::sql_thread_one(), params=[base_codec::json_str(st), base_codec::json_int(thread)]) {
+    sql::SqlResult::Ok(rows) if rows.length() > 0 => match sql::col_opt_int64(rows[0], 2) { Some(v) => v.to_int(); None => 0 }
+    _ => 0
+  }
+  let mark = match read_shared_mark_in_burst(b, st, "read", thread.to_string()) {
+    Some(v) => base_codec::parse_int64_str(v).unwrap_or(0L).to_int()
+    None => 0
+  }
+  if mark > summary { mark } else { summary }
+}
+
+/// The rows of `thread` a read up to `n` covers shown read now, those it cleared kept to put back (`readRows`), and so
+/// made as the station's rows come meanwhile (`StationEvents::shown_read_mark`). Answers whether any row of the thread
+/// is shown so (cleared now or before): none where it has no row here yet, its rows then made as the station says.
+fn ClientCore::show_read_asked(self : ClientCore, st : String, thread : Int, n : Int) -> sql::SqlResult[Bool] {
+  let cleared_now = [0]
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Bool] {
+    let params = [base_codec::json_int(n), base_codec::json_str(st), base_codec::json_int(thread)]
+    let cleared : Array[(String, Option[String])] = match b.all(store::sql_chat_rows_read_asked(), params=params) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(rows) => {
+        let xs : Array[(String, Option[String])] = []
+        for r in rows {
+          xs.push((sql::col_text(r, 0), sql::col_opt_text(r, 1)))
+        }
+        xs
+      }
+    }
+    let all = match read_asked_in(b) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(xs) => xs
+    }
+    let mut found = false
+    for a in all {
+      if a.station == st && a.thread == thread {
+        found = true
+        for c in cleared {
+          let mut had = false
+          for r in a.rows { if r.0 == c.0 { had = true } }
+          if !had { a.rows.push(c) }
+        }
+      }
+    }
+    if cleared.length() == 0 {
+      return sql::SqlResult::Ok(found)
+    }
+    match b.run(store::sql_chat_set_unread(), params=params) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => ()
+    }
+    if !found {
+      all.push(ReadAsked::{ station: st, thread, rows: cleared })
+    }
+    cleared_now[0] = cleared.length()
+    match read_asked_write(b, all) {
+      sql::SqlResult::Err(e) => sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(_) => sql::SqlResult::Ok(true)
+    }
+  })
+  match res {
+    sql::SqlResult::Ok(true) => {
+      self.note_read_asked(st, thread, n)
+      if cleared_now[0] > 0 {
+        self.tell_rows_read(st, thread)
+      }
+    }
+    _ => ()
+  }
+  res
+}
+
+/// A read asked of `thread` up to `n` shown over the station's rows as they come (`StationEvents::shown_read_mark`).
+fn ClientCore::note_read_asked(self : ClientCore, st : String, thread : Int, n : Int) -> Unit {
+  match self.station_events(st) {
+    Some(ev) => match ev.woke.reads_asked.get(thread) {
+      Some(was) if was >= n => ()
+      _ => ev.woke.reads_asked.set(thread, n)
+    }
+    None => ()
+  }
+}
+
+/// The host told that `thread`'s rows read otherwise now (`core_runtime`'s drain says its `chats` and `workspaceMarks`
+/// again by it, `tally_chat_event`): what its summary says of it, unchanged by a read shown here.
+fn ClientCore::tell_rows_read(self : ClientCore, st : String, thread : Int) -> Unit {
+  let (read, unread) = match store::get_thread(self.db, st, thread) {
+    sql::SqlResult::Ok(Some(rec)) => (rec.read.unwrap_or(0), rec.unread.unwrap_or(0))
+    _ => (0, 0)
+  }
+  self.outbox.tell(CoreEvent::ThreadReadChanged(st, thread, read, unread))
+}
+
+/// The read asked of `thread` taken by its station: the rows it cleared stay as they are.
+fn ClientCore::settle_read_asked(self : ClientCore, st : String, thread : Int) -> Unit {
+  self.let_go_read_asked(st, thread)
+  if self.read_recovery.asked.get(rr_thread_key(st, thread)).is_none() {
+    return
+  }
+  self.read_recovery.asked.remove(rr_thread_key(st, thread))
+  let burst = sql::Burst::new(self.db)
+  let _ = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    let all = match read_asked_in(b) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(xs) => xs
+    }
+    let rest : Array[ReadAsked] = []
+    for a in all {
+      if !(a.station == st && a.thread == thread) { rest.push(a) }
+    }
+    if rest.length() == all.length() {
+      return sql::SqlResult::Ok(())
+    }
+    read_asked_write(b, rest)
+  })
+}
+
+/// The reads asked of `only` (or every one where none) that their station never took: the rows they cleared put back
+/// unread where their last message is past how far the station took the read. Answers the threads put back.
+/// `left_over`: only those a run before left (as this run starts), none this run asked.
+fn ClientCore::undo_read_asked(self : ClientCore, only : Option[(String, Int)] = None, left_over : Bool = false) -> Array[(String, Int)] {
+  match only {
+    Some((st, th)) => {
+      self.let_go_read_asked(st, th)
+      if self.read_recovery.asked.get(rr_thread_key(st, th)).is_none() {
+        return []
+      }
+      self.undo_read_asked_if(fn(s : String, t : Int) -> Bool { s == st && t == th })
+    }
+    None => if left_over {
+      self.undo_read_asked_if(fn(s : String, t : Int) -> Bool { self.read_recovery.asked.get(rr_thread_key(s, t)).is_none() })
+    } else {
+      self.undo_read_asked_if(fn(_s : String, _t : Int) -> Bool { true })
+    }
+  }
+}
+
+/// The reads asked of station `st`, or of a station of workspace `ws`, put back as their station took them: what is
+/// asked under an authorization or a link let go of is never taken.
+pub fn ClientCore::undo_read_asked_of(self : ClientCore, st : String = "", ws : String = "") -> Unit {
+  // (none asked of it this run: nothing read of the database, a purge doing no I/O)
+  let mut any = false
+  for k in self.read_recovery.asked.keys() {
+    let sep = k.index_of("\u{01}")
+    if sep > 0 {
+      let s = k.slice(0, sep)
+      if s == st || (ws.length() > 0 && self.membership.station_workspace(s, fallback_ws=self.workspace) == ws) {
+        self.let_go_read_asked(s, base_codec::parse_int64_str(k.slice(sep + 1, k.length())).unwrap_or(0L).to_int())
+        any = true
+      }
+    }
+  }
+  if !any {
+    return
+  }
+  let _ = self.undo_read_asked_if(fn(s : String, _t : Int) -> Bool {
+    s == st || (ws.length() > 0 && self.membership.station_workspace(s, fallback_ws=self.workspace) == ws)
+  })
+}
+
+fn ClientCore::undo_read_asked_if(self : ClientCore, mine : (String, Int) -> Bool) -> Array[(String, Int)] {
+  let undone : Array[(String, Int)] = []
+  let burst = sql::Burst::new(self.db)
+  let res = burst.in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+    let all = match read_asked_in(b) {
+      sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+      sql::SqlResult::Ok(xs) => xs
+    }
+    let rest : Array[ReadAsked] = []
+    for a in all {
+      if !mine(a.station, a.thread) {
+        rest.push(a)
+        continue
+      }
+      let taken = read_taken_in(b, a.station, a.thread)
+      for r in a.rows {
+        let tone = match r.1 { Some(t) => base_codec::json_str(t); None => base_codec::json_null() }
+        match b.run(store::sql_chat_row_unread_again(), params=[tone, base_codec::json_str(a.station), base_codec::json_str(r.0), base_codec::json_int(taken)]) {
+          sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+          sql::SqlResult::Ok(_) => ()
+        }
+      }
+      undone.push((a.station, a.thread))
+    }
+    if rest.length() == all.length() {
+      return sql::SqlResult::Ok(())
+    }
+    read_asked_write(b, rest)
+  })
+  match res {
+    sql::SqlResult::Err(_) => []
+    sql::SqlResult::Ok(_) => {
+      for u in undone {
+        self.read_recovery.asked.remove(rr_thread_key(u.0, u.1))
+        self.let_go_read_asked(u.0, u.1)
+        self.mark_thread_rows_dirty(u.0, u.1)
+        self.tell_rows_read(u.0, u.1)
+      }
+      undone
+    }
+  }
+}
+
+/// A read asked of `thread` settled, taken or not: its station's rows made as the station says from now.
+fn ClientCore::let_go_read_asked(self : ClientCore, st : String, thread : Int) -> Unit {
+  match self.station_events(st) {
+    Some(ev) => ev.woke.reads_asked.remove(thread)
+    None => ()
+  }
+}

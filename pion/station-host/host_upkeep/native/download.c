@@ -121,9 +121,26 @@ static int write_chunk(void *ctx, const uint8_t *p, size_t n) {
   return 1;
 }
 
+static int is_local_http_error(const char *err) {
+  if (!err || !err[0]) return 0;
+  return strcmp(err, "cancelled") == 0
+    || strcmp(err, "the answer is too large") == 0
+    || strcmp(err, "the answer could not be kept") == 0
+    || strcmp(err, "the CA file SSL_CERT_FILE or NODE_EXTRA_CA_CERTS names cannot be read") == 0
+    || strcmp(err, "unsupported URL") == 0
+    || strcmp(err, "too many redirects") == 0
+    || strcmp(err, "unsupported redirect") == 0
+    || strcmp(err, "out of memory") == 0
+    || strcmp(err, "the network shell did not start") == 0
+    || strcmp(err, "no stream") == 0;
+}
+
 // dest must be a new file in the actor's private staging directory. `connect_to`: its cloud entry ("": none).
-int upkeep_download(const char *url, const char *dest, int64_t limit,
-                    const char *sha, const char *connect_to, int wake, int timeout_ms) {
+// Returns 1 on 2xx + valid size/SHA, -1 on transport/timeout error, 0 on HTTP non-2xx (*status_out set) or local/SHA error.
+int upkeep_download_status(const char *url, const char *dest, int64_t limit,
+                           const char *sha, const char *connect_to, int wake, int timeout_ms,
+                           int32_t *status_out) {
+  if (status_out) *status_out = 0;
   if (!url || !dest || !sha || limit < 0 || wake < 0 || timeout_ms <= 0) return 0;
   wchar_t *wdest = dl_utf8_to_wide(dest);
   if (!wdest) return 0;
@@ -150,7 +167,10 @@ int upkeep_download(const char *url, const char *dest, int64_t limit,
   rq.sink_ctx = &s;
   hn_response rs;
   memset(&rs, 0, sizeof(rs));
-  int ok = hn_http(&rq, &rs) && rs.status >= 200 && rs.status < 300;
+  int http_ok = hn_http(&rq, &rs);
+  int ok = http_ok && rs.status >= 200 && rs.status < 300;
+  int net_err = !http_ok && !is_local_http_error(rs.error);
+  if (http_ok && !ok && status_out) *status_out = (int32_t)rs.status;
   hn_response_free(&rs);
   if (ok && sha[0]) {
     char hex[65];
@@ -164,7 +184,12 @@ int upkeep_download(const char *url, const char *dest, int64_t limit,
   if (!CloseHandle(h)) ok = 0;
   if (!ok) DeleteFileW(wdest);
   free(wdest);
-  return ok;
+  return ok ? 1 : (net_err ? -1 : 0);
+}
+
+int upkeep_download(const char *url, const char *dest, int64_t limit,
+                    const char *sha, const char *connect_to, int wake, int timeout_ms) {
+  return upkeep_download_status(url, dest, limit, sha, connect_to, wake, timeout_ms, NULL) == 1;
 }
 
 char *upkeep_private_dir(const char *parent, int *length) {
@@ -205,22 +230,43 @@ static int write_chunk(void *ctx, const uint8_t *p, size_t n) {
   return 1;
 }
 
+static int is_local_http_error(const char *err) {
+  if (!err || !err[0]) return 0;
+  return strcmp(err, "cancelled") == 0
+    || strcmp(err, "the answer is too large") == 0
+    || strcmp(err, "the answer could not be kept") == 0
+    || strcmp(err, "the CA file SSL_CERT_FILE or NODE_EXTRA_CA_CERTS names cannot be read") == 0
+    || strcmp(err, "unsupported URL") == 0
+    || strcmp(err, "too many redirects") == 0
+    || strcmp(err, "unsupported redirect") == 0
+    || strcmp(err, "out of memory") == 0
+    || strcmp(err, "the network shell did not start") == 0
+    || strcmp(err, "no stream") == 0;
+}
+
 // dest must be a new file in the actor's private staging directory. `connect_to`: its cloud entry ("": none).
-int upkeep_download(const char *url, const char *dest, int64_t limit,
-                    const char *sha, const char *connect_to, int wake, int timeout_ms) {
+// Returns 1 on 2xx + valid size/SHA, -1 on transport/timeout error, 0 on HTTP non-2xx (*status_out set) or local/SHA error.
+int upkeep_download_status(const char *url, const char *dest, int64_t limit,
+                           const char *sha, const char *connect_to, int wake, int timeout_ms,
+                           int32_t *status_out) {
+  if (status_out) *status_out = 0;
   if (limit < 0 || wake < 0 || timeout_ms <= 0) return 0;
   int fd = open(dest, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
   if (fd < 0) return 0;
   struct sink s = { .out = fdopen(fd, "wb"), .limit = limit };
   sha_init(&s.digest);
   int ok = 0;
+  int net_err = 0;
   if (s.out) {
     hn_request rq = {
       .method = "GET", .url = url, .headers = "User-Agent: stillfail-station", .timeout_ms = timeout_ms,
       .follow = 1, .connect_to = connect_to, .wake = wake, .sink = write_chunk, .sink_ctx = &s,
     };
     hn_response rs;
-    ok = hn_http(&rq, &rs) && rs.status >= 200 && rs.status < 300;
+    int http_ok = hn_http(&rq, &rs);
+    ok = http_ok && rs.status >= 200 && rs.status < 300;
+    net_err = !http_ok && !is_local_http_error(rs.error);
+    if (http_ok && !ok && status_out) *status_out = (int32_t)rs.status;
     hn_response_free(&rs);
     if (ok && sha[0]) {
       char hex[65];
@@ -236,7 +282,12 @@ int upkeep_download(const char *url, const char *dest, int64_t limit,
     if (fclose(s.out)) ok = 0;
   } else { close(fd); }
   if (!ok) unlink(dest);
-  return ok;
+  return ok ? 1 : (net_err ? -1 : 0);
+}
+
+int upkeep_download(const char *url, const char *dest, int64_t limit,
+                    const char *sha, const char *connect_to, int wake, int timeout_ms) {
+  return upkeep_download_status(url, dest, limit, sha, connect_to, wake, timeout_ms, NULL) == 1;
 }
 
 char *upkeep_private_dir(const char *parent, int *length) {

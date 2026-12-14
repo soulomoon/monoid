@@ -1,0 +1,431 @@
+import "base_codec"
+import "host_runtime"
+import "station_connects"
+
+// A Feishu connect's long connection (`station/src/feishu/surface.ts` `runSocket`, `catchUp`, `heard`): kept up with
+// backoff, pinged with Feishu's own control frame and a WebSocket ping as it opens and every `FEISHU_PING_MS`, taken
+// for dead after `FEISHU_STALE_MS` with nothing heard (`slack_liveness.pion`'s `SlackSocketLiveness`, as Node's
+// connects/surface.ts serves both). A data frame of an event or a card is put together from its parts
+// (`FeishuParts`), handed on and answered only once the sessions actor kept it. As it opens, what was said in the
+// chats with a conversation while the station was away is read again (`feishu_catch_up`) beside the live frames,
+// never holding them up, and each message heard holds its chat's reconnect position until kept (`FeishuSeenTracker`).
+
+let FEISHU_PING_MS : Int64 = 15000L
+let FEISHU_STALE_MS : Int64 = 45000L
+let FEISHU_CATCH_UP_PAGES : Int = 10
+
+// Each connect's tenant as its events say it (`header.tenant_key`), naming the surface of what is read again too.
+let FEISHU_TENANTS : Mutex[Map[String, String]] = Mutex::new(Map::new())
+
+fn feishu_tenant_heard(connect : String, tenant : String) -> Unit {
+  if connect == "" || tenant == "" { return }
+  let g = FEISHU_TENANTS.lock()
+  g.set(connect, tenant)
+  FEISHU_TENANTS.unlock()
+}
+
+fn feishu_tenant_of(connect : String) -> String {
+  let g = FEISHU_TENANTS.lock()
+  let t = g.get(connect).unwrap_or("")
+  FEISHU_TENANTS.unlock()
+  t
+}
+
+fn feishu_fetch_bot_open_id(
+  w : World,
+  stop : host_runtime::CancelToken,
+  base : String,
+  tenant_token : String,
+) -> String {
+  match http_request_cancel(w, stop, "GET", base + "/open-apis/bot/v3/info", [("Authorization", "Bearer " + tenant_token)], "", 10000) {
+    Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+      Ok(bj) => {
+        let code_ok = match base_codec::json_get(bj, "code") { Some(Num(n, _)) => n == 0.0; _ => false }
+        if !code_ok { return "" }
+        let bot = match base_codec::json_get(bj, "bot") {
+          Some(Obj(fs)) => base_codec::json_obj(fs)
+          _ => base_codec::json_get(base_codec::json_get(bj, "data").unwrap_or(base_codec::json_null()), "bot").unwrap_or(base_codec::json_null())
+        }
+        j_str(bot, "open_id")
+      }
+      Err(_) => ""
+    }
+    _ => ""
+  }
+}
+
+fn feishu_build_inbound_event(
+  cfg : LiveConnectConfig,
+  tenant : String,
+  msg : base_codec::Json,
+  parsed : station_connects::FeishuInbound,
+  thread_ts : String,
+) -> ConnectInboundEvent {
+  let surface = if tenant != "" { "feishu:" + tenant } else { "feishu" }
+  ConnectInboundEvent::{
+    kind: "feishu",
+    connect_id: cfg.id,
+    workspace: cfg.workspace,
+    surface: surface,
+    channel: parsed.chat_id,
+    thread_ts: thread_ts,
+    message_ts: parsed.message_id,
+    author: if parsed.user != "" { parsed.user } else { "feishu-user" },
+    text: parsed.text,
+    attachments: None,
+    is_mention: parsed.addressed,
+    bind_runtime: cfg.bind_runtime,
+    bind_profile: cfg.bind_profile,
+    explicit_runtime: "",
+    explicit_model: "",
+    ack: None,
+    files_json: feishu_inbound_files_json(msg, parsed.message_id),
+    quoted: parsed.parent_id.unwrap_or(""),
+    from_bot: parsed.from_bot,
+  }
+}
+
+// This bot's open_id as far as known, and when Feishu may be asked it again after it did not say.
+struct FeishuBot {
+  mut open_id : String
+  mut next_us : Int64
+}
+
+fn FeishuBot::open_id_now(bot : Mutex[FeishuBot]) -> String {
+  let b = bot.lock()
+  let oid = b.open_id
+  bot.unlock()
+  oid
+}
+
+// What one connection hands each message it hears with (live or read again).
+struct FeishuLink {
+  data_dir : String
+  base : String
+  tenant_token : String
+  people : PeopleNames
+  inbound : Channel[ConnectInboundEvent]
+  seen : FeishuSeenTracker
+  stop : host_runtime::CancelToken
+}
+
+// One message heard (`surface.ts` `heard`): its chat's position held before it, its conversation found, handed to the
+// sessions actor; true once kept there, its hold then let go. One not kept keeps its hold: Feishu gives a live one
+// again, a catch-up reads it again.
+fn feishu_heard(
+  w : World,
+  link : FeishuLink,
+  cfg : LiveConnectConfig,
+  chat_topics : Map[String, Bool],
+  tenant : String,
+  msg : base_codec::Json,
+  parsed : station_connects::FeishuInbound,
+) -> Bool {
+  let stop = link.stop
+  let hold = link.seen.taking(parsed.chat_id, parsed.message_id, parsed.create_time_ms)
+  let msg_thread_id = parsed.topic.unwrap_or("")
+  let root_id = parsed.root_id.unwrap_or("")
+  let is_topic_group = if msg_thread_id != "" && !parsed.p2p {
+    let fallback = !cfg.feishu_threads && feishu_threads_topic_root(link.data_dir, cfg.id, root_id).is_none()
+    feishu_chat_topic_cached(chat_topics, parsed.chat_id, fn() -> Option[base_codec::Json] {
+      match http_request_cancel(w, stop, "GET", link.base + "/open-apis/im/v1/chats/" + url_encode_form_part(parsed.chat_id), [("Authorization", "Bearer " + link.tenant_token)], "", 10000) {
+        Ok((st, body, _)) if st >= 200 && st < 300 => feishu_parse_chat_info_ok(body)
+        _ => None
+      }
+    }, fallback)
+  } else { false }
+  let thread_ts = feishu_inbound_thread_ts(link.data_dir, cfg.id, parsed.chat_id, parsed.message_id, msg_thread_id, root_id, parsed.p2p, is_topic_group, cfg.feishu_threads, cfg.feishu_direct_threads, parsed.addressed, parsed.fresh)
+  let ev_item = feishu_build_inbound_event(cfg, tenant, msg, parsed, thread_ts)
+  match parsed.parent_id {
+    Some(pid) if pid != "" => feishu_record_inbound_parent(cfg.id, parsed.message_id, pid)
+    _ => ()
+  }
+  let asked_at = clock_monotonic_us()
+  feishu_learn_person(w, stop, link.people, link.base, link.tenant_token, cfg.id, ev_item.author)
+  // (answered only once the sessions actor or the station it went to took it: else Feishu gives it again, kept once
+  // by its id)
+  let taken = inbound_taken(link.inbound, ev_item, stop, wait_ms=inbound_taken_left(asked_at))
+  if taken {
+    link.seen.kept(hold)
+  } else if !host_runtime::cancelled(stop) {
+    io_eprintln(w, "feishu: a message not answered, not kept in time; Feishu gives it again: " + parsed.message_id)
+  }
+  taken
+}
+
+// Feishu's ping and the socket's (`surface.ts` `ping`, `socket.ping()`); false when the socket would not take them.
+fn feishu_ws_ping(ws : Int64, service : Int) -> Bool {
+  ws_write_bytes(ws, 2, feishu_frame_ping(service)) && ws_write_bytes(ws, 9, Bytes::new(0))
+}
+
+// The next binary frame, pinging as `live` says meanwhile; anything heard (a frame, a ping, a pong) keeps the socket
+// alive. (8, _) once it was quiet too long or a ping could not go, as for a socket the peer closed.
+fn feishu_ws_read_live(ws : Int64, service : Int, cancel_fd : Int, stop : host_runtime::CancelToken, live : SlackSocketLiveness) -> (Int, Bytes) {
+  while !host_runtime::cancelled(stop) {
+    match live.step(clock_monotonic_us() / 1000L) {
+      StaleDisconnect => return (8, Bytes::new(0))
+      SendPing => {
+        if !feishu_ws_ping(ws, service) { return (8, Bytes::new(0)) }
+      }
+      Wait(ms) => {
+        let (op, data) = ws_read_once(ws, cancel_fd, ms)
+        if op == -1 { continue }
+        if op < 0 || op == 8 { return (op, data) }
+        live.on_heard(clock_monotonic_us() / 1000L)
+        if op == 2 { return (2, data) }
+      }
+    }
+  }
+  (-2, Bytes::new(0))
+}
+
+// One page of a chat's messages from `since_ms` (`GET /open-apis/im/v1/messages`, oldest first).
+fn feishu_list_messages(w : World, link : FeishuLink, chat : String, since_ms : Int64, token : String) -> Result[base_codec::Json, String] {
+  let page = if token != "" { "&page_token=" + url_encode_form_part(token) } else { "" }
+  let query = "container_id_type=chat&container_id=" + url_encode_form_part(chat) + "&start_time=" + (since_ms / 1000L).to_string()
+  let url = link.base + "/open-apis/im/v1/messages?" + query + "&sort_type=ByCreateTimeAsc&page_size=50" + page
+  match http_request_cancel(w, link.stop, "GET", url, [("Authorization", "Bearer " + link.tenant_token)], "", 30000) {
+    Ok((st, body, _)) => {
+      let j = feishu_check_json_response(st, body, "Feishu messages")?
+      Ok(base_codec::json_get(j, "data").unwrap_or(base_codec::json_obj([])))
+    }
+    Err(e) => Err(e)
+  }
+}
+
+// Where a chat's catch-up left off reading (`surface.ts` `catchUps`): from `since`, kept through `through`, the page
+// token to go on from. Kept for the worker's life, so a run cut at its pages goes on from there the next time.
+struct FeishuCatchUpAt {
+  since : Int64
+  through : Int64
+  token : String
+}
+
+// What was said in the chats with a conversation while the station was not connected (`surface.ts` `catchingUp`),
+// heard as if it had come: every chat held before the first request, at most `FEISHU_CATCH_UP_PAGES` pages each,
+// a page's token taken only once all of its messages were kept; one failed or not kept stops the run, which leaves
+// each chat's position where it was safely kept. Ends as `link.stop` does (the connection's), its holds let go.
+fn feishu_catch_up(w : World, link : FeishuLink, cfg : LiveConnectConfig, bot_open_id : String, reads : Mutex[Map[String, FeishuCatchUpAt]]) -> Unit {
+  let runs : Array[(String, FeishuCatchUpAt, station_connects::FeishuCatchUpToken)] = []
+  let positions = link.seen.conversations()
+  let g = reads.lock()
+  for cp in positions {
+    let (chat, since) = cp
+    if since <= 0L { continue }
+    let at = g.get(chat).unwrap_or(FeishuCatchUpAt::{ since, through: since, token: "" })
+    g.set(chat, at)
+    runs.push((chat, at, link.seen.catching_up(chat, since)))
+  }
+  reads.unlock()
+  let chat_topics : Map[String, Bool] = Map::new()
+  let tenant = feishu_tenant_of(cfg.id)
+  let throughs : Array[Int64] = []
+  let completes : Array[Bool] = []
+  for r in runs { let (_, at, _) = r; throughs.push(at.through); completes.push(false) }
+  let mut failed = false
+  for i in 0..<runs.length() {
+    if failed { break }
+    let (chat, first, _) = runs[i]
+    let mut token = first.token
+    let forget = fn() -> Unit { let m = reads.lock(); let _ = m.remove(chat); reads.unlock() }
+    let mut page = 0
+    while page < FEISHU_CATCH_UP_PAGES && !host_runtime::cancelled(link.stop) {
+      page = page + 1
+      let d = match feishu_list_messages(w, link, chat, first.since, token) {
+        Ok(d) => d
+        Err(e) => {
+          // (a page token may have expired meanwhile: the next run reads from the safe position, not from it)
+          forget()
+          if !host_runtime::cancelled(link.stop) { io_eprintln(w, "feishu: what was said while away not read: " + e) }
+          failed = true
+          break
+        }
+      }
+      match base_codec::json_get(d, "items") {
+        Some(Arr(items)) => {
+          for item in items {
+            if host_runtime::cancelled(link.stop) { failed = true; break }
+            let ev = station_connects::feishu_listed_as_event(item)
+            match station_connects::feishu_parse_message_for_app(ev, bot_open_id, cfg.feishu_app_id) {
+              Some(m) if m.create_time_ms > first.since => {
+                let msg = base_codec::json_get(ev, "message").unwrap_or(base_codec::json_null())
+                if !feishu_heard(w, link, cfg, chat_topics, tenant, msg, m) { failed = true; break }
+                if m.create_time_ms > throughs[i] { throughs[i] = m.create_time_ms }
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
+      if failed { break }
+      if !(base_codec::json_get(d, "has_more") is Some(Bool(true))) { completes[i] = true; forget(); break }
+      token = j_str(d, "page_token")
+      if token == "" { forget(); break }
+      let m = reads.lock()
+      m.set(chat, FeishuCatchUpAt::{ since: first.since, through: throughs[i], token })
+      reads.unlock()
+    }
+  }
+  // (failed or unstarted chats keep their positions for the next run, and where they read through)
+  for i in 0..<runs.length() {
+    let (chat, _, run) = runs[i]
+    let m = reads.lock()
+    match m.get(chat) {
+      Some(at) => m.set(chat, FeishuCatchUpAt::{ ..at, through: throughs[i] })
+      None => ()
+    }
+    reads.unlock()
+    link.seen.caught_up(run, throughs[i], completes[i])
+  }
+}
+
+// One frame of an event or a card, its parts put together, handed on; its answer to write, or None to leave it
+// unanswered (not taken: Feishu gives it again).
+fn feishu_take_frame(
+  w : World,
+  link : FeishuLink,
+  cfg : LiveConnectConfig,
+  bot : Mutex[FeishuBot],
+  chat_topics : Map[String, Bool],
+  env : base_codec::Json,
+) -> Option[Option[String]] {
+  let hdr = base_codec::json_get(env, "header").unwrap_or(base_codec::json_null())
+  let tenant = j_str(hdr, "tenant_key")
+  feishu_tenant_heard(cfg.id, tenant)
+  let kind = j_str(hdr, "event_type")
+  if kind == "card.action.trigger" { return Some(feishu_run_card_action(cfg, hdr, env, link.inbound)) }
+  if kind != "im.message.receive_v1" { return Some(None) }
+  let ev = base_codec::json_get(env, "event").unwrap_or(base_codec::json_null())
+  let msg = base_codec::json_get(ev, "message").unwrap_or(base_codec::json_null())
+  let b = bot.lock()
+  let known = b.open_id
+  let next_us = b.next_us
+  bot.unlock()
+  let mut bot_open_id = known
+  if bot_open_id == "" && j_str(msg, "chat_type") != "p2p" && clock_monotonic_us() >= next_us {
+    let oid = feishu_fetch_bot_open_id(w, link.stop, link.base, link.tenant_token)
+    if host_runtime::cancelled(link.stop) { return None }
+    let g = bot.lock()
+    g.open_id = oid
+    if oid == "" { g.next_us = clock_monotonic_us() + 5000000L }
+    bot.unlock()
+    bot_open_id = oid
+  }
+  match station_connects::feishu_parse_message_for_app(ev, bot_open_id, cfg.feishu_app_id) {
+    None => Some(None)
+    Some(parsed) => if feishu_heard(w, link, cfg, chat_topics, tenant, msg, parsed) { Some(None) } else { None }
+  }
+}
+
+pub fn run_feishu_worker(
+  w : World,
+  data_dir : String,
+  cfg : LiveConnectConfig,
+  handle : ConnectsHandle,
+  inbound : Channel[ConnectInboundEvent],
+  on_change : Channel[Bool],
+  stop : host_runtime::CancelToken,
+  ping_ms~ : Int64 = FEISHU_PING_MS,
+  stale_ms~ : Int64 = FEISHU_STALE_MS,
+) -> Unit {
+  let base = feishu_base_url(w, cfg.feishu_domain)
+  let mut backoff = 500L
+  let chat_topics : Map[String, Bool] = Map::new()
+  let bot : Mutex[FeishuBot] = Mutex::new(FeishuBot::{ open_id: cfg.feishu_bot_open_id, next_us: 0L })
+  let seen = FeishuSeenTracker::new(data_dir, cfg.id)
+  let reads : Mutex[Map[String, FeishuCatchUpAt]] = Mutex::new(Map::new())
+  let parts = FeishuParts::new()
+  while !host_runtime::cancelled(stop) {
+    // 1. Fetch tenant_access_token
+    let tenant_token = match feishu_tenant_token_cancel(w, stop, base, cfg.feishu_app_id, cfg.feishu_app_secret) {
+      Ok(tok) => tok
+      Err(_) => {
+        if host_runtime::cancelled(stop) { break }
+        let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("tenant token failed"))
+        sleep_cancellable(w, stop, backoff)
+        backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+        continue
+      }
+    }
+    // 1b. Resolve bot open_id if not already cached or persisted in config.json.
+    if FeishuBot::open_id_now(bot) == "" {
+      let oid = feishu_fetch_bot_open_id(w, stop, base, tenant_token)
+      let g = bot.lock()
+      g.open_id = oid
+      g.next_us = 0L
+      bot.unlock()
+      if host_runtime::cancelled(stop) { break }
+    }
+    // 2. Request WS endpoint
+    let ep_body = base_codec::json_stringify(base_codec::json_obj([
+      ("AppID", base_codec::json_str(cfg.feishu_app_id)),
+      ("AppSecret", base_codec::json_str(cfg.feishu_app_secret)),
+    ]))
+    let ws_url = match http_request_cancel(w, stop, "POST", base + "/callback/ws/endpoint", [("Content-Type", "application/json; charset=utf-8")], ep_body, 15000) {
+      Ok((st, body, _)) if st >= 200 && st < 300 => match base_codec::json_parse(body) {
+        Ok(j) => j_str(base_codec::json_get(j, "data").unwrap_or(base_codec::json_null()), "URL")
+        Err(_) => ""
+      }
+      _ => ""
+    }
+    if host_runtime::cancelled(stop) { break }
+    if ws_url == "" {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("ws endpoint failed"))
+      sleep_cancellable(w, stop, backoff)
+      backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+      continue
+    }
+    let ws = hc_ws_connect(ws_url.as_cstr(), 15000)
+    if ws == 0L {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::TransientError("feishu ws connect failed"))
+      sleep_cancellable(w, stop, backoff)
+      backoff = if backoff < 8000L { backoff * 2L } else { 8000L }
+      continue
+    }
+    backoff = 500L
+    let _ = handle.apply_socket_event(cfg.id, SocketEvent::Opened(cfg.feishu_app_id))
+    let _ = on_change.send(true)
+    let service = feishu_ws_service_id(ws_url)
+    let cancel_fd = host_runtime::subscribe(stop)
+    let live = SlackSocketLiveness::new(clock_monotonic_us() / 1000L, ping_ms=ping_ms, stale_ms=stale_ms)
+    // (what this connection reads again ends with it: the next one reads on from the positions kept)
+    let conn = host_runtime::CancelToken::new()
+    let link = FeishuLink::{ data_dir, base, tenant_token, people: handle.people, inbound, seen, stop: conn }
+    scope(w, fn(conn_scope : Scope) -> Unit {
+      let alive = feishu_ws_ping(ws, service)
+      if alive {
+        let c = cfg
+        let l = link
+        let bot_now = FeishuBot::open_id_now(bot)
+        spawn(conn_scope, fn() -> Unit {
+          feishu_catch_up(w, move l, move c, bot_now, reads)
+        })
+      }
+      while alive && !host_runtime::cancelled(stop) {
+        let (op, data) = feishu_ws_read_live(ws, service, cancel_fd, stop, live)
+        if op != 2 { break }
+        let frame = match feishu_frame_decode(data) { Ok(f) => f; Err(_) => continue }
+        if frame.method != FEISHU_DATA { continue }
+        let kind = feishu_frame_header(frame, "type").unwrap_or("")
+        if kind != "event" && kind != "card" { continue }
+        let now = clock_monotonic_us() / 1000L
+        parts.drop_before(now - FEISHU_PARTS_TTL_MS)
+        let whole = match parts.add(frame, now) { Some(b) => b; None => continue }
+        let env = match base_codec::json_parse(whole.to_string()) { Ok(j) => j; Err(_) => continue }
+        match feishu_take_frame(w, FeishuLink::{ ..link, stop }, cfg, bot, chat_topics, env) {
+          Some(answer) => { let _ = ws_write_bytes(ws, 2, feishu_frame_ack_data(frame, answer)) }
+          None => ()
+        }
+      }
+      host_runtime::cancel(conn)
+    })
+    if cancel_fd >= 0 { host_runtime::unsubscribe(w, stop, cancel_fd) }
+    hc_ws_close(ws)
+    if !host_runtime::cancelled(stop) {
+      let _ = handle.apply_socket_event(cfg.id, SocketEvent::Closed("disconnected"))
+      let _ = on_change.send(true)
+      sleep_cancellable(w, stop, backoff)
+    }
+  }
+}

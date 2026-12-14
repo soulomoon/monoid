@@ -17,7 +17,7 @@ import { type Answers, base, entry, session, started, threadView } from "./stati
 const N = 2000;
 const ST = "ws/st";
 const reply = (n: number) =>
-  `## 第 ${n} 步\n\n改了 \`src/a${n}.ts\`，**测试**过了。见 https://app.still.fail/o/ws/st/${(n % 40) + 100} 和 https://app.still.fail/o/ws/st/old-${n % 30}\n\n- 一\n- 二\n\n\`\`\`ts\nconst x = ${n};\n\`\`\``;
+  `## 第 ${n} 步\n\n改了 \`src/a${n}.ts\`，**测试**过了。见 https://stillfail.test/o/ws/st/${(n % 40) + 100} 和 https://stillfail.test/o/ws/st/old-${n % 30}\n\n- 一\n- 二\n\n\`\`\`ts\nconst x = ${n};\n\`\`\``;
 
 function account(): Answers {
   const answers = base();

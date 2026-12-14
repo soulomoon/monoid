@@ -15,7 +15,13 @@
 //   (`plugin:<id>:<uid>`, `plugin:<id>:thread:<channel>`);
 // - responses and frames that would carry a secret's plaintext into the plugin are stopped
 //   before delivery (`secret_echo_blocked`), so none crosses even when a server reflects it;
-// - `violations`: every refused effect or broken rule, `code: message`.
+// - `violations`: every refused effect or broken rule, `code: message`;
+// - `transcripts`: what a speech-to-text session said it heard, in order.
+//
+// A `provider.stt` session is driven as a host drives one (`stt_start`, `stt_audio`, `stt_frame`,
+// `stt_end`): the harness keeps its sockets and `state`, hands live audio to a `stream` provider
+// as it comes and buffers it for a `batch` one, whose single wake is `stt_end` (`commit`) with the
+// whole recording.
 //
 // The plugin is a driver `(op, request) -> answer` over JSON text: a native `Plugin::handle` in
 // unit tests, or a Wasm engine running the built module.
@@ -55,7 +61,17 @@ pub struct WsConn {
   pub url : String
   pub handshake : Array[proto::Header]
   mut open : Bool
+  /// Text messages sent, in order.
   pub sent : Array[String]
+  /// Binary messages sent, each its bytes (decoded from the effect's base64), in order.
+  pub binary : Array[String]
+}
+
+/// What a speech-to-text session said it heard (`EmitTranscript`), as the host takes it.
+pub struct Transcript {
+  pub segment : Int64
+  pub text : String
+  pub final_ : Bool
 }
 
 pub fn WsConn::is_open(self : WsConn) -> Bool {
@@ -66,6 +82,8 @@ struct PendingTimer {
   id : Int64
   due_ms : Int64
   seq : Int64
+  /// Set by a speech-to-text session's op (fired as `OP_STT_TIMER`), else a connect's.
+  stt : Bool
 }
 
 pub struct Outcome {
@@ -103,7 +121,7 @@ pub let MAX_TIMER_CALLBACKS : Int = 1024
 pub struct Harness {
   pub manifest : proto::Manifest
   mut driver : (Int, String) -> String
-  pub config : proto::Json
+  pub mut config : proto::Json
   mut now : Int64
   routes : Array[HttpRoute]
   dns : Map[String, Array[String]]
@@ -129,6 +147,16 @@ pub struct Harness {
   mut stopped : Bool
   /// The class of the op being served (`Unknown` between calls), for synchronous host imports.
   mut serving : proto::OpClass
+  pub transcripts : Array[Transcript]
+  /// The speech-to-text session under way ("" with none), the state its last answer said, and a `batch` provider's
+  /// audio held until `stt_end`.
+  mut stt_id : String
+  mut stt_state : String
+  stt_audio : StringBuilder
+  mut stt_audio_bytes : Int
+  mut stt_seq : Int64
+  /// What this host lets the plugin reach beyond its manifest (a station's: nothing; `allow_loopback` plays an app).
+  mut net_opts : proto::NetOpts
 }
 
 pub fn Harness::new(manifest : proto::Manifest, driver : (Int, String) -> String) -> Harness {
@@ -160,6 +188,13 @@ pub fn Harness::new(manifest : proto::Manifest, driver : (Int, String) -> String
     calls: 0,
     stopped: false,
     serving: proto::OpClass::Unknown,
+    transcripts: [],
+    stt_id: "",
+    stt_state: "",
+    stt_audio: StringBuilder::new(),
+    stt_audio_bytes: 0,
+    stt_seq: 0L,
+    net_opts: proto::NetOpts::station(),
   }
 }
 
@@ -178,6 +213,11 @@ pub fn Harness::of_text(manifest_text : String, driver : (Int, String) -> String
 }
 
 // ---- the test clock and fixtures ----
+
+/// The plugin's public configuration, handed with every op.
+pub fn Harness::set_config(self : Harness, cfg : proto::Json) -> Unit {
+  self.config = cfg
+}
 
 pub fn Harness::now_ms(self : Harness) -> Int64 {
   self.now
@@ -228,6 +268,11 @@ fn Harness::secret_values(self : Harness) -> Array[String] {
 /// Replaces the plugin (a test whose driver calls `host_import` builds the harness first).
 pub fn Harness::set_driver(self : Harness, driver : (Int, String) -> String) -> Unit {
   self.driver = driver
+}
+
+/// Plays an app whose person let this plugin reach their own local services on `ports` (`NetOpts::local`).
+pub fn Harness::allow_loopback(self : Harness, ports : Array[Int]) -> Unit {
+  self.net_opts = proto::NetOpts::local(ports)
 }
 
 pub fn Harness::refuse_ws(self : Harness, url : String) -> Unit {
@@ -336,6 +381,19 @@ fn Harness::envelope(self : Harness, op : Int, req : proto::Json) -> proto::Json
       }
       with_fields(req, [("nowMs", proto::Json::Int(self.now)), ("config", self.config), ("wsConns", proto::Json::Arr(conns))])
     }
+    proto::OpClass::Stt => {
+      let conns : Array[proto::Json] = []
+      for id in self.open_conns() {
+        conns.push(proto::Json::Int(id))
+      }
+      let base = [("sessionId", proto::js(self.stt_id)), ("nowMs", proto::Json::Int(self.now)), ("config", self.config)]
+      // (the op beginning the session is told no state; every other its sockets and the state its last answer said)
+      if op != proto::OP_STT_START {
+        base.push(("state", proto::js(self.stt_state)))
+        base.push(("wsConns", proto::Json::Arr(conns)))
+      }
+      with_fields(req, base)
+    }
     _ => with_fields(req, [("nowMs", proto::Json::Int(self.now)), ("config", self.config)])
   }
 }
@@ -354,6 +412,17 @@ pub fn Harness::call(self : Harness, op : Int, req : proto::Json) -> Outcome {
     return Outcome::{ result: proto::InvokeResult::Err("stopped", "the connect is stopped"), steps: 0 }
   }
   let out = self.run(cls, op, req)
+  if cls == proto::OpClass::Stt {
+    // (the host keeps what the session's answer says of its state; an answer saying none leaves it as it was)
+    match out.result {
+      proto::InvokeResult::Done(d) =>
+      match proto::jstr(d, "state") {
+        Some(st) => self.stt_state = st
+        None => ()
+      }
+      _ => ()
+    }
+  }
   if op == proto::OP_CONNECT_STOP {
     // A stopped connect gets no timer or frame until it is started again.
     self.stopped = true
@@ -443,7 +512,11 @@ pub fn Harness::advance(self : Harness, ms : Int64) -> Array[Outcome] {
     if t.due_ms > self.now {
       self.now = t.due_ms
     }
-    out.push(self.call(proto::OP_CONNECT_TIMER, proto::obj([("timer", proto::Json::Int(t.id))])))
+    if t.stt {
+      out.push(self.call(proto::OP_STT_TIMER, proto::obj([("timer", proto::Json::Int(t.id))])))
+    } else {
+      out.push(self.call(proto::OP_CONNECT_TIMER, proto::obj([("timer", proto::Json::Int(t.id))])))
+    }
   }
   self.now = target
   out
@@ -458,6 +531,110 @@ pub fn Harness::server_frame(self : Harness, conn : Int64, frame : String) -> Ou
   self.call(proto::OP_CONNECT_WS_FRAME, proto::obj([("conn", proto::Json::Int(conn)), ("frame", proto::js(frame))]))
 }
 
+// ---- speech-to-text sessions ----
+
+/// What the manifest says of its speech-to-text provider (None: it is none).
+pub fn Harness::stt_mode(self : Harness) -> String {
+  match self.manifest.contributes.stt {
+    Some(st) => st.mode
+    None => ""
+  }
+}
+
+/// Begins speech-to-text session `id`: 16 kHz mono `encoding` audio in `locale`, `hints` the words the person may say.
+pub fn Harness::stt_start(self : Harness, id : String, encoding : String, locale : String, hints : Array[String]) -> Outcome {
+  self.stt_id = id
+  self.stt_state = ""
+  self.stt_audio.reset()
+  self.stt_audio_bytes = 0
+  self.stt_seq = 0L
+  let hs : Array[proto::Json] = []
+  for h in hints {
+    hs.push(proto::js(h))
+  }
+  let req = proto::obj([
+    ("sampleRate", proto::Json::Int(16000L)),
+    ("channels", proto::Json::Int(1L)),
+    ("encoding", proto::js(encoding)),
+    ("locale", proto::js(locale)),
+    ("hints", proto::Json::Arr(hs)),
+  ])
+  let fields = proto::handshake_fields(self.manifest, proto::OP_STT_START, proto::api_supports_of("provider.stt"), true)
+  self.call(proto::OP_STT_START, with_fields(req, fields))
+}
+
+/// A piece of live audio (its bytes, `duration_ms` long). A `stream` provider is handed it as it comes
+/// (`OP_STT_AUDIO`); a `batch` one is not woken, the harness keeping it for `stt_end` within `MAX_STT_BATCH_AUDIO` (past
+/// it the session is cancelled, as a host cancels it). None where no op ran.
+pub fn Harness::stt_audio(self : Harness, bytes : String, duration_ms : Int64) -> Option[Outcome] {
+  let seq = self.stt_seq
+  self.stt_seq = self.stt_seq + 1L
+  if self.stt_mode() == "batch" {
+    if self.stt_audio_bytes + bytes.length() > proto::MAX_STT_BATCH_AUDIO {
+      self.violate("stt_too_long", "the recording is larger than a request may carry")
+      return Some(self.stt_end("cancel", ""))
+    }
+    self.stt_audio.write_string(bytes)
+    self.stt_audio_bytes = self.stt_audio_bytes + bytes.length()
+    return None
+  }
+  Some(
+    self.call(
+      proto::OP_STT_AUDIO,
+      proto::obj([("seq", proto::Json::Int(seq)), ("audioBase64", proto::js(proto::b64_encode(bytes))), ("durationMs", proto::Json::Int(duration_ms))]),
+    ),
+  )
+}
+
+/// A frame from the speech-to-text service on connection `conn` (`frame` a binary frame's bytes where `binary`).
+pub fn Harness::stt_frame(self : Harness, conn : Int64, frame : String, binary : Bool) -> Outcome {
+  if proto::echoes_secret(self.secret_values(), frame) {
+    self.violate("secret_echo_blocked", "a frame carrying a secret was not delivered")
+    return Outcome::{ result: proto::InvokeResult::Err("secret_echo_blocked", "frame withheld"), steps: 0 }
+  }
+  let said = if binary { proto::b64_encode(frame) } else { frame }
+  self.call(proto::OP_STT_WS_FRAME, proto::obj([("conn", proto::Json::Int(conn)), ("frame", proto::js(said)), ("binary", proto::Json::Bool(binary))]))
+}
+
+/// Ends the session: `commit` (a `batch` provider handed the whole recording as `mime_type`) or `cancel`, whose
+/// sockets the host closes itself once the op is served, whatever the plugin did.
+pub fn Harness::stt_end(self : Harness, reason : String, mime_type : String) -> Outcome {
+  let fields = [("reason", proto::js(reason))]
+  if reason == "commit" && self.stt_mode() == "batch" {
+    fields.push(("audioBase64", proto::js(proto::b64_encode(self.stt_audio.to_string()))))
+    fields.push(("mimeType", proto::js(mime_type)))
+  }
+  let out = self.call(proto::OP_STT_END, proto::obj(fields))
+  self.stt_audio.reset()
+  self.stt_audio_bytes = 0
+  if reason == "cancel" {
+    for c in self.conns {
+      c.open = false
+    }
+    self.timers.clear()
+  }
+  out
+}
+
+/// The text the session settled on: every final transcript's, segment by segment (the last final of each), joined.
+pub fn Harness::final_text(self : Harness) -> String {
+  let segs : Map[Int64, String] = Map([])
+  let order : Array[Int64] = []
+  for t in self.transcripts {
+    if t.final_ {
+      if !order.contains(t.segment) {
+        order.push(t.segment)
+      }
+      segs.set(t.segment, t.text)
+    }
+  }
+  let sb = StringBuilder::new()
+  for k in order {
+    sb.write_string(segs.get(k).unwrap_or(""))
+  }
+  sb.to_string()
+}
+
 // ---- effects ----
 
 fn Harness::perform_all(self : Harness, cls : proto::OpClass, effects : Array[proto::Effect]) -> Array[proto::AsyncResult] {
@@ -465,7 +642,7 @@ fn Harness::perform_all(self : Harness, cls : proto::OpClass, effects : Array[pr
   let mut awaiting = 0L
   for e in effects {
     let id = proto::effect_id(e)
-    match proto::check_effect(self.manifest, cls, e) {
+    match proto::check_effect_with(self.manifest, cls, e, self.net_opts) {
       Err(pe) => {
         self.violate(pe.code, pe.message)
         if id != 0L {
@@ -537,10 +714,11 @@ fn Harness::inject(self : Harness, secret_ref : String, u : proto::ParsedUrl, he
 
 fn Harness::perform(self : Harness, e : proto::Effect) -> proto::AsyncResult {
   match e {
-    proto::Effect::HttpRequest(id, method0, url, headers, body0, secret_ref) => {
+    proto::Effect::HttpRequest(id, method0, url, headers, body_said, secret_ref, enc) => {
       let mut method = method0
-      let mut body = body0
-      let mut u = match proto::check_outbound(self.manifest, proto::NetKind::Http, url) {
+      // (the remote side sees bytes: a base64 body is decoded before it goes, checked by `check_effect` already)
+      let mut body = if enc == proto::BODY_BASE64 { proto::b64_decode(body_said).unwrap_or("") } else { body_said }
+      let mut u = match proto::check_outbound_with(self.manifest, proto::NetKind::Http, url, self.net_opts) {
         Ok(u) => u
         Err(pe) => return fail(id, pe)
       }
@@ -610,7 +788,7 @@ fn Harness::perform(self : Harness, e : proto::Effect) -> proto::AsyncResult {
       proto::AsyncResult::Failed(id, "unreachable", "")
     }
     proto::Effect::WsConnect(id, url, secret_ref) => {
-      let u = match proto::check_outbound(self.manifest, proto::NetKind::Ws, url) {
+      let u = match proto::check_outbound_with(self.manifest, proto::NetKind::Ws, url, self.net_opts) {
         Ok(u) => u
         Err(pe) => return fail(id, pe)
       }
@@ -637,14 +815,18 @@ fn Harness::perform(self : Harness, e : proto::Effect) -> proto::AsyncResult {
       }
       let conn = self.next_conn
       self.next_conn = self.next_conn + 1L
-      self.conns.push(WsConn::{ id: conn, url: full, handshake: hs, open: true, sent: [] })
+      self.conns.push(WsConn::{ id: conn, url: full, handshake: hs, open: true, sent: [], binary: [] })
       proto::AsyncResult::WsOpened(id, conn)
     }
-    proto::Effect::WsSend(id, conn, payload) =>
+    proto::Effect::WsSend(id, conn, payload, binary) =>
     match self.conn(conn) {
       Some(c) =>
       if c.open {
-        c.sent.push(payload)
+        if binary {
+          c.binary.push(proto::b64_decode(payload).unwrap_or(""))
+        } else {
+          c.sent.push(payload)
+        }
         proto::AsyncResult::Ack(id)
       } else {
         proto::AsyncResult::Failed(id, "ws_closed", "connection is closed")
@@ -661,7 +843,7 @@ fn Harness::perform(self : Harness, e : proto::Effect) -> proto::AsyncResult {
     }
     proto::Effect::SetTimer(id, delay) => {
       self.timer_seq = self.timer_seq + 1L
-      self.timers.push(PendingTimer::{ id, due_ms: self.now + delay, seq: self.timer_seq })
+      self.timers.push(PendingTimer::{ id, due_ms: self.now + delay, seq: self.timer_seq, stt: self.serving == proto::OpClass::Stt })
       proto::AsyncResult::Ack(id)
     }
     proto::Effect::KvGet(id, key) => proto::AsyncResult::KvValue(id, self.kv.get(key))
@@ -708,6 +890,10 @@ fn Harness::perform(self : Harness, e : proto::Effect) -> proto::AsyncResult {
     proto::Effect::UiStationRpc(id, op, payload) => {
       self.rpcs.push((op, payload))
       proto::AsyncResult::RpcReply(id, self.rpc_reply)
+    }
+    proto::Effect::EmitTranscript(id, segment, text, fin) => {
+      self.transcripts.push(Transcript::{ segment, text, final_: fin })
+      proto::AsyncResult::Ack(id)
     }
   }
 }

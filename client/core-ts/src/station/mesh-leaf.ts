@@ -10,7 +10,9 @@ import { BUILD_HEADER, ownBuild } from "./oldest.ts";
 
 const LIMIT=1024*1024;
 export const ATTACH_TIMEOUT_MS=2_500;
-export const FOLLOW_INIT_TIMEOUT_MS=ATTACH_TIMEOUT_MS;
+// The first GET /events runs on an already open, authenticated link and is answered from memory, so it is bounded well
+// below ATTACH_TIMEOUT_MS: a dial can wait out one or two stalled successors and still get the next one's config and POST.
+export const FOLLOW_INIT_TIMEOUT_MS=800;
 export const MAX_FOLLOW_INIT_FAILURES=2;
 type LeafConfig=IrohMeshScope & { credentialExpiresUnixMs?:number;stations?:string[] };
 const sameBytes=(a:readonly number[],b:readonly number[])=>a.length===b.length && a.every((v,i)=>v===b[i]);
@@ -26,7 +28,9 @@ function json(reply:Reply):Effect.Effect<unknown,CoreError> {
     return yield* Effect.try({try:()=>JSON.parse(fromUtf8(bytes)) as unknown,catch:error});
   }).pipe(Effect.ensuring(Effect.sync(()=>reply.cancel())));
 }
-type State={link:Link;endpoint:IrohEndpoint;config:LeafConfig|null;done:Deferred.Deferred<void>;abort:Deferred.Deferred<void>;aborted:boolean;stalled:boolean;startedAt:number;gen:number};
+// netGen: the network generation (LeafLinks.noteNetworkChange) this owner is known alive in: its link's when it took
+// over, the current one once it answers a config or a POST after a wake. An owner behind it is suspected dead.
+type State={link:Link;endpoint:IrohEndpoint;config:LeafConfig|null;done:Deferred.Deferred<void>;abort:Deferred.Deferred<void>;aborted:boolean;stalled:boolean;startedAt:number;gen:number;netGen:number};
 type HandoverPolicy={scope:string;policy:readonly number[];targets:Set<string>};
 type PendingDetach={scope:string;target:string;attachmentId:number[]};
 type InFlightPost={epoch:number;done:Deferred.Deferred<string|"retry",CoreError>};
@@ -50,9 +54,14 @@ type WorkspaceSlot={
   attachments:Map<string,IrohLeafAttachment>;
   pendingDetach:Map<string,PendingDetach>;
   handoverPolicy:HandoverPolicy|null;
+  // Links of a network generation below this are proven dead after a wake (an owner of theirs failed since): they leave.
+  deadGen:number;
+  // Each waiting turn's link generation, by the turn.
+  waiterGens:Map<number,number>;
 };
 const detachKey=(scope:string,id:readonly number[])=>`${scope}:${hex(new Uint8Array(id))}`;
 const abortState=(state:State)=>{if(state.aborted)return;state.aborted=true;Deferred.doneUnsafe(state.abort,Effect.void);};
+const hasNewerWaiter=(slot:WorkspaceSlot,gen:number)=>{for(const g of slot.waiterGens.values())if(g>gen)return true;return false;};
 const notifySlot=(slot:WorkspaceSlot)=>{const prev=slot.ownerChanged;slot.ownerChanged=Deferred.makeUnsafe();Deferred.doneUnsafe(prev,Effect.void);};
 const advanceEpoch=(slot:WorkspaceSlot)=>{
   slot.configEpoch++;
@@ -75,12 +84,18 @@ function activePolicyTargets(config:LeafConfig,ingress:string,descriptor:IrohMes
 }
 export class LeafLinks {
   readonly #slots=new WeakMap<IrohEndpoint,Map<string,WorkspaceSlot>>();
+  // The network generation: moved on by a wake that takes the connections for gone (another network, a retry, a long
+  // sleep). Links from before it may be half-open and silent, so they are suspected until they answer.
+  #netGen=0;
+  #turns=0;
+  /// A wake that reconnects every relay (`MeshEnv.onNetworkWake`): links from before it are suspected dead.
+  noteNetworkChange():void{this.#netGen++;}
   #slot(endpoint:IrohEndpoint,workspace:string,create:boolean):WorkspaceSlot|undefined{
     let byWs=this.#slots.get(endpoint);
     if(!byWs){if(!create)return undefined;byWs=new Map();this.#slots.set(endpoint,byWs);}
     let slot=byWs.get(workspace);
     if(!slot && create){
-      slot={endpoint,workspace,lock:Semaphore.makeUnsafe(1),lockHolder:null,owner:null,ownerGen:0,configEpoch:0,epochAbort:Deferred.makeUnsafe(),inFlight:new Map(),waiters:0,activeLinks:0,removing:null,ownerChanged:Deferred.makeUnsafe(),scope:null,descriptor:null,attachments:new Map(),pendingDetach:new Map(),handoverPolicy:null};
+      slot={endpoint,workspace,lock:Semaphore.makeUnsafe(1),lockHolder:null,owner:null,ownerGen:0,configEpoch:0,epochAbort:Deferred.makeUnsafe(),inFlight:new Map(),waiters:0,activeLinks:0,removing:null,ownerChanged:Deferred.makeUnsafe(),scope:null,descriptor:null,attachments:new Map(),pendingDetach:new Map(),handoverPolicy:null,deadGen:0,waiterGens:new Map()};
       byWs.set(workspace,slot);
     }
     return slot;
@@ -296,7 +311,7 @@ export class LeafLinks {
       if(slot.inFlight.get(target)===job.entry)slot.inFlight.delete(target);
       Deferred.doneUnsafe(job.entry.done,exit);
     };
-    return Effect.gen(function*(){
+    return Effect.gen({self:this},function*(){
       if(slot.owner!==state || state.aborted || slot.configEpoch!==job.epoch || state.link.closed()!==null){
         finish(Effect.succeed("retry"));
         return "retry" as const;
@@ -308,6 +323,10 @@ export class LeafLinks {
         return yield* Effect.fail(error("leaf attach timed out"));
       }
       const postStarted=yield* Clock.currentTimeMillis;
+      // An owner from before a wake has FOLLOW_INIT_TIMEOUT_MS to answer, as a first config: a half-open link would
+      // otherwise hold every dial of the workspace for the whole attach budget.
+      const suspect=state.netGen<this.#netGen;
+      const bound=suspect?Math.min(remaining,FOLLOW_INIT_TIMEOUT_MS):remaining;
       const post=Effect.gen(function*(){
         const headAt=trace?.now();
         if(trace)trace.stage="post-head";
@@ -325,7 +344,7 @@ export class LeafLinks {
           Effect.as(Deferred.await(state.abort),"aborted" as const),
           Effect.raceFirst(
             Effect.as(Deferred.await(job.epochAbort),"aborted" as const),
-            Effect.as(Effect.sleep(remaining),"timeout" as const), // timer: bound a stalled ingress POST so it yields ownership instead of blocking all workspace dials
+            Effect.as(Effect.sleep(bound),"timeout" as const), // timer: bound a stalled ingress POST so it yields ownership instead of blocking all workspace dials
           ),
         ),
       );
@@ -335,7 +354,13 @@ export class LeafLinks {
       }
       if(settled==="timeout"){
         const postElapsed=(yield* Clock.currentTimeMillis)-postStarted;
-        if(postElapsed>=ATTACH_TIMEOUT_MS){
+        if(state.netGen<this.#netGen && postElapsed>=FOLLOW_INIT_TIMEOUT_MS){
+          // Silent since the wake: dead, and every link of its generation with it. It goes at once, a successor or not.
+          state.stalled=true;
+          slot.deadGen=Math.max(slot.deadGen,this.#netGen);
+          abortState(state);
+          notifySlot(slot);
+        } else if(postElapsed>=ATTACH_TIMEOUT_MS){
           state.stalled=true;
           // Abort immediately only if a replacement link is already waiting; otherwise keep the live scope runtime intact until a replacement arrives or the link closes.
           if(slot.waiters>0)abortState(state);
@@ -354,6 +379,7 @@ export class LeafLinks {
         return yield* Effect.fail(settled.done.failure);
       }
       state.stalled=false;
+      state.netGen=this.#netGen;
       const value=settled.done.success;
       if(!value?.attachment || hex(new Uint8Array(value.attachment.target))!==target){
         const err=error("leaf attachment has another target");
@@ -393,20 +419,33 @@ export class LeafLinks {
     const slot=this.#slot(endpoint,workspace,true)!;
     slot.activeLinks++;
     let consecutiveInitFailures=0;
+    // The network generation this link is known alive in (`State.netGen`): the current one as it came, moved on as an
+    // owner of it answers after a wake.
+    let linkGen=this.#netGen;
     const attempt=Effect.gen({self:this},function*(){
       slot.waiters++;
+      const turn=++this.#turns;
+      slot.waiterGens.set(turn,linkGen);
       let waiting=true;
-      const releaseWaiter=()=>{if(waiting){waiting=false;slot.waiters=Math.max(0,slot.waiters-1);}};
+      const releaseWaiter=()=>{if(waiting){waiting=false;slot.waiters=Math.max(0,slot.waiters-1);slot.waiterGens.delete(turn);}};
       let state:State|null=null;
       let hadConfig=false;
       yield* Effect.gen({self:this},function*(){
         for(;;){
           const removing=slot.removing;
           if(removing){yield* Deferred.await(removing);continue;}
+          // A link of a generation proven dead since a wake leaves rather than take its turn and hold every dial.
+          if(linkGen<slot.deadGen)return yield* Effect.fail(error("stale leaf link after network change"));
           const current=slot.owner;
-          if(!current)break;
-          // If the current owner already stalled on a POST or initial /events config, abort it immediately so this waiting link takes over.
+          if(!current){
+            // A link from before a wake gives way to one come since, never taking the ingress ahead of it.
+            if(linkGen<this.#netGen && hasNewerWaiter(slot,linkGen))return yield* Effect.fail(error("stale leaf link after network change"));
+            break;
+          }
+          // If the current owner already stalled on a POST or initial /events config, abort it immediately so this waiting link takes over;
+          // a link come since a wake takes over at once from an owner from before it.
           if(current.stalled)abortState(current);
+          else if(current.netGen<linkGen){current.stalled=true;abortState(current);}
           yield* Deferred.await(current.done);
         }
         // Re-attach slot to map if a prior owner removed it right before we woke.
@@ -416,7 +455,7 @@ export class LeafLinks {
         releaseWaiter();
         const gen=++slot.ownerGen;
         const startedAt=yield* Clock.currentTimeMillis;
-        state={link,endpoint,config:null,done:Deferred.makeUnsafe(),abort:Deferred.makeUnsafe(),aborted:false,stalled:false,startedAt,gen};
+        state={link,endpoint,config:null,done:Deferred.makeUnsafe(),abort:Deferred.makeUnsafe(),aborted:false,stalled:false,startedAt,gen,netGen:linkGen};
         slot.owner=state;
         advanceEpoch(slot);
         notifySlot(slot);
@@ -431,6 +470,10 @@ export class LeafLinks {
         }
         if(hadConfig)consecutiveInitFailures=0;
         else consecutiveInitFailures++;
+        // An owner from before a wake that failed since without answering (its first config missed, a POST or a
+        // successor stalling it) is dead, and its generation with it; one that ends as stations do proves nothing.
+        if(owned.netGen<this.#netGen && (!hadConfig || owned.stalled))slot.deadGen=Math.max(slot.deadGen,this.#netGen);
+        linkGen=Math.max(linkGen,owned.netGen);
         // Abort in-flight POST on this owner immediately before acquiring slot.lock so cleanup never blocks behind a dead POST.
         abortState(owned);
         yield* slot.lock.withPermits(1)(Effect.gen(function*(){
@@ -451,7 +494,8 @@ export class LeafLinks {
       // A failed stream releases ingress ownership so an authenticated alternate can take over.
       // Tradeoff: once a link fails MAX_FOLLOW_INIT_FAILURES consecutive initial-config attempts, it leaves ingress
       // rotation for the rest of this connection's lifetime (even if the peer recovers later) until it reconnects.
-    }).pipe(Effect.retry({ schedule:Schedule.spaced("2 seconds"), while:()=>link.closed()===null && consecutiveInitFailures<MAX_FOLLOW_INIT_FAILURES })); // timer: retry the failed stream while its connection remains open and not persistently failing initial config.
+      // A link from before a wake is not tried again: it goes, rather than hold the slot another LEAF_RETRY_MS.
+    }).pipe(Effect.retry({ schedule:Schedule.spaced("2 seconds"), while:()=>link.closed()===null && consecutiveInitFailures<MAX_FOLLOW_INIT_FAILURES && linkGen>=this.#netGen })); // timer: retry the failed stream while its connection remains open and not persistently failing initial config.
     yield* attempt.pipe(Effect.ensuring(Effect.gen({self:this},function*(){
       slot.activeLinks=Math.max(0,slot.activeLinks-1);
       if(slot.activeLinks>0){
@@ -553,6 +597,7 @@ export class LeafLinks {
                 const descriptor=configured?yield* native(slot.endpoint.meshConfigure!({...config,transit:false})):null;
                 const isInitial=state.config===null;
                 state.config=config;
+                state.netGen=this.#netGen;
                 if(isInitial)state.stalled=false;
                 onConfig();
                 if(descriptor){slot.descriptor=descriptor;slot.scope=config.scope;}

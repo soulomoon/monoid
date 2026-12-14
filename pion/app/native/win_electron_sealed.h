@@ -1,11 +1,11 @@
 // What still.fail's desktop app (Electron's) kept sealed on Windows, opened for the app built
-// in its place (scripts/win.sh's stable and beta variants: its id, its data). win_core.c's secure.get takes a key from it
+// in its place (scripts/win.sh's stable and beta variants: its id, its data). core_secure_win.c's secure.get takes a key from it
 // the first time the core asks for one this app does not have, and seals it again in its own files, as
 // electron_sealed.h does on the Mac. A file of that app's userData\sealed: "SFS1", the `user` byte, then Electron's
 // safeStorage sealing of "<user>:<the value in base64url>": Chromium's OSCrypt on Windows ("v10", a 12-byte nonce,
 // AES-256-GCM's text and its 16-byte tag), under the key its userData\Local State keeps sealed by DPAPI for this Windows
-// user (os_crypt.encrypted_key: base64 of "DPAPI" and the sealed key). Included by win_core.c and
-// core/sealed_test_win.c.
+// user (os_crypt.encrypted_key: base64 of "DPAPI" and the sealed key). Included by pion/client-core's
+// core_secure_win.c and win_electron_sealed_test.c.
 #pragma once
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN

@@ -73,6 +73,7 @@ function makeHarness(profiles: Profile[], initialProfile: string, model: string 
     },
     setSessionContextBefore: () => {},
     lastTurn: () => null,
+    capAdmitted: () => null,
   };
   const config = { profiles, disabledRuntimes: [] } as unknown as HubConfig;
   const accounts = new Accounts({

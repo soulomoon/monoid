@@ -1,0 +1,248 @@
+import "host_native"
+import "host_runtime"
+import "station_jobs"
+import "station_sys"
+import "station_common"
+import "base_codec"
+import "host_shim"
+import "host_mesh"
+
+// What the station starts for its agents in cgroup scopes of their own (station/src/jobs/agent-scope.ts
+// `AgentScopes`): on where config.json says `"agentCgroup": true` (read at each start) and STILLFAIL_AGENT_CGROUP is not
+// "0"; probed on the prober's own thread (`agent_scope_prober`): once as the station starts, then again only after a
+// start fell back and AGENT_SCOPE_PROBE_AGAIN_MS passed since the last probe, one probe at a time. A start never probes:
+// one that finds a probe due asks the prober for one (Node probes beside it) and starts as before, as one that finds
+// none yet or another probing does.
+
+// Only immutable scalar fields so the Mutex is Send.
+struct AgentScopeState {
+  // -1: never probed.
+  probed_at : Int64
+  probing : Bool
+  // "": none (starts go as before).
+  systemd_run : String
+  // Whether starts go with `--expand-environment=no`, as the probe that found `systemd_run` went.
+  keep_words : Bool
+}
+
+let AGENT_SCOPE : Mutex[Array[AgentScopeState]] = Mutex::new([AgentScopeState::{ probed_at: -1L, probing: false, systemd_run: "", keep_words: false }])
+
+let AGENT_SCOPE_MARKERS : AtomicInt = AtomicInt::new(0)
+
+// The running prober's asks for a probe, its own (made as it starts, closed as its station stops or it ends), so an end
+// told before it began, or to another, is never its; none while no prober runs. One ask waiting is enough: more are
+// dropped.
+let AGENT_SCOPE_ASKS : Mutex[Array[host_runtime::BoundedChan[Int]]] = Mutex::new([])
+
+/// Whether starts may go in a scope here now: Linux, STILLFAIL_AGENT_CGROUP not "0", and the station's config file
+/// (`STILLFAIL_CONFIG`, else `<data>/config.json`, as everything of the station reads it) says `agentCgroup` true.
+pub fn agent_cgroup_on(w : World, data : String) -> Bool {
+  if station_sys::os_name() != "linux" || env_get(w, "STILLFAIL_AGENT_CGROUP").unwrap_or("") == "0" { return false }
+  agent_cgroup_said(host_mesh::config_path(w, data))
+}
+
+/// Whether the config file at `path` says `agentCgroup` true: one missing, unreadable or not JSON says no.
+fn agent_cgroup_said(path : String) -> Bool {
+  match host_native::station_snapshot(host_native::StationFile::Config, path, cap=1048576L) {
+    Ok(s) => match base_codec::json_parse(s.raw) {
+      Ok(doc) => base_codec::json_get(doc, "agentCgroup") is Some(Bool(true))
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+fn first_line_of(text : String) -> String {
+  let lines = text.split("\n")
+  if lines.length() > 0 { lines[0] } else { "" }
+}
+
+/// agent-scope.ts liveIo.
+fn live_agent_scope_io(w : World, stop : host_runtime::CancelToken) -> station_jobs::AgentScopeIo {
+  station_jobs::AgentScopeIo::{
+    os: station_sys::os_name(),
+    env: fn(name : String) -> String { env_get(w, name).unwrap_or("") },
+    find: fn(name : String) -> Option[String] { on_path(w, name) },
+    run: fn(argv : Array[String]) -> Result[String, String] { command(w, stop, argv, station_jobs::AGENT_SCOPE_PROBE_MS) },
+    read: fn(path : String) -> Result[Option[String], String] {
+      match station_sys::read_file_strict_capped(path, 65536L) {
+        Ok(b) => Ok(Some(first_line_of(b.to_string())))
+        Err(NotFound) => Ok(None)
+        Err(_) => Err("cannot read " + path)
+      }
+    },
+  }
+}
+
+/// Probes now (as the station starts, where it is on), one at a time: what starts go in, none as before.
+pub fn agent_scope_probe(w : World, data : String, stop : host_runtime::CancelToken) -> Option[String] {
+  if !agent_cgroup_on(w, data) { return None }
+  let mut run_here = false
+  let mut kept = ""
+  AGENT_SCOPE.with_lock(fn(xs : Array[AgentScopeState]) -> Unit {
+    let st = xs[0]
+    kept = st.systemd_run
+    if st.probing || (st.probed_at >= 0L && host_shim::wall_ms() - st.probed_at < station_jobs::AGENT_SCOPE_PROBE_AGAIN_MS) { return }
+    run_here = true
+    xs[0] = AgentScopeState::{ ..st, probing: true, probed_at: host_shim::wall_ms() }
+  })
+  if !run_here { return if kept == "" { None } else { Some(kept) } }
+  let said = station_jobs::probe_agent_scope(live_agent_scope_io(w, stop))
+  match said.systemd_run {
+    Some(_) => io_eprintln(w, "agents: agents' processes start in cgroup scopes slice=" + station_jobs::AGENTS_SLICE)
+    None => io_eprintln(w, "agents: agents' processes start in the station's cgroup: " + said.why)
+  }
+  let found = said.systemd_run.unwrap_or("")
+  AGENT_SCOPE.with_lock(fn(xs : Array[AgentScopeState]) -> Unit {
+    xs[0] = AgentScopeState::{ probed_at: host_shim::wall_ms(), probing: false, systemd_run: found, keep_words: said.keep_words }
+  })
+  said.systemd_run
+}
+
+/// The prober's thread (Linux): probes as the station starts where it is on, then each time a start asks, until `stop`
+/// (and `agent_scope_prober_stop`, which ends its wait).
+pub fn agent_scope_prober(w : World, data : String, stop : host_runtime::CancelToken) -> Unit {
+  agent_scope_prober_run(agent_scope_asks_open(), stop, fn() -> Unit { let _ = agent_scope_probe(w, data, stop) })
+}
+
+/// The prober's own asks, in place of any before (closed: a prober left on them ends).
+fn agent_scope_asks_open() -> host_runtime::BoundedChan[Int] {
+  let asks : host_runtime::BoundedChan[Int] = host_runtime::BoundedChan::new(1)
+  AGENT_SCOPE_ASKS.with_lock(fn(xs : Array[host_runtime::BoundedChan[Int]]) -> Unit {
+    for old in xs { old.close() }
+    xs.clear()
+    xs.push(asks)
+  })
+  asks
+}
+
+/// The prober on `asks`: `stop` is looked at after they are where `agent_scope_prober_stop` closes them, so a station
+/// stopped before (cancelled, then told) ends it before any probe, and one stopping during a wait ends the wait.
+fn agent_scope_prober_run(asks : host_runtime::BoundedChan[Int], stop : host_runtime::CancelToken, probe : () -> Unit) -> Unit {
+  if !host_runtime::cancelled(stop) { probe() }
+  while !host_runtime::cancelled(stop) {
+    match asks.recv() {
+      Some(_) => if !host_runtime::cancelled(stop) { probe() }
+      None => break
+    }
+  }
+  // (left listed until the next prober's or a stop: closed, it takes no ask)
+  asks.close()
+}
+
+/// Ends the prober's wait (after its `stop` was cancelled); one probing ends after that probe.
+pub fn agent_scope_prober_stop() -> Unit {
+  AGENT_SCOPE_ASKS.with_lock(fn(xs : Array[host_runtime::BoundedChan[Int]]) -> Unit {
+    for a in xs { a.close() }
+    xs.clear()
+  })
+}
+
+/// Asks the running prober for a probe (none running: none).
+fn agent_scope_ask() -> Unit {
+  AGENT_SCOPE_ASKS.with_lock(fn(xs : Array[host_runtime::BoundedChan[Int]]) -> Unit {
+    for a in xs { let _ = a.try_send(1) }
+  })
+}
+
+/// What a start finds now: the systemd-run it goes in ("": as before), and whether to ask the prober for a probe (none
+/// under way, none kept, never probed or the last AGENT_SCOPE_PROBE_AGAIN_MS ago).
+fn agent_scope_now(st : AgentScopeState, now : Int64) -> (String, Bool) {
+  let due = !st.probing && st.systemd_run == "" && (st.probed_at < 0L || now - st.probed_at >= station_jobs::AGENT_SCOPE_PROBE_AGAIN_MS)
+  (st.systemd_run, due)
+}
+
+/// A start in a scope failed before its target ran (agent-scope.ts `fellBack`): none goes in one until a probe says
+/// so again.
+pub fn agent_scope_fell_back(w : World, what : String, why : String) -> Unit {
+  io_eprintln(w, "agents: a start in a cgroup scope failed before it ran; started as before: " + what + ": " + first_line_of(why))
+  AGENT_SCOPE.with_lock(fn(xs : Array[AgentScopeState]) -> Unit { xs[0] = AgentScopeState::{ ..xs[0], systemd_run: "" } })
+}
+
+/// A start in a scope: its argv, the variables to add to its environment for systemd-run, its marker.
+pub struct AgentScoped {
+  pub argv : Array[String]
+  pub env_add : Array[(String, String)]
+  pub marker : String
+}
+
+/// `command` started in a scope now (agent-scope.ts `AgentScopes.start`), its marker in `marker_dir` named for `name`;
+/// none: as before. `target_env`: the target's environment as it would be started (what systemd-run is given to find
+/// the bus where it lacks it, and its INVOCATION_ID put back).
+pub fn agent_scoped(w : World, data : String, marker_dir : String, name : String, command : Array[String], target_env : (String) -> Option[String]) -> Option[AgentScoped] {
+  if !agent_cgroup_on(w, data) { return None }
+  let mut kept = ""
+  let mut keep_words = false
+  let mut due = false
+  AGENT_SCOPE.with_lock(fn(xs : Array[AgentScopeState]) -> Unit {
+    let (k, d) = agent_scope_now(xs[0], host_shim::wall_ms())
+    kept = k
+    keep_words = xs[0].keep_words
+    due = d
+  })
+  // (a probe due is the prober's, off the start's way: this one goes as before)
+  if due { agent_scope_ask() }
+  if kept == "" { return None }
+  let systemd_run = kept
+  let added : Array[String] = []
+  let env_add : Array[(String, String)] = []
+  for v in station_jobs::AGENT_SCOPE_BUS_VARIABLES {
+    if target_env(v) is None {
+      match env_get(w, v) {
+        Some(own) => { added.push(v); env_add.push((v, own)) }
+        None => ()
+      }
+    }
+  }
+  // (its marker's directory made where it is not yet, as the runner would make its own: 0700)
+  let _ = station_sys::mkdir_mode(marker_dir, 448)
+  let n = AGENT_SCOPE_MARKERS.fetch_add(1)
+  let marker = marker_dir + "/" + name + "." + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string() + "-" + n.to_string() + ".scope"
+  Some(AgentScoped::{ argv: station_jobs::agent_scoped_argv(systemd_run, keep_words, marker, added, target_env("INVOCATION_ID"), command), env_add: env_add, marker: marker })
+}
+
+/// Whether a scoped start's marker is surely not there (ENOENT): its target never ran. Unreadable, or unknown: false.
+/// station_sys says ENOENT and ENOTDIR alike (-2); the marker's directory read as a directory leaves ENOENT alone.
+pub fn agent_scope_marker_missing(marker : String) -> Bool {
+  let parts = marker.split("/")
+  if parts.length() < 3 { return false }
+  let mut dir = parts[0]
+  for i in 1..<(parts.length() - 1) { dir = dir + "/" + parts[i] }
+  match station_sys::stat_raw_err(marker) {
+    Ok(_) => false
+    Err(-2) => match station_sys::stat_raw_err(dir) {
+      Ok(meta) => meta.starts_with("dir|")
+      Err(_) => false
+    }
+    Err(_) => false
+  }
+}
+
+/// A scoped start's marker removed, however it went.
+pub fn agent_scope_marker_drop(marker : String) -> Unit {
+  let _ = station_sys::unlink(marker)
+}
+
+/// `options` (a station_sys spawn: its env none for the station's own) started in a scope now, its marker in
+/// `marker_dir` named for `name`; none: as before.
+pub fn agent_scoped_sys(w : World, data : String, marker_dir : String, name : String, options : station_sys::SpawnOptions) -> Option[(station_sys::SpawnOptions, String)] {
+  let given : Map[String, String] = Map::new()
+  let entries = match options.env { Some(e) => e; None => station_sys::env_all() }
+  for entry in entries {
+    let equal = entry.index_of("=")
+    if equal > 0 && !given.contains(entry.slice(0, equal)) { given.set(entry.slice(0, equal), entry.slice(equal + 1, entry.length())) }
+  }
+  let command = [options.program]
+  for a in options.args { command.push(a) }
+  match agent_scoped(w, data, marker_dir, name, command, fn(n : String) -> Option[String] { given.get(n) }) {
+    Some(s) => {
+      let env : Array[String] = []
+      for e in entries { env.push(e) }
+      for kv in s.env_add { env.push(kv.0 + "=" + kv.1) }
+      let args : Array[String] = []
+      for i in 1..<s.argv.length() { args.push(s.argv[i]) }
+      Some((station_sys::SpawnOptions::{ ..options, program: s.argv[0], args: args, env: Some(env) }, s.marker))
+    }
+    None => None
+  }
+}

@@ -1,33 +1,27 @@
-# still.fail Station on L4ES
+# Monoid Station on L4ES
 
-Run `sh station/l4es/mk-stillfail-station.sh <image-root>` while staging the L4ES sandbox image, before packing the root filesystem. The overlay installs and enables `station.service`, which starts after L4ES mounts persistent storage at `/var/lib/stillfail`. The image needs systemd, curl, and the station installer's Linux dependencies. It downloads the station release on first boot, then the station updates itself on the persistent volume.
+A serverless station is a station Monoid runs for a workspace in the L4ES workspace its owner or admin connected
+(Workspace Settings › L4ES Compute, cloud `src/l4es.ts`). **New serverless station** adds this directory's system image
+to that L4ES workspace as its custom image `monoid-station` (L4ES DESIGN §27; replaced when a newer one is published),
+then creates a sandbox of it with a persistent volume of its own mounted at `/var/lib/stillfail` and the station's
+one-time enrollment as its first boot's secret `STILLFAIL_ENROLL_TOKEN`; deleting it deletes the sandbox and the
+volume. Nobody builds an image, makes a volume or pastes a token.
 
-Attach a Monoid station enrollment token as the launch secret `STILLFAIL_ENROLL_TOKEN`. L4ES presents it as `/run/sbx/secrets/STILLFAIL_ENROLL_TOKEN`. The installer and both station engines support enrollment from the secret file path. Use a Cloud installer and station release that both support `--token-file`. `STILLFAIL_ORIGIN` selects the Cloud installer to download. On subsequent boots the station reuses its persisted identity, home and data.
+This directory is the image's one source: Monoid builds and publishes it, L4ES only runs it.
 
-## Create the sandbox
+- `monoid-station.service` and `monoid-station-start`: start after L4ES's `sbx-persist` mounts the volume, install the
+  station from the cloud named by `STILLFAIL_ORIGIN` (the cloud passes its own origin in the sandbox's env, which the
+  unit reads from `/etc/sbx/env`) on first boot, enroll from the secret file, and reuse the persisted identity on every
+  later boot. The guest lives only while the station runs or is about to start again: when the unit ends for good (exit
+  42, the station went to sleep, which Hub wakes through the cloud; 2, no station to start: uninstalled, or no identity
+  on the volume and no enrollment secret; or five starts in ten minutes that did not stay up) the guest powers off. A
+  first boot that never enrolled cannot be woken after that: delete the station and make it again.
+- `mk-image.sh` (its shared steps in `scripts/l4es-image.sh`, which still.fail's relay and TCP entry images in `cloud/l4es/` use too): L4ES's standard x86_64 image, pinned by its published sha256 (systemd, OpenSSH, sudo, curl, fuse3 and
+  the pinned juicefs volumes need), with the overlay above, repacked as EROFS with a dm-verity tree and compressed.
+  Raise the pin in `scripts/l4es-image.sh` to take a newer base. `.github/workflows/monoid-station-image.yml` runs it on main when this
+  directory changes and puts the result in the releases bucket (`scripts/l4es-image-put.ts`): the image under its
+  content address, then `l4es/monoid-station.json`, which the cloud reads as a station is made.
 
-Use a persistent volume named by `L4ES_VOLUME` in the L4ES workspace. Configure its guest mount path as `/var/lib/stillfail`. Set `L4ES_ORIGIN` to the service origin, `L4ES_WORKSPACE` to the workspace slug, and `L4ES_IMAGE` to the published image with the Station overlay. Use a signed-in L4ES cookie jar in `L4ES_COOKIE_JAR` and a file containing the Monoid enrollment token in `MONOID_ENROLL_TOKEN_FILE`.
-
-```sh
-jq -n --arg image "$L4ES_IMAGE" --arg volume "$L4ES_VOLUME" \
-  --rawfile enroll "$MONOID_ENROLL_TOKEN_FILE" '
-    {
-      name: "stillfail-station",
-      image: $image,
-      volume: $volume,
-      semi_persistent: true,
-      keep: true,
-      start: true,
-      secrets: { STILLFAIL_ENROLL_TOKEN: ($enroll | sub("[\\r\\n]+$"; "")) },
-      required_secrets: []
-    }
-  ' | curl --fail-with-body --cookie "$L4ES_COOKIE_JAR" \
-    -H "Origin: $L4ES_ORIGIN" -H 'Content-Type: application/json' \
-    --data-binary @- "$L4ES_ORIGIN/api/workspaces/$L4ES_WORKSPACE/sandboxes"
-```
-
-Keep `required_secrets: []` explicit. If omitted, L4ES records the submitted secret as required for later starts. The wake endpoint then returns `422 needs_secrets` after the Station goes to sleep. The empty list lets subsequent wakes reuse the enrollment on the persistent volume.
-
-L4ES provides `SBX_WORKSPACE_ID` and `SBX_SANDBOX_ID` via `/etc/sbx/env`. The station advertises these IDs as its wake handle over its outbound Hub connection. A deployment may override it using `STILLFAIL_HUB_WAKE_HANDLE` or `STILLFAIL_HUB_WAKE_HANDLE_FILE`. Both overrides take the same `<org_id>:<sandbox_id>` form. A sleep exit (42) stops the service and requests a clean guest poweroff.
-
-Enable Hub for the Monoid workspace and bind an L4ES organization in Workspace Settings. Give Hub the Cloud wake endpoint and the independent Hub wake token shown in Admin Console. The L4ES organization token belongs in Workspace Settings and can be revoked in L4ES. Once the workspace is unbound, Cloud stops forwarding wakes with its token.
+What the station itself owns stays in the station's code: it advertises the `SBX_WORKSPACE_ID` and `SBX_SANDBOX_ID`
+that L4ES writes to `/etc/sbx/env` as its wake handle over its outbound Hub connection (`STILLFAIL_HUB_WAKE_HANDLE` or
+`STILLFAIL_HUB_WAKE_HANDLE_FILE` override it), and the cloud wakes the sandbox its serverless-station record names.

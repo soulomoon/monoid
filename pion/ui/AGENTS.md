@@ -22,6 +22,7 @@ Every app is built on it (`pion/app/AGENTS.md`): component and performance work 
 - JSON is invar's `codec::Json` (`codec::parse_json`, `codec::to_json`), and `signals`/`collections`/`utf16`/`dmath` are used directly: the MoonBit-compat package `mbt_compat` is deleted and never comes back, nor does a bridge or copy of it (`pion/app/scripts/check-hygiene.sh` refuses it and the mbt2pion transpiler's file head). No file carries one of the transpiler's temporaries' names. What a test says of a value when it fails (`repr_*`, a type's `repr`) is test-only: it lives in `*_test.pion` files (a production type's in the package's `zz_repr_test.pion`), never in production files.
 - `packages/sf_assets_data/src/math_glyphs.pion` is written by `client/core-ts/scripts/math-font.ts` (`--check` holds it to the core's math font); the other carried files are kept as they are.
 - Single repo-wide `AFK-surf/invar` pin: every `pion/**/pion.toml` and `pion/**/pion.lock` pins the exact same 40-char `invar` commit SHA (`sh pion/app/scripts/check-invar-pin.sh`).
+- Components follow the component theme, not the app's tint: in the dark palette only page grounds (`bg`, `list`, `sidebar`) and inks carry the slate, and every ground a component stands on stays neutral grey like the sheets' and panels' glass (a tinted one reads off-colour there).
 - Verify with:
   - `sh pion/app/scripts/check-invar-pin.sh`
   - `pionc fmt --check pion/ui`

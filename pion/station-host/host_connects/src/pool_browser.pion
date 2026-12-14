@@ -1,0 +1,670 @@
+// One guarded Chromium context and one current status socket view for a pool login.
+import "base_codec"
+import "host_runtime"
+import "station_common"
+import "station_sys"
+
+pub struct PoolBrowserHandle {
+  commands : host_runtime::Mailbox[PoolBrowserCommand]
+  tabs : Mutex[String]
+  closed : Mutex[String]
+  seq : AtomicInt
+}
+
+pub struct PoolBrowserViewer {
+  id : Int
+  out : host_runtime::Mailbox[String]
+  ended : Mutex[String]
+}
+
+pub enum PoolBrowserCommand {
+  Join(PoolBrowserViewer)
+  Leave(Int)
+  Input(Int, Int, String)
+}
+
+fn PoolBrowserHandle::new() -> Result[PoolBrowserHandle,String] {
+  Ok(PoolBrowserHandle::{commands:host_runtime::Mailbox::new(32)?,tabs:Mutex::new(""),closed:Mutex::new(""),seq:AtomicInt::new(0)})
+}
+
+pub fn PoolBrowserHandle::summary(self : PoolBrowserHandle) -> String {
+  let tabs = self.tabs.lock()
+  self.tabs.unlock()
+  tabs
+}
+
+pub fn PoolBrowserHandle::is_open(self : PoolBrowserHandle) -> Bool {
+  let closed = self.closed.lock()
+  self.closed.unlock()
+  closed == "" && self.summary() != ""
+}
+
+fn PoolBrowserHandle::end(self : PoolBrowserHandle, reason : String) -> Unit {
+  let ended = self.closed.lock()
+  if ended == "" { self.closed.set(reason) }
+  self.closed.unlock()
+  self.commands.stop()
+}
+
+fn PoolBrowserHandle::reason(self : PoolBrowserHandle) -> String {
+  let reason = self.closed.lock()
+  self.closed.unlock()
+  reason
+}
+
+fn PoolBrowserViewer::end(self : PoolBrowserViewer, reason : String) -> Unit {
+  let ended = self.ended.lock()
+  if ended == "" { self.ended.set(reason) }
+  self.ended.unlock()
+  self.out.stop()
+}
+
+struct PoolTab {
+  id : String
+  session : String
+  mut url : String
+  mut title : String
+  mut loading : Bool
+  mut auth : String
+}
+
+struct PoolClick {
+  at : Int64
+  x : Double
+  y : Double
+  button : Int
+  count : Int
+}
+
+fn pool_next_click(last : Option[PoolClick], at : Int64, x : Double, y : Double, button : Int) -> PoolClick {
+  let count = match last {
+    Some(c) if c.button == button && at-c.at <= 500L && x >= c.x-4.0 && x <= c.x+4.0 && y >= c.y-4.0 && y <= c.y+4.0 => c.count+1
+    _ => 1
+  }
+  PoolClick::{at,x,y,button,count}
+}
+
+struct PoolChrome {
+  socket : Int64
+  wake : Int
+  browser : PoolBrowserHandle
+  life : LoginPageLife
+  port : Option[Int]
+  keys : Mutex[Map[String,String]]
+  tabs : Map[String,PoolTab]
+  mut order : Array[String]
+  sessions : Map[String,String]
+  policies : PoolPolicies
+  events : Array[base_codec::Json]
+  mut overflow : Bool
+  mut next : Int
+  mut context : String
+  mut active : String
+  mut primary : String
+  mut pending : String
+  mut viewer : Option[PoolBrowserViewer]
+  mut pointers : Option[(Double,Double)]
+  mut buttons : Int
+  mut click : Option[PoolClick]
+  held_keys : Map[String,base_codec::Json]
+  mut fit : BrowserViewFit
+  mut sent : Int
+  mut picture : String
+  mut width : Int
+  mut height : Int
+  mut quality : Int
+  mut last_tabs : String
+  mut last_state : String
+  mut last_cursor : String
+  mut cursor_request : Option[(Int,Int64)]
+  mut cursor_after : Int64
+  mut dirty : Bool
+}
+
+fn pool_default_fit() -> BrowserViewFit { BrowserViewFit::{width:1280,height:900,scale:1.0} }
+
+fn PoolChrome::new(socket : Int64, wake : Int, browser : PoolBrowserHandle, life : LoginPageLife, port : Option[Int]) -> PoolChrome {
+  PoolChrome::{socket,wake,browser,life,port,keys:Mutex::new(Map::new()),
+    tabs:Map::new(),order:[],sessions:Map::new(),policies:PoolPolicies::new(),events:[],overflow:false,next:0,context:"",active:"",primary:"",pending:"",
+    viewer:None,pointers:None,buttons:0,click:None,held_keys:Map::new(),fit:pool_default_fit(),sent:0,picture:"",width:0,height:0,quality:78,
+    last_tabs:"",last_state:"",last_cursor:"",cursor_request:None,cursor_after:0L,dirty:true}
+}
+
+// Chromium can load a service worker's first script outside Fetch. Reject registration in pool documents.
+let POOL_NO_SERVICE_WORKER : String = "if (typeof ServiceWorkerContainer !== 'undefined') { Object.defineProperty(ServiceWorkerContainer.prototype, 'register', {value: () => Promise.reject(new DOMException('Service workers are disabled during pool sign-in', 'SecurityError')), configurable: false, writable: false}); }"
+
+fn pool_auto_attach(service_workers : Bool = true) -> Array[(String,base_codec::Json)] {
+  let filters : Array[base_codec::Json] = []
+  for t in ["page","iframe","worker","shared_worker"] { filters.push(base_codec::json_obj([input_word("type",t)])) }
+  if service_workers { filters.push(base_codec::json_obj([input_word("type","service_worker")])) }
+  filters.push(base_codec::json_obj([("exclude",base_codec::json_bool(true))]))
+  [("autoAttach",base_codec::json_bool(true)),("flatten",base_codec::json_bool(true)),("waitForDebuggerOnStart",base_codec::json_bool(true)),("filter",base_codec::json_arr(filters))]
+}
+
+fn PoolChrome::ask(self : PoolChrome, sid : String, method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] {
+  self.next += 1
+  chrome_cdp_exchange(self.socket,self.wake,method,base_codec::json_obj(fields),call_id=self.next,session=sid,heard=fn(doc : base_codec::Json) -> Unit {
+    if !self.paused(doc) && !self.cursor_heard(doc) && tab_string(doc,"method") != "" {
+      if self.events.length() >= 256 { self.overflow = true } else { self.events.push(doc) }
+    }
+  })
+}
+
+fn PoolChrome::target(self : PoolChrome, sid : String, params : base_codec::Json) -> Result[Unit,String] {
+  let info = base_codec::json_get(params,"targetInfo").unwrap_or(base_codec::json_null())
+  let session = tab_string(params,"sessionId")
+  let ctx = tab_string(info,"browserContextId")
+  let waiting = station_common::json_bool_field(params,"waitingForDebugger").unwrap_or(false)
+  if ctx != self.context && !(ctx == "" && self.sessions.contains(sid)) {
+    if waiting { let _ = self.ask(session,"Runtime.runIfWaitingForDebugger",[]) }
+    let _ = self.ask(sid,"Target.detachFromTarget",[input_word("sessionId",session)])
+    return Ok(())
+  }
+  let id = tab_string(info,"targetId")
+  let kind = tab_string(info,"type")
+  if kind == "service_worker" {
+    // Keep the target paused until it is closed, including registrations from another script world.
+    let closed = self.ask("","Target.closeTarget",[input_word("targetId",id)])?
+    if !station_common::json_bool_field(closed,"success").unwrap_or(false) { return Err("could not close the pool service worker") }
+    return Ok(())
+  }
+  for watched in self.sessions.keys() {
+    if self.sessions[watched] == id {
+      let _ = self.ask(sid,"Target.detachFromTarget",[input_word("sessionId",session)])
+      return Ok(())
+    }
+  }
+  if kind == "page" && self.tabs.length() >= 6 {
+    let _ = self.ask("","Target.closeTarget",[input_word("targetId",id)])
+    return Ok(())
+  }
+  self.sessions.set(session,id)
+  // A dedicated worker uses its parent's Fetch interceptor. Shared workers have their own.
+  if kind != "worker" {
+    let _ = self.ask(session,"Fetch.enable",[("patterns",pool_fetch_patterns())])?
+  }
+  if kind == "page" || kind == "iframe" {
+    let blocked : Array[base_codec::Json] = []
+    for raw in pool_blocked_urls() { blocked.push(base_codec::json_str(raw)) }
+    let _ = self.ask(session,"Network.setBlockedURLs",[("urls",base_codec::json_arr(blocked))])?
+    let _ = self.ask(session,"Page.enable",[])?
+    let _ = self.ask(session,"Page.addScriptToEvaluateOnNewDocument",[input_word("source",POOL_NO_SERVICE_WORKER),("runImmediately",base_codec::json_bool(true))])?
+    let _ = self.ask(session,"Target.setAutoAttach",pool_auto_attach(false))?
+  }
+  if kind == "page" {
+    let auth = chrome_login_authenticator(fn(method : String, fields : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] { self.ask(session,method,fields) },self.keys)?
+    self.tabs.set(id,PoolTab::{id,session,url:tab_string(info,"url"),title:tab_string(info,"title"),loading:false,auth})
+    self.order.push(id)
+    self.dirty = true
+  }
+  if waiting { let _ = self.ask(session,"Runtime.runIfWaitingForDebugger",[])? }
+  Ok(())
+}
+
+fn PoolChrome::event(self : PoolChrome, doc : base_codec::Json) -> Result[Unit,String] {
+  if self.paused(doc) || self.cursor_heard(doc) { return Ok(()) }
+  let method = tab_string(doc,"method")
+  let args = base_codec::json_get(doc,"params").unwrap_or(base_codec::json_null())
+  let sid = tab_string(doc,"sessionId")
+  if method == "Target.attachedToTarget" { return self.target(sid,args) }
+  if method == "Target.targetInfoChanged" {
+    let info = base_codec::json_get(args,"targetInfo").unwrap_or(base_codec::json_null())
+    if tab_string(info,"browserContextId") == self.context {
+      if let Some(tab) = self.tabs.get(tab_string(info,"targetId")) {
+        let url = tab_string(info,"url")
+        let title = tab_string(info,"title")
+        if tab.url != url || tab.title != title {
+          if tab.url != url { self.life.notify_url(url) }
+          tab.url = url
+          tab.title = title
+          self.dirty = true
+        }
+      }
+    }
+    return Ok(())
+  }
+  if method == "Target.targetDestroyed" || method == "Target.detachedFromTarget" {
+    let detached = tab_string(args,"sessionId")
+    let id = if detached == "" { tab_string(args,"targetId") } else { self.sessions.get(detached).unwrap_or("") }
+    if detached != "" { let _ = self.sessions.remove(detached) }
+    if self.tabs.contains(id) {
+      let _ = self.tabs.remove(id)
+      let order : Array[String] = []
+      for value in self.order { if value != id { order.push(value) } }
+      self.order = order
+      if id == self.primary { self.browser.end("tab_closed") }
+      else if id == self.active { self.pending = self.primary }
+      self.dirty = true
+    }
+    return Ok(())
+  }
+  if let Some(tab) = self.tabs.get(self.sessions.get(sid).unwrap_or("")) {
+    if method == "Page.frameStartedLoading" || method == "Page.frameStoppedLoading" || method == "Page.navigatedWithinDocument" {
+      if method != "Page.navigatedWithinDocument" { tab.loading = method == "Page.frameStartedLoading" }
+      self.dirty = true
+    }
+    notify_login_page_nav(doc,sid,self.life)
+    if method == "Page.screencastFrame" {
+      let ack = [input_int("sessionId",station_common::json_int_field(args,"sessionId").unwrap_or(0))]
+      self.next += 1
+      let _ = chrome_cdp_write(self.socket,"Page.screencastFrameAck",base_codec::json_obj(ack),self.next,sid)
+      if self.viewer.is_some() && self.active == tab.id {
+        if let Some(raw) = base_codec::base64_decode(tab_string(args,"data")) { self.picture = raw.to_string() }
+      }
+    }
+    if ["WebAuthn.credentialAdded","WebAuthn.credentialAsserted","WebAuthn.credentialUpdated"].contains(method) && tab_string(args,"authenticatorId") == tab.auth {
+      if let Some(key) = chrome_login_passkey(base_codec::json_get(args,"credential").unwrap_or(base_codec::json_null())) {
+        self.keys.lock().set(tab_string(key,"credentialId"),base_codec::json_stringify(key))
+        self.keys.unlock()
+      }
+    }
+  }
+  Ok(())
+}
+
+fn PoolChrome::events_now(self : PoolChrome) -> Result[Unit,String] {
+  while self.events.length() > 0 && !self.overflow {
+    let pending = self.events.copy()
+    self.events.clear()
+    for event in pending { self.event(event)? }
+  }
+  if self.overflow { Err("too many browser events") } else { Ok(()) }
+}
+
+// A pool tab opens behind in a window of its own, as the station's browser opens tabs (chrome_user_tabs).
+fn pool_tab_create_args(context : String) -> Array[(String,base_codec::Json)] {
+  [input_word("url","about:blank"),input_word("browserContextId",context),("newWindow",base_codec::json_bool(true)),("background",base_codec::json_bool(true))]
+}
+
+// Headless Chromium paints no screencast frame for a tab hidden behind another, so a tab is brought forward before it is cast.
+fn pool_tab_activate_args(id : String) -> Array[(String,base_codec::Json)] {
+  [input_word("targetId",id)]
+}
+
+fn PoolChrome::open_tab(self : PoolChrome, url : String) -> Result[String,String] {
+  let page = self.ask("","Target.createTarget",pool_tab_create_args(self.context))?
+  let id = tab_string(page,"targetId")
+  self.events_now()?
+  // Chrome can answer createTarget before the matching auto-attach event.
+  let deadline = clock_monotonic_us()+5000000L
+  while !self.tabs.contains(id) && self.browser.reason() == "" {
+    let remaining = ((deadline-clock_monotonic_us()+999L)/1000L).to_int()
+    if remaining <= 0 { break }
+    let (op,bytes) = ws_read_once(self.socket,self.wake,remaining)
+    if op != 1 { break }
+    if let Ok(doc) = base_codec::json_parse(bytes.to_string()) { self.event(doc)? }
+    self.events_now()?
+  }
+  let tab = match self.tabs.get(id) { Some(t) => t; None => return Err("the browser did not attach the login tab") }
+  let _ = self.ask(tab.session,"Page.navigate",[input_word("url",url)])?
+  Ok(id)
+}
+
+fn PoolChrome::tabs_json(self : PoolChrome) -> String {
+  let tabs : Array[base_codec::Json] = []
+  for id in self.order {
+    if let Some(tab) = self.tabs.get(id) {
+      let title = pool_tab_title(tab.title,tab.url)
+      tabs.push(base_codec::json_obj([input_word("id",id),input_word("host",site_of_browser_url(tab.url).unwrap_or("")),
+        input_word("title",title),("primary",base_codec::json_bool(id == self.primary))]))
+    }
+  }
+  base_codec::json_stringify(base_codec::json_obj([input_word("active",self.active),("tabs",base_codec::json_arr(tabs))]))
+}
+
+fn PoolChrome::send(self : PoolChrome, kind : Int, payload : String) -> Bool {
+  if let Some(viewer) = self.viewer {
+    if let Ok(bytes) = pool_browser_frame(kind,payload) {
+      if viewer.out.try_send(bytes) { return true }
+    }
+    viewer.end("error")
+    self.viewer = None
+  }
+  false
+}
+
+fn PoolChrome::send_json(self : PoolChrome, kind : Int, fields : Array[(String,base_codec::Json)]) -> Unit {
+  let _ = self.send(kind,base_codec::json_stringify(base_codec::json_obj(fields)))
+}
+
+fn PoolChrome::refresh(self : PoolChrome) -> Unit {
+  self.dirty = false
+  let tabs = self.tabs_json()
+  self.browser.tabs.lock()
+  self.browser.tabs.set(tabs)
+  self.browser.tabs.unlock()
+  if self.viewer.is_none() { return }
+  if tabs != self.last_tabs {
+    self.last_tabs = tabs
+    let _ = self.send(6,tabs)
+  }
+  if let Some(tab) = self.tabs.get(self.active) {
+    let history = self.ask(tab.session,"Page.getNavigationHistory",[]).unwrap_or(base_codec::json_null())
+    let at = station_common::json_int_field(history,"currentIndex").unwrap_or(-1)
+    let entries = login_rows(history,"entries")
+    let state = base_codec::json_stringify(base_codec::json_obj([input_word("tabId",tab.id),input_word("host",site_of_browser_url(tab.url).unwrap_or("")),
+      input_word("title",pool_tab_title(tab.title,tab.url)),("canBack",base_codec::json_bool(at > 0)),
+      ("canForward",base_codec::json_bool(at >= 0 && at+1 < entries.length())),("loading",base_codec::json_bool(tab.loading))]))
+    if state != self.last_state { self.last_state = state; let _ = self.send(3,state) }
+  }
+}
+
+fn run_pool_chrome(w : World, ws : String, ask : LoginPageAsk, browser : PoolBrowserHandle, ready : Channel[Result[String,String]]) -> Unit {
+  let socket = hc_ws_connect(ws.as_cstr(),3000)
+  let _ = ws.length()
+  if socket == 0L {
+    browser.end("error")
+    browser.commands.release(w)
+    let _ = ready.send(Err("the browser did not answer"))
+    return
+  }
+  let wake = host_runtime::subscribe(ask.life.stop)
+  if wake < 0 {
+    hc_ws_close(socket)
+    browser.end("error")
+    browser.commands.release(w)
+    let _ = ready.send(Err("the browser is stopping"))
+    return
+  }
+  let self = PoolChrome::new(socket,wake,browser,ask.life,ask.pool_port)
+  let opened = self.start(ask.home,ask.url)
+  let _ = ready.send(opened)
+  if opened.is_ok() { self.run() }
+  browser.end(if host_runtime::cancelled(ask.life.stop) { "cancelled" } else { "error" })
+  if let Some(viewer) = self.viewer { viewer.end(browser.reason()) }
+  // Cancellation wakes the action loop. Save and dispose through the same DevTools session.
+  self.cleanup(w,ws,ask.life.closed_home().unwrap_or(""))
+  host_runtime::unsubscribe(w,ask.life.stop,wake)
+  hc_ws_close(socket)
+  browser.commands.release(w)
+  ask.life.notify_pool_browser()
+}
+
+fn PoolChrome::start(self : PoolChrome, home : String, url : String) -> Result[String,String] {
+  if !pool_request_allowed(url,self.port) { return Err("the sign-in did not give an allowed browser URL") }
+  let created = self.ask("","Target.createBrowserContext",[("disposeOnDetach",base_codec::json_bool(true))])?
+  self.context = tab_string(created,"browserContextId")
+  if self.context == "" { return Err("Chrome did not create the sign-in context") }
+  let kept = if home == "" { ChromeLoginState::{cookies:[],passkeys:[]} } else { read_chrome_login_state(home) }
+  if kept.cookies.length() > 0 {
+    let _ = self.ask("","Storage.setCookies",[input_word("browserContextId",self.context),("cookies",base_codec::json_arr(kept.cookies))])
+  }
+  let keys = self.keys.lock()
+  for key in kept.passkeys { keys.set(tab_string(key,"credentialId"),base_codec::json_stringify(key)) }
+  self.keys.unlock()
+  let filter = base_codec::json_arr([base_codec::json_obj([input_word("type","page")]),base_codec::json_obj([("exclude",base_codec::json_bool(true))])])
+  let _ = self.ask("","Target.setDiscoverTargets",[("discover",base_codec::json_bool(true)),("filter",filter)])?
+  let _ = self.ask("","Target.setAutoAttach",pool_auto_attach())?
+  let _ = self.ask("","Browser.setDownloadBehavior",[input_word("behavior","deny"),input_word("browserContextId",self.context)])?
+  self.primary = self.open_tab(url)?
+  self.active = self.primary
+  self.refresh()
+  self.life.notify_pool_browser()
+  Ok("browser:"+self.primary)
+}
+
+fn PoolChrome::cleanup(self : PoolChrome, w : World, ws : String, home : String) -> Unit {
+  if self.context == "" || home == "" { return }
+  let token = host_runtime::CancelToken::new()
+  let args = base_codec::json_obj([input_word("browserContextId",self.context)])
+  if let Ok(got) = chrome_cdp_call_on(w,ws,token,"Storage.getCookies",args) {
+    let keys = self.keys.lock()
+    let passkeys : Array[base_codec::Json] = []
+    for id in keys.keys() { if let Ok(record) = base_codec::json_parse(keys[id]) { passkeys.push(record) } }
+    self.keys.unlock()
+    ChromeLoginState::{cookies:chrome_login_cookies(login_rows(got,"cookies")),passkeys}.save(home)
+  }
+}
+
+fn pool_tab_title(raw : String, url : String) -> String {
+  if raw == url || raw.contains("://") || raw.contains("?") && raw.contains("=") { return "" }
+  let trimmed = raw.trim()
+  if trimmed.length() > 512 { "" } else { trimmed }
+}
+
+fn PoolChrome::run(self : PoolChrome) -> Unit {
+  while self.browser.reason() == "" && !host_runtime::cancelled(self.life.stop) {
+    if self.events_now().is_err() { break }
+    if self.pending != "" {
+      let selected = self.pending
+      self.pending = ""
+      if self.select(selected).is_err() { break }
+    }
+    if self.dirty { self.refresh() }
+    if self.cast_picture().is_err() { break }
+    if let Some(command) = self.browser.commands.receive() {
+      if self.command(command).is_err() { break }
+      continue
+    }
+    if self.events.length() > 0 { continue }
+    let (op,data) = ws_read_once(self.socket,self.browser.commands.fd,0)
+    if op == -2 { continue }
+    if op < 0 || op == 8 { break }
+    if op == 1 { if let Ok(doc) = base_codec::json_parse(data.to_string()) { if self.event(doc).is_err() { break } } }
+  }
+}
+
+fn PoolChrome::command(self : PoolChrome, command : PoolBrowserCommand) -> Result[Unit,String] {
+  match command {
+    PoolBrowserCommand::Join(viewer) => {
+      if let Some(old) = self.viewer { old.end("replaced"); self.stop_cast() }
+      self.viewer = Some(viewer)
+      self.fit = pool_default_fit()
+      self.sent = 0
+      self.last_tabs = ""
+      self.last_state = ""
+      self.last_cursor = ""
+      self.dirty = true
+      self.start_cast()
+    }
+    PoolBrowserCommand::Leave(id) => {
+      if let Some(viewer) = self.viewer { if viewer.id == id { self.stop_cast(); self.viewer = None } }
+      Ok(())
+    }
+    PoolBrowserCommand::Input(id,kind,raw) => {
+      if let Some(viewer) = self.viewer { if viewer.id == id { return match pool_browser_action(kind,raw) { Some(action) => self.action(action); None => Err("invalid pool browser action") } } }
+      Ok(())
+    }
+  }
+}
+
+fn PoolChrome::select(self : PoolChrome, id : String) -> Result[Unit,String] {
+  if !self.tabs.contains(id) || self.active == id { return Ok(()) }
+  if self.viewer.is_some() { self.stop_cast() }
+  self.active = id
+  self.dirty = true
+  if self.viewer.is_some() { self.start_cast()? }
+  Ok(())
+}
+
+fn PoolChrome::recast(self : PoolChrome, tab : PoolTab, width : Int, height : Int) -> Result[Unit,String] {
+  let _ = self.ask(tab.session,"Page.startScreencast",[input_word("format","jpeg"),input_int("quality",self.quality),input_int("maxWidth",width),input_int("maxHeight",height),input_int("everyNthFrame",1)])?
+  Ok(())
+}
+
+fn PoolChrome::start_cast(self : PoolChrome) -> Result[Unit,String] {
+  let tab = match self.tabs.get(self.active) { Some(t) => t; None => return Err("the pool browser tab is closed") }
+  let fit = self.fit
+  self.picture = ""
+  self.width = (fit.width.to_double()*fit.scale+0.5).to_int()
+  self.height = (fit.height.to_double()*fit.scale+0.5).to_int()
+  self.quality = 78
+  let _ = self.ask("","Target.activateTarget",pool_tab_activate_args(tab.id))
+  let _ = self.ask(tab.session,"Emulation.setDeviceMetricsOverride",[input_int("width",fit.width),input_int("height",fit.height),input_num("deviceScaleFactor",fit.scale),("mobile",base_codec::json_bool(false))])?
+  self.send_json(1,[input_int("width",self.width),input_int("height",self.height),input_num("dpr",fit.scale)])
+  self.send_json(4,[input_word("shape","default")])
+  self.last_cursor = "default"
+  self.recast(tab,self.width,self.height)
+}
+
+fn PoolChrome::stop_cast(self : PoolChrome) -> Unit {
+  self.picture = ""
+  self.cursor_request = None
+  if let Some(tab) = self.tabs.get(self.active) {
+    let request = fn(method : String, args : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] { self.ask(tab.session,method,args) }
+    for code in self.held_keys.keys() {
+      let key = self.held_keys[code]
+      let event = base_codec::json_obj([input_word("t","key"),input_word("kind","up"),input_word("code",code),input_word("key",tab_string(key,"key"))])
+      let _ = chrome_screen_input(request,event,self.fit.width,self.fit.height)
+    }
+    if let Some((x,y)) = self.pointers {
+      for i in 0..<3 {
+        if (self.buttons & (1 << i)) != 0 {
+          let button = ["left","right","middle"][i]
+          let _ = request("Input.dispatchMouseEvent",[input_word("type","mouseReleased"),input_num("x",x),input_num("y",y),input_word("button",button),input_int("buttons",0),input_int("clickCount",1)])
+        }
+      }
+    }
+    let _ = self.ask(tab.session,"Page.stopScreencast",[])
+    let _ = self.ask(tab.session,"Emulation.clearDeviceMetricsOverride",[])
+  }
+  self.held_keys.clear()
+  self.pointers = None
+  self.buttons = 0
+  self.click = None
+}
+
+fn PoolChrome::cast_picture(self : PoolChrome) -> Result[Unit,String] {
+  if self.viewer.is_none() || self.sent >= 2 || self.picture == "" { return Ok(()) }
+  let jpeg = self.picture
+  self.picture = ""
+  if jpeg.length() > POOL_BROWSER_OUT {
+    if self.quality > 30 {
+      self.quality = if self.quality > 42 { self.quality-12 } else { 30 }
+      let shrink = fn(n : Int, low : Int) -> Int { let scaled = n*4/5; if scaled > low { scaled } else { low } }
+      if let Some(tab) = self.tabs.get(self.active) { self.recast(tab,shrink(self.width,360),shrink(self.height,300))? }
+    }
+    return Ok(())
+  }
+  if let Some(size) = base_codec::media_facts_bytes(jpeg.to_bytes()) {
+    if size.width != self.width || size.height != self.height {
+      self.width = size.width
+      self.height = size.height
+      self.send_json(1,[input_int("width",self.width),input_int("height",self.height),input_num("dpr",self.fit.scale)])
+    }
+  }
+  if self.send(2,jpeg) { self.sent += 1 }
+  Ok(())
+}
+
+fn PoolChrome::action(self : PoolChrome, action : PoolBrowserAction) -> Result[Unit,String] {
+  let tab = match self.tabs.get(self.active) { Some(t) => t; None => return Ok(()) }
+  match action {
+    PoolBrowserAction::Ack => { if self.sent > 0 { self.sent -= 1 } }
+    PoolBrowserAction::Input(input) => self.screen_input(tab,input)?
+    PoolBrowserAction::Paste(text) => { if text != "" { let _ = self.ask(tab.session,"Input.insertText",[input_word("text",text)])? } }
+    PoolBrowserAction::Nav("reload") => { let _ = self.ask(tab.session,"Page.reload",[])? }
+    PoolBrowserAction::Nav(dir) => {
+      let history = self.ask(tab.session,"Page.getNavigationHistory",[])?
+      let at = station_common::json_int_field(history,"currentIndex").unwrap_or(-1)
+      let next = at + (if dir == "back" { -1 } else { 1 })
+      let entries = login_rows(history,"entries")
+      if at >= 0 && next >= 0 && next < entries.length() {
+        if let Some(id) = station_common::json_int_field(entries[next],"id") {
+          let _ = self.ask(tab.session,"Page.navigateToHistoryEntry",[input_int("entryId",id)])?
+        }
+      }
+    }
+    PoolBrowserAction::Resize(fit) => {
+      if fit.width != self.fit.width || fit.height != self.fit.height || fit.scale != self.fit.scale {
+        self.stop_cast()
+        self.fit = fit
+        self.start_cast()?
+      }
+    }
+    PoolBrowserAction::Open(raw) => {
+      if self.tabs.length() < 6 {
+        if let Some(url) = pool_resolve_tab_url(raw) {
+          if self.browser.reason() == "" {
+            let id = self.open_tab(url)?
+            self.select(id)?
+          }
+        }
+      }
+    }
+    PoolBrowserAction::Switch(id) => self.select(id)?
+    PoolBrowserAction::Close(id) => {
+      if id != self.primary && self.tabs.contains(id) {
+        if id == self.active { self.select(self.primary)? }
+        let _ = self.ask("","Target.closeTarget",[input_word("targetId",id)])?
+      }
+    }
+  }
+  Ok(())
+}
+
+fn PoolChrome::screen_input(self : PoolChrome, tab : PoolTab, input : base_codec::Json) -> Result[Unit,String] {
+  let request = fn(method : String, args : Array[(String,base_codec::Json)]) -> Result[base_codec::Json,String] { self.ask(tab.session,method,args) }
+  let kind = tab_string(input,"kind")
+  let t = tab_string(input,"t")
+  let clean = match input {
+    Obj(fields) => fields.copy()
+    _ => return Ok(())
+  }
+  if t == "pointer" || t == "wheel" {
+    let x = normalized_pointer(member_num(input,"x").unwrap_or(0.0))
+    let y = normalized_pointer(member_num(input,"y").unwrap_or(0.0))
+    base_codec::json_obj_set(clean,"x",base_codec::json_num(x))
+    base_codec::json_obj_set(clean,"y",base_codec::json_num(y))
+    if t == "wheel" {
+      base_codec::json_obj_set(clean,"dx",base_codec::json_num(screen_bound(member_num(input,"dx").unwrap_or(0.0),10000.0)))
+      base_codec::json_obj_set(clean,"dy",base_codec::json_num(screen_bound(member_num(input,"dy").unwrap_or(0.0),10000.0)))
+    } else {
+      let buttons = station_common::json_int_field(input,"buttons").unwrap_or(0) & 7
+      let changed = if kind == "up" { self.buttons & (7 ^ buttons) } else { buttons & (7 ^ self.buttons) }
+      let button = if (changed & 2) != 0 { 2 } else if (changed & 4) != 0 { 1 } else { 0 }
+      self.buttons = buttons
+      base_codec::json_obj_set(clean,"buttons",base_codec::json_int(buttons))
+      base_codec::json_obj_set(clean,"button",base_codec::json_int(if kind == "move" { -1 } else { button }))
+      if kind == "down" {
+        self.click = Some(pool_next_click(self.click,clock_monotonic_us()/1000L,x*self.fit.width.to_double(),y*self.fit.height.to_double(),button))
+      }
+      let count = match self.click { Some(c) => c.count; None => 1 }
+      base_codec::json_obj_set(clean,"clickCount",base_codec::json_int(count))
+    }
+  } else if t == "key" {
+    let code = tab_string(input,"code")
+    if kind == "down" { self.held_keys.set(code,input) } else { let _ = self.held_keys.remove(code) }
+    base_codec::json_obj_set(clean,"mods",base_codec::json_int(station_common::json_int_field(input,"mods").unwrap_or(0) & 15))
+  }
+  self.pointers = chrome_screen_input(request,base_codec::json_obj(clean),self.fit.width,self.fit.height,self.pointers)?
+  if t == "pointer" && kind == "move" {
+    let now = clock_monotonic_us()
+    if now >= self.cursor_after && self.cursor_request.is_none() {
+      if let Some((x,y)) = self.pointers {
+        let expression = "(() => {const e=document.elementFromPoint("+x.to_string()+","+y.to_string()+");return e?getComputedStyle(e).cursor:'default'})()"
+        let fields = [input_word("expression",expression),("returnByValue",base_codec::json_bool(true)),input_int("timeout",75)]
+        self.next += 1
+        self.cursor_after = now+100000L
+        if chrome_cdp_write(self.socket,"Runtime.evaluate",base_codec::json_obj(fields),self.next,tab.session) {
+          self.cursor_request = Some((self.next,now+100000L))
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn PoolChrome::cursor_heard(self : PoolChrome, doc : base_codec::Json) -> Bool {
+  let (request,until) = match self.cursor_request { Some(pending) => pending; None => return false }
+  if station_common::json_int_field(doc,"id") != Some(request) { return false }
+  self.cursor_request = None
+  if clock_monotonic_us() > until || self.viewer.is_none() { return true }
+  if let Some(result) = base_codec::json_get(doc,"result") {
+    if base_codec::json_get(result,"exceptionDetails").is_none() {
+      let raw = tab_string(base_codec::json_get(result,"result").unwrap_or(base_codec::json_null()),"value")
+      let shape = if pool_cursor_shape(raw) { raw } else { "default" }
+      if shape != self.last_cursor { self.last_cursor = shape; self.send_json(4,[input_word("shape",shape)]) }
+    }
+  }
+  true
+}
+
+fn pool_cursor_shape(shape : String) -> Bool {
+  if shape == "" || shape == "auto" || shape.length() > 24 { return false }
+  for i in 0..<shape.length() {
+    let c = shape.code_unit_at(i)
+    if !(c == 45 || c >= 97 && c <= 122) { return false }
+  }
+  true
+}

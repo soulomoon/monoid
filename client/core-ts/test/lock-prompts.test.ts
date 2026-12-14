@@ -6,12 +6,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Effect } from "effect";
+import type { Inner } from "../src/core.ts";
 import { hooks } from "../src/core/execute.ts";
+import type { Host } from "../src/host.ts";
 import { CoreError, HostError } from "../src/error.ts";
 import { t } from "../src/i18n.ts";
 import { type Entry, Signer, entryHash, next, shortCode } from "../src/lock.ts";
 import { utf8 } from "../src/util.ts";
-import { BEHIND_MS, BEHIND_TRIES, Lock, fold, held, pendingHeld, read, refusedAgain, signerKnown } from "../src/views/lock.ts";
+import { BEHIND_MS, BEHIND_TRIES, Lock, fold, held, lockSeen, pendingHeld, read, refusedAgain, rosterChangeRefused, signerKnown, signerOf } from "../src/views/lock.ts";
 import { jsonResponse } from "../src/testing.ts";
 import { ME, PHONE, elsewhere, genesis, rig, unhex } from "./lock-rig.ts";
 import { stationLater, stationReplies, status } from "./station-fixture.ts";
@@ -107,6 +109,206 @@ test("an iOS update that moved where its signing key was kept: the key the lock 
   const v = await lock();
   assert.deepEqual([v.signs, v.me.unsigned ?? false], [true, false]);
   assert.equal(Effect.runSync(Signer.load(r.host))!.id, signerOfLock(r), "kept as this one's again");
+});
+
+test("a signing key that cannot be read at start is never taken as none: nothing is recovered over it or written", async () => {
+  const r = await rig((me) => ({ ws: genesis("ws", me, true) }), (host) => {
+    host.securePastValues.set(Signer.KEY, [host.secure.get(Signer.KEY)!.value]);
+    // (the lock names a key an earlier install kept; the one kept now is another, which a refused read hides)
+    host.secure.set(Signer.KEY, { value: new Uint8Array(32).fill(9), user: false });
+    const get = host.secureGet!;
+    host.secureGet = (key: string, opts: { user: boolean }) => (key === Signer.KEY ? Effect.fail(new HostError("secure.get: Keychain -25308")) : get(key, opts));
+  });
+  const keyWrites: unknown[] = [];
+  const set = r.host.secureSet!;
+  r.host.secureSet = (key, value, opts) => (key === Signer.KEY ? Effect.andThen(Effect.sync(() => void keyWrites.push(value)), set(key, value, opts)) : set(key, value, opts));
+  const kept = r.host.secure.get(Signer.KEY)!.value.slice();
+  const lock = await r.watch({ topic: "lock", workspace: "ws" });
+  await r.host.time.pass(1_000);
+  const v = await lock();
+  assert.equal(v.signs, false);
+  assert.deepEqual(keyWrites, [], "no key written over one that could not be read");
+  assert.deepEqual([...r.host.secure.get(Signer.KEY)!.value], [...kept]);
+});
+
+test("a read of the earlier installs' keys that failed is tried again by a later view", async () => {
+  const down = { on: true, fails: 0 };
+  const r = await rig((me) => ({ ws: genesis("ws", me, true) }), (host) => {
+    host.securePastValues.set(Signer.KEY, [new Uint8Array(32).fill(7), host.secure.get(Signer.KEY)!.value]);
+    host.secure.set(Signer.KEY, { value: new Uint8Array(32).fill(9), user: false });
+    const past = host.securePast!;
+    host.securePast = (key) => (down.on ? ((down.fails += 1), Effect.fail(new HostError("secure.past: Keychain -25308"))) : past(key));
+  });
+  const lock = await r.watch({ topic: "lock", workspace: "ws" });
+  await r.host.time.pass(1_000);
+  assert.equal((await lock()).signs, false, "not recovered by a read that failed");
+  assert.ok(down.fails > 0);
+  down.on = false;
+  // The lock's view made again (what it reads changed): it asks again, and now finds it.
+  lockSeen(r.core.inner).touch("lock ws");
+  await r.host.time.pass(1_000);
+  assert.equal((await lock()).signs, true);
+  assert.equal(Effect.runSync(Signer.load(r.host))!.id, signerOfLock(r));
+});
+
+/// A rig keeping no key, whose lock names one an earlier install kept, with the read of the earlier installs' keys held.
+async function heldRecovery(spy?: (host: Host) => void) {
+  const r = await rig((me) => ({ ws: genesis("ws", me, true) }), (host) => {
+    host.securePastValues.set(Signer.KEY, [host.secure.get(Signer.KEY)!.value]);
+    host.secure.delete(Signer.KEY);
+    host.storage.delete(Signer.KEY);
+  });
+  const release = Promise.withResolvers<void>();
+  const asked = Promise.withResolvers<void>();
+  const past = r.host.securePast!;
+  r.host.securePast = (key) => {
+    asked.resolve();
+    return Effect.andThen(Effect.promise(() => release.promise), past(key));
+  };
+  // (what a test watches of the core's host, before the recovery begins: it takes the host's calls as it starts)
+  spy?.(r.core.inner.host);
+  const lock = await r.watch({ topic: "lock", workspace: "ws" });
+  await asked.promise;
+  return { r, lock, release: () => release.resolve() };
+}
+
+test("a key made while a recovery waits on the earlier installs' keys is not written over by that recovery, and what is kept and what signs agree", async () => {
+  let pasts = 0;
+  const writesAt: number[] = [];
+  const { r, lock, release } = await heldRecovery((host) => {
+    const past = host.securePast!;
+    host.securePast = (key) => ((pasts += 1), past(key));
+    const set = host.secureSet!;
+    host.secureSet = (key, value, opts) => Effect.andThen(set(key, value, opts), Effect.sync(() => void (key === Signer.KEY && writesAt.push(pasts))));
+  });
+  const inner = r.core.inner;
+  // A person's action meanwhile: its key made and put forward, while the recovery's read of the earlier keys is out.
+  const id = await Effect.runPromise(Effect.map(Signer.make(inner.host), (s) => (signerKnown(inner, s.id), s.id)));
+  writesAt.length = 0;
+  release();
+  await r.host.time.pass(1_000);
+  await lock();
+  // (the recovery asked under no key writes nothing over the one made; the lock names the earlier one, so a later view
+  // recovers it over the one made, as the Pion core does, in one turn: what is kept is what signs)
+  assert.ok(pasts >= 1 && writesAt.every((n) => n >= 2), `written only by a later recovery: ${pasts} ${JSON.stringify(writesAt)}`);
+  const kept = Effect.runSync(Signer.load(inner.host))!.id;
+  assert.equal(signerOf(inner), kept, "what the view signs with is what is kept");
+  assert.equal(kept, signerOfLock(r));
+  assert.notEqual(id, kept);
+});
+
+test("a recovery that finds a key kept since its caller looked, not yet put forward, writes nothing over it", async () => {
+  let wrote = 0;
+  const { r, lock, release } = await heldRecovery((host) => {
+    const set = host.secureSet!;
+    host.secureSet = (key, value, opts) => Effect.andThen(set(key, value, opts), Effect.sync(() => void (key === Signer.KEY && (wrote += 1))));
+  });
+  const inner = r.core.inner;
+  // (a key made, its maker not yet having said so: what the recovery's caller knew, no key, is no longer so)
+  const made = Effect.runSync(Signer.make(inner.host)).id;
+  wrote = 0;
+  release();
+  await r.host.time.pass(1_000);
+  await lock();
+  assert.equal(wrote, 0, "nothing written over the key kept since");
+  assert.equal(Effect.runSync(Signer.load(inner.host))!.id, made);
+});
+
+test("a recovery whose caller's key changes as it reads the key kept, in its turn, writes nothing", async () => {
+  let wrote = 0;
+  let armed = false;
+  let fired = false;
+  const holder: { inner?: Inner } = {};
+  const { r, lock, release } = await heldRecovery((host) => {
+    const set = host.secureSet!;
+    host.secureSet = (key, value, opts) => Effect.andThen(set(key, value, opts), Effect.sync(() => void (key === Signer.KEY && (wrote += 1))));
+    const past = host.securePast!;
+    host.securePast = (key) => Effect.tap(past(key), () => Effect.sync(() => void (armed = true)));
+    const get = host.secureGet!;
+    // (the first read of the key after the earlier keys came is the recovery's in its turn: a key put forward as it reads)
+    host.secureGet = (key, opts) => {
+      if (key === Signer.KEY && armed && holder.inner) {
+        armed = false;
+        fired = true;
+        signerKnown(holder.inner, `ed25519:${"ab".repeat(32)}`);
+      }
+      return get(key, opts);
+    };
+  });
+  holder.inner = r.core.inner;
+  release();
+  await r.host.time.pass(1_000);
+  await lock();
+  assert.ok(fired, "the key changed as the recovery read the key kept in its turn");
+  assert.equal(wrote, 0, "nothing written once its caller's key changed");
+});
+
+test("a recovery whose key changed while it waited writes nothing", async () => {
+  const { r, lock, release } = await heldRecovery();
+  const inner = r.core.inner;
+  // (the signer made known is the lock's already: what is found is no longer wanted)
+  signerKnown(inner, signerOfLock(r));
+  release();
+  await r.host.time.pass(1_000);
+  await lock();
+  assert.equal(r.host.secure.has(Signer.KEY), false, "nothing written over the key that came meanwhile");
+  assert.equal(signerOf(inner), signerOfLock(r));
+});
+
+test("a recovery whose lock no longer names that key by the time it is found writes nothing", async () => {
+  const { r, lock, release } = await heldRecovery();
+  const inner = r.core.inner;
+  // (the lock held here moved on meanwhile: this device is no longer in it with that key)
+  const g = genesis("ws", elsewhere(), false);
+  inner.data.put("lock", "ws", { head: { seq: g.seq, hash: entryHash(g), genesis: entryHash(g) }, entries: [g] });
+  release();
+  await r.host.time.pass(1_000);
+  await lock();
+  assert.equal(r.host.secure.has(Signer.KEY), false, "nothing written for a lock that no longer names the key");
+  assert.equal(signerOf(inner), null);
+});
+
+test("a key a recovery wrote whose read back failed is taken as it is by the next, not held back for ever", async () => {
+  const back = { fails: true };
+  const r = await rig((me) => ({ ws: genesis("ws", me, true) }), (host) => {
+    host.securePastValues.set(Signer.KEY, [host.secure.get(Signer.KEY)!.value]);
+    host.secure.set(Signer.KEY, { value: new Uint8Array(32).fill(9), user: false });
+  });
+  const inner = r.core.inner;
+  let writes = 0;
+  const set = inner.host.secureSet!;
+  inner.host.secureSet = (key, value, opts) => Effect.andThen(set(key, value, opts), Effect.sync(() => {
+    if (key === Signer.KEY) writes += 1;
+  }));
+  // (the first read after the key is written, its read back, fails once)
+  const get = inner.host.secureGet!;
+  inner.host.secureGet = (key, opts) => (key === Signer.KEY && back.fails && writes > 0 ? ((back.fails = false), Effect.fail(new HostError("secure.get: Keychain -25308"))) : get(key, opts));
+  const lock = await r.watch({ topic: "lock", workspace: "ws" });
+  await r.host.time.pass(1_000);
+  assert.equal(writes, 1, "written once, its read back failed");
+  lockSeen(inner).touch("lock ws");
+  await r.host.time.pass(1_000);
+  assert.equal((await lock()).signs, true);
+  assert.equal(signerOf(inner), signerOfLock(r));
+  assert.equal(writes, 1, "the key kept already is taken, not written again");
+});
+
+test("a recovery that found none is not asked again by a later view", async () => {
+  let asks = 0;
+  const r = await rig((me) => ({ ws: genesis("ws", me, true) }), (host) => {
+    host.secure.set(Signer.KEY, { value: new Uint8Array(32).fill(9), user: false });
+    host.securePastValues.set(Signer.KEY, [new Uint8Array(32).fill(7)]);
+    const past = host.securePast!;
+    host.securePast = (key) => ((asks += 1), past(key));
+  });
+  const lock = await r.watch({ topic: "lock", workspace: "ws" });
+  await r.host.time.pass(1_000);
+  assert.equal((await lock()).signs, false);
+  assert.equal(asks, 1);
+  lockSeen(r.core.inner).touch("lock ws");
+  await r.host.time.pass(1_000);
+  await lock();
+  assert.equal(asks, 1, "settled as none: not asked again");
 });
 
 test("a station's refusal names the workspace and the code to approve, where the device is not in that workspace's lock", async () => {
@@ -336,6 +538,62 @@ test("the lock moved on while the cloud answers too many requests: read again a 
   assert.equal(held(r.core.inner, "ws")?.head?.seq, 1, "read again, and this device in the lock");
 });
 
+test("the account system's minute used up holds back no lock read: the lock the view says moved on is read at once", async () => {
+  // (the locks have a minute of their own, cloud/src/api.ts LOCK_ROUTE: a device put in the lock is let in at once
+  // whatever the account's other asks spent)
+  const owner = elsewhere();
+  const r = await rig(() => ({ ws: genesis("ws", owner, true, [], {}, "ef".repeat(32), [phone]) }));
+  await r.watch({ topic: "lock", workspace: "ws" });
+  const g = r.cloud.chains.get("ws")![0]!;
+  const sign = (e: ReturnType<typeof next>): Entry => ({ ...e, sig: { key: owner.id, alg: "Ed25519", sig: owner.signBytes(new Uint8Array([...utf8("stillfail-lock/1 sig\0"), ...unhex(entryHash(e))])) } });
+  const approval = sign(next("ws", { seq: 0, hash: entryHash(g), genesis: entryHash(g) }, r.host.nowMs() / 1000, "device", { id: ME, sub: "s1", kind: "app", label: "this" }));
+  r.cloud.chains.set("ws", [g, approval]);
+  r.core.inner.cloudSync.limits.closeFor("s1", 60_000);
+  r.core.inner.data.update({ topic: "workspace", workspace: "ws" }, (w) => ({ ...(w as object), lock: r.cloud.head("ws") }));
+  await r.host.time.pass(1_000);
+  assert.equal(held(r.core.inner, "ws")?.head?.seq, 1, "read at once, and this device in the lock");
+  assert.notEqual(r.core.inner.cloudSync.limits.until("s1"), undefined, "the account system's gate still closed");
+});
+
+test("a lock read the locks' minute turns away closes their gate alone: the account's views still go, the other locks wait and are each read once", async () => {
+  const owner = elsewhere();
+  const r = await rig(() => ({ ws: genesis("ws", owner, true, [], {}, "ef".repeat(32), [phone]), w2: genesis("w2", owner, true, [], {}, "ef".repeat(32), [phone]) }));
+  await r.watch({ topic: "lock", workspace: "ws" });
+  await r.host.time.pass(1_000);
+  const sign = (e: ReturnType<typeof next>): Entry => ({ ...e, sig: { key: owner.id, alg: "Ed25519", sig: owner.signBytes(new Uint8Array([...utf8("stillfail-lock/1 sig\0"), ...unhex(entryHash(e))])) } });
+  const moved = (ws: string) => {
+    const g = r.cloud.chains.get(ws)![0]!;
+    r.cloud.chains.set(ws, [g, sign(next(ws, { seq: 0, hash: entryHash(g), genesis: entryHash(g) }, r.host.nowMs() / 1000, "device", { id: ME, sub: "s1", kind: "app", label: "this" }))]);
+    r.core.inner.data.update({ topic: "workspace", workspace: ws }, (w) => ({ ...(w as object), lock: r.cloud.head(ws) }));
+  };
+  const asked = (part: string) => r.host.requests.filter((q) => q.url.includes(part)).length;
+  let limited = 1;
+  stationReplies(r.host, (req) => (req.url.includes("/v1/workspaces/ws/lock?") && limited-- > 0 ? status(429, { error: "rate_limited" }) : r.cloud.reply(req)));
+  moved("ws");
+  await r.host.time.pass(1_000);
+  assert.equal(limited, 0, "turned away once");
+  assert.equal(r.core.inner.cloudSync.limits.until("s1"), undefined, "the account system's gate not closed by the locks' minute");
+  assert.notEqual(r.core.inner.cloudSync.lockLimits?.until("s1"), undefined, "the locks' gate closed");
+  // (a workspace's view, of the account system's minute, read as ever)
+  const views = () => r.host.requests.filter((q) => q.url.endsWith("/v1/workspaces/w2")).length;
+  const before = views();
+  r.host.socketSend("/v1/events", JSON.stringify({ type: "workspace", id: "w2" }));
+  await r.host.time.pass(1_000);
+  assert.equal(views(), before + 1, "a view read goes");
+  // (the other workspace's lock moved on: waits for the locks' gate, then is read once)
+  const w2Locks = asked("/v1/workspaces/w2/lock");
+  moved("w2");
+  await r.host.time.pass(1_000);
+  assert.equal(asked("/v1/workspaces/w2/lock"), w2Locks, "not read while the locks' gate is closed");
+  await r.host.time.pass(9_000);
+  assert.equal(held(r.core.inner, "ws")?.head?.seq, 1, "the one turned away read again");
+  assert.equal(held(r.core.inner, "w2")?.head?.seq, 1, "the one that waited read");
+  const after = asked("/v1/workspaces/w2/lock");
+  await r.host.time.pass(30_000);
+  assert.equal(asked("/v1/workspaces/w2/lock"), after, "once");
+  assert.equal(r.core.inner.cloudSync.lockLimits?.until("s1"), undefined, "the locks' gate gone once open");
+});
+
 test("a station that refused this device is tried again as its person's own lock moves on, not only the workspace's", async () => {
   const r = await rig((_me) => ({ ws: genesis("ws", elsewhere(), false) }));
   await r.watch({ topic: "lock", workspace: "ws" });
@@ -434,7 +692,7 @@ test("turning the lock on says what it would sign in words: this device first, i
   assert.ok(d.members.every((m: { roleText: string }) => m.roleText !== ""));
 });
 
-test("a member or a station taken out of a locked workspace, or a member given another role, is so in its lock first, by this device; the cloud's word alone where it signs nothing there", async () => {
+test("a member or a station taken out of a locked workspace, or a member given another role, is so in its lock first, by this device; refused where it signs nothing there, but for leaving", async () => {
   // (the locks' end to end, 2026-11-10: bob taken out of the workspace kept his devices in its lock, so a credential
   // the cloud went on giving him, or did not say it had ended, let him in still)
   const said: string[] = [];
@@ -478,14 +736,33 @@ test("a member or a station taken out of a locked workspace, or a member given a
   assert.deepEqual(said, [`cloud DELETE /v1/workspaces/ws/stations/${OLDER}`]);
   assert.equal(r.cloud.chains.get("ws")!.length, length);
 
-  // A device the lock does not let sign: the cloud's word, as before.
+  // A device the lock does not let sign: refused here, nothing sent bare (the cloud's roster would part from the lock's,
+  // pion/client-core cc_calls_ops.pion `roster_change_refused`); nor people added, nor a station enrolled.
   said.length = 0;
-  const s = await rig(() => ({ ws: genesis("ws", elsewhere(), false, [], {}, ME, [phone]) }));
+  const RIG = "9e".repeat(32);
+  const s = await rig(() => ({ ws: genesis("ws", elsewhere(), false, [], {}, ME, [phone]) }), undefined, undefined, [], undefined, [], { rigs: [{ id: RIG, name: "box", owner: "s1" }] });
   answer(s);
   await s.watch({ topic: "lock", workspace: "ws" });
-  await s.ask("workspace.removeMember", { account: "s1", workspace: "ws", member: "s2" });
-  assert.deepEqual(said, ["cloud DELETE /v1/workspaces/ws/members/s2"]);
+  const refused = async (call: string, args: Record<string, unknown>) => {
+    await assert.rejects(s.ask(call, { account: "s1", workspace: "ws", ...args }), (e: { code?: string }) => e.code === "lock_not_signer", call);
+  };
+  await refused("workspace.removeMember", { member: "s2" });
+  await refused("workspace.setRole", { member: "s2", role: "admin" });
+  await refused("workspace.removeStation", { station: OLDER });
+  await refused("workspace.addMembers", { role: "member", emails: ["e@x.com"] });
+  await refused("workspace.enroll", { name: "studio" });
+  assert.deepEqual(said, []);
   assert.equal(s.cloud.chains.get("ws")!.length, 1);
+  // Leaving, and a rig (its person's, never a station of the lock) taken out, go bare all the same: nobody is held in a
+  // workspace for want of a trusted device.
+  await s.ask("workspace.removeMember", { account: "s1", workspace: "ws", member: "s1" });
+  await s.ask("workspace.removeStation", { account: "s1", workspace: "ws", station: RIG });
+  assert.deepEqual(said, ["cloud DELETE /v1/workspaces/ws/members/s1", `cloud DELETE /v1/workspaces/ws/stations/${RIG}`]);
+  assert.equal(s.cloud.chains.get("ws")!.length, 1);
+  // A lock kept here that cannot be read is never taken as none: refused (pion's `roster_change_refused`, `corrupt`).
+  s.core.inner.data.put("lock", "ws", { broken: true });
+  assert.equal(held(s.core.inner, "ws"), null);
+  assert.equal(rosterChangeRefused(s.core.inner, "s1", "ws"), true);
 });
 
 test("people added to a locked workspace are in its lock with the role given: by their sub, or by their email until their first device is approved", async () => {

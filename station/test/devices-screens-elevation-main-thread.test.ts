@@ -14,7 +14,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, mock, test } from "node:test";
-import { type GrantBody, type Kind, latest, signedBytes } from "../../client/core-ts/src/rig-form.ts";
+import { type GrantBody, type Kind, latest, signedBytes } from "../../shared/rig-form.ts";
 import { PhoneDisplays } from "../src/adb/displays.ts";
 import { adbPath, adbPathAsync } from "../src/adb/link.ts";
 import { GrantServers, type Server } from "../src/adb/servers.ts";

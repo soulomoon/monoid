@@ -890,13 +890,18 @@ test("joining a locked workspace: the plane's frame comes before the join's answ
   assert.deepEqual(sent.splice(0), [{ type: "lock.get", after: -1, workspace: B }]);
   assert.equal(cloud.leftOut(B), "unpinned");
   assert.deepEqual(pendingAsks(cloud, asked), []);
-  assert.deepEqual(refused(hello), { error: refused(hello).error, code: "lock_station", why: "unpinned" });
+  const unpinnedRefusal = refused(hello);
+  assert.deepEqual(unpinnedRefusal, { error: unpinnedRefusal.error, errorCode: { key: "station.refused.lock.leftOutUnpinned" }, code: "lock_station", why: "unpinned" });
+  assert.deepEqual(Object.keys(unpinnedRefusal), ["error", "errorCode", "code", "why"]);
   // Joining answered, naming B's lock: asked for at once (and once), not at the plane's next frame.
   mkdirSync(dirname(joinedPendingPath(cloud.data, B)), { recursive: true });
   writeFileSync(joinedPendingPath(cloud.data, B), JSON.stringify({ hash: entryHash(b.first) }));
   cloud.reload(true); // (as the join's route does once joined: api/routes/workspaces.ts)
   assert.equal(cloud.leftOut(B), "pending");
-  assert.equal(refused(hello).why, "pending");
+  const pendingRefusal = refused(hello);
+  assert.equal(pendingRefusal.why, "pending");
+  assert.deepEqual(pendingRefusal.errorCode, { key: "station.refused.lock.leftOutPending" });
+  assert.deepEqual(Object.keys(pendingRefusal), ["error", "errorCode", "code", "why"]);
   assert.deepEqual(refused(forged), { error: "credential is for another workspace" }, "one that does not check out is told nothing of B");
   assert.deepEqual(pendingAsks(cloud, asked), [B]);
   assert.deepEqual(pendingAsks(cloud, asked), []);
@@ -907,7 +912,10 @@ test("joining a locked workspace: the plane's frame comes before the join's answ
   cloud.takeLock([w.first]);
   applyState(cloud, frame([inB, { workspace: C, workspace_name: "C", name: "s0", peers: [], revocations: [], lock: null }], { seq: 0, hash: entryHash(w.first) }));
   assert.equal(cloud.leftOut(C), "home");
-  assert.equal(refusalOf(cloud, { credential: credential(w.grant, C, endpoint, "member") }, endpoint, new Error("x")).why, "home");
+  const homeRefusal = refusalOf(cloud, { credential: credential(w.grant, C, endpoint, "member") }, endpoint, new Error("x"));
+  assert.equal(homeRefusal.why, "home");
+  assert.deepEqual(homeRefusal.errorCode, { key: "station.refused.lock.leftOutHome" });
+  assert.deepEqual(Object.keys(homeRefusal), ["error", "errorCode", "code", "why"]);
   // Nothing of a workspace it is not in, nor of its home.
   assert.equal(cloud.leftOut("01HDDDDDDDDDDDDDDDDDDDDDDD"), null);
   assert.equal(cloud.leftOut(WS), null);

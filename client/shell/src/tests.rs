@@ -1203,6 +1203,56 @@ fn answers_of_a_closed_endpoint() {
     });
 }
 
+#[test]
+fn closing_with_an_unanswered_dial_notifies_the_peer_and_releases_the_port() {
+    use std::time::{Duration, Instant};
+    use tokio::time::timeout;
+
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+    shell.runtime.block_on(async move {
+        let alpn = b"stillfail/test";
+        let key = [41u8; 32];
+        let bind = |at: &str| inner.run("iroh.bind", json!({ "relayUrls": [], "alpns": [hex::encode(alpn)], "bindAddr": at }), Some(key.to_vec()));
+        let id = bind("127.0.0.1:0").await.unwrap().json["id"].as_u64().unwrap();
+        let sockets = inner.run_sync("iroh.sockets", &json!({ "id": id })).unwrap();
+        let fixed = sockets.as_array().unwrap().iter().filter_map(Value::as_str).find(|s| s.starts_with("127.0.0.1:")).unwrap();
+        let addr = endpoint_addr(&json!({ "id": hex::encode(SecretKey::from_bytes(&key).public().as_bytes()), "ips": [fixed] })).unwrap();
+        let peer = mesh_transport::pq_endpoint_builder().relay_mode(RelayMode::Disabled).bind().await.unwrap();
+        let (accepted, connected) = tokio::join!(inner.run("iroh.accept", json!({ "id": id }), None), peer.connect(addr, alpn));
+        let taken = accepted.unwrap().json["id"].as_u64().unwrap();
+        let established = connected.unwrap();
+
+        // Observe the actual Initial before closing. The bound socket never replies.
+        let quiet = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent = json!({ "id": hex::encode(SecretKey::from_bytes(&[42; 32]).public().as_bytes()), "ips": [quiet.local_addr().unwrap().to_string()] });
+        let dial = tokio::spawn({
+            let inner = inner.clone();
+            async move { inner.run("iroh.connect", json!({ "id": id, "addr": silent }), Some(alpn.to_vec())).await }
+        });
+        let mut buf = [0u8; 2048];
+        let (size, from) = timeout(Duration::from_secs(2), quiet.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert!(size >= 1200);
+        assert_eq!(from.to_string(), fixed);
+        assert!(!dial.is_finished());
+        assert!(established.close_reason().is_none());
+
+        let start = Instant::now();
+        inner.run("iroh.close", json!({ "id": id, "forget": true }), None).await.unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "endpoint close took {elapsed:?}");
+        let again = bind(fixed).await.unwrap().json["id"].as_u64().unwrap();
+        assert!(inner.run_sync("iroh.sockets", &json!({ "id": again })).unwrap().as_array().unwrap().contains(&json!(fixed)));
+        assert!(matches!(inner.handle(taken), Ok(Handle::Gone { .. })));
+        assert_eq!(dial.await.unwrap().err().as_deref(), Some("the endpoint is closed"));
+        let reason = timeout(Duration::from_secs(1), established.closed()).await.unwrap();
+        assert!(matches!(reason, iroh::endpoint::ConnectionError::ApplicationClosed(_)), "{reason:?}");
+        inner.run("iroh.close", json!({ "id": again, "forget": true }), None).await.unwrap();
+        peer.close().await;
+    });
+}
+
 /// An endpoint closed (`iroh.close`, let go or kept as closed) is bound again at its fixed port at once, though its
 /// accepting was waiting in iroh's `accept`, a connection it took is kept for the core, one coming is held unanswered and
 /// an `iroh.accept` waits on it (its answer then the end). Each of those held a clone of the endpoint (or of its sockets)
@@ -1623,6 +1673,9 @@ fn taking_streams(listener: tokio::net::UnixListener, who: &'static str, said: t
                     let _ = said.send((who, 3, index, vec![]));
                     return;
                 }
+                if head[16] == 4 && write.write_all(&crate::istream::PIPE_ACK.to_be_bytes()).await.is_err() {
+                    return;
+                }
                 let mut len = [0u8; 4];
                 read.read_exact(&mut len).await.unwrap();
                 let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
@@ -1696,6 +1749,231 @@ fn a_routed_stream_goes_to_the_next_program_listening_or_else_to_node_never_rese
         assert_eq!(ask("{\"method\":\"GET\",\"path\":\"/host\"}\n").await, "node");
         assert_eq!(said.recv().await.unwrap(), ("node", 2, 3, b"{\"method\":\"GET\",\"path\":\"/host\"}\n".to_vec()));
         assert!(said.try_recv().is_err(), "nothing else said");
+        theirs.close(0u32.into(), b"bye");
+        handing.await.unwrap().unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn a_wedged_listener_fails_over_on_missing_accept_ack_and_cools_down() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+    let (node, live, wedged) = (dir.path().join("node.sock"), dir.path().join("serve-live.sock"), dir.path().join("serve-wedged.sock"));
+    shell.runtime.block_on(async move {
+        let alpn = b"stillfail/test".to_vec();
+        let bind = |alpns: Vec<Vec<u8>>| Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).alpns(alpns).bind();
+        let (a, b) = (bind(vec![]).await.unwrap(), bind(vec![alpn.clone()]).await.unwrap());
+        let port = b.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port();
+        let addr = endpoint_addr(&json!({ "id": hex::encode(b.id().as_bytes()), "ips": [format!("127.0.0.1:{port}")] })).unwrap();
+        let taking = b.clone();
+        let taken = tokio::spawn(async move { taking.accept().await.unwrap().await.unwrap() });
+        let id = inner.keep_conn(a.connect(addr, &alpn).await.unwrap());
+        let theirs = taken.await.unwrap();
+        let (said_to, mut said) = tokio::sync::mpsc::unbounded_channel();
+        let _node = taking_streams(tokio::net::UnixListener::bind(&node).unwrap(), "node", said_to.clone());
+        let serving = taking_streams(tokio::net::UnixListener::bind(&live).unwrap(), "served", said_to);
+        // Listening socket whose process never calls accept() (exact #11295 wedged worker state): kernel connect()
+        // succeeds into the listen backlog, but no PIPE_ACK is ever sent.
+        let wedged_listener = tokio::net::UnixListener::bind(&wedged).unwrap();
+        inner
+            .run_sync(
+                "conn.routes",
+                &json!({
+                    "path": node.to_str().unwrap(),
+                    "alpn": hex::encode(&alpn),
+                    "front": [live.to_str().unwrap(), wedged.to_str().unwrap()],
+                    "routes": ["GET /served"],
+                    "ack": true,
+                    "ackTimeoutMs": 250,
+                    "cooldownMs": 60_000,
+                }),
+            )
+            .unwrap();
+        let handing = {
+            let inner = inner.clone();
+            let a = json!({ "id": id, "path": node.to_str().unwrap() });
+            tokio::spawn(async move { inner.run("conn.hand", a, None).await })
+        };
+        let ask = |line: &'static str| {
+            let theirs = theirs.clone();
+            async move {
+                let (mut send, mut recv) = theirs.open_bi().await.unwrap();
+                send.write_all(line.as_bytes()).await.unwrap();
+                send.finish().unwrap();
+                String::from_utf8(recv.read_to_end(1 << 16).await.expect("answered, not reset")).unwrap()
+            }
+        };
+        // Stream 0: credential stream goes to Node
+        assert_eq!(ask("{\"hello\":1}\n").await, "node");
+        assert_eq!(said.recv().await.unwrap(), ("node", 2, 0, b"{\"hello\":1}\n".to_vec()));
+        // Stream 1 (start=1 -> wedged first): times out on PIPE_ACK, fails over to live, and cools wedged down.
+        let routed = "{\"method\":\"GET\",\"path\":\"/served\"}\n";
+        assert_eq!(ask(routed).await, "served");
+        let mut got = vec![said.recv().await.unwrap(), said.recv().await.unwrap()];
+        got.sort();
+        assert_eq!(got, [("node", 3, 1, vec![]), ("served", 4, 1, routed.as_bytes().to_vec())]);
+        // Stream 2 (start=2) & Stream 3 (start=3 -> would hit wedged first): wedged is cooled down and skipped.
+        assert_eq!(ask(routed).await, "served");
+        assert_eq!(ask(routed).await, "served");
+        for _ in 0..4 {
+            let _ = said.recv().await.unwrap();
+        }
+        // Now kill live too: only wedged (cooled) remains -> immediately falls back to Node without dialing wedged again.
+        serving.abort();
+        let _ = serving.await;
+        std::fs::remove_file(&live).unwrap();
+        assert_eq!(ask(routed).await, "node");
+        assert_eq!(said.recv().await.unwrap(), ("node", 2, 4, routed.as_bytes().to_vec()));
+        // Deterministically verify wedged only ever received Stream 1's connection (streams 3 & 4 skipped it via cooldown).
+        let std_wedged = wedged_listener.into_std().unwrap();
+        std_wedged.set_nonblocking(true).unwrap();
+        assert!(std_wedged.accept().is_ok(), "stream 1 should have queued one connection on wedged");
+        assert_eq!(
+            std_wedged.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "cooled wedged worker must not receive further connects from streams 3 or 4"
+        );
+        inner.run_sync("conn.routes", &json!({ "path": node.to_str().unwrap(), "remove": true })).unwrap();
+        theirs.close(0u32.into(), b"bye");
+        handing.await.unwrap().unwrap();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn routed_table_cooldown_skips_failed_and_recovers_deterministically() {
+    use std::time::Duration;
+    use crate::istream::{RouteSnapshot, RoutedTable};
+    let snap = RouteSnapshot::from_json(&json!({
+        "alpn": "6162",
+        "front": ["/tmp/w0.sock", "/tmp/w1.sock"],
+        "routes": ["GET /served"],
+        "ack": true,
+        "cooldownMs": 5000,
+    }));
+    let table = RoutedTable::new(snap);
+    let t0 = std::time::Instant::now();
+    assert!(table.matches_alpn("6162"));
+    assert!(!table.matches_alpn("6364"));
+    assert_eq!(table.pick_candidates(0, t0).1, vec!["/tmp/w0.sock", "/tmp/w1.sock"]);
+    assert_eq!(table.pick_candidates(1, t0).1, vec!["/tmp/w1.sock", "/tmp/w0.sock"]);
+
+    table.mark_failed("/tmp/w1.sock", t0);
+    assert_eq!(table.pick_candidates(1, t0 + Duration::from_millis(4999)).1, vec!["/tmp/w0.sock"]);
+    // Once cooldown expires at t0 + 5000ms, w1 is eligible again.
+    assert_eq!(table.pick_candidates(1, t0 + Duration::from_millis(5000)).1, vec!["/tmp/w1.sock", "/tmp/w0.sock"]);
+
+    // mark_ok clears an active cooldown; update prunes removed paths.
+    table.mark_failed("/tmp/w0.sock", t0);
+    table.mark_ok("/tmp/w0.sock");
+    assert_eq!(table.pick_candidates(0, t0 + Duration::from_millis(100)).1, vec!["/tmp/w0.sock", "/tmp/w1.sock"]);
+
+    table.mark_failed("/tmp/w0.sock", t0);
+    table.update(RouteSnapshot::from_json(&json!({
+        "alpn": "6162",
+        "front": ["/tmp/w1.sock"],
+        "routes": ["GET /served"],
+        "ack": true,
+        "cooldownMs": 5000,
+    })));
+    assert_eq!(table.pick_candidates(0, t0 + Duration::from_millis(100)).1, vec!["/tmp/w1.sock"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn open_unix_routed_ack_times_out_under_paused_clock() {
+    use std::time::Duration;
+    let dir = TempDir::new();
+    let wedged = dir.path().join("wedged-paused.sock");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
+    rt.block_on(async move {
+        let _listener = tokio::net::UnixListener::bind(&wedged).unwrap();
+        let head = [0u8; 25];
+        let err = crate::net::open_unix_routed_ack(
+            wedged.to_str().unwrap(),
+            &head,
+            crate::istream::PIPE_ACK,
+            Duration::from_millis(1_500),
+        )
+        .await
+        .err()
+        .expect("wedged listener must time out waiting for PIPE_ACK");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn conn_routes_updates_existing_connection_live_without_reconnecting() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+    let (node, w1, w2) = (dir.path().join("node.sock"), dir.path().join("serve-1.sock"), dir.path().join("serve-2.sock"));
+    shell.runtime.block_on(async move {
+        let alpn = b"stillfail/test".to_vec();
+        let bind = |alpns: Vec<Vec<u8>>| Endpoint::builder(Minimal).relay_mode(RelayMode::Disabled).alpns(alpns).bind();
+        let (a, b) = (bind(vec![]).await.unwrap(), bind(vec![alpn.clone()]).await.unwrap());
+        let port = b.bound_sockets().iter().find(|s| s.is_ipv4()).unwrap().port();
+        let addr = endpoint_addr(&json!({ "id": hex::encode(b.id().as_bytes()), "ips": [format!("127.0.0.1:{port}")] })).unwrap();
+        let taking = b.clone();
+        let taken = tokio::spawn(async move { taking.accept().await.unwrap().await.unwrap() });
+        let id = inner.keep_conn(a.connect(addr, &alpn).await.unwrap());
+        let theirs = taken.await.unwrap();
+        let (said_to, mut said) = tokio::sync::mpsc::unbounded_channel();
+        let _node = taking_streams(tokio::net::UnixListener::bind(&node).unwrap(), "node", said_to.clone());
+        let _s1 = taking_streams(tokio::net::UnixListener::bind(&w1).unwrap(), "w1", said_to.clone());
+        let _s2 = taking_streams(tokio::net::UnixListener::bind(&w2).unwrap(), "w2", said_to);
+        // Start conn.hand BEFORE any routes are published.
+        let handing = {
+            let inner = inner.clone();
+            let a = json!({ "id": id, "path": node.to_str().unwrap() });
+            tokio::spawn(async move { inner.run("conn.hand", a, None).await })
+        };
+        let ask = |line: &'static str| {
+            let theirs = theirs.clone();
+            async move {
+                let (mut send, mut recv) = theirs.open_bi().await.unwrap();
+                send.write_all(line.as_bytes()).await.unwrap();
+                send.finish().unwrap();
+                String::from_utf8(recv.read_to_end(1 << 16).await.expect("answered, not reset")).unwrap()
+            }
+        };
+        let routed = "{\"method\":\"GET\",\"path\":\"/served\"}\n";
+        assert_eq!(ask("{\"hello\":1}\n").await, "node");
+        assert_eq!(said.recv().await.unwrap().0, "node");
+        // Publish w1 on the live connection -> stream 1 goes to w1.
+        inner
+            .run_sync(
+                "conn.routes",
+                &json!({ "path": node.to_str().unwrap(), "alpn": hex::encode(&alpn), "front": [w1.to_str().unwrap()], "routes": ["GET /served"], "ack": true }),
+            )
+            .unwrap();
+        assert_eq!(ask(routed).await, "w1");
+        let _ = said.recv().await.unwrap();
+        let _ = said.recv().await.unwrap();
+        // Swap to w2 (new worker generation path) on the SAME live connection -> stream 2 goes to w2.
+        inner
+            .run_sync(
+                "conn.routes",
+                &json!({ "path": node.to_str().unwrap(), "alpn": hex::encode(&alpn), "front": [w2.to_str().unwrap()], "routes": ["GET /served"], "ack": true }),
+            )
+            .unwrap();
+        assert_eq!(ask(routed).await, "w2");
+        let _ = said.recv().await.unwrap();
+        let _ = said.recv().await.unwrap();
+        // Evict all workers -> stream 3 goes directly to node.
+        inner
+            .run_sync(
+                "conn.routes",
+                &json!({ "path": node.to_str().unwrap(), "alpn": hex::encode(&alpn), "front": [], "routes": ["GET /served"], "ack": true }),
+            )
+            .unwrap();
+        assert_eq!(ask(routed).await, "node");
+        assert_eq!(said.recv().await.unwrap(), ("node", 2, 3, routed.as_bytes().to_vec()));
+        inner.run_sync("conn.routes", &json!({ "path": node.to_str().unwrap(), "remove": true })).unwrap();
+        assert!(!inner.routed.lock().unwrap().contains_key(node.to_str().unwrap()));
         theirs.close(0u32.into(), b"bye");
         handing.await.unwrap().unwrap();
     });
@@ -4986,6 +5264,69 @@ fn iroh_relay_token_rides_every_relay_config() {
 }
 
 #[test]
+fn iroh_qad_disabled_for_lookup_clients_and_preserved_for_stations() {
+    let url: iroh::RelayUrl = "https://relay-qad.invalid/".parse().unwrap();
+    assert!(crate::iroh_ops::relay_config(&url, std::iter::empty(), Some("tok"), false).quic.is_none());
+    assert!(crate::iroh_ops::relay_config(&url, std::iter::empty(), Some("tok"), true).quic.is_some());
+
+    let prod: Vec<Arc<iroh::RelayConfig>> = iroh::defaults::prod::default_relay_map().relays();
+    assert!(!prod.is_empty());
+    let prod_url = prod[0].url.to_string();
+    for config in &prod {
+        assert_eq!(crate::iroh_ops::public_relay_config(config.clone(), true).quic, config.quic);
+        assert!(crate::iroh_ops::public_relay_config(config.clone(), false).quic.is_none());
+    }
+
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let call = |id: u64, op: &str, a: Value, bytes: Option<Vec<u8>>| {
+        shell.call(id, op.into(), a.to_string().as_bytes(), bytes);
+        let (json, error, _) = answer(id);
+        assert_eq!(error, "", "{op}");
+        serde_json::from_str::<Value>(&json).unwrap()
+    };
+    let endpoint_of = |ep: u64| match shell.inner.handles.lock().unwrap().get(&ep) {
+        Some(Handle::Endpoint(endpoint, _)) => endpoint.clone(),
+        _ => panic!("expected endpoint handle"),
+    };
+    let taken = |endpoint: &iroh::Endpoint, url: &str| shell.runtime.block_on(endpoint.remove_relay(&url.parse().unwrap())).expect("relay in the map");
+
+    let r1 = "https://r1.invalid/";
+    let r2 = "https://r2.invalid/";
+    // Client endpoint (`lookup: true`): QAD disabled on bind, insertRelay, and publicRelays.
+    let client = call(
+        97_220,
+        "iroh.bind",
+        json!({ "relayUrls": [r1], "alpns": [], "lookup": true, "dht": false, "relayOnly": true }),
+        Some(vec![11; 32]),
+    );
+    let client_id = client["id"].as_u64().unwrap();
+    let client_ep = endpoint_of(client_id);
+    assert!(taken(&client_ep, r1).quic.is_none());
+    call(97_221, "iroh.insertRelay", json!({ "id": client_id, "url": r2 }), None);
+    assert!(taken(&client_ep, r2).quic.is_none());
+    call(97_222, "iroh.publicRelays", json!({ "id": client_id, "on": true }), None);
+    assert!(taken(&client_ep, &prod_url).quic.is_none());
+    call(97_223, "iroh.close", json!({ "id": client_id, "forget": true }), None);
+
+    // Station endpoint (`lookup: false`): QAD preserved on bind, insertRelay, and publicRelays.
+    let station = call(
+        97_224,
+        "iroh.bind",
+        json!({ "relayUrls": [r1], "alpns": [], "lookup": false, "dht": false, "relayOnly": true }),
+        Some(vec![12; 32]),
+    );
+    let station_id = station["id"].as_u64().unwrap();
+    let station_ep = endpoint_of(station_id);
+    assert!(taken(&station_ep, r1).quic.is_some());
+    call(97_225, "iroh.insertRelay", json!({ "id": station_id, "url": r2 }), None);
+    assert!(taken(&station_ep, r2).quic.is_some());
+    call(97_226, "iroh.publicRelays", json!({ "id": station_id, "on": true }), None);
+    assert!(taken(&station_ep, &prod_url).quic.is_some());
+    call(97_227, "iroh.close", json!({ "id": station_id, "forget": true }), None);
+}
+
+#[test]
 fn minimal_net_report_omits_http_ping_and_captive_portal_probes() {
     use iroh::Watcher as _;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -5075,5 +5416,279 @@ fn minimal_net_report_omits_http_ping_and_captive_portal_probes() {
             !lines.iter().any(|l| l.contains(" /ping ") || l.contains(" /generate_204 ")),
             "NetReportConfig::minimal() must suppress HTTP /ping and /generate_204 probes, saw {lines:?}"
         );
+    });
+}
+
+#[test]
+fn fs_write_and_rename_sync_dir_validation_and_durability() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+
+    let target = dir.path().join("durable/batch.zst");
+    let res = inner
+        .run_sync("fs.write", &json!({ "path": target.to_string_lossy(), "text": "v1", "zstd": true }))
+        .unwrap();
+    assert!(res["size"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(res["sha256"].as_str().unwrap_or("").len(), 64);
+
+    // Explicit syncDir: false succeeds (used for intermediate .writing staging before durable rename).
+    let staged = dir.path().join("durable/batch.writing");
+    inner
+        .run_sync("fs.write", &json!({ "path": staged.to_string_lossy(), "text": "v2", "syncDir": false }))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), "v2");
+
+    // Non-boolean syncDir on fs.write fails closed before touching disk.
+    for bad in [json!("true"), json!(1), json!(null)] {
+        let err = inner
+            .run_sync("fs.write", &json!({ "path": staged.to_string_lossy(), "text": "clobbered", "syncDir": bad }))
+            .unwrap_err();
+        assert!(err.contains("syncDir"), "expected syncDir error for {bad}, got: {err}");
+    }
+    assert_eq!(std::fs::read_to_string(&staged).unwrap(), "v2");
+
+    // Non-boolean syncDir on fs.rename fails closed without moving the file.
+    let final_same = dir.path().join("durable/batch-final.txt");
+    for bad in [json!("false"), json!(0), json!(null)] {
+        let err = inner
+            .run_sync("fs.rename", &json!({ "from": staged.to_string_lossy(), "to": final_same.to_string_lossy(), "syncDir": bad }))
+            .unwrap_err();
+        assert!(err.contains("syncDir"), "expected syncDir error for {bad}, got: {err}");
+    }
+    assert!(staged.exists());
+    assert!(!final_same.exists());
+
+    // Durable rename within the same directory and across sibling directories both succeed.
+    inner
+        .run_sync("fs.rename", &json!({ "from": staged.to_string_lossy(), "to": final_same.to_string_lossy(), "syncDir": true }))
+        .unwrap();
+    assert!(!staged.exists());
+    assert_eq!(std::fs::read_to_string(&final_same).unwrap(), "v2");
+
+    let other_dir = dir.path().join("other");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let final_cross = other_dir.join("batch-moved.txt");
+    inner
+        .run_sync("fs.rename", &json!({ "from": final_same.to_string_lossy(), "to": final_cross.to_string_lossy(), "syncDir": true }))
+        .unwrap();
+    assert!(!final_same.exists());
+    assert_eq!(std::fs::read_to_string(&final_cross).unwrap(), "v2");
+
+    // On Unix, a write+exec-only parent directory (0o300, unreadable for O_RDONLY dir open -> EACCES)
+    // must still succeed after rename completes rather than failing the completed atomic write.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let wo_dir = dir.path().join("write-only");
+        std::fs::create_dir_all(&wo_dir).unwrap();
+        std::fs::set_permissions(&wo_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let wo_file = wo_dir.join("ok.txt");
+        let wo_res = inner.run_sync("fs.write", &json!({ "path": wo_file.to_string_lossy(), "text": "wo" }));
+        std::fs::set_permissions(&wo_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        wo_res.unwrap();
+        assert_eq!(std::fs::read_to_string(&wo_file).unwrap(), "wo");
+    }
+}
+
+/// An Android TV that takes the TCP connection and never answers the TLS handshake keeps `atv.tls` waiting with no
+/// timeout of the shell's own: only the station's deadline ends it, cancelling it (`fetch.cancel`), which drops its
+/// socket and keeps nothing.
+#[cfg(feature = "station")]
+#[test]
+fn an_android_tv_silent_through_tls_is_ended_by_the_stations_cancel_alone() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let (heard, mut hearing) = tokio::sync::mpsc::unbounded_channel();
+    let (addr, _server) = served(&shell, |listener| async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // The ClientHello's first byte (a TLS handshake record), then nothing answered until the client goes.
+        let _ = heard.send(socket.read_u8().await.ok());
+        let mut rest = Vec::new();
+        let _ = socket.read_to_end(&mut rest).await;
+        let _ = heard.send(None);
+    });
+    let identity = asked(&shell, 96_201, "atv.identity", json!({})).unwrap();
+    let kept = shell.inner.handles.lock().unwrap().len();
+    let args = json!({
+        "host": "127.0.0.1", "port": addr.port(), "pairing": true,
+        "certPem": identity["certPem"], "keyPem": identity["keyPem"],
+    });
+    shell.call(96_202, "atv.tls".into(), args.to_string().as_bytes(), None);
+    assert_eq!(shell.runtime.block_on(hearing.recv()).unwrap(), Some(0x16));
+    let cancel = || serde_json::from_slice::<Value>(&shell.call_sync("fetch.cancel", json!({ "id": 96_202 }).to_string().as_bytes())).unwrap();
+    assert_eq!(cancel(), json!({ "value": true }));
+    assert_eq!(answer(96_202).1, "cancelled");
+    assert_eq!(shell.runtime.block_on(hearing.recv()).unwrap(), None);
+    assert_eq!(cancel(), json!({ "value": false }));
+    assert_eq!(shell.inner.handles.lock().unwrap().len(), kept);
+}
+
+/// A TV that takes the TCP connection and never answers the TLS handshake: `atv.tls`'s `connect` is still waiting past
+/// the shell's old 10 s of its own (on the test's clock), so only the station's deadline ends it, and ending it (the
+/// call's future dropped, as the station's cancel does) closes the socket. Given that 10 s back, this fails.
+#[cfg(feature = "station")]
+#[tokio::test]
+async fn a_silent_tv_keeps_the_tls_handshake_waiting_past_ten_seconds_until_it_is_cancelled() {
+    let id = crate::android_tv_tls::identity().await.expect("identity").json;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (heard, mut hearing) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        // The ClientHello's first byte (a TLS handshake record), then nothing answered until the client goes.
+        let _ = heard.send(socket.read_u8().await.ok());
+        let mut rest = Vec::new();
+        let _ = socket.read_to_end(&mut rest).await;
+        let _ = heard.send(None);
+    });
+    let args = json!({ "host": "127.0.0.1", "port": port, "pairing": true, "certPem": id["certPem"], "keyPem": id["keyPem"] });
+    let mut handshake = tokio::spawn(async move { crate::android_tv_tls::connect(&args).await.map(|(_, peer)| peer) });
+    assert_eq!(hearing.recv().await.unwrap(), Some(0x16));
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(30)).await;
+    // timer: the test's clock (paused): a minute more of it, in no time, for an end that must not come
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(60), &mut handshake).await;
+    assert!(ended.is_err(), "the handshake ended by itself: {ended:?}");
+    tokio::time::resume();
+    handshake.abort();
+    // timer: test assertion deadline for the socket the cancelled handshake drops
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), hearing.recv()).await.expect("socket closed");
+    assert_eq!(closed, Some(None));
+}
+
+/// A call whose arguments are not JSON is refused with the parser's reason, not run as `null`; no arguments at all
+/// (an empty slice) are still `null`.
+#[test]
+fn malformed_args_json_is_refused_and_empty_args_are_null() {
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+
+    shell.call(97_301, "storage.path".into(), b"{bad", None);
+    let (json, error, bytes) = answer(97_301);
+    assert_eq!(json, "");
+    assert!(error.starts_with("invalid args json: "), "unexpected error: {error}");
+    assert!(bytes.is_none());
+
+    let out: Value = serde_json::from_slice(&shell.call_sync("storage.path", b"{bad")).unwrap();
+    let error = out["error"].as_str().unwrap_or_default();
+    assert!(error.starts_with("invalid args json: "), "unexpected answer: {out}");
+    assert!(out.get("value").is_none());
+
+    assert_eq!(crate::parse_args_json(&[]), Ok(Value::Null));
+    assert_eq!(crate::parse_args_json(br#"{"key":"k"}"#), Ok(json!({ "key": "k" })));
+    // An empty slice reaches the op as `null`, as before: `conn.remoteId` answers its own refusal, not a parse error.
+    let out: Value = serde_json::from_slice(&shell.call_sync("conn.remoteId", &[])).unwrap();
+    assert!(!out["error"].as_str().unwrap_or_default().starts_with("invalid args json"), "unexpected answer: {out}");
+    shell.call(97_302, "conn.remoteId".into(), &[], None);
+    let (_, error, _) = answer(97_302);
+    assert!(!error.starts_with("invalid args json"), "unexpected error: {error}");
+}
+
+#[test]
+fn ws_open_bounds_default_and_validate_max_frames_and_max_bytes() {
+    use crate::net::{DEFAULT_WS_BOUNDS, ws_bounds_of};
+
+    let b = ws_bounds_of(&json!({ "url": "ws://x" })).unwrap();
+    assert_eq!((b.max_frames, b.max_bytes), (DEFAULT_WS_BOUNDS.max_frames, DEFAULT_WS_BOUNDS.max_bytes));
+    let b = ws_bounds_of(&json!({ "maxFrames": null, "maxBytes": null })).unwrap();
+    assert_eq!((b.max_frames, b.max_bytes), (256, 16 * 1024 * 1024));
+    let b = ws_bounds_of(&json!({ "maxFrames": 2048 })).unwrap();
+    assert_eq!((b.max_frames, b.max_bytes), (2048, 16 * 1024 * 1024));
+    let b = ws_bounds_of(&json!({ "maxFrames": 1, "maxBytes": 65536 })).unwrap();
+    assert_eq!((b.max_frames, b.max_bytes), (1, 65536));
+    let b = ws_bounds_of(&json!({ "maxFrames": 4096, "maxBytes": 64 * 1024 * 1024 })).unwrap();
+    assert_eq!((b.max_frames, b.max_bytes), (4096, 64 * 1024 * 1024));
+
+    for bad in [json!(0), json!(-1), json!(4097), json!(2048.5), json!(1.0), json!("2048"), json!(true), json!([1])] {
+        let e = ws_bounds_of(&json!({ "maxFrames": bad })).err().unwrap_or_else(|| panic!("maxFrames {bad} must be refused"));
+        assert!(e.contains("maxFrames must be a whole number from 1 to 4096"), "unexpected error: {e}");
+    }
+    for bad in [json!(0), json!(65535), json!(64 * 1024 * 1024 + 1), json!(-65536), json!(65536.5), json!("65536")] {
+        let e = ws_bounds_of(&json!({ "maxBytes": bad })).err().unwrap_or_else(|| panic!("maxBytes {bad} must be refused"));
+        assert!(e.contains("maxBytes must be a whole number from 65536 to 67108864"), "unexpected error: {e}");
+    }
+
+    // `ws.open` refuses them before it dials.
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+    shell.runtime.block_on(async move {
+        let e = inner.run("ws.open", json!({ "url": "ws://127.0.0.1:9/ws", "maxFrames": 0 }), None).await.err().unwrap();
+        assert!(e.contains("maxFrames must be a whole number"), "unexpected error: {e}");
+    });
+}
+
+/// A socket opened with `maxFrames: 2048` takes a 400-frame burst its consumer has not read yet into its queue whole
+/// (the Hub outbox may hold 2048 frames), where the default 256 parks its reading at 256.
+#[test]
+fn ws_open_max_frames_takes_a_burst_beyond_the_default_bound() {
+    use futures::StreamExt;
+    use tokio::net::TcpListener;
+
+    const BURST: usize = 400;
+    let dir = TempDir::new();
+    let shell = Shell::start(dir.path().to_path_buf(), complete, ctx()).unwrap();
+    let inner = shell.inner.clone();
+
+    shell.runtime.block_on(async move {
+        for (max_frames, whole) in [(Some(2048), true), (None, false)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // The burst, then a Close: the client answers the Close only once its reading has taken every frame before it.
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                for i in 0..BURST {
+                    ws.send(Message::binary((i as u32).to_be_bytes().to_vec())).await.unwrap();
+                }
+                ws.send(Message::Close(None)).await.unwrap();
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Close(_))) | None => return,
+                        Some(Err(e)) => panic!("expected the client's Close, got error: {e}"),
+                        Some(Ok(_)) => continue,
+                    }
+                }
+            });
+
+            let mut args = json!({ "url": format!("ws://127.0.0.1:{port}/ws"), "binary": true });
+            if let Some(n) = max_frames {
+                args["maxFrames"] = json!(n);
+            }
+            let bounds = crate::net::ws_bounds_of(&args).unwrap();
+            assert_eq!(bounds.max_frames, max_frames.unwrap_or(256));
+            let parked = Arc::new(tokio::sync::Notify::new());
+            let parked_wait = parked.notified();
+            tokio::pin!(parked_wait);
+            parked_wait.as_mut().enable();
+            let opened = inner.ws_open_with_bounds(&args, bounds, Some(parked.clone())).await.unwrap();
+            let wid = opened.json["id"].as_u64().unwrap();
+            let incoming_bytes = match inner.handle(wid).unwrap() {
+                Handle::Ws { incoming_bytes, .. } => incoming_bytes,
+                _ => unreachable!(),
+            };
+
+            if whole {
+                // timer: test assertion deadline for the client's reading to take the whole burst and answer the Close
+                tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                    .await
+                    .expect("a 2048-frame bound must take the whole 400-frame burst unread and answer the Close")
+                    .unwrap();
+                assert_eq!(incoming_bytes.load(Ordering::Acquire), BURST * 4, "every frame of the burst queued unread");
+            } else {
+                // timer: test assertion deadline for the default bound's reading to park on its full queue
+                tokio::time::timeout(std::time::Duration::from_secs(5), &mut parked_wait)
+                    .await
+                    .expect("the default 256-frame bound must park before the 400-frame burst is queued");
+                assert_eq!(incoming_bytes.load(Ordering::Acquire), 256 * 4, "reading parks with 256 frames queued");
+            }
+            for i in 0..BURST {
+                let a = inner.run("ws.next", json!({ "id": wid }), None).await.unwrap_or_else(|e| panic!("frame {i}: {e}"));
+                assert_eq!(a.json, json!({ "binary": true }), "frame {i}");
+                assert_eq!(a.bytes.unwrap(), (i as u32).to_be_bytes().to_vec(), "frame {i}");
+            }
+            inner.run("ws.close", json!({ "id": wid }), None).await.unwrap();
+        }
     });
 }

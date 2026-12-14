@@ -7,6 +7,7 @@ import { access, lstat, readdir, realpath, stat, unlink, writeFile } from "node:
 import { basename, dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { AGY_ID, agyHomes, agyKept, agyLastWritten, agyLetGo, agyOnlyScratch, withAgyLock } from "../agents/agy-kept.ts";
 import { log } from "../ops/log.ts";
 import { treeBytes } from "../ops/storage.ts";
 import { platform } from "../platform/index.ts";
@@ -440,6 +441,7 @@ export class ColdRooms implements ColdStorage {
     const files: string[] = [];
     for (const each of located.paths) {
       const [path, runtime] = typeof each === "string" ? [each, located.runtime] : [each.path, each.runtime];
+      if (runtime === "mar") continue; // The runtime owns segment sealing and recovery.
       // (its directory gone since it was located: nothing of it to find, the others still are)
       const parent = await realpath(dirname(path)).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
@@ -768,6 +770,46 @@ export class ColdRooms implements ColdStorage {
       }
     }
     return freed;
+  }
+
+  /// Lets go of what the Antigravity CLI keeps of conversation `id` that session `key` went on from (afresh.ts: a new
+  /// conversation once its cache went cold, another account), archived or not: the station resumes only a session's
+  /// current conversation (actor.ts `open`) and reads what was said from its own transcript, so nothing loads it again.
+  /// Once it was left `LEFT_PACK_AFTER_MS` ago, its id current for no session and named by no other, and nothing of it
+  /// written for as long: its database, annotations and brain, in every home of the station that keeps it
+  /// (agents/agy-kept.ts). Never its scratch: an agent's own work, which a later turn of the session may still use by its
+  /// path, kept until the session goes (`deleteSession`). Under the station's lock of its conversations, as `agyBringIn`.
+  /// Returns the bytes let go.
+  async dropLeftAgy(key: string, id: string, now: number): Promise<number> {
+    const hub = this.hub();
+    const gone = () => {
+      const row = hub.store.getSession(key);
+      return row !== null && row.runtimeSessionId !== null && row.runtimeSessionId !== id && hub.store.runtimeSessionSource(key, id)?.runtime === "agy" && !hub.store.transcriptReferenced("agy", id, key);
+    };
+    if (!AGY_ID.test(id) || !gone()) return 0;
+    const left = hub.store.leftAt(key, id);
+    if (left === null || now - left < LEFT_PACK_AFTER_MS) return 0;
+    const { dataDir, profiles } = hub.config();
+    const realData = await realpath(dataDir).catch(() => null);
+    if (realData === null) return 0;
+    const source = hub.store.runtimeSessionSource(key, id);
+    const homes = await agyHomes(dataDir, homesFirst(profiles, source?.profile ?? null));
+    return await withAgyLock(dataDir, async () => {
+      // (asked again under the lock: one taken up meanwhile, or brought in, stays)
+      if (!gone()) return 0;
+      let freed = 0;
+      for (const home of homes) {
+        const kept = agyKept(home, id);
+        if (kept === null) continue;
+        // (one with nothing left but its scratch, let go before, is not looked at again)
+        if (await agyOnlyScratch(kept)) continue;
+        const written = await agyLastWritten(kept);
+        if (written === null || now - written < LEFT_PACK_AFTER_MS) continue;
+        freed += await agyLetGo(kept, realData, { keepScratch: true });
+      }
+      if (freed > 0) log.info("hub", "an Antigravity conversation a session went on from let go", { session: key, id, freed });
+      return freed;
+    });
   }
 
   /// Packs the transcripts of runtime session `id`, one session `key` went on from (afresh.ts) and is not archived: its

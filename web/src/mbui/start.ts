@@ -5,9 +5,9 @@
 // given, how to turn graphics acceleration on, in place of a white page (gpu-page.ts).
 import { BETA } from "../channel.ts";
 import { probeAuth } from "./auth-probe.ts";
-import { bootFailed, bootGone, bootHide, bootShow, bootWaits } from "./boot.ts";
+import { bootFailed, bootGone, bootHide, bootShow, bootWaits, preloadApp } from "./boot.ts";
 import { type BootAction, type BootPorts, decideBootAction, forgetDesktop, stayedRoute, stayInWeb, webStep, type Where } from "./boot-gate.ts";
-import { hasWebgl2 } from "./gpu.ts";
+import { hasWasmJspi, hasWebgl2 } from "./gpu.ts";
 import { handoffTarget, LINK_OPENS_APP, LINK_OPENS_KEY } from "./link-handoff.ts";
 
 const stored = (get: () => Storage): Storage | null => {
@@ -19,6 +19,7 @@ const stored = (get: () => Storage): Storage | null => {
 };
 
 const webgl2 = () => hasWebgl2(() => document.createElement("canvas"));
+const jspi = () => hasWasmJspi();
 
 /** The page as the gate reads it, now. */
 function ports(): BootPorts {
@@ -36,6 +37,7 @@ function ports(): BootPorts {
     navType: navigation?.type,
     now: Date.now(),
     probeAuth: () => probeAuth(),
+    hasWasmJspi: jspi,
     hasWebgl2: webgl2,
   };
 }
@@ -43,17 +45,19 @@ function ports(): BootPorts {
 function app(): void {
   bootShow();
   bootWaits();
+  preloadApp();
   import("./core.ts").catch((e: unknown) => {
     console.error("still.fail:", e);
     bootFailed();
   });
 }
 
-/** The guide to WebGL 2 (fetched as it is wanted: a browser with WebGL 2 never shows it). */
-function guide(): void {
+/** The guide to WebGL 2 or browser JSPI support (fetched only when needed). */
+function guide(kind: "gpu" | "jspi" = "gpu"): void {
   import("./gpu-page.ts").then(
     (page) => {
-      page.showGpuGuide();
+      if (kind === "jspi") page.showJspiGuide();
+      else page.showGpuGuide();
       bootGone();
     },
     (e: unknown) => {
@@ -63,6 +67,8 @@ function guide(): void {
     },
   );
 }
+
+const fallback = () => (!jspi() ? guide("jspi") : !webgl2() ? guide("gpu") : app());
 
 type HandoffPage = typeof import("./handoff-page.ts");
 
@@ -86,7 +92,7 @@ function onInBrowser(page: HandoffPage, where: Where, routeKey: string, forget: 
   // (the page gone at once: what comes next shows, and nothing is pressed twice)
   page.hideHandoff();
   bootShow();
-  void webStep(p, where, null).then(act, () => (webgl2() ? app() : guide()));
+  void webStep(p, where, null).then(act, fallback);
 }
 
 /** The link handed to the desktop app: said in the page, which can hand it again or go on in the browser. */
@@ -102,8 +108,10 @@ function act(action: BootAction): void {
   switch (action.kind) {
     case "boot-app":
       return app();
+    case "jspi-guide":
+      return guide("jspi");
     case "gpu-guide":
-      return guide();
+      return guide("gpu");
     case "login":
       bootShow();
       location.replace(action.loginUrl);
@@ -134,9 +142,9 @@ function act(action: BootAction): void {
           web: () => onInBrowser(page, action.where, action.routeKey, false),
           stay: () => undefined,
         });
-      }, () => (webgl2() ? app() : guide()));
+      }, fallback);
   }
 }
 
 // (what cannot be decided, the app: as before the gate)
-decideBootAction(ports()).then(act, () => (webgl2() ? app() : guide()));
+decideBootAction(ports()).then(act, fallback);

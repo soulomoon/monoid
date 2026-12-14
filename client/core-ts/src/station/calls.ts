@@ -13,6 +13,7 @@ import { PREVIEW_SMALL, chatKeptId, keptId, openKeptId, previewKeptId, sentKeptI
 import { folderOf } from "../ops.ts";
 import * as looks from "../looks.ts";
 import { buildFusion } from "../present.ts";
+import { qr } from "../qr.ts";
 import { machineMeta } from "../views/models.ts";
 import { once, wholeFile } from "./whole-file.ts";
 import { StationAddr } from "./addr.ts";
@@ -23,6 +24,7 @@ import { DOWNLOAD_PART } from "../views/downloads.ts";
 import * as logins from "./machine-logins.ts";
 import { filePeekKey, linkPreviewKey } from "./link.ts";
 import { linkPicture, peekPicture, peekShown } from "../peek-pictures.ts";
+import { CACHE_FIRST, CACHE_TITLES_STEP, type CacheChat } from "../db/kept-cache.ts";
 
 const parse = (station: string) => Effect.try({ try: () => StationAddr.parse(station), catch: asCoreError });
 
@@ -235,6 +237,15 @@ export function install(): void {
         // A file's peek (`file.peek`) goes out as the `filePeek` topic's does: its picture by its token, not its bytes
         // (peek-pictures.ts), which `file.peek.picture` answers once the topic has read them.
         if (op.method === "GET" && /^\/sessions\/[^/?]+\/peek\?/.test(op.path)) return peekShown(answer);
+        // A Telegram pairing code's link drawn as a QR code (a copy: the answer is shared). Twin: cc_calls_ops_shape.pion.
+        if (op.method === "POST" && /^\/telegram\/connects\/[^/]+\/pairings$/.test(op.path) && answer !== null && typeof answer === "object") {
+          const link = (answer as { link?: unknown }).link;
+          if (typeof link === "string" && link !== "") {
+            // (a link too long to draw leaves the field out, as the Pion core does)
+            const code = qr(link);
+            return code === null ? answer : { ...answer, qr: code };
+          }
+        }
         return answer;
       }),
     );
@@ -625,15 +636,16 @@ export function install(): void {
   handlers.stationPoster = (inner, call, _p, _a, ctx) => {
     const c = call as Extract<Call, { kind: "stationPoster" }>;
     // Kept on the device as a thumbnail is.
-    const kept = inner.data.keptFile(c.station, c.key, c.name, "poster");
+    const kept = c.refresh ? null : inner.data.keptFile(c.station, c.key, c.name, "poster");
     if (kept !== null) return Effect.succeed(keptBeside(kept));
-    return Effect.flatMap(parse(c.station), (addr) =>
-      Effect.map(inner.stations.requests.poster(addr, c.key, c.name, ctx), (bytes) => {
+    return Effect.flatMap(parse(c.station), (addr) => {
+      if (c.refresh) inner.data.dropKeptFile(c.station, c.key, c.name, "poster");
+      return Effect.map(inner.stations.requests.poster(addr, c.key, c.name, ctx), (bytes) => {
         if (bytes === null) return null;
         inner.data.keepFile(c.station, c.key, c.name, "poster", "image/jpeg", base64(bytes));
         return new Beside({ type: "image/jpeg" }, bytes);
-      }),
-    );
+      });
+    });
   };
   // A link's card's picture and a file's peek's, out of what their topic's read brought (the link's memory): no request
   // made; none there (not read yet, read with none), the error that says so.
@@ -850,46 +862,87 @@ export function install(): void {
     });
   };
   // Each chat, called as the chats' list calls it, with the files of its sessions kept (`files`, the most lately read
-  // first), the one keeping most first; those of no chat known apart (`loose`: its sessions' chats let go, or never
-  // held here).
-  // It changes nothing and no page waits on it: asked with the page that shows it (the settings' first screen asks it
-  // ahead of its topics, apps/mbui/e2e/traces/settings-appearance.trace), it lets what came with it be taken (the JS
-  // loop's turn: a call's fiber runs as it is forked, ahead of the messages after it) and their first values go first
-  // (store.ts `turn`, `answered`), then counts what is not counted yet a station at a time, the JS loop's turn between (what
-  // comes in meanwhile is taken, the pages' values sent: `turn`). A call that changes something never waits so: it
-  // takes effect in the core at once (rule 5), whatever pages wait.
-  handlers.cacheUsage = (inner) =>
-    Effect.gen(function* () {
+  // first), the one keeping most first, the first `first` of them (`CACHE_FIRST` where none is said: the few the page
+  // of what is kept shows till all are asked for; how many there are in `count`, what all their messages and files take
+  // in `messages` and `opened`); those of no chat known apart (`loose`: its sessions' chats let go, or never held here).
+  // The settings' first screen and the page of what is kept ask it as it is (what all of it takes, the first few), the
+  // page again for all of them as they are asked for (`first: count`).
+  // It changes nothing and no page waits on it: asked with the page that shows it, it lets what came with it be taken
+  // (the JS loop's turn: a call's fiber runs as it is forked, ahead of the messages after it) and their first values go
+  // first (store.ts `turn`, `answered`), then counts what is not counted yet a station at a time, then reads the counts
+  // and the titles of the chats it answers a page at a time (kept-cache.ts `CacheUsageRead`, `cacheTitles`), the JS
+  // loop's turn between each (what comes in meanwhile is taken, the pages' values sent: `turn`), so no turn of it takes
+  // longer however many chats a database keeps. A call that changes something never waits so: it takes effect in the
+  // core at once (rule 5), whatever pages wait.
+  handlers.cacheUsage = (inner, call) => {
+    const c = call as Extract<Call, { kind: "cacheUsage" }>;
+    return Effect.gen(function* () {
       yield* inner.store.turn();
-      while (inner.data.countLogs()) yield* inner.store.turn();
+      yield* inner.data.logsCounted();
       const drive = yield* inner.driveKept.usage();
       const kept = yield* inner.driveKept.chatFiles();
-      const chats = inner.data.cacheUsage().map(({ view, ...chat }) => ({ ...chat, title: view === null ? null : format.chatTitle(view), files: [] as { bytes: number }[] }));
+      const chats: { chat: CacheChat; titles: (chats: readonly CacheChat[], from: number, most: number) => void; files: { key: string; name: string; size: number; bytes: number; opened: number }[] }[] = [];
+      for (const { read, titles } of inner.data.cacheUsageReads()) {
+        while (!read.step()) yield* inner.store.turn();
+        for (const chat of read.chats()) chats.push({ chat, titles, files: [] });
+      }
       // (each session to the first chat of its station listing it, as the chats come: by its key, not a walk of them)
       const bySession = new Map<string, (typeof chats)[number]>();
-      for (const chat of chats) for (const session of chat.sessions) if (!bySession.has(`${chat.station}\0${session}`)) bySession.set(`${chat.station}\0${session}`, chat);
+      for (const x of chats) for (const session of x.chat.sessions) if (!bySession.has(`${x.chat.station}\0${session}`)) bySession.set(`${x.chat.station}\0${session}`, x);
       const loose: unknown[] = [];
       for (const f of kept) {
         const shown = { key: f.key, name: f.name, size: f.size, bytes: f.bytes, opened: f.used };
-        const chat = bySession.get(`${f.station}\0${f.key}`);
-        if (chat !== undefined) chat.files.push(shown);
+        const x = bySession.get(`${f.station}\0${f.key}`);
+        if (x !== undefined) x.files.push(shown);
         else loose.push({ station: f.station, ...shown });
       }
-      const all = (x: (typeof chats)[number]) => x.files.reduce((n, f) => n + f.bytes, x.bytes);
-      chats.sort((a, b) => all(b) - all(a));
-      return { chats, drive, loose };
+      const files = (x: (typeof chats)[number]) => x.files.reduce((n, f) => n + f.bytes, 0);
+      chats.sort((a, b) => files(b) + b.chat.bytes - (files(a) + a.chat.bytes));
+      const first = Math.min(c.first ?? CACHE_FIRST, chats.length);
+      // (the titles of those answered alone, a page a turn, each of its database)
+      for (let at = 0; at < first; at += CACHE_TITLES_STEP) {
+        yield* inner.store.turn();
+        const of = new Map<(typeof chats)[number]["titles"], CacheChat[]>();
+        for (const x of chats.slice(at, Math.min(first, at + CACHE_TITLES_STEP))) of.set(x.titles, [...(of.get(x.titles) ?? []), x.chat]);
+        for (const [titles, some] of of) titles(some, 0, some.length);
+      }
+      const answered = chats.slice(0, first).map(({ chat: { station, thread, sessions, bytes, view }, files }) => ({ station, thread, sessions, bytes, title: view === null ? null : format.chatTitle(view), files }));
+      const messages = chats.reduce((n, x) => n + x.chat.bytes, 0);
+      const opened = chats.reduce((n, x) => n + files(x), 0);
+      return { chats: answered, count: chats.length, messages, opened, drive, loose };
     });
-  // A chat's files kept go with what is kept of its messages.
+  };
+  // A chat's files kept go with what is kept of its messages; its page, open, read again from its station.
   handlers.cacheClear = (inner, call) => {
     const c = call as Extract<Call, { kind: "cacheClear" }>;
     return Effect.gen(function* () {
       // (its sessions by its key: what it keeps is not counted for it)
       const sessions = inner.data.threadSessions(c.station, c.thread);
       inner.data.forgetChat(c.station, c.thread);
+      inner.stationTopics.forgotten((at) => at === c.station, c.thread, sessions);
       yield* inner.driveKept.forgetChat(c.station, sessions);
       return null;
     });
   };
+  // What every chat keeps let go of at once (the page of what is kept's 全部清除), of every station of each account
+  // signed in (`Data.clearAllKept`: each database whole, in a transaction of its own, or nothing of it and
+  // `storage_error`); the pages of chats open read again from their stations; once any is let go of (or none failed),
+  // every chat's files kept and those asked to load let go of, then the drives' (`drive.kept.clear`), but what is being
+  // written, and only then a failure answered. Only of an account signed in.
+  handlers.cacheClearAll = (inner) =>
+    Effect.gen(function* () {
+      if (inner.accounts.list().length === 0) return yield* Effect.fail(new CoreError("unauthenticated", "account not signed in"));
+      const { failed, any, cleared } = inner.data.clearAllKept();
+      // (the pages of a database let go of alone: one rolled back keeps what it showed)
+      if (any) inner.stationTopics.forgotten(cleared, null);
+      if (failed === null || any) {
+        yield* inner.fill.stopChats();
+        yield* inner.driveKept.clearChats();
+        yield* inner.driveKept.clear();
+      }
+      if (failed !== null) return yield* Effect.fail(new CoreError("storage_error", failed.message));
+      return null;
+    });
   handlers.stationPreview = (inner, call, progress, _a, ctx) => {
     const c = call as Extract<Call, { kind: "stationPreview" }>;
     return Effect.flatMap(parse(c.station), (addr) => {

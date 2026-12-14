@@ -286,71 +286,107 @@ fn trigger_workspace_confirm_fetch(sess : RuntimeSession, ws_id : String, done :
       let orig_sub = cs.bound_sub()
       let orig_session = cs.bound_session()
       let _ = sess.core.rt.fork_quiet_named("ws-refresh:" + ws_id, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
-        sync::fetch_workspace_structured_k(
-          sess.sh,
-          cs.origin(),
-          cs.token(),
-          ws_id,
-          fn(ex : effect::Exit[Result[sync::CloudWorkspace, sync::CloudHttpError]]) -> Unit {
-            // (who waited told once what it read is in: after its commit below, or at once where it is not taken)
-            let waited = match sess.inflight_ws_confirm.get(dkey) {
-              Some(w) => w
-              None => []
-            }
+        cs.resolve_token_in_fiber_k(fn(tex : effect::Exit[Result[String, protocol::CoreError]]) -> Unit {
+          if sess.session_gen != orig_gen || cs.bound_sub() != orig_sub || cs.bound_session() != orig_session {
+            let waited = match sess.inflight_ws_confirm.get(dkey) { Some(w) => w; None => [] }
             sess.inflight_ws_confirm.remove(dkey)
-            if sess.session_gen != orig_gen || cs.bound_sub() != orig_sub || cs.bound_session() != orig_session {
+            ws_confirm_told(waited)
+            fk(effect::Exit::Succeeded(()))
+            return
+          }
+          let eff_tok = match tex {
+            effect::Exit::Interrupted => {
+              let waited = match sess.inflight_ws_confirm.get(dkey) { Some(w) => w; None => [] }
+              sess.inflight_ws_confirm.remove(dkey)
+              ws_confirm_told(waited)
+              fk(effect::Exit::Interrupted)
+              return
+            }
+            effect::Exit::Succeeded(Ok(t)) if t.length() > 0 => t
+            effect::Exit::Succeeded(Err(ce)) if ce.code == "signed_out" => {
+              let waited = match sess.inflight_ws_confirm.get(dkey) { Some(w) => w; None => [] }
+              sess.inflight_ws_confirm.remove(dkey)
               ws_confirm_told(waited)
               fk(effect::Exit::Succeeded(()))
               return
             }
-            match ex {
-              effect::Exit::Succeeded(Ok(cws)) => {
-                match sess.core.commit_cloud_workspace(cws, req_seq=req_seq, now_ms=pion_core_wall_now_ms(), captured_cred_epoch=captured_cred_epoch) {
-                  Ok(true) => {
+            _ => cs.token()
+          }
+          let sent_bearer_gen = sess.bearer_gen
+          sync::fetch_workspace_structured_k(
+            sess.sh,
+            cs.origin(),
+            eff_tok,
+            ws_id,
+            fn(ex : effect::Exit[Result[sync::CloudWorkspace, sync::CloudHttpError]]) -> Unit {
+              // (who waited told once what it read is in: after its commit below, or at once where it is not taken)
+              let waited = match sess.inflight_ws_confirm.get(dkey) {
+                Some(w) => w
+                None => []
+              }
+              sess.inflight_ws_confirm.remove(dkey)
+              if sess.session_gen != orig_gen || cs.bound_sub() != orig_sub || cs.bound_session() != orig_session {
+                ws_confirm_told(waited)
+                fk(effect::Exit::Succeeded(()))
+                return
+              }
+              match ex {
+                effect::Exit::Succeeded(Ok(cws)) => {
+                  match sess.core.commit_cloud_workspace(cws, req_seq=req_seq, now_ms=pion_core_wall_now_ms(), captured_cred_epoch=captured_cred_epoch) {
+                    Ok(true) => {
+                      sess.ws_confirm_retry_attempt.remove(ws_id)
+                      sess.ws_confirm_retry_pending.remove(ws_id)
+                      clear_ws_confirm_401_state(sess, ws_id, committed_req_seq=req_seq)
+                      // (read: a background read of it waiting for the account's gate is not asked again)
+                      sess.core.limited_done("workspace/" + ws_id)
+                      sess.core.memberships_workspace_committed(ws_id)
+                      // (the same commit as a view read after `/v1/me`: its name, role and stations merged into the
+                      // account's list too, so the list and every page of its stations are said again with its own)
+                      emit_refresh_for(sess, sync::RefreshCause::CloudCommit, workspace=Some(ws_id))
+                      let _ = reconcile_station_autodial(sess)
+                    }
+                    Ok(false) => {
+                      if (needs_workspace_cloud_confirm(sess, ws_id) ||
+                        sess.pending_live_ws_replay_seq.get(ws_id).is_some()) &&
+                      (ws_confirm_base_seq(sess, ws_id) > base_seq ||
+                        sess.core.membership.cred_epoch_of(ws_id) > captured_cred_epoch) {
+                        trigger_workspace_confirm_fetch(sess, ws_id)
+                      }
+                    }
+                    _ => ()
+                  }
+                }
+                effect::Exit::Succeeded(Err(herr)) => {
+                  if herr.status == 403 || herr.status == 404 {
                     sess.ws_confirm_retry_attempt.remove(ws_id)
                     sess.ws_confirm_retry_pending.remove(ws_id)
-                    clear_ws_confirm_401_state(sess, ws_id, committed_req_seq=req_seq)
-                    sess.core.memberships_workspace_committed(ws_id)
-                    // (the same commit as a view read after `/v1/me`: its name, role and stations merged into the
-                    // account's list too, so the list and every page of its stations are said again with its own)
-                    emit_refresh_for(sess, sync::RefreshCause::CloudCommit, workspace=Some(ws_id))
-                    let _ = reconcile_station_autodial(sess)
-                  }
-                  Ok(false) => {
-                    if (needs_workspace_cloud_confirm(sess, ws_id) ||
-                      sess.pending_live_ws_replay_seq.get(ws_id).is_some()) &&
-                    (ws_confirm_base_seq(sess, ws_id) > base_seq ||
-                      sess.core.membership.cred_epoch_of(ws_id) > captured_cred_epoch) {
-                      trigger_workspace_confirm_fetch(sess, ws_id)
+                    cs.trigger_me_reconcile()
+                  } else if herr.status == 401 {
+                    sess.ws_confirm_retry_attempt.remove(ws_id)
+                    sess.ws_confirm_retry_pending.remove(ws_id)
+                    handle_workspace_confirm_401(sess, ws_id, captured_boundary_id, sent_bearer_gen, orig_gen, req_seq)
+                  } else if (herr.status == 408 || herr.status == 429 || herr.status >= 500) && needs_workspace_cloud_confirm(sess, ws_id) {
+                    // (its own confirmation waits as the cloud said; the account's background reads wait behind its gate)
+                    if herr.status == 429 {
+                      sess.core.limited(herr.retry_after_ms)
                     }
+                    schedule_ws_confirm_backoff_retry(sess, ws_id, orig_gen, herr.retry_after_ms)
+                  } else if herr.status == 429 {
+                    sess.core.limited(herr.retry_after_ms)
                   }
-                  _ => ()
                 }
-              }
-              effect::Exit::Succeeded(Err(herr)) => {
-                if herr.status == 403 || herr.status == 404 {
-                  sess.ws_confirm_retry_attempt.remove(ws_id)
-                  sess.ws_confirm_retry_pending.remove(ws_id)
-                  cs.trigger_me_reconcile()
-                } else if herr.status == 401 {
-                  sess.ws_confirm_retry_attempt.remove(ws_id)
-                  sess.ws_confirm_retry_pending.remove(ws_id)
-                  handle_workspace_confirm_401(sess, ws_id, captured_boundary_id, orig_bearer_gen, orig_gen, req_seq)
-                } else if (herr.status == 408 || herr.status == 429 || herr.status >= 500) && needs_workspace_cloud_confirm(sess, ws_id) {
-                  schedule_ws_confirm_backoff_retry(sess, ws_id, orig_gen, herr.retry_after_ms)
+                effect::Exit::Failed(_) => {
+                  if needs_workspace_cloud_confirm(sess, ws_id) {
+                    schedule_ws_confirm_backoff_retry(sess, ws_id, orig_gen, None)
+                  }
                 }
+                _ => ()
               }
-              effect::Exit::Failed(_) => {
-                if needs_workspace_cloud_confirm(sess, ws_id) {
-                  schedule_ws_confirm_backoff_retry(sess, ws_id, orig_gen, None)
-                }
-              }
-              _ => ()
-            }
-            ws_confirm_told(waited)
-            fk(effect::Exit::Succeeded(()))
-          },
-        )
+              ws_confirm_told(waited)
+              fk(effect::Exit::Succeeded(()))
+            },
+          )
+        })
       })
     }
   }

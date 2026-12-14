@@ -6,7 +6,20 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type KeptRecord, type Star, canonical, mergeStars, newerRecord, newerStar, recordOf } from "../../client/core-ts/src/preset-records.ts";
+import {
+  GONE_KEPT,
+  GONE_STARS_MOST,
+  type KeptRecord,
+  PRESETS_MOST,
+  RecordRefusal,
+  STARS_MOST,
+  type Star,
+  canonical,
+  mergeStars,
+  newerRecord,
+  newerStar,
+  recordOf,
+} from "../../shared/preset-records.ts";
 import { Presets, presetCopyOf } from "../src/sessions/presets.ts";
 import { routes as presetRoutes } from "../src/api/routes/presets.ts";
 import { routes as starRoutes } from "../src/api/routes/stars.ts";
@@ -250,6 +263,45 @@ test("a retired station's presets are merged here by the newer, a deletion among
   assert.deepEqual(merged.file.gone.map((g: any) => g.id), ["p-2"]);
   assert.equal(merged.taken, 3);
   assert.equal(mergePresets(merged.file, theirs).taken, 0, "once is all");
+
+  // Active presets (2000) and gone tombstones (500 per owner) stay separate in agent-carry mergePresets.
+  const fullOurs = {
+    presets: Array.from({ length: PRESETS_MOST }, (_, i) => ({ ...base, id: `p-live-${i}`, rev: 1, updatedAt: i })),
+    gone: Array.from({ length: GONE_KEPT + 3 }, (_, i) => ({ id: `p-gone-${i}`, owner: ME.sub, rev: 2, gone: true, updatedAt: 1000 + i })),
+  };
+  const capped = mergePresets(fullOurs, { presets: [], gone: [] });
+  assert.equal(capped.file.presets.length, PRESETS_MOST);
+  assert.equal(capped.file.gone.length, GONE_KEPT);
+  assert.equal(capped.file.gone.some((g: any) => g.id === "p-gone-0"), false);
+  assert.equal(capped.file.gone.some((g: any) => g.id === `p-gone-${GONE_KEPT + 2}`), true);
+  // Retirement merge must not throw on active overflow: skip excess new active presets while keeping updates/deletions.
+  const skipped = mergePresets(capped.file, {
+    presets: [
+      { ...base, id: "p-overflow", rev: 1, updatedAt: 9999 },
+      { ...base, id: "p-live-0", name: "Updated", rev: 2, updatedAt: 9999 },
+    ],
+    gone: [{ id: "p-live-1", owner: ME.sub, rev: 2, gone: true, updatedAt: 9999 }],
+  });
+  assert.equal(skipped.taken, 2);
+  assert.equal(skipped.file.presets.some((p: any) => p.id === "p-overflow"), false);
+  assert.equal(skipped.file.presets.find((p: any) => p.id === "p-live-0")?.name, "Updated");
+  assert.equal(skipped.file.presets.some((p: any) => p.id === "p-live-1"), false);
+});
+
+test("POST /presets refuses with 400 once LIVE_MOST (2000) live presets exist", async () => {
+  const s = station("sc", { now: 1000 });
+  const records = Array.from({ length: PRESETS_MOST }, (_, i) => ({
+    ...base,
+    id: `p-cap-${i}`,
+    rev: 1,
+    updatedAt: i + 1,
+  }));
+  for (let i = 0; i < records.length; i += 100) {
+    const put = await s.ask("PUT", "/presets/kept", ME, { records: records.slice(i, i + 100) });
+    assert.equal(put.status, 200);
+  }
+  const over = await s.ask("POST", "/presets", ME, { name: "One Too Many", dirs: [] });
+  assert.equal(over.status, 400);
 });
 
 test("starred models: each person's own, merged model by model, told to their devices alone", async () => {
@@ -270,8 +322,25 @@ test("starred models: each person's own, merged model by model, told to their de
   assert.equal(told.length, 2, "nothing newer, nothing told");
   assert.deepEqual((await ask("GET", YOU)).body.stars, {}, "another's are not theirs");
   assert.equal((await ask("PUT", ME, { stars: { opus: { on: "yes" } } })).status, 400);
-  assert.equal((await ask("PUT", ME, { stars: Object.fromEntries(Array.from({ length: 201 }, (_, i) => [`m${i}`, { on: true, rev: 1, at: 0 }])) })).status, 400);
+  assert.equal((await ask("PUT", ME, { stars: Object.fromEntries(Array.from({ length: STARS_MOST + 1 }, (_, i) => [`m${i}`, { on: true, rev: 1, at: 0 }])) })).status, 400);
   assert.deepEqual(JSON.parse(rows.get("ws|u-me")!), second.body.stars, "kept by its key");
+
+  // Active stars (2000) and unstarred tombstones (500) use separate pools; exceeding active cap returns 400.
+  const fullLive = Object.fromEntries(Array.from({ length: STARS_MOST }, (_, i) => [`live-${i}`, { on: true, rev: 1, at: i }]));
+  const fullGone = Object.fromEntries(Array.from({ length: GONE_STARS_MOST }, (_, i) => [`gone-${i}`, { on: false, rev: 2, at: 1000 + i }]));
+  const putFull = await ask("PUT", YOU, { stars: { ...fullLive, ...fullGone } });
+  assert.equal(putFull.status, 200);
+  assert.equal(Object.values(putFull.body.stars).filter((s: any) => s.on).length, STARS_MOST);
+  assert.equal(Object.values(putFull.body.stars).filter((s: any) => !s.on).length, GONE_STARS_MOST);
+  // Adding a 2001st active star refuses with 400 without evicting any star or tombstone.
+  assert.equal((await ask("PUT", YOU, { stars: { "live-overflow": { on: true, rev: 1, at: 99999 } } })).status, 400);
+  // Adding more tombstones trims only the oldest tombstones, keeping all 2000 active stars intact.
+  const putMoreGone = await ask("PUT", YOU, { stars: { "gone-new": { on: false, rev: 2, at: 99999 } } });
+  assert.equal(putMoreGone.status, 200);
+  assert.equal(Object.values(putMoreGone.body.stars).filter((s: any) => s.on).length, STARS_MOST);
+  assert.equal(Object.values(putMoreGone.body.stars).filter((s: any) => !s.on).length, GONE_STARS_MOST);
+  assert.equal(putMoreGone.body.stars["gone-0"], undefined);
+  assert.deepEqual(putMoreGone.body.stars["gone-new"], { on: false, rev: 2, at: 99999 });
 });
 
 test("a folder naming this station is this machine's for a chat opened with it; another's is told by that station's name", async () => {

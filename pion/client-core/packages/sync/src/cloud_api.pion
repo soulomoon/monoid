@@ -464,6 +464,11 @@ pub fn try_list_workspace_stations(db : sql::Sql, ws_id : String) -> Option[Arra
     }
     _ => return None
   }
+  stations_from_workspace_doc(ws_id, j)
+}
+
+/// Check every station before using any of the names in this record.
+fn stations_from_workspace_doc(ws_id : String, j : base_codec::Json) -> Option[Array[CloudStation]] {
   match j {
     base_codec::Json::Obj(_) => ()
     _ => return None
@@ -846,15 +851,17 @@ pub let CLOUD_SOCKET_IDLE_MS : Int = 60000
 
 /// Wake state shared between `CloudSync` and its active `/v1/events` WebSocket loop (`cloud.ts:2612, 2677`).
 pub struct CloudWsWake {
+  mut run : Int64
   mut backoff_waiting : Option[effect::Deferred[Unit]]
   mut suspect_waiting : Option[effect::Deferred[Unit]]
 }
 
 pub fn CloudWsWake::new() -> CloudWsWake {
-  CloudWsWake::{ backoff_waiting: None, suspect_waiting: None }
+  CloudWsWake::{ run: 0L, backoff_waiting: None, suspect_waiting: None }
 }
 
 pub fn CloudWsWake::clear(self : CloudWsWake) -> Unit {
+  self.run += 1L
   self.backoff_waiting = None
   self.suspect_waiting = None
 }
@@ -943,10 +950,26 @@ fn cloud_ws_idle_wait_k(
   k(effect::Exit::Succeeded(()))
 }
 
+fn resolve_ws_token_k(
+  token_getter : () -> String,
+  token_async_k : Option[((Option[String]) -> Unit) -> Unit],
+  k : (effect::Exit[Option[String]]) -> Unit,
+) -> Unit {
+  match token_async_k {
+    None => k(effect::Exit::Succeeded(Some(token_getter())))
+    Some(get_async) => {
+      let def : effect::Deferred[Option[String]] = effect::Deferred::new()
+      get_async(fn(tok : Option[String]) -> Unit { let _ = def.succeed(tok) })
+      def.wait_k(k)
+    }
+  }
+}
+
 fn cloud_ws_suspect_watch_k(
   sh : shell::Shell,
   origin_getter : () -> String,
   token_getter : () -> String,
+  token_async_k : Option[((Option[String]) -> Unit) -> Unit],
   ws_wake : CloudWsWake,
   socket_done : Array[Bool],
   open_call_id : Array[Int64],
@@ -966,9 +989,17 @@ fn cloud_ws_suspect_watch_k(
     }
     match wex {
       effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-      _ => {
+      _ => resolve_ws_token_k(token_getter, token_async_k, fn(tex : effect::Exit[Option[String]]) -> Unit {
+        if socket_done[0] || effect::is_interrupted() {
+          k(effect::Exit::Interrupted)
+          return
+        }
+        let cur_token = match tex {
+          effect::Exit::Interrupted => { k(effect::Exit::Interrupted); return }
+          effect::Exit::Succeeded(Some(t)) => t
+          _ => { k(effect::Exit::Succeeded(())); return }
+        }
         let cur_origin = origin_getter()
-        let cur_token = token_getter()
         if cur_origin.length() == 0 {
           k(effect::Exit::Succeeded(()))
           return
@@ -990,7 +1021,7 @@ fn cloud_ws_suspect_watch_k(
               effect::Exit::Interrupted => k(effect::Exit::Interrupted)
               effect::Exit::Failed(_) => {
                 // Keep the open socket and re-arm for the next wake (`cloud.ts:2634-2636`).
-                cloud_ws_suspect_watch_k(sh, origin_getter, token_getter, ws_wake, socket_done, open_call_id, on_replaced, k)
+                cloud_ws_suspect_watch_k(sh, origin_getter, token_getter, token_async_k, ws_wake, socket_done, open_call_id, on_replaced, k)
               }
               effect::Exit::Succeeded(new_ws_id) => {
                 if socket_done[0] || effect::is_interrupted() {
@@ -1005,7 +1036,7 @@ fn cloud_ws_suspect_watch_k(
           },
           called=fn(id : Int64) -> Unit { open_call_id[0] = id },
         )
-      }
+      })
     }
   })
 }
@@ -1075,6 +1106,7 @@ fn watch_open_cloud_ws_k(
   sh : shell::Shell,
   origin_getter : () -> String,
   token_getter : () -> String,
+  token_async_k : Option[((Option[String]) -> Unit) -> Unit],
   ws_id : Int64,
   attempt : Int,
   on_event : (CloudEvent) -> Unit,
@@ -1101,6 +1133,26 @@ fn watch_open_cloud_ws_k(
   let replaced_ws_id : Array[Option[Int64]] = [None]
   let wake_open_call_id : Array[Int64] = [0L]
   let done_sig : effect::Deferred[Unit] = effect::Deferred::new()
+  // A stop can run after the timer is ready but before this watcher handles its interrupt.
+  let run = match ws_wake { Some(ww) => ww.run; None => 0L }
+  let ping_fiber = sh.rt.fork_quiet_named("cloud-ws-ping", fn(pk : (effect::Exit[Unit]) -> Unit) -> Unit {
+    loop_unit(fn(again : () -> Unit) -> Unit {
+      // timer: scoped text heartbeat on /v1/events (bridge.ts websocket, SOCKET_PING_MS).
+      effect::sleep_later_k(25000, true, fn(slept : effect::Exit[Unit]) -> Unit {
+        let stopped = match ws_wake { Some(ww) => ww.run != run; None => false }
+        if effect::exit_is_interrupted(slept) || socket_done[0] || stopped {
+          pk(effect::Exit::Interrupted)
+          return
+        }
+        sh.ws_send_text_k(ws_id, "ping", fn(sent : effect::Exit[Unit]) -> Unit {
+          match sent {
+            effect::Exit::Interrupted => pk(effect::Exit::Interrupted)
+            _ => again()
+          }
+        })
+      })
+    })
+  })
   let read_fiber = sh.rt.fork_quiet_named("cloud-ws-read", fn(rk : (effect::Exit[Unit]) -> Unit) -> Unit {
     ws_read_loop_k(sh, ws_id, last_heard_ms, on_event, fn(rex : effect::Exit[Unit]) -> Unit {
       if !socket_done[0] {
@@ -1146,6 +1198,7 @@ fn watch_open_cloud_ws_k(
         sh,
         origin_getter,
         token_getter,
+        token_async_k,
         ww,
         socket_done,
         wake_open_call_id,
@@ -1174,6 +1227,7 @@ fn watch_open_cloud_ws_k(
       sh.give_up(wake_open_call_id[0])
       wake_open_call_id[0] = 0L
     }
+    ping_fiber.interrupt()
     read_fiber.interrupt()
     idle_fiber.interrupt()
     match wake_fiber {
@@ -1192,13 +1246,13 @@ fn watch_open_cloud_ws_k(
       _ => match replaced_ws_id[0] {
         Some(next_ws_id) => {
           watch_open_cloud_ws_k(
-            sh, origin_getter, token_getter, next_ws_id, 0,
+            sh, origin_getter, token_getter, token_async_k, next_ws_id, 0,
             on_event, on_open, on_unauthorized, on_socket_down, ws_wake, k,
           )
         }
         None => {
           if ended_again[0] {
-            events_ws_loop_k(sh, origin_getter, token_getter, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
+            events_ws_loop_k(sh, origin_getter, token_getter, token_async_k, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
             return
           }
           let held_ms = sh.rt.now() - opened_at
@@ -1211,8 +1265,8 @@ fn watch_open_cloud_ws_k(
           cloud_ws_sleep_or_wake_k(delay, ws_wake, fn(sex : effect::Exit[Bool]) -> Unit {
             match sex {
               effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-              effect::Exit::Succeeded(true) => events_ws_loop_k(sh, origin_getter, token_getter, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
-              _ => events_ws_loop_k(sh, origin_getter, token_getter, on_event, next_attempt + 1, on_open, on_unauthorized, on_socket_down, ws_wake, k)
+              effect::Exit::Succeeded(true) => events_ws_loop_k(sh, origin_getter, token_getter, token_async_k, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
+              _ => events_ws_loop_k(sh, origin_getter, token_getter, token_async_k, on_event, next_attempt + 1, on_open, on_unauthorized, on_socket_down, ws_wake, k)
             }
           })
         }
@@ -1225,6 +1279,7 @@ fn events_ws_loop_k(
   sh : shell::Shell,
   origin_getter : () -> String,
   token_getter : () -> String,
+  token_async_k : Option[((Option[String]) -> Unit) -> Unit],
   on_event : (CloudEvent) -> Unit,
   attempt : Int,
   on_open : Option[() -> Unit],
@@ -1237,64 +1292,78 @@ fn events_ws_loop_k(
     k(effect::Exit::Interrupted)
     return
   }
-  let cur_origin = origin_getter()
-  let cur_token = token_getter()
-  if cur_origin.length() == 0 {
+  if origin_getter().length() == 0 {
     k(effect::Exit::Succeeded(()))
     return
   }
-  let url = cloud_events_ws_url(cur_origin)
-  let protocols : Array[String] = if cur_token.length() > 0 {
-    ["stillfail-events", "stillfail-token." + cur_token]
-  } else {
-    ["stillfail-events"]
-  }
-  let mut open_call_id = 0.to_int64()
-  sh.ws_open_k(
-    url,
-    [],
-    protocols,
-    fn(ex : effect::Exit[Int64]) -> Unit {
-      match ex {
-        effect::Exit::Interrupted => {
-          if open_call_id > 0.to_int64() {
-            sh.give_up(open_call_id)
-          }
-          k(effect::Exit::Interrupted)
-        }
-        effect::Exit::Failed(e) => {
-          let is_unauth = is_ws_unauthorized_err(e)
-          if is_unauth {
-            match on_unauthorized {
-              Some(cb) => cb()
-              None => ()
+  resolve_ws_token_k(token_getter, token_async_k, fn(tex : effect::Exit[Option[String]]) -> Unit {
+    if effect::is_interrupted() {
+      k(effect::Exit::Interrupted)
+      return
+    }
+    let cur_token = match tex {
+      effect::Exit::Interrupted => { k(effect::Exit::Interrupted); return }
+      effect::Exit::Succeeded(Some(t)) => t
+      _ => { k(effect::Exit::Succeeded(())); return }
+    }
+    let cur_origin = origin_getter()
+    if cur_origin.length() == 0 {
+      k(effect::Exit::Succeeded(()))
+      return
+    }
+    let url = cloud_events_ws_url(cur_origin)
+    let protocols : Array[String] = if cur_token.length() > 0 {
+      ["stillfail-events", "stillfail-token." + cur_token]
+    } else {
+      ["stillfail-events"]
+    }
+    let mut open_call_id = 0.to_int64()
+    sh.ws_open_k(
+      url,
+      [],
+      protocols,
+      fn(ex : effect::Exit[Int64]) -> Unit {
+        match ex {
+          effect::Exit::Interrupted => {
+            if open_call_id > 0.to_int64() {
+              sh.give_up(open_call_id)
             }
+            k(effect::Exit::Interrupted)
           }
-          let delay = cloud_ws_backoff_ms(attempt)
-          if !is_unauth {
-            match on_socket_down {
-              Some(cb) => cb(effect_error_text(e), sh.rt.now() + delay.to_int64())
-              None => ()
+          effect::Exit::Failed(e) => {
+            let is_unauth = is_ws_unauthorized_err(e)
+            if is_unauth {
+              match on_unauthorized {
+                Some(cb) => cb()
+                None => ()
+              }
             }
+            let delay = cloud_ws_backoff_ms(attempt)
+            if !is_unauth {
+              match on_socket_down {
+                Some(cb) => cb(effect_error_text(e), sh.rt.now() + delay.to_int64())
+                None => ()
+              }
+            }
+            cloud_ws_sleep_or_wake_k(delay, ws_wake, fn(sex : effect::Exit[Bool]) -> Unit {
+              match sex {
+                effect::Exit::Interrupted => k(effect::Exit::Interrupted)
+                effect::Exit::Succeeded(true) => events_ws_loop_k(sh, origin_getter, token_getter, token_async_k, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
+                _ => events_ws_loop_k(sh, origin_getter, token_getter, token_async_k, on_event, attempt + 1, on_open, on_unauthorized, on_socket_down, ws_wake, k)
+              }
+            })
           }
-          cloud_ws_sleep_or_wake_k(delay, ws_wake, fn(sex : effect::Exit[Bool]) -> Unit {
-            match sex {
-              effect::Exit::Interrupted => k(effect::Exit::Interrupted)
-              effect::Exit::Succeeded(true) => events_ws_loop_k(sh, origin_getter, token_getter, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
-              _ => events_ws_loop_k(sh, origin_getter, token_getter, on_event, attempt + 1, on_open, on_unauthorized, on_socket_down, ws_wake, k)
-            }
-          })
+          effect::Exit::Succeeded(ws_id) => {
+            watch_open_cloud_ws_k(
+              sh, origin_getter, token_getter, token_async_k, ws_id, attempt,
+              on_event, on_open, on_unauthorized, on_socket_down, ws_wake, k,
+            )
+          }
         }
-        effect::Exit::Succeeded(ws_id) => {
-          watch_open_cloud_ws_k(
-            sh, origin_getter, token_getter, ws_id, attempt,
-            on_event, on_open, on_unauthorized, on_socket_down, ws_wake, k,
-          )
-        }
-      }
-    },
-    called=fn(id : Int64) -> Unit { open_call_id = id },
-  )
+      },
+      called=fn(id : Int64) -> Unit { open_call_id = id },
+    )
+  })
 }
 
 /// Start consuming `/v1/events` WebSocket with dynamic origin/token getters evaluated on EVERY
@@ -1309,9 +1378,10 @@ pub fn start_events_ws_dynamic(
   on_unauthorized : Option[() -> Unit] = None,
   on_socket_down : Option[(String, Int64) -> Unit] = None,
   ws_wake : Option[CloudWsWake] = None,
+  token_async_k : Option[((Option[String]) -> Unit) -> Unit] = None,
 ) -> effect::Fiber[Unit] {
   sh.rt.fork_quiet_named("cloud-events-ws", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
-    events_ws_loop_k(sh, origin_getter, token_getter, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
+    events_ws_loop_k(sh, origin_getter, token_getter, token_async_k, on_event, 0, on_open, on_unauthorized, on_socket_down, ws_wake, k)
   })
 }
 

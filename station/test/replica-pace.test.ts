@@ -6,6 +6,8 @@ import { test } from "node:test";
 import { S3Client } from "../src/replica/s3.ts";
 import { ADJUST_MS, BASE_MS, BURST_MS, DOWN, FLOOR, Pace, SLICE, TARGET_MS, UP, bytesPerSecond } from "../src/replica/pace.ts";
 import { DEFAULT_UPLOAD_MBPS, applyBackupUpdate, checkBackupConfig, readBackupConfig } from "../src/replica/backup-config.ts";
+import { estimatedPeerHeadBytes, PEER_LEVEL_COALESCE_BYTES } from "../src/replica/copies.ts";
+import type { Head } from "../src/replica/format.ts";
 
 /// A clock that only moves when a wait asks it to, each wait recorded.
 function fakeClock() {
@@ -166,4 +168,29 @@ test("pace: an S3 PUT goes paced, whole, with its length and not chunked", async
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
   }
+});
+
+// A keeper's check asks how big this station's head is on the wire (replica/copies.ts `estimatedPeerHeadBytes`): a
+// head is never changed once made, so its files are counted once, however often it is asked.
+
+const headOf = (files: number, transcripts: number, manifest?: string): Head => ({
+  v: 1, origin: "o", workspace: "w", gen: "g", name: "n", dataDir: "/d", made: 0, to: 0,
+  batches: ["a", "b"], runs: [{ run: "r", from: 0 }],
+  files: Object.fromEntries(Array.from({ length: files }, (_, i) => [`f${i}`, i])),
+  ...(transcripts > 0 ? { transcriptFiles: Object.fromEntries(Array.from({ length: transcripts }, (_, i) => [`t${i}`, i])) } : {}),
+  ...(manifest !== undefined ? { transcriptManifest: manifest } : {}),
+  chats: 0, messages: 0, bytes: 0,
+}) as Head;
+
+test("a head's wire size is estimated as before, and its files counted once however often it is asked", () => {
+  const head = headOf(200, 10);
+  let walks = 0;
+  const files = head.files;
+  head.files = new Proxy(files, { ownKeys: (t) => (walks++, Reflect.ownKeys(t)) });
+  const want = 200 * 76 + 10 * 76 + 2 * 48 + 1 * 48 + 256;
+  for (let i = 0; i < 1000; i++) assert.equal(estimatedPeerHeadBytes(head), want);
+  assert.equal(walks, 1, "the files walked once");
+  // Another head (a later pass's) is its own.
+  assert.equal(estimatedPeerHeadBytes(headOf(3, 0)), 3 * 76 + 2 * 48 + 48 + 256);
+  assert.equal(estimatedPeerHeadBytes(headOf(3, 0, "a".repeat(64))), PEER_LEVEL_COALESCE_BYTES);
 });

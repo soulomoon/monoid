@@ -33,7 +33,7 @@ function rigMesh(t: TestContext, failures: number, clock: Clock.Clock, ended = 0
   const cloud = { state: { workspace_name: "ws" }, data, relays: () => [], memberships: () => [], fullMemberships: () => [], rigIn: () => null, peersCurrent: false, listen: () => () => {}, toolCalls: null, removed: () => false };
   const inputs = Layer.mergeAll(
     Layer.succeed(MeshSide)({ net: new Net(), peers: { route: null }, outside: null, forwarded: () => false, runtimes: () => [], device: null }),
-    Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve() }),
+    Layer.succeed(Previous)({ pid: null, gone: Promise.resolve(), exited: Promise.resolve(), mark: `{"pid":${process.pid}}\n` }),
     Layer.succeed(Peers)(peers ?? ({ attach: () => {}, detach: () => {}, close: () => {} } as never)),
     Layer.succeed(StationConfig)({ raw: () => ({}), listen: () => () => {} } as never),
     Layer.succeed(ControlPlane)({

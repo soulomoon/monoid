@@ -122,6 +122,24 @@ test("nothing is made one across a missed: what comes after it stays after it, e
   assert.deepEqual(told([ev("missed", {}), ev("missed", {})]), [["missed", {}], ["missed", {}]]);
 });
 
+test("overview profile edits use the first row of each new base and fall back at the first invalid frame", () => {
+  const whole = (profiles: unknown[]) => ev("overview-patch", { set: { profiles } });
+  const patch = (...set: unknown[]) => ev("overview-patch", { profilesPatch: { set } });
+  const drop = ev("overview-patch", { del: ["profiles", "other"] });
+  const first = whole([{ id: "a" }, { id: "b" }]);
+  const next = whole([null, { id: "b" }, { id: "a" }, { id: "a", v: 7 }]);
+  const edits = Array.from({ length: 40 }, (_, v) => patch({ id: "a", v }));
+  const frames = [first, ...edits, drop, next, ...edits];
+  assert.deepEqual(told(frames), [
+    ["overview-patch", { set: { profiles: [null, { id: "b" }, { id: "a", v: 39 }, { id: "a", v: 7 }] }, del: ["other"] }],
+    ...frames.slice(1).map(() => null),
+  ]);
+  for (const bad of [patch({ id: "b" }, { id: "missing" }), patch({ id: "" }), patch(null), drop]) {
+    const original = [first, ...edits, bad, patch({ id: "a" }), next];
+    assert.deepEqual(coalesced(original), original.map(([name, data]) => [name, data]));
+  }
+});
+
 test("burst coalescing merges consecutive profilesPatch by id, folds into set.profiles, and clears on set/del profiles", () => {
   // 1. Consecutive profilesPatch merge by id (later wins).
   const merged = told([

@@ -1,5 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
-import { ccSessionReady } from "./cc-thread-index.ts";
+import { ccIndexSql, ccSessionReady, checkCcIndex, hasCcIndex, installCcIndex } from "./cc-thread-index.ts";
 
 export const SESSION_CHAT_VERSION = 1;
 const VERSION = SESSION_CHAT_VERSION;
@@ -26,21 +26,54 @@ export const ensure = (session: string, thread: string) => `INSERT OR IGNORE INT
   WHERE session=${session} AND thread=${thread} AND name_present=1
     AND EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=${session})`;
 
+const nameColumns = ["name_present INTEGER NOT NULL DEFAULT 0", "name_has_last INTEGER", "name_last_at", "name_created_at INTEGER"];
+
+function hasSessionChatIndex(db: DatabaseSync): boolean {
+  return db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_chat_meta'").get() !== undefined;
+}
+
+// Older stations add the name columns when session_chat_meta is absent. Commit the columns and the marker together.
+export function installCcAndSessionChatIndexes(db: DatabaseSync): void {
+  if (hasCcIndex(db)) {
+    checkCcIndex(db);
+    return installSessionChatIndex(db);
+  }
+  if (!hasSessionChatIndex(db)) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const cc = hasCcIndex(db), chat = hasSessionChatIndex(db);
+      const fresh = !cc && !chat;
+      if (fresh) {
+        db.exec(ccIndexSql(nameColumns));
+        db.exec(sessionChatSql(false));
+      }
+      db.exec("COMMIT");
+      if (fresh) return;
+    } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+  }
+  installCcIndex(db);
+  installSessionChatIndex(db);
+}
+
 export function installSessionChatIndex(db: DatabaseSync): void {
-  const installed = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_chat_meta'").get() !== undefined;
-  if (installed()) { checkSessionChatIndex(db); return; }
+  if (hasSessionChatIndex(db)) { checkSessionChatIndex(db); return; }
   db.exec("BEGIN IMMEDIATE");
   try {
-    if (!installed()) db.exec(`CREATE TABLE session_chat_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;
+    if (hasSessionChatIndex(db)) checkSessionChatIndex(db);
+    else db.exec(sessionChatSql(true));
+    db.exec("COMMIT");
+  } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+}
+
+function sessionChatSql(upgrade: boolean): string {
+  const alter = upgrade ? nameColumns.map(column => `ALTER TABLE cc_session_rows ADD COLUMN ${column};`).join("\n  ") : "";
+  return `CREATE TABLE session_chat_meta (id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL) WITHOUT ROWID;
   INSERT INTO session_chat_meta VALUES(1,${VERSION});
   CREATE TABLE session_chat_scopes (
     session TEXT PRIMARY KEY, scan_after INTEGER, scan_end INTEGER, complete INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID;
   -- Store the old order key on the already-tracked copy row; this permits one ordered tree for names.
-  ALTER TABLE cc_session_rows ADD COLUMN name_present INTEGER NOT NULL DEFAULT 0;
-  ALTER TABLE cc_session_rows ADD COLUMN name_has_last INTEGER;
-  ALTER TABLE cc_session_rows ADD COLUMN name_last_at;
-  ALTER TABLE cc_session_rows ADD COLUMN name_created_at INTEGER;
+  ${alter}
   CREATE TABLE session_chat_rows (
     session TEXT NOT NULL, has_last INTEGER NOT NULL, last_at NOT NULL, created_at INTEGER NOT NULL, thread INTEGER NOT NULL,
     PRIMARY KEY(session,has_last DESC,last_at DESC,created_at DESC,thread DESC)
@@ -70,10 +103,7 @@ export function installSessionChatIndex(db: DatabaseSync): void {
     WHEN EXISTS (SELECT 1 FROM session_chat_scopes WHERE session=OLD.session) BEGIN
       ${refresh("OLD.session", "OLD.thread")};
       ${ensure("OLD.session", "OLD.thread")};
-  END;`);
-    else checkSessionChatIndex(db);
-    db.exec("COMMIT");
-  } catch (error) { try { db.exec("ROLLBACK"); } catch {} throw error; }
+  END;`;
 }
 
 export function checkSessionChatIndex(db: DatabaseSync): void {

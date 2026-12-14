@@ -131,3 +131,33 @@ test("what_was_changed_of_the_history_is_kept_with_the_draft_on_the_device_its_w
   assert.equal(core.inner.data.get({ topic: "draft", station: "ws/st", chat: "k" }), undefined);
   core.close();
 });
+
+test("entry gap zero never covers an edit or the missing last entry", async () => {
+  for (const hole of [501, 901]) {
+    const edit = said(hole, { kind: "edit", target: 500, text: "edited" });
+    const path = hole === 501 ? "from=501&to=501" : "after=900&limit=50";
+    const { core, host } = await started({
+      ...base(),
+      ["GET /threads/7/entries?" + path]: { last: 901, entries: [edit] },
+    });
+    const ui = core.connect();
+    const { data, views } = core.inner;
+    const rows: [number, J][] = [];
+    for (let n = 0; n <= 901; n++) {
+      if (n !== hole) rows.push([n, n === 500 ? said(n) : said(n, { authorKind: "agent", author: "k1" })]);
+    }
+    data.putItems("entry", S, "7", rows);
+    data.raiseLast(S, 7, 901);
+    for (const top of [500, 501, 901, 902]) {
+      const held = views.saidMine(S, 7, null, top);
+      const low = top < hole ? 1 : top > 901 ? top + 1 : hole + 1;
+      assert.deepEqual([held.low, held.first, held.items.map((m) => m.text)], [low, low === 1, low === 1 ? ["m500"] : []]);
+    }
+    host.takeEmitted();
+    call(core, ui, 10, "chat.said.mine", { station: S, thread: 7, ceiling: 901 });
+    await host.time.pass(500, 10);
+    const result = answer(host, 10).ok;
+    assert.deepEqual([result.first, result.ceiling, result.items.map((m: J) => [m.key, m.text])], [true, 901, [["s:500", "edited"]]]);
+    core.close();
+  }
+});

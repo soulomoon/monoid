@@ -282,3 +282,115 @@ test("a_shared_link_stops_before_cjk_and_fullwidth_punctuation_and_keeps_trailin
     words: "参考「」和《说明》",
   });
 });
+
+test("shareIn_pins_kept_target_beyond_top_30_when_query_is_empty", async () => {
+  const rows = Array.from({ length: 32 }, (_, i) => ({
+    ...row(`k${i}`, 100 + i, `对话 ${i}`, 10_000 - i * 10),
+    last: { seq: 1 },
+  }));
+  const { host, core } = await started({
+    ...base(),
+    "GET /overview": { ...overview, profiles: [profile] },
+    ...chatsOf(rows),
+  });
+  const ui = core.connect();
+  const values = new Map();
+  try {
+    await ask(host, core, ui, 1, "shareIn.open", {
+      scope: "ws",
+      source: "https://example.com/article",
+      station: "ws/st",
+      id: "k31",
+    });
+    subscribe(core, ui, 2, { topic: "shareIn", scope: "ws", source: "https://example.com/next", query: "" });
+    await host.settle();
+    apply(host, values);
+    const view = v(values, 2);
+    assert.equal(view.loading, false);
+    assert.equal(view.kept?.id, "k31");
+    assert.equal(view.items.length, 30);
+    assert.equal(view.items[0].id, "k31");
+  } finally {
+    core.close();
+  }
+});
+
+test("shareIn_shows_loading_during_initial_chat_find_backfill_and_refreshes_when_done", async () => {
+  const { host, core } = await started(answers());
+  try {
+    await host.settle();
+    const db = core.inner.data.verifiedOf("ws/st")!;
+    db.commitNow();
+    const sql = host.sqls.get(dbName("s1"))!;
+    // Simulate an older DB whose `chat_find` table has not been backfilled yet.
+    sql.exec("DELETE FROM chat_find");
+    sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('chat_find fill', '')");
+    db.chatFind.reset();
+
+    const ui = core.connect();
+    const values = new Map();
+    host.takeEmitted();
+    subscribe(core, ui, 1, { topic: "shareIn", scope: "ws", source: "https://example.com/a", query: "" });
+    await host.settle();
+    const emitted1 = host.takeEmitted();
+    const firstMsg = emitted1.find(([, m]) => (m as J).id === 1 && "value" in (m as J))?.[1] as J;
+    assert.ok(firstMsg, "shareIn emitted initial value");
+    assert.equal(firstMsg.value.loading, true, "shareIn must report loading while chat_find is empty and backfilling");
+    assert.deepEqual(firstMsg.value.items, []);
+    host.emitted.push(...emitted1);
+    apply(host, values);
+
+    // Let the maintenance register (`chat.find`) run to completion with no station events.
+    await host.advance(10_000);
+    await host.settle();
+    apply(host, values);
+    const after = v(values, 1);
+    assert.equal(after.loading, false, "shareIn must clear loading once chat.find finishes");
+    assert.deepEqual(after.items.map((i: J) => i.title), ["读书笔记", "视频管理"]);
+  } finally {
+    core.close();
+  }
+});
+
+test("shareIn_with_query_shows_loading_when_index_has_unrelated_rows_and_target_not_backfilled", async () => {
+  const { host, core } = await started({
+    ...base(),
+    "GET /overview": { ...overview, profiles: [profile] },
+    ...chatsOf([
+      { ...row("k1", 1, "Ordinary conversation", 20), last: { seq: 1 } },
+      { ...row("k2", 2, "Unique target", 10), last: { seq: 1 } },
+    ]),
+  });
+  try {
+    await host.settle();
+    const db = core.inner.data.verifiedOf("ws/st")!;
+    db.commitNow();
+    const sql = host.sqls.get(dbName("s1"))!;
+    // Keep "Ordinary conversation" (k1) indexed in `chat_find`, but simulate "Unique target" (k2) not backfilled yet.
+    sql.run("DELETE FROM chat_find WHERE id = 'k2'");
+    sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('chat_find fill', '')");
+    db.chatFind.reset();
+
+    const ui = core.connect();
+    const values = new Map();
+    host.takeEmitted();
+    subscribe(core, ui, 1, { topic: "shareIn", scope: "ws", source: "https://example.com/a", query: "Unique target" });
+    await host.settle();
+    const emitted1 = host.takeEmitted();
+    const firstMsg = emitted1.find(([, m]) => (m as J).id === 1 && "value" in (m as J))?.[1] as J;
+    assert.ok(firstMsg, "shareIn emitted initial value");
+    assert.equal(firstMsg.value.loading, true, "queried shareIn must report loading when target row is not backfilled yet");
+    assert.deepEqual(firstMsg.value.items, []);
+    host.emitted.push(...emitted1);
+    apply(host, values);
+
+    await host.advance(10_000);
+    await host.settle();
+    apply(host, values);
+    const after = v(values, 1);
+    assert.equal(after.loading, false, "queried shareIn must clear loading once chat.find finishes");
+    assert.deepEqual(after.items.map((i: J) => i.title), ["Unique target"]);
+  } finally {
+    core.close();
+  }
+});

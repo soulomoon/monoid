@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { rulesWasm } from "../selfhost/rules-wasm.ts";
 import { readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 
@@ -25,6 +26,7 @@ export const BUNDLES_ENV = "STILLFAIL_CLOUD_TEST_BUNDLES";
 const bundle = async (entry: string, nowMs: number | null) => (await build({
   entryPoints: [fileURLToPath(new URL(entry, import.meta.url))],
   bundle: true,
+  plugins: [rulesWasm],
   write: false,
   format: "esm",
   platform: "node",

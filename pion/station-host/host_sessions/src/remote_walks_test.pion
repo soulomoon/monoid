@@ -1,0 +1,103 @@
+import "base_codec"
+import "station_sessions_host"
+
+fn ask_workspace_size(st : DsStation, path : String, limit : Int64) -> base_codec::Json {
+  let answers : Array[base_codec::Json] = []
+  let ports = st.remoting.remote_ports()
+  (ports.workspace_size)(path, limit, fn(r : Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit {
+    match r { Ok(v) => answers.push(v); Err(_) => panic("workspace size refused") }
+  })
+  debug_assert(answers.length() == 1, "the reply does not wait for a disk worker")
+  answers[0]
+}
+
+test "remote walk: answer pending and share one workspace reader until the measured size is ready" {
+  let root = ds_tmp("workspace-size")
+  let st = ds_open_station("disk", root + "/data", [1700000000000L], 0L, 1L)
+  let a = root + "/a"
+  let b = root + "/b"
+  ds_write(a + "/file", "abc")
+  ds_write(b + "/file", "defgh")
+  let main = match st.remoting.place_waits { Some(w) => w; None => panic("missing wait pool") }
+  let _ = main.held.fetch_add(main.most)
+  let first = ask_workspace_size(st, a, 1L)
+  debug_assert(flag_of(first, "present") && flag_of(first, "pending"), "first ask is pending")
+  debug_assert(base_codec::json_get(first, "bytes").is_none(), "pending has no measurement")
+  debug_assert(flag_of(ask_workspace_size(st, a, 1L), "pending"), "second ask is coalesced")
+  debug_assert(flag_of(ask_workspace_size(st, b, 0L), "pending"), "another directory waits its turn")
+  let pool = st.remoting.trees.pool
+  debug_assert(pool.held.load() == 1, "one worker handles all queued paths")
+  debug_assert(DsHarness::pump_waits(st), "a worker walked the paths")
+  debug_assert(main.held.load() == main.most, "the main pool can stay busy during a walk")
+  let _ = main.held.fetch_add(-main.most)
+  let measured = ask_workspace_size(st, a, 1L)
+  debug_assert(!flag_of(measured, "pending") && !flag_of(measured, "complete") && json_int64_field(measured, "bytes") > 1L, "the lower bound is cached")
+  debug_assert(flag_of(ask_workspace_size(st, b, 0L), "complete"), "the second reading is its own")
+  debug_assert(flag_of(ask_workspace_size(st, a, 1073741824L), "pending"), "a raised limit asks for more")
+  let _ = DsHarness::pump_waits(st)
+  debug_assert(flag_of(ask_workspace_size(st, a, 1073741824L), "complete"), "new limit allows the whole walk")
+  st.close()
+  ds_rm_rf(root)
+}
+
+test "remote walk: room information uses the last sighting when the worker answers" {
+  let root = ds_tmp("room-info")
+  let st = ds_open_station("room", root + "/data", [1700000000000L], 0L, 1L)
+  let path = root + "/room"
+  ds_write(path + "/file", "work")
+  let replies : Array[base_codec::Json] = []
+  st.remoting.remote_node("roomInfo", [base_codec::json_str(path)], fn(r : Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit {
+    match r { Ok(v) => replies.push(v); Err(_) => panic("could not size a room") }
+  })
+  debug_assert(replies.length() == 0, "the actor does not walk the tree")
+  st.remoting.seen_at.set(path, 42L)
+  let _ = DsHarness::pump_waits(st)
+  debug_assert(replies.length() == 1 && json_int64_field(replies[0], "bytes") >= 4L && json_int64_field(replies[0], "seenAt") == 42L, "one reply with the latest usage")
+  st.close()
+  ds_rm_rf(root)
+}
+
+test "remote walk: closing the remote host replies once and cancels queued removals" {
+  let root = ds_tmp("cancel-remove")
+  let st = ds_open_station("room", root + "/data", [1700000000000L], 0L, 1L)
+  let path = root + "/room"
+  ds_write(path + "/file", "keep")
+  let pool = st.remoting.trees.pool
+  let replies : Array[Bool] = []
+  let done = fn(r : Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit { replies.push(r.is_err()) }
+  st.remoting.remote_node("removeMirror", [base_codec::json_str(path)], done)
+  let job = match pool.queue.try_recv() {
+    Ok(Some(Job::RemoteTree(j))) => { let _ = pool.held.fetch_add(-1); j }
+    _ => panic("expected a removal on the tree pool")
+  }
+  debug_assert(replies.length() == 0 && ds_read(path + "/file") == Some("keep"), "the actor has not removed anything")
+  st.remoting.close()
+  debug_assert(replies.length() == 1 && replies[0], "the caller hears the cancellation")
+  job.run(pool.stop_tok)
+  st.remoting.drain_place_checks()
+  debug_assert(replies.length() == 1 && ds_read(path + "/file") == Some("keep"), "no late deletion or reply")
+  match st.remoting.place_waits { Some(w) => w.stop(); None => () }
+  st.plane.stop(100L)
+  st.engine.close()
+  ds_rm_rf(root)
+}
+
+test "remote walk: a full pool keeps no tree callback or pending measurement" {
+  let root = ds_tmp("busy-size")
+  let st = ds_open_station("room", root + "/data", [1700000000000L], 0L, 1L)
+  let path = root + "/room"
+  ds_write(path + "/file", "work")
+  let pool = st.remoting.trees.pool
+  let replies : Array[Bool] = []
+  let _ = pool.held.fetch_add(pool.most)
+  let ports = st.remoting.remote_ports()
+  (ports.tree_bytes)(path, fn(r : Result[base_codec::Json, station_sessions_host::RpcError]) -> Unit { replies.push(r.is_err()) })
+  debug_assert(replies.length() == 1 && replies[0] && st.remoting.trees.pending.length() == 0, "a refused job cannot keep a callback")
+  debug_assert(flag_of(ask_workspace_size(st, path, 0L), "pending"), "a measurement still replies pending")
+  let _ = pool.held.fetch_add(-pool.most)
+  debug_assert(flag_of(ask_workspace_size(st, path, 0L), "pending") && pool.held.load() == 1, "the next request starts a walk")
+  let _ = DsHarness::pump_waits(st)
+  debug_assert(flag_of(ask_workspace_size(st, path, 0L), "complete"), "refusal did not wedge the reader")
+  st.close()
+  ds_rm_rf(root)
+}

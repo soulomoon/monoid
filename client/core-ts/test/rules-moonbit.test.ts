@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { canonical, entryText } from "../src/lock-form.ts";
 import { lowerRole } from "../../../shared/lock.ts";
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../rules/js/rules.js";
+import * as rules from "../src/rules-frozen.js";
 
 const ours = (f: () => string) => {
   try {

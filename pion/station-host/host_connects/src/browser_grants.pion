@@ -39,8 +39,8 @@ fn InstalledBrowserGrant::record(self : InstalledBrowserGrant, revoked : Bool = 
   base_codec::json_obj(fields)
 }
 
-pub fn BrowserVault::install(self : BrowserVault, grant : BrowserGrant) -> Result[Unit,String] {
-  let reply : Channel[Result[Unit,String]] = Channel::new(1)
+pub fn BrowserVault::install(self : BrowserVault, grant : BrowserGrant) -> Result[BrowserInstallReport,String] {
+  let reply : Channel[Result[BrowserInstallReport,String]] = Channel::new(1)
   if !self.box.try_send(InstallBrowserGrant(grant,reply)) { return Err("the station's browser is busy or stopping") }
   reply.recv().unwrap_or(Err("the station's browser stopped"))
 }
@@ -62,12 +62,20 @@ fn BrowserManager::browser_grant_available(self : BrowserManager, w : World, ses
   self.chrome.running().is_some() || chrome_binary(w,config).is_some()
 }
 
-fn BrowserManager::install_grant(self : BrowserManager, w : World, children : Scope, grant : BrowserGrant) -> Result[Unit,String] {
-  if !grant.active(w) || grant.until <= clock_now_ms(w)/1000L { return Err("the browser grant ended") }
+fn BrowserManager::install_grant(self : BrowserManager, w : World, children : Scope, grant : BrowserGrant) -> Result[BrowserInstallReport,String] {
+  let now_secs = clock_now_ms(w)/1000L
+  if !grant.active(w) || grant.until <= now_secs { return Err("the browser grant ended") }
   let sites = browser_vault_sites(grant.sites.to_array())?
   let payload = chrome_login_state(grant.state)
-  let state = browser_state_for_sites(payload.cookies,payload.passkeys,sites)
-  if state.cookies.length() == 0 && state.passkeys.length() == 0 { return Err("the sign-in holds no state for its approved sites") }
+  let scoped = browser_state_for_sites(payload.cookies,payload.passkeys,sites)
+  let liveness = partition_live_cookies(scoped.cookies,now_secs)
+  let state = ChromeLoginState::{cookies:liveness.live,passkeys:scoped.passkeys}
+  if state.cookies.length() == 0 && state.passkeys.length() == 0 {
+    if liveness.expired_count > 0 {
+      return Err("All "+liveness.expired_count.to_string()+" saved cookie(s) for "+sites.join(", ")+" expired (latest expired at "+format_utc_iso_secs(liveness.latest_expired_at)+"). Use sign_in with again: true to sign in again and update the saved vault item.")
+    }
+    return Err("The sign-in holds no cookies or passkeys for its approved sites.")
+  }
   let config = chrome_browser_setting(self.data_dir)
   let install = farview_install(w,config,self.farview_bin)
   let kept = if browser_engine(self.data_dir,grant.session,config,install) is browser_proto::BrowserEngine::Farview && install is Some(farview) {
@@ -81,29 +89,199 @@ fn BrowserManager::install_grant(self : BrowserManager, w : World, children : Sc
     let context = self.chrome.context(w,children,chrome,grant.session)?
     InstalledBrowserGrant::{grant,engine:"chrome",context,retry_at:0L}
   }
-  self.install_browser_state(w,children,kept,state)
+  self.install_browser_state(w,children,kept,state,now_secs,liveness.expired_count,liveness.latest_expired_at,verify_cookies=true)
 }
 
-fn BrowserManager::install_browser_state(self : BrowserManager, w : World, children : Scope, kept : InstalledBrowserGrant, state : ChromeLoginState) -> Result[Unit,String] {
+fn site_overlaps_any(site : String, others : Array[String]) -> Bool {
+  for other in others { if sites_overlap(site,other) { return true } }
+  false
+}
+
+struct SupersedePlan[T] {
+  replaced : Array[String]
+  clear_sites : Array[String]
+  remove_keys : Array[String]
+  narrow_entries : Array[(String, T)]
+}
+
+fn plan_supersede_in_map[T](
+  entries : Map[String, T],
+  session : String,
+  engine : String,
+  request : String,
+  sites : Array[String],
+  ledger : BrowserGrantLedger,
+  meta_of : (T) -> (String, String, String, ImmArray[String], Int64),
+  narrow_entry : (T, ImmArray[String]) -> (T, base_codec::Json),
+) -> SupersedePlan[T] {
+  let replaced : Array[String] = []
+  let clear_sites : Array[String] = []
+  let remove_keys : Array[String] = []
+  let narrow_entries : Array[(String, T)] = []
+  for s in sites { if !clear_sites.contains(s) { clear_sites.push(s) } }
+  let keys = entries.keys()
+  for k in keys {
+    let other = entries[k]
+    let (other_session, other_engine, other_req, other_sites, other_retry) = meta_of(other)
+    if other_session != session || other_engine != engine || other_req == request || other_retry > 0L { continue }
+    let remaining : Array[String] = []
+    let mut overlapped = false
+    for s in other_sites {
+      if site_overlaps_any(s,sites) {
+        overlapped = true
+        if !clear_sites.contains(s) { clear_sites.push(s) }
+      } else {
+        remaining.push(s)
+      }
+    }
+    if !overlapped { continue }
+    if !replaced.contains(other_req) { replaced.push(other_req) }
+    if remaining.length() == 0 {
+      remove_keys.push(k)
+      ledger.change(session,other_req,engine,None)
+    } else {
+      let (narrowed, rec) = narrow_entry(other, remaining.to_imm())
+      narrow_entries.push((k, narrowed))
+      ledger.change(session,other_req,engine,Some(rec))
+    }
+  }
+  for row in ledger.session_rows(session) {
+    let row_engine = tab_string(row,"engine")
+    let row_req = tab_string(row,"request")
+    if row_engine != engine || row_req == request || base_codec::json_get(row,"revoked") is Some(Bool(true)) { continue }
+    let row_sites = match browser_grant_row_sites(row) { Ok(xs) => xs; Err(_) => continue }
+    let remaining : Array[String] = []
+    let mut overlapped = false
+    for s in row_sites {
+      if site_overlaps_any(s,sites) {
+        overlapped = true
+        if !clear_sites.contains(s) { clear_sites.push(s) }
+      } else {
+        remaining.push(s)
+      }
+    }
+    if !overlapped { continue }
+    if !replaced.contains(row_req) { replaced.push(row_req) }
+    if remaining.length() == 0 {
+      ledger.change(session,row_req,engine,None)
+    } else if let Obj(fields) = row {
+      let updated = fields.copy()
+      let kept_sites : Array[base_codec::Json] = []
+      for s in remaining { kept_sites.push(base_codec::json_str(s)) }
+      base_codec::json_obj_set(updated,"sites",base_codec::json_arr(kept_sites))
+      ledger.change(session,row_req,engine,Some(base_codec::json_obj(updated)))
+    }
+  }
+  SupersedePlan::{replaced,clear_sites,remove_keys,narrow_entries}
+}
+
+fn commit_supersede_in_map[T](
+  data_dir : String,
+  ledger : BrowserGrantLedger,
+  entries : Map[String, T],
+  session : String,
+  engine : String,
+  request : String,
+  sites : Array[String],
+  key : String,
+  kept : T,
+  kept_record : base_codec::Json,
+  meta_of : (T) -> (String, String, String, ImmArray[String], Int64),
+  narrow_entry : (T, ImmArray[String]) -> (T, base_codec::Json),
+) -> Result[SupersedePlan[T], String] {
+  let plan = plan_supersede_in_map(entries, session, engine, request, sites, ledger, meta_of, narrow_entry)
+  ledger.change(session, request, engine, Some(kept_record))
+  ledger.save(data_dir)?
+  for k in plan.remove_keys { let _ = entries.remove(k) }
+  for pair in plan.narrow_entries { entries.set(pair.0, pair.1) }
+  entries.set(key, kept)
+  Ok(plan)
+}
+
+fn BrowserManager::install_browser_state(
+  self : BrowserManager,
+  w : World,
+  children : Scope,
+  kept : InstalledBrowserGrant,
+  state : ChromeLoginState,
+  now_secs : Int64,
+  skipped_expired : Int,
+  latest_expired_at : Int64,
+  verify_cookies~ : Bool = true,
+) -> Result[BrowserInstallReport,String] {
   let grant = kept.grant
   if !grant.active(w) { return Err("the browser grant ended") }
   let ledger = browser_grant_ledger(self.data_dir)?
   if kept.engine == "chrome" && self.chrome.running() is Some(chrome) {
     ledger.chrome_context(grant.session,chrome.ws,kept.context)
   }
-  ledger.change(grant.session,grant.request,kept.engine,Some(kept.record()))
-  ledger.save(self.data_dir)?
   let key = browser_grant_key(grant.session,grant.request,kept.engine)
-  self.vault_sign_ins.set(key,kept)
-  let installed = self.put_browser_state(w,kept,state)
-  if installed.is_err() || !grant.active(w) {
-    let _ = self.take_browser_grant(w,children,key,kept,true)
-    return Err("the sign-in could not be put into this chat's browser")
+  let plan = commit_supersede_in_map(
+    self.data_dir,
+    ledger,
+    self.vault_sign_ins,
+    grant.session,
+    kept.engine,
+    grant.request,
+    grant.sites.to_array(),
+    key,
+    kept,
+    kept.record(),
+    fn(e : InstalledBrowserGrant) -> (String, String, String, ImmArray[String], Int64) {
+      (e.grant.session, e.engine, e.grant.request, e.grant.sites, e.retry_at)
+    },
+    fn(e : InstalledBrowserGrant, remaining : ImmArray[String]) -> (InstalledBrowserGrant, base_codec::Json) {
+      let narrowed = InstalledBrowserGrant::{..e,grant:BrowserGrant::{..e.grant,sites:remaining}}
+      (narrowed, narrowed.record())
+    },
+  )?
+  let installed = self.put_browser_state(w,kept,state,plan.clear_sites,plan.replaced.length() > 0,now_secs,verify_cookies)
+  match installed {
+    Ok(installed_cookies) if grant.active(w) => Ok(BrowserInstallReport::{
+      installed_cookies,
+      skipped_expired,
+      latest_expired_at,
+      replaced_requests:plan.replaced.to_imm(),
+    })
+    Ok(_) => {
+      let _ = self.take_browser_grant(w,children,key,kept,true)
+      Err("the browser grant ended")
+    }
+    Err(reason) => {
+      let _ = self.take_browser_grant(w,children,key,kept,true)
+      Err(reason)
+    }
+  }
+}
+
+fn put_chrome_cookies(w : World, chrome : ChromeProcess, context : String, cookies : Array[base_codec::Json]) -> Result[Unit,String] {
+  if cookies.length() == 0 { return Ok(()) }
+  let context_field = input_word("browserContextId",context)
+  let args = base_codec::json_obj([context_field,("cookies",base_codec::json_arr(cookies))])
+  if chrome_cdp_call(w,chrome,"Storage.setCookies",args).is_err() {
+    let mut any_ok = false
+    let mut last_err = "Chrome could not install the granted cookies"
+    for cookie in cookies {
+      match chrome_cdp_call(w,chrome,"Storage.setCookies",base_codec::json_obj([context_field,("cookies",base_codec::json_arr([cookie]))])) {
+        Ok(_) => any_ok = true
+        Err(e) => last_err = e
+      }
+    }
+    if !any_ok { return Err(last_err) }
   }
   Ok(())
 }
 
-fn BrowserManager::put_browser_state(self : BrowserManager, w : World, held : InstalledBrowserGrant, state : ChromeLoginState) -> Result[Unit,String] {
+fn BrowserManager::put_browser_state(
+  self : BrowserManager,
+  w : World,
+  held : InstalledBrowserGrant,
+  state : ChromeLoginState,
+  clear_sites : Array[String],
+  has_replaced : Bool,
+  now_secs : Int64,
+  verify_cookies : Bool,
+) -> Result[Int,String] {
   if held.engine == "farview" {
     let mut live = false
     let cookies = base_codec::json_stringify(base_codec::json_arr(state.cookies))
@@ -111,33 +289,77 @@ fn BrowserManager::put_browser_state(self : BrowserManager, w : World, held : In
     for tab in self.tabs.get(held.grant.session).unwrap_or([]) {
       if !tab.active() { continue }
       live = true
+      if has_replaced && clear_sites.length() > 0 { strip_farview_sites(w,tab.agent_port,tab.token,clear_sites)? }
       if state.cookies.length() > 0 { farview_state_change(w,tab.agent_port,tab.token,Cookies("set",cookies))? }
       if state.passkeys.length() > 0 {
         if tab.supports_passkeys(w)? { farview_state_change(w,tab.agent_port,tab.token,Passkeys("set",passkeys))? }
       }
     }
-    return if live { Ok(()) } else { Err("the chat's Farview has stopped") }
+    return if live { Ok(state.cookies.length()) } else { Err("the chat's Farview has stopped") }
   }
   let chrome = match self.chrome.running() { Some(chrome) => chrome; None => return Err("the chat's Chrome has stopped") }
+  // Clear prior cookies/passkeys on overlapping sites before writing new state so stale cookies never leak across grants.
+  if clear_sites.length() > 0 && (verify_cookies || has_replaced) {
+    let context_field = input_word("browserContextId",held.context)
+    let existing = chrome_cdp_call(w,chrome,"Storage.getCookies",base_codec::json_obj([context_field]))?
+    let stale = browser_state_for_sites(login_rows(existing,"cookies"),[],clear_sites)
+    let expired : Array[base_codec::Json] = []
+    for cookie in stale.cookies {
+      if let Obj(original) = cookie {
+        let fields = original.copy()
+        base_codec::json_obj_set(fields,"value",base_codec::json_str(""))
+        base_codec::json_obj_set(fields,"expires",base_codec::json_int(1))
+        expired.push(base_codec::json_obj(fields))
+      }
+    }
+    if expired.length() > 0 { put_chrome_cookies(w,chrome,held.context,expired)? }
+    if has_replaced { let _ = self.chrome.edit_keys(held.context,TakeKeys(clear_sites.to_imm()))? }
+  }
+  let mut installed_cookies = state.cookies.length()
   if state.cookies.length() > 0 {
-    let args = base_codec::json_obj([input_word("browserContextId",held.context),("cookies",base_codec::json_arr(state.cookies))])
-    if chrome_cdp_call(w,chrome,"Storage.setCookies",args).is_err() { return Err("Chrome could not install the granted cookies") }
+    put_chrome_cookies(w,chrome,held.context,state.cookies)?
+    if verify_cookies {
+      let context_field = input_word("browserContextId",held.context)
+      let after = chrome_cdp_call(w,chrome,"Storage.getCookies",base_codec::json_obj([context_field]))?
+      let landed_scoped = browser_state_for_sites(login_rows(after,"cookies"),[],held.grant.sites.to_array())
+      let landed = partition_live_cookies(landed_scoped.cookies,now_secs)
+      if landed.live.length() == 0 {
+        return Err("Chrome accepted Storage.setCookies but 0 live cookies landed for "+held.grant.sites.to_array().join(", ")+" (all "+state.cookies.length().to_string()+" cookie(s) were rejected or dropped by Chrome). Use sign_in with again: true to sign in again and update the saved vault item.")
+      }
+      installed_cookies = landed.live.length()
+    }
   }
   if state.passkeys.length() > 0 {
     let raw : Array[String] = []
     for key in state.passkeys { raw.push(base_codec::json_stringify(key)) }
     let _ = self.chrome.edit_keys(held.context,PutKeys(raw.to_imm()))?
   }
-  Ok(())
+  Ok(installed_cookies)
 }
 
-fn BrowserManager::take_farview_grant(self : BrowserManager, w : World, children : Scope, grant : BrowserGrant) -> Result[String,String] {
+fn BrowserManager::owned_grant_sites(self : BrowserManager, held : InstalledBrowserGrant) -> Array[String] {
+  let grant = held.grant
+  let owned : Array[String] = []
+  for site in grant.sites {
+    let mut covered = false
+    for k in self.vault_sign_ins.keys() {
+      let other = self.vault_sign_ins[k]
+      if other.grant.session != grant.session || other.engine != held.engine || other.grant.request == grant.request || other.retry_at > 0L { continue }
+      if site_overlaps_any(site,other.grant.sites.to_array()) { covered = true; break }
+    }
+    if !covered { owned.push(site) }
+  }
+  owned
+}
+
+fn BrowserManager::take_farview_grant(self : BrowserManager, w : World, children : Scope, grant : BrowserGrant, sites : Array[String]) -> Result[String,String] {
+  if sites.length() == 0 { return Ok("") }
   let mut live = false
-  let saved = self.farview_vault_state(w,grant.session,grant.sites).unwrap_or("")
+  let saved = self.farview_vault_state(w,grant.session,sites.to_imm()).unwrap_or("")
   for tab in self.tabs.get(grant.session).unwrap_or([]) {
     if !tab.active() { continue }
     live = true
-    if strip_farview_sites(w,tab.agent_port,tab.token,grant.sites.to_array()).is_err() { live = false; break }
+    if strip_farview_sites(w,tab.agent_port,tab.token,sites).is_err() { live = false; break }
   }
   if live { return Ok(saved) }
   let config = chrome_browser_setting(self.data_dir)
@@ -146,7 +368,7 @@ fn BrowserManager::take_farview_grant(self : BrowserManager, w : World, children
   self.reap_inherited_farview(w,grant.session)?
   match install {
     Some(install) => {
-      self.strip_farview_profile(w,children,install.host,browser_chat_dir_path(self.data_dir,grant.session),grant.sites.to_array())?
+      self.strip_farview_profile(w,children,install.host,browser_chat_dir_path(self.data_dir,grant.session),sites)?
       Ok(saved)
     }
     None => Err("Farview is unavailable for profile cleanup")
@@ -155,11 +377,16 @@ fn BrowserManager::take_farview_grant(self : BrowserManager, w : World, children
 
 fn BrowserManager::take_browser_grant(self : BrowserManager, w : World, children : Scope, key : String, held : InstalledBrowserGrant, revoked : Bool) -> Result[Unit,String] {
   let grant = held.grant
-  let renew = !revoked && held.retry_at == 0L && self.browser_renewal_source(w,held)
-  let removed = if held.engine == "chrome" { self.take_chrome_grant(w,held) } else {
+  let owned = self.owned_grant_sites(held)
+  let renew = !revoked && held.retry_at == 0L && owned.length() == grant.sites.length() && self.browser_renewal_source(w,held)
+  let removed = if owned.length() == 0 {
+    Ok("")
+  } else if held.engine == "chrome" {
+    self.take_chrome_grant(w,held,owned.to_imm())
+  } else {
     // Stop and reap the chat's live processes before cleaning the persistent
     // profile. An interrupted cleanup must leave a durable entry to retry.
-    self.take_farview_grant(w,children,grant)
+    self.take_farview_grant(w,children,grant,owned)
   }
   let saved = match browser_grant_ledger(self.data_dir) {
     Ok(ledger) => {
@@ -201,10 +428,10 @@ fn BrowserManager::browser_renewal_source(self : BrowserManager, w : World, held
   true
 }
 
-fn BrowserManager::take_chrome_grant(self : BrowserManager, w : World, held : InstalledBrowserGrant) -> Result[String,String] {
+fn BrowserManager::take_chrome_grant(self : BrowserManager, w : World, held : InstalledBrowserGrant, sites : ImmArray[String]) -> Result[String,String] {
   if self.chrome.contexts.get(held.grant.session) != Some(held.context) { return Ok("") }
   let chrome = match self.chrome.running() { Some(chrome) => chrome; None => return Ok("") }
-  let removed = remove_chrome_grant(self.chrome,w,chrome,held)
+  let removed = remove_chrome_sites(self.chrome,w,chrome,held.context,sites)
   if removed.is_err() {
     // If a backend won't clear scoped state, close the entire browser context
     // before any future command can use it again.
@@ -214,10 +441,6 @@ fn BrowserManager::take_chrome_grant(self : BrowserManager, w : World, held : In
     return Ok("")
   }
   removed
-}
-
-fn remove_chrome_grant(host : ChromeHost, w : World, chrome : ChromeProcess, held : InstalledBrowserGrant) -> Result[String,String] {
-  remove_chrome_sites(host,w,chrome,held.context,held.grant.sites)
 }
 
 fn remove_chrome_sites(host : ChromeHost, w : World, chrome : ChromeProcess, id : String, sites : ImmArray[String]) -> Result[String,String] {

@@ -17,6 +17,15 @@ export function pool<J>(file: URL, data: Record<string, unknown>): <T>(job: J) =
   const running = new Map<number, (typeof waiting)[number]>();
   const idle = [...workers];
   let ids = 0;
+  let failure: Error | undefined;
+  const failPool = (error: Error) => {
+    if (failure) return;
+    failure = error;
+    for (const j of running.values()) j.fail(error);
+    for (const j of waiting) j.fail(error);
+    waiting.length = 0;
+    running.clear();
+  };
   const next = () => {
     while (idle.length > 0 && waiting.length > 0) {
       const w = idle.pop()!, j = waiting.shift()!;
@@ -26,18 +35,21 @@ export function pool<J>(file: URL, data: Record<string, unknown>): <T>(job: J) =
   };
   for (const w of workers) {
     w.on("message", (m: { id: number; out: unknown }) => {
+      if (failure) return;
       const j = running.get(m.id)!;
       running.delete(m.id);
       idle.push(w);
       j.done(m.out);
       next();
     });
-    w.on("error", (e) => {
-      for (const j of running.values()) j.fail(e);
+    w.on("error", failPool);
+    w.on("exit", (code) => {
+      if (running.size || waiting.length) failPool(new Error(`fork worker exited with code ${code}`));
     });
   }
   after(() => Promise.all(workers.map((w) => w.terminate())));
   return <T>(job: J) => new Promise<T>((done, fail) => {
+    if (failure) return fail(failure);
     waiting.push({ id: ids++, job, done, fail });
     next();
   });

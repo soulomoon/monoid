@@ -142,6 +142,24 @@ function skillFiles(dir: string): Json[] {
 }
 
 /// `shares`: whether its skills may be shared with other stations (the home workspace's only).
+/// The copies kept beside a team skill's SKILL.md (SKILL.conflict-<station>.md, as the stations' merges and shares name
+/// them; one naming no station none could settle), by name, each with its text.
+function skillConflicts(dir: string): Json[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  return names
+    .filter((n) => /^SKILL\.conflict-.+\.md$/.test(n))
+    .sort(byBytes)
+    .flatMap((name) => {
+      const text = readText(joined(dir, name));
+      return text === null ? [] : [{ name, text }];
+    });
+}
+
 function listSkills(home: string, dataDir: string, raw: Json, cloud: Json, ws: string | undefined, keptFiles: Json, shares = true): Json[] {
   const dir = joined(home, "skills");
   let names: string[];
@@ -165,6 +183,7 @@ function listSkills(home: string, dataDir: string, raw: Json, cloud: Json, ws: s
       }
     }
     const prev = prevBlob(dataDir, skillRec);
+    const conflicts = builtin ? [] : skillConflicts(joined(dir, name));
     return [{
       name,
       description,
@@ -173,6 +192,7 @@ function listSkills(home: string, dataDir: string, raw: Json, cloud: Json, ws: s
       text,
       files,
       share: builtin || !shares ? null : sharing(dataDir, raw, dir, name),
+      ...(conflicts.length > 0 ? { conflicts } : {}),
       ...(latest ? { at: latest.at, by: stationName(cloud, ws, latest.by), ...(prev !== null ? { prev } : {}) } : {}),
     }];
   });

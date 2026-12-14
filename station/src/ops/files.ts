@@ -83,7 +83,14 @@ export function writePrivate(path: string, data: string | Uint8Array, opts?: Ren
   try {
     const fd = openSync(tmp, "w", 0o600); // sync: a lock's state written whole before what follows it
     try {
-      writeSync(fd, typeof data === "string" ? Buffer.from(data) : data); // sync: the same atomic step
+      // (a write may take less than it was given, a nearly full disk's; on until all is in, one that takes nothing a
+      // full disk's refusal: never a file cut short renamed into place)
+      const bytes = typeof data === "string" ? Buffer.from(data) : data;
+      for (let at = 0; at < bytes.length; ) {
+        const n = writeSync(fd, bytes, at, bytes.length - at); // sync: the same atomic step
+        if (n <= 0) throw Object.assign(new Error(`ENOSPC: no space left on device, write '${tmp}'`), { code: "ENOSPC", errno: -28, syscall: "write", path: tmp });
+        at += n;
+      }
       fsyncSync(fd); // sync: the same atomic step
     } finally {
       closeSync(fd); // sync: the same atomic step
@@ -92,6 +99,21 @@ export function writePrivate(path: string, data: string | Uint8Array, opts?: Ren
   } catch (error) {
     try { rmSync(tmp, { force: true }); } catch {} // sync: remove failed private temp file beside target
     throw error;
+  }
+}
+
+/// A small file under <data>/run that only tells whoever reads it something (the loopback port, a drain), written on
+/// the caller's thread. Its callers are events (a server listening, the launcher's drain), where a throw ends the
+/// process: one not written (a full disk: ENOSPC) is given back for the caller to say, never thrown. Written beside and
+/// renamed (`writePrivate`): one a full disk cut short after it was opened left the file there empty, and what it told
+/// before was gone too.
+export function tellInRun(path: string, text: string, write: (path: string, text: string) => void = writePrivate): Error | null {
+  try {
+    mkdirSync(dirname(path), { recursive: true }); // sync: a small file an event writes as it is heard
+    write(path, text); // sync: the same
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error : new Error(String(error));
   }
 }
 
@@ -193,6 +215,7 @@ export async function writePrivateSoon(path: string, data: string | Uint8Array, 
   try {
     const file = await open(tmp, "w", 0o600);
     try {
+      // (FileHandle.writeFile goes on until all is written: a short write is never taken for the whole)
       await file.writeFile(data);
       await file.sync();
     } finally {

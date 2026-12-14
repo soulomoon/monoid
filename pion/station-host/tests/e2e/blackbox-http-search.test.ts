@@ -167,6 +167,16 @@ test("blackbox HTTP: GET /search & PUT /search/settings enforce RBAC, validation
     portB = await given("mesh B listening", () => stB.meshPort(), stB.err);
     await given("A online", () => readJson(join(a.data, "run", "presence.json"))?.online === true, stA.err);
     await given("B online", () => readJson(join(b.data, "run", "presence.json"))?.online === true, stB.err);
+    // A station learns where the other listens only from the plane's state, sent as its presence socket opens: one
+    // opened before the ports were read says none, and two stations knowing no address of each other never connect.
+    // Tell both again and wait until each keeps the other's address.
+    p2.push();
+    const sees = (st: typeof a, peer: typeof a, port: number) => {
+      const entry = readJson(join(st.data, "mesh", "cloud.json"))?.peers?.find((x: any) => x?.id === peer.id);
+      return Array.isArray(entry?.ips) && entry.ips.includes(`127.0.0.1:${port}`);
+    };
+    await given("A sees B's address", () => sees(a, b, portB), stA.err);
+    await given("B sees A's address", () => sees(b, a, portA), stB.err);
     const mcpA = await given("mcp A", () => readJson(join(a.data, "run", "mcp.json")), stA.err);
 
     const ownerA = await openAdminConn(epA, a.id, `127.0.0.1:${portA}`, signMemberJwt("w1", epA.id(), "owner", { sub: "u-1", email: "o@example.com" }));
@@ -220,10 +230,13 @@ test("blackbox HTTP: GET /search & PUT /search/settings enforce RBAC, validation
       return { status: res.status, isError: Boolean(json.result?.isError), text: String(json.result?.content?.[0]?.text ?? "") };
     };
 
-    // Call undirected MCP `search` on station A and verify peer fanout returns station B's remote-only unique body.
+    // Call undirected MCP `search` on station A and verify peer fanout returns station B's remote-only unique body
+    // (in beta's section: the answer's first line repeats the query).
     await given("cross-station undirected search fanout finds BetaExclusiveOnly99", async () => {
       const r = await mcpCall(1, "search", { query: "BetaExclusiveOnly99", kinds: ["chat", "message"] });
-      return r.status === 200 && !r.isError && r.text.includes("BetaExclusiveOnly99");
+      const at = r.text.indexOf("\n## beta\n");
+      const beta = at < 0 ? "" : r.text.slice(at + 1).split("\n## ")[0]!;
+      return r.status === 200 && !r.isError && beta.includes("BetaExclusiveOnly99");
     }, () => `A:\n${stA.err()}\nB:\n${stB.err()}`);
 
     // Verify top-level MCP `tools/call` search delivers station, kinds, limit, and query end-to-end:

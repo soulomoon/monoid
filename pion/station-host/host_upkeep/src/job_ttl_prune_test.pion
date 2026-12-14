@@ -1,0 +1,298 @@
+// Parity tests for bounded background TTL pruning of ended ordinary jobs
+// (`station_store::prune_expired_jobs_step` wired into `host_upkeep::patrol_tick`,
+// matching `station/test/job-ttl-prune.test.ts`).
+
+fn jtp_assert(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("job-ttl-prune: " + msg)
+  }
+}
+
+fn jtp_insert(
+  db : sql_db::Db,
+  id : String,
+  state : String,
+  started_at : Int64,
+  ended_at : Option[Int64],
+  port : Option[Int64],
+  watch : Int,
+  notice : Option[String],
+) -> Unit {
+  let _ = match db.run(
+    "INSERT INTO jobs (id, session_key, name, command, cwd, port, token, state, started_at, ended_at, restarts, log, watch) VALUES (?1, 's1', 'n', 'echo hi', '/tmp', ?2, ?3, ?4, ?5, ?6, 0, '/tmp/j.log', ?7)",
+    [
+      base_codec::json_str(id),
+      match port { Some(p) => sql_db::int64_to_json(p); None => base_codec::Json::Null },
+      base_codec::json_str("tok-" + id),
+      base_codec::json_str(state),
+      sql_db::int64_to_json(started_at),
+      match ended_at { Some(e) => sql_db::int64_to_json(e); None => base_codec::Json::Null },
+      base_codec::json_int(watch),
+    ],
+  ) {
+    Ok(n) => n
+    Err(e) => panic("insert job " + id + ": " + e.message)
+  }
+  match notice {
+    Some(txt) => {
+      let at = match ended_at { Some(e) => e; None => started_at }
+      let _ = match db.run(
+        "INSERT INTO job_notices (job_id, at, text) VALUES (?1, ?2, ?3)",
+        [base_codec::json_str(id), sql_db::int64_to_json(at), base_codec::json_str(txt)],
+      ) {
+        Ok(n) => n
+        Err(e) => panic("insert notice " + id + ": " + e.message)
+      }
+    }
+    None => ()
+  }
+}
+
+fn jtp_count(db : sql_db::Db, sql : String) -> Int64 {
+  match db.first(sql, []) {
+    Ok(Some(r)) => match r.get("n") {
+      Some(base_codec::Json::Num(v, _)) => v.to_int64()
+      _ => panic("expected numeric n for: " + sql)
+    }
+    Ok(None) => 0L
+    Err(e) => panic("count failed (" + sql + "): " + e.message)
+  }
+}
+
+fn jtp_cleanup(dir : String) -> Unit {
+  let _ = station_sys::unlink(dir + "/stillfail.db")
+  let _ = station_sys::unlink(dir + "/stillfail.db-wal")
+  let _ = station_sys::unlink(dir + "/stillfail.db-shm")
+  let _ = station_sys::rmdir(dir)
+}
+
+fn jtp_eqp(db : sql_db::Db, sql : String, params : Array[base_codec::Json]) -> String {
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("eqp failed (" + sql + "): " + e.message)
+  }
+  let mut out = ""
+  for i in 0..<rows.length() {
+    match rows[i].get("detail") {
+      Some(base_codec::Json::Str(d)) => {
+        if out.length() > 0 {
+          out = out + " | "
+        }
+        out = out + d
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+test "parity(job-ttl-prune): deletes >30d ordinary ended jobs in batches, preserves protected jobs, and leaves 0 orphan side rows" {
+  let day_ms = 86400000L
+  let now = 1800000000000L
+  let dir = station_sys::tmpdir() + "/host-upkeep-jtp-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  jtp_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+
+  let states = ["exited", "stopped", "failed"]
+  for i in 0..<70 {
+    let pad = if i < 10 { "00" + i.to_string() } else { "0" + i.to_string() }
+    jtp_insert(
+      db,
+      "exp-" + pad,
+      states[i % 3],
+      now - (110 - i).to_int64() * day_ms,
+      Some(now - (100 - i).to_int64() * day_ms),
+      None,
+      0,
+      Some("notice-" + i.to_string()),
+    )
+  }
+  jtp_insert(db, "keep-recent", "exited", now - 35L * day_ms, Some(now - 29L * day_ms), None, 0, Some("recent"))
+  jtp_insert(db, "keep-boundary", "stopped", now - 35L * day_ms, Some(now - station_store::JOBS_TTL_MS), None, 0, Some("boundary"))
+  jtp_insert(db, "keep-running", "running", now - 40L * day_ms, None, None, 0, Some("running"))
+  jtp_insert(db, "keep-exited-port", "exited", now - 70L * day_ms, Some(now - 60L * day_ms), Some(8080L), 0, Some("port"))
+  jtp_insert(db, "keep-watch", "exited", now - 70L * day_ms, Some(now - 60L * day_ms), None, 1, Some("watch"))
+
+  // Batch 1: capped at 64.
+  let d1 = match station_store::prune_expired_jobs_step(db, now) {
+    Ok(n) => n
+    Err(e) => panic("batch 1: " + e.message)
+  }
+  jtp_assert(d1 == station_store::JOBS_PRUNE_BATCH, "expected 64 deleted in batch 1, got " + d1.to_string())
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id LIKE 'exp-%'") == 6L, "6 expired remain")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'exp-000'") == 0L, "oldest deleted")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'exp-069'") == 1L, "newest expired kept for batch 2")
+
+  // Batch 2: drains remaining 6.
+  let d2 = match station_store::prune_expired_jobs_step(db, now) {
+    Ok(n) => n
+    Err(e) => panic("batch 2: " + e.message)
+  }
+  jtp_assert(d2 == 6, "expected 6 deleted in batch 2, got " + d2.to_string())
+
+  // Batch 3: 0 left.
+  let d3 = match station_store::prune_expired_jobs_step(db, now) {
+    Ok(n) => n
+    Err(e) => panic("batch 3: " + e.message)
+  }
+  jtp_assert(d3 == 0, "expected 0 in batch 3")
+
+  // Protected jobs remain intact.
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs") == 5L, "5 protected jobs remain")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'keep-recent'") == 1L, "keep-recent")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'keep-boundary'") == 1L, "keep-boundary")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'keep-running'") == 1L, "keep-running")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'keep-exited-port'") == 1L, "keep-exited-port")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'keep-watch'") == 1L, "keep-watch")
+
+  // 0 orphan rows in side tables.
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM job_ends WHERE id NOT IN (SELECT id FROM jobs)") == 0L, "0 job_ends orphans")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM job_workload_ended WHERE id NOT IN (SELECT id FROM jobs)") == 0L, "0 job_workload_ended orphans")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM job_workload_by_id WHERE id NOT IN (SELECT id FROM jobs)") == 0L, "0 job_workload_by_id orphans")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM job_notices WHERE job_id NOT IN (SELECT id FROM jobs)") == 0L, "0 job_notices orphans")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM job_notices") == 5L, "5 protected notices kept")
+
+  db.close()
+  jtp_cleanup(dir)
+}
+
+test "parity(job-ttl-prune): EXPLAIN QUERY PLAN proves zero SCAN jobs and zero SCAN job_notices" {
+  let dir = station_sys::tmpdir() + "/host-upkeep-jtp-eqp-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  jtp_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+
+  let select_plan = jtp_eqp(
+    db,
+    station_store::JOBS_PRUNE_SELECT_SQL,
+    [sql_db::int64_to_json(1800000000000L), base_codec::json_int(64)],
+  )
+  jtp_assert(select_plan.contains("SEARCH job_workload_ended USING PRIMARY KEY (ended_at<?)"), "select plan: " + select_plan)
+  jtp_assert(!select_plan.contains("SCAN jobs"), "no SCAN jobs in select: " + select_plan)
+  jtp_assert(!select_plan.contains("TEMP B-TREE"), "no TEMP B-TREE in select: " + select_plan)
+
+  let del_job_plan = jtp_eqp(
+    db,
+    station_store::JOBS_PRUNE_DELETE_JOB_SQL,
+    [base_codec::json_str("j1"), sql_db::int64_to_json(1800000000000L)],
+  )
+  jtp_assert(del_job_plan.contains("SEARCH jobs USING INDEX sqlite_autoindex_jobs_1 (id=?)"), "del job plan: " + del_job_plan)
+  jtp_assert(!del_job_plan.contains("SCAN jobs"), "no SCAN jobs in delete: " + del_job_plan)
+
+  let del_notices_plan = jtp_eqp(
+    db,
+    station_store::JOBS_PRUNE_DELETE_NOTICES_SQL,
+    [base_codec::json_str("j1")],
+  )
+  jtp_assert(del_notices_plan.contains("SEARCH job_notices USING INDEX job_notices_by_job (job_id=?)"), "del notices plan: " + del_notices_plan)
+  jtp_assert(!del_notices_plan.contains("SCAN job_notices"), "no SCAN job_notices in delete: " + del_notices_plan)
+
+  db.close()
+  jtp_cleanup(dir)
+}
+
+test "parity(job-ttl-prune): skips when complete=0, opens 0 write tx when empty/no expired, and resolves TTL env" {
+  let day_ms = 86400000L
+  let now = 1800000000000L
+  jtp_assert(station_store::resolve_jobs_ttl_ms(None) == station_store::JOBS_TTL_MS, "default None")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some("")) == station_store::JOBS_TTL_MS, "default empty")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some("  ")) == station_store::JOBS_TTL_MS, "default spaces")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some("-5")) == station_store::JOBS_TTL_MS, "default negative")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some("14.5")) == station_store::JOBS_TTL_MS, "default float")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some("abc")) == station_store::JOBS_TTL_MS, "default alpha")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some("999999999999999999")) == station_store::JOBS_TTL_MS, "default overflow")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some("0")) == 0L, "0 disables")
+  jtp_assert(station_store::resolve_jobs_ttl_ms(Some(" 7 ")) == 7L * day_ms, "7 days")
+
+  let dir = station_sys::tmpdir() + "/host-upkeep-jtp-noop-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  jtp_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let db_path = dir + "/stillfail.db"
+  let db = match sql_db::Db::create(db_path) {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+  let _ = db.exec("PRAGMA busy_timeout = 0;")
+
+  let locker = match sqlite_ffi::Db::open(db_path, sqlite_ffi::OPEN_READWRITE | sqlite_ffi::OPEN_NO_MUTEX, 0) {
+    Ok(d) => d
+    Err(e) => panic("open locker: " + e.message)
+  }
+
+  // 1. Empty store under external write lock -> 0 writes, 0 transactions.
+  jtp_assert(locker.exec("BEGIN IMMEDIATE;").is_ok(), "lock 1")
+  let r_empty = station_store::prune_expired_jobs_step(db, now)
+  let _ = locker.exec("ROLLBACK;")
+  jtp_assert(match r_empty { Ok(0) => true; _ => false }, "empty store must not open write tx")
+
+  // 2. Only recent (<30d) job under external write lock -> 0 writes, 0 transactions.
+  jtp_insert(db, "recent-1", "exited", now - 10L * day_ms, Some(now - 5L * day_ms), None, 0, Some("ok"))
+  jtp_assert(locker.exec("BEGIN IMMEDIATE;").is_ok(), "lock 2")
+  let r_recent = station_store::prune_expired_jobs_step(db, now)
+  let _ = locker.exec("ROLLBACK;")
+  jtp_assert(match r_recent { Ok(0) => true; _ => false }, "no expired rows must not open write tx")
+
+  // 3. Incomplete backfill (`complete = 0`) under external write lock -> skips safely.
+  jtp_insert(db, "old-1", "exited", now - 50L * day_ms, Some(now - 45L * day_ms), None, 0, Some("old"))
+  jtp_assert(db.exec("UPDATE job_workload_meta SET complete = 0 WHERE id = 1;").is_ok(), "set complete=0")
+  jtp_assert(locker.exec("BEGIN IMMEDIATE;").is_ok(), "lock 3")
+  let r_incomplete = station_store::prune_expired_jobs_step(db, now)
+  let _ = locker.exec("ROLLBACK;")
+  jtp_assert(match r_incomplete { Ok(0) => true; _ => false }, "incomplete backfill must skip without write tx")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'old-1'") == 1L, "old-1 kept while incomplete")
+
+  // Once backfill completes (`complete = 1`), expired row is pruned.
+  jtp_assert(db.exec("UPDATE job_workload_meta SET complete = 1 WHERE id = 1;").is_ok(), "set complete=1")
+  let r_done = station_store::prune_expired_jobs_step(db, now)
+  jtp_assert(match r_done { Ok(1) => true; _ => false }, "old-1 pruned once complete=1")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'old-1'") == 0L, "old-1 removed")
+
+  locker.close()
+  db.close()
+  jtp_cleanup(dir)
+}
+
+test "parity(job-ttl-prune): patrol_tick executes expired jobs pruning step" {
+  let day_ms = 86400000L
+  let now = 1800000000000L
+  let dir = station_sys::tmpdir() + "/host-upkeep-jtp-patrol-" + host_shim::pid().to_string() + "-" + host_shim::wall_ms().to_string()
+  jtp_assert(station_sys::mkdir_p(dir), "mkdir tmp")
+  let db = match sql_db::Db::create(dir + "/stillfail.db") {
+    Ok(d) => d
+    Err(e) => panic("create db: " + e.message)
+  }
+  match station_store::init_schema(db) {
+    Ok(_) => ()
+    Err(e) => panic("init_schema: " + e.message)
+  }
+
+  jtp_insert(db, "p-old", "failed", now - 45L * day_ms, Some(now - 35L * day_ms), None, 0, Some("old"))
+  jtp_insert(db, "p-new", "failed", now - 10L * day_ms, Some(now - 5L * day_ms), None, 0, Some("new"))
+
+  match prune_expired_jobs_patrol_step(db, now) {
+    Ok(n) => jtp_assert(n == 1, "expected 1 pruned, got " + n.to_string())
+    Err(e) => panic("patrol step failed: " + e)
+  }
+
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'p-old'") == 0L, "p-old pruned by patrol step")
+  jtp_assert(jtp_count(db, "SELECT COUNT(*) AS n FROM jobs WHERE id = 'p-new'") == 1L, "p-new kept by patrol step")
+
+  db.close()
+  jtp_cleanup(dir)
+}

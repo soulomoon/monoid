@@ -15,6 +15,8 @@
 // Counts, never a clock's milliseconds: deterministic on any machine. COLD_OPEN_PRINT=1 prints each page's counts at
 // both sizes; COLD_OPEN_ONLY=<page> opens that page alone.
 import assert from "node:assert/strict";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { Effect } from "effect";
 import { Core } from "../src/core.ts";
@@ -27,7 +29,7 @@ import { parseTopic, type Topic } from "../src/protocol.ts";
 import { install } from "../src/station/calls.ts";
 import { HostWire } from "../src/station/wire.ts";
 import { FakeHost } from "../src/testing.ts";
-import { work } from "../src/work.ts";
+import { maintaining, work } from "../src/work.ts";
 import { held } from "./real-size-asked.ts";
 import { DOWN, PLAIN_WORKSPACE, UP, fixture, more } from "./real-size.ts";
 import { call, subscribe } from "./helpers.ts";
@@ -44,21 +46,35 @@ let statements = 0;
 let writes = 0;
 /// The statements' text, while a page opens.
 let said: string[] | null = null;
+/// The statements read as the chat opens, with their parameters and the database they read (`COLD_OPEN_TRACE=<dir>`):
+/// what the statement kernel's benchmarks replay on a real file (client/shell `sql_bench_open_trace`,
+/// scripts/sql-meter-bench.ts).
+let traced: [NodeSql, string, J][] | null = null;
 {
+  // (a step of what a database keeps up after its first views (db/maintenance.ts) is none of what a page reads: it
+  // grows with what the database holds by design, a bounded step at a time, counted apart)
+  // (nor a page of what `cache.usage` reads a step at a time (kept-cache.ts `CacheUsageRead`): their number grows with
+  // the rows it counts by design, each one statement of at most `CACHE_ROWS_STEP` rows in a turn of its own,
+  // cache-usage-steps.test.ts)
   const proto = NodeSql.prototype as J;
   const all = proto.all, run = proto.run, exec = proto.exec;
+  const paged = /^SELECT [^;]* FROM (log_bytes|thread_member|file_kept) (WHERE \([^)]*\) > \([?, ]*\) )?ORDER BY [^;]* LIMIT \?$/;
   proto.all = function (...a: J[]) {
+    if (maintaining.now || paged.test(String(a[0]))) return all.apply(this, a);
     statements++;
     said?.push(String(a[0]));
+    traced?.push([this, String(a[0]), a[1] ?? []]);
     return all.apply(this, a);
   };
   proto.run = function (...a: J[]) {
+    if (maintaining.now) return run.apply(this, a);
     statements++;
     writes++;
     said?.push(String(a[0]));
     return run.apply(this, a);
   };
   proto.exec = function (...a: J[]) {
+    if (maintaining.now) return exec.apply(this, a);
     statements++;
     writes++;
     said?.push(String(a[0]));
@@ -297,6 +313,13 @@ async function openChat(host: FakeHost): Promise<ChatOpened> {
     }
     const from = { statements, writes, afresh: readAfresh.chars };
     said = [];
+    // (the first chat opened, its replies read ahead; each database as it stands before it opens, a file of its own)
+    const trace = process.env.COLD_OPEN_TRACE && !existsSync(join(process.env.COLD_OPEN_TRACE, "open.json")) ? process.env.COLD_OPEN_TRACE : "";
+    if (trace) {
+      mkdirSync(trace, { recursive: true });
+      for (const [name, sql] of host.sqls) sql.db.exec(`VACUUM INTO '${join(trace, `${name}.db`).replace(/'/g, "''")}'`);
+      traced = [];
+    }
     call(core, ui, 1, "chat.window", { station: CHAT_ST, thread: 7, rows: 30 });
     const topics: Topic[] = [
       { topic: "chat", station: CHAT_ST, thread: 7, session: null },
@@ -313,6 +336,12 @@ async function openChat(host: FakeHost): Promise<ChatOpened> {
       if (topics.every((_, i) => answered.has(2 + i))) at = { statements: statements - from.statements, writes: writes - from.writes, said: [...said], afresh: readAfresh.chars - from.afresh };
     }
     said = null;
+    if (trace && traced) {
+      const names = new Map([...host.sqls].map(([name, sql]) => [sql, name]));
+      const read = traced.map(([sql, text, params]) => ({ db: names.get(sql) ?? "", sql: text, params }));
+      writeFileSync(join(trace, "open.json"), JSON.stringify(read.filter((r) => r.db !== "")));
+      traced = null;
+    }
     const done = at ?? { statements: statements - from.statements, writes: writes - from.writes, said: [], afresh: readAfresh.chars - from.afresh };
     // (what was read written after the page's values)
     await host.time.pass(1000, 100);

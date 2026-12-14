@@ -66,6 +66,8 @@ type Candidate = {
   lastLine: string;
   by: J;
   alone: boolean;
+  /// Its agents opened chats of their own (its JSON's `opened`): deleting it asks first what becomes of them.
+  opened: boolean;
   found: string | undefined;
 };
 
@@ -171,7 +173,7 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
   const stationOf = new Map([...online, ...kept].map((s) => [s.address, s]));
   const readIdx = new Map(read.map((a, i) => [a, i]));
   const text = (x: J) => (typeof x === "string" ? x : "");
-  const put = (station: string, id: string, at: number, session: string, thread: J, title: string, lastLine: string, by: J, alone: boolean, ord: number) => {
+  const put = (station: string, id: string, at: number, session: string, thread: J, title: string, lastLine: string, by: J, alone: boolean, ord: number, opened = false) => {
     const hits = hitsOf.get(station);
     const found = hits === undefined ? undefined : hits.get(id) ?? (thread == null ? undefined : hits.get(thread));
     if (needle && !has(title) && !has(lastLine) && found === undefined) return;
@@ -186,6 +188,7 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
       lastLine,
       by,
       alone,
+      opened,
       found,
     });
   };
@@ -201,8 +204,8 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
         const p = { station, threads, sessions, project: filter.project, tag: filter.tag, limit: each };
         const rows = filter.tag !== undefined ? data.chatCounted(CHAT_READS.stationArchivedTag, p) : data.chatCounted(CHAT_READS.stationArchivedProject, p);
         for (const f of rows) {
-          const [st, , id, at, session, thread, title, lastLine, by, alone, ord] = f;
-          put(String(st), String(id), Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord));
+          const [st, , id, at, session, thread, title, lastLine, by, alone, ord, opened] = f;
+          put(String(st), String(id), Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord), opened === 1);
         }
         const counted = filter.tag !== undefined ? data.chatCounted(CHAT_READS.stationArchivedTagCount, p) : data.chatCounted(CHAT_READS.stationArchivedProjectCount, p);
         for (const r of counted) total += Number(r[0]);
@@ -218,11 +221,11 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
             ? data.chatCounted(CHAT_READS.stationArchivedTag, { station, threads, sessions, project: filter.project, tag: filter.tag, p1, p2, p3, limit: -1 })
             : data.chatCounted(CHAT_READS.stationArchivedProject, { station, threads, sessions, project: filter.project, p1, p2, p3, limit: -1 });
         for (const f of rows) {
-          const [st, , id, at, session, thread, title, lastLine, by, alone, ord] = f;
+          const [st, , id, at, session, thread, title, lastLine, by, alone, ord, opened] = f;
           const sid = String(id);
           seenIds.add(sid);
           if (typeof thread === "number") seenThreads.add(thread);
-          put(String(st), sid, Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord));
+          put(String(st), sid, Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord), opened === 1);
         }
         // Remote `stationSearch` message hits may match an older message absent from `title`/`last.text`: fetch any
         // not already returned above by primary key `(station, archived, id)` or `chat_thread`, constrained by the
@@ -254,13 +257,13 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
           if (missIds.length > 0) {
             missIds.sort();
             for (const f of data.chatCounted(CHAT_READS.stationArchivedByIds, { station, ids: missIds, threads, sessions })) {
-              const [st, , id, at, session, thread, title, lastLine, by, alone, ord, projCol, tagsCol] = f;
+              const [st, , id, at, session, thread, title, lastLine, by, alone, ord, projCol, tagsCol, opened] = f;
               if (!matchesMissFilter(projCol, tagsCol)) continue;
               const sid = String(id);
               if (seenIds.has(sid)) continue;
               seenIds.add(sid);
               if (typeof thread === "number") seenThreads.add(thread);
-              put(String(st), sid, Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord));
+              put(String(st), sid, Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord), opened === 1);
             }
           }
           if (missThreads.length > 0) {
@@ -268,12 +271,12 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
             if (remThreads.length > 0) {
               remThreads.sort((a, b) => a - b);
               for (const f of data.chatCounted(CHAT_READS.stationArchivedByThreads, { station, threadIds: remThreads, threads, sessions })) {
-                const [st, , id, at, session, thread, title, lastLine, by, alone, ord, projCol, tagsCol] = f;
+                const [st, , id, at, session, thread, title, lastLine, by, alone, ord, projCol, tagsCol, opened] = f;
                 if (!matchesMissFilter(projCol, tagsCol)) continue;
                 const sid = String(id);
                 if (seenIds.has(sid)) continue;
                 seenIds.add(sid);
-                put(String(st), sid, Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord));
+                put(String(st), sid, Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord), opened === 1);
               }
             }
           }
@@ -282,8 +285,8 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
     } else {
       const p = { stations: read, threads, sessions, limit: limit <= 0 ? -1 : limit };
       for (const f of data.chatCounted(CHAT_READS.archived, p)) {
-        const [station, , id, at, session, thread, title, lastLine, by, alone, ord] = f;
-        put(String(station), String(id), Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord));
+        const [station, , id, at, session, thread, title, lastLine, by, alone, ord, opened] = f;
+        put(String(station), String(id), Number(at), text(session), thread, text(title), text(lastLine), by, alone === 1, Number(ord), opened === 1);
       }
       // (each station's counted and kept by itself: a chat archived on one counts no other again)
       for (const station of read) {
@@ -297,7 +300,7 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
         const mark = chat.archived;
         const atRaw = get(mark, "at") ?? get(chat, "lastActiveAt");
         const before = sorted.length;
-        put(f.station, text(get(chat, "id")), typeof atRaw === "number" ? atRaw : 0, text(get(chat, "session")), get(chat, "thread"), text(get(chat, "title")), text(get(get(chat, "last"), "text")), get(mark, "by"), get(mark, "alone") === true, typeof f.cols[0] === "number" ? f.cols[0] : 0);
+        put(f.station, text(get(chat, "id")), typeof atRaw === "number" ? atRaw : 0, text(get(chat, "session")), get(chat, "thread"), text(get(chat, "title")), text(get(get(chat, "last"), "text")), get(mark, "by"), get(mark, "alone") === true, typeof f.cols[0] === "number" ? f.cols[0] : 0, Array.isArray(get(chat, "opened")) && get(chat, "opened").length > 0);
         if (!needle && sorted.length > before) total++;
       }
     }
@@ -323,6 +326,7 @@ export function archive(views: Views, local: Local, scope: string, host: Host, q
       clock: format.clock(c.at, host.utcOffsetMin(c.at)),
       how: c.by === "auto" ? t("core-views.archive.auto") : t("core-views.archive.manual"),
       deletable: !c.alone,
+      ...(c.opened ? { hasOpened: true } : {}),
       place: named ? s.name : null,
       ...(named && s.emoji ? { stationEmoji: s.emoji } : {}),
       ...(named && s.icon ? { stationIcon: s.icon } : {}),

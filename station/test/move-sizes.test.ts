@@ -8,11 +8,14 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { type Sized, gatherSoon, sizesSoon } from "../src/replica/carry.ts";
 import { FLOOR_MIN } from "../src/replica/handover.ts";
 import { HEADROOM } from "../src/replica/retire.ts";
 import { moved } from "../src/replica/restore.ts";
 import { SIZES_BATCH, Sizes } from "../src/move/sizes.ts";
+import { Hub } from "../src/sessions/hub.ts";
+import { LAST_JOBS_OF } from "../src/store/rows.ts";
 import { say } from "../src/sessions/lifecycle.ts";
 import { roomWords } from "../src/tools/move.ts";
 import { WS, A, B, world, endTurn, stillfailChat } from "./move-world.ts";
@@ -255,4 +258,43 @@ test("a station that says nothing of its disk or its rooms (one from before) is 
   await s.w.quiet();
   // (refused chat by chat instead, by what it lacks there)
   assert.match((out.failures ?? []).map((f) => f.error).join(" "), /kept free there|要留出的/);
+
+  // LAST_JOBS_OF uses correlated scalar subquery on covering index jobs_by_session and handles edge cases.
+  const qdb = new DatabaseSync(":memory:");
+  qdb.exec("CREATE TABLE jobs (id TEXT PRIMARY KEY, session_key TEXT NOT NULL, state TEXT NOT NULL, ended_at INTEGER); CREATE INDEX jobs_by_session ON jobs(session_key);");
+  const plan = qdb.prepare(`EXPLAIN QUERY PLAN ${LAST_JOBS_OF}`).all(JSON.stringify(["s1"])) as { detail: string }[];
+  const details = plan.map((r) => r.detail).join("\n");
+  assert.match(details, /CORRELATED SCALAR SUBQUERY/);
+  assert.match(details, /COVERING INDEX jobs_by_session/);
+  const ins = qdb.prepare("INSERT INTO jobs (id, session_key, state, ended_at) VALUES (?, ?, ?, ?)");
+  ins.run("j1", "s1", "exited", 200);
+  ins.run("j2", "s1", "running", null);
+  ins.run("j3", "s2", "exited", 150);
+  ins.run("j4", "s2", "failed", 500);
+  const query = qdb.prepare(LAST_JOBS_OF);
+  assert.deepEqual(query.all(JSON.stringify([])), []);
+  const rows = query.all(JSON.stringify(["", "s1", "s1", "s2", "s3", "s2"])) as { k: string; r: number; e: number | null; state: string }[];
+  const marks = new Map(rows.map((x) => [x.k, `${x.r}/${x.e ?? x.state}`]));
+  assert.equal(marks.size, 2);
+  assert.equal(marks.get("s1"), "2/running");
+  assert.equal(marks.get("s2"), "4/500");
+  assert.equal(marks.has("s3"), false);
+  assert.equal(marks.has(""), false);
+  qdb.close();
+
+  // Hub.running / runningOn / anyRunning count without array allocation and short-circuit on first running actor.
+  let probes = 0;
+  const actors = new Map<string, { runtime: string; processState(): string }>([
+    ["a1", { runtime: "claude", processState() { probes++; return "idle"; } }],
+    ["a2", { runtime: "codex", processState() { probes++; return "running"; } }],
+    ["a3", { runtime: "claude", processState() { probes++; return "running"; } }],
+    ["a4", { runtime: "codex", processState() { probes++; return "idle"; } }],
+  ]);
+  const fakeHub = Object.assign(Object.create(Hub.prototype), { actors });
+  assert.equal(Hub.prototype.anyRunning.call(fakeHub), true);
+  assert.equal(probes, 2);
+  assert.equal(Hub.prototype.running.call(fakeHub), 2);
+  assert.equal(Hub.prototype.runningOn.call(fakeHub, "claude"), 1);
+  assert.equal(Hub.prototype.runningOn.call(fakeHub, "codex"), 1);
+  assert.equal(Hub.prototype.runningOn.call(fakeHub, "agy"), 0);
 });

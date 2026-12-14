@@ -14,14 +14,63 @@ import { ControlPlane, Parts, Paths, Peers, Previous, Readers, StationConfig, St
 import { commaConnects, makeComma } from "./index.ts";
 import { CmftConnectRuntime } from "./cmft.ts";
 import { type CommaChats, CommaSurface, OwnerActivity, workspaceMetaOf } from "./surface.ts";
-import { CHANGED, READ, READ_FILE, SAY, TASK, TASK_BACK, type WorkspaceReads, answerText, peerChangeNotifier, peerRead, workspaceRead } from "./peer.ts";
+import { CHANGED, type ChangedKeys, READ, READ_FILE, SAY, TASK, TASK_BACK, type WorkspaceReads, answerText, peerChangeNotifier, peerRead, workspaceRead } from "./peer.ts";
 import { RelayedTasks } from "./relayed.ts";
 import { candidates as modelsRun } from "../sessions/model-choice.ts";
 import { routerReadFile, routerReads, routerSaysAfter } from "./chats.ts";
-import { CommaStats, RevIndex, chatOf, connectScope, validRequesterEmail } from "./stats.ts";
+import { type Changes, CommaStats, type MovedSaid, RevIndex, chatOf, connectScope, validRequesterEmail } from "./stats.ts";
 import { workspaceIndex } from "./workspace-index.ts";
+import type { StoreChange } from "../store/rows.ts";
 
 type Json = any;
+
+/// What a change of the store moved of this station's chats, as a Task index's chats-only build reads it by key
+/// (stats.ts `MovedSaid`): a chat (its messages, title, archiving, cards, who read it), a session (its turns, its
+/// model; every chat it is in), a chat gone or handed away; undefined: not known which (every chat), as for a session
+/// gone, whose chats it was in are gone with it. Null: no chat moved.
+export function movedOf(change: StoreChange): MovedSaid | undefined | null {
+  switch (change.type) {
+    case "session": return { sessions: [change.key] };
+    case "thread": case "threadRemoved": return { threads: [change.id] };
+    case "read": return { threads: [change.thread] };
+    case "moved": return change.thread === null ? undefined : { threads: [change.thread], sessions: [change.key] };
+    case "sessionRemoved": return undefined;
+    default: return null;
+  }
+}
+
+/// Where a station's chats and sessions are, as the store says it: a session's workspace (undefined: no such session),
+/// the sessions of a chat.
+export type WhereIs = { sessionWs: (key: string) => string | undefined; chatSessions: (thread: number) => string[] };
+
+/// Of what moved, the chats and sessions of workspace `ws` alone (a chat by any of its sessions); one gone (no such
+/// session, a chat with none) is of every workspace, as it was of one.
+export function movedIn(ws: string, threads: readonly number[], sessions: readonly string[], where: WhereIs): { threads: number[]; sessions: string[] } {
+  const ofWs = (key: string) => { const at = where.sessionWs(key); return at === undefined || at === ws; };
+  return {
+    threads: threads.filter((t) => { const members = where.chatSessions(t); return members.length === 0 || members.some(ofWs); }),
+    sessions: sessions.filter(ofWs),
+  };
+}
+
+/// The `comma.changed` told `ws`'s stations: what moved of that workspace (any chat when not known by key), this
+/// station's reads (`active`) and whether its spending changed (`usage`); null when it says nothing for them: none of
+/// what moved is theirs, nothing spent and there is no read to tell. Spending is said beside keys (empty when none of
+/// its chats moved), so a station from before `usage` takes it as nothing moved and reads nothing.
+export function changedFor(ws: string, keys: ChangedKeys, active: Json | null, where: WhereIs, usage = false): Json | null {
+  const moved = keys === null ? null : movedIn(ws, keys.threads, keys.sessions, where);
+  if (!usage && moved !== null && moved.threads.length + moved.sessions.length === 0 && active === null) return null;
+  return { method: CHANGED, workspace: ws, ...(active === null ? {} : { active }), ...(moved === null ? {} : moved), ...(usage ? { usage: true } : {}) };
+}
+
+/// What another station's `comma.changed` says moved of it, as its Task index build reads it: those chats and
+/// sessions alone when it says them (a station from before keys says none: all of its chats), and its spending when
+/// it says `usage` (a station from before says nothing of it: read with the hourly build).
+export function changedSaid(peer: string, request: Json): MovedSaid {
+  const threads = Array.isArray(request?.threads) ? request.threads.filter((t: unknown) => typeof t === "number") : undefined;
+  const sessions = Array.isArray(request?.sessions) ? request.sessions.filter((k: unknown) => typeof k === "string") : undefined;
+  return { station: peer, ...(threads === undefined ? {} : { threads }), ...(sessions === undefined ? {} : { sessions }), ...(request?.usage === true ? { usage: true } : {}) };
+}
 
 /// The workspace an `outflowChats` read is of (outflow.ts `Of`, its `ws`): null for the home one.
 const wsOfArgs = (args: Json): string | null => {
@@ -73,10 +122,26 @@ export const CommaLive = Layer.effectDiscard(
     // What moves the statistics or the Task index: the agents' spending (debounced 60s), a chat's messages (the
     // Router's too: its first in a chat makes the row `router`) and its turns, and where someone read a chat to (a done
     // chat its creator has not read is one the Task index says waits for them).
-    const usage = (changed: (fast?: boolean) => void) =>
+    const usage: Changes = (changed) =>
       store.subscribe((change) => {
-        if (change.type === "usage") changed(false);
-        else if (change.type === "session" || change.type === "thread" || change.type === "read") changed(true);
+        if (change.type === "usage") { changed(false); return; }
+        const moved = movedOf(change);
+        if (moved !== null) changed(true, moved);
+      });
+    const where: WhereIs = {
+      sessionWs: (key) => { const row = store.getSession(key); return row === null ? undefined : agents.hub.wsOf(row) ?? ""; },
+      chatSessions: (thread) => store.threadSessions(thread).map((m) => m.session),
+    };
+    // What moves workspace `ws`'s index: as `usage` says, a chat only when it is of `ws` (another workspace's moves
+    // nothing of it, so its index reads nothing).
+    const usageIn = (ws: string): Changes => (changed) =>
+      store.subscribe((change) => {
+        if (change.type === "usage") { changed(false); return; }
+        const moved = movedOf(change);
+        if (moved === null) return;
+        if (moved === undefined) { changed(true); return; }
+        const mine = movedIn(ws, moved.threads ?? [], moved.sessions ?? [], where);
+        if (mine.threads.length + mine.sessions.length > 0) changed(true, mine);
       });
     yield* Effect.promise(() => CommaStats.makeDirs(data));
     // Keep the old database for Router deduplication across a downgrade. Its unscoped indexes are not sent.
@@ -158,12 +223,12 @@ export const CommaLive = Layer.effectDiscard(
       }
       return emails.size > 0 ? emails : null;
     };
-    // Another station telling that one of its chats moved, so any Comma connect here rebuilds its Task index within a
-    // second and refreshes cross-station owner activity.
+    // Another station telling that one of its chats moved or its spending changed, so any Comma connect here reads
+    // those of it within a second, and refreshes cross-station owner activity.
     bus.on(CHANGED, async (peer: string, request: Json, workspace?: string) => {
       if (typeof workspace !== "string" || !within(workspace)) throw new Error("not this workspace");
       member(cloud, peer, workspace);
-      scopes.get(workspace)?.stats.nudge();
+      scopes.get(workspace)?.stats.nudge(changedSaid(peer, request));
       if (activity.mergePeer(request?.active, store.now())) {
         notifyActiveListeners();
       }
@@ -176,18 +241,17 @@ export const CommaLive = Layer.effectDiscard(
             [cloud.home(), ...cloud.fullMemberships().map((m) => m.workspace).sort()]
               .filter((ws): ws is string => typeof ws === "string" && ws !== "" && within(ws)),
           others: (ws) => readsFor(ws).others(),
-          message: (ws) => {
-            const active = activity.localPayload(workspaceViewers(ws));
-            return active === null ? { method: CHANGED, workspace: ws } : { method: CHANGED, workspace: ws, active };
-          },
+          message: (ws, keys, spent) => changedFor(ws, keys, activity.localPayload(workspaceViewers(ws)), where, spent),
           send: (peer, message) => bus.ask(peer, message),
         });
         const stopStore = store.subscribe((change) => {
           if (change.type === "read" && activity.recordLocal(change.viewer, store.now())) {
             notifyActiveListeners();
           }
-          if (change.type !== "session" && change.type !== "thread" && change.type !== "read") return;
-          notifier.nudge();
+          // (this station's spending, told the workspace's other stations a minute after: they read it alone)
+          if (change.type === "usage") notifier.usage();
+          const moved = movedOf(change);
+          if (moved !== null) notifier.nudge(moved);
         });
         return () => {
           stopStore();
@@ -200,7 +264,7 @@ export const CommaLive = Layer.effectDiscard(
       const had = scopes.get(workspace);
       if (had !== undefined) return had;
       const reads = readsFor(workspace);
-      const index = workspaceIndex(data, workspace, () => within(workspace), () => scopeVersion, workspaceRead(reads), usage);
+      const index = workspaceIndex(data, workspace, () => within(workspace), () => scopeVersion, workspaceRead(reads), usageIn(workspace));
       const chats: CommaChats = {
         read: (ref, after, limit) => routerReads(index.stats, reads, ref, after, limit),
         readFile: async (ref, seq, file, offset) => {
@@ -257,7 +321,7 @@ export const CommaLive = Layer.effectDiscard(
         rt.start();
         agents.hub.setExtraInstructions((key) => rt.extraInstructions(key));
         agents.hub.setHostIsolated((key) => rt.hostIsolated(key));
-        agents.mcp.setSessionTools((session) => rt.resolveSessionToolsFor(session));
+        agents.mcp.setSessionTools((session) => rt.resolveSessionToolsFor(session), (session) => rt.withheldFor(session));
         return rt;
       }),
       (rt) =>

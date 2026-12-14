@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { Drive, DriveError } from "../src/drive/drive.ts";
+import { Drive, DriveError, MOST_ROOTS } from "../src/drive/drive.ts";
 import { routes } from "../src/api/routes/drive.ts";
 import { ConfigFile } from "../src/ops/config.ts";
 import type { Request } from "../src/api/request.ts";
@@ -132,6 +132,8 @@ test("mkdir, rename, remove: within the root, nothing replaced, the root itself 
   assert.equal(existsSync(join(root, "Season 2", "notes.md")), true);
   assert.equal(await code(drive.rename(root, "Season 2/notes.md", "Season 1/E2.mp4")), "exists");
   assert.equal(await code(drive.rename(root, "Season 2", "Season 2/extras/in")), "invalid_request");
+  assert.deepEqual(await drive.rename(root, "Season 2", "Season 2/extras/in").catch((e: DriveError) => e.errorCode), { key: "station.refused.drive.intoItself" });
+  assert.equal(await drive.rename(root, "Season 2", "Season 1/E2.mp4").catch((e: DriveError) => e.errorCode), undefined, "a name taken is `exists`, not intoItself");
   assert.equal(await code(drive.rename(root, "Season 2", "../away")), "path_escape");
   await drive.remove(root, "Season 2");
   assert.equal(existsSync(join(root, "Season 2")), false);
@@ -237,6 +239,19 @@ test("routes: folders pinned by any member who may write, kept in config.json; r
   assert.equal((await ask(table, request("PUT", "/drive/roots", {}, { roots: [data] }, "admin"))).json.code, "protected");
   assert.equal((await ask(table, request("PUT", "/drive/roots", {}, { roots: [join(base, "none")] }, "admin"))).json.code, "not_found");
   assert.equal((await ask(table, request("PUT", "/drive/roots", {}, { roots: ["relative"] }, "admin"))).json.code, "invalid_request");
+  // The words are the station's own as before; the code of what was refused comes right after them, then `code`.
+  const relative = await ask(table, request("PUT", "/drive/roots", {}, { roots: ["relative"] }, "admin"));
+  assert.equal(relative.status, 400);
+  assert.deepEqual(Object.keys(relative.json), ["error", "errorCode", "code"]);
+  assert.deepEqual(relative.json.errorCode, { key: "station.refused.drive.rootNotAbsolute", args: { path: "relative" } });
+  const many = await ask(table, request("PUT", "/drive/roots", {}, { roots: Array.from({ length: MOST_ROOTS + 1 }, (_, i) => join(base, `r${i}`)) }, "admin"));
+  assert.equal(many.status, 400);
+  assert.deepEqual(many.json.errorCode, { key: "station.refused.drive.tooManyRoots", args: { limit: MOST_ROOTS } });
+  assert.deepEqual(Object.keys(many.json), ["error", "errorCode", "code"]);
+  const odd = await ask(table, request("PUT", "/drive/roots", {}, { roots: [1] }, "admin"));
+  assert.deepEqual([odd.status, odd.json.code, "errorCode" in odd.json], [400, "invalid_request", false], "a list that is not paths says no code");
+  const none = await ask(table, request("PUT", "/drive/roots", {}, { roots: [join(base, "none")] }, "admin"));
+  assert.equal("errorCode" in none.json, false);
   const set = await ask(table, request("PUT", "/drive/roots", {}, { roots: [root, root] }, "owner"));
   assert.equal(set.status, 200);
   assert.deepEqual(set.json.roots, [{ path: root, name: "root", state: "ok" }]);
@@ -309,7 +324,7 @@ test("stage: a file copied among the uploads for a message to send; not a folder
   assert.equal((await ask(table, request("POST", "/drive/stage", {}, { root, path: "notes.md" }, "viewer"))).status, 403);
   assert.equal((await ask(table, request("POST", "/drive/stage", {}, { root: base, path: "outside.txt" }))).json.name, "outside.txt");
   // Staged media files carry dimensions (and video duration/frames) so messages never jump from 240x160 on send.
-  const { film, jpeg } = await import("../../client/core-ts/test/media-bytes.ts");
+  const { film, jpeg } = await import("./media-bytes.ts");
   const mp4 = film(720, 1652, { at: "end", ms: 11_500, frames: 345 });
   const jpg = jpeg(1140, 2616);
   writeFileSync(join(root, "clip.mp4"), mp4);

@@ -4,7 +4,7 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { DEVICE_ID } from "../../../client/core-ts/src/rig-form.ts";
+import { DEVICE_ID } from "../../../shared/rig-form.ts";
 import type { StationKey } from "../cloud/key.ts";
 import { platform } from "../platform/index.ts";
 

@@ -1,6 +1,7 @@
 import "base_codec"
 import "host_runtime"
 import "station_common"
+import "host_upkeep"
 import "station_sys"
 
 struct ChromeProcess {
@@ -20,6 +21,7 @@ struct ChromeHost {
   mut process : Option[ChromeProcess]
   contexts : Map[String,String]
   login_tabs : Map[String,ChromeLoginTab]
+  mut pool_browser : Option[PoolBrowserHandle]
   mut site_auth : Option[ChromeSiteAuthenticator]
   mut site_passkeys : Mutex[Map[String,Mutex[Map[String,String]]]]
   mut target_watch : Option[ChromeTargetWatch]
@@ -32,7 +34,7 @@ struct ChromeHost {
 }
 
 fn ChromeHost::new(data : String, users : UserBrowserScreens, stopping : host_runtime::CancelToken) -> ChromeHost {
-  ChromeHost::{data,process:None,contexts:Map::new(),login_tabs:Map::new(),site_auth:None,site_passkeys:Mutex::new(Map::new()),target_watch:None,known_targets:Map::new(),popup_seq:0,last_use_kept:0L,user_idle:Map::new(),users,stopping}
+  ChromeHost::{data,process:None,contexts:Map::new(),login_tabs:Map::new(),pool_browser:None,site_auth:None,site_passkeys:Mutex::new(Map::new()),target_watch:None,known_targets:Map::new(),popup_seq:0,last_use_kept:0L,user_idle:Map::new(),users,stopping}
 }
 
 fn ChromeHost::running(self : ChromeHost) -> Option[ChromeProcess] {
@@ -48,6 +50,8 @@ fn ChromeHost::stop(self : ChromeHost) -> Unit {
 }
 
 fn ChromeHost::release_process(self : ChromeHost, handover : Bool) -> Unit {
+  if let Some(browser) = self.pool_browser { browser.end("cancelled") }
+  self.pool_browser = None
   if let Some(process) = self.process {
     host_runtime::cancel(process.stop)
     match process.child {
@@ -204,33 +208,67 @@ fn ChromeHost::ensure(self : ChromeHost, w : World, _s : Scope) -> Result[Chrome
   let before = station_sys::read_file_under_nofollow_capped(self.data,active_file,4096L).unwrap_or(Bytes::new(0)).to_string()
   let profile = chrome_profile_path(self.data,station_sys::os_name())
   let args = chrome_arguments(profile,headless)
-  let stop = host_runtime::CancelToken::new()
   if host_runtime::cancelled(stopping) { return Err("connects actor stopped") }
-  let child = station_sys::proc_spawn(0L,station_sys::SpawnOptions::{program:binary,args,cwd:self.data,env:None,
-    new_pgid:true,strip_malloc_space_efficient:false,pipe_stdin:false,pipe_stdout:false,pipe_stderr:false})?
-  let pid = child.pid
-  let started = station_sys::proc_start_time_ms(pid).unwrap_or(0L)
-  let until = clock_monotonic_us()+10000000L
+  let plain = station_sys::SpawnOptions::{program:binary,args,cwd:self.data,env:None,
+    new_pgid:true,strip_malloc_space_efficient:false,pipe_stdin:false,pipe_stdout:false,pipe_stderr:false}
+  // (in the agents' cgroup scope where there is one, its marker in the browser's directory: host_upkeep
+  // agent_scope.pion; started again as before, once, where its scope's shell never ran)
+  let tries : Array[(station_sys::SpawnOptions,String)] = []
+  match host_upkeep::agent_scoped_sys(w,self.data,self.data+"/browser","chrome",plain) { Some(sc) => tries.push(sc); None => () }
+  tries.push((plain,""))
   let mut failure = "Chrome did not publish a usable DevTools port in time"
-  while host_proc_is_live(pid) == 1 && clock_monotonic_us() < until && !host_runtime::cancelled(stopping) {
-    if let Ok(raw) = station_sys::read_file_under_nofollow_capped(self.data,active_file,4096L) {
-      if raw.to_string() != before && (chrome_port_file(raw.to_string()) is Some((port,path))) {
-        let host = "127.0.0.1:"+port.to_string()
-        let p = ChromeProcess::{ws:"ws://"+host+path,http:"http://"+host,binary,headless,stop,pid,started,profile,child:Some(child)}
-        let now = hc_wall_ms()
-        match p.remember(w,self.data,port,now) {
-          Ok(_) => { self.process = Some(p); self.last_use_kept = now; return Ok(p) }
-          Err(e) => { failure = e; break }
-        }
+  // (one deadline on the monotonic clock from the first spawn, kept by a start again as before: none spawned past it)
+  let mut until = -1L
+  for attempt in tries {
+    let (opts,marker) = attempt
+    let fell_back = fn(why : String) -> Bool {
+      if marker == "" || !host_upkeep::agent_scope_marker_missing(marker) || host_runtime::cancelled(stopping) { return false }
+      host_upkeep::agent_scope_fell_back(w,"chrome",why)
+      true
+    }
+    let stop = host_runtime::CancelToken::new()
+    if until >= 0L && clock_monotonic_us() >= until { return Err(failure) }
+    let child = match station_sys::proc_spawn(0L,opts) {
+      Ok(c) => c
+      Err(e) => {
+        let again = fell_back(e)
+        if marker != "" { host_upkeep::agent_scope_marker_drop(marker) }
+        if again { continue }
+        return Err(e)
       }
     }
-    // timer: Chrome publishes the external DevTools endpoint after startup.
-    let _ = sleep_ms(w,25)
+    let pid = child.pid
+    let started = station_sys::proc_start_time_ms(pid).unwrap_or(0L)
+    if until < 0L { until = clock_monotonic_us()+10000000L }
+    while host_proc_is_live(pid) == 1 && clock_monotonic_us() < until && !host_runtime::cancelled(stopping) {
+      if let Ok(raw) = station_sys::read_file_under_nofollow_capped(self.data,active_file,4096L) {
+        if raw.to_string() != before && (chrome_port_file(raw.to_string()) is Some((port,path))) {
+          let host = "127.0.0.1:"+port.to_string()
+          let p = ChromeProcess::{ws:"ws://"+host+path,http:"http://"+host,binary,headless,stop,pid,started,profile,child:Some(child)}
+          let now = hc_wall_ms()
+          match p.remember(w,self.data,port,now) {
+            Ok(_) => {
+              if marker != "" { host_upkeep::agent_scope_marker_drop(marker) }
+              self.process = Some(p); self.last_use_kept = now; return Ok(p)
+            }
+            Err(e) => { failure = e; break }
+          }
+        }
+      }
+      // timer: Chrome publishes the external DevTools endpoint after startup.
+      let _ = sleep_ms(w,25)
+    }
+    let ended = host_proc_is_live(pid) != 1
+    if ended { failure = "Chrome exited before publishing DevToolsActivePort" }
+    let _ = child.kill(9,true)
+    let _ = child.close()
+    host_runtime::cancel(stop)
+    // (not once its time is up)
+    let again = ended && clock_monotonic_us() < until && fell_back(failure)
+    if marker != "" { host_upkeep::agent_scope_marker_drop(marker) }
+    if again { continue }
+    if host_runtime::cancelled(stopping) { return Err("connects actor stopped") }
+    return Err(failure)
   }
-  if host_proc_is_live(pid) != 1 { failure = "Chrome exited before publishing DevToolsActivePort" }
-  let _ = child.kill(9,true)
-  let _ = child.close()
-  host_runtime::cancel(stop)
-  if host_runtime::cancelled(stopping) { return Err("connects actor stopped") }
   Err(failure)
 }

@@ -291,10 +291,123 @@ int32_t up_rename(const char *src, const char *dst) {
     free(ws); free(wd);
     return -1;
   }
-  BOOL ok = MoveFileExW(ws, wd, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  DWORD attr = GetFileAttributesW(ws);
+  // MoveFileExW rejects MOVEFILE_REPLACE_EXISTING on directories, but supports MOVEFILE_WRITE_THROUGH.
+  DWORD flags = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+                    ? MOVEFILE_WRITE_THROUGH
+                    : (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  BOOL ok = MoveFileExW(ws, wd, flags);
   free(ws);
   free(wd);
   return ok ? 0 : -1;
+}
+
+int32_t up_rename_retry(const char *src, const char *dst, int64_t timeout_ms) {
+  wchar_t *ws = utf8_to_wide(src);
+  wchar_t *wd = utf8_to_wide(dst);
+  if (!ws || !wd) {
+    free(ws); free(wd);
+    return -1;
+  }
+  DWORD attr = GetFileAttributesW(ws);
+  // MoveFileExW rejects MOVEFILE_REPLACE_EXISTING on directories, but supports MOVEFILE_WRITE_THROUGH.
+  DWORD flags = (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+                    ? MOVEFILE_WRITE_THROUGH
+                    : (MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  int64_t deadline = up_mono_ms() + (timeout_ms > 0 ? timeout_ms : 0);
+  int64_t delay = 25;
+  BOOL ok = FALSE;
+  for (;;) {
+    ok = MoveFileExW(ws, wd, flags);
+    if (ok) break;
+    DWORD err = GetLastError();
+    if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED && err != ERROR_LOCK_VIOLATION) break;
+    int64_t now = up_mono_ms();
+    if (timeout_ms <= 0 || now >= deadline) break;
+    int64_t rem = deadline - now;
+    up_sleep_ms(delay < rem ? delay : rem);
+    if (delay < 200) delay *= 2;
+  }
+  free(ws);
+  free(wd);
+  return ok ? 0 : -1;
+}
+
+int32_t up_link_or_copy(const char *src, const char *dst) {
+  wchar_t *ws = utf8_to_wide(src);
+  wchar_t *wd = utf8_to_wide(dst);
+  if (!ws || !wd) {
+    free(ws); free(wd);
+    return -1;
+  }
+  BOOL ok = CreateHardLinkW(wd, ws, NULL);
+  if (!ok) {
+    ok = CopyFileW(ws, wd, TRUE);
+  }
+  free(ws);
+  free(wd);
+  return ok ? 0 : -1;
+}
+
+int32_t up_exe_in_use(const char *exe_path) {
+  if (!exe_path || !*exe_path) return 0;
+  wchar_t *w = utf8_to_wide(exe_path);
+  if (!w) return -1;
+  HANDLE f = CreateFileW(w, GENERIC_WRITE,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (f != INVALID_HANDLE_VALUE) {
+    CloseHandle(f);
+    free(w);
+    return 0;
+  }
+  DWORD err = GetLastError();
+  if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+    free(w);
+    return 0;
+  }
+  if (err == ERROR_SHARING_VIOLATION) {
+    free(w);
+    return 1;
+  }
+  if (err == ERROR_ACCESS_DENIED) {
+    wchar_t full[MAX_PATH * 4], want[MAX_PATH * 4];
+    DWORD wn = GetFullPathNameW(w, MAX_PATH * 4, full, NULL);
+    free(w);
+    if (wn == 0 || wn >= MAX_PATH * 4) return -1;
+    DWORD ln = GetLongPathNameW(full, want, MAX_PATH * 4);
+    const wchar_t *cmp_want = (ln > 0 && ln < MAX_PATH * 4) ? want : full;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return -1;
+    DWORD self_pid = GetCurrentProcessId();
+    PROCESSENTRY32W pe;
+    memset(&pe, 0, sizeof pe);
+    pe.dwSize = sizeof pe;
+    int32_t found = 0;
+    if (Process32FirstW(snap, &pe)) {
+      do {
+        if (pe.th32ProcessID == self_pid || pe.th32ProcessID == 0) continue;
+        HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+        if (!ph) continue;
+        wchar_t pbuf[MAX_PATH * 4], plong[MAX_PATH * 4];
+        DWORD pn = MAX_PATH * 4;
+        if (QueryFullProcessImageNameW(ph, 0, pbuf, &pn)) {
+          DWORD pln = GetLongPathNameW(pbuf, plong, MAX_PATH * 4);
+          const wchar_t *cmp_proc = (pln > 0 && pln < MAX_PATH * 4) ? plong : pbuf;
+          if (_wcsicmp(cmp_proc, cmp_want) == 0) {
+            found = 1;
+            CloseHandle(ph);
+            break;
+          }
+        }
+        CloseHandle(ph);
+      } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+  }
+  free(w);
+  return -1;
 }
 
 char *up_read_file(const char *path, int64_t *out_len) {

@@ -23,7 +23,7 @@
 //   node scripts/native.ts missing [--windows] [--mac] [--linux] [part[:target]…]    those (default: all of ours) the release
 //        and the store lack, one a line: every flag's and every part named, each once
 //   node scripts/native.ts parts [--windows|--mac|--linux]      what missing and ensure take by default, one a line
-//   node scripts/native.ts missing --prebuilt          the prebuilt ones (`msvc`: the shell and engine, Android's,
+//   node scripts/native.ts missing --prebuilt          the prebuilt ones (`msvc`: the shell, Android's,
 //        Windows' and Linux', which the mbui app's jobs only fetch; `prebuilt`: ghostty-vt) in neither the store nor
 //        the release, one a line
 //   node scripts/native.ts ensure [--windows] [--publish | --publish-store] [--outbox DIR] [part[:target]…]
@@ -32,8 +32,8 @@
 //        store lacks in the store instead (release-put.sh, CLOUDFLARE_API_TOKEN), never asking GitHub (the Shanghai
 //        Macs' main jobs: their `gh release upload` timed out at the job's 5 minutes again and again, 2026-11-25);
 //        --outbox copies the artifacts the release lacks there (a branch's run artifact)
-//        The default leaves out what only Windows builds (MSVC's: the mbui app's shell and engine); --windows is those.
-//        Never what only Linux builds (the mbui app's Linux shell and engine: the prebuild workflow's alone), nor
+//        The default leaves out what only Windows builds (MSVC's: the mbui app's shell); --windows is those.
+//        Never what only Linux builds (the mbui app's Linux shell: the prebuild workflow's alone), nor
 //        what is built only by hand (`prebuilt`: ghostty-vt, prebuild --release on a Mac).
 //   node scripts/native.ts prune [N]                   the release keeps the newest N (10) of each part and target
 //   node scripts/native.ts prebuild [--release] [part:target…]   each (default: the Windows parts) in neither the store
@@ -59,7 +59,7 @@ import { execFileSync, spawn, spawnSync, type SpawnSyncOptions } from "node:chil
 import { createHash, randomBytes } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import {
-  copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { homedir, hostname, platform as osPlatform, arch as osArch, tmpdir } from "node:os";
 import { request as httpsRequest } from "node:https";
@@ -133,35 +133,14 @@ export async function fetchNative(at: string, init: RequestInit = {}, redirects 
 /// still.fail Helper's icon (design/brand/make.py draws it): in its own directory, one of its inputs.
 const HELPER_ICON = "station/native/helper/icon.png";
 const VENDORED = ["vendor/iroh", "vendor/iroh-mdns-address-lookup", "vendor/n0-mainline", "vendor/netwatch", "vendor/noq-udp", "vendor/swarm-discovery"];
-/// The Hermes of the core's engine: React Native's `rn` (on Android its hermes-android, libhermes.so and its headers, as
-/// pion/app/scripts/android-core.sh packs it), and on Windows, which has no prebuilt one with its C++ API,
-/// facebook/hermes at the tag that Hermes is made from.
-const HERMES = { rn: "0.81.4", tag: "hermes-2025-07-07-RNv0.81.0-e0fc67142ec0763c6b6153ca2bf96df815539782" };
-/// How Hermes and the engine are built on Linux: clang, CMake and Ninja, a release with no debugger, position
-/// independent (linked into the engine's shared library), ICU the build machine's shared libraries (Ubuntu's: its
-/// static ones are not position independent on x86-64, and a shared library cannot take them), carried beside the
-/// engine and hermesc (ICU_LINUX), which find them there ($ORIGIN): the same ICU on every distribution whatever it has,
-/// as Windows' takes the system's.
-const HERMES_LINUX_CMAKE = ["-G", "Ninja", "-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POSITION_INDEPENDENT_CODE=ON", "-DHERMES_ENABLE_DEBUGGER=OFF", "-DHERMES_ENABLE_TEST_SUITE=OFF", "-DHERMES_USE_STATIC_ICU=OFF", "-DCMAKE_BUILD_RPATH=$ORIGIN", "-DBUILD_SHARED_LIBS=OFF", "-DHERMES_BUILD_SHARED_JSI=OFF"];
-/// ICU's libraries the Linux engine carries: Ubuntu 24.04's (the prebuild workflow's), what its build links.
-const ICU_LINUX = ["libicuuc.so.74", "libicui18n.so.74", "libicudata.so.74"];
-/// How Hermes and the engine are built on Windows: clang-cl (MSVC's own fails on HadesGC.cpp at this tag), CMake and
-/// Ninja, as a release with no debugger and the CRT linked in (a clean Windows install need not have VC++ redist).
-const HERMES_CMAKE = ["-G", "Ninja", "-DCMAKE_C_COMPILER=clang-cl", "-DCMAKE_CXX_COMPILER=clang-cl", "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_POLICY_DEFAULT_CMP0091=NEW", "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded", "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /W3 /GR /EHsc /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-DHERMES_ENABLE_DEBUGGER=OFF", "-DHERMES_ENABLE_TEST_SUITE=OFF"];
-/// Windows ARM64's: the same, built on an ARM64 Windows machine (GitHub's windows-11-arm, MSVC's arm64 environment),
-/// clang-cl told the target outright, whatever machine its own program is for.
-const HERMES_CMAKE_ARM64 = HERMES_CMAKE.map((a) =>
-  a.startsWith("-DCMAKE_CXX_FLAGS=") ? `${a} --target=aarch64-pc-windows-msvc` : a).concat(["-DCMAKE_C_FLAGS=--target=aarch64-pc-windows-msvc", "-DCMAKE_SYSTEM_PROCESSOR=ARM64"]);
-/// client/hermes-host/engine/CMakeLists.txt makes the shell's import library for x64 (`/machine:x64`): that line, and what an
-/// ARM64 build puts in its place in its own copy of the engine's sources (hermesSource). Not changed in the file itself:
-/// the file is in every engine's key (Android's, Linux', Windows x64's), and a change to it alone would make all of them
-/// anew. The next change to the engine's sources takes the machine from CMake there and drops this.
-const ENGINE_MACHINE_ARM64 = { from: "/machine:x64", to: "/machine:arm64" };
 /// The bsdtar Windows has (Git Bash's GNU tar takes C:\… for a remote host).
 const TAR = osPlatform() === "win32" ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
 
 /// Shipped `stillfail-pion`: the Pion station workspace, pinned toolchain, build scripts, and `base_codec`
 /// (excluding tests and docs, but keeping `selftest.pion` which `packages/smoke` imports directly).
+/// Every Pion part's inputs hold each package its binary builds from, through `pion.toml`'s `path` dependencies, and the
+/// manifest of each workspace whose `workspace = true` entries pionc resolves on the way, never a package only tests use
+/// (test/native-pion-closure.test.ts walks the manifests).
 const PION_READER_INPUTS = [
   "pion/station/TOOLCHAIN",
   "pion/station/pion.toml",
@@ -169,7 +148,13 @@ const PION_READER_INPUTS = [
   "pion/station/scripts/build.sh",
   "pion/station/scripts/ensure-pionc.sh",
   "pion/station/packages",
+  "pion/rules/packages/usage_summary",
+  ":(exclude,glob)pion/rules/packages/usage_summary/**/*_test.pion",
+  ":(exclude,glob)pion/rules/packages/usage_summary/**/AGENTS.md",
+  ":(exclude,glob)pion/rules/packages/usage_summary/**/CLAUDE.md",
+  ":(exclude,glob)pion/rules/packages/usage_summary/**/README.md",
   "pion/base/packages/base_codec",
+  "pion/base/pion.toml",
   ":(exclude,glob)pion/station/**/*_test.pion",
   ":(exclude,glob)pion/station/**/*_test.c",
   ":(exclude,glob)pion/base/packages/base_codec/**/*_test.pion",
@@ -199,9 +184,11 @@ const STATION_PION_INPUTS = [
   "pion/station/packages/admit",
   "pion/station/packages/live_wire",
   "pion/station/packages/pieces",
+  "pion/station/pion.toml",
   "pion/rules/packages",
   "pion/sched/packages/sched_core",
   "pion/base/packages/base_codec",
+  "pion/base/pion.toml",
   "client/i18n/catalog/zh/station.json",
   "client/i18n/catalog/zh-TW/station.json",
   "client/i18n/catalog/en/station.json",
@@ -233,16 +220,27 @@ const STATION_PION_INPUTS = [
   ":(exclude,glob)pion/base/packages/base_codec/**/README.md",
 ];
 /// The station host (`pion/station-host`, built as `stillfail-station-pion` on every platform): its own workspace and
-/// pion.lock (whose std/net revision is its compiler), the station-main and pion/station packages it links, and every
+/// pion.lock (whose std/net revision is its compiler), the station-main and pion/station packages it links, the
+/// helpers its generated codecs call (codecgen_rt), and every
 /// input of the full Pion station above, so a change to either engine's shared code builds it again.
 const STATION_HOST_INPUTS = [
   ...STATION_PION_INPUTS,
   "pion/station-host",
   "pion/station/packages",
   "pion/plugin_registry/packages/plugin_registry",
+  "pion/plugin_registry/pion.toml",
   "pion/plugin_sdk/packages/plugin_proto",
+  "pion/sched/packages/sched_plugin",
+  "pion/sched/pion.toml",
+  "pion/base/packages/wire",
+  "pion/tools/codecgen/packages/codecgen_rt",
+  // (pionc reads the manifest of the workspace above a path dependency as it resolves the host)
+  "pion/tools/codecgen/pion.toml",
   ":(exclude,glob)pion/plugin_registry/**/*_test.pion",
   ":(exclude,glob)pion/plugin_sdk/**/*_test.pion",
+  ":(exclude,glob)pion/sched/packages/sched_plugin/**/*_test.pion",
+  ":(exclude,glob)pion/sched/packages/sched_plugin/testdata/**",
+  ":(exclude,glob)pion/base/packages/wire/**/*_test.pion",
   ":(exclude,glob)pion/station-host/**/*_test.pion",
   ":(exclude,glob)pion/station-host/**/*_test.c",
   ":(exclude,glob)pion/station-host/**/tests/**",
@@ -250,6 +248,10 @@ const STATION_HOST_INPUTS = [
   ":(exclude,glob)pion/station-host/**/AGENTS.md",
   ":(exclude,glob)pion/station-host/**/CLAUDE.md",
   ":(exclude,glob)pion/station-host/**/README.md",
+  ":(exclude,glob)pion/tools/codecgen/packages/codecgen_rt/**/*_test.pion",
+  ":(exclude,glob)pion/tools/codecgen/packages/codecgen_rt/**/AGENTS.md",
+  ":(exclude,glob)pion/tools/codecgen/packages/codecgen_rt/**/CLAUDE.md",
+  ":(exclude,glob)pion/tools/codecgen/packages/codecgen_rt/**/README.md",
 ];
 /// The core tests' stand-in station in Pion (`stillfail-pion-harness`): the full station's packages it drives and its own.
 const PION_HARNESS_INPUTS = [
@@ -258,6 +260,9 @@ const PION_HARNESS_INPUTS = [
   "pion/station-test-harness/pion.toml",
   "pion/station-test-harness/pion.lock",
   "pion/station-test-harness/packages/station_core_harness",
+  // (build.sh compiles and links the replica carry's C itself, not through a pion.toml)
+  "pion/station/packages/builders_replica/native/carry_fs.c",
+  "pion/station/packages/builders_replica/native/carry_fs.h",
   ":(exclude,glob)pion/station-test-harness/**/AGENTS.md",
   ":(exclude,glob)pion/station-test-harness/**/CLAUDE.md",
   ":(exclude,glob)pion/station-test-harness/**/README.md",
@@ -308,7 +313,7 @@ const TRIPLES: Record<string, string> = {
 };
 const TRIPLE = (t: Target): string => TRIPLES[t] ?? fail(`no Rust target for ${t}`);
 const LINUX = (t: Target): boolean => t === "linux-x64" || t === "linux-arm64";
-/// Windows', x64 or ARM64 (the mbui app's, MSVC's: the shell, the engine; ghostty-vt's MinGW build).
+/// Windows', x64 or ARM64 (the mbui app's, MSVC's: the shell; ghostty-vt's MinGW build).
 const WIN = (t: Target): boolean => t === "win32-x64" || t === "win32-arm64";
 function fail(message: string): never {
   throw new Error(message);
@@ -317,6 +322,168 @@ const STATION: Target[] = ["darwin-arm64", "linux-x64", "linux-arm64"];
 /// The station's own executables: Windows' too ("Windows", x64 and ARM64), named as it names them.
 const STATION_BINS: Target[] = [...STATION, "win32-x64", "win32-arm64"];
 const exe = (name: string) => (t: Target) => (WIN(t) ? `${name}.exe` : name);
+
+/// Rust < 1.98's bundled llvm-objcopy (invoked by Cargo `strip = true` or `strip = "debuginfo"`)
+/// writes Mach-O `LC_SYMTAB.stroff` without 8-byte alignment when `nindirectsyms` is odd
+/// (rust-lang/rust#157750, llvm/llvm-project#203680, fixed in Rust 1.98.0), which macOS 27 dyld
+/// rejects on `dlopen` of SDK 27+ dylibs with `(mis-aligned LINKEDIT string pool)`.
+/// Delegate stripping to Apple's ld instead; safe to keep permanently alongside the Mach-O guard.
+/// Note: even if a caller sets global `RUSTFLAGS` (which shadows `CARGO_TARGET_*_RUSTFLAGS`),
+/// `CARGO_PROFILE_RELEASE_STRIP=none` still prevents llvm-objcopy from misaligning `__LINKEDIT`.
+export const DARWIN_LD_STRIP_RUSTFLAGS = "-C link-arg=-Wl,-x -C link-arg=-Wl,-S";
+
+export function darwinStripEnv(t: Target, env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  if (t !== "darwin-arm64") return {};
+  const existing = env.CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS?.trim();
+  return {
+    CARGO_PROFILE_RELEASE_STRIP: "none",
+    CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS: existing ? `${existing} ${DARWIN_LD_STRIP_RUSTFLAGS}` : DARWIN_LD_STRIP_RUSTFLAGS,
+  };
+}
+
+/// The Pion builders' git credentials: pion.lock pins private GitHub checkouts (darkskygit/precomp2), which a cold
+/// cache on a hosted runner fetches anonymously and GitHub refuses with HTTP 403. With `PION_TOKEN` set, add an
+/// `http.https://github.com/.extraheader` through `GIT_CONFIG_*` (after any already set, never twice); without it,
+/// the environment as it was. Given only to the Pion builders, never to Cargo's.
+export const PION_GIT_EXTRAHEADER_KEY = "http.https://github.com/.extraheader";
+
+export function pionGitAuthEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const token = env.PION_TOKEN?.trim();
+  if (!token) return env;
+  const raw = env.GIT_CONFIG_COUNT?.trim() ?? "";
+  const count = /^\d+$/.test(raw) ? Number(raw) : 0;
+  for (let k = 0; k < count; k++) if (env[`GIT_CONFIG_KEY_${k}`] === PION_GIT_EXTRAHEADER_KEY) return env;
+  return {
+    ...env,
+    GIT_CONFIG_COUNT: String(count + 1),
+    [`GIT_CONFIG_KEY_${count}`]: PION_GIT_EXTRAHEADER_KEY,
+    [`GIT_CONFIG_VALUE_${count}`]: `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+  };
+}
+
+/// Verify Mach-O 64-bit `__LINKEDIT` symbol/string table alignment (specifically `LC_SYMTAB.stroff % 8 === 0`,
+/// enforced strictly by macOS 27 dyld for SDK >= 27 binaries and broken by Rust < 1.98's `strip = true`).
+/// Ignores non-Mach-O files (archives, text, scripts). Handles both thin 64-bit and Fat/Universal Mach-O files.
+export function verifyMachOLinkeditAlignment(
+  bytes: Uint8Array,
+  label: string,
+  opts: { minSdkMajor?: number } = {},
+): void {
+  const minSdkMajor = opts.minSdkMajor ?? 0;
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (buf.length < 4) return;
+  const magicLE = buf.readUInt32LE(0);
+  const magicBE = buf.readUInt32BE(0);
+  if (magicBE === 0xcafebabe && buf.length >= 8) {
+    const nfat = buf.readUInt32BE(4);
+    if (nfat >= 1 && nfat <= 32 && 8 + nfat * 20 <= buf.length) {
+      for (let i = 0; i < nfat; i++) {
+        const entry = 8 + i * 20;
+        const offset = buf.readUInt32BE(entry + 8);
+        const size = buf.readUInt32BE(entry + 12);
+        if (offset + size <= buf.length && size >= 4 && buf.readUInt32LE(offset) === 0xfeedfacf) {
+          verifyMachO64Slice(buf, offset, size, `${label}[slice ${i}]`, minSdkMajor);
+        }
+      }
+    }
+    return;
+  }
+  if (magicBE === 0xcafebabf && buf.length >= 8) {
+    const nfat = buf.readUInt32BE(4);
+    if (nfat >= 1 && nfat <= 32 && 8 + nfat * 32 <= buf.length) {
+      for (let i = 0; i < nfat; i++) {
+        const entry = 8 + i * 32;
+        const offset = Number(buf.readBigUInt64BE(entry + 8));
+        const size = Number(buf.readBigUInt64BE(entry + 16));
+        if (Number.isSafeInteger(offset) && Number.isSafeInteger(size) && offset + size <= buf.length && size >= 4 && buf.readUInt32LE(offset) === 0xfeedfacf) {
+          verifyMachO64Slice(buf, offset, size, `${label}[slice ${i}]`, minSdkMajor);
+        }
+      }
+    }
+    return;
+  }
+  if (magicLE === 0xfeedfacf) {
+    verifyMachO64Slice(buf, 0, buf.length, label, minSdkMajor);
+  }
+}
+
+function verifyMachO64Slice(buf: Buffer, sliceOff: number, sliceLen: number, label: string, minSdkMajor: number): void {
+  if (sliceLen < 32) throw new Error(`${label}: truncated 64-bit Mach-O header (${sliceLen} bytes)`);
+  const ncmds = buf.readUInt32LE(sliceOff + 16);
+  const sizeofcmds = buf.readUInt32LE(sliceOff + 20);
+  const cmdsEnd = sliceOff + 32 + sizeofcmds;
+  if (32 + sizeofcmds > sliceLen) {
+    throw new Error(`${label}: Mach-O load commands exceed slice bounds (${32 + sizeofcmds} > ${sliceLen})`);
+  }
+  let symoff = 0, nsyms = 0, stroff = 0, strsize = 0;
+  let indirectsymoff = 0, nindirectsyms = 0;
+  let sdkMajor = 0;
+  let off = sliceOff + 32;
+  for (let i = 0; i < ncmds; i++) {
+    if (off + 8 > cmdsEnd) throw new Error(`${label}: truncated Mach-O load command #${i}`);
+    const cmd = buf.readUInt32LE(off);
+    const cmdsize = buf.readUInt32LE(off + 4);
+    if (cmdsize < 8 || off + cmdsize > cmdsEnd) {
+      throw new Error(`${label}: invalid Mach-O load command #${i} size ${cmdsize}`);
+    }
+    if (cmd === 0x2 && cmdsize >= 24) {
+      // LC_SYMTAB
+      symoff = buf.readUInt32LE(off + 8);
+      nsyms = buf.readUInt32LE(off + 12);
+      stroff = buf.readUInt32LE(off + 16);
+      strsize = buf.readUInt32LE(off + 20);
+    } else if (cmd === 0xb && cmdsize >= 80) {
+      // LC_DYSYMTAB
+      indirectsymoff = buf.readUInt32LE(off + 56);
+      nindirectsyms = buf.readUInt32LE(off + 60);
+    } else if (cmd === 0x32 && cmdsize >= 24) {
+      // LC_BUILD_VERSION
+      sdkMajor = (buf.readUInt32LE(off + 16) >>> 16) & 0xffff;
+    }
+    off += cmdsize;
+  }
+  if (minSdkMajor > 0 && sdkMajor < minSdkMajor) return;
+  if (nsyms > 0 && (symoff & 7) !== 0) {
+    throw new Error(`${label}: Mach-O LC_SYMTAB.symoff=0x${symoff.toString(16)} (${symoff}, mod 8 = ${symoff % 8}) is not 8-byte aligned`);
+  }
+  if (strsize > 0 && (stroff & 7) !== 0) {
+    throw new Error(
+      `${label}: mis-aligned LINKEDIT string pool: Mach-O LC_SYMTAB.stroff=0x${stroff.toString(16)} (${stroff}, mod 8 = ${stroff % 8}) must be 8-byte aligned for macOS 27 dyld`,
+    );
+  }
+  if (nindirectsyms > 0 && (indirectsymoff & 3) !== 0) {
+    throw new Error(`${label}: Mach-O LC_DYSYMTAB.indirectsymoff=0x${indirectsymoff.toString(16)} is not 4-byte aligned`);
+  }
+}
+
+/// Verify built darwin-arm64 artifacts before caching or publishing: check Mach-O `__LINKEDIT` alignment
+/// (all Mach-O binaries for our crates; SDK >= 27 binaries inside prebuilt/bundled helpers), and smoke-load
+/// `mesh.node` via `require()` when running on an Apple Silicon Mac.
+function verifyDarwinBuiltOutput(part: string, dir: string): void {
+  const minSdkMajor = part === "agent-desktop" || part === "helper" ? 27 : 0;
+  const walk = (at: string) => {
+    for (const entry of readdirSync(at)) {
+      const full = join(at, entry);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) { walk(full); continue; }
+      if (!st.isFile() || st.size < 32) continue;
+      verifyMachOLinkeditAlignment(readFileSync(full), `${part}:${entry}`, { minSdkMajor });
+    }
+  };
+  walk(dir);
+  if (part === "mesh" && osPlatform() === "darwin" && osArch() === "arm64") {
+    const addon = join(dir, "mesh.node");
+    const check = spawnSync(
+      process.execPath,
+      ["-e", "const m = require(process.argv[1]); if (!m || typeof m !== 'object' || Object.keys(m).length === 0) throw new Error('mesh.node exported no symbols');", addon],
+      { encoding: "utf8", timeout: 30_000 },
+    );
+    if (check.error || check.status !== 0) {
+      throw new Error(`mesh darwin-arm64 dlopen smoke test failed:\n${check.error?.message ?? ""}\n${check.stderr || check.stdout}`.trim());
+    }
+  }
+}
 
 /// A Rust crate of its own (station/native/*), for a station platform: Linux from a Mac with cargo-zigbuild, for
 /// glibc 2.28 and later (Debian 10, Ubuntu 20.04, RHEL 8 on); Windows with it too, as MinGW's (napi-rs finds Node's
@@ -327,10 +494,19 @@ function stationCrate(dir: string, artifact: (t: Target) => string, name: string
     files: (t) => [named(t)],
     targets: STATION,
     inputs: [dir, ...extra],
-    recipe: (t) => ({ cargo: cargoCommand(t), artifact: artifact(t), name: named(t) }),
+    recipe: (t) => ({
+      cargo: cargoCommand(t),
+      artifact: artifact(t),
+      name: named(t),
+      ...(t === "darwin-arm64" ? { strip: "ld", rustflags: DARWIN_LD_STRIP_RUSTFLAGS } : {}),
+    }),
     build(t, out) {
       const target = stationTargetDir(dir, t);
-      cargo(cargoCommand(t), join(ROOT, dir), { CARGO_TARGET_DIR: target, ...(WIN(t) ? noLibnode(target) : {}) });
+      cargo(cargoCommand(t), join(ROOT, dir), {
+        CARGO_TARGET_DIR: target,
+        ...darwinStripEnv(t),
+        ...(WIN(t) ? noLibnode(target) : {}),
+      });
       copyFileSync(join(target, TRIPLE(t), "release", artifact(t)), join(out, named(t)));
     },
   };
@@ -522,18 +698,6 @@ const PARTS: Record<string, Part> = {
     publish: ["darwin-arm64", "linux-x64"],
   },
   "station-load": { ...stationCrate("station/tools/load", () => "station-load", "station-load", VENDORED), env: "E2E_LOAD", publish: ["darwin-arm64"] },
-  // The browser's PDF renderer worker (client/pdf-wasm): standalone Hayro wasm32 crate (does not touch client/Cargo.lock).
-  "pdf-wasm": {
-    files: () => ["pdf-worker.wasm"],
-    targets: ["wasm32"],
-    inputs: ["client/pdf-wasm"],
-    recipe: () => ({ script: "client/pdf-wasm/build.sh" }),
-    build(_t, out) {
-      const target = targetDir(join(ROOT, "client/pdf-wasm/target"), "pdf-wasm");
-      rustTarget("wasm32-unknown-unknown");
-      run("sh", [join(ROOT, "client/pdf-wasm/build.sh"), out], { env: rustEnv({ CARGO_TARGET_DIR: target }) });
-    },
-  },
   // The browser's iroh (web/src/core/iroh-pkg): wasm-bindgen's module, by client/iroh-wasm/build.sh.
   "iroh-wasm": {
     files: () => ["stillfail_iroh_wasm.js", "stillfail_iroh_wasm.d.ts", "stillfail_iroh_wasm_bg.wasm", "stillfail_iroh_wasm_bg.wasm.d.ts"],
@@ -548,8 +712,8 @@ const PARTS: Record<string, Part> = {
     },
   },
   // The core's native shell (client/shell): HTTP, the cloud's socket, files, SQLite and iroh, behind a C ABI. Android's,
-  // and the mbui app's on Windows (MSVC's: a DLL and its import library, which the engine links) and Linux (a shared
-  // library the app links beside the engine).
+  // and the mbui app's on Windows (MSVC's: a DLL and its import library, which the app links) and Linux (a shared
+  // library the app links).
   shell: {
     // Windows': with its tests, built beside it, for a Windows machine to run (CI's natives-win)
     files: (t) => (WIN(t) ? ["stillfail_shell.dll", "stillfail_shell.dll.lib", "tests"] : ["libstillfail_shell.so"]),
@@ -587,7 +751,7 @@ const PARTS: Record<string, Part> = {
       const shell = ensure(t === "darwin-arm64" ? "shell-apple" : "shell-station", t);
       const env: NodeJS.ProcessEnv = { ...process.env, SHELL_LIB: join(shell, "libstillfail_shell.a"), PION_REQUIRE_PINNED: "1" };
       for (const k of ["PIONC", "PION_QBE", "PION_RT_DIR", "PION_REPO_URL", "ZIG_BIN"]) delete env[k];
-      run("bash", [join(ROOT, "pion/station/scripts/build.sh"), t, join(out, exe("stillfail-pion")(t))], { env });
+      run("bash", [join(ROOT, "pion/station/scripts/build.sh"), t, join(out, exe("stillfail-pion")(t))], { env: pionGitAuthEnv(env) });
     },
   },
   // The station in Pion, `stillfail-station-pion`: the station host (pion/station-host/scripts/build.sh, its pion.lock's
@@ -614,7 +778,7 @@ const PARTS: Record<string, Part> = {
       const shell = ensure(t === "darwin-arm64" ? "shell-apple-station" : "shell-station", t);
       const env: NodeJS.ProcessEnv = { ...process.env, SHELL_LIB: join(shell, "libstillfail_shell.a"), PION_REQUIRE_PINNED: "1" };
       for (const k of ["PIONC", "PION_QBE", "PION_RT_DIR", "PION_REPO_URL", "PION_TOOLCHAIN_FILE", "ZIG_BIN"]) delete env[k];
-      run("bash", [join(ROOT, "pion/station-host/scripts/build.sh"), t, join(out, exe("stillfail-station-pion")(t))], { env });
+      run("bash", [join(ROOT, "pion/station-host/scripts/build.sh"), t, join(out, exe("stillfail-station-pion")(t))], { env: pionGitAuthEnv(env) });
     },
   },
   // `stillfail-cli` (pion/cli), the station's one small native command: each job's `stillfail-job` on every platform
@@ -647,7 +811,7 @@ const PARTS: Record<string, Part> = {
       }
       const env: NodeJS.ProcessEnv = { ...process.env, PION_REQUIRE_PINNED: "1" };
       for (const k of ["PIONC", "PION_QBE", "PION_RT_DIR", "PION_REPO_URL", "PION_TOOLCHAIN_FILE", "ZIG_BIN", "CLI_HOST_CC"]) delete env[k];
-      run("bash", [join(ROOT, "pion/cli/scripts/build.sh"), t, join(out, exe("stillfail-cli")(t))], { env });
+      run("bash", [join(ROOT, "pion/cli/scripts/build.sh"), t, join(out, exe("stillfail-cli")(t))], { env: pionGitAuthEnv(env) });
     },
   },
   // The core tests' stand-in station in Pion (pion/station-test-harness/packages/station_core_harness, `--builder
@@ -670,7 +834,7 @@ const PARTS: Record<string, Part> = {
       const shell = ensure(t === "darwin-arm64" ? "shell-apple-station" : "shell-station", t);
       const env: NodeJS.ProcessEnv = { ...process.env, SHELL_LIB: join(shell, "libstillfail_shell.a"), PION_REQUIRE_PINNED: "1" };
       for (const k of ["PIONC", "PION_QBE", "PION_RT_DIR", "PION_REPO_URL", "ZIG_BIN"]) delete env[k];
-      run("bash", [join(ROOT, "pion/station-test-harness/build.sh"), "--core", t, join(out, exe("stillfail-pion-harness")(t))], { env });
+      run("bash", [join(ROOT, "pion/station-test-harness/build.sh"), "--core", t, join(out, exe("stillfail-pion-harness")(t))], { env: pionGitAuthEnv(env) });
     },
   },
   // The shell (client/shell) as a static library for the stations that are not Macs, the reader's (above): built on a
@@ -742,34 +906,6 @@ const PARTS: Record<string, Part> = {
       writeFileSync(join(out, "libstillfail_shell.libs"), libs.trim() + "\n");
     },
   },
-  // The core's engine (client/hermes-host/engine: one source, its C API engine.h the app's core host calls): Hermes and the core's loop
-  // on it, linked to the shell. Android's: hermes-android's libhermes.so (HERMES.rn) with the JSI built beside it, the
-  // NDK's CMake (client/hermes-host/engine/android). Windows': Hermes built from its source (HERMES) with clang-cl, static, in one
-  // DLL with the loop; with that build's hermesc, for the core's bytecode. Linux's: the same from its source with
-  // clang, in one shared library, ICU's beside it (HERMES_LINUX_CMAKE).
-  engine: {
-    // With the NDK's C++ runtime it was linked against, which the CMake build packs.
-    files: (t) =>
-      t === "win32-x64" ? ["stillfail_engine.dll", "stillfail_engine.lib", "hermesc.exe"]
-      // (no hermesc of its own: the core's bytecode is the same whatever machine compiles it, and the arm64 app is
-      // built on x64 Windows, which runs win32-x64's: pion/app/scripts/win.sh)
-      : t === "win32-arm64" ? ["stillfail_engine.dll", "stillfail_engine.lib"]
-      : LINUX(t) ? ["libstillfail_engine.so", "hermesc", ...ICU_LINUX]
-      : ["libjsi.so", "libstillfail_hermes.so", "libc++_shared.so"],
-    targets: ["android-arm64", "win32-x64", "win32-arm64", "linux-x64", "linux-arm64"],
-    msvc: true,
-    inputs: ["client/hermes-host/engine"],
-    recipe: (t) =>
-      t === "win32-x64" ? { hermes: HERMES, cmake: HERMES_CMAKE, targets: ["stillfail_engine", "hermesc"] }
-      : t === "win32-arm64" ? { hermes: HERMES, cmake: HERMES_CMAKE_ARM64, targets: ["stillfail_engine"], machine: ENGINE_MACHINE_ARM64 }
-      : LINUX(t) ? { hermes: HERMES, cmake: HERMES_LINUX_CMAKE, targets: ["stillfail_engine", "hermesc"] }
-      : { ndk: NDK, api: ANDROID_API, hermes: HERMES.rn, cmake: ENGINE_ANDROID_CMAKE },
-    build(t, out) {
-      if (WIN(t)) return engineWin(t, out);
-      if (LINUX(t)) return engineLinux(t, out);
-      engineAndroid(out);
-    },
-  },
   // still.fail Helper (station/native/helper §4): the station's macOS app for what macOS
   // grants an app (the screen), Swift built with the Mac's Xcode, put in its bundle with its
   // Info.plist and still.fail's icon (its permission window and System Settings show it) and signed ad hoc (a
@@ -837,6 +973,25 @@ const PARTS: Record<string, Part> = {
       rmSync(tgz);
     },
   },
+  // mar (AFK-surf/agent-runtime): native agent runtime binary speaking monoid-rpc/1, bundled beside the station
+  // on macOS and Linux. Its release's own build, checked against the SHA-256 its SHA256SUMS gives.
+  mar: {
+    files: () => ["mar"],
+    targets: STATION,
+    env: "STILLFAIL_MAR_BIN",
+    rust: false,
+    recipe: (t) => MAR[t] ?? null,
+    build(t, out) {
+      const { url, sha256 } = MAR[t] ?? fail(`no mar for ${t}`);
+      const tgz = join(out, "mar.tar.gz");
+      run("curl", ["-fsSL", "--retry", "5", "--retry-all-errors", url, "-o", tgz]);
+      const got = createHash("sha256").update(readFileSync(tgz)).digest("hex");
+      if (got !== sha256) throw new Error(`${url}: sha256 ${got}, not ${sha256}`);
+      run(TAR, ["-xzf", tgz, "-C", out]);
+      chmodSync(join(out, "mar"), 0o755);
+      rmSync(tgz);
+    },
+  },
   // iroh's relay in dev mode, for the core's mesh tests (client/core-ts/test/mesh.test.ts): n0's own build, the
   // version still.fail's relays run (cloud/Dockerfile).
   "iroh-relay": {
@@ -864,10 +1019,13 @@ const PARTS: Record<string, Part> = {
     env: "STILLFAIL_MESH_RELAY_BIN",
     inputs: ["libs/mesh-transport/src", "libs/mesh-transport/Cargo.toml", "libs/mesh-transport/Cargo.lock", ...VENDORED],
     // (the same key wherever it is built: which cargo builds it is the machine's, not what it is made of)
-    recipe: (t) => ({ cargo: cargoCommand(t, ["--bin", "mesh-relay"]) }),
+    recipe: (t) => ({
+      cargo: cargoCommand(t, ["--bin", "mesh-relay"]),
+      ...(t === "darwin-arm64" ? { strip: "ld", rustflags: DARWIN_LD_STRIP_RUSTFLAGS } : {}),
+    }),
     build(t, out) {
       const target = stationTargetDir("libs/mesh-transport", t);
-      cargo(meshRelayCargo(t), join(ROOT, "libs/mesh-transport"), { CARGO_TARGET_DIR: target });
+      cargo(meshRelayCargo(t), join(ROOT, "libs/mesh-transport"), { CARGO_TARGET_DIR: target, ...darwinStripEnv(t) });
       copyFileSync(join(target, TRIPLE(t), "release", "mesh-relay"), join(out, "mesh-relay"));
     },
   },
@@ -892,6 +1050,13 @@ const AGENT_DESKTOP: Record<string, { url: string; sha256: string }> = {
 };
 /// What its archives hold: the command, and on macOS the helper it starts beside itself (the clipboard's).
 const AGENT_DESKTOP_FILES = { darwin: ["agent-desktop", "agent-desktop-macos-helper"], win32: ["agent-desktop.exe"] };
+const MAR_VERSION = "0.1.2";
+const MAR_URL = (target: string) => `https://github.com/AFK-surf/agent-runtime/releases/download/v${MAR_VERSION}/mar-v${MAR_VERSION}-${target}.tar.gz`;
+const MAR: Record<string, { url: string; sha256: string }> = {
+  "darwin-arm64": { url: MAR_URL("darwin-arm64"), sha256: "770d83433d37a27429be0cdd8aace84f155f5d906b2b182074b495710ced74c9" },
+  "linux-x64": { url: MAR_URL("linux-x64"), sha256: "e17f54f0502d91279a1a4a4f88250149d20753ff8cd54c558fea1c0d3dfec5c9" },
+  "linux-arm64": { url: MAR_URL("linux-arm64"), sha256: "86fdd94c39330e078bcd806d75c31a0d72cefae8839e4ac1cb52e06ffe691b04" },
+};
 const SWIFT_BUILD = ["build", "-c", "release", "--arch", "arm64"];
 /// Where `swift build` put a release product: SwiftPM's own build system's place, or (Swift 6.4's swift-build) its
 /// `out/Products/Release`; the newer where a scratch path has both.
@@ -928,7 +1093,7 @@ const shellStation = (t: Target) => [
 const SHELL_RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384";
 const shellCommand = () => [
   "rustc", "--locked", "-p", "stillfail-shell", "--lib", "--crate-type", "cdylib", "--target", "aarch64-linux-android", "--release",
-  // Named by its file (SONAME): the engine that links it is then given its name, not where it was built.
+  // Named by its file (SONAME): the app that links it is then given its name, not where it was built.
   "--", "-C", "link-arg=-Wl,-soname,libstillfail_shell.so",
 ];
 /// The Linux shell: the crate's cdylib, built on Linux (the prebuild workflow's Ubuntu: glibc 2.39, as the app's GTK 4 needs a
@@ -943,7 +1108,7 @@ function shellLinuxBuild(t: Target, target: string, out: string) {
   cargo(shellLinux(t), join(ROOT, "client"), { CARGO_TARGET_DIR: target });
   copyFileSync(join(target, TRIPLE(t), "release/libstillfail_shell.so"), join(out, "libstillfail_shell.so"));
 }
-/// The Windows shell: the crate's cdylib (a DLL with its import library, which the engine links) and its tests, in one
+/// The Windows shell: the crate's cdylib (a DLL with its import library, which the app links) and its tests, in one
 /// build, the tests' (whose library is the DLL: the crate has no dev-dependency to build what is below it with other
 /// features), not run (a Mac builds them; CI's Windows runs them). Two builds took 2 of the 8 minutes, 2026-10-23.
 /// Rust's target of each Windows one (MSVC's).
@@ -954,8 +1119,8 @@ const SHELL_WIN_RUSTFLAGS = "-C target-feature=+crt-static";
 /// cargo-xwin, which cross-builds the Windows parts on a Mac with the Windows SDK and MSVC's CRT (Microsoft's, which it
 /// downloads: xwin), clang-cl and lld-link (Homebrew's llvm and lld).
 const XWIN = "0.23.1";
-/// Where a development machine keeps the cross-builds' tools and output (cargo-xwin, the SDK, cargo's target, Hermes's
-/// checkout and builds): beside the cache, shared by every worktree, so a change builds only what it changed.
+/// Where a development machine keeps the cross-builds' tools and output (cargo-xwin, the SDK, cargo's target): beside
+/// the cache, shared by every worktree, so a change builds only what it changed.
 const BUILD = () => process.env.STILLFAIL_NATIVE_BUILD ?? join(CACHE, ".build");
 const LLVM = "/opt/homebrew/opt/llvm/bin";
 /// cargo-xwin's environment on a Mac (installed into BUILD once): the SDK it keeps there, clang-cl first on PATH.
@@ -998,160 +1163,6 @@ function shellWin(t: Target, out: string) {
   if (!existsSync(join(out, "stillfail_shell.dll"))) throw new Error("the shell's DLL was not built");
   if (readdirSync(join(out, "tests")).length === 0) throw new Error("the shell's tests were not built");
 }
-/// The Windows engine (client/hermes-host/engine) in Hermes's own CMake build (its libhermes, static, linked into the DLL),
-/// linked to the shell by name (an import library made from the shell's C ABI, stillfail_shell.def: the shell itself
-/// is not needed to build it). The checkout and the build stay in the part's target directory, so a change to the loop
-/// alone compiles only it.
-function engineWin(t: Target, out: string) {
-  // natively on Windows (ARM64's on an ARM64 machine); on a Mac with clang-cl and xwin's SDK (cargo-xwin's), Hermes's
-  // own tools built for the Mac
-  const cross = osPlatform() === "darwin";
-  if (!cross && host() !== t) throw new Error(`engine ${t} is built on a ${t} Windows machine (the prebuild workflow's), or cross on a Mac`);
-  const x64 = t === "win32-x64";
-  const work = cross ? join(BUILD(), x64 ? "hermes" : `hermes-${t}`) : targetDir(join(ROOT, "client/hermes-host/engine/target"), x64 ? "engine" : `engine-${t}`);
-  const src = hermesSource(work, x64 ? null : ENGINE_MACHINE_ARM64);
-  const build = join(work, "build");
-  run("cmake", ["-S", src, "-B", build, ...(cross ? hermesCross(src, work, t) : x64 ? HERMES_CMAKE : HERMES_CMAKE_ARM64)]);
-  run("cmake", ["--build", build, "--target", "stillfail_engine", ...(x64 ? ["hermesc"] : [])]);
-  for (const f of ["stillfail_engine.dll", "stillfail_engine.lib"]) copyFileSync(join(build, "stillfail-engine", f), join(out, f));
-  if (x64) copyFileSync(join(build, "bin", "hermesc.exe"), join(out, "hermesc.exe"));
-}
-/// Hermes's source at HERMES.tag in `work`/hermes (got once), with the engine's in it as one of its directories (it
-/// links Hermes's own targets), put there afresh: its checkout. `machine`: its CMakeLists.txt's line said so in the copy
-/// (ENGINE_MACHINE_ARM64), once exactly, or the build stops.
-function hermesSource(work: string, machine: { from: string; to: string } | null = null): string {
-  const src = join(work, "hermes");
-  mkdirSync(work, { recursive: true });
-  if (!existsSync(join(src, ".stillfail-tag")) || readFileSync(join(src, ".stillfail-tag"), "utf8") !== HERMES.tag) {
-    rmSync(src, { recursive: true, force: true });
-    // the tag's tarball, tried again on the way (a clone over a test Mac's TLS broke off, 2026-10-19)
-    mkdirSync(src, { recursive: true });
-    const tgz = join(work, "hermes.tar.gz");
-    run("curl", ["-fsSL", "--retry", "5", "--retry-all-errors", "--retry-delay", "5", "-o", tgz, `https://github.com/facebook/hermes/archive/refs/tags/${HERMES.tag}.tar.gz`]);
-    run(TAR, ["-xzf", tgz, "-C", src, "--strip-components=1"]);
-    rmSync(tgz, { force: true });
-    writeFileSync(join(src, "CMakeLists.txt"), readFileSync(join(src, "CMakeLists.txt"), "utf8") + "\nadd_subdirectory(stillfail-engine)\n");
-    writeFileSync(join(src, ".stillfail-tag"), HERMES.tag);
-  }
-  rmSync(join(src, "stillfail-engine"), { recursive: true, force: true });
-  mkdirSync(join(src, "stillfail-engine"));
-  for (const e of readdirSync(join(ROOT, "client/hermes-host/engine"), { withFileTypes: true })) {
-    if (e.isFile()) copyFileSync(join(ROOT, "client/hermes-host/engine", e.name), join(src, "stillfail-engine", e.name));
-  }
-  if (machine) {
-    const lists = join(src, "stillfail-engine", "CMakeLists.txt");
-    const text = readFileSync(lists, "utf8");
-    if (text.split(machine.from).length !== 2) throw new Error(`client/hermes-host/engine/CMakeLists.txt: not one ${machine.from} to make ${machine.to}`);
-    writeFileSync(lists, text.replace(machine.from, machine.to));
-  }
-  return src;
-}
-/// The Linux engine (client/hermes-host/engine), as Windows' is built on Windows: in Hermes's own CMake build, on a Linux machine
-/// of the target's (the prebuild workflow's Ubuntu), its libhermes linked into libstillfail_engine.so; with that build's
-/// hermesc, and the ICU libraries both link (ICU_LINUX: those the loader finds for the engine, as they are named).
-function engineLinux(t: Target, out: string) {
-  if (osPlatform() !== "linux" || host() !== t) throw new Error(`engine ${t} is built on a Linux ${t} machine (the prebuild workflow's)`);
-  const work = targetDir(join(ROOT, "client/hermes-host/engine/target"), "engine");
-  const src = hermesSource(work);
-  const build = join(work, "build");
-  run("cmake", ["-S", src, "-B", build, ...HERMES_LINUX_CMAKE]);
-  run("cmake", ["--build", build, "--target", "stillfail_engine", "hermesc"]);
-  const engine = join(build, "stillfail-engine", "libstillfail_engine.so");
-  copyFileSync(engine, join(out, "libstillfail_engine.so"));
-  copyFileSync(join(build, "bin", "hermesc"), join(out, "hermesc"));
-  // (ldd's lines: `libicuuc.so.74 => /usr/lib/x86_64-linux-gnu/libicuuc.so.74 (0x…)`)
-  const icu = new Map<string, string>();
-  for (const line of execFileSync("ldd", [engine], { encoding: "utf8" }).split("\n")) {
-    const m = /^\s*(libicu\S+)\s+=>\s+(\S+)/.exec(line);
-    if (m) icu.set(m[1]!, m[2]!);
-  }
-  const names = [...icu.keys()].sort();
-  if (names.join(" ") !== [...ICU_LINUX].sort().join(" ")) throw new Error(`the engine links ICU's ${names.join(", ") || "none"}, not ICU_LINUX's ${ICU_LINUX.join(", ")}`);
-  for (const [name, path] of icu) copyFileSync(path, join(out, name));
-}
-/// How Android's engine is built (client/hermes-host/engine/android): the NDK's toolchain for arm64, its C++ runtime shared, a
-/// release.
-const ENGINE_ANDROID_CMAKE = ["-G", "Ninja", "-DANDROID_ABI=arm64-v8a", "-DANDROID_STL=c++_shared", "-DCMAKE_BUILD_TYPE=Release"];
-/// Android's engine: hermes-android's AAR (HERMES.rn: Gradle's cache, else Maven Central) for libhermes.so and its
-/// headers, the shell this target's, and the SDK's CMake with the NDK's toolchain; the NDK's libc++_shared.so beside.
-function engineAndroid(out: string) {
-  const sdk = androidHome();
-  const ndk = join(sdk, "ndk", NDK);
-  const work = join(BUILD(), "engine-android");
-  mkdirSync(work, { recursive: true });
-  const hermes = join(work, `hermes-android-${HERMES.rn}`);
-  if (!existsSync(join(hermes, "jni/arm64-v8a/libhermes.so"))) {
-    rmSync(hermes, { recursive: true, force: true });
-    mkdirSync(hermes, { recursive: true });
-    run("unzip", ["-q", "-o", hermesAar(work), "jni/arm64-v8a/libhermes.so", "prefab/modules/libhermes/include/*", "-d", hermes]);
-  }
-  const shell = join(ensure("shell", "android-arm64"), "libstillfail_shell.so");
-  const cmakeDir = readdirSync(join(sdk, "cmake")).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })).pop();
-  if (!cmakeDir) throw new Error(`no CMake in ${join(sdk, "cmake")}: install the SDK's cmake`);
-  const bin = join(sdk, "cmake", cmakeDir, "bin");
-  const build = join(work, "build");
-  rmSync(build, { recursive: true, force: true });
-  run(join(bin, "cmake"), ["-S", join(ROOT, "client/hermes-host/engine/android"), "-B", build, ...ENGINE_ANDROID_CMAKE,
-    `-DCMAKE_MAKE_PROGRAM=${join(bin, "ninja")}`, `-DCMAKE_TOOLCHAIN_FILE=${join(ndk, "build/cmake/android.toolchain.cmake")}`,
-    `-DANDROID_PLATFORM=android-${ANDROID_API}`, `-DHERMES_SO=${join(hermes, "jni/arm64-v8a/libhermes.so")}`,
-    `-DHERMES_INCLUDE=${join(hermes, "prefab/modules/libhermes/include")}`, `-DSHELL_SO=${shell}`]);
-  run(join(bin, "cmake"), ["--build", build]);
-  for (const name of ["libstillfail_hermes.so", "libjsi.so"]) copyFileSync(join(build, name), join(out, name));
-  const sysroot = join(ndk, "toolchains/llvm/prebuilt", osPlatform() === "darwin" ? "darwin-x86_64" : "linux-x86_64", "sysroot");
-  copyFileSync(join(sysroot, "usr/lib/aarch64-linux-android/libc++_shared.so"), join(out, "libc++_shared.so"));
-}
-/// hermes-android's AAR at HERMES.rn: Gradle's cache where it has it, else downloaded once into `work`.
-function hermesAar(work: string): string {
-  const name = `hermes-android-${HERMES.rn}-release.aar`;
-  const cache = join(homedir(), ".gradle/caches/modules-2/files-2.1/com.facebook.react/hermes-android", HERMES.rn);
-  if (existsSync(cache)) {
-    const found = findFile(cache, (p) => p.endsWith(`/${name}`));
-    if (found) return found;
-  }
-  const aar = join(work, name);
-  if (!existsSync(aar)) {
-    run("curl", ["-fsSL", "--retry", "5", "--retry-all-errors", "--retry-delay", "5", "-o", `${aar}.part`,
-      `https://repo1.maven.org/maven2/com/facebook/react/hermes-android/${HERMES.rn}/${name}`]);
-    renameSync(`${aar}.part`, aar);
-  }
-  return aar;
-}
-/// Hermes for Windows from a Mac: the hermesc it compiles its own JS with built for the Mac first (Hermes's cross build
-/// imports it), then a CMake toolchain of clang-cl, lld-link and llvm-lib on xwin's SDK and CRT (the release CRT: xwin
-/// has no debug one, so CMake's own test compiles are release builds too).
-function hermesCross(src: string, work: string, t: Target = "win32-x64"): string[] {
-  const env = xwinEnv();
-  const sdk = join(env.XWIN_CACHE_DIR, "xwin");
-  const triple = WIN_TRIPLE(t);
-  const arch = t === "win32-x64" ? "x86_64" : "aarch64";
-  if (!existsSync(join(sdk, "crt", "lib", arch))) run("cargo", ["xwin", "env", "--target", triple], { env: rustEnv(env), stdio: ["ignore", "ignore", process.stderr] });
-  if (!existsSync(join(sdk, "crt", "lib", arch))) throw new Error(`no Windows SDK for ${arch} in ${sdk} (cargo-xwin's)`);
-  const host = join(work, "hermesc-host");
-  run("cmake", ["-S", src, "-B", host, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DHERMES_ENABLE_DEBUGGER=OFF", "-DHERMES_ENABLE_TEST_SUITE=OFF"]);
-  run("cmake", ["--build", host, "--target", "hermesc"]);
-  const inc = ["crt/include", "sdk/include/ucrt", "sdk/include/um", "sdk/include/shared"].map((d) => `/imsvc${join(sdk, d)}`).join(" ");
-  const libs = [`crt/lib/${arch}`, `sdk/lib/um/${arch}`, `sdk/lib/ucrt/${arch}`].map((d) => `/libpath:${join(sdk, d)}`).join(" ");
-  const toolchain = join(work, "clang-cl-windows.cmake");
-  writeFileSync(toolchain, [
-    "set(CMAKE_SYSTEM_NAME Windows)",
-    `set(CMAKE_SYSTEM_PROCESSOR ${t === "win32-x64" ? "AMD64" : "ARM64"})`,
-    `set(CMAKE_C_COMPILER ${LLVM}/clang-cl)`,
-    `set(CMAKE_CXX_COMPILER ${LLVM}/clang-cl)`,
-    `set(CMAKE_LINKER ${existsSync(join(LLVM, "lld-link")) ? join(LLVM, "lld-link") : "/opt/homebrew/bin/lld-link"})`,
-    `set(CMAKE_AR ${LLVM}/llvm-lib)`,
-    `set(CMAKE_RC_COMPILER ${LLVM}/llvm-rc)`,
-    `set(CMAKE_MT ${LLVM}/llvm-mt)`,
-    `set(CMAKE_C_FLAGS_INIT "--target=${triple} ${inc}")`,
-    `set(CMAKE_CXX_FLAGS_INIT "--target=${triple} ${inc}")`,
-    ...["EXE", "SHARED", "MODULE"].map((k) => `set(CMAKE_${k}_LINKER_FLAGS_INIT "${libs} /manifest:no")`),
-    "set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)",
-    "set(CMAKE_TRY_COMPILE_CONFIGURATION Release)",
-    "set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)",
-    "set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)",
-    "",
-  ].join("\n"));
-  return ["-G", "Ninja", `-DCMAKE_TOOLCHAIN_FILE=${toolchain}`, "-DCMAKE_BUILD_TYPE=Release", "-DHERMES_ENABLE_DEBUGGER=OFF", "-DHERMES_ENABLE_TEST_SUITE=OFF", `-DIMPORT_HERMESC=${join(host, "ImportHermesc.cmake")}`];
-}
 const P = (name: string): Part => PARTS[name] ?? fail(`no such part: ${name} (${Object.keys(PARTS).join(", ")})`);
 const inputsFor = (p: Part, t: Target): string[] => (typeof p.inputs === "function" ? p.inputs(t) : p.inputs ?? []);
 /// Built only on Windows (msvc).
@@ -1159,7 +1170,7 @@ const onWindows = (part: string, t: Target): boolean => WIN(t) && P(part).msvc =
 /// Built only on Linux, a machine of the target's (msvc's Linux targets: the prebuild workflow's Ubuntu): never by the
 /// Mac's natives job nor Windows'.
 const onLinux = (part: string, t: Target): boolean => LINUX(t) && P(part).msvc === true;
-/// This machine's when the part is built for it, else the part's first target (Android's shell and engine on a Mac).
+/// This machine's when the part is built for it, else the part's first target (Android's shell on a Mac).
 const defaultTarget = (part: string): Target => {
   const { targets } = P(part);
   let here: Target | null = null;
@@ -1191,6 +1202,11 @@ export type Tree = { root: string; staged: [string, string][]; dirty: string[]; 
 let checkout: Tree | null = null;
 /// Whether this process reads its parts' inputs off that listing: main's, for the commands of many parts.
 let useTree = false;
+/// A process asking the keys of many parts and targets that does not come through main (a test): their inputs, and
+/// those of the parts their recipes name, read off that one listing too.
+export function readInputsOffListing(): void {
+  useTree = true;
+}
 export function tree(root: string): Tree {
   const staged: [string, string][] = [];
   for (const line of git(["ls-files", "-s", "-z"], undefined, root).split("\0")) {
@@ -1757,6 +1773,7 @@ function buildHere(part: string, target: Target, k: string): string {
   const tmp = fresh(part);
   try {
     P(part).build(target, tmp);
+    if (target === "darwin-arm64") verifyDarwinBuiltOutput(part, tmp);
   } catch (e) {
     rmSync(tmp, { recursive: true, force: true });
     throw e;
@@ -1812,7 +1829,7 @@ async function lockedAsync<T>(dir: string, f: () => Promise<T>): Promise<T> {
   const release = acquire(dir);
   try { return await f(); } finally { release(); }
 }
-/// For the builds of other parts (the engine needs the shell): synchronously, from the cache or built.
+/// For the builds of other parts (one that needs another): synchronously, from the cache or built.
 function ensure(part: string, target: Target): string {
   const k = key(part, target);
   const dir = cached(part, target, k);
@@ -1832,10 +1849,13 @@ function run(cmd: string, args: string[], options: SpawnSyncOptions = {}) {
   if (done.error) throw done.error;
   if (done.status !== 0) throw new Error(`${cmd} ${args.join(" ")}: exit ${done.status ?? done.signal}`);
 }
-function rustEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+// Cargo and every build.rs it runs get the environment without PION_TOKEN: the Pion builders' credential
+// (pionGitAuthEnv) is theirs alone, even where one `ensure` builds Rust and Pion parts side by side.
+export function rustEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const home = homedir();
+  const { PION_TOKEN: _pionToken, ...baseEnv } = process.env;
   return {
-    ...process.env,
+    ...baseEnv,
     PATH: [join(home, ".cargo/bin"), "/opt/homebrew/bin", process.env.PATH].join(delimiter),
     RUSTUP_TOOLCHAIN: TOOLCHAIN,
     CARGO_INCREMENTAL: "0",
@@ -2521,7 +2541,7 @@ async function main(argv: string[]) {
       const wanted: [string, Target][] = [];
       for (const a of args.filter((a) => a !== "--release")) { const [p, t] = a.split(":"); wanted.push(pair(t ? [p!, t] : [p!])); }
       // (none named: Windows' parts this machine builds, a Windows one's own machine's alone (x64 Windows builds no
-      // ARM64 shell or engine), a Mac's all of them, cross)
+      // ARM64 shell), a Mac's all of them, cross)
       if (wanted.length === 0) for (const [p, t] of ours()) if (onWindows(p, t) && (osPlatform() !== "win32" || t === host())) wanted.push([p, t]);
       const work = join(tmpdir(), `stillfail-prebuild-${process.pid}`);
       mkdirSync(join(work, "natives"), { recursive: true });

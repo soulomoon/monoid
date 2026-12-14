@@ -369,20 +369,20 @@ export function repairConversations(db: DatabaseSync): void {
 
 /// When `deleteSession` deletes an anchor, move remaining members' `conv` and `threads.home` to the earliest
 /// `(created_at, key)` remaining member. Must run inside `deleteSession`'s transaction.
-export function reanchorOnDeleteInTx(db: DatabaseSync, deletedKey: string): { sessions: string[]; threads: number[] } {
+export function reanchorOnDeleteInTx(db: DatabaseSync, deletedKey: string): { sessions: string[]; threads: number[]; newAnchor: string | null } {
   const rest = db.prepare(
     `SELECT key, created_at FROM sessions
      WHERE conv = ?1 AND key != ?1 AND ${OWNED_WS_SQL}
      ORDER BY created_at, key`,
   ).all(deletedKey) as { key: string; created_at: number }[];
-  if (rest.length === 0) return { sessions: [], threads: [] };
+  if (rest.length === 0) return { sessions: [], threads: [], newAnchor: null };
   const newAnchor = rest[0]!.key;
   db.prepare(`UPDATE sessions SET conv = ?1 WHERE conv = ?2 AND key != ?2 AND ${OWNED_WS_SQL}`).run(newAnchor, deletedKey);
   const homeRows = db.prepare("SELECT id FROM threads WHERE home = ?").all(deletedKey) as { id: number }[];
   if (homeRows.length > 0) {
     db.prepare("UPDATE threads SET home = ? WHERE home = ?").run(newAnchor, deletedKey);
   }
-  return { sessions: rest.map((r) => r.key), threads: homeRows.map((r) => r.id) };
+  return { sessions: rest.map((r) => r.key), threads: homeRows.map((r) => r.id), newAnchor };
 }
 
 /// Extracts `(channel, threadTs)` from a `scope = 'thread'` session key (`<connect>:<channel>:<threadTs>`).

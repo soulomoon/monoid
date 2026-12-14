@@ -305,3 +305,38 @@ test("an administrator can abort a pending transfer over Station without a Hub l
   await assert.rejects(Effect.runPromise(resume), (error: unknown) => error instanceof CoreError && error.code === "hub_connectors_unavailable");
   assert.equal(calls.length, 1);
 });
+
+test("a Hub model edit sends the original revision and refreshes from the Hub, never a station", async (t) => {
+  const runner = new Runner(testClock().clock);
+  t.after(() => runner.shutdown());
+  const wire = new HubStationWire({ request: () => Effect.fail(new CoreError("offline", "offline")) }, {
+    host: {} as Host, runner, pqKey: makeClientHubPqKey(new Uint8Array(32)), hubFor: () => null,
+  });
+  const calls: unknown[] = [];
+  const bind = { runtime: "codex", model: "gpt-6.3-astra", effort: "medium" };
+  let role = "admin";
+  const refreshed = Promise.withResolvers<void>();
+  wire.connectorsAvailable = () => true;
+  wire.connector = (workspace, method, body, guard) => Effect.sync(() => {
+    assert.equal(guard?.(), true);
+    calls.push([workspace, method, body]);
+    if (method === "connect.upsert") return { revision: 4 };
+    assert.equal(method, "connect.list");
+    refreshed.resolve();
+    return { connects: [{ connectId: "bot", kind: "slack", revision: 4, bind }] };
+  });
+  const connectors = new HubConnectors({
+    runner, workspaces: { owner: () => "account" }, pendingAuthConfirm: new Map(),
+    data: { shared: () => ({ role }) }, stations: { requests: { wire } },
+    store: { authGen: { workspaceAuthGen: () => 1 }, isAuthorized: () => true },
+  } as unknown as Inner);
+  const op = hubOperation("connect.hubUpsert", { workspace: "ws", id: "bot", revision: 3, config: { bind } });
+  assert.ok(op);
+  await Effect.runPromise(connectors.run(op));
+  await refreshed.promise;
+  assert.deepEqual(calls, [["ws", "connect.upsert", { connectId: "bot", expectedRev: 3, config: { bind } }], ["ws", "connect.list", {}]]);
+  assert.deepEqual(connectors.shown("ws").rows[0]?.bind, bind);
+  role = "member";
+  await assert.rejects(Effect.runPromise(connectors.run(op)), (error: unknown) => error instanceof CoreError && error.code === "hub_connectors_unavailable");
+  assert.equal(calls.length, 2);
+});

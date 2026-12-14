@@ -1,0 +1,269 @@
+import "base_codec"
+import "js_json"
+
+// CommaBridge sends requests to workers and keeps changes for the index keeper.
+pub fn CommaBridge::set_auth_failed(self : CommaBridge, connect_id : String, sig : String) -> Unit {
+  let m = self.auth_failed.lock()
+  m.set(connect_id, sig)
+  self.auth_failed.unlock()
+}
+
+pub fn CommaBridge::clear_auth_failed(self : CommaBridge, connect_id : String) -> Unit {
+  let m = self.auth_failed.lock()
+  let _ = m.remove(connect_id)
+  self.auth_failed.unlock()
+}
+
+pub fn CommaBridge::is_auth_failed(self : CommaBridge, connect_id : String, sig : String) -> Bool {
+  let m = self.auth_failed.lock()
+  let matched = match m.get(connect_id) {
+    Some(prev) => prev == sig
+    None => false
+  }
+  self.auth_failed.unlock()
+  matched
+}
+
+pub fn CommaBridge::register_worker(self : CommaBridge, connect_id : String, ch : Channel[CommaOutboundCmd]) -> Unit {
+  let m = self.workers.lock()
+  m.set(connect_id, ch)
+  self.workers.unlock()
+}
+
+pub fn CommaBridge::unregister_worker(self : CommaBridge, connect_id : String) -> Unit {
+  let m = self.workers.lock()
+  let _ = m.remove(connect_id)
+  self.workers.unlock()
+}
+
+pub fn CommaBridge::has_worker(self : CommaBridge, connect_id : String) -> Bool {
+  let m = self.workers.lock()
+  let ok = m.get(connect_id).is_some()
+  self.workers.unlock()
+  ok
+}
+
+pub fn CommaBridge::reconcile_connects(self : CommaBridge) -> Unit {
+  let _ = self.reconcile_ver.fetch_add(1)
+}
+
+pub fn CommaBridge::send_outbound(self : CommaBridge, connect_id : String, cmd : CommaOutboundCmd) -> Result[Unit, String] {
+  let m = self.workers.lock()
+  let ch_opt = m.get(connect_id)
+  self.workers.unlock()
+  match ch_opt {
+    Some(ch) => if ch.send(move cmd) { Ok(()) } else { Err("comma connect " + connect_id + " is closed") }
+    None if connect_id.contains("@") => if self.relayed_out.send(CommaRelayedOut::{ connect_id: connect_id, cmd: move cmd }) { Ok(()) } else { Err("comma connect " + connect_id + " is closed") }
+    None => Err("comma connect " + connect_id + " is not connected")
+  }
+}
+
+// A chat here moved (`fast`) or the agents spent: the keeper told once until it takes it, never waited on.
+pub fn CommaBridge::nudge_index(self : CommaBridge, fast : Bool) -> Unit {
+  let n = if fast { self.index_fast } else { self.index_usage }
+  if self.index_kept.load() > 0 && n.fetch_add(1) == 0 { let _ = self.index_in.send(CommaIndexAsk::Changed("", fast)) }
+}
+
+// The most distinct change notices kept at once: past it, any chat moved (comma/stats.ts `MOVED_MOST` bounds a build).
+let INDEX_MOVED_MOST : Int = 256
+
+// Map iteration need not follow insertion order. Both take and overflow preserve the first telling's order.
+fn moved_in_order(m : Map[String, Int]) -> Array[String] {
+  let out : Array[String] = []
+  for _ in 0..<m.length() { out.push("") }
+  for text in m.keys() { out[m[text]] = text }
+  out
+}
+
+fn CommaBridge::keep_moved(self : CommaBridge, said : base_codec::Json) -> Unit {
+  // Repeated notices are idempotent until take_moved. Match the entire notice, including workspace and usage.
+  let text = base_codec::json_stringify(said)
+  let m = self.index_moved.lock()
+  if m.contains(text) {
+    self.index_moved.unlock()
+    return
+  }
+  if m.length() >= INDEX_MOVED_MOST {
+    // (any chat moved; the stations whose spending changed are still said, each once: a build of every chat reads no
+    // station's usage)
+    let spent : Array[String] = []
+    let keep = fn(x : base_codec::Json) -> Unit {
+      if base_codec::json_get(x, "usage") is Some(base_codec::Json::Bool(true)) {
+        let one = base_codec::json_stringify(base_codec::json_obj([("ws", base_codec::json_get(x, "ws").unwrap_or(base_codec::json_str(""))), ("station", base_codec::json_get(x, "station").unwrap_or(base_codec::json_str(""))), ("threads", base_codec::json_arr([])), ("sessions", base_codec::json_arr([])), ("usage", base_codec::json_bool(true))]))
+        if !spent.contains(one) { spent.push(one) }
+      }
+    }
+    for t in moved_in_order(m) { match base_codec::json_parse(t) { Ok(x) => keep(x); Err(_) => () } }
+    keep(said)
+    m.clear()
+    m.set("{\"all\":true}", 0)
+    for one in spent { m.set(one, m.length()) }
+  } else {
+    m.set(text, m.length())
+  }
+  self.index_moved.unlock()
+}
+
+// What moved of this station's chats as the store tells it (store/rows.ts `StoreChange` rows, comma/module.ts
+// `movedOf`): a chat (its messages, title, archiving, cards, who read it), a session (its turns, its model: every chat
+// it is in), a chat gone or handed away; a session gone, any chat (its chats are gone with it). Kept for the keeper's
+// next chats-only build, which reads those chats alone, and told it once as `nudge_index` tells it.
+pub fn CommaBridge::nudge_rows(self : CommaBridge, rows : Array[base_codec::Json]) -> Unit {
+  let threads : Array[base_codec::Json] = []
+  let sessions : Array[base_codec::Json] = []
+  let mut all = false
+  let take = fn(c : base_codec::Json, k : String, into : Array[base_codec::Json], num : Bool) -> Bool {
+    match base_codec::json_get(c, k) {
+      Some(v) => match v {
+        base_codec::Json::Num(_, _) => if num { into.push(v); true } else { false }
+        base_codec::Json::Str(_) => if num { false } else { into.push(v); true }
+        _ => false
+      }
+      None => false
+    }
+  }
+  for c in rows {
+    let kind = match base_codec::json_get(c, "type") { Some(base_codec::Json::Str(t)) => t; _ => "" }
+    if kind == "session" {
+      let _ = take(c, "key", sessions, false)
+    } else if kind == "thread" || kind == "threadRemoved" {
+      let _ = take(c, "id", threads, true)
+    } else if kind == "read" {
+      let _ = take(c, "thread", threads, true)
+    } else if kind == "moved" {
+      if take(c, "thread", threads, true) {
+        let _ = take(c, "key", sessions, false)
+      } else {
+        all = true
+      }
+    } else if kind == "sessionRemoved" {
+      all = true
+    }
+  }
+  if !all && threads.length() == 0 && sessions.length() == 0 {
+    return ()
+  }
+  if all {
+    self.keep_moved(base_codec::json_obj([("all", base_codec::json_bool(true))]))
+  } else {
+    self.keep_moved(base_codec::json_obj([("ws", base_codec::json_str("")), ("station", base_codec::json_str("")), ("threads", base_codec::json_arr(threads)), ("sessions", base_codec::json_arr(sessions))]))
+  }
+  let _ = self.index_keyed.fetch_add(1)
+  self.nudge_index(true)
+}
+
+// Something here moved that is not known by key (the sessions actor's own write told by no row): any chat.
+pub fn CommaBridge::nudge_all(self : CommaBridge) -> Unit {
+  self.keep_moved(base_codec::json_obj([("all", base_codec::json_bool(true))]))
+  self.nudge_index(true)
+}
+
+// Another station's `comma.changed` in workspace `ws`: what moved of its chats (`threads`, `sessions`), or (neither
+// said, a station from before) any chat of it, and whether its spending changed (`usage`; a station from before says
+// nothing of it), kept and told the keeper together: a `Changed` with nothing kept builds nothing, so nothing else
+// sends it (as `nudge_rows` and `nudge_all` for this station's own).
+pub fn CommaBridge::changed_there(self : CommaBridge, ws : String, station : String, request : base_codec::Json) -> Unit {
+  if self.index_kept.load() == 0 {
+    return
+  }
+  self.moved_there(ws, station, request)
+  let _ = self.index_in.send(CommaIndexAsk::Changed(ws, true))
+}
+
+fn CommaBridge::moved_there(self : CommaBridge, ws : String, station : String, request : base_codec::Json) -> Unit {
+  let fields : Array[(String, base_codec::Json)] = [("ws", base_codec::json_str(ws)), ("station", base_codec::json_str(station))]
+  let threads : Array[base_codec::Json] = []
+  let sessions : Array[base_codec::Json] = []
+  let mut keyed = false
+  match base_codec::json_get(request, "threads") {
+    Some(base_codec::Json::Arr(xs)) => {
+      keyed = true
+      for x in xs {
+        match x {
+          // (a chat's id: a positive safe integer, as Node's `Number.isSafeInteger(t) && t > 0`)
+          base_codec::Json::Num(n, _) => if js_json::is_safe_integer(n) && n > 0.0 { threads.push(x) }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  match base_codec::json_get(request, "sessions") {
+    Some(base_codec::Json::Arr(xs)) => {
+      keyed = true
+      for x in xs {
+        match x {
+          base_codec::Json::Str(_) => sessions.push(x)
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  if keyed {
+    fields.push(("threads", base_codec::json_arr(threads)))
+    fields.push(("sessions", base_codec::json_arr(sessions)))
+  } else {
+    fields.push(("whole", base_codec::json_bool(true)))
+  }
+  if base_codec::json_get(request, "usage") is Some(base_codec::Json::Bool(true)) {
+    fields.push(("usage", base_codec::json_bool(true)))
+  }
+  self.keep_moved(base_codec::json_obj(fields))
+}
+
+// What moved, taken by the keeper (`keep_moved`'s, in order).
+pub fn CommaBridge::take_moved(self : CommaBridge) -> Array[String] {
+  let m = self.index_moved.lock()
+  let out = moved_in_order(m)
+  m.clear()
+  self.index_moved.unlock()
+  out
+}
+
+// Whether what moved here was told by key since this was last asked (the sessions actor's look at its own writes).
+pub fn CommaBridge::take_keyed(self : CommaBridge) -> Bool {
+  let n = self.index_keyed.load()
+  if n != 0 { let _ = self.index_keyed.fetch_add(-n) }
+  n != 0
+}
+
+// The keeper taking the changes `nudge_index` told: those after it are told anew.
+pub fn CommaBridge::took_changes(self : CommaBridge, fast : Bool) -> Unit {
+  let n = if fast { self.index_fast } else { self.index_usage }
+  while true { let left = n.load(); if left == 0 { break }; let _ = n.fetch_add(-left) }
+}
+
+// Lock-free, non-blocking coalesced metadata signal: increments monotonic version counter (never blocks sessions actor).
+pub fn CommaBridge::push_metadata_all(self : CommaBridge) -> Unit {
+  let _ = self.meta_ver.fetch_add(1)
+}
+
+pub fn CommaBridge::disconnect(self : CommaBridge, connect_id : String, reason : String) -> Unit {
+  let _ = self.send_outbound(connect_id, CommaOutboundCmd::Disconnect(reason))
+}
+
+pub fn CommaBridge::start_rpc(self : CommaBridge, connect_id : String, kind : CommaRpcKind) -> Result[Channel[Result[String, String]], String] {
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  let rpc = CommaInboundRpc::{ connect_id: connect_id, kind: move kind, reply: reply }
+  if !self.rpc_in.send(move rpc) {
+    return Err("sessions actor unavailable")
+  }
+  Ok(reply)
+}
+
+pub fn CommaBridge::call_rpc(self : CommaBridge, connect_id : String, kind : CommaRpcKind) -> Result[String, String] {
+  let reply = self.start_rpc(connect_id, move kind)?
+  match reply.recv() {
+    Some(r) => r
+    None => Err("sessions actor closed")
+  }
+}
+
+// Non-blocking fire-and-forget RPC: never blocks a connect worker during station shutdown
+// while the sessions actor is already stopping and joining workers.
+pub fn CommaBridge::notify_rpc(self : CommaBridge, connect_id : String, kind : CommaRpcKind) -> Bool {
+  let reply : Channel[Result[String, String]] = Channel::new(1)
+  let rpc = CommaInboundRpc::{ connect_id: connect_id, kind: move kind, reply: reply }
+  self.rpc_in.send(move rpc)
+}

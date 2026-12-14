@@ -1,0 +1,93 @@
+// Unit tests verifying POST /threads/:id/messages helpers take any number of attachments (only the request body's size
+// bounds them), accept <=20 quotes and explicitly reject >20 quotes with the canonical errorCode (matching hub.ts).
+
+import "base_codec"
+import "js_json"
+import "reader_serve"
+import "sql_db"
+import "station_ops"
+import "station_store"
+import "station_sys"
+
+test "message_attachments takes more than 20; quotes_of and card-prep guard accept 20 quotes and reject >20" {
+  let dir = rl_temp_dir("route-attachments-quotes-cap")
+  let data = dir + "/data"
+  let ws = data + "/ws"
+  debug_assert(station_sys::mkdir_p(data + "/uploads") && station_sys::mkdir_p(ws + "/uploads"), "mkdir dirs")
+  let st = match station_store::Store::open(data + "/stillfail.db") { Ok(s) => s; Err(e) => panic(e.message) }
+  let db = st.db
+  let _ = station_store::install_card_post_index(db)
+  let now = 1760000000000L
+  debug_assert(
+    db.run(
+      "INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,created_at,last_active_at,created_by) VALUES('s1','stillfail','thread','claude','cc',?1,'tok1',?2,?2,'lin@example.com')",
+      [base_codec::json_str(ws), sql_db::int64_to_json(now)],
+    ).is_ok(),
+    "insert session",
+  )
+  let tid = match db.first("INSERT INTO threads(surface,channel,thread_ts,home,created_at) VALUES('chat','CHAT','t-cap','s1',?1) RETURNING id", [sql_db::int64_to_json(now)]) {
+    Ok(Some(r)) => match sql_db::row_val(r, "id") { Num(v, _) => v.to_int64(); _ => panic("tid") }
+    _ => panic("insert thread")
+  }
+  debug_assert(
+    db.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,'s1','chat',?2)", [sql_db::int64_to_json(tid), sql_db::int64_to_json(now)]).is_ok(),
+    "insert thread_session",
+  )
+
+  let att21 : Array[base_codec::Json] = []
+  for i in 0..<21 {
+    let name = "f-" + i.to_string() + ".txt"
+    let p = ws + "/uploads/" + name
+    debug_assert(station_sys::write_file_atomic(p, "hello".to_bytes()), "write attachment")
+    let obj = base_codec::json_obj([("name", base_codec::json_str(name)), ("path", base_codec::json_str(p)), ("size", base_codec::json_int(5))])
+    att21.push(obj)
+  }
+
+  // Attachments have no count cap: 21 all pass.
+  match message_attachments(db, data, tid, base_codec::json_arr(att21)) {
+    Ok(Some(s)) => match base_codec::json_parse(s) {
+      Ok(Arr(xs)) => debug_assert(xs.length() == 21, "expected 21 attachments")
+      _ => panic("expected json array")
+    }
+    Ok(None) => panic("expected 21 attachments, got none")
+    Err(e) => panic("expected 21 attachments to succeed: " + e)
+  }
+
+  // Quotes: 20 passes, 21 fails with station.admin.tooManyQuotes.
+  let q20 : Array[base_codec::Json] = []
+  let q21 : Array[base_codec::Json] = []
+  for i in 0..<21 {
+    let q = base_codec::json_obj([("text", base_codec::json_str("q-" + i.to_string())), ("ts", base_codec::json_str("1.1"))])
+    if i < 20 { q20.push(q) }
+    q21.push(q)
+  }
+  match reader_serve::quotes_of(Some(js_json::jval_from_json(base_codec::json_arr(q20))), default_author="Message") {
+    Ok(xs) => debug_assert(xs.length() == 20, "expected 20 quotes")
+    Err(e) => panic("expected 20 quotes to succeed: " + e)
+  }
+  match reader_serve::quotes_of(Some(js_json::jval_from_json(base_codec::json_arr(q21))), default_author="Message") {
+    Err(e) => debug_assert(e == "station.admin.tooManyQuotes", "expected tooManyQuotes, got: " + e)
+    Ok(_) => panic("expected 21 quotes to fail")
+  }
+
+  // Unprepared thread with pending card skips async card_posts prep when quotes > 20, never for many attachments.
+  let card_json = "{\"type\":\"options\",\"options\":[{\"label\":\"no\",\"action\":\"close\"}]}"
+  debug_assert(db.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,card,at) VALUES(?1,1,'message','1.1','agent','s1','choose',?2,1)", [sql_db::int64_to_json(tid), base_codec::json_str(card_json)]).is_ok(), "insert card")
+  debug_assert(db.run("DELETE FROM card_post_scopes WHERE thread=?1", [sql_db::int64_to_json(tid)]).is_ok(), "del scope")
+  debug_assert(db.run("DELETE FROM card_posts WHERE thread=?1", [sql_db::int64_to_json(tid)]).is_ok(), "del posts")
+  let body20q = base_codec::json_stringify(base_codec::json_obj([("text", base_codec::json_str("no")), ("quotes", base_codec::json_arr(q20))]))
+  let body21q = base_codec::json_stringify(base_codec::json_obj([("text", base_codec::json_str("no")), ("quotes", base_codec::json_arr(q21))]))
+  let body21a_q = base_codec::json_stringify(base_codec::json_obj([("text", base_codec::json_str("no")), ("attachments", base_codec::json_arr(att21)), ("quotes", base_codec::json_arr([q20[0]]))]))
+  debug_assert(message_needs_card_posts_prep(db, tid.to_string(), body20q) == Some(tid), "20 quotes still triggers card prep")
+  debug_assert(message_needs_card_posts_prep(db, tid.to_string(), body21q).is_none(), "21 quotes skips card prep")
+  debug_assert(message_needs_card_posts_prep(db, tid.to_string(), body21a_q) == Some(tid), "21 attachments still triggers card prep")
+
+  // Catalog & coded 400 refusal payload match Node's keys.
+  let q_en = station_ops::tr(station_ops::Lang::En, "station.admin.tooManyQuotes", [])
+  debug_assert(q_en == "Too many quotes (at most 20)", "en quote word: " + q_en)
+  let rep_q = coded(400, q_en, "station.admin.tooManyQuotes")
+  debug_assert(rep_q.status == 400 && rep_q.body.contains("\"station.admin.tooManyQuotes\""), "coded quote refusal: " + rep_q.body)
+
+  st.close()
+  rl_rm_tree(dir)
+}

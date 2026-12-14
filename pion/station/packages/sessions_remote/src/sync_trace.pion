@@ -1,0 +1,153 @@
+// One observer per actual sync, never per waiter. Durations include local queueing
+// and the return to #remote. They do not establish delivery or execution by a peer.
+import "base_codec"
+import "effect"
+import "sessions_core"
+
+struct SyncStage {
+  name : String
+  mut count : Int
+  mut max_ms : Int64
+}
+
+fn SyncStage::new(name : String) -> SyncStage {
+  SyncStage::{ name: name, count: 0, max_ms: 0L }
+}
+
+struct SyncTrace {
+  wall_ms : () -> Int64
+  stages : Array[SyncStage]
+  put : SyncStage
+  mut bytes_count : Int
+  mut failure : String
+  mut finished : Bool
+}
+
+fn SyncTrace::new(wall_ms : () -> Int64) -> SyncTrace {
+  let put = SyncStage::new("put")
+  SyncTrace::{
+    wall_ms: wall_ms,
+    stages: [
+      SyncStage::new("begin"),
+      SyncStage::new("manifest"),
+      SyncStage::new("base"),
+      put,
+      SyncStage::new("commit"),
+      SyncStage::new("abort"),
+    ],
+    put: put,
+    bytes_count: 0,
+    failure: "",
+    finished: false,
+  }
+}
+
+// The exact words of peer_stream.pion and peer_late_words (peer.ts lateWords).
+// Never copy a message, a method supplied by a caller or an error object into a span.
+fn sync_error_class(e : effect::EffectError) -> String {
+  // A structured timeout alone says nothing about delivery or where time ran out.
+  match sessions_core::decode_asked_error(e) {
+    Some(a) => {
+      if sessions_core::field_of(a.cause, "timedOut") is base_codec::Json::Bool(true) { return "timeout" }
+      let kind = sessions_core::text_of(a.cause, "kind")
+      if kind != "" && kind != "Error" { return "other" }
+    }
+    None => return "other"
+  }
+  match sessions_core::error_message(e) {
+    "the other station did not answer: its connection timed out" => "connection_timeout"
+    "peer request timed out" => "peer_timeout"
+    "peer request timed out; execution may have happened — query the same task key" => "ambiguous_timeout"
+    _ => "other"
+  }
+}
+
+fn SyncTrace::observe(
+  self : SyncTrace,
+  stage : SyncStage,
+  bytes : Bool,
+  k : (effect::Exit[base_codec::Json]) -> Unit,
+) -> (effect::Exit[base_codec::Json]) -> Unit {
+  stage.count += 1
+  if bytes { self.bytes_count += 1 }
+  let start = (self.wall_ms)()
+  fn(ex : effect::Exit[base_codec::Json]) -> Unit {
+    if !self.finished {
+      let elapsed = (self.wall_ms)() - start
+      if elapsed > stage.max_ms { stage.max_ms = elapsed }
+      // Abort is best effort. A bytes refusal retries inline, possibly after repacking.
+      if stage.name != "abort" && self.failure == "" {
+        match ex {
+          effect::Exit::Failed(e) => {
+            if !(bytes && is_no_bytes_error(e)) { self.failure = stage.name }
+          }
+          effect::Exit::Interrupted => self.failure = stage.name
+          _ => ()
+        }
+      }
+    }
+    k(ex)
+  }
+}
+
+fn SyncTrace::wrap(self : SyncTrace, host : RemoteHost) -> RemoteHost {
+  RemoteHost::{
+    ..host,
+    ask_k: fn(station : String, req : base_codec::Json, k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+      let method = sessions_core::text_of(req, "method")
+      for stage in self.stages {
+        if method == "sync." + stage.name {
+          (host.ask_k)(station, req, self.observe(stage, false, k))
+          return
+        }
+      }
+      // sync.have is an optional reuse probe, not a failed transfer.
+      (host.ask_k)(station, req, k)
+    },
+    rnode_fn: fn(f : String, args : Array[base_codec::Json], k : (effect::Exit[base_codec::Json]) -> Unit) -> Unit {
+      if f == "syncPut" {
+        let bytes = args.length() >= 4 && (args[3] is base_codec::Json::Bool(true))
+        (host.rnode_fn)(f, args, self.observe(self.put, bytes, k))
+      } else {
+        (host.rnode_fn)(f, args, k)
+      }
+    },
+  }
+}
+
+fn SyncTrace::finish(self : SyncTrace, ctx : RemoteCtx, start : Int64, ex : effect::Exit[base_codec::Json]) -> Unit {
+  if self.finished { return }
+  self.finished = true
+  if ctx.gen.counters.sealed { return }
+  let end = (self.wall_ms)()
+  let attrs : Array[(String, base_codec::Json)] = []
+  for stage in self.stages {
+    let prefix = "stillfail.sync." + stage.name
+    attrs.push((prefix + ".count", sessions_core::jint(stage.count)))
+    attrs.push((prefix + ".max_ms", base_codec::json_int64(stage.max_ms)))
+  }
+  attrs.push(("stillfail.sync.put.bytes_count", sessions_core::jint(self.bytes_count)))
+  attrs.push(("stillfail.sync.put.inline_count", sessions_core::jint(self.put.count - self.bytes_count)))
+  let failed = match ex {
+    effect::Exit::Succeeded(_) => false
+    effect::Exit::Failed(e) => {
+      let phase = if self.failure == "" { "local" } else { self.failure }
+      attrs.push(("stillfail.sync.failure_stage", sessions_core::jstr(phase)))
+      attrs.push(("stillfail.sync.error", sessions_core::jstr(sync_error_class(e))))
+      true
+    }
+    effect::Exit::Interrupted => {
+      let phase = if self.failure == "" { "unknown" } else { self.failure }
+      attrs.push(("stillfail.sync.failure_stage", sessions_core::jstr(phase)))
+      attrs.push(("stillfail.sync.error", sessions_core::jstr("other")))
+      true
+    }
+  }
+  ctx.tell_trace(remote_key, base_codec::json_obj([
+    ("name", sessions_core::jstr("station.task.sync")),
+    ("startMs", base_codec::json_int64(start)),
+    ("endMs", base_codec::json_int64(if end < start { start } else { end })),
+    ("attributes", base_codec::json_obj(attrs)),
+    ("failed", sessions_core::jbool(failed)),
+  ]))
+}

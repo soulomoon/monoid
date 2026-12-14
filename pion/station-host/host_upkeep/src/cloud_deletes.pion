@@ -1,0 +1,263 @@
+// Session deletion must not wait for an upload. On startup the archive worker
+// wakes both deletion workers if it finds pending work. They also drain the
+// durable queue on deletion, a settings change, or a retry deadline.
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_replica"
+import "station_store"
+
+let DELETE_ROUTES : Mutex[Array[station_store::DeleteRoutes]] = Mutex::new([])
+let DELETE_WAKE : host_runtime::BoundedChan[Bool] = host_runtime::BoundedChan::new(2)
+let DELETE_SETTINGS : AtomicInt = AtomicInt::new(0)
+
+let DELETE_CLOSE_WATCHES : Mutex[Map[String, (Map[String,Bool], host_runtime::BoundedChan[Bool])]] = Mutex::new(Map::new())
+
+fn cloud_delete_group(binding : String, ws : String, origin : String) -> String {
+  binding+"\n"+ws+"\n"+origin
+}
+
+fn watch_cloud_delete(data : String, groups : Map[String,Bool]) -> Option[host_runtime::BoundedChan[Bool]] {
+  let by_data = DELETE_CLOSE_WATCHES.lock()
+  let watch = if by_data.contains(data) { None } else {
+    let wake = host_runtime::BoundedChan::new(1)
+    by_data.set(data, (groups, wake))
+    Some(wake)
+  }
+  DELETE_CLOSE_WATCHES.unlock()
+  watch
+}
+
+fn unwatch_cloud_delete(data : String, wake : host_runtime::BoundedChan[Bool]) -> Unit {
+  let _ = DELETE_CLOSE_WATCHES.lock().remove(data)
+  DELETE_CLOSE_WATCHES.unlock()
+  wake.close()
+}
+
+// A wake asks close to take another SQLite snapshot after the group settles.
+fn cloud_delete_group_settled(data : String, group : String) -> Unit {
+  let wake = match DELETE_CLOSE_WATCHES.lock().get(data) {
+    Some((groups, wake)) if groups.contains(group) => Some(wake)
+    _ => None
+  }
+  DELETE_CLOSE_WATCHES.unlock()
+  if let Some(channel) = wake { let _ = channel.try_send(true) }
+}
+
+pub fn cloud_delete_routes() -> Option[station_store::DeleteRoutes] {
+  let all = DELETE_ROUTES.lock()
+  let r = if all.length() == 0 { None } else { Some(all[0]) }
+  DELETE_ROUTES.unlock()
+  r
+}
+
+pub fn delete_routes(owner : String, home : String, formerly : Array[String],
+  backup : station_replica::NormalizedBackupConfig) -> station_store::DeleteRoutes {
+  let origins = [owner]
+  for old in formerly { if !origins.contains(old) { origins.push(old) } }
+  let dest : Array[base_codec::Json] = []
+  for t in backup.s3 {
+    let domain = base_codec::json_str(delete_target_scope(t))
+    for origin in origins {
+      dest.push(base_codec::json_arr([base_codec::json_str(t.id), domain, base_codec::json_str(origin)]))
+    }
+  }
+  station_store::DeleteRoutes::{ home: home, owner: owner, destinations: base_codec::json_stringify(base_codec::json_arr(dest)) }
+}
+
+// The sessions actor takes only this snapshot. No file access or config lock on that thread.
+pub fn refresh_delete_routes(w : World, data : String, origin : String = "", startup : Bool = false) -> Unit {
+  upkeep_config_lock()
+  let previous = cloud_delete_routes()
+  let owner = if origin != "" { origin } else { match previous { Some(r) => r.owner; None => "" } }
+  if owner != "" {
+    let config = read_json(w, data + "/config.json")
+    if config.is_ok() || !fs_exists(w, data + "/config.json") {
+      let backup = station_replica::read_backup_config(config.unwrap_or(base_codec::json_null()))
+      let routes = delete_routes(owner, cloud_home_ws(w, data).unwrap_or(""), formerly_of(data), backup)
+      publish_delete_routes(Some(routes))
+    }
+  }
+  upkeep_config_unlock()
+  // The archive worker checks the queue on startup. Still wake for a route change
+  // between the initial read and the installation of the config watch.
+  if !startup || (previous.is_some() && !delete_routes_current(previous)) { wake_cloud_deletes() }
+}
+
+pub fn publish_delete_routes(routes : Option[station_store::DeleteRoutes]) -> Unit {
+  let all = DELETE_ROUTES.lock()
+  all.clear()
+  if let Some(r) = routes { all.push(r) }
+  DELETE_ROUTES.unlock()
+}
+
+pub fn delete_routes_current(snapshot : Option[station_store::DeleteRoutes]) -> Bool {
+  if DELETE_SETTINGS.load() != 0 { return false }
+  match (snapshot, cloud_delete_routes()) {
+    (Some(a), Some(b)) => a.home == b.home && a.owner == b.owner && a.destinations == b.destinations
+    (None, None) => true
+    _ => false
+  }
+}
+
+pub fn wake_cloud_deletes() -> Unit {
+  let _ = DELETE_WAKE.try_send(true)
+}
+
+// No deadline when empty. Fresh items go first. Failed items wait at most 30 seconds.
+fn delete_pass(db : sql_db::Db, delay : Int64, drain : (Int) -> Result[Int, String]) -> Result[Int64, String] {
+  let before = catalog_sql(station_store::cloud_delete_queue_list(db, limit=1, ready_only=true))?
+  if before.length() == 0 { return Ok(-1L) }
+  // One ledger page holds 512 events. Keep the existing smaller memory bound.
+  let done = drain(64)?
+  let after = catalog_sql(station_store::cloud_delete_queue_list(db, limit=1, ready_only=true))?
+  if after.length() == 0 { return Ok(-1L) }
+  if after[0].attempts <= before[0].attempts && (after[0].id != before[0].id || done > 0) { return Ok(0L) }
+  Ok(delay)
+}
+
+fn drain_cloud_deletes(data : String, archive : CloudArchive, delay : Int64) -> Result[Int64, String] {
+  let db = catalog_sql(sql_db::Db::attach(data + "/stillfail.db", 5000))?
+  let result = delete_pass(db, delay, fn(limit : Int) -> Result[Int, String] { archive.drain_delete_queue(db, limit=limit) })
+  db.close()
+  result
+}
+
+pub fn run_cloud_deletes(w : World, data : String, origin : String, stop : host_runtime::CancelToken) -> Unit {
+  let archive = worker_archive(w, data, origin, stop, fn(_ : String) -> Unit {}, false)
+  let mut delay = 1000L
+  let mut wait = -1L
+  while !host_runtime::cancelled(stop) {
+    let due = clock_now_ms(w) + wait
+    while !host_runtime::cancelled(stop) && (wait < 0L || clock_now_ms(w) < due) {
+      // timer: check for cancellation between notifications or retry deadlines
+      match DELETE_WAKE.recv_timeout(250L) {
+        Ok(Some(_)) => { delay = 1000L; break }
+        Ok(None) => return
+        Err(_) => ()
+      }
+    }
+    if host_runtime::cancelled(stop) { break }
+    wait = match drain_cloud_deletes(data, archive, delay) {
+      Ok(v) => v
+      Err(e) => { io_eprintln(w, "WARN: cloud deletion failed: " + e); delay }
+    }
+    delay = if wait <= 0L { 1000L } else if delay < 15000L { delay * 2L } else { 30000L }
+  }
+  archive.stop()
+}
+
+// SQLite keeps the two limits across restarts. Notifications only tell the
+// archive thread when to look again. No work runs on the request thread.
+let MANUAL_WAKE : Mutex[Array[Bool]] = Mutex::new([])
+
+fn wake_manual_compaction() -> Unit {
+  let wakes = CLOUD_BACK_WAKE.lock()
+  let wake = if wakes.length() == 0 { None } else { Some(wakes[0]) }
+  CLOUD_BACK_WAKE.unlock()
+  if let Some(c) = wake {
+    let flags = MANUAL_WAKE.lock()
+    let notify = flags.length() == 0
+    if notify { flags.push(true) }
+    MANUAL_WAKE.unlock()
+    if notify { let _ = c.send(true) }
+  }
+}
+
+pub fn compact_request(manage : Bool, workspace : String, raw : String,
+  submit : (String) -> Result[Unit, (Int, String)]) -> Result[Unit, (Int, String)] {
+  if !manage { return Err((403, "Only a workspace owner or admin can request backup cleanup.")) }
+  match base_codec::json_parse(raw) {
+    Ok(Obj(fields)) if fields.length() == 0 => submit(workspace)
+    _ => Err((400, "Send an empty JSON object."))
+  }
+}
+
+pub fn request_compaction(data : String, workspace : String) -> Result[Unit, (Int, String)] {
+  if !station_replica::is_workspace(workspace) { return Err((400, "Invalid workspace.")) }
+  let busy = (503, "The backup service is not ready. Try again.")
+  let routes = match cloud_delete_routes() { Some(v) => v; None => return Err(busy) }
+  if routes.destinations == "[]" { return Err((409, "Configure an S3 target before cleanup.")) }
+  let wakes = CLOUD_BACK_WAKE.lock()
+  let ready = wakes.length() > 0
+  CLOUD_BACK_WAKE.unlock()
+  if !ready || DELETE_SETTINGS.load() != 0 { return Err(busy) }
+  let db = match sql_db::Db::attach(data + "/stillfail.db", 5000) { Ok(d) => d; Err(_) => return Err(busy) }
+  let result = db.run(
+    "INSERT INTO cloud_compactions(ws,target_id,target_scope,through_id,retire_at) " +
+    "SELECT ?1, json_extract(value,'$[0]'), json_extract(value,'$[1]'), " +
+    "  COALESCE((SELECT MAX(id) FROM cloud_delete_queue WHERE ws=?1 " +
+    "    AND (target_scope=json_extract(value,'$[1]') OR (target_scope='' AND target_id=json_extract(value,'$[0]')))),0), " +
+    "  COALESCE((SELECT MAX(requested_at) FROM replica_retire_old_gens WHERE target_id='*' AND ws IN (?1,'')),0) " +
+    "FROM json_each(?2) WHERE true " +
+    "ON CONFLICT(ws,target_scope) DO UPDATE SET target_id=excluded.target_id, " +
+    "  through_id=MAX(through_id,excluded.through_id),retire_at=MAX(retire_at,excluded.retire_at) ",
+    [base_codec::json_str(workspace), base_codec::json_str(routes.destinations)])
+  db.close()
+  if result.is_err() { return Err(busy) }
+  wake_manual_compaction()
+  Ok(())
+}
+
+fn manual_compactions(db : sql_db::Db, archive : CloudArchive) -> Result[Unit,String] {
+  let rows = catalog_sql(db.all(
+    "SELECT c.* FROM cloud_compactions c " +
+    "WHERE NOT EXISTS (SELECT 1 FROM cloud_delete_queue q WHERE q.ws=c.ws AND q.id<=c.through_id " +
+    "  AND (q.target_scope=c.target_scope OR (q.target_scope='' AND q.target_id=c.target_id))) " +
+    "AND c.retire_at<=COALESCE((SELECT requested_at FROM replica_retire_old_gens " +
+    "  WHERE ws=c.ws AND target_id=c.target_id),0) ", []))?
+  for row in rows {
+    if archive.is_stopping() || DELETE_SETTINGS.load() != 0 { break }
+    let ws = text_of(row, "ws")
+    let id = text_of(row, "target_id")
+    let domain = text_of(row, "target_scope")
+    let mut current = false
+    for t in archive.targets(false) {
+      if t.id == id && delete_target_scope(t) == domain { current = true; break }
+    }
+    if !current || !station_replica::is_workspace(ws) { continue }
+    match archive.compact(db, (archive.cfg.now)(), true, workspace=ws, only_domain=domain) {
+      Err(e) => { (archive.cfg.log_warn)("Backup cleanup deferred: " + e); continue }
+      Ok(_) => ()
+    }
+    if archive.is_stopping() { break }
+    let _ = catalog_sql(db.run("DELETE FROM cloud_compactions WHERE ws=?1 AND target_scope=?2 AND target_id=?3 AND through_id=?4 AND retire_at=?5",
+      [base_codec::json_str(ws), base_codec::json_str(domain), base_codec::json_str(id),
+        sql_db::row_val(row,"through_id"), sql_db::row_val(row,"retire_at")]))?
+  }
+  Ok(())
+}
+
+fn take_manual_wake() -> Bool {
+  let flags = MANUAL_WAKE.lock()
+  let ready = flags.length() > 0
+  flags.clear()
+  MANUAL_WAKE.unlock()
+  ready
+}
+
+fn run_manual_compaction(w : World, data : String, archive : CloudArchive, startup : Bool) -> Bool {
+  if !take_manual_wake() { return false }
+  match sql_db::Db::attach(data + "/stillfail.db", 5000) {
+    Ok(db) => {
+      // Reuse this connection for the startup check. On error the workers retry.
+      if startup {
+        match station_store::cloud_delete_queue_list(db, limit=1, ready_only=true) {
+          Ok(rows) if rows.length() == 0 => ()
+          Ok(_) => { wake_cloud_deletes(); wake_cloud_deletes() }
+          Err(_) => wake_cloud_deletes()
+        }
+      }
+      match manual_compactions(db, archive) {
+        Err(e) => io_eprintln(w, "WARN: backup cleanup failed: " + e)
+        Ok(_) => ()
+      }
+      db.close()
+    }
+    Err(e) => {
+      if startup { wake_cloud_deletes() }
+      io_eprintln(w, "WARN: cannot open the backup store: " + e.message)
+    }
+  }
+  true
+}

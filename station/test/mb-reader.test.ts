@@ -10,6 +10,7 @@ import { MbReader, pionBinary } from "../src/read/mb-reader.ts";
 import { Readers } from "../src/read/pool.ts";
 import type { Answer, Ready } from "../src/read/mb-reader.ts";
 import { Store } from "../src/store/store.ts";
+import { assertErrorFrame } from "./reader-error-frame.ts";
 import { readersOf } from "./reference.ts";
 
 const binary = pionBinary();
@@ -80,7 +81,7 @@ test("it says it is ready and answers what it has not been moved to with an erro
     reader.postMessage({ id: 8, op: "checkpoint", args: {}, lang: "en", names: [], processes: [], clientKeys: [] });
     said.push(await next());
     assert.ok("ready" in said[0]!);
-    assert.deepEqual(said[1], { id: 7, status: 500, error: "no read noSuchRead" });
+    assertErrorFrame(said[1], { id: 7, status: 500, error: "no read noSuchRead" });
     const failed = said[2] as Answer;
     assert.equal(failed.id, 8);
     assert.equal(failed.status, 500);
@@ -88,5 +89,20 @@ test("it says it is ready and answers what it has not been moved to with an erro
   } finally {
     assert.equal(typeof await reader.terminate(), "number");
     rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test("a refusal before opening the database has the same error fields on a fast or slow turn", () => {
+  const expected = { id: 7, status: 500, error: "no read noSuchRead" };
+  assertErrorFrame({ ...expected }, expected);
+  assertErrorFrame({ ...expected, readerUs: 200_000 }, expected);
+  assertErrorFrame({ ...expected, readerUs: 200_000, readerCpuUs: 0 }, expected);
+  for (const timing of [{}, { readerUs: 200_000 }]) {
+    for (const extra of [{ unexpected: true }, { sql: "SELECT 1" }, { attachUs: 0 }]) {
+      assert.throws(() => assertErrorFrame({ ...expected, ...timing, ...extra }, expected), assert.AssertionError);
+    }
+  }
+  for (const invalid of [{ readerUs: 199_999 }, { readerUs: "200000" }, { readerCpuUs: 1 }, { readerUs: 200_000, readerCpuUs: -1 }]) {
+    assert.throws(() => assertErrorFrame({ ...expected, ...invalid }, expected), assert.AssertionError);
   }
 });

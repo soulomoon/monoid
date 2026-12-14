@@ -220,7 +220,7 @@ function world(t: { after(f: () => void): void }, o: { android?: boolean } = {})
   put(rel, WIN(101), winExe(101));
   put(rel, `${WIN(101)}.raw.zst`, zstdCompressSync(winRaw(101)));
   put(rel, "win/beta/latest.json", winFeed(101));
-  // Android, repacked by the app's own code (tools/apk), as releases are
+  // Android, repacked by the app's own code (platform/apk), as releases are
   if (o.android) {
     for (const [dir, n] of [[pub, 100], [rel, 101]] as const) {
       put(tmp, `${n}.apk`, apkZip(n));

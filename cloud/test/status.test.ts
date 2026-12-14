@@ -136,6 +136,40 @@ test("a branch pipeline hands an R2 chunk to its readers by a receipt", async ()
     for (const wrong of [{ repository_id: "41" }, { event_name: "pull_request" }, { workflow_ref: "o/r/.github/workflows/other.yml@" + ref }]) {
       assert.equal((await put(wrong)).status, 401);
     }
+    const pull = "refs/pull/42/merge";
+    const queue = "refs/heads/gh-readonly-queue/main/pr-42-abc";
+    for (const file of ["pipeline.yml", "ci.yml"]) {
+      const stage = (event_name: string, ref: string, workflowRef = ref) => ({
+        event_name, ref, workflow_ref: `o/r/.github/workflows/${file}@${workflowRef}`,
+      });
+      for (const allowed of [
+        stage("push", ref),
+        stage("workflow_dispatch", ref),
+        stage("pull_request", pull),
+        stage("merge_group", queue),
+      ]) {
+        assert.equal((await put(allowed)).status, 201, JSON.stringify(allowed));
+      }
+      for (const denied of [
+        stage("push", "refs/heads/main"),
+        stage("workflow_dispatch", "refs/heads/main"),
+        stage("pull_request", "refs/heads/main"),
+        stage("pull_request", "refs/pull/42/head"),
+        stage("pull_request", "refs/pull/foo/merge"),
+        stage("pull_request", pull, ref),
+        stage("pull_request_target", pull),
+        stage("merge_group", ref),
+        stage("merge_group", "refs/heads/gh-readonly-queue/"),
+        stage("merge_group", "refs/heads/gh-readonly-queue/main/"),
+        stage("merge_group", "refs/heads/gh-readonly-queue//pr-42-abc"),
+        stage("merge_group", "refs/heads/gh-readonly-queue-other/main"),
+        stage("push", pull),
+        { ...stage("pull_request", pull), repository_id: "41" },
+        { ...stage("merge_group", queue), workflow_ref: `o/r/.github/workflows/other.yml@${queue}` },
+      ]) {
+        assert.equal((await put(denied)).status, 401, JSON.stringify(denied));
+      }
+    }
     // mbui-check.yml may stage on main (push, schedule, workflow_dispatch, with or without job_workflow_ref)
     // and when called from mbui-testflight.yml or pipeline.yml at the same ref, while direct
     // pipeline.yml@refs/heads/main, cross-ref callers, mismatched job_workflow_ref, or workflow_run stay refused.
@@ -207,6 +241,15 @@ test("the branch pipeline gets a short PUT link for a single immutable CI object
       { ref: "refs/heads/main", workflow_ref: "o/r/.github/workflows/pipeline.yml@refs/heads/main" },
       { workflow_ref: `o/r/.github/workflows/other.yml@${ref}` }]) {
       assert.equal((await ticket(4, wrong)).status, 401);
+    }
+    for (const [event_name, ref] of [
+      ["pull_request", "refs/pull/42/merge"],
+      ["merge_group", "refs/heads/gh-readonly-queue/main/pr-42-abc"],
+    ] as const) {
+      const response = await ticket(4, { event_name, ref, workflow_ref: `o/r/.github/workflows/ci.yml@${ref}` });
+      assert.equal(response.status, 201, event_name);
+      const { upload } = await response.json() as { upload: string };
+      assert.match(new URL(upload).pathname, /^\/stillfail-releases\/staged\/ci-natives\//);
     }
     for (const invalid of [0, 32 * 1024 * 1024 + 1, 1.5, "4"]) {
       assert.equal((await ticket(invalid)).status, 400);

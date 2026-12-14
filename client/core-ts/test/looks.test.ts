@@ -219,6 +219,28 @@ test("messages_not_at_the_station_say_they_wait_for_its_update", () => {
   assert.equal(outboxWaits(outbox, null)[0].waits, undefined);
 });
 
+test("a chat shows a local restore's progress and error without offering to replace it", () => {
+  const update = (state: string) => stationUpdate({
+    updates: [{ id: "station", state, overridden: true, newer: true, updatable: true, message: "disk full" }],
+  }, null, null, false, true);
+  assert.equal(update("idle"), null);
+  assert.equal(update("updating").tone, "busy");
+  const failed = update("failed");
+  assert.deepEqual([failed.tone, failed.detail, failed.canUpdate], ["trouble", "disk full", false]);
+});
+
+test("a station waiting on conditions of its own before it updates itself offers no newer release, but shows its progress and error", () => {
+  const update = (patch: J) => stationUpdate({
+    updates: [{ id: "station", state: "idle", newer: true, updatable: true, auto: false, latest: "2", channel: "beta", message: "disk full", ...patch }],
+  }, null, null, false, true);
+  assert.equal(update({ autoWhen: ["until 2026-12-14T08:20:00Z"] }), null);
+  assert.equal(update({ autoWhen: [] }).tone, "notice");
+  assert.equal(update({ autoWhen: [""] }).tone, "notice");
+  assert.equal(update({ autoWhen: ["until 2026-12-14T08:20:00Z"], state: "updating" }).tone, "busy");
+  const failed = update({ autoWhen: ["until 2026-12-14T08:20:00Z"], state: "failed" });
+  assert.deepEqual([failed.tone, failed.detail, failed.canUpdate], ["trouble", "disk full", true]);
+});
+
 test("dismissal_is_version_and_channel_scoped_and_never_hides_progress", () => {
   const overview: J = { updates: [{ id: "station", state: "idle", newer: true, updatable: true, latest: "2", channel: "stable" }] };
   assert.equal(stationUpdate(overview, null, "stable:2", false, true), null);
@@ -263,4 +285,12 @@ test("a chat going to another station is said by any of its sessions, by the nam
   assert.deepEqual(movingOf(chats, ["chat:x"], named), { to: "st3abcdef123", text: "正在迁移到「st3abcdef123」，迁完前暂不能发送", held: true });
   assert.equal(movingOf(chats, ["chat:y", ""], named), null);
   assert.equal(movingOf(undefined, ["chat:x"], named), null);
+});
+
+test("a_skills_copies_kept_beside_it_say_whose_how_long_what_they_change_and_their_text", () => {
+  const memory: J = JSON.parse("{\"global\":{\"text\":\"# Memory\\n\"},\"skills\":[{\"name\":\"deploy-checklist\",\"project\":true,\"description\":\"项目记忆：how we ship\",\"text\":\"---\\nname: deploy-checklist\\ndescription: 项目记忆：how we ship\\n---\\n\\n- tag the release\\n\",\"files\":[],\"share\":null,\"conflicts\":[{\"name\":\"SKILL.conflict-laptop-studio.md\",\"text\":\"---\\nname: deploy-checklist\\ndescription: 项目记忆：how we ship\\n---\\n\\n- tag the release\\n- write release notes\\n\"},{\"name\":\"SKILL.conflict-work-station.md\",\"text\":\"---\\nname: deploy-checklist\\ndescription: 项目记忆：how we ship\\n---\\n\\n- tag the release\\n\"}]},{\"name\":\"release-notes\",\"description\":\"plain\",\"text\":\"body\\n\",\"files\":[]}]}");
+  answer("GET", "/memory", memory, 1767279600000, 480);
+  // (the same answer `cc_calls_ops_shape_test.pion` holds the Pion core to)
+  assert.deepEqual(memory, JSON.parse("{\"global\":{\"text\":\"# Memory\\n\",\"sections\":[],\"size\":\"9 B\"},\"skills\":[{\"name\":\"deploy-checklist\",\"project\":true,\"description\":\"项目记忆：how we ship\",\"text\":\"---\\nname: deploy-checklist\\ndescription: 项目记忆：how we ship\\n---\\n\\n- tag the release\\n\",\"files\":[],\"share\":null,\"conflicts\":[{\"name\":\"SKILL.conflict-laptop-studio.md\",\"text\":\"---\\nname: deploy-checklist\\ndescription: 项目记忆：how we ship\\n---\\n\\n- tag the release\\n- write release notes\\n\",\"source\":\"laptop-studio\",\"size\":\"112 B\",\"diff\":[[\" \",\"- tag the release\"],[\"+\",\"- write release notes\"]],\"body\":\"- tag the release\\n- write release notes\"},{\"name\":\"SKILL.conflict-work-station.md\",\"text\":\"---\\nname: deploy-checklist\\ndescription: 项目记忆：how we ship\\n---\\n\\n- tag the release\\n\",\"source\":\"work-station\",\"size\":\"90 B\",\"diff\":[],\"body\":\"- tag the release\"}],\"body\":\"- tag the release\",\"about\":\"how we ship\",\"brief\":\"how we ship\",\"size\":\"17 B\",\"group\":\"project\",\"kindText\":\"项目记忆\",\"whenText\":\"how we ship\",\"line\":\"how we ship\",\"pages\":[{\"key\":\"\",\"label\":\"总览\",\"text\":\"- tag the release\"}]},{\"name\":\"release-notes\",\"description\":\"plain\",\"text\":\"body\\n\",\"files\":[],\"body\":\"body\",\"about\":\"plain\",\"brief\":\"plain\",\"size\":\"4 B\",\"group\":\"skill\",\"kindText\":\"Skill\",\"whenText\":\"plain\",\"line\":\"plain\",\"pages\":[{\"key\":\"\",\"label\":\"总览\",\"text\":\"body\"}]}]}"));
+  assert.equal("conflicts" in memory.skills[1], false);
 });

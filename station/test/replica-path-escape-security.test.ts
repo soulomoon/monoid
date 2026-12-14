@@ -20,6 +20,7 @@ import { copyDir, outcomeFile, readyFile, takeBackSoon } from "../src/replica/re
 import { rebuildGits } from "../src/replica/retire.ts";
 import { ProgramRunner } from "../src/replica/runner.ts";
 import { openVerifiedFile } from "../src/replica/verified-file.ts";
+import { sessionUploadTag } from "../src/sessions/uploads-dir.ts";
 import { Store } from "../src/store/store.ts";
 import { nothingTold } from "./reference/replica-export.ts";
 import { HOME, ORIGIN, attach, chat, station } from "./replica-fakes.ts";
@@ -295,6 +296,126 @@ test("restore: attachment confinement, hash/partialHead checks, stripping, merge
       writeRestoreBundle({ dataDir: d, headDataDir: oldData, merge: true, headFiles: { [okH]: ok.length }, batchRecords: [], blobs: { [okH]: ok } });
       await takeBackSoon(d, db, NOW);
       assert.equal(existsSync(join(d, "sessions", "chat", "unowned", "workspace", "uploads", "x.txt")), false, `[${eng}] legacy auth_v replay blocked unowned room`);
+    }
+  });
+});
+
+test("restore: managed uploads require the imported thread's external session", async (t) => {
+  await forEachEngine(t, async () => {
+    const base = tempDir("restore-managed-");
+    const data = join(base, "new-data");
+    const oldData = join(base, "old-data");
+    const external = join(base, "external-repo");
+    mkdirSync(data);
+    mkdirSync(external);
+    const db = makeEmptyDb(data);
+    const store = Store.open(db);
+    const localKey = "chat:local-external";
+    store.insertSession({ key: localKey, connect: "chat", runtime: "claude", profile: "p1", workspace: external, token: "local-token", createdAt: 1, lastActiveAt: 1, ws: HOME });
+    store.close();
+
+    const current = "chat:imported-external";
+    const other = "chat:other-external";
+    const internal = "chat:internal";
+    const pathFor = (key: string, name: string) => join(oldData, "session-uploads", sessionUploadTag(key), name);
+    const valid = pathFor(current, join("0123456789ab", "allowed.txt"));
+    const rejected = [
+      join(oldData, "session-uploads", "0".repeat(24), "forged.txt"),
+      pathFor(other, "other-thread.txt"),
+      pathFor(localKey, "existing-session.txt"),
+      pathFor(internal, "internal-session.txt"),
+      pathFor(current, join("not-station", "nested.txt")),
+      join(external, "uploads", "external-repo.txt"),
+    ];
+    const unbound = pathFor(current, "unbound.txt");
+    const contents = "attachment contents";
+    const hash = sha256(contents);
+    writeRestoreBundle({
+      dataDir: data, headDataDir: oldData, merge: true, headFiles: { [hash]: contents.length }, blobs: { [hash]: contents },
+      batchRecords: [
+        threadRow(1), threadRow(2), threadRow(3),
+        sessionRow(current, external), sessionRow(other, external), sessionRow(localKey, external),
+        sessionRow(internal, join(oldData, "sessions", "chat", "internal", "workspace")),
+        linkRow(1, current), linkRow(1, localKey), linkRow(1, internal), linkRow(2, other),
+        entryRow(1, 1, [valid, ...rejected].map((path) => ({ path }))), entryRow(3, 3, [{ path: unbound }]),
+        ...[valid, ...rejected, unbound].map((path) => ({ file: hash, size: contents.length, path })),
+      ],
+    });
+    await takeBackSoon(data, db, NOW);
+    const outcome = readOutcome(data);
+    assert.equal(outcome.error, null);
+    assert.equal(outcome.files, 1);
+    assert.equal(outcome.missing, rejected.length + 1);
+    const dest = join(data, relative(oldData, valid));
+    assert.equal(readFileSync(dest, "utf8"), contents);
+    for (const path of [...rejected, unbound]) assert.equal(existsSync(join(data, relative(oldData, path))), false, path);
+    assert.equal(existsSync(join(external, "uploads")), false);
+    const restored = new DatabaseSync(db, { readOnly: true });
+    try {
+      const rows = restored.prepare("SELECT attachments FROM entries ORDER BY n").all() as { attachments: string }[];
+      const paths = rows.flatMap((r) => (JSON.parse(r.attachments) as { path: string }[]).map((a) => a.path));
+      assert.deepEqual(paths, [dest, ...Array<string>(rejected.length + 1).fill("")]);
+    } finally {
+      restored.close();
+    }
+  });
+});
+
+test("restore: pending managed uploads survive restart with thread authorization", async (t) => {
+  await forEachEngine(t, async () => {
+    for (const mode of ["authorized-merge", "legacy-empty", "legacy-merge"]) {
+      const base = tempDir("replay-managed-");
+      const data = join(base, "new-data");
+      const oldData = join(base, "old-data");
+      const external = join(base, "external-repo");
+      mkdirSync(data);
+      mkdirSync(external);
+      const db = makeEmptyDb(data);
+      const key = "chat:external";
+      const merge = mode !== "legacy-empty";
+      if (merge) {
+        const store = Store.open(db);
+        store.openThread("ember", "local", "local-thread", "Local", "lin@example.com");
+        store.close();
+      }
+      const dir = join("session-uploads", sessionUploadTag(key));
+      const dest = join(data, dir, "allowed.txt");
+      const src = join(oldData, dir, "allowed.txt");
+      const missingOwner = join(data, dir, "unbound.txt");
+      mkdirSync(join(data, "session-uploads"));
+      symlinkSync(external, dirname(dest), "dir");
+      const contents = "managed upload";
+      const hash = sha256(contents);
+      writeRestoreBundle({
+        dataDir: data, headDataDir: oldData, merge, headFiles: { [hash]: contents.length }, blobs: { [hash]: contents },
+        batchRecords: [threadRow(1), threadRow(2), sessionRow(key, external), linkRow(1, key),
+          entryRow(1, 1, [{ path: src }]), entryRow(2, 2, [{ path: join(oldData, dir, "unbound.txt") }]),
+          { file: hash, size: contents.length, path: src }],
+      });
+      await takeBackSoon(data, db, NOW);
+      assert.equal(readOutcome(data).pending, true, mode);
+      assert.equal(existsSync(join(external, "allowed.txt")), false, mode);
+      rmSync(dirname(dest));
+      if (mode !== "authorized-merge") {
+        // Recreate a file list from before restore checked the thread that named each path.
+        const pending = new DatabaseSync(db);
+        try {
+          pending.exec("DROP TABLE replica_restore_meta");
+          pending.prepare("UPDATE entries SET attachments = ? WHERE n = 2").run(JSON.stringify([{ path: missingOwner }]));
+          pending.prepare("INSERT INTO replica_restore_files VALUES (?, ?)").run(missingOwner, hash);
+        } finally {
+          pending.close();
+        }
+      }
+      await takeBackSoon(data, db, NOW + 1);
+      const outcome = readOutcome(data);
+      const placed = mode === "legacy-merge" ? 0 : 1;
+      assert.equal(outcome.error, null, mode);
+      assert.equal(outcome.files, placed, mode);
+      assert.equal(outcome.missing, mode === "authorized-merge" ? 0 : 2 - placed, mode);
+      assert.equal(existsSync(missingOwner), false, mode);
+      if (placed === 1) assert.equal(readFileSync(dest, "utf8"), contents, mode);
+      else assert.equal(existsSync(dest), false, mode);
     }
   });
 });

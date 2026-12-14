@@ -89,6 +89,23 @@ fn account_key_of(profile_id : String, account : Option[String]) -> String {
   }
 }
 
+// Each signal is demanded independently. Only a reader confined to one synchronous pick
+// may retain results: callers reusing PoolSignals across picks need live values.
+fn pick_signal[T](snapshot : Bool, read : (String) -> T) -> (String) -> T {
+  if !snapshot { return read }
+  let saved : Map[String, T] = Map::new()
+  fn(key : String) -> T {
+    match saved.get(key) {
+      Some(v) => v
+      None => {
+        let v = read(key)
+        saved.set(key, v)
+        v
+      }
+    }
+  }
+}
+
 /// Wrap `PoolSignals` so profiles sharing an underlying account key aggregate active load,
 /// `last_picked`, `spent` cooldown, and newest successful (`state == "ok"`) quota reading,
 /// while keeping each profile's own `check` (e.g. revoked `"login"`) and `host_unreachable` specific.
@@ -96,6 +113,7 @@ pub fn share_account_signals(
   candidates : Array[Profile],
   account_fn : (String) -> Option[String],
   base : PoolSignals,
+  snapshot~ : Bool = false,
 ) -> PoolSignals {
   let key_by_id : Map[String, String] = Map::new()
   let ids_by_key : Map[String, Array[String]] = Map::new()
@@ -108,86 +126,76 @@ pub fn share_account_signals(
       None => ids_by_key.set(k, [id])
     }
   }
-  let peers_of = fn(id : String) -> Array[String] {
-    let k = match key_by_id.get(id) {
+  let key_of = fn(id : String) -> String {
+    match key_by_id.get(id) {
       Some(v) => v
       None => account_key_of(id, account_fn(id))
     }
-    match ids_by_key.get(k) {
-      Some(arr) => arr
-      None => [id]
+  }
+  let total = fn(read : (String) -> Int) -> (String) -> Int {
+    let sum = pick_signal(snapshot, fn(key : String) -> Int {
+      let mut n = 0
+      for id in ids_by_key.get(key).unwrap_or([]) { n = n + read(id) }
+      n
+    })
+    fn(id : String) -> Int {
+      let key = key_of(id)
+      if ids_by_key.get(key).is_some() { sum(key) } else { read(id) }
     }
   }
+  let last = pick_signal(snapshot, fn(key : String) -> Int64 {
+    let mut latest = 0L
+    for id in ids_by_key.get(key).unwrap_or([]) {
+      let lp = (base.last_picked_fn)(id)
+      if lp > latest { latest = lp }
+    }
+    latest
+  })
+  let health = pick_signal(snapshot, base.health_fn)
+  let summaries : Map[String, (Bool, Option[ProfileQuota])] = Map::new()
   PoolSignals::{
     now_ms: base.now_ms,
     health_fn: fn(id : String) -> ProfileHealth {
-      let own = (base.health_fn)(id)
-      let peers = peers_of(id)
-      let mut any_spent = own.spent
-      let mut best_ok : Option[ProfileQuota] = match own.quota {
-        Some(q) if q.state == "ok" => Some(q)
-        _ => None
-      }
-      for i in 0..<peers.length() {
-        let pid = peers[i]
-        if pid == id { continue }
-        let ph = (base.health_fn)(pid)
-        if ph.spent {
-          any_spent = true
-        }
-        match ph.quota {
-          Some(pq) if pq.state == "ok" => {
-            match best_ok {
-              Some(cur) => if pq.checked_at > cur.checked_at { best_ok = Some(pq) }
-              None => best_ok = Some(pq)
+      // Reading may clear a cooldown. Read the requested profile first, but fold in
+      // candidate order so that a tied peer wins only if it was the first success.
+      let own = health(id)
+      let key = key_of(id)
+      let (spent, best) = match summaries.get(key) {
+        Some(pair) => pair
+        None => {
+          let mut any_spent = false
+          let mut newest : Option[ProfileQuota] = None
+          for pid in ids_by_key.get(key).unwrap_or([]) {
+            let h = if pid == id { own } else { health(pid) }
+            if h.spent { any_spent = true }
+            match h.quota {
+              Some(q) if q.state == "ok" => match newest {
+                Some(cur) if cur.checked_at >= q.checked_at => ()
+                _ => newest = Some(q)
+              }
+              _ => ()
             }
           }
-          _ => ()
+          let pair = (any_spent, newest)
+          if snapshot { summaries.set(key, pair) }
+          pair
         }
       }
-      let merged_quota = match best_ok {
-        Some(q) => Some(q)
-        None => own.quota
+      let quota = match (own.quota, best) {
+        (Some(q), Some(other)) if q.state == "ok" && q.checked_at >= other.checked_at => own.quota
+        (_, Some(q)) => Some(q)
+        _ => own.quota
       }
-      ProfileHealth::{
-        check: own.check,
-        quota: merged_quota,
-        spent: any_spent,
-        host_unreachable: own.host_unreachable,
-      }
+      ProfileHealth::{ ..own, quota, spent: own.spent || spent }
     },
-    load_fn: fn(id : String) -> Int {
-      let peers = peers_of(id)
-      let mut total = 0
-      for i in 0..<peers.length() {
-        total = total + (base.load_fn)(peers[i])
-      }
-      total
-    },
-    local_active_fn: fn(id : String) -> Int {
-      let peers = peers_of(id)
-      let mut total = 0
-      for i in 0..<peers.length() {
-        total = total + (base.local_active_fn)(peers[i])
-      }
-      total
-    },
-    remote_active_fn: fn(id : String) -> Int {
-      let peers = peers_of(id)
-      let mut total = 0
-      for i in 0..<peers.length() {
-        total = total + (base.remote_active_fn)(peers[i])
-      }
-      total
-    },
+    load_fn: total(base.load_fn),
+    local_active_fn: total(base.local_active_fn),
+    remote_active_fn: total(base.remote_active_fn),
     last_picked_fn: fn(id : String) -> Int64 {
-      let peers = peers_of(id)
-      let mut latest = 0L
-      for i in 0..<peers.length() {
-        let lp = (base.last_picked_fn)(peers[i])
-        if lp > latest { latest = lp }
-      }
-      latest
+      let key = key_of(id)
+      if ids_by_key.get(key).is_some() { return last(key) }
+      let lp = (base.last_picked_fn)(id)
+      if lp > 0L { lp } else { 0L }
     },
     max_sessions_fn: base.max_sessions_fn,
   }
@@ -210,8 +218,9 @@ fn profile_can_run_now(h : ProfileHealth, model : Option[String], now_ms : Int64
   quota_used_max(eff_quota, now_ms) < 100
 }
 
-/// When profile `id`, unable to run `model` now, is expected to refill (`accounts.ts` `refillOf`).
-fn refill_of_profile(h : ProfileHealth, model : Option[String], now_ms : Int64, since_ms : Int64) -> Int64 {
+/// When profile `id`, unable to run `model` now, is expected to refill (`accounts.ts` `refillOf`): the last refill of its
+/// used-up windows, or, none known, when the cooldown a limit set on it ends (`spent_until`), else `since_ms` and a while.
+fn refill_of_profile(h : ProfileHealth, model : Option[String], now_ms : Int64, since_ms : Int64, spent_until : Option[Int64]) -> Int64 {
   let eff_quota = quota_for_model(h.quota, model)
   let mut latest_reset : Option[Int64] = None
   match eff_quota {
@@ -232,9 +241,10 @@ fn refill_of_profile(h : ProfileHealth, model : Option[String], now_ms : Int64, 
     }
     None => ()
   }
-  match latest_reset {
-    Some(ra) => ra
-    None => {
+  match (latest_reset, spent_until) {
+    (Some(ra), _) => ra
+    (None, Some(until)) if until > now_ms => until
+    _ => {
       let base = if since_ms > 0L { since_ms } else { now_ms }
       base + SPENT_FOR_MS
     }
@@ -243,7 +253,8 @@ fn refill_of_profile(h : ProfileHealth, model : Option[String], now_ms : Int64, 
 
 /// Eligibility-aware `refillsAt` (`accounts.ts:1148`): computes earliest refill time across `own`,
 /// same-runtime `same`, and cross-runtime `across` candidates while skipping session-capped,
-/// disabled-runtime, and `tools_out` profiles so it never returns `now_ms` and triggers a 0ms spin.
+/// disabled-runtime, `tools_out` and spent profiles so it never returns `now_ms` and triggers a 0ms spin.
+/// `spent_until_of`: when the cooldown a limit set on a profile ends, while it lasts (`own_spent_until` the own one's).
 pub fn refills_at_for_candidates(
   own_health : ProfileHealth,
   own_runtime : String,
@@ -256,8 +267,10 @@ pub fn refills_at_for_candidates(
   disabled_runtimes : Array[String],
   tools_out : (String, String) -> Bool,
   runtimes_of : (Profile) -> Array[String],
+  own_spent_until~ : Option[Int64] = None,
+  spent_until_of~ : (String) -> Option[Int64] = fn(_ : String) -> Option[Int64] { None },
 ) -> Int64 {
-  let mut best = refill_of_profile(own_health, model, now_ms, since_ms)
+  let mut best = refill_of_profile(own_health, model, now_ms, since_ms, own_spent_until)
   let is_disabled = fn(rt : String) -> Bool {
     for d in disabled_runtimes {
       if d == rt { return true }
@@ -267,11 +280,15 @@ pub fn refills_at_for_candidates(
   let is_capped = fn(p : Profile) -> Bool {
     is_session_capped(p, (signals.max_sessions_fn)(p.id), (signals.load_fn)(p.id))
   }
+  // (one it would not move to for want of room, `room_to_move`, is no account it can go on on now: accounts.ts `refillsAt`)
+  let roomy = fn(p : Profile, h : ProfileHealth) -> Bool {
+    billed_per_use(p) || room_to_move(quota_for_model(h.quota, model), (signals.load_fn)(p.id), now_ms)
+  }
   for p in same {
     let h = (signals.health_fn)(p.id)
     if !profile_signs_in(h) { continue }
-    let can_now = !is_disabled(own_runtime) && profile_can_run_now(h, model, now_ms) && !tools_out(p.id, own_runtime) && !is_capped(p)
-    let cand = if can_now { now_ms } else { refill_of_profile(h, model, now_ms, now_ms) }
+    let can_now = !is_disabled(own_runtime) && !h.spent && profile_can_run_now(h, model, now_ms) && !tools_out(p.id, own_runtime) && !is_capped(p) && roomy(p, h)
+    let cand = if can_now { now_ms } else { refill_of_profile(h, model, now_ms, now_ms, spent_until_of(p.id)) }
     if cand < best { best = cand }
   }
   for p in across {
@@ -284,8 +301,8 @@ pub fn refills_at_for_candidates(
         break
       }
     }
-    let can_now = profile_can_run_now(h, model, now_ms) && has_rt && !is_capped(p)
-    let cand = if can_now { now_ms } else { refill_of_profile(h, model, now_ms, now_ms) }
+    let can_now = !h.spent && profile_can_run_now(h, model, now_ms) && has_rt && !is_capped(p) && roomy(p, h)
+    let cand = if can_now { now_ms } else { refill_of_profile(h, model, now_ms, now_ms, spent_until_of(p.id)) }
     if cand < best { best = cand }
   }
   best

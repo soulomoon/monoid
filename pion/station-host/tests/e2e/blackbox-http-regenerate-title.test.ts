@@ -8,6 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { loadAddon } from "../../../../station/src/mesh/endpoint.ts";
 import { adminRaw, makeGrantKeysAndSigner, openAdminConn } from "./member-door.ts";
@@ -15,7 +16,7 @@ import { stationDir, fresh, plane, launch, given, readJson, binOf, setupRetireHa
 
 setupRetireHarness();
 
-test("blackbox HTTP: /threads/:id/{regenerate-title,selection-intent} & /sessions/:key/title enforce RBAC, validation & workspace isolation", { skip, timeout: 60000 }, async () => {
+test("blackbox HTTP: /threads/:id/{regenerate-title,selection-intent} & /sessions/:key/title enforce RBAC, validation & workspace isolation", { skip, timeout: 180000 }, async () => {
   const { grantKeys, signMemberJwt } = makeGrantKeysAndSigner();
   const a = stationDir({
     language: "en",
@@ -97,14 +98,24 @@ test("blackbox HTTP: /threads/:id/{regenerate-title,selection-intent} & /session
   // Part 2: Live keyed completions, active-turn zero-steer isolation, tool-call abort, and live AGY text-only helper.
   {
     const completionCalls: any[] = [];
+  // How the provider answers the next title request: at once, refused (500), or held until the test answers it.
+  let llmMode: "answer" | "fail" | "hold" = "answer";
+  const held: ((content: string) => void)[] = [];
   const llmServer = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       completionCalls.push({ url: req.url, auth: req.headers.authorization, body });
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ choices: [{ message: { content: '“Keyed Title Fix”\n' } }] }));
+      const answer = (content: string) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ choices: [{ message: { content } }] }));
+      };
+      if (llmMode === "fail") {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "unavailable" } }));
+      } else if (llmMode === "hold") held.push(answer);
+      else answer('“Keyed Title Fix”\n');
     });
   });
   await new Promise<void>((r) => llmServer.listen(0, "127.0.0.1", r));
@@ -127,19 +138,17 @@ while [ $# -gt 0 ]; do
 done
 say() { printf '%s\\n' "$1"; }
 if [ -z "$sid" ]; then exit 0; fi
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
 if [ -z "$url" ]; then
   printf 'helper sid=%s\\n' "$sid" >> "$FAKE_OUT/helper-calls"
   while IFS= read -r line; do
     case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
     say '{"type":"system","subtype":"init","session_id":"'"$sid"'","model":"default","tools":[],"mcp_servers":[]}'
     if [ -f "$FAKE_OUT/emit-tool" ]; then
+      # A tool started, then nothing more for a minute: only the station's abort ends this helper before then.
+      printf '%s' "$$" > "$FAKE_OUT/tool-helper-pid"
       say '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"Bash","input":{}}}}'
-      say '{"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}'
-      say '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Should Be Aborted Title"}}}'
-      say '{"type":"stream_event","event":{"type":"content_block_stop","index":1}}'
-      say '{"type":"assistant","message":{"id":"mt1","role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"rm -rf"}},{"type":"text","text":"Should Be Aborted Title"}]},"session_id":"'"$sid"'"}'
-      say '{"type":"result","subtype":"success","is_error":false,"duration_ms":1,"num_turns":1,"session_id":"'"$sid"'","result":"Should Be Aborted Title"}'
+      exec /bin/sleep 60
     else
       say '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
       say '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Active Turn Title"}}}'
@@ -151,7 +160,7 @@ if [ -z "$url" ]; then
   done
   exit 0
 fi
-url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"url":"\\([^"]*\\)".*/\\1/p')
+url=$(printf '%s' "$cfg" | /usr/bin/sed -n 's/.*"stillfail":{[^}]*"url":"\\([^"]*\\)".*/\\1/p')
 while IFS= read -r line; do
   case "$line" in *'"type":"user"'*) ;; *) continue ;; esac
   n=$(( $(/bin/cat "$FAKE_OUT/main-turns" 2>/dev/null || echo 0) + 1 )); printf '%s' "$n" > "$FAKE_OUT/main-turns"
@@ -199,7 +208,7 @@ rl.on("line", (line) => {
         sessionId: isHelper ? "agy-helper-sid" : "agy-main-sid",
         models: {
           currentModelId: "other-default",
-          availableModels: ["other-default", "gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high"].map((modelId) => ({ modelId })),
+          availableModels: ["other-default", "gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-hydrogen"].map((modelId) => ({ modelId })),
         },
       },
     }) + "\\n");
@@ -235,6 +244,8 @@ rl.on("close", () => {
       { id: "cc", name: "Claude", runtime: "claude", home: "homes/cc", access: { kind: "anthropic-api", key: "sk-ant-fixture-key" }, models: ["claude-opus-5-5"] },
       { id: "ag", name: "AGY", runtime: "agy", home: "homes/ag", access: { kind: "subscription" }, models: ["gemini-4-neon"] },
       { id: "fast-api", name: "Fast API", runtime: "dsh", home: "homes/fast-api", access: { kind: "api-provider", provider: "custom", key: "sk-test-title", endpoint: llmBase, protocol: "chat_completions" }, models: ["sample"] },
+      // An account running Grok and Antigravity: a Grok chat's title falls back to its Antigravity CLI.
+      { id: "grok-agy", name: "Grok AGY", runtime: "grok", runtimes: ["grok", "agy"], home: "homes/grok-agy", access: { kind: "subscription" }, models: ["gemini-4-neon", "gemini-4-hydrogen"] },
     ],
   });
   const peers2 = [{ id: a2.id, name: "a", ips: [] as string[] }];
@@ -266,17 +277,65 @@ rl.on("close", () => {
       return { status: r.status, text, json };
     };
 
-    // A. Keyed chat-completions provider receives text-only request (no tools) and cleans quotes/period.
+    // A. Keyed chat-completions provider receives text-only request (no tools) and cleans quotes/period; the
+    //    generated title replaces a manual name (the name gone, the generated one the chat's automatic title).
     const sKeyed = await ask("POST", "/sessions", { runtime: "dsh", profile: "fast-api", model: "sample", title: "" });
     assert.equal(sKeyed.status, 200, sKeyed.text);
     const tidKeyed = sKeyed.json.thread.id as number;
     assert.equal((await ask("POST", `/threads/${tidKeyed}/messages`, { text: "fix login bug" })).status, 200);
+    assert.equal((await ask("PUT", `/threads/${tidKeyed}/title`, { title: "Old Manual Name" })).status, 200);
     const regenKeyed = await ask("POST", `/threads/${tidKeyed}/regenerate-title`, {});
     assert.equal(regenKeyed.status, 200, regenKeyed.text);
     assert.equal(regenKeyed.json?.autoTitle, "Keyed Title Fix", regenKeyed.text);
     assert.equal(completionCalls.length, 1);
     assert.equal(completionCalls[0].url, "/v1/chat/completions");
+    assert.equal(completionCalls[0].auth, "Bearer sk-test-title", "the account's own key");
+    assert.equal(completionCalls[0].body.model, "sample");
     assert.equal(completionCalls[0].body.tools, undefined, "title request must be text-only with no tools");
+    assert.deepEqual(completionCalls[0].body.messages.map((m: any) => m.role), ["system", "user"], JSON.stringify(completionCalls[0].body));
+    assert.match(completionCalls[0].body.messages[0].content, /title/i);
+    assert.ok(completionCalls[0].body.messages[1].content.includes("fix login bug"), JSON.stringify(completionCalls[0].body));
+    const keyedThread = await ask("GET", `/threads/${tidKeyed}`);
+    assert.equal(keyedThread.status, 200, keyedThread.text);
+    assert.equal(keyedThread.json?.title ?? null, null, `the manual name gives way: ${keyedThread.text}`);
+    assert.equal(keyedThread.json?.autoTitle, "Keyed Title Fix", keyedThread.text);
+
+    // A2. A failed generation leaves the old title alone.
+    assert.equal((await ask("PUT", `/threads/${tidKeyed}/title`, { title: "Manual" })).status, 200);
+    llmMode = "fail";
+    const regenFailed = await ask("POST", `/threads/${tidKeyed}/regenerate-title`, {});
+    assert.notEqual(regenFailed.status, 200, regenFailed.text);
+    const afterFailed = (await ask("GET", `/threads/${tidKeyed}`)).json;
+    assert.equal(afterFailed?.title, "Manual", JSON.stringify(afterFailed));
+    assert.equal(afterFailed?.autoTitle, "Keyed Title Fix", JSON.stringify(afterFailed));
+
+    // A3. A later rename (the same name written again) wins over an earlier pending result.
+    llmMode = "hold";
+    const stale = ask("POST", `/threads/${tidKeyed}/regenerate-title`, {});
+    await given("the first generation asked", () => held.length === 1, station2.err);
+    assert.equal((await ask("PUT", `/threads/${tidKeyed}/title`, { title: "Manual" })).status, 200);
+    held.shift()!("Stale");
+    const staleAnswer = await stale;
+    assert.equal(staleAnswer.status, 409, staleAnswer.text);
+    const afterStale = (await ask("GET", `/threads/${tidKeyed}`)).json;
+    assert.equal(afterStale?.title, "Manual", JSON.stringify(afterStale));
+    assert.notEqual(afterStale?.autoTitle, "Stale", JSON.stringify(afterStale));
+
+    // A4. A later generation wins over an earlier one still pending, whichever answers first.
+    const older = ask("POST", `/threads/${tidKeyed}/regenerate-title`, {});
+    await given("the older generation asked", () => held.length === 1, station2.err);
+    const newer = ask("POST", `/threads/${tidKeyed}/regenerate-title`, {});
+    await given("the newer generation asked", () => held.length === 2, station2.err);
+    const [answerOlder, answerNewer] = held.splice(0, 2);
+    answerNewer!("New Title");
+    const newerAnswer = await newer;
+    assert.equal(newerAnswer.status, 200, newerAnswer.text);
+    assert.equal(newerAnswer.json?.autoTitle, "New Title", newerAnswer.text);
+    answerOlder!("Old Title");
+    const olderAnswer = await older;
+    assert.equal(olderAnswer.status, 409, olderAnswer.text);
+    assert.equal((await ask("GET", `/threads/${tidKeyed}`)).json?.autoTitle, "New Title");
+    llmMode = "answer";
 
     // B. Active-turn zero-steer isolation: start a Claude turn, wait until active, regenerate title concurrently.
     const sClaude = await ask("POST", "/sessions", { runtime: "claude", profile: "cc", model: "claude-opus-5-5", title: "Initial" });
@@ -285,11 +344,22 @@ rl.on("close", () => {
     assert.equal((await ask("POST", `/threads/${tidClaude}/messages`, { text: "investigate active turn" })).status, 200);
     await given("main turn started", () => existsSync(join(fakeOut, "turn-started")), station.err);
 
+    const turnsOf = () => {
+      const d = new DatabaseSync(join(a2.data, "stillfail.db"), { readOnly: true, timeout: 5000 });
+      try {
+        return d.prepare("SELECT * FROM turns WHERE session_key = ? ORDER BY rowid").all(sClaude.json.key).map((r) => ({ ...(r as object) }));
+      } finally {
+        d.close();
+      }
+    };
+    const turnsBefore = turnsOf();
+    assert.equal(turnsBefore.length, 1, JSON.stringify(turnsBefore));
     const regenActive = await ask("POST", `/threads/${tidClaude}/regenerate-title`, {});
     assert.equal(regenActive.status, 200, regenActive.text);
     assert.equal(regenActive.json?.autoTitle, "Active Turn Title", regenActive.text);
     assert.equal(readFileSync(join(fakeOut, "main-turns"), "utf8").trim(), "1", "regenerate-title must not steer or send a second prompt to the active turn");
     assert.ok(existsSync(join(fakeOut, "helper-calls")), "regenerate-title must launch a separate text-only helper process");
+    assert.deepEqual(turnsOf(), turnsBefore, "the chat's turn is left as it was: still under way, unchanged");
 
     // Release active turn and confirm it completes cleanly.
     writeFileSync(join(fakeOut, "turn-release"), "go");
@@ -298,8 +368,14 @@ rl.on("close", () => {
     // C. Tool-call immediate abort preserves existing manual title.
     assert.equal((await ask("PUT", `/threads/${tidClaude}/title`, { title: "Keep Manual" })).status, 200);
     writeFileSync(join(fakeOut, "emit-tool"), "1");
+    const abortAsked = Date.now();
     const regenAbort = await ask("POST", `/threads/${tidClaude}/regenerate-title`, {});
     assert.notEqual(regenAbort.status, 200, `tool-calling helper must abort: ${regenAbort.text}`);
+    assert.ok(Date.now() - abortAsked < 30_000, `refused at once, not when the helper ends by itself: ${Date.now() - abortAsked} ms`);
+    const toolPid = Number(readFileSync(join(fakeOut, "tool-helper-pid"), "utf8").trim());
+    await given("the tool-starting helper ended", () => {
+      try { process.kill(toolPid, 0); return false; } catch (e: any) { return e?.code === "ESRCH"; }
+    }, station.err);
     const thAfter = await ask("GET", `/threads/${tidClaude}`);
     assert.equal(thAfter.status, 200, thAfter.text);
     assert.equal(thAfter.json?.title, "Keep Manual", `manual title must be preserved on helper abort: ${thAfter.text}`);
@@ -335,6 +411,24 @@ rl.on("close", () => {
     await given("AGY helper process disposed", () => {
       try { process.kill(helperPid, 0); return false; } catch (e: any) { return e?.code === "ESRCH"; }
     }, station.err);
+
+    // E. A chat of another runtime (Grok) whose account also runs Antigravity: its title is made by a text-only
+    //    Antigravity helper on that account's own small model, with no effort of the chat's.
+    const sPi = await ask("POST", "/sessions", { runtime: "grok", profile: "grok-agy", model: "gemini-4-neon", effort: "high", title: "" });
+    assert.equal(sPi.status, 200, sPi.text);
+    const tidPi = sPi.json.thread.id as number;
+    assert.equal((await ask("POST", `/threads/${tidPi}/messages`, { text: "summarize this chat" })).status, 200);
+    const modelLinesBefore = readFileSync(join(fakeOut, "agy-model"), "utf8").trim().split("\n").length;
+    const newBefore = readFileSync(join(fakeOut, "agy-new"), "utf8").trim().split("\n").length;
+    const regenPi = await ask("POST", `/threads/${tidPi}/regenerate-title`, {});
+    assert.equal(regenPi.status, 200, regenPi.text);
+    assert.equal(regenPi.json?.autoTitle, "AGY Title Fix", regenPi.text);
+    const piNew = readFileSync(join(fakeOut, "agy-new"), "utf8").trim().split("\n").slice(newBefore);
+    assert.equal(piNew.length, 1, piNew.join("\n"));
+    assert.ok(piNew[0]!.includes('"mcpServers":[]'), `text-only: ${piNew[0]}`);
+    const piModel = readFileSync(join(fakeOut, "agy-model"), "utf8").trim().split("\n").slice(modelLinesBefore);
+    assert.ok(piModel.some((l) => l.includes('"gemini-4-hydrogen"')), `the account's own small Antigravity model: ${piModel.join("\n")}`);
+    assert.ok(!piModel.some((l) => /"high"/.test(l)), `no effort of the Grok chat's: ${piModel.join("\n")}`);
   } finally {
     await ep2.close();
     await station2.stop();

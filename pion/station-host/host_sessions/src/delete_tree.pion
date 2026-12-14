@@ -1,0 +1,601 @@
+// Cascade subchat discovery (`POST /sessions/subchats`) and bottom-up chunked cascade deletion
+// (`POST /sessions/delete`), 1:1 with Node `station/src/sessions/delete-tree.ts`.
+// Invariants:
+// - `opened_chats` rows are never physically deleted on session delete or unbind (only `led = 0`),
+//   preserving ancestor/tombstone audit trails and preventing stale cross-station re-adoption.
+// - Cross-station cascade discovery and deletion are orchestrated exclusively by client core over
+//   member links; stations only operate locally and never fan out deletes to peer stations.
+import "base_codec"
+import "host_connects"
+import "host_devices"
+import "host_http"
+import "host_mesh"
+import "host_passwords"
+import "host_runtime"
+import "host_shim"
+import "host_upkeep"
+import "locate"
+import "sql_db"
+import "station_drivers"
+import "station_jobs"
+import "station_sys"
+
+let SUBCHAT_MAX_DEPTH : Int = 16
+let SUBCHAT_MAX_NODES : Int = 512
+let CASCADE_CHUNK_SIZE : Int = 4
+let INLINE_FS_BUDGET_MS : Int64 = 15000L
+
+enum CascadeWaiter {
+  Local(host_http::Pending)
+  Member(host_mesh::MemberAsk)
+}
+
+fn CascadeWaiter::answer(self : CascadeWaiter, r : host_http::Reply) -> Unit {
+  match self {
+    Local(done) => { let _ = done.send(r) }
+    Member(ask) => ask.answer(r.status, "application/json", r.body)
+  }
+}
+
+struct CascadeTarget {
+  key : String
+  expected_parent_station : Option[String]
+  expected_parent : Option[String]
+  created_at : Option[Int64]
+}
+
+struct CascadeDeleteState {
+  root : Option[String]
+  keep_root : Bool
+  subchats : Array[CascadeTarget]
+  mut index : Int
+  mut root_done : Bool
+  mut fs_pending : Bool
+  mut cloud_woken : Bool
+  viewer : Option[host_mesh::Viewer]
+  deleted : Array[String]
+  skipped : Array[(String, String)]
+  skipped_keys : Map[String, Bool]
+  closing_keys : Array[String]
+  usage_flushed : Map[String, Bool]
+  cleanups : Array[DeleteSessionCleanup]
+  mut root_kept : Bool
+  waiter : CascadeWaiter
+  budget_ms : Int64
+}
+
+pub struct DeleteCascadeFilesJob {
+  pub op_id : Int64
+  pub data : String
+  pub cleanups : Array[DeleteSessionCleanup]
+  pub reply_body : String
+  pub budget_ms : Int64
+  pub box : host_runtime::Mailbox[Request]
+  pub copies : Option[host_upkeep::CopiesHandle]
+}
+
+pub struct CascadeSharedJob {
+  pub op_id : Int64
+  pub data : String
+  pub key : String
+  pub is_root : Bool
+  pub home : String
+  pub identity : String
+  pub box : host_runtime::Mailbox[Request]
+}
+
+pub struct CascadeSharedCommit {
+  pub job : CascadeSharedJob
+  pub uploads : Option[Mutex[SharedUploads]]
+  pub claimed : AtomicInt
+  pub answer : Channel[Result[Unit, String]]
+}
+
+fn is_session_moving(db : sql_db::Db, owner : TurnOwner, key : String) -> Bool {
+  if moving_here(owner, key) { return true }
+  match db.first(
+    "SELECT 1 FROM handed_over h JOIN sessions s ON s.key = h.session WHERE h.session = ?1 AND (s.ws IS NULL OR s.ws NOT LIKE 'handed:%') LIMIT 1",
+    [base_codec::json_str(key)],
+  ) {
+    Ok(Some(_)) => true
+    _ => false
+  }
+}
+
+fn is_session_held(owner : TurnOwner, key : String) -> Bool {
+  owner.rooms.is_busy_for_cascade(key)
+}
+
+fn viewer_sees_session(db : sql_db::Db, viewer : Option[host_mesh::Viewer], key : String) -> Bool {
+  match viewer {
+    Some(v) => session_seen(db, v, key, here=true)
+    None => session_here(db, key)
+  }
+}
+
+fn row_i64_col(row : Map[String, base_codec::Json], col : String) -> Int64 {
+  match sql_db::row_val(row, col) {
+    Num(n, _) => n.to_int64()
+    _ => 0L
+  }
+}
+
+fn deletable_item_json(key : String, parent_station : String, parent : String, created_at : Int64) -> base_codec::Json {
+  base_codec::json_obj([
+    ("key", base_codec::json_str(key)),
+    ("expectedParentStation", base_codec::json_str(parent_station)),
+    ("expectedParent", base_codec::json_str(parent)),
+    ("createdAt", sql_db::int64_to_json(created_at)),
+  ])
+}
+
+struct SubchatBudget {
+  mut total_nodes : Int
+  max_depth : Int
+  max_nodes : Int
+}
+
+struct SubchatWalkAcc {
+  visited : Map[String, Bool]
+  budget : SubchatBudget
+  deletable : Array[base_codec::Json]
+  mut running_count : Int
+  mut unarchived_count : Int
+  mut protected_held : Int
+  mut protected_moving : Int
+  mut independent_count : Int
+  mut truncated : Int
+  remote : Array[base_codec::Json]
+}
+
+fn walk_subchats(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  viewer : Option[host_mesh::Viewer],
+  acc : SubchatWalkAcc,
+  parent_key : String,
+  depth : Int,
+) -> Unit {
+  let rows = match db.all(
+    "SELECT child_station, child, parent_station, parent, led FROM opened_chats WHERE parent_station = '' AND parent = ?1 ORDER BY created_at, rowid",
+    [base_codec::json_str(parent_key)],
+  ) {
+    Ok(rs) => rs
+    Err(_) => return
+  }
+  for o in rows {
+    let child_station = text_column(o, "child_station")
+    let child = text_column(o, "child")
+    if child == "" { continue }
+    let is_led = match sql_db::row_val(o, "led") {
+      Num(n, _) => n == 1.0
+      _ => false
+    }
+    if child_station != "" {
+      let norm = child_station + "\u{0}" + child
+      if acc.visited.contains(norm) { continue }
+      if !is_led {
+        acc.visited.set(norm, true)
+        acc.independent_count += 1
+        continue
+      }
+      if depth >= acc.budget.max_depth || acc.budget.total_nodes >= acc.budget.max_nodes {
+        acc.truncated += 1
+        continue
+      }
+      acc.visited.set(norm, true)
+      acc.budget.total_nodes += 1
+      acc.remote.push(base_codec::json_obj([("station", base_codec::json_str(child_station)), ("session", base_codec::json_str(child)), ("depth", base_codec::json_int(depth + 1))]))
+      continue
+    }
+    // Check if local child was handed over to another station (`sessions.ws LIKE 'handed:%'`).
+    match db.first(
+      "SELECT h.station, h.ws FROM handed_over h JOIN sessions s ON s.key = h.session WHERE h.session = ?1 AND s.ws LIKE 'handed:%' LIMIT 1",
+      [base_codec::json_str(child)],
+    ) {
+      Ok(Some(h)) => {
+        let can_see = match viewer {
+          Some(v) => sees_ws(v, sql_db::row_val(h, "ws"))
+          None => true
+        }
+        if !can_see { continue }
+        let st = text_column(h, "station")
+        let norm = st + "\u{0}" + child
+        if acc.visited.contains(norm) { continue }
+        if !is_led {
+          acc.visited.set(norm, true)
+          acc.independent_count += 1
+          continue
+        }
+        if depth >= acc.budget.max_depth || acc.budget.total_nodes >= acc.budget.max_nodes {
+          acc.truncated += 1
+          continue
+        }
+        acc.visited.set(norm, true)
+        acc.budget.total_nodes += 1
+        acc.remote.push(base_codec::json_obj([("station", base_codec::json_str(st)), ("session", base_codec::json_str(child)), ("depth", base_codec::json_int(depth + 1))]))
+        continue
+      }
+      _ => ()
+    }
+    // Local session: tombstones (missing from `sessions`) are ignored completely.
+    let child_row = match db.first("SELECT running, archived_at, created_at FROM sessions WHERE key = ?1 LIMIT 1", [base_codec::json_str(child)]) {
+      Ok(Some(r)) => r
+      _ => continue
+    }
+    if !viewer_sees_session(db, viewer, child) { continue }
+    let norm = "\u{0}" + child
+    if acc.visited.contains(norm) { continue }
+    if !is_led {
+      acc.visited.set(norm, true)
+      acc.independent_count += 1
+      continue
+    }
+    if depth >= acc.budget.max_depth || acc.budget.total_nodes >= acc.budget.max_nodes {
+      acc.truncated += 1
+      continue
+    }
+    acc.visited.set(norm, true)
+    acc.budget.total_nodes += 1
+
+    // Post-order: recurse into children before emitting this node.
+    walk_subchats(db, owner, viewer, acc, child, depth + 1)
+
+    if is_session_moving(db, owner, child) {
+      acc.protected_moving += 1
+    } else if is_session_held(owner, child) {
+      acc.protected_held += 1
+    } else {
+      acc.deletable.push(deletable_item_json(child, text_column(o, "parent_station"), text_column(o, "parent"), row_i64_col(child_row, "created_at")))
+      let db_running = match sql_db::row_val(child_row, "running") {
+        Num(n, _) => n != 0.0
+        _ => false
+      }
+      if db_running || owner.active.contains(child) { acc.running_count += 1 }
+      match sql_db::row_val(child_row, "archived_at") {
+        Null => acc.unarchived_count += 1
+        _ => ()
+      }
+    }
+  }
+}
+
+fn list_subchats_for_keys(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  viewer : Option[host_mesh::Viewer],
+  keys : Array[String],
+  subchats_mode : Bool = false,
+  max_depth : Int = SUBCHAT_MAX_DEPTH,
+  max_nodes : Int = SUBCHAT_MAX_NODES,
+) -> Result[base_codec::Json, host_http::Reply] {
+  let eff_depth = if max_depth < 1 { 1 } else if max_depth > SUBCHAT_MAX_DEPTH { SUBCHAT_MAX_DEPTH } else { max_depth }
+  let eff_nodes = if max_nodes < 1 { 1 } else if max_nodes > SUBCHAT_MAX_NODES { SUBCHAT_MAX_NODES } else { max_nodes }
+  let items : Array[base_codec::Json] = []
+  let budget = SubchatBudget::{ total_nodes: 0, max_depth: eff_depth, max_nodes: eff_nodes }
+  for root in keys {
+    let visited : Map[String, Bool] = Map::new()
+    let acc = SubchatWalkAcc::{
+      visited: visited,
+      budget: budget,
+      deletable: [],
+      running_count: 0,
+      unarchived_count: 0,
+      protected_held: 0,
+      protected_moving: 0,
+      independent_count: 0,
+      truncated: 0,
+      remote: [],
+    }
+    if subchats_mode {
+      // Hop > 0: evaluate each key independently without batch-wide 404.
+      let handed = match db.first(
+        "SELECT h.station, h.ws FROM handed_over h JOIN sessions s ON s.key = h.session WHERE h.session = ?1 AND s.ws LIKE 'handed:%' LIMIT 1",
+        [base_codec::json_str(root)],
+      ) {
+        Ok(Some(h)) => Some(h)
+        _ => None
+      }
+      if let Some(h) = handed {
+        let can_see = match viewer { Some(v) => sees_ws(v, sql_db::row_val(h, "ws")); None => true }
+        if can_see {
+          let is_led = match db.first("SELECT led FROM opened_chats WHERE child_station = '' AND child = ?1 LIMIT 1", [base_codec::json_str(root)]) {
+            Ok(Some(r)) => match sql_db::row_val(r, "led") { Num(n, _) => n == 1.0; _ => false }
+            _ => false
+          }
+          if !is_led {
+            acc.independent_count += 1
+          } else if acc.budget.total_nodes >= acc.budget.max_nodes {
+            acc.truncated += 1
+          } else {
+            acc.budget.total_nodes += 1
+            acc.remote.push(base_codec::json_obj([("station", base_codec::json_str(text_column(h, "station"))), ("session", base_codec::json_str(root)), ("depth", base_codec::json_int(1))]))
+          }
+        }
+      } else {
+        match db.first("SELECT running, archived_at, created_at FROM sessions WHERE key = ?1 LIMIT 1", [base_codec::json_str(root)]) {
+          Ok(Some(root_row)) if viewer_sees_session(db, viewer, root) => {
+            match db.first("SELECT parent_station, parent, led FROM opened_chats WHERE child_station = '' AND child = ?1 LIMIT 1", [base_codec::json_str(root)]) {
+              Ok(Some(op)) if (match sql_db::row_val(op, "led") { Num(n, _) => n == 1.0; _ => false }) => {
+                if acc.budget.total_nodes >= acc.budget.max_nodes {
+                  acc.truncated += 1
+                } else {
+                  acc.visited.set("\u{0}" + root, true)
+                  acc.budget.total_nodes += 1
+                  walk_subchats(db, owner, viewer, acc, root, 0)
+                  if is_session_moving(db, owner, root) {
+                    acc.protected_moving += 1
+                  } else if is_session_held(owner, root) {
+                    acc.protected_held += 1
+                  } else {
+                    acc.deletable.push(deletable_item_json(root, text_column(op, "parent_station"), text_column(op, "parent"), row_i64_col(root_row, "created_at")))
+                    let db_running = match sql_db::row_val(root_row, "running") { Num(n, _) => n != 0.0; _ => false }
+                    if db_running || owner.active.contains(root) { acc.running_count += 1 }
+                    match sql_db::row_val(root_row, "archived_at") { Null => acc.unarchived_count += 1; _ => () }
+                  }
+                }
+              }
+              _ => acc.independent_count += 1
+            }
+          }
+          _ => ()
+        }
+      }
+    } else {
+      if !viewer_sees_session(db, viewer, root) {
+        return Err(coded(404, "unknown session " + root, "station.refused.chat.gone"))
+      }
+      acc.visited.set("\u{0}" + root, true)
+      walk_subchats(db, owner, viewer, acc, root, 0)
+    }
+
+    items.push(base_codec::json_obj([
+      ("root", base_codec::json_str(root)),
+      ("deletable", base_codec::json_arr(acc.deletable)),
+      ("runningCount", base_codec::json_int(acc.running_count)),
+      ("unarchivedCount", base_codec::json_int(acc.unarchived_count)),
+      ("protected", base_codec::json_obj([("held", base_codec::json_int(acc.protected_held)), ("moving", base_codec::json_int(acc.protected_moving))])),
+      ("independentCount", base_codec::json_int(acc.independent_count)),
+      ("remote", base_codec::json_arr(acc.remote)),
+      ("truncated", base_codec::json_int(acc.truncated)),
+    ]))
+  }
+  Ok(base_codec::json_obj([("items", base_codec::json_arr(items))]))
+}
+
+fn subchats_route(
+  db : sql_db::Db,
+  owner : TurnOwner,
+  viewer : Option[host_mesh::Viewer],
+  body : String,
+) -> host_http::Reply {
+  let parsed = match base_codec::json_parse(body) {
+    Ok(v) => v
+    Err(_) => return said(400, "invalid JSON body")
+  }
+  let keys : Array[String] = match prop(parsed, "keys") {
+    Arr(items) => {
+      let out : Array[String] = []
+      for item in items {
+        match item {
+          Str(s) if s != "" => out.push(s)
+          _ => return said(400, "keys must be an array of non-empty strings")
+        }
+      }
+      out
+    }
+    _ => return said(400, "keys must be an array of non-empty strings")
+  }
+  let subchats_mode = match base_codec::json_get(parsed, "subchats") {
+    None | Some(Null) => false
+    Some(Bool(b)) => b
+    _ => return said(400, "subchats must be a boolean when provided")
+  }
+  let max_depth = match base_codec::json_get(parsed, "maxDepth") {
+    None | Some(Null) => SUBCHAT_MAX_DEPTH
+    Some(Num(n, _)) if n >= 1.0 && n == n.floor() => n.to_int()
+    _ => return said(400, "maxDepth must be a positive integer when provided")
+  }
+  let max_nodes = match base_codec::json_get(parsed, "maxNodes") {
+    None | Some(Null) => SUBCHAT_MAX_NODES
+    Some(Num(n, _)) if n >= 1.0 && n == n.floor() => n.to_int()
+    _ => return said(400, "maxNodes must be a positive integer when provided")
+  }
+  match list_subchats_for_keys(db, owner, viewer, keys, subchats_mode=subchats_mode, max_depth=max_depth, max_nodes=max_nodes) {
+    Ok(doc) => reply(200, base_codec::json_stringify(doc))
+    Err(r) => r
+  }
+}
+
+fn verify_target_parent_chain_in(
+  db : sql_db::Db,
+  target : CascadeTarget,
+  root : Option[String],
+  skipped_keys : Map[String, Bool],
+) -> Bool {
+  let row = match db.first("SELECT created_at FROM sessions WHERE key = ?1 LIMIT 1", [base_codec::json_str(target.key)]) {
+    Ok(Some(r)) => r
+    _ => return false
+  }
+  if let Some(exp_created) = target.created_at {
+    if row_i64_col(row, "created_at") != exp_created { return false }
+  }
+  let op = match db.first("SELECT parent_station, parent, led FROM opened_chats WHERE child_station = '' AND child = ?1 LIMIT 1", [base_codec::json_str(target.key)]) {
+    Ok(Some(r)) => r
+    _ => return false
+  }
+  let is_led = match sql_db::row_val(op, "led") { Num(n, _) => n == 1.0; _ => false }
+  if !is_led { return false }
+  let mut cur_ps = text_column(op, "parent_station")
+  let mut cur_p = text_column(op, "parent")
+  if let Some(eps) = target.expected_parent_station {
+    if cur_ps != eps { return false }
+  }
+  if let Some(ep) = target.expected_parent {
+    if cur_p != ep { return false }
+  }
+  let seen : Map[String, Bool] = Map::new()
+  seen.set(target.key, true)
+  for _ in 0..<SUBCHAT_MAX_DEPTH {
+    if cur_ps != "" {
+      return true
+    }
+    if let Some(r) = root {
+      if cur_p == r { return true }
+    }
+    if skipped_keys.contains(cur_p) || seen.contains(cur_p) { return false }
+    seen.set(cur_p, true)
+    match db.first(
+      "SELECT 1 FROM handed_over h JOIN sessions s ON s.key = h.session WHERE h.session = ?1 AND s.ws LIKE 'handed:%' LIMIT 1",
+      [base_codec::json_str(cur_p)],
+    ) {
+      Ok(Some(_)) => return true
+      _ => ()
+    }
+    match db.first("SELECT 1 FROM sessions WHERE key = ?1 LIMIT 1", [base_codec::json_str(cur_p)]) {
+      Ok(Some(_)) => ()
+      _ => return false
+    }
+    match db.first("SELECT parent_station, parent, led FROM opened_chats WHERE child_station = '' AND child = ?1 LIMIT 1", [base_codec::json_str(cur_p)]) {
+      Ok(Some(next)) if (match sql_db::row_val(next, "led") { Num(n, _) => n == 1.0; _ => false }) => {
+        cur_ps = text_column(next, "parent_station")
+        cur_p = text_column(next, "parent")
+      }
+      _ => return false
+    }
+  }
+  false
+}
+
+fn cascade_reply_json(deleted : Array[String], skipped : Array[(String, String)], root_kept : Bool) -> String {
+  let del_j : Array[base_codec::Json] = []
+  for k in deleted { del_j.push(base_codec::json_str(k)) }
+  let skip_j : Array[base_codec::Json] = []
+  for pair in skipped {
+    let (k, reason) = pair
+    skip_j.push(base_codec::json_obj([("key", base_codec::json_str(k)), ("reason", base_codec::json_str(reason))]))
+  }
+  base_codec::json_stringify(base_codec::json_obj([
+    ("ok", base_codec::json_bool(true)),
+    ("deleted", base_codec::json_arr(del_j)),
+    ("skipped", base_codec::json_arr(skip_j)),
+    ("rootKept", base_codec::json_bool(root_kept)),
+  ]))
+}
+
+fn wake_cascade_usage_wait(owner : TurnOwner, key : String) -> Unit {
+  if let Some(op_id) = owner.rooms.take_cascade_usage_wait(key) {
+    let map = owner.rooms.cascades.lock()
+    if let Some(st) = map.get(op_id) {
+      st.usage_flushed.set(key, true)
+    }
+    owner.rooms.cascades.unlock()
+    if owner.box.send(Request::CascadeDeleteStep(op_id)) { wake() }
+  }
+}
+
+fn delete_cascade_start_at(
+  w : Option[World],
+  now : Int64,
+  db : sql_db::Db,
+  jobs : station_jobs::JobManager,
+  owner : TurnOwner,
+  connects : Option[host_connects::ConnectsHandle],
+  passwords : Option[host_passwords::PasswordsService],
+  copies : Option[host_upkeep::CopiesHandle],
+  viewer : Option[host_mesh::Viewer],
+  body : String,
+  waiter : CascadeWaiter,
+  devices : Option[host_devices::DevicesService] = None,
+  waits : Option[WaitPool] = None,
+  remoting : Option[Remoting] = None,
+  budget_ms : Int64 = INLINE_FS_BUDGET_MS,
+) -> Option[host_http::Reply] {
+  if let Some(c) = copies {
+    if !c.deletions_open() { return Some(delete_during_shutdown()) }
+  }
+  // Reserve-check 1 WaitPool slot upfront before any DB write (refuse 503 when full).
+  let eff_waits = match waits { Some(p) => Some(p); None => owner.failover.waits }
+  if let Some(pool) = eff_waits {
+    if !pool.has_room() {
+      return Some(said(503, "the station is busy; try again shortly"))
+    }
+  }
+  let parsed = match base_codec::json_parse(body) {
+    Ok(v) => v
+    Err(_) => return Some(said(400, "invalid JSON body"))
+  }
+  let root : Option[String] = match base_codec::json_get(parsed, "root") {
+    None | Some(Null) => None
+    Some(Str(s)) if s != "" => Some(s)
+    _ => return Some(said(400, "root must be a non-empty string when provided"))
+  }
+  let keep_root = match base_codec::json_get(parsed, "keepRoot") {
+    None | Some(Null) => false
+    Some(Bool(b)) => b
+    _ => return Some(said(400, "keepRoot must be a boolean when provided"))
+  }
+  let raw_subchats : Array[CascadeTarget] = match base_codec::json_get(parsed, "subchats") {
+    Some(Arr(items)) => {
+      let out : Array[CascadeTarget] = []
+      for item in items {
+        match item {
+          Str(s) => out.push(CascadeTarget::{ key: s, expected_parent_station: None, expected_parent: None, created_at: None })
+          Obj(_) => {
+            let k = field(item, "key")
+            if k == "" { return Some(said(400, "subchats items must be strings or target objects with key")) }
+            let eps = match base_codec::json_get(item, "expectedParentStation") { Some(Str(s)) => Some(s); _ => None }
+            let ep = match base_codec::json_get(item, "expectedParent") { Some(Str(s)) => Some(s); _ => None }
+            let cat = match base_codec::json_get(item, "createdAt") { Some(Num(n, _)) => Some(n.to_int64()); _ => None }
+            out.push(CascadeTarget::{ key: k, expected_parent_station: eps, expected_parent: ep, created_at: cat })
+          }
+          _ => return Some(said(400, "subchats items must be strings or target objects with key"))
+        }
+      }
+      out
+    }
+    _ => return Some(said(400, "subchats must be an array"))
+  }
+  if let Some(r) = root {
+    if !viewer_sees_session(db, viewer, r) {
+      return Some(coded(404, "unknown session " + r, "station.refused.chat.gone"))
+    }
+  }
+  // Deduplicate subchats preserving bottom-up order, excluding root if duplicated.
+  let seen : Map[String, Bool] = Map::new()
+  let subchats : Array[CascadeTarget] = []
+  for t in raw_subchats {
+    if t.key == "" || seen.contains(t.key) { continue }
+    match root {
+      Some(r) if r == t.key => continue
+      _ => ()
+    }
+    seen.set(t.key, true)
+    subchats.push(t)
+  }
+  let op_id = owner.rooms.delete_op_seq.fetch_add(1).to_int64() + 1L
+  let state = CascadeDeleteState::{
+    root: root,
+    keep_root: keep_root,
+    subchats: subchats,
+    index: 0,
+    root_done: root.is_none(),
+    fs_pending: false,
+    cloud_woken: false,
+    viewer: viewer,
+    deleted: [],
+    skipped: [],
+    skipped_keys: Map::new(),
+    closing_keys: [],
+    usage_flushed: Map::new(),
+    cleanups: [],
+    root_kept: false,
+    waiter: waiter,
+    budget_ms: budget_ms,
+  }
+  let map = owner.rooms.cascades.lock()
+  map.set(op_id, state)
+  owner.rooms.cascades.unlock()
+  cascade_delete_step_at(w, now, db, jobs, owner, op_id, connects, passwords, copies, devices=devices, waits=waits, remoting=remoting)
+  None
+}

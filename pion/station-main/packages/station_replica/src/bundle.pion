@@ -1,0 +1,203 @@
+// See bundle.ts for the SBT1 pointer and SFB1 directory layout.
+// Supply the host's bounded zstd decoder. Offsets and lengths are bytes.
+import "crypto"
+import "station_common"
+
+let bundle_item_max : Int = 524288
+let bundle_frame_max : Int = 557056
+let bundle_count_max : Int = 4096
+let bundle_target : Int = 7340032
+let bundle_limit : Int = 16777216
+let bundle_plain_max : Int = 67108864
+let bundle_toc_max : Int = 196608
+let bundle_pointer : Int = 28
+let bundle_overhead : Int = sfb1_frame_header_len + sfb1_tag_len
+let bad_bundle : String = "Invalid backup bundle"
+
+pub struct BundleRef {
+  pub id : String
+  pub size : Int
+  pub toc_bytes : Option[Int]
+}
+
+pub struct BundleEntry {
+  pub hash : String
+  pub stored : Bool
+  pub frame : Int
+  pub offset : Int
+  pub length : Int
+}
+
+pub struct BundleFrame {
+  pub start : Int
+  pub size : Int
+  pub plain : Int
+  pub stored : Bool
+  pub entries : Array[BundleEntry]
+}
+
+pub struct BundleDirectory {
+  pub descriptor : BundleRef
+  pub tier : String
+  pub expiry : String
+  pub salt : Bytes
+  pub frames : Array[BundleFrame]
+  pub entries : Array[BundleEntry]
+}
+
+pub fn bundle_eligible(raw_size : Int) -> Bool { raw_size >= 0 && raw_size < bundle_item_max }
+
+fn bundle_labels(tier : String, expiry : String) -> Result[Bytes, String] {
+  if tier.length() == 0 || tier.length() > 127 || expiry.length() > 127 { return Err(bad_bundle) }
+  let labels = (tier + expiry).to_bytes()
+  for i in 0..<labels.length() {
+    let c = labels[i].to_int() & 255
+    if c < 33 || c > 126 { return Err(bad_bundle) }
+  }
+  let lengths = Bytes::new(2)
+  lengths[0] = tier.length().to_byte()
+  lengths[1] = expiry.length().to_byte()
+  Ok(concat_bytes([lengths, labels]))
+}
+
+fn bundle_logical(hash : String, stored : Bool) -> String {
+  if stored { "1" + hash } else { "0" + hash }
+}
+
+fn bundle_directory(
+  descriptor : BundleRef, salt : Bytes, count : Int, toc : Bytes,
+) -> Result[BundleDirectory, String] {
+  if toc.length() < 2 { return Err(bad_bundle) }
+  let a = 2 + (toc[0].to_int() & 255)
+  let b = a + (toc[1].to_int() & 255)
+  if b > toc.length() { return Err(bad_bundle) }
+  let tier = station_common::slice_bytes_str(toc, 2, a)
+  let expiry = station_common::slice_bytes_str(toc, a, b)
+  let _ = bundle_labels(tier, expiry)?
+  let frames : Array[BundleFrame] = []
+  let entries : Array[BundleEntry] = []
+  let seen : Map[String, Bool] = Map::new()
+  let mut start = sfb1_header_len
+  let mut pos = b
+  let mut total = 0
+  for frame in 0..<count {
+    if pos + 9 > toc.length() || (toc[pos].to_int() & 255) > 1 { return Err(bad_bundle) }
+    let stored = toc[pos].to_int() == 1
+    let size = read_u32_be(toc, pos + 1)
+    let n = read_u32_be(toc, pos + 5)
+    pos += 9
+    if size < bundle_overhead || size > bundle_frame_max + bundle_overhead ||
+    n < 1 || n > bundle_count_max - entries.length() || pos + n * 36 > toc.length() ||
+    (stored && n != 1) || size > descriptor.size - start { return Err(bad_bundle) }
+    let items : Array[BundleEntry] = []
+    let mut plain = 0
+    for i in 0..<n {
+      let hash = crypto::bytes_to_hex(toc.slice(pos, pos + 32))
+      let length = read_u32_be(toc, pos + 32)
+      pos += 36
+      let logical = bundle_logical(hash, stored)
+      if (seen.get(logical) is Some(true)) || length < 0 || length > bundle_frame_max ||
+      (!stored && (!bundle_eligible(length) || plain + length > bundle_item_max)) {
+        return Err(bad_bundle)
+      }
+      seen.set(logical, true)
+      let entry = BundleEntry::{ hash: hash, stored: stored, frame: frame, offset: plain, length: length }
+      items.push(entry)
+      entries.push(entry)
+      plain += length
+    }
+    if stored && plain + bundle_overhead != size { return Err(bad_bundle) }
+    frames.push(BundleFrame::{ start: start, size: size, plain: plain, stored: stored, entries: items })
+    start += size
+    total += plain
+    if total > bundle_plain_max { return Err(bad_bundle) }
+  }
+  let tail = match descriptor.toc_bytes { Some(n) => n; None => return Err(bad_bundle) }
+  if pos != toc.length() || descriptor.size - start != tail { return Err(bad_bundle) }
+  Ok(BundleDirectory::{ descriptor: descriptor, salt: salt, tier: tier, expiry: expiry, frames: frames, entries: entries })
+}
+
+fn bundle_unseal(
+  key : Bytes, ctx : Sfb1Context, salt : Bytes, index : Int, data : Bytes, last : Bool,
+) -> Result[Bytes, String] {
+  let flags = if last { flag_final } else { flag_more }
+  if data.length() < bundle_overhead || read_u32_be(data, 0) != data.length() - bundle_overhead ||
+  data[4].to_int() != flags { return Err(bad_bundle) }
+  open_frame(key, salt, ctx, index, data.slice(sfb1_frame_header_len, data.length()), last)
+}
+
+pub fn bundle_valid_tail(size : Int, n : Int) -> Bool {
+  n >= bundle_pointer + bundle_overhead && n <= bundle_toc_max && n <= size - sfb1_header_len - bundle_overhead
+}
+
+pub fn open_bundle(
+  key : Bytes, ctx : Sfb1Context, descriptor : BundleRef,
+  range : (Int, Int) -> Result[Bytes, String],
+) -> Result[BundleDirectory, String] {
+  let size = descriptor.size
+  if key.length() != 32 || size >= bundle_limit || size < sfb1_header_len + 2 * bundle_overhead + bundle_pointer {
+    return Err(bad_bundle)
+  }
+  let n = match descriptor.toc_bytes {
+    None => bundle_pointer
+    Some(hint) => {
+      if !bundle_valid_tail(size, hint) { return Err(bad_bundle) }
+      hint
+    }
+  }
+  let tail = range(size - n, n)?
+  if tail.length() != n { return Err(bad_bundle) }
+  let ptr = n - bundle_pointer
+  if station_common::slice_bytes_str(tail, ptr, ptr + 4) != "SBT1" { return Err(bad_bundle) }
+  let length = read_u32_be(tail, ptr + 4)
+  let count = read_u32_be(tail, ptr + 8)
+  if length < bundle_overhead || length > bundle_toc_max - bundle_pointer ||
+  !bundle_valid_tail(size, length + bundle_pointer) || count < 1 || count > bundle_count_max { return Err(bad_bundle) }
+  let salt = tail.slice(ptr + 12, n)
+  let sealed = match descriptor.toc_bytes {
+    Some(_) => {
+      if length != ptr { return Err(bad_bundle) }
+      tail.slice(0, length)
+    }
+    None => range(size - bundle_pointer - length, length)?
+  }
+  if sealed.length() != length || crypto::sha256_hex(sealed) != descriptor.id { return Err(bad_bundle) }
+  let toc = bundle_unseal(key, ctx, salt, count, sealed, true)?
+  bundle_directory(BundleRef::{ id: descriptor.id, size: size, toc_bytes: Some(length + bundle_pointer) }, salt, count, toc)
+}
+
+pub fn read_bundle_frame(
+  key : Bytes, ctx : Sfb1Context, dir : BundleDirectory,
+  range : (Int, Int) -> Result[Bytes, String], frame : Int,
+  zstd_unpack : (Bytes, Int) -> Result[Bytes, String],
+) -> Result[Bytes, String] {
+  if frame < 0 || frame >= dir.frames.length() { return Err(bad_bundle) }
+  let f = dir.frames[frame]
+  let header = if frame == 0 { sfb1_header_len } else { 0 }
+  let data = range(f.start - header, f.size + header)?
+  if data.length() != f.size + header { return Err(bad_bundle) }
+  if header > 0 && (!has_sfb1_magic(data) || crypto::bytes_to_hex(data.slice(4, header)) != crypto::bytes_to_hex(dir.salt)) {
+    return Err(bad_bundle)
+  }
+  let body = bundle_unseal(key, ctx, dir.salt, frame, data.slice(header, data.length()), false)?
+  let plain = if f.stored { body } else { zstd_unpack(body, f.plain)? }
+  if plain.length() != f.plain { return Err(bad_bundle) }
+  for e in f.entries {
+    if crypto::sha256_hex(plain.slice(e.offset, e.offset + e.length)) != e.hash { return Err(bad_bundle) }
+  }
+  Ok(plain)
+}
+
+pub fn read_bundle_entry(
+  key : Bytes, ctx : Sfb1Context, dir : BundleDirectory,
+  range : (Int, Int) -> Result[Bytes, String], hash : String, stored : Bool,
+  zstd_unpack : (Bytes, Int) -> Result[Bytes, String],
+) -> Result[Bytes, String] {
+  for e in dir.entries {
+    if e.hash == hash && e.stored == stored {
+      let plain = read_bundle_frame(key, ctx, dir, range, e.frame, zstd_unpack)?
+      return Ok(plain.slice(e.offset, e.offset + e.length))
+    }
+  }
+  Err("Missing backup bundle entry")
+}

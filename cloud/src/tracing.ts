@@ -7,7 +7,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { adminRouteTemplate } from "./admin";
 import { clock, nowSeconds, readText, reply } from "./auth";
-import { extractClientMetrics } from "./client-metrics";
+import { extractClientMetrics, isErrorStatus } from "./client-metrics";
 import { header, publicOrigins, signedMessages } from "./compat";
 import { sockets } from "./directory";
 import type { Env } from "./env";
@@ -168,7 +168,24 @@ async function consumeTelemetryLimit(env: Env, key: string): Promise<boolean> {
   }
 }
 
-type Resources = { resource?: { attributes?: unknown[] } }[];
+type Resources = { resource?: { attributes?: unknown[] }; scopeSpans?: { spans?: unknown[] }[] }[];
+
+/** Cloud Trace v1 exposes span labels but omits the OTLP status. Keep the sender's error type when it has one. */
+function addErrorType(value: unknown): void {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const span = value as Record<string, unknown>;
+  if (!isErrorStatus(span)) return;
+  const attributes = span.attributes ??= [];
+  if (!Array.isArray(attributes)) return;
+  let index = attributes.length;
+  for (const [i, attr] of attributes.entries()) {
+    if (attr?.key !== "error.type") continue;
+    const type = attr.value?.stringValue;
+    if (typeof type === "string" && type.length > 0) return;
+    index = i;
+  }
+  attributes[index] = otlpAttribute("error.type", "_OTHER");
+}
 
 /**
  * A batch (OTLP JSON: `resourceSpans` or `resourceLogs`) sent to Google Cloud as GCP_TELEMETRY's service account, each
@@ -182,6 +199,11 @@ async function toGoogle(env: Env, kind: "traces" | "logs", value: { resourceSpan
     resource.resource ??= {};
     const kept = (Array.isArray(resource.resource.attributes) ? resource.resource.attributes : []).filter((a) => (a as { key?: string })?.key !== "gcp.project_id");
     resource.resource.attributes = [...kept, { key: "gcp.project_id", value: { stringValue: account.project_id } }];
+    if (kind === "traces") {
+      for (const scope of resource.scopeSpans ?? []) {
+        for (const span of scope.spans ?? []) addErrorType(span);
+      }
+    }
   }
   try {
     const token = await accessToken(account, SCOPE);
@@ -240,7 +262,7 @@ export async function receiveTraces(request: Request, env: Env, account: string 
   if (!sender) return reply({ error: "invalid_session" }, 401);
   if (!(await consumeTelemetryLimit(env, sender))) return reply({ error: "rate_limited" }, 429, { "retry-after": "60" });
   let spans = 0;
-  let value: { resourceSpans?: { resource?: { attributes?: unknown[] }; scopeSpans?: { spans?: unknown[] }[] }[] };
+  let value: { resourceSpans?: Resources };
   try {
     value = JSON.parse(body);
     if (!Array.isArray(value.resourceSpans)) throw new Error("shape");
@@ -404,11 +426,14 @@ async function sendSpan(env: Env, span: object): Promise<void> {
   await toGoogle(env, "traces", value).catch(() => false);
 }
 
-/** The span of a /v1/* call made in a recorded trace, sent to Google Cloud (dropped if that fails). */
-export async function recordCall(env: Env, parent: TraceParent, request: Request, response: Response, startMs: number, endMs: number, notes: SpanNotes = {}): Promise<void> {
+/**
+ * The span of a /v1/* call made in a recorded trace, sent to Google Cloud (dropped if that fails). `response` is null
+ * for a call that threw before it was answered: failed, with no status or size.
+ */
+export async function recordCall(env: Env, parent: TraceParent, request: Request, response: Response | null, startMs: number, endMs: number, notes: SpanNotes = {}): Promise<void> {
   if (!env.GCP_TELEMETRY) return;
   const path = route(new URL(request.url).pathname);
-  const size = Number(response.headers.get("content-length") ?? NaN);
+  const size = Number(response?.headers.get("content-length") ?? NaN);
   await sendSpan(env, {
     traceId: parent.trace,
     spanId: hex(crypto.getRandomValues(new Uint8Array(8))),
@@ -420,11 +445,11 @@ export async function recordCall(env: Env, parent: TraceParent, request: Request
     attributes: [
       otlpAttribute("http.request.method", request.method),
       otlpAttribute("url.path", path),
-      otlpAttribute("http.response.status_code", response.status),
+      ...(response ? [otlpAttribute("http.response.status_code", response.status)] : []),
       ...(Number.isFinite(size) ? [otlpAttribute("http.response.body.size", size)] : []),
       ...Object.entries(notes).map(([key, value]) => otlpAttribute(key, value)),
     ],
-    status: { code: response.status >= 500 ? 2 : 1 },
+    status: { code: !response || response.status >= 500 ? 2 : 1 },
   });
 }
 

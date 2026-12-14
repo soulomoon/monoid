@@ -2,17 +2,16 @@
 // in), for the viewer: a row's card and line (待处理 · …), how each card in a chat's messages stands, the options in the
 // order they are shown (the recommended one last). Dismissing one is kept by the station for the viewer.
 import * as format from "./format.ts";
-import { t } from "./i18n.ts";
+import { current as lang, t } from "./i18n.ts";
 import * as present from "./present.ts";
 import { aboutText, describeText, howText } from "./vault-words.ts";
-import { arr as arrU, get as getU, isObject, str, u64 } from "./util.ts";
+import { arr as arrU, equal, get as getU, isObject, sharedValue, str, u64 } from "./util.ts";
 
 // deno-lint-ignore no-explicit-any
 type J = any;
 const arr = (v: unknown): J[] => arrU(v) ?? [];
 const get = (v: unknown, k: string): J => getU(v, k);
 const trimmed = (v: unknown): string | null => (typeof v === "string" && v.trim() !== "" ? v.trim() : null);
-const lines = (text: string): string[] => text.split("\n").map((l) => l.replace(/\r$/, "").trim());
 
 /// Which of the station's own approval cards `card` is (an MCP server change, a station's retirement, moving all of a
 /// station), or null: their options are the station's words, said again here in the viewer's language.
@@ -66,8 +65,9 @@ export function localizeSystemOption(card: J, rawOpt: J, allOptions: J[]): { lab
     : { label: t(`${prefix}.decline`), detail: t(declineDetail) };
 }
 
-/// The answers an options card offers, as shown: labelled ones, the recommended moved last. Given the card, a station
-/// approval card's options are in the viewer's language.
+/// The answers an options card offers, as shown: labelled ones, the recommended moved last for single-select
+/// (original order kept when `card.multiple === true`). Given the card, a station approval card's options are in the
+/// viewer's language.
 export function optionsShown(options: J, card?: J): J[] {
   const raw = arr(options);
   const all: J[] = [];
@@ -83,7 +83,56 @@ export function optionsShown(options: J, card?: J): J[] {
     if (get(o, "action") === "close") shown.closes = true;
     all.push(shown);
   }
+  if (get(card, "multiple") === true) return all;
   return [...all.filter((o) => o.recommended === undefined), ...all.filter((o) => o.recommended !== undefined)];
+}
+
+/// The most answers, and the longest one, a card may have to be answered in 待处理's row (`quickOptions`).
+export const QUICK_MOST = 4;
+export const QUICK_LONGEST = 24;
+/// The longest an answer's `detail` is said in 待处理's row (`quickOptions`' `details`), in UTF-16 units: what it would do,
+/// read before it is pressed there; whole on the card, in its chat.
+export const QUICK_DETAIL = 60;
+/// How many of a workspace's 待处理 carry their answers, the first as it lists them: what a page of it shows, the rest
+/// answered as they come up or in their chat, so the marks the app holds whole keep to their bar (each answer's
+/// detail beside it at most `QUICK_DETAIL`: 6 × 4 × 60 units at most).
+export const QUICK_ITEMS = 6;
+
+/// A detail as 待处理's row says it: at most `QUICK_DETAIL` UTF-16 units, cut short with "…" and never between the two
+/// halves of a character (pion `quick_detail`).
+export function quickDetail(detail: string): string {
+  if (detail.length <= QUICK_DETAIL) return detail;
+  let end = QUICK_DETAIL - 1;
+  const c = detail.charCodeAt(end - 1);
+  if (c >= 0xd800 && c <= 0xdbff) end--;
+  return detail.slice(0, end) + "…";
+}
+
+/// A card's answers in 待处理's row (`quickOptions`) and, where any says more of itself, each one's detail.
+export type Quick = { labels: string[]; details?: string[] };
+
+/// A card's answers as 待处理 offers them in its row (`MarkItem.options`), or null where it is answered in its chat: an
+/// agent's own options card (none of a station's approvals, nor an ask of a vault item, a password, a sign-in, a phone,
+/// a rig or a plugin) of 1 to `QUICK_MOST` labelled answers each at most `QUICK_LONGEST` long, as its chat shows them
+/// (`optionsShown`: the recommended last). Where any says more of itself (a `detail`: what it would do), `details`
+/// says each one's (`quickDetail`, "" for one that says none), so it is read before it is pressed
+/// (`MarkItem.optionDetails`).
+export function quickOptions(card: J): Quick | null {
+  if (kind(card) !== "options" || get(card, "multiple") === true || systemCardKind(card) !== null) return null;
+  for (const ask of ["vault", "password", "signin", "adb", "rig", "plugin"]) if (isObject(get(card, ask))) return null;
+  const shown = optionsShown(get(card, "options"));
+  if (shown.length === 0 || shown.length > QUICK_MOST) return null;
+  const labels: string[] = [];
+  const details: string[] = [];
+  let said = false;
+  for (const o of shown) {
+    if (o.label.length > QUICK_LONGEST) return null;
+    labels.push(o.label);
+    const detail = typeof o.detail === "string" ? quickDetail(o.detail) : "";
+    if (detail !== "") said = true;
+    details.push(detail);
+  }
+  return said ? { labels, details } : { labels };
 }
 
 export function kind(card: J): string {
@@ -126,8 +175,10 @@ export function cardShown(card: J): J {
   // An agent's ask to install a plugin, or to have one approved again: which, and once decided, how.
   const plugin = pluginAsk(get(card, "plugin"));
   if (plugin !== null) v.pluginAsk = plugin;
-  if (kind(card) === "options") v.options = optionsShown(get(card, "options"), card);
-  else if (kind(card) === "text") {
+  if (kind(card) === "options") {
+    v.options = optionsShown(get(card, "options"), card);
+    if (get(card, "multiple") === true) v.multiple = true;
+  } else if (kind(card) === "text") {
     const p = trimmed(get(card, "placeholder"));
     if (p !== null) v.placeholder = p;
   } else if (kind(card) === "login") {
@@ -216,6 +267,12 @@ function vaultAsk(v: J): J | null {
   }
   const command = trimmed(get(v, "command"));
   if (command !== null) out.command = command;
+  // The station offers sharing the grant with its owner's other chats there (a use only): `mineAsk` where its item is
+  // not shared so yet (approving so shares it first).
+  if ((get(v, "mine") === true || get(v, "mineAsk") === true) && get(v, "save") === undefined && get(v, "describe") === undefined && get(v, "remove") === undefined && get(v, "browse") === undefined && get(v, "cross") === undefined) {
+    out.mine = true;
+    if (get(v, "mine") !== true) out.mineAsk = true;
+  }
   // Another station its commands run on (or a secret to keep was read on), by name.
   const station = trimmed(get(v, "station"));
   if (station !== null) out.station = station;
@@ -383,19 +440,35 @@ export function led(row: J): boolean {
   return get(get(row, "opener"), "led") === true;
 }
 
-export function forViewer(row: J, me: J): J | null {
+// Public answers are independent copies. A view reading a frozen row can borrow its nested values.
+type Access = "read" | "copy";
+
+function openAsk(d: J): J | null {
+  return d !== null && !dismissed(d) ? d : null;
+}
+
+function viewerAsk(row: J, me: J, access: Access): J | null {
   if (led(row)) return null;
-  const d = asked(row);
-  if (d === null || dismissed(d)) return null;
+  const d = openAsk(selectAsk(row, access));
+  if (d === null) return null;
   const who = decider(d.card, get(row, "creator"));
   return who !== null && present.isViewer(me, who, []) ? d : null;
+}
+
+export function forViewer(row: J, me: J): J | null {
+  return viewerAsk(row, me, "copy");
+}
+
+/// For workspace marks only. The card belongs to the row and is read-only, including its options.
+export function readForViewer(row: J, me: J): { readonly seq: number; readonly card: unknown } | null {
+  return viewerAsk(row, me, "read");
 }
 
 /// What a chat asks that no one has decided and the viewer has not let go, the oldest first: its card still waiting,
 /// else the message one of its agents needs a person with. A station gives one at most.
 export function undecided(row: J): J[] {
-  const d = asked(row);
-  return d === null || dismissed(d) ? [] : [d];
+  const d = openAsk(asked(row));
+  return d === null ? [] : [d];
 }
 
 /// One of them for the bar above the chat's composer (`ChatView.asks`): the post it is about, whether it is a card
@@ -411,11 +484,15 @@ export function askOf(row: J, d: J, me: J): J {
 }
 
 export function asked(row: J): J | null {
-  const card = ofRow(row);
+  return selectAsk(row, "copy");
+}
+
+function selectAsk(row: J, access: Access): J | null {
+  const card = selectCard(row, access);
   if (card !== null) return card;
   const need = get(row, "need");
   if (u64(get(need, "seq")) === undefined || !isObject(get(need, "message"))) return null;
-  const v = structuredClone(need);
+  const v = access === "copy" ? structuredClone(need) : { ...need };
   // (whom its agent asks: the person it answered, as its station says, `decider`; else whoever started the chat)
   const asks = trimmed(get(need, "decider"));
   v.card = asks !== null ? { type: "text", assignee: asks } : { type: "text" };
@@ -441,26 +518,41 @@ export function line(text: string): string {
 }
 
 function firstLine(text: string): string {
-  const first = lines(text).find((l) => l !== "") ?? "";
-  const clean = format.cleanText(first).replaceAll("**", "").replaceAll("__", "").replaceAll("`", "");
-  return clean.replace(/^[#>\-* ]+/, "").trim();
+  // Choose the source line before removing marks. An empty heading or list item still needs its trailing space.
+  const start = text.trimStart();
+  const end = start.indexOf("\n");
+  const first = (end < 0 ? start : start.slice(0, end)).replace(/\r$/, "");
+  return format.cleanText(format.plainText(first));
 }
 
 export function question(text: string): string {
   const first = firstLine(text);
-  return first === "" ? line(text) : first;
+  return first === "" ? t("core-logic.decisions.line.empty") : first;
 }
 
 /// The card a row waits on, as its station gives it.
 export function ofRow(row: J): J | null {
-  const hasSeq = (v: J) => u64(get(v, "seq")) !== undefined;
+  return selectCard(row, "copy");
+}
+
+function selectCard(row: J, access: Access): J | null {
   const card = get(row, "card");
-  if (card !== undefined && hasSeq(card) && isObject(get(card, "card"))) return structuredClone(card);
+  if (u64(get(card, "seq")) !== undefined && isObject(get(card, "card"))) return access === "copy" ? structuredClone(card) : card;
   const decision = get(row, "decision");
-  if (decision === undefined || !hasSeq(decision)) return null;
+  if (u64(get(decision, "seq")) === undefined) return null;
+  if (access === "read") return isObject(decision.card) ? decision : { ...decision, card: optionsCard(decision.options) };
   const v = structuredClone(decision);
+  // Legacy callers can edit the two lists independently.
   if (!isObject(v.card)) v.card = optionsCard(structuredClone(decision.options ?? null));
   return v;
+}
+
+/// Whether a card is a system card (a login, a vault's secret, a phone, a rig, a sign-in, a password, a plugin install),
+/// as its station says it (station/src/store/card-kinds.ts `isSystemCard`): settled only where it is decided, never by
+/// a person's message. Distinct from `systemCardKind`, which matches station-posted approval cards (`mcpServer`,
+/// `retire`, `move`) whose option labels are localized here and which are conversational cards.
+export function system(card: J): boolean {
+  return kind(card) === "login" || ["vault", "adb", "rig", "signin", "password", "plugin"].some((f) => isObject(get(card, f)));
 }
 
 export function dismissed(card: J): boolean {
@@ -468,18 +560,22 @@ export function dismissed(card: J): boolean {
 }
 
 export function pending(row: J): J | null {
-  const c = ofRow(row);
-  return c !== null && !dismissed(c) ? c : null;
+  return openAsk(ofRow(row));
+}
+
+/// For the row's state line only. Borrow the pending card's words without copying its message. A need is not a card.
+export function readPending(row: J): { readonly text?: unknown; readonly message?: unknown } | null {
+  return openAsk(selectCard(row, "read"));
 }
 
 export function waits(row: J): boolean {
-  return pending(row) !== null;
+  return readPending(row) !== null;
 }
 
 /// The viewer let go of what the chat asks (its card, or what its agent needs a person for): nothing in it waits for
 /// them, though its agent still stands asking.
 export function letGo(row: J): boolean {
-  const d = asked(row);
+  const d = selectAsk(row, "read");
   return d !== null && dismissed(d);
 }
 
@@ -515,11 +611,11 @@ export function startedBy(row: J, me: J): boolean {
 /// `state` is its agents' (present.rowState), before a let-go ask is taken off it. With `asks` false what it asks is
 /// left out, as though let go (the bell's after an answer from here; the `chat.tone` column, made with no viewer).
 export function attention(row: J, me: J, state: string | null = present.rowState(arr(get(row, "agents"))), asks = true): "alert" | "wait" | "busy" | "done" | null {
-  if (asks && forViewer(row, me) !== null) return "wait";
+  if (asks && readForViewer(row, me) !== null) return "wait";
   const mine = get(row, "mine") === true;
   if (state === "failed" && mine && startedBy(row, me)) return "alert";
-  if (state === "block") return asks && undecided(row).length > 0 ? "busy" : null;
-  if (state === "run" || (asks && undecided(row).length > 0)) return "busy";
+  if (state === "run" || (asks && openAsk(selectAsk(row, "read")) !== null)) return "busy";
+  if (state === "block") return null;
   return mine && get(row, "unread") === true ? "done" : null;
 }
 
@@ -558,28 +654,53 @@ export function presentRow(row: J, me?: J): J {
   return out;
 }
 
+const inMessagesKept = new WeakMap<object, { lang: string; rawCard: unknown; rawOpts: unknown; stripped: boolean; decision: J; out: J }>();
+
+function rawCardOf(m: J): J | null {
+  const card = get(m, "card");
+  if (card !== undefined && typeof get(card, "type") === "string") return card;
+  if (isObject(card) && isObject(get(card, "password"))) return { type: "password", ...card };
+  const options = get(m, "options");
+  return Array.isArray(options) && options.length > 0 ? optionsCard(options) : null;
+}
+
 /// Where each card in a chat's messages stands. `pending`: undefined when the row is not known; null when none waits.
 /// `sending`: what the viewer sent into the chat that has not come back as its entries yet (the outbox, not failed): it
 /// answers the last card at once, as the chat shows it sent, rather than when the station has it.
 export function inMessages(messages: J[], pendingOf: [number, boolean] | null | undefined, sending: J[] = []): J[] {
-  const out = [...messages];
   const cards: [number, J][] = [];
   for (let i = 0; i < messages.length; i++) {
-    const c = ofMessage(messages[i]);
+    const c = rawCardOf(messages[i]);
     if (c !== null) cards.push([i, c]);
+  }
+  if (cards.length === 0) return messages;
+  const out = [...messages];
+  const curLang = lang();
+  // Precompute shown cards once and mark earlier duplicate live asks in O(N) backward pass (instead of O(N^2)).
+  const shownCards: J[] = new Array(cards.length);
+  const strippedFlags: boolean[] = new Array(cards.length).fill(false);
+  const laterAsks = new Set<string>();
+  for (let at = cards.length - 1; at >= 0; at--) {
+    const s = cardShown(cards[at]![1]);
+    shownCards[at] = s;
+    const ask = liveAsk(s);
+    if (ask !== null) {
+      if (laterAsks.has(ask)) strippedFlags[at] = true;
+      else laterAsks.add(ask);
+    }
   }
   cards.forEach(([i, card], at) => {
     const seq = u64(get(messages[i], "seq")) ?? 0;
     const ts = str(get(messages[i], "ts")) ?? "";
-    const s = cardShown(card);
+    const s = shownCards[at]!;
     const options: J[] = s.options ?? [];
     const replaced = at + 1 < cards.length;
     // Whatever a card asks that lives beyond it (a login, a vault request, a sign-in, a phone request) asked again in a
     // later post is that post's card alone: the ask is one card on screen, its field (a login's code, a secret typed in)
     // one editor, and this post says how it went as any replaced card does. Not one kind at a time: #3798 took a login
     // alone and a vault request asked again (secret_reask) still drew two cards of one field (2026-11-04).
-    const ask = liveAsk(s);
-    if (ask !== null && cards.slice(at + 1).some(([, c]) => liveAsk(cardShown(c)) === ask)) {
+    const stripped = strippedFlags[at]!;
+    if (stripped) {
       for (const field of LIVE_ASK_FIELDS) delete s[field];
     }
     const answer = messages.slice(i + 1).find((m) => get(m, "authorKind") === "person")
@@ -593,9 +714,9 @@ export function inMessages(messages: J[], pendingOf: [number, boolean] | null | 
       isWaiting = false;
       isDismissed = false;
     } else {
-      // (an answer from here on its way settles it at once, as when the row is not known: its station's row says so
-      // only once it has it)
-      const sentHere = !replaced && sending.length > 0 && answer !== undefined;
+      // (an answer from here on its way settles a conversational card at once, as when the row is not known: its
+      // station's row says so only once it has it; a system card is never settled by words sent here)
+      const sentHere = !replaced && sending.length > 0 && answer !== undefined && !system(card);
       isWaiting = pendingOf[0] === seq && !sentHere;
       isDismissed = pendingOf[0] === seq && pendingOf[1] && !sentHere;
     }
@@ -612,18 +733,46 @@ export function inMessages(messages: J[], pendingOf: [number, boolean] | null | 
           return qt !== undefined && ts !== "" && qt === ts;
         });
         const saidText = (str(get(answer, "text")) ?? "").trim();
-        const chosen = options.map((o) => str(get(o, "label"))).find((l) => l !== undefined && quoted && l === saidText);
         decision.answeredBy = name;
-        if (chosen !== undefined) {
-          decision.chosen = chosen;
-          decision.text = t("core-logic.decisions.chose", { name, label: chosen });
-        } else decision.text = t("core-logic.decisions.replied", { name });
+        if (s.multiple === true) {
+          const chosenList = quoted ? matchMultiAnswer(options, saidText) : null;
+          if (chosenList !== null && chosenList.length === 1) {
+            decision.chosen = chosenList[0];
+            decision.chosenOptions = chosenList;
+            decision.text = t("core-logic.decisions.chose", { name, label: chosenList[0]! });
+          } else if (chosenList !== null && chosenList.length >= 2) {
+            decision.chosenOptions = chosenList;
+            decision.text = t("core-logic.decisions.choseMany", {
+              name,
+              first: chosenList[0]!,
+              count: String(chosenList.length),
+              rest: String(chosenList.length - 1),
+            });
+          } else {
+            decision.text = t("core-logic.decisions.replied", { name });
+          }
+        } else {
+          const chosen = options.map((o) => str(get(o, "label"))).find((l) => l !== undefined && quoted && l === saidText);
+          if (chosen !== undefined) {
+            decision.chosen = chosen;
+            decision.text = t("core-logic.decisions.chose", { name, label: chosen });
+          } else decision.text = t("core-logic.decisions.replied", { name });
+        }
       } else if (replaced) decision.text = t("core-logic.decisions.replaced");
     }
     const m = messages[i];
     if (!isObject(m)) return;
+    const rawCard = get(m, "card");
+    const rawOpts = get(m, "options");
+    const kept = inMessagesKept.get(m);
+    if (kept !== undefined && kept.lang === curLang && kept.rawCard === rawCard && kept.rawOpts === rawOpts && kept.stripped === stripped && equal(kept.decision, decision)) {
+      out[i] = kept.out;
+      return;
+    }
     const { options: _options, ...rest } = m as J;
-    out[i] = { ...rest, ...(kind(card) === "options" ? { options } : {}), card: s, decision };
+    const next = sharedValue({ ...rest, ...(kind(card) === "options" ? { options } : {}), card: s, decision });
+    inMessagesKept.set(m, { lang: curLang, rawCard, rawOpts, stripped, decision, out: next });
+    out[i] = next;
   });
   return out;
 }
@@ -632,7 +781,9 @@ function quoteOf(card: J): J[] | null {
   const message = get(card, "message");
   if (!isObject(message)) return null;
   const text = str(message.text) ?? "";
-  const author = str(message.authorName) || "agent";
+  // (named as its message's head names it: by the model it said it with, else the name it was given, else `agent`)
+  const identity = get(message, "agentIdentity");
+  const author = (isObject(identity) ? format.agentLabel(str(identity.model), str(identity.effort)) : null) || str(message.authorName) || "agent";
   const quote: J = { author, text, comment: "", role: "agent" };
   const ts = str(message.ts);
   if (ts) quote.ts = ts;
@@ -658,12 +809,73 @@ export function resolveOption(card: J, option: string): { label: string; shownLa
   return known.find((o) => o.shownLabel === want) ?? known.find((o) => o.id === want) ?? known.find((o) => o.label === want) ?? null;
 }
 
-/// The text and quote a picked option sends.
-export function answer(card: J, option: string): [string, J[]] | null {
-  const picked = resolveOption(card, option);
-  if (picked === null) return null;
+/// Formats one or more chosen option labels as the user reply text sent to the chat.
+export function formatMultiAnswer(labels: readonly string[]): string {
+  return labels.length === 1 ? labels[0]! : labels.map((l) => `- ${l}`).join("\n");
+}
+
+/// Parses a quoted reply to a multi-select options card against `options` (in card order).
+/// Matches either a single exact option label, or newline-separated lines (with optional `"- "` or `"• "` prefix)
+/// where every non-empty line matches a distinct option label. Returns matched labels in card order, or null.
+function matchMultiAnswer(options: readonly J[], saidText: string): string[] | null {
+  if (saidText === "") return null;
+  const labels = options.map((o) => str(get(o, "label"))).filter((l): l is string => l !== undefined);
+  if (labels.length === 0) return null;
+  if (labels.includes(saidText)) return [saidText];
+  const lines = saidText.split("\n").map((l) => l.trim()).filter((l) => l !== "");
+  if (lines.length === 0) return null;
+  const seen = new Set<number>();
+  for (const rawLine of lines) {
+    let item = rawLine;
+    if (item.startsWith("- ")) item = item.slice(2).trim();
+    else if (item.startsWith("• ")) item = item.slice(2).trim();
+    const idx = labels.indexOf(item);
+    if (idx < 0 || seen.has(idx)) return null;
+    seen.add(idx);
+  }
+  return [...seen].sort((a, b) => a - b).map((idx) => labels[idx]!);
+}
+
+/// Resolves one or more picked options on a row's card (`card`, as `ofRow` gives it): validates every entry exists on
+/// the card, deduplicates, orders by card display order, rejects >1 distinct options on single-select cards, and
+/// rejects `closes` on multi-select cards.
+export function resolveOptions(
+  card: J,
+  options: readonly string[],
+): { label: string; shownLabel: string; id?: string; closes: boolean }[] | null {
+  const raw = get(card, "card");
+  if (kind(raw) !== "options" || options.length === 0) return null;
+  const isMultiple = get(raw, "multiple") === true;
+  const all = arr(get(raw, "options"));
+  const known = all.flatMap((o, idx) => {
+    const label = trimmed(get(o, "label"));
+    if (label === null) return [];
+    const id = systemOptionId(raw, o, all) ?? trimmed(get(o, "id"));
+    const shownLabel = trimmed(localizeSystemOption(raw, o, all)?.label) ?? label;
+    return [{ idx, label, shownLabel, ...(id !== null ? { id } : {}), closes: get(o, "action") === "close" }];
+  });
+  const matchedByIdx = new Map<number, (typeof known)[number]>();
+  for (const opt of options) {
+    const want = opt.trim();
+    if (want === "") return null;
+    const hit = known.find((o) => o.shownLabel === want) ?? known.find((o) => o.id === want) ?? known.find((o) => o.label === want);
+    if (hit === undefined) return null;
+    if (isMultiple && hit.closes) return null;
+    matchedByIdx.set(hit.idx, hit);
+  }
+  if (!isMultiple && matchedByIdx.size > 1) return null;
+  return [...matchedByIdx.values()]
+    .sort((a, b) => a.idx - b.idx)
+    .map(({ idx: _idx, ...rest }) => rest);
+}
+
+/// The text and quote picked option(s) send.
+export function answer(card: J, option: string | readonly string[]): [string, J[]] | null {
+  const list = typeof option === "string" ? [option] : option;
+  const picked = resolveOptions(card, list);
+  if (picked === null || picked.length === 0) return null;
   const q = quoteOf(card);
-  return q === null ? null : [picked.shownLabel, q];
+  return q === null ? null : [formatMultiAnswer(picked.map((p) => p.shownLabel)), q];
 }
 
 /// Only an explicit agent-provided action closes silently.

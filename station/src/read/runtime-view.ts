@@ -1,7 +1,7 @@
 // Project only runtime-bearing metadata declared by the client schema. User content and unknown extension fields
 // are preserved. Shared by HTTP responses and the reader's digest calculation so unchanged rows stay unchanged.
-import { SHAPES } from "../../../client/core-ts/src/shapes/schema.ts";
-import type { Ty } from "../../../client/core-ts/src/shapes/dsl.ts";
+import { SHAPES } from "../../../shared/shapes/schema.ts";
+import type { Ty } from "../../../shared/shapes/dsl.ts";
 
 export const OMIT = Symbol("runtime unavailable to this client");
 const object = (v: unknown): v is Record<string, any> => v !== null && typeof v === "object" && !Array.isArray(v);

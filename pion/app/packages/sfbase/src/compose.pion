@@ -9,6 +9,7 @@ import "signals"
 import "ui"
 import "utf16"
 import "view"
+import "words"
 
 // What is being written to a chat as the core keeps it (still.fail web/src/draft.ts useDraft; the core's composer.ts, the
 // `composer` topic, by the draft's key: `<station>:<chat>`, `new:<workspace>` the workspace's new chat): its words,
@@ -64,6 +65,8 @@ struct WritingState {
   uploading : signals::Signal[Bool]
   pending : signals::Signal[Int]
   mut acked : Double
+  mut acked_draft_id : String
+  mut acked_content_rev : Double
   mut seen_rev : Double
   mut adopted : Int
   mut generation : Int
@@ -73,6 +76,14 @@ struct WritingState {
   mut core_sync : CoreSync
   mut pending_before_adopt : Option[String]
   mut probe_in_flight : Bool
+  mut draft_id : String
+  mut content_rev : Double
+  mut encoding : Int
+  mut legacy_unedited : Bool
+  mut local_content_seq : Int
+  mut in_flight_text : Int
+  mut on_text_settled : Option[() -> Unit]
+  mut take_expect : Option[(String, Double)]
 }
 
 ///|
@@ -277,6 +288,8 @@ fn writing_cached(src : Source, key : String) -> Writing {
         uploading: signals::signal(false),
         pending: signals::signal(0),
         acked: 0.0,
+        acked_draft_id: "",
+        acked_content_rev: -1.0,
         seen_rev: -1.0,
         adopted: -1,
         generation: -1,
@@ -286,6 +299,14 @@ fn writing_cached(src : Source, key : String) -> Writing {
         core_sync: .Synced,
         pending_before_adopt: Option::None,
         probe_in_flight: false,
+        draft_id: "",
+        content_rev: -1.0,
+        encoding: 1,
+        legacy_unedited: false,
+        local_content_seq: 0,
+        in_flight_text: 0,
+        on_text_settled: Option::None,
+        take_expect: Option::None,
       }
       let topic = src.topic("composer", ({ let pairs : Array[(String, codec::Json)] = [("key", codec::Json::String(key))]; collections::ordered_map_from_array(pairs) }))
       // (the draft's own reactions, held while a field of it is read, stopped as the last reader leaves: the
@@ -368,6 +389,7 @@ fn writing_cache_trim(kept : Writing) -> Unit {
       cached.value.following.dispose()
       if collections::ordered_map_get_mapkey(writings, cached.key) is Some(w) && physical_equal(w, cached.value) {
         writings.remove(cached.key)
+        refs_drop(cached.key)
       }
     }
   })
@@ -405,6 +427,8 @@ fn writing_adopt(key : String, w : WritingState, v : Option[codec::Json], versio
     // A new core has its own composer version and revision sequence.
     w.generation = generation
     w.acked = 0.0
+    w.acked_draft_id = ""
+    w.acked_content_rev = -1.0
     w.adopted = -1
     w.seen_rev = -1.0
     w.composing_base = Option::None
@@ -414,7 +438,9 @@ fn writing_adopt(key : String, w : WritingState, v : Option[codec::Json], versio
     w.adopted = -1
   }
   guard v is Some(codec::Json::Object(_)) else { return Option::None }
+  let d_id = settings::text(v, "draftId")
   if w.core_sync != .Synced || w.pending.get() > 0 || settings::number(v, "version") < w.acked ||
+  (d_id != "" && d_id == w.acked_draft_id && settings::number(v, "contentRev") < w.acked_content_rev) ||
   (w.adopted == version && (composing || w.composing_base is Option::None)) {
     return Option::None
   }
@@ -448,17 +474,30 @@ fn writing_adopt(key : String, w : WritingState, v : Option[codec::Json], versio
   w.error.set(settings::text(v, "error"))
   w.ready.set(settings::flag(v, "ready"))
   w.uploading.set(settings::flag(v, "uploading"))
+  if d_id != "" {
+    w.draft_id = d_id
+  }
+  match settings::field(v, "contentRev") {
+    Some(codec::Json::Number(cr, _)) => w.content_rev = cr
+    _ => ()
+  }
+  let enc = match settings::field(v, "encoding") {
+    Some(codec::Json::Number(n, _)) => n.to_int()
+    _ => 1
+  }
+  w.encoding = enc
   let rev = settings::number(v, "rev")
   if rev != w.seen_rev || (!composing && w.composing_base is Some(_)) {
     let words = settings::text(v, "text")
-    if composing && w.field.text() != words {
+    let field_ser = refs_serialized(key, w.field)
+    if composing && field_ser != words {
       // Leave marked text alone. When it ends, a cancel adopts the latest core words; a committed edit keeps its own.
       if w.composing_base is Option::None {
-        w.composing_base = Some(w.field.text())
+        w.composing_base = Some(field_ser)
       }
     } else {
       let edited = match w.composing_base {
-        Some(base) => !composing && w.field.text() != base
+        Some(base) => !composing && field_ser != base
         Option::None => false
       }
       w.composing_base = Option::None
@@ -468,9 +507,10 @@ fn writing_adopt(key : String, w : WritingState, v : Option[codec::Json], versio
           w.moves_by_user = false
         }
         w.text.set(words)
+        w.legacy_unedited = enc == 0 && words != ""
         // (the field shows a message of its history meanwhile: the draft's words go back in it as it comes back)
-        if w.field.text() != words && !collections::ordered_set_contains_mapkey(writing_recalled, key) {
-          w.field.set(words)
+        if field_ser != words && !collections::ordered_set_contains_mapkey(writing_recalled, key) {
+          refs_apply_serialized(key, w.field, words) |> ignore
         }
       }
     }
@@ -479,21 +519,36 @@ fn writing_adopt(key : String, w : WritingState, v : Option[codec::Json], versio
   if !composing && w.pending_before_adopt is Some(typed) {
     w.pending_before_adopt = Option::None
     let base_words = settings::text(v, "text")
-    let pending_now = if w.field.text() != base_words && !collections::ordered_set_contains_mapkey(writing_recalled, key) {
-      w.field.text()
+    let cur_ser = refs_serialized(key, w.field)
+    let pending_now = if cur_ser != base_words && !collections::ordered_set_contains_mapkey(writing_recalled, key) {
+      cur_ser
     } else {
       typed
     }
     if pending_now != "" {
       let merged = if base_words == "" { pending_now } else { base_words + pending_now }
-      if w.field.text() != merged && !collections::ordered_set_contains_mapkey(writing_recalled, key) {
-        w.field.set(merged)
+      if cur_ser != merged && !collections::ordered_set_contains_mapkey(writing_recalled, key) {
+        refs_apply_serialized(key, w.field, merged) |> ignore
       }
       flush_words = Some(merged)
     }
   }
   signals::end_batch()
   flush_words
+}
+
+///|
+/// A text write advances contentRev without advancing version. Its reply may precede the
+/// topic, so dropping the last pending call must not admit the empty snapshot after a take.
+fn writing_ack(w : WritingState, a : codec::Json) -> Unit {
+  let version = settings::number(Some(a), "version")
+  if version > w.acked { w.acked = version }
+  let id = settings::text(Some(a), "draftId")
+  guard id != "" && settings::field(Some(a), "contentRev") is Some(codec::Json::Number(rev, _)) else { return }
+  if id != w.acked_draft_id || rev > w.acked_content_rev {
+    w.acked_draft_id = id
+    w.acked_content_rev = rev
+  }
 }
 
 ///|
@@ -508,6 +563,10 @@ fn writing_act(src : Source, w : Writing, what : String, params : collections::O
   if src.read_only {
     toast_later(read_only_words)
     return
+  }
+  if what == "text" || what == "add" || what == "remove" || what == "mode" || what == "quote" || what == "comment" || what == "unquote" || what == "append" {
+    w.state.local_content_seq += 1
+    w.state.on_text_settled = Option::None
   }
   signals::start_batch()
   // (the act told whole inside its transition: what reads the draft is marked by it there, not first by `pending`)
@@ -532,18 +591,23 @@ fn writing_act(src : Source, w : Writing, what : String, params : collections::O
   signals::end_batch()
   params.set("key", codec::Json::String(w.key))
   let answered_now = fn(r : Result[codec::Json, codec::Json]) {
+    let mut after_batch : Option[() -> Unit] = Option::None
     signals::start_batch()
     match r {
-      Ok(a) =>
-      match settings::field(Some(a), "version") {
-        Some(codec::Json::Number(n, _)) => w.state.acked = if n > w.state.acked { n } else { w.state.acked }
-        _ => ()
-      }
+      Ok(a) => writing_ack(w.state, a)
       Err(_) => w.state.adopted = -1
     }
     w.pending.set(w.pending.get() - 1)
     done(r)
+    if what == "text" && w.state.in_flight_text == 0 {
+      after_batch = w.state.on_text_settled
+      w.state.on_text_settled = Option::None
+    }
     signals::end_batch()
+    match after_batch {
+      Some(cb) => cb()
+      Option::None => ()
+    }
   }
   // (the answer to a person's act on the draft (`moves`): what it settles of that act is the act's, on its way)
   let answered = fn(r : Result[codec::Json, codec::Json]) {
@@ -566,7 +630,7 @@ fn writing_act(src : Source, w : Writing, what : String, params : collections::O
 /// set with the signals the menu reads). Taken as they come, what read those is built again, nothing else: not a page
 /// whose field had a word typed in it built whole for each.
 pub fn calls_said() -> Array[String] {
-  ["composer.text", "ref.at", "skill.at"]
+  ["composer.text", "skill.at"]
 }
 
 ///|
@@ -601,6 +665,12 @@ fn writing_probe_draft(src : Source, w : Writing) -> Unit {
 }
 
 ///|
+/// Text writes may still be pending when a board saves the field itself.
+pub fn Writing::pending_text(self : Writing) -> Int {
+  self.state.in_flight_text
+}
+
+///|
 /// What is typed, told to the core as it is typed (`composer.text`).
 pub fn writing_text(src : Source, w : Writing, words : String) -> Unit {
   if writing_waiting(src, w) {
@@ -612,9 +682,28 @@ pub fn writing_text(src : Source, w : Writing, words : String) -> Unit {
     return
   }
   let was_need_text = w.state.core_sync == .NeedText
+  w.state.legacy_unedited = false
+  w.state.encoding = 1
   signals::start_batch()
   w.state.text.set(words)
-  writing_act(src, w, "text", ({ let pairs : Array[(String, codec::Json)] = [("text", codec::Json::String(words))]; collections::ordered_map_from_array(pairs) }), done=fn(r) {
+  w.state.in_flight_text += 1
+  writing_act(src, w, "text", ({ let pairs : Array[(String, codec::Json)] = [("text", codec::Json::String(words)), ("encoding", codec::Json::Number(1.0, Option::None))]; collections::ordered_map_from_array(pairs) }), done=fn(r) {
+    if w.state.in_flight_text > 0 {
+      w.state.in_flight_text -= 1
+    }
+    match r {
+      Ok(a) => {
+        let did = settings::text(Some(a), "draftId")
+        if did != "" {
+          w.state.draft_id = did
+        }
+        match settings::field(Some(a), "contentRev") {
+          Some(codec::Json::Number(cr, _)) => w.state.content_rev = cr
+          _ => ()
+        }
+      }
+      Err(_) => ()
+    }
     // Only clear local-fallback sync state when this edit started in `NeedText` (no rescued
     // attachments/quotes still waiting for core restore). Never touch `w.taken` during normal
     // typing (an in-flight `composer.text` answering after `writing_take` starts must not clear
@@ -1073,16 +1162,16 @@ fn set_core_sync_for_key(w : Writing, next : CoreSync, kept? : (String, Array[co
 fn writing_restore_local(w : Writing, kept : Option[(String, Array[codec::Json], Array[codec::Json])]) -> Bool {
   guard kept is Some((words, quotes, files)) else { return false }
   let apply_if_empty = fn(t : Writing) -> Bool {
-    guard utf16::trim(t.state.text.untracked(), chars=" \n\t") == "" &&
+    guard words::js_space_trim(t.state.text.untracked()) == "" &&
     t.state.files.untracked().is_empty() &&
     t.state.quotes.untracked().is_empty() else {
       return false
     }
     t.state.text.set(words)
-    t.field.set(words)
+    refs_apply_serialized(t.key, t.field, words) |> ignore
     t.state.quotes.set(quotes)
     t.state.files.set(files)
-    t.state.ready.set(utf16::trim(words, chars=" \n\t") != "" || !quotes.is_empty() || !files.is_empty())
+    t.state.ready.set(words::js_space_trim(words) != "" || !quotes.is_empty() || !files.is_empty())
     true
   }
   let mut restored = apply_if_empty(w)
@@ -1102,7 +1191,7 @@ fn writing_restore_local(w : Writing, kept : Option[(String, Array[codec::Json],
 fn mark_core_desynced(w : Writing, kept : Option[(String, Array[codec::Json], Array[codec::Json])]) -> Unit {
   let next = if !w.state.files.untracked().is_empty() || !w.state.quotes.untracked().is_empty() {
     NeedRestore
-  } else if utf16::trim(w.state.text.untracked(), chars=" \n\t") != "" {
+  } else if words::js_space_trim(w.state.text.untracked()) != "" {
     NeedText
   } else {
     Synced
@@ -1133,6 +1222,14 @@ pub fn writing_take(src : Source, w : Writing, station? : String, words? : Strin
   }
 
   let snap = (w.state.text.get(), w.state.quotes.get(), w.state.files.get())
+  let has_words = match words {
+    Some(t) => words::js_space_trim(t) != ""
+    Option::None => words::js_space_trim(snap.0) != "" || words::js_space_trim(w.field.composed_said()) != ""
+  }
+  if !has_words && snap.1.is_empty() && snap.2.is_empty() {
+    done(Option::None)
+    return
+  }
   w.taken = Some(snap)
   let params : collections::OrderedMap[String, codec::Json] = collections::ordered_map_new()
   if station != "" {
@@ -1151,14 +1248,14 @@ pub fn writing_take(src : Source, w : Writing, station? : String, words? : Strin
   let clear_local = fn(w : Writing) {
     if !kept_words {
       w.state.text.set("")
-      w.field.set("")
+      refs_apply_serialized(w.key, w.field, "") |> ignore
     }
     w.state.quotes.set([])
     w.state.files.set([])
     w.state.focus.set("")
     w.state.error.set("")
     // (taken with words of its own: the draft's left, ready as they are)
-    w.state.ready.set(kept_words && utf16::trim(w.state.text.untracked(), chars=" \n\t") != "")
+    w.state.ready.set(kept_words && words::js_space_trim(w.state.text.untracked()) != "")
   }
   let fail_take = fn(msg : String, next_sync : CoreSync, keep_attachments : Bool) {
     if kept_words {
@@ -1182,7 +1279,7 @@ pub fn writing_take(src : Source, w : Writing, station? : String, words? : Strin
       w.taken = Some(snap)
       writing_committed(w)
     }
-    let has_text = utf16::trim(restored.0, chars=" \n\t") != ""
+    let has_text = words::js_space_trim(restored.0) != ""
     let eff_sync = if !keep_attachments && !has_text { Synced } else { next_sync }
     if eff_sync != .Synced {
       set_core_sync_for_key(w, eff_sync, kept=restored)
@@ -1196,13 +1293,87 @@ pub fn writing_take(src : Source, w : Writing, station? : String, words? : Strin
     }
     done(Option::None)
   }
+  let expect = w.state.take_expect
+  w.state.take_expect = Option::None
+  let mut expect_draft_id = ""
+  let mut expect_content_rev = -1.0
+  match expect {
+    Some((did, crev)) => {
+      expect_draft_id = did
+      expect_content_rev = crev
+    }
+    Option::None => ()
+  }
   let do_take = fn(clear_ui : Bool) {
+    if expect_draft_id != "" && expect_content_rev >= 0.0 {
+      params.set("draftId", codec::Json::String(expect_draft_id))
+      params.set("contentRev", codec::Json::Number(expect_content_rev, Option::None))
+    }
     writing_act(src, w, "take", params, show=if clear_ui { clear_local } else { fn(_) { } }, done=fn(r) {
       match r {
         Ok(v) => done(Some(v))
         Err(e) => fail_take(settings::text(Some(e), "message"), .Synced, true)
       }
     })
+  }
+  let run_take = fn() {
+    if !kept_words && w.state.legacy_unedited && w.state.draft_id != "" && w.state.content_rev >= 0.0 {
+      if src.read_only {
+        toast_later(read_only_words)
+        done(Option::None)
+        return
+      }
+      let mig_text = {
+        let cur = refs_serialized(w.key, w.field)
+        if cur != "" { cur } else { snap.0 }
+      }
+      let mig_params : collections::OrderedMap[String, codec::Json] = collections::ordered_map_from_array([
+        ("key", codec::Json::String(w.key)),
+        ("text", codec::Json::String(mig_text)),
+        ("encoding", codec::Json::Number(1.0, Option::None)),
+        ("ifDraftId", codec::Json::String(w.state.draft_id)),
+        ("ifContentRev", codec::Json::Number(w.state.content_rev, Option::None)),
+        ("ifLegacy", codec::Json::True),
+      ])
+      signals::start_batch()
+      w.pending.set(w.pending.get() + 1)
+      clear_local(w)
+      signals::end_batch()
+      (src.call)("composer.text", codec::Json::Object(mig_params), fn(mr) {
+        match mr {
+          Ok(mv) => {
+            signals::start_batch()
+            writing_ack(w.state, mv)
+            w.state.legacy_unedited = false
+            w.state.encoding = 1
+            match settings::field(Some(mv), "contentRev") {
+              Some(codec::Json::Number(cr, _)) => {
+                w.state.content_rev = cr
+                if expect_draft_id == w.state.draft_id {
+                  expect_content_rev = cr
+                }
+              }
+              _ => ()
+            }
+            do_take(false)
+            w.pending.set(w.pending.get() - 1)
+            signals::end_batch()
+          }
+          Err(e) => {
+            signals::start_batch()
+            w.pending.set(w.pending.get() - 1)
+            if settings::text(Some(e), "code") == "draft_changed" {
+              w.state.adopted = -1
+              writing_probe_draft(src, w)
+            }
+            fail_take(settings::text(Some(e), "message"), .Synced, true)
+            signals::end_batch()
+          }
+        }
+      })
+    } else {
+      do_take(true)
+    }
   }
   if w.state.core_sync != .Synced {
     if src.read_only {
@@ -1238,7 +1409,7 @@ pub fn writing_take(src : Source, w : Writing, station? : String, words? : Strin
       if snap.0 != "" {
         (src.call)(
           "composer.text",
-          codec::Json::Object(collections::ordered_map_from_array([("key", codec::Json::String(w.key)), ("text", codec::Json::String(snap.0))])),
+          codec::Json::Object(collections::ordered_map_from_array([("key", codec::Json::String(w.key)), ("text", codec::Json::String(snap.0)), ("encoding", codec::Json::Number(1.0, Option::None))])),
           fn(tr) {
             match tr {
               Ok(_) => finish_sync(Ok(()), .Synced, true)
@@ -1262,7 +1433,7 @@ pub fn writing_take(src : Source, w : Writing, station? : String, words? : Strin
             if settings::field(Some(v), "back") is Some(codec::Json::False) {
               // Core lost `s.taken` (e.g. core restarted): drop unrecoverable attachments/quotes
               // from local UI and downgrade to `NeedText` (or `Synced`) so the draft never sticks.
-              let next_sync = if utf16::trim(snap.0, chars=" \n\t") != "" { NeedText } else { Synced }
+              let next_sync = if words::js_space_trim(snap.0) != "" { NeedText } else { Synced }
               finish_sync(Err(sf::t("android-misc.core.restarted")), next_sync, false)
             } else {
               // Core now holds the restored attachments/quotes; advance monotonically to `NeedText`
@@ -1277,7 +1448,7 @@ pub fn writing_take(src : Source, w : Writing, station? : String, words? : Strin
       .Synced => finish_sync(Ok(()), .Synced, true)
     }
   } else {
-    do_take(true)
+    run_take()
   }
 }
 
@@ -1340,7 +1511,7 @@ pub fn writing_restore(src : Source, w : Writing, error : String, unless_written
 
   // (taken with words of their own: its quotes and files back after what is there, whatever is written meanwhile)
   let words_kept = collections::ordered_set_contains_mapkey(writing_taken_kept, w.key)
-  let has_new = utf16::trim(w.state.text.get(), chars=" \n\t") != "" || w.state.files.get().length() > 0 || w.state.quotes.get().length() > 0
+  let has_new = words::js_space_trim(w.state.text.get()) != "" || w.state.files.get().length() > 0 || w.state.quotes.get().length() > 0
   if !words_kept && unless_written && has_new {
     writing_committed(w)
     writing_act(src, w, "restore", ({ let pairs : Array[(String, codec::Json)] = [("error", if error == "" { codec::Json::Null } else { codec::Json::String(error) }), ("unlessWritten", codec::Json::True)]; collections::ordered_map_from_array(pairs) }))
@@ -1357,16 +1528,16 @@ pub fn writing_restore(src : Source, w : Writing, error : String, unless_written
       Some((_, quotes, files)) if words_kept => {
         w.state.quotes.set(writing_joined(w.state.quotes.untracked(), quotes, fn(q) { settings::text(Some(q), "id") }))
         w.state.files.set(writing_joined(w.state.files.untracked(), files, fn(f) { settings::text(Some(f), "id") }))
-        w.state.ready.set(utf16::trim(w.state.text.untracked(), chars=" \n\t") != "" ||
+        w.state.ready.set(words::js_space_trim(w.state.text.untracked()) != "" ||
           !w.state.quotes.untracked().is_empty() ||
           !w.state.files.untracked().is_empty())
       }
       Some((words, quotes, files)) => {
         w.state.text.set(words)
-        w.field.set(words)
+        refs_apply_serialized(w.key, w.field, words) |> ignore
         w.state.quotes.set(quotes)
         w.state.files.set(files)
-        w.state.ready.set(utf16::trim(words, chars=" \n\t") != "" || !quotes.is_empty() || !files.is_empty())
+        w.state.ready.set(words::js_space_trim(words) != "" || !quotes.is_empty() || !files.is_empty())
       }
       Option::None => ()
     }
@@ -1396,16 +1567,16 @@ pub fn writing_restore(src : Source, w : Writing, error : String, unless_written
 /// local draft so the text is never lost.
 pub fn writing_append(src : Source, w : Writing, words : String, error? : String) -> Unit {
   let error = match error { Some(v) => v, None => "" }
-  guard utf16::trim(words, chars=" \n\t") != "" else { return }
+  guard words::js_space_trim(words) != "" else { return }
   writing_act(src, w, "append", ({ let pairs : Array[(String, codec::Json)] = [("words", codec::Json::String(words))]; collections::ordered_map_from_array(pairs) }), show=fn(w) {
     let now = w.state.text.untracked()
-    let next = if utf16::trim(now, chars=" \n\t") == "" {
+    let next = if words::js_space_trim(now) == "" {
       words
     } else {
       utf16::trim_end(now) + "\n" + words
     }
     w.state.text.set(next)
-    w.field.set(next)
+    refs_apply_serialized(w.key, w.field, next) |> ignore
     w.state.ready.set(true)
     if error != "" {
       w.state.error.set(error)

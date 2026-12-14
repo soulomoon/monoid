@@ -10,6 +10,7 @@
 // stable one is (web/src/cloud/beta.tsx); what the files call the product before any script runs (the title, the
 // link previews' tags, the manifest's names) says the test channel's name instead, and its icons are the beta apps'
 // (s. on night; design/brand/icon-beta.svg) under the same paths.
+import { hasBrotliCopy } from "./web-assets.ts";
 import { betaOrigin, publicOrigins } from "./compat.ts";
 import { productOf, type Product } from "../../client/i18n/brand.ts";
 
@@ -62,10 +63,10 @@ function unkept(file: Response): Response {
 /**
  * The web's pages of their own, apart from the app (index.html: mbui's, web/vite.config.ts), which web.html answers
  * (web/src/main.tsx): signing in (/login, and /auth/callback it comes back to), Slack sending back an app a station
- * made, a service sending back a person who signed in to it for their vault, a console asking for a machine's station
+ * made, L4ES sending back a manager who connected a workspace's compute, a service sending back a person who signed in to it for their vault, a console asking for a machine's station
  * to be added (/connect/station), and a station's web service on a page of its own. Every other page is the app's.
  */
-const WEB_PAGES = /^\/(login|auth\/callback|slack\/installed|vault\/oauth|connect\/station|w\/[^/]+\/s\/[^/]+\/services\/[^/]+)\/?$/;
+const WEB_PAGES = /^\/(login|auth\/callback|slack\/installed|l4es\/connected|vault\/oauth|connect\/station|w\/[^/]+\/s\/[^/]+\/services\/[^/]+)\/?$/;
 
 /** The file that answers `request`: web.html (at /web, as Cloudflare serves a page's .html) for one of WEB_PAGES. */
 function fileOf(request: Request): Request {
@@ -78,42 +79,52 @@ function fileOf(request: Request): Request {
 export async function serveWeb(request: Request, env: Omit<WebEnv, "ASSETS">, assets: (request: Request) => Promise<Response> | Response): Promise<Response> {
   const redirect = moved(request, env) ?? connectRefused(request, env);
   if (redirect) return redirect;
-  const answer = built(request, hardened(await page(request, env, assets), connectConsole(request, env)));
-  return (await packed(request, answer, assets)) ?? answer;
-}
-
-/**
- * The app's files named by the build that made them (`?b=`: web/src/mbui/core.ts BUILT_AT): another build's are
- * another name, so the browser keeps them a year and never asks after them again.
- */
-function built(request: Request, answer: Response): Response {
   const url = new URL(request.url);
-  if (!url.pathname.startsWith("/mbui/") || !url.searchParams.has("b") || !answer.ok) return answer;
-  if ((answer.headers.get("content-type") ?? "").startsWith("text/html")) return answer;
-  answer.headers.set("cache-control", "public, max-age=31536000, immutable");
+  const compressible = hasBrotliCopy(url.pathname);
+  const copy = compressible && acceptsBrotli(request) ? await packed(url, assets) : null;
+  const answer = hardened(copy ?? await page(request, env, assets), connectConsole(request, env), copy !== null);
+  if (compressible) answer.headers.append("vary", "accept-encoding");
+  built(url, answer);
+  if (copy) {
+    answer.headers.append("cache-control", "no-transform");
+    if (url.origin === betaOrigin(env)) answer.headers.set("x-robots-tag", NOINDEX);
+  }
   return answer;
 }
 
-/** The app's scripts that the build brotlis at the highest level beside them (pion/app/scripts/web-app.sh). */
-const PACKED = /^\/mbui\/(app|host)\.js$/;
+/** Vite names its output with an eight-character hash. The app uses one version for the whole package. */
+const VITE_ASSET = /^\/assets\/[\w.-]+-[\w-]{8}\.(?:m?js|css|wasm|woff2?|ttf|png|svg|webp)$/;
 
-/**
- * `answer` (one of PACKED) as its build brotlied it, `<file>.br`, sent as it is to a browser that takes brotli:
- * Cloudflare's own brotli of it on the fly is a lower level's (app.js: 2.26 MB sent, 1.66 at the highest, 2026-11-09).
- * Null for any other answer, a browser that takes no brotli, or a build without one: the file as it is.
- */
-async function packed(request: Request, answer: Response, assets: (request: Request) => Promise<Response> | Response): Promise<Response | null> {
-  const url = new URL(request.url);
-  if (!PACKED.test(url.pathname) || answer.status !== 200) return null;
-  if (!/\bbr\b/.test(request.headers.get("accept-encoding") ?? "")) return null;
-  const file = await assets(new Request(new URL(`${url.pathname}.br`, url), { method: request.method }));
-  if (file.status !== 200 || (file.headers.get("content-type") ?? "").startsWith("text/html")) return null;
-  const headers = new Headers(answer.headers);
+function built(url: URL, answer: Response): void {
+  const versioned = url.pathname.startsWith("/mbui/") && url.searchParams.get("b");
+  if (!versioned && !VITE_ASSET.test(url.pathname)) return;
+  if (answer.status !== 200 || /^text\/html/i.test(answer.headers.get("content-type") ?? "")) return;
+  answer.headers.set("cache-control", "public, max-age=31536000, immutable");
+}
+
+function acceptsBrotli(request: Request): boolean {
+  if (request.method !== "GET" || ["range", "if-range", "if-match", "if-none-match", "if-modified-since", "if-unmodified-since"].some((name) => request.headers.has(name))) return false;
+  // Cloudflare can replace Accept-Encoding before the Worker sees it.
+  const original = request.cf?.clientAcceptEncoding;
+  const encodings = typeof original === "string" ? original : request.headers.get("accept-encoding") ?? "";
+  return encodings.split(",").some((coding) => {
+    const match = /^br(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$/i.exec(coding.trim());
+    return match !== null && Number(match[1] ?? 1) > 0;
+  });
+}
+
+/** Read the smaller file first. An older build can return the app page for a missing copy. */
+async function packed(url: URL, assets: (request: Request) => Promise<Response> | Response): Promise<Response | null> {
+  const file = await assets(new Request(new URL(`${url.pathname}.br`, url)));
+  if (file.status !== 200 || file.headers.has("content-encoding") || /^text\/html/i.test(file.headers.get("content-type") ?? "")) {
+    void file.body?.cancel();
+    return null;
+  }
+  const headers = new Headers(file.headers);
+  headers.set("content-type", url.pathname.endsWith(".wasm") ? "application/wasm" : "text/javascript");
   headers.set("content-encoding", "br");
-  headers.append("vary", "accept-encoding");
   headers.delete("content-length");
-  void answer.body?.cancel();
-  return new Response(file.body, { status: 200, headers, encodeBody: "manual" });
+  return new Response(file.body, { headers });
 }
 
 /** The page or file `request` asks for: the app's own, or on the test channel's host, the test channel's. */
@@ -186,12 +197,31 @@ function connectRefused(request: Request, env: Pick<WebEnv, "CONNECT_CONSOLES">)
 
 const APP_CSP = ["object-src 'none'", "base-uri 'none'", "form-action 'self' https://accounts.google.com", "frame-ancestors 'none'"].join("; ");
 
-function hardened(answer: Response, formTo: string | null = null): Response {
+function hardened(answer: Response, formTo: string | null, packed: boolean): Response {
   const headers = new Headers(answer.headers);
   headers.set("content-security-policy", formTo === null ? APP_CSP : APP_CSP.replace("form-action 'self'", `form-action 'self' ${formTo}`));
   headers.set("referrer-policy", "no-referrer");
   headers.set("x-content-type-options", "nosniff");
-  return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers });
+  return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers, encodeBody: packed ? "manual" : "automatic" });
+}
+
+/**
+ * The operator's console's answer (stillfail-admin: src/admin-web.ts, wrangler.admin.jsonc), from its files (`assets`,
+ * the console's routes falling back to its page): a hashed file kept for good (`built`), the page never (`unkept`),
+ * both as hardened as the app's. A file of /assets/ that is not there (one of a build since replaced, asked by a page
+ * still open) is a 404 kept nowhere, never the page: kept for good under that name, it would stand in for the file
+ * again once a rollback brings the build back.
+ */
+export async function serveAdmin(request: Request, assets: (request: Request) => Promise<Response> | Response): Promise<Response> {
+  const url = new URL(request.url);
+  const file = await assets(request);
+  if (url.pathname.startsWith("/assets/") && /^text\/html/i.test(file.headers.get("content-type") ?? "")) {
+    void file.body?.cancel();
+    return hardened(new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } }), null, false);
+  }
+  const answer = hardened(unkept(file), null, false);
+  built(url, answer);
+  return answer;
 }
 
 export default {

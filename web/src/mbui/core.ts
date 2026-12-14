@@ -4,24 +4,27 @@
 // on the native hosts (src/core/core_native.c there); what the worker says back goes to mbui's queue on the channel
 // "core" (the host's `post`), its bytes beside its JSON.
 import { BUILT_AT } from "../core/built.ts";
+import { workerPage } from "../core/worker-page.ts";
 import { BETA } from "../channel.ts";
 import { PREVIEW_ORIGIN } from "../previewOrigin.ts";
 import { takeShare } from "./share.ts";
 import { ErrorGate, isNoise, thrownText } from "./client-error.ts";
 import { LINK_OPENS_APP, LINK_OPENS_KEY, planLinkHandoff, STAY_IN_WEB_KEY } from "./link-handoff.ts";
-import { stillfailWindowNavigateTarget } from "./navigate.ts";
+import { acceptExtensionNavigation, stillfailWindowNavigateTarget } from "./navigate.ts";
 import { PageHistory, placeOf } from "./page-history.ts";
 import { signInFrom } from "../login/return-to.ts";
 import { installWebReports } from "./reports.ts";
 import { CoreWorker } from "./core-worker.ts";
 import { PushSubscriber } from "./push.ts";
 import { pageLife } from "./page-life.ts";
-import { DriveHeld, type DriveCall } from "./drive-held.ts";
-import { bootGoesWithFirstFrame, bootMarkOut, bootWaits, fetchedAhead } from "./boot.ts";
+import { DriveHeld, prepareCoreMessage } from "./drive-held.ts";
+import { appFile, bootGoesWithFirstFrame, bootMarkOut, bootWaits, fetchOptionalAsset } from "./boot.ts";
 import { ScreenPeripherals } from "./screen-peripherals.ts";
 import { type KeptIn, ReferralClaimer } from "./referral.ts";
 import { isPageRevisit, stayedRoute } from "./boot-gate.ts";
 import { handedOn } from "../login/handed.ts";
+
+declare const __BUILD__: string | null;
 // the app's words' face in a browser: the web's own Inter (its Latin, as the web's pages have it), not the whole face
 // the native hosts carry (apps/mbui src/sfbase/inter_face_js.mbt)
 import interLatin from "@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?url";
@@ -36,7 +39,8 @@ interface MbHost {
 const host = (): MbHost | undefined => (globalThis as { __mbhost?: MbHost }).__mbhost;
 
 /// The core's worker, one at a time, each handed the accounts signed in on the sign-in page since (core-worker.ts).
-const cores = new CoreWorker<Worker>();
+type PageWorker = ReturnType<typeof workerPage>;
+const cores = new CoreWorker<PageWorker>();
 
 /// The ids of this page's own `client.error` calls (reportClientError): past the app's and HANDOVER's, their answers
 /// not the app's.
@@ -86,7 +90,7 @@ function hearErrors(): void {
 }
 
 /// What worker `from` says, to the app: its JSON without the bytes, and those beside it.
-function toApp(data: unknown, from: Worker): void {
+function toApp(data: unknown, from: PageWorker): void {
   if (typeof data !== "object" || data === null) return;
   // (the handover's answer; a `fatal` ends the worker, a `rejoin` hands the accounts again: then the app's, as all)
   if (cores.heard(data, from)) return;
@@ -128,11 +132,12 @@ function startWorker(): void {
   cores.start(() => {
     void navigator.storage?.persist?.().catch(() => false);
     // Spelled out: Vite bundles a worker only from a literal `new Worker(new URL(…, import.meta.url))`.
-    const started = new Worker(new URL("../core/worker.ts", import.meta.url), { type: "module", name: workerName });
+    const worker = new Worker(new URL("../core/worker.ts", import.meta.url), { type: "module", name: workerName });
     // (a core another than before: its authorization heard anew)
     referral.reset();
-    started.onmessage = (event: MessageEvent) => toApp(event.data, started);
-    started.onerror = (event) => {
+    const started = workerPage(worker, (data) => toApp(data, started));
+    worker.onerror = (event) => {
+      if (cores.current !== started) return;
       cores.ended(started);
       host()?.post("core", JSON.stringify({ fatal: event.message || "the core's worker failed" }));
     };
@@ -156,48 +161,15 @@ function send(json: string, bytes: Uint8Array | null): void {
     return;
   }
   peripherals.fromApp(message);
-  const taken = withFiles(message, bytes);
-  // (bytes beside another call: handed over with it, as a native host's bridge hands them, src/core/worker.ts unwrap)
-  if (bytes !== null && taken === message) worker.postMessage({ withBytes: message, bytes });
-  else worker.postMessage(taken);
+  worker.postMessage(prepareCoreMessage(message, bytes, driveHeld, (id) => (host() as (MbHost & MbHostFiles) | undefined)?.heldFile?.(id) ?? null));
 }
 
 interface MbHostFiles {
   heldFile?(id: number): File | null;
 }
 
-/// The files of a `composer.add` as the web's core takes them, Blobs in the message itself (client/core-ts/src/
-/// composer.ts FileIn): the app's are read whole and beside it (`blob.hostBytes`: where in `bytes`), or held by the
-/// host (`blob.hostFile`: the page's File for it, web/host.js H.heldFile), as the native engines' bridge takes them
-/// (client/core-ts/src/hosts/bridge.ts).
-function withFiles(message: unknown, bytes: Uint8Array | null): unknown {
-  const m = message as { call?: unknown; params?: { files?: unknown; blob?: { hostFile?: unknown } } } | null;
-  if ((m?.call === "drive.upload.part" || m?.call === "drive.upload.release") && typeof m.params?.blob?.hostFile === "number") return withDriveFile(m);
-  if (m?.call !== "composer.add" || !Array.isArray(m.params?.files)) return message;
-  const out = structuredClone(m) as typeof m & { params: { files: unknown[] } };
-  for (const f of out.params.files as { blob?: { hostBytes?: unknown; hostFile?: unknown; type?: unknown } }[]) {
-    const b = f?.blob;
-    if (!b) continue;
-    const type = typeof b.type === "string" ? b.type : "";
-    const at = b.hostBytes;
-    if (bytes && Array.isArray(at) && at.length === 2 && Number.isSafeInteger(at[0]) && Number.isSafeInteger(at[1]) && at[0] >= 0 && at[1] >= 0 && at[0] + at[1] <= bytes.length) {
-      f.blob = new Blob([bytes.slice(at[0], at[0] + at[1])], { type }) as never;
-    } else if (typeof b.hostFile === "number") {
-      const file = (host() as (MbHost & MbHostFiles) | undefined)?.heldFile?.(b.hostFile) ?? null;
-      if (file) f.blob = file as never;
-      else delete f.blob;
-    }
-  }
-  return out;
-}
-
 /// The files going up into a drive held by the host, by their ids there (drive-held.ts).
 const driveHeld = new DriveHeld();
-
-/// A drive's `drive.upload.part` or `drive.upload.release` of a file the host holds, as the web's core takes it.
-function withDriveFile(m: DriveCall): unknown {
-  return driveHeld.take(m, (id) => (host() as (MbHost & MbHostFiles) | undefined)?.heldFile?.(id) ?? null);
-}
 
 function stop(): void {
   driveHeld.clear();
@@ -205,7 +177,7 @@ function stop(): void {
   cores.stop();
 }
 
-installWebReports(String(BUILT_AT));
+installWebReports();
 
 (globalThis as { __mbcore?: unknown }).__mbcore = {
   start: (_dataDir: string, _cloud: string, _beta: boolean) => start(),
@@ -219,20 +191,22 @@ installWebReports(String(BUILT_AT));
     return true;
   },
 };
-// Hidden, the page lets go of what it asked of the core; shown again from the browser's back/forward cache, it asks
-// again (`rejoin`, as when another tab's worker takes the core over) what the core let go of then (page-life.ts).
-pageLife(globalThis, {
-  bye: () => {
+pageLife(globalThis, document, {
+  leave: () => {
     peripherals.stop();
-    const worker = cores.current;
-    if (!worker) return false;
-    worker.postMessage({ bye: true });
-    return true;
+    cores.current?.postMessage({ bye: true });
   },
-  rejoin: () => {
-    // Tell the app to enter `awaiting_auth_sync` BEFORE posting `{ join: true }` to the worker so the fresh `{ auth }` snapshot cannot race ahead of `rejoin`.
-    host()?.post("core", JSON.stringify({ rejoin: true }));
-    cores.rejoined();
+  suspend: () => {
+    peripherals.stop();
+    cores.suspend();
+  },
+  resume: () => {
+    try {
+      // Let the app wait for auth before the new worker can answer join.
+      cores.resume(() => host()?.post("core", JSON.stringify({ rejoin: true })));
+    } catch (error) {
+      host()?.post("core", JSON.stringify({ fatal: error instanceof Error ? error.message : String(error) }));
+    }
   },
 });
 
@@ -249,7 +223,7 @@ function load(src: string): Promise<void> {
 
 /// The referral kept, claimed as the newest of the accounts the sign-in page handed on, as the worker is handed them
 /// (handover.ts), once the accounts are handed (below).
-const referral = new ReferralClaimer(kept, handedOn(), (message) => cores.current?.postMessage(message), () => Date.now());
+const referral = new ReferralClaimer(kept, handedOn() ?? [], (message) => cores.current?.postMessage(message), () => Date.now());
 startWorker();
 
 /// The accounts signed in on the sign-in page since are handed to the core (startWorker) before the app asks who is
@@ -261,16 +235,12 @@ startWorker();
 /// that does not come is left out: the app draws in the system's faces where its own is missing.
 const assets: Record<string, Uint8Array> = {};
 (globalThis as { __mbassets?: Record<string, Uint8Array> }).__mbassets = assets;
-const fetchCarried = (name: string, url = `/mbui/assets/${name}?b=${BUILT_AT}`) =>
-  fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null), () => null)
-    .then((b) => { if (b) assets[name] = new Uint8Array(b); });
+const fetchCarried = async (name: string, url = appFile(`assets/${name}`)) => {
+  const bytes = await fetchOptionalAsset(url);
+  if (bytes !== null) assets[name] = bytes;
+};
 const starting = fetchCarried("inter.woff2", interLatin);
-// the app's script fetched beside the host's, run only once the mark has gone (boot.ts)
-const appScript = `/mbui/app.js?b=${BUILT_AT}`;
-const appFetched = fetchedAhead(appScript);
-
-// (named by this build: a page of a newer build never runs an older app's script from the browser's cache)
-await load(`/mbui/host.js?b=${BUILT_AT}`);
+await load(appFile("host.js"));
 // mbui.html's mark while the app comes, taken away with the app's first frame (boot.ts)
 let firstFrameDrawn = false;
 bootGoesWithFirstFrame(host() as never, () => { firstFrameDrawn = true; });
@@ -281,33 +251,28 @@ takeShare((channel, json) => host()?.post(channel, json), (open) => {
   const h = host() as { openUrl?(url: string): boolean } | undefined;
   if (h) h.openUrl = open;
 });
-await starting;
-await cores.handOver;
-referral.want();
-await appFetched;
-// Keep the boot mark visible and `bootWaits()` armed while `app.js` downloads and instantiates the Pion Wasm module,
-// fade the mark right before Wasm `main()` runs, and await full async boot so failures reject into `start.ts`'s
-// `bootFailed()` instead of hanging or registering the Service Worker `stillfailShowing` handler on a dead page.
-let markOut: Promise<void> | null = null;
-const fadeMark = () => (markOut ??= bootMarkOut());
+// Compile Wasm while the font and accounts arrive. Only main needs both. The script and the fallback share one wait.
+async function prepareMain(): Promise<void> {
+  await starting;
+  await cores.handOver;
+  referral.want();
+  await bootMarkOut();
+  bootWaits();
+}
+let ready: Promise<void> | undefined;
+const beforeRun = () => (ready ??= prepareMain());
 let appBoot: Promise<unknown> | null = null;
 const bootGlobal = globalThis as {
   __mbappBoot?: (p: Promise<unknown>) => void;
   __mbBeforeRun?: () => Promise<void>;
 };
 bootGlobal.__mbappBoot = (p) => { appBoot = p; };
-bootGlobal.__mbBeforeRun = async () => {
-  await fadeMark();
-  bootWaits();
-};
+bootGlobal.__mbBeforeRun = beforeRun;
 try {
-  await load(appScript);
-  if (appBoot !== null) {
-    await appBoot;
-  } else {
-    await fadeMark();
-    bootWaits();
-  }
+  await load(appFile("app.js"));
+  // A failed boot must reach start.ts before this page answers the service worker.
+  if (appBoot !== null) await appBoot;
+  else await beforeRun();
 } finally {
   delete bootGlobal.__mbappBoot;
   delete bootGlobal.__mbBeforeRun;
@@ -367,11 +332,12 @@ void subscribePush();
 void navigator.permissions?.query({ name: "notifications" }).then((status) => {
   status.addEventListener("change", () => void subscribePush());
 }, () => undefined);
-function handleStillfailNavigate(opens: unknown): void {
-  if (typeof opens !== "string" || opens === "") return;
+function handleStillfailNavigate(opens: unknown): boolean {
+  if (typeof opens !== "string" || opens === "") return false;
   const h = host() as (MbHost & MbHostPush) | undefined;
-  if (!h) return;
+  if (typeof h?.noticeTapped !== "function") return false;
   h.noticeTapped(opens);
+  return true;
 }
 
 // The service worker's asks of a notice (public/sw.js), answered once the app has presented its first frame (a page
@@ -386,9 +352,13 @@ navigator.serviceWorker?.addEventListener("message", (event: MessageEvent) => {
   }
   handleStillfailNavigate(data?.stillfailNavigate);
 });
-// Browser extension share-in navigation (apps/extension/background.js openInApp posts to same-window same-origin).
+// Older extension builds still send a same-window message.
 window.addEventListener("message", (event: MessageEvent) => {
   handleStillfailNavigate(stillfailWindowNavigateTarget(event, window, location.origin));
+});
+// Acknowledge only after the app can accept the chat. An unready page lets the extension try another tab.
+window.addEventListener("stillfail.share.open", (event) => {
+  acceptExtensionNavigation(event, firstFrameDrawn, handleStillfailNavigate);
 });
 
 /// The channel the app hears the page on (pion/app's sfbase web_history.pion `web_page_channel`): the tab's own back
@@ -448,6 +418,7 @@ const hostCalls = (host() as { appCalls?: { tell?(name: string, arg: string): vo
   said(name: string): string {
     if (name === "stillfail.page.origin") return location.origin;
     if (name === "stillfail.page.beta") return BETA ? "1" : "";
+    if (name === "stillfail.page.build") return typeof __BUILD__ === "string" ? __BUILD__ : "";
     return hostCalls?.said?.(name) ?? "";
   },
   tell(name: string, arg: string): void {

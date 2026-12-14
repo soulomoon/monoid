@@ -1,0 +1,216 @@
+// Read session details and the list of sessions on a station.
+
+import "base_codec"
+import "present"
+import "protocol"
+import "sql"
+import "store"
+import "views"
+
+/// Whether a page shown reads a session's detail (its `session` topic: its own, a history's, a card's).
+fn ClientCore::session_detail_shown(self : ClientCore, st : String, key : String) -> Bool {
+  for t in self.all_active_topics() {
+    if pick_session_key(t) == Some(key) && topic_text(t, "station") == st && self.pick_needs_detail(st, key) { return true }
+    if (t.name == "session" || t.name == "history" || t.name == "agentCard") && topic_text(t, "station") == st && topic_text(t, "key") == key {
+      return true
+    }
+  }
+  // (a chat shown reads its agents' details: `#sources`' `session` of each)
+  self.chat_reads_any([(st, key)])
+}
+
+/// `#session`: a session's detail read (`GET /sessions/<key>?turns=0&jobs=now`), one read of it at a time; a refusal
+/// while none is held its error (`#took`).
+pub fn ClientCore::session_detail_read(self : ClientCore, st : String, key : String) -> Unit {
+  let tkey = tk(st, key)
+  let ws = self.membership.station_workspace(st, fallback_ws=self.workspace)
+  let gen = self.auth.workspace_auth_gen(ws)
+  match self.transcripts.detail_reading.get(tkey) {
+    Some((g, _)) if g == gen => return
+    _ => ()
+  }
+  self.transcripts.detail_seq += 1L
+  let read = (gen, self.transcripts.detail_seq)
+  let fence = self.tr_fence(st)
+  let current = fn() -> Bool { self.tr_stands(st, fence) && self.transcripts.detail_reading.get(tkey) == Some(read) }
+  let path = "/sessions/" + encode_uri_component(key) + "?turns=0&jobs=now"
+  let cut = self.revision_cut(st)
+  let sent = self.station_get_k(st, path, "session", fn(got : StationGot) -> Unit {
+    if !current() {
+      return
+    }
+    self.transcripts.detail_reading.remove(tkey)
+    match got {
+      StationGot::Answered(status, body) => self.session_detail_took(st, key, status, body, cut=cut)
+      StationGot::NotAnswered(_) => ()
+    }
+  }, may=fn() -> Bool { current() && self.auth.workspace_auth_gen(ws) == gen && self.station_read_open(st) }, on_drop=fn() -> Unit {
+    if current() {
+      self.transcripts.detail_reading.remove(tkey)
+    }
+  })
+  if sent {
+    self.transcripts.detail_reading.set(tkey, read)
+  }
+}
+
+/// A session's detail's threads kept as its station says them, listed as they were (`setDetail`'s `#upsertThread`), in
+/// one transaction. Whether it named any.
+fn ClientCore::session_detail_threads_put(self : ClientCore, st : String, body : base_codec::Json, cut : Int64 = -1L) -> Bool {
+  match base_codec::json_get(body, "threads") {
+    Some(base_codec::Json::Arr(views)) =>
+    if views.length() > 0 {
+      let _ = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
+        let events = self.station_events(st)
+        for v in views {
+          if cut >= 0L && events is Some(ev) && ev.revisions.since(j_int(v, "id"), cut) { continue }
+          match put_thread_in_burst(b, st, v, None) {
+            sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
+            sql::SqlResult::Ok(_) => ()
+          }
+        }
+        sql::SqlResult::Ok(())
+      })
+      true
+    } else {
+      false
+    }
+    _ => false
+  }
+}
+
+/// A session's detail and its threads kept as its station answered them, both in the account's deferred transaction
+/// (each its own savepoint): whether the detail changed, and whether it named any thread.
+fn ClientCore::session_detail_keep(self : ClientCore, st : String, key : String, body : base_codec::Json, cut : Int64 = -1L) -> (Bool, Bool) {
+  match self.cache_in_soon_tx(fn(_b : sql::Burst) -> sql::SqlResult[(Bool, Bool)] {
+    let changed = store::session_detail_put(self.db, st, key, body)
+    sql::SqlResult::Ok((changed, self.session_detail_threads_put(st, body, cut=cut)))
+  }) {
+    sql::SqlResult::Ok(kept) => kept
+    // (the deferred transaction could not be begun: written as before, each its own)
+    sql::SqlResult::Err(_) => {
+      let changed = store::session_detail_put(self.db, st, key, body)
+      (changed, self.session_detail_threads_put(st, body, cut=cut))
+    }
+  }
+}
+
+/// `#took` of a session's detail as its station answered it: kept with the turns its summary said as it was read; a
+/// refusal while none is held its error.
+fn ClientCore::session_detail_took(self : ClientCore, st : String, key : String, status : Int, body : base_codec::Json, cut : Int64 = -1L) -> Unit {
+  let tkey = tk(st, key)
+  if status >= 200 && status < 300 {
+    self.transcripts.detail_refused.remove(tkey)
+    let turns = match store::session_summary(self.db, st, key) {
+      Some(s) => match tr_u64(base_codec::json_get(s, "turns")) { Some(t) => t; None => -1 }
+      None => -1
+    }
+    self.transcripts.detail_turns.set(tkey, turns)
+    let (changed, threads_changed) = self.session_detail_keep(st, key, body, cut=cut)
+    let anchor = views::conversation_of_session(self.db, st, key)
+    if anchor != key && store::session_summary(self.db, st, anchor).is_none() && store::session_detail(self.db, st, anchor).is_none() && self.transcripts.detail_turns.get(tk(st, anchor)).is_none() {
+      self.session_detail_read(st, anchor)
+    }
+    self.session_touch(st, key)
+    self.session_detail_page_changed(st, key, body, threads_changed)
+    if changed { self.session_jobs_told(st, key) }
+    if changed || threads_changed {
+      self.push_subs_where(fn(t : protocol::Topic) -> Bool {
+        t.name == "chat" && topic_text(t, "station") == st
+      })
+    }
+  } else if status == 404 || (status >= 400 && status < 500 && store::session_detail(self.db, st, key).is_none()) {
+    let error = self.station_refusal(status, body)
+    self.transcripts.detail_refused.set(tkey, if status == 404 { protocol::CoreError::{ code: "http_404", message: error.message } } else { error })
+    self.session_touch(st, key)
+    self.session_detail_page_changed(st, key, base_codec::json_null(), false)
+  }
+}
+
+/// A chat page reading a session's detail (one opened by its session, waiting on it) told it came, or was refused,
+/// and of each thread it put here: the runtime's subscriptions are said again by what they read.
+fn ClientCore::session_detail_page_changed(self : ClientCore, st : String, key : String, body : base_codec::Json, threads_changed : Bool) -> Unit {
+  let canon = self.page_station(st)
+  if canon == "" { return }
+  let deps = self.chat_page_reads.deps
+  deps.changed(page_session(canon, key))
+  if threads_changed {
+    match base_codec::json_get(body, "threads") {
+      Some(base_codec::Json::Arr(views)) => {
+        for v in views {
+          match base_codec::json_get(v, "id") {
+            Some(base_codec::Json::Num(n, _)) if n >= 1.0 => deps.changed(chat_thread_key(canon, n.to_int()))
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+/// A station's sessions listed (`GET /sessions`): each summary in its place among the listed, those it lists no more
+/// out of the list (`setSessions`).
+pub fn ClientCore::sessions_read(self : ClientCore, st : String, done : Option[(Bool) -> Unit] = None) -> Unit {
+  match done {
+    Some(f) => {
+      let ws = self.transcripts.sessions_waiters.get(st).unwrap_or([])
+      ws.push(f)
+      self.transcripts.sessions_waiters.set(st, ws)
+    }
+    None => ()
+  }
+  if self.transcripts.sessions_reading.get(st) == Some(true) {
+    return
+  }
+  // (each waiting on this read told how it went, once)
+  let said = fn(ok : Bool) -> Unit {
+    match self.transcripts.sessions_waiters.get(st) {
+      Some(ws) => {
+        self.transcripts.sessions_waiters.remove(st)
+        for f in ws {
+          f(ok)
+        }
+      }
+      None => ()
+    }
+  }
+  let fence = self.tr_fence(st)
+  let sent = self.station_get_k(st, "/sessions", "sessions", fn(got : StationGot) -> Unit {
+    // (a read asked before the station's turn ended tells nobody: who waits now waits on a read of its own)
+    if !self.tr_stands(st, fence) {
+      return
+    }
+    self.transcripts.sessions_reading.remove(st)
+    match got {
+      StationGot::Answered(status, body) =>
+      if status >= 200 && status < 300 {
+        let list = match body {
+          base_codec::Json::Arr(xs) => xs
+          _ => present::hw_arr(body, "sessions")
+        }
+        if !self.keep_session_list(st, list) {
+          said(false)
+          return
+        }
+        self.transcripts.sessions_listed.set(st, true)
+        self.pick_session_changed(st, None)
+        self.transcripts.stations_touched = true
+        said(true)
+      } else {
+        said(false)
+      }
+      StationGot::NotAnswered(_) => said(false)
+    }
+  }, on_drop=fn() -> Unit {
+    if self.tr_stands(st, fence) {
+      self.transcripts.sessions_reading.remove(st)
+      said(false)
+    }
+  })
+  if sent {
+    self.transcripts.sessions_reading.set(st, true)
+  } else {
+    said(false)
+  }
+}

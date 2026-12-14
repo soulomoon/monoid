@@ -1,6 +1,6 @@
 // A station's conversations made up for the copies' tests (replica/): sessions in two workspaces, chats with messages,
 // edits, attached files, letters, turns, marks, an archived chat and a deleted one, in a data directory of its own.
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
@@ -11,6 +11,39 @@ import { moved } from "../src/replica/restore.ts";
 export const HOME = "wshome";
 export const OTHER = "wsother";
 export const ORIGIN = "a".repeat(64);
+
+let emptyTplPath: string | null = null;
+
+/// Initialize an empty station DB at `destDb` by copying one per-process schema template created via `Store.open()`.
+/// Avoids repeating 60+ WAL DDL commits in ephemeral test temp directories while keeping the schema byte-identical.
+/// Note: rows initialized once by `Store.open()` on first creation (such as `usage_counter.since/through`,
+/// `usage_15m_meta`, `usage_cache`, and `session_work_from`) share the per-process template creation timestamp.
+export function emptyStoreDb(destDb: string): void {
+  if (emptyTplPath === null) {
+    const dir = mkdtempSync(join(process.env.STILLFAIL_TEST_TMP ?? tmpdir(), "sf-empty-db-"));
+    const tpl = join(dir, "stillfail.db");
+    try {
+      const s = Store.open(tpl);
+      try {
+        s.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } finally {
+        s.close();
+      }
+    } catch (e) {
+      rmSync(dir, { recursive: true, force: true });
+      throw e;
+    }
+    emptyTplPath = tpl;
+    process.once("exit", () => {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    });
+  }
+  cpSync(emptyTplPath, destDb);
+}
 
 /// A data directory with its store, and what is in it.
 export type Made = { data: string; db: string; store: Store; sessions: string[]; deleted: string; files: Record<string, string> };
@@ -42,7 +75,9 @@ export function chat(store: Store, data: string, key: string, ws: string | null,
 /// chat of another workspace.
 export function station(data = dataDir()): Made {
   const db = join(data, "stillfail.db");
+  emptyStoreDb(db);
   const store = Store.open(db, join(data, "archive"));
+  store.db.exec("PRAGMA synchronous = OFF;");
   const files: Record<string, string> = {};
   const a = chat(store, data, "chat:a", null, 30);
   const pic = attach(data, "chat:a", "pic.png", "a picture");

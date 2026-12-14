@@ -1,6 +1,6 @@
 // Every part speaks every language its people do (client/i18n/catalog): the words a person reads come from the
-// catalog, not from a Chinese string in the code. For each target (TARGETS: the station, the client core, the web, and
-// the Pion client core and station) this reads each source file of its directory (but tests) and finds the string
+// catalog, not from a Chinese string in the code. For each target (TARGETS: the station, the client core, shared, the
+// web, and the Pion client core and station) this reads each source file of its directory (but tests) and finds the string
 // literals (each CJK-bearing line of a template literal, regular expressions too, in .tsx/.jsx files the text between
 // JSX tags, and in .pion files `"…"` strings and `#|` raw lines) that contain a Chinese, Japanese or Korean character
 // (including Unicode escapes), comments left out. Each must either be marked with a real
@@ -69,6 +69,19 @@ export const TARGETS: Record<string, Target> = {
 # list only falls: \`node scripts/i18n-words.ts --target core --update\` takes out what the code no longer says. A
 # person's words go through t()/tr() and client/i18n/catalog/<lang>/core-*.json, never in here. For new non-user-facing
 # literals, mark the line with \`// non-ui: <reason>\` instead of adding here.
+`,
+  },
+  shared: {
+    dir: "shared",
+    list: "scripts/shared-words.allow",
+    exts: [".ts"],
+    excludeDirs: [],
+    message: `a person's words go through the catalog (client/i18n/catalog/{zh,zh-TW,en,ja,ko}/*.json, same keys in all five), never as a literal. If these words are never shown to a person (agent instructions, input matcher, data kept), mark the line with "// non-ui: <reason>" instead of adding to scripts/shared-words.allow.`,
+    header: `# Chinese (or Japanese, Korean) string literal lines of shared that are not a person's words, or not yet the
+# catalog's (scripts/i18n-words.ts --target shared): what an agent is told, what is matched on input, data kept. This
+# list only falls: \`node scripts/i18n-words.ts --target shared --update\` takes out what the code no longer says. A
+# person's words go through client/i18n/catalog, never in here. For new non-user-facing literals, mark the line with
+# \`// non-ui: <reason>\` instead of adding here.
 `,
   },
   web: {

@@ -1,0 +1,112 @@
+import "base_codec"
+import "host_runtime"
+import "host_shim"
+import "station_sys"
+
+test "member_events handover: drain_shared_for_handover drains in-flight SessionsOfJob so events.json preserves session event" {
+  let dir = scratch("events-sessions-drain")
+  let db = events_db(dir)
+  debug_assert(station_sys::mkdir_p(dir + "/run"), "mkdir run")
+  let ev = open_member_events(dir, db, None)
+  let now = host_shim::wall_ms()
+  ev.listened = now
+
+  // Simulate an in-flight `SessionsOfJob` whose worker delivers its summary during handover drain.
+  let reply : Channel[SessionsOfDone] = Channel::new(1)
+  let cancel = host_runtime::CancelToken::new()
+  ev.shared.sessions.seq = 1L
+  ev.shared.sessions.reading = true
+  ev.shared.sessions.inflight_done = Some(reply)
+  ev.shared.sessions.inflight_cancel = Some(cancel)
+
+  let summary = base_codec::json_obj([
+    ("key", base_codec::json_str("home")),
+    ("running", base_codec::json_bool(false)),
+  ])
+  let payload = base_codec::json_stringify(base_codec::json_arr([
+    base_codec::json_arr([base_codec::json_str("home"), summary]),
+  ]))
+  debug_assert(reply.send(SessionsOfDone::{ seq: 1L, told: payload, ok: true }), "send SessionsOfDone")
+
+  ev.drain_shared_for_handover(limit_ms=1000L)
+  debug_assert(!ev.shared.sessions.reading, "sessions.reading drained")
+  debug_assert(ev.shared.sessions.inflight_done.is_none(), "sessions.inflight_done cleared")
+
+  ev.hand_over()
+  let raw = match station_sys::read_file_strict(dir + "/run/events.json") {
+    Ok(b) => b.to_string()
+    Err(_) => panic("run/events.json must be written after draining SessionsOfJob")
+  }
+  debug_assert(raw.contains("event: session\\n"), "events.json log contains drained session event")
+  debug_assert(raw.contains("\\\"key\\\":\\\"home\\\""), "events.json log contains home session summary")
+  db.close()
+}
+
+test "member_events handover: failed or refused SessionsOfJob resets shared state and discards events.json" {
+  let dir = scratch("events-sessions-drain-fail")
+  let db = events_db(dir)
+  debug_assert(station_sys::mkdir_p(dir + "/run"), "mkdir run")
+  let ev = open_member_events(dir, db, None)
+  let now = host_shim::wall_ms()
+  ev.listened = now
+
+  let reply : Channel[SessionsOfDone] = Channel::new(1)
+  let cancel = host_runtime::CancelToken::new()
+  ev.shared.sessions.seq = 1L
+  ev.shared.sessions.reading = true
+  ev.shared.sessions.inflight_done = Some(reply)
+  ev.shared.sessions.inflight_cancel = Some(cancel)
+
+  debug_assert(reply.send(SessionsOfDone::{ seq: 1L, told: "[]", ok: false }), "send failed SessionsOfDone")
+
+  ev.drain_shared_for_handover(limit_ms=1000L)
+  debug_assert(!ev.shared.sessions.reading, "sessions.reading cleared on failure")
+  debug_assert(ev.listened == 0L, "fail_shared cleared listened")
+
+  ev.hand_over()
+  debug_assert(station_sys::read_file_strict(dir + "/run/events.json").is_err(), "run/events.json must not be written after failed SessionsOfJob")
+  db.close()
+}
+
+test "member_events handover updates only changed shared rows from an older row version" {
+  let dir = scratch("events-row-version")
+  let db = events_db(dir)
+  debug_assert(station_sys::mkdir_p(dir + "/run"), "mkdir run")
+  let before = open_member_events(dir, db, None)
+  let now = events_now()
+  let old = "{\"id\":\"1\",\"ws\":\"w1\",\"lastActiveAt\":30}"
+  let stable = "{\"id\":\"2\",\"ws\":\"w1\",\"lastActiveAt\":20}"
+  let shared = to([("rows", base_codec::json_arr([
+    base_codec::json_arr([base_codec::json_str("1"), base_codec::json_str(old)]),
+    base_codec::json_arr([base_codec::json_str("2"), base_codec::json_str(stable)]),
+  ]))])
+  let handed = to([("pid", base_codec::json_int(7777)), ("at", base_codec::json_int64(now)), ("log", before.log.kept_json()), ("shared", shared)])
+  debug_assert(station_sys::write_file_atomic(dir + "/run/events.json", base_codec::json_stringify(handed).to_bytes()), "write old rows")
+  let early = open_member_events(dir, db, Some(7777L))
+  debug_assert(early.shared.pool.is_none() && early.shared.told.is_some() && early.shared.pending_whole, "old rows await a pool")
+  early.drain_shared_for_handover()
+  early.hand_over()
+  debug_assert(station_sys::read_file_strict(dir + "/run/events.json").is_err(), "do not hand on unchecked rows as current")
+
+  debug_assert(station_sys::write_file_atomic(dir + "/run/events.json", base_codec::json_stringify(handed).to_bytes()), "write old rows again")
+  let ev = open_member_events(dir, db, Some(7777L))
+  let (pool, box) = test_events_pool_box()
+  attach_test_lane(ev, pool, box)
+  debug_assert(ev.shared.pending_whole && ev.shared.told.is_some(), "compare against the old baseline")
+  let heard = ev.log.at()
+  ev.flush_shared()
+  let job = pop_shared_job(ev)
+  debug_assert(job.whole && !job.is_baseline, "compare the whole list")
+  let corrected = "{\"id\":\"1\",\"ws\":\"w1\",\"lastActiveAt\":10}"
+  let body = "{\"rows\":[" + stable + "," + corrected + "],\"scope\":null}"
+  ev.shared_read_done(SharedOfDone::{ seq: job.seq, is_baseline: false, ok: true, body }, fn(_) { None }, fn(_) { () })
+  let delta = ev.log.after(heard)
+  debug_assert(delta.length() == 1 && delta[0].text.contains(corrected), "only the corrected row replays")
+  ev.hand_over()
+  let next = open_member_events(dir, db, Some(host_shim::pid().to_int64()))
+  debug_assert(next.shared.told.is_some() && !next.shared_has_pending(), "same version reuses the baseline")
+  next.drain_shared_for_handover()
+  next.hand_over()
+  debug_assert(station_sys::read_file_strict(dir + "/run/events.json").is_ok(), "current rows can pass on without a pool")
+  db.close()
+}

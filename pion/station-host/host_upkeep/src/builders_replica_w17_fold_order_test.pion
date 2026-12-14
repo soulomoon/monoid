@@ -1,0 +1,321 @@
+// Wave 17 tests of the replica fold's reads (real SQLite + real builders_replica + libstillfail_shell):
+// - a fold of 4,000 rows of one table (rows over a page, written again, deleted, gone by thread and by session, beside
+//   files and transcripts) reads its rows back in one statement, in `(tbl, seq)` order, every live row once, with
+//   records and partial as a fold of those lines gives; an error its reader gives stops what it is handed;
+// - the plans: the rows, files and transcripts in order each walk their order index, never a sort (which copies every
+//   line into a temporary B-tree); a chat's rows by `rows_thread`/`rows_session`, its successors' rows by
+//   `rows_thread`, a table's rows from a key by `UNIQUE (tbl, k)`, the messages counted by `rows_message`.
+
+import "base_codec"
+import "builders_core"
+import "builders_replica"
+import "host_native"
+import "sql_db"
+import "sqlite_ffi"
+
+/// What a fold reads back, kept beside each line it was given: the table and seq of each row line, so the rows a fold
+/// holds are known without it.
+struct Rw17Model {
+  lines : Array[String]
+  keys : Array[String]
+  tbls : Array[Int]
+  threads : Array[Int]
+  live : Map[String, Int]
+}
+
+fn Rw17Model::new() -> Rw17Model {
+  Rw17Model::{ lines: [], keys: [], tbls: [], threads: [], live: Map::new() }
+}
+
+fn Rw17Model::row(self : Rw17Model, tbl : String, key : String, thread : Int, line : String) -> Unit {
+  self.lines.push(line)
+  self.keys.push(tbl + "|" + key)
+  self.tbls.push(builders_replica::order_of(tbl))
+  self.threads.push(thread)
+  self.live.set(tbl + "|" + key, self.lines.length())
+}
+
+fn Rw17Model::other(self : Rw17Model, line : String) -> Unit {
+  self.lines.push(line)
+  self.keys.push("")
+  self.tbls.push(-1)
+  self.threads.push(-1)
+}
+
+fn Rw17Model::drop(self : Rw17Model, key : String) -> Unit {
+  self.live.set(key, -1)
+}
+
+fn Rw17Model::drop_thread(self : Rw17Model, thread : Int) -> Unit {
+  for i in 0..<self.lines.length() {
+    if self.threads[i] == thread && self.live.get(self.keys[i]).unwrap_or(-1) == i + 1 {
+      self.live.set(self.keys[i], -1)
+    }
+  }
+}
+
+/// The live rows' lines by table, then by the seq of their last write.
+fn Rw17Model::rows(self : Rw17Model) -> Array[String] {
+  let out : Array[String] = []
+  let tbls : Array[Int] = []
+  for t in self.tbls {
+    if t >= 0 && !tbls.contains(t) { tbls.push(t) }
+  }
+  let mut low = -1
+  while true {
+    let mut next = -1
+    for t in tbls {
+      if t > low && (next < 0 || t < next) { next = t }
+    }
+    if next < 0 { break }
+    for i in 0..<self.lines.length() {
+      if self.tbls[i] == next && self.live.get(self.keys[i]).unwrap_or(-1) == i + 1 { out.push(self.lines[i]) }
+    }
+    low = next
+  }
+  out
+}
+
+fn rw17_lines_with(model : Rw17Model, prefix : String) -> Array[String] {
+  let out : Array[String] = []
+  for line in model.lines {
+    if line.starts_with(prefix) { out.push(line) }
+  }
+  out
+}
+
+fn rw17_repeat(s : String, n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n { sb.write_string(s) }
+  sb.to_string()
+}
+
+fn rw17_head(s : String) -> String {
+  if s.length() > 200 { s.slice(0, 200) } else { s }
+}
+
+fn rw17_text(n : Int) -> String {
+  // (one entry in ten over a 4 KiB page, so its line runs on overflow pages)
+  if n % 10 == 0 { "big " + n.to_string() + " " + rw17_repeat("0123456789abcdef", 560) } else { "text " + n.to_string() }
+}
+
+fn rw17_entry(thread : Int, n : Int, extra : String, text : String) -> String {
+  "{\"r\":\"entries\",\"row\":{\"thread\":" + thread.to_string() + ",\"n\":" + n.to_string() + extra + ",\"text\":\"" + text + "\"}}"
+}
+
+fn rw17_expect_lines(got : Array[String], want : Array[String], label : String) -> Unit {
+  debug_assert(got.length() == want.length(), label + ": " + got.length().to_string() + " lines, want " + want.length().to_string())
+  for i in 0..<got.length() {
+    if got[i] != want[i] {
+      panic(label + ": line " + i.to_string() + " is `" + rw17_head(got[i]) + "`, want `" + rw17_head(want[i]) + "`")
+    }
+  }
+}
+
+/// Metered statements (text, calls, steps) since the meter was last taken.
+fn rw17_metered() -> Array[(String, Int, Int)] {
+  let doc = match base_codec::json_parse(sqlite_ffi::take_meter_json(take=true)) {
+    Ok(j) => j
+    Err(e) => panic("meter json: " + e)
+  }
+  let out : Array[(String, Int, Int)] = []
+  match base_codec::json_get(doc, "entries") {
+    Some(Arr(xs)) => {
+      for s in xs {
+        let num = fn(name : String) -> Int {
+          match base_codec::json_get(s, name) {
+            Some(Num(n, _)) => n.to_int()
+            _ => 0
+          }
+        }
+        let text = match base_codec::json_get(s, "text") {
+          Some(Str(t)) => t
+          _ => ""
+        }
+        out.push((text, num("calls"), num("steps")))
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+/// `sql`'s plan, each of its `n` parameters NULL.
+fn rw17_plan(db : sql_db::Db, sql : String, n : Int) -> String {
+  let params : Array[base_codec::Json] = []
+  for _ in 0..<n { params.push(base_codec::json_null()) }
+  let rows = match db.all("EXPLAIN QUERY PLAN " + sql, params) {
+    Ok(rs) => rs
+    Err(e) => panic("explain `" + sql + "`: " + e.message)
+  }
+  let details : Array[String] = []
+  for r in rows {
+    match r.get("detail") {
+      Some(Str(d)) => details.push(d)
+      _ => ()
+    }
+  }
+  details.join(" | ")
+}
+
+test "w17 builders-replica: a fold reads 4,000 rows of one table in one statement, in (tbl, seq) order, each once" {
+  let (_parent, root) = rw3_tmp("w17-fold")
+  debug_assert(host_native::acquire_shell(root), "acquire_shell")
+  let files = builders_replica::Files::new(builders_core::ShellClient::new(), "/")
+  let model = Rw17Model::new()
+  for t in 1..<101 {
+    model.row("threads", t.to_string(), t, "{\"r\":\"threads\",\"row\":{\"id\":" + t.to_string() + ",\"title\":\"chat " + t.to_string() + "\"}}")
+    model.row("sessions", "chat:s" + t.to_string(), -1, "{\"r\":\"sessions\",\"row\":{\"key\":\"chat:s" + t.to_string() + "\"}}")
+  }
+  for n in 0..<4000 {
+    let t = n % 100 + 1
+    let att = if n % 38 == 0 && n / 38 < 20 { ",\"attachments\":\"[{\\\"path\\\":\\\"/f/" + (n / 38).to_string() + "\\\"}]\"" } else { "" }
+    model.row("entries", t.to_string() + "|" + n.to_string(), t, rw17_entry(t, n, att, rw17_text(n)))
+    if att != "" {
+      let k = n / 38
+      model.other("{\"file\":\"" + rw17_repeat("ab", 32) + "\",\"size\":" + (k + 1).to_string() + ",\"path\":\"/f/" + k.to_string() + "\"}")
+      model.other("{\"tr\":\"/t/" + k.to_string() + "\",\"chunks\":[\"c" + k.to_string() + "\"]}")
+    }
+  }
+  // Written again (to the end of the order), then deleted, then gone by thread and by session; a transcript deleted.
+  for n in 0..<4000 {
+    if n % 19 == 1 {
+      let t = n % 100 + 1
+      model.row("entries", t.to_string() + "|" + n.to_string(), t, rw17_entry(t, n, "", "again " + n.to_string()))
+    }
+  }
+  for n in 0..<4000 {
+    if n % 77 == 3 {
+      let t = n % 100 + 1
+      model.other("{\"del\":\"entries\",\"key\":{\"thread\":" + t.to_string() + ",\"n\":" + n.to_string() + "}}")
+      model.drop("entries|" + t.to_string() + "|" + n.to_string())
+    }
+  }
+  model.other("{\"gone\":\"thread\",\"id\":50}")
+  model.drop_thread(50)
+  model.other("{\"gone\":\"session\",\"key\":\"chat:s7\"}")
+  model.drop("sessions|chat:s7")
+  model.other("{\"tr_del\":\"/t/3\"}")
+
+  let rows = model.rows()
+  let mut entries = 0
+  for line in rows {
+    if line.starts_with("{\"r\":\"entries\"") { entries = entries + 1 }
+  }
+  debug_assert(entries > 3800, "entries left: " + entries.to_string())
+  let file_lines = rw17_lines_with(model, "{\"file\"")
+  let transcripts : Array[String] = []
+  for line in rw17_lines_with(model, "{\"tr\"") {
+    if !line.starts_with("{\"tr\":\"/t/3\"") { transcripts.push(line) }
+  }
+  let partial_want : Array[String] = []
+  for p in ["{\"gone\"", "{\"del\"", "{\"tr_del\""] {
+    for line in rw17_lines_with(model, p) { partial_want.push(line) }
+  }
+  for line in rows { partial_want.push(line) }
+  for line in file_lines { partial_want.push(line) }
+  for line in transcripts { partial_want.push(line) }
+  let records_want : Array[String] = []
+  for line in rows { records_want.push(line) }
+  for line in file_lines { records_want.push(line) }
+  for line in transcripts { records_want.push(line) }
+
+  let mut rows_sql = ""
+  live_ok(builders_replica::Folded::with_open(files, root + "/fold.db", fn(fold) {
+    for line in model.lines { fold.apply(line)? }
+    fold.flush()?
+    let _ = rw17_metered()
+    let records : Array[String] = []
+    fold.records(fn(line : String) -> Result[Unit, String] {
+      records.push(line)
+      Ok(())
+    })?
+    // One statement reads every row: none a page, none from a key on.
+    let mut reads = 0
+    for m in rw17_metered() {
+      if m.0.contains(" FROM rows") {
+        reads = reads + 1
+        rows_sql = m.0
+        debug_assert(m.1 == 1, "`" + m.0 + "` ran " + m.1.to_string() + " times")
+        debug_assert(!m.0.contains("LIMIT") && !m.0.contains("seq >"), "`" + m.0 + "` reads from a key on")
+        debug_assert(m.2 < 64 * rows.length(), "`" + m.0 + "` took " + m.2.to_string() + " steps for " + rows.length().to_string() + " rows")
+      }
+    }
+    debug_assert(reads == 1, "statements reading rows: " + reads.to_string())
+    rw17_expect_lines(records, records_want, "records")
+    let partial : Array[String] = []
+    fold.partial(fn(line : String) -> Result[Unit, String] {
+      partial.push(line)
+      Ok(())
+    })?
+    rw17_expect_lines(partial, partial_want, "partial")
+    let (chats, _) = fold.counts()?
+    debug_assert(chats == 99.0, "chats: " + chats.to_string())
+    // A reader's error stops what it is handed, and is what the read gives.
+    let mut handed = 0
+    match fold.each_row(fn(_ : String) -> Result[Unit, String] {
+      handed = handed + 1
+      if handed == 10 { Err("stop here") } else { Ok(()) }
+    }) {
+      Err(e) => debug_assert(e == "stop here", "error: " + e)
+      Ok(()) => panic("each_row went on past its reader's error")
+    }
+    debug_assert(handed == 10, "handed after the error: " + handed.to_string())
+    Ok(())
+  }))
+  debug_assert(rows_sql != "", "the rows' statement metered")
+
+  // The plans, read from a fold's schema by a connection of its own (nothing written: no lock held against it).
+  live_ok(builders_replica::Folded::with_open(files, root + "/plan.db", fn(_fold) {
+    let db = match sql_db::Db::attach(root + "/plan.db", wait_ms=5000) {
+      Ok(d) => d
+      Err(e) => return Err(e.message)
+    }
+    let ordered = rw17_plan(db, rows_sql, 0)
+    debug_assert(ordered.contains("SCAN rows USING INDEX rows_order") && !ordered.contains("TEMP B-TREE"), "rows in order: " + ordered)
+    // Each output walks its order index: no sort copies the lines into a temporary B-tree.
+    for sql in [
+      ("SELECT f.path, f.hash, f.size FROM files f WHERE EXISTS (SELECT 1 FROM attached a LEFT JOIN rows r ON r.tbl = a.tbl AND r.k = a.k WHERE a.path = f.path AND (r.thread IS NULL OR NOT EXISTS (SELECT 1 FROM evicted_threads e WHERE e.thread = r.thread))) ORDER BY f.seq", "SCAN f USING INDEX files_order"),
+      ("SELECT path, hash, size FROM files ORDER BY seq", "SCAN files USING INDEX files_order"),
+      ("SELECT line FROM transcripts ORDER BY seq", "SCAN transcripts USING INDEX transcripts_order"),
+    ] {
+      let plan = rw17_plan(db, sql.0, 0)
+      debug_assert(plan.contains(sql.1) && !plan.contains("TEMP B-TREE"), "`" + sql.0 + "`: " + plan)
+    }
+    // chat.pion's reads of a chat.
+    for sql in [
+      ("SELECT line FROM rows WHERE thread = ?1 AND tbl = ?2 LIMIT 1", 2),
+      ("SELECT line FROM rows WHERE thread = ?1 AND tbl = ?2 ORDER BY json_extract(line, '$.row.left_at') IS NOT NULL, json_extract(line, '$.row.joined_at') DESC, seq DESC LIMIT ?3", 3),
+      ("SELECT COUNT(*) AS n FROM rows WHERE thread = ?1 AND tbl = ?2 AND json_extract(line, '$.row.kind') = 'message'", 2),
+    ] {
+      let plan = rw17_plan(db, sql.0, sql.1)
+      debug_assert(plan.contains("USING INDEX rows_thread"), "`" + sql.0 + "`: " + plan)
+    }
+    let by_session = rw17_plan(db, "SELECT line FROM rows WHERE session = ?1 AND tbl = ?2 LIMIT 1", 2)
+    debug_assert(by_session.contains("USING INDEX rows_session"), "a chat's session: " + by_session)
+    // live_filter.pion's reads.
+    match db.exec("CREATE TEMP TABLE successors(thread INTEGER,session TEXT,survivor TEXT,workspace TEXT,PRIMARY KEY(thread,session)) WITHOUT ROWID") {
+      Ok(()) => ()
+      Err(e) => return Err(e.message)
+    }
+    let successors = rw17_plan(
+      db,
+      "SELECT r.seq,r.line,r.thread FROM rows r WHERE r.seq>? AND r.seq<=? AND +r.tbl IN (?,?) AND r.thread IN (SELECT thread FROM successors) " +
+      "AND EXISTS (SELECT 1 FROM attached a WHERE a.tbl=r.tbl AND a.k=r.k) ORDER BY r.seq LIMIT 64",
+      4,
+    )
+    debug_assert(successors.contains("SEARCH r USING INDEX rows_thread"), "successors' rows: " + successors)
+    let departed = rw17_plan(db, "SELECT thread FROM rows WHERE tbl=? AND session=? AND thread IS NOT NULL", 2)
+    debug_assert(departed.contains("USING INDEX rows_session"), "departed: " + departed)
+    let from_key = rw17_plan(db, "SELECT k,line FROM rows WHERE tbl=? AND k>? ORDER BY k LIMIT 256", 2)
+    debug_assert(from_key.contains("(tbl=? AND k>?)") && !from_key.contains("TEMP B-TREE"), "a table from a key: " + from_key)
+    let counted = rw17_plan(db, "SELECT COUNT(*) AS n FROM rows WHERE tbl = ?", 1)
+    debug_assert(counted.contains("COVERING INDEX") && counted.contains("(tbl=?)"), "a table counted: " + counted)
+    let messages = rw17_plan(db, "SELECT COUNT(*) AS n FROM rows WHERE message = 1", 0)
+    debug_assert(messages.contains("COVERING INDEX rows_message"), "the messages counted: " + messages)
+    db.close()
+    Ok(())
+  }))
+  host_native::release_shell()
+  let _ = files.remove(root, recursive=true)
+}

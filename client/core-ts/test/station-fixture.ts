@@ -138,6 +138,8 @@ export function stationHost(answers: Answers) {
     if (!(key in answers) && key === "GET /chats?shared=1") return jsonResponse(200, []);
     // The open jobs without their chats (`chats=0`): as a station from before, the list as the test answers it.
     if (!(key in answers) && key === "GET /jobs?chats=0") key = "GET /jobs";
+    // The live chats' threads (`archived=0`): as a station from before, which reads past it, the list as the test answers it.
+    if (!(key in answers) && key === "GET /threads?archived=0") key = "GET /threads";
     if (key in answers) return answers[key] instanceof Status ? jsonResponse((answers[key] as Status).code, (answers[key] as Status).body) : jsonResponse(200, answers[key]);
     if (path === "/v1/me/personal-lock" && req.method === "POST") {
       const auth = req.headers.find(([k]) => k.toLowerCase() === "authorization")?.[1] ?? "";
@@ -149,9 +151,10 @@ export function stationHost(answers: Answers) {
       return jsonResponse(200, { entries: next });
     }
     if (path.startsWith("/admin/api/threads/") && path.includes("/entries")) return jsonResponse(200, { last: 0, entries: [] });
-    // (a person's presets, stars, preset-projects, projects/info, drafts of 待派发, progress and workspace-settings as carried, unless the test answers them: a station from before, no
-    // such route)
-    if (/^\/admin\/api\/(presets\/kept|presets\/others|stars|preset-projects|projects\/info|board\/drafts|progress|workspace-settings)$/.test(path)) return jsonResponse(404, { error: `no route ${req.method} ${path.replace("/admin/api", "")}` });
+    // Supported stations serve preset records and stars even when the person has none.
+    if (req.method === "GET" && (path === "/admin/api/presets/kept" || path === "/admin/api/presets/others")) return jsonResponse(200, { records: [] });
+    if (req.method === "GET" && path === "/admin/api/stars") return jsonResponse(200, { stars: {} });
+    if (/^\/admin\/api\/(preset-projects|projects\/info|board\/drafts|progress|workspace-settings|inbox-state)$/.test(path)) return jsonResponse(404, { error: `no route ${req.method} ${path.replace("/admin/api", "")}` });
     return jsonResponse(404, { error: "no" });
   };
   // How its events stream answers: opens, fails (the station is not reached), hangs (a try that takes long), a status
@@ -160,7 +163,7 @@ export function stationHost(answers: Answers) {
   // log is, an id alone (station/src/api/events.ts); `follows`: one asked `running=1` says it follows the sessions at work
   // itself (FOLLOWS); `build`: the build its stream's answer says (`stillfail-build`, oldest.ts), none unless given;
   // `head`: where its log was as a resumed one joined (`stillfail-head`), what it tells up to it told again.
-  const gate: { stream: "open" | "fail" | "hang" | number | Status | CoreError; resumes: boolean; marks: boolean; follows: boolean; rates: boolean; replayEnd?: boolean; build?: string; head?: string } = { stream: "open", resumes: false, marks: false, follows: true, rates: false };
+  const gate: { stream: "open" | "fail" | "hang" | "held" | number | Status | CoreError; resumes: boolean; marks: boolean; follows: boolean; rates: boolean; usageDays?: boolean; replayEnd?: boolean; build?: string; head?: string; asked: number } = { stream: "open", resumes: false, marks: false, follows: true, rates: false, asked: 0 };
   let marked = 0;
   // What it tells as events besides its events stream (GET /resources asked as events), by path: those named here tell
   // what is offered on them (`tell`); one it has an answer for answers that whole, as a station from before does.
@@ -184,6 +187,9 @@ export function stationHost(answers: Answers) {
         yield* Effect.addFinalizer(() => Effect.sync(() => feed.queues.delete(queue)));
         return { status: 200, headers: [["content-type", "text/event-stream"]] as [string, string][], body: { take: Queue.take(queue) } };
       }
+      if (asked.startsWith("/events")) gate.asked++;
+      // `held`: opening till the test says otherwise (then as it says)
+      while (gate.stream === "held") yield* Effect.sleep("50 millis");
       if (gate.stream === "fail") return yield* Effect.fail(new HostError("connection refused"));
       if (gate.stream instanceof CoreError) return yield* Effect.fail(gate.stream);
       if (gate.stream === "hang") return yield* Effect.never;
@@ -209,7 +215,7 @@ export function stationHost(answers: Answers) {
       const compress = asksCompressed(req) ? zstdBlocks() : null;
       const body: Pull<Uint8Array> = { take: Effect.map(Queue.take(queue), (c) => (c && compress ? compress(c) : c)) };
       const follows = gate.follows && path.includes("running=1");
-      const headers: [string, string][] = [...build, ...(resumed ? [["stillfail-resumed", "1"] as [string, string]] : []), ...(resumed && gate.head !== undefined ? [["stillfail-head", gate.head] as [string, string]] : []), ...(resumed && gate.replayEnd ? [["stillfail-replay-end", "1"] as [string, string]] : []), ...(follows ? [["stillfail-follows", "running"] as [string, string]] : []), ...(follows && gate.rates ? [["stillfail-live-rates", "1"] as [string, string]] : []), ...(compress ? [["content-encoding", "zstd"] as [string, string]] : [])];
+      const headers: [string, string][] = [...build, ...(gate.usageDays ? [["stillfail-usage-days", "1"] as [string, string]] : []), ...(resumed ? [["stillfail-resumed", "1"] as [string, string]] : []), ...(resumed && gate.head !== undefined ? [["stillfail-head", gate.head] as [string, string]] : []), ...(resumed && gate.replayEnd ? [["stillfail-replay-end", "1"] as [string, string]] : []), ...(follows ? [["stillfail-follows", "running"] as [string, string]] : []), ...(follows && gate.rates ? [["stillfail-live-rates", "1"] as [string, string]] : []), ...(compress ? [["content-encoding", "zstd"] as [string, string]] : [])];
       return { status: 200, headers, body };
     }),
   );

@@ -10,7 +10,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { FEATURES, type FeatureSpec } from "../client/core-ts/src/features.ts";
+import { FEATURES, type FeatureSpec } from "../shared/features.ts";
 
 const root = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
 const read = (file: string) => readFileSync(join(root, file), "utf8");
@@ -44,7 +44,7 @@ else {
 
 // The code the product is made of: TypeScript, and the app's Pion (pion/app, pion/ui) tracked, but tests, checks and
 // the registries themselves.
-const SKIP = /(^|\/)test\/|_test\.pion$|\.test\.ts$|(^|\/)scripts\/features-check\.ts$|^client\/core-ts\/src\/features\.ts$|^pion\/app\/packages\/(sffixture|sfrealsize|sfkept|sfapptest)\//;
+const SKIP = /(^|\/)test\/|_test\.pion$|\.test\.ts$|(^|\/)scripts\/features-check\.ts$|^client\/core-ts\/src\/features\.ts$|^shared\/features\.ts$|^pion\/app\/packages\/(sffixture|sfrealsize|sfkept|sfapptest)\//;
 const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "*.ts", "pion/app/*.pion", "pion/ui/*.pion"], { cwd: root, encoding: "utf8" })
   .split("\0")
   .filter((f) => f !== "" && !f.includes("node_modules/") && !SKIP.test(f));

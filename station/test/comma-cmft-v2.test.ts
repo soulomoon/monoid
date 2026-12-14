@@ -26,6 +26,7 @@ import {
   strictUrlOrigin,
   validateConnectSessionMcp,
 } from "../src/comma/cmft.ts";
+import { shortLivedChats, CMFT_READY } from "../src/store/cmft-retention.ts";
 import { CommaSurface } from "../src/comma/surface.ts";
 import { CommaTasks } from "../src/comma/tasks.ts";
 import * as readStore from "../src/read/store.ts";
@@ -1559,4 +1560,69 @@ test("CmftConnectRuntime: handover hydrates pending-delivery session_mcp, resolv
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("new hidden CMFT workers expire after archive unless someone interacted", async () => {
+  const r = cmftOver(() => ({
+    connects: [{ id: "comma-9", kind: "comma", enabled: true, defaultVisibility: "hide", bind: { runtime: "claude", model: "claude-opus-5-5", profiles: ["D"] } }],
+    profiles: [acct("D", true, ["claude-opus-5-5"])],
+  }));
+  const db = r.store.db;
+  const day = 86400000;
+  try {
+    for (const action of ["expire", "pin", "show", "keep", "read", "deny", "fallback", "second", "missing", "refs", "malformed"]) {
+      const thread = "cmft:worker:" + action;
+      const metadata = {
+        event_kind: "message", source: null,
+        trusted_attachment_refs: action === "refs" ? [{ id: "original" }] : action === "malformed" ? {} : [],
+        ...(action === "fallback" ? {} : { ephemeral: action !== "deny", retention_days: 2 }),
+      };
+      const key = cmftConnectSessionKey("comma-9", thread);
+      await r.send(thread, { metadata, id: action });
+      await r.send(thread, { metadata, id: action });
+      const id = r.store.sessionThreads(key)[0]!.thread.id;
+      if (action === "pin") { r.store.setPin("p@x", key, true); r.store.setPin("p@x", key, false); }
+      if (action === "show") { r.store.setChatHidden("p@x", id, false); r.store.setChatHidden("p@x", id, true); }
+      if (action === "keep") { r.store.keepChat("p@x", id); db.prepare("DELETE FROM kept_chats WHERE thread=?").run(id); }
+      if (action === "read") r.store.setRead("p@x", id, 1);
+      if (action === "missing") db.prepare("DELETE FROM cmft_short_lived WHERE session=?").run(key);
+      if (action === "second" || action === "missing") await r.send(thread, { metadata });
+      r.store.startTurn(action, key, "user");
+      r.store.endTurn(action, "completed", null, "final", null);
+      const ended = Number(db.prepare("SELECT ended_at FROM turns WHERE id=?").get(action)!.ended_at);
+      db.prepare("UPDATE sessions SET archived_at=100 WHERE key=?").run(key);
+      const due = action === "fallback" ? 100 + 7 * day : ended + 2 * day;
+      assert.ok(!shortLivedChats(db, due - 1).includes(key));
+      assert.equal(shortLivedChats(db, due).includes(key), action === "expire" || action === "fallback", action);
+      if (action === "expire") {
+        r.store.setPin("p@x", key, true);
+        assert.throws(() => r.store.deleteSession(key, true, () => db.prepare(CMFT_READY).get(key, due) !== undefined));
+        assert.ok(r.store.getSession(key));
+      }
+    }
+  } finally { await r.close(); }
+});
+
+test("a default-visible CMFT worker with an explicit deadline needs one successful completion", async () => {
+  const r = cmftOver(() => ({
+    connects: [{ id: "comma-9", kind: "comma", enabled: true, bind: { runtime: "claude", model: "claude-opus-5-5", profiles: ["D"] } }],
+    profiles: [acct("D", true, ["claude-opus-5-5"])],
+  }));
+  const db = r.store.db;
+  try {
+
+    for (const action of ["done", "failed", "waiting", "read", "fallback", "invalid"]) {
+      const thread = "cmft:worker:" + action;
+      const key = cmftConnectSessionKey("comma-9", thread);
+      const metadata = action === "fallback" ? {} : action === "invalid" ? { retention_days: 1.5 } : { ephemeral: true };
+      await r.send(thread, { metadata, id: action });
+      r.store.startTurn(action, key, "user");
+      assert.ok(!shortLivedChats(db, Number.MAX_SAFE_INTEGER).includes(key));
+      r.store.endTurn(action, action === "failed" ? "failed" : "completed", null, action === "waiting" ? "waiting" : "all_done", null);
+      const due = Number(db.prepare("SELECT ended_at FROM turns WHERE id=?").get(action)!.ended_at) + 7 * 86400000;
+      if (action === "read") r.store.setRead("p@x", r.store.sessionThreads(key)[0]!.thread.id, 1);
+      assert.ok(!shortLivedChats(db, due - 1).includes(key));
+      assert.equal(shortLivedChats(db, due).includes(key), action === "done", action);
+    }
+  } finally { await r.close(); }
 });

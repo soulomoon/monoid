@@ -4,7 +4,9 @@
 // the budget changed on purpose.
 //   node scripts/ci-time.ts <run id> [attempt]   the run's times as text; exit 3 when over budget
 //   node scripts/ci-time.ts <run id> --json      the same, as JSON
-// Reads the run through `gh api` (GH_TOKEN in CI). The pipeline's last job (timing) runs it on itself, into the run's
+//   node scripts/ci-time.ts <run id> <attempt> --released   `true` when that attempt's put or tui-put succeeded
+// Reads the run through `gh api` (GH_TOKEN in CI). `.github/workflows/pipeline-after.yml` runs it on each main run of the
+// pipeline once that run has ended (outside the pipeline's concurrency group, which the next run waits on), into its
 // summary; a station's watch runs it on each run that ends and wakes an agent for one over budget.
 import { execFileSync } from "node:child_process";
 
@@ -95,6 +97,23 @@ export function timing(id: string, attempt?: number) {
   };
 }
 
+/** Whether a pipeline attempt put a release out (one of its parts' `put-*`, or `tui-put`, succeeded; `put`, all
+ * parts' at once, before them): what pipeline-after's release-prune waits for, as release-prune did inside the
+ * pipeline (`needs: [put, tui-put]`). */
+export function released(jobs: Pick<Job, "name" | "conclusion">[]) {
+  return jobs.some((j) => (j.name === "put" || j.name.startsWith("put-") || j.name === "tui-put") && j.conclusion === "success");
+}
+
+/** Every job of a run's attempt, a page of 100 at a time (one call for the pipeline's ~70). */
+export function jobsOf(id: string, attempt: number, get: <T>(path: string) => T = api) {
+  const all: Job[] = [];
+  for (let page = 1; ; page++) {
+    const { jobs } = get<{ jobs: Job[] }>(`repos/${REPO}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100&page=${page}`);
+    all.push(...jobs);
+    if (jobs.length < 100) return all;
+  }
+}
+
 export function text(t: NonNullable<ReturnType<typeof timing>>) {
   const over = t.seconds > t.budget;
   const lines = [
@@ -112,10 +131,14 @@ export function text(t: NonNullable<ReturnType<typeof timing>>) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const [id, second] = process.argv.slice(2);
+  const [id, second, third] = process.argv.slice(2);
   if (!id) {
-    console.error("usage: node scripts/ci-time.ts <run id> [attempt | --json]");
+    console.error("usage: node scripts/ci-time.ts <run id> [attempt | --json] | <run id> <attempt> --released");
     process.exit(2);
+  }
+  if (third === "--released") {
+    console.log(String(released(jobsOf(id, Number(second)))));
+    process.exit(0);
   }
   const t = timing(id, second && second !== "--json" ? Number(second) : undefined);
   if (!t) {

@@ -249,7 +249,7 @@ test("the event streams' handover: the program's to the program's, to Node's, an
   // ── the program's, taken up by Node's ──
   const { events: node, change } = nodeEvents(data, b.child.pid!);
   const fromNode = await nodeStream(node, first.id!);
-  assert.equal(fromNode.resumed, true, `Node resumed the program's log: ${JSON.stringify(fromNode.told())}`);
+  assert.equal(fromNode.resumed, true, `Node resumed the program's log: ${JSON.stringify(fromNode.told())} (b.err: ${b.err()})`);
   await given("Node told again what came after", () => fromNode.told().filter((t) => t.event === "chat-changed").length >= 2);
   assert.equal(fromNode.told().some((t) => t.event === "missed"), false, JSON.stringify(fromNode.told()));
   // ── Node's, taken up by the program ──

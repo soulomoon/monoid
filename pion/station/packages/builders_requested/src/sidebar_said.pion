@@ -1,0 +1,157 @@
+// Shared by the sidebar reader, write triggers and the incremental said builder.
+import "base_codec"
+import "builders_core"
+import "sql_db"
+
+/// A change alone is routine only without a notice. Preserve warnings, failures and unrecognized notices.
+/// CASE protects malformed JSON. Keep said-state.ts in sync and bump the shared rowVersion on rule changes.
+pub let SAID_INFORMATIONAL_SQL : String = "CASE WHEN author_kind IN ('station','ember','stillfail') AND COALESCE(text, '') NOT LIKE '⚠️%' THEN (notice IS NULL AND change IS NOT NULL) OR CASE WHEN json_valid(notice) THEN COALESCE(json_extract(notice, '$.failed'), 0) = 0 AND COALESCE(json_extract(notice, '$.key') IN ('station.notice.runAccountChanged', 'station.notice.runChanged', 'station.notice.compacted', 'station.notice.cleared', 'station.notice.afresh', 'station.notice.afreshCold', 'station.notice.afreshCompactions', 'station.notice.afreshRefused', 'station.notice.codexUpdating', 'station.notice.overageBudget', 'station.notice.overageCredits', 'station.notice.overageCreditsUnlimited', 'station.notice.vaultReused', 'station.notice.stopped', 'station.notice.retryCanceled', 'station.session.imported', 'station.session.continued', 'station.session.opened', 'station.session.openedForPerson', 'station.session.adoptedByAgent'), 0) ELSE 0 END ELSE 0 END"
+
+pub let SIDEBAR_READY : String = "SELECT s.n, s.other_n, e.author_kind, e.author, e.at FROM sidebar_said s LEFT JOIN entries e ON e.thread=s.thread AND e.n=s.n WHERE s.thread=?1 AND s.head_n=?2 AND s.token IS NULL"
+
+let SIDEBAR_PAGE : String = "SELECT n, author_kind, author, at, " + SAID_INFORMATIONAL_SQL + " AS routine FROM entries INDEXED BY entries_said WHERE thread=?1 AND kind='message' AND letter IS NULL AND n"
+
+let LEGACY_SIDEBAR_PAGE : String = "SELECT n, author_kind, author, at, CASE WHEN kind='message' AND letter IS NULL THEN " + SAID_INFORMATIONAL_SQL + " ELSE 1 END AS routine FROM entries WHERE thread=?1 AND n"
+
+struct SidebarScan {
+  head : base_codec::Json
+  mut before : base_codec::Json
+  mut started : Bool
+  mut selected : Option[Map[String, base_codec::Json]]
+  mut done : Bool
+}
+
+fn sidebar_scan(head : base_codec::Json) -> SidebarScan {
+  SidebarScan::{ head: head, before: head, started: false, selected: None, done: false }
+}
+
+pub fn sidebar_page_sql(legacy : Bool, started : Bool) -> String {
+  let source = if legacy { LEGACY_SIDEBAR_PAGE } else { SIDEBAR_PAGE }
+  let bound = if started { "<?2" } else { "<=?2" }
+  source + bound + " ORDER BY n DESC LIMIT ?3"
+}
+
+/// Use the same first page in the reader and the builder. On a legacy store limit raw
+/// entries, including edits and letters, before testing what the sidebar should show.
+fn SidebarScan::advance(
+  self : SidebarScan,
+  db : sql_db::Db,
+  t : base_codec::Json,
+  legacy : Bool,
+  limit : Int,
+) -> Result[Unit, sql_db::SqlError] {
+  let rows = db.all(sidebar_page_sql(legacy, self.started), [t, self.before, base_codec::json_int(limit)])?
+  self.started = true
+  for row in rows {
+    self.before = sql_db::row_val(row, "n")
+    if sql_db::row_int(row, "routine") != 0 {
+      continue
+    }
+    let selected = match self.selected {
+      Some(r) => r
+      None => {
+        self.selected = Some(row)
+        row
+      }
+    }
+    if !is_json_str_eq(sql_db::row_val(row, "author_kind"), "person") ||
+    !base_codec::json_eq(sql_db::row_val(selected, "author"), sql_db::row_val(row, "author")) {
+      selected.set("other_n", self.before)
+      self.done = true
+      break
+    }
+  }
+  if rows.length() < limit {
+    self.done = true
+  }
+  Ok(())
+}
+
+/// A ready row with n=NULL means a chat of notices alone. A full inconclusive
+/// page asks for preparation, even if the preview itself is already known.
+pub fn sidebar_lookup(
+  db : sql_db::Db,
+  t : base_codec::Json,
+  head : base_codec::Json,
+  legacy : Bool,
+) -> Result[(Bool, Option[Map[String, base_codec::Json]]), sql_db::SqlError] {
+  match db.first(SIDEBAR_READY, [t, head])? {
+    Some(r) => if sql_db::is_json_null(sql_db::row_val(r, "n")) { Ok((true, None)) } else { Ok((true, Some(r))) }
+    None => {
+      let page = sidebar_scan(head)
+      // db.all decodes every row in the slice, even for a reply just below the notice.
+      let first = 4
+      page.advance(db, t, legacy, first)?
+      if !page.done {
+        page.advance(db, t, legacy, SAID_BATCH - first)?
+      }
+      Ok((page.done, page.selected))
+    }
+  }
+}
+
+fn sidebar_needed(
+  db : sql_db::Db,
+  t : base_codec::Json,
+  head : Map[String, base_codec::Json],
+  other : base_codec::Json,
+) -> Result[Bool, sql_db::SqlError] {
+  let station = match sql_db::row_val(head, "author_kind") {
+    Str("station") | Str("ember") | Str("stillfail") => true
+    Str("person") if !sql_db::is_json_null(other) => {
+      db.first("SELECT 1 FROM entries WHERE thread=? AND n=? AND author_kind IN ('station','ember','stillfail')", [t, other])? is Some(_)
+    }
+    _ => false
+  }
+  if !station || !db.has_schema("table", "sidebar_said")? {
+    return Ok(false)
+  }
+  Ok(db.first(SIDEBAR_READY, [t, sql_db::row_val(head, "n")])? is None)
+}
+
+fn sidebar_step(
+  db : sql_db::Db,
+  t : base_codec::Json,
+  scan : SaidScan,
+  page : SidebarScan,
+  legacy : Bool,
+  limit : Int,
+  may_write : () -> Bool,
+) -> Result[(Bool, Option[SaidScan]), builders_core::StepError] {
+  let token = base_codec::json_str(scan.token)
+  if !page.done {
+    match db.first("SELECT 1 FROM sidebar_said WHERE thread=? AND head_n=? AND token=?", [t, page.head, token]) {
+      Ok(None) => return Ok((false, None))
+      Ok(Some(_)) => ()
+      Err(e) => return Err(builders_core::StepError::Sql(e))
+    }
+    match page.advance(db, t, legacy, limit) {
+      Ok(_) => ()
+      Err(e) => return Err(builders_core::StepError::Sql(e))
+    }
+  }
+  if !page.done || !may_write() {
+    return Ok((false, Some(scan)))
+  }
+  db.tx_err(
+    fn(tx : sql_db::Db) -> Result[(Bool, Option[SaidScan]), builders_core::StepError] {
+      if said_draining(tx, legacy, t)? {
+        return Ok((false, Some(scan)))
+      }
+      let (known, current) = said_latest(tx, legacy, t)?
+      match current {
+        Some(r) if known && base_codec::json_eq(sql_db::row_val(r, "n"), page.head) => ()
+        _ => return Ok((false, None))
+      }
+      let (n, other) = match page.selected {
+        Some(r) => (sql_db::row_val(r, "n"), sql_db::row_val(r, "other_n"))
+        None => (base_codec::json_null(), base_codec::json_null())
+      }
+      match tx.run("UPDATE sidebar_said SET n=?,other_n=?,token=NULL WHERE thread=? AND head_n=? AND token=?", [n, other, t, page.head, token]) {
+        Ok(wrote) => Ok((wrote > 0, None))
+        Err(e) => Err(builders_core::StepError::Sql(e))
+      }
+    },
+    fn(e : sql_db::SqlError) -> builders_core::StepError { builders_core::StepError::Sql(e) },
+  )
+}

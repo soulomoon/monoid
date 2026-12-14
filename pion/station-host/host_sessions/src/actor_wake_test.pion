@@ -1,0 +1,259 @@
+import "host_mesh"
+import "host_native"
+import "host_runtime"
+import "station_jobs"
+import "station_sys"
+import "host_shim"
+
+fn aw_test_dir(tag : String) -> String {
+  let dir = station_sys::tmpdir() + "/host-sessions-aw-" + tag + "-" + host_shim::pid().to_string()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+  debug_assert(station_sys::mkdir_p(dir), "mkdir actor wake test dir")
+  dir
+}
+
+// The sessions actor's loop as `actor.pion` runs it for `Sys(1)`: one request taken a wake.
+fn aw_take_all(owner : TurnOwner, box : host_runtime::Mailbox[Request], dir : String, wakes : Int, again : Bool) -> (Array[Request], Int) {
+  let taken : Array[Request] = []
+  let left = [wakes]
+  let woken = [0]
+  while left[0] > 0 {
+    left[0] = left[0] - 1
+    match take_actor_request(owner, box, dir, fn() -> Unit {}, again=fn() -> Unit { woken[0] = woken[0] + 1; if again { left[0] = left[0] + 1 } }) {
+      Some(r) => taken.push(r)
+      None => ()
+    }
+  }
+  (taken, woken[0])
+}
+
+test "requests sent with one wake between them are all taken, one a round, and an empty mailbox wakes nothing more" {
+  let dir = aw_test_dir("two")
+  let owner = wt_test_owner(dir)
+  let opened : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(8)
+  let box = match opened { Ok(b) => b; Err(e) => panic(e) }
+  debug_assert(box.try_send(Request::RostersChanged) && box.try_send(Request::ConnectsChanged), "two requests sent")
+  let (taken, woken) = aw_take_all(owner, box, dir, 1, true)
+  debug_assert(taken.length() == 2, "both requests taken after one wake")
+  debug_assert(taken[0] is RostersChanged && taken[1] is ConnectsChanged, "taken in the order sent")
+  debug_assert(woken == 1, "woken again only while one still waited")
+  debug_assert(!box.waiting(), "none left")
+  let (none, woken_empty) = aw_take_all(owner, box, dir, 1, true)
+  debug_assert(none.length() == 0 && woken_empty == 0, "an empty mailbox takes nothing and wakes nothing")
+  debug_assert(box.try_send(Request::RostersChanged), "one request sent")
+  let (one, woken_one) = aw_take_all(owner, box, dir, 1, true)
+  debug_assert(one.length() == 1 && woken_one == 0, "the last request taken wakes nothing more")
+}
+
+test "an index's archived sessions' job ends flushed with one wake are all taken" {
+  let dir = aw_test_dir("archived")
+  let path = dir + "/stillfail.db"
+  let owner = wt_test_owner(dir)
+  let opened : Result[host_runtime::Mailbox[Request], String] = host_runtime::Mailbox::new(16)
+  let box = match opened { Ok(b) => b; Err(e) => panic(e) }
+  register_workspace_activity_sink(path, box)
+  let key = canonical_db_path(path)
+  let arch_n = 4
+  // What a full mailbox left undelivered, sent again by `flush_workspace_activity_ready` with a single wake.
+  let fill = fn() -> Unit {
+    let st = WORKSPACE_ACTIVITY_SINKS.lock()
+    st.undelivered.set(key, true)
+    let q : Array[(String, Int64, String)] = []
+    for i in 0..<arch_n { q.push(("s-arch-" + i.to_string(), 1000L + i.to_int64(), "")) }
+    st.undelivered_archived_stops.set(key, q)
+    WORKSPACE_ACTIVITY_SINKS.unlock()
+  }
+  // Without the actor waking itself again, that one wake takes the first request alone.
+  fill()
+  debug_assert(flush_workspace_activity_ready(path), "flushed")
+  let (first, _) = aw_take_all(owner, box, dir, 1, false)
+  debug_assert(first.length() == 1 && first[0] is WorkspaceActivityReady, "one wake, one request")
+  debug_assert(box.waiting(), "the archived sessions' job ends left behind")
+  while box.receive().is_some() {}
+  // Woken again while one waits, all are taken.
+  fill()
+  debug_assert(flush_workspace_activity_ready(path), "flushed again")
+  let (taken, woken) = aw_take_all(owner, box, dir, 1, true)
+  debug_assert(taken.length() == 1 + arch_n, "the activity and every archived session's job end taken")
+  debug_assert(taken[0] is WorkspaceActivityReady, "the activity first")
+  for i in 0..<arch_n {
+    match taken[1 + i] {
+      ArchivedSessionUpJobsDone(k, at, _) => debug_assert(k == "s-arch-" + i.to_string() && at == 1000L + i.to_int64(), "in order")
+      _ => panic("expected an archived session's job end")
+    }
+  }
+  debug_assert(woken == arch_n, "woken again once a request still waiting")
+  debug_assert(!box.waiting(), "none left")
+  unregister_workspace_activity_sink(path)
+}
+
+test "a slow member yields the next mesh wake without dropping an event or starving another queue" {
+  let members = host_mesh::MemberQueue::new()
+  for i in 0..<11 { debug_assert(members.put(host_mesh::MemberNote::Gone(i.to_int64())), "one wake per note") }
+  let take = fn() -> Int64 { match members.try_take() { Some(Gone(tok)) => tok; _ => panic("missing queued member") } }
+  let first = MeshTurn::new(0L)
+  debug_assert(first.next(0L) && take() == 0L, "take the first member")
+  debug_assert(!first.next(2000L), "return after an expensive member")
+  let peers = MeshTurn::new(2000L)
+  debug_assert(peers.next(5000L), "one peer always gets through")
+  let fast = MeshTurn::new(5000L)
+  let mut count = 0
+  while fast.next(5000L) {
+    count += 1
+    debug_assert(take() == count.to_int64(), "members stay in order")
+  }
+  debug_assert(count == 8, "give up the turn even when the clock did not advance")
+  debug_assert(take() == 9L && take() == 10L, "the remaining wakes have their notes")
+}
+
+test "PeerQueue::len, MemberQueue::len, and mesh_turn_needs_rewake semantics" {
+  let plane = host_mesh::PlaneInbox::new()
+  let pq = host_mesh::PeerQueue::new()
+  debug_assert(pq.len() == 0, "empty PeerQueue len is 0")
+  debug_assert(pq.try_put(host_mesh::PeerRequest::local("ws1", "st-a", "{}", plane)) == Some(true), "put peer 1")
+  debug_assert(pq.len() == 1, "PeerQueue len increments to 1")
+  debug_assert(pq.try_put(host_mesh::PeerRequest::local("ws1", "st-a", "{}", plane)) == Some(true), "put peer 2")
+  debug_assert(pq.len() == 2, "PeerQueue len increments to 2")
+  debug_assert(pq.try_take().is_some(), "take peer 1")
+  debug_assert(pq.len() == 1, "PeerQueue len decrements to 1")
+  debug_assert(pq.try_take().is_some(), "take peer 2")
+  debug_assert(pq.len() == 0, "PeerQueue len returns to 0")
+  debug_assert(pq.try_take().is_none() && pq.len() == 0, "empty PeerQueue stays 0")
+
+  let mq = host_mesh::MemberQueue::new()
+  debug_assert(mq.len() == 0, "empty MemberQueue len is 0")
+  debug_assert(mq.put(host_mesh::MemberNote::Gone(1L)), "put member 1")
+  debug_assert(mq.len() == 1, "MemberQueue len increments to 1")
+  debug_assert(mq.put(host_mesh::MemberNote::Gone(2L)), "put member 2")
+  debug_assert(mq.len() == 2, "MemberQueue len increments to 2")
+  debug_assert(mq.try_take().is_some(), "take member 1")
+  debug_assert(mq.len() == 1, "MemberQueue len decrements to 1")
+  debug_assert(mq.try_take().is_some(), "take member 2")
+  debug_assert(mq.len() == 0, "MemberQueue len returns to 0")
+  debug_assert(mq.try_take().is_none() && mq.len() == 0, "empty MemberQueue stays 0")
+
+  debug_assert(mesh_turn_needs_rewake(false, 1), "early yield with 1 remaining needs rewake")
+  debug_assert(mesh_turn_needs_rewake(false, 5), "early yield with many remaining needs rewake")
+  debug_assert(!mesh_turn_needs_rewake(true, 0), "drained empty queue needs no rewake")
+  debug_assert(!mesh_turn_needs_rewake(true, 3), "drained before new arrivals needs no extra rewake")
+  debug_assert(!mesh_turn_needs_rewake(false, 0), "yielded on last item with empty queue needs no rewake")
+}
+
+test "MeshTurn re-emits MESH_WAKE only when yielding early with queued items remaining" {
+  let dir = aw_test_dir("mesh-rewake")
+  debug_assert(host_native::acquire_shell(dir + "/shell"), "acquire shared shell")
+  while host_shim::wait(0L).is_some() {}
+
+  let plane = host_mesh::PlaneInbox::new()
+  let pq = host_mesh::PeerQueue::new()
+
+  // Case 1: 2 peer requests enqueued with only 1 initial wake; item 1 exhausts the 2 ms budget.
+  debug_assert(pq.try_put(host_mesh::PeerRequest::local("ws1", "st-a", "{\"n\":1}", plane)) == Some(true), "enqueue req1")
+  debug_assert(pq.try_put(host_mesh::PeerRequest::local("ws1", "st-a", "{\"n\":2}", plane)) == Some(true), "enqueue req2")
+  sth_push_sys(MESH_WAKE, ptr_null(), 0L)
+
+  let init_wake = match host_shim::wait(0L) {
+    Some(host_shim::HostEvent::Sys(id, _)) => id == MESH_WAKE
+    _ => false
+  }
+  debug_assert(init_wake, "consumed single initial MESH_WAKE")
+
+  // Round 1: first request consumes >= 2000 us so MeshTurn yields with 1 item still queued.
+  let mut now_us = 0L
+  let turn1 = MeshTurn::new(now_us)
+  let mut drained1 = false
+  let mut taken1 = 0
+  while turn1.next(now_us) {
+    match pq.try_take() {
+      Some(_) => {
+        taken1 += 1
+        now_us += 2500L
+      }
+      None => { drained1 = true; break }
+    }
+  }
+  if mesh_turn_needs_rewake(drained1, pq.len()) {
+    sth_push_sys(MESH_WAKE, ptr_null(), 0L)
+  }
+  debug_assert(taken1 == 1 && !drained1 && pq.len() == 1, "round 1 took 1 and yielded with 1 remaining")
+
+  let rewake = match host_shim::wait(0L) {
+    Some(host_shim::HostEvent::Sys(id, _)) => id == MESH_WAKE
+    _ => false
+  }
+  debug_assert(rewake, "early yield with remaining item emitted MESH_WAKE")
+  debug_assert(host_shim::wait(0L).is_none(), "exactly one MESH_WAKE emitted")
+
+  // Round 2: drains remaining item and emits 0 extra wakes.
+  let turn2 = MeshTurn::new(now_us)
+  let mut drained2 = false
+  let mut taken2 = 0
+  while turn2.next(now_us) {
+    match pq.try_take() {
+      Some(_) => taken2 += 1
+      None => { drained2 = true; break }
+    }
+  }
+  if mesh_turn_needs_rewake(drained2, pq.len()) {
+    sth_push_sys(MESH_WAKE, ptr_null(), 0L)
+  }
+  debug_assert(taken2 == 1 && drained2 && pq.len() == 0, "round 2 drained remaining item")
+  debug_assert(host_shim::wait(0L).is_none(), "zero leftover MESH_WAKE after drain")
+
+  // Case 2: 1 slow item exhausts the 2 ms budget leaving queue empty -> 0 extra wakes.
+  debug_assert(pq.try_put(host_mesh::PeerRequest::local("ws1", "st-a", "{\"n\":3}", plane)) == Some(true), "enqueue single req")
+  let mut single_us = 10000L
+  let turn3 = MeshTurn::new(single_us)
+  let mut drained3 = false
+  while turn3.next(single_us) {
+    match pq.try_take() {
+      Some(_) => single_us += 2500L
+      None => { drained3 = true; break }
+    }
+  }
+  if mesh_turn_needs_rewake(drained3, pq.len()) {
+    sth_push_sys(MESH_WAKE, ptr_null(), 0L)
+  }
+  debug_assert(!drained3 && pq.len() == 0, "slow single item exhausted budget with empty queue")
+  debug_assert(host_shim::wait(0L).is_none(), "zero extra MESH_WAKE when queue is empty")
+
+  // Case 3: MemberQueue mirrors the exact same re-wake and zero-leftover behavior.
+  let mq = host_mesh::MemberQueue::new()
+  debug_assert(mq.put(host_mesh::MemberNote::Gone(10L)), "enqueue member 10")
+  debug_assert(mq.put(host_mesh::MemberNote::Gone(11L)), "enqueue member 11")
+  let mut m_us = 20000L
+  let mturn1 = MeshTurn::new(m_us)
+  let mut mdrained1 = false
+  while mturn1.next(m_us) {
+    match mq.try_take() {
+      Some(_) => m_us += 2500L
+      None => { mdrained1 = true; break }
+    }
+  }
+  if mesh_turn_needs_rewake(mdrained1, mq.len()) {
+    sth_push_sys(MESH_WAKE, ptr_null(), 0L)
+  }
+  let member_rewake = match host_shim::wait(0L) {
+    Some(host_shim::HostEvent::Sys(id, _)) => id == MESH_WAKE
+    _ => false
+  }
+  debug_assert(member_rewake && mq.len() == 1, "MemberQueue early yield emitted one MESH_WAKE")
+  debug_assert(host_shim::wait(0L).is_none(), "exactly one MemberQueue MESH_WAKE")
+  let mturn2 = MeshTurn::new(m_us)
+  let mut mdrained2 = false
+  while mturn2.next(m_us) {
+    match mq.try_take() {
+      Some(_) => ()
+      None => { mdrained2 = true; break }
+    }
+  }
+  if mesh_turn_needs_rewake(mdrained2, mq.len()) {
+    sth_push_sys(MESH_WAKE, ptr_null(), 0L)
+  }
+  debug_assert(mdrained2 && mq.len() == 0, "MemberQueue round 2 drained cleanly")
+  debug_assert(host_shim::wait(0L).is_none(), "zero leftover MemberQueue MESH_WAKE")
+
+  while host_shim::wait(0L).is_some() {}
+  host_native::release_shell()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

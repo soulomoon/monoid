@@ -8,6 +8,7 @@ import { join } from "node:path";
 import type { Clock } from "effect";
 import { PrivateFile } from "../ops/files.ts";
 import { Fibers } from "../ops/fibers.ts";
+import { log } from "../ops/log.ts";
 import { ScreenRefused } from "../screens/hub.ts";
 import type { ClipType, ScreenSource, ScreenView, Screens, ViewOptions } from "../screens/source.ts";
 import type { TargetSnapshot, Tabs } from "./tabs.ts";
@@ -595,6 +596,7 @@ export class UserTabs {
         ...(tab.targetId !== null ? { targetId: tab.targetId } : {}),
       });
     }
-    void this.#file.write(JSON.stringify({ tabs }, null, 2) + "\n");
+    // (not written, a full disk: said, and written with the next change; never left unhandled, which ended the process)
+    void this.#file.write(JSON.stringify({ tabs }, null, 2) + "\n").catch((error: unknown) => log.warn("browser", "the browser's tabs were not written", { error: error instanceof Error ? error.message : String(error) }));
   }
 }

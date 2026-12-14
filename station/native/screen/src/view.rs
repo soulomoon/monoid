@@ -1,6 +1,7 @@
 // One view of the main display (main.rs says the messages): the capture and the encoder on a thread of their own, a
 // picture encoded only once one is asked for and only a new one (the screen changed) unless a key frame is asked for;
 // the input and the clipboard on this one, in the order they come.
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -346,7 +347,7 @@ struct View {
     /// shows, those of the pictures in the encoder by their time, and the last said (message 7).
     region: Option<Region>,
     pushed_region: Option<Region>,
-    regions: Vec<(i64, Option<Region>)>,
+    regions: VecDeque<(i64, Option<Region>)>,
     told_region: Option<Region>,
     /// When the picture in the encoder went in.
     pushed_at: Instant,
@@ -428,7 +429,7 @@ impl View {
             staging: None,
             region: None,
             pushed_region: None,
-            regions: Vec::new(),
+            regions: VecDeque::new(),
             told_region: None,
             pushed_at: Instant::now(),
             looked: Instant::now(),
@@ -836,7 +837,7 @@ impl View {
         if still { self.sharp.as_mut() } else { self.encoder.as_mut() }.unwrap().push(&self.gpu, &texture, ts, key)?;
         self.still = false;
         self.pushed_region = part;
-        self.regions.push((ts, part));
+        self.regions.push_back((ts, part));
         self.pushed_at = Instant::now();
         self.gate.went(self.ms());
         self.wanted -= 1;
@@ -870,11 +871,11 @@ impl View {
         }
         // The part this picture shows, as it was pushed (those before it gone with it).
         let mut part = self.told_region;
-        while let Some(&(ts, p)) = self.regions.first() {
+        while let Some(&(ts, p)) = self.regions.front() {
             if ts > encoded.ts {
                 break;
             }
-            self.regions.remove(0);
+            self.regions.pop_front();
             if ts == encoded.ts {
                 part = p;
             }

@@ -5,13 +5,20 @@
 import { p256 } from "@noble/curves/nist.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 // @ts-ignore: the MoonBit build's JS, untyped
-import * as rules from "../../../../rules/js/rules.js";
+import * as rules from "../rules-frozen.js";
 import { CoreError } from "../error.ts";
 import { type Entry, signedBytes } from "../lock.ts";
 import type { Chain } from "../lock-keep.ts";
 import { hex, utf8 } from "../util.ts";
 import { fromB64url } from "./crypto.ts";
-import { ed25519Ok, p256Ok } from "./verified.ts";
+import { ed25519Ok, mldsa87Ok, p256Ok } from "./verified.ts";
+import {
+  MLDSA87_ALG,
+  MLDSA87_KEY_PREFIX,
+  isMlDsa87KeyId,
+  parseMlDsa87KeyId,
+  parseMlDsa87Sig,
+} from "../../../../shared/pq-sig.ts";
 
 /// `by`: whose signature put it in the lock (the entry's signer, a passkey's or a device's; the genesis's devices the
 /// owner's). `own`: the person's own, which alone signs anything (station/src/cloud/lock.ts Device `own`): named in the
@@ -59,6 +66,11 @@ function sigValid(sig: any, hash: string, origins: string[], rp_id: string, pass
     if (passkey) return false;
     const bytes = signedBytes(hash);
     if (sig?.alg === "Ed25519" && /^ed25519:[0-9a-f]{64}$/.test(sig.key)) return ed25519Ok(unhex(sig.sig), bytes, unhex(sig.key.slice(8)));
+    if (sig?.alg === MLDSA87_ALG && typeof sig.key === "string" && typeof sig.sig === "string") {
+      const pub = parseMlDsa87KeyId(sig.key);
+      const raw = parseMlDsa87Sig(sig.sig);
+      return pub !== null && raw !== null && mldsa87Ok(raw, bytes, pub);
+    }
     const pub = sig?.alg === "ES256" ? point(sig.key) : null;
     const raw = pub ? fromB64url(sig.sig) : null;
     return pub !== null && raw !== null && p256Ok(raw, bytes, pub);
@@ -67,9 +79,10 @@ function sigValid(sig: any, hash: string, origins: string[], rp_id: string, pass
   }
 }
 
-/// A signing key's id the lock takes (station/src/cloud/lock.ts `validKeyId`): `ed25519:<hex>`, or `p256:` and a point
-/// on the curve.
+/// A signing key's id the lock takes (station/src/cloud/lock.ts `validKeyId`): `ed25519:<hex>`, `p256:` point on curve,
+/// or `ml-dsa-87:<3456 base64url>`.
 function validKeyId(id: string): boolean {
+  if (id.startsWith(MLDSA87_KEY_PREFIX)) return isMlDsa87KeyId(id);
   if (id.length > 200) return false;
   if (/^ed25519:[0-9a-f]{64}$/.test(id)) return true;
   const p = point(id);

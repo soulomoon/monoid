@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { loadAddon } from "../../../../station/src/mesh/endpoint.ts";
 import { adminRaw, makeGrantKeysAndSigner, openAdminConn } from "./member-door.ts";
@@ -88,6 +89,72 @@ test("blackbox HTTP: /automatic-decisions/policy isolates w1 vs w2 policies, enf
     assert.equal((await ask(w1Member, "POST", "/automatic-decisions/refresh", {})).status, 403);
     const ref = await ask(w1Owner, "POST", "/automatic-decisions/refresh", {});
     assert.equal(ref.status, 200, ref.text);
+
+    // 4. A workspace's policy counts only its own sessions' latest decisions of the week (policy-decisions-scope.test.ts):
+    //    w2 (joined) its own two sessions' (one archived), each by its latest check; w1 (home) its own, those of no
+    //    workspace and those whose session is gone; none of another workspace's 250.
+    const w2Options = (ov2.json?.automaticDecisions?.policy?.options ?? []).map((o: any) => o.id as string);
+    assert.ok(w2Options.length >= 2, ov2.text);
+    const [x, y] = [w2Options[0]!, w2Options[1]!];
+    const now = Date.now();
+    const db = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
+    const before = (session: string) => db.prepare("SELECT COUNT(*) AS n FROM decision_checks WHERE session = ?").get(session) as { n: number };
+    try {
+      const cols = (db.prepare("PRAGMA table_info(sessions)").all() as { name: string; notnull: number; dflt_value: unknown }[]);
+      const required = cols.filter((c) => c.notnull && c.dflt_value === null).map((c) => c.name);
+      const putSession = (key: string, ws: string | null) => {
+        const row: Record<string, unknown> = { key, connect: "ember", runtime: "claude", profile: "cc", workspace: "/work", token: `token-${key}`, created_at: now, last_active_at: now, ws };
+        for (const c of required) if (!(c in row)) row[c] = "";
+        const names = Object.keys(row);
+        db.prepare(`INSERT INTO sessions (${names.join(",")}) VALUES (${names.map(() => "?").join(",")})`).run(...(names.map((n) => row[n]) as any[]));
+      };
+      const check = db.prepare("INSERT INTO decision_checks (session, created_at, result) VALUES (?, ?, ?)");
+      const of = (selected: string) => JSON.stringify({ result: { selected } });
+      db.exec("BEGIN IMMEDIATE");
+      putSession("pd-0", "w2");
+      putSession("pd-1", "w2");
+      putSession("pd-2", null);
+      putSession("pd-3", "w1");
+      for (let n = 0; n < 250; n++) {
+        putSession(`pd-else-${n}`, "w9");
+        check.run(`pd-else-${n}`, now - 1000, of(x));
+      }
+      db.exec("UPDATE sessions SET archived_at = 10 WHERE key = 'pd-1'");
+      // pd-0's latest check (its largest id) says y, though an earlier-written one has a later time.
+      check.run("pd-0", now - 500, of(x));
+      check.run("pd-0", now - 900, of(y));
+      check.run("pd-0", now - 8 * 86_400_000, of(x));
+      check.run("pd-1", now - 1000, of(x));
+      check.run("pd-2", now - 1000, of("done"));
+      check.run("pd-3", now - 1000, of("done"));
+      check.run("pd-gone", now - 1000, of("done"));
+      db.exec("COMMIT");
+      assert.equal(before("pd-0").n, 3);
+    } finally { db.close(); }
+    const policyOf = async (c: typeof w1Owner) => {
+      const r = await ask(c, "GET", "/overview");
+      assert.equal(r.status, 200, r.text);
+      return r.json.automaticDecisions.policy;
+    };
+    const count = (policy: any, id: string) => policy.options.find((o: any) => o.id === id)?.count ?? 0;
+    const p2 = await policyOf(w2Owner);
+    assert.equal(p2.checked, 2, JSON.stringify(p2));
+    assert.equal(count(p2, x), 1, JSON.stringify(p2));
+    assert.equal(count(p2, y), 1, JSON.stringify(p2));
+    const p1 = await policyOf(w1Owner);
+    assert.equal(p1.checked, 3, JSON.stringify(p1));
+    assert.equal(count(p1, "done"), 3, JSON.stringify(p1));
+    // Moved to another workspace, a session's decisions leave its old one's policy.
+    const mv = new DatabaseSync(join(a.data, "stillfail.db"), { timeout: 10000 });
+    // (the overview keeps its decisions' view for a minute unless a decision changed, as Node's `decisionsView`: one more
+    // check, of another workspace's session, has it read again)
+    try {
+      mv.prepare("UPDATE sessions SET ws = 'w9' WHERE key = 'pd-0'").run();
+      mv.prepare("INSERT INTO decision_checks (session, created_at, result) VALUES ('pd-else-0', ?, ?)").run(Date.now(), JSON.stringify({ result: { selected: x } }));
+    } finally { mv.close(); }
+    const moved = await policyOf(w2Owner);
+    assert.equal(moved.checked, 1, JSON.stringify(moved));
+    assert.equal(count(moved, y), 0, JSON.stringify(moved));
   } finally {
     await Promise.all(eps.map((e) => e.close()));
     await station.stop();

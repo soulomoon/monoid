@@ -16,6 +16,7 @@
 import { basename } from "node:path";
 import type { Clock } from "effect";
 import { Fibers } from "../ops/fibers.ts";
+import { CodedRefusal, code } from "../ops/notice-code.ts";
 import { type ProcessInfo, treeOf } from "../platform/index.ts";
 
 export const LOOK_MS = 5000;
@@ -127,7 +128,7 @@ const add = (to: Use, u: Use) => {
 };
 
 /// Why a process was not ended: gone (or another now), or not one the page may end.
-export class NotEndable extends Error {}
+export class NotEndable extends CodedRefusal {}
 
 /// How long after SIGTERM one still there (the same) is sent SIGKILL.
 export const KILL_AFTER_MS = 5000;
@@ -266,11 +267,11 @@ export class ResourceWatch {
   async end(pid: number, session: string, kill: (pid: number, signal: NodeJS.Signals) => void = process.kill): Promise<{ name: string }> {
     const table = await this.#o.table();
     const now = table?.find((p) => p.pid === pid);
-    if (!table || !now) throw new NotEndable("gone");
+    if (!table || !now) throw new NotEndable("gone", { errorCode: code("station.refused.usage.processGone") });
     const args = this.#o.args ? await this.#o.args().catch(() => null) : null;
     const runners = await this.#o.runners();
     const w = whoseOf(table, this.#o, runners, args, () => this.#o.places?.() ?? [], this.#o.placesInArguments).get(pid);
-    if (w?.kind !== "chat" || w.session !== session || agentsOwn(runners).has(pid)) throw new NotEndable("not a chat's");
+    if (w?.kind !== "chat" || w.session !== session || agentsOwn(runners).has(pid)) throw new NotEndable("not a chat's", { errorCode: code("station.refused.usage.processNotChats") });
     kill(pid, "SIGTERM");
     this.#fibers.after(KILL_AFTER_MS, async () => {
       const still = (await this.#o.table().catch(() => null))?.find((p) => p.pid === pid);

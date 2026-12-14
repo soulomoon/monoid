@@ -5,7 +5,8 @@ import { wall } from "../ops/fibers.ts";
 // do not keep requests (or their bodies) indefinitely when it does.
 const HANDOVER_WAIT_MS = 40_000;
 
-export function vaultWriteGate(previous: Promise<void> | null, after = wall.after) {
+export function vaultWriteGate(previous: Promise<void> | null, after = wall.after, finish = () => true) {
+  let exited = false;
   let ready = previous === null;
   let closed = false;
   const waiting = Promise.withResolvers<boolean>();
@@ -14,9 +15,10 @@ export function vaultWriteGate(previous: Promise<void> | null, after = wall.afte
     cancel = after(HANDOVER_WAIT_MS, () => waiting.resolve(false));
     void previous.then(() => {
       if (closed) return;
-      ready = true;
+      exited = true;
+      ready = finish();
       cancel();
-      waiting.resolve(true);
+      waiting.resolve(ready);
     }, () => {
       cancel();
       waiting.resolve(false);
@@ -26,6 +28,8 @@ export function vaultWriteGate(previous: Promise<void> | null, after = wall.afte
     // Undefined is the usual path: no asynchronous wait once the previous station has exited.
     wait(): false | Promise<boolean> | undefined {
       if (closed) return false;
+      // A busy database at exit must not let writes race the last copy or permanently disable them.
+      if (!ready && exited) ready = finish();
       return ready ? undefined : waiting.promise;
     },
     close(): void {

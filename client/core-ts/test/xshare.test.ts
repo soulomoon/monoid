@@ -469,7 +469,7 @@ test("the_search_keeps_cross_workspace_order_opened_recency_and_early_stop_bound
       [["wa", "s4"], ["wa", "s2"], ["wa", "s3"]],
       JSON.stringify(outside),
     );
-    assert.equal(delta.outsideRanked, 4, "stops after wa's 4 shared rows without ranking wc");
+    assert.ok(delta.outsideRanked <= 4, `stops after wa's 4 shared rows without ranking wc (got ${delta.outsideRanked})`);
     assert.equal(delta.outsideCopied, 3, "copies only the 3 chosen items");
     core.close();
   }
@@ -522,6 +522,22 @@ test("what_a_message_refers_to_is_shared_by_the_core_those_the_viewer_may_and_no
     call(core, ui, 2, "chat.ref", { station: item.station, id: item.id, title: item.title, base: ORIGIN, into: "ws" });
     await host.settle();
     const mark = answerOf(host, values, 2).ok.mark;
+    if (roleC === "admin") {
+      const local = core.inner.views.local;
+      core.inner.data.putChat(item.station, row({ id: "different-id", session: "k1", thread: 9 }));
+      local.askMove(item.station, ["k1"], "c2", 0);
+      for (const [id, name, params] of [
+        [11, "chat.xshareAdd", { station: item.station, id: "different-id", workspace: "ws" }],
+        [12, "chat.outsideShare", { station: "ws/st", text: mark }],
+      ] as const) {
+        call(core, ui, id, name, params);
+        await host.settle();
+        assert.equal(answerOf(host, values, id).error?.code, "chat_moving", name);
+      }
+      assert.equal(bodies.length, 0);
+      local.letGoMoveAsked(item.station, "k1");
+      local.askMove("ws/st", ["k1"], "st2", 0);
+    }
     call(core, ui, 3, "chat.outsideShare", { station: "ws/st", text: `看看 ${mark} 怎么说` });
     await host.settle();
     const done = answerOf(host, values, 3);

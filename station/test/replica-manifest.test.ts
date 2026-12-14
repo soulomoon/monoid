@@ -31,6 +31,7 @@ import { Refused, bytesOf, withBytes } from "../src/mesh/bus.ts";
 import { oneBytes } from "../src/mesh/files.ts";
 import { PeerPlace, REPLICA_ENCODINGS, serve } from "../src/replica/peers.ts";
 import { ProgramRunner, exportThread } from "../src/replica/runner.ts";
+import { liveHeld, liveObject } from "./live-s3-fixture.ts";
 import { S3Place } from "../src/replica/s3.ts";
 import type { NormalizedS3Target } from "../src/replica/backup-config.ts";
 import { Fibers } from "../src/ops/fibers.ts";
@@ -141,22 +142,8 @@ class MiniS3Server {
       res.end(`<DeleteResult>${deleted.map((k) => `<Deleted><Key>${k}</Key></Deleted>`).join("")}</DeleteResult>`);
       return;
     }
-    if (req.method === "PUT") {
-      this.objects.set(key, body);
-      res.writeHead(200, { etag: `"${sha256(body)}"` });
-      res.end();
-      return;
-    }
-    if (req.method === "GET") {
-      const data = this.objects.get(key);
-      if (data === undefined) {
-        res.writeHead(404);
-        res.end("<Error><Code>NoSuchKey</Code></Error>");
-        return;
-      }
-      res.writeHead(200);
-      res.end(data);
-      return;
+    if (req.method === "PUT" || req.method === "GET" || req.method === "HEAD") {
+      return liveObject(req, res, this.objects, key, body);
     }
     res.writeHead(405);
     res.end();
@@ -1244,6 +1231,7 @@ test("17. R1: mid-flight configChanged() switching includeTranscripts does not w
   });
 
   const copies = new Copies({
+    store: s.store,
     data: s.data,
     here: () => origin,
     places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "src" }] }),
@@ -1273,7 +1261,7 @@ test("17. R1: mid-flight configChanged() switching includeTranscripts does not w
   // Wait deterministically for Copies to finish both the in-flight sync and the automatic re-sync under includeTranscripts=true
   await copies.settle();
   const s3Verify = new S3Place(makeTarget());
-  const held = await s3Verify.held(HOME, origin);
+  const held = await liveHeld(s3Verify, HOME, origin);
   assert.equal(held.gens.length, 1);
   const h = held.gens[0]!.head!;
   const diskHeadPath = join(s.data, "replica", "own", HOME, h.gen, "head.json");
@@ -2075,6 +2063,8 @@ test("27. R7: warm-cached FolderPlace.put('head') re-verifies existing manifest 
   const fChat = sha256("chat");
   const cOldGenTr = sha256("old");
   const cCurOnlyTr = sha256("cur");
+  // Seed a v1 chunk. A shared CAS object needs the archive collector before it can be removed.
+  await s3Toggle1.putFile(HOME, origin, cCurOnlyTr, Buffer.from("cur"));
   await s3Toggle1.put(HOME, origin, genOld, "batch", batch, Buffer.from("b"));
   await s3Toggle1.putFile(HOME, origin, cOldGenTr, Buffer.from("old"));
   const oldGenHead = makeHead({ origin, gen: genOld, batches: [batch], transcriptFiles: { [cOldGenTr]: 3 }, to: 1, made: 1000 });
@@ -2094,6 +2084,9 @@ test("27. R7: warm-cached FolderPlace.put('head') re-verifies existing manifest 
     to: 2,
     made: 2000,
   });
+  await s3Toggle1.putFile(HOME, origin, fChat, Buffer.from("chat"));
+  await s3Toggle1.put(HOME, origin, gen, "batch", batch, Buffer.from("b"));
+  await s3Toggle1.put(HOME, origin, gen, "head", "head.json", Buffer.from(JSON.stringify(toggleCurHead)), toggleCurHead);
   const ownToggle: Own = {
     head: toggleCurHead,
     batch: async () => Buffer.from("b"),
@@ -2225,6 +2218,7 @@ test("Copies tells its export no transcripts are wanted until an S3 target wants
   closing.push(() => runner.close());
   let s3: NormalizedS3Target[] = [];
   const copies = new Copies({
+    store: s.store,
     data: s.data,
     here: () => origin,
     places: () => ({ home: HOME, workspaces: [{ workspace: HOME, name: "src" }] }),
@@ -2252,7 +2246,7 @@ test("Copies tells its export no transcripts are wanted until an S3 target wants
   copies.configChanged();
   await copies.settle();
   assert.ok(ownTf() > 0, "packed once an S3 target wants them");
-  const held = await new S3Place(s3[0]!).held(HOME, origin);
+  const held = await liveHeld(new S3Place(s3[0]!), HOME, origin);
   assert.ok(held.files.length > 0, "and sent to it");
 });
 

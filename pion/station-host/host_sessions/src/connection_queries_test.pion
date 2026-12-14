@@ -1,0 +1,87 @@
+import "base_codec"
+import "sql_db"
+import "station_jobs"
+
+// Measure the queries the host actually ran. A scan of the 4096 unrelated rows alone exceeds this budget.
+fn check_connection_query(db : sql_db::Db, run : () -> Unit) -> Unit {
+  let mut calls = 0
+  let mut steps = 0
+  db.set_query_observer(Some(fn(_sql : String, _params : Array[base_codec::Json], _rows : Int, vm : Int) -> Unit {
+    calls += 1
+    steps += vm
+  }))
+  run()
+  db.set_query_observer(None)
+  debug_assert(calls == 1 && steps > 0 && steps < 4096, calls.to_string() + " queries, " + steps.to_string() + " VM steps")
+}
+
+test "bounded connection: login cards start at pending keys even with the agent message index" {
+  let dir = scratch("pending-login")
+  let db = wt_setup_db(dir)
+  jnf_exec(db,
+    "CREATE TABLE pending_system_cards(thread INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(thread,n)) WITHOUT ROWID;" +
+    "CREATE INDEX entries_agent_at ON entries(thread,at) WHERE kind='message' AND author_kind='agent';" +
+    "WITH RECURSIVE history(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i<4096)" +
+    " INSERT INTO entries(thread,n,kind,author_kind,author,at,card)" +
+    " SELECT 2,i,'message','agent','old',i,'{\"type\":\"login\",\"station\":\"peer\",\"login\":\"closed\"}' FROM history;",
+  )
+  check_connection_query(db, fn() { debug_assert(waiting_login_cards(db, "").length() == 0, "nothing pending") })
+  jnf_exec(db,
+    "INSERT INTO entries(thread,n,kind,author_kind,author,at,card) VALUES" +
+    " (1,1,'message','agent','a',1,'{invalid')," +
+    " (1,2,'message','agent','a',2,'{\"type\":\"login\",\"station\":\"peer\",\"login\":\"live\"}')," +
+    " (1,3,'message','agent','a',3,'{\"type\":\"login\",\"station\":\"other\",\"login\":\"away\"}');" +
+    "INSERT INTO pending_system_cards VALUES (1,1),(1,2),(1,3);",
+  )
+  check_connection_query(db, fn() {
+    let rows = waiting_login_cards(db, "peer")
+    debug_assert(rows.length() == 1 && rows[0].3 == "live", "skip invalid JSON and other stations")
+  })
+  debug_assert(waiting_login_cards(db, "").length() == 2, "both valid cards")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}
+
+test "bounded connection: a restart reads sandbox targets for adoptable jobs in one query" {
+  let dir = scratch("sandbox-restart")
+  let before = wt_setup_db(dir)
+  let insert = " INSERT INTO jobs(id,session_key,name,command,cwd,token,state,started_at,log,port,size)"
+  let target = "'{\"sandbox\":\"box\",\"workspace\":\"ws\"}'"
+  jnf_exec(before,
+    "WITH RECURSIVE history(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i<4096)" + insert +
+    " SELECT 'old'||i,'s','job','true','/','old'||i,'exited',i,'log',NULL," + target + " FROM history;" +
+    insert + " VALUES" +
+    " ('remote_box','s','job','true','/','b','running',2,'log',NULL," + target + ")," +
+    " ('remote_host','s','job','true','/','h','running',1,'log',NULL,'small')," +
+    " ('queued','s','job','true','/','q','queued',1,'log',NULL," + target + ")," +
+    " ('stopping','s','job','true','/','t','stopping',1,'log',NULL," + target + ")," +
+    " ('service','s','job','true','/','p','exited',1,'log',8000," + target + ")," +
+    " ('broken','s','job','true','/','x','running',1,'log',NULL,'{invalid');",
+  )
+  before.close()
+  let db = match sql_db::Db::create(dir + "/stillfail.db") { Ok(d) => d; Err(e) => panic(e.message) }
+  let cache : Map[String, base_codec::Json] = Map::new()
+  check_connection_query(db, fn() { hydrate_job_sandboxes(db, cache) })
+  debug_assert(cache.length() == 4 && cache.contains("remote_box") && cache.contains("queued") && cache.contains("stopping") && cache.contains("service"), "only adoptable sandbox jobs")
+  let asks : Map[String, station_jobs::JobResourceLimits] = Map::new()
+  for id in ["remote_box", "remote_host"] {
+    asks.set(id, station_jobs::JobResourceLimits::{ cpu_quota_percent: Some(400), memory_max_bytes: None })
+  }
+  match remote_queue_jobs_json(db, asks, 8, cache) {
+    Ok(line) => match prop(line, "jobs") {
+      Arr(rows) => {
+        debug_assert(rows.length() == 2 && field(rows[0], "id") == "remote_box" && field(rows[1], "id") == "remote_host", "queue after restart")
+        debug_assert(json_int(prop(rows[0], "cpus")) == Some(0L) && json_int(prop(rows[1], "cpus")) == Some(4L), "only the host job takes slots")
+      }
+      _ => panic("missing queue")
+    }
+    Err(_) => panic("queue lookup failed")
+  }
+  let old = get_job_store_row(db, None, cache, "old1")
+  debug_assert(field(prop(old, "sandbox"), "sandbox") == "box" && cache.length() == 5, "load a historical target by id")
+  debug_assert(load_job_sandbox(db, cache, "broken") is Err(_), "refuse a corrupt target")
+  jnf_exec(db, "DROP TABLE jobs")
+  debug_assert(load_job_sandbox(db, cache, "old2") is Err(_), "refuse an unreadable target")
+  db.close()
+  let _ = (station_jobs::sys_fs().remove_dir_all)(dir)
+}

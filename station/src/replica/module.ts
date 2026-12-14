@@ -2,6 +2,7 @@
 // what the store says changed told to it, the other stations' requests of the copies this one keeps (`replica.*`), a
 // lost station's links taken to the one that took its place, the copies' part of the overview and their routes; a
 // station's retirement (retire.ts) and station_retire, its cards' choices (retire-asks.ts).
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Effect, Layer } from "effect";
 import { routes } from "../api/routes/copies.ts";
@@ -15,6 +16,9 @@ import { ControlPlane, Events, Key, MeshSide, Parts, Paths, Peers, Readers, Stor
 import { Agents } from "../sessions/agents.ts";
 import { retiredWs } from "../sessions/hub.ts";
 import { Copies } from "./copies.ts";
+import { cloudDeletes, compactRequests, compactStatus, sessionReplays } from "./cloud-deletes.ts";
+import { pendingCompaction, pendingLegacy } from "../store/cloud-archive.ts";
+import { deleteRoutes } from "./catalog-access.ts";
 import { CloudArchive } from "./cloud-archive.ts";
 import { transcriptCopy } from "../sessions/lifecycle.ts";
 import { readBackupConfig } from "./backup-config.ts";
@@ -51,7 +55,7 @@ export const CopiesLive = Layer.effectDiscard(
       (r) => Effect.promise(() => r.close()),
     );
     const copies = new Copies({
-      data,
+      data, store,
       here: () => key.id,
       places: () => ({ home: cloud.home(), workspaces: cloud.fullMemberships().map((m) => ({ workspace: m.workspace, name: m.name })) }),
       roster: (ws) => {
@@ -60,6 +64,7 @@ export const CopiesLive = Layer.effectDiscard(
         return m.peers.flatMap((p: Json) => (typeof p?.id === "string" ? [{ id: p.id as string, name: typeof p.name === "string" ? p.name : "" }] : []));
       },
       ask: (station, request) => bus.ask(station, request),
+      attached: () => bus.isAttached(),
       rtts: () => bus.rtts(),
       runner,
       fibers,
@@ -69,12 +74,18 @@ export const CopiesLive = Layer.effectDiscard(
       backup: () => readBackupConfig(agents.config.raw()),
       traces: () => meshSide.traces ?? null,
       diskTier: () => diskOf(data).then((d) => diskTier(d.free, d.total), () => "ok" as const),
+      retireOldGensNeeded: (ws, targetId) => store.retireOldGensNeeded(ws, targetId),
+      clearRetireOldGens: (ws, targetId, retiredAt) => {
+        store.clearRetireOldGens(ws, targetId, retiredAt);
+        compact.wake();
+      },
     });
     // Archived conversations sealed into each transcript-carrying S3/R2 target and, once archived long enough, let go of
     // the disk; brought back as they are read or shown again (cloud-archive.ts).
     const readers = yield* Readers;
     const hub = agents.hub;
-    const cloudArchive = new CloudArchive({
+    const cloudArchive: CloudArchive = new CloudArchive({
+      wakeCleanup: () => compact.wake(),
       store,
       config: () => hub.config(),
       backup: () => readBackupConfig(agents.config.raw()),
@@ -84,14 +95,68 @@ export const CopiesLive = Layer.effectDiscard(
       restoring: (session) => hub.restoring(session),
       transcriptCopy: (session) => transcriptCopy(hub, session),
       formerly: () => copies.formerly(),
+      liveHeadFiles: async (ws) => {
+        const out = new Set<string>();
+        const wsDir = join(data, "replica", "own", ws);
+        let gens: string[];
+        try {
+          gens = await readdir(wsDir);
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code === "ENOENT") return out;
+          throw e;
+        }
+        for (const gen of gens) {
+          const headPath = join(wsDir, gen, "head.json");
+          let raw: string;
+          try {
+            raw = await readFile(headPath, "utf8");
+          } catch (e) {
+            if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+            throw e;
+          }
+          const parsed = JSON.parse(raw) as { files?: unknown };
+          if (parsed === null || typeof parsed !== "object" || parsed.files === null || typeof parsed.files !== "object" || Array.isArray(parsed.files)) {
+            throw new Error(`live head.json malformed at ${headPath}`);
+          }
+          for (const h of Object.keys(parsed.files as Record<string, unknown>)) out.add(h);
+        }
+        return out;
+      },
       s3: { pace: copies.pace },
     });
     hub.cloudArchive = cloudArchive;
+    store.cloudDeleteRoutes = () => deleteRoutes(readBackupConfig(agents.config.raw()), key.id, copies.formerly(), cloud.home());
+    store.cloudReplay = sessionReplays(hub, fibers);
+    const deletes = cloudDeletes(fibers, () => store.cloudDeleteQueueList(1, true)[0], limit => cloudArchive.drainDeleteQueue(limit));
+    const compact = compactRequests(fibers, store, () => hub.now(),
+      (now, force, ws, scope) => cloudArchive.compact(now, force, ws, scope));
+    const offConfig = agents.config.listen(() => { deletes.kick(); compact.wake(); });
+    let stoppingArchives: Promise<void> | undefined;
+    // (handing over to the next process: the archive is told to stop and not waited for, and queued deletions are left
+    // to the next process)
+    const stopArchives = (handover = false) => {
+      if (stoppingArchives === undefined) {
+        offConfig();
+        compact.close();
+        const stopping = cloudArchive.stop();
+        if (handover) {
+          void stopping.catch(() => {});
+          stoppingArchives = deletes.close(undefined, 0);
+        } else {
+          stoppingArchives = deletes.close(stopping);
+        }
+      }
+      return stoppingArchives;
+    };
+    compact.wake();
+    deletes.kick();
     readers.cloudBack = { chats: (threads, signal) => cloudArchive.chats(threads, signal), transcripts: (sessions, signal) => cloudArchive.transcripts(sessions, signal) };
     yield* Effect.addFinalizer(() => Effect.promise(async () => {
+      await stopArchives(meshSide.handingOver === true);
       if (hub.cloudArchive === cloudArchive) hub.cloudArchive = null;
       readers.cloudBack = null;
-      await cloudArchive.stop();
+      delete store.cloudReplay;
+      delete store.cloudDeleteRoutes;
     }));
     // The jobs and services of a workspace's chats up now (what a retirement stops and the preview lists), and this
     // station's own accounts (no copy borrowed, not the machine's login: what may move, share/index.ts moveProfile).
@@ -197,11 +262,19 @@ export const CopiesLive = Layer.effectDiscard(
     const asked = asks;
     parts.cardChoice("retire", { may: (viewer, card, at) => asked.may(viewer, card, at), chosen: (viewer, card, option, at, optionId) => asked.chosen(viewer, card, option, at, optionId) });
     parts.tools(retireTools(asked));
-    yield* Effect.addFinalizer(() => Effect.promise(() => copies.close()));
+    const closeCopies = () => {
+      const handover = meshSide.handingOver === true;
+      return copies.close(() => stopArchives(handover), { handover });
+    };
+    meshSide.beforePeersClose = closeCopies;
+    yield* Effect.addFinalizer(() => Effect.promise(closeCopies));
     bus.on("retire.", retire.answers((peer, ws) => copies.inWorkspace(peer, ws)));
     bus.on("replica.", copies.answers());
     bus.formerly((station, ws) => copies.now(ws, station), key.id);
-    yield* Effect.acquireRelease(Effect.sync(() => store.subscribe((c) => copies.told(c))), (off) => Effect.sync(off));
+    yield* Effect.acquireRelease(Effect.sync(() => store.subscribe((c) => {
+      if (c.type === "sessionRemoved") deletes.kick();
+      copies.told(c);
+    })), (off) => Effect.sync(off));
     yield* Effect.acquireRelease(Effect.sync(() => agents.onDiskTier((tier) => copies.setDiskTier(tier))), (off) => Effect.sync(off));
     // (the workspaces, or their stations, changed: what this station keeps and whom it tells, worked out again)
     let roster = "";
@@ -222,7 +295,11 @@ export const CopiesLive = Layer.effectDiscard(
     });
     parts.overview(
       "copies",
-      (viewer) => ({ ...(copies.overview(viewer.workspace, managesStation(viewer)) as object), ...(retire.overview(viewer.workspace) as object) }),
+      (viewer) => {
+        const manage = managesStation(viewer);
+        const view = copies.overview(viewer.workspace, manage) as { backup: ReturnType<Copies["backupView"]> };
+        return { ...view, backup: compactStatus(view.backup, manage), ...(retire.overview(viewer.workspace) as object) };
+      },
       (viewer) => `${viewer.workspace}\0${managesStation(viewer) ? "1" : "0"}`,
     );
     // One chat of a station that does not answer gone on with here, from its copy (handoff.ts).
@@ -247,6 +324,11 @@ export const CopiesLive = Layer.effectDiscard(
       handoff: (a) => handoffs.ask(a),
       quiet: (ws) => agents.hub.quietIn(ws),
       cloudStranded: (gone) => store.cloudStranded(gone),
+      cloudDeletePending: (gone) => store.cloudDeletePending(gone),
+      pendingCompaction: scope => pendingCompaction(store.db, scope),
+      pendingLegacy: scope => pendingLegacy(store.db, scope),
+      cloudDeleteUnverified: (gone) => store.cloudDeleteUnverified(gone),
+      compact: compact.request,
     }));
   }),
 );

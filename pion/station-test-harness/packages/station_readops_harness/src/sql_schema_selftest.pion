@@ -1,0 +1,181 @@
+// What `sqlite_master` holds kept by a connection across reads while SQLite's schema cookie stays (`sql_db`
+// schema.pion), on a real file store with a second connection writing beside it (invoked from
+// `station-readops-harness --smoke-sql-db`). What the cookie read itself costs is given back, from the meter.
+
+import "base_codec"
+import "sql_db"
+import "sqlite_ffi"
+
+fn s_read(db : sql_db::Db, f : () -> Result[Bool, sql_db::SqlError]) -> Result[Bool, String] {
+  match db.read_snapshot_err(fn(e : sql_db::SqlError) -> String { e.message }, fn() -> Result[Bool, String] {
+    match f() { Ok(b) => Ok(b); Err(e) => Err(e.message) }
+  }) {
+    Ok(b) => Ok(b)
+    Err(m) => Err(m)
+  }
+}
+
+/// The number after `"key":` in `json` from `at` on (-1 for none).
+fn s_num_after(json : String, at : Int, key : String) -> Int64 {
+  let rest = json.slice(at, json.length())
+  let i = rest.index_of("\"" + key + "\":")
+  if i < 0 {
+    return -1L
+  }
+  let mut n = 0L
+  let mut j = i + key.length() + 3
+  while j < rest.length() {
+    let c = rest.code_unit_at(j)
+    if c < 48 || c > 57 {
+      break
+    }
+    n = n * 10L + (c - 48).to_int64()
+    j = j + 1
+  }
+  n
+}
+
+/// The meter's entry of `text` (its normalized SQL) as `(calls, steps, misses)` (`sqlite_ffi::take_meter_json`).
+fn s_meter(json : String, text : String) -> (Int64, Int64, Int64) {
+  let at = json.index_of("\"text\":\"" + text + "\",")
+  if at < 0 {
+    return (0L, 0L, 0L)
+  }
+  (s_num_after(json, at, "calls"), s_num_after(json, at, "steps"), s_num_after(json, at, "misses"))
+}
+
+/// `kind` `name`'s SQL as `sqlite_master` says it now (asked directly, not through what the connection keeps).
+fn s_sql_now(db : sql_db::Db, kind : String, name : String) -> Result[String, String] {
+  match db.first("SELECT sql FROM sqlite_master WHERE type = ? AND name = ?", [base_codec::json_str(kind), base_codec::json_str(name)]) {
+    Ok(Some(r)) => match r.get("sql") { Some(base_codec::Json::Str(t)) => Ok(t); _ => Ok("") }
+    Ok(None) => Err("no " + kind + " " + name)
+    Err(e) => Err(e.message)
+  }
+}
+
+/// `kind` `name`'s SQL as the connection answers it (`sqlite_master_sql`), in a read snapshot or out of one.
+fn s_sql_kept(db : sql_db::Db, kind : String, name : String, in_snapshot : Bool) -> Result[String, String] {
+  let ask = fn() -> Result[String, String] {
+    match db.sqlite_master_sql(kind, name) { Ok(Some(t)) => Ok(t); Ok(None) => Err("none"); Err(e) => Err(e.message) }
+  }
+  if !in_snapshot {
+    return ask()
+  }
+  db.read_snapshot_err(fn(e : sql_db::SqlError) -> String { e.message }, ask)
+}
+
+fn s_rowid(db : sql_db::Db, name : String) -> Int64 {
+  match db.first("SELECT rowid AS id FROM sqlite_master WHERE name = ?", [base_codec::json_str(name)]) {
+    Ok(Some(r)) => match r.get("id") { Some(base_codec::Json::Num(n, _)) => n.to_int64(); _ => -1L }
+    _ => -1L
+  }
+}
+
+fn run_sql_schema_selftest(file : String) -> Result[String, String] {
+  let db = match sql_db::Db::create(file, wait_ms=0) { Ok(d) => d; Err(e) => return Err("create: " + e.message) }
+  let _ = db.exec("PRAGMA journal_mode=WAL")
+  let _ = db.exec("CREATE TABLE a (x INTEGER); CREATE INDEX a_x ON a(x)")
+  let other = match sql_db::Db::attach(file, wait_ms=0) { Ok(d) => d; Err(e) => return Err("attach: " + e.message) }
+  let mut master = 0
+  let mut master_steps = 0
+  db.set_query_observer(Some(fn(sql : String, _p : Array[base_codec::Json], _r : Int, vm : Int) -> Unit {
+    if sql.contains("sqlite_master") {
+      master = master + 1
+      master_steps = master_steps + vm
+    }
+  }))
+  let asks = fn() -> Result[Bool, sql_db::SqlError] {
+    let mut all = true
+    for _ in 0..<5 {
+      all = all && db.has_schema("table", "a")? && db.has_schema("index", "a_x")? && !db.has_schema("table", "b")?
+      all = all && (db.sqlite_master_sql("index", "a_x")? is Some(_))
+    }
+    Ok(all)
+  }
+  // 1. two reads on one connection: the first reads sqlite_master's names whole and the index's SQL once, the second
+  //    nothing of it
+  check_cond(s_read(db, asks)? && master == 2, "first read: " + master.to_string())?
+  let _ = sqlite_ffi::take_meter_json()
+  master = 0
+  master_steps = 0
+  check_cond(s_read(db, asks)? && master == 0 && master_steps == 0, "second read touched sqlite_master: " + master.to_string())?
+  let cookie = s_meter(sqlite_ffi::take_meter_json(), "PRAGMA schema_version")
+  check_cond(cookie.0 == 1L, "the cookie read once in a snapshot: " + cookie.0.to_string())?
+  // 2. another connection makes a table between two reads: the next read sees it, reading the names again once
+  let _ = other.exec("CREATE TABLE b (y INTEGER)")
+  check_cond(s_read(db, fn() { db.has_schema("table", "b") })? && master == 1, "made beside: " + master.to_string())?
+  // 3. outside any snapshot, as another connection drops it and makes it again
+  let _ = other.exec("DROP TABLE b")
+  check_cond(!db.has_schema("table", "b").unwrap_or(true), "dropped beside, out of a snapshot")?
+  let _ = other.exec("CREATE TABLE b (y INTEGER)")
+  check_cond(db.has_schema("table", "b").unwrap_or(false), "made again beside, out of a snapshot")?
+  // 4. this connection's own DDL in a transaction: seen, then gone with its rollback, and nothing kept from inside
+  let inside : Array[Bool] = []
+  let rolled = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    inside.push(t.has_schema("table", "c")?)
+    let _ = t.exec("CREATE TABLE c (z INTEGER)")?
+    inside.push(t.has_schema("table", "c")?)
+    Err(sql_db::sql_error(1, "roll back"))
+  })
+  check_cond(rolled.is_err() && inside.length() == 2 && !inside[0] && inside[1], "own DDL in its transaction")?
+  check_cond(!db.has_schema("table", "c").unwrap_or(true), "own DDL gone with its rollback")?
+  // 5. the cookie a rolled-back change held, given again to another change: nothing kept under it from the first
+  let held = db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    let _ = t.exec("CREATE TABLE d (z INTEGER)")?
+    let _ = t.has_schema("table", "d")?
+    Err(sql_db::sql_error(1, "roll back"))
+  })
+  check_cond(held.is_err(), "rolled back")?
+  let _ = other.exec("CREATE TABLE e (z INTEGER)")
+  check_cond(s_read(db, fn() -> Result[Bool, sql_db::SqlError] { Ok(!db.has_schema("table", "d")? && db.has_schema("table", "e")?) })?, "cookie given again")?
+  // 6. another connection drops a view and a trigger this one has asked for and makes them again, defined otherwise
+  //    (the view in two statements, the trigger in one transaction): the new definitions, in a snapshot and out
+  let _ = other.exec("CREATE VIEW v AS SELECT 1 AS k")
+  let _ = other.exec("CREATE TABLE t_log (x INTEGER)")
+  let _ = other.exec("CREATE TRIGGER t AFTER INSERT ON a BEGIN INSERT INTO t_log (x) VALUES (1); END")
+  for snap in [true, false] {
+    check_cond(s_sql_kept(db, "view", "v", snap)?.contains("SELECT 1"), "view as first made")?
+    check_cond(s_sql_kept(db, "trigger", "t", snap)?.contains("VALUES (1)"), "trigger as first made")?
+  }
+  let _ = other.exec("DROP VIEW v")
+  let _ = other.exec("CREATE VIEW v AS SELECT 2 AS k")
+  let remade = other.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    t.exec("DROP TRIGGER t")?
+    t.exec("CREATE TRIGGER t AFTER INSERT ON a BEGIN INSERT INTO t_log (x) VALUES (2); END")
+  })
+  check_cond(remade.is_ok(), "trigger made again")?
+  for snap in [false, true] {
+    let v = s_sql_kept(db, "view", "v", snap)?
+    check_cond(v == s_sql_now(db, "view", "v")? && v.contains("SELECT 2"), "view made again: " + v)?
+    let t = s_sql_kept(db, "trigger", "t", snap)?
+    check_cond(t == s_sql_now(db, "trigger", "t")? && t.contains("VALUES (2)"), "trigger made again: " + t)?
+  }
+  // 7. VACUUM (by the other connection) numbers sqlite_master's rows again: with gaps made before it, a row this
+  //    connection has kept the rowid of moves, and every answer is still sqlite_master's as it is
+  let _ = other.exec("CREATE TABLE g1 (x INTEGER); CREATE TABLE g2 (x INTEGER); CREATE TABLE g3 (x INTEGER)")
+  let _ = other.exec("CREATE INDEX g3_x ON g3(x)")
+  let _ = other.exec("DROP TABLE g1; DROP TABLE g2")
+  for snap in [true, false] {
+    check_cond(s_sql_kept(db, "index", "g3_x", snap)?.contains("g3(x)"), "index before VACUUM")?
+    check_cond(s_sql_kept(db, "view", "v", snap)?.contains("SELECT 2"), "view before VACUUM")?
+  }
+  let before = s_rowid(db, "g3_x")
+  match other.exec("VACUUM") { Ok(_) => (); Err(e) => return Err("VACUUM: " + e.message) }
+  let after = s_rowid(db, "g3_x")
+  check_cond(before > 0L && after > 0L && before != after, "VACUUM moved the index's row: " + before.to_string() + " to " + after.to_string())?
+  for snap in [false, true] {
+    for kn in [("index", "g3_x"), ("view", "v"), ("trigger", "t"), ("index", "a_x"), ("table", "g3")] {
+      let got = s_sql_kept(db, kn.0, kn.1, snap)?
+      check_cond(got == s_sql_now(db, kn.0, kn.1)?, "after VACUUM " + kn.0 + " " + kn.1 + ": " + got)?
+    }
+    let gone = fn() -> Result[Bool, sql_db::SqlError] {
+      Ok(!db.has_schema("table", "g1")? && !db.has_schema("table", "g2")? && db.has_schema("table", "g3")? && db.has_schema("trigger", "t")?)
+    }
+    let ok = if snap { s_read(db, gone)? } else { gone().unwrap_or(false) }
+    check_cond(ok, "names after VACUUM")?
+  }
+  db.set_query_observer(None)
+  other.close()
+  db.close()
+  Ok("{\"schemaCookie\":{\"calls\":" + cookie.0.to_string() + ",\"steps\":" + cookie.1.to_string() + ",\"misses\":" + cookie.2.to_string() + "}}")
+}

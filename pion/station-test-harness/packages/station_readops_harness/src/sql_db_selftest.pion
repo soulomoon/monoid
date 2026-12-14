@@ -121,7 +121,7 @@ fn run_sql_db_selftest(temp_db_path : String) -> Result[Unit, String] {
     }
   }
 
-  // 3. 257 distinct SQL statements -> whole-cache clear (256 -> 1)
+  // 3. 257 distinct SQL statements -> the least recently used one let go alone (256 stay)
   let base_kept = db.kept_len()
   let need_to_fill = sql_db::KEPT_MOST - base_kept
   for i in 0..<need_to_fill {
@@ -142,9 +142,23 @@ fn run_sql_db_selftest(temp_db_path : String) -> Result[Unit, String] {
     _ => { db.close(); return Err("257th query failed") }
   }
   let len_after_evict = db.kept_len()
-  if len_after_evict != 1 {
+  if len_after_evict != sql_db::KEPT_MOST {
     db.close()
-    return Err("expected kept_len=1 after 257th distinct SQL, got " + len_after_evict.to_string())
+    return Err("expected kept_len=256 after 257th distinct SQL (one let go, not all), got " + len_after_evict.to_string())
+  }
+  // (the one filled last before the 257th is kept; the first filled, used least recently, was let go)
+  let p_kept = db.prepares()
+  match db.first("SELECT " + (need_to_fill - 1).to_string() + " AS v", []) {
+    Ok(Some(_)) => ()
+    _ => { db.close(); return Err("re-run of a kept statement failed") }
+  }
+  if db.prepares() != p_kept {
+    db.close()
+    return Err("a statement used recently was let go at the 257th distinct SQL")
+  }
+  match run_lru_selftest() {
+    Ok(_) => ()
+    Err(e) => { db.close(); return Err(e) }
   }
 
   // 4. Wrong parameter count exact message
@@ -868,5 +882,127 @@ fn run_js_json_selftest() -> Result[Unit, String] {
   if ninf_str != "null" {
     return Err("js_json js_json::stringify(-Inf) mismatch: got=" + ninf_str)
   }
+  Ok(())
+}
+
+/// The statement cache over its most lets the least recently used go one at a time: of 150 distinct statements run in
+/// rounds through a cache of 64, the 10 run again and again stay prepared (> 99% of their runs a hit; a whole clear at
+/// the most made it about 74%), the cache never falls (a whole clear dropped it to 1), and a statement a streaming
+/// cursor steps on is never let go however many others its callback prepares.
+fn run_lru_selftest() -> Result[Unit, String] {
+  let db = match sql_db::Db::create(":memory:", wait_ms=250) {
+    Ok(d) => d
+    Err(e) => return Err("lru: open failed: " + e.message)
+  }
+  let res = lru_checks(db)
+  db.close()
+  res
+}
+
+fn lru_run(db : sql_db::Db, sql : String) -> Result[Bool, String] {
+  let before = db.prepares()
+  match db.first(sql, []) {
+    Ok(Some(_)) => Ok(db.prepares() != before)
+    _ => Err("lru: " + sql + " failed")
+  }
+}
+
+fn lru_checks(db : sql_db::Db) -> Result[Unit, String] {
+  // The order: of A, B, C kept in 3, A used again, D lets B go (used least recently) and nothing else.
+  db.set_kept_most(3)
+  for q in ["SELECT 'A'", "SELECT 'B'", "SELECT 'C'", "SELECT 'A'", "SELECT 'D'"] {
+    let _ = lru_run(db, q)?
+  }
+  check_cond(db.kept_len() == 3, "lru: kept " + db.kept_len().to_string() + " of 3")?
+  check_cond(!lru_run(db, "SELECT 'A'")?, "lru: A, used again, was let go")?
+  check_cond(!lru_run(db, "SELECT 'C'")?, "lru: C was let go before B")?
+  check_cond(!lru_run(db, "SELECT 'D'")?, "lru: D, just prepared, was let go")?
+  check_cond(lru_run(db, "SELECT 'B'")?, "lru: B, used least recently, was not let go")?
+  let most = 64
+  db.set_kept_most(most)
+  let hot : Array[String] = []
+  for i in 0..<10 {
+    hot.push("SELECT " + i.to_string() + " AS v, 'hot' AS k")
+  }
+  let cold : Array[String] = []
+  for i in 0..<140 {
+    cold.push("SELECT " + i.to_string() + " AS v, 'cold' AS k")
+  }
+  let mut hot_runs = 0
+  let mut hot_misses = 0
+  let mut full = false
+  for _round in 0..<20 {
+    for j in 0..<cold.length() {
+      match db.first(cold[j], []) {
+        Ok(Some(_)) => ()
+        _ => return Err("lru: cold statement failed")
+      }
+      if j % 14 == 0 {
+        for h in 0..<hot.length() {
+          let before = db.prepares()
+          match db.first(hot[h], []) {
+            Ok(Some(r)) => if sql_db::row_int(r, "v") != h { return Err("lru: hot statement answered wrong") }
+            _ => return Err("lru: hot statement failed")
+          }
+          hot_runs = hot_runs + 1
+          if db.prepares() != before {
+            hot_misses = hot_misses + 1
+          }
+        }
+      }
+      let kept = db.kept_len()
+      if kept > most {
+        return Err("lru: kept " + kept.to_string() + " over its most " + most.to_string())
+      }
+      if kept == most {
+        full = true
+      } else if full {
+        return Err("lru: the cache fell from its most to " + kept.to_string() + " (a whole clear)")
+      }
+    }
+  }
+  let hits = hot_runs - hot_misses
+  // hits / runs > 99%
+  check_cond(full, "lru: the cache never reached its most")?
+  check_cond(hits * 100 > hot_runs * 99, "lru: hot hit rate " + hits.to_string() + "/" + hot_runs.to_string() + " not over 99%")?
+  check_cond(db.prepares() > hot.length() + cold.length(), "lru: cold statements were never let go and prepared again")?
+
+  // A streaming cursor's statement is never let go: its callback prepares 3x the most, the cache grows past it while
+  // the cursor steps, every row still comes, and the next statement after it shrinks the cache back to its most.
+  db.set_kept_most(8)
+  let mut rows = 0
+  let mut sum = 0
+  let mut inner_failed = false
+  let mut grew = 0
+  let streamed = db.each_ordered(
+    "SELECT value AS v FROM json_each('[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]')",
+    [],
+    fn(row : Array[(String, base_codec::Json)]) -> Unit {
+      rows = rows + 1
+      let (_, v) = row[0]
+      match v {
+        base_codec::Json::Num(d, _) => sum = sum + d.to_int()
+        _ => inner_failed = true
+      }
+      for k in 0..<24 {
+        match db.first("SELECT " + (rows * 100 + k).to_string() + " AS w", []) {
+          Ok(Some(_)) => ()
+          _ => inner_failed = true
+        }
+      }
+      if db.kept_len() > grew { grew = db.kept_len() }
+    },
+  )
+  match streamed {
+    Ok(n) => check_cond(n == 20, "lru: the cursor streamed " + n.to_string() + " rows, not 20")?
+    Err(e) => return Err("lru: the cursor failed while its callback prepared others: " + e.message)
+  }
+  check_cond(!inner_failed && rows == 20 && sum == 210, "lru: the cursor's rows came wrong while others were prepared")?
+  check_cond(grew > 8, "lru: the cache was let go while a cursor stepped (grew to " + grew.to_string() + ")")?
+  match db.first("SELECT 'after' AS k", []) {
+    Ok(Some(_)) => ()
+    _ => return Err("lru: statement after the cursor failed")
+  }
+  check_cond(db.kept_len() <= 8, "lru: the cache did not shrink back to its most after the cursor (" + db.kept_len().to_string() + ")")?
   Ok(())
 }

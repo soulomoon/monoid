@@ -103,10 +103,11 @@ test("a_history_shown_is_read_and_kept_and_no_longer_read_once_closed_then_reope
     assert.equal(held(), 3);
     assert.ok(streamOf(s).includes("spare=1&open=k2"), streamOf(s));
     // Closed: at once (not once the page is let go of, EVICT_AFTER_MS), what its stream or summary says of it reads
-    // nothing, and what was read stays.
+    // nothing, and what was read stays. The stream that carries it goes on as it is (link.ts `covers`).
+    const carrying = streamOf(s);
     s.core.receive(ui, { kind: "unsubscribe", id: 1, unsubscribe: true });
     await s.host.time.pass(500, 10);
-    assert.ok(!streamOf(s).includes("open=k2"), streamOf(s));
+    assert.equal(streamOf(s), carrying);
     const asked = timelines(s.host).length;
     end = 5;
     s.push("session", { ...session("k2"), transcriptLength: 5 });
@@ -496,7 +497,7 @@ test("steps_ended_while_a_transcript_is_not_taken_are_let_go_and_its_history_sho
       push({ type: "timeline", start: 1 + 2 * i, entries: [{ kind: "step", text: `t${i}` }, { kind: "step", text: `c${i}` }], usage: {} });
     }
     push({ type: "step", event: { kind: "start", id: "said:10/thinking", step: "thinking" } });
-    push({ type: "step", event: { kind: "phase", phase: "requesting" } });
+    push({ type: "step", event: { kind: "phase", phase: "responding" } });
     await s.host.time.pass(500, 10);
     assert.ok((s.core.inner.data.logSpan("transcript", S, "k2")?.max ?? 0) < 1, "its entries are not taken while spared");
     assert.deepEqual(view()?.steps.map((st: any) => st.id), ["said:10/thinking"], "what ended is let go: its entries come with the read that shows them");
@@ -551,6 +552,190 @@ test("a_transcript_shown_is_asked_once_its_first_value_is_out_and_not_once_it_is
     assert.ok(values.has(2), "its first value went out");
     assert.deepEqual(timelines(s.host).slice(asked), ["/sessions/k2/timeline?before=1000000000000000&limit=200&brief=1"]);
     assert.ok(streamOf(s).includes("open=k2"), streamOf(s));
+  } finally {
+    s.core.close();
+  }
+});
+
+test("going_out_of_a_chat_into_another_and_back_opens_no_stream_for_one_carried_already", async () => {
+  // A stream opened again each time a chat was entered or left (a phone's 150 of 387 reopenings a day): one let go of
+  // stays on the stream, and the few asked last are asked again with a new one (link.ts `covers`, `OPEN_KEPT`).
+  const s = await started(threeSessions(), 0, undefined, (f) => {
+    f.gate.marks = true;
+    f.gate.resumes = true;
+  });
+  const ui = s.core.connect();
+  const opened = () => s.streams.length;
+  try {
+    await s.host.time.pass(500, 10);
+    subscribe(s.core, ui, 1, { topic: "live", station: S, key: "k1" });
+    await s.host.time.pass(500, 10);
+    assert.ok(streamOf(s).includes("open=k1"), streamOf(s));
+    const intoA = opened();
+    s.core.receive(ui, { kind: "unsubscribe", id: 1, unsubscribe: true });
+    await s.host.time.pass(500, 10);
+    assert.equal(opened(), intoA, "leaving A opens nothing");
+    subscribe(s.core, ui, 2, { topic: "live", station: S, key: "k2" });
+    await s.host.time.pass(500, 10);
+    assert.equal(opened(), intoA + 1, "B, never carried, opens one");
+    assert.ok(streamOf(s).includes("open=k1") && streamOf(s).includes("open=k2"), streamOf(s));
+    s.core.receive(ui, { kind: "unsubscribe", id: 2, unsubscribe: true });
+    subscribe(s.core, ui, 3, { topic: "live", station: S, key: "k1" });
+    await s.host.time.pass(500, 10);
+    assert.equal(opened(), intoA + 1, "back into A opens nothing");
+  } finally {
+    s.core.close();
+  }
+});
+
+test("what_a_stream_is_wanted_for_changing_while_it_opens_begins_it_never_again_and_is_taken_over_once_as_it_opens", async () => {
+  // Every station's stream begun again for each switch of the bar while it opened (link.ts `openEvents`): one opening
+  // goes on opening, and is taken over once, as it opens, by one asking as it is wanted then.
+  const s = await started(threeSessions(), 0, undefined, (f) => {
+    f.gate.marks = true;
+    f.gate.resumes = true;
+    f.gate.stream = "held";
+  });
+  const ui = s.core.connect();
+  try {
+    const asked = s.gate.asked;
+    assert.ok(asked >= 1, "its stream asked");
+    for (const [id, key] of [[1, "k1"], [2, "k2"], [3, "k3"]] as const) {
+      subscribe(s.core, ui, id, { topic: "live", station: S, key });
+      await s.host.time.pass(100, 5);
+    }
+    assert.equal(s.gate.asked, asked, "none begun again while it opens");
+    s.gate.stream = "open";
+    await s.host.time.pass(1000, 20);
+    assert.equal(s.gate.asked, asked + 1, "taken over once as it opened");
+    assert.ok(streamOf(s).includes("open=k3"), streamOf(s));
+  } finally {
+    s.core.close();
+  }
+});
+
+test("a_stream_that_could_not_open_is_tried_again_asking_as_it_is_wanted_now", async () => {
+  // A change made while a stream opened was kept for when it opened: one that could not open was tried again asking
+  // for what it was wanted for before the change.
+  const s = await started(threeSessions(), 0, undefined, (f) => {
+    f.gate.marks = true;
+    f.gate.resumes = true;
+    f.gate.stream = "held";
+  });
+  const ui = s.core.connect();
+  try {
+    subscribe(s.core, ui, 1, { topic: "live", station: S, key: "k1" });
+    await s.host.time.pass(100, 5);
+    const asked = s.gate.asked;
+    s.gate.stream = "fail";
+    await s.host.time.pass(200, 5);
+    s.gate.stream = "open";
+    await s.host.time.pass(30_000, 60);
+    assert.ok(s.gate.asked > asked, "tried again");
+    assert.ok(s.streams.length > 0 && s.streams[0].path.includes("open=k1"), "the try asked for k1: " + s.streams.map((x) => x.path).join(" ; "));
+  } finally {
+    s.core.close();
+  }
+});
+
+const alive = (s: { streams: { path: string; closed?: boolean }[] }) => s.streams.filter((x) => !x.closed).map((x) => x.path);
+// (a host reading held: a meter let go of asks for none, `topics.ts` `needInitialHost`)
+const HOST = { hostname: "studio", os: "macOS 26", arch: "arm64", cpus: 8, cpuModel: "M4", load: 0.2, uptimeSec: 100, memory: { totalBytes: 1024, usedBytes: 512, swapUsedBytes: null }, disk: { path: "/", totalBytes: 1024, freeBytes: 512 }, stationRssBytes: 10, checkedAt: 1 };
+
+test("a_try_after_a_failed_open_asks_as_it_is_wanted_at_the_try_after_a_change_undone_while_it_opened", async () => {
+  // What a change made while a stream opened was kept as a snapshot (`wantsNext`): a change undone meanwhile left it
+  // standing, and the try after a failed open asked for it. A stream taking over for the host meter shown (`host=1`):
+  // the meter left and shown again while it opened, then the open failed: the try asked without `host=1`, and nothing
+  // looked again as it opened.
+  const s = await started(threeSessions(), 0, undefined, (f) => {
+    f.gate.marks = true;
+    f.gate.resumes = true;
+  });
+  const ui = s.core.connect();
+  try {
+    await s.host.time.pass(1000, 20);
+    s.push("host", HOST);
+    await s.host.time.pass(100, 5);
+    assert.ok(!streamOf(s).includes("host=1"), streamOf(s));
+    s.gate.stream = "held";
+    subscribe(s.core, ui, 9, { topic: "host", station: S });
+    await s.host.time.pass(100, 5);
+    const asked = s.gate.asked;
+    s.core.receive(ui, { kind: "unsubscribe", id: 9, unsubscribe: true });
+    await s.host.time.pass(100, 5);
+    subscribe(s.core, ui, 10, { topic: "host", station: S });
+    await s.host.time.pass(100, 5);
+    s.gate.stream = "fail";
+    await s.host.time.pass(200, 5);
+    s.gate.stream = "open";
+    await s.host.time.pass(30_000, 60);
+    const open = alive(s);
+    assert.equal(open.length, 1, open.join(" ; "));
+    assert.ok(open[0].includes("host=1"), "the host meter shown has its samples: " + open[0]);
+    assert.equal(s.gate.asked, asked + 1, "one try after the failed one, asking as it is wanted then");
+  } finally {
+    s.core.close();
+  }
+});
+
+test("a_try_after_a_failed_open_asks_for_nothing_no_longer_wanted_after_a_change_undone_while_it_opened", async () => {
+  // The other way: a stream taking over for the meter let go of; the meter shown and let go of again while it opened,
+  // then the open failed: the try asked `host=1`, and the stream kept it with no one looking.
+  const s = await started(threeSessions(), 0, undefined, (f) => {
+    f.gate.marks = true;
+    f.gate.resumes = true;
+  });
+  const ui = s.core.connect();
+  try {
+    subscribe(s.core, ui, 9, { topic: "host", station: S });
+    await s.host.time.pass(1000, 20);
+    s.push("host", HOST);
+    await s.host.time.pass(100, 5);
+    assert.ok(streamOf(s).includes("host=1"), streamOf(s));
+    s.gate.stream = "held";
+    s.core.receive(ui, { kind: "unsubscribe", id: 9, unsubscribe: true });
+    await s.host.time.pass(100, 5);
+    const asked = s.gate.asked;
+    subscribe(s.core, ui, 10, { topic: "host", station: S });
+    await s.host.time.pass(100, 5);
+    s.core.receive(ui, { kind: "unsubscribe", id: 10, unsubscribe: true });
+    await s.host.time.pass(100, 5);
+    s.gate.stream = "fail";
+    await s.host.time.pass(200, 5);
+    s.gate.stream = "open";
+    await s.host.time.pass(30_000, 60);
+    const open = alive(s);
+    assert.equal(open.length, 1, open.join(" ; "));
+    assert.ok(!open[0].includes("host=1"), "no host samples asked with no one looking: " + open[0]);
+    assert.equal(s.gate.asked, asked + 1, "one try after the failed one, asking as it is wanted then");
+  } finally {
+    s.core.close();
+  }
+});
+
+test("stream wants keep every shown session beyond the recent limit, and distinguish rates from an empty spare list", async () => {
+  const s = await started(threeSessions());
+  const sync = s.core.inner.stations;
+  const keys = Array.from({ length: 21 }, (_, i) => "key" + i);
+  const ask = async (open: string[], rates: boolean) => {
+    sync.wanted = () => ({ host: false, logs: [], open, rates });
+    sync.openEvents(S, false);
+    await s.host.time.pass(500, 20);
+    return new URL(streamOf(s), "https://example.com").searchParams;
+  };
+  try {
+    await s.host.time.pass(2_000, 40);
+    const carried = await ask([...keys, keys[0]], false);
+    assert.deepEqual(carried.getAll("open"), [...keys].sort());
+    const count = s.streams.length;
+    await ask([...keys].reverse(), false);
+    await ask([], false);
+    assert.equal(s.streams.length, count);
+    assert.equal((await ask([], true)).has("spare"), false);
+    const again = await ask([], false);
+    assert.equal(again.get("spare"), "1");
+    assert.equal(again.getAll("open").length, 4);
+    assert.deepEqual(carried.getAll("open"), [...keys].sort());
   } finally {
     s.core.close();
   }

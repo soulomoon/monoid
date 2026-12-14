@@ -3,7 +3,7 @@
 import { t } from "./i18n.ts";
 import { Marks } from "./reactive.ts";
 
-type Entry = { id: number; call: string; params: Map<string, string>; since: number; failed: string | null };
+type Entry = { call: string; params: Map<string, string>; since: number; failed: string | null };
 
 /// How long a failure stays where it was asked.
 export const FAILED_SHOWN_MS = 6_000;
@@ -19,13 +19,14 @@ const REDACTED_DOING_KEYS = new Set([
   "newDeviceOtp",
   "refreshToken",
   "accessToken",
+  "botToken",
+  "forceRemoveToken",
   "secret",
-  "wakeToken",
 ]);
 
 export class Doing {
   #next = 0;
-  #list: Entry[] = [];
+  readonly #entries = new Map<number, Entry>();
   /// What reads it (the topic) is made again as it changes.
   readonly #seen = new Marks();
 
@@ -40,18 +41,18 @@ export class Doing {
         if (w !== null) plain.set(k, w);
       }
     }
-    this.#list.push({ id, call, params: plain, since: now, failed: null });
+    this.#entries.set(id, { call, params: plain, since: now, failed: null });
     this.#seen.touch();
     return id;
   }
 
   end(id: number): void {
-    this.#list = this.#list.filter((e) => e.id !== id);
+    this.#entries.delete(id);
     this.#seen.touch();
   }
 
   fail(id: number, why: string): void {
-    const e = this.#list.find((e) => e.id === id);
+    const e = this.#entries.get(id);
     if (e) e.failed = why;
     this.#seen.touch();
   }
@@ -59,7 +60,8 @@ export class Doing {
   /// The topic's value: what is under way, oldest first.
   value(rechecking: (params: Map<string, string>) => boolean): unknown {
     this.#seen.read();
-    const doing = this.#list.map((e) => {
+    // A recheck can start or end calls. Keep the entries this read started with.
+    const doing = [...this.#entries.values()].map((e) => {
       const stage = e.failed !== null ? "failed" : rechecking(e.params) ? "rechecking" : "running";
       const item: Record<string, unknown> = { call: e.call, params: Object.fromEntries(e.params), since: Math.trunc(e.since), stage };
       if (stage === "rechecking") item.note = t("core-misc.doing.rechecking");

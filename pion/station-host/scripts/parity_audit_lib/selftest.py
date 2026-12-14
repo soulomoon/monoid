@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from . import mcp, node_routes, part_b, pion_routes, rpcs, selftest_goldens, selftest_rpcs, stubs
+from . import mcp, node_routes, part_b, pion_routes, rpcs, selftest_evidence, selftest_gaps, selftest_goldens, selftest_rpcs, stubs
 from .regex_paths import expand
 
 
@@ -553,11 +553,14 @@ fn profile(ask : host_mesh::MemberAsk, path : String) -> Option[host_http::Reply
         ]}), encoding="utf-8")
         v_down = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_down)
         _check(len(v_down["errors"]) == 2 and all("cannot downgrade" in e for e in v_down["errors"])
-               and v_down["entries_by_test"]["station/test/pn.test.ts"]["status"] == "ported_new"
+               and v_down["entries_by_test"]["station/test/pn.test.ts"]["status"] == "partial"
+               and v_down["entries_by_test"]["station/test/pn.test.ts"].get("manifest_conflict") is True
+               and v_down["entries_by_test"]["station/test/pn.test.ts"].get("missing_assertions") == ["x"]
+               and v_down["blackbox_manifest"]["ledger_ported_new_vs_manifest_partial"] == 1
                and suite_rel in v_down["entries_by_test"]["station/test/pn.test.ts"].get("blackbox_suites", [])
                and v_down["entries_by_test"]["station/test/ce.test.ts"]["status"] == "covered_existing"
                and v_down["entries_by_test"]["station/test/no.test.ts"]["status"] == "node_only",
-               f"manifest keeps ported_new additive and rejects downgrade of ce/no: {v_down}", failures)
+               f"manifest partial over a ledger's ported_new is a counted conflict and partial; downgrade of ce/no refused: {v_down}", failures)
 
         # 4. Negative cases: duplicate ts_file, missing ts_file, missing suite_file, non-runner suite_file, traversal,
         #    ghost/commented/string/skipped test_name, partial missing missing_assertions.
@@ -589,6 +592,23 @@ fn profile(ask : host_mesh::MemberAsk, path : String) -> Option[host_http::Reply
         _check(v_bad["entries_by_test"]["station/test/dg.test.ts"]["status"] == "deferred_gap"
                and v_bad["entries_by_test"]["station/test/keep_partial.test.ts"]["status"] == "partial",
                f"failed manifest rows never upgrade status: {v_bad['entries_by_test']}", failures)
+
+        # 4b. A Node test file cited by two suite files (one status): each cites its own cases, both suites kept;
+        #     the same suite twice, or another status, is refused.
+        two_rel = "pion/station-host/tests/e2e/blackbox-http-demo-two.test.ts"
+        (tmp / two_rel).write_text('test("bb: second half", { skip }, async () => {});\n', encoding="utf-8")
+        half = lambda sf, names, st="partial": {"ts_file": "station/test/keep_partial.test.ts", "suite_file": sf, "test_names": names, "status": st, "missing_assertions": ["m"]}
+        mf_two = mf_dir / "blackbox-suites-two.json"
+        mf_two.write_text(json.dumps({"suites": [half(suite_rel, ["bb: still partial"]), half(two_rel, ["bb: second half"])]}), encoding="utf-8")
+        v_two = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_two)
+        kp = v_two["entries_by_test"]["station/test/keep_partial.test.ts"]
+        _check(v_two["errors"] == [] and kp["status"] == "partial" and kp.get("blackbox_suites") == [suite_rel, two_rel]
+               and kp.get("missing_assertions") == ["m"], f"a Node test file cited by two suite files: {v_two}", failures)
+        mf_two_bad = mf_dir / "blackbox-suites-two-bad.json"
+        mf_two_bad.write_text(json.dumps({"suites": [half(suite_rel, ["bb: still partial"]), half(suite_rel, ["bb: still partial"]),
+                                                      {**half(two_rel, ["bb: second half"], "ported_new"), "missing_assertions": []}]}), encoding="utf-8")
+        two_bad = part_b.validate_ledgers(tmp, valid_set, [base_led], blackbox_manifest=mf_two_bad)["errors"]
+        _check(sum("duplicate ts_file" in e for e in two_bad) == 2, f"the same suite twice or another status is refused: {two_bad}", failures)
 
         # 5. Invalid status, ported_new with non-empty missing_assertions, missing suite_name/test_names.
         mf_bad2 = mf_dir / "blackbox-suites-bad2.json"
@@ -713,7 +733,9 @@ fn profile(ask : host_mesh::MemberAsk, path : String) -> Option[host_http::Reply
 
 def run_self_test(repo: Path, report: dict[str, Any]) -> int:
     failures: list[str] = []
-    n = fixtures(failures) + selftest_goldens.goldens(repo, report, failures)
+    n = fixtures(failures) + selftest_evidence.fixtures(failures) + selftest_goldens.goldens(repo, report, failures)
+    n += selftest_evidence.goldens(repo, report, failures)
+    n += selftest_gaps.fixtures(failures) + selftest_gaps.goldens(repo, report, failures)
     if failures:
         print("parity_audit self-test FAILED:")
         for x in failures:

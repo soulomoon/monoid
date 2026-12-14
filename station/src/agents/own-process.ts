@@ -109,6 +109,8 @@ export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessS
   protected readonly agents: AgentsHost;
   /// The runners of processes it is starting or taking up, not yet a session's of `live`.
   private readonly claimed = new Set<string>();
+  private stopped = false;
+  private detached = false;
   /// Its sessions' deadlines (a turn asked to stop, an ACP turn heard nothing of), on the clock it was given (a test's).
   readonly fibers: Fibers;
 
@@ -139,8 +141,14 @@ export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessS
     return `${this.runtime()} ${options.key}`;
   }
 
+  protected checkRunning() {
+    if (!this.stopped) return;
+    throw new Error(`${this.runtime()} not started: the station's agents were let go`);
+  }
+
   /// The runner `id` is this driver's while `work` starts or takes up its process, which is then a session's of `live`.
   protected async claiming<T>(id: string, work: () => Promise<T>): Promise<T> {
+    this.checkRunning();
     this.claimed.add(id);
     try {
       return await work();
@@ -162,8 +170,15 @@ export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessS
   protected async start(session: S, options: OpenOptions, command: string, args: string[], env: Record<string, string>) {
     const id = runnerId(this.runtime(), options.key);
     await this.claiming(id, async () => {
-      session.attach(await HostedProcess.start(this.agents, this.data, id, command, args, env, options.cwd, session.hostedOptions(this.label(options, session)), session.turnNow()));
-      this.live.add(session);
+      await HostedProcess.start(this.agents, this.data, id, command, args, env, options.cwd, session.hostedOptions(this.label(options, session)), session.turnNow(), {
+        wanted: () => !this.stopped,
+        detached: () => this.detached,
+        started: (proc) => {
+          session.attach(proc);
+          this.live.add(session);
+        },
+      });
+      this.checkRunning();
     });
   }
 
@@ -176,6 +191,7 @@ export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessS
   private async adoptOn(id: string, options: OpenOptions, handed: ProcessSnapshot | null, events: Events): Promise<S> {
     const kind = this.runtime();
     const info = await findRunner(this.data, id);
+    this.checkRunning();
     if (!info) throw new Error(`no runner keeps ${kind} for ${options.key}`);
     let session: S;
     if (handed) {
@@ -183,29 +199,44 @@ export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessS
       session = this.handedOver(options, handed, info, events);
     } else {
       const out = outFile(this.data, id);
-      const { at } = await ackedOffset(info, out);
+      const { at } = await ackedOffset(info, out, undefined, () => !this.stopped);
+      this.checkRunning();
       options.taking?.();
+      this.checkRunning();
       const hosting = this.hosting();
       const extra = { ...this.replaying(options), ...(hosting.flavor === undefined ? {} : { flavor: hosting.flavor, kept: hosting.kept === true }) };
-      const replayed = (await this.agents.replayOwn(hosting.kind, out, at, extra)) as Replayed;
+      // MAR reconciles with the live process even after its stdout has been punched.
+      const replayed = hosting.kind === "mar" ? { turn: null, live: null } : (await this.agents.replayOwn(hosting.kind, out, at, extra)) as Replayed;
+      this.checkRunning();
       options.taking?.();
+      this.checkRunning();
       session = await this.crashed(options, replayed, info, events);
+      this.checkRunning();
       // A process whose station went before its session was open (stuck on `initialize`, say) is no session to go on
       // with: refused before it is held, so `endOrphans` ends its runner and the session opens again the usual way.
       // Every runtime here but Claude Code speaks to open one (Claude Code is told its id as it starts and says nothing
       // before its first turn); Pi's id is the station's, never said back, so only its output tells for Pi.
-      if ((hosting.kind !== "pi" && session.id() === "") || (hosting.kind !== "claude" && at === 0)) {
+      if (hosting.kind !== "mar" && ((hosting.kind !== "pi" && session.id() === "") || (hosting.kind !== "claude" && at === 0))) {
         throw new Error(`${kind} process for ${options.key} had not opened a session`);
       }
       log.info(`agents::${kind}`, `taking up a ${kind} process after a crash`, { session: session.id(), pgid: info.pgid, busy: session.busy(), from: at });
       // A turn is running that this station did not start.
       if (session.busy()) events({ type: "turnStarted" });
     }
+    this.checkRunning();
     session.attach(HostedProcess.adopt(this.agents, info, session.hostedOptions(this.label(options, session)), session.turnNow(), session.liveNow(), options.router ?? null));
-    await session.adopted();
-    options.taking?.();
     this.live.add(session);
-    return session;
+    try {
+      await session.adopted();
+      this.checkRunning();
+      options.taking?.();
+      this.checkRunning();
+      return session;
+    } catch (error) {
+      // Shutdown and handover already took their sessions out of live.
+      if (this.live.delete(session)) session.detach();
+      throw error;
+    }
   }
 
   /// Its processes' lines held while the station hands over (hub.ts `handOver`), and read on where it does not.
@@ -227,6 +258,7 @@ export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessS
   }
 
   async shutdown(again = false) {
+    if (!again) this.stopped = true;
     const live = [...this.live];
     this.live.clear();
     await Promise.all(live.map((s) => s.dispose()));
@@ -238,6 +270,9 @@ export abstract class OwnProcessDriver<S extends OwnProcessSession = OwnProcessS
   }
 
   detach() {
+    this.detached = true;
+    this.stopped = true;
+    this.claimed.clear();
     for (const session of this.live) session.detach();
     this.live.clear();
   }

@@ -1,7 +1,7 @@
 // An agent reads or changes a session's runtime configuration (runtime, model, effort, speed, context, preset, repick)
 // or ownership (`for`: "me" | "person"), here or on another station of its workspace. Uses the same lifecycle as the
 // app's POST /sessions/:key (`configure`).
-import { modelSpeed } from "../../../client/core-ts/src/model-speed.ts";
+import { modelSpeed } from "../../../shared/model-speed.ts";
 import { RUNTIME_KINDS, type RuntimeKind } from "../agents/runtime.ts";
 import { Refused } from "../jobs/remote.ts";
 import { code, coded, type NoticeArg, type NoticeCode } from "../ops/notice-code.ts";
@@ -10,7 +10,7 @@ import { STATION_AUTHOR, STILLFAIL_SURFACE, type SessionRow, type ThreadRow } fr
 import type { SessionChange } from "./accounts.ts";
 import { type Args, jsString } from "./args.ts";
 import { markNotice } from "./chat.ts";
-import { runs } from "./config.ts";
+import { profileNamed, runs } from "./config.ts";
 import { contextAsked } from "./context-cap.ts";
 import type { Hub } from "./hub.ts";
 import { configure } from "./lifecycle.ts";
@@ -22,7 +22,7 @@ type Json = any;
 
 export const CONFIGURE = "session.configure";
 
-const MODEL_CHANGE_KEYS = ["runtime", "model", "effort", "speed", "fast", "context", "preset", "repick"] as const;
+const MODEL_CHANGE_KEYS = ["profile", "runtime", "model", "effort", "speed", "fast", "context", "preset", "repick"] as const;
 const MAX_ANCESTOR_HOPS = 16;
 
 type Ancestor = { station: string; session: string };
@@ -171,7 +171,7 @@ async function parseChange(hub: Hub, ws: string | null, args: Args): Promise<Ses
   if (!MODEL_CHANGE_KEYS.some((k) => args[k] !== undefined)) return null;
   const presetName = trimmed(args.preset);
   if (presetName !== null) {
-    for (const k of ["runtime", "model", "effort", "speed", "fast", "context"] as const) {
+    for (const k of ["profile", "runtime", "model", "effort", "speed", "fast", "context"] as const) {
       if (args[k] !== undefined) {
         throw new Error("preset cannot be combined with runtime, model, effort, speed, fast or context");
       }
@@ -201,6 +201,10 @@ async function parseChange(hub: Hub, ws: string | null, args: Args): Promise<Ses
     return change;
   }
   const change: SessionChange = {};
+  if (args.profile !== undefined) {
+    if (typeof args.profile !== "string" || args.profile.trim() === "") throw new Error("profile must be an id or unique name");
+    change.profile = args.profile.trim();
+  }
   if (args.runtime !== undefined) {
     const runtime = trimmed(args.runtime);
     if (runtime === null || !RUNTIME_KINDS.includes(runtime as RuntimeKind)) {
@@ -246,6 +250,7 @@ function parsePeerChange(raw: Json): SessionChange | null {
     }
     change.runtime = raw.runtime;
   }
+  if ("profile" in raw && raw.profile !== null) change.profile = trimmed(raw.profile);
   if ("model" in raw) change.model = raw.model === null ? null : trimmed(raw.model);
   if ("effort" in raw) change.effort = raw.effort === null ? null : trimmed(raw.effort);
   if ("speed" in raw) {
@@ -346,11 +351,15 @@ async function applyHere(
   const before = describeRow(hub, row);
   if (change !== null) {
     let next = change;
-    if (next.runtime === undefined && typeof next.model === "string" && next.model !== "") {
+    if (typeof next.profile === "string") {
+      const profile = profileNamed(hub.profilesIn(row.ws ?? null), next.profile);
+      next = { ...next, profile: profile.id, ...(next.runtime === undefined && profile.runtimes.length === 1 ? { runtime: profile.runtimes[0]! } : {}) };
+    }
+    if (row.runtime !== "acp" && next.runtime === undefined && typeof next.model === "string" && next.model !== "") {
       const available = hub.profilesIn(row.ws ?? null);
       const fitsCurrent = available.some((p) => p.runtimes.includes(row.runtime as RuntimeKind) && runs(p, next.model!));
       if (!fitsCurrent) {
-        const matching = [...new Set(available.filter((p) => runs(p, next.model!)).flatMap((p) => p.runtimes))];
+        const matching = [...new Set(available.filter((p) => runs(p, next.model!)).flatMap((p) => p.runtimes.filter((r) => r !== "acp")))];
         if (matching.length === 1) next = { ...next, runtime: matching[0]! };
         else if (matching.length > 1) throw new Error(`model ${next.model} runs on multiple runtimes (${matching.join(", ")}): pass runtime`);
       }
@@ -507,6 +516,21 @@ export async function configureForPeer(hub: Hub, request: Json, ws: string | nul
       }
     }
     return { text: JSON.stringify({ updated: true }) };
+  }
+  if (request?.parentUnbind && typeof request.parentUnbind === "object") {
+    if (peer === "") {
+      throw new Error("caller station is required for cross-station parentUnbind");
+    }
+    const parent = typeof request.parentUnbind.parent === "string" ? request.parentUnbind.parent.trim() : "";
+    const child = typeof request.parentUnbind.child === "string" ? request.parentUnbind.child.trim() : "";
+    if (parent === "" || child === "") {
+      throw new Error("parent and child are required");
+    }
+    if (ws !== null && !hub.inWorkspace(child, ws)) {
+      throw new Error("that chat is in another workspace: only this workspace's chats can be configured");
+    }
+    const updated = hub.store.unbindOpenedFromParent(child, parent, peer);
+    return { text: JSON.stringify({ updated }) };
   }
   const chat = typeof request?.chat === "string" ? request.chat.trim() : "";
   if (chat === "") throw new Error("chat is required");

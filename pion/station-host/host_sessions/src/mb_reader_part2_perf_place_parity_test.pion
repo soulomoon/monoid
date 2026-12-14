@@ -2,6 +2,7 @@ import "base_codec"
 import "builders_core"
 import "builders_legacy"
 import "builders_replica"
+import "builders_requested"
 import "host_native"
 import "host_runtime"
 import "nodepath"
@@ -182,9 +183,9 @@ test "mb-reader-shared-rows-perf: D68 edge cases, Unicode White_Space/BOM, >64 s
     _ => panic("expected 503 said pending on >64 burst")
   }
   let healed = answer_read_at_with_cancel(
-    db, dir, Map::new(), "en", "chats",
+    ReadConn::of(db), dir, Map::new(), "en", "chats",
     [("viewer", viewer), ("archived", base_codec::json_bool(false))],
-    now, host_runtime::CancelToken::new(), bring_cancel=Some(host_runtime::CancelToken::new()),
+    now, host_runtime::CancelToken::new(), bring=Some(BringBudget::whole()),
   )
   debug_assert(healed.status == 200 && healed.body.contains("burst 65"), "member_reads auto-retry self-heals >64 burst to 200: status=" + healed.status.to_string())
   let known = match db.first("SELECT said_other_known FROM thread_state WHERE thread=3", []) {
@@ -193,10 +194,20 @@ test "mb-reader-shared-rows-perf: D68 edge cases, Unicode White_Space/BOM, >64 s
   }
   debug_assert(known == 1, "thread_state.said_other_known became 1 after member_reads auto-heal")
 
-  // EXPLAIN QUERY PLAN: LATEST_LETTER_TASK_AT_SQL + all 5 shared_sql constants on BOTH standard & legacy-edits stores
-  let letter_plan = mb_v_join_plan(mb_v_plan_rows(db, "SELECT " + readops_core::LATEST_LETTER_TASK_AT_SQL + " FROM threads t WHERE id = 1", []))
-  debug_assert(letter_plan.contains("sqlite_autoindex_letter_deliveries_1") && letter_plan.contains("sqlite_autoindex_letters_1") && !letter_plan.contains("TEMP B-TREE"), "latest_letter_task_at_sql seeks by PK: " + letter_plan)
+  // Both the inclusive first page and each exclusive continuation seek by thread and n.
+  let check_seek = fn(legacy : Bool) -> Unit {
+    let args = [base_codec::json_int(1), base_codec::json_int(10), base_codec::json_int(builders_requested::SAID_BATCH)]
+    let index = if legacy { "sqlite_autoindex_entries_1" } else { "entries_said" }
+    for started in [false, true] {
+      let sql = builders_requested::sidebar_page_sql(legacy, started)
+      let plan = mb_v_join_plan(mb_v_plan_rows(db, sql, args))
+      let indexed = plan.contains("SEARCH entries USING INDEX " + index + " (thread=? AND n<?)")
+      debug_assert(indexed && !plan.contains("SCAN entries") && !plan.contains("TEMP B-TREE"), "sidebar seeks by thread and n: " + plan)
+    }
+  }
+  check_seek(false)
   let d68_queries : Array[(String, String, Array[base_codec::Json])] = [
+    ("listed_last_said_at_sql", readops_core::LISTED_LAST_SAID_AT_SQL, [base_codec::json_int(1), base_codec::json_int(2)]),
     ("listed_last_said_all_sql", readops_core::LISTED_LAST_SAID_ALL_SQL, []),
     ("listed_last_said_of_sql", readops_core::LISTED_LAST_SAID_OF_SQL, [base_codec::json_str("[1,2]")]),
     ("listed_first_text_all_sql", readops_core::LISTED_FIRST_TEXT_ALL_SQL, []),
@@ -231,6 +242,8 @@ test "mb-reader-shared-rows-perf: D68 edge cases, Unicode White_Space/BOM, >64 s
   mb2_exec(db, "UPDATE legacy_edit_meta SET scanned=0 WHERE id=1;")
   let leg_unprep = mb_c_read_ok(db, dir, "chats", base_codec::json_obj([("viewer", viewer), ("archived", base_codec::json_bool(false))]), "en")
   debug_assert(leg_unprep.contains("wait-job"), "legacy-edits scanned=0 fallback read ok")
+  mb2_exec(db, "DROP INDEX entries_said")
+  check_seek(true)
   db.close()
 
   // Medium-scale regression: 500 archived + 100 live chats in Db::tx
@@ -489,6 +502,148 @@ test "mb-reader-session-place full: git worktrees, bare/stale origin/main repos,
   // must NOT have been tree-listed on this lookup.
   debug_assert(reader2.state.place_cache.tree_listed.get(dev_repo) is Some(_), "winning newest repo was tree-listed")
   debug_assert(reader2.state.place_cache.tree_listed.get(stale_repo) is None, "older repo tree-list skipped by descending-at early exit")
+
+  // Phase 4 (D160): worktree `.git` file fingerprinting, >5m fingerprint-validated git_refs reuse,
+  // and >15s signature-validated touched_repos reuse without re-scanning transcripts.
+  let wt_shared = data + "/repos/wt-linked-shared"
+  mb_p2_git(client, ["-C", stale_repo, "worktree", "add", "-q", "--detach", wt_shared, "origin/main"])
+  let _ = builders_replica::c_utimes(dev_repo + "/.git/FETCH_HEAD", 1000.0)
+  mb_p2_put(wt_shared + "/src/wt_unique.ts", "export const wt = 1;\n")
+  let reader3 = reader_data::Reader::new(client, data, "/")
+  let ask_r3 = fn(key : String, path : String, now_ms : Double) -> String {
+    let req = base_codec::json_obj([
+      ("op", base_codec::json_str("sessionPlace")),
+      ("args", base_codec::json_obj([
+        ("key", base_codec::json_str(key)),
+        ("path", base_codec::json_str(path)),
+        ("now", base_codec::json_num(now_ms)),
+        ("lang", base_codec::json_str("en")),
+      ])),
+      ("lang", base_codec::json_str("en")),
+    ])
+    match reader3.answer_in_result(db, "sessionPlace", req, readops_core::ReadSignals::new()) {
+      Ok(reader_data::ReadResult::JsonVal(j)) => sql_db::stringify_json(j)
+      Ok(reader_data::ReadResult::PreSerialized(s)) => s
+      Err(e) => panic("reader3 sessionPlace(" + key + "," + path + ") err: " + readops_core::read_error_message(e))
+    }
+  }
+  let r_wt = ask_r3("empty", "wt_unique.ts", 1000000.0)
+  debug_assert(r_wt.contains("wt-linked-shared") && r_wt.contains("wt_unique.ts"), "linked worktree resolves: " + r_wt)
+  match reader3.state.place_cache.listed.get(wt_shared) {
+    Some((_, fp, _, deg)) => debug_assert(fp != "" && !deg, "linked worktree `.git` file must produce a non-empty non-degraded index fingerprint")
+    None => panic("expected wt_shared in place_cache.listed")
+  }
+  match reader3.state.place_cache.git_refs.get("0:" + wt_shared) {
+    Some((_, fp, _, deg)) => debug_assert(fp != "" && !deg, "linked worktree `.git` file must populate git_refs cache with fingerprint")
+    None => panic("expected wt_shared in place_cache.git_refs")
+  }
+  // Shared repo (`latest=true`) degraded listing must NOT stay cached past the 60s cooldown inside the 5m TTL:
+  // once cooldown expires (+70s) with unchanged index fingerprint, the next lookup re-enumerates `--others` and sees untracked files.
+  let wt_fp = match reader3.state.place_cache.listed.get(wt_shared) {
+    Some((_, fp, _, _)) => fp
+    None => panic("expected wt_shared fp")
+  }
+  reader3.state.place_cache.listed_degraded.set(wt_shared, 1000000.0)
+  reader3.state.place_cache.listed.set(wt_shared, (1000000.0, wt_fp, ["src/shared_doc.ts"], true))
+  mb_p2_put(wt_shared + "/src/wt_after_deg.ts", "export const recovered = true;\n")
+  let r_wt_rec = ask_r3("empty", "wt_after_deg.ts", 1070000.0)
+  debug_assert(r_wt_rec.contains("wt-linked-shared") && r_wt_rec.contains("wt_after_deg.ts"), "shared repo re-enumerates --others after 60s degraded cooldown expires: " + r_wt_rec)
+  match reader3.state.place_cache.listed.get(wt_shared) {
+    Some((_, _, _, deg)) => debug_assert(!deg, "recovered shared repo listing cleared was_degraded flag")
+    None => panic("expected recovered wt_shared listing")
+  }
+  // Fingerprint-validated git_refs cache must remain warm past 5 minutes (at +10m) when refs did not change.
+  let _ = ask_r3("empty", "stale/src/added_in_v3.ts", 1000000.0)
+  let stale_t0 = match reader3.state.place_cache.git_refs.get("0:" + stale_repo) {
+    Some((ts, fp, Some(_), false)) => {
+      debug_assert(fp != "", "stale_repo ref fingerprint non-empty")
+      ts
+    }
+    _ => panic("expected stale_repo git_refs entry at t0")
+  }
+  let _ = ask_r3("empty", "stale/src/added_in_v3.ts", 1600000.0)
+  match reader3.state.place_cache.git_refs.get("0:" + stale_repo) {
+    Some((ts, _, Some(_), false)) => debug_assert(ts == stale_t0, "fingerprint-validated git_refs must not re-run git at +10m when unchanged")
+    _ => panic("expected stale_repo git_refs entry at +10m")
+  }
+  // Signature-validated touched_repos candidate cache must skip transcript re-scan past 15s (up to 5m)
+  // when inputs are unchanged, while still re-validating live `.git`/boundary eligibility every 15s in BOTH directions:
+  // discovering newly git-init'd dirs AND revoking access (403) once an external directory stops being a git repo.
+  let _ = ask_r3("ext-s", "src/loader.cpp", 1000000.0)
+  let ext_cand_t0 = match reader3.state.place_cache.session_repos.get("ext-s") {
+    Some((repos_at, cand_at, sig, repos, cands)) => {
+      let tagged : Array[String] = []
+      for c in cands { tagged.push(c) }
+      tagged.push(away + "/sentinel-cand-no-rescan")
+      reader3.state.place_cache.session_repos.set("ext-s", (repos_at, cand_at, sig, repos, tagged))
+      cand_at
+    }
+    None => panic("expected ext-s in session_repos")
+  }
+  let _ = ask_r3("ext-s", "src/loader.cpp", 1060000.0)
+  match reader3.state.place_cache.session_repos.get("ext-s") {
+    Some((repos_at, cand_at, _, _, cands)) => {
+      debug_assert(repos_at == 1060000.0, "touched_repos eligibility refreshes at +60s")
+      debug_assert(cand_at == ext_cand_t0 && cands.contains(away + "/sentinel-cand-no-rescan"), "unchanged sig must reuse extracted candidates at +60s without re-reading transcript")
+    }
+    None => panic("expected ext-s in session_repos at +60s")
+  }
+  // Direction 1: initialize `non_git` (already referenced in ext-s's transcript) as a git repo without touching the transcript:
+  // past 15s (+80s), re-validation immediately resolves `private.txt` while still reusing cached candidates.
+  mb_p2_git(client, ["init", "-q", "-b", "main", non_git])
+  let r_late_init = ask_r3("ext-s", "private.txt", 1080000.0)
+  debug_assert(r_late_init.contains("plain-non-git") && r_late_init.contains("private.txt"), "re-validation past 15s discovers newly git-init'd external repo despite unchanged transcript sig: " + r_late_init)
+  match reader3.state.place_cache.session_repos.get("ext-s") {
+    Some((_, cand_at, _, _, cands)) => debug_assert(cand_at == ext_cand_t0 && cands.contains(away + "/sentinel-cand-no-rescan"), "late git-init discovery still reused cached candidates")
+    None => panic("expected ext-s in session_repos at +80s")
+  }
+  // Direction 2: remove `non_git/.git` so it is no longer a git repo; past 15s (+100s, still well inside 5m candidate TTL),
+  // absolute path lookup MUST be rejected with 403 (`station.files.outside`) instead of trusting stale cached roots.
+  let _ = (station_jobs::sys_fs().remove_dir_all)(non_git + "/.git")
+  let req_revoked = base_codec::json_obj([
+    ("op", base_codec::json_str("sessionPlace")),
+    ("args", base_codec::json_obj([
+      ("key", base_codec::json_str("ext-s")),
+      ("path", base_codec::json_str(non_git + "/private.txt")),
+      ("now", base_codec::json_num(1100000.0)),
+      ("lang", base_codec::json_str("en")),
+    ])),
+    ("lang", base_codec::json_str("en")),
+  ])
+  match reader3.answer_in_result(db, "sessionPlace", req_revoked, readops_core::ReadSignals::new()) {
+    Err(readops_core::ReadError::RefusedCoded(403, _, _)) => ()
+    Err(other) => panic("expected 403 outside for invalidated external repo, got err: " + readops_core::read_error_message(other))
+    Ok(_) => panic("invalidated external repo must return 403 past 15s, not remain allowed for 5m")
+  }
+  match reader3.state.place_cache.session_repos.get("ext-s") {
+    Some((_, cand_at, _, _, cands)) => debug_assert(cand_at == ext_cand_t0 && cands.contains(away + "/sentinel-cand-no-rescan"), "revocation check still reused cached candidates without re-reading transcript")
+    None => panic("expected ext-s in session_repos at +100s")
+  }
+  // When upstream advances to v4 and main repo fetches, the linked worktree sharing `commondir` invalidates immediately.
+  mb_p2_put(work + "/src/added_in_v4.ts", "export const v = 4;\n")
+  mb_p2_git(client, ["-C", work, "add", "-A"])
+  mb_p2_git(client, ["-C", work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "v4"])
+  mb_p2_git(client, ["-C", work, "push", "-q", "origin", "HEAD:main"])
+  mb_p2_git(client, ["-C", stale_repo, "fetch", "-q", "origin"])
+  let r_wt_v4 = ask_r3("empty", "wt-linked-shared/src/added_in_v4.ts", 1600000.0)
+  debug_assert(r_wt_v4.contains("wt-linked-shared") && r_wt_v4.contains("\"git\":{") && r_wt_v4.contains("added_in_v4.ts"), "linked worktree invalidates via commondir on main repo fetch: " + r_wt_v4)
+  // When a local repo is in degraded (`--others` timeout) cooldown, tracked files still resolve via `--cached`
+  // and a miss suppresses `allow_miss_refresh` instead of re-triggering `--others`.
+  reader3.state.place_cache.listed_degraded.set(w + "/cue", 1000000.0)
+  let r_deg_hit = ask_r3("plain", "ifc/a.ex", 1010000.0)
+  debug_assert(r_deg_hit.contains("lib/ifc/a.ex"), "degraded repo still resolves tracked files via --cached: " + r_deg_hit)
+  let req_deg_miss = base_codec::json_obj([
+    ("op", base_codec::json_str("sessionPlace")),
+    ("args", base_codec::json_obj([
+      ("key", base_codec::json_str("plain")),
+      ("path", base_codec::json_str("definitely_missing_xyz.ts")),
+      ("now", base_codec::json_num(1020000.0)),
+      ("lang", base_codec::json_str("en")),
+    ])),
+    ("lang", base_codec::json_str("en")),
+  ])
+  let _ = reader3.answer_in_result(db, "sessionPlace", req_deg_miss, readops_core::ReadSignals::new())
+  debug_assert(reader3.state.place_cache.listed_degraded.get(w + "/cue") == Some(1000000.0), "degraded cooldown stays armed across misses within 60s")
 
   db.close()
   host_native::release_shell()

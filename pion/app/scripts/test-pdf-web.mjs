@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // End-to-end verification of still.fail Web PDF preview pipeline:
-//   createPdfProvider -> pdf_worker.mjs (Node Worker adapter) -> real compiled Hayro pdf-worker.wasm
+//   createPdfProvider -> pdf_worker.mjs (Node Worker adapter) -> real compiled Folio pdf-worker.wasm
 // Verifies:
 //   1. Zero wasm fetches at boot (lazy load only on first open).
 //   2. Multi-page PDF with vector graphics, text, and /Rotate 90 + CropBox opens with exact page sizes.
@@ -18,7 +18,7 @@ import { createPdfProvider } from "../web/pdf_provider.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = join(here, "../../..");
-const wasmPath = process.env.PDF_WASM_PATH || join(repoRoot, "out/pdf-wasm/pdf-worker.wasm");
+const wasmPath = process.env.PDF_WASM_PATH || join(repoRoot, "web/public/mbui/pdf-worker.wasm");
 const workerSource = readFileSync(join(here, "../web/pdf_worker.mjs"), "utf8");
 const wasmBytes = readFileSync(wasmPath);
 
@@ -143,7 +143,7 @@ function installMockBrowser({ failFirstFetch = false } = {}) {
   };
 }
 
-test("pdf_provider + pdf_worker + real Hayro pdf-worker.wasm end-to-end", async () => {
+test("pdf_provider + pdf_worker + real Folio pdf-worker.wasm end-to-end", async () => {
   const env = installMockBrowser();
   const provider = createPdfProvider({
     workerUrl: "https://app.still.fail/mbui/pdf_worker.mjs?b=1",

@@ -1,0 +1,326 @@
+// Real-SQLite regression tests for `StationEvents` mirror writes coalesced in `in_soon_tx`
+// and `held_marks` N+1 elimination across `apply_shared_delta_in_burst`, `apply_retold_shared_rows`,
+// and `chat-shared` SSE bursts.
+
+import "base_codec"
+import "effect"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+fn ses_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("station_events_soon: " + msg)
+  }
+}
+
+fn ses_count_shared_mark_selects(sh : sqlite_shell::SqliteShell, from : Int) -> Int {
+  let mut n = 0
+  for i in from..<sh.ran.length() {
+    let s = sh.ran[i]
+    if s.contains("SELECT") && s.contains("FROM shared_mark") {
+      n += 1
+    }
+  }
+  n
+}
+
+fn ses_shared_row(i : Int, rev : Int = 1) -> base_codec::Json {
+  let tid = 300 + i
+  let cid = "sh-" + i.to_string()
+  base_codec::json_obj([
+    ("id", base_codec::json_str(cid)),
+    ("thread", base_codec::json_int(tid)),
+    ("title", base_codec::json_str("Shared " + i.to_string() + " r" + rev.to_string())),
+    ("lastActiveAt", base_codec::json_int(10000 + i + rev * 1000)),
+    ("digest", base_codec::json_str("dig-" + i.to_string() + "-" + rev.to_string())),
+    ("said", base_codec::json_obj([
+      ("last", base_codec::json_int(5 + rev)),
+      ("at", base_codec::json_int(10000 + i + rev * 1000)),
+      ("by", base_codec::json_str("lin@example.com")),
+    ])),
+    ("named", base_codec::json_obj([])),
+  ])
+}
+
+fn ses_marks_payload(extra_pin : Option[(String, Int)] = None) -> base_codec::Json {
+  let pins : Array[(String, base_codec::Json)] = [
+    ("sh-0", base_codec::json_int(5001)),
+    ("sh-1", base_codec::json_int(5002)),
+  ]
+  match extra_pin {
+    Some((sess, at)) => pins.push((sess, base_codec::json_int(at)))
+    None => ()
+  }
+  base_codec::json_obj([
+    ("selves", base_codec::json_arr([])),
+    ("pins", base_codec::json_obj(pins)),
+    ("reads", base_codec::json_obj([("300", base_codec::json_int(4)), ("301", base_codec::json_int(3))])),
+    ("hidden", base_codec::json_arr([])),
+    ("muted", base_codec::json_arr([])),
+  ])
+}
+
+test "real SQLite: SSE + overview + snapshot + thread_list coalesce into 1 COMMIT within 2000ms, and local_outbox flushes immediately" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "ses-coalesce")
+  let ev = core.events
+  ev.set_viewer_email("lin@example.com")
+  let _ = core.db.flush_soon()
+
+  let start = sh.ran.length()
+  // 1) SSE burst (overview + thread + session)
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("e.1"), name: "overview", data: "{\"name\":\"Station A\",\"online\":true}" },
+    wire::Event::{ id: Some("e.2"), name: "thread", data: "{\"id\":42,\"entries\":[{\"n\":1,\"thread\":42,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"hi\",\"at\":1000}]}" },
+    wire::Event::{ id: Some("e.3"), name: "session", data: "{\"key\":\"s-1\",\"process\":\"running\",\"turns\":1,\"pending\":0,\"lastActiveAt\":1000}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  // 2) overview read
+  ev.finish_overview_read([("name", base_codec::json_str("Station A2")), ("online", base_codec::json_bool(true))])
+  // 3) snapshot
+  match ev.apply_snapshot(base_codec::json_arr([
+    base_codec::json_obj([("id", base_codec::json_str("c-snap")), ("title", base_codec::json_str("Snap")), ("lastActiveAt", base_codec::json_int(2000))]),
+  ])) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  // 4) thread list
+  ses_must(ev.put_threads_listed([
+    base_codec::json_obj([("id", base_codec::json_int(42)), ("last", base_codec::json_int(1)), ("read", base_codec::json_int(1)), ("unread", base_codec::json_int(0))]),
+  ]), "put_threads_listed ok")
+
+  ses_must(sbs_count(sh, start, "COMMIT") == 0, "all 4 bursts within 2000ms must emit 0 immediate COMMITs, got " + sbs_count(sh, start, "COMMIT").to_string())
+
+  // Advance 2000ms -> timer fires -> drain_station_observations commits everything in 1 COMMIT.
+  heard_elapsed(core, 2000)
+  ses_must(sbs_count(sh, start, "COMMIT") == 1, "2000ms flush must emit exactly 1 COMMIT, got " + sbs_count(sh, start, "COMMIT").to_string())
+
+  // Verify durability on a second connection.
+  let other = prb_open(sh, "ses-coalesce")
+  ses_must(prb_count(other, "SELECT count(*) FROM chat WHERE station = 'ws/a' AND id = 'c-snap'") == 1, "snapshot chat durable")
+  ses_must(prb_count(other, "SELECT count(*) FROM entry WHERE station = 'ws/a' AND thread = 42 AND n = 1") == 1, "SSE entry durable")
+  ses_must(prb_count(other, "SELECT count(*) FROM thread WHERE station = 'ws/a' AND id = 42 AND listed = 1") == 1, "thread list durable")
+  other.close()
+
+  // Now test persistence boundary: when an SSE entry reconciles a local_outbox item,
+  // `on_entry_client_key` stages it and `mirror_in_tx` flushes immediately!
+  match core.local_outbox.send_message(rt, 42, "ck-local-1", "lin@example.com", "outgoing", 3000L) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let start2 = sh.ran.length()
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("e.4"), name: "thread", data: "{\"id\":42,\"entries\":[{\"n\":2,\"thread\":42,\"kind\":\"message\",\"authorKind\":\"person\",\"author\":\"lin@example.com\",\"text\":\"outgoing\",\"clientKey\":\"ck-local-1\",\"at\":3001}]}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  ses_must(sbs_count(sh, start2, "COMMIT") == 1, "local_outbox reconciliation must flush immediately with 1 COMMIT, got " + sbs_count(sh, start2, "COMMIT").to_string())
+  sh.dispose()
+}
+
+test "real SQLite: can_commit_sql executes a real immediate COMMIT outside in_soon_tx" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "ses-probe")
+  let ev = core.events
+  let _ = core.db.flush_soon()
+
+  let start = sh.ran.length()
+  ses_must(ev.can_commit_sql(), "can_commit_sql succeeds on writable db")
+  ses_must(sbs_count(sh, start, "COMMIT") == 1, "can_commit_sql must perform an immediate real COMMIT, got " + sbs_count(sh, start, "COMMIT").to_string())
+
+  sh.fail_commits = 1
+  ses_must(!ev.can_commit_sql(), "can_commit_sql must detect immediate COMMIT failure")
+  sh.dispose()
+}
+
+test "real SQLite: deferred COMMIT failure rolls back, bumps soon_rollback_count, resets replay state and table_generation" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "ses-rollback")
+  let ev = core.events
+  let _ = core.db.flush_soon()
+
+  // Seed one committed baseline SSE event.
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("ab.1"), name: "thread", data: "{\"id\":7,\"entries\":[{\"n\":1,\"thread\":7,\"kind\":\"message\",\"text\":\"first\"}]}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  heard_elapsed(core, 2000)
+  ses_must(store::history_entry_numbers(core.db, OR_ST, 7) == [1], "first entry committed")
+
+  let replayed = [0]
+  ev.woke.on_sql_replay = Some(fn() -> Unit { replayed[0] += 1 })
+  let losses0 = core.db.soon_rollback_count()
+
+  // Write a second SSE burst (deferred), then fail the 2000ms COMMIT.
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("ab.2"), name: "thread", data: "{\"id\":7,\"entries\":[{\"n\":2,\"thread\":7,\"kind\":\"message\",\"text\":\"second\"}]}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let gen_before_fail = core.db.table_generation("entry")
+  sh.fail_commits = 1
+  heard_elapsed(core, 2000)
+
+  ses_must(core.db.soon_rollback_count() == losses0 + 1L, "deferred COMMIT failure must bump soon_rollback_count")
+  ses_must(core.db.table_generation("entry") > gen_before_fail, "rollback must advance table_generation")
+  ses_must(store::history_entry_numbers(core.db, OR_ST, 7) == [1], "rolled back entry 2 must not be visible")
+  ses_must(replayed[0] == 1, "replay_reset_from_sqlite must fire immediately on deferred COMMIT failure")
+  ses_must(ev.last_event_id == Some("ab.1") && ev.cursor.since() == Some("ab.1"), "stream cursor restored immediately on deferred COMMIT failure")
+
+  // Next mirror_in_tx commits cleanly without firing a duplicate replay.
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("ab.2"), name: "thread", data: "{\"id\":7,\"entries\":[{\"n\":2,\"thread\":7,\"kind\":\"message\",\"text\":\"second-retry\"}]}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  ses_must(replayed[0] == 1, "no duplicate replay_reset_from_sqlite on next mirror_in_tx")
+  heard_elapsed(core, 2000)
+  ses_must(store::history_entry_numbers(core.db, OR_ST, 7) == [1, 2], "replayed entry 2 committed cleanly")
+  sh.dispose()
+}
+
+test "real SQLite: apply_shared_delta_in_burst (81 rows) and multi-event chat-shared SSE query shared_mark <= 1 time and invalidate on mark mutation" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "ses-held-marks")
+  let ev = core.events
+  ev.set_viewer_email("lin@example.com")
+  match ev.apply_marks_to_db(ses_marks_payload(), true, shared_fence="f1") {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let _ = core.db.flush_soon()
+
+  // 1) apply_shared_changed_delta with 81 shared chats: <= 1 SELECT FROM shared_mark!
+  let rows81 : Array[base_codec::Json] = []
+  for i in 0..<81 {
+    rows81.push(ses_shared_row(i, rev=1))
+  }
+  let start_delta = sh.ran.length()
+  match ev.apply_shared_changed_delta(rows81, [], shared_fence=Some("f1")) {
+    sql::SqlResult::Ok(n) => ses_must(n == 81, "expected 81 delta rows applied, got " + n.to_string())
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let delta_selects = ses_count_shared_mark_selects(sh, start_delta)
+  ses_must(delta_selects <= 1, "81-row apply_shared_changed_delta must query shared_mark <= 1 time, got " + delta_selects.to_string())
+  ses_must(sbs_count(sh, start_delta, "COMMIT") == 0, "apply_shared_changed_delta must stay in soon tx")
+
+  // 2) Multi-event chat-shared SSE burst (10 rows): <= 1 SELECT FROM shared_mark!
+  let sse_batch : Array[wire::Event] = []
+  for i in 0..<10 {
+    sse_batch.push(wire::Event::{ id: Some("sh.ev." + i.to_string()), name: "chat-shared", data: base_codec::json_stringify(ses_shared_row(i, rev=2)) })
+  }
+  let start_sse = sh.ran.length()
+  match ev.apply_sse_batch(sse_batch) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let sse_selects = ses_count_shared_mark_selects(sh, start_sse)
+  ses_must(sse_selects <= 1, "10-row chat-shared SSE burst must query shared_mark <= 1 time, got " + sse_selects.to_string())
+
+  // 3) Same SSE burst mutates shared_mark (pin on sh-2) between two chat-shared events -> cache MUST invalidate and see the new pin!
+  let mut_batch : Array[wire::Event] = [
+    wire::Event::{ id: Some("m.1"), name: "chat-shared", data: base_codec::json_stringify(ses_shared_row(2, rev=3)) },
+    wire::Event::{ id: Some("m.2"), name: "pin", data: "{\"session\":\"sh-2\",\"pinned\":true,\"at\":9999}" },
+    wire::Event::{ id: Some("m.3"), name: "chat-shared", data: base_codec::json_stringify(ses_shared_row(2, rev=4)) },
+  ]
+  let start_mut = sh.ran.length()
+  match ev.apply_sse_batch(mut_batch) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let mut_selects = ses_count_shared_mark_selects(sh, start_mut)
+  ses_must(mut_selects == 2, "mid-burst shared_mark mutation must invalidate cache and reload once (expected 2, got " + mut_selects.to_string() + ")")
+  // Verify sh-2 row in SQLite reflects the new pin!
+  match core.db.all("SELECT pinned_at FROM chat WHERE station = 'ws/a' AND id = 'sh-2'") {
+    sql::SqlResult::Ok(rs) if rs.length() == 1 => ses_must(sql::col_int64(rs[0], 0) == 9999L, "sh-2 must reflect mid-burst pin 9999")
+    _ => panic("sh-2 chat row missing")
+  }
+  let _ = core.db.flush_soon()
+  sh.dispose()
+}
+
+test "real SQLite: ClientCore::stop flushes pending StationEvents mirror writes immediately" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "ses-stop-flush")
+  let ev = core.events
+  let _ = core.db.flush_soon()
+
+  let start = sh.ran.length()
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("st.1"), name: "thread", data: "{\"id\":55,\"entries\":[{\"n\":1,\"thread\":55,\"kind\":\"message\",\"text\":\"before stop\"}]}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  ses_must(sbs_count(sh, start, "COMMIT") == 0, "mirror write buffered before stop")
+
+  core.stop()
+  ses_must(sbs_count(sh, start, "COMMIT") == 1, "core.stop() must flush pending mirror write")
+
+  let other = prb_open(sh, "ses-stop-flush")
+  ses_must(prb_count(other, "SELECT count(*) FROM entry WHERE station = 'ws/a' AND thread = 55 AND n = 1") == 1, "mirror write visible on second connection immediately after core.stop()")
+  other.close()
+  sh.dispose()
+}
+
+test "real SQLite: should_flush_soon failure resets prior buffered burst state and pending_commit" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = or_core(rt, sh, "ses-flush-fail")
+  let ev = core.events
+  let _ = core.db.flush_soon()
+
+  // Seed committed baseline cursor sf.1.
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("cd.1"), name: "thread", data: "{\"id\":88,\"entries\":[{\"n\":1,\"thread\":88,\"kind\":\"message\",\"text\":\"base\"}]}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let _ = core.db.flush_soon()
+
+  // Stage a local_outbox item so Burst #2 triggers should_flush_soon() == true.
+  match core.local_outbox.send_message(rt, 88, "ck-sf-2", "lin@example.com", "out", 2000L) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  let _ = core.db.flush_soon()
+
+  let replayed = [0]
+  ev.woke.on_sql_replay = Some(fn() -> Unit { replayed[0] += 1 })
+
+  // Burst #1: buffered in soon tx.
+  match ev.apply_sse_batch([
+    wire::Event::{ id: Some("cd.2"), name: "thread", data: "{\"id\":88,\"entries\":[{\"n\":2,\"thread\":88,\"kind\":\"message\",\"text\":\"buffered\"}]}" },
+  ]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+  ses_must(ev.mirror.pending_commit, "Burst #1 buffered with pending_commit=true")
+
+  // Burst #2: reconciles ck-sf-2 -> should_flush_soon() triggers flush_soon() which fails!
+  sh.fail_commits = 1
+  let res2 = ev.apply_sse_batch([
+    wire::Event::{ id: Some("cd.3"), name: "thread", data: "{\"id\":88,\"entries\":[{\"n\":3,\"thread\":88,\"kind\":\"message\",\"text\":\"out\",\"clientKey\":\"ck-sf-2\"}]}" },
+  ])
+  ses_must(res2 is sql::SqlResult::Err(_), "Burst #2 flush_soon failure returns Err")
+  ses_must(!ev.mirror.pending_commit, "pending_commit cleared on should_flush_soon failure")
+  ses_must(replayed[0] == 1, "mirror_sync_soon_losses reset prior buffered burst immediately")
+  ses_must(ev.last_event_id == Some("cd.1") && ev.cursor.since() == Some("cd.1"), "cursor rolled back to committed sf.1")
+  ses_must(store::history_entry_numbers(core.db, OR_ST, 88) == [1], "both Burst #1 and Burst #2 rolled back")
+  sh.dispose()
+}

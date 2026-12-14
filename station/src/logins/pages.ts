@@ -5,6 +5,8 @@
 // back to the command on this machine, with nothing to relay or paste. The tab is the login's, by a key of its own
 // (`machine:<id>`, `profile:<id>`): kept while the login goes on (a person who went back finds it again), closed as it
 // ends; a person closing it themselves is heard, and the login told again.
+import type { PoolBrowserEnd } from "../browser/pool-browser-wire.ts";
+import type { PoolBrowser } from "../browser/pool-browser.ts";
 import type { OpenTabOptions } from "../browser/browser.ts";
 export type { OpenTabOptions };
 import { log } from "../ops/log.ts";
@@ -14,9 +16,12 @@ export type PagesBrowser = {
   available(): boolean;
   openTab(url: string, options?: OpenTabOptions): Promise<string>;
   hasTab(targetId: string): boolean;
-  closeTab(targetId: string): Promise<void>;
+  closeTab(targetId: string, reason?: PoolBrowserEnd): Promise<void>;
+  poolBrowser?(targetId: string): PoolBrowser | null;
   /// Where a tab is now (its address changing is told as the screens' change).
   tabUrl?(targetId: string): string | null;
+  /// The last page of this machine a tab asked for (a sign-in's callback), answered or not.
+  askedUrl?(targetId: string): string | null;
 };
 
 /// The screen a tab of the station's browser is (browser/tabs.ts).
@@ -71,6 +76,17 @@ export class LoginPages {
     return id !== undefined && this.#browser.hasTab(id) ? (this.#browser.tabUrl?.(id) ?? null) : null;
   }
 
+  /// The last page of this machine the tab open for `key` asked for, if it asked for one.
+  askedOf(key: string): string | null {
+    const id = this.#tabs.get(key);
+    return id !== undefined ? (this.#browser.askedUrl?.(id) ?? null) : null;
+  }
+
+  poolBrowser(key: string): PoolBrowser | null {
+    const id = this.#tabs.get(key);
+    return id === undefined ? null : this.#browser.poolBrowser?.(id) ?? null;
+  }
+
   /// The screen of the tab open for `key`, if one is.
   screenOf(key: string): string | null {
     const id = this.#tabs.get(key);
@@ -83,6 +99,7 @@ export class LoginPages {
     const ws = options?.workspace ?? null;
     const had = this.#tabs.get(key);
     if (had !== undefined && this.#browser.hasTab(had)) {
+      if ((this.#browser.poolBrowser?.(had) != null) !== (options?.pool === true)) throw new Error("the sign-in browser is closing");
       if (this.#workspaces.has(key) && this.#workspaces.get(key) !== ws) {
         throw new Error("this login page is already open in another workspace");
       }
@@ -110,13 +127,13 @@ export class LoginPages {
   }
 
   /// The login ended: its tab closed.
-  close(key: string): void {
+  close(key: string, reason?: PoolBrowserEnd): void {
     const id = this.#tabs.get(key);
     if (id === undefined) return;
     this.#tabs.delete(key);
     this.#workspaces.delete(key);
     this.#urls.delete(key);
-    void this.#browser.closeTab(id);
+    void this.#browser.closeTab(id, reason);
     this.#tell(key);
   }
 

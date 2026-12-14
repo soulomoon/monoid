@@ -1,0 +1,160 @@
+// What a station's stream asks SQLite again, on real SQLite (`sqlite_shell`): a heard position written keeps the
+// account's other workspace preferences cached (a lost deferred commit drops them), an overview patch reads its part
+// revisions only once something may have moved them, and mirror writes within `MIRROR_FLUSH_MS` share one COMMIT.
+
+import "base_codec"
+import "effect"
+import "shell"
+import "sql"
+import "sqlite_shell"
+import "store"
+import "wire"
+
+fn sqc_must(cond : Bool, msg : String) -> Unit {
+  if !cond {
+    panic("station events sql cache: " + msg)
+  }
+}
+
+fn sqc_ok[T](r : sql::SqlResult[T], what : String) -> Unit {
+  match r {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic("station events sql cache: " + what + ": " + e.message)
+  }
+}
+
+fn sqc_count(sh : sqlite_shell::SqliteShell, from : Int, f : (String) -> Bool) -> Int {
+  let mut n = 0
+  for i in from..<sh.ran.length() {
+    if f(sh.ran[i]) { n += 1 }
+  }
+  n
+}
+
+fn sqc_pref_read(s : String) -> Bool {
+  s.starts_with("SELECT json FROM workspace_pref")
+}
+
+fn sqc_part_read(s : String) -> Bool {
+  s.starts_with("SELECT h.part_rev")
+}
+
+fn sqc_commit(s : String) -> Bool {
+  s == "COMMIT"
+}
+
+fn sqc_pref(db : sql::Sql, key : String) -> Option[String] {
+  match store::get_workspace_pref(db, "ws", key) {
+    sql::SqlResult::Ok(v) => v
+    sql::SqlResult::Err(e) => panic("station events sql cache: " + key + ": " + e.message)
+  }
+}
+
+fn sqc_core(rt : effect::Runtime, sh : sqlite_shell::SqliteShell, name : String) -> ClientCore {
+  let core = or_core(rt, sh, name)
+  core.db.verified_tables.set("station_fit", true)
+  let _ = core.db.flush_soon()
+  core
+}
+
+test "real SQLite: a heard position keeps the other workspace preferences cached, and a lost deferred commit drops them" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = sqc_core(rt, sh, "sqc-heard")
+  let db = core.db
+  sqc_must(store::row_cache_trusted(db), "the account's row cache is trusted")
+  sqc_ok(store::put_workspace_pref(db, "ws", "place:a", "\"x\""), "a preference kept")
+  sqc_ok(store::heard_put(db, "ws", OR_ST, "h.0"), "a first position kept")
+  let reads = fn() -> Unit {
+    sqc_must(sqc_pref(db, "place:a") == Some("\"x\""), "the preference read")
+    sqc_must(sqc_pref(db, "place:none") is None, "no such preference")
+  }
+  reads()
+  let _ = store::heard_read(db, "ws", OR_ST)
+  let start = sh.ran.length()
+  let b = sql::Burst::new(db)
+  sqc_ok(b.in_tx(fn(tx : sql::Burst) -> sql::SqlResult[Unit] { store::heard_put_in_burst(tx, "ws", OR_ST, "h.1") }), "a position in a burst")
+  reads()
+  sqc_must(store::heard_read(db, "ws", OR_ST) == Some("h.1"), "the burst's position read back")
+  let noop = fn(_due : () -> Unit) -> (() -> Unit) { fn() -> Unit { () } }
+  sqc_ok(store::heard_put_soon(db, "ws", OR_ST, "h.2", noop), "a deferred position")
+  reads()
+  sqc_must(store::heard_read(db, "ws", OR_ST) == Some("h.2"), "the deferred position read back before its commit")
+  let pref_reads = sqc_count(sh, start, sqc_pref_read)
+  sqc_must(pref_reads == 0, "positions written asked workspace_pref again " + pref_reads.to_string() + " times")
+  sqc_must(sqc_count(sh, start, sqc_commit) == 1, "only the burst committed")
+  sh.fail_commits = 1
+  sqc_must(db.flush_soon() is sql::SqlResult::Err(_), "the deferred commit fails")
+  let after = sh.ran.length()
+  sqc_must(store::heard_read(db, "ws", OR_ST) == Some("h.1"), "the committed position read after the loss")
+  sqc_must(sqc_count(sh, after, sqc_pref_read) == 1, "the lost commit dropped the cached position")
+  reads()
+  sh.dispose()
+}
+
+test "real SQLite: overview patches read part revisions only once something may have moved them" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = sqc_core(rt, sh, "sqc-parts")
+  or_overview(core, 4)
+  sqc_must(core.db.verified_tables.contains("station_part_made"), "the projections are written directly")
+  or_patch(core, [("name", base_codec::json_str("A0"))])
+  let start = sh.ran.length()
+  for i in 1..=5 {
+    or_patch(core, [("name", base_codec::json_str("A" + i.to_string()))])
+  }
+  let plain = sqc_count(sh, start, sqc_part_read)
+  sqc_must(plain == 0, "5 patches moving no projection read part revisions " + plain.to_string() + " times")
+  let projected_at = sh.ran.length()
+  for i in 0..<5 {
+    or_patch(core, [("automaticDecisions", base_codec::json_bool(i % 2 == 0))])
+  }
+  let projected = sqc_count(sh, projected_at, sqc_part_read)
+  sqc_must(projected <= 5, "5 patches moving a projection read part revisions " + projected.to_string() + " times")
+  // A write outside the stream (the station row itself), then a rolled-back one: each read again once.
+  prb_exec(core.db, "UPDATE station SET confirmed = 1 WHERE address = 'ws/a' AND kind = 'overview'")
+  let outside_at = sh.ran.length()
+  or_patch(core, [("name", base_codec::json_str("B1"))])
+  or_patch(core, [("name", base_codec::json_str("B2"))])
+  sqc_must(sqc_count(sh, outside_at, sqc_part_read) == 1, "a direct station write read part revisions again once")
+  let b = sql::Burst::new(core.db)
+  let lost = b.in_tx(fn(tx : sql::Burst) -> sql::SqlResult[Unit] {
+    match tx.run("UPDATE station_part SET settings_rev = settings_rev + 1 WHERE address = ?", params=[base_codec::json_str(OR_ST)]) {
+      _ => sql::SqlResult::Err(shell::ShellError::{ message: "abandoned" })
+    }
+  })
+  sqc_must(lost is sql::SqlResult::Err(_), "the burst rolled back")
+  let rolled_at = sh.ran.length()
+  or_patch(core, [("name", base_codec::json_str("B3"))])
+  or_patch(core, [("name", base_codec::json_str("B4"))])
+  sqc_must(sqc_count(sh, rolled_at, sqc_part_read) == 1, "a rollback read part revisions again once")
+  sh.dispose()
+}
+
+fn sqc_wave(core : ClientCore, n : Int) -> Unit {
+  let data = "{\"id\":9,\"entries\":[{\"n\":" + n.to_string() + ",\"thread\":9,\"kind\":\"message\",\"text\":\"wave\"}]}"
+  match core.events.apply_sse_batch([wire::Event::{ id: Some("w." + n.to_string()), name: "thread", data }]) {
+    sql::SqlResult::Ok(_) => ()
+    sql::SqlResult::Err(e) => panic(e.message)
+  }
+}
+
+test "real SQLite: mirror writes at 0, 500 and 1200ms share one COMMIT at 2000ms" {
+  let rt = effect::Runtime::new()
+  let sh = sqlite_shell::SqliteShell::new(rt)
+  let core = sqc_core(rt, sh, "sqc-mirror")
+  let start = sh.ran.length()
+  sqc_wave(core, 1)
+  heard_elapsed(core, 500)
+  sqc_wave(core, 2)
+  heard_elapsed(core, 700)
+  sqc_wave(core, 3)
+  heard_elapsed(core, 799)
+  sqc_must(sqc_count(sh, start, sqc_commit) == 0, "no COMMIT before 2000ms, got " + sqc_count(sh, start, sqc_commit).to_string())
+  heard_elapsed(core, 1)
+  sqc_must(sqc_count(sh, start, sqc_commit) == 1, "one COMMIT at 2000ms, got " + sqc_count(sh, start, sqc_commit).to_string())
+  let other = prb_open(sh, "sqc-mirror")
+  sqc_must(prb_count(other, "SELECT count(*) FROM entry WHERE station = 'ws/a' AND thread = 9") == 3, "all three waves durable")
+  other.close()
+  sh.dispose()
+}

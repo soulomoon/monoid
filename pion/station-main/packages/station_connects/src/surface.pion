@@ -246,10 +246,6 @@ pub fn json_bool_or(j : base_codec::Json, key : String) -> Bool {
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic Virtual Clock
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
 // Injectable Transport (aligned with `client/shell` `fetch` and `ws.*`)
 // ---------------------------------------------------------------------------
 
@@ -347,6 +343,7 @@ pub enum ConnectPlatform {
   Comma
   Group
   Weixin
+  Telegram
   Chat
 }
 
@@ -412,8 +409,10 @@ pub struct InboundDedupe {
   pub max_entries : Int
   pub ttl_ms : Int64
   mut next_gen : Int64
-  mut order : Array[(String, Int64)]
-  mut seen : Map[String, (Int64, Int64)]
+  // Each remembered key under the generation it was remembered with, oldest first. An entry whose generation is no
+  // longer `seen`'s is stale (its key was remembered again or let go) and is dropped as it reaches the head.
+  order : station_common::FifoQueue[(String, Int64)]
+  seen : Map[String, (Int64, Int64)]
 }
 
 pub fn InboundDedupe::new(
@@ -424,31 +423,31 @@ pub fn InboundDedupe::new(
     max_entries: if max_entries < 1 { 1 } else { max_entries },
     ttl_ms: if ttl_ms < 0.to_int64() { 0.to_int64() } else { ttl_ms },
     next_gen: 1.to_int64(),
-    order: [],
+    order: station_common::FifoQueue::new(),
     seen: Map::new(),
   }
 }
 
+fn InboundDedupe::expired(self : InboundDedupe, at : Int64, now_ms : Int64) -> Bool {
+  self.ttl_ms > 0.to_int64() && now_ms - at >= self.ttl_ms
+}
+
+/// Drop every stale entry and every key remembered `ttl_ms` or more before `now_ms`, in one pass.
 pub fn InboundDedupe::prune(self : InboundDedupe, now_ms : Int64) -> Unit {
-  let keep : Array[(String, Int64)] = []
-  for i in 0..<self.order.length() {
-    let (k, gen) = self.order[i]
-    match self.seen.get(k) {
-      Some((at, cur_gen)) => {
-        if cur_gen != gen {
-          // Stale order entry superseded by a newer re-insertion: drop without touching `seen`.
-          continue
-        }
-        if self.ttl_ms <= 0.to_int64() || now_ms - at < self.ttl_ms {
-          keep.push((k, gen))
-        } else {
-          self.seen.remove(k)
-        }
+  let seen = self.seen
+  self.order.retain(fn(e : (String, Int64)) -> Bool {
+    let (k, gen) = e
+    match seen.get(k) {
+      Some((at, cur_gen)) if cur_gen == gen =>
+      if self.expired(at, now_ms) {
+        seen.remove(k)
+        false
+      } else {
+        true
       }
-      None => {}
+      _ => false
     }
-  }
-  self.order = keep
+  })
 }
 
 /// Read-only check: returns `true` if `key` is already confirmed within `ttl_ms`.
@@ -474,24 +473,42 @@ pub fn InboundDedupe::remember(self : InboundDedupe, key : String, now_ms : Int6
   self.next_gen = self.next_gen + 1.to_int64()
   self.seen.set(key, (now_ms, gen))
   self.order.push((key, gen))
-  if self.order.length() > self.max_entries {
-    self.prune(now_ms)
-    while self.order.length() > self.max_entries {
-      let (oldest_k, oldest_gen) = self.order[0]
-      let next_order : Array[(String, Int64)] = []
-      for i in 1..<self.order.length() {
-        next_order.push(self.order[i])
-      }
-      self.order = next_order
-      match self.seen.get(oldest_k) {
-        Some((_, cur_gen)) => {
-          if cur_gen == oldest_gen {
-            self.seen.remove(oldest_k)
-          }
+  if self.order.length() <= self.max_entries {
+    return
+  }
+  // Keys are remembered in time order, so the expired ones lead the live ones: drop the stale and expired head.
+  // (this head sweep leans on `now_ms` moving forward; after a clock step back it may keep an expired key a while longer,
+  // never take a live one, and `is_duplicate` still judges each key by its own TTL)
+  while true {
+    match self.order.peek() {
+      Some((k, g)) =>
+      match self.seen.get(k) {
+        Some((at, cur_gen)) if cur_gen == g =>
+        if self.expired(at, now_ms) {
+          self.seen.remove(k)
+        } else {
+          break
         }
-        None => {}
+        _ => ()
       }
+      None => break
     }
+    ignore(self.order.pop())
+  }
+  // Past `max_entries` live keys, let the oldest go.
+  while self.seen.length() > self.max_entries {
+    match self.order.pop() {
+      Some((k, g)) =>
+      match self.seen.get(k) {
+        Some((_, cur_gen)) if cur_gen == g => self.seen.remove(k)
+        _ => ()
+      }
+      None => break
+    }
+  }
+  // Stale entries behind the head (keys remembered again) are dropped once they outnumber the live ones.
+  if self.order.length() > self.max_entries * 2 {
+    self.prune(now_ms)
   }
 }
 
@@ -649,10 +666,6 @@ pub fn SocketMachine::new(kind : String, policy : ReconnectPolicy) -> SocketMach
   }
 }
 
-pub fn SocketMachine::is_connected(self : SocketMachine) -> Bool {
-  self.state is SocketState::Connected(_)
-}
-
 pub fn SocketMachine::begin_connect(self : SocketMachine, now_ms : Int64) -> Unit {
   self.state = SocketState::Connecting(now_ms)
   self.last_heard_ms = now_ms
@@ -695,46 +708,6 @@ pub fn SocketMachine::on_close(self : SocketMachine, now_ms : Int64, error : Opt
       }
       self.last_error = Some(msg)
       self.state = SocketState::Backoff(now_ms + wait, wait, msg)
-    }
-  }
-}
-
-pub fn SocketMachine::tick(self : SocketMachine, now_ms : Int64) -> SocketAction {
-  match self.state {
-    SocketState::Disconnected => SocketAction::ReconnectNow
-    SocketState::Backoff(retry_at, _, _) => {
-      if now_ms >= retry_at {
-        SocketAction::ReconnectNow
-      } else {
-        SocketAction::Idle
-      }
-    }
-    SocketState::Connecting(started_at) => {
-      if now_ms - started_at >= self.policy.stale_ms {
-        let secs = self.policy.stale_ms / 1000.to_int64()
-        let msg = self.kind + " socket did not open within " + secs.to_string() + "s"
-        self.on_close(now_ms, Some(msg))
-        SocketAction::FailOpenTimeout(msg)
-      } else {
-        SocketAction::Idle
-      }
-    }
-    SocketState::Connected(opened_at) => {
-      let quiet = now_ms - self.last_heard_ms
-      if quiet >= self.policy.stale_ms {
-        let secs = quiet / 1000.to_int64()
-        let msg = self.kind + " socket said nothing for " + secs.to_string() + "s"
-        self.on_close(now_ms, Some(msg))
-        return SocketAction::FailStale(msg)
-      }
-      if now_ms - opened_at >= self.policy.stale_ms {
-        self.current_backoff_ms = self.policy.initial_backoff_ms
-      }
-      if now_ms - self.last_ping_ms >= self.policy.ping_ms {
-        self.last_ping_ms = now_ms
-        return SocketAction::SendPing
-      }
-      SocketAction::Idle
     }
   }
 }

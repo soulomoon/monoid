@@ -42,6 +42,22 @@ export class Attention implements Owner {
         return sub === null ? null : (core.accounts.list().find((a) => a.sub === sub)?.email ?? null);
       },
       now: () => core.host.nowMs(),
+      stationNameOf: (station) => {
+        const at = station.indexOf("/");
+        if (at < 0) return null;
+        const ws = station.slice(0, at);
+        const sid = station.slice(at + 1);
+        const st = arr(get(core.data.shared({ topic: "workspace", workspace: ws }), "stations")).find((s) => get(s, "id") === sid);
+        const name = get(st, "name");
+        return typeof name === "string" && name !== "" ? name : null;
+      },
+      load: (workspace) => {
+        const raw = core.data.record("noticesHistory", workspace);
+        return Array.isArray(raw) ? raw.filter((x) => isObject(x)) : [];
+      },
+      save: (workspace, items) => {
+        if (core.workspaces.of(workspace).owner !== null) core.data.put("noticesHistory", workspace, items);
+      },
     });
     // Rows changed (an event, a read): what changed is looked at, as a write says it.
     core.data.onChats((station, rows, first) => this.look(station, rows, first));
@@ -143,6 +159,8 @@ export class Attention implements Owner {
     const self = this;
     attend.inView = (shown) => {
       store.inView(shown);
+      // (a page gone from view shortens the quiet a task of one statement waits for: db/maintenance.ts `Quiet`)
+      core.data.maintWake();
       core.meshNow()?.setBackground(!shown);
       core.stations.onShown(shown);
       if (shown) core.views.checkMoments();
@@ -169,6 +187,7 @@ export class Attention implements Owner {
           station,
           workspace,
           stationId,
+          stationName,
           session: "",
           thread: null,
           seq: null,
@@ -176,8 +195,10 @@ export class Attention implements Owner {
           body: t("core-misc.notice.billed", { runtime: runtimeTitle, profile }),
           tag: `${workspace}/${stationId}/billed:${runtime}`,
           url: `/w/${workspace}/s/${stationId}/profiles`,
+          target: { route: "profile", station },
           at: typeof data.at === "number" && Number.isFinite(data.at) ? Math.trunc(data.at) : Math.trunc(core.host.nowMs()),
         };
+        self.notices.recordSystem(notice);
         const listened = store.liveTopics().some((topic) => topic.topic === "notify" && store.subscribed(topic));
         attend.noticed([notice], listened);
       },

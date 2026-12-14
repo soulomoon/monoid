@@ -586,12 +586,34 @@ fn add_remaining_columns_and_indexes(db : sql_db::Db) -> Result[Unit, sql_db::Sq
     "CREATE INDEX IF NOT EXISTS sessions_put_away ON sessions (archived_at, key) WHERE archived_at IS NOT NULL;" +
     "CREATE INDEX IF NOT EXISTS threads_put_away ON threads (hidden_at, id) WHERE hidden_at IS NOT NULL;" +
     "CREATE INDEX IF NOT EXISTS sessions_models ON sessions (created_by, created_at, runtime, model);" +
-    "CREATE INDEX IF NOT EXISTS jobs_ended ON jobs (ended_at);",
+    "DROP INDEX IF EXISTS sessions_by_creator;" +
+    "DROP INDEX IF EXISTS jobs_ended;",
   )?;
+  add_thread_sessions_joined_index(db)?
   add_effort_index(db)?
   install_decision_check_indexes(db)?
   install_archive_policy_index(db)?
   install_latest_thread_index(db)
+}
+
+/// Bounded `thread_sessions_thread_joined` installation (`station/src/store/schema.ts` `addThreadSessionsJoinedIndex`):
+/// installs on new or small stores (<= 64 rows) inside a write transaction; skips large older stores so opening stays fast.
+pub fn add_thread_sessions_joined_index(db : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+  if db.has_schema("index", "thread_sessions_thread_joined")? {
+    return Ok(())
+  }
+  if db.first("SELECT 1 FROM thread_sessions LIMIT 1 OFFSET 64", [])?.is_some() {
+    return Ok(())
+  }
+  with_write_tx(db, "st_add_ts_joined_index", fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+    if t.has_schema("index", "thread_sessions_thread_joined")? {
+      return Ok(())
+    }
+    if t.first("SELECT 1 FROM thread_sessions LIMIT 1 OFFSET 64", [])?.is_some() {
+      return Ok(())
+    }
+    t.exec("CREATE INDEX IF NOT EXISTS thread_sessions_thread_joined ON thread_sessions (thread, joined_at) WHERE connect != 'chat'")
+  })
 }
 
 /// Bounded effort index installation (`station/src/store/schema.ts` `addEffortIndex`):
@@ -1040,12 +1062,23 @@ fn run_v13_migrations(db : sql_db::Db, now_ms : Int64) -> Result[Unit, sql_db::S
   match install_other_active_jobs(db) { Ok(_) => (), Err(e) => return Err(e) }
   match install_remote_queue_index(db) { Ok(_) => (), Err(e) => return Err(e) }
   match install_remote_runs(db) { Ok(_) => (), Err(e) => return Err(e) }
-  match install_job_ended_time(db) { Ok(_) => (), Err(e) => return Err(e) }
+  match install_job_workload_ended(db) { Ok(_) => (), Err(e) => return Err(e) }
+  let wl_ready = match job_workload_ended_ready(db) { Ok(v) => v, Err(e) => return Err(e) }
+  if wl_ready {
+    match retire_job_ended_time(db) { Ok(_) => (), Err(e) => return Err(e) }
+  } else {
+    match install_job_ended_time(db) { Ok(_) => (), Err(e) => return Err(e) }
+  }
+  match install_turn_workload_ended(db) { Ok(_) => (), Err(e) => return Err(e) }
   match install_job_ends(db) { Ok(_) => (), Err(e) => return Err(e) }
   match install_session_up_jobs(db) { Ok(_) => (), Err(e) => return Err(e) }
   match install_workspace_up_jobs(db) { Ok(_) => (), Err(e) => return Err(e) }
   match install_job_name_first(db) { Ok(_) => (), Err(e) => return Err(e) }
   install_usage_files_session(db)?
+  install_agent_writers(db)?
+  install_attachment_changes(db)?
+  // (the chats put in here by a hand-over or move, never cleared: core_ddl's, made here on a store from before it)
+  db.exec("CREATE TABLE IF NOT EXISTS moved_in_sessions (session TEXT PRIMARY KEY) WITHOUT ROWID")?
   match add_column_if_missing(db, "rig_adds", "pin", "TEXT") { Ok(_) => (), Err(e) => return Err(e) }
   match rename_own_chats(db) { Ok(_) => (), Err(e) => return Err(e) }
   match repair_conversations(db) { Ok(_) => (), Err(e) => return Err(e) }
@@ -1153,25 +1186,17 @@ pub fn init_schema(
     )
   }
   if !has_any_table && cur_ver < SCHEMA_VERSION {
+    // (in a test process that asked for it alone, a copy of the store the steps made in a private `:memory:` template
+    // is given: fresh_schema.pion. Elsewhere the steps, as ever.)
+    if fresh_schemas_kept_here() {
+      match fresh_schema_given(db, now_ms, cur_ver)? {
+        Some(v) => return Ok(v)
+        None => ()
+      }
+    }
     // Brand-new or empty database (including empty DB with 1 <= user_version < 13):
     // create full v13 schema and stamp user_version atomically.
-    match db.tx(fn(t : sql_db::Db) -> Result[Int, sql_db::SqlError] {
-      match run_v13_migrations(t, now_ms) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-      match install_post_blocks_in_tx(t) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-      match t.exec("PRAGMA user_version = " + SCHEMA_VERSION.to_string()) {
-        Ok(_) => Ok(SCHEMA_VERSION)
-        Err(e) => Err(e)
-      }
-    }) {
-      Ok(v) => Ok(v)
-      Err(e) => Err(e)
-    }
+    run_fresh_v13_init(db, now_ms)
   } else {
     // Existing v13 database (or empty DB already stamped at v13): run idempotent checks
     // atomically inside a single write transaction so mid-migration IO/RLIMIT failures roll back cleanly.
@@ -1184,6 +1209,26 @@ pub fn init_schema(
       Ok(v) => Ok(v)
       Err(e) => Err(e)
     }
+  }
+}
+
+fn run_fresh_v13_init(db : sql_db::Db, now_ms : Int64) -> Result[Int, sql_db::SqlError] {
+  match db.tx(fn(t : sql_db::Db) -> Result[Int, sql_db::SqlError] {
+    match run_v13_migrations(t, now_ms) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match install_post_blocks_in_tx(t) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match t.exec("PRAGMA user_version = " + SCHEMA_VERSION.to_string()) {
+      Ok(_) => Ok(SCHEMA_VERSION)
+      Err(e) => Err(e)
+    }
+  }) {
+    Ok(v) => Ok(v)
+    Err(e) => Err(e)
   }
 }
 

@@ -1,0 +1,146 @@
+// What the sessions actor asks of one session's (or every live session's) undelivered messages and letters reads them
+// through the partial pending indexes, never the session's delivered history: `deliveries_session` (session, thread)
+// costs the planner the same as `deliveries_pending` for `session=? AND delivered_at IS NULL`, and with no statistics
+// (the station never runs ANALYZE) it took the former, walking every message the session was ever given.
+
+import "base_codec"
+import "host_mesh"
+import "nodepath"
+import "sql_db"
+import "station_store"
+import "station_sys"
+
+let DPP_SESSIONS : Int = 20
+let DPP_HISTORY : Int = 2000
+let DPP_PENDING_N : Int = 2001
+
+fn dpp_open() -> (String, sql_db::Db) {
+  let sep = peer_path_sep()
+  let dir = nodepath::join(sep, [station_sys::tmpdir(), "dpp-" + clock_monotonic_us().to_string()])
+  debug_assert(station_sys::mkdir_p(dir), "mkdir")
+  let db = match sql_db::Db::create(nodepath::join(sep, [dir, "store.db"])) { Ok(d) => d; Err(e) => panic(e.message) }
+  debug_assert(station_store::init_schema(db, 1).is_ok(), "init_schema")
+  (dir, db)
+}
+
+// Sessions s1..sN, each in a chat thread of its own, `DPP_HISTORY` delivered messages and letters spread over them,
+// and one message and one letter still to be given to s7. s7 and s8 ended their last turns asking a person.
+fn dpp_seed(db : sql_db::Db, now : Int64) -> Unit {
+  debug_assert(
+    db.tx(fn(t : sql_db::Db) -> Result[Unit, sql_db::SqlError] {
+      for i in 1..=DPP_SESSIONS {
+        let k = base_codec::json_str("s" + i.to_string())
+        let id = base_codec::json_int(i)
+        let _ = t.run("INSERT INTO sessions(key,connect,scope,runtime,profile,workspace,token,running,created_at,last_active_at,ws) VALUES(?1,'chat','CHAT/'||?1,'claude','cc','/w',?1,0,1,1,'ws1')", [k])?
+        let _ = t.run("INSERT INTO threads(id,surface,channel,thread_ts,home,created_at) VALUES(?1,'chat','CHAT',?2,?2,1)", [id, k])?
+        let _ = t.run("INSERT INTO thread_sessions(thread,session,connect,joined_at) VALUES(?1,?2,'chat',1)", [id, k])?
+      }
+      for n in 1..=DPP_HISTORY {
+        let i = n % DPP_SESSIONS + 1
+        let k = base_codec::json_str("s" + i.to_string())
+        let id = base_codec::json_int(i)
+        let nn = base_codec::json_int(n)
+        let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(?1,?2,'message',?2||'.1','person','p','old-'||?2,?2)", [id, nn])?
+        let _ = t.run("INSERT INTO deliveries(thread,n,session,delivered_at) VALUES(?1,?2,?3,5)", [id, nn, k])?
+        let _ = t.run("INSERT INTO letter_deliveries(thread,n,session,delivered_at) VALUES(?1,?2,?3,5)", [id, nn, k])?
+      }
+      let pn = base_codec::json_int(DPP_PENDING_N)
+      let _ = t.run("INSERT INTO entries(thread,n,kind,ts,author_kind,author,text,at) VALUES(7,?1,'message',?1||'.1','person','p','new',?1)", [pn])?
+      let _ = t.run("INSERT INTO deliveries(thread,n,session) VALUES(7,?1,'s7')", [pn])?
+      let _ = t.run("INSERT INTO letters(thread,n,ts,author_kind,author,text,attachments,at,letter) VALUES(7,?1,'l.'||?1,'agent','peer','letter','',?1,'{}')", [pn])?
+      let _ = t.run("INSERT INTO letter_deliveries(thread,n,session) VALUES(7,?1,'s7')", [pn])?
+      let at = sql_db::int64_to_json(now - 60000L)
+      let _ = t.run("INSERT INTO turns(id,session_key,thread,kind,started_at,ended_at,declared,need) VALUES('t7','s7',7,'message',?1,?1,'need_human','a'),('t8','s8',8,'message',?1,?1,'need_human','b')", [at])?
+      Ok(())
+    }).is_ok(),
+    "seed",
+  )
+}
+
+// Runs `f` and returns every statement it asked of deliveries or letter_deliveries, with what it was bound to.
+fn dpp_asked(db : sql_db::Db, f : () -> Unit) -> Array[(String, Array[base_codec::Json])] {
+  let asked : Array[(String, Array[base_codec::Json])] = []
+  db.set_query_observer(Some(fn(sql : String, p : Array[base_codec::Json], _r : Int, _vm : Int) -> Unit {
+    if sql.starts_with("SELECT") && sql.contains("deliveries") { asked.push((sql, p)) }
+  }))
+  f()
+  db.set_query_observer(None)
+  asked
+}
+
+fn dpp_is_delivery_step(d : String) -> Bool {
+  for name in ["d", "deliveries", "letter_deliveries"] {
+    for verb in ["SCAN ", "SEARCH "] {
+      let head = verb + name
+      if d == head || d.starts_with(head + " ") { return true }
+    }
+  }
+  false
+}
+
+// Every step of each statement's plan that reads deliveries or letter_deliveries goes through its pending index.
+fn dpp_plans_pending(db : sql_db::Db, what : String, asked : Array[(String, Array[base_codec::Json])]) -> Unit {
+  debug_assert(asked.length() > 0, what + ": asked nothing of deliveries")
+  for item in asked {
+    let (sql, p) = item
+    let rows = match db.all("EXPLAIN QUERY PLAN " + sql, p) { Ok(r) => r; Err(e) => panic(what + ": " + e.message) }
+    let sb = StringBuilder()
+    let mut steps = 0
+    for r in rows { sb.write_string(text_column(r, "detail") + " | ") }
+    for r in rows {
+      let d = text_column(r, "detail")
+      if !dpp_is_delivery_step(d) { continue }
+      steps += 1
+      if !d.contains("USING INDEX deliveries_pending") && !d.contains("USING INDEX letter_deliveries_pending") {
+        panic(what + ": reads past the pending index: " + sb.to_string() + " in " + sql)
+      }
+    }
+    debug_assert(steps > 0, what + ": no delivery step in " + sb.to_string())
+  }
+}
+
+test "undelivered input per session reads through the pending indexes, analyzed or not, and finds what waits" {
+  let (dir, db) = dpp_open()
+  let now = 10000000L
+  dpp_seed(db, now)
+  for analyzed in [false, true] {
+    if analyzed { debug_assert(db.exec("ANALYZE").is_ok(), "analyze") }
+    let at = if analyzed { "analyzed " } else { "unanalyzed " }
+
+    let got : Array[Bool] = []
+    dpp_plans_pending(db, at + "has_pending_delivery", dpp_asked(db, fn() -> Unit { got.push(has_pending_delivery(db, "s7")); got.push(has_pending_delivery(db, "s8")) }))
+    debug_assert(got[0] && !got[1], at + "has_pending_delivery: s7 waits, s8 does not")
+
+    let newest : Array[String] = []
+    dpp_plans_pending(db, at + "cap_latest_person_msg", dpp_asked(db, fn() -> Unit { newest.push(cap_latest_person_msg(db, "s7")) }))
+    debug_assert(newest[0] == DPP_PENDING_N.to_string() + ".1", at + "cap_latest_person_msg: " + newest[0])
+
+    let inbound : Array[Bool] = []
+    dpp_plans_pending(db, at + "cmft_inbound_delivery_pending", dpp_asked(db, fn() -> Unit {
+      inbound.push(cmft_inbound_delivery_pending(db, "s7", DPP_PENDING_N.to_string() + ".1"))
+      inbound.push(cmft_inbound_delivery_pending(db, "s8", "8.1"))
+    }))
+    debug_assert(inbound[0] && !inbound[1], at + "cmft_inbound_delivery_pending: s7's new message waits, s8's old one was given")
+
+    let viewer = host_mesh::Viewer::{ sub: "u1", email: "u1@example.com", name: "U1", role: "owner", workspace: "ws1", device: "d1", home: true, lock_base: None, lock_proof: None }
+    let tasks : Array[base_codec::Json] = []
+    let waiting : Array[Int] = []
+    dpp_plans_pending(db, at + "member_waiting_tasks", dpp_asked(db, fn() -> Unit { waiting.push(member_waiting_tasks(db, viewer, now, Map::new(), tasks)) }))
+    let listed = base_codec::json_stringify(base_codec::json_arr(tasks))
+    debug_assert(waiting[0] == 1 && listed.contains("s8") && !listed.contains("\"s7\""), at + "member_waiting_tasks: s8 alone waits on a person: " + listed)
+
+    let owner = tar_owner(dir)
+    let starts : Array[(Int, Map[String, Int])] = []
+    dpp_plans_pending(db, at + "connect_pending_starts", dpp_asked(db, fn() -> Unit { starts.push(connect_pending_starts(db, owner)) }))
+    let (total, by_prof) = starts[0]
+    debug_assert(total == 1 && by_prof.get("cc").unwrap_or(0) == 1, at + "connect_pending_starts: s7 once on cc")
+
+    owner.model_servers.served_waiting.set("s7", "srv")
+    dpp_plans_pending(db, at + "model server failed", dpp_asked(db, fn() -> Unit {
+      handle_model_server_ready_with(db, owner, "srv", Err("down"), fn(_k : Array[String]) -> Unit { () }, fn(_k : String, _t : Int64, _m : String) -> Unit { () })
+    }))
+    debug_assert(owner.failed_input.get("s7").unwrap_or("").contains(DPP_PENDING_N.to_string()), at + "model server failed: s7's newest input marked failed")
+  }
+  db.close()
+  clone_rm_rf(dir)
+}

@@ -6,7 +6,7 @@ import { Effect, Fiber } from "effect";
 import { Accounts } from "../src/accounts.ts";
 import { Core } from "../src/core.ts";
 import { keyIdOf } from "../src/app-release.ts";
-import { Asks, PICTURE_RETRY_MS, PICTURES_KEPT, buddies, devCloud, linkTarget } from "../src/asks.ts";
+import { Asks, PICTURE_RETRY_MS, PICTURES_KEPT, UPDATE_NOW_TIMEOUT_MS, buddies, devCloud, linkTarget } from "../src/asks.ts";
 import { parseAsk } from "../src/asks-parse.ts";
 import { pictureRelay, relayedPicture } from "../src/picture-relay.ts";
 import { setOwnApp, setTestChannel } from "../src/brand.ts";
@@ -27,6 +27,8 @@ test("still_fail_links_open_in_the_app_and_others_do_not", () => {
   const cloud = "https://app.still.fail";
   assert.deepEqual(linkTarget("https://app.still.fail/invite#abc", cloud), { opens: "invite", token: "abc" });
   assert.equal(linkTarget("https://app.still.fail/invite", cloud), null);
+  assert.deepEqual(linkTarget("https://app.still.fail/w/ws1/security", cloud), { opens: "security", workspace: "ws1" });
+  assert.equal(linkTarget("https://app.still.fail/w//security", cloud), null);
   assert.deepEqual(linkTarget("https://ember.3720.org/w/ws1/s/st1/chats/k%3A1", cloud), { opens: "chat", workspace: "ws1", station: "st1", chat: "k:1" });
   assert.deepEqual(linkTarget("https://app.still.fail/o/ws1/st1/ds:C1:1.0?service=web", cloud), { opens: "item", workspace: "ws1", station: "st1", session: "ds:C1:1.0", service: "web" });
   assert.deepEqual(linkTarget("https://app.youdid.wtf/w/ws1/s/st1/chats/k", cloud), { opens: "chat", workspace: "ws1", station: "st1", chat: "k" });
@@ -591,4 +593,49 @@ test("signed macOS and Linux feeds bind deltas strictly to signed raw and respec
   served = { versionCode: 70002, versionName: "0.1.70002", file: "linux/stillfail-mbui-70002-x64-linux.tar.gz", sha256: sha("a"), size: 9000 };
   assert.equal(await run(linuxAsks.update("linux", 70000, false, false, [key])), null);
   await assert.rejects(run(linuxAsks.update("linux", 70000, true, false, [key])), /签名校验/);
+});
+
+test("an explicit app.update (now: true) times out at UPDATE_NOW_TIMEOUT_MS and keeps the cached release", async () => {
+  const host = new FakeHost();
+  let releaseFetch: (() => void) | null = null;
+  let served = 1200;
+  host.onFetch((req) => {
+    if (req.url === "https://stillfail.test/releases/android/latest.json") {
+      return jsonResponse(200, { versionCode: served, versionName: `0.1.${served}`, file: `android/stillfail-${served}.apk`, sha256: "ab", size: 9 });
+    }
+    return jsonResponse(404, {});
+  });
+  const core = await Core.create(host, { clock: host.time.clock });
+  try {
+    const ui = core.connect();
+    call(core, ui, 1, "app.update", { platform: "android", versionCode: 1100, now: false });
+    await host.settle();
+    const first = answers(host.takeEmitted(), 1) as { ok?: { versionCode: number } } | undefined;
+    assert.equal(first?.ok?.versionCode, 1200);
+
+    // Hold the explicit now: true fetch past UPDATE_NOW_TIMEOUT_MS.
+    served = 1300;
+    releaseFetch = host.hold("latest.json");
+    call(core, ui, 2, "app.update", { platform: "android", versionCode: 1100, now: true });
+    await host.time.pass(UPDATE_NOW_TIMEOUT_MS - 1);
+    assert.equal(answers(host.emitted, 2), undefined);
+
+    await host.time.pass(1);
+    await host.settle();
+    const timedOut = answers(host.takeEmitted(), 2) as { error?: { code: string; message: string } } | undefined;
+    assert.equal(timedOut?.error?.code, "app_update");
+    assert.ok(timedOut?.error?.message && timedOut.error.message.length > 0);
+
+    // Releasing the late fetch after timeout must not emit a duplicate answer or overwrite the cached 1200 release.
+    releaseFetch();
+    await host.settle();
+    assert.equal(host.takeEmitted().length, 0);
+
+    call(core, ui, 3, "app.update", { platform: "android", versionCode: 1100, now: false });
+    await host.settle();
+    const kept = answers(host.takeEmitted(), 3) as { ok?: { versionCode: number } } | undefined;
+    assert.equal(kept?.ok?.versionCode, 1200);
+  } finally {
+    core.close();
+  }
 });

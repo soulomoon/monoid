@@ -22,6 +22,7 @@ let TOK_READ : Int = 3
 let TOK_WRITE_CLOSE : Int = 4
 let TOK_RELAY_WRITE : Int = 5
 let TOK_IGNORE : Int = 6
+let TOK_ACK_WRITE : Int = 7
 
 // MuxToken::Zstd(stream_id, kind) kinds:
 let ZSTD_COMPRESS_WHOLE : Int = 1
@@ -67,7 +68,8 @@ struct Member {
 
 struct SayPending {
   thread : base_codec::Json
-  raw : String
+  home : base_codec::Json
+  viewer : base_codec::Json
   headers : base_codec::Json
   lang : String
   said : String
@@ -100,6 +102,8 @@ struct StreamState {
   mut relay_queue : Array[Option[String]]
   mut relay_q_head : Int
   mut relay_busy : Bool
+  /// When the host had the whole request (its `PIPE_END`'s event: `host_shim::last_event_at_ms`), -1 before.
+  mut ready_at : Int64
 }
 
 fn StreamState::new(stream_id : Int, sock_id : base_codec::Json) -> StreamState {
@@ -123,6 +127,7 @@ fn StreamState::new(stream_id : Int, sock_id : base_codec::Json) -> StreamState 
     relay_queue: [],
     relay_q_head: 0,
     relay_busy: false,
+    ready_at: -1L,
   }
 }
 
@@ -346,6 +351,8 @@ pub struct ServeRunner {
   mut at : Int64
   mut running : Bool
   mut exit_code : Int
+  /// The request being answered now had all of it by then (`StreamState::ready_at`; its reads' `waitedMs`).
+  mut ready_at : Int64
 }
 
 pub fn ServeRunner::new(
@@ -378,6 +385,7 @@ pub fn ServeRunner::new(
     at: init_at,
     running: true,
     exit_code: 0,
+    ready_at: -1L,
   }
 }
 
@@ -797,7 +805,12 @@ fn ServeRunner::on_done(
               return
             }
             self.listen_id = Some(lid)
-            self.say(base_codec::json_obj([("listening", base_codec::json_str(self.socket))]))
+            self.say(
+              base_codec::json_obj([
+                ("listening", base_codec::json_str(self.socket)),
+                ("ack", base_codec::json_bool(true)),
+              ]),
+            )
             self.start_accept(lid)
           }
         }
@@ -879,6 +892,11 @@ fn ServeRunner::on_done(
         }
         st.relay_busy = false
         self.pump_relay(owner_id)
+      } else if kind == TOK_ACK_WRITE {
+        let _ = self.outbox.on_complete(self.mux, owner_id, done.id)
+        if done.error.length() > 0 {
+          self.close_stream(owner_id)
+        }
       } else if kind == TOK_IGNORE {
         ()
       }
@@ -1000,6 +1018,29 @@ fn ServeRunner::advance_stream_read(self : ServeRunner, stream_id : Int) -> Unit
         return
       }
       let head = st.take_have(25)
+      let head_kind = head[16].to_int() & 0xFF
+      if head_kind == HEAD_KIND_PROBE {
+        st.phase = PHASE_WRITING_CLOSE
+        let _ = self.outbox.send(
+          self.mux,
+          stream_id,
+          builders_core::MuxToken::Tagged(stream_id, TOK_WRITE_CLOSE, 0.to_int64()),
+          "tcp.write",
+          base_codec::json_obj([("id", st.sock_id)]),
+          Some(be32(PIPE_ACK)),
+        )
+        return
+      }
+      if head_kind == HEAD_KIND_ROUTED_ACK {
+        let _ = self.outbox.send(
+          self.mux,
+          stream_id,
+          builders_core::MuxToken::Tagged(stream_id, TOK_ACK_WRITE, 0.to_int64()),
+          "tcp.write",
+          base_codec::json_obj([("id", st.sock_id)]),
+          Some(be32(PIPE_ACK)),
+        )
+      }
       let conn_i64 = be_u(head, 0, 8)
       st.conn = sql_db::double_to_json(conn_i64.to_double())
       st.conn_key = conn_key_of(st.conn)
@@ -1011,6 +1052,7 @@ fn ServeRunner::advance_stream_read(self : ServeRunner, stream_id : Int) -> Unit
       }
       let n = be_u(st.take_have(4), 0, 4)
       if n == PIPE_END {
+        st.ready_at = host_shim::last_event_at_ms()
         break
       }
       if n == PIPE_FAILED || n > PIPE_MOST.to_int64() || st.body.length().to_int64() + n > BODY_MOST.to_int64() {
@@ -1074,6 +1116,7 @@ fn ServeRunner::dispatch_request(self : ServeRunner, stream_id : Int) -> Unit {
     Some(s) => s
     None => return
   }
+  self.ready_at = st.ready_at
   let who = match self.members.get(st.conn_key) {
     Some(m) => m
     None => {
@@ -1264,7 +1307,7 @@ fn ServeRunner::dispatch_request(self : ServeRunner, stream_id : Int) -> Unit {
       let got = paths[i]
       let (groute, _) = split_query(got)
       let one_res = if batched(groute) {
-        self.read_path(who, lang, words, "/admin/api" + got, None)
+        self.read_path(who, lang, words, "/admin/api" + got, None, allow_get_etag=false)
       } else {
         Ok(Done::Text(400, generic_json(400, "not read in a batch: " + groute)))
       }
@@ -1278,7 +1321,14 @@ fn ServeRunner::dispatch_request(self : ServeRunner, stream_id : Int) -> Unit {
           self.start_fallback(stream_id)
           return
         }
-        Ok(Done::Text(status, text)) | Ok(Done::Tagged(status, text, _)) => {
+        Ok(Done::Text(status, text)) => {
+          if i > 0 {
+            answers.write_string(",")
+          }
+          let body_str = if text == "" { "\"\"" } else { text }
+          answers.write_string("{\"status\":" + status.to_string() + ",\"body\":" + body_str + "}")
+        }
+        Ok(Done::Tagged(status, _tag, text)) => {
           if i > 0 {
             answers.write_string(",")
           }
@@ -1303,7 +1353,7 @@ fn ServeRunner::dispatch_request(self : ServeRunner, stream_id : Int) -> Unit {
   if is_mark {
     match self.mark(who, method, path, body, words, lang) {
       Ok(Done::Text(status, text)) => self.send_whole_and_close(stream_id, headers, status, text.to_bytes())
-      Ok(Done::Tagged(status, text, etag)) => self.send_whole_and_close(stream_id, headers, status, text.to_bytes(), etag=if etag.length() > 0 { Some(etag) } else { None })
+      Ok(Done::Tagged(status, tag, text)) => self.send_whole_and_close(stream_id, headers, status, text.to_bytes(), etag=if tag.length() > 0 { Some(tag) } else { None })
       Ok(Done::Give) => self.start_fallback(stream_id)
       Err(err) => {
         (self.note)("serve: a request failed: " + err)
@@ -1328,15 +1378,19 @@ fn ServeRunner::dispatch_request(self : ServeRunner, stream_id : Int) -> Unit {
           Some(k) => base_codec::json_str(k)
           None => base_codec::json_null()
         }
-        self.say(
-          base_codec::json_obj([
-            ("claim", base_codec::json_int(n)),
-            ("conn", st.conn),
-            ("path", base_codec::json_str("/threads/" + segs[1] + "/messages")),
-            ("key", idemp),
-            ("lang", base_codec::json_str(lang)),
-          ]),
-        )
+        let claim : Array[(String, base_codec::Json)] = [
+          ("claim", base_codec::json_int(n)),
+          ("conn", st.conn),
+          ("path", base_codec::json_str("/threads/" + segs[1] + "/messages")),
+          ("key", idemp),
+          ("lang", base_codec::json_str(lang)),
+          ("enqueue", base_codec::json_bool(true)),
+        ]
+        // Node owns threadCommand. Only send text that can start a command.
+        if pending.said.starts_with("-") || pending.said.starts_with("<@") {
+          claim.push(("candidate", base_codec::json_str(pending.said)))
+        }
+        self.say(base_codec::json_obj(claim))
       }
       Err(err) => {
         (self.note)("serve: a request failed: " + err)
@@ -1356,6 +1410,27 @@ fn ServeRunner::dispatch_request(self : ServeRunner, stream_id : Int) -> Unit {
       self.send_raw_json_and_close(stream_id, 500, error_json("read failed"))
     }
   }
+}
+
+/// What a read says to Node to log as the readers' slow reads are (served.ts), once its total latency
+/// (queue wait plus execution) took `READ_SLOW_US` or more (none before): its op, its run (`ms`, `cpuMs`),
+/// `waitedMs` from the host having the whole request (`ready_at`, -1: not known) to the read starting (`begun`:
+/// this program answers one request at a time, so a request behind another waits in the host's queue), and its
+/// connection's statements of the most steps (`sql`, `Db::turn_line`).
+fn slow_read(op : String, took_us : Int64, cpu_ms : Int64, ready_at : Int64, begun : Int64, sql : String) -> Option[base_codec::Json] {
+  let waited = if ready_at >= 0L && begun > ready_at { begun - ready_at } else { 0L }
+  if took_us + waited * 1000L < reader_data::READ_SLOW_US {
+    return None
+  }
+  Some(
+    base_codec::json_obj([
+      ("op", base_codec::json_str(op)),
+      ("ms", base_codec::json_int64(took_us / 1000L)),
+      ("cpuMs", base_codec::json_int64(cpu_ms)),
+      ("waitedMs", base_codec::json_int64(waited)),
+      ("sql", base_codec::json_str(sql)),
+    ]),
+  )
 }
 
 fn ServeRunner::start_fallback(self : ServeRunner, stream_id : Int) -> Unit {
@@ -1813,6 +1888,7 @@ fn ServeRunner::read_path(
   posted : Option[(Bytes, Array[String])],
   req_headers : base_codec::Json = base_codec::json_null(),
   runtimes : Array[String] = [],
+  allow_get_etag : Bool = true,
 ) -> Result[Done, String] {
   let (route, query) = split_query(path)
   let pairs = query_pairs(query)
@@ -1866,7 +1942,19 @@ fn ServeRunner::read_path(
     ("clientKeys", base_codec::json_arr([])),
   ])
   let signals = readops_core::ReadSignals::new()
-  match self.reader.read_text(op, ask, signals) {
+  let begun = host_shim::now_ms()
+  let (us0, cpu0) = (clock_monotonic_us(), sql_db::thread_cpu_ns())
+  let read = self.reader.read_text(op, ask, signals)
+  let took = clock_monotonic_us() - us0
+  let waited = if self.ready_at >= 0L && begun > self.ready_at { begun - self.ready_at } else { 0L }
+  if took + waited * 1000L >= reader_data::READ_SLOW_US {
+    let sql = match self.reader.reading { Some(db) => db.turn_line(took); None => "" }
+    match slow_read(op, took, (sql_db::thread_cpu_ns() - cpu0) / 1000000L, self.ready_at, begun, sql) {
+      Some(slow) => self.say(base_codec::json_obj([("slow", slow)]))
+      None => ()
+    }
+  }
+  match read {
     Ok(text) => {
       if posted.is_none() && route == "/admin/api/chats" && !has_chat_scope_param(pairs) && !param_is(pairs, "archived", "1") {
         let inm = match req_headers {
@@ -1896,6 +1984,25 @@ fn ServeRunner::read_path(
         match signals.shared_etag {
           Some(tag) => return Ok(Done::Tagged(200, tag, text))
           None => ()
+        }
+      }
+      if posted.is_none() && allow_get_etag {
+        let canonical = readops_core::canonical_s1a_path(path)
+        let clean_route = readops_core::canonical_s1a_path(route)
+        if canonical.length() > 0 && clean_route != "/events" {
+          let inm = match req_headers {
+            base_codec::Json::Obj(_) => header_ci(req_headers, "if-none-match")
+            _ => None
+          }
+          let req_lang = match req_headers {
+            base_codec::Json::Obj(_) => readops_core::normalize_s1a_lang(header_ci(req_headers, "stillfail-lang"))
+            _ => readops_core::normalize_s1a_lang(Some(lang))
+          }
+          let tag = readops_core::s1a_get_etag(who.viewer, canonical, req_lang, text)
+          if readops_core::if_none_match_hit(inm, tag) {
+            return Ok(Done::Tagged(304, tag, ""))
+          }
+          return Ok(Done::Tagged(200, tag, text))
         }
       }
       Ok(Done::Text(200, text))
@@ -2199,7 +2306,14 @@ fn ServeRunner::mark(
       ],
       titled=Some([thread]),
     )
-    return self.read_path(who, lang, words, "/admin/api/threads/" + sql_db::stringify_json(thread), None)
+    return self.read_path(
+      who,
+      lang,
+      words,
+      "/admin/api/threads/" + sql_db::stringify_json(thread),
+      None,
+      allow_get_etag=false,
+    )
   }
   if what == "dismissed" {
     let n_val = match builders_core::json_get_last(input, "n") {
@@ -2567,7 +2681,14 @@ fn ServeRunner::prepare_say(
     Some(v) => jscase::trim(js_json::stringify(v))
   }
   let given_quotes = jval_get(js, "quotes")
-  let quotes = quotes_for_say(given_quotes, words, lang)
+  let quotes = match quotes_for_say(given_quotes, words, lang) {
+    Ok(qs) => qs
+    Err(_) => {
+      let msg = word("tooManyQuotes")
+      let fallback = if lang == "en" { "Too many quotes (at most 20)" } else { "引用数量过多（最多 20 条）" }
+      return Ok(SayPrep::Immediate(400, worded_json(if msg != "" { msg } else { fallback }, "station.admin.tooManyQuotes")))
+    }
+  }
   if said == "" && quotes.length() == 0 {
     return Ok(SayPrep::Immediate(400, worded_json(word("emptyMessage"), "station.admin.emptyMessage")))
   }
@@ -2649,7 +2770,8 @@ fn ServeRunner::prepare_say(
     SayPrep::NeedClaim(
       SayPending::{
         thread: thread,
-        raw: raw,
+        home: sql_db::row_val(t, "home"),
+        viewer: viewer,
         headers: headers,
         lang: lang,
         said: said,
@@ -2660,6 +2782,65 @@ fn ServeRunner::prepare_say(
       },
     ),
   )
+}
+
+// The claim can wait for another request. Check the chat and its members again
+// under the write lock. A missing session must never get a delivery.
+fn enqueue_say(
+  tx : sql_db::Db,
+  pending : SayPending,
+  n : base_codec::Json,
+  at : base_codec::Json,
+  command : Bool,
+) -> Result[Array[base_codec::Json], String] {
+  let rows = match tx.all(
+    "SELECT m.left_at, s.key, s.ws, s.archived_by FROM threads t LEFT JOIN thread_sessions m ON m.thread = t.id LEFT JOIN sessions s ON s.key = m.session WHERE t.id = ? AND t.surface = 'chat' AND t.hidden_at IS NULL AND t.home IS ? ORDER BY m.joined_at, m.rowid",
+    [pending.thread, pending.home],
+  ) {
+    Ok(rs) => rs
+    Err(e) => return Err(e.message)
+  }
+  if rows.length() == 0 {
+    return Err("chat changed; retry the write")
+  }
+  let targets : Array[base_codec::Json] = []
+  let mut visible = false
+  let delivered = if command { at } else { base_codec::json_null() }
+  for i in 0..<rows.length() {
+    let row = rows[i]
+    let key = sql_db::row_val(row, "key")
+    let ws = sql_db::row_val(row, "ws")
+    // As in elsewhere, one visible membership suffices. The empty chat belongs to the home workspace.
+    let seen = viewer_sees_ws(ws, pending.viewer)
+    if seen {
+      visible = true
+    }
+    if sql_db::is_json_null(key) || !sql_db::is_json_null(sql_db::row_val(row, "left_at")) ||
+    is_json_str(sql_db::row_val(row, "archived_by"), "manual") {
+      continue
+    }
+    if !seen {
+      return Err("chat changed; retry the write")
+    }
+    match tx.run(
+      "INSERT INTO deliveries (thread, n, session, delivered_at) VALUES (?, ?, ?, ?)",
+      [pending.thread, n, key, delivered],
+    ) {
+      Ok(1) => ()
+      Ok(_) => return Err("delivery was not written")
+      Err(e) => return Err(e.message)
+    }
+    match tx.run("UPDATE sessions SET last_active_at = MAX(last_active_at, ?) WHERE key = ?", [at, key]) {
+      Ok(1) => ()
+      Ok(_) => return Err("session was not updated")
+      Err(e) => return Err(e.message)
+    }
+    targets.push(base_codec::json_obj([("key", key), ("ws", ws)]))
+  }
+  if !visible {
+    return Err("chat changed; retry the write")
+  }
+  Ok(targets)
 }
 
 fn ServeRunner::finish_say_claim(
@@ -2720,6 +2901,7 @@ fn ServeRunner::finish_say_claim(
   let ts_str = match builders_core::json_get_last(claimed, "ts") {
     Some(base_codec::Json::Str(t)) => t
     _ => {
+      self.say(base_codec::json_obj([("said", base_codec::json_null()), ("of", base_codec::json_int(req_id))]))
       self.send_raw_json_and_close(stream_id, 500, error_json("no timestamp"))
       return
     }
@@ -2752,6 +2934,8 @@ fn ServeRunner::finish_say_claim(
     Some(base_codec::Json::Str(s)) => Some(s)
     _ => None
   }
+  let now = sql_db::int64_to_json(self.now())
+  let changes : Array[base_codec::Json] = []
   let written = db.tx_err(
     fn(tx : sql_db::Db) -> Result[base_codec::Json, String] {
       match tx.all("SELECT n FROM entries WHERE thread = ? AND ts = ? AND kind = 'message'", [pending.thread, ts_j]) {
@@ -2814,13 +2998,54 @@ fn ServeRunner::finish_say_claim(
         Ok(_) => ()
         Err(e) => return Err(e.message)
       }
+      let message : Array[(String, base_codec::Json)] = [
+        ("thread", pending.thread),
+        ("n", k),
+        ("text", base_codec::json_str(pending.said)),
+      ]
+      match builders_core::json_get_last(claimed, "command") {
+        Some(base_codec::Json::Bool(command)) => {
+          match enqueue_say(tx, pending, k, at_j, command) {
+            Ok(targets) => message.push(("targets", base_codec::json_arr(targets)))
+            Err(e) => return Err(e)
+          }
+        }
+        // An older Node process still writes the deliveries itself.
+        _ => ()
+      }
+      match (pending.answered, pending.email) {
+        (Some(card_n), base_codec::Json::Str(_)) => {
+          let read_n = match tx.all(
+            "INSERT INTO reads (viewer, thread, n, at) VALUES (?, ?, ?, ?) ON CONFLICT (viewer, thread) DO UPDATE SET n = MAX(n, excluded.n), at = excluded.at RETURNING n",
+            [pending.email, pending.thread, card_n, now],
+          ) {
+            Ok(rs) => {
+              if rs.length() == 0 {
+                return Err("read was not written")
+              }
+              sql_db::row_val(rs[0], "n")
+            }
+            Err(e) => return Err(e.message)
+          }
+          changes.push(
+            base_codec::json_obj([
+              ("type", base_codec::json_str("read")),
+              ("viewer", pending.email),
+              ("thread", pending.thread),
+              ("n", read_n),
+            ]),
+          )
+        }
+        _ => ()
+      }
       match tx.all_ordered(
         "SELECT thread, n, kind, target, ts, author_kind, author, text, attachments, quotes, declared, client, profile, runtime, options, card, at, agent_identity, letter, change FROM entries WHERE thread = ? AND n = ?",
         [pending.thread, k],
       ) {
         Ok(rs) => {
           if rs.length() > 0 {
-            Ok(base_codec::json_obj(rs[0]))
+            message.push(("row", base_codec::json_obj(rs[0])))
+            Ok(base_codec::json_obj(message))
           } else {
             Err("the message was not written")
           }
@@ -2831,20 +3056,12 @@ fn ServeRunner::finish_say_claim(
     fn(e : sql_db::SqlError) -> String { e.message },
   )
   match written {
-    Ok(row) => {
-      let k = field_or_null(row, "n")
+    Ok(message) => {
+      let k = field_or_null(message, "n")
       let answer = sql_db::stringify_json(base_codec::json_obj([("n", k)]))
       self.say(
         base_codec::json_obj([
-          (
-            "said",
-            base_codec::json_obj([
-              ("thread", pending.thread),
-              ("n", k),
-              ("text", base_codec::json_str(pending.said)),
-              ("row", row),
-            ]),
-          ),
+          ("said", message),
           ("of", base_codec::json_int(req_id)),
           (
             "answer",
@@ -2856,44 +3073,8 @@ fn ServeRunner::finish_say_claim(
           ),
         ]),
       )
-      match (pending.answered, pending.email) {
-        (Some(card_n), base_codec::Json::Str(e)) => {
-          let v = base_codec::json_str(e)
-          let now = sql_db::int64_to_json(self.now())
-          match db.tx_err(
-            fn(tx : sql_db::Db) -> Result[base_codec::Json, String] {
-              match tx.run(
-                "INSERT INTO reads (viewer, thread, n, at) VALUES (?, ?, ?, ?) ON CONFLICT (viewer, thread) DO UPDATE SET n = MAX(n, excluded.n), at = excluded.at",
-                [v, pending.thread, card_n, now],
-              ) {
-                Ok(_) => ()
-                Err(err) => return Err(err.message)
-              }
-              match tx.all("SELECT n FROM reads WHERE viewer = ? AND thread = ?", [v, pending.thread]) {
-                Ok(rs) => Ok(if rs.length() > 0 { sql_db::row_val(rs[0], "n") } else { base_codec::json_int(0) })
-                Err(err) => Err(err.message)
-              }
-            },
-            fn(err : sql_db::SqlError) -> String { err.message },
-          ) {
-            Ok(read_n) => {
-              self.emit_changes([
-                base_codec::json_obj([
-                  ("type", base_codec::json_str("read")),
-                  ("viewer", v),
-                  ("thread", pending.thread),
-                  ("n", read_n),
-                ]),
-              ])
-            }
-            Err(err) => {
-              (self.note)("serve: a request failed: " + err)
-              self.send_raw_json_and_close(stream_id, 500, error_json("read failed"))
-              return
-            }
-          }
-        }
-        _ => ()
+      if changes.length() > 0 {
+        self.emit_changes(changes)
       }
       self.send_whole_and_close(stream_id, pending.headers, 200, answer.to_bytes())
     }

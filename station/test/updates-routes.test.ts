@@ -25,7 +25,7 @@ function installed(data: string, channel: string | null): Updates {
   mkdirSync(app, { recursive: true });
   writeFileSync(join(app, "BUILD"), "1300");
   if (channel !== null) writeFileSync(join(app, "CHANNEL"), channel);
-  return new Updates({ app, data, config: new ConfigFile(data), origin: () => "http://127.0.0.1:1", registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", env: { PATH: "/nowhere" } });
+  return new Updates({ app, data, config: new ConfigFile(data), origin: () => "http://127.0.0.1:1", registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", agyManifests: "http://127.0.0.1:1", env: { PATH: "/nowhere" } });
 }
 
 function rig(updates: Updates | null) {
@@ -57,7 +57,7 @@ test("the update channel is said with the versions and set by an admin", async (
   const [status, lines] = await ask("POST", "/updates/check");
   assert.equal(status, 200);
   assert.equal(stationOf(lines).channel, "beta", "installed from the beta, on it");
-  assert.deepEqual(lines.map((l: any) => l.id), ["station", "claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "codebuddy"]);
+  assert.deepEqual(lines.map((l: any) => l.id), ["station", "claude", "codex", "dsh", "grok", "cursor", "devin", "hermes", "agy", "pi", "copilot", "kiro", "fx", "codebuddy"]);
   assert.equal(stationOf(lines).idleOnly, undefined, "automatic updates wait for nothing");
   assert.equal(typeof stationOf(lines).checkedAt, "number");
 
@@ -71,6 +71,40 @@ test("the update channel is said with the versions and set by an admin", async (
   assert.equal(stationOf(after).channel, "stable");
   assert.equal(new ConfigFile(dir).raw().updateChannel, "stable");
   assert.equal(stationOf(updates.get()).channel, "stable");
+});
+
+test("a feed that fails is refused with the code of what failed, and an unnamed one with none", async (t) => {
+  const dir = temp();
+  const updates = installed(dir, "stable");
+  t.after(() => updates.close());
+  const ask = rig(updates);
+  const feed = "http://127.0.0.1:1/releases/station.json";
+  const feeding = (fake: () => Promise<Response>) => ((updates as unknown as { cloudRequest: unknown }).cloudRequest = fake);
+  feeding(async () => new Response("gone", { status: 404 }));
+  assert.deepEqual(await ask("POST", "/updates", { id: "station" }, "admin"), [400, { error: `${feed}: 404`, errorCode: { key: "station.refused.update.feedStatus", args: { status: 404 } } }]);
+  feeding(async () => new Response("<html>", { status: 200 }));
+  const [status, html] = await ask("POST", "/updates", { id: "station" }, "admin");
+  assert.equal(status, 400);
+  assert.deepEqual((html as any).errorCode, { key: "station.refused.update.feedInvalid" });
+  assert.match((html as any).error, /not valid JSON|Unexpected/);
+  feeding(async () => {
+    throw new TypeError("fetch failed");
+  });
+  assert.deepEqual(await ask("POST", "/updates", { id: "station" }, "admin"), [400, { error: "fetch failed", errorCode: { key: "station.refused.update.feedUnreachable" } }]);
+  // Going back reads the same feed.
+  assert.deepEqual(await ask("POST", "/updates", { id: "station", to: "0.1.1200" }, "admin"), [400, { error: "fetch failed", errorCode: { key: "station.refused.update.feedUnreachable" } }]);
+  // Not named by what it is: a cancel (AbortError) or a closed cloud transport says no code, as the other refusals of this route.
+  feeding(async () => {
+    const e = new Error("aborted");
+    e.name = "AbortError";
+    throw e;
+  });
+  assert.deepEqual(await ask("POST", "/updates", { id: "station" }, "admin"), [400, { error: "aborted" }]);
+  feeding(async () => {
+    throw new Error("cloud transport closed");
+  });
+  assert.deepEqual(await ask("POST", "/updates", { id: "station" }, "admin"), [400, { error: "cloud transport closed" }]);
+  assert.deepEqual(await ask("POST", "/updates/channel", "{", "admin"), [400, { error: "invalid JSON" }]);
 });
 
 test("updating by itself is said with the versions and turned on by an admin", async (t) => {
@@ -237,7 +271,7 @@ test("asked to update with a delta to take first, the station answers at once, i
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => server.close());
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  const updates = new Updates({ app, data, config: new ConfigFile(data), origin: () => origin, registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", env: { PATH: "/usr/bin:/bin" }, trusted, timing: { followLook: 200 } });
+  const updates = new Updates({ app, data, config: new ConfigFile(data), origin: () => origin, registry: "http://127.0.0.1:1", devinManifest: "http://127.0.0.1:1", agyManifests: "http://127.0.0.1:1", env: { PATH: "/usr/bin:/bin" }, trusted, timing: { followLook: 200 } });
   t.after(() => updates.close());
   const ask = rig(updates);
   await ask("POST", "/updates/check");

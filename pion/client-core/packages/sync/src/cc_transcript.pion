@@ -1,8 +1,8 @@
 // An agent's transcript, read only while something shows it, 1:1 with `client/core-ts/src/station/channel-kinds.ts`
 // `TRANSCRIPT` and what `client/core-ts/src/channels/channels.ts` and `client/core-ts/src/channels/fill.ts` do of a
 // channel of its kind (`next`, `behind`, `bring`, `#page`, `#tookResult`, `read`, `older`, `goesTo`, `told`; its latest
-// page, then from the lowest item held on kept whole while its history is shown, the pages before as gone back to or all
-// of them while its history is shown) and `client/core-ts/src/station/sync.ts` (`#transcriptSpared`,
+// page, a hole in it and what came after it, the pages before as gone back to, or a page a bring while a chat reads what
+// its agent said in Slack from it) and `client/core-ts/src/station/sync.ts` (`#transcriptSpared`,
 // `#transcriptWhole`, `#onLive`, `#transcriptKnown`, `#transcriptFailed`, `detail`, `#onSession`'s `goesTo`, `unlisted`
 // and `#session`). Never swept, never written of what a stream tells while nothing shows it; what was read stays.
 // The room transcripts may take (#9935's `log_bytes`, `transcriptOverBudget`, `evict`) is `cc_transcript_room.pion`'s.
@@ -23,6 +23,21 @@ pub let TRANSCRIPT_RETRY_MS : Int = 2000
 
 let TRANSCRIPT_RETRY_MAX_MS : Int = 60000
 
+let TRANSCRIPT_FLUSH_MS : Int = 2000
+
+fn transcript_commit_timer(rt : effect::Runtime) -> ((() -> Unit) -> (() -> Unit)) {
+  fn(mark_due : () -> Unit) -> (() -> Unit) {
+    let timer = rt.fork_quiet_named("transcript:commit", fn(k : (effect::Exit[Unit]) -> Unit) -> Unit {
+      // timer: commit a burst of transcript changes on the next owner turn
+      effect::sleep_k(TRANSCRIPT_FLUSH_MS, fn(ex : effect::Exit[Unit]) -> Unit {
+        match ex { effect::Exit::Succeeded(_) => mark_due(); _ => () }
+        k(ex)
+      })
+    })
+    fn() -> Unit { timer.interrupt() }
+  }
+}
+
 /// One read of a transcript (`fill.ts` `Read`).
 pub enum TRead {
   Latest
@@ -36,20 +51,6 @@ pub struct TOlder {
   reading : Bool
   failed : Option[String]
   misses : Int
-}
-
-/// Cached live transcript timeline and timeline-derived activity for one `(station, key)`.
-pub struct LiveTimeline {
-  db_id : Int
-  mut tr_gen : Int64
-  mut from : Int
-  mut end : Int
-  mut used : Int64
-  mut timeline : Array[base_codec::Json]
-  scan : present::TimelineScan
-  mut act_base : Option[present::ActivityTimeline]
-  mut act_lang : String
-  mut act_stations : Array[(String, String)]
 }
 
 /// Cached window read of `slack_said` for one `(station, session)` (`cc_elsewhere.pion`).
@@ -68,6 +69,13 @@ pub struct TranscriptState {
   mut timeline_clock : Int64
   pub mut timeline_reads : Int
   pub mut activity_scans : Int
+  spans : Map[String, TranscriptSpanCache]
+  mut span_clock : Int64
+  pub mut span_reads : Int
+  probing : Map[String, TranscriptUnbrokenCache]
+  unbroken : Map[String, TranscriptUnbrokenCache]
+  mut unbroken_clock : Int64
+  pub mut unbroken_probe_reads : Int
   // each session's live view (`link.lives`)
   views : Map[String, present::LiveView]
   // how far each goes as streams and reads said, past its summary (`#transcriptHeads`' `last`)
@@ -79,14 +87,17 @@ pub struct TranscriptState {
   // each `live` topic's page before, read or failed (`#olders`)
   olders : Map[String, TOlder]
   // a read of each running (its task), and whether it is asked again as it ends (`whole` or `latest`)
-  running : Map[String, Bool]
+  running : Map[String, Int64]
+  mut read_seq : Int64
   again : Map[String, Bool]
   // each read failed in a row, and a read again waited for (`#transcriptMisses`, `#transcriptAgain`)
   misses : Map[String, Int]
   waiting_again : Map[String, Bool]
   // each session's detail read (and the turns its summary said as it was), a read of it running
   detail_turns : Map[String, Int]
-  detail_reading : Map[String, Bool]
+  // A deletion or an authorization change can invalidate a read before its answer comes.
+  detail_reading : Map[String, (Int, Int64)]
+  mut detail_seq : Int64
   // each session's detail its station would not give (`link.errors` of its `session` topic)
   detail_refused : Map[String, protocol::CoreError]
   // the stations whose sessions were listed this run (`data.listed(station, "sessions")`)
@@ -94,8 +105,9 @@ pub struct TranscriptState {
   sessions_reading : Map[String, Bool]
   // what waits on the read of each station's sessions out now, told as it lands (cc_history.pion's lists)
   sessions_waiters : Map[String, Array[(Bool) -> Unit]]
-  // the sessions whose live, history, session or card changed since last asked
-  touched : Map[String, (String, String)]
+  // the sessions whose live, history, session or card changed since last asked, each with whether a chat page that
+  // reads it is to be told too (all but a plain timeline read: `transcript_touch`)
+  touched : Map[String, (String, String, Bool)]
   mut stations_touched : Bool
   // the account's turn (`clear`), and each station's (`drop_stations`): an answer is taken only under both as asked
   mut epoch : Int64
@@ -104,13 +116,16 @@ pub struct TranscriptState {
   room : TranscriptRoom
   // by each chat shown (`cc_elsewhere.pion` `chat_ident`): the transcripts it reads what was said in Slack of, and its
   // agents; and whether what was said in Slack changed since last asked
-  chat_reads : Map[String, Array[(String, String)]]
+  chat_reads : ChatReadSources
   chat_agents : Map[String, Array[(String, String)]]
   slack_touched : Map[String, (String, String)]
-  watch_sources : Map[String, (String, Array[String])]
+  watch_sources : WatchSources
   slack_names_read : Map[String, Array[(String, String)]]
   slack_said_cache : Map[String, SlackSaidCacheEntry]
   slack_said_order : Array[String]
+  // how far this core's puts moved how many items each holds this run (`#page`'s `brought`, `transcript_put_db`)
+  grown : Map[String, Int]
+  mut grown_under : Int64
 }
 
 pub fn TranscriptState::new() -> TranscriptState {
@@ -120,17 +135,26 @@ pub fn TranscriptState::new() -> TranscriptState {
     timeline_clock: 0L,
     timeline_reads: 0,
     activity_scans: 0,
+    spans: Map::new(),
+    span_clock: 0L,
+    span_reads: 0,
+    probing: Map::new(),
+    unbroken: Map::new(),
+    unbroken_clock: 0L,
+    unbroken_probe_reads: 0,
     views: Map::new(),
     heads: Map::new(),
     skipped: Map::new(),
     firsts: Map::new(),
     olders: Map::new(),
     running: Map::new(),
+    read_seq: 0L,
     again: Map::new(),
     misses: Map::new(),
     waiting_again: Map::new(),
     detail_turns: Map::new(),
     detail_reading: Map::new(),
+    detail_seq: 0L,
     detail_refused: Map::new(),
     sessions_listed: Map::new(),
     sessions_reading: Map::new(),
@@ -140,13 +164,15 @@ pub fn TranscriptState::new() -> TranscriptState {
     epoch: 0L,
     station_epochs: Map::new(),
     room: TranscriptRoom::new(),
-    chat_reads: Map::new(),
+    chat_reads: ChatReadSources::new(),
     chat_agents: Map::new(),
     slack_touched: Map::new(),
-    watch_sources: Map::new(),
+    watch_sources: WatchSources::new(),
     slack_names_read: Map::new(),
     slack_said_cache: Map::new(),
     slack_said_order: [],
+    grown: Map::new(),
+    grown_under: 0L,
   }
 }
 
@@ -167,6 +193,9 @@ fn tk_station_of(k : String) -> String {
 pub fn TranscriptState::clear(self : TranscriptState) -> Unit {
   self.histories.clear()
   self.timelines.clear()
+  self.spans.clear()
+  self.probing.clear()
+  self.unbroken.clear()
   self.views.clear()
   self.heads.clear()
   self.skipped.clear()
@@ -192,6 +221,7 @@ pub fn TranscriptState::clear(self : TranscriptState) -> Unit {
   self.slack_names_read.clear()
   self.slack_said_cache.clear()
   self.slack_said_order.clear()
+  self.grown.clear()
   self.epoch += 1L
 }
 
@@ -201,6 +231,9 @@ pub fn TranscriptState::drop_stations(self : TranscriptState, stations : Array[S
   let of = fn(k : String) -> Bool { stations.contains(tk_station_of(k)) }
   for k in self.histories.keys() { if of(k) { self.histories.remove(k) } }
   for k in self.timelines.keys() { if of(k) { self.timelines.remove(k) } }
+  for k in self.spans.keys() { if of(k) { self.spans.remove(k) } }
+  for k in self.probing.keys() { if of(k) { self.probing.remove(k) } }
+  for k in self.unbroken.keys() { if of(k) { self.unbroken.remove(k) } }
   for k in self.views.keys() { if of(k) { self.views.remove(k) } }
   for k in self.heads.keys() { if of(k) { self.heads.remove(k) } }
   for k in self.skipped.keys() { if of(k) { self.skipped.remove(k) } }
@@ -210,6 +243,7 @@ pub fn TranscriptState::drop_stations(self : TranscriptState, stations : Array[S
   for k in self.again.keys() { if of(k) { self.again.remove(k) } }
   for k in self.misses.keys() { if of(k) { self.misses.remove(k) } }
   for k in self.waiting_again.keys() { if of(k) { self.waiting_again.remove(k) } }
+  for k in self.grown.keys() { if of(k) { self.grown.remove(k) } }
   for k in self.detail_turns.keys() { if of(k) { self.detail_turns.remove(k) } }
   for k in self.detail_reading.keys() { if of(k) { self.detail_reading.remove(k) } }
   for k in self.detail_refused.keys() { if of(k) { self.detail_refused.remove(k) } }
@@ -275,6 +309,8 @@ fn ClientCore::tr_stands(self : ClientCore, st : String, fence : (Int64, Int64))
 pub fn ClientCore::transcript_session_removed(self : ClientCore, st : String, key : String) -> Unit {
   let k = tk(st, key)
   self.transcripts.timelines.remove(k)
+  self.transcripts.probing.remove(k)
+  self.transcripts.spans.remove(k)
   self.transcripts.views.remove(k)
   self.transcripts.heads.remove(k)
   self.transcripts.skipped.remove(k)
@@ -289,28 +325,45 @@ pub fn ClientCore::transcript_session_removed(self : ClientCore, st : String, ke
   self.transcripts.room.evicted.remove(k)
   self.transcripts.detail_refused.set(k, terr("http_404", i18n::tr(self.lang, "station.core.sessionDeleted")))
   self.transcripts.stations_touched = true
+  self.session_touch(st, key)
+}
+
+/// A session detail or summary changed. Transcript entries alone do not change a model control.
+fn ClientCore::session_touch(self : ClientCore, st : String, key : String) -> Unit {
   self.transcript_touch(st, key)
+  self.pick_session_changed(st, Some(key))
 }
 
-/// What changed of a session: its `live`, `history`, `session` and card are said again.
-fn ClientCore::transcript_touch(self : ClientCore, st : String, key : String) -> Unit {
-  self.transcripts.touched.set(tk(st, key), (st, key))
+/// What changed of a session: its `live`, `history`, `session` and card are said again; and a chat page that reads
+/// it, unless `chat` is false: a timeline read whole that changed nothing a chat page reads of it (its detail, what it
+/// said in Slack and who: `cc_elsewhere.pion`). Told once a session however often, the chat told where any said so.
+fn ClientCore::transcript_touch(self : ClientCore, st : String, key : String, chat : Bool = true) -> Unit {
+  let k = tk(st, key)
+  let told = match self.transcripts.touched.get(k) {
+    Some((_, _, was)) => was || chat
+    None => chat
+  }
+  self.transcripts.touched.set(k, (st, key, told))
 }
 
-/// The sessions whose `live`, `history`, `session` or card changed since last asked, and whether a station's
-/// listed sessions did (`sessions`).
-pub fn ClientCore::take_transcripts_touched(self : ClientCore) -> (Array[(String, String)], Bool) {
+/// The sessions whose `live`, `history`, `session` or card changed since last asked, those of them a chat page is to
+/// be told of, and whether a station's listed sessions did (`sessions`).
+pub fn ClientCore::take_transcripts_touched(self : ClientCore) -> (Array[(String, String)], Array[(String, String)], Bool) {
   let out : Array[(String, String)] = []
+  let chats : Array[(String, String)] = []
   for k in self.transcripts.touched.keys() {
     match self.transcripts.touched.get(k) {
-      Some(p) => out.push(p)
+      Some((st, key, chat)) => {
+        out.push((st, key))
+        if chat { chats.push((st, key)) }
+      }
       None => ()
     }
   }
   self.transcripts.touched.clear()
   let st = self.transcripts.stations_touched
   self.transcripts.stations_touched = false
-  (out, st)
+  (out, chats, st)
 }
 
 // ── what shows a transcript ──
@@ -318,17 +371,15 @@ pub fn ClientCore::take_transcripts_touched(self : ClientCore) -> (Array[(String
 /// `store.watched({ topic: "live", … })`: a page that reads a session's transcript is shown (its `live` topic, its
 /// history, its card).
 pub fn ClientCore::transcript_watched(self : ClientCore, st : String, key : String) -> Bool {
-  for t in self.all_active_topics() {
-    if (t.name == "live" || t.name == "history" || t.name == "agentCard") && topic_text(t, "station") == st && topic_text(t, "key") == key {
-      return true
-    }
-  }
-  // (a chat shown that reads what it said in Slack: `#sources`' `live` of it)
-  self.slack_said_read(st, key) || self.chat_watch_open_keys(st).contains(key)
+  self.holders.streams.direct.has(st, key) ||
+  self.extra_held(fn(t) { shows_transcript(t) && topic_text(t, "station") == st && topic_text(t, "key") == key }) ||
+  self.slack_said_read(st, key) ||
+  (self.transcripts.watch_sources.readers.has(st, key) && self.can_read_station_key(st, "chats:" + st))
 }
 
-/// `#transcriptWhole`: only when a chat shown reads what its agent said in Slack (`slackSaidRead`). History pages and
-/// agent cards bring their latest page and load older pages on demand via `history.older`.
+/// `#transcriptWhole`: only when a chat shown reads what its agent said in Slack (`slackSaidRead`): a bring that finds it
+/// not behind on its latest page goes back a page (`transcript_next`), never down to its first in one go. History pages and agent cards bring their latest page and load older pages on demand
+/// via `history.older`.
 pub fn ClientCore::transcript_whole(self : ClientCore, st : String, key : String) -> Bool {
   self.slack_said_read(st, key)
 }
@@ -356,136 +407,112 @@ fn ClientCore::transcript_raise(self : ClientCore, st : String, key : String, n 
   }
 }
 
-// ── fill.ts ──
-
-fn lower_bound(xs : Array[Int], n : Int) -> Int {
-  let mut lo = 0
-  let mut hi = xs.length()
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2
-    if xs[mid] < n {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
-  }
-  lo
+/// `channels.ts` `next` of a transcript: its latest page while none is held, or none of its latest page is; else a hole
+/// in its latest page and what came after it; else, while a chat reads what its agent said in Slack from it, the page
+/// before the stretch held unbroken down from its latest page, one a bring. A hole below its latest page (a chat opened
+/// again after its agent went on for days) is never read in one go: a router's asked its station for thousands of
+/// pages, every one on the core's one thread.
+/// Outcome of one bounded step of `transcript_next_step`: either a resolved next read (`Done`) or a `Yield`
+/// indicating `transcript_unbroken_low_step` probed one 512-row window and must yield the turn before continuing.
+pub enum TranscriptNextStep {
+  Error
+  Done(Option[TRead])
+  Yield
 }
 
-/// `fill.ts` `missing`: the highest item not held, up to how far it goes; none where every one is.
-pub fn fill_missing(held : Array[Int], last : Int) -> Option[Int] {
-  if held.length() == 0 {
-    return if last >= 1 { Some(last) } else { None }
+/// Bounded per-turn next read decision for `transcript_bring`: never runs `SELECT min(i), max(i), count(*)` and
+/// probes at most 1 descending 512-row window per turn when `transcript_whole(st, key)` is true.
+pub fn ClientCore::transcript_next_step(self : ClientCore, st : String, key : String) -> TranscriptNextStep {
+  if !self.transcript_watched(st, key) {
+    return TranscriptNextStep::Done(None)
   }
-  let top = held[held.length() - 1]
-  if last > top {
-    return Some(last)
+  let (window, head) = match self.transcript_latest_window(st, key) {
+    Some(w) => w
+    None => return TranscriptNextStep::Done(Some(TRead::Latest))
   }
-  let offset = top - held.length() + 1
-  let mut lo = 0
-  let mut hi = held.length() - 1
-  while lo < hi {
-    let mid = lo + (hi - lo) / 2
-    if held[mid] - mid < offset {
-      lo = mid + 1
-    } else {
-      hi = mid
-    }
+  if window.length() == 0 {
+    return TranscriptNextStep::Done(Some(TRead::Latest))
   }
-  if held[lo] > 1 { Some(held[lo] - 1) } else { None }
+  if fill_behind(window, head) {
+    return TranscriptNextStep::Done(fill_next(window, head, TRANSCRIPT_PAGE))
+  }
+  if !self.transcript_whole(st, key) {
+    return TranscriptNextStep::Done(None)
+  }
+  match self.transcript_unbroken_low_step(st, key) {
+    TranscriptUnbrokenStep::Done(low) => TranscriptNextStep::Done(if low > 0 { Some(TRead::Before(low)) } else { None })
+    TranscriptUnbrokenStep::Error => TranscriptNextStep::Error
+    TranscriptUnbrokenStep::Yield => TranscriptNextStep::Yield
+  }
 }
 
-/// `fill.ts` `next`: the read that brings the next of a channel's items.
-pub fn fill_next(held : Array[Int], last : Int, page : Int) -> Option[TRead] {
-  if held.length() == 0 {
-    return Some(TRead::Latest)
+pub fn ClientCore::transcript_next(self : ClientCore, st : String, key : String) -> Option[TRead] {
+  while true {
+    match self.transcript_next_step(st, key) {
+      TranscriptNextStep::Done(r) => return r
+      TranscriptNextStep::Error => return None
+      TranscriptNextStep::Yield => ()
+    }
   }
-  let top = held[held.length() - 1]
-  if last > top {
-    return Some(TRead::After(top))
-  }
-  let hole = match fill_missing(held, last) {
-    Some(h) => h
+  None
+}
+
+/// `channels.ts` `#window` of what is held of a transcript's latest page, and how far it goes (`head`); none where
+/// nothing is held. Its numbers read from its latest page on alone (`log_numbers_between`), never all it holds.
+fn ClientCore::transcript_latest_window(self : ClientCore, st : String, key : String) -> Option[(Array[Int], Int)] {
+  let (lo, hi) = match store::transcript_ends(self.db, st, key) {
+    Some(ends) => ends
     None => return None
   }
-  let at = lower_bound(held, hole)
-  let below = if at > 0 { held[at - 1] } else { 0 }
-  let a = below + 1
-  let b = hole - page + 1
-  Some(TRead::Range(if a > b { a } else { b }, hole, false))
-}
-
-/// `fill.ts` `behind`.
-pub fn fill_behind(held : Array[Int], last : Int) -> Bool {
-  if held.length() == 0 {
-    return false
-  }
-  match fill_missing(held, last) {
-    Some(h) => h > held[0]
-    None => false
-  }
-}
-
-/// `channels.ts` `#window`: what is held of its latest page, the item before standing in for what is before it.
-fn transcript_window(held : Array[Int], head : Int) -> Array[Int] {
+  let h = self.transcript_head(st, key)
+  let head = if h > hi { h } else { hi }
   let f = head - TRANSCRIPT_PAGE + 1
   let from = if f > 0 { f } else { 0 }
-  let at = lower_bound(held, from)
+  let nums = self.log_numbers_between(st, base_codec::json_str(key), false, from, 2147483647, true)
   let window : Array[Int] = []
-  if at > 0 && at < held.length() && held[at] != from {
+  // (the item before its latest page standing in for what is before it, as `channels.ts` `#window` puts it)
+  if lo < from && nums.length() > 0 && nums[0] != from {
     window.push(from - 1)
   }
-  for i in at..<held.length() {
-    window.push(held[i])
+  for n in nums {
+    window.push(n)
   }
-  window
+  Some((window, head))
 }
 
-/// `channels.ts` `next` of a transcript: its latest page while none is held; else, its history shown, what came after
-/// what is held, a hole, then the page before, down to its first; else its latest page and a hole in it alone.
-pub fn ClientCore::transcript_next(self : ClientCore, st : String, key : String) -> Option[TRead] {
-  if !self.transcript_watched(st, key) {
-    return None
+// ROLLBACK already advances the generations for indices, spans, probes and timelines.
+// These two caches can also have read uncommitted rows but have no table generation.
+fn ClientCore::transcript_sync_losses(self : ClientCore) -> Unit {
+  let losses = self.db.soon_rollback_count()
+  if self.transcripts.grown_under != losses {
+    self.transcripts.grown_under = losses
+    self.transcripts.grown.clear()
+    self.transcripts.slack_said_cache.clear()
+    self.transcripts.slack_said_order.clear()
   }
-  let held = self.session_numbers(st, key)
-  if held.length() == 0 {
-    return Some(TRead::Latest)
-  }
-  let head0 = self.transcript_head(st, key)
-  if !self.transcript_whole(st, key) {
-    let top = held[held.length() - 1]
-    let head = if head0 > top { head0 } else { top }
-    let window = transcript_window(held, head)
-    if window.length() == 0 {
-      return Some(TRead::Latest)
-    }
-    return if fill_behind(window, head) { fill_next(window, head, TRANSCRIPT_PAGE) } else { None }
-  }
-  match fill_next(held, head0, TRANSCRIPT_PAGE) {
-    Some(TRead::Range(f, t, w)) => if !(t < held[0]) { return Some(TRead::Range(f, t, w)) }
-    Some(r) => return Some(r)
-    None => ()
-  }
-  if held[0] > 0 { Some(TRead::Before(held[0])) } else { None }
 }
 
-/// `channels.ts` `behind` of a transcript.
+/// How far this core's puts moved how many items a transcript holds this run (`transcript_put_db`: what each added
+/// less what its cut took): a read brought some where it grew (`#page`'s `span.count` grown), never a count of what is
+/// held, which reads every number of it.
+fn ClientCore::transcript_grown(self : ClientCore, st : String, key : String) -> Int {
+  self.transcript_sync_losses()
+  match self.transcripts.grown.get(tk(st, key)) {
+    Some(n) => n
+    None => 0
+  }
+}
+
+/// `channels.ts` `behind` of a transcript: on its latest page alone, a hole in it or what came after it, whatever reads
+/// it (what is before it is gone back to a page at a time, `transcript_next`).
 pub fn ClientCore::transcript_behind(self : ClientCore, st : String, key : String) -> Bool {
   if !self.transcript_watched(st, key) {
     return false
   }
-  let held = self.session_numbers(st, key)
-  if self.transcript_whole(st, key) {
-    return fill_behind(held, self.transcript_head(st, key))
+  match self.transcript_latest_window(st, key) {
+    Some((window, head)) => window.length() == 0 || fill_behind(window, head)
+    None => false
   }
-  if held.length() == 0 {
-    return false
-  }
-  let top = held[held.length() - 1]
-  let h = self.transcript_head(st, key)
-  let head = if h > top { h } else { top }
-  let window = transcript_window(held, head)
-  window.length() == 0 || fill_behind(window, head)
 }
 
 /// `TRANSCRIPT.path`: a read as the station takes it.
@@ -542,7 +569,7 @@ fn ClientCore::transcript_read_k(self : ClientCore, st : String, key : String, r
   let tkey = tk(st, key)
   let revision = match self.transcripts.skipped.get(tkey) { Some(n) => n; None => 0 }
   let fence = self.tr_fence(st)
-  let nothing = store::transcript_span(self.db, st, key).is_none()
+  let nothing = store::transcript_ends(self.db, st, key).is_none()
   let sent = self.station_get_k(st, transcript_path(key, read), "transcript", fn(got : StationGot) -> Unit {
     if !self.tr_stands(st, fence) {
       k(Err(terr("auth_stale", "")))
@@ -573,16 +600,17 @@ fn ClientCore::transcript_read_k(self : ClientCore, st : String, key : String, r
             items.push(it)
           }
         }
-        self.transcript_put_db(st, key, items, None)
+        // (a timeline put clearly and saying nothing new in Slack changes nothing a chat page reads of it)
+        let plain = self.transcript_put_db_plain(st, key, items, None)
         self.transcript_room_written()
         if !filter {
           match transcript_last(body) {
             Some(last) => if last > self.transcript_head(st, key) { self.transcript_raise(st, key, last) }
             None => ()
           }
-          self.transcript_known(st, key, tr_u64(base_codec::json_get(body, "end")))
+          self.transcript_known(st, key, tr_u64(base_codec::json_get(body, "end")), chat=!plain)
         }
-        self.transcript_touch(st, key)
+        self.transcript_touch(st, key, chat=!plain)
         k(Ok(items.length()))
       } else {
         let e = self.station_refusal(status, body)
@@ -592,7 +620,14 @@ fn ClientCore::transcript_read_k(self : ClientCore, st : String, key : String, r
         k(Err(e))
       }
       StationGot::NotAnswered(why) => {
-        let e = terr("offline", why)
+        let msg = if why == "bad_station_response" {
+          i18n::tr(self.lang, "station.core.invalidReply")
+        } else if why == IDLE_TIMEOUT {
+          i18n::tr(self.lang, "core-logic.mesh.timed_out")
+        } else {
+          why
+        }
+        let e = terr("offline", msg)
         if !filter {
           self.transcript_failed(st, key, e, nothing)
         }
@@ -614,23 +649,47 @@ pub fn ClientCore::transcript_bring(self : ClientCore, st : String, key : String
   if !self.transcript_watched(st, key) {
     return
   }
-  if self.transcripts.running.get(tkey) == Some(true) {
+  if self.transcripts.running.contains(tkey) {
     let was = self.transcripts.again.get(tkey) == Some(true)
     self.transcripts.again.set(tkey, was || whole)
     return
   }
-  let read = match self.transcript_next(st, key) {
-    Some(r) => r
-    None => return
+  self.transcripts.read_seq += 1L
+  let token = self.transcripts.read_seq
+  let read = match self.transcript_next_step(st, key) {
+    TranscriptNextStep::Done(Some(r)) => r
+    TranscriptNextStep::Error => { self.transcripts.probing.remove(tkey); return }
+    TranscriptNextStep::Done(None) => { self.transcripts.probing.remove(tkey); return }
+    TranscriptNextStep::Yield => {
+      self.transcripts.running.set(tkey, token)
+      let fence = self.tr_fence(st)
+      let run = self.run_epoch
+      self.fork_after_message("transcript-probe:" + st, fn(fk : (effect::Exit[Unit]) -> Unit) -> Unit {
+        if self.tr_stands(st, fence) && self.transcripts.running.get(tkey) == Some(token) {
+          self.transcripts.running.remove(tkey)
+          let asked = self.transcripts.again.get(tkey)
+          self.transcripts.again.remove(tkey)
+          if self.run_epoch == run && self.transcript_watched(st, key) {
+            self.transcript_bring(st, key, whole || asked == Some(true))
+          } else {
+            self.transcripts.probing.remove(tkey)
+          }
+        }
+        fk(effect::Exit::Succeeded(()))
+      })
+      return
+    }
   }
+  self.transcripts.probing.remove(tkey)
   if !self.station_read_open(st) || self.station_transport_of(st).is_none() {
     return
   }
-  self.transcripts.running.set(tkey, true)
-  let before = self.session_numbers(st, key).length()
+  self.transcripts.running.set(tkey, token)
+  // (`#page`: the read brought some where what is held grew, told by the puts it made, never counted again)
+  let before = self.transcript_grown(st, key)
   let fence = self.tr_fence(st)
   self.transcript_read_k(st, key, read, false, fn(r : Result[Int, protocol::CoreError]) -> Unit {
-    if !self.tr_stands(st, fence) {
+    if !self.tr_stands(st, fence) || self.transcripts.running.get(tkey) != Some(token) {
       return
     }
     self.transcripts.running.remove(tkey)
@@ -638,10 +697,11 @@ pub fn ClientCore::transcript_bring(self : ClientCore, st : String, key : String
     self.transcripts.again.remove(tkey)
     match r {
       Ok(_) => {
-        let brought = self.session_numbers(st, key).length() > before
-        let more = if whole { self.transcript_next(st, key).is_some() } else { self.transcript_behind(st, key) }
-        if brought && more {
-          self.transcript_bring(st, key, whole || asked == Some(true))
+        let brought = self.transcript_grown(st, key) > before
+        if brought && whole {
+          self.transcript_bring(st, key, true)
+        } else if brought && self.transcript_behind(st, key) {
+          self.transcript_bring(st, key, asked == Some(true))
         } else {
           match asked {
             Some(w) => self.transcript_bring(st, key, w)
@@ -674,13 +734,13 @@ pub fn ClientCore::transcript_goes_to(self : ClientCore, st : String, key : Stri
 
 /// `#transcriptKnown`: a transcript was read, or told as it stands: its history is loaded; `end` how many entries the
 /// read said it has.
-fn ClientCore::transcript_known(self : ClientCore, st : String, key : String, end : Option[Int]) -> Unit {
+fn ClientCore::transcript_known(self : ClientCore, st : String, key : String, end : Option[Int], chat : Bool = true) -> Unit {
   let tkey = tk(st, key)
   let view = self.transcript_view_or_new(st, key)
   self.transcripts.misses.remove(tkey)
   let goes = match end {
     Some(e) => {
-      let top = match store::transcript_span(self.db, st, key) { Some((_, max, _)) => max + 1; None => 0 }
+      let top = match store::transcript_ends(self.db, st, key) { Some((_, max)) => max + 1; None => 0 }
       Some(if e > top { e } else { top })
     }
     None => None
@@ -706,7 +766,7 @@ fn ClientCore::transcript_known(self : ClientCore, st : String, key : String, en
   }
   view.loaded = true
   view.failed = None
-  self.transcript_touch(st, key)
+  self.transcript_touch(st, key, chat~)
 }
 
 /// `#transcriptFailed`: a read of a transcript failed: why, for its history to say, and read again after a while, less
@@ -796,7 +856,7 @@ pub fn ClientCore::transcript_live_told(self : ClientCore, st : String, data : b
       // (written anew from `start` while nothing showed it: what is held past it goes, and is read as it is shown)
       self.transcript_skip(st, key, start, told)
     } else {
-      let top = match store::transcript_span(self.db, st, key) { Some((_, max, _)) => max + 1; None => 0 }
+      let top = match store::transcript_ends(self.db, st, key) { Some((_, max)) => max + 1; None => 0 }
       let items : Array[(Int, base_codec::Json)] = []
       for i in 0..<entries.length() {
         items.push((start + i, entries[i]))
@@ -823,7 +883,7 @@ pub fn ClientCore::transcript_live_told(self : ClientCore, st : String, data : b
   } else if kind == "step" {
     match base_codec::json_get(data, "event") {
       Some(event) => {
-        let held = match store::transcript_span(self.db, st, key) { Some((_, max, _)) => max + 1; None => 0 }
+        let held = match store::transcript_ends(self.db, st, key) { Some((_, max)) => max + 1; None => 0 }
         let told = view.told.unwrap_or(0)
         present::apply_step(view, event, now, if held > told { held } else { told })
         let let_go = self.transcript_let_go(st, key)
@@ -857,7 +917,7 @@ fn ClientCore::transcript_told(self : ClientCore, st : String, key : String, ite
     self.transcript_raise(st, key, newest)
   }
   if items.length() > 0 || cut_after.is_some() {
-    self.transcript_put_db(st, key, items, cut_after)
+    self.transcript_put_db(st, key, items, cut_after, soon=cut_after.is_none() && !self.transcript_watched(st, key))
     self.transcript_room_written()
   }
   if self.transcript_behind(st, key) {
@@ -867,45 +927,61 @@ fn ClientCore::transcript_told(self : ClientCore, st : String, key : String, ite
 
 /// `putLog` of a transcript: its items written, what is past `cut_after` cut, and what they say of Slack kept with them in
 /// the same transaction (`cc_elsewhere.pion` `transcript_slack`). The one way this core writes a transcript.
-fn ClientCore::transcript_put_db(self : ClientCore, st : String, key : String, items : Array[(Int, base_codec::Json)], cut_after : Option[Int]) -> Unit {
+fn ClientCore::transcript_put_db(self : ClientCore, st : String, key : String, items : Array[(Int, base_codec::Json)], cut_after : Option[Int], soon : Bool = false) -> Unit {
+  let _ = self.transcript_put_db_plain(st, key, items, cut_after, soon~)
+}
+
+/// `transcript_put_db`, and whether it was put clearly (committed, not read only) saying nothing new in Slack.
+fn ClientCore::transcript_put_db_plain(self : ClientCore, st : String, key : String, items : Array[(Int, base_codec::Json)], cut_after : Option[Int], soon : Bool = false) -> Bool {
   self.ensure_search_chat_observer()
   let cached = log_index_key(st, base_codec::json_stringify(base_codec::json_str(key)), false)
   let before = self.db.write_generation()
   let before_tr = self.station_searches.transcript_table_gen.gen
   let said = [false]
-  match store::transcript_put(self.db, st, key, items, cut_after, slack=self.transcript_slack(st, key, said)) {
+  let fresh : Array[Int] = []
+  let cut : Array[Int] = []
+  let deferred = if soon {
+    Some((Some(self.rt.now() + TRANSCRIPT_FLUSH_MS.to_int64()), transcript_commit_timer(self.rt)))
+  } else { None }
+  match store::transcript_put(self.db, st, key, items, cut_after, slack=self.transcript_slack(st, key, said), added=fresh, cut=cut, soon=deferred) {
     sql::SqlResult::Ok(_) if !self.db.is_read_only() => {
+      let moved = fresh.length() - (if cut.length() > 0 { cut[0] } else { 0 })
+      if moved != 0 {
+        self.transcripts.grown.set(tk(st, key), self.transcript_grown(st, key) + moved)
+      }
       let added : Array[Int] = []
       for item in items { added.push(item.0) }
       self.log_indices.committed(cached, before, self.db.write_generation(), added, cut_after)
-      self.transcript_timeline_committed(st, key, before_tr, self.station_searches.transcript_table_gen.gen, items, cut_after)
+      let after_tr = self.station_searches.transcript_table_gen.gen
+      self.transcript_timeline_committed(st, key, before_tr, after_tr, items, cut_after)
+      self.transcript_span_committed(st, key, before_tr, after_tr, fresh, cut_after)
+      self.transcript_unbroken_committed(st, key, before_tr, after_tr, fresh, cut_after)
       if said[0] {
         self.transcripts.slack_touched.set(tk(st, key), (st, key))
         self.transcripts.drop_slack_said_cache(tk(st, key))
       }
+      !said[0]
     }
     _ => {
       self.log_indices.drop(cached)
       self.transcripts.timelines.remove(tk(st, key))
+      self.transcripts.spans.remove(tk(st, key))
+      self.transcripts.unbroken.remove(tk(st, key))
+      self.transcripts.probing.remove(tk(st, key))
       self.transcripts.drop_slack_said_cache(tk(st, key))
+      false
     }
   }
-}
-
-/// `forgetLog` of a transcript: its items and what they said in Slack gone.
-fn ClientCore::transcript_forget_db(self : ClientCore, st : String, key : String) -> Unit {
-  self.transcripts.timelines.remove(tk(st, key))
-  store::transcript_forget(self.db, st, key)
-  self.slack_forget_session(st, key)
 }
 
 /// `skipTranscript`: the station wrote a transcript anew from `start` while nothing showed it: what is held past it
 /// goes, and a read under way of it answers nothing (its revision).
 fn ClientCore::transcript_skip(self : ClientCore, st : String, key : String, start : Int, end : Int) -> Unit {
-  if start > 0 {
-    self.transcript_put_db(st, key, [], Some(start - 1))
-  } else {
-    self.transcript_forget_db(st, key)
+  match store::transcript_has_from(self.db, st, key, start) {
+    sql::SqlResult::Ok(false) => ()
+    // Indices start at zero. Cutting after -1 also removes all Slack rows
+    // and recomputes their senders in the same transaction.
+    _ => self.transcript_put_db(st, key, [], Some(start - 1), soon=true)
   }
   let k = tk(st, key)
   let head = match self.transcripts.heads.get(k) { Some(h) => h; None => 0 }
@@ -943,7 +1019,7 @@ pub fn ClientCore::transcript_session_changed(self : ClientCore, st : String, ke
     self.session_detail_read(st, key)
   }
   self.transcripts.stations_touched = true
-  self.transcript_touch(st, key)
+  self.session_touch(st, key)
 }
 
 // ── shown ──
@@ -953,7 +1029,7 @@ pub fn ClientCore::transcript_session_changed(self : ClientCore, st : String, ke
 /// station's sessions listed where they were not this run.
 pub fn ClientCore::transcript_topic_shown(self : ClientCore, topic : protocol::Topic) -> Unit {
   let st = topic_text(topic, "station")
-  if st.length() == 0 {
+  if st.length() == 0 || st == "hub" {
     return
   }
   let key = topic_text(topic, "key")
@@ -968,6 +1044,7 @@ pub fn ClientCore::transcript_topic_shown(self : ClientCore, topic : protocol::T
       done(effect::Exit::Succeeded(()))
     })
   }
+  if topic.name == "pick" { self.pick_session_shown(st, topic) }
   if topic.name == "session" || topic.name == "history" || topic.name == "agentCard" {
     if store::session_detail(self.db, st, key).is_none() {
       self.session_detail_read(st, key)
@@ -1030,34 +1107,21 @@ fn ClientCore::transcripts_hidden(self : ClientCore, topic : protocol::Topic) ->
 
 /// `#wanted`'s `open`: the sessions whose live events a station's stream is to carry (`spare=1&open=…`), sorted.
 pub fn ClientCore::transcript_open_keys(self : ClientCore, st : String) -> Array[String] {
-  let out : Array[String] = []
-  for t in self.all_active_topics() {
-    if (t.name == "live" || t.name == "history" || t.name == "agentCard") && topic_text(t, "station") == st {
-      let k = topic_text(t, "key")
-      if k.length() > 0 && !out.contains(k) {
-        out.push(k)
-      }
+  let keys : Map[String, Bool] = Map::new()
+  self.holders.streams.direct.include(st, keys)
+  if !self.extra_indexed && self.extra_subs_provider is Some(extra) {
+    for t in extra() {
+      if shows_transcript(t) && topic_text(t, "station") == st { keys.set(topic_text(t, "key"), true) }
     }
   }
-  for p in self.chat_watched_pairs() {
-    if p.0 == st && p.1.length() > 0 && !out.contains(p.1) {
-      out.push(p.1)
-    }
+  self.transcripts.chat_reads.readers.include(st, keys)
+  // Direct readers and Slack can watch an empty key without opening it.
+  keys.remove("")
+  if self.can_read_station_key(st, "chats:" + st) {
+    self.transcripts.watch_sources.readers.include(st, keys)
   }
-  for key in self.chat_watch_open_keys(st) {
-    if !out.contains(key) { out.push(key) }
-  }
-  // (as JavaScript's sort orders them: by UTF-16 units, the same as by bytes for what keys hold)
-  let n = out.length()
-  for i in 1..<n {
-    let x = out[i]
-    let mut j = i
-    while j > 0 && out[j - 1] > x {
-      out[j] = out[j - 1]
-      j -= 1
-    }
-    out[j] = x
-  }
+  let out = keys.keys()
+  out.sort()
   out
 }
 
@@ -1072,18 +1136,16 @@ pub fn ClientCore::transcript_wants_again(self : ClientCore, st : String) -> Uni
 /// A station's stream opened again (`#catchUpShown`): the transcripts shown are read up to date, as their first read
 /// may have failed while it was away and a session at rest tells nothing.
 pub fn ClientCore::transcript_stream_opened(self : ClientCore, st : String) -> Unit {
-  let seen : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
   let mut listed = false
-  for t in self.all_active_topics() {
-    if topic_text(t, "station") != st {
-      continue
-    }
+  for t in self.stream_topics(StreamGroup::Reopen(st)) {
     let key = topic_text(t, "key")
-    if (t.name == "live" || t.name == "history" || t.name == "agentCard") && !seen.contains(key) {
-      seen.push(key)
-      self.transcript_bring(st, key, self.transcript_whole(st, key))
+    if shows_transcript(t) && !seen.contains(key) {
+      seen.set(key, true)
+      self.transcript_bring(st, key, false)
     }
     // (a detail or a list whose first read may have failed while it was away)
+    if t.name == "pick" { self.pick_session_shown(st, t) }
     if (t.name == "session" || t.name == "history" || t.name == "agentCard") && store::session_detail(self.db, st, key).is_none() {
       self.session_detail_read(st, key)
     }
@@ -1092,11 +1154,11 @@ pub fn ClientCore::transcript_stream_opened(self : ClientCore, st : String) -> U
       self.sessions_read(st)
     }
   }
-  // (what the chats shown read of it: what was said in Slack, read whole)
-  for p in self.chat_watched_pairs() {
-    if p.0 == st && !seen.contains(p.1) {
-      seen.push(p.1)
-      self.transcript_bring(st, p.1, true)
+  // (what the chats shown read of it: what was said in Slack, as a `live` topic shown is read: sync.ts `#catchUpShown`)
+  for key in self.transcripts.chat_reads.reopen(st) {
+    if !seen.contains(key) {
+      seen.set(key, true)
+      self.transcript_bring(st, key, false)
     }
   }
   for key in self.chat_watch_open_keys(st) {
@@ -1160,8 +1222,26 @@ fn ClientCore::transcript_older_step(self : ClientCore, st : String, key : Strin
   let before = match self.transcripts.firsts.get(tkey) {
     Some(b) => b
     None => {
-      done(Ok(false))
-      return
+      // If `firsts` was cleared on unsubscribe/resubscribe or `history.older` raced ahead of
+      // `live_timeline_of`, initialize from the same contiguous tail start so `more` stays consistent.
+      match store::transcript_ends(self.db, st, key) {
+        None => {
+          done(Ok(false))
+          return
+        }
+        Some((min, max)) => {
+          let end = max + 1
+          let a = end - TRANSCRIPT_PAGE
+          let f = if a > min { a } else { min }
+          let items = store::transcript_range(self.db, st, key, f, end - 1)
+          let mut from = end
+          while from > f && items.get(from - 1).is_some() {
+            from -= 1
+          }
+          self.transcripts.firsts.set(tkey, from)
+          from
+        }
+      }
     }
   }
   if before == 0 {
@@ -1227,158 +1307,4 @@ pub fn ClientCore::transcript_detail_k(self : ClientCore, st : String, key : Str
       Err(e) => k(Err(e))
     }
   })
-}
-
-// ── a session's detail, a station's sessions ──
-
-/// Whether a page shown reads a session's detail (its `session` topic: its own, a history's, a card's).
-fn ClientCore::session_detail_shown(self : ClientCore, st : String, key : String) -> Bool {
-  for t in self.all_active_topics() {
-    if (t.name == "session" || t.name == "history" || t.name == "agentCard") && topic_text(t, "station") == st && topic_text(t, "key") == key {
-      return true
-    }
-  }
-  // (a chat shown reads its agents' details: `#sources`' `session` of each)
-  self.chat_reads_any([(st, key)])
-}
-
-/// `#session`: a session's detail read (`GET /sessions/<key>?turns=0&jobs=now`), one read of it at a time; a refusal
-/// while none is held its error (`#took`).
-pub fn ClientCore::session_detail_read(self : ClientCore, st : String, key : String) -> Unit {
-  let tkey = tk(st, key)
-  if self.transcripts.detail_reading.get(tkey) == Some(true) {
-    return
-  }
-  let fence = self.tr_fence(st)
-  let path = "/sessions/" + encode_uri_component(key) + "?turns=0&jobs=now"
-  let sent = self.station_get_k(st, path, "session", fn(got : StationGot) -> Unit {
-    if !self.tr_stands(st, fence) {
-      return
-    }
-    self.transcripts.detail_reading.remove(tkey)
-    match got {
-      StationGot::Answered(status, body) => self.session_detail_took(st, key, status, body)
-      StationGot::NotAnswered(_) => ()
-    }
-  }, on_drop=fn() -> Unit {
-    if self.tr_stands(st, fence) {
-      self.transcripts.detail_reading.remove(tkey)
-    }
-  })
-  if sent {
-    self.transcripts.detail_reading.set(tkey, true)
-  }
-}
-
-/// `#took` of a session's detail as its station answered it: kept with the turns its summary said as it was read; a
-/// refusal while none is held its error.
-fn ClientCore::session_detail_took(self : ClientCore, st : String, key : String, status : Int, body : base_codec::Json) -> Unit {
-  let tkey = tk(st, key)
-  if status >= 200 && status < 300 {
-    self.transcripts.detail_refused.remove(tkey)
-    let turns = match store::session_summary(self.db, st, key) {
-      Some(s) => match tr_u64(base_codec::json_get(s, "turns")) { Some(t) => t; None => -1 }
-      None => -1
-    }
-    self.transcripts.detail_turns.set(tkey, turns)
-    let changed = store::session_detail_put(self.db, st, key, body)
-    let mut threads_changed = false
-    // (its threads kept as it says them, listed as they were: `setDetail`'s `#upsertThread`)
-    match base_codec::json_get(body, "threads") {
-      Some(base_codec::Json::Arr(views)) =>
-      if views.length() > 0 {
-        threads_changed = true
-        let _ = sql::Burst::new(self.db).in_tx(fn(b : sql::Burst) -> sql::SqlResult[Unit] {
-          for v in views {
-            match put_thread_in_burst(b, st, v, None) {
-              sql::SqlResult::Err(e) => return sql::SqlResult::Err(e)
-              sql::SqlResult::Ok(_) => ()
-            }
-          }
-          sql::SqlResult::Ok(())
-        })
-      }
-      _ => ()
-    }
-    let anchor = views::conversation_of_session(self.db, st, key)
-    if anchor != key && store::session_summary(self.db, st, anchor).is_none() && store::session_detail(self.db, st, anchor).is_none() && self.transcripts.detail_turns.get(tk(st, anchor)).is_none() {
-      self.session_detail_read(st, anchor)
-    }
-    self.transcript_touch(st, key)
-    if changed { self.session_jobs_told(st, key) }
-    if changed || threads_changed {
-      self.push_subs_where(fn(t : protocol::Topic) -> Bool {
-        t.name == "chat" && topic_text(t, "station") == st
-      })
-    }
-  } else if status == 404 || (status >= 400 && status < 500 && store::session_detail(self.db, st, key).is_none()) {
-    let error = self.station_refusal(status, body)
-    self.transcripts.detail_refused.set(tkey, if status == 404 { protocol::CoreError::{ code: "http_404", message: error.message } } else { error })
-    self.transcript_touch(st, key)
-  }
-}
-
-/// A station's sessions listed (`GET /sessions`): each summary in its place among the listed, those it lists no more
-/// out of the list (`setSessions`).
-pub fn ClientCore::sessions_read(self : ClientCore, st : String, done : Option[(Bool) -> Unit] = None) -> Unit {
-  match done {
-    Some(f) => {
-      let ws = self.transcripts.sessions_waiters.get(st).unwrap_or([])
-      ws.push(f)
-      self.transcripts.sessions_waiters.set(st, ws)
-    }
-    None => ()
-  }
-  if self.transcripts.sessions_reading.get(st) == Some(true) {
-    return
-  }
-  // (each waiting on this read told how it went, once)
-  let said = fn(ok : Bool) -> Unit {
-    match self.transcripts.sessions_waiters.get(st) {
-      Some(ws) => {
-        self.transcripts.sessions_waiters.remove(st)
-        for f in ws {
-          f(ok)
-        }
-      }
-      None => ()
-    }
-  }
-  let fence = self.tr_fence(st)
-  let sent = self.station_get_k(st, "/sessions", "sessions", fn(got : StationGot) -> Unit {
-    // (a read asked before the station's turn ended tells nobody: who waits now waits on a read of its own)
-    if !self.tr_stands(st, fence) {
-      return
-    }
-    self.transcripts.sessions_reading.remove(st)
-    match got {
-      StationGot::Answered(status, body) =>
-      if status >= 200 && status < 300 {
-        let list = match body {
-          base_codec::Json::Arr(xs) => xs
-          _ => present::hw_arr(body, "sessions")
-        }
-        if !self.keep_session_list(st, list) {
-          said(false)
-          return
-        }
-        self.transcripts.sessions_listed.set(st, true)
-        self.transcripts.stations_touched = true
-        said(true)
-      } else {
-        said(false)
-      }
-      StationGot::NotAnswered(_) => said(false)
-    }
-  }, on_drop=fn() -> Unit {
-    if self.tr_stands(st, fence) {
-      self.transcripts.sessions_reading.remove(st)
-      said(false)
-    }
-  })
-  if sent {
-    self.transcripts.sessions_reading.set(st, true)
-  } else {
-    said(false)
-  }
 }

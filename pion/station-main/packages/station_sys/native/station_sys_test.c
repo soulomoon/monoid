@@ -374,6 +374,7 @@ static void test_win_proc_and_pty(void) {
 static void test_win_info(void) {
     drain_queue();
     assert(sts_os_kind() == 2);
+    assert(sts_available_parallelism() >= 1);
     assert(SetEnvironmentVariableA("STS_WIN_VAR", "ok_val") != 0);
     int64_t len = 0;
     char *v = (char *)sts_env_get("STS_WIN_VAR", &len);
@@ -1310,7 +1311,37 @@ static void test_machine_and_os_info(void) {
     assert(contains_substr(ms, (size_t)len, "\"freemem\":"));
     assert(contains_substr(ms, (size_t)len, "\"loadavg\":["));
     assert(contains_substr(ms, (size_t)len, "\"uptime\":"));
+    assert(contains_substr(ms, (size_t)len, "\"parallelism\":"));
     sts_free(ms);
+
+    int32_t par = sts_available_parallelism();
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    assert(par >= 1 && (online < 1 || par <= online));
+#ifdef __linux__
+    {
+        // Node's os.availableParallelism(): the affinity mask, not every CPU online (taskset / cpuset / containers).
+        cpu_set_t mine;
+        CPU_ZERO(&mine);
+        assert(sched_getaffinity(0, sizeof(mine), &mine) == 0);
+        assert(par == CPU_COUNT(&mine));
+        int first = -1;
+        for (int i = 0; i < CPU_SETSIZE && first < 0; i++) {
+            if (CPU_ISSET(i, &mine)) first = i;
+        }
+        pid_t child = fork();
+        assert(child >= 0);
+        if (child == 0) {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(first, &one);
+            if (sched_setaffinity(0, sizeof(one), &one) != 0) _exit(2);
+            _exit(sts_available_parallelism() == 1 ? 0 : 1);
+        }
+        int status = 0;
+        assert(waitpid(child, &status, 0) == child);
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+#endif
 
     char *psi = (char *)sts_psi_pressure(&len);
 #ifdef __linux__
@@ -1325,7 +1356,7 @@ static void test_machine_and_os_info(void) {
 #endif
     sts_free(psi);
 
-    printf("  [PASS] machine/os info (env, is_executable, disk_of, machine_stats, psi_pressure)\n");
+    printf("  [PASS] machine/os info (env, is_executable, disk_of, machine_stats, available_parallelism, psi_pressure)\n");
 }
 
 static void *noop_thread(void *arg) {

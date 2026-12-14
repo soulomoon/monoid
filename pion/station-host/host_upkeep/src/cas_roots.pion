@@ -1,0 +1,77 @@
+// Shared publication and deletion guard. Only the in-memory reservation lives under the mutex.
+import "base_codec"
+import "host_runtime"
+import "sql_db"
+import "station_replica"
+import "station_store"
+
+let CAS_BUSY : Mutex[Map[String,Bool]] = Mutex::new(Map::new())
+
+fn cas_enter(id : String) -> Bool {
+  let held = CAS_BUSY.lock()
+  let free = !held.contains(id)
+  if free { held.set(id,true) }
+  CAS_BUSY.unlock()
+  free
+}
+
+fn cas_leave(id : String) -> Unit {
+  let held = CAS_BUSY.lock()
+  let _ = held.remove(id)
+  CAS_BUSY.unlock()
+}
+
+fn cas_live_roots(client : station_replica::S3Client, key : Bytes, ws : String, origin : String) -> Result[Map[String,Bool],String] {
+  let base = station_replica::s3_known_base(client.target.prefix,key,ws,origin)
+  let level = S3Level::{ client:client,key:key,base:base,stop:host_runtime::CancelToken::new() }
+  let known = match list_s3(client,base) { Ok(v) => v; Err(e) => return Err(e.why) }
+  if known.capped { return Err("incomplete Live listing") }
+  let roots : Map[String,Bool] = Map::new()
+  for gen in known.heads.keys() {
+    let meta : Map[String,station_replica::FileMeta] = Map::new()
+    let head = match s3_verify_head_gen(level,ws,origin,gen,meta=meta) {
+      Ok(Some(h)) => h
+      _ => return Err("cannot verify a retained Live generation")
+    }
+    for hash in meta.keys() {
+      if head.files.get(hash) != Some(meta[hash].orig_size) { return Err("invalid Live file metadata") }
+      roots.set(station_replica::cas_key(client.target.prefix,key,ws,origin,meta[hash].stored_sha256),true)
+    }
+    s3_collect_head_tags(level,head,Map::new(),cas=roots)?
+  }
+  Ok(roots)
+}
+
+/// Live only supplies candidates. The archive queue takes a fresh snapshot of both sets of roots.
+fn queue_cas_keys(level : S3Level, data : String, head : station_replica::Head, keys : Array[String], now : Int64) -> Result[Unit,String] {
+  if keys.length() == 0 { return Ok(()) }
+  let db = match sql_db::Db::attach(data + "/stillfail.db",wait_ms=5000) { Ok(v) => v; Err(e) => return Err(e.message) }
+  let result = fn() -> Result[Unit,String] {
+    let mut at = 0
+    while at < keys.length() {
+      let page : Array[base_codec::Json] = []
+      while at < keys.length() && page.length() < 500 {
+        page.push(base_codec::json_str(keys[at]))
+        at = at + 1
+      }
+      match station_store::cloud_delete_queue_enqueue_one(db,level.client.target.id,head.workspace,head.origin,"","", "", "", "",base_codec::json_stringify(base_codec::json_arr(page)),now) {
+        Ok(_) => ()
+        Err(e) => return Err(e.message)
+      }
+    }
+    Ok(())
+  }()
+  db.close()
+  result
+}
+
+fn queue_cas_orphans(level : S3Level, data : String, head : station_replica::Head, held : S3Holding, present : Map[String,Bool], now : Int64) -> Result[Unit,String] {
+  if held.capped || present.length() == 0 { return Ok(()) }
+  let roots = cas_live_roots(level.client,level.key,head.workspace,head.origin)?
+  let prefix = station_replica::cas_prefix(level.client.target.prefix,level.key,head.workspace,head.origin)
+  let candidates : Array[String] = []
+  for k in present.keys() {
+    if !roots.contains(k) && k.starts_with(prefix) && k.ends_with(".enc") && k.length() == prefix.length()+68 && station_replica::is_hash(k.slice(prefix.length(),k.length()-4)) { candidates.push(k) }
+  }
+  queue_cas_keys(level,data,head,candidates,now)
+}

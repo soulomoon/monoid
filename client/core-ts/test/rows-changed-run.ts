@@ -106,7 +106,7 @@ export class Station {
     }
     if (req.method !== "GET") return undefined;
     if (path === "/sessions") return [...this.sessions.values()];
-    if (path === "/threads") return [...this.threads.values()];
+    if (path === "/threads?archived=0") return [...this.threads.values()];
     if (path === "/chats?shared=1") {
       this.wholeSharedCalls++;
       return [...this.shared.values()];

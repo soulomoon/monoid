@@ -16,6 +16,8 @@
 #import <Security/Security.h>
 
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 // ── the Keychain, in memory ──
 
@@ -27,7 +29,20 @@ static NSString *e2e_key(CFDictionaryRef q) {
   return [NSString stringWithFormat:@"%@\t%@", d[(id)kSecAttrService] ?: @"", d[(id)kSecAttrAccount] ?: @""];
 }
 
+// Every Keychain call here must run with the legacy keychain's user interaction off (core_secure_apple.m's kc_quiet).
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static void e2e_quiet(void) {
+  Boolean allowed = true;
+  if (SecKeychainGetUserInteractionAllowed(&allowed) != errSecSuccess || allowed) {
+    fprintf(stderr, "core_runtime_electron_e2e: a Keychain call ran with user interaction allowed\n");
+    abort();
+  }
+}
+#pragma clang diagnostic pop
+
 static OSStatus e2e_copy(CFDictionaryRef q, CFTypeRef *out) {
+  e2e_quiet();
   if (out) *out = NULL;
   NSDictionary *d = (__bridge NSDictionary *)q;
   pthread_mutex_lock(&e2e_lock);
@@ -55,6 +70,7 @@ static OSStatus e2e_copy(CFDictionaryRef q, CFTypeRef *out) {
 
 static OSStatus e2e_add(CFDictionaryRef q, CFTypeRef *out) {
   (void)out;
+  e2e_quiet();
   NSDictionary *d = (__bridge NSDictionary *)q;
   pthread_mutex_lock(&e2e_lock);
   OSStatus st = errSecDuplicateItem;
@@ -67,6 +83,7 @@ static OSStatus e2e_add(CFDictionaryRef q, CFTypeRef *out) {
 }
 
 static OSStatus e2e_update(CFDictionaryRef q, CFDictionaryRef change) {
+  e2e_quiet();
   NSDictionary *c = (__bridge NSDictionary *)change;
   pthread_mutex_lock(&e2e_lock);
   OSStatus st = errSecItemNotFound;
@@ -79,6 +96,7 @@ static OSStatus e2e_update(CFDictionaryRef q, CFDictionaryRef change) {
 }
 
 static OSStatus e2e_delete(CFDictionaryRef q) {
+  e2e_quiet();
   pthread_mutex_lock(&e2e_lock);
   OSStatus st = e2e_items[e2e_key(q)] ? errSecSuccess : errSecItemNotFound;
   [e2e_items removeObjectForKey:e2e_key(q)];
@@ -88,6 +106,7 @@ static OSStatus e2e_delete(CFDictionaryRef q) {
 
 // The desktop app's Safe Storage password, as the Keychain would give it to an app built in its place.
 static OSStatus e2e_safe_storage(CFDictionaryRef q, CFTypeRef *out) {
+  e2e_quiet();
   *out = NULL;
   NSDictionary *d = (__bridge NSDictionary *)q;
   const char *pw = getenv("CORE_E2E_SAFE_STORAGE");

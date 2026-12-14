@@ -4,7 +4,7 @@ import { Effect } from "effect";
 import { encodeComponent, type Accounts } from "./accounts.ts";
 import * as brand from "./brand.ts";
 import { CoreError, asCoreError } from "./error.ts";
-import type { Host } from "./host.ts";
+import { header, type Host } from "./host.ts";
 import { t } from "./i18n.ts";
 import { CLOUD, cloudWhat, type Status } from "./status.ts";
 import { route } from "./route.ts";
@@ -82,6 +82,10 @@ export class Cloud {
         const code = isObject(data) && typeof data.error === "string" ? data.error : `http_${response.status}`;
         const err = cloudError(code, response.status);
         if (response.status === 409 && isObject(data) && ("entries" in data || "head" in data)) err.data = data;
+        if (response.status === 429) {
+          const wait = retryAfterMs(header(response, "retry-after"));
+          if (wait !== undefined) err.retryAfterMs = wait;
+        }
         return yield* Effect.fail(err);
       }
       return data as unknown;
@@ -155,6 +159,15 @@ export function readCredential(v: unknown): Credential | string {
     : c;
 }
 
+/// A `Retry-After` in whole seconds (what still.fail cloud says), ms; none for anything else, as
+/// `pion/client-core/packages/sync/src/cloud_api.pion` `parse_retry_after_ms` reads it.
+export function retryAfterMs(said: string | undefined): number | undefined {
+  const text = said?.trim() ?? "";
+  if (!/^[0-9]+$/.test(text)) return undefined;
+  const secs = Math.min(86_400, Number(text));
+  return secs > 0 ? secs * 1000 : undefined;
+}
+
 /// A beta app says so on its calls (`x-stillfail-channel: beta`). The released apps send nothing.
 export function channelHeader(host: Host): [string, string] | null {
   return host.beta() ? ["x-stillfail-channel", "beta"] : null;
@@ -178,10 +191,16 @@ function message(code: string): string | null {
     invalid_name: "core-misc.cloud.invalid_name",
     invalid_emoji: "core-misc.cloud.invalid_emoji",
     invalid_icon: "core-misc.cloud.invalid_icon",
-    l4es_invalid_url: "core-misc.cloud.l4es_invalid_url",
-    l4es_token_required: "core-misc.cloud.l4es_token_required",
-    l4es_token_rejected: "core-misc.cloud.l4es_token_rejected",
     l4es_unavailable: "core-misc.cloud.l4es_unavailable",
+    l4es_unreachable: "core-misc.cloud.l4es_unreachable",
+    l4es_not_configured: "core-misc.cloud.l4es_not_configured",
+    l4es_misconfigured: "core-misc.cloud.l4es_misconfigured",
+    l4es_refused: "core-misc.cloud.l4es_refused",
+    l4es_in_use: "core-misc.cloud.l4es_in_use",
+    l4es_not_connected: "core-misc.cloud.l4es_not_connected",
+    hub_not_configured: "core-misc.cloud.hub_not_configured",
+    station_image_unavailable: "core-misc.cloud.station_image_unavailable",
+    l4es_images_full: "core-misc.cloud.l4es_images_full",
     invalid_relay: "core-misc.cloud.invalid_relay",
     invalid_relays: "core-misc.cloud.invalid_relays",
     already_member: "core-misc.cloud.already_member",

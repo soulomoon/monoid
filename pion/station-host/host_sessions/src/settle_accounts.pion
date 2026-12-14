@@ -1,0 +1,122 @@
+import "host_runtime"
+
+// The sessions actor is the only consumer of the runners' bounded mailbox.
+// Take their last writes and ends while they stop. Each worker posts its
+// close there after its report. A followed runner reports both in one send,
+// just before joined, so there is no second message to wait for.
+fn settle_runner_reports(owner : TurnOwner, box : host_runtime::Mailbox[Request], wait_ms : Int64, take : (Request) -> Unit) -> (Map[String, Bool], Map[String, String]) {
+  let waiting : Map[String, Channel[Bool]] = Map::new()
+  let stopping_warm : Map[String, Bool] = Map::new()
+  for key in owner.warm.keys() {
+    let r = owner.warm[key]
+    let is_stopping = match owner.active.get(key) {
+      Some(run) => owner.stopping.get(key) == Some(run.turn)
+      None => false
+    }
+    if is_stopping {
+      stopping_warm.set(key, true)
+    } else {
+      host_runtime::cancel(r.leave)
+    }
+    host_runtime::cancel(r.stop)
+    waiting.set(key, r.joined)
+  }
+  // (each profile's Codex app-server let go too: the turns whose prompts it was given left under way on it)
+  for profile in owner.accounts.keys() {
+    let a = owner.accounts[profile]
+    host_runtime::cancel(a.leave)
+    host_runtime::cancel(a.stop)
+  }
+  let told : Map[String, String] = Map::new()
+  // (left: those whose runner may still run; one not told in time may)
+  let left : Map[String, Bool] = Map::new()
+  let pending : Map[String, Bool] = Map::new()
+  for k in owner.accounts.keys() { pending.set(k, true) }
+  let receive = fn(req : Request) -> Unit {
+    match req {
+      FollowedEnded(key, stamp, _, exited, _, _) => match owner.warm.get(key) {
+        Some(r) if r.stamp == stamp && waiting.contains(key) => {
+          let _ = waiting.remove(key)
+          if !exited && !stopping_warm.contains(key) { left.set(key, true) }
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+    take(req)
+  }
+  let until = clock_monotonic_us() / 1000L + wait_ms
+  while true {
+    // Take everything already queued, then check the reports and deadline
+    // even if new arrivals filled every slot again.
+    for _ in 0..<box.capacity { match box.receive() { Some(req) => receive(req); None => break } }
+    for k in pending.keys() {
+      let account = owner.accounts[k]
+      match account.handed.try_recv() {
+        Ok(Some(said)) => {
+          for report in codex_handed_of(said) {
+            let (key, turn, remote, interrupted) = report
+            match owner.active.get(key) {
+              Some(r) if r.turn == turn && account.id != "" => {
+                left.set(key, true)
+                told.set(key, (if interrupted { CODEX_LEFT_PENDING } else { CODEX_LEFT_ON }) + account.id + "\t" + remote)
+              }
+              _ => ()
+            }
+          }
+          let _ = pending.remove(k)
+        }
+        Ok(None) => { let _ = pending.remove(k) }
+        Err(_) => ()
+      }
+    }
+    for key in waiting.keys() {
+      match waiting[key].try_recv() {
+        Ok(answer) => {
+          let _ = waiting.remove(key)
+          if answer != Some(true) && !stopping_warm.contains(key) { left.set(key, true) }
+        }
+        Err(_) => ()
+      }
+    }
+    let ms = until - clock_monotonic_us() / 1000L
+    if ms <= 0L || (pending.length() == 0 && waiting.length() == 0) { break }
+    // A worker can report without another mailbox message. Recheck all
+    // reports before the common deadline, including on the final timeout.
+    let slice = if ms > 25L { 25L } else { ms }
+    match box.recv_timeout(slice) {
+      Ok(Some(req)) => receive(req)
+      Ok(None) => break
+      Err(_) => ()
+    }
+  }
+  // An end sent before the last worker reported belongs to this process.
+  for _ in 0..<box.capacity { match box.receive() { Some(req) => receive(req); None => break } }
+  for key in waiting.keys() { if !stopping_warm.contains(key) { left.set(key, true) } }
+  for key in stopping_warm.keys() { let _ = owner.warm.remove(key) }
+  for key in owner.warm.keys() {
+    match owner.warm[key].told.try_recv() { Ok(Some(said)) => told.set(key, said); _ => () }
+  }
+  if pending.length() > 0 { keep_unreported_codex(owner, pending, left, told) }
+  (left, told)
+}
+
+// A late worker says nothing about whether the app-server has exited.
+// Use the account that took the turn, even if the session changed accounts.
+// Only a runner still live when left_running writes the file can be taken up.
+fn keep_unreported_codex(owner : TurnOwner, pending : Map[String, Bool], left : Map[String, Bool], told : Map[String, String]) -> Unit {
+  for k in pending.keys() {
+    let account = owner.accounts[k]
+    if account.id == "" { continue }
+    for entry in account.assigned {
+      let (key, turn, remote) = entry
+      let r = match owner.active.get(key) { Some(r) if r.turn == turn => r; _ => continue }
+      if left.contains(key) || r.opening || r.profile != codex_account_profile(k) { continue }
+      if owner.switching.get(key) == Some(turn) { continue }
+      match owner.clearing.get(key) { Some((t, _)) if t == turn => continue; _ => () }
+      let stopping_turn = owner.stopping.get(key) == Some(turn)
+      left.set(key, true)
+      told.set(key, (if stopping_turn { CODEX_LEFT_PENDING } else { CODEX_LEFT_ON }) + account.id + "\t" + remote)
+    }
+  }
+}

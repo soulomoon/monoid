@@ -49,6 +49,8 @@ export type FakeOptions = { provider: "stillfail" | "comma"; gateways?: string[]
 
 export class FakeControlPlane {
   readonly asked: Asked[] = [];
+  /// How many presence sockets were refused 404 (`removing`).
+  refused = 0;
   readonly sockets: WebSocket[] = [];
   /// What stations said on the presence socket besides "ping" (tool results), parsed.
   readonly heard: any[] = [];
@@ -60,6 +62,9 @@ export class FakeControlPlane {
   /// Each presence socket closed as replaced as soon as it opened, as still.fail cloud does when another station
   /// connects with the same key (cloud/src/station.ts: close code 4000).
   replacing = false;
+  /// The station removed from its workspace, as still.fail cloud says it to a socket asked for then: refused 404
+  /// (cloud/src/station.ts); false, taken as ever. (One open as it is removed is closed with 4004: `sockets`.)
+  removing = false;
   private waits: { what: () => boolean; resolve: () => void }[] = [];
   origin = "";
   private server: Server;
@@ -93,6 +98,12 @@ export class FakeControlPlane {
         return;
       }
       asked.verified.push(tag);
+      if (this.removing) {
+        socket.end("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n");
+        this.refused++;
+        this.#looked();
+        return;
+      }
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         this.sockets.push(ws);
         ws.on("message", (data) => {

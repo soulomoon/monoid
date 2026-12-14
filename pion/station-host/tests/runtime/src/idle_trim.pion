@@ -1,0 +1,180 @@
+import "host_runtime"
+import "net"
+import "os"
+
+// Medium blocks (4 KiB..64 KiB) made and dropped on the calling thread, kept in its TLS cache.
+fn idle_trim_fill_medium() -> Int {
+  let mut total = 0
+  for _ in 0..<2 {
+    let batch : Array[String] = []
+    for _ in 0..<8 {
+      let sb = StringBuilder::new()
+      for _ in 0..<512 { sb.write_string("0123456789abcdef0123456789abcdef") }
+      batch.push(sb.to_string())
+    }
+    for item in batch { total = total + item.length() }
+  }
+  total
+}
+
+// recv_trim_idle on a resident thread: its one timed wait ends after the process trimmed, it hands its medium
+// cache back and then blocks with no deadline (no second timed wait); a close ends a timed wait at once.
+fn idle_trim_primitive_contract(w : World) -> Unit {
+  os::trim_memory(w)
+  let jobs : host_runtime::BoundedChan[Int] = host_runtime::BoundedChan::new(1)
+  let filled : Channel[Int] = Channel::new(1)
+  let trimmed : Channel[Int] = Channel::new(1)
+  let parked : Channel[Int] = Channel::new(1)
+  let took : Channel[Int] = Channel::new(1)
+  let timed_calls = AtomicInt::new(0)
+  let closed_at_once = AtomicInt::new(0)
+  let mut filled_med = 0L
+  let mut parked_med = 0L
+  let mut parked_timed = 0
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let n = idle_trim_fill_medium()
+      let (got, _) = host_runtime::recv_trim_idle(
+        false,
+        fn() -> Option[Int] { let _ = parked.send(1); jobs.recv() },
+        fn(ms : Int64) -> Result[Option[Int], Unit] {
+          let _ = timed_calls.fetch_add(1)
+          let _ = filled.send(n)
+          // (the process trims while this thread waits, as the memory sample does)
+          let _ = trimmed.recv()
+          jobs.recv_timeout(ms)
+        },
+        wait_ms=25L,
+      )
+      let _ = took.send(got.unwrap_or(-1))
+      // (a stop while a worker is in its timed wait: no waiting out the deadline)
+      let (gone, _) = host_runtime::recv_trim_idle(
+        false,
+        fn() -> Option[Int] { jobs.recv() },
+        fn(ms : Int64) -> Result[Option[Int], Unit] { jobs.recv_timeout(ms) },
+        wait_ms=600000L,
+      )
+      if gone.is_none() { closed_at_once.store(1) }
+    })
+    debug_assert(filled.recv().unwrap_or(0) > 0, "worker made medium blocks")
+    filled_med = os::allocator_stats(w).med_cached_bytes
+    os::trim_memory(w)
+    let _ = trimmed.send(1)
+    let _ = parked.recv()
+    parked_med = os::allocator_stats(w).med_cached_bytes
+    parked_timed = timed_calls.load()
+    debug_assert(jobs.send(42), "work for the parked worker")
+    debug_assert(took.recv() == Some(42), "the parked worker takes work as it comes")
+    jobs.close()
+  })
+  debug_assert(filled_med > 0L, "resident worker kept medium blocks before the trim")
+  debug_assert(parked_med < filled_med, "resident worker handed its medium blocks back when its idle wait ended")
+  debug_assert(parked_timed == 1 && timed_calls.load() == 1, "one timed wait, then none while idle")
+  debug_assert(closed_at_once.load() == 1, "a close ends the timed wait at once")
+}
+
+// WorkerPool's resident worker, idle after a job, wakes by its own deadline once the process trimmed and hands back
+// what the job left in its caches, with no work given it; it then stays resident and takes work as it comes, and
+// its pool closes at once.
+fn idle_trim_pool_contract(w : World) -> Unit {
+  os::trim_memory(w)
+  let filled : Channel[Int] = Channel::new(1)
+  let barrier : Channel[Int] = Channel::new(1)
+  let mut filled_med = 0L
+  let mut idle_med = filled_med
+  let mut idle_threads = 0L
+  let mut dropped = false
+  scope(w, fn(s : Scope) -> Unit {
+    let pool : host_runtime::WorkerPool[Int] = host_runtime::WorkerPool::start(
+      s, 1, 2,
+      fn(_i : Int) -> (Int, host_runtime::CancelToken) -> Unit {
+        fn(job : Int, _stop : host_runtime::CancelToken) -> Unit {
+          if job == 1 { let _ = filled.send(idle_trim_fill_medium()) } else { let _ = barrier.send(job) }
+        }
+      },
+      // (long enough that the trim below comes while the worker is in its one timed wait)
+      idle_trim_wait_ms=200L,
+    )
+    debug_assert(pool.submit(1) is Accepted, "fill job")
+    debug_assert(filled.recv().unwrap_or(0) > 0, "worker made medium blocks")
+    filled_med = os::allocator_stats(w).med_cached_bytes
+    os::trim_memory(w)
+    // (no work is given: only the worker's own deadline can wake it; it never says so but in the allocator)
+    let pace : Channel[Int] = Channel::new(1)
+    let deadline = clock_monotonic_us() + 10000000L
+    while clock_monotonic_us() < deadline {
+      let st = os::allocator_stats(w)
+      if st.med_cached_bytes < filled_med && st.tls_thread_count >= 2L {
+        dropped = true
+        idle_med = st.med_cached_bytes
+        idle_threads = st.tls_thread_count
+        break
+      }
+      let _ = pace.recv_timeout(2L)
+    }
+    debug_assert(pool.submit(2) is Accepted && barrier.recv() == Some(2), "the parked worker takes work as it comes")
+    pool.close()
+  })
+  debug_assert(filled_med > 0L, "pool worker kept medium blocks before the trim")
+  debug_assert(dropped && idle_med < filled_med, "idle pool worker handed its medium blocks back with no work given")
+  debug_assert(idle_threads >= 2L, "the worker stayed resident")
+}
+
+// Reactor::wait with no deadline: the thread hands its caches back once idle after an event, never returning a
+// Timeout to its caller, and a cancel still ends the wait at once.
+fn idle_trim_reactor_contract(w : World) -> Result[Unit, String] {
+  os::trim_memory(w)
+  let box : host_runtime::Mailbox[Int] = host_runtime::Mailbox::new(1)?
+  let token = host_runtime::CancelToken::new()
+  let filled : Channel[Int] = Channel::new(1)
+  let go : Channel[Int] = Channel::new(1)
+  let report : Channel[String] = Channel::new(1)
+  let mut filled_med = 0L
+  let mut dropped = false
+  scope(w, fn(s : Scope) -> Unit {
+    spawn(s, fn() -> Unit {
+      let opened : Result[host_runtime::Reactor[Int], String] = host_runtime::Reactor::open(w, token, idle_trim_wait_ms=25)
+      let r = match opened {
+        Ok(r) => r
+        Err(e) => { let _ = report.send("open: " + e); return }
+      }
+      if !r.add(w, box.fd, 1, net::EV_READ) { let _ = report.send("add"); r.close(w); return }
+      let first = match r.wait(w, -1) { Ok(xs) => xs; Err(e) => { let _ = report.send(e); r.close(w); return } }
+      let mut said = ""
+      for ev in first { match ev { Source(1, _) => (); Cancelled => said = said + "early-cancel "; Timeout => said = said + "timeout "; Source(_, _) => said = said + "source " } }
+      let _ = box.receive()
+      let _ = filled.send(idle_trim_fill_medium())
+      let _ = go.recv()
+      let second = match r.wait(w, -1) { Ok(xs) => xs; Err(e) => { let _ = report.send(e); r.close(w); return } }
+      for ev in second { match ev { Cancelled => said = said + "cancelled "; Timeout => said = said + "timeout "; Source(_, _) => said = said + "source " } }
+      r.close(w)
+      let _ = report.send(said)
+    })
+    debug_assert(box.send(1), "an event")
+    debug_assert(filled.recv().unwrap_or(0) > 0, "reactor thread made medium blocks")
+    filled_med = os::allocator_stats(w).med_cached_bytes
+    let _ = go.send(1)
+    os::trim_memory(w)
+    // (the thread never returns to its caller while idle: what it handed back is seen only in the allocator)
+    let pace : Channel[Int] = Channel::new(1)
+    let deadline = clock_monotonic_us() + 10000000L
+    while clock_monotonic_us() < deadline {
+      if os::allocator_stats(w).med_cached_bytes < filled_med { dropped = true; break }
+      let _ = pace.recv_timeout(2L)
+    }
+    host_runtime::cancel(token)
+    let said = report.recv().unwrap_or("no report")
+    debug_assert(said == "cancelled ", "wait with no deadline says only the cancel, got: " + said)
+  })
+  debug_assert(filled_med > 0L, "reactor thread kept medium blocks before the trim")
+  debug_assert(dropped, "idle reactor thread handed its medium blocks back inside wait(-1)")
+  box.stop()
+  box.release(w)
+  Ok(())
+}
+
+fn idle_trim_contract(w : World) -> Result[Unit, String] {
+  idle_trim_primitive_contract(w)
+  idle_trim_pool_contract(w)
+  idle_trim_reactor_contract(w)
+}
